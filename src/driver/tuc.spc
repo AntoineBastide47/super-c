@@ -11,8 +11,9 @@
 // in UNRELATED TUs), the package extend surface (method_by_name scans every module), the prelude-live
 // bit, and the compiler binary itself. A section lists the functions its bodies call with what it read
 // of each (`dep_hash`), which must still hold for it to replay. A module's key also holds the functions
-// the type check's evaluations ran for the modules of its closure (`ce_sites`: a constant's value may come
-// from any of them), and the ones whose module is not known for every module. Shared headers, the instance TU, layout
+// the type check's evaluations ran for the modules of its closure and the values they computed for those
+// modules' constants (`ce_sites`: a value may come from any of them), and the functions whose module is
+// not known for every module. Shared headers, the instance TU, layout
 // asserts and TU liveness are recomputed every build, so a replayed module's bytes land in a fully
 // fresh assembly.
 import ast::ast as *;
@@ -32,7 +33,7 @@ import lexer::lexer as lex;
 import graph::instances as ig;
 
 const TUC_MAGIC: u32 = 0x53435455; // "UTCS" little-endian spells SCTU on disk
-const TUC_VER: u32 = 18;
+const TUC_VER: u32 = 19;
 
 const fn fnv_mix(h: u64, v: u64) u64 {
     let mut x = h;
@@ -264,9 +265,12 @@ pub(package) struct Shapes {
     pub(package) fns: Vector<u64>,
     pub(package) blk: Vector<u64>,
     pub(package) fo: Vector<u32>,
-    /// Per module, what the type check's evaluations ran for it, and the unknown site's last
-    /// (`ce_sites`); empty until `tuc_setup` fills it.
+    /// Per module, what the type check's evaluations ran and computed for it, the unknown site's, then per
+    /// module the part outside function bodies (`ce_sites`); empty until `tuc_setup` fills it.
     pub(package) ceh: Vector<u64>,
+    /// Per function, what the evaluations inside its body ran (`body_evals`); empty until `tuc_setup` fills
+    /// it.
+    pub(package) beh: Map<u64, u64>,
 }
 
 // Whether a build of `p` into `gen_root` may keep the cache. The evaluator check runs every test's body as
@@ -292,6 +296,7 @@ pub(package) fn shapes(p: &loader::Package, gen_root: str) Shapes {
         blk: Vector::<u64>::new(),
         fo: Vector::<u32>::new(),
         ceh: Vector::<u64>::new(),
+        beh: Map::<u64, u64>::new(),
     };
     if !cacheable(p, gen_root) || stdlib::getenv("SC_NO_TU_CACHE") != null {
         return s;
@@ -447,8 +452,9 @@ fn token_hash(h0: u64, text: &mut String) u64 {
 }
 
 /// What a call of function `d` reads of it beyond its module's shape: its block's text when the Core IR
-/// inliner may splice it (`ir::inline::InlineStore`), the capture facts of the call (`ir::capture`), and
-/// its coroutine and cancellation marks. 0 when `d` is no function of the package.
+/// inliner may splice it (`ir::inline::InlineStore`), with its line for a feature clone, the capture facts
+/// of the call (`ir::capture`), and its coroutine and cancellation marks. 0 when `d` is no function of the
+/// package.
 pub(package) fn dep_hash(p: &loader::Package, s: &Shapes, d: DefId) u64 {
     if d.module as usize >= p.modules.len() || !p.modules[d.module as usize].has_ast {
         return 0;
@@ -472,9 +478,11 @@ pub(package) fn dep_hash(p: &loader::Package, s: &Shapes, d: DefId) u64 {
     let st = (bs >> 32) as usize;
     let en = (bs & 0xFFFFFFFF) as usize;
     let ist = p.inl_store as *const inl::InlineStore;
-    let copied = ist != null && ((unsafe &*ist).keeps(d) || (unsafe &*ist).vec_body(d) != null);
-    if copied {
-        // An inlined copy spells its locations (a panic's, a check's): its line counts.
+    let clone = ist != null && (unsafe &*ist).vec_body(d) != null;
+    let copied = clone || ist != null && (unsafe &*ist).keeps(d);
+    // A feature clone compiles the body with its own locations (an assertion's line, the debug rows): its
+    // line counts. A splice spells none: its statements take the call's (`ir::inline`).
+    if clone {
         h = fnv_mix(h, line_at(p, d.module as usize, sp.start));
     }
     if bs != 0 && sp.start as usize <= st && en <= sp.end as usize && sp.end as usize <= src.len() {
@@ -490,9 +498,16 @@ pub(package) fn dep_hash(p: &loader::Package, s: &Shapes, d: DefId) u64 {
     if cs != null {
         h = fnv_mix(h, (unsafe &*cs).summary(p, d));
     }
-    // What the evaluations ran for its module: its body may hold their values.
-    if d.module as usize < s.ceh.len() {
-        h = fnv_mix(h, s.ceh[d.module as usize]);
+    // What the evaluations computed for its module's declarations, and for a copy what those inside its
+    // body ran: the copy holds their values.
+    let n = p.modules.len();
+    if s.ceh.len() == 2 * n + 1 {
+        h = fnv_mix(h, s.ceh[n + 1 + d.module as usize]);
+    }
+    if copied {
+        if let Some(b) = s.beh.get(&key) {
+            h = fnv_mix(h, *b);
+        }
     }
     // The bounds checks the prover proved in it: an inlined copy drops them too.
     if let Some(f) = p.prove_fd.get(&key) {
@@ -562,12 +577,12 @@ fn keys_compute(p: &loader::Package, sh: &Shapes, live: *const bool, keys: &mut 
     let mut own = Vector::<u64>::new();
     let mut shp = Vector::<u64>::new();
     let mut pre = Vector::<u32>::new();
-    // A module counts with what the evaluations ran for it (`ce_sites`), its own and its closure's.
+    // A module counts with what the evaluations ran and computed for it (`ce_sites`); an importer with the
+    // part outside its function bodies.
     for i in 0..n {
-        let c = sh.ceh[i];
-        let o = fnv_mix(fnv_mix(p.modules[i].src_id, rows_hash(p, i)), c);
+        let o = fnv_mix(fnv_mix(p.modules[i].src_id, rows_hash(p, i)), sh.ceh[i]);
         own.push(o);
-        shp.push(fnv_mix(sh.mh[i], c));
+        shp.push(fnv_mix(sh.mh[i], sh.ceh[n + 1 + i]));
         if p.modules[i].prelude {
             pre.push(i as u32);
         }
@@ -641,7 +656,8 @@ fn keys_compute(p: &loader::Package, sh: &Shapes, live: *const bool, keys: &mut 
         }
         // What the evaluations whose site is not known ran: any module may read their values.
         keys.push(fnv_mix(h, sh.ceh[n]));
-        sk.push(s);
+        // A copy of one of its bodies holds what the evaluations of the body computed (`ce_sites`).
+        sk.push(fnv_mix(s, sh.ceh[m]));
     }
 }
 
@@ -752,28 +768,164 @@ fn decl_line(p: &loader::Package, d: u64) u64 {
     return line_at(p, m, a.at_const(node).span.start);
 }
 
-/// Per module, the hash of the functions the evaluations so far ran for it (`Package.ce_reads` by site),
-/// each with its text (`body_hash`); and in the last slot the hash of those whose site is not known. The
-/// type check's evaluations are complete before the proofs and the emission read them; a value one of
-/// them computed for a module reaches only that module's code and declarations, which the modules of its
+/// Per module, the hash of the functions the evaluations so far ran for it (`Package.ce_reads` by site,
+/// `Package.ce_breads` by the function whose body they evaluated), each with its text (`body_hash`), and of
+/// the values they computed for its constant items (`Package.ce_vals`): a constant counts by its value, not
+/// by what computing it ran; in slot `n` the hash of the functions whose site is not known; in slot
+/// `n + 1 + m` module `m`'s hash without the evaluations inside its functions' bodies, whose values reach
+/// those functions' code alone (`body_evals`): what an importer reads of the module (`keys_compute`). Each
+/// set of functions counts closed over what the evaluations inside their bodies ran (`ce_close`). The type
+/// check's evaluations are complete before the proofs and the emission read them; a value one of them
+/// computed for a module reaches only that module's code and declarations, which the modules of its
 /// importers' closures read (the values the emission's constants pass computes go to the instance data,
 /// which every build renders again).
 pub(package) fn ce_sites(p: &loader::Package) Vector<u64> {
     let n = p.modules.len();
+    let br = ce_pairs(unsafe &*p.ce_breads.get());
     let mut ce = (unsafe &*p.ce_reads.get()).clone();
     ce.sort();
     ce.dedup();
-    let mut out = Vector::<u64>::with_capacity(n + 1);
-    for _ in 0..n + 1 {
+    let mut out = Vector::<u64>::with_capacity(2 * n + 1);
+    for _ in 0..2 * n + 1 {
         out.push(0);
     }
-    for i in 0..ce.len() {
-        let site = (ce[i] >> 48) as usize;
-        let key = ce[i] & 0xFFFFFFFFFFFFu64;
-        let s = pick(site < n, site, n);
-        out.set(s, fnv_mix(fnv_mix(pick(out[s] == 0, FNV_BASIS, out[s]), key), body_hash(p, key)));
+    // The entries sort by site, then the pairs by function: each module's ranges in turn.
+    let mut i: usize = 0;
+    let mut b: usize = 0;
+    let mut set = Vector::<u64>::new();
+    for s in 0..n + 1 {
+        set.truncate(0);
+        while i < ce.len() && ((ce[i] >> 48) as usize == s || s == n && (ce[i] >> 48) as usize >= n) {
+            set.push(ce[i] & 0xFFFFFFFFFFFFu64);
+            i += 1;
+        }
+        if s < n {
+            let mut decl = set.clone();
+            ce_close(&br, &mut decl);
+            out.set(n + 1 + s, set_hash(p, &decl));
+            while b < br.len() && (br[b].key >> 32) as usize == s {
+                set.push(br[b].h);
+                b += 1;
+            }
+        }
+        ce_close(&br, &mut set);
+        out.set(s, set_hash(p, &set));
+    }
+    let cv = ce_pairs(unsafe &*p.ce_vals.get());
+    for k in 0..cv.len() {
+        let m = (cv[k].key >> 32) as usize;
+        if m < n {
+            let d = n + 1 + m;
+            out.set(m, fnv_mix(fnv_mix(fnv_mix(pick(out[m] == 0, FNV_BASIS, out[m]), 0x5641), cv[k].key), cv[k].h));
+            out.set(d, fnv_mix(fnv_mix(fnv_mix(pick(out[d] == 0, FNV_BASIS, out[d]), 0x5641), cv[k].key), cv[k].h));
+        }
     }
     return out;
+}
+
+/// Per function (`module << 32 | node`), the hash of the functions the evaluations inside its body ran
+/// (`Package.ce_breads`), closed (`ce_close`), each with its text (`body_hash`): what a copy of its body
+/// holds of them (`dep_hash`).
+pub(package) fn body_evals(p: &loader::Package) Map<u64, u64> {
+    let br = ce_pairs(unsafe &*p.ce_breads.get());
+    let mut out = Map::<u64, u64>::new();
+    let mut set = Vector::<u64>::new();
+    let mut i: usize = 0;
+    while i < br.len() {
+        let o = br[i].key;
+        set.truncate(0);
+        while i < br.len() && br[i].key == o {
+            set.push(br[i].h);
+            i += 1;
+        }
+        ce_close(&br, &mut set);
+        out.insert(o, set_hash(p, &set));
+    }
+    return out;
+}
+
+// Close `set` over the functions the evaluations inside each member's body ran (`br`, sorted by function),
+// then sort it. A run of a body the borrow pass lowered holds the values its folds computed, where a body
+// the evaluator lowers runs the same functions itself: either way the set comes out the same.
+fn ce_close(br: &Vector<CeVal>, set: &mut Vector<u64>) {
+    let mut seen = Set::<u64>::new();
+    let mut w: usize = 0;
+    for k in 0..set.len() {
+        if !seen.contains(&set[k]) {
+            seen.insert(set[k]);
+            set.set(w, set[k]);
+            w += 1;
+        }
+    }
+    set.truncate(w);
+    let mut q: usize = 0;
+    while q < set.len() {
+        let f = set[q];
+        q += 1;
+        // The first pair of `f` (binary search over the sorted functions).
+        let mut lo: usize = 0;
+        let mut hi = br.len();
+        while lo < hi {
+            let mid = (lo + hi) / 2;
+            if br[mid].key < f {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        while lo < br.len() && br[lo].key == f {
+            if !seen.contains(&br[lo].h) {
+                seen.insert(br[lo].h);
+                set.push(br[lo].h);
+            }
+            lo += 1;
+        }
+    }
+    set.sort();
+}
+
+// The hash of the functions of `set` (sorted), each with its text (`body_hash`); 0 for none.
+fn set_hash(p: &loader::Package, set: &Vector<u64>) u64 {
+    if set.len() == 0 {
+        return 0;
+    }
+    let mut h = FNV_BASIS;
+    for k in 0..set.len() {
+        h = fnv_mix(fnv_mix(h, set[k]), body_hash(p, set[k]));
+    }
+    return h;
+}
+
+// The pairs of `v` (`Package.ce_vals`, `ce_breads`), sorted, each once.
+fn ce_pairs(v: &Vector<u64>) Vector<CeVal> {
+    let mut cv = Vector::<CeVal>::with_capacity(v.len() / 2);
+    for i in 0..v.len() / 2 {
+        cv.push(CeVal { key: v[2 * i], h: v[2 * i + 1] });
+    }
+    cv.sort_by(
+        |x: &CeVal, y: &CeVal| {
+            if x.key != y.key {
+                return pick(x.key < y.key, -1, 1);
+            }
+            return pick(x.h < y.h, -1, pick(x.h > y.h, 1, 0));
+        },
+    );
+    let mut w: usize = 0;
+    for i in 0..cv.len() {
+        if i == 0 || cv[i].key != cv[w - 1].key || cv[i].h != cv[w - 1].h {
+            cv.set(w, cv[i]);
+            w += 1;
+        }
+    }
+    cv.truncate(w);
+    return cv;
+}
+
+// A pair of `Package.ce_vals` (a constant item and its value's hash) or `ce_breads` (a function and a
+// function the evaluations inside its body ran).
+struct CeVal {
+    key: u64,
+    h: u64,
 }
 
 /// The hash of function `key`'s (`module << 32 | node`) whole text with its module's path, or of the whole
@@ -914,6 +1066,7 @@ pub(package) fn tuc_setup(
     shapes_finish(p, &mut t.sh, &oraw, &otok);
     let mut sk = Vector::<u64>::with_capacity(n);
     t.sh.ceh = ce_sites(p);
+    t.sh.beh = body_evals(p);
     keys_compute(p, &t.sh, live, &mut t.keys, &mut sk);
     if p.native && p.lir_opt {
         let rx = reach_mix(p, g, roots, &sk);

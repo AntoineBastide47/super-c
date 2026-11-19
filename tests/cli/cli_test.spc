@@ -8635,9 +8635,10 @@ fn qual_fails(b: &mut cli::Batch, body: str, want: str, at: str) {
     b.add_at(body, &src, format("error: {}\n--> ", want).as_str(), at);
 }
 // A constant's value may come from a function of another module that the type check runs: the per-TU
-// cache keys each module on the functions the evaluations ran for the modules of its closure
-// (`tuc::ce_sites`, `Package.ce_reads` by site). An edit of one rebuilds the module whose types hold the
-// value and replays a module outside its importers' closures; so does an edit of another function.
+// cache keys each module on the values the evaluations computed for the constants of the modules of its
+// closure (`tuc::ce_sites`, `Package.ce_vals`). An edit that changes one rebuilds the module whose types
+// hold the value and replays a module outside its importers' closures; so does an edit of another
+// function.
 @test
 fn tu_cache_follows_the_functions_a_constant_runs() {
     let p = cli::proj_new();
@@ -8663,6 +8664,33 @@ fn tu_cache_follows_the_functions_a_constant_runs() {
     let r = cli::superc_env_in(root, "SC_NATIVE_STATS", "1", "build -o bin");
     assert(r.ok() && r.out_shows("native: d replayed"), "d replays after an edit of c");
     assert_eq(p.run_bin(), 9);
+    assert(obj_as_uncached(root, "main"), "main's object is the uncached build's");
+}
+
+// A constant counts by its value, not by the functions computing it ran (`Package.ce_vals`): an edit of
+// a `const fn` that keeps the value replays the importers of the constant's module; one that changes it
+// rebuilds them.
+@test
+fn tu_cache_keys_a_constant_by_its_value() {
+    let p = cli::proj_new();
+    p.mkfile("build.toml", "bin = \"bin\"\nroot = \"src/main.spc\"\n");
+    p.mkfile("src/b.spc", "pub const fn helper(x: u64) u64 {\n    return x * 3;\n}\n");
+    p.mkfile("src/a.spc", "import b;\n\npub const K: u64 = b::helper(4);\n");
+    p.mkfile("src/main.spc", "import a;\n\nfn main() i32 {\n    return a::K as i32 - 12;\n}\n");
+    let root = p.dir();
+    assert(cli::superc_in(root, "build -o bin").ok(), "the first build");
+    assert_eq(p.run_bin(), 0);
+    p.mkfile("src/b.spc", "pub const fn helper(x: u64) u64 {\n    let y = x * 3;\n    return y;\n}\n");
+    let r0 = cli::superc_env_in(root, "SC_NATIVE_STATS", "1", "build -o bin");
+    assert(
+        r0.ok() && r0.out_shows("native: main replayed") && r0.out_shows("native: a replayed"),
+        "the same value replays a and main",
+    );
+    assert_eq(p.run_bin(), 0);
+    p.mkfile("src/b.spc", "pub const fn helper(x: u64) u64 {\n    return x * 5;\n}\n");
+    let r = cli::superc_env_in(root, "SC_NATIVE_STATS", "1", "build -o bin");
+    assert(r.ok() && r.out_shows("native: main native"), "another value rebuilds main");
+    assert_eq(p.run_bin(), 8);
     assert(obj_as_uncached(root, "main"), "main's object is the uncached build's");
 }
 
@@ -8725,6 +8753,54 @@ fn proof_record_follows_the_callee_bodies_a_proof_reads() {
     );
     let r = cli::superc_in(root, "build -o bin");
     assert(!r.ok() && r.out_shows("cannot prove the 'requires' of 'need' at this call"), "the caller is proved again");
+}
+
+// A fold inside a function's body reaches that function's code alone (`Package.ce_breads`): a copy of
+// the function follows the functions the fold ran (`tuc::dep_hash`), and a module that calls another
+// function of its module replays.
+@test
+fn tu_cache_follows_what_a_copied_body_evaluates() {
+    let p = cli::proj_new();
+    p.mkfile("build.toml", "bin = \"bin\"\nroot = \"src/main.spc\"\n");
+    p.mkfile("src/c.spc", "pub const fn h() u64 {\n    return 2;\n}\n");
+    p.mkfile(
+        "src/b.spc",
+        "import c;\n\npub fn f() u64 {\n    return c::h() + 1;\n}\n\n@noinline\npub fn g() u64 {\n    return 4;\n}\n",
+    );
+    p.mkfile("src/d.spc", "import b;\n\n@noinline\npub fn k() u64 {\n    return b::g();\n}\n");
+    p.mkfile("src/main.spc", "import b;\nimport d;\n\nfn main() i32 {\n    return (b::f() + d::k()) as i32 - 7;\n}\n");
+    let root = p.dir();
+    assert(cli::superc_in(root, "build -o bin").ok(), "the first build");
+    assert_eq(p.run_bin(), 0);
+    p.mkfile("src/c.spc", "pub const fn h() u64 {\n    return 5;\n}\n");
+    let r = cli::superc_env_in(root, "SC_NATIVE_STATS", "1", "build -o bin");
+    assert(r.ok() && r.out_shows("native: d replayed"), "d calls no function whose body ran h");
+    assert(r.out_shows("native: main native"), "main, which copies f, compiles again");
+    assert_eq(p.run_bin(), 3);
+    assert(obj_as_uncached(root, "main"), "main's object is the uncached build's");
+}
+
+// A splice of a callee spells none of its locations (its statements take the call's): an edit that moves
+// the callee down a line replays the caller in a build whose LIR optimizer does not run (`tuc::dep_hash`
+// hashes the line of a feature clone only).
+@test
+fn tu_cache_replays_a_caller_across_a_line_move_of_a_spliced_callee() {
+    let p = cli::proj_new();
+    p.mkfile("build.toml", "bin = \"bin\"\nroot = \"src/main.spc\"\n");
+    let b0 = String::from_str("pub fn twice(i: usize) usize {\n    let j = i + 1;\n    return j * 2;\n}\n");
+    p.mkfile("src/b.spc", &b0);
+    p.mkfile(
+        "src/main.spc",
+        "import b;\n\nfn main(args: Vector<str>) i32 {\n    return b::twice(args.len()) as i32;\n}\n",
+    );
+    let root = p.dir();
+    assert(cli::superc_in(root, "build -o bin").ok(), "the first build");
+    assert_eq(p.run_bin(), 4);
+    p.mkfile("src/b.spc", format("// moved\n{}", b0).as_str());
+    let r = cli::superc_env_in(root, "SC_NATIVE_STATS", "1", "build -o bin");
+    assert(r.ok() && r.out_shows("native: main replayed"), "main replays");
+    assert_eq(p.run_bin(), 4);
+    assert(obj_as_uncached(root, "main"), "main's object is the uncached build's");
 }
 
 // An inlined callee spells its locations: an edit that moves `small` down a line, two modules away from

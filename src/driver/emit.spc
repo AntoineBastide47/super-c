@@ -5871,6 +5871,8 @@ pub(package) fn cemit_package(
     let mut cdit = iri::interp_new(p);
     cdit.parent = p.cir as *const iri::Interp;
     cdit.reads = p.ce_reads.get();
+    cdit.vals = p.ce_vals.get();
+    cdit.breads = p.ce_breads.get();
     if cdit.parent != null {
         // the type check's budgets: a constant it accepted must evaluate here too
         cdit.build_steps = unsafe (*cdit.parent).build_steps;

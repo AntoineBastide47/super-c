@@ -364,8 +364,17 @@ pub(package) struct Package {
     /// result reaches the code ran (the type check's and the emission's constants:
     /// `ir::interp::Interp.reads`), as `site << 48 | module << 32 | node`, each once per site: the module
     /// whose code or declarations the value reaches (`Interp::read_site`), `CE_SITE_NONE` when unknown.
-    /// The per-TU cache and the proof record keep them with their text, by site.
+    /// The per-TU cache and the proof record keep them with their text, by site. A read while a constant
+    /// item's value computes is not here: the value is (`ce_vals`); nor one for a node inside a function's
+    /// body (`ce_breads`).
     pub(package) ce_reads: UnsafeCell<Vector<u64>>,
+    /// The reads (`ce_reads`) of the evaluations of nodes inside a function's body, whose values reach that
+    /// function's code alone, as pairs of the function's `module << 32 | node` and the read function's,
+    /// each pair once.
+    pub(package) ce_breads: UnsafeCell<Vector<u64>>,
+    /// Each constant item value an evaluation computed, as pairs of its `module << 32 | node` and the
+    /// value's hash (`Interp::val_hash`), one per computation (`tuc::ce_sites` counts a pair once).
+    pub(package) ce_vals: UnsafeCell<Vector<u64>>,
     /// The hash of the bounds checks the prover proved in each kept body, by its function's `module << 32
     /// | node` (`prove_cached`): they shape the function's code and its inlined copies'.
     pub(package) prove_fd: Map<u64, u64>,

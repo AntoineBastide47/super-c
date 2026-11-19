@@ -151,6 +151,11 @@ const IT_PROBE_STEPS: u32 = 65536;
 pub(package) const IT_DEFAULT_SLOTS: u64 = 4194304; // 1 << 22 IVal slots of abstract memory (96 MiB)
 const IT_RETAIN_SLOTS: u64 = 262144; // 1 << 18 slots (6 MiB) of dead-object storage kept between evaluations
 const CLONE_MAX_DEPTH: i32 = 32;
+// On a read site (`read_site`): a constant item's value computes, whose hash counts in place of the
+// functions it reads (`val_note`).
+const RD_VAL: u32 = 0x10000;
+// On a read site (`read_site`): the value computing is of a node inside a function body (`site_of`).
+const RD_BODY: u32 = 0x20000;
 
 /// A constant's failed speculative evaluation (`item_speculate`): its trap when it set the first
 /// one (`own`), the steps it ran to it, and the frames it pushed (`item_fail_frames[fstart..]`).
@@ -438,6 +443,12 @@ pub(package) const fn pv_obj(v: IVal) u32 {
 
 pub(package) const fn pv_off(v: IVal) u32 {
     return (v.i & 0xFFFFFFFF) as u32;
+}
+
+// One step of a value's hash (`Interp::val_hash`).
+const fn vmix(h: u64, v: u64) u64 {
+    let x = (h ^ v).wrapping_mul(0x9E3779B97F4A7C15u64);
+    return x ^ x >> 31;
 }
 
 const fn it_isfinite(x: f64) bool {
@@ -1109,10 +1120,26 @@ pub(package) struct Interp {
     /// engine runs goes to, once per site (`note_read`; `Package.ce_reads`, `read_site`): an engine whose
     /// results reach the code; null for the others (the always-panics probes, whose results are errors).
     pub(package) reads: *mut Vector<u64>,
-    // The module of the evaluation running (`eval_reset`): the site of a read outside a memoized value.
+    /// The list each constant item value this engine computes goes to with its hash (`Package.ce_vals`,
+    /// `val_note`); set with `reads`.
+    pub(package) vals: *mut Vector<u64>,
+    /// The list the reads of evaluations of nodes inside a function's body go to, with the function
+    /// (`Package.ce_breads`, `note_key`); set with `reads`.
+    pub(package) breads: *mut Vector<u64>,
+    breads_seen: Set<u64>,
+    // The module of the evaluation running (`eval_reset`): the site of a read outside a memoized value;
+    // with RD_VAL when the evaluation is a constant item's value (`eval_const_in`).
     entry_site: u32,
-    // The module of each memoized value computing (`rd_enter`), innermost last.
+    // The module of each memoized value computing (`rd_enter`), innermost last, with RD_VAL for a
+    // constant item's value.
     rd_sites: Vector<u32>,
+    // Per `rd_sites` entry, the function (`module << 32 | node`) whose body holds the node evaluating, when
+    // RD_BODY (`owner_fn`).
+    rd_owner: Vector<u64>,
+    // Per initializer of a constant item, as `module << 32 | node`, the item's (`init_of`), for the modules
+    // in `cinit_mods`.
+    cinit: Map<u64, u64>,
+    cinit_mods: Set<u32>,
     reads_seen: Set<u64>,
     reads_last: u64, // the last key `note_read` saw: a loop's calls of one function look it up once
     reads_ba: Map<u64, bool>, // per function key, whether its body lives in the body arena
@@ -1280,6 +1307,12 @@ pub(package) fn interp_new(pkg: *const loader::Package) Interp {
         body_miss_n: 0,
         dyn_rec: false,
         reads: null,
+        vals: null,
+        breads: null,
+        breads_seen: Set::<u64>::new(),
+        rd_owner: Vector::<u64>::new(),
+        cinit: Map::<u64, u64>::new(),
+        cinit_mods: Set::<u32>::new(),
         reads_seen: Set::<u64>::new(),
         reads_last: u64::MAX,
         reads_ba: Map::<u64, bool>::new(),
@@ -1314,6 +1347,8 @@ pub(package) fn interp_master(pkg: *const loader::Package, steps: u32, mem: u64)
     let mut e = interp_new(pkg);
     e.dyn_rec = true;
     e.reads = unsafe (*pkg).ce_reads.get();
+    e.vals = unsafe (*pkg).ce_vals.get();
+    e.breads = unsafe (*pkg).ce_breads.get();
     e.build_steps = steps;
     e.build_mem = mem;
     return e;
@@ -1407,6 +1442,7 @@ extend Interp {
     /// whole emission pass.
     pub(package) fn eval_const_in(self: &mut Self, m: ModuleId, cnode: NodeId) IVal {
         self.eval_reset(m);
+        self.entry_site = m as u32 | RD_VAL;
         self.subst.truncate(0);
         self.sub_base = 0;
         let mut lw = self.lowerer(m, cnode);
@@ -1417,6 +1453,7 @@ extend Interp {
         } else {
             self.failed = true;
         }
+        self.val_note(m as u64 << 32 | cnode as u64, r, !self.failed && !self.deferred);
         return r;
     }
 
@@ -3401,12 +3438,29 @@ extend Interp {
     }
 
     // Function `key` (`note_read`) into the capture of the values computing and into `reads` under the
-    // site the value counts for (`read_site`), once per site.
+    // site the value counts for (`read_site`), once per site; not while a constant item's value
+    // computes: that value counts (`val_note`).
     fn note_key(self: &mut Self, key: u64) {
+        let site = self.read_site();
+        if (site & RD_VAL) != 0 {
+            return;
+        }
         if self.rd_cap != 0 {
             self.rd_log.push(key);
         }
-        let e = self.read_site() as u64 << 48 | key;
+        if (site & RD_BODY) != 0 {
+            let o = self.read_owner();
+            if o != u64::MAX {
+                let pe = vmix(vmix(0x243F6A8885A308D3u64, o), key);
+                if self.breads != null && !self.breads_seen.contains(&pe) {
+                    self.breads_seen.insert(pe);
+                    unsafe (*self.breads).push(o);
+                    unsafe (*self.breads).push(key);
+                }
+                return;
+            }
+        }
+        let e = (site & 0xFFFF) as u64 << 48 | key;
         if self.reads != null && !self.reads_seen.contains(&e) {
             self.reads_seen.insert(e);
             unsafe (*self.reads).push(e);
@@ -3415,7 +3469,7 @@ extend Interp {
 
     // The module whose code or declarations the value being computed reaches: the innermost memoized
     // value's (a constant's, a folded expression's), else the running evaluation's (`eval_reset`), else
-    // the item under check's.
+    // the item under check's; with RD_VAL when that value is a constant item's.
     const fn read_site(self: &Self) u32 {
         if self.rd_sites.len() != 0 {
             return self.rd_sites[self.rd_sites.len() - 1];
@@ -3429,8 +3483,18 @@ extend Interp {
         return loader::CE_SITE_NONE;
     }
 
+    // The function whose body holds the node the innermost memoized value computing is of (`read_site`),
+    // u64::MAX when none or not known.
+    const fn read_owner(self: &Self) u64 {
+        if self.rd_owner.len() != 0 {
+            return self.rd_owner[self.rd_owner.len() - 1];
+        }
+        return u64::MAX;
+    }
+
     // The functions memo `key`'s value read when it computed (`rdeps`), read again: a hit of the memo.
-    // They count for the memo's module, the value's own site, whoever reads it (`read_site`).
+    // They count for the memo's module, the value's own site, whoever reads it (`read_site`). A constant
+    // item's memo has none: its value counts (`val_note`).
     fn note_deps(self: &mut Self, key: u64) {
         if self.reads == null && self.rd_cap == 0 {
             return;
@@ -3441,39 +3505,225 @@ extend Interp {
                 return;
             },
         };
-        self.rd_sites.push((key >> 32) as u32);
+        self.rd_sites.push(self.site_of(key, false));
+        self.rd_owner.push(self.owner_fn(key));
         for i in 0..ds.len() {
             self.note_key(ds[i]);
         }
         let _ = self.rd_sites.pop();
+        let _ = self.rd_owner.pop();
     }
 
     // Memoized value `key` (`module << 32 | node`) starts computing: the capture's mark (`rd_leave`); its
-    // module is the site of its reads.
-    fn rd_enter(self: &mut Self, key: u64) usize {
+    // module is the site of its reads, `val` when the value is a constant item's.
+    fn rd_enter(self: &mut Self, key: u64, val: bool) usize {
         self.rd_cap += 1;
-        self.rd_sites.push((key >> 32) as u32);
+        self.rd_sites.push(self.site_of(key, val));
+        self.rd_owner.push(self.owner_fn(key));
         self.reads_last = u64::MAX;
         return self.rd_log.len();
     }
 
-    // Memo `key`'s value computed from mark `mk` (`rd_enter`): its functions into `rdeps`.
+    // Memo `key`'s value computed from mark `mk` (`rd_enter`): its functions into `rdeps`. A constant item's
+    // keeps none, and what its run captured leaves the enclosing captures too: a hit of it reads nothing
+    // again (`note_deps`), so an enclosing value reads the same whichever computed the constant first.
     fn rd_leave(self: &mut Self, key: u64, mk: usize) {
-        let mut ds = Vector::<u64>::new();
-        for i in mk..self.rd_log.len() {
-            ds.push(self.rd_log[i]);
-        }
-        ds.sort();
-        ds.dedup();
-        if ds.len() != 0 {
-            self.rdeps.insert(key, ds);
+        if (self.rd_sites[self.rd_sites.len() - 1] & RD_VAL) != 0 {
+            self.rd_log.truncate(mk);
+        } else {
+            let mut ds = Vector::<u64>::new();
+            for i in mk..self.rd_log.len() {
+                ds.push(self.rd_log[i]);
+            }
+            // A key that computes again (a node's lists under other bindings) keeps the union.
+            if let Some(old) = self.rdeps.get(&key) {
+                ds.extend_copy(old);
+            }
+            ds.sort();
+            ds.dedup();
+            if ds.len() != 0 {
+                self.rdeps.insert(key, ds);
+            }
         }
         self.rd_cap -= 1;
         let _ = self.rd_sites.pop();
+        let _ = self.rd_owner.pop();
         self.reads_last = u64::MAX;
         if self.rd_cap == 0 {
             self.rd_log.truncate(0);
         }
+    }
+
+    // The read site of an evaluation of node `key` (`module << 32 | node`): its module, with RD_VAL when it
+    // computes a constant item's value (`val`) and RD_BODY when the node lies in a function body (the body
+    // arena, or past the declarations: a pinned body).
+    fn site_of(self: &Self, key: u64, val: bool) u32 {
+        let m = (key >> 32) as usize;
+        let n = key as NodeId;
+        let p = self.p();
+        let mut body = (n & NODE_BODY) != 0;
+        if !body && m < p.modules.len() && p.modules.at(m).has_ast {
+            body = (unsafe &*p.module_ast_const(m as ModuleId)).past_decls(n);
+        }
+        return m as u32 | pick(val, RD_VAL, 0) | pick(body, RD_BODY, 0);
+    }
+
+    // The function (`module << 32 | node`) whose body holds node `key` (`module << 32 | node`), u64::MAX when
+    // the node lies in no function's body or the item holding it is no function (an interface owns its
+    // members' default bodies): its evaluations count for the function's code alone (`note_key`).
+    fn owner_fn(self: &Self, key: u64) u64 {
+        let m = (key >> 32) as ModuleId;
+        if (self.site_of(key, false) & RD_BODY) == 0 {
+            return u64::MAX;
+        }
+        let it = gitems::owner_of(self.p(), m, key as NodeId);
+        if it == loader::ITEM_NONE {
+            return u64::MAX;
+        }
+        let item = self.p().idx().items.at(it as usize);
+        if item.kind != loader::ItemKind::IK_FUNCTION as u8 && item.kind != loader::ItemKind::IK_METHOD as u8 {
+            return u64::MAX;
+        }
+        return m as u64 << 32 | item.node as u64;
+    }
+
+    // The constant item (`module << 32 | node`) whose initializer is node `key` (`module << 32 | node`),
+    // else u64::MAX: the module's constant items, which a `static mut` is not, indexed on first use. Its
+    // value is the initializer's whole value: an evaluation of `key` counts by it (`val_note`).
+    fn init_of(self: &mut Self, key: u64) u64 {
+        let m = (key >> 32) as u32;
+        if !self.cinit_mods.contains(&m) {
+            self.cinit_mods.insert(m);
+            let p = self.p();
+            if p.sched.built && m as usize + 1 < p.idx().mod_items.len() && p.modules.at(m as usize).has_ast {
+                let a = unsafe &*p.module_ast_const(m as ModuleId);
+                for i in p.idx().mod_items[m as usize]..p.idx().mod_items[m as usize + 1] {
+                    let it = p.idx().items.at(i as usize);
+                    if it.kind != loader::ItemKind::IK_CONST as u8 || !a.valid(it.node) || a.at_const(it.node).kind != NodeKind::NODE_CONST {
+                        continue;
+                    }
+                    let cd = unsafe a.at_const(it.node).as_data.const_def;
+                    if !cd.is_static_mut && !cd.is_extern && cd.value != NODE_NONE {
+                        self.cinit.insert(m as u64 << 32 | cd.value as u64, m as u64 << 32 | it.node as u64);
+                    }
+                }
+            }
+        }
+        return switch self.cinit.get(&key) {
+            Some(k) => *k,
+            None => u64::MAX,
+        };
+    }
+
+    // Constant item value `key` (`module << 32 | node`, u64::MAX for none) computed (`ok`): `v` into `vals`
+    // with its hash (`val_hash`). A failure records nothing: one that holds fails the build, and one the
+    // schedule caused (a body not checked yet, a dropped attempt) is tried again.
+    fn val_note(self: &mut Self, key: u64, v: IVal, ok: bool) {
+        if self.vals == null || !ok || self.deferred || key == u64::MAX {
+            return;
+        }
+        let h = self.val_hash(v);
+        unsafe (*self.vals).push(key);
+        unsafe (*self.vals).push(h);
+    }
+
+    // The hash of value `v` and of every object it holds or points to, each numbered in the order a walk
+    // from `v` first meets it: kinds, payloads, string text, function identities, object shapes, and
+    // types by structure (`gitems::type_hash`), so that equal values hash equal whatever their ids.
+    fn val_hash(self: &Self, v: IVal) u64 {
+        let mut ord = Map::<u32, u32>::new();
+        let mut objs = Vector::<u32>::new();
+        let mut h = self.val_mix(0x6A09E667F3BCC909u64, v, &mut ord, &mut objs);
+        let mut k: usize = 0;
+        while k < objs.len() {
+            let o = self.obj_ptr(objs[k]);
+            k += 1;
+            if o == null {
+                h = vmix(h, 0xDEAD);
+                continue;
+            }
+            let ob = unsafe &*o;
+            h = vmix(h, ob.slots.len() as u64);
+            h = vmix(
+                h,
+                ob.is_enum as u64 | ob.heap as u64 << 8 | ob.clos as u64 << 16 | ob.item as u64 << 24 | ob.nargs as u64 << 32 | ob.dead as u64 << 40,
+            );
+            h = vmix(vmix(vmix(h, ob.uactive as u64), ob.dm as u64 << 32 | ob.dn as u64), ob.bytes ^ ob.esz << 40);
+            if ob.clos != 0 {
+                h = vmix(h, self.node_text(ob.dm, ob.dn));
+            }
+            h = gitems::type_hash(self.p(), ob.em, ob.et, h);
+            for i in 0..ob.nargs as usize {
+                h = gitems::type_hash(self.p(), unsafe ob.am[i], unsafe ob.at[i], h);
+            }
+            for i in 0..ob.slots.len() {
+                h = self.val_mix(h, ob.slots[i], &mut ord, &mut objs);
+            }
+        }
+        return h;
+    }
+
+    // `val_hash`'s step for value `v`: an object it holds or points to by its walk number.
+    fn val_mix(self: &Self, h: u64, v: IVal, ord: &mut Map<u32, u32>, objs: &mut Vector<u32>) u64 {
+        let mut x = gitems::type_hash(self.p(), v.tm, v.ty, vmix(h, v.kind));
+        if v.kind == IV_FLOAT {
+            return vmix(x, v.f.to_bits());
+        }
+        if v.kind == IV_STR {
+            let src = self.src_of(v.tm);
+            let s = (v.i >> 32) as usize;
+            let e = (v.i & 0xFFFFFFFF) as usize;
+            if s > e || e > src.len() {
+                return vmix(x, 0xDEAD);
+            }
+            return vmix(vmix(x, v.f.to_bits()), fnv(src.slice(s, e)));
+        }
+        if v.kind == IV_FN {
+            // A function of the body arena or past the declarations by its text too (`node_text`).
+            return vmix(vmix(x, v.i as u64), self.node_text((v.i >> 32) as ModuleId, v.i as NodeId));
+        }
+        let id = if v.kind == IV_OBJ {
+            v.i as u32
+        } else if v.kind == IV_PTR {
+            pv_obj(v)
+        } else {
+            0
+        };
+        if id == 0 {
+            return vmix(x, v.i as u64);
+        }
+        let n = switch ord.get(&id) {
+            Some(k) => *k,
+            None => {
+                let k = objs.len() as u32;
+                ord.insert(id, k);
+                objs.push(id);
+                k
+            },
+        };
+        x = vmix(x, n);
+        if v.kind == IV_PTR {
+            x = vmix(x, pv_off(v));
+        }
+        return x;
+    }
+
+    // The hash of the text of node `n` of module `m` when it lives in the body arena or past the
+    // declarations, whose numbering a body edit changes; else 0.
+    const fn node_text(self: &Self, m: ModuleId, n: NodeId) u64 {
+        if m as usize >= self.p().modules.len() || !self.p().modules.at(m as usize).has_ast {
+            return 0;
+        }
+        let a = unsafe &*self.p().module_ast_const(m);
+        if !a.valid(n) || (n & NODE_BODY) == 0 && !a.past_decls(n) {
+            return 0;
+        }
+        let sp = a.at_const(n).span;
+        let src = self.src_of(m);
+        if sp.start > sp.end || sp.end as usize > src.len() {
+            return 0;
+        }
+        return fnv(src.slice(sp.start as usize, sp.end as usize));
     }
 
     fn note_body_edge(self: &mut Self, m: ModuleId, fnode: NodeId) {
@@ -5090,7 +5340,6 @@ extend Interp {
     // references (`item_speculate`), so no copy of an aggregate is made for the caller.
     fn item_value_in(self: &mut Self, m: ModuleId, cnode: NodeId, spec: bool) IVal {
         let key = m as u64 << 32 | cnode as u64;
-        self.note_deps(key);
         switch self.item_memo.get(&key) {
             Some(v) => {
                 return *v;
@@ -5320,7 +5569,7 @@ extend Interp {
 
     // The isolated evaluation of constant `(m, cnode)` (`item_value_in`), its functions captured.
     fn item_eval(self: &mut Self, m: ModuleId, cnode: NodeId, key: u64, spec: bool) IVal {
-        let mk = self.rd_enter(key);
+        let mk = self.rd_enter(key, true);
         let r = self.item_eval_run(m, cnode, key, spec);
         self.rd_leave(key, mk);
         return r;
@@ -5357,6 +5606,7 @@ extend Interp {
             self.item_dead.insert(key, f);
         }
         self.trap_in_constfn = self.trap_in_constfn || tcf0;
+        self.val_note(key, r, ok);
         let mut fz = none();
         if ok && r.kind != IV_OBJ && r.kind != IV_PTR && r.kind != IV_NONE {
             self.item_memo.insert(key, r);
@@ -11337,6 +11587,9 @@ extend Interp {
     ) bool {
         self.eng_enter();
         let key = m as u64 << 32 | id as u64;
+        if self.fold_memo.contains_key(&key) {
+            self.note_deps(key);
+        }
         switch self.fold_memo.get(&key) {
             Some(i) => {
                 let ok = *i >= 0;
@@ -11351,11 +11604,15 @@ extend Interp {
             None => {},
         }
         self.eval_reset(m);
+        let ik = self.init_of(key);
+        let mk = self.rd_enter(key, ik != u64::MAX);
         self.ev_depth += 1;
         self.ndepth += 1;
         let v = self.run_root(m, id);
         self.ndepth -= 1;
         self.ev_depth -= 1;
+        self.val_note(ik, v, !self.failed && v.kind != IV_NONE);
+        self.rd_leave(key, mk);
         let mut r = FoldRow { leaves: Vector::<Leaf>::new(), bytes: Vector::<u8>::new() };
         let ok = !self.failed && !self.deferred && self.flatten(v, 0, &mut r);
         self.failed = false;
@@ -11517,7 +11774,7 @@ extend Interp {
 
     // `eval_g` past its memo: the fold itself, isolated unless `top`, its functions captured.
     fn eval_g_run(self: &mut Self, m: ModuleId, id: NodeId, key: u64, top: bool) IVal {
-        let mk = self.rd_enter(key);
+        let mk = self.rd_enter(key, self.init_of(key) != u64::MAX);
         let v = self.eval_g_fold(m, id, key, top);
         self.rd_leave(key, mk);
         return v;
@@ -11536,6 +11793,7 @@ extend Interp {
         let v = self.run_root(m, id);
         self.ndepth -= 1;
         self.ev_depth -= 1;
+        self.val_note(self.init_of(key), v, !self.failed && v.kind != IV_NONE);
         switch iso {
             Some(s) => {
                 self.iso_leave(s, false, true);
@@ -11590,7 +11848,10 @@ extend Interp {
         }
         let row = self.lane_row(key, m, id, env);
         let lr = *self.lane_rows.at(row as usize);
+        // The functions a node's lists ran, under any bindings, count wherever one of them answers.
+        let rk = m as u64 << 32 | id as u64;
         if lr.ok {
+            self.note_deps(rk);
             for k in 0..lr.vn {
                 out.push(self.lane_pool[(lr.v0 + k) as usize]);
             }
@@ -11598,7 +11859,9 @@ extend Interp {
             return 0;
         }
         let n0 = out.len();
+        let mk = self.rd_enter(rk, false);
         let st = self.eval_lanes_at(m, id, env, out, row);
+        self.rd_leave(rk, mk);
         if st == 0 && !self.deferred {
             let v0 = self.lane_pool.len() as u32;
             for k in n0..out.len() {
@@ -12110,9 +12373,10 @@ extend Interp {
         self.eval_reset(m);
         self.ememo.insert(key, IVal { kind: EV_EVALUATING, tm: 0, ty: TYPE_NONE, i: 0, f: 0.0 });
         self.ev_depth += 1;
-        let mk = self.rd_enter(key);
+        let mk = self.rd_enter(key, self.init_of(key) != u64::MAX);
         let mut v = self.run_root(m, id);
         self.rd_leave(key, mk);
+        self.val_note(self.init_of(key), v, !self.failed && v.kind != IV_NONE);
         self.ev_depth -= 1;
         if !self.failed && v.kind != IV_NONE && self.keep_view == null {
             self.whole.insert(key);

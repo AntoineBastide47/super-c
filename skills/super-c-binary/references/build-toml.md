@@ -117,7 +117,8 @@ end); `loop_budgets` in `src/driver/emit.spc` holds the budgets. `-march=C` is `
 A build tree records the proofs that held (`__sc_prove`, `prove_cached` in `src/driver/emit.spc`): one
 key per module whose obligations all held, over the module's source, the shapes (`tuc::Shapes`: the
 text outside the function bodies) of every module it imports or names (transitively), the functions
-the type check's evaluations ran for each of those modules (`tuc::ce_sites`: a constant's value), the
+the type check's evaluations ran for each of those modules and the values they computed for its
+constants (`tuc::ce_sites`), the
 prelude's sources, the bodies the build keeps of the module and their recursion components, the
 compiler identity, the target, the architecture, the level and the flags, and outside std `prove-steps`. Each key's `@d` lines list
 the functions of other modules whose bodies its proofs read (`prv::check_kept`: a callee's parameter

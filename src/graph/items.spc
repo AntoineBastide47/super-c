@@ -1129,6 +1129,10 @@ fn decl_key(p: &loader::Package, sps: &Vector<Spans>, c: &mut Cache, m: usize, n
     if it != loader::ITEM_NONE {
         return p.sched.key[it as usize];
     }
+    // Outside the index's spans (`type_hash`): by its node, which a body edit keeps.
+    if sps.len() == 0 {
+        return mix(fnv(&p.modules.at(m).path), node);
+    }
     let a = p.modules.at(m).ast.get_ref();
     if !a.valid(node) {
         return 0;
@@ -1141,13 +1145,21 @@ fn decl_key(p: &loader::Package, sps: &Vector<Spans>, c: &mut Cache, m: usize, n
     return mix(p.sched.key[ow as usize], s - c.s);
 }
 
+/// `ty_hash` of type `t` of module `m` with the index's item keys but none of its spans: a declaration
+/// that is no item counts by its module and node.
+pub(package) fn type_hash(p: &loader::Package, m: ModuleId, t: TypeId, h: u64) u64 {
+    let sps = Vector::<Spans>::new();
+    let mut c = cache_none();
+    return ty_hash(p, &sps, &mut c, m, t, h, 0);
+}
+
 // Structural type hash: kind, qualifier, then the payload by kind; nominal types through
 // `decl_key`, instances through their base and arguments, arrays with their length.
 fn ty_hash(p: &loader::Package, sps: &Vector<Spans>, c: &mut Cache, m: ModuleId, t: TypeId, mut h: u64, depth: u32) u64 {
     if t == TYPE_NONE || depth > 32 {
         return mix(h, 0xFF);
     }
-    let a = p.modules.at(m as usize).ast.get_ref();
+    let a = unsafe &*p.module_ast_const(m);
     let ty = *a.type_at(t);
     let k = ty.kind;
     h = mix(mix(h, k as u64), ty.qualifier);

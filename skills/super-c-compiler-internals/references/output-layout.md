@@ -349,11 +349,14 @@ is rewritten).
   type-need row (`RK_TNEED`: its sorted distinct keys as word pairs), array wrapper
   requests (`RK_WRAP`) and result carrier requests (`RK_PACK`); after the sections, per
   module its held record (`lir::hold`: what its own object gives the LIR optimization of
-  the other units), under its key and native key; format version 18. A module's key hashes its own
+  the other units), under its key and native key; format version 19. A module's key hashes its own
   source, the functions the type check's evaluations ran for it and for each module of its import
   closure (`tuc::ce_sites` over `Package.ce_reads` by site: the module whose code or declarations the
   value reaches, `Interp::read_site`; the prelude image keeps the prelude check's), each with its
-  text's hash, those whose site is not known in every key, the shapes of the other modules of its
+  text's hash, and the values they computed for the constants of those modules (`Package.ce_vals`:
+  a constant counts by its value, not by the functions computing it ran; an importer reads only the
+  evaluations outside the module's function bodies, those inside a body count for that function,
+  `Package.ce_breads`), those whose site is not known in every key, the shapes of the other modules of its
   import closure (`tuc::Shapes`: their text outside the blocks
   of the bodies only calls read, generic, `const fn` and interface-default bodies included, as
   tokens, and the kinds of their declaration nodes, `Ast.decl_end`), the bounds checks the prover
@@ -363,7 +366,10 @@ is rewritten).
   unit by its text, its module's closure shapes, its declaration's id and its line: an inlined copy
   spells its locations). Each section starts with the
   functions its bodies call and what it read of each (`tuc::dep_hash`: a body the Core IR inliner
-  may copy and its line, the capture facts, the coroutine and cancellation marks, the proved checks); a changed
+  may copy, with its line for a feature clone, which keeps its own locations, where a splice takes the
+  call's, and what the evaluations inside it ran, `tuc::body_evals`; what the evaluations computed for
+  its module's declarations; the capture facts, the coroutine and cancellation marks, the proved
+  checks); a changed
   one makes the section miss. The image's header holds each module's text and token hashes, so an unchanged
   module's text is not lexed again.
   A replayed tree must match a `SC_NO_TU_CACHE=1` tree byte for byte after an edit
@@ -373,7 +379,10 @@ is rewritten).
   `tu_cache_replays_an_importer_across_a_generic_body_edit` the pinned bodies,
   `tu_cache_follows_what_an_optimized_module_reaches` the reach hashes,
   `tu_cache_follows_the_line_of_an_inlined_callee` the lines,
+  `tu_cache_replays_a_caller_across_a_line_move_of_a_spliced_callee` a splice's,
   `tu_cache_follows_the_functions_a_constant_runs` the evaluations' reads by site,
+  `tu_cache_keys_a_constant_by_its_value` the constant values,
+  `tu_cache_follows_what_a_copied_body_evaluates` the evaluations inside a body,
   `tu_cache_follows_the_bounds_checks_the_prover_removed` the proved checks,
   `proof_record_follows_the_callee_bodies_a_proof_reads` the proof record's `@d` lines and
   `native_objects_are_reused_by_their_input` the objects' content keys).
