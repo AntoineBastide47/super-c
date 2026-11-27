@@ -1,0 +1,210 @@
+// Content hashes of the LIR: a symbol, a body or a data definition by the spellings of what it names, so
+// a hash means the same in any build. The keys of the native objects (`driver::emit::nat_piece_key`) and of
+// the optimizer's results (`lir::ocache`) hash with them.
+import lir::ir as *;
+
+// A 64-bit finalizer (SplitMix64's).
+pub(package) const fn splitmix(x: u64) u64 {
+    let mut z = x.wrapping_add(0x9E3779B97F4A7C15u64);
+    z = (z ^ z >> 30).wrapping_mul(0xBF58476D1CE4E5B9u64);
+    z = (z ^ z >> 27).wrapping_mul(0x94D049BB133111EBu64);
+    return z ^ z >> 31;
+}
+
+/// A 128-bit content hash in two independent lanes: a collision would link stale code.
+pub(package) struct Hash128 {
+    pub(package) a: u64,
+    pub(package) b: u64,
+}
+
+extend Hash128 {
+    pub(package) const fn w(self: &mut Self, v: u64) {
+        let x = (self.a ^ v).wrapping_mul(0x9E3779B97F4A7C15u64);
+        self.a = x ^ x >> 29;
+        self.b = (self.b.rotate_left(23) ^ v).wrapping_mul(0xFF51AFD7ED558CCDu64).wrapping_add(v);
+    }
+
+    // `n` bytes at `p`, after their count.
+    pub(package) const fn bytes(self: &mut Self, p: *const u8, n: usize) {
+        self.w(n as u64);
+        let mut i: usize = 0;
+        while i + 8 <= n {
+            let mut v: u64 = 0;
+            for k in 0..8usize {
+                v = v | (unsafe p[i + k]) as u64 << (8 * k) as u64;
+            }
+            self.w(v);
+            i += 8;
+        }
+        let mut v: u64 = 0;
+        for k in i..n {
+            v = v | (unsafe p[k]) as u64 << (8 * (k - i)) as u64;
+        }
+        self.w(v);
+    }
+
+    pub(package) const fn s(self: &mut Self, t: str) {
+        self.bytes(t.ptr(), t.len());
+    }
+
+    // `n` 32-bit words at `p`, after their count.
+    pub(package) const fn u32s(self: &mut Self, p: *const u32, n: usize) {
+        self.w(n as u64);
+        let mut i: usize = 0;
+        while i + 1 < n {
+            self.w((unsafe p[i]) as u64 | (unsafe p[i + 1]) as u64 << 32);
+            i += 2;
+        }
+        if i < n {
+            self.w(unsafe p[i]);
+        }
+    }
+
+    pub(package) const fn u64s(self: &mut Self, v: &Vector<u64>) {
+        self.w(v.len() as u64);
+        for k in 0..v.len() {
+            self.w(v[k]);
+        }
+    }
+
+    pub(package) const fn key(self: &Self) u128 {
+        return splitmix(self.a) as u128 << 64 | splitmix(self.b ^ self.a.rotate_left(32));
+    }
+}
+
+// The derived hashes of the records hashed whole (`Cpu`).
+extend Hash128 as Hasher {
+    fn write(self: &mut Self, bytes: []u8) {
+        self.bytes(bytes.ptr, bytes.len);
+    }
+
+    fn finish(self: &Self) u64 {
+        return (self.key() >> 64) as u64;
+    }
+}
+
+// The hashes below take every field of these records: a field added to one is added there. A body's size
+// is a 64-bit host's (its tables hold pointers).
+static_assert(sizeof(Sym) == 56, "sym_hash hashes every field of a symbol");
+static_assert(sizeof(usize) != 8 || sizeof(Body) == 416, "body_hash hashes every field of a body");
+static_assert(sizeof(DataDef) == 24, "data_hash hashes every field of a data definition");
+static_assert(sizeof(Reloc) == 16, "data_hash hashes every field of a relocation");
+static_assert(sizeof(Slot) == 8, "body_hash hashes every field of a slot");
+static_assert(sizeof(Loc) == 12, "body_hash hashes every field of a location");
+static_assert(sizeof(Scope) == 12, "body_hash hashes every field of a scope");
+static_assert(sizeof(Inst) == 16, "body_hash hashes an instruction as four words");
+static_assert(sizeof(Block) == 16, "body_hash hashes a block as four words");
+
+// Symbol `s` of `pk` as a reference shows it to the code generators: its spelling, kind, linkage, C-library
+// mark, a function's kept mark where it decides the call's convention (not an extern binding's: `win64`) and
+// section; whether the program defines it (`Package::defines`, the same in a build that replays its unit):
+// for a function only where its spelling may name a C function (`intrin`, an `__sc_x_` alias: a C-library
+// or kept one), for data always.
+pub(package) const fn sym_ref(h: &mut Hash128, pk: &Package, s: u32) {
+    let y = pk.syms[s as usize];
+    let nm = pk.spell(y.name);
+    h.s(nm);
+    let undef = !pk.defines(s);
+    let named = y.kind != SK_FUNC || y.ext || y.used || nm.starts_with("__sc_x_");
+    let kept = y.used && !y.ext && y.kind == SK_FUNC;
+    h.w(y.kind as u64 | y.linkage as u64 << 8 | y.ext as u64 << 16 | kept as u64 << 17 | (named && undef) as u64 << 18);
+    if y.sect == NONE {
+        h.w(0xFFFFFFFFFFFFFFFFu64);
+    } else {
+        h.s(pk.spell(y.sect));
+    }
+}
+
+// Symbol `s` of `pk` whole, as the object that defines it or copies it reads it: its spelling and every
+// fact, its section by spelling and its parameters' byte ranges (`Sym.span`); its definition and
+// signature only as present or not.
+pub(package) const fn sym_hash(h: &mut Hash128, pk: &Package, s: u32) {
+    let y = pk.syms[s as usize];
+    h.s(pk.spell(y.name));
+    h.w(
+        y.kind as u64 | y.linkage as u64 << 8 | y.fx as u64 << 16 | y.alloc as u64 << 24 | y.used as u64 << 32 | y.noinline as u64 << 33 | y.always as u64 << 34 | y.cold as u64 << 35 | y.sec as u64 << 36 | y.own as u64 << 37 | y.internal as u64 << 38 | y.ext as u64 << 39 | (y.unit != NONE) as u64 << 40 | (y.def != NONE) as u64 << 41 | (y.sig != NONE) as u64 << 42,
+    );
+    h.w(y.esc);
+    h.w(y.wargs);
+    if y.sect == NONE {
+        h.w(0xFFFFFFFFFFFFFFFFu64);
+    } else {
+        h.s(pk.spell(y.sect));
+    }
+    if y.span == NONE {
+        h.w(0xFFFFFFFFFFFFFFFFu64);
+    } else {
+        let n = pk.spans[y.span as usize] as usize;
+        for k in 0..n + 1 {
+            h.w(pk.spans[y.span as usize + k]);
+        }
+    }
+}
+
+// Body `b` of `pk`, every table, with the symbols it names (into `refs` too: `sym_ref`, or only their
+// spellings without `facts`), its messages and its lines' files by spelling.
+pub(package) fn body_hash(h: &mut Hash128, pk: &Package, b: &Body, facts: bool, refs: &mut Vector<u32>) {
+    h.u32s(b.insts.as_ptr() as *const u32, 4 * b.insts.len());
+    h.u32s(b.locs.as_ptr(), b.locs.len());
+    h.u32s(b.blocks.as_ptr() as *const u32, 4 * b.blocks.len());
+    h.bytes(b.params.as_ptr(), b.params.len());
+    h.u32s(b.pool.as_ptr(), b.pool.len());
+    h.u64s(&b.words);
+    h.w(b.slots.len() as u64);
+    for k in 0..b.slots.len() {
+        h.w(b.slots[k].size as u64 | b.slots[k].align_log2 as u64 << 32);
+    }
+    h.w(b.syms.len() as u64);
+    for k in 0..b.syms.len() {
+        if facts {
+            sym_ref(h, pk, b.syms[k]);
+        } else {
+            h.s(pk.spell(pk.syms[b.syms[k] as usize].name));
+        }
+        refs.push(b.syms[k]);
+    }
+    h.w(b.msgs.len() as u64);
+    for k in 0..b.msgs.len() {
+        h.s(pk.spell(pk.msgs[b.msgs[k] as usize]));
+    }
+    // Entry 0 is "no location": no line row names it (`place::row`), and its file is any.
+    h.w(b.lines.len() as u64);
+    for k in 1..b.lines.len() {
+        let l = b.lines[k];
+        if l.file as usize < pk.files.len() {
+            h.s(pk.spell(pk.files[l.file as usize]));
+        } else {
+            h.w(l.file);
+        }
+        h.w(l.line as u64 | l.col as u64 << 32);
+    }
+    h.u32s(b.inl.as_ptr(), b.inl.len());
+    h.w(b.sig);
+    h.u32s(b.refs.as_ptr(), b.refs.len());
+    h.u64s(&b.owned);
+    h.w(b.bools);
+    h.u64s(&b.ranges);
+    h.w(b.fmath as u64 | b.ct as u64 << 8 | b.naked as u64 << 9);
+    h.w(b.scopes.len() as u64);
+    for k in 0..b.scopes.len() {
+        let c = b.scopes[k];
+        h.w(c.site as u64 | c.group as u64 << 32);
+        h.w(c.root);
+    }
+    b.cpu.hash_into(h);
+}
+
+// Data definition `d` of `pk`: its facts, bytes and relocations (their targets into `refs` too).
+pub(package) fn data_hash(h: &mut Hash128, pk: &Package, d: u32, refs: &mut Vector<u32>) {
+    let dd = pk.data[d as usize];
+    h.w(dd.size as u64 | dd.align_log2 as u64 << 32 | dd.readonly as u64 << 40);
+    h.bytes(unsafe (pk.bytes.as_ptr() + dd.bytes as usize), dd.nbytes as usize);
+    h.w(dd.nrelocs);
+    for r in dd.relocs..dd.relocs + dd.nrelocs {
+        let x = pk.relocs[r as usize];
+        h.w(x.offset);
+        h.w(x.addend as u64);
+        sym_ref(h, pk, x.sym);
+        refs.push(x.sym);
+    }
+}

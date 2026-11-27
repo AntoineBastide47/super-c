@@ -23,12 +23,13 @@ The gate's form (`ci/gate.sh`, `ci/contract.sh`):
    at the same output path with the same options.
 4. Compare the two native binaries with `cmp`. Generation two then runs the worker-count
    identity checks for C emission and native objects. Tree comparisons exclude only
-   `CONTRACT_NONDET_FILES` (`.tu_cache`).
+   `CONTRACT_NONDET_FILES` (`.tu_cache`, `.opt_cache`).
 
 The per-TU cache header hashes the running compiler's content (`header_hash` in
 `src/driver/tuc.spc`, `compiler_id` in `src/driver/util.spc`), so `.tu_cache` differs
-between two generations by construction. Exclude it, or set `SC_NO_TU_CACHE=1` for both
-generations: then the file is not written and the diff needs no exclusion. Any other
+between two generations by construction; so does the optimizer's cache beside it
+(`.opt_cache`, its settings hash). Exclude them, or set `SC_NO_TU_CACHE=1` for both
+generations: then the files are not written and the diff needs no exclusion. Any other
 difference is a semantic regression unless the contract itself is intentionally changed.
 
 ## Absolute Paths in the Emitted Tree
@@ -38,7 +39,7 @@ relative when the included file and the tree lie below the working directory, an
 otherwise (`include_name`); the content hash of `__sc_fwd.h` in `__sc_manifest` follows them.
 
 - **Gen-1 vs gen-2, or an A/B of two compilers, in one tree:** diff everything (minus
-  `.tu_cache` when the TU cache is on). The out-dir does not change the emitted tree.
+  `.tu_cache` and `.opt_cache` when the TU cache is on). The out-dir does not change the emitted tree.
 - **Two copies of the repository:** `std`/`ffi` lie inside each copy, so the trees are equal. A
   `std`/`ffi` outside the working directory is named by its absolute path: compare such builds
   only with the same `std`/`ffi` root.
@@ -52,7 +53,7 @@ otherwise (`include_name`); the content hash of `__sc_fwd.h` in `__sc_manifest` 
 | Missing or extra function | Dead code elimination changed by optimization |
 | Different constant values | Compile-time evaluation order dependency |
 | Different line/column in emitted comments | Formatter or emitter position tracking changed |
-| Only `.tu_cache` differs | Per-TU cache on and not excluded |
+| Only `.tu_cache` or `.opt_cache` differs | Per-TU cache on and not excluded |
 | Path-only diffs in `__sc_fwd.h`, `__sc_manifest` | Builds used different `std`/`ffi` roots outside the working directory |
 
 ## Prevention

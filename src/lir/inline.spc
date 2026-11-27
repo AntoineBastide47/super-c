@@ -5,11 +5,12 @@
 // holds the rest of the caller's block, the result as its parameter. The optimizer then forwards the
 // parameters of the blocks with one predecessor and merges the blocks a jump alone enters.
 //
-// `lir::opt::optimize` inlines callees first: a body splices the bodies of its callees as they are after
+// `lir::run::optimize` inlines callees first: a body splices the bodies of its callees as they are after
 // their own inlining and optimization.
 import lir::ir as *;
 import lir::eval as le;
 import lir::verify as lv;
+import lir::ocache as oc;
 import ast::ast as ast;
 
 /// A caller takes no more callees past CALLER_MAX instructions, but the ones no bigger than their call.
@@ -515,35 +516,37 @@ extend Inliner {
         };
     }
 
-    /// Inline into `c`, body `ci` of `bodies`, the calls of the bodies of a lower `level` that `ok` marks
+    /// Inline into `c`, body `ci`, the calls of the bodies of a lower `level` whose inliner facts allow it
     /// (`IL_*` facts, `facts` under `bu`; read for those only: a body of another level may be in the works),
     /// a body with a `unit`
-    /// (per body: its unit when the unit keeps its bodies, else NONE) into a body of that unit only.
-    /// Whether any inlined.
+    /// (per body: its unit when the unit keeps its bodies, else NONE) into a body of that unit only. The
+    /// other bodies and their facts come from `rd`, which notes each read (`oc::Reads`). Whether any inlined.
     pub(package) fn run(
         self: &mut Self,
         pk: &Package,
-        bodies: *const Body,
-        ok: &Vector<u8>,
+        rd: &oc::Reads,
         level: &Vector<u32>,
         unit: &Vector<u32>,
         ci: u32,
         bu: Budget,
         c: &mut Body,
     ) bool {
-        if !self.plan(pk, bodies, ok, level, unit, ci, bu, c) {
+        if !self.plan(pk, rd, level, unit, ci, bu, c) {
             return false;
+        }
+        for q in 0..self.sites.len() {
+            rd.copied(self.sites[q].callee);
         }
         // Into the spare body, which then holds the caller's old tables for the next call: their buffers
         // are reused, not freed and grown again.
         let mut o = replace(&mut self.spare, Body::empty());
-        self.build(bodies, c, &mut o);
+        self.build(rd, c, &mut o);
         // A caller that chooses its run-time copies before its own code runs that code for the build's
         // features: so does the copy of a callee with such a choice, without it.
         let _ = dispatch_of(pk, c, false, &mut self.disp);
         for q in 0..ast::pick(self.disp.len() != 0, self.sites.len(), 0) {
             let s = self.sites[q];
-            let e = unsafe &*(bodies + s.callee as usize);
+            let e = rd.body(s.callee);
             let _ = dispatch_of(pk, e, false, &mut self.disp);
             let _ = strip_checks(&mut o, s.bbase + check_block(e), self.disp.len());
         }
@@ -556,8 +559,7 @@ extend Inliner {
     fn plan(
         self: &mut Self,
         pk: &Package,
-        bodies: *const Body,
-        ok: &Vector<u8>,
+        rd: &oc::Reads,
         level: &Vector<u32>,
         unit: &Vector<u32>,
         ci: u32,
@@ -585,13 +587,18 @@ extend Inliner {
                 } else {
                     NONE
                 };
-                if callee == NONE || self.only.len() != 0 && !self.only[i as usize] || level[callee as usize] >= level[ci as usize] || (ok[callee as usize] & IL_OK) == 0 || unit[callee as usize] != NONE && unit[callee as usize] != unit[ci as usize] {
+                if callee != NONE && (self.only.len() == 0 || self.only[i as usize]) {
+                    rd.call(c.syms[t.a as usize]);
+                }
+                if callee == NONE || self.only.len() != 0 && !self.only[i as usize] || level[callee as usize] >= level[ci as usize] || (rd.facts(
+                    callee,
+                ) & IL_OK) == 0 || unit[callee as usize] != NONE && unit[callee as usize] != unit[ci as usize] {
                     self.cmap[i as usize] = ni;
                     ni += 1;
                     continue;
                 }
-                let e = unsafe &*(bodies + callee as usize);
-                let f = ok[callee as usize];
+                let e = rd.body(callee);
+                let f = rd.facts(callee);
                 // A callee no bigger than its call (a field read, a checked index whose failure path is
                 // rare: `IL_CHEAP`) adds at most SHRINK's instructions per call the caller holds: CALLER_MAX
                 // does not stop it. A failure path takes forwarders alone.
@@ -669,9 +676,9 @@ extend Inliner {
     }
 
     // The new body into `o`, in the numbering `plan` chose.
-    fn build(self: &mut Self, bodies: *const Body, c: &Body, o: &mut Body) {
+    fn build(self: &mut Self, rd: &oc::Reads, c: &Body, o: &mut Body) {
         o.clear();
-        self.reserve(bodies, c, o);
+        self.reserve(rd, c, o);
         o.pool.extend_copy(&c.pool);
         o.words.extend_copy(&c.words);
         o.slots.extend_copy(&c.slots);
@@ -712,7 +719,7 @@ extend Inliner {
                     let s = self.sites[si];
                     si += 1;
                     let t = c.insts[i as usize];
-                    let e = unsafe &*(bodies + s.callee as usize);
+                    let e = rd.body(s.callee);
                     // The part before the call jumps to the copy's entry with the call's arguments.
                     self.args.truncate(0);
                     for q in 0..t.aux as u32 {
@@ -774,7 +781,7 @@ extend Inliner {
     // sites' own `lines` entries), so that no copy grows a table by doubling. The instruction, block,
     // parameter and pool tables take a quarter more: the first walk adds constants and hoisted copies, the
     // loop passes preheaders, and a full table would double for those few.
-    fn reserve(self: &Self, bodies: *const Body, c: &Body, o: &mut Body) {
+    fn reserve(self: &Self, rd: &oc::Reads, c: &Body, o: &mut Body) {
         let mut pool = c.pool.len();
         let mut words = c.words.len();
         let mut slots = c.slots.len();
@@ -783,7 +790,7 @@ extend Inliner {
         let mut msgs = c.msgs.len();
         for x in 0..self.sites.len() {
             let s = self.sites[x];
-            let e = unsafe &*(bodies + s.callee as usize);
+            let e = rd.body(s.callee);
             // The jump's edge passes the call's arguments; a `ret`, a block's terminator, passes one value.
             pool += e.pool.len() + 2 + c.insts[s.inst as usize].aux as usize + 3 * e.blocks.len();
             words += e.words.len();

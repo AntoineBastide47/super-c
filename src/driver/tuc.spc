@@ -31,9 +31,10 @@ import build_system::ext as ext;
 import lir::ct as lct;
 import lexer::lexer as lex;
 import graph::instances as ig;
+import lir::ocache as oc;
 
 const TUC_MAGIC: u32 = 0x53435455; // "UTCS" little-endian spells SCTU on disk
-const TUC_VER: u32 = 19;
+const TUC_VER: u32 = 21;
 
 const fn fnv_mix(h: u64, v: u64) u64 {
     let mut x = h;
@@ -110,6 +111,8 @@ pub(package) struct Tuc {
     // follow them in its file (`image_begin`).
     pub(package) out: String,
     pub(package) path: String,
+    // The directory of the optimizer's results (`lir::ocache`), beside the image.
+    pub(package) opt: String,
     // Scratch of the live section `sec_rec` writes, reused across sections.
     pub(package) tt: TtRec,
     pub(package) xs: Vector<u32>,
@@ -1019,6 +1022,7 @@ pub(package) fn tuc_setup(
         hnat: Vector::<u64>::new(),
         out: String::new(),
         path: String::new(),
+        opt: String::new(),
         tt: tt_new(),
         xs: Vector::<u32>::new(),
         sat: Vector::<u32>::new(),
@@ -1040,6 +1044,9 @@ pub(package) fn tuc_setup(
         let mut old = String::from_str(gen_root);
         old.push_str("/.tu_cache");
         let _ = fs::unlink(&old);
+        old.truncate(gen_root.len());
+        old.push_str("/.opt_cache");
+        oc::remove(&old);
         return t;
     }
     t.hdr = header_hash(p, target);
@@ -1048,6 +1055,8 @@ pub(package) fn tuc_setup(
     }
     t.path.push_str(gen_root);
     t.path.push_str("/.tu_cache");
+    t.opt.push_str(gen_root);
+    t.opt.push_str("/.opt_cache");
     t.raw = (switch loader::read_file(&t.path) {
         Some(s) => s,
         None => String::new(),

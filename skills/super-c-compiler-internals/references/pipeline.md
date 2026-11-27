@@ -78,7 +78,8 @@ syntax_done               -- the front end's data after its last reader: the lin
   |                          (unless a later stage reads them) every module's syntax and source,
   |                          the index, the item schedule and the build's evaluator, then
   |                          Global::trim gives the freed pages back (core-ir-publication.md)
-lir_stage                 -- the LIR optimizer (opt-level > 0), each module's held record into the
+lir_stage                 -- the LIR optimizer (opt-level > 0; a job takes an earlier build's result
+  |                          when it reads the same, lir::ocache), each module's held record into the
   |                          next per-TU cache image, the constant-time check of every body and
   |                          the removal of the secret marks (lir::ct), with --emit-c the checked
   |                          @constant_time bodies (cemit::BK_CT) compiled by the native backend

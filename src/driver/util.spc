@@ -704,7 +704,11 @@ fn prune_dir(dir: &mut String, keep: &Set<str>) {
     // Bounded by the entries of the directory; a read error ends the walk, as the end does.
     while let Some(Ok(e)) = d.next() {
         // Only generated .c/.h translation units and native objects are ours to prune. Such a name is a
-        // file (a module directory name has no dot), so only other names cost a stat.
+        // file (a module directory name has no dot), so only other names cost a stat; a hidden entry is a
+        // cache (`.opt_cache`), which keeps its own.
+        if e.name.starts_with(".") {
+            continue;
+        }
         let unit = e.name.ends_with(".c") || e.name.ends_with(".h") || e.name.ends_with(".o");
         dir.push_byte(b'/');
         dir.push_str(e.name);

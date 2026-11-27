@@ -7,6 +7,7 @@ import lir::print as lprint;
 import lir::parse as lparse;
 import lir::eval as leval;
 import lir::opt as lopt;
+import lir::run as lrun;
 import lir::inline as il;
 import lir::loops as lu;
 
@@ -42,7 +43,7 @@ fn optimized_sve(text: str, bu: lu::Budgets, fma: bool, fm: u8, vpred: bool, rt:
     after.sve_byte = rt;
     after.fmath = fm;
     let none = Vector::<bool>::new();
-    lopt::optimize(&mut after, &none, lopt::Config { inline: il::SPEED, loops: bu });
+    lrun::optimize(&mut after, &none, lopt::Config { inline: il::SPEED, loops: bu });
     let mut v = verify::Verifier::new();
     for i in 0..after.syms.len() {
         let s = after.syms[i];
@@ -2450,7 +2451,7 @@ b3:
     let mut away = lparse::parse(src, &mut err).unwrap();
     away.vround_away = true;
     let kept = Vector::<bool>::new();
-    lopt::optimize(&mut away, &kept, lopt::Config { inline: il::SPEED, loops: VECTOR });
+    lrun::optimize(&mut away, &kept, lopt::Config { inline: il::SPEED, loops: VECTOR });
     let ka = text_of(&away, "rd");
     assert(ka.contains("vop.round_even.num.v4f32") && !ka.contains("vop.trunc"), ka.as_str());
     assert_eq(run_value(&away, "drive", none), want);
@@ -3063,7 +3064,7 @@ b6:
         let b = q.unwrap();
         let mut a = lparse::parse(&src, &mut err).unwrap();
         let none = Vector::<bool>::new();
-        lopt::optimize(&mut a, &none, lopt::Config { inline: il::SPEED, loops: jam });
+        lrun::optimize(&mut a, &none, lopt::Config { inline: il::SPEED, loops: jam });
         let mut v = verify::Verifier::new();
         for i in 0..a.syms.len() {
             let s = a.syms[i];
@@ -3188,7 +3189,7 @@ b3:
     let mut a = lparse::parse(src, &mut err).unwrap();
     a.cpu.vector = 32;
     let none = Vector::<bool>::new();
-    lopt::optimize(&mut a, &none, lopt::Config { inline: il::SPEED, loops: VECTOR });
+    lrun::optimize(&mut a, &none, lopt::Config { inline: il::SPEED, loops: VECTOR });
     let mut v = verify::Verifier::new();
     for i in 0..a.syms.len() {
         let s = a.syms[i];
@@ -3636,7 +3637,7 @@ b3:
     let mut a = lparse::parse(src, &mut err).unwrap();
     a.pairs = true;
     let none = Vector::<bool>::new();
-    lopt::optimize(&mut a, &none, lopt::Config { inline: il::SPEED, loops: FIN });
+    lrun::optimize(&mut a, &none, lopt::Config { inline: il::SPEED, loops: FIN });
     let mut v = verify::Verifier::new();
     assert(v.check(&a, "sum", &a.bodies[a.syms[a.find_symbol("sum") as usize].def as usize]), v.err.as_str());
     let s = text_of(&a, "sum");
@@ -4401,7 +4402,7 @@ fn optimized_stepping(text: str, bu: lu::Budgets) (Package, Package) {
     let mut after = lparse::parse(text, &mut err).unwrap();
     after.postinc = true;
     let none = Vector::<bool>::new();
-    lopt::optimize(&mut after, &none, lopt::Config { inline: il::SPEED, loops: bu });
+    lrun::optimize(&mut after, &none, lopt::Config { inline: il::SPEED, loops: bu });
     let mut v = verify::Verifier::new();
     for i in 0..after.syms.len() {
         let s = after.syms[i];
@@ -4708,7 +4709,7 @@ fn optimized_min(text: str, bu: lu::Budgets, vector: u32, vops: u8, accs: u32, n
         after.vec_sumw = 0;
     }
     let none = Vector::<bool>::new();
-    lopt::optimize(&mut after, &none, lopt::Config { inline: il::SPEED, loops: bu });
+    lrun::optimize(&mut after, &none, lopt::Config { inline: il::SPEED, loops: bu });
     let mut v = verify::Verifier::new();
     for i in 0..after.syms.len() {
         let s = after.syms[i];
@@ -6000,7 +6001,7 @@ data @ix size 48 align 3 bytes 0300000000000000070000000500000001000000060000000
         after.vops = VOPS_ALL;
         after.lane_insert = ins;
         let none = Vector::<bool>::new();
-        lopt::optimize(&mut after, &none, lopt::Config { inline: il::SPEED, loops: NO_LOOPS });
+        lrun::optimize(&mut after, &none, lopt::Config { inline: il::SPEED, loops: NO_LOOPS });
         let mut v = verify::Verifier::new();
         let gb = after.syms[after.find_symbol("g") as usize].def;
         assert(v.check(&after, "g", &after.bodies[gb as usize]), v.err.as_str());
@@ -6026,7 +6027,7 @@ data @ix size 48 align 3 bytes 0300000000000000070000000500000001000000060000000
     whole.lane_insert = false;
     whole.gather_bytes = 32;
     let none = Vector::<bool>::new();
-    lopt::optimize(&mut whole, &none, lopt::Config { inline: il::SPEED, loops: NO_LOOPS });
+    lrun::optimize(&mut whole, &none, lopt::Config { inline: il::SPEED, loops: NO_LOOPS });
     let t = text_of(&whole, "g");
     assert(t.contains("gather_unchecked.v8i32") && !t.contains("gather_unchecked.v4i32"), t.as_str());
     for n in [0u64, 5, 1000] {
@@ -6058,7 +6059,7 @@ b0(v0: ptr, v1: ptr, v2: ptr):
         after.vops = VOPS_ALL;
         after.lane_mem = mem;
         let none = Vector::<bool>::new();
-        lopt::optimize(&mut after, &none, lopt::Config { inline: il::SPEED, loops: NO_LOOPS });
+        lrun::optimize(&mut after, &none, lopt::Config { inline: il::SPEED, loops: NO_LOOPS });
         let mut v = verify::Verifier::new();
         let fb = after.syms[after.find_symbol("f") as usize].def;
         assert(v.check(&after, "f", &after.bodies[fb as usize]), v.err.as_str());
@@ -6095,7 +6096,7 @@ b0(v0: ptr, v1: i8):
     after.cpu.vector = 16;
     after.vops = VOPS_ALL;
     let none = Vector::<bool>::new();
-    lopt::optimize(&mut after, &none, lopt::Config { inline: il::SPEED, loops: NO_LOOPS });
+    lrun::optimize(&mut after, &none, lopt::Config { inline: il::SPEED, loops: NO_LOOPS });
     let mut v = verify::Verifier::new();
     let fb = after.syms[after.find_symbol("f") as usize].def;
     assert(v.check(&after, "f", &after.bodies[fb as usize]), v.err.as_str());
@@ -6133,7 +6134,7 @@ b0(v0: ptr, v1: ptr):
         let mut after = lparse::parse(src, &mut err).unwrap();
         after.isa = isa;
         let none = Vector::<bool>::new();
-        lopt::optimize(&mut after, &none, lopt::Config { inline: il::SPEED, loops: NO_LOOPS });
+        lrun::optimize(&mut after, &none, lopt::Config { inline: il::SPEED, loops: NO_LOOPS });
         let mut v = verify::Verifier::new();
         let fb = after.syms[after.find_symbol("f") as usize].def;
         assert(v.check(&after, "f", &after.bodies[fb as usize]), v.err.as_str());
@@ -6450,7 +6451,7 @@ b0(v0: i64):
         // x86-64 compares lanes signed only: the unsigned comparison's operands have their sign bits flipped.
         after.vucmp = vops == VOPS_ALL;
         let none = Vector::<bool>::new();
-        lopt::optimize(&mut after, &none, lopt::Config { inline: il::SPEED, loops: NO_LOOPS });
+        lrun::optimize(&mut after, &none, lopt::Config { inline: il::SPEED, loops: NO_LOOPS });
         let t = text_of(&after, "absd");
         assert(count(&t, "vop.abs_diff.v16i8") == 1 && count(&t, "vop.abs_diff.s.v8i16") == 1, t.as_str());
         assert(count(&t, "vsel") == 1, t.as_str());
@@ -9998,7 +9999,7 @@ b0(v0: i64):
     let mut np = lparse::parse(src, &mut err).unwrap();
     np.apairs = false;
     let none = Vector::<bool>::new();
-    lopt::optimize(&mut np, &none, lopt::Config { inline: il::SPEED, loops: VECTOR });
+    lrun::optimize(&mut np, &none, lopt::Config { inline: il::SPEED, loops: VECTOR });
     let u = text_of(&np, "sum12");
     assert(count(&u, "load.v4i32") == 3 && loads_in_a_row(&u) == 2, u.as_str());
     let vals: [u64; 3] = [0, 3, 0x7FFFFFFF];
@@ -10040,7 +10041,7 @@ fn optimized_idioms(text: str, bu: lu::Budgets, sat: u8, absd: u8, sumw: u16) (P
     after.vec_absd = absd;
     after.vec_sumw = sumw;
     let none = Vector::<bool>::new();
-    lopt::optimize(&mut after, &none, lopt::Config { inline: il::SPEED, loops: bu });
+    lrun::optimize(&mut after, &none, lopt::Config { inline: il::SPEED, loops: bu });
     let mut v = verify::Verifier::new();
     for i in 0..after.syms.len() {
         let s = after.syms[i];
@@ -10470,12 +10471,12 @@ fn bit_counts_and_byte_swaps_vectorize_where_the_target_has_them() {
     a4.cpu.vec_bits = 0;
     a4.copy_flags.push(CPU_POPCNT | CPU_LZCNT);
     let none = Vector::<bool>::new();
-    lopt::optimize(&mut a, &none, lopt::Config { inline: il::SPEED, loops: four });
-    lopt::optimize(&mut a0, &none, lopt::Config { inline: il::SPEED, loops: four });
-    lopt::optimize(&mut a1, &none, lopt::Config { inline: il::SPEED, loops: four });
-    lopt::optimize(&mut a2, &none, lopt::Config { inline: il::SPEED, loops: four });
-    lopt::optimize(&mut a3, &none, lopt::Config { inline: il::SPEED, loops: four });
-    lopt::optimize(&mut a4, &none, lopt::Config { inline: il::SPEED, loops: four });
+    lrun::optimize(&mut a, &none, lopt::Config { inline: il::SPEED, loops: four });
+    lrun::optimize(&mut a0, &none, lopt::Config { inline: il::SPEED, loops: four });
+    lrun::optimize(&mut a1, &none, lopt::Config { inline: il::SPEED, loops: four });
+    lrun::optimize(&mut a2, &none, lopt::Config { inline: il::SPEED, loops: four });
+    lrun::optimize(&mut a3, &none, lopt::Config { inline: il::SPEED, loops: four });
+    lrun::optimize(&mut a4, &none, lopt::Config { inline: il::SPEED, loops: four });
     let tl3 = text_of(&a3, "lz");
     assert(
         tl3.contains("vop.count_ones.v8i16") && tl3.contains("or.v8i16") && !tl3.contains("leading_zeros"),
@@ -10721,8 +10722,8 @@ fn widening_products_vectorize_as_the_narrow_lanes_products() {
     a0.vops = VOPS_ALL;
     a0.cpu.vec_mulw = 0;
     let none = Vector::<bool>::new();
-    lopt::optimize(&mut a, &none, lopt::Config { inline: il::SPEED, loops: two });
-    lopt::optimize(&mut a0, &none, lopt::Config { inline: il::SPEED, loops: two });
+    lrun::optimize(&mut a, &none, lopt::Config { inline: il::SPEED, loops: two });
+    lrun::optimize(&mut a0, &none, lopt::Config { inline: il::SPEED, loops: two });
     let wants: [(str, str); 4] = [
         ("dot", "vmulw.s.v2i64"),
         ("sq", "vmulw.v2i64"),
@@ -10916,8 +10917,8 @@ fn dot_product_sums_vectorize_as_vdot() {
     a0.vops = VOPS_ALL;
     a0.cpu.vec_mulw = 0x707;
     let none = Vector::<bool>::new();
-    lopt::optimize(&mut a, &none, lopt::Config { inline: il::SPEED, loops: two });
-    lopt::optimize(&mut a0, &none, lopt::Config { inline: il::SPEED, loops: two });
+    lrun::optimize(&mut a, &none, lopt::Config { inline: il::SPEED, loops: two });
+    lrun::optimize(&mut a0, &none, lopt::Config { inline: il::SPEED, loops: two });
     let wants: [(str, str); 4] = [
         ("dot8s", "vdot.s.v4i32"),
         ("dot8u", "vdot.v4i32"),
@@ -15426,7 +15427,7 @@ b3:
         a.vops = VOPS_ALL;
         a.vec_ld3 = 3 * k;
         let none = Vector::<bool>::new();
-        lopt::optimize(&mut a, &none, lopt::Config { inline: il::SPEED, loops: VECTOR });
+        lrun::optimize(&mut a, &none, lopt::Config { inline: il::SPEED, loops: VECTOR });
         texts.push(text_of(&a, "pair"));
         let lens: [u64; 5] = [0, 1, 7, 33, 100];
         for q in 0..5usize {
@@ -15883,7 +15884,7 @@ fn narrow_counts_of_8_byte_vectors_take_no_byte_lookups() {
     a.cpu.vec_bits = 0;
     a.cpu.vtbl = true;
     let none = Vector::<bool>::new();
-    lopt::optimize(&mut a, &none, lopt::Config { inline: il::SPEED, loops: VECTOR });
+    lrun::optimize(&mut a, &none, lopt::Config { inline: il::SPEED, loops: VECTOR });
     for n in 0..100u64 {
         let args: []u64 = [n];
         same_outcome(&b, &a, "drive", args, run_value(&b, "drive", args), false);

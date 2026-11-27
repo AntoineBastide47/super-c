@@ -6,6 +6,7 @@ import lir::print as lprint;
 import lir::parse as lparse;
 import lir::eval as leval;
 import lir::opt as lopt;
+import lir::run as lrun;
 import lir::inline as il;
 import lir::loops as lu;
 import tests::harness as h;
@@ -69,7 +70,7 @@ fn optimized_split(text: str, fm: u8, fma: bool, inl: il::Budget, bu: lu::Budget
     after.pairs = pairs;
     after.switch_tree = switches;
     let none = Vector::<bool>::new();
-    lopt::optimize(&mut after, &none, lopt::Config { inline: inl, loops: bu });
+    lrun::optimize(&mut after, &none, lopt::Config { inline: inl, loops: bu });
     verified(&after);
     return (before, after);
 }
@@ -133,7 +134,7 @@ b0(v0: i64):
         interleave: 0,
         fin: 0,
     };
-    let mut r = lopt::Run::new(&mut pk, &none, lopt::Config { inline: il::SPEED, loops: bu, jobs: 1 });
+    let mut r = lrun::Run::new(&mut pk, &none, lopt::Config { inline: il::SPEED, loops: bu, jobs: 1 });
     assert_eq(r.copies(), 1);
     for k in 0..r.order.len() {
         r.job(r.order[k]);
@@ -173,7 +174,7 @@ fn optimized_copy(text: str, copy: u32, ret: u32) (Package, Package) {
     after.arg_copy = copy;
     after.ret_regs = ret;
     let none = Vector::<bool>::new();
-    lopt::optimize(
+    lrun::optimize(
         &mut after,
         &none,
         lopt::Config {
@@ -1698,7 +1699,7 @@ data @kept_ptr size 8 align 3
     let mut after = lparse::parse(text, &mut err).unwrap();
     after.tail = true;
     let none = Vector::<bool>::new();
-    lopt::optimize(
+    lrun::optimize(
         &mut after,
         &none,
         lopt::Config {
@@ -1855,7 +1856,7 @@ b4:
     let mut after = lparse::parse(text, &mut err).unwrap();
     after.tail = true;
     let none = Vector::<bool>::new();
-    lopt::optimize(
+    lrun::optimize(
         &mut after,
         &none,
         lopt::Config {
@@ -3268,7 +3269,7 @@ b0(v0: i32):
     let mut sealed = Vector::<bool>::new();
     sealed.push(false);
     sealed.push(true);
-    lopt::optimize(
+    lrun::optimize(
         &mut p,
         &sealed,
         lopt::Config {
@@ -3570,7 +3571,7 @@ b0(v0: i64):
     let mut c = lparse::parse(src, &mut err).unwrap();
     c.cpu.popcnt = true;
     let none = Vector::<bool>::new();
-    lopt::optimize(
+    lrun::optimize(
         &mut c,
         &none,
         lopt::Config {
@@ -7637,7 +7638,7 @@ b0(v0: i32, v1: i64):
         interleave: 0,
         fin: 0,
     };
-    lopt::optimize(&mut p, &none, lopt::Config { inline: il::SPEED, loops: bu });
+    lrun::optimize(&mut p, &none, lopt::Config { inline: il::SPEED, loops: bu });
     let tq = text_of(&p, "q");
     assert(tq.contains("sdiv.i32") && tq.contains("urem.i64") && !tq.contains("mulh"), tq.as_str());
     let b = lparse::parse(src, &mut err).unwrap();
@@ -12966,7 +12967,7 @@ b2:
     w.switch_tree = true;
     w.switch_tables = false;
     let no = Vector::<bool>::new();
-    lopt::optimize(&mut w, &no, lopt::Config { inline: il::SPEED, loops: none });
+    lrun::optimize(&mut w, &no, lopt::Config { inline: il::SPEED, loops: none });
     for name in ["class", "classf"] {
         let tw = text_of(&w, name);
         assert(!tw.contains("switch") && tw.contains("icmp.ule") && tw.contains("and.i8 v0"), tw.as_str());
@@ -14953,7 +14954,7 @@ fn optimized_copying(text: str, arg_copy: u32) (Package, Package) {
         interleave: 0,
         fin: 0,
     };
-    lopt::optimize(&mut after, &none, lopt::Config { inline: il::SPEED, loops: bu });
+    lrun::optimize(&mut after, &none, lopt::Config { inline: il::SPEED, loops: bu });
     let mut v = verify::Verifier::new();
     for i in 0..after.syms.len() {
         let s = after.syms[i];
@@ -15723,7 +15724,7 @@ b7:
         share_edges(after.bodies.index_mut(k));
     }
     let none = Vector::<bool>::new();
-    lopt::optimize(
+    lrun::optimize(
         &mut after,
         &none,
         lopt::Config {
@@ -17835,7 +17836,7 @@ data @arr size 16 align 2 bytes 07000000fdffffffa0860100ffffff7f
     for k in 0..2usize {
         let mut a = lparse::parse(text, &mut err).unwrap();
         a.vec_reduce = steps[k];
-        lopt::optimize(
+        lrun::optimize(
             &mut a,
             &none,
             lopt::Config {
@@ -17922,7 +17923,7 @@ b0(v0: i32):
     for k in 0..2usize {
         let mut a = lparse::parse(text, &mut err).unwrap();
         a.hfa_regs = packs[k];
-        lopt::optimize(
+        lrun::optimize(
             &mut a,
             &none,
             lopt::Config {
@@ -18150,7 +18151,7 @@ fn optimized_target(text: str, vector: u32, ccmp: bool) (Package, Package) {
     } else {
         0
     };
-    lopt::optimize(
+    lrun::optimize(
         &mut after,
         &none,
         lopt::Config {
@@ -18368,7 +18369,7 @@ b0(v0: i64, v1: ptr):
     p.cpu.vector = 16;
     p.apairs = true;
     let none = Vector::<bool>::new();
-    lopt::optimize(
+    lrun::optimize(
         &mut p,
         &none,
         lopt::Config {
@@ -19227,7 +19228,7 @@ b7:
     p.cpu.vector = 16;
     p.apairs = false;
     let none = Vector::<bool>::new();
-    lopt::optimize(
+    lrun::optimize(
         &mut p,
         &none,
         lopt::Config {
@@ -19827,7 +19828,7 @@ b0(v0: i64, v1: i64):
         }
     }
     let none = Vector::<bool>::new();
-    lopt::optimize(
+    lrun::optimize(
         &mut a,
         &none,
         lopt::Config {
@@ -19917,7 +19918,7 @@ b3(v8: i64):
     let b = lparse::parse(src, &mut err).unwrap();
     let mut a = lparse::parse(src, &mut err).unwrap();
     let none = Vector::<bool>::new();
-    lopt::optimize(
+    lrun::optimize(
         &mut a,
         &none,
         lopt::Config {

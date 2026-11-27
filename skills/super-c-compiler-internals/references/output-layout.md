@@ -349,7 +349,8 @@ is rewritten).
   type-need row (`RK_TNEED`: its sorted distinct keys as word pairs), array wrapper
   requests (`RK_WRAP`) and result carrier requests (`RK_PACK`); after the sections, per
   module its held record (`lir::hold`: what its own object gives the LIR optimization of
-  the other units), under its key and native key; format version 19. A module's key hashes its own
+  the other units; of a function its callers may not inline, its signature alone), under its key and
+  native key; format version 21. A module's key hashes its own
   source, the functions the type check's evaluations ran for it and for each module of its import
   closure (`tuc::ce_sites` over `Package.ce_reads` by site: the module whose code or declarations the
   value reaches, `Interp::read_site`; the prelude image keeps the prelude check's), each with its
@@ -384,8 +385,17 @@ is rewritten).
   `tu_cache_keys_a_constant_by_its_value` the constant values,
   `tu_cache_follows_what_a_copied_body_evaluates` the evaluations inside a body,
   `tu_cache_follows_the_bounds_checks_the_prover_removed` the proved checks,
-  `proof_record_follows_the_callee_bodies_a_proof_reads` the proof record's `@d` lines and
-  `native_objects_are_reused_by_their_input` the objects' content keys).
+  `proof_record_follows_the_callee_bodies_a_proof_reads` the proof record's `@d` lines,
+  `native_objects_are_reused_by_their_input` the objects' content keys and
+  `tu_cache_keeps_the_signature_of_a_replayed_function` a record's signatures).
+- Beside the image, an optimizing build keeps each LIR optimizer job's result (`.opt_cache/`: the
+  entries in `pack`, placed by `index`, `lir::ocache`): a job of a module the image misses takes it when its body and what it reads
+  hash as they did (the symbols its body and its inlined copies name, whole, with the read-only data they
+  reach; the callees the inliner looked at, by level and unit; the other jobs' results it read, which it
+  reaches only through `ocache::Reads`), so an edit whose optimized code stays the same compiles its
+  importers' bodies without the passes (`opt_cache_reuses_the_results_of_jobs_that_read_the_same`, which
+  also runs `SC_OPT_CACHE_VERIFY=1`; `ci/gate.sh` checks rebuilds after an edit of each input class a job reads). A build without the
+  image removes it.
 - `tests/cli/cli_test.spc`: `build_type_edit_stays_local` (a type edit leaves units without
   the module's types untouched), `build_new_type_recompiles_no_user` (a new type in a
   module every unit uses recompiles no unit; removing it prunes its header and its

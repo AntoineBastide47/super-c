@@ -9,6 +9,8 @@
 #   4. the worker-count identity, run by generation two: one worker and every core under each
 #      task-delay seed emit byte-identical C (`--emit-c`), publish the same package type table and item
 #      index, and print the same diagnostics; one worker and every core give byte-identical native objects;
+#      optimizing rebuilds after edits of each input class an optimizer job reads run the passes of every
+#      body whose optimizer cache entry serves and find the entry's result (`SC_OPT_CACHE_VERIFY=1`);
 #   5. the emitted C tree meets the readability rules, and with a C compiler in SC_TEST_CC (the
 #      comparison job) every unit compiles under the strict warning set.
 # Any failure stops the gate with a nonzero exit. Scratch trees live under $TMPDIR and are removed.
@@ -102,6 +104,81 @@ for j in "$CONTRACT_WORKERS_MIN" "$ncpu"; do
 done
 same_tree "$tmp/nat$CONTRACT_WORKERS_MIN-build/debug/raw" "$tmp/nat$ncpu-build/debug/raw" || fail "one worker and every core built different native objects (above)"
 echo "gate: native objects byte-identical"
+
+step "optimizer cache: rebuilds run the passes of each body whose entry serves and compare (SC_OPT_CACHE_VERIFY=1)"
+# Every input class a job reads changes once, an edit each, and no edit moves a line: an entry that served
+# a body whose input changed would stop the build (`lir::ocache`); each program is the uncached build's.
+oc="$tmp/opt-cache"
+mkdir -p "$oc/src"
+printf 'bin = "bin"\nroot = "src/main.spc"\n' >"$oc/build.toml"
+cat >"$oc/src/main.spc" <<'SPC'
+import lib;
+
+@noinline
+fn uses_k(x: i32) i32 {
+    return x * lib::k();
+}
+
+@noinline
+fn uses_pointer(x: i32) i32 {
+    let f = lib::pick();
+    return f(x);
+}
+
+@noinline
+fn uses_rare(x: i32) i32 {
+    return lib::rare(x) + 1;
+}
+
+@noinline
+fn uses_dyn(x: i32) i32 {
+    let o: &dyn lib::Op = &lib::TW;
+    return o.run(x);
+}
+
+@noinline
+fn other(x: i32) i32 {
+    return x + 2;
+}
+
+fn main(args: Vector<str>) i32 {
+    let n = args.len() as i32;
+    return (uses_k(n) + uses_pointer(n) + uses_rare(n) + uses_dyn(n) + other(n)) & 127;
+}
+SPC
+# lib.spc of variant <k> <f> <rare cold> <run cold>: the value `k` returns (a callee its callers inline), the
+# function `pick` returns (a callee's result), `@cold` on `rare` (a fact of a symbol the body names) and on
+# `Twice::run` (a fact of a symbol a load from a conformance table gives the body, `fold_ptr`), each a line
+# of its own either way, so no edit moves a line.
+lib() {
+    printf 'pub fn k() i32 {\n    return %s;\n}\n\n@noinline\npub fn g(x: i32) i32 {\n    return x * 3;\n}\n\n@noinline\npub fn h(x: i32) i32 {\n    return x * 7;\n}\n\npub fn pick() fn(i32) i32 {\n    return %s;\n}\n\n%bpub fn rare(x: i32) i32 {\n    return (x * 5 + 2) ^ (x >> 3) + 7 * x - (x & 9) + (x | 3);\n}\n\npub interface Op {\n    fn run(self: &Self, x: i32) i32;\n}\n\npub struct Twice {\n    pub k: i32,\n}\n\nextend Twice as Op {\n    %bpub fn run(self: &Twice, x: i32) i32 {\n        return (x * 3 + 1) ^ (x >> 2) + 5 * x - (x & 6) + (x | self.k);\n    }\n}\n\npub const TW: Twice = Twice { k: 1 };\n' "$1" "$2" "$3" "$4" >"$oc/src/lib.spc"
+}
+total=0
+ocb() {
+    lib "$2" "$3" "$4" "$5"
+    ( cd "$oc" && SC_LEAK_CHECK=fatal SC_OPT_CACHE_VERIFY=1 SC_NATIVE_STATS=1 "$tree/gen2-super-c$x" build --profile=release -o bin >/dev/null 2>"$oc/err" ) || { grep -v '^native: ' "$oc/err"; fail "optimizer cache: $1 (above)"; }
+    rm -rf "$oc-cold"; mkdir -p "$oc-cold"; cp -R "$oc/src" "$oc/build.toml" "$oc-cold/"
+    ( cd "$oc-cold" && SC_LEAK_CHECK=fatal SC_NO_TU_CACHE=1 SC_NO_EMIT_CACHE=1 "$tree/gen2-super-c$x" build --profile=release -o bin >/dev/null 2>&1 ) || fail "optimizer cache: $1: the uncached build failed"
+    cmp -s "$oc/bin" "$oc-cold/bin" || fail "optimizer cache: $1: the program is not the uncached build's"
+    n=$(sed -n 's/^optimizer: [0-9]* bodies, \([0-9]*\) of them reused$/\1/p' "$oc/err")
+    total=$((total + ${n:-0}))
+}
+ocb "the first build" 4 g "// warm\n" "// warm\n    "
+ocb "a callee's code" 5 g "// warm\n" "// warm\n    "
+ocb "a callee's result" 5 h "// warm\n" "// warm\n    "
+ocb "a fact of a symbol a body names" 5 h "@cold\n" "// warm\n    "
+ocb "a fact of a symbol a table load gives" 5 h "@cold\n" "@cold\n    "
+[ "$total" -gt 0 ] || fail "optimizer cache: no entry served the edited project"
+echo "gate: $total entries checked against their jobs over the edits"
+# The compiler's tree: an edit of no code compiles one module again, and every entry its bodies take is checked.
+cp "$tree/src/main.spc" "$tmp/main.spc.orig"
+( cd "$tree" && SC_LEAK_CHECK=fatal "./gen2-super-c$x" build --profile=release --out-dir="$tmp/oc-build" -o "$tmp/oc-bin$x" >/dev/null ) || fail "gen2 optimizing build failed"
+printf '\n// gate: an edit of no code\n' >>"$tree/src/main.spc"
+( cd "$tree" && SC_LEAK_CHECK=fatal SC_OPT_CACHE_VERIFY=1 SC_NATIVE_STATS=1 "./gen2-super-c$x" build --profile=release --out-dir="$tmp/oc-build" -o "$tmp/oc-bin$x" >/dev/null 2>"$tmp/oc-err" ) || { grep -v '^native: ' "$tmp/oc-err"; fail "an optimizer cache entry is not its job's result (above)"; }
+cp "$tmp/main.spc.orig" "$tree/src/main.spc"
+reused=$(sed -n 's/^optimizer: [0-9]* bodies, \([0-9]*\) of them reused$/\1/p' "$tmp/oc-err")
+[ "${reused:-0}" -gt 0 ] || fail "optimizer cache: no entry served the compiler's rebuild"
+echo "gate: $reused entries of the compiler checked against their jobs"
 
 step "readability and strict C warnings"
 # The one-worker tree: every record above equals it. `__units` names its compile units (a pack or unity

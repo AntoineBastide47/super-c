@@ -43,9 +43,11 @@ import ir::cpu_features as cf;
 import emit::cemit as cbe;
 import lir::lower as lw;
 import lir::ir as lir_ir;
+import lir::chash as ch;
 import lir::print as lprint;
 import lir::parse as lparse;
 import lir::opt as lopt;
+import lir::run as lrun;
 import lir::inline as il;
 import lir::loops as lu;
 import lir::hold as lhold;
@@ -6581,18 +6583,26 @@ fn lir_stage(p: &mut loader::Package, o: &mut CemitOut) {
                 lhold::add(pkg, m as u32, h);
             }
         }
-        let mut r = lopt::Run::new(
+        let mut r = lrun::Run::new(
             pkg,
             &sealed,
             lopt::Config { inline: inline_budget(p.opt, p.cg), loops: loop_budgets(p, p.opt, p.cg), jobs: p.jobs },
         );
+        // The earlier build's results of the jobs that read the same (`lir::ocache`).
+        if tuc.on {
+            r.use_cache(&tuc.opt, ch::splitmix(nat_base(p) ^ compiler_id()));
+        }
         // Each body starts once the callees it may inline are done.
         let mut g = sch::Jobs::from_edges(r.order.len(), &r.edges, replace(&mut r.order, Vector::<u32>::new()));
         for j in 0..g.n {
             g.cost.set(j, r.cost(j as u32));
         }
-        sch::run_jobs(&mut g, p.jobs, lopt::job, &mut r, null);
+        sch::run_jobs(&mut g, p.jobs, lrun::job, &mut r, null);
         r.finish(pkg);
+        if tuc.on && stdlib::getenv("SC_NATIVE_STATS") != null {
+            let (nj, nr) = r.reuse();
+            eprint("optimizer: {} bodies, {} of them reused\n", nj, nr);
+        }
         // Each module this build emitted writes its own record, two per worker at a time (`lhold::records`),
         // then into the image in module order: no more records wait in memory for the publication.
         if tuc.on {
@@ -13107,211 +13117,17 @@ fn nat_obj_path(root: str, mp: str, own: bool, k: u32) String {
     return build_out_path(root, mp, &ext);
 }
 
-// A 128-bit content hash in two independent lanes (`nat_piece_key`): a collision would link stale code.
-struct NatHash {
-    a: u64,
-    b: u64,
-}
-
-extend NatHash {
-    const fn w(self: &mut Self, v: u64) {
-        let x = (self.a ^ v).wrapping_mul(0x9E3779B97F4A7C15u64);
-        self.a = x ^ x >> 29;
-        self.b = (self.b.rotate_left(23) ^ v).wrapping_mul(0xFF51AFD7ED558CCDu64).wrapping_add(v);
-    }
-
-    // `n` bytes at `p`, after their count.
-    const fn bytes(self: &mut Self, p: *const u8, n: usize) {
-        self.w(n as u64);
-        let mut i: usize = 0;
-        while i + 8 <= n {
-            let mut v: u64 = 0;
-            for k in 0..8usize {
-                v = v | (unsafe p[i + k]) as u64 << (8 * k) as u64;
-            }
-            self.w(v);
-            i += 8;
-        }
-        let mut v: u64 = 0;
-        for k in i..n {
-            v = v | (unsafe p[k]) as u64 << (8 * (k - i)) as u64;
-        }
-        self.w(v);
-    }
-
-    const fn s(self: &mut Self, t: str) {
-        self.bytes(t.ptr(), t.len());
-    }
-
-    // `n` 32-bit words at `p`, after their count.
-    const fn u32s(self: &mut Self, p: *const u32, n: usize) {
-        self.w(n as u64);
-        let mut i: usize = 0;
-        while i + 1 < n {
-            self.w((unsafe p[i]) as u64 | (unsafe p[i + 1]) as u64 << 32);
-            i += 2;
-        }
-        if i < n {
-            self.w(unsafe p[i]);
-        }
-    }
-
-    const fn u64s(self: &mut Self, v: &Vector<u64>) {
-        self.w(v.len() as u64);
-        for k in 0..v.len() {
-            self.w(v[k]);
-        }
-    }
-
-    const fn key(self: &Self) u128 {
-        return splitmix(self.a) as u128 << 64 | splitmix(self.b ^ self.a.rotate_left(32));
-    }
-}
-
-// The derived hashes of the records `nat_piece_key` hashes whole (`lir_ir::Cpu`).
-extend NatHash as Hasher {
-    fn write(self: &mut Self, bytes: []u8) {
-        self.bytes(bytes.ptr, bytes.len);
-    }
-
-    fn finish(self: &Self) u64 {
-        return (self.key() >> 64) as u64;
-    }
-}
-
-// `nat_piece_key` hashes every field of these records: a field added to one is added there. A body's size
-// is a 64-bit host's (its tables hold pointers).
-static_assert(sizeof(lir_ir::Sym) == 56, "nat_sym_hash hashes every field of a symbol");
-static_assert(sizeof(usize) != 8 || sizeof(lir_ir::Body) == 416, "nat_body_hash hashes every field of a body");
-static_assert(sizeof(lir_ir::DataDef) == 24, "nat_data_hash hashes every field of a data definition");
-static_assert(sizeof(lir_ir::Reloc) == 16, "nat_data_hash hashes every field of a relocation");
-static_assert(sizeof(lir_ir::Slot) == 8, "nat_body_hash hashes every field of a slot");
-static_assert(sizeof(lir_ir::Loc) == 12, "nat_body_hash hashes every field of a location");
-static_assert(sizeof(lir_ir::Scope) == 12, "nat_body_hash hashes every field of a scope");
-static_assert(sizeof(lir_ir::Inst) == 16, "nat_body_hash hashes an instruction as four words");
-static_assert(sizeof(lir_ir::Block) == 16, "nat_body_hash hashes a block as four words");
-
-// Symbol `s` of `pk` as a reference shows it to the code generators: its spelling, kind, linkage, C-library
-// mark, a function's kept mark where it decides the call's convention (not an extern binding's: `win64`) and
-// section; whether the program defines it (`Package::defines`, the same in a build that replays its unit):
-// for a function only where its spelling may name a C function (`intrin`, an `__sc_x_` alias: a C-library
-// or kept one), for data always.
-const fn nat_sym_ref(h: &mut NatHash, pk: &lir_ir::Package, s: u32) {
-    let y = pk.syms[s as usize];
-    let nm = pk.spell(y.name);
-    h.s(nm);
-    let undef = !pk.defines(s);
-    let named = y.kind != lir_ir::SK_FUNC || y.ext || y.used || nm.starts_with("__sc_x_");
-    let kept = y.used && !y.ext && y.kind == lir_ir::SK_FUNC;
-    h.w(y.kind as u64 | y.linkage as u64 << 8 | y.ext as u64 << 16 | kept as u64 << 17 | (named && undef) as u64 << 18);
-    if y.sect == lir_ir::NONE {
-        h.w(0xFFFFFFFFFFFFFFFFu64);
-    } else {
-        h.s(pk.spell(y.sect));
-    }
-}
-
-// Symbol `s` of `pk` whole, as the object that defines it or copies it reads it: its spelling and every
-// fact, its section by spelling and its parameters' byte ranges (`Sym.span`); its definition and
-// signature only as present or not.
-const fn nat_sym_hash(h: &mut NatHash, pk: &lir_ir::Package, s: u32) {
-    let y = pk.syms[s as usize];
-    h.s(pk.spell(y.name));
-    h.w(
-        y.kind as u64 | y.linkage as u64 << 8 | y.fx as u64 << 16 | y.alloc as u64 << 24 | y.used as u64 << 32 | y.noinline as u64 << 33 | y.always as u64 << 34 | y.cold as u64 << 35 | y.sec as u64 << 36 | y.own as u64 << 37 | y.internal as u64 << 38 | y.ext as u64 << 39 | (y.unit != lir_ir::NONE) as u64 << 40 | (y.def != lir_ir::NONE) as u64 << 41 | (y.sig != lir_ir::NONE) as u64 << 42,
-    );
-    h.w(y.esc);
-    h.w(y.wargs);
-    if y.sect == lir_ir::NONE {
-        h.w(0xFFFFFFFFFFFFFFFFu64);
-    } else {
-        h.s(pk.spell(y.sect));
-    }
-    if y.span == lir_ir::NONE {
-        h.w(0xFFFFFFFFFFFFFFFFu64);
-    } else {
-        let n = pk.spans[y.span as usize] as usize;
-        for k in 0..n + 1 {
-            h.w(pk.spans[y.span as usize + k]);
-        }
-    }
-}
-
-// Body `b` of `pk`, every table, with the symbols it names (into `refs` too), its messages and its lines'
-// files by spelling.
-fn nat_body_hash(h: &mut NatHash, pk: &lir_ir::Package, b: &lir_ir::Body, refs: &mut Vector<u32>) {
-    h.u32s(b.insts.as_ptr() as *const u32, 4 * b.insts.len());
-    h.u32s(b.locs.as_ptr(), b.locs.len());
-    h.u32s(b.blocks.as_ptr() as *const u32, 4 * b.blocks.len());
-    h.bytes(b.params.as_ptr(), b.params.len());
-    h.u32s(b.pool.as_ptr(), b.pool.len());
-    h.u64s(&b.words);
-    h.w(b.slots.len() as u64);
-    for k in 0..b.slots.len() {
-        h.w(b.slots[k].size as u64 | b.slots[k].align_log2 as u64 << 32);
-    }
-    h.w(b.syms.len() as u64);
-    for k in 0..b.syms.len() {
-        nat_sym_ref(h, pk, b.syms[k]);
-        refs.push(b.syms[k]);
-    }
-    h.w(b.msgs.len() as u64);
-    for k in 0..b.msgs.len() {
-        h.s(pk.spell(pk.msgs[b.msgs[k] as usize]));
-    }
-    // Entry 0 is "no location": no line row names it (`place::row`), and its file is any.
-    h.w(b.lines.len() as u64);
-    for k in 1..b.lines.len() {
-        let l = b.lines[k];
-        if l.file as usize < pk.files.len() {
-            h.s(pk.spell(pk.files[l.file as usize]));
-        } else {
-            h.w(l.file);
-        }
-        h.w(l.line as u64 | l.col as u64 << 32);
-    }
-    h.u32s(b.inl.as_ptr(), b.inl.len());
-    h.w(b.sig);
-    h.u32s(b.refs.as_ptr(), b.refs.len());
-    h.u64s(&b.owned);
-    h.w(b.bools);
-    h.u64s(&b.ranges);
-    h.w(b.fmath as u64 | b.ct as u64 << 8 | b.naked as u64 << 9);
-    h.w(b.scopes.len() as u64);
-    for k in 0..b.scopes.len() {
-        let c = b.scopes[k];
-        h.w(c.site as u64 | c.group as u64 << 32);
-        h.w(c.root);
-    }
-    b.cpu.hash_into(h);
-}
-
-// Data definition `d` of `pk`: its facts, bytes and relocations (their targets into `refs` too).
-fn nat_data_hash(h: &mut NatHash, pk: &lir_ir::Package, d: u32, refs: &mut Vector<u32>) {
-    let dd = pk.data[d as usize];
-    h.w(dd.size as u64 | dd.align_log2 as u64 << 32 | dd.readonly as u64 << 40);
-    h.bytes(unsafe (pk.bytes.as_ptr() + dd.bytes as usize), dd.nbytes as usize);
-    h.w(dd.nrelocs);
-    for r in dd.relocs..dd.relocs + dd.nrelocs {
-        let x = pk.relocs[r as usize];
-        h.w(x.offset);
-        h.w(x.addend as u64);
-        nat_sym_ref(h, pk, x.sym);
-        refs.push(x.sym);
-    }
-}
-
 // The content key of a native object (`nat::object_with` on `os`, `isa`): the build's settings (`base`)
 // and the compiler, the module-level assembly `text`, functions `fs` and data `ds` of `pk` with their
 // definitions, the definitions the object copies (a symbol no unit claims) and what those name in turn,
-// each symbol any of them names (`nat_sym_hash`) and a named data symbol's alignment, which the code
+// each symbol any of them names (`ch::sym_hash`) and a named data symbol's definition, which the code
 // generators read. On wasm also the package's files (the debug information lists them all) and each
 // named function's signature (`nat_sig_hash`); 0 (no key) when a named function has none there (the code
 // generator then reads any call of it). Nothing of a symbol another unit defines depends on whether the
 // build lowers or replays that unit.
 fn nat_piece_key(pk: &lir_ir::Package, os: i32, isa: i32, fs: &Vector<u32>, ds: &Vector<u32>, text: str, base: u64) u128 {
     let wasm = nat::wasm32(os, isa);
-    let mut h = NatHash { a: base ^ 0x2545F4914F6CDD1Du64, b: compiler_id() };
+    let mut h = ch::Hash128 { a: base ^ 0x2545F4914F6CDD1Du64, b: compiler_id() };
     h.w(os as u64 << 32 | isa as u64);
     h.s(text);
     h.s(&pk.comp_dir);
@@ -13343,14 +13159,14 @@ fn nat_piece_key(pk: &lir_ir::Package, os: i32, isa: i32, fs: &Vector<u32>, ds: 
         }
         let s = full[k];
         k += 1;
-        nat_sym_hash(&mut h, pk, s);
+        ch::sym_hash(&mut h, pk, s);
         let y = pk.syms[s as usize];
         refs.truncate(0);
         if y.def != lir_ir::NONE {
             if y.kind == lir_ir::SK_FUNC {
-                nat_body_hash(&mut h, pk, &pk.bodies[y.def as usize], &mut refs);
+                ch::body_hash(&mut h, pk, &pk.bodies[y.def as usize], true, &mut refs);
             } else {
-                nat_data_hash(&mut h, pk, y.def, &mut refs);
+                ch::data_hash(&mut h, pk, y.def, &mut refs);
             }
         }
         for j in 0..refs.len() {
@@ -13538,6 +13354,8 @@ fn nat_task(t: NatTask) {
     let fs = unsafe &*t.fs;
     let ds = unsafe &*t.ds;
     let ns = unsafe &*t.syms;
+    // A task preempted while it holds a table would make its worker's next task take another.
+    prt::preempt_mask_enter();
     let key = nat_piece_key(unsafe &*t.pk, t.os, t.isa, fs, ds, unsafe (*t.text).as_str(), t.base);
     unsafe *t.key = key;
     if key != 0 && key == t.want {
@@ -13547,12 +13365,11 @@ fn nat_task(t: NatTask) {
                 unsafe *t.chash = t.want_h;
                 unsafe *t.reuse = true;
                 unsafe *t.ok = true;
+                prt::preempt_mask_exit();
                 return;
             }
         }
     }
-    // A task preempted while it holds a table would make its worker's next task take another.
-    prt::preempt_mask_enter();
     unsafe sc_runtime::sc_rt_spin_lock(ns.lock.get());
     let mut tab = unsafe (*ns.free.get()).pop().unwrap_or(cpl::Osyms::new());
     unsafe sc_runtime::sc_rt_spin_unlock(ns.lock.get());
@@ -13576,7 +13393,7 @@ fn nat_task(t: NatTask) {
 
 // The content hash of object bytes `b` (`NAT_KEYS`).
 const fn nat_bytes_hash(b: &Vector<u8>) u64 {
-    let mut h = NatHash { a: 0x2545F4914F6CDD1Du64, b: b.len() as u64 };
+    let mut h = ch::Hash128 { a: 0x2545F4914F6CDD1Du64, b: b.len() as u64 };
     h.bytes(b.as_ptr(), b.len());
     let k = h.key();
     return (k >> 64) as u64 ^ k as u64;
@@ -13596,7 +13413,7 @@ const NAT_KEYS: str = "__sc_native_keys";
 
 // Signature `sig` of body `b` as `wasmabi::classify` reads it: its counts and each parameter's and the
 // result's type, an aggregate's by its layout record (size, alignment and leaves).
-const fn nat_sig_hash(h: &mut NatHash, b: &lir_ir::Body, sig: u32) {
+const fn nat_sig_hash(h: &mut ch::Hash128, b: &lir_ir::Body, sig: u32) {
     let np = b.pool[sig as usize];
     h.w(np as u64 | b.pool[sig as usize + 1] as u64 << 32);
     for k in 0..np + 1 {
@@ -16242,7 +16059,7 @@ fn prove_keys(p: &loader::Package, target: i32, sh: &tuc::Shapes) Vector<u64> {
     // with what the type check's evaluations ran for it (`tuc::ce_sites`), and every key with those whose
     // site is not known.
     let ceh = tuc::ce_sites(p);
-    cfg = splitmix(cfg ^ ceh[n]);
+    cfg = ch::splitmix(cfg ^ ceh[n]);
     let shaped = sh.mh.len() == n;
     let mut h1 = Vector::<u64>::with_capacity(n);
     let mut h2 = Vector::<u64>::with_capacity(n);
@@ -16251,18 +16068,18 @@ fn prove_keys(p: &loader::Package, target: i32, sh: &tuc::Shapes) Vector<u64> {
     for m in 0..n {
         let md = p.modules.at(m);
         let f = fnv_cont(FNV_BASIS, &md.file) ^ ceh[m].rotate_left(7);
-        h1.push(splitmix(f ^ md.src_id));
-        h2.push(splitmix(f.wrapping_add(md.src_id).rotate_left(29) ^ 0xD6E8FEB86659FD93u64));
+        h1.push(ch::splitmix(f ^ md.src_id));
+        h2.push(ch::splitmix(f.wrapping_add(md.src_id).rotate_left(29) ^ 0xD6E8FEB86659FD93u64));
         if shaped && md.has_ast {
-            s1.push(splitmix(f ^ sh.mh[m] ^ 0x5851F42D4C957F2Du64));
-            s2.push(splitmix(f.wrapping_add(sh.mh[m]).rotate_left(17) ^ 0x14057B7EF767814Fu64));
+            s1.push(ch::splitmix(f ^ sh.mh[m] ^ 0x5851F42D4C957F2Du64));
+            s2.push(ch::splitmix(f.wrapping_add(sh.mh[m]).rotate_left(17) ^ 0x14057B7EF767814Fu64));
         } else {
             s1.push(h1[m]);
             s2.push(h2[m]);
         }
     }
     let mut pre1 = cfg;
-    let mut pre2 = splitmix(cfg);
+    let mut pre2 = ch::splitmix(cfg);
     for m in 0..n {
         if p.modules.at(m).prelude {
             pre1 = pre1.wrapping_add(h1[m]);
@@ -16281,11 +16098,11 @@ fn prove_keys(p: &loader::Package, target: i32, sh: &tuc::Shapes) Vector<u64> {
     let mut work = Vector::<u32>::with_capacity(n);
     for m in 0..n {
         let tag = m as u32 + 1;
-        let mut k1 = pre1 ^ splitmix(h1[m]);
-        let mut k2 = pre2 ^ splitmix(h2[m] ^ 1);
+        let mut k1 = pre1 ^ ch::splitmix(h1[m]);
+        let mut k2 = pre2 ^ ch::splitmix(h2[m] ^ 1);
         if p.prove_steps != 0 && !p.in_std(m) {
-            k1 = splitmix(k1 ^ p.prove_steps as u64);
-            k2 = splitmix(k2.wrapping_add(p.prove_steps));
+            k1 = ch::splitmix(k1 ^ p.prove_steps as u64);
+            k2 = ch::splitmix(k2.wrapping_add(p.prove_steps));
         }
         work.clear();
         seen.set(m, tag);
@@ -16322,14 +16139,6 @@ fn prove_keys(p: &loader::Package, target: i32, sh: &tuc::Shapes) Vector<u64> {
         keys.push(k2);
     }
     return keys;
-}
-
-// A 64-bit finalizer (SplitMix64's).
-const fn splitmix(x: u64) u64 {
-    let mut z = x.wrapping_add(0x9E3779B97F4A7C15u64);
-    z = (z ^ z >> 30).wrapping_mul(0xBF58476D1CE4E5B9u64);
-    z = (z ^ z >> 27).wrapping_mul(0x94D049BB133111EBu64);
-    return z ^ z >> 31;
 }
 
 // The hex words of record line `s` (to its end), as many as parse.
@@ -16383,7 +16192,7 @@ fn prove_cached(
         for k in 0..keep.kept.len() {
             if k < comp.len() && comp[k] != NONE {
                 let o = keep.kept.at(k).body.owner;
-                let h = splitmix(o.module as u64 << 32 | o.node as u64 ^ 0x632BE59BD9B4E019u64);
+                let h = ch::splitmix(o.module as u64 << 32 | o.node as u64 ^ 0x632BE59BD9B4E019u64);
                 let c = members.get(&comp[k]).map(|x: &u64| *x).unwrap_or(0);
                 members.insert(comp[k], c.wrapping_add(h));
             }
@@ -16391,12 +16200,12 @@ fn prove_cached(
         for k in 0..keep.kept.len() {
             let b = &keep.kept.at(k).body;
             let m = b.module as usize;
-            let mut h = splitmix(b.owner.module as u64 << 32 | b.owner.node as u64);
+            let mut h = ch::splitmix(b.owner.module as u64 << 32 | b.owner.node as u64);
             if k < comp.len() && comp[k] != NONE {
-                h = h ^ splitmix(members.get(&comp[k]).map(|x: &u64| *x).unwrap_or(0));
+                h = h ^ ch::splitmix(members.get(&comp[k]).map(|x: &u64| *x).unwrap_or(0));
             }
             keys.set(2 * m, keys[2 * m].wrapping_add(h));
-            keys.set(2 * m + 1, keys[2 * m + 1].wrapping_add(splitmix(h ^ 0xC2B2AE3D27D4EB4Fu64)));
+            keys.set(2 * m + 1, keys[2 * m + 1].wrapping_add(ch::splitmix(h ^ 0xC2B2AE3D27D4EB4Fu64)));
         }
     }
     // The functions whose bodies each module's proofs read: this build's walk's, or a replayed module's
@@ -17684,7 +17493,7 @@ pub(package) fn run_package(
         for j in 0..facts.len() {
             let o = irkeep.kept.at((facts[j] >> 32) as usize).body.owner;
             let key = o.module as u64 << 32 | o.node as u64;
-            let h = splitmix(key ^ (facts[j] & 0xFFFFFFFFu64) << 32 ^ 0x2545F4914F6CDD1Du64);
+            let h = ch::splitmix(key ^ (facts[j] & 0xFFFFFFFFu64) << 32 ^ 0x2545F4914F6CDD1Du64);
             let s = p.prove_fd.get(&key).map(|x: &u64| *x).unwrap_or(0);
             p.prove_fd.insert(key, s.wrapping_add(h));
         }

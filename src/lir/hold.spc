@@ -1,6 +1,6 @@
 // Held records: what a unit's own object gives the optimization of the other units, kept in the per-TU
 // cache (`driver::tuc`), so a build that replays the object optimizes the rest as a build that renders it
-// does (`lir::opt::Run`). Per function of the object: the walk facts (the shape test, the direct calls
+// does (`lir::run::Run`). Per function of the object: the walk facts (the shape test, the direct calls
 // before optimization) and, when its callers may inline it, its optimized body with the kind, C-library
 // mark and recorded signature of every symbol the body names. Per data definition of the object: the
 // definition, which the optimizer folds loads from. The data no unit claims that an inlinable body names
@@ -8,121 +8,11 @@
 // defined for the emission, as the lowering of the body defines them. A record names symbols, messages
 // and files by their spellings, so it loads into any package.
 import lir::ir as *;
-import lir::opt as lopt;
+import lir::run as lrun;
+import lir::ocache as oc;
 import utils::persist as *;
 import ast::ast as ast;
 import std::parallel::sync as psync;
-
-extend Inst as Persist {
-    fn plain() bool {
-        return true;
-    }
-
-    fn save(self: &Inst, w: &mut Writer) {
-        save_bytes(self, w);
-    }
-
-    fn load(self: &mut Inst, r: &mut Reader) {
-        load_bytes(self, r);
-    }
-}
-
-extend Block as Persist {
-    fn plain() bool {
-        return true;
-    }
-
-    fn save(self: &Block, w: &mut Writer) {
-        save_bytes(self, w);
-    }
-
-    fn load(self: &mut Block, r: &mut Reader) {
-        load_bytes(self, r);
-    }
-}
-
-extend Loc as Persist {
-    fn plain() bool {
-        return true;
-    }
-
-    fn save(self: &Loc, w: &mut Writer) {
-        save_bytes(self, w);
-    }
-
-    fn load(self: &mut Loc, r: &mut Reader) {
-        load_bytes(self, r);
-    }
-}
-
-// A slot has padding after its alignment: field by field.
-extend Slot as Persist {}
-
-extend Cpu as Persist {}
-
-extend Scope as Persist {
-    fn plain() bool {
-        return true;
-    }
-
-    fn save(self: &Scope, w: &mut Writer) {
-        save_bytes(self, w);
-    }
-
-    fn load(self: &mut Scope, r: &mut Reader) {
-        load_bytes(self, r);
-    }
-}
-
-extend Body as Persist {
-    fn save(self: &Body, w: &mut Writer) {
-        self.insts.save(w);
-        self.locs.save(w);
-        self.blocks.save(w);
-        self.params.save(w);
-        self.pool.save(w);
-        self.words.save(w);
-        self.slots.save(w);
-        self.syms.save(w);
-        self.msgs.save(w);
-        self.lines.save(w);
-        self.inl.save(w);
-        self.sig.save(w);
-        self.refs.save(w);
-        self.owned.save(w);
-        self.bools.save(w);
-        self.ranges.save(w);
-        self.fmath.save(w);
-        self.scopes.save(w);
-        self.ct.save(w);
-        self.cpu.save(w);
-        self.naked.save(w);
-    }
-
-    fn load(self: &mut Body, r: &mut Reader) {
-        self.insts.load(r);
-        self.locs.load(r);
-        self.blocks.load(r);
-        self.params.load(r);
-        self.pool.load(r);
-        self.words.load(r);
-        self.slots.load(r);
-        self.syms.load(r);
-        self.msgs.load(r);
-        self.lines.load(r);
-        self.inl.load(r);
-        self.sig.load(r);
-        self.refs.load(r);
-        self.owned.load(r);
-        self.bools.load(r);
-        self.ranges.load(r);
-        self.fmath.load(r);
-        self.scopes.load(r);
-        self.ct.load(r);
-        self.cpu.load(r);
-        self.naked.load(r);
-    }
-}
 
 // A symbol an inlinable body names: its spelling (`Rec.names`), kind, C-library mark (`Sym.ext`) and
 // recorded signature (`Rec.decls`, NONE for none).
@@ -140,7 +30,8 @@ extend HRef as Persist {}
 // its kind's), effects (`Sym.fx`), the parameters
 // whose memory it may write and those it may let escape (`Sym.esc`), its parameters' byte ranges
 // (`Sym.span`'s entries), direct calls (spellings, in instruction order) and, with HELD_OK, its optimized
-// body, whose symbols are `refs`, whose messages and line files are spellings.
+// body, whose symbols are `refs`, whose messages and line files are spellings; without, its signature
+// alone (`Body::signature_only`), which a caller's call through its address reads (`lv::call_fits`).
 pub(package) struct HFunc {
     pub(package) name: u32,
     pub(package) flags: u8,
@@ -291,7 +182,7 @@ pub(package) fn units(pk: &Package, want: &Vector<bool>) Units {
 
 /// The record of unit `u` of `us`, from `pk` after `r` optimized its bodies and gave them back. It takes
 /// the inlined forms `r` kept (`Run::take_inlined`) and holds `pk`'s bodies until `restore`.
-pub(package) fn record(pk: &mut Package, r: &mut lopt::Run, us: &Units, u: usize) Held {
+pub(package) fn record(pk: &mut Package, r: &mut lrun::Run, us: &Units, u: usize) Held {
     let mut sv = Saver {
         rec: Rec {
             names: Vector::<String>::new(),
@@ -325,7 +216,7 @@ pub(package) fn record(pk: &mut Package, r: &mut lopt::Run, us: &Units, u: usize
                 sy.used,
                 HELD_USED,
                 0u8,
-            ),
+            ) | ast::pick(sy.noinline, HELD_NOINLINE, 0u8) | ast::pick(sy.internal, HELD_INTERNAL, 0u8),
             sect: if sy.sect == NONE {
                 NONE
             } else {
@@ -340,7 +231,7 @@ pub(package) fn record(pk: &mut Package, r: &mut lopt::Run, us: &Units, u: usize
             body: if ok {
                 Body::empty()
             } else {
-                Body::new()
+                pk.bodies[k as usize].signature_only()
             },
             refs: Vector::<HRef>::new(),
         };
@@ -463,7 +354,7 @@ extend Held {
 // One unit's record for `records`: the package and the run of every task, the unit, its bytes' slot.
 struct RecTask {
     pk: *mut Package,
-    r: *mut lopt::Run,
+    r: *mut lrun::Run,
     us: *const Units,
     u: usize,
     out: *mut String,
@@ -488,7 +379,7 @@ fn rec_task(t: RecTask) {
 /// the bytes do not depend on the schedule.
 pub(package) fn records(
     pk: &mut Package,
-    r: &mut lopt::Run,
+    r: &mut lrun::Run,
     us: &Units,
     units: &Vector<u32>,
     outs: &mut Vector<String>,
@@ -614,9 +505,8 @@ pub(package) fn add(pk: &mut Package, unit: u32, rec: &Rec) {
         if pk.syms[s as usize].kind != SK_FUNC || pk.syms[s as usize].def != NONE {
             continue;
         }
-        let mut b = Body::new();
+        let mut b = f.body.compact();
         if (f.flags & HELD_OK) != 0 {
-            b = f.body.compact();
             for i in 0..f.refs.len() {
                 let h = *f.refs.at(i);
                 let rs = pk.symbol(rec.names.at(h.name as usize).as_str(), h.kind);
@@ -648,6 +538,8 @@ pub(package) fn add(pk: &mut Package, unit: u32, rec: &Rec) {
         y.always = (f.flags & HELD_ALWAYS) != 0;
         y.sec = (f.flags & HELD_SEC) != 0;
         y.used = y.used || (f.flags & HELD_USED) != 0;
+        y.noinline = (f.flags & HELD_NOINLINE) != 0;
+        y.internal = (f.flags & HELD_INTERNAL) != 0;
         pk.held.syms.push(s);
         pk.held.flags.push(f.flags);
         pk.held.fx.push(f.fx);

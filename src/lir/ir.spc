@@ -1453,19 +1453,19 @@ pub(package) struct Sym {
     /// lowering records it where it takes the function's address, for a backend that types that
     /// address (wasm) when the package holds no body of the function. The text form does not carry it.
     pub(package) sig: u32,
-    /// The memory outside its own frame a call of it may read or write (`FX_*`): `lir::opt::Run::new`
+    /// The memory outside its own frame a call of it may read or write (`FX_*`): `lir::run::Run::new`
     /// infers it for a function with a body; both for any other. The text form does not carry it.
     pub(package) fx: u8,
     /// The parameters (a bit each) whose pointer a call of it may keep past the call or hand back (store,
-    /// return, pass on to a call that may): `lir::opt::Run::new` infers it for a function with a body;
+    /// return, pass on to a call that may): `lir::run::Run::new` infers it for a function with a body;
     /// all for any other. The text form does not carry it.
     pub(package) esc: u64,
     /// The parameters (a bit each) whose memory a call of it may write (`FX_ARG`), its callees' writes
-    /// through them included: `lir::opt::Run::new` infers it for a function with a body; all for any other.
+    /// through them included: `lir::run::Run::new` infers it for a function with a body; all for any other.
     /// The text form does not carry it.
     pub(package) wargs: u64,
     /// Where `Package.spans` holds, per parameter (the first 64), the bytes a call of it may read or write
-    /// through that parameter (`SPAN_*`): the count, then an entry per parameter. `lir::opt::Run::new`
+    /// through that parameter (`SPAN_*`): the count, then an entry per parameter. `lir::run::Run::new`
     /// infers it for a function with a body; NONE, any byte through each, for any other. The text form
     /// does not carry it.
     pub(package) span: u32,
@@ -2054,6 +2054,18 @@ extend Body {
         return self.move_range(e, 2 + self.pool[e as usize + 1], map, out);
     }
 
+    /// A body of this body's signature alone (its aggregates' layouts with it), as a declaration's
+    /// (`Package.decls`).
+    pub(package) fn signature_only(self: &Self) Body {
+        let mut d = Body::new();
+        if self.sig != NONE {
+            let mut map = Vector::<u64>::new();
+            map.resize_default(self.pool.len());
+            d.sig = self.move_sig(self.sig, &mut map, &mut d.pool);
+        }
+        return d;
+    }
+
     // `compact_pool`'s copy of signature `s`, its aggregates' layouts copied too.
     fn move_sig(self: &Self, s: u32, map: &mut Vector<u64>, out: &mut Vector<u32>) u32 {
         let n = 3 + self.pool[s as usize];
@@ -2620,7 +2632,7 @@ pub(package) struct Package {
     /// a number and any operand (`lir::loops` `num_red`).
     pub(package) vminnum: u8,
     /// The instruction set whose intrinsics the native backend expands from templates (`target::intrin`),
-    /// empty for none: `lir::opt::Run::new` takes a call of one that computes from its arguments alone
+    /// empty for none: `lir::run::Run::new` takes a call of one that computes from its arguments alone
     /// (`intrin::pure`) for a call that touches no memory.
     pub(package) isa: str<'static>,
     /// The optimizer lowers each `switch` with a range or many values to compares and branches
@@ -2706,9 +2718,12 @@ pub(package) const HELD_COLD: u8 = 4;
 pub(package) const HELD_ALWAYS: u8 = 8;
 /// A parameter of the function holds a `Secret` (`Sym.sec`).
 pub(package) const HELD_SEC: u8 = 16;
-/// The function is kept (`Sym.used`: `@used`, `@export`, a named section), which decides the convention its
-/// callers take (`win64`): a replayed unit's functions are not lowered, which marks it.
+/// The function's `Sym.used` (`@used`, `@export`, a named section), which decides the convention its
+/// callers take (`win64`), `Sym.noinline` and `Sym.internal`: a held symbol has every fact of the symbol a
+/// build that lowers its unit makes (the optimizer's results hash them, `lir::ocache`).
 pub(package) const HELD_USED: u8 = 32;
+pub(package) const HELD_NOINLINE: u8 = 64;
+pub(package) const HELD_INTERNAL: u8 = 128;
 
 extend Held {
     pub(package) fn new() Held {
@@ -2904,6 +2919,24 @@ extend Package {
             return NONE;
         }
         return self.sym_of[n as usize] - 1;
+    }
+
+    /// The message `text`, or NONE.
+    pub(package) const fn find_message(self: &Self, text: str) u32 {
+        let n = self.names.find(text);
+        if n < 0 || n as usize >= self.msg_of.len() || self.msg_of[n as usize] == 0 {
+            return NONE;
+        }
+        return self.msg_of[n as usize] - 1;
+    }
+
+    /// The file `path`, or NONE.
+    pub(package) const fn find_file(self: &Self, path: str) u32 {
+        let n = self.names.find(path);
+        if n < 0 || n as usize >= self.file_of.len() || self.file_of[n as usize] == 0 {
+            return NONE;
+        }
+        return self.file_of[n as usize] - 1;
     }
 
     /// A new symbol `name` of `kind` (`SK_*`) and `linkage` (`SL_*`), not yet defined; NONE when the

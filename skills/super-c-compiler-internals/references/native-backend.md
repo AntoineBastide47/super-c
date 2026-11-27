@@ -104,7 +104,7 @@ when its input is the input of the object at its path: `nat_piece_key` hashes, i
 build configuration (`nat_base`), the compiler, the module-level assembly, the object's functions and
 data with every table of their bodies and definitions, the definitions it copies (a symbol no unit
 claims, `ob::copy_flags`) and what those name in turn, and of each symbol named what the generators
-read of a reference (`nat_sym_ref`: spelling, kind, linkage, C-library mark, a function's kept mark
+read of a reference (`lir::chash::sym_ref`: spelling, kind, linkage, C-library mark, a function's kept mark
 unless it is an extern binding, section; whether the program defines it, `lir::ir::Package::defines`,
 for a function only where its spelling may name a C function), a named data symbol's alignment
 (`Package::data_align`, which `drop_held` keeps), files and messages by spelling (`lines[0]`, "no
@@ -123,8 +123,8 @@ section) stay, so a replayed unit changes no other unit's code and no key. A non
 no held records: there a replayed unit's symbols are undefined, and the keys of the objects that name
 them differ from a full build's.
 `SC_NATIVE_STATS` reports the reused count. A record field the generators read that the key does not
-hash is a stale object: the `static_assert`s on the record sizes beside `nat_piece_key` fail when a
-record gains a field.
+hash is a stale object: the `static_assert`s on the record sizes in `lir::chash` fail when a record gains
+a field.
 
 Debug information follows the profile's `debug` key (`loader::Package.debug_info`), which sets
 `lir::ir::Package.debug` and its `comp_dir` (the compiler's working directory). Each

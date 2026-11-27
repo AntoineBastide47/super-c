@@ -26,8 +26,6 @@ import lir::ir as *;
 import ir::core as core;
 import lir::eval as le;
 import lir::verify as lv;
-import std::parallel::sync as psync;
-import std::parallel::runtime as prt;
 import sc_runtime;
 import lir::inline as il;
 import lir::promote as pr;
@@ -35,7 +33,6 @@ import lir::loops as lu;
 import lir::slp as sl;
 import lir::pairs as pa;
 import lir::wide as wd;
-import lir::print as lp;
 import utils::par as par;
 import lir::switches as sws;
 import target::intrin as intrin;
@@ -125,7 +122,7 @@ const SLOT_WRITES_MAX: u32 = 64;
 // A vector load of what scalar stores just wrote waits for them (no store forwarding): its cost in
 // instructions (`Opt::weigh`).
 const GATHER_COST: u64 = 8;
-const LOOP_ROUNDS: u32 = 3;
+pub(package) const LOOP_ROUNDS: u32 = 3;
 // `Opt::between_writes` visits at most BETWEEN_MAX blocks; WRITES_ALL is its answer past them.
 const BETWEEN_MAX: u32 = 16;
 const WRITES_ALL: u32 = 0x10000;
@@ -175,7 +172,7 @@ pub(package) struct Opt {
     succs: Vector<u32>,
     pred_at: Vector<u32>,
     preds: Vector<u32>,
-    edges: Vector<u32>,
+    pub(package) edges: Vector<u32>,
     // Per instruction of the body `memory` saw, the slots (bit: slot index, the first 64) whose address may
     // have escaped before it on some path (`slot_escapes`); per block, those on its entry.
     sl_at: Vector<u64>,
@@ -239,7 +236,7 @@ pub(package) struct Opt {
     aobj: Vector<u32>, // per load or store, the object it accesses (`object`)
     frz: Vector<bool>, // per instruction, a load of a read-only referent (`frozen`)
     frz_ptr: Vector<bool>, // `frozen`'s per instruction, whether its value points into a read-only referent
-    mark: Vector<u32>,
+    pub(package) mark: Vector<u32>,
     hdr: Vector<bool>, // per block, whether it heads a loop (`thread`)
     preader: Vector<u32>, // per block parameter, the block outside its own that reads it (`thread`)
     pcount: Vector<u8>, // per block parameter, how many instructions read it, up to 2 (`thread`)
@@ -250,12 +247,12 @@ pub(package) struct Opt {
     // `dead_allocs`: the allocations, whether each may go, per block whether a path visited it, the blocks
     // to visit, an instruction's operands.
     fresh: Vector<u32>,
-    pslots: bool, // whether `param_slots` may look at the body (once per body after the inliner)
+    pub(package) pslots: bool, // whether `param_slots` may look at the body (once per body after the inliner)
     // `divide` keeps scalar quotients and remainders by a constant for the loop vectorizer (`defer_div`,
     // until the loop transforms ran), and whether it kept one (`deferred`).
-    defer_div: bool,
-    deferred: bool,
-    unit: u32, // the unit of the body's function (`Sym.unit`; NONE: none), for `fold_ptr`
+    pub(package) defer_div: bool,
+    pub(package) deferred: bool,
+    pub(package) unit: u32, // the unit of the body's function (`Sym.unit`; NONE: none), for `fold_ptr`
     fresh_ok: Vector<bool>,
     fresh_free: Vector<u32>, // per allocation, the block of its one free (NONE: none)
     seen: Vector<bool>,
@@ -430,10 +427,10 @@ pub(package) struct Opt {
     // locations, inline marks and blocks in that body's tables too.
     prom: pr::Promoter,
     pbody: Body,
-    cps: PoolScratch, // `Body::compact_pool`'s
+    pub(package) cps: PoolScratch, // `Body::compact_pool`'s
     // The spare a snapshot of the body is copied into (`Run::job`, `slp`): the one a body keeps leaves it
     // empty.
-    snap: Body,
+    pub(package) snap: Body,
     pub(package) unr: lu::LoopOpt,
     slp: sl::Slp,
     pairs: pa::Pairs,
@@ -480,9 +477,9 @@ pub(package) struct Opt {
     saved_splice: u32,
     saved_on: bool,
     promote: bool, // SC_LIR_PROMOTE=0 promotes nothing (a debugging aid)
-    // The run whose jobs share the parts a large body's passes use (`Run::proms`, `SHARE_MIN`), null outside
-    // one.
-    shared: *const Run,
+    // The parts the jobs of a run share (`Pools`: those a large body's passes use, `SHARE_MIN`), null outside
+    // one: a pass reaches the run through them alone.
+    pub(package) shared: *const Pools,
 }
 
 /// What `optimize` does: the inline budget, and the loop transforms' budgets.
@@ -1463,7 +1460,7 @@ extend Opt {
         return Some(saved);
     }
 
-    // The packing's scratch back to the run that lent it (`Run::slps`), the scratch's own (`own`) in its place.
+    // The packing's scratch back to the run that lent it (`Pools::slps`), the scratch's own (`own`) in its place.
     fn slp_done(self: &mut Self, own: Option<sl::Slp>) {
         if let Some(x) = own {
             let r = unsafe &*self.shared;
@@ -1471,8 +1468,8 @@ extend Opt {
         }
     }
 
-    // The loop window's scratch `x` in place of this one's, which it returns (`Run::loops`).
-    fn swap_loops(self: &mut Self, x: LoopParts) LoopParts {
+    // The loop window's scratch `x` in place of this one's, which it returns (`Pools::loops`).
+    pub(package) fn swap_loops(self: &mut Self, x: LoopParts) LoopParts {
         let mut y = x;
         let u = replace(&mut y.unr, lu::LoopOpt::new());
         y.unr = replace(&mut self.unr, u);
@@ -1484,7 +1481,7 @@ extend Opt {
     }
 
     // Whether body `b` takes the run's shared parts for a pass (`SHARE_MIN`).
-    const fn shares(self: &Self, b: &Body) bool {
+    pub(package) const fn shares(self: &Self, b: &Body) bool {
         return self.shared != null && b.insts.len() > SHARE_MIN;
     }
 
@@ -16962,85 +16959,49 @@ extend Opt {
     }
 }
 
-/// The optimization of a package's bodies as a job graph: `new` takes the bodies, `job` optimizes one,
-/// `finish` gives them back. Callees go first: each body inlines the callees that fit the inline
-/// budget (`lir::inline`), goes through `Opt::run`, then `Opt::loop_opts`. A body's level is one more
-/// than its callees' that may inline (0 without any; a call back into a body the walk is inside does not
-/// count), and a body inlines only bodies of a lower level, so each body waits for its direct callees of
-/// a lower level (`edges`), and for the callees of a lower level its copies brought before it inlines
-/// them (`warm_copies`, `await_marked`), each done as in the serial order: the result does not depend on
-/// the schedule. A body of a unit `sealed` marks (by unit) inlines into bodies of its unit only.
-pub(package) struct Run {
-    /// One edge per callee a body waits for: `callee << 32 | caller`, each pair once.
-    pub(package) edges: Vector<u64>,
-    /// The bodies by level: a serial order every edge runs forward in.
-    pub(package) order: Vector<u32>,
-    /// Per body, whether its job finished (a held body's: from the start), and the waits for it.
-    fin: psync::Mutex<Vector<bool>>,
-    fin_cv: psync::Condvar,
-    pk: *const Package,
-    bodies: UnsafeCell<Vector<Body>>,
-    // The first held body (`Package.held`), the body count without any.
-    held: u32,
-    // Per body, its direct calls before optimization, as bodies in instruction order (`calls_of`):
-    // `calls[call_at[k]..call_at[k + 1]]`.
-    call_at: Vector<u32>,
-    calls: Vector<u32>,
-    // Per body, the parameters whose memory a call of it may write (`effects`).
-    wargs: Vector<u64>,
-    shape: Vector<bool>,
-    always: Vector<bool>, // per body, whether its function is `@always_inline` (`Sym.always`)
-    // Per body, whether its one call is the only reference the package makes to it, and only its own
-    // unit may name it (`Sym.internal` or local, not `@used`): its copy there replaces it, so it inlines
-    // whatever its size (`il::IL_SOLE`), as LLVM's bonus for the last call of a local function does.
-    sole: Vector<bool>,
-    unit: Vector<u32>,
-    bunit: Vector<u32>, // per body, its function's `Sym.unit` (NONE: none)
-    level: Vector<u32>,
-    // Per body, the body of its class it copies (`duplicates`), NONE for the one that runs the passes.
-    dup: Vector<u32>,
-    // Per body, whether a caller may inline it: written by the body's job, read by its callers' jobs.
-    ok: UnsafeCell<Vector<u8>>, // per body, its inliner facts (`il::facts`; 0: callers may not inline it)
-    // Per body whose loop transforms or packing made vectors, or whose wide vectors split while a caller
-    // may hold them whole, its final form: `bodies` holds the form before them, which callers inline
-    // (`job`), until `finish` swaps the two (`take_inlined`). Boxed: few
-    // bodies have one, and the table holds a pointer per body.
-    finals: UnsafeCell<Vector<Option<Box<Body>>>>,
-    inline: bool,
-    cf: Config,
-    // `SC_LIR_PRINT`: each optimized body whose function's name holds it prints to stderr (a debugging aid).
-    print: String,
-    // `SC_VEC_REPORT=1`: each loop the vectorizer left prints its location and why (a debugging aid).
-    report: bool,
-    // Scratch a job takes and gives back: it grows once per worker, not once per body. Under a spin lock
-    // (`free_lock`): a job that parked on a lock while it holds a scratch would let its worker start a job
-    // that makes another.
-    free: UnsafeCell<Vector<Box<Scratch>>>,
-    free_lock: UnsafeCell<i32>,
-    // The parts of a scratch a large body's job (`SHARE_MIN`) takes for one pass and gives back, under
-    // `free_lock`: a pass runs for a part of a job, so fewer of them than scratches grow to a large body's
-    // tables, and a small body's passes use the scratch's own. The promoters, the packings' scratch
-    // (`Opt::slp`), the loop transforms' (from the first round to the vectorizer's report, with the tables
-    // `save_tables` keeps) and the pool compactions' (`Body::compact_pool`).
-    proms: UnsafeCell<Vector<pr::Promoter>>,
-    slps: UnsafeCell<Vector<sl::Slp>>,
-    loops: UnsafeCell<Vector<LoopParts>>,
-    pools: UnsafeCell<Vector<PoolScratch>>,
+/// The scratch parts the jobs of a run share (`lir::run::Run`): the scratches a job takes and gives back,
+/// which grow once per worker, not once per body, under a spin lock (`free_lock`: a job that parked on a
+/// lock while it holds a scratch would let its worker start a job that makes another); and the parts of a
+/// scratch a large body's job (`SHARE_MIN`) takes for one pass and gives back, under `free_lock`: a pass
+/// runs for a part of a job, so fewer of them than scratches grow to a large body's tables, and a small
+/// body's passes use the scratch's own. The promoters, the packings' scratch (`Opt::slp`), the loop
+/// transforms' (from the first round to the vectorizer's report, with the tables `save_tables` keeps) and
+/// the pool compactions' (`Body::compact_pool`). A pass reaches the run through these alone.
+pub(package) struct Pools {
+    pub(package) free: UnsafeCell<Vector<Box<Scratch>>>,
+    pub(package) free_lock: UnsafeCell<i32>,
+    pub(package) proms: UnsafeCell<Vector<pr::Promoter>>,
+    pub(package) slps: UnsafeCell<Vector<sl::Slp>>,
+    pub(package) loops: UnsafeCell<Vector<LoopParts>>,
+    pub(package) pools: UnsafeCell<Vector<PoolScratch>>,
 }
 
-// A large body's loop window's scratch (`Run::loops`): the transforms' and the tables `save_tables` keeps.
-struct LoopParts {
-    unr: lu::LoopOpt,
-    saved: Vector<Vector<u32>>,
-    saved_lb: Vector<u64>,
+extend Pools {
+    pub(package) fn new() Pools {
+        return Pools {
+            free: UnsafeCell::<Vector<Box<Scratch>>>::new(Vector::<Box<Scratch>>::new()),
+            free_lock: UnsafeCell::<i32>::new(0),
+            proms: UnsafeCell::<Vector<pr::Promoter>>::new(Vector::<pr::Promoter>::new()),
+            slps: UnsafeCell::<Vector<sl::Slp>>::new(Vector::<sl::Slp>::new()),
+            loops: UnsafeCell::<Vector<LoopParts>>::new(Vector::<LoopParts>::new()),
+            pools: UnsafeCell::<Vector<PoolScratch>>::new(Vector::<PoolScratch>::new()),
+        };
+    }
 }
 
-// The instructions of a body past which its passes take the run's shared parts (`Run::proms`): the
+// A large body's loop window's scratch (`Pools::loops`): the transforms' and the tables `save_tables` keeps.
+pub(package) struct LoopParts {
+    pub(package) unr: lu::LoopOpt,
+    pub(package) saved: Vector<Vector<u32>>,
+    pub(package) saved_lb: Vector<u64>,
+}
+
+// The instructions of a body past which its passes take the run's shared parts (`Pools::proms`): the
 // scratches' own parts grow to smaller bodies' tables only, and a smaller body's pass takes no lock.
 const SHARE_MIN: usize = 512;
 
 // The last of pool `v` under spin lock `lock`, None when it is empty.
-fn pool_take<T>(lock: &UnsafeCell<i32>, v: &UnsafeCell<Vector<T>>) Option<T> {
+pub(package) fn pool_take<T>(lock: &UnsafeCell<i32>, v: &UnsafeCell<Vector<T>>) Option<T> {
     unsafe sc_runtime::sc_rt_spin_lock(lock.get());
     let x = unsafe (*v.get()).pop();
     unsafe sc_runtime::sc_rt_spin_unlock(lock.get());
@@ -17048,7 +17009,7 @@ fn pool_take<T>(lock: &UnsafeCell<i32>, v: &UnsafeCell<Vector<T>>) Option<T> {
 }
 
 // `x` back into pool `v` under spin lock `lock`.
-fn pool_give<T>(lock: &UnsafeCell<i32>, v: &UnsafeCell<Vector<T>>, x: T) {
+pub(package) fn pool_give<T>(lock: &UnsafeCell<i32>, v: &UnsafeCell<Vector<T>>, x: T) {
     unsafe sc_runtime::sc_rt_spin_lock(lock.get());
     unsafe (*v.get()).push(x);
     unsafe sc_runtime::sc_rt_spin_unlock(lock.get());
@@ -17057,7 +17018,7 @@ fn pool_give<T>(lock: &UnsafeCell<i32>, v: &UnsafeCell<Vector<T>>, x: T) {
 // Keep the buffers of `x`, a body a job is done with, as the spare of a rebuild of `sc` whose own are
 // smaller (by instructions; the spare it takes the place of goes on to the next): the spares grow to the
 // largest body the scratch serves, and the rebuilds stop allocating.
-const fn recycle(sc: &mut Box<Scratch>, done: Body) {
+pub(package) const fn recycle(sc: &mut Box<Scratch>, done: Body) {
     let mut x = done;
     if x.insts.capacity() > sc.il.spare.insts.capacity() {
         x = replace(&mut sc.il.spare, x);
@@ -17070,767 +17031,13 @@ const fn recycle(sc: &mut Box<Scratch>, done: Body) {
     }
 }
 
-struct Scratch {
+pub(package) struct Scratch {
     pub(package) il: il::Inliner,
     pub(package) o: Opt,
 }
 
-extend Run {
-    /// The job graph of `pk`'s bodies under `cf`; `pk` keeps no body until `finish`.
-    pub(package) fn new(pk: &mut Package, sealed: &Vector<bool>, cf: Config) Run {
-        direct_calls(pk);
-        specialize(pk);
-        // The jobs hold the bodies for the whole phase: in a table of about their count (the merges reserve
-        // it, `lir_reserve`), not one that grew by doubling.
-        let mut bodies = replace(&mut pk.bodies, Vector::<Body>::new());
-        if bodies.capacity() - bodies.len() > bodies.len() / 8 {
-            let mut fit = Vector::<Body>::with_capacity(bodies.len());
-            while let Some(b) = bodies.pop() {
-                fit.push(b);
-            }
-            fit.reverse();
-            bodies = fit;
-        }
-        let n = bodies.len();
-        let held = ast::pick(pk.held.body == NONE, n as u32, pk.held.body);
-        let mut cs = Calls {
-            at: Vector::<u32>::with_capacity(n + 1),
-            callee: Vector::<u32>::new(),
-            live: Vector::<bool>::new(),
-            arg_at: Vector::<u32>::new(),
-            arg: Vector::<u32>::new(),
-            bits: Vector::<u64>::new(),
-        };
-        calls_of(pk, &bodies, held, &mut cs, cf.jobs);
-        let mut wargs = Vector::<u64>::new();
-        let mut esc = Vector::<u64>::new();
-        let mut sp = Vector::<u64>::new();
-        let mut sp_at = Vector::<u32>::new();
-        let fx = effects(pk, &bodies, &cs, &mut wargs, &mut esc, &mut sp, &mut sp_at, cf.jobs);
-        // Per body, its count, then its parameters' ranges.
-        pk.spans.truncate(0);
-        for s in 0..pk.syms.len() {
-            let d = pk.syms[s].def;
-            pk.syms.index_mut(s).span = NONE;
-            if pk.syms[s].kind == SK_FUNC && d == NONE && pk.isa.len() != 0 && intrin::pure(
-                pk.isa,
-                pk.spell(pk.syms[s].name),
-            ) {
-                // An intrinsic that computes from its arguments alone.
-                let y = pk.syms.index_mut(s);
-                y.fx = 0;
-                y.esc = 0;
-                y.wargs = 0;
-            }
-            if pk.syms[s].kind == SK_FUNC && d != NONE {
-                pk.syms.index_mut(s).fx = fx[d as usize];
-                pk.syms.index_mut(s).esc = esc[d as usize];
-                pk.syms.index_mut(s).wargs = wargs[d as usize];
-                pk.syms.index_mut(s).span = pk.spans.len() as u32;
-                pk.spans.push(sp_at[d as usize + 1] - sp_at[d as usize]);
-                pk.spans.extend_from_slice(sp[sp_at[d as usize] as usize..sp_at[d as usize + 1] as usize]);
-            }
-        }
-        let p: &Package = pk;
-        let pkp = p as *const Package;
-        let hd = &p.held;
-        let call_at = replace(&mut cs.at, Vector::<u32>::new());
-        let calls = replace(&mut cs.callee, Vector::<u32>::new());
-        let mut refs = Vector::<u32>::new();
-        fill(&mut refs, n, 0u32);
-        for q in 0..calls.len() {
-            refs[calls[q] as usize] += 1;
-        }
-        let mut sole = Vector::<bool>::new();
-        fill(&mut sole, n, false);
-        for k in 0..n {
-            sole[k] = refs[k] == 1;
-        }
-        for s in 0..p.syms.len() {
-            let sy = p.syms[s];
-            if sy.kind == SK_FUNC && sy.def != NONE && (!sy.internal && sy.linkage != SL_LOCAL || sy.used) {
-                sole[sy.def as usize] = false;
-            }
-        }
-        let mut shape = Vector::<bool>::with_capacity(n);
-        shape.resize_default(n);
-        let mut always = Vector::<bool>::with_capacity(n);
-        always.resize_default(n);
-        let mut ok = Vector::<u8>::with_capacity(n);
-        ok.resize_default(n);
-        let mut unit = Vector::<u32>::with_capacity(n);
-        let mut bunit = Vector::<u32>::with_capacity(n);
-        for _ in 0..n {
-            unit.push(NONE);
-            bunit.push(NONE);
-        }
-        // The inliner's shape test of each body below `held` under its function's symbol (the last one
-        // that names it), by chunks of bodies on worker threads.
-        let mut owner = Vector::<u32>::new();
-        fill(&mut owner, held as usize, NONE);
-        for s in 0..p.syms.len() {
-            let sy = p.syms[s];
-            if sy.kind == SK_FUNC && sy.def != NONE && sy.def < held {
-                owner[sy.def as usize] = s as u32;
-            }
-        }
-        let mut sx = ShapeCtx {
-            p: p,
-            bodies: &bodies,
-            owner: owner.as_ptr(),
-            held: held as usize,
-            shape: shape.as_mut_ptr(),
-        };
-        par::chunks((held as usize + SHAPE_CHUNK - 1) / SHAPE_CHUNK, cf.jobs, shape_chunk, (&mut sx) as *mut ShapeCtx);
-        for s in 0..p.syms.len() {
-            let sy = p.syms[s];
-            if sy.kind == SK_FUNC && sy.def != NONE {
-                bunit[sy.def as usize] = sy.unit;
-                always[sy.def as usize] = sy.always;
-                if sy.unit < sealed.len() as u32 && sealed[sy.unit as usize] {
-                    unit[sy.def as usize] = sy.unit;
-                }
-            }
-        }
-        // A held body's facts are the ones its unit's build found.
-        for k in held as usize..n {
-            let f = hd.flags[k - held as usize];
-            shape[k] = (f & HELD_SHAPE) != 0;
-            ok[k] = if (f & HELD_OK) != 0 {
-                il::facts(&bodies[k], cf.inline) | sole[k] as u8 * il::IL_SOLE
-            } else {
-                0u8
-            };
-        }
-        let mut level = Vector::<u32>::new();
-        levels(p, n, &call_at, &calls, &shape, &mut level);
-        let mut top: u32 = 0;
-        for i in 0..n {
-            top = top.max(level[i]);
-        }
-        // The bodies by level: a counting sort, stable by index.
-        let mut at = Vector::<u32>::new();
-        at.resize_default(top as usize + 2);
-        for i in 0..n {
-            at[level[i] as usize + 1] += 1;
-        }
-        for l in 0..top as usize + 1 {
-            at[l + 1] += at[l];
-        }
-        let mut order = Vector::<u32>::new();
-        order.resize_default(n);
-        for i in 0..n {
-            order[at[level[i] as usize] as usize] = i as u32;
-            at[level[i] as usize] += 1;
-        }
-        // Counted, then listed.
-        let mut seen = Vector::<u32>::new();
-        let mut edges = Vector::<u64>::new();
-        let ne = waits(n, &call_at, &calls, &level, &mut seen, &mut edges, false);
-        edges.reserve_exact(ne);
-        let _ = waits(n, &call_at, &calls, &level, &mut seen, &mut edges, true);
-        // Each copy waits for its class's first body: an edge forward in `order`, which keeps the bodies
-        // of a level by index.
-        let dup = duplicates(p, &bodies, held, &owner, &shape, &always, &sole, &bunit, &unit, &level);
-        for k in 0..held as usize {
-            if dup[k] != NONE {
-                edges.push(dup[k] as u64 << 32 | k as u64);
-            }
-        }
-        let mut fin = Vector::<bool>::with_capacity(n);
-        for k in 0..n {
-            fin.push(k as u32 >= held);
-        }
-        let mut finals = Vector::<Option<Box<Body>>>::with_capacity(n);
-        for _ in 0..n {
-            finals.push(Option::<Box<Body>>::None);
-        }
-        return Run {
-            edges: edges,
-            order: order,
-            pk: pkp,
-            bodies: UnsafeCell::<Vector<Body>>::new(bodies),
-            finals: UnsafeCell::<Vector<Option<Box<Body>>>>::new(finals),
-            held: held,
-            call_at: call_at,
-            calls: calls,
-            wargs: wargs,
-            shape: shape,
-            unit: unit,
-            always: always,
-            sole: sole,
-            bunit: bunit,
-            level: level,
-            dup: dup,
-            ok: UnsafeCell::<Vector<u8>>::new(ok),
-            fin: psync::Mutex::<Vector<bool>>::new(fin),
-            fin_cv: psync::Condvar::new(),
-            // SC_LIR_INLINE=0 inlines nothing (a debugging aid).
-            inline: !stdlib::env_is("SC_LIR_INLINE", "0"),
-            cf: cf,
-            print: stdlib::get_env("SC_LIR_PRINT").unwrap_or(String::new()),
-            report: stdlib::env_is("SC_VEC_REPORT", "1"),
-            free: UnsafeCell::<Vector<Box<Scratch>>>::new(Vector::<Box<Scratch>>::new()),
-            free_lock: UnsafeCell::<i32>::new(0),
-            proms: UnsafeCell::<Vector<pr::Promoter>>::new(Vector::<pr::Promoter>::new()),
-            slps: UnsafeCell::<Vector<sl::Slp>>::new(Vector::<sl::Slp>::new()),
-            loops: UnsafeCell::<Vector<LoopParts>>::new(Vector::<LoopParts>::new()),
-            pools: UnsafeCell::<Vector<PoolScratch>>::new(Vector::<PoolScratch>::new()),
-        };
-    }
-
-    /// The estimated work of body `j`'s job: its instruction count (0 for a held body, which has none,
-    /// and for a copy).
-    pub(package) const fn cost(self: &Self, j: u32) u64 {
-        if j >= self.held || self.dup[j as usize] != NONE {
-            return 0;
-        }
-        return (unsafe (*self.bodies.get())[j as usize].insts.len()) as u64;
-    }
-
-    /// Optimize body `j`, once every body `edges` makes it wait for is done. Jobs of one `Run` run in
-    /// parallel: each writes its own body and `ok` entry, and reads its callees' ones.
-    pub(package) fn job(self: &Self, j: u32) {
-        let r = self;
-        if j >= r.held {
-            return;
-        }
-        if r.dup[j as usize] != NONE {
-            r.copy_of(j);
-            return;
-        }
-        let p = unsafe &*r.pk;
-        // The jobs at one level write their own bodies, results and flags at once: through the cells.
-        let base = unsafe (*r.bodies.get()).as_mut_ptr();
-        // A job preempted while it holds a scratch would make its worker's next job take another: one
-        // scratch per job in flight, not per worker.
-        prt::preempt_mask_enter();
-        let mut sc = r.take();
-        // The passes work on the body out of the package, which gets it back at the end at about its size
-        // (`take_compact`): the rebuilds swap it with the scratch's spares, whose buffers it then keeps
-        // (`recycle`).
-        let pb = unsafe &mut *(base + j as usize);
-        let mut wb = replace(pb, Body::empty());
-        let b = &mut wb;
-        r.ready(p, j, &mut sc, true, false);
-        // The inliner reads the rare blocks, the loop transforms and the code generators too: marked before
-        // the inlining (a copy takes its call's marks) and once the transforms made their blocks.
-        sc.o.estimate(p, b);
-        let inlined = sc.il.run(p, base, r.ok.get_ref(), &r.level, &r.unit, j, r.cf.inline, b);
-        // The switches as compares and branches, before the first walk, which simplifies them (a test that
-        // returns a value on either side returns a select).
-        let lowered = p.switch_tree && sws::lower(b, p.ptr_bytes, p.switch_tables);
-        if inlined || lowered {
-            sc.o.forget();
-        }
-        let _ = sc.o.run(p, b, inlined || lowered);
-        // The calls a callee's copy brought from a rare block of the callee that the walk left in a warm one
-        // (a branch that folds with the caller's values: a vector known empty grows) inline as the caller's
-        // own did. Two runs: the first folds the copies' branches and merges their blocks, the second forwards
-        // the memory across the merged blocks (an allocation's pointer stored in a slot, read back).
-        let warm = r.inline && warm_copies(b, &mut sc.il.only);
-        if warm && !r.marked_done(p, j, b, &sc.il.only) {
-            // While the job waits, its scratch serves another job, and the job takes one back after.
-            let only = replace(&mut sc.il.only, Vector::<bool>::new());
-            let (pslots, deferred) = (sc.o.pslots, sc.o.deferred);
-            r.give(sc);
-            r.await_marked(p, j, b, &only);
-            sc = r.take();
-            r.ready(p, j, &mut sc, pslots, deferred);
-            sc.il.only = only;
-        }
-        if warm {
-            let more = sc.il.run(p, base, r.ok.get_ref(), &r.level, &r.unit, j, r.cf.inline, b);
-            sc.il.only.truncate(0);
-            if more {
-                sc.o.forget();
-                let _ = sc.o.run(p, b, true);
-                sc.o.forget();
-                let _ = sc.o.run(p, b, true);
-            }
-        }
-        // The calls through a method of a constant table the walk read (`fold_ptr`, a known `&dyn`), or through
-        // a function address an inlined callee's parameter took, inline as the direct ones did.
-        if r.inline && r.direct_known(p, j, b, &mut sc.il.only) {
-            // The memory facts the walk kept know those calls as indirect ones: also when none inlines.
-            sc.o.forget();
-            let more = sc.il.run(p, base, r.ok.get_ref(), &r.level, &r.unit, j, r.cf.inline, b);
-            sc.il.only.truncate(0);
-            if more {
-                let _ = sc.o.run(p, b, true);
-            }
-        }
-        // Without tables of constants (`Package.switch_tables`), a switch the walk gave arguments (its cases'
-        // forwarding blocks merged into its edges) lowers once more.
-        if p.switch_tree && !p.switch_tables && sws::lower(b, p.ptr_bytes, false) {
-            sc.o.forget();
-            let _ = sc.o.run(p, b, true);
-        }
-        if sc.o.return_slot(p, b) {
-            let _ = sc.o.run(p, b, true);
-        }
-        if sc.o.tail_self(p, b, j) {
-            let _ = sc.o.run(p, b, true);
-        }
-        if sc.o.split_pairs(p, b) {
-            let _ = sc.o.run(p, b, true);
-        }
-        // A body callers may inline keeps its form before the split of its wide vectors when a caller may
-        // compile for wider registers (`Package.vec_max`: a run-time copy that takes a backend entry made
-        // for the build's registers): that caller splits no vector its own registers hold.
-        let vec = p.cpu_of(b).vector;
-        let mut wpre = Option::<Body>::None;
-        if vec != 0 && vec < p.vec_max && r.inline && r.shape[j as usize] && !b.naked && (il::bounded(b, r.cf.inline) || r.always[j as usize]) && wd::has_wide(
-            b,
-            vec,
-        ) {
-            let mut s = Body::empty();
-            b.copy_into(&mut s);
-            wpre = Some(s);
-        }
-        if sc.o.split_wide(p, b) {
-            let _ = sc.o.run(p, b, true);
-        }
-        // The places loops keep in registers, before the loop transforms: a final value then takes a sum
-        // that went through memory.
-        if sc.o.promote_places(p, b) {
-            let _ = sc.o.run(p, b, true);
-        }
-        // A body callers may inline keeps its form before the loop transforms and the packing: when those
-        // make vectors or rotate its loops (a rotated loop is no counted one a caller's vectorizer reads),
-        // callers inline that form, as LLVM vectorizes after inlining. A caller packs its
-        // copy once the copy's slots are values (`lir::promote`), which a vector access of a slot prevents.
-        // The copy, only of a body small enough to inline: a larger one that ends with vectors inlines in
-        // neither form (`fits`).
-        let bu = r.cf.loops;
-        if bu.vector != 0 && sc.o.unnest(p, b) {
-            let _ = sc.o.run(p, b, true);
-        }
-        if bu.vector != 0 && sc.o.merge_heads(p, b) {
-            let _ = sc.o.run(p, b, true);
-        }
-        if bu.vector != 0 && sc.o.sink_heads(p, b) {
-            let _ = sc.o.run(p, b, true);
-        }
-        if bu.vector != 0 && sc.o.pointer_counts(p, b) {
-            let _ = sc.o.run(p, b, true);
-        }
-        let snap = r.inline && r.shape[j as usize] && bu.vector != 0 && !packed(b);
-        let want = snap && (il::bounded(b, r.cf.inline) || r.always[j as usize]);
-        // A straight body (`Opt::straight`) keeps this form until the packing, which copies it: that copy
-        // serves.
-        let straight = want && sc.o.straight(p, b);
-        let mut pre = if want && !straight {
-            let mut s = replace(&mut sc.o.snap, Body::empty());
-            b.copy_into(&mut s);
-            Option::<Body>::Some(s)
-        } else {
-            Option::<Body>::None
-        };
-        let own_loops = if sc.o.shares(b) {
-            let x = pool_take(&r.free_lock, &r.loops).unwrap_or(
-                LoopParts {
-                    unr: lu::LoopOpt::new(),
-                    saved: Vector::<Vector<u32>>::new(),
-                    saved_lb: Vector::<u64>::new(),
-                },
-            );
-            Some(sc.o.swap_loops(x))
-        } else {
-            Option::<LoopParts>::None
-        };
-        // A loop a round copied is innermost again for the next one. The rounds' refusals gather per loop.
-        sc.o.unr.wide = false;
-        sc.o.unr.narrowed = false;
-        sc.o.unr.reset_refusals();
-        let mut round: u32 = 0;
-        while round < LOOP_ROUNDS && (bu.peel != 0 || bu.partial != 0 || bu.version != 0 || bu.unswitch != 0 || bu.vector != 0 || bu.fin != 0) && sc.o.loop_opts(
-            p,
-            b,
-            bu,
-        ) {
-            round += 1;
-        }
-        sc.o.defer_div = false;
-        if sc.o.deferred {
-            sc.o.deferred = false;
-            let _ = sc.o.run(p, b, true);
-        }
-        // Then rotation, which moves the exit tests the transforms above read; the loads each iteration
-        // starts with leave the rotated loops, so their sums have final values too.
-        let rotated = bu.rotate != 0 && sc.o.rotate(p, b, bu.rotate);
-        if rotated && bu.fin != 0 {
-            let _ = sc.o.loop_opts(
-                p,
-                b,
-                lu::Budgets {
-                    peel: 0,
-                    partial: 0,
-                    version: 0,
-                    version_checks: u32::MAX,
-                    unswitch: 0,
-                    rotate: 0,
-                    vector: 0,
-                    interleave: 0,
-                    fin: bu.fin,
-                },
-            );
-        }
-        // The final values compute in 128 bits (`lir::loops`): in words too.
-        if sc.o.split_pairs(p, b) {
-            let _ = sc.o.run(p, b, true);
-        }
-        // Vectors of mixed lane widths two registers wide, by parts.
-        if sc.o.unr.wide && sc.o.split_wide(p, b) {
-            let _ = sc.o.run(p, b, true);
-        }
-        if r.report && sc.o.unr.rejected.len() != 0 {
-            r.vec_report(p, &sc.o.unr.rejected);
-        }
-        if let Some(x) = own_loops {
-            pool_give(&r.free_lock, &r.loops, sc.o.swap_loops(x));
-        }
-        // Then the packing of straight-line values into vectors, on the loops' final shape.
-        if bu.vector != 0 {
-            let form = sc.o.slp(p, b);
-            if straight {
-                pre = form;
-            }
-        }
-        // Once the walks forwarded the loads of the allocations' blocks; the run folds their null tests.
-        let placed = sc.o.promote_places(p, b);
-        // Where the backend computes them in registers: arm64 every vector; x86-64 up to 32 bytes (one
-        // `pmax` where it has one, else a `pcmpgt` mask, as the select).
-        let vector = p.cpu_of(b).vector;
-        let minmax = vector != 0 && p.vops != 0 && vec_minmaxes(
-            b,
-            if p.vops == VOPS_ALL {
-                vector
-            } else {
-                vector.min(32)
-            },
-            p.vec_absd,
-        );
-        if minmax {
-            sc.o.forget();
-        }
-        if sc.o.dead_allocs(p, b) || placed || minmax {
-            let _ = sc.o.run(p, b, true);
-        }
-        // The loops' counted addresses as pointers their accesses step, on the loops' final shape.
-        if p.postinc {
-            let _ = sc.o.pointer_ivs(p, b);
-        }
-        if p.sum_trees {
-            sc.o.reassociate(p, b);
-        }
-        let _ = sc.o.split_exits(p, b);
-        let so = &mut sc.o;
-        if ret_edges(b, &mut so.mark, &mut so.edges) {
-            so.forget();
-        }
-        let _ = param_twins(b, p.ptr_bytes);
-        sc.o.estimate(p, b);
-        if r.print.len() != 0 {
-            r.print_body(p, j, b);
-        }
-        // Its callers copy its pool when they inline it, and the code generators read it: the passes'
-        // dead records go.
-        let own_cps = if sc.o.shares(b) {
-            Some(replace(&mut sc.o.cps, pool_take(&r.free_lock, &r.pools).unwrap_or(PoolScratch::new())))
-        } else {
-            Option::<PoolScratch>::None
-        };
-        b.compact_pool(&mut sc.o.cps);
-        let mut fits = r.inline && r.shape[j as usize];
-        let keep = snap && (packed(b) || rotated);
-        // The form callers inline: the one before the split of wide vectors, else the one before the loop
-        // transforms and the packing.
-        let mut form = Option::<Body>::None;
-        switch pre {
-            Some(s) => {
-                if keep && wpre.is_none() {
-                    form = Some(s);
-                } else {
-                    recycle(&mut sc, s);
-                }
-            },
-            None => {
-                if keep && packed(b) && wpre.is_none() {
-                    assert(!straight, "opt: only the packing makes vectors in a straight body");
-                    fits = false;
-                }
-            },
-        }
-        if let Some(w) = wpre {
-            form = Some(w);
-        }
-        if let Some(s) = form {
-            let fin = replace(b, s);
-            b.compact_pool(&mut sc.o.cps);
-            unsafe *((*r.finals.get()).as_mut_ptr() + j as usize) = Some(Box::new(fin.compact()));
-            recycle(&mut sc, fin);
-        }
-        // An `@always_inline` body inlines whatever its size, as does one whose call is its only reference.
-        let facts = if fits && (il::bounded(b, r.cf.inline) || r.always[j as usize] || r.sole[j as usize]) {
-            il::facts(b, r.cf.inline) | r.sole[j as usize] as u8 * il::IL_SOLE
-        } else {
-            0u8
-        };
-        if let Some(x) = own_cps {
-            pool_give(&r.free_lock, &r.pools, replace(&mut sc.o.cps, x));
-        }
-        *pb = b.take_compact();
-        recycle(&mut sc, wb);
-        unsafe *((*r.ok.get()).as_mut_ptr() + j as usize) = facts;
-        r.give(sc);
-        prt::preempt_mask_exit();
-        // Its body, facts and final form are written: the bodies waiting to inline it go on.
-        let mut g = r.fin.lock();
-        g.get_mut()[j as usize] = true;
-        r.fin_cv.notify_all();
-    }
-
-    // Scratch `sc` set for body `j`: no analyses of another body, `param_slots` still to look at the body
-    // (`pslots`), a quotient kept for the loop vectorizer (`deferred`).
-    const fn ready(self: &Self, p: &Package, j: u32, sc: &mut Box<Scratch>, pslots: bool, deferred: bool) {
-        sc.o.forget();
-        sc.o.shared = self;
-        sc.o.pslots = pslots;
-        sc.o.unit = self.bunit[j as usize];
-        // Scalar quotients by a constant stay for the loop vectorizer until the loop transforms ran.
-        sc.o.defer_div = self.cf.loops.vector != 0 && p.cpu.vector != 0;
-        sc.o.deferred = deferred;
-    }
-
-    // The body a call of `b` that `only` marks at instruction `i` reaches when its level is lower than body
-    // `j`'s (the copies brought those calls; no edge of `j` names their callees), else NONE.
-    const fn marked_callee(self: &Self, p: &Package, j: u32, b: &Body, only: &Vector<bool>, i: usize) u32 {
-        let c = if only[i] {
-            call_target(p, b, b.insts[i])
-        } else {
-            NONE
-        };
-        return ast::pick(c == NONE || self.level[c as usize] >= self.level[j as usize], NONE, c);
-    }
-
-    // Whether the job of each body `marked_callee` names has finished; false while another job holds the
-    // lock: the caller holds a scratch, and waits without it (`await_marked`).
-    fn marked_done(self: &Self, p: &Package, j: u32, b: &Body, only: &Vector<bool>) bool {
-        let held = self.fin.try_lock();
-        if held.is_none() {
-            return false;
-        }
-        let g = held.unwrap();
-        for i in 0..only.len() {
-            let c = self.marked_callee(p, j, b, only, i);
-            if c != NONE && !g.get()[c as usize] {
-                return false;
-            }
-        }
-        return true;
-    }
-
-    // Wait until the job of each body `marked_callee` names has finished. Such a body waits for bodies of
-    // lower levels alone, so the wait ends.
-    fn await_marked(self: &Self, p: &Package, j: u32, b: &Body, only: &Vector<bool>) {
-        let g = self.fin.lock();
-        for i in 0..only.len() {
-            let c = self.marked_callee(p, j, b, only, i);
-            // Each wakeup follows a job's end; the job of `c` ends once.
-            while c != NONE && !g.get()[c as usize] {
-                self.fin_cv.wait_masked(&g);
-            }
-        }
-    }
-
-    // `SC_VEC_REPORT`: each loop the vectorizer left (`rs`: its header's location and the reason), as
-    // `file:line:col: not vectorized: reason` on stderr.
-    fn vec_report(self: &Self, p: &Package, rs: &Vector<(Loc, String)>) {
-        for k in 0..rs.len() {
-            let l = rs[k].0;
-            let file = if l.file < p.files.len() as u32 {
-                p.spell(p.files[l.file as usize])
-            } else {
-                "?"
-            };
-            eprint("{}:{}:{}: not vectorized: {}\n", file, l.line, l.col, rs[k].1.as_str());
-        }
-    }
-
-    // Body `j`'s text on stderr when its function's name holds `print`.
-    fn print_body(self: &Self, p: &Package, j: u32, b: &Body) {
-        for s in 0..p.syms.len() {
-            let name = p.spell(p.syms[s].name);
-            if p.syms[s].kind == SK_FUNC && p.syms[s].def == j && name.contains(&self.print) {
-                let mut out = String::new();
-                lp::print_body(p, name, b, &mut out);
-                eprint("; body {}\n{}", j, out.as_str());
-            }
-        }
-    }
-
-    // A scratch from the free list, or a new one. The lock is held for this call only, never while a
-    // body is optimized.
-    fn take(self: &Self) Box<Scratch> {
-        switch pool_take(&self.free_lock, &self.free) {
-            Some(sc) => {
-                return sc;
-            },
-            None => {},
-        }
-        return Box::new(Scratch { il: il::Inliner::new(), o: Opt::new() });
-    }
-
-    fn give(self: &Self, sc: Box<Scratch>) {
-        pool_give(&self.free_lock, &self.free, sc);
-    }
-
-    // Body `j` as its class's first body `d` left it (`duplicates`; `d`'s job is done: an edge makes `j`
-    // wait for it): the passes give an identical body the same result. The writes go through references,
-    // which drop the values they replace.
-    fn copy_of(self: &Self, j: u32) {
-        let d = self.dup[j as usize] as usize;
-        let base = unsafe (*self.bodies.get()).as_mut_ptr();
-        let bj = unsafe &mut *(base + j as usize);
-        *bj = (unsafe &*(base + d)).compact();
-        let ok = unsafe (*self.ok.get()).as_mut_ptr();
-        unsafe *(ok + j as usize) = unsafe *(ok + d);
-        let fp = unsafe (*self.finals.get()).as_mut_ptr();
-        if let Some(f) = unsafe &*(fp + d) {
-            let fj = unsafe &mut *(fp + j as usize);
-            *fj = Some(Box::new(f.compact()));
-        }
-        let mut g = self.fin.lock();
-        g.get_mut()[j as usize] = true;
-        self.fin_cv.notify_all();
-    }
-
-    /// Give the bodies back to `pk`, the package `new` took them from, in their final forms, their constant
-    /// slots in read-only data (`const_slots`).
-    pub(package) fn finish(self: &mut Self, pk: &mut Package) {
-        let finals = self.finals.get_mut();
-        let bodies = self.bodies.get_mut();
-        for j in 0..finals.len() {
-            let f = replace(finals.index_mut(j), Option::<Box<Body>>::None);
-            if f.is_some() {
-                let mut bx = f.unwrap();
-                let pre = replace(bodies.index_mut(j), bx.replace(Body::empty()));
-                bx.set(pre);
-                finals.set(j, Some(bx));
-            }
-        }
-        pk.bodies = replace(bodies, Vector::<Body>::new());
-        const_slots(pk, finals, self.cf.jobs);
-        symbol_tables(pk, finals);
-        // The calls through a method a constant table holds (`fold_ptr`): the jobs, which ran at once, did
-        // not read another body's signature.
-        direct_calls(pk);
-    }
-
-    /// After `finish`, the form of body `k` its callers inlined, moved out: the one before the loop
-    /// transforms and the packing when those made vectors or rotated its loops, else `pk`'s, which the
-    /// caller gives back (true). Each body once.
-    pub(package) fn take_inlined(self: &mut Self, pk: &mut Package, k: u32) (Body, bool) {
-        let f = replace(self.finals.get_mut().index_mut(k as usize), Option::<Box<Body>>::None);
-        if f.is_some() {
-            let mut bx = f.unwrap();
-            return (bx.replace(Body::empty()), false);
-        }
-        let b = replace(pk.bodies.index_mut(k as usize), Body::empty());
-        assert(b.lines.len() != 0, "hold: a body taken twice");
-        return (b, true);
-    }
-
-    /// The bodies that take their class's result rather than run the passes (`duplicates`).
-    pub(package) const fn copies(self: &Self) usize {
-        let mut n: usize = 0;
-        for k in 0..self.dup.len() {
-            n += (self.dup[k] != NONE) as usize;
-        }
-        return n;
-    }
-
-    /// Whether body `k` passed the inliner's shape test, and whether its callers may inline it (after its
-    /// job).
-    pub(package) const fn shape_of(self: &Self, k: u32) bool {
-        return self.shape[k as usize];
-    }
-
-    pub(package) const fn inlinable(self: &Self, k: u32) bool {
-        return (self.ok.get_ref()[k as usize] & il::IL_OK) != 0;
-    }
-
-    /// The parameters whose memory a call of body `k` may write (`FX_ARG`), a bit each.
-    pub(package) const fn wargs_of(self: &Self, k: u32) u64 {
-        return self.wargs[k as usize];
-    }
-
-    /// The direct calls of body `k` before optimization, as bodies in instruction order with the functions
-    /// whose address it takes, then the functions of the read-only tables it names.
-    pub(package) const fn calls_of(self: &Self, k: u32) Slice<u32> {
-        return self.calls[self.call_at[k as usize] as usize..self.call_at[k as usize + 1] as usize];
-    }
-
-    // Each indirect call of body `j` (`b`) through the address of a function `j` waits for (`edges`: one
-    // `calls_of(j)` lists, of a lower level, so its job is done) whose signature the call fits: a direct call,
-    // marked in `only` (per instruction). Whether any.
-    fn direct_known(self: &Self, p: &Package, j: u32, b: &mut Body, only: &mut Vector<bool>) bool {
-        let base = unsafe (*self.bodies.get()).as_ptr();
-        let cs = self.calls_of(j);
-        let mut any = false;
-        fill(only, b.insts.len(), false);
-        for i in 0..b.insts.len() {
-            let t = b.insts[i];
-            if t.op != O_CALLIND || (t.a & (VPARAM | VFLAG)) != 0 || b.insts[t.a as usize].op != O_SYMADDR || b.insts[t.a as usize].b != 0 {
-                continue;
-            }
-            let s = b.insts[t.a as usize].a;
-            let c = p.syms[b.syms[s as usize] as usize].def;
-            if p.syms[b.syms[s as usize] as usize].kind != SK_FUNC || c == NONE || self.level[c as usize] >= self.level[j as usize] || !cs.contains(
-                &c,
-            ) || !lv::call_fits(unsafe &*(base + c as usize), b, t.b) {
-                continue;
-            }
-            b.insts[i].op = O_CALL;
-            b.insts[i].a = s;
-            only[i] = true;
-            any = true;
-        }
-        if !any {
-            only.truncate(0);
-        }
-        return any;
-    }
-}
-
-// Each direct call of `b` that an inlined copy brought (`Body.inl`) in a block that is not rare, marked in
-// `only` (per instruction). Whether any.
-fn warm_copies(b: &Body, only: &mut Vector<bool>) bool {
-    fill(only, b.insts.len(), false);
-    let mut any = false;
-    if b.inl.len() != 0 {
-        for k in 0..b.blocks.len() {
-            let bk = b.blocks[k];
-            if (bk.flags & BLOCK_RARE) != 0 {
-                continue;
-            }
-            for i in bk.start..bk.start + bk.len {
-                if b.insts[i as usize].op == O_CALL && b.inl[i as usize] != 0 {
-                    only[i as usize] = true;
-                    any = true;
-                }
-            }
-        }
-    }
-    if !any {
-        only.truncate(0);
-    }
-    return any;
-}
-
 // Whether `b` holds a vector value or stores one.
-const fn packed(b: &Body) bool {
+pub(package) const fn packed(b: &Body) bool {
     for i in 0..b.insts.len() {
         let t = b.insts[i];
         if is_vec(t.ty) || t.op == O_STORE && is_vec(b.type_of(t.b)) {
@@ -17840,28 +17047,11 @@ const fn packed(b: &Body) bool {
     return false;
 }
 
-/// `Run::job` for `driver::sched::run_jobs`: `ctx` is the `Run`.
-pub(package) fn job(ctx: *mut void, j: u32) {
-    (unsafe &*(ctx as *const Run)).job(j);
-}
-
-/// `Run::new`, every job in `order` on this thread, then `finish`: every pass on this thread, whatever
-/// `cf.jobs`.
-pub(package) fn optimize(pk: &mut Package, sealed: &Vector<bool>, cf: Config) {
-    let mut one = cf;
-    one.jobs = 1;
-    let mut r = Run::new(pk, sealed, one);
-    for k in 0..r.order.len() {
-        r.job(r.order[k]);
-    }
-    r.finish(pk);
-}
-
 // Each switch of the optimized bodies that selects symbol addresses (`sws::symbol_table`) reads them from
 // a read-only table of its own (LLVM's switch to lookup table): a load in place of a branch per case. A
 // body that took one is optimized again, which removes the cases' blocks. Its form before, the one its
 // callers inlined, stays in `pre` (`Run::take_inlined`) unless an earlier one does.
-fn symbol_tables(pk: &mut Package, pre: &mut Vector<Option<Box<Body>>>) {
+pub(package) fn symbol_tables(pk: &mut Package, pre: &mut Vector<Option<Box<Body>>>) {
     let held = pk.held_bodies();
     let owner = pk.body_owners();
     let ptr = pk.ptr_bytes;
@@ -17936,7 +17126,7 @@ const OFF_VAR: u64 = 0xFFFFFFFFFFFFFFFE;
 // they read become unused constants. A body's form before, the one its callers inlined, stays in `pre`
 // (`Run::take_inlined`) unless an earlier one does: a unit that inlines it from a record then makes the data its
 // own.
-fn const_slots(pk: &mut Package, pre: &mut Vector<Option<Box<Body>>>, jobs: u32) {
+pub(package) fn const_slots(pk: &mut Package, pre: &mut Vector<Option<Box<Body>>>, jobs: u32) {
     let held = pk.held_bodies();
     let owner = pk.body_owners();
     // Which bodies have a slot to place, by chunks on worker threads: the scan reads the package alone. The
@@ -18392,7 +17582,7 @@ extend ConstSlot {
 // counts it (`live`: one of a body below `held` outside a block that ends the program), and its range of
 // `arg` and `bits`: for each of its first 64
 // arguments, `q | root << 8` and the parameters the root takes (`root`).
-struct Calls {
+pub(package) struct Calls {
     pub(package) at: Vector<u32>,
     pub(package) callee: Vector<u32>,
     pub(package) live: Vector<bool>,
@@ -18403,7 +17593,7 @@ struct Calls {
 
 // `Calls` of `bodies`: the bodies below `held` by chunks on worker threads unless `jobs` is 1, then in
 // body order into lists of their exact sizes.
-fn calls_of(p: &Package, bodies: &Vector<Body>, held: u32, cs: &mut Calls, jobs: u32) {
+pub(package) fn calls_of(p: &Package, bodies: &Vector<Body>, held: u32, cs: &mut Calls, jobs: u32) {
     let hd = &p.held;
     let mut bounds = Vector::<u32>::new();
     chunk_bounds(bodies, held as usize, &mut bounds);
@@ -18591,7 +17781,7 @@ fn call_chunk(ctx: *mut void, ci: usize) {
 // past its parameters (a variadic one, which its accesses do not show), and a pass to a body's parameter
 // that escapes; into `sp`, the byte ranges of its parameters (`Sym.span`'s entries,
 // `sp[sp_at[k]..sp_at[k + 1]]`, `spans`). The calls and their arguments' roots are `cs`'s.
-fn effects(
+pub(package) fn effects(
     p: &Package,
     bodies: &Vector<Body>,
     cs: &Calls,
@@ -19035,19 +18225,19 @@ fn fx_chunk(ctx: *mut void, c: usize) {
 }
 
 // The bodies of a `Run::new` shape test chunk.
-const SHAPE_CHUNK: usize = 256;
+pub(package) const SHAPE_CHUNK: usize = 256;
 
 // What the shape test chunks read (per body its function's symbol, NONE for none), and per body its
 // result, each written by its chunk alone.
-struct ShapeCtx {
-    p: *const Package,
-    bodies: *const Vector<Body>,
-    owner: *const u32,
-    held: usize,
-    shape: *mut bool,
+pub(package) struct ShapeCtx {
+    pub(package) p: *const Package,
+    pub(package) bodies: *const Vector<Body>,
+    pub(package) owner: *const u32,
+    pub(package) held: usize,
+    pub(package) shape: *mut bool,
 }
 
-const fn shape_chunk(ctx: *mut void, c: usize) {
+pub(package) const fn shape_chunk(ctx: *mut void, c: usize) {
     let x = unsafe &*(ctx as *const ShapeCtx);
     let p = unsafe &*x.p;
     let bodies = unsafe &*x.bodies;
@@ -19399,7 +18589,7 @@ const fn root(b: &Body, v: Value, w: &mut u64) u8 {
 
 // Per body of the `n` of `p`, its level (`optimize`): an explicit-stack depth-first search over the direct
 // calls (`calls[call_at[k]..call_at[k + 1]]`) of the bodies `shape` marks (body << 1 | finished).
-fn levels(
+pub(package) fn levels(
     p: &Package,
     n: usize,
     call_at: &Vector<u32>,
@@ -19478,7 +18668,7 @@ fn levels(
 }
 
 // The body index a direct call `t` of `b` reaches (NONE: not a call, or no body).
-const fn call_target(p: &Package, b: &Body, t: Inst) u32 {
+pub(package) const fn call_target(p: &Package, b: &Body, t: Inst) u32 {
     if t.op != O_CALL {
         return NONE;
     }
@@ -20108,7 +19298,7 @@ const fn float_const(b: &Body, v: Value) Option<u64> {
 // of a size in `absd` (`Package.vec_absd`): their absolute difference (`vop.abs_diff`; arm64 `uabd`).
 // Outside the walk, which reads a vector operation's operands in the pool only where it numbers them.
 // Whether any changed.
-fn vec_minmaxes(b: &mut Body, max: u32, absd: u8) bool {
+pub(package) fn vec_minmaxes(b: &mut Body, max: u32, absd: u8) bool {
     let mut any = false;
     for i in 0..b.insts.len() {
         if b.insts[i].op == O_VSEL && type_bytes(b.insts[i].ty, 8) <= max && (vec_minmax(b, i as u32) || vec_absdiff(
@@ -22045,7 +21235,7 @@ const TWIN_READS: usize = 8;
 // in registers stay there (`place::parts_taken`). On the body's final form, after every pass that tells
 // more of a pointer's load than of a conversion; a caller that inlines the body reads the argument's
 // values, where the two conversions cancel. Whether any changed.
-const fn param_twins(b: &mut Body, ptr: u32) bool {
+pub(package) const fn param_twins(b: &mut Body, ptr: u32) bool {
     let e = b.blocks[0];
     let wide = int_type(ptr);
     let mut seen: [u32; TWIN_READS] = [NONE; TWIN_READS];
@@ -23135,7 +22325,7 @@ const fn other_edge(t: Inst, e: u32) u32 {
 // Make each indirect call of `pk`'s bodies through the address of a function whose signature the call fits
 // a direct call of it, before the bodies' calls order their optimization: the inliner may inline it (a
 // local binding of a function called; LLVM's InstCombine).
-fn direct_calls(pk: &mut Package) {
+pub(package) fn direct_calls(pk: &mut Package) {
     // (body, instruction, the body's symbol number), found before any changes.
     let mut fix = Vector::<(u32, u32, u32)>::new();
     for k in 0..pk.bodies.len() {
@@ -23171,7 +22361,7 @@ fn direct_calls(pk: &mut Package) {
 // replays, and assembly): the decision reads only the unit's own bodies, which a build renders or replays
 // together, so an incremental build makes the copies a full build makes. The copies go before the held
 // bodies (`Package.held`).
-fn specialize(pk: &mut Package) {
+pub(package) fn specialize(pk: &mut Package) {
     let n = pk.bodies.len();
     let held = pk.held_bodies();
     let ns = pk.syms.len();
@@ -23552,7 +22742,7 @@ const fn args_among(b: &Body, e: u32, o: u32) bool {
 // cached unit never reads the classes) at one level, with the same inliner shape, unit, function attributes
 // and whether a call is the only reference (`Run.sole`): the passes read nothing else of a body
 // (`Run::job`), so each gives them the same result and inliner facts.
-fn duplicates(
+pub(package) fn duplicates(
     p: &Package,
     bodies: &Vector<Body>,
     held: u32,
@@ -23620,7 +22810,7 @@ fn duplicates(
 
 // The edges of the bodies' job graph (`Run::edges`), pushed onto `edges` when `list`; their count. A caller
 // waits for each distinct direct callee of a lower level (`seen`: the last caller that listed it).
-fn waits(
+pub(package) fn waits(
     n: usize,
     call_at: &Vector<u32>,
     calls: &Vector<u32>,
@@ -23654,7 +22844,7 @@ const RET_EDGES: u32 = 8;
 // reachable): the native code returns at once rather than move the arguments and jump (LLVM's tail
 // duplication of return blocks; the walk makes a jump's own return). Whether any. `into` and `es` are
 // scratch.
-fn ret_edges(b: &mut Body, into: &mut Vector<u32>, es: &mut Vector<u32>) bool {
+pub(package) fn ret_edges(b: &mut Body, into: &mut Vector<u32>, es: &mut Vector<u32>) bool {
     let nb = b.blocks.len();
     // Per block, the edges into it.
     fill(into, nb, 0);

@@ -20,6 +20,7 @@ build/
                       # header dependencies, shard counts
     __ldflags         # linker flags collected from @link (one per line)
     .tu_cache         # per-TU journal/replay cache
+    .opt_cache/       # an optimizing build: each LIR optimizer job's result (pack) and their places (index)
     super_rt.h        # --emit-c: the runtime header the C units include: libc includes, arithmetic helpers
     __sc_fwd.h        # --emit-c: runtime and extern-block includes, dyn/extern declarations shared by every TU
     __sc_registry.c   # --emit-c: runtime helper definitions, ZST sentinels and the reflection registry

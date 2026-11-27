@@ -8830,6 +8830,68 @@ fn tu_cache_follows_the_line_of_an_inlined_callee() {
     assert(p.run_bin_env("").out_shows("b.spc:8"), "the moved assertion's line");
 }
 
+// A replayed unit's record holds the signature of each function its callers may not inline: a call
+// through such a function's address that the optimizer of another unit makes direct reads it
+// (`lv::call_fits`).
+@test
+fn tu_cache_keeps_the_signature_of_a_replayed_function() {
+    let p = cli::proj_new();
+    p.mkfile("build.toml", "bin = \"bin\"\nroot = \"src/main.spc\"\n");
+    p.mkfile("src/b.spc", "@noinline\npub fn g(x: i32) i32 {\n    return x * 3;\n}\n");
+    let m0 = String::from_str(
+        "import b;\n\nfn apply(f: fn(i32) i32, x: i32) i32 {\n    return f(x);\n}\n\nfn main(args: Vector<str>) i32 {\n    return apply(b::g, args.len() as i32);\n}\n",
+    );
+    p.mkfile("src/main.spc", &m0);
+    let root = p.dir();
+    assert(cli::superc_in(root, "build --profile=release -o bin").ok(), "the first build");
+    assert_eq(p.run_bin(), 3);
+    p.mkfile("src/main.spc", m0.replace("as i32);", "as i32 + 1);").as_str());
+    let r = cli::superc_env_in(root, "SC_NATIVE_STATS", "1", "build --profile=release -o bin");
+    assert(r.ok() && r.out_shows("native: b replayed"), "b replays");
+    assert_eq(p.run_bin(), 6);
+}
+
+// An optimizing build keeps each optimizer job's result with what the job read (`lir::ocache`, the tree's
+// `.opt_cache`): a job that reads the same takes the result, also in a module that compiles again; a job
+// whose inlined callee changed runs the passes. The program is the uncached build's, and a build without
+// the per-TU cache removes the entries.
+@test
+fn opt_cache_reuses_the_results_of_jobs_that_read_the_same() {
+    let p = cli::proj_new();
+    p.mkfile("build.toml", "bin = \"bin\"\nroot = \"src/main.spc\"\n");
+    p.mkfile("src/b.spc", "pub fn k() i32 {\n    return 4;\n}\n");
+    let m0 = String::from_str(
+        "import b;\n\n@noinline\nfn f(x: i32) i32 {\n    return x * b::k();\n}\n\nfn main(args: Vector<str>) i32 {\n    return f(args.len() as i32);\n}\n",
+    );
+    p.mkfile("src/main.spc", &m0);
+    let root = p.dir();
+    assert(cli::superc_in(root, "build --profile=release -o bin").ok(), "the first build");
+    assert_eq(p.run_bin(), 4);
+    let oc = format("{}/build/release/raw/.opt_cache", root);
+    assert(du::is_dir(&oc), "an optimizing build writes the entries");
+    // A function added after the others: `main` compiles again, and its other bodies read what they did;
+    // each one's job runs the passes too and finds the entry's result (`SC_OPT_CACHE_VERIFY`).
+    p.mkfile("src/main.spc", format("{}\n@noinline\npub fn h() i32 {{\n    return 2;\n}}\n", m0.as_str()).as_str());
+    let r = cli::superc_env_in(root, "SC_NATIVE_STATS", "1 SC_OPT_CACHE_VERIFY=1", "build --profile=release -o bin");
+    assert(
+        r.ok() && r.out_shows("native: main native") && r.out_shows("optimizer: ") && !r.out_shows(", 0 of them reused"),
+        "the unchanged bodies take their results",
+    );
+    assert_eq(p.run_bin(), 4);
+    // `k` gives another value: `f`, which inlines it, runs the passes.
+    p.mkfile("src/b.spc", "pub fn k() i32 {\n    return 5;\n}\n");
+    assert(cli::superc_in(root, "build --profile=release -o bin").ok(), "the build after the callee's edit");
+    assert_eq(p.run_bin(), 5);
+    let warm = loader::read_file(format("{}/bin", root).as_str()).unwrap_or(String::new());
+    assert(
+        cli::superc_env_in(root, "SC_NO_TU_CACHE", "1 SC_NO_EMIT_CACHE=1", "build --profile=release -o bin").ok(),
+        "the build without caches",
+    );
+    let cold = loader::read_file(format("{}/bin", root).as_str()).unwrap_or(String::new());
+    assert(warm.len() != 0 && warm.equals(&cold), "the program is the uncached build's");
+    assert(!du::is_dir(&oc), "a build without the per-TU cache removes the entries");
+}
+
 // A generic body parses after its module's declarations (`Parser::parse_deferred`) and is no part of the
 // module's shape: an edit that adds nodes to it compiles the module that calls it and replays the one that
 // calls only a declaration after it, whose id the edit keeps (and which no inliner copies: its line moves);
@@ -11827,7 +11889,7 @@ fn replayed_unit_inlines_as_a_rendered_one() {
 }
 
 // A replayed unit's inlinable function whose loop the optimizer vectorizes gives its callers the form
-// before the vectorization, as the build that renders it does (`lir::opt::Run::inlined`; the static read
+// before the vectorization, as the build that renders it does (`lir::run::Run::inlined`; the static read
 // keeps `mix` from the Core IR inliner): `main`'s object matches one built without the per-TU cache.
 @test
 fn replayed_unit_inlines_the_form_before_vectors() {
@@ -11854,7 +11916,7 @@ fn replayed_unit_inlines_the_form_before_vectors() {
 }
 
 // A replayed unit's inlinable function whose constant aggregate argument went to read-only data of its
-// object gives its callers the form before (`lir::opt::Run::inlined`, `const_slots`): `main` makes the data
+// object gives its callers the form before (`lir::run::Run::inlined`, `const_slots`): `main` makes the data
 // its own, as the build that renders `b` does, in place of naming the data `b`'s object holds alone. Its
 // object matches one built without the per-TU cache.
 @test

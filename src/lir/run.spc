@@ -1,0 +1,1248 @@
+// The LIR optimizer's job graph (`Run`): the bodies, the facts the inliner reads of each, the jobs that
+// optimize them (`Run::job`, the passes of `lir::opt`) and their results between builds (`lir::ocache`).
+// The bodies live in this file's `Run` alone: a pass reaches the run only through `opt::Pools`, and a job
+// reaches the other jobs' results only through `ocache::Reads`, which notes each read for the job's
+// entry.
+import lir::ir as *;
+import lir::opt as *;
+import lir::inline as il;
+import lir::loops as lu;
+import lir::verify as lv;
+import lir::switches as sws;
+import lir::wide as wd;
+import lir::ocache as oc;
+import lir::chash as ch;
+import std::parallel::sync as psync;
+import std::parallel::runtime as prt;
+import atomic;
+import stdlib;
+import ast::ast as ast;
+import utils::par as par;
+import lir::print as lp;
+import target::intrin as intrin;
+
+/// The optimization of a package's bodies as a job graph: `new` takes the bodies, `job` optimizes one,
+/// `finish` gives them back. Callees go first: each body inlines the callees that fit the inline
+/// budget (`lir::inline`), goes through `Opt::run`, then `Opt::loop_opts`. A body's level is one more
+/// than its callees' that may inline (0 without any; a call back into a body the walk is inside does not
+/// count), and a body inlines only bodies of a lower level, so each body waits for its direct callees of
+/// a lower level (`edges`), and for the callees of a lower level its copies brought before it inlines
+/// them (`warm_copies`, `await_marked`), each done as in the serial order: the result does not depend on
+/// the schedule. A body of a unit `sealed` marks (by unit) inlines into bodies of its unit only.
+pub(package) struct Run {
+    /// One edge per callee a body waits for: `callee << 32 | caller`, each pair once.
+    pub(package) edges: Vector<u64>,
+    /// The bodies by level: a serial order every edge runs forward in.
+    pub(package) order: Vector<u32>,
+    /// Per body, whether its job finished (a held body's: from the start), and the waits for it.
+    fin: psync::Mutex<Vector<bool>>,
+    fin_cv: psync::Condvar,
+    pk: *const Package,
+    bodies: UnsafeCell<Vector<Body>>,
+    // The first held body (`Package.held`), the body count without any.
+    held: u32,
+    // Per body, its direct calls before optimization, as bodies in instruction order (`calls_of`):
+    // `calls[call_at[k]..call_at[k + 1]]`.
+    call_at: Vector<u32>,
+    calls: Vector<u32>,
+    // Per body, the parameters whose memory a call of it may write (`effects`).
+    wargs: Vector<u64>,
+    shape: Vector<bool>,
+    always: Vector<bool>, // per body, whether its function is `@always_inline` (`Sym.always`)
+    // Per body, whether its one call is the only reference the package makes to it, and only its own
+    // unit may name it (`Sym.internal` or local, not `@used`): its copy there replaces it, so it inlines
+    // whatever its size (`il::IL_SOLE`), as LLVM's bonus for the last call of a local function does.
+    sole: Vector<bool>,
+    unit: Vector<u32>,
+    bunit: Vector<u32>, // per body, its function's `Sym.unit` (NONE: none)
+    bsym: Vector<u32>, // per body, its function's symbol (the last that names it; NONE: none)
+    level: Vector<u32>,
+    // Per body, the body of its class it copies (`duplicates`), NONE for the one that runs the passes.
+    dup: Vector<u32>,
+    // Per body, whether a caller may inline it: written by the body's job, read by its callers' jobs.
+    ok: UnsafeCell<Vector<u8>>, // per body, its inliner facts (`il::facts`; 0: callers may not inline it)
+    // Per body whose loop transforms or packing made vectors, or whose wide vectors split while a caller
+    // may hold them whole, its final form: `bodies` holds the form before them, which callers inline
+    // (`job`), until `finish` swaps the two (`take_inlined`). Boxed: few
+    // bodies have one, and the table holds a pointer per body.
+    finals: UnsafeCell<Vector<Option<Box<Body>>>>,
+    inline: bool,
+    cf: Config,
+    // `SC_LIR_PRINT`: each optimized body whose function's name holds it prints to stderr (a debugging aid).
+    print: String,
+    // `SC_VEC_REPORT=1`: each loop the vectorizer left prints its location and why (a debugging aid).
+    report: bool,
+    // The scratch the jobs share (`opt::Pools`), the only part of the run a pass reaches.
+    pools: Pools,
+    // The results of the earlier build's jobs, and this build's for the next (`use_cache`); the jobs that
+    // took one.
+    oc: oc::Cache,
+    reused: UnsafeCell<u32>,
+    // `SC_OPT_CACHE_VERIFY=1`: a job whose entry serves runs the passes too and checks it (`check`).
+    verify: bool,
+}
+
+// `Run::use_cache` hashes every setting of a package: a field added to it is added there.
+static_assert(sizeof(usize) != 8 || sizeof(Package) == 840, "use_cache hashes every setting of a package");
+
+// The result of an earlier build's job (`Run::cached`): the form callers inline, the final form, the
+// inliner facts, the hash of what callers read of them and the entry's place.
+struct Cached {
+    main: Body,
+    fin: Option<Box<Body>>,
+    ok: u8,
+    out: u128,
+    place: oc::Place,
+}
+
+extend Run {
+    /// The job graph of `pk`'s bodies under `cf`; `pk` keeps no body until `finish`.
+    pub(package) fn new(pk: &mut Package, sealed: &Vector<bool>, cf: Config) Run {
+        direct_calls(pk);
+        specialize(pk);
+        // The jobs hold the bodies for the whole phase: in a table of about their count (the merges reserve
+        // it, `lir_reserve`), not one that grew by doubling.
+        let mut bodies = replace(&mut pk.bodies, Vector::<Body>::new());
+        if bodies.capacity() - bodies.len() > bodies.len() / 8 {
+            let mut fit = Vector::<Body>::with_capacity(bodies.len());
+            while let Some(b) = bodies.pop() {
+                fit.push(b);
+            }
+            fit.reverse();
+            bodies = fit;
+        }
+        let n = bodies.len();
+        let held = ast::pick(pk.held.body == NONE, n as u32, pk.held.body);
+        let mut cs = Calls {
+            at: Vector::<u32>::with_capacity(n + 1),
+            callee: Vector::<u32>::new(),
+            live: Vector::<bool>::new(),
+            arg_at: Vector::<u32>::new(),
+            arg: Vector::<u32>::new(),
+            bits: Vector::<u64>::new(),
+        };
+        calls_of(pk, &bodies, held, &mut cs, cf.jobs);
+        let mut wargs = Vector::<u64>::new();
+        let mut esc = Vector::<u64>::new();
+        let mut sp = Vector::<u64>::new();
+        let mut sp_at = Vector::<u32>::new();
+        let fx = effects(pk, &bodies, &cs, &mut wargs, &mut esc, &mut sp, &mut sp_at, cf.jobs);
+        // Per body, its count, then its parameters' ranges.
+        pk.spans.truncate(0);
+        for s in 0..pk.syms.len() {
+            let d = pk.syms[s].def;
+            pk.syms.index_mut(s).span = NONE;
+            if pk.syms[s].kind == SK_FUNC && d == NONE && pk.isa.len() != 0 && intrin::pure(
+                pk.isa,
+                pk.spell(pk.syms[s].name),
+            ) {
+                // An intrinsic that computes from its arguments alone.
+                let y = pk.syms.index_mut(s);
+                y.fx = 0;
+                y.esc = 0;
+                y.wargs = 0;
+            }
+            if pk.syms[s].kind == SK_FUNC && d != NONE {
+                pk.syms.index_mut(s).fx = fx[d as usize];
+                pk.syms.index_mut(s).esc = esc[d as usize];
+                pk.syms.index_mut(s).wargs = wargs[d as usize];
+                pk.syms.index_mut(s).span = pk.spans.len() as u32;
+                pk.spans.push(sp_at[d as usize + 1] - sp_at[d as usize]);
+                pk.spans.extend_from_slice(sp[sp_at[d as usize] as usize..sp_at[d as usize + 1] as usize]);
+            }
+        }
+        let p: &Package = pk;
+        let pkp = p as *const Package;
+        let hd = &p.held;
+        let call_at = replace(&mut cs.at, Vector::<u32>::new());
+        let calls = replace(&mut cs.callee, Vector::<u32>::new());
+        let mut refs = Vector::<u32>::new();
+        fill(&mut refs, n, 0u32);
+        for q in 0..calls.len() {
+            refs[calls[q] as usize] += 1;
+        }
+        let mut sole = Vector::<bool>::new();
+        fill(&mut sole, n, false);
+        for k in 0..n {
+            sole[k] = refs[k] == 1;
+        }
+        for s in 0..p.syms.len() {
+            let sy = p.syms[s];
+            if sy.kind == SK_FUNC && sy.def != NONE && (!sy.internal && sy.linkage != SL_LOCAL || sy.used) {
+                sole[sy.def as usize] = false;
+            }
+        }
+        let mut shape = Vector::<bool>::with_capacity(n);
+        shape.resize_default(n);
+        let mut always = Vector::<bool>::with_capacity(n);
+        always.resize_default(n);
+        let mut ok = Vector::<u8>::with_capacity(n);
+        ok.resize_default(n);
+        let mut unit = Vector::<u32>::with_capacity(n);
+        let mut bunit = Vector::<u32>::with_capacity(n);
+        for _ in 0..n {
+            unit.push(NONE);
+            bunit.push(NONE);
+        }
+        // The inliner's shape test of each body below `held` under its function's symbol (the last one
+        // that names it), by chunks of bodies on worker threads.
+        let mut owner = Vector::<u32>::new();
+        fill(&mut owner, held as usize, NONE);
+        for s in 0..p.syms.len() {
+            let sy = p.syms[s];
+            if sy.kind == SK_FUNC && sy.def != NONE && sy.def < held {
+                owner[sy.def as usize] = s as u32;
+            }
+        }
+        let mut sx = ShapeCtx {
+            p: p,
+            bodies: &bodies,
+            owner: owner.as_ptr(),
+            held: held as usize,
+            shape: shape.as_mut_ptr(),
+        };
+        par::chunks((held as usize + SHAPE_CHUNK - 1) / SHAPE_CHUNK, cf.jobs, shape_chunk, (&mut sx) as *mut ShapeCtx);
+        for s in 0..p.syms.len() {
+            let sy = p.syms[s];
+            if sy.kind == SK_FUNC && sy.def != NONE {
+                bunit[sy.def as usize] = sy.unit;
+                always[sy.def as usize] = sy.always;
+                if sy.unit < sealed.len() as u32 && sealed[sy.unit as usize] {
+                    unit[sy.def as usize] = sy.unit;
+                }
+            }
+        }
+        // A held body's facts are the ones its unit's build found.
+        for k in held as usize..n {
+            let f = hd.flags[k - held as usize];
+            shape[k] = (f & HELD_SHAPE) != 0;
+            ok[k] = if (f & HELD_OK) != 0 {
+                il::facts(&bodies[k], cf.inline) | sole[k] as u8 * il::IL_SOLE
+            } else {
+                0u8
+            };
+        }
+        let mut level = Vector::<u32>::new();
+        levels(p, n, &call_at, &calls, &shape, &mut level);
+        let mut top: u32 = 0;
+        for i in 0..n {
+            top = top.max(level[i]);
+        }
+        // The bodies by level: a counting sort, stable by index.
+        let mut at = Vector::<u32>::new();
+        at.resize_default(top as usize + 2);
+        for i in 0..n {
+            at[level[i] as usize + 1] += 1;
+        }
+        for l in 0..top as usize + 1 {
+            at[l + 1] += at[l];
+        }
+        let mut order = Vector::<u32>::new();
+        order.resize_default(n);
+        for i in 0..n {
+            order[at[level[i] as usize] as usize] = i as u32;
+            at[level[i] as usize] += 1;
+        }
+        // Counted, then listed.
+        let mut seen = Vector::<u32>::new();
+        let mut edges = Vector::<u64>::new();
+        let ne = waits(n, &call_at, &calls, &level, &mut seen, &mut edges, false);
+        edges.reserve_exact(ne);
+        let _ = waits(n, &call_at, &calls, &level, &mut seen, &mut edges, true);
+        // Each copy waits for its class's first body: an edge forward in `order`, which keeps the bodies
+        // of a level by index.
+        let dup = duplicates(p, &bodies, held, &owner, &shape, &always, &sole, &bunit, &unit, &level);
+        let mut bsym = owner;
+        for k in held as usize..n {
+            bsym.push(hd.syms[k - held as usize]);
+        }
+        for k in 0..held as usize {
+            if dup[k] != NONE {
+                edges.push(dup[k] as u64 << 32 | k as u64);
+            }
+        }
+        let mut fin = Vector::<bool>::with_capacity(n);
+        for k in 0..n {
+            fin.push(k as u32 >= held);
+        }
+        let mut finals = Vector::<Option<Box<Body>>>::with_capacity(n);
+        for _ in 0..n {
+            finals.push(Option::<Box<Body>>::None);
+        }
+        return Run {
+            edges: edges,
+            order: order,
+            pk: pkp,
+            bodies: UnsafeCell::<Vector<Body>>::new(bodies),
+            finals: UnsafeCell::<Vector<Option<Box<Body>>>>::new(finals),
+            held: held,
+            call_at: call_at,
+            calls: calls,
+            wargs: wargs,
+            shape: shape,
+            unit: unit,
+            always: always,
+            sole: sole,
+            bunit: bunit,
+            bsym: bsym,
+            level: level,
+            dup: dup,
+            ok: UnsafeCell::<Vector<u8>>::new(ok),
+            fin: psync::Mutex::<Vector<bool>>::new(fin),
+            fin_cv: psync::Condvar::new(),
+            // SC_LIR_INLINE=0 inlines nothing (a debugging aid).
+            inline: !stdlib::env_is("SC_LIR_INLINE", "0"),
+            cf: cf,
+            print: stdlib::get_env("SC_LIR_PRINT").unwrap_or(String::new()),
+            report: stdlib::env_is("SC_VEC_REPORT", "1"),
+            pools: Pools::new(),
+            oc: oc::Cache::off(),
+            reused: UnsafeCell::<u32>::new(0),
+            verify: stdlib::env_is("SC_OPT_CACHE_VERIFY", "1"),
+        };
+    }
+
+    /// Take the results of the jobs of an earlier build whose jobs read what this build's would
+    /// (`lir::ocache`): the entries of directory `dir` written under the same settings, the build's `salt`
+    /// and the package's and run's own; this build's entries go there. Off while a debugging aid prints from
+    /// the jobs.
+    pub(package) fn use_cache(self: &mut Self, dir: str, salt: u64) {
+        if self.print.len() != 0 || self.report {
+            return;
+        }
+        let p = unsafe &*self.pk;
+        let mut h = ch::Hash128 { a: salt, b: 0x2127599BF4325C37u64 };
+        h.w(p.ptr_bytes as u64 | p.vec_regs as u64 << 32);
+        h.w(
+            p.pic as u64 | p.no_plt as u64 << 1 | p.debug as u64 << 2 | p.omit_fp as u64 << 3 | p.tail as u64 << 4 | p.vfloat as u64 << 5 | p.vround_away as u64 << 6 | p.mul_high as u64 << 7 | p.bswap as u64 << 8 | p.bitrev as u64 << 9 | p.vucmp as u64 << 10 | p.ccmp as u64 << 11 | p.postinc as u64 << 12 | p.hfa_regs as u64 << 13 | p.apairs as u64 << 14 | p.sum_trees as u64 << 15 | p.pairs as u64 << 16 | p.align_loops as u64 << 17 | p.fit_lines as u64 << 18 | p.mask_bits as u64 << 19 | p.lane_insert as u64 << 20 | p.switch_tree as u64 << 21 | p.switch_tables as u64 << 22,
+        );
+        h.w(
+            p.protect as u64 | p.vops as u64 << 8 | p.vec_mulh as u64 << 16 | p.vec_sat as u64 << 24 | p.vec_absd as u64 << 32 | p.vec_reduce as u64 << 40 | p.vminnum as u64 << 48 | p.fmath as u64 << 56,
+        );
+        h.w(p.vec_accs as u64 | p.vec_sumw as u64 << 32 | p.split as u64 << 48);
+        h.w(p.arg_copy as u64 | p.ret_regs as u64 << 32);
+        h.w(p.vec_max);
+        h.w(
+            p.dit as u64 | p.sve_byte as u64 << 8 | p.vec_ld3 as u64 << 16 | p.lane_mem as u64 << 24 | p.gather_bytes as u64 << 32,
+        );
+        h.w(p.copy_flags.len() as u64);
+        for k in 0..p.copy_flags.len() {
+            h.w(p.copy_flags[k]);
+        }
+        h.s(p.isa);
+        h.s(&p.comp_dir);
+        p.cpu.hash_into(&mut h);
+        let cf = self.cf;
+        h.w(cf.inline.warm as u64 | cf.inline.all as u64 << 32);
+        h.w(cf.loops.peel as u64 | cf.loops.partial as u64 << 32);
+        h.w(cf.loops.version as u64 | cf.loops.version_checks as u64 << 32);
+        h.w(cf.loops.unswitch as u64 | cf.loops.rotate as u64 << 32);
+        h.w(cf.loops.vector as u64 | cf.loops.interleave as u64 << 32);
+        h.w(cf.loops.fin as u64 | self.inline as u64 << 32);
+        let n = unsafe (*self.bodies.get()).len();
+        self.oc = oc::Cache::open(dir, h.key(), p, n);
+        // A held body's result is the one its unit's build made.
+        let ok = self.ok.get_ref();
+        for k in self.held as usize..n {
+            self.oc.set_out(k as u32, out_hash(p, unsafe &(*self.bodies.get())[k], ok[k]));
+        }
+    }
+
+    /// The bodies whose jobs run the passes or take an earlier build's result (`use_cache`), and those whose
+    /// entry serves (under `SC_OPT_CACHE_VERIFY=1`, checked rather than taken).
+    pub(package) const fn reuse(self: &Self) (u32, u32) {
+        let mut n: u32 = 0;
+        for j in 0..self.held as usize {
+            n += (self.dup[j] == NONE) as u32;
+        }
+        return (n, *self.reused.get_ref());
+    }
+
+    /// The estimated work of body `j`'s job: its instruction count (0 for a held body, which has none,
+    /// and for a copy).
+    pub(package) const fn cost(self: &Self, j: u32) u64 {
+        if j >= self.held || self.dup[j as usize] != NONE {
+            return 0;
+        }
+        return (unsafe (*self.bodies.get())[j as usize].insts.len()) as u64;
+    }
+
+    /// Optimize body `j`, once every body `edges` makes it wait for is done. Jobs of one `Run` run in
+    /// parallel: each writes its own body and `ok` entry, and reads its callees' ones.
+    pub(package) fn job(self: &Self, j: u32) {
+        let r = self;
+        if j >= r.held {
+            return;
+        }
+        if r.dup[j as usize] != NONE {
+            r.copy_of(j);
+            return;
+        }
+        let p = unsafe &*r.pk;
+        // The jobs at one level write their own bodies, results and flags at once: through the cells.
+        let base = unsafe (*r.bodies.get()).as_mut_ptr();
+        // A job preempted while it holds a scratch would make its worker's next job take another: one
+        // scratch per job in flight, not per worker. Its hashes too, which a preempted job would leave
+        // half done while its worker starts another (`lir::ocache`).
+        prt::preempt_mask_enter();
+        let pb = unsafe &mut *(base + j as usize);
+        // The body's key and symbols before the passes; an earlier build's result for them when one serves.
+        let mut ins = Vector::<u32>::new();
+        let key = if r.oc.on {
+            r.key_of(p, j, pb, &mut ins)
+        } else {
+            0u128
+        };
+        // Under `SC_OPT_CACHE_VERIFY=1` the job runs the passes anyway and checks the entry's result.
+        let mut expect = Option::<Cached>::None;
+        if r.oc.on {
+            if let Some(c) = r.cached(p, j, key) {
+                if !r.verify {
+                    r.install(j, c);
+                    prt::preempt_mask_exit();
+                    r.done(j);
+                    return;
+                }
+                expect = Some(c);
+            }
+        }
+        // The other jobs' results, read only through `rd`, which notes each one (`lir::ocache`).
+        let rd = oc::Reads::new(base, unsafe (*r.ok.get()).as_ptr());
+        let mut sc = r.take();
+        // The passes work on the body out of the package, which gets it back at the end at about its size
+        // (`take_compact`): the rebuilds swap it with the scratch's spares, whose buffers it then keeps
+        // (`recycle`).
+        let mut wb = replace(pb, Body::empty());
+        let b = &mut wb;
+        r.ready(p, j, &mut sc, true, false);
+        // The inliner reads the rare blocks, the loop transforms and the code generators too: marked before
+        // the inlining (a copy takes its call's marks) and once the transforms made their blocks.
+        sc.o.estimate(p, b);
+        let inlined = sc.il.run(p, &rd, &r.level, &r.unit, j, r.cf.inline, b);
+        // The switches as compares and branches, before the first walk, which simplifies them (a test that
+        // returns a value on either side returns a select).
+        let lowered = p.switch_tree && sws::lower(b, p.ptr_bytes, p.switch_tables);
+        if inlined || lowered {
+            sc.o.forget();
+        }
+        let _ = sc.o.run(p, b, inlined || lowered);
+        // The calls a callee's copy brought from a rare block of the callee that the walk left in a warm one
+        // (a branch that folds with the caller's values: a vector known empty grows) inline as the caller's
+        // own did. Two runs: the first folds the copies' branches and merges their blocks, the second forwards
+        // the memory across the merged blocks (an allocation's pointer stored in a slot, read back).
+        let warm = r.inline && warm_copies(b, &mut sc.il.only);
+        if warm && !r.marked_done(p, j, b, &sc.il.only) {
+            // While the job waits, its scratch serves another job, and the job takes one back after.
+            let only = replace(&mut sc.il.only, Vector::<bool>::new());
+            let (pslots, deferred) = (sc.o.pslots, sc.o.deferred);
+            r.give(sc);
+            r.await_marked(p, j, b, &only);
+            sc = r.take();
+            r.ready(p, j, &mut sc, pslots, deferred);
+            sc.il.only = only;
+        }
+        if warm {
+            let more = sc.il.run(p, &rd, &r.level, &r.unit, j, r.cf.inline, b);
+            sc.il.only.truncate(0);
+            if more {
+                sc.o.forget();
+                let _ = sc.o.run(p, b, true);
+                sc.o.forget();
+                let _ = sc.o.run(p, b, true);
+            }
+        }
+        // The calls through a method of a constant table the walk read (`fold_ptr`, a known `&dyn`), or through
+        // a function address an inlined callee's parameter took, inline as the direct ones did.
+        if r.inline && r.direct_known(p, j, b, &mut sc.il.only, &rd) {
+            // The memory facts the walk kept know those calls as indirect ones: also when none inlines.
+            sc.o.forget();
+            let more = sc.il.run(p, &rd, &r.level, &r.unit, j, r.cf.inline, b);
+            sc.il.only.truncate(0);
+            if more {
+                let _ = sc.o.run(p, b, true);
+            }
+        }
+        // Without tables of constants (`Package.switch_tables`), a switch the walk gave arguments (its cases'
+        // forwarding blocks merged into its edges) lowers once more.
+        if p.switch_tree && !p.switch_tables && sws::lower(b, p.ptr_bytes, false) {
+            sc.o.forget();
+            let _ = sc.o.run(p, b, true);
+        }
+        if sc.o.return_slot(p, b) {
+            let _ = sc.o.run(p, b, true);
+        }
+        if sc.o.tail_self(p, b, j) {
+            let _ = sc.o.run(p, b, true);
+        }
+        if sc.o.split_pairs(p, b) {
+            let _ = sc.o.run(p, b, true);
+        }
+        // A body callers may inline keeps its form before the split of its wide vectors when a caller may
+        // compile for wider registers (`Package.vec_max`: a run-time copy that takes a backend entry made
+        // for the build's registers): that caller splits no vector its own registers hold.
+        let vec = p.cpu_of(b).vector;
+        let mut wpre = Option::<Body>::None;
+        if vec != 0 && vec < p.vec_max && r.inline && r.shape[j as usize] && !b.naked && (il::bounded(b, r.cf.inline) || r.always[j as usize]) && wd::has_wide(
+            b,
+            vec,
+        ) {
+            let mut s = Body::empty();
+            b.copy_into(&mut s);
+            wpre = Some(s);
+        }
+        if sc.o.split_wide(p, b) {
+            let _ = sc.o.run(p, b, true);
+        }
+        // The places loops keep in registers, before the loop transforms: a final value then takes a sum
+        // that went through memory.
+        if sc.o.promote_places(p, b) {
+            let _ = sc.o.run(p, b, true);
+        }
+        // A body callers may inline keeps its form before the loop transforms and the packing: when those
+        // make vectors or rotate its loops (a rotated loop is no counted one a caller's vectorizer reads),
+        // callers inline that form, as LLVM vectorizes after inlining. A caller packs its
+        // copy once the copy's slots are values (`lir::promote`), which a vector access of a slot prevents.
+        // The copy, only of a body small enough to inline: a larger one that ends with vectors inlines in
+        // neither form (`fits`).
+        let bu = r.cf.loops;
+        if bu.vector != 0 && sc.o.unnest(p, b) {
+            let _ = sc.o.run(p, b, true);
+        }
+        if bu.vector != 0 && sc.o.merge_heads(p, b) {
+            let _ = sc.o.run(p, b, true);
+        }
+        if bu.vector != 0 && sc.o.sink_heads(p, b) {
+            let _ = sc.o.run(p, b, true);
+        }
+        if bu.vector != 0 && sc.o.pointer_counts(p, b) {
+            let _ = sc.o.run(p, b, true);
+        }
+        let snap = r.inline && r.shape[j as usize] && bu.vector != 0 && !packed(b);
+        let want = snap && (il::bounded(b, r.cf.inline) || r.always[j as usize]);
+        // A straight body (`Opt::straight`) keeps this form until the packing, which copies it: that copy
+        // serves.
+        let straight = want && sc.o.straight(p, b);
+        let mut pre = if want && !straight {
+            let mut s = replace(&mut sc.o.snap, Body::empty());
+            b.copy_into(&mut s);
+            Option::<Body>::Some(s)
+        } else {
+            Option::<Body>::None
+        };
+        let own_loops = if sc.o.shares(b) {
+            let x = pool_take(&r.pools.free_lock, &r.pools.loops).unwrap_or(
+                LoopParts {
+                    unr: lu::LoopOpt::new(),
+                    saved: Vector::<Vector<u32>>::new(),
+                    saved_lb: Vector::<u64>::new(),
+                },
+            );
+            Some(sc.o.swap_loops(x))
+        } else {
+            Option::<LoopParts>::None
+        };
+        // A loop a round copied is innermost again for the next one. The rounds' refusals gather per loop.
+        sc.o.unr.wide = false;
+        sc.o.unr.narrowed = false;
+        sc.o.unr.reset_refusals();
+        let mut round: u32 = 0;
+        while round < LOOP_ROUNDS && (bu.peel != 0 || bu.partial != 0 || bu.version != 0 || bu.unswitch != 0 || bu.vector != 0 || bu.fin != 0) && sc.o.loop_opts(
+            p,
+            b,
+            bu,
+        ) {
+            round += 1;
+        }
+        sc.o.defer_div = false;
+        if sc.o.deferred {
+            sc.o.deferred = false;
+            let _ = sc.o.run(p, b, true);
+        }
+        // Then rotation, which moves the exit tests the transforms above read; the loads each iteration
+        // starts with leave the rotated loops, so their sums have final values too.
+        let rotated = bu.rotate != 0 && sc.o.rotate(p, b, bu.rotate);
+        if rotated && bu.fin != 0 {
+            let _ = sc.o.loop_opts(
+                p,
+                b,
+                lu::Budgets {
+                    peel: 0,
+                    partial: 0,
+                    version: 0,
+                    version_checks: u32::MAX,
+                    unswitch: 0,
+                    rotate: 0,
+                    vector: 0,
+                    interleave: 0,
+                    fin: bu.fin,
+                },
+            );
+        }
+        // The final values compute in 128 bits (`lir::loops`): in words too.
+        if sc.o.split_pairs(p, b) {
+            let _ = sc.o.run(p, b, true);
+        }
+        // Vectors of mixed lane widths two registers wide, by parts.
+        if sc.o.unr.wide && sc.o.split_wide(p, b) {
+            let _ = sc.o.run(p, b, true);
+        }
+        if r.report && sc.o.unr.rejected.len() != 0 {
+            r.vec_report(p, &sc.o.unr.rejected);
+        }
+        if let Some(x) = own_loops {
+            pool_give(&r.pools.free_lock, &r.pools.loops, sc.o.swap_loops(x));
+        }
+        // Then the packing of straight-line values into vectors, on the loops' final shape.
+        if bu.vector != 0 {
+            let form = sc.o.slp(p, b);
+            if straight {
+                pre = form;
+            }
+        }
+        // Once the walks forwarded the loads of the allocations' blocks; the run folds their null tests.
+        let placed = sc.o.promote_places(p, b);
+        // Where the backend computes them in registers: arm64 every vector; x86-64 up to 32 bytes (one
+        // `pmax` where it has one, else a `pcmpgt` mask, as the select).
+        let vector = p.cpu_of(b).vector;
+        let minmax = vector != 0 && p.vops != 0 && vec_minmaxes(
+            b,
+            if p.vops == VOPS_ALL {
+                vector
+            } else {
+                vector.min(32)
+            },
+            p.vec_absd,
+        );
+        if minmax {
+            sc.o.forget();
+        }
+        if sc.o.dead_allocs(p, b) || placed || minmax {
+            let _ = sc.o.run(p, b, true);
+        }
+        // The loops' counted addresses as pointers their accesses step, on the loops' final shape.
+        if p.postinc {
+            let _ = sc.o.pointer_ivs(p, b);
+        }
+        if p.sum_trees {
+            sc.o.reassociate(p, b);
+        }
+        let _ = sc.o.split_exits(p, b);
+        let so = &mut sc.o;
+        if ret_edges(b, &mut so.mark, &mut so.edges) {
+            so.forget();
+        }
+        let _ = param_twins(b, p.ptr_bytes);
+        sc.o.estimate(p, b);
+        if r.print.len() != 0 {
+            r.print_body(p, j, b);
+        }
+        // Its callers copy its pool when they inline it, and the code generators read it: the passes'
+        // dead records go.
+        let own_cps = if sc.o.shares(b) {
+            Some(replace(&mut sc.o.cps, pool_take(&r.pools.free_lock, &r.pools.pools).unwrap_or(PoolScratch::new())))
+        } else {
+            Option::<PoolScratch>::None
+        };
+        b.compact_pool(&mut sc.o.cps);
+        let mut fits = r.inline && r.shape[j as usize];
+        let keep = snap && (packed(b) || rotated);
+        // The form callers inline: the one before the split of wide vectors, else the one before the loop
+        // transforms and the packing.
+        let mut form = Option::<Body>::None;
+        switch pre {
+            Some(s) => {
+                if keep && wpre.is_none() {
+                    form = Some(s);
+                } else {
+                    recycle(&mut sc, s);
+                }
+            },
+            None => {
+                if keep && packed(b) && wpre.is_none() {
+                    assert(!straight, "opt: only the packing makes vectors in a straight body");
+                    fits = false;
+                }
+            },
+        }
+        if let Some(w) = wpre {
+            form = Some(w);
+        }
+        if let Some(s) = form {
+            let fin = replace(b, s);
+            b.compact_pool(&mut sc.o.cps);
+            unsafe *((*r.finals.get()).as_mut_ptr() + j as usize) = Some(Box::new(fin.compact()));
+            recycle(&mut sc, fin);
+        }
+        // An `@always_inline` body inlines whatever its size, as does one whose call is its only reference.
+        let facts = if fits && (il::bounded(b, r.cf.inline) || r.always[j as usize] || r.sole[j as usize]) {
+            il::facts(b, r.cf.inline) | r.sole[j as usize] as u8 * il::IL_SOLE
+        } else {
+            0u8
+        };
+        if let Some(x) = own_cps {
+            pool_give(&r.pools.free_lock, &r.pools.pools, replace(&mut sc.o.cps, x));
+        }
+        *pb = b.take_compact();
+        recycle(&mut sc, wb);
+        unsafe *((*r.ok.get()).as_mut_ptr() + j as usize) = facts;
+        r.give(sc);
+        if r.oc.on {
+            r.record(p, j, key, &ins, &rd, facts);
+        }
+        if let Some(c) = expect {
+            r.check(p, j, &c, facts);
+        }
+        prt::preempt_mask_exit();
+        r.done(j);
+    }
+
+    // Body `j`'s body, facts and final form are written: the bodies waiting to inline it go on.
+    fn done(self: &Self, j: u32) {
+        let mut g = self.fin.lock();
+        g.get_mut()[j as usize] = true;
+        self.fin_cv.notify_all();
+    }
+
+    // Wait until body `c`'s job has finished.
+    fn await_done(self: &Self, c: u32) {
+        let g = self.fin.lock();
+        // Each wakeup follows a job's end; the job of `c` ends once.
+        while !g.get()[c as usize] {
+            self.fin_cv.wait_masked(&g);
+        }
+    }
+
+    // Body `j`'s key (`lir::ocache`): the settings, the facts the run holds of it and its body `b` before the
+    // passes, whose symbols go into `ins`.
+    fn key_of(self: &Self, p: &Package, j: u32, b: &Body, ins: &mut Vector<u32>) u128 {
+        let mut h = ch::Hash128 { a: (self.oc.cfg >> 64) as u64, b: self.oc.cfg as u64 };
+        h.w(self.shape[j as usize] as u64 | self.always[j as usize] as u64 << 1 | self.sole[j as usize] as u64 << 2);
+        ch::body_hash(&mut h, p, b, false, ins);
+        return h.key();
+    }
+
+    // Into `h`, what body `j`'s job reads of `p` (`lir::ocache`): each of symbols `syms` whole, with whether it
+    // is of the body's unit (`fold_ptr`), the callee of each of calls `calls` (`call_read`), and the result of
+    // each of the functions `reads` (`result_read`).
+    fn read_hash(
+        self: &Self,
+        h: &mut ch::Hash128,
+        p: &Package,
+        j: u32,
+        syms: &Vector<u32>,
+        calls: &Vector<u32>,
+        reads: &Vector<u32>,
+        wait: bool,
+    ) {
+        h.w(syms.len() as u64);
+        for q in 0..syms.len() {
+            let x = self.oc.sym(syms[q]);
+            h.w((x >> 64) as u64);
+            h.w(x as u64);
+            h.w((p.syms[syms[q] as usize].unit == self.bunit[j as usize]) as u64);
+        }
+        h.w(calls.len() as u64);
+        for q in 0..calls.len() {
+            self.call_read(h, p, j, calls[q]);
+        }
+        h.w(reads.len() as u64);
+        for q in 0..reads.len() {
+            self.result_read(h, p, j, reads[q], wait);
+        }
+    }
+
+    // Into `h`, what the inliner of body `j` reads of a call of symbol `s` (`il::Inliner::plan`,
+    // `direct_known`): the symbol whole, whether its body is of a lower level and of a unit that keeps its
+    // bodies from `j`'s.
+    const fn call_read(self: &Self, h: &mut ch::Hash128, p: &Package, j: u32, s: u32) {
+        let x = self.oc.sym(s);
+        h.w((x >> 64) as u64);
+        h.w(x as u64);
+        let y = p.syms[s as usize];
+        if y.kind != SK_FUNC || y.def == NONE {
+            h.w(0);
+            return;
+        }
+        let c = y.def as usize;
+        let lower = self.level[c] < self.level[j as usize];
+        let sealed = self.unit[c] != NONE && self.unit[c] != self.unit[j as usize];
+        h.w(1 | lower as u64 << 1 | sealed as u64 << 2);
+    }
+
+    // Into `h`, the result of the job of function `s`'s body that body `j`'s job read (`oc::Reads`): its
+    // inliner facts and the form callers inline (`out_of`), once that job ends (`wait`: a job that read them
+    // waited for it). A job reads only the results of bodies of a lower level.
+    fn result_read(self: &Self, h: &mut ch::Hash128, p: &Package, j: u32, s: u32, wait: bool) {
+        let y = p.syms[s as usize];
+        if y.kind != SK_FUNC || y.def == NONE || self.level[y.def as usize] >= self.level[j as usize] {
+            h.w(0);
+            return;
+        }
+        if wait {
+            self.await_done(y.def);
+        }
+        let o = self.oc.out_of(y.def);
+        h.w(1);
+        h.w((o >> 64) as u64);
+        h.w(o as u64);
+    }
+
+    // The result of the earlier build's job of body `j` under `key` (`lir::ocache`), when that job's reads
+    // hash as they do now.
+    fn cached(self: &Self, p: &Package, j: u32, key: u128) Option<Cached> {
+        let (e, place) = switch self.oc.lookup(key) {
+            Some(x) => x,
+            None => {
+                return None;
+            },
+        };
+        let mut syms = Vector::<u32>::with_capacity(e.syms.len());
+        for q in 0..e.syms.len() {
+            let s = p.find_symbol(e.names.at(e.syms[q] as usize).as_str());
+            if s == NONE {
+                return None;
+            }
+            syms.push(s);
+        }
+        let mut calls = Vector::<u32>::with_capacity(e.calls.len());
+        for q in 0..e.calls.len() {
+            let s = p.find_symbol(e.names.at(e.calls[q] as usize).as_str());
+            if s == NONE {
+                return None;
+            }
+            calls.push(s);
+        }
+        let mut reads = Vector::<u32>::with_capacity(e.reads.len());
+        for q in 0..e.reads.len() {
+            let s = p.find_symbol(e.names.at(e.reads[q] as usize).as_str());
+            if s == NONE {
+                return None;
+            }
+            reads.push(s);
+        }
+        let mut h = ch::Hash128 { a: (key >> 64) as u64, b: key as u64 };
+        self.read_hash(&mut h, p, j, &syms, &calls, &reads, true);
+        if h.key() != (e.da as u128 << 64 | e.db) {
+            return None;
+        }
+        let mut x = e;
+        let mut main = replace(&mut x.main, Body::empty());
+        if !self.oc.take(p, &x, &mut main) {
+            return None;
+        }
+        let mut fin = Option::<Box<Body>>::None;
+        if let Some(mut f) = x.fin.pop() {
+            if !self.oc.take(p, &x, &mut f) {
+                return None;
+            }
+            fin = Some(Box::new(f));
+        }
+        let _ = unsafe atomic::add_u32(self.reused.get(), 1, 3);
+        return Some(Cached { main: main, fin: fin, ok: x.ok, out: x.oa as u128 << 64 | x.ob, place: place });
+    }
+
+    // Body `j`'s result `c` from the earlier build's entry (`cached`), in place of its job's.
+    fn install(self: &Self, j: u32, c: Cached) {
+        let mut x = c;
+        // Through references: the body before the passes and the empty final form go.
+        *unsafe &mut *((*self.bodies.get()).as_mut_ptr() + j as usize) = replace(&mut x.main, Body::empty());
+        *unsafe &mut *((*self.finals.get()).as_mut_ptr() + j as usize) = replace(&mut x.fin, Option::<Box<Body>>::None);
+        unsafe *((*self.ok.get()).as_mut_ptr() + j as usize) = x.ok;
+        self.oc.set_out(j, x.out);
+        self.oc.keep(j, x.place);
+    }
+
+    // `SC_OPT_CACHE_VERIFY=1`: body `j`'s job, which ran the passes, made result `c` of the entry whose reads
+    // hashed as its own (`cached`), with inliner facts `ok`; else a read the entry does not hold changed
+    // the result, and the build stops.
+    fn check(self: &Self, p: &Package, j: u32, c: &Cached, ok: u8) {
+        let mut refs = Vector::<u32>::new();
+        let mut a = ch::Hash128 { a: 1, b: 2 };
+        let mut b = ch::Hash128 { a: 1, b: 2 };
+        ch::body_hash(&mut a, p, unsafe &*((*self.bodies.get()).as_ptr() + j as usize), false, &mut refs);
+        ch::body_hash(&mut b, p, &c.main, false, &mut refs);
+        let fa = unsafe &*((*self.finals.get()).as_ptr() + j as usize);
+        a.w(fa.is_some() as u64);
+        b.w(c.fin.is_some() as u64);
+        if let Some(f) = fa {
+            ch::body_hash(&mut a, p, f.deref(), false, &mut refs);
+        }
+        if let Some(f) = &c.fin {
+            ch::body_hash(&mut b, p, f.deref(), false, &mut refs);
+        }
+        if a.key() != b.key() || ok != c.ok {
+            let s = self.bsym[j as usize];
+            let name = if s == NONE {
+                "?"
+            } else {
+                p.spell(p.syms[s as usize].name)
+            };
+            panic(
+                format(
+                    "optimizer cache: `{}` optimizes otherwise than its entry, whose reads hash the same: a read the entry does not hold (lir::ocache)",
+                    name,
+                ).as_str(),
+            );
+        }
+    }
+
+    // Keep body `j`'s result, with inliner facts `ok`, for the next build under `key` (`lir::ocache`): with
+    // what its job read: the symbols of its body before the passes (`ins`) and of the copies it inlined
+    // (`rd`), with the read-only data their relocations reach, from which the walk folds loads
+    // (`fold_ptr`, `fold_data`); and the calls the inliner looked at.
+    fn record(self: &Self, p: &Package, j: u32, key: u128, ins: &Vector<u32>, rd: &oc::Reads, ok: u8) {
+        let base = unsafe (*self.bodies.get()).as_mut_ptr();
+        let mut syms = Vector::<u32>::with_capacity(ins.len());
+        let mut seen = Set::<u32>::new();
+        for q in 0..ins.len() {
+            if !seen.contains(&ins[q]) {
+                seen.insert(ins[q]);
+                syms.push(ins[q]);
+            }
+        }
+        let mut took = Set::<u32>::new();
+        let copies = rd.took();
+        for q in 0..copies.len() {
+            if took.contains(&copies[q]) {
+                continue;
+            }
+            took.insert(copies[q]);
+            let c = rd.body(copies[q]);
+            for i in 0..c.syms.len() {
+                if !seen.contains(&c.syms[i]) {
+                    seen.insert(c.syms[i]);
+                    syms.push(c.syms[i]);
+                }
+            }
+        }
+        // Each symbol once: the list grows as the relocations reach new ones.
+        let mut k: usize = 0;
+        while k < syms.len() {
+            let y = p.syms[syms[k] as usize];
+            k += 1;
+            if y.kind == SK_FUNC || y.def == NONE || !p.data[y.def as usize].readonly {
+                continue;
+            }
+            let d = p.data[y.def as usize];
+            for r in d.relocs..d.relocs + d.nrelocs {
+                let t = p.relocs[r as usize].sym;
+                if !seen.contains(&t) {
+                    seen.insert(t);
+                    syms.push(t);
+                }
+            }
+        }
+        let cl = rd.calls();
+        let mut calls = Vector::<u32>::with_capacity(cl.len());
+        let mut cseen = Set::<u32>::new();
+        for q in 0..cl.len() {
+            if !cseen.contains(&cl[q]) {
+                cseen.insert(cl[q]);
+                calls.push(cl[q]);
+            }
+        }
+        // The functions whose results the job read, by their symbols; none without one.
+        let rl = rd.read();
+        let mut reads = Vector::<u32>::new();
+        let mut rseen = Set::<u32>::new();
+        for q in 0..rl.len() {
+            if rseen.contains(&rl[q]) {
+                continue;
+            }
+            rseen.insert(rl[q]);
+            let s = self.bsym[rl[q] as usize];
+            if s == NONE {
+                return;
+            }
+            reads.push(s);
+        }
+        let mut h = ch::Hash128 { a: (key >> 64) as u64, b: key as u64 };
+        self.read_hash(&mut h, p, j, &syms, &calls, &reads, false);
+        let main = unsafe &mut *(base + j as usize);
+        let out = out_hash(p, main, ok);
+        self.oc.set_out(j, out);
+        let fin = switch unsafe &mut *((*self.finals.get()).as_mut_ptr() + j as usize) {
+            Some(f) => Option::<&mut Body>::Some(f.deref_mut()),
+            None => Option::<&mut Body>::None,
+        };
+        self.oc.put(p, j, key, h.key(), out, ok, &syms, &calls, &reads, main, fin);
+    }
+
+    // Scratch `sc` set for body `j`: no analyses of another body, `param_slots` still to look at the body
+    // (`pslots`), a quotient kept for the loop vectorizer (`deferred`).
+    const fn ready(self: &Self, p: &Package, j: u32, sc: &mut Box<Scratch>, pslots: bool, deferred: bool) {
+        sc.o.forget();
+        sc.o.shared = &self.pools;
+        sc.o.pslots = pslots;
+        sc.o.unit = self.bunit[j as usize];
+        // Scalar quotients by a constant stay for the loop vectorizer until the loop transforms ran.
+        sc.o.defer_div = self.cf.loops.vector != 0 && p.cpu.vector != 0;
+        sc.o.deferred = deferred;
+    }
+
+    // The body a call of `b` that `only` marks at instruction `i` reaches when its level is lower than body
+    // `j`'s (the copies brought those calls; no edge of `j` names their callees), else NONE.
+    const fn marked_callee(self: &Self, p: &Package, j: u32, b: &Body, only: &Vector<bool>, i: usize) u32 {
+        let c = if only[i] {
+            call_target(p, b, b.insts[i])
+        } else {
+            NONE
+        };
+        return ast::pick(c == NONE || self.level[c as usize] >= self.level[j as usize], NONE, c);
+    }
+
+    // Whether the job of each body `marked_callee` names has finished; false while another job holds the
+    // lock: the caller holds a scratch, and waits without it (`await_marked`).
+    fn marked_done(self: &Self, p: &Package, j: u32, b: &Body, only: &Vector<bool>) bool {
+        let held = self.fin.try_lock();
+        if held.is_none() {
+            return false;
+        }
+        let g = held.unwrap();
+        for i in 0..only.len() {
+            let c = self.marked_callee(p, j, b, only, i);
+            if c != NONE && !g.get()[c as usize] {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    // Wait until the job of each body `marked_callee` names has finished. Such a body waits for bodies of
+    // lower levels alone, so the wait ends.
+    fn await_marked(self: &Self, p: &Package, j: u32, b: &Body, only: &Vector<bool>) {
+        let g = self.fin.lock();
+        for i in 0..only.len() {
+            let c = self.marked_callee(p, j, b, only, i);
+            // Each wakeup follows a job's end; the job of `c` ends once.
+            while c != NONE && !g.get()[c as usize] {
+                self.fin_cv.wait_masked(&g);
+            }
+        }
+    }
+
+    // `SC_VEC_REPORT`: each loop the vectorizer left (`rs`: its header's location and the reason), as
+    // `file:line:col: not vectorized: reason` on stderr.
+    fn vec_report(self: &Self, p: &Package, rs: &Vector<(Loc, String)>) {
+        for k in 0..rs.len() {
+            let l = rs[k].0;
+            let file = if l.file < p.files.len() as u32 {
+                p.spell(p.files[l.file as usize])
+            } else {
+                "?"
+            };
+            eprint("{}:{}:{}: not vectorized: {}\n", file, l.line, l.col, rs[k].1.as_str());
+        }
+    }
+
+    // Body `j`'s text on stderr when its function's name holds `print`.
+    fn print_body(self: &Self, p: &Package, j: u32, b: &Body) {
+        for s in 0..p.syms.len() {
+            let name = p.spell(p.syms[s].name);
+            if p.syms[s].kind == SK_FUNC && p.syms[s].def == j && name.contains(&self.print) {
+                let mut out = String::new();
+                lp::print_body(p, name, b, &mut out);
+                eprint("; body {}\n{}", j, out.as_str());
+            }
+        }
+    }
+
+    // A scratch from the free list, or a new one. The lock is held for this call only, never while a
+    // body is optimized.
+    fn take(self: &Self) Box<Scratch> {
+        switch pool_take(&self.pools.free_lock, &self.pools.free) {
+            Some(sc) => {
+                return sc;
+            },
+            None => {},
+        }
+        return Box::new(Scratch { il: il::Inliner::new(), o: Opt::new() });
+    }
+
+    fn give(self: &Self, sc: Box<Scratch>) {
+        pool_give(&self.pools.free_lock, &self.pools.free, sc);
+    }
+
+    // Body `j` as its class's first body `d` left it (`duplicates`; `d`'s job is done: an edge makes `j`
+    // wait for it): the passes give an identical body the same result. The writes go through references,
+    // which drop the values they replace.
+    fn copy_of(self: &Self, j: u32) {
+        let d = self.dup[j as usize] as usize;
+        let base = unsafe (*self.bodies.get()).as_mut_ptr();
+        let bj = unsafe &mut *(base + j as usize);
+        *bj = (unsafe &*(base + d)).compact();
+        let ok = unsafe (*self.ok.get()).as_mut_ptr();
+        unsafe *(ok + j as usize) = unsafe *(ok + d);
+        if self.oc.on {
+            self.oc.set_out(j, self.oc.out_of(d as u32));
+        }
+        let fp = unsafe (*self.finals.get()).as_mut_ptr();
+        if let Some(f) = unsafe &*(fp + d) {
+            let fj = unsafe &mut *(fp + j as usize);
+            *fj = Some(Box::new(f.compact()));
+        }
+        let mut g = self.fin.lock();
+        g.get_mut()[j as usize] = true;
+        self.fin_cv.notify_all();
+    }
+
+    /// Give the bodies back to `pk`, the package `new` took them from, in their final forms, their constant
+    /// slots in read-only data (`const_slots`).
+    pub(package) fn finish(self: &mut Self, pk: &mut Package) {
+        let finals = self.finals.get_mut();
+        let bodies = self.bodies.get_mut();
+        for j in 0..finals.len() {
+            let f = replace(finals.index_mut(j), Option::<Box<Body>>::None);
+            if f.is_some() {
+                let mut bx = f.unwrap();
+                let pre = replace(bodies.index_mut(j), bx.replace(Body::empty()));
+                bx.set(pre);
+                finals.set(j, Some(bx));
+            }
+        }
+        pk.bodies = replace(bodies, Vector::<Body>::new());
+        if self.oc.on {
+            self.oc.commit();
+        }
+        const_slots(pk, finals, self.cf.jobs);
+        symbol_tables(pk, finals);
+        // The calls through a method a constant table holds (`fold_ptr`): the jobs, which ran at once, did
+        // not read another body's signature.
+        direct_calls(pk);
+    }
+
+    /// After `finish`, the form of body `k` its callers inlined, moved out: the one before the loop
+    /// transforms and the packing when those made vectors or rotated its loops, else `pk`'s, which the
+    /// caller gives back (true). Each body once.
+    pub(package) fn take_inlined(self: &mut Self, pk: &mut Package, k: u32) (Body, bool) {
+        let f = replace(self.finals.get_mut().index_mut(k as usize), Option::<Box<Body>>::None);
+        if f.is_some() {
+            let mut bx = f.unwrap();
+            return (bx.replace(Body::empty()), false);
+        }
+        let b = replace(pk.bodies.index_mut(k as usize), Body::empty());
+        assert(b.lines.len() != 0, "hold: a body taken twice");
+        return (b, true);
+    }
+
+    /// The bodies that take their class's result rather than run the passes (`duplicates`).
+    pub(package) const fn copies(self: &Self) usize {
+        let mut n: usize = 0;
+        for k in 0..self.dup.len() {
+            n += (self.dup[k] != NONE) as usize;
+        }
+        return n;
+    }
+
+    /// Whether body `k` passed the inliner's shape test, and whether its callers may inline it (after its
+    /// job).
+    pub(package) const fn shape_of(self: &Self, k: u32) bool {
+        return self.shape[k as usize];
+    }
+
+    pub(package) const fn inlinable(self: &Self, k: u32) bool {
+        return (self.ok.get_ref()[k as usize] & il::IL_OK) != 0;
+    }
+
+    /// The parameters whose memory a call of body `k` may write (`FX_ARG`), a bit each.
+    pub(package) const fn wargs_of(self: &Self, k: u32) u64 {
+        return self.wargs[k as usize];
+    }
+
+    /// The direct calls of body `k` before optimization, as bodies in instruction order with the functions
+    /// whose address it takes, then the functions of the read-only tables it names.
+    pub(package) const fn calls_of(self: &Self, k: u32) Slice<u32> {
+        return self.calls[self.call_at[k as usize] as usize..self.call_at[k as usize + 1] as usize];
+    }
+
+    // Each indirect call of body `j` (`b`) through the address of a function `j` waits for (`edges`: one
+    // `calls_of(j)` lists, of a lower level, so its job is done) whose signature the call fits: a direct call,
+    // marked in `only` (per instruction). Whether any.
+    fn direct_known(self: &Self, p: &Package, j: u32, b: &mut Body, only: &mut Vector<bool>, rd: &oc::Reads) bool {
+        let cs = self.calls_of(j);
+        let mut any = false;
+        fill(only, b.insts.len(), false);
+        for i in 0..b.insts.len() {
+            let t = b.insts[i];
+            if t.op != O_CALLIND || (t.a & (VPARAM | VFLAG)) != 0 || b.insts[t.a as usize].op != O_SYMADDR || b.insts[t.a as usize].b != 0 {
+                continue;
+            }
+            let s = b.insts[t.a as usize].a;
+            let c = p.syms[b.syms[s as usize] as usize].def;
+            if p.syms[b.syms[s as usize] as usize].kind != SK_FUNC || c == NONE || self.level[c as usize] >= self.level[j as usize] || !cs.contains(
+                &c,
+            ) {
+                continue;
+            }
+            rd.call(b.syms[s as usize]);
+            if !lv::call_fits(rd.body(c), b, t.b) {
+                continue;
+            }
+            b.insts[i].op = O_CALL;
+            b.insts[i].a = s;
+            only[i] = true;
+            any = true;
+        }
+        if !any {
+            only.truncate(0);
+        }
+        return any;
+    }
+}
+
+// The hash of a job's result as its callers read it (`lir::ocache`): its inliner facts `ok` and the form
+// they inline, `b`; of a body they may not inline, its signature alone (`lv::call_fits`), which is all a
+// replayed unit's record holds of it (`lir::hold`).
+fn out_hash(p: &Package, b: &Body, ok: u8) u128 {
+    let mut h = ch::Hash128 { a: 0x9FB21C651E98DF25u64, b: ok };
+    let mut refs = Vector::<u32>::new();
+    if (ok & il::IL_OK) == 0 {
+        let sig = b.signature_only();
+        ch::body_hash(&mut h, p, &sig, false, &mut refs);
+    } else {
+        ch::body_hash(&mut h, p, b, false, &mut refs);
+    }
+    return h.key();
+}
+
+// Each direct call of `b` that an inlined copy brought (`Body.inl`) in a block that is not rare, marked in
+// `only` (per instruction). Whether any.
+fn warm_copies(b: &Body, only: &mut Vector<bool>) bool {
+    fill(only, b.insts.len(), false);
+    let mut any = false;
+    if b.inl.len() != 0 {
+        for k in 0..b.blocks.len() {
+            let bk = b.blocks[k];
+            if (bk.flags & BLOCK_RARE) != 0 {
+                continue;
+            }
+            for i in bk.start..bk.start + bk.len {
+                if b.insts[i as usize].op == O_CALL && b.inl[i as usize] != 0 {
+                    only[i as usize] = true;
+                    any = true;
+                }
+            }
+        }
+    }
+    if !any {
+        only.truncate(0);
+    }
+    return any;
+}
+
+/// `Run::job` for `driver::sched::run_jobs`: `ctx` is the `Run`.
+pub(package) fn job(ctx: *mut void, j: u32) {
+    (unsafe &*(ctx as *const Run)).job(j);
+}
+
+/// `Run::new`, every job in `order` on this thread, then `finish`: every pass on this thread, whatever
+/// `cf.jobs`.
+pub(package) fn optimize(pk: &mut Package, sealed: &Vector<bool>, cf: Config) {
+    let mut one = cf;
+    one.jobs = 1;
+    let mut r = Run::new(pk, sealed, one);
+    for k in 0..r.order.len() {
+        r.job(r.order[k]);
+    }
+    r.finish(pk);
+}
