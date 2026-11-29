@@ -88,8 +88,11 @@ Rules for every scan and every table indexed by node id:
 - Ordering by id holds inside one arena (post-order: children before parents), except that a
   pinned body follows every declaration (below). Across arenas a body id sorts after every
   module id.
-- Closure symbols spell `closure_<node>` for a module-arena closure and
-  `closure_b<index>` for a body-arena one (`Mangler::closure_sym`).
+- Closure symbols spell `closure_s<key>_<offset>`: the owner item's name key and the node's offset in
+  the item's own range of its arena, in hex (`graph::items::stable_name`), so an item added or removed
+  elsewhere in the module renames none; `closure_<node>` and `closure_b<index>` only for a node no item
+  owns (`Mangler::closure_sym`). A function type's `fnt<module>_` and a local constant's `__l` suffix
+  spell the same way.
 
 ## Release contract
 

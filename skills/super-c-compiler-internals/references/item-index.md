@@ -68,6 +68,8 @@ typecheck: the deferred-constant flush and the always-panics probe are where bod
 | Field | Content |
 |-------|---------|
 | `key` | stable item key: FNV over the module path, mixed with the top-level ordinal and the member ordinal (0 at top level). No node id, task order, address or type number enters, so a body edit renumbers nothing (`index_keys_and_hashes_survive_a_body_edit`) |
+| `skey` | name key: the module path (a member: its extend's `skey`), the kind and the name (an extend: its target's and interface's text), then the occurrence among the module's items with those, unique in its module: an item added or removed elsewhere renumbers none. `stable_ref` names a node by its owner's `skey` and its offset in the owner's own range of its arena (module arena: past the item before it in node order, the first item past the leading imports, a member past its extend's head; body arena: past `body_hi` of the item before; pinned: past `pin_hi`; an extend's head nodes, which precede its members', by the extend, tagged `STABLE_HEAD`, from the start of its first member's range), `stable_node` inverts it, `stable_name` spells it (closure, function-type and local-constant symbols) |
+| `shp_off`, `shp_edges` | the shape ranges (`build_final`): an item's references from outside the body arena (`module_edges` tags the body-arena ones `BODY_EDGE` at the typecheck call), each type target's extends (`xoff`, `xtgt`, kept by `build`) and the ownership edges, member to owner, and owner to member except for an extend without an interface: what another module's code may read of the item (`driver::tuc::keys_compute`, where an extend's text is its head alone) |
 | `sig_hash` | the signature hash (below), filled by `finalize` |
 | `pre_off`, `pre_edges` | the schedule dependency ranges: CSR by owner, targets ascending, deduplicated (the edges below) |
 | `fin_off`, `fin_edges` | the final ranges, filled by `finalize` |
@@ -97,7 +99,8 @@ for one invocation and frees it with the package; workers read it and write disj
    resolution tables again, now with the resolutions typecheck added, plus the dynamic edges in
    ascending order: the set's iteration order depends on the order the engine recorded them in)
    and the signature hashes. No production consumer asks yet (invalidation and instance work
-   are later plans), so a build pays nothing for it; the measurement and the tests do.
+   are later plans), so a build pays nothing for it; the measurement and the tests do. The per-TU
+   cache reads the typecheck-time final ranges and the shape ranges (below), not `finalize`.
 
 The final ranges are filled a second way, without the hashes: each typecheck task runs
 `module_edges` again when its module's check ends (the checker's type-path call resolutions

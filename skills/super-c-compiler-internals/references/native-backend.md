@@ -107,8 +107,9 @@ claims, `ob::copy_flags`) and what those name in turn, and of each symbol named 
 read of a reference (`lir::chash::sym_ref`: spelling, kind, linkage, C-library mark, a function's kept mark
 unless it is an extern binding, section; whether the program defines it, `lir::ir::Package::defines`,
 for a function only where its spelling may name a C function), a named data symbol's alignment
-(`Package::data_align`, which `drop_held` keeps), files and messages by spelling (`lines[0]`, "no
-location", aside: no row names it), and on wasm the package's files and each named function's signature
+(`Package::data_align`, which `drop_held` keeps), messages by spelling, the line rows (files by
+spelling, lines and columns) only with debug information, which alone reads them, else their count
+(`lines[0]`, "no location", aside: no row names it), and on wasm the package's files and each named function's signature
 (`nat_sig_hash`, what `wasmabi::classify` reads; no key when a function has none:
 the generator then reads any call of it). The record `__sc_native_keys` holds each object's key with the
 hash of its bytes (`nat_bytes_hash`), by path below the tree: a reused object is read and its bytes

@@ -349,30 +349,43 @@ is rewritten).
   type-need row (`RK_TNEED`: its sorted distinct keys as word pairs), array wrapper
   requests (`RK_WRAP`) and result carrier requests (`RK_PACK`); after the sections, per
   module its held record (`lir::hold`: what its own object gives the LIR optimization of
-  the other units; of a function its callers may not inline, its signature alone), under its key and
-  native key; format version 21. A module's key hashes its own
-  source, the functions the type check's evaluations ran for it and for each module of its import
-  closure (`tuc::ce_sites` over `Package.ce_reads` by site: the module whose code or declarations the
-  value reaches, `Interp::read_site`; the prelude image keeps the prelude check's), each with its
-  text's hash, and the values they computed for the constants of those modules (`Package.ce_vals`:
-  a constant counts by its value, not by the functions computing it ran; an importer reads only the
-  evaluations outside the module's function bodies, those inside a body count for that function,
-  `Package.ce_breads`), those whose site is not known in every key, the shapes of the other modules of its
-  import closure (`tuc::Shapes`: their text outside the blocks
-  of the bodies only calls read, generic, `const fn` and interface-default bodies included, as
-  tokens, and the kinds of their declaration nodes, `Ast.decl_end`), the bounds checks the prover
+  the other units; of a function its callers may not inline, its signature alone; in a build without the
+  optimizer, the symbols it defines with their linkage, `used` and C-library marks and section,
+  `lhold::defs`, which a replay gives back, as the other objects' native keys read them), under its key
+  and native key; format version 24. A module's key hashes its own
+  source, the functions the type check's evaluations ran for it (`tuc::ce_sites` over
+  `Package.ce_reads` by site: the module whose code or declarations the value reaches,
+  `Interp::read_site`; the prelude image keeps the prelude check's), each with its text's hash, and the
+  values they computed for its constants (`Package.ce_vals`: a constant counts by its value, not by the
+  functions computing it ran; those inside a body count for that function, `Package.ce_breads`), those
+  whose site is not known in every key, the prelude modules' shapes whole, and what its items read of the
+  rest (`tuc::keys_compute`): per own item, over its edges (`fin_edges`, `pre_edges`), the closed hash of
+  each target, which is the target item's shape (its name key `ItemSched.skey`, its text outside the
+  blocks of the bodies only calls read as tokens, generic, `const fn` and interface-default bodies
+  included, an extend's head alone, its attributes, the values the evaluations computed for it, its module's head text and the
+  evaluations of its module's declarations) mixed over the components of the shape ranges below it
+  (`ItemSched.shp_off`: what its declaration reads); no node id. Then the bounds checks the prover
   proved in its functions (`Package.prove_fd`), and, in a build whose LIR optimizer runs (it
   inlines across modules and infers effects from callees), what its functions reach
   (`tuc::reach_mix`: the hashes `InstGraph::reach_hashes` gives over the instance graph, each
-  unit by its text, its module's closure shapes, its declaration's id and its line: an inlined copy
-  spells its locations). Each section starts with the
-  functions its bodies call and what it read of each (`tuc::dep_hash`: a body the Core IR inliner
+  unit by its text, what its item reads, its declaration's name key and offset and its line: an inlined
+  copy spells its locations; transitive over the calls, so such a build misses every module that
+  reaches a changed function). Each section starts with the
+  functions its bodies call, by name key and offset (`gitems::stable_ref`), and what it read of each
+  (`tuc::dep_hash`: a body the Core IR inliner
   may copy, with its line for a feature clone, which keeps its own locations, where a splice takes the
   call's, and what the evaluations inside it ran, `tuc::body_evals`; what the evaluations computed for
   its module's declarations; the capture facts, the coroutine and cancellation marks, the proved
-  checks); a changed
-  one makes the section miss. The image's header holds each module's text and token hashes, so an unchanged
-  module's text is not lexed again.
+  checks), then the method names its emission looked up over every module's extends
+  (`Mangler::find_method`, `Mangler.mlog`), each with the extends that define one and the method's
+  text outside its body (`tuc::method_surface`);
+  a changed one makes the section miss. Its events and type table name another module's nodes through
+  its declaration table (`tuc::dref`: the owner item's name key and offset, the item's shape hash and
+  the node's kind; a node no item owns by its id under its module's node kinds), which a replay
+  resolves (`Rd::read_table`) or rejects: an item added or removed elsewhere in that module moves none.
+  The image's header holds each module's text and token hashes and, per module, its items' and head's
+  token hashes in item order (`tuc::item_toks`: one lexing of a changed module gives them all), so an
+  unchanged module's text is not lexed again.
   A replayed tree must match a `SC_NO_TU_CACHE=1` tree byte for byte after an edit
   (`tests/cli/cli_test.spc`, `build_staleness_gates` covers the header-change and
   layout-change cases; `tu_cache_follows_the_callee_bodies_a_module_reads` and
@@ -387,7 +400,9 @@ is rewritten).
   `tu_cache_follows_the_bounds_checks_the_prover_removed` the proved checks,
   `proof_record_follows_the_callee_bodies_a_proof_reads` the proof record's `@d` lines,
   `native_objects_are_reused_by_their_input` the objects' content keys and
-  `tu_cache_keeps_the_signature_of_a_replayed_function` a record's signatures).
+  `tu_cache_keeps_the_signature_of_a_replayed_function` a record's signatures,
+  `tu_cache_replays_the_importers_that_read_no_changed_item` the item reads and the declaration tables,
+  `tu_cache_keeps_the_facts_of_a_replayed_units_symbols` a replayed unit's symbols without the optimizer).
 - Beside the image, an optimizing build keeps each LIR optimizer job's result (`.opt_cache/`: the
   entries in `pack`, placed by `index`, `lir::ocache`): a job of a module the image misses takes it when its body and what it reads
   hash as they did (the symbols its body and its inlined copies name, whole, with the read-only data they

@@ -120,10 +120,11 @@ fn library_artifact_names_per_platform() {
 fn tu_cache_event_ref_outside_the_table_rejects() {
     let p = loader::package_from_source("", "std", unsafe shim::sc_host_platform());
     let tab = Vector::<tuc::TtEnt>::new();
+    let dn = Vector::<u32>::new();
     let mut ids = Map::<u64, u64>::new();
     let mut ev = mbe::RecEv::blank(mbe::RK_STAT);
     ev.d = 0;
-    assert(!tuc::ev_patch(&p, &tab, &mut ids, &mut ev), "a ref past the table is a mismatch");
+    assert(!tuc::ev_patch(&p, &tab, &dn, &mut ids, &mut ev), "a ref past the table is a mismatch");
     ev.d = 0xFFFFFFFFu32;
-    assert(tuc::ev_patch(&p, &tab, &mut ids, &mut ev), "an absent ref patches to no type");
+    assert(tuc::ev_patch(&p, &tab, &dn, &mut ids, &mut ev), "an absent ref patches to no type");
 }

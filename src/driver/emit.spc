@@ -564,7 +564,7 @@ fn rs_run_one(t: RsTask) {
     out.warns = r.errors.warns.len() as u32;
     out.errors = replace(&mut r.errors, diag::Errors::new());
     hirl::lower_module(p, i);
-    gitems::module_edges(unsafe &*t.p, i, unsafe &*t.spans, &mut (&mut *out).edges);
+    gitems::module_edges(unsafe &*t.p, i, unsafe &*t.spans, &mut (&mut *out).edges, 0);
     gitems::builtin_edges(unsafe &*t.p, i, unsafe &*t.spans, &mut (&mut *out).edges);
 }
 
@@ -746,7 +746,7 @@ fn tc_item(st: &TcStage, it: loader::ItemId, meta: loader::ItemMeta) {
     *unsafe &mut *(st.tail + m) = replace(&mut tck.errors, diag::Errors::new());
     *unsafe &mut *(st.orphans + m) = replace(&mut tck.orphan_errs, Vector::<diag::Errors>::new());
     tck.bc_record_ret_attr();
-    gitems::module_edges(unsafe &*st.p, m, unsafe &*st.spans, unsafe &mut *(st.edges + m));
+    gitems::module_edges(unsafe &*st.p, m, unsafe &*st.spans, unsafe &mut *(st.edges + m), gitems::BODY_EDGE);
     chk.clear();
 }
 
@@ -2951,7 +2951,8 @@ fn reach_root(p: &loader::Package, a: &Ast, m: ModuleId, nid: NodeId, testing: b
 fn cemit_tuc_replay(p: &mut loader::Package, cem: &mut cbe::CEmit, m: usize, t: &tuc::Tuc, acc: &mut SeedAcc) i32 {
     let mut rd = t.open(m);
     let mut tab = Vector::<tuc::TtEnt>::new();
-    if !rd.read_table(&mut tab) {
+    let mut dn = Vector::<NodeId>::new();
+    if !rd.read_table(p, t, &mut tab, &mut dn) {
         // Nothing mutated yet: emit live and re-record.
         return 1;
     }
@@ -2959,7 +2960,7 @@ fn cemit_tuc_replay(p: &mut loader::Package, cem: &mut cbe::CEmit, m: usize, t: 
     let nev = rd.r32() as usize;
     let mut ev = mbe::RecEv::blank(0);
     for _i in 0..nev {
-        if !rd.read_ev(&mut ev) || !tuc::ev_patch(p, &tab, &mut idc, &mut ev) {
+        if !rd.read_ev(&mut ev) || !tuc::ev_patch(p, &tab, &dn, &mut idc, &mut ev) {
             return 2;
         }
         if ev.kind == mbe::RK_CHUNK {
@@ -4450,6 +4451,7 @@ fn cemit_seed_master(
         eh: cem.env_hashes.len(),
         hedge: cem.hdr_k.len(),
         tn: cem.mg.tn_key.len(),
+        mn: cem.mg.mlog.len(),
     };
     cem.mg.rec_on = rec;
     let ts0 = if p.icost_on {
@@ -4467,6 +4469,7 @@ fn cemit_seed_master(
         cem.mg.rec_on = false;
         rec_close(p, cem, &mk, m, acc.ch.bufs.at(m).as_str(), &mut deps, tuc);
         cem.mg.rec.truncate(mk.seg);
+        cem.mg.mlog.truncate(mk.mn);
     }
 }
 
@@ -4478,6 +4481,7 @@ struct RecMark {
     pub(package) eh: usize, // environment hashes
     pub(package) hedge: usize, // header edges
     pub(package) tn: usize, // type-need log entries
+    pub(package) mn: usize, // method names looked up (`Mangler.mlog`)
 }
 
 // Close module `m`'s section: journal the trailing deltas past `mk` (their accumulators are consumed
@@ -4506,7 +4510,7 @@ fn rec_close(
     rec_edges(cem, m, p.modules.len(), mk.tn);
     deps.sort();
     deps.dedup();
-    tuc.sec_rec(p, m, &cem.mg.rec, mk.seg, text, deps);
+    tuc.sec_rec(p, m, &cem.mg.rec, mk.seg, text, deps, &cem.mg.mlog, mk.mn);
 }
 
 // Journal the `aux` entries from row `a0` on (one event each: owner, key, text) and the header
@@ -6652,10 +6656,33 @@ fn lir_stage(p: &mut loader::Package, o: &mut CemitOut) {
         pkg.drop_held();
         o.lir = Some(l);
     }
+    // Without the optimizer, each module this build emitted keeps the symbols it defines (`lhold::defs`),
+    // and those of each replayed one go to the code generators as its lowering gave them.
     if tuc.on && !img_done {
+        let n = p.modules.len();
+        let mut recs = Vector::<String>::new();
+        // An optimizing build that stopped before its optimization keeps the previous image's records.
+        if !p.lir_opt && o.lir.is_some() {
+            let mut l = replace(&mut o.lir, Option::<Box<lw::Lower>>::None).unwrap();
+            let pkg = &mut l.deref_mut().pkg;
+            let mut want = Vector::<bool>::with_capacity(n);
+            for m in 0..n {
+                want.push(!tuc.hit[m]);
+                if tuc.hit[m] {
+                    lhold::add_defs(pkg, m as u32, tuc::held_of(&tuc, m, nks[m]));
+                }
+            }
+            lhold::defs(pkg, &want, &mut recs);
+            o.lir = Some(l);
+        }
         if let Some(mut w) = tuc::image_begin(&mut tuc) {
-            for m in 0..p.modules.len() {
-                tuc::held_old(&tuc, &mut w, m, nks[m]);
+            for m in 0..n {
+                if tuc.hit[m] || recs.len() == 0 {
+                    tuc::held_old(&tuc, &mut w, m, nks[m]);
+                    continue;
+                }
+                tuc::held_head(&tuc, &mut w, m, nks[m], recs.at(m).len());
+                w.bytes(recs.at(m).as_str().ptr(), recs.at(m).len());
             }
             img_ok = w.finish();
         }
@@ -13164,7 +13191,7 @@ fn nat_piece_key(pk: &lir_ir::Package, os: i32, isa: i32, fs: &Vector<u32>, ds: 
         refs.truncate(0);
         if y.def != lir_ir::NONE {
             if y.kind == lir_ir::SK_FUNC {
-                ch::body_hash(&mut h, pk, &pk.bodies[y.def as usize], true, &mut refs);
+                ch::body_hash(&mut h, pk, &pk.bodies[y.def as usize], true, pk.debug, &mut refs);
             } else {
                 ch::data_hash(&mut h, pk, y.def, &mut refs);
             }
@@ -13531,8 +13558,9 @@ fn nat_record(path: str) Map<String, u64> {
 }
 
 // A native build replays a module's cached emission only when the record holds it under its key, with
-// its own object when it has one, and, when the LIR optimizer runs, with its held record, which `held`
-// gets (`lir::hold`: the other units then optimize as with the module rendered). The rest emit again.
+// its own object when it has one, and with its held record: when the LIR optimizer runs, the one `held`
+// gets (`lir::hold`: the other units then optimize as with the module rendered), else the symbols it
+// defines (`lhold::defs`). The rest emit again.
 fn nat_trust(p: &loader::Package, t: &mut tuc::Tuc, held: &mut Vector<Option<lhold::Rec>>, rec: &mut Map<String, u64>) {
     held.resize_default(p.modules.len());
     if !t.on || !p.native {
@@ -13557,6 +13585,8 @@ fn nat_trust(p: &loader::Package, t: &mut tuc::Tuc, held: &mut Vector<Option<lho
         if p.lir_opt {
             held.set(m, lhold::read(tuc::held_of(t, m, nk), pb));
             t.hit.set(m, held.at(m).is_some());
+        } else {
+            t.hit.set(m, lhold::defs_ok(tuc::held_of(t, m, nk)));
         }
     }
 }

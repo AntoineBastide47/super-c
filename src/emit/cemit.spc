@@ -2438,14 +2438,7 @@ extend CEmit {
                 continue;
             }
             let mut nm = self.sget();
-            // A `&mut T` is exclusive for the whole call: `restrict` lets C keep its referent's
-            // fields in registers across stores through other pointers. A parameter the body writes
-            // (a `mut` one, or one a tail call to itself stores into) is not: C leaves a store of
-            // one `restrict` parameter's value into another undefined.
-            let py = self.rty_y(b, b.locals.at(l).ty);
-            if !has_arr && py.kind == TypeKind::TYPE_REFERENCE && py.qualifier == TypeQualifier::TYPE_QUAL_MUT as u8 && !b.locals.at(
-                l,
-            ).is_mutable {
+            if !has_arr && self.restrict_param(b, l as u32) {
                 nm.push_str("restrict ");
             }
             self.lspell(l as u32, &mut nm);
@@ -2705,6 +2698,21 @@ extend CEmit {
             callee = self.mg.last_method_def;
         }
         return self.param_by_value(callee, i, false);
+    }
+
+    // Whether parameter local `l` is a `&mut T` the body does not write, which C spells `restrict` unless
+    // the function has a fixed-array value parameter (`emit_fn_inner`): a `&mut T` is exclusive for the
+    // whole call, so C may keep its referent's fields in registers across stores through other pointers. A
+    // parameter the body writes (a `mut` one, or one a tail call to itself stores into) is not: C leaves a
+    // store of one `restrict` parameter's value into another undefined.
+    fn restrict_param(self: &mut Self, b: &ir::CoreBody, l: u32) bool {
+        if l < b.returns || l >= b.returns + b.args {
+            return false;
+        }
+        let py = self.rty_y(b, b.locals.at(l as usize).ty);
+        return py.kind == TypeKind::TYPE_REFERENCE && py.qualifier == TypeQualifier::TYPE_QUAL_MUT as u8 && !b.locals.at(
+            l as usize,
+        ).is_mutable;
     }
 
     // Spell `[]mut T` parameter local `l` of type `(b.module, t)` as the two C parameters it passes
@@ -18752,6 +18760,12 @@ extend CEmit {
                 if op.kind != ir::OP_COPY && op.kind != ir::OP_MOVE {
                     ok = self.fail("closure-mut-cap");
                     break;
+                }
+                // A `restrict` parameter's address is a pointer to a `restrict`-qualified object, which
+                // the member's type is not: C converts it through `void *` without the qualifier.
+                let pl = *b.places.at(op.data as usize);
+                if pl.proj_len == 0 && self.restrict_param(b, pl.base) {
+                    dst.push_str("(void *)");
                 }
                 dst.push_str("&");
                 ok = self.emit_place(b, op.data, dst);

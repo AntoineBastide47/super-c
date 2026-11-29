@@ -156,7 +156,7 @@ const fn owner_at(p: &loader::Package, sps: &Vector<Spans>, c: &mut Cache, m: u3
 /// function's body is the run ending at its block; a node past every range (a desugar appended
 /// later) falls back to the declaration spans. A reference to a declaration inside the owner's
 /// own ranges (a local, a parameter) is no edge and needs no lookup.
-pub(package) fn module_edges(p: &loader::Package, m: usize, sps: &Vector<Spans>, out: &mut Vector<u64>) {
+pub(package) fn module_edges(p: &loader::Package, m: usize, sps: &Vector<Spans>, out: &mut Vector<u64>, btag: u64) {
     if !p.modules.at(m).has_ast {
         return;
     }
@@ -330,7 +330,7 @@ pub(package) fn module_edges(p: &loader::Package, m: usize, sps: &Vector<Spans>,
             if target == NONE || target == owner {
                 continue;
             }
-            let e = owner as u64 << 32 | target as u64;
+            let e = owner as u64 << 32 | target as u64 | ast::pick(body, btag, 0u64);
             if e != last {
                 out.push(e);
                 last = e;
@@ -413,6 +413,55 @@ pub(package) fn open(p: &mut loader::Package) {
                 mem += 1;
                 sch.key.push(mix(mix(mh, top), mem));
             }
+        }
+    }
+    // Name keys: the module's path, the kind, the name (an extend's target and interface text) and the
+    // owner's name key, then the occurrence among the module's items with that much in common.
+    sch.skey.reserve(n);
+    let mut seen = Map::<u64, u64>::new();
+    let mut keys = Set::<u64>::new();
+    for m in 0..nm {
+        let mh = fnv(&p.modules.at(m).path);
+        let src = p.modules.at(m).source.as_str();
+        seen.clear();
+        keys.clear();
+        for i in p.idx().mod_items[m] as usize..p.idx().mod_items[m + 1] as usize {
+            let it = *p.idx().items.at(i);
+            let mut b = mix(
+                if it.owner == loader::ITEM_NONE {
+                    mh
+                } else {
+                    sch.skey[it.owner as usize]
+                },
+                it.kind,
+            );
+            if it.name != loader::SYM_NONE && (it.start + it.len) as usize <= src.len() {
+                b = mix(b, fnv(src.slice(it.start as usize, (it.start + it.len) as usize)));
+            } else if it.kind == loader::ItemKind::IK_EXTEND as u8 && p.modules.at(m).has_ast {
+                let a = p.modules.at(m).ast.get_ref();
+                let ed = unsafe a.ext(it.node).extend_def;
+                for tn in [ed.target_type, ed.interface_type] {
+                    if tn != NODE_NONE && a.at_const(tn).span.end as usize <= src.len() {
+                        b = mix(b, fnv(src.slice(a.at_const(tn).span.start as usize, a.at_const(tn).span.end as usize)));
+                    } else {
+                        b = mix(b, 0);
+                    }
+                }
+            }
+            let k = seen.get(&b).map(|x: &u64| *x).unwrap_or(0);
+            seen.insert(b, k + 1);
+            // Unique in its module, which the symbols spelled from it need (`stable_ref`): a collision of
+            // two hashes takes the next one, each step a new value.
+            let mut key = mix(b, k);
+            for _ in 0..64 {
+                if !keys.contains(&key) {
+                    break;
+                }
+                key = mix(key, 0x9E3779B97F4A7C15u64);
+            }
+            assert(!keys.contains(&key), "an item name key is unique in its module");
+            keys.insert(key);
+            sch.skey.push(key);
         }
     }
     // The lookup: each module's items ordered by declaration node.
@@ -627,6 +676,8 @@ pub(package) fn build(p: &mut loader::Package, edges: &Vector<u64>) {
     csr(nc, &ci, &mut p.sched.citem_off, &mut p.sched.citem);
     p.sched.pre_off = off;
     p.sched.pre_edges = tgt;
+    p.sched.xoff = xoff;
+    p.sched.xtgt = xtgt;
     p.sched.comp = comp;
     p.sched.ncomp = ncomp;
     p.sched.build_ns = plat::now_ns() - t0;
@@ -885,16 +936,22 @@ pub(package) fn owner_of(p: &loader::Package, m: ModuleId, node: NodeId) loader:
     if !p.sched.built || m as usize + 1 >= p.idx().mod_items.len() {
         return loader::ITEM_NONE;
     }
-    let a = p.modules.at(m as usize).ast.get_ref();
-    if Ast::in_body(node) || a.past_decls(node) {
-        let k = run_slot(p, m as usize, node);
-        if k >= p.idx().mod_items[m as usize + 1] as usize {
-            return loader::ITEM_NONE;
-        }
-        return p.sched.by_node[k];
+    let k = owner_slot(p, m as usize, node);
+    if k >= p.idx().mod_items[m as usize + 1] as usize {
+        return loader::ITEM_NONE;
     }
-    let mut lo = p.idx().mod_items[m as usize] as usize;
-    let mut hi = p.idx().mod_items[m as usize + 1] as usize;
+    return p.sched.by_node[k];
+}
+
+// The position in node order (`ItemSched.by_node`) of `owner_of`'s item, the module's end past every
+// range.
+fn owner_slot(p: &loader::Package, m: usize, node: NodeId) usize {
+    let a = p.modules.at(m).ast.get_ref();
+    if Ast::in_body(node) || a.past_decls(node) {
+        return run_slot(p, m, node);
+    }
+    let mut lo = p.idx().mod_items[m] as usize;
+    let mut hi = p.idx().mod_items[m + 1] as usize;
     while lo < hi {
         let mid = (lo + hi) / 2;
         if p.idx().items.at(p.sched.by_node[mid] as usize).node < node {
@@ -903,10 +960,194 @@ pub(package) fn owner_of(p: &loader::Package, m: ModuleId, node: NodeId) loader:
             hi = mid;
         }
     }
-    if lo >= p.idx().mod_items[m as usize + 1] as usize {
-        return loader::ITEM_NONE;
+    return lo;
+}
+
+// The by_node position of item `it` of module `m` (items ascend by node there).
+const fn node_pos(p: &loader::Package, m: usize, it: loader::ItemId) usize {
+    let nd = p.idx().items.at(it as usize).node;
+    let mut lo = p.idx().mod_items[m] as usize;
+    let mut hi = p.idx().mod_items[m + 1] as usize;
+    while lo < hi {
+        let mid = (lo + hi) / 2;
+        if p.idx().items.at(p.sched.by_node[mid] as usize).node < nd {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
     }
-    return p.sched.by_node[lo];
+    return lo;
+}
+
+// The first node of the own range at by_node position `k` of module `m` in its arena: past the item
+// before it (`by_node`, `body_hi` or `pin_hi`), a pinned body's from the declarations' end.
+fn range_start(p: &loader::Package, m: usize, k: usize, arena: u32) u32 {
+    let first = k == p.idx().mod_items[m] as usize;
+    if arena == STABLE_PINNED {
+        let before = if first {
+            0
+        } else {
+            p.sched.pin_hi[k - 1]
+        };
+        if before != 0 {
+            return before + 1;
+        }
+        return p.modules.at(m).ast.get_ref().decl_end;
+    }
+    if arena == NODE_BODY {
+        return if first {
+            0
+        } else {
+            p.sched.body_hi[k - 1] + 1
+        };
+    }
+    if !first {
+        return p.idx().items.at(p.sched.by_node[k - 1] as usize).node + 1;
+    }
+    // Past the reserved slot 0 and the leading imports' nodes, which precede every item's: so the first
+    // item's offsets are the ones it has behind another item.
+    let a = p.modules.at(m).ast.get_ref();
+    let prog = a.at_const(a.root).as_data.program.items;
+    let mut lo: u32 = 1;
+    for q in 0..prog.len {
+        let iid = unsafe a.list(prog)[q as usize];
+        if a.at_const(iid).kind != NodeKind::NODE_IMPORT {
+            break;
+        }
+        lo = iid + 1;
+    }
+    return lo;
+}
+
+/// The arena tag of a stable offset (`stable_ref`) of a pinned body's node past the declarations; a
+/// body-arena node's carries NODE_BODY.
+pub(package) const STABLE_PINNED: u32 = 0x80000000;
+
+// The tag of a stable offset of a node of an extend's head (`ext_head`), which no other arena carries.
+const STABLE_HEAD: u32 = NODE_BODY | STABLE_PINNED;
+
+// The last node of extend item `it`'s head (its generics, target and interface: each subtree's root is
+// its last node), NODE_NONE for another item. The head precedes the members' nodes, so `owner_of` gives
+// it to the first member.
+fn ext_head(p: &loader::Package, it: loader::ItemId) NodeId {
+    let x = *p.idx().items.at(it as usize);
+    if x.kind != loader::ItemKind::IK_EXTEND as u8 {
+        return NODE_NONE;
+    }
+    let a = p.modules.at(x.module as usize).ast.get_ref();
+    let ed = unsafe a.ext(x.node).extend_def;
+    let mut hi = ed.target_type;
+    if ed.interface_type != NODE_NONE {
+        hi = hi.max(ed.interface_type);
+    }
+    for g in 0..ed.generics.len {
+        hi = hi.max(unsafe a.list(ed.generics)[g as usize]);
+    }
+    return hi;
+}
+
+// Where the range of the item at position `k` in node order starts in `arena` (`range_start`); a member's
+// module-arena range past its extend's head, which the extend owns (`stable_ref`).
+fn own_start(p: &loader::Package, m: usize, k: usize, arena: u32) u32 {
+    let st = range_start(p, m, k, arena);
+    if arena != 0 {
+        return st;
+    }
+    let ow = p.idx().items.at(p.sched.by_node[k] as usize).owner;
+    if ow == loader::ITEM_NONE {
+        return st;
+    }
+    return st.max(ext_head(p, ow) + 1);
+}
+
+// The position in node order (`ItemSched.by_node`) of extend item `it`'s first member, whose range holds
+// its head: its members are the items after it in the index, and their nodes the ones before its own.
+const fn ext_first(p: &loader::Package, m: usize, it: loader::ItemId) usize {
+    let mut c: usize = 0;
+    let me = p.idx().mod_items[m + 1] as usize;
+    while it as usize + 1 + c < me && p.idx().items.at(it as usize + 1 + c).owner == it {
+        c += 1;
+    }
+    return node_pos(p, m, it) - c;
+}
+
+/// Node `node` of module `m` named so that an item added or removed elsewhere in its module leaves the
+/// name as it is: its owner item (`owner_of`) and its offset in that item's own range of its arena,
+/// tagged with the arena (NODE_BODY, `STABLE_PINNED`); a node of an extend's head by the extend, at its
+/// offset in the first member's range (`STABLE_HEAD`). ITEM_NONE for a node outside every range.
+pub(package) fn stable_ref(p: &loader::Package, m: ModuleId, node: NodeId) (loader::ItemId, u32) {
+    if !p.sched.built || m as usize + 1 >= p.idx().mod_items.len() || !p.modules.at(m as usize).has_ast {
+        return (loader::ITEM_NONE, 0);
+    }
+    let k = owner_slot(p, m as usize, node);
+    if k >= p.idx().mod_items[m as usize + 1] as usize {
+        return (loader::ITEM_NONE, 0);
+    }
+    let it = p.sched.by_node[k];
+    // The extend itself owns its head when it has no member.
+    let mut ow = p.idx().items.at(it as usize).owner;
+    if ow == loader::ITEM_NONE {
+        ow = it;
+    }
+    let hd = ext_head(p, ow);
+    if hd != NODE_NONE && !Ast::in_body(node) && node <= hd {
+        let st = range_start(p, m as usize, ext_first(p, m as usize, ow), 0);
+        if node < st {
+            return (loader::ITEM_NONE, 0);
+        }
+        return (ow, STABLE_HEAD | node - st);
+    }
+    let a = p.modules.at(m as usize).ast.get_ref();
+    let arena = if Ast::in_body(node) {
+        NODE_BODY
+    } else if a.past_decls(node) {
+        STABLE_PINNED
+    } else {
+        0
+    };
+    let st = own_start(p, m as usize, k, arena);
+    let b = node & NODE_BODY_MASK;
+    if b < st {
+        return (loader::ITEM_NONE, 0);
+    }
+    return (it, arena | b - st);
+}
+
+/// The node `stable_ref` named by item `it` and offset `off`, NODE_NONE when the item's range does not
+/// hold it.
+pub(package) fn stable_node(p: &loader::Package, it: loader::ItemId, off: u32) NodeId {
+    let m = p.idx().items.at(it as usize).module as usize;
+    let arena = off & STABLE_HEAD;
+    if arena == STABLE_HEAD {
+        let n = range_start(p, m, ext_first(p, m, it), 0) + (off & NODE_BODY_MASK);
+        let (o, _) = stable_ref(p, m as ModuleId, n);
+        return pick(o == it, n, NODE_NONE);
+    }
+    let k = node_pos(p, m, it);
+    if k >= p.idx().mod_items[m + 1] as usize {
+        return NODE_NONE;
+    }
+    let b = own_start(p, m, k, arena) + (off & NODE_BODY_MASK);
+    let n = pick(arena == NODE_BODY, b | NODE_BODY, b);
+    let (o, _) = stable_ref(p, m as ModuleId, n);
+    return pick(o == it, n, NODE_NONE);
+}
+
+/// Into `out`, the spelling of node `node` of module `m` that an item added or removed elsewhere in the
+/// module leaves as it is: its owner's name key and its offset (`stable_ref`), in hex. False, with nothing
+/// written, for a node outside every range or before the index exists.
+pub(package) fn stable_name(p: &loader::Package, m: ModuleId, node: NodeId, out: &mut String) bool {
+    if !p.sched.built || p.sched.skey.len() != p.idx().items.len() {
+        return false;
+    }
+    let (it, off) = stable_ref(p, m, node);
+    if it == loader::ITEM_NONE {
+        return false;
+    }
+    out.push_hex(p.sched.skey[it as usize], false);
+    out.push_byte(b'_');
+    out.push_hex(off, false);
+    return true;
 }
 
 /// The serial path: open, every module's edges in module order, build.
@@ -919,7 +1160,7 @@ pub(package) fn build_serial(p: &mut loader::Package) {
     // The prelude stage's modules: their edges as it scanned them.
     let mut edges = replace(&mut p.carry.rs_edges, Vector::<u64>::new());
     for m in p.root_module as usize..p.modules.len() {
-        module_edges(p, m, &sps, &mut edges);
+        module_edges(p, m, &sps, &mut edges, 0);
         builtin_edges(p, m, &sps, &mut edges);
     }
     let t3 = plat::now_ns();
@@ -950,16 +1191,56 @@ pub(package) fn spans_all(p: &loader::Package) Vector<Spans> {
 }
 
 /// Lay the post-typecheck edges (every module's `module_edges` run at the end of its type check,
-/// with the resolutions the checker added) out as the final ranges.
+/// with the resolutions the checker added; a reference from a body in the body arena tagged `BODY_EDGE`)
+/// out as the final ranges, and the untagged ones, with each type's extends and the ownership edges, as
+/// the shape ranges (`ItemSched.shp_off`). An extend without an interface reaches none of its members:
+/// a reader reaches the ones it names through its own edges, and the emitter's lookups by name are the
+/// cache sections' (`driver::tuc::method_surface`); an interface's conformance reads them all.
 pub(package) fn build_final(p: &mut loader::Package, edges: &Vector<u64>) {
     let n = p.idx().items.len();
+    let mut all = Vector::<u64>::with_capacity(edges.len());
+    let mut shp = Vector::<u64>::new();
+    for i in 0..edges.len() {
+        let e = edges[i] & ~BODY_EDGE;
+        all.push(e);
+        if (edges[i] & BODY_EDGE) != 0 {
+            continue;
+        }
+        shp.push(e);
+        let t = (e & 0xFFFFFFFFu64) as usize;
+        if t + 1 < p.sched.xoff.len() {
+            for k in p.sched.xoff[t] as usize..p.sched.xoff[t + 1] as usize {
+                shp.push(e & 0xFFFFFFFF00000000u64 | p.sched.xtgt[k] as u64);
+            }
+        }
+    }
+    for i in 0..n {
+        let ow = p.idx().items.at(i).owner;
+        if ow == loader::ITEM_NONE {
+            continue;
+        }
+        shp.push(i as u64 << 32 | ow as u64);
+        let o = *p.idx().items.at(ow as usize);
+        let a = p.modules.at(o.module as usize).ast.get_ref();
+        if o.kind != loader::ItemKind::IK_EXTEND as u8 || a.ext(o.node).extend_def.interface_type != NODE_NONE {
+            shp.push(ow as u64 << 32 | i as u64);
+        }
+    }
     let mut off = Vector::<u32>::new();
     let mut tgt = Vector::<u32>::new();
-    csr(n, edges, &mut off, &mut tgt);
+    csr(n, &all, &mut off, &mut tgt);
     p.sched.fin_off = off;
     p.sched.fin_edges = tgt;
+    let mut so = Vector::<u32>::new();
+    let mut st = Vector::<u32>::new();
+    csr(n, &shp, &mut so, &mut st);
+    p.sched.shp_off = so;
+    p.sched.shp_edges = st;
     p.sched.final_edges = true;
 }
+
+/// The tag `module_edges` puts on a reference from a body in the body arena when its caller asks.
+pub(package) const BODY_EDGE: u64 = 1u64 << 63;
 
 /// Refine the index after the checks: signature hashes and the final dependency ranges (the
 /// resolutions typecheck added, the engine's dynamic body edges), then publish the dynamic
@@ -974,7 +1255,7 @@ pub(package) fn finalize(p: &mut loader::Package) {
     let sps = spans_all(p);
     let mut edges = Vector::<u64>::new();
     for m in 0..p.modules.len() {
-        module_edges(p, m, &sps, &mut edges);
+        module_edges(p, m, &sps, &mut edges, 0);
     }
     // A set iterates in an order its insertion history shapes: sort the dynamic edges, so the rows
     // do not depend on the order the engine recorded them in (worker count and timing).

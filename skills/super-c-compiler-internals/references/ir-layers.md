@@ -63,7 +63,7 @@ when the module has one (`Ast.has_member_pins`, `Mangler::field_ident`), and
 (`cemit_extern_includes`): the size and alignment from `Svc::decl_layout`, each field's offset
 from `Svc::decl_field_offset`, the field kinds, the `@layout` checks, and the value check of each
 constant with a value (`ConstData.c_macro`, `header_const_check`). Such a constant is an ordinary
-constant to every pass; its C symbol takes the `__l<node>` suffix (`Mangler::const_sym`) so it
+constant to every pass; its C symbol takes the `__l<key>_<offset>` suffix (`Mangler::const_sym`, `graph::items::stable_name`) so it
 never meets the header's macro. An extern
 `enum` spells as its tag (`enum color`) or pin the same way and gets the completeness check; its
 layout stays the 4-byte C enum the service models. The parser rejects a header type (`struct`,

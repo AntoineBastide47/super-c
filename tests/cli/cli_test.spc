@@ -8670,6 +8670,113 @@ fn tu_cache_follows_the_functions_a_constant_runs() {
 // A constant counts by its value, not by the functions computing it ran (`Package.ce_vals`): an edit of
 // a `const fn` that keeps the value replays the importers of the constant's module; one that changes it
 // rebuilds them.
+// A module's key reads the items its code reaches, not its imports' whole text, and its section names
+// another module's declarations by name and offset (`driver::tuc`, `dref`): a constant's new value
+// rebuilds only its readers, and a function or a method added or removed above the rest moves no other
+// module.
+@test
+fn tu_cache_replays_the_importers_that_read_no_changed_item() {
+    let p = cli::proj_new();
+    p.mkfile("build.toml", "bin = \"bin\"\nroot = \"src/main.spc\"\n");
+    p.mkfile("src/a.spc", a_lib(4, "", "").as_str());
+    p.mkfile(
+        "src/u.spc",
+        "import a;\n\npub fn uses_f() u64 {\n    let q = a::P { x: a::f(1) };\n    return q.get();\n}\n",
+    );
+    p.mkfile("src/v.spc", "import a;\n\npub fn uses_k() u64 {\n    return a::K;\n}\n");
+    p.mkfile(
+        "src/main.spc",
+        "import u;\nimport v;\n\nfn main() i32 {\n    return (u::uses_f() + v::uses_k()) as i32;\n}\n",
+    );
+    let root = p.dir();
+    assert(cli::superc_in(root, "build -o bin").ok(), "the first build");
+    assert_eq(p.run_bin(), 6);
+    p.mkfile("src/a.spc", a_lib(5, "", "").as_str());
+    let r = cli::superc_env_in(root, "SC_NATIVE_STATS", "1", "build -o bin");
+    assert(
+        r.ok() && !r.out_shows("native: u native") && r.out_shows("native: v native"),
+        "the new value rebuilds its reader alone",
+    );
+    assert_eq(p.run_bin(), 7);
+    let twice = "// Twice `v`, through a closure.\npub fn twice(v: u64) u64 {\n    let h = |y: u64| y * 2;\n    return h(v);\n}\n\n";
+    let half = "    pub fn half(self: &Self) u64 {\n        return self.x / 2;\n    }\n\n";
+    p.mkfile("src/a.spc", a_lib(5, twice, half).as_str());
+    let r2 = cli::superc_env_in(root, "SC_NATIVE_STATS", "1", "build -o bin");
+    assert(
+        r2.ok() && !r2.out_shows("native: u native") && !r2.out_shows("native: v native"),
+        "a function and a method added above move no importer",
+    );
+    assert_eq(p.run_bin(), 7);
+    assert(
+        obj_as_uncached(root, "v") && obj_as_uncached(root, "main") && obj_as_uncached(root, "a"),
+        "the replayed objects are the uncached build's",
+    );
+    // The uncached build removed the image: one build records it again.
+    assert(cli::superc_in(root, "build -o bin").ok(), "the build that records the image");
+    p.mkfile("src/a.spc", a_lib(5, "", "").as_str());
+    let r3 = cli::superc_env_in(root, "SC_NATIVE_STATS", "1", "build -o bin");
+    assert(
+        r3.ok() && !r3.out_shows("native: u native") && !r3.out_shows("native: v native"),
+        "their removal moves none",
+    );
+    assert_eq(p.run_bin(), 7);
+    assert(
+        obj_as_uncached(root, "v") && obj_as_uncached(root, "main") && obj_as_uncached(root, "a"),
+        "the replayed objects are still the uncached build's",
+    );
+}
+
+// A build without the optimizer that replays a unit gives its symbols the facts its lowering gave them
+// (`lir::hold::defs`), which the native keys of the other objects read: an edit of `e` builds `main`'s
+// object alone, not the instances that call the runtime's functions too.
+@test
+fn tu_cache_keeps_the_facts_of_a_replayed_units_symbols() {
+    let p = cli::proj_new();
+    p.mkfile("build.toml", "bin = \"bin\"\nroot = \"src/main.spc\"\n");
+    p.mkfile(
+        "src/m1.spc",
+        "pub fn run() u64 {\n    let mut v = Vector::<u64>::new();\n    for i in 0..10u64 {\n        v.push(i);\n    }\n    return v[3];\n}\n",
+    );
+    p.mkfile("src/e.spc", "pub fn e() u64 {\n    return 1;\n}\n");
+    p.mkfile("src/main.spc", "import m1;\nimport e;\n\nfn main() i32 {\n    return (m1::run() + e::e()) as i32;\n}\n");
+    let root = p.dir();
+    assert(cli::superc_in(root, "build -o bin").ok(), "the first build");
+    assert_eq(p.run_bin(), 4);
+    p.mkfile("src/e.spc", "pub fn e() u64 {\n    return 2;\n}\n");
+    let r = cli::superc_env_in(root, "SC_NATIVE_STATS", "1", "build -o bin");
+    assert(r.ok() && objects_built(r.text()) == 1, r.text());
+    assert_eq(p.run_bin(), 5);
+    assert(obj_as_uncached(root, "main"), "main's object is the uncached build's");
+}
+
+// The number of objects the native stats line of output `t` shows built, not reused; -1 for none.
+const fn objects_built(t: str) i64 {
+    let k = t.find(" refused, ");
+    if k < 0 {
+        return -1;
+    }
+    let rest = t.slice(k as usize + 10, t.len());
+    let a = rest.find(" objects, ");
+    let b = rest.find(" of them reused");
+    if a <= 0 || b <= a {
+        return -1;
+    }
+    let n = rest.slice(0, a as usize).parse_u64().unwrap_or(0);
+    let m = rest.slice(a as usize + 10, b as usize).parse_u64().unwrap_or(0);
+    return n as i64 - m as i64;
+}
+
+// Module `a` of `tu_cache_replays_the_importers_that_read_no_changed_item`: constant `K` of value `k`,
+// after the text `head`, and the text `meth` first in the extend of `P`.
+fn a_lib(k: u64, head: str, meth: str) String {
+    return format(
+        "{}pub const K: u64 = {};\n\npub struct P {{\n    pub x: u64,\n}}\n\nextend P {{\n{}    pub fn get(self: &Self) u64 {{\n        return self.x;\n    }}\n}}\n\npub fn f(v: u64) u64 {{\n    let g = |y: u64| y + 1;\n    return g(v);\n}}\n",
+        head,
+        k,
+        meth,
+    );
+}
+
 @test
 fn tu_cache_keys_a_constant_by_its_value() {
     let p = cli::proj_new();
@@ -8855,6 +8962,23 @@ fn tu_cache_keeps_the_signature_of_a_replayed_function() {
 // `.opt_cache`): a job that reads the same takes the result, also in a module that compiles again; a job
 // whose inlined callee changed runs the passes. The program is the uncached build's, and a build without
 // the per-TU cache removes the entries.
+// Whether output `t` reports that every optimizer job took its result (`optimizer: <n> bodies, <n> of them
+// reused`).
+fn all_reused(t: str) bool {
+    let head = "optimizer: ";
+    let k = t.find(head);
+    if k < 0 {
+        return false;
+    }
+    let rest = t.slice(k as usize + head.len(), t.len());
+    let sp = rest.find(" bodies, ");
+    if sp <= 0 {
+        return false;
+    }
+    let n = rest.slice(0, sp as usize);
+    return rest.slice(sp as usize + 9, rest.len()).starts_with(format("{} of them reused", n).as_str());
+}
+
 @test
 fn opt_cache_reuses_the_results_of_jobs_that_read_the_same() {
     let p = cli::proj_new();
@@ -8876,6 +9000,21 @@ fn opt_cache_reuses_the_results_of_jobs_that_read_the_same() {
     assert(
         r.ok() && r.out_shows("native: main native") && r.out_shows("optimizer: ") && !r.out_shows(", 0 of them reused"),
         "the unchanged bodies take their results",
+    );
+    assert_eq(p.run_bin(), 4);
+    // Lines inserted above every function: without debug information the keys read no line's value, so
+    // each body takes its result.
+    p.mkfile(
+        "src/main.spc",
+        format(
+            "import b;\n\n\n// moved\n{}\n@noinline\npub fn h() i32 {{\n    return 2;\n}}\n",
+            m0.as_str().slice(10, m0.len()),
+        ).as_str(),
+    );
+    let r2 = cli::superc_env_in(root, "SC_NATIVE_STATS", "1", "build --profile=release -o bin");
+    assert(
+        r2.ok() && r2.out_shows("native: main native") && all_reused(unsafe str::from_cstr(r2.out)),
+        "the moved bodies take their results",
     );
     assert_eq(p.run_bin(), 4);
     // `k` gives another value: `f`, which inlines it, runs the passes.

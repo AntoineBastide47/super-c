@@ -566,3 +566,132 @@ pub(package) fn add(pk: &mut Package, unit: u32, rec: &Rec) {
     pk.held.bytes_end = pk.bytes.len() as u32;
     pk.held.relocs_end = pk.relocs.len() as u32;
 }
+
+/// Per unit `u` that `want` marks, into `outs[u]`, the record a build without the LIR optimizer keeps of
+/// the unit (`add_defs`): the symbols it defines with the facts the other units' code reads of them
+/// (`chash::sym_ref`, `Package::defines`): its count, then per symbol its kind, linkage, flags (bit 0
+/// `Sym.used`, bit 1 `Sym.ext`), spelling and section spelling (length all ones for its kind's).
+pub(package) fn defs(pk: &Package, want: &Vector<bool>, outs: &mut Vector<String>) {
+    outs.truncate(0);
+    outs.resize_default(want.len());
+    let mut cnt = Vector::<u32>::new();
+    cnt.resize_default(want.len());
+    for s in 0..pk.syms.len() {
+        let y = pk.syms[s];
+        if y.unit == NONE || y.unit as usize >= want.len() || !want[y.unit as usize] {
+            continue;
+        }
+        let o = outs.index_mut(y.unit as usize);
+        o.push_byte(y.kind);
+        o.push_byte(y.linkage);
+        o.push_byte(y.used as u8 | y.ext as u8 << 1);
+        def_str(o, pk.spell(y.name));
+        if y.sect == NONE {
+            def_u32(o, NONE);
+        } else {
+            def_str(o, pk.spell(y.sect));
+        }
+        cnt[y.unit as usize] += 1;
+    }
+    for u in 0..want.len() {
+        if want[u] {
+            let mut h = String::with_capacity(4 + outs.at(u).len());
+            def_u32(&mut h, cnt[u]);
+            h.push_string(outs.at(u));
+            outs.set(u, h);
+        }
+    }
+}
+
+/// Whether record `img` (`defs`) reads.
+pub(package) fn defs_ok(img: str) bool {
+    return def_walk(img, |_k: u8, _l: u8, _f: u8, _n: str, _s: str| {});
+}
+
+/// Give the symbols record `img` (`defs`, which `defs_ok` read) names unit `unit` and its facts, as the
+/// build that lowered the unit gave them: a build that replays the unit's object without the optimizer,
+/// which reads no held record (`add`), so the other units' code reads of them what it read then. A symbol
+/// no other unit names stays absent.
+pub(package) fn add_defs(pk: &mut Package, unit: u32, img: str) {
+    let ok = def_walk(
+        img,
+        |kind: u8, linkage: u8, fl: u8, name: str, sect: str| {
+            let s = pk.find_symbol(name);
+            if s == NONE || pk.syms[s as usize].kind != kind {
+                return;
+            }
+            if (fl & 4) != 0 {
+                pk.set_section(s, sect);
+            }
+            let y = pk.syms.index_mut(s as usize);
+            y.unit = unit;
+            y.linkage = linkage;
+            y.used = y.used || (fl & 1) != 0;
+            y.ext = y.ext || (fl & 2) != 0;
+        },
+    );
+    assert(ok, "lir: a definitions record `defs_ok` read does not read");
+}
+
+// Each symbol of record `img` (`defs`) to `f`: its kind, linkage, flags (bit 2: it has a section), spelling
+// and section spelling; false when the record does not read.
+fn def_walk<F: fn(u8, u8, u8, str, str)>(img: str, f: F) bool {
+    let mut at: usize = 0;
+    let n = def_r32(img, &mut at);
+    if n == NONE {
+        return false;
+    }
+    for _ in 0..n {
+        if at + 3 > img.len() {
+            return false;
+        }
+        let kind = img.byte_at(at);
+        let linkage = img.byte_at(at + 1);
+        let fl = img.byte_at(at + 2) & 3;
+        at += 3;
+        let nl = def_r32(img, &mut at);
+        if nl == NONE || at + nl as usize > img.len() {
+            return false;
+        }
+        let name = img.slice(at, at + nl as usize);
+        at += nl as usize;
+        let sl = def_r32(img, &mut at);
+        if sl == NONE {
+            f(kind, linkage, fl, name, "");
+            continue;
+        }
+        if at + sl as usize > img.len() {
+            return false;
+        }
+        f(kind, linkage, fl | 4, name, img.slice(at, at + sl as usize));
+        at += sl as usize;
+    }
+    return at == img.len();
+}
+
+// `v` into `o`, little-endian.
+fn def_u32(o: &mut String, v: u32) {
+    for k in 0..4u32 {
+        o.push_byte((v >> 8 * k) as u8);
+    }
+}
+
+// `s` into `o`, after its length.
+fn def_str(o: &mut String, s: str) {
+    def_u32(o, s.len() as u32);
+    o.push_str(s);
+}
+
+// The little-endian word of `img` at `*at`, past it; NONE when `img` ends first.
+const fn def_r32(img: str, at: &mut usize) u32 {
+    if *at + 4 > img.len() {
+        *at = img.len() + 1;
+        return NONE;
+    }
+    let mut v: u32 = 0;
+    for k in 0..4usize {
+        v |= img.byte_at(*at + k) as u32 << 8 * k as u32;
+    }
+    *at += 4;
+    return v;
+}

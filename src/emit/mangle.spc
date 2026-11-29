@@ -6,6 +6,7 @@ import ast::ast as *;
 import ir::layout as lay;
 import lexer::token as tok;
 import module::loader as loader;
+import graph::items as gitems;
 import ir::interp as iri;
 import ir::cpu_features as cf;
 import stdlib;
@@ -537,6 +538,9 @@ pub(package) struct Mangler {
     /// makes is logged pre-dedup, so a later build can replay a module's side effects through the
     /// SAME gates without lowering its bodies. Off during replay and outside the seed loop.
     pub(package) rec_on: bool,
+    /// While recording, the hash of each method name a lookup over every module's extends asked for
+    /// (`find_method`): the section keeps them with what defines each (`driver::tuc::Tuc::sec_rec`).
+    pub(package) mlog: Vector<u64>,
     pub(package) rec: Vector<RecEv>,
     /// The concrete functions the seed pass emits, as `module << 32 | node` (null: every one, and
     /// `fn_ref` records nothing). A function the text spells outside it joins `fn_dem` once, in
@@ -850,6 +854,7 @@ extend Mangler {
             last_edge: 0xFFFFFFFFFFFFFFFFu64,
             no_edges: false,
             rec_on: false,
+            mlog: Vector::<u64>::new(),
             rec: Vector::<RecEv>::new(),
             rec_dups: Set::<u64>::new(),
             lay: lay::Svc::new(pkg),
@@ -2181,12 +2186,19 @@ extend Mangler {
     /// instantiation).
     pub(package) fn closure_sym(self: &mut Self, m: ModuleId, id: NodeId, out: &mut String) {
         self.modpfx(m, out);
-        if Ast::in_body(id) {
-            out.push_str("closure_b");
-            out.push_u64(id & NODE_BODY_MASK);
-        } else {
-            out.push_str("closure_");
-            out.push_u64(id);
+        // By its owner's name key and offset (`graph::items::stable_name`): an item added or removed
+        // elsewhere in its module renames no closure.
+        let at = out.len();
+        out.push_str("closure_s");
+        if !gitems::stable_name(self.p(), m, id, out) {
+            out.truncate(at);
+            if Ast::in_body(id) {
+                out.push_str("closure_b");
+                out.push_u64(id & NODE_BODY_MASK);
+            } else {
+                out.push_str("closure_");
+                out.push_u64(id);
+            }
         }
         if self.clos_sfx.len() != 0 {
             for i in 0..self.clos_ids.len() {
@@ -2330,7 +2342,9 @@ extend Mangler {
             out.push_str("fnt");
             out.push_u64(y.module);
             out.push_str("_");
-            out.push_u64(y.as_data.decl);
+            if !gitems::stable_name(self.p(), y.module, y.as_data.decl, out) {
+                out.push_u64(y.as_data.decl);
+            }
             return true;
         }
         if y.kind == TypeKind::TYPE_CONST {
@@ -3085,7 +3099,9 @@ extend Mangler {
                 // Another body may declare a constant of the same name; an extern block's constant
                 // has the header's name, which C defines.
                 out.push_str("__l");
-                out.push_u64(cnode);
+                if !gitems::stable_name(self.p(), m, cnode, out) {
+                    out.push_u64(cnode);
+                }
             }
             return true;
         }
@@ -3199,6 +3215,9 @@ extend Mangler {
     /// in `tg` the declaration its extend targets. Spells nothing, so a query that only asks whether
     /// the method exists records no use edge and no aggregate request.
     pub(package) fn find_method(self: &mut Self, rm: ModuleId, rt: TypeId, mname: str, tg: &mut DefId) DefId {
+        if self.rec_on {
+            self.mlog.push(fnv(mname));
+        }
         let none = DefId { module: 0, node: NODE_NONE };
         let a = self.p().module_ast_const(rm);
         let y = *unsafe (*a).type_at(rt);

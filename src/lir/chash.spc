@@ -142,8 +142,10 @@ pub(package) const fn sym_hash(h: &mut Hash128, pk: &Package, s: u32) {
 }
 
 // Body `b` of `pk`, every table, with the symbols it names (into `refs` too: `sym_ref`, or only their
-// spellings without `facts`), its messages and its lines' files by spelling.
-pub(package) fn body_hash(h: &mut Hash128, pk: &Package, b: &Body, facts: bool, refs: &mut Vector<u32>) {
+// spellings without `facts`), its messages and, with `lines`, its line rows (their files by spelling).
+// Without `lines` only the rows' count: the code generators read a row's values only for debug
+// information, and no pass compares them (`Loc` has no equality), so a line move changes no code.
+pub(package) fn body_hash(h: &mut Hash128, pk: &Package, b: &Body, facts: bool, lines: bool, refs: &mut Vector<u32>) {
     h.u32s(b.insts.as_ptr() as *const u32, 4 * b.insts.len());
     h.u32s(b.locs.as_ptr(), b.locs.len());
     h.u32s(b.blocks.as_ptr() as *const u32, 4 * b.blocks.len());
@@ -169,7 +171,12 @@ pub(package) fn body_hash(h: &mut Hash128, pk: &Package, b: &Body, facts: bool, 
     }
     // Entry 0 is "no location": no line row names it (`place::row`), and its file is any.
     h.w(b.lines.len() as u64);
-    for k in 1..b.lines.len() {
+    let rows = if lines {
+        b.lines.len()
+    } else {
+        0
+    };
+    for k in 1..rows {
         let l = b.lines[k];
         if l.file as usize < pk.files.len() {
             h.s(pk.spell(pk.files[l.file as usize]));

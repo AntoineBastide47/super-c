@@ -207,6 +207,16 @@ fn array_parameter_clears_restrict() {
     );
 }
 
+// A closure that captures a `restrict` parameter by reference stores its address, a pointer to a
+// `restrict`-qualified object, in an environment member without the qualifier: through `void *`, which C
+// converts without a qualifier warning.
+@test
+fn a_captured_restrict_parameter_converts_through_void() {
+    let src = "struct P {\n    n: u64,\n}\nfn walk<F: fn(u64)>(k: u64, f: F) {\n    for i in 0..k {\n        f(i);\n    }\n}\nfn add(p: &mut P, k: u64) {\n    walk(k, |i: u64| {\n        p.n += i;\n    });\n}\n";
+    h::expect_c("the parameter stays restrict", src, "add(P *restrict p, uint64_t k)");
+    h::expect_c("its address converts through void *", src, ".p = (void *)&p }");
+}
+
 @test
 fn externs() {
     h::expect_c_absent("extern prototype suppressed", EXTERN, "(putchar)(");

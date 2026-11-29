@@ -6,11 +6,13 @@
 // under any pool state, including the parallel seed frontier, whose intern order is scheduling-
 // dependent.
 // The fingerprint is deliberately package-aware where emission is: it hashes the module's own source,
-// the shapes of its transitive import closure (plus the prelude; `Shapes`: what other modules read of
-// a module), the ordered module path list (short-prefix collisions and ModuleId order rename symbols
-// in UNRELATED TUs), the package extend surface (method_by_name scans every module), the prelude-live
-// bit, and the compiler binary itself. A section lists the functions its bodies call with what it read
-// of each (`dep_hash`), which must still hold for it to replay. A module's key also holds the functions
+// what its items reach of the other modules' items (`keys_compute`: each item's shape, closed over what its
+// declaration reads; the prelude whole), the ordered module path list (short-prefix collisions and ModuleId
+// order rename symbols in UNRELATED TUs), the prelude-live bit, and the compiler binary itself. A section
+// lists the functions its bodies call with what it read of each (`dep_hash`) and the method names its
+// emission looked up over every module's extends with what defines each (`method_surface`), which must
+// still hold for it to replay; it names another module's nodes by name key and offset (`dref`), so an
+// item added or removed elsewhere in that module moves none. A module's key also holds the functions
 // the type check's evaluations ran for the modules of its closure and the values they computed for those
 // modules' constants (`ce_sites`: a value may come from any of them), and the functions whose module is
 // not known for every module. Shared headers, the instance TU, layout
@@ -31,10 +33,11 @@ import build_system::ext as ext;
 import lir::ct as lct;
 import lexer::lexer as lex;
 import graph::instances as ig;
+import graph::items as gitems;
 import lir::ocache as oc;
 
 const TUC_MAGIC: u32 = 0x53435455; // "UTCS" little-endian spells SCTU on disk
-const TUC_VER: u32 = 21;
+const TUC_VER: u32 = 24;
 
 const fn fnv_mix(h: u64, v: u64) u64 {
     let mut x = h;
@@ -117,6 +120,11 @@ pub(package) struct Tuc {
     pub(package) tt: TtRec,
     pub(package) xs: Vector<u32>,
     pub(package) sat: Vector<u32>,
+    // Each item by its module and name key (`fnv_mix(skey, module)`), for the declaration tables.
+    pub(package) items: Map<u64, u32>,
+    // Per method name (its FNV), the hash of the extends with a method of that name, in module and
+    // declaration order (`method_surface`): what a lookup by name over every module reads.
+    pub(package) msurf: Map<u64, u64>,
 }
 
 fn header_hash(p: &loader::Package, target: i32) u64 {
@@ -169,53 +177,6 @@ fn header_hash(p: &loader::Package, target: i32) u64 {
     for i in 0..p.modules.len() {
         h = fnv_cont(h, &p.modules[i].path);
         h = fnv_mix(h, p.modules[i].has_ast as u64);
-    }
-    // The extend surface: method_by_name resolves first-match over EVERY module's extends, so a
-    // method added or renamed anywhere may respell calls in modules that never import it.
-    for i in 0..p.modules.len() {
-        if !p.modules[i].has_ast {
-            continue;
-        }
-        let a = unsafe &*p.module_ast_const(i as ModuleId);
-        let its = a.at_const(a.root).as_data.program.items;
-        for k in 0..its.len {
-            let nid = unsafe a.list(its)[k as usize];
-            let n = a.at_const(nid);
-            if n.kind != NodeKind::NODE_EXTEND {
-                continue;
-            }
-            h = fnv_mix(h, i as u64 ^ 0xE0);
-            h = fnv_mix(h, (a.ext(nid).extend_def.interface_type != NODE_NONE) as u64);
-            let tg = a.resolution_def(a.ext(nid).extend_def.target_type);
-            h = fnv_mix(h, tg.module);
-            if tg.node != NODE_NONE {
-                let da = unsafe &*p.module_ast_const(tg.module);
-                let dn = da.at_const(tg.node);
-                if dn.kind == NodeKind::NODE_STRUCT || dn.kind == NodeKind::NODE_ENUM {
-                    {
-                        let sp9 = da.at_const(da.ext_name(tg.node)).as_data.name.text;
-                        h = fnv_cont(
-                            h,
-                            p.modules[tg.module as usize].source.as_str().slice(sp9.start as usize, sp9.end as usize),
-                        );
-                    }
-                } else {
-                    // Rarer targets: node identity (over-invalidates only).
-                    h = fnv_mix(h, tg.node);
-                }
-            }
-            let ms = a.ext(nid).extend_def.items;
-            for j in 0..ms.len {
-                let mid = unsafe a.list(ms)[j as usize];
-                let mn = a.at_const(mid);
-                if mn.kind == NodeKind::NODE_FUNCTION {
-                    {
-                        let sp9 = a.at_const(a.ext_name(mid)).as_data.name.text;
-                        h = fnv_cont(h, p.modules[i].source.as_str().slice(sp9.start as usize, sp9.end as usize));
-                    }
-                }
-            }
-        }
     }
     // The reachability's package-wide answers; each module's rows key that module (`keys_compute`).
     let mut reach = p.co_state as u64 | p.cancel_state as u64 << 8;
@@ -274,6 +235,14 @@ pub(package) struct Shapes {
     /// Per function, what the evaluations inside its body ran (`body_evals`); empty until `tuc_setup` fills
     /// it.
     pub(package) beh: Map<u64, u64>,
+    /// Per item, the hash of its text's tokens outside those blocks with its attributes (`itok`); per
+    /// module, the same of its text before its first item (`htok`): what an importer reads of an item it
+    /// reaches (`keys_compute`). The image keeps them per module in item order (`item_toks`), so an
+    /// unchanged module's text is not lexed again.
+    pub(package) itok: Vector<u64>,
+    pub(package) htok: Vector<u64>,
+    /// Per constant item, the hash of the values the evaluations computed for it (`Package.ce_vals`).
+    pub(package) cv: Map<u32, u64>,
 }
 
 // Whether a build of `p` into `gen_root` may keep the cache. The evaluator check runs every test's body as
@@ -300,6 +269,9 @@ pub(package) fn shapes(p: &loader::Package, gen_root: str) Shapes {
         fo: Vector::<u32>::new(),
         ceh: Vector::<u64>::new(),
         beh: Map::<u64, u64>::new(),
+        itok: Vector::<u64>::new(),
+        htok: Vector::<u64>::new(),
+        cv: Map::<u32, u64>::new(),
     };
     if !cacheable(p, gen_root) || stdlib::getenv("SC_NO_TU_CACHE") != null {
         return s;
@@ -350,6 +322,28 @@ pub(package) fn shapes(p: &loader::Package, gen_root: str) Shapes {
         }
     }
     return s;
+}
+
+// The text between extend item `i`'s braces (its members are items, each with its own text, their
+// comments too), `(0, 0)` for another item: an extend's text is its head alone.
+fn ext_inner(p: &loader::Package, a: &Ast, src: str, i: usize) (usize, usize) {
+    let it = *p.idx().items.at(i);
+    if it.kind != loader::ItemKind::IK_EXTEND as u8 {
+        return (0, 0);
+    }
+    let sd = a.at_const(it.node).span;
+    let ed = unsafe a.ext(it.node).extend_def;
+    let mut at = a.at_const(ed.target_type).span.end as usize;
+    if ed.interface_type != NODE_NONE {
+        at = at.max(a.at_const(ed.interface_type).span.end as usize);
+    }
+    while at < sd.end as usize && src.byte_at(at) != b'{' {
+        at += 1;
+    }
+    if at + 1 >= sd.end as usize {
+        return (0, 0);
+    }
+    return (at + 1, sd.end as usize - 1);
 }
 
 /// The shapes of `p`'s modules as the prover reads them (`driver::emit::prove_keys`), finished: a module's
@@ -440,6 +434,168 @@ fn shapes_finish(p: &loader::Package, s: &mut Shapes, oraw: &Vector<u64>, otok: 
     }
 }
 
+// The shapes' hashes (`shapes_finish`) with the items' and module heads' token hashes (`Shapes.itok`,
+// `htok`), which the keys alone read: the previous image's when the module's text outside the blocks is
+// the same (`oraw`, `otok`; `oit` from `ooff[m]`, its items' in order, then its head's; all empty without a
+// previous image), else the module's text lexes once for all of them. A token counts for the innermost item whose
+// text holds it (`ext_inner`: an extend's head alone; each of the items of one span), for the head before
+// the first item, else for the module alone.
+fn item_toks(
+    p: &loader::Package,
+    s: &mut Shapes,
+    oraw: &Vector<u64>,
+    otok: &Vector<u64>,
+    oit: &Vector<u64>,
+    ooff: &Vector<u32>,
+) {
+    let n = p.modules.len();
+    s.mh.resize_default(n);
+    s.tok.resize_default(n);
+    s.itok.resize_default(p.idx().items.len());
+    s.htok.resize_default(n);
+    let mut at = Map::<u32, u64>::new();
+    let mut sp = Vector::<u64>::new();
+    let mut text = String::new();
+    let mut pm = Vector::<u64>::new();
+    let mut ord = Vector::<u64>::new();
+    let mut hs = Vector::<u64>::new();
+    for m in 0..n {
+        if !p.modules[m].has_ast {
+            continue;
+        }
+        let i0 = p.idx().mod_items[m] as usize;
+        let i1 = p.idx().mod_items[m + 1] as usize;
+        let same = m < oraw.len() && oraw[m] == s.raw[m];
+        if same && ooff[m + 1] - ooff[m] == (i1 - i0 + 1) as u32 {
+            let o = ooff[m] as usize;
+            s.tok.set(m, otok[m]);
+            s.mh.set(m, fnv_mix(s.kh[m], otok[m]));
+            for i in i0..i1 {
+                s.itok.set(i, oit[o + i - i0]);
+            }
+            s.htok.set(m, oit[o + i1 - i0]);
+            continue;
+        }
+        let a = unsafe &*p.module_ast_const(m as ModuleId);
+        let src = p.modules[m].source.as_str();
+        // Each item's tokens start from its attributes' hash (kind, expression, argument, text).
+        at.clear();
+        for k in 0..a.attrs.len() {
+            let r = a.attrs.at(k);
+            let mut h = at.get(&r.owner).map(|x: &u64| *x).unwrap_or(FNV_BASIS);
+            h = fnv_mix(fnv_mix(fnv_mix(h, r.kind), r.expr as u64), r.arg);
+            if r.str_span.end as usize <= src.len() && r.str_span.start <= r.str_span.end {
+                h = fnv_mix(h, str_id(src.slice(r.str_span.start as usize, r.str_span.end as usize)));
+            }
+            at.insert(r.owner, h);
+        }
+        // The text `outside` gives, with per piece its start in the text and in the source (a block's
+        // braces stand at the block's start).
+        text.truncate(0);
+        pm.truncate(0);
+        outside(
+            s,
+            m,
+            src,
+            &mut sp,
+            |piece: str| {
+                let so = (piece.ptr() as usize - src.ptr() as usize) as u64;
+                pm.push(text.len() as u64 << 32 | so);
+                text.push_str(piece);
+                pm.push(text.len() as u64 << 32 | so + piece.len() as u64);
+                text.push_str(" {} ");
+            },
+        );
+        ord.truncate(0);
+        hs.truncate(0);
+        for i in i0..i1 {
+            let span = a.at_const(p.idx().items.at(i).node).span;
+            if span.start <= span.end && span.end as usize <= src.len() {
+                ord.push(span.start as u64 << 32 | i as u64);
+            }
+            hs.push(fnv_mix(FNV_BASIS, at.get(&p.idx().items.at(i).node).map(|x: &u64| *x).unwrap_or(0)));
+        }
+        ord.sort();
+        let mut lx = lex::Lexer::new(&mut text, "");
+        lx.scan_tokens();
+        let b = lx.bytes;
+        let mut h = FNV_BASIS;
+        let mut hh = FNV_BASIS;
+        let mut k: usize = 0;
+        let mut j: usize = 0;
+        for q in 0..lx.tokens.len() {
+            let t = lx.tokens[q];
+            let sp9 = b.slice(t.start() as usize, t.end() as usize);
+            h = fnv_cont(fnv_mix(h, t.kind() as u64), sp9);
+            // The token's source offset: past its piece's start, or its block's for a block's braces.
+            while k + 1 < pm.len() && (pm[k + 1] >> 32) as u32 <= t.start() {
+                k += 1;
+            }
+            let o = if k % 2 == 0 {
+                (pm[k] & 0xFFFFFFFF) as usize + (t.start() as usize - (pm[k] >> 32) as usize)
+            } else {
+                (pm[k] & 0xFFFFFFFF) as usize
+            };
+            while j < ord.len() && (ord[j] >> 32) as usize <= o {
+                j += 1;
+            }
+            if j == 0 {
+                hh = fnv_cont(fnv_mix(hh, t.kind() as u64), sp9);
+                continue;
+            }
+            let last = (ord[j - 1] & 0xFFFFFFFF) as usize;
+            let c = tok_owner(p, a, src, last, o);
+            if c == loader::ITEM_NONE {
+                continue;
+            }
+            let x = c as usize - i0;
+            hs.set(x, fnv_cont(fnv_mix(hs[x], t.kind() as u64), sp9));
+            if c as usize != last {
+                continue;
+            }
+            // Items of one span (the extends one attribute generates) hold the same tokens.
+            let sp0 = a.at_const(p.idx().items.at(last).node).span;
+            let mut r = j - 1;
+            while r > 0 {
+                let y = (ord[r - 1] & 0xFFFFFFFF) as usize;
+                let sp1 = a.at_const(p.idx().items.at(y).node).span;
+                if sp1.start != sp0.start || sp1.end != sp0.end {
+                    break;
+                }
+                hs.set(y - i0, fnv_cont(fnv_mix(hs[y - i0], t.kind() as u64), sp9));
+                r -= 1;
+            }
+        }
+        let th = if same {
+            otok[m]
+        } else {
+            h
+        };
+        s.tok.set(m, th);
+        s.mh.set(m, fnv_mix(s.kh[m], th));
+        s.htok.set(m, hh);
+        for i in i0..i1 {
+            s.itok.set(i, hs[i - i0]);
+        }
+    }
+}
+
+// The item whose text holds source offset `o` of its module, `c` the last item whose text starts at or
+// before it: `c`, or the extend that holds `c` where `o` is in neither the extend's members nor between its
+// braces (`ext_inner`); ITEM_NONE between items.
+fn tok_owner(p: &loader::Package, a: &Ast, src: str, c: usize, o: usize) loader::ItemId {
+    let it = *p.idx().items.at(c);
+    if o < a.at_const(it.node).span.end as usize {
+        let (lo, hi) = ext_inner(p, a, src, c);
+        return pick(o >= lo && o < hi, loader::ITEM_NONE, c as loader::ItemId);
+    }
+    if it.owner == loader::ITEM_NONE || o >= a.at_const(p.idx().items.at(it.owner as usize).node).span.end as usize {
+        return loader::ITEM_NONE;
+    }
+    let (lo, hi) = ext_inner(p, a, src, it.owner as usize);
+    return pick(o >= lo && o < hi, loader::ITEM_NONE, it.owner);
+}
+
 // `h` continued over the tokens of `text` (their kinds and spellings): a comment or a change of spacing
 // leaves it as it is.
 fn token_hash(h0: u64, text: &mut String) u64 {
@@ -468,7 +624,7 @@ pub(package) fn dep_hash(p: &loader::Package, s: &Shapes, d: DefId) u64 {
     }
     let sp = a.at_const(d.node).span;
     let src = p.modules[d.module as usize].source.as_str();
-    let mut h = fnv_mix(FNV_BASIS, d.module as u64 << 32 | d.node as u64);
+    let mut h = fnv_mix(FNV_BASIS, sid(p, d.module, d.node));
     // The declaration's text outside its block: a callee's module may lie outside the caller's closure.
     // A pinned body (generic, `const fn`, interface default) counts whole: no shape holds it.
     let mut bs: u64 = 0;
@@ -575,78 +731,136 @@ pub(package) const fn reach_fold(h0: u64, p: &loader::Package) u64 {
 // a module reads of the bodies it calls, its section's dependencies (`dep_hash`). The closure is a bit
 // set: clearing and reading it in module order costs a word per 64 modules. Into `sk`, per module, the
 // shapes of its closure, its own included (`reach_mix`).
-fn keys_compute(p: &loader::Package, sh: &Shapes, live: *const bool, keys: &mut Vector<u64>, sk: &mut Vector<u64>) {
+fn keys_compute(
+    p: &loader::Package,
+    sh: &Shapes,
+    live: *const bool,
+    keys: &mut Vector<u64>,
+    sk: &mut Vector<u64>,
+    mk: &mut Vector<u64>,
+    lite: &mut Vector<u64>,
+) {
     let n = p.modules.len();
+    let ni = p.idx().items.len();
+    assert(p.sched.final_edges && p.sched.shp_off.len() == ni + 1, "the item edges precede the keys");
     let mut own = Vector::<u64>::new();
     let mut shp = Vector::<u64>::new();
     let mut pre = Vector::<u32>::new();
     // A module counts with what the evaluations ran and computed for it (`ce_sites`); an importer with the
-    // part outside its function bodies.
+    // part outside its function bodies, and with its head; a prelude module whole.
     for i in 0..n {
         let o = fnv_mix(fnv_mix(p.modules[i].src_id, rows_hash(p, i)), sh.ceh[i]);
         own.push(o);
-        shp.push(fnv_mix(sh.mh[i], sh.ceh[n + 1 + i]));
         if p.modules[i].prelude {
+            shp.push(fnv_mix(sh.mh[i], sh.ceh[n + 1 + i]));
             pre.push(i as u32);
+        } else {
+            shp.push(fnv_mix(fnv_mix(sh.htok[i], sh.ceh[n + 1 + i]), p.modules[i].has_ast as u64));
         }
     }
     // Order-free: the set's iteration order is not part of the key.
     let mut it = p.c_shaped.iter();
     while let Some(k) = it.next() {
         let i = (*k >> 32) as usize;
-        own.set(i, own[i] ^ fnv_mix(FNV_BASIS, *k));
-        shp.set(i, shp[i] ^ fnv_mix(FNV_BASIS, *k));
+        let c = fnv_mix(FNV_BASIS, sid(p, i as ModuleId, (*k & 0xFFFFFFFF) as NodeId));
+        own.set(i, own[i] ^ c);
+        shp.set(i, shp[i] ^ c);
     }
-    let w = (n + 63) / 64;
-    let mut inq = Vector::<u64>::new();
-    inq.resize_default(w);
-    let mut stack = Vector::<u32>::new();
-    for m in 0..n {
-        for k in 0..w {
-            inq.set(k, 0);
-        }
-        stack.truncate(0);
-        stack.push(m as u32);
-        inq.set(m / 64, inq[m / 64] | 1u64 << (m as u64 & 63));
-        for k in 0..pre.len() {
-            let i = pre[k] as usize;
-            if (inq[i / 64] >> (i as u64 & 63) & 1) == 0 {
-                inq.set(i / 64, inq[i / 64] | 1u64 << (i as u64 & 63));
-                stack.push(i as u32);
-            }
-        }
-        while let Some(cur) = stack.pop() {
-            let lo = (*p.idx().mod_imports.at(cur as usize)) as usize;
-            let hi = (*p.idx().mod_imports.at(cur as usize + 1)) as usize;
-            for e in lo..hi {
-                let d = (*p.idx().imports.at(e)) as usize;
-                if (inq[d / 64] >> (d as u64 & 63) & 1) == 0 {
-                    inq.set(d / 64, inq[d / 64] | 1u64 << (d as u64 & 63));
-                    stack.push(d as u32);
+    // What another module reads of an item: its name key, its text's tokens with its attributes, the
+    // values the evaluations computed for it, and its module's head and declarations' evaluations (`shp`).
+    // No node id: the sections name another module's nodes by name key and offset (`dref`), so an item
+    // added or removed elsewhere in its module changes none of its readers' keys.
+    let ish = lite;
+    ish.reserve(ni);
+    for i in 0..ni {
+        let x = *p.idx().items.at(i);
+        let h = fnv_mix(fnv_mix(p.sched.skey[i], sh.itok[i]), sh.cv.get(&(i as u32)).map(|v: &u64| *v).unwrap_or(0));
+        ish.push(fnv_mix(h, shp[x.module as usize]));
+    }
+    // Per item, that and what it reaches through its declaration (`shp_edges`), closed: over the
+    // components of that graph, dependencies first, each component's items and its dependencies' hashes
+    // in order, so a change anywhere below an item changes its hash.
+    let mut comp = Vector::<u32>::new();
+    let nc = gitems::condense(ni, &p.sched.shp_off, &p.sched.shp_edges, &mut comp);
+    // The items by component, ascending in each (a counting sort: the components are dense).
+    let mut cat = Vector::<u32>::new();
+    cat.resize_default(nc + 1);
+    for i in 0..ni {
+        cat[comp[i] as usize + 1] += 1;
+    }
+    for c in 0..nc {
+        cat[c + 1] += cat[c];
+    }
+    let mut cof = Vector::<u32>::new();
+    cof.resize_default(ni);
+    let mut fill = cat.clone();
+    for i in 0..ni {
+        let c = comp[i] as usize;
+        cof[fill[c] as usize] = i as u32;
+        fill[c] += 1;
+    }
+    // Each set of dependencies counts each component once (`seen`, stamped with its owner's stamp: a
+    // component's is 1 + its index, an item's 1 + nc + its index) and in no order (a sum of mixed hashes).
+    let mut seen = Vector::<u32>::new();
+    seen.resize_default(nc);
+    let mut hc = Vector::<u64>::new();
+    hc.resize_default(nc);
+    for c in 0..nc {
+        let mut h = FNV_BASIS;
+        let mut ds = 0u64;
+        for q in cat[c] as usize..cat[c + 1] as usize {
+            let i = cof[q] as usize;
+            h = fnv_mix(h, ish[i]);
+            for e in p.sched.shp_off[i] as usize..p.sched.shp_off[i + 1] as usize {
+                let d = comp[p.sched.shp_edges[e] as usize] as usize;
+                if d != c && seen[d] != c as u32 + 1 {
+                    seen[d] = c as u32 + 1;
+                    ds = ds.wrapping_add(fnv_mix(FNV_BASIS, hc[d]));
                 }
             }
         }
+        hc.set(c, fnv_mix(h, ds));
+    }
+    // Per item, what its code reads: the closed hashes of the items its edges name (`fin_edges`, the
+    // schedule's `pre_edges` with each type's extends) and its own, each once.
+    let mut ri = Vector::<u64>::with_capacity(ni);
+    for i in 0..ni {
+        let st = (nc + 1 + i) as u32;
+        let own_c = comp[i] as usize;
+        seen[own_c] = st;
+        let mut ds = fnv_mix(FNV_BASIS, hc[own_c]);
+        for e in p.sched.fin_off[i] as usize..p.sched.fin_off[i + 1] as usize {
+            let d = comp[p.sched.fin_edges[e] as usize] as usize;
+            if seen[d] != st {
+                seen[d] = st;
+                ds = ds.wrapping_add(fnv_mix(FNV_BASIS, hc[d]));
+            }
+        }
+        for e in p.sched.pre_off[i] as usize..p.sched.pre_off[i + 1] as usize {
+            let d = comp[p.sched.pre_edges[e] as usize] as usize;
+            if seen[d] != st {
+                seen[d] = st;
+                ds = ds.wrapping_add(fnv_mix(FNV_BASIS, hc[d]));
+            }
+        }
+        ri.push(ds);
+    }
+    for m in 0..n {
         let mut h = FNV_BASIS;
         h = fnv_mix(h, m as u64);
         h = fnv_cont(h, &p.modules[m].path);
+        h = fnv_mix(h, own[m]);
         let mut s = FNV_BASIS;
-        for k in 0..w {
-            let mut b = inq[k];
-            while b != 0 {
-                let i = k * 64 + b.trailing_zeros();
-                b &= b - 1;
+        for k in 0..pre.len() {
+            let i = pre[k] as usize;
+            if i != m {
                 s = fnv_mix(fnv_mix(s, i as u64), shp[i]);
-                h = fnv_mix(h, i as u64);
-                h = fnv_mix(
-                    h,
-                    if i == m {
-                        own[i]
-                    } else {
-                        shp[i]
-                    },
-                );
             }
         }
+        for i in p.idx().mod_items[m] as usize..p.idx().mod_items[m + 1] as usize {
+            s = fnv_mix(s, ri[i]);
+        }
+        h = fnv_mix(h, s);
         if live != null && (p.modules[m].prelude || p.prelude_dep(m)) {
             h = fnv_mix(
                 h,
@@ -659,9 +873,68 @@ fn keys_compute(p: &loader::Package, sh: &Shapes, live: *const bool, keys: &mut 
         }
         // What the evaluations whose site is not known ran: any module may read their values.
         keys.push(fnv_mix(h, sh.ceh[n]));
-        // A copy of one of its bodies holds what the evaluations of the body computed (`ce_sites`).
-        sk.push(fnv_mix(s, sh.ceh[m]));
+        mk.push(fnv_mix(s, sh.ceh[m]));
     }
+    // A copy of one of its bodies holds what the evaluations of the body computed (`ce_sites`).
+    for i in 0..ni {
+        sk.push(fnv_mix(ri[i], sh.ceh[p.idx().items.at(i).module as usize]));
+    }
+}
+
+// Per method name (its FNV, as `mbe::Mangler::find_method` logs it), the extends with a method of that
+// name, in module and declaration order, each by its module and name key, with the method's text outside
+// its body (`Shapes.itok`): a lookup by name over every module's extends (`find_method`) picks the first
+// that applies, so a method added, removed, renamed or given another signature anywhere changes what the
+// sections that looked its name up read, and only those.
+fn method_surface(p: &loader::Package, sh: &Shapes) Map<u64, u64> {
+    let mut out = Map::<u64, u64>::new();
+    for i in 0..p.idx().items.len() {
+        let it = *p.idx().items.at(i);
+        if it.kind != loader::ItemKind::IK_METHOD as u8 || it.owner == loader::ITEM_NONE {
+            continue;
+        }
+        let src = p.modules[it.module as usize].source.as_str();
+        if (it.start + it.len) as usize > src.len() {
+            continue;
+        }
+        let nh = fnv(src.slice(it.start as usize, (it.start + it.len) as usize));
+        let h = out.get(&nh).map(|x: &u64| *x).unwrap_or(FNV_BASIS);
+        out.insert(nh, fnv_mix(fnv_mix(fnv_mix(h, it.module), p.sched.skey[it.owner as usize]), sh.itok[i]));
+    }
+    return out;
+}
+
+// What the code of the item owning node `node` of module `m` reads (`keys_compute`'s `sk`), its module's
+// (`mk`) for a node no item owns.
+// A reach unit's declaration `d` (`module << 32 | node`): its text (`body_hash`), what its item reads
+// (`ItemSched.skey` keyed `sk`, else its module's `mk`), its stable identity (`sid`) and its line.
+fn unit_hash(p: &loader::Package, sk: &Vector<u64>, mk: &Vector<u64>, d: u64) u64 {
+    let m = (d >> 32 & 0xFFFF) as usize;
+    let node = (d & 0xFFFFFFFF) as NodeId;
+    let (it, off) = gitems::stable_ref(p, m as ModuleId, node);
+    let s = sid_of(p, m as ModuleId, node, it, off);
+    let rd = if it == loader::ITEM_NONE {
+        mk[m]
+    } else {
+        sk[it as usize]
+    };
+    return fnv_mix(fnv_mix(body_hash_sid(p, d, s), rd), s ^ decl_line(p, d) << 40);
+}
+
+// Node `node` of module `m` as a key reads it: its owner item's name key and its offset there
+// (`gitems::stable_ref`), which an item added or removed elsewhere in the module leaves as they are; its
+// id when no item owns it.
+fn sid(p: &loader::Package, m: ModuleId, node: NodeId) u64 {
+    let (it, off) = gitems::stable_ref(p, m, node);
+    return sid_of(p, m, node, it, off);
+}
+
+// `sid` of node `node` of module `m` from its `gitems::stable_ref`, `(it, off)`.
+const fn sid_of(p: &loader::Package, m: ModuleId, node: NodeId, it: loader::ItemId, off: u32) u64 {
+    if it == loader::ITEM_NONE {
+        return m as u64 << 32 | node as u64;
+    }
+    return fnv_mix(p.sched.skey[it as usize], off) | 1u64 << 63;
 }
 
 // What each module's code in a build whose LIR optimizer runs reads of the program beyond its closure's
@@ -670,25 +943,23 @@ fn keys_compute(p: &loader::Package, sh: &Shapes, live: *const bool, keys: &mut 
 // module's code reaches implicitly (`roots` outside the project: the runtime's functions, the methods
 // the emitter's fixed text calls). A function, a spliced call and an aggregate's declaration count by
 // their text (`body_hash`) and the shapes of their module's closure (`sk`), a record by its declaration's.
-fn reach_mix(p: &loader::Package, g: &ig::InstGraph, roots: &Vector<DefId>, sk: &Vector<u64>) Vector<u64> {
+fn reach_mix(p: &loader::Package, g: &ig::InstGraph, roots: &Vector<DefId>, sk: &Vector<u64>, mk: &Vector<u64>) Vector<
+    u64
+> {
     let n = p.modules.len();
     let keys = g.units();
     let mut content = Vector::<u64>::with_capacity(keys.len());
     for u in 0..keys.len() {
         let k = keys[u];
         let kind = k >> 61;
-        // The declaration's id and line too: a closure or a pinned body's node past the declarations has
-        // no text of its own here, its id spells symbols (`closure_<node>`), and its line the locations
-        // an inlined copy spells.
+        // The declaration's identity and line too: a closure or a pinned body's node past the declarations
+        // has no text of its own here, its name key and offset spell symbols (`closure_s<key>_<offset>`),
+        // and its line the locations an inlined copy spells.
         let c = if kind == ig::UK_FN || kind == ig::UK_TY || kind == ig::UK_CALL {
-            let d = k & 0x1FFFFFFFFFFFFFFFu64;
-            let m = (d >> 32 & 0xFFFF) as usize;
-            fnv_mix(fnv_mix(fnv_mix(body_hash(p, d), sk[m]), kind), d ^ decl_line(p, d) << 40)
+            fnv_mix(unit_hash(p, sk, mk, k & 0x1FFFFFFFFFFFFFFFu64), kind)
         } else if kind == ig::UK_REC && k as usize < g.recs.len() {
             let r = g.recs.at(k as usize);
-            let m = r.def.module as usize;
-            let d = m as u64 << 32 | r.def.node as u64;
-            fnv_mix(fnv_mix(fnv_mix(body_hash(p, d), sk[m]), r.args_len), d ^ decl_line(p, d) << 40)
+            fnv_mix(unit_hash(p, sk, mk, r.def.module as u64 << 32 | r.def.node as u64), r.args_len)
         } else {
             kind
         };
@@ -818,9 +1089,17 @@ pub(package) fn ce_sites(p: &loader::Package) Vector<u64> {
     for k in 0..cv.len() {
         let m = (cv[k].key >> 32) as usize;
         if m < n {
-            let d = n + 1 + m;
-            out.set(m, fnv_mix(fnv_mix(fnv_mix(pick(out[m] == 0, FNV_BASIS, out[m]), 0x5641), cv[k].key), cv[k].h));
-            out.set(d, fnv_mix(fnv_mix(fnv_mix(pick(out[d] == 0, FNV_BASIS, out[d]), 0x5641), cv[k].key), cv[k].h));
+            // An importer reads the value through the constant's item (`Shapes.cv`).
+            out.set(
+                m,
+                fnv_mix(
+                    fnv_mix(
+                        fnv_mix(pick(out[m] == 0, FNV_BASIS, out[m]), 0x5641),
+                        sid(p, m as ModuleId, (cv[k].key & 0xFFFFFFFF) as NodeId),
+                    ),
+                    cv[k].h,
+                ),
+            );
         }
     }
     return out;
@@ -894,7 +1173,10 @@ fn set_hash(p: &loader::Package, set: &Vector<u64>) u64 {
     }
     let mut h = FNV_BASIS;
     for k in 0..set.len() {
-        h = fnv_mix(fnv_mix(h, set[k]), body_hash(p, set[k]));
+        h = fnv_mix(
+            fnv_mix(h, sid(p, (set[k] >> 32 & 0xFFFF) as ModuleId, (set[k] & 0xFFFFFFFF) as NodeId)),
+            body_hash(p, set[k]),
+        );
     }
     return h;
 }
@@ -939,8 +1221,26 @@ pub(package) fn body_hash(p: &loader::Package, key: u64) u64 {
     if m >= p.modules.len() || !p.modules[m].has_ast {
         return 0;
     }
+    return body_hash_sid(
+        p,
+        key,
+        if node == NODE_NONE {
+            0
+        } else {
+            sid(p, m as ModuleId, node)
+        },
+    );
+}
+
+// `body_hash` of function `key` with its `sid` `s` (0 for NODE_NONE).
+fn body_hash_sid(p: &loader::Package, key: u64, s: u64) u64 {
+    let m = (key >> 32) as usize;
+    let node = (key & 0xFFFFFFFF) as NodeId;
+    if m >= p.modules.len() || !p.modules[m].has_ast {
+        return 0;
+    }
     let src = p.modules[m].source.as_str();
-    let h = fnv_cont(fnv_mix(FNV_BASIS, node), &p.modules[m].path);
+    let h = fnv_cont(fnv_mix(FNV_BASIS, s), &p.modules[m].path);
     if node == NODE_NONE {
         return fnv_mix(h, str_id(src)) | 1;
     }
@@ -1026,6 +1326,8 @@ pub(package) fn tuc_setup(
         tt: tt_new(),
         xs: Vector::<u32>::new(),
         sat: Vector::<u32>::new(),
+        items: Map::<u64, u32>::new(),
+        msurf: Map::<u64, u64>::new(),
     };
     let n = p.modules.len();
     t.hit.resize_default(n);
@@ -1066,19 +1368,55 @@ pub(package) fn tuc_setup(
     let same = t.raw.len() != 0 && r.r32() == TUC_MAGIC && r.r32() == TUC_VER && r.r64() == t.hdr && r.r32() as usize == n;
     let mut oraw = Vector::<u64>::new();
     let mut otok = Vector::<u64>::new();
+    let mut oit = Vector::<u64>::new();
+    let mut ooff = Vector::<u32>::with_capacity(n + 1);
     if same {
         for _ in 0..n {
             oraw.push(r.r64());
             otok.push(r.r64());
         }
+        // Per module, its items' and its head's token hashes (`item_toks`).
+        for _ in 0..n {
+            let c = r.r32() as usize;
+            if !r.ok || c as u64 * 8 > (r.end - r.at) as u64 {
+                r.ok = false;
+                break;
+            }
+            ooff.push(oit.len() as u32);
+            for _ in 0..c {
+                oit.push(r.r64());
+            }
+        }
+        ooff.push(oit.len() as u32);
     }
-    shapes_finish(p, &mut t.sh, &oraw, &otok);
-    let mut sk = Vector::<u64>::with_capacity(n);
+    if !r.ok || ooff.len() != n + 1 {
+        oraw.truncate(0);
+        ooff.truncate(0);
+    }
+    item_toks(p, &mut t.sh, &oraw, &otok, &oit, &ooff);
+    let mut sk = Vector::<u64>::new();
+    let mut mk = Vector::<u64>::with_capacity(n);
     t.sh.ceh = ce_sites(p);
     t.sh.beh = body_evals(p);
-    keys_compute(p, &t.sh, live, &mut t.keys, &mut sk);
+    let cv = ce_pairs(unsafe &*p.ce_vals.get());
+    for k in 0..cv.len() {
+        let it = p.item_of((cv[k].key >> 32) as ModuleId, (cv[k].key & 0xFFFFFFFF) as NodeId);
+        if it != loader::ITEM_NONE {
+            let v = t.sh.cv.get(&it).map(|x: &u64| *x).unwrap_or(FNV_BASIS);
+            t.sh.cv.insert(it, fnv_mix(v, cv[k].h));
+        }
+    }
+    t.msurf = method_surface(p, &t.sh);
+    let mut lite = Vector::<u64>::new();
+    keys_compute(p, &t.sh, live, &mut t.keys, &mut sk, &mut mk, &mut lite);
+    // What the declaration tables read (`dref`, `Rd::read_table`).
+    for i in 0..lite.len() {
+        t.items.insert(fnv_mix(p.sched.skey[i], p.idx().items.at(i).module), i as u32);
+    }
+    t.tt.lite = lite;
+    t.tt.kh = t.sh.kh.clone();
     if p.native && p.lir_opt {
-        let rx = reach_mix(p, g, roots, &sk);
+        let rx = reach_mix(p, g, roots, &sk, &mk);
         for m in 0..n {
             t.keys.set(m, fnv_mix(t.keys[m], rx[m]));
         }
@@ -1108,6 +1446,15 @@ pub(package) fn tuc_setup(
         w64(&mut t.out, t.sh.raw[m]);
         w64(&mut t.out, t.sh.tok[m]);
     }
+    for m in 0..n {
+        let i0 = p.idx().mod_items[m] as usize;
+        let i1 = p.idx().mod_items[m + 1] as usize;
+        w32(&mut t.out, (i1 - i0 + 1) as u32);
+        for i in i0..i1 {
+            w64(&mut t.out, t.sh.itok[i]);
+        }
+        w64(&mut t.out, t.sh.htok[m]);
+    }
     if !same || !r.ok {
         return t;
     }
@@ -1129,14 +1476,33 @@ pub(package) fn tuc_setup(
         } else {
             r.r32() as usize
         };
-        if !r.ok || nd as u64 * 16 > (end - r.at) as u64 {
+        if !r.ok || nd as u64 * 24 > (end - r.at) as u64 {
             return t;
         }
         for _ in 0..nd {
             let dm = r.r32();
+            let dk = r.r64();
             let dn = r.r32();
             let dh = r.r64();
-            same = same && dep_hash(p, &t.sh, DefId { module: dm as ModuleId, node: dn }) == dh;
+            let node = if dk == 0 {
+                dn
+            } else {
+                t.node_of(p, dm, dk, dn)
+            };
+            same = same && node != NODE_NONE && dep_hash(p, &t.sh, DefId { module: dm as ModuleId, node: node }) == dh;
+        }
+        let nn = if ln == 0 {
+            0usize
+        } else {
+            r.r32() as usize
+        };
+        if !r.ok || nn as u64 * 16 > (end - r.at) as u64 {
+            return t;
+        }
+        for _ in 0..nn {
+            let nh = r.r64();
+            let sh = r.r64();
+            same = same && t.msurf.get(&nh).map(|x: &u64| *x).unwrap_or(0) == sh;
         }
         t.soff.set(m, r.at as u64);
         t.slen.set(m, (end - r.at) as u64);
@@ -1200,11 +1566,92 @@ pub(package) struct TtRec {
     pub(package) memo: Map<u64, u64>, // (am << 32 | at) -> table index
     pub(package) tab: String,
     pub(package) count: u32,
+    // The section's declaration table (`dref`): another module's nodes by their owner item's name key and
+    // offset (`gitems::stable_ref`) with that item's hash (`lite`), so an item added or removed elsewhere in
+    // that module moves none; `m` the section's module, whose own nodes stay ids (its key holds its text).
+    pub(package) m: u32,
+    pub(package) dmemo: Map<u64, u32>,
+    pub(package) dt: String,
+    pub(package) dcount: u32,
+    pub(package) lite: Vector<u64>,
+    pub(package) kh: Vector<u64>,
+}
+
+/// The tag of a node field that names an entry of its section's declaration table (`dref`).
+const DREF: u32 = 0x80000000;
+
+// Node `node` of module `dm` as section `r.m`'s record holds it: an id of its own module, else the index of
+// its declaration table entry (DREF), added on first sight: the module, the owner's name key and offset
+// and the owner's hash (`lite`), or for a node no item owns name key 0, the id and the module's node
+// kinds (`Shapes.kh`).
+fn dref(p: &loader::Package, r: &mut TtRec, dm: u32, node: u32) u32 {
+    if dm == r.m || node == NODE_NONE || dm as usize >= p.modules.len() {
+        return node;
+    }
+    let key = dm as u64 << 32 | node as u64;
+    if let Some(k) = r.dmemo.get(&key) {
+        return DREF | *k;
+    }
+    let (it, off) = gitems::stable_ref(p, dm as ModuleId, node);
+    w32(&mut r.dt, dm);
+    if it == loader::ITEM_NONE {
+        w64(&mut r.dt, 0);
+        w32(&mut r.dt, node);
+        w64(&mut r.dt, r.kh[dm as usize]);
+    } else {
+        w64(&mut r.dt, p.sched.skey[it as usize]);
+        w32(&mut r.dt, off);
+        w64(&mut r.dt, r.lite[it as usize]);
+    }
+    // The node's kind, which the node it resolves to must have (`Rd::read_table`).
+    w32(&mut r.dt, node_kind(p, dm, node));
+    let k = r.dcount;
+    r.dcount += 1;
+    r.dmemo.insert(key, k);
+    return DREF | k;
+}
+
+// The kind of node `node` of module `m`, a body-arena node's too.
+fn node_kind(p: &loader::Package, m: u32, node: NodeId) u32 {
+    if !p.modules[m as usize].has_ast {
+        return 0xFFFF;
+    }
+    let a = unsafe &*p.module_ast_const(m as ModuleId);
+    return pick(a.valid(node), a.at_const(node).kind as u32, 0xFFFF);
+}
+
+// Node field `v` of a record back as a node of this build (`dn`, the resolved table): an id as it is,
+// NODE_NONE for an index outside the table.
+const fn dnode(dn: &Vector<NodeId>, v: u32) NodeId {
+    if (v & DREF) == 0 {
+        return v;
+    }
+    let k = (v & ~DREF) as usize;
+    return if k < dn.len() {
+        dn[k]
+    } else {
+        NODE_NONE
+    };
+}
+
+// Whether type kind `k` holds a declaration node in `as_data.decl` (a raw table entry, `tt_ref`).
+const fn decl_kind(k: TypeKind) bool {
+    return k == TypeKind::TYPE_STRUCT || k == TypeKind::TYPE_ENUM || k == TypeKind::TYPE_GENERIC || k == TypeKind::TYPE_OPAQUE || k == TypeKind::TYPE_FUNCTION;
 }
 
 /// An empty type table.
 pub(package) fn tt_new() TtRec {
-    return TtRec { memo: Map::<u64, u64>::new(), tab: String::new(), count: 0 };
+    return TtRec {
+        memo: Map::<u64, u64>::new(),
+        tab: String::new(),
+        count: 0,
+        m: 0,
+        dmemo: Map::<u64, u32>::new(),
+        dt: String::new(),
+        dcount: 0,
+        lite: Vector::<u64>::new(),
+        kh: Vector::<u64>::new(),
+    };
 }
 
 /// Table index for `(am, at)`, appending the entry (children first) on first sight.
@@ -1276,7 +1723,8 @@ pub(package) fn tt_ref(p: &loader::Package, r: &mut TtRec, am: ModuleId, at: Typ
         r.tab.push_byte(ty.concrete as u8);
         w32(&mut r.tab, ty.module);
         w32(&mut r.tab, it.module);
-        w32(&mut r.tab, it.decl);
+        let dcl = dref(p, r, it.module, it.decl);
+        w32(&mut r.tab, dcl);
         r.tab.push_byte(it.n);
         for i in 0..it.n {
             w32(&mut r.tab, ar[i as usize]);
@@ -1289,7 +1737,8 @@ pub(package) fn tt_ref(p: &loader::Package, r: &mut TtRec, am: ModuleId, at: Typ
         r.tab.push_byte(ty.concrete as u8);
         w32(&mut r.tab, ty.module);
         w32(&mut r.tab, orf);
-        w32(&mut r.tab, ty.as_data.proj.binder);
+        let bd = dref(p, r, ty.module, ty.as_data.proj.binder);
+        w32(&mut r.tab, bd);
     } else if k == TypeKind::TYPE_CONST_EXPR {
         let l = *a.const_lin_at(ty.as_data.inst);
         r.tab.push_byte(TT_LIN);
@@ -1302,14 +1751,20 @@ pub(package) fn tt_ref(p: &loader::Package, r: &mut TtRec, am: ModuleId, at: Typ
         w128(&mut r.tab, l.div_of());
         w32(&mut r.tab, l.n as u32);
         for i in 0..l.n {
-            w32(&mut r.tab, (unsafe l.p[i as usize]).module);
-            w32(&mut r.tab, (unsafe l.p[i as usize]).node);
+            let d = unsafe l.p[i as usize];
+            w32(&mut r.tab, d.module);
+            let dn = dref(p, r, d.module, d.node);
+            w32(&mut r.tab, dn);
             w128(&mut r.tab, unsafe l.c[i as usize]);
         }
     } else {
         // Nominal / leaf payloads carry no pool-relative data: raw bytes round-trip.
         r.tab.push_byte(TT_RAW);
-        let tp = ((&ty) as *const Ty) as *const u8;
+        let mut t2 = ty;
+        if decl_kind(t2.kind) {
+            t2.as_data.decl = dref(p, r, t2.module, t2.as_data.decl);
+        }
+        let tp = ((&t2) as *const Ty) as *const u8;
         for b in 0..sizeof(Ty) {
             r.tab.push_byte(unsafe tp[b]);
         }
@@ -1520,9 +1975,25 @@ const fn ev_refs_ok(tab: &Vector<TtEnt>, ev: &mbe::RecEv) bool {
 
 /// Rewrite a decoded event's table refs back to live TypeIds interned into the consuming pools. False,
 /// with nothing rewritten, when a ref is outside the section's table: the section does not match.
-pub(package) fn ev_patch(p: &loader::Package, tab: &Vector<TtEnt>, cache: &mut Map<u64, u64>, ev: &mut mbe::RecEv) bool {
+pub(package) fn ev_patch(
+    p: &loader::Package,
+    tab: &Vector<TtEnt>,
+    dn: &Vector<NodeId>,
+    cache: &mut Map<u64, u64>,
+    ev: &mut mbe::RecEv,
+) bool {
     if !ev_refs_ok(tab, ev) {
         return false;
+    }
+    // The nodes the declaration table names (`dref`).
+    if ev.kind == mbe::RK_DEMAND || ev.kind == mbe::RK_STAT || ev.kind == mbe::RK_AGG {
+        ev.c = dnode(dn, ev.c);
+    } else if ev.kind == mbe::RK_BLK || ev.kind == mbe::RK_FNREF {
+        ev.b = dnode(dn, ev.b);
+    }
+    for i in 0..ev.subs.len() {
+        let pn = dnode(dn, ev.subs.at(i).pnode);
+        ev.subs.index_mut(i).pnode = pn;
     }
     if ev.kind == mbe::RK_GLUE || ev.kind == mbe::RK_STAT {
         ev.d = tt_id(p, tab, cache, ev.d, ev.a as ModuleId);
@@ -1558,13 +2029,19 @@ fn ser_ev_tr(
 ) {
     let mut b = ev.b;
     let mut d = ev.d;
+    let mut c = ev.c;
     xs.truncate(0);
     sat.truncate(0);
     ev_tr(p, r, ev, &mut b, &mut d, xs, sat);
+    if ev.kind == mbe::RK_DEMAND || ev.kind == mbe::RK_STAT || ev.kind == mbe::RK_AGG {
+        c = dref(p, r, ev.b, ev.c);
+    } else if ev.kind == mbe::RK_BLK || ev.kind == mbe::RK_FNREF {
+        b = dref(p, r, ev.a, ev.b);
+    }
     o.push_byte(ev.kind);
     w32(o, ev.a);
     w32(o, b);
-    w32(o, ev.c);
+    w32(o, c);
     w32(o, d);
     w64(o, ev.h);
     wstr(o, &ev.s1);
@@ -1573,7 +2050,8 @@ fn ser_ev_tr(
     for i in 0..ev.subs.len() {
         let sb = *ev.subs.at(i);
         w32(o, sb.pm);
-        w32(o, sb.pnode);
+        let pn = dref(p, r, sb.pm, sb.pnode);
+        w32(o, pn);
         w32(o, sb.am);
         w32(o, sat[i]);
         w32(o, sb.lim);
@@ -1632,7 +2110,13 @@ extend Rd {
     /// the last event; false when the image is truncated or malformed. The writer puts children first,
     /// so every child ref names an earlier entry: a self or forward ref (a cycle for `tt_id`) is
     /// malformed.
-    pub(package) fn read_table(self: &mut Self, out: &mut Vector<TtEnt>) bool {
+    pub(package) fn read_table(
+        self: &mut Self,
+        p: &loader::Package,
+        t: &Tuc,
+        out: &mut Vector<TtEnt>,
+        dn: &mut Vector<NodeId>,
+    ) bool {
         let evb = self.r32() as usize;
         let ev = self.at;
         if !self.ok || evb as u64 + 4 > (self.end - ev) as u64 {
@@ -1742,8 +2226,59 @@ extend Rd {
             }
             out.push(e);
         }
+        // The declaration table (`dref`): each entry as a node of this build, or the section does not hold.
+        let ndt = self.r32() as usize;
+        if !self.ok || ndt as u64 * 28 > (self.end - self.at) as u64 {
+            return false;
+        }
+        for _ in 0..ndt {
+            let dm = self.r32();
+            let key = self.r64();
+            let off = self.r32();
+            let lite = self.r64();
+            let kind = self.r32();
+            if dm as usize >= p.modules.len() {
+                return false;
+            }
+            let node = if key == 0 {
+                pick(t.tt.kh[dm as usize] == lite, off, NODE_NONE)
+            } else {
+                switch t.items.get(&fnv_mix(key, dm)) {
+                    Some(it) => pick(t.tt.lite[(*it) as usize] == lite, gitems::stable_node(p, *it, off), NODE_NONE),
+                    None => NODE_NONE,
+                }
+            };
+            if node == NODE_NONE || node_kind(p, dm, node) != kind {
+                return false;
+            }
+            dn.push(node);
+        }
         if !self.ok || self.at != self.end {
             return false;
+        }
+        for i in 0..out.len() {
+            let e = out.index_mut(i);
+            if e.tag == TT_RAW {
+                let mut ty = Ty { kind: TypeKind::TYPE_ERROR, concrete: false };
+                let tp = ((&mut ty) as *mut Ty) as *mut u8;
+                for b in 0..sizeof(Ty) {
+                    unsafe tp[b] = unsafe e.raw[b];
+                }
+                if decl_kind(ty.kind) {
+                    ty.as_data.decl = dnode(dn, ty.as_data.decl);
+                    for b in 0..sizeof(Ty) {
+                        unsafe e.raw[b] = unsafe tp[b];
+                    }
+                }
+            } else if e.tag == TT_INST {
+                e.idecl = dnode(dn, e.idecl);
+            } else if e.tag == TT_PROJ {
+                e.aux = dnode(dn, e.aux);
+            } else if e.tag == TT_LIN {
+                for k in 0..e.lin.n {
+                    unsafe e.lin.p[k as usize].node = dnode(dn, unsafe e.lin.p[k as usize].node);
+                }
+            }
         }
         self.at = ev;
         self.end = ev + 4 + evb;
@@ -1782,6 +2317,15 @@ extend Rd {
 }
 
 extend Tuc {
+    /// The node of module `dm` an earlier build named by its owner's name key `key` and offset `off`
+    /// (`gitems::stable_ref`) in this build, NODE_NONE when no item has that key.
+    pub(package) fn node_of(self: &Self, p: &loader::Package, dm: u32, key: u64, off: u32) NodeId {
+        return switch self.items.get(&fnv_mix(key, dm)) {
+            Some(it) => gitems::stable_node(p, *it, off),
+            None => NODE_NONE,
+        };
+    }
+
     /// A reader over module `m`'s section of the previous image; the caller checked `hit[m]`.
     pub(package) const fn open(self: &Self, m: usize) Rd {
         return Rd {
@@ -1803,6 +2347,8 @@ extend Tuc {
         from: usize,
         bodies: str,
         deps: &Vector<u64>,
+        mlog: &Vector<u64>,
+        mfrom: usize,
     ) {
         w64(&mut self.out, self.keys[m]);
         let at0 = self.out.len();
@@ -1810,9 +2356,30 @@ extend Tuc {
         w32(&mut self.out, deps.len() as u32);
         for i in 0..deps.len() {
             let d = DefId { module: (deps[i] >> 32) as ModuleId, node: (deps[i] & 0xFFFFFFFF) as NodeId };
+            // By the callee's name key and offset (`gitems::stable_ref`), its id when no item owns it.
+            let (it, off) = gitems::stable_ref(p, d.module, d.node);
             w32(&mut self.out, d.module);
-            w32(&mut self.out, d.node);
+            if it == loader::ITEM_NONE {
+                w64(&mut self.out, 0);
+                w32(&mut self.out, d.node);
+            } else {
+                w64(&mut self.out, p.sched.skey[it as usize]);
+                w32(&mut self.out, off);
+            }
             w64(&mut self.out, dep_hash(p, &self.sh, d));
+        }
+        // The method names the emission looked up over every module's extends, each once, with what
+        // defines each (`msurf`).
+        let mut names = Vector::<u64>::with_capacity(mlog.len() - mfrom);
+        for i in mfrom..mlog.len() {
+            names.push(mlog[i]);
+        }
+        names.sort();
+        names.dedup();
+        w32(&mut self.out, names.len() as u32);
+        for i in 0..names.len() {
+            w64(&mut self.out, names[i]);
+            w64(&mut self.out, self.msurf.get(&names[i]).map(|x: &u64| *x).unwrap_or(0));
         }
         let at = self.out.len() - 4;
         w32(&mut self.out, 0); // evb
@@ -1820,6 +2387,10 @@ extend Tuc {
         self.tt.memo.clear();
         self.tt.tab.truncate(0);
         self.tt.count = 0;
+        self.tt.m = m as u32;
+        self.tt.dmemo.clear();
+        self.tt.dt.truncate(0);
+        self.tt.dcount = 0;
         for i in from..evs.len() {
             let ev = evs.at(i);
             if ev.kind == mbe::RK_CHUNK && ev.s1.len() == 0 {
@@ -1842,6 +2413,8 @@ extend Tuc {
         let evb = self.out.len() - at - 12;
         w32(&mut self.out, self.tt.count);
         self.out.push_string(&self.tt.tab);
+        w32(&mut self.out, self.tt.dcount);
+        self.out.push_string(&self.tt.dt);
         p32(&mut self.out, at0, (self.out.len() - at0 - 4) as u32);
         p32(&mut self.out, at + 4, evb as u32);
     }

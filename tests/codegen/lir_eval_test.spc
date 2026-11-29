@@ -344,7 +344,7 @@ fn the_lowered_lir_names_its_facts() {
     let r = p.compile_flags_env("", "main.spc", &env);
     assert(r.ok(), "the program builds");
     let text = cli::read_text(format("{}/pkg.lir", p.dir()).as_str());
-    assert(!text.contains("callind") && text.contains("closure_b"), text.as_str());
+    assert(!text.contains("callind") && text.contains("closure_s"), text.as_str());
     assert(head_of(&text, "main__pair_sum").contains("ref p0 24 readonly"), text.as_str());
     assert(head_of(&text, "main__text_len").contains("ref p0 1 inner readonly"), text.as_str());
     assert(!head_of(&text, "main__counted").contains("readonly"), text.as_str());

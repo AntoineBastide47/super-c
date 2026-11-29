@@ -352,7 +352,7 @@ fn lsp_typecheck_module(p: &mut loader::Package, i: usize, lint: bool, diags: &m
 // keyed by declaration nodes.
 fn record_item_edges(p: &mut loader::Package, i: usize, sps: &Vector<gitems::Spans>) {
     let mut ev = Vector::<u64>::new();
-    gitems::module_edges(p, i, sps, &mut ev);
+    gitems::module_edges(p, i, sps, &mut ev, 0);
     let mut v = Vector::<loader::RefEdge>::with_capacity(ev.len());
     for k in 0..ev.len() {
         let o = p.idx().items.at((ev[k] >> 32) as usize);

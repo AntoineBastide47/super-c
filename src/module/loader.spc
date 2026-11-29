@@ -106,6 +106,18 @@ pub(package) const IS_IR_READY: u8 = 6;
 /// The diagnostic owner of an item is its module (`ItemMeta.module`).
 pub(package) struct ItemSched {
     pub(package) key: Vector<u64>,
+    /// Per item, a key that names it by its module's path, its kind, its name and its owner's key (an
+    /// extend by its target's and interface's text), with its occurrence among the module's items of
+    /// the same: an item added or removed elsewhere renumbers none (`graph::items::open`).
+    pub(package) skey: Vector<u64>,
+    /// Per item, what another module's code may read of it: the targets of its declaration's references
+    /// (its module-arena resolutions, the type check's included: no body in the body arena), the extends
+    /// of each type among them, its extend and its members (`build_final`). CSR.
+    pub(package) shp_off: Vector<u32>,
+    pub(package) shp_edges: Vector<u32>,
+    /// The extends of each type item (`build`): CSR by the target's item.
+    pub(package) xoff: Vector<u32>,
+    pub(package) xtgt: Vector<u32>,
     pub(package) sig_hash: Vector<u64>,
     pub(package) pre_off: Vector<u32>,
     pub(package) pre_edges: Vector<u32>,

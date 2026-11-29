@@ -80,6 +80,9 @@ pub(package) struct Run {
     reused: UnsafeCell<u32>,
     // `SC_OPT_CACHE_VERIFY=1`: a job whose entry serves runs the passes too and checks it (`check`).
     verify: bool,
+    // The keys hash the line rows' values (`ch::body_hash`): with debug information, which reads them, or
+    // with a constant-time body, whose check reports them (`lir::ct`).
+    lines: bool,
 }
 
 // `Run::use_cache` hashes every setting of a package: a field added to it is added there.
@@ -299,6 +302,7 @@ extend Run {
             oc: oc::Cache::off(),
             reused: UnsafeCell::<u32>::new(0),
             verify: stdlib::env_is("SC_OPT_CACHE_VERIFY", "1"),
+            lines: true,
         };
     }
 
@@ -311,6 +315,11 @@ extend Run {
             return;
         }
         let p = unsafe &*self.pk;
+        self.lines = p.debug;
+        let bodies = unsafe &*self.bodies.get();
+        for k in 0..bodies.len() {
+            self.lines = self.lines || bodies[k].ct;
+        }
         let mut h = ch::Hash128 { a: salt, b: 0x2127599BF4325C37u64 };
         h.w(p.ptr_bytes as u64 | p.vec_regs as u64 << 32);
         h.w(
@@ -321,7 +330,7 @@ extend Run {
         );
         h.w(p.vec_accs as u64 | p.vec_sumw as u64 << 32 | p.split as u64 << 48);
         h.w(p.arg_copy as u64 | p.ret_regs as u64 << 32);
-        h.w(p.vec_max);
+        h.w(p.vec_max | self.lines as u64 << 63);
         h.w(
             p.dit as u64 | p.sve_byte as u64 << 8 | p.vec_ld3 as u64 << 16 | p.lane_mem as u64 << 24 | p.gather_bytes as u64 << 32,
         );
@@ -344,7 +353,7 @@ extend Run {
         // A held body's result is the one its unit's build made.
         let ok = self.ok.get_ref();
         for k in self.held as usize..n {
-            self.oc.set_out(k as u32, out_hash(p, unsafe &(*self.bodies.get())[k], ok[k]));
+            self.oc.set_out(k as u32, out_hash(p, unsafe &(*self.bodies.get())[k], ok[k], self.lines));
         }
     }
 
@@ -717,7 +726,7 @@ extend Run {
     fn key_of(self: &Self, p: &Package, j: u32, b: &Body, ins: &mut Vector<u32>) u128 {
         let mut h = ch::Hash128 { a: (self.oc.cfg >> 64) as u64, b: self.oc.cfg as u64 };
         h.w(self.shape[j as usize] as u64 | self.always[j as usize] as u64 << 1 | self.sole[j as usize] as u64 << 2);
-        ch::body_hash(&mut h, p, b, false, ins);
+        ch::body_hash(&mut h, p, b, false, self.lines, ins);
         return h.key();
     }
 
@@ -859,16 +868,16 @@ extend Run {
         let mut refs = Vector::<u32>::new();
         let mut a = ch::Hash128 { a: 1, b: 2 };
         let mut b = ch::Hash128 { a: 1, b: 2 };
-        ch::body_hash(&mut a, p, unsafe &*((*self.bodies.get()).as_ptr() + j as usize), false, &mut refs);
-        ch::body_hash(&mut b, p, &c.main, false, &mut refs);
+        ch::body_hash(&mut a, p, unsafe &*((*self.bodies.get()).as_ptr() + j as usize), false, self.lines, &mut refs);
+        ch::body_hash(&mut b, p, &c.main, false, self.lines, &mut refs);
         let fa = unsafe &*((*self.finals.get()).as_ptr() + j as usize);
         a.w(fa.is_some() as u64);
         b.w(c.fin.is_some() as u64);
         if let Some(f) = fa {
-            ch::body_hash(&mut a, p, f.deref(), false, &mut refs);
+            ch::body_hash(&mut a, p, f.deref(), false, self.lines, &mut refs);
         }
         if let Some(f) = &c.fin {
-            ch::body_hash(&mut b, p, f.deref(), false, &mut refs);
+            ch::body_hash(&mut b, p, f.deref(), false, self.lines, &mut refs);
         }
         if a.key() != b.key() || ok != c.ok {
             let s = self.bsym[j as usize];
@@ -959,7 +968,7 @@ extend Run {
         let mut h = ch::Hash128 { a: (key >> 64) as u64, b: key as u64 };
         self.read_hash(&mut h, p, j, &syms, &calls, &reads, false);
         let main = unsafe &mut *(base + j as usize);
-        let out = out_hash(p, main, ok);
+        let out = out_hash(p, main, ok, self.lines);
         self.oc.set_out(j, out);
         let fin = switch unsafe &mut *((*self.finals.get()).as_mut_ptr() + j as usize) {
             Some(f) => Option::<&mut Body>::Some(f.deref_mut()),
@@ -1193,14 +1202,14 @@ extend Run {
 // The hash of a job's result as its callers read it (`lir::ocache`): its inliner facts `ok` and the form
 // they inline, `b`; of a body they may not inline, its signature alone (`lv::call_fits`), which is all a
 // replayed unit's record holds of it (`lir::hold`).
-fn out_hash(p: &Package, b: &Body, ok: u8) u128 {
+fn out_hash(p: &Package, b: &Body, ok: u8, lines: bool) u128 {
     let mut h = ch::Hash128 { a: 0x9FB21C651E98DF25u64, b: ok };
     let mut refs = Vector::<u32>::new();
     if (ok & il::IL_OK) == 0 {
         let sig = b.signature_only();
-        ch::body_hash(&mut h, p, &sig, false, &mut refs);
+        ch::body_hash(&mut h, p, &sig, false, lines, &mut refs);
     } else {
-        ch::body_hash(&mut h, p, b, false, &mut refs);
+        ch::body_hash(&mut h, p, b, false, lines, &mut refs);
     }
     return h.key();
 }

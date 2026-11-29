@@ -63,7 +63,9 @@ before the body. Every spelling of the signature uses `param_ctype` (definition,
 value, vtable slot, thunk, `split_entry`). A function with such a parameter declares no `restrict`
 on its `&mut` parameters or its split views (`has_arr` in `emit_fn_inner`): the copy reads bytes a
 `restrict` pointer of the call may write (C11 6.7.3.1). A call casts a nested array argument to
-`T const (*)[M]`. In a backtrace the parameter shows as `__sc_ap<l>`.
+`T const (*)[M]`. In a backtrace the parameter shows as `__sc_ap<l>`. A closure that captures a `restrict` parameter
+by reference (`restrict_param`) stores `(void *)&p` in its environment: the member's type has no
+`restrict`, and C converts the address through `void *` without a qualifier warning.
 
 A body renders straight into the TU buffer: `emit_body_core_cf` takes `self.out` out of
 the emitter and threads it as `o: &mut String` through every statement, control-flow
