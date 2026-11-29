@@ -2823,7 +2823,10 @@ extend Gen {
 
     const fn clobbers(b: &Body, t: Inst) bool {
         let op = t.op;
-        if op == O_CALL || op == O_CALLIND || op == O_ASM || op == O_VOP && !lv::reduces(t) || op == O_MEMCPY || op == O_MEMSET {
+        if op == O_CALL || op == O_CALLIND || op == O_ASM || op == O_VOP && !lv::reduces(t) || (op == O_MEMCPY || op == O_MEMSET) && !inline_mem(
+            b,
+            t,
+        ) {
             return true;
         }
         if op >= O_SDIV && op <= O_UREM {
@@ -7952,9 +7955,13 @@ extend Gen {
             let (db, doff) = self.addr(t.a, 0);
             if t.op == O_MEMSET {
                 let mut k: u64 = 0;
-                if self.cr.const_of(t.b, &mut k) {
-                    self.c.mov_ri(S1, (k & 0xFF) * 0x0101010101010101);
-                } else {
+                let known = self.cr.const_of(t.b, &mut k);
+                let pat = (k & 0xFF) * 0x0101010101010101;
+                let vs = self.vs0 - V0;
+                // A zero fill of whole 16-byte chunks needs no general register.
+                if known && (pat != 0 || n % 16 != 0 || n < 16) {
+                    self.c.mov_ri(S1, pat);
+                } else if !known {
                     // Replicate the byte into every byte of r11.
                     let rb = self.reg(t.b);
                     self.c.ext(1, 4, false, S1, rb);
@@ -7962,7 +7969,21 @@ extend Gen {
                     self.c.imul_rr(8, S1, S0);
                 }
                 let mut at: u32 = 0;
-                // Chunks of 8, 4, 2, 1 bytes.
+                // 16-byte chunks by one store of the vector scratch register holding the byte in each lane
+                // (`pxor`, or r11 moved in and its low half doubled by `punpcklqdq`).
+                if n >= 16 {
+                    if known && pat == 0 {
+                        self.c.sse_rr(0x66, 0x0FEF, vs, vs);
+                    } else {
+                        self.c.movd_to_x(8, vs, S1);
+                        self.c.sse_rr(0x66, 0x0F6C, vs, vs);
+                    }
+                    while n as u32 - at >= 16 {
+                        self.c.vstore(16, vs, x::at(db, (doff + at as i64) as i32));
+                        at += 16;
+                    }
+                }
+                // Then chunks of 8, 4, 2, 1 bytes.
                 while at as u64 < n {
                     let left = n as u32 - at;
                     let step = chunk(left, 8);

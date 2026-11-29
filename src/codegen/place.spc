@@ -22,6 +22,18 @@ pub(package) const H_FIXED: u8 = 3; // `reg` for its whole range
 /// A copy or fill of a constant size up to this many bytes is inline (`mem_block` of each generator): 8
 /// vector registers hold an overlapping copy's bytes before its first store.
 pub(package) const MEM_INLINE: u64 = 128;
+
+/// Whether copy or fill `t` of `b` is inline through the generators' own scratch registers alone (x16,
+/// x17, q30 and q31 on arm64; r10, r11 and the vector scratch pair on x86-64), which no home takes: a
+/// constant size up to MEM_INLINE, but an overlapping copy past 16 bytes or of a size no power of two,
+/// which loads every chunk into temporaries before its first store. Such an instruction calls nothing.
+pub(package) const fn inline_mem(b: &Body, t: Inst) bool {
+    let mut n: u64 = 0;
+    if t.op != O_MEMCPY && t.op != O_MEMSET || !lv::const_of(b, t.c, &mut n) || n > MEM_INLINE {
+        return false;
+    }
+    return t.op == O_MEMSET || t.aux != MEM_OVERLAP || n <= 16 && (n & n - 1) == 0;
+}
 pub(package) const H_REMAT: u8 = 4; // a constant or an address, recomputed at each use
 pub(package) const H_SPADDR: u8 = 5; // the address stack pointer + off
 pub(package) const H_FPADDR: u8 = 6; // the address frame pointer + off

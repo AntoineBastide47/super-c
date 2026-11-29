@@ -5180,17 +5180,6 @@ extend Lower {
         if !self.ty(c, am, at, &mut ai) {
             return VNONE;
         }
-        if (t == tt::TokenType::EqualEqual || t == tt::TokenType::BangEqual) && Lower::agg_name(c, am, at) == "str" && Lower::ast(
-            c,
-            am,
-        ).type_at(at).kind == TypeKind::TYPE_STRUCT {
-            let r = self.str_eq(c, b, rv);
-            if r == VNONE || t == tt::TokenType::EqualEqual {
-                return r;
-            }
-            let one = self.iconst(T_I8, 1);
-            return self.arith(O_XOR, r, one);
-        }
         // A zero-sized struct's operator is its method too: `Z {} == Z {}` calls `Z::eq`.
         if (ai.cls == VC_MEM || ai.cls == VC_ZST) && c.op_dispatch_agg(am, at) && (cmp || t.op_method().len() != 0) {
             return self.agg_op(c, b, rv, am, at, aref, ti, VNONE);
@@ -5440,41 +5429,6 @@ extend Lower {
             ix = self.arith(O_SUB, z, ix);
         }
         return self.ptradd(x, ix, ei.size, 0);
-    }
-
-    // `a == b` on two `str` values: equal lengths and equal bytes.
-    fn str_eq(self: &mut Self, c: &mut cbe::CEmit, b: &irc::CoreBody, rv: irc::Rvalue) Value {
-        let mut pa = [VNONE, VNONE];
-        for k in 0..2 {
-            let opid = ast::pick(k == 0, rv.a, rv.b);
-            let mut rm = b.module;
-            let mut rt = TYPE_NONE;
-            let y = Lower::resolved(c, b.module, Lower::op_ty(b, opid), &mut rm, &mut rt);
-            let ti = TyI { cls: VC_MEM, mty: T_NONE, size: 2 * self.pkg.ptr_bytes, align: self.pkg.ptr_bytes };
-            let v = if y.kind == TypeKind::TYPE_REFERENCE {
-                self.operand(c, b, opid)
-            } else {
-                self.operand_addr(c, b, opid, ti)
-            };
-            if v == VNONE {
-                return VNONE;
-            }
-            unsafe pa[k] = v;
-        }
-        let pi = self.ptr_int();
-        let la = self.load(pi, pa[0], self.pkg.ptr_bytes, false);
-        let lb = self.load(pi, pa[1], self.pkg.ptr_bytes, false);
-        let same = self.icmp(C_EQ, la, lb);
-        let z = self.zero(pi);
-        let n = self.inst(O_SELECT, pi, 0, same, la, z);
-        let p0 = self.load(T_PTR, pa[0], 0, false);
-        let p1 = self.load(T_PTR, pa[1], 0, false);
-        let args: []Value = [p0, p1, n];
-        let tys: []u32 = [T_PTR as u32, T_PTR as u32, pi as u32];
-        let r = self.call_sym("memcmp", args, tys, T_I32);
-        let z32 = self.zero(T_I32);
-        let e = self.icmp(C_EQ, r, z32);
-        return self.arith(O_AND, same, e);
     }
 
     // An operator on aggregates through the type's method: `eq` for `==` and `!=`, `cmp` for an

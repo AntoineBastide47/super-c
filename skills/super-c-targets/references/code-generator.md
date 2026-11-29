@@ -312,7 +312,15 @@ section symbol (`ob::ORel.part`: no global symbol a shared object could interpos
   them free, `vneed`), so it is right for any overlap. arm64 takes two chunks by one LDP or STP only
   where that pair's own offsets are in reach (`qpair_fits`). Do not copy such regions chunk by chunk:
   two fields of an enum's variants overlap in part. A self-compile ran 14 M `memmove` calls of 65 to
-  128 bytes before these copies were inline.
+  128 bytes before these copies were inline. A fill stores 32 bytes per instruction on arm64 (`stp`
+  of q31 from `movi` of 0 or `dup` of the byte x16 holds) where the pair form reaches every chunk,
+  then 16 by one `stp` of the general register, and 16 per `movdqu` on x86-64 (`pxor`, or r11 moved
+  in and doubled by `punpcklqdq`). A fill and a copy that only those scratch registers serve
+  (`place::inline_mem`: not an overlapping copy past 16 bytes or of a size no power of two, whose
+  chunks take temporaries) call nothing: `clobbers` leaves the values across them in caller-saved
+  registers.
+- An indirect sibling call branches through x16: the callee's load right before it in its block
+  loads into x16 itself, with no move.
 - Flags kept in a block (`btest_x`, `flags_kept`): a select or branch whose condition is the one the
   block tested last (a folded comparison, `folded_cmp`; a byte condition's test) reads those flags
   when every instruction emitted since writes none: on arm64 immediate moves, sums and logic without

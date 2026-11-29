@@ -20198,3 +20198,111 @@ b2:
         }
     }
 }
+
+// A `switch` on a `str`: each arm tests the length before the bytes, so a word of another length calls
+// nothing and a word of the arm's length compares inline (`memcmp_eq`, a constant count).
+const STR_SWITCH: str = M"(@noinline
+fn kw(s: str) u32 {
+    let r: u32 = switch s {
+        "fn" => 1,
+        "let" => 2,
+        "mut" => 3,
+        "match" => 4,
+        "while" => 5,
+        "struct" => 6,
+        "interface" => 7,
+        _ => 0,
+    };
+    return r;
+}
+fn main() i32 {
+    let words: [str; 11] = ["fn", "let", "mut", "match", "while", "struct", "interface", "fm", "lex", "interfacf", ""];
+    let mut s: u64 = 0;
+    for i in 0..11usize {
+        s = s * 8 + kw(words[i]) as u64;
+    }
+    println("{}", s);
+    return 0;
+}
+)";
+
+@test
+fn a_string_switch_compares_lengths_before_bytes() {
+    let out = same_and_printed("string switch", STR_SWITCH, "kw");
+    let t = printed(&out, "kw");
+    assert(t.len() != 0, out.as_str());
+    assert(!t.contains("@memcmp"), t);
+}
+
+// An inlined copy takes a small by-value aggregate parameter as its entry's block parameter: its loads
+// still move to the entry's start, after the walk forwards the parameter, so the code generator takes the
+// parts' registers (`place::parts_taken`) and the aggregate needs no frame memory.
+@test
+fn a_copy_reading_an_aggregate_parameter_loads_it_at_the_entry() {
+    let src = M"(lir ptr 8
+sym @get fn global
+fn @get
+  layout l0 size 16 align 3 [0 ptr, 8 i64]
+  sig (l0, i64) -> i64
+b0(v0: ptr, v1: i64):
+  jmp b1(v0, v1)
+b1(v2: ptr, v3: i64):
+  v4 = load.i64 v2+8 align 3
+  v5 = icmp.uge v3, v4
+  br v5, b3, b2
+b2:
+  v6 = load.ptr v2 align 3
+  v7 = ptradd v6, v3 * 8
+  v8 = load.i64 v7 align 3
+  ret v8
+b3: unlikely
+  unreachable
+)";
+    let (_, a) = optimized(src);
+    let tt = text_of(&a, "get");
+    let t = tt.as_str();
+    let first = t.find("\nb1");
+    assert(first > 0, tt.as_str());
+    assert(t.find("load.ptr v0 ") >= 0 && t.find("load.ptr v0 ") < first, tt.as_str());
+}
+
+// The join of an `||` chain returns its parameter: each side of the chain's last branch returns as a
+// return diamond takes it, though the join has other predecessors, and the second range test becomes one
+// comparison (`range_placed`): `c - '0' <=u 9 || c - 'a' <=u 5` with no branch.
+@test
+fn a_range_test_of_an_or_chain_join_is_one_comparison() {
+    let src = M"(lir ptr 8
+sym @hex fn global
+fn @hex
+  sig (i8) -> i8
+b0(v0: i8):
+  v1 = iconst.i8 48
+  v2 = sub.i8 v0, v1
+  v3 = iconst.i8 9
+  v4 = icmp.ule v2, v3
+  v5 = iconst.i8 1
+  br v4, b3(v5), b1
+b1:
+  v6 = iconst.i8 97
+  v7 = icmp.uge v0, v6
+  v8 = iconst.i8 0
+  br v7, b2, b3(v8)
+b2:
+  v9 = iconst.i8 102
+  v10 = icmp.ule v0, v9
+  jmp b3(v10)
+b3(v11: i8):
+  ret v11
+)";
+    let (b, a) = optimized(src);
+    let tt = text_of(&a, "hex");
+    let t = tt.as_str();
+    assert(t.find(" br ") < 0, tt.as_str());
+    assert(t.find("icmp.uge") < 0, tt.as_str());
+    let cs: [u64; 10] = [48, 57, 97, 102, 103, 47, 58, 96, 0, 255];
+    let want: [u64; 10] = [1, 1, 1, 1, 0, 0, 0, 0, 0, 0];
+    for k in 0..10usize {
+        let x: [u64; 1] = [cs[k]];
+        same_result(&b, &a, "hex", x[0..1], want[k]);
+    }
+}

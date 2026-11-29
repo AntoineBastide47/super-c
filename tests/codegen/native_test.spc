@@ -25743,3 +25743,77 @@ int main(void) {
 )";
     assert_eq(run_native_with(lir, drv, DIT), 0);
 }
+
+// Fills of constant sizes: zero, a constant byte and a run-time byte, at offsets the pair forms reach and
+// at offsets they do not, of sizes past and between the 32- and 16-byte chunks (`mem_block`).
+@test
+fn fills_of_constant_sizes_run() {
+    if !cli::has_cc() {
+        return; // a C driver links it
+    }
+    let lir = M"(lir ptr 8
+sym @fz128 fn global
+sym @fc44 fn global
+sym @fv100 fn global
+sym @fv56 fn global
+sym @fc24 fn global
+fn @fz128
+  sig (ptr) -> void
+b0(v0: ptr):
+  v1 = iconst.i8 0
+  v2 = iconst.i64 128
+  memset v0, v1, v2
+  ret
+fn @fc44
+  sig (ptr) -> void
+b0(v0: ptr):
+  v1 = ptradd v0+4
+  v2 = iconst.i8 -85
+  v3 = iconst.i64 44
+  memset v1, v2, v3
+  ret
+fn @fv100
+  sig (ptr, i8) -> void
+b0(v0: ptr, v1: i8):
+  v2 = iconst.i64 100
+  memset v0, v1, v2
+  ret
+fn @fv56
+  sig (ptr, i8) -> void
+b0(v0: ptr, v1: i8):
+  v2 = ptradd v0+8
+  v3 = iconst.i64 56
+  memset v2, v1, v3
+  ret
+fn @fc24
+  sig (ptr) -> void
+b0(v0: ptr):
+  v1 = iconst.i8 90
+  v2 = iconst.i64 24
+  memset v0, v1, v2
+  ret
+)";
+    let drv = M"(#include <stdint.h>
+void fz128(uint8_t *);
+void fc44(uint8_t *);
+void fv100(uint8_t *, int8_t);
+void fv56(uint8_t *, int8_t);
+void fc24(uint8_t *);
+static uint8_t m[160];
+static void init(void) { for (int i = 0; i < 160; i++) m[i] = 7; }
+static int check(int lo, int hi, uint8_t v) {
+  for (int i = 0; i < 160; i++) if (m[i] != (i >= lo && i < hi ? v : 7)) return 1;
+  return 0;
+}
+int main(void) {
+  init(); fz128(m + 16); if (check(16, 144, 0)) return 1;
+  init(); fc44(m + 16); if (check(20, 64, 0xAB)) return 2;
+  init(); fv100(m + 16, (int8_t)0xC3); if (check(16, 116, 0xC3)) return 3;
+  init(); fv56(m + 16, 0x11); if (check(24, 80, 0x11)) return 4;
+  init(); fc24(m + 16); if (check(16, 40, 0x5A)) return 5;
+  return 0;
+}
+)";
+    assert_eq(run_native(lir, drv), 0);
+    assert_eq(run_wasm(lir, drv), 0);
+}

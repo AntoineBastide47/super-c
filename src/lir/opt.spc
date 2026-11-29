@@ -49,6 +49,9 @@ const RUN_MAX: usize = 16;
 const SAME_MAX: u32 = 16;
 // `Opt::sb` for an instruction more than one other block reads.
 const MANY: u32 = 0xFFFFFFFE;
+
+// `agg_params` follows an entry parameter through at most this many edges (copies inside copies).
+const AGG_ROUNDS: u32 = 4;
 // `slice_of` looks through at most NONNULL_STEPS offsets, `nonnull` as many conversions.
 const NONNULL_STEPS: u32 = 4;
 // `zero_unless_zero` looks through at most ZERO_TEST_DEPTH extensions and negations.
@@ -276,6 +279,7 @@ pub(package) struct Opt {
     // `Package.arg_copy` (wasm32 none, Microsoft x64 8 bytes).
     aggregs: u32,
     aggload: [u32; 64], // per such chunk, its load this walk made at the entry's start (`agg_chunk`), NONE
+    aggal: Vector<u32>, // per block parameter, the entry parameter it stands for (`agg_params`): NONE, MANY
     rslot: Vector<u32>, // per slot, the one call whose aggregate result it holds, which only loads read, else NONE
     rcall: bool, // a call has an aggregate result of at most 16 bytes (`operands`; `result_slots`)
     rload: Vector<Value>, // per slot and 8-byte chunk (2 per slot), its load after that call (`res_chunk`), NONE
@@ -725,6 +729,7 @@ extend Opt {
             aggint: 0,
             aggregs: 0,
             aggload: [NONE; 64],
+            aggal: Vector::<u32>::new(),
             rslot: Vector::<u32>::new(),
             rcall: false,
             rload: Vector::<Value>::new(),
@@ -4848,8 +4853,9 @@ extend Opt {
     // The entry parameters (bits) that point at a by-value aggregate of at most 16 bytes, which the targets
     // pass in registers (but `aggregs`), that only loads outside cold blocks read: their loads may move to the entry's
     // start, where the code generator takes each part's register for its load and the aggregate needs no
-    // memory.
-    const fn agg_params(self: &mut Self, b: &Body) u64 {
+    // memory. A block parameter that every edge into its block passes one such parameter (an inlined copy's
+    // entry, which the walk forwards) reads as that parameter (`aggal`).
+    fn agg_params(self: &mut Self, b: &Body) u64 {
         if b.sig == NONE {
             return 0;
         }
@@ -4866,22 +4872,101 @@ extend Opt {
         if out == 0 {
             return 0;
         }
+        // The parameter each block parameter stands for: NONE for none, MANY where its edges disagree.
+        fill(&mut self.aggal, b.params.len(), NONE);
+        for k in 0..np.min(64) {
+            if (out >> k as u64 & 1) != 0 {
+                self.aggal[(ps + k) as usize] = k;
+            }
+        }
+        // Each round passes the parameters one edge further (copies inside copies).
+        for _ in 0..AGG_ROUNDS {
+            let mut grew = false;
+            for kb in 0..b.blocks.len() {
+                let bk = b.blocks[kb];
+                if bk.len == 0 {
+                    continue;
+                }
+                b.succ_edges(b.insts[(bk.start + bk.len - 1) as usize], &mut self.edges);
+                for x in 0..self.edges.len() {
+                    let e = self.edges[x];
+                    let tb = b.blocks[b.edge_target(e) as usize];
+                    for q in 0..b.edge_nargs(e) {
+                        let v = b.edge_arg(e, q);
+                        let from = if (v & VPARAM) != 0 && (v & VFLAG) == 0 && v != VNONE {
+                            self.aggal[(v & ~VPARAM) as usize]
+                        } else {
+                            NONE
+                        };
+                        let p = (tb.param_start + q) as usize;
+                        if p < (ps + np) as usize && p >= ps as usize {
+                            continue;
+                        }
+                        let now = self.aggal[p];
+                        let next = if now == NONE && from != NONE && from != MANY {
+                            from
+                        } else if now != NONE && now != MANY && from != now {
+                            MANY
+                        } else {
+                            now
+                        };
+                        if next != now {
+                            self.aggal[p] = next;
+                            grew = true;
+                        }
+                    }
+                }
+            }
+            if !grew {
+                break;
+            }
+        }
+        // A parameter one of whose edges passes it to a block parameter that stands for something else escapes
+        // the rule.
+        for kb in 0..b.blocks.len() {
+            let bk = b.blocks[kb];
+            if bk.len == 0 {
+                continue;
+            }
+            b.succ_edges(b.insts[(bk.start + bk.len - 1) as usize], &mut self.edges);
+            for x in 0..self.edges.len() {
+                let e = self.edges[x];
+                let tb = b.blocks[b.edge_target(e) as usize];
+                for q in 0..b.edge_nargs(e) {
+                    let v = b.edge_arg(e, q);
+                    if (v & VPARAM) == 0 || (v & VFLAG) != 0 || v == VNONE {
+                        continue;
+                    }
+                    let from = self.aggal[(v & ~VPARAM) as usize];
+                    if from != NONE && from != MANY && self.aggal[(tb.param_start + q) as usize] != from {
+                        out &= ~(1u64 << from as u64);
+                    }
+                }
+            }
+        }
         for k in 0..b.blocks.len() {
             let bk = b.blocks[k];
             for i in bk.start..bk.start + bk.len {
                 let t = b.insts[i as usize];
+                // An edge's arguments: checked above.
+                if t.op == O_JMP || t.op == O_BR || t.op == O_SWITCH {
+                    continue;
+                }
                 let u0 = self.ops_at[i as usize];
                 let nu = self.ops_at[i as usize + 1] - u0;
                 for q in 0..nu {
                     let v = self.ops[(u0 + q) as usize];
-                    if (v & VPARAM) == 0 || v == VNONE || (v & ~VPARAM) < ps || (v & ~VPARAM) - ps >= 64 {
+                    if (v & VPARAM) == 0 || (v & VFLAG) != 0 || v == VNONE {
+                        continue;
+                    }
+                    let kp = self.aggal[(v & ~VPARAM) as usize];
+                    if kp == NONE || kp == MANY {
                         continue;
                     }
                     let load = t.op == O_LOAD && t.a == v && (t.aux & MEM_VOLATILE) == 0 && nu == 1;
                     if !load || (bk.flags & BLOCK_COLD) != 0 {
-                        out &= ~(1u64 << ((v & ~VPARAM) - ps) as u64);
+                        out &= ~(1u64 << kp as u64);
                     }
-                    let kp = (v & ~VPARAM) - ps;
                     if load && kp < 32 && t.c < 16 && is_int(t.ty) && t.ty != T_PTR && t.ty != T_I128 {
                         self.aggint |= 1u64 << (2 * kp + t.c / 8) as u64;
                     }
@@ -5863,14 +5948,13 @@ extend Opt {
     // block `k` (`hoisted`): its operands are final, so it is simplified now, as no later walk may see it
     // (the rewalk's own). The value it is.
     fn side_select(self: &mut Self, pk: &Package, b: &mut Body, k: u32, i: u32, ty: u8, c: Value, x: Value, y: Value) Value {
-        let v = b.push_at(Inst { op: O_SELECT, ty: ty, aux: 0, a: c, b: x, c: y }, i);
-        self.repl.push(VNONE);
-        self.frepl.push(VNONE);
-        self.moved.push(true);
-        self.blk_of.push(k);
-        self.hoisted.push(k as u64 << 32 | v as u64);
+        let v = self.placed_at(b, k, i, Inst { op: O_SELECT, ty: ty, aux: 0, a: c, b: x, c: y });
         let r = simplify(pk, b, v);
-        return ast::pick(r != VNONE, r, v);
+        let s = ast::pick(r != VNONE, r, v);
+        // A choice of two comparisons of one value that is a range test (`x >= 'a' && x <= 'f'` as one side
+        // of a `||` chain's return) is its one comparison: no later walk visits the `and`.
+        let q = self.range_placed(pk, b, k, i, s);
+        return ast::pick(q != VNONE, q, s);
     }
 
     // Branch `t`, instruction `i` ending block `k`, whose sides each enter a block of no parameters that `k`
@@ -5969,12 +6053,15 @@ extend Opt {
 
     // The value the block edge `e` enters returns as a side `ret_diamond` takes (one predecessor, at most
     // SPEC_MAX instructions before a return of a value or a jump to a block that only returns, parameters
-    // only before a return alone: the edge's arguments); VNONE when it is not one.
+    // only before a return alone: the edge's arguments; a block that only returns its parameter may have
+    // several, as the join of a `||` chain: nothing of it moves, and the value is the edge's argument);
+    // VNONE when it is not one.
     const fn ret_arm(self: &Self, b: &Body, e: u32) Value {
         let a = b.edge_target(e);
         let ab = b.blocks[a as usize];
         let ta = term(b, a);
-        if ab.len > SPEC_MAX + 1 || self.pred_at[a as usize + 1] - self.pred_at[a as usize] != 1 || ab.param_len != 0 && (ab.len != 1 || ta.op != O_RET) {
+        let own = ta.op == O_RET && ab.len == 1 && ta.a != VNONE && (ta.a & VPARAM) != 0 && (ta.a & ~VPARAM) >= ab.param_start && (ta.a & ~VPARAM) < ab.param_start + ab.param_len as u32;
+        if ab.len > SPEC_MAX + 1 || !own && self.pred_at[a as usize + 1] - self.pred_at[a as usize] != 1 || ab.param_len != 0 && (ab.len != 1 || ta.op != O_RET) {
             return VNONE;
         }
         if ta.op == O_RET && ta.a != VNONE && (ta.a & VPARAM) != 0 && (ta.a & ~VPARAM) >= ab.param_start && (ta.a & ~VPARAM) < ab.param_start + ab.param_len as u32 {
@@ -13016,35 +13103,61 @@ extend Opt {
     // their opposites, `x - lo >u hi - lo` (LLVM InstCombine's range checks). Whether it did.
     fn range_check(self: &mut Self, pk: &Package, b: &mut Body, k: u32, i: u32) bool {
         let t = b.insts[i as usize];
-        if t.op != O_AND && t.op != O_OR || t.a == t.b {
+        let (x, lo, span, empty) = range_of(pk, b, t);
+        if x == VNONE {
             return false;
         }
         let neg = t.op == O_OR;
-        let (x, sg, lo1, hi1) = bound_by(pk, b, t.a, neg);
-        let (y, sg2, lo2, hi2) = bound_by(pk, b, t.b, neg);
-        if x == VNONE || x != y || sg != sg2 {
-            return false;
-        }
-        let ty = b.type_of(x);
-        let w = type_bits(ty, pk.ptr_bytes);
-        // In the comparison's order: signed values biased to unsigned ones.
-        let bias = if sg {
-            1u64 << (w - 1) as u64
-        } else {
-            0u64
-        };
-        let m = width_mask(ty, pk.ptr_bytes);
-        let lo = (lo1 ^ bias).max(lo2 ^ bias) ^ bias;
-        let hi = (hi1 ^ bias).min(hi2 ^ bias) ^ bias;
-        if (lo ^ bias) > (hi ^ bias) {
+        if empty {
             b.insts[i as usize] = iconst(t.ty, neg as u64);
             return true;
         }
+        let ty = b.type_of(x);
         let lv = self.constant(b, ty, lo);
         let d = self.before(b, k, i, Inst { op: O_SUB, ty: ty, aux: 0, a: x, b: lv, c: VNONE });
-        let span = self.constant(b, ty, hi.wrapping_sub(lo) & m);
-        b.insts[i as usize] = Inst { op: O_ICMP, ty: t.ty, aux: ast::pick(neg, C_UGT, C_ULE), a: d, b: span, c: VNONE };
+        let sv = self.constant(b, ty, span);
+        b.insts[i as usize] = Inst { op: O_ICMP, ty: t.ty, aux: ast::pick(neg, C_UGT, C_ULE), a: d, b: sv, c: VNONE };
         return true;
+    }
+
+    // `range_check` of `and` or `or` value `v`, which the walk placed at the end of block `k` (`hoisted`, a
+    // return diamond's select of two comparisons): the new comparison, placed after it, with instruction
+    // `i`'s location; VNONE when `v` is no such range.
+    fn range_placed(self: &mut Self, pk: &Package, b: &mut Body, k: u32, i: u32, v: Value) Value {
+        if (v & (VPARAM | VFLAG)) != 0 || v == VNONE {
+            return VNONE;
+        }
+        let t = b.insts[v as usize];
+        let (x, lo, span, empty) = range_of(pk, b, t);
+        if x == VNONE {
+            return VNONE;
+        }
+        let neg = t.op == O_OR;
+        if empty {
+            return self.constant(b, t.ty, neg as u64);
+        }
+        let ty = b.type_of(x);
+        let lv = self.constant(b, ty, lo);
+        let d = self.placed_at(b, k, i, Inst { op: O_SUB, ty: ty, aux: 0, a: x, b: lv, c: VNONE });
+        let sv = self.constant(b, ty, span);
+        return self.placed_at(
+            b,
+            k,
+            i,
+            Inst { op: O_ICMP, ty: t.ty, aux: ast::pick(neg, C_UGT, C_ULE), a: d, b: sv, c: VNONE },
+        );
+    }
+
+    // Instruction `t`, with instruction `i`'s location, at the end of block `k` after the ones the walk
+    // moved there (`hoisted`). The value it is.
+    fn placed_at(self: &mut Self, b: &mut Body, k: u32, i: u32, t: Inst) Value {
+        let v = b.push_at(t, i);
+        self.repl.push(VNONE);
+        self.frepl.push(VNONE);
+        self.moved.push(true);
+        self.blk_of.push(k);
+        self.hoisted.push(k as u64 << 32 | v as u64);
+        return v;
     }
 
     // `and` or `or` `i` (block `k`) of two comparisons of one value `x` with two others in one direction:
@@ -23308,6 +23421,34 @@ const fn acc_call(pk: &Package, b: &Body, j: u32, start: u32, ri: u32) u32 {
 
 // `Opt::bytes_of`: a byte that is 0.
 const NOBYTE: u8 = 0xFF;
+
+// `and` or `or` `t` of two comparisons of one integer `x` with constants, each of which holds on one
+// interval of `x` (signed or unsigned, the same for both; for an `or`, their opposites): `x`, the
+// intersection's least value `lo`, its span `hi - lo` in `x`'s width, and whether it is empty (`range_check`).
+// `x` VNONE when `t` is no such pair.
+const fn range_of(pk: &Package, b: &Body, t: Inst) (Value, u64, u64, bool) {
+    if t.op != O_AND && t.op != O_OR || t.a == t.b {
+        return (VNONE, 0, 0, false);
+    }
+    let neg = t.op == O_OR;
+    let (x, sg, lo1, hi1) = bound_by(pk, b, t.a, neg);
+    let (y, sg2, lo2, hi2) = bound_by(pk, b, t.b, neg);
+    if x == VNONE || x != y || sg != sg2 {
+        return (VNONE, 0, 0, false);
+    }
+    let ty = b.type_of(x);
+    let w = type_bits(ty, pk.ptr_bytes);
+    // In the comparison's order: signed values biased to unsigned ones.
+    let bias = if sg {
+        1u64 << (w - 1) as u64
+    } else {
+        0u64
+    };
+    let m = width_mask(ty, pk.ptr_bytes);
+    let lo = (lo1 ^ bias).max(lo2 ^ bias) ^ bias;
+    let hi = (hi1 ^ bias).min(hi2 ^ bias) ^ bias;
+    return (x, lo, hi.wrapping_sub(lo) & m, (lo ^ bias) > (hi ^ bias));
+}
 
 // When flag `v` is a comparison of an integer `x` of up to 64 bits with a constant that holds (with
 // `neg`, fails) on one interval of `x`: `x`, whether the order is signed, and the interval's bounds (each

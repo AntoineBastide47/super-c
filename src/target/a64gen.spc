@@ -1707,15 +1707,18 @@ extend Gen {
     }
 
     // Whether instruction `t` of `b` may call a function that returns, which writes the caller-saved
-    // registers: a call, inline assembly, a float vector remainder (`fmod` per lane), a copy or a fill,
-    // an i128 division or conversion. Another vector operation calls only a lane's trap, which does not
+    // registers: a call, inline assembly, a float vector remainder (`fmod` per lane), a copy or a fill of
+    // the C library's routine (not `inline_mem`), an i128 division or conversion. Another vector operation calls only a lane's trap, which does not
     // return.
     const fn clobbers(b: &Body, t: Inst) bool {
         let op = t.op;
         let fmod = op == O_VOP && (t.aux & VOP_CODE) as u32 == core::OP_REM && t.b != 0 && is_float(
             lane_type(b.type_of(b.pool[t.a as usize])),
         );
-        if op == O_CALL || op == O_CALLIND || op == O_ASM || fmod || op == O_MEMCPY || op == O_MEMSET {
+        if op == O_CALL || op == O_CALLIND || op == O_ASM || fmod || (op == O_MEMCPY || op == O_MEMSET) && !inline_mem(
+            b,
+            t,
+        ) {
             return true;
         }
         if op >= O_SDIV && op <= O_UREM {
@@ -6575,7 +6578,28 @@ extend Gen {
                     a::IP0 as u8
                 };
                 let mut at: u32 = 0;
-                // Chunks of 8, 4, 2, 1 bytes.
+                // 32-byte chunks by one STP of q31 holding the byte in each lane (`movi` of 0, else `dup` of the
+                // byte x16 holds), where the pair form reaches every chunk's offset (clang's `movi` and `stp q`).
+                if n >= 32 && qpair_fits(doff) && qpair_fits(doff + (n as i64 & ~31) - 32) {
+                    if byte == 0 {
+                        // MOVI V31.2D, #0.
+                        self.emit(0x6F00E41F);
+                    } else {
+                        // DUP V31.16B, W16.
+                        self.emit(0x4E010C00 | a::IP0 << 5 | 31);
+                    }
+                    self.frame_use(db);
+                    while n as u32 - at >= 32 {
+                        self.emit(a::ldstp(a::M_VQ, false, 2, 31, 31, db, (doff + at as i64) as i32));
+                        at += 32;
+                    }
+                }
+                // Then 16 bytes by one STP of the general register, 8, 4, 2 and 1 bytes.
+                if n as u32 - at >= 16 && xpair_fits(doff + at as i64) {
+                    self.frame_use(db);
+                    self.emit(a::ldstp(a::M_X, false, 2, src, src, db, (doff + at as i64) as i32));
+                    at += 16;
+                }
                 while at as u64 < n {
                     let left = n as u32 - at;
                     let step = chunk(left, 8);
@@ -8019,8 +8043,15 @@ extend Gen {
             }
         } else {
             if self.sibling(i, t) {
-                // A sibling call's `br` restores the frame first: through x16, which the epilogue keeps.
-                if target != a::IP0 as u8 {
+                // A sibling call's `br` restores the frame first: through x16, which the epilogue keeps. The
+                // callee's load right before, in this block, loads into x16 itself: nothing after the call reads
+                // its register.
+                let n = self.code.len();
+                let blk = self.cr.lv.def_blk[i as usize] as usize;
+                let w = ast::pick(n != 0, self.code[n - 1], 0u32);
+                if target != a::IP0 as u8 && n != 0 && self.blk_at[blk] != NONE && n - 1 >= self.blk_at[blk] as usize && (w & 0xFFC0001F) == (0xF9400000 | target as u32) {
+                    self.code[n - 1] = w & ~0x1Fu32 | a::IP0;
+                } else if target != a::IP0 as u8 {
                     self.emit(a::mov_reg(true, a::IP0 as u8, target));
                 }
                 self.tails.push(self.code.len() as u64 << 32 | NONE as u64);
@@ -9902,6 +9933,12 @@ const fn reduce_in_reg(c: u8, vt: u8, ty: u8) bool {
 // immediate.
 const fn qpair_fits(off: i64) bool {
     return off % 16 == 0 && off >= -1024 && off <= 1008;
+}
+
+// Whether an LDP or STP of two x registers reaches offset `off`: a multiple of 8 within its signed 7-bit
+// immediate.
+const fn xpair_fits(off: i64) bool {
+    return off % 8 == 0 && off >= -512 && off <= 504;
 }
 
 // Pair `j` of the callee-saved pairs whose lower registers are `xs` then `vs`: its access size and lower

@@ -2692,3 +2692,89 @@ b0(v0: ptr):
     }
     assert(all.as_str().find("add w0, ") >= 0 && all.as_str().find("mov x0") < 0, all.as_str());
 }
+
+// The disassembly of function `name` of LIR `text`, compiled for target `os`/`isa` (sibling calls when
+// `tail`), one instruction a line.
+fn code_of(text: str, name: str, os: str, isa: str, tail: bool) String {
+    let mut err = String::new();
+    let q = lparse::parse(text, &mut err);
+    assert(q.is_some(), err.as_str());
+    let mut pk = q.unwrap();
+    pk.tail = tail;
+    let fs_: [u32; 1] = [pk.find_symbol(name)];
+    let ds = Vector::<u32>::new();
+    let mut o = Vector::<u8>::new();
+    let ok = nat::object(
+        &pk,
+        tgt::axis_index(os, false),
+        tgt::axis_index(isa, true),
+        fs_[0..1],
+        ds[0..0],
+        "",
+        &mut o,
+        &mut err,
+    );
+    assert(ok, err.as_str());
+    let code = text_section(&o);
+    let mut all = String::new();
+    if isa == "x86_64" {
+        let mut k: usize = 0;
+        while k < code.len() {
+            let n = xa::disassemble(&code, k, &mut all);
+            assert(n != 0, "the code decodes");
+            all.push_str("\n");
+            k += n as usize;
+        }
+        return all;
+    }
+    for k in 0..code.len() / 4 {
+        assert(aa::disassemble(le(&code, 4 * k, 4) as u32, &mut all), "the word disassembles");
+        all.push_str("\n");
+    }
+    return all;
+}
+
+// A fill of a constant size stores 32 bytes per instruction on arm64 (`stp` of q31 from `movi`) and 16 on
+// x86-64 (`movdqu` of a `pxor`ed register), and calls nothing: the value that lives across it keeps its
+// argument register, with no callee-saved register to save.
+@test
+fn a_constant_fill_stores_vectors_and_calls_nothing() {
+    let lir = M"(lir ptr 8
+sym @fz fn global
+fn @fz
+  sig (ptr, i64) -> i64
+b0(v0: ptr, v1: i64):
+  v2 = iconst.i8 0
+  v3 = iconst.i64 128
+  memset v0, v2, v3
+  v4 = iconst.i64 1
+  v5 = add.i64 v1, v4
+  ret v5
+)";
+    let a = code_of(lir, "fz", "macos", "aarch64", false);
+    assert(a.as_str().find("stp q31, q31") >= 0, a.as_str());
+    assert(a.as_str().find("str xzr") < 0, a.as_str());
+    assert(a.as_str().find("x19") < 0, a.as_str());
+    let x = code_of(lir, "fz", "linux", "x86_64", false);
+    assert(x.as_str().find("pxor") >= 0 && x.as_str().find("movdqu") >= 0, x.as_str());
+    for r in ["%rbx", "%r12", "%r13", "%r14", "%r15"] {
+        assert(x.as_str().find(r) < 0, x.as_str());
+    }
+}
+
+// An indirect sibling call loads its callee straight into x16, which its `br` reads, with no move.
+@test
+fn an_indirect_sibling_call_loads_its_callee_into_x16() {
+    let lir = M"(lir ptr 8
+sym @vcall fn global
+fn @vcall
+  sig (ptr, ptr) -> i64
+b0(v0: ptr, v1: ptr):
+  v2 = load.ptr v1+16 align 3
+  v3 = call.ind.i64 v2(v0) : (ptr) -> i64
+  ret v3
+)";
+    let a = code_of(lir, "vcall", "macos", "aarch64", true);
+    assert(a.as_str().find("br x16") >= 0, a.as_str());
+    assert(a.as_str().find("mov x16") < 0, a.as_str());
+}
