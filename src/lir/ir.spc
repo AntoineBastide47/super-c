@@ -2701,6 +2701,9 @@ pub(package) struct Held {
     pub(package) spans: Vector<u64>,
     pub(package) at: Vector<u32>,
     pub(package) calls: Vector<u32>,
+    /// Per held body, the key of the optimizer's entry its unit's build took or wrote (`lir::ocache`; 0:
+    /// none), which the cache keeps while the unit's record serves.
+    pub(package) keys: Vector<u128>,
     /// Per held data definition, its symbol.
     pub(package) dsyms: Vector<u32>,
     /// Per held data symbol, its definition's alignment (log2), which `drop_held` keeps: a reference reads
@@ -2744,6 +2747,7 @@ extend Held {
             spans: Vector::<u64>::new(),
             at: Vector::<u32>::new(),
             calls: Vector::<u32>::new(),
+            keys: Vector::<u128>::new(),
             dsyms: Vector::<u32>::new(),
             dalign: Map::<u32, u8>::new(),
         };

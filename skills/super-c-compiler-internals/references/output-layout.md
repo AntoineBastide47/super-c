@@ -352,7 +352,7 @@ is rewritten).
   the other units; of a function its callers may not inline, its signature alone; in a build without the
   optimizer, the symbols it defines with their linkage, `used` and C-library marks and section,
   `lhold::defs`, which a replay gives back, as the other objects' native keys read them), under its key
-  and native key; format version 24. A module's key hashes its own
+  and native key; format version 25. A module's key hashes its own
   source, the functions the type check's evaluations ran for it (`tuc::ce_sites` over
   `Package.ce_reads` by site: the module whose code or declarations the value reaches,
   `Interp::read_site`; the prelude image keeps the prelude check's), each with its text's hash, and the
@@ -409,7 +409,10 @@ is rewritten).
   reach; the callees the inliner looked at, by level and unit; the other jobs' results it read, which it
   reaches only through `ocache::Reads`), so an edit whose optimized code stays the same compiles its
   importers' bodies without the passes (`opt_cache_reuses_the_results_of_jobs_that_read_the_same`, which
-  also runs `SC_OPT_CACHE_VERIFY=1`; `ci/gate.sh` checks rebuilds after an edit of each input class a job reads). A build without the
+  also runs `SC_OPT_CACHE_VERIFY=1`; `ci/gate.sh` checks rebuilds after an edit of each input class a job reads). The directory
+  keeps the entries of this build's bodies and of the bodies its replayed units' held records hold: a record
+  names each function's entry key (`HFunc.ka`, `kb`; `Cache::keep_key`), so a later build that compiles the
+  unit again finds them (`opt_cache_keeps_the_entries_of_replayed_units`). A build without the
   image removes it.
 - `tests/cli/cli_test.spc`: `build_type_edit_stays_local` (a type edit leaves units without
   the module's types untouched), `build_new_type_recompiles_no_user` (a new type in a

@@ -8964,19 +8964,30 @@ fn tu_cache_keeps_the_signature_of_a_replayed_function() {
 // the per-TU cache removes the entries.
 // Whether output `t` reports that every optimizer job took its result (`optimizer: <n> bodies, <n> of them
 // reused`).
-fn all_reused(t: str) bool {
+const fn all_reused(t: str) bool {
+    return not_reused(t) == 0;
+}
+
+// How many bodies of the build that printed `t` (`SC_NATIVE_STATS`) took no result of an earlier build's
+// optimizer; -1 without the line.
+const fn not_reused(t: str) i64 {
     let head = "optimizer: ";
     let k = t.find(head);
     if k < 0 {
-        return false;
+        return -1;
     }
     let rest = t.slice(k as usize + head.len(), t.len());
     let sp = rest.find(" bodies, ");
-    if sp <= 0 {
-        return false;
+    let of = rest.find(" of them reused");
+    if sp <= 0 || of <= sp + 9 {
+        return -1;
     }
-    let n = rest.slice(0, sp as usize);
-    return rest.slice(sp as usize + 9, rest.len()).starts_with(format("{} of them reused", n).as_str());
+    let n = rest.slice(0, sp as usize).parse_i64().unwrap_or(-1);
+    let u = rest.slice(sp as usize + 9, of as usize).parse_i64().unwrap_or(-1);
+    if n < 0 || u < 0 {
+        return -1;
+    }
+    return n - u;
 }
 
 @test
@@ -9021,14 +9032,47 @@ fn opt_cache_reuses_the_results_of_jobs_that_read_the_same() {
     p.mkfile("src/b.spc", "pub fn k() i32 {\n    return 5;\n}\n");
     assert(cli::superc_in(root, "build --profile=release -o bin").ok(), "the build after the callee's edit");
     assert_eq(p.run_bin(), 5);
-    let warm = loader::read_file(format("{}/bin", root).as_str()).unwrap_or(String::new());
+    let exe = format("{}/bin{}", root, unsafe str::from_cstr(cli::binext()));
+    let warm = loader::read_file(&exe).unwrap_or(String::new());
     assert(
         cli::superc_env_in(root, "SC_NO_TU_CACHE", "1 SC_NO_EMIT_CACHE=1", "build --profile=release -o bin").ok(),
         "the build without caches",
     );
-    let cold = loader::read_file(format("{}/bin", root).as_str()).unwrap_or(String::new());
+    let cold = loader::read_file(&exe).unwrap_or(String::new());
     assert(warm.len() != 0 && warm.equals(&cold), "the program is the uncached build's");
     assert(!du::is_dir(&oc), "a build without the per-TU cache removes the entries");
+}
+
+// The optimizer's entries of a replayed unit's bodies stay (`ocache::Cache::keep_key`): after a build that
+// compiles `d` alone, an edit of `h` that keeps its code compiles `a`, `b` and `c` again, and only `h`'s
+// body runs the passes; each other body's entry is checked against the passes (`SC_OPT_CACHE_VERIFY`).
+@test
+fn opt_cache_keeps_the_entries_of_replayed_units() {
+    let p = cli::proj_new();
+    p.mkfile("build.toml", "bin = \"bin\"\nroot = \"src/main.spc\"\n");
+    p.mkfile(
+        "src/c.spc",
+        "@noinline\npub fn h(x: u64) u64 {\n    return x * 2 + 1;\n}\n\n@noinline\npub fn other() u64 {\n    return 4;\n}\n",
+    );
+    p.mkfile("src/b.spc", "import c;\n\n@noinline\npub fn g(x: u64) u64 {\n    return c::h(x) + 1;\n}\n");
+    p.mkfile("src/a.spc", "import b;\n\n@noinline\npub fn f(x: u64) u64 {\n    return b::g(x) + 1;\n}\n");
+    p.mkfile("src/d.spc", "import c;\n\n@noinline\npub fn k() u64 {\n    return c::other();\n}\n");
+    p.mkfile("src/main.spc", "import a;\nimport d;\n\nfn main() i32 {\n    return (a::f(5) + d::k()) as i32;\n}\n");
+    let root = p.dir();
+    assert(cli::superc_in(root, "build --profile=release -o bin").ok(), "the first build");
+    p.mkfile("src/d.spc", "import c;\n\n@noinline\npub fn k() u64 {\n    return c::other() + 1;\n}\n");
+    let r = cli::superc_env_in(root, "SC_NATIVE_STATS", "1", "build --profile=release -o bin");
+    assert(r.ok() && r.out_shows("native: d native") && r.out_shows("native: a replayed"), "d compiles, a replays");
+    p.mkfile(
+        "src/c.spc",
+        "@noinline\npub fn h(x: u64) u64 {\n    let y = x * 2;\n    return y + 1;\n}\n\n@noinline\npub fn other() u64 {\n    return 4;\n}\n",
+    );
+    let r2 = cli::superc_env_in(root, "SC_NATIVE_STATS", "1 SC_OPT_CACHE_VERIFY=1", "build --profile=release -o bin");
+    assert(
+        r2.ok() && r2.out_shows("native: a native") && not_reused(unsafe str::from_cstr(r2.out)) == 1,
+        "only the edited body runs the passes",
+    );
+    assert_eq(p.run_bin(), 18);
 }
 
 // A generic body parses after its module's declarations (`Parser::parse_deferred`) and is no part of the

@@ -6,8 +6,8 @@
 // read and the digest of it, and the result: the form callers inline, the final form when it differs and
 // the inliner facts. A build takes the entry of a key when what its spellings name now has the entry's
 // digest: the passes would read the same and make the same result (`SC_OPT_CACHE_VERIFY=1` checks it). The
-// directory holds the entries of the bodies of the last optimizing build: `pack`, and `index`, which places
-// them by key.
+// directory holds the entries of the bodies of the last optimizing build, its replayed units' held bodies
+// included (`keep_key`): `pack`, and `index`, which places them by key.
 // The LIR records' `Persist` conformances, which the held records (`lir::hold`) use too, are here.
 import lir::ir as *;
 import lir::chash as ch;
@@ -214,14 +214,15 @@ extend Reads {
 }
 
 /// The cache of a run, in directory `dir`: the entries in file `pack`, which file `index` places by key
-/// (`at`: the earlier build's). A job reads only its own entry; a new one goes to the end of the pack at
-/// once (`next`), so no entry waits in memory and an entry a job takes stays where it is: a build writes
-/// its new entries and the index, and the pack is written again only when its entries no body keeps
-/// outweigh the kept ones (`commit`). Per body, the hash of its result as its callers read it (`out`) and
-/// the place of the entry it keeps (`place`), each written by the body's job alone. The build holds its
-/// tree's lock (`bsys::tree_lock`), so it writes the files alone. Under spin locks (`oldl`, `nextl`), held
-/// for one read or write: a job that parked on a lock would let its worker start another job, and the
-/// jobs parked at once would each keep their stack.
+/// (`at`: the earlier build's). A job reads only its own entry; a new one takes the next place at the end of
+/// the pack at once (`next`) and waits in its buffer until `FLUSH` bytes go to the file with one write
+/// (`out`), so few entries wait in memory and the jobs do not wait for each other's writes; an entry a job
+/// takes stays where it is: a build writes its new entries and the index, and the pack is written again only
+/// when its entries no body keeps outweigh the kept ones (`commit`). Per body, the hash of its result as its
+/// callers read it (`out`) and the place of the entry it keeps (`place`), each written by the body's job
+/// alone. The build holds its tree's lock (`bsys::tree_lock`), so it writes the files alone. Under spin
+/// locks (`oldl`, `nextl`, `outl`), held for one read, one copy or one write: a job that parked on a lock
+/// would let its worker start another job, and the jobs parked at once would each keep their stack.
 pub(package) struct Cache {
     pub(package) on: bool,
     pub(package) cfg: u128,
@@ -232,10 +233,15 @@ pub(package) struct Cache {
     nonce: u64, // the pack's, which its index holds
     old: UnsafeCell<Option<fs::File>>,
     next: UnsafeCell<Pack>,
+    file: UnsafeCell<Out>,
     oldl: UnsafeCell<i32>,
     nextl: UnsafeCell<i32>,
+    outl: UnsafeCell<i32>,
     place: UnsafeCell<Vector<Place>>,
 }
+
+// The bytes the pack's buffer holds before they go to the file (`Cache::append`).
+const FLUSH: usize = 1 << 20;
 
 /// An entry's place in the pack: its key, offset and length (0: none).
 @derive(Copy)
@@ -246,11 +252,16 @@ pub(package) struct Place {
     len: u64,
 }
 
-// The pack a build appends to: its file (None when it does not open), its length and whether a write
-// failed.
+// The end of the pack a build appends to: its length with the buffered entries, and the entries not
+// written yet.
 struct Pack {
-    f: Option<fs::File>,
     len: u64,
+    buf: Vector<u8>,
+}
+
+// The pack's file (None when it does not open) and whether a write failed.
+struct Out {
+    f: Option<fs::File>,
     failed: bool,
 }
 
@@ -286,9 +297,11 @@ extend Cache {
             at: Map::<u64, Place>::new(),
             nonce: 0,
             old: UnsafeCell::<Option<fs::File>>::new(None),
-            next: UnsafeCell::<Pack>::new(Pack { f: None, len: 0, failed: true }),
+            next: UnsafeCell::<Pack>::new(Pack { len: 0, buf: Vector::<u8>::new() }),
+            file: UnsafeCell::<Out>::new(Out { f: None, failed: true }),
             oldl: UnsafeCell::<i32>::new(0),
             nextl: UnsafeCell::<i32>::new(0),
+            outl: UnsafeCell::<i32>::new(0),
             place: UnsafeCell::<Vector<Place>>::new(Vector::<Place>::new()),
         };
     }
@@ -330,7 +343,8 @@ extend Cache {
         }
         if let Ok(mut f) = fs::open(&path, fs::OpenOptions { write: true }) {
             if let Ok(len) = f.seek(fs::SeekFrom::End(0)) {
-                *c.next.get_mut() = Pack { f: Some(f), len: len, failed: false };
+                *c.next.get_mut() = Pack { len: len, buf: Vector::<u8>::with_capacity(FLUSH + FLUSH / 8) };
+                *c.file.get_mut() = Out { f: Some(f), failed: false };
             }
         }
         return c;
@@ -469,26 +483,64 @@ extend Cache {
     pub(package) const fn keep(self: &Self, j: u32, pl: Place) {
         unsafe *((*self.place.get()).as_mut_ptr() + j as usize) = pl;
     }
-    // Entry `p[0..n]` under `key` for body `j` at the end of the pack.
+
+    /// Keep for body `j` the earlier build's entry under `key` when there is one (`key` 0: none): a held
+    /// body's, whose unit's record names it (`lir::ir::Held.keys`).
+    pub(package) fn keep_key(self: &Self, j: u32, key: u128) {
+        if key == 0 {
+            return;
+        }
+        if let Some(pl) = self.at.get(&((key >> 64) as u64)) {
+            if pl.kb == key as u64 {
+                self.keep(j, *pl);
+            }
+        }
+    }
+
+    /// The key of the entry body `j` keeps (`keep`, `put`), 0 when none.
+    pub(package) const fn key_at(self: &Self, j: u32) u128 {
+        let pl = self.place.get_ref()[j as usize];
+        if pl.len == 0 {
+            return 0;
+        }
+        return pl.ka as u128 << 64 | pl.kb;
+    }
+    // Entry `p[0..n]` under `key` for body `j` at the end of the pack: into the buffer, which goes to the file
+    // once it holds `FLUSH` bytes. The full buffer takes the file's lock before the next one can fill, so the
+    // buffers reach the file in the order of their places.
     fn append(self: &Self, j: u32, key: u128, p: *const u8, n: usize) {
         unsafe sc_runtime::sc_rt_spin_lock(self.nextl.get());
         let pk = unsafe &mut *self.next.get();
         let off = pk.len;
-        let ok = !pk.failed && (switch &mut pk.f {
-            Some(f) => f.write_all(unsafe Slice::<u8> { ptr: p, len: n }).is_ok(),
+        pk.len += n as u64;
+        pk.buf.extend_from_slice(unsafe Slice::<u8> { ptr: p, len: n });
+        let full = pk.buf.len() >= FLUSH;
+        let mut out = Vector::<u8>::new();
+        if full {
+            out = replace(&mut pk.buf, Vector::<u8>::with_capacity(FLUSH + FLUSH / 8));
+            unsafe sc_runtime::sc_rt_spin_lock(self.outl.get());
+        }
+        unsafe sc_runtime::sc_rt_spin_unlock(self.nextl.get());
+        unsafe *((*self.place.get()).as_mut_ptr() + j as usize) = Place {
+            ka: (key >> 64) as u64,
+            kb: key as u64,
+            off: off,
+            len: n as u64,
+        };
+        if full {
+            self.write_out(&out);
+            unsafe sc_runtime::sc_rt_spin_unlock(self.outl.get());
+        }
+    }
+
+    // Bytes `b` at the end of the pack's file, under `outl` or alone; a failed write marks the file.
+    fn write_out(self: &Self, b: &Vector<u8>) {
+        let o = unsafe &mut *self.file.get();
+        let ok = !o.failed && (switch &mut o.f {
+            Some(f) => f.write_all(unsafe Slice::<u8> { ptr: b.as_ptr(), len: b.len() }).is_ok(),
             None => false,
         });
-        pk.failed = !ok;
-        pk.len += n as u64;
-        unsafe sc_runtime::sc_rt_spin_unlock(self.nextl.get());
-        if ok {
-            unsafe *((*self.place.get()).as_mut_ptr() + j as usize) = Place {
-                ka: (key >> 64) as u64,
-                kb: key as u64,
-                off: off,
-                len: n as u64,
-            };
-        }
+        o.failed = !ok;
     }
     /// Write into the next build's file, for body `j`, the entry of its job: key `key`, digest `dig` of what it read (symbols `syms`,
     /// calls `calls` and the results of the functions `reads` of `pk`), result `main`, `fin` and inliner facts `ok`, whose callers read `out`.
@@ -561,10 +613,12 @@ extend Cache {
     /// jobs; the pack holds only those again when the others outweigh them. Nothing changes when a write
     /// failed.
     pub(package) fn commit(self: &mut Self) {
-        let pk = self.next.get_mut();
-        let mut ok = !pk.failed;
-        let size = pk.len;
-        if let Some(f) = replace(&mut pk.f, Option::<fs::File>::None) {
+        let rest = replace(&mut self.next.get_mut().buf, Vector::<u8>::new());
+        self.write_out(&rest);
+        let size = self.next.get_ref().len;
+        let o = self.file.get_mut();
+        let mut ok = !o.failed;
+        if let Some(f) = replace(&mut o.f, Option::<fs::File>::None) {
             ok = f.close().is_ok() && ok;
         }
         if !ok {

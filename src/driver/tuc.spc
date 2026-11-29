@@ -35,9 +35,10 @@ import lexer::lexer as lex;
 import graph::instances as ig;
 import graph::items as gitems;
 import lir::ocache as oc;
+import utils::par as par;
 
 const TUC_MAGIC: u32 = 0x53435455; // "UTCS" little-endian spells SCTU on disk
-const TUC_VER: u32 = 24;
+const TUC_VER: u32 = 25;
 
 const fn fnv_mix(h: u64, v: u64) u64 {
     let mut x = h;
@@ -937,6 +938,45 @@ const fn sid_of(p: &loader::Package, m: ModuleId, node: NodeId, it: loader::Item
     return fnv_mix(p.sched.skey[it as usize], off) | 1u64 << 63;
 }
 
+// `reach_mix`'s units per chunk of `unit_chunk`.
+const UNIT_CHUNK: usize = 1024;
+
+// The tables `unit_chunk` reads, and the contents it writes, one slot per unit.
+struct UnitCtx {
+    p: *const loader::Package,
+    g: *const ig::InstGraph,
+    sk: *const Vector<u64>,
+    mk: *const Vector<u64>,
+    content: *mut u64,
+}
+
+// The contents of the units of chunk `c` (`reach_mix`): each chunk writes its own slots.
+fn unit_chunk(ctx: *mut void, c: usize) {
+    let x = unsafe &*(ctx as *const UnitCtx);
+    let p = unsafe &*x.p;
+    let g = unsafe &*x.g;
+    let keys = g.units();
+    for u in c * UNIT_CHUNK..(c * UNIT_CHUNK + UNIT_CHUNK).min(keys.len()) {
+        let k = keys[u];
+        let kind = k >> 61;
+        // The declaration's identity and line too: a closure or a pinned body's node past the declarations
+        // has no text of its own here, its name key and offset spell symbols (`closure_s<key>_<offset>`),
+        // and its line the locations an inlined copy spells.
+        let h = if kind == ig::UK_FN || kind == ig::UK_TY || kind == ig::UK_CALL {
+            fnv_mix(unit_hash(p, unsafe &*x.sk, unsafe &*x.mk, k & 0x1FFFFFFFFFFFFFFFu64), kind)
+        } else if kind == ig::UK_REC && k as usize < g.recs.len() {
+            let r = g.recs.at(k as usize);
+            fnv_mix(
+                unit_hash(p, unsafe &*x.sk, unsafe &*x.mk, r.def.module as u64 << 32 | r.def.node as u64),
+                r.args_len,
+            )
+        } else {
+            kind
+        };
+        unsafe x.content[u] = h;
+    }
+}
+
 // What each module's code in a build whose LIR optimizer runs reads of the program beyond its closure's
 // shapes: that optimizer inlines bodies across modules and infers each function's effects from its
 // callees. Per module, the hashes of what its functions reach (`InstGraph::reach_hashes`), with what every
@@ -948,23 +988,10 @@ fn reach_mix(p: &loader::Package, g: &ig::InstGraph, roots: &Vector<DefId>, sk: 
 > {
     let n = p.modules.len();
     let keys = g.units();
-    let mut content = Vector::<u64>::with_capacity(keys.len());
-    for u in 0..keys.len() {
-        let k = keys[u];
-        let kind = k >> 61;
-        // The declaration's identity and line too: a closure or a pinned body's node past the declarations
-        // has no text of its own here, its name key and offset spell symbols (`closure_s<key>_<offset>`),
-        // and its line the locations an inlined copy spells.
-        let c = if kind == ig::UK_FN || kind == ig::UK_TY || kind == ig::UK_CALL {
-            fnv_mix(unit_hash(p, sk, mk, k & 0x1FFFFFFFFFFFFFFFu64), kind)
-        } else if kind == ig::UK_REC && k as usize < g.recs.len() {
-            let r = g.recs.at(k as usize);
-            fnv_mix(unit_hash(p, sk, mk, r.def.module as u64 << 32 | r.def.node as u64), r.args_len)
-        } else {
-            kind
-        };
-        content.push(c);
-    }
+    let mut content = Vector::<u64>::new();
+    content.resize_default(keys.len());
+    let mut x = UnitCtx { p: p, g: g, sk: sk, mk: mk, content: content.as_mut_ptr() };
+    par::chunks((keys.len() + UNIT_CHUNK - 1) / UNIT_CHUNK, p.jobs, unit_chunk, (&mut x) as *mut UnitCtx);
     let rh = g.reach_hashes(&content);
     let mut implicit = Set::<u64>::new();
     for i in 0..roots.len() {

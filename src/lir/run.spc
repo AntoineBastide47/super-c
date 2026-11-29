@@ -86,7 +86,7 @@ pub(package) struct Run {
 }
 
 // `Run::use_cache` hashes every setting of a package: a field added to it is added there.
-static_assert(sizeof(usize) != 8 || sizeof(Package) == 840, "use_cache hashes every setting of a package");
+static_assert(sizeof(usize) != 8 || sizeof(Package) == 864, "use_cache hashes every setting of a package");
 
 // The result of an earlier build's job (`Run::cached`): the form callers inline, the final form, the
 // inliner facts, the hash of what callers read of them and the entry's place.
@@ -1111,6 +1111,9 @@ extend Run {
         }
         pk.bodies = replace(bodies, Vector::<Body>::new());
         if self.oc.on {
+            for k in self.held as usize..pk.bodies.len() {
+                self.oc.keep_key(k as u32, pk.held.keys[k - self.held as usize]);
+            }
             self.oc.commit();
         }
         const_slots(pk, finals, self.cf.jobs);
@@ -1147,6 +1150,14 @@ extend Run {
     /// job).
     pub(package) const fn shape_of(self: &Self, k: u32) bool {
         return self.shape[k as usize];
+    }
+
+    /// The key of the optimizer's entry body `k` keeps (`lir::ocache`), 0 when none or without the cache.
+    pub(package) const fn entry_of(self: &Self, k: u32) u128 {
+        if !self.oc.on {
+            return 0;
+        }
+        return self.oc.key_at(k);
     }
 
     pub(package) const fn inlinable(self: &Self, k: u32) bool {

@@ -31,7 +31,8 @@ extend HRef as Persist {}
 // whose memory it may write and those it may let escape (`Sym.esc`), its parameters' byte ranges
 // (`Sym.span`'s entries), direct calls (spellings, in instruction order) and, with HELD_OK, its optimized
 // body, whose symbols are `refs`, whose messages and line files are spellings; without, its signature
-// alone (`Body::signature_only`), which a caller's call through its address reads (`lv::call_fits`).
+// alone (`Body::signature_only`), which a caller's call through its address reads (`lv::call_fits`); the
+// key of the optimizer's entry for its body (`Run::entry_of`, both lanes 0: none).
 pub(package) struct HFunc {
     pub(package) name: u32,
     pub(package) flags: u8,
@@ -43,6 +44,8 @@ pub(package) struct HFunc {
     pub(package) calls: Vector<u32>,
     pub(package) body: Body,
     pub(package) refs: Vector<HRef>,
+    pub(package) ka: u64,
+    pub(package) kb: u64,
 }
 
 extend HFunc as Persist {}
@@ -206,6 +209,7 @@ pub(package) fn record(pk: &mut Package, r: &mut lrun::Run, us: &Units, u: usize
         let sy = pk.syms[s as usize];
         let k = sy.def;
         let ok = r.inlinable(k);
+        let key = r.entry_of(k);
         let mut f = HFunc {
             name: sv.name(sy.name),
             flags: ast::pick(r.shape_of(k), HELD_SHAPE, 0u8) | ast::pick(ok, HELD_OK, 0u8) | ast::pick(
@@ -234,6 +238,8 @@ pub(package) fn record(pk: &mut Package, r: &mut lrun::Run, us: &Units, u: usize
                 pk.bodies[k as usize].signature_only()
             },
             refs: Vector::<HRef>::new(),
+            ka: (key >> 64) as u64,
+            kb: key as u64,
         };
         if sy.span != NONE {
             let n = pk.spans[sy.span as usize] as usize;
@@ -551,6 +557,7 @@ pub(package) fn add(pk: &mut Package, unit: u32, rec: &Rec) {
             pk.held.calls.push(pk.symbol(rec.names.at(f.calls[c] as usize).as_str(), SK_FUNC));
         }
         pk.held.at.push(pk.held.calls.len() as u32);
+        pk.held.keys.push(f.ka as u128 << 64 | f.kb);
     }
     for q in 0..rec.data.len() {
         let s = define(pk, rec, rec.data.at(q));

@@ -77,6 +77,7 @@ import driver::util as *;
 import driver::extc as *;
 import driver::test as *;
 import utils::diag_codes as dc;
+import utils::par as par;
 import build_system::ext as ext;
 
 extern "C" {
@@ -13567,7 +13568,6 @@ fn nat_trust(p: &loader::Package, t: &mut tuc::Tuc, held: &mut Vector<Option<lho
         return;
     }
     *rec = nat_record(build_out_path(&p.gen_root, NAT_RECORD, "").as_str());
-    let pb = lay::target_for(p.arch).ptr as u32;
     let base = nat_base(p);
     for m in 0..p.modules.len() {
         if !t.hit[m] {
@@ -13580,14 +13580,49 @@ fn nat_trust(p: &loader::Package, t: &mut tuc::Tuc, held: &mut Vector<Option<lho
         let nk = t.keys[m] ^ base;
         if r == 0 || (r & ~NAT_FLAGS) != (nk & ~NAT_FLAGS) {
             t.hit.set(m, false);
-            continue;
         }
-        if p.lir_opt {
-            held.set(m, lhold::read(tuc::held_of(t, m, nk), pb));
-            t.hit.set(m, held.at(m).is_some());
-        } else {
-            t.hit.set(m, lhold::defs_ok(tuc::held_of(t, m, nk)));
-        }
+    }
+    let mut ok = Vector::<bool>::new();
+    ok.resize_default(p.modules.len());
+    let mut x = TrustCtx {
+        p: p,
+        t: t,
+        base: base,
+        pb: lay::target_for(p.arch).ptr as u32,
+        held: held.as_mut_ptr(),
+        ok: ok.as_mut_ptr(),
+    };
+    par::chunks(p.modules.len(), p.jobs, trust_one, (&mut x) as *mut TrustCtx);
+    for m in 0..p.modules.len() {
+        t.hit.set(m, ok[m]);
+    }
+}
+
+// The tables `trust_one` reads, and per module its record and whether it replays, one slot each.
+struct TrustCtx {
+    p: *const loader::Package,
+    t: *const tuc::Tuc,
+    base: u64,
+    pb: u32,
+    held: *mut Option<lhold::Rec>,
+    ok: *mut bool,
+}
+
+// Module `m`'s held record (`nat_trust`), on a worker thread: with the optimizer the record it reads, else
+// the symbols it defines; whether it holds one.
+fn trust_one(ctx: *mut void, m: usize) {
+    let x = unsafe &*(ctx as *const TrustCtx);
+    let p = unsafe &*x.p;
+    let t = unsafe &*x.t;
+    if !t.hit[m] {
+        return;
+    }
+    let img = tuc::held_of(t, m, t.keys[m] ^ x.base);
+    if p.lir_opt {
+        unsafe x.held[m] = lhold::read(img, x.pb);
+        unsafe x.ok[m] = unsafe x.held[m].is_some();
+    } else {
+        unsafe x.ok[m] = lhold::defs_ok(img);
     }
 }
 
