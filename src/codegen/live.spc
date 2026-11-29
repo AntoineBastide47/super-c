@@ -91,6 +91,10 @@ pub(package) const FOLD_LD3: u64 = 576460752303423488;
 /// like), or the sum and the AND of a lane mask, each access's predicate the lane mask's (CMPNE). A vector
 /// of zeros those loads alone read as their fallback, which their predicated loads give.
 pub(package) const FOLD_PRED: u64 = 1152921504606846976;
+/// `FOLD_ZLANE`: a scalar load of 4 or 8 bytes with one use, a `vinsert` of it into lane 0 of a 16-byte
+/// vector of zeros, with no write of memory between: the insert loads the lane, which clears the others
+/// (x86-64's `movss`, `movq`; `Live::zlane_user`).
+pub(package) const FOLD_ZLANE: u64 = 4611686018427387904;
 pub(package) const FOLD_XBFX: u64 = 131072;
 pub(package) const FOLD_BFI: u64 = 262144;
 /// A load's or store's folded index that is the 64-bit zero or sign extension of a 32-bit value (or of an
@@ -181,7 +185,8 @@ pub(package) const FOLD_XBFX_EXT: u64 = 35184372088832;
 /// `FOLD_VLDOP`: `FOLD_LDOP` for a load of a 16- or 32-byte vector, the second operand of a lane `fadd`,
 /// `fsub`, `fmul`, `fdiv`, `add`, `sub`, `and`, `or` or `xor` of its type, or the first one of an integer
 /// `add`, `and`, `or` or `xor` (x86-64's VEX forms, which read memory of any alignment:
-/// `vaddps x, x, [m]`).
+/// `vaddps x, x, [m]`); and for a load of a 32-byte vector, the operand a lane comparison reads second
+/// (`vcmp_second`: `vcmpps x, x, [m]`, `vpcmpgtd x, x, [m]`).
 pub(package) const FOLD_VLDOP: u64 = 70368744177664;
 /// `FOLD_ANY_BITS`: with `FOLD_ANY`, the `or` of the lanes of any integer vector (not only a lane mask) that
 /// equalities with 0 alone read folds into each: they test all its bits (x86-64's SSE4.1 `ptest`).
@@ -573,6 +578,9 @@ pub(package) struct Live {
     /// Per layout position, the general registers `assign` may give out at once in that block (`Caps.xj`
     /// everywhere when empty).
     pub(package) jcap: Vector<u32>,
+    /// Per layout position, the general registers that may be homes at once at that block's terminator,
+    /// by the terminator's own need (empty: no register is a home at a terminator alone, `edge_room`).
+    pub(package) tcap: Vector<u32>,
     /// Per layout position, the general caller-saved registers `assign` may give out at once in that block
     /// (`Caps.xs` everywhere when empty).
     pub(package) scap: Vector<u32>,
@@ -739,6 +747,7 @@ extend Live {
             past_w: 0,
             past_ok: false,
             jcap: Vector::<u32>::new(),
+            tcap: Vector::<u32>::new(),
             scap: Vector::<u32>::new(),
             fmass: Vector::<u64>::new(),
             fby: Vector::<u32>::new(),
@@ -1441,6 +1450,9 @@ extend Live {
         );
         // The masks of the selects `FOLD_ADDSUB` folds into, one entry a select.
         let mut masks = Vector::<Value>::new();
+        // The vectors of zeros (`zero_vec`) that widening sums read as their accumulator, one entry a sum;
+        // `cnd` counts those sums per vector (it has no use as an equality with 0).
+        let mut zeros = Vector::<Value>::new();
         for q in 0..self.scan.len() {
             let i = self.scan[q] as usize;
             let t = b.insts[i];
@@ -1494,6 +1506,10 @@ extend Live {
                     self.pfold[s as usize] = true;
                     masks.push(t.a);
                 }
+            }
+            if t.op == O_VSUMW && zero_vec(b, t.a) {
+                self.cnd[t.a as usize] += 1;
+                zeros.push(t.a);
             }
             if (self.fold_ops & FOLD_VSAD) != 0 && t.op == O_VSUMW {
                 let p = self.vsad_diff(b, t);
@@ -1643,6 +1659,15 @@ extend Live {
                     let w = (m + 1).trailing_zeros() as u64;
                     self.pfold[t.a as usize] = self.pfold[t.a as usize] || k + w <= bits as u64;
                 }
+            }
+        }
+        // A vector of zeros that widening sums alone read, each as its accumulator, folds into them: such
+        // a sum is its operand's sums alone in every generator (x86-64 `psadbw` without `paddq`, arm64
+        // `uaddlp` for `uadalp`, wasm32 no `add`), and the zeros take no register and no code.
+        for q in 0..zeros.len() {
+            let z = zeros[q] as usize;
+            if self.cnd[z] == self.count[z] {
+                self.pfold[z] = true;
             }
         }
         // A mask those selects alone read folds too.
@@ -2140,6 +2165,16 @@ extend Live {
                 }
             }
         }
+        if (self.fold_ops & FOLD_ZLANE) != 0 {
+            self.block_ops(b, O_LOAD);
+            for q in 0..self.scan.len() {
+                let i = self.scan[q];
+                let bk = b.blocks[self.iblk[i as usize] as usize];
+                if self.zlane_user(b, i, bk.start + bk.len) {
+                    self.pfold[i as usize] = true;
+                }
+            }
+        }
         // `FOLD_MOVBE`: the loads byte reversals alone read, then the reversals stores alone read.
         if (self.fold_ops & FOLD_MOVBE) != 0 {
             self.block_ops(b, O_BSWAP);
@@ -2372,16 +2407,10 @@ extend Live {
             if !vcast && (fb == 0 || tb == 0 || tb > fb != zx) {
                 continue;
             }
-            // A zero extension: of an instruction whose register holds zeros above its bits, a load or
-            // a zero extension (a view of such a one, or one made).
-            if zx {
-                if !is_inst(t.a) {
-                    continue;
-                }
-                let o = b.insts[t.a as usize].op;
-                if o != O_LOAD && o != O_ZEXT || self.sunk[t.a as usize] || self.carry[t.a as usize] != CARRY_NONE {
-                    continue;
-                }
+            // A zero extension: of an instruction whose register holds zeros above its bits
+            // (`zero_above`).
+            if zx && !self.zero_above(b, t.a, ZERO_DEPTH) {
+                continue;
             }
             let r = self.seen(t.a);
             if is_inst(r) {
@@ -2413,6 +2442,36 @@ extend Live {
                 self.wide[r as usize] = true;
             }
         }
+    }
+
+    // Whether `v` of `b` is an instruction whose register holds zeros above its type's bits: a load or a
+    // zero extension (a view of such a one, or one made); an `or`, `xor` or `and` of two such values; a
+    // right shift of one by a constant; a left shift by a constant of a zero extension whose source bits
+    // and the count fit the type. A generator computes each over 32 bits or more from operands with zeros
+    // there. `d`: the levels of operands left to follow.
+    const fn zero_above(self: &Self, b: &Body, v: Value, d: u32) bool {
+        if !is_inst(v) || self.sunk[v as usize] || self.carry[v as usize] != CARRY_NONE {
+            return false;
+        }
+        let t = b.insts[v as usize];
+        if t.op == O_LOAD || t.op == O_ZEXT {
+            return true;
+        }
+        let bits = word_bits(t.ty);
+        if d == 0 || bits == 0 || !is_int(t.ty) {
+            return false;
+        }
+        if t.op == O_OR || t.op == O_XOR || t.op == O_AND {
+            return self.zero_above(b, t.a, d - 1) && self.zero_above(b, t.b, d - 1);
+        }
+        let mut k: u64 = 0;
+        if t.op != O_SHL && t.op != O_LSHR || !const_of(b, t.b, &mut k) || k >= bits as u64 {
+            return false;
+        }
+        if t.op == O_LSHR {
+            return self.zero_above(b, t.a, d - 1);
+        }
+        return shl_fits(b, t, k) && !self.sunk[t.a as usize] && self.carry[t.a as usize] == CARRY_NONE;
     }
 
     // `FOLD_XUSE`, after the other folds: `xuse` per extension, 1 while every use seen takes it extended,
@@ -2574,6 +2633,34 @@ extend Live {
         return false;
     }
 
+    /// `FOLD_ZLANE`: whether load `i` of `b` (its block ending before `end`), a scalar of 4 or 8 bytes with
+    /// one use, folds into that use: a `vinsert` into lane 0 of a 16-byte vector of zeros of its type's
+    /// lanes that folds into nothing, within LDOP_REACH instructions, with no write of memory between. Not a
+    /// load `ldop_user` leaves to the generator for its address.
+    const fn zlane_user(self: &Self, b: &Body, i: u32, end: u32) bool {
+        let t = b.insts[i as usize];
+        let n = type_bytes(t.ty, 8);
+        if t.op != O_LOAD || (t.aux & MEM_VOLATILE) != 0 || !(is_int(t.ty) || is_float(t.ty)) || n != 4 && n != 8 || self.count[i as usize] != 1 || self.pfold[i as usize] || self.reg_param(
+            b,
+            t.a,
+        ) || result_load(b, i, self.ret_regs) {
+            return false;
+        }
+        let mut u = i + 1;
+        // At most LDOP_REACH steps.
+        while u < end && u <= i + LDOP_REACH {
+            let x = b.insts[u as usize];
+            if x.op == O_VINSERT && x.b == i {
+                return x.aux == 0 && type_bytes(x.ty, 8) == 16 && lane_type(x.ty) == t.ty && zero_vec(b, x.a) && !self.pfold[u as usize];
+            }
+            if writes_mem(x) {
+                return false;
+            }
+            u += 1;
+        }
+        return false;
+    }
+
     // Whether 64-bit load `i` of `b` (its block ending before `end`), read twice, is an operand of a 64-bit
     // product and its high half alone (x86-64's one `mul` of the memory gives both), within LDOP_REACH
     // instructions with no write of memory from it to them.
@@ -2646,13 +2733,20 @@ extend Live {
                 u += 1;
                 continue;
             }
-            if x.a == i || x.b == i || x.c == i {
+            if x.op == O_VCMP && (x.a == i || x.b == i) {
+                let o = ast::pick(x.b == i, x.a, x.b);
+                return n == 32 && vcmp_second(x, t.ty, x.a == i) && o != i && !self.pfold[u as usize] && !(is_inst(o) && self.pfold[o as usize]);
+            }
+            // An operation with a memory form reads the load in its two value fields. Any other instruction's
+            // fields may name no value (a load's offset): the load's one use, when it is such an instruction,
+            // is no fold, and the scan ends without one.
+            if self.vop_mem(x, t.ty) && (x.a == i || x.b == i) {
                 // The second operand; the first one too of an integer operation that commutes.
                 let comm = (x.op == O_ADD || x.op == O_AND || x.op == O_OR || x.op == O_XOR) && !is_float(
                     lane_type(t.ty),
                 );
                 let o = ast::pick(x.b == i, x.a, x.b);
-                return self.vop_mem(x, t.ty) && (x.b == i || comm) && o != i && !self.pfold[u as usize] && !(is_inst(o) && self.pfold[o as usize]);
+                return (x.b == i || comm) && o != i && !self.pfold[u as usize] && !(is_inst(o) && self.pfold[o as usize]);
             }
             if writes_mem(x) {
                 return false;
@@ -5237,6 +5331,8 @@ const EDGE_BLOCK: u64 = 8;
 // takes the register for a path it seldom runs saves it at every entry (the scheduler's search for work
 // saves 6 registers in place of 2).
 const SAVE_COST: u64 = 2 * FREQ_ENTRY;
+// The levels of operands `Live::zero_above` follows.
+const ZERO_DEPTH: u32 = 4;
 // The most segments of one register `Live::evict` searches for a holder.
 const EVICT_SCAN: u32 = 64;
 // The most segments one value has (`Live::frame_put`): a register outside the blocks that set the frame
@@ -5542,7 +5638,7 @@ extend Live {
                     if r != REG_NONE {
                         fill(&mut self.lbest, nl, true);
                         cused |= sets.saved(r);
-                        self.seg_put(b, x, dp, r);
+                        self.seg_put(b, caps, sets, x, dp, r);
                     }
                 }
                 if !self.segd[x] && (bound || !whole) {
@@ -5575,7 +5671,7 @@ extend Live {
                 if r != REG_NONE {
                     fill(&mut self.lbest, nl, true);
                     cused |= sets.saved(r);
-                    self.seg_put(b, x, dp, r);
+                    self.seg_put(b, caps, sets, x, dp, r);
                 } else if bound {
                     let _ = self.frame_put(b, w, caps, sets, x as u32, dp, st, own, pinm, keep, stay, whole, &mut cused);
                 } else if !whole {
@@ -5636,13 +5732,13 @@ extend Live {
                 if r != REG_NONE {
                     fill(&mut self.lbest, nl, true);
                     cused |= sets.saved(r);
-                    self.seg_put(b, x, dp, r);
+                    self.seg_put(b, caps, sets, x, dp, r);
                     continue;
                 }
             }
             if br != REG_NONE {
                 cused |= sets.saved(br);
-                self.seg_put(b, x, dp, br);
+                self.seg_put(b, caps, sets, x, dp, br);
                 self.seg_mem[x] = true;
             } else {
                 self.past_put(b, w, caps, sets, x as u32, dp, st, own, pinm, keep, stored, cused);
@@ -5742,7 +5838,7 @@ extend Live {
         }
         let r = self.pick(m, sets, cused, false, pinm);
         fill(&mut self.lbest, nl, true);
-        self.seg_put(b, x as usize, dp, r);
+        self.seg_put(b, caps, sets, x as usize, dp, r);
         self.seg_past[x as usize] = true;
     }
 
@@ -5814,7 +5910,7 @@ extend Live {
         if m != 0 && (!split || self.saves_cost(b) + moved <= moves + ast::pick(fresh, self.save, 0u64)) {
             let r = self.pick(m, sets, *cused, false, pinm);
             fill(&mut self.lbest, nl, true);
-            self.seg_put(b, x as usize, dp, r);
+            self.seg_put(b, caps, sets, x as usize, dp, r);
             self.seg_past[x as usize] = true;
             return true;
         }
@@ -5830,11 +5926,11 @@ extend Live {
         for i in 0..nl {
             self.lbest[i] = !self.after[self.order[self.lblk[i] as usize] as usize];
         }
-        self.seg_put(b, x as usize, dp, rout);
+        self.seg_put(b, caps, sets, x as usize, dp, rout);
         for i in 0..nl {
             self.lbest[i] = !self.lbest[i];
         }
-        self.seg_put(b, x as usize, dp, rin);
+        self.seg_put(b, caps, sets, x as usize, dp, rin);
         *cused |= sets.saved(rin);
         return true;
     }
@@ -6259,7 +6355,8 @@ extend Live {
     // the registers of the parameters the terminator's edges write, but of those that take it (the edge
     // then moves nothing, and the register holds one value). A parameter in its own block (`dp`): at the
     // end of each block that enters it the register is free, or holds the argument that edge passes it;
-    // no other argument of that terminator is in it, which the moves still read.
+    // no other argument of that terminator is in it, which the moves still read; and that block has room
+    // for it, over all of itself (`addable`) or at its terminator alone (`edge_room`).
     const fn room(
         self: &mut Self,
         b: &Body,
@@ -6423,13 +6520,35 @@ extend Live {
                     }
                 }
             }
-            m &= ~((self.thru[pp as usize] | self.part[d as usize] | pins) & ~mine | others & ~mine) & self.addable(
+            m &= ~((self.thru[pp as usize] | self.part[d as usize] | pins) & ~mine | others & ~mine) & (self.addable(
                 pp,
                 caps,
                 sets,
-            );
+            ) | self.edge_room(pp, d, sets));
         }
         return m;
+    }
+
+    // The registers a parameter may hold at the terminator alone (position `d`) of the block at layout
+    // position `pp`, one that enters the parameter's block and has no room for one more home (`addable`):
+    // the general ones, while the terminator keeps its own need (`tcap`) beside the block's homes and two
+    // registers for each such parameter, this one too (the register, and the temporary that holds its
+    // argument until the edge's moves). A rare block whose one instruction reads many registers then
+    // takes no register from the value its edge passes on: its temporaries hold the register before the
+    // terminator (`seg_put` leaves it out of `bmask`), a temporary that lives on leaves it there, and the
+    // edge's moves write it.
+    const fn edge_room(self: &Self, pp: u32, d: u32, sets: Sets) u64 {
+        if self.tcap.len() != self.order.len() {
+            return 0;
+        }
+        let g = sets.xc | sets.xs | sets.xw | sets.xa;
+        let homes = (self.bmask[pp as usize] | self.part[d as usize]) & g;
+        let alone = self.part[d as usize] & ~self.bmask[pp as usize] & g;
+        return if homes.count_ones() as u32 + alone.count_ones() as u32 + 2 <= self.tcap[pp as usize] {
+            sets.xc | sets.xs
+        } else {
+            0
+        };
     }
 
     // The register an unplaced parameter of the signature, or a part of one, arrives in (`arrival`, one
@@ -6876,7 +6995,7 @@ extend Live {
     // Value `x` holds register `r` through the blocks of `lblk` that `lbest` keeps: one more segment of
     // it (`seg_*`, `gpool`, `vseg`, `vnext`), and the positions the register is its own (`thru`, `part`,
     // `bmask`; a parameter's too at the end of each block that enters its own).
-    fn seg_put(self: &mut Self, b: &Body, x: usize, dp: u32, r: u8) {
+    fn seg_put(self: &mut Self, b: &Body, caps: Caps, sets: Sets, x: usize, dp: u32, r: u8) {
         let ni = b.insts.len();
         let nl = self.lblk.len();
         let bit = 1u64 << r as u64;
@@ -6927,10 +7046,31 @@ extend Live {
             let pp = self.pos[self.preds[i as usize] as usize];
             if pp != NONE {
                 self.part[2 * self.base[pp as usize + 1] as usize - 1] |= bit;
-                self.bmask[pp as usize] |= bit;
+                // A block with no room for one more home (`edge_room` gave the register): its temporaries
+                // take the register before the terminator.
+                if (self.addable(pp, caps, sets) & bit) != 0 {
+                    self.bmask[pp as usize] |= bit;
+                }
             }
         }
     }
+}
+
+/// Whether lane comparison `x` of vectors of type `ty` reads its operand (the first one when `first`) as
+/// the second operand of its instruction, the one a VEX form reads in memory: a float order and a signed
+/// integer order read there the operand their condition puts second (`gt` and `ge` of floats, `lt` and
+/// `ge` of integers swap the two), an equality or an inequality either one. An unsigned order reads
+/// neither: it flips both operands' sign bits first.
+pub(package) const fn vcmp_second(x: Inst, ty: u8, first: bool) bool {
+    let c = x.aux;
+    if is_float(lane_type(ty)) {
+        let order = c == C_OLT || c == C_OGT || c == C_OLE || c == C_OGE;
+        return !order || first == (c == C_OGT || c == C_OGE);
+    }
+    if c == C_EQ || c == C_NE {
+        return true;
+    }
+    return c < C_ULT && first == (c == C_SLT || c == C_SGE);
 }
 
 /// Whether vector operation `t` (`O_VOP`) is a reduction, which computes in place over temporaries
@@ -8150,6 +8290,27 @@ const fn bounded_side(b: &Body, c: Value, side: Value, on_true: bool) bool {
         return q.aux == C_ULT && kk <= m + 1 || q.aux == C_ULE && kk <= m;
     }
     return q.aux == C_UGT && kk <= m || q.aux == C_UGE && kk <= m + 1;
+}
+
+/// Whether left shift `t` of `b` by the constant `k` leaves zeros above its type's bits: its operand is a
+/// zero extension whose source bits and `k` fit the type. The bits of a lane comparison are one per lane
+/// of its vectors, whatever its type's.
+pub(package) const fn shl_fits(b: &Body, t: Inst, k: u64) bool {
+    if !is_inst(t.a) || b.insts[t.a as usize].op != O_ZEXT {
+        return false;
+    }
+    let src = b.insts[t.a as usize].a;
+    let mut fb = word_bits(b.type_of(src));
+    if is_inst(src) {
+        let c = b.insts[src as usize];
+        let code = (c.aux & VOP_CODE) as u32;
+        if c.op == O_VOP && code >= core::OP_CMP_LANES && code < core::OP_CHOOSE_LANES && c.b != 0 && is_vec(
+            b.type_of(b.pool[c.a as usize]),
+        ) {
+            fb = fb.min(lanes(b.type_of(b.pool[c.a as usize])));
+        }
+    }
+    return fb != 0 && fb as u64 + k <= word_bits(t.ty) as u64;
 }
 
 /// Whether `v` of `b` is an integer constant; its bits in `out`.

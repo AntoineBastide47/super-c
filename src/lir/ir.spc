@@ -453,9 +453,9 @@ pub(package) const fn small_bytes(b: &Body, v: Value) bool {
 }
 
 /// Whether integer vector `v` of `b` is a lane mask, each lane all ones or 0: a comparison's, an `and`, `or`
-/// or `xor` of masks, a mask's sign extension or truncation, a mask read as narrower lanes (a cast), the
-/// even or odd lanes of two masks (`vunzip`), or a mask's low or high lanes interleaved with themselves
-/// (`vziplo`, `vziphi`) as lanes twice as wide, within `depth` of them.
+/// or `xor` of masks, a mask's complement, sign extension or truncation, a mask read as narrower lanes (a
+/// cast), the even or odd lanes of two masks (`vunzip`), or a mask's low or high lanes interleaved with
+/// themselves (`vziplo`, `vziphi`) as lanes twice as wide, within `depth` of them.
 pub(package) fn lane_mask(b: &Body, v: Value, depth: u32) bool {
     if (v & (VPARAM | VFLAG)) != 0 || v == VNONE {
         return false;
@@ -467,7 +467,7 @@ pub(package) fn lane_mask(b: &Body, v: Value, depth: u32) bool {
     if depth == 0 {
         return false;
     }
-    if (t.op == O_SEXT || t.op == O_TRUNC) && is_vec(t.ty) {
+    if (t.op == O_SEXT || t.op == O_TRUNC || t.op == O_NOT) && is_vec(t.ty) {
         return lane_mask(b, t.a, depth - 1);
     }
     if t.op == O_VUNZIP && is_vec(t.ty) {
@@ -570,7 +570,11 @@ pub(package) const fn mask_cmp(b: &Body, m: Value) Option<(u16, Value, Value)> {
     if (m & (VPARAM | VFLAG)) != 0 || m == VNONE {
         return None;
     }
-    let t = b.insts[m as usize];
+    return mask_cmp_of(b, b.insts[m as usize]);
+}
+
+/// `mask_cmp` of instruction `t` of `b`.
+pub(package) const fn mask_cmp_of(b: &Body, t: Inst) Option<(u16, Value, Value)> {
     let code = (t.aux & VOP_CODE) as u32;
     if t.op != O_VOP || t.b != 2 || t.c != VNONE || code < core::OP_SIMD + core::SIMD_CMP_EQ as u32 || code > core::OP_SIMD + core::SIMD_CMP_GE as u32 {
         return None;
@@ -1336,7 +1340,9 @@ pub(package) const VOP_SIGNED: u16 = 256;
 /// A conversion's result lanes are signed; for a `SIMD_*` operation, the result's lanes (for
 /// `cast_changed`, its cast result operand's).
 pub(package) const VOP_DSIGNED: u16 = 512;
-/// A float to integer conversion that does not saturate: the lanes are not NaN and fit.
+/// A float to integer conversion that does not saturate: the lanes are not NaN and fit. A
+/// `SIMD_SWIZZLE_ZERO` whose every index is below the lanes, and a `SIMD_COMPRESS_STORE` whose count
+/// fits the slice from its start, so that the generator checks nothing (`lir::lower` `compress_chunks`).
 pub(package) const VOP_UNCHECKED: u16 = 1024;
 /// A float SIMD_MIN or SIMD_MAX that computes C's `fmin` or `fmax` per lane (the vectorized call): a lane
 /// with a signaling NaN gives what the target's scalar instruction gives, as the call (arm64 `fminnm`). A
@@ -2549,6 +2555,13 @@ pub(package) struct Package {
     /// (`target::table::Isa`), 0 for no bound: the loop vectorizer interleaves fewer copies of reductions
     /// several registers wide.
     pub(package) vec_accs: u32,
+    /// The vector registers the native generator gives the values that live past their block
+    /// (`target::table::Isa.vector_homes`; 0: no bound), those of a body with a call that returns
+    /// (`vector_homes_calls`), and the registers it keeps beside them for a block's own values
+    /// (`vector_temps`): partial unrolling keeps its loop's values within them (`lir::loops` `split_plan`).
+    pub(package) vec_homes: u32,
+    pub(package) vec_homes_call: u32,
+    pub(package) vec_temps: u32,
     /// The lane sizes whose saturating sums and differences (`SIMD_SAT_ADD`, `SIMD_SAT_SUB`) the native
     /// backend computes in registers (`target::table::Isa`), a bit per size in bytes (1, 2, 4): the loop
     /// vectorizer computes a saturating sum's idiom at the narrow lanes (`lir::loops`).
@@ -2632,13 +2645,12 @@ pub(package) struct Package {
     /// (`target::table::Isa`, x86-64's PMOVMSKB): an unbounded scan finds the lane that leaves by them
     /// (`lir::loops::scan_bits`), else by a nibble a byte (`lir::loops::nibbles`).
     pub(package) mask_bits: bool,
+    /// The native backend makes the bits of a lane comparison in an operation no longer than the masks'
+    /// AND and sum (`target::table::Isa`): `lir::opt` `mask_sum` leaves such bits whole.
+    pub(package) cmp_bits: bool,
     /// The native backend inserts a scalar into any lane of a vector in a register (`target::table::Isa`):
     /// else an unchecked gather builds its vector by interleaves of splats (`lir::opt` `gather_lanes`).
     pub(package) lane_insert: bool,
-    /// The vector register bytes (`Cpu.vector`) of the bodies where the native backend gathers every lane
-    /// of a vector in one instruction (`target::table::Isa`; 0: none): `lir::opt` `gather_lanes` leaves
-    /// such a gather whole.
-    pub(package) gather_bytes: u32,
     /// The native backend reads or writes one lane of a vector at an address in one instruction
     /// (`target::table::Isa`): else `lir::opt` `lane0_access` makes a masked access of lane 0 alone the
     /// lane's scalar load or store.
@@ -2803,6 +2815,9 @@ extend Package {
             vops: 0,
             vec_mulh: 7,
             vec_accs: 0,
+            vec_homes: 0,
+            vec_homes_call: 0,
+            vec_temps: 0,
             vec_sat: 7,
             vec_absd: 7,
             vec_sumw: 0x8CE,
@@ -2826,8 +2841,8 @@ extend Package {
             align_loops: false,
             fit_lines: false,
             mask_bits: false,
+            cmp_bits: false,
             lane_insert: true,
-            gather_bytes: 0,
             lane_mem: false,
             vminnum: VMIN_EXACT,
             isa: "",

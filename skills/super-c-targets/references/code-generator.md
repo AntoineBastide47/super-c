@@ -96,7 +96,8 @@ set first: it states the value, register and frame model.
      leaves a parameter of the signature (`arr`).
    - Pass the register sets (`Sets`: callee-saved, caller-saved, the caller-saved ones that pass
      arguments too, the arrival registers a quiet parameter may keep, x86-64's upper vector registers,
-     the ones to give out first), the counts each block may hold (`Caps`, `Live.jcap`, `scap`), per
+     the ones to give out first), the counts each block may hold (`Caps`, `Live.jcap`, `scap`; x86-64
+     also `Live.tcap`, the count at each block's terminator by the terminator's own need), per
      signature parameter the registers it arrives in (`arr`), and the call tables: fill `Live.cfirst`
      and `clast` before `assign` (per block, the first and last call that writes the caller-saved
      registers; `wfirst` and `wlast` for the argument registers; `vfirst` and `vlast` for the vector
@@ -109,7 +110,16 @@ set first: it states the value, register and frame model.
      an edge into such a block from one that does not hold it loads it. A span is kept when the loads
      it saves run more often than the edges that enter it; a load on one of a terminator's several
      edges weighs `EDGE_BLOCK` times (a block of its own that jumps on), and a late edge's stub loads
-     nothing, so no span starts there. A value that finds no register over all of its blocks may take
+     nothing, so no span starts there. The weight also keeps the values that enter registers on one
+     branch edge few: the plan has no count of the registers an edge's moves hold at a terminator,
+     and a lower weight for an edge into the next block made the x86-64 generator run out of
+     registers there (`every register is locked`). A block parameter's register is the
+     parameter's over each whole block that enters its block, so that the argument is made in
+     it; where such a block has no room for one more home (a rare block whose one instruction
+     reads many registers), the parameter takes the register at that block's terminator alone
+     (`Live::edge_room`, by `tcap`): the block's temporaries hold it before, and the edge's moves
+     write it. Without this a value two arms pass on had no register when one arm was full, and
+     the fast path added it from the stack. A value that finds no register over all of its blocks may take
      one from a holder that is idle in those blocks (`Live::evict`: the holder lives through them and
      reads nothing there); the holder then keeps a stack home and is loaded on the edges back into
      its other blocks.
@@ -265,7 +275,9 @@ section symbol (`ob::ORel.part`: no global symbol a shared object could interpos
   element (MOVI, DUP) and loads any other of 16 bytes (ADRP, LDR q of `const_sym`'s data). A comparison
   with 0 of the `or` of a vector's lanes tests the register (`lv::FOLD_ANY`: `pmovmskb` of a lane mask;
   with SSE4.1 `ptest` of any integer vector, `lv::FOLD_ANY_BITS`). With SSE4.1 a product of 32-bit lanes
-  reads such a constant or a folded load as its memory operand (`lv::FOLD_VMUL`, `pmulld x, [m]`).
+  reads such a constant or a folded load as its memory operand (`lv::FOLD_VMUL`, `pmulld x, [m]`). A
+  scalar load of 4 or 8 bytes that only a `vinsert` into lane 0 of a 16-byte vector of zeros reads is that
+  insert's load (`lv::FOLD_ZLANE`, x86-64: `movss`, `movq` from memory clear the other lanes).
 - Further vector register forms: slides of two vectors' lanes in a row (`lv::lane_slide`: arm64 EXT;
   x86-64 PALIGNR with SSSE3, else PSLLDQ, PSRLDQ and POR, 32 bytes VPERM2I128 and VPALIGNR); widening
   products (`O_VMULW`: arm64 SMULL, UMULL and their `2` forms; x86-64 PMULUDQ, PMULDQ with SSE4.1, of
@@ -273,7 +285,9 @@ section symbol (`ob::ORel.part`: no global symbol a shared object could interpos
   SSSE3, `pshufb_shuffle`, each 16 bytes looked up in their own on 32 and 64 bytes); bit operations per
   `Isa.vector_bits` (arm64 CNT and UADDLP, CLZ, REV16, REV32, REV64; x86-64 a parallel bit count,
   PSHUFLW, PSHUFHW and word shifts for byte swaps, VPLZCNTD and VPLZCNTQ with AVX-512 CD and VL); the bits
-  of a byte lane mask (x86-64 PMOVMSKB, `Isa.mask_bits`). Folds: `lv::FOLD_VMLA`, a product or widening
+  of a byte lane mask (x86-64 PMOVMSKB, `Isa.mask_bits`). A widening sum whose accumulator is a vector of zeros (`ir::zero_vec`) is its operand's sums alone
+  in every generator, and zeros that such sums alone read fold into them (`Live::folds`: no register, no
+  code). Folds: `lv::FOLD_VMLA`, a product or widening
   product with one use that a sum or difference reads accumulates into it (arm64 MLA, MLS, SMLAL, UMLAL,
   SMLSL, UMLSL), and a right shift by an immediate into a sum (USRA, SSRA); `lv::FOLD_ADDSUB`, a lane
   select by an even-lanes mask of a float difference and sum is x86-64's `addsubps` or `addsubpd` (SSE3;
@@ -295,7 +309,13 @@ section symbol (`ob::ORel.part`: no global symbol a shared object could interpos
   of its own. `Live::view` names, per such instruction, the value it is a view of: a truncation, a
   cast between a pointer and an integer no wider, a pointer's copy (`ptradd` of nothing), a cast
   between two vectors of one size (the lanes' bits as they are, in the same home), and a zero
-  extension of a load or of a zero extension. The view has that value's index (`Live::vix`), so it
+  extension of a value whose register holds zeros above its bits (`Live::zero_above`): a load, a
+  zero extension, an `or`, `xor` or `and` of two such values, a right shift of one by a constant, a
+  left shift by a constant of a zero extension whose source bits and the count fit the type
+  (`lv::shl_fits`; a lane comparison's bits count one per lane). A narrow value and its extension
+  are then one value across a branch, not two. The generator still extends where its own record
+  (`Va.clean`) does not show the zeros, so mark `clean` where an emitter leaves them (x86-64: a
+  mask's bits, a shift by a constant that fits). The view has that value's index (`Live::vix`), so it
   has no register, no home and no range; `Live::uses_at` lists the value for each read of the view
   (`Live::seen`, `Live::arg` for an edge's argument), and the value lives to the view's last read. A
   generator emits nothing for the instruction and reads the operand's register at the view's type.

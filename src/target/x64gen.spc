@@ -124,6 +124,24 @@ const VSAVE_WIN: u64 = 0xFFC00000; // xmm6..xmm15
 // (`lv::Sets.vu`), of values whose instructions all have EVEX forms (`Gen.vlow`).
 const VUPPER: u64 = 0xFFFF00000000;
 
+// The VEX opcode map and opcode of the minimum of integer lanes of `lb` (8 to 32) bits, signed with `sg`:
+// pminsw, pminub (0F EA, DA); pminsb, pminsd, pminuw, pminud (0F38 38..3B). The maximum is 4 above.
+const fn pmin_code(sg: bool, lb: u32) (u32, u32) {
+    return if lb == 16 && sg {
+        (1, 0xEA)
+    } else if lb == 8 && !sg {
+        (1, 0xDA)
+    } else if lb == 8 {
+        (2, 0x38)
+    } else if lb == 32 && sg {
+        (2, 0x39)
+    } else if lb == 16 {
+        (2, 0x3A)
+    } else {
+        (2, 0x3B)
+    };
+}
+
 // `Gen::bytes_only` follows at most this many logic operations.
 const BYTES_DEPTH: u32 = 3;
 
@@ -2160,9 +2178,11 @@ extend Gen {
             }
         }
         let most = self.xfix.count_ones() as u32 + self.xalloc.count_ones() as u32 - nd;
-        // Per block, the registers its own largest need leaves (`Live::jcap`), and its first and last call
-        // that writes the caller-saved homes (`cpre`; `lv::Live::cfirst`, `clast`).
+        // Per block, the registers its own largest need leaves (`Live::jcap`) and those its terminator's
+        // need leaves (`Live::tcap`), and its first and last call that writes the caller-saved homes (`cpre`;
+        // `lv::Live::cfirst`, `clast`).
         self.cr.lv.jcap.truncate(0);
+        self.cr.lv.tcap.truncate(0);
         self.cr.lv.cfirst.truncate(0);
         self.cr.lv.clast.truncate(0);
         self.cr.lv.vfirst.truncate(0);
@@ -2171,6 +2191,7 @@ extend Gen {
             let k = self.cr.lv.order[p] as usize;
             let bk = b.blocks[k];
             let mut bn: u32 = 4;
+            let mut tn: u32 = 4;
             let mut calls = false;
             let mut cf = NONE;
             let mut cl = NONE;
@@ -2178,7 +2199,9 @@ extend Gen {
             let mut vl = NONE;
             for i in bk.start..bk.start + bk.len {
                 let ni = self.need(i);
-                bn = bn.max(ni + ast::pick(k == 0 && !calls, pins, 0));
+                // The terminator's, the last one.
+                tn = 4u32.max(ni + ast::pick(k == 0 && !calls, pins, 0));
+                bn = bn.max(tn);
                 calls = calls || Gen::clobbers(b, b.insts[i as usize]);
                 if self.cpre[i as usize + 1] != self.cpre[i as usize] {
                     cf = ast::pick(cf == NONE, i, cf);
@@ -2192,6 +2215,7 @@ extend Gen {
             self.cr.lv.vfirst.push(vf);
             self.cr.lv.vlast.push(vl);
             self.cr.lv.jcap.push(self.xfix.count_ones() as u32 + self.xalloc.count_ones() as u32 - bn);
+            self.cr.lv.tcap.push(self.xfix.count_ones() as u32 + self.xalloc.count_ones() as u32 - tn);
             self.cr.lv.cfirst.push(cf);
             self.cr.lv.clast.push(cl);
         }
@@ -2786,8 +2810,9 @@ extend Gen {
     }
 
     // Whether `t` is an unchecked gather of every lane (a constant mask) that one VGATHER computes (AVX2,
-    // in no AVX-512 body: `target::table::Isa.gather_bytes`): a vector of 16 or 32 bytes of 4- or 8-byte
-    // lanes, the indexes of the lanes' width. `lir::opt` `gather_lanes` leaves it whole.
+    // in no AVX-512 body): a vector of 16 or 32 bytes of 4- or 8-byte lanes, the indexes of the lanes'
+    // width. The optimizer loads a gather's lanes one by one (`lir::opt` `gather_lanes`), so this serves
+    // a body it did not run on.
     const fn gather_reg(self: &Self, t: Inst) bool {
         let code = (t.aux & VOP_CODE) as u32;
         if t.op != O_VOP || code != core::OP_SIMD + core::SIMD_GATHER_UNCHECKED as u32 || t.b != 4 || !self.avx || self.z512 || !is_vec(
@@ -3968,7 +3993,7 @@ extend Gen {
         }
         self.cr.lv.three = true;
         self.cr.lv.two = true;
-        self.cr.lv.fold_ops = lv::FOLD_VIEW | lv::FOLD_CMP | lv::FOLD_TST | lv::FOLD_UBFX | lv::FOLD_RMW | lv::FOLD_ROT | lv::FOLD_ROT_NARROW | lv::FOLD_LEA | lv::FOLD_SHAMT | lv::FOLD_SHAMT_EXT | lv::FOLD_BLEN | lv::FOLD_CARRY | lv::FOLD_FSEL | lv::FOLD_LDOP | lv::FOLD_ANY | lv::FOLD_VSHIMM | lv::FOLD_XADDR | lv::FOLD_BRCONJ | lv::FOLD_TRUNC | lv::FOLD_ADC | lv::FOLD_PAIR | lv::FOLD_LANE | lv::FOLD_LANE0 | lv::FOLD_XBFX_EXT | lv::FOLD_ZSHL | lv::FOLD_VSAD | lv::FOLD_VCMEM | if self.avx {
+        self.cr.lv.fold_ops = lv::FOLD_VIEW | lv::FOLD_CMP | lv::FOLD_TST | lv::FOLD_UBFX | lv::FOLD_RMW | lv::FOLD_ROT | lv::FOLD_ROT_NARROW | lv::FOLD_LEA | lv::FOLD_SHAMT | lv::FOLD_SHAMT_EXT | lv::FOLD_BLEN | lv::FOLD_CARRY | lv::FOLD_FSEL | lv::FOLD_LDOP | lv::FOLD_ANY | lv::FOLD_VSHIMM | lv::FOLD_XADDR | lv::FOLD_BRCONJ | lv::FOLD_TRUNC | lv::FOLD_ADC | lv::FOLD_PAIR | lv::FOLD_LANE | lv::FOLD_LANE0 | lv::FOLD_XBFX_EXT | lv::FOLD_ZSHL | lv::FOLD_VSAD | lv::FOLD_VCMEM | lv::FOLD_ZLANE | if self.avx {
             lv::FOLD_ANY_WIDE | lv::FOLD_VSHIMM_WIDE | lv::FOLD_VLDOP
         } else {
             0
@@ -5801,13 +5826,37 @@ extend Gen {
             return icond(t.aux);
         }
         // A folded truncation's low bits are its source's (`lv::FOLD_TRUNC`), which the sized compare reads.
-        let ra = self.reg(self.cr.narrow_src(t.a));
+        let na = self.cr.narrow_src(t.a);
+        let nb = self.cr.narrow_src(t.b);
         let mut k: i32 = 0;
         let imm = self.imm32_of(t.b, bits, &mut k);
+        // An operand of 32 or 64 bits that only memory holds (a stack parameter, a spilled value): the
+        // compare reads it there, as an operation does (`int_op`), and no register takes it.
+        let mb = !imm && bits >= 32 && self.mem_home(nb) && !self.mem_home(na);
+        if mb || !imm && bits >= 32 && self.mem_home(na) && !self.mem_home(nb) {
+            let (m, o) = if mb {
+                (nb, na)
+            } else {
+                (na, nb)
+            };
+            let ro = self.reg(o);
+            let mv = self.cr.va[self.cr.vx(m) as usize];
+            let at = x::at(ast::pick(mv.home == H_SLOT, x::RSP, self.fb), mv.off);
+            self.zero_for(zi, ro, NOREG);
+            if mb {
+                self.c.alu_rm(x::CMP, sz, ro, at);
+            } else {
+                self.c.alu_mr(x::CMP, sz, at, ro);
+            }
+            self.cmp_at = NONE;
+            self.held_end = NONE;
+            return icond(t.aux);
+        }
+        let ra = self.reg(na);
         let rb = if imm {
             NOREG
         } else {
-            self.reg(self.cr.narrow_src(t.b))
+            self.reg(nb)
         };
         // The `add`, `sub`, `and`, `or` or `xor` just emitted set ZF from this register.
         let z = self.zf;
@@ -6529,6 +6578,13 @@ extend Gen {
                 }
                 let src = lv::shl_source(self.cr.b(), &self.cr.lv.pfold, t.a);
                 let ra = self.reg(src);
+                // The bits above a narrow type stay 0 after a right shift of the value extended by zeros, and
+                // after a left shift of a zero extension that fits the type (`lv::shl_fits`).
+                let fits = op == O_SHL && self.cr.va[self.cr.vx(src) as usize].clean && !self.cr.narrow(src) && lv::shl_fits(
+                    self.cr.b(),
+                    t,
+                    kk,
+                );
                 let rd = if small && op != O_SHL {
                     let r = self.def(i);
                     self.c.ext(bits / 8, 4, op == O_ASHR, r, ra);
@@ -6537,6 +6593,9 @@ extend Gen {
                     self.def_from(i, src, ra)
                 };
                 self.c.shift_ri(sop, sz, rd, kk as u32);
+                if small && (op == O_LSHR || fits) {
+                    self.cr.va.index_mut(i as usize).clean = true;
+                }
                 return true;
             }
             let amt = lv::shift_amount(self.cr.b(), &self.cr.lv.pfold, t.b);
@@ -7070,7 +7129,7 @@ extend Gen {
             }
             if op == O_BITCAST && in_vreg(from) && type_bytes(from, 8) == 8 && is_int(to) && type_bytes(to, 8) == 8 {
                 // An 8-byte vector in an xmm register as an integer: MOVQ.
-                let ra = self.reg(t.a);
+                let ra = self.vec_use(t.a, self.vs0);
                 let rd = self.def(i);
                 self.c.movd_from_x(8, rd, ra - V0);
                 return true;
@@ -12325,7 +12384,9 @@ extend Gen {
     // Lane comparison `c` (a `C_*` condition) of vectors `a` and `b` in xmm registers (float lanes, or
     // integer ones below 8 bytes) into the lane masks of vector `i`, else (`i` NONE) of a temporary register:
     // `cmpps`/`cmppd` (`gt` and `ge` swapped), `pcmpeq`/`pcmpgt` (an unsigned order with the sign bits
-    // flipped; `ne`, `ge` and `le` inverted). The register.
+    // flipped; `ne`, `ge` and `le` inverted). A `ge` or `le` whose lanes' minimum is one instruction
+    // (`lane_ext`: unsigned bytes and signed words, every lane with SSE4.1 or AVX) is that minimum and one
+    // `pcmpeq` (`x <= y` is `min(x, y) == x`): no sign flip and no inversion. The register.
     fn sse_mask(self: &mut Self, i: u32, c: u16, a: Value, b: Value) u8 {
         let vt = self.cr.vt(a);
         let lt = lane_type(vt);
@@ -12368,6 +12429,20 @@ extend Gen {
             self.c.vmov(rd - V0, rx - V0);
             self.c.sse_rr((lt == T_F64) as u32 * 0x66, 0x0FC2, rd - V0, ry - V0);
             self.c.byte(imm);
+            return rd;
+        }
+        let sg = c == C_SGE || c == C_SLE;
+        if (sg || c == C_UGE || c == C_ULE) && (self.avx || self.cpu.sse41 || eb == 1 && !sg || eb == 2 && sg) {
+            // The operands are `x <= y` (a `ge` changed places). The minimum goes where `x` stays readable.
+            let m = if rd == rx {
+                self.tmp(true)
+            } else {
+                rd
+            };
+            self.c.vmov(m - V0, rx - V0);
+            self.lane_ext(true, sg, eb * 8, false, m - V0, m - V0, ry - V0);
+            let other = ast::pick(rd == rx, m, rx);
+            self.c.sse_rr(0x66, 0x0F74 + eb.trailing_zeros() as u32, rd - V0, other - V0);
             return rd;
         }
         let eq = c == C_EQ || c == C_NE;
@@ -12469,6 +12544,11 @@ extend Gen {
         };
         if n < all {
             self.c.alu_ri(x::AND, 4, rd, ((1u32 << n) - 1) as i32);
+        }
+        // A bit per lane and zeros above them, but the 8 lanes of 2 bytes packed twice, whose bits repeat
+        // above the type's.
+        if eb != 2 || n < all {
+            self.cr.va.index_mut(i as usize).clean = true;
         }
     }
 
@@ -12606,14 +12686,16 @@ extend Gen {
 
     // Whether lane access `t` (`O_VEXTRACT`, `O_VINSERT`) has an SSE2 register form (`vlane`): a lane out
     // of an xmm register but a byte; an f32 into lane 0, an f64 into either lane, a 16-bit lane; with SSE4.1
-    // a 4- or 8-byte integer lane (PINSRD, PINSRQ).
+    // a 4- or 8-byte integer lane (PINSRD, PINSRQ); a load that folds into lane 0 of zeros (`lv::FOLD_ZLANE`).
     const fn lane_reg(self: &Self, t: Inst) bool {
         if t.op == O_VEXTRACT {
             return in_vreg(self.cr.vt(t.a)) && type_bytes(t.ty, 8) >= 2;
         }
         let lt = lane_type(t.ty);
         let wide_int = self.cpu.sse41 && is_int(lt) && type_bytes(lt, 8) >= 4 && type_bytes(t.ty, 8) == 16;
-        return in_vreg(t.ty) && (lt == T_F32 && t.aux == 0 || lt == T_F64 || type_bytes(lt, 8) == 2 || wide_int);
+        return in_vreg(t.ty) && (lt == T_F32 && t.aux == 0 || lt == T_F64 || type_bytes(lt, 8) == 2 || wide_int || self.ld_folded(
+            t.b,
+        ));
     }
 
     // Lane access `t` (lane `t.aux`) into `i`. Out of an xmm register (`lane_reg`): the lane moved to lane 0
@@ -12668,6 +12750,17 @@ extend Gen {
         }
         let lt = lane_type(t.ty);
         let eb = type_bytes(lt, 8);
+        if self.ld_folded(t.b) {
+            // The lane's load into zeros (`lv::FOLD_ZLANE`): MOVSS or MOVQ from memory clears the other lanes.
+            let l = self.cr.b().insts[t.b as usize];
+            let mut rs: u32 = NONE;
+            let mut radd: i64 = 0;
+            let m = self.mem_at(l.a, l.c as i32, &mut rs, &mut radd);
+            let rd = self.vec_def(i) - V0;
+            self.c.vload(eb, rd, m);
+            self.mem_rel(rs, radd);
+            return;
+        }
         if !reg {
             let (sb, so) = self.mloc(t.a);
             let rs = self.reg(t.b);
@@ -12703,6 +12796,27 @@ extend Gen {
         } else {
             self.c.sse_rr(0x66, 0x0F14, rd, rs - V0);
         }
+    }
+
+    // Whether `v` is the unzip of two lane masks of 4-byte lanes in ymm registers (`vunzip`'s pack) whose one
+    // reader is their truncation to bytes, the next instruction: the unzip leaves the quarters as its pack made them
+    // (no `vpermq`), and the truncation's pack and one `vpermd` put the 16 bytes in order (`vconv_ymm`):
+    // three shuffles for the four of the two operations apart.
+    const fn mask_pair(self: &Self, v: Value) bool {
+        if v == VNONE || (v & (VPARAM | VFLAG)) != 0 {
+            return false;
+        }
+        let b = self.cr.b();
+        let t = b.insts[v as usize];
+        if t.op != O_VUNZIP || t.aux != 0 || t.ty != vec_type(T_I16, 16) || !self.in_reg(t.ty) || self.cr.lv.count[v as usize] != 1 || !self.mask_view(
+            t.a,
+            2,
+        ) || !self.mask_view(t.b, 2) {
+            return false;
+        }
+        // The lowering makes the two one after the other; the one use is then in the unzip's block.
+        let ut = b.insts[v as usize + 1];
+        return ut.op == O_TRUNC && ut.a == v && ut.ty == vec_type(T_I8, 16) && self.conv_reg(ut);
     }
 
     // Whether vector `v` of `eb`-byte lanes is a lane mask of lanes twice as wide read as its own (a cast):
@@ -12798,6 +12912,10 @@ extend Gen {
             } else if self.mask_view(t.a, eb) && self.mask_view(t.b, eb) {
                 // Lane masks of lanes twice as wide: the pack alone narrows them.
                 self.c.vex_rr(0x66, 1, ast::pick(eb == 1, 0x63u32, 0x6Bu32), false, true, rd, rx, ry);
+                // Its one reader packs again and orders the bytes itself (`mask_pair`).
+                if self.mask_pair(i) {
+                    return;
+                }
             } else {
                 let s = self.tmp(true) - V0;
                 let sh: u32 = ast::pick(eb == 1, 0x71, 0x72);
@@ -12928,38 +13046,84 @@ extend Gen {
         } else {
             c == C_SLT || c == C_SGE || c == C_ULT || c == C_UGE
         };
-        let (xv, yv) = if swap {
+        let (xv0, yv0) = if swap {
             (b, a)
         } else {
             (a, b)
         };
+        // An operand load folded into the comparison (`lv::FOLD_VLDOP`, `lv::vcmp_second`) is the one read
+        // in memory, the second: the first one of a condition that commutes changes places.
+        let (xv, yv) = if self.ld_folded(xv0) {
+            (yv0, xv0)
+        } else {
+            (xv0, yv0)
+        };
+        let mem = self.ld_folded(yv);
         let rx = self.vec_use(xv, self.vs0) - V0;
-        let ry = self.vec_use(yv, self.vs1) - V0;
+        let ry = if mem {
+            0
+        } else {
+            self.vec_use(yv, self.vs1) - V0
+        };
         let rd = if i == NONE {
             self.tmp(true)
         } else {
             self.vec_def(i)
         } - V0;
-        if fl {
-            let imm: u32 = if c == C_OEQ {
-                0
-            } else if c == C_OLT || c == C_OGT {
-                1
-            } else if c == C_OLE || c == C_OGE {
-                2
-            } else {
-                4
-            };
-            self.c.vex_rr((lt == T_F64) as u32 * 0x66, 1, 0xC2, false, l, rd, rx, ry);
-            self.c.byte(imm);
-            return rd;
-        }
         let eq = c == C_EQ || c == C_NE;
         let (mm, opc) = if eb == 8 {
             (2u32, ast::pick(eq, 0x29u32, 0x37u32))
         } else {
             (1u32, ast::pick(eq, 0x74u32, 0x64u32) + eb.trailing_zeros() as u32)
         };
+        let imm: u32 = if c == C_OEQ {
+            0
+        } else if c == C_OLT || c == C_OGT {
+            1
+        } else if c == C_OLE || c == C_OGE {
+            2
+        } else {
+            4
+        };
+        let sg = c == C_SGE || c == C_SLE;
+        if !fl && eb < 8 && (sg || c == C_UGE || c == C_ULE) {
+            // The operands are `x <= y` (a `ge` changed places), which is `min(x, y) == x`: one minimum
+            // (`pmin_code`) and one equality, no sign flip and no inversion.
+            let o = self.vs1 - V0;
+            let (em, eo) = pmin_code(sg, eb * 8);
+            if mem {
+                let ld = self.cr.b().insts[yv as usize];
+                let mut rs: u32 = NONE;
+                let mut radd: i64 = 0;
+                let m = self.mem_at(ld.a, ld.c as i32, &mut rs, &mut radd);
+                self.c.vex_rm(0x66, em, eo, false, l, o, rx, m);
+                self.mem_rel(rs, radd);
+            } else {
+                self.c.vex_rr(0x66, em, eo, false, l, o, rx, ry);
+            }
+            self.c.vex_rr(0x66, 1, 0x74 + eb.trailing_zeros() as u32, false, l, rd, o, rx);
+            return rd;
+        }
+        if mem {
+            let ld = self.cr.b().insts[yv as usize];
+            let mut rs: u32 = NONE;
+            let mut radd: i64 = 0;
+            let m = self.mem_at(ld.a, ld.c as i32, &mut rs, &mut radd);
+            if fl {
+                self.c.vex_rm((lt == T_F64) as u32 * 0x66, 1, 0xC2, false, l, rd, rx, m);
+                self.c.byte(imm);
+            } else {
+                self.c.vex_rm(0x66, mm, opc, false, l, rd, rx, m);
+            }
+            // After the immediate: the relocation counts from the instruction's end.
+            self.mem_rel(rs, radd);
+        } else if fl {
+            self.c.vex_rr((lt == T_F64) as u32 * 0x66, 1, 0xC2, false, l, rd, rx, ry);
+            self.c.byte(imm);
+        }
+        if fl {
+            return rd;
+        }
         if c >= C_ULT {
             // The sign bits flipped: an unsigned order is the signed one.
             let s = self.tmp(true) - V0;
@@ -12976,7 +13140,7 @@ extend Gen {
             self.c.vex_rr(0x66, 1, 0xEF, false, l, rd, s, rx);
             self.c.vex_rr(0x66, 1, 0xEF, false, l, s, s, ry);
             self.c.vex_rr(0x66, mm, opc, false, l, rd, rd, s);
-        } else {
+        } else if !mem {
             self.c.vex_rr(0x66, mm, opc, false, l, rd, rx, ry);
         }
         if c == C_NE || c == C_SGE || c == C_SLE || c == C_UGE || c == C_ULE {
@@ -13005,6 +13169,8 @@ extend Gen {
         } else {
             self.c.vex_rr(ast::pick(eb == 8, 0x66u32, 0u32), 1, 0x50, false, true, rd, 0, m);
         }
+        // Each form writes a bit per lane and zeros above them.
+        self.cr.va.index_mut(i as usize).clean = true;
     }
 
     // Lane select `t` into vector `i` of difference `d` (`x - y`) and the sum `x + y` in the even and the odd
@@ -13601,7 +13767,7 @@ extend Gen {
 
     // Whether vector conversion `t` has a form in vector registers (`vconv_reg`): an integer to twice or
     // half its width, i32 to f32 and back, f32 to f64 and back; SSE2 for vectors of 8 or 16 bytes, AVX2
-    // when one is of 32.
+    // when one is of 32, which also widens 8 bytes to 32 bytes of 4-byte lanes.
     const fn conv_reg(self: &Self, t: Inst) bool {
         let op = t.op;
         if !is_vec(t.ty) || op < O_SEXT || op > O_UITOFP {
@@ -13612,14 +13778,17 @@ extend Gen {
             ft,
             8,
         ) >= 48;
-        if !(in_vreg(t.ty) && in_vreg(ft)) && !wide {
+        let quad = self.avx && type_bytes(t.ty, 8) == 32 && type_bytes(ft, 8) == 8;
+        if !(in_vreg(t.ty) && in_vreg(ft)) && !wide && !quad {
             return false;
         }
         let fl = lane_type(self.cr.vt(t.a));
         let tl = lane_type(t.ty);
         let fb = type_bytes(fl, 8);
         let tb = type_bytes(tl, 8);
-        return (op == O_SEXT || op == O_ZEXT) && is_int(fl) && tb == 2 * fb || op == O_TRUNC && is_int(fl) && fb == 2 * tb || op == O_SITOFP && fl == T_I32 && tl == T_F32 || op == O_FPTOSI && fl == T_F32 && tl == T_I32 || op == O_FPEXT && fl == T_F32 && tl == T_F64 || op == O_FPTRUNC && fl == T_F64 && tl == T_F32;
+        return (op == O_SEXT || op == O_ZEXT) && is_int(fl) && (tb == 2 * fb || quad && tb == 4 * fb) || op == O_TRUNC && is_int(
+            fl,
+        ) && fb == 2 * tb || op == O_SITOFP && fl == T_I32 && tl == T_F32 || op == O_FPTOSI && fl == T_F32 && tl == T_I32 || op == O_FPEXT && fl == T_F32 && tl == T_F64 || op == O_FPTRUNC && fl == T_F64 && tl == T_F32;
     }
 
     // Vector conversion `t` (`conv_reg`) in xmm registers. An integer widens from its low half through
@@ -13702,16 +13871,16 @@ extend Gen {
     }
 
     // `vconv_reg` with AVX2, a vector of 32 bytes in ymm register `rx` or `rd`: an integer widens through
-    // `vpmovsx` or `vpmovzx` (VEX.66.0F38 20, 23 or 25 by its bytes, + 0x10 for zeros), narrows as with
+    // `vpmovsx` or `vpmovzx` (VEX.66.0F38 20, 21, 23 or 25 by its bytes, + 0x10 for zeros), narrows as with
     // SSE2 in each 16-byte half, then `vpermq` 0x08 joins the halves' low quarters; the float forms as with
     // SSE2 on ymm registers (`vpbroadcastd` splats 2^31).
     fn vconv_ymm(self: &mut Self, t: Inst, fb: u32, tb: u32, rd: u8, rx: u8) {
         let op = t.op;
         if op == O_SEXT || op == O_ZEXT {
             let z: u32 = ast::pick(op == O_ZEXT, 0x10, 0);
-            // bw, wd, dq: 20, 23, 25.
+            // bw, bd, wd, dq: 20, 21, 23, 25.
             let w: u32 = if fb == 1 {
-                0x20
+                ast::pick(tb == 4, 0x21u32, 0x20u32)
             } else if fb == 2 {
                 0x23
             } else {
@@ -13722,6 +13891,17 @@ extend Gen {
             if fb == 8 {
                 self.c.vex_rr(0x66, 1, 0x70, false, true, rd, 0, rx);
                 self.c.byte(0x08);
+            } else if self.mask_pair(t.a) {
+                // The halves of two packed masks, each still in its 16-byte half (`mask_pair`): the second
+                // pack leaves the result's 4-byte groups 0, 2, 1, 3 in the low lanes of the two halves, which
+                // one `vpermd` puts in order (lanes 0, 4, 1, 5).
+                self.c.vex_rr(0x66, 1, 0x63, false, true, rd, rx, rx);
+                let s = self.tmp(true) - V0;
+                let k = self.const_sym([0x0000000400000000, 0x0000000500000001, 0x0000000600000002, 0x0000000700000003]);
+                self.c.vload(32, s, x::rip());
+                self.reloc_rip(x::R_PC32, k, 0);
+                self.c.vex_rr(0x66, 2, 0x36, false, true, rd, s, rd);
+                return;
             } else if lane_mask(self.cr.b(), t.a, lv::MASK_DEPTH) {
                 // A lane mask: the pack alone narrows it.
                 self.c.vex_rr(0x66, 1, ast::pick(fb == 2, 0x63u32, 0x6Bu32), false, true, rd, rx, rx);
@@ -13797,6 +13977,14 @@ extend Gen {
         }
         if looks_up_bytes(t) && self.idiom_reg(t) {
             self.shuffle_bytes(i, t, ops[0], ops[1]);
+            return true;
+        }
+        if permutes_lanes(t) && self.idiom_reg(t) {
+            // VPERMD (VEX.256.66.0F38.W0 36): lane k is the table's lane at the low 3 bits of index k.
+            let rt = self.vec_use(ops[0], self.vs0) - V0;
+            let ri = self.vec_use(ops[1], self.vs1) - V0;
+            let rd = self.vec_def(i) - V0;
+            self.c.vex_rr(0x66, 2, 0x36, false, true, rd, ri, rt);
             return true;
         }
         if counts_zeros(t) && self.idiom_reg(t) {
@@ -14904,9 +15092,13 @@ extend Gen {
                 self.c.alu_rr(x::AND, 8, act, S1);
             }
         }
-        if cs {
+        if cs && (t.aux & VOP_UNCHECKED) == 0 {
             // The packed lanes must fit from start.
-            self.popcount(xr, act, 8);
+            if self.cpu.popcnt {
+                self.c.rr(0xF3, 0x0FB8, true, xr, act, false);
+            } else {
+                self.popcount(xr, act, 8);
+            }
             self.c.mov_rr(8, ix, len);
             self.c.alu_rr(x::SUB, 8, ix, st);
             let fail = self.c.jcc32(x::CC_B);
@@ -15419,7 +15611,8 @@ extend Gen {
     // `idiom_lanes` computes there; or a move of the lanes of 2 to 8 bytes of a vector in an xmm register
     // (`lv::lane_perm`, `reverse_lanes`); or the lanes of two vectors in xmm registers, or ymm registers
     // under AVX2, in a row (`lv::lane_slide`, `slide_lanes`); or the bytes of 2- to 8-byte lanes of an xmm
-    // register swapped (`swap_lane_bytes`).
+    // register swapped (`swap_lane_bytes`); or the 4-byte lanes of a ymm register moved by a ymm register
+    // of indices below 8 (`permutes_lanes`, AVX2).
     const fn idiom_reg(self: &Self, t: Inst) bool {
         if swaps_bytes(t) {
             return in_vreg(t.ty) && type_bytes(t.ty, 8) == 16 && type_bytes(lane_type(t.ty), 8) >= 2;
@@ -15435,6 +15628,13 @@ extend Gen {
         }
         if looks_up_bytes(t) {
             return self.tbl_reg(t);
+        }
+        if permutes_lanes(t) {
+            let b = self.cr.b();
+            return self.avx && self.cr.vt(b.pool[t.a as usize]) == t.ty && self.cr.vt(b.pool[(t.a + 1) as usize]) == vec_type(
+                T_I32,
+                8,
+            );
         }
         if counts_zeros(t) {
             // VPLZCNTD, VPLZCNTQ where the build has AVX-512 CD and VL (`Package.vec_bits`).
@@ -16176,10 +16376,12 @@ extend Gen {
 
     // Widening sum `t` (`O_VSUMW`) into vector `i`: in registers (`sumw_reg`) PSADBW of the bytes and zeros, or
     // of the two vectors of an absolute difference that folds into it (`lv::FOLD_VSAD`), then PADDQ over
-    // the accumulator; else lane by lane in memory.
+    // the accumulator, but a zero one (`zero_vec`, which the sum does not read: the PSADBW writes the
+    // result); else lane by lane in memory.
     fn vsumw(self: &mut Self, i: u32, t: Inst) {
         let nt = self.cr.vt(t.b);
         let nb = type_bytes(t.ty, 8);
+        let zero = zero_vec(self.cr.b(), t.a);
         if self.sumw_reg(t) {
             let s = self.tmp(true) - V0;
             let p = self.cr.lv.vsad_diff(self.cr.b(), t);
@@ -16187,12 +16389,27 @@ extend Gen {
                 let d = self.cr.b().insts[p as usize];
                 let rx = self.vec_use(self.cr.b().pool[d.a as usize], self.vs0) - V0;
                 let ry = self.vec_use(self.cr.b().pool[(d.a + 1) as usize], self.vs1) - V0;
-                self.op3(1, 0xF6, false, nb, s, rx, ry);
+                let rs = if zero {
+                    self.vec_def(i) - V0
+                } else {
+                    s
+                };
+                self.op3(1, 0xF6, false, nb, rs, rx, ry);
             } else {
                 // The zeros' register takes the sums: |0 - b| is |b - 0|, no copy of the bytes.
                 let rb = self.vec_use(t.b, self.vs1) - V0;
-                self.op3(1, 0xEF, false, nb, s, s, s);
-                self.op3(1, 0xF6, false, nb, s, s, rb);
+                let rs = if zero {
+                    self.vec_def(i) - V0
+                } else {
+                    s
+                };
+                // The result's register may hold the bytes: the zeros are then the temporary's.
+                let rz = ast::pick(rs == rb, s, rs);
+                self.op3(1, 0xEF, false, nb, rz, rz, rz);
+                self.op3(1, 0xF6, false, nb, rs, rz, rb);
+            }
+            if zero {
+                return;
             }
             let ra = self.vec_use(t.a, self.vs0);
             let rd = self.def_over(i, t.a, ra) - V0;
@@ -16207,7 +16424,9 @@ extend Gen {
         } else {
             (t.b, VNONE)
         };
-        self.sync(t.a);
+        if !zero {
+            self.sync(t.a);
+        }
         self.sync(fx);
         if fy != VNONE {
             self.sync(fy);
@@ -16220,7 +16439,11 @@ extend Gen {
         let yr = self.tmp(false);
         let zr = self.tmp(false);
         for k in 0..n {
-            self.ld_lane(xr, t.a, k, lt, false, false);
+            if zero {
+                self.c.alu_rr(x::XOR, 4, xr, xr);
+            } else {
+                self.ld_lane(xr, t.a, k, lt, false, false);
+            }
             for j in 0..g {
                 self.ld_lane(yr, fx, k * g + j, lane_type(nt), false, false);
                 if fy != VNONE {
@@ -16320,21 +16543,7 @@ extend Gen {
     // the sign bit flipped, unsigned) that picks each lane by `src ^ ((dst ^ src) & mask)`.
     fn lane_ext(self: &mut Self, lo: bool, sg: bool, lb: u32, y: bool, dst: u8, a: u8, src: u8) {
         if self.avx {
-            // pminsw, pminub (0F EA, DA); pminsb, pminsd, pminuw, pminud (0F38 38..3B); the maximum 4 above
-            // (0F EE, DE: 4 above too).
-            let (mm, base): (u32, u32) = if lb == 16 && sg {
-                (1, 0xEA)
-            } else if lb == 8 && !sg {
-                (1, 0xDA)
-            } else if lb == 8 {
-                (2, 0x38)
-            } else if lb == 32 && sg {
-                (2, 0x39)
-            } else if lb == 16 {
-                (2, 0x3A)
-            } else {
-                (2, 0x3B)
-            };
+            let (mm, base) = pmin_code(sg, lb);
             self.c.vex_rr(0x66, mm, base + ast::pick(lo, 0u32, 4), false, y, dst, a, src);
             return;
         }
@@ -17356,6 +17565,14 @@ const fn looks_up_bytes(t: Inst) bool {
     return t.op == O_VOP && t.b == 2 && (t.aux & VOP_CODE) as u32 == core::OP_SIMD + core::SIMD_SWIZZLE_ZERO as u32 && is_vec(
         t.ty,
     ) && lane_type(t.ty) == T_I8;
+}
+
+// Whether `t` moves the 4-byte lanes of a 32-byte vector by a vector of lane indices that are all below 8
+// (`SIMD_SWIZZLE_ZERO` of two operands, `VOP_UNCHECKED`).
+const fn permutes_lanes(t: Inst) bool {
+    return t.op == O_VOP && t.b == 2 && (t.aux & VOP_CODE) as u32 == core::OP_SIMD + core::SIMD_SWIZZLE_ZERO as u32 && (t.aux & VOP_UNCHECKED) != 0 && is_vec(
+        t.ty,
+    ) && type_bytes(t.ty, 8) == 32 && type_bytes(lane_type(t.ty), 8) == 4;
 }
 
 // Whether `t` counts the leading zeros of the integer lanes of one vector (`SIMD_CLZ`).

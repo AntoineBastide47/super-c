@@ -4926,139 +4926,337 @@ extend Lower {
         out.extend_copy(&level);
     }
 
-    // `compress_store(s, start, m, v)` (`args`, `s` by its address) by chunks of 16 or 8 bytes, as the C
-    // path's chunk form (`CEmit::compress_store_planned`): after the bounds check, when at least a chunk's
-    // lanes follow the packed ones, each chunk's active lanes move to the front by one byte shuffle (the
-    // `u8` `swizzle_zero` entry; its indices a row of a read-only table by the chunk's mask bits) and the
-    // whole chunk is stored at the running offset, which grows by the row's lane count (a second table,
-    // whose address an index reaches without an offset); the lanes that
-    // follow the packed ones are saved first and written back last. Else the lane loop (`vop` `code`).
-    // Where no entry swizzles a chunk's bytes (x86-64 before SSSE3; a vector below 8 bytes), lanes of 2 bytes
-    // or more go one by one on the same condition: each lane stored at the running offset, which moves past an active one, the
-    // lane that follows the packed ones saved and written back. VNONE when the lanes do not chunk.
+    // The whole stores of `compress_chunks` in the current block, a step after the other: step j of `v`,
+    // moved by the row of `tbl` its `cl` mask bits of `m` name, at `p` plus the lanes the steps before it
+    // packed; then its lane count joins that offset: the bit count of its mask bits (`pop`), else byte r of
+    // the count table `tcnt`, else (no shuffle, `ub` 0) the last byte of its row of `tbl`. A step's row and
+    // count are made at its store: only the offset and the mask live from a step to the next, and the
+    // steps' rows take no register at once. `ub`, `cb`, `cl`: the form (the bytes an index moves, a step's
+    // bytes and lanes); `swz`: the byte shuffle's entry. The offset past the last step: the call's count.
+    fn compress_steps(
+        self: &mut Self,
+        swz: str,
+        v: Value,
+        p: Value,
+        m: Value,
+        steps: u32,
+        cl: u32,
+        ub: u32,
+        cb: u32,
+        pop: bool,
+        tbl: Value,
+        tcnt: Value,
+    ) Value {
+        let vt = self.vty(v);
+        let lt = lane_type(vt);
+        let lb = type_bytes(lt, self.pkg.ptr_bytes);
+        let it = int_type(self.pkg.ptr_bytes);
+        let rw = cb / ub.max(1);
+        let bt = vec_type(ast::pick(ub == 4, T_I32, T_I8), rw);
+        let swizzle = (irc::OP_SIMD + irc::SIMD_SWIZZLE_ZERO as u32) as u16 | VOP_UNCHECKED;
+        let sty: [u32; 2] = [bt as u32, bt as u32];
+        let mut parts = Vector::<Value>::with_capacity(steps as usize);
+        if ub != 0 {
+            self.halves(v, steps, &mut parts);
+        }
+        let mut k = self.iconst(it, 0);
+        for j in 0..steps {
+            let sh = self.inst(O_LSHR, T_I64, 0, m, self.iconst(T_I64, j * cl), VNONE);
+            let bits = self.arith(O_AND, sh, self.iconst(T_I64, (1u32 << cl) - 1));
+            // An index has a pointer's width.
+            let row = self.int_to(bits, it, false);
+            let q = self.ptradd(p, k, lb, 0);
+            if ub == 0 {
+                for i in 0..cl {
+                    let e = self.inst(O_VEXTRACT, lt, (j * cl + i) as u16, v, VNONE, VNONE);
+                    if i == 0 {
+                        self.store(e, q, 0, true);
+                        continue;
+                    }
+                    let o = self.load(T_I8, self.ptradd(tbl, row, cl, i - 1), 0, true);
+                    self.store(e, self.ptradd(q, self.int_to(o, it, false), lb, 0), 0, true);
+                }
+            } else {
+                let x = self.inst(O_BITCAST, bt, 0, parts[j as usize], VNONE, VNONE);
+                let ra = self.ptradd(tbl, row, rw, 0);
+                let r = if ub == 4 {
+                    let ix = self.load(vec_type(T_I8, rw), ra, 0, true);
+                    let wx = self.inst(O_ZEXT, bt, 0, ix, VNONE, VNONE);
+                    self.vop(swizzle, bt, [x, wx], VNONE)
+                } else {
+                    let ix = self.load(bt, ra, 0, true);
+                    let sargs: [Value; 2] = [x, ix];
+                    self.call_sym(swz, sargs[0..2], sty[0..2], sig_code(bt, false))
+                };
+                self.store(r, q, 0, true);
+            }
+            let pc = if pop {
+                self.inst(O_POPCNT, T_I64, 0, bits, VNONE, VNONE)
+            } else if ub != 0 {
+                self.load(T_I8, self.ptradd(tcnt, row, 1, 0), 0, true)
+            } else {
+                self.load(T_I8, self.ptradd(tbl, row, cl, cl - 1), 0, true)
+            };
+            k = self.arith(O_ADD, k, self.int_to(pc, it, false));
+        }
+        return k;
+    }
+
+    // `compress_store(s, start, m, v)` (`args`, `s` by its address) by whole stores: every store stays
+    // inside `s[start..start + n]` (`n` the vector's lanes), whose elements after the packed lanes the call
+    // may leave with any value, so no store is masked and nothing reads the slice. By steps of 32, 16 or 8
+    // bytes: a step's active lanes move to the front by one shuffle through a row of a read-only table by
+    // the step's mask bits, and the whole step is stored at the running offset, which grows by the step's
+    // lane count (a bit count where the processor has the instruction, else a second table's byte). A step
+    // of 32 bytes, where the body's registers hold them, is 8 lanes of 4 bytes (a lane of 8, two) moved by
+    // a row's byte indices widened (`swizzle_zero` unchecked: x86-64's VPERMD); one of 16 or 8 is bytes
+    // moved by the `u8` `swizzle_zero` entry. Where nothing shuffles a step (x86-64 before SSSE3; a vector
+    // below 8 bytes), lanes of 2 bytes or more go one by one in groups of at most 4: each lane is stored
+    // past the group's active lanes before it, whose count is a byte of the group's table row, the last
+    // byte the group's count.
+    // The count the call returns: each arm makes its own and stores it in a place the join loads. The fast
+    // arm's is the offset past its last step, which it has; the rare blocks' is the bit count of the mask,
+    // which only they then pay for. Nothing but the mask lives across the branch, and each arm makes its
+    // steps' rows (`compress_steps`): a count or a row made before it and read by a rare block stays in memory
+    // on a processor with few registers (x86-64), and a WebAssembly engine makes it again in every block
+    // that reads it, with the whole mask.
+    // One test finds the room: `n` elements follow `start` (`start <u len - (n - 1)`, 0 for a shorter slice;
+    // no count is then past the slice). Without them (the end of the slice, a rare block) the same stores
+    // run when the lanes of a step follow the packed lanes in the slice (the count and a step's lanes are
+    // at most `len - start`; a lane where the lanes go one by one): no store then ends past the slice.
+    // There a step of 32 bytes goes as its halves, each the low 16 bytes of the step moved by the row of
+    // the half's mask bits, so that 16 bytes after the packed lanes are enough. Else the bounds trap of a
+    // count past the slice, then the lane loop (`vop` `code`), which stores exactly and checks nothing
+    // (`VOP_UNCHECKED`). VNONE when the lanes do not make steps.
     fn compress_chunks(self: &mut Self, c: &mut cbe::CEmit, args: []Value, code: u16, rt: u8) Value {
         let vt = self.vty(args[3]);
         let lb = type_bytes(lane_type(vt), self.pkg.ptr_bytes);
         let n = lanes(vt);
-        let mut cb: u32 = ast::pick(n * lb >= 16, 16u32, 8u32);
+        let cpu = self.pkg.cpu_of(&self.b);
+        // A step's bytes, and the bytes an index of its shuffle moves: 4 (lanes), 1 (bytes), 0 (no shuffle).
+        let mut cb: u32 = 32;
+        let mut ub: u32 = ast::pick(cpu.vector >= 32 && lb >= 4 && n * lb >= 32, 4u32, 0u32);
         let mut swz = String::new();
-        let mut byt = c.lir_entry(irc::SIMD_SWIZZLE_ZERO, BuiltinType::BT_U8, BuiltinType::BT_U8, cb, &mut swz);
-        if !byt && cb == 16 {
-            cb = 8;
-            swz.clear();
-            byt = c.lir_entry(irc::SIMD_SWIZZLE_ZERO, BuiltinType::BT_U8, BuiltinType::BT_U8, 8, &mut swz);
+        if ub == 0 {
+            cb = ast::pick(n * lb >= 16, 16u32, 8u32);
+            let mut byt = c.lir_entry(irc::SIMD_SWIZZLE_ZERO, BuiltinType::BT_U8, BuiltinType::BT_U8, cb, &mut swz);
+            if !byt && cb == 16 {
+                cb = 8;
+                swz.clear();
+                byt = c.lir_entry(irc::SIMD_SWIZZLE_ZERO, BuiltinType::BT_U8, BuiltinType::BT_U8, 8, &mut swz);
+            }
+            ub = byt as u32;
         }
-        // No entry: the lanes go one by one (below), a chunk of one lane.
-        let cl = ast::pick(byt, cb / lb, 1u32);
-        if byt && (swz.len() == 0 || cl < 2 || cl > 8 || n % cl != 0) || !byt && lb < 2 {
+        // No shuffle: the lanes go one by one (below), a group a step.
+        let cl = ast::pick(ub != 0, cb / lb, n.min(4));
+        if ub == 1 && (swz.len() == 0 || cl < 2 || cl > 8 || n % cl != 0) || ub == 0 && lb < 2 {
             return VNONE;
         }
-        // Row r of the table: the bytes of the lanes of mask r in order, then the others. Byte r of the
-        // second: row r's lane count.
+        // Row r of the table. With a shuffle: the indices of the lanes of mask r in order, then the
+        // others'. Without: byte i the count of mask r's lanes up to lane i.
         let rows = 1u32 << cl;
-        let mut tb = String::with_capacity((rows * cb) as usize);
-        let mut tc = String::with_capacity(rows as usize);
+        let rw = ast::pick(ub != 0, cb / ub.max(1), cl);
+        let mut tb = String::with_capacity((rows * rw) as usize);
         for r in 0..rows {
+            if ub == 0 {
+                for i in 0..cl {
+                    tb.push_byte((r & (2u32 << i) - 1).count_ones() as u8);
+                }
+                continue;
+            }
             for pass in 0..2u32 {
                 for i in 0..cl {
                     if (r >> i & 1) == 1 - pass {
-                        for j in 0..lb {
-                            tb.push_byte((i * lb + j) as u8);
+                        for j in 0..lb / ub {
+                            tb.push_byte((i * (lb / ub) + j) as u8);
                         }
                     }
                 }
             }
         }
-        for r in 0..rows {
-            tc.push_byte(r.count_ones() as u8);
-        }
         let it = int_type(self.pkg.ptr_bytes);
-        let bt = ast::pick(byt, vec_type(T_I8, cb), lane_type(vt));
         let m = self.int_to(args[2], T_I64, false);
-        let cnt = self.inst(O_POPCNT, T_I64, 0, m, VNONE, VNONE);
         let st = self.int_to(args[1], it, false);
         let ptr = self.load(T_PTR, args[0], 0, false);
         let len = self.load(it, args[0], self.pkg.ptr_bytes, false);
-        let cw = self.int_to(cnt, it, false);
-        // `start > len`, then `count > len - start`: the trap names the count, the start and the length.
-        let pb = self.cold_block();
-        let f1 = self.icmp(C_UGT, st, len);
-        self.split(f1, pb, true);
-        let room = self.arith(O_SUB, len, st);
-        let f2 = self.icmp(C_UGT, cw, room);
-        self.split(f2, pb, true);
-        let after = self.arith(O_SUB, room, cw);
-        let wide = self.icmp(C_UGE, after, self.iconst(it, cl));
-        let fb = self.block();
-        let sb = self.block();
-        // The lane loop runs only where the output ends within a chunk of the packed lanes.
-        self.b.blocks.index_mut(sb as usize).flags = BLOCK_UNLIKELY;
-        let join = self.block();
-        let ef = self.edge(fb, NONE, NONE);
-        let es = self.edge(sb, NONE, NONE);
-        let _ = self.inst(O_BR, T_NONE, 0, wide, ef, es);
-        self.b.begin(pb);
-        let tys: [u32; 3] = [T_I64 as u32, T_I64 as u32, T_I64 as u32];
-        let targs: [Value; 3] = [cnt, self.int_to(st, T_I64, false), self.int_to(len, T_I64, false)];
-        let _ = self.call_sym("__sc_vec_bounds", targs[0..3], tys[0..3], T_NONE);
-        let _ = self.inst(O_UNREACHABLE, T_NONE, 0, VNONE, VNONE, VNONE);
-        self.b.begin(fb);
-        let p = self.ptradd(ptr, st, lb, 0);
-        let end = self.ptradd(p, cw, lb, 0);
-        let saved = self.load(bt, end, 0, true);
-        if !byt {
-            // Every lane is stored at the running offset, which moves past an active one: no test of a
-            // lane, and the last store reaches at most the lane saved above.
-            let mut k = self.iconst(it, 0);
-            for j in 0..n {
-                let e = self.inst(O_VEXTRACT, bt, j as u16, args[3], VNONE, VNONE);
-                self.store(e, self.ptradd(p, k, lb, 0), 0, true);
-                let sh = self.inst(O_LSHR, T_I64, 0, m, self.iconst(T_I64, j), VNONE);
-                let bit = self.arith(O_AND, sh, self.iconst(T_I64, 1));
-                k = self.arith(O_ADD, k, self.int_to(bit, it, false));
-            }
-            self.store(saved, end, 0, true);
-            let ej = self.edge(join, NONE, NONE);
-            let _ = self.inst(O_JMP, T_NONE, 0, ej, VNONE, VNONE);
-            self.b.begin(sb);
-            let _ = self.vop(code, rt, args, VNONE);
-            let ej2 = self.edge(join, NONE, NONE);
-            let _ = self.inst(O_JMP, T_NONE, 0, ej2, VNONE, VNONE);
-            self.b.begin(join);
-            return self.int_to(cnt, rt, false);
-        }
         let s = self.rodata(&mut tb);
         let ks = self.sym_of(s);
         let tbl = self.inst(O_SYMADDR, T_PTR, 0, ks, 0, VNONE);
-        let sc = self.rodata(&mut tc);
-        let kc = self.sym_of(sc);
-        let tcnt = self.inst(O_SYMADDR, T_PTR, 0, kc, 0, VNONE);
-        let mut parts = Vector::<Value>::with_capacity((n / cl) as usize);
-        self.halves(args[3], n / cl, &mut parts);
-        let sty: [u32; 2] = [bt as u32, bt as u32];
-        let mut k = self.iconst(it, 0);
-        for j in 0..n / cl {
-            let sh = self.inst(O_LSHR, T_I64, 0, m, self.iconst(T_I64, j * cl), VNONE);
-            let bits = self.arith(O_AND, sh, self.iconst(T_I64, rows - 1));
-            // An index has a pointer's width.
-            let row = self.int_to(bits, it, false);
-            let ix = self.load(bt, self.ptradd(tbl, row, cb, 0), 0, true);
-            let x = self.inst(O_BITCAST, bt, 0, parts[j as usize], VNONE, VNONE);
-            let sargs: [Value; 2] = [x, ix];
-            let r = self.call_sym(&swz, sargs[0..2], sty[0..2], sig_code(bt, false));
-            self.store(r, self.ptradd(p, k, lb, 0), 0, true);
-            let rc = self.load(T_I8, self.ptradd(tcnt, row, 1, 0), 0, true);
-            k = self.arith(O_ADD, k, self.int_to(rc, it, false));
+        // A shuffled step's lane count: the bit count of its mask bits, else byte r of a second table.
+        let pop = ub != 0 && (cpu.popcnt || cpu.cssc);
+        let mut tcnt = VNONE;
+        if ub != 0 && !pop {
+            let mut tc = String::with_capacity(rows as usize);
+            for r in 0..rows {
+                tc.push_byte(r.count_ones() as u8);
+            }
+            let sc = self.rodata(&mut tc);
+            let kc = self.sym_of(sc);
+            tcnt = self.inst(O_SYMADDR, T_PTR, 0, kc, 0, VNONE);
         }
-        self.store(saved, end, 0, true);
+        // The count's place: the join loads it.
+        let steps = n / cl;
+        let cs = self.new_slot(TyI { cls: VC_SCALAR, mty: it, size: self.pkg.ptr_bytes, align: self.pkg.ptr_bytes });
+        // `start + n <= len`, with no sum that could wrap.
+        let n1 = self.iconst(it, n - 1);
+        let big = self.icmp(C_UGT, len, n1);
+        let lim = self.inst(O_SELECT, it, 0, big, self.arith(O_SUB, len, n1), self.iconst(it, 0));
+        let fast = self.icmp(C_ULT, st, lim);
+        // The end of the slice: its test, its stores, the lane loop. The byte shuffle's stores are the
+        // fast path's block (a rare block saves registers around an entry's call); the others have their
+        // own rare block, so that the fast path's block keeps one predecessor and its values their
+        // registers.
+        let nb = self.block();
+        self.b.blocks.index_mut(nb as usize).flags = BLOCK_UNLIKELY;
+        let fb = self.block();
+        let hb = if ub == 1 {
+            fb
+        } else {
+            let k = self.block();
+            self.b.blocks.index_mut(k as usize).flags = BLOCK_UNLIKELY;
+            k
+        };
+        let sb = self.block();
+        self.b.blocks.index_mut(sb as usize).flags = BLOCK_UNLIKELY;
+        let join = self.block();
+        let ef = self.edge(fb, NONE, NONE);
+        let et = self.edge(nb, NONE, NONE);
+        let _ = self.inst(O_BR, T_NONE, 0, fast, ef, et);
+        self.b.begin(nb);
+        let all = self.inst(O_POPCNT, T_I64, 0, m, VNONE, VNONE);
+        let cnt = self.int_to(all, it, false);
+        // The elements from `start` and one (0 for a start past the slice) are more than the count and a
+        // tight step's lanes; a count at or past them is past the slice (below).
+        let tl = ast::pick(ub == 4, cl / 2, ast::pick(ub == 0, 1u32, cl));
+        let inside = self.icmp(C_UGE, len, st);
+        let after = self.arith(O_SUB, len, st);
+        let more = self.arith(O_ADD, after, self.iconst(it, 1));
+        let room = self.inst(O_SELECT, it, 0, inside, more, self.iconst(it, 0));
+        let need = self.arith(O_ADD, cnt, self.iconst(it, tl));
+        let tight = self.icmp(C_ULT, need, room);
+        let eh = self.edge(hb, NONE, NONE);
+        let es = self.edge(sb, NONE, NONE);
+        let _ = self.inst(O_BR, T_NONE, 0, tight, eh, es);
+        self.b.begin(fb);
+        let p = self.ptradd(ptr, st, lb, 0);
+        let fc = self.compress_steps(&swz, args[3], p, m, steps, cl, ub, cb, pop, tbl, tcnt);
+        self.store(fc, cs, 0, false);
         let ej = self.edge(join, NONE, NONE);
         let _ = self.inst(O_JMP, T_NONE, 0, ej, VNONE, VNONE);
+        if ub == 0 {
+            self.b.begin(hb);
+            let hp = self.ptradd(ptr, st, lb, 0);
+            let _ = self.compress_steps(&swz, args[3], hp, m, steps, cl, ub, cb, pop, tbl, tcnt);
+            self.store(cnt, cs, 0, false);
+            let eh2 = self.edge(join, NONE, NONE);
+            let _ = self.inst(O_JMP, T_NONE, 0, eh2, VNONE, VNONE);
+        }
+        if ub == 4 {
+            // Half h of step h / 2: the row of its mask bits at the half's place moves its active lanes
+            // to the step's front.
+            self.b.begin(hb);
+            let hp = self.ptradd(ptr, st, lb, 0);
+            let bt = vec_type(T_I32, rw);
+            let swizzle = (irc::OP_SIMD + irc::SIMD_SWIZZLE_ZERO as u32) as u16 | VOP_UNCHECKED;
+            let low = (irc::OP_SIMD + irc::SIMD_LOW_HALF as u32) as u16;
+            let mut parts = Vector::<Value>::with_capacity(steps as usize);
+            self.halves(args[3], steps, &mut parts);
+            let mut hk = self.iconst(it, 0);
+            for h in 0..2 * steps {
+                let sh = self.inst(O_LSHR, T_I64, 0, m, self.iconst(T_I64, h * tl), VNONE);
+                let bits = self.arith(O_AND, sh, self.iconst(T_I64, (1u32 << tl) - 1));
+                let place = self.arith(O_SHL, bits, self.iconst(T_I64, (h & 1) * tl));
+                let x = self.inst(O_BITCAST, bt, 0, parts[(h / 2) as usize], VNONE, VNONE);
+                let ix = self.load(vec_type(T_I8, rw), self.ptradd(tbl, self.int_to(place, it, false), rw, 0), 0, true);
+                let wx = self.inst(O_ZEXT, bt, 0, ix, VNONE, VNONE);
+                let r = self.vop(swizzle, bt, [x, wx], VNONE);
+                let half = self.vop(low, vec_type(T_I32, 4), [r], VNONE);
+                self.store(half, self.ptradd(hp, hk, lb, 0), 0, true);
+                if h + 1 == 2 * steps {
+                    break;
+                }
+                let pc = if pop {
+                    self.inst(O_POPCNT, T_I64, 0, bits, VNONE, VNONE)
+                } else {
+                    self.load(T_I8, self.ptradd(tcnt, self.int_to(bits, it, false), 1, 0), 0, true)
+                };
+                hk = self.arith(O_ADD, hk, self.int_to(pc, it, false));
+            }
+            self.store(cnt, cs, 0, false);
+            let eh2 = self.edge(join, NONE, NONE);
+            let _ = self.inst(O_JMP, T_NONE, 0, eh2, VNONE, VNONE);
+        }
         self.b.begin(sb);
-        let _ = self.vop(code, rt, args, VNONE);
+        // `start > len` or `count > len - start`: the trap names the count, the start and the length.
+        let pb = self.cold_block();
+        let past = self.icmp(C_UGE, cnt, room);
+        self.split(past, pb, true);
+        let last = self.b.blocks.len() - 1;
+        self.b.blocks.index_mut(last).flags = BLOCK_UNLIKELY;
+        let _ = self.vop(code | VOP_UNCHECKED, rt, args, VNONE);
+        self.store(cnt, cs, 0, false);
         let ej2 = self.edge(join, NONE, NONE);
         let _ = self.inst(O_JMP, T_NONE, 0, ej2, VNONE, VNONE);
+        self.b.begin(pb);
+        let tys: [u32; 3] = [T_I64 as u32, T_I64 as u32, T_I64 as u32];
+        let targs: [Value; 3] = [
+            self.int_to(cnt, T_I64, false),
+            self.int_to(st, T_I64, false),
+            self.int_to(len, T_I64, false),
+        ];
+        let _ = self.call_sym("__sc_vec_bounds", targs[0..3], tys[0..3], T_NONE);
+        let _ = self.inst(O_UNREACHABLE, T_NONE, 0, VNONE, VNONE, VNONE);
         self.b.begin(join);
-        return self.int_to(cnt, rt, false);
+        let total = self.load(it, cs, 0, false);
+        return self.int_to(total, rt, false);
+    }
+
+    // `gather(s, idx, m, fallback)` (`args`, `s` by its address; `code` the operation, of result type `rt`)
+    // with one range test for all its lanes: the mask bits of the indices at or past the length and of the
+    // active lanes. An index lane narrower than a length compares with the length capped at the lane's
+    // greatest value, and counts for nothing under a length past that value, which no lane reaches. When a
+    // bit is set, a failure block traps at the lowest such lane with its index and the length, as the
+    // checked gather does (`__sc_lane_bounds`). Then the gather itself checks no lane
+    // (`SIMD_GATHER_UNCHECKED`), and the optimizer loads the lanes of a constant mask (`lir::opt`
+    // `gather_lanes`).
+    fn gather_checked(self: &mut Self, args: []Value, code: u16, rt: u8) Value {
+        let xt = self.vty(args[1]);
+        let il = lane_type(xt);
+        let pt = int_type(self.pkg.ptr_bytes);
+        let mt = mask_int(lanes(xt));
+        let len = self.load(pt, args[0], self.pkg.ptr_bytes, false);
+        let mut lim = len;
+        let mut m = self.int_to(args[2], mt, false);
+        if type_bits(il, 8) < type_bits(pt, 8) {
+            let top = self.iconst(pt, ~0u64 >> (64 - type_bits(il, 8)) as u64);
+            let over = self.icmp(C_UGT, len, top);
+            lim = self.inst(O_SELECT, pt, 0, over, top, len);
+            m = self.inst(O_SELECT, mt, 0, over, self.zero(mt), m);
+        }
+        let lanes_lim = self.inst(O_SPLAT, xt, 0, self.int_to(lim, il, false), VNONE, VNONE);
+        let past = self.vop((irc::OP_SIMD + irc::SIMD_CMP_GE as u32) as u16, mt, [args[1], lanes_lim], VNONE);
+        let active = self.arith(O_AND, past, m);
+        let fail = self.icmp(C_NE, active, self.zero(mt));
+        let pb = self.cold_block();
+        let next = self.block();
+        let ep = self.edge(pb, NONE, NONE);
+        let en = self.edge(next, NONE, NONE);
+        let _ = self.inst(O_BR, T_NONE, 0, fail, ep, en);
+        self.b.begin(pb);
+        // The lowest failing lane and its index, read from the indices in a slot.
+        let lane = self.inst(O_CTZ, T_I64, 0, self.int_to(active, T_I64, false), VNONE, VNONE);
+        let s = self.b.slot(type_bytes(xt, self.pkg.ptr_bytes), log2(type_align(xt, self.pkg.ptr_bytes)) as u8);
+        let sa = self.inst(O_SLOTADDR, T_PTR, 0, s, VNONE, VNONE);
+        self.store(args[1], sa, 0, false);
+        let at = self.ptradd(sa, self.int_to(lane, pt, false), type_bytes(il, 8), 0);
+        let x = self.load(il, at, 0, false);
+        let tys: [u32; 4] = [T_I64 as u32, T_I64 as u32, T_I64 as u32, T_I8 as u32];
+        let ta: [Value; 4] = [lane, self.int_to(x, T_I64, false), self.int_to(len, T_I64, false), self.iconst(T_I8, 0)];
+        let _ = self.call_sym("__sc_lane_bounds", ta[0..4], tys[0..4], T_NONE);
+        let _ = self.inst(O_UNREACHABLE, T_NONE, 0, VNONE, VNONE, VNONE);
+        self.b.begin(next);
+        let unchecked = (irc::OP_SIMD + irc::SIMD_GATHER_UNCHECKED as u32) as u16 | code & ~VOP_CODE;
+        return self.vop(unchecked, rt, args, VNONE);
     }
 
     // The IEEE 754-2019 minimumNumber or maximumNumber (`code`: SIMD_MIN, SIMD_MAX) of float vectors `x` and
@@ -6143,6 +6341,9 @@ extend Lower {
             if r != VNONE {
                 return r;
             }
+        }
+        if rv.c == irc::SIMD_GATHER && ti.cls == VC_SCALAR && is_vec(rt) && args.len() == 4 {
+            return self.gather_checked(args[0..4], code, rt);
         }
         if ti.cls == VC_MEM {
             args.push(dst);

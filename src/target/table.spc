@@ -89,6 +89,20 @@ pub(package) struct Isa {
     /// (`lir::ir::Package::vec_accs`): fewer copies interleave when theirs need more (a reduction of lanes
     /// several registers wide). 0 for no vectors.
     pub(package) vector_accs: u8,
+    /// The vector registers the native generator's plan gives the values that live past their block (a
+    /// loop's accumulators and the values it reads from before it), in a body that calls nothing that
+    /// returns (`lir::ir::Package::vec_homes`; 0: no bound). x86-64: 8, the 14 registers a value may take
+    /// (`x64gen` `VALLOC_SYSV`, or `VALLOC_WIN` with `vfix`) less the 6 an instruction with a vector result
+    /// holds besides (`vneed`). arm64: 20, v8..v15 and 12 of v16..v29 (`a64gen` `plan_homes`' `vc`, `vs`).
+    /// wasm32, whose generator gives every value a local: the x86-64 count, for the machines its engines
+    /// compile for.
+    pub(package) vector_homes: u8,
+    /// `vector_homes` in a body with a call that returns and writes them: x86-64's 6 under System V
+    /// (`x64gen` `VSCR_SYSV`, xmm8..xmm13).
+    pub(package) vector_homes_calls: u8,
+    /// The vector registers the generator keeps for the values a block makes and reads itself, besides the
+    /// homes (`lir::ir::Package::vec_temps`): x86-64 6 (`vneed`), arm64 10 (v0..v7 and 2 of v16..v29).
+    pub(package) vector_temps: u8,
     /// The lane sizes whose saturating sums and differences the native backend computes in registers, a bit
     /// per size in bytes (1, 2, 4): `lir::ir::Package::vec_sat`.
     pub(package) vector_sat: u8,
@@ -104,13 +118,15 @@ pub(package) struct Isa {
     /// The native backend makes the bits of a 16-byte lane mask of bytes (bit `k` for byte `k`) in one
     /// instruction: `lir::ir::Package::mask_bits`. x86-64 PMOVMSKB.
     pub(package) mask_bits: bool,
+    /// The native backend makes the bits of a lane comparison (`lir::ir::mask_cmp`) in an operation no
+    /// longer than the lane masks' AND with each lane's bit and their sum: `lir::ir::Package::cmp_bits`.
+    /// x86-64 MOVMSK; wasm32 `bitmask`, one instruction on an x86-64 host and about the AND and the sum on
+    /// an arm64 one. A scan's bits are another fact (`mask_bits`): there an arm64 host's `bitmask` is
+    /// longer than the nibbles.
+    pub(package) cmp_bits: bool,
     /// The native backend inserts a scalar into any lane of a vector in a register (arm64 INS, wasm32
     /// `replace_lane`): `lir::ir::Package::lane_insert`. x86-64's SSE2 inserts 2-byte lanes and lane 0 only.
     pub(package) lane_insert: bool,
-    /// The vector register bytes of the bodies where the native backend gathers every lane of a vector in
-    /// one instruction (x86-64 VGATHER in an AVX2 body: 32); 0: in none.
-    /// `lir::ir::Package::gather_bytes`.
-    pub(package) gather_bytes: u32,
     /// The native backend reads or writes one lane of a vector in a register at an address in one
     /// instruction (wasm32 `v128.load32_lane`, `v128.store32_lane`): `lir::ir::Package::lane_mem`. Else a
     /// masked access of lane 0 alone is the lane's scalar load or store (`lir::opt` `lane0_access`).
@@ -354,12 +370,15 @@ pub(package) const ISAS: [Isa; 3] = [
         arg_copy: 0xFFFFFFFF,
         vector_copies: 4,
         vector_accs: 8,
+        vector_homes: 8,
+        vector_homes_calls: 6,
+        vector_temps: 6,
         vector_sat: 3,
         vector_absd: 3,
         vector_bits: 0x0E0000,
         mask_bits: true,
+        cmp_bits: true,
         lane_insert: false,
-        gather_bytes: 32,
         lane_mem: false,
         vminnum: 3,
         vector_perm3: 0,
@@ -407,12 +426,15 @@ pub(package) const ISAS: [Isa; 3] = [
         arg_copy: 16,
         vector_copies: 2,
         vector_accs: 16,
+        vector_homes: 20,
+        vector_homes_calls: 20,
+        vector_temps: 10,
         vector_sat: 7,
         vector_absd: 7,
         vector_bits: 0x0E0F07,
         mask_bits: false,
+        cmp_bits: false,
         lane_insert: true,
-        gather_bytes: 0,
         lane_mem: false,
         vminnum: 2,
         vector_perm3: 9,
@@ -460,12 +482,15 @@ pub(package) const ISAS: [Isa; 3] = [
         arg_copy: 0,
         vector_copies: 2,
         vector_accs: 8,
+        vector_homes: 8,
+        vector_homes_calls: 8,
+        vector_temps: 6,
         vector_sat: 3,
         vector_absd: 7,
         vector_bits: 0x0E0700,
         mask_bits: false,
+        cmp_bits: true,
         lane_insert: true,
-        gather_bytes: 0,
         lane_mem: true,
         vminnum: 1,
         vector_perm3: 2,
@@ -832,12 +857,15 @@ const UNKNOWN_ISA: Isa = Isa {
     arg_copy: 0,
     vector_copies: 4,
     vector_accs: 0,
+    vector_homes: 0,
+    vector_homes_calls: 0,
+    vector_temps: 0,
     vector_sat: 0,
     vector_absd: 0,
     vector_bits: 0,
     mask_bits: false,
+    cmp_bits: false,
     lane_insert: false,
-    gather_bytes: 0,
     lane_mem: false,
     vminnum: 0,
     vector_perm3: 0,

@@ -41,6 +41,7 @@ pub(package) struct Wide {
     pj: u32, // the one part the instructions of a run make now (`run_parts`), NONE: every part
     accs: u32, // the vector registers a loop's reductions may hold (`Package.vec_accs`), half the target's
     seen: Vector<Value>, // the split values a run reads or makes (`crowded`)
+    mk: Vector<Value>, // the values whose bits join into one lane mask (`whole`, `mask_packs`)
 }
 
 extend Wide {
@@ -58,6 +59,7 @@ extend Wide {
             pj: NONE,
             accs: 0,
             seen: Vector::<Value>::new(),
+            mk: Vector::<Value>::new(),
         };
     }
 
@@ -357,12 +359,17 @@ extend Wide {
         }
         let t = b.type_of(v);
         if !is_vec(t) {
-            // A lane mask: part j's bits from bit j * lanes on.
+            // A lane mask: part j's bits from bit j * lanes on; fewer values of more lanes where the parts'
+            // lane masks narrow first (`mask_packs`).
             let n = self.mask[x] >> 16;
-            let l = self.mask[x] & 0xFFFF;
-            let mut acc = VNONE;
+            self.mk.truncate(0);
             for j in 0..n {
-                let mut pv = self.parts[(self.at[x] + j) as usize];
+                self.mk.push(self.parts[(self.at[x] + j) as usize]);
+            }
+            let l = self.mask_packs(b, out, i, self.mask[x] & 0xFFFF);
+            let mut acc = VNONE;
+            for j in 0..self.mk.len() as u32 {
+                let mut pv = self.mk[j as usize];
                 if out.type_of(pv) != t {
                     pv = self.put(b, out, i, Inst { op: O_ZEXT, ty: t, aux: 0, a: pv, b: VNONE, c: VNONE });
                 }
@@ -383,6 +390,72 @@ extend Wide {
             let _ = self.put(b, out, i, Inst { op: O_STORE, ty: T_NONE, aux: al, a: a, b: pv, c: j * self.rb });
         }
         return self.put(b, out, i, Inst { op: O_LOAD, ty: t, aux: al, a: a, b: VNONE, c: 0 });
+    }
+
+    // The values of `mk`, the bits of the parts of a lane mask (`l` lanes a part), as fewer values of more
+    // lanes: when each is the bits of a comparison of 16-byte vectors (`mask_cmp_of`) of lanes wider than
+    // a byte, the comparisons' lane masks narrow by pairs into vectors of lanes half as wide (the even
+    // half-lanes of a pair, `O_VUNZIP`; the parts are 2 or 4) until one vector or byte lanes are
+    // left, whose bits are their lanes' signs (a signed `lt` with zeros). Sixteen 4-byte lanes then take
+    // three narrowings and one mask instruction (x86-64 two PACKSS, one PMOVMSKB; wasm32 one `bitmask`,
+    // which an arm64 host makes in several instructions) for four mask instructions, three shifts and
+    // three ORs. Put at old instruction `i`. The lanes of one value of `mk`.
+    fn mask_packs(self: &mut Self, b: &Body, out: &mut Body, i: u32, l: u32) u32 {
+        if self.rb != 16 || self.mk.len() < 2 || !self.mk.len().is_power_of_two() || l >= 16 {
+            return l;
+        }
+        for j in 0..self.mk.len() {
+            let v = self.mk[j];
+            if (v & (VPARAM | VFLAG)) != 0 {
+                return l;
+            }
+            let mc = mask_cmp_of(out, out.insts[v as usize]);
+            if mc.is_none() {
+                return l;
+            }
+            let tp = out.type_of(mc.unwrap().1);
+            if type_bytes(tp, 8) != 16 || lanes(tp) != l {
+                return l;
+            }
+        }
+        for j in 0..self.mk.len() {
+            let (c, x, y) = mask_cmp_of(out, out.insts[self.mk[j] as usize]).unwrap();
+            let mt = mask_type(out.type_of(x));
+            self.mk[j] = self.put(b, out, i, Inst { op: O_VCMP, ty: mt, aux: c, a: x, b: y, c: VNONE });
+        }
+        // Each round halves the lanes' width: at most 3 rounds.
+        let mut w = 16 / l;
+        while w > 1 && self.mk.len() > 1 {
+            w /= 2;
+            let nt = vec_type(int_type(w), 16 / w);
+            let n = self.mk.len();
+            for k in 0..n / 2 {
+                let p0 = self.put(
+                    b,
+                    out,
+                    i,
+                    Inst { op: O_BITCAST, ty: nt, aux: 0, a: self.mk[2 * k], b: VNONE, c: VNONE },
+                );
+                let p1 = self.put(
+                    b,
+                    out,
+                    i,
+                    Inst { op: O_BITCAST, ty: nt, aux: 0, a: self.mk[2 * k + 1], b: VNONE, c: VNONE },
+                );
+                self.mk[k] = self.put(b, out, i, Inst { op: O_VUNZIP, ty: nt, aux: 0, a: p0, b: p1, c: VNONE });
+            }
+            self.mk.truncate(n / 2);
+        }
+        let nt = vec_type(int_type(w), 16 / w);
+        let (zw, nw) = splat_words(out, nt, 0);
+        let z = self.put(b, out, i, Inst { op: O_WCONST, ty: nt, aux: 0, a: zw, b: nw, c: VNONE });
+        let code = (core::OP_SIMD + core::SIMD_CMP_LT as u32) as u16 | VOP_SIGNED;
+        for j in 0..self.mk.len() {
+            let at = out.pool_list([self.mk[j], z]);
+            let bt = ast::pick(16 / w > 8, T_I16, T_I8);
+            self.mk[j] = self.put(b, out, i, Inst { op: O_VOP, ty: bt, aux: code, a: at, b: 2, c: VNONE });
+        }
+        return 16 / w;
     }
 
     // The new parts of wide `v` into `tmp`: its own, or its whole value stored to its slot and loaded back
@@ -765,12 +838,13 @@ extend Wide {
             b.pool[(t.a + 2) as usize],
         ) == t.ty;
         let cast = rule == core::SR_BITCAST && k == 1 && self.splits(t0) && type_bytes(t0, 8) == type_bytes(t.ty, 8);
-        // An unchecked gather (place, indexes, mask, fallback) reads each lane alone.
+        // An unchecked gather (place, indexes, mask, fallback) reads each lane alone: by parts when its
+        // indexes have the lanes' width, so that a part of them is a part's indexes.
         let gather = code == core::OP_SIMD + core::SIMD_GATHER_UNCHECKED as u32 && k == 4 && !is_vec(t0) && lanes(
             b.type_of(b.pool[(t.a + 1) as usize]),
-        ) == lanes(t.ty) && self.splits(b.type_of(b.pool[(t.a + 1) as usize])) && is_int(
-            b.type_of(b.pool[(t.a + 2) as usize]),
-        ) && b.type_of(b.pool[(t.a + 3) as usize]) == t.ty;
+        ) == lanes(t.ty) && type_bytes(b.type_of(b.pool[(t.a + 1) as usize]), 8) == type_bytes(t.ty, 8) && self.splits(
+            b.type_of(b.pool[(t.a + 1) as usize]),
+        ) && is_int(b.type_of(b.pool[(t.a + 2) as usize])) && b.type_of(b.pool[(t.a + 3) as usize]) == t.ty;
         let wt = ast::pick(cmp, t0, t.ty);
         if !(shift || vec || cmp || choose || cast || gather) || !self.splits(wt) {
             return false;

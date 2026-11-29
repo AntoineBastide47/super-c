@@ -796,9 +796,11 @@ extend Gen {
         if r == NOREG || (free & bit(r)) == 0 {
             return NOREG;
         }
+        // `next_reg` may have bound `r` to the conversion's result that takes `i`'s bits (`seg_take`): the
+        // dying value left the register then, and that result keeps it.
         if (self.cr.tmps & bit(r)) != 0 {
             self.cr.tmps &= ~bit(r);
-        } else {
+        } else if self.cr.dies(self.cr.owner[r as usize]) {
             self.drop_reg(self.cr.owner[r as usize]);
         }
         self.cr.bind(i, r);
@@ -5856,6 +5858,8 @@ extend Gen {
             }
         }
         let (base, boff) = self.addr(t.a, 0);
+        // Every form below reads the base.
+        self.frame_use(base);
         if t.b == VNONE && off + boff == 0 && base != a::SP && base != a::FP {
             // The pointer itself (a reference's copy of it, `PTR_NONNULL`): its register when it dies here.
             let _ = self.def_from(i, t.a, base as u8);
@@ -5888,7 +5892,6 @@ extend Gen {
                 } else {
                     base
                 };
-                self.frame_use(rb);
                 self.emit(a::addsub_ext(true, 0, false, rd, rb, rw, xi, scale.trailing_zeros() as u32));
                 self.add_imm_any(rd as u8, ast::pick(rb == base, boff, 0) + off);
                 return true;
@@ -10711,13 +10714,16 @@ extend Gen {
     }
 
     // Widening sum `t` (`O_VSUMW`) into vector `i`: UADDLP of the narrow lanes until twice as wide as the
-    // accumulator's halves, then UADALP over the accumulator; a vector outside a v register sums each lane.
+    // accumulator's halves, then UADALP over the accumulator, or one more UADDLP into the result when the
+    // accumulator is zero (`zero_vec`, which the sum does not read); a vector outside a v register sums
+    // each lane.
     fn vsumw(self: &mut Self, i: u32, t: Inst) {
         let nt = self.cr.vt(t.b);
         let nb = type_bytes(t.ty, 8);
         let lt = lane_type(t.ty);
         let ab = type_bytes(lt, 8);
         let mut eb = type_bytes(lane_type(nt), 8);
+        let zero = zero_vec(self.cr.b(), t.a);
         if in_vreg(t.ty) {
             let q = a::on(nb == 16, 1u32 << 30);
             let mut rn = self.vec_use(t.b, V0 + 31);
@@ -10727,10 +10733,17 @@ extend Gen {
                 rn = V0 + 31;
                 eb *= 2;
             }
+            if zero {
+                let rd = self.vec_def(i);
+                self.emit(0x2E202800u32 | q | vsize(eb) << 22 | (rn - V0) as u32 << 5 | (rd - V0) as u32);
+                return;
+            }
             self.accumulate(0x2E206800u32 | q | vsize(eb) << 22, i, t.a, rn, NOREG);
             return;
         }
-        self.sync(t.a);
+        if !zero {
+            self.sync(t.a);
+        }
         self.sync(t.b);
         let d = self.cr.mdef(i);
         let n = lanes(t.ty);
@@ -10738,7 +10751,11 @@ extend Gen {
         let x = self.tmp(false);
         let y = self.tmp(false);
         for k in 0..n {
-            self.ld_lane(x, t.a, k, lt, false, true);
+            if zero {
+                self.mov_imm(x, 0, true);
+            } else {
+                self.ld_lane(x, t.a, k, lt, false, true);
+            }
             for j in 0..g {
                 self.ld_lane(y, t.b, k * g + j, lane_type(nt), false, false);
                 self.emit(a::addsub_reg(true, 0, false, x, x, y, 0, 0));
@@ -12752,7 +12769,7 @@ extend Gen {
                 self.emit(a::mov_reg(true, act, m));
             }
         }
-        if cs {
+        if cs && (t.aux & VOP_UNCHECKED) == 0 {
             // The packed lanes must fit from start.
             self.popcnt64(x, act);
             let w0 = self.code.len() as u32;

@@ -805,6 +805,9 @@ extend CEmit {
             l.pkg.vops = tgt::isa(pk.arch).vector_ops;
             l.pkg.vec_mulh = tgt::isa(pk.arch).vector_mulh;
             l.pkg.vec_accs = tgt::isa(pk.arch).vector_accs;
+            l.pkg.vec_homes = tgt::isa(pk.arch).vector_homes;
+            l.pkg.vec_homes_call = tgt::isa(pk.arch).vector_homes_calls;
+            l.pkg.vec_temps = tgt::isa(pk.arch).vector_temps;
             l.pkg.vec_sat = tgt::isa(pk.arch).vector_sat;
             l.pkg.vec_absd = tgt::isa(pk.arch).vector_absd;
             l.pkg.vec_sumw = tgt::isa(pk.arch).vector_sumw;
@@ -815,8 +818,8 @@ extend CEmit {
             l.pkg.align_loops = pk.opt > 0 && pk.opt != bman::OPT_S && pk.opt != bman::OPT_Z;
             l.pkg.fit_lines = l.pkg.align_loops && nat::obj_kind(pk.build_target) != nat::OBJ_MACHO;
             l.pkg.mask_bits = tgt::isa(pk.arch).mask_bits;
+            l.pkg.cmp_bits = tgt::isa(pk.arch).cmp_bits;
             l.pkg.lane_insert = tgt::isa(pk.arch).lane_insert;
-            l.pkg.gather_bytes = tgt::isa(pk.arch).gather_bytes;
             l.pkg.lane_mem = tgt::isa(pk.arch).lane_mem;
             l.pkg.vminnum = tgt::isa(pk.arch).vminnum;
             l.pkg.isa = tgt::isa(pk.arch).name;

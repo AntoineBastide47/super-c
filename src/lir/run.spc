@@ -86,7 +86,7 @@ pub(package) struct Run {
 }
 
 // `Run::use_cache` hashes every setting of a package: a field added to it is added there.
-static_assert(sizeof(usize) != 8 || sizeof(Package) == 864, "use_cache hashes every setting of a package");
+static_assert(sizeof(usize) != 8 || sizeof(Package) == 872, "use_cache hashes every setting of a package");
 
 // The result of an earlier build's job (`Run::cached`): the form callers inline, the final form, the
 // inliner facts, the hash of what callers read of them and the entry's place.
@@ -323,7 +323,7 @@ extend Run {
         let mut h = ch::Hash128 { a: salt, b: 0x2127599BF4325C37u64 };
         h.w(p.ptr_bytes as u64 | p.vec_regs as u64 << 32);
         h.w(
-            p.pic as u64 | p.no_plt as u64 << 1 | p.debug as u64 << 2 | p.omit_fp as u64 << 3 | p.tail as u64 << 4 | p.vfloat as u64 << 5 | p.vround_away as u64 << 6 | p.mul_high as u64 << 7 | p.bswap as u64 << 8 | p.bitrev as u64 << 9 | p.vucmp as u64 << 10 | p.ccmp as u64 << 11 | p.postinc as u64 << 12 | p.hfa_regs as u64 << 13 | p.apairs as u64 << 14 | p.sum_trees as u64 << 15 | p.pairs as u64 << 16 | p.align_loops as u64 << 17 | p.fit_lines as u64 << 18 | p.mask_bits as u64 << 19 | p.lane_insert as u64 << 20 | p.switch_tree as u64 << 21 | p.switch_tables as u64 << 22,
+            p.pic as u64 | p.no_plt as u64 << 1 | p.debug as u64 << 2 | p.omit_fp as u64 << 3 | p.tail as u64 << 4 | p.vfloat as u64 << 5 | p.vround_away as u64 << 6 | p.mul_high as u64 << 7 | p.bswap as u64 << 8 | p.bitrev as u64 << 9 | p.vucmp as u64 << 10 | p.ccmp as u64 << 11 | p.postinc as u64 << 12 | p.hfa_regs as u64 << 13 | p.apairs as u64 << 14 | p.sum_trees as u64 << 15 | p.pairs as u64 << 16 | p.align_loops as u64 << 17 | p.fit_lines as u64 << 18 | p.mask_bits as u64 << 19 | p.lane_insert as u64 << 20 | p.switch_tree as u64 << 21 | p.switch_tables as u64 << 22 | p.cmp_bits as u64 << 23,
         );
         h.w(
             p.protect as u64 | p.vops as u64 << 8 | p.vec_mulh as u64 << 16 | p.vec_sat as u64 << 24 | p.vec_absd as u64 << 32 | p.vec_reduce as u64 << 40 | p.vminnum as u64 << 48 | p.fmath as u64 << 56,
@@ -332,8 +332,9 @@ extend Run {
         h.w(p.arg_copy as u64 | p.ret_regs as u64 << 32);
         h.w(p.vec_max | self.lines as u64 << 63);
         h.w(
-            p.dit as u64 | p.sve_byte as u64 << 8 | p.vec_ld3 as u64 << 16 | p.lane_mem as u64 << 24 | p.gather_bytes as u64 << 32,
+            p.dit as u64 | p.sve_byte as u64 << 8 | p.vec_ld3 as u64 << 16 | p.lane_mem as u64 << 24 | p.vec_temps as u64 << 32,
         );
+        h.w(p.vec_homes as u64 | p.vec_homes_call as u64 << 32);
         h.w(p.copy_flags.len() as u64);
         for k in 0..p.copy_flags.len() {
             h.w(p.copy_flags[k]);
@@ -486,12 +487,14 @@ extend Run {
         if sc.o.split_pairs(p, b) {
             let _ = sc.o.run(p, b, true);
         }
-        // A body callers may inline keeps its form before the split of its wide vectors when a caller may
-        // compile for wider registers (`Package.vec_max`: a run-time copy that takes a backend entry made
-        // for the build's registers): that caller splits no vector its own registers hold.
+        // A body callers may inline keeps its form before the split of its wide vectors: a caller that
+        // compiles for wider registers (`Package.vec_max`: a run-time copy that takes a backend entry made
+        // for the build's registers) splits no vector its own registers hold, and a caller of the same
+        // registers takes that form when the split one is past the inliner's budget (decided below, on the
+        // final form): it splits its copy.
         let vec = p.cpu_of(b).vector;
         let mut wpre = Option::<Body>::None;
-        if vec != 0 && vec < p.vec_max && r.inline && r.shape[j as usize] && !b.naked && (il::bounded(b, r.cf.inline) || r.always[j as usize]) && wd::has_wide(
+        if vec != 0 && r.inline && r.shape[j as usize] && !b.naked && (il::bounded(b, r.cf.inline) || r.always[j as usize]) && wd::has_wide(
             b,
             vec,
         ) {
@@ -653,6 +656,14 @@ extend Run {
             Option::<PoolScratch>::None
         };
         b.compact_pool(&mut sc.o.cps);
+        // No caller has wider registers, and the split form fits a call: callers inline that one (a gather
+        // of 64 bytes under a mask parameter does not fit: its parts' lanes; a caller's copy of the form
+        // before the split may know the mask).
+        if wpre.is_some() && vec >= p.vec_max && il::small(b, r.cf.inline) {
+            if let Some(w) = replace(&mut wpre, Option::<Body>::None) {
+                recycle(&mut sc, w);
+            }
+        }
         let mut fits = r.inline && r.shape[j as usize];
         let keep = snap && (packed(b) || rotated);
         // The form callers inline: the one before the split of wide vectors, else the one before the loop

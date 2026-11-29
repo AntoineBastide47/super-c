@@ -5439,8 +5439,13 @@ extend Gen {
             let g = lanes(self.vt(t.b)) / n;
             let d = self.vdef(i);
             let x = self.tmp(w::I64);
+            let zero = zero_vec(self.b(), t.a);
             for k in 0..n {
-                self.ld_lane(t.a, k, lt, false, false);
+                if zero {
+                    self.c.i64_const(0);
+                } else {
+                    self.ld_lane(t.a, k, lt, false, false);
+                }
                 for j in 0..g {
                     self.ld_lane(t.b, k * g + j, nl, false, false);
                     self.c.op(w::I64_ADD);
@@ -6731,7 +6736,7 @@ extend Gen {
             }
             self.c.local(w::LOCAL_SET, act);
         }
-        if cs {
+        if cs && (t.aux & VOP_UNCHECKED) == 0 {
             // The packed lanes must fit from start: start <= len and the count <= len - start.
             self.c.local(w::LOCAL_GET, act);
             self.c.op(w::I64_POPCNT);
@@ -7801,6 +7806,9 @@ extend Gen {
             self.vget(t.a);
             self.vget(t.b);
             self.shuffle(&idx);
+        } else if op == O_VSUMW && zero_vec(self.b(), t.a) {
+            // A zero accumulator, which the sum does not read: the sums alone.
+            self.vsum_pairs(t.b, lane_type(self.vt(t.b)), lt);
         } else if op == O_VSUMW {
             self.vget(t.a);
             self.vsum_pairs(t.b, lane_type(self.vt(t.b)), lt);
@@ -8197,6 +8205,10 @@ extend Gen {
         if t.c != VNONE || !vfit(t0) {
             return false;
         }
+        if c >= core::SIMD_CMP_EQ && c <= core::SIMD_CMP_GE && !is_vec(t.ty) {
+            // The bits of a comparison of 16-byte vectors (`mask_cmp`): its mask, then `bitmask`.
+            return type_bytes(t0, 4) == 16 && is_int(t.ty) && mask_cmp_of(b, t).is_some();
+        }
         if rule == core::SR_BITCAST {
             return vfit(t.ty) && type_bytes(t.ty, 4) == type_bytes(t0, 4);
         }
@@ -8326,6 +8338,23 @@ extend Gen {
         }
         let c = (code - core::OP_SIMD) as u8;
         let rule = core::simd_op(c).rule;
+        if c >= core::SIMD_CMP_EQ && c <= core::SIMD_CMP_GE && !is_vec(t.ty) {
+            // A comparison's bits (`vop_form`): the lane mask's signs by `bitmask` (0x64 with the lane
+            // size's log times 0x20: `i8x16`, `i16x8`, `i32x4`, `i64x2`). A signed `lt` with zeros is the
+            // first operand's signs.
+            let (cc, p, q) = mask_cmp_of(b, t).unwrap();
+            if cc == C_SLT && zero_vec(b, q) {
+                self.vget(p);
+            } else {
+                self.vcmp_reg(Inst { op: O_VCMP, ty: mask_type(self.vt(p)), aux: cc, a: p, b: q, c: VNONE });
+            }
+            self.sop(0x64 + 0x20 * k as u32);
+            if t.ty == T_I64 {
+                self.c.op(w::I64_EXTEND_I32_U);
+            }
+            self.put(i);
+            return true;
+        }
         if rule == core::SR_REDUCE {
             self.vreduce_reg(i, c, a, lt, sg);
             return true;

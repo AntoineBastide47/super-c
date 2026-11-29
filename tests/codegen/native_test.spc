@@ -7840,6 +7840,78 @@ int main(void) {
     }
 }
 
+// An 8-byte vector the home plan keeps in its stack slot, read as an integer (Microsoft x64): the generator
+// loads it into a vector register for its MOVQ, never into a general one.
+@test
+fn x86_an_8_byte_vector_in_its_slot_reads_as_an_integer() {
+    let lir = M"(lir ptr 8
+sym @lanes fn global
+fn @lanes
+  sig (v2f64, i64) -> i8.b
+  slot s0 size 8 align 2
+b0(v0: v2f64, v1: i64):
+  v2 = slotaddr s0
+  v3 = iconst.i64 2
+  v4 = iconst.i64 0
+  v5 = iconst.i8 1
+  v6 = iconst.i32 100
+  v7 = iconst.i32 7
+  v8 = iconst.i64 1
+  v9 = iconst.i8 0
+  v10 = iconst.i32 3
+  v11 = iconst.i32 31
+  v12 = iconst.i32 1
+  v13 = vop.cast.ds.v2i32 (v0)
+  v14 = bitcast.i64 v13
+  store v14, v2 align 0
+  jmp b2(v4)
+b1:
+  ret v5
+b2(v15: i64):
+  v16 = lshr.i64 v1, v15
+  v17 = and.i64 v16, v8
+  v18 = icmp.ne v17, v4
+  v19 = trunc.i32 v15
+  br v18, b4, b3
+b3:
+  v20, v21 = addo.s.i32 v6, v19
+  br v21, b8, b5(v20)
+b4:
+  v22, v23 = mulo.s.i32 v19, v7
+  br v23, b9, b10
+b5(v24: i32):
+  v25 = ptradd v2, v15 * 4 inbounds
+  v26 = load.i32 v25 align 2
+  v27 = icmp.ne v26, v24
+  br v27, b7, b6
+b6:
+  v28 = add.i64 v15, v8
+  v29 = icmp.ult v28, v3
+  br v29, b2(v28), b1
+b7:
+  ret v9
+b8: cold
+  panic "attempt to add with overflow"
+b9: cold
+  panic "attempt to multiply with overflow"
+b10:
+  v30, v31 = addo.s.i32 v22, v10
+  br v31, b8, b11
+b11:
+  v32 = and.i32 v30, v11
+  v33, v34 = mulo.s.i32 v10, v32
+  br v34, b9, b12
+b12:
+  v35, v36 = addo.s.i32 v33, v12
+  br v36, b8, b5(v35)
+)";
+    let mut obj = Vector::<u8>::new();
+    assert(
+        object_of(lir, tgt::axis_index("windows", false), tgt::axis_index("x86_64", true), OMIT_FP, &mut obj),
+        "the Microsoft x64 object",
+    );
+}
+
 // Apple's arm64 convention has the caller extend an argument of 8 or 16 bits to 32 (zero, or sign for a
 // signed one): `@sat8`'s and `@diff8`'s extensions of their parameters are their registers there (no
 // `uxtb`, `sxtb`), and elsewhere (Linux) they extend. They give the C results.
@@ -9808,6 +9880,49 @@ b0(v0: ptr):
     assert_eq(elf_text_count(&a64, 0xFFE0FFFF, 0xAA0003E0), 0);
     if cli::has_cc() {
         assert_eq(run_native(&lir, drv), 0);
+    }
+}
+
+// arm64: a value made in the register of an operand that dies at it (`take_dying`), before a conversion
+// that keeps its bits and whose result the plan holds in that same register (`next_reg` binds the result
+// there): the result keeps the register. The 0 or 1 of two comparisons of a byte, zero-extended into a
+// join's parameter, is made over the byte. It gives the C results.
+@test
+fn a_dying_operands_register_stays_the_next_conversions() {
+    let lir = M"(lir ptr 8
+sym @kind fn global
+fn @kind
+  sig (ptr, i32) -> i32
+b0(v0: ptr, v1: i32):
+  v2 = iconst.i8 64
+  v3 = iconst.i8 0
+  v4 = iconst.i8 6
+  v5 = iconst.i8 7
+  v6 = iconst.i32 1
+  v7 = load.i8 v0+15 align 0
+  v8 = and.i8 v7, v2
+  v9 = icmp.eq v8, v3
+  br v9, b2, b1
+b1:
+  v10 = zext.i32 v7
+  v11 = or.i32 v1, v6
+  v12 = udiv.i32 v10, v11
+  jmp b3(v12)
+b2:
+  v13 = icmp.eq v7, v4
+  v14 = icmp.eq v7, v5
+  v15 = or.i8 v13, v14
+  v16 = zext.i32 v15
+  jmp b3(v16)
+b3(v17: i32):
+  v18 = add.i32 v17, v1
+  ret v18
+)";
+    let drv = "#include <stdint.h>\nint32_t kind(uint8_t *, int32_t);\nint main(void) {\n  uint8_t p[16] = {0};\n  p[15] = 6;\n  if (kind(p, 10) != 11) return 1;\n  p[15] = 7;\n  if (kind(p, 10) != 11) return 2;\n  p[15] = 5;\n  if (kind(p, 10) != 10) return 3;\n  p[15] = 200;\n  if (kind(p, 10) != 28) return 4;\n  return 0;\n}\n";
+    let mut obj = Vector::<u8>::new();
+    assert(object_of(lir, tgt::axis_index("linux", false), tgt::axis_index("aarch64", true), 0, &mut obj), "the object");
+    if cli::has_cc() {
+        assert_eq(run_native(lir, drv), 0);
     }
 }
 
@@ -11815,6 +11930,133 @@ fn main() i32 {
     assert(ok, "a swizzle");
     let mut cmd = format("\"{}/app\"", p.dir());
     assert_eq(cli::run_with(cmd.cstr(), null, null, null, ""), 0);
+}
+
+// A `compress_store` lowers to one test that the vector's lanes fit after the start, whole stores of its
+// steps, and at the end of the slice a second test, the bounds trap and a lane loop that checks nothing
+// (`unchecked`: no checked `compress_store` is left); a checked gather to one comparison of its indices with the length, a failure block that traps at the
+// lowest failing active lane (`__sc_lane_bounds`), and a gather that checks no lane, whose lanes of a
+// constant mask then load. On an x86-64 host the copy for AVX2 moves 8 lanes a step by a vector of
+// indices, and the baseline one loads each gathered lane into lane 0 of zeros. The program checks the
+// packed lanes, the elements past the last vector and the gathered sums in the copy its processor runs,
+// and with an argument the trap's text: the lowest failing lane is 9, since the mask leaves lane 5 out.
+@test
+fn compress_store_and_gather_check_their_range_once() {
+    let p = cli::proj_new();
+    p.mkfile(
+        "main.spc",
+        M"(import std::simd;
+@noinline
+fn lowpack(v: Simd<f32, 16>, t: f32, out: []mut f32, k: usize) usize {
+    return simd::compress_store(out, k, v.greater_than(Simd::<f32, 16>::splat(t)), v);
+}
+@noinline
+fn lowpick(x: []f32, ix: Simd<u32, 16>) f32 {
+    return simd::reduce_add_tree(simd::gather(x, ix, Mask::<16>::splat(true), Simd::<f32, 16>::splat(0.0)));
+}
+@noinline
+fn lowpart(x: []f32, ix: Simd<u32, 16>, m: u64) f32 {
+    return simd::reduce_add_tree(simd::gather(x, ix, Mask::<16>::from_bits_truncate(m), Simd::<f32, 16>::splat(0.0)));
+}
+fn main(args: Vector<str>) i32 {
+    let mut x = [0.0f32; 64];
+    let mut ix = [0u32; 16];
+    let mut out = [-1.0f32; 96];
+    for k in 0..64usize {
+        x[k] = (k * 37 % 64) as f32;
+    }
+    for k in 0..16usize {
+        ix[k] = ((k * 5 + 3) % 64) as u32;
+    }
+    let mut n: usize = 0;
+    for c in 0..4usize {
+        n += lowpack(simd::load::<f32, 16>(x, 16 * c), 20.5, out, n);
+    }
+    let mut j: usize = 0;
+    for k in 0..64usize {
+        if x[k] > 20.5 {
+            if out[j] != x[k] {
+                return 1;
+            }
+            j += 1;
+        }
+    }
+    if n != j {
+        return 2;
+    }
+    for k in 64..96usize {
+        if out[k] != -1.0 {
+            return 3;
+        }
+    }
+    // 12 elements for 16 lanes, 8 of them active: the whole stores run at the end of a slice too, so
+    // an element after the count holds a lane.
+    let mut near = [-1.0f32; 12];
+    let mut w = [0.0f32; 16];
+    for k in 0..8usize {
+        w[k] = 30.0 + k as f32;
+    }
+    if lowpack(simd::load::<f32, 16>(w, 0), 20.5, near, 0) != 8 || near[7] != 37.0 || near[8] == -1.0 {
+        return 6;
+    }
+    let mut want: f32 = 0.0;
+    let mut part: f32 = 0.0;
+    for k in 0..16usize {
+        want += x[ix[k] as usize];
+        if k != 5 {
+            part += x[ix[k] as usize];
+        }
+    }
+    if lowpick(x, simd::load::<u32, 16>(ix, 0)) != want {
+        return 4;
+    }
+    // Lane 5 is not active: its index is not checked.
+    ix[5] = 70;
+    if lowpart(x, simd::load::<u32, 16>(ix, 0), 0xFFDF) != part {
+        return 5;
+    }
+    if args.len() > 1 {
+        ix[9] = 64;
+        ix[12] = 99;
+        return lowpart(x, simd::load::<u32, 16>(ix, 0), 0xFFDF) as i32;
+    }
+    return 0;
+}
+)",
+    );
+    let r = cli::superc_env_in(p.dir(), "SC_LIR_PRINT", "lowp", "build --profile=release main.spc -o app");
+    let mut ok = r.ok() && r.out_has("vop.compress_store.s.unchecked") && !r.out_has("vop.compress_store.s.i");
+    ok = ok && r.out_has("__sc_vec_bounds");
+    // No checked gather is left: the trap's call, and the lanes' loads under the constant mask.
+    ok = ok && !r.out_has("vop.gather.") && r.out_has("__sc_lane_bounds") && r.out_has("load.f32");
+    if tgt::host_isa() == tgt::axis_index("x86_64", true) {
+        ok = ok && r.out_has("swizzle_or_zero.unchecked.v8i32") && r.out_has("vinsert.0.v4f32");
+    }
+    if !ok {
+        r.show();
+    }
+    assert(ok, "one range test, whole steps, a gather without lane checks");
+    // No count is made before the branch (each arm makes its own): an engine that places a value in each
+    // block that reads it then makes the mask's values once. wasm32's first count is in the rare block.
+    let w = cli::superc_env_in(
+        p.dir(),
+        "SC_LIR_PRINT",
+        "lowpack",
+        "build --profile=release --target=wasm main.spc -o app.wasm",
+    );
+    let count = w.text().find("popcnt.");
+    let rare = w.text().find(": unlikely");
+    let wok = w.ok() && rare >= 0 && rare < count;
+    if !wok {
+        w.show();
+    }
+    assert(wok, "no count before the branch");
+    let mut cmd = format("\"{}/app\"", p.dir());
+    assert_eq(cli::run_with(cmd.cstr(), null, null, null, ""), 0);
+    let mut trap = format("\"{}/app\" trap", p.dir());
+    let mut op = format("{}/.trapout", p.dir());
+    let t = cli::exec_env(trap.cstr(), op.cstr(), "");
+    assert(t.exit != 0 && t.out_shows("lane 9: index out of bounds: the index is 64 but the length is 64"), "the trap");
 }
 
 // On an arm64 host, `reduce_add_tree` of an `f32x4` (its Neon entry's `vget_low_f32` and `vget_lane_f32`)
@@ -25339,6 +25581,239 @@ int main(void) {
     assert_eq(run_wide(lir, drv), 0);
 }
 
+// A `compress_store` whose count the lowering has checked (`VOP_UNCHECKED`) is its lane loop alone: no
+// count, no test and no call of the bounds trap, on x86-64 and arm64; the checked one calls the trap.
+// Both store the same lanes.
+@test
+fn an_unchecked_compress_store_checks_no_count() {
+    let head = M"(lir ptr 8
+sym @pack fn global
+fn @pack
+  layout l0 size 16 align 3 [0 ptr, 8 i64]
+  sig (l0, i64, i64, ptr) -> i64
+b0(v0: ptr, v1: i64, v2: i64, v3: ptr):
+  v4 = trunc.i8 v2
+  v5 = load.v8i32 v3 align 0
+)";
+    let checked = format("{}  v6 = vop.compress_store.s.i64 (v0, v1, v4, v5)\n  ret v6\n", head);
+    let unchecked = format("{}  v6 = vop.compress_store.s.unchecked.i64 (v0, v1, v4, v5)\n  ret v6\n", head);
+    for isa in ["x86_64", "aarch64"] {
+        let mut a = Vector::<u8>::new();
+        let mut b = Vector::<u8>::new();
+        assert(object_of(&checked, tgt::axis_index("linux", false), tgt::axis_index(isa, true), 0, &mut a), isa);
+        assert(object_of(&unchecked, tgt::axis_index("linux", false), tgt::axis_index(isa, true), 0, &mut b), isa);
+        assert(holds_name(&a, "__sc_vec_bounds") && !holds_name(&b, "__sc_vec_bounds"), isa);
+    }
+    if !cli::has_cc() {
+        return; // a C driver links it
+    }
+    let drv = M"(#include <stdint.h>
+struct slice { int32_t *p; uint64_t n; };
+uint64_t pack(struct slice, uint64_t, uint64_t, const int32_t *);
+void __sc_vec_bounds(uint64_t w, uint64_t i, uint64_t n) { __builtin_trap(); }
+int main(void) {
+  int32_t v[8] = {1, 2, 3, 4, 5, 6, 7, 8}, o[12];
+  for (int k = 0; k < 12; k++) o[k] = 90 + k;
+  struct slice s = {o, 8};
+  if (pack(s, 3, 0xB5, v) != 5) return 1;
+  int32_t w[5] = {1, 3, 5, 6, 8};
+  for (int k = 0; k < 12; k++) if (o[k] != (k >= 3 && k < 8 ? w[k - 3] : 90 + k)) return 2 + k;
+  return 0;
+}
+)";
+    assert_eq(run_native(&checked, drv), 0);
+    assert_eq(run_native(&unchecked, drv), 0);
+}
+
+// x86-64 counts the lanes of a checked `compress_store` by POPCNT where the processor has it: no constant
+// of the bit count in registers (0x5555555555555555), which the baseline holds.
+@test
+fn x86_counts_compress_store_lanes_by_popcnt() {
+    let checked = M"(lir ptr 8
+sym @pack fn global
+fn @pack
+  layout l0 size 16 align 3 [0 ptr, 8 i64]
+  sig (l0, i64, i64, ptr) -> i64
+b0(v0: ptr, v1: i64, v2: i64, v3: ptr):
+  v4 = trunc.i8 v2
+  v5 = load.v8i32 v3 align 0
+  v6 = vop.compress_store.s.i64 (v0, v1, v4, v5)
+  ret v6
+)";
+    let bits: [u8; 8] = [0x55; 8];
+    let mut plain = Vector::<u8>::new();
+    let mut pop = Vector::<u8>::new();
+    assert(
+        object_of(checked, tgt::axis_index("linux", false), tgt::axis_index("x86_64", true), 0, &mut plain),
+        "x86-64",
+    );
+    assert(
+        object_of(checked, tgt::axis_index("linux", false), tgt::axis_index("x86_64", true), POPCNT, &mut pop),
+        "x86-64 with POPCNT",
+    );
+    assert(holds(&plain, bits[0..8]) && !holds(&pop, bits[0..8]), "the lanes counted by POPCNT");
+}
+
+// x86-64: a scalar load of 4 or 8 bytes put into lane 0 of a vector of zeros is one load into the vector
+// register, which clears the other lanes (`lv::FOLD_ZLANE`: MOVSS, F3 0F 10, or MOVQ, F3 0F 7E, with a
+// memory ModRM), so a vector of four gathered floats is 4 such loads and 3 interleaves, with no MOVSS
+// between registers. Every target gives the C results.
+@test
+fn a_lane_loaded_into_zeros_is_one_load() {
+    let lir = M"(lir ptr 8
+sym @build fn global
+sym @pair fn global
+fn @build
+  sig (ptr, ptr, ptr) -> void
+b0(v0: ptr, v1: ptr, v2: ptr):
+  v3 = wconst.v4f32 0x0, 0x0
+  v4 = load.i32 v1 align 2
+  v5 = zext.i64 v4
+  v6 = ptradd v0, v5 * 4
+  v7 = load.f32 v6 align 2
+  v8 = vinsert.0.v4f32 v3, v7
+  v9 = load.i32 v1+4 align 2
+  v10 = zext.i64 v9
+  v11 = ptradd v0, v10 * 4
+  v12 = load.f32 v11 align 2
+  v13 = vinsert.0.v4f32 v3, v12
+  v14 = load.i32 v1+8 align 2
+  v15 = zext.i64 v14
+  v16 = ptradd v0, v15 * 4
+  v17 = load.f32 v16 align 2
+  v18 = vinsert.0.v4f32 v3, v17
+  v19 = load.i32 v1+12 align 2
+  v20 = zext.i64 v19
+  v21 = ptradd v0, v20 * 4
+  v22 = load.f32 v21 align 2
+  v23 = vinsert.0.v4f32 v3, v22
+  v24 = bitcast.v4i32 v8
+  v25 = bitcast.v4i32 v13
+  v26 = vziplo.v4i32 v24, v25
+  v27 = bitcast.v4i32 v18
+  v28 = bitcast.v4i32 v23
+  v29 = vziplo.v4i32 v27, v28
+  v30 = bitcast.v2i64 v26
+  v31 = bitcast.v2i64 v29
+  v32 = vziplo.v2i64 v30, v31
+  store v32, v2 align 0
+  ret
+fn @pair
+  sig (ptr, ptr) -> void
+b0(v0: ptr, v1: ptr):
+  v2 = wconst.v2i64 0x0, 0x0
+  v3 = load.i64 v0+8 align 3
+  v4 = vinsert.0.v2i64 v2, v3
+  v5 = load.i64 v0 align 3
+  v6 = vinsert.0.v2i64 v2, v5
+  v7 = vziplo.v2i64 v4, v6
+  store v7, v1 align 0
+  v8 = wconst.v4i32 0x0, 0x0
+  v9 = load.i32 v0+4 align 2
+  v10 = vinsert.0.v4i32 v8, v9
+  store v10, v1+16 align 0
+  v11 = wconst.v2f64 0x0, 0x0
+  v12 = load.f64 v0+16 align 3
+  v13 = vinsert.0.v2f64 v11, v12
+  store v13, v1+32 align 0
+  ret
+)";
+    let mut obj = Vector::<u8>::new();
+    assert(object_of(lir, tgt::axis_index("linux", false), tgt::axis_index("x86_64", true), 0, &mut obj), "the object");
+    // F3, maybe a REX, 0F and the opcode: 10 (MOVSS) and 7E (MOVQ), by their ModRM's mod.
+    let mut loads = [0u32; 2];
+    let mut moves = 0u32;
+    for at in 0..obj.len() - 5 {
+        if obj[at] != 0xF3 {
+            continue;
+        }
+        let k = at + 1 + (obj[at + 1] >> 4 == 4) as usize;
+        if obj[k] != 0x0F || obj[k + 1] != 0x10 && obj[k + 1] != 0x7E {
+            continue;
+        }
+        if obj[k + 2] >> 6 == 3 {
+            moves += 1;
+        } else {
+            loads[(obj[k + 1] == 0x7E) as usize] += 1;
+        }
+    }
+    assert(loads[0] >= 5 && loads[1] >= 3 && moves == 0, "each lane 0 is one load from memory");
+    if !cli::has_cc() {
+        return; // a C driver links it
+    }
+    let drv = M"(#include <stdint.h>
+#include <string.h>
+void build(const float *, const uint32_t *, float *);
+void pair(const uint64_t *, uint64_t *);
+int main(void) {
+  float x[8] = {1.5f, 2.5f, 3.5f, 4.5f, 5.5f, 6.5f, 7.5f, 8.5f}, o[4];
+  uint32_t ix[4] = {7, 0, 5, 2};
+  build(x, ix, o);
+  for (int k = 0; k < 4; k++) if (o[k] != x[ix[k]]) return 1 + k;
+  uint64_t q[3] = {0x1111111122222222ull, 0x3333333344444444ull, 0}, r[6];
+  double d = 2.25, e;
+  memcpy(&q[2], &d, 8);
+  memset(r, 0xff, sizeof r);
+  pair(q, r);
+  memcpy(&e, &r[4], 8);
+  if (r[0] != q[1] || r[1] != q[0]) return 10;
+  if (r[2] != 0x11111111ull || r[3] != 0) return 11;
+  if (e != 2.25 || r[5] != 0) return 12;
+  return 0;
+}
+)";
+    assert_eq(run_native(lir, drv), 0);
+    assert_eq(run_wide(lir, drv), 0);
+}
+
+// x86-64 with AVX2: the 4-byte lanes of a 32-byte vector move by a vector of indices below 8
+// (`swizzle_or_zero` unchecked: VPERMD, VEX map 0F38 opcode 36) that 8 bytes widen to (VPMOVZXBD, opcode
+// 31). Every target gives the C results.
+@test
+fn lanes_of_32_bytes_move_by_a_vector_of_indices() {
+    let lir = M"(lir ptr 8
+sym @perm fn global
+fn @perm
+  sig (ptr, ptr, ptr) -> void
+b0(v0: ptr, v1: ptr, v2: ptr):
+  v3 = load.v8i32 v0 align 0
+  v4 = load.v8i8 v1 align 0
+  v5 = zext.v8i32 v4
+  v6 = vop.swizzle_or_zero.unchecked.v8i32 (v3, v5)
+  store v6, v2 align 0
+  ret
+)";
+    let mut wide = Vector::<u8>::new();
+    assert(
+        object_of(lir, tgt::axis_index("linux", false), tgt::axis_index("x86_64", true), WIDE, &mut wide),
+        "the AVX2 object",
+    );
+    // VEX map 0F38 (C4, map 2), 256 bits: VPERMD (36) and VPMOVZXBD (31).
+    let mut perms = [0u32; 2];
+    for at in 0..wide.len() - 4 {
+        if wide[at] == 0xC4 && (wide[at + 1] & 0x1F) == 2 && (wide[at + 2] >> 2 & 1) == 1 {
+            perms[0] += (wide[at + 3] == 0x36) as u32;
+            perms[1] += (wide[at + 3] == 0x31) as u32;
+        }
+    }
+    assert(perms[0] == 1 && perms[1] == 1, "one VPERMD by indices one VPMOVZXBD widens");
+    if !cli::has_cc() {
+        return; // a C driver links it
+    }
+    let drv = M"(#include <stdint.h>
+void perm(const uint32_t *, const uint8_t *, uint32_t *);
+int main(void) {
+  uint32_t v[8] = {10, 11, 12, 13, 14, 15, 16, 17}, po[8];
+  uint8_t pi[8] = {7, 7, 0, 3, 5, 1, 6, 2};
+  perm(v, pi, po);
+  for (int k = 0; k < 8; k++) if (po[k] != v[pi[k]]) return 1 + k;
+  return 0;
+}
+)";
+    assert_eq(run_native(lir, drv), 0);
+    assert_eq(run_wide(lir, drv), 0);
+}
+
 // x86-64: an intrinsic's argument that a register holds stays there when that register is the name of
 // another argument which itself stays in its own register. Under Microsoft x64 `@mm`'s loads take xmm0,
 // xmm1 and xmm2: the minimum reads its first argument in xmm1, the template's name of its second, and
@@ -26010,4 +26485,527 @@ int main(void) {
 )";
     assert_eq(run_native(lir, drv), 0);
     assert_eq(run_wasm(lir, drv), 0);
+}
+
+// x86-64 with AVX2: the lane masks of two comparisons of 4-byte lanes narrow to 16 bytes by three shuffles
+// (`vpackssdw`, `vpacksswb`, one `vpermd`: VEX map 0F38, 36; no `vpermq`: map 0F3A, 00), and a comparison
+// reads an operand that one load gives it in memory (`vcmpps` with a memory operand). `@mix` gives the C
+// results, lane by lane.
+@test
+fn x64_avx_masks_narrow_by_three_shuffles_and_compare_in_memory() {
+    let lir = M"(lir ptr 8
+sym @mix fn global
+fn @mix
+  sig (ptr, ptr, ptr, ptr, ptr) -> void
+  cpu 32 917504 9 1028 0 319 1
+b0(v0: ptr, v1: ptr, v2: ptr, v3: ptr, v4: ptr):
+  v5 = load.v8f32 v1 align 0
+  v6 = load.v8f32 v0 align 0
+  v7 = load.v8f32 v0+32 align 0
+  v8 = load.v16i8 v2 align 0
+  v9 = load.v16i8 v3 align 0
+  v10 = vcmp.ogt.v8i32 v6, v5
+  v11 = vcmp.ogt.v8i32 v7, v5
+  v12 = bitcast.v16i16 v10
+  v13 = bitcast.v16i16 v11
+  v14 = vunzip.v16i16 v12, v13
+  v15 = trunc.v16i8 v14
+  v16 = vsel.v16i8 v15, v8, v9
+  store v16, v4 align 0
+  ret
+)";
+    let mut obj = Vector::<u8>::new();
+    assert(object_of(lir, tgt::axis_index("linux", false), tgt::axis_index("x86_64", true), 0, &mut obj), "the object");
+    let mut permd: u32 = 0;
+    let mut permq: u32 = 0;
+    let mut in_mem: u32 = 0;
+    for x in 0..obj.len() - 4 {
+        let three = obj[x] == 0xC4;
+        permd += (three && (obj[x + 1] & 0x1F) == 2 && obj[x + 3] == 0x36) as u32;
+        permq += (three && (obj[x + 1] & 0x1F) == 3 && obj[x + 3] == 0x00) as u32;
+        // `vcmpps` (0F C2) under either VEX form, its operand in memory (a ModRM byte below C0).
+        in_mem += (obj[x] == 0xC5 && obj[x + 2] == 0xC2 && obj[x + 3] < 0xC0) as u32;
+        in_mem += (three && (obj[x + 1] & 0x1F) == 1 && obj[x + 3] == 0xC2 && obj[x + 4] < 0xC0) as u32;
+    }
+    assert_eq(permd, 1);
+    assert_eq(permq, 0);
+    assert_eq(in_mem, 2);
+    if !cli::has_cc() {
+        return; // a C driver links it
+    }
+    let drv = M"(#include <stdint.h>
+void mix(const float *, const float *, const uint8_t *, const uint8_t *, uint8_t *);
+int main(void) {
+  float x[16], t[8];
+  uint8_t p[16], q[16], o[16];
+  for (int k = 0; k < 16; k++) {
+    x[k] = (float)(k * 5 % 7) - 3.0f;
+    p[k] = (uint8_t)(k + 1);
+    q[k] = (uint8_t)(100 + k);
+  }
+  for (int k = 0; k < 8; k++) t[k] = (float)(k % 3) - 1.0f;
+  mix(x, t, p, q, o);
+  for (int k = 0; k < 16; k++)
+    if (o[k] != (x[k] > t[k % 8] ? p[k] : q[k])) return 1 + k;
+  return 0;
+}
+)";
+    assert_eq(run_x64_feature(lir, drv, "avx2", 0), 0);
+}
+
+// A value two arms of a loop pass on takes a register though one arm, a rare block whose 64-byte copy
+// reads many registers, has no room for one more home (four loop values hold registers through it): the
+// register is the value's at that block's terminator alone. `@f`'s x86-64 loop adds no value from the
+// stack (`add r64, [rsp + d]`: 03 with a SIB byte 24). The body gives the C results on both paths.
+@test
+fn a_value_joined_after_a_full_rare_block_takes_a_register() {
+    let lir = M"(lir ptr 8
+sym @f fn global
+fn @f
+  sig (ptr, ptr, ptr, ptr, i64, i64) -> i64
+b0(v0: ptr, v1: ptr, v2: ptr, v3: ptr, v4: i64, v5: i64):
+  v6 = iconst.i64 0
+  v7 = iconst.i64 1
+  jmp b1(v6, v6, v6, v6)
+b1(v8: i64, v9: i64, v10: i64, v11: i64):
+  v12 = ptradd v0, v8 * 8
+  v13 = load.i64 v12 align 3
+  v14 = icmp.ult v9, v5
+  br v14, b2, b3
+b2:
+  v15 = add.i64 v10, v11
+  v16 = add.i64 v15, v13
+  v17 = ptradd v1, v9 * 8
+  store v16, v17 align 3
+  v18 = and.i64 v13, v7
+  jmp b4(v18)
+b3: unlikely
+  v19 = load.v16f32 v2 align 0
+  store v19, v3 align 0
+  jmp b4(v7)
+b4(v20: i64):
+  v21 = add.i64 v9, v20
+  v22 = add.i64 v8, v7
+  v23 = add.i64 v10, v9
+  v24 = xor.i64 v11, v8
+  v25 = icmp.ult v22, v4
+  br v25, b1(v22, v21, v23, v24), b5(v21, v23, v24)
+b5(v26: i64, v27: i64, v28: i64):
+  v29 = add.i64 v26, v27
+  v30 = add.i64 v29, v28
+  ret v30
+)";
+    let mut obj = Vector::<u8>::new();
+    assert(object_of(lir, tgt::axis_index("linux", false), tgt::axis_index("x86_64", true), 0, &mut obj), "the object");
+    let mut adds: u32 = 0;
+    for x in 0..obj.len() - 3 {
+        adds += ((obj[x] & 0xF8) == 0x48 && obj[x + 1] == 0x03 && obj[x + 2] < 0xC0 && (obj[x + 2] & 7) == 4 && obj[x + 3] == 0x24) as u32;
+    }
+    assert_eq(adds, 0);
+    if !cli::has_cc() {
+        return; // a C driver links it
+    }
+    let drv = M"(#include <stdint.h>
+#include <string.h>
+int64_t f(const int64_t *, int64_t *, const float *, float *, int64_t, int64_t);
+int main(void) {
+  int64_t a[24], out[24];
+  float src[16], dst[16];
+  for (int k = 0; k < 24; k++) a[k] = k * 7 % 5;
+  for (int k = 0; k < 16; k++) src[k] = (float)k + 0.5f;
+  for (int lim = 0; lim < 12; lim += 3) {
+    int64_t want[24], k = 0, s1 = 0, s2 = 0;
+    int copied = 0;
+    memset(out, 0, sizeof out);
+    memset(want, 0, sizeof want);
+    memset(dst, 0, sizeof dst);
+    for (int i = 0; i < 24; i++) {
+      int64_t j = 1;
+      if (k < lim) {
+        want[k] = s1 + s2 + a[i];
+        j = a[i] & 1;
+      } else {
+        copied = 1;
+      }
+      s1 += k;
+      s2 ^= i;
+      k += j;
+    }
+    if (f(a, out, src, dst, 24, lim) != k + s1 + s2) return 1 + lim;
+    if (memcmp(out, want, sizeof out) != 0) return 20 + lim;
+    if (copied != (memcmp(dst, src, sizeof dst) == 0)) return 40 + lim;
+  }
+  return 0;
+}
+)";
+    assert_eq(run_native(lir, drv), 0);
+}
+
+// A zero extension of a narrow `or` is the `or`'s own register only where its bits above the type are 0:
+// `@fit` joins two bytes (a left shift by 8 of a byte extended to 16 bits fits), `@over` shifts by 9 (bit 16
+// of the 32-bit operation is set, and the extension clears it), `@down` shifts right. Each gives the C
+// result.
+@test
+fn a_narrow_join_extends_only_where_its_upper_bits_may_be_set() {
+    let lir = M"(lir ptr 8
+sym @fit fn global
+sym @over fn global
+sym @down fn global
+fn @fit
+  sig (ptr) -> i64
+b0(v0: ptr):
+  v1 = load.i8 v0 align 0
+  v2 = load.i8 v0+1 align 0
+  v3 = zext.i16 v1
+  v4 = zext.i16 v2
+  v5 = iconst.i16 8
+  v6 = shl.i16 v4, v5
+  v7 = or.i16 v3, v6
+  v8 = zext.i64 v7
+  ret v8
+fn @over
+  sig (ptr) -> i64
+b0(v0: ptr):
+  v1 = load.i8 v0 align 0
+  v2 = load.i8 v0+1 align 0
+  v3 = zext.i16 v1
+  v4 = zext.i16 v2
+  v5 = iconst.i16 9
+  v6 = shl.i16 v4, v5
+  v7 = or.i16 v3, v6
+  v8 = zext.i64 v7
+  ret v8
+fn @down
+  sig (ptr) -> i64
+b0(v0: ptr):
+  v1 = load.i16 v0 align 0
+  v2 = load.i8 v0+1 align 0
+  v3 = zext.i16 v2
+  v4 = iconst.i16 3
+  v5 = lshr.i16 v1, v4
+  v6 = xor.i16 v5, v3
+  v7 = zext.i64 v6
+  ret v7
+)";
+    if !cli::has_cc() {
+        return; // a C driver links it
+    }
+    let drv = M"(#include <stdint.h>
+#include <string.h>
+int64_t fit(const uint8_t *);
+int64_t over(const uint8_t *);
+int64_t down(const uint8_t *);
+int main(void) {
+  for (int k = 0; k < 256; k += 17) {
+    uint8_t b[2] = {(uint8_t)(k * 3 + 1), (uint8_t)(255 - k)};
+    uint16_t w;
+    memcpy(&w, b, 2);
+    if (fit(b) != (int64_t)(uint16_t)(b[0] | b[1] << 8)) return 1;
+    if (over(b) != (int64_t)(uint16_t)(b[0] | b[1] << 9)) return 2;
+    if (down(b) != (int64_t)(uint16_t)((w >> 3) ^ b[1])) return 3;
+  }
+  return 0;
+}
+)";
+    assert_eq(run_native(lir, drv), 0);
+}
+
+// The LIR of `@ord`: the twelve masks of `ge` and `le`, signed and unsigned, over the 1-, 2- and 4-byte
+// lanes of two vectors of `n` bytes, stored one after the other; an AVX2 body with `avx`.
+fn ord_lir(n: u32, avx: bool) String {
+    let mut t = String::new();
+    t.push_str("lir ptr 8\nsym @ord fn global\nfn @ord\n  sig (ptr, ptr, ptr) -> void\n");
+    if avx {
+        t.push_str("  cpu 32 917504 9 1028 0 319 1\n");
+    }
+    t.push_str("b0(v0: ptr, v1: ptr, v2: ptr):\n");
+    let conds: [str<'static>; 4] = ["sge", "sle", "uge", "ule"];
+    let mut v: u32 = 3;
+    let mut at: u32 = 0;
+    for w in [1u32, 2, 4] {
+        let ty = format("v{}i{}", n / w, w * 8);
+        t.push_str(
+            format("  v{} = load.{} v0 align 0\n  v{} = load.{} v1 align 0\n", v, ty.as_str(), v + 1, ty.as_str()).as_str(),
+        );
+        for c in 0u32..4 {
+            t.push_str(
+                format(
+                    "  v{} = vcmp.{}.{} v{}, v{}\n  store v{}, v2+{} align 0\n",
+                    v + 2 + c,
+                    conds[c as usize],
+                    ty.as_str(),
+                    v,
+                    v + 1,
+                    v + 2 + c,
+                    at,
+                ).as_str(),
+            );
+            at += n;
+        }
+        v += 6;
+    }
+    t.push_str("  ret\n");
+    return t;
+}
+
+// x86-64: an integer lane `ge` or `le` whose lanes have a one-instruction minimum is that minimum and one
+// `pcmpeq` (`x <= y` is `min(x, y) == x`), with no sign flip and no inversion: at the SSE2 baseline the
+// unsigned bytes (`pminub`, 66 0F DA) and the signed words (`pminsw`, 66 0F EA), twice each in `@ord`; in
+// an AVX2 body all twelve (VEX map 0F: DA, EA; map 0F38: 38 to 3B). Every condition gives the C results,
+// lane by lane: on the host, with SSE4.1, and in AVX2 bodies of 16- and 32-byte vectors.
+@test
+fn integer_lane_orders_are_a_minimum_and_an_equality() {
+    let l16 = ord_lir(16, false);
+    let l32 = ord_lir(32, true);
+    let x64 = tgt::axis_index("x86_64", true);
+    let linux = tgt::axis_index("linux", false);
+    let mut obj = Vector::<u8>::new();
+    assert(object_of(&l16, linux, x64, 0, &mut obj), "the SSE2 object");
+    let mut mins: u32 = 0;
+    for x in 0..obj.len() - 4 {
+        // After the 66 prefix, a REX prefix when a register is xmm8 or above.
+        let at = x + 1 + ((obj[x + 1] & 0xF0) == 0x40) as usize;
+        mins += (obj[x] == 0x66 && obj[at] == 0x0F && (obj[at + 1] == 0xDA || obj[at + 1] == 0xEA)) as u32;
+    }
+    assert_eq(mins, 4);
+    let mut wide = Vector::<u8>::new();
+    assert(object_of(&l32, linux, x64, 0, &mut wide), "the AVX2 object");
+    mins = 0;
+    for x in 0..wide.len() - 3 {
+        // Either VEX form: C5 with map 0F implied, C4 with the map in its second byte.
+        let three = wide[x] == 0xC4;
+        let op = wide[x + 2 + three as usize];
+        let map = if three {
+            (wide[x + 1] & 0x1F) as u32
+        } else {
+            1
+        };
+        let vex = three || wide[x] == 0xC5;
+        mins += (vex && (map == 1 && (op == 0xDA || op == 0xEA) || map == 2 && op >= 0x38 && op <= 0x3B)) as u32;
+    }
+    assert_eq(mins, 12);
+    if !cli::has_cc() {
+        return; // a C driver links it
+    }
+    let body = M"(#include <stdint.h>
+#include <string.h>
+void ord(const uint8_t *, const uint8_t *, uint8_t *);
+static int64_t lane(const uint8_t *p, int w, int sg) {
+  int8_t a; int16_t b; int32_t c; uint16_t ub; uint32_t uc;
+  if (w == 1) { a = (int8_t)p[0]; return sg ? a : p[0]; }
+  if (w == 2) { memcpy(&b, p, 2); memcpy(&ub, p, 2); return sg ? b : ub; }
+  memcpy(&c, p, 4); memcpy(&uc, p, 4);
+  return sg ? (int64_t)c : (int64_t)uc;
+}
+int main(void) {
+  uint8_t a[N], b[N], o[12 * N];
+  uint32_t s = 12345;
+  for (int r = 0; r < 96; r++) {
+    for (int k = 0; k < N; k++) {
+      s = s * 1664525u + 1013904223u;
+      a[k] = (uint8_t)(s >> 24);
+      s = s * 1664525u + 1013904223u;
+      b[k] = (uint8_t)(s >> 24);
+      if (r % 3 == 1 && k >= 8) b[k] = a[k];
+      if (r % 3 == 2 && (k & 3) != 0) b[k] = a[k];
+    }
+    ord(a, b, o);
+    int at = 0;
+    for (int w = 1; w <= 4; w *= 2)
+      for (int c = 0; c < 4; c++, at += N)
+        for (int k = 0; k < N; k += w) {
+          int64_t x = lane(a + k, w, c < 2), y = lane(b + k, w, c < 2);
+          int t = (c & 1) ? x <= y : x >= y;
+          for (int j = 0; j < w; j++)
+            if (o[at + k + j] != (t ? 0xFF : 0)) return 1 + c + 4 * (w / 2);
+        }
+  }
+  return 0;
+}
+)";
+    let d16 = format("#define N 16\n{}", body);
+    let d32 = format("#define N 32\n{}", body);
+    assert_eq(run_native(&l16, &d16), 0);
+    assert_eq(run_x64_feature(&l16, &d16, "sse4.1", SSE41), 0);
+    assert_eq(run_x64_feature(ord_lir(16, true).as_str(), &d16, "avx2", 0), 0);
+    assert_eq(run_x64_feature(&l32, &d32, "avx2", 0), 0);
+}
+
+// A widening sum over a zero constant is its bytes' sums alone, and a zero constant that such sums alone
+// read takes no register and no code: `@sums`'s x86-64 code has three `psadbw` (66 0F F6) and one `paddq`
+// (66 0F D4, the sum over an accumulator). The body gives the C sums.
+@test
+fn a_widening_sum_over_zero_adds_no_accumulator() {
+    let lir = M"(lir ptr 8
+sym @sums fn global
+fn @sums
+  sig (ptr, ptr) -> void
+b0(v0: ptr, v1: ptr):
+  v2 = load.v16i8 v0 align 0
+  v3 = wconst.v2i64 0x0, 0x0
+  v4 = vsumw.v2i64 v3, v2
+  v5 = load.v16i8 v0+16 align 0
+  v6 = vsumw.v2i64 v4, v5
+  store v6, v1 align 0
+  v7 = vsumw.v2i64 v3, v5
+  store v7, v1+16 align 0
+  ret
+)";
+    let mut obj = Vector::<u8>::new();
+    assert(object_of(lir, tgt::axis_index("linux", false), tgt::axis_index("x86_64", true), 0, &mut obj), "the object");
+    let mut sads: u32 = 0;
+    let mut adds: u32 = 0;
+    for x in 0..obj.len() - 4 {
+        // After the 66 prefix, a REX prefix when a register is xmm8 or above.
+        let at = x + 1 + ((obj[x + 1] & 0xF0) == 0x40) as usize;
+        sads += (obj[x] == 0x66 && obj[at] == 0x0F && obj[at + 1] == 0xF6) as u32;
+        adds += (obj[x] == 0x66 && obj[at] == 0x0F && obj[at + 1] == 0xD4) as u32;
+    }
+    assert_eq(sads, 3);
+    assert_eq(adds, 1);
+    if !cli::has_cc() {
+        return; // a C driver links it
+    }
+    let drv = M"(#include <stdint.h>
+void sums(const uint8_t *, uint64_t *);
+int main(void) {
+  uint8_t a[32];
+  uint64_t o[4], w[4] = {0, 0, 0, 0};
+  for (int k = 0; k < 32; k++) {
+    a[k] = (uint8_t)(k * 37 + 200);
+    w[k / 8] += a[k];
+  }
+  sums(a, o);
+  if (o[0] != w[0] + w[2] || o[1] != w[1] + w[3]) return 1;
+  if (o[2] != w[2] || o[3] != w[3]) return 2;
+  return 0;
+}
+)";
+    assert_eq(run_native(lir, drv), 0);
+}
+
+// wasm32: the bits of a comparison of 16-byte vectors are the lane mask's signs by one `bitmask` (FD 64
+// for bytes, FD 84 01, FD A4 01 and FD C4 01 for wider lanes), and a signed `lt` with zeros is the first
+// operand's own signs (no comparison). `@bits` gives the C bits for float, signed and unsigned lanes.
+@test
+fn wasm_comparison_bits_are_one_bitmask() {
+    let lir = "lir ptr 8\nsym @bits fn global\nfn @bits\n  sig (ptr, ptr, ptr) -> void\nb0(v0: ptr, v1: ptr, v2: ptr):\n  v3 = load.v4f32 v0 align 0\n  v4 = load.v4f32 v1 align 0\n  v5 = vop.gt.i8 (v3, v4)\n  v6 = zext.i64 v5\n  store v6, v2 align 0\n  v7 = load.v16i8 v0 align 0\n  v8 = load.v16i8 v1 align 0\n  v9 = vop.lt.s.i16 (v7, v8)\n  v10 = zext.i64 v9\n  store v10, v2+8 align 0\n  v11 = wconst.v16i8 0x0, 0x0\n  v12 = vop.lt.s.i16 (v7, v11)\n  v13 = zext.i64 v12\n  store v13, v2+16 align 0\n  v14 = load.v8i16 v0 align 0\n  v15 = load.v8i16 v1 align 0\n  v16 = vop.ge.i8 (v14, v15)\n  v17 = zext.i64 v16\n  store v17, v2+24 align 0\n  v18 = load.v2i64 v0 align 0\n  v19 = load.v2i64 v1 align 0\n  v20 = vop.le.i8 (v18, v19)\n  v21 = zext.i64 v20\n  store v21, v2+32 align 0\n  ret\n";
+    let mut obj = Vector::<u8>::new();
+    let w = format("lir ptr 4\n{}", lir.slice(10, lir.len()));
+    assert(object_of(&w, tgt::axis_index("wasm", false), tgt::axis_index("wasm32", true), 0, &mut obj), "the object");
+    let mut bytes: u32 = 0;
+    let mut wider: u32 = 0;
+    let mut compares: u32 = 0;
+    for x in 0..obj.len() - 2 {
+        let simd = obj[x] == 0xFD;
+        bytes += (simd && obj[x + 1] == 0x64) as u32;
+        wider += (simd && (obj[x + 1] == 0x84 || obj[x + 1] == 0xA4 || obj[x + 1] == 0xC4) && obj[x + 2] == 0x01) as u32;
+        // `i8x16.lt_s`: FD 25.
+        compares += (simd && obj[x + 1] == 0x25) as u32;
+    }
+    assert_eq(bytes, 2);
+    assert_eq(wider, 3);
+    assert_eq(compares, 1);
+    if !cli::has_cc() {
+        return; // a C driver links it
+    }
+    let drv = M"(#include <stdint.h>
+#include <string.h>
+void bits(const void *, const void *, uint64_t *);
+int main(void) {
+  uint8_t a[16], b[16];
+  uint64_t o[5];
+  uint32_t s = 2024;
+  for (int r = 0; r < 64; r++) {
+    for (int k = 0; k < 16; k++) {
+      s = s * 1664525u + 1013904223u;
+      a[k] = (uint8_t)(s >> 24);
+      s = s * 1664525u + 1013904223u;
+      b[k] = (r % 3 == 1 && (k & 7) != 0) ? a[k] : (uint8_t)(s >> 24);
+    }
+    if (r % 4 == 0) {
+      float x[4] = {1.5f, -2.0f, 0.0f, 7.0f}, y[4] = {1.0f, -2.0f, 3.0f, -7.0f};
+      memcpy(a, x, 16);
+      memcpy(b, y, 16);
+    }
+    bits(a, b, o);
+    uint64_t w[5] = {0, 0, 0, 0, 0};
+    for (int k = 0; k < 4; k++) {
+      float x, y;
+      memcpy(&x, a + 4 * k, 4);
+      memcpy(&y, b + 4 * k, 4);
+      w[0] |= (uint64_t)(x > y) << k;
+    }
+    for (int k = 0; k < 16; k++) {
+      w[1] |= (uint64_t)((int8_t)a[k] < (int8_t)b[k]) << k;
+      w[2] |= (uint64_t)((int8_t)a[k] < 0) << k;
+    }
+    for (int k = 0; k < 8; k++) {
+      uint16_t x, y;
+      memcpy(&x, a + 2 * k, 2);
+      memcpy(&y, b + 2 * k, 2);
+      w[3] |= (uint64_t)(x >= y) << k;
+    }
+    for (int k = 0; k < 2; k++) {
+      uint64_t x, y;
+      memcpy(&x, a + 8 * k, 8);
+      memcpy(&y, b + 8 * k, 8);
+      w[4] |= (uint64_t)(x <= y) << k;
+    }
+    for (int k = 0; k < 5; k++)
+      if (o[k] != w[k]) return 1 + k;
+  }
+  return 0;
+}
+)";
+    assert_eq(run_native(lir, drv), 0);
+    assert_eq(run_wasm(lir, drv), 0);
+}
+
+// x86-64 with AVX2: a vector load folds into the comparison that alone reads it though an instruction
+// between them holds the load's index in a field that names no value (the second load's offset 0, the
+// first load being instruction 0): `@lt`'s one `vcmpps` reads its second operand in memory. It gives the
+// C results, lane by lane.
+@test
+fn x64_a_vector_load_folds_past_an_offset_equal_to_its_index() {
+    let lir = M"(lir ptr 8
+sym @lt fn global
+fn @lt
+  sig (ptr, ptr, ptr) -> void
+  cpu 32 917504 9 1028 0 319 1
+b0(v0: ptr, v1: ptr, v2: ptr):
+  v3 = load.v8f32 v0 align 0
+  v4 = load.v8f32 v1 align 0
+  v5 = vcmp.olt.v8i32 v4, v3
+  store v5, v2 align 0
+  ret
+)";
+    let mut obj = Vector::<u8>::new();
+    assert(object_of(lir, tgt::axis_index("linux", false), tgt::axis_index("x86_64", true), 0, &mut obj), "the object");
+    let mut in_mem: u32 = 0;
+    for x in 0..obj.len() - 4 {
+        // `vcmpps` (0F C2) under either VEX form, its operand in memory (a ModRM byte below C0).
+        in_mem += (obj[x] == 0xC5 && obj[x + 2] == 0xC2 && obj[x + 3] < 0xC0) as u32;
+        in_mem += (obj[x] == 0xC4 && (obj[x + 1] & 0x1F) == 1 && obj[x + 3] == 0xC2 && obj[x + 4] < 0xC0) as u32;
+    }
+    assert_eq(in_mem, 1);
+    if !cli::has_cc() {
+        return; // a C driver links it
+    }
+    let drv = M"(#include <stdint.h>
+void lt(const float *, const float *, int32_t *);
+int main(void) {
+  float a[8], b[8];
+  int32_t o[8];
+  for (int k = 0; k < 8; k++) {
+    a[k] = (float)(k * 3 % 5);
+    b[k] = (float)(k % 4);
+  }
+  lt(a, b, o);
+  for (int k = 0; k < 8; k++)
+    if (o[k] != (b[k] < a[k] ? -1 : 0)) return 1 + k;
+  return 0;
+}
+)";
+    assert_eq(run_x64_feature(lir, drv, "avx2", 0), 0);
 }
