@@ -1468,6 +1468,104 @@ fn the_evaluator_converts_binary16_as_std_does() {
     }
 }
 
+// A difference and the unsigned comparison of its operands right after it (`x < y`, or `y <= x` its
+// negation) test its borrow (`borrow_of`): the difference becomes `subo` and the comparison its flag, as a
+// sum's carry test makes the sum `addo` (`flag_of`), which the backends' carry chains read
+// (`lv::FOLD_ADC`).
+@test
+fn a_comparison_of_a_differences_operands_is_its_borrow() {
+    let (b, a) = optimized(
+        M"(lir ptr 8
+sym @lt fn global
+sym @ge fn global
+fn @lt
+  sig (i64, i64) -> i64
+b0(v0: i64, v1: i64):
+  v2 = sub.i64 v0, v1
+  v3 = icmp.ult v0, v1
+  v4 = zext.i64 v3
+  v5 = add.i64 v2, v4
+  ret v5
+fn @ge
+  sig (i64, i64) -> i64
+b0(v0: i64, v1: i64):
+  v2 = sub.i64 v0, v1
+  v3 = icmp.ule v1, v0
+  v4 = zext.i64 v3
+  v5 = add.i64 v2, v4
+  ret v5
+)",
+    );
+    for name in ["lt", "ge"] {
+        let t = text_of(&a, name);
+        assert(t.contains("subo.u.i64") && !t.contains("icmp.ult") && !t.contains("icmp.ule"), t.as_str());
+    }
+    let xy: []u64 = [5, 7];
+    let yx: []u64 = [7, 5];
+    same_result(&b, &a, "lt", xy, u64::MAX);
+    same_result(&b, &a, "lt", yx, 2);
+    same_result(&b, &a, "ge", xy, 0xFFFFFFFFFFFFFFFE);
+    same_result(&b, &a, "ge", yx, 3);
+}
+
+// std's 128-bit shifts compute in the words with no call (`IntBits`' 128-bit paths), and `i128`'s `/` and
+// `%` divide once each, `udiv` alone or `urem` alone (`Int::divmod` inlines into them); an `i128`
+// parameter's layout is one i128 leaf, which the calling conventions pass as C's `__int128`
+// (`abi::int128`).
+@test
+fn std_128_bit_shifts_and_divisions_reach_native_operations() {
+    let p = cli::proj_new();
+    p.mkfile(
+        "main.spc",
+        M"(@export("shl128")
+fn shl128(a: i128, n: usize) i128 {
+    return a << n;
+}
+
+@export("ashr128")
+fn ashr128(a: i128, n: usize) i128 {
+    return a >> n;
+}
+
+@export("lshr128")
+fn lshr128(a: u128, n: usize) u128 {
+    return a >> n;
+}
+
+@export("quo128")
+fn quo128(a: i128, b: i128) i128 {
+    return a / b;
+}
+
+@export("rem128")
+fn rem128(a: i128, b: i128) i128 {
+    return a % b;
+}
+
+fn main() i32 {
+    let x = shl128(3, 70) + ashr128(-5, 1) + lshr128(9, 2) as i128 + quo128(9, 2) + rem128(-9, 2);
+    return (x == (3i128 << 70) - 3 + 2 + 4 - 1) as i32 - 1;
+}
+)",
+    );
+    let r = cli::superc_env_in(p.dir(), "SC_LIR_PRINT", "128", "build --profile=release main.spc -o bin");
+    if !r.ok() {
+        r.show();
+    }
+    assert(r.ok(), "the program builds");
+    assert_eq(p.run_bin(), 0);
+    let out = r.text();
+    for name in ["shl128", "ashr128", "lshr128"] {
+        let t = printed(out, name);
+        assert(t.len() != 0 && !t.contains("call @"), t);
+    }
+    assert(printed(out, "shl128").contains("[0 i128]"), "an i128 leaf");
+    let q = format("{}{}", printed(out, "quo128"), printed(out, "Int__128__div"));
+    assert(q.contains("udiv.i128") && !q.contains("urem.i128") && !q.contains("divmod"), q.as_str());
+    let m = format("{}{}", printed(out, "rem128"), printed(out, "Int__128__rem"));
+    assert(m.contains("urem.i128") && !m.contains("udiv.i128") && !m.contains("divmod"), m.as_str());
+}
+
 // A 128-bit integer splits into its two 64-bit words (`Package.pairs`): sums and differences carry
 // between the words, products take the high half of the low words' product, shifts move bits within and
 // across the words (amounts 0, 1, 63, 64, 65, 100 and 127), orders of both signs compare the high words
@@ -3228,6 +3326,75 @@ b2:
     );
     let p: []u64 = [0, 0];
     same_result(&b, &a, "fold", p, 3);
+}
+
+// A checked sum a dominating block computed (std's checked `x + 1` of a 128-bit integer: its overflow test's
+// branch recomputes the words' sums) is that sum: its value and its flag (`checked_plain`), one carry chain.
+@test
+fn a_checked_sum_a_dominating_one_computed_is_its_value_and_flag() {
+    let (b, a) = optimized(
+        M"(lir ptr 8
+sym @inc fn global
+fn @inc
+  sig (i64, i64) -> i64
+b0(v0: i64, v1: i64):
+  v2 = iconst.i64 1
+  v3, v4 = addo.u.i64 v0, v2
+  v5 = zext.i64 v4
+  v6, v7 = addo.u.i64 v1, v5
+  v8 = iconst.i64 0
+  v9 = icmp.eq v1, v8
+  br v9, b1, b2
+b1:
+  v10, v11 = addo.u.i64 v0, v2
+  v12 = zext.i64 v11
+  v13, v14 = addo.u.i64 v1, v12
+  v15 = xor.i64 v10, v13
+  ret v15
+b2:
+  v16 = xor.i64 v3, v6
+  ret v16
+)",
+    );
+    let t = text_of(&a, "inc");
+    assert_eq(occurrences(&t, "addo"), 2);
+    let p: []u64 = [u64::MAX, 0];
+    same_result(&b, &a, "inc", p, 1);
+}
+
+// Each temporary of a statement takes a slot of its own (`Lower::new_slot`), so the stores into one that
+// nothing reads go (`Opt::dead_store`): here the inlined `as_str`'s result before it reaches the body's
+// result, beside the panic's message. In one slot the message's read would keep them.
+const OWN_TEMPS: str = M"(enum J {
+    Str(String),
+    Num(i64),
+}
+
+@noinline
+fn sc_get(j: &J) str {
+    return switch j {
+        Str(s) => s.as_str(),
+        _ => panic("not a string"),
+    };
+}
+
+fn main() i32 {
+    let j = J::Str(String::from_str("abc"));
+    return sc_get(&j).len() as i32;
+}
+)";
+
+@test
+fn temporaries_take_slots_of_their_own() {
+    let p = cli::proj_new();
+    p.mkfile("main.spc", OWN_TEMPS);
+    let r = cli::superc_env_in(p.dir(), "SC_LIR_PRINT", "sc_get", "build -O2 main.spc -o app");
+    let t = String::from_str(printed(r.text(), "sc_get"));
+    let ok = r.ok() && occurrences(&t, "store") == 4;
+    if !ok {
+        r.show();
+    }
+    assert(ok, "the message's two stores and the result's two");
 }
 
 // A body of a unit with its own module-level assembly inlines into the bodies of its unit only: that
@@ -17450,6 +17617,37 @@ b0(v0: i64, v1: i32):
     let mut e = leval::Eval::new(&b);
     let r = e.run(b.find_symbol("words"), args[0..2]);
     same_result(&b, &a, "words", args[0..2], r.value);
+}
+
+// The parts of a wider vector a slot holds (`lir::wide`'s parts of a whole vector) stay loads of the slot:
+// no lane by lane build of each part.
+@test
+fn a_part_of_a_wider_vector_field_stays_a_load() {
+    let (b, a) = optimized(
+        M"(lir ptr 8
+sym @parts fn global
+fn @parts
+  sig (i32, i32) -> i32
+  slot s0 size 32 align 4
+b0(v0: i32, v1: i32):
+  v2 = slotaddr s0
+  v3 = splat.v8i32 v0
+  v4 = vinsert.6.v8i32 v3, v1
+  store v4, v2 align 4
+  v5 = load.v4i32 v2 align 4
+  v6 = load.v4i32 v2+16 align 4
+  v7 = add.v4i32 v5, v6
+  v8 = vextract.2.i32 v7
+  ret v8
+)",
+    );
+    let c = text_of(&a, "parts");
+    assert(!c.contains("vinsert.0.v4i32"), c.as_str());
+    let args: [u64; 2] = [7, 9];
+    let mut e = leval::Eval::new(&b);
+    let r = e.run(b.find_symbol("parts"), args[0..2]);
+    assert(r.value == 16, "parts: lane 2 of the sum is 7 + 9");
+    same_result(&b, &a, "parts", args[0..2], r.value);
 }
 
 // A local function past the inline budget whose one call is its only reference, reading an aggregate

@@ -19324,8 +19324,8 @@ extend<'a> TypeChecker<'a> {
     // accepts any width, so one method covers every pair. M is not fixed by the receiver, so it is
     // inferred by unifying each candidate's declared parameter against what is there: the
     // candidates are same-named overloads (a signed and an unsigned source), and unification is what
-    // picks between them. The instantiation is recorded here because this use site is not a call node,
-    // so nothing else will record it.
+    // picks between them. The conversion records no instantiation at `node`: that record is the node's
+    // own (a call's), and the emitter binds M again from the operand (`CEmit::conv_sym`).
     fn tc_coerce_named(self: &mut Self, want: TypeId, node: NodeId, lit: str, probe: bool) bool {
         let mut m: ModuleId = 0;
         let mut decl = NODE_NONE;
@@ -19388,7 +19388,6 @@ extend<'a> TypeChecker<'a> {
                 self.mark(want);
                 self.tc_mark_method_used(md);
                 unsafe (*self.cur_ast()).set_coerce(node, want, md);
-                unsafe (*self.cur_ast()).set_type_args(node, &bnd[0], np as u8);
             }
             return true;
         }

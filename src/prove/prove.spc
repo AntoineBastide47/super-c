@@ -1204,11 +1204,9 @@ struct Prover<const B: usize> {
     held_alt: Map<u32, Vector<u32>>, // an allocator's held atom: the inner allocators' atoms it falls back from
     pwrites: Map<u64, u64>, // callee -> `param_writes`
     // The functions whose kept bodies the current job read (`kept`, `param_writes`, `mutual`), as `module
-    // << 32 | node`, in order (`take_reads`); `rd_memo` keeps the ones an answer of `ends` or
-    // `mentions_owns` read, which a later job's memo hit reads again.
+    // << 32 | node`, in order (`take_reads`).
     rd: UnsafeCell<Vector<u64>>,
     rd_on: bool, // whether `note_read` records: `check_kept`'s jobs, whose reads it takes
-    rd_memo: Map<u64, Vector<u64>>,
     b: *const ir::CoreBody,
     m: ModuleId,
     // The place each `&mut T` parameter of the body under proof refers to: a local of its own past the
@@ -1343,7 +1341,7 @@ struct Prover<const B: usize> {
     seqeqs: Vector<u32>, // each equality of sequences `seq_ext` made: the equality, then its two sides
     seqwit: Map<u32, u32>, // each equality of sequences no goal named yet: its witness (`goal_witnesses`)
     seq_inst: bool, // `instantiate` adds the elements' equalities of the equalities of sequences (`holds_in`)
-    ends_memo: Map<u64, bool>, // `ends` of each function asked
+    ends_memo: Map<u64, bool>, // `ends` of each function asked since `take_reads`
     sref: Vector<u32>, // the values of the body's shared reference parameters (`deref`)
     inv_goal: bool, // the goal under proof is a struct's invariant (`inv_need`, `holds`)
     inv_terms: Map<u32, bool>, // the terms of struct invariants (`inv_of`)
@@ -1435,7 +1433,7 @@ struct Prover<const B: usize> {
     // The atoms a call gives (its ADD version's, `ov_col`) with their sources: the clauses and the result
     // (SRC_RES), or an argument's value.
     owns_d: Map<u64, bool>, // memo of `is_owns`
-    owns_m: Map<u64, u8>, // memo of `mentions_owns`: 1 no, 2 yes, 3 being computed
+    owns_m: Map<u64, u8>, // memo of `mentions_owns` since `take_reads`: 1 no, 2 yes, 3 being computed
     mi_seen: Map<u32, bool>, // the loads `read_prefix` gave their struct's invariant
     // The statics with an invariant the walk read or wrote: address term (`static_addr`) -> module << 32 |
     // its invariant's function; the writes of another file's ones (`st_err`), to report at the statement.
@@ -1636,7 +1634,6 @@ extend<const B: usize> Prover<B> {
             pwrites: Map::<u64, u64>::new(),
             rd: UnsafeCell::<Vector<u64>>::new(Vector::<u64>::new()),
             rd_on: false,
-            rd_memo: Map::<u64, Vector<u64>>::new(),
             b: null,
             m: 0,
             slot_ty: Vector::<TypeId>::new(),
@@ -1901,32 +1898,16 @@ extend<const B: usize> Prover<B> {
         unsafe (*self.rd.get()).push(d.module as u64 << 32 | node as u64);
     }
 
-    /// The functions whose bodies the jobs since the last call read (`rd`), each once, sorted.
+    /// The functions whose bodies the jobs since the last call read (`rd`), each once, sorted. The answers
+    /// of `ends` and `mentions_owns` end with them: a later job's memo hit would read their bodies again
+    /// without a note, and a memo of a recursion's callee does not hold what its caller read.
     pub(package) fn take_reads(self: &mut Self) Vector<u64> {
+        self.ends_memo.clear();
+        self.owns_m.clear();
         let mut v = replace(self.rd.get_mut(), Vector::<u64>::new());
         v.sort();
         v.dedup();
         return v;
-    }
-
-    // Memo `tag` (`rd_memo`) answered: what its answer read, read again; else, when the call computed
-    // it (`computed`), what the reads since mark `mk` hold.
-    fn memo_reads(self: &mut Self, tag: u64, mk: usize, computed: bool) {
-        if !computed {
-            if let Some(v) = self.rd_memo.get(&tag) {
-                let ds = v.clone();
-                self.rd.get_mut().extend_copy(&ds);
-            }
-            return;
-        }
-        let r = self.rd.get_mut();
-        let mut ds = Vector::<u64>::with_capacity(r.len() - mk);
-        for i in mk..r.len() {
-            ds.push(r[i]);
-        }
-        ds.sort();
-        ds.dedup();
-        self.rd_memo.insert(tag, ds);
     }
 
     // Whether `d` is a `const fn`: its result depends on its arguments alone.
@@ -10296,15 +10277,6 @@ extend<const B: usize> Prover<B> {
     // Whether spec function or invariant method `d` reaches an `owns` atom through its body's calls: its
     // value depends on the ownership version (a call of it is keyed on the version).
     fn mentions_owns(self: &mut Self, d: DefId) bool {
-        let key = d.module as u64 << 32 | d.node as u64;
-        let pre = self.owns_m.contains_key(&key);
-        let mk = self.rd.get_mut().len();
-        let r = self.mentions_owns_run(d);
-        self.memo_reads(1u64 << 62 | key, mk, !pre && self.owns_m.contains_key(&key));
-        return r;
-    }
-
-    fn mentions_owns_run(self: &mut Self, d: DefId) bool {
         if d.node == NODE_NONE {
             return false;
         }
@@ -18609,18 +18581,8 @@ extend<const B: usize> Prover<B> {
 
     // `ends`, where with `dispatch` a call of an interface's method counts as ending: ghost code unfolds it
     // only into a conformance that ends (`call_value`), and keeps it an unknown value otherwise, so a
-    // definition that makes such calls is still one value per argument. Not for assuming `ensures`. The
-    // bodies the answer read go to the memo's reads (`memo_reads`).
+    // definition that makes such calls is still one value per argument. Not for assuming `ensures`.
     fn ends_k(self: &mut Self, d: DefId, depth: u32, dispatch: bool) bool {
-        let key = d.module as u64 << 32 | d.node as u64 | pick(dispatch, 1u64 << 31, 0u64);
-        let pre = self.ends_memo.contains_key(&key);
-        let mk = self.rd.get_mut().len();
-        let r = self.ends_run(d, depth, dispatch);
-        self.memo_reads(1u64 << 63 | key, mk, !pre && self.ends_memo.contains_key(&key));
-        return r;
-    }
-
-    fn ends_run(self: &mut Self, d: DefId, depth: u32, dispatch: bool) bool {
         if self.total(d) || self.panics(d) || self.wide_kind(d) != 0 || self.soft_kind(d) != 0 {
             return true;
         }

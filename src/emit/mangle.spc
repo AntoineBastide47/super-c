@@ -2574,7 +2574,7 @@ extend Mangler {
             Some(b) => b,
             None => String::new(),
         };
-        let ok = self.fn_ptr_decl(sm, fa, y, cf, decl, &mut inner) && self.ctype(sm, rty, &inner, out);
+        let ok = self.fn_ptr_decl(sm, fa, y, cf, decl, &mut inner) && self.ret_ctype(sm, rty, &inner, out);
         inner.truncate(0);
         self.fp_bufs.push(inner);
         return ok;
@@ -2754,6 +2754,49 @@ extend Mangler {
             }
         }
         return true;
+    }
+
+    /// 1 for std's `Int<128>` and 2 for its `UInt<128>` (`abi::int128`'s aggregates), which every C
+    /// signature spells as C's `__int128` and `unsigned __int128` where the C compiler has them
+    /// (`SC_C128_S`, `SC_C128_U` of `super_rt.h`: `param_ctype`, `ret_ctype`); 0 for another type `t` of
+    /// module `m`, an aggregate that holds one too.
+    pub(package) fn c128_kind(self: &Self, m: ModuleId, t: TypeId) u8 {
+        if t == TYPE_NONE {
+            return 0;
+        }
+        let a = self.p().module_ast_const(m);
+        let y = *unsafe (*a).type_at(t);
+        if y.kind != TypeKind::TYPE_INSTANCE {
+            return 0;
+        }
+        let it = *unsafe (*a).instance(y.as_data.inst);
+        if it.n != 1 {
+            return 0;
+        }
+        // The width as the instance binds it: in a generic body's instance, through the substitution.
+        let mut wm = m;
+        let mut wt = it.args[0];
+        if unsafe (*a).type_at(wt).kind != TypeKind::TYPE_CONST && !self.resolve(m, it.args[0], &mut wm, &mut wt) {
+            return 0;
+        }
+        let w = *unsafe (*self.p().module_ast_const(wm)).type_at(wt);
+        if w.kind != TypeKind::TYPE_CONST || w.cval() != 128 {
+            return 0;
+        }
+        let pth = self.p().modules.at(it.module as usize).path.as_str();
+        if pth != "__std::int" && pth != "std::int" {
+            return 0;
+        }
+        let da = self.p().module_ast_const(it.module);
+        let sp = unsafe (*da).at_const(unsafe (*da).ext_name(it.decl)).as_data.name.text;
+        let n = self.p().modules.at(it.module as usize).source.as_str().slice(sp.start as usize, sp.end as usize);
+        return if n == "Int" {
+            1
+        } else if n == "UInt" {
+            2
+        } else {
+            0
+        };
     }
 
     /// The C symbol of function `fnode` (module `fm`) with resolved extend target `target`
@@ -4046,12 +4089,38 @@ extend Mangler {
     pub(package) fn param_ctype(self: &mut Self, pm: ModuleId, t: TypeId, decl: str, out: &mut String) bool {
         let mut rm = pm;
         let mut rt = t;
-        if self.resolve(pm, t, &mut rm, &mut rt) && unsafe (*self.p().module_ast_const(rm)).type_at(rt).kind == TypeKind::TYPE_ARRAY {
+        let res = self.resolve(pm, t, &mut rm, &mut rt);
+        if self.c128_decl(ast::pick(res, rm, pm), ast::pick(res, rt, t), decl, out) {
+            return true;
+        }
+        if res && unsafe (*self.p().module_ast_const(rm)).type_at(rt).kind == TypeKind::TYPE_ARRAY {
             self.arr_const = true;
         }
         let ok = self.ctype(pm, t, decl, out);
         self.arr_const = false;
         return ok;
+    }
+
+    /// `ctype` of a function's result: as `param_ctype`, every spelling of one signature uses it.
+    pub(package) fn ret_ctype(self: &mut Self, pm: ModuleId, t: TypeId, decl: str, out: &mut String) bool {
+        let mut rm = pm;
+        let mut rt = t;
+        let res = self.resolve(pm, t, &mut rm, &mut rt);
+        return self.c128_decl(ast::pick(res, rm, pm), ast::pick(res, rt, t), decl, out) || self.ctype(pm, t, decl, out);
+    }
+
+    // C's `__int128` around `decl` for a 128-bit integer `t` of module `m` (`c128_kind`); whether it is one.
+    fn c128_decl(self: &Self, m: ModuleId, t: TypeId, decl: str, out: &mut String) bool {
+        let k = self.c128_kind(m, t);
+        if k == 0 {
+            return false;
+        }
+        out.push_str(if_s(k == 1, "SC_C128_S", "SC_C128_U"));
+        if decl.len() != 0 {
+            out.push_str(" ");
+            out.push_str(decl);
+        }
+        return true;
     }
 
     fn ctype_i(self: &mut Self, pm: ModuleId, t: TypeId, decl: str, out: &mut String) bool {

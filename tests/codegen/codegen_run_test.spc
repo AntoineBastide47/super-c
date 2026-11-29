@@ -6375,3 +6375,126 @@ fn exit_cases_12() {
     for_over_a_range_value(&mut b);
     b.run();
 }
+
+// Call results the targets return in registers, copied as their words (`lir::lower::Lower::word_result`),
+// keep every byte in both profiles: two words, an `i128`, a word and a half (12 bytes), a narrow struct
+// with padding, a pointer and a length; and one whose word is of 3 bytes, copied as memory. Each call's
+// result outlives the next call's.
+@test
+fn register_results_keep_their_words() {
+    let p = cli::proj_new();
+    p.mkfile(
+        "main.spc",
+        M"(struct Two {
+    a: u64,
+    b: u64,
+}
+
+struct Tri {
+    a: u32,
+    b: u32,
+    c: u32,
+}
+
+struct Pad {
+    a: u16,
+    b: u8,
+}
+
+struct Odd {
+    a: [u8; 3],
+}
+
+@noinline
+fn two(k: u64) Two {
+    return Two { a: k * 3, b: ~k };
+}
+
+@noinline
+fn wide(k: i64) i128 {
+    let x: i128 = k;
+    return x << 64 | x * 3;
+}
+
+@noinline
+fn tri(k: u32) Tri {
+    return Tri { a: k, b: k ^ 0xA5A5A5A5, c: k * 7 };
+}
+
+@noinline
+fn pad(k: u16) Pad {
+    return Pad { a: k + 1, b: k as u8 ^ 0x5A };
+}
+
+@noinline
+fn odd(k: u8) Odd {
+    return Odd { a: [k, k + 1, k + 2] };
+}
+
+@noinline
+fn text(s: str) str {
+    return s.slice(1, s.len());
+}
+
+fn main() i32 {
+    let mut bad: i32 = 0;
+    for k in 1..40u64 {
+        let x = two(k);
+        let w = wide(k as i64);
+        let t = tri(k as u32);
+        let q = pad(k as u16);
+        let o = odd(k as u8);
+        let s = text("hello");
+        bad |= (x.a != k * 3 || x.b != ~k) as i32;
+        bad |= ((w >> 64) as i64 != k as i64 || w as i64 != 3 * k as i64) as i32 << 1;
+        bad |= (t.a != k as u32 || t.b != (k as u32 ^ 0xA5A5A5A5) || t.c != k as u32 * 7) as i32 << 2;
+        bad |= (q.a != k as u16 + 1 || q.b != (k as u8 ^ 0x5A)) as i32 << 3;
+        bad |= (o.a[0] != k as u8 || o.a[2] != k as u8 + 2) as i32 << 4;
+        bad |= (s != "ello") as i32 << 5;
+    }
+    return bad;
+}
+)",
+    );
+    for prof in ["debug", "release"] {
+        let r = cli::superc_in(p.dir(), format("build --profile={} main.spc -o bin", prof).as_str());
+        if !r.ok() {
+            r.show();
+        }
+        assert(r.ok(), prof);
+        assert_eq(p.run_bin(), 0);
+    }
+}
+
+// A conversion of a call's result (`as`, an implicit widening into a parameter or a `let`) records nothing at
+// the call: the call to the non-generic function keeps its own symbol, and its body, released after
+// lowering, lowers once.
+@test
+fn a_converted_call_result_keeps_its_callee() {
+    let p = cli::proj_new();
+    p.mkfile(
+        "main.spc",
+        M"(fn g(a: u128) u128 {
+    return a >> 2;
+}
+
+fn h(x: u256) bool {
+    return x == 2;
+}
+
+fn main() i32 {
+    let x = g(9) as i128;
+    let y: u256 = g(10);
+    return (x == 2 && y == 2 && h(g(11))) as i32 - 1;
+}
+)",
+    );
+    for prof in ["debug", "release"] {
+        let r = cli::superc_in(p.dir(), format("build --profile={} main.spc -o bin", prof).as_str());
+        if !r.ok() {
+            r.show();
+        }
+        assert(r.ok(), prof);
+        assert_eq(p.run_bin(), 0);
+    }
+}

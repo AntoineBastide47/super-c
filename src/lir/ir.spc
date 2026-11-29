@@ -2584,6 +2584,10 @@ pub(package) struct Package {
     /// The largest aggregate result the native backend returns in registers (`target::table::Isa::ret_regs`):
     /// 16 bytes in two registers, none on wasm32 (through memory).
     pub(package) ret_regs: u32,
+    /// The largest aggregate result a call under C's convention (an extern function's, an indirect one's)
+    /// takes in registers (`target::table::CallConv::c_ret_regs`), a 128-bit integer apart: 8 under
+    /// Microsoft x64, which returns a larger one through memory (`lir::lower::Lower::word_result`).
+    pub(package) c_ret_regs: u32,
     /// Whether the calling convention passes a homogeneous float aggregate parameter or result (`homogeneous`)
     /// one element per register (AAPCS64): the packing of straight-line values (`lir::slp`) loads and stores
     /// no vector of its elements, which the native backend reads from and returns in their registers.
@@ -2800,6 +2804,7 @@ extend Package {
             postinc: false,
             arg_copy: 0,
             ret_regs: 16,
+            c_ret_regs: 16,
             hfa_regs: false,
             apairs: true,
             sum_trees: true,

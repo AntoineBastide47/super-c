@@ -2751,7 +2751,7 @@ extend Gen {
         let b = self.cr.b();
         self.cr.lv.fold_max = 16;
         self.cr.lv.three = true;
-        self.cr.lv.fold_ops = lv::FOLD_CMP | lv::FOLD_TST | lv::FOLD_MADD | lv::FOLD_UBFX | lv::FOLD_ROT | lv::FOLD_ROT_NARROW | lv::FOLD_CCMP | lv::FOLD_SHAMT | lv::FOLD_SHAMT_EXT | lv::FOLD_CSEL | lv::FOLD_MULL | lv::FOLD_SHOP | lv::FOLD_FCMP | lv::FOLD_NOT | lv::FOLD_XBFX | lv::FOLD_BFI | lv::FOLD_XIDX | lv::FOLD_VMLA | lv::FOLD_VWADD | lv::FOLD_VSHIMM_ALL | lv::FOLD_TRUNC | lv::FOLD_TRUNC_ONCE | lv::FOLD_ADC | lv::FOLD_LANE | lv::FOLD_LANE0 | lv::FOLD_LANE_MUL | lv::FOLD_ZSHL | lv::FOLD_LANE_PAIR | lv::FOLD_XUSE | lv::FOLD_VIEW | lv::FOLD_FJOIN | lv::FOLD_LD3 | lv::FOLD_PRED;
+        self.cr.lv.fold_ops = lv::FOLD_CMP | lv::FOLD_TST | lv::FOLD_MADD | lv::FOLD_UBFX | lv::FOLD_ROT | lv::FOLD_ROT_NARROW | lv::FOLD_CCMP | lv::FOLD_SHAMT | lv::FOLD_SHAMT_EXT | lv::FOLD_CSEL | lv::FOLD_MULL | lv::FOLD_SHOP | lv::FOLD_FCMP | lv::FOLD_NOT | lv::FOLD_XBFX | lv::FOLD_BFI | lv::FOLD_XIDX | lv::FOLD_VMLA | lv::FOLD_VWADD | lv::FOLD_VSHIMM_ALL | lv::FOLD_TRUNC | lv::FOLD_TRUNC_ONCE | lv::FOLD_ADC | lv::FOLD_PAIR | lv::FOLD_LANE | lv::FOLD_LANE0 | lv::FOLD_LANE_MUL | lv::FOLD_ZSHL | lv::FOLD_LANE_PAIR | lv::FOLD_XUSE | lv::FOLD_VIEW | lv::FOLD_FJOIN | lv::FOLD_LD3 | lv::FOLD_PRED;
         self.cr.lv.pred_all = self.cpu().vpred;
         self.cr.lv.ext_args = self.apple;
         // A compilation again (`again`: without shrink-wrapping, or with far branches) keeps the relays, the
@@ -3163,7 +3163,6 @@ extend Gen {
         }
         self.max_align = 16;
         self.sret_off = -1;
-        fill(&mut self.slot_off, b.slots.len(), 0);
         // A slot whose stores relay (`arg_relays`) or that a call's result in registers relays to the loads
         // after it (`res_relays`) has no memory access.
         self.res_relays();
@@ -3174,20 +3173,18 @@ extend Gen {
                 self.rslot[b.insts[b.pool[(t.c + b.pool[t.b as usize]) as usize] as usize].a as usize] = true;
             }
         }
-        let mut at = out;
+        fill(&mut self.cr.lv.slot_al, b.slots.len(), 0);
         for k in 0..b.slots.len() {
             if self.rslot[k] || self.cr.lv.relays_slot(b, k as u32) {
                 continue;
             }
-            let sl = b.slots[k];
-            let al = 1u32 << sl.align_log2 as u32;
+            let al = 1u32 << b.slots[k].align_log2 as u32;
             if al > self.max_align {
                 self.max_align = al;
             }
-            at = at + al - 1 & ~(al - 1);
-            self.slot_off[k] = at;
-            at += sl.size;
+            self.cr.lv.slot_al.set(k, al);
         }
+        let mut at = self.cr.lv.place_slots(unsafe &*self.pkg, b, out, &mut self.slot_off);
         self.va_save = NONE;
         if !self.apple && (b.pool[b.sig as usize + 1] & SIG_VARIADIC) != 0 {
             // x0..x7 (64 bytes), then q0..q7 (128 bytes).
@@ -4189,8 +4186,15 @@ extend Gen {
         if self.cr.lv.carry[i as usize] == lv::CARRY_PART {
             return true;
         }
-        if self.cr.lv.carry[i as usize] == lv::CARRY_ADC {
+        if self.cr.lv.carry[i as usize] == lv::CARRY_ADC || self.cr.lv.carry[i as usize] == lv::CARRY_ADCS {
             self.adc(i, t);
+            return true;
+        }
+        if self.cr.lv.carry[i as usize] == lv::CARRY_JOIN {
+            // Unless the next sum adds with it: the carry the flags hold.
+            if !self.cr.lv.pfold[i as usize] {
+                self.carry_set(i);
+            }
             return true;
         }
         if op >= O_ADD && op <= O_NOT {
@@ -5390,9 +5394,17 @@ extend Gen {
         return true;
     }
 
-    // i128 arithmetic on two-word memory values; division and remainder call compiler-rt.
+    // i128 arithmetic on two-word memory values; division and remainder call compiler-rt. A join of two
+    // words (`lv::FOLD_PAIR`) stores them.
     fn int128(self: &mut Self, i: u32, t: Inst) bool {
         let op = t.op;
+        let (wl, wh) = lv::pair_join(self.cr.b(), &self.cr.lv.pfold, i);
+        if wl != VNONE {
+            let rl = self.reg(wl);
+            let rh = self.reg(wh);
+            self.store128(i, rl, rh);
+            return true;
+        }
         if op >= O_SDIV && op <= O_UREM {
             let name = if op == O_SDIV {
                 "__divti3"
@@ -5520,7 +5532,12 @@ extend Gen {
         } else {
             let mut k: u64 = 0;
             let imm = (op == O_ADDO || op == O_SUBO) && self.cr.const_of(t.b, &mut k) && k < 4096;
-            let ra = self.reg(t.a) as u32;
+            // A register form reads xzr for 0 (`negs`); the immediate form's 31 is sp.
+            let ra = if imm {
+                self.reg(t.a)
+            } else {
+                self.reg_or_zr(t.a, t.ty)
+            } as u32;
             let rb = if imm {
                 a::ZR
             } else {
@@ -5553,13 +5570,21 @@ extend Gen {
                 self.emit(a::mul(true, rd, ra, rb));
                 self.emit(a::addsub_reg(true, 1, true, a::ZR, a::IP0, rd, 2, 63));
             } else {
+                // The product only when read (`checked_mul`'s test reads the flag alone).
                 self.emit(a::mulh(false, a::IP0, ra, rb));
-                self.emit(a::mul(true, rd, ra, rb));
+                if self.cr.lv.uses[self.cr.vx(i) as usize] != 0 {
+                    self.emit(a::mul(true, rd, ra, rb));
+                }
                 self.emit(a::cmp_imm(true, a::IP0, 0));
             }
         }
-        // The flag: kept for the sum with it (`lv::FOLD_ADC`), for the branch right after, or set into its own
-        // register.
+        self.flag_set(i, cc);
+        return true;
+    }
+
+    // The flag of instruction `i`, condition `cc`: kept for the sum with it (`lv::FOLD_ADC`), for the branch
+    // right after, or set into its own register.
+    fn flag_set(self: &mut Self, i: u32, cc: u32) {
         let f = self.cr.lv.flag_of[i as usize];
         if f != NONE {
             if self.cr.lv.carry[i as usize] == lv::CARRY_LO {
@@ -5580,24 +5605,41 @@ extend Gen {
                 self.cr.va.index_mut(f as usize).clean = true;
             }
         }
-        return true;
     }
 
     // Sum or difference `i` (`t`) with the carry or borrow of the `addo` or `subo` before it, which the
-    // flags hold (`lv::FOLD_ADC`): `adc` or `sbc` of its folded sum's or difference's operands.
+    // flags hold (`lv::FOLD_ADC`): `adc` or `sbc` of its folded sum's or difference's operands, `adcs` or
+    // `sbcs` for a link of a chain (`lv::CARRY_ADCS`); of a word and xzr when no sum folds (`lv::adc_word`).
+    // A link's carry that no next link takes: set into its register.
     fn adc(self: &mut Self, i: u32, t: Inst) {
         let b = self.cr.b();
         let sub = t.op == O_SUB || t.op == O_SUBO;
-        let h = ast::pick(
-            (t.a & (VPARAM | VFLAG)) == 0 && self.cr.lv.carry[t.a as usize] == lv::CARRY_PART && b.insts[t.a as usize].op != O_ZEXT,
-            t.a,
-            t.b,
-        );
-        let s = b.insts[h as usize];
-        let ra = self.reg_or_zr(s.a, t.ty) as u32;
-        let rb = self.reg_or_zr(s.b, t.ty) as u32;
+        let w = lv::adc_word(b, &self.cr.lv.carry, i);
+        let (ra, rb) = if w != VNONE {
+            (self.reg_or_zr(w, t.ty) as u32, a::ZR)
+        } else {
+            let h = ast::pick(
+                (t.a & (VPARAM | VFLAG)) == 0 && self.cr.lv.carry[t.a as usize] == lv::CARRY_PART && b.insts[t.a as usize].op != O_ZEXT,
+                t.a,
+                t.b,
+            );
+            let s = b.insts[h as usize];
+            (self.reg_or_zr(s.a, t.ty) as u32, self.reg_or_zr(s.b, t.ty) as u32)
+        };
         let rd = self.def_step(i) as u32;
-        self.emit(a::adc(type_bits(t.ty, self.cr.ptr) == 64, sub as u32, false, rd, ra, rb));
+        let sets = self.cr.lv.carry[i as usize] == lv::CARRY_ADCS;
+        self.emit(a::adc(type_bits(t.ty, self.cr.ptr) == 64, sub as u32, sets, rd, ra, rb));
+        if sets && self.cr.lv.carry[i as usize + 1] != lv::CARRY_PART {
+            self.flag_set(i, ast::pick(sub, a::LO, a::HS));
+        }
+    }
+
+    // The join `i` of a chain's carries that no sum takes, or its test against 0 (`lv::CARRY_JOIN`): the
+    // carry, or the borrow, of the sum before it, which the flags hold.
+    fn carry_set(self: &mut Self, i: u32) {
+        let (l, eq) = lv::join_link(self.cr.b(), i);
+        let sub = self.cr.b().insts[l as usize].op == O_SUBO;
+        self.cond_value(i, ast::pick(sub != eq, a::LO, a::HS), NONE);
     }
 
     fn convert(self: &mut Self, i: u32, t: Inst) bool {
@@ -5760,9 +5802,11 @@ extend Gen {
             return true;
         }
         if op == O_TRUNC {
-            let (base, off) = self.mloc(t.a);
+            // The low word, or the high one (`lv::FOLD_PAIR`).
+            let h = lv::pair_high(self.cr.b(), &self.cr.lv.pfold, i);
+            let (base, off) = self.mloc(ast::pick(h == VNONE, t.a, h));
             let rd = self.def(i);
-            self.mem(a::M_X, true, rd, base, off);
+            self.mem(a::M_X, true, rd, base, off + ast::pick(h == VNONE, 0i64, 8i64));
             return true;
         }
         if op == O_BITCAST {
@@ -5950,7 +5994,7 @@ extend Gen {
                 return j;
             }
             let op = u.op;
-            let pure = op == O_ICONST || op == O_FCONST || op == O_PTRADD || op == O_ADD || op == O_SUB || op == O_MUL || op >= O_AND && op <= O_NOT || op == O_ICMP || op == O_ZEXT || op == O_SEXT || op == O_TRUNC;
+            let pure = op == O_ICONST || op == O_FCONST || op == O_PTRADD || op == O_ADD || op == O_SUB || op == O_MUL || op == O_ADDO || op == O_SUBO || op >= O_AND && op <= O_NOT || op == O_ICMP || op == O_ZEXT || op == O_SEXT || op == O_TRUNC;
             if !pure || in_mem(u.ty) {
                 return NONE;
             }

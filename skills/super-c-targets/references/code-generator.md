@@ -31,7 +31,10 @@ set first: it states the value, register and frame model.
    (`restore_scratch`) loads back only a register that still holds the saved value: a plan's register
    holds values in turn, and the call's result may take it.
 2. Frame: the outgoing argument area (the largest call's stack arguments, from the calling convention),
-   the LIR slots, then the spills; the callee-saved registers and the frame pointer last.
+   the LIR slots, then the spills; the callee-saved registers and the frame pointer last. The slots'
+   offsets come from `Live::place_slots` (wasm32's frame too): a slot accessed in one block alone, first
+   written, through addresses that go nowhere a call may keep them (`Sym.esc`), holds a value only from
+   its first access to its last, and slots of disjoint spans share bytes; the others take their own.
 3. Homes: `Live::assign` gives each value that asks for one (`want`: `WANT_CALLEE`, `WANT_SCRATCH`,
    `WANT_V`, `WANT_UPPER`, `WANT_WHOLE`) a specific register per block. It weighs each value by the
    frequencies of its definition's and uses' blocks (`Live::frequencies`: a static estimate after
@@ -219,7 +222,16 @@ section symbol (`ob::ORel.part`: no global symbol a shared object could interpos
 ## Values and ops
 
 - Integers up to 64 bits and pointers live in general registers, floats in vector registers; an i128
-  splits into its two words before (`split_pairs`, `Isa.pairs`), and a vector lives in a stack slot
+  splits into its two words before (`split_pairs`, `Isa.pairs`): an operation without a word form (a
+  division) takes the words joined in its memory and the high word of its result loads from there
+  (`lv::FOLD_PAIR`), no shift by 64. A sum or difference of several words keeps each carry in the
+  flags (`lv::FOLD_ADC`: arm64 `adds`/`adcs`/`adc`, `subs`/`sbcs`/`sbc`; x86-64 `add`/`adc`, `sub`/`sbb`),
+  when each word's carry is the `or` of its two sums' carries (std's limb loop, the 128-bit intercepts) and
+  only loads and stores lie between; a word that adds the carry alone (`u256 + 1`, `- u64`) adds it to 0
+  (`lv::adc_word`: arm64 `adcs` and `sbcs` of xzr, x86-64 `adc` and `sbb` of 0). The carry out is one
+  `cset`/`setb`, or the branch on it reads the flags. On x86-64 a value whose only use is the
+  two-operand step that writes over it (past the loads that fold into the step) is made in the step's
+  register home (`x64gen::Gen::over_user`), not in a register a live value must leave. A vector lives in a stack slot
   (wasm: frame memory) unless a register form keeps it in a vector register (below). The bits above
   an i8, i16 or i32 value are undefined in its register: an operation that reads them extends first.
 - Every `O_*` of `src/lir/ir.spc` is emitted or refused. Groups: constants and addresses; integer and
@@ -335,7 +347,8 @@ section symbol (`ob::ORel.part`: no global symbol a shared object could interpos
 - A saturating float-to-integer conversion reads the float's sign with `movq`/`movd`, which EVEX
   encodes on xmm16..xmm31 (`movmskpd` has no EVEX form).
 - arm64 pairs loads or stores at adjacent offsets in either order across up to seven pure
-  scalar instructions (`pair_next`). It never crosses another memory operation or control
+  scalar instructions (`pair_next`; checked sums and differences count as pure: a carry chain's loads
+  pair). It never crosses another memory operation or control
   flow. A store source must already exist; a second load can take its planned register home,
   but cannot already have an assigned fixed home.
 - x86-64 folds single-use f32/f64 loads into the right memory operand of scalar arithmetic
@@ -372,6 +385,18 @@ Where the program takes such a function's address, the address names a local thu
 by name when it is `@export`, `@used` or in a named section (`Sym.used`): a call or an address of it
 states the item's attributes on the symbol (`lir::lower::Lower::ref_attrs`), so a build that replays
 the function's unit from the per-TU cache, and has no definition of it, takes C's convention too.
+std's `i128` and `u128` are aggregates of one i128 leaf (`lir::lower::Lower::leaves`), which every
+convention passes as C's `__int128` (`abi::int128`, aligned to 16 bytes by `size_align`): AAPCS64's even
+register pair (Apple's variant none) and 16-byte stack slots, System V's 16-byte stack alignment,
+Microsoft x64's pointer to a copy aligned to 16 (the LIR's copy slot, which `frame_layout` aligns:
+`x64gen::Gen::by_address`; another value's copy by `ref_copy`) and result in xmm0 (rax and
+rdx under Super-C's own convention), wasm32's two i64 with the result through a pointer.
+An optimized build lowers a call's aggregate result that the target returns in integer registers (or an
+i128 in xmm0) as loads of its 8-byte words right after the call, then stores (`Lower::word_result`); the
+generators take each load from its register (`place::result_loads`) and promotion removes the slot. A
+load of an 8-byte half of a 16-byte vector part (Microsoft x64's xmm0) is a `movq` and a `psrldq`
+(`x64gen::Gen::relay_halves`), a result store of one goes back by `movq` and `punpcklqdq` (`ret_moves`),
+and a result returned as the call gave it moves nothing (`passes_halves`).
 Check every rule against the C compiler with a C driver (`tests/codegen/native_test.spc`): aggregates
 of each size class, floats in aggregates, i128, vectors, variadic calls, results in memory.
 

@@ -445,11 +445,22 @@ const fn valid_id(id: &json::JSON) bool {
 /// The blocking stdio server loop; returns the process exit code: 0 for a clean shutdown-then-exit,
 /// 1 on EOF (client vanished) or an `exit` without a prior `shutdown`.
 pub(package) fn run(std_dir: str, target: i32) i32 {
+    // Load errors reach the client as diagnostics (`analysis::load_diags`), not stderr.
+    let mut log = String::new();
+    loader::set_load_log(&mut log);
+    let code = serve(std_dir, target, &mut log);
+    loader::set_load_log(null);
+    return code;
+}
+
+// `run`'s loop, with the load log it empties per message.
+fn serve(std_dir: str, target: i32, log: &mut String) i32 {
     let mut sv = Server { std_dir: String::from_str(std_dir), target: target, max_results: 5000 };
     let fin = stdio::stdin();
     let fout = stdio::stdout();
     let mut rd = transport::Reader::new(fin);
     loop {
+        log.truncate(0);
         let msgo = if sv.queue.len() != 0 {
             let _ = sv.queue_kind.remove(0);
             sv.queue.remove(0)

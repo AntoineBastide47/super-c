@@ -76,6 +76,8 @@ const fn preg(pa: ab::Part) u8 {
 
 // The in-place operations `Gen::chain_ret` follows to a return.
 const CHAIN_STEPS: u32 = 4;
+// `over_user` looks this many instructions past a value for the step that writes over it.
+const OVER_REACH: u32 = 8;
 // The float functions `call` computes in place (`Gen::float_fn`): none, `fabs`, `round`.
 const FF_NONE: u8 = 0;
 const FF_ABS: u8 = 1;
@@ -286,6 +288,7 @@ pub(package) struct Gen {
     csr: u64, // callee-saved registers the body uses
     rows: Vector<u64>, // with debug information, per change of location: its code byte << 32 | its `lines` index
     rload: Vector<u32>, // per call, the loads after it its result's registers give (`res_relays`)
+    passed: u32, // the first result store of a result the body returns as a call gave it (`passes_halves`)
     rslot: Vector<bool>, // per slot, whether a call's result relays it (`rload`): no memory
     suse: Vector<u32>, // per slot, the uses of its addresses (`place::slot_uses`)
     cur: u32, // the instruction being compiled
@@ -370,6 +373,9 @@ pub(package) struct Gen {
     // Frame.
     out_size: u32,
     slot_off: Vector<u32>,
+    // Per slot of the body, whether a C call takes it as a 128-bit integer's copy, which C reads aligned to 16
+    // bytes (`by_address`).
+    a16: Vector<bool>,
     max_align: u32,
     // The base of the incoming frame (the stack arguments, the return address): rbp, or without a frame
     // pointer `x::IN`, rsp plus the frame's size.
@@ -476,6 +482,7 @@ extend Gen {
             csr: 0,
             rows: Vector::<u64>::new(),
             rload: Vector::<u32>::new(),
+            passed: NONE,
             rslot: Vector::<bool>::new(),
             suse: Vector::<u32>::new(),
             cur: 0,
@@ -535,6 +542,7 @@ extend Gen {
             zf: Zf { reg: NOREG, sz: 0, at: NONE, pos: NONE },
             out_size: 0,
             slot_off: Vector::<u32>::new(),
+            a16: Vector::<bool>::new(),
             max_align: 16,
             fb: x::RBP,
             sret_off: -1,
@@ -908,7 +916,12 @@ extend Gen {
         while j > v + 1 && self.cr.rstore[j as usize - 1] != 0 {
             j -= 1;
             if b.insts[j as usize].b == v {
-                let pa = self.cr.self_lay.parts[(self.cr.self_lay.ret.p0 + (self.cr.rstore[j as usize] - 1 & ~place::SPAN)) as usize];
+                // A half of a vector part (`place::half_part`) goes there through a `movq`.
+                let sq = self.cr.rstore[j as usize] - 1;
+                if (sq & (place::HALF_LO | place::HALF_HI)) != 0 {
+                    return NOREG;
+                }
+                let pa = self.cr.self_lay.parts[(self.cr.self_lay.ret.p0 + (sq & ~place::SPAN)) as usize];
                 return preg(pa);
             }
         }
@@ -1382,6 +1395,18 @@ extend Gen {
             };
             return ast::pick(r != NOREG && ((self.cr.lock | self.cr.tmps) & bit(r)) == 0, r, NOREG);
         }
+        // The first operand of the step that writes over it, its only use (`over_user`), whose result has a
+        // register home: `v` is made in that home, taken now, and the step moves nothing.
+        let ws = self.over_user(b, bk, v);
+        if !ext && !chain && !fv && ws != NONE && (self.cr.va[ws as usize].home == H_FIXED || self.homed(ws)) {
+            let wa = self.cr.va[ws as usize];
+            let r = if wa.home == H_FIXED {
+                wa.reg
+            } else {
+                self.seg_take(ws)
+            };
+            return ast::pick(r != NOREG && ((self.cr.lock | self.cr.tmps) & bit(r)) == 0, r, NOREG);
+        }
         if t.op == O_RET || chain {
             let rl = self.cr.self_lay.ret;
             if (t.a == v + ext as u32 || chain) && rl.kind == ab::L_REG && rl.n == 1 && self.cr.self_lay.parts[rl.p0 as usize].v == fv && (!vv || self.cr.self_lay.whole_vreg(
@@ -1428,6 +1453,30 @@ extend Gen {
             return NOREG;
         }
         return r;
+    }
+
+    // The instruction of block `bk` after `v`, at most OVER_REACH on and past only instructions that fold into
+    // it, that writes its integer result over `v`, its first operand (`lv::over_inst`), or a chain's link over
+    // a folded sum's (`lv::FOLD_ADC`, which `adc` writes over its first operand); NONE when none.
+    const fn over_user(self: &Self, b: &Body, bk: Block, v: Value) u32 {
+        let mut u = v;
+        let mut j = v + 1;
+        while j < bk.start + bk.len && j <= v + OVER_REACH {
+            let t = b.insts[j as usize];
+            let link = self.cr.lv.carry[j as usize] == lv::CARRY_ADC || self.cr.lv.carry[j as usize] == lv::CARRY_ADCS;
+            if !self.cr.lv.pfold[j as usize] {
+                return ast::pick(
+                    t.a == u && lv::over_inst(b, t) && (is_int(t.ty) || t.ty == T_PTR) && type_bits(t.ty, self.cr.ptr) <= 64 || link && u != v && (t.a == u || t.b == u),
+                    j,
+                    NONE,
+                );
+            }
+            if self.cr.lv.carry[j as usize] == lv::CARRY_PART && t.op != O_ZEXT && t.a == u {
+                u = j;
+            }
+            j += 1;
+        }
+        return NONE;
     }
 
     // Whether the instructions after `v` in block `bk`, at most CHAIN_STEPS, each read the one before as
@@ -3228,8 +3277,9 @@ extend Gen {
         self.cur = i;
         self.pend = self.cond;
         self.cond = Cond { inst: NONE, cc: 0 };
-        // A pending condition is this instruction's to read: nothing may clobber the flags before.
-        self.keep_flags = self.pend.inst != NONE;
+        // A pending condition is this instruction's to read, or a carry the flags hold passes it
+        // (`lv::CARRY_GAP`): nothing may clobber the flags before.
+        self.keep_flags = self.pend.inst != NONE || self.cr.lv.carry[i as usize] == lv::CARRY_GAP;
         let t = self.cr.b().insts[i as usize];
         self.cr.uses.truncate(0);
         self.cr.uses.extend_from_slice(self.cr.lv.uses_of(i));
@@ -3906,7 +3956,7 @@ extend Gen {
         }
         self.cr.lv.three = true;
         self.cr.lv.two = true;
-        self.cr.lv.fold_ops = lv::FOLD_VIEW | lv::FOLD_CMP | lv::FOLD_TST | lv::FOLD_UBFX | lv::FOLD_RMW | lv::FOLD_ROT | lv::FOLD_ROT_NARROW | lv::FOLD_LEA | lv::FOLD_SHAMT | lv::FOLD_SHAMT_EXT | lv::FOLD_BLEN | lv::FOLD_CARRY | lv::FOLD_FSEL | lv::FOLD_LDOP | lv::FOLD_ANY | lv::FOLD_VSHIMM | lv::FOLD_XADDR | lv::FOLD_BRCONJ | lv::FOLD_TRUNC | lv::FOLD_ADC | lv::FOLD_LANE | lv::FOLD_LANE0 | lv::FOLD_XBFX_EXT | lv::FOLD_ZSHL | lv::FOLD_VSAD | lv::FOLD_VCMEM | if self.avx {
+        self.cr.lv.fold_ops = lv::FOLD_VIEW | lv::FOLD_CMP | lv::FOLD_TST | lv::FOLD_UBFX | lv::FOLD_RMW | lv::FOLD_ROT | lv::FOLD_ROT_NARROW | lv::FOLD_LEA | lv::FOLD_SHAMT | lv::FOLD_SHAMT_EXT | lv::FOLD_BLEN | lv::FOLD_CARRY | lv::FOLD_FSEL | lv::FOLD_LDOP | lv::FOLD_ANY | lv::FOLD_VSHIMM | lv::FOLD_XADDR | lv::FOLD_BRCONJ | lv::FOLD_TRUNC | lv::FOLD_ADC | lv::FOLD_PAIR | lv::FOLD_LANE | lv::FOLD_LANE0 | lv::FOLD_XBFX_EXT | lv::FOLD_ZSHL | lv::FOLD_VSAD | lv::FOLD_VCMEM | if self.avx {
             lv::FOLD_ANY_WIDE | lv::FOLD_VSHIMM_WIDE | lv::FOLD_VLDOP
         } else {
             0
@@ -4265,6 +4315,7 @@ extend Gen {
     fn frame_layout(self: &mut Self) {
         let b = self.cr.b();
         let mut out: u32 = 0;
+        fill(&mut self.a16, b.slots.len(), false);
         for k in 0..b.insts.len() {
             let t = b.insts[k];
             if t.op == O_CALL || t.op == O_CALLIND {
@@ -4274,6 +4325,18 @@ extend Gen {
                 }
                 if self.cr.lay.stack_bytes > out {
                     out = self.cr.lay.stack_bytes;
+                }
+                // A 128-bit integer passed by reference from a slot: the slot is the copy, aligned to 16.
+                for q in 0..b.pool[t.b as usize] {
+                    let v = b.pool[(t.c + q) as usize];
+                    let kd = self.cr.lay.locs[q as usize].kind;
+                    let pt = b.pool[(t.b + 3 + q) as usize];
+                    if (kd == ab::L_REF_REG || kd == ab::L_REF_STACK) && (pt & AGG) != 0 && ab::int128(
+                        b,
+                        (pt & ~AGG) as usize,
+                    ) && (v & (VPARAM | VFLAG)) == 0 && b.insts[v as usize].op == O_SLOTADDR {
+                        self.a16[b.insts[v as usize].a as usize] = true;
+                    }
                 }
             }
         }
@@ -4285,7 +4348,6 @@ extend Gen {
         self.max_align = 16;
         self.sret_off = -1;
         self.save_off = -1;
-        fill(&mut self.slot_off, b.slots.len(), 0);
         // A slot whose stores relay (`arg_relays`) or that a call's result in registers relays to the loads
         // after it (`res_relays`) has no memory access.
         self.res_relays();
@@ -4296,20 +4358,18 @@ extend Gen {
                 self.rslot[b.insts[b.pool[(t.c + b.pool[t.b as usize]) as usize] as usize].a as usize] = true;
             }
         }
-        let mut at = out;
+        fill(&mut self.cr.lv.slot_al, b.slots.len(), 0);
         for k in 0..b.slots.len() {
             if self.rslot[k] || self.cr.lv.relays_slot(b, k as u32) {
                 continue;
             }
-            let sl = b.slots[k];
-            let al = 1u32 << sl.align_log2 as u32;
+            let al = (1u32 << b.slots[k].align_log2 as u32).max(ast::pick(self.a16[k], 16u32, 1u32));
             if al > self.max_align {
                 self.max_align = al;
             }
-            at = at + al - 1 & ~(al - 1);
-            self.slot_off[k] = at;
-            at += sl.size;
+            self.cr.lv.slot_al.set(k, al);
         }
+        let mut at = self.cr.lv.place_slots(unsafe &*self.pkg, b, out, &mut self.slot_off);
         // The canary between the slots and the spills and saved registers above them.
         self.canary = -1;
         if self.prot {
@@ -5159,8 +5219,15 @@ extend Gen {
         if self.cr.lv.carry[i as usize] == lv::CARRY_PART {
             return true;
         }
-        if self.cr.lv.carry[i as usize] == lv::CARRY_ADC {
+        if self.cr.lv.carry[i as usize] == lv::CARRY_ADC || self.cr.lv.carry[i as usize] == lv::CARRY_ADCS {
             self.adc(i, t);
+            return true;
+        }
+        if self.cr.lv.carry[i as usize] == lv::CARRY_JOIN {
+            // Unless the next sum adds with it: the carry the flags hold.
+            if !self.cr.lv.pfold[i as usize] {
+                self.carry_set(i);
+            }
             return true;
         }
         if op >= O_ADD && op <= O_NOT {
@@ -6656,9 +6723,17 @@ extend Gen {
         return NONE;
     }
 
-    // i128 arithmetic on two-word memory values; division and remainder call compiler-rt.
+    // i128 arithmetic on two-word memory values; division and remainder call compiler-rt. A join of two
+    // words (`lv::FOLD_PAIR`) stores them.
     fn int128(self: &mut Self, i: u32, t: Inst) bool {
         let op = t.op;
+        let (wl, wh) = lv::pair_join(self.cr.b(), &self.cr.lv.pfold, i);
+        if wl != VNONE {
+            let rl = self.reg(wl);
+            let rh = self.reg(wh);
+            self.store128(i, rl, rh);
+            return true;
+        }
         if op >= O_SDIV && op <= O_UREM {
             let name = if op == O_SDIV {
                 "__divti3"
@@ -6844,8 +6919,8 @@ extend Gen {
     }
 
     // Sum or difference `i` (`t`) with the carry or borrow of the `addo` or `subo` before it, which the
-    // flags hold (`lv::FOLD_ADC`): `adc` or `sbb` of its folded sum's or difference's operands; nothing before
-    // it may zero a register by `xor`.
+    // flags hold (`lv::FOLD_ADC`): `adc` or `sbb` of its folded sum's or difference's operands, or of a word
+    // and 0 (`lv::adc_word`); nothing before it may zero a register by `xor`.
     fn adc(self: &mut Self, i: u32, t: Inst) {
         let b = self.cr.b();
         let sub = t.op == O_SUB || t.op == O_SUBO;
@@ -6854,10 +6929,22 @@ extend Gen {
             t.a,
             t.b,
         );
-        let s = b.insts[h as usize];
         let bits = type_bits(t.ty, self.cr.ptr);
         self.keep_flags = true;
         let op = ast::pick(sub, x::SBB, x::ADC);
+        let w = lv::adc_word(b, &self.cr.lv.carry, i);
+        if w != VNONE {
+            // A word with the carry alone (`lv::adc_word`): `adc` or `sbb` of 0. A link's carry that no next
+            // link takes: set into its register.
+            let rw = self.reg(w);
+            let rd = self.def_from(i, w, rw);
+            self.c.alu_ri(op, wsz(bits), rd, 0);
+            if self.cr.lv.carry[i as usize] == lv::CARRY_ADCS && self.cr.lv.carry[i as usize + 1] != lv::CARRY_PART {
+                self.flag_of(i, x::CC_B);
+            }
+            return;
+        }
+        let s = b.insts[h as usize];
         // An operand load that folds into it (`lv::Live::carry_load`): it reads the memory.
         if self.ld_folded(s.b) || !sub && self.ld_folded(s.a) {
             let (l, o) = if self.ld_folded(s.b) {
@@ -6889,6 +6976,13 @@ extend Gen {
         } else {
             self.c.alu_rr(op, wsz(bits), rd, rb);
         }
+    }
+
+    // The join `i` of a chain's carries that no sum takes, or its test against 0 (`lv::CARRY_JOIN`): the
+    // carry, or the borrow, of the sum before it, which the flags hold.
+    fn carry_set(self: &mut Self, i: u32) {
+        let eq = lv::join_link(self.cr.b(), i).1;
+        self.cond_value(i, ast::pick(eq, x::CC_AE, x::CC_B), NONE, false);
     }
 
     // The overflow flag of instruction `i` is condition `cc`: for the branch right after, or set into its
@@ -7208,9 +7302,11 @@ extend Gen {
             return true;
         }
         if op == O_TRUNC {
-            let (base, off) = self.mloc(t.a);
+            // The low word, or the high one (`lv::FOLD_PAIR`).
+            let h = lv::pair_high(self.cr.b(), &self.cr.lv.pfold, i);
+            let (base, off) = self.mloc(ast::pick(h == VNONE, t.a, h));
             let rd = self.def(i);
-            self.c.load(8, false, rd, x::at(base, off as i32));
+            self.c.load(8, false, rd, x::at(base, off as i32 + ast::pick(h == VNONE, 0i32, 8i32)));
             return true;
         }
         if op == O_BITCAST {
@@ -7363,6 +7459,7 @@ extend Gen {
     fn res_relays(self: &mut Self) {
         let b = self.cr.b();
         fill(&mut self.rload, b.insts.len(), 0);
+        self.passed = NONE;
         if b.slots.len() == 0 {
             return;
         }
@@ -7387,6 +7484,9 @@ extend Gen {
         for q in 0..rl.n as u32 {
             let pa = self.cr.lay.parts[(rl.p0 + q) as usize];
             self.cr.lock |= bit(preg(pa));
+        }
+        if self.relay_halves(i) {
+            return;
         }
         self.mv.truncate(0);
         let mut homes: u64 = 0;
@@ -7427,6 +7527,78 @@ extend Gen {
             }
         }
         resolve_moves(self);
+    }
+
+    // Call `i`'s result loads (`rload`) when they read the 8-byte halves of a 16-byte vector part, the
+    // result's only part (Microsoft x64's xmm0 of a 128-bit integer, `place::half_part`): each value from
+    // the part's register, the low halves by a `movq`, the high ones by a `movq` after a byte shift
+    // (`psrldq`) of the register; the loads emit nothing (`taken`). Whether they did.
+    fn relay_halves(self: &mut Self, i: u32) bool {
+        let b = self.cr.b();
+        let n = self.rload[i as usize];
+        let first = place::result_part(&self.cr.lay, self.cr.ptr, b.insts[i as usize + 1]);
+        if (first & (place::HALF_LO | place::HALF_HI)) == 0 {
+            return false;
+        }
+        let pa = self.cr.lay.parts[self.cr.lay.ret.p0 as usize];
+        if self.passes_halves(i) {
+            for k in 1..n + 1 {
+                self.taken.push(i + k);
+            }
+            self.passed = i + n + 1;
+            return true;
+        }
+        let mut shifted = false;
+        for hi in 0..2u32 {
+            for k in 1..n + 1 {
+                let j = i + k;
+                if hi == 0 {
+                    self.taken.push(j);
+                }
+                let high = (place::result_part(&self.cr.lay, self.cr.ptr, b.insts[j as usize]) & place::HALF_HI) != 0;
+                let x = self.cr.vx(j);
+                if high != (hi == 1) || !self.cr.live_on(x) {
+                    continue;
+                }
+                if high && !shifted {
+                    self.c.sse_rr(0x66, 0x0F73, 3, pa.reg);
+                    self.c.byte(8);
+                    shifted = true;
+                }
+                let rd = self.def(j);
+                self.c.movd_from_x(8, rd, pa.reg);
+            }
+        }
+        return true;
+    }
+
+    // Whether call `i`'s result halves (`relay_halves`) are each read once, by the run of result stores right
+    // after their loads (`rstore`), into the same half of the body's result, which the `ret` after returns in
+    // the call's register: the body returns the result as the call gave it (Microsoft x64's xmm0 of a
+    // 128-bit integer), and nothing moves (`ret_moves`).
+    const fn passes_halves(self: &Self, i: u32) bool {
+        let b = self.cr.b();
+        let n = self.rload[i as usize];
+        let end = i + 2 * n + 1;
+        let halves = place::HALF_LO | place::HALF_HI;
+        let sl = self.cr.self_lay.ret;
+        if n != 2 || end as usize >= b.insts.len() || b.insts[end as usize].op != O_RET || sl.kind != ab::L_REG || sl.n != 1 || self.cr.self_lay.parts[sl.p0 as usize].reg != self.cr.lay.parts[self.cr.lay.ret.p0 as usize].reg {
+            return false;
+        }
+        let mut seen: u32 = 0;
+        for k in 0..n {
+            let s = i + 1 + n + k;
+            let j = b.insts[s as usize].b;
+            if self.cr.rstore[s as usize] == 0 || (j & (VPARAM | VFLAG)) != 0 || j <= i || j > i + n || self.cr.lv.uses[j as usize] != 1 {
+                return false;
+            }
+            let h = self.cr.rstore[s as usize] - 1 & halves;
+            if h == 0 || h != (place::result_part(&self.cr.lay, self.cr.ptr, b.insts[j as usize]) & halves) || (seen & h) != 0 {
+                return false;
+            }
+            seen |= h;
+        }
+        return true;
     }
 
     // `rstore`: when the result (an aggregate in registers) is written only by stores that end blocks
@@ -7476,7 +7648,7 @@ extend Gen {
     }
 
     // The result part store `t` writes whole through the result's address `pv` (two for a 16-byte vector
-    // of two 8-byte vector parts: `place::span_part`), else NONE.
+    // of two 8-byte vector parts: `place::span_part`), or a half of (`place::half_part`), else NONE.
     const fn part_store(self: &Self, t: Inst, pv: Value) u32 {
         if t.op != O_STORE || t.a != pv || t.b == pv || (t.aux & MEM_VOLATILE) != 0 {
             return NONE;
@@ -7493,7 +7665,7 @@ extend Gen {
                 return q;
             }
         }
-        return NONE;
+        return place::half_part(&self.cr.self_lay, self.cr.ptr, rl, ty, t.c);
     }
 
     // Result store `i`, the first of its run (`ret_stores`): the values of the run's stores into their
@@ -7506,6 +7678,8 @@ extend Gen {
         self.mv.truncate(0);
         let mut seen: u32 = 0;
         let mut vals = Vector::<u64>::new();
+        // The values of a vector part's low and high halves (`place::half_part`), the last store of each.
+        let mut halves = [VNONE, VNONE];
         // Each step goes back one store of the run.
         let mut j = end;
         while j > i {
@@ -7513,6 +7687,13 @@ extend Gen {
             let sq = self.cr.rstore[j as usize] - 1;
             let q = sq & ~place::SPAN;
             let v = b.insts[j as usize].b;
+            if (sq & (place::HALF_LO | place::HALF_HI)) != 0 {
+                let h = ((sq & place::HALF_HI) != 0) as usize;
+                if halves[h] == VNONE {
+                    halves[h] = v;
+                }
+                continue;
+            }
             // A vector over two parts: its high half into a vector temporary for the second (`pshufd`).
             if (sq & place::SPAN) != 0 && (seen >> q + 1 & 1) == 0 {
                 seen |= 1u32 << q + 1;
@@ -7568,6 +7749,23 @@ extend Gen {
         resolve_moves(self);
         for k in 0..vals.len() {
             self.materialize(vals[k] as u32, (vals[k] >> 32) as u8);
+        }
+        // The halves into the part's register: the low by a `movq`, the high by a `movq` into a temporary
+        // and an unpack (`punpcklqdq`), unless the call before gave them there (`passed`). A half no store
+        // writes holds no value.
+        if i != self.passed && (halves[0] != VNONE || halves[1] != VNONE) {
+            let pr = self.cr.self_lay.parts[rl.p0 as usize].reg;
+            self.cr.lock |= bit(pr + V0);
+            if halves[0] != VNONE {
+                let r = self.reg(halves[0]);
+                self.c.movd_to_x(8, pr, r);
+            }
+            if halves[1] != VNONE {
+                let r = self.reg(halves[1]);
+                let th = self.tmp(true) - V0;
+                self.c.movd_to_x(8, th, r);
+                self.c.sse_rr(0x66, 0x0F6C, pr, th);
+            }
         }
     }
 
@@ -8680,7 +8878,7 @@ extend Gen {
                 NONE
             };
             let theirs = q != NONE && !((b.pool[(b.sig + 3 + q) as usize] & AGG) != 0 && self.cr.self_lay.locs[q as usize].kind == ab::L_REG);
-            if self.cr.lay.locs[k as usize].kind == ab::L_REF_REG && self.by_address(t.b, k) && theirs {
+            if self.cr.lay.locs[k as usize].kind == ab::L_REF_REG && self.by_address(t, k) && theirs {
                 continue;
             }
             if (b.pool[(t.b + 3 + k) as usize] & AGG) != 0 && !passed || self.cr.lay.locs[k as usize].kind != ab::L_REG {
@@ -8918,7 +9116,7 @@ extend Gen {
         let nops = np + ((rt & AGG) != 0) as u32;
         for k in 0..nops {
             let v = b.pool[(t.c + k) as usize];
-            let ref_agg = k < np && self.cr.lay.locs[k as usize].kind == ab::L_REF_REG && self.by_address(sig, k);
+            let ref_agg = k < np && self.cr.lay.locs[k as usize].kind == ab::L_REF_REG && self.by_address(t, k);
             if !ref_agg && (k == np || self.cr.lay.locs[k as usize].kind != ab::L_REG || (b.pool[(sig + 3 + k) as usize] & AGG) != 0) {
                 other.push(self.cr.vx(v));
             }
@@ -8930,7 +9128,7 @@ extend Gen {
         // address. (An aggregate's address passed by reference moves with the scalars.)
         let mut late = Vector::<u32>::new();
         for k in 0..nops {
-            if k == np || self.cr.lay.locs[k as usize].kind == ab::L_REF_REG && !self.by_address(sig, k) {
+            if k == np || self.cr.lay.locs[k as usize].kind == ab::L_REF_REG && !self.by_address(t, k) {
                 late.push(self.cr.vx(b.pool[(t.c + k) as usize]));
             }
         }
@@ -8970,7 +9168,7 @@ extend Gen {
                 keep.push(x);
                 continue;
             }
-            let ref_agg = loc.kind == ab::L_REF_REG && self.by_address(sig, k);
+            let ref_agg = loc.kind == ab::L_REF_REG && self.by_address(t, k);
             if !shared && (ref_agg || loc.kind == ab::L_REG && (b.pool[(sig + 3 + k) as usize] & AGG) == 0 && (!in_mem(
                 vty,
             ) || self.cr.lay.whole_vreg(loc, vty))) && self.cr.va[x as usize].reg != NOREG {
@@ -9069,7 +9267,7 @@ extend Gen {
         for k in 0..np {
             let loc = self.cr.lay.locs[k as usize];
             if loc.kind == ab::L_REF_STACK {
-                if self.by_address(sig, k) {
+                if self.by_address(t, k) {
                     // An aggregate's address as it is (`L_REF_REG`'s rule).
                     self.materialize(b.pool[(t.c + k) as usize], S0);
                 } else {
@@ -9174,7 +9372,7 @@ extend Gen {
                 self.crelay[k as usize] = true;
                 continue;
             }
-            if loc.kind == ab::L_REF_REG && self.by_address(sig, k) {
+            if loc.kind == ab::L_REF_REG && self.by_address(t, k) {
                 // An aggregate's address passed by reference: a scalar of the move, but a frame address,
                 // which the argument loop makes.
                 let src = self.loc_of(self.cr.vx(v));
@@ -9269,7 +9467,7 @@ extend Gen {
             if self.crelay[k as usize] {
                 continue;
             }
-            if loc.kind == ab::L_REF_REG && self.by_address(sig, k) {
+            if loc.kind == ab::L_REF_REG && self.by_address(t, k) {
                 // An aggregate's address passes as it is: the LIR copies a by-value argument that the callee
                 // may write (as `a64gen::ref_arg`).
                 self.materialize(b.pool[(t.c + k) as usize], self.cr.lay.parts[loc.p0 as usize].reg);
@@ -9501,12 +9699,19 @@ extend Gen {
 
     // Whether argument `k` of a call of signature `sig` passes as an aggregate's address as it is: one
     // larger than the backend copies (`Package.arg_copy`), which the LIR copies when the callee may write
-    // it, and Microsoft x64 passes by reference.
-    const fn by_address(self: &Self, sig: u32, k: u32) bool {
+    // it, and Microsoft x64 passes by reference. C's 128-bit integer passes as a copy aligned to 16 bytes,
+    // which C reads with `movaps` (`ref_copy`).
+    const fn by_address(self: &Self, t: Inst, k: u32) bool {
         let b = self.cr.b();
-        let pt = b.pool[(sig + 3 + k) as usize];
+        let pt = b.pool[(t.b + 3 + k) as usize];
         let kd = self.cr.lay.locs[k as usize].kind;
-        return (pt & AGG) != 0 && (kd == ab::L_REF_REG || kd == ab::L_REF_STACK) && b.pool[(pt & ~AGG) as usize] > unsafe (*self.pkg).arg_copy;
+        let l = (pt & ~AGG) as usize;
+        if (pt & AGG) == 0 || kd != ab::L_REF_REG && kd != ab::L_REF_STACK || b.pool[l] <= unsafe (*self.pkg).arg_copy {
+            return false;
+        }
+        // A 128-bit integer from a slot that `frame_layout` aligns (`a16`); another's copy is `ref_copy`'s.
+        let v = b.pool[(t.c + k) as usize];
+        return !ab::int128(b, l) || (v & (VPARAM | VFLAG)) == 0 && b.insts[v as usize].op == O_SLOTADDR && self.a16[b.insts[v as usize].a as usize];
     }
 
     // A call of C function `name` with the integer or pointer values `vs` in the argument registers and
@@ -10076,7 +10281,8 @@ extend Gen {
         self.keep_flags = kf;
     }
 
-    // Whether branch `t`'s conditions read `v`: the branch's uses hold it more times than its edges pass it.
+    // Whether branch `t`'s conditions read `v`: the branch's uses hold it more times than its edges pass it
+    // (an argument that is a view, as its read reads it: `lv::Live::arg`).
     const fn cond_reads(self: &Self, v: Value, t: Inst) bool {
         let b = self.cr.b();
         let mut n: u32 = 0;
@@ -10085,7 +10291,7 @@ extend Gen {
         }
         for e in [t.b, t.c] {
             for q in 0..b.edge_nargs(e) {
-                n -= (b.edge_arg(e, q) == v && n > 0) as u32;
+                n -= (self.cr.lv.arg(b, e, q) == v && n > 0) as u32;
             }
         }
         return n > 0;

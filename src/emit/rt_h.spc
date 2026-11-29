@@ -467,7 +467,21 @@ inline uint64_t sc_div128by64(uint64_t sc_u1, uint64_t sc_u0, uint64_t sc_v, uin
   *sc_r = (uint64_t)(sc_u % sc_v);
   return (uint64_t)(sc_u / sc_v);
 }
+/* std's Int<128> and UInt<128> in every C signature: C's __int128 for each parameter and result
+   (SC_C128_S, SC_C128_U), and the limbs to and from it at each call, function entry and return
+   (SC_C128_IN_*, SC_C128_OUT). Without a 128-bit integer type, C has no such type: the limb struct
+   passes everywhere. */
+#define SC_C128_S __int128
+#define SC_C128_U unsigned __int128
+#define SC_C128_IN_U(x) (__extension__ ({ __typeof__(x) sc_c128_t = (x); (unsigned __int128)sc_c128_t.bits.limbs[1] << 64 | sc_c128_t.bits.limbs[0]; }))
+#define SC_C128_IN_S(x) ((__int128)SC_C128_IN_U(x))
+#define SC_C128_OUT(T, e) (__extension__ ({ unsigned __int128 sc_c128_v = (unsigned __int128)(e); T sc_c128_r; sc_c128_r.bits.limbs[0] = (uint64_t)sc_c128_v; sc_c128_r.bits.limbs[1] = (uint64_t)(sc_c128_v >> 64); sc_c128_r; }))
 #else
+#define SC_C128_S Int__128
+#define SC_C128_U UInt__128
+#define SC_C128_IN_U(x) (x)
+#define SC_C128_IN_S(x) (x)
+#define SC_C128_OUT(T, e) (e)
 inline int sc_has_i128(void) { return 0; }
 inline uint64_t sc_mul64(uint64_t sc_a, uint64_t sc_b, uint64_t *sc_hi) {
   (void)sc_a; (void)sc_b; (void)sc_hi; abort();

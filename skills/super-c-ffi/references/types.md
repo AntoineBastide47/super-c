@@ -235,6 +235,20 @@ alias beside their binding (`time::clock_t`: `u64` on Apple, `i64` on Linux and 
 Windows). A Windows C runtime function that counts in `int` (`read`, `write`, `getcwd`) gets a
 `@platform(windows)` binding with the C width and a wrapper that clamps the count.
 
+std's `i128` and `u128` (`Int<128>`, `UInt<128>`) pass by value as C's `__int128` and `unsigned
+__int128` in a native build, on every target (`super-c-targets`, code-generator.md, "Calling
+convention"). Their memory keeps 8-byte alignment where C's `__int128` has 16, so a struct field of
+them does not lay out as a C struct's `__int128` field, and an aggregate that holds one passes as the
+aggregate of its limbs in both backends (only a top-level `i128` or `u128` is C's `__int128`:
+`lir::lower::Lower::leaves`). The `--emit-c` tree spells them `__int128` in every C signature where the
+C compiler has it (`__SIZEOF_INT128__`): each function's definition and prototype, extern prototypes,
+function pointer types (`fn(..)` values, indirect calls), closures and their thunks, vtable slots,
+`@blocking` wrappers and variadic reads (`Mangler::param_ctype`, `ret_ctype`; `SC_C128_S` and
+`SC_C128_U` of `super_rt.h`). A function converts each such parameter to the limb struct `Int__128` at
+its entry, its result back at each return, and each call converts its arguments and result
+(`SC_C128_IN_S`, `SC_C128_IN_U`, `SC_C128_OUT`): one convention, so every function value agrees with C.
+Under a C compiler without `__int128` (MSVC) every signature keeps the struct: C has no such type there.
+
 A `bool` result or parameter is C's `bool` (`_Bool`): one byte that is 0 or 1. The compiler takes
 a call's `bool` result as 0 or 1 and may test its low bit alone, so a C function that returns an
 `int` truth value (`isalpha`, a status code) is bound with `i32` and compared with 0.

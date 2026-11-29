@@ -383,13 +383,8 @@ extend Eval {
     }
 
     fn exec(self: &mut Self) {
-        // Each step runs one instruction; the step budget bounds the loop.
+        // Each step runs one instruction; the step budget bounds the loop (`step`).
         while self.frames.len() != 0 && self.out.kind == EV_OK {
-            self.steps += 1;
-            if self.steps > self.max_steps {
-                let _ = self.stop(iri::IT_TRAP_BUDGET_STEPS, "step budget exceeded");
-                return;
-            }
             let _ = self.step();
         }
     }
@@ -399,6 +394,16 @@ extend Eval {
         let f = self.frames[fi];
         let b = &(unsafe &*self.pkg).bodies[f.body as usize];
         let t = b.insts[f.pc as usize];
+        // The budget counts the instructions the native code runs: a constant or an address the code
+        // generators compute at each use (`codegen::live::remat_inst`), which the lowering defines in the
+        // entry block, runs in none.
+        let tls = t.op == O_SYMADDR && (unsafe &*self.pkg).syms[b.syms[t.a as usize] as usize].kind == SK_TLS;
+        if t.op != O_ICONST && t.op != O_FCONST && t.op != O_SLOTADDR && (t.op != O_SYMADDR || tls) {
+            self.steps += 1;
+            if self.steps > self.max_steps {
+                return self.stop(iri::IT_TRAP_BUDGET_STEPS, "step budget exceeded");
+            }
+        }
         self.frames.index_mut(fi).pc = f.pc + 1;
         let ptr = (unsafe &*self.pkg).ptr_bytes;
         let dst = if t.ty != T_NONE {

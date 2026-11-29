@@ -478,12 +478,19 @@ pub(package) fn arg_relays<G: Relays>(g: &mut G) {
                     continue;
                 }
                 let gr = groups.len() as u64;
+                // The argument, and each store once: another argument of this call from the slot has
+                // counted its stores.
+                let mut h = groups.len();
+                let mut again = false;
+                while h > 0 && groups[h - 1] as u32 == c {
+                    h -= 1;
+                    again = again || (groups[h] >> 32) as u32 == s;
+                }
                 groups.push(s as u64 << 32 | c as u64);
-                // The argument, and each store once.
                 covered[s as usize] += 1;
                 for z in 0..stores.len() {
                     gst.push(gr << 32 | stores[z] as u64);
-                    covered[s as usize] += ((stores[z] & 0x80000000) != 0) as u32;
+                    covered[s as usize] += ((stores[z] & 0x80000000) != 0 && !again) as u32;
                 }
             }
         }
@@ -769,7 +776,7 @@ pub(package) fn slot_uses(b: &Body, lv: &lv::Live, out: &mut Vector<u32>) {
 }
 
 /// The count of the loads right after call `i` of `b` whose values its aggregate result's register parts
-/// (`lay`'s result, pointers `ptr` bytes) give: each reads one whole part (`result_part`) at the
+/// (`lay`'s result, pointers `ptr` bytes) give: each reads one whole part or half of one (`result_part`) at the
 /// result's address, a slot's whose addresses nothing uses but the call and those loads (`suse`, from
 /// `slot_uses`), and none folds into its user (`lv.pfold`: a memory operand reads the slot); then the
 /// call stores nothing. 0 when not.
@@ -780,8 +787,14 @@ pub(package) const fn result_loads(b: &Body, lv: &lv::Live, lay: &ab::CallLayout
     if rl.kind != ab::L_REG || (rv & (VPARAM | VFLAG)) != 0 || b.insts[rv as usize].op != O_SLOTADDR {
         return 0;
     }
+    // A 16-byte vector part: two loads of its halves.
+    let mut most = rl.n as u32;
+    for q in 0..rl.n as u32 {
+        let pa = lay.parts[(rl.p0 + q) as usize];
+        most += (pa.v && pa.size == 16) as u32;
+    }
     let mut n: u32 = 0;
-    while n < rl.n as u32 && i + 1 + n < b.insts.len() as u32 {
+    while n < most && i + 1 + n < b.insts.len() as u32 {
         let u = b.insts[(i + 1 + n) as usize];
         if u.op != O_LOAD || u.a != rv || (u.aux & MEM_VOLATILE) != 0 || result_part(lay, ptr, u) == NONE {
             break;
@@ -795,13 +808,34 @@ pub(package) const fn result_loads(b: &Body, lv: &lv::Live, lay: &ab::CallLayout
 }
 
 /// The part (0 ..) of call layout `lay`'s register result that load `u` reads whole (pointers `ptr`
-/// bytes), else NONE.
+/// bytes), or an 8-byte integer half of (`half_part`), else NONE.
 pub(package) const fn result_part(lay: &ab::CallLayout, ptr: u32, u: Inst) u32 {
     let rl = lay.ret;
     for q in 0..rl.n as u32 {
         let pa = lay.parts[(rl.p0 + q) as usize];
         if pa.off == u.c && pa.size as u32 == type_bytes(u.ty, ptr) && pa.v == is_v(u.ty) && !is_vec(u.ty) {
             return q;
+        }
+    }
+    return half_part(lay, ptr, rl, u.ty, u.c);
+}
+
+/// `half_part`'s marks of the low and the high 8 bytes of a 16-byte vector register part, the part's number
+/// below.
+pub(package) const HALF_LO: u32 = 0x40000000;
+pub(package) const HALF_HI: u32 = 0x20000000;
+
+/// The 16-byte vector register part of location `loc` of call layout `lay` (Microsoft x64's xmm0 of a
+/// 128-bit integer) whose low (`q | HALF_LO`) or high (`q | HALF_HI`) 8 bytes the 8-byte integer access of
+/// type `ty` at `off` is (pointers `ptr` bytes), else NONE: a `movq` and a byte shift move such a half.
+pub(package) const fn half_part(lay: &ab::CallLayout, ptr: u32, loc: ab::ALoc, ty: u8, off: u32) u32 {
+    if !is_int(ty) || type_bytes(ty, ptr) != 8 || ty == T_I128 {
+        return NONE;
+    }
+    for q in 0..loc.n as u32 {
+        let pa = lay.parts[(loc.p0 + q) as usize];
+        if pa.v && pa.size == 16 && (off == pa.off || off == pa.off + 8) {
+            return q | ast::pick(off == pa.off, HALF_LO, HALF_HI);
         }
     }
     return NONE;

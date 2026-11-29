@@ -189,6 +189,42 @@ fn lsp_diagnostics_lifecycle() {
     assert(o.contains("{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":null}"));
 }
 
+// An import that does not resolve is a published diagnostic, and the server writes nothing about it to
+// stderr.
+@test
+fn lsp_load_errors_are_diagnostics_only() {
+    let p = cli::proj_new();
+    p.mkfile("build.toml", "bin = \"app\"\nroot = \"src/main.spc\"\n");
+    p.mkfile("src/main.spc", "import lib::absent;\n\nfn main() i32 {\n    return 0;\n}\n");
+    let root = p.dir();
+    let mut ses = String::new();
+    let mut b = String::from_str(
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"rootUri\":\"file://",
+    );
+    b.push_str(root);
+    b.push_str("\"}}");
+    frame(&mut ses, &b);
+    b.clear();
+    b.push_str("{\"jsonrpc\":\"2.0\",\"method\":\"initialized\",\"params\":{}}");
+    frame(&mut ses, &b);
+    b.clear();
+    b.push_str("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"shutdown\",\"params\":null}");
+    frame(&mut ses, &b);
+    b.clear();
+    b.push_str("{\"jsonrpc\":\"2.0\",\"method\":\"exit\"}");
+    frame(&mut ses, &b);
+    p.mkfile("session.bin", &ses);
+    assert_eq(lsp_run(root), 0);
+    let mut op = String::from_str(root);
+    op.push_str("/out.txt");
+    let out = loader::read_file(&op).unwrap();
+    assert(out.as_str().contains("cannot open module 'lib::absent'"), out.as_str());
+    let mut ep = String::from_str(root);
+    ep.push_str("/err.txt");
+    let err = loader::read_file(&ep).unwrap();
+    assert(!err.as_str().contains("cannot open module"), err.as_str());
+}
+
 // The code the build settings remove (a gated-out item with its visibility modifier, a branch not taken)
 // is published to an open document as a hint tagged Unnecessary, which the client fades: once, also for
 // a document outside the manifest's closure, which the workspace batch holds too.

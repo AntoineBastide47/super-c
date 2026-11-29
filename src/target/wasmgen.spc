@@ -974,17 +974,14 @@ extend Gen {
                 self.warm_area = self.warm_area.max(need);
             }
         }
-        let mut at = area + 15 & ~15u32;
         self.falign = 16;
-        fill(&mut self.slot_off, b.slots.len(), 0);
+        fill(&mut self.lv.slot_al, b.slots.len(), 0);
         for k in 0..b.slots.len() {
-            let sl = b.slots[k];
-            let al = 1u32 << sl.align_log2 as u32;
+            let al = 1u32 << b.slots[k].align_log2 as u32;
             self.falign = self.falign.max(al);
-            at = at + al - 1 & ~(al - 1);
-            self.slot_off[k] = at;
-            at += sl.size;
+            self.lv.slot_al.set(k, al);
         }
+        let mut at = self.lv.place_slots(self.p(), b, area + 15 & ~15u32, &mut self.slot_off);
         // The canary between the slots and the frame memory above them.
         self.canary = NONE;
         if lver::protected(self.p().protect, b) {
@@ -997,7 +994,7 @@ extend Gen {
         fill(&mut self.pspill, np as usize, NONE);
         for k in 0..np {
             let pa = self.me.params[k as usize];
-            if pa.kind == wa::P_DIRECT && pa.leaf {
+            if pa.leaf && pa.kind != wa::P_SKIP {
                 at = at + 15 & ~15u32;
                 self.pspill[k as usize] = at;
                 at += 16;
@@ -1574,7 +1571,7 @@ extend Gen {
         // An aggregate result: the prepended pointer, or the spill slot (its address, a local the prologue
         // sets).
         let rt = b.pool[b.sig as usize + 2];
-        if (rt & AGG) != 0 && self.me.ret.kind == wa::P_REF {
+        if (rt & AGG) != 0 && self.me.sret() {
             self.local_of[(ni + e0 + np) as usize] = 0;
         }
     }
@@ -1650,6 +1647,21 @@ extend Gen {
                     self.c.local(w::LOCAL_SET, self.local_of[x as usize]);
                 }
                 wp += 1;
+            } else if pa.kind == wa::P_I128 && pa.leaf {
+                // An aggregate of one i128: its halves spilled, the value its spill's address.
+                let off = self.pspill[k as usize];
+                for h in 0..2u32 {
+                    self.c.local(w::LOCAL_GET, self.fp);
+                    self.c.local(w::LOCAL_GET, wp + h);
+                    self.store_op(T_I64, off + 8 * h);
+                }
+                if self.local_of[x as usize] != NONE {
+                    self.c.local(w::LOCAL_GET, self.fp);
+                    self.c.i32_const(off as i32);
+                    self.c.op(w::I32_ADD);
+                    self.c.local(w::LOCAL_SET, self.local_of[x as usize]);
+                }
+                wp += 2;
             } else if pa.kind == wa::P_I128 {
                 if self.home[x as usize] != NONE {
                     let h = self.home[x as usize];
@@ -4772,9 +4784,6 @@ extend Gen {
             // A memory value: its bytes to the prepended pointer.
             let h = self.mhome(t.a);
             self.copy_mem(self.sret_local, 0, self.fp, h, type_bytes(self.vt(t.a), 4));
-        } else if r.kind == wa::P_I128 {
-            // An aggregate of one i128 returned through the pointer: the slot's bytes there.
-            self.copy_mem(self.sret_local, 0, self.fp, self.res_slot, 16);
         }
         self.epilogue();
         self.c.op(w::RETURN);

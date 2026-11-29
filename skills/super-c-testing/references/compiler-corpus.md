@@ -75,7 +75,9 @@ rebuild one test file under `SC_LIR=1 SC_LIR_EVAL=1 SC_LIR_STATS=1 super-c test 
 (`run_native`; `SC_NATIVE_KEEP=1` keeps the files), and with `WASI_SDK_PATH` set does the same for
 wasm32 (`run_wasm`: `ptr 8` becomes `ptr 4`, the wasi-sdk's clang links, wasmtime runs), passes
 values across the C ABI to header functions and C drivers, and checks that two builds give
-byte-identical objects. A CLI test that reads the program's C passes `--emit-c`: a linking build
+byte-identical objects. Microsoft x64 code divides i128 values through the runtime's `__sc_<name>`
+(`__sc_udivti3`, result pointer first, operands by pointer), which a C driver alone does not link:
+the driver of such LIR defines them under `#ifdef _WIN32` (`wide_integers_run`). A CLI test that reads the program's C passes `--emit-c`: a linking build
 compiles natively and writes no C. `tests/codegen/lir_opt_test.spc` and
 `lir_loops_test.spc` optimize LIR text and check each transform's place and the evaluator's results
 before and after; `tests/cli/codegen_flags_test.spc` builds one program at each level and with each

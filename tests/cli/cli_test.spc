@@ -8862,6 +8862,25 @@ fn proof_record_follows_the_callee_bodies_a_proof_reads() {
     assert(!r.ok() && r.out_shows("cannot prove the 'requires' of 'need' at this call"), "the caller is proved again");
 }
 
+// Each body's `@d` lines are what its own proofs read, whatever bodies one prover proved before it: one
+// worker and two write the same proof record (an answer of `ends` that an earlier body's proof gave read
+// bodies the later one then would not list).
+@test
+fn proof_record_is_the_same_with_one_worker() {
+    let p = cli::proj_new();
+    p.mkfile("build.toml", "bin = \"bin\"\nroot = \"src/main.spc\"\n");
+    p.mkfile(
+        "src/main.spc",
+        "import std::platform::process;\n\nfn main() i32 {\n    let a = process::exe_path();\n    let b = process::current_dir();\n    let argv: [str; 2] = [\"true\", \"x\"];\n    let r = process::spawn(process::Command::new(argv));\n    return (a.is_ok() && b.is_ok() && r.is_ok()) as i32 - 1;\n}\n",
+    );
+    let root = p.dir();
+    assert(cli::superc_env_in(root, "SC_NO_CACHE", "1", "build --jobs=1 --out-dir=one").ok(), "one worker");
+    assert(cli::superc_env_in(root, "SC_NO_CACHE", "1", "build --jobs=2 --out-dir=two").ok(), "two workers");
+    let one = loader::read_file(format("{}/one/debug/raw/__sc_prove", root).as_str()).unwrap();
+    let two = loader::read_file(format("{}/two/debug/raw/__sc_prove", root).as_str()).unwrap();
+    assert(one.as_str() == two.as_str(), one.as_str());
+}
+
 // A fold inside a function's body reaches that function's code alone (`Package.ce_breads`): a copy of
 // the function follows the functions the fold ran (`tuc::dep_hash`), and a module that calls another
 // function of its module replays.

@@ -6,6 +6,9 @@ import lir::verify as verify;
 import target::native as nat;
 import target::table as tgt;
 import target::win64 as w64;
+import target::aapcs64 as aa;
+import target::sysv as sv;
+import target::wasmabi as wa;
 import codegen::abi as ab;
 import tests::cli_harness as cli;
 import std::platform::fs;
@@ -2676,6 +2679,138 @@ b0(v0: i64):
     assert_eq(run_wasm(lir, drv), 0);
 }
 
+// A branch in a loop on an `and` of two comparisons whose edge passes views of 14 values (the low words of
+// shifts): the conditions keep only the registers of what they read (x86-64 `cond_reads`), so the first
+// comparison, of a parameter's low byte in its home, finds a register while the shifts fill the others.
+@test
+fn a_conjunction_passing_views_runs() {
+    let lir = M"(lir ptr 8
+sym @views fn global
+fn @views
+  sig (ptr, i64, i64) -> i64
+b0(v0: ptr, v1: i64, v2: i64):
+  v3 = iconst.i64 8
+  v4 = iconst.i64 0
+  v5 = iconst.i64 1
+  v6 = iconst.i8 3
+  jmp b1(v1, v4, v4, v4)
+b1(v7: i64, v8: i64, v9: i64, v10: i64):
+  v11 = load.i64 v0 align 3
+  v12 = load.i64 v0+8 align 3
+  v13 = load.i64 v0+16 align 3
+  v14 = load.i64 v0+24 align 3
+  v15 = load.i64 v0+32 align 3
+  v16 = load.i64 v0+40 align 3
+  v17 = load.i64 v0+48 align 3
+  v18 = load.i64 v0+56 align 3
+  v19 = load.i64 v0+64 align 3
+  v20 = load.i64 v0+72 align 3
+  v21 = load.i64 v0+80 align 3
+  v22 = load.i64 v0+88 align 3
+  v23 = load.i64 v0+96 align 3
+  v24 = load.i64 v0+104 align 3
+  v25 = lshr.i64 v11, v3
+  v26 = lshr.i64 v12, v3
+  v27 = lshr.i64 v13, v3
+  v28 = lshr.i64 v14, v3
+  v29 = lshr.i64 v15, v3
+  v30 = lshr.i64 v16, v3
+  v31 = lshr.i64 v17, v3
+  v32 = lshr.i64 v18, v3
+  v33 = lshr.i64 v19, v3
+  v34 = lshr.i64 v20, v3
+  v35 = lshr.i64 v21, v3
+  v36 = lshr.i64 v22, v3
+  v37 = lshr.i64 v23, v3
+  v38 = lshr.i64 v24, v3
+  v39 = trunc.i32 v25
+  v40 = trunc.i32 v26
+  v41 = trunc.i32 v27
+  v42 = trunc.i32 v28
+  v43 = trunc.i32 v29
+  v44 = trunc.i32 v30
+  v45 = trunc.i32 v31
+  v46 = trunc.i32 v32
+  v47 = trunc.i32 v33
+  v48 = trunc.i32 v34
+  v49 = trunc.i32 v35
+  v50 = trunc.i32 v36
+  v51 = trunc.i32 v37
+  v52 = trunc.i32 v38
+  v53 = trunc.i8 v7
+  v54 = icmp.eq v53, v6
+  v55 = iconst.i64 40926266145
+  v56 = icmp.ne v2, v55
+  v57 = and.i8 v54, v56
+  br v57, b2(v39, v40, v41, v42, v43, v44, v45, v46, v47, v48, v49, v50, v51, v52), b3
+b2(v58: i32, v59: i32, v60: i32, v61: i32, v62: i32, v63: i32, v64: i32, v65: i32, v66: i32, v67: i32, v68: i32, v69: i32, v70: i32, v71: i32):
+  v72 = zext.i64 v58
+  v73 = zext.i64 v59
+  v74 = add.i64 v72, v73
+  v75 = zext.i64 v60
+  v76 = add.i64 v74, v75
+  v77 = zext.i64 v61
+  v78 = add.i64 v76, v77
+  v79 = zext.i64 v62
+  v80 = add.i64 v78, v79
+  v81 = zext.i64 v63
+  v82 = add.i64 v80, v81
+  v83 = zext.i64 v64
+  v84 = add.i64 v82, v83
+  v85 = zext.i64 v65
+  v86 = add.i64 v84, v85
+  v87 = zext.i64 v66
+  v88 = add.i64 v86, v87
+  v89 = zext.i64 v67
+  v90 = add.i64 v88, v89
+  v91 = zext.i64 v68
+  v92 = add.i64 v90, v91
+  v93 = zext.i64 v69
+  v94 = add.i64 v92, v93
+  v95 = zext.i64 v70
+  v96 = add.i64 v94, v95
+  v97 = zext.i64 v71
+  v98 = add.i64 v96, v97
+  ret v98
+b3:
+  v99 = add.i64 v8, v5
+  v100 = add.i64 v7, v5
+  v101 = iconst.i64 5
+  v102 = add.i64 v9, v8
+  v103 = add.i64 v10, v8
+  v104 = icmp.ult v99, v101
+  br v104, b1(v100, v99, v102, v103), b4
+b4:
+  v105 = add.i64 v4, v9
+  v106 = add.i64 v105, v10
+  ret v106
+)";
+    let mut x = Vector::<u8>::new();
+    assert(
+        object_of(lir, tgt::axis_index("linux", false), tgt::axis_index("x86_64", true), 0, &mut x),
+        "the x86-64 object",
+    );
+    if !cli::has_cc() {
+        return; // a C driver links it
+    }
+    let drv = M"(#include <stdint.h>
+int64_t views(const uint64_t *, int64_t, int64_t);
+int main(void) {
+  uint64_t w[14];
+  int64_t s = 0;
+  for (int k = 0; k < 14; k++) {
+    w[k] = 0xF00000000ull + 0x1000000000ull * k + 0x100ull * (k + 1);
+    s += (uint32_t)(w[k] >> 8);
+  }
+  if (views(w, 3, 0) != s || views(w, 1, 0) != s || views(w, 0x103, 0) != s) return 1;
+  if (views(w, 3, 40926266145) != 12 || views(w, 10, 0) != 12) return 2;
+  return 0;
+}
+)";
+    assert_eq(run_native(lir, drv), 0);
+    assert_eq(run_wasm(lir, drv), 0);
+}
+
 // Returned values that take the return register or a dying argument's home: a shift loop unrolled by 4
 // whose remainder loop and exit take the registers its last values leave (`home_dying` when the value
 // already took a loop parameter's register over), a bit count and a constant minus a leading zero count
@@ -3337,6 +3472,489 @@ int main(void) {
       uint64_t lo = x + y, hi = h1 + h2 + (lo < x);
       if (r[0] != lo || r[1] != hi || r[2] != (h1 < h2)) return 5;
     }
+  return 0;
+}
+)";
+    assert_eq(run_native(lir, drv), 0);
+    assert_eq(run_wasm(lir, drv), 0);
+}
+
+// Sums and differences of four words with the carry or borrow of each word into the next, as std's limb
+// loop gives them (`IntBits::add_carry`, `sub_borrow`): the loads between the words, each word's carry
+// the `or` of its two sums' (`lv::FOLD_ADC`'s chains). arm64 adds with ADDS, ADCS and ADC and subtracts
+// with SUBS, SBCS and SBC, its loads in pairs across the sums; the carry or borrow out is one CSET, and a
+// branch on it reads the flags; a difference from 0 is NEGS and NGC. x86-64 chains ADD and ADC, SUB and
+// SBB, its carry out one SETB. Exact sums and differences of the C driver's words, natively and on wasm32.
+@test
+fn carry_chains_keep_the_carry_in_the_flags() {
+    let lir = M"(lir ptr 8
+sym @add4 fn global
+sym @sub4 fn global
+sym @fits2 fn global
+sym @neg2 fn global
+fn @add4
+  sig (ptr, ptr, ptr) -> i64
+b0(v0: ptr, v1: ptr, v2: ptr):
+  v3 = load.i64 v0 align 3
+  v4 = load.i64 v1 align 3
+  v5, v6 = addo.u.i64 v3, v4
+  v7 = zext.i64 v6
+  v8 = load.i64 v0+8 align 3
+  v9 = load.i64 v1+8 align 3
+  v10, v11 = addo.u.i64 v8, v9
+  v12 = zext.i64 v11
+  v13, v14 = addo.u.i64 v10, v7
+  v15 = zext.i64 v14
+  v16 = or.i64 v12, v15
+  v17 = load.i64 v0+16 align 3
+  v18 = load.i64 v1+16 align 3
+  v19, v20 = addo.u.i64 v17, v18
+  v21 = zext.i64 v20
+  v22, v23 = addo.u.i64 v19, v16
+  v24 = zext.i64 v23
+  v25 = or.i64 v21, v24
+  v26 = load.i64 v0+24 align 3
+  v27 = load.i64 v1+24 align 3
+  v28, v29 = addo.u.i64 v26, v27
+  v30 = zext.i64 v29
+  v31, v32 = addo.u.i64 v28, v25
+  v33 = zext.i64 v32
+  v34 = or.i64 v30, v33
+  store v5, v2 align 3
+  store v13, v2+8 align 3
+  store v22, v2+16 align 3
+  store v31, v2+24 align 3
+  ret v34
+fn @sub4
+  sig (ptr, ptr, ptr) -> i64
+b0(v0: ptr, v1: ptr, v2: ptr):
+  v3 = load.i64 v0 align 3
+  v4 = load.i64 v1 align 3
+  v5, v6 = subo.u.i64 v3, v4
+  v7 = zext.i64 v6
+  v8 = load.i64 v0+8 align 3
+  v9 = load.i64 v1+8 align 3
+  v10, v11 = subo.u.i64 v8, v9
+  v12 = zext.i64 v11
+  v13, v14 = subo.u.i64 v10, v7
+  v15 = zext.i64 v14
+  v16 = or.i64 v12, v15
+  v17 = load.i64 v0+16 align 3
+  v18 = load.i64 v1+16 align 3
+  v19, v20 = subo.u.i64 v17, v18
+  v21 = zext.i64 v20
+  v22, v23 = subo.u.i64 v19, v16
+  v24 = zext.i64 v23
+  v25 = or.i64 v21, v24
+  v26 = load.i64 v0+24 align 3
+  v27 = load.i64 v1+24 align 3
+  v28, v29 = subo.u.i64 v26, v27
+  v30 = zext.i64 v29
+  v31, v32 = subo.u.i64 v28, v25
+  v33 = zext.i64 v32
+  v34 = or.i64 v30, v33
+  store v5, v2 align 3
+  store v13, v2+8 align 3
+  store v22, v2+16 align 3
+  store v31, v2+24 align 3
+  ret v34
+fn @fits2
+  sig (ptr, ptr) -> i32
+b0(v0: ptr, v1: ptr):
+  v2 = iconst.i64 0
+  v3 = load.i64 v0 align 3
+  v4 = load.i64 v1 align 3
+  v5, v6 = addo.u.i64 v3, v4
+  v7 = zext.i64 v6
+  v8 = load.i64 v0+8 align 3
+  v9 = load.i64 v1+8 align 3
+  v10, v11 = addo.u.i64 v8, v9
+  v12 = zext.i64 v11
+  v13, v14 = addo.u.i64 v10, v7
+  v15 = zext.i64 v14
+  v16 = or.i64 v12, v15
+  v17 = icmp.ne v16, v2
+  br v17, b1, b2
+b1:
+  v18 = iconst.i32 0
+  ret v18
+b2:
+  v19 = iconst.i32 1
+  ret v19
+fn @neg2
+  sig (ptr, i64, i64) -> void
+b0(v0: ptr, v1: i64, v2: i64):
+  v3 = iconst.i64 0
+  v4, v5 = subo.u.i64 v3, v1
+  v6 = zext.i64 v5
+  v7 = sub.i64 v3, v2
+  v8 = sub.i64 v7, v6
+  store v4, v0 align 3
+  store v8, v0+8 align 3
+  ret
+)";
+    let mut a = Vector::<u8>::new();
+    assert(
+        object_of(lir, tgt::axis_index("linux", false), tgt::axis_index("aarch64", true), 0, &mut a),
+        "the arm64 object",
+    );
+    assert_eq(elf_text_count(&a, 0xFFE0FC00, 0xBA000000), 4); // ADCS: three in add4, one in fits2
+    assert_eq(elf_text_count(&a, 0xFFE0FC00, 0xFA000000), 3); // SBCS
+    assert_eq(elf_text_count(&a, 0xFFE0FC00, 0x9A000000), 0); // ADC: every word's carry goes on
+    assert_eq(elf_text_count(&a, 0xFFE0FFE0, 0xDA0003E0), 1); // NGC (SBC from xzr)
+    assert_eq(elf_text_count(&a, 0xFFE0FFE0, 0xEB0003E0), 1); // NEGS
+    assert_eq(elf_text_count(&a, 0xFFFF0FE0, 0x1A9F07E0), 2); // CSET: each carry out, but the branch's
+    assert(elf_text_count(&a, 0xFFC00000, 0xA9400000) >= 8, "the loads in pairs");
+    let mut x = Vector::<u8>::new();
+    assert(
+        object_of(lir, tgt::axis_index("linux", false), tgt::axis_index("x86_64", true), 0, &mut x),
+        "the x86-64 object",
+    );
+    let (at, size) = elf_text(&x);
+    let (mut adc, mut sbb, mut setb): (u32, u32, u32) = (0, 0, 0);
+    for k in at..at + size - 2 {
+        // ADC and SBB of 64 bits: REX.W, 11 or 13 (19 or 1B), mod 11 or a memory operand; SETB: 0F 92.
+        let w = (x[k] & 0xF8) == 0x48;
+        adc += (w && (x[k + 1] == 0x11 || x[k + 1] == 0x13)) as u32;
+        sbb += (w && (x[k + 1] == 0x19 || x[k + 1] == 0x1B)) as u32;
+        setb += (x[k] == 0x0F && x[k + 1] == 0x92) as u32;
+    }
+    assert(adc >= 4 && sbb >= 4, "the chains add with the carry");
+    assert_eq(setb, 2);
+    if !cli::has_cc() {
+        return; // a C driver links it
+    }
+    let drv = M"(#include <stdint.h>
+uint64_t add4(const uint64_t *, const uint64_t *, uint64_t *);
+uint64_t sub4(const uint64_t *, const uint64_t *, uint64_t *);
+int fits2(const uint64_t *, const uint64_t *);
+void neg2(uint64_t *, uint64_t, uint64_t);
+int main(void) {
+  static const uint64_t ws[] = {0, 1, 2, 0x7FFFFFFFFFFFFFFFull, 0x8000000000000000ull, 0xFFFFFFFFFFFFFFFEull, 0xFFFFFFFFFFFFFFFFull, 0x123456789ABCDEFull};
+  for (int i = 0; i < 8 * 8 * 8; i++) {
+    uint64_t a[4], b[4], r[4], s[4];
+    for (int k = 0; k < 4; k++) {
+      a[k] = ws[(i >> (k % 3 * 3)) % 8];
+      b[k] = ws[(i * 5 + k) % 8];
+    }
+    unsigned c = 0, d = 0;
+    for (int k = 0; k < 4; k++) {
+      unsigned __int128 t = (unsigned __int128)a[k] + b[k] + c;
+      s[k] = (uint64_t)t;
+      c = (unsigned)(t >> 64);
+    }
+    if (add4(a, b, r) != c) return 1;
+    for (int k = 0; k < 4; k++) if (r[k] != s[k]) return 2;
+    for (int k = 0; k < 4; k++) {
+      unsigned __int128 t = (unsigned __int128)a[k] - b[k] - d;
+      s[k] = (uint64_t)t;
+      d = a[k] < b[k] || a[k] - b[k] < d;
+    }
+    if (sub4(a, b, r) != d) return 3;
+    for (int k = 0; k < 4; k++) if (r[k] != s[k]) return 4;
+    unsigned __int128 x = (unsigned __int128)a[1] << 64 | a[0], y = (unsigned __int128)b[1] << 64 | b[0];
+    if (fits2(a, b) != (x + y >= x)) return 5;
+    neg2(r, a[0], a[1]);
+    if (r[0] != (uint64_t)-x || r[1] != (uint64_t)(-x >> 64)) return 6;
+  }
+  return 0;
+}
+)";
+    assert_eq(run_native(lir, drv), 0);
+    assert_eq(run_wasm(lir, drv), 0);
+}
+
+// Sums and differences whose higher words add only the carry or borrow (`u256 + 1`, `- u64`), as std's
+// limb loop gives them once the sums with 0 fold: each word goes on in the chain (`lv::adc_word`). arm64
+// adds the word and xzr with ADCS and ADC and subtracts with SBCS and SBC; x86-64 with ADC and SBB of 0. A
+// carry out that no next word takes is one CSET or SETB. Exact results of the C driver's words.
+@test
+fn carry_chains_take_words_alone() {
+    let lir = M"(lir ptr 8
+sym @inc4 fn global
+sym @dec4 fn global
+sym @inc2c fn global
+fn @inc4
+  sig (ptr, ptr) -> void
+b0(v0: ptr, v1: ptr):
+  v2 = iconst.i64 1
+  v3 = load.i64 v0 align 3
+  v4, v5 = addo.u.i64 v3, v2
+  v6 = zext.i64 v5
+  v7 = load.i64 v0+8 align 3
+  v8, v9 = addo.u.i64 v7, v6
+  v10 = zext.i64 v9
+  v11 = load.i64 v0+16 align 3
+  v12, v13 = addo.u.i64 v11, v10
+  v14 = zext.i64 v13
+  v15 = load.i64 v0+24 align 3
+  v16, v17 = addo.u.i64 v15, v14
+  store v4, v1 align 3
+  store v8, v1+8 align 3
+  store v12, v1+16 align 3
+  store v16, v1+24 align 3
+  ret
+fn @dec4
+  sig (ptr, i64, ptr) -> void
+b0(v0: ptr, v1: i64, v2: ptr):
+  v3 = load.i64 v0 align 3
+  v4, v5 = subo.u.i64 v3, v1
+  v6 = zext.i64 v5
+  v7 = load.i64 v0+8 align 3
+  v8, v9 = subo.u.i64 v7, v6
+  v10 = zext.i64 v9
+  v11 = load.i64 v0+16 align 3
+  v12, v13 = subo.u.i64 v11, v10
+  v14 = zext.i64 v13
+  v15 = load.i64 v0+24 align 3
+  v16, v17 = subo.u.i64 v15, v14
+  store v4, v2 align 3
+  store v8, v2+8 align 3
+  store v12, v2+16 align 3
+  store v16, v2+24 align 3
+  ret
+fn @inc2c
+  sig (ptr, ptr) -> i64
+b0(v0: ptr, v1: ptr):
+  v2 = iconst.i64 1
+  v3 = load.i64 v0 align 3
+  v4, v5 = addo.u.i64 v3, v2
+  v6 = zext.i64 v5
+  v7 = load.i64 v0+8 align 3
+  v8, v9 = addo.u.i64 v7, v6
+  v10 = zext.i64 v9
+  store v4, v1 align 3
+  store v8, v1+8 align 3
+  ret v10
+)";
+    let mut a = Vector::<u8>::new();
+    assert(
+        object_of(lir, tgt::axis_index("linux", false), tgt::axis_index("aarch64", true), 0, &mut a),
+        "the arm64 object",
+    );
+    assert_eq(elf_text_count(&a, 0xFFFFFC00, 0xBA1F0000), 3); // ADCS of xzr: two in inc4, one in inc2c
+    assert_eq(elf_text_count(&a, 0xFFFFFC00, 0x9A1F0000), 1); // ADC of xzr
+    assert_eq(elf_text_count(&a, 0xFFFFFC00, 0xFA1F0000), 2); // SBCS of xzr
+    assert_eq(elf_text_count(&a, 0xFFFFFC00, 0xDA1F0000), 1); // SBC of xzr
+    assert_eq(elf_text_count(&a, 0xFFFF0FE0, 0x1A9F07E0), 1); // CSET: inc2c's carry out
+    let mut x = Vector::<u8>::new();
+    assert(
+        object_of(lir, tgt::axis_index("linux", false), tgt::axis_index("x86_64", true), 0, &mut x),
+        "the x86-64 object",
+    );
+    let (at, size) = elf_text(&x);
+    let (mut adc0, mut sbb0, mut setb): (u32, u32, u32) = (0, 0, 0);
+    for k in at..at + size - 3 {
+        // ADC and SBB of 64 bits and the immediate 0: REX.W, 83 /2 or /3 of a register, 00; SETB: 0F 92.
+        let r0 = (x[k] & 0xF8) == 0x48 && x[k + 1] == 0x83 && (x[k + 2] & 0xC0) == 0xC0 && x[k + 3] == 0;
+        adc0 += (r0 && (x[k + 2] >> 3 & 7) == 2) as u32;
+        sbb0 += (r0 && (x[k + 2] >> 3 & 7) == 3) as u32;
+        setb += (x[k] == 0x0F && x[k + 1] == 0x92) as u32;
+    }
+    assert_eq(adc0, 4);
+    assert_eq(sbb0, 3);
+    assert_eq(setb, 1);
+    if !cli::has_cc() {
+        return; // a C driver links it
+    }
+    let drv = M"(#include <stdint.h>
+void inc4(const uint64_t *, uint64_t *);
+void dec4(const uint64_t *, uint64_t, uint64_t *);
+uint64_t inc2c(const uint64_t *, uint64_t *);
+int main(void) {
+  static const uint64_t ws[] = {0, 1, 0x7FFFFFFFFFFFFFFFull, 0xFFFFFFFFFFFFFFFEull, 0xFFFFFFFFFFFFFFFFull};
+  for (int i = 0; i < 5 * 5 * 5 * 5; i++) {
+    uint64_t a[4], r[4], s[4];
+    for (int k = 0, n = i; k < 4; k++, n /= 5) a[k] = ws[n % 5];
+    unsigned c = 1, d = 0;
+    uint64_t w = ws[i % 5];
+    for (int k = 0; k < 4; k++) {
+      s[k] = a[k] + c;
+      c = c && s[k] == 0;
+    }
+    inc4(a, r);
+    for (int k = 0; k < 4; k++) if (r[k] != s[k]) return 1;
+    for (int k = 0; k < 4; k++) {
+      uint64_t b = k == 0 ? w : 0;
+      s[k] = a[k] - b - d;
+      d = a[k] < b || a[k] - b < d;
+    }
+    dec4(a, w, r);
+    for (int k = 0; k < 4; k++) if (r[k] != s[k]) return 2;
+    unsigned __int128 x = (unsigned __int128)a[1] << 64 | a[0], y = x + 1;
+    if (inc2c(a, r) != (y == 0) || r[0] != (uint64_t)y || r[1] != (uint64_t)(y >> 64)) return 3;
+  }
+  return 0;
+}
+)";
+    assert_eq(run_native(lir, drv), 0);
+    assert_eq(run_wasm(lir, drv), 0);
+}
+
+// A checked sum of four words whose words a later block stores (`checked_add`): each word's sum keeps its
+// register to the branch on the carry, and each word loads into the register of the sum that writes over it
+// (x86-64 `Gen::over_user`), so the pointers stay in their registers: no stack slot holds one. The sums and
+// carries of the C driver's words.
+@test
+fn checked_word_sums_load_into_their_homes() {
+    let lir = M"(lir ptr 8
+sym @chk4 fn global
+fn @chk4
+  sig (ptr, ptr, ptr) -> i32
+b0(v0: ptr, v1: ptr, v2: ptr):
+  v3 = load.i64 v0 align 3
+  v4 = load.i64 v1 align 3
+  v5, v6 = addo.u.i64 v3, v4
+  v7 = zext.i64 v6
+  v8 = load.i64 v0+8 align 3
+  v9 = load.i64 v1+8 align 3
+  v10, v11 = addo.u.i64 v8, v9
+  v12 = zext.i64 v11
+  v13, v14 = addo.u.i64 v10, v7
+  v15 = zext.i64 v14
+  v16 = or.i64 v12, v15
+  v17 = load.i64 v0+16 align 3
+  v18 = load.i64 v1+16 align 3
+  v19, v20 = addo.u.i64 v17, v18
+  v21 = zext.i64 v20
+  v22, v23 = addo.u.i64 v19, v16
+  v24 = zext.i64 v23
+  v25 = or.i64 v21, v24
+  v26 = load.i64 v0+24 align 3
+  v27 = load.i64 v1+24 align 3
+  v28, v29 = addo.u.i64 v26, v27
+  v30 = zext.i64 v29
+  v31, v32 = addo.u.i64 v28, v25
+  v33 = zext.i64 v32
+  v34 = or.i64 v30, v33
+  v35 = iconst.i64 0
+  v36 = icmp.ne v34, v35
+  br v36, b1, b2
+b1:
+  v37 = iconst.i32 0
+  ret v37
+b2:
+  store v5, v2 align 3
+  store v13, v2+8 align 3
+  store v22, v2+16 align 3
+  store v31, v2+24 align 3
+  v38 = iconst.i32 1
+  ret v38
+)";
+    let mut x = Vector::<u8>::new();
+    assert(
+        object_of(lir, tgt::axis_index("linux", false), tgt::axis_index("x86_64", true), 0, &mut x),
+        "the x86-64 object",
+    );
+    let (at, size) = elf_text(&x);
+    let mut spills: u32 = 0;
+    for k in at..at + size - 3 {
+        // MOV to or from [rsp + d]: REX.W, 89 or 8B, a memory ModRM of r/m 100, the SIB of base rsp (24).
+        spills += ((x[k] & 0xF8) == 0x48 && (x[k + 1] == 0x89 || x[k + 1] == 0x8B) && (x[k + 2] & 0x07) == 4 && (x[k + 2] & 0xC0) != 0xC0 && x[k + 3] == 0x24) as u32;
+    }
+    assert_eq(spills, 0);
+    if !cli::has_cc() {
+        return; // a C driver links it
+    }
+    let drv = M"(#include <stdint.h>
+int chk4(const uint64_t *, const uint64_t *, uint64_t *);
+int main(void) {
+  static const uint64_t ws[] = {0, 1, 0x7FFFFFFFFFFFFFFFull, 0xFFFFFFFFFFFFFFFFull};
+  for (int i = 0; i < 4 * 4 * 4 * 4 * 4; i++) {
+    uint64_t a[4], b[4], r[4] = {7, 7, 7, 7}, s[4];
+    for (int k = 0, n = i; k < 4; k++, n /= 4) {
+      a[k] = ws[n % 4];
+      b[k] = ws[(n + i / 256) % 4];
+    }
+    unsigned c = 0;
+    for (int k = 0; k < 4; k++) {
+      unsigned __int128 t = (unsigned __int128)a[k] + b[k] + c;
+      s[k] = (uint64_t)t;
+      c = (unsigned)(t >> 64);
+    }
+    if (chk4(a, b, r) != !c) return 1;
+    for (int k = 0; k < 4; k++) if (r[k] != (c ? 7 : s[k])) return 2;
+  }
+  return 0;
+}
+)";
+    assert_eq(run_native(lir, drv), 0);
+    assert_eq(run_wasm(lir, drv), 0);
+}
+
+// A 128-bit division of two values joined from their words, its quotient split again, as `lir::pairs` gives
+// an operation without a word form (`hi << 64 | lo`, `trunc(q >> 64)`): each join stores its two words and the
+// high word loads from the quotient's memory (`lv::FOLD_PAIR`), no shift by the constant 64 (arm64 LSLV,
+// LSRV; x86-64 SHL, SHR or SHLD by cl). The quotients and remainders of the C driver's values.
+@test
+fn joined_words_divide_without_shifts() {
+    let lir = M"(lir ptr 8
+sym @divmod2 fn global
+fn @divmod2
+  sig (ptr, i64, i64, i64, i64) -> void
+b0(v0: ptr, v1: i64, v2: i64, v3: i64, v4: i64):
+  v5 = wconst.i128 0x40, 0x0
+  v6 = zext.i128 v1
+  v7 = zext.i128 v2
+  v8 = shl.i128 v7, v5
+  v9 = or.i128 v8, v6
+  v10 = zext.i128 v3
+  v11 = zext.i128 v4
+  v12 = shl.i128 v11, v5
+  v13 = or.i128 v12, v10
+  v14 = udiv.i128 v9, v13
+  v15 = trunc.i64 v14
+  v16 = lshr.i128 v14, v5
+  v17 = trunc.i64 v16
+  v18 = urem.i128 v9, v13
+  v19 = trunc.i64 v18
+  v20 = lshr.i128 v18, v5
+  v21 = trunc.i64 v20
+  store v15, v0 align 3
+  store v17, v0+8 align 3
+  store v19, v0+16 align 3
+  store v21, v0+24 align 3
+  ret
+)";
+    let mut a = Vector::<u8>::new();
+    assert(
+        object_of(lir, tgt::axis_index("linux", false), tgt::axis_index("aarch64", true), 0, &mut a),
+        "the arm64 object",
+    );
+    assert_eq(elf_text_count(&a, 0xFFE0F800, 0x9AC02000), 0); // LSLV, LSRV
+    let mut x = Vector::<u8>::new();
+    assert(
+        object_of(lir, tgt::axis_index("linux", false), tgt::axis_index("x86_64", true), 0, &mut x),
+        "the x86-64 object",
+    );
+    let (at, size) = elf_text(&x);
+    let mut by_cl: u32 = 0;
+    for k in at..at + size - 2 {
+        // REX.W D3 /4 or /5 (SHL, SHR by cl); 0F A5 and AD (SHLD, SHRD by cl).
+        by_cl += ((x[k] & 0xF8) == 0x48 && x[k + 1] == 0xD3 && (x[k + 2] >> 3 & 6) == 4 || x[k] == 0x0F && (x[k + 1] == 0xA5 || x[k + 1] == 0xAD)) as u32;
+    }
+    assert_eq(by_cl, 0);
+    if !cli::has_cc() {
+        return; // a C driver links it
+    }
+    // Microsoft x64 code divides through the runtime's `__sc_<name>`, which the driver defines.
+    let drv = M"(#include <stdint.h>
+#ifdef _WIN32
+typedef unsigned __int128 u128;
+void __sc_udivti3(u128 *o, const u128 *a, const u128 *b) { *o = *a / *b; }
+void __sc_umodti3(u128 *o, const u128 *a, const u128 *b) { *o = *a % *b; }
+#endif
+void divmod2(uint64_t *, uint64_t, uint64_t, uint64_t, uint64_t);
+int main(void) {
+  static const uint64_t ws[] = {0, 1, 3, 0x7FFFFFFFFFFFFFFFull, 0x8000000000000000ull, 0xFFFFFFFFFFFFFFFFull, 0x123456789ABCDEFull};
+  for (int i = 0; i < 7 * 7 * 7 * 7; i++) {
+    uint64_t al = ws[i % 7], ah = ws[i / 7 % 7], bl = ws[i / 49 % 7], bh = ws[i / 343];
+    if (bl == 0 && bh == 0) continue;
+    unsigned __int128 a = (unsigned __int128)ah << 64 | al, b = (unsigned __int128)bh << 64 | bl, q = a / b, r = a % b;
+    uint64_t o[4];
+    divmod2(o, al, ah, bl, bh);
+    if (o[0] != (uint64_t)q || o[1] != (uint64_t)(q >> 64) || o[2] != (uint64_t)r || o[3] != (uint64_t)(r >> 64)) return 1;
+  }
   return 0;
 }
 )";
@@ -6471,7 +7089,7 @@ int main(void) {
 
 // Aggregates a call takes in registers, built by stores into a slot no other access reads: the stores'
 // values go to the argument registers (the last of each part, a constant, a float part, a slot two calls
-// share); a slot read after the call keeps its stores. A runtime call (`memset`) takes its operands from
+// share); a slot read after the call keeps its stores, also one a call takes twice. A runtime call (`memset`) takes its operands from
 // their registers, its fill byte extended.
 @test
 fn relayed_aggregate_arguments_and_runtime_calls_run() {
@@ -6483,6 +7101,9 @@ sym @take fn global
 sym @takef fn global
 sym @relay fn global
 sym @kept fn global
+sym @take2 fn global
+sym @peek fn global
+sym @twice fn global
 sym @fill fn global
 fn @relay
   layout l0 size 16 align 3 [0 i64, 8 i64]
@@ -6518,6 +7139,21 @@ b0(v0: i64):
   v3 = load.i64 v1+8 align 3
   v4 = add.i64 v2, v3
   ret v4
+fn @twice
+  layout l0 size 16 align 3 [0 i64, 8 i64]
+  sig (i64) -> i64
+  slot s0 size 16 align 3
+b0(v0: i64):
+  v1 = slotaddr s0
+  v2 = iconst.i64 7
+  store v0, v1 align 3
+  store v2, v1+8 align 3
+  v3 = call.i64 @take2(v1, v1) : (l0, l0) -> i64
+  v4 = call.i64 @peek(v1) : (ptr) -> i64
+  v5 = load.i64 v1+8 align 3
+  v6 = add.i64 v3, v4
+  v7 = add.i64 v6, v5
+  ret v7
 fn @fill
   sig (ptr, i32, i64) -> void
 b0(v0: ptr, v1: i32, v2: i64):
@@ -6531,14 +7167,18 @@ struct P { int64_t a, b; };
 struct Q { double d; int64_t b; };
 int64_t relay(int64_t, int64_t, double);
 int64_t kept(int64_t);
+int64_t twice(int64_t);
 void fill(unsigned char *, int, int64_t);
 int64_t take(struct P p, int64_t k) { return p.a * 3 + p.b * 5 + k; }
+int64_t take2(struct P p, struct P q) { return p.a * 3 + q.b * 5; }
+int64_t peek(const struct P *p) { return p->a * 11 + p->b; }
 int64_t takef(struct Q q) { return (int64_t)(q.d * 2) + q.b; }
 int main(void) {
   int64_t t1 = 11 * 3 + 13 * 5 + 11;
   int64_t t2 = t1 * 3 + 7 * 5 + 13;
   if (relay(11, 13, 2.5) != 5 + t2 + t1) return 1;
   if (kept(4) != 4 * 3 + 4 * 5 + 4 + 4) return 2;
+  if (twice(4) != 4 * 3 + 7 * 5 + 4 * 11 + 7 + 7) return 4;
   unsigned char b[40];
   memset(b, 1, sizeof b);
   fill(b + 3, 0x1A5, 29);
@@ -16765,6 +17405,501 @@ fn header_structs_cross_the_c_abi() {
     );
     assert(cli::superc_in(p.dir(), "build main.spc -o bin").ok(), "the program builds");
     assert_eq(p.run_bin(), 0);
+}
+
+// A 128-bit integer that a C function takes, from the slot the LIR copies it into: Microsoft x64 passes
+// the slot's address, the slot aligned to 16 bytes for C's `movaps` (`x64gen::Gen::by_address`), so the one
+// copy is the LIR's: no `movdqu` copies it again. The C function gets the value on the host and on wasm32.
+@test
+fn a_c_128_bit_argument_is_one_aligned_copy() {
+    let lir = M"(lir ptr 8
+sym @pass fn global
+sym @take fn global ext
+fn @pass
+  layout l0 size 16 align 3 [0 i128]
+  sig (i64, i64) -> i64
+  slot s0 size 16 align 3
+b0(v0: i64, v1: i64):
+  v2 = slotaddr s0
+  store v0, v2 align 3
+  store v1, v2+8 align 3
+  v3 = call.i64 @take(v2) : (l0) -> i64
+  ret v3
+)";
+    let mut w = Vector::<u8>::new();
+    assert(
+        object_of(lir, tgt::axis_index("windows", false), tgt::axis_index("x86_64", true), 0, &mut w),
+        "the Microsoft x64 object",
+    );
+    let (mut lea16, mut movdqu): (u32, u32) = (0, 0);
+    for k in 0..w.len() - 4 {
+        // LEA rcx, [rsp + d8] (48 8D 4C 24 d8) of a multiple of 16; MOVDQU (F3, a REX or none, 0F 6F or 7F).
+        lea16 += (w[k] == 0x48 && w[k + 1] == 0x8D && w[k + 2] == 0x4C && w[k + 3] == 0x24 && w[k + 4] % 16 == 0) as u32;
+        let o = k + 1 + ((w[k + 1] & 0xF0) == 0x40) as usize;
+        movdqu += (w[k] == 0xF3 && w[o] == 0x0F && (w[o + 1] == 0x6F || w[o + 1] == 0x7F)) as u32;
+    }
+    assert_eq(lea16, 1);
+    assert_eq(movdqu, 0);
+    if !cli::has_cc() {
+        return; // a C driver links it
+    }
+    let drv = M"(#include <stdint.h>
+int64_t pass(int64_t, int64_t);
+int64_t take(__int128 x) { return (int64_t)(x >> 32); }
+int main(void) {
+  return pass(0x123456789ABCDEFll, 0x7766554433221100ll) != 0x3322110001234567ll;
+}
+)";
+    assert_eq(run_native(lir, drv), 0);
+    assert_eq(run_wasm(lir, drv), 0);
+}
+
+// std's `i128` and `u128` (an aggregate of one i128 leaf: `abi::int128`) pass as C's `__int128`: AAPCS64
+// takes an even register pair (Apple's variant the next two) and 16-byte stack alignment, System V the
+// 16-byte stack alignment, Microsoft x64 a pointer to a copy and xmm0 for C's result (rax and rdx for
+// Super-C's own convention), wasm32 two i64 and the result through a pointer. The functions take and
+// give `__int128` with a C driver on the host and on wasm32, and call C with one.
+@test
+fn c_128_bit_integers_pass_as_the_c_compiler_passes_them() {
+    let lir = M"(lir ptr 8
+sym @five fn global
+sym @nine fn global
+sym @call5 fn global
+sym @c5 fn global ext
+fn @five
+  layout l0 size 16 align 3 [0 i128]
+  sig (i64, i64, i64, i64, i64, l0) -> l0
+b0(v0: i64, v1: i64, v2: i64, v3: i64, v4: i64, v5: ptr, v6: ptr):
+  v7 = load.i64 v5 align 3
+  v8 = load.i64 v5+8 align 3
+  v9 = add.i64 v7, v0
+  v10 = add.i64 v8, v4
+  store v9, v6 align 3
+  store v10, v6+8 align 3
+  ret
+fn @nine
+  layout l0 size 16 align 3 [0 i128]
+  sig (i64, i64, i64, i64, i64, i64, i64, i64, i32, l0) -> l0
+b0(v0: i64, v1: i64, v2: i64, v3: i64, v4: i64, v5: i64, v6: i64, v7: i64, v8: i32, v9: ptr, v10: ptr):
+  v11 = load.i64 v9 align 3
+  v12 = load.i64 v9+8 align 3
+  v13 = sext.i64 v8
+  v14 = add.i64 v11, v13
+  v15 = add.i64 v12, v7
+  store v14, v10 align 3
+  store v15, v10+8 align 3
+  ret
+fn @call5
+  layout l0 size 16 align 3 [0 i128]
+  sig (l0) -> l0
+b0(v0: ptr, v1: ptr):
+  v2 = iconst.i64 1
+  v3 = iconst.i64 2
+  v4 = iconst.i64 3
+  v5 = iconst.i64 4
+  v6 = iconst.i64 5
+  call @c5(v2, v3, v4, v5, v6, v0, v1) : (i64, i64, i64, i64, i64, l0) -> l0
+  ret
+)";
+    let mut err = String::new();
+    let p = lparse::parse(lir, &mut err).unwrap();
+    let five = &p.bodies[p.syms[p.find_symbol("five") as usize].def as usize];
+    let nine = &p.bodies[p.syms[p.find_symbol("nine") as usize].def as usize];
+    let mut lay = ab::CallLayout::new();
+    aa::classify(five, five.sig, 8, false, 16, &mut lay);
+    assert(lay.locs[5].kind == ab::L_REG && lay.parts[lay.locs[5].p0 as usize].reg == 6, "AAPCS64: x6 and x7");
+    aa::classify(five, five.sig, 8, true, 16, &mut lay);
+    assert(lay.locs[5].kind == ab::L_REG && lay.parts[lay.locs[5].p0 as usize].reg == 5, "Apple: x5 and x6");
+    aa::classify(nine, nine.sig, 8, false, 16, &mut lay);
+    assert(lay.locs[9].kind == ab::L_STACK && lay.locs[9].off == 16, "AAPCS64: at 16, past an 8-byte slot");
+    aa::classify(nine, nine.sig, 8, true, 16, &mut lay);
+    assert(lay.locs[9].kind == ab::L_STACK && lay.locs[9].off == 16, "Apple: at 16, past 4 bytes");
+    sv::classify(nine, nine.sig, 8, 16, &mut lay);
+    assert(lay.locs[9].kind == ab::L_STACK && lay.locs[9].off == 32, "System V: at 32, past three slots");
+    w64::classify(five, five.sig, 8, false, &mut lay);
+    let r = lay.parts[lay.ret.p0 as usize];
+    assert(
+        lay.locs[5].kind == ab::L_REF_STACK && lay.ret.kind == ab::L_REG && r.v && r.size == 16,
+        "Microsoft x64: xmm0",
+    );
+    w64::classify(five, five.sig, 8, true, &mut lay);
+    assert(
+        lay.ret.kind == ab::L_REG && lay.ret.n == 2 && !lay.parts[lay.ret.p0 as usize].v,
+        "Super-C's own: rax and rdx",
+    );
+    let mut ws = wa::WSig::new();
+    wa::classify(five, five.sig, 16, &mut ws);
+    assert(ws.params[5].kind == wa::P_I128 && ws.params[5].leaf && ws.sret(), "wasm32: two i64");
+    if !cli::has_cc() {
+        return; // a C driver links it
+    }
+    let drv = M"(#include <stdint.h>
+typedef __int128 i128;
+typedef long long i64;
+i128 five(i64, i64, i64, i64, i64, i128);
+i128 nine(i64, i64, i64, i64, i64, i64, i64, i64, int, i128);
+i128 call5(i128);
+i128 c5(i64 a, i64 b, i64 c, i64 d, i64 e, i128 x) { return x * 3 + a + 10 * b + 100 * c + 1000 * d + 10000 * e; }
+static i128 words(uint64_t lo, uint64_t hi) { return (i128)((unsigned __int128)hi << 64 | lo); }
+int main(void) {
+  i128 x = words(0xFEDCBA9876543210ull, 0x0123456789ABCDEFull);
+  if (five(1, 2, 3, 4, 5, x) != words(0xFEDCBA9876543211ull, 0x0123456789ABCDF4ull)) return 1;
+  if (nine(1, 2, 3, 4, 5, 6, 7, 8, -9, x) != words(0xFEDCBA9876543207ull, 0x0123456789ABCDF7ull)) return 2;
+  if (call5(x) != c5(1, 2, 3, 4, 5, x)) return 3;
+  return 0;
+}
+)";
+    assert_eq(run_native(lir, drv), 0);
+    assert_eq(run_wasm(lir, drv), 0);
+}
+
+// A call result the target returns in registers (an `i128`, a struct of two words) goes to its use as the
+// words of those registers (`lir::lower::Lower::word_result`): in an optimized build no 16-byte copy moves
+// it through memory (System V x86-64's `movdqu` or `movups`, AAPCS64's `ldr` or `str` of a q register).
+@test
+fn register_results_copy_no_memory() {
+    let p = cli::proj_new();
+    p.mkfile("build.toml", "[lib]\nname = \"w\"\n");
+    p.mkfile(
+        "src/lib.spc",
+        M"(extern "C" {
+    fn ext5(a: i64, x: i128) i128;
+    fn exts(a: i64) P;
+}
+
+pub struct P {
+    pub a: i64,
+    pub b: i64,
+}
+
+@export("pass5")
+pub fn pass5(x: i128) i128 {
+    return unsafe ext5(3, x);
+}
+
+@export("pps")
+pub fn pps(a: i64) P {
+    return unsafe exts(a);
+}
+
+@export("sum5")
+pub fn sum5(x: i128) i64 {
+    let r = unsafe ext5(3, x);
+    return (r >> 64) as i64 + r as i64;
+}
+)",
+    );
+    for arch in ["x86_64", "aarch64"] {
+        let r = cli::superc_in(p.dir(), format("build --lib --profile=release --target=linux --arch={}", arch).as_str());
+        if !r.ok() {
+            r.show();
+        }
+        assert(r.ok(), arch);
+        let o = file_bytes(format("{}/build/release-lib/raw/lib.o", p.dir()).as_str());
+        let mut texts = Vector::<(usize, usize)>::new();
+        elf_texts(&o, &mut texts);
+        assert_eq(texts.len(), 3);
+        let mut copies: u32 = 0;
+        for t in 0..texts.len() {
+            let (at, size) = texts[t];
+            for k in at..at + size {
+                if arch == "x86_64" && k + 2 < at + size {
+                    // movdqu (F3 0F 6F, F3 0F 7F) and movups (0F 10, 0F 11, no prefix).
+                    copies += (o[k] == 0xF3 && o[k + 1] == 0x0F && (o[k + 2] == 0x6F || o[k + 2] == 0x7F)) as u32;
+                    copies += (o[k] == 0x0F && (o[k + 1] == 0x10 || o[k + 1] == 0x11) && (k == at || o[k - 1] != 0xF3 && o[k - 1] != 0xF2 && o[k - 1] != 0x66)) as u32;
+                } else if arch == "aarch64" && (k - at) % 4 == 0 {
+                    // LDR and STR of a q register at an unsigned offset, LDUR and STUR of one, LDP and STP
+                    // of two.
+                    let w = le_at(&o, k, 4) as u32;
+                    copies += ((w & 0xFF800000) == 0x3D800000 || (w & 0xFF800C00) == 0x3C800000 || (w & 0xFE000000) == 0xAC000000) as u32;
+                }
+            }
+        }
+        assert_eq(copies, 0);
+    }
+}
+
+// Microsoft x64 returns a 128-bit integer in xmm0 under C's convention (`win64`; functions C reaches): a
+// call's result loads take its 8-byte halves
+// from the register (`movq`, `psrldq`: `Gen::relay_halves`), the stores of a body's own result put them
+// there (`movq`, `punpcklqdq`: `ret_moves`), and a result the body returns as the call gave it stays in xmm0
+// (`passes_halves`). No 16-byte access moves either through memory but the copy of the argument the callee
+// takes by address. The C driver checks the values on every host.
+@test
+fn microsoft_x64_takes_128_bit_results_from_xmm0() {
+    let head = M"(lir ptr 8
+sym @ext5 fn global ext
+sym @pass5 fn global used
+sym @sum5 fn global used
+sym @mk fn global used
+)";
+    let pass = M"(fn @pass5
+  layout l0 size 16 align 3 [0 i128]
+  sig (l0) -> l0
+  slot s0 size 16 align 3
+b0(v0: ptr, v1: ptr):
+  v2 = iconst.i64 3
+  v3 = slotaddr s0
+  call @ext5(v2, v0, v3) : (i64, l0) -> l0
+  v4 = load.i64 v3 align 3
+  v5 = load.i64 v3+8 align 3
+  store v4, v1 align 0
+  store v5, v1+8 align 0
+  ret
+)";
+    let sum = M"(fn @sum5
+  layout l0 size 16 align 3 [0 i128]
+  sig (l0) -> i64
+  slot s0 size 16 align 3
+b0(v0: ptr):
+  v1 = iconst.i64 3
+  v2 = slotaddr s0
+  call @ext5(v1, v0, v2) : (i64, l0) -> l0
+  v3 = load.i64 v2 align 3
+  v4 = load.i64 v2+8 align 3
+  v5 = add.i64 v3, v4
+  ret v5
+)";
+    let mk = M"(fn @mk
+  layout l0 size 16 align 3 [0 i128]
+  sig (i64, i64) -> l0
+b0(v0: i64, v1: i64, v2: ptr):
+  v3 = add.i64 v0, v1
+  store v3, v2 align 0
+  store v1, v2+8 align 0
+  ret
+)";
+    let x64 = tgt::axis_index("x86_64", true);
+    // Per function: its 16-byte moves (movdqu), byte shifts (psrldq) and unpacks (punpcklqdq).
+    let want: [(str, u32, u32, u32); 3] = [(pass, 2, 0, 0), (sum, 2, 1, 0), (mk, 0, 0, 1)];
+    for f in 0..3 {
+        let (body, moves, shifts, unpacks) = want[f];
+        let mut obj = Vector::<u8>::new();
+        let text = format("{}{}", head, body);
+        assert(object_of(&text, tgt::axis_index("windows", false), x64, 0, &mut obj), "the Microsoft x64 object");
+        let (mut m, mut sh, mut un): (u32, u32, u32) = (0, 0, 0);
+        for k in 0..obj.len() - 4 {
+            let r = ast_pick_rex(obj[k + 1]);
+            m += (obj[k] == 0xF3 && obj[k + 1 + r] == 0x0F && (obj[k + 2 + r] == 0x6F || obj[k + 2 + r] == 0x7F)) as u32;
+            sh += (obj[k] == 0x66 && obj[k + 1] == 0x0F && obj[k + 2] == 0x73 && (obj[k + 3] & 0xF8) == 0xD8 && obj[k + 4] == 8) as u32;
+            un += (obj[k] == 0x66 && obj[k + 1 + r] == 0x0F && obj[k + 2 + r] == 0x6C) as u32;
+        }
+        assert_eq(m, moves);
+        assert_eq(sh, shifts);
+        assert_eq(un, unpacks);
+    }
+    if !cli::has_cc() {
+        return; // a C driver links it
+    }
+    let drv = M"(typedef __int128 i128;
+i128 ext5(long long a, i128 x) { return x * 3 + a; }
+i128 pass5(i128 x);
+long long sum5(i128 x);
+i128 mk(long long a, long long b);
+int main(void) {
+  i128 x = (i128)0x0123456789ABCDEFll << 64 | (i128)(unsigned long long)0xFEDCBA9876543210ull;
+  i128 y = x * 3 + 3;
+  if (pass5(x) != y) return 1;
+  if (sum5(x) != (long long)((unsigned long long)y + (unsigned long long)(y >> 64))) return 2;
+  if (mk(5, -7) != ((i128)-7 << 64 | (i128)(unsigned long long)-2ll)) return 3;
+  return 0;
+}
+)";
+    let all = format("{}{}{}{}", head, pass, sum, mk);
+    assert_eq(run_native(&all, drv), 0);
+}
+
+// 1 when byte `b` is a REX prefix (0x40 to 0x4F), else 0: the opcode follows it.
+const fn ast_pick_rex(b: u8) usize {
+    return ((b & 0xF0) == 0x40) as usize;
+}
+
+// The file offset and size of each code section of ELF object `o` (`.text` and each function's
+// `.text.<name>`) into `out`.
+fn elf_texts(o: &Vector<u8>, out: &mut Vector<(usize, usize)>) {
+    if o.len() < 64 {
+        return;
+    }
+    let shoff = le_at(o, 0x28, 8) as usize;
+    let shsize = le_at(o, 0x3A, 2) as usize;
+    let strs = le_at(o, shoff + le_at(o, 0x3E, 2) as usize * shsize + 0x18, 8) as usize;
+    for k in 0..le_at(o, 0x3C, 2) as usize {
+        let sh = shoff + k * shsize;
+        let name = strs + le_at(o, sh, 4) as usize;
+        if o[name] == b'.' && o[name + 1] == b't' && o[name + 2] == b'e' && o[name + 3] == b'x' && o[name + 4] == b't' && (o[name + 5] == 0 || o[name + 5] == b'.') {
+            out.push((le_at(o, sh + 0x18, 8) as usize, le_at(o, sh + 0x20, 8) as usize));
+        }
+    }
+}
+
+// The bytes of the file at `path`, none when it cannot be read.
+fn file_bytes(path: str) Vector<u8> {
+    let mut out = Vector::<u8>::new();
+    let f = stdio::fopen(path, "rb");
+    if f == null {
+        return out;
+    }
+    let mut buf: [u8; 4096] = [0; 4096];
+    // Each read takes up to 4096 bytes: at most the file's size over 4096 reads, for an object of at most
+    // 4 GiB.
+    for _ in 0..1u32 << 20 {
+        let n = unsafe stdio::fread((&mut buf[0]) as *mut u8, 1, 4096, f);
+        for i in 0..n {
+            out.push(unsafe buf[i]);
+        }
+        if n < 4096 {
+            break;
+        }
+    }
+    unsafe stdio::fclose(f);
+    return out;
+}
+
+// std's `i128` and `u128` cross the C ABI as the C compiler's `__int128` passes them, from native code of
+// both profiles: after five integers (an even register pair on AAPCS64), on the stack after a 4-byte
+// argument (16-byte aligned), as a variadic argument after 4 bytes and alone, and returned; C calls the
+// program's `@export` functions back with them.
+@test
+fn std_128_bit_integers_cross_the_c_abi() {
+    if !cli::has_cc() {
+        return; // the C compiler builds it
+    }
+    if !nat::supported(tgt::host_os(), tgt::host_isa()) {
+        return;
+    }
+    let p = abi128_project();
+    for prof in ["debug", "release"] {
+        let r = cli::superc_in(p.dir(), format("build --profile={} main.spc -o bin", prof).as_str());
+        if !r.ok() {
+            r.show();
+        }
+        assert(r.ok(), prof);
+        assert_eq(p.run_bin(), 0);
+    }
+}
+
+// `std_128_bit_integers_cross_the_c_abi` through the emitted C (`--emit-c`), which the C compiler builds:
+// `Int<128>` and `UInt<128>` are C's `__int128` in every C signature, function types included
+// (`Mangler::param_ctype`, `ret_ctype`), converted from and to the limbs at each call, entry and return
+// (`SC_C128_*` of `super_rt.h`).
+@test
+fn std_128_bit_integers_cross_the_c_abi_through_c() {
+    if !cli::has_cc() {
+        return; // the C compiler builds it
+    }
+    let p = abi128_project();
+    let r = cli::superc_in(p.dir(), "build --emit-c main.spc --out-dir=build");
+    if !r.ok() {
+        r.show();
+    }
+    assert(r.ok(), "the C emits");
+    let log = format("{}/.cc", p.dir());
+    let rc = cli::cc_tree_link(
+        format("{}/build/debug/raw", p.dir()).as_str(),
+        format("{}/bin", p.dir()).as_str(),
+        "",
+        &log,
+    );
+    if rc != 0 {
+        eprintln("{}", cli::read_text(&log).as_str());
+    }
+    assert_eq(rc, 0);
+    assert_eq(p.run_bin(), 0);
+}
+
+// The project of the 128-bit C ABI tests: a C library `h` that takes and gives `__int128` (also as
+// variadic arguments), calls back two `@export` functions by name and functions through a pointer, gives a
+// pointer to one of its own, and takes and gives a struct of two words, and a program that calls it.
+fn abi128_project() cli::Proj {
+    let p = cli::proj_new();
+    p.mkfile(
+        "h.c",
+        M"(#include <stdarg.h>
+typedef __int128 i128;
+typedef unsigned __int128 u128;
+typedef long long i64;
+i128 s5(i64, i64, i64, i64, i64, i128);
+u128 s9(i64, i64, i64, i64, i64, i64, i64, i64, int, u128);
+i128 c5(i64 a, i64 b, i64 c, i64 d, i64 e, i128 x) { return x * 3 + a + 10 * b + 100 * c + 1000 * d + 10000 * e; }
+u128 c9(i64 a, i64 b, i64 c, i64 d, i64 e, i64 f, i64 g, i64 h, int s, u128 x) { return x - (u128)(s + a + h); }
+i128 cv(int n, ...) { va_list ap; va_start(ap, n); int k = va_arg(ap, int); i128 x = va_arg(ap, i128); va_end(ap); return x + k + n; }
+i128 cw(int n, ...) { va_list ap; va_start(ap, n); i128 x = va_arg(ap, i128); va_end(ap); return x + n; }
+int back(i128 x) { return (s5(1, 2, 3, 4, 5, x) == x * 2 + 15) | (s9(1, 2, 3, 4, 5, 6, 7, 8, 9, (u128)x) == (u128)x - 18) << 1; }
+typedef u128 (*f9)(i64, i64, i64, i64, i64, i64, i64, i64, int, u128);
+u128 via9(f9 f, u128 x) { return f(1, 2, 3, 4, 5, 6, 7, 8, 9, x); }
+f9 get_c9(void) { return c9; }
+typedef struct { unsigned long long lo, hi; } w2;
+i64 wa(i64 a, w2 w) { return a + (i64)w.lo * 3 + (i64)w.hi * 5; }
+i64 wb(i64 a, i64 b, i64 c, i64 d, i64 e, i64 f, i64 g, w2 w) { return a + b + c + d + e + f + g + (i64)w.lo * 3 + (i64)w.hi * 5; }
+w2 wmk(i64 a) { w2 r = { (unsigned long long)a, (unsigned long long)a * 2 }; return r; }
+)",
+    );
+    assert(p.c_lib("h", "h.c"), "the C library builds");
+    p.mkfile(
+        "main.spc",
+        format(
+            M"(@link("-L{} -lh")
+extern "C" {{
+    fn c5(a: i64, b: i64, c: i64, d: i64, e: i64, x: i128) i128;
+    fn c9(a: i64, b: i64, c: i64, d: i64, e: i64, f: i64, g: i64, h: i64, s: i32, x: u128) u128;
+    fn cv(n: i32, ...) i128;
+    fn cw(n: i32, ...) i128;
+    fn back(x: i128) i32;
+    fn via9(f: fn(i64, i64, i64, i64, i64, i64, i64, i64, i32, u128) u128, x: u128) u128;
+    fn get_c9() fn(i64, i64, i64, i64, i64, i64, i64, i64, i32, u128) u128;
+    fn wa(a: i64, w: W) i64;
+    fn wb(a: i64, b: i64, c: i64, d: i64, e: i64, f: i64, g: i64, w: W) i64;
+    fn wmk(a: i64) W;
+}}
+
+// A struct of one `i128` passes as C's struct of its two words, not as its `__int128`.
+struct W {{
+    x: i128,
+}}
+
+@export("s5")
+fn s5(a: i64, b: i64, c: i64, d: i64, e: i64, x: i128) i128 {{
+    return x * 2 + (a + b + c + d + e);
+}}
+
+@export("s9")
+fn s9(a: i64, _b: i64, _c: i64, _d: i64, _e: i64, _f: i64, _g: i64, h: i64, s: i32, x: u128) u128 {{
+    return x - (s as u64 + a as u64 + h as u64);
+}}
+
+fn n9(a: i64, _b: i64, _c: i64, _d: i64, _e: i64, _f: i64, _g: i64, h: i64, s: i32, x: u128) u128 {{
+    return x - (s as u64 + a as u64 + h as u64);
+}}
+
+fn main() i32 {{
+    let x: i128 = 0x123456789ABCDEFi128 << 64 | 0xFEDCBA9876543210i128;
+    let u = x as u128;
+    let seven: i32 = 7;
+    if unsafe c5(1, 2, 3, 4, 5, x) != x * 3 + 54321 || unsafe c9(1, 2, 3, 4, 5, 6, 7, 8, 9, u) != u - 18 {{
+        return 1;
+    }}
+    if unsafe cv(1, seven, x) != x + 8 || unsafe cw(1, x) != x + 1 {{
+        return 2;
+    }}
+    // Function values: C calls an `@export` function (4) and a function of the program (8) back through a
+    // pointer, and the program calls a C function through one (16).
+    let f = unsafe get_c9();
+    let mut bad = (unsafe via9(s9, u) != u - 18) as i32 * 4 + (unsafe via9(n9, u) != u - 18) as i32 * 8 + (f(1, 2, 3, 4, 5, 6, 7, 8, 9, u) != u - 18) as i32 * 16;
+    // A struct of one `i128` after an odd count of words (AAPCS64's next register, not an even pair), on the
+    // stack after a word (8 bytes on, not 16), and returned (Microsoft x64's memory, not xmm0): 32, 64, 128.
+    let w = W {{ x: 7i128 << 64 | 11 }};
+    bad += (unsafe wa(1, w) != 1 + 33 + 35) as i32 * 32 + (unsafe wb(1, 2, 3, 4, 5, 6, 7, w) != 28 + 33 + 35) as i32 * 64;
+    bad += (unsafe wmk(9).x != (18i128 << 64 | 9)) as i32 * 128;
+    if bad != 0 {{
+        return bad;
+    }}
+    return 3 - unsafe back(x);
+}}
+)",
+            p.dir(),
+        ).as_str(),
+    );
+    return p;
 }
 
 // A header type whose layout bindgen cannot derive (a `long double` member) cannot be checked against its

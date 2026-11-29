@@ -3,9 +3,10 @@
 // on the stack past the callee's 32-byte home area. An aggregate of 1, 2, 4 or 8 bytes passes as an
 // integer of its size; any other aggregate, an i128 and a vector past 8 bytes pass as a pointer to a
 // copy the caller makes. A variadic float goes in both its vector and its integer register. A result of
-// 1, 2, 4 or 8 bytes returns in rax, a float in xmm0; any other result goes through memory whose
-// address the caller passes as the first argument and the callee returns in rax. C holds an i128 and
-// every vector in a struct (`Int__128`, `mangle::vec_def`), so they follow the aggregate rules (the
+// 1, 2, 4 or 8 bytes returns in rax, a float and an i128 in xmm0; any other result goes through memory
+// whose address the caller passes as the first argument and the callee returns in rax. std's `i128` and
+// `u128` pass as an i128 (`abi::int128`), their copy aligned to 16 bytes (`x64gen::Gen::by_address`); C
+// holds every vector in a struct (`mangle::vec_def`), so vectors follow the aggregate rules (the
 // runtime's own `__int128` calls are `x64gen::rt_call128_win`'s).
 //
 // Super-C's own convention (`sc`), for a call of a function no C code reaches by name, differs in one
@@ -81,6 +82,11 @@ pub(package) fn classify(b: &Body, sig: u32, ptr: u32, sc: bool, out: &mut CallL
             r.n = 2;
             out.parts.push(Part { reg: 0, v: false, size: 8, off: 0 });
             out.parts.push(Part { reg: 2, v: false, size: (n - 8) as u8, off: 8 });
+        } else if (rt & AGG) == 0 && t == T_I128 || (rt & AGG) != 0 && int128(b, (rt & ~AGG) as usize) {
+            // C's 128-bit integer returns in xmm0.
+            r.kind = L_REG;
+            r.n = 1;
+            out.parts.push(Part { reg: 0, v: true, size: 16, off: 0 });
         } else {
             r.kind = L_SRET;
             at = 1;

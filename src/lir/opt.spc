@@ -4952,14 +4952,17 @@ extend Opt {
                 n += 1;
                 int = int || x == VNONE || is_int(b.type_of(x));
             }
-            // The chunk's leaf bytes.
+            // The chunk's leaf bytes (an i128's half in it, as an 8-byte integer's).
             let lay = (rt & ~AGG) as usize;
             let mut leaves: u32 = 0;
             for q in 0..b.pool[lay + 2] {
                 let lo = b.pool[lay + 3 + 2 * q as usize];
-                let ls = type_bytes(b.pool[lay + 4 + 2 * q as usize] as u8, pk.ptr_bytes);
+                let lt = b.pool[lay + 4 + 2 * q as usize] as u8;
+                let ls = type_bytes(lt, pk.ptr_bytes);
                 if lo >= 8 * c && lo + ls <= 8 * c + cs {
                     leaves |= (1u32 << ls) - 1 << lo - 8 * c;
+                } else if lt == T_I128 && lo % 8 == 0 && lo < 8 * c + cs && lo + ls > 8 * c {
+                    leaves |= (1u32 << cs) - 1;
                 } else if lo < 8 * c + cs && lo + ls > 8 * c {
                     ok = false;
                 }
@@ -5136,11 +5139,12 @@ extend Opt {
         if (cs & cs - 1) != 0 || o + sz > cs {
             return false;
         }
-        // An integer field in the chunk.
+        // An integer field in the chunk (an i128's half).
         let mut int = false;
         for q in 0..b.pool[lay + 2] as usize {
             let lo = b.pool[lay + 3 + 2 * q];
-            int = int || lo >= 8 * c && lo < 8 * c + cs && is_int(b.pool[lay + 4 + 2 * q] as u8);
+            let lt = b.pool[lay + 4 + 2 * q] as u8;
+            int = int || lo < 8 * c + cs && lo + type_bytes(lt, pk.ptr_bytes) > 8 * c && is_int(lt);
         }
         if !int {
             return false;
@@ -11131,8 +11135,9 @@ extend Opt {
 
     // Checked operation `i` (`addo`, `subo`, `mulo`) whose plain operation on its operands an earlier
     // instruction computes: that one becomes the checked operation, whose value and flag are `i`'s (one
-    // product, not two). Else `i` stands for the plain operation in the numbering (`as_plain`), for a later
-    // one. Whether it merged.
+    // product, not two); when the earlier one is the same checked operation, `i`'s value and flag are its
+    // own. Else `i` stands for the plain operation in the numbering (`as_plain`), for a later one. Whether it
+    // merged.
     fn checked_plain(self: &mut Self, b: &mut Body, i: u32) bool {
         let t = b.insts[i as usize];
         let p = as_plain(t);
@@ -11141,6 +11146,15 @@ extend Opt {
             Some(v) => *v,
             None => NONE,
         };
+        if f != NONE && b.insts[f as usize].op == t.op && b.insts[f as usize].aux == t.aux && same_value(
+            b,
+            as_plain(b.insts[f as usize]),
+            p,
+        ) {
+            self.repl[i as usize] = f;
+            self.frepl[i as usize] = VFLAG | f;
+            return true;
+        }
         if f != NONE && same_value(b, b.insts[f as usize], p) {
             b.insts[f as usize] = t;
             self.repl[i as usize] = f;
@@ -11716,12 +11730,12 @@ extend Opt {
             if safe && self.sink_load(pk, b, k, i, t) {
                 return true;
             }
+        } else if (t.op == O_ADDO || t.op == O_SUBO || t.op == O_MULO) && self.fold_checked(pk, b, i) {
+            // Before `checked_range`, which would keep an identity's operation (`x + 0` as an `add`).
+            return true;
         } else if (t.op == O_ADDO || t.op == O_MULO) && self.checked_range(pk, b, k, i) {
             return true;
-        } else if (t.op == O_ADDO || t.op == O_SUBO || t.op == O_MULO) && (self.fold_checked(pk, b, i) || self.checked_plain(
-            b,
-            i,
-        )) {
+        } else if (t.op == O_ADDO || t.op == O_SUBO || t.op == O_MULO) && self.checked_plain(b, i) {
             return true;
         } else if t.op == O_CALL && named_alloc(pk, b, t) == ALLOC_MEMCMP && self.memcmp_eq(pk, b, k, i) {
             return true;
@@ -11841,7 +11855,7 @@ extend Opt {
             if b.insts[i as usize].op == O_ICMP && self.icmp_select(pk, b, k, i) {
                 return true;
             }
-            if b.insts[i as usize].op == O_ICMP && self.flag_test(b, i) {
+            if b.insts[i as usize].op == O_ICMP && self.flag_test(b, k, i) {
                 if self.repl[i as usize] == VNONE {
                     let _ = self.number(pk, b, k, i);
                 }
@@ -13839,11 +13853,18 @@ extend Opt {
         return false;
     }
 
-    // Comparison `i` that tests the carry or the signed overflow of an addition or subtraction (`flag_of`):
-    // the operation becomes the checked one, whose flag `i` is (`repl`) or whose flag's equality with 0 `i`
-    // becomes. Whether it did.
-    fn flag_test(self: &mut Self, b: &mut Body, i: u32) bool {
-        let (s, signed, negated) = flag_of(b, b.insts[i as usize]);
+    // Comparison `i` of block `k` that tests the carry, the borrow or the signed overflow of an addition
+    // or subtraction (`flag_of`, `borrow_of`): the operation becomes the checked one, whose flag `i` is
+    // (`repl`) or whose flag's equality with 0 `i` becomes. Whether it did.
+    fn flag_test(self: &mut Self, b: &mut Body, k: u32, i: u32) bool {
+        let (f, signed, fneg) = flag_of(b, b.insts[i as usize]);
+        let (d, dneg) = if f == VNONE {
+            borrow_of(b, b.blocks[k as usize].start, i)
+        } else {
+            (VNONE, false)
+        };
+        let s = ast::pick(f == VNONE, d, f);
+        let negated = ast::pick(f == VNONE, dneg, fneg);
         if s == VNONE {
             return false;
         }
@@ -19002,15 +19023,16 @@ fn len_set(b: &Body, ptr: u32, s: Value, c: Value, holds: bool) bool {
     ) || len(k.b) && int_bits(b, k.a) == Some(0u64));
 }
 
-// Whether value `v` of `b` is 0 unless value `x` is 0: a test that `x` is 0 (`x == 0`, `x <u 1`), extended
-// or negated (`-y`, `0 - y`), at most ZERO_TEST_DEPTH times.
+// Whether value `v` of `b` is 0 unless value `x` is 0: a test that `x` is 0 (`x == 0`, `x <u 1`, the
+// borrow of `x - 1`: `borrow_of`'s form of `x <u 1`), extended or negated (`-y`, `0 - y`), at most
+// ZERO_TEST_DEPTH times.
 const fn zero_unless_zero(b: &Body, v: Value, x: Value) bool {
     let mut u = v;
     for _ in 0..ZERO_TEST_DEPTH {
-        if u == VNONE || (u & (VPARAM | VFLAG)) != 0 {
+        if u == VNONE || (u & VPARAM) != 0 {
             return false;
         }
-        let t = b.insts[u as usize];
+        let t = cmp_view(b, u);
         if t.op == O_ICMP {
             let k = int_bits(b, t.b);
             return t.a == x && k.is_some() && (k.unwrap() == 0 && (t.aux == C_EQ || t.aux == C_ULE) || k.unwrap() == 1 && t.aux == C_ULT);
@@ -19025,6 +19047,20 @@ const fn zero_unless_zero(b: &Body, v: Value, x: Value) bool {
         u = t.a;
     }
     return false;
+}
+
+// Value `v` of `b` (an instruction or a flag) as the comparison it is: the borrow of an unsigned `subo x, y`
+// is `x <u y` (`borrow_of` makes it of that comparison), another flag no comparison (`unreachable`), an
+// instruction itself.
+const fn cmp_view(b: &Body, v: Value) Inst {
+    if (v & VFLAG) == 0 {
+        return b.insts[v as usize];
+    }
+    let d = b.insts[(v & ~VFLAG) as usize];
+    if d.op == O_SUBO && d.aux != OV_SIGNED {
+        return Inst { op: O_ICMP, ty: T_I8, aux: C_ULT, a: d.a, b: d.b, c: VNONE };
+    }
+    return Inst { op: O_UNREACHABLE, ty: T_NONE, aux: 0, a: VNONE, b: VNONE, c: VNONE };
 }
 
 // The words of 128-bit constant `v` (low, high), if it is one.
@@ -20431,17 +20467,18 @@ const fn outcomes(c: u16) u32 {
 }
 
 // The value of condition `q` of `b` where condition `p` is `truth`: 1 true, 0 false, 2 unknown. `q` is `p`,
-// or both are integer comparisons of the same two values (either order) whose outcomes, of one
-// signedness, one contains or excludes the other's (`a < b` decides `a <= b`, `b > a` and `a == b`).
+// or both are integer comparisons of the same two values (either order), a borrow as the comparison it
+// tests (`cmp_view`), whose outcomes, of one signedness, one contains or excludes the other's (`a < b`
+// decides `a <= b`, `b > a` and `a == b`).
 const fn implied(b: &Body, p: Value, q: Value, truth: bool) u8 {
     if q == p {
         return truth as u8;
     }
-    if (p & (VPARAM | VFLAG)) != 0 || (q & (VPARAM | VFLAG)) != 0 || p == VNONE || q == VNONE {
+    if (p & VPARAM) != 0 || (q & VPARAM) != 0 || p == VNONE || q == VNONE {
         return 2;
     }
-    let x = b.insts[p as usize];
-    let y = b.insts[q as usize];
+    let x = cmp_view(b, p);
+    let y = cmp_view(b, q);
     if x.op != O_ICMP || y.op != O_ICMP || x.aux > C_UGE || y.aux > C_UGE {
         return 2;
     }
@@ -21679,6 +21716,36 @@ const fn flag_of(b: &Body, t: Inst) (Value, bool, bool) {
 }
 
 // `flag_of` for signed comparison `t`.
+// `borrow_of` looks this many instructions back.
+const BORROW_REACH: u32 = 4;
+
+// The difference `x - y` whose borrow comparison `i` of `b` tests (`x < y` unsigned, and whether `i` is
+// its negation, `x >= y`), at most BORROW_REACH instructions before it in its block, which starts at
+// instruction `start` (LLVM's `usub.with.overflow` of a subtraction and its comparison); VNONE else.
+const fn borrow_of(b: &Body, start: u32, i: u32) (Value, bool) {
+    let t = b.insts[i as usize];
+    let (x, y, negated) = if t.aux == C_ULT {
+        (t.a, t.b, false)
+    } else if t.aux == C_UGT {
+        (t.b, t.a, false)
+    } else if t.aux == C_UGE {
+        (t.a, t.b, true)
+    } else if t.aux == C_ULE {
+        (t.b, t.a, true)
+    } else {
+        return (VNONE, false);
+    };
+    let mut j = i;
+    while j > start && j + BORROW_REACH > i {
+        j -= 1;
+        let d = b.insts[j as usize];
+        if d.op == O_SUB && d.a == x && d.b == y && is_int(d.ty) && d.ty != T_PTR && d.ty != T_I128 {
+            return (j, negated);
+        }
+    }
+    return (VNONE, false);
+}
+
 const fn signed_flag_of(b: &Body, t: Inst) (Value, bool, bool) {
     let none = (VNONE, false, false);
     let (m, code) = if int_bits(b, t.b) == Some(0u64) {

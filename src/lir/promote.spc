@@ -643,8 +643,8 @@ extend Promoter {
 
     // Whether argument `q` of call `t` of `b` is a slot's address the call takes by value, as an aggregate
     // the backend passes in integer registers (`argreg`), its 8-byte chunks of 4 or 8 bytes each, every
-    // leaf an integer of at most 8 bytes or a pointer, inside the slot: the callee's is a copy, and the
-    // call reads each chunk as an integer.
+    // leaf an integer of at most 8 bytes, an i128 at a chunk's start or a pointer, inside the slot: the
+    // callee's is a copy, and the call reads each chunk as an integer.
     const fn by_value(self: &Self, b: &Body, t: Inst, q: u32) bool {
         let v = b.pool[(t.c + q) as usize];
         let sl = self.slot_of(v);
@@ -660,7 +660,7 @@ extend Promoter {
         }
         for l in 0..b.pool[lay + 2] as usize {
             let ty = b.pool[lay + 4 + 2 * l] as u8;
-            if ty != T_PTR && (!is_int(ty) || ty == T_I128) {
+            if ty != T_PTR && !is_int(ty) || ty == T_I128 && b.pool[lay + 3 + 2 * l] % 8 != 0 {
                 return false;
             }
         }
@@ -1331,20 +1331,26 @@ extend Promoter {
     }
 
     // Whether each lane of a vector of type `ty` at byte `off` of slot `s` is a field of its lane type or a
-    // lane of a vector field of it.
+    // lane of a vector field of it, but for consecutive lanes of one wider vector field: one load reads
+    // them, where lanes take two instructions each.
     const fn lanes_held(self: &Self, s: u32, off: i64, ty: u8) bool {
         if !is_vec(ty) {
             return false;
         }
         let lt = lane_type(ty);
         let eb = size_of(lt, self.ptr);
+        let (f0, k0) = self.lane_at(s, off, lt);
+        let mut part = f0 != NONE;
         for q in 0..lanes(ty) {
             let o = off + q as i64 * eb;
-            if self.field_at(s, o, lt) == NONE && self.lane_at(s, o, lt).0 == NONE {
+            let sf = self.field_at(s, o, lt);
+            let (f, k) = self.lane_at(s, o, lt);
+            if sf == NONE && f == NONE {
                 return false;
             }
+            part = part && sf == NONE && f == f0 && k == k0 + q;
         }
-        return true;
+        return !part;
     }
 
     // Whether an integer load of slot `s` (which may span fields, reading 0 where none is) covers one of

@@ -338,12 +338,11 @@ extend<const BITS: usize> IntBits<BITS> {
         return r;
     }
 
-    // Two's complement negation: `!self + 1`. Shared, and the reason signed subtraction needs no code
-    // of its own.
+    // Two's complement negation: `0 - self` (`!self + 1`), one borrow chain. Shared, and the reason signed
+    // subtraction needs no code of its own.
     fn negate(self: &IntBits<BITS>) IntBits<BITS> {
-        let mut c: u64 = 0;
-        let one = IntBits::<BITS>::from_u64(1);
-        return self.bit_not().add_carry(&one, &mut c);
+        let mut b: u64 = 0;
+        return IntBits::<BITS>::zero().sub_borrow(self, &mut b);
     }
 
     // The low `BITS` of the full product: what wrapping multiplication means, for either signedness.
@@ -561,6 +560,23 @@ extend<const BITS: usize> IntBits<BITS> {
     // Left shift; bits shifted past the top are discarded, as they are for the built-in types.
     const fn shl(self: &IntBits<BITS>, amount: usize) IntBits<BITS> {
         let mut r = IntBits::<BITS>::zero();
+        if BITS == 128 {
+            // Within the limbs or across them, no loop: what a C compiler makes of a 128-bit shift. The
+            // low limb's bits that cross take two shifts, so a shift by 0 moves none (`~s` wraps to
+            // `63 - s`).
+            let lo = self.get(0);
+            let s = (amount % 64) as u64;
+            let (l, h) = if amount >= 128 {
+                (0u64, 0u64)
+            } else if amount >= 64 {
+                (0u64, lo << s)
+            } else {
+                (lo << s, self.get(1) << s | (lo >> 1).wrapping_shr(~(s as u32)))
+            };
+            r.set(0, l);
+            r.set(1, h);
+            return r;
+        }
         if amount >= BITS {
             return r;
         }
@@ -586,6 +602,21 @@ extend<const BITS: usize> IntBits<BITS> {
     // Logical right shift: zeros in at the top, whatever the sign bit says.
     const fn shr_logical(self: &IntBits<BITS>, amount: usize) IntBits<BITS> {
         let mut r = IntBits::<BITS>::zero();
+        if BITS == 128 {
+            // As `shl`'s, mirrored.
+            let hi = self.get(1);
+            let s = (amount % 64) as u64;
+            let (l, h) = if amount >= 128 {
+                (0u64, 0u64)
+            } else if amount >= 64 {
+                (hi >> s, 0u64)
+            } else {
+                (self.get(0) >> s | (hi << 1).wrapping_shl(~(s as u32)), hi >> s)
+            };
+            r.set(0, l);
+            r.set(1, h);
+            return r;
+        }
         if amount >= BITS {
             return r;
         }
@@ -608,6 +639,23 @@ extend<const BITS: usize> IntBits<BITS> {
 
     // Arithmetic right shift: the sign bit is what fills the top, so `-1 >> k` stays `-1`.
     const fn shr_arith(self: &IntBits<BITS>, amount: usize) IntBits<BITS> {
+        if BITS == 128 {
+            // As `shr_logical`'s, the sign filling the top.
+            let hi = self.get(1) as i64;
+            let sign = (hi >> 63) as u64;
+            let s = (amount % 64) as u64;
+            let (l, h) = if amount >= 128 {
+                (sign, sign)
+            } else if amount >= 64 {
+                ((hi >> s as i64) as u64, sign)
+            } else {
+                (self.get(0) >> s | (hi as u64 << 1).wrapping_shl(~(s as u32)), (hi >> s as i64) as u64)
+            };
+            let mut r = IntBits::<BITS>::zero();
+            r.set(0, l);
+            r.set(1, h);
+            return r;
+        }
         let neg = self.bit(BITS - 1) != 0;
         if !neg {
             return self.shr_logical(amount);
@@ -2289,6 +2337,8 @@ extend<const BITS: usize> Int<BITS> {
 
     /// Truncating division, with the remainder taking the DIVIDEND's sign: C's rule, and the built-in
     /// signed types'. Panics on a zero divisor, and on MIN / -1, whose quotient is out of range.
+    // Inline: a caller that reads one of the two results computes only that one (`/` and `%`).
+    @always_inline
     pub fn divmod(self: &Int<BITS>, other: &Int<BITS>, rem: &mut Int<BITS>) Int<BITS> {
         if other.is_zero() {
             unsafe sc_int_div_zero("attempt to divide by zero".ptr());

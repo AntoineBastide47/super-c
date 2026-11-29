@@ -198,11 +198,19 @@ pub(package) const fn align_up(x: u32, a: u32) u32 {
     return x + a - 1 & ~(a - 1);
 }
 
-/// The size and alignment of signature entry `pt` of `b` (`AGG` and a layout, or a scalar type).
+/// Whether layout `l` of `b` is C's 128-bit integer: 16 bytes, aligned to at least 8, of one i128 leaf
+/// (std's `i128` and `u128`, or an aggregate of one of them: `lir::lower::Lower::leaves`). C aligns it
+/// to 16 bytes, so it passes as `__int128` does.
+pub(package) const fn int128(b: &Body, l: usize) bool {
+    return b.pool[l] == 16 && b.pool[l + 1] >= 3 && b.pool[l + 2] == 1 && b.pool[l + 3] == 0 && b.pool[l + 4] == T_I128 as u32;
+}
+
+/// The size and alignment of signature entry `pt` of `b` (`AGG` and a layout, or a scalar type), as the
+/// calling convention sees them: C's 128-bit integer is aligned to 16 bytes (`int128`).
 pub(package) const fn size_align(b: &Body, pt: u32, ptr: u32) (u32, u32) {
     if (pt & AGG) != 0 {
         let l = (pt & ~AGG) as usize;
-        return (b.pool[l], 1u32 << b.pool[l + 1]);
+        return (b.pool[l], ast::pick(int128(b, l), 16u32, 1u32 << b.pool[l + 1]));
     }
     return (type_bytes(pt as u8, ptr), type_align(pt as u8, ptr));
 }

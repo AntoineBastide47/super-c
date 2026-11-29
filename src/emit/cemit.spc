@@ -795,6 +795,11 @@ extend CEmit {
             l.pkg.hfa_regs = tgt::callconv_of(pk.build_target, pk.arch).hfa_regs;
             l.pkg.apairs = tgt::isa(pk.arch).access_pairs;
             l.pkg.ret_regs = tgt::isa(pk.arch).ret_regs;
+            l.pkg.c_ret_regs = if tgt::callconv_of(pk.build_target, pk.arch).c_ret_regs != 0 {
+                tgt::callconv_of(pk.build_target, pk.arch).c_ret_regs
+            } else {
+                l.pkg.ret_regs
+            };
             l.pkg.sum_trees = tgt::isa(pk.arch).sum_trees;
             l.pkg.vec_reduce = tgt::isa(pk.arch).vector_reduce;
             l.pkg.vops = tgt::isa(pk.arch).vector_ops;
@@ -1175,6 +1180,17 @@ extend CEmit {
             return true;
         }
         if !self.mg.ctype(m, t, decl, out) {
+            return self.fail("ctype");
+        }
+        return true;
+    }
+
+    // `ty_c` of a function's result (`Mangler::ret_ctype`); TYPE_NONE spells `void`.
+    fn ret_c(self: &mut Self, m: ModuleId, t: TypeId, decl: str, out: &mut String) bool {
+        if t == TYPE_NONE {
+            return self.ty_c(m, t, decl, out);
+        }
+        if !self.mg.ret_ctype(m, t, decl, out) {
             return self.fail("ctype");
         }
         return true;
@@ -1613,6 +1629,64 @@ extend CEmit {
     }
 
     fn emit_call_arg_i(self: &mut Self, b: &ir::CoreBody, callee0: DefId, i: u32, opid: ir::OperandId, dst: &mut String) bool {
+        // A 128-bit integer by value, which every C signature takes as C's `__int128`
+        // (`Mangler::param_ctype`): its limbs converted.
+        let k = self.c128_arg(b, callee0, i, opid);
+        if k != 0 {
+            dst.push_str(mbe::if_s(k == 1, "SC_C128_IN_S(", "SC_C128_IN_U("));
+        }
+        let ok = self.emit_call_arg_v(b, callee0, i, opid, dst);
+        if k != 0 {
+            dst.push_str(")");
+        }
+        return ok;
+    }
+
+    // The 128-bit integer kind (`Mangler::c128_kind`) of type `t` of body `b`, 0 for another.
+    fn c128_of(self: &Self, b: &ir::CoreBody, t: TypeId) u8 {
+        if t == TYPE_NONE {
+            return 0;
+        }
+        let mut rm = b.module;
+        let mut rt = t;
+        self.rty(b, t, &mut rm, &mut rt);
+        return self.mg.c128_kind(rm, rt);
+    }
+
+    // The 128-bit integer kind (`c128_of`) of argument operand `opid` of body `b` to parameter `i` of `callee`
+    // (none: a function value's), which C takes by value; 0 for another, or a parameter that takes a reference
+    // (a reference operand to a parameter by value is the value's).
+    fn c128_arg(self: &mut Self, b: &ir::CoreBody, callee: DefId, i: u32, opid: ir::OperandId) u8 {
+        let mut rm = b.module;
+        let mut rt = self.operand_ty(b, opid);
+        if rt == TYPE_NONE {
+            return 0;
+        }
+        self.rty(b, rt, &mut rm, &mut rt);
+        let by_val = callee.node == NODE_NONE || self.param_by_value(callee, i, true);
+        if !by_val {
+            return 0;
+        }
+        // A reference the call reads the value through (`want_val`).
+        for _ in 0..4 {
+            let y = *unsafe (*self.p().module_ast_const(rm)).type_at(rt);
+            if y.kind != TypeKind::TYPE_REFERENCE {
+                break;
+            }
+            let e = y.as_data.elem;
+            let mut em = rm;
+            let mut et = e;
+            if self.mg.resolve(rm, e, &mut em, &mut et) {
+                rm = em;
+                rt = et;
+            } else {
+                rt = e;
+            }
+        }
+        return self.mg.c128_kind(rm, rt);
+    }
+
+    fn emit_call_arg_v(self: &mut Self, b: &ir::CoreBody, callee0: DefId, i: u32, opid: ir::OperandId, dst: &mut String) bool {
         if callee0.node == NODE_NONE {
             return self.emit_operand(b, opid, dst);
         }
@@ -2390,7 +2464,7 @@ extend CEmit {
                 ret_void = rty == TYPE_NONE;
                 hmark = self.out.len();
                 let mut out = replace(&mut self.out, String::new());
-                ok0 = self.ty_c(b.module, rty, "", &mut out);
+                ok0 = self.ret_c(b.module, rty, "", &mut out);
                 self.out = out;
                 self.out.push_str(" ");
                 hdecl = self.out.len();
@@ -2445,8 +2519,9 @@ extend CEmit {
             // A fixed-array VALUE param: C hands a pointer to the caller's array, so the body
             // works on an entry copy. A write by the body must not reach the caller, and a write
             // to the caller's array during the call (through `&mut self` of the same value, a
-            // static) must not reach the body.
-            if self.arr_n(b, b.locals.at(l).ty) > 0 {
+            // static) must not reach the body. A 128-bit integer arrives as C's `__int128`: the body
+            // reads its limbs.
+            if self.arr_n(b, b.locals.at(l).ty) > 0 || self.c128_of(b, b.locals.at(l).ty) != 0 {
                 nm.clear();
                 ap_name(l as u32, &mut nm);
                 arrcp.push(l as u32);
@@ -2515,7 +2590,8 @@ extend CEmit {
     }
 
     // The entry copies of the fixed-array value params `arrcp`: each `__sc_ap<local>` C parameter (a
-    // pointer to the caller's array) is copied into the local the body reads.
+    // pointer to the caller's array) is copied into the local the body reads; a 128-bit integer's (C's
+    // `__int128`) is converted into its limbs.
     fn arr_param_copies(self: &mut Self, b: &ir::CoreBody, arrcp: &Vector<u32>) bool {
         for k in 0..arrcp.len() {
             let l = arrcp[k];
@@ -2527,6 +2603,18 @@ extend CEmit {
             }
             self.out.push_str("  ");
             self.out.push_string(&ts2);
+            if self.c128_of(b, b.locals.at(l as usize).ty) != 0 {
+                self.out.push_str(" = SC_C128_OUT(");
+                ts2.clear();
+                if !self.ty_c(b.module, b.locals.at(l as usize).ty, "", &mut ts2) {
+                    return false;
+                }
+                self.out.push_string(&ts2);
+                self.out.push_str(", ");
+                ap_name(l, &mut self.out);
+                self.out.push_str(");\n");
+                continue;
+            }
             self.out.push_str(";\n  memcpy(&");
             self.out.push_string(&nm2);
             self.out.push_str(", ");
@@ -7027,11 +7115,14 @@ extend CEmit {
             }
         }
         if skip != ir::IR_NONE {
-            o.push_str("  return ");
+            let k = ast::pick(b.returns == 1, self.c128_of(b, b.locals.at(0).ty), 0);
+            o.push_str(
+                mbe::if_s(k == 0, "  return ", mbe::if_s(k == 1, "  return SC_C128_IN_S(", "  return SC_C128_IN_U(")),
+            );
             if !self.emit_rvalue(b, b.statements.at((blk.stmt_start + skip) as usize).rvalue, o) {
                 return false;
             }
-            o.push_str(";\n");
+            o.push_str(mbe::if_s(k == 0, ";\n", ");\n"));
             return true;
         }
         return self.emit_term_effect(o, b, bi);
@@ -8199,7 +8290,7 @@ extend CEmit {
             out.push_string(&self.mret);
             okp
         } else {
-            self.ty_c(b.module, rty, "", &mut out)
+            self.ret_c(b.module, rty, "", &mut out)
         };
         self.out = out;
         let hdecl = self.out.len() + 1;
@@ -8241,7 +8332,7 @@ extend CEmit {
             np9 += 1;
             let mut nm = self.sget();
             self.lspell(l as u32, &mut nm);
-            if self.arr_n(b, b.locals.at(l).ty) > 0 {
+            if self.arr_n(b, b.locals.at(l).ty) > 0 || self.c128_of(b, b.locals.at(l).ty) != 0 {
                 nm.clear();
                 ap_name(l as u32, &mut nm);
                 arrcp.push(l as u32);
@@ -14638,7 +14729,7 @@ extend CEmit {
         }
         if rs.len() == 1 && !self.mg.is_zst(dm, rs[0]) {
             *rt = rs[0];
-            return self.mg.ctype(dm, rs[0], "", ret);
+            return self.mg.ret_ctype(dm, rs[0], "", ret);
         }
         ret.push_str("void");
         return true;
@@ -16498,9 +16589,11 @@ extend CEmit {
             let y = *unsafe (*a).type_at(rt);
             is_void = y.kind == TypeKind::TYPE_BUILTIN && unsafe y.as_data.builtin == BuiltinType::BT_VOID;
         }
+        // The env holds the values as the signatures pass them (a 128-bit integer as C's `__int128`:
+        // `Mangler::ret_ctype`).
         if is_void {
             rty.push_str("void");
-        } else if !self.mg.ctype(d.module, rt, "", &mut rty) {
+        } else if !self.mg.ret_ctype(d.module, rt, "", &mut rty) {
             return false;
         }
         let np = f.params.len;
@@ -16511,7 +16604,7 @@ extend CEmit {
             let pt = unsafe (*a).type_of(unsafe (*a).at_const(pid).as_data.parameter.ty);
             let mut an = String::from_str("a");
             an.push_u64(k);
-            if !self.mg.ctype(d.module, pt, &an, &mut env) {
+            if !self.mg.ret_ctype(d.module, pt, &an, &mut env) {
                 return false;
             }
             env.push_str("; ");
@@ -16526,7 +16619,7 @@ extend CEmit {
             wrap_params.push_str("void");
         }
         if !is_void {
-            if !self.mg.ctype(d.module, rt, "r", &mut env) {
+            if !self.mg.ret_ctype(d.module, rt, "r", &mut env) {
                 return false;
             }
             env.push_str("; ");
@@ -17853,7 +17946,15 @@ extend CEmit {
                 let has_own = unsafe (*cga).at_const(rv.item.node).kind == NodeKind::NODE_FUNCTION && unsafe (*cga).ext(
                     rv.item.node,
                 ).function.generics.len != 0;
-                let mut ok = if has_own {
+                // A 128-bit integer result: C's `__int128` (`Mangler::ret_ctype`), into its limbs.
+                let k = self.c128_of(b, rv.target);
+                let mut ok = true;
+                if k != 0 {
+                    dst.push_str("SC_C128_OUT(");
+                    ok = self.ty_c(b.module, rv.target, "", dst);
+                    dst.push_str(", ");
+                }
+                ok = ok && if has_own {
                     self.conv_sym(b, rv.item, cvr, rv.target, dst)
                 } else {
                     self.callee_sym(b, rv.item, 0, 0, cvr, rv.target, TYPE_NONE, TYPE_NONE, dst)
@@ -17861,6 +17962,9 @@ extend CEmit {
                 if ok {
                     dst.push_str("(");
                     ok = self.emit_call_arg(b, rv.item, 0, rv.a, dst);
+                    dst.push_str(")");
+                }
+                if k != 0 {
                     dst.push_str(")");
                 }
                 return ok;
@@ -18331,7 +18435,14 @@ extend CEmit {
                         promoted = "int";
                     }
                 }
-                if promoted.len() != 0 {
+                // A 128-bit integer arrives as C's `__int128`, as every call passes it (`c128_arg`).
+                let ck = self.mg.c128_kind(rmA, rtA);
+                if ck != 0 {
+                    promoted = mbe::if_s(ck == 1, "SC_C128_S", "SC_C128_U");
+                    dst.push_str("SC_C128_OUT(");
+                    dst.push_string(&ts);
+                    dst.push_str(", ");
+                } else if promoted.len() != 0 {
                     dst.push_str("(");
                     dst.push_string(&ts);
                     dst.push_str(")");
@@ -18344,7 +18455,7 @@ extend CEmit {
                 } else {
                     dst.push_string(&ts);
                 }
-                dst.push_str(")");
+                dst.push_str(mbe::if_s(ck != 0, "))", ")"));
                 self.sput(ts);
                 return ok;
             }
@@ -19076,7 +19187,7 @@ extend CEmit {
         } else {
             unsafe (*ca).type_of(unsafe (*ca).list(rets)[0])
         };
-        let mut pok = rets.len <= 1 && rty != TYPE_NONE && self.ty_c(cm, rty, "", &mut pr);
+        let mut pok = rets.len <= 1 && rty != TYPE_NONE && self.ret_c(cm, rty, "", &mut pr);
         let rdecl = pr.len() + 1;
         if pok {
             pr.push_str(" ");
@@ -19889,13 +20000,20 @@ extend CEmit {
                     o.push_string(&self.mret);
                     o.push_str("){0};\n");
                 } else if b.returns == 1 && !self.erased(b, b.locals.at(0).ty) {
-                    o.push_str("  return (");
+                    let k = self.c128_of(b, b.locals.at(0).ty);
+                    o.push_str(
+                        mbe::if_s(
+                            k == 0,
+                            "  return (",
+                            mbe::if_s(k == 1, "  return SC_C128_IN_S((", "  return SC_C128_IN_U(("),
+                        ),
+                    );
                     if !self.ty_c(b.module, b.locals.at(0).ty, "", o) {
                         return false;
                     }
                     o.push_str("){");
                     o.push_str("0");
-                    o.push_str("};\n");
+                    o.push_str(mbe::if_s(k == 0, "};\n", "});\n"));
                 } else if b.returns > 1 {
                     let rz9 = self.stored_returns(b);
                     if rz9 == 0 {
@@ -19919,7 +20037,15 @@ extend CEmit {
                 if self.erased(b, b.locals.at(0).ty) {
                     o.push_str("  return;\n");
                 } else {
-                    o.push_str("  return _0;\n");
+                    // A 128-bit integer returns as C's `__int128` (`Mangler::ret_ctype`).
+                    let k = self.c128_of(b, b.locals.at(0).ty);
+                    o.push_str(
+                        mbe::if_s(
+                            k == 0,
+                            "  return _0;\n",
+                            mbe::if_s(k == 1, "  return SC_C128_IN_S(_0);\n", "  return SC_C128_IN_U(_0);\n"),
+                        ),
+                    );
                 }
             } else if b.returns > 1 {
                 // Zero-sized results have no carrier member (an all-erased pack returned void).
@@ -20209,6 +20335,19 @@ extend CEmit {
                 let mut split = false;
                 let mut sym_end: usize = 0;
                 let mut views = Vector::<usize>::new();
+                // A 128-bit integer result, which every C signature gives as C's `__int128`
+                // (`Mangler::ret_ctype`): its limbs; the call closes its own parenthesis, and the
+                // statement's closes the conversion's.
+                let mut c128: u8 = 0;
+                if ok && t.dests_len == 1 {
+                    let dty = b.places.at(b.dest_pool[t.dests_start as usize] as usize).ty;
+                    c128 = self.c128_of(b, dty);
+                    if c128 != 0 {
+                        sink.push_str("SC_C128_OUT(");
+                        ok = self.ty_c(b.module, dty, "", sink);
+                        sink.push_str(", ");
+                    }
+                }
                 if ok && t.callee.node == NODE_NONE {
                     let cop = *b.operands.at(t.a as usize);
                     let mut cmV = b.module;
@@ -20307,6 +20446,9 @@ extend CEmit {
                     if ok && split && views.len() != 0 {
                         split_views(sink, &views);
                         sink.insert_str(sym_end, "__r");
+                    }
+                    if c128 != 0 {
+                        sink.push_str(")");
                     }
                 }
             }

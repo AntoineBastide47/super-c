@@ -140,9 +140,12 @@ pub(package) const FOLD_TRUNC: u64 = 1073741824;
 pub(package) const FOLD_TRUNC_ONCE: u64 = 4503599627370496;
 /// `FOLD_ADC`: the sum `h + zext(c)` (or difference `h - zext(c)`) of a sum (difference) `h` of two values
 /// and the carry (borrow) `c` of an unsigned `addo` (`subo`) of the same width, 32 or 64 bits, with only
-/// `h` and the extension between them, each of one use and no flag read: `h` and the extension fold into
-/// it, the `addo` keeps its carry in the flags, and it adds with it (`adc`, arm64 `sbc` / x86-64 `sbb`).
-/// `Live::carry` marks the three parts.
+/// `h`, the extension and loads and stores between them, each of one use and no flag read: `h` and the
+/// extension fold into it, the `addo` keeps its carry in the flags, and it adds with it (`adc`, arm64
+/// `sbc` / x86-64 `sbb`). A chain: when such a sum is an `addo` whose carry and `h`'s (an `addo` too) join
+/// in an `or` of their extensions right after it (the carry of the whole sum), it sets the flags (arm64
+/// `adcs`, `sbcs`), the join is the carry the next sum adds with, and a join no sum takes is read from the
+/// flags (`cset`, `setb`). `Live::carry` marks the parts.
 pub(package) const FOLD_ADC: u64 = 2147483648;
 /// `FOLD_LANE`: a lane read (`vextract`) of a vector of 8 or 16 bytes, lanes of 4 or 8 bytes, whose one use is
 /// a `splat`: the splat broadcasts the lane from the vector's register (arm64 `dup v, v[k]`, x86-64 `pshufd`).
@@ -215,12 +218,22 @@ pub(package) const FOLD_VIEW: u64 = 18014398509481984;
 /// and it takes the value where the flags let the value decide, else 0 (`and`) or 1 (`or`), in one
 /// conditional select (arm64 `csel`, `csinc`).
 pub(package) const FOLD_FJOIN: u64 = 36028797018963968;
+/// `FOLD_PAIR`: the join of two words into an i128 that `lir::pairs` gives an operation without a word
+/// form (`hi << 64 | lo`, of two `zext`s, a `shl` by the constant 64 and an `or`), and the high word of
+/// an i128 (`trunc(v >> 64)`), each part of one use: the join stores the words into its memory, the
+/// truncation loads the high word (`pair_join`, `pair_high`).
+pub(package) const FOLD_PAIR: u64 = 2305843009213693952;
 /// `Live::carry`: per instruction, its part of a `FOLD_ADC` sum: none, the `addo` or `subo` whose carry the
-/// flags keep, a folded sum or extension, the sum with the carry.
+/// flags keep, a folded sum or extension, the sum with the carry, that sum setting the carry of a chain,
+/// a chain's join (the carry the flags hold), a load or store between a carry and its sum (x86-64 zeroes
+/// no register by `xor` there).
 pub(package) const CARRY_NONE: u8 = 0;
 pub(package) const CARRY_LO: u8 = 1;
 pub(package) const CARRY_PART: u8 = 2;
 pub(package) const CARRY_ADC: u8 = 3;
+pub(package) const CARRY_ADCS: u8 = 4;
+pub(package) const CARRY_JOIN: u8 = 5;
+pub(package) const CARRY_GAP: u8 = 6;
 // `lane_mask` follows this many `and`, `or` and `xor` operations.
 pub(package) const MASK_DEPTH: u32 = 8;
 // `Live::ldop_user` looks this many instructions past a load for its use.
@@ -379,6 +392,10 @@ pub(package) struct Live {
     /// (`uses_at`).
     pub(package) relay: Vector<u32>,
     pub(package) relayed: Vector<u64>,
+    /// Per slot, its alignment in the frame, 0 for one with no memory (the generator's, before
+    /// `place_slots`).
+    pub(package) slot_al: Vector<u32>,
+    spans: Spans,
     /// Per instruction, the first of its entries in `relayed`, NONE for none (empty without any): a call's
     /// entries are adjacent (`relayed_of`).
     pub(package) relay_lo: Vector<u32>,
@@ -601,6 +618,18 @@ extend Live {
             conj: Vector::<u8>::new(),
             relay: Vector::<u32>::new(),
             relayed: Vector::<u64>::new(),
+            slot_al: Vector::<u32>::new(),
+            spans: Spans {
+                of: Vector::<u32>::new(),
+                pos: Vector::<u32>::new(),
+                blk: Vector::<u32>::new(),
+                first: Vector::<u32>::new(),
+                last: Vector::<u32>::new(),
+                own: Vector::<bool>::new(),
+                order: Vector::<u64>::new(),
+                live: Vector::<u64>::new(),
+                us: Vector::<Value>::new(),
+            },
             relay_lo: Vector::<u32>::new(),
             fold_ops: 0,
             three: false,
@@ -2196,6 +2225,9 @@ extend Live {
                 }
             }
         }
+        if (self.fold_ops & FOLD_PAIR) != 0 {
+            self.pair_parts(b);
+        }
         // Last: its parts fold no other operand.
         if (self.fold_ops & FOLD_ADC) != 0 {
             self.carries(b);
@@ -3137,6 +3169,172 @@ extend Live {
             }
         }
         return false;
+    }
+
+    /// The frame offsets of the slots of `b` (of package `pk`) from `at` (`off`, per slot of alignment
+    /// `slot_al`, none for one of 0), and the end of their bytes. A slot whose every address use is an access
+    /// in one block (a load, a store, a copy's or a fill's side, an aggregate argument the callee owns, a
+    /// call's result memory, or a direct call's argument the callee keeps no pointer of past the call,
+    /// `Sym.esc`; through constant or computed offsets), the first of them a write, holds a value only from
+    /// its first access to its last: slots of disjoint spans share bytes (LLVM's stack coloring, on the spans
+    /// the accesses give), one block's apart from every other block's. An access of a folded or sunk
+    /// instruction runs where its reader is. The others take bytes of their own, in slot order, below the
+    /// spans.
+    pub(package) fn place_slots(self: &mut Self, pk: &Package, b: &Body, at: u32, off: &mut Vector<u32>) u32 {
+        let ns = b.slots.len();
+        let ni = b.insts.len();
+        let sp = &mut self.spans;
+        fill(off, ns, 0);
+        // One slot or none shares no bytes.
+        let share = ns > 1;
+        if share {
+            fill(&mut sp.of, ni, NONE);
+            fill(&mut sp.pos, ni, NONE);
+            fill(&mut sp.blk, ns, NONE);
+            fill(&mut sp.first, ns, NONE);
+            fill(&mut sp.last, ns, 0);
+            fill(&mut sp.own, ns, false);
+            // The slot of each address: a `ptradd` from a slot's address, through any chain of them, whatever
+            // block holds it (one may come after its uses in instruction order).
+            for j in 0..ni {
+                let mut v = j as u32;
+                // Each step goes to the base of an earlier `ptradd` of the chain: at most one per instruction.
+                for _ in 0..ni {
+                    let t = b.insts[v as usize];
+                    if t.op == O_SLOTADDR {
+                        sp.of[j] = t.a;
+                    }
+                    if t.op != O_PTRADD || !is_inst(t.a) {
+                        break;
+                    }
+                    v = t.a;
+                }
+            }
+            // Where each instruction runs, from the last: a folded or sunk one where its reader runs. A use by
+            // an instruction that makes no access (below) is a slot address going where the spans cannot follow.
+            let mut i = ni;
+            while i > 0 {
+                i -= 1;
+                if sp.pos[i] == NONE {
+                    sp.pos[i] = i as u32;
+                }
+                let op = b.insts[i].op;
+                let other = op != O_SLOTADDR && op != O_PTRADD && op != O_LOAD && op != O_STORE && op != O_MEMCPY && op != O_MEMSET && op != O_CALL && op != O_CALLIND;
+                each_use(b, b.insts[i], &mut sp.us);
+                for q in 0..sp.us.len() {
+                    let v = sp.us[q];
+                    if is_inst(v) && (self.pfold[v as usize] || self.sunk[v as usize]) && (sp.pos[v as usize] == NONE || sp.pos[v as usize] < sp.pos[i]) {
+                        sp.pos[v as usize] = sp.pos[i];
+                    }
+                    if other {
+                        sp.escape(v);
+                    }
+                }
+            }
+            for k in 0..b.blocks.len() {
+                let bk = b.blocks[k];
+                for j in bk.start..bk.start + bk.len {
+                    let t = b.insts[j as usize];
+                    let p = sp.pos[j as usize];
+                    // An access that runs in another block (its reader's) counts as one of two blocks.
+                    let kb = ast::pick(p < bk.start + bk.len, k as u32, SPAN_BLOCKS);
+                    if t.op == O_PTRADD {
+                        sp.escape(t.b);
+                    } else if t.op == O_LOAD {
+                        sp.access(t.a, kb, p, false);
+                    } else if t.op == O_STORE {
+                        sp.access(t.a, kb, p, true);
+                        sp.escape(t.b);
+                    } else if t.op == O_MEMCPY || t.op == O_MEMSET {
+                        if t.op == O_MEMCPY {
+                            sp.access(t.b, kb, p, false);
+                        } else {
+                            sp.escape(t.b);
+                        }
+                        sp.access(t.a, kb, p, true);
+                        sp.escape(t.c);
+                    } else if t.op == O_CALL || t.op == O_CALLIND {
+                        let esc = if t.op == O_CALL {
+                            pk.syms[b.syms[t.a as usize] as usize].esc
+                        } else {
+                            sp.escape(t.a);
+                            ~0u64
+                        };
+                        let np = b.pool[t.b as usize];
+                        let sret = (b.pool[t.b as usize + 2] & AGG) != 0;
+                        for q in 0..t.aux as u32 {
+                            let v = b.pool[(t.c + q) as usize];
+                            if q < np && ((b.pool[(t.b + 3 + q) as usize] & AGG) != 0 || q < 64 && (esc >> q as u64 & 1) == 0) {
+                                sp.access(v, kb, p, false);
+                            } else if q == np && sret {
+                                sp.access(v, kb, p, true);
+                            } else {
+                                sp.escape(v);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // The slots of their own bytes, then the others by block and first access.
+        let mut end = at;
+        sp.order.truncate(0);
+        for k in 0..ns {
+            let al = self.slot_al[k];
+            if al == 0 {
+                continue;
+            }
+            if !share || sp.own[k] || sp.blk[k] == NONE || sp.blk[k] == SPAN_BLOCKS {
+                end = end + al - 1 & ~(al - 1);
+                off[k] = end;
+                end += b.slots[k].size;
+            } else {
+                sp.order.push(sp.first[k] as u64 << 32 | k as u64);
+            }
+        }
+        let base = end;
+        let mut top = end;
+        // By first access: a block's instructions are adjacent, so its slots are too.
+        sp.order.sort();
+        let mut blk = NONE;
+        for e in 0..sp.order.len() {
+            let k = (sp.order[e] as u32) as usize;
+            if sp.blk[k] != blk {
+                blk = sp.blk[k];
+                sp.live.truncate(0);
+            }
+            // The spans still live at this one's first access hold their bytes: the lowest gap past them.
+            let first = sp.first[k];
+            let mut w: usize = 0;
+            for q in 0..sp.live.len() {
+                if (sp.live[q] >> 32) as u32 >= first {
+                    sp.live.set(w, sp.live[q]);
+                    w += 1;
+                }
+            }
+            sp.live.truncate(w);
+            let al = self.slot_al[k];
+            let size = b.slots[k].size;
+            let mut o = base + al - 1 & ~(al - 1);
+            // Each step moves past one live span or ends: at most as many steps as spans.
+            for _ in 0..sp.live.len() + 1 {
+                let mut moved = false;
+                for q in 0..sp.live.len() {
+                    let lk = (sp.live[q] as u32) as usize;
+                    if o < off[lk] + b.slots[lk].size && off[lk] < o + size {
+                        o = off[lk] + b.slots[lk].size + al - 1 & ~(al - 1);
+                        moved = true;
+                    }
+                }
+                if !moved {
+                    break;
+                }
+            }
+            off[k] = o;
+            top = top.max(o + size);
+            sp.live.push(sp.last[k] as u64 << 32 | k as u64);
+        }
+        return top;
     }
 
     /// The values instruction `i` of `b` uses, as `each_use` gives them but for the folded instructions
@@ -4226,6 +4424,74 @@ extend Live {
         return false;
     }
 
+    // `FOLD_PAIR`: the parts of each join of two words into an i128 and of each read of an i128's high
+    // word; the constant 64 too when only those shifts read it.
+    fn pair_parts(self: &mut Self, b: &Body) {
+        let mut ks = Vector::<u32>::new();
+        self.scan_ops([O_OR, O_TRUNC]);
+        for q in 0..self.scan.len() {
+            let i = self.scan[q];
+            let t = b.insts[i as usize];
+            if t.op == O_TRUNC {
+                if is_inst(t.a) && is_int(t.ty) && t.ty != T_I128 && self.count[t.a as usize] == 1 && !self.pfold[t.a as usize] && self.by64(
+                    b,
+                    t.a,
+                    O_LSHR,
+                ) {
+                    self.pfold[t.a as usize] = true;
+                    ks.push(b.insts[t.a as usize].b);
+                }
+                continue;
+            }
+            if t.ty != T_I128 {
+                continue;
+            }
+            for side in 0..2u32 {
+                let (s, z) = ast::pick(side == 0, (t.a, t.b), (t.b, t.a));
+                if !is_inst(s) || self.count[s as usize] != 1 || self.pfold[s as usize] || !self.by64(b, s, O_SHL) || !self.word_ext(
+                    b,
+                    b.insts[s as usize].a,
+                ) || !self.word_ext(b, z) {
+                    continue;
+                }
+                self.pfold[s as usize] = true;
+                self.pfold[b.insts[s as usize].a as usize] = true;
+                self.pfold[z as usize] = true;
+                ks.push(b.insts[s as usize].b);
+                break;
+            }
+        }
+        ks.sort();
+        let mut q: usize = 0;
+        while q < ks.len() {
+            let mut e = q + 1;
+            while e < ks.len() && ks[e] == ks[q] {
+                e += 1;
+            }
+            self.pfold[ks[q] as usize] = self.count[ks[q] as usize] == (e - q) as u32;
+            q = e;
+        }
+    }
+
+    // Whether instruction `s` of `b` is an i128 shift `op` by the constant 64.
+    const fn by64(self: &Self, b: &Body, s: u32, op: u8) bool {
+        let t = b.insts[s as usize];
+        if t.op != op || t.ty != T_I128 || !is_inst(t.b) || self.pfold[t.b as usize] {
+            return false;
+        }
+        let k = b.insts[t.b as usize];
+        return k.op == O_WCONST && k.b == 2 && b.words[k.a as usize] == 64 && b.words[k.a as usize + 1] == 0;
+    }
+
+    // Whether `v` of `b` is a zero extension of a 64-bit word to an i128 of one use.
+    const fn word_ext(self: &Self, b: &Body, v: Value) bool {
+        if !is_inst(v) || self.count[v as usize] != 1 || self.pfold[v as usize] {
+            return false;
+        }
+        let t = b.insts[v as usize];
+        return t.op == O_ZEXT && t.ty == T_I128 && b.type_of(t.a) == T_I64;
+    }
+
     // `FOLD_ADC`: each sum or difference with a carry or borrow (`carry_of`), its parts marked (`carry`).
     fn carries(self: &mut Self, b: &Body) {
         let ni = b.insts.len();
@@ -4252,7 +4518,10 @@ extend Live {
             let i = self.scan[q];
             let t = b.insts[i as usize];
             let sub = t.op == O_SUB || t.op == O_SUBO;
-            if !self.wrapping(b, i, sub) {
+            // A link of a chain: its carry joins its folded sum's, or only the next link takes it (`flag_link`).
+            let j = self.join_of(b, i, sub);
+            let fl = j == NONE && self.flag_link(b, i, sub);
+            if j == NONE && !fl && !self.wrapping(b, i, sub) {
                 continue;
             }
             for side in 0..2u32 {
@@ -4265,45 +4534,158 @@ extend Live {
                 } else {
                     (t.b, t.a)
                 };
-                if !is_inst(z) || !is_inst(h) || self.count[z as usize] != 1 || self.count[h as usize] != 1 || self.pfold[z as usize] || self.pfold[h as usize] || !self.wrapping(
-                    b,
+                if !is_inst(z) || self.count[z as usize] != 1 || self.pfold[z as usize] || (h & VFLAG) != 0 || is_inst(
                     h,
-                    sub,
-                ) {
+                ) && self.pfold[h as usize] {
                     continue;
                 }
+                // A link's folded sum carries too: the join's other part extends its flag.
+                let zh = if j == NONE {
+                    NONE
+                } else {
+                    ast::pick(b.insts[j as usize].a == i + 1, b.insts[j as usize].b, b.insts[j as usize].a)
+                };
+                // The sum folds (`adc` of its operands), or `h` is a word the carry alone adds to (`adc` of it and
+                // 0: a sum whose own carry is none or only the next link's).
+                let folded = is_inst(h) && self.count[h as usize] == 1 && (j == NONE && !fl && self.wrapping(b, h, sub) || j != NONE && self.flag_ext(
+                    b,
+                    zh,
+                    h,
+                    t,
+                ));
+                if !folded && j != NONE {
+                    continue;
+                }
+                // The carry: an `addo`'s or `subo`'s flag extended, or the join of the link two before it.
                 let zt = b.insts[z as usize];
-                if zt.op != O_ZEXT || zt.ty != t.ty || (zt.a & (VPARAM | VFLAG)) != VFLAG {
+                let link = zt.op == O_OR && self.carry[z as usize] == CARRY_JOIN;
+                let lo = if link {
+                    z - 2
+                } else if zt.op == O_ZEXT && zt.ty == t.ty && (zt.a & (VPARAM | VFLAG)) == VFLAG {
+                    zt.a & ~VFLAG
+                } else {
                     continue;
-                }
-                let lo = zt.a & ~VFLAG;
+                };
                 let lt = b.insts[lo as usize];
-                let ht = b.insts[h as usize];
-                if lt.op != ast::pick(sub, O_SUBO, O_ADDO) || lt.aux == OV_SIGNED || lt.ty != t.ty || self.cnd[lo as usize] != 1 || self.pfold[lo as usize] || is_inst(
-                    ht.a,
-                ) && self.pfold[ht.a as usize] || is_inst(ht.b) && self.pfold[ht.b as usize] {
+                if lt.op != ast::pick(sub, O_SUBO, O_ADDO) || lt.aux == OV_SIGNED || lt.ty != t.ty || !link && (self.cnd[lo as usize] != 1 || self.pfold[lo as usize]) {
                     continue;
                 }
-                // Only `h` and the extension between the `addo` and the sum: no code between sets the flags.
-                let mut ok = lo < z && lo < h && z < i && h < i;
-                for j in lo + 1..i {
-                    ok = ok && (j == z || j == h);
+                if folded {
+                    let ht = b.insts[h as usize];
+                    if is_inst(ht.a) && self.pfold[ht.a as usize] || is_inst(ht.b) && self.pfold[ht.b as usize] {
+                        continue;
+                    }
+                }
+                // Between the carry and the sum: its parts, the link's extension, and loads and stores, which
+                // set no flags.
+                let mut ok = lo < z && z < i && (!folded || lo < h && h < i);
+                for k in lo + 1..i {
+                    ok = ok && (k == z || folded && k == h || k == zh || link && k == lo + 1 || flagless(b, k));
                 }
                 if ok {
                     self.pfold[z as usize] = true;
-                    self.pfold[h as usize] = true;
-                    self.carry[lo as usize] = CARRY_LO;
-                    self.carry[z as usize] = CARRY_PART;
-                    self.carry[h as usize] = CARRY_PART;
-                    self.carry[i as usize] = CARRY_ADC;
+                    if folded {
+                        self.pfold[h as usize] = true;
+                        self.carry[h as usize] = CARRY_PART;
+                    }
+                    if !link {
+                        // A link before it keeps its mark: it sets the flags this one reads.
+                        if self.carry[lo as usize] != CARRY_ADCS {
+                            self.carry[lo as usize] = CARRY_LO;
+                        }
+                        self.carry[z as usize] = CARRY_PART;
+                    }
+                    self.carry[i as usize] = ast::pick(j == NONE && !fl, CARRY_ADC, CARRY_ADCS);
+                    if j != NONE {
+                        self.pfold[i as usize + 1] = true;
+                        self.pfold[zh as usize] = true;
+                        self.carry[i as usize + 1] = CARRY_PART;
+                        self.carry[zh as usize] = CARRY_PART;
+                        self.carry[j as usize] = CARRY_JOIN;
+                        // A join only a test against 0 right after it reads: the test reads the flags (for
+                        // the branch right after it, which no longer folds it: `FOLD_CMP`).
+                        if self.count[j as usize] == 1 && self.zero_test(b, j + 1, j) {
+                            self.pfold[j as usize] = true;
+                            self.pfold[j as usize + 1] = false;
+                            self.carry[j as usize + 1] = CARRY_JOIN;
+                        }
+                    }
+                    for k in lo + 1..i {
+                        if self.carry[k as usize] == CARRY_NONE {
+                            self.carry[k as usize] = CARRY_GAP;
+                        }
+                    }
                     if (self.fold_ops & FOLD_LDOP) != 0 {
-                        self.carry_load(b, lo, lo);
-                        self.carry_load(b, h, i);
+                        if !link && self.carry[lo as usize] == CARRY_LO {
+                            self.carry_load(b, lo, lo);
+                        }
+                        if folded {
+                            self.carry_load(b, h, i);
+                        }
                     }
                     break;
                 }
             }
         }
+    }
+
+    // The join of the carry of sum or difference `i` of `b` (an unsigned `addo`, `subo` when `sub`, of 32
+    // or 64 bits) with the carry of its folded sum: instruction `i + 2`, the `or` of two extensions of the
+    // flags, `i + 1` the extension of `i`'s; NONE when none.
+    const fn join_of(self: &Self, b: &Body, i: u32, sub: bool) u32 {
+        let t = b.insts[i as usize];
+        let bits = type_bits(t.ty, 8);
+        if t.op != ast::pick(sub, O_SUBO, O_ADDO) || t.aux == OV_SIGNED || self.cnd[i as usize] != 1 || !is_int(t.ty) || bits != 32 && bits != 64 || i as usize + 2 >= b.insts.len() {
+            return NONE;
+        }
+        let e = b.insts[i as usize + 1];
+        let j = b.insts[i as usize + 2];
+        if e.op != O_ZEXT || e.a != (VFLAG | i) || e.ty != t.ty || self.count[i as usize + 1] != 1 || self.pfold[i as usize + 1] || j.op != O_OR || j.ty != t.ty || self.pfold[i as usize + 2] || j.a != i + 1 && j.b != i + 1 {
+            return NONE;
+        }
+        return i + 2;
+    }
+
+    // Whether the carry of sum or difference `i` of `b` (an unsigned `addo`, `subo` when `sub`, of 32 or 64
+    // bits) is only extended, by instruction `i + 1` of one use: the next link of a chain takes it.
+    const fn flag_link(self: &Self, b: &Body, i: u32, sub: bool) bool {
+        let t = b.insts[i as usize];
+        let bits = type_bits(t.ty, 8);
+        if t.op != ast::pick(sub, O_SUBO, O_ADDO) || t.aux == OV_SIGNED || self.cnd[i as usize] != 1 || !is_int(t.ty) || bits != 32 && bits != 64 || i as usize + 1 >= b.insts.len() {
+            return false;
+        }
+        let e = b.insts[i as usize + 1];
+        return e.op == O_ZEXT && e.a == (VFLAG | i) && e.ty == t.ty && self.count[i as usize + 1] == 1 && !self.pfold[i as usize + 1];
+    }
+
+    // Whether instruction `k` of `b` compares `v` with 0 for (in)equality, and no fold takes it but the
+    // branch right after it, its one use (`FOLD_CMP`).
+    const fn zero_test(self: &Self, b: &Body, k: u32, v: Value) bool {
+        if k as usize + 1 >= b.insts.len() {
+            return false;
+        }
+        let n = b.insts[k as usize + 1];
+        if self.pfold[k as usize] && (n.op != O_BR || n.a != k || self.count[k as usize] != 1) {
+            return false;
+        }
+        let t = b.insts[k as usize];
+        let z = ast::pick(t.a == v, t.b, t.a);
+        return t.op == O_ICMP && (t.aux == C_EQ || t.aux == C_NE) && (t.a == v || t.b == v) && is_inst(z) && b.insts[z as usize].op == O_ICONST && b.insts[z as usize].a == 0 && b.insts[z as usize].b == 0;
+    }
+
+    // Whether `e` extends to `t`'s type the flag of `h`, a sum or difference of `t`'s kind, unsigned and of
+    // its type, whose flag only `e` reads, and `e` has one use.
+    const fn flag_ext(self: &Self, b: &Body, e: Value, h: u32, t: Inst) bool {
+        if !is_inst(e) || self.count[e as usize] != 1 || self.pfold[e as usize] {
+            return false;
+        }
+        let et = b.insts[e as usize];
+        let ht = b.insts[h as usize];
+        return et.op == O_ZEXT && et.a == (VFLAG | h) && et.ty == t.ty && ht.op == ast::pick(
+            t.op == O_SUBO,
+            O_SUBO,
+            O_ADDO,
+        ) && ht.aux != OV_SIGNED && ht.ty == t.ty && self.cnd[h as usize] == 1;
     }
 
     // `FOLD_LDOP` for the `add` and `adc` of a sum with a carry (`carries`): an operand of sum or difference
@@ -5711,7 +6093,10 @@ extend Live {
         if o == O_LOAD {
             return ta == v;
         }
-        if self.carry.len() == b.insts.len() && self.carry[l as usize] == CARRY_ADC {
+        if self.carry.len() == b.insts.len() && (self.carry[l as usize] == CARRY_ADC || self.carry[l as usize] == CARRY_ADCS) {
+            if adc_word(b, &self.carry, l) == v {
+                return true;
+            }
             // The folded high sum is one of the two operands.
             for q in 0..2u32 {
                 let h = ast::pick(q == 0, t.a, t.b);
@@ -6573,6 +6958,48 @@ const BACK_SCAN: u32 = 32;
 // `Live.sole`: two or more instructions read the parameter.
 const READERS: u32 = 0xFFFFFFFE;
 
+// `Spans.blk`: the slot's accesses are in two blocks or more.
+const SPAN_BLOCKS: u32 = 0xFFFFFFFE;
+
+// `Live::place_slots`' scratch, reused from body to body.
+struct Spans {
+    of: Vector<u32>, // per instruction, the slot whose address it is (a `slotaddr`, `ptradd`s from one), else NONE
+    pos: Vector<u32>, // per instruction, where it runs: a folded or sunk one where its reader does
+    blk: Vector<u32>, // per slot, the block of its accesses (NONE: none, SPAN_BLOCKS: two or more)
+    first: Vector<u32>, // per slot, where its first access runs
+    last: Vector<u32>, // per slot, where its last access runs
+    own: Vector<bool>, // per slot, whether it takes bytes of its own: its address goes elsewhere, or a read is first
+    order: Vector<u64>, // the slots that share: first access << 32 | slot
+    live: Vector<u64>, // the spans placed in the current block that may still hold a value: last << 32 | slot
+    us: Vector<Value>,
+}
+
+extend Spans {
+    // An access of the slot address `v` (if one) in block `k` at `p`; a write when `w`.
+    const fn access(self: &mut Self, v: Value, k: u32, p: u32, w: bool) {
+        if !is_inst(v) || self.of[v as usize] == NONE {
+            return;
+        }
+        let s = self.of[v as usize] as usize;
+        if self.blk[s] == NONE {
+            self.blk[s] = k;
+            self.first[s] = p;
+            self.own[s] = self.own[s] || !w;
+        } else if self.blk[s] != k {
+            self.blk[s] = SPAN_BLOCKS;
+        }
+        self.first[s] = self.first[s].min(p);
+        self.last[s] = self.last[s].max(p);
+    }
+
+    // A use of `v` other than an access: a slot address it is goes where the spans cannot follow it.
+    const fn escape(self: &mut Self, v: Value) {
+        if is_inst(v) && self.of[v as usize] != NONE {
+            self.own[self.of[v as usize] as usize] = true;
+        }
+    }
+}
+
 /// `op_flags` bits: the body holds an `O_RETADDR`, an `O_VASTART`, an `O_ASM`, an `O_SYS`.
 pub(package) const OP_RETADDR: u8 = 1;
 pub(package) const OP_VASTART: u8 = 2;
@@ -6961,6 +7388,71 @@ pub(package) const fn rmw_load(b: &Body, folded: &Vector<bool>, t: Inst) Value {
 const fn writes_mem(t: Inst) bool {
     let op = t.op;
     return op == O_STORE || op == O_CALL || op == O_CALLIND || op == O_MEMCPY || op == O_MEMSET || op >= O_ALOAD && op <= O_FENCE || op == O_ASM || op == O_SYS || op == O_VASTART || op == O_VAARG;
+}
+
+/// The words `(lo, hi)` that i128 `or` `i` of `b` joins (`FOLD_PAIR`, `folded` the folds), `(VNONE, VNONE)`
+/// when it is no folded join.
+pub(package) const fn pair_join(b: &Body, folded: &Vector<bool>, i: u32) (Value, Value) {
+    let t = b.insts[i as usize];
+    if t.op != O_OR || t.ty != T_I128 || !is_inst(t.a) || !is_inst(t.b) || !folded[t.a as usize] || !folded[t.b as usize] {
+        return (VNONE, VNONE);
+    }
+    let (s, z) = ast::pick(b.insts[t.a as usize].op == O_SHL, (t.a, t.b), (t.b, t.a));
+    return (b.insts[z as usize].a, b.insts[b.insts[s as usize].a as usize].a);
+}
+
+/// The i128 whose high word truncation `i` of `b` reads (`FOLD_PAIR`, `folded` the folds), VNONE when
+/// none.
+pub(package) const fn pair_high(b: &Body, folded: &Vector<bool>, i: u32) Value {
+    let t = b.insts[i as usize];
+    if t.op != O_TRUNC || !is_inst(t.a) || !folded[t.a as usize] || b.insts[t.a as usize].op != O_LSHR || b.insts[t.a as usize].ty != T_I128 {
+        return VNONE;
+    }
+    return b.insts[t.a as usize].a;
+}
+
+/// The word that sum or difference `i` of `b` with a carry (`CARRY_ADC`, `CARRY_ADCS`, `carry` the marks)
+/// adds the carry to, with 0, when no folded sum gives its operands; VNONE when one does.
+pub(package) const fn adc_word(b: &Body, carry: &Vector<u8>, i: u32) Value {
+    let t = b.insts[i as usize];
+    let mut x = VNONE;
+    for q in 0..2u32 {
+        let v = ast::pick(q == 0, t.a, t.b);
+        if is_inst(v) && carry[v as usize] == CARRY_PART && b.insts[v as usize].op != O_ZEXT {
+            return VNONE;
+        }
+        // The carry: an extension of a flag, or a chain's join.
+        let c = is_inst(v) && (carry[v as usize] == CARRY_PART || carry[v as usize] == CARRY_JOIN);
+        if !c && (q == 0 || t.op == O_ADD || t.op == O_ADDO) && x == VNONE {
+            x = v;
+        }
+    }
+    return x;
+}
+
+/// The link of join `i` of `b` (`CARRY_JOIN`): the sum two before a join, three before a join's test
+/// against 0; and whether the test is an equality (the carry's negation).
+pub(package) const fn join_link(b: &Body, i: u32) (u32, bool) {
+    let t = b.insts[i as usize];
+    if t.op == O_ICMP {
+        return (i - 3, t.aux == C_EQ);
+    }
+    return (i - 2, false);
+}
+
+// Whether instruction `k` of `b` sets no flags in the generators: a load or store, no volatile one, of an
+// integer of at most 8 bytes or a pointer, at an address no constant gives (`FOLD_ADC`'s gaps).
+const fn flagless(b: &Body, k: u32) bool {
+    let t = b.insts[k as usize];
+    if t.op != O_LOAD && t.op != O_STORE || (t.aux & MEM_VOLATILE) != 0 || is_inst(t.a) && b.insts[t.a as usize].op == O_ICONST || t.op == O_STORE && (t.b & VFLAG) != 0 {
+        return false;
+    }
+    let ty = if t.op == O_STORE {
+        b.type_of(t.b)
+    } else {
+        t.ty
+    };
+    return ty == T_PTR || is_int(ty) && ty != T_I128;
 }
 
 // Whether value `v` of `b` is an entry parameter of aggregate type (a pointer to its bytes), or the

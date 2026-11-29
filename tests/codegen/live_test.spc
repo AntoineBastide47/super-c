@@ -1203,3 +1203,93 @@ b0(v0: ptr, v1: i64):
     assert_eq(live.seen(1), 1);
     assert_eq(live.vix(b, 3), 3);
 }
+
+// The frame offsets of slots by their spans (`Live::place_slots`): a slot of each side of a branch, each
+// written then passed by value, shares bytes with the other (`s0`, `s1`); two live at once in one block
+// keep apart (`s0`, `s5`); one written past the last access of another and passed to a call that keeps no
+// pointer of it (`Sym.esc`) takes the other's bytes (`s3`, `s1`). A slot a call may keep a pointer of
+// (`s2`) and one read first (`s4`) take bytes of their own, below the others. In `g`, a slot read in a
+// second block through an offset from its address made in a block later in instruction order is read
+// there: it takes bytes of its own.
+@test
+fn slots_of_disjoint_spans_share_frame_bytes() {
+    let mut err = String::new();
+    let mut p = lparse::parse(
+        M"(lir ptr 8
+sym @f fn global
+sym @g fn global
+sym @take fn global ext
+sym @keep fn global ext
+sym @look fn global ext
+fn @f
+  layout l0 size 32 align 3 [0 i64, 8 i64, 16 i64, 24 i64]
+  sig (i64, i8) -> i64
+  slot s0 size 32 align 3
+  slot s1 size 32 align 3
+  slot s2 size 32 align 3
+  slot s3 size 32 align 3
+  slot s4 size 8 align 3
+  slot s5 size 32 align 3
+b0(v0: i64, v1: i8):
+  v2 = slotaddr s0
+  v3 = slotaddr s1
+  v4 = slotaddr s2
+  v5 = slotaddr s3
+  v6 = slotaddr s4
+  v7 = slotaddr s5
+  br v1, b1, b2
+b1:
+  store v0, v7 align 3
+  store v0, v2 align 3
+  call @take(v2) : (l0) -> void
+  call @take(v7) : (l0) -> void
+  ret v0
+b2:
+  store v0, v3 align 3
+  call @take(v3) : (l0) -> void
+  store v0, v4 align 3
+  call @look(v4) : (ptr) -> void
+  store v0, v5 align 3
+  call @keep(v5) : (ptr) -> void
+  v8 = load.i64 v6 align 3
+  store v8, v6 align 3
+  ret v8
+fn @g
+  layout l0 size 32 align 3 [0 i64, 8 i64, 16 i64, 24 i64]
+  sig (i64) -> i64
+  slot s0 size 32 align 3
+  slot s1 size 32 align 3
+b0(v0: i64):
+  v1 = slotaddr s0
+  v2 = slotaddr s1
+  store v0, v1+8 align 3
+  jmp b2
+b1:
+  v3 = load.i64 v4 align 3
+  ret v3
+b2:
+  v4 = ptradd v1+8
+  store v0, v2 align 3
+  call @take(v2) : (l0) -> void
+  jmp b1
+)",
+        &mut err,
+    ).unwrap();
+    let keep = p.find_symbol("keep") as usize;
+    p.syms.index_mut(keep).esc = 0;
+    let b = &p.bodies[0];
+    let mut live = lv::Live::new();
+    live.run(b);
+    fill(&mut live.slot_al, b.slots.len(), 8);
+    let mut off = Vector::<u32>::new();
+    let end = live.place_slots(&p, b, 0, &mut off);
+    assert(off[2] == 0 && off[4] == 32, "the slots of their own bytes first, in slot order");
+    assert(off[5] == 40 && off[0] == 72, "two slots live at once in one block keep apart");
+    assert(off[1] == 40 && off[3] == 40, "the other block's slots, and one past another's span, share");
+    assert_eq(end, 104);
+    let g = &p.bodies[1];
+    live.run(g);
+    fill(&mut live.slot_al, g.slots.len(), 8);
+    assert_eq(live.place_slots(&p, g, 0, &mut off), 64);
+    assert(off[0] == 0 && off[1] == 32, "a slot read in two blocks keeps its bytes");
+}

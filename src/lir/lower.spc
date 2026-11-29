@@ -269,8 +269,7 @@ pub(package) struct Lower {
     escaped: Vector<bool>, // per local: its address escapes
     fresh: u32, // the local whose storage the block's last statement makes live (NONE: none)
     order: Vector<u32>, // the reachable core blocks in reverse postorder
-    temps_free: Vector<u64>, // free temporary slots: size << 40 | align_log2 << 32 | slot
-    temps_used: Vector<u64>, // the ones the current statement holds
+    opt: bool, // the LIR optimizer runs on the body (`loader::Package::lir_opt`)
     ret_off: Vector<u32>, // per result of a multi-value body: its offset in the result memory
     str_len: u64, // the length of the string `str_data` placed last
     hint: TyI, // the type an untyped constant operand takes: its destination's
@@ -363,8 +362,7 @@ extend Lower {
             escaped: Vector::<bool>::new(),
             fresh: NONE,
             order: Vector::<u32>::new(),
-            temps_free: Vector::<u64>::new(),
-            temps_used: Vector::<u64>::new(),
+            opt: false,
             ret_off: Vector::<u32>::new(),
             str_len: 0,
             hint: TyI { cls: VC_ZST, mty: T_NONE, size: 0, align: 1 },
@@ -796,6 +794,12 @@ extend Lower {
         return Lower::p(c).modules.at(dm as usize).source.as_str().slice(sp.start as usize, sp.end as usize);
     }
 
+    // Whether `(m, t)` is std's `Int<128>` or `UInt<128>`.
+    fn int128(self: &mut Self, c: &mut cbe::CEmit, m: ModuleId, t: TypeId) bool {
+        let (gm, gt) = self.grounded(c, m, t);
+        return c.mg.c128_kind(gm, gt) != 0;
+    }
+
     // The layout record of memory type `ti` of `(m, t)` in the body's pool: its size, alignment and,
     // up to 64 bytes, its scalar leaves.
     // The signature type of a parameter of memory class `ti` of `(m, t)`: an array passes as a pointer to
@@ -1026,6 +1030,13 @@ extend Lower {
         let mut rm = m;
         let mut rt = t;
         let y = Lower::resolved(c, m, t, &mut rm, &mut rt);
+        if depth == 0 && ti.size == 16 && self.int128(c, rm, rt) {
+            // `i128` and `u128` pass as C's 128-bit integer (`abi::int128`), as every C signature spells
+            // them (`Mangler::param_ctype`); an aggregate that holds one passes as the aggregate of its
+            // limbs, as its C struct does.
+            out.push((off, T_I128));
+            return true;
+        }
         if y.kind == TypeKind::TYPE_BUILTIN {
             // c32, c64: two floats; va_list: pointers.
             let bt = unsafe y.as_data.builtin;
@@ -1663,7 +1674,7 @@ extend Lower {
 }
 
 // A lowering's reused buffers of the steps of one body (`call_term`, `cfg`, `share_plan`, `entry`, `finish`,
-// `body_i`, `layout_of`), each emptied or refilled where it is used.
+// `body_i`, `layout_of`, `aggregate`), each emptied or refilled where it is used.
 struct LScratch {
     pub(package) lmap: Vector<u32>, // `Body::compact_lines`'s scratch
     // `call_term`'s and `emit_call`'s buffers, reused from call to call.
@@ -1694,6 +1705,7 @@ struct LScratch {
     pub(package) bi_mem: Vector<bool>, // `body_i`'s: per local, whether it needs memory (`scan`)
     pub(package) lo_leaves: Vector<(u32, u8)>, // `layout_of`'s
     pub(package) fls: Vector<Vector<FieldAt>>, // member lists given back (`take_fields`)
+    pub(package) ag_ord: Vector<u64>, // `aggregate`'s members as `offset << 32 | index`
 }
 
 extend LScratch {
@@ -1722,6 +1734,7 @@ extend LScratch {
             bi_mem: Vector::<bool>::new(),
             lo_leaves: Vector::<(u32, u8)>::new(),
             fls: Vector::<Vector<FieldAt>>::new(),
+            ag_ord: Vector::<u64>::new(),
         };
     }
 }
@@ -1984,8 +1997,6 @@ extend Lower {
         }
     }
 
-    // IN_VOLATILE_STORE(p, v): `v` written where `p` points with volatile accesses. A zero-sized value
-    // has no bytes to write.
     // Inline assembly (`O_ASM`): each output goes through its place's address, or a temporary slot
     // for a value local (written back after); each input is its value. The texts become messages.
     fn asm_stmt(self: &mut Self, c: &mut cbe::CEmit, b: &irc::CoreBody, rv: irc::Rvalue) bool {
@@ -2073,6 +2084,8 @@ extend Lower {
         return true;
     }
 
+    // IN_VOLATILE_STORE(p, v): `v` written where `p` points with volatile accesses. A zero-sized value
+    // has no bytes to write.
     fn volatile_store(self: &mut Self, c: &mut cbe::CEmit, b: &irc::CoreBody, rv: irc::Rvalue) bool {
         let vop = b.oper_pool[(rv.a + 1) as usize];
         let mut vi = TyI { cls: 0 };
@@ -2489,8 +2502,7 @@ extend Lower {
         self.loc = 0;
         self.ret_ptr = VNONE;
         self.env = VNONE;
-        self.temps_free.truncate(0);
-        self.temps_used.truncate(0);
+        self.opt = false;
         self.upack.clear_keeping(KEEP_SLOTS);
         self.uoffs.truncate(0);
     }
@@ -2505,6 +2517,7 @@ extend Lower {
         noret: bool,
     ) bool {
         self.reset(b.module);
+        self.opt = Lower::p(c).lir_opt;
         self.bm = b.module;
         self.noret = noret;
         self.file = self.file_of(c, b.module);
@@ -3409,7 +3422,7 @@ extend Lower {
 
     // Per local of `b`, the local whose slot it takes (itself, NONE: its own): locals whose storage the core
     // body's markers bound (`ST_STORAGE_LIVE` to `ST_STORAGE_DEAD`, a scope's user locals) share one slot
-    // of their size and alignment when no point holds two of them live, as the statement temporaries do.
+    // of their size and alignment when no point holds two of them live.
     // The markers' liveness follows every edge, so a local stays live on every path its storage does
     // (a cleanup path too). A local a drop reads (`dropped`) is none of them: its drop runs past its
     // marker. At most SHARE_MAX of them, in local order.
@@ -3582,31 +3595,6 @@ extend Lower {
         return self.inst(O_SLOTADDR, T_PTR, 0, s, VNONE, VNONE);
     }
 
-    // A temporary slot of `ti` for the statement being lowered; its address is computed here.
-    fn temp(self: &mut Self, ti: TyI) Value {
-        let key = ti.size as u64 << 40 | log2(ti.align) as u64 << 32;
-        let mut s = NONE;
-        for k in 0..self.temps_free.len() {
-            if (self.temps_free[k] & 0xFFFFFFFF00000000) == key {
-                s = self.temps_free[k] as u32;
-                self.temps_free.swap_remove(k);
-                break;
-            }
-        }
-        if s == NONE {
-            s = self.b.slot(ast::pick(ti.size == 0, 1u32, ti.size), log2(ti.align) as u8);
-        }
-        self.temps_used.push(key | s as u64);
-        return self.inst(O_SLOTADDR, T_PTR, 0, s, VNONE, VNONE);
-    }
-
-    fn release_temps(self: &mut Self) {
-        for k in 0..self.temps_used.len() {
-            self.temps_free.push(self.temps_used[k]);
-        }
-        self.temps_used.truncate(0);
-    }
-
     // The result memory of results `tys`: its layout in the pool, the offsets in `ret_off`; NONE when
     // every result is zero-sized.
     fn pack(self: &mut Self, c: &mut cbe::CEmit, m: ModuleId, tys: &Vector<TypeId>) u32 {
@@ -3628,7 +3616,8 @@ extend Lower {
             any = true;
             off = round_up(off, ti.align);
             self.ret_off.push(off);
-            known = known && (leaves.len() > 16 || self.leaves(c, m, tys[r], off, &mut leaves, 0));
+            // A member of the pack, as a field of its C struct (`leaves`' depth 1).
+            known = known && (leaves.len() > 16 || self.leaves(c, m, tys[r], off, &mut leaves, 1));
             off += ti.size;
             al = ast::pick(ti.align > al, ti.align, al);
         }
@@ -4300,11 +4289,11 @@ extend Lower {
             }
             // A scalar place standing for memory of its size (a vector read as its array).
             let v = self.read(c, p);
-            let t = self.temp(ti);
+            let t = self.new_slot(ti);
             self.store(v, t, 0, false);
             return t;
         }
-        let t = self.temp(ti);
+        let t = self.new_slot(ti);
         return ast::pick(!self.const_into(c, b, op.data, t, ti), VNONE, t);
     }
 
@@ -6540,7 +6529,8 @@ extend Lower {
             self.give_fields(fl);
             return true;
         }
-        // Struct and tuple members in declaration order; an omitted member is 0.
+        // Struct and tuple members by offset, as the code generators pair a store only with the next one
+        // (no operand reads `dst`: `direct`); an omitted member is 0.
         let mut holes = rv.b != fl.len() as u32;
         for i in 0..rv.b {
             holes = holes || b.oper_pool[(rv.a + i) as usize] == irc::IR_NONE;
@@ -6548,9 +6538,15 @@ extend Lower {
         if holes {
             self.memset0(dst, ti.size);
         }
-        for i in 0..rv.b {
+        self.ls.ag_ord.truncate(0);
+        for i in 0..rv.b.min(fl.len() as u32) {
+            self.ls.ag_ord.push(fl[i as usize].off as u64 << 32 | i as u64);
+        }
+        self.ls.ag_ord.sort();
+        for k in 0..self.ls.ag_ord.len() {
+            let i = self.ls.ag_ord[k] as u32;
             let opid = b.oper_pool[(rv.a + i) as usize];
-            if opid == irc::IR_NONE || i as usize >= fl.len() {
+            if opid == irc::IR_NONE {
                 continue;
             }
             let f = fl[i as usize];
@@ -6636,7 +6632,7 @@ extend Lower {
             return false;
         }
         let pi = self.ptr_int();
-        let cnt = self.temp(TyI { cls: VC_SCALAR, mty: pi, size: self.pkg.ptr_bytes, align: self.pkg.ptr_bytes });
+        let cnt = self.new_slot(TyI { cls: VC_SCALAR, mty: pi, size: self.pkg.ptr_bytes, align: self.pkg.ptr_bytes });
         let first = self.iconst(pi, (!scalar) as u64);
         self.store(first, cnt, 0, false);
         let head = self.block();
@@ -7195,7 +7191,7 @@ extend Lower {
                 v = self.load(ei.mty, p, 0, false);
                 t = ei.mty;
             } else {
-                v = self.temp(ei);
+                v = self.new_slot(ei);
                 self.memcpy(v, p, ei.size);
                 t = self.param_sig(c, rm, y.as_data.elem, ei);
             }
@@ -7240,7 +7236,7 @@ extend Lower {
                 if op.kind == irc::OP_MOVE && pl.proj_len == 0 && self.li[pl.base as usize].kind == LK_MEM && !self.escaped[pl.base as usize] && pl.base >= b.returns + b.args {
                     v = self.li[pl.base as usize].addr;
                 } else {
-                    v = self.temp(ti);
+                    v = self.new_slot(ti);
                     if !self.operand_into(c, b, opid, v, ti) {
                         return false;
                     }
@@ -7286,7 +7282,7 @@ extend Lower {
         } else if ti.cls == VC_MEM {
             out = dst;
             if out == VNONE {
-                out = self.temp(ti);
+                out = self.new_slot(ti);
             }
             ret = AGG | self.layout_of(c, m, t, ti);
             all.push(out);
@@ -7319,7 +7315,6 @@ extend Lower {
                 }
                 return false;
             }
-            self.release_temps();
         }
         self.loc = self.loc_at(c, bb.term.span.start);
         self.fresh = NONE;
@@ -7330,7 +7325,6 @@ extend Lower {
             }
         }
         let ok = self.term(c, b, blk, bb.term);
-        self.release_temps();
         if !ok && self.dbg {
             eprint("lir-debug at bb{} terminator\n", blk);
         }
@@ -7429,7 +7423,7 @@ extend Lower {
         if self.direct(b, s.place, s.rvalue) {
             return self.rvalue_into(c, b, s.rvalue, p.addr, ti, pty);
         }
-        let t = self.temp(ti);
+        let t = self.new_slot(ti);
         if !self.rvalue_into(c, b, s.rvalue, t, ti, pty) {
             return false;
         }
@@ -7489,7 +7483,7 @@ extend Lower {
         self.write_var(self.spc, m);
         let z = self.zero(T_I32);
         let r = if cancel {
-            let t = self.temp(TyI { cls: VC_SCALAR, mty: T_I32, size: 4, align: 4 });
+            let t = self.new_slot(TyI { cls: VC_SCALAR, mty: T_I32, size: 4, align: 4 });
             self.store(z, t, 0, false);
             t
         } else {
@@ -7943,7 +7937,7 @@ extend Lower {
             }
             // One element at a time, the counter in memory.
             let pi = self.ptr_int();
-            let cnt = self.temp(TyI { cls: VC_SCALAR, mty: pi, size: pb, align: pb });
+            let cnt = self.new_slot(TyI { cls: VC_SCALAR, mty: pi, size: pb, align: pb });
             let z = self.zero(pi);
             self.store(z, cnt, 0, false);
             let head = self.block();
@@ -8234,11 +8228,12 @@ extend Lower {
                 let pl = b.places[dp as usize];
                 // A local whose storage just became live holds no value an escaped pointer may read.
                 let unseen = !self.escaped[pl.base as usize] || self.fresh == pl.base;
+                // A result in registers comes in words (`result_words`): the call writes a temporary.
                 if pl.proj_len == 0 && unseen && self.li[pl.base as usize].kind == LK_MEM && !Lower::moved_arg(
                     b,
                     &t,
                     pl.base,
-                ) {
+                ) && !self.word_result(c, b.module, dty, ti, fv != VNONE || ext) {
                     dst = dplace.addr;
                 }
             }
@@ -8261,7 +8256,7 @@ extend Lower {
                     size: self.b.pool[lt as usize],
                     align: 1u32 << self.b.pool[lt as usize + 1],
                 };
-                let tmp = self.temp(pti);
+                let tmp = self.new_slot(pti);
                 args.push(tmp);
                 let sg = self.b.signature(tys[0..tys.len()], nfixed, variadic, AGG | lt);
                 let at = self.b.pool_list(args[0..args.len()]);
@@ -8328,7 +8323,11 @@ extend Lower {
                 return false;
             }
         } else if t.dests_len == 1 && ti.cls == VC_MEM && r != dst {
-            self.memcpy(dplace.addr, r, ti.size);
+            if self.word_result(c, b.module, dty, ti, fv != VNONE || ext) {
+                self.result_words(ti, dplace.addr, r);
+            } else {
+                self.memcpy(dplace.addr, r, ti.size);
+            }
         }
         // A C function the standard declares `_Noreturn` ends the path.
         if ext && fv == VNONE && (nm == "abort" || nm == "exit" || nm == "_Exit" || nm == "quick_exit") {
@@ -8337,6 +8336,58 @@ extend Lower {
         }
         self.after_call(c, t);
         return true;
+    }
+
+    // Whether the target returns a call's aggregate result `(m, t)` (`ti`) in registers whose words the code
+    // generators take as values: integer registers (`Package.ret_regs`, `c_ret_regs` for a call under C's
+    // convention, `cconv`; its leaves integers or pointers) of 1, 2, 4 or 8 bytes each, or a vector register
+    // of std's 128-bit integer, whose 8-byte halves they move (`codegen::place::half_part`). The call writes
+    // it into a temporary and `result_words` copies it. Only for the optimizer (`opt`), which promotes the
+    // copy's slots; a build without it copies the memory.
+    fn word_result(self: &mut Self, c: &mut cbe::CEmit, m: ModuleId, t: TypeId, ti: TyI, cconv: bool) bool {
+        if !self.opt {
+            return false;
+        }
+        if cconv && ti.size > self.pkg.c_ret_regs && !(ti.size == 16 && self.int128(c, m, t)) {
+            return false;
+        }
+        if ti.size == 0 || ti.size > self.pkg.ret_regs {
+            return false;
+        }
+        for w in 0..(ti.size + 7) / 8 {
+            let n = (ti.size - 8 * w).min(8);
+            if (n & n - 1) != 0 {
+                return false;
+            }
+        }
+        let l = self.layout_of(c, m, t, ti) as usize;
+        let nl = self.b.pool[l + 2] as usize;
+        for q in 0..nl {
+            let lt = self.b.pool[l + 4 + 2 * q] as u8;
+            if !is_int(lt) && lt != T_PTR {
+                return false;
+            }
+        }
+        return nl != 0;
+    }
+
+    // The copy of a call's aggregate result (`ti`, `word_result`) from its temporary `src` to `dst`: one load
+    // and one store per word, no copy of memory. The optimizer reads each word from its register
+    // (`lir::opt` `res_chunk`), and promotes `dst` when it is a slot: a word that goes on to the body's own
+    // result before its return goes into the result's register (`ret_chunks`).
+    fn result_words(self: &mut Self, ti: TyI, dst: Value, src: Value) {
+        // The loads right after the call, which the code generators take from its registers
+        // (`codegen::place::result_loads`), then the stores. A word wider than the result's alignment: an
+        // access of no alignment.
+        let mut ws = [VNONE, VNONE];
+        for w in 0..(ti.size + 7) / 8 {
+            let n = (ti.size - 8 * w).min(8);
+            ws[w as usize] = self.load(int_type(n), src, 8 * w, ti.align < n);
+        }
+        for w in 0..(ti.size + 7) / 8 {
+            let n = (ti.size - 8 * w).min(8);
+            self.store(ws[w as usize], dst, 8 * w, ti.align < n);
+        }
     }
 
     // An intrinsic that only loads or stores one vector (`intrin::mem_form`) as that load or store, with
@@ -8366,7 +8417,7 @@ extend Lower {
             if tb <= asz {
                 *out = self.load(ti.mty, a[0], 0, false);
             } else {
-                let s = self.temp(TyI { cls: VC_MEM, mty: T_NONE, size: tb, align: 16 });
+                let s = self.new_slot(TyI { cls: VC_MEM, mty: T_NONE, size: tb, align: 16 });
                 self.store(self.zero(ti.mty), s, 0, false);
                 self.memcpy(s, a[0], asz);
                 *out = self.load(ti.mty, s, 0, false);
@@ -8386,7 +8437,7 @@ extend Lower {
                 *out = self.vop((irc::OP_SIMD + irc::SIMD_LOW_HALF as u32) as u16, ti.mty, [a[0]], VNONE);
             } else {
                 let big = ast::pick(fb > tb, from, ti.mty);
-                let s = self.temp(
+                let s = self.new_slot(
                     TyI { cls: VC_MEM, mty: T_NONE, size: type_bytes(big, self.pkg.ptr_bytes), align: 16 },
                 );
                 if tb > fb {
@@ -8484,7 +8535,7 @@ extend Lower {
             *out = self.load(ti.mty, at, 0, true);
             return true;
         }
-        let s = self.temp(TyI { cls: VC_MEM, mty: T_NONE, size: ti.size, align: ti.align });
+        let s = self.new_slot(TyI { cls: VC_MEM, mty: T_NONE, size: ti.size, align: ti.align });
         for j in 0..n {
             let mut v = a[j];
             if self.vty(v) != lt {
@@ -8624,16 +8675,18 @@ extend Lower {
             return true;
         }
         if n == 7 && (name == "sc_i128_add" || name == "sc_i128_sub") {
-            // Limb by limb: the carry (borrow) of the low limbs into the high ones, out of either.
+            // Limb by limb: the carry (borrow) of the low limbs into the high ones, out of either, joined as
+            // the native backends read a carry chain (`codegen::live::FOLD_ADC`).
             let op = ast::pick(name == "sc_i128_add", O_ADDO, O_SUBO);
             let lo = self.inst(op, T_I64, 0, a[0], a[2], VNONE);
-            let hi0 = self.inst(op, T_I64, 0, a[1], a[3], VNONE);
             let c0 = self.inst(O_ZEXT, T_I64, 0, VFLAG | lo, VNONE, VNONE);
+            let hi0 = self.inst(op, T_I64, 0, a[1], a[3], VNONE);
+            let ch = self.inst(O_ZEXT, T_I64, 0, VFLAG | hi0, VNONE, VNONE);
             let hi = self.inst(op, T_I64, 0, hi0, c0, VNONE);
-            let c = self.arith(O_OR, VFLAG | hi0, VFLAG | hi);
+            let c = self.arith(O_OR, ch, self.inst(O_ZEXT, T_I64, 0, VFLAG | hi, VNONE, VNONE));
             self.store(lo, a[4], 0, false);
             self.store(hi, a[5], 0, false);
-            self.store(self.inst(O_ZEXT, T_I64, 0, c, VNONE, VNONE), a[6], 0, false);
+            self.store(c, a[6], 0, false);
             return true;
         }
         if n == 8 && name == "sc_i128_mul" {
@@ -8832,7 +8885,7 @@ extend Lower {
         }
         let mut rslot = VNONE;
         if dti.cls == VC_SCALAR {
-            rslot = self.temp(dti);
+            rslot = self.new_slot(dti);
         }
         if sk && fk {
             if !self.atomic(c, b, t, v, so, fo, rslot, dti.mty) {
@@ -11068,7 +11121,8 @@ extend Lower {
     }
 
     // Copy forwarding: a slot S whose uses are all in one block, each a load, a store, a copy or a fill
-    // through its address, and whose last use copies it whole into slot D, becomes D, and the copy goes,
+    // through its address, and whose last use copies it whole into slot D (all of D, or its start: an
+    // aggregate's first field), becomes D, and the copy goes,
     // when nothing uses D between S's first use and the copy and, when D's address goes further,
     // nothing there reads or writes memory through another address. A value built in temporaries and
     // moved into its variable then fills the variable's slot alone. Whether a copy went.
@@ -11185,7 +11239,7 @@ extend Lower {
         let d = self.slot_rep(self.td.smap[t.a as usize]) as usize;
         let sl = self.slot_rep(self.td.smap[t.b as usize]) as usize;
         let first = ast::pick(self.td.sfirst[sl] == NONE, i, self.td.sfirst[sl]);
-        let ok = sl != d && !self.td.sesc[sl] && self.td.sblk[sl] == k && self.td.sseen[sl] + 1 == self.td.snuse[sl] && self.b.slots[sl].size as u64 == n && self.b.slots[d].size as u64 == n && !(self.td.slastb[d] == k && self.td.slast[d] >= first) && (!self.td.sesc[d] || opaque == NONE || opaque < first);
+        let ok = sl != d && !self.td.sesc[sl] && self.td.sblk[sl] == k && self.td.sseen[sl] + 1 == self.td.snuse[sl] && self.b.slots[sl].size as u64 == n && self.b.slots[d].size as u64 >= n && !(self.td.slastb[d] == k && self.td.slast[d] >= first) && (!self.td.sesc[d] || opaque == NONE || opaque < first);
         if !ok {
             return false;
         }
@@ -11689,7 +11743,7 @@ extend Lower {
             let _ = self.inst(O_CALL, T_NONE, 0, k, sg, at);
             return self.sentinel(c, m, ty);
         }
-        let slot = self.temp(ti);
+        let slot = self.new_slot(ti);
         if ti.cls == VC_SCALAR {
             let sg = self.b.signature(none, 0, false, ret_code(c, m, ty, ti.mty));
             let at = self.b.pool_list(nv);
@@ -11856,7 +11910,7 @@ extend Lower {
             let _ = self.inst(O_RET, T_NONE, 0, ast::pick(ri.cls == VC_SCALAR, r, VNONE), VNONE, VNONE);
             return true;
         }
-        let e = self.temp(env);
+        let e = self.new_slot(env);
         let mut q: usize = 0;
         for k in 0..pts.len() {
             let ti = tis[k];
@@ -12119,10 +12173,10 @@ extend Lower {
                 a = self.sentinel(c, am, at);
             } else if ai.cls == VC_SCALAR {
                 let v = self.call_sym(&ds, none, nt, sig_code(ai.mty, Lower::signed(c, am, at)));
-                a = self.temp(ai);
+                a = self.new_slot(ai);
                 self.store(v, a, 0, false);
             } else {
-                a = self.temp(ai);
+                a = self.new_slot(ai);
                 let sr: []Value = [a];
                 let _ = self.call_sym(&ds, sr, nt, AGG | self.layout_of(c, am, at, ai));
             }
@@ -12385,7 +12439,7 @@ extend Lower {
             leaves.push((pb, pi));
             leaves.push((2 * pb, pi));
             let lt = self.layout(3 * pb, al, &leaves);
-            let vec = self.temp(TyI { cls: VC_MEM, mty: T_NONE, size: 3 * pb, align: pb });
+            let vec = self.new_slot(TyI { cls: VC_MEM, mty: T_NONE, size: 3 * pb, align: pb });
             let zero = self.iconst(pi, 0);
             for k in 0..3u32 {
                 self.store(zero, vec, k * pb, false);
@@ -12407,7 +12461,7 @@ extend Lower {
             self.store(buf, vec, 0, false);
             self.store(n, vec, pb, false);
             self.store(n, vec, 2 * pb, false);
-            let islot = self.temp(TyI { cls: VC_SCALAR, mty: pi, size: pb, align: pb });
+            let islot = self.new_slot(TyI { cls: VC_SCALAR, mty: pi, size: pb, align: pb });
             self.store(zero, islot, 0, false);
             let lp = self.block();
             let el = self.edge(lp, NONE, NONE);
