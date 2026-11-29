@@ -22097,6 +22097,472 @@ const fn magic(d: u64, bits: u32) (u64, u32, bool) {
     return (m as u64, l - 1, true);
 }
 
+// ---- The divisions by a constant, proved ----
+
+// Over `int`: `magic`'s two forms and `smagic`'s multiplier give the quotient of every dividend of the type;
+// the lemmas restate each function's quantities and tests (`2^p` as `p`, `2^(W-1)` as `h`) and the
+// instructions `divide` and `divide_signed` emit (`mulhu`, `mulhs` and the shifts as floors, `fdiv`).
+
+// `magic`'s `l = 64 - lzcnt(d - 1)`: `2^(l - 1) < d < 2^l` for `d` at least 3 and no power of two.
+lemma l_holds(d: u64)
+    requires d >= 3 && (d & d - 1) != 0
+    ensures 64 - (d - 1).leading_zeros() as u64 >= 2
+    ensures 1u64 << 63 - (d - 1).leading_zeros() as u64 < d
+    ensures (d - 1).leading_zeros() as u64 == 0 || d < 1u64 << 64 - (d - 1).leading_zeros() as u64
+{}
+
+// A shift of 1 is the power of two.
+lemma shl_pow2(k: u32)
+    requires k < 64
+    ensures (1u64 << k) as int == arith::pow2(k as nat)
+    decreases k
+{
+    if k > 0 {
+        shl_pow2(k - 1);
+        assert 1u64 << k == 2 * (1u64 << k - 1) by {};
+    }
+}
+
+// The core: a multiplier `m` with `m * d = p + e`, `0 <= e`, and `n * e < p` gives `n * m / p == n / d`.
+lemma mul_div(n: int, d: int, m: int, p: int, e: int)
+    requires d > 0 && p > 0 && n >= 0 && e >= 0
+    requires m * d == p + e && n * e < p
+    ensures n * m / p == n / d
+{
+    let q = n / d;
+    arith::div_mod(n, d);
+    // n * m * d == n * p + n * e
+    arith::mul_eq(n, m * d, p + e);
+    assert n * (p + e) == n * p + n * e by {};
+    assert n * m * d == n * (m * d) by {};
+    // q * p * d <= n * p
+    arith::mul_le(q * d, n, p);
+    assert q * p * d == q * d * p by {};
+    // n * p + n * e < (q + 1) * d * p
+    arith::mul_le(n + 1, (q + 1) * d, p);
+    assert (q + 1) * p * d == (q + 1) * d * p by {};
+    let x = n * m;
+    if x < q * p {
+        arith::mul_lt(x, q * p, d);
+    }
+    if x >= (q + 1) * p {
+        arith::mul_le((q + 1) * p, x, d);
+    }
+    arith::mod_unique(x, q, x - q * p, p);
+}
+
+// `magic`'s multiplier `ceil(p / d)`: at most `d - 1` past `p / d`.
+lemma ceil_holds(p: int, d: int)
+    requires p >= 0 && d > 0
+    ensures (p + d - 1) / d * d >= p && (p + d - 1) / d * d - p < d
+{
+    arith::div_mod(p + d - 1, d);
+}
+
+// `magic` without `add`: `m * d - 2^(bits + s)` in [0, 2^s] makes `mulhu(n, m) >> s` the quotient of
+// every `bits`-bit `n`.
+lemma magic_holds(n: int, d: int, m: int, bits: nat, s: nat)
+    requires d > 0 && n >= 0 && n < arith::pow2(bits)
+    requires m * d >= arith::pow2(bits + s) && m * d - arith::pow2(bits + s) <= arith::pow2(s)
+    ensures n * m / arith::pow2(bits + s) == n / d
+{
+    let e = m * d - arith::pow2(bits + s);
+    arith::pow2_add(bits, s);
+    arith::pow2_pos(s);
+    arith::mul_le(e, arith::pow2(s), n);
+    arith::mul_lt(n, arith::pow2(bits), arith::pow2(s));
+    assert e * n == n * e by {};
+    mul_div(n, d, m, arith::pow2(bits + s), e);
+}
+
+// A quotient of a quotient: `x / a / b == x / (a * b)`.
+lemma div_div(x: int, a: int, b: int)
+    requires x >= 0 && a > 0 && b > 0
+    ensures x / a / b == x / (a * b)
+{
+    let q1 = x / a;
+    let r1 = x % a;
+    arith::div_mod(x, a);
+    let q2 = q1 / b;
+    let r2 = q1 % b;
+    arith::div_mod(q1, b);
+    // x == q2 * (a * b) + (r2 * a + r1)
+    arith::mul_eq(a, q1, q2 * b + r2);
+    assert a * (q2 * b + r2) == q2 * (a * b) + r2 * a by {};
+    assert q1 * a == a * q1 by {};
+    arith::mul_le(r2, b - 1, a);
+    assert (b - 1) * a == a * b - a by {};
+    arith::mul_nonneg(r2, a);
+    arith::mod_unique(x, q2, r2 * a + r1, a * b);
+}
+
+// A sum with a multiple of `m`: its quotient by `m` gains the multiple's.
+lemma div_add(x: int, k: int, m: int)
+    requires x >= 0 && k >= 0 && m > 0
+    ensures (x + k * m) / m == x / m + k
+{
+    arith::div_mod(x, m);
+    arith::mod_unique(x + k * m, x / m + k, x % m, m);
+}
+
+// `magic` with `add`, `l = ceil(log2 d)` (`2^(l - 1) < d < 2^l`): its multiplier `m = 2^bits * (2^l -
+// d) / d + 1` fits `bits` bits, and `m + 2^bits` is `2^(bits + l) / d + 1`, which errs by `d - 2^(bits +
+// l) % d`, in [1, 2^l].
+lemma magic_add_mult(d: int, m: int, bits: nat, l: nat)
+    requires l >= 1 && arith::pow2(l - 1) < d && d < arith::pow2(l) && d < arith::pow2(bits)
+    requires m == arith::pow2(bits) * (arith::pow2(l) - d) / d + 1
+    ensures m < arith::pow2(bits)
+    ensures (m + arith::pow2(bits)) * d >= arith::pow2(bits + l) + 1
+    ensures (m + arith::pow2(bits)) * d - arith::pow2(bits + l) <= arith::pow2(l)
+{
+    let t = arith::pow2(bits);
+    let p = arith::pow2(bits + l);
+    arith::pow2_add(bits, l);
+    let a = t * (arith::pow2(l) - d);
+    assert a == p - t * d by {};
+    arith::div_mod(a, d);
+    arith::mod_unique(p, a / d + t, a % d, d);
+    // a < (t - 1) * d: 2 * t * d >= t * 2^l + 2 * t > t * 2^l + d.
+    assert arith::pow2(l) == 2 * arith::pow2(l - 1) by {};
+    arith::mul_le(arith::pow2(l) + 2, 2 * d, t);
+    if a / d >= t - 1 {
+        arith::mul_le(t - 1, a / d, d);
+    }
+}
+
+// A product by `m` below `t`, divided by `t`: at most the other factor.
+lemma mulhi_le(n: int, m: int, t: int)
+    requires n >= 0 && m >= 0 && m < t
+    ensures n * m / t <= n
+{
+    arith::mul_le(m, t, n);
+    arith::div_mod(n * m, t);
+    if n * m / t > n {
+        arith::mul_le(n + 1, n * m / t, t);
+    }
+}
+
+// Half the gap to `n` above `h`: `(n - h) / 2 + h == (n + h) / 2`.
+lemma half_gap(n: int, h: int)
+    requires 0 <= h && h <= n
+    ensures (n - h) / 2 + h == (n + h) / 2
+{
+    div_add(n - h, h, 2);
+}
+
+// `mulhu_quotient` with `add` for `t = 2^bits`, `u = 2^(l - 1)`: `h = mulhu(n, m)`, `((n - h) / 2 + h) >> (l
+// - 1)` is `n * (m + t) / (t * 2 * u)`, without wrapping: `h <= n`.
+lemma add_steps(n: int, m: int, t: int, u: int)
+    requires n >= 0 && m >= 0 && m < t && u > 0
+    ensures n * m / t <= n
+    ensures ((n - n * m / t) / 2 + n * m / t) / u == n * (m + t) / (t * 2 * u)
+{
+    mulhi_le(n, m, t);
+    half_gap(n, n * m / t);
+    arith::mul_nonneg(n, m);
+    div_add(n * m, n, t);
+    assert n * (m + t) == n * m + n * t by {};
+    arith::mul_nonneg(n, m + t);
+    div_div(n * (m + t), t, 2);
+    div_div(n * (m + t), t * 2, u);
+}
+
+lemma magic_add_steps(n: int, m: int, bits: nat, l: nat)
+    requires l >= 1 && n >= 0 && m >= 0 && m < arith::pow2(bits)
+    ensures n * m / arith::pow2(bits) <= n
+    ensures ((n - n * m / arith::pow2(bits)) / 2 + n * m / arith::pow2(bits)) / arith::pow2(l - 1) == n * (m + arith::pow2(
+        bits,
+    )) / arith::pow2(bits + l)
+{
+    arith::pow2_pos(l - 1);
+    add_steps(n, m, arith::pow2(bits), arith::pow2(l - 1));
+    arith::pow2_add(bits, l);
+    assert arith::pow2(l) == 2 * arith::pow2(l - 1) by {};
+    assert arith::pow2(bits) * 2 * arith::pow2(l - 1) == arith::pow2(bits + l) by {};
+}
+
+// `magic` with `add`: the steps give the quotient of every `bits`-bit `n`.
+lemma magic_add_holds(n: int, d: int, m: int, bits: nat, l: nat)
+    requires l >= 1 && arith::pow2(l - 1) < d && d < arith::pow2(l) && d < arith::pow2(bits)
+    requires m == arith::pow2(bits) * (arith::pow2(l) - d) / d + 1
+    requires n >= 0 && n < arith::pow2(bits)
+    ensures m < arith::pow2(bits) && n * m / arith::pow2(bits) <= n
+    ensures ((n - n * m / arith::pow2(bits)) / 2 + n * m / arith::pow2(bits)) / arith::pow2(l - 1) == n / d
+{
+    magic_add_mult(d, m, bits, l);
+    magic_add_steps(n, m, bits, l);
+    magic_holds(n, d, m + arith::pow2(bits), bits, l);
+}
+
+// `smagic`'s multiplier `M = 2^p / d + 1` (`q2 + 1`) errs by `e = M * d - 2^p`, in [1, d].
+lemma smagic_err(p: int, d: int)
+    requires p >= 0 && d > 0
+    ensures (p / d + 1) * d - p >= 1 && (p / d + 1) * d - p <= d
+{
+    arith::div_mod(p, d);
+}
+
+// The positive dividends: `nc = 2^(W-1) - 1 - 2^(W-1) % d` (`anc`) and `nc * e < 2^p` make `n * M / 2^p`
+// the quotient of every `n` in [0, 2^(W-1)).
+lemma smagic_pos(n: int, d: int, m: int, p: int, e: int, h: int)
+    requires d >= 3 && h > d && h % d != 0 && p > 0 && n >= 0 && n < h
+    requires m * d == p + e && e >= 1 && e <= d
+    requires (h - 1 - h % d) * e < p
+    ensures n * m / p == n / d
+    ensures n % d * p + n * e < d * p
+{
+    let nc = h - 1 - h % d;
+    arith::div_mod(h, d);
+    arith::div_mod(n, d);
+    // nc is the largest value below h of remainder d - 1; above it, n * e < 2 * p.
+    arith::mod_unique(nc, h / d - 1, d - 1, d);
+    if n <= nc {
+        arith::mul_le(n, nc, e);
+        arith::mul_le(n % d + 1, d, p);
+    } else {
+        // n in (nc, h): n % d is n - nc - 1 <= h % d - 1 <= d - 2, and n <= 2 * nc.
+        arith::mod_unique(n, h / d, n - nc - 1, d);
+        arith::mul_le(n, 2 * nc, e);
+        arith::mul_le(n % d + 2, d, p);
+    }
+    // n * m * d == n * p + n * e
+    arith::mul_eq(n, m * d, p + e);
+    assert n * (p + e) == n * p + n * e by {};
+    assert n * m * d == n * (m * d) by {};
+    let q = n / d;
+    arith::mul_le(q * d, n, p);
+    assert q * p * d == q * d * p by {};
+    assert (q + 1) * p * d == (q + 1) * d * p by {};
+    assert (q + 1) * d * p == q * d * p + d * p by {};
+    assert n * p == q * d * p + n % d * p by {};
+    arith::mul_nonneg(n, e);
+    let x = n * m;
+    if x < q * p {
+        arith::mul_lt(x, q * p, d);
+    }
+    if x >= (q + 1) * p {
+        arith::mul_le((q + 1) * p, x, d);
+    }
+    arith::mod_unique(x, q, x - q * p, p);
+}
+
+// A ceiling: `x` in (q * p, (q + 1) * p] has `(x + p - 1) / p == q + 1`.
+lemma ceil_div(x: int, q: int, p: int)
+    requires p > 0 && q >= 0 && q * p < x && x <= (q + 1) * p
+    ensures (x + p - 1) / p == q + 1
+{
+    arith::mod_unique(x + p - 1, q + 1, x - 1 - q * p, p);
+}
+
+// The negative dividends `-k`, `k` in [1, 2^(W-1)]: `ceil(k * M / 2^p)` is `k / d + 1`, so the floor of
+// `-k * M / 2^p` (`mulhs`, then `>> s`) plus 1 (`n >>u (W - 1)`) is `-(k / d)`, the truncated quotient.
+// `2^p` is a multiple `c * 2^(W-1)` of `h = 2^(W-1)`.
+lemma smagic_neg(k: int, d: int, m: int, p: int, e: int, h: int, c: int)
+    requires d >= 3 && h > d && h % d != 0 && c >= 1 && p == c * h && k >= 1 && k <= h
+    requires m == p / d + 1 && m * d == p + e && e >= 1 && e <= d
+    requires (h - 1 - h % d) * e < p
+    ensures (k * m + p - 1) / p == k / d + 1
+{
+    let q = k / d;
+    arith::div_mod(k, d);
+    // x * d == k * p + k * e
+    arith::mul_eq(k, m * d, p + e);
+    assert k * (p + e) == k * p + k * e by {};
+    assert k * m * d == k * (m * d) by {};
+    assert q * p * d == q * d * p by {};
+    assert (q + 1) * p * d == (q + 1) * d * p by {};
+    arith::mul_le(q * d, k, p);
+    arith::mul_pos(k, e);
+    let x = k * m;
+    if x <= q * p {
+        arith::mul_le(x, q * p, d);
+    }
+    if k < h {
+        smagic_pos(k, d, m, p, e, h);
+        assert k * p == q * d * p + k % d * p by {};
+        if x > (q + 1) * p {
+            arith::mul_lt((q + 1) * p, x, d);
+        }
+    } else {
+        // h * M <= h * (q + 1) * c: (q + 1) * c * d > c * h = p, so (q + 1) * c > p / d.
+        arith::div_mod(p, d);
+        arith::mul_lt(h, (q + 1) * d, c);
+        assert h * c == p && (q + 1) * d * c == (q + 1) * c * d by {};
+        if (q + 1) * c < m {
+            arith::mul_le((q + 1) * c, p / d, d);
+        }
+        arith::mul_le(m, (q + 1) * c, h);
+        assert (q + 1) * c * h == (q + 1) * p by {};
+    }
+    ceil_div(x, q, p);
+}
+
+// `smagic`'s loop test: with `q1 = 2^p / anc` and `r1 = 2^p % anc`, `q1 > delta || q1 == delta && r1 != 0`
+// is `2^p > anc * delta`.
+lemma smagic_test(p: int, a: int, e: int)
+    requires p >= 0 && a > 0 && e >= 0
+    ensures (p / a > e || p / a == e && p % a != 0) == p > a * e
+{
+    arith::div_mod(p, a);
+    if p / a > e {
+        arith::mul_le(e + 1, p / a, a);
+    }
+    if p / a < e {
+        arith::mul_le(p / a + 1, e, a);
+    }
+    assert a * e == e * a by {};
+}
+
+// `smagic`'s doubling: from the quotient and remainder of `x` by `a`, those of `2 * x`.
+lemma smagic_double(x: int, a: int)
+    requires x >= 0 && a > 0
+    ensures 2 * (x % a) >= a || 2 * x / a == 2 * (x / a) && 2 * x % a == 2 * (x % a)
+    ensures 2 * (x % a) < a || 2 * x / a == 2 * (x / a) + 1 && 2 * x % a == 2 * (x % a) - a
+{
+    arith::div_mod(x, a);
+    if 2 * (x % a) >= a {
+        arith::mod_unique(2 * x, 2 * (x / a) + 1, 2 * (x % a) - a, a);
+    } else {
+        arith::mod_unique(2 * x, 2 * (x / a), 2 * (x % a), a);
+    }
+}
+
+// `smagic`'s loop ends: at `2^p >= h * h` (`p = 2W - 2`, in its `W` rounds) `2^p > anc * e`, as `anc < h`
+// and `e <= d < h`.
+lemma smagic_ends(p: int, d: int, e: int, h: int)
+    requires d >= 3 && h > d && e >= 1 && e <= d && p >= h * h
+    ensures p > (h - 1 - h % d) * e
+{
+    arith::div_mod(h, d);
+    arith::mul_lt(h - 1 - h % d, h, e);
+    arith::mul_lt(e, h, h);
+    assert h * e == e * h by {};
+}
+
+// `smagic`'s multiplier fits `W` bits (`2h`): at the least `p` past `W`, the one before fails
+// (`2^(p-1) <= anc * e'`, `e' <= d`), so `2^p / d <= 2 * anc < 2h - 1`; at `p = W`, `2h / d < 2h - 1`.
+lemma smagic_fits(p: int, d: int, e1: int, h: int)
+    requires d >= 3 && h > d && h % d != 0 && e1 >= 1 && e1 <= d && p >= 2 * h
+    requires p == 2 * h || p % 2 == 0 && p / 2 <= (h - 1 - h % d) * e1
+    ensures p / d + 1 < 2 * h
+{
+    arith::div_mod(h, d);
+    arith::div_mod(p, d);
+    if p == 2 * h {
+        arith::mul_le(2, d, p / d);
+        assert p / d * d >= 2 * (p / d) by {};
+    } else {
+        arith::mul_le(e1, d, h - 1 - h % d);
+        assert (h - 1 - h % d) * e1 == e1 * (h - 1 - h % d) by {};
+        if p / d >= 2 * (h - 1 - h % d) + 1 {
+            arith::mul_le(2 * (h - 1 - h % d) + 1, p / d, d);
+        }
+    }
+}
+
+// The floor of `x / t` (`t > 0`; 0 for another `t`), what an arithmetic shift right and `mulhs` give; `/`
+// truncates.
+spec fn fdiv(x: int, t: int) int {
+    return if t <= 0 {
+        0
+    } else if x >= 0 {
+        x / t
+    } else {
+        -((-x + t - 1) / t)
+    };
+}
+
+// The floor is the `q` with `q * t <= x < (q + 1) * t`.
+lemma fdiv_unique(x: int, q: int, t: int)
+    requires t > 0 && q * t <= x && x < (q + 1) * t
+    ensures fdiv(x, t) == q
+{
+    if x >= 0 {
+        if q < 0 {
+            arith::mul_le(q + 1, 0, t);
+        }
+        arith::mod_unique(x, q, x - q * t, t);
+    } else {
+        if q >= 0 {
+            arith::mul_nonneg(q, t);
+        }
+        // -x + t - 1 == (-q) * t + (q * t + t - 1 - x)
+        assert -x + t - 1 == -q * t + (q * t + t - 1 - x) by {};
+        arith::mod_unique(-x + t - 1, -q, q * t + t - 1 - x, t);
+    }
+}
+
+// The floor's bounds.
+lemma fdiv_bounds(x: int, t: int)
+    requires t > 0
+    ensures fdiv(x, t) * t <= x && x < (fdiv(x, t) + 1) * t
+{
+    if x >= 0 {
+        arith::div_mod(x, t);
+    } else {
+        arith::div_mod(-x + t - 1, t);
+    }
+}
+
+// `mulhs` by `M - 2^W` plus `n` (`M` at least `2^(W-1)`, negative at `W` bits): the floor of `n * M /
+// 2^W`.
+lemma fdiv_add(z: int, n: int, t: int)
+    requires t > 0
+    ensures fdiv(z + n * t, t) == fdiv(z, t) + n
+{
+    fdiv_bounds(z, t);
+    assert (fdiv(z, t) + n) * t == fdiv(z, t) * t + n * t by {};
+    assert (fdiv(z, t) + n + 1) * t == (fdiv(z, t) + 1) * t + n * t by {};
+    fdiv_unique(z + n * t, fdiv(z, t) + n, t);
+}
+
+// An arithmetic shift of the high product: the floor of a floor is the floor by the product.
+lemma fdiv_fdiv(x: int, a: int, b: int)
+    requires a > 0 && b > 0
+    ensures fdiv(fdiv(x, a), b) == fdiv(x, a * b)
+{
+    let q1 = fdiv(x, a);
+    let q2 = fdiv(q1, b);
+    fdiv_bounds(x, a);
+    fdiv_bounds(q1, b);
+    arith::mul_le(q2 * b, q1, a);
+    arith::mul_le(q1 + 1, (q2 + 1) * b, a);
+    assert q2 * b * a == q2 * (a * b) && (q2 + 1) * b * a == (q2 + 1) * (a * b) by {};
+    fdiv_unique(x, q2, a * b);
+}
+
+// `smagic_holds` for a negative `n`.
+lemma smagic_neg_holds(n: int, d: int, m: int, p: int, h: int, c: int)
+    requires d >= 3 && h > d && h % d != 0 && c >= 1 && p == c * h && n >= -h && n < 0
+    requires m == p / d + 1 && m * d - p >= 1 && m * d - p <= d && (h - 1 - h % d) * (m * d - p) < p
+    ensures fdiv(n * m, p) + 1 == n / d
+{
+    smagic_neg(-n, d, m, p, m * d - p, h, c);
+    assert n * m == -(-n * m) by {};
+    arith::mul_pos(-n, m);
+    assert n / d == -(-n / d) by {};
+}
+
+// `divide_signed`: the floor of `n * M / 2^p` plus 1 for a negative `n` (`n >>u (W - 1)`) is the
+// truncated quotient `n / d`, for `n` in [-2^(W-1), 2^(W-1)).
+lemma smagic_holds(n: int, d: int, m: int, p: int, h: int, c: int)
+    requires d >= 3 && h > d && h % d != 0 && c >= 2 && p == c * h && n >= -h && n < h
+    requires m == p / d + 1 && (h - 1 - h % d) * (m * d - p) < p
+    ensures fdiv(n * m, p) + if n < 0 {
+        1
+    } else {
+        0
+    } == n / d
+{
+    smagic_err(p, d);
+    if n >= 0 {
+        smagic_pos(n, d, m, p, m * d - p, h);
+        arith::mul_nonneg(n, m);
+    } else {
+        smagic_neg_holds(n, d, m, p, h, c);
+    }
+}
+
 // Whether edges `x` and `y` of `b` enter one block with the same arguments.
 // Whether blocks `x` and `y`, without parameters, of at most TWIN_MAX instructions, compute the same values
 // from the same values and end by the same jump or return: a branch to one or the other jumps to `x` (LLVM
@@ -23884,3 +24350,320 @@ lemma jn_sle_sub(p: u64, k: u64, w: u64, m: u64)
 {
     sr_sub(p, k, m);
 }
+
+// ---- The float rewrites, proved ----
+
+// `is_nan` and `regular` read the encodings: a NaN, a normal number.
+lemma is_nan_holds(v: f64, u: f32)
+    ensures is_nan(T_F64, v.to_bits()) == (v != v)
+    ensures is_nan(T_F32, u.to_bits()) == (u != u)
+{}
+
+lemma regular_holds(v: f64, u: f32)
+    ensures regular(T_F64, v.to_bits()) == v.is_normal()
+    ensures regular(T_F32, u.to_bits()) == u.is_normal()
+{}
+
+// The identities the folds apply without fast math (a NaN operand: a NaN, its payload the machine's):
+// -0.0 + v, 1.0 * v and v / 1.0 are v.
+lemma neg0_add_holds(v: f64, u: f32)
+    ensures v != v || (f64::from_bits(0x8000000000000000) + v).to_bits() == v.to_bits()
+    ensures u != u || (f32::from_bits(0x80000000) + u).to_bits() == u.to_bits()
+    ensures f64::from_bits(0x8000000000000000) + v != f64::from_bits(0x8000000000000000) + v == (v != v)
+    ensures f32::from_bits(0x80000000) + u != f32::from_bits(0x80000000) + u == (u != u)
+{}
+
+lemma one_mul_holds(v: f64, u: f32)
+    ensures v != v || (f64::from_bits(0x3FF0000000000000) * v).to_bits() == v.to_bits()
+    ensures u != u || (f32::from_bits(0x3F800000) * u).to_bits() == u.to_bits()
+    ensures v != v || (v / f64::from_bits(0x3FF0000000000000)).to_bits() == v.to_bits()
+    ensures u != u || (u / f32::from_bits(0x3F800000)).to_bits() == u.to_bits()
+{}
+
+// `fast_math`: without signed zeros, v + 0.0 is v (-0.0 gives 0.0, an equal value); without NaN and
+// infinities, v * 0.0 and v - v are 0.0 (v * 0.0 of a negative v is -0.0).
+lemma fast_math_holds(v: f64, u: f32)
+    ensures v != v || v + 0.0 == v
+    ensures u != u || u + 0.0f32 == u
+    ensures !v.is_finite() || v * 0.0 == 0.0 && (v - v).to_bits() == 0
+    ensures !u.is_finite() || u * 0.0f32 == 0.0f32 && (u - u).to_bits() == 0
+{}
+
+// ---- The integer rewrites, proved ----
+
+// `simplify`'s and `cancel`'s rewrites of integer operations, each against `le::int_fold`, the operations' meaning.
+
+// `le::int_fold`'s value of `op` on `x` and `y` at type `ty` (pointers of 8 bytes): the semantics the
+// rewrites below keep.
+spec fn folded(op: u8, ty: u8, x: u64, y: u64) u64 {
+    let mut r: u64 = 0;
+    let _ = le::int_fold(op, ty, 8, x, y, &mut r);
+    return r;
+}
+
+// A value of the integer type `ty` (8 to 64 bits): its bits above the type's are 0.
+spec fn fits_type(ty: u8, x: u64) bool {
+    return ty >= T_I8 && ty <= T_I64 && x == trunc_bits(x, type_bits(ty, 8));
+}
+
+// `simplify`'s identities of a constant second operand: `x + 0`, `x - 0`, `x | 0`, `x ^ 0`, the shifts by 0,
+// `x * 1`, `x /u 1` and `x & -1` are `x`; `x * 0` and `x & 0` are 0, `x | -1` is -1.
+lemma identities(ty: u8, x: u64)
+    requires fits_type(ty, x)
+    ensures folded(O_ADD, ty, x, 0) == x && folded(O_SUB, ty, x, 0) == x
+    ensures folded(O_OR, ty, x, 0) == x && folded(O_XOR, ty, x, 0) == x
+    ensures folded(O_SHL, ty, x, 0) == x && folded(O_LSHR, ty, x, 0) == x && folded(O_ASHR, ty, x, 0) == x
+    ensures folded(O_MUL, ty, x, 1) == x && folded(O_UDIV, ty, x, 1) == x
+    ensures folded(O_AND, ty, x, trunc_bits(0xFFFFFFFFFFFFFFFF, type_bits(ty, 8))) == x
+    ensures folded(O_MUL, ty, x, 0) == 0 && folded(O_AND, ty, x, 0) == 0
+    ensures folded(O_OR, ty, x, trunc_bits(0xFFFFFFFFFFFFFFFF, type_bits(ty, 8))) == trunc_bits(
+        0xFFFFFFFFFFFFFFFF,
+        type_bits(ty, 8),
+    )
+{}
+
+// `x /s 1` is `x`, at each width.
+lemma sdiv_one_8(x: u64)
+    requires fits_type(T_I8, x)
+    ensures folded(O_SDIV, T_I8, x, 1) == x
+{}
+
+lemma sdiv_one_16(x: u64)
+    requires fits_type(T_I16, x)
+    ensures folded(O_SDIV, T_I16, x, 1) == x
+{}
+
+lemma sdiv_one_32(x: u64)
+    requires fits_type(T_I32, x)
+    ensures folded(O_SDIV, T_I32, x, 1) == x
+{}
+
+lemma sdiv_one_64(x: u64)
+    requires fits_type(T_I64, x)
+    ensures folded(O_SDIV, T_I64, x, 1) == x
+{}
+
+// `x * -1` is `-x`: the product by `2^w - 1` is `(x << w) - x`, at each width.
+lemma mul_ones_8(x: u64)
+    requires fits_type(T_I8, x)
+    ensures folded(O_MUL, T_I8, x, 0xFF) == folded(O_NEG, T_I8, x, 0)
+{
+    assert x.wrapping_mul(0xFF) == (x << 8).wrapping_sub(x) by {};
+}
+
+lemma mul_ones_16(x: u64)
+    requires fits_type(T_I16, x)
+    ensures folded(O_MUL, T_I16, x, 0xFFFF) == folded(O_NEG, T_I16, x, 0)
+{
+    assert x.wrapping_mul(0xFFFF) == (x << 16).wrapping_sub(x) by {};
+}
+
+lemma mul_ones_32(x: u64)
+    requires fits_type(T_I32, x)
+    ensures folded(O_MUL, T_I32, x, 0xFFFFFFFF) == folded(O_NEG, T_I32, x, 0)
+{
+    assert x.wrapping_mul(0xFFFFFFFF) == (x << 32).wrapping_sub(x) by {};
+}
+
+lemma mul_ones_64(x: u64)
+    requires fits_type(T_I64, x)
+    ensures folded(O_MUL, T_I64, x, 0xFFFFFFFFFFFFFFFF) == folded(O_NEG, T_I64, x, 0)
+{
+    assert x.wrapping_mul(0xFFFFFFFFFFFFFFFF) == 0u64.wrapping_sub(x) by {};
+}
+
+// A sum with a negation is a difference, a difference with one a sum; an operation of a value with itself.
+lemma negations(ty: u8, x: u64, y: u64)
+    requires fits_type(ty, x) && fits_type(ty, y)
+    ensures folded(O_ADD, ty, x, folded(O_NEG, ty, y, 0)) == folded(O_SUB, ty, x, y)
+    ensures folded(O_SUB, ty, x, folded(O_NEG, ty, y, 0)) == folded(O_ADD, ty, x, y)
+    ensures folded(O_ADD, ty, folded(O_NEG, ty, x, 0), y) == folded(O_SUB, ty, y, x)
+    ensures folded(O_AND, ty, x, x) == x && folded(O_OR, ty, x, x) == x
+    ensures folded(O_SUB, ty, x, x) == 0 && folded(O_XOR, ty, x, x) == 0
+{}
+
+// `(x - y) - x`, `x - (x + y)` and `x - (y + x)` are `-y`, `x - (x - y)` is `y`; `cancel`: `(x + y) - x` is
+// `y`, `(x + y) - y` is `x`, `(x - y) + y` and `y + (x - y)` are `x`.
+lemma cancels(ty: u8, x: u64, y: u64)
+    requires fits_type(ty, x) && fits_type(ty, y)
+    ensures folded(O_SUB, ty, folded(O_SUB, ty, x, y), x) == folded(O_NEG, ty, y, 0)
+    ensures folded(O_SUB, ty, x, folded(O_ADD, ty, x, y)) == folded(O_NEG, ty, y, 0)
+    ensures folded(O_SUB, ty, x, folded(O_ADD, ty, y, x)) == folded(O_NEG, ty, y, 0)
+    ensures folded(O_SUB, ty, x, folded(O_SUB, ty, x, y)) == y
+    ensures folded(O_SUB, ty, folded(O_ADD, ty, x, y), x) == y
+    ensures folded(O_SUB, ty, folded(O_ADD, ty, x, y), y) == x
+    ensures folded(O_ADD, ty, folded(O_SUB, ty, x, y), y) == x
+    ensures folded(O_ADD, ty, y, folded(O_SUB, ty, x, y)) == x
+{}
+
+// A commutative operation takes its constant second.
+lemma commutes(ty: u8, x: u64, y: u64)
+    requires fits_type(ty, x) && fits_type(ty, y)
+    ensures folded(O_ADD, ty, x, y) == folded(O_ADD, ty, y, x) && folded(O_MUL, ty, x, y) == folded(O_MUL, ty, y, x)
+    ensures folded(O_AND, ty, x, y) == folded(O_AND, ty, y, x) && folded(O_OR, ty, x, y) == folded(O_OR, ty, y, x)
+    ensures folded(O_XOR, ty, x, y) == folded(O_XOR, ty, y, x)
+{}
+
+// `!(a < b)` (`xor` with 1 of a comparison) is the opposite comparison: `==` and `!=`, then the signed and
+// the unsigned orders, one code at a time.
+lemma opposite_eq(c: u16, ty: u8, x: u64, y: u64)
+    requires c <= C_NE && fits_type(ty, x) && fits_type(ty, y)
+    ensures le::icmp(opposite(c), ty, 8, x, y) == !le::icmp(c, ty, 8, x, y)
+{
+    if c == C_EQ {
+        assert le::icmp(opposite(C_EQ), ty, 8, x, y) == !le::icmp(C_EQ, ty, 8, x, y) by {};
+    } else {
+        assert le::icmp(opposite(C_NE), ty, 8, x, y) == !le::icmp(C_NE, ty, 8, x, y) by {};
+    }
+}
+
+lemma opposite_signed(c: u16, ty: u8, x: u64, y: u64)
+    requires c >= C_SLT && c <= C_SGE && fits_type(ty, x) && fits_type(ty, y)
+    ensures le::icmp(opposite(c), ty, 8, x, y) == !le::icmp(c, ty, 8, x, y)
+{
+    if c == C_SLT {
+        assert le::icmp(opposite(C_SLT), ty, 8, x, y) == !le::icmp(C_SLT, ty, 8, x, y) by {};
+    } else if c == C_SLE {
+        assert le::icmp(opposite(C_SLE), ty, 8, x, y) == !le::icmp(C_SLE, ty, 8, x, y) by {};
+    } else if c == C_SGT {
+        assert le::icmp(opposite(C_SGT), ty, 8, x, y) == !le::icmp(C_SGT, ty, 8, x, y) by {};
+    } else {
+        assert le::icmp(opposite(C_SGE), ty, 8, x, y) == !le::icmp(C_SGE, ty, 8, x, y) by {};
+    }
+}
+
+lemma opposite_unsigned(c: u16, ty: u8, x: u64, y: u64)
+    requires c >= C_ULT && c <= C_UGE && fits_type(ty, x) && fits_type(ty, y)
+    ensures le::icmp(opposite(c), ty, 8, x, y) == !le::icmp(c, ty, 8, x, y)
+{
+    if c == C_ULT {
+        assert le::icmp(opposite(C_ULT), ty, 8, x, y) == !le::icmp(C_ULT, ty, 8, x, y) by {};
+    } else if c == C_ULE {
+        assert le::icmp(opposite(C_ULE), ty, 8, x, y) == !le::icmp(C_ULE, ty, 8, x, y) by {};
+    } else if c == C_UGT {
+        assert le::icmp(opposite(C_UGT), ty, 8, x, y) == !le::icmp(C_UGT, ty, 8, x, y) by {};
+    } else {
+        assert le::icmp(opposite(C_UGE), ty, 8, x, y) == !le::icmp(C_UGE, ty, 8, x, y) by {};
+    }
+}
+
+lemma opposites(c: u16, ty: u8, x: u64, y: u64)
+    requires c <= C_UGE && fits_type(ty, x) && fits_type(ty, y)
+    ensures le::icmp(opposite(c), ty, 8, x, y) == !le::icmp(c, ty, 8, x, y)
+{
+    if c <= C_NE {
+        opposite_eq(c, ty, x, y);
+    } else if c <= C_SGE {
+        opposite_signed(c, ty, x, y);
+    } else {
+        opposite_unsigned(c, ty, x, y);
+    }
+}
+
+// `le::int_convert`'s value (`le::scalar_convert`'s) of integer conversion `op` of `x` from type `from` to
+// type `to`.
+spec fn converted(op: u8, from: u8, to: u8, x: u64) u64 {
+    return le::int_convert(op, from, to, 8, x);
+}
+
+// `simplify`'s truncation of an extension (zero or sign) from `f` to `t` (wider) back to `g`: `x` itself at
+// `g == f`, `x` truncated to a narrower `g`, `x` extended alike to a wider one.
+lemma trunc_of_zext_same(f: u8, t: u8, x: u64)
+    requires fits_type(f, x) && f < t && t <= T_I64
+    ensures converted(O_TRUNC, t, f, converted(O_ZEXT, f, t, x)) == x
+{}
+
+lemma trunc_of_sext_same(f: u8, t: u8, x: u64)
+    requires fits_type(f, x) && f < t && t <= T_I64
+    ensures converted(O_TRUNC, t, f, converted(O_SEXT, f, t, x)) == x
+{}
+
+lemma trunc_of_ext_same(op: u8, f: u8, t: u8, x: u64)
+    requires (op == O_ZEXT || op == O_SEXT) && fits_type(f, x) && f < t && t <= T_I64
+    ensures converted(O_TRUNC, t, f, converted(op, f, t, x)) == x
+{
+    if op == O_ZEXT {
+        trunc_of_zext_same(f, t, x);
+    } else {
+        trunc_of_sext_same(f, t, x);
+    }
+}
+
+lemma trunc_of_zext_narrow(f: u8, t: u8, g: u8, x: u64)
+    requires fits_type(f, x) && f < t && t <= T_I64 && g >= T_I8 && g < f
+    ensures converted(O_TRUNC, t, g, converted(O_ZEXT, f, t, x)) == converted(O_TRUNC, f, g, x)
+{}
+
+lemma trunc_of_sext_narrow(f: u8, t: u8, g: u8, x: u64)
+    requires fits_type(f, x) && f < t && t <= T_I64 && g >= T_I8 && g < f
+    ensures converted(O_TRUNC, t, g, converted(O_SEXT, f, t, x)) == converted(O_TRUNC, f, g, x)
+{}
+
+lemma trunc_of_ext_narrow(op: u8, f: u8, t: u8, g: u8, x: u64)
+    requires (op == O_ZEXT || op == O_SEXT) && fits_type(f, x) && f < t && t <= T_I64 && g >= T_I8 && g < f
+    ensures converted(O_TRUNC, t, g, converted(op, f, t, x)) == converted(O_TRUNC, f, g, x)
+{
+    if op == O_ZEXT {
+        trunc_of_zext_narrow(f, t, g, x);
+    } else {
+        trunc_of_sext_narrow(f, t, g, x);
+    }
+}
+
+lemma trunc_of_zext_wide(f: u8, t: u8, g: u8, x: u64)
+    requires fits_type(f, x) && f < t && t <= T_I64 && g > f && g < t
+    ensures converted(O_TRUNC, t, g, converted(O_ZEXT, f, t, x)) == converted(O_ZEXT, f, g, x)
+{}
+
+// Integer types in order have widths in order, at most 64 bits.
+@prove_exhaustive
+lemma widths_order(g: u8, t: u8)
+    requires g >= T_I8 && g < t && t <= T_I64
+    ensures type_bits(g, 8) < type_bits(t, 8) && type_bits(t, 8) <= 64
+{}
+
+// Masks nest: the low `a` bits of the low `b` bits (`a <= b`) are the low `a` bits.
+lemma masks_nest(v: u64, a: u32, b: u32)
+    requires a <= b && b <= 64
+    ensures trunc_bits(trunc_bits(v, b), a) == trunc_bits(v, a)
+{}
+
+lemma trunc_of_sext_wide(f: u8, t: u8, g: u8, x: u64)
+    requires fits_type(f, x) && f < t && t <= T_I64 && g > f && g < t
+    ensures converted(O_TRUNC, t, g, converted(O_SEXT, f, t, x)) == converted(O_SEXT, f, g, x)
+{
+    widths_order(g, t);
+    masks_nest(sign_extend(x, type_bits(f, 8)) as u64, type_bits(g, 8), type_bits(t, 8));
+}
+
+lemma trunc_of_ext_wide(op: u8, f: u8, t: u8, g: u8, x: u64)
+    requires (op == O_ZEXT || op == O_SEXT) && fits_type(f, x) && f < t && t <= T_I64 && g > f && g < t
+    ensures converted(O_TRUNC, t, g, converted(op, f, t, x)) == converted(op, f, g, x)
+{
+    if op == O_ZEXT {
+        trunc_of_zext_wide(f, t, g, x);
+    } else {
+        trunc_of_sext_wide(f, t, g, x);
+    }
+}
+
+// A truncation of a truncation is one; a zero extension of one is one; a bit count (at most 64) truncated
+// to 8 bits or more and extended back is itself.
+lemma conversions(s: u8, f: u8, g: u8, x: u64)
+    requires fits_type(s, x) && g >= T_I8 && g < f && f < s && s <= T_I64
+    ensures converted(O_TRUNC, f, g, converted(O_TRUNC, s, f, x)) == converted(O_TRUNC, s, g, x)
+    ensures converted(O_ZEXT, f, s, converted(O_ZEXT, g, f, trunc_bits(x, type_bits(g, 8)))) == converted(
+        O_ZEXT,
+        g,
+        s,
+        trunc_bits(x, type_bits(g, 8)),
+    )
+    ensures x > 64 || converted(O_ZEXT, g, s, converted(O_TRUNC, s, g, x)) == x
+{}
+
+// A product with a factor that is 0 unless the other is 0 (`x * -(x == 0)`, extended or negated) is 0.
+lemma zero_product(ty: u8, x: u64, f: u64)
+    requires fits_type(ty, x) && fits_type(ty, f) && (x == 0 || f == 0)
+    ensures folded(O_MUL, ty, x, f) == 0
+    ensures folded(O_NEG, ty, 0, 0) == 0 && folded(O_SUB, ty, 0, 0) == 0
+{}

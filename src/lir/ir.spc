@@ -827,6 +827,19 @@ pub(package) const fn sign_test(b: &Body, c: Value) (Value, bool) {
     return (sign_and(b, ya, k, w), t.aux == C_OLT || t.aux == C_OLE);
 }
 
+// `sign_test`: `copysign(k, x) < 0.0` (`<= 0.0`) for `k`'s bits a number above 0 (`sign_and`) is
+// `(bits(x) & sign) >u k` (`>=u`), which holds exactly when `x`'s sign bit is set, as `bits(x) <s 0`.
+lemma sign_test_holds(x: f64, k: u64, y: f32, j: u32)
+    requires k != 0 && (k & 0x8000000000000000) == 0 && (k & 0x7FF0000000000000) != 0x7FF0000000000000
+    requires j != 0 && (j & 0x80000000) == 0 && (j & 0x7F800000) != 0x7F800000
+    ensures f64::from_bits(x.to_bits() & 0x8000000000000000 | k) < 0.0 == (x.to_bits() & 0x8000000000000000) > k
+    ensures f64::from_bits(x.to_bits() & 0x8000000000000000 | k) <= 0.0 == (x.to_bits() & 0x8000000000000000) >= k
+    ensures (x.to_bits() & 0x8000000000000000) > k == x.to_bits() as i64 < 0
+    ensures f32::from_bits(y.to_bits() & 0x80000000 | j) < 0.0f32 == (y.to_bits() & 0x80000000) > j
+    ensures f32::from_bits(y.to_bits() & 0x80000000 | j) <= 0.0f32 == (y.to_bits() & 0x80000000) >= j
+    ensures (y.to_bits() & 0x80000000) > j == y.to_bits() as i32 < 0
+{}
+
 /// The bits of `v` of `b` when an `iconst` defines it.
 pub(package) const fn int_bits(b: &Body, v: Value) Option<u64> {
     if v == VNONE || (v & (VPARAM | VFLAG)) != 0 || b.insts[v as usize].op != O_ICONST {
@@ -3209,3 +3222,278 @@ extend Package {
         return true;
     }
 }
+
+// ---- The 128-bit operations by halves, proved ----
+
+// The native code generators compute an `i128` as two 64-bit words (`int128`, `icmp128` and `shift128` of
+// `target::a64gen` and `target::x64gen`): the lemmas below prove each sequence's words against the 128-bit
+// operation, arm64's and x86's (`shld`, `shrd`) shifts each.
+
+// The value of the pair `hi`, `lo`: an unsigned 128-bit integer.
+spec fn u128v(hi: u64, lo: u64) int {
+    return hi as int * 18446744073709551616 + lo as int;
+}
+
+// 2^128.
+spec fn m128() int {
+    return 340282366920938463463374607431768211456;
+}
+
+// Two pairs are equal where their words are.
+lemma pair_eq(ah: u64, al: u64, bh: u64, bl: u64)
+    ensures u128v(ah, al) == u128v(bh, bl) == (ah == bh && al == bl)
+{}
+
+// A sum of two words: its low word and its carry.
+lemma add_carry(a: u64, b: u64)
+    ensures a.wrapping_add(b) as int + if a.wrapping_add(b) < a {
+        18446744073709551616
+    } else {
+        0
+    } == a as int + b as int
+{}
+
+// A difference of two words: its low word and its borrow.
+lemma sub_borrow(a: u64, b: u64)
+    ensures a.wrapping_sub(b) as int == a as int - b as int + if a < b {
+        18446744073709551616
+    } else {
+        0
+    }
+{}
+
+// ADDS then ADC (`add`, `adc` on x86): the low words' carry goes into the high words' sum, modulo 2^128.
+lemma add128(ah: u64, al: u64, bh: u64, bl: u64)
+    ensures u128v(
+        ah.wrapping_add(bh).wrapping_add(
+            if al.wrapping_add(bl) < al {
+                1u64
+            } else {
+                0u64
+            },
+        ),
+        al.wrapping_add(bl),
+    ) == u128v(ah, al) + u128v(bh, bl) || u128v(
+        ah.wrapping_add(bh).wrapping_add(
+            if al.wrapping_add(bl) < al {
+                1u64
+            } else {
+                0u64
+            },
+        ),
+        al.wrapping_add(bl),
+    ) == u128v(ah, al) + u128v(bh, bl) - m128()
+{
+    add_carry(al, bl);
+}
+
+// SUBS then SBC (`sub`, `sbb`): the low words' borrow comes out of the high words' difference, modulo 2^128.
+lemma sub128(ah: u64, al: u64, bh: u64, bl: u64)
+    ensures u128v(
+        ah.wrapping_sub(bh).wrapping_sub(
+            if al < bl {
+                1u64
+            } else {
+                0u64
+            },
+        ),
+        al.wrapping_sub(bl),
+    ) == u128v(ah, al) - u128v(bh, bl) || u128v(
+        ah.wrapping_sub(bh).wrapping_sub(
+            if al < bl {
+                1u64
+            } else {
+                0u64
+            },
+        ),
+        al.wrapping_sub(bl),
+    ) == u128v(ah, al) - u128v(bh, bl) + m128()
+{
+    let br = if al < bl {
+        1u64
+    } else {
+        0u64
+    };
+    sub_borrow(al, bl);
+    sub_borrow(ah, bh);
+    sub_borrow(ah.wrapping_sub(bh), br);
+}
+
+// An unsigned comparison by the borrow of the subtraction: a high word below, or equal high words and a low
+// word below.
+lemma ult128(ah: u64, al: u64, bh: u64, bl: u64)
+    ensures (ah < bh || ah == bh && al < bl) == u128v(ah, al) < u128v(bh, bl)
+{}
+
+// Equal pairs: no bit of either word's `xor` is set.
+lemma eq128(ah: u64, al: u64, bh: u64, bl: u64)
+    ensures (al ^ bl | ah ^ bh) == 0 == (u128v(ah, al) == u128v(bh, bl))
+{
+    pair_eq(ah, al, bh, bl);
+    assert (al ^ bl | ah ^ bh) == 0 == (ah == bh && al == bl) by {};
+}
+
+// The value of the pair read as a signed 128-bit integer.
+spec fn s128v(hi: u64, lo: u64) int {
+    return (hi as i64) as int * 18446744073709551616 + lo as int;
+}
+
+// SUBS then SBCS (`cmp`, `sbb`): the high words' signed difference less the borrow is negative (N != V: LT)
+// exactly where the signed pair is below, and its unsigned one (C clear: LO) where the unsigned pair is.
+lemma lt128(ah: u64, al: u64, bh: u64, bl: u64)
+    ensures (ah as i64) as int - (bh as i64) as int - if al < bl {
+        1
+    } else {
+        0
+    } < 0 == s128v(ah, al) < s128v(bh, bl)
+    ensures ah as int - bh as int - if al < bl {
+        1
+    } else {
+        0
+    } < 0 == u128v(ah, al) < u128v(bh, bl)
+{}
+
+// A word product: its low word and its high word (UMULH, `mul`'s rdx).
+lemma mul_split(a: u64, b: u64, h: u64)
+    requires h as int == a as int * b as int / 18446744073709551616
+    ensures a.wrapping_mul(b) as int + h as int * 18446744073709551616 == a as int * b as int
+{}
+
+// The product's low 128 bits: the low words' full product, plus the cross products' low words in the high
+// word.
+lemma mul128(ah: u64, al: u64, bh: u64, bl: u64, h: u64)
+    requires h as int == al as int * bl as int / 18446744073709551616
+    ensures (u128v(ah, al) * u128v(bh, bl) - u128v(
+        h.wrapping_add(al.wrapping_mul(bh)).wrapping_add(ah.wrapping_mul(bl)),
+        al.wrapping_mul(bl),
+    )) % m128() == 0
+{
+    mul_split(al, bl, h);
+}
+
+// The pair `hi`, `lo` as one 128-bit integer.
+const fn pair(hi: u64, lo: u64) u128 {
+    return hi as u128 << 64usize | lo;
+}
+
+// `shift128` left: below 64, the high word takes the low word's top bits (`(lo >> 1) >> (63 - n)`, which
+// shifts by no 64); from 64 on, the low word shifted moves up and the low word is 0.
+lemma shl128(hi: u64, lo: u64, n: u64)
+    requires n < 128
+    ensures pair(
+        if (n & 64) != 0 {
+            lo << (n & 63)
+        } else {
+            hi << (n & 63) | lo >> 1 >> 63 - (n & 63)
+        },
+        if (n & 64) != 0 {
+            0u64
+        } else {
+            lo << (n & 63)
+        },
+    ) == pair(hi, lo) << n as usize
+{}
+
+// `shift128` right: below 64, the low word takes the high word's low bits (`(hi << 1) << (63 - n)`, which
+// shifts by no 64); from 64 on, the high word shifted moves down, and the high word is 0, or its sign for
+// an arithmetic shift.
+lemma lshr128(hi: u64, lo: u64, n: u64)
+    requires n < 128
+    ensures pair(
+        if (n & 64) != 0 {
+            0u64
+        } else {
+            hi >> (n & 63)
+        },
+        if (n & 64) != 0 {
+            hi >> (n & 63)
+        } else {
+            lo >> (n & 63) | hi << 1 << 63 - (n & 63)
+        },
+    ) == pair(hi, lo) >> n as usize
+{}
+
+lemma ashr128(hi: u64, lo: u64, n: u64)
+    requires n < 128
+    ensures pair(
+        if (n & 64) != 0 {
+            (hi as i64 >> 63) as u64
+        } else {
+            (hi as i64 >> (n & 63) as i64) as u64
+        },
+        if (n & 64) != 0 {
+            (hi as i64 >> (n & 63) as i64) as u64
+        } else {
+            lo >> (n & 63) | hi << 1 << 63 - (n & 63)
+        },
+    ) == (pair(hi, lo) >> n as usize | if hi >> 63 != 0 {
+        ~(pair(0xFFFFFFFFFFFFFFFFu64, 0xFFFFFFFFFFFFFFFFu64) >> n as usize)
+    } else {
+        pair(0, 0)
+    })
+{}
+
+// x86's `shld hi, lo, cl` (a count below 64): the high word of `hi:lo` shifted left.
+const fn shld(hi: u64, lo: u64, m: u64) u64 {
+    return (pair(hi, lo) << m as usize >> 64usize) as u64;
+}
+
+// x86's `shrd lo, hi, cl` (a count below 64): the low word of `hi:lo` shifted right.
+const fn shrd(lo: u64, hi: u64, m: u64) u64 {
+    return (pair(hi, lo) >> m as usize) as u64;
+}
+
+// x86's `shift128` left: `shld`, `shl`, and from 64 on the low word moves up.
+lemma shl128_x86(hi: u64, lo: u64, n: u64)
+    requires n < 128
+    ensures pair(
+        if (n & 64) != 0 {
+            lo << (n & 63)
+        } else {
+            shld(hi, lo, n & 63)
+        },
+        if (n & 64) != 0 {
+            0u64
+        } else {
+            lo << (n & 63)
+        },
+    ) == pair(hi, lo) << n as usize
+{}
+
+// x86's `shift128` right: `shrd`, `shr` or `sar`, and from 64 on the high word moves down, the fill 0 or
+// the sign.
+lemma lshr128_x86(hi: u64, lo: u64, n: u64)
+    requires n < 128
+    ensures pair(
+        if (n & 64) != 0 {
+            0u64
+        } else {
+            hi >> (n & 63)
+        },
+        if (n & 64) != 0 {
+            hi >> (n & 63)
+        } else {
+            shrd(lo, hi, n & 63)
+        },
+    ) == pair(hi, lo) >> n as usize
+{}
+
+lemma ashr128_x86(hi: u64, lo: u64, n: u64)
+    requires n < 128
+    ensures pair(
+        if (n & 64) != 0 {
+            (hi as i64 >> 63) as u64
+        } else {
+            (hi as i64 >> (n & 63) as i64) as u64
+        },
+        if (n & 64) != 0 {
+            (hi as i64 >> (n & 63) as i64) as u64
+        } else {
+            shrd(lo, hi, n & 63)
+        },
+    ) == (pair(hi, lo) >> n as usize | if hi >> 63 != 0 {
+        ~(pair(0xFFFFFFFFFFFFFFFFu64, 0xFFFFFFFFFFFFFFFFu64) >> n as usize)
+    } else {
+        pair(0, 0)
+    })
+{}

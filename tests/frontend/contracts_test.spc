@@ -4464,6 +4464,59 @@ fn main() i32 {
 // Ghost code no build runs: spec functions and their definitions, lemmas by induction, `assert .. by`,
 // `int` and `nat`, and std::spec.
 fn ghost_proofs(b: &mut h::ExitBatch) {
+    // A definition's variant result names its tag and payload; bits a mask or a constant fixes give a bit
+    // count; a wide integer's `as` of a built-in integer is its low 64 bits; a loop of a function a task
+    // reaches, cut into chunks, still runs as often as its trip count in a definition.
+    b.add(
+        "variant results, known bits, wide narrowing and a task's loop in ghost code",
+        M"(import std::parallel::runtime as runtime;
+const fn below(x: u8) Option<u8> {
+    if x > 3 {
+        return Some(x - 3);
+    }
+    return None;
+}
+lemma variant_value(x: u8)
+    ensures below(x).is_none() == (x <= 3)
+    ensures x <= 3 || below(x).unwrap() == x - 3
+{}
+lemma known_bits(x: u32)
+    ensures (x & 0xFF | 0x100).leading_zeros() == 23 && (x | 1).trailing_zeros() == 0
+    ensures (x << 4 | 8).trailing_zeros() == 3 && (x & 0xF0F0 | 0x0F0F).count_ones() >= 8
+{}
+lemma narrow(x: u64, y: u64)
+    ensures (x as u128) as u64 == x && ((x as u128) << 64usize | y) as u64 == y
+{}
+const fn five(v: u64) u64 {
+    let mut s: u64 = 0;
+    for _ in 0..5 {
+        s += 1;
+    }
+    return s + v - v;
+}
+lemma five_is(v: u64)
+    requires v < 100
+    ensures five(v) == 5
+{}
+fn work(x: u32) {
+    let _ = five(x);
+}
+fn spawn_work() {
+    launch || {
+        work(3);
+    };
+    runtime::shutdown();
+}
+fn main(args: Vector<str>) i32 {
+    // A task reaches `work`; none runs (wasm has one thread).
+    if args.len() > 9 {
+        spawn_work();
+    }
+    return below(45).unwrap() as i32;
+}
+)",
+        42,
+    );
     // The lemma call is a statement of the assert's own site: the build counted its blocks twice and the
     // inliner's size of `f` underflowed.
     b.add(

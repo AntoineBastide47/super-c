@@ -3,6 +3,7 @@
 // bytes.
 import lir::ir as *;
 import ast::ast as ast;
+import std::spec::arith as arith;
 
 /// Location kinds.
 pub(package) const L_NONE: u8 = 0; // nothing passes (no result)
@@ -196,6 +197,22 @@ fn intrinsic_part(t: u8, off: u32, ptr: u32, gp: []u8, ng: &mut u32, nv: &mut u3
 /// `x` rounded up to a multiple of `a` (a power of two).
 pub(package) const fn align_up(x: u32, a: u32) u32 {
     return x + a - 1 & ~(a - 1);
+}
+
+// `align_up` of a power of two: the least multiple of it at or above `x` (as `link::util::align_up_holds`).
+lemma align_up_holds(x: u32, k: u32)
+    requires k < 32 && x <= 0xFFFFFFFF - (1u32 << k)
+    ensures align_up(x, 1u32 << k) % (1u32 << k) == 0
+    ensures x <= align_up(x, 1u32 << k) && align_up(x, 1u32 << k) < x + (1u32 << k)
+{
+    let a = 1u32 << k;
+    let n = x + a - 1;
+    let r = n & ~(a - 1);
+    let lo = n & a - 1;
+    assert r + lo == n && lo < a by {};
+    assert r >> k << k == r by {};
+    assert (r >> k) * a == r >> k << k by {};
+    arith::mod_unique(r as int, (r >> k) as int, 0, a as int);
 }
 
 /// Whether layout `l` of `b` is C's 128-bit integer: 16 bytes, aligned to at least 8, of one i128 leaf

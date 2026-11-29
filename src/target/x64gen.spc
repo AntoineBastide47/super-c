@@ -17312,3 +17312,13 @@ const fn counts_zeros(t: Inst) bool {
         t.ty,
     ) && is_int(lane_type(t.ty));
 }
+
+// ---- The immediates, proved ----
+
+// `imm32_of`: a constant whose value at `bits` bits, read as signed, fits 32 bits is the immediate the
+// processor sign-extends to 64 bits, at those `bits` bits.
+lemma imm32_holds(k: u64, bits: u32)
+    requires bits == 8 || bits == 16 || bits == 32 || bits == 64
+    requires sign_extend(k, bits) >= -2147483648 && sign_extend(k, bits) <= 2147483647
+    ensures (((sign_extend(k, bits) as i32) as i64) as u64 & mask_of(bits)) == (k & mask_of(bits))
+{}

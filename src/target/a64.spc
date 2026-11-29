@@ -3,6 +3,7 @@
 // `sf` selects the 64-bit form. Every immediate is the caller's to range-check (`*_fits` helpers).
 
 import ast::ast as ast;
+import target::a64tab as t;
 
 /// Relocation kinds (`codegen::obj::ORel.kind`).
 pub(package) const R_BRANCH26: u8 = 1; // B or BL to a symbol
@@ -735,6 +736,647 @@ const fn shifted_mask(v: u64) bool {
     let x = v | v - 1;
     return (x & x.wrapping_add(1)) == 0;
 }
+
+// ---- The logical immediates, proved ----
+
+// `logical_imm` reads a value as a run of ones in an element of 2 to 64 bits, rotated and repeated; the
+// decoder (`t::bitmask_value`) builds the value from the field. The lemmas below prove that each field the
+// encoder returns decodes to its value: the decoder over every run in every element size exhaustively
+// (`run_decodes`), the encoder's element size, run and field for each size symbolically. `field_encodes`
+// proves the converse: each field the decoder accepts has a value the encoder encodes again.
+
+// The element of `size` bits (2 to 64) that holds a run of `ones` ones rotated left by `rot`.
+const fn run_elem(size: u64, rot: u64, ones: u64) u64 {
+    let run = (1u64 << ones) - 1;
+    if rot == 0 {
+        return run;
+    }
+    let mask = if size == 64 {
+        0xFFFFFFFFFFFFFFFFu64
+    } else {
+        (1u64 << size) - 1
+    };
+    return (run << rot | run >> size - rot) & mask;
+}
+
+// Element `e` of `size` bits repeated over 64 bits.
+const fn repeat(e: u64, size: u64) u64 {
+    let mut v: u64 = 0;
+    let mut at: u64 = 0;
+    while at < 64 {
+        v |= e << at;
+        at += size;
+    }
+    return v;
+}
+
+// The field `logical_imm` makes of a run of `ones` ones rotated left by `rot` in elements of `size` bits.
+const fn run_field(size: u64, rot: u64, ones: u64) u32 {
+    let immr = size - rot & size - 1;
+    let mut nimms = ~(size - 1) << 1;
+    nimms |= ones - 1;
+    let n = nimms >> 6 & 1 ^ 1;
+    return (n << 12 | immr << 6 | nimms & 0x3F) as u32;
+}
+
+// Every run in every element size decodes to its elements repeated, in the 32-bit form too where the
+// element fits it.
+@prove_exhaustive
+lemma run_decodes(x: bool, k: u64, rot: u64, ones: u64)
+    requires k < 6 && rot < 64 && ones < 64
+    requires 1 <= ones && ones < 2u64 << k && rot < 2u64 << k && (x || k < 5)
+    ensures t::bitmask_value(run_field(2u64 << k, rot, ones), x) == Some(
+        repeat(run_elem(2u64 << k, rot, ones), 2u64 << k) & t::wmask(x),
+    )
+{}
+
+// Every field the decoder accepts holds a value the encoder encodes back to it.
+@prove_exhaustive
+lemma field_encodes(x: bool, nrs: u32)
+    requires nrs < 8192
+    ensures switch t::bitmask_value(nrs, x) {
+        Some(v) => logical_imm(v, x) != 0xFFFFFFFF && t::bitmask_value(logical_imm(v, x), x) == Some(v),
+        None => true,
+    }
+{}
+
+// The mask of an element of `size` bits.
+const fn elem_mask(size: u64) u64 {
+    return if size == 64 {
+        0xFFFFFFFFFFFFFFFFu64
+    } else {
+        (1u64 << size) - 1
+    };
+}
+
+// A run shifted to bit 0 is a run of low ones.
+lemma run_low(v: u64)
+    requires shifted_mask(v)
+    ensures (v >> v.trailing_zeros() as u64 & (v >> v.trailing_zeros() as u64).wrapping_add(1)) == 0
+{}
+
+// Low ones count the trailing zeros of their complement.
+lemma low_ones(y: u64)
+    requires (y & y.wrapping_add(1)) == 0 && y != 0xFFFFFFFFFFFFFFFFu64
+    ensures y == (1u64 << (~y).trailing_zeros() as u64) - 1
+{}
+
+// The bits below the lowest one are zeros.
+lemma shift_back(v: u64, rot: u64)
+    requires v != 0 && rot == v.trailing_zeros() as u64
+    ensures v == v >> rot << rot
+{}
+
+// A run that does not wrap: `ones` ones from its lowest one, `rot`.
+lemma run_split(v: u64, rot: u64, ones: u64)
+    requires shifted_mask(v) && v != 0xFFFFFFFFFFFFFFFFu64
+    requires rot == v.trailing_zeros() as u64 && ones == (~(v >> rot)).trailing_zeros() as u64
+    ensures v == (1u64 << ones) - 1 << rot && 1 <= ones && rot + ones <= 64
+{
+    run_low(v);
+    low_ones(v >> rot);
+    shift_back(v, rot);
+}
+
+// A run inside an element of `size` bits that is not all of it, as `run_elem` makes it.
+lemma run_in(e: u64, size: u64, k: u64, rot: u64, ones: u64)
+    requires k < 6 && size == 2u64 << k && e <= elem_mask(size) && e != elem_mask(size)
+    requires e == (1u64 << ones) - 1 << rot && 1 <= ones && rot + ones <= 64 && ones < 64
+    ensures rot < size && ones < size && run_elem(size, rot, ones) == e
+{}
+
+// The leading zeros of a run that does not wrap.
+@prove_exhaustive
+lemma run_top(zs: u64, zl: u64)
+    requires zs < 64 && zl < 64 && 1 <= zl && zs + zl <= 64
+    ensures ((1u64 << zl) - 1 << zs).leading_zeros() as u64 == 64 - zs - zl
+{}
+
+// The ones around a run of zeros of `zl` bits from bit `zs`, in an element of `size` bits, as `run_elem`
+// makes them.
+@prove_exhaustive
+lemma wrap_elem(k: u64, zs: u64, zl: u64)
+    requires k < 6 && zs < 64 && zl < 64 && 1 <= zs && 1 <= zl && zs + zl < 2u64 << k
+    ensures run_elem(2u64 << k, zs + zl, (2u64 << k) - zl) == (elem_mask(2u64 << k) & ~((1u64 << zl) - 1 << zs))
+{}
+
+// A run that wraps: the zeros of the element `e` of `size` bits are one run; its ones start past them.
+lemma wrap_in(e: u64, size: u64, k: u64)
+    requires k < 6 && size == 2u64 << k && e <= elem_mask(size) && e != 0 && !shifted_mask(e)
+    requires shifted_mask(~(e | ~elem_mask(size)))
+    ensures 64 - (~(e | ~elem_mask(size))).leading_zeros() as u64 < size
+    ensures (~(e | ~elem_mask(size))).leading_zeros() as u64 + (~(e | ~elem_mask(size))).trailing_zeros() as u64 >= 64 - size + 1
+    ensures (~(e | ~elem_mask(size))).leading_zeros() as u64 + (~(e | ~elem_mask(size))).trailing_zeros() as u64 - (64 - size) < size
+    ensures run_elem(
+        size,
+        64 - (~(e | ~elem_mask(size))).leading_zeros() as u64,
+        (~(e | ~elem_mask(size))).leading_zeros() as u64 + (~(e | ~elem_mask(size))).trailing_zeros() as u64 - (64 - size),
+    ) == e
+{
+    let z = ~(e | ~elem_mask(size));
+    let zs = z.trailing_zeros() as u64;
+    let zl = (~(z >> zs)).trailing_zeros() as u64;
+    run_split(z, zs, zl);
+    assert e == (elem_mask(size) & ~z) by {};
+    assert zs >= 1 && zs + zl < size by {};
+    run_top(zs, zl);
+    wrap_elem(k, zs, zl);
+}
+
+// The 64-bit pattern of the 32-bit form of `v`: its low half twice.
+const fn rep32(v: u64) u64 {
+    return v & 0xFFFFFFFF | (v & 0xFFFFFFFF) << 32;
+}
+
+// The elements of 64 bits, the 64-bit form.
+lemma sound_64_x(v: u64)
+    requires v != 0 && v != 0xFFFFFFFFFFFFFFFFu64 && logical_imm(v, true) != 0xFFFFFFFF
+    requires (v & 0xFFFFFFFF) != (v >> 32 & 0xFFFFFFFF)
+    ensures t::bitmask_value(logical_imm(v, true), true) == Some(v & t::wmask(true))
+{
+    let e = v;
+    assert v == repeat(e, 64) by {};
+    if shifted_mask(e) {
+        let rot = e.trailing_zeros() as u64;
+        let ones = (~(e >> rot)).trailing_zeros() as u64;
+        run_split(e, rot, ones);
+        run_in(e, 64, 5, rot, ones);
+        assert logical_imm(v, true) == run_field(64, rot, ones) by {};
+        run_decodes(true, 5, rot, ones);
+    } else {
+        wrap_in(e, 64, 5);
+        let z = ~(e | ~elem_mask(64));
+        let rot = 64 - z.leading_zeros() as u64;
+        let ones = z.leading_zeros() as u64 + z.trailing_zeros() as u64 - (64 - 64);
+        assert logical_imm(v, true) == run_field(64, rot, ones) by {};
+        run_decodes(true, 5, rot, ones);
+    }
+}
+
+// The elements of 32 bits, the 64-bit form.
+lemma sound_32_x(v: u64)
+    requires v != 0 && v != 0xFFFFFFFFFFFFFFFFu64 && logical_imm(v, true) != 0xFFFFFFFF
+    requires (v & 0xFFFFFFFF) == (v >> 32 & 0xFFFFFFFF) && (v & 0xFFFF) != (v >> 16 & 0xFFFF)
+    ensures t::bitmask_value(logical_imm(v, true), true) == Some(v & t::wmask(true))
+{
+    let e = v & elem_mask(32);
+    assert v == repeat(e, 32) by {};
+    if shifted_mask(e) {
+        let rot = e.trailing_zeros() as u64;
+        let ones = (~(e >> rot)).trailing_zeros() as u64;
+        run_split(e, rot, ones);
+        run_in(e, 32, 4, rot, ones);
+        assert logical_imm(v, true) == run_field(32, rot, ones) by {};
+        run_decodes(true, 4, rot, ones);
+    } else {
+        wrap_in(e, 32, 4);
+        let z = ~(e | ~elem_mask(32));
+        let rot = 64 - z.leading_zeros() as u64;
+        let ones = z.leading_zeros() as u64 + z.trailing_zeros() as u64 - (64 - 32);
+        assert logical_imm(v, true) == run_field(32, rot, ones) by {};
+        run_decodes(true, 4, rot, ones);
+    }
+}
+
+// The elements of 32 bits, the 32-bit form.
+lemma sound_32_w(v0: u64)
+    requires rep32(v0) != 0 && rep32(v0) != 0xFFFFFFFFFFFFFFFFu64 && logical_imm(v0, false) != 0xFFFFFFFF
+    requires (rep32(v0) & 0xFFFFFFFF) == (rep32(v0) >> 32 & 0xFFFFFFFF) && (rep32(v0) & 0xFFFF) != (rep32(v0) >> 16 & 0xFFFF)
+    ensures t::bitmask_value(logical_imm(v0, false), false) == Some(v0 & t::wmask(false))
+{
+    assert (rep32(v0) & 0xFFFFFFFF) == (v0 & 0xFFFFFFFF) && t::wmask(false) == 0xFFFFFFFF by {};
+    let e = rep32(v0) & elem_mask(32);
+    assert rep32(v0) == repeat(e, 32) by {};
+    if shifted_mask(e) {
+        let rot = e.trailing_zeros() as u64;
+        let ones = (~(e >> rot)).trailing_zeros() as u64;
+        run_split(e, rot, ones);
+        run_in(e, 32, 4, rot, ones);
+        assert logical_imm(v0, false) == run_field(32, rot, ones) by {};
+        run_decodes(false, 4, rot, ones);
+    } else {
+        wrap_in(e, 32, 4);
+        let z = ~(e | ~elem_mask(32));
+        let rot = 64 - z.leading_zeros() as u64;
+        let ones = z.leading_zeros() as u64 + z.trailing_zeros() as u64 - (64 - 32);
+        assert logical_imm(v0, false) == run_field(32, rot, ones) by {};
+        run_decodes(false, 4, rot, ones);
+    }
+}
+
+// The elements of 16 bits, the 64-bit form.
+lemma sound_16_x(v: u64)
+    requires v != 0 && v != 0xFFFFFFFFFFFFFFFFu64 && logical_imm(v, true) != 0xFFFFFFFF
+    requires (v & 0xFFFFFFFF) == (v >> 32 & 0xFFFFFFFF) && (v & 0xFFFF) == (v >> 16 & 0xFFFF) && (v & 0xFF) != (v >> 8 & 0xFF)
+    ensures t::bitmask_value(logical_imm(v, true), true) == Some(v & t::wmask(true))
+{
+    let e = v & elem_mask(16);
+    assert v == repeat(e, 16) by {};
+    if shifted_mask(e) {
+        let rot = e.trailing_zeros() as u64;
+        let ones = (~(e >> rot)).trailing_zeros() as u64;
+        run_split(e, rot, ones);
+        run_in(e, 16, 3, rot, ones);
+        assert logical_imm(v, true) == run_field(16, rot, ones) by {};
+        run_decodes(true, 3, rot, ones);
+    } else {
+        wrap_in(e, 16, 3);
+        let z = ~(e | ~elem_mask(16));
+        let rot = 64 - z.leading_zeros() as u64;
+        let ones = z.leading_zeros() as u64 + z.trailing_zeros() as u64 - (64 - 16);
+        assert logical_imm(v, true) == run_field(16, rot, ones) by {};
+        run_decodes(true, 3, rot, ones);
+    }
+}
+
+// The elements of 16 bits, the 32-bit form.
+lemma sound_16_w(v0: u64)
+    requires rep32(v0) != 0 && rep32(v0) != 0xFFFFFFFFFFFFFFFFu64 && logical_imm(v0, false) != 0xFFFFFFFF
+    requires (rep32(v0) & 0xFFFFFFFF) == (rep32(v0) >> 32 & 0xFFFFFFFF) && (rep32(v0) & 0xFFFF) == (rep32(v0) >> 16 & 0xFFFF) && (rep32(
+        v0,
+    ) & 0xFF) != (rep32(v0) >> 8 & 0xFF)
+    ensures t::bitmask_value(logical_imm(v0, false), false) == Some(v0 & t::wmask(false))
+{
+    assert (rep32(v0) & 0xFFFFFFFF) == (v0 & 0xFFFFFFFF) && t::wmask(false) == 0xFFFFFFFF by {};
+    let e = rep32(v0) & elem_mask(16);
+    assert rep32(v0) == repeat(e, 16) by {};
+    if shifted_mask(e) {
+        let rot = e.trailing_zeros() as u64;
+        let ones = (~(e >> rot)).trailing_zeros() as u64;
+        run_split(e, rot, ones);
+        run_in(e, 16, 3, rot, ones);
+        assert logical_imm(v0, false) == run_field(16, rot, ones) by {};
+        run_decodes(false, 3, rot, ones);
+    } else {
+        wrap_in(e, 16, 3);
+        let z = ~(e | ~elem_mask(16));
+        let rot = 64 - z.leading_zeros() as u64;
+        let ones = z.leading_zeros() as u64 + z.trailing_zeros() as u64 - (64 - 16);
+        assert logical_imm(v0, false) == run_field(16, rot, ones) by {};
+        run_decodes(false, 3, rot, ones);
+    }
+}
+
+// The elements of 8 bits, the 64-bit form.
+lemma sound_8_x(v: u64)
+    requires v != 0 && v != 0xFFFFFFFFFFFFFFFFu64 && logical_imm(v, true) != 0xFFFFFFFF
+    requires (v & 0xFFFFFFFF) == (v >> 32 & 0xFFFFFFFF) && (v & 0xFFFF) == (v >> 16 & 0xFFFF) && (v & 0xFF) == (v >> 8 & 0xFF) && (v & 0xF) != (v >> 4 & 0xF)
+    ensures t::bitmask_value(logical_imm(v, true), true) == Some(v & t::wmask(true))
+{
+    let e = v & elem_mask(8);
+    assert v == repeat(e, 8) by {};
+    if shifted_mask(e) {
+        let rot = e.trailing_zeros() as u64;
+        let ones = (~(e >> rot)).trailing_zeros() as u64;
+        run_split(e, rot, ones);
+        run_in(e, 8, 2, rot, ones);
+        assert logical_imm(v, true) == run_field(8, rot, ones) by {};
+        run_decodes(true, 2, rot, ones);
+    } else {
+        wrap_in(e, 8, 2);
+        let z = ~(e | ~elem_mask(8));
+        let rot = 64 - z.leading_zeros() as u64;
+        let ones = z.leading_zeros() as u64 + z.trailing_zeros() as u64 - (64 - 8);
+        assert logical_imm(v, true) == run_field(8, rot, ones) by {};
+        run_decodes(true, 2, rot, ones);
+    }
+}
+
+// The elements of 8 bits, the 32-bit form.
+lemma sound_8_w(v0: u64)
+    requires rep32(v0) != 0 && rep32(v0) != 0xFFFFFFFFFFFFFFFFu64 && logical_imm(v0, false) != 0xFFFFFFFF
+    requires (rep32(v0) & 0xFFFFFFFF) == (rep32(v0) >> 32 & 0xFFFFFFFF) && (rep32(v0) & 0xFFFF) == (rep32(v0) >> 16 & 0xFFFF) && (rep32(
+        v0,
+    ) & 0xFF) == (rep32(v0) >> 8 & 0xFF) && (rep32(v0) & 0xF) != (rep32(v0) >> 4 & 0xF)
+    ensures t::bitmask_value(logical_imm(v0, false), false) == Some(v0 & t::wmask(false))
+{
+    assert (rep32(v0) & 0xFFFFFFFF) == (v0 & 0xFFFFFFFF) && t::wmask(false) == 0xFFFFFFFF by {};
+    let e = rep32(v0) & elem_mask(8);
+    assert rep32(v0) == repeat(e, 8) by {};
+    if shifted_mask(e) {
+        let rot = e.trailing_zeros() as u64;
+        let ones = (~(e >> rot)).trailing_zeros() as u64;
+        run_split(e, rot, ones);
+        run_in(e, 8, 2, rot, ones);
+        assert logical_imm(v0, false) == run_field(8, rot, ones) by {};
+        run_decodes(false, 2, rot, ones);
+    } else {
+        wrap_in(e, 8, 2);
+        let z = ~(e | ~elem_mask(8));
+        let rot = 64 - z.leading_zeros() as u64;
+        let ones = z.leading_zeros() as u64 + z.trailing_zeros() as u64 - (64 - 8);
+        assert logical_imm(v0, false) == run_field(8, rot, ones) by {};
+        run_decodes(false, 2, rot, ones);
+    }
+}
+
+// The elements of 4 bits, the 64-bit form.
+lemma sound_4_x(v: u64)
+    requires v != 0 && v != 0xFFFFFFFFFFFFFFFFu64 && logical_imm(v, true) != 0xFFFFFFFF
+    requires (v & 0xFFFFFFFF) == (v >> 32 & 0xFFFFFFFF) && (v & 0xFFFF) == (v >> 16 & 0xFFFF) && (v & 0xFF) == (v >> 8 & 0xFF) && (v & 0xF) == (v >> 4 & 0xF) && (v & 0x3) != (v >> 2 & 0x3)
+    ensures t::bitmask_value(logical_imm(v, true), true) == Some(v & t::wmask(true))
+{
+    let e = v & elem_mask(4);
+    assert v == repeat(e, 4) by {};
+    if shifted_mask(e) {
+        let rot = e.trailing_zeros() as u64;
+        let ones = (~(e >> rot)).trailing_zeros() as u64;
+        run_split(e, rot, ones);
+        run_in(e, 4, 1, rot, ones);
+        assert logical_imm(v, true) == run_field(4, rot, ones) by {};
+        run_decodes(true, 1, rot, ones);
+    } else {
+        wrap_in(e, 4, 1);
+        let z = ~(e | ~elem_mask(4));
+        let rot = 64 - z.leading_zeros() as u64;
+        let ones = z.leading_zeros() as u64 + z.trailing_zeros() as u64 - (64 - 4);
+        assert logical_imm(v, true) == run_field(4, rot, ones) by {};
+        run_decodes(true, 1, rot, ones);
+    }
+}
+
+// The elements of 4 bits, the 32-bit form.
+lemma sound_4_w(v0: u64)
+    requires rep32(v0) != 0 && rep32(v0) != 0xFFFFFFFFFFFFFFFFu64 && logical_imm(v0, false) != 0xFFFFFFFF
+    requires (rep32(v0) & 0xFFFFFFFF) == (rep32(v0) >> 32 & 0xFFFFFFFF) && (rep32(v0) & 0xFFFF) == (rep32(v0) >> 16 & 0xFFFF) && (rep32(
+        v0,
+    ) & 0xFF) == (rep32(v0) >> 8 & 0xFF) && (rep32(v0) & 0xF) == (rep32(v0) >> 4 & 0xF) && (rep32(v0) & 0x3) != (rep32(
+        v0,
+    ) >> 2 & 0x3)
+    ensures t::bitmask_value(logical_imm(v0, false), false) == Some(v0 & t::wmask(false))
+{
+    assert (rep32(v0) & 0xFFFFFFFF) == (v0 & 0xFFFFFFFF) && t::wmask(false) == 0xFFFFFFFF by {};
+    let e = rep32(v0) & elem_mask(4);
+    assert rep32(v0) == repeat(e, 4) by {};
+    if shifted_mask(e) {
+        let rot = e.trailing_zeros() as u64;
+        let ones = (~(e >> rot)).trailing_zeros() as u64;
+        run_split(e, rot, ones);
+        run_in(e, 4, 1, rot, ones);
+        assert logical_imm(v0, false) == run_field(4, rot, ones) by {};
+        run_decodes(false, 1, rot, ones);
+    } else {
+        wrap_in(e, 4, 1);
+        let z = ~(e | ~elem_mask(4));
+        let rot = 64 - z.leading_zeros() as u64;
+        let ones = z.leading_zeros() as u64 + z.trailing_zeros() as u64 - (64 - 4);
+        assert logical_imm(v0, false) == run_field(4, rot, ones) by {};
+        run_decodes(false, 1, rot, ones);
+    }
+}
+
+// The elements of 2 bits, the 64-bit form.
+lemma sound_2_x(v: u64)
+    requires v != 0 && v != 0xFFFFFFFFFFFFFFFFu64 && logical_imm(v, true) != 0xFFFFFFFF
+    requires (v & 0xFFFFFFFF) == (v >> 32 & 0xFFFFFFFF) && (v & 0xFFFF) == (v >> 16 & 0xFFFF) && (v & 0xFF) == (v >> 8 & 0xFF) && (v & 0xF) == (v >> 4 & 0xF) && (v & 0x3) == (v >> 2 & 0x3)
+    ensures t::bitmask_value(logical_imm(v, true), true) == Some(v & t::wmask(true))
+{
+    let e = v & elem_mask(2);
+    assert v == repeat(e, 2) by {};
+    if shifted_mask(e) {
+        let rot = e.trailing_zeros() as u64;
+        let ones = (~(e >> rot)).trailing_zeros() as u64;
+        run_split(e, rot, ones);
+        run_in(e, 2, 0, rot, ones);
+        assert logical_imm(v, true) == run_field(2, rot, ones) by {};
+        run_decodes(true, 0, rot, ones);
+    } else {
+        wrap_in(e, 2, 0);
+        let z = ~(e | ~elem_mask(2));
+        let rot = 64 - z.leading_zeros() as u64;
+        let ones = z.leading_zeros() as u64 + z.trailing_zeros() as u64 - (64 - 2);
+        assert logical_imm(v, true) == run_field(2, rot, ones) by {};
+        run_decodes(true, 0, rot, ones);
+    }
+}
+
+// The elements of 2 bits, the 32-bit form.
+lemma sound_2_w(v0: u64)
+    requires rep32(v0) != 0 && rep32(v0) != 0xFFFFFFFFFFFFFFFFu64 && logical_imm(v0, false) != 0xFFFFFFFF
+    requires (rep32(v0) & 0xFFFFFFFF) == (rep32(v0) >> 32 & 0xFFFFFFFF) && (rep32(v0) & 0xFFFF) == (rep32(v0) >> 16 & 0xFFFF) && (rep32(
+        v0,
+    ) & 0xFF) == (rep32(v0) >> 8 & 0xFF) && (rep32(v0) & 0xF) == (rep32(v0) >> 4 & 0xF) && (rep32(v0) & 0x3) == (rep32(
+        v0,
+    ) >> 2 & 0x3)
+    ensures t::bitmask_value(logical_imm(v0, false), false) == Some(v0 & t::wmask(false))
+{
+    assert (rep32(v0) & 0xFFFFFFFF) == (v0 & 0xFFFFFFFF) && t::wmask(false) == 0xFFFFFFFF by {};
+    let e = rep32(v0) & elem_mask(2);
+    assert rep32(v0) == repeat(e, 2) by {};
+    if shifted_mask(e) {
+        let rot = e.trailing_zeros() as u64;
+        let ones = (~(e >> rot)).trailing_zeros() as u64;
+        run_split(e, rot, ones);
+        run_in(e, 2, 0, rot, ones);
+        assert logical_imm(v0, false) == run_field(2, rot, ones) by {};
+        run_decodes(false, 0, rot, ones);
+    } else {
+        wrap_in(e, 2, 0);
+        let z = ~(e | ~elem_mask(2));
+        let rot = 64 - z.leading_zeros() as u64;
+        let ones = z.leading_zeros() as u64 + z.trailing_zeros() as u64 - (64 - 2);
+        assert logical_imm(v0, false) == run_field(2, rot, ones) by {};
+        run_decodes(false, 0, rot, ones);
+    }
+}
+
+// The 64-bit form decodes to its value: by the element size the encoder finds.
+lemma logical_imm_decodes_64(v0: u64)
+    requires logical_imm(v0, true) != 0xFFFFFFFF
+    ensures t::bitmask_value(logical_imm(v0, true), true) == Some(v0 & t::wmask(true))
+{
+    assert v0 != 0 && v0 != 0xFFFFFFFFFFFFFFFFu64 by {};
+    if (v0 & 0xFFFFFFFF) != (v0 >> 32 & 0xFFFFFFFF) {
+        sound_64_x(v0);
+    } else if (v0 & 0xFFFF) != (v0 >> 16 & 0xFFFF) {
+        sound_32_x(v0);
+    } else if (v0 & 0xFF) != (v0 >> 8 & 0xFF) {
+        sound_16_x(v0);
+    } else if (v0 & 0xF) != (v0 >> 4 & 0xF) {
+        sound_8_x(v0);
+    } else if (v0 & 0x3) != (v0 >> 2 & 0x3) {
+        sound_4_x(v0);
+    } else {
+        sound_2_x(v0);
+    }
+}
+
+// The 32-bit form decodes to its low half: the encoder reads that half twice, whose elements are at most
+// 32 bits.
+lemma logical_imm_decodes_32(v0: u64)
+    requires logical_imm(v0, false) != 0xFFFFFFFF
+    ensures t::bitmask_value(logical_imm(v0, false), false) == Some(v0 & t::wmask(false))
+{
+    assert rep32(v0) != 0 && rep32(v0) != 0xFFFFFFFFFFFFFFFFu64 by {};
+    assert (rep32(v0) & 0xFFFFFFFF) == (rep32(v0) >> 32 & 0xFFFFFFFF) by {};
+    if (rep32(v0) & 0xFFFF) != (rep32(v0) >> 16 & 0xFFFF) {
+        sound_32_w(v0);
+    } else if (rep32(v0) & 0xFF) != (rep32(v0) >> 8 & 0xFF) {
+        sound_16_w(v0);
+    } else if (rep32(v0) & 0xF) != (rep32(v0) >> 4 & 0xF) {
+        sound_8_w(v0);
+    } else if (rep32(v0) & 0x3) != (rep32(v0) >> 2 & 0x3) {
+        sound_4_w(v0);
+    } else {
+        sound_2_w(v0);
+    }
+}
+
+// ---- The branch offsets, proved ----
+
+// The signed value of the low `n` bits of `v` (1 to 63).
+const fn sext(v: u64, n: u64) i64 {
+    return (v << 64 - n) as i64 >> (64 - n) as i64;
+}
+
+// The byte offset a branch word holds, as the processor reads it: B and BL 26 bits, TBZ and TBNZ 14,
+// B.cond, CBZ and CBNZ 19, each counted in words.
+const fn branch_off(w: u32) i64 {
+    if (w & 0x7C000000) == 0x14000000 {
+        return sext(w & 0x3FFFFFF, 26) * 4;
+    }
+    if (w & 0x7E000000) == 0x36000000 {
+        return sext(w >> 5 & 0x3FFF, 14) * 4;
+    }
+    return sext(w >> 5 & 0x7FFFF, 19) * 4;
+}
+
+lemma b_holds(off: i32)
+    requires off % 4 == 0 && off >= -(1i32 << 27) && off < 1i32 << 27
+    ensures branch_off(b(off)) == off as i64 && branch_off(bl(off)) == off as i64
+    ensures (b(off) & 0xFC000000) == 0x14000000 && (bl(off) & 0xFC000000) == 0x94000000
+{}
+
+lemma bcond_holds(c: u32, off: i32)
+    requires c < 16 && off % 4 == 0 && off >= -(1i32 << 20) && off < 1i32 << 20
+    ensures branch_off(bcond(c, off)) == off as i64 && (bcond(c, off) & 0xFF00001F) == (0x54000000 | c)
+{}
+
+lemma cbz_holds(sf: bool, nz: bool, rt: u32, off: i32)
+    requires rt < 32 && off % 4 == 0 && off >= -(1i32 << 20) && off < 1i32 << 20
+    ensures branch_off(cbz(sf, nz, rt, off)) == off as i64 && (cbz(sf, nz, rt, off) & 0x1F) == rt
+{}
+
+lemma tbz_holds(nz: bool, rt: u32, bit: u32, off: i32)
+    requires rt < 32 && bit < 64 && off % 4 == 0 && off >= -(1i32 << 15) && off < 1i32 << 15
+    ensures branch_off(tbz(nz, rt, bit, off)) == off as i64
+    ensures (tbz(nz, rt, bit, off) & 0x1F) == rt && (tbz(nz, rt, bit, off) >> 31 << 5 | tbz(nz, rt, bit, off) >> 19 & 31) == bit
+{}
+
+// `repatch` gives a branch the offset `reaches` admits and keeps its other fields: B and BL, TBZ and TBNZ,
+// and the others (B.cond, CBZ, CBNZ).
+lemma repatch_b(w: u32, off: i32)
+    requires (w & 0x7C000000) == 0x14000000 && off % 4 == 0 && off >= -(1i32 << 27) && off < 1i32 << 27
+    ensures branch_off(repatch(w, off)) == off as i64 && (repatch(w, off) & 0xFC000000) == (w & 0xFC000000)
+{}
+
+lemma repatch_tbz(w: u32, off: i32)
+    requires (w & 0x7E000000) == 0x36000000 && off % 4 == 0 && off >= -(1i32 << 15) && off < 1i32 << 15
+    ensures branch_off(repatch(w, off)) == off as i64 && (repatch(w, off) & 0xFFF8001F) == (w & 0xFFF8001F)
+{
+    assert (w & 0x7C000000) != 0x14000000 by {};
+    let r = w & 0xFFF8001F | ((off >> 2) as u32 & 0x3FFF) << 5;
+    assert repatch(w, off) == r by {};
+    assert (r & 0x7C000000) != 0x14000000 && (r & 0x7E000000) == 0x36000000 by {};
+}
+
+lemma repatch_19(w: u32, off: i32)
+    requires (w & 0x7C000000) != 0x14000000 && (w & 0x7E000000) != 0x36000000
+    requires off % 4 == 0 && off >= -(1i32 << 20) && off < 1i32 << 20
+    ensures branch_off(repatch(w, off)) == off as i64 && (repatch(w, off) & 0xFF00001F) == (w & 0xFF00001F)
+{
+    let r = w & 0xFF00001F | ((off >> 2) as u32 & 0x7FFFF) << 5;
+    assert repatch(w, off) == r by {};
+    assert (r & 0x7C000000) != 0x14000000 && (r & 0x7E000000) != 0x36000000 by {};
+}
+
+// `reaches` admits the offsets each class holds.
+lemma reaches_holds(w: u32, off: i64)
+    requires reaches(w, off)
+    ensures (w & 0x7C000000) == 0x14000000 && off >= -(1i64 << 27) && off < 1i64 << 27 || (w & 0x7E000000) == 0x36000000 && off >= -(1i64 << 15) && off < 1i64 << 15 || (w & 0x7C000000) != 0x14000000 && (w & 0x7E000000) != 0x36000000 && off >= -(1i64 << 20) && off < 1i64 << 20
+{}
+
+// ADR and ADRP: the 21-bit immediate, its low two bits apart.
+lemma adr_holds(page: bool, rd: u32, imm: i32)
+    requires rd < 32 && imm >= -(1i32 << 20) && imm < 1i32 << 20
+    ensures sext((adr(page, rd, imm) >> 5 & 0x7FFFF) << 2 | adr(page, rd, imm) >> 29 & 3, 21) == imm as i64
+    ensures (adr(page, rd, imm) & 0x1F) == rd
+{}
+
+// ---- The wide moves, proved ----
+
+// The register MOVZ (`opc` 2), MOVN (0) or MOVK (3) of halfword `imm` at `hw` leaves from `r`, in 64 bits or
+// in the low 32 (`sf`), as the processor runs it.
+const fn movw_run(sf: bool, opc: u32, r: u64, imm: u64, hw: u64) u64 {
+    let m = if sf {
+        0xFFFFFFFFFFFFFFFFu64
+    } else {
+        0xFFFFFFFFu64
+    };
+    let at = (imm & 0xFFFF) << 16 * hw;
+    if opc == 2 {
+        return at & m;
+    }
+    if opc == 0 {
+        return ~at & m;
+    }
+    return (r & ~(0xFFFFu64 << 16 * hw) | at) & m;
+}
+
+// The MOVZ, MOVN or MOVK word holds its register, halfword and shift where the processor reads them.
+lemma movw_fields(sf: bool, opc: u32, rd: u32, imm: u32, hw: u32)
+    requires (opc == 0 || opc == 2 || opc == 3) && rd < 32 && imm < 65536 && hw < 4 && (sf || hw < 2)
+    ensures (movw(sf, opc, rd, imm, hw) & 0x1F) == rd && (movw(sf, opc, rd, imm, hw) >> 5 & 0xFFFF) == imm
+    ensures (movw(sf, opc, rd, imm, hw) >> 21 & 3) == hw && (movw(sf, opc, rd, imm, hw) >> 29 & 3) == opc
+    ensures (movw(sf, opc, rd, imm, hw) & 0x1F800000) == 0x12800000 && movw(sf, opc, rd, imm, hw) >> 31 == 1 == sf
+{}
+
+// `wide_chunk`: the halfword it names is all of the value, in 64 bits and in 32.
+lemma wide_chunk_64(u: u64)
+    requires t::wide_chunk(u, true) < 4
+    ensures (u >> (16 * t::wide_chunk(u, true)) as u64 & 0xFFFF) << (16 * t::wide_chunk(u, true)) as u64 == u
+{}
+
+lemma wide_chunk_32(u: u64)
+    requires t::wide_chunk(u, false) < 4
+    ensures t::wide_chunk(u, false) < 2 && (u >> (16 * t::wide_chunk(u, false)) as u64 & 0xFFFF) << (16 * t::wide_chunk(
+        u,
+        false,
+    )) as u64 == u
+{}
+
+// `mov_imm`: a MOVK sets its halfword and keeps the others.
+lemma movk_sets(sf: bool, r: u64, v: u64, k: u64)
+    requires k < 4 && (sf || k < 2)
+    ensures (movw_run(sf, 3, r, v >> 16 * k & 0xFFFF, k) >> 16 * k & 0xFFFF) == (v >> 16 * k & 0xFFFF)
+    ensures (movw_run(sf, 3, r, v >> 16 * k & 0xFFFF, k) & ~(0xFFFFu64 << 16 * k)) == (r & ~(0xFFFFu64 << 16 * k) & if sf {
+        0xFFFFFFFFFFFFFFFFu64
+    } else {
+        0xFFFFFFFFu64
+    })
+{}
+
+// `mov_imm`: MOVZ of halfword `k` leaves the others 0, MOVN of its complement leaves them all ones: the
+// halfwords the sequence skips (0, or 0xFFFF under MOVN) are the value's.
+lemma movzn_base(sf: bool, v: u64, k: u64)
+    requires k < 4 && (sf || k < 2)
+    ensures movw_run(sf, 2, 0, v >> 16 * k & 0xFFFF, k) == ((v >> 16 * k & 0xFFFF) << 16 * k & if sf {
+        0xFFFFFFFFFFFFFFFFu64
+    } else {
+        0xFFFFFFFFu64
+    })
+    ensures movw_run(sf, 0, 0, ~(v >> 16 * k) & 0xFFFF, k) == ((~(0xFFFFu64 << 16 * k) | (v >> 16 * k & 0xFFFF) << 16 * k) & if sf {
+        0xFFFFFFFFFFFFFFFFu64
+    } else {
+        0xFFFFFFFFu64
+    })
+{}
+
+// `mov_imm`: the ORR of `c`, `v` with halfword `k` replaced, and the MOVK of `v`'s halfword `k` give `v`.
+lemma orr_movk(v: u64, c: u64, k: u64, j: u64)
+    requires k < 4 && j < 4 && c == (v & ~(0xFFFFu64 << 16 * k) | (v >> 16 * j & 0xFFFF) << 16 * k)
+    ensures movw_run(true, 3, c, v >> 16 * k & 0xFFFF, k) == v
+{}
 
 /// The 8-bit FMOV immediate of float bits `bits` (`d` double), or NONE when it has none.
 pub(package) const fn fp_imm8(d: bool, bits: u64) u32 {

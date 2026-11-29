@@ -2,6 +2,7 @@
 import std::platform::fs;
 import codegen::obj as ob;
 import utils::par as par;
+import std::spec::arith as arith;
 
 /// The bytes of file `path`, None when it cannot be read in full.
 pub(package) fn read(path: str) Option<Vector<u8>> {
@@ -273,6 +274,23 @@ pub(package) const fn be32(b: []u8, at: usize) u32 {
 /// `v` rounded up to a multiple of `a` (a power of two).
 pub(package) const fn align_up(v: u64, a: u64) u64 {
     return v + a - 1 & ~(a - 1);
+}
+
+// `align_up` of a power of two: the least multiple of it at or above `v`. Clearing the low bits of `v + a -
+// 1` leaves the multiple of `a` below it.
+lemma align_up_holds(v: u64, k: u32)
+    requires k < 64 && v <= 0xFFFFFFFFFFFFFFFF - (1u64 << k)
+    ensures align_up(v, 1u64 << k) % (1u64 << k) == 0
+    ensures v <= align_up(v, 1u64 << k) && align_up(v, 1u64 << k) < v + (1u64 << k)
+{
+    let a = 1u64 << k;
+    let n = v + a - 1;
+    let r = n & ~(a - 1);
+    let lo = n & a - 1;
+    assert r + lo == n && lo < a by {};
+    assert r >> k << k == r by {};
+    assert (r >> k) * a == r >> k << k by {};
+    arith::mod_unique(r as int, (r >> k) as int, 0, a as int);
 }
 
 /// The version an Apple SDK's `SDKSettings.json` (`b`) names, as a Mach-O version word (major << 16 |

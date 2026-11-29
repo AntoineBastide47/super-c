@@ -371,3 +371,33 @@ pub(package) fn custom(m: &mut Vector<u8>, title: str, body: &Vector<u8>) {
     c.extend_from_slice(body.as_slice());
     section(m, 0, &c);
 }
+
+// ---- The LEB128 forms, proved ----
+
+// `uleb5`, `patch_uleb5`: four bytes of seven bits each with the continuation bit, a last byte without it of
+// the top four bits; the decoder's sum of the seven-bit groups is the value.
+lemma uleb5_holds(x: u32)
+    ensures ((x & 0x7F | (x >> 7 & 0x7F) << 7 | (x >> 14 & 0x7F) << 14 | (x >> 21 & 0x7F) << 21) as u64 | (x >> 28 & 0x0F) as u64 << 28) == x as u64
+    ensures (x >> 28 & 0x0F & 0x80) == 0
+{}
+
+// `sleb5`, `patch_sleb5`: the last byte holds bits 28 to 31 sign-extended to its seven bits, so the
+// decoder's sign extension from that byte's bit 6 (bit 34 of the sum) gives the value.
+lemma sleb5_holds(x: i32)
+    ensures (((x as u32 & 0x0FFFFFFF) as u64 | ((x >> 28 & 0x7F) as u32) as u64 << 28) << 29) as i64 >> 29 == x as i64
+    ensures (x >> 28 & 0x7F & 0x80) == 0
+{}
+
+// `ob::uleb`: a byte holds the low seven bits; the rest are the value shifted right by 7, and the last byte
+// is the whole value.
+lemma uleb_step(x: u64)
+    ensures (x & 0x7F | x >> 7 << 7) == x
+    ensures x >> 7 != 0 || x == (x & 0x7F)
+{}
+
+// `ob::sleb`: the same with an arithmetic shift; the last byte, once its bit 6 is sign-extended, is the
+// whole value: 0 above it with bit 6 clear, -1 above it with bit 6 set.
+lemma sleb_step(x: i64)
+    ensures (x & 0x7F | x >> 7 << 7) == x
+    ensures !(x >> 7 == 0 && (x & 0x40) == 0 || x >> 7 == -1 && (x & 0x40) != 0) || (x & 0x7F) << 57 >> 57 == x
+{}

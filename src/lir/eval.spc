@@ -2371,16 +2371,22 @@ pub(package) const fn float_op(op: u8, ty: u8, x: u64, y: u64) u64 {
     return 0x7FF8000000000000;
 }
 
+// Integer conversion `op` (`O_SEXT`, `O_ZEXT`, `O_TRUNC`, `O_PTRTOINT`, `O_INTTOPTR`) of `x` from `from` to
+// `to`.
+pub(package) const fn int_convert(op: u8, from: u8, to: u8, ptr: u32, x: u64) u64 {
+    let tb = type_bits(to, ptr);
+    if op == O_SEXT {
+        return trunc_bits(sign_extend(x, type_bits(from, ptr)) as u64, tb);
+    }
+    return trunc_bits(x, tb);
+}
+
 // Scalar conversion `op` of `x` from `from` to `to`; false for an unchecked float conversion out of range.
 pub(package) const fn scalar_convert(op: u8, aux: u16, from: u8, to: u8, ptr: u32, x: u64, out: &mut u64) bool {
     let fb = type_bits(from, ptr);
     let tb = type_bits(to, ptr);
-    if op == O_SEXT {
-        *out = trunc_bits(sign_extend(x, fb) as u64, tb);
-        return true;
-    }
-    if op == O_ZEXT || op == O_TRUNC || op == O_PTRTOINT || op == O_INTTOPTR {
-        *out = trunc_bits(x, tb);
+    if op == O_SEXT || op == O_ZEXT || op == O_TRUNC || op == O_PTRTOINT || op == O_INTTOPTR {
+        *out = int_convert(op, from, to, ptr, x);
         return true;
     }
     if op == O_FPEXT {
@@ -3499,3 +3505,12 @@ extend Eval {
         }
     }
 }
+
+// `float_op`: a NaN with its quiet bit set is a NaN, the result `float_op` gives for a NaN operand.
+lemma quiet_holds(v: f64, u: f32)
+    requires v != v && u != u
+    ensures f64::from_bits(v.to_bits() | 0x8000000000000) != f64::from_bits(v.to_bits() | 0x8000000000000)
+    ensures f32::from_bits(u.to_bits() | 0x400000) != f32::from_bits(u.to_bits() | 0x400000)
+    ensures f64::from_bits(0x7FF8000000000000) != f64::from_bits(0x7FF8000000000000)
+    ensures f32::from_bits(0x7FC00000) != f32::from_bits(0x7FC00000)
+{}

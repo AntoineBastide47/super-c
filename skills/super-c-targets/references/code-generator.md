@@ -435,7 +435,7 @@ the processors that run its images showed no cost. arm64: the link places the co
 
 | Part | Models | Role |
 |---|---|---|
-| Encoder | `src/target/a64.spc`, `src/target/x64.spc`, `src/target/wasm.spc` | one function per instruction form; the relocation kinds `R_*` |
+| Encoder | `src/target/a64.spc`, `src/target/x64.spc`, `src/target/wasm.spc` | one function per instruction form; the relocation kinds `R_*`; lemmas at each file's end prove the field rules (arm64's logical immediates, branch offsets and wide moves, x86's register bits, ModRM displacements and immediates, wasm's LEB128 forms) |
 | Instruction table | `src/target/a64tab.spc`, `src/target/x64tab.spc`, `src/target/wasmtab.spc` | one row per form, read by the assembler and the disassembler |
 | Assembler, disassembler | `src/target/a64asm.spc`, `src/target/x64asm.spc`, `src/target/wasmasm.spc` | one instruction in the platform's syntax, from the table |
 | Intrinsics | `src/target/intrin.spc`, `src/target/a64intrin.spc`, `src/target/x64intrin.spc`, `src/target/wasmintrin.spc` | C intrinsic calls expanded in place; the templates come from `scripts/intrin/gen.py` |
@@ -443,6 +443,7 @@ the processors that run its images showed no cost. arm64: the link places the co
 | Runtime routines | `std/rt/builtins.spc` | compiler-rt's 128-bit routines where the C library lacks them |
 
 `tests/codegen/asm_test.spc` encodes, decodes and disassembles every table row; add the new table to it.
+A change to a field rule that a lemma states keeps the lemma proving: the build proves it.
 
 ## Order of work for a new instruction set
 

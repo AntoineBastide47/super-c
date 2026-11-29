@@ -561,15 +561,7 @@ extend Code {
             return;
         }
         let base = m.base as u32 & 7;
-        let d8 = m.disp % n8 == 0 && m.disp / n8 >= -128 && m.disp / n8 < 128;
-        // rbp and r13 as a base take a displacement even when it is 0.
-        let md: u32 = if m.disp == 0 && base != 5 {
-            0
-        } else if d8 {
-            1
-        } else {
-            2
-        };
+        let md = disp_mod(m.disp, base, n8);
         if m.index == NOREG && base != 4 {
             self.byte(md << 6 | rg | base);
         } else {
@@ -1180,9 +1172,9 @@ extend Code {
             self.evex_r(pfx, mm, op, ev_w(f, w), l as u32, dst, src1, src2);
             return;
         }
-        let r = (~(dst as u32) >> 3 & 1) << 7;
-        let b = (~(src2 as u32) >> 3 & 1) << 5;
-        let tail = (~(src1 as u32) & 15) << 3 | l as u32 << 2 | pp_of(pfx);
+        let r = inv_bit(dst, 3) << 7;
+        let b = inv_bit(src2, 3) << 5;
+        let tail = inv_vvvv(src1) << 3 | l as u32 << 2 | pp_of(pfx);
         if mm == 1 && !w && b != 0 {
             self.byte(0xC5);
             self.byte(r | tail);
@@ -1203,18 +1195,18 @@ extend Code {
             self.evex_m(pfx, mm, op, ev_w(f, w), l as u32, dst, src1, m, ev_n(f, 16u32 << l as u32, w));
             return;
         }
-        let r = (~(dst as u32) >> 3 & 1) << 7;
+        let r = inv_bit(dst, 3) << 7;
         let x = if m.index != NOREG {
-            (~(m.index as u32) >> 3 & 1) << 6
+            inv_bit(m.index, 3) << 6
         } else {
             1u32 << 6
         };
         let b = if m.base != RIP && m.base != NOREG {
-            (~(m.base as u32) >> 3 & 1) << 5
+            inv_bit(m.base, 3) << 5
         } else {
             1u32 << 5
         };
-        let tail = (~(src1 as u32) & 15) << 3 | l as u32 << 2 | pp_of(pfx);
+        let tail = inv_vvvv(src1) << 3 | l as u32 << 2 | pp_of(pfx);
         if mm == 1 && !w && x != 0 && b != 0 {
             self.byte(0xC5);
             self.byte(r | tail);
@@ -1246,17 +1238,17 @@ extend Code {
     fn evex_p(self: &mut Self, pfx: u32, mm: u32, w: bool, ll: u32, reg: u8, v: u8, x: u32, b: u32) {
         self.byte(0x62);
         // P0: R X B R' 0 m m m.
-        self.byte((~(reg as u32) >> 3 & 1) << 7 | x << 6 | b << 5 | (~(reg as u32) >> 4 & 1) << 4 | mm);
+        self.byte(inv_bit(reg, 3) << 7 | x << 6 | b << 5 | inv_bit(reg, 4) << 4 | mm);
         // P1: W vvvv 1 pp.
-        self.byte(w as u32 << 7 | (~(v as u32) & 15) << 3 | 4 | pp_of(pfx));
+        self.byte(w as u32 << 7 | inv_vvvv(v) << 3 | 4 | pp_of(pfx));
         // P2: z L'L b V' aaa.
-        self.byte(ll << 5 | (~(v as u32) >> 4 & 1) << 3);
+        self.byte(ll << 5 | inv_bit(v, 4) << 3);
     }
 
     /// An EVEX instruction on registers: `reg` (ModRM.reg), `v` (V'vvvv), `rm` (ModRM.rm, an xmm or a general
     /// register: EVEX.X holds its fifth bit), vector length `ll` (0: 128 bits, 1: 256, 2: 512).
     pub(package) fn evex_r(self: &mut Self, pfx: u32, mm: u32, op: u32, w: bool, ll: u32, reg: u8, v: u8, rm: u8) {
-        self.evex_p(pfx, mm, w, ll, reg, v, ~(rm as u32) >> 4 & 1, ~(rm as u32) >> 3 & 1);
+        self.evex_p(pfx, mm, w, ll, reg, v, inv_bit(rm, 4), inv_bit(rm, 3));
         self.byte(op);
         self.modrm_rr(reg, rm);
     }
@@ -1264,12 +1256,12 @@ extend Code {
     // `evex_r` with ModRM.rm memory operand `m`, its 8-bit displacement counted in `n`-byte units.
     fn evex_m(self: &mut Self, pfx: u32, mm: u32, op: u32, w: bool, ll: u32, reg: u8, v: u8, m: Mem, n: i32) {
         let x = if m.index != NOREG {
-            ~(m.index as u32) >> 3 & 1
+            inv_bit(m.index, 3)
         } else {
             1u32
         };
         let b = if m.base != RIP && m.base != NOREG {
-            ~(m.base as u32) >> 3 & 1
+            inv_bit(m.base, 3)
         } else {
             1u32
         };
@@ -1405,8 +1397,8 @@ extend Code {
             return;
         }
         self.byte(0xC4);
-        self.byte((~(dst as u32) >> 3 & 1) << 7 | 1u32 << 6 | (~(b as u32) >> 3 & 1) << 5 | 2);
-        self.byte(ast::pick(d, 0x80u32, 0u32) | (~(a as u32) & 15) << 3 | 1);
+        self.byte(inv_bit(dst, 3) << 7 | 1u32 << 6 | inv_bit(b, 3) << 5 | 2);
+        self.byte(ast::pick(d, 0x80u32, 0u32) | inv_vvvv(a) << 3 | 1);
         self.byte(0xB9);
         self.modrm_rr(dst, b);
     }
@@ -1421,14 +1413,14 @@ extend Code {
             return;
         }
         // Map 0F, prefix F3, L = 1: the two-byte form unless the index or the base needs its REX bit.
-        let rb = (~(r as u32) >> 3 & 1) << 7;
+        let rb = inv_bit(r, 3) << 7;
         let xb = if m.index != NOREG {
-            (~(m.index as u32) >> 3 & 1) << 6
+            inv_bit(m.index, 3) << 6
         } else {
             1u32 << 6
         };
         let bb = if m.base != RIP && m.base != NOREG {
-            (~(m.base as u32) >> 3 & 1) << 5
+            inv_bit(m.base, 3) << 5
         } else {
             1u32 << 5
         };
@@ -1462,6 +1454,29 @@ pub(package) const fn pp_of(pfx: u32) u32 {
     } else {
         0
     };
+}
+
+// Bit `k` (3 or 4) of register `r` inverted: VEX's and EVEX's R, X and B (bit 3), EVEX's R', X and V' (bit 4).
+const fn inv_bit(r: u32, k: u32) u32 {
+    return ~r >> k & 1;
+}
+
+// VEX's and EVEX's vvvv of register `v`: its low four bits inverted.
+const fn inv_vvvv(v: u32) u32 {
+    return ~v & 15;
+}
+
+// The ModRM mod of a displacement `disp` from a base whose low bits are `base`: 0 none, 1 eight bits counted in
+// `n8`-byte units, 2 thirty-two bits. rbp and r13 as a base (101) take a displacement even when it is 0: mod
+// 00 with rm or base 101 reads a 32-bit displacement and no base.
+const fn disp_mod(disp: i32, base: u32, n8: i32) u32 {
+    if disp == 0 && base != 5 {
+        return 0;
+    }
+    if disp % n8 == 0 && disp / n8 >= -128 && disp / n8 < 128 {
+        return 1;
+    }
+    return 2;
 }
 
 // `evex_form`: EVEX.W (0, 1, or the operation's REX.W or VEX.W); the legacy form's operand shape (`EV_MOV`:
@@ -1862,3 +1877,75 @@ const fn moved(op: &Vector<u32>, cut: &Vector<u32>, x: u32) u32 {
     }
     return x - cut[lo];
 }
+
+// ---- The encodings, proved ----
+
+// A register number of 0 to 31 splits into ModRM's three bits (or SIB's), bit 3 (REX's R, X and B as it is,
+// VEX's and EVEX's inverted) and bit 4 (EVEX's R', X and V', inverted); EVEX's vvvv holds the low four bits
+// inverted. The processor puts each back together.
+@prove_exhaustive
+lemma reg_fields(r: u32)
+    requires r < 32
+    ensures ((r >> 3 & 1) << 3 | r & 7) == (r & 15)
+    ensures ((inv_bit(r, 3) ^ 1) << 3 | (inv_bit(r, 4) ^ 1) << 4 | r & 7) == r
+    ensures (inv_vvvv(r) ^ 15 | (inv_bit(r, 4) ^ 1) << 4) == r
+    ensures inv_bit(r, 3) < 2 && inv_bit(r, 4) < 2 && inv_vvvv(r) < 16
+{}
+
+// A byte of -128 to 127 is the value once the processor sign-extends it.
+lemma byte_holds(q: i32)
+    requires q >= -128 && q < 128
+    ensures (((q as u32 & 0xFF) as u8) as i8) as i32 == q
+{}
+
+// A quotient without remainder times the divisor is the dividend.
+lemma exact_quotient(d: i32, n: i32)
+    requires n > 0 && n <= 64 && d % n == 0
+    ensures d / n * n == d
+{}
+
+// `disp_mod`, `modrm_n`: mod 0 holds no displacement and never names base 101 (which reads none and a 32-bit
+// displacement); mod 1's byte, the quotient's low eight bits, is the displacement in `n8`-byte units once
+// the processor sign-extends it (EVEX's compressed displacement, 1 byte per unit without EVEX).
+lemma disp_holds(disp: i32, base: u32, n8: i32)
+    requires base < 8 && n8 > 0 && n8 <= 64
+    ensures disp_mod(disp, base, n8) < 3
+    ensures disp_mod(disp, base, n8) != 0 || disp == 0 && base != 5
+    ensures disp_mod(disp, base, n8) != 1 || ((((disp / n8) as u32 & 0xFF) as u8) as i8) as i32 * n8 == disp
+{
+    if disp_mod(disp, base, n8) == 1 {
+        byte_holds(disp / n8);
+        exact_quotient(disp, n8);
+    }
+}
+
+// `mov_ri`: a value of 32 bits is its immediate zero-extended (`mov r32, imm32`), a value of 33 to 64 bits
+// whose top 33 bits are ones is its immediate sign-extended (`mov r/m64, imm32`); `movabs` takes the others.
+lemma mov_ri_holds(v: u64)
+    ensures v > 0xFFFFFFFF || (v as u32) as u64 == v
+    ensures v < 0xFFFFFFFF80000000 || (((v as u32) as i32) as i64) as u64 == v
+{}
+
+// `alu_ri`: an immediate of -128 to 127 is its byte sign-extended (the `0x83` forms); a 16-bit operation
+// reads the low 16 bits of the immediate, its two bytes.
+lemma alu_ri_holds(k: i32)
+    ensures k < -128 || k >= 128 || (((k as u32 & 0xFF) as u8) as i8) as i32 == k
+    ensures (k as u32 & 0xFF | (k as u32 >> 8 & 0xFF) << 8) == (k as u32 & 0xFFFF)
+{}
+
+// `jcc_back`: a jump back to `to` from code position `len`. Its 2-byte form's byte, sign-extended, is the
+// distance from the next instruction when it reaches (-128 to -2); else the 6-byte form's field, read as
+// signed, is the distance from the end of the field, at `len + 2`.
+lemma jcc_back_holds(to: i64, len: i64)
+    requires to >= 0 && to <= len && len < 0x7FFFFFF0
+    ensures to - (len + 2) < -128 || ((((to - (len + 2)) as u32 & 0xFF) as u8) as i8) as i64 + len + 2 == to
+    ensures (((to - (len + 2 + 4)) as u32) as i32) as i64 + len + 2 + 4 == to
+{}
+
+// A 32-bit displacement field at `at` (`jcc32`, `jmp32`, the RIP-relative operands), patched to reach `to`:
+// read as signed from the end of the field, it is `to`; `patch32` writes it as 4 bytes, low first.
+lemma rel32_holds(at: i64, to: i64, x: u32)
+    requires at >= 0 && to >= 0 && at < 0x7FFFFFF0 && to < 0x7FFFFFF0
+    ensures (((to - (at + 4)) as u32) as i32) as i64 + at + 4 == to
+    ensures (x & 0xFF | (x >> 8 & 0xFF) << 8 | (x >> 16 & 0xFF) << 16 | (x >> 24 & 0xFF) << 24) == x
+{}

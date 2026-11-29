@@ -64,25 +64,6 @@ const SEARCH_MAX: u64 = 4096;
 // The candidate values of one unknown in a counterexample search.
 const CANDIDATES_MAX: usize = 8;
 
-// `x`'s low `w` bits as an unsigned pattern.
-const fn bits_of<const B: usize>(x: Num<B>, w: u16) u64 {
-    let b = x.limb(0);
-    return if w >= 64 {
-        b
-    } else {
-        b & (1u64 << w as u64) - 1
-    };
-}
-
-// The value of the `w`-bit pattern `b` in a type of signedness `sg`.
-const fn val_of<const B: usize>(b: u64, w: u16, sg: bool) Num<B> {
-    let v = u64_val::<B>(b);
-    if sg && w > 0 && (b >> (w - 1) as u64 & 1) != 0 {
-        return v - Num::<B>::one().shl(w as usize);
-    }
-    return v;
-}
-
 // The values of terms under one assignment of the unknowns (the leaves): `val` for each term whose
 // `stamp` is the current one, `ok` false where the value is not defined (an operation that traps).
 struct Eval<const B: usize> {
@@ -807,6 +788,9 @@ const WK_WNEG: u8 = 18;
 const WK_ROTL: u8 = 19;
 const WK_ROTR: u8 = 20;
 const WK_CLZ: u8 = 21;
+const WK_CTZ: u8 = 22;
+const WK_POPCNT: u8 = 23;
+const WK_TO: u8 = 24;
 // A float's classifications (`Prover::float_class`).
 const FC_NAN: u8 = 1;
 const FC_INF: u8 = 2;
@@ -1072,8 +1056,6 @@ const SRC_LOOP: u32 = SRC_MEM | 0x04000000;
 const FACTOR_DEPTH: u32 = 16;
 // The nesting of the conformances a blanket `extend`'s bounds check through (`Prover::conforms`).
 const CONF_DEPTH: u32 = 4;
-const WK_CTZ: u8 = 22;
-const WK_POPCNT: u8 = 23;
 
 // `@prove_exhaustive`: the inputs of one function, and the evaluator steps of all its runs: each run
 // may take an equal share (`share`), so no split of the inputs changes a report, and the runs of every
@@ -1575,6 +1557,8 @@ const OUT_KEY: u64 = 0x6F75740000000000;
 // The blocks the walk of one definition takes (`define`): a loop runs as often as its constant trip count
 // needs, and a path still running past them is left out of the definition.
 const DEF_BLOCKS: u32 = 2048;
+// The operations deep the known bits of a bit count's operand are read (`known_bits`).
+const KNOWN_DEPTH: u32 = 8;
 // The depth to which a spec function's body unfolds the calls of other spec functions (none that is being
 // unfolded: recursion unfolds once).
 const NEST_MAX: u32 = 8;
@@ -4773,9 +4757,14 @@ extend<const B: usize> Prover<B> {
 
     // `capped` within `steps`.
     fn capped_at(self: &mut Self, hyps: &Vector<u32>, goal: u32, steps: u32) bool {
+        return self.capped_bits(hyps, goal, steps, false);
+    }
+
+    // `capped_at`, with the bits of the literals' bit operations (`Solver::implies`) when `bits` is set.
+    fn capped_bits(self: &mut Self, hyps: &Vector<u32>, goal: u32, steps: u32, bits: bool) bool {
         let limit = self.sv.limit;
         self.sv.limit = limit.min(self.sv.steps.saturating_add(steps));
-        let ok = self.sv.implies(&self.tm, hyps, goal, false);
+        let ok = self.sv.implies(&self.tm, hyps, goal, bits);
         self.sv.limit = limit;
         return ok;
     }
@@ -5307,13 +5296,30 @@ extend<const B: usize> Prover<B> {
         let mut stated = Vector::<u32>::new();
         let mut all_parts = Vector::<u32>::new();
         let mut parts = Vector::<u32>::new();
+        // The applications a fact states, also inside its disjunctions (`r == null || owns(r, 4096, 16)`):
+        // the formulas' operands, OP_TERMS * 4 terms at most per fact.
+        let mut fstack = Vector::<u32>::new();
+        let mut fops = Vector::<u32>::new();
         for j in 0..pc.len() {
             parts.clear();
             self.conjuncts(pc[j], &mut parts, 0);
             for q in 0..parts.len() {
-                let x = self.tm.at(parts[q]);
-                if x.op == T_CALL && x.w == W_BOOL && !stated.contains(&parts[q]) {
-                    stated.push(parts[q]);
+                fstack.clear();
+                fstack.push(parts[q]);
+                for _k in 0..OP_TERMS * 4 {
+                    if fstack.len() == 0 {
+                        break;
+                    }
+                    let t = fstack.pop().unwrap();
+                    let x = self.tm.at(t);
+                    if x.op == T_CALL && x.w == W_BOOL {
+                        if !stated.contains(&t) {
+                            stated.push(t);
+                        }
+                    } else if x.op == T_AND || x.op == T_OR || x.op == T_NOT {
+                        self.tm.operands(t, &mut fops);
+                        fstack.extend_copy(&fops);
+                    }
                 }
             }
             all_parts.extend_copy(&parts);
@@ -5377,20 +5383,37 @@ extend<const B: usize> Prover<B> {
                 tried += 1;
                 let e = self.tm.cmp(T_EQ, xa[diff as usize], xb[diff as usize]);
                 if !proved.contains_key(&e) {
-                    // First the facts that name either operand: the path's others only add cases.
+                    // First the facts that name either operand or one of their operands that is no constant
+                    // (`c` of `64 << c` against `4096`): the path's others only add cases.
+                    let mut keys = Vector::<u32>::new();
+                    for side in 0..2 {
+                        let o = pick(side == 0, xa[diff as usize], xb[diff as usize]);
+                        keys.push(o);
+                        self.tm.operands(o, &mut ops);
+                        for q in 0..ops.len() {
+                            let op = self.tm.at(ops[q]).op;
+                            if op != T_INT && op != T_BOOL {
+                                keys.push(ops[q]);
+                            }
+                        }
+                    }
                     let mut sel = Vector::<u32>::new();
                     for q in 0..all_parts.len() {
-                        if self.mentions(all_parts[q], xa[diff as usize]) || self.mentions(
-                            all_parts[q],
-                            xb[diff as usize],
-                        ) {
+                        let mut named = false;
+                        for k in 0..keys.len() {
+                            named = named || self.mentions(all_parts[q], keys[k]);
+                        }
+                        if named {
                             sel.push(all_parts[q]);
                         }
                     }
-                    let ok = sel.len() != 0 && sel.len() < all_parts.len() && self.capped_at(&sel, e, OWN_STEPS) || self.capped_at(
+                    // An equality of bit operations (`64 << c` against `4096`) with the bits as well.
+                    let bits = self.names_bit_op(e);
+                    let ok = sel.len() != 0 && sel.len() < all_parts.len() && self.capped_bits(&sel, e, OWN_STEPS, bits) || self.capped_bits(
                         pc,
                         e,
                         STATED_CONG_STEPS,
+                        bits,
                     );
                     proved.insert(e, ok);
                 }
@@ -13113,6 +13136,15 @@ extend<const B: usize> Prover<B> {
             }
             return self.tm.var(w, sg);
         }
+        // A wide integer's `as` of a built-in integer: its low 64 bits, which the built-in cast then reads.
+        if rv.kind == ir::RV_CAST && rv.b == ir::CAST_COERCE_FROM as u32 && w == 64 && self.wide_kind(rv.item) == WK_TO {
+            let x = self.operand(cb, cm, state, rv.a, all);
+            if self.tm.is_int(x) && !exact_w(self.tm.at(x).w) {
+                let r = self.tm.unary(T_CAST, x, w, sg);
+                let _ = self.wrap_facts(pc, r);
+                return r;
+            }
+        }
         // The implicit `from` of a wide integer (`let x: u128 = 5`, `a < 1000`): the value it converts.
         if rv.kind == ir::RV_CAST && rv.b == ir::CAST_COERCE_FROM as u32 && self.wide_kind(rv.item) == WK_FROM {
             let x = self.operand(cb, cm, state, rv.a, all);
@@ -13245,6 +13277,12 @@ extend<const B: usize> Prover<B> {
         if rv.kind == ir::RV_INTRINSIC && rv.c == ir::IN_CHUNK && rv.b == 2 && w > W_BOOL {
             let x = self.operand(cb, cm, state, cb.oper_pool[rv.a as usize], all);
             let y = self.operand(cb, cm, state, cb.oper_pool[(rv.a + 1) as usize], all);
+            // A definition's walk reads one chunk to the end: the chunks only place the preemption points,
+            // which do nothing here (the safepoint reports 0), so each choice computes the same values,
+            // and a loop the arguments fix keeps its trip count.
+            if self.def_walk {
+                return y;
+            }
             let r = self.tm.var(w, sg);
             let lt = self.tm.cmp(T_LT, x, y);
             let a1 = self.tm.cmp(T_LT, x, r);
@@ -13911,6 +13949,14 @@ extend<const B: usize> Prover<B> {
                 // site spells it.
                 let re = pick(by_ref, r, self.eta(d.module, vty, r, 0));
                 let mut eq = self.tm.cmp(T_EQ, re, v);
+                // A variant literal and another value are an atom (`Terms::cmp`): the result's tag and
+                // members as well, which a `match` of the result reads.
+                if !by_ref {
+                    let vp = self.variant_parts(d.module, vty, r, v);
+                    if vp != NONE {
+                        eq = self.tm.and(eq, vp);
+                    }
+                }
                 // A sequence's length as well: a length term of the value may be folded (`seq_len`), where
                 // the equality gives none of the call's by congruence.
                 if !by_ref && self.seq_elem(d.module, vty) != TYPE_NONE {
@@ -14270,7 +14316,8 @@ extend<const B: usize> Prover<B> {
     // overflow as the built-in integers do), WK_DIV and WK_REM `div` and `rem` (a zero divisor and
     // `MIN / -1` trap), WK_AND, WK_OR, WK_XOR and WK_NOT the bit operations, WK_SHL and WK_SHR `shl`
     // and `shr` (a count of at least the width gives 0, or -1 for a negative `Int` shifted right: no
-    // trap); and of the built-in integers (std's `core` module): WK_WADD, WK_WSUB, WK_WMUL and WK_WNEG
+    // trap), WK_TO `to_u64` and `to_i64` (the low 64 bits: the `as` of a built-in integer); and of the
+    // built-in integers (std's `core` module): WK_WADD, WK_WSUB, WK_WMUL and WK_WNEG
     // `wrapping_add`, `wrapping_sub`, `wrapping_mul` and `wrapping_neg` (the result's low bits),
     // WK_ROTL and WK_ROTR `rotate_left` and `rotate_right`, WK_CLZ and WK_CTZ `leading_zeros` and
     // `trailing_zeros`, WK_POPCNT `count_ones`; 0 for any other callee.
@@ -14315,6 +14362,8 @@ extend<const B: usize> Prover<B> {
         }
         return if name == "from" {
             WK_FROM
+        } else if name == "to_u64" || name == "to_i64" {
+            WK_TO
         } else if name == "eq" {
             WK_EQ
         } else if name == "cmp" {
@@ -15011,10 +15060,29 @@ extend<const B: usize> Prover<B> {
         } else {
             x
         };
+        // A count the known bits fix is a constant (`64 | x & 63` has 25 leading zeros in 32 bits): a
+        // definition over constants (`closed_def`) is then exact, and one whose loop the count bounds walks
+        // that loop a fixed number of times.
+        if xw > W_BOOL && xw <= 64 {
+            let (kz, ko) = self.known_bits(u, 0);
+            let maybe = ~kz & width_mask(xw);
+            let n = if maybe == 0 {
+                xw as i64
+            } else if lead && (ko >> (63 - maybe.leading_zeros()) as u64 & 1) != 0 {
+                (maybe.leading_zeros() - (64 - xw as usize)) as i64
+            } else if !lead && (ko >> maybe.trailing_zeros() as u64 & 1) != 0 {
+                maybe.trailing_zeros() as i64
+            } else {
+                -1
+            };
+            if n >= 0 {
+                return self.tm.int(wide::<B>(n), w, sg);
+            }
+        }
         // A function of `u`: one term for each evaluation.
         let mut xs = Vector::<u32>::with_capacity(1);
         xs.push(u);
-        let r = self.tm.call_k(Num::<B>::one().shl(71) + wide::<B>(pick(lead, 1i64, 2)), &xs, w, sg);
+        let r = self.tm.call_k(count_key::<B>(pick(lead, 1i64, 2)), &xs, w, sg);
         let z = self.tm.int(Num::<B>::zero(), xw, false);
         let one = self.tm.int(Num::<B>::one(), xw, false);
         let wv = self.tm.int(wide::<B>(xw), w, sg);
@@ -15046,6 +15114,67 @@ extend<const B: usize> Prover<B> {
         return r;
     }
 
+    // The bits of integer term `t` (at most 64 bits wide) its operations fix: a mask of the bits known 0 and
+    // one of the bits known 1, in its width. Constants and the bit operations over them, `depth` levels deep.
+    fn known_bits(self: &Self, t: u32, depth: u32) (u64, u64) {
+        let x = self.tm.at(t);
+        if x.w <= W_BOOL || x.w > 64 {
+            return 0, 0;
+        }
+        let full = width_mask(x.w);
+        if x.op == T_INT {
+            let b = bits_of(x.k, x.w);
+            return ~b & full, b;
+        }
+        if depth >= KNOWN_DEPTH {
+            return 0, 0;
+        }
+        if x.op == T_BNOT {
+            let (z, o) = self.known_bits(x.a, depth + 1);
+            return o, z;
+        }
+        if x.op == T_BAND || x.op == T_BOR || x.op == T_BXOR {
+            let (za, oa) = self.known_bits(x.a, depth + 1);
+            let (zb, ob) = self.known_bits(x.b, depth + 1);
+            return if x.op == T_BAND {
+                (za | zb, oa & ob)
+            } else if x.op == T_BOR {
+                (za & zb, oa | ob)
+            } else {
+                (za & zb | oa & ob, za & ob | oa & zb)
+            };
+        }
+        if (x.op == T_SHL || x.op == T_SHR && !x.sg) && self.tm.at(x.b).op == T_INT {
+            let c = self.tm.at(x.b).k;
+            if c.is_negative() || wide::<B>(x.w) <= c {
+                return 0, 0;
+            }
+            let n = c.to_i64() as u64;
+            let (z, o) = self.known_bits(x.a, depth + 1);
+            let low = (1u64 << n) - 1;
+            return if x.op == T_SHL {
+                ((z << n | low) & full, o << n & full)
+            } else {
+                (z >> n | full & ~(full >> n), o >> n)
+            };
+        }
+        if x.op == T_CAST {
+            let a = self.tm.at(x.a);
+            if a.w <= W_BOOL || a.w > 64 {
+                return 0, 0;
+            }
+            let (z, o) = self.known_bits(x.a, depth + 1);
+            // Narrowing keeps the low bits; widening a value of an unsigned type adds zeros.
+            if a.w >= x.w {
+                return z & full, o & full;
+            }
+            if !a.sg {
+                return z | full & ~width_mask(a.w), o;
+            }
+        }
+        return 0, 0;
+    }
+
     // The number of one bits of `x` (of type `w`, `sg`): the sum of its bits as unsigned.
     fn ones(self: &mut Self, pc: &mut Vector<u32>, x: u32, w: u16, sg: bool) u32 {
         let xt = self.tm.at(x);
@@ -15055,9 +15184,15 @@ extend<const B: usize> Prover<B> {
         } else {
             x
         };
+        if xw > W_BOOL && xw <= 64 {
+            let (kz, ko) = self.known_bits(u, 0);
+            if (kz | ko) == width_mask(xw) {
+                return self.tm.int(wide::<B>(ko.count_ones() as i64), w, sg);
+            }
+        }
         let mut xs = Vector::<u32>::with_capacity(1);
         xs.push(u);
-        let r = self.tm.call_k(Num::<B>::one().shl(71) + wide::<B>(3), &xs, w, sg);
+        let r = self.tm.call_k(count_key::<B>(3), &xs, w, sg);
         // The complement's count is the width less the count: one fact, where the sums of both would leave
         // the bit solver two adder chains to match.
         let ut = self.tm.at(u);
@@ -15873,12 +16008,15 @@ extend<const B: usize> Prover<B> {
         }
     }
 
-    // Split unsigned `x` (width `w`, not a constant) at bit `c` (0 < c < w): `x >> c` and `x & (2^c - 1)`,
+    // Split unsigned `x` (not a constant, of `w` bits or fewer: a widened operand keeps its own type) at bit
+    // `c` (0 < c < x's width): `x >> c` and `x & (2^c - 1)`,
     // with `x` their sum `(x >> c) * 2^c + (x & (2^c - 1))` (`shifted` gives the quotient's facts). The low
     // part's term, NONE for no split; kept in `splits` for the products of `x` (`product_facts`).
     fn split_of(self: &mut Self, pc: &mut Vector<u32>, x: u32, c: usize, w: u16) u32 {
         let xt = self.tm.at(x);
-        if c == 0 || c >= w as usize || xt.sg || exact_w(xt.w) || xt.op == T_INT || !self.tm.is_int(x) {
+        if c == 0 || c >= w as usize || c >= xt.w as usize || xt.sg || exact_w(xt.w) || xt.op == T_INT || !self.tm.is_int(
+            x,
+        ) {
             return NONE;
         }
         let p = Num::<B>::one().shl(c);
@@ -17177,6 +17315,39 @@ extend<const B: usize> Prover<B> {
     }
 
     // The declaration `ty` (of module `m`) is an instance of, through references: (module, node).
+    // That value `r` of enum type `ty` (of module `m`) is variant literal `v`: its tag is the variant's, as a
+    // discriminant read gives it (`rvalue_in`), and each member of its downcast is the literal's. NONE where
+    // `v` is no variant literal.
+    fn variant_parts(self: &mut Self, m: ModuleId, ty: TypeId, r: u32, v: u32) u32 {
+        let vx = self.tm.at(v);
+        if vx.op != T_AGG || vx.k.is_zero() {
+            return NONE;
+        }
+        let (dm, dn) = self.decl_of(m, ty);
+        if dn == NODE_NONE {
+            return NONE;
+        }
+        let vi = (vx.k - Num::<B>::one()).to_i64();
+        let mut tag = vi;
+        let mut neg = false;
+        if self.ast_of(dm).enum_explicit(dn) && !lay::variant_tag(self.pkg(), dm, dn, vi, &mut tag, &mut neg) {
+            return NONE;
+        }
+        let t = self.tm.make(Term::<B> { k: Num::<B>::zero(), a: r, b: 0, op: T_TAG, w: 32, sg: neg });
+        let kt = self.tm.int(wide::<B>(tag), 32, neg);
+        let mut f = self.tm.cmp(T_EQ, t, kt);
+        let down = self.tm.make(Term::<B> { k: wide::<B>(vi), a: r, b: 0, op: T_DOWN, w: W_OTHER, sg: false });
+        for j in 0..vx.b {
+            let mv = self.tm.args[(vx.a + j) as usize];
+            let mt = self.tm.at(mv);
+            let key = self.tm.int(wide::<B>(j), 64, false);
+            let s = self.sel(down, key, mt.w, mt.sg);
+            let e = self.tm.cmp(T_EQ, s, mv);
+            f = self.tm.and(f, e);
+        }
+        return f;
+    }
+
     fn decl_of(self: &Self, m: ModuleId, ty: TypeId) (ModuleId, NodeId) {
         if ty == TYPE_NONE {
             return 0, NODE_NONE;

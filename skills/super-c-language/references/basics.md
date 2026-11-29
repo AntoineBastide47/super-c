@@ -179,7 +179,10 @@ bounds its quotient (`requires a < 1000` proves `a / 2 < 500`). A goal over bit 
 casts, divisions or products that the arithmetic cannot decide is decided on the bits of its values
 (a SAT refutation): `x ^ y ^ y == x`, `x & (x - 1) < x` for `x > 0`, and the built-in integers'
 `wrapping_add`, `wrapping_sub`, `wrapping_mul`, `wrapping_neg`, `rotate_left` and `rotate_right`
-(`x.rotate_left(n).rotate_right(n) == x`); its counterexample comes from the bits' model. An equality
+(`x.rotate_left(n).rotate_right(n) == x`); its counterexample comes from the bits' model.
+`leading_zeros`, `trailing_zeros` and `count_ones` are constants where masks and constants fix the bits
+they count (`(x | 1).trailing_zeros() == 0`), and a wide integer's `as` of a built-in integer is its
+low 64 bits. An equality
 of two `wrapping_add` sums of one type, of the same terms in another order or grouping and constants
 of the same wrapped sum, holds without the bits (`(a + b) + c == (c + a) + b`, also of `u64`, where the bits of a
 regrouped sum pass the solver's budget). A wider integer is a

@@ -1608,6 +1608,11 @@ extend<const B: usize> Solver<B> {
                 }
                 continue;
             }
+            // A bit count is a function of its operand's bits: the operand's unknowns join its set, so that
+            // the facts of the operand go to the bits with the count's definition.
+            if is_count(&x) {
+                self.queue.push(tm.args[x.a as usize]);
+            }
             if first == NONE {
                 first = u;
             } else {

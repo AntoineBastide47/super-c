@@ -278,6 +278,45 @@ pub(package) const W_NAT: u16 = 0xFFFE;
 pub(package) const W_INT: u16 = 0xFFFF;
 
 // Whether width `w` is `nat`'s or `int`'s.
+// The mask of the low `w` bits (`w` 1 to 64).
+pub(package) const fn width_mask(w: u16) u64 {
+    return if w >= 64 {
+        0xFFFFFFFFFFFFFFFFu64
+    } else {
+        (1u64 << w as u64) - 1
+    };
+}
+
+// `x`'s low `w` bits as an unsigned pattern.
+pub(package) const fn bits_of<const B: usize>(x: Num<B>, w: u16) u64 {
+    let b = x.limb(0);
+    return if w >= 64 {
+        b
+    } else {
+        b & (1u64 << w as u64) - 1
+    };
+}
+
+// The value of the `w`-bit pattern `b` in a type of signedness `sg`.
+pub(package) const fn val_of<const B: usize>(b: u64, w: u16, sg: bool) Num<B> {
+    let v = u64_val::<B>(b);
+    if sg && w > 0 && (b >> (w - 1) as u64 & 1) != 0 {
+        return v - Num::<B>::one().shl(w as usize);
+    }
+    return v;
+}
+
+// The key of the count of an integer's leading zeros (`kind` 1), trailing zeros (2) or one bits (3), a
+// function of its operand's bits: past every callee's key, below the sequences' functions.
+pub(package) const fn count_key<const B: usize>(kind: i64) Num<B> {
+    return Num::<B>::one().shl(71) + wide::<B>(kind);
+}
+
+// Whether `x` is a bit count (`count_key`).
+pub(package) const fn is_count<const B: usize>(x: &Term<B>) bool {
+    return x.op == T_CALL && x.b == 1 && count_key::<B>(0) < x.k && x.k <= count_key::<B>(3);
+}
+
 pub(package) const fn exact_w(w: u16) bool {
     return w >= W_NAT;
 }
@@ -501,6 +540,29 @@ extend<const B: usize> Terms<B> {
                 } else {
                     Some(x.k - y.k * q)
                 }
+            } else if (op == T_BAND || op == T_BOR || op == T_BXOR) && w > W_BOOL && w <= 64 {
+                // The bits of a fixed width, as `Eval::apply` reads them.
+                let p = bits_of(x.k, w);
+                let q = bits_of(y.k, w);
+                let r = if op == T_BAND {
+                    p & q
+                } else if op == T_BOR {
+                    p | q
+                } else {
+                    p ^ q
+                };
+                Some(val_of::<B>(r, w, sg))
+            } else if (op == T_SHL || op == T_SHR) && w > W_BOOL && w <= 64 && !y.k.is_negative() && y.k < wide::<B>(w) {
+                // A count below the width; a signed `>>` of a negative value is the floor of its quotient.
+                let c = y.k.to_i64() as u64;
+                if op == T_SHL {
+                    Some(val_of::<B>(bits_of(u64_val::<B>(bits_of(x.k, w) << c), w), w, sg))
+                } else if sg && x.k.is_negative() {
+                    let d = Num::<B>::one().shl(c as usize);
+                    Some(x.k.div_euclid(&d))
+                } else {
+                    Some(val_of::<B>(bits_of(x.k, w) >> c, w, sg))
+                }
             } else {
                 Option::<Num<B>>::None
             };
@@ -551,6 +613,18 @@ extend<const B: usize> Terms<B> {
         }
         if (op == T_BOR || op == T_BXOR) && y.op == T_INT && y.k.is_zero() {
             return a;
+        }
+        // An `and` with every bit of the width is its other operand, with no bit 0; an `or` with every bit
+        // is every bit: `v & 0xFFFFFFFFFFFFFFFF` and `v` are one term.
+        if (op == T_BAND || op == T_BOR) && w > W_BOOL && w <= 64 && (x.op == T_INT || y.op == T_INT) {
+            let (c, o) = pick(y.op == T_INT, (y, a), (x, b));
+            let bits = bits_of(c.k, w);
+            if op == T_BAND && bits == width_mask(w) {
+                return o;
+            }
+            if op == T_BAND && bits == 0 || op == T_BOR && bits == width_mask(w) {
+                return self.int(val_of::<B>(bits, w, sg), w, sg);
+            }
         }
         if op == T_MUL && x.op != T_INT && y.op != T_INT && (compound(x.op) || compound(y.op)) {
             let r = self.product(a, b, w, sg);

@@ -7,6 +7,7 @@ import ast::ast as *;
 import module::loader as loader;
 import ir::interp as iri;
 import target::table as tgt;
+import std::spec::arith as arith;
 
 /// Immutable target data. Every supported target currently shares the flat C data model except for
 /// pointer width; new axes (endianness, aggregate rules) join here, not at call sites.
@@ -457,6 +458,36 @@ pub(package) const fn round_up(v: u64, a: u64) u64 {
     return (v + a - 1) / a * a;
 }
 
+// `round_up`: the least multiple of `a` at or above `v`.
+lemma round_up_holds(v: u64, a: u64)
+    requires a >= 1 && v <= 0xFFFFFFFFFFFFFFFF - a
+    ensures round_up(v, a) % a == 0 && v <= round_up(v, a) && round_up(v, a) < v + a
+{
+    if a > 1 {
+        let n = v + a - 1;
+        let q = n / a;
+        assert q as int * a as int <= n as int && n as int < q as int * a as int + a as int by {};
+        arith::mod_unique(q as int * a as int, q as int, 0, a as int);
+    }
+}
+
+// `place_members`: a member of size `sz` and alignment `al` after `s` bytes starts at or past them, at a
+// multiple of its alignment, and the check against u64::MAX keeps its end in u64.
+lemma place_step(s: u64, al: u64, sz: u64)
+    requires al >= 1 && al < 0x8000000000000000 && sz < 0x8000000000000000 && s <= 0xFFFFFFFFFFFFFFFF - al - sz
+    ensures s <= round_up(s, al) && round_up(s, al) % al == 0 && round_up(s, al) <= 0xFFFFFFFFFFFFFFFF - sz
+{
+    round_up_holds(s, al);
+}
+
+// A power of two at most another divides it: a member's alignment divides its aggregate's, so each element
+// of an array of the aggregate (its size a multiple of that alignment) keeps every member aligned.
+@prove_exhaustive
+lemma pow2_divides(i: u32, j: u32)
+    requires i <= j && j < 64
+    ensures (1u64 << j) % (1u64 << i) == 0
+{}
+
 /// The frame that binds instance `it`'s arguments (types of module `argm`) to the generic
 /// parameters of its declaration in `da`, below `parent`.
 pub(package) fn inst_frame(da: &Ast, it: &TyInstance, argm: ModuleId, parent: *const LayoutEnv) LayoutEnv {
@@ -469,6 +500,43 @@ pub(package) fn inst_frame(da: &Ast, it: &TyInstance, argm: ModuleId, parent: *c
         i = i + 1;
     }
     return frame;
+}
+
+// `enum_shape`: the tag (a byte for at most 256 variants numbered in order, `ast::enum_tag_is_byte`, which
+// it holds; else 4 bytes) ends at or before the payload, which starts at a multiple of its alignment; the
+// size covers both and is a multiple of the enum's alignment.
+lemma enum_holds(tag: u64, n: u64, ua: u64, us: u64)
+    requires (tag == 1 && n <= 256 || tag == 4) && ua >= 1 && ua < 0x100000000 && us < 0x100000000
+    ensures tag != 1 || n == 0 || n - 1 <= 0xFF
+    ensures tag <= round_up(tag, ua) && round_up(tag, ua) % ua == 0
+    ensures round_up(
+        round_up(tag, ua) + us,
+        if ua > tag {
+            ua
+        } else {
+            tag
+        },
+    ) >= round_up(tag, ua) + us
+    ensures round_up(
+        round_up(tag, ua) + us,
+        if ua > tag {
+            ua
+        } else {
+            tag
+        },
+    ) % if ua > tag {
+        ua
+    } else {
+        tag
+    } == 0
+{
+    round_up_holds(tag, ua);
+    let sa = if ua > tag {
+        ua
+    } else {
+        tag
+    };
+    round_up_holds(round_up(tag, ua) + us, sa);
 }
 
 pub(package) struct Svc {
