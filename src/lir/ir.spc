@@ -3497,3 +3497,20 @@ lemma ashr128_x86(hi: u64, lo: u64, n: u64)
         pair(0, 0)
     })
 {}
+
+// x86's `shld hi, lo, cl` and `shrd lo, hi, cl` by their manual's definition (a count of 0 leaves the
+// destination) are arm64's form and `shld`, `shrd` above.
+lemma shd_holds(hi: u64, lo: u64, m: u64)
+    requires m < 64
+    ensures if m == 0 {
+        hi
+    } else {
+        hi << m | lo >> 64 - m
+    } == (hi << m | lo >> 1 >> 63 - m)
+    ensures if m == 0 {
+        lo
+    } else {
+        lo >> m | hi << 64 - m
+    } == (lo >> m | hi << 1 << 63 - m)
+    ensures shld(hi, lo, m) == (hi << m | lo >> 1 >> 63 - m) && shrd(lo, hi, m) == (lo >> m | hi << 1 << 63 - m)
+{}

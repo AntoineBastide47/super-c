@@ -1949,3 +1949,79 @@ lemma rel32_holds(at: i64, to: i64, x: u32)
     ensures (((to - (at + 4)) as u32) as i32) as i64 + at + 4 == to
     ensures (x & 0xFF | (x >> 8 & 0xFF) << 8 | (x >> 16 & 0xFF) << 16 | (x >> 24 & 0xFF) << 24) == x
 {}
+
+// Whether condition `cc` holds on the flags `f` (bit 0 CF, 1 ZF, 2 SF, 3 OF, 4 PF), as the processor tests
+// it (Intel SDM, Jcc).
+const fn cc_holds(cc: u32, f: u32) bool {
+    let cf = (f & 1) != 0;
+    let zf = (f & 2) != 0;
+    let sf = (f & 4) != 0;
+    let of = (f & 8) != 0;
+    let pf = (f & 16) != 0;
+    let c = cc >> 1;
+    let t = if c == 0 {
+        of
+    } else if c == 1 {
+        cf
+    } else if c == 2 {
+        zf
+    } else if c == 3 {
+        cf || zf
+    } else if c == 4 {
+        sf
+    } else if c == 5 {
+        pf
+    } else if c == 6 {
+        sf != of
+    } else {
+        zf || sf != of
+    };
+    return t != ((cc & 1) != 0);
+}
+
+// `invert`: the opposite condition holds where the condition does not, on every flags value.
+@prove_exhaustive
+lemma invert_holds(cc: u32, f: u32)
+    requires cc < 16 && f < 32
+    ensures invert(cc) < 16 && cc_holds(invert(cc), f) == !cc_holds(cc, f)
+{}
+
+// `pp_of`: the processor reads the prefix back from the `pp` field (00 none, 01 66, 10 F3, 11 F2).
+lemma pp_holds(pfx: u32)
+    requires pfx == 0 || pfx == 0x66 || pfx == 0xF3 || pfx == 0xF2
+    ensures pp_of(pfx) < 4 && if pp_of(pfx) == 0 {
+        0u32
+    } else if pp_of(pfx) == 1 {
+        0x66
+    } else if pp_of(pfx) == 2 {
+        0xF3
+    } else {
+        0xF2
+    } == pfx
+{}
+
+// `ev_n`: the unit of an EVEX 8-bit displacement on 16-, 32- or 64-byte vectors is 1 to 64 bytes, the range
+// `disp_holds` takes for `n8`.
+lemma ev_n_holds(f: u32, vl: u32, w: bool)
+    requires vl == 16 || vl == 32 || vl == 64
+    ensures ev_n(f, vl, w) >= 1 && ev_n(f, vl, w) <= 64
+{
+    let k = f >> 4;
+    if k < 4 {
+        assert vl >> k >= 2 && vl >> k <= 64 by {
+            if k == 0 {} else if k == 1 {} else if k == 2 {} else {}
+        };
+    } else if k < 9 {
+        assert 1i32 << (k - 4) as i32 >= 1 && 1i32 << (k - 4) as i32 <= 16 by {};
+    }
+}
+
+// `commutes`: the bits of `COMMUTES` are the operations its comment lists: `andps` 54, `orps` 56, `xorps` 57,
+// `addps` 58, `mulps` 59, `pcmpeq` 74 to 76, `paddq` D4, `pmullw` D5, `pminub` DA, `pand` DB, `paddus` DC
+// and DD, `pmaxub` DE, `pavg` E0 and E3, `pmulh` E4 and E5, `pminsw` EA, `por` EB, `padds` EC and ED,
+// `pmaxsw` EE, `pxor` EF, `pmuludq` F4, `pmaddwd` F5, `psadbw` F6 and `padd` FC to FE.
+@prove_exhaustive
+lemma commutes_holds(o: u32)
+    requires o < 256
+    ensures commutes(o) == (o == 0x54 || o >= 0x56 && o <= 0x59 || o >= 0x74 && o <= 0x76 || o == 0xD4 || o == 0xD5 || o >= 0xDA && o <= 0xDE || o == 0xE0 || o >= 0xE3 && o <= 0xE5 || o >= 0xEA && o <= 0xEF || o >= 0xF4 && o <= 0xF6 || o >= 0xFC && o <= 0xFE)
+{}

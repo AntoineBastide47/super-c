@@ -378,6 +378,10 @@ extend<const B: usize> Eval<B> {
             return Some(val_of::<B>(p >> c, x.w, x.sg));
         }
         if x.op == T_CAST {
+            // Past 64 bits (a wide integer's `as`), the value modulo 2^w in the type's signedness.
+            if x.w > 64 && !exact_w(x.w) {
+                return Some(Terms::<B>::wrap(a, x.w, x.sg));
+            }
             return Some(val_of::<B>(bits_of(a, x.w), x.w, x.sg));
         }
         if x.op == T_ORD {
@@ -791,6 +795,7 @@ const WK_CLZ: u8 = 21;
 const WK_CTZ: u8 = 22;
 const WK_POPCNT: u8 = 23;
 const WK_TO: u8 = 24;
+const WK_CAST: u8 = 25;
 // A float's classifications (`Prover::float_class`).
 const FC_NAN: u8 = 1;
 const FC_INF: u8 = 2;
@@ -948,8 +953,10 @@ const fn soft_value(bits: u64, w: u16, fd: u64) f64 {
 const fn host_fd(fw: u16) u64 {
     return pick(fw == 32, FD32, FD64);
 }
-// Whether the blocks of body `cb` reachable from its entry hold a cycle (a loop): a depth-first walk
-// meets a block still on its stack. Block numbers follow no order.
+// Whether the blocks of body `cb` reachable from its entry hold a cycle (a loop) that may not end: a
+// depth-first walk meets a block still on its stack, other than the head of a loop over a range with an
+// end (`ir::RangeLoop`), which runs once per value of the range: its binding is not written and its end
+// is read once. Block numbers follow no order.
 fn has_cycle(cb: &ir::CoreBody) bool {
     let n = cb.blocks.len();
     // 0 unseen, 1 on the stack, 2 done.
@@ -988,7 +995,14 @@ fn has_cycle(cb: &ir::CoreBody) bool {
             continue;
         }
         if mark[nx as usize] == 1 {
-            return true;
+            let mut ranged = false;
+            for q in 0..cb.ranges.len() {
+                let r = cb.ranges[q];
+                ranged = ranged || r.head == nx && (r.end_pl != ir::IR_NONE || r.end_k != ir::IR_NONE);
+            }
+            if !ranged {
+                return true;
+            }
         }
         if mark[nx as usize] == 0 {
             mark.set(nx as usize, 1);
@@ -4870,7 +4884,48 @@ extend<const B: usize> Prover<B> {
                 return true;
             }
         }
-        return self.holds_at(pc0, goal);
+        if self.holds_at(pc0, goal) {
+            return true;
+        }
+        // A disjunction with disequalities: the rest where each fails, the equalities path facts
+        // (`ty != 4 || f(ty) == f(4)`: `f(ty) == f(4)` where `ty == 4`). As facts, the equalities reach the
+        // congruence closure; a goal's disjunct does not.
+        if self.tm.at(goal).op != T_OR {
+            return false;
+        }
+        let mut ors = Vector::<u32>::new();
+        let mut stack = Vector::<u32>::new();
+        stack.push(goal);
+        for _k in 0..64 {
+            if stack.len() == 0 {
+                break;
+            }
+            let t = stack.pop().unwrap();
+            let x = self.tm.at(t);
+            if x.op == T_OR {
+                stack.push(x.a);
+                stack.push(x.b);
+            } else {
+                ors.push(t);
+            }
+        }
+        if stack.len() != 0 {
+            return false;
+        }
+        let mut pc2 = pc0.clone();
+        let mut rest = self.tm.boolean(false);
+        for j in 0..ors.len() {
+            let x = self.tm.at(ors[j]);
+            if x.op == T_NE || x.op == T_NOT && self.tm.at(x.a).op == T_EQ {
+                pc2.push(self.tm.not(ors[j]));
+            } else {
+                rest = self.tm.or(rest, ors[j]);
+            }
+        }
+        if pc2.len() == pc0.len() || self.tm.at(rest).op == T_BOOL {
+            return false;
+        }
+        return self.holds_at(&pc2, rest);
     }
 
     // Whether path `pc` states `c`: as a fact or a part of one, or as the equal of a value it states
@@ -8375,8 +8430,13 @@ extend<const B: usize> Prover<B> {
                 cb.module
             };
             let mut v: i64 = 0;
-            if c.int_value(&self.pkg().modules.at(sm as usize).source, &mut v) {
-                let k = if !sg && v < 0 {
+            let src = self.pkg().modules.at(sm as usize).source.as_str();
+            if c.int_value(src, &mut v) {
+                // A literal's digits name a magnitude: into `int` one from 2^63 on stays positive.
+                let spelled = c.raw.start < c.raw.end && c.raw.end as usize <= src.len() && src.byte_at(
+                    c.raw.start as usize,
+                ) >= 48 && src.byte_at(c.raw.start as usize) <= 57;
+                let k = if (!sg || exact_w(w) && spelled) && v < 0 {
                     u64_val::<B>(v as u64)
                 } else {
                     wide::<B>(v)
@@ -13136,13 +13196,14 @@ extend<const B: usize> Prover<B> {
             }
             return self.tm.var(w, sg);
         }
-        // A wide integer's `as` of a built-in integer: its low 64 bits, which the built-in cast then reads.
-        if rv.kind == ir::RV_CAST && rv.b == ir::CAST_COERCE_FROM as u32 && w == 64 && self.wide_kind(rv.item) == WK_TO {
+        // A wide integer's `as` of a built-in integer: its low 64 bits, which the built-in cast then reads; of
+        // another wide integer: the value modulo 2^N in the target's signedness. A value the target holds
+        // keeps it.
+        let wk = pick(rv.kind == ir::RV_CAST && rv.b == ir::CAST_COERCE_FROM as u32, self.wide_kind(rv.item), 0);
+        if wk == WK_TO && w == 64 || wk == WK_CAST && w > W_BOOL && !exact_w(w) {
             let x = self.operand(cb, cm, state, rv.a, all);
             if self.tm.is_int(x) && !exact_w(self.tm.at(x).w) {
-                let r = self.tm.unary(T_CAST, x, w, sg);
-                let _ = self.wrap_facts(pc, r);
-                return r;
+                return self.wide_cast(pc, x, w, sg);
             }
         }
         // The implicit `from` of a wide integer (`let x: u128 = 5`, `a < 1000`): the value it converts.
@@ -13202,7 +13263,9 @@ extend<const B: usize> Prover<B> {
                 let a1 = self.tm.and(x, e1);
                 let nx = self.tm.not(x);
                 let a0 = self.tm.and(nx, e0);
-                pc.push(self.tm.or(a1, a0));
+                // The cast's definition: a definition's walk keeps it with the result that names the cast.
+                let f = self.tm.or(a1, a0);
+                self.derive(pc, f, c);
                 return c;
             }
             if xs.w > W_BOOL && w > W_BOOL {
@@ -14196,37 +14259,49 @@ extend<const B: usize> Prover<B> {
                 self.call_outs.clear();
             }
             self.chain_ensures(cb, cm, state, t, r, all, sp);
-            // A `&mut` argument refers to the value the call leaves (`call_outs`), else to an unknown one.
-            for j in 0..t.args_len {
-                let ma = self.mut_arg(cb, cm, state, t, j);
-                if ma == MA_NONE {
-                    continue;
-                }
-                let mut nv = NONE;
-                for q in 0..self.call_outs.len() {
-                    if (self.call_outs[q] >> 32) as u32 == j {
-                        nv = (self.call_outs[q] & 0xFFFFFFFFu64) as u32;
-                    }
-                }
-                if ma >> 32 == MA_PLACE {
-                    self.write_place(cb, cm, state, (ma & 0xFFFFFFFFu64) as u32, nv, all);
-                } else if ma >> 32 == MA_SLOT {
-                    let l = (ma & 0xFFFFFFFFu64) as u32;
-                    if nv == NONE {
-                        self.forget(cb, cm, state, l);
-                    } else {
-                        state.set(l as usize, nv);
-                    }
-                } else if self.def_walk {
-                    self.def_bad = true;
-                }
-            }
+            self.write_outs(cb, cm, state, t, all);
         }
         if t.dests_len == 1 {
             self.write_place(cb, cm, state, cb.dest_pool[t.dests_start as usize], r, all);
         } else {
             for j in t.dests_start..t.dests_start + t.dests_len {
                 self.write_place(cb, cm, state, cb.dest_pool[j as usize], NONE, all);
+            }
+        }
+    }
+
+    // After call `t` of a contract chain or of ghost code: each `&mut` argument refers to the value the
+    // call leaves (`call_outs`), else to an unknown one.
+    fn write_outs(
+        self: &mut Self,
+        cb: &ir::CoreBody,
+        cm: ModuleId,
+        state: &mut Vector<u32>,
+        t: &ir::Terminator,
+        all: bool,
+    ) {
+        for j in 0..t.args_len {
+            let ma = self.mut_arg(cb, cm, state, t, j);
+            if ma == MA_NONE {
+                continue;
+            }
+            let mut nv = NONE;
+            for q in 0..self.call_outs.len() {
+                if (self.call_outs[q] >> 32) as u32 == j {
+                    nv = (self.call_outs[q] & 0xFFFFFFFFu64) as u32;
+                }
+            }
+            if ma >> 32 == MA_PLACE {
+                self.write_place(cb, cm, state, (ma & 0xFFFFFFFFu64) as u32, nv, all);
+            } else if ma >> 32 == MA_SLOT {
+                let l = (ma & 0xFFFFFFFFu64) as u32;
+                if nv == NONE {
+                    self.forget(cb, cm, state, l);
+                } else {
+                    state.set(l as usize, nv);
+                }
+            } else if self.def_walk {
+                self.def_bad = true;
             }
         }
     }
@@ -14316,7 +14391,9 @@ extend<const B: usize> Prover<B> {
     // overflow as the built-in integers do), WK_DIV and WK_REM `div` and `rem` (a zero divisor and
     // `MIN / -1` trap), WK_AND, WK_OR, WK_XOR and WK_NOT the bit operations, WK_SHL and WK_SHR `shl`
     // and `shr` (a count of at least the width gives 0, or -1 for a negative `Int` shifted right: no
-    // trap), WK_TO `to_u64` and `to_i64` (the low 64 bits: the `as` of a built-in integer); and of the
+    // trap), WK_TO `to_u64` and `to_i64` (the low 64 bits: the `as` of a built-in integer), WK_CAST
+    // `cast_unsigned` and `cast_signed` (the `as` of another wide integer: the value modulo 2^N, read
+    // in the target's signedness); and of the
     // built-in integers (std's `core` module): WK_WADD, WK_WSUB, WK_WMUL and WK_WNEG
     // `wrapping_add`, `wrapping_sub`, `wrapping_mul` and `wrapping_neg` (the result's low bits),
     // WK_ROTL and WK_ROTR `rotate_left` and `rotate_right`, WK_CLZ and WK_CTZ `leading_zeros` and
@@ -14364,6 +14441,8 @@ extend<const B: usize> Prover<B> {
             WK_FROM
         } else if name == "to_u64" || name == "to_i64" {
             WK_TO
+        } else if name == "cast_unsigned" || name == "cast_signed" {
+            WK_CAST
         } else if name == "eq" {
             WK_EQ
         } else if name == "cmp" {
@@ -14414,7 +14493,7 @@ extend<const B: usize> Prover<B> {
     ) u32 {
         let k = self.wide_kind(t.callee);
         let n = pick(
-            k == WK_FROM || k == WK_NOT || k == WK_WNEG || k == WK_CLZ || k == WK_CTZ || k == WK_POPCNT,
+            k == WK_FROM || k == WK_TO || k == WK_CAST || k == WK_NOT || k == WK_WNEG || k == WK_CLZ || k == WK_CTZ || k == WK_POPCNT,
             1u32,
             2,
         );
@@ -14441,6 +14520,10 @@ extend<const B: usize> Prover<B> {
         let b = xs[1];
         if k == WK_FROM {
             return self.widened(a, w, sg);
+        }
+        // A wide integer's `as` called in a clause, as the cast reads it (`rvalue_in`).
+        if k == WK_TO && w == 64 || k == WK_CAST && w > W_BOOL && !exact_w(w) {
+            return self.wide_cast(pc, a, w, sg);
         }
         if k == WK_EQ {
             return self.tm.cmp(T_EQ, a, b);
@@ -15283,7 +15366,7 @@ extend<const B: usize> Prover<B> {
             self.derive(pc, f, r);
         }
         let yt = self.tm.at(y);
-        if !self.tm.is_int(x) || !self.tm.is_int(y) || yt.op == T_INT && !(Num::<B>::zero() < yt.k) {
+        if !self.tm.is_int(x) || !self.tm.is_int(y) || yt.op == T_INT && yt.k.is_zero() {
             return r;
         }
         let q = if div {
@@ -15291,7 +15374,7 @@ extend<const B: usize> Prover<B> {
         } else {
             self.tm.arith(T_DIV, x, y, w, sg)
         };
-        if yt.op == T_INT {
+        if yt.op == T_INT && Num::<B>::zero() < yt.k {
             self.quotient(pc, x, q, yt.k, w, sg, false);
         } else {
             self.quotient_by(pc, x, q, y, w, sg);
@@ -15333,17 +15416,41 @@ extend<const B: usize> Prover<B> {
         self.derive(pc, f, q);
     }
 
-    // The facts of quotient `q` of `x` by an unknown `y`, where `y > 0`, as `quotient` gives them for a
-    // constant: the product `q * y` an atom.
+    // The facts of quotient `q` of `x` by `y`, not 0 (an unknown, or a negative constant), as `quotient`
+    // gives them for a positive constant, truncated toward zero: the remainder `x - q * y` has `x`'s sign and
+    // a magnitude below `|y|`; the product `q * y` an atom.
     fn quotient_by(self: &mut Self, pc: &mut Vector<u32>, x: u32, q: u32, y: u32, w: u16, sg: bool) {
         let yx = self.tm.at(y);
-        let zero = self.tm.int(Num::<B>::zero(), w, sg);
         let one = self.tm.int(Num::<B>::one(), yx.w, yx.sg);
         let qy = self.tm.arith(T_MUL, q, y, w, sg);
         let d = self.tm.arith(T_SUB, x, qy, w, sg);
+        let yz = self.tm.int(Num::<B>::zero(), yx.w, yx.sg);
+        // `y > 0`: the remainder in [-(y - 1), y - 1].
         let top = self.tm.arith(T_SUB, y, one, yx.w, yx.sg);
         let ny = self.tm.neg(y, yx.w, true);
         let bot = self.tm.arith(T_ADD, ny, one, yx.w, true);
+        let f = self.remainder_bounds(x, d, top, bot, w, sg);
+        let ypos = self.tm.cmp(T_LT, yz, y);
+        let nyp = self.tm.not(ypos);
+        let g = self.tm.or(nyp, f);
+        self.derive(pc, g, q);
+        if !yx.sg {
+            return;
+        }
+        // `y < 0`: the remainder in [y + 1, -y - 1].
+        let ntop = self.tm.arith(T_SUB, ny, one, yx.w, true);
+        let nbot = self.tm.arith(T_ADD, y, one, yx.w, true);
+        let nf = self.remainder_bounds(x, d, ntop, nbot, w, sg);
+        let yneg = self.tm.cmp(T_LT, y, yz);
+        let nyn = self.tm.not(yneg);
+        let ng = self.tm.or(nyn, nf);
+        // In the last tier: a divisor below 0 is rare, and its case split costs every other division.
+        self.derive_late(pc, ng, q);
+    }
+
+    // A truncated remainder `d` of `x` in [0, top] where `x >= 0`, in [bot, 0] where `x < 0`.
+    fn remainder_bounds(self: &mut Self, x: u32, d: u32, top: u32, bot: u32, w: u16, sg: bool) u32 {
+        let zero = self.tm.int(Num::<B>::zero(), w, sg);
         let d0 = self.tm.cmp(T_LE, zero, d);
         let dt = self.tm.cmp(T_LE, d, top);
         let pos = self.tm.and(d0, dt);
@@ -15355,12 +15462,7 @@ extend<const B: usize> Prover<B> {
         let xpos = self.tm.not(xneg);
         let f1 = self.tm.or(xneg, pos);
         let f2 = self.tm.or(xpos, neg);
-        let f = self.tm.and(f1, f2);
-        let yz = self.tm.int(Num::<B>::zero(), yx.w, yx.sg);
-        let ypos = self.tm.cmp(T_LT, yz, y);
-        let nyp = self.tm.not(ypos);
-        let g = self.tm.or(nyp, f);
-        self.derive(pc, g, q);
+        return self.tm.and(f1, f2);
     }
 
     // Fact `f` about term `anchor` (its definition), marked as derived (`holds` tries a goal without
@@ -15976,6 +16078,8 @@ extend<const B: usize> Prover<B> {
     // `x * 2^c`.
     fn shifted(self: &mut Self, pc: &mut Vector<u32>, r: u32) {
         let t = self.tm.at(r);
+        self.shift_chain(pc, r);
+        self.spread_facts(pc, r);
         let ct = self.tm.at(t.b);
         if ct.op != T_INT || ct.k.is_negative() || !(ct.k < wide::<B>(t.w)) || !self.tm.is_int(t.a) {
             return;
@@ -16006,6 +16110,73 @@ extend<const B: usize> Prover<B> {
                 self.derive_late(pc, e, r);
             }
         }
+    }
+
+    // A shift `r` of a shift the same way, `(x >> a) >> b` or `(x << a) << b` of a built-in integer (each
+    // count below the width, which every path checks): `x` shifted by `a + b` where the sum is below the
+    // width; else 0, or for a signed `>>` the sign, `x >> (w - 1)`.
+    // The fact of shift `r` of more than 64 bits by a count that is not a constant, of a bit operation: the
+    // operation of its operands' shifts (`(x | y) >> n == (x >> n) | (y >> n)`: each bit moves alike, and an
+    // arithmetic shift, a wide one past the width too, fills with the sign, which is the operation's of the
+    // signs). The SAT steps do not finish such an identity over the count's barrel shifters at that width.
+    fn spread_facts(self: &mut Self, pc: &mut Vector<u32>, r: u32) {
+        let t = self.tm.at(r);
+        if t.op != T_SHL && t.op != T_SHR || t.w <= 64 || exact_w(t.w) || self.tm.at(t.b).op == T_INT {
+            return;
+        }
+        let x = self.tm.at(t.a);
+        if x.op != T_BAND && x.op != T_BOR && x.op != T_BXOR || x.w != t.w || x.sg != t.sg {
+            return;
+        }
+        let l = self.tm.make(Term::<B> { k: t.k, a: x.a, b: t.b, op: t.op, w: t.w, sg: t.sg });
+        self.shifted(pc, l);
+        let h = self.tm.make(Term::<B> { k: t.k, a: x.b, b: t.b, op: t.op, w: t.w, sg: t.sg });
+        self.shifted(pc, h);
+        let s = self.tm.arith(x.op, l, h, t.w, t.sg);
+        let e = self.tm.cmp(T_EQ, r, s);
+        self.derive(pc, e, r);
+    }
+
+    fn shift_chain(self: &mut Self, pc: &mut Vector<u32>, r: u32) {
+        let t = self.tm.at(r);
+        if t.op != T_SHL && t.op != T_SHR || exact_w(t.w) || t.w <= W_BOOL {
+            return;
+        }
+        let i = self.tm.at(t.a);
+        if i.op != t.op || i.k != t.k || i.w != t.w || i.sg != t.sg || !self.tm.is_int(i.b) || !self.tm.is_int(t.b) {
+            return;
+        }
+        // Both counts are below the width (a wide shift's: in the condition; past it the shift gives 0 or the
+        // sign, as `past` does): their sum, below twice the width, in the outer count's type where it holds
+        // that, else in 64 bits.
+        let ct = self.tm.at(t.b);
+        let fits = !exact_w(ct.w) && (ct.w >= 32 || ct.w >= 8 && 1u64 << (ct.w - ct.sg as u16) as u64 > 2 * t.w as u64);
+        let (cw, csg) = pick(ct.op == T_INT || !fits, (64u16, false), (ct.w, ct.sg));
+        let sum = self.tm.arith(T_ADD, i.b, t.b, cw, csg);
+        let wv = self.tm.int(wide::<B>(t.w), cw, csg);
+        let mut lt = self.tm.cmp(T_LT, sum, wv);
+        if !t.k.is_zero() {
+            let wa = self.tm.int(wide::<B>(t.w), self.tm.at(i.b).w, self.tm.at(i.b).sg);
+            let wb = self.tm.int(wide::<B>(t.w), ct.w, ct.sg);
+            let la = self.tm.cmp(T_LT, i.b, wa);
+            let lb = self.tm.cmp(T_LT, t.b, wb);
+            let both = self.tm.and(la, lb);
+            lt = self.tm.and(both, lt);
+        }
+        let one = self.tm.make(Term::<B> { k: t.k, a: i.a, b: sum, op: t.op, w: t.w, sg: t.sg });
+        let e1 = self.tm.cmp(T_EQ, r, one);
+        let nlt = self.tm.not(lt);
+        let f1 = self.tm.or(nlt, e1);
+        self.derive(pc, f1, r);
+        let past = if t.op == T_SHR && t.sg {
+            let top = self.tm.int(wide::<B>(t.w as i64 - 1), 64, false);
+            self.tm.arith(T_SHR, i.a, top, t.w, t.sg)
+        } else {
+            self.tm.int(Num::<B>::zero(), t.w, t.sg)
+        };
+        let e2 = self.tm.cmp(T_EQ, r, past);
+        let f2 = self.tm.or(lt, e2);
+        self.derive(pc, f2, r);
     }
 
     // Split unsigned `x` (not a constant, of `w` bits or fewer: a widened operand keeps its own type) at bit
@@ -16196,9 +16367,22 @@ extend<const B: usize> Prover<B> {
     // The facts of cast `r` of an integer `e` to a fixed type of `w` bits (a wrapping operation's, a narrowing
     // cast's): `e` less the multiple of `2^w` that brings it into the type, `q` the quotient `floor((e + o) / 2^w)` (`o`: 0, or
     // `2^(w - 1)` for a signed type) with its facts (`quotient`). `q`, NONE for no such cast.
+    // Integer `x` (of a fixed width) as `w` bits of signedness `sg`, a wide integer's `as`: itself where the
+    // type holds every value of `x`'s, else its value modulo 2^w (`wrap_facts`).
+    fn wide_cast(self: &mut Self, pc: &mut Vector<u32>, x: u32, w: u16, sg: bool) u32 {
+        let v = self.widened(x, w, sg);
+        if v != NONE {
+            return v;
+        }
+        let r = self.tm.unary(T_CAST, x, w, sg);
+        let _ = self.wrap_facts(pc, r);
+        return r;
+    }
+
     fn wrap_facts(self: &mut Self, pc: &mut Vector<u32>, r: u32) u32 {
         let t = self.tm.at(r);
-        if t.op != T_CAST || !self.tm.is_int(t.a) || exact_w(t.w) || t.w > 64 || t.w <= W_BOOL {
+        // A wide integer's cast too, up to half the numbers' bits: its quotient times 2^w stays within them.
+        if t.op != T_CAST || !self.tm.is_int(t.a) || exact_w(t.w) || t.w as usize * 2 > B || t.w <= W_BOOL {
             return NONE;
         }
         let e = t.a;
@@ -16384,12 +16568,12 @@ extend<const B: usize> Prover<B> {
         // A spec function reads its arguments at the call and changes none.
         let ghost = self.is_ghost(t.callee);
         let mut xs = Vector::<u32>::with_capacity(t.args_len as usize);
-        // In a contract chain a `&mut` argument is the value it refers to: the call defines that value
-        // after it too (`call_outs`). Index << 32 | the referent's type.
+        // In a contract chain and in ghost code a `&mut` argument is the value it refers to: the call defines
+        // that value after it too (`call_outs`). Index << 32 | the referent's type.
         let mut muts = Vector::<u64>::new();
         for j in t.args_start..t.args_start + t.args_len {
             let oid = cb.oper_pool[j as usize];
-            if all && !ghost {
+            if (all || self.ghost_blk) && !ghost {
                 let ma = self.mut_arg(cb, cm, state, t, j - t.args_start);
                 if ma == MA_UNKNOWN {
                     return self.tm.var(w, sg);
@@ -21149,6 +21333,7 @@ extend<const B: usize> Prover<B> {
                 }
             }
         }
+        let cid = self.call_seq + 1;
         let r0 = self.call_value(b, b.module, &mut path.state, t, false);
         self.own_check(&mut path.pc, t.span);
         // An unknown result of a small frozen aggregate type is the aggregate of its members (`eta`).
@@ -21383,6 +21568,10 @@ extend<const B: usize> Prover<B> {
             let tk = self.ov_take.clone();
             self.lent_take(b, &path.state, &mut path.pc, &tk, t.span);
             self.ov_switch();
+        }
+        // Ghost code reads a `const fn`'s writes through its `&mut` arguments as its result (`call_value`).
+        if self.ghost_blk && self.call_outs_id == cid {
+            self.write_outs(b, b.module, &mut path.state, t, false);
         }
         if t.dests_len == 1 {
             self.write_place(b, b.module, &mut path.state, b.dest_pool[t.dests_start as usize], r, false);
@@ -23006,7 +23195,8 @@ extend<const B: usize> Prover<B> {
             return MA_PLACE << 32 | op.data as u64;
         }
         let x = self.operand(cb, cm, state, oid, true);
-        if self.tm.at(x).op == T_MREF && self.tm.at(x).b == 1 {
+        // A local of the definition walked (marked 1), or in a ghost body's walk a local of the body.
+        if self.tm.at(x).op == T_MREF && (self.tm.at(x).b == 1 || self.ghost_blk && !self.def_walk && self.chain_depth == 0) {
             return MA_SLOT << 32 | self.tm.at(x).a as u64;
         }
         return MA_UNKNOWN;

@@ -5,6 +5,7 @@
 // null is an error, as in the interpreter, while a pointer still converts to an integer and back. Calls
 // run on an explicit frame stack. The C library and runtime routines the interpreter models are modeled
 // here alike; any other extern call ends the run as FFI. Steps, memory and call depth are budgeted.
+import std::spec::arith as arith;
 import lir::ir as *;
 import lir::print as lprint;
 import ir::interp as iri;
@@ -2009,9 +2010,6 @@ pub(package) const fn int128_fold(op: u8, xl: u64, xh: u64, yl: u64, yh: u64) (u
         rl = pl;
         rh = ph.wrapping_add(xl.wrapping_mul(yh)).wrapping_add(xh.wrapping_mul(yl));
     } else if op >= O_SDIV && op <= O_UREM {
-        if yl == 0 && yh == 0 {
-            return (FOLD_DIV_ZERO, 0, 0);
-        }
         let signed = op == O_SDIV || op == O_SREM;
         let xn = signed && xh >> 63 != 0;
         let yn = signed && yh >> 63 != 0;
@@ -2021,13 +2019,17 @@ pub(package) const fn int128_fold(op: u8, xl: u64, xh: u64, yl: u64, yh: u64) (u
         // Magnitudes divided; the quotient negative when the signs differ, the remainder with the dividend's.
         let (al, ah) = neg_if(xn, xl, xh);
         let (bl, bh) = neg_if(yn, yl, yh);
-        let (ql, qh, ml, mh) = divmod128(al, ah, bl, bh);
+        // The divisor's magnitude is 0 where the divisor is.
+        if bl == 0 && bh == 0 {
+            return (FOLD_DIV_ZERO, 0, 0);
+        }
+        let d = divmod128(al, ah, bl, bh);
         if op == O_SDIV || op == O_UDIV {
-            let (u, v) = neg_if(xn != yn, ql, qh);
+            let (u, v) = neg_if(xn != yn, d.ql, d.qh);
             rl = u;
             rh = v;
         } else {
-            let (u, v) = neg_if(xn, ml, mh);
+            let (u, v) = neg_if(xn, d.rl, d.rh);
             rl = u;
             rh = v;
         }
@@ -2106,38 +2108,75 @@ const fn shift128(op: u8, l: u64, h: u64, n: u32) (u64, u64) {
     return (l >> k | h << 64 - k, hi);
 }
 
-// The unsigned quotient and remainder of `(al, ah)` by `(bl, bh)` (not 0), one bit per step.
-const fn divmod128(al: u64, ah: u64, bl: u64, bh: u64) (u64, u64, u64, u64) {
-    let mut ql: u64 = 0;
-    let mut qh: u64 = 0;
-    let mut rl: u64 = 0;
-    let mut rh: u64 = 0;
-    for k in 0..128u32 {
-        let i = 127 - k;
-        // r = r << 1 | bit i of a.
-        rh = rh << 1 | rl >> 63;
-        let bit = if i >= 64 {
-            ah >> (i - 64) as u64
-        } else {
-            al >> i as u64
-        };
-        rl = rl << 1 | bit & 1;
-        if rh > bh || rh == bh && rl >= bl {
-            let bw = (rl < bl) as u64;
-            rl = rl.wrapping_sub(bl);
-            rh = rh.wrapping_sub(bh).wrapping_sub(bw);
-            if i >= 64 {
-                qh |= 1u64 << (i - 64) as u64;
-            } else {
-                ql |= 1u64 << i as u64;
-            }
+// Bit `i` of the 128-bit value of `al`, `ah` (in bit 0, with the bits above it).
+const fn bit_at(al: u64, ah: u64, i: u32) u64 {
+    return if i >= 64 {
+        ah >> (i - 64) as u64
+    } else {
+        al >> i as u64
+    };
+}
+
+// The words of a quotient and a remainder.
+struct DivWords {
+    ql: u64,
+    qh: u64,
+    rl: u64,
+    rh: u64,
+}
+
+// One step of `divmod128` on the words of the quotient and the remainder, at the dividend's bit `i`.
+const fn div_step(i: u32, al: u64, ah: u64, bl: u64, bh: u64, ql: u64, qh: u64, rl: u64, rh: u64) DivWords
+    requires i < 128
+    ensures |s| as128(s.rl, s.rh) == r_next(as128(al, ah), as128(bl, bh), as128(rl, rh), i as usize)
+    ensures |s| as128(s.ql, s.qh) == q_next(as128(al, ah), as128(bl, bh), as128(rl, rh), as128(ql, qh), i as usize)
+{
+    // r = r << 1 | bit i of a.
+    let b = bit_at(al, ah, i) & 1;
+    let l = rl << 1 | b;
+    let h = rh << 1 | rl >> 63;
+    div_bit_words(al, ah, i);
+    div_shift_in_words(rl, rh, b);
+    div_cmp_words(l, h, bl, bh);
+    if h > bh || h == bh && l >= bl {
+        div_sub_words(l, h, bl, bh);
+        div_set_words(ql, qh, i);
+        let bw = (l < bl) as u64;
+        let nl = l.wrapping_sub(bl);
+        let nh = h.wrapping_sub(bh).wrapping_sub(bw);
+        if i >= 64 {
+            return DivWords { ql: ql, qh: qh | 1u64 << (i - 64) as u64, rl: nl, rh: nh };
         }
+        return DivWords { ql: ql | 1u64 << i as u64, qh: qh, rl: nl, rh: nh };
     }
-    return (ql, qh, rl, rh);
+    return DivWords { ql: ql, qh: qh, rl: l, rh: h };
+}
+
+// The unsigned quotient and remainder of `(al, ah)` by `(bl, bh)` (not 0), one bit per step.
+const fn divmod128(al: u64, ah: u64, bl: u64, bh: u64) DivWords
+    requires bl != 0 || bh != 0
+    ensures |d| as128(d.rl, d.rh) < as128(bl, bh)
+    ensures |d| as128(d.rl, d.rh) as int + as128(bl, bh) as int * as128(d.ql, d.qh) as int == as128(al, ah) as int
+{
+    let mut s = DivWords { ql: 0, qh: 0, rl: 0, rh: 0 };
+    words_nonzero(bl, bh);
+    for k in 0..128u32
+        invariant as128(s.rl, s.rh) < as128(bl, bh) && lowz(as128(s.ql, s.qh), (128 - k) as usize)
+        invariant as128(s.rl, s.rh) as int + as128(bl, bh) as int * sh(as128(s.ql, s.qh), (128 - k) as usize) as int == sh(
+            as128(al, ah),
+            (128 - k) as usize,
+        ) as int
+    {
+        let i = 127 - k;
+        step_holds(as128(al, ah), as128(bl, bh), as128(s.rl, s.rh), as128(s.ql, s.qh), i as usize);
+        s = div_step(i, al, ah, bl, bh, s.ql, s.qh, s.rl, s.rh);
+    }
+    assert sh(as128(s.ql, s.qh), 0) == as128(s.ql, s.qh) && sh(as128(al, ah), 0) == as128(al, ah) by {};
+    return s;
 }
 
 // Condition `c` between the 128-bit values `(xl, xh)` and `(yl, yh)`.
-const fn icmp128(c: u16, xl: u64, xh: u64, yl: u64, yh: u64) bool {
+pub(package) const fn icmp128(c: u16, xl: u64, xh: u64, yl: u64, yh: u64) bool {
     if c == C_EQ || c == C_NE {
         return (xl == yl && xh == yh) == (c == C_EQ);
     }
@@ -2164,7 +2203,7 @@ const fn get_lane(vals: &Vector<u64>, w: u32, k: u32, bits: u32) u64 {
 
 // The high `bits` bits of the `2 * bits`-bit product of the low `bits` bits of `x` and `y`, signed when
 // `signed` (`O_MULHS`, else `O_MULHU`).
-const fn mul_high(signed: bool, x: u64, y: u64, bits: u32) u64 {
+pub(package) const fn mul_high(signed: bool, x: u64, y: u64, bits: u32) u64 {
     if signed {
         let p = sign_extend(x, bits) as i128 * sign_extend(y, bits);
         return trunc_bits((p >> bits as usize) as u64, bits);
@@ -3514,3 +3553,774 @@ lemma quiet_holds(v: f64, u: f32)
     ensures f64::from_bits(0x7FF8000000000000) != f64::from_bits(0x7FF8000000000000)
     ensures f32::from_bits(0x7FC00000) != f32::from_bits(0x7FC00000)
 {}
+
+// ---- The 128-bit arithmetic, proved ----
+
+// A 64-bit word's split at bit 32.
+lemma split32(v: u64)
+    ensures v as int == (v >> 32) as int * 4294967296 + (v & 0xFFFFFFFF) as int
+{}
+// The schoolbook product of two numbers of two 32-bit digits.
+lemma expand(x1: int, x0: int, y1: int, y0: int)
+    ensures (x1 * 4294967296 + x0) * (y1 * 4294967296 + y0) == x1 * y1 * 18446744073709551616 + (x0 * y1 + x1 * y0) * 4294967296 + x0 * y0
+{}
+
+// The carries of the middle digits: the low word and the high word of the sum.
+lemma carries(a: int, ph0: int, pl0: int, ph1: int, pl1: int, ph2: int, pl2: int, mh: int, ml: int)
+    requires ph0 + pl1 + pl2 == mh * 4294967296 + ml
+    ensures (a + ph1 + ph2 + mh) * 18446744073709551616 + (ml * 4294967296 + pl0) == a * 18446744073709551616 + (ph1 * 4294967296 + pl1 + (ph2 * 4294967296 + pl2)) * 4294967296 + (ph0 * 4294967296 + pl0)
+{}
+
+// The words of the product of `x` and `y`: `x * y == hi * 2^64 + lo`.
+lemma mul64_value(x: u64, y: u64)
+    ensures x as int * y as int == mul64(x, y).1 as int * 18446744073709551616 + mul64(x, y).0 as int
+{
+    let (x0, x1) = (x & 0xFFFFFFFF, x >> 32);
+    let (y0, y1) = (y & 0xFFFFFFFF, y >> 32);
+    split32(x);
+    split32(y);
+    expand(x1 as int, x0 as int, y1 as int, y0 as int);
+    let p00 = x0 * y0;
+    let p01 = x0 * y1;
+    let p10 = x1 * y0;
+    split32(p00);
+    split32(p01);
+    split32(p10);
+    let mid = (p00 >> 32) + (p01 & 0xFFFFFFFF) + (p10 & 0xFFFFFFFF);
+    split32(mid);
+    assert (mid << 32 | p00 & 0xFFFFFFFF) as int == (mid & 0xFFFFFFFF) as int * 4294967296 + (p00 & 0xFFFFFFFF) as int by {};
+    carries(
+        (x1 * y1) as int,
+        (p00 >> 32) as int,
+        (p00 & 0xFFFFFFFF) as int,
+        (p01 >> 32) as int,
+        (p01 & 0xFFFFFFFF) as int,
+        (p10 >> 32) as int,
+        (p10 & 0xFFFFFFFF) as int,
+        (mid >> 32) as int,
+        (mid & 0xFFFFFFFF) as int,
+    );
+}
+
+// `mul64`, by 32-bit halves: the product's low word and its high word, `mul_high`'s 64-bit form.
+pub(package) lemma mul64_holds(x: u64, y: u64)
+    ensures mul64(x, y).0 == x.wrapping_mul(y)
+    ensures mul64(x, y).1 == mul_high(false, x, y, 64)
+{
+    mul64_value(x, y);
+}
+
+// The 128-bit value of words `l` and `h`, unsigned and signed.
+spec fn v128(l: u64, h: u64) int {
+    return h as int * 18446744073709551616 + l as int;
+}
+
+spec fn s128(l: u64, h: u64) int {
+    return (h as i64) as int * 18446744073709551616 + l as int;
+}
+
+// 2^128.
+spec fn m128() int {
+    return 340282366920938463463374607431768211456;
+}
+
+// The words of `int128_fold`'s result.
+spec fn f_lo(op: u8, xl: u64, xh: u64, yl: u64, yh: u64) u64 {
+    let (_, l, _) = int128_fold(op, xl, xh, yl, yh);
+    return l;
+}
+
+spec fn f_hi(op: u8, xl: u64, xh: u64, yl: u64, yh: u64) u64 {
+    let (_, _, h) = int128_fold(op, xl, xh, yl, yh);
+    return h;
+}
+
+// A word sum and its carry; a word difference and its borrow.
+lemma carry64(a: u64, b: u64)
+    ensures a.wrapping_add(b) as int + if a.wrapping_add(b) < a {
+        18446744073709551616
+    } else {
+        0
+    } == a as int + b as int
+    ensures a.wrapping_sub(b) as int == a as int - b as int + if a < b {
+        18446744073709551616
+    } else {
+        0
+    }
+{}
+
+// `int128_fold`'s sum and difference: the 128-bit result modulo 2^128.
+lemma add128_holds(xl: u64, xh: u64, yl: u64, yh: u64)
+    ensures v128(f_lo(O_ADD, xl, xh, yl, yh), f_hi(O_ADD, xl, xh, yl, yh)) == v128(xl, xh) + v128(yl, yh) || v128(
+        f_lo(O_ADD, xl, xh, yl, yh),
+        f_hi(O_ADD, xl, xh, yl, yh),
+    ) == v128(xl, xh) + v128(yl, yh) - m128()
+{
+    carry64(xl, yl);
+    carry64(xh, yh);
+    carry64(xh.wrapping_add(yh), (xl.wrapping_add(yl) < xl) as u64);
+}
+
+lemma sub128_holds(xl: u64, xh: u64, yl: u64, yh: u64)
+    ensures v128(f_lo(O_SUB, xl, xh, yl, yh), f_hi(O_SUB, xl, xh, yl, yh)) == v128(xl, xh) - v128(yl, yh) || v128(
+        f_lo(O_SUB, xl, xh, yl, yh),
+        f_hi(O_SUB, xl, xh, yl, yh),
+    ) == v128(xl, xh) - v128(yl, yh) + m128()
+{
+    carry64(xl, yl);
+    carry64(xh, yh);
+    carry64(xh.wrapping_sub(yh), (xl < yl) as u64);
+}
+
+// A wrapped word product and sum: the exact value less its multiple of 2^64.
+lemma wrap64(a: u64, b: u64)
+    ensures a.wrapping_mul(b) as int == a as int * b as int - a as int * b as int / 18446744073709551616 * 18446744073709551616
+    ensures a.wrapping_add(b) as int == a as int + b as int - (a as int + b as int) / 18446744073709551616 * 18446744073709551616
+{}
+
+// The words of a product of two 128-bit values, as the product less the multiple `k` of 2^128.
+lemma mul_digits(xl: int, xh: int, yl: int, yh: int, pl: int, ph: int, rh: int, w: int)
+    requires xl * yl == ph * 18446744073709551616 + pl
+    requires rh == ph + xl * yh + xh * yl - w * 18446744073709551616
+    ensures (xh * 18446744073709551616 + xl) * (yh * 18446744073709551616 + yl) - (rh * 18446744073709551616 + pl) == (xh * yh + w) * m128()
+{}
+
+// `int128_fold`'s product: the 128-bit product modulo 2^128.
+lemma mul128_holds(xl: u64, xh: u64, yl: u64, yh: u64)
+    ensures v128(f_lo(O_MUL, xl, xh, yl, yh), f_hi(O_MUL, xl, xh, yl, yh)) == v128(xl, xh) * v128(yl, yh) % m128()
+{
+    mul64_value(xl, yl);
+    let (pl, ph) = mul64(xl, yl);
+    let a = xl.wrapping_mul(yh);
+    let b = xh.wrapping_mul(yl);
+    let s1 = ph.wrapping_add(a);
+    wrap64(xl, yh);
+    wrap64(xh, yl);
+    wrap64(ph, a);
+    wrap64(s1, b);
+    let w = xl as int * yh as int / 18446744073709551616 + xh as int * yl as int / 18446744073709551616 + (ph as int + a as int) / 18446744073709551616 + (s1 as int + b as int) / 18446744073709551616;
+    mul_digits(xl as int, xh as int, yl as int, yh as int, pl as int, ph as int, s1.wrapping_add(b) as int, w);
+    arith::mul_nonneg(v128(xl, xh), v128(yl, yh));
+    arith::mul_nonneg(xh as int * yh as int, 1);
+    arith::mod_unique(v128(xl, xh) * v128(yl, yh), xh as int * yh as int + w, v128(pl, s1.wrapping_add(b)), m128());
+}
+
+// The words of `neg_if`'s negation.
+spec fn n_lo(l: u64, h: u64) u64 {
+    let (a, _) = neg_if(true, l, h);
+    return a;
+}
+
+spec fn n_hi(l: u64, h: u64) u64 {
+    let (_, b) = neg_if(true, l, h);
+    return b;
+}
+
+// `neg_if`'s negation, and `int128_fold`'s: 2^128 less the value (0 for 0).
+lemma neg128_holds(l: u64, h: u64)
+    ensures v128(n_lo(l, h), n_hi(l, h)) == if v128(l, h) == 0 {
+        0
+    } else {
+        m128() - v128(l, h)
+    }
+    ensures f_lo(O_NEG, l, h, 0, 0) == n_lo(l, h) && f_hi(O_NEG, l, h, 0, 0) == n_hi(l, h)
+{
+    words_eq(l, h, 0, 0);
+    assert ~h == 0xFFFFFFFFFFFFFFFF - h by {};
+    if l == 0 {
+        assert (~h).wrapping_add(1) as int == if h == 0 {
+            0
+        } else {
+            18446744073709551616 - h as int
+        } by {};
+    } else {
+        assert 0u64.wrapping_sub(l) as int == 18446744073709551616 - l as int by {};
+    }
+}
+
+// Two-digit numbers in base 2^64 compare by their high digits, then their low ones.
+lemma digits_order(a: int, b: int, l1: int, l2: int)
+    requires l1 >= 0 && l1 < 18446744073709551616 && l2 >= 0 && l2 < 18446744073709551616
+    ensures a * 18446744073709551616 + l1 < b * 18446744073709551616 + l2 == (a < b || a == b && l1 < l2)
+    ensures a * 18446744073709551616 + l1 == b * 18446744073709551616 + l2 == (a == b && l1 == l2)
+{
+    if a < b {
+        assert a * 18446744073709551616 + 18446744073709551616 <= b * 18446744073709551616 by {};
+    }
+    if b < a {
+        assert b * 18446744073709551616 + 18446744073709551616 <= a * 18446744073709551616 by {};
+    }
+}
+
+// Two pairs of words are equal where their values are.
+lemma words_eq(xl: u64, xh: u64, yl: u64, yh: u64)
+    ensures v128(xl, xh) == v128(yl, yh) == (xl == yl && xh == yh)
+    ensures s128(xl, xh) == s128(yl, yh) == (xl == yl && xh == yh)
+{
+    digits_order(xh as int, yh as int, xl as int, yl as int);
+    digits_order((xh as i64) as int, (yh as i64) as int, xl as int, yl as int);
+    assert (xh as i64) as int == (yh as i64) as int == (xh == yh) by {};
+}
+
+// `icmp128`: the order of the 128-bit values, unsigned and signed.
+lemma icmp128_holds(xl: u64, xh: u64, yl: u64, yh: u64)
+    ensures icmp128(C_EQ, xl, xh, yl, yh) == (v128(xl, xh) == v128(yl, yh))
+    ensures icmp128(C_ULT, xl, xh, yl, yh) == v128(xl, xh) < v128(yl, yh) && icmp128(C_ULE, xl, xh, yl, yh) == v128(
+        xl,
+        xh,
+    ) <= v128(yl, yh)
+    ensures icmp128(C_SLT, xl, xh, yl, yh) == s128(xl, xh) < s128(yl, yh) && icmp128(C_SLE, xl, xh, yl, yh) == s128(
+        xl,
+        xh,
+    ) <= s128(yl, yh)
+    ensures icmp128(C_UGT, xl, xh, yl, yh) == v128(xl, xh) > v128(yl, yh) && icmp128(C_UGE, xl, xh, yl, yh) == v128(
+        xl,
+        xh,
+    ) >= v128(yl, yh)
+    ensures icmp128(C_SGT, xl, xh, yl, yh) == s128(xl, xh) > s128(yl, yh) && icmp128(C_SGE, xl, xh, yl, yh) == s128(
+        xl,
+        xh,
+    ) >= s128(yl, yh)
+    ensures icmp128(C_NE, xl, xh, yl, yh) == (v128(xl, xh) != v128(yl, yh))
+{
+    words_eq(xl, xh, yl, yh);
+    digits_order(xh as int, yh as int, xl as int, yl as int);
+    digits_order(yh as int, xh as int, yl as int, xl as int);
+    digits_order((xh as i64) as int, (yh as i64) as int, xl as int, yl as int);
+    digits_order((yh as i64) as int, (xh as i64) as int, yl as int, xl as int);
+    assert (xh as i64) as int < (yh as i64) as int == xh as i64 < yh as i64 by {};
+    assert (xh as i64) as int == (yh as i64) as int == (xh == yh) by {};
+}
+
+// The words as one 128-bit integer.
+const fn as128(l: u64, h: u64) u128 {
+    return h as u128 << 64usize | l;
+}
+
+// An arithmetic shift of a 128-bit value: its logical shift, with the bits shifted in set when the value
+// is negative.
+lemma ashr128_fill(v: u128, n: usize)
+    requires n < 128
+    ensures (v as i128 >> n) as u128 == (v >> n | if v >> 127usize != 0 {
+        ~(0xFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFu128 >> n)
+    } else {
+        0u128
+    })
+{}
+
+// A shift by `64 - k` (`k` 1 to 63) is one by 1, then one by `63 - k`.
+lemma cross64(l: u64, h: u64, k: u64)
+    requires k >= 1 && k < 64
+    ensures l >> 64 - k == l >> 1 >> 63 - k && h << 64 - k == h << 1 << 63 - k
+{}
+
+// The words of `shift128`'s result.
+spec fn sh_lo(op: u8, l: u64, h: u64, n: u32) u64 {
+    let (a, _) = shift128(op, l, h, n);
+    return a;
+}
+
+spec fn sh_hi(op: u8, l: u64, h: u64, n: u32) u64 {
+    let (_, b) = shift128(op, l, h, n);
+    return b;
+}
+
+// `shift128`: the 128-bit shifts of the words' value (an arithmetic shift as `i128`'s), below 64 and from
+// 64.
+lemma shift128_in(l: u64, h: u64, n: u32)
+    requires n < 64
+    ensures as128(sh_lo(O_SHL, l, h, n), sh_hi(O_SHL, l, h, n)) == as128(l, h) << n as usize
+    ensures as128(sh_lo(O_LSHR, l, h, n), sh_hi(O_LSHR, l, h, n)) == as128(l, h) >> n as usize
+    ensures as128(sh_lo(O_ASHR, l, h, n), sh_hi(O_ASHR, l, h, n)) == (as128(l, h) as i128 >> n as usize) as u128
+{
+    if n != 0 {
+        cross64(l, h, n);
+    }
+    ashr128_fill(as128(l, h), n as usize);
+
+    assert as128(sh_lo(O_ASHR, l, h, n), sh_hi(O_ASHR, l, h, n)) == (as128(l, h) >> n as usize | if as128(l, h) >> 127usize != 0 {
+        ~(0xFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFu128 >> n as usize)
+    } else {
+        0u128
+    }) by {};
+}
+
+lemma shift128_past(l: u64, h: u64, n: u32)
+    requires n >= 64 && n < 128
+    ensures as128(sh_lo(O_SHL, l, h, n), sh_hi(O_SHL, l, h, n)) == as128(l, h) << n as usize
+    ensures as128(sh_lo(O_LSHR, l, h, n), sh_hi(O_LSHR, l, h, n)) == as128(l, h) >> n as usize
+    ensures as128(sh_lo(O_ASHR, l, h, n), sh_hi(O_ASHR, l, h, n)) == (as128(l, h) as i128 >> n as usize) as u128
+{
+    ashr128_fill(as128(l, h), n as usize);
+
+    assert as128(sh_lo(O_ASHR, l, h, n), sh_hi(O_ASHR, l, h, n)) == (as128(l, h) >> n as usize | if as128(l, h) >> 127usize != 0 {
+        ~(0xFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFu128 >> n as usize)
+    } else {
+        0u128
+    }) by {};
+}
+
+// ---- The long division ----
+
+// `x >> s`, 0 from 128 on.
+spec fn sh(x: u128, s: usize) u128 {
+    return if s >= 128 {
+        0u128
+    } else {
+        x >> s
+    };
+}
+
+// Whether the bits of `x` below `s` are 0.
+spec fn lowz(x: u128, s: usize) bool {
+    return if s >= 128 {
+        x == 0
+    } else {
+        x >> s << s == x
+    };
+}
+
+lemma low_bit(x: u128)
+    ensures (x >> 1usize << 1usize | x & 1) == x
+{}
+
+// The dividend's bits from `i` on: those from `i + 1` on, then bit `i`.
+lemma prefix_bits(a: u128, i: usize)
+    requires i < 128
+    ensures sh(a, i) == (sh(a, i + 1) << 1usize | a >> i & 1)
+    ensures sh(a, i + 1) < 1u128 << 127 - i
+{
+    low_bit(a >> i);
+    if i < 127 {
+        assert a >> i >> 1usize == a >> i + 1 by {};
+        assert sh(a, i + 1) == a >> i + 1 by {};
+    }
+}
+
+// The quotient's bits from `i` on, with bit `i` set or not.
+lemma quotient_bits(q: u128, i: usize)
+    requires i < 128 && lowz(q, i + 1)
+    ensures sh(q | 1u128 << i, i) == (sh(q, i + 1) << 1usize | 1)
+    ensures sh(q, i) == sh(q, i + 1) << 1usize
+    ensures lowz(q | 1u128 << i, i) && lowz(q, i)
+    ensures sh(q, i + 1) < 1u128 << 127usize
+{
+    low_bit(q >> i);
+    low_bit((q | 1u128 << i) >> i);
+    assert 1u128 << i >> i == 1 by {};
+    assert (q | 1u128 << i) >> i == (q >> i | 1) by {};
+    if i < 127 {
+        assert q >> i >> 1usize == q >> i + 1 by {};
+        assert sh(q, i + 1) == q >> i + 1 by {};
+        assert q >> i + 1 << i + 1 == q by {};
+        assert q >> i == q >> i + 1 << 1usize by {};
+        assert q >> i + 1 << 1usize << i == q >> i + 1 << i + 1 by {};
+        assert q >> i << i == q by {};
+    } else {
+        assert q == 0 by {};
+        assert q >> i << i == q by {};
+    }
+    assert (q >> i | 1) << i == (q >> i << i | 1u128 << i) by {};
+    assert (q | 1u128 << i) >> i << i == (q | 1u128 << i) by {};
+}
+
+lemma twice(x: u128, b: u128)
+    requires x < 1u128 << 127usize && b <= 1
+    ensures (x << 1usize | b) as int == 2 * x as int + b as int
+{
+    assert (x << 1usize | b) == x * 2 + b by {};
+}
+
+// One step on the values: the remainder doubled, with the dividend's bit `i`, less the divisor where it
+// holds it, and then the quotient's bit `i` set.
+spec fn r_next(a: u128, b: u128, r: u128, i: usize) u128
+    requires i < 128
+{
+    let t = r << 1usize | a >> i & 1;
+    return if t >= b {
+        t - b
+    } else {
+        t
+    };
+}
+
+spec fn q_next(a: u128, b: u128, r: u128, q: u128, i: usize) u128
+    requires i < 128
+{
+    return if (r << 1usize | a >> i & 1) >= b {
+        q | 1u128 << i
+    } else {
+        q
+    };
+}
+
+// The step keeps the invariant: `r < b`, and `r + b * q'` is the dividend's bits from `i` on, with `q'` the
+// quotient's bits from `i` on, those below 0.
+lemma step_holds(a: u128, b: u128, r: u128, q: u128, i: usize)
+    requires i < 128 && b != 0 && r < b && lowz(q, i + 1)
+    requires r as int + b as int * sh(q, i + 1) as int == sh(a, i + 1) as int
+    ensures r_next(a, b, r, i) < b && lowz(q_next(a, b, r, q, i), i)
+    ensures r_next(a, b, r, i) as int + b as int * sh(q_next(a, b, r, q, i), i) as int == sh(a, i) as int
+{
+    prefix_bits(a, i);
+    quotient_bits(q, i);
+    let bit = a >> i & 1;
+    arith::mul_nonneg(b as int, sh(q, i + 1) as int);
+    assert r <= sh(a, i + 1) by {};
+    assert r < 1u128 << 127usize by {};
+    assert bit <= 1 by {};
+    twice(r, bit);
+    twice(sh(a, i + 1), bit);
+    twice(sh(q, i + 1), 1);
+    twice(sh(q, i + 1), 0);
+    let t = r << 1usize | bit;
+    if t >= b {
+        assert r_next(a, b, r, i) as int == t as int - b as int by {};
+        assert sh(q_next(a, b, r, q, i), i) as int == 2 * sh(q, i + 1) as int + 1 by {};
+    } else {
+        assert r_next(a, b, r, i) == t by {};
+        assert sh(q_next(a, b, r, q, i), i) as int == 2 * sh(q, i + 1) as int by {};
+    }
+}
+
+// The word forms of the step, on the values.
+lemma div_bit_words(al: u64, ah: u64, i: u32)
+    requires i < 128
+    ensures (bit_at(al, ah, i) & 1) as u128 == (as128(al, ah) >> i as usize & 1)
+{
+    if i >= 64 {
+        assert as128(al, ah) >> i as usize == ah >> (i - 64) as u64 by {};
+    }
+}
+
+lemma div_shift_in_words(rl: u64, rh: u64, b: u64)
+    requires b <= 1
+    ensures as128(rl << 1 | b, rh << 1 | rl >> 63) == (as128(rl, rh) << 1usize | b)
+{}
+
+lemma div_cmp_words(l: u64, h: u64, bl: u64, bh: u64)
+    ensures (h > bh || h == bh && l >= bl) == as128(l, h) >= as128(bl, bh)
+{}
+
+lemma div_sub_words(l: u64, h: u64, bl: u64, bh: u64)
+    requires as128(l, h) >= as128(bl, bh)
+    ensures as128(l.wrapping_sub(bl), h.wrapping_sub(bh).wrapping_sub((l < bl) as u64)) == as128(l, h) - as128(bl, bh)
+{}
+
+lemma div_set_words(ql: u64, qh: u64, i: u32)
+    requires i < 128
+    ensures i < 64 || as128(ql, qh | 1u64 << (i - 64) as u64) == (as128(ql, qh) | 1u128 << i as usize)
+    ensures i >= 64 || as128(ql | 1u64 << i as u64, qh) == (as128(ql, qh) | 1u128 << i as usize)
+{}
+
+lemma words_nonzero(l: u64, h: u64)
+    requires l != 0 || h != 0
+    ensures as128(l, h) > 0 && as128(0, 0) == 0
+{}
+
+// `int128_fold`'s unsigned quotient and remainder: the 128-bit `/` and `%`.
+lemma udiv128_holds(xl: u64, xh: u64, yl: u64, yh: u64)
+    requires yl != 0 || yh != 0
+    ensures as128(f_lo(O_UDIV, xl, xh, yl, yh), f_hi(O_UDIV, xl, xh, yl, yh)) == as128(xl, xh) / as128(yl, yh)
+    ensures as128(f_lo(O_UREM, xl, xh, yl, yh), f_hi(O_UREM, xl, xh, yl, yh)) == as128(xl, xh) % as128(yl, yh)
+{
+    let d = divmod128(xl, xh, yl, yh);
+    words_nonzero(yl, yh);
+    arith::mod_unique(as128(xl, xh) as int, as128(d.ql, d.qh) as int, as128(d.rl, d.rh) as int, as128(yl, yh) as int);
+    assert as128(f_lo(O_UDIV, xl, xh, yl, yh), f_hi(O_UDIV, xl, xh, yl, yh)) == as128(d.ql, d.qh) by {};
+    assert as128(f_lo(O_UREM, xl, xh, yl, yh), f_hi(O_UREM, xl, xh, yl, yh)) == as128(d.rl, d.rh) by {};
+}
+
+// The words' value as an integer, unsigned and signed.
+lemma as128_value(l: u64, h: u64)
+    ensures as128(l, h) as int == v128(l, h)
+    ensures (as128(l, h) as i128) as int == s128(l, h)
+    ensures h >> 63 != 0 == s128(l, h) < 0
+    ensures s128(l, h) == if h >> 63 != 0 {
+        v128(l, h) - m128()
+    } else {
+        v128(l, h)
+    }
+{
+    assert as128(l, h) as int == v128(l, h) by {};
+    if h >> 63 != 0 {
+        assert (h as i64) as int == h as int - 18446744073709551616 by {};
+        assert as128(l, h) >= 170141183460469231731687303715884105728 by {};
+        assert (as128(l, h) as i128) as int == as128(l, h) as int - m128() by {};
+    } else {
+        assert (h as i64) as int == h as int by {};
+        assert as128(l, h) < 170141183460469231731687303715884105728 by {};
+        assert (as128(l, h) as i128) as int == as128(l, h) as int by {};
+    }
+}
+
+// The words of `neg_if`'s result.
+spec fn ng_lo(neg: bool, l: u64, h: u64) u64 {
+    let (a, _) = neg_if(neg, l, h);
+    return a;
+}
+
+spec fn ng_hi(neg: bool, l: u64, h: u64) u64 {
+    let (_, b) = neg_if(neg, l, h);
+    return b;
+}
+
+// The magnitude of the signed value of `l`, `h`: its words negated where it is negative.
+lemma magnitude(l: u64, h: u64)
+    ensures as128(ng_lo(h >> 63 != 0, l, h), ng_hi(h >> 63 != 0, l, h)) as int == if (as128(l, h) as i128) as int < 0 {
+        -((as128(l, h) as i128) as int)
+    } else {
+        (as128(l, h) as i128) as int
+    }
+{
+    as128_value(l, h);
+    neg128_holds(l, h);
+    as128_value(ng_lo(h >> 63 != 0, l, h), ng_hi(h >> 63 != 0, l, h));
+    if h >> 63 != 0 {
+        assert ng_lo(true, l, h) == n_lo(l, h) && ng_hi(true, l, h) == n_hi(l, h) by {};
+    } else {
+        assert ng_lo(false, l, h) == l && ng_hi(false, l, h) == h by {};
+    }
+}
+
+// The truncated quotient and remainder of `x` by `y` (not 0) are the only `q`, `r` with `x == q * y + r`,
+// `|r| < |y|` and `r` 0 or of `x`'s sign.
+lemma trunc_unique(x: int, y: int, q: int, r: int)
+    requires y != 0 && x == q * y + r
+    requires r == 0 || r > 0 == x > 0
+    requires r < y || r < -y
+    requires -r < y || -r < -y
+    ensures x / y == q && x % y == r
+{
+    let q0 = x / y;
+    let r0 = x % y;
+    assert x == q0 * y + r0 by {};
+    if q0 > q {
+        arith::mul_le(
+            1,
+            q0 - q,
+            if y > 0 {
+                y
+            } else {
+                -y
+            },
+        );
+    } else if q0 < q {
+        arith::mul_le(
+            1,
+            q - q0,
+            if y > 0 {
+                y
+            } else {
+                -y
+            },
+        );
+    }
+}
+
+// A magnitude below 2^127 (2^127 itself for the quotient of the least value by 1) negated or not, read
+// as `i128`.
+lemma signed_words(neg: bool, l: u64, h: u64)
+    requires as128(l, h) as int < 170141183460469231731687303715884105728 || neg && as128(l, h) as int == 170141183460469231731687303715884105728
+    ensures (as128(ng_lo(neg, l, h), ng_hi(neg, l, h)) as i128) as int == if neg {
+        -(as128(l, h) as int)
+    } else {
+        as128(l, h) as int
+    }
+{
+    as128_value(l, h);
+    neg128_holds(l, h);
+    as128_value(ng_lo(neg, l, h), ng_hi(neg, l, h));
+    if neg {
+        assert ng_lo(true, l, h) == n_lo(l, h) && ng_hi(true, l, h) == n_hi(l, h) by {};
+    } else {
+        assert ng_lo(false, l, h) == l && ng_hi(false, l, h) == h by {};
+    }
+}
+
+// Truncated division from that of the magnitudes: `a` and `b` of `x` and `y`, `q` and `r` their quotient
+// and remainder. The quotient's sign is the product's of the signs, the remainder's the dividend's.
+lemma signed_division(x: int, y: int, b: int, q: int, r: int)
+    requires y != 0 && b == if y < 0 {
+        -y
+    } else {
+        y
+    }
+    requires if x < 0 {
+        -x
+    } else {
+        x
+    } == r + b * q
+    requires 0 <= r && r < b && q >= 0
+    ensures x / y == if x < 0 != y < 0 {
+        -q
+    } else {
+        q
+    }
+    ensures x % y == if x < 0 {
+        -r
+    } else {
+        r
+    }
+{
+    arith::mul_nonneg(b, q);
+    trunc_unique(
+        x,
+        y,
+        if x < 0 != y < 0 {
+            -q
+        } else {
+            q
+        },
+        if x < 0 {
+            -r
+        } else {
+            r
+        },
+    );
+}
+
+// The words `int128_fold` gives a signed quotient and remainder: the magnitudes' (`divmod128`) negated
+// where the signs say.
+lemma sdiv_words(xl: u64, xh: u64, yl: u64, yh: u64)
+    requires ng_lo(yh >> 63 != 0, yl, yh) != 0 || ng_hi(yh >> 63 != 0, yl, yh) != 0
+    requires !(xh == 0x8000000000000000 && xl == 0 && yl == 0xFFFFFFFFFFFFFFFF && yh == 0xFFFFFFFFFFFFFFFF)
+    ensures f_lo(O_SDIV, xl, xh, yl, yh) == ng_lo(
+        xh >> 63 != 0 != (yh >> 63 != 0),
+        divmod128(
+            ng_lo(xh >> 63 != 0, xl, xh),
+            ng_hi(xh >> 63 != 0, xl, xh),
+            ng_lo(yh >> 63 != 0, yl, yh),
+            ng_hi(yh >> 63 != 0, yl, yh),
+        ).ql,
+        divmod128(
+            ng_lo(xh >> 63 != 0, xl, xh),
+            ng_hi(xh >> 63 != 0, xl, xh),
+            ng_lo(yh >> 63 != 0, yl, yh),
+            ng_hi(yh >> 63 != 0, yl, yh),
+        ).qh,
+    )
+    ensures f_hi(O_SDIV, xl, xh, yl, yh) == ng_hi(
+        xh >> 63 != 0 != (yh >> 63 != 0),
+        divmod128(
+            ng_lo(xh >> 63 != 0, xl, xh),
+            ng_hi(xh >> 63 != 0, xl, xh),
+            ng_lo(yh >> 63 != 0, yl, yh),
+            ng_hi(yh >> 63 != 0, yl, yh),
+        ).ql,
+        divmod128(
+            ng_lo(xh >> 63 != 0, xl, xh),
+            ng_hi(xh >> 63 != 0, xl, xh),
+            ng_lo(yh >> 63 != 0, yl, yh),
+            ng_hi(yh >> 63 != 0, yl, yh),
+        ).qh,
+    )
+    ensures f_lo(O_SREM, xl, xh, yl, yh) == ng_lo(
+        xh >> 63 != 0,
+        divmod128(
+            ng_lo(xh >> 63 != 0, xl, xh),
+            ng_hi(xh >> 63 != 0, xl, xh),
+            ng_lo(yh >> 63 != 0, yl, yh),
+            ng_hi(yh >> 63 != 0, yl, yh),
+        ).rl,
+        divmod128(
+            ng_lo(xh >> 63 != 0, xl, xh),
+            ng_hi(xh >> 63 != 0, xl, xh),
+            ng_lo(yh >> 63 != 0, yl, yh),
+            ng_hi(yh >> 63 != 0, yl, yh),
+        ).rh,
+    )
+    ensures f_hi(O_SREM, xl, xh, yl, yh) == ng_hi(
+        xh >> 63 != 0,
+        divmod128(
+            ng_lo(xh >> 63 != 0, xl, xh),
+            ng_hi(xh >> 63 != 0, xl, xh),
+            ng_lo(yh >> 63 != 0, yl, yh),
+            ng_hi(yh >> 63 != 0, yl, yh),
+        ).rl,
+        divmod128(
+            ng_lo(xh >> 63 != 0, xl, xh),
+            ng_hi(xh >> 63 != 0, xl, xh),
+            ng_lo(yh >> 63 != 0, yl, yh),
+            ng_hi(yh >> 63 != 0, yl, yh),
+        ).rh,
+    )
+{}
+
+// A quotient of a magnitude of at most 2^127 is below 2^127, but for 2^127 by 1.
+lemma quotient_bound(a: int, b: int, q: int, r: int)
+    requires 0 <= a && a <= 170141183460469231731687303715884105728 && b >= 1 && 0 <= r && r < b && q >= 0
+    requires a == r + b * q
+    ensures q < 170141183460469231731687303715884105728 || q == a && b == 1
+{
+    arith::mul_le(1, b, q);
+    if b >= 2 {
+        arith::mul_le(2, b, q);
+    }
+}
+
+// The signed quotient and remainder from the magnitudes' (`ql`, `qh`, `rl`, `rh`, as `divmod128` gives
+// them), negated where the signs say.
+lemma sdiv_value(xl: u64, xh: u64, yl: u64, yh: u64, ql: u64, qh: u64, rl: u64, rh: u64)
+    requires yl != 0 || yh != 0
+    requires !(xh == 0x8000000000000000 && xl == 0 && yl == 0xFFFFFFFFFFFFFFFF && yh == 0xFFFFFFFFFFFFFFFF)
+    requires as128(rl, rh) < as128(ng_lo(yh >> 63 != 0, yl, yh), ng_hi(yh >> 63 != 0, yl, yh))
+    requires as128(rl, rh) as int + as128(ng_lo(yh >> 63 != 0, yl, yh), ng_hi(yh >> 63 != 0, yl, yh)) as int * as128(
+        ql,
+        qh,
+    ) as int == as128(ng_lo(xh >> 63 != 0, xl, xh), ng_hi(xh >> 63 != 0, xl, xh)) as int
+    ensures (as128(ng_lo(xh >> 63 != 0 != (yh >> 63 != 0), ql, qh), ng_hi(xh >> 63 != 0 != (yh >> 63 != 0), ql, qh)) as i128) as int == (as128(
+        xl,
+        xh,
+    ) as i128) as int / (as128(yl, yh) as i128) as int
+    ensures (as128(ng_lo(xh >> 63 != 0, rl, rh), ng_hi(xh >> 63 != 0, rl, rh)) as i128) as int == (as128(xl, xh) as i128) as int % (as128(
+        yl,
+        yh,
+    ) as i128) as int
+{
+    let xn = xh >> 63 != 0;
+    let yn = yh >> 63 != 0;
+    magnitude(xl, xh);
+    magnitude(yl, yh);
+    as128_value(xl, xh);
+    as128_value(yl, yh);
+    words_nonzero(yl, yh);
+    let a = as128(ng_lo(xn, xl, xh), ng_hi(xn, xl, xh)) as int;
+    let b = as128(ng_lo(yn, yl, yh), ng_hi(yn, yl, yh)) as int;
+    let q = as128(ql, qh) as int;
+    let r = as128(rl, rh) as int;
+    assert (as128(yl, yh) as i128) as int != 0 && (as128(yl, yh) as i128) as int < 0 == yn && (as128(xl, xh) as i128) as int < 0 == xn by {};
+    assert a <= 170141183460469231731687303715884105728 && b >= 1 by {};
+    quotient_bound(a, b, q, r);
+    assert q < 170141183460469231731687303715884105728 || xn != yn by {};
+    signed_division((as128(xl, xh) as i128) as int, (as128(yl, yh) as i128) as int, b, q, r);
+    signed_words(xn != yn, ql, qh);
+    signed_words(xn, rl, rh);
+}
+
+// `int128_fold`'s signed quotient and remainder: `i128`'s `/` and `%` (truncated toward zero), the least
+// value by -1 excluded (`FOLD_OVERFLOW`).
+lemma sdiv128_holds(xl: u64, xh: u64, yl: u64, yh: u64)
+    requires yl != 0 || yh != 0
+    requires !(xh == 0x8000000000000000 && xl == 0 && yl == 0xFFFFFFFFFFFFFFFF && yh == 0xFFFFFFFFFFFFFFFF)
+    ensures (as128(f_lo(O_SDIV, xl, xh, yl, yh), f_hi(O_SDIV, xl, xh, yl, yh)) as i128) as int == (as128(xl, xh) as i128) as int / (as128(
+        yl,
+        yh,
+    ) as i128) as int
+    ensures (as128(f_lo(O_SREM, xl, xh, yl, yh), f_hi(O_SREM, xl, xh, yl, yh)) as i128) as int == (as128(xl, xh) as i128) as int % (as128(
+        yl,
+        yh,
+    ) as i128) as int
+{
+    let al = ng_lo(xh >> 63 != 0, xl, xh);
+    let ah = ng_hi(xh >> 63 != 0, xl, xh);
+    let bl = ng_lo(yh >> 63 != 0, yl, yh);
+    let bh = ng_hi(yh >> 63 != 0, yl, yh);
+    magnitude(yl, yh);
+    as128_value(yl, yh);
+    words_nonzero(yl, yh);
+    assert bl != 0 || bh != 0 by {};
+    let d = divmod128(al, ah, bl, bh);
+    sdiv_words(xl, xh, yl, yh);
+    sdiv_value(xl, xh, yl, yh, d.ql, d.qh, d.rl, d.rh);
+}

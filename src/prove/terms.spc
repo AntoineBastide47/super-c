@@ -519,6 +519,18 @@ extend<const B: usize> Terms<B> {
             }
         }
         let y = self.ts[b as usize];
+        // An exact integer's quotient by a negation (truncated toward zero) is the negated quotient, its
+        // remainder the remainder: `x / -y == -(x / y)`, `x % -y == x % y`. Not at a fixed width, where `-y`
+        // of the least value is that value.
+        if (op == T_DIV || op == T_REM) && exact_w(w) && y.op == T_NEG && exact_w(y.w) {
+            let q = self.arith(op, a, y.a, w, sg);
+            return pick(op == T_DIV, self.neg(q, w, sg), q);
+        }
+        // So is a negation's: `-x / y == -(x / y)`, `-x % y == -(x % y)`.
+        if (op == T_DIV || op == T_REM) && exact_w(w) && x.op == T_NEG && exact_w(x.w) {
+            let q = self.arith(op, x.a, b, w, sg);
+            return self.neg(q, w, sg);
+        }
         if x.op == T_INT && y.op == T_INT {
             let r = if op == T_ADD {
                 ck(x.k.checked_add(&y.k))
@@ -825,6 +837,26 @@ extend<const B: usize> Terms<B> {
         if x.op == T_INT && y.op == T_INT {
             if let Some(v) = fold_float(op, w, false, fd, w, x.k, y.k) {
                 return self.int(v, w, false);
+            }
+        }
+        // A division by a power of two whose reciprocal is normal is the product by the reciprocal: both
+        // round the same exact value once (IEEE 754), in every rounding mode.
+        if op == T_FDIV && y.op == T_INT && (fd == FD32 && w == 32 || fd == FD64 && w == 64) {
+            let c = y.k.limb(0);
+            let (frac, ex, one) = pick(
+                w == 32,
+                (0x7FFFFFu64, 0x7F800000u64, 0x3F800000u64),
+                (0xFFFFFFFFFFFFFu64, 0x7FF0000000000000u64, 0x3FF0000000000000u64),
+            );
+            let normal = (c & ex) != 0 && (c & ex) != ex;
+            if (c & frac) == 0 && normal {
+                if let Some(r) = fold_float(T_FDIV, w, false, fd, w, u64_val::<B>(one), y.k) {
+                    let rb = r.limb(0);
+                    if (rb & ex) != 0 && (rb & ex) != ex {
+                        let rt = self.int(r, w, false);
+                        return self.farith(T_FMUL, a, rt, w, fd);
+                    }
+                }
             }
         }
         if (op == T_FADD || op == T_FMUL) && a > b {

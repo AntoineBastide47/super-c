@@ -109,6 +109,7 @@ pub(package) const F_TRANS: u8 = 1; // facts `p` and `q`, which share a term
 pub(package) const F_CONG: u8 = 2; // one operation of `a` and `b`; per operand j, `cargs[p + j]` is NONE
 // (the same term) or a fact; `q` operands
 pub(package) const F_ARITH: u8 = 3; // trees `p` (hypothesis `a < b`) and `q` (`b < a`)
+pub(package) const F_LIT: u8 = 4; // `p`: the branch's literal `a` (or its negation), `b` the constant of its polarity
 
 pub(package) struct Fact {
     pub(package) a: u32,
@@ -803,6 +804,15 @@ extend<const B: usize> Kernel<B> {
         if f.kind == F_IN {
             self.used.push(U_EQ << 32 | f.p as u64);
             return f.p as usize < st.eqs.len() && same_pair(st.eqs[f.p as usize], f.a, f.b);
+        }
+        if f.kind == F_LIT {
+            if f.p as usize >= st.lits.len() {
+                return false;
+            }
+            self.used.push(U_LIT << 32 | f.p as u64);
+            let l = st.lits[f.p as usize];
+            let c = tm.at(f.b);
+            return l >> 1 == f.a as u64 && tm.is_bool(f.a) && c.op == T_BOOL && c.k == wide::<B>((l & 1) as i64);
         }
         if f.kind == F_TRANS {
             if f.p >= i || f.q >= i {

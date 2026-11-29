@@ -14,6 +14,7 @@
 // `unreachable`.
 import lir::ir as *;
 import lir::verify as lv;
+import lir::eval as le;
 
 pub(package) struct Pairs {
     ni: usize, // the old body's instruction count: value `ni + p` is parameter p
@@ -481,3 +482,212 @@ pub(package) const fn has_i128(b: &Body) bool {
 const fn word_access(t: Inst) bool {
     return (t.aux & MEM_VOLATILE) == 0 && (t.c as i32) as i64 + 8 <= 0x7FFFFFFF;
 }
+
+// ---- The word forms, proved ----
+
+// Each i128 operation `words` and `shift` split, as the evaluator computes its words (`le::int_fold` at
+// i64, `le::icmp`, a select by an i1), equals the evaluator's 128-bit operation (`le::int128_fold`,
+// `le::icmp128`), which `lir::eval` proves against 128-bit arithmetic.
+
+// The i64 operation `op` of `x` and `y`, as the evaluator folds it.
+spec fn w64(op: u8, x: u64, y: u64) u64 {
+    let mut r: u64 = 0;
+    let _ = le::int_fold(op, T_I64, 8, x, y, &mut r);
+    return r;
+}
+
+// A comparison's i1, zero-extended to i64.
+spec fn c64(c: u16, x: u64, y: u64) u64 {
+    return if le::icmp(c, T_I64, 8, x, y) {
+        1
+    } else {
+        0
+    };
+}
+
+// The low and high words of the evaluator's 128-bit operation `op`.
+spec fn lo128(op: u8, xl: u64, xh: u64, yl: u64, yh: u64) u64 {
+    let (_, l, _) = le::int128_fold(op, xl, xh, yl, yh);
+    return l;
+}
+
+spec fn hi128(op: u8, xl: u64, xh: u64, yl: u64, yh: u64) u64 {
+    let (_, _, h) = le::int128_fold(op, xl, xh, yl, yh);
+    return h;
+}
+
+// A sum carries through the low words' unsigned order; a difference borrows through it.
+lemma add_sub_words(al: u64, ah: u64, bl: u64, bh: u64)
+    ensures w64(O_ADD, al, bl) == lo128(O_ADD, al, ah, bl, bh)
+    ensures w64(O_ADD, w64(O_ADD, ah, bh), c64(C_ULT, w64(O_ADD, al, bl), al)) == hi128(O_ADD, al, ah, bl, bh)
+    ensures w64(O_SUB, al, bl) == lo128(O_SUB, al, ah, bl, bh)
+    ensures w64(O_SUB, w64(O_SUB, ah, bh), c64(C_ULT, al, bl)) == hi128(O_SUB, al, ah, bl, bh)
+{}
+
+// A product: the low words' product and its high half (`O_MULHU`), plus the cross products.
+lemma mul_words(al: u64, ah: u64, bl: u64, bh: u64)
+    ensures w64(O_MUL, al, bl) == lo128(O_MUL, al, ah, bl, bh)
+    ensures w64(O_ADD, w64(O_ADD, le::mul_high(false, al, bl, 64), w64(O_MUL, al, bh)), w64(O_MUL, ah, bl)) == hi128(
+        O_MUL,
+        al,
+        ah,
+        bl,
+        bh,
+    )
+{
+    le::mul64_holds(al, bl);
+}
+
+// The bit operations word by word; a negation: the low word negated, the high one negated less 1 when
+// the low word is not 0.
+lemma bit_words(al: u64, ah: u64, bl: u64, bh: u64)
+    ensures w64(O_AND, al, bl) == lo128(O_AND, al, ah, bl, bh) && w64(O_AND, ah, bh) == hi128(O_AND, al, ah, bl, bh)
+    ensures w64(O_OR, al, bl) == lo128(O_OR, al, ah, bl, bh) && w64(O_OR, ah, bh) == hi128(O_OR, al, ah, bl, bh)
+    ensures w64(O_XOR, al, bl) == lo128(O_XOR, al, ah, bl, bh) && w64(O_XOR, ah, bh) == hi128(O_XOR, al, ah, bl, bh)
+    ensures w64(O_NOT, al, 0) == lo128(O_NOT, al, ah, bl, bh) && w64(O_NOT, ah, 0) == hi128(O_NOT, al, ah, bl, bh)
+    ensures w64(O_NEG, al, 0) == lo128(O_NEG, al, ah, bl, bh)
+    ensures w64(O_SUB, w64(O_NEG, ah, 0), c64(C_NE, al, 0)) == hi128(O_NEG, al, ah, bl, bh)
+{}
+
+// `shift`, left: within the words by `n & 63`, the bits that cross through a shift by 1 and one by
+// `(n & 63) ^ 63`; from 64 on the low word moved up. Below 64, then from 64.
+lemma shl_words_in(l: u64, h: u64, n: u64)
+    requires n < 64
+    ensures w64(O_SHL, l, w64(O_AND, n, 63)) == lo128(O_SHL, l, h, n, 0)
+    ensures w64(
+        O_OR,
+        w64(O_SHL, h, w64(O_AND, n, 63)),
+        w64(O_LSHR, w64(O_LSHR, l, 1), w64(O_XOR, w64(O_AND, n, 63), 63)),
+    ) == hi128(O_SHL, l, h, n, 0)
+{}
+
+lemma shl_words_past(l: u64, h: u64, n: u64)
+    requires n >= 64 && n < 128
+    ensures 0 == lo128(O_SHL, l, h, n, 0)
+    ensures w64(O_SHL, l, w64(O_AND, n, 63)) == hi128(O_SHL, l, h, n, 0)
+{}
+
+// Right, logical (`lshr`) or arithmetic (`ashr`): from 64 on the high word moved down, the fill 0 or the
+// sign.
+lemma lshr_words_in(l: u64, h: u64, n: u64)
+    requires n < 64
+    ensures w64(
+        O_OR,
+        w64(O_LSHR, l, w64(O_AND, n, 63)),
+        w64(O_SHL, w64(O_SHL, h, 1), w64(O_XOR, w64(O_AND, n, 63), 63)),
+    ) == lo128(O_LSHR, l, h, n, 0)
+    ensures w64(O_LSHR, h, w64(O_AND, n, 63)) == hi128(O_LSHR, l, h, n, 0)
+{}
+
+lemma ashr_words_in(l: u64, h: u64, n: u64)
+    requires n < 64
+    ensures w64(
+        O_OR,
+        w64(O_LSHR, l, w64(O_AND, n, 63)),
+        w64(O_SHL, w64(O_SHL, h, 1), w64(O_XOR, w64(O_AND, n, 63), 63)),
+    ) == lo128(O_ASHR, l, h, n, 0)
+    ensures w64(O_ASHR, h, w64(O_AND, n, 63)) == hi128(O_ASHR, l, h, n, 0)
+{
+    assert w64(O_AND, n, 63) == n by {};
+    assert w64(O_ASHR, h, n) == (h as i64 >> n as i64) as u64 by {};
+    assert hi128(O_ASHR, l, h, n, 0) == (h as i64 >> n as i64) as u64 by {};
+}
+
+lemma lshr_words_past(l: u64, h: u64, n: u64)
+    requires n >= 64 && n < 128
+    ensures w64(O_LSHR, h, w64(O_AND, n, 63)) == lo128(O_LSHR, l, h, n, 0) && 0 == hi128(O_LSHR, l, h, n, 0)
+{}
+
+lemma ashr_words_past(l: u64, h: u64, n: u64)
+    requires n >= 64 && n < 128
+    ensures w64(O_ASHR, h, w64(O_AND, n, 63)) == lo128(O_ASHR, l, h, n, 0)
+    ensures w64(O_ASHR, h, 63) == hi128(O_ASHR, l, h, n, 0)
+{
+    assert w64(O_AND, n, 63) == n - 64 by {};
+}
+
+// A comparison: an equality through the words' `xor`s; an order by the high words, by the low words
+// unsigned where the high words are equal.
+lemma cmp_words_eq(c: u16, al: u64, ah: u64, bl: u64, bh: u64)
+    requires c <= C_NE
+    ensures le::icmp(c, T_I64, 8, w64(O_OR, w64(O_XOR, al, bl), w64(O_XOR, ah, bh)), 0) == le::icmp128(
+        c,
+        al,
+        ah,
+        bl,
+        bh,
+    )
+{}
+
+lemma cmp_words_order(c: u16, al: u64, ah: u64, bl: u64, bh: u64)
+    requires c >= C_SLT && c <= C_UGE
+    ensures if le::icmp(C_EQ, T_I64, 8, ah, bh) {
+        le::icmp(
+            if c <= C_SGE {
+                c + 4
+            } else {
+                c
+            },
+            T_I64,
+            8,
+            al,
+            bl,
+        )
+    } else {
+        le::icmp(c, T_I64, 8, ah, bh)
+    } == le::icmp128(c, al, ah, bl, bh)
+{}
+
+// A value of integer type `ty` (8 to 64 bits): its bits above the type's are 0.
+spec fn fits(ty: u8, x: u64) bool {
+    return ty >= T_I8 && ty <= T_I64 && x == trunc_bits(x, type_bits(ty, 8));
+}
+
+// An extension to i128 (`O_ZEXT`, `O_SEXT` from `from`): its low word the operand extended to i64, its
+// high word 0 or the low word's sign (`ashr` by 63), as the evaluator's step makes them.
+lemma ext_words(from: u8, x: u64)
+    requires fits(from, x)
+    ensures le::int_convert(O_ZEXT, from, T_I64, 8, x) == trunc_bits(x, type_bits(from, 8))
+    ensures le::int_convert(O_SEXT, from, T_I64, 8, x) == sign_extend(x, type_bits(from, 8)) as u64
+    ensures w64(O_ASHR, sign_extend(x, type_bits(from, 8)) as u64, 63) == if sign_extend(x, type_bits(from, 8)) as u64 >> 63 != 0 {
+        0xFFFFFFFFFFFFFFFFu64
+    } else {
+        0
+    }
+{}
+
+// A truncation from i128: its low word, truncated again below 64 bits.
+lemma trunc_words(ty: u8, l: u64)
+    requires ty >= T_I8 && ty <= T_I64
+    ensures le::int_convert(O_TRUNC, T_I64, ty, 8, l) == trunc_bits(l, type_bits(ty, 8))
+{}
+
+// A select chooses each word; a load and a store access the low word at the value's address and the high
+// word 8 bytes on: byte `k` of the 128-bit value, little-endian, is byte `k` of the low word below 8, byte
+// `k - 8` of the high one from 8.
+lemma select_words(c: bool, yl: u64, yh: u64, zl: u64, zh: u64)
+    ensures if c {
+        yl
+    } else {
+        zl
+    } == if c {
+        (yl, yh)
+    } else {
+        (zl, zh)
+    }.0
+    ensures if c {
+        yh
+    } else {
+        zh
+    } == if c {
+        (yl, yh)
+    } else {
+        (zl, zh)
+    }.1
+{}
+
+lemma byte_words(l: u64, h: u64, k: usize)
+    requires k < 16
+    ensures k >= 8 || (((h as u128 << 64usize | l) >> 8 * k) as u64 & 0xFF) == (l >> 8 * k as u64 & 0xFF)
+    ensures k < 8 || (((h as u128 << 64usize | l) >> 8 * k) as u64 & 0xFF) == (h >> 8 * (k - 8) as u64 & 0xFF)
+{}

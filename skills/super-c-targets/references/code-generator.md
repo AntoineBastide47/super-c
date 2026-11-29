@@ -435,7 +435,7 @@ the processors that run its images showed no cost. arm64: the link places the co
 
 | Part | Models | Role |
 |---|---|---|
-| Encoder | `src/target/a64.spc`, `src/target/x64.spc`, `src/target/wasm.spc` | one function per instruction form; the relocation kinds `R_*`; lemmas at each file's end prove the field rules (arm64's logical immediates, branch offsets and wide moves, x86's register bits, ModRM displacements and immediates, wasm's LEB128 forms) |
+| Encoder | `src/target/a64.spc`, `src/target/x64.spc`, `src/target/wasm.spc` | one function per instruction form; the relocation kinds `R_*`; lemmas at each file's end prove the field rules (arm64's logical immediates, branch offsets, wide moves, register fields and conditions; x86's register bits, ModRM displacements, immediates, condition codes, prefixes and commuting operations; wasm's LEB128 forms) |
 | Instruction table | `src/target/a64tab.spc`, `src/target/x64tab.spc`, `src/target/wasmtab.spc` | one row per form, read by the assembler and the disassembler |
 | Assembler, disassembler | `src/target/a64asm.spc`, `src/target/x64asm.spc`, `src/target/wasmasm.spc` | one instruction in the platform's syntax, from the table |
 | Intrinsics | `src/target/intrin.spc`, `src/target/a64intrin.spc`, `src/target/x64intrin.spc`, `src/target/wasmintrin.spc` | C intrinsic calls expanded in place; the templates come from `scripts/intrin/gen.py` |

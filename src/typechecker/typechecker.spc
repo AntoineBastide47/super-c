@@ -19275,6 +19275,12 @@ extend<'a> TypeChecker<'a> {
                     if md.node == NODE_NONE {
                         md = self.find_method_cstr(m, decl, "to_i64");
                     }
+                    // Into ghost code's `int` or `nat`: the exact value the wide integer holds, which the
+                    // prover reads from the numeric cast, not its low 64 bits.
+                    let bt = self.bt_of(dst);
+                    if md.node != NODE_NONE && (bt == BuiltinType::BT_INT || bt == BuiltinType::BT_NAT) {
+                        return true;
+                    }
                 } else {
                     if unsafe self.type_at(dst).as_data.builtin == BuiltinType::BT_F32 {
                         md = self.find_method_cstr(m, decl, "to_f32");
@@ -19387,6 +19393,8 @@ extend<'a> TypeChecker<'a> {
             if !probe {
                 self.mark(want);
                 self.tc_mark_method_used(md);
+                // The method's own generics bind from the operand's type where it is called (`conv_sym`):
+                // `node`'s type arguments stay its own (a generic call's).
                 unsafe (*self.cur_ast()).set_coerce(node, want, md);
             }
             return true;

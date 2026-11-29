@@ -532,6 +532,28 @@ fn main() i32 {
 fn unproved_ghost_code_is_an_error() {
     let mut b = cli::Batch::new("", "fn main() i32 {\n    return 0;\n}\n");
     b.add("a false lemma", "lemma l(x: u32) ensures x > 5 {}\n", "cannot prove this 'ensures' clause");
+    // A wide integer's `int` is its whole value, a literal's its magnitude; a function with a loop that may
+    // not end gives ghost code no `ensures`; a division by 2.0 is no product by 0.25.
+    b.add(
+        "a wide integer's value bounded by 2^64",
+        "lemma l(x: u128) ensures x as int < 18446744073709551616 {}\n",
+        "cannot prove this 'ensures' clause",
+    );
+    b.add(
+        "a literal of 2^63 as a negative int",
+        "spec fn id(x: int) int {\n    return x;\n}\nlemma l() ensures id(9223372036854775808) < 0 {}\n",
+        "cannot prove this 'ensures' clause",
+    );
+    b.add(
+        "the result of a function whose while loop may not end",
+        "const fn spin(x: u32) u32\n    ensures |r| r == 0\n{\n    let mut y = x;\n    while y != 0 invariant true {\n        y = y | 0;\n    }\n    return y;\n}\nlemma l() ensures spin(1) == 0 {}\n",
+        "cannot prove this 'ensures' clause",
+    );
+    b.add(
+        "a division by 2.0 as a product by 0.25",
+        "lemma l(v: f64) ensures v != v || (v / 2.0).to_bits() == (v * 0.25).to_bits() {}\n",
+        "cannot prove this 'ensures' clause",
+    );
     b.add(
         "a lemma that calls itself without a measure",
         "lemma l(x: u32) ensures false { l(x); }\n",
@@ -2315,6 +2337,132 @@ fn main() i32 {
     );
 }
 
+fn prover_rules(b: &mut h::ExitBatch) {
+    // A bool argument against its literal under its condition; a division by a negated divisor; a wide
+    // sign-changing cast, also of a call; a lemma's call that writes through `&mut`; shifts by a computed
+    // count, of wide integers and of their bit operations; a wide integer's exact `int` value; a literal
+    // past 2^63 as `int`; a counted loop's function, whose `ensures` ghost code assumes; a disjunction of a
+    // disequality, the equality a fact; a division by 2.0 as the product by 0.5; a generic call's own type
+    // argument under a conversion of its result.
+    b.add(
+        "the prover's rules of literals, negated divisors, wide casts and shifts, writes and loops",
+        M"(const fn pick(c: bool, a: u64, b: u64) u64 {
+    if c {
+        return a;
+    }
+    return b;
+}
+const fn opaque(v: u64, x: bool) u64 {
+    let mut s: u64 = 0;
+    for i in 0..3u64 {
+        s += pick(x, v, i);
+    }
+    return s;
+}
+lemma at_true(v: u64)
+    requires v < 100
+    ensures opaque(v, true) == 3 * v
+{}
+lemma at_false(v: u64)
+    requires v < 100
+    ensures opaque(v, false) == 3
+{}
+lemma both(v: u64, x: bool)
+    requires v < 100
+    ensures opaque(v, x) == if x {
+        3 * v
+    } else {
+        3
+    }
+{
+    if x {
+        at_true(v);
+    } else {
+        at_false(v);
+    }
+}
+lemma neg_divisor(n: int, d: int)
+    requires d > 0
+    ensures n / -d == -(n / d) && n % -d == n % d
+{}
+lemma round_trip(x: u128, y: i128)
+    ensures (x as i128) as u128 == x && (y as u128) as i128 == y
+{}
+const fn wide(l: u64, h: u64) u128 {
+    return (h as u128) << 64usize | l;
+}
+lemma wide_cast(l: u64, h: u64)
+    ensures wide(l, h) as i128 == ((h as u128) << 64usize | l) as i128
+{}
+const fn set(v: u64, out: &mut u64) u8 {
+    *out = v + 1;
+    return 3;
+}
+lemma written(v: u64)
+    requires v < 100
+{
+    let mut r: u64 = 0;
+    let s = set(v, &mut r);
+    assert s == 3 && r == v + 1 by {};
+}
+lemma chain(lo: u64, m: u64)
+    requires m >= 1 && m < 64
+    ensures lo >> 1 >> 63 - m == lo >> 64 - m
+{}
+lemma wide_chain(a: u128, i: usize)
+    requires i < 127
+    ensures a >> i >> 1usize == a >> i + 1
+{}
+lemma spread(q: u128, p: u128, i: usize)
+    requires i < 128
+    ensures (q | p) >> i == (q >> i | p >> i)
+{}
+lemma exact_int(x: u128)
+    requires x == 1267650600228229401496703205376
+    ensures x as int == 1267650600228229401496703205376
+{}
+spec fn id(x: int) int {
+    return x;
+}
+lemma magnitude()
+    ensures id(9223372036854775808) == 9223372036854775808
+{}
+const fn count(n: u32) u32
+    ensures |r| r == 7
+{
+    let mut s: u32 = 0;
+    for i in 0..n {
+        let _ = i;
+        s = s | 0;
+    }
+    return 7;
+}
+lemma counted(n: u32)
+    ensures count(n) == 7
+{}
+spec fn cube(t: u8, x: u64) u64 {
+    return x.wrapping_mul(x).wrapping_mul(x).wrapping_mul(t as u64 + 3);
+}
+lemma implied(ty: u8, x: u64)
+    ensures ty != 4 || cube(ty, x) == cube(4, x)
+{}
+lemma halves(v: f64)
+    ensures v != v || (v / 2.0).to_bits() == (v * 0.5).to_bits()
+{}
+const fn size_of<T>(x: T) u128 {
+    let _ = x;
+    return sizeof(T) as u64;
+}
+fn main() i32 {
+    let a = size_of::<u16>(3u16) as i128;
+    let b = size_of(7u32) as i128;
+    return (a * 10 + b) as i32;
+}
+)",
+        24,
+    );
+}
+
 @test
 fn exit_cases_00() {
     let mut b = h::ExitBatch::new();
@@ -2323,6 +2471,7 @@ fn exit_cases_00() {
     theory_proofs(&mut b);
     bit_proofs(&mut b);
     ghost_proofs(&mut b);
+    prover_rules(&mut b);
     b.run();
 }
 

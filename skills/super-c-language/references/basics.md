@@ -182,11 +182,13 @@ casts, divisions or products that the arithmetic cannot decide is decided on the
 (`x.rotate_left(n).rotate_right(n) == x`); its counterexample comes from the bits' model.
 `leading_zeros`, `trailing_zeros` and `count_ones` are constants where masks and constants fix the bits
 they count (`(x | 1).trailing_zeros() == 0`), and a wide integer's `as` of a built-in integer is its
-low 64 bits. An equality
+low 64 bits; its `as int` is its whole value, and `u128` to `i128` and back keeps its bits. A shift by
+a computed count of a shift by another (`x >> 1 >> (63 - m) == x >> (64 - m)`), also of a wide integer,
+and a wide shift of a bit operation (`(p | q) >> i == (p >> i | q >> i)`) hold without the bits. An equality
 of two `wrapping_add` sums of one type, of the same terms in another order or grouping and constants
 of the same wrapped sum, holds without the bits (`(a + b) + c == (c + a) + b`, also of `u64`, where the bits of a
 regrouped sum pass the solver's budget). A wider integer is a
-value the proofs do not take apart. A float is the bits of its encoding: `f32`, `f64`, and std's
+value the proofs take apart only through these rules. A float is the bits of its encoding: `f32`, `f64`, and std's
 `Float<E, F, FAMILY>` (`f16`, `bf16`, `f128`, `f8e4m3fn` ..) of up to 512 bits. `+ - * /`, `%` (C's
 `fmod`), `sqrt`, `mul_add`/`fma` (and the C library's `sqrt`, `fabs`, `copysign`, `fma`, `round`,
 `floor`, `ceil`, `trunc`, with their `f` forms), `abs`, `copysign`, `round`, `floor`, `ceil`, `trunc`,
@@ -268,9 +270,10 @@ call applies that lemma. A spec function is a mathematical function: the proofs 
 its definition, one unfolding per call (a call over constants unfolds further); it cannot loop.
 
 - `int` and `nat` are exact integers (`nat` at least 0) that only ghost code names (error 542).
-  Literals take them, `nat` converts to `int` implicitly, `x as int` and `x as nat` from every
+  Literals take them (a literal of 2^63 or more is its magnitude, not a negative value), `nat`
+  converts to `int` implicitly, `x as int` and `x as nat` from every
   integer (`as nat` must be proved at least 0). They have `+ - * / %` and comparisons, no bit
-  operations; a `nat` below 0 is an overflow to prove absent.
+  operations; `/` and `%` truncate, also by a negative divisor (`n / -d == -(n / d)`, `n % -d == n % d`); a `nat` below 0 is an overflow to prove absent.
 - Only ghost code calls a spec function (error 543). A lemma call is a statement of its own (error
   544). An `assert .. by` block cannot return or use `?` (error 546), and a `break` or
   `continue` in it names only a loop inside it. It writes only its own
@@ -278,8 +281,10 @@ its definition, one unfolding per call (a call over constants unfolds further); 
 - In ghost code every check is an obligation: an `assert`, an index, a division, a shift count, a
   panic. A spec function and a lemma must end: recursion needs `decreases`, each loop in a lemma
   needs a measure. Ghost code assumes a callee's `ensures` only when the callee ends (a spec
-  function, a lemma, a `@prove_exhaustive` function, a function without a loop that calls only
-  functions that end, itself only under its `decreases`).
+  function, a lemma, a `@prove_exhaustive` function, a function whose only loops are `for` loops over
+  a range with an end and that calls only functions that end, itself only under its `decreases`).
+  A lemma body's direct call of a `const fn` that writes through a `&mut` argument gives the written
+  value, and a call with a `bool` argument equals the call with the literal its condition fixes.
 - In a spec function's or a lemma's body and clauses, an `assert .. by` block, a lemma call and a
   `ghost` statement, a call of a `const fn` that ends is its body over any arguments, as a spec
   function's call is: a lemma states a law over the program's own functions

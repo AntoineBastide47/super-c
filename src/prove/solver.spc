@@ -792,6 +792,7 @@ const FX_SPLIT: u8 = 2;
 const E_IN: u8 = 0; // `p`: the branch's equality
 const E_CONG: u8 = 1; // one operation over merged operands
 const E_ARITH: u8 = 2; // trees `p` (`u < v`) and `q` (`v < u`) refute the rows
+const E_LIT: u8 = 3; // `p`: the branch's literal `u`, `v` the constant of its polarity
 
 // A merge, between the closure's terms `u` and `v` (not their classes): the edges form a forest whose
 // paths explain each equality.
@@ -1766,7 +1767,8 @@ extend<const B: usize> Solver<B> {
         self.eqf.clear();
         self.eqk.clear();
         self.tested.clear();
-        if st.eqs.len() != 0 {
+        // A literal and a disequality need the closure too: under `x`, `f(x) != f(true)` is refuted.
+        if st.eqs.len() != 0 || st.lits.len() != 0 && st.neqs.len() != 0 {
             if !self.cc_build(tm, st) {
                 return false;
             }
@@ -1776,6 +1778,7 @@ extend<const B: usize> Solver<B> {
                 let v = *self.cc_ix.get(&(e as u32)).unwrap();
                 self.pend.push(Edge { u: u, v: v, p: j as u32, q: NONE, kind: E_IN });
             }
+            self.lit_edges(tm, st);
             switch self.cc_run(tm, st) {
                 Some(c) => {
                     if c {
@@ -3580,6 +3583,32 @@ extend<const B: usize> Solver<B> {
         return true;
     }
 
+    // The merges of the branch's literals over terms of the closure with the constant of their polarity
+    // (`true` for a literal, `false` for a negated one), where the closure holds that constant: an
+    // application of a bool argument is then one with the constant (`f(x)` and `f(true)` under `x`).
+    fn lit_edges(self: &mut Self, tm: &Terms<B>, st: &Stated<B>) {
+        let mut kc: [u32; 2] = [NONE, NONE];
+        for i in 0..self.cc_term.len() {
+            let x = tm.at(self.cc_term[i]);
+            if x.op == T_BOOL && x.k.limb(0) < 2 && kc[x.k.limb(0) as usize] == NONE {
+                kc[x.k.limb(0) as usize] = i as u32;
+            }
+        }
+        if kc[0] == NONE && kc[1] == NONE {
+            return;
+        }
+        for j in 0..st.lits.len() {
+            let l = st.lits[j];
+            let c = kc[(l & 1) as usize];
+            let t = (l >> 1) as u32;
+            if c == NONE || !tm.is_bool(t) {
+                continue;
+            }
+            let u = *self.cc_ix.get(&t).unwrap();
+            self.pend.push(Edge { u: u, v: c, p: j as u32, q: NONE, kind: E_LIT });
+        }
+    }
+
     // Do the waiting merges and the congruences they cause, then look for a conflict: Some(true) with
     // its proof's end set, Some(false) for none, None past a bound.
     fn cc_run(self: &mut Self, tm: &Terms<B>, st: &Stated<B>) Option<bool> {
@@ -3829,6 +3858,9 @@ extend<const B: usize> Solver<B> {
         let b = self.cc_term[ed.v as usize];
         if ed.kind == E_IN {
             return self.add_fact(Fact { a: a, b: b, p: ed.p, q: NONE, kind: F_IN });
+        }
+        if ed.kind == E_LIT {
+            return self.add_fact(Fact { a: a, b: b, p: ed.p, q: NONE, kind: F_LIT });
         }
         if ed.kind == E_ARITH {
             return self.add_fact(Fact { a: a, b: b, p: ed.p, q: ed.q, kind: F_ARITH });

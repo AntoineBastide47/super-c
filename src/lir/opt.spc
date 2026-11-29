@@ -14776,7 +14776,8 @@ extend Opt {
         if signed {
             return self.divide_signed(pk, b, k, i, sign_extend(d, bits));
         }
-        let (m, sh, add) = magic(d, bits);
+        let mg = magic(d, bits);
+        let (m, sh, add) = (mg.m, mg.s, mg.add);
         let n = t.a;
         let mut q = VNONE;
         if bits == 32 && !add && !vec {
@@ -14881,7 +14882,8 @@ extend Opt {
         if bits == 64 && !pk.mul_high {
             return false;
         }
-        let (m, sh) = smagic(ad, bits);
+        let sg = smagic(ad, bits);
+        let (m, sh) = (sg.m, sg.s);
         let h = if bits <= 32 && !vec {
             let w = self.before(b, k, i, Inst { op: O_SEXT, ty: T_I64, aux: 0, a: n, b: VNONE, c: VNONE });
             let mv = self.constant(b, T_I64, m);
@@ -22039,41 +22041,77 @@ fn sel_cmp(b: &Body, t: Inst, ptr: u32, left: bool, depth: u32) (u8, Value) {
     return (SC_NONE, VNONE);
 }
 
+// `smagic`'s result.
+struct Smagic {
+    m: u64,
+    s: u32,
+}
+
 // The multiplier and shift of signed division by `d` at `bits` bits (Warren, Hacker's Delight, 10-1:
-// `magic`), `d` at least 3 and no power of two: the multiplier `bits` wide, the smallest shift. The loop
-// raises `p` from `bits` while `2^p / anc` is below `d - 2^p % d`, at most `bits` times: past that
-// `2^p / anc` reaches `2^(bits - 1)`, above every `d`.
-const fn smagic(d: u64, bits: u32) (u64, u32) {
+// `magic`), `d` at least 3 and no power of two: the multiplier `bits` wide, the smallest shift.
+const fn smagic(d: u64, bits: u32) Smagic
+    panics if !(d >= 3 && (d & d - 1) != 0 && bits >= 3 && bits <= 64 && d < 1u64 << (bits - 1) as u64)
+    ensures |r| !(d >= 3 && (d & d - 1) != 0 && bits >= 3 && bits <= 64 && d < 1u64 << (bits - 1) as u64) || r.s < bits && r.m as int == arith::pow2(
+        (bits + r.s) as nat,
+    ) / d as int + 1
+    ensures |r| !(d >= 3 && (d & d - 1) != 0 && bits >= 3 && bits <= 64 && d < 1u64 << (bits - 1) as u64) || r.s < bits && s_anc(
+        d,
+        bits,
+    ) * ((arith::pow2((bits + r.s) as nat) / d as int + 1) * d as int - arith::pow2((bits + r.s) as nat)) < arith::pow2(
+        (bits + r.s) as nat,
+    )
+{
+    let p = smagic_p(d, bits);
+    smagic_last(d, bits);
+    smagic_exit(d, bits, p);
+    smagic_args(d, bits);
     let one: u128 = 1;
-    let two = one << (bits - 1) as usize;
+    let t = one << p as usize;
+    shl_if(p);
+    divmod_value(t, d);
+    let m = t / d + 1;
+    return Smagic { m: m as u64, s: p - bits };
+}
+
+const fn smagic_p(d: u64, bits: u32) u32
+    panics if !(d >= 3 && (d & d - 1) != 0 && bits >= 3 && bits <= 64 && d < 1u64 << (bits - 1) as u64)
+    ensures |p| !(d >= 3 && (d & d - 1) != 0 && bits >= 3 && bits <= 64 && d < 1u64 << (bits - 1) as u64) || p >= bits && p <= 2 * bits - 1 && (p == 2 * bits - 1 || s_test(
+        d,
+        bits,
+        p,
+    )) && (p == bits || !s_test(d, bits, p - 1))
+{
+    let one: u128 = 1;
+    let h = one << (bits - 1) as usize;
     let ad = d as u128;
-    let anc = two - 1 - two % ad;
-    let mut p = bits - 1;
-    let mut q1 = two / anc;
-    let mut r1 = two - q1 * anc;
-    let mut q2 = two / ad;
-    let mut r2 = two - q2 * ad;
-    for _ in 0..bits {
-        p += 1;
-        q1 *= 2;
-        r1 *= 2;
-        if r1 >= anc {
-            q1 += 1;
-            r1 -= anc;
-        }
-        q2 *= 2;
-        r2 *= 2;
-        if r2 >= ad {
-            q2 += 1;
-            r2 -= ad;
-        }
-        let delta = ad - r2;
-        if q1 > delta || q1 == delta && r1 != 0 {
+    smagic_args(d, bits);
+    let anc = h - 1 - h % ad;
+    let mut p = bits;
+    for k in 0..bits - 1
+        invariant !(d >= 3 && (d & d - 1) != 0 && bits >= 3 && bits <= 64 && d < 1u64 << (bits - 1) as u64) || p == bits + k && (k == 0 || !s_test(
+            d,
+            bits,
+            p - 1,
+        ))
+    {
+        let t = one << p as usize;
+        let e = ad - t % ad;
+        shl_if(p);
+        test_link(d, bits, p, h, t);
+        let q = t / anc;
+        if q > e || q == e && t % anc != 0 {
             break;
         }
+        p += 1;
     }
-    let wm = (one << bits as usize) - 1;
-    return ((q2 + 1 & wm) as u64, p - bits);
+    return p;
+}
+
+// `magic`'s result.
+struct Magic {
+    m: u64,
+    s: u32,
+    add: bool,
 }
 
 // The multiplier and shift that divide a `bits`-bit unsigned value by `d` (neither 0 nor a power of two)
@@ -22081,20 +22119,46 @@ const fn smagic(d: u64, bits: u32) (u64, u32) {
 // `mulhu(n, m) >> s`, with the least `s` whose `m = ceil(2^(bits + s) / d)` fits in `bits` bits and errs
 // by at most `2^s` (`m * d - 2^(bits + s) <= 2^s`, exact for every `n`); else `(m, l - 1, true)` for
 // `((n - h) / 2 + h) >> (l - 1)`, `h = mulhu(n, m)`, `m = 2^bits * (2^l - d) / d + 1`, `l = ceil(log2 d)`.
-const fn magic(d: u64, bits: u32) (u64, u32, bool) {
+const fn magic(d: u64, bits: u32) Magic
+    panics if !(d >= 3 && (d & d - 1) != 0 && bits >= 2 && bits <= 64 && (bits == 64 || d < 1u64 << bits as u64))
+    ensures |r| !(d >= 3 && (d & d - 1) != 0 && bits >= 2 && bits <= 64 && (bits == 64 || d < 1u64 << bits as u64)) || r.add || r.s < 64 && r.m as u128 < 1u128 << bits as usize
+    ensures |r| !(d >= 3 && (d & d - 1) != 0 && bits >= 2 && bits <= 64 && (bits == 64 || d < 1u64 << bits as u64)) || !r.add || r.s + 1 == 64 - (d - 1).leading_zeros() as u32 && r.m as int == arith::pow2(
+        bits as nat,
+    ) * (arith::pow2((r.s + 1) as nat) - d as int) / d as int + 1
+    ensures |r| !(d >= 3 && (d & d - 1) != 0 && bits >= 2 && bits <= 64 && (bits == 64 || d < 1u64 << bits as u64)) || r.add || r.m as int * d as int >= (1u128 << (bits + r.s) as usize) as int && r.m as int * d as int - (1u128 << (bits + r.s) as usize) as int <= (1u128 << r.s as usize) as int
+{
     let one: u128 = 1;
     let l = 64 - (d - 1).leading_zeros() as u32;
+    magic_args(d, bits);
     let top = one << bits as usize;
     let dd = d as u128;
     for s in 0..l {
         let p = one << (bits + s) as usize;
+        assert p <= 1u128 << 127usize by {};
         let m = (p + dd - 1) / dd;
-        if m < top && m * dd - p <= one << s as usize {
-            return (m as u64, s, false);
+        if m < top {
+            if m * dd - p <= one << s as usize {
+                prod_value(m, d);
+                return Magic { m: m as u64, s: s, add: false };
+            }
         }
     }
-    let m = top * ((one << l as usize) - dd) / dd + 1;
-    return (m as u64, l - 1, true);
+    return magic_add(d, bits);
+}
+
+// `magic`'s form with `add`, `l = ceil(log2 d)`.
+const fn magic_add(d: u64, bits: u32) Magic
+    panics if !(d >= 3 && (d & d - 1) != 0 && bits >= 2 && bits <= 64 && (bits == 64 || d < 1u64 << bits as u64))
+    ensures |r| !(d >= 3 && (d & d - 1) != 0 && bits >= 2 && bits <= 64 && (bits == 64 || d < 1u64 << bits as u64)) || r.add && r.s + 1 == 64 - (d - 1).leading_zeros() as u32 && r.m as int == arith::pow2(
+        bits as nat,
+    ) * (arith::pow2((r.s + 1) as nat) - d as int) / d as int + 1
+{
+    let one: u128 = 1;
+    let l = 64 - (d - 1).leading_zeros() as u32;
+    magic_args(d, bits);
+    magic_add_facts(d, bits);
+    let m = (one << bits as usize) * ((one << l as usize) - d) / d + 1;
+    return Magic { m: m as u64, s: l - 1, add: true };
 }
 
 // ---- The divisions by a constant, proved ----
@@ -22294,6 +22358,183 @@ lemma magic_add_holds(n: int, d: int, m: int, bits: nat, l: nat)
     magic_holds(n, d, m + arith::pow2(bits), bits, l);
 }
 
+// A shift of a 128-bit 1 is the power of two.
+lemma shl128_pow2(k: usize)
+    requires k < 128
+    ensures (1u128 << k) as int == arith::pow2(k as nat)
+    decreases k
+{
+    if k > 0 {
+        shl128_pow2(k - 1);
+        assert 1u128 << k == 1u128 << k - 1 << 1usize by {};
+        assert 1u128 << k - 1 < 1u128 << 127usize by {};
+        assert (1u128 << k - 1 << 1usize) as int == 2 * (1u128 << k - 1) as int by {};
+        assert arith::pow2(k as nat) == 2 * arith::pow2((k - 1) as nat) by {};
+        assert (1u128 << k) as int == (1u128 << k - 1 << 1usize) as int by {};
+    } else {
+        assert 1u128 << k == 1 by {};
+    }
+}
+
+// A product of a factor of at most 2^64 by one of at most 2^63.
+lemma prod_bound(a: int, b: int)
+    ensures !(0 <= a && a <= 18446744073709551616 && 0 <= b && b <= 9223372036854775808) || a * b <= 170141183460469231731687303715884105728
+{
+    if 0 <= a && a <= 18446744073709551616 && 0 <= b && b <= 9223372036854775808 {
+        arith::mul_le(a, 18446744073709551616, b);
+        arith::mul_le(b, 9223372036854775808, 18446744073709551616);
+        assert 18446744073709551616 * b == b * 18446744073709551616 by {};
+    }
+}
+
+// A product of two factors below 2^64.
+lemma prod_below(a: int, b: int)
+    ensures !(0 <= a && a < 18446744073709551616 && 0 <= b && b < 18446744073709551616) || a * b < 340282366920938463463374607431768211456
+{
+    if 0 <= a && a < 18446744073709551616 && 0 <= b && b < 18446744073709551616 {
+        arith::mul_le(a, 18446744073709551615, b);
+        arith::mul_le(b, 18446744073709551615, 18446744073709551615);
+        assert 18446744073709551615 * b == b * 18446744073709551615 by {};
+    }
+}
+
+// A product of a 128-bit value below 2^64 by a word: the product of their integers.
+lemma prod_value(m: u128, d: u64)
+    ensures !(m < 1u128 << 64usize) || (m * d) as int == (m as u64) as int * d as int
+{
+    if m < 1u128 << 64usize {
+        prod_below(m as int, d as int);
+        assert (m as u64) as int == m as int by {};
+        assert (m * d) as int == m as int * (d as u128) as int by {};
+        arith::mul_eq(m as int, (d as u128) as int, d as int);
+        arith::mul_eq(d as int, m as int, (m as u64) as int);
+    }
+}
+
+// `magic`'s facts where its arguments are ones it takes.
+lemma magic_args(d: u64, bits: u32)
+    ensures !(d >= 3 && (d & d - 1) != 0 && bits >= 2 && bits <= 64 && (bits == 64 || d < 1u64 << bits as u64)) || 64 - (d - 1).leading_zeros() as u64 >= 2 && 1u64 << 63 - (d - 1).leading_zeros() as u64 < d && ((d - 1).leading_zeros() as u64 == 0 || d < 1u64 << 64 - (d - 1).leading_zeros() as u64)
+{
+    if d >= 3 && (d & d - 1) != 0 && bits >= 2 && bits <= 64 && (bits == 64 || d < 1u64 << bits as u64) {
+        l_holds(d);
+    }
+}
+
+// `magic`'s `add` form: `2^l` above `d` and below `2d`, `2^bits` at most 2^64.
+lemma add_bits(d: u64, bits: u32)
+    requires d >= 3 && (d & d - 1) != 0 && bits >= 2 && bits <= 64 && (bits == 64 || d < 1u64 << bits as u64)
+    ensures 1u128 << 64 - (d - 1).leading_zeros() > d && (1u128 << 64 - (d - 1).leading_zeros()) - d <= 1u128 << 63usize
+    ensures 1u128 << bits as usize <= 1u128 << 64usize && d as u128 < 1u128 << bits as usize
+{
+    l_holds(d);
+}
+
+// Its multiplier, below 2^bits.
+lemma add_value(d: u64, bits: u32)
+    requires d >= 3 && (d & d - 1) != 0 && bits >= 2 && bits <= 64 && (bits == 64 || d < 1u64 << bits as u64)
+    ensures (1u128 << bits as usize) as int * ((1u128 << 64 - (d - 1).leading_zeros()) - d) as int <= 170141183460469231731687303715884105728
+    ensures (1u128 << bits as usize) * ((1u128 << 64 - (d - 1).leading_zeros()) - d) / d + 1 < 1u128 << bits as usize
+    ensures ((1u128 << bits as usize) * ((1u128 << 64 - (d - 1).leading_zeros()) - d) / d + 1) as int == arith::pow2(
+        bits as nat,
+    ) * (arith::pow2((64 - (d - 1).leading_zeros()) as nat) - d as int) / d as int + 1
+    ensures (1u128 << bits as usize) * ((1u128 << 64 - (d - 1).leading_zeros()) - d) / d + 1 < 1u128 << 64usize
+    ensures (((1u128 << bits as usize) * ((1u128 << 64 - (d - 1).leading_zeros()) - d) / d + 1) as u64) as int == arith::pow2(
+        bits as nat,
+    ) * (arith::pow2((64 - (d - 1).leading_zeros()) as nat) - d as int) / d as int + 1
+{
+    add_bits(d, bits);
+    l_holds(d);
+    let l = 64 - (d - 1).leading_zeros();
+    let t = 1u128 << bits as usize;
+    let g = (1u128 << l) - d;
+    prod_bound(t as int, g as int);
+    shl128_pow2(bits as usize);
+    shl128_pow2(l);
+    shl128_pow2(l - 1);
+    assert (1u128 << l - 1) as int < d as int by {};
+    assert (t * g) as int == t as int * g as int by {};
+    let m = t * g / d + 1;
+    assert m as int == arith::pow2(bits as nat) * (arith::pow2(l as nat) - d as int) / d as int + 1 by {};
+    magic_add_mult(d as int, m as int, bits as nat, l as nat);
+    assert (m as u64) as int == m as int by {};
+}
+
+// The implication form `magic` calls.
+lemma magic_add_facts(d: u64, bits: u32)
+    ensures !(d >= 3 && (d & d - 1) != 0 && bits >= 2 && bits <= 64 && (bits == 64 || d < 1u64 << bits as u64)) || 1u128 << 64 - (d - 1).leading_zeros() > d && (1u128 << bits as usize) as int * ((1u128 << 64 - (d - 1).leading_zeros()) - d) as int <= 170141183460469231731687303715884105728
+    ensures !(d >= 3 && (d & d - 1) != 0 && bits >= 2 && bits <= 64 && (bits == 64 || d < 1u64 << bits as u64)) || (1u128 << bits as usize) * ((1u128 << 64 - (d - 1).leading_zeros()) - d) / d + 1 < 1u128 << bits as usize
+    ensures !(d >= 3 && (d & d - 1) != 0 && bits >= 2 && bits <= 64 && (bits == 64 || d < 1u64 << bits as u64)) || ((1u128 << bits as usize) * ((1u128 << 64 - (d - 1).leading_zeros()) - d) / d + 1) as int == arith::pow2(
+        bits as nat,
+    ) * (arith::pow2((64 - (d - 1).leading_zeros()) as nat) - d as int) / d as int + 1
+    ensures !(d >= 3 && (d & d - 1) != 0 && bits >= 2 && bits <= 64 && (bits == 64 || d < 1u64 << bits as u64)) || (1u128 << bits as usize) * ((1u128 << 64 - (d - 1).leading_zeros()) - d) / d + 1 < 1u128 << 64usize
+    ensures !(d >= 3 && (d & d - 1) != 0 && bits >= 2 && bits <= 64 && (bits == 64 || d < 1u64 << bits as u64)) || (((1u128 << bits as usize) * ((1u128 << 64 - (d - 1).leading_zeros()) - d) / d + 1) as u64) as int == arith::pow2(
+        bits as nat,
+    ) * (arith::pow2((64 - (d - 1).leading_zeros()) as nat) - d as int) / d as int + 1
+{
+    if d >= 3 && (d & d - 1) != 0 && bits >= 2 && bits <= 64 && (bits == 64 || d < 1u64 << bits as u64) {
+        add_bits(d, bits);
+        add_value(d, bits);
+    }
+}
+
+// `magic`'s `l`: `2^(l - 1) < d < 2^l`, as 128-bit shifts.
+lemma l_bounds(d: u64)
+    requires d >= 3 && (d & d - 1) != 0
+    ensures (1u128 << 63 - (d - 1).leading_zeros()) as int < d as int
+    ensures d as int < (1u128 << 64 - (d - 1).leading_zeros()) as int
+{
+    l_holds(d);
+    let z = (d - 1).leading_zeros();
+    assert 1u128 << 63 - z == 1u64 << (63 - z) as u64 by {};
+    if z != 0 {
+        assert 1u128 << 64 - z == 1u64 << (64 - z) as u64 by {};
+    } else {
+        assert (1u128 << 64usize) as int == 18446744073709551616 by {};
+    }
+}
+
+// `magic`'s result divides every `bits`-bit `n` by `d`: `mulhu(n, m) >> s` (`magic_holds`) ...
+lemma magic_divides(d: u64, bits: u32, n: int)
+    requires d >= 3 && (d & d - 1) != 0 && bits >= 2 && bits <= 64 && (bits == 64 || d < 1u64 << bits as u64)
+    requires n >= 0 && n < arith::pow2(bits as nat) && !magic(d, bits).add
+    ensures n * magic(d, bits).m as int / arith::pow2((bits + magic(d, bits).s) as nat) == n / d as int
+{
+    let r = magic(d, bits);
+    shl128_pow2((bits + r.s) as usize);
+    shl128_pow2(r.s as usize);
+    magic_holds(n, d as int, r.m as int, bits as nat, r.s as nat);
+}
+
+// ... or with `add` `((n - h) / 2 + h) >> s` for `h = mulhu(n, m)` (`magic_add_holds`), over `magic_add`'s
+// multiplier `m` and shift `s`.
+lemma add_divides(d: u64, bits: u32, n: int, m: u64, s: u32)
+    requires d >= 3 && (d & d - 1) != 0 && bits >= 2 && bits <= 64 && (bits == 64 || d < 1u64 << bits as u64)
+    requires n >= 0 && n < arith::pow2(bits as nat)
+    requires s < 64 && s + 1 == 64 - (d - 1).leading_zeros() as u32 && m as int == arith::pow2(bits as nat) * (arith::pow2(
+        (s + 1) as nat,
+    ) - d as int) / d as int + 1
+    ensures ((n - n * m as int / arith::pow2(bits as nat)) / 2 + n * m as int / arith::pow2(bits as nat)) / arith::pow2(
+        s as nat,
+    ) == n / d as int
+{
+    l_bounds(d);
+    add_bits(d, bits);
+    shl128_pow2(bits as usize);
+    shl128_pow2((s + 1) as usize);
+    shl128_pow2(s as usize);
+    magic_add_holds(n, d as int, m as int, bits as nat, (s + 1) as nat);
+}
+
+lemma magic_add_divides(d: u64, bits: u32, n: int)
+    requires d >= 3 && (d & d - 1) != 0 && bits >= 2 && bits <= 64 && (bits == 64 || d < 1u64 << bits as u64)
+    requires n >= 0 && n < arith::pow2(bits as nat) && magic(d, bits).add
+    ensures ((n - n * magic(d, bits).m as int / arith::pow2(bits as nat)) / 2 + n * magic(d, bits).m as int / arith::pow2(
+        bits as nat,
+    )) / arith::pow2(magic(d, bits).s as nat) == n / d as int
+{
+    add_divides(d, bits, n, magic(d, bits).m, magic(d, bits).s);
+}
+
 // `smagic`'s multiplier `M = 2^p / d + 1` (`q2 + 1`) errs by `e = M * d - 2^p`, in [1, d].
 lemma smagic_err(p: int, d: int)
     requires p >= 0 && d > 0
@@ -22411,20 +22652,6 @@ lemma smagic_test(p: int, a: int, e: int)
         arith::mul_le(p / a + 1, e, a);
     }
     assert a * e == e * a by {};
-}
-
-// `smagic`'s doubling: from the quotient and remainder of `x` by `a`, those of `2 * x`.
-lemma smagic_double(x: int, a: int)
-    requires x >= 0 && a > 0
-    ensures 2 * (x % a) >= a || 2 * x / a == 2 * (x / a) && 2 * x % a == 2 * (x % a)
-    ensures 2 * (x % a) < a || 2 * x / a == 2 * (x / a) + 1 && 2 * x % a == 2 * (x % a) - a
-{
-    arith::div_mod(x, a);
-    if 2 * (x % a) >= a {
-        arith::mod_unique(2 * x, 2 * (x / a) + 1, 2 * (x % a) - a, a);
-    } else {
-        arith::mod_unique(2 * x, 2 * (x / a), 2 * (x % a), a);
-    }
 }
 
 // `smagic`'s loop ends: at `2^p >= h * h` (`p = 2W - 2`, in its `W` rounds) `2^p > anc * e`, as `anc < h`
@@ -22561,6 +22788,270 @@ lemma smagic_holds(n: int, d: int, m: int, p: int, h: int, c: int)
     } else {
         smagic_neg_holds(n, d, m, p, h, c);
     }
+}
+
+// `shl128_pow2` where the count is below 128.
+lemma shl_if(p: u32)
+    ensures !(p < 128) || (1u128 << p as usize) as int == arith::pow2(p as nat)
+{
+    if p < 128 {
+        shl128_pow2(p as usize);
+    }
+}
+
+// `smagic`'s arguments as integers: `h = 2^(bits - 1)` above `d`, at most 2^63; `2^bits` at most 2^64.
+lemma smagic_args(d: u64, bits: u32)
+    ensures !(d >= 3 && (d & d - 1) != 0 && bits >= 3 && bits <= 64 && d < 1u64 << (bits - 1) as u64) || arith::pow2(
+        (bits - 1) as nat,
+    ) > d as int && arith::pow2((bits - 1) as nat) <= 9223372036854775808 && arith::pow2(bits as nat) <= 18446744073709551616
+    ensures !(d >= 3 && (d & d - 1) != 0 && bits >= 3 && bits <= 64 && d < 1u64 << (bits - 1) as u64) || (1u128 << (bits - 1) as usize) as int == arith::pow2(
+        (bits - 1) as nat,
+    ) && (1u128 << bits as usize) as int == arith::pow2(bits as nat)
+{
+    if d >= 3 && (d & d - 1) != 0 && bits >= 3 && bits <= 64 && d < 1u64 << (bits - 1) as u64 {
+        shl128_pow2((bits - 1) as usize);
+        shl128_pow2(bits as usize);
+        assert 1u128 << (bits - 1) as usize <= 1u128 << 63usize && 1u128 << bits as usize <= 1u128 << 64usize by {};
+        assert d as u128 < 1u128 << (bits - 1) as usize by {};
+    }
+}
+
+// An odd divisor of a power of two is 1.
+lemma odd_divisor(o: int, k: nat, q: int)
+    requires o >= 1 && o % 2 == 1 && q >= 0 && arith::pow2(k) == o * q
+    ensures o == 1
+    decreases k
+{
+    arith::pow2_pos(k);
+    if k == 0 {
+        arith::mul_le(1, q, o);
+        assert q * o == o * q by {};
+    } else {
+        assert arith::pow2(k) == 2 * arith::pow2(k - 1) by {};
+        arith::mod_mul(o, q, 2);
+        arith::div_mod(q, 2);
+        if q % 2 == 1 {
+            arith::mul_eq(o % 2, q % 2, 1);
+            assert o * q % 2 == 1 by {};
+        }
+        assert q == 2 * (q / 2) by {};
+        assert o * q == 2 * (o * (q / 2)) by {};
+        odd_divisor(o, k - 1, q / 2);
+    }
+}
+
+// A power of two is no multiple of a `d` that is no power of two: an odd `d` above 1 divides none
+// (`odd_divisor`); an even one does where its half does.
+lemma pow2_not_multiple(d: u64, k: nat)
+    requires d >= 3 && (d & d - 1) != 0
+    ensures arith::pow2(k) % d as int != 0
+    decreases d
+{
+    arith::pow2_pos(k);
+    arith::div_mod(arith::pow2(k), d as int);
+    assert (d & 1) as int == d as int % 2 by {};
+    if (d & 1) == 1 {
+        if arith::pow2(k) % d as int == 0 {
+            odd_divisor(d as int, k, arith::pow2(k) / d as int);
+        }
+    } else {
+        let h = d >> 1;
+        assert d as int == 2 * h as int && h >= 3 && (h & h - 1) != 0 by {};
+        if arith::pow2(k) % d as int == 0 {
+            let q = arith::pow2(k) / d as int;
+            if k == 0 {
+                arith::mul_le(1, q, d as int);
+            } else {
+                assert arith::pow2(k) == 2 * arith::pow2(k - 1) by {};
+                assert arith::pow2(k - 1) == h as int * q by {};
+                arith::mod_unique(arith::pow2(k - 1), q, 0, h as int);
+                pow2_not_multiple(h, k - 1);
+            }
+        }
+    }
+}
+
+// The exit's arithmetic: at `x = 2^p`, the first `p` from `bits` (`x == 2h`) or one whose test failed at
+// `p - 1` (error `e1`), whose test holds: the multiplier fits and has the error bound (`a` is `anc`).
+lemma exit_core(d: int, h: int, a: int, x: int, e1: int)
+    requires d >= 3 && h > d && h % d != 0 && x >= 2 * h && x % 2 == 0 && e1 >= 1 && e1 <= d
+    requires a == h - 1 - h % d
+    requires x == 2 * h || x / 2 <= a * e1
+    requires x > a * (d - x % d)
+    ensures x / d + 1 < 2 * h
+    ensures a * ((x / d + 1) * d - x) < x
+{
+    arith::div_mod(x, d);
+    smagic_fits(x, d, e1, h);
+    arith::mul_eq(a, (x / d + 1) * d - x, d - x % d);
+}
+
+// `smagic`'s `anc = 2^(bits - 1) - 1 - 2^(bits - 1) % d` and its test at `p`: `2^p > anc * (d - 2^p % d)`.
+spec fn s_anc(d: u64, bits: u32) int
+    requires bits >= 1 && d != 0
+{
+    return arith::pow2((bits - 1) as nat) as int - 1 - arith::pow2((bits - 1) as nat) as int % d as int;
+}
+
+spec fn s_test(d: u64, bits: u32, p: u32) bool
+    requires bits >= 1 && d != 0
+{
+    return arith::pow2(p as nat) > s_anc(d, bits) * (d as int - arith::pow2(p as nat) % d as int);
+}
+
+// A 128-bit quotient and remainder are the integers'.
+lemma divmod_value(t: u128, a: u128)
+    ensures !(a > 0) || (t / a) as int == t as int / a as int && (t % a) as int == t as int % a as int
+{}
+
+// The test on integers `x = 2^p`, `a = anc` and `e = d - 2^p % d` in its quotient form is `s_test`.
+lemma test_int(d: u64, bits: u32, p: u32, x: int, a: int, e: int)
+    requires bits >= 1 && d != 0 && x >= 0 && a > 0 && e >= 0
+    requires x == arith::pow2(p as nat) && a == s_anc(d, bits) && e == d as int - arith::pow2(p as nat) % d as int
+    ensures (x / a > e || x / a == e && x % a != 0) == s_test(d, bits, p)
+{
+    smagic_test(x, a, e);
+    arith::mul_eq(a, e, d as int - arith::pow2(p as nat) % d as int);
+}
+
+// The loop's test on the 128-bit values is `s_test`: `h = 2^(bits - 1)` and `t = 2^p`.
+lemma test_link(d: u64, bits: u32, p: u32, h: u128, t: u128)
+    ensures !(d >= 3 && (d & d - 1) != 0 && bits >= 3 && bits <= 64 && d < 1u64 << (bits - 1) as u64 && p < 127 && h as int == arith::pow2(
+        (bits - 1) as nat,
+    ) && t as int == arith::pow2(p as nat)) || h - 1 - h % d > 0 && (t / (h - 1 - h % d) > d as u128 - t % d || t / (h - 1 - h % d) == d as u128 - t % d && t % (h - 1 - h % d) != 0) == s_test(
+        d,
+        bits,
+        p,
+    )
+{
+    if d >= 3 && (d & d - 1) != 0 && bits >= 3 && bits <= 64 && d < 1u64 << (bits - 1) as u64 && p < 127 && h as int == arith::pow2(
+        (bits - 1) as nat,
+    ) && t as int == arith::pow2(p as nat) {
+        smagic_args(d, bits);
+        divmod_value(h, d);
+        divmod_value(t, d);
+        let anc = h - 1 - h % d;
+        let e = d as u128 - t % d;
+        assert anc as int == s_anc(d, bits) && e as int == d as int - arith::pow2(p as nat) % d as int && anc > 0 by {};
+        divmod_value(t, anc);
+        test_int(d, bits, p, t as int, anc as int, e as int);
+    }
+}
+
+// The exit at `p`, the least from `bits` whose test holds (`p == bits` or the test failed at `p - 1`): the
+// multiplier fits `bits` bits and has the error bound.
+lemma smagic_exit(d: u64, bits: u32, p: u32)
+    ensures !(d >= 3 && (d & d - 1) != 0 && bits >= 3 && bits <= 64 && d < 1u64 << (bits - 1) as u64 && p >= bits && p <= 2 * bits - 2 && s_test(
+        d,
+        bits,
+        p,
+    ) && (p == bits || !s_test(d, bits, p - 1))) || arith::pow2(p as nat) / d as int + 1 < arith::pow2(bits as nat)
+    ensures !(d >= 3 && (d & d - 1) != 0 && bits >= 3 && bits <= 64 && d < 1u64 << (bits - 1) as u64 && p >= bits && p <= 2 * bits - 2 && s_test(
+        d,
+        bits,
+        p,
+    ) && (p == bits || !s_test(d, bits, p - 1))) || s_anc(d, bits) * ((arith::pow2(p as nat) / d as int + 1) * d as int - arith::pow2(
+        p as nat,
+    )) < arith::pow2(p as nat)
+{
+    if d >= 3 && (d & d - 1) != 0 && bits >= 3 && bits <= 64 && d < 1u64 << (bits - 1) as u64 && p >= bits && p <= 2 * bits - 2 && s_test(
+        d,
+        bits,
+        p,
+    ) && (p == bits || !s_test(d, bits, p - 1)) {
+        smagic_args(d, bits);
+        pow2_not_multiple(d, (bits - 1) as nat);
+        arith::pow2_add((bits - 1) as nat, 1);
+        arith::pow2_add((p - 1) as nat, 1);
+        arith::pow2_le(bits as nat, p as nat);
+        let mut e1: int = 1;
+        if p != bits {
+            arith::div_mod(arith::pow2((p - 1) as nat), d as int);
+            e1 = d as int - arith::pow2((p - 1) as nat) % d as int;
+        }
+        let a = s_anc(d, bits);
+        let x = arith::pow2(p as nat) as int;
+        assert x > a * (d as int - x % d as int) by {};
+        if p != bits {
+            assert arith::pow2((p - 1) as nat) <= a * e1 && x / 2 == arith::pow2((p - 1) as nat) by {};
+        }
+        exit_core(d as int, arith::pow2((bits - 1) as nat), a, x, e1);
+    }
+}
+
+// The test holds at `p = 2 bits - 2`, where `2^p = h * h` (`smagic_ends`): the loop ends there at the latest.
+lemma smagic_last(d: u64, bits: u32)
+    ensures !(d >= 3 && (d & d - 1) != 0 && bits >= 3 && bits <= 64 && d < 1u64 << (bits - 1) as u64) || s_test(
+        d,
+        bits,
+        2 * bits - 2,
+    )
+{
+    if d >= 3 && (d & d - 1) != 0 && bits >= 3 && bits <= 64 && d < 1u64 << (bits - 1) as u64 {
+        smagic_args(d, bits);
+        let p = 2 * bits - 2;
+        arith::pow2_add((bits - 1) as nat, (bits - 1) as nat);
+        arith::div_mod(arith::pow2(p as nat), d as int);
+        smagic_ends(
+            arith::pow2(p as nat),
+            d as int,
+            d as int - arith::pow2(p as nat) % d as int,
+            arith::pow2((bits - 1) as nat),
+        );
+    }
+}
+
+// `smagic_holds` with `anc` as an atom `a` and the multiplier's error as `smagic`'s contract states it.
+lemma signed_core(n: int, d: int, m: int, p: int, h: int, c: int, a: int)
+    requires d >= 3 && h > d && h % d != 0 && c >= 2 && p == c * h && n >= -h && n < h
+    requires a == h - 1 - h % d && m == p / d + 1 && a * ((p / d + 1) * d - p) < p
+    ensures fdiv(n * m, p) + if n < 0 {
+        1
+    } else {
+        0
+    } == n / d
+{
+    arith::mul_eq(a, (p / d + 1) * d - p, m * d - p);
+    smagic_holds(n, d, m, p, h, c);
+}
+
+// `smagic`'s result divides every `bits`-bit signed `n` by `d`: the floor of `n * m / 2^(bits + s)`, plus 1
+// for a negative `n`, is the truncated quotient (`smagic_holds`), over its multiplier `m` and shift `s`.
+lemma signed_divides(d: u64, bits: u32, n: int, m: u64, s: u32)
+    requires d >= 3 && (d & d - 1) != 0 && bits >= 3 && bits <= 64 && d < 1u64 << (bits - 1) as u64
+    requires n >= -(arith::pow2((bits - 1) as nat) as int) && n < arith::pow2((bits - 1) as nat)
+    requires s < bits && m as int == arith::pow2((bits + s) as nat) / d as int + 1
+    requires s_anc(d, bits) * ((arith::pow2((bits + s) as nat) / d as int + 1) * d as int - arith::pow2(
+        (bits + s) as nat,
+    )) < arith::pow2((bits + s) as nat)
+    ensures fdiv(n * m as int, arith::pow2((bits + s) as nat)) + if n < 0 {
+        1
+    } else {
+        0
+    } == n / d as int
+{
+    let p = arith::pow2((bits + s) as nat);
+    let h = arith::pow2((bits - 1) as nat);
+    let c = arith::pow2((s + 1) as nat);
+    smagic_args(d, bits);
+    pow2_not_multiple(d, (bits - 1) as nat);
+    arith::pow2_add((s + 1) as nat, (bits - 1) as nat);
+    arith::pow2_le(1, (s + 1) as nat);
+    assert arith::pow2(1) == 2 by {};
+    assert p == c * h by {};
+    signed_core(n, d as int, m as int, p, h, c, s_anc(d, bits));
+}
+
+lemma smagic_divides(d: u64, bits: u32, n: int)
+    requires d >= 3 && (d & d - 1) != 0 && bits >= 3 && bits <= 64 && d < 1u64 << (bits - 1) as u64
+    requires n >= -(arith::pow2((bits - 1) as nat) as int) && n < arith::pow2((bits - 1) as nat)
+    ensures fdiv(n * smagic(d, bits).m as int, arith::pow2((bits + smagic(d, bits).s) as nat)) + if n < 0 {
+        1
+    } else {
+        0
+    } == n / d as int
+{
+    signed_divides(d, bits, n, smagic(d, bits).m, smagic(d, bits).s);
 }
 
 // Whether edges `x` and `y` of `b` enter one block with the same arguments.
@@ -24389,6 +24880,14 @@ lemma fast_math_holds(v: f64, u: f32)
     ensures !u.is_finite() || u * 0.0f32 == 0.0f32 && (u - u).to_bits() == 0
 {}
 
+// `exact_reciprocal`: a division by a power of two whose reciprocal is normal is the product by the
+// reciprocal, bit for bit (both round the same exact value once): the halves and quarters, f64 and f32.
+lemma reciprocal_holds(v: f64, u: f32)
+    ensures v != v || (v / 2.0).to_bits() == (v * 0.5).to_bits() && (v / 4.0).to_bits() == (v * 0.25).to_bits()
+    ensures u != u || (u / 2.0f32).to_bits() == (u * 0.5f32).to_bits() && (u / 4.0f32).to_bits() == (u * 0.25f32).to_bits()
+    ensures v != v || (v / 0.5).to_bits() == (v * 2.0).to_bits()
+{}
+
 // ---- The integer rewrites, proved ----
 
 // `simplify`'s and `cancel`'s rewrites of integer operations, each against `le::int_fold`, the operations' meaning.
@@ -24666,4 +25165,1019 @@ lemma zero_product(ty: u8, x: u64, f: u64)
     requires fits_type(ty, x) && fits_type(ty, f) && (x == 0 || f == 0)
     ensures folded(O_MUL, ty, x, f) == 0
     ensures folded(O_NEG, ty, 0, 0) == 0 && folded(O_SUB, ty, 0, 0) == 0
+{}
+
+// ---- The combining rules, proved ----
+
+// `simplify`'s, `range_check`'s, `bit_set`'s, `pow2_test`'s, `at_most`'s and `vec_minmaxes`'s rewrites, each
+// against `le::int_fold` and `le::icmp`.
+
+// All ones of type `ty`.
+spec fn ones(ty: u8) u64 {
+    return trunc_bits(0xFFFFFFFFFFFFFFFF, type_bits(ty, 8));
+}
+
+// A sum with constants, the constants combined: `(x + a) + b`, `(x - a) + b` and `(x + a) - b`.
+lemma reassoc_8(x: u64, a: u64, b: u64)
+    requires fits_type(T_I8, x) && fits_type(T_I8, a) && fits_type(T_I8, b)
+    ensures folded(O_ADD, T_I8, folded(O_ADD, T_I8, x, a), b) == folded(O_ADD, T_I8, x, folded(O_ADD, T_I8, a, b))
+    ensures folded(O_ADD, T_I8, folded(O_SUB, T_I8, x, a), b) == folded(O_ADD, T_I8, x, folded(O_SUB, T_I8, b, a))
+    ensures folded(O_SUB, T_I8, folded(O_ADD, T_I8, x, a), b) == folded(O_ADD, T_I8, x, folded(O_SUB, T_I8, a, b))
+{}
+
+lemma reassoc_16(x: u64, a: u64, b: u64)
+    requires fits_type(T_I16, x) && fits_type(T_I16, a) && fits_type(T_I16, b)
+    ensures folded(O_ADD, T_I16, folded(O_ADD, T_I16, x, a), b) == folded(O_ADD, T_I16, x, folded(O_ADD, T_I16, a, b))
+    ensures folded(O_ADD, T_I16, folded(O_SUB, T_I16, x, a), b) == folded(O_ADD, T_I16, x, folded(O_SUB, T_I16, b, a))
+    ensures folded(O_SUB, T_I16, folded(O_ADD, T_I16, x, a), b) == folded(O_ADD, T_I16, x, folded(O_SUB, T_I16, a, b))
+{}
+
+// The low 32 bits of a sum or difference: those of the operands' low 32 bits.
+lemma low32(u: u64, v: u64)
+    ensures ((u & 0xFFFFFFFF).wrapping_sub(v) & 0xFFFFFFFF) == (u.wrapping_sub(v) & 0xFFFFFFFF)
+    ensures (u.wrapping_add(v & 0xFFFFFFFF) & 0xFFFFFFFF) == (u.wrapping_add(v) & 0xFFFFFFFF)
+{}
+
+lemma reassoc_32(x: u64, a: u64, b: u64)
+    requires fits_type(T_I32, x) && fits_type(T_I32, a) && fits_type(T_I32, b)
+    ensures folded(O_ADD, T_I32, folded(O_ADD, T_I32, x, a), b) == folded(O_ADD, T_I32, x, folded(O_ADD, T_I32, a, b))
+    ensures folded(O_ADD, T_I32, folded(O_SUB, T_I32, x, a), b) == folded(O_ADD, T_I32, x, folded(O_SUB, T_I32, b, a))
+    ensures folded(O_SUB, T_I32, folded(O_ADD, T_I32, x, a), b) == folded(O_ADD, T_I32, x, folded(O_SUB, T_I32, a, b))
+{
+    let p = x.wrapping_add(a) & 0xFFFFFFFF;
+    let q = x.wrapping_sub(a) & 0xFFFFFFFF;
+    assert folded(O_ADD, T_I32, x, a) == p && folded(O_SUB, T_I32, x, a) == q by {};
+    let ab = a.wrapping_add(b) & 0xFFFFFFFF;
+    let ba = b.wrapping_sub(a) & 0xFFFFFFFF;
+    assert folded(O_ADD, T_I32, a, b) == ab && folded(O_SUB, T_I32, b, a) == ba by {};
+    assert (p.wrapping_add(b) & 0xFFFFFFFF) == (x.wrapping_add(a.wrapping_add(b) & 0xFFFFFFFF) & 0xFFFFFFFF) by {};
+    assert (q.wrapping_add(b) & 0xFFFFFFFF) == (x.wrapping_add(b.wrapping_sub(a) & 0xFFFFFFFF) & 0xFFFFFFFF) by {};
+
+    assert folded(O_ADD, T_I32, p, b) == (p.wrapping_add(b) & 0xFFFFFFFF) && folded(O_ADD, T_I32, q, b) == (q.wrapping_add(
+        b,
+    ) & 0xFFFFFFFF) by {};
+
+    assert folded(O_ADD, T_I32, x, ab) == (x.wrapping_add(ab) & 0xFFFFFFFF) && folded(O_ADD, T_I32, x, ba) == (x.wrapping_add(
+        ba,
+    ) & 0xFFFFFFFF) by {};
+    assert folded(O_SUB, T_I32, folded(O_ADD, T_I32, x, a), b) == (p.wrapping_sub(b) & 0xFFFFFFFF) by {};
+    assert folded(O_SUB, T_I32, a, b) == (a.wrapping_sub(b) & 0xFFFFFFFF) by {};
+    assert folded(O_ADD, T_I32, x, folded(O_SUB, T_I32, a, b)) == (x.wrapping_add(a.wrapping_sub(b) & 0xFFFFFFFF) & 0xFFFFFFFF) by {};
+    low32(x.wrapping_add(a), b);
+    low32(x, a.wrapping_sub(b));
+    assert x.wrapping_add(a).wrapping_sub(b) == x.wrapping_add(a.wrapping_sub(b)) by {};
+}
+
+lemma reassoc_64(x: u64, a: u64, b: u64)
+    requires fits_type(T_I64, x) && fits_type(T_I64, a) && fits_type(T_I64, b)
+    ensures folded(O_ADD, T_I64, folded(O_ADD, T_I64, x, a), b) == folded(O_ADD, T_I64, x, folded(O_ADD, T_I64, a, b))
+    ensures folded(O_ADD, T_I64, folded(O_SUB, T_I64, x, a), b) == folded(O_ADD, T_I64, x, folded(O_SUB, T_I64, b, a))
+    ensures folded(O_SUB, T_I64, folded(O_ADD, T_I64, x, a), b) == folded(O_ADD, T_I64, x, folded(O_SUB, T_I64, a, b))
+{}
+
+// A shift back by the same constant keeps the bits both keep: `x << k >> k` is `x & (ones >> k)`,
+// `x >> k << k` is `x & (ones << k)`.
+lemma shift_pair_8(x: u64, k: u64)
+    requires fits_type(T_I8, x) && k < type_bits(T_I8, 8) as u64
+    ensures folded(O_LSHR, T_I8, folded(O_SHL, T_I8, x, k), k) == folded(O_AND, T_I8, x, ones(T_I8) >> k)
+    ensures folded(O_SHL, T_I8, folded(O_LSHR, T_I8, x, k), k) == folded(
+        O_AND,
+        T_I8,
+        x,
+        folded(O_SHL, T_I8, ones(T_I8), k),
+    )
+{}
+
+lemma shift_pair_16(x: u64, k: u64)
+    requires fits_type(T_I16, x) && k < type_bits(T_I16, 8) as u64
+    ensures folded(O_LSHR, T_I16, folded(O_SHL, T_I16, x, k), k) == folded(O_AND, T_I16, x, ones(T_I16) >> k)
+    ensures folded(O_SHL, T_I16, folded(O_LSHR, T_I16, x, k), k) == folded(
+        O_AND,
+        T_I16,
+        x,
+        folded(O_SHL, T_I16, ones(T_I16), k),
+    )
+{}
+
+lemma shift_pair_32(x: u64, k: u64)
+    requires fits_type(T_I32, x) && k < type_bits(T_I32, 8) as u64
+    ensures folded(O_LSHR, T_I32, folded(O_SHL, T_I32, x, k), k) == folded(O_AND, T_I32, x, ones(T_I32) >> k)
+    ensures folded(O_SHL, T_I32, folded(O_LSHR, T_I32, x, k), k) == folded(
+        O_AND,
+        T_I32,
+        x,
+        folded(O_SHL, T_I32, ones(T_I32), k),
+    )
+{}
+
+lemma shift_pair_64(x: u64, k: u64)
+    requires fits_type(T_I64, x) && k < type_bits(T_I64, 8) as u64
+    ensures folded(O_LSHR, T_I64, folded(O_SHL, T_I64, x, k), k) == folded(O_AND, T_I64, x, ones(T_I64) >> k)
+    ensures folded(O_SHL, T_I64, folded(O_LSHR, T_I64, x, k), k) == folded(
+        O_AND,
+        T_I64,
+        x,
+        folded(O_SHL, T_I64, ones(T_I64), k),
+    )
+{}
+
+// A shift of a shift the same way by constants below the width: one shift by their sum below the width;
+// from the width up 0, or for an arithmetic shift the sign (a shift by the width less 1).
+lemma shift_shift_8(x: u64, a: u64, b: u64)
+    requires fits_type(T_I8, x) && a < type_bits(T_I8, 8) as u64 && b < type_bits(T_I8, 8) as u64
+    ensures a + b >= type_bits(T_I8, 8) as u64 || folded(O_SHL, T_I8, folded(O_SHL, T_I8, x, a), b) == folded(
+        O_SHL,
+        T_I8,
+        x,
+        a + b,
+    )
+    ensures a + b >= type_bits(T_I8, 8) as u64 || folded(O_LSHR, T_I8, folded(O_LSHR, T_I8, x, a), b) == folded(
+        O_LSHR,
+        T_I8,
+        x,
+        a + b,
+    )
+    ensures a + b >= type_bits(T_I8, 8) as u64 || folded(O_ASHR, T_I8, folded(O_ASHR, T_I8, x, a), b) == folded(
+        O_ASHR,
+        T_I8,
+        x,
+        a + b,
+    )
+    ensures a + b < type_bits(T_I8, 8) as u64 || folded(O_SHL, T_I8, folded(O_SHL, T_I8, x, a), b) == 0 && folded(
+        O_LSHR,
+        T_I8,
+        folded(O_LSHR, T_I8, x, a),
+        b,
+    ) == 0
+    ensures a + b < type_bits(T_I8, 8) as u64 || folded(O_ASHR, T_I8, folded(O_ASHR, T_I8, x, a), b) == folded(
+        O_ASHR,
+        T_I8,
+        x,
+        type_bits(T_I8, 8) as u64 - 1,
+    )
+{}
+
+lemma shift_shift_16(x: u64, a: u64, b: u64)
+    requires fits_type(T_I16, x) && a < type_bits(T_I16, 8) as u64 && b < type_bits(T_I16, 8) as u64
+    ensures a + b >= type_bits(T_I16, 8) as u64 || folded(O_SHL, T_I16, folded(O_SHL, T_I16, x, a), b) == folded(
+        O_SHL,
+        T_I16,
+        x,
+        a + b,
+    )
+    ensures a + b >= type_bits(T_I16, 8) as u64 || folded(O_LSHR, T_I16, folded(O_LSHR, T_I16, x, a), b) == folded(
+        O_LSHR,
+        T_I16,
+        x,
+        a + b,
+    )
+    ensures a + b >= type_bits(T_I16, 8) as u64 || folded(O_ASHR, T_I16, folded(O_ASHR, T_I16, x, a), b) == folded(
+        O_ASHR,
+        T_I16,
+        x,
+        a + b,
+    )
+    ensures a + b < type_bits(T_I16, 8) as u64 || folded(O_SHL, T_I16, folded(O_SHL, T_I16, x, a), b) == 0 && folded(
+        O_LSHR,
+        T_I16,
+        folded(O_LSHR, T_I16, x, a),
+        b,
+    ) == 0
+    ensures a + b < type_bits(T_I16, 8) as u64 || folded(O_ASHR, T_I16, folded(O_ASHR, T_I16, x, a), b) == folded(
+        O_ASHR,
+        T_I16,
+        x,
+        type_bits(T_I16, 8) as u64 - 1,
+    )
+{}
+
+// `shift_shift` at 32 bits, one shift operation at a time.
+lemma shl_shl_32(x: u64, a: u64, b: u64)
+    requires fits_type(T_I32, x) && a < 32 && b < 32
+    ensures a + b >= 32 || folded(O_SHL, T_I32, folded(O_SHL, T_I32, x, a), b) == folded(O_SHL, T_I32, x, a + b)
+    ensures a + b < 32 || folded(O_SHL, T_I32, folded(O_SHL, T_I32, x, a), b) == 0
+{
+    assert folded(O_SHL, T_I32, x, a) == (x << a & 0xFFFFFFFF) && folded(O_SHL, T_I32, x << a & 0xFFFFFFFF, b) == ((x << a & 0xFFFFFFFF) << b & 0xFFFFFFFF) by {};
+    assert ((x << a & 0xFFFFFFFF) << b & 0xFFFFFFFF) == (x << a << b & 0xFFFFFFFF) by {};
+}
+
+lemma lshr_lshr_32(x: u64, a: u64, b: u64)
+    requires fits_type(T_I32, x) && a < 32 && b < 32
+    ensures a + b >= 32 || folded(O_LSHR, T_I32, folded(O_LSHR, T_I32, x, a), b) == folded(O_LSHR, T_I32, x, a + b)
+    ensures a + b < 32 || folded(O_LSHR, T_I32, folded(O_LSHR, T_I32, x, a), b) == 0
+{
+    assert folded(O_LSHR, T_I32, x, a) == x >> a && folded(O_LSHR, T_I32, x >> a, b) == x >> a >> b by {};
+}
+
+lemma ashr_ashr_32(x: u64, a: u64, b: u64)
+    requires fits_type(T_I32, x) && a < 32 && b < 32
+    ensures a + b >= 32 || folded(O_ASHR, T_I32, folded(O_ASHR, T_I32, x, a), b) == folded(O_ASHR, T_I32, x, a + b)
+    ensures a + b < 32 || folded(O_ASHR, T_I32, folded(O_ASHR, T_I32, x, a), b) == folded(O_ASHR, T_I32, x, 32 - 1)
+{
+    let s = sign_extend(x, 32);
+    assert folded(O_ASHR, T_I32, x, a) == trunc_bits((s >> a as i64) as u64, 32) by {};
+    assert sign_extend(trunc_bits((s >> a as i64) as u64, 32), 32) == s >> a as i64 by {};
+
+    assert folded(O_ASHR, T_I32, trunc_bits((s >> a as i64) as u64, 32), b) == trunc_bits(
+        (s >> a as i64 >> b as i64) as u64,
+        32,
+    ) by {};
+}
+
+// `shift_shift` at 64 bits, one shift operation at a time.
+lemma shl_shl_64(x: u64, a: u64, b: u64)
+    requires fits_type(T_I64, x) && a < 64 && b < 64
+    ensures a + b >= 64 || folded(O_SHL, T_I64, folded(O_SHL, T_I64, x, a), b) == folded(O_SHL, T_I64, x, a + b)
+    ensures a + b < 64 || folded(O_SHL, T_I64, folded(O_SHL, T_I64, x, a), b) == 0
+{
+    assert folded(O_SHL, T_I64, x, a) == (x << a & 0xFFFFFFFFFFFFFFFF) && folded(
+        O_SHL,
+        T_I64,
+        x << a & 0xFFFFFFFFFFFFFFFF,
+        b,
+    ) == ((x << a & 0xFFFFFFFFFFFFFFFF) << b & 0xFFFFFFFFFFFFFFFF) by {};
+    assert ((x << a & 0xFFFFFFFFFFFFFFFF) << b & 0xFFFFFFFFFFFFFFFF) == (x << a << b & 0xFFFFFFFFFFFFFFFF) by {};
+}
+
+lemma lshr_lshr_64(x: u64, a: u64, b: u64)
+    requires fits_type(T_I64, x) && a < 64 && b < 64
+    ensures a + b >= 64 || folded(O_LSHR, T_I64, folded(O_LSHR, T_I64, x, a), b) == folded(O_LSHR, T_I64, x, a + b)
+    ensures a + b < 64 || folded(O_LSHR, T_I64, folded(O_LSHR, T_I64, x, a), b) == 0
+{
+    assert folded(O_LSHR, T_I64, x, a) == x >> a && folded(O_LSHR, T_I64, x >> a, b) == x >> a >> b by {};
+}
+
+lemma ashr_ashr_64(x: u64, a: u64, b: u64)
+    requires fits_type(T_I64, x) && a < 64 && b < 64
+    ensures a + b >= 64 || folded(O_ASHR, T_I64, folded(O_ASHR, T_I64, x, a), b) == folded(O_ASHR, T_I64, x, a + b)
+    ensures a + b < 64 || folded(O_ASHR, T_I64, folded(O_ASHR, T_I64, x, a), b) == folded(O_ASHR, T_I64, x, 64 - 1)
+{
+    let s = sign_extend(x, 64);
+    assert folded(O_ASHR, T_I64, x, a) == trunc_bits((s >> a as i64) as u64, 64) by {};
+    assert sign_extend(trunc_bits((s >> a as i64) as u64, 64), 64) == s >> a as i64 by {};
+
+    assert folded(O_ASHR, T_I64, trunc_bits((s >> a as i64) as u64, 64), b) == trunc_bits(
+        (s >> a as i64 >> b as i64) as u64,
+        64,
+    ) by {};
+}
+
+// The lesser and the greater of `a` and `b`, unsigned and signed.
+spec fn umin(ty: u8, a: u64, b: u64) u64 {
+    return if le::icmp(C_ULT, ty, 8, a, b) {
+        a
+    } else {
+        b
+    };
+}
+
+spec fn umax(ty: u8, a: u64, b: u64) u64 {
+    return if le::icmp(C_ULT, ty, 8, a, b) {
+        b
+    } else {
+        a
+    };
+}
+
+spec fn smin(ty: u8, a: u64, b: u64) u64 {
+    return if le::icmp(C_SLT, ty, 8, a, b) {
+        a
+    } else {
+        b
+    };
+}
+
+spec fn smax(ty: u8, a: u64, b: u64) u64 {
+    return if le::icmp(C_SLT, ty, 8, a, b) {
+        b
+    } else {
+        a
+    };
+}
+
+// Two comparisons of one value with two bounds: one with the lesser or the greater (`x <u a && x <u b` is
+// `x <u umin(a, b)`, `x >=u a || x >=u b` is `x >=u umin(a, b)`, the greater for the other two; signed the
+// same).
+lemma merge_bounds_8(x: u64, a: u64, b: u64)
+    requires fits_type(T_I8, x) && fits_type(T_I8, a) && fits_type(T_I8, b)
+    ensures (le::icmp(C_ULT, T_I8, 8, x, a) && le::icmp(C_ULT, T_I8, 8, x, b)) == le::icmp(
+        C_ULT,
+        T_I8,
+        8,
+        x,
+        umin(T_I8, a, b),
+    )
+    ensures (le::icmp(C_UGE, T_I8, 8, x, a) || le::icmp(C_UGE, T_I8, 8, x, b)) == le::icmp(
+        C_UGE,
+        T_I8,
+        8,
+        x,
+        umin(T_I8, a, b),
+    )
+    ensures (le::icmp(C_UGT, T_I8, 8, x, a) && le::icmp(C_UGT, T_I8, 8, x, b)) == le::icmp(
+        C_UGT,
+        T_I8,
+        8,
+        x,
+        umax(T_I8, a, b),
+    )
+    ensures (le::icmp(C_ULE, T_I8, 8, x, a) || le::icmp(C_ULE, T_I8, 8, x, b)) == le::icmp(
+        C_ULE,
+        T_I8,
+        8,
+        x,
+        umax(T_I8, a, b),
+    )
+    ensures (le::icmp(C_SLT, T_I8, 8, x, a) && le::icmp(C_SLT, T_I8, 8, x, b)) == le::icmp(
+        C_SLT,
+        T_I8,
+        8,
+        x,
+        smin(T_I8, a, b),
+    )
+    ensures (le::icmp(C_SGE, T_I8, 8, x, a) || le::icmp(C_SGE, T_I8, 8, x, b)) == le::icmp(
+        C_SGE,
+        T_I8,
+        8,
+        x,
+        smin(T_I8, a, b),
+    )
+    ensures (le::icmp(C_SGT, T_I8, 8, x, a) && le::icmp(C_SGT, T_I8, 8, x, b)) == le::icmp(
+        C_SGT,
+        T_I8,
+        8,
+        x,
+        smax(T_I8, a, b),
+    )
+    ensures (le::icmp(C_SLE, T_I8, 8, x, a) || le::icmp(C_SLE, T_I8, 8, x, b)) == le::icmp(
+        C_SLE,
+        T_I8,
+        8,
+        x,
+        smax(T_I8, a, b),
+    )
+{}
+
+lemma merge_bounds_16(x: u64, a: u64, b: u64)
+    requires fits_type(T_I16, x) && fits_type(T_I16, a) && fits_type(T_I16, b)
+    ensures (le::icmp(C_ULT, T_I16, 8, x, a) && le::icmp(C_ULT, T_I16, 8, x, b)) == le::icmp(
+        C_ULT,
+        T_I16,
+        8,
+        x,
+        umin(T_I16, a, b),
+    )
+    ensures (le::icmp(C_UGE, T_I16, 8, x, a) || le::icmp(C_UGE, T_I16, 8, x, b)) == le::icmp(
+        C_UGE,
+        T_I16,
+        8,
+        x,
+        umin(T_I16, a, b),
+    )
+    ensures (le::icmp(C_UGT, T_I16, 8, x, a) && le::icmp(C_UGT, T_I16, 8, x, b)) == le::icmp(
+        C_UGT,
+        T_I16,
+        8,
+        x,
+        umax(T_I16, a, b),
+    )
+    ensures (le::icmp(C_ULE, T_I16, 8, x, a) || le::icmp(C_ULE, T_I16, 8, x, b)) == le::icmp(
+        C_ULE,
+        T_I16,
+        8,
+        x,
+        umax(T_I16, a, b),
+    )
+    ensures (le::icmp(C_SLT, T_I16, 8, x, a) && le::icmp(C_SLT, T_I16, 8, x, b)) == le::icmp(
+        C_SLT,
+        T_I16,
+        8,
+        x,
+        smin(T_I16, a, b),
+    )
+    ensures (le::icmp(C_SGE, T_I16, 8, x, a) || le::icmp(C_SGE, T_I16, 8, x, b)) == le::icmp(
+        C_SGE,
+        T_I16,
+        8,
+        x,
+        smin(T_I16, a, b),
+    )
+    ensures (le::icmp(C_SGT, T_I16, 8, x, a) && le::icmp(C_SGT, T_I16, 8, x, b)) == le::icmp(
+        C_SGT,
+        T_I16,
+        8,
+        x,
+        smax(T_I16, a, b),
+    )
+    ensures (le::icmp(C_SLE, T_I16, 8, x, a) || le::icmp(C_SLE, T_I16, 8, x, b)) == le::icmp(
+        C_SLE,
+        T_I16,
+        8,
+        x,
+        smax(T_I16, a, b),
+    )
+{}
+
+lemma merge_bounds_32(x: u64, a: u64, b: u64)
+    requires fits_type(T_I32, x) && fits_type(T_I32, a) && fits_type(T_I32, b)
+    ensures (le::icmp(C_ULT, T_I32, 8, x, a) && le::icmp(C_ULT, T_I32, 8, x, b)) == le::icmp(
+        C_ULT,
+        T_I32,
+        8,
+        x,
+        umin(T_I32, a, b),
+    )
+    ensures (le::icmp(C_UGE, T_I32, 8, x, a) || le::icmp(C_UGE, T_I32, 8, x, b)) == le::icmp(
+        C_UGE,
+        T_I32,
+        8,
+        x,
+        umin(T_I32, a, b),
+    )
+    ensures (le::icmp(C_UGT, T_I32, 8, x, a) && le::icmp(C_UGT, T_I32, 8, x, b)) == le::icmp(
+        C_UGT,
+        T_I32,
+        8,
+        x,
+        umax(T_I32, a, b),
+    )
+    ensures (le::icmp(C_ULE, T_I32, 8, x, a) || le::icmp(C_ULE, T_I32, 8, x, b)) == le::icmp(
+        C_ULE,
+        T_I32,
+        8,
+        x,
+        umax(T_I32, a, b),
+    )
+    ensures (le::icmp(C_SLT, T_I32, 8, x, a) && le::icmp(C_SLT, T_I32, 8, x, b)) == le::icmp(
+        C_SLT,
+        T_I32,
+        8,
+        x,
+        smin(T_I32, a, b),
+    )
+    ensures (le::icmp(C_SGE, T_I32, 8, x, a) || le::icmp(C_SGE, T_I32, 8, x, b)) == le::icmp(
+        C_SGE,
+        T_I32,
+        8,
+        x,
+        smin(T_I32, a, b),
+    )
+    ensures (le::icmp(C_SGT, T_I32, 8, x, a) && le::icmp(C_SGT, T_I32, 8, x, b)) == le::icmp(
+        C_SGT,
+        T_I32,
+        8,
+        x,
+        smax(T_I32, a, b),
+    )
+    ensures (le::icmp(C_SLE, T_I32, 8, x, a) || le::icmp(C_SLE, T_I32, 8, x, b)) == le::icmp(
+        C_SLE,
+        T_I32,
+        8,
+        x,
+        smax(T_I32, a, b),
+    )
+{}
+
+lemma merge_bounds_64(x: u64, a: u64, b: u64)
+    requires fits_type(T_I64, x) && fits_type(T_I64, a) && fits_type(T_I64, b)
+    ensures (le::icmp(C_ULT, T_I64, 8, x, a) && le::icmp(C_ULT, T_I64, 8, x, b)) == le::icmp(
+        C_ULT,
+        T_I64,
+        8,
+        x,
+        umin(T_I64, a, b),
+    )
+    ensures (le::icmp(C_UGE, T_I64, 8, x, a) || le::icmp(C_UGE, T_I64, 8, x, b)) == le::icmp(
+        C_UGE,
+        T_I64,
+        8,
+        x,
+        umin(T_I64, a, b),
+    )
+    ensures (le::icmp(C_UGT, T_I64, 8, x, a) && le::icmp(C_UGT, T_I64, 8, x, b)) == le::icmp(
+        C_UGT,
+        T_I64,
+        8,
+        x,
+        umax(T_I64, a, b),
+    )
+    ensures (le::icmp(C_ULE, T_I64, 8, x, a) || le::icmp(C_ULE, T_I64, 8, x, b)) == le::icmp(
+        C_ULE,
+        T_I64,
+        8,
+        x,
+        umax(T_I64, a, b),
+    )
+    ensures (le::icmp(C_SLT, T_I64, 8, x, a) && le::icmp(C_SLT, T_I64, 8, x, b)) == le::icmp(
+        C_SLT,
+        T_I64,
+        8,
+        x,
+        smin(T_I64, a, b),
+    )
+    ensures (le::icmp(C_SGE, T_I64, 8, x, a) || le::icmp(C_SGE, T_I64, 8, x, b)) == le::icmp(
+        C_SGE,
+        T_I64,
+        8,
+        x,
+        smin(T_I64, a, b),
+    )
+    ensures (le::icmp(C_SGT, T_I64, 8, x, a) && le::icmp(C_SGT, T_I64, 8, x, b)) == le::icmp(
+        C_SGT,
+        T_I64,
+        8,
+        x,
+        smax(T_I64, a, b),
+    )
+    ensures (le::icmp(C_SLE, T_I64, 8, x, a) || le::icmp(C_SLE, T_I64, 8, x, b)) == le::icmp(
+        C_SLE,
+        T_I64,
+        8,
+        x,
+        smax(T_I64, a, b),
+    )
+{}
+
+// `range_check`: `x` in [`lo`, `hi`] (unsigned or signed, `lo` at most `hi`) is `x - lo <=u hi - lo`.
+lemma range_holds_8(x: u64, lo: u64, hi: u64)
+    requires fits_type(T_I8, x) && fits_type(T_I8, lo) && fits_type(T_I8, hi)
+    ensures !le::icmp(C_ULE, T_I8, 8, lo, hi) || (le::icmp(C_ULE, T_I8, 8, lo, x) && le::icmp(C_ULE, T_I8, 8, x, hi)) == le::icmp(
+        C_ULE,
+        T_I8,
+        8,
+        folded(O_SUB, T_I8, x, lo),
+        folded(O_SUB, T_I8, hi, lo),
+    )
+    ensures !le::icmp(C_SLE, T_I8, 8, lo, hi) || (le::icmp(C_SLE, T_I8, 8, lo, x) && le::icmp(C_SLE, T_I8, 8, x, hi)) == le::icmp(
+        C_ULE,
+        T_I8,
+        8,
+        folded(O_SUB, T_I8, x, lo),
+        folded(O_SUB, T_I8, hi, lo),
+    )
+{}
+
+lemma range_holds_16(x: u64, lo: u64, hi: u64)
+    requires fits_type(T_I16, x) && fits_type(T_I16, lo) && fits_type(T_I16, hi)
+    ensures !le::icmp(C_ULE, T_I16, 8, lo, hi) || (le::icmp(C_ULE, T_I16, 8, lo, x) && le::icmp(C_ULE, T_I16, 8, x, hi)) == le::icmp(
+        C_ULE,
+        T_I16,
+        8,
+        folded(O_SUB, T_I16, x, lo),
+        folded(O_SUB, T_I16, hi, lo),
+    )
+    ensures !le::icmp(C_SLE, T_I16, 8, lo, hi) || (le::icmp(C_SLE, T_I16, 8, lo, x) && le::icmp(C_SLE, T_I16, 8, x, hi)) == le::icmp(
+        C_ULE,
+        T_I16,
+        8,
+        folded(O_SUB, T_I16, x, lo),
+        folded(O_SUB, T_I16, hi, lo),
+    )
+{}
+
+lemma range_holds_32(x: u64, lo: u64, hi: u64)
+    requires fits_type(T_I32, x) && fits_type(T_I32, lo) && fits_type(T_I32, hi)
+    ensures !le::icmp(C_ULE, T_I32, 8, lo, hi) || (le::icmp(C_ULE, T_I32, 8, lo, x) && le::icmp(C_ULE, T_I32, 8, x, hi)) == le::icmp(
+        C_ULE,
+        T_I32,
+        8,
+        folded(O_SUB, T_I32, x, lo),
+        folded(O_SUB, T_I32, hi, lo),
+    )
+    ensures !le::icmp(C_SLE, T_I32, 8, lo, hi) || (le::icmp(C_SLE, T_I32, 8, lo, x) && le::icmp(C_SLE, T_I32, 8, x, hi)) == le::icmp(
+        C_ULE,
+        T_I32,
+        8,
+        folded(O_SUB, T_I32, x, lo),
+        folded(O_SUB, T_I32, hi, lo),
+    )
+{}
+
+lemma range_holds_64(x: u64, lo: u64, hi: u64)
+    requires fits_type(T_I64, x) && fits_type(T_I64, lo) && fits_type(T_I64, hi)
+    ensures !le::icmp(C_ULE, T_I64, 8, lo, hi) || (le::icmp(C_ULE, T_I64, 8, lo, x) && le::icmp(C_ULE, T_I64, 8, x, hi)) == le::icmp(
+        C_ULE,
+        T_I64,
+        8,
+        folded(O_SUB, T_I64, x, lo),
+        folded(O_SUB, T_I64, hi, lo),
+    )
+    ensures !le::icmp(C_SLE, T_I64, 8, lo, hi) || (le::icmp(C_SLE, T_I64, 8, lo, x) && le::icmp(C_SLE, T_I64, 8, x, hi)) == le::icmp(
+        C_ULE,
+        T_I64,
+        8,
+        folded(O_SUB, T_I64, x, lo),
+        folded(O_SUB, T_I64, hi, lo),
+    )
+{}
+
+// Bit `i` of `m` with bit `j` set: 1 at `j`, else `m`'s.
+lemma bit_or(m: u64, j: u64, i: u64)
+    requires i < 64 && j < 64
+    ensures ((m | 1u64 << j) >> i & 1) == if i == j {
+        1u64
+    } else {
+        m >> i & 1
+    }
+    decreases i
+{
+    if i == 0 {
+        assert (1u64 << j & 1) == if j == 0 {
+            1u64
+        } else {
+            0
+        } by {};
+    } else {
+        assert (m | 1u64 << j) >> i == (m | 1u64 << j) >> 1 >> i - 1 by {};
+        assert m >> i == m >> 1 >> i - 1 by {};
+        if j == 0 {
+            assert (m | 1) >> 1 == m >> 1 by {};
+        } else {
+            assert (m | 1u64 << j) >> 1 == (m >> 1 | 1u64 << j - 1) by {};
+            bit_or(m >> 1, j - 1, i - 1);
+        }
+    }
+}
+
+// `bit_set`: one more equality `x == c`, `c` within 64 above `lo`, is one more bit of the mask the test
+// `x - lo <=u span` and bit `x - lo` read.
+lemma bit_set_step_8(x: u64, lo: u64, span: u64, mask: u64, c: u64)
+    requires fits_type(T_I8, x) && fits_type(T_I8, lo) && fits_type(T_I8, c) && span < 64 && folded(O_SUB, T_I8, c, lo) <= span
+    ensures (x == c || folded(O_SUB, T_I8, x, lo) <= span && (mask >> folded(O_SUB, T_I8, x, lo) & 1) == 1) == (folded(
+        O_SUB,
+        T_I8,
+        x,
+        lo,
+    ) <= span && ((mask | 1u64 << folded(O_SUB, T_I8, c, lo)) >> folded(O_SUB, T_I8, x, lo) & 1) == 1)
+{}
+
+lemma bit_set_step_16(x: u64, lo: u64, span: u64, mask: u64, c: u64)
+    requires fits_type(T_I16, x) && fits_type(T_I16, lo) && fits_type(T_I16, c) && span < 64 && folded(
+        O_SUB,
+        T_I16,
+        c,
+        lo,
+    ) <= span
+    ensures (x == c || folded(O_SUB, T_I16, x, lo) <= span && (mask >> folded(O_SUB, T_I16, x, lo) & 1) == 1) == (folded(
+        O_SUB,
+        T_I16,
+        x,
+        lo,
+    ) <= span && ((mask | 1u64 << folded(O_SUB, T_I16, c, lo)) >> folded(O_SUB, T_I16, x, lo) & 1) == 1)
+{}
+
+lemma bit_set_step_32(x: u64, lo: u64, span: u64, mask: u64, c: u64)
+    requires fits_type(T_I32, x) && fits_type(T_I32, lo) && fits_type(T_I32, c) && span < 64 && folded(
+        O_SUB,
+        T_I32,
+        c,
+        lo,
+    ) <= span
+    ensures (x == c || folded(O_SUB, T_I32, x, lo) <= span && (mask >> folded(O_SUB, T_I32, x, lo) & 1) == 1) == (folded(
+        O_SUB,
+        T_I32,
+        x,
+        lo,
+    ) <= span && ((mask | 1u64 << folded(O_SUB, T_I32, c, lo)) >> folded(O_SUB, T_I32, x, lo) & 1) == 1)
+{}
+
+lemma bit_set_step_64(x: u64, lo: u64, span: u64, mask: u64, c: u64)
+    requires fits_type(T_I64, x) && fits_type(T_I64, lo) && fits_type(T_I64, c) && span < 64 && folded(
+        O_SUB,
+        T_I64,
+        c,
+        lo,
+    ) <= span
+    ensures (x == c || folded(O_SUB, T_I64, x, lo) <= span && (mask >> folded(O_SUB, T_I64, x, lo) & 1) == 1) == (folded(
+        O_SUB,
+        T_I64,
+        x,
+        lo,
+    ) <= span && ((mask | 1u64 << folded(O_SUB, T_I64, c, lo)) >> folded(O_SUB, T_I64, x, lo) & 1) == 1)
+{
+    let i = folded(O_SUB, T_I64, x, lo);
+    let j = folded(O_SUB, T_I64, c, lo);
+    assert x == c == (i == j) by {};
+    if i <= span {
+        bit_or(mask, j, i);
+    }
+}
+
+// `pow2_test`: `x != 0 && (x & (x - 1)) == 0` is `popcnt(x) == 1`, and `(x ^ (x - 1)) >u x - 1`.
+lemma pow2_holds_8(x: u64)
+    requires fits_type(T_I8, x)
+    ensures (x != 0 && folded(O_AND, T_I8, x, folded(O_SUB, T_I8, x, 1)) == 0) == (x.count_ones() == 1)
+    ensures (x != 0 && folded(O_AND, T_I8, x, folded(O_SUB, T_I8, x, 1)) == 0) == le::icmp(
+        C_UGT,
+        T_I8,
+        8,
+        folded(O_XOR, T_I8, x, folded(O_SUB, T_I8, x, 1)),
+        folded(O_SUB, T_I8, x, 1),
+    )
+{}
+
+lemma pow2_holds_16(x: u64)
+    requires fits_type(T_I16, x)
+    ensures (x != 0 && folded(O_AND, T_I16, x, folded(O_SUB, T_I16, x, 1)) == 0) == (x.count_ones() == 1)
+    ensures (x != 0 && folded(O_AND, T_I16, x, folded(O_SUB, T_I16, x, 1)) == 0) == le::icmp(
+        C_UGT,
+        T_I16,
+        8,
+        folded(O_XOR, T_I16, x, folded(O_SUB, T_I16, x, 1)),
+        folded(O_SUB, T_I16, x, 1),
+    )
+{}
+
+lemma pow2_holds_32(x: u64)
+    requires fits_type(T_I32, x)
+    ensures (x != 0 && folded(O_AND, T_I32, x, folded(O_SUB, T_I32, x, 1)) == 0) == (x.count_ones() == 1)
+    ensures (x != 0 && folded(O_AND, T_I32, x, folded(O_SUB, T_I32, x, 1)) == 0) == le::icmp(
+        C_UGT,
+        T_I32,
+        8,
+        folded(O_XOR, T_I32, x, folded(O_SUB, T_I32, x, 1)),
+        folded(O_SUB, T_I32, x, 1),
+    )
+{}
+
+lemma pow2_holds_64(x: u64)
+    requires fits_type(T_I64, x)
+    ensures (x != 0 && folded(O_AND, T_I64, x, folded(O_SUB, T_I64, x, 1)) == 0) == (x.count_ones() == 1)
+    ensures (x != 0 && folded(O_AND, T_I64, x, folded(O_SUB, T_I64, x, 1)) == 0) == le::icmp(
+        C_UGT,
+        T_I64,
+        8,
+        folded(O_XOR, T_I64, x, folded(O_SUB, T_I64, x, 1)),
+        folded(O_SUB, T_I64, x, 1),
+    )
+{}
+
+// `at_most`: `x >> 1`, `x / d`, `x & m` and `x % d` are at most `x`.
+lemma at_most_holds_8(x: u64, d: u64, m: u64)
+    requires fits_type(T_I8, x) && fits_type(T_I8, d) && fits_type(T_I8, m) && d != 0
+    ensures le::icmp(C_ULE, T_I8, 8, folded(O_LSHR, T_I8, x, 1), x) && le::icmp(
+        C_ULE,
+        T_I8,
+        8,
+        folded(O_UDIV, T_I8, x, d),
+        x,
+    )
+    ensures le::icmp(C_ULE, T_I8, 8, folded(O_AND, T_I8, x, m), x) && le::icmp(
+        C_ULE,
+        T_I8,
+        8,
+        folded(O_UREM, T_I8, x, d),
+        x,
+    )
+{}
+
+lemma at_most_holds_16(x: u64, d: u64, m: u64)
+    requires fits_type(T_I16, x) && fits_type(T_I16, d) && fits_type(T_I16, m) && d != 0
+    ensures le::icmp(C_ULE, T_I16, 8, folded(O_LSHR, T_I16, x, 1), x) && le::icmp(
+        C_ULE,
+        T_I16,
+        8,
+        folded(O_UDIV, T_I16, x, d),
+        x,
+    )
+    ensures le::icmp(C_ULE, T_I16, 8, folded(O_AND, T_I16, x, m), x) && le::icmp(
+        C_ULE,
+        T_I16,
+        8,
+        folded(O_UREM, T_I16, x, d),
+        x,
+    )
+{}
+
+lemma at_most_holds_32(x: u64, d: u64, m: u64)
+    requires fits_type(T_I32, x) && fits_type(T_I32, d) && fits_type(T_I32, m) && d != 0
+    ensures le::icmp(C_ULE, T_I32, 8, folded(O_LSHR, T_I32, x, 1), x) && le::icmp(
+        C_ULE,
+        T_I32,
+        8,
+        folded(O_UDIV, T_I32, x, d),
+        x,
+    )
+    ensures le::icmp(C_ULE, T_I32, 8, folded(O_AND, T_I32, x, m), x) && le::icmp(
+        C_ULE,
+        T_I32,
+        8,
+        folded(O_UREM, T_I32, x, d),
+        x,
+    )
+{}
+
+lemma at_most_holds_64(x: u64, d: u64, m: u64)
+    requires fits_type(T_I64, x) && fits_type(T_I64, d) && fits_type(T_I64, m) && d != 0
+    ensures le::icmp(C_ULE, T_I64, 8, folded(O_LSHR, T_I64, x, 1), x) && le::icmp(
+        C_ULE,
+        T_I64,
+        8,
+        folded(O_UDIV, T_I64, x, d),
+        x,
+    )
+    ensures le::icmp(C_ULE, T_I64, 8, folded(O_AND, T_I64, x, m), x) && le::icmp(
+        C_ULE,
+        T_I64,
+        8,
+        folded(O_UREM, T_I64, x, d),
+        x,
+    )
+{}
+
+// A signed order with a side at least 0 gives the unsigned one: `x <s y` with `x` at least 0, `x >=s y` with
+// `y` at least 0.
+lemma signed_as_unsigned_8(x: u64, y: u64)
+    requires fits_type(T_I8, x) && fits_type(T_I8, y)
+    ensures !(le::icmp(C_SGE, T_I8, 8, x, 0) && le::icmp(C_SLT, T_I8, 8, x, y)) || le::icmp(C_ULT, T_I8, 8, x, y)
+    ensures !(le::icmp(C_SGE, T_I8, 8, y, 0) && le::icmp(C_SGE, T_I8, 8, x, y)) || le::icmp(C_UGE, T_I8, 8, x, y)
+{}
+
+lemma signed_as_unsigned_16(x: u64, y: u64)
+    requires fits_type(T_I16, x) && fits_type(T_I16, y)
+    ensures !(le::icmp(C_SGE, T_I16, 8, x, 0) && le::icmp(C_SLT, T_I16, 8, x, y)) || le::icmp(C_ULT, T_I16, 8, x, y)
+    ensures !(le::icmp(C_SGE, T_I16, 8, y, 0) && le::icmp(C_SGE, T_I16, 8, x, y)) || le::icmp(C_UGE, T_I16, 8, x, y)
+{}
+
+lemma signed_as_unsigned_32(x: u64, y: u64)
+    requires fits_type(T_I32, x) && fits_type(T_I32, y)
+    ensures !(le::icmp(C_SGE, T_I32, 8, x, 0) && le::icmp(C_SLT, T_I32, 8, x, y)) || le::icmp(C_ULT, T_I32, 8, x, y)
+    ensures !(le::icmp(C_SGE, T_I32, 8, y, 0) && le::icmp(C_SGE, T_I32, 8, x, y)) || le::icmp(C_UGE, T_I32, 8, x, y)
+{}
+
+lemma signed_as_unsigned_64(x: u64, y: u64)
+    requires fits_type(T_I64, x) && fits_type(T_I64, y)
+    ensures !(le::icmp(C_SGE, T_I64, 8, x, 0) && le::icmp(C_SLT, T_I64, 8, x, y)) || le::icmp(C_ULT, T_I64, 8, x, y)
+    ensures !(le::icmp(C_SGE, T_I64, 8, y, 0) && le::icmp(C_SGE, T_I64, 8, x, y)) || le::icmp(C_UGE, T_I64, 8, x, y)
+{}
+
+// `vec_minmaxes`, per lane: a select of `x` or `y` by their order is their maximum or minimum (`lane_int`'s
+// SIMD_MAX and SIMD_MIN: the greater or lesser, signed or not), of `x - y` or `y - x` their absolute
+// difference (SIMD_ABS_DIFF).
+lemma select_minmax_8(x: u64, y: u64)
+    requires fits_type(T_I8, x) && fits_type(T_I8, y)
+    ensures if le::icmp(C_SGT, T_I8, 8, x, y) {
+        x
+    } else {
+        y
+    } == smax(T_I8, x, y) && if le::icmp(C_SLT, T_I8, 8, x, y) {
+        x
+    } else {
+        y
+    } == smin(T_I8, x, y)
+    ensures if le::icmp(C_UGT, T_I8, 8, x, y) {
+        x
+    } else {
+        y
+    } == umax(T_I8, x, y) && if le::icmp(C_ULT, T_I8, 8, x, y) {
+        x
+    } else {
+        y
+    } == umin(T_I8, x, y)
+    ensures if le::icmp(C_UGT, T_I8, 8, x, y) {
+        folded(O_SUB, T_I8, x, y)
+    } else {
+        folded(O_SUB, T_I8, y, x)
+    } == folded(O_SUB, T_I8, umax(T_I8, x, y), umin(T_I8, x, y))
+    ensures if x != y {
+        x
+    } else {
+        y
+    } == x
+{}
+
+lemma select_minmax_16(x: u64, y: u64)
+    requires fits_type(T_I16, x) && fits_type(T_I16, y)
+    ensures if le::icmp(C_SGT, T_I16, 8, x, y) {
+        x
+    } else {
+        y
+    } == smax(T_I16, x, y) && if le::icmp(C_SLT, T_I16, 8, x, y) {
+        x
+    } else {
+        y
+    } == smin(T_I16, x, y)
+    ensures if le::icmp(C_UGT, T_I16, 8, x, y) {
+        x
+    } else {
+        y
+    } == umax(T_I16, x, y) && if le::icmp(C_ULT, T_I16, 8, x, y) {
+        x
+    } else {
+        y
+    } == umin(T_I16, x, y)
+    ensures if le::icmp(C_UGT, T_I16, 8, x, y) {
+        folded(O_SUB, T_I16, x, y)
+    } else {
+        folded(O_SUB, T_I16, y, x)
+    } == folded(O_SUB, T_I16, umax(T_I16, x, y), umin(T_I16, x, y))
+    ensures if x != y {
+        x
+    } else {
+        y
+    } == x
+{}
+
+lemma select_minmax_32(x: u64, y: u64)
+    requires fits_type(T_I32, x) && fits_type(T_I32, y)
+    ensures if le::icmp(C_SGT, T_I32, 8, x, y) {
+        x
+    } else {
+        y
+    } == smax(T_I32, x, y) && if le::icmp(C_SLT, T_I32, 8, x, y) {
+        x
+    } else {
+        y
+    } == smin(T_I32, x, y)
+    ensures if le::icmp(C_UGT, T_I32, 8, x, y) {
+        x
+    } else {
+        y
+    } == umax(T_I32, x, y) && if le::icmp(C_ULT, T_I32, 8, x, y) {
+        x
+    } else {
+        y
+    } == umin(T_I32, x, y)
+    ensures if le::icmp(C_UGT, T_I32, 8, x, y) {
+        folded(O_SUB, T_I32, x, y)
+    } else {
+        folded(O_SUB, T_I32, y, x)
+    } == folded(O_SUB, T_I32, umax(T_I32, x, y), umin(T_I32, x, y))
+    ensures if x != y {
+        x
+    } else {
+        y
+    } == x
+{}
+
+lemma select_minmax_64(x: u64, y: u64)
+    requires fits_type(T_I64, x) && fits_type(T_I64, y)
+    ensures if le::icmp(C_SGT, T_I64, 8, x, y) {
+        x
+    } else {
+        y
+    } == smax(T_I64, x, y) && if le::icmp(C_SLT, T_I64, 8, x, y) {
+        x
+    } else {
+        y
+    } == smin(T_I64, x, y)
+    ensures if le::icmp(C_UGT, T_I64, 8, x, y) {
+        x
+    } else {
+        y
+    } == umax(T_I64, x, y) && if le::icmp(C_ULT, T_I64, 8, x, y) {
+        x
+    } else {
+        y
+    } == umin(T_I64, x, y)
+    ensures if le::icmp(C_UGT, T_I64, 8, x, y) {
+        folded(O_SUB, T_I64, x, y)
+    } else {
+        folded(O_SUB, T_I64, y, x)
+    } == folded(O_SUB, T_I64, umax(T_I64, x, y), umin(T_I64, x, y))
+    ensures if x != y {
+        x
+    } else {
+        y
+    } == x
+{}
+
+// The order facts: `x <u 1` is `x == 0`; `x <u (x + 1) >> 1`, `x <u x - w` (`w <=u x`) and `x <u a + 1`
+// (`a <u x`) fail where the sum does not wrap.
+lemma order_facts_8(x: u64, w: u64, a: u64)
+    requires fits_type(T_I8, x) && fits_type(T_I8, w) && fits_type(T_I8, a)
+    ensures le::icmp(C_ULT, T_I8, 8, x, 1) == (x == 0)
+    ensures x == ones(T_I8) || !le::icmp(C_ULT, T_I8, 8, x, folded(O_LSHR, T_I8, folded(O_ADD, T_I8, x, 1), 1))
+    ensures !le::icmp(C_ULE, T_I8, 8, w, x) || !le::icmp(C_ULT, T_I8, 8, x, folded(O_SUB, T_I8, x, w))
+    ensures !le::icmp(C_ULT, T_I8, 8, a, x) || !le::icmp(C_ULT, T_I8, 8, x, folded(O_ADD, T_I8, a, 1))
+{}
+
+// The order facts: `x <u 1` is `x == 0`; `x <u (x + 1) >> 1`, `x <u x - w` (`w <=u x`) and `x <u a + 1`
+// (`a <u x`) fail where the sum does not wrap.
+lemma order_facts_16(x: u64, w: u64, a: u64)
+    requires fits_type(T_I16, x) && fits_type(T_I16, w) && fits_type(T_I16, a)
+    ensures le::icmp(C_ULT, T_I16, 8, x, 1) == (x == 0)
+    ensures x == ones(T_I16) || !le::icmp(C_ULT, T_I16, 8, x, folded(O_LSHR, T_I16, folded(O_ADD, T_I16, x, 1), 1))
+    ensures !le::icmp(C_ULE, T_I16, 8, w, x) || !le::icmp(C_ULT, T_I16, 8, x, folded(O_SUB, T_I16, x, w))
+    ensures !le::icmp(C_ULT, T_I16, 8, a, x) || !le::icmp(C_ULT, T_I16, 8, x, folded(O_ADD, T_I16, a, 1))
+{}
+
+// The order facts: `x <u 1` is `x == 0`; `x <u (x + 1) >> 1`, `x <u x - w` (`w <=u x`) and `x <u a + 1`
+// (`a <u x`) fail where the sum does not wrap.
+lemma order_facts_32(x: u64, w: u64, a: u64)
+    requires fits_type(T_I32, x) && fits_type(T_I32, w) && fits_type(T_I32, a)
+    ensures le::icmp(C_ULT, T_I32, 8, x, 1) == (x == 0)
+    ensures x == ones(T_I32) || !le::icmp(C_ULT, T_I32, 8, x, folded(O_LSHR, T_I32, folded(O_ADD, T_I32, x, 1), 1))
+    ensures !le::icmp(C_ULE, T_I32, 8, w, x) || !le::icmp(C_ULT, T_I32, 8, x, folded(O_SUB, T_I32, x, w))
+    ensures !le::icmp(C_ULT, T_I32, 8, a, x) || !le::icmp(C_ULT, T_I32, 8, x, folded(O_ADD, T_I32, a, 1))
+{}
+
+// The order facts: `x <u 1` is `x == 0`; `x <u (x + 1) >> 1`, `x <u x - w` (`w <=u x`) and `x <u a + 1`
+// (`a <u x`) fail where the sum does not wrap.
+lemma order_facts_64(x: u64, w: u64, a: u64)
+    requires fits_type(T_I64, x) && fits_type(T_I64, w) && fits_type(T_I64, a)
+    ensures le::icmp(C_ULT, T_I64, 8, x, 1) == (x == 0)
+    ensures x == ones(T_I64) || !le::icmp(C_ULT, T_I64, 8, x, folded(O_LSHR, T_I64, folded(O_ADD, T_I64, x, 1), 1))
+    ensures !le::icmp(C_ULE, T_I64, 8, w, x) || !le::icmp(C_ULT, T_I64, 8, x, folded(O_SUB, T_I64, x, w))
+    ensures !le::icmp(C_ULT, T_I64, 8, a, x) || !le::icmp(C_ULT, T_I64, 8, x, folded(O_ADD, T_I64, a, 1))
 {}

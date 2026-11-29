@@ -1440,3 +1440,461 @@ pub(package) const fn sve_sel(sz: u32, zd: u32, pv: u32, zn: u32, zm: u32) u32 {
 pub(package) const fn sve_st1(sz: u32, zt: u32, pg: u32, xn: u32) u32 {
     return 0xE400E000 | sz << 23 | sz << 21 | pg << 10 | xn << 5 | zt;
 }
+
+// ---- The conditions, proved ----
+
+// Whether condition `c` holds on the flags `f` (N, Z, C, V as bits 3 to 0), as the processor tests it (Arm
+// ARM, ConditionHolds).
+const fn cond_holds(c: u32, f: u32) bool {
+    let n = (f & 8) != 0;
+    let z = (f & 4) != 0;
+    let cf = (f & 2) != 0;
+    let v = (f & 1) != 0;
+    let k = c >> 1;
+    let t = if k == 0 {
+        z
+    } else if k == 1 {
+        cf
+    } else if k == 2 {
+        n
+    } else if k == 3 {
+        v
+    } else if k == 4 {
+        cf && !z
+    } else if k == 5 {
+        n == v
+    } else if k == 6 {
+        n == v && !z
+    } else {
+        true
+    };
+    return t != ((c & 1) != 0 && c != 15);
+}
+
+// `invert`: the opposite of each condition but AL holds where it does not; `nzcv_for` gives flags on which
+// the condition holds (`ccmp`'s flags when it skips the comparison).
+@prove_exhaustive
+lemma invert_holds(c: u32, f: u32)
+    requires c < 16 && f < 16
+    ensures c >= 14 || cond_holds(invert(c), f) == !cond_holds(c, f)
+    ensures c >= 15 || cond_holds(c, nzcv_for(c))
+{}
+
+// ---- The register fields, proved ----
+
+// Each encoder puts each register operand of 0 to 31 in its field of the Arm ARM's layout: Rd and Rt in
+// bits 4:0, Rn in 9:5, Rm and Rs in 20:16, Ra and Rt2 in 14:10.
+
+lemma ccmp_fields(sf: bool, neg: bool, imm: bool, rn: u32, rm: u32, nzcv: u32, cond: u32)
+    requires rn < 32 && rm < 32 && nzcv < 16 && cond < 16
+    ensures (ccmp(sf, neg, imm, rn, rm, nzcv, cond) >> 5 & 31) == rn
+    ensures (ccmp(sf, neg, imm, rn, rm, nzcv, cond) >> 16 & 31) == rm
+{}
+
+lemma addsub_imm_fields(sf: bool, op: u32, s: bool, rd: u32, rn: u32, imm: u32, sh: bool)
+    requires rd < 32 && rn < 32
+    ensures (addsub_imm(sf, op, s, rd, rn, imm, sh) & 31) == rd
+    ensures (addsub_imm(sf, op, s, rd, rn, imm, sh) >> 5 & 31) == rn
+{}
+
+lemma add_imm_fields(sf: bool, rd: u32, rn: u32, imm: u32)
+    requires rd < 32 && rn < 32
+    ensures (add_imm(sf, rd, rn, imm) & 31) == rd
+    ensures (add_imm(sf, rd, rn, imm) >> 5 & 31) == rn
+{}
+
+lemma sub_imm_fields(sf: bool, rd: u32, rn: u32, imm: u32)
+    requires rd < 32 && rn < 32
+    ensures (sub_imm(sf, rd, rn, imm) & 31) == rd
+    ensures (sub_imm(sf, rd, rn, imm) >> 5 & 31) == rn
+{}
+
+lemma cmp_imm_fields(sf: bool, rn: u32, imm: u32)
+    requires rn < 32
+    ensures (cmp_imm(sf, rn, imm) >> 5 & 31) == rn
+{}
+
+lemma cmn_imm_fields(sf: bool, rn: u32, imm: u32)
+    requires rn < 32
+    ensures (cmn_imm(sf, rn, imm) >> 5 & 31) == rn
+{}
+
+lemma logic_imm_fields(sf: bool, opc: u32, rd: u32, rn: u32, nrs: u32)
+    requires rd < 32 && rn < 32
+    ensures (logic_imm(sf, opc, rd, rn, nrs) & 31) == rd
+    ensures (logic_imm(sf, opc, rd, rn, nrs) >> 5 & 31) == rn
+{}
+
+lemma bitfield_fields(sf: bool, opc: u32, rd: u32, rn: u32, immr: u32, imms: u32)
+    requires rd < 32 && rn < 32
+    ensures (bitfield(sf, opc, rd, rn, immr, imms) & 31) == rd
+    ensures (bitfield(sf, opc, rd, rn, immr, imms) >> 5 & 31) == rn
+{}
+
+lemma lsl_imm_fields(sf: bool, rd: u32, rn: u32, s: u32)
+    requires rd < 32 && rn < 32
+    ensures (lsl_imm(sf, rd, rn, s) & 31) == rd
+    ensures (lsl_imm(sf, rd, rn, s) >> 5 & 31) == rn
+{}
+
+lemma extr_fields(sf: bool, rd: u32, rn: u32, rm: u32, lsb: u32)
+    requires rd < 32 && rn < 32 && rm < 32 && lsb < 64
+    ensures (extr(sf, rd, rn, rm, lsb) & 31) == rd
+    ensures (extr(sf, rd, rn, rm, lsb) >> 5 & 31) == rn
+    ensures (extr(sf, rd, rn, rm, lsb) >> 16 & 31) == rm
+{}
+
+lemma lsr_imm_fields(sf: bool, rd: u32, rn: u32, s: u32)
+    requires rd < 32 && rn < 32
+    ensures (lsr_imm(sf, rd, rn, s) & 31) == rd
+    ensures (lsr_imm(sf, rd, rn, s) >> 5 & 31) == rn
+{}
+
+lemma asr_imm_fields(sf: bool, rd: u32, rn: u32, s: u32)
+    requires rd < 32 && rn < 32
+    ensures (asr_imm(sf, rd, rn, s) & 31) == rd
+    ensures (asr_imm(sf, rd, rn, s) >> 5 & 31) == rn
+{}
+
+lemma sxt_fields(sf: bool, rd: u32, rn: u32, bits: u32)
+    requires rd < 32 && rn < 32
+    ensures (sxt(sf, rd, rn, bits) & 31) == rd
+    ensures (sxt(sf, rd, rn, bits) >> 5 & 31) == rn
+{}
+
+lemma uxt_fields(rd: u32, rn: u32, bits: u32)
+    requires rd < 32 && rn < 32
+    ensures (uxt(rd, rn, bits) & 31) == rd
+    ensures (uxt(rd, rn, bits) >> 5 & 31) == rn
+{}
+
+lemma logic_reg_fields(sf: bool, opc: u32, n: bool, rd: u32, rn: u32, rm: u32, shift: u32, amt: u32)
+    requires rd < 32 && rn < 32 && rm < 32 && shift < 4 && amt < 64
+    ensures (logic_reg(sf, opc, n, rd, rn, rm, shift, amt) & 31) == rd
+    ensures (logic_reg(sf, opc, n, rd, rn, rm, shift, amt) >> 5 & 31) == rn
+    ensures (logic_reg(sf, opc, n, rd, rn, rm, shift, amt) >> 16 & 31) == rm
+{}
+
+lemma mov_reg_fields(sf: bool, rd: u32, rm: u32)
+    requires rd < 32 && rm < 32
+    ensures (mov_reg(sf, rd, rm) & 31) == rd
+    ensures (mov_reg(sf, rd, rm) >> 16 & 31) == rm
+{}
+
+lemma mov_sp_fields(rd: u32, rn: u32)
+    requires rd < 32 && rn < 32
+    ensures (mov_sp(rd, rn) & 31) == rd
+    ensures (mov_sp(rd, rn) >> 5 & 31) == rn
+{}
+
+lemma addsub_reg_fields(sf: bool, op: u32, s: bool, rd: u32, rn: u32, rm: u32, shift: u32, amt: u32)
+    requires rd < 32 && rn < 32 && rm < 32 && shift < 4 && amt < 64
+    ensures (addsub_reg(sf, op, s, rd, rn, rm, shift, amt) & 31) == rd
+    ensures (addsub_reg(sf, op, s, rd, rn, rm, shift, amt) >> 5 & 31) == rn
+    ensures (addsub_reg(sf, op, s, rd, rn, rm, shift, amt) >> 16 & 31) == rm
+{}
+
+lemma addsub_ext_fields(sf: bool, op: u32, s: bool, rd: u32, rn: u32, rm: u32, opt: u32, amt: u32)
+    requires rd < 32 && rn < 32 && rm < 32 && opt < 8 && amt < 8
+    ensures (addsub_ext(sf, op, s, rd, rn, rm, opt, amt) & 31) == rd
+    ensures (addsub_ext(sf, op, s, rd, rn, rm, opt, amt) >> 5 & 31) == rn
+    ensures (addsub_ext(sf, op, s, rd, rn, rm, opt, amt) >> 16 & 31) == rm
+{}
+
+lemma adc_fields(sf: bool, op: u32, s: bool, rd: u32, rn: u32, rm: u32)
+    requires rd < 32 && rn < 32 && rm < 32
+    ensures (adc(sf, op, s, rd, rn, rm) & 31) == rd
+    ensures (adc(sf, op, s, rd, rn, rm) >> 5 & 31) == rn
+    ensures (adc(sf, op, s, rd, rn, rm) >> 16 & 31) == rm
+{}
+
+lemma csel_fields(sf: bool, op: u32, o2: u32, rd: u32, rn: u32, rm: u32, cond: u32)
+    requires rd < 32 && rn < 32 && rm < 32 && cond < 16 && o2 < 4 && op < 4
+    ensures (csel(sf, op, o2, rd, rn, rm, cond) & 31) == rd
+    ensures (csel(sf, op, o2, rd, rn, rm, cond) >> 5 & 31) == rn
+    ensures (csel(sf, op, o2, rd, rn, rm, cond) >> 16 & 31) == rm
+{}
+
+lemma cset_fields(sf: bool, rd: u32, cond: u32)
+    requires rd < 32
+    ensures (cset(sf, rd, cond) & 31) == rd
+{}
+
+lemma dp2_fields(sf: bool, opc: u32, rd: u32, rn: u32, rm: u32)
+    requires rd < 32 && rn < 32 && rm < 32 && opc < 64
+    ensures (dp2(sf, opc, rd, rn, rm) & 31) == rd
+    ensures (dp2(sf, opc, rd, rn, rm) >> 5 & 31) == rn
+    ensures (dp2(sf, opc, rd, rn, rm) >> 16 & 31) == rm
+{}
+
+lemma minmax_imm_fields(sf: bool, opc: u32, rd: u32, rn: u32, imm: i64)
+    requires rd < 32 && rn < 32
+    ensures (minmax_imm(sf, opc, rd, rn, imm) & 31) == rd
+    ensures (minmax_imm(sf, opc, rd, rn, imm) >> 5 & 31) == rn
+{}
+
+lemma dp1_fields(sf: bool, opc: u32, rd: u32, rn: u32)
+    requires rd < 32 && rn < 32
+    ensures (dp1(sf, opc, rd, rn) & 31) == rd
+    ensures (dp1(sf, opc, rd, rn) >> 5 & 31) == rn
+{}
+
+lemma madd_fields(sf: bool, sub: bool, rd: u32, rn: u32, rm: u32, ra: u32)
+    requires rd < 32 && rn < 32 && rm < 32 && ra < 32
+    ensures (madd(sf, sub, rd, rn, rm, ra) & 31) == rd
+    ensures (madd(sf, sub, rd, rn, rm, ra) >> 5 & 31) == rn
+    ensures (madd(sf, sub, rd, rn, rm, ra) >> 16 & 31) == rm
+    ensures (madd(sf, sub, rd, rn, rm, ra) >> 10 & 31) == ra
+{}
+
+lemma mul_fields(sf: bool, rd: u32, rn: u32, rm: u32)
+    requires rd < 32 && rn < 32 && rm < 32
+    ensures (mul(sf, rd, rn, rm) & 31) == rd
+    ensures (mul(sf, rd, rn, rm) >> 5 & 31) == rn
+    ensures (mul(sf, rd, rn, rm) >> 16 & 31) == rm
+{}
+
+lemma maddl_fields(signed: bool, rd: u32, rn: u32, rm: u32, ra: u32)
+    requires rd < 32 && rn < 32 && rm < 32 && ra < 32
+    ensures (maddl(signed, rd, rn, rm, ra) & 31) == rd
+    ensures (maddl(signed, rd, rn, rm, ra) >> 5 & 31) == rn
+    ensures (maddl(signed, rd, rn, rm, ra) >> 16 & 31) == rm
+    ensures (maddl(signed, rd, rn, rm, ra) >> 10 & 31) == ra
+{}
+
+lemma mull_fields(signed: bool, rd: u32, rn: u32, rm: u32)
+    requires rd < 32 && rn < 32 && rm < 32
+    ensures (mull(signed, rd, rn, rm) & 31) == rd
+    ensures (mull(signed, rd, rn, rm) >> 5 & 31) == rn
+    ensures (mull(signed, rd, rn, rm) >> 16 & 31) == rm
+{}
+
+lemma mulh_fields(signed: bool, rd: u32, rn: u32, rm: u32)
+    requires rd < 32 && rn < 32 && rm < 32
+    ensures (mulh(signed, rd, rn, rm) & 31) == rd
+    ensures (mulh(signed, rd, rn, rm) >> 5 & 31) == rn
+    ensures (mulh(signed, rd, rn, rm) >> 16 & 31) == rm
+{}
+
+lemma vmov_fields(q: bool, d: u32, n: u32)
+    requires d < 32 && n < 32
+    ensures (vmov(q, d, n) & 31) == d
+    ensures (vmov(q, d, n) >> 5 & 31) == n
+{}
+
+lemma ldst_uimm_fields(m: u32, load: bool, rt: u32, rn: u32, off: u32)
+    requires rt < 32 && rn < 32 && msize(m) <= 4 && off >> msize(m) < 4096
+    ensures (ldst_uimm(m, load, rt, rn, off) & 31) == rt
+    ensures (ldst_uimm(m, load, rt, rn, off) >> 5 & 31) == rn
+{}
+
+lemma ldst_unscaled_fields(m: u32, load: bool, rt: u32, rn: u32, off: i32)
+    requires rt < 32 && rn < 32
+    ensures (ldst_unscaled(m, load, rt, rn, off) & 31) == rt
+    ensures (ldst_unscaled(m, load, rt, rn, off) >> 5 & 31) == rn
+{}
+
+lemma ldst_post_fields(m: u32, load: bool, rt: u32, rn: u32, off: i32)
+    requires rt < 32 && rn < 32
+    ensures (ldst_post(m, load, rt, rn, off) & 31) == rt
+    ensures (ldst_post(m, load, rt, rn, off) >> 5 & 31) == rn
+{}
+
+lemma ldst_reg_fields(m: u32, load: bool, rt: u32, rn: u32, rm: u32, scaled: bool)
+    requires rt < 32 && rn < 32 && rm < 32
+    ensures (ldst_reg(m, load, rt, rn, rm, scaled) & 31) == rt
+    ensures (ldst_reg(m, load, rt, rn, rm, scaled) >> 5 & 31) == rn
+    ensures (ldst_reg(m, load, rt, rn, rm, scaled) >> 16 & 31) == rm
+{}
+
+lemma ldst_ext_fields(m: u32, load: bool, rt: u32, rn: u32, rm: u32, scaled: bool, opt: u32)
+    requires rt < 32 && rn < 32 && rm < 32 && opt < 8
+    ensures (ldst_ext(m, load, rt, rn, rm, scaled, opt) & 31) == rt
+    ensures (ldst_ext(m, load, rt, rn, rm, scaled, opt) >> 5 & 31) == rn
+    ensures (ldst_ext(m, load, rt, rn, rm, scaled, opt) >> 16 & 31) == rm
+{}
+
+lemma ldstp_fields(m: u32, load: bool, mode: u32, rt: u32, rt2: u32, rn: u32, off: i32)
+    requires rt < 32 && rt2 < 32 && rn < 32 && msize(m) <= 4 && mode < 4
+    ensures (ldstp(m, load, mode, rt, rt2, rn, off) & 31) == rt
+    ensures (ldstp(m, load, mode, rt, rt2, rn, off) >> 10 & 31) == rt2
+    ensures (ldstp(m, load, mode, rt, rt2, rn, off) >> 5 & 31) == rn
+{}
+
+lemma blr_fields(rn: u32)
+    requires rn < 32
+    ensures (blr(rn) >> 5 & 31) == rn
+{}
+
+lemma mrs_cntvct_fields(rt: u32)
+    requires rt < 32
+    ensures (mrs_cntvct(rt) & 31) == rt
+{}
+
+lemma mrs_fpcr_fields(rt: u32)
+    requires rt < 32
+    ensures (mrs_fpcr(rt) & 31) == rt
+{}
+
+lemma rdsvl1_fields(rd: u32)
+    requires rd < 32
+    ensures (rdsvl1(rd) & 31) == rd
+{}
+
+lemma mrs_tp_fields(rt: u32)
+    requires rt < 32
+    ensures (mrs_tp(rt) & 31) == rt
+{}
+
+lemma fmov_fields(d: bool, rd: u32, rn: u32)
+    requires rd < 32 && rn < 32
+    ensures (fmov(d, rd, rn) & 31) == rd
+    ensures (fmov(d, rd, rn) >> 5 & 31) == rn
+{}
+
+lemma fmov_gv_fields(d: bool, to_v: bool, rd: u32, rn: u32)
+    requires rd < 32 && rn < 32
+    ensures (fmov_gv(d, to_v, rd, rn) & 31) == rd
+    ensures (fmov_gv(d, to_v, rd, rn) >> 5 & 31) == rn
+{}
+
+lemma fp2_fields(d: bool, opc: u32, rd: u32, rn: u32, rm: u32)
+    requires rd < 32 && rn < 32 && rm < 32 && opc < 16
+    ensures (fp2(d, opc, rd, rn, rm) & 31) == rd
+    ensures (fp2(d, opc, rd, rn, rm) >> 5 & 31) == rn
+    ensures (fp2(d, opc, rd, rn, rm) >> 16 & 31) == rm
+{}
+
+lemma fp2_h_fields(opc: u32, rd: u32, rn: u32, rm: u32)
+    requires rd < 32 && rn < 32 && rm < 32 && opc < 16
+    ensures (fp2_h(opc, rd, rn, rm) & 31) == rd
+    ensures (fp2_h(opc, rd, rn, rm) >> 5 & 31) == rn
+    ensures (fp2_h(opc, rd, rn, rm) >> 16 & 31) == rm
+{}
+
+lemma fp1_fields(d: bool, opc: u32, rd: u32, rn: u32)
+    requires rd < 32 && rn < 32
+    ensures (fp1(d, opc, rd, rn) & 31) == rd
+    ensures (fp1(d, opc, rd, rn) >> 5 & 31) == rn
+{}
+
+lemma fcvt_h_fields(to_s: bool, rd: u32, rn: u32)
+    requires rd < 32 && rn < 32
+    ensures (fcvt_h(to_s, rd, rn) & 31) == rd
+    ensures (fcvt_h(to_s, rd, rn) >> 5 & 31) == rn
+{}
+
+lemma fcvt_fields(to_d: bool, rd: u32, rn: u32)
+    requires rd < 32 && rn < 32
+    ensures (fcvt(to_d, rd, rn) & 31) == rd
+    ensures (fcvt(to_d, rd, rn) >> 5 & 31) == rn
+{}
+
+lemma fcmp_fields(d: bool, rn: u32, rm: u32)
+    requires rn < 32 && rm < 32
+    ensures (fcmp(d, rn, rm) >> 5 & 31) == rn
+    ensures (fcmp(d, rn, rm) >> 16 & 31) == rm
+{}
+
+lemma fcmp_zero_fields(d: bool, rn: u32)
+    requires rn < 32
+    ensures (fcmp_zero(d, rn) >> 5 & 31) == rn
+{}
+
+lemma fcsel_fields(d: bool, rd: u32, rn: u32, rm: u32, cond: u32)
+    requires rd < 32 && rn < 32 && rm < 32 && cond < 16
+    ensures (fcsel(d, rd, rn, rm, cond) & 31) == rd
+    ensures (fcsel(d, rd, rn, rm, cond) >> 5 & 31) == rn
+    ensures (fcsel(d, rd, rn, rm, cond) >> 16 & 31) == rm
+{}
+
+lemma fmadd_fields(d: bool, sub: bool, rd: u32, rn: u32, rm: u32, ra: u32)
+    requires rd < 32 && rn < 32 && rm < 32 && ra < 32
+    ensures (fmadd(d, sub, rd, rn, rm, ra) & 31) == rd
+    ensures (fmadd(d, sub, rd, rn, rm, ra) >> 5 & 31) == rn
+    ensures (fmadd(d, sub, rd, rn, rm, ra) >> 16 & 31) == rm
+    ensures (fmadd(d, sub, rd, rn, rm, ra) >> 10 & 31) == ra
+{}
+
+lemma cvtf_fields(sf: bool, d: bool, signed: bool, rd: u32, rn: u32)
+    requires rd < 32 && rn < 32
+    ensures (cvtf(sf, d, signed, rd, rn) & 31) == rd
+    ensures (cvtf(sf, d, signed, rd, rn) >> 5 & 31) == rn
+{}
+
+lemma fcvtz_fields(sf: bool, d: bool, signed: bool, rd: u32, rn: u32)
+    requires rd < 32 && rn < 32
+    ensures (fcvtz(sf, d, signed, rd, rn) & 31) == rd
+    ensures (fcvtz(sf, d, signed, rd, rn) >> 5 & 31) == rn
+{}
+
+lemma v3_fields(q: bool, u: bool, size: u32, opcode: u32, rd: u32, rn: u32, rm: u32)
+    requires rd < 32 && rn < 32 && rm < 32 && opcode < 32 && size < 4
+    ensures (v3(q, u, size, opcode, rd, rn, rm) & 31) == rd
+    ensures (v3(q, u, size, opcode, rd, rn, rm) >> 5 & 31) == rn
+    ensures (v3(q, u, size, opcode, rd, rn, rm) >> 16 & 31) == rm
+{}
+
+lemma v3op_fields(q: bool, op: u32, size: u32, rd: u32, rn: u32, rm: u32)
+    requires rd < 32 && rn < 32 && rm < 32
+    ensures (v3op(q, op, size, rd, rn, rm) & 31) == rd
+    ensures (v3op(q, op, size, rd, rn, rm) >> 5 & 31) == rn
+    ensures (v3op(q, op, size, rd, rn, rm) >> 16 & 31) == rm
+{}
+
+lemma v2op_fields(q: bool, op: u32, size: u32, rd: u32, rn: u32)
+    requires rd < 32 && rn < 32
+    ensures (v2op(q, op, size, rd, rn) & 31) == rd
+    ensures (v2op(q, op, size, rd, rn) >> 5 & 31) == rn
+{}
+
+lemma cnt8b_fields(rd: u32, rn: u32)
+    requires rd < 32 && rn < 32
+    ensures (cnt8b(rd, rn) & 31) == rd
+    ensures (cnt8b(rd, rn) >> 5 & 31) == rn
+{}
+
+lemma addv8b_fields(rd: u32, rn: u32)
+    requires rd < 32 && rn < 32
+    ensures (addv8b(rd, rn) & 31) == rd
+    ensures (addv8b(rd, rn) >> 5 & 31) == rn
+{}
+
+lemma ldar_fields(size: u32, load: bool, rt: u32, rn: u32)
+    requires rt < 32 && rn < 32
+    ensures (ldar(size, load, rt, rn) & 31) == rt
+    ensures (ldar(size, load, rt, rn) >> 5 & 31) == rn
+{}
+
+lemma ldxr_fields(size: u32, a: bool, rt: u32, rn: u32)
+    requires rt < 32 && rn < 32
+    ensures (ldxr(size, a, rt, rn) & 31) == rt
+    ensures (ldxr(size, a, rt, rn) >> 5 & 31) == rn
+{}
+
+lemma stxr_fields(size: u32, r: bool, rs: u32, rt: u32, rn: u32)
+    requires rs < 32 && rt < 32 && rn < 32
+    ensures (stxr(size, r, rs, rt, rn) >> 16 & 31) == rs
+    ensures (stxr(size, r, rs, rt, rn) & 31) == rt
+    ensures (stxr(size, r, rs, rt, rn) >> 5 & 31) == rn
+{}
+
+lemma ldapr_fields(size: u32, rt: u32, rn: u32)
+    requires rt < 32 && rn < 32
+    ensures (ldapr(size, rt, rn) & 31) == rt
+    ensures (ldapr(size, rt, rn) >> 5 & 31) == rn
+{}
+
+lemma lse_fields(size: u32, opc: u32, a: bool, r: bool, rs: u32, rt: u32, rn: u32)
+    requires rs < 32 && rt < 32 && rn < 32 && opc < 16
+    ensures (lse(size, opc, a, r, rs, rt, rn) >> 16 & 31) == rs
+    ensures (lse(size, opc, a, r, rs, rt, rn) & 31) == rt
+    ensures (lse(size, opc, a, r, rs, rt, rn) >> 5 & 31) == rn
+{}
+
+lemma cas_fields(size: u32, a: bool, r: bool, rs: u32, rt: u32, rn: u32)
+    requires rs < 32 && rt < 32 && rn < 32
+    ensures (cas(size, a, r, rs, rt, rn) >> 16 & 31) == rs
+    ensures (cas(size, a, r, rs, rt, rn) & 31) == rt
+    ensures (cas(size, a, r, rs, rt, rn) >> 5 & 31) == rn
+{}
