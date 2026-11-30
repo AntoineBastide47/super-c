@@ -341,10 +341,11 @@ reads it (SQ_BLOCK). `null` and `sizeof(T)` are one term each (`null_ptr`, `size
   or grouping and constants of the same wrapped sum, holds before the solver (`Terms::sums_equal`, in
   `oblige`): bit-blasting a regrouped 64-bit sum passes the SAT budget, and leaving the terms as atoms
   keeps the lemma facts that name them.
-  With more than one job, the bodies run on workers one at a time (`dpar`
-  Dynamic schedule, grain 1; a narrow and a wide `Prover` each, the shells and components read from
-  `Shared`),
-  their reports merged by body and position, so the output equals the serial one. A
+  With more than one job, each worker (a narrow and a wide `Prover` each, the shells and components
+  read from `Shared`) claims the next body of one queue, the bodies by the statements of their
+  contract checks, most first (`contract_stmts`: the costly bodies start first, the short ones fill
+  the end); each body's reports, facts, reads, steps and rewrites are its own, merged by body and
+  position, so the output equals the serial one. A
   `@prove_exhaustive` function skips its walk: `prove_exhaustive` sets up its inputs
   (`exhaustive_job`: a domain per parameter, `pdim`, narrowed by solver queries on its `requires`)
   and runs each through `Interp::prove_run` on the kept body, contract chains in place, within an

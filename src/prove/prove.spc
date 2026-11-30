@@ -24556,34 +24556,33 @@ pub(package) fn check_kept(
         lint.spent += pw.spent;
         move_hints(&mut lint.hints, &mut pw.hints);
     } else {
-        // One prover per chunk of bodies, each body's reports in a container of its own; a walk
-        // reads only the package, the keep and the shared state. The reports merge in body order and
-        // then by position, as one prover orders them (`Errors::emit_ordered`).
+        // One prover per worker; each worker claims the next body of one queue. Each body's reports,
+        // facts, reads, steps and rewrites go to containers of its own, so the result is the same
+        // whichever worker proved it; a walk reads only the package, the keep and the shared state.
+        // The reports merge in body order and then by position, as one prover orders them
+        // (`Errors::emit_ordered`).
         let mut outs = Vector::<diag::Errors>::with_capacity(n);
         let mut fouts = Vector::<Vector<u64>>::with_capacity(n);
         let mut routs = Vector::<Vector<u64>>::with_capacity(n);
         let mut souts = Vector::<u64>::new();
-        let mut houts = Vector::<Vector<loader::ProofHint>>::new();
+        let mut houts = Vector::<Vector<loader::ProofHint>>::with_capacity(n);
         for _k in 0..n {
             outs.push(diag::Errors::new());
             fouts.push(Vector::<u64>::new());
             routs.push(Vector::<u64>::new());
+            houts.push(Vector::<loader::ProofHint>::new());
         }
-        let chunks = if n < p.jobs as usize * 4 {
-            n
-        } else {
-            p.jobs as usize * 4
-        };
-        souts.resize_default(chunks);
-        houts.resize_default(chunks);
-        // The bodies by size, largest first (ties by index): chunk `c` takes every `chunks`-th from the
-        // `c`-th, so the large bodies spread over the chunks and start first.
+        souts.resize_default(n);
+        // The queue: the bodies by the statements of their contract checks, most first (ties by index):
+        // the obligations, so the costly bodies start first and the short ones fill the end.
         let mut order = Vector::<u64>::with_capacity(n);
         for k in 0..n {
-            let nb = keep.kept.at(k).body.blocks.len() as u64;
-            order.push(0xFFFFFFFFu64 - nb << 32 | k as u64);
+            let cs = keep.kept.at(k).body.contract_stmts as u64;
+            order.push(0xFFFFFFFFu64 - cs << 32 | k as u64);
         }
         order.sort();
+        let mut next: u64 = 0;
+        let qa = ((&mut next) as *mut u64) as usize;
         let da = ((&order) as *const Vector<u64>) as usize;
         let pa = (p as *const loader::Package) as usize;
         let ka = (keep as *const irl::Keep) as usize;
@@ -24596,11 +24595,10 @@ pub(package) fn check_kept(
         let ca = souts.as_mut_ptr() as usize;
         let ga = houts.as_mut_ptr() as usize;
         let slice = pv.slice;
-        // Each worker claims one chunk at a time.
         dpar::range_with(
-            0..chunks,
+            0..(p.jobs as usize).min(n),
             dpar::Options { schedule: dpar::Schedule::Dynamic, grain_size: 1 },
-            |c: usize| {
+            |_c: usize| {
                 let pk = unsafe &*ptr::from_addr_mut::<loader::Package>(pa);
                 let kp = unsafe &*ptr::from_addr_mut::<irl::Keep>(ka);
                 let sk = unsafe &*ptr::from_addr_mut::<Vector<bool>>(sa);
@@ -24614,13 +24612,18 @@ pub(package) fn check_kept(
                 let _ = w.take_reads();
                 let _ = w2.take_reads();
                 let od = unsafe &*ptr::from_addr_mut::<Vector<u64>>(da);
-                for i in 0..(n - c + chunks - 1) / chunks {
-                    let k = (od[c + i * chunks] & 0xFFFFFFFFu64) as usize;
+                for _i in 0..n {
+                    let q = (unsafe atomic::add_u64(ptr::from_addr_mut::<u64>(qa), 1, 0)) as usize;
+                    if q >= n {
+                        break;
+                    }
+                    let k = (od[q] & 0xFFFFFFFFu64) as usize;
                     let kb = kp.kept.at(k);
                     if sk[k] {
                         continue;
                     }
                     let m = kb.body.module as usize;
+                    let s0 = w.spent + w2.spent;
                     let (e, f) = if !wd[k] && w.prove_fits(k) {
                         (replace(w.errs.index_mut(m), diag::Errors::new()), replace(&mut w.facts, Vector::<u64>::new()))
                     } else {
@@ -24636,13 +24639,13 @@ pub(package) fn check_kept(
                     let r2 = w2.take_reads();
                     rk.extend_copy(&r2);
                     unsafe *(ptr::from_addr_mut::<Vector<u64>>(ra) + k) = rk;
+                    unsafe *(ptr::from_addr_mut::<u64>(ca) + k) = w.spent + w2.spent - s0;
+                    move_hints(&mut w.hints, &mut w2.hints);
+                    unsafe *(ptr::from_addr_mut::<Vector<loader::ProofHint>>(ga) + k) = replace(
+                        &mut w.hints,
+                        Vector::<loader::ProofHint>::new(),
+                    );
                 }
-                unsafe *(ptr::from_addr_mut::<u64>(ca) + c) = w.spent + w2.spent;
-                move_hints(&mut w.hints, &mut w2.hints);
-                unsafe *(ptr::from_addr_mut::<Vector<loader::ProofHint>>(ga) + c) = replace(
-                    &mut w.hints,
-                    Vector::<loader::ProofHint>::new(),
-                );
             },
         );
         for k in 0..n {
@@ -24653,9 +24656,9 @@ pub(package) fn check_kept(
             pv.facts.extend_copy(fouts.at(k));
             reads.index_mut(m).extend_copy(routs.at(k));
         }
-        for c in 0..chunks {
-            lint.spent += souts[c];
-            move_hints(&mut lint.hints, houts.index_mut(c));
+        for k in 0..n {
+            lint.spent += souts[k];
+            move_hints(&mut lint.hints, houts.index_mut(k));
         }
         for m in 0..p.modules.len() {
             if pv.errs.at(m).errors.len() > 1 {
