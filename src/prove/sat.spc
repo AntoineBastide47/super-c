@@ -1,9 +1,10 @@
 // The SAT solver of the contract prover: conflict-driven clause learning over a CNF (`blast::Cnf`),
-// with two watched literals, first-UIP learning with minimization, activity-ordered decisions, saved
-// phases and Luby restarts. It is not trusted: a refutation writes an LRAT proof (`proof`) that the
-// kernel checks (`Lrat::check`). Each learned clause names its hints, the clauses that unit
-// propagation over the negated clause uses, in order: the unit clauses of the level-0 literals it
-// reads, the reasons of the resolved and dropped literals by trail position, then the conflict.
+// with two watched literals (each watch with the clause's other watched literal), first-UIP learning
+// with minimization, activity-ordered decisions, saved phases and Luby restarts. It is not trusted: a
+// refutation writes an LRAT proof (`proof`) that the kernel checks (`Lrat::check`). Each learned
+// clause names its hints, the clauses that unit propagation over the negated clause uses, in order:
+// the unit clauses of the level-0 literals it reads, the reasons of the resolved and dropped literals
+// by trail position, then the conflict.
 //
 // A literal is `var << 1 | negated`. Clause ids: the CNF's clauses are 1 to m in order; each step of
 // the proof adds the next one.
@@ -33,10 +34,11 @@ pub(package) struct Sat {
     clen: Vector<u32>,
     cid: Vector<u32>,
     pool: Vector<u32>,
-    // Watch lists: node `2c + k` watches literal `pool[cstart[c] + k]`; `whead` per literal, `wnext`
-    // per node.
+    // Watch lists: node `2c + k` watches literal `pool[cstart[c] + k]`; `whead` per literal, and per
+    // node `wlink`: the clause's other watched literal `<< 32 | the next node`, so a clause that literal
+    // satisfies is passed without reading it.
     whead: Vector<u32>,
-    wnext: Vector<u32>,
+    wlink: Vector<u64>,
     val: Vector<u8>,
     level: Vector<u32>,
     reason: Vector<u32>,
@@ -45,8 +47,14 @@ pub(package) struct Sat {
     phase: Vector<bool>,
     act: Vector<u64>,
     inc: u64,
+    // The decision order: the variables of activity above 0 in a max-heap (`hpos`: a variable's place,
+    // NONE outside), the others by index from `cursor` on; every unassigned variable is in one of them.
     heap: Vector<u32>,
     hpos: Vector<u32>,
+    cursor: u32,
+    // Literal `l` is in the clause `load` reads when `lmark[l] == lstamp`.
+    lmark: Vector<u32>,
+    lstamp: u32,
     trail: Vector<u32>,
     lims: Vector<u32>,
     qhead: usize,
@@ -69,7 +77,7 @@ extend Sat {
             cid: Vector::<u32>::new(),
             pool: Vector::<u32>::new(),
             whead: Vector::<u32>::new(),
-            wnext: Vector::<u32>::new(),
+            wlink: Vector::<u64>::new(),
             val: Vector::<u8>::new(),
             level: Vector::<u32>::new(),
             reason: Vector::<u32>::new(),
@@ -80,6 +88,9 @@ extend Sat {
             inc: 1,
             heap: Vector::<u32>::new(),
             hpos: Vector::<u32>::new(),
+            cursor: 0,
+            lmark: Vector::<u32>::new(),
+            lstamp: 0,
             trail: Vector::<u32>::new(),
             lims: Vector::<u32>::new(),
             qhead: 0,
@@ -158,44 +169,43 @@ extend Sat {
         return SAT_ABORT;
     }
 
+    // Empty state for `nv` variables: the arrays keep their buffers, and each is filled in one pass.
     fn reset(self: &mut Self, nv: u32) {
         self.cstart.clear();
         self.clen.clear();
         self.cid.clear();
         self.pool.clear();
-        self.wnext.clear();
-        self.whead.clear();
-        self.val.clear();
-        self.level.clear();
-        self.reason.clear();
-        self.tpos.clear();
-        self.unit.clear();
-        self.phase.clear();
-        self.act.clear();
-        self.seen.clear();
+        let nl = 2 * nv as usize;
+        self.wlink.clear();
+        Sat::fill(&mut self.whead, nl, NONE);
+        let n = nv as usize;
+        Sat::fill(&mut self.val, nl, V_UNSET);
+        Sat::fill(&mut self.level, n, 0);
+        Sat::fill(&mut self.reason, n, NONE);
+        Sat::fill(&mut self.tpos, n, 0);
+        Sat::fill(&mut self.unit, n, NONE);
+        Sat::fill(&mut self.phase, n, false);
+        Sat::fill(&mut self.act, n, 0);
+        Sat::fill(&mut self.seen, n, false);
+        Sat::fill(&mut self.hpos, n, NONE);
+        if self.lmark.len() < nl {
+            self.lmark.resize_default(nl);
+        }
         self.heap.clear();
-        self.hpos.clear();
+        self.cursor = 0;
         self.trail.clear();
         self.lims.clear();
         self.proof.clear();
         self.qhead = 0;
         self.inc = 1;
         self.next_id = 1;
-        for v in 0..nv {
-            self.whead.push(NONE);
-            self.whead.push(NONE);
-            self.val.push(V_UNSET);
-            self.val.push(V_UNSET);
-            self.level.push(0);
-            self.reason.push(NONE);
-            self.tpos.push(0);
-            self.unit.push(NONE);
-            self.phase.push(false);
-            self.act.push(0);
-            self.seen.push(false);
-            self.hpos.push(v);
-            self.heap.push(v);
-        }
+    }
+
+    // `v` as `n` copies of `x`.
+    fn fill<T: Clone + Default>(v: &mut Vector<T>, n: usize, x: T) {
+        v.clear();
+        v.resize_default(n);
+        v.as_mut_slice().fill(x);
     }
 
     // Clause [s, e) of `cnf` with proof id `id`: dropped when it holds both a literal and its negation,
@@ -203,18 +213,19 @@ extend Sat {
     // proof then ends with the empty clause).
     fn load(self: &mut Self, cnf: &Cnf, s: u32, e: u32, id: u32) bool {
         let start = self.pool.len() as u32;
+        self.lstamp = self.lstamp.wrapping_add(1);
+        if self.lstamp == 0 {
+            self.lmark.as_mut_slice().fill(0);
+            self.lstamp = 1;
+        }
         for j in s..e {
             let l = cnf.lits[j as usize];
-            let mut dup = false;
-            for q in start..self.pool.len() as u32 {
-                let m = self.pool[q as usize];
-                if m == (l ^ 1) {
-                    self.pool.truncate(start as usize);
-                    return true;
-                }
-                dup = dup || m == l;
+            if self.lmark[(l ^ 1) as usize] == self.lstamp {
+                self.pool.truncate(start as usize);
+                return true;
             }
-            if !dup {
+            if self.lmark[l as usize] != self.lstamp {
+                self.lmark.set(l as usize, self.lstamp);
                 self.pool.push(l);
             }
         }
@@ -267,7 +278,8 @@ extend Sat {
         self.cid.push(id);
         for k in 0..2u32 {
             let l = self.pool[(start + k) as usize];
-            self.wnext.push(self.whead[l as usize]);
+            let b = self.pool[(start + 1 - k) as usize];
+            self.wlink.push(b as u64 << 32 | self.whead[l as usize] as u64);
             self.whead.set(l as usize, 2 * c + k);
         }
         return c;
@@ -317,22 +329,23 @@ extend Sat {
             self.qhead += 1;
             let mut prev = NONE;
             let mut node = self.whead[f as usize];
-            for _w in 0..self.wnext.len() + 1 {
+            for _w in 0..self.wlink.len() + 1 {
                 if node == NONE {
                     break;
                 }
                 self.steps += 1;
-                let next = self.wnext[node as usize];
-                let c = node >> 1;
-                let k = node & 1;
-                let s = self.cstart[c as usize];
-                let n = self.clen[c as usize];
-                let other = self.pool[(s + 1 - k) as usize];
+                let link = self.wlink[node as usize];
+                let next = link as u32;
+                let other = (link >> 32) as u32;
                 if self.val[other as usize] == V_TRUE {
                     prev = node;
                     node = next;
                     continue;
                 }
+                let c = node >> 1;
+                let k = node & 1;
+                let s = self.cstart[c as usize];
+                let n = self.clen[c as usize];
                 let mut moved = false;
                 for j in s + 2..s + n {
                     let m = self.pool[j as usize];
@@ -342,10 +355,13 @@ extend Sat {
                         if prev == NONE {
                             self.whead.set(f as usize, next);
                         } else {
-                            self.wnext.set(prev as usize, next);
+                            self.wlink.set(prev as usize, self.wlink[prev as usize] & 0xFFFFFFFF00000000 | next as u64);
                         }
-                        self.wnext.set(node as usize, self.whead[m as usize]);
+                        self.wlink.set(node as usize, other as u64 << 32 | self.whead[m as usize] as u64);
                         self.whead.set(m as usize, node);
+                        // The other watch's other literal is now `m`.
+                        let pn = (node ^ 1) as usize;
+                        self.wlink.set(pn, m as u64 << 32 | self.wlink[pn] & 0xFFFFFFFF);
                         moved = true;
                         break;
                     }
@@ -543,7 +559,11 @@ extend Sat {
             self.val.set((l ^ 1) as usize, V_UNSET);
             self.phase.set(v as usize, (l & 1) == 0);
             if self.hpos[v as usize] == NONE {
-                self.heap_push(v);
+                if self.act[v as usize] != 0 {
+                    self.heap_push(v);
+                } else if v < self.cursor {
+                    self.cursor = v;
+                }
             }
         }
         self.lims.truncate(lv as usize);
@@ -552,15 +572,25 @@ extend Sat {
 
     // ---- decisions: a max-heap of the variables by activity ---------------------------------------
 
-    // Every activity and the increment halved 30 times: each stays below 2 * ACT_MAX.
-    const fn rescale(self: &mut Self) {
+    // Every activity and the increment halved 30 times: each stays below 2 * ACT_MAX. The heap is built
+    // again: the halving makes ties that its order breaks by index.
+    fn rescale(self: &mut Self) {
         for v in 0..self.act.len() {
             self.act.set(v, self.act[v] >> 30);
         }
         self.inc = (self.inc >> 30) + 1;
+        let n = self.heap.len();
+        for p in 0..n {
+            self.hpos.set(self.heap[n - 1 - p] as usize, NONE);
+        }
+        let hv = replace(&mut self.heap, Vector::<u32>::new());
+        for p in 0..n {
+            self.heap_push(hv[p]);
+        }
     }
 
-    const fn bump(self: &mut Self, v: u32) {
+    // Raise the activity of `v`: an unassigned variable leaves the index order for the heap.
+    fn bump(self: &mut Self, v: u32) {
         self.act.set(v as usize, self.act[v as usize] + self.inc);
         if self.act[v as usize] > ACT_MAX {
             self.rescale();
@@ -568,16 +598,29 @@ extend Sat {
         let p = self.hpos[v as usize];
         if p != NONE {
             self.heap_up(p);
+        } else if self.val[(v << 1) as usize] == V_UNSET && self.act[v as usize] != 0 {
+            self.heap_push(v);
         }
     }
 
-    // The unassigned variable of highest activity, NONE when every variable has a value.
+    // The unassigned variable of highest activity, the lower index first, NONE when every variable has a
+    // value: the heap's first unassigned one, or the first unassigned one of activity 0 from `cursor`.
     fn pick_var(self: &mut Self) u32 {
-        for _k in 0..self.act.len() + 1 {
+        let nv = self.act.len() as u32;
+        for _k in 0..nv + 1 {
+            if self.cursor >= nv || self.in_order(self.cursor) {
+                break;
+            }
+            self.cursor += 1;
+        }
+        for _k in 0..nv + 1 {
             if self.heap.len() == 0 {
-                return NONE;
+                break;
             }
             let v = self.heap[0];
+            if self.val[(v << 1) as usize] == V_UNSET && self.cursor < nv && self.before(self.cursor, v) {
+                return self.cursor;
+            }
             let last = self.heap.pop().unwrap();
             self.hpos.set(v as usize, NONE);
             if self.heap.len() != 0 {
@@ -589,7 +632,12 @@ extend Sat {
                 return v;
             }
         }
-        return NONE;
+        return pick(self.cursor < nv, self.cursor, NONE);
+    }
+
+    // Whether unassigned variable `v` waits in the index order: outside the heap, of activity 0.
+    const fn in_order(self: &Self, v: u32) bool {
+        return self.val[(v << 1) as usize] == V_UNSET && self.hpos[v as usize] == NONE && self.act[v as usize] == 0;
     }
 
     fn heap_push(self: &mut Self, v: u32) {

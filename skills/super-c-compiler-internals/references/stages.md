@@ -266,8 +266,9 @@ modular return-lifetime check) run alongside.
   division, remainder, order, product of two unknowns) is first refuted on bits: the literals that
   share unknowns with the goal's (`cone`) become clauses (`src/prove/blast.spc`, trusted: each term
   the two's-complement bits of its exact value, each operation its circuit, an undefined one any
-  value of its type), a CDCL solver (`src/prove/sat.spc`: two watched literals, first-UIP learning
-  with minimization, activity order, saved phases, Luby restarts) refutes them with an LRAT proof,
+  value of its type), a CDCL solver (`src/prove/sat.spc`: two watched literals, each watch node with the clause's other
+  watched literal, first-UIP learning with minimization, activity order (a heap of the variables of
+  activity above 0, the others by index), saved phases, Luby restarts) refutes them with an LRAT proof,
   and the kernel checks it (`Lrat::check`, reverse unit propagation over the hints). Each refuted
   branch is a lemma; once every branch closes, the kernel encodes the skeleton of the formulas (each
   atom a variable, an integer equality also its two orders) with the negation of each lemma
