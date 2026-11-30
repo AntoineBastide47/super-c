@@ -282,3 +282,22 @@ fn shard_counts_follow_emitted_size() {
     assert(over.ok(), "the override builds");
     assert_eq(shard_parts(&gen), 1);
 }
+
+// A `[lib]` build's dyn call of an interface of one conformance calls the method directly only for that
+// type's table, and through the table for any other: code built apart from the library may pass it a
+// value of another type (`Lower::guarded_call`).
+@test
+fn a_library_keeps_its_dyn_calls() {
+    let p = cli::proj_new();
+    p.mkfile("build.toml", "[lib]\nname = \"shapes\"\nroot = \"src/lib.spc\"\ntype = [\"static\"]\n");
+    p.mkfile(
+        "src/lib.spc",
+        "pub interface Shape {\n    fn area(self: &Self) u64;\n}\n\npub struct Sq {\n    pub s: u64,\n}\n\nextend Sq as Shape {\n    pub fn area(self: &Self) u64 {\n        return self.s * self.s;\n    }\n}\n\n@noinline\npub fn total(d: &dyn Shape) u64 {\n    return d.area();\n}\n",
+    );
+    let r = cli::superc_env_in(p.dir(), "SC_LIR_PRINT", "total", "build --profile=release");
+    let ok = r.ok() && r.out_has("fn @") && r.out_has("Sq__Shape__vtbl") && r.out_has("call.ind");
+    if !ok {
+        r.show();
+    }
+    assert(ok, "the library's dyn call checks the table and keeps the call through it");
+}

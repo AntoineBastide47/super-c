@@ -63,6 +63,14 @@ const SW_CASES_MAX: i64 = 1024;
 /// The deepest expression nesting the argument-order walk follows (`may_write`): deeper, an
 /// argument is assumed to write.
 const WALK_MAX: u32 = 64;
+// A `switch` on a `str` of at least this many plain literals dispatches on their lengths and bytes
+// (`Lower::str_dispatch`).
+const STR_DISPATCH_MIN: usize = 4;
+
+// The bytes in source range `r` (`Lower::plain_str`).
+const fn span_len(r: (u32, u32)) u32 {
+    return r.1 - r.0;
+}
 
 /// One instance-env binding for substitution-aware lowering: generic param decl `(pm, pnode)`
 /// resolves to pool type `(am, at)` (a copy of the backend demand chain, innermost last).
@@ -10183,6 +10191,10 @@ extend Lowerer {
             }
             self.avput(blocks);
         }
+        if ncase == 0 && self.str_dispatch(t, cx, &n, pl, vpl, cache, armb, cont, sp) {
+            self.avput(sw);
+            return;
+        }
         for e in 0..n.edge_len {
             if ncase != 0 && (sw[e as usize] == 1 || e == dp) {
                 continue;
@@ -10278,6 +10290,228 @@ extend Lowerer {
             self.emit_tree(t, cx, t.edges.at((n.edge_start + dp) as usize).child, vpl, cache, armb, cont, sp);
         } else {
             self.seal(ir::term0(ir::TM_UNREACHABLE, sp), cont);
+        }
+    }
+
+    // The source range of the bytes of string pattern `node` when it is a plain string literal without
+    // escapes (`"fn"`), else None.
+    fn plain_str(self: &mut Self, node: NodeId) Option<(u32, u32)> {
+        let lit = if self.f.node(node).kind == NodeKind::NODE_PATTERN_LITERAL {
+            self.f.node(node).as_data.single.value
+        } else {
+            node
+        };
+        if self.f.node(lit).kind != NodeKind::NODE_LITERAL || self.f.wide_lit(lit) != null {
+            return None;
+        }
+        let l = unsafe self.f.node(lit).as_data.literal;
+        let raw = self.src.slice(l.raw.start as usize, l.raw.end as usize);
+        if l.token_type != tt::TokenType::StringLiteral || l.seg || raw.len() < 2 || raw.byte_at(0) != b'"' || raw.byte_at(
+            raw.len() - 1,
+        ) != b'"' || raw.find_byte(b'\\') >= 0 {
+            return None;
+        }
+        return Some((l.raw.start + 1, l.raw.end - 1));
+    }
+
+    // String test node `n` of place `pl` (a `str`) of at least STR_DISPATCH_MIN plain literals (`plain_str`):
+    // its length picks the literals of that length, a byte where they differ most picks among those,
+    // and one comparison tests the one left (Roslyn's length-based string switch). Each edge's child
+    // follows, then the default's. Whether it did; else nothing changed.
+    fn str_dispatch(
+        self: &mut Self,
+        t: &pat::DecisionTree,
+        cx: &pat::PatCx,
+        n: &pat::DtNode,
+        pl: ir::PlaceId,
+        vpl: ir::PlaceId,
+        cache: &mut Vector<u32>,
+        armb: &Vector<u32>,
+        cont: ir::BlockId,
+        sp: tok::Span,
+    ) bool {
+        let ne = n.edge_len as usize;
+        let pty = self.body.places.at(pl as usize).ty;
+        let y = *self.f.ty(pty);
+        if ne < STR_DISPATCH_MIN || y.kind != TypeKind::TYPE_STRUCT || !vd_is(
+            self.view_decls().v_str,
+            y.as_data.decl,
+            y.module,
+        ) {
+            return false;
+        }
+        let mut lits = Vector::<(u32, u32)>::new();
+        let mut nodes = Vector::<NodeId>::new();
+        for e in 0..ne {
+            let ep = *cx.pats.at(t.edges.at(n.edge_start as usize + e).pat as usize);
+            if ep.kind != pat::PC_OPAQUE {
+                return false;
+            }
+            switch self.plain_str(ep.node) {
+                Some(v) => lits.push(v),
+                None => {
+                    return false;
+                },
+            }
+            nodes.push(ep.node);
+        }
+        // The edges by length, in edge order within one (an insertion sort: a switch has few arms);
+        // each length's first in `starts`.
+        let mut order = Vector::<u32>::new();
+        for e in 0..ne {
+            let mut q = order.len();
+            while q > 0 && span_len(lits[order[q - 1] as usize]) > span_len(lits[e]) {
+                q -= 1;
+            }
+            order.insert(q, e as u32);
+        }
+        let mut starts = Vector::<usize>::new();
+        for q in 0..ne {
+            if q == 0 || span_len(lits[order[q] as usize]) != span_len(lits[order[q - 1] as usize]) {
+                starts.push(q);
+            }
+        }
+        starts.push(ne);
+        let mut hits = Vector::<ir::BlockId>::new();
+        for _ in 0..ne {
+            hits.push(self.open_block());
+        }
+        let dflt = self.open_block();
+        let ut = Ast::builtin(BuiltinType::BT_USIZE);
+        let lp = self.len_temp(pl, sp);
+        // A test of the length per length, in a chain; each length's literals after its test.
+        let nl = starts.len() - 1;
+        for g in 0..nl {
+            let len = span_len(lits[order[starts[g]] as usize]);
+            let kl = self.kop(ir::CK_INT, ut, len, sp);
+            let c = self.eq_test(lp, kl, sp);
+            let group = self.open_block();
+            let next = if g + 1 < nl {
+                self.open_block()
+            } else {
+                hits[0]
+            };
+            let miss = if g + 1 < nl {
+                next
+            } else {
+                dflt
+            };
+            self.branch_on(c, group, miss, group, sp);
+            self.str_group(&lits, &nodes, &order, starts[g], starts[g + 1], pl, &hits, dflt, next, sp);
+        }
+        for e in 0..ne {
+            let next = if e + 1 < ne {
+                hits[e + 1]
+            } else {
+                dflt
+            };
+            self.emit_tree(t, cx, t.edges.at(n.edge_start as usize + e).child, vpl, cache, armb, next, sp);
+        }
+        if n.default_child != pat::P_NONE {
+            self.emit_tree(t, cx, n.default_child, vpl, cache, armb, cont, sp);
+        } else {
+            self.seal(ir::term0(ir::TM_UNREACHABLE, sp), cont);
+        }
+        return true;
+    }
+
+    // `str_dispatch`'s tests of the literals `order[from..to]` of one length (`lits`, their patterns
+    // `nodes`, both by edge), the cursor in the block their length enters: with several, a switch on the
+    // byte where most differ, then per value of it a comparison with each literal of it, each into its
+    // edge's `hits` block, else `dflt`. The cursor ends in `next`.
+    fn str_group(
+        self: &mut Self,
+        lits: &Vector<(u32, u32)>,
+        nodes: &Vector<NodeId>,
+        order: &Vector<u32>,
+        from: usize,
+        to: usize,
+        pl: ir::PlaceId,
+        hits: &Vector<ir::BlockId>,
+        dflt: ir::BlockId,
+        next: ir::BlockId,
+        sp: tok::Span,
+    ) {
+        let len = span_len(lits[order[from] as usize]) as usize;
+        // The byte where the literals take the most values (the first such); none for one literal.
+        let mut at: usize = 0;
+        let mut most: usize = 1;
+        for p in 0..ast::pick(to - from > 1, len, 0usize) {
+            let mut seen = [false; 256];
+            let mut k: usize = 0;
+            for q in from..to {
+                let v = self.src.byte_at(lits[order[q] as usize].0 as usize + p) as usize;
+                if !seen[v] {
+                    seen[v] = true;
+                    k += 1;
+                }
+            }
+            if k > most {
+                most = k;
+                at = p;
+            }
+        }
+        let mut vals = Vector::<u8>::new();
+        let mut heads = Vector::<ir::BlockId>::new();
+        if most > 1 {
+            for q in from..to {
+                let v = self.src.byte_at(lits[order[q] as usize].0 as usize + at);
+                if !vals.contains(&v) {
+                    vals.push(v);
+                    heads.push(self.open_block());
+                }
+            }
+            let bt = Ast::builtin(BuiltinType::BT_U8);
+            let bp = self.place_project(
+                pl,
+                ir::Projection { kind: ir::PJ_INDEX_CONST, data: at as u32, sub: NODE_NONE, ty: bt },
+            );
+            let mut tm = ir::term0(ir::TM_SWITCH, sp);
+            tm.a = self.copy_op(bp);
+            tm.sw_start = self.body.switch_pool.len() as u32;
+            for x in 0..vals.len() {
+                self.body.switch_pool.push(vals[x] as u64 << 32 | heads[x] as u64);
+            }
+            tm.sw_len = vals.len() as u32;
+            tm.t0 = dflt;
+            self.seal(tm, heads[0]);
+        } else {
+            vals.push(0);
+        }
+        // Per value (one value: all), its literals' comparisons in a chain from the cursor.
+        for x in 0..vals.len() {
+            let mut left: usize = 0;
+            for q in from..to {
+                left += (most <= 1 || self.src.byte_at(lits[order[q] as usize].0 as usize + at) == vals[x]) as usize;
+            }
+            for q in from..to {
+                let e = order[q] as usize;
+                if most > 1 && self.src.byte_at(lits[e].0 as usize + at) != vals[x] {
+                    continue;
+                }
+                left -= 1;
+                let val = if self.f.node(nodes[e]).kind == NodeKind::NODE_PATTERN_LITERAL {
+                    self.f.node(nodes[e]).as_data.single.value
+                } else {
+                    nodes[e]
+                };
+                let lop = self.lower_expr(val);
+                if lop == ir::IR_NONE {
+                    return;
+                }
+                let c = self.eq_test(pl, lop, sp);
+                // The last literal of a value misses into the default, the cursor on to the next value's
+                // block, or `next`.
+                let (miss, to_b) = if left != 0 {
+                    let b = self.open_block();
+                    (b, b)
+                } else if x + 1 < vals.len() {
+                    (dflt, heads[x + 1])
+                } else {
+                    (dflt, next)
+                };
+                self.branch_on(c, hits[e], miss, to_b, sp);
+            }
         }
     }
 

@@ -75,6 +75,10 @@ pub(package) struct Isa {
     /// An access may step its base register by a constant (arm64's post-indexed forms), so a loop's
     /// counted addresses become pointers it steps: `lir::ir::Package::postinc`.
     pub(package) post_index: bool,
+    /// A 32-bit operation clears its register's bits above and an address takes no zero-extended 32-bit
+    /// index (x86-64), so a loop's 32-bit counter that an address reads extended is carried extended:
+    /// `lir::ir::Package::wide_ivs`.
+    pub(package) wide_counters: bool,
     /// The largest aggregate a call passes by value through a copy the backend makes (in registers, or
     /// on the stack), so the caller may pass the address of any bytes equal to it
     /// (`lir::ir::Package::arg_copy`): x86-64 copies each one (but under Microsoft x64, `CallConv.arg_copy`),
@@ -367,6 +371,7 @@ pub(package) const ISAS: [Isa; 3] = [
         vector_ucmp: false,
         ccmp: false,
         post_index: false,
+        wide_counters: true,
         arg_copy: 0xFFFFFFFF,
         vector_copies: 4,
         vector_accs: 8,
@@ -423,6 +428,7 @@ pub(package) const ISAS: [Isa; 3] = [
         vector_ucmp: true,
         ccmp: true,
         post_index: true,
+        wide_counters: false,
         arg_copy: 16,
         vector_copies: 2,
         vector_accs: 16,
@@ -479,6 +485,7 @@ pub(package) const ISAS: [Isa; 3] = [
         vector_ucmp: true,
         ccmp: false,
         post_index: false,
+        wide_counters: false,
         arg_copy: 0,
         vector_copies: 2,
         vector_accs: 8,
@@ -854,6 +861,7 @@ const UNKNOWN_ISA: Isa = Isa {
     vector_ucmp: true,
     ccmp: false,
     post_index: false,
+    wide_counters: false,
     arg_copy: 0,
     vector_copies: 4,
     vector_accs: 0,

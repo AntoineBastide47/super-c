@@ -100,7 +100,9 @@ extern "C" {
     fn fmaf(x: f32, y: f32, z: f32) f32;
 
     // The runtime traps: print `panic: <msg>` (or `panic: <head><tail>`), abort.
+    @noreturn
     fn __sc_panic_str(msg: *const u8, len: usize) void;
+    @noreturn
     fn __sc_panic_str2(head: *const u8, hlen: usize, tail: *const u8, tlen: usize) void;
 }
 
@@ -129,6 +131,7 @@ extern "C" {
 @noreturn
 @cold
 @no_const
+@always_inline
 pub fn panic(msg: str) {
     unsafe __sc_panic_str(msg.ptr(), msg.len());
 }
@@ -139,6 +142,7 @@ pub fn panic(msg: str) {
 @noreturn
 @cold
 @no_const
+@always_inline
 pub fn panic_parts(head: str, tail: str) {
     unsafe __sc_panic_str2(head.ptr(), head.len(), tail.ptr(), tail.len());
 }

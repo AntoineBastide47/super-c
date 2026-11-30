@@ -2603,6 +2603,10 @@ pub(package) struct Package {
     /// Whether the native backend's accesses step their base (`target::table::Isa::post_index`): the
     /// loops' counted addresses become pointers (`lir::loops::pointer_ivs`).
     pub(package) postinc: bool,
+    /// Whether the native backend's 32-bit operations clear the bits above and its addresses take no
+    /// zero-extended 32-bit index (`target::table::Isa::wide_counters`): a loop's 32-bit counter that an
+    /// address reads extended is carried extended (`lir::loops::wide_ivs`).
+    pub(package) wide_ivs: bool,
     /// The largest aggregate argument the native backend passes by value through a copy of its own
     /// (`target::table::Isa::arg_copy`): the optimizer passes the source of a copy into such an argument
     /// in place of the copy.
@@ -2830,6 +2834,7 @@ extend Package {
             vucmp: true,
             ccmp: true,
             postinc: false,
+            wide_ivs: false,
             arg_copy: 0,
             ret_regs: 16,
             c_ret_regs: 16,
@@ -2903,7 +2908,7 @@ extend Package {
     }
 
     // The id of spelling `s`, with the per-name tables grown to cover it.
-    fn name(self: &mut Self, s: str) u32 {
+    pub(package) fn name(self: &mut Self, s: str) u32 {
         let id = self.names.intern(s);
         while self.sym_of.len() <= id as usize {
             self.file_of.push(0);
@@ -3549,4 +3554,81 @@ lemma shd_holds(hi: u64, lo: u64, m: u64)
 {
     // The zero count apart: one proof per case.
     if m == 0 {} else {}
+}
+
+/// The training runs' block counts `text` (`SC_PROFILE_USE`) by function: lines `name<TAB>count`
+/// (`SC_BLOCK_COUNTS`: the function ran) or `name<TAB>c0 c1 ..` (`SC_BLOCK_PROFILE`: the executions of
+/// each of its Core IR blocks), of one run or of several appended. Keyed by the name's hash (`ast::fnv`;
+/// a wrong match only moves code), also past the name's first `__`: the counting build's runtime imports
+/// modules of its own, so it may prefix the names of a program of one module, which a build without it
+/// spells bare. A function's block counts add up over its lines; a line of one count gives none, and a
+/// line that is not counts is no line.
+pub(package) fn profile_parse(text: str) Map<u64, Vector<u64>> {
+    let mut out = Map::<u64, Vector<u64>>::new();
+    let mut at: usize = 0;
+    // Each step takes one line.
+    while at < text.len() {
+        let rest = text.slice(at, text.len());
+        let nl = rest.find_byte(b'\n');
+        let line = if nl < 0 {
+            rest
+        } else {
+            rest.slice(0, nl as usize)
+        };
+        at += line.len() + 1;
+        let tab = line.find_byte(b'\t');
+        if tab <= 0 {
+            continue;
+        }
+        let f = line.slice(tab as usize + 1, line.len());
+        let mut cs = Vector::<u64>::new();
+        let mut v: u64 = 0;
+        let mut digits = false;
+        let mut ok = f.len() != 0;
+        for k in 0..f.len() {
+            let ch = f.byte_at(k);
+            if ch >= b'0' && ch <= b'9' {
+                v = v.saturating_mul(10).saturating_add(ch - b'0');
+                digits = true;
+            } else if ch == b' ' && digits {
+                cs.push(v);
+                v = 0;
+                digits = false;
+            } else {
+                ok = false;
+            }
+        }
+        if !ok || !digits {
+            continue;
+        }
+        cs.push(v);
+        if cs.len() == 1 {
+            cs.clear();
+        }
+        let name = line.slice(0, tab as usize);
+        profile_add(&mut out, ast::fnv(name), &cs);
+        let cut = name.find("__");
+        if cut > 0 {
+            profile_add(&mut out, ast::fnv(name.slice(cut as usize + 2, name.len())), &cs);
+        }
+    }
+    return out;
+}
+
+// Add the block counts `cs` of a line of function `h` to its counts in `m` (`profile_parse`).
+fn profile_add(m: &mut Map<u64, Vector<u64>>, h: u64, cs: &Vector<u64>) {
+    switch m.get_mut(&h) {
+        Some(v) => {
+            if v.len() == 0 {
+                *v = cs.clone();
+            } else if v.len() == cs.len() {
+                for k in 0..cs.len() {
+                    v.set(k, v[k].saturating_add(cs[k]));
+                }
+            }
+        },
+        None => {
+            m.insert(h, cs.clone());
+        },
+    }
 }

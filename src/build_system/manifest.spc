@@ -96,8 +96,9 @@ pub(package) const CG_CONTRACT_CHECKS: u64 = 1048576;
 /// whose contracts are neither proved nor, without `-fcontract-checks`, checked.
 pub(package) const CG_NO_PROVE: u64 = 2097152;
 /// Each function counts the executions of its Core IR blocks, and the program writes the counts at its
-/// exit (`-fblock-counts`, a native build's measurement of its own work): a 64-bit counter per function
-/// (`lir::lower`), the registry of all of them (`Lower::count_registry`) and the writer `std::rt::counts`.
+/// exit (`-fblock-counts`, a native build's measurement of its own work, and the training run of a build
+/// that `SC_PROFILE_USE` guides): a 64-bit counter per Core IR block (`lir::lower`), the registry of all of
+/// them (`Lower::count_registry`) and the writer `std::rt::counts`.
 pub(package) const CG_BLOCK_COUNTS: u64 = 4194304;
 /// The link keeps one copy of identical functions whose address nothing takes (`-ffold-functions`, `link_fold`:
 /// LLD's `--icf=safe`), with the sections that make functions its parts.

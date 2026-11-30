@@ -7395,6 +7395,10 @@ extend Gen {
         let sig = t.b;
         let np = b.pool[sig as usize];
         let rt = b.pool[sig as usize + 2];
+        // A call that does not return, of constant arguments: one call of the object's thunk for them.
+        if self.const_call(i, t) {
+            return true;
+        }
         self.call_layout(t);
         self.clob = ~0u64;
         let tpl = if t.op == O_CALL {
@@ -9383,6 +9387,109 @@ extend Gen {
         let th = self.panic_thunk(text);
         self.reloc(a::R_BRANCH26, th, 0);
         self.emit(a::bl(0));
+    }
+
+    // Call `i` (`t`) of no result in a rare block (a failure path), of 1 to 8 32- or 64-bit integer or
+    // pointer arguments each a constant or the address of a symbol `sym_addr` reaches by ADRP and ADD (the
+    // arguments `panic_parts` and `panic` pass `__sc_panic_str2` and `__sc_panic_str`): one BL of the
+    // object's thunk of the callee and those arguments (`const_thunk`), as `panic_text`; the callee
+    // returns, if it does, to the site. Whether it did.
+    fn const_call(self: &mut Self, i: u32, t: Inst) bool {
+        let b = self.cr.b();
+        let bk = b.blocks[self.cr.lv.def_blk[i as usize] as usize];
+        let np = b.pool[t.b as usize];
+        if t.op != O_CALL || b.pool[t.b as usize + 2] != T_NONE as u32 || (bk.flags & BLOCK_RARE) == 0 || np == 0 || np > 8 || (b.pool[t.b as usize + 1] & SIG_VARIADIC) != 0 {
+            return false;
+        }
+        let p = unsafe &*self.pkg;
+        let mut key = format("__sc_ct.{}", self.osym_of(t.a));
+        for k in 0..np {
+            let pt = b.pool[(t.b + 3 + k) as usize];
+            let v = b.pool[(t.c + k) as usize];
+            let mut u: u64 = 0;
+            // 32- and 64-bit values: a narrower one takes the ABI's extension.
+            if (pt & AGG) != 0 || pt as u8 != T_I32 && pt as u8 != T_I64 && pt as u8 != T_PTR {
+                return false;
+            }
+            if self.cr.const_of(v, &mut u) {
+                key.format_into(".k{}", u & mask_of(type_bits(pt as u8, 8)));
+                continue;
+            }
+            if v == VNONE || (v & (VPARAM | VFLAG)) != 0 || b.insts[v as usize].op != O_SYMADDR {
+                return false;
+            }
+            let st = b.insts[v as usize];
+            let ps = p.syms[b.syms[st.a as usize] as usize];
+            if ps.kind == SK_TLS || ps.ext || self.got_global(ps) {
+                return false;
+            }
+            key.format_into(".s{}+{}", self.osym_of(st.a), (st.b as i32) as i64);
+        }
+        let th = self.const_thunk(t, &key);
+        self.call_layout(t);
+        self.spill_for_call();
+        self.reloc(a::R_BRANCH26, th, 0);
+        self.emit(a::bl(0));
+        return true;
+    }
+
+    // The object's thunk `nm` of call `t` (`const_call`), local, in the cold text, made on its first use:
+    // each argument register its constant (MOVZ and MOVK) or its symbol's address (ADRP, ADD), then a
+    // branch to the callee, which keeps the site's return address in x30.
+    fn const_thunk(self: &mut Self, t: Inst, nm: &String) u32 {
+        let have = self.cr.obj().sym(nm.as_str());
+        if self.cr.obj().syms[have as usize].sec != ob::NOSEC {
+            return have;
+        }
+        let b = self.cr.b();
+        let np = b.pool[t.b as usize];
+        let callee = self.osym_of(t.a);
+        let mut ws = Vector::<u32>::new();
+        let mut rl = Vector::<CRel>::new();
+        for k in 0..np {
+            let pt = b.pool[(t.b + 3 + k) as usize] as u8;
+            let v = b.pool[(t.c + k) as usize];
+            let mut u: u64 = 0;
+            if self.cr.const_of(v, &mut u) {
+                let x = u & mask_of(type_bits(pt, 8));
+                ws.push(a::movw(true, 2, k, (x & 0xFFFF) as u32, 0));
+                for h in 1..4u32 {
+                    let part = x >> (16 * h) as u64 & 0xFFFF;
+                    if part != 0 {
+                        ws.push(a::movw(true, 3, k, part as u32, h));
+                    }
+                }
+                continue;
+            }
+            let st = b.insts[v as usize];
+            let os = self.osym_of(st.a);
+            let add = (st.b as i32) as i64;
+            rl.push(CRel { at: ws.len() as u32, kind: a::R_PAGE21, sym: os, addend: add });
+            ws.push(a::adr(true, k as u8, 0));
+            rl.push(CRel { at: ws.len() as u32, kind: a::R_PAGEOFF12, sym: os, addend: add });
+            ws.push(a::add_imm(true, k as u8, k as u8, 0));
+        }
+        rl.push(CRel { at: ws.len() as u32, kind: a::R_BRANCH26, sym: callee, addend: 0 });
+        ws.push(a::b(0));
+        let cold = self.cold_text();
+        let o = self.cr.obj();
+        let th = have;
+        let named = o.named(cold, true);
+        let sec = ast::pick(named == ob::NOSEC, ob::S_TEXT, named);
+        let size = 4 * ws.len() as u32;
+        let at = o.define(th, sec, 2, size, ob::SF_FUNC);
+        o.put_words(sec, &ws);
+        for q in 0..rl.len() {
+            o.reloc(sec, rl[q].kind, at as u32 + 4 * rl[q].at, rl[q].sym, rl[q].addend);
+        }
+        // No frame: the return address stays in x30.
+        if self.elf {
+            let none = Vector::<u32>::new();
+            leaf_rules(o, th, size, &none, &none, 0, 0);
+        } else {
+            o.frames.push(ob::OFrame { sym: th, size: size, cfi_at: 0, cfi_len: 0, compact: 0x02000000, off: 0 });
+        }
+        return th;
     }
 
     // The object's thunk of the panic with `text` (`__sc_pk.<the message's symbol>`, local, in the cold

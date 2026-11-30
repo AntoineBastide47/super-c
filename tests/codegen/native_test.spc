@@ -27009,3 +27009,160 @@ int main(void) {
 )";
     assert_eq(run_x64_feature(lir, drv, "avx2", 0), 0);
 }
+
+// Shifts whose count is a mask to the width that an extension or truncation then widens or narrows: the
+// shift reads the count's register, whose bits past the mask the hardware ignores.
+@test
+fn extended_shift_masks_run() {
+    if !cli::has_cc() {
+        return; // a C driver links it
+    }
+    let lir = M"(lir ptr 8
+sym @shl64 fn global
+sym @shr64 fn global
+sym @sar32 fn global
+fn @shl64
+  sig (i64, i32) -> i64
+b0(v0: i64, v1: i32):
+  v2 = iconst.i32 63
+  v3 = and.i32 v1, v2
+  v4 = zext.i64 v3
+  v5 = shl.i64 v0, v4
+  ret v5
+fn @shr64
+  sig (i64, i8) -> i64
+b0(v0: i64, v1: i8):
+  v2 = iconst.i8 127
+  v3 = and.i8 v1, v2
+  v4 = sext.i64 v3
+  v5 = lshr.i64 v0, v4
+  ret v5
+fn @sar32
+  sig (i32, i64) -> i32
+b0(v0: i32, v1: i64):
+  v2 = iconst.i64 31
+  v3 = and.i64 v1, v2
+  v4 = trunc.i32 v3
+  v5 = ashr.i32 v0, v4
+  ret v5
+)";
+    let drv = M"(#include <stdint.h>
+int64_t shl64(int64_t, int32_t);
+int64_t shr64(int64_t, int8_t);
+int32_t sar32(int32_t, int64_t);
+int main(void) {
+  if (shl64(3, 70) != 3ll << 6) return 1;
+  if (shl64(1, 63) != (int64_t)(1ull << 63)) return 2;
+  if (shl64(5, -1) != (int64_t)(5ull << 63)) return 3;
+  if (shr64(-1, 65) != (int64_t)(~0ull >> 1)) return 4;
+  if (shr64(256, -128) != 256) return 5;
+  if (sar32(-64, 0x100000004ll) != -4) return 6;
+  if (sar32(1 << 30, 30) != 1) return 7;
+  return 0;
+}
+)";
+    assert_eq(run_native(lir, drv), 0);
+    assert_eq(run_wasm(lir, drv), 0);
+}
+
+// A loop counter carried extended (`lir::loops::wide_ivs`), whose extension is its 32-bit step's result
+// (`lv::FOLD_ZX32`): the sums of every stride.
+@test
+fn extended_counters_run() {
+    if !cli::has_cc() {
+        return; // a C driver links it
+    }
+    let lir = M"(lir ptr 8
+sym @strided fn global
+fn @strided
+  sig (ptr, i32, i32) -> i64
+b0(v0: ptr, v1: i32, v2: i32):
+  v3 = iconst.i32 0
+  v4 = iconst.i64 0
+  v5 = icmp.ne v1, v3
+  br v5, b1(v4, v4), b3
+b1(v6: i64, v7: i64):
+  v8 = trunc.i32 v6
+  v9 = ptradd v0, v6 * 8
+  v10 = load.i64 v9 align 3
+  v11 = add.i64 v7, v10
+  v12 = add.i32 v8, v2
+  v13 = icmp.ult v12, v1
+  v14 = zext.i64 v12
+  br v13, b1(v14, v11), b2(v11)
+b2(v15: i64):
+  ret v15
+b3:
+  ret v4
+)";
+    let drv = M"(#include <stdint.h>
+int64_t strided(const int64_t *, uint32_t, uint32_t);
+int main(void) {
+  int64_t a[64];
+  for (int i = 0; i < 64; i++) a[i] = i * 3 + 1;
+  for (uint32_t n = 0; n < 64; n++) {
+    for (uint32_t k = 1; k < 9; k++) {
+      int64_t s = 0;
+      for (uint32_t i = 0; i < n; i += k) s += a[i];
+      if (strided(a, n, k) != s) return 1;
+    }
+  }
+  /* A stride past the end: one element. */
+  if (strided(a, 0x40, 0xFFFFFFF0u) != a[0]) return 2;
+  return 0;
+}
+)";
+    // The form is a 64-bit target's (`Package.wide_ivs`): no wasm32 run.
+    assert_eq(run_native(lir, drv), 0);
+}
+
+// A call of a rare block whose arguments are constants and a symbol address runs through the object's
+// thunk (`const_call`): the callee gets the arguments and returns to the site, and a value live across
+// the call keeps its value.
+@test
+fn thunked_calls_run() {
+    if !cli::has_cc() {
+        return; // a C driver links it
+    }
+    let lir = M"(lir ptr 8
+sym @site fn global
+sym @note fn global
+sym @msg data local
+data @msg size 4 align 0 ro bytes 61626364
+fn @site
+  sig (i64, i64) -> i64
+b0(v0: i64, v1: i64):
+  v2 = iconst.i64 0
+  v3 = icmp.eq v0, v2
+  br v3, b1, b2
+b1: unlikely
+  v4 = symaddr @msg
+  v5 = iconst.i64 4
+  v6 = iconst.i64 -9
+  call @note(v4, v5, v6) : (ptr, i64, i64) -> void
+  v7 = mul.i64 v1, v1
+  ret v7
+b2:
+  v8 = add.i64 v0, v1
+  ret v8
+)";
+    let drv = M"(#include <stdint.h>
+#include <string.h>
+int64_t site(int64_t, int64_t);
+static const char *seen;
+static int64_t n, k;
+void note(const char *m, int64_t a, int64_t b) {
+  seen = m;
+  n = a;
+  k = b;
+}
+int main(void) {
+  if (site(2, 5) != 7 || seen != 0) return 1;
+  if (site(0, 6) != 36) return 2;
+  if (seen == 0 || memcmp(seen, "abcd", 4) != 0 || n != 4 || k != -9) return 3;
+  return 0;
+}
+)";
+    assert_eq(run_native(lir, drv), 0);
+    assert_eq(run_wasm(lir, drv), 0);
+}

@@ -4391,6 +4391,45 @@ fn obj_as_uncached(root: str, m: str) bool {
     return warm.len() != 0 && r.ok() && warm.equals(&cold);
 }
 
+// A dyn call of an interface of one conformance checks for that type's table (`CEmit::sole_slot`), and its
+// section logs the interface's conformances (`tuc::method_surface`): a conformance added in a module the
+// caller's module does not import compiles the caller again, and its objects are the uncached build's.
+// The table of a replayed module's erasure gets its methods back: its instance shard is made again.
+@test
+fn tu_cache_follows_the_conformances_a_dyn_call_reads() {
+    let p = cli::proj_new();
+    let ci = "import shape;\n\npub struct Ci {\n    pub r: u64,\n}\n";
+    let conf = "\nextend Ci as shape::Shape {\n    pub fn area(self: &Self) u64 {\n        return self.r + 1;\n    }\n}\n";
+    let head = "import ci;\nimport sq;\nimport user;\n\nfn main() i32 {\n    let s = sq::Sq { s: 3 };\n    let c = ci::Ci { r: 20 };\n";
+    p.mkfile("build.toml", "bin = \"bin\"\nroot = \"src/main.spc\"\n");
+    p.mkfile("src/shape.spc", "pub interface Shape {\n    fn area(self: &Self) u64;\n}\n");
+    p.mkfile(
+        "src/user.spc",
+        "import shape;\n\n@noinline\npub fn total(d: &dyn shape::Shape) u64 {\n    return d.area();\n}\n",
+    );
+    p.mkfile(
+        "src/sq.spc",
+        "import shape;\n\npub struct Sq {\n    pub s: u64,\n}\n\nextend Sq as shape::Shape {\n    pub fn area(self: &Self) u64 {\n        return self.s * self.s;\n    }\n}\n\npub fn erased(s: &Sq) &dyn shape::Shape {\n    return s;\n}\n",
+    );
+    p.mkfile("src/ci.spc", ci);
+    p.mkfile("src/main.spc", format("{}    return (user::total(sq::erased(&s)) + c.r) as i32;\n}}\n", head).as_str());
+    let root = p.dir();
+    assert(cli::superc_in(root, "build -o bin").ok(), "the first build");
+    assert_eq(p.run_bin(), 29);
+    p.mkfile("src/ci.spc", format("{}{}", ci, conf).as_str());
+    p.mkfile(
+        "src/main.spc",
+        format("{}    return (user::total(sq::erased(&s)) + user::total(&c)) as i32;\n}}\n", head).as_str(),
+    );
+    let r = cli::superc_env_in(root, "SC_NATIVE_STATS", "1", "build -o bin");
+    if !(r.ok() && r.out_shows("native: user native") && r.out_shows("native: sq replayed")) {
+        r.show();
+    }
+    assert(r.ok() && r.out_shows("native: user native") && r.out_shows("native: sq replayed"), "user compiles again");
+    assert_eq(p.run_bin(), 30);
+    assert(obj_as_uncached(root, "user"), "user's object is the uncached build's");
+}
+
 // The per-TU cache keys a module on the shapes of the modules it imports (their text outside the bodies
 // only calls read), and its section lists the functions its bodies call with what it read of each
 // (`tuc::dep_hash`): a body the Core IR inliner copied, the parameters a callee keeps. An edit of such a
@@ -13681,6 +13720,107 @@ const fn block_count(text: str, name: str) (u64, u32) {
         }
     }
     return (sum, n);
+}
+
+// An error path the optimizer moves to a cold function of its own (`lopt::outline_cold`) runs as it did:
+// the warm path returns its value, and the error path prints its message and panics.
+@test
+fn an_outlined_error_path_runs() {
+    let p = cli::proj_new();
+    p.mkfile(
+        "main.spc",
+        M"(import std::platform::env;
+
+@noinline
+fn pick(v: &Vector<u64>, i: usize) u64 {
+    if i >= v.len() {
+        let msg = format("index {} past the end of a vector of {} items", i, v.len());
+        eprintln("{}", msg.as_str());
+        panic("bad index");
+    }
+    return v[i] * 3;
+}
+
+fn main() i32 {
+    let n = env::get("AT").unwrap().unwrap().as_str().parse_i64().unwrap() as usize;
+    let mut v = Vector::<u64>::new();
+    for k in 0..10u64 {
+        v.push(k);
+    }
+    return pick(&v, n) as i32;
+}
+)",
+    );
+    let r = p.native_build("--profile=release", "main.spc");
+    if !r.ok() {
+        r.show();
+    }
+    assert(r.ok(), "the program builds");
+    assert_eq(p.run_bin_env("AT=3 ").exit, 9);
+    let bad = p.run_bin_env("AT=12 ");
+    if !(bad.exit != 0 && bad.out_has("index 12 past the end of a vector of 10 items") && bad.out_has("bad index")) {
+        bad.show();
+    }
+    assert(
+        bad.exit != 0 && bad.out_has("index 12 past the end of a vector of 10 items") && bad.out_has("bad index"),
+        "the error path",
+    );
+    p.free();
+}
+
+// A `-fblock-counts` program also appends each block's executions to the file $SC_BLOCK_PROFILE names, and
+// a build that reads that profile (`SC_PROFILE_USE`) marks the blocks the run never entered unlikely
+// (`Lower::profile_blocks`), here one that calls a function that ran, and keeps the program's result.
+@test
+fn a_block_profile_marks_the_blocks_a_run_never_entered() {
+    let p = cli::proj_new();
+    p.mkfile(
+        "main.spc",
+        M"(import std::platform::env;
+
+@noinline
+fn mix(x: u64) u64 {
+    return x * 31 + 7;
+}
+
+@noinline
+fn pick(n: u64) u64 {
+    let mut r = mix(n);
+    if n > 1000 {
+        r = mix(r) + mix(n + 1);
+    }
+    return r;
+}
+
+fn main() i32 {
+    let n = env::get("TURNS").unwrap().unwrap().as_str().parse_i64().unwrap() as u64;
+    let mut s: u64 = 0;
+    for i in 0..n {
+        s += pick(i);
+    }
+    return (s % 7) as i32;
+}
+)",
+    );
+    let r = p.native_build("--profile=release -fblock-counts", "main.spc");
+    if !r.ok() {
+        r.show();
+    }
+    assert(r.ok(), "the counted program builds");
+    let root = p.dir();
+    let prof = format("{}/prof.txt", root);
+    let run = p.run_bin_env(format("TURNS=10 SC_BLOCK_PROFILE={} ", prof.as_str()).as_str());
+    let text = cli::read_text(&prof);
+    let at = text.as_str().find("main__pick\t");
+    assert(at >= 0 && text.as_str().slice(at as usize, text.len()).find(" 0") >= 0, text.as_str());
+    let env = format("{} SC_LIR_PRINT=pick", prof.as_str());
+    let u = cli::superc_env_in(root, "SC_PROFILE_USE", &env, "build --profile=release --out-dir=used main.spc -o bin");
+    if !u.ok() {
+        u.show();
+    }
+    assert(u.ok() && u.text().contains(": unlikely"), "a block the run never entered is unlikely");
+    assert_eq(p.run_bin_env("TURNS=10 ").exit, run.exit);
+    p.free();
 }
 
 // A `-fblock-counts` program appends each function's Core IR block executions at exit to the file

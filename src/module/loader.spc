@@ -7426,13 +7426,29 @@ extend Package {
 
     // The interface the extend of `row` (module << 32 | extend node) conforms its target to, node
     // NONE for a plain extend.
-    fn ext_iface(self: &Self, row: u64) DefId {
+    pub(package) fn ext_iface(self: &Self, row: u64) DefId {
         let a = self.module_ast_const((row >> 32) as ModuleId);
         let ip = unsafe (*a).ext(row as NodeId).extend_def.interface_type;
         if ip == NODE_NONE {
             return DefId { module: 0, node: NODE_NONE };
         }
         return unsafe (*a).resolution_def(ip);
+    }
+
+    /// The one written conformance to interface `iface` (`module << 32 | extend node`) when the package
+    /// has exactly one, once its metadata is built (`ensure_sigs`); else `u64::MAX`.
+    pub(package) fn sole_conformance(self: &Self, iface: DefId) u64 {
+        if !self.idx().sigs_built {
+            return u64::MAX;
+        }
+        return switch self.idx().conf_of.get(&skey_mix(0, iface.module as u64 << 32 | iface.node as u64)) {
+            Some(v) => if (*v & 0xFFFFFFFFu64) - (*v >> 32) == 1 {
+                self.idx().confs[(*v >> 32) as usize]
+            } else {
+                u64::MAX
+            },
+            None => u64::MAX,
+        };
     }
 
     /// The signature metadata for fn decl (m, node), or null when none is recorded.

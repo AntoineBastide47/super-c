@@ -52,6 +52,17 @@ const MANY: u32 = 0xFFFFFFFE;
 
 // `agg_params` follows an entry parameter through at most this many edges (copies inside copies).
 const AGG_ROUNDS: u32 = 4;
+
+// `coalesce_checks` reads at most this many checks after the first, of index offsets below COALESCE_OFFSET.
+const COALESCE_BLOCKS: usize = 16;
+const COALESCE_OFFSET: u64 = 1u64 << 32;
+// `coalesce_checks` follows at most this many of the chain's parameters.
+const COALESCE_PARAMS: usize = 64;
+// `clone_checks` takes chains of CLONE_CHECKS to CLONE_CHECKS_MAX checks (RyuJIT's MIN_CHECKS_PER_GROUP is
+// 4) that copy at most CLONE_INSTS instructions.
+const CLONE_CHECKS: usize = 4;
+const CLONE_CHECKS_MAX: usize = 16;
+const CLONE_INSTS: u32 = 64;
 // `slice_of` looks through at most NONNULL_STEPS offsets, `nonnull` as many conversions.
 const NONNULL_STEPS: u32 = 4;
 // `zero_unless_zero` looks through at most ZERO_TEST_DEPTH extensions and negations.
@@ -282,6 +293,7 @@ pub(package) struct Opt {
     aggregs: u32,
     aggload: [u32; 64], // per such chunk, its load this walk made at the entry's start (`agg_chunk`), NONE
     aggal: Vector<u32>, // per block parameter, the entry parameter it stands for (`agg_params`): NONE, MANY
+    cmap: StaticVector<(u32, Value), COALESCE_PARAMS>, // `coalesce_checks`: the chain's parameters and their arguments
     rslot: Vector<u32>, // per slot, the one call whose aggregate result it holds, which only loads read, else NONE
     rcall: bool, // a call has an aggregate result of at most 16 bytes (`operands`; `result_slots`)
     rload: Vector<Value>, // per slot and 8-byte chunk (2 per slot), its load after that call (`res_chunk`), NONE
@@ -732,6 +744,7 @@ extend Opt {
             aggregs: 0,
             aggload: [NONE; 64],
             aggal: Vector::<u32>::new(),
+            cmap: StaticVector::<(u32, Value), COALESCE_PARAMS>::new(),
             rslot: Vector::<u32>::new(),
             rcall: false,
             rload: Vector::<Value>::new(),
@@ -1130,6 +1143,281 @@ extend Opt {
         }
         self.tables(pk, b, K_NEST);
         if !lu::pointer_ivs(b, &self.inner, &self.lparent, &mut self.mark) {
+            return false;
+        }
+        self.renumber(pk, b);
+        return true;
+    }
+
+    /// The chains of at least CLONE_CHECKS checks of indices `x + c` (constants `c` below 2^32) against one
+    /// length `n` of at most `isize::MAX`, which fail into one block or its twins (`dead_twins`), each
+    /// check's block entered by the one before alone, take a copy without the checks after one test that
+    /// all pass, `x <u n` and `x + cmax <u n`; the chain stays for the other case, unlikely (RyuJIT's range
+    /// check cloning). The chain may store, unlike `coalesce_checks`'s: a check that fails still follows
+    /// every store before it. The values the chain makes that later blocks read are parameters of the
+    /// block after it. A chain copies at most CLONE_INSTS instructions, none a call, an assembly block or
+    /// a vector operation. Whether it changed the body; the rebuild drops the copies' comparisons and joins
+    /// the copies.
+    pub(package) fn clone_checks(self: &mut Self, pk: &Package, b: &mut Body) bool {
+        if b.naked {
+            return false;
+        }
+        // Most bodies have fewer checks than a chain: one look at each terminator tells.
+        let mut checks: usize = 0;
+        for k in 0..b.blocks.len() {
+            if check_parts(b, term(b, k as u32)).0 != NONE {
+                checks += 1;
+            }
+        }
+        if checks < CLONE_CHECKS {
+            return false;
+        }
+        self.tables(pk, b, K_GRAPH);
+        let nb = b.blocks.len();
+        let mut done = Vector::<bool>::new();
+        done.resize_default(nb);
+        let mut any = false;
+        for k0 in 0..nb as u32 {
+            if done[k0 as usize] {
+                continue;
+            }
+            let t = term(b, k0);
+            let (f, on_true, code, l, r) = check_parts(b, t);
+            if f == NONE {
+                continue;
+            }
+            let (n, x, c0) = check_shape(b, pk.ptr_bytes, code, l, r, |v: Value| v);
+            if n == VNONE || x == VNONE {
+                continue;
+            }
+            // The length's bound: its form's (a view's length), or an unsigned range of the parameter.
+            let pr = param_range(b, n);
+            let top = if pr.is_some() && !pr.unwrap().0 {
+                pr.unwrap().2
+            } else {
+                umax_of(b, n, pk.ptr_bytes, UB_DEPTH)
+            };
+            if top > width_mask(b.type_of(n), pk.ptr_bytes) >> 1 {
+                continue;
+            }
+            // The chain's blocks after `k0`, the greatest offset, and the edge past the last check.
+            let mut chain = StaticVector::<u32, CLONE_CHECKS_MAX>::new();
+            let mut cmax = c0;
+            let mut ok = ast::pick(on_true, t.c, t.b);
+            let mut size: u32 = 0;
+            // Each step takes one block of the chain.
+            for _ in 0..CLONE_CHECKS_MAX {
+                let s = b.edge_target(ok);
+                if s == k0 || done[s as usize] || self.pred_at[s as usize + 1] - self.pred_at[s as usize] != 1 || b.edge_nargs(
+                    ok,
+                ) != 0 || b.blocks[s as usize].param_len != 0 {
+                    break;
+                }
+                let u = term(b, s);
+                let (g, gt, gcode, gl, gr) = check_parts(b, u);
+                if g == NONE || g != f && !self.dead_twins(b, f, g) {
+                    break;
+                }
+                let (gn, gx, gc) = check_shape(b, pk.ptr_bytes, gcode, gl, gr, |v: Value| v);
+                let sb = b.blocks[s as usize];
+                let mut plain = true;
+                for j in sb.start..sb.start + sb.len - 1 {
+                    let fm = op_info(b.insts[j as usize].op).form;
+                    plain = plain && fm != F_CALL && fm != F_CALLIND && fm != F_VOP && fm != F_ASM;
+                }
+                if gn != n || gx != x || !plain || size + sb.len > CLONE_INSTS {
+                    break;
+                }
+                size += sb.len;
+                chain.push(s);
+                cmax = cmax.max(gc);
+                ok = ast::pick(gt, u.c, u.b);
+            }
+            let c = b.edge_target(ok);
+            if chain.len() + 1 < CLONE_CHECKS || c == k0 || chain.contains(&c) || self.pred_at[c as usize + 1] - self.pred_at[c as usize] != 1 || b.edge_nargs(
+                ok,
+            ) != 0 || b.blocks[c as usize].param_len != 0 {
+                continue;
+            }
+            self.clone_chain(b, k0, &chain, c, ok, n, x, cmax);
+            done[k0 as usize] = true;
+            done[c as usize] = true;
+            for q in 0..chain.len() {
+                done[chain[q] as usize] = true;
+            }
+            any = true;
+        }
+        if any {
+            self.renumber(pk, b);
+        }
+        return any;
+    }
+
+    // `clone_checks` of the chain of checks whose first ends block `k0`, its other blocks `chain`, into
+    // block `c` by edge `ok`, of indices `x + c` against `n`, at most `x + cmax`.
+    fn clone_chain(
+        self: &mut Self,
+        b: &mut Body,
+        k0: u32,
+        chain: &StaticVector<u32, CLONE_CHECKS_MAX>,
+        c: u32,
+        ok: u32,
+        n: Value,
+        x: Value,
+        cmax: u64,
+    ) {
+        let ni = b.insts.len();
+        let npar = b.params.len();
+        let none: []u8 = [];
+        let noargs: []Value = [];
+        let m = chain.len();
+        let kb = b.blocks[k0 as usize];
+        let ti = kb.start + kb.len - 1;
+        let t = b.insts[ti as usize];
+        // The values the chain makes that a block after it reads, by a scan of the other blocks.
+        let mut inside = Vector::<bool>::new();
+        inside.resize_default(ni);
+        for q in 0..m {
+            let sb = b.blocks[chain[q] as usize];
+            for j in sb.start..sb.start + sb.len {
+                inside[j as usize] = true;
+            }
+        }
+        let mut outs = Vector::<Value>::new();
+        for k in 0..b.blocks.len() {
+            if chain.contains(&(k as u32)) {
+                continue;
+            }
+            let bk = b.blocks[k];
+            for j in bk.start..bk.start + bk.len {
+                lv::uses_edges(b, b.insts[j as usize], &mut self.uses);
+                for q in 0..self.uses.len() {
+                    let v = self.uses[q];
+                    if v != VNONE && (v & (VPARAM | VFLAG)) == 0 && v as usize < ni && inside[v as usize] && !outs.contains(
+                        &v,
+                    ) {
+                        outs.push(v);
+                    }
+                }
+            }
+        }
+        // The blocks: the test, the first check, the copies.
+        let g = b.add_block(none);
+        let s0 = b.add_block(none);
+        let p0 = b.blocks.len() as u32;
+        for _ in 0..m {
+            let _ = b.add_block(none);
+        }
+        // The block after the chain takes the values it makes.
+        let cs = b.params.len() as u32;
+        for q in 0..outs.len() {
+            b.params.push(b.type_of(outs[q]));
+        }
+        b.blocks.index_mut(c as usize).param_start = cs;
+        b.blocks.index_mut(c as usize).param_len = outs.len() as u16;
+        let ty = b.type_of(n);
+        b.begin(g);
+        let kc = b.push_at(iconst(ty, cmax), ti);
+        let top = b.push_at(Inst { op: O_ADD, ty: ty, aux: 0, a: x, b: kc, c: VNONE }, ti);
+        let lo = b.push_at(Inst { op: O_ICMP, ty: T_I8, aux: C_ULT, a: x, b: n, c: VNONE }, ti);
+        let hi = b.push_at(Inst { op: O_ICMP, ty: T_I8, aux: C_ULT, a: top, b: n, c: VNONE }, ti);
+        let fast = b.push_at(Inst { op: O_AND, ty: T_I8, aux: 0, a: lo, b: hi, c: VNONE }, ti);
+        let to_fast = b.edge(p0, noargs);
+        let to_slow = b.edge(s0, noargs);
+        let _ = b.push_at(Inst { op: O_BR, ty: T_NONE, aux: 0, a: fast, b: to_fast, c: to_slow }, ti);
+        b.blocks.index_mut(g as usize).len = 6;
+        // The first check, as it was.
+        b.begin(s0);
+        let _ = b.push_at(t, ti);
+        b.blocks.index_mut(s0 as usize).len = 1;
+        let to_g = b.edge(g, noargs);
+        b.insts[ti as usize] = Inst { op: O_JMP, ty: T_NONE, aux: 0, a: to_g, b: 0, c: 0 };
+        // The copies, each value at its copy's place (`lmap`), their checks jumps.
+        let mut lmap = Vector::<Value>::new();
+        fill(&mut lmap, ni, NONE);
+        for q in 0..m {
+            let sb = b.blocks[chain[q] as usize];
+            b.begin(p0 + q as u32);
+            for j in sb.start..sb.start + sb.len - 1 {
+                let mut u = b.insts[j as usize];
+                let fm = op_info(u.op).form;
+                if lv::operand_a(fm) {
+                    u.a = chain_val(&lmap, u.a);
+                }
+                if lv::operand_b(fm) {
+                    u.b = chain_val(&lmap, u.b);
+                }
+                if lv::operand_c(fm) {
+                    u.c = chain_val(&lmap, u.c);
+                }
+                lmap[j as usize] = b.push_at(u, j);
+            }
+            let tl = sb.start + sb.len - 1;
+            let e = if q + 1 < m {
+                b.edge(p0 + q as u32 + 1, noargs)
+            } else {
+                let mut args = Vector::<Value>::new();
+                for o in 0..outs.len() {
+                    args.push(chain_val(&lmap, outs[o]));
+                }
+                b.edge(c, &args)
+            };
+            let _ = b.push_at(Inst { op: O_JMP, ty: T_NONE, aux: 0, a: e, b: 0, c: 0 }, tl);
+            b.blocks.index_mut((p0 + q as u32) as usize).len = sb.len;
+            b.blocks.index_mut(chain[q] as usize).flags |= BLOCK_UNLIKELY;
+        }
+        b.blocks.index_mut(s0 as usize).flags |= BLOCK_UNLIKELY;
+        // The chain's last check passes its values to the block after it, which every later block reads.
+        let last = b.blocks[chain[m - 1] as usize];
+        let li = last.start + last.len - 1;
+        let tl = b.insts[li as usize];
+        let slow = b.edge(c, &outs);
+        if tl.b == ok {
+            b.insts.index_mut(li as usize).b = slow;
+        } else {
+            b.insts.index_mut(li as usize).c = slow;
+        }
+        if outs.len() == 0 {
+            return;
+        }
+        fill(&mut self.mark, ni + npar, NONE);
+        for o in 0..outs.len() {
+            self.mark[outs[o] as usize] = VPARAM | cs + o as u32;
+        }
+        for k in 0..b.blocks.len() {
+            if chain.contains(&(k as u32)) || k as u32 >= p0 {
+                continue;
+            }
+            let bk = b.blocks[k];
+            for j in bk.start..bk.start + bk.len {
+                let u = lu::piv_mapped(b, b.insts[j as usize], &self.mark, ni, npar, &mut self.edges);
+                b.insts[j as usize] = u;
+            }
+        }
+    }
+
+    /// `lu::wide_ivs` on body `b` of package `pk` (it reads the loop nesting), then the rebuild, which drops
+    /// the extensions it left unread and renumbers the body. Whether it changed it.
+    pub(package) fn wide_ivs(self: &mut Self, pk: &Package, b: &mut Body) bool {
+        if b.naked || !pk.wide_ivs {
+            return false;
+        }
+        self.tables(pk, b, K_NEST);
+        if !lu::wide_ivs(b, &self.inner, &self.lparent, &mut self.mark) {
+            return false;
+        }
+        self.renumber(pk, b);
+        return true;
+    }
+
+    /// `lu::down_counts` on body `b` of package `pk` (it reads the loop nesting), then the rebuild, which
+    /// renumbers the body. Whether it changed it.
+    pub(package) fn down_counts(self: &mut Self, pk: &Package, b: &mut Body) bool {
+        if b.naked {
+            return false;
+        }
+        self.tables(pk, b, K_NEST);
+        if !lu::down_counts(b, &self.inner, &self.lparent) {
             return false;
         }
         self.renumber(pk, b);
@@ -11403,6 +11691,12 @@ extend Opt {
             if t.op == O_BR && c.is_some() {
                 t = jump(ast::pick(c.unwrap() != 0, t.b, t.c));
             } else if t.op == O_BR {
+                // A chain of checks that fail into this branch's failure block: this one fails as the chain
+                // would, and the others pass (`coalesce_checks`).
+                let nc = self.coalesce_checks(pk, b, k, i, t);
+                if nc != VNONE {
+                    t.a = nc;
+                }
                 // The if-conversions first, which speculate the sides; then sides that differ in operands
                 // alone; then a branch to a common true side (`common_true`); else the instructions both
                 // sides compute move before the branch (`hoist_common`).
@@ -11722,25 +12016,28 @@ extend Opt {
             }
             // A store of a constant right after one of the bytes next to it, both of 1, 2 or 4 bytes: one
             // store of both, twice as wide (little-endian), the other dropped, untagged (its bytes are two
-            // values of the narrower type; the verifier takes a tag of the stored type only). The bytes
-            // written are the same; an untagged write starts the states of every tag.
+            // values of the narrower type; the verifier takes a tag of the stored type only), with the
+            // lower one's alignment. The bytes written are the same; an untagged write starts the states of
+            // every tag. Stores of fields of other types merge too, a pair of merged ones again: a struct's
+            // constant fields are one store (RyuJIT's store coalescing).
             if i > 0 && self.blk_of[i as usize - 1] == k && self.repl[i as usize - 1] == VNONE && !self.moved[i as usize - 1] && b.insts[i as usize - 1].op == O_STORE {
                 let p = b.insts[i as usize - 1];
                 let ty = b.type_of(t.b);
                 let n = type_bytes(ty, pk.ptr_bytes);
                 let kp = int_bits(b, p.b);
                 let kt = int_bits(b, t.b);
-                let fit = (n == 1 || n == 2 || n == 4) && ty != T_PTR && is_int(ty) && p.aux == t.aux && p.a == t.a && kp.is_some() && kt.is_some() && b.type_of(
+                let kept = ~(MEM_TBAA | 15);
+                let fit = (n == 1 || n == 2 || n == 4) && ty != T_PTR && is_int(ty) && (p.aux & kept) == (t.aux & kept) && p.a == t.a && kp.is_some() && kt.is_some() && b.type_of(
                     p.b,
                 ) == ty;
                 let pc = (p.c as i32) as i64;
                 let tc = (t.c as i32) as i64;
                 if fit && (tc == pc + n as i64 || pc == tc + n as i64) {
                     let m = (1u64 << 8 * n as u64) - 1;
-                    let (lo, hi, at) = if pc < tc {
-                        (kp.unwrap(), kt.unwrap(), p.c)
+                    let (lo, hi, at, al) = if pc < tc {
+                        (kp.unwrap(), kt.unwrap(), p.c, p.aux)
                     } else {
-                        (kt.unwrap(), kp.unwrap(), t.c)
+                        (kt.unwrap(), kp.unwrap(), t.c, t.aux)
                     };
                     let wty = if n == 1 {
                         T_I16
@@ -11751,7 +12048,7 @@ extend Opt {
                     };
                     t.b = self.constant(b, wty, lo & m | (hi & m) << 8 * n as u64);
                     t.c = at;
-                    t.aux = t.aux & ~MEM_TBAA;
+                    t.aux = al & ~MEM_TBAA;
                     b.insts[i as usize] = t;
                     self.repl[i as usize - 1] = DROPPED;
                 }
@@ -13190,6 +13487,177 @@ extend Opt {
         // The range test is 0 or 1: it keeps bit 0 of the shifted mask alone.
         b.insts[i as usize] = Inst { op: O_AND, ty: t.ty, aux: 0, a: inr, b: low, c: VNONE };
         return true;
+    }
+
+    // Branch `t`, instruction `i` ending block `k`, one edge of which enters a failure block `f` (no
+    // parameters, ending the program) when a length `n` is at most a constant or an index `x + c` is at
+    // least `n` (`check_form`): along the chain of blocks its other side starts, each entered by the one
+    // before alone (by a check's other side or a jump, whose arguments the chain's parameters take: an
+    // inlined copy's, which the walk forwards later), running only what writes no memory and cannot trap,
+    // up to COALESCE_BLOCKS checks of the same form into `f` or its twin (`dead_twins`, which `thread`
+    // merges later): this check fails as any of them would, and the later ones pass (their comparisons
+    // constants): `a[0] + a[1] + a[2] + a[3]` checks `n <=u 3` once. Nothing between the checks can be seen
+    // when one fails, and the failure blocks do the same. An index check keeps its own test beside the
+    // greatest one's, and `n` is at most `isize::MAX`, so no index between the two wraps. The new condition,
+    // placed at the end of `k` (`placed_at`: nothing runs before a terminator); VNONE when not (RyuJIT's
+    // bounds check coalescing).
+    fn coalesce_checks(self: &mut Self, pk: &Package, b: &mut Body, k: u32, i: u32, t: Inst) Value {
+        let (f, on_true, code, l, r) = check_parts(b, t);
+        if f == NONE {
+            return VNONE;
+        }
+        self.cmap.truncate(0);
+        let (n, x, c0) = self.check_form(pk, b, code, l, r);
+        if n == VNONE {
+            return VNONE;
+        }
+        // An index check's length is at most `isize::MAX` (the later checks' lengths are the same value).
+        if x != VNONE {
+            let hi_n = self.ubound(pk, b, n, UB_DEPTH);
+            if hi_n.is_none() || hi_n.unwrap() > width_mask(b.type_of(n), pk.ptr_bytes) >> 1 {
+                return VNONE;
+            }
+        }
+        let mut cmax = c0;
+        let mut later = StaticVector::<u32, COALESCE_BLOCKS>::new();
+        let mut later_on = StaticVector::<bool, COALESCE_BLOCKS>::new();
+        let mut ok = ast::pick(on_true, t.c, t.b);
+        // Each step takes one block of the chain.
+        for _ in 0..COALESCE_BLOCKS * 2 {
+            let s = b.edge_target(ok);
+            if s == k || self.pred_at[s as usize + 1] - self.pred_at[s as usize] != 1 || (b.blocks[s as usize].flags & BLOCK_RARE) != 0 || later.len() == COALESCE_BLOCKS {
+                break;
+            }
+            let sb = b.blocks[s as usize];
+            // The block's parameters are the edge's arguments.
+            for q in 0..b.edge_nargs(ok) {
+                if self.cmap.len() < COALESCE_PARAMS {
+                    let v = self.resolved(b.edge_arg(ok, q));
+                    self.cmap.push((sb.param_start + q, v));
+                }
+            }
+            let mut free = true;
+            for j in sb.start..sb.start + sb.len - 1 {
+                let u = b.insts[j as usize];
+                free = free && !writes_memory(u) && !(u.op >= O_SDIV && u.op <= O_UREM) && u.op != O_PANIC && (u.op != O_LOAD || (u.aux & MEM_VOLATILE) == 0);
+            }
+            let u = term(b, s);
+            // A jump on (an inlined copy's return into its continuation) continues the chain.
+            if free && u.op == O_JMP {
+                ok = u.a;
+                continue;
+            }
+            if !free || u.op != O_BR || u.a < sb.start || u.a >= sb.start + sb.len {
+                break;
+            }
+            let (g, gt, gcode, gl, gr) = check_parts(b, u);
+            if g == NONE || g != f && !self.dead_twins(b, f, g) {
+                break;
+            }
+            let (gn, gx, gc) = self.check_form(pk, b, gcode, gl, gr);
+            // The comparison is its block's own: every use of it then follows this branch's other edge,
+            // where it is decided.
+            if gn == VNONE || !self.same_read(b, k, n, gn) || x == VNONE != (gx == VNONE) || x != VNONE && !self.same_read(
+                b,
+                k,
+                x,
+                gx,
+            ) {
+                break;
+            }
+            later.push(u.a);
+            later_on.push(gt);
+            cmax = cmax.max(gc);
+            ok = ast::pick(gt, u.c, u.b);
+        }
+        if later.len() == 0 || cmax == c0 {
+            return VNONE;
+        }
+        // The later checks pass: each comparison is the constant its pass reads (0 where the failure block is
+        // its true side).
+        for q in 0..later.len() {
+            let j = later[q];
+            b.insts[j as usize] = iconst(T_I8, later_on[q] as u64 ^ 1);
+        }
+        let ty = b.type_of(n);
+        let cv = self.constant(b, ty, cmax);
+        if x == VNONE {
+            // `n <=u cmax` fails.
+            return self.placed_at(
+                b,
+                k,
+                i,
+                Inst { op: O_ICMP, ty: T_I8, aux: ast::pick(on_true, C_ULE, C_UGT), a: n, b: cv, c: VNONE },
+            );
+        }
+        // `x + cmax >=u n` fails too.
+        let sum = self.placed_at(b, k, i, Inst { op: O_ADD, ty: ty, aux: 0, a: x, b: cv, c: VNONE });
+        let top = self.placed_at(
+            b,
+            k,
+            i,
+            Inst { op: O_ICMP, ty: T_I8, aux: ast::pick(on_true, C_UGE, C_ULT), a: sum, b: n, c: VNONE },
+        );
+        return self.placed_at(
+            b,
+            k,
+            i,
+            Inst { op: ast::pick(on_true, O_OR, O_AND), ty: T_I8, aux: 0, a: t.a, b: top, c: VNONE },
+        );
+    }
+
+    // Value `v` as the walk replaced it, with the chain's parameters as the arguments its edges pass
+    // (`coalesce_checks`).
+    const fn resolved(self: &Self, v: Value) Value {
+        let mut x = self.val(v);
+        // Each step reads one parameter back: the map holds each once.
+        for _ in 0..COALESCE_PARAMS {
+            if (x & VPARAM) == 0 || (x & VFLAG) != 0 || x == VNONE {
+                return x;
+            }
+            let mut next = VNONE;
+            for q in 0..self.cmap.len() {
+                if (VPARAM | self.cmap[q].0) == x {
+                    next = self.cmap[q].1;
+                }
+            }
+            if next == VNONE {
+                return x;
+            }
+            x = self.val(next);
+        }
+        return x;
+    }
+
+    // Whether value `x` of block `k` or before it and value `y` of the chain after `k` are the same
+    // (`coalesce_checks`, whose chain writes no memory): one value, or loads of one type at one offset from
+    // one address, the first in `k` with no write after it.
+    const fn same_read(self: &Self, b: &Body, k: u32, x: Value, y: Value) bool {
+        if x == y {
+            return true;
+        }
+        if (x & (VPARAM | VFLAG)) != 0 || (y & (VPARAM | VFLAG)) != 0 || x == VNONE || y == VNONE {
+            return false;
+        }
+        let p = b.insts[x as usize];
+        let q = b.insts[y as usize];
+        let bk = b.blocks[k as usize];
+        if p.op != O_LOAD || q.op != O_LOAD || p.ty != q.ty || p.c != q.c || ((p.aux | q.aux) & MEM_VOLATILE) != 0 || x < bk.start || x >= bk.start + bk.len || self.resolved(
+            p.a,
+        ) != self.resolved(q.a) {
+            return false;
+        }
+        for j in x + 1..bk.start + bk.len - 1 {
+            if writes_memory(b.insts[j as usize]) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    // `check_shape` of a check of the walk (`coalesce_checks`): its values as the chain's edges pass them.
+    fn check_form(self: &Self, pk: &Package, b: &Body, code: u16, l: Value, r: Value) (Value, Value, u64) {
+        return check_shape(b, pk.ptr_bytes, code, self.resolved(l), self.resolved(r), |v: Value| self.resolved(v));
     }
 
     // `and` `i` of block `k` of two comparisons of one integer `x` with constants, each of which holds on
@@ -17451,6 +17919,8 @@ struct ConstSlot {
     relocs: Vector<Reloc>, // the slot at hand's relocations
     cnt: Vector<u32>, // `drop_unused`: per instruction, its reads
     work: Vector<u32>, // the values the removed stores wrote
+    hold_bad: Vector<bool>, // per slot, whether its address serves more than stores into it and view arguments
+    held: Vector<(u32, u32)>, // the slots whose address a store puts at offset 0 of another, and that one
 }
 
 extend ConstSlot {
@@ -17469,12 +17939,16 @@ extend ConstSlot {
             relocs: Vector::<Reloc>::new(),
             cnt: Vector::<u32>::new(),
             work: Vector::<u32>::new(),
+            hold_bad: Vector::<bool>::new(),
+            held: Vector::<(u32, u32)>::new(),
         };
     }
 
     // The slots of `b` and the addresses they give, each instruction read a few times: whether a slot is
     // stored into with constants and read by loads alone or as a call's aggregate its callee only reads
-    // (`Sym.wargs`, `Sym.esc`; not `bad`).
+    // (`Sym.wargs`, `Sym.esc`; not `bad`), or as the pointer of a view (`[]T`, `str`) at offset 0 of another
+    // slot whose address only stores into it and direct calls read, each as an argument of a read-only
+    // view parameter (`REF_INNER | REF_READONLY`: nothing writes the elements during the call).
     fn scan(self: &mut Self, pk: &Package, b: &Body) bool {
         let n = b.insts.len();
         // A slot read at constant offsets alone became values (`lir::promote`): a table has an index, and a
@@ -17505,6 +17979,8 @@ extend ConstSlot {
         fill(&mut self.slot, n, NONE);
         fill(&mut self.off, n, 0);
         fill(&mut self.bad, b.slots.len(), false);
+        fill(&mut self.hold_bad, b.slots.len(), false);
+        self.held.truncate(0);
         for q in 0..self.adds.len() {
             let i = self.adds[q] as usize;
             let t = b.insts[i];
@@ -17567,16 +18043,29 @@ extend ConstSlot {
                 let sy = pk.syms[b.syms[t.a as usize] as usize];
                 let ro = ~(sy.wargs | sy.esc);
                 let nf = b.pool[t.b as usize + 1] & ~SIG_VARIADIC;
+                let view = REF_INNER | REF_READONLY;
                 for k in 0..t.aux {
                     let v = b.pool[(t.c + k) as usize];
-                    if self.gives(v) && !(k < nf && k < 64 && (ro >> k as u64 & 1) != 0 && self.off[v as usize] == 0 && (b.pool[(t.b + 3 + k) as usize] & AGG) != 0 && self.by_address(
-                        pk,
-                        b,
-                        v,
-                    )) {
+                    if !self.gives(v) {
+                        continue;
+                    }
+                    let agg = k < nf && self.off[v as usize] == 0 && (b.pool[(t.b + 3 + k) as usize] & AGG) != 0;
+                    if !(agg && k < 64 && (ro >> k as u64 & 1) != 0 && self.by_address(pk, b, v)) {
                         self.bad[self.slot[v as usize] as usize] = true;
                     }
+                    if !(agg && sy.def != NONE && k as usize < pk.bodies[sy.def as usize].refs.len() && (pk.bodies[sy.def as usize].refs[k as usize] & view) == view) {
+                        self.hold_bad[self.slot[v as usize] as usize] = true;
+                    }
                 }
+                continue;
+            }
+            // A view's pointer into a slot, stored at offset 0 of another one: kept while that one holds
+            // the view alone (`hold_bad`), which then stays.
+            if t.op == O_STORE && (t.aux & MEM_VOLATILE) == 0 && self.gives(t.a) && self.gives(t.b) && self.off[t.b as usize] != OFF_VAR && self.off[t.a as usize] != OFF_VAR && self.off[t.a as usize].wrapping_add(
+                ((t.c as i32) as i64) as u64,
+            ) == 0 && self.slot[t.a as usize] != self.slot[t.b as usize] {
+                self.held.push((self.slot[t.b as usize], self.slot[t.a as usize]));
+                self.bad[self.slot[t.a as usize] as usize] = true;
                 continue;
             }
             lv::uses(b, t, &mut self.us);
@@ -17600,9 +18089,18 @@ extend ConstSlot {
                 if self.gives(v) && (v != keep || q != 0) {
                     self.bad[self.slot[v as usize] as usize] = true;
                 }
+                if self.gives(v) && !(t.op == O_STORE && q == 0 && v == t.a) {
+                    self.hold_bad[self.slot[v as usize] as usize] = true;
+                }
             }
             if t.op == O_STORE && keep == VNONE && self.gives(t.a) {
                 self.bad[self.slot[t.a as usize] as usize] = true;
+            }
+        }
+        for q in 0..self.held.len() {
+            let (s, h) = self.held[q];
+            if self.hold_bad[h as usize] {
+                self.bad[s as usize] = true;
             }
         }
         // A slot without a constant store stays.
@@ -23553,6 +24051,81 @@ const fn acc_call(pk: &Package, b: &Body, j: u32, start: u32, ri: u32) u32 {
 // `Opt::bytes_of`: a byte that is 0.
 const NOBYTE: u8 = 0xFF;
 
+// Value `v` as a copy of a chain of checks reads it (`clone_chain`): its copy's, when the chain makes it.
+const fn chain_val(lmap: &Vector<Value>, v: Value) Value {
+    return if v != VNONE && (v & (VPARAM | VFLAG)) == 0 && v as usize < lmap.len() && lmap[v as usize] != NONE {
+        lmap[v as usize]
+    } else {
+        v
+    };
+}
+
+// The form of a check (`coalesce_checks`, `clone_checks`) whose comparison `code` of `l` and `r` holds
+// where its failure block is entered (pointers `ptr` bytes): the length `n`, and either VNONE and the
+// greatest length that fails (`n <=u c`), or the index's base `x` and its constant `c` (`x + c >=u n`
+// fails; `x` alone is `c` 0); `res` gives the values a sum's operands stand for. `n` VNONE when no such
+// form.
+const fn check_shape<F: fn(Value) Value>(b: &Body, ptr: u32, code: u16, l: Value, r: Value, res: F) (Value, Value, u64) {
+    let none = (VNONE, VNONE, 0u64);
+    let kl = int_bits(b, l);
+    let kr = int_bits(b, r);
+    // A length at most a constant: the interval [0, k] fails (`n == 0` the interval [0, 0]).
+    if kl.is_some() != kr.is_some() {
+        let (y, k, cd) = if kr.is_some() {
+            (l, kr.unwrap(), code)
+        } else {
+            (r, kl.unwrap(), mirror(code))
+        };
+        if cd == C_ULE || cd == C_ULT && k != 0 || cd == C_EQ && k == 0 {
+            return (y, VNONE, ast::pick(cd == C_ULT, k.wrapping_sub(1), k));
+        }
+        return none;
+    }
+    // An index at least the length fails: `x + c >=u n`, or `n <=u x + c`.
+    let (ix, n) = if code == C_UGE {
+        (l, r)
+    } else if code == C_ULE {
+        (r, l)
+    } else {
+        return none;
+    };
+    if (ix & (VPARAM | VFLAG)) == 0 && ix != VNONE && b.insts[ix as usize].op == O_ADD {
+        let a = b.insts[ix as usize];
+        let kb = int_bits(b, res(a.b));
+        // An offset below half the type's range adds: a greater one subtracts.
+        if kb.is_some() && kb.unwrap() < COALESCE_OFFSET && kb.unwrap() <= width_mask(b.type_of(ix), ptr) >> 1 {
+            return (n, res(a.a), kb.unwrap());
+        }
+    }
+    return (n, ix, 0);
+}
+
+// The check branch `t` makes (`coalesce_checks`): its failure block (NONE when none: an edge without
+// arguments into a block of no parameters that ends the program), whether its true edge enters it, and
+// the integer comparison that holds there (its code and operands).
+const fn check_parts(b: &Body, t: Inst) (u32, bool, u16, Value, Value) {
+    let none = (NONE, false, 0u16, VNONE, VNONE);
+    if t.op != O_BR || (t.a & (VPARAM | VFLAG)) != 0 || t.a == VNONE || b.edge_target(t.b) == b.edge_target(t.c) {
+        return none;
+    }
+    let mut f = NONE;
+    let mut on_true = false;
+    for side in 0..2u32 {
+        let e = ast::pick(side == 0, t.b, t.c);
+        let fb = b.blocks[b.edge_target(e) as usize];
+        let fop = term(b, b.edge_target(e)).op;
+        if b.edge_nargs(e) == 0 && fb.param_len == 0 && (fop == O_UNREACHABLE || fop == O_PANIC) {
+            f = b.edge_target(e);
+            on_true = side == 0;
+        }
+    }
+    let c = b.insts[t.a as usize];
+    if f == NONE || c.op != O_ICMP || !is_int(b.type_of(c.a)) || b.type_of(c.a) == T_I128 {
+        return none;
+    }
+    return (f, on_true, ast::pick(on_true, c.aux, opposite(c.aux)), c.a, c.b);
+}
+
 // `and` or `or` `t` of two comparisons of one integer `x` with constants, each of which holds on one
 // interval of `x` (signed or unsigned, the same for both; for an `or`, their opposites): `x`, the
 // intersection's least value `lo`, its span `hi - lo` in `x`'s width, and whether it is empty (`range_check`).
@@ -23687,6 +24260,501 @@ pub(package) fn direct_calls(pk: &mut Package) {
         let t = pk.bodies.index_mut(k as usize).insts.index_mut(i as usize);
         t.op = O_CALL;
         t.a = s;
+    }
+}
+
+// The least instructions a region `outline_cold` moves, the most values it passes, and the most regions it
+// moves out of one body.
+const OUTLINE_MIN: u32 = 12;
+const OUTLINE_ARGS: usize = 4;
+const OUTLINE_MAX: u32 = 16;
+
+/// Hot/cold splitting (LLVM's HotColdSplitting): in each body of `pk`, a region that one block enters alone,
+/// with no loop, whose every path ends the program (`unreachable`, `panic`: an error path, cold by itself),
+/// entered from a block that may return, of at least OUTLINE_MIN instructions, that addresses no slot of the
+/// frame the rest addresses (its own slots move with it) and reads at most OUTLINE_ARGS scalar values made
+/// before it other than constants and addresses, which the new function makes again (the entry's
+/// parameters with them),
+/// moves to a function of its own, `<name>.cold<k>`, which is cold (the cold text): its entry calls that
+/// function with those values. The body's code then holds its warm blocks alone, and each function keeps one
+/// unwind record. Once, on the optimized bodies of the units the build emits (`Package::drop_held` removed
+/// the others).
+pub(package) fn outline_cold(pk: &mut Package) {
+    let nb = pk.bodies.len();
+    let mut fn_of = Vector::<u32>::new();
+    fill(&mut fn_of, nb, NONE);
+    for s in 0..pk.syms.len() {
+        let y = pk.syms[s];
+        if y.kind == SK_FUNC && y.def != NONE && y.def as usize < nb {
+            fn_of[y.def as usize] = s as u32;
+        }
+    }
+    let mut o = Opt::new();
+    let mut rg = ColdRegion::new();
+    for j in 0..nb {
+        let s = fn_of[j];
+        if s == NONE || pk.bodies[j].naked || pk.bodies[j].ct {
+            continue;
+        }
+        // Each step moves one region or ends: at most OUTLINE_MAX.
+        for k in 0..OUTLINE_MAX {
+            let name = format("{}.cold{}", pk.spell(pk.syms[s as usize].name), k);
+            let mut b = replace(pk.bodies.index_mut(j), Body::empty());
+            let moved = o.cold_region(&b, &mut rg) && pk.find_symbol(&name) == NONE;
+            if moved {
+                let cs = pk.add_symbol(&name, SK_FUNC, SL_LOCAL);
+                let c = o.cold_body(pk, &b, &rg);
+                o.cold_call(pk, &mut b, &rg, cs);
+                let _ = pk.define(cs, &c);
+                let y = pk.syms[s as usize];
+                let z = pk.syms.index_mut(cs as usize);
+                z.unit = y.unit;
+                z.own = y.own;
+                z.cold = true;
+                z.noinline = true;
+                z.internal = true;
+            }
+            pk.bodies.set(j, b);
+            if !moved {
+                break;
+            }
+        }
+    }
+}
+
+// A region `Opt::cold_region` found: its entry and blocks, and the values it reads (`ins`: the entry's
+// `nentry` parameters, then the values made before it), with their types; and its scratch: per block whether it is
+// in the region and how many edges enter it, per instruction and parameter its block, per instruction
+// whether the rest reads it, per slot whether the rest reads an address of it; and the constants and
+// addresses made before the region that it reads, which its function makes again (`loc`).
+struct ColdRegion {
+    entry: u32,
+    nentry: usize,
+    blocks: Vector<u32>,
+    ins: Vector<Value>,
+    tys: Vector<u32>,
+    in_r: Vector<bool>,
+    noret: Vector<bool>,
+    npred: Vector<u32>,
+    inner: Vector<u32>,
+    iblk: Vector<u32>,
+    pblk: Vector<u32>,
+    uout: Vector<bool>,
+    sout: Vector<bool>,
+    loc: Vector<Value>,
+    vals: Vector<Value>,
+}
+
+extend ColdRegion {
+    fn new() ColdRegion {
+        return ColdRegion {
+            entry: NONE,
+            nentry: 0,
+            blocks: Vector::<u32>::new(),
+            ins: Vector::<Value>::new(),
+            tys: Vector::<u32>::new(),
+            in_r: Vector::<bool>::new(),
+            noret: Vector::<bool>::new(),
+            npred: Vector::<u32>::new(),
+            inner: Vector::<u32>::new(),
+            iblk: Vector::<u32>::new(),
+            pblk: Vector::<u32>::new(),
+            uout: Vector::<bool>::new(),
+            sout: Vector::<bool>::new(),
+            loc: Vector::<Value>::new(),
+            vals: Vector::<Value>::new(),
+        };
+    }
+}
+
+// Value `v` of a region `rg` copied into its function (`Opt::cold_body`): an earlier value it reads is the
+// new entry's parameter (from `np0`) or its copy of a constant or address (from instruction `at`).
+const fn cold_value(rg: &ColdRegion, np0: u32, at: u32, v: Value) Value {
+    for q in rg.nentry..rg.ins.len() {
+        if rg.ins[q] == v {
+            return VPARAM | np0 + q as u32;
+        }
+    }
+    for q in 0..rg.loc.len() {
+        if rg.loc[q] == v {
+            return at + q as u32;
+        }
+    }
+    return v;
+}
+
+// Whether a value of type `t` passes in a register of either file.
+const fn scalar_type(t: u32) bool {
+    return t == T_I8 as u32 || t == T_I16 as u32 || t == T_I32 as u32 || t == T_I64 as u32 || t == T_F32 as u32 || t == T_F64 as u32 || t == T_PTR as u32;
+}
+
+extend Opt {
+    // The first region of body `b` `outline_cold` moves, into `rg`: whether there is one.
+    fn cold_region(self: &mut Self, b: &Body, rg: &mut ColdRegion) bool {
+        let nb = b.blocks.len();
+        if nb < 2 || b.sig == NONE {
+            return false;
+        }
+        fill(&mut rg.iblk, b.insts.len(), NONE);
+        fill(&mut rg.pblk, b.params.len(), NONE);
+        fill(&mut rg.npred, nb, 0);
+        fill(&mut rg.noret, nb, false);
+        for k in 0..nb {
+            let bk = b.blocks[k];
+            for i in bk.start..bk.start + bk.len {
+                rg.iblk[i as usize] = k as u32;
+            }
+            for q in bk.param_start..bk.param_start + bk.param_len as u32 {
+                rg.pblk[q as usize] = k as u32;
+            }
+            let t = term(b, k as u32);
+            rg.noret[k] = t.op == O_UNREACHABLE || t.op == O_PANIC;
+            b.succ_edges(t, &mut self.edges);
+            for e in 0..self.edges.len() {
+                rg.npred[b.edge_target(self.edges[e]) as usize] += 1;
+            }
+        }
+        // The blocks whose every path ends the program: a pass over the blocks per block it adds, at most
+        // one per block.
+        for _ in 0..nb {
+            let mut more = false;
+            for k in 0..nb {
+                let t = term(b, k as u32);
+                if rg.noret[k] || t.op == O_RET {
+                    continue;
+                }
+                b.succ_edges(t, &mut self.edges);
+                let mut all = self.edges.len() != 0;
+                for e in 0..self.edges.len() {
+                    all = all && rg.noret[b.edge_target(self.edges[e]) as usize];
+                }
+                if all {
+                    rg.noret[k] = true;
+                    more = true;
+                }
+            }
+            if !more {
+                break;
+            }
+        }
+        // A region's entry: such a block entered from one that may return (`region_at` takes `edges`).
+        let mut tg = Vector::<u32>::new();
+        for k in 0..nb {
+            if !rg.noret[k] {
+                b.succ_edges(term(b, k as u32), &mut self.edges);
+                for x in 0..self.edges.len() {
+                    let e = b.edge_target(self.edges[x]);
+                    if e != 0 && rg.noret[e as usize] {
+                        tg.push(e);
+                    }
+                }
+            }
+        }
+        for x in 0..tg.len() {
+            if self.region_at(b, tg[x], rg) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    // Whether the rare blocks `e` reaches make a region `outline_cold` moves, into `rg`.
+    fn region_at(self: &mut Self, b: &Body, e: u32, rg: &mut ColdRegion) bool {
+        let nb = b.blocks.len();
+        fill(&mut rg.in_r, nb, false);
+        fill(&mut rg.inner, nb, 0);
+        rg.blocks.truncate(0);
+        rg.blocks.push(e);
+        rg.in_r[e as usize] = true;
+        let mut size: u32 = 0;
+        let mut q: usize = 0;
+        // Each block enters the region once.
+        while q < rg.blocks.len() {
+            let k = rg.blocks[q];
+            q += 1;
+            let t = term(b, k);
+            if t.op == O_RET {
+                return false;
+            }
+            b.succ_edges(t, &mut self.edges);
+            for x in 0..self.edges.len() {
+                let s = b.edge_target(self.edges[x]);
+                if s == 0 {
+                    return false;
+                }
+                rg.inner[s as usize] += 1;
+                if !rg.in_r[s as usize] {
+                    rg.in_r[s as usize] = true;
+                    rg.blocks.push(s);
+                }
+            }
+            size += b.blocks[k as usize].len;
+        }
+        if size < OUTLINE_MIN {
+            return false;
+        }
+        fill(&mut rg.uout, b.insts.len(), false);
+        fill(&mut rg.sout, b.slots.len(), false);
+        for k in 0..nb {
+            let bk = b.blocks[k];
+            for i in bk.start..bk.start + bk.len {
+                if !rg.in_r[k] {
+                    lv::uses_edges(b, b.insts[i as usize], &mut rg.vals);
+                    for u in 0..rg.vals.len() {
+                        let v = rg.vals[u];
+                        if (v & (VPARAM | VFLAG)) == 0 {
+                            rg.uout[v as usize] = true;
+                        }
+                    }
+                }
+            }
+        }
+        for i in 0..b.insts.len() {
+            let t = b.insts[i];
+            if op_info(t.op).form == F_SLOT && rg.uout[i] {
+                rg.sout[t.a as usize] = true;
+            }
+        }
+        // One way in: each edge into a block of the region other than its entry comes from the region.
+        for r in 1..rg.blocks.len() {
+            let k = rg.blocks[r] as usize;
+            if rg.inner[k] != rg.npred[k] {
+                return false;
+            }
+        }
+        // No loop: the region's blocks in an order where each comes after the region's edges into it.
+        if rg.inner[e as usize] != 0 {
+            return false;
+        }
+        rg.vals.truncate(0);
+        rg.vals.push(e);
+        let mut q2: usize = 0;
+        // Each block is taken once, when the last edge into it from the region is.
+        while q2 < rg.vals.len() {
+            let k = rg.vals[q2];
+            q2 += 1;
+            b.succ_edges(term(b, k), &mut self.edges);
+            for x in 0..self.edges.len() {
+                let s = b.edge_target(self.edges[x]);
+                rg.inner[s as usize] -= 1;
+                if rg.inner[s as usize] == 0 {
+                    rg.vals.push(s);
+                }
+            }
+        }
+        if rg.vals.len() != rg.blocks.len() {
+            return false;
+        }
+        rg.ins.truncate(0);
+        rg.tys.truncate(0);
+        rg.loc.truncate(0);
+        let eb = b.blocks[e as usize];
+        rg.nentry = eb.param_len as usize;
+        for p in eb.param_start..eb.param_start + eb.param_len as u32 {
+            rg.ins.push(VPARAM | p);
+            rg.tys.push(b.params[p as usize]);
+        }
+        for r in 0..rg.blocks.len() {
+            let bk = b.blocks[rg.blocks[r] as usize];
+            for i in bk.start..bk.start + bk.len {
+                let t = b.insts[i as usize];
+                let f = op_info(t.op).form;
+                if f == F_SLOT && rg.sout[t.a as usize] || f == F_ASM {
+                    return false;
+                }
+                lv::uses_edges(b, t, &mut rg.vals);
+                for u in 0..rg.vals.len() {
+                    let v = rg.vals[u];
+                    if v == VNONE || (v & VPARAM) == 0 && (v & VFLAG) != 0 {
+                        return false;
+                    }
+                    let param = (v & VPARAM) != 0;
+                    let at = if param {
+                        rg.pblk[(v & ~VPARAM) as usize]
+                    } else {
+                        rg.iblk[v as usize]
+                    };
+                    if at != NONE && rg.in_r[at as usize] {
+                        continue;
+                    }
+                    // A constant, a symbol's address or that of a slot the rest does not read: the new entry
+                    // makes it again.
+                    let vf = if param {
+                        F_NONE
+                    } else {
+                        op_info(b.insts[v as usize].op).form
+                    };
+                    if vf == F_IMM || vf == F_WIDE || vf == F_SYM || vf == F_SLOT && !rg.sout[b.insts[v as usize].a as usize] {
+                        let mut seen = false;
+                        for w in 0..rg.loc.len() {
+                            seen = seen || rg.loc[w] == v;
+                        }
+                        if !seen {
+                            rg.loc.push(v);
+                        }
+                        continue;
+                    }
+                    let ty = if param {
+                        b.params[(v & ~VPARAM) as usize] as u32
+                    } else {
+                        b.insts[v as usize].ty as u32
+                    };
+                    if at == NONE || !scalar_type(ty) {
+                        return false;
+                    }
+                    let mut have = false;
+                    for w in 0..rg.ins.len() {
+                        have = have || rg.ins[w] == v;
+                    }
+                    if !have {
+                        if rg.ins.len() == OUTLINE_ARGS {
+                            return false;
+                        }
+                        rg.ins.push(v);
+                        rg.tys.push(ty);
+                    }
+                }
+            }
+        }
+        // The values in the order they are numbered: a function's parameters in their own order, which the
+        // caller's registers often hold already.
+        for x in rg.nentry + 1..rg.ins.len() {
+            let mut y = x;
+            while y > rg.nentry && rg.ins[y - 1] > rg.ins[y] {
+                rg.ins.swap(y - 1, y);
+                rg.tys.swap(y - 1, y);
+                y -= 1;
+            }
+        }
+        rg.entry = e;
+        return true;
+    }
+
+    // The function of region `rg` of `b` (`outline_cold`): a copy of `b` whose entry takes the region's
+    // values and jumps to its entry with that block's own, the region reading the others.
+    fn cold_body(self: &mut Self, pk: &Package, b: &Body, rg: &ColdRegion) Body {
+        let mut c = Body::empty();
+        b.copy_into(&mut c);
+        let np0 = c.params.len() as u32;
+        let n = rg.ins.len() as u32;
+        for q in 0..rg.tys.len() {
+            c.params.push(rg.tys[q] as u8);
+        }
+        let eb = b.blocks[rg.entry as usize];
+        let ne = eb.param_len as u32;
+        let mut args = Vector::<Value>::with_capacity(ne as usize);
+        for q in 0..ne {
+            args.push(VPARAM | np0 + q);
+        }
+        let ed = c.edge(rg.entry, args[0..args.len()]);
+        let at = c.insts.len() as u32;
+        for q in 0..rg.loc.len() {
+            c.insts.push(b.insts[rg.loc[q] as usize]);
+        }
+        c.insts.push(Inst { op: O_JMP, ty: T_NONE, aux: 0, a: ed, b: 0, c: 0 });
+        for _ in 0..rg.loc.len() + 1 {
+            c.locs.push(b.locs[eb.start as usize]);
+            if c.inl.len() != 0 {
+                c.inl.push(b.inl[eb.start as usize]);
+            }
+        }
+        // The new entry goes first, the old one last, where the edges into it now go: `rebuild` drops it
+        // with its parameters.
+        let last = c.blocks.len() as u32;
+        c.blocks.push(c.blocks[0]);
+        c.blocks.set(
+            0,
+            Block { start: at, len: rg.loc.len() as u32 + 1, param_start: np0, param_len: n as u16, flags: 0 },
+        );
+        for k in 1..c.blocks.len() as u32 {
+            c.succ_edges(term(&c, k), &mut self.edges);
+            for x in 0..self.edges.len() {
+                if c.edge_target(self.edges[x]) == 0 {
+                    c.pool.set(self.edges[x] as usize, last);
+                }
+            }
+        }
+        c.sig = c.signature(rg.tys[0..rg.tys.len()], n, false, T_NONE);
+        // The facts of the entry parameters were the body's.
+        c.refs.truncate(0);
+        c.owned.truncate(0);
+        c.ranges.truncate(0);
+        c.bools = 0;
+        // The region's reads of earlier values read the new entry's: its operands, its calls' arguments, its
+        // vector operations' operands and its edges' arguments (the rest of the copy goes).
+        for r in 0..rg.blocks.len() {
+            let bk = c.blocks[rg.blocks[r] as usize];
+            for i in bk.start..bk.start + bk.len {
+                let mut t = c.insts[i as usize];
+                let f = op_info(t.op).form;
+                if lv::operand_a(f) {
+                    t.a = cold_value(rg, np0, at, t.a);
+                }
+                if lv::operand_b(f) {
+                    t.b = cold_value(rg, np0, at, t.b);
+                }
+                if lv::operand_c(f) {
+                    t.c = cold_value(rg, np0, at, t.c);
+                }
+                c.insts.set(i as usize, t);
+                if f == F_CALL || f == F_CALLIND {
+                    for q in t.c..t.c + t.aux as u32 {
+                        c.pool.set(q as usize, cold_value(rg, np0, at, c.pool[q as usize]));
+                    }
+                } else if f == F_VOP {
+                    for q in t.a..t.a + t.b {
+                        c.pool.set(q as usize, cold_value(rg, np0, at, c.pool[q as usize]));
+                    }
+                }
+                c.succ_edges(t, &mut self.edges);
+                for x in 0..self.edges.len() {
+                    let e = self.edges[x];
+                    for q in 0..c.edge_nargs(e) {
+                        let w = e + 2 + q;
+                        c.pool.set(w as usize, cold_value(rg, np0, at, c.pool[w as usize]));
+                    }
+                }
+            }
+        }
+        self.forget();
+        self.tables(pk, &c, K_GRAPH);
+        self.fresh(&c);
+        self.rebuild(&mut c);
+        self.forget();
+        return c;
+    }
+
+    // Region `rg` of `b` out (`outline_cold`): its entry calls `cs`, the region's function, with its values.
+    fn cold_call(self: &mut Self, pk: &Package, b: &mut Body, rg: &ColdRegion, cs: u32) {
+        let eb = b.blocks[rg.entry as usize];
+        let n = rg.ins.len() as u32;
+        let sig = b.signature(rg.tys[0..rg.tys.len()], n, false, T_NONE);
+        let args = b.pool.len() as u32;
+        for q in 0..rg.ins.len() {
+            b.pool.push(rg.ins[q]);
+        }
+        b.syms.push(cs);
+        let at = b.insts.len() as u32;
+        let loc = b.locs[eb.start as usize];
+        let inl = b.inl.len() != 0;
+        let il = if inl {
+            b.inl[eb.start as usize]
+        } else {
+            0
+        };
+        b.insts.push(Inst { op: O_CALL, ty: T_NONE, aux: n as u16, a: b.syms.len() as u32 - 1, b: sig, c: args });
+        b.insts.push(Inst { op: O_UNREACHABLE, ty: T_NONE, aux: 0, a: 0, b: 0, c: 0 });
+        for _ in 0..2 {
+            b.locs.push(loc);
+            if inl {
+                b.inl.push(il);
+            }
+        }
+        b.blocks.set(
+            rg.entry as usize,
+            Block { start: at, len: 2, param_start: eb.param_start, param_len: eb.param_len, flags: eb.flags },
+        );
+        self.renumber(pk, b);
     }
 }
 

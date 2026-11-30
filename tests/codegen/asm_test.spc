@@ -2778,3 +2778,122 @@ b0(v0: ptr, v1: ptr):
     assert(a.as_str().find("br x16") >= 0, a.as_str());
     assert(a.as_str().find("mov x16") < 0, a.as_str());
 }
+
+// A shift's count masked to the width and then extended (`x << (n & 63)` of a 32-bit `n`) shifts by `n`'s
+// register: the hardware takes the count modulo the width, so neither the mask nor the extension runs.
+@test
+fn an_extended_shift_mask_folds_into_the_shift() {
+    let lir = M"(lir ptr 8
+sym @shl fn global
+fn @shl
+  sig (i64, i32) -> i64
+b0(v0: i64, v1: i32):
+  v2 = iconst.i32 63
+  v3 = and.i32 v1, v2
+  v4 = zext.i64 v3
+  v5 = shl.i64 v0, v4
+  ret v5
+)";
+    let a = code_of(lir, "shl", "macos", "aarch64", false);
+    assert(a.as_str().find("and ") < 0 && a.as_str().find("lsl") >= 0, a.as_str());
+    let x = code_of(lir, "shl", "linux", "x86_64", false);
+    assert(x.as_str().find("and") < 0 && x.as_str().find("shl") >= 0, x.as_str());
+}
+
+// A loop counter carried extended (`lir::loops::wide_ivs`): its 32-bit step's result, which clears the
+// bits above, is the extension the back edge passes (`lv::FOLD_ZX32`), so x86-64 copies nothing.
+const WIDE_COUNTER: str = M"(lir ptr 8
+sym @strided fn global
+fn @strided
+  sig (ptr, i32, i32) -> i64
+b0(v0: ptr, v1: i32, v2: i32):
+  v3 = iconst.i32 0
+  v4 = iconst.i64 0
+  v5 = icmp.ne v1, v3
+  br v5, b1(v4, v4), b3
+b1(v6: i64, v7: i64):
+  v8 = trunc.i32 v6
+  v9 = ptradd v0, v6 * 8
+  v10 = load.i64 v9 align 3
+  v11 = add.i64 v7, v10
+  v12 = add.i32 v8, v2
+  v13 = icmp.ult v12, v1
+  v14 = zext.i64 v12
+  br v13, b1(v14, v11), b2(v11)
+b2(v15: i64):
+  ret v15
+b3:
+  ret v4
+)";
+
+@test
+fn a_32_bit_step_is_its_own_extension() {
+    let x = code_of(WIDE_COUNTER, "strided", "linux", "x86_64", false);
+    assert(x.as_str().find("addl %edx, %eax") >= 0 && x.as_str().find("movl %") < 0, x.as_str());
+}
+
+// A call of a rare block whose arguments are constants and symbol addresses (a panic's message parts) is
+// one call of the object's thunk for them (`const_call`): the site sets no argument register.
+const THUNKED_CALL: str = M"(lir ptr 8
+sym @site fn global
+sym @note fn global
+sym @msg data local
+data @msg size 4 align 0 ro bytes 61626364
+fn @site
+  sig (i64) -> i64
+b0(v0: i64):
+  v1 = iconst.i64 0
+  v2 = icmp.eq v0, v1
+  br v2, b1, b2
+b1: unlikely
+  v3 = symaddr @msg
+  v4 = iconst.i64 4
+  call @note(v3, v4) : (ptr, i64) -> void
+  v5 = iconst.i64 7
+  ret v5
+b2:
+  v6 = add.i64 v0, v0
+  ret v6
+)";
+
+@test
+fn a_rare_call_of_constants_calls_a_thunk() {
+    let a = code_of(THUNKED_CALL, "site", "macos", "aarch64", false);
+    assert(a.as_str().find("adrp") < 0 && a.as_str().find("bl ") >= 0, a.as_str());
+    let x = code_of(THUNKED_CALL, "site", "linux", "x86_64", false);
+    assert(x.as_str().find("(%rip)") < 0 && x.as_str().find("call") >= 0, x.as_str());
+}
+
+// A loop counter's zero on the edge into a frame a branch sets up is `xor`: that code runs after the
+// branch read its condition (`entry_code`). The one between the test and its branch keeps the flags.
+const ZERO_INTO_FRAME: str = M"(lir ptr 8
+sym @count fn global
+sym @g fn global
+fn @count
+  sig (i32) -> i32
+b0(v0: i32):
+  v1 = iconst.i32 0
+  v2 = icmp.eq v0, v1
+  br v2, b3(v1), b1
+b1:
+  jmp b2(v1, v0)
+b2(v3: i32, v4: i32):
+  v5 = call.i32 @g(v3) : (i32) -> i32
+  v6 = xor.i32 v3, v5
+  v7 = iconst.i32 1
+  v8 = sub.i32 v4, v7
+  v9 = icmp.ne v8, v1
+  br v9, b2(v6, v8), b3(v6)
+b3(v10: i32):
+  ret v10
+)";
+
+@test
+fn a_zero_into_a_frame_is_xor() {
+    let x = code_of(ZERO_INTO_FRAME, "count", "linux", "x86_64", false);
+    let at = x.as_str().find("pushq");
+    let to = x.as_str().find("call");
+    assert(at >= 0 && to > at, x.as_str());
+    let setup = x.as_str().slice(at as usize, to as usize);
+    assert(setup.find("$0,") < 0 && setup.find("xorl") >= 0, x.as_str());
+}

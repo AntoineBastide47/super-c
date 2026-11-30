@@ -2035,7 +2035,8 @@ fn cemit_fn_attrs(p: &loader::Package, m: ModuleId, nid: NodeId, fs: cf::CpuFeat
         if g.len() != 0 {
             g.push_str(", ");
         }
-        if noinl {
+        // Kept out of line unless it says how: `always_inline` with `noinline` is an error in gcc.
+        if noinl || always {
             g.push_str("cold");
         } else {
             g.push_str("cold, noinline");
@@ -6576,6 +6577,14 @@ fn lir_stage(p: &mut loader::Package, o: &mut CemitOut) {
         for m in 0..p.modules.len() {
             sealed.push(o.asm_has[m]);
         }
+        if l.prof_bad {
+            eprintln(
+                "error: cannot read the profile '{}' (SC_PROFILE_USE)",
+                stdlib::get_env("SC_PROFILE_USE").unwrap_or(String::new()).as_str(),
+            );
+            p.ok = false;
+        }
+        let prof = replace(&mut l.deref_mut().prof, Map::<u64, Vector<u64>>::new());
         let pkg = &mut l.deref_mut().pkg;
         // A replayed unit's bodies the others may inline, its call graph and its data come from its record.
         for m in 0..held.len() {
@@ -6587,6 +6596,11 @@ fn lir_stage(p: &mut loader::Package, o: &mut CemitOut) {
             if let Some(h) = held.at(m) {
                 lhold::add(pkg, m as u32, h);
             }
+        }
+        // The training runs' counts (`SC_PROFILE_USE`, `-fblock-counts`): the functions they never ran
+        // are cold, the others hot.
+        if prof.len() != 0 {
+            let _ = lrun::profile_use(pkg, &prof, tgt::obj_of(p.build_target).name == "elf");
         }
         let mut r = lrun::Run::new(
             pkg,
@@ -6655,6 +6669,8 @@ fn lir_stage(p: &mut loader::Package, o: &mut CemitOut) {
             }
         }
         pkg.drop_held();
+        // Each body's cold regions to functions of their own, in the cold text (`outline_cold`).
+        lopt::outline_cold(pkg);
         o.lir = Some(l);
     }
     // Without the optimizer, each module this build emitted keeps the symbols it defines (`lhold::defs`),

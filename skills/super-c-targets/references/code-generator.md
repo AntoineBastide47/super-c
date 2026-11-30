@@ -347,6 +347,14 @@ section symbol (`ob::ORel.part`: no global symbol a shared object could interpos
   registers.
 - An indirect sibling call branches through x16: the callee's load right before it in its block
   loads into x16 itself, with no move.
+- Thunked calls (`const_call`, `const_thunk`): a call of no result in a rare block whose 1 to 8
+  arguments (4 on Microsoft x64, 6 on System V) are 32- or 64-bit constants or addresses of symbols
+  reached without the GOT (no TLS) is one call of an object-local thunk in the cold text,
+  `__sc_ct.<callee>.<arguments>`, that sets the argument registers and branches to the callee, which
+  returns, if it does, to the site (a panic's `__sc_panic_str2` call: one instruction, 4 bytes, on
+  arm64, `call` of 5 bytes on x86-64, in place of the six that set the four arguments). The site
+  spills as before a call (`spill_for_call`). Not a call with an aggregate result: its result
+  pointer is an argument the thunk does not set.
 - Flags kept in a block (`btest_x`, `flags_kept`): a select or branch whose condition is the one the
   block tested last (a folded comparison, `folded_cmp`; a byte condition's test) reads those flags
   when every instruction emitted since writes none: on arm64 immediate moves, sums and logic without

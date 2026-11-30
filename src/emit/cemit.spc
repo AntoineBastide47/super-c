@@ -756,6 +756,17 @@ extend CEmit {
             l.pkg.tail = (pk.cg & bman::CG_SIBLING_CALLS) != 0;
             l.strict = (pk.cg & bman::CG_STRICT_ALIASING) != 0;
             l.counts = (pk.cg & bman::CG_BLOCK_COUNTS) != 0;
+            // A training run's counts guide the build (`lir::ir::profile_parse`).
+            if let Some(path) = stdlib::get_env("SC_PROFILE_USE") {
+                switch loader::read_file(&path) {
+                    Some(text) => {
+                        l.prof = lir_ir::profile_parse(&text);
+                    },
+                    None => {
+                        l.prof_bad = true;
+                    },
+                }
+            }
             l.pkg.fmath = pick((pk.cg & bman::CG_ASSOC_MATH) != 0, lir_ir::FM_ASSOC, 0u8) | pick(
                 (pk.cg & bman::CG_RECIP_MATH) != 0,
                 lir_ir::FM_RECIP,
@@ -787,6 +798,7 @@ extend CEmit {
             l.pkg.vucmp = tgt::isa(pk.arch).vector_ucmp;
             l.pkg.ccmp = tgt::isa(pk.arch).ccmp;
             l.pkg.postinc = tgt::isa(pk.arch).post_index;
+            l.pkg.wide_ivs = tgt::isa(pk.arch).wide_counters;
             l.pkg.arg_copy = if tgt::callconv_of(pk.build_target, pk.arch).arg_copy != 0 {
                 tgt::callconv_of(pk.build_target, pk.arch).arg_copy
             } else {
@@ -15163,6 +15175,67 @@ extend CEmit {
         }
         self.mg.pop_subs(nb);
         return ok;
+    }
+
+    // In a native build, the one type that conforms to the interface of dyn type `(pm, dt)`, a conformance
+    // of no parameters to an interface of none: `(em, st)`. An erasure in this build needs a conformance
+    // the interface's extends write (a superinterface's own block included), so this build's values of the
+    // dyn type hold that type's table: a dyn call checks for it and then calls that type's thunk
+    // (`sole_slot`, `lir::lower::Lower::guarded_call`); a value code built apart hands over goes through
+    // its table. Logs the interface (`mbe::conf_key`): a conformance added, removed or changed anywhere
+    // changes what the section read.
+    fn sole_conformer(self: &mut Self, pm: ModuleId, dt: TypeId, em: &mut ModuleId, st: &mut TypeId) bool {
+        let a = self.p().module_ast_const(pm);
+        let y = *unsafe (*a).type_at(dt);
+        if !self.p().native || y.kind != TypeKind::TYPE_DYN {
+            return false;
+        }
+        let di = *unsafe (*a).instance(y.as_data.inst);
+        if di.decl == NODE_NONE {
+            return false;
+        }
+        let iface = DefId { module: di.module, node: di.decl };
+        if self.mg.rec_on {
+            self.mg.mlog.push(mbe::conf_key(self.p(), iface));
+        }
+        let row = self.p().sole_conformance(iface);
+        if di.n != 0 || row == u64::MAX {
+            return false;
+        }
+        *em = (row >> 32) as ModuleId;
+        let ea = self.p().module_ast_const(*em);
+        let ed = unsafe (*ea).ext(row as NodeId).extend_def;
+        *st = unsafe (*ea).type_of(ed.target_type);
+        return ed.generics.len == 0 && *st != TYPE_NONE;
+    }
+
+    /// When the interface of dyn type `(pm, dt)` has one conformance (`sole_conformer`): that type's table
+    /// `<pair>__vtbl` into `tab` (`dyn_pair`) and the thunk it holds for interface method `callee` (a
+    /// method slot of `vt_slot`, past `__free` and `tid`), `<pair>__<method>`, into `out`.
+    pub(package) fn sole_slot(
+        self: &mut Self,
+        pm: ModuleId,
+        dt: TypeId,
+        callee: DefId,
+        tab: &mut String,
+        out: &mut String,
+    ) bool {
+        let mut em: ModuleId = 0;
+        let mut st = TYPE_NONE;
+        if !self.sole_conformer(pm, dt, &mut em, &mut st) {
+            return false;
+        }
+        let e0 = self.err;
+        if !self.dyn_pair(pm, dt, em, st, false, 0, TYPE_NONE, out) {
+            self.err = e0;
+            return false;
+        }
+        tab.push_string(out);
+        tab.push_str("__vtbl");
+        out.push_str("__");
+        let ca = self.p().module_ast_const(callee.module);
+        self.mg.ident(callee.module, unsafe (*ca).at_const(unsafe (*ca).ext_name(callee.node)).as_data.name.text, out);
+        return true;
     }
 
     // Thunks + the vtable definition for one coercion pair (source type -> dyn stem); `own` makes

@@ -3993,7 +3993,7 @@ extend Gen {
         }
         self.cr.lv.three = true;
         self.cr.lv.two = true;
-        self.cr.lv.fold_ops = lv::FOLD_VIEW | lv::FOLD_CMP | lv::FOLD_TST | lv::FOLD_UBFX | lv::FOLD_RMW | lv::FOLD_ROT | lv::FOLD_ROT_NARROW | lv::FOLD_LEA | lv::FOLD_SHAMT | lv::FOLD_SHAMT_EXT | lv::FOLD_BLEN | lv::FOLD_CARRY | lv::FOLD_FSEL | lv::FOLD_LDOP | lv::FOLD_ANY | lv::FOLD_VSHIMM | lv::FOLD_XADDR | lv::FOLD_BRCONJ | lv::FOLD_TRUNC | lv::FOLD_ADC | lv::FOLD_PAIR | lv::FOLD_LANE | lv::FOLD_LANE0 | lv::FOLD_XBFX_EXT | lv::FOLD_ZSHL | lv::FOLD_VSAD | lv::FOLD_VCMEM | lv::FOLD_ZLANE | if self.avx {
+        self.cr.lv.fold_ops = lv::FOLD_VIEW | lv::FOLD_ZX32 | lv::FOLD_CMP | lv::FOLD_TST | lv::FOLD_UBFX | lv::FOLD_RMW | lv::FOLD_ROT | lv::FOLD_ROT_NARROW | lv::FOLD_LEA | lv::FOLD_SHAMT | lv::FOLD_SHAMT_EXT | lv::FOLD_BLEN | lv::FOLD_CARRY | lv::FOLD_FSEL | lv::FOLD_LDOP | lv::FOLD_ANY | lv::FOLD_VSHIMM | lv::FOLD_XADDR | lv::FOLD_BRCONJ | lv::FOLD_TRUNC | lv::FOLD_ADC | lv::FOLD_PAIR | lv::FOLD_LANE | lv::FOLD_LANE0 | lv::FOLD_XBFX_EXT | lv::FOLD_ZSHL | lv::FOLD_VSAD | lv::FOLD_VCMEM | lv::FOLD_ZLANE | if self.avx {
             lv::FOLD_ANY_WIDE | lv::FOLD_VSHIMM_WIDE | lv::FOLD_VLDOP
         } else {
             0
@@ -4926,7 +4926,12 @@ extend Gen {
             }
         }
         self.framing = true;
+        // This code runs after the branch read its condition and after the frame's setup: no flags to
+        // keep, so a move zeroes by `xor`.
+        let kf = self.keep_flags;
+        self.keep_flags = false;
         resolve_moves(self);
+        self.keep_flags = kf;
         self.goto(k, true);
         self.framing = false;
         for j in nf..self.fix.len() {
@@ -6423,6 +6428,7 @@ extend Gen {
                 let mv = self.cr.va[self.cr.vx(m) as usize];
                 self.c.alu_rm(aop, sz, rd, x::at(ast::pick(mv.home == H_SLOT, x::RSP, self.fb), mv.off));
                 self.zf = Zf { reg: rd, sz: sz, at: self.c.len(), pos: self.cr.pos };
+                self.cr.va.index_mut(i as usize).clean = bits == 32;
                 return true;
             }
             let mut ra = self.reg(t.a);
@@ -6449,6 +6455,7 @@ extend Gen {
                     self.cr.va.index_mut(i as usize).clean = true;
                     return true;
                 }
+                // A 32-bit operation clears the bits above (`lv::FOLD_ZX32`).
                 if rd != ra && sum {
                     self.lea_to(
                         sz,
@@ -6462,6 +6469,7 @@ extend Gen {
                             },
                         ),
                     );
+                    self.cr.va.index_mut(i as usize).clean = bits == 32;
                     return true;
                 }
                 if rd != ra {
@@ -6469,6 +6477,7 @@ extend Gen {
                 }
                 self.c.alu_ri(aop, sz, rd, k);
                 self.zf = Zf { reg: rd, sz: sz, at: self.c.len(), pos: self.cr.pos };
+                self.cr.va.index_mut(i as usize).clean = bits == 32;
                 return true;
             }
             let mut rb = self.reg(t.b);
@@ -6495,6 +6504,7 @@ extend Gen {
             };
             if rd != ra && op == O_ADD {
                 self.lea_to(sz, rd, x::ix(ra, rb, 0, 0));
+                self.cr.va.index_mut(i as usize).clean = bits == 32;
                 return true;
             }
             if rd != ra {
@@ -6502,6 +6512,7 @@ extend Gen {
             }
             self.c.alu_rr(aop, sz, rd, rb);
             self.zf = Zf { reg: rd, sz: sz, at: self.c.len(), pos: self.cr.pos };
+            self.cr.va.index_mut(i as usize).clean = bits == 32;
             if op == O_SUB && !small {
                 // Its flags are a compare's of its operands (`compare`).
                 self.held_a = t.a;
@@ -8983,6 +8994,10 @@ extend Gen {
         let sig = t.b;
         let np = b.pool[sig as usize];
         let rt = b.pool[sig as usize + 2];
+        // A call of a failure path of constant arguments: one call of the object's thunk for them.
+        if self.const_call(i, t) {
+            return true;
+        }
         let tpl = if t.op == O_CALL {
             self.intrinsic(t.a)
         } else {
@@ -10536,6 +10551,9 @@ extend Gen {
             self.branch_over(cc, tt, ef);
         } else {
             let at = self.c.jcc32(cc);
+            // The jump read the condition: the moves may zero by `xor`. A jump that comes back below reads
+            // flags no move changed, for those moves left no code.
+            self.keep_flags = false;
             self.edge_moves(ef);
             // No move of `ef` left code (its arguments were in place): its jump alone, inverted.
             if self.c.len() == at + 4 {
@@ -10556,6 +10574,8 @@ extend Gen {
     fn branch_over(self: &mut Self, cc: u32, k: u32, e: u32) {
         self.cr.join_note(k);
         let at = self.c.jcc32(cc);
+        // The jump read the condition (`keep_flags`), as the one that comes back below would.
+        self.keep_flags = false;
         self.edge_moves(e);
         let te = self.cr.b().edge_target(e);
         if self.c.len() == at + 4 {
@@ -10782,6 +10802,121 @@ extend Gen {
         let at = self.c.call32();
         self.called = true;
         self.rels.push(CRel { at: at, kind: x::R_PC32, sym: th, addend: -4 });
+    }
+
+    // Call `i` (`t`) of no result in a rare block (a failure path), of 1 to the convention's register
+    // count of 32- or 64-bit integer or pointer arguments, each a constant or the address of a symbol
+    // `sym_addr` reaches by a RIP-relative `lea` (the arguments `panic_parts` and `panic` pass
+    // `__sc_panic_str2` and `__sc_panic_str`): one call of the object's thunk of the callee and those
+    // arguments (`const_thunk`), as `panic_text`; the callee returns, if it does, to the site. Whether it
+    // did.
+    fn const_call(self: &mut Self, i: u32, t: Inst) bool {
+        let b = self.cr.b();
+        let bk = b.blocks[self.cr.lv.def_blk[i as usize] as usize];
+        let np = b.pool[t.b as usize];
+        let regs: u32 = ast::pick(self.win, 4u32, 6u32);
+        if t.op != O_CALL || b.pool[t.b as usize + 2] != T_NONE as u32 || (bk.flags & BLOCK_RARE) == 0 || np == 0 || np > regs || (b.pool[t.b as usize + 1] & SIG_VARIADIC) != 0 {
+            return false;
+        }
+        let p = unsafe &*self.pkg;
+        let mut key = format("__sc_ct.{}", self.osym_of(t.a));
+        for k in 0..np {
+            let pt = b.pool[(t.b + 3 + k) as usize];
+            let v = b.pool[(t.c + k) as usize];
+            let mut u: u64 = 0;
+            // 32- and 64-bit values: a narrower one takes the ABI's extension.
+            if (pt & AGG) != 0 || pt as u8 != T_I32 && pt as u8 != T_I64 && pt as u8 != T_PTR {
+                return false;
+            }
+            if self.cr.const_of(v, &mut u) {
+                key.format_into(".k{}", u & mask_of(type_bits(pt as u8, 8)));
+                continue;
+            }
+            if v == VNONE || (v & (VPARAM | VFLAG)) != 0 || b.insts[v as usize].op != O_SYMADDR {
+                return false;
+            }
+            let st = b.insts[v as usize];
+            let ps = p.syms[b.syms[st.a as usize] as usize];
+            if ps.kind == SK_TLS || ps.ext || p.pic && ps.linkage == SL_GLOBAL {
+                return false;
+            }
+            key.format_into(".s{}+{}", self.osym_of(st.a), (st.b as i32) as i64);
+        }
+        let th = self.const_thunk(t, &key);
+        self.spill_for_call();
+        self.upper_clear();
+        let at = self.c.call32();
+        self.called = true;
+        self.rels.push(CRel { at: at, kind: x::R_PC32, sym: th, addend: -4 });
+        return true;
+    }
+
+    // The object's thunk `nm` of call `t` (`const_call`), local, in the cold text, made on its first use:
+    // each argument register its constant (`mov`) or its symbol's address (`lea`), then a jump to the
+    // callee, which keeps the site's return address on the stack.
+    fn const_thunk(self: &mut Self, t: Inst, nm: &String) u32 {
+        let have = self.cr.obj().sym(nm.as_str());
+        if self.cr.obj().syms[have as usize].sec != ob::NOSEC {
+            return have;
+        }
+        let b = self.cr.b();
+        let np = b.pool[t.b as usize];
+        let callee = self.osym_of(t.a);
+        let mut bs = Vector::<u8>::new();
+        let mut rl = Vector::<CRel>::new();
+        for k in 0..np {
+            let pt = b.pool[(t.b + 3 + k) as usize] as u8;
+            let v = b.pool[(t.c + k) as usize];
+            let r = self.arg(k);
+            let mut u: u64 = 0;
+            if self.cr.const_of(v, &mut u) {
+                let x = u & mask_of(type_bits(pt, 8));
+                // mov r32, imm32 (zero-extends), or mov r64, imm64.
+                if x <= 0xFFFFFFFF {
+                    if r >= 8 {
+                        bs.push(0x41);
+                    }
+                    bs.push(0xB8 + (r & 7));
+                    for q in 0..4u64 {
+                        bs.push((x >> 8 * q) as u8);
+                    }
+                } else {
+                    bs.push(0x48 | r >> 3);
+                    bs.push(0xB8 + (r & 7));
+                    for q in 0..8u64 {
+                        bs.push((x >> 8 * q) as u8);
+                    }
+                }
+                continue;
+            }
+            // lea r, [rip + disp32].
+            let st = b.insts[v as usize];
+            bs.push(0x48 | r >> 3 << 2);
+            bs.push(0x8D);
+            bs.push((r & 7) << 3 | 5);
+            rl.push(
+                CRel { at: bs.len() as u32, kind: x::R_PC32, sym: self.osym_of(st.a), addend: (st.b as i32) as i64 - 4 },
+            );
+            for _ in 0..4 {
+                bs.push(0);
+            }
+        }
+        // jmp rel32.
+        bs.push(0xE9);
+        rl.push(CRel { at: bs.len() as u32, kind: x::R_PLT32, sym: callee, addend: -4 });
+        for _ in 0..4 {
+            bs.push(0);
+        }
+        let cold = self.cold_text();
+        let o = self.cr.obj();
+        let named = o.named(cold, true);
+        let sec = ast::pick(named == ob::NOSEC, ob::S_TEXT, named);
+        let at = o.define(have, sec, 4, bs.len() as u32, ob::SF_FUNC);
+        o.put(sec, &bs);
+        for q in 0..rl.len() {
+            o.reloc(sec, rl[q].kind, at as u32 + rl[q].at, rl[q].sym, rl[q].addend);
+        }
+        return have;
     }
 
     // The object's thunk of the panic with `text` (`__sc_pk.<the message's symbol>`, local, in the cold

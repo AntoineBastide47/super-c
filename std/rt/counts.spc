@@ -1,5 +1,5 @@
 // The block counts of a `-fblock-counts` build (`build_system::manifest::CG_BLOCK_COUNTS`): each function
-// the compiler lowers counts the executions of its Core IR blocks in a counter of its own, and the
+// the compiler lowers counts the executions of each of its Core IR blocks in a counter of its own, and the
 // registry of the counters (`__sc_bc_table`, `__sc_bc_len`, `lir::lower::Lower::count_registry`) names
 // them. The program's `main` hands `dump` to `atexit`. The loader adds this module to such builds only
 // (`Package::rt_counts`).
@@ -8,11 +8,12 @@ import stdlib;
 @platform(macos | ios | linux | android)
 import unistd;
 
-// One function of the registry: its symbol's name and its counter.
+// One function of the registry: its symbol's name and its counter, a word per Core IR block.
 struct Entry {
     name: *const u8,
     len: usize,
     count: *const u64,
+    blocks: usize,
 }
 
 // The registry the compiler defines in the program (`Lower::count_registry`): its entries, sorted by name.
@@ -26,12 +27,49 @@ extern "C" "windows.h" {
     fn GetCurrentProcessId() u32;
 }
 
-/// Append `name<TAB>count` for each function that ran to the file that $SC_BLOCK_COUNTS names, with each
-/// `%p` in it this process's id, so the processes of one run write files of their own. Nothing without the
-/// variable or when the file does not open.
+/// Append `name<TAB>count` for each function that ran, `count` the executions of its blocks, to the file
+/// that $SC_BLOCK_COUNTS names, and `name<TAB>c0 c1 ..`, the executions of each of its blocks, to the file
+/// that $SC_BLOCK_PROFILE names (a profile `SC_PROFILE_USE` reads), with each `%p` in a name this
+/// process's id, so the processes of one run write files of their own. Nothing for a variable not set or
+/// a file that does not open.
 @export("__sc_bc_dump")
 pub fn dump() {
-    let v = stdlib::getenv("SC_BLOCK_COUNTS");
+    let t = unsafe __sc_bc_table();
+    let n = unsafe __sc_bc_len();
+    let mut totals = String::new();
+    let mut blocks = String::new();
+    for k in 0..n {
+        let e = unsafe &*(t + k);
+        let mut c: u64 = 0;
+        for b in 0..e.blocks {
+            c += unsafe *(e.count + b);
+        }
+        if c != 0 {
+            let name = unsafe str::from_raw(e.name, e.len);
+            totals.push_str(name);
+            totals.format_into("\t{}\n", c);
+            blocks.push_str(name);
+            for b in 0..e.blocks {
+                blocks.format_into(
+                    "{}{}",
+                    if b == 0 {
+                        "\t"
+                    } else {
+                        " "
+                    },
+                    unsafe *(e.count + b),
+                );
+            }
+            blocks.push_byte(b'\n');
+        }
+    }
+    append("SC_BLOCK_COUNTS", &totals);
+    append("SC_BLOCK_PROFILE", &blocks);
+}
+
+// Append `text` to the file the variable `var` names, each `%p` in the name this process's id (`dump`).
+fn append(var: str, text: &String) {
+    let v = stdlib::getenv(var);
     if v == null {
         return;
     }
@@ -45,17 +83,6 @@ pub fn dump() {
         } else {
             path.push_byte(tmpl.byte_at(i));
             i += 1;
-        }
-    }
-    let t = unsafe __sc_bc_table();
-    let n = unsafe __sc_bc_len();
-    let mut text = String::new();
-    for k in 0..n {
-        let e = unsafe &*(t + k);
-        let c = unsafe *e.count;
-        if c != 0 {
-            text.push_str(unsafe str::from_raw(e.name, e.len));
-            text.format_into("\t{}\n", c);
         }
     }
     let f = stdio::fopen(&path, "ab");

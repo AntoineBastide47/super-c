@@ -249,12 +249,13 @@ pub(package) struct Shapes {
 // Whether a build of `p` into `gen_root` may keep the cache. The evaluator check runs every test's body as
 // the emitter lowers it, and a build that asks for the LIR text (`lir_out`) or whose hooks read the LIR
 // (`ext::reads_ir`) needs every body: a replayed body is not rendered. So does `--emit-c` of constant-time
-// code: their object holds every one (`ct_object`); and a `-fblock-counts` build, whose registry names
-// every body's counter (`Lower::count_registry`).
+// code: their object holds every one (`ct_object`); a `-fblock-counts` build, whose registry names
+// every body's counter (`Lower::count_registry`); and a build a profile guides (`SC_PROFILE_USE`), whose
+// file no cache key holds.
 fn cacheable(p: &loader::Package, gen_root: str) bool {
     return !(gen_root.len() == 0 || p.modules.len() == 0 || p.lir_out != null || ext::reads_ir() || stdlib::getenv(
         "SC_LIR_EVAL",
-    ) != null || !p.native && lct::loaded(p) || (p.cg & bman::CG_BLOCK_COUNTS) != 0);
+    ) != null || stdlib::getenv("SC_PROFILE_USE") != null || !p.native && lct::loaded(p) || (p.cg & bman::CG_BLOCK_COUNTS) != 0);
 }
 
 /// The shapes of `p`'s modules (`Shapes`) for a cache in `gen_root`, none when the build keeps no cache
@@ -887,6 +888,8 @@ fn keys_compute(
 // its body (`Shapes.itok`): a lookup by name over every module's extends (`find_method`) picks the first
 // that applies, so a method added, removed, renamed or given another signature anywhere changes what the
 // sections that looked its name up read, and only those.
+// The conformances to each interface name likewise, for the sections that asked for an interface's one
+// conformance (`CEmit::sole_slot`).
 fn method_surface(p: &loader::Package, sh: &Shapes) Map<u64, u64> {
     let mut out = Map::<u64, u64>::new();
     for i in 0..p.idx().items.len() {
@@ -901,6 +904,21 @@ fn method_surface(p: &loader::Package, sh: &Shapes) Map<u64, u64> {
         let nh = fnv(src.slice(it.start as usize, (it.start + it.len) as usize));
         let h = out.get(&nh).map(|x: &u64| *x).unwrap_or(FNV_BASIS);
         out.insert(nh, fnv_mix(fnv_mix(fnv_mix(h, it.module), p.sched.skey[it.owner as usize]), sh.itok[i]));
+    }
+    // Per interface name (`mbe::conf_key`), the extends conforming to an interface of that name, in
+    // package order, the same way: what `CEmit::sole_conformer` reads.
+    for i in 0..p.idx().items.len() {
+        let it = *p.idx().items.at(i);
+        if it.kind != loader::ItemKind::IK_EXTEND as u8 {
+            continue;
+        }
+        let d = p.ext_iface(it.module as u64 << 32 | it.node as u64);
+        if d.node == NODE_NONE {
+            continue;
+        }
+        let k = mbe::conf_key(p, d);
+        let h = out.get(&k).map(|x: &u64| *x).unwrap_or(FNV_BASIS);
+        out.insert(k, fnv_mix(fnv_mix(fnv_mix(h, it.module), p.sched.skey[i]), sh.itok[i]));
     }
     return out;
 }

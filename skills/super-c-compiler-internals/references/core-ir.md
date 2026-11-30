@@ -136,8 +136,12 @@ give two or more cases is one `TM_SWITCH` on the value (`Lowerer::int_switch_pla
 of a piece of at most `SW_PIECE_MAX` (256) values is a case while the switch holds at most
 `SW_CASES_MAX` (1024); a wider piece keeps its comparison on the default edge, and with no
 catch-all the widest piece is the default edge itself. Case values are the pool's 32 bits, so
-the emitter spells them, never the pattern. A column whose literals may spell one value (a
-float, an escaped string, an integer with no record) keeps the arm-order chain. A lowered integer
+the emitter spells them, never the pattern. A `str` column of at least `STR_DISPATCH_MIN` (4)
+plain literals (no escape) tests the length per length, then among the literals of one length
+switches on the byte where they take the most values (`RV_LEN`, `PJ_INDEX_CONST`), then compares
+the one literal left (`Lowerer::str_dispatch`, `str_group`: Roslyn's length-based string switch).
+A column whose literals may spell one value (a float, an escaped string, an integer with no record)
+keeps the arm-order chain. A lowered integer
 literal's `Constant.val` is its exact value in every spelling (`0x41`, `0b1`, `7u8`: lowering reads
 it through `Constant::int_value`), so `CFlow` folds a constant switch by `val`, and
 `inline::switch_on_const` forwards only a constant whose `val` is its value. A builtin limit that

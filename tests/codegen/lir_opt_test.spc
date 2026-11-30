@@ -20306,3 +20306,707 @@ b3(v11: i8):
         same_result(&b, &a, "hex", x[0..1], want[k]);
     }
 }
+
+// Checks of one length that fail into one block, with nothing between them that writes memory or traps,
+// are one check (`coalesce_checks`): the first fails as the chain would and the others pass. A chain of
+// lengths at most constants is one `n <=u 3`; a chain of indices `i`, `i + 1`, `i + 2` below a length of
+// at most `isize::MAX` is one test of `i` and `i + 2`. A store between two checks keeps both: a panic may
+// unwind, and the first store is seen.
+const CHECK_CHAINS: str = M"(lir ptr 8
+sym @four fn global
+sym @window fn global
+sym @stores fn global
+fn @four
+  sig (i64) -> i64
+  slot s0 size 32 align 3
+b0(v0: i64):
+  v1 = slotaddr s0
+  v2 = iconst.i64 1
+  store v2, v1 align 3
+  v3 = iconst.i64 2
+  store v3, v1+8 align 3
+  v4 = iconst.i64 4
+  store v4, v1+16 align 3
+  v5 = iconst.i64 8
+  store v5, v1+24 align 3
+  v6 = iconst.i64 0
+  v7 = icmp.eq v0, v6
+  br v7, b2, b1
+b1:
+  v8 = icmp.ule v0, v2
+  br v8, b2, b3
+b2: unlikely
+  panic "index out of bounds"
+b3:
+  v9 = load.i64 v1 align 3
+  v10 = load.i64 v1+8 align 3
+  v11 = xor.i64 v9, v10
+  v12 = icmp.ule v0, v3
+  br v12, b2, b4
+b4:
+  v13 = load.i64 v1+16 align 3
+  v14 = xor.i64 v11, v13
+  v15 = iconst.i64 3
+  v16 = icmp.ule v0, v15
+  br v16, b2, b5
+b5:
+  v17 = load.i64 v1+24 align 3
+  v18 = xor.i64 v14, v17
+  ret v18
+fn @window
+  sig (i64, i64) -> i64
+  range p1 u 0 8
+  slot s0 size 64 align 3
+b0(v0: i64, v1: i64):
+  v2 = slotaddr s0
+  v3 = iconst.i64 1
+  store v3, v2 align 3
+  v4 = iconst.i64 2
+  store v4, v2+8 align 3
+  v5 = iconst.i64 3
+  store v5, v2+16 align 3
+  v6 = iconst.i64 4
+  store v6, v2+24 align 3
+  v7 = iconst.i64 5
+  store v7, v2+32 align 3
+  v8 = iconst.i64 6
+  store v8, v2+40 align 3
+  v9 = iconst.i64 7
+  store v9, v2+48 align 3
+  v10 = iconst.i64 8
+  store v10, v2+56 align 3
+  v11 = icmp.uge v0, v1
+  br v11, b2, b1
+b1:
+  v12 = add.i64 v0, v3
+  v13 = icmp.uge v12, v1
+  br v13, b2, b3
+b2: unlikely
+  panic "index out of bounds"
+b3:
+  v14 = ptradd v2, v0 * 8
+  v15 = load.i64 v14 align 3
+  v16 = load.i64 v14+8 align 3
+  v17 = xor.i64 v15, v16
+  v18 = add.i64 v0, v4
+  v19 = icmp.uge v18, v1
+  br v19, b2, b4
+b4:
+  v20 = load.i64 v14+16 align 3
+  v21 = xor.i64 v17, v20
+  ret v21
+fn @stores
+  sig (ptr, i64) -> void
+b0(v0: ptr, v1: i64):
+  v2 = iconst.i64 0
+  v3 = icmp.eq v1, v2
+  br v3, b2, b1
+b1:
+  v4 = iconst.i8 17
+  store v4, v0 align 0
+  v5 = iconst.i64 1
+  v6 = icmp.ule v1, v5
+  br v6, b2, b3
+b2: unlikely
+  panic "index out of bounds"
+b3:
+  v7 = iconst.i8 34
+  store v7, v0+1 align 0
+  ret
+)";
+
+@test
+fn a_chain_of_checks_of_one_length_is_one_check() {
+    let (b, a) = optimized(CHECK_CHAINS);
+    let four = text_of(&a, "four");
+    assert(count_of(&four, " br ") == 1 && count_of(&four, " icmp.") == 1, four.as_str());
+    let window = text_of(&a, "window");
+    assert(count_of(&window, " br ") == 1, window.as_str());
+    let stores = text_of(&a, "stores");
+    assert(count_of(&stores, " br ") == 2, stores.as_str());
+    for n in 0..4u64 {
+        let args: []u64 = [n];
+        same_panic(&b, &a, "four", args);
+    }
+    for n in [4u64, 9] {
+        let args: []u64 = [n];
+        same_result(&b, &a, "four", args, 15);
+    }
+    let fails: [u64; 12] = [0, 2, 6, 8, 7, 8, 8, 8, 0xFFFFFFFFFFFFFFFF, 8, 0xFFFFFFFFFFFFFFFE, 8];
+    for k in 0..6 {
+        let args = fails[2 * k..2 * k + 2];
+        same_panic(&b, &a, "window", args);
+    }
+    let first: []u64 = [0, 3];
+    same_result(&b, &a, "window", first, 1 ^ 2 ^ 3);
+    let last: []u64 = [5, 8];
+    same_result(&b, &a, "window", last, 6 ^ 7 ^ 8);
+}
+
+// Constant stores of a struct's fields of several types, tags and alignments are one store
+// (`walk`'s adjacent constant stores): two bytes are one `u16`, beside the `u16` field one `u32`, beside
+// the `u32` field one `u64`, at the lowest field's alignment and untagged.
+@test
+fn constant_stores_of_adjacent_fields_are_one_store() {
+    let src = M"(lir ptr 8
+sym @init fn global
+sym @run fn global
+fn @init
+  sig (ptr) -> void
+b0(v0: ptr):
+  v1 = iconst.i8 1
+  v2 = iconst.i8 2
+  v3 = iconst.i16 3
+  v4 = iconst.i32 4
+  store v1, v0+6 align 0
+  store v2, v0+7 align 0
+  store v3, v0+4 align 1 tbaa 2
+  store v4, v0 align 2 tbaa 3
+  ret
+fn @run
+  sig () -> i64
+  slot s0 size 8 align 3
+b0:
+  v0 = slotaddr s0
+  call @init(v0) : (ptr) -> void
+  v1 = load.i64 v0 align 3
+  ret v1
+)";
+    let (b, a) = optimized(src);
+    let t = text_of(&a, "init");
+    assert(
+        count_of(&t, "store ") == 1 && t.as_str().contains("iconst.i64 144396675937468420") && t.as_str().contains(
+            "v0 align 2\n",
+        ),
+        t.as_str(),
+    );
+    let none: []u64 = [];
+    same_result(&b, &a, "run", none, 0x0201000300000004);
+}
+
+// A loop counter that feeds only its step by 1 and the exit test counts the iterations left down to 0
+// (`lu::down_counts`): from `n` when it starts at 0 (`calls`), from `n - a` in a new block on the entry
+// edge (`span`, signed). The guard before the loop keeps the first value below the bound. A counter the
+// body reads (`sums`), and an unsigned test under a signed guard (`mixed`), keep their tests.
+const DOWN_COUNTS: str = M"(lir ptr 8
+sym @calls fn global
+sym @span fn global
+sym @sums fn global
+sym @mixed fn global
+fn @calls
+  sig (i32) -> i32
+b0(v0: i32):
+  v1 = iconst.i32 0
+  v2 = iconst.i32 1
+  v3 = iconst.i32 3
+  v4 = icmp.ne v0, v1
+  br v4, b1(v2, v1), b3
+b1(v5: i32, v6: i32):
+  v7 = mul.i32 v5, v3
+  v8 = add.i32 v7, v2
+  v9 = add.i32 v6, v2
+  v10 = icmp.ult v9, v0
+  br v10, b1(v8, v9), b2(v8)
+b2(v11: i32):
+  ret v11
+b3:
+  ret v1
+fn @span
+  sig (i32, i32) -> i32
+b0(v0: i32, v1: i32):
+  v2 = iconst.i32 1
+  v3 = iconst.i32 5
+  v4 = icmp.slt v0, v1
+  br v4, b1(v2, v0), b3
+b1(v5: i32, v6: i32):
+  v7 = mul.i32 v5, v3
+  v8 = add.i32 v6, v2
+  v9 = icmp.slt v8, v1
+  br v9, b1(v7, v8), b2(v7)
+b2(v10: i32):
+  ret v10
+b3:
+  ret v2
+fn @sums
+  sig (i32) -> i32
+b0(v0: i32):
+  v1 = iconst.i32 0
+  v2 = iconst.i32 1
+  v3 = icmp.ne v0, v1
+  br v3, b1(v1, v1), b3
+b1(v4: i32, v5: i32):
+  v6 = xor.i32 v4, v5
+  v7 = add.i32 v5, v2
+  v8 = icmp.ult v7, v0
+  br v8, b1(v6, v7), b2(v6)
+b2(v9: i32):
+  ret v9
+b3:
+  ret v1
+fn @mixed
+  sig (i32, i32) -> i32
+b0(v0: i32, v1: i32):
+  v2 = iconst.i32 1
+  v3 = iconst.i32 5
+  v4 = icmp.slt v0, v1
+  br v4, b1(v2, v0), b3
+b1(v5: i32, v6: i32):
+  v7 = mul.i32 v5, v3
+  v8 = add.i32 v6, v2
+  v9 = icmp.ult v8, v1
+  br v9, b1(v7, v8), b2(v7)
+b2(v10: i32):
+  ret v10
+b3:
+  ret v2
+)";
+
+// The value of `f(x) = x * k (+ 1 when `inc`)` applied `n` times to `x0`, as i32.
+const fn iterated(x0: u64, k: u64, inc: bool, n: u64) u64 {
+    let mut x = x0;
+    for _ in 0..n {
+        x = x * k + inc as u64 & 0xFFFFFFFF;
+    }
+    return x;
+}
+
+@test
+fn a_counter_that_only_meets_its_bound_counts_down() {
+    let (b, a) = optimized(DOWN_COUNTS);
+    let calls = text_of(&a, "calls");
+    assert(count_of(&calls, "icmp.ult") == 0 && count_of(&calls, "sub.i32") == 1, calls.as_str());
+    let span = text_of(&a, "span");
+    assert(count_of(&span, "icmp.slt") == 1 && count_of(&span, "sub.i32") == 2, span.as_str());
+    let sums = text_of(&a, "sums");
+    assert(count_of(&sums, "icmp.ult") == 1, sums.as_str());
+    let mixed = text_of(&a, "mixed");
+    assert(count_of(&mixed, "icmp.ult") == 1, mixed.as_str());
+    for n in [0u64, 1, 2, 7, 100] {
+        let args: []u64 = [n];
+        let want = if n == 0 {
+            0
+        } else {
+            iterated(1, 3, true, n)
+        };
+        same_result(&b, &a, "calls", args, want);
+    }
+    // (a, n) as i32 bits: n - a iterations where a <s n, else none.
+    let pairs: [u64; 10] = [0xFFFFFFFD, 4, 5, 5, 6, 5, 0xFFFFFFF6, 0xFFFFFFFE, 0x80000000, 0x80000003];
+    let runs: [u64; 5] = [7, 0, 0, 8, 3];
+    for k in 0..5 {
+        let args = pairs[2 * k..2 * k + 2];
+        same_result(&b, &a, "span", args, iterated(1, 5, false, runs[k]));
+    }
+}
+
+// A constant local array passed as a read-only view (`[]T`: `ref p0 4 inner readonly`) goes to read-only
+// data (`const_slots`): the view's slot holds its address, which only stores into that slot and the call
+// read. A view the callee may write through (`scale`, no `readonly`), and one the caller reads back
+// (`peek`), keep the array in its slot.
+const VIEW_TABLES: str = M"(lir ptr 8
+sym @sum fn global noinline
+sym @scale fn global noinline
+sym @site fn global
+sym @written fn global
+sym @peek fn global
+fn @sum
+  layout l0 size 16 align 3 [0 ptr, 8 i64]
+  sig (l0) -> i32
+  ref p0 4 inner readonly
+b0(v0: ptr):
+  v1 = load.ptr v0 align 3
+  v2 = load.i32 v1 align 2
+  v3 = load.i32 v1+4 align 2
+  v4 = load.i32 v1+12 align 2
+  v5 = add.i32 v2, v3
+  v6 = add.i32 v5, v4
+  ret v6
+fn @scale
+  layout l0 size 16 align 3 [0 ptr, 8 i64]
+  sig (l0) -> i32
+  ref p0 4 inner noalias
+b0(v0: ptr):
+  v1 = load.ptr v0 align 3
+  v2 = iconst.i32 7
+  store v2, v1+4 align 2
+  v3 = load.i32 v1 align 2
+  ret v3
+fn @site
+  layout l0 size 16 align 3 [0 ptr, 8 i64]
+  sig () -> i32
+  slot s0 size 16 align 2
+  slot s1 size 16 align 3
+b0:
+  v0 = slotaddr s0
+  v1 = iconst.i64 223338299403
+  store v1, v0 align 2
+  v2 = iconst.i64 403726925847
+  store v2, v0+8 align 2
+  v3 = slotaddr s1
+  store v0, v3 align 3
+  v4 = iconst.i64 4
+  store v4, v3+8 align 3
+  v5 = call.i32 @sum(v3) : (l0) -> i32
+  ret v5
+fn @written
+  layout l0 size 16 align 3 [0 ptr, 8 i64]
+  sig () -> i32
+  slot s0 size 16 align 2
+  slot s1 size 16 align 3
+b0:
+  v0 = slotaddr s0
+  v1 = iconst.i64 223338299403
+  store v1, v0 align 2
+  v2 = iconst.i64 403726925847
+  store v2, v0+8 align 2
+  v3 = slotaddr s1
+  store v0, v3 align 3
+  v4 = iconst.i64 4
+  store v4, v3+8 align 3
+  v5 = call.i32 @scale(v3) : (l0) -> i32
+  v6 = load.i32 v0+4 align 2
+  v7 = add.i32 v5, v6
+  ret v7
+fn @peek
+  layout l0 size 16 align 3 [0 ptr, 8 i64]
+  sig () -> i32
+  slot s0 size 16 align 2
+  slot s1 size 16 align 3
+b0:
+  v0 = slotaddr s0
+  v1 = iconst.i64 223338299403
+  store v1, v0 align 2
+  v2 = iconst.i64 403726925847
+  store v2, v0+8 align 2
+  v3 = slotaddr s1
+  store v0, v3 align 3
+  v4 = iconst.i64 4
+  store v4, v3+8 align 3
+  v5 = call.i32 @sum(v3) : (l0) -> i32
+  v6 = load.ptr v3 align 3
+  v7 = iconst.i32 1
+  store v7, v6 align 2
+  v8 = load.i32 v0 align 2
+  v9 = add.i32 v5, v8
+  ret v9
+)";
+
+@test
+fn a_constant_array_a_read_only_view_passes_is_data() {
+    let (b, a) = optimized(VIEW_TABLES);
+    let s = text_of(&a, "site");
+    assert(s.contains("@site.const0") && count_of(&s, "store ") == 2, s.as_str());
+    let w = text_of(&a, "written");
+    assert(!w.contains("@written.const"), w.as_str());
+    let p = text_of(&a, "peek");
+    assert(!p.contains("@peek.const"), p.as_str());
+    let none: []u64 = [];
+    same_result(&b, &a, "site", none, 11 + 52 + 94);
+    same_result(&b, &a, "written", none, 11 + 7);
+    same_result(&b, &a, "peek", none, 11 + 52 + 94 + 1);
+}
+
+// A chain of four checks of `i + c` against one length, with a store after each, runs a copy without the
+// checks where one test shows all pass (`clone_checks`): the stores are there twice (but the last, which
+// the walk then sinks into the block after both), the chain's checks once. Where a check fails, the chain runs and fails at that check; where all pass, both write the same.
+const CHECK_CLONES: str = M"(lir ptr 8
+sym @offsets fn global
+fn @offsets
+  sig (i64, i64) -> i64
+  range p1 u 0 16
+  slot s0 size 128 align 3
+b0(v0: i64, v1: i64):
+  v2 = slotaddr s0
+  v3 = iconst.i64 1
+  v4 = iconst.i64 3
+  v5 = iconst.i64 5
+  v6 = iconst.i64 8
+  v7 = iconst.i64 77
+  v8 = iconst.i8 0
+  v9 = iconst.i64 128
+  memset v2, v8, v9
+  v10 = add.i64 v0, v3
+  v11 = icmp.uge v10, v1
+  br v11, b2, b1
+b1:
+  v12 = ptradd v2, v0 * 8
+  store v7, v12+8 align 3
+  v13 = add.i64 v0, v4
+  v14 = icmp.uge v13, v1
+  br v14, b2, b3
+b2: unlikely
+  panic "index out of bounds"
+b3:
+  store v7, v12+24 align 3
+  v15 = add.i64 v0, v5
+  v16 = icmp.uge v15, v1
+  br v16, b2, b4
+b4:
+  store v7, v12+40 align 3
+  v17 = add.i64 v0, v6
+  v18 = icmp.uge v17, v1
+  br v18, b2, b5
+b5:
+  store v7, v12+64 align 3
+  v19 = load.i64 v2+64 align 3
+  v20 = load.i64 v2+72 align 3
+  v21 = add.i64 v19, v20
+  v22 = load.i64 v12+8 align 3
+  v23 = add.i64 v21, v22
+  ret v23
+)";
+
+@test
+fn a_chain_of_checks_with_stores_runs_a_copy_without_them() {
+    let (b, a) = optimized(CHECK_CLONES);
+    let t = text_of(&a, "offsets");
+    assert(count_of(&t, "store ") >= 7 && count_of(&t, "panic") == 1, t.as_str());
+    // (i, n): all pass, or pass as the sums wrap past the type's top (the chain runs).
+    let ok: [u64; 8] = [0, 9, 1, 16, 7, 16, 0xFFFFFFFFFFFFFFFF, 16];
+    for k in 0..4 {
+        let args = ok[2 * k..2 * k + 2];
+        let mut e = leval::Eval::new(&b);
+        let o = e.run(b.find_symbol("offsets"), args);
+        assert_eq(o.kind, leval::EV_OK);
+        same_result(&b, &a, "offsets", args, o.value);
+    }
+    // The last fails, the first fails, the third fails.
+    let bad: [u64; 6] = [8, 16, 15, 16, 12, 16];
+    for k in 0..3 {
+        let args = bad[2 * k..2 * k + 2];
+        same_panic(&b, &a, "offsets", args);
+    }
+}
+
+// A switch on a `str` of plain literals tests the length, then, among the literals of one length, the
+// byte where they differ most, then one literal (`Lower::str_dispatch`): `kw` switches on a byte (`a` at
+// byte 3 of `abc_`), the empty literal and a one-byte one have lengths of their own, and `esc`, with an
+// escape, keeps the chain of comparisons. The release build agrees with the debug one on every word.
+const STR_DISPATCH: str = M"(@noinline
+fn kw(s: str) u32 {
+    return switch s {
+        "return" => 1,
+        "struct" => 2,
+        "extend" => 3,
+        "import" => 4,
+        "abcx" => 5,
+        "abcy" => 6,
+        "abdz" => 7,
+        "" => 8,
+        "a" => 9,
+        _ => 0,
+    };
+}
+@noinline
+fn esc(s: str) u32 {
+    return switch s {
+        "a\\tb" => 1,
+        "fn" => 2,
+        "let" => 3,
+        "mut" => 4,
+        _ => 0,
+    };
+}
+fn main() i32 {
+    let words: [str; 22] = ["return", "struct", "extend", "import", "abcx", "abcy", "abdz", "", "a", "returm", "struc", "structs", "abcz", "abdx", "b", "impor", "importt", "exten", "a\\tb", "fn", "let", "mut"];
+    let mut s: u64 = 0;
+    for i in 0..22usize {
+        s = s.wrapping_mul(16).wrapping_add(kw(words[i]) as u64).wrapping_mul(8).wrapping_add(esc(words[i]) as u64);
+    }
+    println("{}", s);
+    return 0;
+}
+)";
+
+@test
+fn a_string_switch_dispatches_on_a_byte() {
+    let out = same_and_printed("string dispatch", STR_DISPATCH, "kw");
+    let t = printed(&out, "kw");
+    assert(t.len() != 0 && t.contains("switch ") && !t.contains("@memcmp"), out.as_str());
+}
+
+// A training run's block counts guide the build (`lrun::profile_use`): a function the profile does not
+// name never ran and is cold; one it names, whole or past a module prefix the counting build added, ran
+// and goes to the hot text; a profile that names no function of the package changes nothing. The parser
+// (`profile_parse`) adds up the block counts of a function's lines, gives none for a line of one count and
+// skips a line that is not counts.
+@test
+fn a_profile_makes_the_functions_that_never_ran_cold() {
+    let text = M"(lir ptr 8
+sym @hot fn global
+sym @warm fn global
+sym @never fn global
+fn @hot
+  sig () -> i64
+b0:
+  v0 = iconst.i64 1
+  ret v0
+fn @warm
+  sig () -> i64
+b0:
+  v0 = iconst.i64 2
+  ret v0
+fn @never
+  sig () -> i64
+b0:
+  v0 = iconst.i64 3
+  ret v0
+)";
+    let mut err = String::new();
+    let mut pk = lparse::parse(text, &mut err).unwrap();
+    let other = profile_parse("other\t4\n");
+    assert(!lrun::profile_use(&mut pk, &other, true), "a profile of another program");
+    assert(!pk.syms[pk.find_symbol("never") as usize].cold, "unchanged");
+    let blocks = profile_parse("f\t1 0 2\nf\t3 0 0\nf\t9\ng\t5\nbad\t1 x\nnone\t\n");
+    let f = blocks.get(&fnv("f")).unwrap();
+    assert(f.len() == 3 && f[0] == 4 && f[1] == 0 && f[2] == 2, "block counts add up");
+    assert(blocks.get(&fnv("g")).unwrap().len() == 0 && blocks.get(&fnv("bad")).is_none(), "totals and bad lines");
+    assert(blocks.get(&fnv("none")).is_none(), "a line without counts");
+    let ran = profile_parse("hot\t903\nmain__warm\t6\n");
+    assert(lrun::profile_use(&mut pk, &ran, true), "the profile");
+    let hot = pk.syms[pk.find_symbol("hot") as usize];
+    let warm = pk.syms[pk.find_symbol("warm") as usize];
+    let never = pk.syms[pk.find_symbol("never") as usize];
+    assert(!hot.cold && !warm.cold && never.cold, "cold marks");
+    assert(
+        hot.sect != NONE && pk.spell(hot.sect) == ".text.hot" && warm.sect == hot.sect && never.sect == NONE,
+        "hot text",
+    );
+}
+
+// A dyn call of an interface of one conformance checks for that type's table and then calls its method
+// directly (`CEmit::sole_slot`, `Lower::guarded_call`), else through the table, which a value from code
+// built apart may hold; also through a superinterface whose one conformance a sub-interface's type writes.
+// A conformance `@derive` writes counts as one, so an interface of two has no check.
+const SOLE_CONFORMANCE: str = M"(interface Named {
+    fn tag(self: &Self) u64 {
+        return 5;
+    }
+}
+
+interface Base {
+    fn a(self: &Self) u64;
+}
+
+interface Sub: Base {
+    fn b(self: &Self) u64;
+}
+
+@derive(Named)
+struct A {
+    pub v: u64,
+}
+
+struct B {
+    pub v: u64,
+}
+
+extend B as Named {
+    fn tag(self: &Self) u64 {
+        return self.v;
+    }
+}
+
+struct X {
+    pub v: u64,
+}
+
+extend X as Base {
+    fn a(self: &Self) u64 {
+        return self.v + 1;
+    }
+}
+
+extend X as Sub {
+    fn b(self: &Self) u64 {
+        return self.v + 2;
+    }
+}
+
+@noinline
+fn calls(d: &dyn Named, e: &dyn Base, s: &dyn Sub) u64 {
+    return d.tag() + e.a() * 100 + s.b() * 10000;
+}
+
+fn main(argv: Vector<str>) i32 {
+    let n = argv.len() as u64;
+    let a = A { v: n };
+    let b = B { v: n + 10 };
+    let x = X { v: n };
+    let s: &dyn Sub = &x;
+    println("{} {}", calls(&a, s, s), calls(&b, &x, s));
+    return 0;
+}
+)";
+
+@test
+fn a_dyn_call_of_an_interface_of_one_conformance_is_direct() {
+    let out = same_and_printed("sole conformance", SOLE_CONFORMANCE, "calls");
+    let body = printed(&out, "calls");
+    assert(body.contains("@X__Base_") && body.contains("@X__Sub_") && !body.contains("Named_"), body);
+    assert(body.contains("icmp.eq") && body.contains("call.ind"), body);
+}
+
+// A region whose every path ends the program moves to a cold function of its own (`lopt::outline_cold`):
+// the body calls it with the values it reads, the constants among them made again there. A region of too
+// few instructions stays.
+const COLD_REGION: str = M"(lir ptr 8
+sym @f fn global
+sym @report fn global
+fn @f
+  sig (i64, i64) -> i64
+b0(v0: i64, v1: i64):
+  v2 = iconst.i64 7
+  v3 = icmp.ult v0, v1
+  br v3, b1, b2
+b1:
+  ret v0
+b2:
+  v4 = add.i64 v0, v2
+  v5 = mul.i64 v4, v1
+  v6 = add.i64 v5, v2
+  v7 = mul.i64 v6, v0
+  v8 = add.i64 v7, v1
+  v9 = mul.i64 v8, v2
+  v10 = add.i64 v9, v0
+  v11 = mul.i64 v10, v1
+  v12 = add.i64 v11, v2
+  v13 = mul.i64 v12, v0
+  call @report(v13) : (i64) -> void
+  unreachable
+)";
+
+@test
+fn an_error_path_moves_to_a_cold_function() {
+    let mut err = String::new();
+    let mut pk = lparse::parse(COLD_REGION, &mut err).unwrap();
+    lopt::outline_cold(&mut pk);
+    let c = pk.find_symbol("f.cold0");
+    assert(c != NONE && pk.syms[c as usize].cold && pk.syms[c as usize].def != NONE, "the cold function");
+    verified(&pk);
+    let mut f = String::new();
+    lprint::print_body(&pk, "f", &pk.bodies[pk.syms[pk.find_symbol("f") as usize].def as usize], &mut f);
+    assert(f.as_str().contains("call @f.cold0(v0, v1)") && !f.as_str().contains("mul"), f.as_str());
+    let mut g = String::new();
+    lprint::print_body(&pk, "f.cold0", &pk.bodies[pk.syms[c as usize].def as usize], &mut g);
+    assert(g.as_str().contains("iconst.i64 7") && g.as_str().contains("call @report"), g.as_str());
+    // Without enough instructions the region stays.
+    let short = M"(lir ptr 8
+sym @f fn global
+sym @report fn global
+fn @f
+  sig (i64, i64) -> i64
+b0(v0: i64, v1: i64):
+  v2 = icmp.ult v0, v1
+  br v2, b1, b2
+b1:
+  ret v0
+b2:
+  v3 = mul.i64 v0, v1
+  call @report(v3) : (i64) -> void
+  unreachable
+)";
+    let mut ps = lparse::parse(short, &mut err).unwrap();
+    lopt::outline_cold(&mut ps);
+    assert(ps.find_symbol("f.cold0") == NONE, "a short region stays");
+}

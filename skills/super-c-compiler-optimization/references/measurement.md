@@ -88,8 +88,8 @@ Hosted runners are VMs without hardware counters (Linux `perf stat` reports `<no
 macOS prints no instructions retired, Windows lists only the `Timer` source), so CI counts work
 in the compiler itself, with no C compiler. The Release workflow's `counts` jobs
 (`.github/actions/build-counts`) build this commit's compiler natively at the release profile with
-`-fno-prove -fblock-counts`: each function counts the executions of its Core IR blocks in a counter
-of its own, and the program writes the nonzero ones at exit (`name<TAB>count` lines, to
+`-fno-prove -fblock-counts`: each function counts the executions of each of its Core IR blocks, and
+the program writes the sum of each function that ran at exit (`name<TAB>count` lines, to
 `$SC_BLOCK_COUNTS` with `%p` the process id; `std/rt/counts.spc`). The counted compiler runs a cold
 native `build --profile=debug --jobs=1 --bootstrap-tags` of its own sources, prover on, and
 `counts.py summarize` totals the counters. The base is the count the last release's run saved: the

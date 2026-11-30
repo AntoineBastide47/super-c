@@ -190,8 +190,14 @@ pub(package) struct Lower {
     pub(package) wrap: bool,
     /// Accesses of typed places carry their type tags (`MEM_TBAA`, `-fstrict-aliasing`).
     pub(package) strict: bool,
-    /// Each body counts the executions of its Core IR blocks (`-fblock-counts`): `ctr`, `count_block`.
+    /// Each body counts the executions of each of its Core IR blocks (`-fblock-counts`): `ctr`,
+    /// `count_block`.
     pub(package) counts: bool,
+    /// The training runs' block counts by function (`SC_PROFILE_USE`, `profile_parse`): a block they never
+    /// entered, of a function that ran, is unlikely (`profile_blocks`).
+    pub(package) prof: Map<u64, Vector<u64>>,
+    /// The file `SC_PROFILE_USE` names does not read.
+    pub(package) prof_bad: bool,
     /// Bodies lowered and refused.
     pub(package) nbodies: u64,
     err: str<'static>,
@@ -295,6 +301,8 @@ extend Lower {
             wrap: wrap,
             strict: false,
             counts: false,
+            prof: Map::<u64, Vector<u64>>::new(),
+            prof_bad: false,
             ctr: NONE,
             nbodies: 0,
             err: "",
@@ -2461,7 +2469,7 @@ extend Lower {
         if self.ctr != NONE && self.pkg.syms[self.ctr as usize].def == NONE {
             let nb: []u8 = [];
             let nr: []Reloc = [];
-            let _ = self.pkg.add_data(self.ctr, 8, 3, false, nb, nr);
+            let _ = self.pkg.add_data(self.ctr, 8 * (self.lblk.len() as u32).max(1), 3, false, nb, nr);
             self.pend.push(self.ctr);
         }
         if cnode == NODE_NONE {
@@ -2640,19 +2648,49 @@ extend Lower {
                 self.b.begin(self.lblk[blk as usize]);
             }
             if self.ctr != NONE {
-                self.count_block();
+                self.count_block(blk);
             }
             if !self.lower_block(c, b, blk) {
                 return false;
             }
         }
+        if self.prof.len() != 0 {
+            self.profile_blocks(name);
+        }
         return self.finish(name);
     }
 
-    // One more execution of the Core IR block that begins here, in the body's counter (`counts`).
-    fn count_block(self: &mut Self) {
+    // The blocks the training runs never entered, of function `name` that ran, are unlikely: the
+    // optimizer's estimate makes them rare, so the layout puts them last and the inliner leaves their
+    // calls (LLVM's and RyuJIT's profile-guided block weights). A profile of each Core IR block only, of
+    // as many as the body has.
+    fn profile_blocks(self: &mut Self, name: str) {
+        let nb = self.lblk.len();
+        let mut ran = false;
+        switch self.prof.get(&fnv(name)) {
+            Some(v) => {
+                if v.len() != nb {
+                    return;
+                }
+                for k in 0..nb {
+                    ran = ran || v[k] != 0;
+                }
+                for k in 0..nb {
+                    let lb = self.lblk[k];
+                    if ran && v[k] == 0 && lb != NONE {
+                        self.b.blocks.index_mut(lb as usize).flags |= BLOCK_UNLIKELY;
+                    }
+                }
+            },
+            None => {},
+        }
+    }
+
+    // One more execution of Core IR block `blk`, which begins here, in its word of the body's counter
+    // (`counts`).
+    fn count_block(self: &mut Self, blk: u32) {
         let k = self.sym_of(self.ctr);
-        let a = self.inst(O_SYMADDR, T_PTR, 0, k, 0, VNONE);
+        let a = self.inst(O_SYMADDR, T_PTR, 0, k, blk * 8, VNONE);
         let v = self.load(T_I64, a, 0, false);
         let w = self.arith(O_ADD, v, self.iconst(T_I64, 1));
         self.store(w, a, 0, false);
@@ -7413,6 +7451,67 @@ extend Lower {
 
     // A call of `name` (or of function value `fv`) with `args` of types `tys`, the first `nfixed`
     // fixed; its result of type `ti` (`(m, t)`), in memory at `dst` (a temporary when VNONE).
+    // A dyn call whose interface has one conformance (`CEmit::sole_slot`): when the value's table `vt` is
+    // that type's (`tab`), a call of its thunk `th`, which the optimizer makes direct and may inline, else
+    // the call through the table's word at `off`: code built apart from this build may hand over a value
+    // of another type (RyuJIT's guarded devirtualization). As `emit_call`, of which it makes both calls,
+    // into one result.
+    fn guarded_call(
+        self: &mut Self,
+        name: str,
+        off: u32,
+        vt: Value,
+        tab: Value,
+        th: Value,
+        args: &Vector<Value>,
+        tys: &Vector<u32>,
+        nfixed: u32,
+        variadic: bool,
+        ti: TyI,
+        c: &mut cbe::CEmit,
+        m: ModuleId,
+        t: TypeId,
+        dst: Value,
+    ) Value {
+        let out = if ti.cls == VC_MEM && dst == VNONE {
+            self.temp(ti)
+        } else {
+            dst
+        };
+        let slot = if ti.cls == VC_SCALAR {
+            self.temp(ti)
+        } else {
+            VNONE
+        };
+        let same = self.icmp(C_EQ, vt, tab);
+        let bd = self.block();
+        let bt = self.block();
+        let bj = self.block();
+        let ed = self.edge(bd, NONE, NONE);
+        let et = self.edge(bt, NONE, NONE);
+        let _ = self.inst(O_BR, T_NONE, 0, same, ed, et);
+        for k in 0..2 {
+            self.b.begin(ast::pick(k == 0, bd, bt));
+            let f = if k == 0 {
+                th
+            } else {
+                self.load(T_PTR, vt, off, false)
+            };
+            let r = self.emit_call(name, f, args, tys, nfixed, variadic, ti, c, m, t, out);
+            if slot != VNONE {
+                self.store(r, slot, 0, false);
+            }
+            let ej = self.edge(bj, NONE, NONE);
+            let _ = self.inst(O_JMP, T_NONE, 0, ej, VNONE, VNONE);
+        }
+        self.b.begin(bj);
+        return if slot != VNONE {
+            self.load(ti.mty, slot, 0, false)
+        } else {
+            out
+        };
+    }
+
     fn emit_call(
         self: &mut Self,
         name: str,
@@ -8190,6 +8289,11 @@ extend Lower {
         name: &mut String,
     ) bool {
         let mut fv = VNONE;
+        // A dyn call's guard (`guarded_call`): the value's table, the one conformance's table and thunk.
+        let mut gvt = VNONE;
+        let mut gtab = VNONE;
+        let mut gfn = VNONE;
+        let mut goff: u32 = 0;
         let mut first: u32 = 0;
         let mut snapped = false; // `binds` holds the callee's bindings (`bind_callee`)
         let mut pcallee = t.callee;
@@ -8263,6 +8367,16 @@ extend Lower {
                 let d = self.load(T_PTR, fa, 0, false);
                 let vt = self.load(T_PTR, fa, pb, false);
                 fv = self.load(T_PTR, vt, slot * pb, false);
+                // The interface's one conformance: its table and thunk guard the call (`sole_slot`,
+                // `guarded_call`); a `Free::free` call (slot 0) reads the table alone.
+                let mut th = String::new();
+                let mut tab = String::new();
+                if slot >= 2 && c.sole_slot(om, ot, t.callee, &mut tab, &mut th) {
+                    gvt = vt;
+                    gtab = self.symaddr(&tab, SK_DATA);
+                    gfn = self.symaddr(&th, SK_FUNC);
+                    goff = slot * pb;
+                }
                 args.push(d);
                 tys.push(T_PTR);
                 first = 1;
@@ -8467,7 +8581,11 @@ extend Lower {
             ti,
             &mut r,
         ) {
-            r = self.emit_call(nm, fv, &*args, &*tys, nfixed, variadic, ti, c, b.module, dty, dst);
+            r = if gfn != VNONE {
+                self.guarded_call(nm, goff, gvt, gtab, gfn, &*args, &*tys, nfixed, variadic, ti, c, b.module, dty, dst)
+            } else {
+                self.emit_call(nm, fv, &*args, &*tys, nfixed, variadic, ti, c, b.module, dty, dst)
+            };
             if ext && fv == VNONE {
                 self.mark_ext(nm);
             }
@@ -12485,9 +12603,9 @@ extend Lower {
 
     /// The registry of a `-fblock-counts` build's counters (`counts`), in the object of unit `unit` (the
     /// writer `std::rt::counts`, whose source is `file`): one entry per counter, sorted by its function's
-    /// name, of the name's address and length and the counter's address (`__sc_bcr.entries`, the names in
-    /// `__sc_bcr.names`), and the functions `__sc_bc_table` and `__sc_bc_len` that give them. Called once
-    /// every body of the build is lowered.
+    /// name, of the name's address and length, the counter's address and its words, one per Core IR block
+    /// (`__sc_bcr.entries`, the names in `__sc_bcr.names`), and the functions `__sc_bc_table` and
+    /// `__sc_bc_len` that give them. Called once every body of the build is lowered.
     pub(package) fn count_registry(self: &mut Self, unit: u32, file: str) {
         let mut ctrs = Vector::<(String, u32)>::new();
         for s in 0..self.pkg.syms.len() {
@@ -12502,15 +12620,17 @@ extend Lower {
         let mut names = Vector::<u8>::new();
         let mut init = Vector::<u8>::new();
         let mut relocs = Vector::<Reloc>::new();
-        init.resize_default(ctrs.len() * 3 * pb as usize);
+        init.resize_default(ctrs.len() * 4 * pb as usize);
         let ns = self.pkg.symbol("__sc_bcr.names", SK_DATA);
         for k in 0..ctrs.len() {
-            let e = k as u32 * 3 * pb;
+            let e = k as u32 * 4 * pb;
             let n = ctrs[k].0.as_str();
+            let words = self.pkg.data[self.pkg.syms[ctrs[k].1 as usize].def as usize].size as u64 / 8;
             relocs.push(Reloc { offset: e, sym: ns, addend: names.len() as i64 });
             relocs.push(Reloc { offset: e + 2 * pb, sym: ctrs[k].1, addend: 0 });
             for j in 0..pb {
                 init.set((e + pb + j) as usize, (n.len() as u64 >> (8 * j) as u64) as u8);
+                init.set((e + 3 * pb + j) as usize, (words >> (8 * j) as u64) as u8);
             }
             for j in 0..n.len() {
                 names.push(n.byte_at(j));

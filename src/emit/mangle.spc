@@ -5007,6 +5007,18 @@ pub(package) fn niche_none(k: lay::Niche, out: &mut String) {
     }
 }
 
+/// The key of interface `iface`'s conformances in a section's method log (`Mangler.mlog`), by the
+/// interface's name: `driver::tuc::method_surface` gives each the conformances to every interface of
+/// that name.
+pub(package) fn conf_key(p: &loader::Package, iface: DefId) u64 {
+    let a = p.module_ast_const(iface.module);
+    let n = unsafe (*a).at_const(unsafe (*a).ext_name(iface.node)).as_data.name.text;
+    return fnv(p.modules.at(iface.module as usize).source.as_str().slice(n.start as usize, n.end as usize)) ^ CONF_SALT;
+}
+
+// Tells the conformance keys (`conf_key`) apart from the method names' hashes.
+const CONF_SALT: u64 = 0x636F6E666F726D73;
+
 pub(package) const fn if_s(c: bool, a: str<'static>, b: str<'static>) str<'static> {
     if c {
         return a;

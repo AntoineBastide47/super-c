@@ -628,13 +628,20 @@ extend Run {
         if minmax {
             sc.o.forget();
         }
-        if sc.o.dead_allocs(p, b) || placed || minmax {
+        // A chain of checks of one length that stores between them runs a copy without them where all
+        // pass; the run then folds the copy.
+        let cloned = sc.o.clone_checks(p, b);
+        if sc.o.dead_allocs(p, b) || placed || minmax || cloned {
             let _ = sc.o.run(p, b, true);
         }
         // The loops' counted addresses as pointers their accesses step, on the loops' final shape.
         if p.postinc {
             let _ = sc.o.pointer_ivs(p, b);
         }
+        // A counter that only meets its bound counts down to 0, on the loops' final shape.
+        let _ = sc.o.down_counts(p, b);
+        // A 32-bit counter an address reads extended is carried extended, where that is free.
+        let _ = sc.o.wide_ivs(p, b);
         if p.sum_trees {
             sc.o.reassociate(p, b);
         }
@@ -1264,6 +1271,36 @@ fn warm_copies(b: &Body, only: &mut Vector<bool>) bool {
 /// `Run::job` for `driver::sched::run_jobs`: `ctx` is the `Run`.
 pub(package) fn job(ctx: *mut void, j: u32) {
     (unsafe &*(ctx as *const Run)).job(j);
+}
+
+/// The training runs' counts `prof` (`profile_parse`) guide `pk` (`SC_PROFILE_USE`): a function of a
+/// body of `pk` that no line names never ran, and is cold (`Sym.cold`: the cold text, and a call of it is
+/// a rare path, which the inliner and the layout read; LLVM's profile-guided `.text.unlikely`); with
+/// `hot`, each one that ran, of no section of its own, goes to `.text.hot`, which the ELF linkers place
+/// before the other text, so the code that runs lies together. Whether the profile names a function: a
+/// profile of another program changes nothing.
+pub(package) fn profile_use(pk: &mut Package, prof: &Map<u64, Vector<u64>>, hot: bool) bool {
+    let mut named = false;
+    for k in 0..pk.syms.len() {
+        let y = pk.syms[k];
+        named = named || y.kind == SK_FUNC && y.def != NONE && prof.get(&ast::fnv(pk.spell(y.name))).is_some();
+    }
+    if !named {
+        return false;
+    }
+    let hs = pk.name(".text.hot");
+    for k in 0..pk.syms.len() {
+        let y = pk.syms[k];
+        if y.kind != SK_FUNC || y.def == NONE || y.always {
+            continue;
+        }
+        if prof.get(&ast::fnv(pk.spell(y.name))).is_none() {
+            pk.syms.index_mut(k).cold = true;
+        } else if hot && y.sect == NONE {
+            pk.syms.index_mut(k).sect = hs;
+        }
+    }
+    return true;
 }
 
 /// `Run::new`, every job in `order` on this thread, then `finish`: every pass on this thread, whatever

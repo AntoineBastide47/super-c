@@ -16028,6 +16028,8 @@ fn grow_poly(v: &mut Vector<Poly>, n: usize) {
 
 // `pointer_ivs` takes at most this many pointers per loop.
 const PIV_MAX: usize = 8;
+// `wide_ivs` widens at most this many counters of one loop.
+const WIDE_MAX: usize = 4;
 // `pointer_ivs`: several blocks of a loop jump back to its first.
 const PIV_MANY: u32 = NONE - 1;
 
@@ -16062,30 +16064,12 @@ const fn piv_within(inner: []u32, lparent: []u32, h: u32, x: u32) bool {
 /// (`opt::Opt::pointer_ivs`). `map` is scratch.
 pub(package) fn pointer_ivs(b: &mut Body, inner: []u32, lparent: []u32, map: &mut Vector<Value>) bool {
     let nb = b.blocks.len();
-    // Per block, the edges into it, the sum of the blocks they leave, and the block of the loop it heads
-    // that jumps back to it (itself for a loop of one block; NONE: none, PIV_MANY: several edges back).
     let mut into = Vector::<u32>::new();
     let mut psum = Vector::<u32>::new();
     let mut latch = Vector::<u32>::new();
-    into.resize_default(nb);
-    psum.resize_default(nb);
-    fill(&mut latch, nb, NONE);
     let mut es = Vector::<u32>::new();
-    let mut loops = false;
-    for k in 0..nb {
-        b.succ_edges(term(b, k as u32), &mut es);
-        for e in 0..es.len() {
-            let tg = b.edge_target(es[e]) as usize;
-            into[tg] += 1;
-            psum[tg] = psum[tg].wrapping_add(k as u32);
-            if tg == k || piv_within(inner, lparent, tg as u32, k as u32) {
-                latch[tg] = ast::pick(latch[tg] == NONE, k as u32, PIV_MANY);
-                loops = true;
-            }
-        }
-    }
     // Without a loop, nothing to do.
-    if !loops {
+    if !loop_latches(b, inner, lparent, &mut into, &mut psum, &mut latch, &mut es) {
         return false;
     }
     // Per value of the body as it was (instructions, then parameters), its new value once a loop
@@ -16126,6 +16110,495 @@ pub(package) fn pointer_ivs(b: &mut Body, inner: []u32, lparent: []u32, map: &mu
         }
     }
     return any;
+}
+
+// Per block of `b` (loop nesting `inner`, `lparent`), the edges into it (`into`), the sum of the blocks
+// they leave (`psum`), and the block of the loop it heads that jumps back to it (`latch`: itself for a
+// loop of one block; NONE: none, PIV_MANY: several edges back). Whether the body has a loop. `es`: scratch.
+fn loop_latches(
+    b: &Body,
+    inner: []u32,
+    lparent: []u32,
+    into: &mut Vector<u32>,
+    psum: &mut Vector<u32>,
+    latch: &mut Vector<u32>,
+    es: &mut Vector<u32>,
+) bool {
+    let nb = b.blocks.len();
+    into.truncate(0);
+    psum.truncate(0);
+    into.resize_default(nb);
+    psum.resize_default(nb);
+    fill(latch, nb, NONE);
+    let mut loops = false;
+    for k in 0..nb {
+        b.succ_edges(term(b, k as u32), es);
+        for e in 0..es.len() {
+            let tg = b.edge_target(es[e]) as usize;
+            into[tg] += 1;
+            psum[tg] = psum[tg].wrapping_add(k as u32);
+            if tg == k || piv_within(inner, lparent, tg as u32, k as u32) {
+                latch[tg] = ast::pick(latch[tg] == NONE, k as u32, PIV_MANY);
+                loops = true;
+            }
+        }
+    }
+    return loops;
+}
+
+/// The loops whose counter feeds only its step by 1 and the exit test (`while i < n`, `i != n`, signed
+/// or unsigned, `n` from before the loop) count the iterations left down to 0 (RyuJIT's
+/// optMakeLoopDownwardsCounted): the counter starts at `n - i0`, steps by -1 and meets 0, so `n` is not
+/// live in the loop and the step sets the flags its test reads. The loop is entered only where `i0 < n`
+/// (the rotated loop's guard, or constants), so it runs `n - i0` times in both forms. Whether it changed a
+/// loop; the caller's rebuild renumbers the body (`opt::Opt::down_counts`).
+pub(package) fn down_counts(b: &mut Body, inner: []u32, lparent: []u32) bool {
+    let nb = b.blocks.len();
+    let mut into = Vector::<u32>::new();
+    let mut psum = Vector::<u32>::new();
+    let mut latch = Vector::<u32>::new();
+    let mut es = Vector::<u32>::new();
+    if !loop_latches(b, inner, lparent, &mut into, &mut psum, &mut latch, &mut es) {
+        return false;
+    }
+    let ni = b.insts.len();
+    let npar = b.params.len();
+    let mut cnt = Vector::<u32>::new();
+    cnt.resize_default(ni + npar);
+    for k in 0..nb {
+        piv_count(b, k as u32, &mut cnt, ni, npar, true, &mut es);
+    }
+    let mut any = false;
+    for h in 0..nb as u32 {
+        let u = latch[h as usize];
+        // The other edge into the loop comes from the block before it, which may only jump from the
+        // block of the loop's guard.
+        if into[h as usize] == 2 && u != NONE && u != PIV_MANY {
+            let e = psum[h as usize].wrapping_sub(u);
+            let g = ast::pick(into[e as usize] == 1, psum[e as usize], NONE);
+            if e != u && down_loop(b, h, e, g, u, &cnt, ni) {
+                any = true;
+            }
+        }
+    }
+    return any;
+}
+
+// `down_counts` of the loop block `h` heads, which `e` enters (from `g`, its one predecessor, or NONE)
+// and whose block `u` jumps back: whether it changed it. `cnt` holds the reads of the body's `ni`
+// instructions, then its parameters (`piv_count`).
+fn down_loop(b: &mut Body, h: u32, e: u32, g: u32, u: u32, cnt: &Vector<u32>, ni: usize) bool {
+    let tu = term(b, u);
+    let te = term(b, e);
+    if tu.op != O_BR || tu.a == VNONE || (tu.a & (VPARAM | VFLAG)) != 0 || te.op != O_BR && te.op != O_JMP {
+        return false;
+    }
+    let on_true = b.edge_target(tu.b) == h;
+    if on_true == (b.edge_target(tu.c) == h) || cnt[tu.a as usize] != 1 {
+        return false;
+    }
+    let back = ast::pick(on_true, tu.b, tu.c);
+    let c = b.insts[tu.a as usize];
+    if c.op != O_ICMP {
+        return false;
+    }
+    // The comparison as it holds on the back edge, of the stepped counter `x` with the bound `n`.
+    let hb = b.blocks[h as usize];
+    let mut cd = ast::pick(on_true, c.aux, opposite(c.aux));
+    let mut q = stepped_param(b, hb, back, c.a);
+    let (x, n) = if q != NONE {
+        (c.a, c.b)
+    } else {
+        q = stepped_param(b, hb, back, c.b);
+        cd = mirror(cd);
+        (c.b, c.a)
+    };
+    let ty = b.type_of(x);
+    if q == NONE || cd != C_ULT && cd != C_SLT && cd != C_NE || !is_int(ty) || ty == T_PTR || ty == T_I128 || cnt[ni + (hb.param_start + q) as usize] != 1 || cnt[x as usize] != 2 {
+        return false;
+    }
+    // The edge into the loop, and the branch that guards it.
+    let ee = if te.op == O_JMP {
+        te.a
+    } else {
+        ast::pick(b.edge_target(te.b) == h, te.b, te.c)
+    };
+    let (gt, ge) = if te.op == O_BR {
+        (te, ee)
+    } else if g != NONE && term(b, g).op == O_BR {
+        let t = term(b, g);
+        (t, ast::pick(b.edge_target(t.b) == e, t.b, t.c))
+    } else {
+        (te, NONE)
+    };
+    let i0 = b.edge_arg(ee, q);
+    let w = type_bits(ty, 8);
+    let m = mask_of(w);
+    let ki = int_bits(b, i0);
+    let kn = int_bits(b, n);
+    // Constants: `i0 < n` in the comparison's sense.
+    let mut below = ki.is_some() && kn.is_some() && (cd == C_NE && (ki.unwrap() & m) != (kn.unwrap() & m) || cd == C_ULT && (ki.unwrap() & m) < (kn.unwrap() & m) || cd == C_SLT && sign_extend(
+        ki.unwrap(),
+        w,
+    ) < sign_extend(kn.unwrap(), w));
+    let guarded = ge != NONE && b.edge_target(gt.b) != b.edge_target(gt.c) && gt.a != VNONE && (gt.a & (VPARAM | VFLAG)) == 0 && b.insts[gt.a as usize].op == O_ICMP;
+    if !below && guarded {
+        let gc = b.insts[gt.a as usize];
+        let gcd = ast::pick(ge == gt.b, gc.aux, opposite(gc.aux));
+        below = entry_below(b, cd, i0, n, gcd, gc.a, gc.b);
+    }
+    if !below {
+        return false;
+    }
+    // The counter starts at `n - i0`: `n` itself from 0 when the guard reads it (it is made before), else
+    // in a new block on the entry edge, with the 0 the test reads.
+    let one = ast::pick(
+        b.insts[x as usize].a == (VPARAM | hb.param_start + q),
+        b.insts[x as usize].b,
+        b.insts[x as usize].a,
+    );
+    let mut args = Vector::<Value>::new();
+    for a in 0..b.edge_nargs(ee) {
+        args.push(b.edge_arg(ee, a));
+    }
+    let ek = b.blocks[e as usize];
+    let ti = ek.start + ek.len - 1;
+    let (ne, zero) = if ki == Some(0u64) && kn.is_none() {
+        args[q as usize] = n;
+        (b.edge(h, &args), i0)
+    } else {
+        let none: []u8 = [];
+        let pre = b.add_block(none);
+        b.begin(pre);
+        let j0 = if kn.is_some() && ki.is_some() {
+            piv_put(b, iconst(ty, kn.unwrap().wrapping_sub(ki.unwrap()) & m), ti)
+        } else {
+            piv_put(b, Inst { op: O_SUB, ty: ty, aux: 0, a: n, b: i0, c: VNONE }, ti)
+        };
+        let z = piv_put(b, iconst(ty, 0), ti);
+        args[q as usize] = j0;
+        let to_h = b.edge(h, &args);
+        let _ = piv_put(b, Inst { op: O_JMP, ty: T_NONE, aux: 0, a: to_h, b: 0, c: 0 }, ti);
+        let noargs: []Value = [];
+        (b.edge(pre, noargs), z)
+    };
+    if te.op == O_JMP {
+        b.insts.index_mut(ti as usize).a = ne;
+    } else if ee == te.b {
+        b.insts.index_mut(ti as usize).b = ne;
+    } else {
+        b.insts.index_mut(ti as usize).c = ne;
+    }
+    b.insts[x as usize] = Inst { op: O_SUB, ty: ty, aux: 0, a: VPARAM | hb.param_start + q, b: one, c: VNONE };
+    b.insts[tu.a as usize] = Inst { op: O_ICMP, ty: T_I8, aux: ast::pick(on_true, C_NE, C_EQ), a: x, b: zero, c: VNONE };
+    return true;
+}
+
+// The header parameter of `hb` (its index among them) that `x` steps by 1 (`q + 1`) and the back edge
+// `back` passes `x` as; NONE when none.
+const fn stepped_param(b: &Body, hb: Block, back: u32, x: Value) u32 {
+    if x == VNONE || (x & (VPARAM | VFLAG)) != 0 || b.insts[x as usize].op != O_ADD {
+        return NONE;
+    }
+    let t = b.insts[x as usize];
+    let p = ast::pick(piv_param(hb, t.a), t.a, t.b);
+    let k = ast::pick(p == t.a, t.b, t.a);
+    if !piv_param(hb, p) || int_bits(b, k).is_none() || (int_bits(b, k).unwrap() & mask_of(type_bits(t.ty, 8))) != 1 {
+        return NONE;
+    }
+    let q = (p & ~VPARAM) - hb.param_start;
+    return ast::pick(b.edge_arg(back, q) == x, q, NONE);
+}
+
+// Whether comparison `cd0` of `l` and `r`, which holds where a loop is entered, keeps its counter's first
+// value `i0` below its bound `n` in the sense of the loop's test `cd` (`down_counts`): signed for `<s`,
+// unsigned for `<u`, and either or `i0 != n` for `!=` (the counter meets the bound by steps of 1).
+const fn entry_below(b: &Body, cd: u16, i0: Value, n: Value, cd0: u16, l: Value, r: Value) bool {
+    let (gc, v) = if l == n {
+        (cd0, r)
+    } else if r == n {
+        (mirror(cd0), l)
+    } else {
+        return false;
+    };
+    // `n gc v` holds.
+    let w = type_bits(b.type_of(n), 8);
+    let m = mask_of(w);
+    let kv = int_bits(b, v);
+    let ki = int_bits(b, i0);
+    let both = kv.is_some() && ki.is_some();
+    let kv0 = kv.unwrap_or(0) & m;
+    let ki0 = ki.unwrap_or(0) & m;
+    let signed = gc == C_SGT && (v == i0 || both && sign_extend(kv0, w) >= sign_extend(ki0, w)) || gc == C_SGE && both && sign_extend(
+        kv0,
+        w,
+    ) > sign_extend(ki0, w);
+    let unsigned = gc == C_UGT && (v == i0 || both && kv0 >= ki0) || gc == C_UGE && both && kv0 > ki0 || gc == C_NE && both && kv0 == 0 && ki0 == 0;
+    let differ = gc == C_NE && (v == i0 || both && kv0 == ki0);
+    return cd == C_SLT && signed || cd == C_ULT && unsigned || cd == C_NE && (signed || unsigned || differ);
+}
+
+/// The 32-bit counters that an extension to 64 bits reads in their loop (`zext.i64 q`: an index) are
+/// carried extended where the target's 32-bit operations clear the bits above and its addresses take no
+/// extended 32-bit index (`Package.wide_ivs`, x86-64; RyuJIT's IV widening): the header parameter holds
+/// the extended value, which the extensions read, and the counter's 32-bit readers read its truncation,
+/// made first in the header; each edge into the header passes its argument extended, in a new block on
+/// the entry edge and before the latch's branch, where the code generator reads the 32-bit step's result
+/// as it is (`lv::FOLD_ZX32`). The counter's arithmetic stays 32-bit, so no wrap changes. At most
+/// WIDE_MAX counters per loop; a loop whose blocks another one changed waits. Whether it changed a loop;
+/// the caller's rebuild drops the extensions and renumbers the body (`opt::Opt::wide_ivs`).
+pub(package) fn wide_ivs(b: &mut Body, inner: []u32, lparent: []u32, map: &mut Vector<Value>) bool {
+    let nb = b.blocks.len();
+    let mut into = Vector::<u32>::new();
+    let mut psum = Vector::<u32>::new();
+    let mut latch = Vector::<u32>::new();
+    let mut es = Vector::<u32>::new();
+    if !loop_latches(b, inner, lparent, &mut into, &mut psum, &mut latch, &mut es) {
+        return false;
+    }
+    let ni = b.insts.len();
+    let npar = b.params.len();
+    // Per parameter, whether an extension in a loop it heads reads it.
+    let mut read = Vector::<bool>::new();
+    read.resize_default(npar);
+    let mut any_read = false;
+    for k in 0..nb {
+        let bk = b.blocks[k];
+        for i in bk.start..bk.start + bk.len {
+            let t = b.insts[i as usize];
+            if t.op != O_ZEXT || t.ty != T_I64 || (t.a & VPARAM) == 0 || (t.a & VFLAG) != 0 || t.a == VNONE || b.params[(t.a & ~VPARAM) as usize] != T_I32 {
+                continue;
+            }
+            let q = t.a & ~VPARAM;
+            // The parameter's block heads a loop that holds the extension.
+            for h in 0..nb {
+                let hb = b.blocks[h];
+                if q >= hb.param_start && q < hb.param_start + hb.param_len as u32 && (h == k || piv_within(
+                    inner,
+                    lparent,
+                    h as u32,
+                    k as u32,
+                )) {
+                    read[q as usize] = true;
+                    any_read = true;
+                }
+            }
+        }
+    }
+    if !any_read {
+        return false;
+    }
+    fill(map, ni + npar, NONE);
+    let mut touched = Vector::<bool>::new();
+    touched.resize_default(nb);
+    let mut skip = Vector::<u32>::new();
+    let mut any = false;
+    for h in 0..nb as u32 {
+        let u = latch[h as usize];
+        if into[h as usize] != 2 || u == NONE || u == PIV_MANY {
+            continue;
+        }
+        let e = psum[h as usize].wrapping_sub(u);
+        if e == u || touched[h as usize] || touched[u as usize] || touched[e as usize] {
+            continue;
+        }
+        if wide_loop(b, h, e, u, &read, map, ni, &mut skip) {
+            touched[h as usize] = true;
+            touched[u as usize] = true;
+            touched[e as usize] = true;
+            any = true;
+        }
+    }
+    if !any {
+        return false;
+    }
+    // The readers read the new values; not the truncations, which read the parameters themselves.
+    for k in 0..b.blocks.len() {
+        let bk = b.blocks[k];
+        for i in bk.start..bk.start + bk.len {
+            if !skip.contains(&i) {
+                let t = piv_mapped(b, b.insts[i as usize], map, ni, npar, &mut es);
+                b.insts[i as usize] = t;
+            }
+        }
+    }
+    return true;
+}
+
+// `wide_ivs` of the loop block `h` heads, which `e` enters and whose block `u` jumps back: whether it
+// changed it. `read` marks the parameters an extension in their loop reads; `map` takes the new values of
+// the `ni` instructions, then the parameters; `skip` takes the truncations.
+fn wide_loop(
+    b: &mut Body,
+    h: u32,
+    e: u32,
+    u: u32,
+    read: &Vector<bool>,
+    map: &mut Vector<Value>,
+    ni: usize,
+    skip: &mut Vector<u32>,
+) bool {
+    let te = term(b, e);
+    let tu = term(b, u);
+    if te.op != O_JMP && te.op != O_BR || tu.op != O_JMP && tu.op != O_BR {
+        return false;
+    }
+    let back = if tu.op == O_JMP {
+        tu.a
+    } else {
+        ast::pick(b.edge_target(tu.b) == h, tu.b, tu.c)
+    };
+    let ee = if te.op == O_JMP {
+        te.a
+    } else {
+        ast::pick(b.edge_target(te.b) == h, te.b, te.c)
+    };
+    if b.edge_target(back) != h || b.edge_target(ee) != h || tu.op == O_BR && b.edge_target(tu.b) == b.edge_target(tu.c) || te.op == O_BR && b.edge_target(
+        te.b,
+    ) == b.edge_target(te.c) {
+        return false;
+    }
+    // The counters: 32-bit parameters an extension reads, which the back edge passes a 32-bit instruction's
+    // value.
+    let hb = b.blocks[h as usize];
+    let mut qs = StaticVector::<u32, WIDE_MAX>::new();
+    for q in 0..hb.param_len as u32 {
+        let x = b.edge_arg(back, q);
+        if read[(hb.param_start + q) as usize] && x != VNONE && (x & (VPARAM | VFLAG)) == 0 && x as usize < ni && qs.len() < WIDE_MAX {
+            qs.push(q);
+        }
+    }
+    if qs.len() == 0 {
+        return false;
+    }
+    let none: []u8 = [];
+    let noargs: []Value = [];
+    let mut args = Vector::<Value>::new();
+    let at = hb.start;
+    // The entry edge passes each counter's start extended, from a new block.
+    let pre = b.add_block(none);
+    b.begin(pre);
+    for a in 0..b.edge_nargs(ee) {
+        args.push(b.edge_arg(ee, a));
+    }
+    for g in 0..qs.len() {
+        let q = qs[g];
+        let x = args[q as usize];
+        args[q as usize] = if int_bits(b, x).is_some() {
+            piv_put(b, iconst(T_I64, int_bits(b, x).unwrap() & 0xFFFFFFFF), at)
+        } else {
+            piv_put(b, Inst { op: O_ZEXT, ty: T_I64, aux: 0, a: x, b: VNONE, c: VNONE }, at)
+        };
+    }
+    let to_h = b.edge(h, &args);
+    let _ = piv_put(b, Inst { op: O_JMP, ty: T_NONE, aux: 0, a: to_h, b: 0, c: 0 }, at);
+    let to_pre = b.edge(pre, noargs);
+    let ek = b.blocks[e as usize];
+    let ti = (ek.start + ek.len - 1) as usize;
+    if te.op == O_JMP {
+        b.insts.index_mut(ti).a = to_pre;
+    } else if ee == te.b {
+        b.insts.index_mut(ti).b = to_pre;
+    } else {
+        b.insts.index_mut(ti).c = to_pre;
+    }
+    // The parameters hold the extended values: their 32-bit readers read the truncations, their extensions
+    // the parameters.
+    for g in 0..qs.len() {
+        let p = hb.param_start + qs[g];
+        b.params[p as usize] = T_I64;
+    }
+    wide_block(b, h, h, u, back, &qs, map, ni, skip, true);
+    if u != h {
+        wide_block(b, u, h, u, back, &qs, map, ni, skip, false);
+    }
+    // Every extension of a counter, in the loop or after it, reads the parameter.
+    for k in 0..b.blocks.len() {
+        let bk = b.blocks[k];
+        for i in bk.start..bk.start + bk.len {
+            let t = b.insts[i as usize];
+            if i as usize < ni && t.op == O_ZEXT && t.ty == T_I64 && wide_param(hb, &qs, t.a) {
+                map[i as usize] = t.a;
+            }
+        }
+    }
+    return true;
+}
+
+// Whether `v` is one of the counters `qs` of header `hb` (`wide_ivs`).
+const fn wide_param(hb: Block, qs: &StaticVector<u32, WIDE_MAX>, v: Value) bool {
+    if v == VNONE || (v & VFLAG) != 0 || (v & VPARAM) == 0 {
+        return false;
+    }
+    for g in 0..qs.len() {
+        if v == (VPARAM | hb.param_start + qs[g]) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// Block `k` of the loop `h` heads, latch `u` (back edge `back`), again (`wide_ivs`): the header first
+// truncates each counter `qs` (`head`), the latch extends each value the back edge passes them before its
+// branch; an extension of a counter goes (its readers read the parameter). `map` takes the new values of
+// the `ni` instructions; `skip` the truncations.
+fn wide_block(
+    b: &mut Body,
+    k: u32,
+    h: u32,
+    u: u32,
+    back: u32,
+    qs: &StaticVector<u32, WIDE_MAX>,
+    map: &mut Vector<Value>,
+    ni: usize,
+    skip: &mut Vector<u32>,
+    head: bool,
+) {
+    let kb = b.blocks[k as usize];
+    let hb = b.blocks[h as usize];
+    b.begin(k);
+    if head {
+        for g in 0..qs.len() {
+            let p = VPARAM | hb.param_start + qs[g];
+            let tq = piv_put(b, Inst { op: O_TRUNC, ty: T_I32, aux: 0, a: p, b: VNONE, c: VNONE }, kb.start);
+            skip.push(tq);
+            map[ni + (p & ~VPARAM) as usize] = tq;
+        }
+    }
+    for i in kb.start..kb.start + kb.len {
+        let t = b.insts[i as usize];
+        if t.op == O_ZEXT && t.ty == T_I64 && wide_param(hb, qs, t.a) {
+            map[i as usize] = t.a;
+            continue;
+        }
+        if i + 1 < kb.start + kb.len || k != u {
+            map[i as usize] = piv_put(b, t, i);
+            continue;
+        }
+        // The latch's branch: the back edge passes the counters' next values extended.
+        let mut args = Vector::<Value>::new();
+        for a in 0..b.edge_nargs(back) {
+            args.push(b.edge_arg(back, a));
+        }
+        for g in 0..qs.len() {
+            let q = qs[g];
+            args[q as usize] = piv_put(
+                b,
+                Inst { op: O_ZEXT, ty: T_I64, aux: 0, a: args[q as usize], b: VNONE, c: VNONE },
+                i,
+            );
+        }
+        let nb = b.edge(h, &args);
+        let mut tt = t;
+        if t.op == O_JMP {
+            tt.a = nb;
+        } else if back == t.b {
+            tt.b = nb;
+        } else {
+            tt.c = nb;
+        }
+        map[i as usize] = piv_put(b, tt, i);
+    }
 }
 
 // Count (`up`) or uncount the reads of block `k`'s instructions and edges in `cnt` (`pointer_ivs`): of
@@ -17064,7 +17537,7 @@ const fn piv_map(v: Value, map: &Vector<Value>, ni: usize, npar: usize) Value {
 
 // Instruction `t` with its operands, lists and edges' arguments renumbered by `map` (`piv_map`); the
 // lists and edges in place (`es`: scratch).
-fn piv_mapped(b: &mut Body, t0: Inst, map: &Vector<Value>, ni: usize, npar: usize, es: &mut Vector<u32>) Inst {
+pub(package) fn piv_mapped(b: &mut Body, t0: Inst, map: &Vector<Value>, ni: usize, npar: usize, es: &mut Vector<u32>) Inst {
     let mut t = t0;
     let f = op_info(t.op).form;
     if lv::operand_a(f) {

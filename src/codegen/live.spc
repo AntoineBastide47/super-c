@@ -218,6 +218,10 @@ pub(package) const FOLD_ADDSUB_WIDE: u64 = 2251799813685248;
 /// a load or of a zero extension: the generator keeps the bits above such a value zero in its register
 /// and its home (`Live::wide`).
 pub(package) const FOLD_VIEW: u64 = 18014398509481984;
+/// `FOLD_ZX32`, with `FOLD_VIEW`: a zero extension to 64 bits of a 32-bit sum, difference, `and`, `or` or
+/// `xor` of its block is a view of it too (`Live::wide`): the target's 32-bit operations clear the bits
+/// above (x86-64), so the generator marks the result clean and extends nothing.
+pub(package) const FOLD_ZX32: u64 = 9223372036854775808;
 /// `FOLD_FJOIN`: an `and` or `or` of flags that is no `FOLD_CCMP` chain, of a comparison (or a chain) it
 /// alone uses and a value that is 0 or 1 (`zero_one`): the comparison folds into it (`Live::join_part`),
 /// and it takes the value where the flags let the value decide, else 0 (`and`) or 1 (`or`), in one
@@ -1014,7 +1018,8 @@ extend Live {
     }
 
     // `FOLD_SHAMT`: a 32- or 64-bit shift's count that an `and` with the width's mask (`& 31`, `& 63`) makes,
-    // read only there, folds into the shift, which takes the count modulo the width.
+    // read only there, folds into the shift, which takes the count modulo the width; so does an extension
+    // or truncation of such a mask that only the shift reads (`zext(n & 63)`).
     // `FOLD_SINK`: the values stores, selects, extensions and integer operations compute where they read
     // them (`sinkable`): a store's value, a select's sides and its folded comparison's operands, the narrow
     // load an unfolded sign extension or zero extension to 64 bits reads (one extending load), an operation's
@@ -1369,7 +1374,20 @@ extend Live {
             if t.op < O_SHL || t.op > O_ASHR || !is_int(t.ty) || bits != 32 && bits != 64 || self.pfold[i] {
                 continue;
             }
-            let m = t.b;
+            // The count may extend or truncate the mask (`zext(n & 63)` of a 32-bit `n`): the extension keeps
+            // the low bits the shift reads, and folds too.
+            let mut m = t.b;
+            let mut ext = VNONE;
+            if is_inst(m) && self.count[m as usize] == 1 && !self.pfold[m as usize] {
+                let e = b.insts[m as usize];
+                if (e.op == O_ZEXT || e.op == O_SEXT || e.op == O_TRUNC) && is_inst(e.a) && b.insts[e.a as usize].op == O_AND && type_bits(
+                    b.type_of(e.a),
+                    8,
+                ) >= bits.trailing_zeros() as u32 {
+                    ext = m;
+                    m = e.a;
+                }
+            }
             if (m & (VPARAM | VFLAG)) != 0 || m == VNONE || b.insts[m as usize].op != O_AND || self.count[m as usize] != 1 || self.pfold[m as usize] {
                 continue;
             }
@@ -1387,6 +1405,9 @@ extend Live {
             let k = int_const(b, b.insts[m as usize].b);
             if k != u64::MAX && (k & (bits - 1) as u64) == (bits - 1) as u64 {
                 self.pfold[m as usize] = true;
+                if ext != VNONE {
+                    self.pfold[ext as usize] = true;
+                }
             }
         }
     }
@@ -2408,9 +2429,16 @@ extend Live {
                 continue;
             }
             // A zero extension: of an instruction whose register holds zeros above its bits
-            // (`zero_above`).
+            // (`zero_above`), or under `FOLD_ZX32` of a 32-bit operation of its block.
             if zx && !self.zero_above(b, t.a, ZERO_DEPTH) {
-                continue;
+                if !is_inst(t.a) {
+                    continue;
+                }
+                let o = b.insts[t.a as usize].op;
+                let op32 = (self.fold_ops & FOLD_ZX32) != 0 && b.type_of(t.a) == T_I32 && t.ty == T_I64 && (o == O_ADD || o == O_SUB || o == O_AND || o == O_OR || o == O_XOR) && self.def_blk[t.a as usize] == self.def_blk[i];
+                if !op32 || self.sunk[t.a as usize] || self.carry[t.a as usize] != CARRY_NONE {
+                    continue;
+                }
             }
             let r = self.seen(t.a);
             if is_inst(r) {
@@ -2965,14 +2993,14 @@ extend Live {
             b.succ_edges(b.insts[(bk.start + bk.len - 1) as usize], &mut self.fedges);
             let mut total: u64 = 0;
             for e in 0..self.fedges.len() {
-                total += ast::pick(self.rare[b.edge_target(self.fedges[e]) as usize], 1u64, FREQ_SPLIT);
+                total += self.freq_weight(b.edge_target(self.fedges[e]));
             }
             for e in 0..self.fedges.len() {
                 let t = b.edge_target(self.fedges[e]);
                 if self.after[t as usize] == leave {
                     continue;
                 }
-                let mut share = self.freq[p] * ast::pick(self.rare[t as usize], 1u64, FREQ_SPLIT) / total;
+                let mut share = self.freq[p] * self.freq_weight(t) / total;
                 // Each loop the edge leaves: at most the nesting depth.
                 let mut h = self.inner[p];
                 while h != NONE && !self.in_loop(h, t) {
@@ -4354,10 +4382,10 @@ extend Live {
 
     // `freq`: per block, how often it runs for one entry into the body (FREQ_ENTRY), a static estimate after
     // LLVM's block frequencies: in reverse postorder, each block passes what it runs on to its successors by
-    // forward edges, split by weight (a rare successor 1, any other FREQ_SPLIT); a loop header runs
-    // FREQ_LOOP times what its entering edges bring, and an edge that leaves loops brings that much less per
-    // loop it leaves, at least 1. A cold block runs never. Back edges bring nothing: the header's factor
-    // counts them.
+    // forward edges, split by weight (`freq_weight`: a rare successor 1, any other FREQ_SPLIT); a loop
+    // header runs FREQ_LOOP times what its entering edges bring, and an edge that leaves loops brings that
+    // much less per loop it leaves, at least 1. A cold block runs never. Back edges bring nothing: the
+    // header's factor counts them.
     fn frequencies(self: &mut Self, b: &Body) {
         let nb = b.blocks.len();
         self.freq.truncate(0);
@@ -4390,15 +4418,14 @@ extend Live {
             b.succ_edges(b.insts[(bk.start + bk.len - 1) as usize], &mut self.fedges);
             let mut total: u64 = 0;
             for e in 0..self.fedges.len() {
-                let t = b.edge_target(self.fedges[e]);
-                total += ast::pick(self.rare[t as usize], 1u64, FREQ_SPLIT);
+                total += self.freq_weight(b.edge_target(self.fedges[e]));
             }
             for e in 0..self.fedges.len() {
                 let t = b.edge_target(self.fedges[e]);
                 if self.rpo[t as usize] == NONE || self.rpo[t as usize] <= r as u32 {
                     continue;
                 }
-                let mut share = m * ast::pick(self.rare[t as usize], 1u64, FREQ_SPLIT) / total;
+                let mut share = m * self.freq_weight(t) / total;
                 // Each loop the edge leaves: at most the nesting depth.
                 let mut h = self.inner[k as usize];
                 while h != NONE && !self.in_loop(h, t) {
@@ -4410,6 +4437,13 @@ extend Live {
                 self.fmass[t as usize] += share.max((m != 0) as u64);
             }
         }
+    }
+
+    // The weight of successor `t` in its predecessor's split (`frequencies`, `after_edges`, `edge_freq`).
+    // RyuJIT's lower share of a successor that returns (`returnLikelihood`, 0.2) cost a self-compile 0.37%
+    // more instructions and 0.6% more cycles.
+    const fn freq_weight(self: &Self, t: u32) u64 {
+        return ast::pick(self.rare[t as usize], 1u64, FREQ_SPLIT);
     }
 
     // Whether block `t` is in the loop headed by `h`: `h` is its innermost loop's header or an enclosing one.
@@ -5341,14 +5375,14 @@ const SEG_PARTS: u32 = 2;
 
 extend Live {
     // How often the edges from block `p` into block `k` run: `p`'s frequency by their weight among its
-    // edges (`frequencies`).
+    // edges (`frequencies`, `freq_weight`).
     fn edge_freq(self: &mut Self, b: &Body, p: u32, k: u32) u64 {
         b.succ_edges(term(b, p), &mut self.fedges);
         let mut total: u64 = 0;
         let mut mine: u64 = 0;
         for e in 0..self.fedges.len() {
             let t = b.edge_target(self.fedges[e]);
-            let w = ast::pick(self.rare[t as usize], 1u64, FREQ_SPLIT);
+            let w = self.freq_weight(t);
             total += w;
             if t == k {
                 mine += w;
@@ -7854,12 +7888,24 @@ pub(package) const fn inc_side(b: &Body, t: Inst) u8 {
 }
 
 /// The amount a shift with amount operand `v` takes: the operand of `v` when `v` is a mask folded into the
-/// shift (`FOLD_SHAMT`), past a folded extension or truncation (`FOLD_SHAMT_EXT`); else `v`.
+/// shift (`FOLD_SHAMT`), past a folded extension or truncation (`FOLD_SHAMT_EXT`), or the mask's operand
+/// when `v` is a folded extension or truncation of such a mask; else `v`.
 pub(package) const fn shift_amount(b: &Body, pfold: &Vector<bool>, v: Value) Value {
-    if (v & (VPARAM | VFLAG)) != 0 || v == VNONE || !pfold[v as usize] || b.insts[v as usize].op != O_AND {
+    if (v & (VPARAM | VFLAG)) != 0 || v == VNONE || !pfold[v as usize] {
         return v;
     }
-    let z = b.insts[v as usize].a;
+    let mut m = v;
+    let op = b.insts[v as usize].op;
+    if op == O_ZEXT || op == O_SEXT || op == O_TRUNC {
+        m = b.insts[v as usize].a;
+        if !is_inst(m) || !pfold[m as usize] {
+            return v;
+        }
+    }
+    if b.insts[m as usize].op != O_AND {
+        return v;
+    }
+    let z = b.insts[m as usize].a;
     if is_inst(z) && pfold[z as usize] {
         return b.insts[z as usize].a;
     }

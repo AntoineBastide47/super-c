@@ -51,6 +51,7 @@ extend str {
     // --- length & raw access -------------------------------------------------------------------.
 
     /// Number of bytes in the view. `s.len()` is the accessor for the private `len` field.
+    @always_inline
     pub const fn len(self: &str) usize {
         return self.len;
     }
@@ -61,6 +62,7 @@ extend str {
     }
 
     /// A read-only pointer to the first byte (the view's backing storage; not NUL-terminated).
+    @always_inline
     pub const fn ptr(self: &str) *const u8 {
         return self.ptr;
     }

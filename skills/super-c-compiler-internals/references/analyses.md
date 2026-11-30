@@ -125,6 +125,8 @@ file is authoritative for where to look first.
 | The parameter whose value every view a kept body returns has as its length (`fn view(p, n) []T` of length `n`) | `ir::capture` `CaptureStore::build` (`view_len_param`, at most `RET_SCANS` rounds after the result fixpoint) | `CaptureStore.rlen`, per entry (`returns_len`; `ir::facts` `call_view_len` reads the argument's value before the call, `bind_view_len` binds the result's length to it when the call left the argument's local unchanged) | end of `cemit_package` |
 | The version of a place's one dynamic index local | `Facts::index_ver` | not stored | per call |
 | C control-flow shape (RPO, idom, postdominators, loops) | `emit::cflow` `build_into` | `cem.cf_ext` | read only by the C renderer; not built in a native build |
+| The training runs' block counts by function (`SC_PROFILE_USE`) | `lir::ir::profile_parse`, once, where `CEmit` makes its `Lower` | `Lower.prof`; the driver moves it to `lir::run::profile_use` before the optimizer | the build |
+| An interface's one written conformance | `loader::Package::sole_conformance`, from the conformances by interface (`PkgIndex.conf_of`, `ensure_sigs`) | not stored | per call (`CEmit::sole_conformer`) |
 | LIR lowering CFG (every core block's successors, which `share_plan` reads too) and dominators | `Lower::cfg`, `Lower::dominators` | `Lower` (`sat`, `sl`, `order`, `preds`, `idom`), per body | end of `Lower::body` |
 | Storage-marker liveness, one step per block (`live & keep \| born`) | `Lower::share_plan` | locals, per body | end of `share_plan` |
 | Address exposure, argument modes | `Lower::scan` (`arg_mode`) | `Lower`, per body | end of `Lower::body` |
@@ -212,6 +214,10 @@ keeps `K_NEST` (`enter_tables` gives the tables a fresh computation gives), and 
 | Whether the bits of a multi-register lane mask have a reader besides a count of them | `Opt::bits_kept` (one walk of the body's operand lists) | not stored | per call |
 | SLP predecessor tables | `Slp::plan` (`lir::slp`; block map and use counts from `Opt`'s `blk_of`, `pblock`, `ops`) | `Slp` | the packing |
 | Operand lists of one instruction | `lir::verify` `uses`, `uses_into` | caller's vector | per call |
+| A body's cold regions: per block whether every path from it ends the program, the edges into each block, the block of each instruction and parameter, whether the rest reads each instruction and slot | `Opt::cold_region`, `region_at` (`lopt::outline_cold`) | `ColdRegion` | per region search (the body changes with each region moved) |
+| A chain of checks of one length into one failure block (or twins): its blocks, the greatest offset, the chain's parameters as their edges' arguments | `Opt::coalesce_checks` (`check_parts`, `check_shape`, `resolved` over `cmap`), `Opt::clone_checks` (graph from `tables(K_GRAPH)`) | `Opt.cmap`; the chain locally | per branch (the walk), per pass |
+| Per block the edges into it, the sum of their sources, the block that jumps back (for loops of the final shape) | `lu::loop_latches` (loop nesting from `Opt`'s `inner`, `lparent`), read by `pointer_ivs`, `down_counts`, `wide_ivs` | local vectors | per pass |
+| The reads of each value of a body (instructions, then parameters) | `lu::piv_count`, per block, by `pointer_ivs`, `down_counts` | local vector | per pass (kept per changed block by `pointer_ivs`) |
 
 A pass that returns false must leave the body unchanged; the next pass then reuses the facts
 above. Recompute a fact only after a change that the "Valid until" column names.

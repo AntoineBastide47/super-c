@@ -6193,12 +6193,19 @@ b3:
 // Package text `text` read, then optimized with loop budgets `bu` for a target whose accesses step their
 // base (`Package.postinc`): each body verifies after.
 fn optimized_stepping(text: str, bu: lu::Budgets) (Package, Package) {
+    return optimized_flagged(text, bu, true, false);
+}
+
+// `optimized_stepping` for a target whose accesses step their base when `postinc`, whose loops carry
+// 32-bit counters extended when `wide` (`Package.wide_ivs`).
+fn optimized_flagged(text: str, bu: lu::Budgets, postinc: bool, wide: bool) (Package, Package) {
     let mut err = String::new();
     let q = lparse::parse(text, &mut err);
     assert(q.is_some(), err.as_str());
     let before = q.unwrap();
     let mut after = lparse::parse(text, &mut err).unwrap();
-    after.postinc = true;
+    after.postinc = postinc;
+    after.wide_ivs = wide;
     let none = Vector::<bool>::new();
     lrun::optimize(&mut after, &none, lopt::Config { inline: il::SPEED, loops: bu });
     let mut v = verify::Verifier::new();
@@ -6251,7 +6258,8 @@ b2:
         NO_LOOPS,
     );
     let t = text_of(&a, "slotpair");
-    assert(t.contains("+16") && t.contains("icmp.ult"), t.as_str());
+    // The counter keeps the exit test, counted down to 0 (`lu::down_counts`).
+    assert(t.contains("+16") && t.contains("sub.i64") && t.contains("icmp.ne"), t.as_str());
     let five: []u64 = [5];
     same_outcome(&b, &a, "slotpair", five, 40, false);
 }
@@ -18877,5 +18885,70 @@ b3:
     for k in 0..9u64 {
         let args: []u64 = [k];
         same_outcome(&before, &after, "drive", args, run_value(&before, "drive", args), false);
+    }
+}
+
+// A 32-bit counter that indexes memory extended is carried extended where that is free
+// (`Package.wide_ivs`, `lu::wide_ivs`): the header's parameter is 64 bits wide, its 32-bit step reads its
+// truncation, and the back edge passes the step's result extended; the sums are the same, by any stride.
+@test
+fn a_32_bit_counter_that_indexes_is_carried_extended() {
+    let src = M"(lir ptr 8
+sym @strided fn global
+fn @strided
+  sig (i32, i32) -> i64
+  slot s0 size 64 align 3
+b0(v0: i32, v1: i32):
+  v2 = slotaddr s0
+  v3 = iconst.i64 1
+  store v3, v2 align 3
+  v4 = iconst.i64 2
+  store v4, v2+8 align 3
+  v5 = iconst.i64 3
+  store v5, v2+16 align 3
+  v6 = iconst.i64 4
+  store v6, v2+24 align 3
+  v7 = iconst.i64 5
+  store v7, v2+32 align 3
+  v8 = iconst.i64 6
+  store v8, v2+40 align 3
+  v9 = iconst.i64 7
+  store v9, v2+48 align 3
+  v10 = iconst.i64 8
+  store v10, v2+56 align 3
+  v11 = iconst.i32 0
+  v12 = iconst.i64 0
+  v13 = icmp.ne v0, v11
+  br v13, b1(v11, v12), b3
+b1(v14: i32, v15: i64):
+  v16 = zext.i64 v14
+  v17 = ptradd v2, v16 * 8
+  v18 = load.i64 v17 align 3
+  v19 = add.i64 v15, v18
+  v20 = add.i32 v14, v1
+  v21 = icmp.ult v20, v0
+  br v21, b1(v20, v19), b2(v19)
+b2(v22: i64):
+  ret v22
+b3:
+  ret v12
+)";
+    let (b, a) = optimized_flagged(src, NO_LOOPS, false, true);
+    let t = text_of(&a, "strided");
+    let at = t.as_str().find("\nb1(");
+    let head = t.as_str().slice(at as usize, t.len());
+    let params = head.slice(0, head.find(")") as usize);
+    assert(at > 0 && t.as_str().contains("trunc.i32") && !params.contains("i32"), t.as_str());
+    let cases: [u64; 10] = [0, 1, 8, 1, 8, 3, 5, 2, 7, 7];
+    for c in 0..5 {
+        let (n, k) = (cases[2 * c], cases[2 * c + 1]);
+        let mut want: u64 = 0;
+        let mut i: u64 = 0;
+        while i < n {
+            want += i + 1;
+            i += k;
+        }
+        let args = cases[2 * c..2 * c + 2];
+        same_outcome(&b, &a, "strided", args, want, false);
     }
 }
