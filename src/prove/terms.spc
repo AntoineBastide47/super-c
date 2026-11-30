@@ -1672,7 +1672,8 @@ extend<const B: usize> Terms<B> {
     }
 }
 
-// The greatest common divisor of two non-negative values.
+// The greatest common divisor of two non-negative values: Euclid, by machine words once both fit 64
+// bits (each step shrinks them, so most steps do).
 pub(package) fn gcd<const B: usize>(a0: Num<B>, b0: Num<B>) Num<B> {
     let mut a = a0;
     let mut b = b0;
@@ -1680,11 +1681,34 @@ pub(package) fn gcd<const B: usize>(a0: Num<B>, b0: Num<B>) Num<B> {
         if b.is_zero() {
             return a;
         }
+        if fits_u64(&a) && fits_u64(&b) {
+            let (mut x, mut y) = (a.limb(0), b.limb(0));
+            // Euclid takes at most 93 steps on 64-bit operands.
+            for _t in 0..94 {
+                if y == 0 {
+                    break;
+                }
+                let r = x % y;
+                x = y;
+                y = r;
+            }
+            return u64_val::<B>(x);
+        }
         let r = a.rem_euclid(&b);
         a = b;
         b = r;
     }
     return Num::<B>::one();
+}
+
+// Whether non-negative `x` fits 64 bits: every limb past the first is 0.
+const fn fits_u64<const B: usize>(x: &Num<B>) bool {
+    for i in 1..(B + 63) / 64 {
+        if x.limb(i) != 0 {
+            return false;
+        }
+    }
+    return true;
 }
 
 // |x|, None for the one value whose magnitude leaves B bits.
