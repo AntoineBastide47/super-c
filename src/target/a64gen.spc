@@ -621,6 +621,16 @@ extend Gen {
             return r;
         }
         let vr = is_v(self.cr.vt(v)) || in_vreg(self.cr.vt(v));
+        // The callee of the indirect call next in its block, its only use: in a register no argument takes,
+        // which the call branches through with no move.
+        if !vr && self.callee_next(v) {
+            let free = XSCR & ~(self.cr.held | self.cr.lock | self.cr.tmps | self.cr.fixed_busy);
+            if free != 0 {
+                let r = free.trailing_zeros() as u8;
+                self.cr.bind(x, r);
+                return r;
+            }
+        }
         let n = self.next_reg(v, 0);
         if n != NOREG && (self.cr.fixed_busy & bit(n)) != 0 {
             // A jump's parameter home (`jump_reg`): `v` holds it until the jump, which moves nothing; the
@@ -639,6 +649,21 @@ extend Gen {
         let r2 = self.alloc(vr);
         self.cr.bind(x, r2);
         return r2;
+    }
+
+    // Whether value `v` is the callee of the indirect call right after it in its block, and nothing else
+    // there reads it (`def`).
+    const fn callee_next(self: &Self, v: Value) bool {
+        if (v & (VPARAM | VFLAG)) != 0 || self.cr.lv.uses[v as usize] != 1 {
+            return false;
+        }
+        let b = self.cr.b();
+        let bk = b.blocks[self.cr.lv.def_blk[v as usize] as usize];
+        if v + 1 >= bk.start + bk.len {
+            return false;
+        }
+        let t = b.insts[v as usize + 1];
+        return t.op == O_CALLIND && t.a == v;
     }
 
     // The register of the result part that the run of result stores before the `ret` of value `v`'s block
@@ -7701,6 +7726,9 @@ extend Gen {
         // An indirect call's target that no argument is and that dies at the call, in a register the
         // argument setup leaves (none of `args`; else one of x9..x15), for `blr`; not through its slot.
         let mut target = NOREG;
+        // The word of the move of the target out of an argument register (`tmov`), which a sibling call
+        // turns into a move into x16.
+        let mut tmov = NONE;
         if t.op == O_CALLIND {
             let x = self.cr.vx(t.a);
             let r = self.cr.va[x as usize].reg;
@@ -7718,6 +7746,7 @@ extend Gen {
                     free.trailing_zeros() as u8
                 };
                 if target != r {
+                    tmov = self.code.len() as u32;
                     self.emit(a::mov_reg(true, target, r));
                     self.cr.set_owner(r, NONE);
                     self.cr.set_owner(target, x);
@@ -8051,13 +8080,22 @@ extend Gen {
         } else {
             if self.sibling(i, t) {
                 // A sibling call's `br` restores the frame first: through x16, which the epilogue keeps. The
-                // callee's load right before, in this block, loads into x16 itself: nothing after the call reads
-                // its register.
+                // callee's load in this block loads into x16 itself when no word after writes x16
+                // (`target_load`), else its move out of an argument register does: nothing after the call
+                // reads its register.
                 let n = self.code.len();
                 let blk = self.cr.lv.def_blk[i as usize] as usize;
-                let w = ast::pick(n != 0, self.code[n - 1], 0u32);
-                if target != a::IP0 as u8 && n != 0 && self.blk_at[blk] != NONE && n - 1 >= self.blk_at[blk] as usize && (w & 0xFFC0001F) == (0xF9400000 | target as u32) {
-                    self.code[n - 1] = w & ~0x1Fu32 | a::IP0;
+                let ld = if target != a::IP0 as u8 && self.blk_at[blk] != NONE {
+                    self.target_load(target, self.blk_at[blk] as usize, n)
+                } else {
+                    NONE
+                };
+                if ld != NONE {
+                    self.code[ld as usize] = self.code[ld as usize] & ~0x1Fu32 | a::IP0;
+                } else if tmov != NONE && !writes_x16(&self.code, tmov as usize + 1, n) {
+                    // The target's move out of an argument register moves it into x16 instead: no word of
+                    // the argument setup since writes x16.
+                    self.code[tmov as usize] = self.code[tmov as usize] & ~0x1Fu32 | a::IP0;
                 } else if target != a::IP0 as u8 {
                     self.emit(a::mov_reg(true, a::IP0 as u8, target));
                 }
@@ -9938,6 +9976,25 @@ extend Gen {
         return true;
     }
 
+    // The word of `code[from..to]` that loads register `r` (`ldr x`, unsigned offset) last, when no later
+    // word writes `r` or x16 (`writes_x16`, which counts `r`'s reads too): a sibling call's callee, which
+    // that load can put in x16 itself. NONE else.
+    const fn target_load(self: &Self, r: u8, from: usize, to: usize) u32 {
+        let mut k = to;
+        // Each step looks one word back: at most the block's words.
+        while k > from {
+            k -= 1;
+            let w = self.code[k];
+            if (w & 0xFFC0001F) == (0xF9400000 | r as u32) {
+                return ast::pick(writes_x16(&self.code, k + 1, to), NONE, k as u32);
+            }
+            if (w & 0x1F) == r as u32 || (w >> 10 & 0x1F) == r as u32 {
+                return NONE;
+            }
+        }
+        return NONE;
+    }
+
     // A naked function: its templates' code alone.
     fn naked(self: &mut Self, s: u32) bool {
         let b = self.cr.b();
@@ -10139,6 +10196,18 @@ fn shrink_rules(o: &mut ob::Obj, sym: u32, size: u32, ra: u32, xs: &Vector<u32>,
 // registers are `xs` and `vs` (the lower register at the pair's top, its upper one 8 bytes below) after the
 // first store, which moves sp past all of them, then plus the `local` bytes the prologue's end has
 // allocated.
+// Whether a word of `code[from..to]` may write x16: one whose register field at bit 0 or at bit 10 is 16
+// (each destination field; a store or a source there counts too, which only keeps the move).
+const fn writes_x16(code: &Vector<u32>, from: usize, to: usize) bool {
+    for k in from..to {
+        let w = code[k];
+        if (w & 0x1F) == a::IP0 || (w >> 10 & 0x1F) == a::IP0 {
+            return true;
+        }
+    }
+    return false;
+}
+
 fn leaf_rules(o: &mut ob::Obj, sym: u32, size: u32, xs: &Vector<u32>, vs: &Vector<u32>, pl: u32, local: u32) {
     let c0 = o.cfi.len() as u32;
     let nx = xs.len() as u32;

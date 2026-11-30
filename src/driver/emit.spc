@@ -6669,6 +6669,21 @@ fn lir_stage(p: &mut loader::Package, o: &mut CemitOut) {
             }
         }
         pkg.drop_held();
+        // The dyn tables' methods no dyn call of the program reads, unless code built apart may read them:
+        // a library's callers, module-level assembly, or a `dyn` value that crosses a C boundary or loses
+        // its type (`Package::trim_tables`).
+        let mut has_asm = false;
+        for m in 0..sealed.len() {
+            has_asm = has_asm || sealed[m];
+        }
+        let cut = if !p.lib_build && !has_asm {
+            pkg.trim_tables()
+        } else {
+            0
+        };
+        if stdlib::getenv("SC_NATIVE_STATS") != null {
+            eprint("dyn tables: {} method words cleared\n", cut);
+        }
         // Each body's cold regions to functions of their own, in the cold text (`outline_cold`).
         lopt::outline_cold(pkg);
         o.lir = Some(l);

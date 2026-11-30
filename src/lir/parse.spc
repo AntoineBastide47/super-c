@@ -1489,10 +1489,21 @@ extend<'a> Parser<'a> {
             return self.edge(&mut t.a);
         }
         if f == F_BR {
-            return self.inst_value(0, &mut t.a) && self.expect(b',', "expected ','") && self.edge(&mut t.b) && self.expect(
+            if !(self.inst_value(0, &mut t.a) && self.expect(b',', "expected ','") && self.edge(&mut t.b) && self.expect(
                 b',',
                 "expected ','",
-            ) && self.edge(&mut t.c);
+            ) && self.edge(&mut t.c)) {
+                return false;
+            }
+            // `odds q`: of BR_ODDS runs, `q` take the first edge.
+            if self.keyword("odds") {
+                let mut q: i64 = 0;
+                if !self.int(&mut q) || q < 0 || q > BR_ODDS as i64 {
+                    return self.fail("expected the odds of a branch, 0 to 65534");
+                }
+                t.aux = q as u16 + 1;
+            }
+            return true;
         }
         if f == F_SWITCH {
             if !self.inst_value(0, &mut t.a) || !self.expect(b'[', "expected '['") {

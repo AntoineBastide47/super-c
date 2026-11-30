@@ -2897,3 +2897,40 @@ fn a_zero_into_a_frame_is_xor() {
     let setup = x.as_str().slice(at as usize, to as usize);
     assert(setup.find("$0,") < 0 && setup.find("xorl") >= 0, x.as_str());
 }
+
+// The callee of an indirect call, loaded right before it, takes a register no argument takes (`def`,
+// `callee_next`): the call branches through the loaded register with no move, and on x86-64 with no copy
+// on the stack (`ctarget`).
+const CALLEE_IN_ARG: str = M"(lir ptr 8
+sym @total fn global
+sym @tab data global
+fn @total
+  sig (ptr, ptr) -> i64
+b0(v0: ptr, v1: ptr):
+  v2 = symaddr @tab
+  v3 = icmp.eq v1, v2
+  br v3, b1, b2
+b1:
+  v4 = load.i64 v0 align 3
+  v5 = mul.i64 v4, v4
+  ret v5
+b2:
+  v6 = load.ptr v1+16 align 3
+  v7 = call.ind.i64 v6(v0) : (ptr) -> i64
+  ret v7
+)";
+
+@test
+fn an_indirect_callee_loads_into_the_register_it_calls() {
+    let a = code_of(CALLEE_IN_ARG, "total", "macos", "aarch64", false);
+    let at = a.as_str().find("blr x");
+    assert(at >= 0, a.as_str());
+    let r = a.as_str().slice(at as usize + 4, at as usize + 7).trim();
+    assert(a.as_str().contains(format("ldr {}, [x1, #16]", r).as_str()), a.as_str());
+    let x = code_of(CALLEE_IN_ARG, "total", "linux", "x86_64", false);
+    let xc = x.as_str().find("callq *%");
+    assert(xc >= 0, x.as_str());
+    let end = x.as_str().slice(xc as usize + 7, x.len()).find_byte(b'\n');
+    let xr = x.as_str().slice(xc as usize + 7, xc as usize + 7 + end as usize);
+    assert(x.as_str().contains(format("movq 16(%rsi), {}", xr).as_str()) && x.as_str().find("(%rsp)") < 0, x.as_str());
+}

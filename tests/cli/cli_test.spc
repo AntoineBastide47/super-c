@@ -4391,6 +4391,85 @@ fn obj_as_uncached(root: str, m: str) bool {
     return warm.len() != 0 && r.ok() && warm.equals(&cold);
 }
 
+// The dyn calls a module's shard lowers on another worker reach the table words the build keeps
+// (`Package::absorb_from` merges `dyn_used`): both methods stay, and the program runs.
+@test
+fn a_dyn_table_keeps_the_words_of_calls_lowered_in_parallel() {
+    let p = cli::proj_new();
+    p.mkfile("build.toml", "bin = \"bin\"\nroot = \"src/main.spc\"\n");
+    p.mkfile(
+        "src/shape.spc",
+        "pub interface Shape {\n    fn area(self: &Self) u64;\n    fn name_len(self: &Self) u64;\n}\n",
+    );
+    p.mkfile(
+        "src/sq.spc",
+        "import shape;\n\npub struct Sq {\n    pub s: u64,\n}\n\nextend Sq as shape::Shape {\n    pub fn area(self: &Self) u64 {\n        return self.s * self.s;\n    }\n\n    pub fn name_len(self: &Self) u64 {\n        return 2;\n    }\n}\n\npub struct Tri {\n    pub b: u64,\n}\n\nextend Tri as shape::Shape {\n    pub fn area(self: &Self) u64 {\n        return self.b / 2;\n    }\n\n    pub fn name_len(self: &Self) u64 {\n        return 3;\n    }\n}\n",
+    );
+    p.mkfile(
+        "src/user.spc",
+        "import shape;\n\n@noinline\npub fn total(d: &dyn shape::Shape) u64 {\n    return d.area() + d.name_len();\n}\n",
+    );
+    p.mkfile(
+        "src/main.spc",
+        cli::par_sized(
+            "import sq;\nimport user;\n\nfn main() i32 {\n    let s = sq::Sq { s: 3 };\n    let t = sq::Tri { b: 8 };\n    return (user::total(&s) + user::total(&t)) as i32;\n}\n",
+        ).as_str(),
+    );
+    let env = format("1 {}", cli::NO_JOBSERVER);
+    let r = cli::superc_env_in(p.dir(), "SC_NATIVE_STATS", &env, "build --profile=release --jobs=4 -o bin");
+    if !(r.ok() && r.out_shows("dyn tables: 0 method words cleared")) {
+        r.show();
+    }
+    assert(r.ok() && r.out_shows("dyn tables: 0 method words cleared"), "both methods stay");
+    assert_eq(p.run_bin(), 18);
+}
+
+// A dyn table's words follow the dyn calls of every module, also of a replayed one, whose held record lists
+// them (`lir::hold::Rec.dyns`): the table of a replayed module gets back the method a recompiled caller now
+// calls, and keeps it when that caller is replayed in turn.
+@test
+fn tu_cache_follows_the_table_words_dyn_calls_read() {
+    let p = cli::proj_new();
+    p.mkfile("build.toml", "bin = \"bin\"\nroot = \"src/main.spc\"\n");
+    p.mkfile(
+        "src/shape.spc",
+        "pub interface Shape {\n    fn area(self: &Self) u64;\n    fn name_len(self: &Self) u64;\n}\n",
+    );
+    p.mkfile(
+        "src/sq.spc",
+        "import shape;\n\npub struct Sq {\n    pub s: u64,\n}\n\nextend Sq as shape::Shape {\n    pub fn area(self: &Self) u64 {\n        return self.s * self.s;\n    }\n\n    pub fn name_len(self: &Self) u64 {\n        return 2;\n    }\n}\n\npub struct Tri {\n    pub b: u64,\n}\n\nextend Tri as shape::Shape {\n    pub fn area(self: &Self) u64 {\n        return self.b / 2;\n    }\n\n    pub fn name_len(self: &Self) u64 {\n        return 3;\n    }\n}\n",
+    );
+    let user = "import shape;\n\n@noinline\npub fn total(d: &dyn shape::Shape) u64 {\n    return d.area()";
+    let main = "import sq;\nimport user;\n\nfn main() i32 {\n    let t = sq::Tri { b: 8 };\n    let s = sq::Sq { s: ";
+    let main_end = " };\n    return (user::total(&s) + user::total(&t)) as i32;\n}\n";
+    p.mkfile("src/user.spc", format("{};\n}}\n", user).as_str());
+    p.mkfile("src/main.spc", format("{}3{}", main, main_end).as_str());
+    let root = p.dir();
+    let r0 = cli::superc_env_in(root, "SC_NATIVE_STATS", "1", "build --profile=release -o bin");
+    assert(r0.ok() && r0.out_shows("dyn tables: 2 method words cleared"), "the first build clears name_len");
+    assert_eq(p.run_bin(), 13);
+    p.mkfile("src/user.spc", format("{} + d.name_len();\n}}\n", user).as_str());
+    let r = cli::superc_env_in(root, "SC_NATIVE_STATS", "1", "build --profile=release -o bin");
+    if !(r.ok() && r.out_shows("native: sq replayed")) {
+        r.show();
+    }
+    assert(
+        r.ok() && r.out_shows("native: sq replayed") && r.out_shows("dyn tables: 0 method words cleared"),
+        "sq is replayed",
+    );
+    assert_eq(p.run_bin(), 18);
+    p.mkfile("src/main.spc", format("{}4{}", main, main_end).as_str());
+    let r2 = cli::superc_env_in(root, "SC_NATIVE_STATS", "1", "build --profile=release -o bin");
+    if !(r2.ok() && r2.out_shows("native: user replayed")) {
+        r2.show();
+    }
+    assert(
+        r2.ok() && r2.out_shows("native: user replayed") && r2.out_shows("dyn tables: 0 method words cleared"),
+        "user is replayed, its record keeps name_len",
+    );
+    assert_eq(p.run_bin(), 25);
+}
+
 // A dyn call of an interface of one conformance checks for that type's table (`CEmit::sole_slot`), and its
 // section logs the interface's conformances (`tuc::method_surface`): a conformance added in a module the
 // caller's module does not import compiles the caller again, and its objects are the uncached build's.
@@ -13768,9 +13847,92 @@ fn main() i32 {
     p.free();
 }
 
+// A program's dyn tables keep only the methods its dyn calls read (`Package::trim_tables`): `name_len`'s
+// word in each of the two tables is cleared. A `dyn` value that may reach code built apart keeps every
+// word (`DYN_OUT`): one a C function's parameter reaches through a field, an `@export` function's, one
+// whose pointer a cast erases, and one a static holds.
+const TRIMMED: str = M"(interface Shape {
+    fn area(self: &Self) u64;
+    fn name_len(self: &Self) u64;
+}
+
+struct Sq {
+    pub s: u64,
+}
+
+struct Tri {
+    pub b: u64,
+}
+
+extend Sq as Shape {
+    fn area(self: &Self) u64 {
+        return self.s * self.s;
+    }
+
+    fn name_len(self: &Self) u64 {
+        return 2;
+    }
+}
+
+extend Tri as Shape {
+    fn area(self: &Self) u64 {
+        return self.b / 2;
+    }
+
+    fn name_len(self: &Self) u64 {
+        return 3;
+    }
+}
+
+@noinline
+fn total(d: &dyn Shape) u64 {
+    return d.area();
+}
+
+struct Holder {
+    pub d: *const Box<dyn Shape>,
+}
+
+fn main() i32 {
+    let s = Sq { s: 3 };
+    let t = Tri { b: 8 };
+    return finish(total(&s) + total(&t)) as i32;
+}
+)";
+
+@test
+fn a_dyn_table_keeps_the_methods_dyn_calls_read() {
+    let p = cli::proj_new();
+    let ends: [str; 5] = [
+        "\nfn finish(n: u64) u64 {\n    return n;\n}\n",
+        "\nextern \"C\" { fn strlen(s: *const Holder) usize; }\n\nfn finish(n: u64) u64 {\n    let b: Box<dyn Shape> = Box::new(Sq { s: 1 });\n    let h = Holder { d: &b as *const Box<dyn Shape> };\n    let _ = unsafe strlen(&h as *const Holder);\n    return n;\n}\n",
+        "\nfn finish(n: u64) u64 {\n    return n;\n}\n\n@export(\"shape_area\")\nfn shape_area(d: &dyn Shape) u64 {\n    return d.area();\n}\n",
+        "\nextern \"C\" { fn strlen(s: *const u8) usize; }\n\nfn finish(n: u64) u64 {\n    let b: Box<dyn Shape> = Box::new(Sq { s: 1 });\n    let _ = unsafe strlen(&b as *const Box<dyn Shape> as *const u8);\n    return n;\n}\n",
+        "\nstatic mut KEPT: u64 = 0;\n\nstatic mut SEEN: *const Holder = null;\n\nfn finish(n: u64) u64 {\n    unsafe {\n        KEPT = n;\n        if SEEN != null {\n            KEPT += 1;\n        }\n    }\n    return n;\n}\n",
+    ];
+    let cut: [str; 5] = ["2", "0", "0", "0", "0"];
+    for k in 0..5usize {
+        p.mkfile("main.spc", format("{}{}", TRIMMED, ends[k]).as_str());
+        let r = cli::superc_env_in(
+            p.dir(),
+            "SC_NATIVE_STATS",
+            "1",
+            "build --profile=release --out-dir=native main.spc -o bin",
+        );
+        let want = format("dyn tables: {} method words cleared", cut[k]);
+        if !(r.ok() && r.out_shows(&want)) {
+            r.show();
+        }
+        assert(r.ok() && r.out_shows(&want), want.as_str());
+        assert_eq(p.run_bin(), 13);
+    }
+    p.free();
+}
+
 // A `-fblock-counts` program also appends each block's executions to the file $SC_BLOCK_PROFILE names, and
 // a build that reads that profile (`SC_PROFILE_USE`) marks the blocks the run never entered unlikely
-// (`Lower::profile_blocks`), here one that calls a function that ran, and keeps the program's result.
+// (`Lower::profile_blocks`), here one that calls a function that ran, gives each branch the odds of its
+// edges, and keeps the program's result.
 @test
 fn a_block_profile_marks_the_blocks_a_run_never_entered() {
     let p = cli::proj_new();
@@ -13820,6 +13982,22 @@ fn main() i32 {
     }
     assert(u.ok() && u.text().contains(": unlikely"), "a block the run never entered is unlikely");
     assert_eq(p.run_bin_env("TURNS=10 ").exit, run.exit);
+    // A run that enters the block 9 times in 1010 gives its branch those odds (`Lower::profile_odds`).
+    let prof2 = format("{}/prof2.txt", root);
+    let _ = p.native_build("--profile=release -fblock-counts", "main.spc");
+    let run2 = p.run_bin_env(format("TURNS=1010 SC_BLOCK_PROFILE={} ", prof2.as_str()).as_str());
+    let env2 = format("{} SC_LIR_PRINT=pick", prof2.as_str());
+    let u2 = cli::superc_env_in(
+        root,
+        "SC_PROFILE_USE",
+        &env2,
+        "build --profile=release --out-dir=used2 main.spc -o bin",
+    );
+    if !(u2.ok() && u2.text().contains(", b2 odds 583")) {
+        u2.show();
+    }
+    assert(u2.ok() && u2.text().contains(", b2 odds 583"), "the branch's odds");
+    assert_eq(p.run_bin_env("TURNS=1010 ").exit, run2.exit);
     p.free();
 }
 

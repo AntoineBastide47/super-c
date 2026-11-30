@@ -345,8 +345,14 @@ section symbol (`ob::ORel.part`: no global symbol a shared object could interpos
   (`place::inline_mem`: not an overlapping copy past 16 bytes or of a size no power of two, whose
   chunks take temporaries) call nothing: `clobbers` leaves the values across them in caller-saved
   registers.
-- An indirect sibling call branches through x16: the callee's load right before it in its block
-  loads into x16 itself, with no move.
+- An indirect call's callee loaded right before it, its only use, takes a register no argument
+  takes (`def`, `callee_next`: one of x9..x15 on arm64, rax on x86-64 when the call is not
+  variadic), which the call reads with no move. An indirect sibling call branches through x16 on
+  arm64: the callee's last load in its block loads into x16 itself when no word after it writes x16
+  (`target_load`, `writes_x16`), else its move out of an argument register moves into x16. On
+  x86-64 a callee that dies at the call and sits in a register no argument, result address or `al`
+  takes stays there (`ctarget`: not saved around the call), and a sibling call jumps through it when
+  it is caller-saved (`TAIL_REG`, `jmp_reg`), else through r11.
 - Thunked calls (`const_call`, `const_thunk`): a call of no result in a rare block whose 1 to 8
   arguments (4 on Microsoft x64, 6 on System V) are 32- or 64-bit constants or addresses of symbols
   reached without the GOT (no TLS) is one call of an object-local thunk in the cold text,

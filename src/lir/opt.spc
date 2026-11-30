@@ -6174,7 +6174,14 @@ extend Opt {
             b.insts[(xb.start + xb.len - 1) as usize] = jump(e);
             let v = self.placed(b, k, i, Inst { op: O_OR, ty: ty, aux: 0, a: t.a, b: c, c: VNONE }, false);
             let r = simplify(pk, b, v);
-            t = Inst { op: O_BR, ty: t.ty, aux: t.aux, a: ast::pick(r != VNONE, r, v), b: t.b, c: u.c };
+            // The odds of `b` after both tests: those of the first, and of the second for the rest.
+            let aux = if t.aux != 0 && u.aux != 0 {
+                let (p, q) = ((t.aux - 1) as u64, (u.aux - 1) as u64);
+                (p + (BR_ODDS as u64 - p) * q / BR_ODDS as u64 + 1) as u16
+            } else {
+                0u16
+            };
+            t = Inst { op: O_BR, ty: t.ty, aux: aux, a: ast::pick(r != VNONE, r, v), b: t.b, c: u.c };
             from = x;
         }
         return t;
@@ -9796,7 +9803,7 @@ extend Opt {
                     t = Inst {
                         op: O_BR,
                         ty: T_NONE,
-                        aux: 0,
+                        aux: jt.aux,
                         a: a,
                         b: self.thread_edge(b, t.a, j, jt.b),
                         c: self.thread_edge(b, t.a, j, jt.c),
@@ -11671,7 +11678,7 @@ extend Opt {
             if t.op == O_BR && (t.a & (VPARAM | VFLAG)) == 0 && t.a != VNONE {
                 let n = b.insts[t.a as usize];
                 if n.op == O_XOR && int_bits(b, n.b) == Some(1u64) && zero_one(b, n.a, ZO_DEPTH) {
-                    t = Inst { op: O_BR, ty: t.ty, aux: t.aux, a: n.a, b: t.c, c: t.b };
+                    t = Inst { op: O_BR, ty: t.ty, aux: br_swap(t.aux), a: n.a, b: t.c, c: t.b };
                 }
             }
             // A branch or a switch on a constant jumps, and so does a branch on a condition the edge into a
@@ -24270,15 +24277,17 @@ const OUTLINE_ARGS: usize = 4;
 const OUTLINE_MAX: u32 = 16;
 
 /// Hot/cold splitting (LLVM's HotColdSplitting): in each body of `pk`, a region that one block enters alone,
-/// with no loop, whose every path ends the program (`unreachable`, `panic`: an error path, cold by itself),
-/// entered from a block that may return, of at least OUTLINE_MIN instructions, that addresses no slot of the
-/// frame the rest addresses (its own slots move with it) and reads at most OUTLINE_ARGS scalar values made
-/// before it other than constants and addresses, which the new function makes again (the entry's
-/// parameters with them),
+/// with no loop, of at least OUTLINE_MIN instructions, that addresses no slot of the frame the rest
+/// addresses (its own slots move with it) and reads at most OUTLINE_ARGS scalar values made before it other
+/// than constants and addresses, which the new function makes again (the entry's parameters with them),
 /// moves to a function of its own, `<name>.cold<k>`, which is cold (the cold text): its entry calls that
-/// function with those values. The body's code then holds its warm blocks alone, and each function keeps one
-/// unwind record. Once, on the optimized bodies of the units the build emits (`Package::drop_held` removed
-/// the others).
+/// function with those values. The region is one whose every path ends the program (`unreachable`,
+/// `panic`: an error path, cold by itself), entered from a block that may return; or one of unlikely blocks
+/// (`BLOCK_UNLIKELY`: a profile's, `@cold` calls') entered from a likely one, whose paths end the program,
+/// return a scalar or nothing, or all go on to one block with at most one scalar, when the rest addresses
+/// no slot: the function returns that value, which the entry returns or passes on. The body's code then
+/// holds its warm blocks alone, and each function keeps one unwind record. Once, on the optimized bodies of
+/// the units the build emits (`Package::drop_held` removed the others).
 pub(package) fn outline_cold(pk: &mut Package) {
     let nb = pk.bodies.len();
     let mut fn_of = Vector::<u32>::new();
@@ -24330,6 +24339,12 @@ pub(package) fn outline_cold(pk: &mut Package) {
 struct ColdRegion {
     entry: u32,
     nentry: usize,
+    // The region ends the program (`ends`); else its paths return (`rets`) or go on to block `exit`, and the
+    // function returns `rty` (a signature's word).
+    ends: bool,
+    rets: bool,
+    exit: u32,
+    rty: u32,
     blocks: Vector<u32>,
     ins: Vector<Value>,
     tys: Vector<u32>,
@@ -24350,6 +24365,10 @@ extend ColdRegion {
         return ColdRegion {
             entry: NONE,
             nentry: 0,
+            ends: true,
+            rets: false,
+            exit: NONE,
+            rty: T_NONE,
             blocks: Vector::<u32>::new(),
             ins: Vector::<Value>::new(),
             tys: Vector::<u32>::new(),
@@ -24451,44 +24470,135 @@ extend Opt {
             }
         }
         for x in 0..tg.len() {
-            if self.region_at(b, tg[x], rg) {
+            if self.region_at(b, tg[x], rg, true) {
+                return true;
+            }
+        }
+        // An unlikely block entered from a likely one.
+        tg.truncate(0);
+        for k in 0..nb {
+            if (b.blocks[k].flags & BLOCK_UNLIKELY) != 0 {
+                continue;
+            }
+            b.succ_edges(term(b, k as u32), &mut self.edges);
+            for x in 0..self.edges.len() {
+                let e = b.edge_target(self.edges[x]);
+                if e != 0 && !rg.noret[e as usize] && (b.blocks[e as usize].flags & BLOCK_UNLIKELY) != 0 {
+                    tg.push(e);
+                }
+            }
+        }
+        for x in 0..tg.len() {
+            if self.region_at(b, tg[x], rg, false) {
                 return true;
             }
         }
         return false;
     }
 
-    // Whether the rare blocks `e` reaches make a region `outline_cold` moves, into `rg`.
-    fn region_at(self: &mut Self, b: &Body, e: u32, rg: &mut ColdRegion) bool {
+    // From region `rg`'s first block, the unlikely blocks and those that end the program whose every
+    // predecessor is in the region (`region_at`): a pass over the region per block it adds, at most one per
+    // block. `inner` counts the region's edges into each block.
+    fn grow_unlikely(self: &mut Self, b: &Body, rg: &mut ColdRegion) {
+        let nb = b.blocks.len();
+        for _ in 0..nb {
+            fill(&mut rg.inner, nb, 0);
+            for r in 0..rg.blocks.len() {
+                b.succ_edges(term(b, rg.blocks[r]), &mut self.edges);
+                for x in 0..self.edges.len() {
+                    rg.inner[b.edge_target(self.edges[x]) as usize] += 1;
+                }
+            }
+            let mut more = false;
+            for k in 1..nb {
+                if !rg.in_r[k] && rg.inner[k] == rg.npred[k] && rg.inner[k] != 0 && ((b.blocks[k].flags & BLOCK_UNLIKELY) != 0 || rg.noret[k]) {
+                    rg.in_r[k] = true;
+                    rg.blocks.push(k as u32);
+                    more = true;
+                }
+            }
+            if !more {
+                return;
+            }
+        }
+    }
+
+    // Whether the blocks `e` reaches make a region `outline_cold` moves, into `rg`: those that end the
+    // program (`ends`), else the unlikely ones (`grow_unlikely`).
+    fn region_at(self: &mut Self, b: &Body, e: u32, rg: &mut ColdRegion, ends: bool) bool {
         let nb = b.blocks.len();
         fill(&mut rg.in_r, nb, false);
         fill(&mut rg.inner, nb, 0);
         rg.blocks.truncate(0);
         rg.blocks.push(e);
         rg.in_r[e as usize] = true;
+        rg.ends = ends;
+        rg.rets = false;
+        rg.exit = NONE;
+        rg.rty = T_NONE;
         let mut size: u32 = 0;
-        let mut q: usize = 0;
-        // Each block enters the region once.
-        while q < rg.blocks.len() {
-            let k = rg.blocks[q];
-            q += 1;
-            let t = term(b, k);
-            if t.op == O_RET {
-                return false;
-            }
-            b.succ_edges(t, &mut self.edges);
-            for x in 0..self.edges.len() {
-                let s = b.edge_target(self.edges[x]);
-                if s == 0 {
+        if ends {
+            let mut q: usize = 0;
+            // Each block enters the region once.
+            while q < rg.blocks.len() {
+                let k = rg.blocks[q];
+                q += 1;
+                let t = term(b, k);
+                if t.op == O_RET {
                     return false;
                 }
-                rg.inner[s as usize] += 1;
-                if !rg.in_r[s as usize] {
-                    rg.in_r[s as usize] = true;
-                    rg.blocks.push(s);
+                b.succ_edges(t, &mut self.edges);
+                for x in 0..self.edges.len() {
+                    let s = b.edge_target(self.edges[x]);
+                    if s == 0 {
+                        return false;
+                    }
+                    rg.inner[s as usize] += 1;
+                    if !rg.in_r[s as usize] {
+                        rg.in_r[s as usize] = true;
+                        rg.blocks.push(s);
+                    }
                 }
+                size += b.blocks[k as usize].len;
             }
-            size += b.blocks[k as usize].len;
+        } else {
+            self.grow_unlikely(b, rg);
+            // Its ends: returns, or edges to one block out of it.
+            for r in 0..rg.blocks.len() {
+                let k = rg.blocks[r];
+                let t = term(b, k);
+                rg.rets = rg.rets || t.op == O_RET;
+                b.succ_edges(t, &mut self.edges);
+                for x in 0..self.edges.len() {
+                    let s = b.edge_target(self.edges[x]);
+                    if !rg.in_r[s as usize] {
+                        if s == 0 || rg.exit != NONE && rg.exit != s {
+                            return false;
+                        }
+                        rg.exit = s;
+                    }
+                }
+                size += b.blocks[k as usize].len;
+            }
+            let rw = b.pool[b.sig as usize + 2];
+            if rg.exit != NONE {
+                let xb = b.blocks[rg.exit as usize];
+                if rg.rets || xb.param_len > 1 || xb.param_len == 1 && !scalar_type(b.params[xb.param_start as usize]) {
+                    return false;
+                }
+                rg.rty = if xb.param_len == 1 {
+                    b.params[xb.param_start as usize]
+                } else {
+                    T_NONE
+                };
+            } else if rg.rets {
+                if (rw & AGG) != 0 || rw != T_NONE && !scalar_type(rw & ~SIG_BOOL) {
+                    return false;
+                }
+                rg.rty = rw;
+            } else {
+                return false;
+            }
         }
         if size < OUTLINE_MIN {
             return false;
@@ -24515,6 +24625,35 @@ extend Opt {
                 rg.sout[t.a as usize] = true;
             }
         }
+        // A region the rest goes on after: the rest addresses no slot, which the function might write, and
+        // reads no value of the region but through the edges out of it.
+        if !ends {
+            for k in 0..b.slots.len() {
+                if rg.sout[k] {
+                    return false;
+                }
+            }
+            for k in 0..nb {
+                let bk = b.blocks[k];
+                if rg.in_r[k] {
+                    for i in bk.start..bk.start + bk.len {
+                        if rg.uout[i as usize] {
+                            return false;
+                        }
+                    }
+                    continue;
+                }
+                for i in bk.start..bk.start + bk.len {
+                    lv::uses_edges(b, b.insts[i as usize], &mut rg.vals);
+                    for u in 0..rg.vals.len() {
+                        let v = rg.vals[u];
+                        if v != VNONE && (v & VPARAM) != 0 && (v & VFLAG) == 0 && rg.pblk[(v & ~VPARAM) as usize] != NONE && rg.in_r[rg.pblk[(v & ~VPARAM) as usize] as usize] {
+                            return false;
+                        }
+                    }
+                }
+            }
+        }
         // One way in: each edge into a block of the region other than its entry comes from the region.
         for r in 1..rg.blocks.len() {
             let k = rg.blocks[r] as usize;
@@ -24536,6 +24675,9 @@ extend Opt {
             b.succ_edges(term(b, k), &mut self.edges);
             for x in 0..self.edges.len() {
                 let s = b.edge_target(self.edges[x]);
+                if !rg.in_r[s as usize] {
+                    continue;
+                }
                 rg.inner[s as usize] -= 1;
                 if rg.inner[s as usize] == 0 {
                     rg.vals.push(s);
@@ -24674,7 +24816,40 @@ extend Opt {
                 }
             }
         }
-        c.sig = c.signature(rg.tys[0..rg.tys.len()], n, false, T_NONE);
+        // The edges out of a region the rest goes on after return their value.
+        if rg.exit != NONE {
+            let xb = b.blocks[rg.exit as usize];
+            let rp = c.params.len() as u32;
+            if xb.param_len == 1 {
+                c.params.push(rg.rty as u8);
+            }
+            let ra = c.insts.len() as u32;
+            c.insts.push(
+                Inst {
+                    op: O_RET,
+                    ty: T_NONE,
+                    aux: 0,
+                    a: ast::pick(xb.param_len == 1, VPARAM | rp, VNONE),
+                    b: VNONE,
+                    c: VNONE,
+                },
+            );
+            c.locs.push(b.locs[eb.start as usize]);
+            if c.inl.len() != 0 {
+                c.inl.push(b.inl[eb.start as usize]);
+            }
+            let rb = c.blocks.len() as u32;
+            c.blocks.push(Block { start: ra, len: 1, param_start: rp, param_len: xb.param_len, flags: 0 });
+            for r in 0..rg.blocks.len() {
+                c.succ_edges(term(&c, rg.blocks[r]), &mut self.edges);
+                for x in 0..self.edges.len() {
+                    if c.edge_target(self.edges[x]) == rg.exit {
+                        c.pool.set(self.edges[x] as usize, rb);
+                    }
+                }
+            }
+        }
+        c.sig = c.signature(rg.tys[0..rg.tys.len()], n, false, rg.rty);
         // The facts of the entry parameters were the body's.
         c.refs.truncate(0);
         c.owned.truncate(0);
@@ -24728,7 +24903,7 @@ extend Opt {
     fn cold_call(self: &mut Self, pk: &Package, b: &mut Body, rg: &ColdRegion, cs: u32) {
         let eb = b.blocks[rg.entry as usize];
         let n = rg.ins.len() as u32;
-        let sig = b.signature(rg.tys[0..rg.tys.len()], n, false, T_NONE);
+        let sig = b.signature(rg.tys[0..rg.tys.len()], n, false, rg.rty);
         let args = b.pool.len() as u32;
         for q in 0..rg.ins.len() {
             b.pool.push(rg.ins[q]);
@@ -24742,8 +24917,20 @@ extend Opt {
         } else {
             0
         };
-        b.insts.push(Inst { op: O_CALL, ty: T_NONE, aux: n as u16, a: b.syms.len() as u32 - 1, b: sig, c: args });
-        b.insts.push(Inst { op: O_UNREACHABLE, ty: T_NONE, aux: 0, a: 0, b: 0, c: 0 });
+        let rt = (rg.rty & ~SIG_BOOL) as u8;
+        b.insts.push(Inst { op: O_CALL, ty: rt, aux: n as u16, a: b.syms.len() as u32 - 1, b: sig, c: args });
+        let v = ast::pick(rt == T_NONE, VNONE, at);
+        // After the call: the program ended, or the region's value returns or goes on.
+        let end = if rg.ends {
+            Inst { op: O_UNREACHABLE, ty: T_NONE, aux: 0, a: 0, b: 0, c: 0 }
+        } else if rg.rets {
+            Inst { op: O_RET, ty: T_NONE, aux: 0, a: v, b: VNONE, c: VNONE }
+        } else {
+            let one: [Value; 1] = [v];
+            let e = b.edge(rg.exit, one[0..ast::pick(v == VNONE, 0usize, 1usize)]);
+            Inst { op: O_JMP, ty: T_NONE, aux: 0, a: e, b: 0, c: 0 }
+        };
+        b.insts.push(end);
         for _ in 0..2 {
             b.locs.push(loc);
             if inl {

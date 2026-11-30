@@ -191,7 +191,7 @@ pub(package) const F_CALL: u8 = 12; // a = body symbol, b = signature (pool), c 
 pub(package) const F_CALLIND: u8 = 13; // a = callee value, b, c and aux as F_CALL
 pub(package) const F_VOP: u8 = 14; // aux = VOP code | VOP_* flags, a = operands (pool), b = count, c = lanes (pool) or VNONE
 pub(package) const F_JMP: u8 = 15; // a = edge (pool)
-pub(package) const F_BR: u8 = 16; // a = condition, b = edge taken when it is not 0, c = the other edge
+pub(package) const F_BR: u8 = 16; // a = condition, b = edge taken when it is not 0, c = the other edge (`BR_ODDS`)
 pub(package) const F_SWITCH: u8 = 17; // a = value, b = first case (words), c = edge list (pool: one per case, then the default's), aux = case count
 pub(package) const F_RET: u8 = 18; // a = value or VNONE
 pub(package) const F_PANIC: u8 = 19; // a = body message, b = a lane mask or VNONE: `lane <its lowest set bit>: ` leads the message
@@ -1574,6 +1574,35 @@ pub(package) const FM_CONTRACT: u8 = 16;
 
 /// Initialized data: `size` bytes aligned to `1 << align_log2`, the first `nbytes` from `bytes`
 /// (`Package.bytes`), the rest zero, then `nrelocs` relocations from `relocs`.
+/// The key of word `w` of the dyn tables of layout `stem` (a hash of the table type's spelling): a dyn
+/// call that reads that word keeps it in every such table (`Package::trim_tables`).
+pub(package) const fn dyn_key(stem: u64, w: u32) u64 {
+    let mut z = stem ^ (w as u64 + 1).wrapping_mul(0x9E3779B97F4A7C15u64);
+    z = (z ^ z >> 30).wrapping_mul(0xBF58476D1CE4E5B9u64);
+    z = (z ^ z >> 27).wrapping_mul(0x94D049BB133111EBu64);
+    return z ^ z >> 31;
+}
+
+/// A `dyn_used` entry: a value of a type that reaches a `dyn` value (`cemit::Mangle::reaches_dyn`) may get
+/// to code built apart, which may call any word of a table: it crosses a C boundary (an extern function's
+/// or a function pointer's parameters and results, an `@export` or `@used` item's), a static holds it, a
+/// cast or a union member erases its type, or assembly may read it. A word's key that equals it only keeps
+/// a word.
+pub(package) const DYN_OUT: u64 = 0x64796E5F6F757400;
+
+/// A branch's `aux`: 0 without a profile, else 1 + how many of BR_ODDS runs its edge `b` takes (the
+/// training runs' counts, `Lower::profile_blocks`), which the frequencies split by (`codegen::live`).
+pub(package) const BR_ODDS: u32 = 65534;
+
+/// The `aux` of a branch whose edges swap (`BR_ODDS`).
+pub(package) const fn br_swap(aux: u16) u16 {
+    return if aux == 0 {
+        0
+    } else {
+        (BR_ODDS + 2 - aux as u32) as u16
+    };
+}
+
 pub(package) struct DataDef {
     pub(package) size: u32,
     pub(package) align_log2: u8,
@@ -2699,6 +2728,12 @@ pub(package) struct Package {
     /// The signatures `Sym.sig` records, each the `sig` of a body that has no instructions.
     pub(package) decls: Vector<Body>,
     pub(package) held: Held,
+    /// Each word of a dyn table a dyn call reads (`dyn_key`), and `DYN_OUT` when a `dyn` value may cross to
+    /// code built apart; per unit, those its own bodies add, for its held record (`lir::hold`).
+    pub(package) dyn_used: Set<u64>,
+    pub(package) dyn_own: Vector<Vector<u64>>,
+    /// Each dyn table of an interface (not a `dyn fn`'s): its symbol and its layout (`dyn_key`'s `stem`).
+    pub(package) dyn_tabs: Vector<(u32, u64)>,
     /// The parameters' byte ranges `Sym.span` indexes.
     pub(package) spans: Vector<u64>,
     // Per name id, its file, symbol and message ids plus 1 (0: none).
@@ -2900,11 +2935,45 @@ extend Package {
             bodies: Vector::<Body>::new(),
             decls: Vector::<Body>::new(),
             held: Held::new(),
+            dyn_used: Set::<u64>::new(),
+            dyn_own: Vector::<Vector<u64>>::new(),
+            dyn_tabs: Vector::<(u32, u64)>::new(),
             spans: Vector::<u64>::new(),
             file_of: Vector::<u32>::new(),
             sym_of: Vector::<u32>::new(),
             msg_of: Vector::<u32>::new(),
         };
+    }
+
+    /// Clear each method word of the dyn tables (`dyn_tabs`) that no dyn call reads (`dyn_used`), unless a
+    /// `dyn` value may cross to code built apart (`DYN_OUT`): the link then drops the methods that only those
+    /// words named. The table's release (word 0) and type name (word 1) stay. The words it cleared.
+    pub(package) fn trim_tables(self: &mut Self) u32 {
+        if self.dyn_used.contains(&DYN_OUT) {
+            return 0;
+        }
+        let mut cut: u32 = 0;
+        let pb = self.ptr_bytes;
+        for k in 0..self.dyn_tabs.len() {
+            let (s, stem) = self.dyn_tabs[k];
+            let d = self.syms[s as usize].def;
+            if d == NONE {
+                continue;
+            }
+            let dd = self.data[d as usize];
+            let mut n: u32 = 0;
+            for r in dd.relocs..dd.relocs + dd.nrelocs {
+                let x = self.relocs[r as usize];
+                let w = x.offset / pb;
+                if w < 2 || self.syms[x.sym as usize].kind != SK_FUNC || self.dyn_used.contains(&dyn_key(stem, w)) {
+                    self.relocs.set((dd.relocs + n) as usize, x);
+                    n += 1;
+                }
+            }
+            cut += dd.nrelocs - n;
+            self.data.index_mut(d as usize).nrelocs = n;
+        }
+        return cut;
     }
 
     // The id of spelling `s`, with the per-name tables grown to cover it.
@@ -3238,6 +3307,28 @@ extend Package {
                     return false;
                 }
             }
+        }
+        // The table words `other`'s dyn calls read, per unit too, and its tables' layouts (`trim_tables`).
+        let mut ks = other.dyn_used.iter();
+        loop {
+            switch ks.next() {
+                Some(k) => {
+                    self.dyn_used.insert(*k);
+                },
+                None => {
+                    break;
+                },
+            }
+        }
+        for u in 0..other.dyn_own.len() {
+            while self.dyn_own.len() <= u {
+                self.dyn_own.push(Vector::<u64>::new());
+            }
+            self.dyn_own.index_mut(u).extend_copy(other.dyn_own.at(u));
+        }
+        for k in 0..other.dyn_tabs.len() {
+            let (t, stem) = other.dyn_tabs[k];
+            self.dyn_tabs.push((smap[t as usize], stem));
         }
         return true;
     }

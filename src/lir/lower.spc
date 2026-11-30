@@ -37,6 +37,10 @@ const SIMD_LV: str = "__sc_simd_lv";
 // names holds the dot.
 const COUNTER_PREFIX: str = "__sc_bc.";
 
+// A block a profile shows running at most once per this many entries of its function is unlikely
+// (`Lower::profile_blocks`).
+const PROF_COLD: u64 = 64;
+
 // Value classes of a type.
 const VC_ZST: u8 = 0; // no storage: unit, void, never, zero-sized
 const VC_SCALAR: u8 = 1;
@@ -179,6 +183,7 @@ pub(package) struct Lower {
     /// The function symbols lowered since the last `claim`.
     pend: Vector<u32>,
     pend_c: str<'static>, // what in them no object defines (a C header's constant, an intrinsic), else empty
+    pend_dyn: Vector<u64>, // what they add to `Package::dyn_used`
     pend_name: String, // the C name `pend_c` is about
     fails_seen: usize, // `fails` at the last claim
     /// The units a C chunk without a LIR body landed in, which do not compile, and why.
@@ -293,6 +298,7 @@ extend Lower {
             tests: Vector::<LTest>::new(),
             pend: Vector::<u32>::new(),
             pend_c: "",
+            pend_dyn: Vector::<u64>::new(),
             pend_name: String::new(),
             fails_seen: 0,
             conly: Vector::<u32>::new(),
@@ -2008,6 +2014,8 @@ extend Lower {
     // Inline assembly (`O_ASM`): each output goes through its place's address, or a temporary slot
     // for a value local (written back after); each input is its value. The texts become messages.
     fn asm_stmt(self: &mut Self, c: &mut cbe::CEmit, b: &irc::CoreBody, rv: irc::Rvalue) bool {
+        // Assembly may read any memory and pass it on (`DYN_OUT`).
+        self.dyn_use(DYN_OUT);
         let src = Lower::p(c).modules.at(rv.item.module as usize).source.as_str();
         let d = b.asms[rv.item.node as usize];
         let rec = self.b.pool.len() as u32;
@@ -2660,30 +2668,81 @@ extend Lower {
         return self.finish(name);
     }
 
-    // The blocks the training runs never entered, of function `name` that ran, are unlikely: the
-    // optimizer's estimate makes them rare, so the layout puts them last and the inliner leaves their
-    // calls (LLVM's and RyuJIT's profile-guided block weights). A profile of each Core IR block only, of
-    // as many as the body has.
+    // The blocks the training runs entered at most once per PROF_COLD entries of function `name` (never,
+    // too), of a function that ran, are unlikely: the optimizer's estimate makes them rare, so the layout
+    // puts them last and the inliner leaves their calls (LLVM's and RyuJIT's profile-guided block weights).
+    // A profile of each Core IR block only, of as many as the body has.
     fn profile_blocks(self: &mut Self, name: str) {
         let nb = self.lblk.len();
-        let mut ran = false;
-        switch self.prof.get(&fnv(name)) {
-            Some(v) => {
-                if v.len() != nb {
-                    return;
-                }
-                for k in 0..nb {
-                    ran = ran || v[k] != 0;
-                }
-                for k in 0..nb {
-                    let lb = self.lblk[k];
-                    if ran && v[k] == 0 && lb != NONE {
-                        self.b.blocks.index_mut(lb as usize).flags |= BLOCK_UNLIKELY;
-                    }
-                }
-            },
-            None => {},
+        let v = switch self.prof.get(&fnv(name)) {
+            Some(v) => v.clone(),
+            None => Vector::<u64>::new(),
+        };
+        if v.len() != nb || nb == 0 {
+            return;
         }
+        let mut ran = false;
+        for k in 0..nb {
+            ran = ran || v[k] != 0;
+        }
+        if !ran {
+            return;
+        }
+        for k in 0..nb {
+            let lb = self.lblk[k];
+            if v[k] * PROF_COLD <= v[0] && lb != NONE {
+                self.b.blocks.index_mut(lb as usize).flags |= BLOCK_UNLIKELY;
+            }
+        }
+        self.profile_odds(&v);
+    }
+
+    // Each branch between Core IR blocks gets the odds of its edges (`BR_ODDS`) from counts `v` of the
+    // blocks: an edge into a block of one predecessor ran as often as that block, and the other edge out
+    // of a branch that begins its block ran the rest of that block's runs.
+    fn profile_odds(self: &mut Self, v: &Vector<u64>) {
+        // Per LIR block, the Core IR block it begins (NONE: one the lowering added).
+        let mut core = Vector::<u32>::new();
+        for _ in 0..self.b.blocks.len() {
+            core.push(NONE);
+        }
+        for k in 0..self.lblk.len() {
+            if self.lblk[k] != NONE {
+                core[self.lblk[k] as usize] = k as u32;
+            }
+        }
+        for lb in 0..self.b.blocks.len() {
+            let bk = self.b.blocks[lb];
+            if bk.len == 0 || self.b.insts[(bk.start + bk.len - 1) as usize].op != O_BR {
+                continue;
+            }
+            let at = (bk.start + bk.len - 1) as usize;
+            let t = self.b.insts[at];
+            let (kt, kf) = (core[self.edges[t.b as usize].to as usize], core[self.edges[t.c as usize].to as usize]);
+            let (ot, of) = (self.one_pred(kt), self.one_pred(kf));
+            let src = if core[lb] != NONE {
+                v[core[lb] as usize]
+            } else {
+                0
+            };
+            let (wt, wf) = if ot && of {
+                (v[kt as usize], v[kf as usize])
+            } else if ot && core[lb] != NONE && src >= v[kt as usize] {
+                (v[kt as usize], src - v[kt as usize])
+            } else if of && core[lb] != NONE && src >= v[kf as usize] {
+                (src - v[kf as usize], v[kf as usize])
+            } else {
+                (0u64, 0u64)
+            };
+            if wt + wf != 0 {
+                self.b.insts[at].aux = (wt * BR_ODDS as u64 / (wt + wf) + 1) as u16;
+            }
+        }
+    }
+
+    // Whether Core IR block `k` (NONE: none) has one predecessor.
+    const fn one_pred(self: &Self, k: u32) bool {
+        return k != NONE && self.npred[k as usize + 1] - self.npred[k as usize] == 1;
     }
 
     // One more execution of Core IR block `blk`, which begins here, in its word of the body's counter
@@ -3857,6 +3916,11 @@ extend Lower {
                     cur.addr = self.ptradd(cur.addr, VNONE, 0, off);
                     cur.packed = cur.packed || f.packed;
                     cur.in_union = cur.in_union || pj.data == irc::PJ_UNION_FIELD;
+                    // A union member reads the bytes another member wrote: one that reaches a `dyn` value
+                    // erases it (`DYN_OUT`).
+                    if pj.data == irc::PJ_UNION_FIELD && c.mg.reaches_dyn(rm, rt) {
+                        self.dyn_use(DYN_OUT);
+                    }
                     variant = NODE_NONE;
                 }
             } else {
@@ -4199,6 +4263,11 @@ extend Lower {
             self.pend_c = "reads a C header's constant";
             self.pend_name = sym.clone();
         }
+        // Code built apart may name a static by its symbol: one that reaches a `dyn` value lets it out
+        // (`DYN_OUT`).
+        if c.mg.reaches_dyn(b.module, d.ty) {
+            self.dyn_use(DYN_OUT);
+        }
         // Its storage, which C may not have needed.
         if !c.lir_stat_need(b.module, item, d.ty, &sym) {
             return self.fail("static-type");
@@ -4448,6 +4517,9 @@ extend Lower {
                 self.mark_ext(&s);
                 if c.mg.takes_secret(k.item.module, k.item.node) {
                     self.mark_sec(&s);
+                }
+                if c.mg.sig_reaches_dyn(k.item.module, k.item.node) {
+                    self.dyn_use(DYN_OUT);
                 }
             }
             if fnn.kind == NodeKind::NODE_FUNCTION && k.targ_len() == 0 && !self.ref_sig(
@@ -4715,6 +4787,10 @@ extend Lower {
         let mut fi = TyI { cls: 0 };
         if !self.ty(c, b.module, ft, &mut fi) {
             return VNONE;
+        }
+        // A cast of a type that reaches a `dyn` value erases it: code built apart may get it (`DYN_OUT`).
+        if c.mg.reaches_dyn(b.module, ft) {
+            self.dyn_use(DYN_OUT);
         }
         self.hint = fi;
         if rv.b == irc::CAST_SIMD_ARRAY {
@@ -8343,6 +8419,10 @@ extend Lower {
                 if fv == VNONE {
                     return self.fail("callee-value");
                 }
+                // The callee may be code built apart (`DYN_OUT`).
+                if c.mg.reaches_dyn(cm, ctt) {
+                    self.dyn_use(DYN_OUT);
+                }
             }
         } else {
             let mut om = b.module;
@@ -8364,6 +8444,11 @@ extend Lower {
                 if fa == VNONE || slot == NONE {
                     return self.fail("dyn-call");
                 }
+                let mut stem = String::new();
+                if !c.mg.dyn_stem(om, Lower::ast(c, om).type_at(ot), &mut stem) {
+                    return self.fail("dyn-call");
+                }
+                self.dyn_use(dyn_key(ast::fnv(&stem), slot));
                 let d = self.load(T_PTR, fa, 0, false);
                 let vt = self.load(T_PTR, fa, pb, false);
                 fv = self.load(T_PTR, vt, slot * pb, false);
@@ -8422,6 +8507,9 @@ extend Lower {
             ) != null;
             if ext && c.mg.takes_secret(pcallee.module, pcallee.node) {
                 self.mark_sec(name.as_str());
+            }
+            if ext && c.mg.sig_reaches_dyn(pcallee.module, pcallee.node) {
+                self.dyn_use(DYN_OUT);
             }
             if fd.kind == NodeKind::NODE_FUNCTION && !ext {
                 let s = self.pkg.symbol(name.as_str(), SK_FUNC);
@@ -9516,6 +9604,13 @@ extend Lower {
         }
         self.fails_seen = self.fails.len();
         self.pend_c = "";
+        if own && self.pend_dyn.len() != 0 {
+            while self.pkg.dyn_own.len() <= unit as usize {
+                self.pkg.dyn_own.push(Vector::<u64>::new());
+            }
+            self.pkg.dyn_own.index_mut(unit as usize).extend_copy(&self.pend_dyn);
+        }
+        self.pend_dyn.truncate(0);
         for i in 0..self.pend.len() {
             let y = self.pkg.syms.index_mut(self.pend[i] as usize);
             y.unit = unit;
@@ -9557,6 +9652,18 @@ extend Lower {
             self.pkg.set_section(s, spec);
         } else if a.attr_of(n, AttrKind::ATTR_USED) != null || a.attr_of(n, AttrKind::ATTR_EXPORT) != null {
             self.pkg.syms.index_mut(s as usize).used = true;
+        }
+        // C reaches an `@export` or `@used` item by name: its values may cross to code built apart.
+        if a.attr_of(n, AttrKind::ATTR_USED) != null || a.attr_of(n, AttrKind::ATTR_EXPORT) != null {
+            let nd = a.at_const(n);
+            let out = if nd.kind == NodeKind::NODE_FUNCTION {
+                c.mg.sig_reaches_dyn(m, n)
+            } else {
+                nd.kind == NodeKind::NODE_CONST && c.mg.reaches_dyn(m, a.type_of(nd.as_data.const_def.ty))
+            };
+            if out {
+                self.dyn_use(DYN_OUT);
+            }
         }
         if a.attr_of(n, AttrKind::ATTR_NOINLINE) != null {
             self.pkg.syms.index_mut(s as usize).noinline = true;
@@ -12466,6 +12573,7 @@ extend Lower {
     pub(package) fn dyn_table(
         self: &mut Self,
         sym: str,
+        stem: u64,
         free: str,
         named: bool,
         tid: str,
@@ -12499,7 +12607,19 @@ extend Lower {
             return false;
         }
         self.pkg.syms.index_mut(s as usize).unit = unit;
+        if named {
+            self.pkg.dyn_tabs.push((s, stem));
+        }
         return true;
+    }
+
+    // A dyn call reads word `k` of a table (`dyn_key`), or a `dyn` value may cross to code built apart
+    // (`DYN_OUT`): into `Package::dyn_used`, and into the claiming unit's list (`claim`).
+    fn dyn_use(self: &mut Self, k: u64) {
+        if !self.pkg.dyn_used.contains(&k) {
+            self.pkg.dyn_used.insert(k);
+        }
+        self.pend_dyn.push(k);
     }
 
     // A call of function `(m, f)` with pointer arguments `args` and no result.

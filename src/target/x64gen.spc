@@ -116,6 +116,16 @@ const VSCR_SYSV: u64 = 0x3F000000; // xmm8..xmm13
 const VSCR_SYSV_BARE: u64 = 0x3FF00000; // xmm4..xmm13
 
 const XFIX_WIN: u64 = 0xF0C8; // rbx rsi rdi r12 r13 r14 r15
+// A sibling call's jump (`tails`) through the register in its low byte rather than to a symbol or r11.
+const TAIL_REG: u32 = 0xFFFFFF00;
+
+// `jmp r` (2 or 3 bytes), then `int3` to 5 bytes: the size of the `jmp rel32` it replaces.
+const fn jmp_reg(r: u8) [u8; 5] {
+    if r >= 8 {
+        return [0x41, 0xFF, 0xE0 | r & 7, 0xCC, 0xCC];
+    }
+    return [0xFF, 0xE0 | r, 0xCC, 0xCC, 0xCC];
+}
 const VALLOC_WIN: u64 = 0x3FCF0000; // xmm0..xmm3, xmm6..xmm13
 // The caller-saved xmm homes of a body that calls nothing that returns (`plan_homes`).
 const VSCR_WIN_BARE: u64 = 0xF0000; // xmm0..xmm3
@@ -881,6 +891,21 @@ extend Gen {
 
     // A register for the result of value `v`: its fixed register when it has one, else the one the next
     // instruction reads it in (`next_reg`), else a free one.
+    // Whether value `v` is the callee of the indirect call right after it in its block, which reads it alone
+    // and is not variadic (`al` counts its vector registers): `def`.
+    const fn callee_next(self: &Self, v: Value) bool {
+        if (v & (VPARAM | VFLAG)) != 0 || self.cr.lv.uses[v as usize] != 1 {
+            return false;
+        }
+        let b = self.cr.b();
+        let bk = b.blocks[self.cr.lv.def_blk[v as usize] as usize];
+        if v + 1 >= bk.start + bk.len {
+            return false;
+        }
+        let t = b.insts[v as usize + 1];
+        return t.op == O_CALLIND && t.a == v && (b.pool[t.b as usize + 1] & SIG_VARIADIC) == 0;
+    }
+
     fn def(self: &mut Self, v: Value) u8 {
         let x = self.cr.vx(v);
         let va = self.cr.va[x as usize];
@@ -902,6 +927,14 @@ extend Gen {
         if r != NOREG {
             self.cr.lock |= bit(r);
             return r;
+        }
+        // The callee of the indirect call next in its block, its only use: in rax, which no argument takes,
+        // so the call reads it there (`call`).
+        if !vr && self.callee_next(v) && ((self.cr.held | self.cr.lock | self.cr.tmps | self.cr.fixed_busy) & bit(
+            x::RAX,
+        )) == 0 {
+            self.cr.bind(x, x::RAX);
+            return x::RAX;
         }
         let mut n = self.next_reg(v);
         if n != NOREG && !self.up_ok(x, n) {
@@ -9240,6 +9273,37 @@ extend Gen {
             late.push(self.cr.vx(t.a));
         }
         let mut keep = Vector::<u32>::new();
+        // An indirect call's callee that no argument is and that dies at the call, in a register no
+        // argument, result address or `al` takes: kept there (not saved around the call, locked after the
+        // moves), and the call reads it there (`ctarget`). Not when an argument is a thread-local address,
+        // whose code writes rax or calls.
+        let mut ctarget = NOREG;
+        if t.op == O_CALLIND {
+            let x = self.cr.vx(t.a);
+            let r = self.cr.va[x as usize].reg;
+            let mut dests: u64 = ast::pick((b.pool[sig as usize + 1] & SIG_VARIADIC) != 0, bit(x::RAX), 0);
+            let mut ok = r != NOREG && r < V0 && !self.cr.live_on(x) && self.cr.va[x as usize].home != H_FIXED;
+            for k in 0..nops {
+                let v = b.pool[(t.c + k) as usize];
+                ok = ok && self.cr.vx(v) != x;
+                if (v & (VPARAM | VFLAG)) == 0 && v != VNONE && b.insts[v as usize].op == O_SYMADDR {
+                    ok = ok && unsafe (*self.pkg).syms[b.syms[b.insts[v as usize].a as usize] as usize].kind != SK_TLS;
+                }
+            }
+            for k in 0..np {
+                let loc = self.cr.lay.locs[k as usize];
+                for q in 0..loc.n as u32 {
+                    dests |= bit(preg(self.cr.lay.parts[(loc.p0 + q) as usize]));
+                }
+            }
+            if self.cr.lay.ret.kind == ab::L_SRET {
+                dests |= bit(self.arg(0));
+            }
+            if ok && (dests & bit(r)) == 0 {
+                ctarget = r;
+                keep.push(x);
+            }
+        }
         // The result's address that a register holds and no other operand is moves with the scalars.
         let mut resmv = false;
         if tpl.len() == 0 && nops > np && self.cr.lay.ret.kind == ab::L_SRET {
@@ -9562,6 +9626,9 @@ extend Gen {
         self.forget_caller_saved();
         self.cr.fixed_busy &= ~self.pin;
         self.pin = 0;
+        if ctarget != NOREG {
+            self.cr.lock |= bit(ctarget);
+        }
         // The relayed aggregate parts' constants and addresses (`relay_parts`).
         for q in 0..rvals.len() {
             self.materialize(rvals[q] as u32, (rvals[q] >> 32) as u8);
@@ -9650,8 +9717,16 @@ extend Gen {
                 self.c.lea(self.arg(0), x::at(x::RSP, d as i32));
             }
         }
-        if t.op == O_CALLIND {
+        // `sibling` marks the return it replaces: only a call of code (no template) asks.
+        let sib = tpl.len() == 0 && (t.op == O_CALL || !self.win) && self.sibling(i, t);
+        // The kept callee is still in `ctarget` (the moves wrote none of its register; `forget_caller_saved`
+        // only forgot it): a sibling's jump reads it in r11.
+        // A caller-saved one, which the epilogue leaves, is the jump's own (`TAIL_REG`).
+        let creg = ctarget != NOREG && (ast::pick(self.win, XFIX_WIN, XFIX_SYSV) & bit(ctarget)) == 0;
+        if t.op == O_CALLIND && ctarget == NOREG {
             self.materialize(t.a, S1);
+        } else if t.op == O_CALLIND && sib && !creg {
+            self.c.mov_rr(8, S1, ctarget);
         }
         if (b.pool[sig as usize + 1] & SIG_VARIADIC) != 0 && !self.win {
             // al: an upper bound of the vector registers the arguments take.
@@ -9679,11 +9754,13 @@ extend Gen {
                 self.save_reg(cr, off, false);
                 self.cr.free_slots.push(16u64 << 32 | (off as u32) as u64);
             }
-        } else if (t.op == O_CALL || !self.win) && self.sibling(i, t) {
+        } else if sib {
             // Through a copy of the epilogue (`finish`): a jump to the callee, or to the address in r11.
             let at = self.c.jmp32();
             let os = if t.op == O_CALL {
                 self.osym_of(t.a)
+            } else if creg {
+                TAIL_REG | ctarget as u32
             } else {
                 NONE
             };
@@ -9704,7 +9781,7 @@ extend Gen {
             }
         } else {
             self.call_clear();
-            self.c.call_r(S1);
+            self.c.call_r(ast::pick(ctarget == NOREG, S1, ctarget));
         }
         // An intrinsic's instructions call nothing: the frame stays a leaf's.
         self.called = self.called || tpl.len() == 0;
@@ -10955,10 +11032,12 @@ extend Gen {
 
     // A sibling call's jump to object symbol `os` (`jmp rel32`, a relocation), or to r11 for NONE.
     fn tail_jump(self: &mut Self, os: u32) {
-        if os == NONE {
-            self.c.byte(0x41);
-            self.c.byte(0xFF);
-            self.c.byte(0xE3);
+        if os == NONE || os >= TAIL_REG {
+            let jr = jmp_reg(ast::pick(os == NONE, S1, os as u8));
+            let n: u32 = ast::pick(jr[0] == 0x41, 3, 2);
+            for k in 0..n {
+                self.c.byte(jr[k as usize]);
+            }
             return;
         }
         self.c.byte(0xE9);
@@ -11304,8 +11383,8 @@ extend Gen {
                 // From the warm code, which has no frame, or with an epilogue of `ret` alone: the callee's
                 // jump in the jump's place.
                 self.drop_jump(at);
-                if os == NONE {
-                    let jr: []u8 = [0x41, 0xFF, 0xE3, 0xCC, 0xCC];
+                if os == NONE || os >= TAIL_REG {
+                    let jr = jmp_reg(ast::pick(os == NONE, S1, os as u8));
                     for k in 0..5u32 {
                         self.c.b[(at - 1 + k) as usize] = jr[k as usize];
                     }

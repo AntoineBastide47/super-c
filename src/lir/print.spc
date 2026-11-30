@@ -620,6 +620,9 @@ extend Printer {
             self.edge(b, t.b, out);
             out.push_str(", ");
             self.edge(b, t.c, out);
+            if t.aux != 0 {
+                out.format_into(" odds {}", t.aux - 1);
+            }
         } else if f == F_SWITCH {
             out.push_byte(b' ');
             self.val(t.a, out);

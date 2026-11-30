@@ -2990,17 +2990,18 @@ extend Live {
                 continue;
             }
             let bk = b.blocks[p];
-            b.succ_edges(b.insts[(bk.start + bk.len - 1) as usize], &mut self.fedges);
+            let tm = b.insts[(bk.start + bk.len - 1) as usize];
+            b.succ_edges(tm, &mut self.fedges);
             let mut total: u64 = 0;
             for e in 0..self.fedges.len() {
-                total += self.freq_weight(b.edge_target(self.fedges[e]));
+                total += self.edge_weight(tm, e, b.edge_target(self.fedges[e]));
             }
             for e in 0..self.fedges.len() {
                 let t = b.edge_target(self.fedges[e]);
                 if self.after[t as usize] == leave {
                     continue;
                 }
-                let mut share = self.freq[p] * self.freq_weight(t) / total;
+                let mut share = self.freq[p] * self.edge_weight(tm, e, t) / total;
                 // Each loop the edge leaves: at most the nesting depth.
                 let mut h = self.inner[p];
                 while h != NONE && !self.in_loop(h, t) {
@@ -3821,7 +3822,7 @@ extend Live {
 
     // `rpo`: the reverse postorder number of each block the entry reaches, by an explicit-stack DFS
     // (`stack` holds block << 1 | finished). A block is visited when popped, so it may be pushed once
-    // per edge into it.
+    // per edge into it. The successor visited last follows its block in `layout`.
     fn reverse_postorder(self: &mut Self, b: &Body) {
         let nb = b.blocks.len();
         let mut seen = Vector::<bool>::new();
@@ -3844,10 +3845,12 @@ extend Live {
             self.stack.push(k << 1 | 1);
             let t = b.insts[(b.blocks[k as usize].start + b.blocks[k as usize].len - 1) as usize];
             b.succ_edges(t, &mut self.succ);
-            // Pushed in reverse, so the first successor is visited first.
-            let mut e = self.succ.len();
-            while e > 0 {
-                e -= 1;
+            // Pushed in reverse, so the first successor is visited first and the last follows the block: a
+            // branch's first edge is visited last when its odds make it the likelier (`BR_ODDS`).
+            let flip = t.op == O_BR && t.aux as u32 > BR_ODDS / 2 + 1;
+            let n = self.succ.len();
+            for q in 0..n {
+                let e = ast::pick(flip, q, n - 1 - q);
                 let s = b.edge_target(self.succ[e]);
                 if !seen[s as usize] {
                     self.stack.push(s << 1);
@@ -4415,17 +4418,18 @@ extend Live {
                 continue;
             }
             self.freq[k as usize] = m;
-            b.succ_edges(b.insts[(bk.start + bk.len - 1) as usize], &mut self.fedges);
+            let tm = b.insts[(bk.start + bk.len - 1) as usize];
+            b.succ_edges(tm, &mut self.fedges);
             let mut total: u64 = 0;
             for e in 0..self.fedges.len() {
-                total += self.freq_weight(b.edge_target(self.fedges[e]));
+                total += self.edge_weight(tm, e, b.edge_target(self.fedges[e]));
             }
             for e in 0..self.fedges.len() {
                 let t = b.edge_target(self.fedges[e]);
                 if self.rpo[t as usize] == NONE || self.rpo[t as usize] <= r as u32 {
                     continue;
                 }
-                let mut share = m * self.freq_weight(t) / total;
+                let mut share = m * self.edge_weight(tm, e, t) / total;
                 // Each loop the edge leaves: at most the nesting depth.
                 let mut h = self.inner[k as usize];
                 while h != NONE && !self.in_loop(h, t) {
@@ -4444,6 +4448,16 @@ extend Live {
     // more instructions and 0.6% more cycles.
     const fn freq_weight(self: &Self, t: u32) u64 {
         return ast::pick(self.rare[t as usize], 1u64, FREQ_SPLIT);
+    }
+
+    // The weight of edge `e` (in `succ_edges` order) of terminator `tm` into block `t`: a branch's odds
+    // from the training runs (`BR_ODDS`), at least 1, else `freq_weight`.
+    const fn edge_weight(self: &Self, tm: Inst, e: usize, t: u32) u64 {
+        if tm.op == O_BR && tm.aux != 0 {
+            let q = (tm.aux - 1) as u64;
+            return ast::pick(e == 0, q, BR_ODDS as u64 - q).max(1);
+        }
+        return self.freq_weight(t);
     }
 
     // Whether block `t` is in the loop headed by `h`: `h` is its innermost loop's header or an enclosing one.
@@ -5377,12 +5391,13 @@ extend Live {
     // How often the edges from block `p` into block `k` run: `p`'s frequency by their weight among its
     // edges (`frequencies`, `freq_weight`).
     fn edge_freq(self: &mut Self, b: &Body, p: u32, k: u32) u64 {
-        b.succ_edges(term(b, p), &mut self.fedges);
+        let tm = term(b, p);
+        b.succ_edges(tm, &mut self.fedges);
         let mut total: u64 = 0;
         let mut mine: u64 = 0;
         for e in 0..self.fedges.len() {
             let t = b.edge_target(self.fedges[e]);
-            let w = self.freq_weight(t);
+            let w = self.edge_weight(tm, e, t);
             total += w;
             if t == k {
                 mine += w;

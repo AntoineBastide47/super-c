@@ -3824,6 +3824,129 @@ extend Mangler {
         return false;
     }
 
+    /// Whether a value of `(m, t)` is or holds a `dyn` value, or reaches one through a reference, pointer,
+    /// slice, array, field, variant payload, a function type's parameters and results or a closure's
+    /// captures (a generic parameter left counts as one): code built apart
+    /// that it crosses to through a C boundary may call through the value's table (`lir::ir::DYN_OUT`).
+    pub(package) fn reaches_dyn(self: &mut Self, m: ModuleId, t: TypeId) bool {
+        let mut seen = Set::<u64>::new();
+        return self.dyn_in(m, t, &mut seen, 0);
+    }
+
+    /// Whether a parameter or result of function `node` of module `m` reaches a `dyn` value (`reaches_dyn`).
+    pub(package) fn sig_reaches_dyn(self: &mut Self, m: ModuleId, node: NodeId) bool {
+        let a = unsafe &*self.p().module_ast_const(m);
+        let mut ps = NodeList { start: 0, len: 0 };
+        let mut rs = NodeList { start: 0, len: 0 };
+        let _ = a.sig_lists(node, &mut ps, &mut rs);
+        for k in 0..2u32 {
+            let l = ast::pick(k == 0, ps, rs);
+            for i in 0..l.len {
+                let id = unsafe a.list(l)[i as usize];
+                let n = a.at_const(id);
+                let t = if n.kind == NodeKind::NODE_PARAMETER {
+                    a.type_of(n.as_data.parameter.ty)
+                } else {
+                    a.type_of(id)
+                };
+                if t != TYPE_NONE && self.reaches_dyn(m, t) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    fn dyn_in(self: &mut Self, m: ModuleId, t: TypeId, seen: &mut Set<u64>, depth: u32) bool {
+        let mut rm = m;
+        let mut rt = t;
+        // A type deeper than 32 levels counts as reaching one: the answer stays sound.
+        if depth > 32 {
+            return true;
+        }
+        if t == TYPE_NONE || !self.resolve(m, t, &mut rm, &mut rt) {
+            return false;
+        }
+        let ra = unsafe &*self.p().module_ast_const(rm);
+        let y = *ra.type_at(rt);
+        if y.kind == TypeKind::TYPE_DYN || y.kind == TypeKind::TYPE_GENERIC {
+            return true;
+        }
+        if y.kind == TypeKind::TYPE_ARRAY || y.kind == TypeKind::TYPE_SLICE || y.kind == TypeKind::TYPE_POINTER || y.kind == TypeKind::TYPE_REFERENCE {
+            return self.dyn_in(rm, y.as_data.elem, seen, depth + 1);
+        }
+        if y.kind == TypeKind::TYPE_FUNCTION {
+            let sm = if y.fn_sig() {
+                rm
+            } else {
+                y.module
+            };
+            let fa = self.p().module_ast_const(sm);
+            let cf = unsafe (*fa).closure_fact(y.as_data.decl);
+            for k in 0..2u32 {
+                for i in 0..sig_len(fa, &y, cf, k == 1) {
+                    if self.dyn_in(sm, sig_ty(fa, &y, cf, k == 1, i), seen, depth + 1) {
+                        return true;
+                    }
+                }
+            }
+            // A closure's captures, which its value holds.
+            if !y.fn_sig() && cf != null {
+                for i in 0..unsafe (*cf).ncaps {
+                    if self.dyn_in(sm, unsafe (*fa).caps_of(cf)[i as usize].ty, seen, depth + 1) {
+                        return true;
+                    }
+                }
+            }
+            return false;
+        }
+        let mut it = TyInstance { n: 0 };
+        let mut dm: ModuleId = 0;
+        let mut dn = NODE_NONE;
+        if y.kind == TypeKind::TYPE_STRUCT || y.kind == TypeKind::TYPE_ENUM {
+            dm = y.module;
+            dn = y.as_data.decl;
+        } else if y.kind == TypeKind::TYPE_INSTANCE {
+            it = *ra.instance(y.as_data.inst);
+            dm = it.module;
+            dn = it.decl;
+        } else {
+            return false;
+        }
+        // A type that holds itself through a pointer: its other members answer.
+        let key = rm as u64 << 32 | rt as u64;
+        if seen.contains(&key) {
+            return false;
+        }
+        seen.insert(key);
+        let da = unsafe &*self.p().module_ast_const(dm);
+        let n = da.at_const(dn);
+        if n.kind != NodeKind::NODE_STRUCT && n.kind != NodeKind::NODE_ENUM {
+            return false;
+        }
+        let mut nb: usize = 0;
+        if it.n != 0 {
+            nb = self.push_generics(dm, da.ext(dn).aggregate.generics, rm, &it);
+        }
+        let is_tuple = unsafe da.ext(dn).aggregate.is_tuple;
+        let ms = da.ext(dn).aggregate.members;
+        let mut hit = false;
+        for i in 0..ms.len {
+            let mid = unsafe da.list(ms)[i as usize];
+            let mk = da.at_const(mid).kind;
+            if n.kind == NodeKind::NODE_STRUCT && (mk == NodeKind::NODE_FIELD || is_tuple) {
+                hit = hit || self.dyn_in(dm, da.member_ty(mid), seen, depth + 1);
+            } else if n.kind == NodeKind::NODE_ENUM && mk == NodeKind::NODE_VARIANT {
+                let pl = da.at_const(mid).as_data.variant.payload;
+                for j in 0..pl.len {
+                    hit = hit || self.dyn_in(dm, da.member_ty(unsafe da.list(pl)[j as usize]), seen, depth + 1);
+                }
+            }
+        }
+        self.pop_subs(nb);
+        return hit;
+    }
+
     fn reaches_secret(self: &mut Self, m: ModuleId, t: TypeId, seen: &mut Set<u64>, depth: u32) bool {
         let mut rm = m;
         let mut rt = t;

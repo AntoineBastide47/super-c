@@ -81,6 +81,8 @@ pub(package) struct Rec {
     pub(package) data: Vector<HData>,
     pub(package) free: Vector<HData>,
     pub(package) decls: Vector<Body>,
+    /// What the unit's own bodies add to `Package::dyn_used`, each once.
+    pub(package) dyns: Vector<u64>,
 }
 
 extend Rec as Persist {}
@@ -193,6 +195,7 @@ pub(package) fn record(pk: &mut Package, r: &mut lrun::Run, us: &Units, u: usize
             data: Vector::<HData>::with_capacity(us.ds.at(u).len()),
             free: Vector::<HData>::new(),
             decls: Vector::<Body>::new(),
+            dyns: Vector::<u64>::new(),
         },
         names: Vector::<u32>::new(),
         ids: Map::<u32, u32>::new(),
@@ -318,6 +321,11 @@ pub(package) fn record(pk: &mut Package, r: &mut lrun::Run, us: &Units, u: usize
         sv.rec.free.push(hd);
         q += 1;
     }
+    if u < pk.dyn_own.len() {
+        sv.rec.dyns.extend_copy(pk.dyn_own.at(u));
+        sv.rec.dyns.sort();
+        sv.rec.dyns.dedup();
+    }
     return Held { sv: sv, lent: lent };
 }
 
@@ -339,6 +347,7 @@ extend Held {
         self.sv.rec.data.save(w);
         self.sv.rec.free.save(w);
         self.sv.rec.decls.save(w);
+        self.sv.rec.dyns.save(w);
     }
 
     /// Give `pk` the bodies the record holds back, as they were.
@@ -568,6 +577,9 @@ pub(package) fn add(pk: &mut Package, unit: u32, rec: &Rec) {
         y.unit = unit;
         y.own = true;
         pk.held.dsyms.push(s);
+    }
+    for k in 0..rec.dyns.len() {
+        pk.dyn_used.insert(rec.dyns[k]);
     }
     pk.held.data_end = pk.data.len() as u32;
     pk.held.bytes_end = pk.bytes.len() as u32;

@@ -15547,7 +15547,16 @@ extend CEmit {
                     ""
                 };
                 let named = unsafe (*self.p().module_ast_const(pm)).instance(y.as_data.inst).decl != NODE_NONE;
-                let _ = l.deref_mut().dyn_table(&vt, fs, named, src.as_str(), &self.dyl.slots, &self.dyl.data, own9);
+                let _ = l.deref_mut().dyn_table(
+                    &vt,
+                    fnv(stem.as_str()),
+                    fs,
+                    named,
+                    src.as_str(),
+                    &self.dyl.slots,
+                    &self.dyl.data,
+                    own9,
+                );
                 self.lir_put(l);
             }
             self.dyt_sym.push(vt);

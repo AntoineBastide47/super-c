@@ -21010,3 +21010,150 @@ b2:
     lopt::outline_cold(&mut ps);
     assert(ps.find_symbol("f.cold0") == NONE, "a short region stays");
 }
+
+// An unlikely region (`BLOCK_UNLIKELY`) entered from a likely block moves to a cold function too
+// (`lopt::outline_cold`): one that goes on to one block returns the value it passes there, which the entry
+// passes on; one that returns returns the body's value, which the entry returns. A body whose rest
+// addresses a slot keeps its region: the function could write the slot.
+const COLD_RETURNS: str = M"(lir ptr 8
+sym @g fn global
+sym @h fn global
+sym @s fn global
+sym @mix fn global
+fn @g
+  sig (i64, i64) -> i64
+b0(v0: i64, v1: i64):
+  v2 = icmp.ult v0, v1
+  br v2, b2(v0), b1
+b1: unlikely
+  v3 = iconst.i64 7
+  v4 = mul.i64 v0, v3
+  v5 = call.i64 @mix(v4) : (i64) -> i64
+  v6 = add.i64 v5, v1
+  v7 = call.i64 @mix(v6) : (i64) -> i64
+  v8 = mul.i64 v7, v0
+  v9 = call.i64 @mix(v8) : (i64) -> i64
+  v10 = xor.i64 v9, v5
+  v11 = call.i64 @mix(v10) : (i64) -> i64
+  v12 = add.i64 v11, v7
+  v13 = call.i64 @mix(v12) : (i64) -> i64
+  jmp b2(v13)
+b2(v14: i64):
+  v15 = add.i64 v14, v1
+  ret v15
+fn @h
+  sig (i64, i64) -> i64
+b0(v0: i64, v1: i64):
+  v2 = icmp.ult v0, v1
+  br v2, b2, b1
+b1: unlikely
+  v3 = iconst.i64 7
+  v4 = mul.i64 v0, v3
+  v5 = call.i64 @mix(v4) : (i64) -> i64
+  v6 = add.i64 v5, v1
+  v7 = call.i64 @mix(v6) : (i64) -> i64
+  v8 = mul.i64 v7, v0
+  v9 = call.i64 @mix(v8) : (i64) -> i64
+  v10 = xor.i64 v9, v5
+  v11 = call.i64 @mix(v10) : (i64) -> i64
+  v12 = add.i64 v11, v7
+  v13 = call.i64 @mix(v12) : (i64) -> i64
+  ret v13
+b2:
+  ret v1
+fn @s
+  sig (i64, i64) -> i64
+  slot s0 size 8 align 3
+b0(v0: i64, v1: i64):
+  v2 = slotaddr s0
+  store v1, v2+0 align 3
+  v3 = icmp.ult v0, v1
+  br v3, b2, b1
+b1: unlikely
+  v4 = iconst.i64 7
+  v5 = mul.i64 v0, v4
+  v6 = call.i64 @mix(v5) : (i64) -> i64
+  v7 = add.i64 v6, v1
+  v8 = call.i64 @mix(v7) : (i64) -> i64
+  v9 = mul.i64 v8, v0
+  v10 = call.i64 @mix(v9) : (i64) -> i64
+  v11 = xor.i64 v10, v6
+  v12 = call.i64 @mix(v11) : (i64) -> i64
+  v13 = add.i64 v12, v8
+  v14 = call.i64 @mix(v13) : (i64) -> i64
+  ret v14
+b2:
+  v15 = load.i64 v2+0 align 3
+  ret v15
+)";
+
+@test
+fn an_unlikely_path_moves_to_a_cold_function_that_returns() {
+    let mut err = String::new();
+    let parsed = lparse::parse(COLD_RETURNS, &mut err);
+    assert(parsed.is_some(), err.as_str());
+    let mut pk = parsed.unwrap();
+    lopt::outline_cold(&mut pk);
+    verified(&pk);
+    for name in ["g", "h"] {
+        let c = pk.find_symbol(format("{}.cold0", name).as_str());
+        assert(c != NONE && pk.syms[c as usize].cold, name);
+        let mut f = String::new();
+        lprint::print_body(&pk, name, &pk.bodies[pk.syms[pk.find_symbol(name) as usize].def as usize], &mut f);
+        assert(
+            f.as_str().contains(format("call.i64 @{}.cold0(v0, v1)", name).as_str()) && !f.as_str().contains("@mix"),
+            f.as_str(),
+        );
+        let mut g = String::new();
+        lprint::print_body(&pk, "", &pk.bodies[pk.syms[c as usize].def as usize], &mut g);
+        assert(g.as_str().contains("-> i64") && g.as_str().contains("ret v"), g.as_str());
+    }
+    assert(pk.find_symbol("s.cold0") == NONE, "a body whose rest addresses a slot keeps its region");
+}
+
+// A branch's odds (`BR_ODDS`) print and parse, stay with its edges when its comparison turns over, and
+// follow its edges when a branch on a flag's `!` becomes one on the flag with its edges swapped
+// (`br_swap`).
+const ODDS: str = M"(lir ptr 8
+sym @pick fn global
+sym @flip fn global
+sym @side fn global noinline
+fn @side
+  sig (i64) -> i64
+b0(v0: i64):
+  v1 = mul.i64 v0, v0
+  ret v1
+fn @pick
+  sig (i64, i64) -> i64
+b0(v0: i64, v1: i64):
+  v2 = icmp.ult v0, v1
+  v3 = iconst.i8 1
+  v4 = xor.i8 v2, v3
+  br v4, b1, b2 odds 100
+b1:
+  v5 = call.i64 @side(v0) : (i64) -> i64
+  ret v5
+b2:
+  ret v1
+fn @flip
+  sig (ptr, i64) -> i64
+b0(v0: ptr, v1: i64):
+  v2 = load.i8 v0 align 0 bool
+  v3 = iconst.i8 1
+  v4 = xor.i8 v2, v3
+  br v4, b1, b2 odds 100
+b1:
+  v5 = call.i64 @side(v1) : (i64) -> i64
+  ret v5
+b2:
+  ret v1
+)";
+
+@test
+fn a_branch_keeps_its_odds_with_its_edges() {
+    let (_, o) = optimized(ODDS);
+    let t = text_of(&o, "pick");
+    assert(t.as_str().contains("icmp.uge") && t.as_str().contains("odds 100"), t.as_str());
+    let f = text_of(&o, "flip");
+    assert(f.as_str().contains("odds 65434"), f.as_str());
+}
