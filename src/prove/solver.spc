@@ -886,9 +886,8 @@ pub(package) struct Solver<const B: usize> {
     // The steps a check may reach: the body's budget, or fewer for a stage that rarely proves
     // (`Prover::holds_in`).
     pub(package) limit: u32,
-    // Whether a number past B bits that the rows of small numbers do not avoid ends the check (`refute`):
-    // the wide prover proves the body again (`Prover::oblige`). `gave_up` once it did.
-    pub(package) stop_on_ovf: bool,
+    // Whether a check ended on a number past B bits that the rows of small numbers do not avoid, with
+    // big constants in narrow numbers (`stops_on_ovf`): the wide prover proves the body (`Prover::oblige`).
     pub(package) gave_up: bool,
     // The language server's stop poll (`set_poll`), about every POLL_STEPS steps: once it asks to stop
     // (`halted`) every check gives up, and the caller drops the body's answer.
@@ -975,7 +974,6 @@ extend<const B: usize> Solver<B> {
             warm: Map::<u32, Num<B>>::new(),
             steps: 0,
             limit: STEP_BUDGET,
-            stop_on_ovf: false,
             gave_up: false,
             poll: no_poll,
             pctx: null,
@@ -1063,6 +1061,12 @@ extend<const B: usize> Solver<B> {
             }
         }
         return self.halted;
+    }
+
+    // Whether a number past B bits ends a check: narrow numbers once the terms hold a constant of half
+    // their width, which the wide prover takes the body to (`Prover::oblige`).
+    const fn stops_on_ovf(tm: &Terms<B>) bool {
+        return B == NUM_NARROW && tm.big_seen;
     }
 
     // Whether a simplex ran out of the numbers' bits since `clear_overflow`: wider numbers may prove what
@@ -1356,7 +1360,7 @@ extend<const B: usize> Solver<B> {
         // again (the prover's stages and the search's models reach many such sets again): their model
         // comes back. A hash that collides only loses a proof.
         let mut key = lits_hash(lits) ^ root.wrapping_mul(0x9E3779B97F4A7C15);
-        key = key ^ bits as u64 << 1 ^ guess as u64 << 2 ^ self.nla_allowed as u64 << 3 ^ self.stop_on_ovf as u64 << 4;
+        key = key ^ bits as u64 << 1 ^ guess as u64 << 2 ^ self.nla_allowed as u64 << 3 ^ Solver::<B>::stops_on_ovf(tm) as u64 << 4;
         if let Some(e) = self.fails.get(&key) {
             let (start, end) = (self.fstart[(*e) as usize] as usize, self.fstart[(*e) as usize + 1] as usize);
             self.model.clear();
@@ -1812,7 +1816,7 @@ extend<const B: usize> Solver<B> {
                 }
             }
             if r == L_ABORT {
-                self.gave_up = self.gave_up || self.stop_on_ovf && self.lp.ovf;
+                self.gave_up = self.gave_up || Solver::<B>::stops_on_ovf(tm) && self.lp.ovf;
                 return false;
             }
             if r == L_CONFLICT {
@@ -3968,6 +3972,9 @@ extend<const B: usize> Solver<B> {
     // Whether integers `a` and `b` have one linear form (`(x + y) - 1` and `x + (y - 1)`), whatever
     // their atoms' values.
     fn same_form(self: &mut Self, tm: &Terms<B>, a: u32, b: u32) bool {
+        if let Some(r) = tm.same_lin(a, b, &mut self.lin, &mut self.stack) {
+            return r;
+        }
         self.lin.clear();
         let mut k = Num::<B>::zero();
         if !lin_form(tm, a, Num::<B>::one(), &mut k, &mut self.lin, &mut self.stack) || !lin_form(

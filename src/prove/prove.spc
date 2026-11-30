@@ -7522,9 +7522,9 @@ extend<const B: usize> Prover<B> {
         } else {
             goal0
         };
-        // With constants of half the narrow width, an overflow sends the body to the wide prover at once:
-        // one already seen fails this obligation unproved.
-        if B == NUM_NARROW && self.tm.big_seen && self.sv.overflowed() {
+        // A constant of half the narrow width sends the body to the wide prover at once: products of such
+        // constants leave the narrow numbers, and a walk that met one would mostly be proved again.
+        if B == NUM_NARROW && self.tm.big_seen {
             self.report2(key, dc::CANNOT_PROVE_CONTRACT, sp, msg, note, String::new());
             self.over = true;
             return;
@@ -7543,7 +7543,6 @@ extend<const B: usize> Prover<B> {
         if self.tm.sums_equal(goal) {
             return;
         }
-        self.sv.stop_on_ovf = B == NUM_NARROW && self.tm.big_seen;
         self.sv.gave_up = false;
         self.refuted_goal = false;
         let s0 = self.sv.steps;
@@ -7566,7 +7565,6 @@ extend<const B: usize> Prover<B> {
                 self.budget_spent();
             }
         }
-        self.sv.stop_on_ovf = false;
         self.sv.gave_up = false;
         if self.sv.halted {
             return;
@@ -19626,7 +19624,8 @@ extend<const B: usize> Prover<B> {
     // Both walks of kept body `k`: its own obligations, then for a conformance's method the
     // refinement of its interface's contracts.
     // Prove kept body `k`; false, its reports and facts dropped, when a proof failed where a simplex ran
-    // out of the numbers' bits: the wide numbers then prove it.
+    // out of the numbers' bits or after a constant of half their width (`oblige`): the wide numbers then
+    // prove it.
     fn prove_fits(self: &mut Self, k: usize) bool {
         let m = (unsafe (&*self.keep).kept.at(k).body.module) as usize;
         let held = replace(self.errs.index_mut(m), diag::Errors::new());

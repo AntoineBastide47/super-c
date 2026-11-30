@@ -23,6 +23,8 @@ pub(package) const NONE: u32 = 0xFFFFFFFF;
 // The steps of one term walk (linear forms) and the gcd loop (a Euclid over NUM_WIDE bits ends in under
 // 830).
 pub(package) const LIN_MAX: u32 = 4096;
+// The most atoms of a linear form a term keeps (`Terms.lf_at`): a longer one's is walked (`lin_form`).
+const FORM_MAX: usize = 64;
 // The most products of atoms a product of sums expands into (`Terms::product`).
 const MUL_TERMS_MAX: usize = 32;
 const GCD_MAX: u32 = 900;
@@ -352,6 +354,16 @@ pub(package) struct Terms<const B: usize> {
     choices: Map<u32, (u32, u32, u32)>,
     // Each value a float rewrite's model made of an IEEE operation, by its term: that operation's term.
     shapes: Map<u32, u32>,
+    // Per term, its linear form when it is a sum, a difference, a negation or a product by a constant
+    // (`lin_form`'s rules), made with the term (`store_form`): [lf_at[t], lf_at[t] + lf_n[t]) of `forms`,
+    // its constant first (atom NONE), then its atoms by index, each once with a coefficient other than 0.
+    // NONE for any other term, and for one whose form has more than FORM_MAX atoms or a number past B
+    // bits: `lin_form` walks its operands.
+    lf_at: Vector<u32>,
+    lf_n: Vector<u32>,
+    forms: Vector<LinTerm<B>>,
+    fa: Vector<LinTerm<B>>,
+    fb: Vector<LinTerm<B>>,
 }
 
 pub(package) const fn hmix(h: u64, v: u64) u64 {
@@ -381,6 +393,11 @@ extend<const B: usize> Terms<B> {
             big: Num::<B>::one().shl(B / 2 - 8),
             choices: Map::<u32, (u32, u32, u32)>::new(),
             shapes: Map::<u32, u32>::new(),
+            lf_at: Vector::<u32>::new(),
+            lf_n: Vector::<u32>::new(),
+            forms: Vector::<LinTerm<B>>::new(),
+            fa: Vector::<LinTerm<B>>::new(),
+            fb: Vector::<LinTerm<B>>::new(),
         };
     }
 
@@ -392,6 +409,9 @@ extend<const B: usize> Terms<B> {
         self.bitty.clear();
         self.choices.clear();
         self.shapes.clear();
+        self.lf_at.clear();
+        self.lf_n.clear();
+        self.forms.clear();
     }
 
     pub(package) const fn at(self: &Self, t: u32) Term<B> {
@@ -456,7 +476,135 @@ extend<const B: usize> Terms<B> {
         if hit == NONE {
             self.ix.insert(h, n);
         }
+        self.lf_at.push(NONE);
+        self.lf_n.push(0);
+        if t.op == T_ADD || t.op == T_SUB || t.op == T_NEG || t.op == T_MUL && (self.ts[t.a as usize].op == T_INT || self.ts[t.b as usize].op == T_INT) {
+            self.store_form(n);
+        }
         return n;
+    }
+
+    // The linear form of new term `n` from its operands' (`lf_at`): two sorted lists merged.
+    fn store_form(self: &mut Self, n: u32) {
+        let x = self.ts[n as usize];
+        let mut k = Num::<B>::zero();
+        let mut fa = replace(&mut self.fa, Vector::<LinTerm<B>>::new());
+        let mut fb = replace(&mut self.fb, Vector::<LinTerm<B>>::new());
+        fa.clear();
+        fb.clear();
+        let ok = if x.op == T_MUL {
+            let (kc, other) = if self.ts[x.a as usize].op == T_INT {
+                (self.ts[x.a as usize].k, x.b)
+            } else {
+                (self.ts[x.b as usize].k, x.a)
+            };
+            self.scaled(other, kc, &mut k, &mut fa)
+        } else if x.op == T_NEG {
+            self.scaled(x.a, wide::<B>(-1), &mut k, &mut fa)
+        } else {
+            self.scaled(x.a, Num::<B>::one(), &mut k, &mut fa) && self.scaled(
+                x.b,
+                pick(x.op == T_ADD, Num::<B>::one(), wide::<B>(-1)),
+                &mut k,
+                &mut fb,
+            )
+        };
+        if ok {
+            let start = self.forms.len();
+            self.forms.push(LinTerm::<B> { c: k, atom: NONE });
+            let (mut i, mut j) = (0usize, 0usize);
+            let mut fits = true;
+            while i < fa.len() || j < fb.len() {
+                let mut e = LinTerm::<B> { c: Num::<B>::zero(), atom: NONE };
+                if j == fb.len() || i < fa.len() && fa[i].atom < fb[j].atom {
+                    e = fa[i];
+                    i += 1;
+                } else if i == fa.len() || fb[j].atom < fa[i].atom {
+                    e = fb[j];
+                    j += 1;
+                } else {
+                    e = fa[i];
+                    switch ck(e.c.checked_add(&fb[j].c)) {
+                        Some(c) => e.c = c,
+                        None => {
+                            fits = false;
+                            break;
+                        },
+                    }
+                    i += 1;
+                    j += 1;
+                }
+                if !e.c.is_zero() {
+                    self.forms.push(e);
+                    if self.forms.len() - start > FORM_MAX + 1 {
+                        fits = false;
+                        break;
+                    }
+                }
+            }
+            if fits {
+                self.lf_at.set(n as usize, start as u32);
+                self.lf_n.set(n as usize, (self.forms.len() - start) as u32);
+            } else {
+                self.forms.truncate(start);
+            }
+        }
+        self.fa = fa;
+        self.fb = fb;
+    }
+
+    // Add `c * t` to the form in `k` and `out` (sorted by atom when `out` is empty): `t`'s constant, its
+    // stored form (`lf_at`) or `t` as an atom. False for a sum, difference, negation or product by a
+    // constant without a stored form, and for a number past B bits.
+    fn scaled(self: &Self, t: u32, c: Num<B>, k: &mut Num<B>, out: &mut Vector<LinTerm<B>>) bool {
+        let y = self.ts[t as usize];
+        if y.op == T_INT {
+            return add_product(k, c, y.k);
+        }
+        let at = self.lf_at[t as usize];
+        if at != NONE {
+            if !add_product(k, c, self.forms[at as usize].c) {
+                return false;
+            }
+            for j in at + 1..at + self.lf_n[t as usize] {
+                let e = self.forms[j as usize];
+                switch scale(c, e.c) {
+                    Some(v) => out.push(LinTerm::<B> { c: v, atom: e.atom }),
+                    None => {
+                        return false;
+                    },
+                }
+            }
+            return true;
+        }
+        if y.op == T_ADD || y.op == T_SUB || y.op == T_NEG || y.op == T_MUL && (self.ts[y.a as usize].op == T_INT || self.ts[y.b as usize].op == T_INT) {
+            return false;
+        }
+        out.push(LinTerm::<B> { c: c, atom: t });
+        return true;
+    }
+
+    /// Whether integer terms `a` and `b` have one linear form (`(x + y) - 1` and `x + (y - 1)`), from their
+    /// stored forms; None when one has none (`lf_at`). `sa` and `sb` are scratch.
+    pub(package) fn same_lin(self: &Self, a: u32, b: u32, sa: &mut Vector<LinTerm<B>>, sb: &mut Vector<LinTerm<B>>) Option<
+        bool
+    > {
+        sa.clear();
+        sb.clear();
+        let mut ka = Num::<B>::zero();
+        let mut kb = Num::<B>::zero();
+        if !self.scaled(a, Num::<B>::one(), &mut ka, sa) || !self.scaled(b, Num::<B>::one(), &mut kb, sb) {
+            return None;
+        }
+        if ka != kb || sa.len() != sb.len() {
+            return Some(false);
+        }
+        for j in 0..sa.len() {
+            if sa[j].atom != sb[j].atom || sa[j].c != sb[j].c {
+                return Some(false);
+            }
+        }
+        return Some(true);
     }
 
     pub(package) fn int(self: &mut Self, k: Num<B>, w: u16, sg: bool) u32 {
@@ -1566,6 +1714,28 @@ pub(package) fn coef_gcd<const B: usize>(v: &Vector<LinTerm<B>>, s: usize, e: us
     return Some(g);
 }
 
+// `c * v`, None past B bits; without a product for the factors 1 and -1, the scales of most forms.
+const fn scale<const B: usize>(c: Num<B>, v: Num<B>) Option<Num<B>> {
+    if c == Num::<B>::one() {
+        return Some(v);
+    }
+    if c == wide::<B>(-1) {
+        return ck(Num::<B>::zero().checked_sub(&v));
+    }
+    return ck(c.checked_mul(&v));
+}
+
+// `k + c * v`, into `k`; false past B bits.
+fn add_product<const B: usize>(k: &mut Num<B>, c: Num<B>, v: Num<B>) bool {
+    if let Some(p) = scale(c, v) {
+        if let Some(r) = ck(k.checked_add(&p)) {
+            *k = r;
+            return true;
+        }
+    }
+    return false;
+}
+
 pub(package) struct LinTerm<const B: usize> {
     pub(package) c: Num<B>,
     pub(package) atom: u32,
@@ -1590,14 +1760,30 @@ pub(package) const fn ck<const B: usize>(r: Option<Num<B>>) Option<Num<B>> {
 // Sort the terms [s, e) of `v` by atom and merge equal atoms, dropping zero coefficients; the new end,
 // none when a merged coefficient leaves B bits.
 pub(package) fn merge_terms<const B: usize>(v: &mut Vector<LinTerm<B>>, s: usize, e: usize) Option<usize> {
-    for j in s + 1..e {
-        let x = v[j];
-        let mut q = j;
-        while q > s && v[q - 1].atom > x.atom {
-            v.set(q, v[q - 1]);
-            q -= 1;
+    if e - s <= 16 {
+        for j in s + 1..e {
+            let x = v[j];
+            let mut q = j;
+            while q > s && v[q - 1].atom > x.atom {
+                v.set(q, v[q - 1]);
+                q -= 1;
+            }
+            v.set(q, x);
         }
-        v.set(q, x);
+    } else {
+        // By atom, through keys `atom << 32 | position`.
+        let mut keys = Vector::<u64>::with_capacity(e - s);
+        for j in s..e {
+            keys.push(v[j].atom as u64 << 32 | (j - s) as u64);
+        }
+        keys.sort();
+        let mut part = Vector::<LinTerm<B>>::with_capacity(e - s);
+        for q in 0..keys.len() {
+            part.push(v[s + (keys[q] & 0xFFFFFFFF) as usize]);
+        }
+        for q in 0..part.len() {
+            v.set(s + q, part[q]);
+        }
     }
     let mut o = s;
     let mut j = s;
@@ -1656,6 +1842,10 @@ pub(package) fn lin_form<const B: usize>(
                 }
             }
             if !ok {
+                return false;
+            }
+        } else if tm.lf_at[e.atom as usize] != NONE {
+            if !tm.scaled(e.atom, e.c, k, out) {
                 return false;
             }
         } else if x.op == T_ADD || x.op == T_SUB {

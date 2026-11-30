@@ -456,6 +456,11 @@ pub(package) struct Kernel<const B: usize> {
     lwatch: Map<u64, Vector<u32>>,
     call0: u32,
     lused: Vector<u32>,
+    // What the skeleton holds of the current refutation (`seal`): its formulas, the lemmas before
+    // `sk_lems`, and the earlier refutations' lemmas `lused` names before `sk_used`.
+    sk_on: bool,
+    sk_lems: u32,
+    sk_used: u32,
     sk: Blaster<B>,
     bl: Blaster<B>,
     blits: Vector<u64>,
@@ -513,6 +518,9 @@ extend<const B: usize> Kernel<B> {
             lwatch: Map::<u64, Vector<u32>>::new(),
             call0: 0,
             lused: Vector::<u32>::new(),
+            sk_on: false,
+            sk_lems: 0,
+            sk_used: 0,
             sk: Blaster::<B>::new(),
             bl: Blaster::<B>::new(),
             blits: Vector::<u64>::new(),
@@ -528,6 +536,7 @@ extend<const B: usize> Kernel<B> {
         }
         self.call0 = self.lend.len() as u32;
         self.lused.clear();
+        self.sk_on = false;
     }
 
     // The first literal of lemma `id` in `lems`.
@@ -668,33 +677,42 @@ extend<const B: usize> Kernel<B> {
     }
 
     // The skeleton of `hyps` and the negation of `goal`, and the negation of each lemma, as clauses
-    // (`skeleton`) for `covered`. False past a bound.
+    // (`skeleton`) for `covered`. The refutation's first call encodes the formulas; each call adds the
+    // lemmas found and used since the one before. False past a bound.
     pub(package) fn seal(self: &mut Self, tm: &Terms<B>, hyps: &Vector<u32>, goal: u32) bool {
-        self.sk.reset(false);
-        for j in 0..hyps.len() {
-            if !self.sk.assert(tm, hyps[j], true) {
+        if !self.sk_on {
+            self.sk.reset(false);
+            for j in 0..hyps.len() {
+                if !self.sk.assert(tm, hyps[j], true) {
+                    return false;
+                }
+            }
+            if !self.sk.assert(tm, goal, false) {
                 return false;
             }
-        }
-        if !self.sk.assert(tm, goal, false) {
-            return false;
+            self.sk_on = true;
+            self.sk_lems = self.call0;
+            self.sk_used = 0;
         }
         let mut c = Vector::<u64>::new();
-        let n = self.lend.len() - self.call0 as usize;
-        for j in 0..n + self.lused.len() {
+        let n = self.lend.len() as u32 - self.sk_lems;
+        for j in 0..n + self.lused.len() as u32 - self.sk_used {
             let id = if j < n {
-                self.call0 as usize + j
+                (self.sk_lems + j) as usize
             } else {
-                self.lused[j - n] as usize
+                self.lused[(self.sk_used + j - n) as usize] as usize
             };
             c.clear();
             for q in self.lemma_start(id)..self.lend[id] as usize {
                 c.push(self.lems[q]);
             }
             if !self.sk.negation(tm, &c) {
+                self.sk_on = false;
                 return false;
             }
         }
+        self.sk_lems = self.lend.len() as u32;
+        self.sk_used = self.lused.len() as u32;
         return true;
     }
 

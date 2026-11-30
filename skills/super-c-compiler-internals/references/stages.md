@@ -271,7 +271,7 @@ modular return-lifetime check) run alongside.
   and the kernel checks it (`Lrat::check`, reverse unit propagation over the hints). Each refuted
   branch is a lemma; once every branch closes, the kernel encodes the skeleton of the formulas (each
   atom a variable, an integer equality also its two orders) with the negation of each lemma
-  (`seal`), and the hypotheses imply the goal only when it checks an LRAT proof that these clauses
+  (`seal`: the formulas once per refutation, each round adding its new lemmas), and the hypotheses imply the goal only when it checks an LRAT proof that these clauses
   have no model (`covered`): the case split is checked. Over domains of at most 65536 values the obligation is decided
   by enumeration with an exact evaluator (`Eval`), which also confirms a counterexample; the
   simplex's integer model or the bits' model seeds its candidates. A conformance's method walks again
@@ -330,7 +330,9 @@ reads it (SQ_BLOCK). `null` and `sizeof(T)` are one term each (`null_ptr`, `size
   over one is not proved. The prover is generic over its numbers' width (`Prover<B>`,
   `terms::Num<B>`): a body proves with 256-bit numbers, or with 576-bit ones when a local's integer
   type is wider than 192 bits (`needs_wide`; `int_limit(B)` is the widest type a width reads, 512
-  bits for 576), so wide numbers cost only the bodies that need them. `UInt<N>` and `Int<N>` are
+  bits for 576), so wide numbers cost only the bodies that need them. A body whose terms reach a
+  constant of at least 2^120 goes to the wide numbers at its next obligation (`oblige`, `prove_fits`):
+  products of such constants leave 256 bits. `UInt<N>` and `Int<N>` are
   integers through their std conformances, read as the integer operations (`wide_kind`, `wide_op`),
   and the built-in integers' `wrapping_add`, `wrapping_sub`, `wrapping_mul` and `wrapping_neg` are
   the casts of the exact results, `rotate_left` and `rotate_right` their shifts (`rotated`).
