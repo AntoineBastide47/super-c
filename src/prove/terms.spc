@@ -6,7 +6,8 @@ import ast::ast as *;
 
 // The prover's numbers: exact integers of `B` bits. A prover of `B`-bit numbers reads integer types
 // of up to `B - 64` bits (`int_limit`), which leaves room for their sign and sums. A function proves
-// with NUM_NARROW numbers when all its integers fit, else with NUM_WIDE ones (`check_kept`): wide
+// with NUM_NARROW numbers when its integers and those of the bodies it unfolds have fewer than
+// NUM_NARROW / 2 bits (a product of two fits), else with NUM_WIDE ones (`check_kept`, `holds_wide`): wide
 // numbers cost about 2.5 times as much (copies of 72 bytes, 9 limbs per operation).
 pub(package) type Num<const B: usize> = Int<B>;
 

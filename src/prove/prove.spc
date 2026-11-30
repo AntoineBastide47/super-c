@@ -1465,6 +1465,10 @@ struct Prover<const B: usize> {
     ovf: u8,
     steps: u32,
     over: bool, // the body spent its budget
+    // In `prove_fits`'s walk: an unfolding of a body that holds wide integers (`holds_wide`) ends it
+    // (`narrow_out`), and the wide numbers prove the body.
+    narrow_try: bool,
+    narrow_out: bool,
     // The paths to walk (`push_path`, `pop_path`): the exact walk's stack (depth first); while `merging`,
     // the slots of a max-heap of keys, the inverted reverse postorder of the path's block << 32 | the
     // push count's low 20 bits << 12 | the slot, so the walk takes the earliest block first and every
@@ -1818,6 +1822,8 @@ extend<const B: usize> Prover<B> {
             ovf: OVF_KEEP,
             steps: 0,
             over: false,
+            narrow_try: false,
+            narrow_out: false,
             work: Vector::<Path>::new(),
             work_q: hp::BinaryHeap::<u64>::new(),
             work_free: Vector::<u32>::new(),
@@ -1938,12 +1944,17 @@ extend<const B: usize> Prover<B> {
         return n.as_data.value, !wu;
     }
 
-    // Whether kept body `k` has a local of an integer type wider than `int_limit(B)` bits.
+    // Whether kept body `k` has a local of an integer type of at least B/2 bits (`holds_wide`).
     fn needs_wide(self: &Self, k: usize) bool {
-        let b = unsafe &(&*self.keep).kept.at(k).body;
+        return self.holds_wide(unsafe &(&*self.keep).kept.at(k).body);
+    }
+
+    // Whether body `b` has a local of an integer type of at least B/2 bits: a product of two leaves the
+    // numbers, and a proof over them restarts with the wide ones (`prove_fits`), so it starts there.
+    fn holds_wide(self: &Self, b: &ir::CoreBody) bool {
         for l in 0..b.locals.len() {
             let (n, _sg) = self.wide_bits(b.module, b.locals.at(l).ty);
-            if n > int_limit(B) {
+            if 2 * n >= B as i64 {
                 return true;
             }
         }
@@ -13818,6 +13829,11 @@ extend<const B: usize> Prover<B> {
             return;
         }
         let cb = unsafe &*cbp;
+        if self.narrow_try && self.holds_wide(cb) {
+            self.narrow_out = true;
+            self.over = true;
+            return;
+        }
         let mut frame = Vector::<u32>::new();
         fill(&mut frame, cb.locals.len() + 1);
         frame.set(cb.locals.len(), state[state.len() - 1]);
@@ -19178,8 +19194,11 @@ extend<const B: usize> Prover<B> {
         let (ns, nl, nh) = (self.spent, self.live, self.hints.len());
         self.sv.clear_overflow();
         self.tm.big_seen = false;
+        self.narrow_try = true;
+        self.narrow_out = false;
         self.prove_kept(k);
-        let fits = self.errs.at(m).errors.len() == 0 || !self.sv.overflowed() && !self.tm.big_seen;
+        self.narrow_try = false;
+        let fits = !self.narrow_out && (self.errs.at(m).errors.len() == 0 || !self.sv.overflowed() && !self.tm.big_seen);
         let mut e = replace(self.errs.index_mut(m), held);
         if fits {
             self.errs.index_mut(m).append(&mut e);
