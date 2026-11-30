@@ -3392,7 +3392,10 @@ lemma shl128(hi: u64, lo: u64, n: u64)
             lo << (n & 63)
         },
     ) == pair(hi, lo) << n as usize
-{}
+{
+    // One case of the word the count selects at a time.
+    if (n & 64) != 0 {} else {}
+}
 
 // `shift128` right: below 64, the low word takes the high word's low bits (`(hi << 1) << (63 - n)`, which
 // shifts by no 64); from 64 on, the high word shifted moves down, and the high word is 0, or its sign for
@@ -3411,7 +3414,10 @@ lemma lshr128(hi: u64, lo: u64, n: u64)
             lo >> (n & 63) | hi << 1 << 63 - (n & 63)
         },
     ) == pair(hi, lo) >> n as usize
-{}
+{
+    // One case of the word the count selects at a time.
+    if (n & 64) != 0 {} else {}
+}
 
 lemma ashr128(hi: u64, lo: u64, n: u64)
     requires n < 128
@@ -3431,7 +3437,10 @@ lemma ashr128(hi: u64, lo: u64, n: u64)
     } else {
         pair(0, 0)
     })
-{}
+{
+    // One case of the word the count selects at a time.
+    if (n & 64) != 0 {} else {}
+}
 
 // x86's `shld hi, lo, cl` (a count below 64): the high word of `hi:lo` shifted left.
 const fn shld(hi: u64, lo: u64, m: u64) u64 {
@@ -3458,7 +3467,10 @@ lemma shl128_x86(hi: u64, lo: u64, n: u64)
             lo << (n & 63)
         },
     ) == pair(hi, lo) << n as usize
-{}
+{
+    // One case of the word the count selects at a time.
+    if (n & 64) != 0 {} else {}
+}
 
 // x86's `shift128` right: `shrd`, `shr` or `sar`, and from 64 on the high word moves down, the fill 0 or
 // the sign.
@@ -3476,7 +3488,10 @@ lemma lshr128_x86(hi: u64, lo: u64, n: u64)
             shrd(lo, hi, n & 63)
         },
     ) == pair(hi, lo) >> n as usize
-{}
+{
+    // One case of the word the count selects at a time.
+    if (n & 64) != 0 {} else {}
+}
 
 lemma ashr128_x86(hi: u64, lo: u64, n: u64)
     requires n < 128
@@ -3496,7 +3511,10 @@ lemma ashr128_x86(hi: u64, lo: u64, n: u64)
     } else {
         pair(0, 0)
     })
-{}
+{
+    // One case of the word the count selects at a time.
+    if (n & 64) != 0 {} else {}
+}
 
 // x86's `shld hi, lo, cl` and `shrd lo, hi, cl` by their manual's definition (a count of 0 leaves the
 // destination) are arm64's form and `shld`, `shrd` above.
@@ -3513,4 +3531,7 @@ lemma shd_holds(hi: u64, lo: u64, m: u64)
         lo >> m | hi << 64 - m
     } == (lo >> m | hi << 1 << 63 - m)
     ensures shld(hi, lo, m) == (hi << m | lo >> 1 >> 63 - m) && shrd(lo, hi, m) == (lo >> m | hi << 1 << 63 - m)
-{}
+{
+    // The zero count apart: one proof per case.
+    if m == 0 {} else {}
+}

@@ -22139,6 +22139,7 @@ const fn magic(d: u64, bits: u32) Magic
         if m < top {
             if m * dd - p <= one << s as usize {
                 prod_value(m, d);
+                word_of(m, bits);
                 return Magic { m: m as u64, s: s, add: false };
             }
         }
@@ -22376,6 +22377,36 @@ lemma shl128_pow2(k: usize)
     }
 }
 
+// A 128-bit product of `2^bits` by `g` is the integers' product, proved apart from its callers' facts.
+lemma pow2_mul(bits: u32, g: u128)
+    requires bits <= 64 && g <= 1u128 << 63usize
+    ensures (1u128 << bits as usize) * g <= 1u128 << 127usize
+    ensures ((1u128 << bits as usize) * g) as int == (1u128 << bits as usize) as int * g as int
+{
+    shl128_pow2(bits as usize);
+}
+
+// A quotient by `d` of a 128-bit `x` of at most 2^127, plus 1: the integers' one, and its word below 2^64.
+lemma quot_one(x: u128, d: u64)
+    requires x <= 1u128 << 127usize && d >= 1
+    ensures x / d <= 1u128 << 127usize && (x / d + 1) as int == x as int / d as int + 1
+    ensures !(x / d + 1 < 1u128 << 64usize) || ((x / d + 1) as u64) as int == (x / d + 1) as int
+{}
+
+// `magic`'s `add` multiplier in 128 bits, `2^bits * g / d + 1` for `g = 2^l - d`: its bounds, the integers'
+// quotient, and its word when it is below 2^64.
+lemma add_m(bits: u32, g: u128, d: u64, l: usize)
+    requires bits <= 64 && g <= 1u128 << 63usize && d >= 1 && g as int == arith::pow2(l as nat) - d as int
+    ensures (1u128 << bits as usize) * g <= 1u128 << 127usize && (1u128 << bits as usize) * g / d <= 1u128 << 127usize
+    ensures ((1u128 << bits as usize) * g / d + 1) as int == arith::pow2(bits as nat) * (arith::pow2(l as nat) - d as int) / d as int + 1
+    ensures !((1u128 << bits as usize) * g / d + 1 < 1u128 << 64usize) || (((1u128 << bits as usize) * g / d + 1) as u64) as int == ((1u128 << bits as usize) * g / d + 1) as int
+{
+    shl128_pow2(bits as usize);
+    prod_bound((1u128 << bits as usize) as int, g as int);
+    pow2_mul(bits, g);
+    quot_one((1u128 << bits as usize) * g, d);
+}
+
 // A product of a factor of at most 2^64 by one of at most 2^63.
 lemma prod_bound(a: int, b: int)
     ensures !(0 <= a && a <= 18446744073709551616 && 0 <= b && b <= 9223372036854775808) || a * b <= 170141183460469231731687303715884105728
@@ -22397,6 +22428,12 @@ lemma prod_below(a: int, b: int)
         assert 18446744073709551615 * b == b * 18446744073709551615 by {};
     }
 }
+
+// A 128-bit value below `2^bits`, at most 2^64, is its word's value: proved apart from how a caller made it
+// (`magic`'s divisions).
+lemma word_of(m: u128, bits: u32)
+    ensures !(bits <= 64 && m < 1u128 << bits as usize) || (m as u64) as u128 == m
+{}
 
 // A product of a 128-bit value below 2^64 by a word: the product of their integers.
 lemma prod_value(m: u128, d: u64)
@@ -22452,11 +22489,15 @@ lemma add_value(d: u64, bits: u32)
     shl128_pow2(l);
     shl128_pow2(l - 1);
     assert (1u128 << l - 1) as int < d as int by {};
-    assert (t * g) as int == t as int * g as int by {};
-    let m = t * g / d + 1;
-    assert m as int == arith::pow2(bits as nat) * (arith::pow2(l as nat) - d as int) / d as int + 1 by {};
-    magic_add_mult(d as int, m as int, bits as nat, l as nat);
-    assert (m as u64) as int == m as int by {};
+    add_m(bits, g, d, l);
+    // The clauses' quotient, computed once: its overflow checks cover theirs.
+    let _m = t * g / d + 1;
+    magic_add_mult(
+        d as int,
+        arith::pow2(bits as nat) * (arith::pow2(l as nat) - d as int) / d as int + 1,
+        bits as nat,
+        l as nat,
+    );
 }
 
 // The implication form `magic` calls.
@@ -25198,6 +25239,16 @@ lemma low32(u: u64, v: u64)
     ensures (u.wrapping_add(v & 0xFFFFFFFF) & 0xFFFFFFFF) == (u.wrapping_add(v) & 0xFFFFFFFF)
 {}
 
+// `reassoc_32`'s sums of words, proved apart from the folds' facts.
+lemma sums32(x: u64, a: u64, b: u64)
+    ensures ((x.wrapping_add(a) & 0xFFFFFFFF).wrapping_add(b) & 0xFFFFFFFF) == (x.wrapping_add(
+        a.wrapping_add(b) & 0xFFFFFFFF,
+    ) & 0xFFFFFFFF)
+    ensures ((x.wrapping_sub(a) & 0xFFFFFFFF).wrapping_add(b) & 0xFFFFFFFF) == (x.wrapping_add(
+        b.wrapping_sub(a) & 0xFFFFFFFF,
+    ) & 0xFFFFFFFF)
+{}
+
 lemma reassoc_32(x: u64, a: u64, b: u64)
     requires fits_type(T_I32, x) && fits_type(T_I32, a) && fits_type(T_I32, b)
     ensures folded(O_ADD, T_I32, folded(O_ADD, T_I32, x, a), b) == folded(O_ADD, T_I32, x, folded(O_ADD, T_I32, a, b))
@@ -25210,8 +25261,7 @@ lemma reassoc_32(x: u64, a: u64, b: u64)
     let ab = a.wrapping_add(b) & 0xFFFFFFFF;
     let ba = b.wrapping_sub(a) & 0xFFFFFFFF;
     assert folded(O_ADD, T_I32, a, b) == ab && folded(O_SUB, T_I32, b, a) == ba by {};
-    assert (p.wrapping_add(b) & 0xFFFFFFFF) == (x.wrapping_add(a.wrapping_add(b) & 0xFFFFFFFF) & 0xFFFFFFFF) by {};
-    assert (q.wrapping_add(b) & 0xFFFFFFFF) == (x.wrapping_add(b.wrapping_sub(a) & 0xFFFFFFFF) & 0xFFFFFFFF) by {};
+    sums32(x, a, b);
 
     assert folded(O_ADD, T_I32, p, b) == (p.wrapping_add(b) & 0xFFFFFFFF) && folded(O_ADD, T_I32, q, b) == (q.wrapping_add(
         b,
@@ -25351,6 +25401,12 @@ lemma shift_shift_16(x: u64, a: u64, b: u64)
     )
 {}
 
+// An arithmetic shift by `a`, then by `b`, is one by `a + b`: proved apart from the folds' facts.
+lemma sar_sar(s: i64, a: u64, b: u64)
+    requires a < 64 && b < 64 && a + b < 64
+    ensures s >> a as i64 >> b as i64 == s >> (a + b) as i64
+{}
+
 // `shift_shift` at 32 bits, one shift operation at a time.
 lemma shl_shl_32(x: u64, a: u64, b: u64)
     requires fits_type(T_I32, x) && a < 32 && b < 32
@@ -25382,6 +25438,10 @@ lemma ashr_ashr_32(x: u64, a: u64, b: u64)
         (s >> a as i64 >> b as i64) as u64,
         32,
     ) by {};
+    if a + b < 32 {
+        sar_sar(s, a, b);
+        assert folded(O_ASHR, T_I32, x, a + b) == trunc_bits((s >> (a + b) as i64) as u64, 32) by {};
+    }
 }
 
 // `shift_shift` at 64 bits, one shift operation at a time.
@@ -25863,6 +25923,11 @@ lemma bit_set_step_64(x: u64, lo: u64, span: u64, mask: u64, c: u64)
     }
 }
 
+// A power of two is a value of one set bit: the count of `pow2_holds_8` to `pow2_holds_64`, proved once.
+lemma one_bit(x: u64)
+    ensures (x != 0 && (x & x - 1) == 0) == (x.count_ones() == 1)
+{}
+
 // `pow2_test`: `x != 0 && (x & (x - 1)) == 0` is `popcnt(x) == 1`, and `(x ^ (x - 1)) >u x - 1`.
 lemma pow2_holds_8(x: u64)
     requires fits_type(T_I8, x)
@@ -25874,7 +25939,9 @@ lemma pow2_holds_8(x: u64)
         folded(O_XOR, T_I8, x, folded(O_SUB, T_I8, x, 1)),
         folded(O_SUB, T_I8, x, 1),
     )
-{}
+{
+    one_bit(x);
+}
 
 lemma pow2_holds_16(x: u64)
     requires fits_type(T_I16, x)
@@ -25886,7 +25953,9 @@ lemma pow2_holds_16(x: u64)
         folded(O_XOR, T_I16, x, folded(O_SUB, T_I16, x, 1)),
         folded(O_SUB, T_I16, x, 1),
     )
-{}
+{
+    one_bit(x);
+}
 
 lemma pow2_holds_32(x: u64)
     requires fits_type(T_I32, x)
@@ -25898,7 +25967,9 @@ lemma pow2_holds_32(x: u64)
         folded(O_XOR, T_I32, x, folded(O_SUB, T_I32, x, 1)),
         folded(O_SUB, T_I32, x, 1),
     )
-{}
+{
+    one_bit(x);
+}
 
 lemma pow2_holds_64(x: u64)
     requires fits_type(T_I64, x)
@@ -25910,7 +25981,9 @@ lemma pow2_holds_64(x: u64)
         folded(O_XOR, T_I64, x, folded(O_SUB, T_I64, x, 1)),
         folded(O_SUB, T_I64, x, 1),
     )
-{}
+{
+    one_bit(x);
+}
 
 // `at_most`: `x >> 1`, `x / d`, `x & m` and `x % d` are at most `x`.
 lemma at_most_holds_8(x: u64, d: u64, m: u64)

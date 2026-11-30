@@ -588,6 +588,9 @@ lemma ashr_words_in(l: u64, h: u64, n: u64)
     ) == lo128(O_ASHR, l, h, n, 0)
     ensures w64(O_ASHR, h, w64(O_AND, n, 63)) == hi128(O_ASHR, l, h, n, 0)
 {
+    // The low word is the logical shift's.
+    lshr_words_in(l, h, n);
+    assert lo128(O_ASHR, l, h, n, 0) == lo128(O_LSHR, l, h, n, 0) by {};
     assert w64(O_AND, n, 63) == n by {};
     assert w64(O_ASHR, h, n) == (h as i64 >> n as i64) as u64 by {};
     assert hi128(O_ASHR, l, h, n, 0) == (h as i64 >> n as i64) as u64 by {};
@@ -636,7 +639,10 @@ lemma cmp_words_order(c: u16, al: u64, ah: u64, bl: u64, bh: u64)
     } else {
         le::icmp(c, T_I64, 8, ah, bh)
     } == le::icmp128(c, al, ah, bl, bh)
-{}
+{
+    // The signed and the unsigned orders apart: one proof per case.
+    if c <= C_SGE {} else {}
+}
 
 // A value of integer type `ty` (8 to 64 bits): its bits above the type's are 0.
 spec fn fits(ty: u8, x: u64) bool {

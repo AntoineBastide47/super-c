@@ -3836,19 +3836,31 @@ lemma shift128_in(l: u64, h: u64, n: u32)
     if n != 0 {
         cross64(l, h, n);
     }
-    ashr128_fill(as128(l, h), n as usize);
-
-    assert as128(sh_lo(O_ASHR, l, h, n), sh_hi(O_ASHR, l, h, n)) == (as128(l, h) >> n as usize | if as128(l, h) >> 127usize != 0 {
-        ~(0xFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFu128 >> n as usize)
-    } else {
-        0u128
-    }) by {};
+    ashr_in(l, h, n);
 }
 
 lemma shift128_past(l: u64, h: u64, n: u32)
     requires n >= 64 && n < 128
     ensures as128(sh_lo(O_SHL, l, h, n), sh_hi(O_SHL, l, h, n)) == as128(l, h) << n as usize
     ensures as128(sh_lo(O_LSHR, l, h, n), sh_hi(O_LSHR, l, h, n)) == as128(l, h) >> n as usize
+    ensures as128(sh_lo(O_ASHR, l, h, n), sh_hi(O_ASHR, l, h, n)) == (as128(l, h) as i128 >> n as usize) as u128
+{
+    ashr_past(l, h, n);
+}
+
+// The arithmetic shifts apart: their 128-bit constants make a proof's numbers wide, the others' stay narrow.
+lemma ashr_in(l: u64, h: u64, n: u32)
+    requires n < 64
+    ensures as128(sh_lo(O_ASHR, l, h, n), sh_hi(O_ASHR, l, h, n)) == (as128(l, h) as i128 >> n as usize) as u128
+{
+    if n != 0 {
+        cross64(l, h, n);
+    }
+    ashr128_fill(as128(l, h), n as usize);
+}
+
+lemma ashr_past(l: u64, h: u64, n: u32)
+    requires n >= 64 && n < 128
     ensures as128(sh_lo(O_ASHR, l, h, n), sh_hi(O_ASHR, l, h, n)) == (as128(l, h) as i128 >> n as usize) as u128
 {
     ashr128_fill(as128(l, h), n as usize);
