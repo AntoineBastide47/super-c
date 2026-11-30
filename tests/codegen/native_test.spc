@@ -27166,3 +27166,862 @@ int main(void) {
     assert_eq(run_native(lir, drv), 0);
     assert_eq(run_wasm(lir, drv), 0);
 }
+
+// A branch on two comparisons locks the values its conditions read, not the arguments its edges pass: an
+// argument read through a view (a zero extension of a shifted 32-bit value) is its edge's still, so a
+// comparison may evict it. `@f`'s loop leaves with ten such arguments, which fill the registers, and
+// its first comparison builds two 64-bit constants: the x86-64 generator compiles it (it ran out of
+// registers when every such argument stayed locked), and the body gives the C sum.
+@test
+fn a_conjunction_branch_locks_no_argument_read_through_a_view() {
+    let lir = M"(lir ptr 8
+sym @f fn global
+fn @f
+  sig (ptr, i64, i64) -> i64
+b0(v0: ptr, v1: i64, v2: i64):
+  v3 = iconst.i32 1
+  v4 = iconst.i64 0
+  v5 = iconst.i64 1
+  v6 = iconst.i64 1250999896491
+  v7 = iconst.i64 1250999896492
+  jmp b1(v4)
+b1(v8: i64):
+  v9 = load.i32 v0 align 2
+  v10 = lshr.i32 v9, v3
+  v11 = zext.i64 v10
+  v12 = load.i32 v0+4 align 2
+  v13 = lshr.i32 v12, v3
+  v14 = zext.i64 v13
+  v15 = load.i32 v0+8 align 2
+  v16 = lshr.i32 v15, v3
+  v17 = zext.i64 v16
+  v18 = load.i32 v0+12 align 2
+  v19 = lshr.i32 v18, v3
+  v20 = zext.i64 v19
+  v21 = load.i32 v0+16 align 2
+  v22 = lshr.i32 v21, v3
+  v23 = zext.i64 v22
+  v24 = load.i32 v0+20 align 2
+  v25 = lshr.i32 v24, v3
+  v26 = zext.i64 v25
+  v27 = load.i32 v0+24 align 2
+  v28 = lshr.i32 v27, v3
+  v29 = zext.i64 v28
+  v30 = load.i32 v0+28 align 2
+  v31 = lshr.i32 v30, v3
+  v32 = zext.i64 v31
+  v33 = load.i32 v0+32 align 2
+  v34 = lshr.i32 v33, v3
+  v35 = zext.i64 v34
+  v36 = load.i32 v0+36 align 2
+  v37 = lshr.i32 v36, v3
+  v38 = zext.i64 v37
+  v39 = add.i64 v8, v5
+  v40 = icmp.ult v6, v7
+  v41 = icmp.ult v39, v2
+  v42 = and.i8 v40, v41
+  br v42, b1(v39), b2(v11, v14, v17, v20, v23, v26, v29, v32, v35, v38)
+b2(v43: i64, v44: i64, v45: i64, v46: i64, v47: i64, v48: i64, v49: i64, v50: i64, v51: i64, v52: i64):
+  v53 = add.i64 v43, v44
+  v54 = add.i64 v53, v45
+  v55 = add.i64 v54, v46
+  v56 = add.i64 v55, v47
+  v57 = add.i64 v56, v48
+  v58 = add.i64 v57, v49
+  v59 = add.i64 v58, v50
+  v60 = add.i64 v59, v51
+  v61 = add.i64 v60, v52
+  ret v61
+)";
+    let mut obj = Vector::<u8>::new();
+    assert(object_of(lir, tgt::axis_index("linux", false), tgt::axis_index("x86_64", true), 0, &mut obj), "the object");
+    if !cli::has_cc() {
+        return; // a C driver links it
+    }
+    let drv = M"(#include <stdint.h>
+int64_t f(const uint32_t *, int64_t, int64_t);
+int main(void) {
+  uint32_t a[10];
+  int64_t want = 0;
+  for (int k = 0; k < 10; k++) {
+    a[k] = 0x80000001u + (uint32_t)k * 0x10203u;
+    want += a[k] >> 1;
+  }
+  if (f(a, 0, 5) != want || f(a, 0, 0) != want) return 1;
+  return 0;
+}
+)";
+    assert_eq(run_native(lir, drv), 0);
+}
+
+// arm64: a lane-wise instruction on v registers leaves the general registers to the homes, as a scalar one
+// does (`own_need`: the fixed 8 is for what runs in memory). `@mix`, a leaf, keeps nine general values over
+// a loop of a 16-byte vector load, a sum and a store: all nine take scratch registers, and its code saves no
+// x19..x28 (no `stp` of one at the stack pointer, pre-indexed or not). The body gives the C results.
+@test
+fn arm64_a_vector_loop_leaves_the_scratch_registers_to_the_homes() {
+    let lir = M"(lir ptr 8
+sym @mix fn global
+fn @mix
+  sig (ptr, ptr, i64) -> i64
+b0(v0: ptr, v1: ptr, v2: i64):
+  v3 = iconst.i64 0
+  v4 = iconst.i64 4
+  jmp b1(v3, v3, v3, v3, v3, v3)
+b1(v5: i64, v6: i64, v7: i64, v8: i64, v9: i64, v10: i64):
+  v11 = ptradd v0, v5 * 4
+  v12 = load.v4f32 v11 align 2
+  v13 = fadd.v4f32 v12, v12
+  v14 = ptradd v1, v5 * 4
+  store v13, v14 align 2
+  v15 = add.i64 v6, v5
+  v16 = xor.i64 v7, v15
+  v17 = add.i64 v8, v16
+  v18 = xor.i64 v9, v17
+  v19 = add.i64 v10, v18
+  v20 = add.i64 v5, v4
+  v21 = icmp.ult v20, v2
+  br v21, b1(v20, v15, v16, v17, v18, v19), b2(v15, v16, v17, v18, v19)
+b2(v22: i64, v23: i64, v24: i64, v25: i64, v26: i64):
+  v27 = add.i64 v22, v23
+  v28 = add.i64 v27, v24
+  v29 = add.i64 v28, v25
+  v30 = add.i64 v29, v26
+  ret v30
+)";
+    let mut obj = Vector::<u8>::new();
+    assert(object_of(lir, tgt::axis_index("linux", false), tgt::axis_index("aarch64", true), 0, &mut obj), "the object");
+    let mut saves: u32 = 0;
+    let mut x: usize = 0;
+    while x + 4 <= obj.len() {
+        let w = obj[x] as u32 | obj[x + 1] as u32 << 8 | obj[x + 2] as u32 << 16 | obj[x + 3] as u32 << 24;
+        // `stp xt, xt2, [sp, #imm]` (A9 00) and its pre-indexed form (A9 80), 64-bit, base register 31.
+        let stp = (w & 0xFFC003E0) == 0xA90003E0 || (w & 0xFFC003E0) == 0xA98003E0;
+        let (t1, t2) = (w & 31, w >> 10 & 31);
+        saves += (stp && (t1 >= 19 && t1 <= 28 || t2 >= 19 && t2 <= 28)) as u32;
+        x += 4;
+    }
+    assert_eq(saves, 0);
+    if !cli::has_cc() {
+        return; // a C driver links it
+    }
+    let drv = M"(#include <stdint.h>
+int64_t mix(const float *, float *, int64_t);
+int main(void) {
+  float a[16], s[16];
+  for (int k = 0; k < 16; k++) a[k] = (float)k + 0.5f;
+  int64_t s1 = 0, s2 = 0, s3 = 0, s4 = 0, s5 = 0;
+  for (int64_t i = 0; i < 16; i += 4) {
+    s1 += i;
+    s2 ^= s1;
+    s3 += s2;
+    s4 ^= s3;
+    s5 += s4;
+  }
+  if (mix(a, s, 16) != s1 + s2 + s3 + s4 + s5) return 1;
+  for (int k = 0; k < 16; k++)
+    if (s[k] != a[k] + a[k]) return 2 + k;
+  return 0;
+}
+)";
+    assert_eq(run_native(lir, drv), 0);
+}
+
+// x86-64: a value that waits in memory while a loop holds every register takes one for a later loop when
+// the edge that loads it falls into the next block (`Live::edge_load`: one load, no block of its own).
+// `@f`'s first loop reads twelve values; the thirteenth, read on each pass of the second loop, is loaded
+// once before that loop: no `and` of the second loop reads the stack. The body gives the C result.
+@test
+fn x64_a_value_read_in_a_later_loop_is_loaded_on_the_edge_into_it() {
+    let lir = M"(lir ptr 8
+sym @f fn global
+fn @f
+  sig (ptr, i64, i64) -> i64
+b0(v0: ptr, v1: i64, v2: i64):
+  v3 = iconst.i64 0
+  v4 = iconst.i64 1
+  v5 = load.i64 v0 align 3
+  v6 = load.i64 v0+8 align 3
+  v7 = load.i64 v0+16 align 3
+  v8 = load.i64 v0+24 align 3
+  v9 = load.i64 v0+32 align 3
+  v10 = load.i64 v0+40 align 3
+  v11 = load.i64 v0+48 align 3
+  v12 = load.i64 v0+56 align 3
+  v13 = load.i64 v0+64 align 3
+  v14 = load.i64 v0+72 align 3
+  v15 = load.i64 v0+80 align 3
+  v16 = load.i64 v0+88 align 3
+  v17 = load.i64 v0+96 align 3
+  jmp b1(v3, v3)
+b1(v18: i64, v19: i64):
+  v20 = xor.i64 v19, v5
+  v21 = add.i64 v20, v6
+  v22 = xor.i64 v21, v7
+  v23 = add.i64 v22, v8
+  v24 = xor.i64 v23, v9
+  v25 = add.i64 v24, v10
+  v26 = xor.i64 v25, v11
+  v27 = add.i64 v26, v12
+  v28 = xor.i64 v27, v13
+  v29 = add.i64 v28, v14
+  v30 = xor.i64 v29, v15
+  v31 = add.i64 v30, v16
+  v32 = add.i64 v18, v4
+  v33 = icmp.ult v32, v1
+  br v33, b1(v32, v31), b2
+b2:
+  v34 = icmp.ult v3, v2
+  br v34, b3(v3, v3), b4(v3)
+b3(v35: i64, v36: i64):
+  v37 = add.i64 v36, v35
+  v38 = and.i64 v37, v17
+  v39 = add.i64 v35, v4
+  v40 = icmp.ult v39, v2
+  br v40, b3(v39, v38), b4(v38)
+b4(v41: i64):
+  v42 = add.i64 v41, v31
+  ret v42
+)";
+    let mut obj = Vector::<u8>::new();
+    assert(object_of(lir, tgt::axis_index("linux", false), tgt::axis_index("x86_64", true), 0, &mut obj), "the object");
+    // `and r64, [rsp + disp]`: REX.W, 23, a ModRM with a SIB byte, the SIB of rsp alone.
+    let mut ands: u32 = 0;
+    for x in 0..obj.len() - 3 {
+        ands += ((obj[x] & 0xF8) == 0x48 && obj[x + 1] == 0x23 && obj[x + 2] < 0xC0 && (obj[x + 2] & 7) == 4 && obj[x + 3] == 0x24) as u32;
+    }
+    assert_eq(ands, 0);
+    if !cli::has_cc() {
+        return; // a C driver links it
+    }
+    let drv = M"(#include <stdint.h>
+int64_t f(const uint64_t *, uint64_t, uint64_t);
+int main(void) {
+  uint64_t a[13];
+  for (int k = 0; k < 13; k++) a[k] = 0x9E3779B97F4A7C15ull * (uint64_t)(k + 1);
+  for (uint64_t n = 1; n < 6; n += 2) {
+    uint64_t s = 0, acc = 0, i = 0, j = 0;
+    do {
+      for (int k = 0; k < 12; k++) s = k % 2 == 0 ? s ^ a[k] : s + a[k];
+      i++;
+    } while (i < n);
+    uint64_t m = n - 1;
+    while (j < m) {
+      acc = (acc + j) & a[12];
+      j++;
+    }
+    if ((uint64_t)f(a, n, m) != acc + s) return (int)n;
+  }
+  return 0;
+}
+)";
+    assert_eq(run_native(lir, drv), 0);
+}
+
+// x86-64: the plan leaves an instruction the registers it takes, not a fixed four (`Gen::needs`): a block
+// of sums, each of two operands and a result, keeps nine values in registers. `@f`'s loop reads seven
+// values, its sum and its counter: no sum of the loop reads the stack (it read one of the seven there
+// when every block kept eight). The body gives the C result.
+@test
+fn x64_a_block_of_sums_keeps_nine_values_in_registers() {
+    let lir = M"(lir ptr 8
+sym @f fn global
+fn @f
+  sig (ptr, i64) -> i64
+b0(v0: ptr, v1: i64):
+  v2 = iconst.i64 0
+  v3 = iconst.i64 1
+  v4 = load.i64 v0 align 3
+  v5 = load.i64 v0+8 align 3
+  v6 = load.i64 v0+16 align 3
+  v7 = load.i64 v0+24 align 3
+  v8 = load.i64 v0+32 align 3
+  v9 = load.i64 v0+40 align 3
+  v10 = load.i64 v0+48 align 3
+  jmp b1(v2, v2)
+b1(v11: i64, v12: i64):
+  v13 = xor.i64 v12, v4
+  v14 = add.i64 v13, v5
+  v15 = xor.i64 v14, v6
+  v16 = add.i64 v15, v7
+  v17 = xor.i64 v16, v8
+  v18 = add.i64 v17, v9
+  v19 = xor.i64 v18, v10
+  v20 = add.i64 v11, v3
+  v21 = icmp.ult v20, v1
+  br v21, b1(v20, v19), b2
+b2:
+  ret v19
+)";
+    let mut obj = Vector::<u8>::new();
+    assert(object_of(lir, tgt::axis_index("linux", false), tgt::axis_index("x86_64", true), 0, &mut obj), "the object");
+    // `add` or `xor r64, [rsp + disp]`: REX.W, 03 or 33, a ModRM with a SIB byte, the SIB of rsp alone.
+    let mut sums: u32 = 0;
+    for x in 0..obj.len() - 3 {
+        sums += ((obj[x] & 0xF8) == 0x48 && (obj[x + 1] == 0x03 || obj[x + 1] == 0x33) && obj[x + 2] < 0xC0 && (obj[x + 2] & 7) == 4 && obj[x + 3] == 0x24) as u32;
+    }
+    assert_eq(sums, 0);
+    if !cli::has_cc() {
+        return; // a C driver links it
+    }
+    let drv = M"(#include <stdint.h>
+int64_t f(const uint64_t *, uint64_t);
+int main(void) {
+  uint64_t a[7];
+  for (int k = 0; k < 7; k++) a[k] = 0x9E3779B97F4A7C15ull * (uint64_t)(k + 1);
+  for (uint64_t n = 1; n < 6; n += 2) {
+    uint64_t s = 0, i = 0;
+    do {
+      for (int k = 0; k < 7; k++) s = k % 2 == 0 ? s ^ a[k] : s + a[k];
+      i++;
+    } while (i < n);
+    if ((uint64_t)f(a, n) != s) return (int)n;
+  }
+  return 0;
+}
+)";
+    assert_eq(run_native(lir, drv), 0);
+}
+
+// A call may name one address for two aggregate parameters that travel in registers (`dot(v, v)`): each
+// parameter's parts load from it. `@sq` passes a slot of three floats twice, `@sq2` an address it was
+// given, `@sq3` a copy and its source; the C callee sums the products. `@sq4`'s slot has as many other
+// uses as the call's two arguments count its three stores twice (`place::arg_relays`): the stores still
+// write the slot, which the calls after it read through its address.
+@test
+fn one_address_for_two_register_aggregates_runs() {
+    if !cli::has_cc() {
+        return; // a C driver links it
+    }
+    let lir = M"(lir ptr 8
+sym @dot fn global ext
+sym @sum fn global ext
+sym @sq4 fn global
+sym @sq fn global
+sym @sq2 fn global
+sym @sq3 fn global
+fn @sq
+  layout l0 size 12 align 2 [0 f32, 4 f32, 8 f32]
+  sig (f32, f32, f32) -> f32
+  slot s0 size 12 align 2
+b0(v0: f32, v1: f32, v2: f32):
+  v3 = slotaddr s0
+  store v0, v3 align 2
+  store v1, v3+4 align 2
+  store v2, v3+8 align 2
+  v4 = call.f32 @dot(v3, v3) : (l0, l0) -> f32
+  v5 = call.f32 @dot(v3, v3) : (l0, l0) -> f32
+  v6 = fadd.f32 v4, v5
+  ret v6
+fn @sq2
+  layout l0 size 12 align 2 [0 f32, 4 f32, 8 f32]
+  sig (ptr) -> f32
+b0(v0: ptr):
+  v1 = call.f32 @dot(v0, v0) : (l0, l0) -> f32
+  ret v1
+fn @sq4
+  layout l0 size 12 align 2 [0 f32, 4 f32, 8 f32]
+  sig (f32, f32, f32) -> f32
+  slot s0 size 12 align 2
+b0(v0: f32, v1: f32, v2: f32):
+  v3 = slotaddr s0
+  store v0, v3 align 2
+  store v1, v3+4 align 2
+  store v2, v3+8 align 2
+  v4 = call.f32 @dot(v3, v3) : (l0, l0) -> f32
+  v5 = call.f32 @sum(v3) : (ptr) -> f32
+  v6 = call.f32 @sum(v3) : (ptr) -> f32
+  v7 = call.f32 @sum(v3) : (ptr) -> f32
+  v8 = fadd.f32 v4, v5
+  v9 = fadd.f32 v8, v6
+  v10 = fadd.f32 v9, v7
+  ret v10
+fn @sq3
+  layout l0 size 12 align 2 [0 f32, 4 f32, 8 f32]
+  sig (f32, f32, f32) -> f32
+  slot s0 size 12 align 2
+  slot s1 size 12 align 2
+b0(v0: f32, v1: f32, v2: f32):
+  v3 = slotaddr s0
+  v4 = slotaddr s1
+  v5 = iconst.i64 12
+  store v0, v3 align 2
+  store v1, v3+4 align 2
+  store v2, v3+8 align 2
+  memcpy.overlap v4, v3, v5
+  v6 = call.f32 @dot(v4, v3) : (l0, l0) -> f32
+  store v2, v3 align 2
+  memcpy.overlap v4, v3, v5
+  v7 = call.f32 @dot(v4, v3) : (l0, l0) -> f32
+  v8 = fadd.f32 v6, v7
+  ret v8
+)";
+    let drv = M"(struct V { float x, y, z; };
+float dot(struct V a, struct V b) { return a.x * b.x + a.y * b.y + a.z * b.z; }
+float sq(float, float, float);
+float sq2(const struct V *);
+float sq4(float, float, float);
+float sum(const struct V *p) { return p->x + p->y + p->z; }
+float sq3(float, float, float);
+int main(void) {
+  struct V v = {1.0f, 2.0f, 3.0f};
+  if (sq(1.0f, 2.0f, 3.0f) != 28.0f) return 1;
+  if (sq2(&v) != 14.0f) return 2;
+  if (sq4(1.0f, 2.0f, 3.0f) != 32.0f) return 4;
+  if (sq3(1.0f, 2.0f, 3.0f) != 36.0f) return 3;
+  return 0;
+}
+)";
+    assert_eq(run_native(lir, drv), 0);
+}
+
+// Interleaves of vectors of 8 bytes (2 lanes of 4 bytes, 4 of 2, 8 of 1), which x86-64 keeps in an xmm
+// register: the low unpack of the two registers, shifted down 8 bytes for the high interleave. Also
+// with AVX2 on an x86-64 host. The C driver checks every lane.
+@test
+fn interleaves_of_eight_byte_vectors_run() {
+    let lir = M"(lir ptr 8
+sym @z fn global
+fn @z
+  sig (ptr, ptr, ptr) -> void
+b0(v0: ptr, v1: ptr, v2: ptr):
+  v3 = load.v2i32 v1 align 0
+  v4 = load.v2i32 v2 align 0
+  v5 = vziplo.v2i32 v3, v4
+  v6 = vziphi.v2i32 v3, v4
+  store v5, v0 align 0
+  store v6, v0+8 align 0
+  v7 = load.v4i16 v1 align 0
+  v8 = load.v4i16 v2 align 0
+  v9 = vziplo.v4i16 v7, v8
+  v10 = vziphi.v4i16 v7, v8
+  store v9, v0+16 align 0
+  store v10, v0+24 align 0
+  v11 = load.v8i8 v1 align 0
+  v12 = load.v8i8 v2 align 0
+  v13 = vziplo.v8i8 v11, v12
+  v14 = vziphi.v8i8 v11, v12
+  store v13, v0+32 align 0
+  store v14, v0+40 align 0
+  v15 = load.v2f32 v1 align 0
+  v16 = load.v2f32 v2 align 0
+  v17 = vziphi.v2f32 v15, v16
+  store v17, v0+48 align 0
+  ret
+)";
+    let mut obj = Vector::<u8>::new();
+    assert(object_of(lir, tgt::axis_index("linux", false), tgt::axis_index("x86_64", true), 0, &mut obj), "the object");
+    if !cli::has_cc() {
+        return; // a C driver links it
+    }
+    let drv = M"(#include <stdint.h>
+#include <string.h>
+void z(uint8_t *, const uint8_t *, const uint8_t *);
+static int bad(const uint8_t *o, const uint8_t *a, const uint8_t *b, int eb, int hi) {
+  int n = 8 / eb, h = hi ? n / 2 : 0;
+  for (int k = 0; k < n / 2; k++) {
+    if (memcmp(o + 2 * k * eb, a + (h + k) * eb, eb) || memcmp(o + (2 * k + 1) * eb, b + (h + k) * eb, eb)) return 1;
+  }
+  return 0;
+}
+int main(void) {
+  uint8_t a[8], b[8], o[56];
+  for (int i = 0; i < 8; i++) {
+    a[i] = i + 1;
+    b[i] = i + 101;
+  }
+  z(o, a, b);
+  if (bad(o, a, b, 4, 0) || bad(o + 8, a, b, 4, 1)) return 1;
+  if (bad(o + 16, a, b, 2, 0) || bad(o + 24, a, b, 2, 1)) return 2;
+  if (bad(o + 32, a, b, 1, 0) || bad(o + 40, a, b, 1, 1)) return 3;
+  if (bad(o + 48, a, b, 4, 1)) return 4;
+  return 0;
+}
+)";
+    assert_eq(run_native(lir, drv), 0);
+    assert_eq(run_fma(lir, drv), 0);
+}
+
+// An 8-byte vector a lane-by-lane operation left in memory (a narrowing of two 8-byte lanes), read as
+// an integer: x86-64 loads it from its slot (MOVQ from an xmm register is for a vector in one).
+@test
+fn an_eight_byte_vector_in_memory_reads_as_an_integer() {
+    let lir = M"(lir ptr 8
+sym @bits fn global
+fn @bits
+  sig (ptr) -> i64
+b0(v0: ptr):
+  v1 = load.v2i64 v0 align 0
+  v2 = vop.cast.v2i32 (v1)
+  v3 = bitcast.i64 v2
+  ret v3
+)";
+    let mut obj = Vector::<u8>::new();
+    assert(object_of(lir, tgt::axis_index("linux", false), tgt::axis_index("x86_64", true), 0, &mut obj), "the object");
+    if !cli::has_cc() {
+        return; // a C driver links it
+    }
+    let drv = "#include <stdint.h>\nint64_t bits(const int64_t *);\nint main(void) {\n  int64_t v[2] = {5, -7};\n  return bits(v) != (int64_t)0xFFFFFFF900000005ull;\n}\n";
+    assert_eq(run_native(lir, drv), 0);
+    assert_eq(run_fma(lir, drv), 0);
+}
+
+// With AVX-512, the vector homes in xmm0 to xmm15 leave the registers an instruction takes at once
+// (`vneed`), however many homes are in xmm16 and up. The body is the optimized `simd::math::hypot` of
+// two f64 lanes: ten of its values had homes in xmm4 to xmm13 across a select of three temporaries.
+@test
+fn x64_vector_homes_below_xmm16_leave_the_operands_their_registers() {
+    let lir = M"(lir ptr 8
+sym @_mm_andnot_pd fn global
+sym @_mm_fmadd_pd fn global
+sym @_mm_round_pd fn global
+sym @coeffs_f64__K data global
+sym @hypot fn global
+fn @hypot
+  sig (v2f64, v2f64) -> v2f64
+b0(v0: v2f64, v1: v2f64):
+  v2 = fconst.f64 0x8000000000000000
+  v3 = splat.v2f64 v2
+  v4 = call.v2f64 @_mm_andnot_pd(v3, v0) : (v2f64, v2f64) -> v2f64
+  v5 = call.v2f64 @_mm_andnot_pd(v3, v1) : (v2f64, v2f64) -> v2f64
+  v6 = wconst.v2f64 0x8000000000000000, 0x8000000000000000
+  v7 = fadd.v2f64 v4, v6
+  v8 = vop.max.num.first.v2f64 (v7, v5)
+  v9 = vop.min.num.first.v2f64 (v7, v5)
+  v10 = fconst.f64 0x0
+  v11 = fconst.f64 0x3ff0000000000000
+  v12 = symaddr @coeffs_f64__K
+  v13 = load.f64 v12+408 align 3 tbaa 7
+  v14 = splat.v2f64 v13
+  v15 = vop.gt.i8 (v8, v14)
+  v16 = load.f64 v12+400 align 3 tbaa 7
+  v17 = splat.v2f64 v16
+  v18 = vop.lt.i8 (v8, v17)
+  v19 = splat.v2f64 v10
+  v20 = vop.ne.i8 (v8, v19)
+  v21 = and.i8 v18, v20
+  v22 = or.i8 v15, v21
+  v23 = splat.v2f64 v11
+  v24 = zext.i32 v22
+  v25 = splat.v4i32 v24
+  v26 = wconst.v4i32 0x100000001, 0x200000002
+  v27 = and.v4i32 v25, v26
+  v28 = vcmp.eq.v4i32 v27, v26
+  v29 = bitcast.v2i64 v28
+  v30 = vsel.v2f64 v29, v8, v23
+  v31 = load.f64 v12+16 align 3 tbaa 7
+  v32 = splat.v2f64 v31
+  v33 = load.f64 v12+24 align 3 tbaa 7
+  v34 = splat.v2f64 v33
+  v35 = fmul.v2f64 v30, v34
+  v36 = vcmp.olt.v2i64 v30, v32
+  v37 = vsel.v2f64 v36, v35, v30
+  v38 = iconst.i64 52
+  v39 = iconst.i64 1023
+  v40 = bitcast.v2i64 v37
+  v41 = vop.shr_scalar.v2i64 (v40, v38)
+  v42 = bitcast.v2i64 v41
+  v43 = splat.v2i64 v39
+  v44 = sub.v2i64 v42, v43
+  v45 = iconst.i64 4843621399236968448
+  v46 = fconst.f64 0x4338000000000000
+  v47 = bitcast.v2i64 v44
+  v48 = splat.v2i64 v45
+  v49 = add.v2i64 v47, v48
+  v50 = bitcast.v2f64 v49
+  v51 = splat.v2f64 v46
+  v52 = fsub.v2f64 v50, v51
+  v53 = load.f64 v12+32 align 3 tbaa 7
+  v54 = splat.v2f64 v53
+  v55 = vsel.v2f64 v36, v54, v19
+  v56 = fsub.v2f64 v52, v55
+  v57 = iconst.i8 0
+  v58 = icmp.ne v22, v57
+  br v58, b2, b1
+b1:
+  v59 = fmul.v2f64 v8, v8
+  v60 = fneg.v2f64 v59
+  v61 = call.v2f64 @_mm_fmadd_pd(v8, v8, v60) : (v2f64, v2f64, v2f64) -> v2f64
+  v62 = fmul.v2f64 v9, v9
+  v63 = fneg.v2f64 v62
+  v64 = call.v2f64 @_mm_fmadd_pd(v9, v9, v63) : (v2f64, v2f64, v2f64) -> v2f64
+  v65 = fadd.v2f64 v59, v62
+  v66 = fsub.v2f64 v65, v59
+  v67 = fsub.v2f64 v62, v66
+  v68 = fadd.v2f64 v61, v64
+  v69 = fadd.v2f64 v67, v68
+  v70 = fadd.v2f64 v65, v69
+  v71 = fsqrt.v2f64 v70
+  jmp b11(v71)
+b2:
+  v72 = fneg.v2f64 v56
+  v73 = fconst.f64 0x3fe0000000000000
+  v74 = fconst.f64 0x4000000000000000
+  v75 = splat.v2f64 v73
+  v76 = fsub.v2f64 v72, v75
+  v77 = call.v2f64 @_mm_andnot_pd(v3, v76) : (v2f64, v2f64) -> v2f64
+  v78 = load.f64 v12+8 align 3 tbaa 7
+  v79 = splat.v2f64 v78
+  v80 = fsub.v2f64 v79, v75
+  v81 = vop.gt.i8 (v77, v80)
+  v82 = icmp.ne v81, v57
+  br v82, b4, b3
+b3:
+  v83 = fconst.f64 0x43380000000003ff
+  v84 = splat.v2f64 v83
+  v85 = fadd.v2f64 v72, v84
+  v86 = bitcast.v2i64 v85
+  v87 = vop.shl_scalar.v2i64 (v86, v38)
+  v88 = bitcast.v2f64 v87
+  v89 = fmul.v2f64 v8, v88
+  jmp b5(v89)
+b4: unlikely
+  v90 = load.f64 v12 align 3 tbaa 7
+  v91 = splat.v2f64 v90
+  v92 = splat.v2f64 v74
+  v93 = fmul.v2f64 v91, v92
+  v94 = vcmp.ogt.v2i64 v72, v93
+  v95 = vsel.v2f64 v94, v72, v93
+  v96 = load.f64 v12+8 align 3 tbaa 7
+  v97 = splat.v2f64 v96
+  v98 = fmul.v2f64 v97, v92
+  v99 = vcmp.olt.v2i64 v95, v98
+  v100 = vsel.v2f64 v99, v95, v98
+  v101 = fmul.v2f64 v100, v75
+  v102 = iconst.i32 9
+  v103 = call.v2f64 @_mm_round_pd(v101, v102) : (v2f64, i32) -> v2f64
+  v104 = vcmp.ogt.v2i64 v77, v80
+  v105 = vsel.v2f64 v104, v103, v19
+  v106 = fconst.f64 0x43380000000003ff
+  v107 = splat.v2f64 v106
+  v108 = fadd.v2f64 v105, v107
+  v109 = bitcast.v2i64 v108
+  v110 = vop.shl_scalar.v2i64 (v109, v38)
+  v111 = bitcast.v2f64 v110
+  v112 = fmul.v2f64 v8, v111
+  v113 = fsub.v2f64 v100, v105
+  v114 = fadd.v2f64 v113, v107
+  v115 = bitcast.v2i64 v114
+  v116 = vop.shl_scalar.v2i64 (v115, v38)
+  v117 = bitcast.v2f64 v116
+  v118 = fmul.v2f64 v112, v117
+  jmp b5(v118)
+b5(v119: v2f64):
+  v120 = load.f64 v12+8 align 3 tbaa 7
+  v121 = splat.v2f64 v120
+  v122 = fsub.v2f64 v121, v75
+  v123 = vop.gt.i8 (v77, v122)
+  v124 = icmp.ne v123, v57
+  br v124, b7, b6
+b6:
+  v125 = fconst.f64 0x43380000000003ff
+  v126 = splat.v2f64 v125
+  v127 = fadd.v2f64 v72, v126
+  v128 = bitcast.v2i64 v127
+  v129 = vop.shl_scalar.v2i64 (v128, v38)
+  v130 = bitcast.v2f64 v129
+  v131 = fmul.v2f64 v9, v130
+  jmp b8(v131)
+b7: unlikely
+  v132 = load.f64 v12 align 3 tbaa 7
+  v133 = splat.v2f64 v132
+  v134 = splat.v2f64 v74
+  v135 = fmul.v2f64 v133, v134
+  v136 = vcmp.ogt.v2i64 v72, v135
+  v137 = vsel.v2f64 v136, v72, v135
+  v138 = load.f64 v12+8 align 3 tbaa 7
+  v139 = splat.v2f64 v138
+  v140 = fmul.v2f64 v139, v134
+  v141 = vcmp.olt.v2i64 v137, v140
+  v142 = vsel.v2f64 v141, v137, v140
+  v143 = fmul.v2f64 v142, v75
+  v144 = iconst.i32 9
+  v145 = call.v2f64 @_mm_round_pd(v143, v144) : (v2f64, i32) -> v2f64
+  v146 = vcmp.ogt.v2i64 v77, v122
+  v147 = vsel.v2f64 v146, v145, v19
+  v148 = fconst.f64 0x43380000000003ff
+  v149 = splat.v2f64 v148
+  v150 = fadd.v2f64 v147, v149
+  v151 = bitcast.v2i64 v150
+  v152 = vop.shl_scalar.v2i64 (v151, v38)
+  v153 = bitcast.v2f64 v152
+  v154 = fmul.v2f64 v9, v153
+  v155 = fsub.v2f64 v142, v147
+  v156 = fadd.v2f64 v155, v149
+  v157 = bitcast.v2i64 v156
+  v158 = vop.shl_scalar.v2i64 (v157, v38)
+  v159 = bitcast.v2f64 v158
+  v160 = fmul.v2f64 v154, v159
+  jmp b8(v160)
+b8(v161: v2f64):
+  v162 = fmul.v2f64 v119, v119
+  v163 = fneg.v2f64 v162
+  v164 = call.v2f64 @_mm_fmadd_pd(v119, v119, v163) : (v2f64, v2f64, v2f64) -> v2f64
+  v165 = fmul.v2f64 v161, v161
+  v166 = fneg.v2f64 v165
+  v167 = call.v2f64 @_mm_fmadd_pd(v161, v161, v166) : (v2f64, v2f64, v2f64) -> v2f64
+  v168 = fadd.v2f64 v162, v165
+  v169 = fsub.v2f64 v168, v162
+  v170 = fsub.v2f64 v165, v169
+  v171 = fadd.v2f64 v164, v167
+  v172 = fadd.v2f64 v170, v171
+  v173 = fadd.v2f64 v168, v172
+  v174 = fsqrt.v2f64 v173
+  v175 = fsub.v2f64 v56, v75
+  v176 = call.v2f64 @_mm_andnot_pd(v3, v175) : (v2f64, v2f64) -> v2f64
+  v177 = load.f64 v12+8 align 3 tbaa 7
+  v178 = splat.v2f64 v177
+  v179 = fsub.v2f64 v178, v75
+  v180 = vop.gt.i8 (v176, v179)
+  v181 = icmp.ne v180, v57
+  br v181, b10, b9
+b9:
+  v182 = fconst.f64 0x43380000000003ff
+  v183 = splat.v2f64 v182
+  v184 = fadd.v2f64 v56, v183
+  v185 = bitcast.v2i64 v184
+  v186 = vop.shl_scalar.v2i64 (v185, v38)
+  v187 = bitcast.v2f64 v186
+  v188 = fmul.v2f64 v174, v187
+  jmp b11(v188)
+b10: unlikely
+  v189 = load.f64 v12 align 3 tbaa 7
+  v190 = splat.v2f64 v189
+  v191 = splat.v2f64 v74
+  v192 = fmul.v2f64 v190, v191
+  v193 = vcmp.ogt.v2i64 v56, v192
+  v194 = vsel.v2f64 v193, v56, v192
+  v195 = load.f64 v12+8 align 3 tbaa 7
+  v196 = splat.v2f64 v195
+  v197 = fmul.v2f64 v196, v191
+  v198 = vcmp.olt.v2i64 v194, v197
+  v199 = vsel.v2f64 v198, v194, v197
+  v200 = fmul.v2f64 v199, v75
+  v201 = iconst.i32 9
+  v202 = call.v2f64 @_mm_round_pd(v200, v201) : (v2f64, i32) -> v2f64
+  v203 = vcmp.ogt.v2i64 v176, v179
+  v204 = vsel.v2f64 v203, v202, v19
+  v205 = fconst.f64 0x43380000000003ff
+  v206 = splat.v2f64 v205
+  v207 = fadd.v2f64 v204, v206
+  v208 = bitcast.v2i64 v207
+  v209 = vop.shl_scalar.v2i64 (v208, v38)
+  v210 = bitcast.v2f64 v209
+  v211 = fmul.v2f64 v174, v210
+  v212 = fsub.v2f64 v199, v204
+  v213 = fadd.v2f64 v212, v206
+  v214 = bitcast.v2i64 v213
+  v215 = vop.shl_scalar.v2i64 (v214, v38)
+  v216 = bitcast.v2f64 v215
+  v217 = fmul.v2f64 v211, v216
+  jmp b11(v217)
+b11(v218: v2f64):
+  v219 = iconst.i64 9218868437227405312
+  v220 = splat.v2i64 v219
+  v221 = bitcast.v2f64 v220
+  v222 = vop.eq.i8 (v4, v221)
+  v223 = vop.eq.i8 (v5, v221)
+  v224 = or.i8 v222, v223
+  v225 = vop.ne.i8 (v0, v0)
+  v226 = vop.ne.i8 (v1, v1)
+  v227 = or.i8 v225, v226
+  v228 = fadd.v2f64 v0, v1
+  v229 = zext.i32 v227
+  v230 = splat.v4i32 v229
+  v231 = and.v4i32 v230, v26
+  v232 = vcmp.eq.v4i32 v231, v26
+  v233 = bitcast.v2i64 v232
+  v234 = vsel.v2f64 v233, v228, v218
+  v235 = zext.i32 v224
+  v236 = splat.v4i32 v235
+  v237 = and.v4i32 v236, v26
+  v238 = vcmp.eq.v4i32 v237, v26
+  v239 = bitcast.v2i64 v238
+  v240 = vsel.v2f64 v239, v221, v234
+  ret v240
+)";
+    let mut obj = Vector::<u8>::new();
+    assert(
+        object_of(
+            lir,
+            tgt::axis_index("linux", false),
+            tgt::axis_index("x86_64", true),
+            WIDE | Z512 | FMA | SSE41,
+            &mut obj,
+        ),
+        "the object",
+    );
+}
+
+// A result of two 8-byte float parts written by one store of a 16-byte vector that has no register (a
+// lane-by-lane conversion left it in memory): x86-64 loads the vector for its high half (`ret_moves`).
+@test
+fn a_memory_vector_stored_over_two_result_parts_returns() {
+    let lir = M"(lir ptr 8
+sym @pair fn global
+fn @pair
+  layout l0 size 16 align 3 [0 f64, 8 f64]
+  sig (ptr) -> l0
+b0(v0: ptr, v1: ptr):
+  v2 = load.v2i64 v0 align 0
+  v3 = vop.cast.v2f64 (v2)
+  store v3, v1 align 3
+  ret
+)";
+    let mut obj = Vector::<u8>::new();
+    assert(object_of(lir, tgt::axis_index("linux", false), tgt::axis_index("x86_64", true), 0, &mut obj), "the object");
+    if !cli::has_cc() {
+        return; // a C driver links it
+    }
+    let drv = "#include <stdint.h>\nstruct P { double a, b; };\nstruct P pair(const int64_t *);\nint main(void) {\n  int64_t v[2] = {3, 4};\n  struct P p = pair(v);\n  return p.a != 3.0 || p.b != 4.0;\n}\n";
+    assert_eq(run_native(lir, drv), 0);
+}
+
+// A body whose result goes through its caller's address and that calls a C routine (a copy of 192
+// bytes, no `call` instruction): x86-64 keeps the address in its slot, not in the register it arrives
+// in, which the routine's arguments and the routine write (`sret_keep`).
+@test
+fn a_result_address_outlives_a_routine_call() {
+    let fill = M"(lir ptr 8
+sym @fill fn global noinline
+sym @run fn global
+fn @fill
+  sig (ptr, ptr) -> v16i32
+b0(v0: ptr, v1: ptr):
+  v2 = iconst.i64 192
+  memcpy v0, v1, v2
+  v3 = load.v16i32 v1 align 0
+  ret v3
+)";
+    let run = M"(fn @run
+  sig (ptr, ptr, ptr) -> void
+b0(v0: ptr, v1: ptr, v2: ptr):
+  v3 = call.v16i32 @fill(v1, v2) : (ptr, ptr) -> v16i32
+  store v3, v0 align 0
+  ret
+)";
+    let mut obj = Vector::<u8>::new();
+    assert(object_of(fill, tgt::axis_index("linux", false), tgt::axis_index("x86_64", true), 0, &mut obj), "the object");
+    // `mov [rsp + d], rdi`: the address goes to its slot.
+    let mut stored = false;
+    for k in 0..obj.len() - 3 {
+        stored = stored || obj[k] == 0x48 && obj[k + 1] == 0x89 && (obj[k + 2] == 0x3C || obj[k + 2] == 0x7C || obj[k + 2] == 0xBC) && obj[k + 3] == 0x24;
+    }
+    assert(stored, "the result's address has no slot");
+    if !cli::has_cc() {
+        return; // a C driver links it
+    }
+    let lir = format("{}{}", fill, run);
+    let drv = M"(#include <stdint.h>
+void run(int32_t *, int32_t *, const int32_t *);
+int main(void) {
+  int32_t a[48], d[48], o[16];
+  for (int i = 0; i < 48; i++) { a[i] = i * 7 - 100; d[i] = 0; }
+  run(o, d, a);
+  for (int i = 0; i < 48; i++) if (d[i] != a[i]) return 1 + i;
+  for (int i = 0; i < 16; i++) if (o[i] != a[i]) return 60 + i;
+  return 0;
+}
+)";
+    assert_eq(run_native(&lir, drv), 0);
+}

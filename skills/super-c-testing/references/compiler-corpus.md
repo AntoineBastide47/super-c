@@ -144,7 +144,9 @@ set, `compile_std_bootstrap` and Windows run the full pipeline.
 
 `tests/harness.spc` builds each program as `main.spc` of a scratch manifest project
 (`diff_build`, `diff_run`). An option is a build flag (`--profile=release`, `--target=wasm`, `-O2`,
-`--emit-c`: the build writes the C tree only, which `c_link` builds), one argument even with spaces,
+`--emit-c`: the build writes the C tree only, which `c_link` builds; `--profile=checked`: a profile the
+project's manifest then defines, `opt-level = 3` with `overflow-checks = true`, so an optimized build
+gives a debug build's values and traps), one argument even with spaces,
 or, as `NAME=VALUE`, an environment variable of the build (`SC_BCE=0` keeps every bounds check). On
 the wasm lane each build passes `--transpiler=$SUPERC`, so the transpile step and its constant
 evaluation run in the wasm compiler under wasmtime; the program stays native, except under
@@ -224,8 +226,9 @@ without it an AVX-512 entry wider than 256 bits is not required. A run checks on
 run with fewer features checks: with `SC_SIMD_FEATURES` it skips those the baseline reaches, and
 at 512 bits those the 256-bit run reaches. The release workflow's `levels` jobs (Linux, Windows,
 one runner per level, beside the test shards) run `--filter=simd_` at `x86-64-v2` and
-`x86-64-v3` only: a hosted runner's CPU is not selectable, so no CI job runs `x86-64-v4`. A machine
-without AVX-512 checks those entries in the assembly only.
+`x86-64-v3`: a hosted runner's CPU is not selectable, so the `avx512` job runs `--filter=simd_` at
+`x86-64-v4` under Intel SDE: `SC_SDE` names the emulator command, and `diff_run` runs each program
+under it. A machine without AVX-512 and without `SC_SDE` checks those entries in the assembly only.
 
 - `tests/simd/simd_entry_test.spc` (the entry model, `tests/gen/simd_entry.spc`): every `@simd_impl`
   entry of `std/simd/backend/wasm.spc` (in the lane), `aarch64.spc` or `x86_64.spc` (on such a host), through four vector model cases of each operation that
@@ -266,20 +269,28 @@ runs), then report the model, seed, failure, reduced program and a replay line. 
 - `vector.spc`: one lane operation of `std/simd.spc` per case (`VOPS` and the rearrangements) over
   every lane type and 2, 4 or the most lanes, boundary-biased inputs (a float lane as its bits, so
   signaling NaNs reach every side), and half the cases with small values so arithmetic seldom
-  traps. One oracle in one program (`check_cases`): each case as a constant against its run time
-  (the value, or the constant's error detail equal to the run-time trap, lane included), and the run
-  time against a scalar lane loop (`rk<k>`; a trap must have the same text without its lane). A run
+  traps. The oracles of one program (`check_cases`): each case as a constant against its run time
+  (the value, or the constant's error detail equal to the run-time trap, lane included), the run
+  time against a scalar lane loop (`rk<k>`; a trap must have the same text without its lane), and
+  the same program built optimized (`--profile=checked`) and at the release profile against the debug
+  build (the release build only for the cases whose debug run gives a value: its overflows wrap),
+  for the call alone (`wk<k>`) and for the loop form (`pk<k>`, the `P` line, in every build): the
+  case over vectors loaded from slices whose result an opaque call takes whole (`lk<k>`, always
+  inlined), run twice in a loop beside six live values, so the code generator's register forms and
+  its plan under pressure compute it as a kernel would. A run
   executes every case from a start and prints to stderr, so a trap costs one more run from the next
   case, not a process per case; the program is built with the debug profile, and a trap exits with
   status 134 through a SIGABRT handler, as a crash report or core dump costs more than the run.
-  `tests/simd/simd_ops_test.spc` sweeps every operation, lane type, lane count and conversion target
-  through the same functions, in programs of at most 256 cases.
+  `tests/simd/simd_ops_test.spc` sweeps every operation, lane type, lane count (2 to the most) and
+  conversion target through the same functions, in programs of at most 256 cases. With the level
+  jobs and the `avx512` job, each case runs debug and optimized on every x86-64 level.
 
 - `math.spc`: calls of the vector math classes (`std::simd::math`, `balanced`, `fast`) on lanes drawn
   near special points (zeros, infinities, NaN, subnormal and normal extremes, exp's thresholds, the
   `Konsts` thresholds, multiples of pi/2 of either sign and the double nearest one). Oracle 0 is `const_runtime_parity` per result lane; oracle 1 compares the
   planned build with `SC_SIMD_SCALAR=1` and checks that each lane equals the same call on that lane's
-  input alone.
+  input alone. The fixed-hash programs of `tests/simd/simd_math_test.spc` also build optimized
+  (`--profile=checked`) and must print the same hashes.
 
 `tests/gen/gen_test.spc` runs seeds 1 to 3 of each model in the normal suite and the planted defect
 (`--profile=release`: the run time wraps, the constant traps), which the scalar model must find at seed

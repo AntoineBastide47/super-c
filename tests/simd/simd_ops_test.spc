@@ -1,6 +1,6 @@
 // The lane operations of std/simd.spc (the vector model, tests/gen/vector.spc): every operation over
-// every lane type and 2, 4 and the most lanes with boundary inputs, as a constant and at run time and
-// against a scalar lane loop; every conversion pair; the operators' diagnostics; vector loads and
+// every lane type and every lane count with boundary inputs, as a constant and at run time, against a
+// scalar lane loop, and in an optimized build, alone and in a loop; every conversion pair; the operators' diagnostics; vector loads and
 // stores at the bounds; the borrow rules of a store; and the generator's fixed seeds.
 import tests::gen::driver as gen;
 import tests::gen::vector as vec;
@@ -9,24 +9,30 @@ import tests::cli_harness as cli;
 import std::cpu;
 import std::cpu::detect as detect;
 
-// Both oracles over every case of the operations `ops` (every lane type, 2, 4 and the most lanes, and
-// for a conversion every target), in programs of at most 256 cases.
+// The oracles (`vec::check_cases`) over every case of the operations `ops` (every lane type and lane
+// count, and for a conversion every target), in programs of at most 256 cases.
 fn sweep(ops: []u8) {
     let mut cases = Vector::<vec::VCase>::new();
     for op in ops {
         let mut rng = gen::Rng::new(op as u64 * 7919 + 1);
         for t in 0..10u8 {
-            let most = vec::max_lanes(t);
-            for n in [2u64, 4, most] {
-                if n == 4 && most == 4 || !vec::op_ok(op, t, n) {
-                    continue;
-                }
+            // Each lane count: 2, 4, up to the most (at most 6 counts).
+            let mut n: u64 = 2;
+            while n <= vec::max_lanes(t) {
                 for u in -1..10 {
                     let mut c = vec::VCase {};
-                    if u >= 0 == vec::converts(op) && vec::draw_case(&mut rng, op, t, n, u, &mut c) {
+                    if vec::op_ok(op, t, n) && u >= 0 == vec::converts(op) && vec::draw_case(
+                        &mut rng,
+                        op,
+                        t,
+                        n,
+                        u,
+                        &mut c,
+                    ) {
                         cases.push(c);
                     }
                 }
+                n *= 2;
             }
         }
     }

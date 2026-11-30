@@ -18952,3 +18952,50 @@ b3:
         same_outcome(&b, &a, "strided", args, want, false);
     }
 }
+
+// On a 32-bit target, an unchecked gather by 64-bit index lanes loads each lane through an index cut to
+// the pointer's 32 bits (`gather_lanes`): the body verifies.
+@test
+fn unchecked_gathers_by_wide_indexes_cut_them_to_a_pointer() {
+    let src = M"(lir ptr 4
+sym @g fn global noinline
+sym @w data global
+sym @ix data global
+fn @g
+  sig (i64) -> i64
+  slot s0 size 8 align 2
+b0(v0: i64):
+  v1 = slotaddr s0
+  v2 = symaddr @w
+  v3 = iconst.i32 4
+  store v2, v1 align 2
+  store v3, v1+4 align 2
+  v4 = symaddr @ix
+  v5 = load.v2i64 v4 align 3
+  v6 = iconst.i8 -1
+  v7 = iconst.i64 -1
+  v8 = splat.v2i64 v7
+  v9 = vop.gather_unchecked.v2i64 (v1, v5, v6, v8)
+  v10 = vextract.0.i64 v9
+  v11 = vextract.1.i64 v9
+  v12 = xor.i64 v10, v11
+  v13 = add.i64 v12, v0
+  ret v13
+data @w size 32 align 3 bytes 03000000200701003d0e02005a150300771c040094230500b12a0600ce310700
+data @ix size 16 align 3 bytes 03000000000000000100000000000000
+)";
+    let mut err = String::new();
+    for ins in [true, false] {
+        let mut after = lparse::parse(src, &mut err).unwrap();
+        after.cpu.vector = 16;
+        after.vops = VOPS_ALL;
+        after.lane_insert = ins;
+        let none = Vector::<bool>::new();
+        lrun::optimize(&mut after, &none, lopt::Config { inline: il::SPEED, loops: NO_LOOPS });
+        let mut v = verify::Verifier::new();
+        let gb = after.syms[after.find_symbol("g") as usize].def;
+        assert(v.check(&after, "g", &after.bodies[gb as usize]), v.err.as_str());
+        let t = text_of(&after, "g");
+        assert(!t.contains("gather_unchecked") && t.contains("trunc.i32"), t.as_str());
+    }
+}

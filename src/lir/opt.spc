@@ -428,6 +428,16 @@ pub(package) struct Opt {
     insrc: Vector<u32>, // the block each of those edges leaves
     nxt: Vector<u32>, // per block, the block that continues it (NONE: none)
     sread: Vector<bool>, // per slot, whether it is read (`slot_reads`)
+    strk: Vector<bool>, // per slot, whether each use of its address is an access `slot_reads` places
+    suse: Vector<SlotUse>, // those accesses in block order, then (`path_dead`) by slot in `sbuf`
+    sbuf: Vector<SlotUse>,
+    splaced: bool, // whether `suse` has an access of an instruction the walk moved or made
+    sat: Vector<u32>, // per slot, the range of `sbuf` of its accesses
+    sbnd: Vector<u32>, // the ends of the accesses of `path_dead`'s slot, in order: a cell lies between two
+    sgen: Vector<u64>, // per block, the cells of `path_dead`'s slot it reads before it writes them
+    skill: Vector<u64>, // per block, the cells it writes before it reads them
+    sout: Vector<u64>, // per block, the cells a path from its end reads before it writes them
+    sliv: Vector<u64>, // the cells read after the place `path_dead` is at
     sused: Vector<u32>, // per slot, NONE when no emitted instruction takes its address (`emit`), else its new number
     done_pool: Vector<bool>, // per pool word, whether it is renumbered
     pmap: Vector<u32>, // per block parameter, its new number
@@ -508,6 +518,33 @@ pub(package) struct Config {
 }
 
 extend Config as Copy {}
+
+// An access of a slot whose accesses `Opt::slot_reads` follows (`Opt.strk`): instruction `inst`, at place
+// `at` of block `blk` (twice its index in the block plus 1; even for an instruction the walk put before
+// that one), reads bytes `lo` to `hi` of slot `slot` (SU_READ), writes them all (SU_WRITE), or writes
+// bytes of the slot it does not name (SU_WEAK).
+struct SlotUse {
+    pub(package) slot: u32,
+    pub(package) inst: u32,
+    pub(package) blk: u32,
+    pub(package) at: u32,
+    pub(package) lo: u32,
+    pub(package) hi: u32,
+    pub(package) kind: u8,
+}
+
+extend SlotUse as Copy {}
+
+const SU_READ: u8 = 0;
+const SU_WRITE: u8 = 1;
+const SU_WEAK: u8 = 2;
+// `SlotUse.at` of an instruction another visit places (`Opt::slot_reads`).
+const SU_LISTED: u32 = 0xFFFFFFFE;
+// `Opt::path_dead` follows the cells of several slots at once, CELLS_BATCH at most (8 words per block)
+// unless one slot has more; a table of more than CELLS_WORDS words (32 MiB) is not made: that slot's
+// accesses then count for the whole slot.
+const CELLS_BATCH: u32 = 512;
+const CELLS_WORDS: usize = 1 << 22;
 
 // A write into private memory whose address does not escape: bytes `off` to `end` of `slot` (`Opt.sbase`),
 // by store `inst` in block `blk` (NONE: a copy or a fill), by copy `copy` (NONE: a store or a fill), or by
@@ -734,6 +771,16 @@ extend Opt {
             insrc: Vector::<u32>::new(),
             nxt: Vector::<u32>::new(),
             sread: Vector::<bool>::new(),
+            strk: Vector::<bool>::new(),
+            suse: Vector::<SlotUse>::new(),
+            sbuf: Vector::<SlotUse>::new(),
+            splaced: false,
+            sat: Vector::<u32>::new(),
+            sbnd: Vector::<u32>::new(),
+            sgen: Vector::<u64>::new(),
+            skill: Vector::<u64>::new(),
+            sout: Vector::<u64>::new(),
+            sliv: Vector::<u64>::new(),
             sused: Vector::<u32>::new(),
             done_pool: Vector::<bool>::new(),
             prepl: Vector::<u32>::new(),
@@ -1017,7 +1064,7 @@ extend Opt {
             }
         }
         if any {
-            self.rebuild(b);
+            self.rebuild(pk, b);
         }
         return any;
     }
@@ -1120,7 +1167,7 @@ extend Opt {
             any = any || n1 != n0;
         }
         if any {
-            self.rebuild(b);
+            self.rebuild(pk, b);
         }
         return any;
     }
@@ -1443,7 +1490,7 @@ extend Opt {
         self.forget();
         self.tables(pk, b, K_GRAPH);
         self.fresh(b);
-        self.rebuild(b);
+        self.rebuild(pk, b);
         self.forget();
     }
 
@@ -1496,12 +1543,17 @@ extend Opt {
         self.tables(pk, b, K_SLOTS);
         self.wait_copies = !light && self.promote && b.slots.len() != 0;
         self.waited = false;
-        let mut changed = self.walk(pk, b) || force || threaded || entered || self.unused_call(b);
+        // A walk that changed nothing may still leave a write no path reads (`dead_writes`): the rebuild
+        // drops it.
+        let mut changed = self.walk(pk, b) || force || threaded || entered || self.unused_call(b) || self.dead_writes(
+            pk,
+            b,
+        );
         if entered {
             self.unenter(b);
         }
         if changed {
-            self.rebuild(b);
+            self.rebuild(pk, b);
         }
         // The by-value aggregate parameters a loop writes, once the walk forwarded the parameters an inlined
         // body's entry takes (their uses are then their own): slots (`param_slots`), whose addresses one
@@ -1510,7 +1562,7 @@ extend Opt {
             self.tables(pk, b, K_SLOTS);
             self.wait_copies = !light && self.promote;
             let _ = self.walk(pk, b);
-            self.rebuild(b);
+            self.rebuild(pk, b);
             changed = true;
         }
         // The walks from here on make the copies loads and stores; one runs when a copy waited.
@@ -1572,7 +1624,7 @@ extend Opt {
         let _ = self.thread(pk, b);
         self.tables(pk, b, K_SLOTS);
         let _ = self.walk(pk, b);
-        self.rebuild(b);
+        self.rebuild(pk, b);
         let _ = self.thread_rounds(pk, b);
         let _ = self.rewalk(pk, b);
         let _ = self.settle(pk, b);
@@ -1590,7 +1642,7 @@ extend Opt {
         for _ in 0..2 {
             self.tables(pk, b, K_SLOTS);
             let _ = self.walk(pk, b);
-            self.rebuild(b);
+            self.rebuild(pk, b);
         }
         return true;
     }
@@ -1608,7 +1660,7 @@ extend Opt {
         self.rethru = false;
         self.tables(pk, b, K_SLOTS);
         let _ = self.walk(pk, b);
-        self.rebuild(b);
+        self.rebuild(pk, b);
         // Two checks into one failure block that only that walk made one branch (`merge_exits`): once
         // more, with the preheaders `bound_min` puts the one bound in, the form the loop transforms read.
         if self.exits {
@@ -1619,7 +1671,7 @@ extend Opt {
             if entered {
                 self.unenter(b);
             }
-            self.rebuild(b);
+            self.rebuild(pk, b);
         }
         // A block this rebuild left with one predecessor (`merged`; the sides of a choice of two loads
         // become one): one more walk forwards its parameters, and the rebuild joins it to that predecessor,
@@ -1627,7 +1679,7 @@ extend Opt {
         if self.merged {
             self.tables(pk, b, K_SLOTS);
             let _ = self.walk(pk, b);
-            self.rebuild(b);
+            self.rebuild(pk, b);
         }
         return true;
     }
@@ -1640,7 +1692,7 @@ extend Opt {
         while round < THREAD_ROUNDS && self.thread(pk, b) {
             self.tables(pk, b, K_SLOTS);
             let _ = self.walk(pk, b);
-            self.rebuild(b);
+            self.rebuild(pk, b);
             round += 1;
         }
         return round != 0;
@@ -1745,7 +1797,7 @@ extend Opt {
         self.pre.extend_copy(&self.slp.pre);
         self.hoisted.extend_copy(&self.slp.tail);
         self.slp_done(own);
-        self.rebuild(b);
+        self.rebuild(pk, b);
         let _ = self.run(pk, b, true);
         if self.weigh(pk, b) >= before {
             self.snap = replace(b, saved);
@@ -12751,8 +12803,12 @@ extend Opt {
                     i,
                     Inst { op: O_VEXTRACT, ty: it, aux: (c * cl + j) as u16, a: ix, b: VNONE, c: VNONE },
                 );
+                // The index at the size of a pointer: a narrower lane zero-extends, a wider one counts
+                // modulo the address size.
                 let z = if type_bytes(it, pk.ptr_bytes) < pk.ptr_bytes {
                     self.before(b, k, i, Inst { op: O_ZEXT, ty: pi, aux: 0, a: e, b: VNONE, c: VNONE })
+                } else if type_bytes(it, pk.ptr_bytes) > pk.ptr_bytes {
+                    self.before(b, k, i, Inst { op: O_TRUNC, ty: pi, aux: 0, a: e, b: VNONE, c: VNONE })
                 } else {
                     e
                 };
@@ -17146,22 +17202,10 @@ extend Opt {
 
     // ---- The rebuild -----------------------------------------------------------------------------------
 
-    // The body without what the entry no longer reaches, what was replaced, and the pure instructions and
-    // block parameters nothing uses (an edge argument is a use only for a parameter that stays); a block
-    // whose one predecessor jumps to it continues that block; each moved instruction at the end of its
-    // new block before the terminator, in the order they moved; every block, parameter and value
-    // renumbered. No operand names a replaced value: the walk visits a definition before its uses.
-    fn rebuild(self: &mut Self, b: &mut Body) {
-        self.kept = K_NONE;
-        let ni = b.insts.len();
+    // `bmap` (`reach`), and the edges into each reached block (`in_at` ranges of `ins`, `insrc`).
+    fn edges_in(self: &mut Self, b: &Body) {
         let nb = b.blocks.len();
-        // The walk's removable calls (`nofx`) hold for this rebuild alone: another runs on renumbered
-        // instructions.
-        let mut nofx = replace(&mut self.nofx, Vector::<bool>::new());
-        let npar = b.params.len();
-        fill(&mut self.sused, b.slots.len(), NONE);
         self.reach(b);
-        // The edges into each reached block (`into_at` ranges of `ins`), and its predecessor count.
         fill(&mut self.in_at, nb + 1, 0);
         for k in 0..nb {
             if self.bmap[k] != NONE {
@@ -17188,16 +17232,44 @@ extend Opt {
                 }
             }
         }
+    }
+
+    // Whether body `b`, which the walk left as it was, has a write into a slot that no path reads
+    // (`path_dead`): the rebuild then runs and drops it.
+    fn dead_writes(self: &mut Self, pk: &Package, b: &Body) bool {
+        if b.slots.len() == 0 {
+            return false;
+        }
+        self.edges_in(b);
+        fill(&mut self.live, b.insts.len() + b.params.len(), false);
+        return self.slot_reads(pk, b);
+    }
+
+    // The body without what the entry no longer reaches, what was replaced, and the pure instructions and
+    // block parameters nothing uses (an edge argument is a use only for a parameter that stays); a block
+    // whose one predecessor jumps to it continues that block; each moved instruction at the end of its
+    // new block before the terminator, in the order they moved; every block, parameter and value
+    // renumbered. No operand names a replaced value: the walk visits a definition before its uses.
+    fn rebuild(self: &mut Self, pk: &Package, b: &mut Body) {
+        self.kept = K_NONE;
+        let ni = b.insts.len();
+        let nb = b.blocks.len();
+        // The walk's removable calls (`nofx`) hold for this rebuild alone: another runs on renumbered
+        // instructions.
+        let mut nofx = replace(&mut self.nofx, Vector::<bool>::new());
+        let npar = b.params.len();
+        fill(&mut self.sused, b.slots.len(), NONE);
+        self.edges_in(b);
         // Liveness over instructions and parameters: what has an effect in a reached block (and the entry
         // block's parameters, the signature's), then what it uses; a parameter that stays keeps its
         // edges' arguments.
         fill(&mut self.live, ni + npar, false);
+        let _ = self.slot_reads(pk, b);
         self.work.truncate(0);
         let e0 = b.blocks[0];
         for q in e0.param_start..e0.param_start + e0.param_len as u32 {
             self.mark(ni as u32 + q);
         }
-        self.slot_reads(b);
         for k in 0..nb {
             if self.bmap[k] == NONE {
                 continue;
@@ -17219,7 +17291,10 @@ extend Opt {
                 self.hoisted[q - self.pre.len()] as u32
             };
             let t = b.insts[v as usize];
-            if self.bmap[self.blk_of[v as usize] as usize] != NONE && !droppable(t) && !self.dead_store(b, t) {
+            if self.bmap[self.blk_of[v as usize] as usize] != NONE && self.repl[v as usize] == VNONE && !droppable(t) && !self.dead_store(
+                b,
+                t,
+            ) {
                 self.mark(v);
             }
         }
@@ -17511,11 +17586,26 @@ extend Opt {
     // `sread`: per slot, whether a reached instruction reads it or takes its address further than a store
     // or a fill into it. The instructions the walk made sit past every block (`hoisted`, and `pre`
     // before an instruction): a diamond's select may take a slot's address on to a call, a copy's load
-    // reads its source.
-    fn slot_reads(self: &mut Self, b: &Body) {
+    // reads its source. Then the writes no path reads go (`path_dead`; whether any did): `strk` and
+    // `suse` hold the accesses of each slot whose every access has a place in a block. An instruction
+    // the walk moved has the place of its list (`live` marks the listed ones for this walk, then is
+    // clear again): a hoisted one before its block's terminator, one of `pre` before its instruction.
+    fn slot_reads(self: &mut Self, pk: &Package, b: &Body) bool {
         fill(&mut self.sread, b.slots.len(), false);
         if b.slots.len() == 0 {
-            return;
+            return false;
+        }
+        self.strk.truncate(0);
+        for s in 0..b.slots.len() {
+            self.strk.push(b.slots[s].size != 0);
+        }
+        self.suse.truncate(0);
+        self.splaced = false;
+        for q in 0..self.hoisted.len() {
+            self.live[(self.hoisted[q] as u32) as usize] = true;
+        }
+        for q in 0..self.pre.len() {
+            self.live[(self.pre[q] as u32) as usize] = true;
         }
         for k in 0..b.blocks.len() {
             if self.bmap[k] == NONE {
@@ -17523,24 +17613,47 @@ extend Opt {
             }
             let bk = b.blocks[k];
             for i in bk.start..bk.start + bk.len {
-                self.slot_reads_of(b, i);
+                // A moved instruction no list places has no place.
+                let at = if !self.moved[i as usize] {
+                    2 * (i - bk.start) + 1
+                } else if self.live[i as usize] {
+                    SU_LISTED
+                } else {
+                    NONE
+                };
+                self.slot_reads_of(pk, b, k as u32, at, i);
             }
         }
         for q in 0..self.hoisted.len() {
-            if self.bmap[(self.hoisted[q] >> 32) as usize] != NONE {
-                self.slot_reads_of(b, self.hoisted[q] as u32);
+            let k = (self.hoisted[q] >> 32) as u32;
+            self.live[(self.hoisted[q] as u32) as usize] = false;
+            if self.bmap[k as usize] != NONE {
+                self.slot_reads_of(pk, b, k, 2 * (b.blocks[k as usize].len - 1), self.hoisted[q] as u32);
             }
         }
         for q in 0..self.pre.len() {
             let v = self.pre[q] as u32;
+            self.live[v as usize] = false;
             if self.bmap[self.blk_of[v as usize] as usize] != NONE {
-                self.slot_reads_of(b, v);
+                // Before instruction `j` of its block, the terminator not among them (the rebuild puts
+                // the hoisted ones there).
+                let j = (self.pre[q] >> 32) as u32;
+                let k = self.blk_of[j as usize];
+                let bk = b.blocks[k as usize];
+                let at = if j >= bk.start && j + 1 < bk.start + bk.len {
+                    2 * (j - bk.start)
+                } else {
+                    NONE
+                };
+                self.slot_reads_of(pk, b, k, at, v);
             }
         }
+        return self.suse.len() != 0 && self.path_dead(b);
     }
 
-    // `slot_reads` of instruction `i`, unless the walk replaced it.
-    fn slot_reads_of(self: &mut Self, b: &Body, i: u32) {
+    // `slot_reads` of instruction `i`, at place `at` of block `k` (`SlotUse.at`; NONE: it has no place;
+    // SU_LISTED: another visit places it), unless the walk replaced it.
+    fn slot_reads_of(self: &mut Self, pk: &Package, b: &Body, k: u32, at: u32, i: u32) {
         let t = b.insts[i as usize];
         if self.repl[i as usize] != VNONE {
             return;
@@ -17548,14 +17661,311 @@ extend Opt {
         lv::uses_edges(b, t, &mut self.uses);
         for u in 0..self.uses.len() {
             let v = self.uses[u];
-            if (v & (VPARAM | VFLAG)) != 0 || b.insts[v as usize].op != O_SLOTADDR {
+            if (v & (VPARAM | VFLAG)) != 0 {
                 continue;
             }
-            let into = (t.op == O_STORE || t.op == O_MEMSET || t.op == O_MEMCPY) && t.a == v && t.b != v && (t.op == O_STORE || t.c != v);
-            if !into {
-                self.sread[b.insts[v as usize].a as usize] = true;
+            let d = b.insts[v as usize].op;
+            if d != O_SLOTADDR && d != O_PTRADD {
+                continue;
+            }
+            // An offset from a parameter or from another instruction's result is no slot's address.
+            let r = b.insts[v as usize].a;
+            if d == O_PTRADD && ((r & (VPARAM | VFLAG)) != 0 || b.insts[r as usize].op != O_SLOTADDR && b.insts[r as usize].op != O_PTRADD) {
+                continue;
+            }
+            if d == O_SLOTADDR {
+                let into = (t.op == O_STORE || t.op == O_MEMSET || t.op == O_MEMCPY) && t.a == v && t.b != v && (t.op == O_STORE || t.c != v);
+                if !into {
+                    self.sread[b.insts[v as usize].a as usize] = true;
+                }
+            }
+            if at == SU_LISTED {
+                continue;
+            }
+            let (s, off, exact) = if d == O_SLOTADDR {
+                (r, 0i64, true)
+            } else {
+                slot_at(pk, b, v)
+            };
+            if s != NONE && self.strk[s as usize] {
+                self.slot_use(pk, b, k, at, i, v, s, off, exact);
             }
         }
+    }
+
+    // The access instruction `i`, at place `at` of block `k`, makes of slot `s` through address `v`
+    // (`slot_at`: `off` bytes into it when `exact`), onto `suse`: a load's or a store's of the bytes of its
+    // type, a fill's or a copy's of a constant count of bytes, the read of a vector access of the slice the
+    // slot holds (`header_read`) or of a call that only reads its argument (`lends`); an access of bytes
+    // it does not name (an index that is no constant, a count that is none, a copy within the slot) reads
+    // the whole slot or writes some of it (SU_WEAK). A `ptradd` of the address is no access. Any other
+    // use, a volatile write, or an instruction without a place: the slot's accesses have no order (`strk`).
+    fn slot_use(
+        self: &mut Self,
+        pk: &Package,
+        b: &Body,
+        k: u32,
+        at: u32,
+        i: u32,
+        v: Value,
+        s: u32,
+        off: i64,
+        exact: bool,
+    ) {
+        let t = b.insts[i as usize];
+        let size = b.slots[s as usize].size as i64;
+        let dst = t.a == v;
+        let src = t.op == O_MEMCPY && t.b == v;
+        let mut lo: i64 = off;
+        let mut hi: i64 = -1;
+        let mut kind = SU_READ;
+        let mut ok = true;
+        if t.op == O_PTRADD && dst && t.b != v {
+            return;
+        }
+        if t.op == O_LOAD && dst {
+            lo += t.c as i32;
+            hi = lo + type_bytes(t.ty, pk.ptr_bytes) as i64;
+        } else if t.op == O_STORE && dst && t.b != v && (t.aux & MEM_VOLATILE) == 0 {
+            lo += t.c as i32;
+            hi = lo + type_bytes(b.type_of(t.b), pk.ptr_bytes) as i64;
+            kind = SU_WRITE;
+        } else if (t.op == O_MEMCPY || t.op == O_MEMSET) && t.c != v && (dst || src) && (t.op == O_MEMCPY || t.b != v) {
+            let c = int_bits(b, t.c);
+            if c.is_some() && c.unwrap() < 1u64 << 31 {
+                hi = lo + c.unwrap() as i64;
+            }
+            // A copy from the slot reads; one into it from the same slot writes bytes it may read first.
+            if !src {
+                kind = ast::pick(t.op == O_MEMCPY && slot_at(pk, b, t.b).0 == s, SU_WEAK, SU_WRITE);
+                ok = t.op == O_MEMSET || (t.aux & MEM_VOLATILE) == 0;
+            }
+        } else if !(t.op == O_VOP && header_read(b, t, v) || lends(pk, b, t, v)) {
+            ok = false;
+        }
+        if !ok || at == NONE {
+            self.strk[s as usize] = false;
+            return;
+        }
+        if !exact || lo < 0 || hi <= lo || hi > size {
+            lo = 0;
+            hi = size;
+            kind = ast::pick(kind == SU_READ, SU_READ, SU_WEAK);
+        }
+        self.splaced = self.splaced || (at & 1) == 0;
+        self.suse.push(SlotUse { slot: s, inst: i, blk: k, at: at, lo: lo as u32, hi: hi as u32, kind: kind });
+    }
+
+    // The stores, fills and copies into a slot that no path reads: `repl` DROPPED for each write of bytes
+    // that every path from it writes again, or leaves the body, before it reads one of them (the address
+    // of a slot with `strk` goes nowhere else: its memory ends with the body). Whether any went. A
+    // backward liveness over the reached blocks (`cells_flow`) of the slots' cells: the bytes between two
+    // ends of a slot's accesses (`sbnd`), so an access covers whole cells and a slot of any size has at
+    // most twice its accesses and one. The slots' cells lie side by side, a batch at a time.
+    fn path_dead(self: &mut Self, b: &Body) bool {
+        let ns = b.slots.len();
+        let nb = b.blocks.len();
+        // Only a slot that is read and written has a write to weigh (one never read goes whole,
+        // `dead_store`).
+        fill(&mut self.sat, ns + 1, 0);
+        for q in 0..self.suse.len() {
+            let u = self.suse[q];
+            if u.kind != SU_READ && self.strk[u.slot as usize] && self.sread[u.slot as usize] {
+                self.sat[u.slot as usize + 1] = 1;
+            }
+        }
+        let mut any = false;
+        for s in 0..ns {
+            self.strk[s] = self.sat[s + 1] != 0;
+            any = any || self.strk[s];
+            self.sat[s + 1] = 0;
+        }
+        if !any {
+            return false;
+        }
+        // Their accesses by slot, in block order: a counting sort.
+        for q in 0..self.suse.len() {
+            self.sat[self.suse[q].slot as usize + 1] += self.strk[self.suse[q].slot as usize] as u32;
+        }
+        for s in 0..ns {
+            self.sat[s + 1] += self.sat[s];
+        }
+        self.sbuf.truncate(0);
+        for _ in 0..self.sat[ns] {
+            self.sbuf.push(self.suse[0]);
+        }
+        for q in 0..self.suse.len() {
+            let u = self.suse[q];
+            if self.strk[u.slot as usize] {
+                self.sbuf[self.sat[u.slot as usize] as usize] = u;
+                self.sat[u.slot as usize] += 1;
+            }
+        }
+        let mut dropped = false;
+        // The batch so far: the accesses from `qa` on, `cells` cells.
+        let mut qa: usize = 0;
+        let mut cells: u32 = 0;
+        // Each range's start is the end the sort left in the slot before.
+        for s in 0..ns {
+            let q0 = if s == 0 {
+                0
+            } else {
+                self.sat[s - 1] as usize
+            };
+            let q1 = self.sat[s] as usize;
+            if q0 == q1 {
+                continue;
+            }
+            // The moved instructions' accesses came last: each goes to its place, by block then by place.
+            // An insertion sort: the others are in order.
+            if self.splaced {
+                for q in q0 + 1..q1 {
+                    let u = self.sbuf[q];
+                    let mut x = q;
+                    // Each step moves one entry up: at most the range.
+                    while x > q0 && (self.sbuf[x - 1].blk > u.blk || self.sbuf[x - 1].blk == u.blk && self.sbuf[x - 1].at > u.at) {
+                        self.sbuf[x] = self.sbuf[x - 1];
+                        x -= 1;
+                    }
+                    self.sbuf[x] = u;
+                }
+            }
+            self.sbnd.truncate(0);
+            self.sbnd.push(0);
+            self.sbnd.push(b.slots[s].size);
+            for q in q0..q1 {
+                self.sbnd.push(self.sbuf[q].lo);
+                self.sbnd.push(self.sbuf[q].hi);
+            }
+            self.sbnd.sort();
+            let mut nc: usize = 1;
+            for q in 1..self.sbnd.len() {
+                if self.sbnd[q] != self.sbnd[nc - 1] {
+                    self.sbnd[nc] = self.sbnd[q];
+                    nc += 1;
+                }
+            }
+            self.sbnd.truncate(nc);
+            let whole = nb * ((nc + 62) / 64) > CELLS_WORDS;
+            let n = ast::pick(whole, 1u32, nc as u32 - 1);
+            if cells != 0 && cells + n > CELLS_BATCH {
+                dropped = self.cells_flow(nb, qa, q0, cells) || dropped;
+                qa = q0;
+                cells = 0;
+            }
+            // Each access from here on names its cells of the batch.
+            for q in q0..q1 {
+                let mut u = self.sbuf[q];
+                if whole {
+                    u.kind = ast::pick(u.kind == SU_READ, SU_READ, SU_WEAK);
+                    u.lo = cells;
+                    u.hi = cells + 1;
+                } else {
+                    u.lo = cells + cell_of(&self.sbnd, u.lo);
+                    u.hi = cells + cell_of(&self.sbnd, u.hi);
+                }
+                self.sbuf[q] = u;
+            }
+            cells += n;
+        }
+        return self.cells_flow(nb, qa, self.sbuf.len(), cells) || dropped;
+    }
+
+    // `path_dead` for the accesses `qa` up to `qb` of `sbuf`, which name `cells` cells (`SlotUse.lo`, `hi`):
+    // `sout` grows from the blocks that read (`sgen`) through the edges into each (`ins`), past no block
+    // that writes the cells first (`skill`); then each write of cells nothing reads after it goes.
+    fn cells_flow(self: &mut Self, nb: usize, qa: usize, qb: usize, cells: u32) bool {
+        // `w` words of cells per block; the tables are zero between two calls.
+        let w = (cells as usize + 63) / 64;
+        if self.sout.len() < nb * w {
+            fill(&mut self.sgen, nb * w, 0);
+            fill(&mut self.skill, nb * w, 0);
+            fill(&mut self.sout, nb * w, 0);
+        }
+        fill(&mut self.sliv, w, 0);
+        // Per slot and block, from its last access back: what it reads before it writes, and the reverse.
+        for x in 0..qb - qa {
+            let u = self.sbuf[qb - 1 - x];
+            let at = u.blk as usize * w;
+            if u.kind == SU_WRITE {
+                cells_set(&mut self.skill, at, u.lo, u.hi);
+                cells_clear(&mut self.sgen, at, u.lo, u.hi);
+            } else if u.kind == SU_READ {
+                cells_set(&mut self.sgen, at, u.lo, u.hi);
+                cells_clear(&mut self.skill, at, u.lo, u.hi);
+            }
+        }
+        // `work` is a queue: a block enters when a cell joins its `sout`, at most once per cell, and at
+        // first once per slot that reads in it.
+        self.work.truncate(0);
+        for q in qa..qb {
+            let u = self.sbuf[q];
+            if (q == qa || self.sbuf[q - 1].blk != u.blk || self.sbuf[q - 1].slot != u.slot) && cells_any(
+                &self.sgen,
+                u.blk as usize * w,
+                0,
+                cells,
+            ) {
+                self.work.push(u.blk);
+            }
+        }
+        let mut h: usize = 0;
+        while h < self.work.len() {
+            let k = self.work[h] as usize;
+            h += 1;
+            for j in 0..w {
+                self.sliv[j] = self.sgen[k * w + j] | self.sout[k * w + j] & ~self.skill[k * w + j];
+            }
+            for e in self.in_at[k]..self.in_at[k + 1] {
+                let p = self.insrc[e as usize] as usize;
+                let mut grew = false;
+                for j in 0..w {
+                    grew = grew || (self.sliv[j] & ~self.sout[p * w + j]) != 0;
+                    self.sout[p * w + j] |= self.sliv[j];
+                }
+                if grew {
+                    self.work.push(p as u32);
+                }
+            }
+        }
+        // From each block's last access of a slot back: a write of cells nothing reads after it goes.
+        let mut dropped = false;
+        for x in 0..qb - qa {
+            let q = qb - 1 - x;
+            let u = self.sbuf[q];
+            if x == 0 || self.sbuf[q + 1].blk != u.blk || self.sbuf[q + 1].slot != u.slot {
+                for j in 0..w {
+                    self.sliv[j] = self.sout[u.blk as usize * w + j];
+                }
+            }
+            if u.kind == SU_READ {
+                cells_set(&mut self.sliv, 0, u.lo, u.hi);
+                continue;
+            }
+            if !cells_any(&self.sliv, 0, u.lo, u.hi) {
+                self.repl[u.inst as usize] = DROPPED;
+                dropped = true;
+            }
+            if u.kind == SU_WRITE {
+                cells_clear(&mut self.sliv, 0, u.lo, u.hi);
+            }
+        }
+        // The tables back to zero.
+        for q in qa..qb {
+            let k = self.sbuf[q].blk as usize;
+            if q == qa || self.sbuf[q - 1].blk as usize != k {
+                for j in 0..w {
+                    self.sgen[k * w + j] = 0;
+                    self.skill[k * w + j] = 0;
+                }
+            }
+        }
+        for q in 0..self.work.len() {
+            for j in 0..w {
+                self.sout[self.work[q] as usize * w + j] = 0;
+            }
+        }
+        return dropped;
     }
 
     // Whether `t` of `b` stores, fills or copies into a slot nothing reads (`sread`), not volatile.
@@ -19414,6 +19824,103 @@ pub(package) const fn call_target(p: &Package, b: &Body, t: Inst) u32 {
 
 // Whether `t` has no effect but its value: dropped when nothing uses it. A lane-wise comparison of vectors
 // into mask bits and an integer lane sum (which wraps) trap in no lane.
+// The slot address value `v` of `b` points into, the constant offset into it, and whether the offset is
+// that constant (no index that is none on the way): through the `ptradd`s that derive `v`. NONE for an
+// address of no slot.
+const fn slot_at(pk: &Package, b: &Body, v: Value) (u32, i64, bool) {
+    // The root first: most addresses derive from no slot. Each step goes one address up.
+    let mut x = v;
+    for _ in 0..b.insts.len() {
+        if (x & (VPARAM | VFLAG)) != 0 || b.insts[x as usize].op != O_PTRADD {
+            break;
+        }
+        x = b.insts[x as usize].a;
+    }
+    if (x & (VPARAM | VFLAG)) != 0 || b.insts[x as usize].op != O_SLOTADDR {
+        return (NONE, 0, false);
+    }
+    x = v;
+    let mut off: i128 = 0;
+    let mut exact = true;
+    // Each step goes one address up: at most the instruction count.
+    for _ in 0..b.insts.len() {
+        if (x & (VPARAM | VFLAG)) != 0 {
+            break;
+        }
+        let t = b.insts[x as usize];
+        if t.op == O_SLOTADDR {
+            exact = exact && off >= 0 && off <= 0x7FFFFFFF;
+            return (t.a, ast::pick(exact, off as i64, 0i64), exact);
+        }
+        if t.op != O_PTRADD {
+            break;
+        }
+        if t.b != VNONE {
+            let ix = int_bits(b, t.b);
+            if ix.is_some() {
+                off += sign_extend(ix.unwrap(), type_bits(b.type_of(t.b), pk.ptr_bytes)) as i128 * scale_of(t);
+            } else {
+                exact = false;
+            }
+        }
+        off += t.c as i32;
+        x = t.a;
+    }
+    return (NONE, 0, false);
+}
+
+// The cell of `Opt::path_dead` that starts at byte `x`, one of the ends `bnd` holds in order.
+const fn cell_of(bnd: &Vector<u32>, x: u32) u32 {
+    let mut lo: usize = 0;
+    let mut hi = bnd.len();
+    // A binary search: each step halves the range.
+    while lo + 1 < hi {
+        let mid = (lo + hi) / 2;
+        if bnd[mid] <= x {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    return lo as u32;
+}
+
+// The bits `c0` up to `c1` of word `j` of a table of cells.
+const fn cells_mask(j: usize, c0: u32, c1: u32) u64 {
+    let lo = (c0 as usize).max(64 * j) - 64 * j;
+    let hi = (c1 as usize).min(64 * j + 64) - 64 * j;
+    return ~0u64 >> (64 - (hi - lo)) as u64 << lo as u64;
+}
+
+// Cells `c0` up to `c1` of the table of `v` at `at`: set.
+const fn cells_set(v: &mut Vector<u64>, at: usize, c0: u32, c1: u32) {
+    if c0 < c1 {
+        for j in c0 as usize / 64..(c1 as usize + 63) / 64 {
+            v[at + j] |= cells_mask(j, c0, c1);
+        }
+    }
+}
+
+// Cells `c0` up to `c1` of the table of `v` at `at`: cleared.
+const fn cells_clear(v: &mut Vector<u64>, at: usize, c0: u32, c1: u32) {
+    if c0 < c1 {
+        for j in c0 as usize / 64..(c1 as usize + 63) / 64 {
+            v[at + j] &= ~cells_mask(j, c0, c1);
+        }
+    }
+}
+
+// Whether one of cells `c0` up to `c1` of the table of `v` at `at` is set.
+const fn cells_any(v: &Vector<u64>, at: usize, c0: u32, c1: u32) bool {
+    let mut any = false;
+    if c0 < c1 {
+        for j in c0 as usize / 64..(c1 as usize + 63) / 64 {
+            any = any || (v[at + j] & cells_mask(j, c0, c1)) != 0;
+        }
+    }
+    return any;
+}
+
 const fn droppable(t: Inst) bool {
     let code = (t.aux & VOP_CODE) as u32;
     let cmp = code >= core::OP_SIMD + core::SIMD_CMP_EQ as u32 && code <= core::OP_SIMD + core::SIMD_CMP_GE as u32;
@@ -24894,7 +25401,7 @@ extend Opt {
         self.forget();
         self.tables(pk, &c, K_GRAPH);
         self.fresh(&c);
-        self.rebuild(&mut c);
+        self.rebuild(pk, &mut c);
         self.forget();
         return c;
     }

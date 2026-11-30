@@ -95,6 +95,52 @@ const JT_CODE: u32 = 0x80000000;
 const DIV_REACH: u32 = 8;
 // `Gen.over_x`: the emitter at hand reads every operand before it writes its result (`def_read`).
 const OVER_ALL: u32 = NONE - 1;
+// Whether `Gen::needs` counts the registers of an instruction of operation `op` whose class keeps `class`
+// (`Gen::need_class`): one that takes a register per general operand and result and no other, but
+// `extra_reg`'s. Measured on the compiler, the test suite, the benchmarks, the vector kernels and a
+// generated program per lane type that uses every `std::simd` operation at every lane count, built for
+// Windows and Linux at the levels v1, v3 and v4 (129 million instructions): each kind here has at least
+// 5000 cases in its class and none took more (a vector operation on xmm registers alone: `counted_vop`).
+// A vector operation computed lane by lane (the class of 8) takes up to 8 registers and keeps its
+// class's count, as every kind not listed does.
+const fn counted_op(op: u8, class: u32) bool {
+    if op == O_SELECT {
+        return class <= 6;
+    }
+    if op == O_BR {
+        return class <= 5;
+    }
+    if op == O_VOP {
+        return class == 4;
+    }
+    if class == 8 {
+        return op == O_LOAD || op == O_STORE || op == O_VEXTRACT || op == O_VINSERT;
+    }
+    if class == 5 {
+        return op == O_OR;
+    }
+    return class == 4 && (op >= O_ICONST && op <= O_MUL || op >= O_AND && op <= O_XOR || op == O_ADDO || op == O_SUBO || op >= O_ICMP && op <= O_FNEG || op == O_SEXT || op == O_ZEXT || op == O_TRUNC || op >= O_BITCAST && op <= O_MEMSET || op == O_ALOAD || op == O_CALL || op == O_JMP || op == O_RET || op == O_PANIC || op == O_UNREACHABLE || op >= O_CLZ && op <= O_POPCNT || op == O_SPLAT || op == O_VCMP || op == O_VSEL || op == O_VUNZIP || op == O_FSQRT || op == O_VZIPLO || op == O_VZIPHI || op == O_VINSERT);
+}
+
+// Whether `Gen::needs` counts vector operation `t` of the class of 4 (on xmm registers alone): the kinds
+// with at least 5000 measured cases: the lane comparisons but `le`, a minimum, a maximum, and the
+// reductions by sum, minimum, `and` and `or`.
+const fn counted_vop(t: Inst) bool {
+    let c = (t.aux & VOP_CODE) as u32;
+    if c < core::OP_SIMD || c >= core::OP_CMP_LANES {
+        return false;
+    }
+    let k = (c - core::OP_SIMD) as u8;
+    return k == core::SIMD_CMP_EQ || k == core::SIMD_CMP_NE || k == core::SIMD_CMP_LT || k == core::SIMD_CMP_GT || k == core::SIMD_CMP_GE || k == core::SIMD_MIN || k == core::SIMD_MAX || k == core::SIMD_REDUCE_ADD || k == core::SIMD_REDUCE_MIN || k == core::SIMD_REDUCE_AND || k == core::SIMD_REDUCE_OR;
+}
+
+// The registers an instruction of operation `op` takes past its operands and result (`Gen::needs`): an
+// overflow's flag, a copy's count, a call's target, and one spare for the bit counts and for the
+// operations on floats and vectors, whose general registers are an address's.
+const fn extra_reg(op: u8) u32 {
+    return (op == O_ADDO || op == O_SUBO || op == O_MEMCPY || op == O_CALL || op >= O_FCMP && op <= O_FNEG || op >= O_CLZ && op <= O_POPCNT || op == O_VOP || op >= O_SPLAT && op <= O_VUNZIP || op >= O_FSQRT && op <= O_VINSERT) as u32;
+}
+
 // `zero_run` takes runs of ZERO_RUN to ZERO_RUN_MAX stores.
 const ZERO_RUN: u32 = 4;
 const ZERO_RUN_MAX: u32 = 32;
@@ -126,6 +172,8 @@ const fn jmp_reg(r: u8) [u8; 5] {
     }
     return [0xFF, 0xE0 | r, 0xCC, 0xCC, 0xCC];
 }
+// The least integer registers the plan leaves an instruction (`Gen::needs`).
+const NEED_MIN: u32 = 2;
 const VALLOC_WIN: u64 = 0x3FCF0000; // xmm0..xmm3, xmm6..xmm13
 // The caller-saved xmm homes of a body that calls nothing that returns (`plan_homes`).
 const VSCR_WIN_BARE: u64 = 0xF0000; // xmm0..xmm3
@@ -387,6 +435,12 @@ pub(package) struct Gen {
     cret: Vector<bool>, // per instruction, a call that returns (`clobbers`, not `dead_end`; `call_tables`)
     wparams: Vector<u32>, // the parameters the current terminator's edges write
     want: Vector<u8>, // per value, its request to `Live::plan`
+    xneed: Vector<u8>, // per instruction, `need` (`needs`)
+    nrem: Vector<u32>, // `needs`: per instruction, the reads of its value its block still has to emit
+    nopen: Vector<bool>, // `needs`: per instruction, whether its value is alive in no home
+    nuse: Vector<Value>, // `op_uses`' list and scratch
+    nuse2: Vector<Value>,
+    nedges: Vector<u32>,
     lconst: Vector<bool>, // per instruction, a constant a loop keeps in a register (`Live::loop_consts`)
     vmem: Vector<bool>, // per value, a vector some instruction reads or writes in memory (`vec_homes`)
     vreg: Vector<bool>, // per instruction, one on vectors in vector registers alone (`vec_homes`)
@@ -557,6 +611,12 @@ extend Gen {
             cret: Vector::<bool>::new(),
             wparams: Vector::<u32>::new(),
             want: Vector::<u8>::new(),
+            xneed: Vector::<u8>::new(),
+            nrem: Vector::<u32>::new(),
+            nopen: Vector::<bool>::new(),
+            nuse: Vector::<Value>::new(),
+            nuse2: Vector::<Value>::new(),
+            nedges: Vector::<u32>::new(),
             lconst: Vector::<bool>::new(),
             vmem: Vector::<bool>::new(),
             vreg: Vector::<bool>::new(),
@@ -2191,7 +2251,8 @@ extend Gen {
             };
             self.want[y as usize] = self.want[x] & ~lv::WANT_UPPER | up;
         }
-        let mut nd: u32 = 4;
+        self.needs();
+        let mut nd: u32 = NEED_MIN;
         let mut vd: u32 = 3;
         for x in 0..ni {
             nd = nd.max(self.need(x as u32));
@@ -2223,8 +2284,8 @@ extend Gen {
         for p in 0..self.cr.lv.order.len() {
             let k = self.cr.lv.order[p] as usize;
             let bk = b.blocks[k];
-            let mut bn: u32 = 4;
-            let mut tn: u32 = 4;
+            let mut bn: u32 = NEED_MIN;
+            let mut tn: u32 = NEED_MIN;
             let mut calls = false;
             let mut cf = NONE;
             let mut cl = NONE;
@@ -2233,7 +2294,7 @@ extend Gen {
             for i in bk.start..bk.start + bk.len {
                 let ni = self.need(i);
                 // The terminator's, the last one.
-                tn = 4u32.max(ni + ast::pick(k == 0 && !calls, pins, 0));
+                tn = NEED_MIN.max(ni + ast::pick(k == 0 && !calls, pins, 0));
                 bn = bn.max(tn);
                 calls = calls || Gen::clobbers(b, b.insts[i as usize]);
                 if self.cpre[i as usize + 1] != self.cpre[i as usize] {
@@ -2386,6 +2447,128 @@ extend Gen {
         self.late = late;
     }
 
+    // `need` of instruction `i`, from `needs`' table.
+    const fn need(self: &Self, i: u32) u32 {
+        return self.xneed[i as usize];
+    }
+
+    // The operands instruction `i` reads in registers, onto `nuse`: its own, a folded operand's in its
+    // place (VNONE where it was; the list stops growing at 64), then a terminator's edge arguments as the
+    // plan reads them (`Live::arg`). The count of the operands (the arguments follow).
+    fn op_uses(self: &mut Self, i: u32) usize {
+        let b = self.cr.b();
+        let t = b.insts[i as usize];
+        lver::uses(b, t, &mut self.nuse);
+        let mut k: usize = 0;
+        // Each step takes one operand, a folded one's operands after the others.
+        while k < self.nuse.len() {
+            let v = self.nuse[k];
+            if self.folded(v) && self.nuse.len() < 64 {
+                lver::uses(b, b.insts[v as usize], &mut self.nuse2);
+                self.nuse[k] = VNONE;
+                for j in 0..self.nuse2.len() {
+                    self.nuse.push(self.nuse2[j]);
+                }
+            }
+            k += 1;
+        }
+        let n = self.nuse.len();
+        if is_terminator(t.op) {
+            b.succ_edges(t, &mut self.nedges);
+            for e in 0..self.nedges.len() {
+                for q in 0..b.edge_nargs(self.nedges[e]) {
+                    self.nuse.push(self.cr.lv.arg(b, self.nedges[e], q));
+                }
+            }
+        }
+        return n;
+    }
+
+    // `xneed`: per instruction the integer registers it holds at once besides the homes (`need`): its
+    // class's count (`need_class`), and for an instruction of a measured kind (`counted_op`,
+    // `counted_vop`, a shift by a constant) the count itself: one register per general operand outside a
+    // home and one for a general result, one more for a flag, a copy's count or a call's target
+    // (`extra_reg`) and for a value in memory, at least NEED_MIN and at most the class's. The values of
+    // its block alive across it in no home (asked for none, `want`; defined before it, read after it) add
+    // theirs, so that a home takes no register such a value is in. An instruction folded into its reader
+    // keeps none.
+    fn needs(self: &mut Self) {
+        let b = self.cr.b();
+        let ni = b.insts.len();
+        self.xneed.truncate(0);
+        for i in 0..ni {
+            self.xneed.push(self.need_class(i as u32) as u8);
+        }
+        fill(&mut self.nrem, ni, 0);
+        fill(&mut self.nopen, ni, false);
+        for p in 0..self.cr.lv.order.len() {
+            let bk = b.blocks[self.cr.lv.order[p] as usize];
+            // The reads the block emits of each of its values.
+            for i in bk.start..bk.start + bk.len {
+                if self.folded(i) {
+                    continue;
+                }
+                let _ = self.op_uses(i);
+                for q in 0..self.nuse.len() {
+                    let v = self.nuse[q];
+                    if (v & (VPARAM | VFLAG)) == 0 && v >= bk.start && v < bk.start + bk.len {
+                        self.nrem[v as usize] += 1;
+                    }
+                }
+            }
+            let mut open: u32 = 0;
+            for i in bk.start..bk.start + bk.len {
+                // An instruction folded into its reader emits nothing: the reader counts its operands.
+                if self.folded(i) {
+                    self.xneed[i as usize] = 0;
+                    continue;
+                }
+                let t = b.insts[i as usize];
+                let nops = self.op_uses(i);
+                let class = self.xneed[i as usize] as u32;
+                // A shift by a constant takes no rcx: it is counted as the class of 4 is.
+                let shift = t.op >= O_SHL && t.op <= O_ASHR && class == 5 && (t.b & (VPARAM | VFLAG)) == 0 && b.insts[t.b as usize].op == O_ICONST;
+                if shift || counted_op(t.op, class) && (t.op != O_VOP || counted_vop(t)) {
+                    let mut n = extra_reg(t.op) + (class == 8) as u32 + (t.ty != T_NONE && !is_v(t.ty) && !in_mem(t.ty)) as u32;
+                    // The operands among the open values are counted once, as operands.
+                    let mut mine: u32 = 0;
+                    for q in 0..nops {
+                        let v = self.nuse[q];
+                        if v == VNONE {
+                            continue;
+                        }
+                        let vt = self.cr.vt(v);
+                        n += (!is_v(vt) && !in_mem(vt)) as u32;
+                        if (v & (VPARAM | VFLAG)) == 0 && self.nopen[v as usize] {
+                            let mut first = true;
+                            for j in 0..q {
+                                first = first && self.nuse[j] != v;
+                            }
+                            mine += first as u32;
+                        }
+                    }
+                    self.xneed[i as usize] = (n + open - mine).max(NEED_MIN).min(class) as u8;
+                }
+                for q in 0..self.nuse.len() {
+                    let v = self.nuse[q];
+                    if (v & (VPARAM | VFLAG)) == 0 && v >= bk.start && v < bk.start + bk.len {
+                        self.nrem[v as usize] -= 1;
+                        if self.nrem[v as usize] == 0 && self.nopen[v as usize] {
+                            self.nopen[v as usize] = false;
+                            open -= 1;
+                        }
+                    }
+                }
+                if t.ty != T_NONE && !is_v(t.ty) && !in_mem(t.ty) && self.want[i as usize] == 0 && self.nrem[i as usize] != 0 && !self.remat_inst(
+                    i,
+                ) {
+                    self.nopen[i as usize] = true;
+                    open += 1;
+                }
+            }
+        }
+    }
+
     // The integer registers instruction `i` holds at once besides the homes: its operands outside a
     // home, its temporaries and its result (`end_inst` checks it). 8 for one that reads or writes a
     // vector or an i128 (a masked store reads 8), a vector operation, inline assembly and a system
@@ -2393,8 +2576,8 @@ extend Gen {
     // multiplication with overflow (rax and rdx, the values moved out of them, the operands, the flag and
     // the result); 7 for a division and a high multiplication (the same but the flag); 6 for an atomic
     // operation and a select on a folded comparison; 5 for a shift and another select; a branch on two
-    // folded comparisons by `conj_need`; 4 for the others.
-    fn need(self: &mut Self, i: u32) u32 {
+    // folded comparisons by `conj_need`; 4 for the others, which `needs` counts when it can.
+    fn need_class(self: &mut Self, i: u32) u32 {
         let t = self.cr.b().insts[i as usize];
         if t.op == O_BR && self.folded(t.a) && (self.cr.b().insts[t.a as usize].op == O_AND || self.cr.b().insts[t.a as usize].op == O_OR) {
             return self.conj_need(t);
@@ -4216,7 +4399,8 @@ extend Gen {
                 calls = calls || b.insts[i as usize].op == O_CALL || b.insts[i as usize].op == O_CALLIND;
             }
         }
-        if !self.sret_keep && !self.no_keep && self.cr.self_lay.ret.kind == ab::L_SRET && (rt & AGG) == 0 && !calls && (self.opf & (lv::OP_ASM | lv::OP_SYS)) == 0 {
+        // Nor a C routine's call an instruction makes (`called`: a copy, a lane-by-lane operation).
+        if !self.sret_keep && !self.no_keep && self.cr.self_lay.ret.kind == ab::L_SRET && (rt & AGG) == 0 && !calls && !self.called && (self.opf & (lv::OP_ASM | lv::OP_SYS)) == 0 {
             return self.kept_sret(s, local);
         }
         return self.finish(s);
@@ -7171,8 +7355,10 @@ extend Gen {
                 self.copy_mem(x::RSP, d, base, off, type_bytes(to, self.cr.ptr));
                 return true;
             }
-            if op == O_BITCAST && in_vreg(from) && type_bytes(from, 8) == 8 && is_int(to) && type_bytes(to, 8) == 8 {
-                // An 8-byte vector in an xmm register as an integer: MOVQ.
+            if op == O_BITCAST && in_vreg(from) && type_bytes(from, 8) == 8 && is_int(to) && type_bytes(to, 8) == 8 && self.cr.va[self.cr.vx(
+                t.a,
+            ) as usize].reg != NOREG {
+                // An 8-byte vector in an xmm register as an integer: MOVQ. One in memory loads below.
                 let ra = self.vec_use(t.a, self.vs0);
                 let rd = self.def(i);
                 self.c.movd_from_x(8, rd, ra - V0);
@@ -7813,7 +7999,9 @@ extend Gen {
             if (sq & place::SPAN) != 0 && (seen >> q + 1 & 1) == 0 {
                 seen |= 1u32 << q + 1;
                 let p1 = self.cr.self_lay.parts[(rl.p0 + q + 1) as usize];
-                let rv = self.reg(v);
+                // A vector that has no register loads from its slot (`reg` gives a memory value a
+                // general register).
+                let rv = self.vec_use(v, self.vs0);
                 // Into the part's register itself when nothing holds it.
                 let pr = p1.reg + V0;
                 let free = ((self.cr.held | self.cr.lock | self.cr.tmps | self.cr.fixed_busy | move_regs(&self.mv)) & bit(
@@ -12833,7 +13021,8 @@ extend Gen {
     }
 
     // Lane interleave `t` (`O_VZIPLO`, `O_VZIPHI`) into vector `i`: the unpack of the lanes' width (`punpckl*`,
-    // `punpckh*`) on 16 bytes, with AVX its VEX form; on 32 (AVX2) the unpack within each 16-byte half after
+    // `punpckh*`) on 16 bytes, with AVX its VEX form; on 8 the low unpack, whose high 8 bytes are the high
+    // interleave (`psrldq`); on 32 (AVX2) the unpack within each 16-byte half after
     // `vpermq` 0xD8 put the operands' quarters 0, 2, 1, 3; a vector outside a register moves each lane.
     fn vzip(self: &mut Self, i: u32, t: Inst) {
         let lt = lane_type(t.ty);
@@ -12845,7 +13034,9 @@ extend Gen {
         if eb < 8 {
             opc = 0x60 + eb.trailing_zeros() as u32;
         }
-        if hi {
+        // A vector of 8 bytes takes the low unpack of the registers' low halves: its first 8 bytes are
+        // the low interleave, its last 8 the high one, shifted down below (PSRLDQ).
+        if hi && nb != 8 {
             opc += ast::pick(eb == 8, 1u32, 8u32);
         }
         if nb == 32 && self.in_reg(t.ty) {
@@ -12862,8 +13053,8 @@ extend Gen {
             self.c.vex_rr(0x66, 1, opc, false, true, rd, rd, s);
             return;
         }
-        if nb == 16 && in_vreg(t.ty) {
-            if self.avx {
+        if in_vreg(t.ty) {
+            if self.avx && nb == 16 {
                 self.vex_op(0x66, 1, opc, false, i, t.a, t.b);
                 return;
             }
@@ -12878,6 +13069,10 @@ extend Gen {
             }
             self.c.vmov(rd - V0, rx - V0);
             self.c.sse_rr(0x66, 0x0F00 | opc, rd - V0, y - V0);
+            if hi && nb == 8 {
+                self.c.sse_rr(0x66, 0x0F73, 3, rd - V0);
+                self.c.byte(8);
+            }
             return;
         }
         self.sync(t.a);

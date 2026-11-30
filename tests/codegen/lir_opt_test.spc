@@ -3364,17 +3364,24 @@ b2:
 
 // Each temporary of a statement takes a slot of its own (`Lower::new_slot`), so the stores into one that
 // nothing reads go (`Opt::dead_store`): here the inlined `as_str`'s result before it reaches the body's
-// result, beside the panic's message. In one slot the message's read would keep them.
+// result, beside the message `fail` reads through its address. In one slot the message's read would keep
+// them, and a copy would move the result.
 const OWN_TEMPS: str = M"(enum J {
     Str(String),
     Num(i64),
 }
 
 @noinline
+@noreturn
+fn fail(m: &str) {
+    panic(*m);
+}
+
+@noinline
 fn sc_get(j: &J) str {
     return switch j {
         Str(s) => s.as_str(),
-        _ => panic("not a string"),
+        _ => fail(&"not a string"),
     };
 }
 
@@ -3390,7 +3397,7 @@ fn temporaries_take_slots_of_their_own() {
     p.mkfile("main.spc", OWN_TEMPS);
     let r = cli::superc_env_in(p.dir(), "SC_LIR_PRINT", "sc_get", "build -O2 main.spc -o app");
     let t = String::from_str(printed(r.text(), "sc_get"));
-    let ok = r.ok() && occurrences(&t, "store") == 4;
+    let ok = r.ok() && occurrences(&t, "store") == 4 && occurrences(&t, "memcpy") == 0;
     if !ok {
         r.show();
     }
@@ -21156,4 +21163,299 @@ fn a_branch_keeps_its_odds_with_its_edges() {
     assert(t.as_str().contains("icmp.uge") && t.as_str().contains("odds 100"), t.as_str());
     let f = text_of(&o, "flip");
     assert(f.as_str().contains("odds 65434"), f.as_str());
+}
+
+// A store into a slot goes when every path from it writes its bytes again, or returns, before one reads
+// them (`path_dead`); the slot stays, read by a load across two stores. `@loop` stores both words on each
+// pass and reads them only after the loop, which stores them first: the loop keeps no store. `@all`: both
+// sides of a branch write the first word again, so the store before the branch goes, as the one after the
+// last read; the second word's store, read on both paths, stays. `@some`: one side writes nothing, so the
+// path through it reads the first store, which stays.
+@test
+fn a_store_no_path_reads_goes() {
+    let (b, a) = optimized(
+        M"(lir ptr 8
+sym @loop fn global
+sym @all fn global
+sym @some fn global
+fn @loop
+  sig (i64, i64) -> i64
+  slot s0 size 16 align 3
+b0(v0: i64, v1: i64):
+  v2 = slotaddr s0
+  v3 = iconst.i64 0
+  v4 = iconst.i64 1
+  jmp b1(v3, v3)
+b1(v5: i64, v6: i64):
+  store v5, v2 align 3
+  store v6, v2+8 align 3
+  v7 = add.i64 v6, v5
+  v8 = add.i64 v5, v4
+  v9 = icmp.ult v8, v0
+  br v9, b1(v8, v7), b2(v7)
+b2(v10: i64):
+  store v10, v2 align 3
+  store v1, v2+8 align 3
+  v11 = load.i64 v2+4 align 2
+  ret v11
+fn @all
+  sig (i64, i64, i64) -> i64
+  slot s0 size 16 align 3
+b0(v0: i64, v1: i64, v2: i64):
+  v3 = slotaddr s0
+  v4 = iconst.i64 0
+  store v1, v3 align 3
+  store v1, v3+8 align 3
+  v5 = icmp.ne v0, v4
+  br v5, b1, b2
+b1:
+  store v2, v3 align 3
+  jmp b3
+b2:
+  v6 = add.i64 v2, v2
+  store v6, v3 align 3
+  jmp b3
+b3:
+  v7 = load.i64 v3+4 align 2
+  store v0, v3+8 align 3
+  ret v7
+fn @some
+  sig (i64, i64, i64) -> i64
+  slot s0 size 16 align 3
+b0(v0: i64, v1: i64, v2: i64):
+  v3 = slotaddr s0
+  v4 = iconst.i64 0
+  store v1, v3 align 3
+  store v1, v3+8 align 3
+  v5 = icmp.ne v0, v4
+  br v5, b1, b2
+b1:
+  store v2, v3 align 3
+  jmp b3
+b2:
+  jmp b3
+b3:
+  v6 = load.i64 v3+4 align 2
+  ret v6
+)",
+    );
+    let l = text_of(&a, "loop");
+    let body = l.as_str().slice(l.as_str().find("b1(") as usize, l.as_str().find("b2:") as usize);
+    assert(!body.contains("store") && l.contains("load.i64"), l.as_str());
+    let t = text_of(&a, "all");
+    let entry = t.as_str().slice(0, t.as_str().find("br ") as usize);
+    assert(entry.contains("+8 align 3") && !entry.contains("store v1, v3 align 3"), t.as_str());
+    let tail = t.as_str().slice(t.as_str().find("load.i64") as usize, t.len());
+    assert(!tail.contains("store"), t.as_str());
+    let s = text_of(&a, "some");
+    assert(s.as_str().slice(0, s.as_str().find("br ") as usize).contains("store v1, v3 align 3"), s.as_str());
+    // The load reads the first word's high half and the second word's low half.
+    let five: []u64 = [5, 7];
+    same_result(&b, &a, "loop", five, 7u64 << 32);
+    let yes: []u64 = [1, 3, 0x500000000];
+    same_result(&b, &a, "all", yes, 3u64 << 32 | 5);
+    same_result(&b, &a, "some", yes, 3u64 << 32 | 5);
+    let no: []u64 = [0, 3, 0x500000000];
+    same_result(&b, &a, "all", no, 3u64 << 32 | 10);
+    same_result(&b, &a, "some", no, 3u64 << 32);
+}
+
+// The writes no path reads go from a slot of any size and through any address of it (`path_dead` follows
+// the cells between its accesses' ends and the `ptradd`s of its address). `@big`: a loop's stores into
+// the middle of 256 bytes, written again before the one read. `@field`: stores through an offset address
+// that both sides of a branch write again. `@index`: a store at an index no path reads goes; `@keep`:
+// one a later load at another index may read stays. `@lend`: a call that only reads the slot is a read,
+// and the store after it goes. `@still`: a body with nothing else to change loses its last store.
+// `@hoist`: the read leaves its loop for the block that writes the slot, after those writes.
+@test
+fn a_write_no_path_reads_goes_from_any_slot() {
+    let (b, a) = optimized(
+        M"(lir ptr 8
+sym @big fn global
+sym @field fn global
+sym @index fn global
+sym @keep fn global
+sym @reader fn global noinline
+sym @lend fn global
+sym @still fn global
+sym @hoist fn global
+fn @big
+  sig (i64, i64) -> i64
+  slot s0 size 256 align 3
+b0(v0: i64, v1: i64):
+  v2 = slotaddr s0
+  v3 = iconst.i64 0
+  v4 = iconst.i64 1
+  jmp b1(v3)
+b1(v5: i64):
+  store v5, v2+120 align 3
+  store v5, v2+128 align 3
+  v6 = add.i64 v5, v4
+  v7 = icmp.ult v6, v0
+  br v7, b1(v6), b2
+b2:
+  store v0, v2+120 align 3
+  store v1, v2+128 align 3
+  v8 = load.i64 v2+124 align 2
+  ret v8
+fn @field
+  sig (i64, i64) -> i64
+  slot s0 size 32 align 3
+b0(v0: i64, v1: i64):
+  v2 = slotaddr s0
+  v3 = ptradd v2+16
+  v4 = iconst.i64 0
+  store v0, v3 align 3
+  v5 = icmp.ne v0, v4
+  br v5, b1, b2
+b1:
+  store v1, v3 align 3
+  jmp b3
+b2:
+  v6 = add.i64 v1, v1
+  store v6, v3 align 3
+  jmp b3
+b3:
+  store v0, v3+8 align 3
+  v7 = load.i64 v3+4 align 2
+  ret v7
+fn @index
+  sig (i64, i64) -> i64
+  slot s0 size 512 align 3
+b0(v0: i64, v1: i64):
+  v2 = slotaddr s0
+  v3 = iconst.i64 63
+  v4 = and.i64 v0, v3
+  v5 = ptradd v2, v4 * 8
+  store v1, v5 align 3
+  v6 = add.i64 v0, v1
+  ret v6
+fn @keep
+  sig (i64, i64) -> i64
+  slot s0 size 512 align 3
+b0(v0: i64, v1: i64):
+  v2 = slotaddr s0
+  v3 = iconst.i64 63
+  v4 = and.i64 v0, v3
+  v5 = ptradd v2, v4 * 8
+  store v1, v5 align 3
+  v6 = and.i64 v1, v3
+  v7 = ptradd v2, v6 * 8
+  v8 = load.i64 v7 align 3
+  ret v8
+fn @reader
+  sig (ptr) -> i64
+b0(v0: ptr):
+  v1 = load.i64 v0 align 3
+  v2 = load.i64 v0+8 align 3
+  v3 = add.i64 v1, v2
+  ret v3
+fn @lend
+  sig (i64, i64) -> i64
+  slot s0 size 16 align 3
+b0(v0: i64, v1: i64):
+  v2 = slotaddr s0
+  store v0, v2 align 3
+  store v1, v2+8 align 3
+  v3 = call.i64 @reader(v2) : (ptr) -> i64
+  store v3, v2 align 3
+  ret v3
+fn @still
+  sig (i64, i64) -> i64
+  slot s0 size 16 align 3
+b0(v0: i64, v1: i64):
+  v2 = slotaddr s0
+  store v0, v2 align 3
+  store v1, v2+8 align 3
+  v3 = load.i64 v2+4 align 2
+  store v0, v2+8 align 3
+  ret v3
+fn @hoist
+  sig (i64, i64) -> i64
+  slot s0 size 16 align 3
+b0(v0: i64, v1: i64):
+  v2 = slotaddr s0
+  v3 = iconst.i64 0
+  v4 = iconst.i64 1
+  jmp b1(v3)
+b1(v5: i64):
+  store v5, v2 align 3
+  store v5, v2+8 align 3
+  v6 = add.i64 v5, v4
+  v7 = icmp.ult v6, v0
+  br v7, b1(v6), b2
+b2:
+  store v0, v2 align 3
+  store v1, v2+8 align 3
+  jmp b3(v3, v3)
+b3(v8: i64, v9: i64):
+  v10 = load.i64 v2+4 align 2
+  v11 = add.i64 v9, v10
+  v12 = add.i64 v8, v4
+  v13 = icmp.ult v12, v0
+  br v13, b3(v12, v11), b4
+b4:
+  ret v11
+)",
+    );
+    let big = text_of(&a, "big");
+    assert(!loop_text(&big).contains("store") && big.contains("load.i64"), big.as_str());
+    let f = text_of(&a, "field");
+    assert(!f.as_str().slice(0, f.as_str().find("br ") as usize).contains("store"), f.as_str());
+    let x = text_of(&a, "index");
+    assert(!x.contains("store") && !x.contains("slot s0"), x.as_str());
+    let k = text_of(&a, "keep");
+    assert(k.contains("store") && k.contains("load.i64"), k.as_str());
+    let l = text_of(&a, "lend");
+    assert(!l.as_str().slice(l.as_str().find("call") as usize, l.len()).contains("store"), l.as_str());
+    assert(l.as_str().slice(0, l.as_str().find("call") as usize).contains("+8 align 3"), l.as_str());
+    let s = text_of(&a, "still");
+    assert(!s.as_str().slice(s.as_str().find("load.i64") as usize, s.len()).contains("store"), s.as_str());
+    let h = text_of(&a, "hoist");
+    assert(!loop_text(&h).contains("store"), h.as_str());
+    // Each straddling load reads the first word's high half and the second word's low half.
+    let five: []u64 = [5, 7];
+    same_result(&b, &a, "big", five, 7u64 << 32);
+    let yes: []u64 = [1, 0x500000000];
+    same_result(&b, &a, "field", yes, 1u64 << 32 | 5);
+    let no: []u64 = [0, 0x500000000];
+    same_result(&b, &a, "field", no, 10);
+    same_result(&b, &a, "index", five, 12);
+    let same: []u64 = [3, 323];
+    same_result(&b, &a, "keep", same, 323);
+    same_result(&b, &a, "lend", five, 12);
+    same_result(&b, &a, "still", yes, 0x500000000u64 << 32);
+    let three: []u64 = [3, 2];
+    same_result(&b, &a, "hoist", three, 6u64 << 32);
+}
+
+// The text of the first loop of body text `t`: from its block `b1(` to the block after it.
+const fn loop_text(t: &String) str {
+    let from = t.as_str().find("b1(") as usize;
+    return t.as_str().slice(from, from + t.as_str().slice(from, t.len()).find("\nb2") as usize);
+}
+
+// A float comparison of an integer's bits against a parameter: the sign-test rewrite (`sign_test`)
+// reads its second operand's instruction only when it is one. The comparison stays.
+@test
+fn a_bit_comparison_against_a_parameter_stays() {
+    let (b, a) = optimized(
+        M"(lir ptr 8
+sym @f fn global
+fn @f
+  sig (i64, f64) -> i64
+b0(v0: i64, v1: f64):
+  v2 = bitcast.f64 v0
+  v3 = fcmp.olt v2, v1
+  v4 = zext.i64 v3
+  ret v4
+)",
+    );
+    let t = text_of(&a, "f");
+    assert(t.contains("fcmp.olt"), t.as_str());
+    // 1.0 < 2.0 and 3.0 < 2.0, the second argument as its bits.
+    let lt: []u64 = [0x3FF0000000000000, 0x4000000000000000];
+    same_result(&b, &a, "f", lt, 1);
+    let ge: []u64 = [0x4008000000000000, 0x4000000000000000];
+    same_result(&b, &a, "f", ge, 0);
 }

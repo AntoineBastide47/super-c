@@ -539,6 +539,14 @@ pub fn rem_pio2<T: Lane, const N: usize>(x: Simd<T, N>) (Simd<T, N>, Simd<T, N>,
     return (q, rh, rl);
 }
 
+// `f32::rem_pio2_big` of the `M` lanes of `a` from `c`, in f64: q, rh and rl.
+@always_inline
+fn rem_pio2_run<const M: usize>(a: []f32, c: usize) (Simd<f32, M>, Simd<f32, M>, Simd<f32, M>) {
+    let (dq, dh, dl) = rem_pio2(load::<f32, M>(a, c).cast::<f64>());
+    let rh = dh.cast::<f32>();
+    return (dq.cast::<f32>(), rh, (dh - rh.cast::<f64>() + dl).cast::<f32>());
+}
+
 // `rem_pio2` below `cw_max` for x near k pi/2.
 fn rem_pio2_cw<T: Lane, const N: usize>(x: Simd<T, N>, k: Simd<T, N>) (Simd<T, N>, Simd<T, N>, Simd<T, N>) {
     let kc = T::kc();
@@ -736,10 +744,36 @@ extend f32 as Lane {
 
     pub fn rem_pio2_big<const N: usize>(x: Simd<f32, N>) (Simd<f32, N>, Simd<f32, N>, Simd<f32, N>) {
         // x is exact in f64, and the f64 reduction (three parts of pi/2 up to 2^19, then the bits of 2/pi)
-        // leaves r far more accurate than f32 needs.
-        let (q, h, l) = rem_pio2(x.cast::<f64>());
-        let rh = h.cast::<f32>();
-        return (q.cast::<f32>(), rh, (h - rh.cast::<f64>() + l).cast::<f32>());
+        // leaves r far more accurate than f32 needs. 16 lanes of f64 are wider than a vector may be:
+        // the lanes go in one run of `N` up to 8, 16 in two runs of 8. Each run starts at a constant
+        // place, so the arrays fold into the vectors.
+        let a = x.to_array();
+        let mut q = a;
+        let mut h = a;
+        let mut l = a;
+        if N == 2 {
+            let (rq, rh, rl) = rem_pio2_run::<2>(a, 0);
+            store(q, 0, rq);
+            store(h, 0, rh);
+            store(l, 0, rl);
+        } else if N == 4 {
+            let (rq, rh, rl) = rem_pio2_run::<4>(a, 0);
+            store(q, 0, rq);
+            store(h, 0, rh);
+            store(l, 0, rl);
+        } else {
+            let (rq, rh, rl) = rem_pio2_run::<8>(a, 0);
+            store(q, 0, rq);
+            store(h, 0, rh);
+            store(l, 0, rl);
+            if N == 16 {
+                let (sq, sh, sl) = rem_pio2_run::<8>(a, 8);
+                store(q, 8, sq);
+                store(h, 8, sh);
+                store(l, 8, sl);
+            }
+        }
+        return (Simd::<f32, N>::from_array(q), Simd::<f32, N>::from_array(h), Simd::<f32, N>::from_array(l));
     }
 
     pub fn add_exp<const N: usize>(y: Simd<f32, N>, k: Simd<f32, N>) Simd<f32, N> {

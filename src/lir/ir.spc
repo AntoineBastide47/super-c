@@ -816,7 +816,7 @@ pub(package) const fn sign_test(b: &Body, c: Value) (Value, bool) {
         return (VNONE, false);
     }
     let w = type_bits(b.type_of(t.a), 8);
-    let z = if b.insts[t.b as usize].op == O_FCONST && (t.b & (VPARAM | VFLAG)) == 0 {
+    let z = if (t.b & (VPARAM | VFLAG)) == 0 && b.insts[t.b as usize].op == O_FCONST {
         b.insts[t.b as usize].b as u64 << 32 | b.insts[t.b as usize].a as u64
     } else {
         1

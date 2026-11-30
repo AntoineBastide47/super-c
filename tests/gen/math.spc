@@ -361,7 +361,7 @@ extend MathModel as Model {
         let a = h::diff_build(&src, ["--jobs=1"]);
         let b = h::diff_build(&src, ["--jobs=1", "SC_SIMD_SCALAR=1"]);
         if !a.built || !b.built {
-            return String::from_str("the program does not build");
+            return format("the program does not build:\n{}{}\n", a.diag.as_str(), b.diag.as_str());
         }
         let ra = h::diff_run(&a, "");
         let rb = h::diff_run(&b, "");

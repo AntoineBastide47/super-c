@@ -404,9 +404,88 @@ fn lowerings_agree(m: str, t: str, all: str) {
     assert_eq(ra.exit, 0);
     let out = ra.out.as_str();
     assert(out == rb.out.as_str(), "the scalar lowering gives other results");
+    // The optimized build, where the code generator keeps the vectors in registers.
+    let c = h::diff_build(&src, ["--jobs=1", "--profile=checked"]);
+    if !c.built {
+        eprintln("{}", c.diag.as_str());
+    }
+    assert(c.built, "the hash program builds optimized");
+    assert(out == h::diff_run(&c, "").out.as_str(), "the optimized build gives other results");
     assert(!out.contains("LANES DIFFER"), "a lane depends on its neighbors");
     if !out.contains(all) {
         eprintln("{}", out);
     }
     assert(out.contains(all), "the results differ from the fixed hash");
+}
+
+// 16 lanes of f32: the trigonometric functions of each class give every lane the bits the same input
+// has in a vector of 4 (and of 2 and 8 for `sin`), on both sides of the bit reduction's limit. The
+// reduction of large arguments runs in f64, 8 lanes at most at once.
+const WIDE_TRIG: str<'static> = M"(import std::simd;
+import std::simd::math as mp;
+import std::simd::math::balanced as mb;
+import std::simd::math::fast as mf;
+
+fn main() i32 {
+    let mut a = [0.0f32; 16];
+    let mut x: f32 = 0.37;
+    for i in 0..16usize {
+        a[i] = x;
+        x = x * -9.3 + 1.0;
+    }
+    let v = simd::load::<f32, 16>(a, 0);
+    let s = mp::sin(v).to_array();
+    let c = mp::cos(v).to_array();
+    let t = mp::tan(v).to_array();
+    let (ss, cc) = mp::sincos(v);
+    let bs = mb::sin(v).to_array();
+    let bc = mb::cos(v).to_array();
+    let bt = mb::tan(v).to_array();
+    let fs = mf::sin(v).to_array();
+    let fc = mf::cos(v).to_array();
+    let ft = mf::tan(v).to_array();
+    for k in 0..4usize {
+        let w = simd::load::<f32, 4>(a, 4 * k);
+        let s4 = mp::sin(w).to_array();
+        let c4 = mp::cos(w).to_array();
+        let t4 = mp::tan(w).to_array();
+        let bs4 = mb::sin(w).to_array();
+        let bc4 = mb::cos(w).to_array();
+        let bt4 = mb::tan(w).to_array();
+        let fs4 = mf::sin(w).to_array();
+        let fc4 = mf::cos(w).to_array();
+        let ft4 = mf::tan(w).to_array();
+        for j in 0..4usize {
+            let i = 4 * k + j;
+            if s[i].to_bits() != s4[j].to_bits() || c[i].to_bits() != c4[j].to_bits() || t[i].to_bits() != t4[j].to_bits() {
+                return 1 + i as i32;
+            }
+            if ss[i].to_bits() != s4[j].to_bits() || cc[i].to_bits() != c4[j].to_bits() {
+                return 20 + i as i32;
+            }
+            if bs[i].to_bits() != bs4[j].to_bits() || bc[i].to_bits() != bc4[j].to_bits() || bt[i].to_bits() != bt4[j].to_bits() {
+                return 40 + i as i32;
+            }
+            if fs[i].to_bits() != fs4[j].to_bits() || fc[i].to_bits() != fc4[j].to_bits() || ft[i].to_bits() != ft4[j].to_bits() {
+                return 60 + i as i32;
+            }
+        }
+    }
+    let s2 = mp::sin(simd::load::<f32, 2>(a, 14)).to_array();
+    let s8 = mp::sin(simd::load::<f32, 8>(a, 8)).to_array();
+    if s2[1].to_bits() != s[15].to_bits() || s8[7].to_bits() != s[15].to_bits() || s8[0].to_bits() != s[8].to_bits() {
+        return 80;
+    }
+    return 0;
+}
+)";
+
+@test(timeout = 300)
+fn simd_math_sixteen_f32_lanes() {
+    let a = h::diff_build(WIDE_TRIG, ["--jobs=1"]);
+    if !a.built {
+        eprintln("{}", a.diag.as_str());
+    }
+    assert(a.built, "the program builds");
+    assert_eq(h::diff_run(&a, "").exit, 0);
 }

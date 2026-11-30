@@ -353,7 +353,7 @@ Functions (every class): `exp exp2 exp10 expm1 log log2 log10 log1p pow powi cbr
 sincos asin acos atan atan2 sinh cosh tanh asinh acosh atanh`; `erf` in `precise` only and `erfc` in
 `precise` and `balanced` (a balanced erf would cost what the precise one does: both spend their time
 in the same table). `powi(x, n)` takes `n: Simd<i32, N>`; `sincos(x)` returns `(sin x, cos x)`; `atan2(y, x)`
-is the angle of (x, y). Free functions everywhere (`simd::math::exp(v)`, `balanced::exp(v)`); methods
+is the angle of (x, y). Every function takes every lane count its lane type has (2 to 16 lanes of `f32`, 2 to 8 of `f64`; the `f32` bit reduction of large arguments runs in `f64` over runs of at most 8 lanes). Free functions everywhere (`simd::math::exp(v)`, `balanced::exp(v)`); methods
 (`v.exp()`) for `precise` only, so a class other than the default is visible at the call.
 
 Choice: use `precise` unless a measured kernel needs more speed; then `balanced`, then `fast`

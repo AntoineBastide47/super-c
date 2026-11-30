@@ -296,7 +296,8 @@ pub(package) const WANT_UPPER: u8 = 8;
 pub(package) const WANT_WHOLE: u8 = 16;
 
 /// The registers `Live::plan` gives out at once per file (`x`: general, `v`: vector): callee-saved,
-/// caller-saved, and all together; and the vector file's upper registers (`vu`), which `vj` counts too.
+/// caller-saved, and all together; and the vector file's upper registers (`vu`), which `vj` counts too:
+/// `vj - vu` bounds the callee-saved and caller-saved vector registers together.
 pub(package) struct Caps {
     pub(package) xc: u32,
     pub(package) xs: u32,
@@ -5368,10 +5369,10 @@ extend Live {
 
 // The most a candidate's weight counts in `Live::assign`'s order.
 const SEG_WT: u64 = (1u64 << 40) - 1;
-// What a load on one of a terminator's several edges weighs against a load in a block (`Live::spans`): the
-// edge takes a block of its own, with a jump, that the layout puts out of line. Measured on the compiler's
-// build of itself: 2, 3, 5 and 8 each ran fewer instructions in less code than the one before, 5 and 8
-// the same count.
+// What a load on one of a terminator's several edges weighs against a load in a block (`Live::edge_load`),
+// unless the edge enters the block the layout puts next: the edge takes a block of its own, with a jump,
+// that the layout puts out of line. Measured on the compiler's build of itself: 2, 3, 5 and 8 each ran
+// fewer instructions in less code than the one before, 5 and 8 the same count.
 const EDGE_BLOCK: u64 = 8;
 // What a callee-saved register the body does not save yet costs the value that takes it (`Live::assign`,
 // `Live::spans`): two entries, its save and its restore. Measured: at one entry, and at a sixteenth, the
@@ -5389,7 +5390,7 @@ const SEG_PARTS: u32 = 2;
 
 extend Live {
     // How often the edges from block `p` into block `k` run: `p`'s frequency by their weight among its
-    // edges (`frequencies`, `freq_weight`).
+    // edges, FREQ_LOOP times less per loop they leave (`frequencies`, `freq_weight`).
     fn edge_freq(self: &mut Self, b: &Body, p: u32, k: u32) u64 {
         let tm = term(b, p);
         b.succ_edges(tm, &mut self.fedges);
@@ -5403,7 +5404,14 @@ extend Live {
                 mine += w;
             }
         }
-        return self.freq[p as usize] * mine / total.max(1);
+        let mut f = self.freq[p as usize] * mine / total.max(1);
+        // Each loop the edge leaves: at most the nesting depth.
+        let mut h = self.inner[p as usize];
+        while h != NONE && !self.in_loop(h, k) {
+            f /= FREQ_LOOP;
+            h = self.parent[h as usize];
+        }
+        return f;
     }
 }
 
@@ -6380,16 +6388,18 @@ extend Live {
         let vc = (a & sets.vc).count_ones() as u32;
         let vs = (a & sets.vs).count_ones() as u32;
         let vu = (a & sets.vu).count_ones() as u32;
-        if vc + vs + vu < caps.vj {
+        // The joint cap less the upper registers' is the other registers' own: the upper ones hold only
+        // homes, so a home there leaves an instruction none of the registers it takes.
+        if vc + vs < caps.vj - caps.vu {
             if vs < caps.vs {
                 m |= sets.vs;
-            }
-            if vu < caps.vu {
-                m |= sets.vu;
             }
             if vc < caps.vc {
                 m |= sets.vc;
             }
+        }
+        if vu < caps.vu {
+            m |= sets.vu;
         }
         return m;
     }
@@ -6916,11 +6926,7 @@ extend Live {
                     if tp != NONE && self.emark[tp as usize] != g + 1 && self.holds_at(s, tp) {
                         // A late edge's stub loads nothing (`spans`).
                         ok = ok && self.late_target(b, k) != tk;
-                        cost += self.freq[k as usize].min(self.freq[tk as usize]) * ast::pick(
-                            edge_count(t) > 1,
-                            EDGE_BLOCK,
-                            1u64,
-                        );
+                        cost += self.freq[k as usize].min(self.freq[tk as usize]) * self.edge_load(b, k, tk);
                     }
                 }
             }
@@ -7003,9 +7009,9 @@ extend Live {
                 if self.late_target(b, p) == k {
                     self.lbad[g] = true;
                 } else {
-                    // The edge loads the value; one of several edges does it in a block of its own, which
-                    // jumps on (`EDGE_BLOCK`).
-                    self.lcost[g] += self.edge_freq(b, p, k) * ast::pick(edge_count(term(b, p)) > 1, EDGE_BLOCK, 1u64);
+                    // The edge loads the value, as often as it runs (`edge_freq`) by what its load weighs
+                    // (`edge_load`).
+                    self.lcost[g] += self.edge_freq(b, p, k) * self.edge_load(b, p, k);
                 }
             }
         }
@@ -7027,6 +7033,18 @@ extend Live {
             total = total - total.min(self.save);
         }
         return total;
+    }
+
+    // What a load on an edge from block `p` into block `k` weighs against a load in a block: `EDGE_BLOCK`
+    // on one of a terminator's several edges, which takes a block of its own that jumps on; 1 on a
+    // terminator's one edge, and on an edge into the block the layout puts next, whose moves fall into
+    // that block.
+    const fn edge_load(self: &Self, b: &Body, p: u32, k: u32) u64 {
+        return ast::pick(
+            edge_count(term(b, p)) > 1 && self.pos[k as usize] != self.pos[p as usize] + 1,
+            EDGE_BLOCK,
+            1u64,
+        );
     }
 
     // The group of `spans` that entry `i` of `lblk` is in (`lcomp`), the paths made shorter: each step goes

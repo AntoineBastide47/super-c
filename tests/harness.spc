@@ -975,7 +975,9 @@ pub(package) struct DiffRun {
 
 /// Build `src` as main.spc of a scratch project. An option of the form NAME=VALUE sets that
 /// environment variable for the build (`SC_BCE=0`); any other option is one build flag. With `--emit-c`
-/// the build writes the C tree only (`c_link` builds it).
+/// the build writes the C tree only (`c_link` builds it). `--profile=checked` is the highest optimization
+/// level with the integer overflow traps of the debug profile: an optimized build that gives a debug
+/// build's values and traps.
 pub(package) fn diff_build(src: str, opts: []str) DiffBuild {
     let p = diff_proj();
     p.mkfile("main.spc", src);
@@ -994,11 +996,20 @@ pub(package) fn diff_build_in(p: cli::Proj, opts: []str) DiffBuild {
     for o in opts {
         wasm = wasm || o == "--target=wasm";
     }
-    p.mkfile("build.toml", "bin = \"prog\"\nroot = \"main.spc\"\n");
     let mut c = false;
+    let mut checked = false;
     for o in opts {
         c = c || o == "--emit-c";
+        checked = checked || o == "--profile=checked";
     }
+    p.mkfile(
+        "build.toml",
+        if checked {
+            "bin = \"prog\"\nroot = \"main.spc\"\n\n[profile.checked]\nopt-level = 3\noverflow-checks = true\n"
+        } else {
+            "bin = \"prog\"\nroot = \"main.spc\"\n"
+        },
+    );
     let exe = cli::superc_path(); // resolved before the chdir below
     let mut cmd = String::new();
     cmd.format_into("\"{}\" build", exe);
@@ -1131,6 +1142,12 @@ pub(package) fn diff_run(b: &DiffBuild, args: str) DiffRun {
         // Relaxed SIMD runs deterministically: a result never depends on the host.
         cmd.format_into("wasmtime run -W relaxed-simd-deterministic=y --dir=\"{}\" \"{}/prog\" {}", root, root, args);
     } else {
+        // `SC_SDE`: an emulator command the program runs under (Intel SDE, as CI's AVX-512 lane sets it:
+        // the programs are built for a level the runner's processor may lack, `SC_SIMD_FEATURES`).
+        let sde = stdlib::getenv("SC_SDE");
+        if sde != null && unsafe *sde != 0 as char {
+            cmd.format_into("{} ", unsafe str::from_cstr(sde));
+        }
         cmd.format_into("\"{}/prog{}\" {}", root, unsafe str::from_cstr(cli::binext()), args);
     }
     let mut outp = String::new();

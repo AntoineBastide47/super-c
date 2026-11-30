@@ -7550,12 +7550,12 @@ extend Lower {
         dst: Value,
     ) Value {
         let out = if ti.cls == VC_MEM && dst == VNONE {
-            self.temp(ti)
+            self.new_slot(ti)
         } else {
             dst
         };
         let slot = if ti.cls == VC_SCALAR {
-            self.temp(ti)
+            self.new_slot(ti)
         } else {
             VNONE
         };

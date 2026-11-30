@@ -177,6 +177,15 @@ jobs:
           chmod +x ./super-c
           SC_SDE="$PWD/sde/sde64 -spr --" SC_TEST_CC=cc SC_LEAK_CHECK=fatal ./super-c test --quiet --test-timeout=1800 --filter=native_test
 
+      # The vector tests' programs built for x86-64-v4 (`SC_SIMD_FEATURES`), each run under the emulator
+      # (`SC_SDE`): every vector operation, lane type and lane count, debug and optimized.
+      - name: Vector tests at x86-64-v4 under SDE
+        env:
+          SC_SIMD_FEATURES: x86-64-v4
+        run: |
+          set -eu
+          SC_SDE="$PWD/sde/sde64 -spr --" SC_LEAK_CHECK=fatal ./super-c test --quiet --test-timeout=1800 --filter=simd_
+
       - name: SHA-512 with the SHA512 instructions under SDE (Arrow Lake)
         run: |
           set -eu

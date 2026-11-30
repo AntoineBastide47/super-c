@@ -108,12 +108,15 @@ set first: it states the value, register and frame model.
    - A value no register holds in all of its blocks takes the one that gains most over a part of them
      (`Live::spans`): it keeps a stack home (`Live.seg_mem`), written once where it is defined, and
      an edge into such a block from one that does not hold it loads it. A span is kept when the loads
-     it saves run more often than the edges that enter it; a load on one of a terminator's several
-     edges weighs `EDGE_BLOCK` times (a block of its own that jumps on), and a late edge's stub loads
-     nothing, so no span starts there. The weight also keeps the values that enter registers on one
-     branch edge few: the plan has no count of the registers an edge's moves hold at a terminator,
-     and a lower weight for an edge into the next block made the x86-64 generator run out of
-     registers there (`every register is locked`). A block parameter's register is the
+     it saves run more often than the edges that enter it (`Live::edge_freq`: the block's
+     frequency by the edge's weight, `FREQ_LOOP` times less per loop the edge leaves, as
+     `frequencies` has it); a load on one of a terminator's several edges weighs `EDGE_BLOCK`
+     times (a block of its own that jumps on) unless the edge enters the block the layout puts
+     next, whose moves fall into it (`Live::edge_load`), and a late edge's stub loads nothing, so
+     no span starts there. A generator's branch on two comparisons locks the values its
+     conditions read, not its edges' arguments: it compares them as the plan reads them
+     (`Live::arg`, through a view), or each argument read through a zero extension stays locked
+     and a comparison finds no temporary (`every register is locked`). A block parameter's register is the
      parameter's over each whole block that enters its block, so that the argument is made in
      it; where such a block has no room for one more home (a rare block whose one instruction
      reads many registers), the parameter takes the register at that block's terminator alone
@@ -257,7 +260,7 @@ section symbol (`ob::ORel.part`: no global symbol a shared object could interpos
   terminators.
 - Vectors of a register's size may live in vector registers (`vec_homes`: a vector some instruction
   reads or defines in memory stays there). Register forms: lane-wise arithmetic, comparisons, selects,
-  splats, wide constants, `vunzip`, `vziplo`/`vziphi`, lane extracts and inserts (`vlane`; x86-64 4- and 8-byte integer inserts by PINSRD/PINSRQ with SSE4.1, else through memory), the `O_VOP`s
+  splats, wide constants, `vunzip`, `vziplo`/`vziphi` (x86-64: an 8-byte vector takes the low unpack, shifted down 8 bytes for the high interleave), lane extracts and inserts (`vlane`; x86-64 4- and 8-byte integer inserts by PINSRD/PINSRQ with SSE4.1, else through memory), the `O_VOP`s
   with a form (`vop_reg`, arm64: NEON lane rules, masks, choices, bitcasts, shifts by a scalar,
   unchecked gathers, masked loads and stores, absolute differences), conversions (`conv_reg`: arm64
   each `Isa.vector_ops` allows; x86-64 SSE2 for integers to twice or half their width, i32 and f32, f32
@@ -394,6 +397,10 @@ section symbol (`ob::ORel.part`: no global symbol a shared object could interpos
   16 registers `alloc` has.
 - A saturating float-to-integer conversion reads the float's sign with `movq`/`movd`, which EVEX
   encodes on xmm16..xmm31 (`movmskpd` has no EVEX form).
+- x86-64 reads an 8-byte vector as an integer (`O_BITCAST`) with MOVQ from its xmm register; one that
+  has no register (a lane-by-lane operation left it in memory) loads from its slot. `reg` gives a
+  general register for a memory value: a vector operand takes `vec_use` (the bit cast, and the 16-byte
+  vector a result store spreads over two 8-byte parts, `ret_moves`).
 - arm64 pairs loads or stores at adjacent offsets in either order across up to seven pure
   scalar instructions (`pair_next`; checked sums and differences count as pure: a carry chain's loads
   pair). It never crosses another memory operation or control

@@ -306,6 +306,29 @@ pub(package) struct Gen {
     cs: ob::CStrs, // the object's C strings
 }
 
+// Whether `Gen::own_need` counts the registers of vector instruction `t` (its result or an operand is a
+// vector in a v register) by its operands: the kinds with at least 5000 measured cases, none over the
+// count, on the compiler, the test suite, the benchmarks, the vector kernels and a generated program per
+// lane type that uses every `std::simd` operation at every lane count (28 million instructions). The
+// lane-wise arithmetic, the bit operations, the left shift, loads, stores, calls, bit casts, wide
+// constants, splats, comparisons, selects, interleaves and lane reads and writes; of the vector
+// operations a minimum, a maximum, a sum of the lanes and the shifts by a scalar.
+const fn counted_vec(t: Inst) bool {
+    let op = t.op;
+    if op == O_VOP {
+        let c = (t.aux & VOP_CODE) as u32;
+        if c == core::OP_SHL_SCALAR || c == core::OP_SHR_SCALAR {
+            return true;
+        }
+        if c < core::OP_SIMD || c >= core::OP_CMP_LANES {
+            return false;
+        }
+        let k = (c - core::OP_SIMD) as u8;
+        return k == core::SIMD_MIN || k == core::SIMD_MAX || k == core::SIMD_REDUCE_ADD;
+    }
+    return op == O_WCONST || op >= O_ADD && op <= O_MUL || op >= O_AND && op <= O_SHL || op >= O_FADD && op <= O_FMUL || op == O_BITCAST || op == O_LOAD || op == O_STORE || op == O_CALL || op >= O_SPLAT && op <= O_VUNZIP || op >= O_VZIPLO && op <= O_VINSERT;
+}
+
 extend Gen {
     pub(package) fn new(pkg: &Package, o: &mut ob::Obj, apple: bool, elf: bool) Gen {
         return Gen {
@@ -2151,8 +2174,11 @@ extend Gen {
     }
 
     // The x0..x15 registers instruction `i` holds at once besides the homes (`end_inst` checks it;
-    // `plan_homes` leaves each block its instructions' most): 8 for an aggregate result or operand, a vector
-    // operation, assembly or a system operation; for any other, its general operands (a folded operand's
+    // `plan_homes` leaves each block its instructions' most): 8 for a result or an operand computed in
+    // memory (`mem_val`: an i128, a vector outside a v register), assembly, a system operation or a vector
+    // instruction of a kind `counted_vec` does not list; for any other, a lane-wise instruction or a
+    // vector operation on v registers too (one more for that one, 8 at most), its
+    // general operands (a folded operand's
     // own in its place; not its edges' arguments, which move into homes), its result (and an overflow
     // check's flag) and two temporaries (a constant operand's, an offset's), at least 4;
     // the entry's first instruction also the registers its parameters arrive in, which a body whose homes
@@ -2184,25 +2210,37 @@ extend Gen {
         return m.count_ones() as u32;
     }
 
+    // Whether value `v` is computed in memory: an i128, or a vector that no v register holds (one wider than
+    // 16 bytes, or one an instruction reads or writes in memory: `vmem`). Its instructions run lane by lane
+    // through general registers.
+    const fn mem_val(self: &Self, v: Value) bool {
+        let t = self.cr.vt(v);
+        return t == T_I128 || is_vec(t) && (!in_vreg(t) || self.vmem[self.cr.vx(v) as usize]);
+    }
+
     // `need` without the entry's parameters.
     fn own_need(self: &mut Self, i: u32) u32 {
         let b = self.cr.b();
         let t = b.insts[i as usize];
-        if in_mem(t.ty) || t.op == O_VOP || t.op == O_ASM || t.op == O_SYS {
+        if self.mem_val(i) || t.op == O_ASM || t.op == O_SYS {
             return 8;
         }
         lver::uses(b, t, &mut self.nuse);
-        // An overflow check's flag takes a register of its own.
-        let mut n: u32 = 1 + (t.op == O_ADDO || t.op == O_SUBO || t.op == O_MULO) as u32;
+        // An overflow check's flag takes a register of its own; a vector operation keeps one spare (the
+        // templates of some take all the rule counts), and at most the 8 it had.
+        let mut n: u32 = 1 + (t.op == O_ADDO || t.op == O_SUBO || t.op == O_MULO || t.op == O_VOP) as u32;
+        // Whether the instruction computes on vectors: its result or an operand is one.
+        let mut vec = is_vec(t.ty);
         // Each step takes one operand, a folded one's operands in its place: the list stops growing at 64.
         let mut k: usize = 0;
         while k < self.nuse.len() {
             let v = self.nuse[k];
             k += 1;
             let vt = self.cr.vt(v);
-            if in_mem(vt) {
+            if v != VNONE && self.mem_val(v) {
                 return 8;
             }
+            vec = vec || is_vec(vt);
             if (v & (VPARAM | VFLAG)) == 0 && v != VNONE && self.cr.lv.pfold[v as usize] && self.nuse.len() < 64 {
                 lver::uses(b, b.insts[v as usize], &mut self.nuse2);
                 for j in 0..self.nuse2.len() {
@@ -2212,7 +2250,11 @@ extend Gen {
             }
             n += (!is_v(vt) && !in_vreg(vt)) as u32;
         }
-        return (n + 2).max(4);
+        // A vector instruction of a kind not in the measured set keeps the 8 every one had.
+        if vec && !counted_vec(t) {
+            return 8;
+        }
+        return (n + 2).max(4).min(ast::pick(t.op == O_VOP, 8u32, 64u32));
     }
 
     // End the current instruction: its locks and temporaries end and its dead values free.
