@@ -5115,6 +5115,35 @@ fn proofs_are_recorded_per_module() {
     assert(still.out_has("cannot prove this 'ensures' clause"), "a failed proof is not recorded");
 }
 
+// A `@prove_exhaustive` function's module depends on the functions its runs call, not on every module:
+// an edit of another function's body proves its own module alone, an edit of a called one proves the
+// caller's module again.
+@test
+fn exhaustive_proofs_record_what_they_run() {
+    let p = cli::proj_new();
+    let cache = format("{}/cache", p.dir());
+    let _env = cli::set_env("SC_CACHE_DIR", &cache);
+    p.mkfile("build.toml", "bin = \"app\"\nroot = \"src/main.spc\"\n");
+    p.mkfile("src/lib.spc", "pub fn sq(x: u8) u32 { return x as u32 * x as u32; }\n");
+    p.mkfile("src/other.spc", "pub const K: i32 = 0;\npub fn id(x: u32) u32 { return x; }\n");
+    p.mkfile(
+        "src/main.spc",
+        "import lib;\nimport other;\n@prove_exhaustive\nfn bound(x: u8) {\n    assert(lib::sq(x) <= 65025);\n}\nfn main() i32 { return other::K; }\n",
+    );
+    let root = p.dir();
+    let first = cli::superc_env_in(root, "SC_CEMIT_STATS", "1", "build");
+    assert(first.ok() && first.out_has(", 0 from the proof record"), "the first build proves every module");
+    p.mkfile("src/other.spc", "pub const K: i32 = 0;\npub fn id(x: u32) u32 { return x + 0; }\n");
+    let other = cli::superc_env_in(root, "SC_CEMIT_STATS", "1", "build");
+    assert(other.ok() && other.out_has("prove: 1 to prove"), "a function the runs do not call proves its module alone");
+    p.mkfile("src/lib.spc", "pub fn sq(x: u8) u32 { return x as u32 * x as u32 + 1; }\n");
+    let called = cli::superc_env_in(root, "SC_CEMIT_STATS", "1", "build");
+    assert(
+        called.exit != 0 && called.out_has("prove: 2 to prove"),
+        "an edit of a called function proves the caller again",
+    );
+}
+
 // A struct's invariant is a fact of each of its values in another module: a proof there uses it.
 @test
 fn invariants_hold_in_other_modules() {

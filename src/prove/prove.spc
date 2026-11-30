@@ -1130,7 +1130,8 @@ struct PJob<const B: usize> {
 }
 
 // What the runs of inputs [`from`, `to`) of job `job` found: the first input whose run failed (`at`,
-// NO_INPUT: none) and its report; `cut`: the run took more than its share of the steps.
+// NO_INPUT: none) and its report; `cut`: the run took more than its share of the steps; `reads`: the
+// functions the runs entered (`iri::Interp.reads`: the run's site in the top 16 bits).
 struct PRes {
     job: u32,
     from: u64,
@@ -1141,6 +1142,7 @@ struct PRes {
     msg: String,
     note: String,
     note2: String,
+    reads: Vector<u64>,
 }
 
 // The steps each run of `job` may take.
@@ -24182,6 +24184,7 @@ fn run_inputs<const B: usize>(p: &loader::Package, keep: &irl::Keep, job: &PJob<
     // The parts of the job share `first` through atomic operations only.
     let first = ptr::cast_mut(&job.first);
     let mut e = engine(p);
+    e.reads = &mut r.reads;
     let mut args = Vector::<iri::IVal>::with_capacity(job.dims.len());
     let mut refs: u64 = 0;
     for j in 0..job.dims.len() {
@@ -24301,14 +24304,26 @@ fn fail_report(p: &loader::Package, b: &ir::CoreBody, e: &mut iri::Interp, k: u8
 
 // The `@prove_exhaustive` functions of `keep` outside the modules `skip` marks: their inputs split into
 // parts that run in parallel, and each function reports the run of its least failed input, whatever
-// the split.
+// the split. Each function's module reads (`reads`, when it has a vector per module) what its inputs'
+// bounds and its runs read.
 // The exhaustive proofs take built-in integers only: narrow numbers.
-fn prove_exhaustive(pv: &mut Prover<NUM_NARROW>, p: &loader::Package, keep: &irl::Keep, skip: &Vector<bool>) {
+fn prove_exhaustive(
+    pv: &mut Prover<NUM_NARROW>,
+    p: &loader::Package,
+    keep: &irl::Keep,
+    skip: &Vector<bool>,
+    reads: &mut Vector<Vector<u64>>,
+) {
     let mut jobs = Vector::<PJob<NUM_NARROW>>::new();
     for k in 0..keep.kept.len() {
         let kb = keep.kept.at(k);
         if kb.body.blocks.len() != 0 && !skip[kb.body.module as usize] && pv.exhaustive(kb.body.owner) {
-            switch pv.exhaustive_job(k) {
+            let job = pv.exhaustive_job(k);
+            let rd = pv.take_reads();
+            if reads.len() != 0 {
+                reads.index_mut(kb.body.module as usize).extend_copy(&rd);
+            }
+            switch job {
                 Some(j) => {
                     if j.inputs != 0 {
                         jobs.push(j);
@@ -24339,6 +24354,7 @@ fn prove_exhaustive(pv: &mut Prover<NUM_NARROW>, p: &loader::Package, keep: &irl
                     msg: String::new(),
                     note: String::new(),
                     note2: String::new(),
+                    reads: Vector::<u64>::new(),
                 },
             );
         }
@@ -24373,6 +24389,12 @@ fn prove_exhaustive(pv: &mut Prover<NUM_NARROW>, p: &loader::Package, keep: &irl
     for j in 0..jobs.len() {
         let mut done = false;
         while c < parts.len() && parts[c].job as usize == j {
+            if reads.len() != 0 {
+                let rm = reads.index_mut(keep.kept.at(jobs[j].k).body.module as usize);
+                for i in 0..parts[c].reads.len() {
+                    rm.push(parts[c].reads[i] & 0xFFFFFFFFFFFF);
+                }
+            }
             if !done && parts[c].at != NO_INPUT {
                 done = true;
                 pv.report_part(&jobs[j], &parts[c]);
@@ -24449,7 +24471,9 @@ pub(package) fn check_module(
     for i in 0..p.modules.len() {
         skip.push(i != m);
     }
-    prove_exhaustive(&mut pv, p, keep, &skip);
+    // The language server keeps no proof record: no reads.
+    let mut none = Vector::<Vector<u64>>::new();
+    prove_exhaustive(&mut pv, p, keep, &skip, &mut none);
     errs.append(pv.errs.index_mut(m));
     return true;
 }
@@ -24663,17 +24687,7 @@ pub(package) fn check_kept(
             }
         }
     }
-    prove_exhaustive(&mut pv, p, keep, skip);
-    // A `@prove_exhaustive` function's runs go through the evaluator, which reads what it calls: its module
-    // reads every module (NODE_NONE: a whole module).
-    for k in 0..n {
-        let kb = keep.kept.at(k);
-        if kb.body.blocks.len() != 0 && !skip[kb.body.module as usize] && pv.exhaustive(kb.body.owner) {
-            for y in 0..p.modules.len() {
-                reads.index_mut(kb.body.module as usize).push(y as u64 << 32 | NODE_NONE as u64);
-            }
-        }
-    }
+    prove_exhaustive(&mut pv, p, keep, skip, reads);
     for m in 0..p.modules.len() {
         reads.index_mut(m).sort();
         reads.index_mut(m).dedup();

@@ -123,8 +123,8 @@ prelude's sources, the bodies the build keeps of the module and their recursion 
 compiler identity, the target, the architecture, the level and the flags, and outside std `prove-steps`. Each key's `@d` lines list
 the functions of other modules whose bodies its proofs read (`prv::check_kept`: a callee's parameter
 writes, `ensures` chains, ownership), each with its text's hash (`tuc::body_hash`). A later build skips
-the proofs of each module whose key the record holds while each of its `@d` lines still holds; a failed obligation is never recorded. A `@prove_exhaustive` function's module reads every
-module. A module the tree's record misses reads the shared record of its key in the cache base
+the proofs of each module whose key the record holds while each of its `@d` lines still holds; a failed obligation is never recorded. A `@prove_exhaustive` function's module reads the
+functions its runs enter (`iri::Interp.reads`) and those its inputs' bounds read. A module the tree's record misses reads the shared record of its key in the cache base
 (`<base>/.prove/<key>`, `shared_record`, its `@d` lines by file), which every tree of any
 project shares, and writes it once its proofs held: a second tree of the same sources proves nothing
 again. `SC_CEMIT_STATS=1` prints
