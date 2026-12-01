@@ -253,12 +253,56 @@ fn congruence(which: u32) bool {
     return accepts(&tm, &st, &pf);
 }
 
+// `x * y == z * w` by congruence, operands joined in order (`which` 0, with the facts `x == z`, `y == w`), in
+// the other order of a commuting operation (4: `x == w`, `y == z`), or with no fact (5, and 6 for a
+// quotient, which does not commute), against `x * y < z * w`.
+fn commuted(which: u32) bool {
+    let mut tm = Terms::<B>::new();
+    let x = tm.var(32, false);
+    let y = tm.var(32, false);
+    let z = tm.var(32, false);
+    let w = tm.var(32, false);
+    let op = pick(which == 6, T_DIV, T_MUL);
+    let m1 = tm.arith(op, x, y, 64, false);
+    let m2 = tm.arith(op, z, w, 64, false);
+    let mut st = Stated::<B>::new();
+    let joined = which == VALID || which == 4;
+    if joined {
+        st.eqs.push(x as u64 << 32 | pick(which == 4, w, z) as u64);
+        st.eqs.push(y as u64 << 32 | pick(which == 4, z, w) as u64);
+    }
+    // m1 - m2 + 1 <= 0
+    let mut v = Vector::<LinTerm<B>>::new();
+    v.push(LinTerm::<B> { c: i128::one(), atom: m1 });
+    v.push(LinTerm::<B> { c: wide::<B>(-1), atom: m2 });
+    row(&mut st, &v, 1);
+    let mut pf = Proof::<B>::new();
+    if joined {
+        pf.facts.push(Fact { a: x, b: pick(which == 4, w, z), p: 0, q: NONE, kind: F_IN });
+        pf.facts.push(Fact { a: y, b: pick(which == 4, z, w), p: 1, q: NONE, kind: F_IN });
+        pf.cargs.push(0);
+        pf.cargs.push(1);
+    } else {
+        pf.cargs.push(NONE);
+        pf.cargs.push(NONE);
+    }
+    pf.facts.push(Fact { a: m1, b: m2, p: 0, q: 2, kind: F_CONG });
+    let f = (pf.facts.len() - 1) as u32;
+    let n = leaf2(&mut pf, mult(1, 0, RW_IN), mult(1, f, RW_EQ_GE));
+    end_tree(&mut pf, n, f + 1);
+    return accepts(&tm, &st, &pf);
+}
+
 @test
 fn congruence_facts() {
     assert(congruence(VALID), "a call over equal arguments");
     assert(!congruence(1), "calls of two functions");
     assert(!congruence(2), "an equality the branch does not state");
     assert(!congruence(3), "a tree that reads a fact past its prefix");
+    assert(commuted(VALID), "a product over equal operands");
+    assert(commuted(4), "a product over equal operands in the other order");
+    assert(!commuted(5), "two products whose operands no fact joins");
+    assert(!commuted(6), "two quotients whose operands no fact joins");
 }
 
 // `x <= y` and `y <= x` imply `x == y` (two trees, one per direction), so `f(x) == f(y)`, against
@@ -402,4 +446,23 @@ fn conflict_ends() {
     assert(!ends(5), "two positive literals joined");
     assert(ends(3), "two different constants joined");
     assert(!ends(4), "a constant joined to itself");
+}
+
+// A refutation's skeleton holds the formulas its first `seal` named: a later call with others is refused,
+// and a new refutation (`begin`) takes them.
+@test
+fn seal_keeps_its_formulas() {
+    let mut tm = Terms::<B>::new();
+    let p = tm.var(W_BOOL, false);
+    let q = tm.var(W_BOOL, false);
+    let mut hs = Vector::<u32>::new();
+    hs.push(p);
+    let none = Vector::<u32>::new();
+    let mut kn = Kernel::<B>::new();
+    kn.begin();
+    assert(kn.seal(&tm, &hs, p), "the first call");
+    assert(kn.seal(&tm, &hs, p), "a call with the same formulas");
+    assert(!kn.seal(&tm, &none, q), "a call with other formulas");
+    kn.begin();
+    assert(kn.seal(&tm, &none, q), "a new refutation");
 }

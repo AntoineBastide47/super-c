@@ -461,6 +461,9 @@ pub(package) struct Kernel<const B: usize> {
     sk_on: bool,
     sk_lems: u32,
     sk_used: u32,
+    // The formulas the first call of the refutation encoded: a later call with others is refused.
+    sk_hyps: Vector<u32>,
+    sk_goal: u32,
     sk: Blaster<B>,
     bl: Blaster<B>,
     blits: Vector<u64>,
@@ -521,6 +524,8 @@ extend<const B: usize> Kernel<B> {
             sk_on: false,
             sk_lems: 0,
             sk_used: 0,
+            sk_hyps: Vector::<u32>::new(),
+            sk_goal: NONE,
             sk: Blaster::<B>::new(),
             bl: Blaster::<B>::new(),
             blits: Vector::<u64>::new(),
@@ -678,9 +683,16 @@ extend<const B: usize> Kernel<B> {
 
     // The skeleton of `hyps` and the negation of `goal`, and the negation of each lemma, as clauses
     // (`skeleton`) for `covered`. The refutation's first call encodes the formulas; each call adds the
-    // lemmas found and used since the one before. False past a bound.
+    // lemmas found and used since the one before, and must name the same formulas. False past a bound
+    // and for other formulas.
     pub(package) fn seal(self: &mut Self, tm: &Terms<B>, hyps: &Vector<u32>, goal: u32) bool {
+        if self.sk_on && (goal != self.sk_goal || hyps.as_slice() != self.sk_hyps.as_slice()) {
+            return false;
+        }
         if !self.sk_on {
+            self.sk_hyps.clear();
+            self.sk_hyps.extend_copy(hyps);
+            self.sk_goal = goal;
             self.sk.reset(false);
             for j in 0..hyps.len() {
                 if !self.sk.assert(tm, hyps[j], true) {
@@ -886,10 +898,10 @@ extend<const B: usize> Kernel<B> {
                     }
                 }
                 if ok {
-                    break;
+                    return true;
                 }
             }
-            return true;
+            return false;
         }
         if f.kind == F_ARITH {
             if f.p as usize >= pf.trees.len() || f.q as usize >= pf.trees.len() {
@@ -1084,7 +1096,12 @@ extend<const B: usize> Kernel<B> {
             let nd = pf.nodes[r.i as usize];
             if r.kind == RW_SPLIT_LO {
                 self.row.push(LinTerm::<B> { c: Num::<B>::one(), atom: nd.atom });
-                *k = Num::<B>::zero() - nd.v;
+                switch ck(Num::<B>::zero().checked_sub(&nd.v)) {
+                    Some(v) => *k = v,
+                    None => {
+                        return false;
+                    },
+                }
                 return true;
             }
             self.row.push(LinTerm::<B> { c: wide::<B>(-1), atom: nd.atom });
