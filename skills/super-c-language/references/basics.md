@@ -136,8 +136,12 @@ first parameter most significant. A parameter is a `bool`, an integer, an enum w
 a shared reference to one of them; an integer ranges over the bounds its `requires` implies
 (`requires i < 300` on a `usize` gives 300 values). Each run checks each `ensures` at its return,
 each loop `invariant`, each callee's `requires`, each `assert`, that no operation traps or panics
-(also without clauses), and that the run ends within its equal share of 2^26 steps; an input whose
-own `requires` fails is skipped. The first failing input is reported at the clause, the call or the
+(also without clauses), that no `nat` goes below 0, and that the run ends within its equal share of
+2^26 steps; an input whose own `requires` fails is skipped. A run refuses (error "cannot evaluate this
+at compile time") what may differ on the target: the bits or the sign of a NaN, a C math function
+that IEEE 754 does not round exactly (`sin`, `exp`, `pow`; `sqrt`, `floor`, `fma` and the others it
+rounds exactly run), any float operation under fast-math flags, the identity of two reference
+parameters (the program may pass one object for both), and an `int` past 64 bits. The first failing input is reported at the clause, the call or the
 statement (`for example: c = Color::Blue, b = true`). Another parameter type, more inputs, or a
 generic function is error 540; a `decreases` on the function or on a loop in it is error 541 (each
 run ended), and a cycle of calls needs no measure on such a function. A lemma with an empty body

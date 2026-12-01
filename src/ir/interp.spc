@@ -12,6 +12,7 @@ import std::parallel::sync as psy;
 import math;
 import ast::ast as *;
 import module::loader as loader;
+import build_system::manifest as bman;
 import graph::items as gitems;
 import ir::core as ir;
 import ir::lower as irl;
@@ -529,6 +530,12 @@ const fn bt_unsigned(b: BuiltinType) bool {
 pub(package) struct DblRes {
     pub(package) ok: bool,
     pub(package) v: f64,
+}
+
+// Whether C library function `name` gives its result exactly rounded (IEEE 754), so every target's
+// gives the same.
+const fn libm_exact(name: str) bool {
+    return name == "sqrt" || name == "fabs" || name == "floor" || name == "ceil" || name == "trunc" || name == "round" || name == "fmod" || name == "copysign" || name == "fmin" || name == "fmax" || name == "fma";
 }
 
 pub(package) const fn libm1(name: str, x: f64) DblRes {
@@ -1177,6 +1184,8 @@ pub(package) struct Interp {
     pub(package) pa_depth: u32,
     pub(package) pa_span: tok::Span,
     pub(package) pa_top: tok::Span,
+    // The objects a prove run made for its by-reference arguments (`prove_run`).
+    pa_refs: Vector<u32>,
 }
 
 pub(package) fn interp_new(pkg: *const loader::Package) Interp {
@@ -1338,6 +1347,7 @@ pub(package) fn interp_new(pkg: *const loader::Package) Interp {
         pa_depth: 0,
         pa_span: tok::Span { start: 0, end: 0 },
         pa_top: tok::Span { start: 0, end: 0 },
+        pa_refs: Vector::<u32>::new(),
     };
 }
 
@@ -4967,6 +4977,11 @@ extend Interp {
                 self.ffi = true;
                 return self.fail();
             }
+            // A prove run computes with the compiler's C library, the program with its target's: only
+            // the functions that IEEE 754 rounds exactly give one result on every target.
+            if self.pa_on && !libm_exact(name) || self.fm_refused() {
+                return self.fail();
+            }
             let mut inv: [f64; 3] = [0.0f64, 0.0f64, 0.0f64];
             for i in 0..nargs {
                 if args.at(i).kind != IV_FLOAT {
@@ -4985,6 +5000,9 @@ extend Interp {
                 okm = r.ok;
                 v = r.v;
             } else if nargs == 2 {
+                if self.pa_on && name == "copysign" && inv[1] != inv[1] {
+                    return self.fail(); // a NaN's sign: `repun`
+                }
                 let r = if f32suf {
                     libm2f(name, inv[0] as f32, inv[1] as f32)
                 } else {
@@ -6715,6 +6733,10 @@ extend Interp {
         if ws != wd {
             return self.bail();
         }
+        // A NaN that an operation made has no fixed sign or payload: the target picks them.
+        if self.pa_on && v.kind == IV_FLOAT && v.f != v.f {
+            return self.bail();
+        }
         return Interp::bits_lane(Interp::lane_bits(v, sb, pw), db, m, t, pw);
     }
 
@@ -8067,6 +8089,9 @@ extend Interp {
             return IVal { kind: IV_OBJ, tm: tm, ty: tt, i: id, f: 0.0 };
         }
         let fl = bt == BuiltinType::BT_F32 || bt == BuiltinType::BT_F64;
+        if fl && self.fm_refused() {
+            return self.bail();
+        }
         let mask = c != 255u8 && (ir::simd_op(c).rule == ir::SR_MASK || ir::simd_op(c).rule == ir::SR_CHANGED);
         let mut bits: u64 = 0;
         let mut id: u32 = 0;
@@ -8087,7 +8112,11 @@ extend Interp {
             let mut have: u64 = 0;
             let mut j: u64 = 0;
             for i in 0..n {
-                let lb = Interp::lane_bits(self.vlane(x0, i, em, et), bt, pw);
+                let ln = self.vlane(x0, i, em, et);
+                if self.pa_on && fl && ln.f != ln.f {
+                    return self.bail(); // a NaN's bits: `repun`
+                }
+                let lb = Interp::lane_bits(ln, bt, pw);
                 for k in 0..w / 8 {
                     acc = acc | (lb >> k * 8 & 0xFF) << have;
                     have += 8;
@@ -8166,8 +8195,14 @@ extend Interp {
                     cv,
                 );
             } else if fl && (c == ir::SIMD_ABS || c == ir::SIMD_COPYSIGN) {
+                if self.pa_on && c == ir::SIMD_COPYSIGN && cv.f != cv.f {
+                    return self.bail(); // a NaN's sign: `repun`
+                }
                 r = Interp::fsign_lane(pick(c == ir::SIMD_ABS, 0u8, 2u8), a, cv, bt, rem, ret, pw);
             } else if fl {
+                if self.pa_on && c == ir::SIMD_IS_SIGN_NEG && a.f != a.f {
+                    return self.bail(); // a NaN's sign: `repun`
+                }
                 let mut bit = none();
                 let fv = self.lane_float(c, a.f, cv.f, self.vlane(x2, i, em, et).f, bt, &mut bit);
                 r = pick(mask, bit, iv_float(rem, ret, Interp::fround(fv, bt)));
@@ -8759,7 +8794,9 @@ extend Interp {
             let _ = self.bt_of(l.tm, l.ty, &mut ob);
             let mut rb = BuiltinType::BT_COUNT;
             let _ = self.bt_of(m, target, &mut rb);
-            return self.int_op(l.i, r.i, tok2, ob, rb, m, target);
+            let mut cb = BuiltinType::BT_COUNT;
+            let _ = self.bt_of(r.tm, r.ty, &mut cb);
+            return self.int_op(l.i, r.i, tok2, ob, rb, cb, m, target);
         }
         if l.kind == IV_BOOL && r.kind == IV_BOOL {
             return self.bool_op(l.i != 0, r.i != 0, tok2, m, target);
@@ -8774,6 +8811,12 @@ extend Interp {
         // pointer equality; a null literal is the int 0, and the abstract null is object id 0
         if l.kind == IV_PTR && r.kind == IV_PTR || eqop && (l.kind == IV_PTR && r.kind == IV_INT && r.i == 0 || l.kind == IV_INT && l.i == 0 && r.kind == IV_PTR) {
             if !eqop {
+                return self.bail();
+            }
+            // Two by-reference arguments of a prove run are two objects; the program's may be one.
+            if self.pa_on && l.kind == IV_PTR && r.kind == IV_PTR && pv_obj(l) != pv_obj(r) && self.pa_ref(pv_obj(l)) && self.pa_ref(
+                pv_obj(r),
+            ) {
                 return self.bail();
             }
             return iv_bool(m, target, l.i == r.i == (teq0 == TokenType::EqualEqual));
@@ -8819,6 +8862,9 @@ extend Interp {
     }
 
     const fn float_op(self: &mut Self, a: f64, c: f64, tok2: u32, tb: BuiltinType, m: ModuleId, target: TypeId) IVal {
+        if self.fm_refused() {
+            return self.bail();
+        }
         let t = (tok2 as u8) as TokenType;
         if t == TokenType::EqualEqual {
             return iv_bool(m, target, a == c);
@@ -8893,6 +8939,7 @@ extend Interp {
         tok2: u32,
         lb: BuiltinType,
         rb: BuiltinType,
+        cb: BuiltinType,
         m: ModuleId,
         target: TypeId,
     ) IVal {
@@ -8909,19 +8956,19 @@ extend Interp {
         if ob != BuiltinType::BT_COUNT {
             bits = bt_bits(ob, self.pw());
         }
-        if t == TokenType::EqualEqual {
-            return iv_bool(m, target, a == c);
-        }
-        if t == TokenType::BangEqual {
-            return iv_bool(m, target, a != c);
-        }
-        if t == TokenType::LessThan || t == TokenType::LessThanEqual || t == TokenType::GreaterThan || t == TokenType::GreaterThanEqual {
-            let mut lt = false;
-            let eq = a == c;
-            if uns {
-                lt = a as u64 < c as u64;
-            } else {
-                lt = a < c;
+        if t == TokenType::EqualEqual || t == TokenType::BangEqual || t == TokenType::LessThan || t == TokenType::LessThanEqual || t == TokenType::GreaterThan || t == TokenType::GreaterThanEqual {
+            // Each operand's value at its own type (`lb`, `cb`; the other's when one is unknown): an
+            // unsigned value past `i64::MAX` holds negative bits, and the checker widens an operand without
+            // retyping it (`u32 < i64`).
+            let xa = cval_exact(a, pick(lb != BuiltinType::BT_COUNT, lb, cb));
+            let xc = cval_exact(c, pick(cb != BuiltinType::BT_COUNT, cb, lb));
+            let eq = xa == xc;
+            let lt = xa < xc;
+            if t == TokenType::EqualEqual {
+                return iv_bool(m, target, eq);
+            }
+            if t == TokenType::BangEqual {
+                return iv_bool(m, target, !eq);
             }
             if t == TokenType::LessThan {
                 return iv_bool(m, target, lt);
@@ -9054,6 +9101,10 @@ extend Interp {
         } else {
             return self.bail();
         }
+        if rb == BuiltinType::BT_NAT && v < 0 {
+            self.it_trap(IT_TRAP_UB_OVERFLOW, "a nat below 0");
+            return none();
+        }
         if rb != BuiltinType::BT_COUNT && !fits(rb, v, self.pw()) {
             if bt_signed(rb) {
                 self.it_trap(IT_TRAP_UB_OVERFLOW, "arithmetic overflow");
@@ -9070,6 +9121,9 @@ extend Interp {
             return iv_bool(m, target, v.i == 0);
         }
         if v.kind == IV_FLOAT && t == TokenType::Minus {
+            if self.fm_refused() {
+                return self.bail();
+            }
             let mut tb = BuiltinType::BT_F64;
             let _ = self.bt_of(v.tm, v.ty, &mut tb);
             let mut r = -v.f;
@@ -9349,6 +9403,14 @@ extend Interp {
             }
             return iv_float(m, target, fv);
         }
+        if v.kind == IV_FLOAT && bt_unbounded(tb) {
+            // `int` and `nat` hold every integer, so no end saturates; past 64 bits this engine holds none.
+            let t = math::trunc(v.f);
+            if v.f != v.f || t >= 9223372036854775808.0 || t < -9223372036854775808.0 || tb == BuiltinType::BT_NAT && t < 0.0 {
+                return self.bail();
+            }
+            return iv_int(m, target, t as i64);
+        }
         if v.kind == IV_FLOAT {
             // saturating: NaN is 0, a value past either end of the target is that end
             let bits = bt_bits(tb, self.pw());
@@ -9370,6 +9432,19 @@ extend Interp {
                 return iv_int(m, target, wrap_to(tb, (1u64 << (bits - 1) as u64).wrapping_neg() as i64, self.pw()));
             }
             return iv_int(m, target, t as i64);
+        }
+        if v.kind == IV_INT && bt_unbounded(tb) {
+            // An unsigned value past `i64::MAX` holds negative bits: an `int` this engine cannot hold.
+            let mut sb = BuiltinType::BT_I64;
+            let _ = self.bt_of(v.tm, v.ty, &mut sb);
+            if bt_unsigned(sb) && v.i < 0 {
+                return self.bail();
+            }
+            if tb == BuiltinType::BT_NAT && v.i < 0 {
+                self.it_trap(IT_TRAP_UB_OVERFLOW, "a nat below 0");
+                return none();
+            }
+            return iv_int(m, target, v.i);
         }
         if v.kind == IV_BOOL || v.kind == IV_INT {
             return iv_int(m, target, wrap_to(tb, v.i, self.pw()));
@@ -10641,6 +10716,23 @@ extend Interp {
         self.pa_top = self.top_span;
     }
 
+    // Whether object `id` holds a by-reference argument of the prove run: the program may pass one
+    // object for two of them, which the run never does.
+    const fn pa_ref(self: &Self, id: u32) bool {
+        for i in 0..self.pa_refs.len() {
+            if self.pa_refs[i] == id {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    // Whether a prove run meets a float operation that the build's fast-math flags let the optimizer
+    // change (`bman::CG_FAST_MATH`): the run computes one IEEE value, the program may compute another.
+    const fn fm_refused(self: &Self) bool {
+        return self.pa_on && (self.p().cg & bman::CG_FAST_MATH) != 0;
+    }
+
     /// `@prove_exhaustive`: run kept body `b` on `args` within `steps` steps; each argument `i` whose
     /// bit `refs` sets is passed as a shared reference to a new object that holds it. The outcome
     /// (`PR_*`); the `pa_*`, `trap*` or `unsup_*` fields describe a failure.
@@ -10656,6 +10748,7 @@ extend Interp {
         self.pa_set = false;
         self.pa_on = true;
         self.max_steps = steps;
+        self.pa_refs.clear();
         let mut av = Vector::<IVal>::with_capacity(args.len());
         for i in 0..args.len() {
             let v = *args.at(i);
@@ -10665,6 +10758,7 @@ extend Interp {
                     break;
                 }
                 self.store(id, 0, v);
+                self.pa_refs.push(id);
                 av.push(iv_ptr(b.module, b.locals.at(b.returns as usize + i).ty, id, 0));
             } else {
                 av.push(v);

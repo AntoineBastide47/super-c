@@ -592,7 +592,7 @@ fn unproved_ghost_code_is_an_error() {
     // A pointer moved in ghost code moves nowhere it must stay: no rule bounds `n` there.
     b.add(
         "a pointer moved in a clause bounded as one moved in code that runs",
-        "lemma l(p: *mut u64, n: usize)\n    requires p != null\n    requires unsafe (p + n) != null\n    ensures n < 2305843009213693952\n{}\n",
+        "lemma l(p: *mut u64, n: usize)\n    requires p != null\n    requires unsafe (p + n) != null\n    ensures n as int <= usize::MAX as int / 8\n{}\n",
         "cannot prove this 'ensures' clause",
     );
     // Every order comparison with a NaN is false: a NaN constant bounds no float.
@@ -1937,6 +1937,12 @@ fn main() i32 {
 
 // `@prove_exhaustive`: each function's runs over all its inputs hold, so the build proves it and runs.
 fn exhaustive_proofs(b: &mut h::ExitBatch) {
+    // A comparison reads each operand at its own type, in a constant as at run time: `0u32 < -1i64` is false.
+    b.add(
+        "a constant that compares an u32 with an i64",
+        "const fn lt(x: u32, y: i64) bool {\n    return x < y;\n}\nconst C: bool = lt(0, 0 - 1);\nfn main() i32 {\n    return C as i32;\n}\n",
+        0,
+    );
     b.add(
         "a table and its inverse, proved as a lemma with an empty body",
         M"(const S: [u8; 4] = [2, 0, 3, 1];
@@ -5094,7 +5100,52 @@ fn exhaustive_failures_are_reported() {
         "cannot prove the interface's 'ensures' at this return",
         "9:74",
     );
+    // A run holds what the program computes on every target, or it refuses: `nat` stays at least 0, `int`
+    // holds an `u64` past `i64::MAX`, a comparison reads each operand at its own type, and the runs never
+    // read a NaN's bits, call a C function that rounds per library, compute floats under fast-math or
+    // give two references one object.
+    b.add(
+        "a nat below 0",
+        "@prove_exhaustive\nlemma bad(x: u8) requires x == 1 ensures ((x as int) - 5) as nat < 0 {}\n",
+        "a nat below 0",
+    );
+    b.add(
+        "an u64 past i64::MAX as an int",
+        "@prove_exhaustive\nlemma neg(x: u64) requires x == 18446744073709551615 ensures x as int < 0 {}\n",
+        "'@prove_exhaustive' cannot evaluate this at compile time",
+    );
+    b.add(
+        "an unsigned operand below a wider signed one",
+        "@prove_exhaustive\nfn lt(x: u8) bool requires x == 0 ensures |r| r { return (x as u32) < (x as i64) - 1; }\n",
+        "this 'ensures' clause does not hold",
+    );
+    b.add(
+        "the bits of a NaN",
+        "@prove_exhaustive\nfn f(x: u8) f64 requires x == 0 ensures |r| r.to_bits() == 0x7FF8000000000000 {\n    let z = x as f64;\n    return z / z;\n}\n",
+        "'@prove_exhaustive' cannot evaluate this at compile time",
+    );
+    // The wasm target's `sin` is std's own code (`std/rt/libm.spc`), which the run evaluates.
+    if !h::target_lane() {
+        b.add(
+            "a sine",
+            "@prove_exhaustive\nfn f(x: u8) f64 requires x == 0 ensures |r| r.to_bits() == 4596071417487880053 {\n    return (0.1928f64 + x as f64).sin();\n}\n",
+            "'@prove_exhaustive' cannot evaluate this at compile time",
+        );
+    }
+    b.add(
+        "two references compared",
+        "@prove_exhaustive\nfn same(a: &bool, b: &bool) bool ensures |r| !r {\n    return (a as *const bool) == (b as *const bool);\n}\n",
+        "'@prove_exhaustive' cannot evaluate this at compile time",
+    );
     h::expect_build_errs(b);
+    let fm = h::diff_build(
+        "@prove_exhaustive\nfn f(x: u8) f64 requires x == 1 ensures |r| r.to_bits() == 0 {\n    let a = x as f64 * 0.1;\n    let p: f64 = 0.010000000000000002;\n    return a * a - p;\n}\nfn main() i32 {\n    return 0;\n}\n",
+        ["-ffast-math"],
+    );
+    assert(
+        !fm.built && cli::diag_has(&fm.diag, "'@prove_exhaustive' cannot evaluate this at compile time"),
+        "a float product under fast-math",
+    );
 }
 
 // A build checks no contract at run time unless `-fcontract-checks` asks: with the proofs skipped,

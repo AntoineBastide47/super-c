@@ -56,7 +56,8 @@ instance it demands, once per instance; after a failure in the graph's check
 (`Interp.inst_asserts_failed`) it reports nothing more, so each failure is reported once.
 `SC_CEMIT_STATS` prints `cemit-stage inst-asserts: <ms> ms, <n> instances`. The prover runs a
 `@prove_exhaustive` function's kept body through `Interp::prove_run` (stages.md, `prove_cached`):
-one run per input within a step count it gives, a shared-reference argument boxed in a new object;
+one run per input within a step count it gives, a shared-reference argument boxed in a new object
+(`pa_refs`: comparing two of them refuses);
 the outcome is `PR_OK`, `PR_ASSERT` (a failed contract or `assert`, recorded by `assert_failed` in
 `pa_*`: the first one, not one of a constant's evaluation), `PR_TRAP` or `PR_REFUSED` (an operation
 the evaluator does not model, `refused_text`). `trap_frames` gives the calls a trap happened in,
