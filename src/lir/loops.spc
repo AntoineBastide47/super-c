@@ -9236,19 +9236,7 @@ extend LoopOpt {
         let on = b.edge(ast::pick(cap != 0, g, sp), &self.args);
         let _ = self.vi(b, Inst { op: O_JMP, ty: T_NONE, aux: 0, a: on, b: 0, c: 0 }, l0);
         self.vblock(b, fl, fstart, b.params.len() as u32, 0, hb.flags, ih);
-        // The loop's new preheader; the preheader enters the guard.
-        let sps = self.vblock_params(b, h);
-        let sstart = b.insts.len() as u32;
-        self.args.truncate(0);
-        for q in 0..np {
-            self.args.push(VPARAM | sps + q);
-        }
-        let to_h = b.edge(h, &self.args);
-        let _ = self.vi(b, Inst { op: O_JMP, ty: T_NONE, aux: 0, a: to_h, b: 0, c: 0 }, l0);
-        self.vblock(b, sp, sstart, sps, hb.param_len, hb.flags, g);
-        let pe = term(b, p).a;
-        b.pool[pe as usize] = g;
-        b.blocks.index_mut(h as usize).flags |= BLOCK_NOVEC;
+        self.unroll_exit(b, h, p, sp, g);
         if whole && !self.vne {
             let th = term(b, h);
             let out = ast::pick(b.edge_target(th.b) == u, th.c, th.b);
@@ -9526,19 +9514,7 @@ extend LoopOpt {
                 }
             }
         }
-        self.args.truncate(0);
-        let tu = term(b, u).a;
-        for q in 0..b.edge_nargs(tu) {
-            self.args.push(self.um(b, h, b.edge_arg(tu, q)));
-        }
-        let back = b.edge(h, &self.args);
-        let _ = self.vi(
-            b,
-            Inst { op: O_JMP, ty: T_NONE, aux: 0, a: back, b: 0, c: 0 },
-            b.locs[(ub.start + ub.len - 1) as usize],
-        );
-        self.lorig.push(NONE);
-        return self.lin_close(b, h, start, ub.flags, e, ein);
+        return self.lin_jump_back(b, h, u, start, e, ein);
     }
 
     // `linearize` of a body whose branch (`te`, ending block `e`, which the header enters by `ein`) leaves
@@ -9829,6 +9805,11 @@ extend LoopOpt {
             self.imap[i as usize] = b.push_at(t, i);
             self.lorig.push(i);
         }
+        return self.lin_jump_back(b, h, u, start, e, ein);
+    }
+
+    fn lin_jump_back(self: &mut Self, b: &mut Body, h: u32, u: u32, start: u32, e: u32, ein: u32) u32 {
+        let ub = b.blocks[u as usize];
         self.args.truncate(0);
         let tu = term(b, u).a;
         for q in 0..b.edge_nargs(tu) {
@@ -12129,29 +12110,69 @@ extend LoopOpt {
         return self.cis + (v & ~VFLAG) - hb.start | v & VFLAG;
     }
 
-    // Instruction `t0` of a loop block past header `h`, its values `rn`'s: operands, value lists and
-    // edges' arguments, the lists and edges new when one changes.
-    fn renamed(self: &mut Self, b: &mut Body, t0: Inst, h: u32) Inst {
+    // Rewrite instruction `t0`'s operands, value lists, and edges under `mode`:
+    // 0: `rn(b, p0, v)` (rename past header `p0`), 1: `landed(v, p0)` (outside loop -> landing params),
+    // 2: `cv(v)` (unroll/peel copy with header `p0` -> `p1`).
+    const fn rw_val(self: &Self, b: &Body, mode: u8, p0: u32, v: Value) Value {
+        if mode == 0 {
+            return self.rn(b, p0, v);
+        }
+        if mode == 1 {
+            return self.landed(v, p0);
+        }
+        return self.cv(v);
+    }
+
+    fn rw_list(self: &Self, b: &mut Body, mode: u8, at: u32, n: u32, p0: u32) u32 {
+        if mode != 2 {
+            let mut any = false;
+            for q in 0..n {
+                let v = b.pool[(at + q) as usize];
+                any = any || self.rw_val(b, mode, p0, v) != v;
+            }
+            if !any {
+                return at;
+            }
+        }
+        let out = b.pool.len() as u32;
+        for q in 0..n {
+            let v = self.rw_val(b, mode, p0, b.pool[(at + q) as usize]);
+            b.pool.push(v);
+        }
+        return out;
+    }
+
+    fn rw_edge(self: &mut Self, b: &mut Body, mode: u8, e: u32, p0: u32, p1: u32) u32 {
+        if mode == 0 {
+            return self.renamed_edge(b, e, p0);
+        }
+        if mode == 1 {
+            return self.landed_edge(b, e, p0);
+        }
+        return self.copy_edge(b, e, p0, p1);
+    }
+
+    fn rw_inst(self: &mut Self, b: &mut Body, t0: Inst, mode: u8, p0: u32, p1: u32) Inst {
         let mut t = t0;
         let f = op_info(t.op).form;
         if lv::operand_a(f) {
-            t.a = self.rn(b, h, t.a);
+            t.a = self.rw_val(b, mode, p0, t.a);
         }
         if lv::operand_b(f) {
-            t.b = self.rn(b, h, t.b);
+            t.b = self.rw_val(b, mode, p0, t.b);
         }
         if lv::operand_c(f) {
-            t.c = self.rn(b, h, t.c);
+            t.c = self.rw_val(b, mode, p0, t.c);
         }
         if f == F_CALL || f == F_CALLIND {
-            t.c = self.renamed_list(b, t.c, t.aux, h);
+            t.c = self.rw_list(b, mode, t.c, t.aux, p0);
         } else if f == F_VOP || f == F_ASM {
-            t.a = self.renamed_list(b, t.a, t.b, h);
+            t.a = self.rw_list(b, mode, t.a, t.b, p0);
         } else if f == F_JMP {
-            t.a = self.renamed_edge(b, t.a, h);
+            t.a = self.rw_edge(b, mode, t.a, p0, p1);
         } else if f == F_BR {
-            t.b = self.renamed_edge(b, t.b, h);
-            t.c = self.renamed_edge(b, t.c, h);
+            t.b = self.rw_edge(b, mode, t.b, p0, p1);
+            t.c = self.rw_edge(b, mode, t.c, p0, p1);
         } else if f == F_SWITCH {
             let at = b.pool.len() as u32;
             for _ in 0..t.aux as u32 + 1 {
@@ -12159,7 +12180,7 @@ extend LoopOpt {
             }
             for k in 0..t.aux as u32 + 1 {
                 let e0 = b.pool[(t.c + k) as usize];
-                let e = self.renamed_edge(b, e0, h);
+                let e = self.rw_edge(b, mode, e0, p0, p1);
                 b.pool[(at + k) as usize] = e;
             }
             t.c = at;
@@ -12167,21 +12188,10 @@ extend LoopOpt {
         return t;
     }
 
-    fn renamed_list(self: &Self, b: &mut Body, at: u32, n: u32, h: u32) u32 {
-        let mut any = false;
-        for q in 0..n {
-            let v = b.pool[(at + q) as usize];
-            any = any || self.rn(b, h, v) != v;
-        }
-        if !any {
-            return at;
-        }
-        let out = b.pool.len() as u32;
-        for q in 0..n {
-            let v = self.rn(b, h, b.pool[(at + q) as usize]);
-            b.pool.push(v);
-        }
-        return out;
+    // Instruction `t0` of a loop block past header `h`, its values `rn`'s: operands, value lists and
+    // edges' arguments, the lists and edges new when one changes.
+    fn renamed(self: &mut Self, b: &mut Body, t0: Inst, h: u32) Inst {
+        return self.rw_inst(b, t0, 0, h, 0);
     }
 
     fn renamed_edge(self: &mut Self, b: &mut Body, e: u32, h: u32) u32 {
@@ -14376,39 +14386,7 @@ extend LoopOpt {
     // Instruction `t` outside the loop with each value that leaves the loop the landing block's parameter
     // for it (at `base` on): its operands, value lists and edges' arguments, the lists and edges new.
     fn relanded(self: &mut Self, b: &mut Body, t0: Inst, base: u32) Inst {
-        let mut t = t0;
-        let f = op_info(t.op).form;
-        if lv::operand_a(f) {
-            t.a = self.landed(t.a, base);
-        }
-        if lv::operand_b(f) {
-            t.b = self.landed(t.b, base);
-        }
-        if lv::operand_c(f) {
-            t.c = self.landed(t.c, base);
-        }
-        if f == F_CALL || f == F_CALLIND {
-            t.c = self.landed_list(b, t.c, t.aux, base);
-        } else if f == F_VOP || f == F_ASM {
-            t.a = self.landed_list(b, t.a, t.b, base);
-        } else if f == F_JMP {
-            t.a = self.landed_edge(b, t.a, base);
-        } else if f == F_BR {
-            t.b = self.landed_edge(b, t.b, base);
-            t.c = self.landed_edge(b, t.c, base);
-        } else if f == F_SWITCH {
-            let at = b.pool.len() as u32;
-            for _ in 0..t.aux as u32 + 1 {
-                b.pool.push(0);
-            }
-            for k in 0..t.aux as u32 + 1 {
-                let e0 = b.pool[(t.c + k) as usize];
-                let e = self.landed_edge(b, e0, base);
-                b.pool[(at + k) as usize] = e;
-            }
-            t.c = at;
-        }
-        return t;
+        return self.rw_inst(b, t0, 1, base, 0);
     }
 
     // `v`, or the landing block's parameter for it (from `base`) when it leaves the loop.
@@ -14419,23 +14397,6 @@ extend LoopOpt {
             }
         }
         return v;
-    }
-
-    // The `n` values at pool `at`, or a new list with the landing block's parameters when one leaves.
-    fn landed_list(self: &Self, b: &mut Body, at: u32, n: u32, base: u32) u32 {
-        let mut any = false;
-        for q in 0..n {
-            any = any || self.lout.contains(&b.pool[(at + q) as usize]);
-        }
-        if !any {
-            return at;
-        }
-        let out = b.pool.len() as u32;
-        for q in 0..n {
-            let v = self.landed(b.pool[(at + q) as usize], base);
-            b.pool.push(v);
-        }
-        return out;
     }
 
     // Edge `e`, or a new one with the landing block's parameters when an argument leaves the loop.
@@ -14861,49 +14822,7 @@ extend LoopOpt {
 
     // Instruction `t0` of the loop for the copy: its values the copy's, its value lists and edges new.
     fn copy_inst(self: &mut Self, b: &mut Body, t0: Inst, h: u32, next_h: u32) Inst {
-        let mut t = t0;
-        let f = op_info(t.op).form;
-        if lv::operand_a(f) {
-            t.a = self.cv(t.a);
-        }
-        if lv::operand_b(f) {
-            t.b = self.cv(t.b);
-        }
-        if lv::operand_c(f) {
-            t.c = self.cv(t.c);
-        }
-        if f == F_CALL || f == F_CALLIND {
-            t.c = self.copy_list(b, t.c, t.aux);
-        } else if f == F_VOP || f == F_ASM {
-            t.a = self.copy_list(b, t.a, t.b);
-        } else if f == F_JMP {
-            t.a = self.copy_edge(b, t.a, h, next_h);
-        } else if f == F_BR {
-            t.b = self.copy_edge(b, t.b, h, next_h);
-            t.c = self.copy_edge(b, t.c, h, next_h);
-        } else if f == F_SWITCH {
-            let at = b.pool.len() as u32;
-            for k in 0..t.aux as u32 + 1 {
-                b.pool.push(0);
-            }
-            for k in 0..t.aux as u32 + 1 {
-                let e0 = b.pool[(t.c + k) as usize];
-                let e = self.copy_edge(b, e0, h, next_h);
-                b.pool[(at + k) as usize] = e;
-            }
-            t.c = at;
-        }
-        return t;
-    }
-
-    // A copy of the `n` values at pool `at`, in the copy's numbering.
-    fn copy_list(self: &Self, b: &mut Body, at: u32, n: u32) u32 {
-        let out = b.pool.len() as u32;
-        for q in 0..n {
-            let v = self.cv(b.pool[(at + q) as usize]);
-            b.pool.push(v);
-        }
-        return out;
+        return self.rw_inst(b, t0, 2, h, next_h);
     }
 
     // A copy of edge `e`: into the copy's block for a loop block, `next_h` for the header, else the same

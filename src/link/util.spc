@@ -1060,3 +1060,75 @@ fn runs(n: usize, cs: &Vector<OrderCall>) Vector<u64> {
     }
     return r;
 }
+
+struct RelChunk<R> {
+    lo: u32,
+    hi: u32,
+    out: Vector<R>,
+    bad: bool,
+    err: String,
+}
+
+struct RelCtx<L, R> {
+    l: *const L,
+    b: *const u8,
+    blen: usize,
+    img: Img,
+    chunks: *mut RelChunk<R>,
+    f: fn(&L, []u8, Img, usize, &mut Vector<R>, &mut String) bool,
+}
+
+fn rel_chunk_run<L, R>(ctx: *mut void, c: usize) {
+    let x = unsafe &*(ctx as *const RelCtx<L, R>);
+    let ch = unsafe &mut *(x.chunks + c);
+    let b = unsafe Slice::<u8> { ptr: x.b, len: x.blen };
+    for s in ch.lo as usize..ch.hi as usize {
+        if !x.f(unsafe &*x.l, b, x.img, s, &mut ch.out, &mut ch.err) {
+            ch.bad = true;
+            return;
+        }
+    }
+}
+
+/// Apply per-section relocation callback `f` in parallel chunks weighted by `w`, merging per-chunk
+/// outputs into `out` in section order. Fails on the first chunk error in section order.
+pub(package) fn run_relocs<L, R: Copy>(
+    l: &L,
+    b: []u8,
+    img: &mut Vector<u8>,
+    w: &Vector<u64>,
+    jobs: u32,
+    f: fn(&L, []u8, Img, usize, &mut Vector<R>, &mut String) bool,
+    out: &mut Vector<R>,
+    err: &mut String,
+) bool {
+    let mut ends = Vector::<u32>::new();
+    chunk_ends(w, &mut ends);
+    let mut chunks = Vector::<RelChunk<R>>::with_capacity(ends.len());
+    for c in 0..ends.len() {
+        chunks.push(
+            RelChunk::<R> {
+                lo: if c == 0 {
+                    0
+                } else {
+                    ends[c - 1]
+                },
+                hi: ends[c],
+                out: Vector::<R>::new(),
+                bad: false,
+                err: String::new(),
+            },
+        );
+    }
+    let mut cx = RelCtx::<L, R> { l: l, b: b.ptr, blen: b.len(), img: Img::of(img), chunks: chunks.as_mut_ptr(), f: f };
+    par::chunks(chunks.len(), jobs, rel_chunk_run::<L, R>, (&mut cx) as *mut RelCtx<L, R>);
+    for c in 0..chunks.len() {
+        let ch = chunks.index_mut(c);
+        out.extend_from_slice(&ch.out);
+        if ch.bad {
+            err.push_string(&ch.err);
+            return false;
+        }
+    }
+    return true;
+}

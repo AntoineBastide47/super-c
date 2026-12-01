@@ -34,9 +34,6 @@ import link::link as lk;
 import link::util as lu;
 import build_system::ext as ext;
 
-// A failed child's captured output is replayed up to this many bytes; the file keeps the rest.
-const LOG_LIMIT: usize = 65536;
-
 // Recursively collect regular files under dir as paths relative to `base` (no leading '/').
 fn walk_files(dir: str, base_len: usize, out: &mut Vector<String>) {
     let names = list_dir(dir, false).unwrap_or(Vector::<String>::new());

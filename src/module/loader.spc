@@ -7196,6 +7196,45 @@ extend Package {
 
     // Cross-module name lookup.
 
+    fn index_modules_and_sccs(self: &Self, idx: &mut PkgIndex, from: usize, n: usize) {
+        for m in from..n {
+            idx.mod_items.push(idx.items.len() as u32);
+            idx.name_maps.push(Map::<u64, u32>::new());
+            idx.mod_imports.push(idx.imports.len() as u32);
+            idx.mod_globs.push(idx.globs.len() as u32);
+            idx.mod_exts.push(idx.exts.len() as u32);
+            if self.modules[m].has_ast {
+                self.index_module(idx, m as ModuleId);
+            }
+        }
+        idx.mod_items.push(idx.items.len() as u32);
+        idx.mod_imports.push(idx.imports.len() as u32);
+        idx.mod_globs.push(idx.globs.len() as u32);
+        idx.mod_exts.push(idx.exts.len() as u32);
+        idx.built_mods = n as u32;
+        // Strongly connected components of the import graph (mutually importing modules share one),
+        // numbered in completion order.
+        let mut tgt = Vector::<u32>::with_capacity(idx.imports.len());
+        for e in 0..idx.imports.len() {
+            tgt.push(idx.imports[e]);
+        }
+        idx.scc_of.clear();
+        let _ = gitems::condense(n, &idx.mod_imports, &tgt, &mut idx.scc_of);
+    }
+
+    fn fill_sugar_items(self: &Self) {
+        let mods: []str = SI_MODULES;
+        let names: []str = SI_NAMES;
+        for si in 0..SI_COUNT_N {
+            let mut hit = LookupHit { node: NODE_NONE, mid: 0 };
+            let m = self.find(mods[si]);
+            if m >= 0 {
+                hit = self.glob_lookup(m as ModuleId, names[si], false);
+            }
+            unsafe (*self.index.get()).sugar_items.push(hit);
+        }
+    }
+
     /// (Re)build the package declaration index: symbols, items, name maps, import adjacency, and
     /// SCCs, in deterministic module and source order. Called through ensure_index
     /// on first lookup after loading; a module appended later (the LSP's batch load) triggers a full
@@ -7204,28 +7243,7 @@ extend Package {
     pub(package) fn build_index(self: &Self) {
         let n = self.modules.len();
         let mut idx = PkgIndex {};
-        idx.built_mods = n as u32;
-        for m in 0..n {
-            idx.mod_items.push(idx.items.len() as u32);
-            idx.name_maps.push(Map::<u64, u32>::new());
-            idx.mod_imports.push(idx.imports.len() as u32);
-            idx.mod_globs.push(idx.globs.len() as u32);
-            idx.mod_exts.push(idx.exts.len() as u32);
-            if self.modules[m].has_ast {
-                self.index_module(&mut idx, m as ModuleId);
-            }
-        }
-        idx.mod_items.push(idx.items.len() as u32);
-        idx.mod_imports.push(idx.imports.len() as u32);
-        idx.mod_globs.push(idx.globs.len() as u32);
-        idx.mod_exts.push(idx.exts.len() as u32);
-        // Strongly connected components of the import graph (mutually importing modules share one),
-        // numbered in completion order.
-        let mut tgt = Vector::<u32>::with_capacity(idx.imports.len());
-        for e in 0..idx.imports.len() {
-            tgt.push(idx.imports[e]);
-        }
-        let _ = gitems::condense(n, &idx.mod_imports, &tgt, &mut idx.scc_of);
+        self.index_modules_and_sccs(&mut idx, 0, n);
         self.index_pl_deps(&mut idx);
         // The prelude name map: every public top-level name of every prelude module, keyed by
         // (symbol, namespace), the first prelude module in module order winning (the order a walk
@@ -7265,16 +7283,7 @@ extend Package {
         // Sugar-shim table: (module path, fn name) hooks, resolved through the finished index (find
         // and glob_lookup read self.idx). glob_lookup only warms closure caches; the index tables it
         // answers from are final above, so resolving after the swap sees exactly the built state.
-        for si in 0..SI_COUNT_N {
-            let mods: []str = SI_MODULES;
-            let names: []str = SI_NAMES;
-            let mut hit = LookupHit { node: NODE_NONE, mid: 0 };
-            let m = self.find(mods[si]);
-            if m >= 0 {
-                hit = self.glob_lookup(m as ModuleId, names[si], false);
-            }
-            unsafe (*self.index.get()).sugar_items.push(hit);
-        }
+        self.fill_sugar_items();
     }
 
     /// Index the modules appended since the index was built (`load_user` after a checked prelude),
@@ -7292,27 +7301,7 @@ extend Package {
         let _ = self.idx_mut().mod_globs.pop();
         let _ = self.idx_mut().mod_exts.pop();
         let mut idx = replace(self.idx_mut(), PkgIndex {});
-        for m in from..n {
-            idx.mod_items.push(idx.items.len() as u32);
-            idx.name_maps.push(Map::<u64, u32>::new());
-            idx.mod_imports.push(idx.imports.len() as u32);
-            idx.mod_globs.push(idx.globs.len() as u32);
-            idx.mod_exts.push(idx.exts.len() as u32);
-            if self.modules[m].has_ast {
-                self.index_module(&mut idx, m as ModuleId);
-            }
-        }
-        idx.mod_items.push(idx.items.len() as u32);
-        idx.mod_imports.push(idx.imports.len() as u32);
-        idx.mod_globs.push(idx.globs.len() as u32);
-        idx.mod_exts.push(idx.exts.len() as u32);
-        idx.built_mods = n as u32;
-        let mut tgt = Vector::<u32>::with_capacity(idx.imports.len());
-        for e in 0..idx.imports.len() {
-            tgt.push(idx.imports[e]);
-        }
-        idx.scc_of.clear();
-        let _ = gitems::condense(n, &idx.mod_imports, &tgt, &mut idx.scc_of);
+        self.index_modules_and_sccs(&mut idx, from, n);
         idx.sugar_items.clear();
         idx.sigs.clear();
         idx.sig_types.clear();
@@ -7324,16 +7313,7 @@ extend Package {
         self.index_pl_deps(&mut idx);
         self.index_shadows(&mut idx);
         *self.idx_mut() = idx;
-        for si in 0..SI_COUNT_N {
-            let mods: []str = SI_MODULES;
-            let names: []str = SI_NAMES;
-            let mut hit = LookupHit { node: NODE_NONE, mid: 0 };
-            let m = self.find(mods[si]);
-            if m >= 0 {
-                hit = self.glob_lookup(m as ModuleId, names[si], false);
-            }
-            self.idx_mut().sugar_items.push(hit);
-        }
+        self.fill_sugar_items();
     }
 
     /// The resolved decl behind a sugar-lowering shim (NODE_NONE DefId when its module is not loaded).

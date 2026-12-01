@@ -3207,9 +3207,10 @@ extend Gen {
     // `out`: `ptn`'s own token and those of its bounds' results, when `ptn` is a type parameter
     // bounded only by function types and no parameter of the closure can take a store
     // (`takes_store`), so its captures leave only through what it returns. False, `out` unchanged,
-    // otherwise.
-    fn callable_out_tokens(self: &mut Self, cm: ModuleId, ptn: NodeId, ty: TypeId, out: &mut Vector<u64>) bool {
-        if ty == TYPE_NONE || !self.closure_ty(ty) || self.owner().ast_of(cm).at_const(ptn).kind != NodeKind::NODE_TYPE_PATH {
+    // True when `ptn` (in module `cm`) names a generic parameter whose bounds are all function
+    // types and that has no own `where` clause; writes its DefId to `out_d`.
+    fn fn_bounded_param(self: &Self, cm: ModuleId, ptn: NodeId, out_d: &mut DefId) bool {
+        if self.owner().ast_of(cm).at_const(ptn).kind != NodeKind::NODE_TYPE_PATH {
             return false;
         }
         let d = self.owner().ast_of(cm).path_def(ptn);
@@ -3232,6 +3233,17 @@ extend Gen {
                 return false;
             }
         }
+        *out_d = d;
+        return true;
+    }
+
+    // otherwise.
+    fn callable_out_tokens(self: &mut Self, cm: ModuleId, ptn: NodeId, ty: TypeId, out: &mut Vector<u64>) bool {
+        let mut d = DefId { module: 0, node: NODE_NONE };
+        if ty == TYPE_NONE || !self.closure_ty(ty) || !self.fn_bounded_param(cm, ptn, &mut d) {
+            return false;
+        }
+        let bs = self.owner().ast_of(d.module).ext(d.node).generic_param.bounds;
         let y = *self.owner().ast_of(self.body().module).type_at(ty);
         if y.module != self.body().module {
             return false;
@@ -3317,32 +3329,11 @@ extend Gen {
             Some(v) => *v,
             None => false,
         };
-        if !deep || self.owner().ast_of(cm).at_const(ptn).kind != NodeKind::NODE_TYPE_PATH {
+        let mut d = DefId { module: 0, node: NODE_NONE };
+        if !deep || !self.fn_bounded_param(cm, ptn, &mut d) {
             return false;
         }
-        let d = self.owner().ast_of(cm).path_def(ptn);
-        if d.node == NODE_NONE || self.owner().ast_of(d.module).at_const(d.node).kind != NodeKind::NODE_GENERIC_PARAM || rtok.contains(
-            &(d.module as u64 << 32 | d.node as u64),
-        ) {
-            return false;
-        }
-        let bs = self.owner().ast_of(d.module).ext(d.node).generic_param.bounds;
-        if bs.len == 0 {
-            return false;
-        }
-        for i in 0..bs.len {
-            let b = unsafe self.owner().ast_of(d.module).list(bs)[i as usize];
-            if self.owner().ast_of(d.module).at_const(b).kind != NodeKind::NODE_FUNCTION_TYPE {
-                return false;
-            }
-        }
-        let nw = self.owner().ast_of(d.module).where_bounds.len();
-        for w in 0..nw {
-            if self.owner().ast_of(d.module).where_scope(w, d.node, NODE_NONE) == WHERE_OWN {
-                return false;
-            }
-        }
-        return true;
+        return !rtok.contains(&(d.module as u64 << 32 | d.node as u64));
     }
 
     // The edge of a value of parameter type `ptn`, its levels counted from `d` references into it,

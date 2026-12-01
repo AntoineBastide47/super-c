@@ -91,23 +91,7 @@ extend Wide {
         fill(&mut self.sblk, ni + np, NONE);
         self.sparts.truncate(0);
         self.parts.truncate(0);
-        out.clear();
-        out.pool.extend_copy(&b.pool);
-        out.words.extend_copy(&b.words);
-        out.slots.extend_copy(&b.slots);
-        out.syms.extend_copy(&b.syms);
-        out.msgs.extend_copy(&b.msgs);
-        out.lines.truncate(0);
-        out.lines.extend_copy(&b.lines);
-        out.sig = b.sig;
-        out.refs.extend_copy(&b.refs);
-        out.owned.extend_copy(&b.owned);
-        out.bools = b.bools;
-        out.ranges.extend_copy(&b.ranges);
-        out.fmath = b.fmath;
-        out.ct = b.ct;
-        out.cpu = b.cpu;
-        out.naked = b.naked;
+        b.copy_meta_into(out);
         // The blocks, a wide parameter of a block but the entry as its parts.
         for k in 0..b.blocks.len() {
             let bk = b.blocks[k];

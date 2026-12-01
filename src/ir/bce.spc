@@ -243,7 +243,6 @@ pub(package) struct Bce {
     pub(package) off: bool, // SC_BCE=0
     pub(package) no_fold: bool, // SC_BCE_DISABLE rule switches
     pub(package) no_widen: bool,
-    pub(package) no_sig: bool,
     pub(package) no_int: bool,
     pub(package) no_join: bool,
     pub(package) no_eq: bool,
@@ -445,7 +444,6 @@ extend Bce {
             off: stdlib::env_is("SC_BCE", "0"),
             no_fold: d.contains("fold"),
             no_widen: d.contains("widen"),
-            no_sig: d.contains("sig"),
             no_int: d.contains("int"),
             no_join: d.contains("join"),
             no_eq: d.contains("eq"),

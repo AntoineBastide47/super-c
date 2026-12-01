@@ -3131,6 +3131,16 @@ extend CEmit {
         self.sput(s);
     }
 
+    fn same_resolved_elem(self: &Self, am: ModuleId, ae: TypeId, cm: ModuleId, ce: TypeId) bool {
+        let mut aem = am;
+        let mut aet = ae;
+        let _ = self.mg.resolve(am, ae, &mut aem, &mut aet);
+        let mut cem = cm;
+        let mut cet = ce;
+        let _ = self.mg.resolve(cm, ce, &mut cem, &mut cet);
+        return aem == cem && aet == cet;
+    }
+
     fn same_local_type(self: &Self, b: &ir::CoreBody, a: TypeId, c: TypeId) bool {
         let mut am = b.module;
         let mut at = a;
@@ -3149,13 +3159,7 @@ extend CEmit {
         ) {
             return false;
         }
-        let mut aem = am;
-        let mut aet = ay.as_data.elem;
-        let _ = self.mg.resolve(am, ay.as_data.elem, &mut aem, &mut aet);
-        let mut cem = cm;
-        let mut cet = cy.as_data.elem;
-        let _ = self.mg.resolve(cm, cy.as_data.elem, &mut cem, &mut cet);
-        return aem == cem && aet == cet;
+        return self.same_resolved_elem(am, ay.as_data.elem, cm, cy.as_data.elem);
     }
 
     // Whether types `a` and `c` spell one C type: the same type, or pointers or references to one type
@@ -3181,13 +3185,7 @@ extend CEmit {
         if !aptr || !cptr || ay.qualifier == mutq != (cy.qualifier == mutq) {
             return false;
         }
-        let mut aem = am;
-        let mut aet = ay.as_data.elem;
-        let _ = self.mg.resolve(am, ay.as_data.elem, &mut aem, &mut aet);
-        let mut cem = cm;
-        let mut cet = cy.as_data.elem;
-        let _ = self.mg.resolve(cm, cy.as_data.elem, &mut cem, &mut cet);
-        return aem == cem && aet == cet;
+        return self.same_resolved_elem(am, ay.as_data.elem, cm, cy.as_data.elem);
     }
 
     // Whether `rv` is a cast that changes nothing in C (`same_c_type`): it spells as its operand and
@@ -3218,13 +3216,7 @@ extend CEmit {
         ) > self.mg.arr_len(dm, &dy) as u64 {
             return false;
         }
-        let mut dem = dm;
-        let mut det = dy.as_data.elem;
-        let _ = self.mg.resolve(dm, dy.as_data.elem, &mut dem, &mut det);
-        let mut sem = sm;
-        let mut set = sy.as_data.elem;
-        let _ = self.mg.resolve(sm, sy.as_data.elem, &mut sem, &mut set);
-        return dem == sem && det == set;
+        return self.same_resolved_elem(dm, dy.as_data.elem, sm, sy.as_data.elem);
     }
 
     // The source is defined immediately before this copy, apart from storage markers. `start` is
@@ -12495,17 +12487,7 @@ extend CEmit {
                             }
                             // Its accessor is the item's one declaration: the header declares the
                             // object, and the definition pass skips a header-owned item.
-                            self.stat_decls.push_string(&sd);
-                            self.stat_end.push(self.stat_decls.len() as u32);
-                            self.stat_items.push(
-                                StatRef {
-                                    em: b.module,
-                                    def: item,
-                                    sym: symb.clone(),
-                                    ty: b.locals.at(base as usize).ty,
-                                    args: Vector::<mbe::MSub>::new(),
-                                },
-                            );
+                            self.push_stat_item(&sd, b.module, item, &symb, b.locals.at(base as usize).ty);
                             self.sput(symb);
                         }
                         if !hdr_owned {
@@ -12526,17 +12508,7 @@ extend CEmit {
                                     self.sput(symb);
                                     return self.fail("tls-accessor");
                                 }
-                                self.stat_decls.push_string(&sd);
-                                self.stat_end.push(self.stat_decls.len() as u32);
-                                self.stat_items.push(
-                                    StatRef {
-                                        em: b.module,
-                                        def: item,
-                                        sym: symb.clone(),
-                                        ty: b.locals.at(base as usize).ty,
-                                        args: Vector::<mbe::MSub>::new(),
-                                    },
-                                );
+                                self.push_stat_item(&sd, b.module, item, &symb, b.locals.at(base as usize).ty);
                             }
                             self.sput(symb);
                         }
@@ -14012,17 +13984,26 @@ extend CEmit {
         return self.stat_demand(self.stat_key(fnv(&sym), item), item.module, item, ty, &sym, &none);
     }
 
+    fn push_stat_item(self: &mut Self, sd: &String, em: ModuleId, def: DefId, sym: &String, ty: TypeId) {
+        self.stat_decls.push_string(sd);
+        self.stat_end.push(self.stat_decls.len() as u32);
+        self.stat_items.push(StatRef { em: em, def: def, sym: sym.clone(), ty: ty, args: Vector::<mbe::MSub>::new() });
+    }
+
     // Demand the generic-extend impl method `method_by_name` resolved last (its `last_method_def`).
     // These resolve by receiver spelling alone (interface dispatch, switch `eq`, drop `free`),
     // so an unplanned instance receiver reaches them with no demanding call edge.
-    fn demand_impl(self: &mut Self, rm6: ModuleId, rt6: TypeId, sym: &String) {
+    fn demand_impl_in(self: &mut Self, rm6: ModuleId, rt6: TypeId, sym: &String, has_tg: bool, tg: IfTargs) {
         let idef = self.mg.last_method_def;
-        if !self.collect_demand || idef.node == NODE_NONE || !self.mg.in_generic_extend(idef.module, idef.node) {
+        if !self.collect_demand || idef.node == NODE_NONE || !has_tg && !self.mg.in_generic_extend(
+            idef.module,
+            idef.node,
+        ) {
             return;
         }
-        // A vector or mask receiver is the prelude instance it stands for.
         let mut rit = TyInstance {};
-        if !unsafe (*self.p().module_ast_const(rm6)).targs_of(rt6, &mut rit) {
+        let has_rit = unsafe (*self.p().module_ast_const(rm6)).targs_of(rt6, &mut rit);
+        if !has_tg && !has_rit {
             return;
         }
         let ia = self.p().module_ast_const(idef.module);
@@ -14033,46 +14014,12 @@ extend CEmit {
             return;
         }
         if !self.mg.rec_on {
-            // An identical (impl, receiver instance, env) demand builds the same record: the drain
-            // would drop it on the symbol, so it never queues (journal mode records every attempt).
             let dk0 = def_fp(idef);
-            let k0 = skey_mix(2, self.env_fp(dk0, rm6, &rit, true));
-            if self.demand_seen.contains(&k0) {
-                return;
-            }
-            self.demand_seen.insert(k0);
-        }
-        let mut snap = mbe::subs_copy(&self.mg.subs);
-        let ext = self.mg.extend_of(idef.module, idef.node);
-        self.bind_recv(&mut snap, idef.module, ext, rm6, &rit);
-        let mut sfx = String::new();
-        if !self.mg.args_m(rm6, &rit, rit.n, &mut sfx) {
-            return;
-        }
-        let d9 = Demand { def: idef, sym: sym.clone(), dk: 0, subs: snap, sfx: sfx };
-        self.rec_demand(&d9, 0, 0);
-        self.demand.push(d9);
-    }
-
-    // `demand_impl` for a generic implementation method called through its interface with the
-    // call's arguments `tg`: its body under the receiver instance (a generic extend's) and its own
-    // parameters bound to `tg` by position, named `sym`.
-    fn demand_impl_targs(self: &mut Self, rm6: ModuleId, rt6: TypeId, sym: &String, tg: IfTargs) {
-        let idef = self.mg.last_method_def;
-        if !self.collect_demand || idef.node == NODE_NONE {
-            return;
-        }
-        let ia = self.p().module_ast_const(idef.module);
-        let ifd = unsafe (*ia).at_const(idef.node);
-        if ifd.kind != NodeKind::NODE_FUNCTION || unsafe (*ia).ext(idef.node).function.is_extern() || unsafe (*ia).ext(
-            idef.node,
-        ).function.body == NODE_NONE {
-            return;
-        }
-        if !self.mg.rec_on {
-            // The symbol spells the implementation, the receiver instance and every argument under
-            // the active env: an equal symbol is an equal demand.
-            let k0 = skey_mix(4, skey_mix(def_fp(idef), fnv(sym.as_str())));
+            let k0 = if has_tg {
+                skey_mix(4, skey_mix(dk0, fnv(sym.as_str())))
+            } else {
+                skey_mix(2, self.env_fp(dk0, rm6, &rit, true))
+            };
             if self.demand_seen.contains(&k0) {
                 return;
             }
@@ -14081,11 +14028,7 @@ extend CEmit {
         let mut snap = mbe::subs_copy(&self.mg.subs);
         let env = snap.len() as u32;
         let mut sfx = String::new();
-        let mut rit = TyInstance {};
-        if unsafe (*self.p().module_ast_const(rm6)).targs_of(rt6, &mut rit) && self.mg.in_generic_extend(
-            idef.module,
-            idef.node,
-        ) {
+        if has_rit && (!has_tg || self.mg.in_generic_extend(idef.module, idef.node)) {
             let ext = self.mg.extend_of(idef.module, idef.node);
             self.bind_recv(&mut snap, idef.module, ext, rm6, &rit);
             if !self.mg.args_m(rm6, &rit, rit.n, &mut sfx) {
@@ -14094,10 +14037,23 @@ extend CEmit {
         } else if !self.push_targs(tg, &mut sfx) {
             return;
         }
-        self.bind_targs(&mut snap, idef.module, unsafe (*ia).ext(idef.node).function.generics, tg, env);
+        if has_tg {
+            self.bind_targs(&mut snap, idef.module, unsafe (*ia).ext(idef.node).function.generics, tg, env);
+        }
         let d9 = Demand { def: idef, sym: sym.clone(), dk: 0, subs: snap, sfx: sfx };
         self.rec_demand(&d9, 0, 0);
         self.demand.push(d9);
+    }
+
+    fn demand_impl(self: &mut Self, rm6: ModuleId, rt6: TypeId, sym: &String) {
+        self.demand_impl_in(rm6, rt6, sym, false, IfTargs { m: 0, at: null, n: 0 });
+    }
+
+    // `demand_impl` for a generic implementation method called through its interface with the
+    // call's arguments `tg`: its body under the receiver instance (a generic extend's) and its own
+    // parameters bound to `tg` by position, named `sym`.
+    fn demand_impl_targs(self: &mut Self, rm6: ModuleId, rt6: TypeId, sym: &String, tg: IfTargs) {
+        self.demand_impl_in(rm6, rt6, sym, true, tg);
     }
 
     // `callee` (spelled with its open paren) applied to the `n` operands at `b.oper_pool[a..]`.
@@ -16732,26 +16688,9 @@ extend CEmit {
                 }
             }
             self.blk_defs.push_string(&nm);
-            self.blk_defs.push_str("(");
-            for k in 0..np {
-                if k != 0 {
-                    self.blk_defs.push_str(", ");
-                }
-                let pid = unsafe (*a).list(f.params)[k as usize];
-                let pt = unsafe (*a).type_of(unsafe (*a).at_const(pid).as_data.parameter.ty);
-                if self.wrap_ptr_in(d.module, pt) {
-                    self.blk_defs.push_str("(void *)");
-                }
-                let mut bd = replace(&mut self.blk_defs, String::new());
-                let okc = self.ext_nested_cast(d, pt, &mut bd);
-                self.blk_defs = bd;
-                if !okc {
-                    return false;
-                }
-                self.blk_defs.push_str("__v->a");
-                self.blk_defs.push_u64(k);
+            if !self.emit_blk_call_args(d, f.params, np, true) {
+                return false;
             }
-            self.blk_defs.push_str("); }\n");
             let bm = self.blk_defs.len();
             self.blk_defs.push_string(&rty);
             self.blk_defs.push_str(" __sc_blk_");
@@ -16897,12 +16836,17 @@ extend CEmit {
             }
         }
         self.blk_defs.push_str(nm);
+        return self.emit_blk_call_args(d, f.params, f.params.len, false);
+    }
+
+    fn emit_blk_call_args(self: &mut Self, d: DefId, params: NodeList, np: u32, from_env: bool) bool {
+        let a = self.p().module_ast_const(d.module);
         self.blk_defs.push_str("(");
-        for k in 0..f.params.len {
+        for k in 0..np {
             if k != 0 {
                 self.blk_defs.push_str(", ");
             }
-            let pid = unsafe (*a).list(f.params)[k as usize];
+            let pid = unsafe (*a).list(params)[k as usize];
             let pt = unsafe (*a).type_of(unsafe (*a).at_const(pid).as_data.parameter.ty);
             if self.wrap_ptr_in(d.module, pt) {
                 self.blk_defs.push_str("(void *)");
@@ -16913,7 +16857,11 @@ extend CEmit {
             if !okc {
                 return false;
             }
-            self.blk_defs.push_str(mbe::if_s(unsafe (*a).type_at(pt).kind == TypeKind::TYPE_ARRAY, "c", "a"));
+            if from_env {
+                self.blk_defs.push_str("__v->a");
+            } else {
+                self.blk_defs.push_str(mbe::if_s(unsafe (*a).type_at(pt).kind == TypeKind::TYPE_ARRAY, "c", "a"));
+            }
             self.blk_defs.push_u64(k);
         }
         self.blk_defs.push_str("); }\n");

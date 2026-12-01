@@ -1060,3 +1060,108 @@ pub(package) const fn host_os() i32 {
 pub(package) const fn host_isa() i32 {
     return ARCH as i32;
 }
+
+/// ASCII lowercase byte.
+pub(package) const fn asm_lower(c: u8) u8 {
+    if c >= b'A' && c <= b'Z' {
+        return c + 32;
+    }
+    return c;
+}
+
+/// Skip spaces and tabs at `*i`.
+pub(package) const fn asm_ws(s: str, i: &mut usize) {
+    while *i < s.len() && (s.byte_at(*i) == b' ' || s.byte_at(*i) == b'\t') {
+        *i += 1;
+    }
+}
+
+/// Consume byte `c` after spaces; false when it is not next.
+pub(package) const fn asm_eat(s: str, i: &mut usize, c: u8) bool {
+    let mut j = *i;
+    asm_ws(s, &mut j);
+    if j < s.len() && s.byte_at(j) == c {
+        *i = j + 1;
+        return true;
+    }
+    return false;
+}
+
+/// Whether `c` is an assembler identifier character (`allow_at`: include `@`).
+pub(package) const fn asm_is_ident(c: u8, first: bool, allow_at: bool) bool {
+    return c >= b'a' && c <= b'z' || c >= b'A' && c <= b'Z' || c == b'_' || c == b'.' || c == b'$' || allow_at && c == b'@' || !first && c >= b'0' && c <= b'9';
+}
+
+/// The identifier at `*i` after spaces, empty when none.
+pub(package) const fn asm_word<'a>(s: str<'a>, i: &mut usize, allow_at: bool) str<'a> {
+    asm_ws(s, i);
+    let st = *i;
+    while *i < s.len() && asm_is_ident(s.byte_at(*i), *i == st, allow_at) {
+        *i += 1;
+    }
+    return s.slice(st, *i);
+}
+
+/// Parse an integer literal at `*i`: optional leading `#` (`allow_hash`), optional sign (`allow_sign`),
+/// optional `0b` binary (`allow_bin`), and `0x` hex.
+pub(package) const fn asm_int(
+    s: str,
+    i: &mut usize,
+    out: &mut i64,
+    allow_ws: bool,
+    allow_hash: bool,
+    allow_sign: bool,
+    allow_bin: bool,
+    allow_at: bool,
+) bool {
+    let mut j = *i;
+    if allow_ws {
+        asm_ws(s, &mut j);
+    }
+    if allow_hash && j < s.len() && s.byte_at(j) == b'#' {
+        j += 1;
+        asm_ws(s, &mut j);
+    }
+    let mut neg = false;
+    if allow_sign && j < s.len() && (s.byte_at(j) == b'-' || s.byte_at(j) == b'+') {
+        neg = s.byte_at(j) == b'-';
+        j += 1;
+    }
+    let mut radix: u64 = 10;
+    if j + 1 < s.len() && s.byte_at(j) == b'0' && asm_lower(s.byte_at(j + 1)) == b'x' {
+        radix = 16;
+        j += 2;
+    } else if allow_bin && j + 2 < s.len() && s.byte_at(j) == b'0' && asm_lower(s.byte_at(j + 1)) == b'b' && (s.byte_at(
+        j + 2,
+    ) == b'0' || s.byte_at(j + 2) == b'1') {
+        radix = 2;
+        j += 2;
+    }
+    let st = j;
+    let mut v: u64 = 0;
+    while j < s.len() {
+        let c = asm_lower(s.byte_at(j));
+        let d: u64 = if c >= b'0' && c <= b'9' {
+            c - b'0'
+        } else if c >= b'a' && c <= b'f' {
+            c - b'a' + 10
+        } else {
+            99u64
+        };
+        if d >= radix {
+            break;
+        }
+        v = v.wrapping_mul(radix).wrapping_add(d);
+        j += 1;
+    }
+    if j == st || j < s.len() && asm_is_ident(s.byte_at(j), false, allow_at) {
+        return false;
+    }
+    *out = if neg {
+        (v as i64).wrapping_neg()
+    } else {
+        v as i64
+    };
+    *i = j;
+    return true;
+}

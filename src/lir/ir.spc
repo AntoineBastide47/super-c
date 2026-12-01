@@ -1897,6 +1897,28 @@ extend Body {
         return self.insts == o.insts && self.blocks == o.blocks && self.params == o.params && self.pool == o.pool && self.words == o.words && self.slots == o.slots && self.syms == o.syms && self.msgs == o.msgs && self.locs == o.locs && self.lines == o.lines && self.inl == o.inl && self.sig == o.sig && self.refs == o.refs && self.owned == o.owned && self.bools == o.bools && self.ranges == o.ranges && self.fmath == o.fmath && self.scopes == o.scopes && self.ct == o.ct && self.cpu == o.cpu && self.naked == o.naked;
     }
 
+    /// Copy the body-level metadata tables and flags into a cleared `o` (keeping `o`'s instructions,
+    /// blocks, parameters, locs, inl, and scopes for the caller to rebuild).
+    pub(package) fn copy_meta_into(self: &Self, o: &mut Body) {
+        o.clear();
+        o.pool.extend_copy(&self.pool);
+        o.words.extend_copy(&self.words);
+        o.slots.extend_copy(&self.slots);
+        o.syms.extend_copy(&self.syms);
+        o.msgs.extend_copy(&self.msgs);
+        o.lines.truncate(0);
+        o.lines.extend_copy(&self.lines);
+        o.sig = self.sig;
+        o.refs.extend_copy(&self.refs);
+        o.owned.extend_copy(&self.owned);
+        o.bools = self.bools;
+        o.ranges.extend_copy(&self.ranges);
+        o.fmath = self.fmath;
+        o.ct = self.ct;
+        o.cpu = self.cpu;
+        o.naked = self.naked;
+    }
+
     /// This body's copy into `o`, whose buffers it reuses.
     pub(package) fn copy_into(self: &Self, o: &mut Body) {
         assign(&mut o.insts, &self.insts);

@@ -2572,16 +2572,26 @@ pub(package) fn type_definition(p: &loader::Package, mi: usize, off: u32) Option
     return None;
 }
 
-// The interface declaration owning method `fnid` in module `im`, or NODE_NONE.
-fn owning_interface(p: &loader::Package, im: usize, fnid: NodeId) NodeId {
+// The interface (`want_iface = true`) or extend block (`false`) owning method `fnid` in module
+// `im`, or NODE_NONE.
+fn owning_container(p: &loader::Package, im: usize, fnid: NodeId, want_iface: bool) NodeId {
     let a = mod_ast(p, im);
+    let want = if want_iface {
+        NodeKind::NODE_INTERFACE
+    } else {
+        NodeKind::NODE_EXTEND
+    };
     let items = unsafe (*a).at_const((*a).root).as_data.program.items;
     for i in 0..items.len {
         let iid = unsafe (*a).list(items)[i as usize];
-        if unsafe (*a).at_const(iid).kind != NodeKind::NODE_INTERFACE {
+        if unsafe (*a).at_const(iid).kind != want {
             continue;
         }
-        let ms = unsafe (*a).ext(iid).interface_def.items;
+        let ms = if want_iface {
+            unsafe (*a).ext(iid).interface_def.items
+        } else {
+            unsafe (*a).ext(iid).extend_def.items
+        };
         for k in 0..ms.len {
             if unsafe (*a).list(ms)[k as usize] == fnid {
                 return iid;
@@ -2589,6 +2599,39 @@ fn owning_interface(p: &loader::Package, im: usize, fnid: NodeId) NodeId {
         }
     }
     return NODE_NONE;
+}
+
+// Every `extend` block in `p` whose interface (`by_iface = true`) or target (`false`) resolves to
+// `def`.
+fn matching_extends(p: &loader::Package, def: DefId, by_iface: bool) Vector<DefId> {
+    let mut out = Vector::<DefId>::new();
+    for mm in 0..p.modules.len() {
+        if !p.modules.at(mm).has_ast {
+            continue;
+        }
+        let am = mod_ast(p, mm);
+        let items = unsafe (*am).at_const((*am).root).as_data.program.items;
+        for i in 0..items.len {
+            let iid = unsafe (*am).list(items)[i as usize];
+            if unsafe (*am).at_const(iid).kind != NodeKind::NODE_EXTEND {
+                continue;
+            }
+            let ed = unsafe (*am).ext(iid).extend_def;
+            let ty = if by_iface {
+                ed.interface_type
+            } else {
+                ed.target_type
+            };
+            if ty == NODE_NONE || !unsafe (*am).valid(ty) {
+                continue;
+            }
+            let idf = unsafe (*am).resolution_def(ty);
+            if idf.module == def.module && idf.node == def.node {
+                out.push(DefId { module: mm as ModuleId, node: iid });
+            }
+        }
+    }
+    return out;
 }
 
 /// Implementations of the interface (or interface method) under `off`: for an interface, every
@@ -2607,7 +2650,7 @@ pub(package) fn implementations(p: &loader::Package, mi: usize, off: u32) Vector
     if dk == NodeKind::NODE_INTERFACE {
         iface = d;
     } else if dk == NodeKind::NODE_FUNCTION {
-        let own = owning_interface(p, dm, d.node);
+        let own = owning_container(p, dm, d.node, true);
         if own == NODE_NONE {
             return out;
         }
@@ -2616,44 +2659,30 @@ pub(package) fn implementations(p: &loader::Package, mi: usize, off: u32) Vector
     } else {
         return out;
     }
-    for mm in 0..p.modules.len() {
-        if !p.modules.at(mm).has_ast {
-            continue;
-        }
+    let exts = matching_extends(p, iface, true);
+    for ei in 0..exts.len() {
+        let ex = exts.at(ei);
+        let mm = ex.module as usize;
         let am = mod_ast(p, mm);
-        let items = unsafe (*am).at_const((*am).root).as_data.program.items;
-        for i in 0..items.len {
-            let iid = unsafe (*am).list(items)[i as usize];
-            if unsafe (*am).at_const(iid).kind != NodeKind::NODE_EXTEND {
-                continue;
-            }
-            let it = unsafe (*am).ext(iid).extend_def.interface_type;
-            if it == NODE_NONE || !unsafe (*am).valid(it) {
-                continue;
-            }
-            let idf = unsafe (*am).resolution_def(it);
-            if idf.module != iface.module || idf.node != iface.node {
-                continue;
-            }
-            if method_name.len() == 0 {
-                let tgt = unsafe (*am).ext(iid).extend_def.target_type;
-                let sp = if tgt != NODE_NONE {
-                    unsafe (*am).at_const(tgt).span
-                } else {
-                    unsafe (*am).at_const(iid).span
-                };
-                out.push(Loc { module: mm as u32, start: sp.start, end: sp.end });
+        let iid = ex.node;
+        if method_name.len() == 0 {
+            let tgt = unsafe (*am).ext(iid).extend_def.target_type;
+            let sp = if tgt != NODE_NONE {
+                unsafe (*am).at_const(tgt).span
             } else {
-                let ms = unsafe (*am).ext(iid).extend_def.items;
-                for k in 0..ms.len {
-                    let fid = unsafe (*am).list(ms)[k as usize];
-                    if unsafe (*am).at_const(fid).kind != NodeKind::NODE_FUNCTION {
-                        continue;
-                    }
-                    if name_str(p, mm, unsafe (*am).ext_name(fid)) == method_name {
-                        let sp = unsafe (*am).at_const(unsafe (*am).ext_name(fid)).span;
-                        out.push(Loc { module: mm as u32, start: sp.start, end: sp.end });
-                    }
+                unsafe (*am).at_const(iid).span
+            };
+            out.push(Loc { module: mm as u32, start: sp.start, end: sp.end });
+        } else {
+            let ms = unsafe (*am).ext(iid).extend_def.items;
+            for k in 0..ms.len {
+                let fid = unsafe (*am).list(ms)[k as usize];
+                if unsafe (*am).at_const(fid).kind != NodeKind::NODE_FUNCTION {
+                    continue;
+                }
+                if name_str(p, mm, unsafe (*am).ext_name(fid)) == method_name {
+                    let sp = unsafe (*am).at_const(unsafe (*am).ext_name(fid)).span;
+                    out.push(Loc { module: mm as u32, start: sp.start, end: sp.end });
                 }
             }
         }
@@ -2974,23 +3003,13 @@ pub(package) fn cursor_ref_span(p: &loader::Package, mi: usize, off: u32) Option
     return Some(Loc { module: mi as u32, start: hit.start, end: hit.end });
 }
 
-// The extend block owning method `fnid` in module `im`, or NODE_NONE.
-fn owning_extend(p: &loader::Package, im: usize, fnid: NodeId) NodeId {
-    let a = mod_ast(p, im);
-    let items = unsafe (*a).at_const((*a).root).as_data.program.items;
-    for i in 0..items.len {
-        let iid = unsafe (*a).list(items)[i as usize];
-        if unsafe (*a).at_const(iid).kind != NodeKind::NODE_EXTEND {
-            continue;
-        }
-        let ms = unsafe (*a).ext(iid).extend_def.items;
-        for k in 0..ms.len {
-            if unsafe (*a).list(ms)[k as usize] == fnid {
-                return iid;
-            }
+fn push_unique_def(out: &mut Vector<DefId>, cand: DefId) {
+    for q in 0..out.len() {
+        if out.at(q).module == cand.module && out.at(q).node == cand.node {
+            return;
         }
     }
-    return NODE_NONE;
+    out.push(cand);
 }
 
 /// The rename set for `d`: the definition itself plus its interface relations; an interface
@@ -3007,11 +3026,11 @@ pub(package) fn related_decls(p: &loader::Package, d: DefId, out: &mut Vector<De
         return;
     }
     let mut iface = DefId { module: 0, node: NODE_NONE };
-    let own_if = owning_interface(p, dm, d.node);
+    let own_if = owning_container(p, dm, d.node, true);
     if own_if != NODE_NONE {
         iface = DefId { module: d.module, node: own_if };
     } else {
-        let ext = owning_extend(p, dm, d.node);
+        let ext = owning_container(p, dm, d.node, false);
         if ext != NODE_NONE {
             let it = unsafe (*da).ext(ext).extend_def.interface_type;
             if it != NODE_NONE && unsafe (*da).valid(it) {
@@ -3037,58 +3056,21 @@ pub(package) fn related_decls(p: &loader::Package, d: DefId, out: &mut Vector<De
                 iface.module as usize,
                 unsafe (*ia).ext_name(fid),
             ) == name {
-                let cand = DefId { module: iface.module, node: fid };
-                let mut have = false;
-                for q in 0..out.len() {
-                    if out.at(q).module == cand.module && out.at(q).node == cand.node {
-                        have = true;
-                    }
-                }
-                if !have {
-                    out.push(cand);
-                }
+                push_unique_def(out, DefId { module: iface.module, node: fid });
             }
         }
     }
     // Every conformer's method with this name.
-    for mm in 0..p.modules.len() {
-        if !p.modules.at(mm).has_ast {
-            continue;
-        }
+    let exts = matching_extends(p, iface, true);
+    for ei in 0..exts.len() {
+        let ex = exts.at(ei);
+        let mm = ex.module as usize;
         let am = mod_ast(p, mm);
-        let items = unsafe (*am).at_const((*am).root).as_data.program.items;
-        for i in 0..items.len {
-            let iid = unsafe (*am).list(items)[i as usize];
-            if unsafe (*am).at_const(iid).kind != NodeKind::NODE_EXTEND {
-                continue;
-            }
-            let it = unsafe (*am).ext(iid).extend_def.interface_type;
-            if it == NODE_NONE || !unsafe (*am).valid(it) {
-                continue;
-            }
-            let idf = unsafe (*am).resolution_def(it);
-            if idf.module != iface.module || idf.node != iface.node {
-                continue;
-            }
-            let ms = unsafe (*am).ext(iid).extend_def.items;
-            for k in 0..ms.len {
-                let fid = unsafe (*am).list(ms)[k as usize];
-                if unsafe (*am).at_const(fid).kind != NodeKind::NODE_FUNCTION {
-                    continue;
-                }
-                if name_str(p, mm, unsafe (*am).ext_name(fid)) != name {
-                    continue;
-                }
-                let cand = DefId { module: mm as ModuleId, node: fid };
-                let mut have = false;
-                for q in 0..out.len() {
-                    if out.at(q).module == cand.module && out.at(q).node == cand.node {
-                        have = true;
-                    }
-                }
-                if !have {
-                    out.push(cand);
-                }
+        let ms = unsafe (*am).ext(ex.node).extend_def.items;
+        for k in 0..ms.len {
+            let fid = unsafe (*am).list(ms)[k as usize];
+            if unsafe (*am).at_const(fid).kind == NodeKind::NODE_FUNCTION && name_str(p, mm, unsafe (*am).ext_name(fid)) == name {
+                push_unique_def(out, DefId { module: mm as ModuleId, node: fid });
             }
         }
     }
@@ -3166,44 +3148,29 @@ pub(package) fn rename_conflict(p: &loader::Package, d: DefId, new_name: str) St
     }
     // Method in an extend: the target type's other methods (any module).
     if k == NodeKind::NODE_FUNCTION {
-        let ext = owning_extend(p, dm, d.node);
+        let ext = owning_container(p, dm, d.node, false);
         if ext != NODE_NONE {
             let tgt = unsafe (*a).ext(ext).extend_def.target_type;
             if tgt != NODE_NONE && unsafe (*a).valid(tgt) {
                 let td = unsafe (*a).resolution_def(tgt);
                 if td.node != NODE_NONE {
-                    for mm in 0..p.modules.len() {
-                        if !p.modules.at(mm).has_ast {
-                            continue;
-                        }
+                    let exts = matching_extends(p, td, false);
+                    for ei in 0..exts.len() {
+                        let ex = exts.at(ei);
+                        let mm = ex.module as usize;
                         let am = mod_ast(p, mm);
-                        let its = unsafe (*am).at_const((*am).root).as_data.program.items;
-                        for i in 0..its.len {
-                            let iid = unsafe (*am).list(its)[i as usize];
-                            if unsafe (*am).at_const(iid).kind != NodeKind::NODE_EXTEND {
+                        let ms = unsafe (*am).ext(ex.node).extend_def.items;
+                        for q in 0..ms.len {
+                            let fid = unsafe (*am).list(ms)[q as usize];
+                            if fid == d.node && mm == dm {
                                 continue;
                             }
-                            let t2 = unsafe (*am).ext(iid).extend_def.target_type;
-                            if t2 == NODE_NONE || !unsafe (*am).valid(t2) {
-                                continue;
-                            }
-                            let td2 = unsafe (*am).resolution_def(t2);
-                            if td2.module != td.module || td2.node != td.node {
-                                continue;
-                            }
-                            let ms = unsafe (*am).ext(iid).extend_def.items;
-                            for q in 0..ms.len {
-                                let fid = unsafe (*am).list(ms)[q as usize];
-                                if fid == d.node && mm == dm {
-                                    continue;
-                                }
-                                if unsafe (*am).at_const(fid).kind == NodeKind::NODE_FUNCTION && name_str(
-                                    p,
-                                    mm,
-                                    unsafe (*am).ext_name(fid),
-                                ) == new_name {
-                                    return String::from_str("a method with that name already exists on this type");
-                                }
+                            if unsafe (*am).at_const(fid).kind == NodeKind::NODE_FUNCTION && name_str(
+                                p,
+                                mm,
+                                unsafe (*am).ext_name(fid),
+                            ) == new_name {
+                                return String::from_str("a method with that name already exists on this type");
                             }
                         }
                     }

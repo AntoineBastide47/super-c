@@ -1821,25 +1821,8 @@ extend Lowerer {
             self.bind(c.expr, o);
             let mut tm = ir::term0(ir::TM_ASSERT, osp);
             tm.a = self.kop(ir::CK_BOOL, Ast::builtin(BuiltinType::BT_BOOL), 1, osp);
-            let check = self.cur;
-            let cont = self.open_block();
-            tm.t0 = cont;
-            self.seal(tm, cont);
-            self.body.contract_blocks += (self.body.blocks.len() - b0) as u32;
-            self.body.contract_stmts += (self.body.statements.len() - s0) as u32;
-            self.body.contract_locals += (self.body.locals.len() - l0) as u32;
             let value = self.copy_op(self.place_of_local(o));
-            self.body.contracts.push(
-                ir::ContractSite {
-                    pred: pred,
-                    chain: chain,
-                    check: check,
-                    cont: cont,
-                    clause: i,
-                    kind: c.kind,
-                    value: value,
-                },
-            );
+            self.finish_contract_site(b0, s0, l0, pred, chain, tm, i, c.kind, value);
         }
     }
 
@@ -1986,6 +1969,21 @@ extend Lowerer {
         if self.err.len() != 0 || tm.a == ir::IR_NONE {
             return;
         }
+        self.finish_contract_site(b0, s0, l0, pred, chain, tm, clause, kind, ir::IR_NONE);
+    }
+
+    fn finish_contract_site(
+        self: &mut Self,
+        b0: usize,
+        s0: usize,
+        l0: usize,
+        pred: ir::BlockId,
+        chain: ir::BlockId,
+        mut tm: ir::Terminator,
+        clause: u32,
+        kind: u32,
+        value: ir::OperandId,
+    ) {
         let check = self.cur;
         let cont = self.open_block();
         tm.t0 = cont;
@@ -2001,7 +1999,7 @@ extend Lowerer {
                 cont: cont,
                 clause: clause,
                 kind: kind,
-                value: ir::IR_NONE,
+                value: value,
             },
         );
     }
@@ -2056,26 +2054,9 @@ extend Lowerer {
             if self.err.len() != 0 || cond == ir::IR_NONE {
                 return;
             }
-            let check = self.cur;
-            let cont = self.open_block();
             let mut tm = ir::term0(ir::TM_ASSERT, sp);
             tm.a = cond;
-            tm.t0 = cont;
-            self.seal(tm, cont);
-            self.body.contract_blocks += (self.body.blocks.len() - b0) as u32;
-            self.body.contract_stmts += (self.body.statements.len() - s0) as u32;
-            self.body.contract_locals += (self.body.locals.len() - l0) as u32;
-            self.body.contracts.push(
-                ir::ContractSite {
-                    pred: pred,
-                    chain: chain,
-                    check: check,
-                    cont: cont,
-                    clause: u32::MAX,
-                    kind: CT_PATTERN,
-                    value: ir::IR_NONE,
-                },
-            );
+            self.finish_contract_site(b0, s0, l0, pred, chain, tm, u32::MAX, CT_PATTERN, ir::IR_NONE);
         }
     }
 
@@ -2194,24 +2175,7 @@ extend Lowerer {
                 value = cop;
                 tm.a = self.kop(ir::CK_BOOL, Ast::builtin(BuiltinType::BT_BOOL), 1, csp);
             }
-            let check = self.cur;
-            let cont = self.open_block();
-            tm.t0 = cont;
-            self.seal(tm, cont);
-            self.body.contract_blocks += (self.body.blocks.len() - b0) as u32;
-            self.body.contract_stmts += (self.body.statements.len() - s0) as u32;
-            self.body.contract_locals += (self.body.locals.len() - l0) as u32;
-            self.body.contracts.push(
-                ir::ContractSite {
-                    pred: pred,
-                    chain: chain,
-                    check: check,
-                    cont: cont,
-                    clause: i,
-                    kind: kind,
-                    value: value,
-                },
-            );
+            self.finish_contract_site(b0, s0, l0, pred, chain, tm, i, kind, value);
         }
     }
 
@@ -2301,16 +2265,23 @@ extend Lowerer {
         return -1;
     }
 
-    fn lower_break(self: &mut Self, id: NodeId) {
+    fn lower_loop_flow(self: &mut Self, id: NodeId, is_break: bool) {
         let fd = self.f.node(id).as_data.flow;
         let sp = self.f.node(id).span;
         let li = self.find_loop(fd.label);
         if li < 0 {
-            self.fail_at("break-outside-loop", NODE_NONE);
+            self.fail_at(
+                if is_break {
+                    "break-outside-loop"
+                } else {
+                    "continue-outside-loop"
+                },
+                NODE_NONE,
+            );
             return;
         }
         let lc = self.loops[li as usize];
-        if fd.value != NODE_NONE {
+        if is_break && fd.value != NODE_NONE {
             // The loop's result is its destination: written once, then the loop exits.
             if lc.result != ir::IR_NONE {
                 if !self.lower_into(fd.value, lc.result, false, sp) {
@@ -2320,27 +2291,32 @@ extend Lowerer {
                 return;
             }
         }
-        self.emit_defers_down_to(lc.brk_defer_depth);
+        self.emit_defers_down_to(
+            if is_break {
+                lc.brk_defer_depth
+            } else {
+                lc.defer_depth
+            },
+        );
         self.emit_deads_down_to(lc.locals_depth);
-        let t = ir::goto_term(lc.brk, sp);
+        let t = ir::goto_term(
+            if is_break {
+                lc.brk
+            } else {
+                lc.cont
+            },
+            sp,
+        );
         let next = self.open_block();
         self.seal(t, next);
     }
 
+    fn lower_break(self: &mut Self, id: NodeId) {
+        self.lower_loop_flow(id, true);
+    }
+
     fn lower_continue(self: &mut Self, id: NodeId) {
-        let fd = self.f.node(id).as_data.flow;
-        let sp = self.f.node(id).span;
-        let li = self.find_loop(fd.label);
-        if li < 0 {
-            self.fail_at("continue-outside-loop", NODE_NONE);
-            return;
-        }
-        let lc = self.loops[li as usize];
-        self.emit_defers_down_to(lc.defer_depth);
-        self.emit_deads_down_to(lc.locals_depth);
-        let t = ir::goto_term(lc.cont, sp);
-        let next = self.open_block();
-        self.seal(t, next);
+        self.lower_loop_flow(id, false);
     }
 
     // Bool switch: true -> `then`, otherwise -> `els`. Continues writing in `then`.

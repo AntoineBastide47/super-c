@@ -745,30 +745,7 @@ pub(package) fn header_facts(
     }
     let text = String::from_str(all.slice(0, mark as usize));
     let mut tail = all.slice(mark as usize + HF_BEGIN.len(), all.len());
-    let mut c = Collected {
-        aliases: Vector::<Alias>::new(),
-        fns: Vector::<FnDecl>::new(),
-        opaques: Vector::<String>::new(),
-        records: Vector::<Record>::new(),
-        enums: Vector::<EnumDef>::new(),
-        consts: Vector::<ConstDef>::new(),
-        globals: Vector::<ConstDef>::new(),
-        widths: Widths { short_b: 2, int_b: 4, long_b: 8, llong_b: 8, ptr_b: 8 },
-        cur_mine: false,
-        pending_agg: -1,
-        pending_is_enum: false,
-        saw_extern: false,
-        skipped: 0,
-        macros: Map::<String, u64>::new(),
-        statics: Set::<String>::new(),
-        alias_ix: Map::<String, u32>::new(),
-        opaque_set: Set::<String>::new(),
-        ms_bitfields: false,
-        all_protos: false,
-        protos: Vector::<FnDecl>::new(),
-        proto_ix: Map::<String, u32>::new(),
-        objs: Map::<String, String>::new(),
-    };
+    let mut c = Collected::new();
     c.index_macros(&dump);
     c.widths = read_widths(&c, &dump);
     let win = String::from_str("_WIN32");
@@ -2481,30 +2458,7 @@ fn run_one(
         spelling.push_str(header);
     }
 
-    let mut c = Collected {
-        aliases: Vector::<Alias>::new(),
-        fns: Vector::<FnDecl>::new(),
-        opaques: Vector::<String>::new(),
-        records: Vector::<Record>::new(),
-        enums: Vector::<EnumDef>::new(),
-        consts: Vector::<ConstDef>::new(),
-        globals: Vector::<ConstDef>::new(),
-        widths: Widths { short_b: 2, int_b: 4, long_b: 8, llong_b: 8, ptr_b: 8 },
-        cur_mine: false,
-        pending_agg: -1,
-        pending_is_enum: false,
-        saw_extern: false,
-        skipped: 0,
-        macros: Map::<String, u64>::new(),
-        statics: Set::<String>::new(),
-        alias_ix: Map::<String, u32>::new(),
-        opaque_set: Set::<String>::new(),
-        ms_bitfields: false,
-        all_protos: false,
-        protos: Vector::<FnDecl>::new(),
-        proto_ix: Map::<String, u32>::new(),
-        objs: Map::<String, String>::new(),
-    };
+    let mut c = Collected::new();
 
     let mut text = String::new();
     let mut mdump = String::new();
@@ -3654,6 +3608,33 @@ extend Lexer {
 }
 
 extend Collected {
+    fn new() Collected {
+        return Collected {
+            aliases: Vector::<Alias>::new(),
+            fns: Vector::<FnDecl>::new(),
+            opaques: Vector::<String>::new(),
+            records: Vector::<Record>::new(),
+            enums: Vector::<EnumDef>::new(),
+            consts: Vector::<ConstDef>::new(),
+            globals: Vector::<ConstDef>::new(),
+            widths: Widths { short_b: 2, int_b: 4, long_b: 8, llong_b: 8, ptr_b: 8 },
+            cur_mine: false,
+            pending_agg: -1,
+            pending_is_enum: false,
+            saw_extern: false,
+            skipped: 0,
+            macros: Map::<String, u64>::new(),
+            statics: Set::<String>::new(),
+            alias_ix: Map::<String, u32>::new(),
+            opaque_set: Set::<String>::new(),
+            ms_bitfields: false,
+            all_protos: false,
+            protos: Vector::<FnDecl>::new(),
+            proto_ix: Map::<String, u32>::new(),
+            objs: Map::<String, String>::new(),
+        };
+    }
+
     const fn alias_of(self: &Collected, name: str) i32 {
         let key = String::from_str(name);
         return switch self.alias_ix.get(&key) {

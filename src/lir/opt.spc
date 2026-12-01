@@ -14281,27 +14281,43 @@ extend Opt {
         return check_shape(b, pk.ptr_bytes, code, self.resolved(l), self.resolved(r), |v: Value| self.resolved(v));
     }
 
+    fn range_emit(self: &mut Self, pk: &Package, b: &mut Body, k: u32, i: u32, v: Value, in_place: bool) Value {
+        let t = b.insts[v as usize];
+        let (x, lo, span, empty) = range_of(pk, b, t);
+        if x == VNONE {
+            return VNONE;
+        }
+        let neg = t.op == O_OR;
+        if empty {
+            if in_place {
+                b.insts[i as usize] = iconst(t.ty, neg as u64);
+                return i;
+            }
+            return self.constant(b, t.ty, neg as u64);
+        }
+        let ty = b.type_of(x);
+        let lv = self.constant(b, ty, lo);
+        let sub = Inst { op: O_SUB, ty: ty, aux: 0, a: x, b: lv, c: VNONE };
+        let d = if in_place {
+            self.before(b, k, i, sub)
+        } else {
+            self.placed_at(b, k, i, sub)
+        };
+        let sv = self.constant(b, ty, span);
+        let cmp = Inst { op: O_ICMP, ty: t.ty, aux: ast::pick(neg, C_UGT, C_ULE), a: d, b: sv, c: VNONE };
+        if in_place {
+            b.insts[i as usize] = cmp;
+            return i;
+        }
+        return self.placed_at(b, k, i, cmp);
+    }
+
     // `and` `i` of block `k` of two comparisons of one integer `x` with constants, each of which holds on
     // one interval of `x` (signed or unsigned, the same for both): `x` in their intersection [`lo`, `hi`],
     // one unsigned comparison `x - lo <=u hi - lo`; an `or` of two such, `x` out of the intersection of
     // their opposites, `x - lo >u hi - lo` (LLVM InstCombine's range checks). Whether it did.
     fn range_check(self: &mut Self, pk: &Package, b: &mut Body, k: u32, i: u32) bool {
-        let t = b.insts[i as usize];
-        let (x, lo, span, empty) = range_of(pk, b, t);
-        if x == VNONE {
-            return false;
-        }
-        let neg = t.op == O_OR;
-        if empty {
-            b.insts[i as usize] = iconst(t.ty, neg as u64);
-            return true;
-        }
-        let ty = b.type_of(x);
-        let lv = self.constant(b, ty, lo);
-        let d = self.before(b, k, i, Inst { op: O_SUB, ty: ty, aux: 0, a: x, b: lv, c: VNONE });
-        let sv = self.constant(b, ty, span);
-        b.insts[i as usize] = Inst { op: O_ICMP, ty: t.ty, aux: ast::pick(neg, C_UGT, C_ULE), a: d, b: sv, c: VNONE };
-        return true;
+        return self.range_emit(pk, b, k, i, i, true) != VNONE;
     }
 
     // `range_check` of `and` or `or` value `v`, which the walk placed at the end of block `k` (`hoisted`, a
@@ -14311,25 +14327,7 @@ extend Opt {
         if (v & (VPARAM | VFLAG)) != 0 || v == VNONE {
             return VNONE;
         }
-        let t = b.insts[v as usize];
-        let (x, lo, span, empty) = range_of(pk, b, t);
-        if x == VNONE {
-            return VNONE;
-        }
-        let neg = t.op == O_OR;
-        if empty {
-            return self.constant(b, t.ty, neg as u64);
-        }
-        let ty = b.type_of(x);
-        let lv = self.constant(b, ty, lo);
-        let d = self.placed_at(b, k, i, Inst { op: O_SUB, ty: ty, aux: 0, a: x, b: lv, c: VNONE });
-        let sv = self.constant(b, ty, span);
-        return self.placed_at(
-            b,
-            k,
-            i,
-            Inst { op: O_ICMP, ty: t.ty, aux: ast::pick(neg, C_UGT, C_ULE), a: d, b: sv, c: VNONE },
-        );
+        return self.range_emit(pk, b, k, i, v, false);
     }
 
     // Instruction `t`, with instruction `i`'s location, at the end of block `k` after the ones the walk
@@ -15293,29 +15291,7 @@ extend Opt {
 
     // Whether value `v` is read by instructions and edges of block `k` alone.
     fn only_in(self: &mut Self, b: &Body, v: Value, k: u32) bool {
-        for j in 0..b.blocks.len() {
-            if j as u32 == k {
-                continue;
-            }
-            let bj = b.blocks[j];
-            for i in bj.start..bj.start + bj.len {
-                lv::uses(b, b.insts[i as usize], &mut self.uses);
-                for u in 0..self.uses.len() {
-                    if self.uses[u] == v {
-                        return false;
-                    }
-                }
-                b.succ_edges(b.insts[i as usize], &mut self.edges);
-                for e in 0..self.edges.len() {
-                    for q in 0..b.edge_nargs(self.edges[e]) {
-                        if b.edge_arg(self.edges[e], q) == v {
-                            return false;
-                        }
-                    }
-                }
-            }
-        }
-        return true;
+        return self.only_step(b, v, NONE, k);
     }
 
     // Whether counter `q` of header `h` is read only there and by `next`, its step.
@@ -17360,6 +17336,19 @@ extend Opt {
         self.sl_queued = queued;
     }
 
+    const fn arg_span_apart(pk: &Package, b: &Body, sy: Sym, base: Value, off: i64, lo: i64, hi: i64, k: u32, v: Value) bool {
+        let (vb, vo) = address_of(b, v);
+        let s = if sy.span != NONE && k as u64 < pk.spans[sy.span as usize] {
+            pk.spans[(sy.span + 1 + k) as usize]
+        } else {
+            SPAN_ANY
+        };
+        if s == SPAN_NONE {
+            return true;
+        }
+        return vb == base && s != SPAN_ANY && !(span_lo(s) + vo < off + hi && off + lo < span_hi(s) + vo);
+    }
+
     // Whether access `t`, instruction `i` of `b`, a call, a store or a load, touches none of the bytes
     // `[lo, hi)` past address `a` in a slot whose address has not escaped before it (`sl_at`): a store or a
     // load through no value that slot derives; a call none of whose arguments that slot derives, or each at a constant offset from the
@@ -17379,19 +17368,7 @@ extend Opt {
         let (base, off) = address_of(b, a);
         for k in 0..t.aux as u32 {
             let v = b.pool[(t.c + k) as usize];
-            if self.der_slot(b, v) != q {
-                continue;
-            }
-            let (vb, vo) = address_of(b, v);
-            let s = if sy.span != NONE && k as u64 < pk.spans[sy.span as usize] {
-                pk.spans[(sy.span + 1 + k) as usize]
-            } else {
-                SPAN_ANY
-            };
-            if s == SPAN_NONE {
-                continue;
-            }
-            if vb != base || s == SPAN_ANY || span_lo(s) + vo < off + hi && off + lo < span_hi(s) + vo {
+            if self.der_slot(b, v) == q && !Opt::arg_span_apart(pk, b, sy, base, off, lo, hi, k, v) {
                 return false;
             }
         }
@@ -17409,19 +17386,17 @@ extend Opt {
         let (base, off) = address_of(b, a);
         for q in 0..t.aux as u32 {
             let v = b.pool[(t.c + q) as usize];
-            if (class_bit(self.acc(b, i, v)) & class_bit(c)) == 0 {
-                continue;
-            }
-            let (vb, vo) = address_of(b, v);
-            let s = if sy.span != NONE && q as u64 < pk.spans[sy.span as usize] {
-                pk.spans[(sy.span + 1 + q) as usize]
-            } else {
-                SPAN_ANY
-            };
-            if s == SPAN_NONE {
-                continue;
-            }
-            if vb != base || s == SPAN_ANY || span_lo(s) + vo < off + hi && off + lo < span_hi(s) + vo {
+            if (class_bit(self.acc(b, i, v)) & class_bit(c)) != 0 && !Opt::arg_span_apart(
+                pk,
+                b,
+                sy,
+                base,
+                off,
+                lo,
+                hi,
+                q,
+                v,
+            ) {
                 return false;
             }
         }

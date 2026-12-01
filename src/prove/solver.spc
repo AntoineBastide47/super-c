@@ -158,13 +158,23 @@ fn q_make<const B: usize>(n: Num<B>, d: Num<B>, ovf: &mut bool) Q<B> {
     return Q::<B> { n: nn, d: dd };
 }
 
-fn q_mul_i<const B: usize>(a: Num<B>, b: Num<B>, ovf: &mut bool) Num<B> {
+fn q_bin_i<const B: usize>(a: Num<B>, b: Num<B>, ovf: &mut bool, mul: bool) Num<B> {
     if fits64(&a) && fits64(&b) {
-        if let Some(v) = a.to_i64().checked_mul(b.to_i64()) {
+        let r = if mul {
+            a.to_i64().checked_mul(b.to_i64())
+        } else {
+            a.to_i64().checked_add(b.to_i64())
+        };
+        if let Some(v) = r {
             return wide::<B>(v);
         }
     }
-    switch ck(a.checked_mul(&b)) {
+    let r = if mul {
+        a.checked_mul(&b)
+    } else {
+        a.checked_add(&b)
+    };
+    switch ck(r) {
         Some(v) => {
             return v;
         },
@@ -175,21 +185,12 @@ fn q_mul_i<const B: usize>(a: Num<B>, b: Num<B>, ovf: &mut bool) Num<B> {
     }
 }
 
+fn q_mul_i<const B: usize>(a: Num<B>, b: Num<B>, ovf: &mut bool) Num<B> {
+    return q_bin_i(a, b, ovf, true);
+}
+
 fn q_add_i<const B: usize>(a: Num<B>, b: Num<B>, ovf: &mut bool) Num<B> {
-    if fits64(&a) && fits64(&b) {
-        if let Some(v) = a.to_i64().checked_add(b.to_i64()) {
-            return wide::<B>(v);
-        }
-    }
-    switch ck(a.checked_add(&b)) {
-        Some(v) => {
-            return v;
-        },
-        None => {
-            *ovf = true;
-            return Num::<B>::zero();
-        },
-    }
+    return q_bin_i(a, b, ovf, false);
 }
 
 fn q_add<const B: usize>(x: Q<B>, y: Q<B>, ovf: &mut bool) Q<B> {
@@ -1954,18 +1955,13 @@ extend<const B: usize> Solver<B> {
                 let f = self.pf.facts[fs[j] as usize];
                 for d in 0..2 {
                     let (a, b) = pick(d == 0, (f.a, f.b), (f.b, f.a));
-                    self.lin.clear();
-                    let mut k = Num::<B>::zero();
-                    if lin_form(tm, a, Num::<B>::one(), &mut k, &mut self.lin, &mut self.stack) && lin_form(
+                    self.push_diff_lrow(
                         tm,
+                        a,
                         b,
-                        wide::<B>(-1),
-                        &mut k,
-                        &mut self.lin,
-                        &mut self.stack,
-                    ) {
-                        self.push_lrow(k, RowRef { i: fs[j], kind: pick(d == 0, RW_EQ_LE, RW_EQ_GE) });
-                    }
+                        Num::<B>::zero(),
+                        RowRef { i: fs[j], kind: pick(d == 0, RW_EQ_LE, RW_EQ_GE) },
+                    );
                 }
             }
             let upto = self.pf.facts.len() as u32;
@@ -2008,6 +2004,20 @@ extend<const B: usize> Solver<B> {
         return self.rep[(*u.unwrap()) as usize] == self.rep[(*v.unwrap()) as usize];
     }
 
+    fn push_diff_lrow(self: &mut Self, tm: &Terms<B>, a: u32, b: u32, mut k: Num<B>, rref: RowRef) {
+        self.lin.clear();
+        if lin_form(tm, a, Num::<B>::one(), &mut k, &mut self.lin, &mut self.stack) && lin_form(
+            tm,
+            b,
+            wide::<B>(-1),
+            &mut k,
+            &mut self.lin,
+            &mut self.stack,
+        ) {
+            self.push_lrow(k, rref);
+        }
+    }
+
     fn rows_of(self: &mut Self, tm: &Terms<B>, st: &Stated<B>, ha: u32, hb: u32) {
         self.lrows.clear();
         self.lpool.clear();
@@ -2030,23 +2040,14 @@ extend<const B: usize> Solver<B> {
         for j in 0..self.eqf.len() {
             let f = self.pf.facts[self.eqf[j] as usize];
             for d in 0..2 {
-                let (a, b) = if d == 0 {
-                    (f.a, f.b)
-                } else {
-                    (f.b, f.a)
-                };
-                self.lin.clear();
-                let mut k = Num::<B>::zero();
-                if lin_form(tm, a, Num::<B>::one(), &mut k, &mut self.lin, &mut self.stack) && lin_form(
+                let (a, b) = pick(d == 0, (f.a, f.b), (f.b, f.a));
+                self.push_diff_lrow(
                     tm,
+                    a,
                     b,
-                    wide::<B>(-1),
-                    &mut k,
-                    &mut self.lin,
-                    &mut self.stack,
-                ) {
-                    self.push_lrow(k, RowRef { i: self.eqf[j], kind: pick(d == 0, RW_EQ_LE, RW_EQ_GE) });
-                }
+                    Num::<B>::zero(),
+                    RowRef { i: self.eqf[j], kind: pick(d == 0, RW_EQ_LE, RW_EQ_GE) },
+                );
             }
         }
         // The cuts of the equalities among these rows, made once for each set of equality facts.
@@ -2066,18 +2067,7 @@ extend<const B: usize> Solver<B> {
             self.nla_rows(tm, st);
         }
         if ha != NONE {
-            self.lin.clear();
-            let mut k = Num::<B>::one();
-            if lin_form(tm, ha, Num::<B>::one(), &mut k, &mut self.lin, &mut self.stack) && lin_form(
-                tm,
-                hb,
-                wide::<B>(-1),
-                &mut k,
-                &mut self.lin,
-                &mut self.stack,
-            ) {
-                self.push_lrow(k, RowRef { i: NONE, kind: RW_HYP });
-            }
+            self.push_diff_lrow(tm, ha, hb, Num::<B>::one(), RowRef { i: NONE, kind: RW_HYP });
         }
     }
 
@@ -2264,26 +2254,30 @@ extend<const B: usize> Solver<B> {
         return pick(ok, r, none);
     }
 
+    fn bound_row(self: &Self, tm: &Terms<B>, r: RowRef, out: &mut Vector<LinTerm<B>>, k: &mut Num<B>) bool {
+        out.clear();
+        let b = if r.kind == RW_LO {
+            tm.low(r.i)
+        } else {
+            tm.high(r.i)
+        };
+        if b.is_none() {
+            return false;
+        }
+        if r.kind == RW_LO {
+            out.push(LinTerm::<B> { c: wide::<B>(-1), atom: r.i });
+            *k = b.unwrap();
+        } else {
+            out.push(LinTerm::<B> { c: Num::<B>::one(), atom: r.i });
+            *k = Num::<B>::zero() - b.unwrap();
+        }
+        return true;
+    }
+
     // The row of factor `r` (`RW_LO`, `RW_HI`, a split) as the kernel reads it, into `out` and `k`.
     fn factor_row(self: &Self, tm: &Terms<B>, r: RowRef, out: &mut Vector<LinTerm<B>>, k: &mut Num<B>) bool {
         if r.kind != RW_SPLIT_LO && r.kind != RW_SPLIT_HI {
-            out.clear();
-            let b = if r.kind == RW_LO {
-                tm.low(r.i)
-            } else {
-                tm.high(r.i)
-            };
-            if b.is_none() {
-                return false;
-            }
-            if r.kind == RW_LO {
-                out.push(LinTerm::<B> { c: wide::<B>(-1), atom: r.i });
-                *k = b.unwrap();
-            } else {
-                out.push(LinTerm::<B> { c: Num::<B>::one(), atom: r.i });
-                *k = Num::<B>::zero() - b.unwrap();
-            }
-            return true;
+            return self.bound_row(tm, r, out, k);
         }
         let nd = self.pf.nodes[r.i as usize];
         out.clear();
@@ -2333,10 +2327,7 @@ extend<const B: usize> Solver<B> {
         return Num::<B>::zero() < s;
     }
 
-    // Row `lin + k <= 0` of reason `r` as a new simplex row whose slack's upper bound is the row, undone
-    // with the subtree of node `cur` (a frame). False when an atom is not the simplex's or the tableau
-    // is full.
-    fn scoped_row(self: &mut Self, k: Num<B>, r: RowRef, cur: u32) bool {
+    fn scoped_row_in(self: &mut Self, k: Num<B>, r: RowRef, cur: u32, with_lo: bool, lo_r: RowRef) bool {
         let n = switch merge_terms(&mut self.lin, 0, self.lin.len()) {
             Some(v) => v,
             None => {
@@ -2379,7 +2370,18 @@ extend<const B: usize> Solver<B> {
             },
         );
         self.lp.bound(s0, true, hi, r);
+        if with_lo {
+            let lo = Num::<B>::zero() - k.div_euclid(&g);
+            self.lp.bound(s0, false, lo, lo_r);
+        }
         return true;
+    }
+
+    // Row `lin + k <= 0` of reason `r` as a new simplex row whose slack's upper bound is the row, undone
+    // with the subtree of node `cur` (a frame). False when an atom is not the simplex's or the tableau
+    // is full.
+    fn scoped_row(self: &mut Self, k: Num<B>, r: RowRef, cur: u32) bool {
+        return self.scoped_row_in(k, r, cur, false, r);
     }
 
     // The last attempt at a branch whose rows have an integer model and products of atoms: the rows with
@@ -2415,30 +2417,15 @@ extend<const B: usize> Solver<B> {
 
     // The row of `r` (`RW_IN`, `RW_LO`, `RW_HI`) as the kernel reads it, into `out` and `k`.
     fn base_row(self: &Self, tm: &Terms<B>, st: &Stated<B>, r: RowRef, out: &mut Vector<LinTerm<B>>, k: &mut Num<B>) bool {
+        if r.kind != RW_IN {
+            return self.bound_row(tm, r, out, k);
+        }
         out.clear();
-        if r.kind == RW_IN {
-            let x = st.rows[r.i as usize];
-            for j in x.start..x.start + x.len {
-                out.push(st.pool[j as usize]);
-            }
-            *k = x.k;
-            return true;
+        let x = st.rows[r.i as usize];
+        for j in x.start..x.start + x.len {
+            out.push(st.pool[j as usize]);
         }
-        let b = if r.kind == RW_LO {
-            tm.low(r.i)
-        } else {
-            tm.high(r.i)
-        };
-        if b.is_none() {
-            return false;
-        }
-        if r.kind == RW_LO {
-            out.push(LinTerm::<B> { c: wide::<B>(-1), atom: r.i });
-            *k = b.unwrap();
-        } else {
-            out.push(LinTerm::<B> { c: Num::<B>::one(), atom: r.i });
-            *k = Num::<B>::zero() - b.unwrap();
-        }
+        *k = x.k;
         return true;
     }
 
@@ -2959,53 +2946,8 @@ extend<const B: usize> Solver<B> {
         ) {
             return false;
         }
-        let n = switch merge_terms(&mut self.lin, 0, self.lin.len()) {
-            Some(v) => v,
-            None => {
-                self.lp.ovf_seen = true;
-                return false;
-            },
-        };
-        let g = switch coef_gcd(&self.lin, 0, n) {
-            Some(v) => v,
-            None => {
-                return false;
-            },
-        };
-        if n == 0 || g.is_zero() {
-            return false;
-        }
-        for j in 0..n {
-            let e = self.lin[j];
-            self.lin.set(j, LinTerm::<B> { c: e.c.div_euclid(&g), atom: e.atom });
-        }
-        // The kernel's rows, each divided by `g` with its constant rounded up: `s + ceil(k / g) <= 0`
-        // and `-s + ceil(-k / g) <= 0` for the slack `s` of the divided form.
-        let hi = (Num::<B>::zero() - k).div_euclid(&g);
-        let lo = Num::<B>::zero() - k.div_euclid(&g);
-        let sj = self.lp.add_row(&self.lin, n);
-        if sj == NONE {
-            return false;
-        }
         let ri = p << 1 | o;
-        self.keep_row(n, Num::<B>::zero() - hi, RowRef { i: ri, kind: RW_FIX_LE });
-        let s0 = sj as usize;
-        self.frames.push(
-            Frame::<B> {
-                lo: self.lp.lo[s0],
-                hi: self.lp.hi[s0],
-                lo_r: self.lp.lo_r[s0],
-                hi_r: self.lp.hi_r[s0],
-                node: cur,
-                j: sj,
-                has_lo: false,
-                has_hi: false,
-                right: true,
-            },
-        );
-        self.lp.bound(s0, true, hi, RowRef { i: ri, kind: RW_FIX_LE });
-        self.lp.bound(s0, false, lo, RowRef { i: ri, kind: RW_FIX_GE });
-        return true;
+        return self.scoped_row_in(k, RowRef { i: ri, kind: RW_FIX_LE }, cur, true, RowRef { i: ri, kind: RW_FIX_GE });
     }
 
     // The row of the simplex row `add_row` just made from `lin[0, n)`, with constant `k` and reason

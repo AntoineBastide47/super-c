@@ -843,7 +843,6 @@ const SK_ONE: u8 = 32;
 const SK_INF: u8 = 33;
 const SK_NAN: u8 = 34;
 const SK_MAX: u8 = 35;
-const SK_MIN_POS: u8 = 36;
 const SK_CLASS: u8 = 64;
 
 // The SK_* operation of `Float`'s method named `n`, 0 for another name.
@@ -2547,22 +2546,41 @@ extend<const B: usize> Prover<B> {
         return inst.module == self.slice.mid && inst.decl == self.slice.node;
     }
 
-    // Whether enum type `ty` (module `m`) holds frozen payloads only (`frozen_d`, `depth` levels deep).
-    fn frozen_enum(self: &Self, m: ModuleId, ty: TypeId, depth: u32, gen: bool) bool {
+    fn frozen_agg(
+        self: &Self,
+        m: ModuleId,
+        ty: TypeId,
+        want: NodeKind,
+        out_dm: &mut ModuleId,
+        out_dn: &mut NodeId,
+        out_inst: &mut TyInstance,
+    ) bool {
         let y = self.ast_of(m).type_at(ty);
-        let (dm, dn, inst) = if y.kind == TypeKind::TYPE_ENUM {
-            (y.module, y.as_data.decl, TyInstance { module: 0, decl: NODE_NONE, n: 0, args: [TYPE_NONE; 8], lts: 0 })
+        let direct = pick(want == NodeKind::NODE_ENUM, TypeKind::TYPE_ENUM, TypeKind::TYPE_STRUCT);
+        if y.kind == direct {
+            *out_dm = y.module;
+            *out_dn = y.as_data.decl;
+            *out_inst = TyInstance { module: 0, decl: NODE_NONE, n: 0, args: [TYPE_NONE; 8], lts: 0 };
         } else {
             let it = *self.ast_of(m).instance(y.as_data.inst);
-            (it.module, it.decl, it)
-        };
-        if dn == NODE_NONE || dm as usize >= self.pkg().modules.len() || !self.pkg().modules.at(dm as usize).has_ast {
+            *out_dm = it.module;
+            *out_dn = it.decl;
+            *out_inst = it;
+        }
+        return *out_dn != NODE_NONE && (*out_dm) as usize < self.pkg().modules.len() && self.pkg().modules.at(
+            (*out_dm) as usize,
+        ).has_ast && self.ast_of(*out_dm).at_const(*out_dn).kind == want;
+    }
+
+    // Whether enum type `ty` (module `m`) holds frozen payloads only (`frozen_d`, `depth` levels deep).
+    fn frozen_enum(self: &Self, m: ModuleId, ty: TypeId, depth: u32, gen: bool) bool {
+        let mut dm: ModuleId = 0;
+        let mut dn = NODE_NONE;
+        let mut inst = TyInstance {};
+        if !self.frozen_agg(m, ty, NodeKind::NODE_ENUM, &mut dm, &mut dn, &mut inst) {
             return false;
         }
         let da = self.ast_of(dm);
-        if da.at_const(dn).kind != NodeKind::NODE_ENUM {
-            return false;
-        }
         let ag = unsafe da.ext(dn).aggregate;
         for j in 0..ag.members.len {
             let vn = *da.at_const(unsafe da.list(ag.members)[j as usize]);
@@ -2582,20 +2600,13 @@ extend<const B: usize> Prover<B> {
 
     // Whether struct type `ty` (module `m`, a struct or an instance of one) has only frozen members.
     fn frozen_struct(self: &Self, m: ModuleId, ty: TypeId, depth: u32, gen: bool) bool {
-        let y = self.ast_of(m).type_at(ty);
-        let (dm, dn, inst) = if y.kind == TypeKind::TYPE_STRUCT {
-            (y.module, y.as_data.decl, TyInstance { module: 0, decl: NODE_NONE, n: 0, args: [TYPE_NONE; 8], lts: 0 })
-        } else {
-            let it = *self.ast_of(m).instance(y.as_data.inst);
-            (it.module, it.decl, it)
-        };
-        if dn == NODE_NONE || dm as usize >= self.pkg().modules.len() || !self.pkg().modules.at(dm as usize).has_ast {
+        let mut dm: ModuleId = 0;
+        let mut dn = NODE_NONE;
+        let mut inst = TyInstance {};
+        if !self.frozen_agg(m, ty, NodeKind::NODE_STRUCT, &mut dm, &mut dn, &mut inst) {
             return false;
         }
         let da = self.ast_of(dm);
-        if da.at_const(dn).kind != NodeKind::NODE_STRUCT {
-            return false;
-        }
         let ag = unsafe da.ext(dn).aggregate;
         if ag.is_union || ag.is_extern || ag.members.len == 0 {
             return false;
@@ -5500,8 +5511,13 @@ extend<const B: usize> Prover<B> {
         return false;
     }
 
-    // Whether goal `t` names a spec function's sequence of `spec_leaves`.
-    fn names_spec_seq(self: &Self, t: u32) bool {
+    fn names_in_term(self: &Self, t: u32, spec_only: bool) bool {
+        let mut eqs = Map::<u32, bool>::new();
+        if !spec_only {
+            for q in 0..self.seqeqs.len() / 3 {
+                eqs.insert(self.seqeqs[3 * q], true);
+            }
+        }
         let mut seen = Map::<u32, bool>::new();
         let mut stack = Vector::<u32>::new();
         let mut ops = Vector::<u32>::new();
@@ -5515,7 +5531,10 @@ extend<const B: usize> Prover<B> {
                 continue;
             }
             seen.insert(x, true);
-            if self.tm.at(x).w == W_OTHER && self.spec_leaves.contains_key(&x) {
+            if spec_only && self.tm.at(x).w == W_OTHER && self.spec_leaves.contains_key(&x) {
+                return true;
+            }
+            if !spec_only && (eqs.contains_key(&x) || self.sq_of(x) == SQ_AT) {
                 return true;
             }
             self.tm.operands(x, &mut ops);
@@ -5524,6 +5543,11 @@ extend<const B: usize> Prover<B> {
             }
         }
         return false;
+    }
+
+    // Whether goal `t` names a spec function's sequence of `spec_leaves`.
+    fn names_spec_seq(self: &Self, t: u32) bool {
+        return self.names_in_term(t, true);
     }
 
     // Goal `t` with each spec function's sequence or number (`spec_leaves`) whose path `pc` decides
@@ -18045,32 +18069,7 @@ extend<const B: usize> Prover<B> {
 
     // Whether term `t` names an equality of sequences (`seq_ext`) or an element of a sequence.
     fn names_seq(self: &Self, t: u32) bool {
-        let mut eqs = Map::<u32, bool>::new();
-        for q in 0..self.seqeqs.len() / 3 {
-            eqs.insert(self.seqeqs[3 * q], true);
-        }
-        let mut seen = Map::<u32, bool>::new();
-        let mut stack = Vector::<u32>::new();
-        let mut ops = Vector::<u32>::new();
-        stack.push(t);
-        for _s in 0..LIN_MAX * 16 {
-            if stack.len() == 0 {
-                return false;
-            }
-            let x = stack.pop().unwrap();
-            if seen.contains_key(&x) {
-                continue;
-            }
-            seen.insert(x, true);
-            if eqs.contains_key(&x) || self.sq_of(x) == SQ_AT {
-                return true;
-            }
-            self.tm.operands(x, &mut ops);
-            for j in 0..ops.len() {
-                stack.push(ops[j]);
-            }
-        }
-        return false;
+        return self.names_in_term(t, false);
     }
 
     // Equality `e` of sequences `x` and `y` of elements (`w`, `sg`): extensional, by the fact of a
@@ -23643,27 +23642,7 @@ extend<const B: usize> Prover<B> {
     // callee changes neither its value nor the blocks of its `@owned` fields.
     fn shared_read(self: &Self, b: &ir::CoreBody, t: &ir::Terminator, j: u32) bool {
         let op = *b.operands.at(b.oper_pool[(t.args_start + j) as usize] as usize);
-        if op.kind == ir::OP_CONST || op.ty == TYPE_NONE {
-            return false;
-        }
-        let d = t.callee;
-        if d.node == NODE_NONE || (d.node & NODE_BODY) != 0 || !self.pkg().modules.at(d.module as usize).has_ast {
-            return false;
-        }
-        let a = self.ast_of(d.module);
-        if a.at_const(d.node).kind != NodeKind::NODE_FUNCTION {
-            return false;
-        }
-        let ps = a.ext(d.node).function.params;
-        if j >= ps.len {
-            return false;
-        }
-        let pt = a.type_of(unsafe a.list(ps)[j as usize]);
-        if pt == TYPE_NONE {
-            return false;
-        }
-        let py = *a.type_at(pt);
-        if py.kind != TypeKind::TYPE_REFERENCE || py.qualifier == TypeQualifier::TYPE_QUAL_MUT as u8 {
+        if op.kind == ir::OP_CONST || op.ty == TYPE_NONE || !self.shared_param(t, j) {
             return false;
         }
         let oy = *self.ast_of(b.module).type_at(op.ty);
@@ -23693,29 +23672,10 @@ extend<const B: usize> Prover<B> {
                 ry.as_data.elem,
             );
         }
-        if !self.autoref(b, b.module, t, j) {
+        if !self.autoref(b, b.module, t, j) || !self.shared_param(t, j) {
             return false;
         }
-        let d = t.callee;
-        if op.kind == ir::OP_CONST || d.node == NODE_NONE || (d.node & NODE_BODY) != 0 || !self.pkg().modules.at(
-            d.module as usize,
-        ).has_ast {
-            return false;
-        }
-        let a = self.ast_of(d.module);
-        if a.at_const(d.node).kind != NodeKind::NODE_FUNCTION {
-            return false;
-        }
-        let ps = a.ext(d.node).function.params;
-        if j >= ps.len {
-            return false;
-        }
-        let pt = a.type_of(unsafe a.list(ps)[j as usize]);
-        if pt == TYPE_NONE || a.type_at(pt).kind != TypeKind::TYPE_REFERENCE || a.type_at(pt).qualifier == TypeQualifier::TYPE_QUAL_MUT as u8 {
-            return false;
-        }
-        let pl = *b.places.at(op.data as usize);
-        if pl.proj_len > 1 || pl.proj_len == 1 && b.projections.at(pl.proj_start as usize).kind != ir::PJ_DEREF {
+        if pl0.proj_len > 1 || pl0.proj_len == 1 && b.projections.at(pl0.proj_start as usize).kind != ir::PJ_DEREF {
             return false;
         }
         if !self.ref_free_results(b, t) {
@@ -23786,8 +23746,7 @@ extend<const B: usize> Prover<B> {
         return true;
     }
 
-    // Whether the callee of call `t` takes a shared reference as its parameter `j`.
-    fn shared_param(self: &Self, t: &ir::Terminator, j: u32) bool {
+    fn ref_param(self: &Self, t: &ir::Terminator, j: u32, is_mut: bool) bool {
         let d = t.callee;
         if d.node == NODE_NONE || (d.node & NODE_BODY) != 0 || !self.pkg().modules.at(d.module as usize).has_ast {
             return false;
@@ -23801,25 +23760,20 @@ extend<const B: usize> Prover<B> {
             return false;
         }
         let pt = a.type_of(unsafe a.list(ps)[j as usize]);
-        return pt != TYPE_NONE && a.type_at(pt).kind == TypeKind::TYPE_REFERENCE && a.type_at(pt).qualifier != TypeQualifier::TYPE_QUAL_MUT as u8;
+        if pt == TYPE_NONE || a.type_at(pt).kind != TypeKind::TYPE_REFERENCE {
+            return false;
+        }
+        return a.type_at(pt).qualifier == TypeQualifier::TYPE_QUAL_MUT as u8 == is_mut;
+    }
+
+    // Whether the callee of call `t` takes a shared reference as its parameter `j`.
+    fn shared_param(self: &Self, t: &ir::Terminator, j: u32) bool {
+        return self.ref_param(t, j, false);
     }
 
     // Whether the callee of call `t` takes a `&mut` as its parameter `j`.
     fn mut_param(self: &Self, t: &ir::Terminator, j: u32) bool {
-        let d = t.callee;
-        if d.node == NODE_NONE || (d.node & NODE_BODY) != 0 || !self.pkg().modules.at(d.module as usize).has_ast {
-            return false;
-        }
-        let a = self.ast_of(d.module);
-        if a.at_const(d.node).kind != NodeKind::NODE_FUNCTION {
-            return false;
-        }
-        let ps = a.ext(d.node).function.params;
-        if j >= ps.len {
-            return false;
-        }
-        let pt = a.type_of(unsafe a.list(ps)[j as usize]);
-        return pt != TYPE_NONE && a.type_at(pt).kind == TypeKind::TYPE_REFERENCE && a.type_at(pt).qualifier == TypeQualifier::TYPE_QUAL_MUT as u8;
+        return self.ref_param(t, j, true);
     }
 
     // What `&mut` argument `j` of call `t` in a contract chain refers to: MA_PLACE << 32 | place (an

@@ -6,7 +6,6 @@
 // it), the exports trie, the function starts and an ad-hoc linker signature, which arm64 macOS needs to
 // run the code. Output is a function of the inputs alone: no timestamps.
 import link::util as lu;
-import utils::par as par;
 import link::ar;
 import link::tbd;
 import target::native as nat;
@@ -1969,38 +1968,17 @@ fn apply_relocations(l: &mut L, b: []u8, img: &mut Vector<u8>, jobs: u32) bool {
     for s in 0..l.secs.len() {
         w.push(l.secs[s].nreloc as u64 + 1);
     }
-    let mut ends = Vector::<u32>::new();
-    lu::chunk_ends(&w, &mut ends);
-    let mut chunks = Vector::<RelChunk>::with_capacity(ends.len());
-    for c in 0..ends.len() {
-        chunks.push(
-            RelChunk {
-                lo: if c == 0 {
-                    0
-                } else {
-                    ends[c - 1]
-                },
-                hi: ends[c],
-                ptrs: Vector::<Ptr>::new(),
-                bad: false,
-                err: String::new(),
-            },
-        );
+    let mut ptrs = Vector::<Ptr>::new();
+    let mut err = String::new();
+    let ok = lu::run_relocs(l, b, img, &w, jobs, relocate, &mut ptrs, &mut err);
+    for i in 0..ptrs.len() {
+        let q = ptrs[i];
+        pointer(l, q.at, q.value, q.g, q.addend);
     }
-    let mut cx = RelCtx { l: l, b: b.ptr, blen: b.len(), img: lu::Img::of(img), chunks: chunks.as_mut_ptr() };
-    par::chunks(chunks.len(), jobs, rel_chunk, (&mut cx) as *mut RelCtx);
-    for c in 0..chunks.len() {
-        let ch = chunks.index_mut(c);
-        for i in 0..ch.ptrs.len() {
-            let q = ch.ptrs[i];
-            pointer(l, q.at, q.value, q.g, q.addend);
-        }
-        if ch.bad {
-            l.err.push_string(&ch.err);
-            return false;
-        }
+    if !ok {
+        l.err.push_string(&err);
     }
-    return true;
+    return ok;
 }
 
 // A pointer a relocation stores (`pointer`'s arguments).
@@ -2012,37 +1990,6 @@ struct Ptr {
 }
 
 extend Ptr as Copy {}
-
-// One chunk of `apply_relocations`: input sections `lo..hi`, the pointers they store in order, and whether
-// one failed (`err`: why; the sections after it in the chunk stay as they are).
-struct RelChunk {
-    lo: u32,
-    hi: u32,
-    ptrs: Vector<Ptr>,
-    bad: bool,
-    err: String,
-}
-
-// What the chunks read, the image they write, and the chunks, each written by its own task alone.
-struct RelCtx {
-    l: *const L,
-    b: *const u8,
-    blen: usize,
-    img: lu::Img,
-    chunks: *mut RelChunk,
-}
-
-fn rel_chunk(ctx: *mut void, c: usize) {
-    let x = unsafe &*(ctx as *const RelCtx);
-    let ch = unsafe &mut *(x.chunks + c);
-    let b = unsafe Slice::<u8> { ptr: x.b, len: x.blen };
-    for s in ch.lo as usize..ch.hi as usize {
-        if !relocate(unsafe &*x.l, b, x.img, s, &mut ch.ptrs, &mut ch.err) {
-            ch.bad = true;
-            return;
-        }
-    }
-}
 
 // Input section `s` into image `img`, its relocations applied: the pointers it stores into `ptrs`, in order.
 // False, with the reason in `err`, when a relocation cannot be applied.

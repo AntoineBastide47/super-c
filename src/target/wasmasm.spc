@@ -4,6 +4,7 @@
 // relocation.
 import target::wasm as w;
 import target::wasmtab as t;
+import target::table as tgt;
 import ast::ast as ast;
 import codegen::obj as ob;
 
@@ -20,82 +21,27 @@ pub(package) struct Fix {
 // ---- Lexing ----
 
 const fn is_ident(c: u8, first: bool) bool {
-    return c >= b'a' && c <= b'z' || c >= b'A' && c <= b'Z' || c == b'_' || c == b'.' || c == b'$' || c == b'@' || !first && c >= b'0' && c <= b'9';
+    return tgt::asm_is_ident(c, first, true);
 }
 
 const fn ws(s: str, i: &mut usize) {
-    while *i < s.len() && (s.byte_at(*i) == b' ' || s.byte_at(*i) == b'\t') {
-        *i += 1;
-    }
+    tgt::asm_ws(s, i);
 }
 
 const fn eat(s: str, i: &mut usize, c: u8) bool {
-    let mut j = *i;
-    ws(s, &mut j);
-    if j < s.len() && s.byte_at(j) == c {
-        *i = j + 1;
-        return true;
-    }
-    return false;
+    return tgt::asm_eat(s, i, c);
 }
 
 const fn word<'a>(s: str<'a>, i: &mut usize) str<'a> {
-    ws(s, i);
-    let st = *i;
-    while *i < s.len() && is_ident(s.byte_at(*i), *i == st) {
-        *i += 1;
-    }
-    return s.slice(st, *i);
+    return tgt::asm_word(s, i, true);
 }
 
 const fn lower(c: u8) u8 {
-    if c >= b'A' && c <= b'Z' {
-        return c + 32;
-    }
-    return c;
+    return tgt::asm_lower(c);
 }
 
-// A signed integer at `*i`: decimal or `0x` hexadecimal, its magnitude to 64 bits.
 const fn int(s: str, i: &mut usize, out: &mut i64) bool {
-    let mut j = *i;
-    ws(s, &mut j);
-    let mut neg = false;
-    if j < s.len() && (s.byte_at(j) == b'-' || s.byte_at(j) == b'+') {
-        neg = s.byte_at(j) == b'-';
-        j += 1;
-    }
-    let mut radix: u64 = 10;
-    if j + 1 < s.len() && s.byte_at(j) == b'0' && lower(s.byte_at(j + 1)) == b'x' {
-        radix = 16;
-        j += 2;
-    }
-    let st = j;
-    let mut v: u64 = 0;
-    while j < s.len() {
-        let c = lower(s.byte_at(j));
-        let d: u64 = if c >= b'0' && c <= b'9' {
-            c - b'0'
-        } else if c >= b'a' && c <= b'f' {
-            c - b'a' + 10
-        } else {
-            99u64
-        };
-        if d >= radix {
-            break;
-        }
-        v = v.wrapping_mul(radix).wrapping_add(d);
-        j += 1;
-    }
-    if j == st || j < s.len() && (is_ident(s.byte_at(j), false) || s.byte_at(j) == b'.') {
-        return false;
-    }
-    *out = if neg {
-        (v as i64).wrapping_neg()
-    } else {
-        v as i64
-    };
-    *i = j;
-    return true;
+    return tgt::asm_int(s, i, out, true, false, true, false, true);
 }
 
 // ---- Floats ----

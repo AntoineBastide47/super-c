@@ -2156,9 +2156,10 @@ extend Promoter {
                 }
             }
         }
-        o.clear();
         // Each table at the size the numbering gave (`grown`): the walk that follows adds constants and
         // hoisted copies.
+        o.pool.reserve(grown(b.pool.len() as u32));
+        b.copy_meta_into(o);
         o.insts.reserve(grown(n));
         o.locs.reserve(grown(n));
         if b.inl.len() != 0 {
@@ -2166,11 +2167,7 @@ extend Promoter {
         }
         o.params.reserve(grown(np));
         o.blocks.reserve(grown(b.blocks.len() as u32));
-        o.pool.reserve(grown(b.pool.len() as u32));
-        o.pool.extend_copy(&b.pool);
-        o.words.extend_copy(&b.words);
         o.words.extend_copy(&self.xwords);
-        o.slots.extend_copy(&b.slots);
         // A merged slot's alignment: the larger of the two.
         for s in 0..b.slots.len() {
             let m = self.mslot[s];
@@ -2178,23 +2175,7 @@ extend Promoter {
                 o.slots.index_mut(m as usize).align_log2 = b.slots[s].align_log2;
             }
         }
-        o.syms.extend_copy(&b.syms);
-        o.msgs.extend_copy(&b.msgs);
-        o.lines.truncate(0);
-        o.lines.extend_copy(&b.lines);
-        o.sig = b.sig;
-        o.refs.truncate(0);
-        o.refs.extend_copy(&b.refs);
-        o.owned.truncate(0);
-        o.owned.extend_copy(&b.owned);
-        o.bools = b.bools;
-        o.ranges.truncate(0);
-        o.ranges.extend_copy(&b.ranges);
-        o.fmath = b.fmath;
-        o.ct = b.ct;
-        o.cpu = b.cpu;
         // A scope's root: its replacement, renumbered; one in no reached block goes.
-        o.scopes.truncate(0);
         for x in 0..b.scopes.len() {
             let sc = b.scopes[x];
             let v = self.val(sc.root);
@@ -2202,7 +2183,6 @@ extend Promoter {
                 o.scopes.push(Scope { site: sc.site, group: sc.group, root: v });
             }
         }
-        o.naked = b.naked;
         fill(&mut self.done, b.pool.len(), false);
         let inl = b.inl.len() != 0;
         for k in 0..b.blocks.len() {

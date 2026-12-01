@@ -1018,6 +1018,42 @@ const fn bit_or_all(k: u32) u64 {
     return 1u64 << k as u64;
 }
 
+// Mark in `into` every origin that can reach any origin initially on `stack` via `f.subsets`.
+fn bc_reach_backward(f: &bfx::BodyFacts, into: &mut Vector<bool>, stack: &mut Vector<u32>) {
+    let no = f.norigins as usize;
+    let mut st = Vector::<u32>::new();
+    st.resize_default(no + 1);
+    for e in 0..f.subsets.len() {
+        let t = f.subsets.at(e).to as usize;
+        st.set(t + 1, st[t + 1] + 1);
+    }
+    for o in 0..no {
+        st.set(o + 1, st[o + 1] + st[o]);
+    }
+    let mut cur = Vector::<u32>::new();
+    for o in 0..no {
+        cur.push(st[o]);
+    }
+    let mut src = Vector::<u32>::new();
+    src.resize_default(st[no] as usize);
+    for e in 0..f.subsets.len() {
+        let sb = *f.subsets.at(e);
+        src.set(cur[sb.to as usize] as usize, sb.from);
+        cur.set(sb.to as usize, cur[sb.to as usize] + 1);
+    }
+    while stack.len() != 0 {
+        let x = stack[stack.len() - 1] as usize;
+        stack.truncate(stack.len() - 1);
+        for i in st[x]..st[x + 1] {
+            let y = src[i as usize];
+            if !into[y as usize] {
+                into.set(y as usize, true);
+                stack.push(y);
+            }
+        }
+    }
+}
+
 extend tc::TypeChecker {
     // A body the lowering cannot express is a hard error (no body may go unchecked, and no other
     // checker exists): reported at the failing construct with the lowerer's reason slug.
@@ -1949,38 +1985,7 @@ extend tc::TypeChecker {
                 }
             }
         }
-        let mut st = Vector::<u32>::new();
-        st.resize_default(no + 1);
-        for e in 0..f.subsets.len() {
-            let t = f.subsets.at(e).to as usize;
-            st.set(t + 1, st[t + 1] + 1);
-        }
-        for o in 0..no {
-            st.set(o + 1, st[o + 1] + st[o]);
-        }
-        let mut cur = Vector::<u32>::new();
-        for o in 0..no {
-            cur.push(st[o]);
-        }
-        let mut src = Vector::<u32>::new();
-        src.resize_default(st[no] as usize);
-        for e in 0..f.subsets.len() {
-            let sb = *f.subsets.at(e);
-            src.set(cur[sb.to as usize] as usize, sb.from);
-            cur.set(sb.to as usize, cur[sb.to as usize] + 1);
-        }
-        // Each origin is pushed once.
-        while stack.len() != 0 {
-            let x = stack[stack.len() - 1] as usize;
-            stack.truncate(stack.len() - 1);
-            for i in st[x]..st[x + 1] {
-                let y = src[i as usize];
-                if !into[y as usize] {
-                    into.set(y as usize, true);
-                    stack.push(y);
-                }
-            }
-        }
+        bc_reach_backward(f, &mut into, &mut stack);
         for k in np..body.args {
             let l = (body.returns + k) as usize;
             let lo = f.local_origin[l];
@@ -2021,8 +2026,9 @@ extend tc::TypeChecker {
                 for o in 0..no {
                     fst.set(o + 1, fst[o + 1] + fst[o]);
                 }
+                let mut cur = Vector::<u32>::new();
                 for o in 0..no {
-                    cur.set(o, fst[o]);
+                    cur.push(fst[o]);
                 }
                 fe.resize_default(f.subsets.len());
                 for e in 0..f.subsets.len() {
@@ -2094,38 +2100,7 @@ extend tc::TypeChecker {
             return keep;
         }
         // The sources of each origin, by counting sort on the target.
-        let mut st = Vector::<u32>::new();
-        st.resize_default(no + 1);
-        for e in 0..f.subsets.len() {
-            let t = f.subsets.at(e).to as usize;
-            st.set(t + 1, st[t + 1] + 1);
-        }
-        for o in 0..no {
-            st.set(o + 1, st[o + 1] + st[o]);
-        }
-        let mut cur = Vector::<u32>::new();
-        for o in 0..no {
-            cur.push(st[o]);
-        }
-        let mut src = Vector::<u32>::new();
-        src.resize_default(st[no] as usize);
-        for e in 0..f.subsets.len() {
-            let sb = *f.subsets.at(e);
-            src.set(cur[sb.to as usize] as usize, sb.from);
-            cur.set(sb.to as usize, cur[sb.to as usize] + 1);
-        }
-        // Each origin is pushed once.
-        while stack.len() != 0 {
-            let x = stack[stack.len() - 1] as usize;
-            stack.truncate(stack.len() - 1);
-            for i in st[x]..st[x + 1] {
-                let y = src[i as usize];
-                if !into[y as usize] {
-                    into.set(y as usize, true);
-                    stack.push(y);
-                }
-            }
-        }
+        bc_reach_backward(f, &mut into, &mut stack);
         for k in np..body.args {
             let l = (body.returns + k) as usize;
             let lo = f.local_origin[l];

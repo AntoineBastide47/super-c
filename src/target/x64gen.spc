@@ -1245,48 +1245,12 @@ extend Gen {
         return cc::gp_arg(k);
     }
 
-    // Free register `r`: its value moves to its home first when the home lacks it.
     fn evict(self: &mut Self, r: u8) {
-        let x = self.cr.owner[r as usize];
-        if x == NONE {
-            return;
-        }
-        let va = self.cr.va[x as usize];
-        if va.home == H_FIXED {
-            return;
-        }
-        if va.dirty && (self.cr.live_on(x) || self.cr.read_now(x)) {
-            self.spill(x);
-        }
-        self.cr.va.index_mut(x as usize).reg = NOREG;
-        self.cr.va.index_mut(x as usize).dirty = false;
-        self.cr.set_owner(r, NONE);
+        place::evict(self, r);
     }
 
-    // Whether evicting register `r`'s value stores it (`evict`).
-    const fn stores(self: &Self, r: u8) bool {
-        let x = self.cr.owner[r as usize];
-        return x != NONE && self.cr.va[x as usize].home != H_FIXED && self.cr.va[x as usize].dirty && (self.cr.live_on(
-            x,
-        ) || self.cr.read_now(x));
-    }
-
-    // Prefer no store, then the value whose next use is farthest away.
     const fn cheapest(self: &Self, set: u64) u8 {
-        let mut best = NOREG;
-        let mut score: u64 = 0;
-        let mut left = set;
-        while left != 0 {
-            let r = left.trailing_zeros() as u8;
-            left &= left - 1;
-            let x = self.cr.owner[r as usize];
-            let cost = (!self.stores(r)) as u64 << 32 | self.cr.lv.next[x as usize] as u64;
-            if best == NOREG || cost > score {
-                best = r;
-                score = cost;
-            }
-        }
-        return best;
+        return self.cr.cheapest(set);
     }
 
     // Whether instruction `i` reads value `v`, through the operands that fold into it too (`lv::uses_of`).
@@ -1338,28 +1302,7 @@ extend Gen {
 
     // Store value index `x`'s register to its home, giving it a stack slot first.
     fn spill(self: &mut Self, x: u32) {
-        let va = self.cr.va[x as usize];
-        if va.reg == NOREG || !va.dirty {
-            return;
-        }
-        let t = self.cr.xty(x);
-        let n = type_bytes(t, self.cr.ptr);
-        if va.home == H_NONE {
-            // A step takes the slot of the parameter it replaces (`step_slot`): the one of the two that ends
-            // last frees it.
-            let px = step_slot(self.cr.b(), &self.cr.lv, &self.cr.va, x);
-            let off = if px != NONE {
-                self.cr.shared.push(ast::pick(self.cr.lv.end[x as usize] >= self.cr.lv.end[px as usize], px, x));
-                self.cr.va[px as usize].off as u32
-            } else {
-                self.cr.slot_alloc(n, type_align(t, self.cr.ptr))
-            };
-            self.cr.va.index_mut(x as usize).home = H_SLOT;
-            self.cr.va.index_mut(x as usize).off = off as i32;
-        }
-        let off = self.cr.va[x as usize].off;
-        self.st(t, va.reg, x::at(x::RSP, off));
-        self.cr.va.index_mut(x as usize).dirty = false;
+        place::spill(self, x);
     }
 
     // A temporary register of file `vreg` for the current instruction.
@@ -1442,30 +1385,7 @@ extend Gen {
     // The register of the result part that the run of result stores before the `ret` of value `v`'s block
     // moves `v` into (`rstore`), when that store is `v`'s only use: `v` is there for it. NOREG else.
     const fn ret_part(self: &Self, v: Value) u8 {
-        if (v & (VPARAM | VFLAG)) != 0 || self.cr.rstore.len() == 0 || self.cr.lv.uses[v as usize] != 1 {
-            return NOREG;
-        }
-        let b = self.cr.b();
-        let bk = b.blocks[self.cr.lv.def_blk[v as usize] as usize];
-        let end = bk.start + bk.len - 1;
-        if b.insts[end as usize].op != O_RET {
-            return NOREG;
-        }
-        // The run, back from the `ret`: at most the block's instructions.
-        let mut j = end;
-        while j > v + 1 && self.cr.rstore[j as usize - 1] != 0 {
-            j -= 1;
-            if b.insts[j as usize].b == v {
-                // A half of a vector part (`place::half_part`) goes there through a `movq`.
-                let sq = self.cr.rstore[j as usize] - 1;
-                if (sq & (place::HALF_LO | place::HALF_HI)) != 0 {
-                    return NOREG;
-                }
-                let pa = self.cr.self_lay.parts[(self.cr.self_lay.ret.p0 + (sq & ~place::SPAN)) as usize];
-                return preg(pa);
-            }
-        }
-        return NOREG;
+        return self.cr.ret_part(v, V0);
     }
 
     // Whether commutative instruction `i` should write over its second operand `b` (in `rb`), not its first
@@ -2255,176 +2175,33 @@ extend Gen {
         }
         // Made before its own instruction: the register may hold a value that ends in between, so it
         // moves there at its place too.
-        if x > self.cur && !self.early(x, r) {
+        if x > self.cur && !self.cr.early(self.cur, x, r) {
             return NOREG;
         }
         self.seg_bind(s);
         return r;
     }
 
-    // Whether instruction `x`, made at the current instruction, an earlier one of its block, may take the
-    // plan's register `r` now: no value holds `r` (but one of the plan with no read left, or none left in
-    // the block: the plan gives `x` the register there, so that value leaves the block in another place),
-    // and no instruction up to `x` takes `r` by the plan.
-    const fn early(self: &Self, x: u32, r: u8) bool {
-        let o = self.cr.owner[r as usize];
-        if o != NONE && o != x && (self.cr.va[o as usize].home != H_FIXED || self.cr.lv.uses[o as usize] != 0) {
-            if !self.cr.lv.seg_val(o) {
-                return false;
-            }
-            let l = self.cr.lv.read_last(o, self.cr.pos);
-            if l != NONE && l > self.cur {
-                return false;
-            }
-        }
-        for j in self.cur..x {
-            if !self.cr.lv.seg_val(j) {
-                continue;
-            }
-            let s = self.cr.lv.seg_of(j, self.cr.pos);
-            if s != NONE && self.cr.seg_reg[s as usize] == r {
-                return false;
-            }
-        }
-        return true;
-    }
-
-    // Segment `s`'s value is in the plan's register from here (`place::Core::seg_in`): a temporary there
-    // leaves it first.
     fn seg_bind(self: &mut Self, s: u32) {
-        self.vacate_temp(self.cr.seg_reg[s as usize]);
-        self.cr.seg_in(s);
+        place::seg_bind(self, s, self.stepping);
     }
 
-    // The plan's register `r` holds a value of the plan from here: a temporary's value there goes to its
-    // home; one with no read left, which the current instruction read already (`stepping`), only leaves.
-    fn vacate_temp(self: &mut Self, r: u8) {
-        let o = self.cr.owner[r as usize];
-        if o == NONE || self.cr.va[o as usize].home == H_FIXED {
-            return;
-        }
-        if !self.cr.live_on(o) && (self.stepping || !self.cr.read_now(o)) {
-            self.cr.va.index_mut(o as usize).reg = NOREG;
-            self.cr.va.index_mut(o as usize).dirty = false;
-            self.cr.set_owner(r, NONE);
-            return;
-        }
-        self.evict(r);
-    }
-
-    // An edge's move writes the plan's register `r`: a temporary there that lives on goes to its home; one
-    // that ends at this terminator stays, as the terminator and its moves still read it.
-    fn vacate_live(self: &mut Self, r: u8) {
-        let o = self.cr.owner[r as usize];
-        if o != NONE && self.cr.va[o as usize].home != H_FIXED && self.cr.live_on(o) {
-            self.evict(r);
-        }
-    }
-
-    // Instruction `i`, whose value is not in the plan's register for its block (`seg_take` refused it, or it
-    // arrived in a register: `entry_reg`), moves there.
     fn settle(self: &mut Self, i: u32) {
-        if !self.cr.lv.seg_val(i) || self.cr.lv.uses[i as usize] == 0 {
-            return;
-        }
-        let s = self.cr.lv.seg_of(i, self.cr.pos);
-        if s == NONE || self.cr.seg_holds(s) {
-            return;
-        }
-        let r = self.cr.seg_reg[s as usize];
-        let va = self.cr.va[i as usize];
-        // The plan's register may be the one it arrived in: it is there already. Else an operand the
-        // instruction read for the last time leaves it (the instruction is emitted: `stepping`).
-        if va.reg != r || self.cr.owner[r as usize] != i {
-            self.stepping = true;
-            self.vacate_temp(r);
-            if va.reg != NOREG {
-                self.move_reg(self.cr.xty(i), r, va.reg);
-            } else {
-                self.materialize(i, r);
-            }
-        }
-        self.cr.seg_in(s);
+        let mut st = self.stepping;
+        place::settle(self, i, &mut st);
+        self.stepping = st;
     }
 
-    // At the start of block `k` (layout position `q`), the register state set: the segments' values change
-    // places (`place::Core::seg_leave`, `seg_in`). A segment that no edge opened opens here. An instruction
-    // of `k` takes its segment's register at its definition (`seg_take`): until then the register holds no
-    // value, which an instruction that saves the registers around itself (`save_scratch`) would bring back
-    // over the result. A parameter of `k` that keeps a stack home is stored there, once per entry; an entry
-    // parameter that arrived in memory is loaded.
     fn seg_block(self: &mut Self, q: u32, k: u32) {
-        self.cr.seg_leave(q);
-        let ni = self.cr.b().insts.len() as u32;
-        for j in self.cr.lv.sin_at[q as usize]..self.cr.lv.sin_at[q as usize + 1] {
-            let s = self.cr.lv.sin[j as usize];
-            let x = self.cr.lv.seg_x[s as usize];
-            let r = self.cr.seg_reg[s as usize];
-            let was = self.cr.va[x as usize];
-            let own = x >= ni && self.cr.lv.def_blk[x as usize] == k;
-            let t = self.cr.xty(x);
-            if !self.cr.seg_holds(s) && (x >= ni || self.cr.lv.def_blk[x as usize] != k) {
-                self.seg_bind(s);
-                if own && was.home == H_ARG && was.reg == NOREG {
-                    self.ld(t, r, x::at(self.fb, was.off));
-                }
-                // An entry parameter whose parts the entry stored into a slot.
-                if own && was.home == H_SLOT && was.reg == NOREG {
-                    self.ld(t, r, x::at(x::RSP, was.off));
-                    continue;
-                }
-            }
-            if own && self.cr.lv.seg_mem[x as usize] && self.cr.sv_home[x as usize] != H_ARG {
-                let off = self.cr.seg_slot(x);
-                self.st(t, r, x::at(x::RSP, off));
-            }
-        }
+        place::seg_block(self, q, k, self.stepping);
     }
 
-    // After the instruction that defines a segment's value in the segment's register: its stack home,
-    // written once, when it keeps one (`lv::Live::seg_mem`).
     fn seg_store(self: &mut Self) {
-        let i = self.cur;
-        if !self.cr.lv.seg_val(i) || !self.cr.lv.seg_mem[i as usize] {
-            return;
-        }
-        let va = self.cr.va[i as usize];
-        if va.home != H_FIXED || va.reg == NOREG {
-            return;
-        }
-        let off = self.cr.seg_slot(i);
-        self.st(self.cr.xty(i), va.reg, x::at(x::RSP, off));
+        place::seg_store(self, self.cur);
     }
 
-    // Before a terminator's branch, for its edge `e`: each segment the edge enters is open, and a value
-    // that enters one from a temporary register is in its stack home first when it keeps one.
-    fn seg_edge(self: &mut Self, e: u32) {
-        if self.cr.lv.segd.len() == 0 {
-            return;
-        }
-        let b = self.cr.b();
-        let k = b.edge_target(e);
-        let q = self.cr.lv.pos[k as usize] as usize;
-        for j in self.cr.lv.sin_at[q]..self.cr.lv.sin_at[q + 1] {
-            let s = self.cr.lv.sin[j as usize];
-            let x = self.cr.lv.seg_x[s as usize];
-            // The target defines it: a parameter opens its segment as it takes its home (`param_home`).
-            if self.cr.lv.def_blk[x as usize] == k {
-                continue;
-            }
-            if self.cr.seg_holds(s) {
-                continue;
-            }
-            if self.cr.va[x as usize].dirty && self.cr.lv.seg_mem[x as usize] {
-                self.spill(x);
-            }
-            self.vacate_live(self.cr.seg_reg[s as usize]);
-        }
-    }
-
-    // Whether the plan holds value index `x` in a register in the current block.
     const fn homed(self: &Self, x: u32) bool {
-        return self.cr.lv.seg_val(x) && self.cr.lv.seg_of(x, self.cr.pos) != NONE;
+        return self.cr.homed(x);
     }
 
     // Whether the plan holds the result `i` in register `r`, which its operand `v` holds: the plan ends
@@ -3990,8 +3767,8 @@ extend Gen {
             // The last instruction copied `dst` into `src` within this code, which nothing enters between:
             // both hold the value already.
             let n = self.c.len();
-            // The current block's start (NONE in the entry code, before the blocks).
-            let at = if self.cr.pos as usize < self.cr.lv.order.len() {
+            // The current block's start (NONE in the entry code, before the blocks, or in a late stub).
+            let at = if !self.cr.stubbing && self.cr.pos as usize < self.cr.lv.order.len() {
                 self.blk_at[self.cr.lv.order[self.cr.pos as usize] as usize]
             } else {
                 NONE
@@ -4106,45 +3883,13 @@ extend Gen {
         return q != 0 && self.blk_at[self.cr.lv.order[q as usize - 1] as usize] != n && nj != 0 && self.c.jumps[nj - 1] + 4 == n && self.c.b[(n - 5) as usize] == 0xE9;
     }
 
-    // The late edges' stubs (`lv::Live::late`): each edge's moves into its target's parameter homes as the
-    // target started (`late_va`), then a jump to the target. The parameters' state comes back after.
     fn late_stubs(self: &mut Self) {
-        self.cr.stubbing = true;
         self.stubs_out = true;
-        let nb = self.cr.b().blocks.len();
-        let mut cur = Vector::<Va>::with_capacity(self.late_va.len());
-        for j in 0..self.late_va.len() {
-            let (x, va) = self.late_va[j];
-            cur.push(self.cr.va[x as usize]);
-            let w = self.cr.va.index_mut(x as usize);
-            *w = va;
-            w.dirty = false;
-            if va.home != H_FIXED {
-                w.reg = NOREG;
-            }
-        }
-        for q in 0..self.cr.lv.late.len() {
-            let e = self.cr.lv.late[q] as u32;
-            // An earlier stub of an edge alike (one target, the same arguments) serves: each is entered with
-            // the late homes.
-            let mut same = NONE;
-            for p in 0..q {
-                if same == NONE && same_edge(self.cr.b(), self.cr.lv.late[p] as u32, e) {
-                    same = p as u32;
-                }
-            }
-            if same != NONE {
-                self.blk_at[nb + q] = self.blk_at[nb + same as usize];
-                continue;
-            }
-            self.blk_at[nb + q] = self.c.len();
-            self.edge_moves(e);
-            self.goto(self.cr.b().edge_target(e), true);
-        }
-        for j in 0..self.late_va.len() {
-            self.cr.va.set(self.late_va[j].0 as usize, cur[j]);
-        }
-        self.cr.stubbing = false;
+        let lva = replace(&mut self.late_va, Vector::<(u32, Va)>::new());
+        let mut ba = replace(&mut self.blk_at, Vector::<u32>::new());
+        place::late_stubs(self, &lva, &mut ba);
+        self.late_va = lva;
+        self.blk_at = ba;
     }
 
     // ---- Frame ----
@@ -4430,6 +4175,52 @@ extend Gen as Mover {
         }
         let s = self.cr.slot_alloc(64, 16) as i32;
         return Lc { kind: LC_MEM, reg: x::RSP, off: s, val: NONE };
+    }
+}
+
+extend Gen as RegGen {
+    fn cr_ref(self: &Self) &Core {
+        return &self.cr;
+    }
+
+    fn cr_mut(self: &mut Self) &mut Core {
+        return &mut self.cr;
+    }
+
+    fn move_reg_x(self: &mut Self, ty: u8, dst: u8, src: u8) {
+        self.move_reg(ty, dst, src);
+    }
+
+    fn materialize_x(self: &mut Self, x: u32, r: u8) {
+        self.materialize(x, r);
+    }
+
+    fn ld_frame_x(self: &mut Self, ty: u8, r: u8, is_arg: bool, off: i32) {
+        self.ld(ty, r, x::at(ast::pick(is_arg, self.fb, x::RSP), off));
+    }
+
+    fn st_sp_x(self: &mut Self, ty: u8, r: u8, off: i32) {
+        self.st(ty, r, x::at(x::RSP, off));
+    }
+
+    fn sp_reg(self: &Self) u8 {
+        return x::RSP;
+    }
+
+    fn fp_reg(self: &Self) u8 {
+        return self.fb;
+    }
+
+    fn code_pos(self: &Self) u32 {
+        return self.c.len();
+    }
+
+    fn edge_moves_x(self: &mut Self, e: u32) {
+        self.edge_moves(e);
+    }
+
+    fn goto_x(self: &mut Self, k: u32, force: bool) {
+        self.goto(k, force);
     }
 }
 
@@ -5568,93 +5359,16 @@ extend Gen {
         return self.cr.lv.continues(self.cr.b(), q);
     }
 
-    // Before a block's branch: every value live into a successor that does not keep the register state
-    // is in its home. A value is live into the block at position `s` when its range holds `s` and starts
-    // before it.
     fn spill_live_out(self: &mut Self) {
-        let b = self.cr.b();
-        let k = self.cr.lv.order[self.cr.pos as usize];
-        let t = b.insts[(b.blocks[k as usize].start + b.blocks[k as usize].len - 1) as usize];
-        let ne = edge_count(t);
-        let mut m = self.cr.held;
-        // Each step clears one register's bit: at most 64 steps.
-        while m != 0 {
-            let r = m.trailing_zeros() as u8;
-            m &= m - 1;
-            let x = self.cr.owner[r as usize];
-            if !self.cr.va[x as usize].dirty || self.cr.lv.end[x as usize] <= self.cr.pos {
-                continue;
-            }
-            let dp = self.cr.lv.pos[self.cr.lv.def_blk[x as usize] as usize];
-            let mut need = false;
-            for e in 0..ne {
-                let sb = b.edge_target(edge_of(b, t, e));
-                let sp = self.cr.lv.pos[sb as usize];
-                if sp == self.cr.pos + 1 && self.continues(sp) {
-                    continue;
-                }
-                need = need || dp < sp && sp <= self.cr.lv.end[x as usize];
-            }
-            if need {
-                self.spill(x);
-            }
-        }
+        place::spill_live_out(self);
     }
 
-    // The homes of the parameters terminator `t`'s edges write, chosen before its branch: what a home's
-    // register held moves to its own home on every path.
     fn edge_homes(self: &mut Self, t: Inst) {
-        let b = self.cr.b();
-        let ni = b.insts.len() as u32;
-        let ne = edge_count(t);
-        for e in 0..ne {
-            let ed = edge_of(b, t, e);
-            // A late edge's target takes its homes at an edge after the loop.
-            if self.cr.lv.late_index(self.cr.lv.order[self.cr.pos as usize], ed) != NONE {
-                continue;
-            }
-            self.seg_edge(ed);
-            let tb = b.blocks[b.edge_target(ed) as usize];
-            for q in 0..tb.param_len as u32 {
-                let x = ni + tb.param_start + q;
-                self.param_home(x);
-            }
-        }
+        place::edge_homes(self, t);
     }
 
-    // The home of block parameter value index `x`, chosen at the first edge into its block: the plan's
-    // register, else a stack slot.
     fn param_home(self: &mut Self, x: u32) {
-        // The plan's register, which the edges write: its block's start binds the parameter. A temporary
-        // that lives on leaves it first.
-        if self.cr.lv.seg_val(x) {
-            let s = self.cr.lv.seg_of(x, self.cr.lv.pos[self.cr.lv.def_blk[x as usize] as usize]);
-            if s != NONE {
-                if !self.cr.stubbing {
-                    self.vacate_live(self.cr.seg_reg[s as usize]);
-                }
-                return;
-            }
-        }
-        if self.cr.va[x as usize].home != H_NONE {
-            return;
-        }
-        let t = self.cr.xty(x);
-        let px = back_share(self.cr.b(), &self.cr.lv, &self.cr.va, x);
-        if px != NONE {
-            // The header parameter keeps the slot: its range holds this block's.
-            let pva = self.cr.va[px as usize];
-            let va = self.cr.va.index_mut(x as usize);
-            va.home = pva.home;
-            va.dirty = false;
-            va.off = pva.off;
-            self.cr.shared.push(x);
-            return;
-        }
-        let n = type_bytes(t, self.cr.ptr);
-        let off = self.cr.slot_alloc(n, type_align(t, self.cr.ptr));
-        self.cr.va.index_mut(x as usize).home = H_SLOT;
-        self.cr.va.index_mut(x as usize).off = off as i32;
+        place::param_home(self, x);
     }
 
     // The location value index `x` is read from now.
@@ -5766,54 +5480,12 @@ extend Gen {
         self.goto(self.cr.b().edge_target(e), force);
     }
 
-    // The pending moves (`mv`) of edge `e`: its arguments into its target's parameter homes, and the values
-    // that enter a segment. Whether the edge may move.
     fn edge_list(self: &mut Self, e: u32) bool {
-        let b = self.cr.b();
-        let n = b.edge_nargs(e);
-        if n == 0 && !self.cr.seg_enters(e) {
-            return false;
-        }
-        let tb = b.blocks[b.edge_target(e) as usize];
-        let ni = b.insts.len() as u32;
-        self.mv.truncate(0);
-        for q in 0..n {
-            let px = ni + tb.param_start + q;
-            self.param_home(px);
-            let av = b.edge_arg(e, q);
-            let ax = self.cr.vx(av);
-            // Passed to itself, it stays, but a parameter with segments that is not where its block holds it.
-            if ax == px && !self.cr.seg_moved(px) {
-                continue;
-            }
-            let t = self.cr.xty(px);
-            let pva = self.cr.pva(px);
-            let dst = if pva.home == H_FIXED {
-                Lc { kind: LC_REG, reg: pva.reg, off: 0, val: px }
-            } else {
-                Lc { kind: LC_MEM, reg: x::RSP, off: pva.off, val: px }
-            };
-            // A home the argument shares (`back_share`, `step_slot`) already holds it.
-            let src = self.loc_of(ax);
-            let ava = self.cr.va[ax as usize];
-            if src.kind == dst.kind && src.reg == dst.reg && src.off == dst.off && src.kind != LC_VAL || dst.kind == LC_MEM && ava.home == H_SLOT && ava.off == dst.off && !ava.dirty {
-                continue;
-            }
-            self.mv.push(
-                Mv { src: src, dst: dst, v: is_v(t) || in_mem(t), bytes: type_bytes(t, self.cr.ptr), done: false },
-            );
-        }
-        self.cr.seg_moves(e, x::RSP, self.fb, &mut self.mv);
-        return true;
+        return place::edge_list(self, e);
     }
 
-    // The value of value index `x` (an instruction or a parameter).
     const fn xval(self: &Self, x: u32) Value {
-        let ni = self.cr.b().insts.len() as u32;
-        if x < ni {
-            return x;
-        }
-        return VPARAM | x - ni;
+        return self.cr.xval(x);
     }
 
     // Copy `n` bytes from `sb` + `so` to `db` + `do` through r10 and xmm14.
@@ -8512,71 +8184,8 @@ extend Gen {
         return true;
     }
 
-    // `rstore`: when the result (an aggregate in registers) is written only by stores that end blocks
-    // which return, each a whole part and only such stores between it and the `ret`, 1 + each one's part:
-    // the first of each run moves the run's values into the part registers (`ret_moves`), and the return
-    // reads no memory. All 0 when not.
     fn ret_stores(self: &mut Self) {
-        let b = self.cr.b();
-        let ni = b.insts.len();
-        fill(&mut self.cr.rstore, ni, 0);
-        let rt = b.pool[b.sig as usize + 2];
-        if self.cr.self_lay.ret.kind != ab::L_REG || (rt & AGG) == 0 {
-            return;
-        }
-        let pv = VPARAM | b.blocks[0].param_start + b.pool[b.sig as usize];
-        for k in 0..b.blocks.len() {
-            let bk = b.blocks[k];
-            let end = bk.start + bk.len - 1;
-            // The run of result stores right before a `ret`.
-            let mut run = end;
-            if b.insts[end as usize].op == O_RET {
-                while run > bk.start && self.part_store(b.insts[run as usize - 1], pv) != NONE {
-                    run -= 1;
-                }
-            }
-            for i in bk.start..end + 1 {
-                let t = b.insts[i as usize];
-                lv::each_use(b, t, &mut self.cr.uses);
-                let mut reads = false;
-                for q in 0..self.cr.uses.len() {
-                    reads = reads || self.cr.lv.seen(self.cr.uses[q]) == pv;
-                }
-                if !reads {
-                    continue;
-                }
-                // The `ret` reads the result's memory: the stores before it, which become its moves.
-                if i == end && t.op == O_RET {
-                    continue;
-                }
-                if i < run || i == end {
-                    fill(&mut self.cr.rstore, ni, 0);
-                    return;
-                }
-                self.cr.rstore[i as usize] = self.part_store(t, pv) + 1;
-            }
-        }
-    }
-
-    // The result part store `t` writes whole through the result's address `pv` (two for a 16-byte vector
-    // of two 8-byte vector parts: `place::span_part`), or a half of (`place::half_part`), else NONE.
-    const fn part_store(self: &Self, t: Inst, pv: Value) u32 {
-        if t.op != O_STORE || t.a != pv || t.b == pv || (t.aux & MEM_VOLATILE) != 0 {
-            return NONE;
-        }
-        let ty = self.cr.vt(t.b);
-        let rl = self.cr.self_lay.ret;
-        let sp = place::span_part(&self.cr.self_lay, self.cr.ptr, rl, ty, t.c);
-        if sp != NONE {
-            return sp;
-        }
-        for q in 0..rl.n as u32 {
-            let pa = self.cr.self_lay.parts[(rl.p0 + q) as usize];
-            if pa.off == t.c && pa.size as u32 == type_bytes(ty, self.cr.ptr) && pa.v == is_v(ty) && !in_mem(ty) {
-                return q;
-            }
-        }
-        return place::half_part(&self.cr.self_lay, self.cr.ptr, rl, ty, t.c);
+        let _ = self.cr.ret_stores(true);
     }
 
     // Result store `i`, the first of its run (`ret_stores`): the values of the run's stores into their
@@ -9551,47 +9160,12 @@ extend Gen {
     // only the values `keep` (the register arguments' sources) keep their registers, until
     // `forget_caller_saved`.
     fn spill_around_call(self: &mut Self, keep: &Vector<u32>, back: bool) {
-        let mut m = self.cr.held & ~self.xfix & self.clob;
-        // Each step clears one register's bit: at most 48 steps.
-        while m != 0 {
-            let r = m.trailing_zeros() as u8;
-            m &= m - 1;
-            let xv = self.cr.owner[r as usize];
-            if self.cr.va[xv as usize].home == H_FIXED {
-                continue;
-            }
-            let mut kept = false;
-            for k in 0..keep.len() {
-                kept = kept || keep[k] == xv;
-            }
-            if back && self.cr.live_on(xv) || self.cr.read_now(xv) && !kept {
-                self.spill(xv);
-            }
-            if !kept {
-                self.cr.va.index_mut(xv as usize).reg = NOREG;
-                self.cr.va.index_mut(xv as usize).dirty = false;
-                self.cr.set_owner(r, NONE);
-            }
-        }
-        self.cr.lock = 0;
-        self.cr.tmps = 0;
+        let m = self.cr.held & ~self.xfix & self.clob;
+        place::spill_around_call(self, m, keep, back);
     }
 
-    // After a call: the caller-saved registers hold no value.
     fn forget_caller_saved(self: &mut Self) {
-        let mut m = self.cr.held & ~self.xfix & self.clob;
-        // Each step clears one register's bit: at most 48 steps.
-        while m != 0 {
-            let r = m.trailing_zeros() as u8;
-            m &= m - 1;
-            let xv = self.cr.owner[r as usize];
-            if self.cr.va[xv as usize].home == H_FIXED {
-                continue;
-            }
-            self.cr.va.index_mut(xv as usize).reg = NOREG;
-            self.cr.va.index_mut(xv as usize).dirty = false;
-            self.cr.set_owner(r, NONE);
-        }
+        self.cr.forget_regs(self.cr.held & ~self.xfix & self.clob);
     }
 
     // The argument registers intrinsic call `t`'s instructions `tx` read only as addresses, when every
@@ -11295,46 +10869,8 @@ extend Gen {
         return self.early_moves(e, o) || self.moves_free(e, o, false);
     }
 
-    // Whether the register homes edge `e`'s moves write hold no value the path of edge `o` reads: each holds
-    // `e`'s parameter of a later block (`edge_homes`), a value that dies in this block, or a copy (its home
-    // elsewhere) that `o`'s target does not keep; and, unless `o`'s moves are among `e`'s (`within`: those
-    // moves then serve `o` too), no argument of `o` is in one.
     const fn moves_free(self: &Self, e: u32, o: u32, within: bool) bool {
-        if self.cr.seg_enters(e) {
-            return false;
-        }
-        let b = self.cr.b();
-        let sp = self.cr.lv.pos[b.edge_target(o) as usize];
-        let kept = sp == self.cr.pos + 1 && self.continues(sp);
-        // A later target's parameters are not live yet: their homes are only reserved (`edge_homes`).
-        let fwd = self.cr.lv.pos[b.edge_target(e) as usize] > self.cr.pos;
-        let tb = b.blocks[b.edge_target(e) as usize];
-        let ni = b.insts.len() as u32;
-        for q in 0..b.edge_nargs(e) {
-            let px = ni + tb.param_start + q;
-            let ax = self.cr.vx(b.edge_arg(e, q));
-            let pva = self.cr.pva(px);
-            if ax == px && !self.cr.seg_moved(px) || ax != px && pva.home == H_FIXED && self.cr.va[ax as usize].reg == pva.reg {
-                continue;
-            }
-            if pva.home != H_FIXED {
-                return false;
-            }
-            let r = pva.reg;
-            if (self.cr.held & bit(r)) != 0 {
-                let y = self.cr.owner[r as usize];
-                if !(fwd && y == px) && self.cr.lv.end[y as usize] > self.cr.pos && (kept || self.cr.va[y as usize].home == H_FIXED) {
-                    return false;
-                }
-            }
-            for j in 0..b.edge_nargs(o) {
-                let l = self.loc_of(self.cr.vx(b.edge_arg(o, j)));
-                if !within && l.kind == LC_REG && l.reg == r {
-                    return false;
-                }
-            }
-        }
-        return true;
+        return !self.cr.seg_enters(e) && self.cr.homes_free(e, o, within, x::RSP, self.fb);
     }
 
     // Whether edges `e` and `o` need the same moves: each argument either passes into a register home
@@ -11345,33 +10881,8 @@ extend Gen {
         return self.cr.moves_within(e, o) && self.cr.moves_within(o, e);
     }
 
-    // Whether register aggregate argument `v` (layout `loc`), at an address in a register that no value read
-    // after the call's parallel move is (`late`), loads its parts in that move: each of 1, 2, 4 or 8 bytes
-    // (a vector one of 4, 8 or 16). The register stays live until the move reads it.
     const fn parts_moved(self: &Self, v: Value, loc: ab::ALoc, late: &Vector<u32>) bool {
-        let x = self.cr.vx(v);
-        if loc.kind != ab::L_REG || self.cr.va[x as usize].reg == NOREG || self.cr.va[x as usize].reg >= V0 || self.frame_addr(
-            v,
-        ).0 {
-            return false;
-        }
-        for q in 0..late.len() {
-            if late[q] == x {
-                return false;
-            }
-        }
-        for q in 0..loc.n as u32 {
-            let n = self.cr.lay.parts[(loc.p0 + q) as usize].size as u32;
-            let ok = if self.cr.lay.parts[(loc.p0 + q) as usize].v {
-                n == 4 || n == 8 || n == 16
-            } else {
-                n == 1 || n == 2 || n == 4 || n == 8
-            };
-            if !ok {
-                return false;
-            }
-        }
-        return true;
+        return self.cr.parts_moved(v, loc, late, V0, self.frame_addr(v).0);
     }
 
     // Edge `e`'s moves before a branch: the flags stay.
@@ -11812,36 +11323,11 @@ extend Gen {
     // arguments (`const_thunk`), as `panic_text`; the callee returns, if it does, to the site. Whether it
     // did.
     fn const_call(self: &mut Self, i: u32, t: Inst) bool {
-        let b = self.cr.b();
-        let bk = b.blocks[self.cr.lv.def_blk[i as usize] as usize];
-        let np = b.pool[t.b as usize];
-        let regs: u32 = ast::pick(self.win, 4u32, 6u32);
-        if t.op != O_CALL || b.pool[t.b as usize + 2] != T_NONE as u32 || (bk.flags & BLOCK_RARE) == 0 || np == 0 || np > regs || (b.pool[t.b as usize + 1] & SIG_VARIADIC) != 0 {
-            return false;
-        }
         let p = unsafe &*self.pkg;
-        let mut key = format("__sc_ct.{}", self.osym_of(t.a));
-        for k in 0..np {
-            let pt = b.pool[(t.b + 3 + k) as usize];
-            let v = b.pool[(t.c + k) as usize];
-            let mut u: u64 = 0;
-            // 32- and 64-bit values: a narrower one takes the ABI's extension.
-            if (pt & AGG) != 0 || pt as u8 != T_I32 && pt as u8 != T_I64 && pt as u8 != T_PTR {
-                return false;
-            }
-            if self.cr.const_of(v, &mut u) {
-                key.format_into(".k{}", u & mask_of(type_bits(pt as u8, 8)));
-                continue;
-            }
-            if v == VNONE || (v & (VPARAM | VFLAG)) != 0 || b.insts[v as usize].op != O_SYMADDR {
-                return false;
-            }
-            let st = b.insts[v as usize];
-            let ps = p.syms[b.syms[st.a as usize] as usize];
-            if ps.kind == SK_TLS || ps.ext || p.pic && ps.linkage == SL_GLOBAL {
-                return false;
-            }
-            key.format_into(".s{}+{}", self.osym_of(st.a), (st.b as i32) as i64);
+        let regs: u32 = ast::pick(self.win, 4u32, 6u32);
+        let mut key = String::new();
+        if !place::const_call_key(p, &mut self.cr, &mut self.osym, i, t, regs, p.pic, &mut key) {
+            return false;
         }
         let th = self.const_thunk(t, &key);
         self.spill_for_call();

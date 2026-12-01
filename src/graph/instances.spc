@@ -773,13 +773,8 @@ extend InstGraph {
         let mut r = pick(d.node == NODE_NONE, IG_NONE, self.ext_first(d));
         let mut bk: usize = 0;
         loop {
-            let mut ri = r;
-            if r != IG_NONE {
-                r = *self.ext_next.at(r as usize);
-            } else if bk < self.blanks.len() {
-                ri = *self.blanks.at(bk);
-                bk += 1;
-            } else {
+            let ri = self.ext_step(&mut r, &mut bk);
+            if ri == IG_NONE {
                 break;
             }
             let row = *self.exts.at(ri as usize);
@@ -1842,30 +1837,13 @@ extend InstGraph {
         let sk = self.argkey_subst(a, st, frame);
         let want = self.subst_intern(a, dt, frame, 0);
         let di = *a.instance(a.type_at(want).as_data.inst);
-        let sy = *a.type_at(sk.ty);
-        let mut d = DefId { module: sy.module, node: NODE_NONE };
         let mut keys = Vector::<ArgKey>::new();
-        let mut it = TyInstance {};
-        if sy.kind == TypeKind::TYPE_STRUCT || sy.kind == TypeKind::TYPE_ENUM {
-            d.node = sy.as_data.decl;
-        } else if a.targs_of(sk.ty, &mut it) {
-            d = DefId { module: it.module, node: it.decl };
-            for i in 0..it.n {
-                keys.push(self.argkey_subst(a, unsafe it.args[i as usize], frame));
-            }
-        } else if sy.kind == TypeKind::TYPE_BUILTIN {
-            d = DefId { module: p.core_module, node: p.builtin_decl(unsafe sy.as_data.builtin) };
-        }
+        let d = self.target_def_keys(a, sk.ty, frame, &mut keys);
         let mut r = pick(d.node == NODE_NONE, IG_NONE, self.ext_first(d));
         let mut bk: usize = 0;
         loop {
-            let mut ri = r;
-            if r != IG_NONE {
-                r = *self.ext_next.at(r as usize);
-            } else if bk < self.blanks.len() {
-                ri = *self.blanks.at(bk);
-                bk += 1;
-            } else {
+            let ri = self.ext_step(&mut r, &mut bk);
+            if ri == IG_NONE {
                 break;
             }
             let row = *self.exts.at(ri as usize);
@@ -1905,6 +1883,38 @@ extend InstGraph {
             }
             return;
         }
+    }
+
+    const fn ext_step(self: &Self, r: &mut u32, bk: &mut usize) u32 {
+        if *r != IG_NONE {
+            let ri = *r;
+            *r = *self.ext_next.at(ri as usize);
+            return ri;
+        }
+        if *bk < self.blanks.len() {
+            let ri = *self.blanks.at(*bk);
+            *bk += 1;
+            return ri;
+        }
+        return IG_NONE;
+    }
+
+    fn target_def_keys(self: &mut Self, a: &Ast, ty: TypeId, frame: &Vector<Subst>, keys: &mut Vector<ArgKey>) DefId {
+        let p = unsafe &*self.pkg;
+        let y = *a.type_at(ty);
+        let mut d = DefId { module: y.module, node: NODE_NONE };
+        let mut it = TyInstance {};
+        if y.kind == TypeKind::TYPE_STRUCT || y.kind == TypeKind::TYPE_ENUM {
+            d.node = y.as_data.decl;
+        } else if a.targs_of(ty, &mut it) {
+            d = DefId { module: it.module, node: it.decl };
+            for i in 0..it.n {
+                keys.push(self.argkey_subst(a, unsafe it.args[i as usize], frame));
+            }
+        } else if y.kind == TypeKind::TYPE_BUILTIN {
+            d = DefId { module: p.core_module, node: p.builtin_decl(unsafe y.as_data.builtin) };
+        }
+        return d;
     }
 
     // Demand a generic-extend method from an explicit call site: the receiver operand's (peeled)
@@ -2016,34 +2026,16 @@ extend InstGraph {
             tk.push(self.argkey_subst(a, ta, frame));
         }
         let rk = self.argkey_subst(a, rt, frame);
-        let ry = *a.type_at(rk.ty);
-        let mut d = DefId { module: ry.module, node: NODE_NONE };
         let mut keys = Vector::<ArgKey>::new();
-        let mut it = TyInstance {};
-        if ry.kind == TypeKind::TYPE_STRUCT || ry.kind == TypeKind::TYPE_ENUM {
-            d.node = ry.as_data.decl;
-        } else if a.targs_of(rk.ty, &mut it) {
-            d = DefId { module: it.module, node: it.decl };
-            for i in 0..it.n {
-                keys.push(self.argkey_subst(a, unsafe it.args[i as usize], frame));
-            }
-        } else if ry.kind == TypeKind::TYPE_BUILTIN {
-            d = DefId { module: p.core_module, node: p.builtin_decl(unsafe ry.as_data.builtin) };
-        }
+        let d = self.target_def_keys(a, rk.ty, frame, &mut keys);
         let want = pick(t.iface != TYPE_NONE, self.subst_intern(a, t.iface, frame, 0), TYPE_NONE);
         let mn = ca.at_const(ca.ext_name(t.callee.node)).as_data.name.text;
         let mname = p.modules.at(t.callee.module as usize).source.as_str().slice(mn.start as usize, mn.end as usize);
-        // The conformances by target, then the generic ones.
         let mut r = self.ext_first(d);
         let mut bk: usize = 0;
         loop {
-            let mut ri = r;
-            if r != IG_NONE {
-                r = *self.ext_next.at(r as usize);
-            } else if bk < self.blanks.len() {
-                ri = *self.blanks.at(bk);
-                bk += 1;
-            } else {
+            let ri = self.ext_step(&mut r, &mut bk);
+            if ri == IG_NONE {
                 break;
             }
             let row = *self.exts.at(ri as usize);

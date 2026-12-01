@@ -1770,6 +1770,279 @@ extend Core {
         }
         return true;
     }
+
+    pub(package) const fn stores(self: &Self, r: u8) bool {
+        let x = self.owner[r as usize];
+        return x != NONE && self.va[x as usize].home != H_FIXED && self.va[x as usize].dirty && (self.live_on(x) || self.read_now(
+            x,
+        ));
+    }
+
+    pub(package) const fn cheapest(self: &Self, set: u64) u8 {
+        let mut best = NOREG;
+        let mut score: u64 = 0;
+        let mut left = set;
+        while left != 0 {
+            let r = left.trailing_zeros() as u8;
+            left &= left - 1;
+            let x = self.owner[r as usize];
+            let cost = (!self.stores(r)) as u64 << 32 | self.lv.next[x as usize] as u64;
+            if best == NOREG || cost > score {
+                best = r;
+                score = cost;
+            }
+        }
+        return best;
+    }
+
+    pub(package) const fn homed(self: &Self, x: u32) bool {
+        return self.lv.seg_val(x) && self.lv.seg_of(x, self.pos) != NONE;
+    }
+
+    pub(package) const fn xval(self: &Self, x: u32) Value {
+        let ni = self.b().insts.len() as u32;
+        if x < ni {
+            return x;
+        }
+        return VPARAM | x - ni;
+    }
+
+    pub(package) const fn early(self: &Self, cur: u32, x: u32, r: u8) bool {
+        let o = self.owner[r as usize];
+        if o != NONE && o != x && (self.va[o as usize].home != H_FIXED || self.lv.uses[o as usize] != 0) {
+            if !self.lv.seg_val(o) {
+                return false;
+            }
+            let l = self.lv.read_last(o, self.pos);
+            if l != NONE && l > cur {
+                return false;
+            }
+        }
+        for j in cur..x {
+            if !self.lv.seg_val(j) {
+                continue;
+            }
+            let s = self.lv.seg_of(j, self.pos);
+            if s != NONE && self.seg_reg[s as usize] == r {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    pub(package) const fn parts_moved(
+        self: &Self,
+        v: Value,
+        loc: ab::ALoc,
+        late: &Vector<u32>,
+        v0: u8,
+        frame_based: bool,
+    ) bool {
+        let x = self.vx(v);
+        if loc.kind != ab::L_REG || self.va[x as usize].reg == NOREG || self.va[x as usize].reg >= v0 || frame_based {
+            return false;
+        }
+        for q in 0..late.len() {
+            if late[q] == x {
+                return false;
+            }
+        }
+        for q in 0..loc.n as u32 {
+            let n = self.lay.parts[(loc.p0 + q) as usize].size as u32;
+            let ok = if self.lay.parts[(loc.p0 + q) as usize].v {
+                n == 4 || n == 8 || n == 16
+            } else {
+                n == 1 || n == 2 || n == 4 || n == 8
+            };
+            if !ok {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    pub(package) const fn homes_free(self: &Self, e: u32, o: u32, within: bool, sp: u8, fp: u8) bool {
+        let b = self.b();
+        let spos = self.lv.pos[b.edge_target(o) as usize];
+        let kept = spos == self.pos + 1 && self.lv.continues(b, spos);
+        let fwd = self.lv.pos[b.edge_target(e) as usize] > self.pos;
+        let tb = b.blocks[b.edge_target(e) as usize];
+        let ni = b.insts.len() as u32;
+        for q in 0..b.edge_nargs(e) {
+            let px = ni + tb.param_start + q;
+            let ax = self.vx(b.edge_arg(e, q));
+            let pva = self.pva(px);
+            if ax == px && !self.seg_moved(px) || ax != px && pva.home == H_FIXED && self.va[ax as usize].reg == pva.reg {
+                continue;
+            }
+            if pva.home != H_FIXED {
+                return false;
+            }
+            let r = pva.reg;
+            if (self.held & bit(r)) != 0 {
+                let y = self.owner[r as usize];
+                if !(fwd && y == px) && self.lv.end[y as usize] > self.pos && (kept || self.va[y as usize].home == H_FIXED) {
+                    return false;
+                }
+            }
+            for j in 0..b.edge_nargs(o) {
+                let l = loc_of(&self.va, self.vx(b.edge_arg(o, j)), sp, fp);
+                if !within && l.kind == LC_REG && l.reg == r {
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
+
+    pub(package) fn forget_regs(self: &mut Self, mut m: u64) {
+        while m != 0 {
+            let r = m.trailing_zeros() as u8;
+            m &= m - 1;
+            let x = self.owner[r as usize];
+            if self.va[x as usize].home == H_FIXED {
+                continue;
+            }
+            self.va.index_mut(x as usize).reg = NOREG;
+            self.va.index_mut(x as usize).dirty = false;
+            self.set_owner(r, NONE);
+        }
+    }
+
+    pub(package) const fn part_store(self: &Self, t: Inst, pv: Value, span_and_half: bool) u32 {
+        if t.op != O_STORE || t.a != pv || t.b == pv || (t.aux & MEM_VOLATILE) != 0 {
+            return NONE;
+        }
+        let ty = self.vt(t.b);
+        let rl = self.self_lay.ret;
+        if span_and_half {
+            let sp = span_part(&self.self_lay, self.ptr, rl, ty, t.c);
+            if sp != NONE {
+                return sp;
+            }
+        }
+        for q in 0..rl.n as u32 {
+            let pa = self.self_lay.parts[(rl.p0 + q) as usize];
+            if pa.off == t.c && pa.size as u32 == type_bytes(ty, self.ptr) && pa.v == is_v(ty) && !in_mem(ty) {
+                return q;
+            }
+        }
+        if span_and_half {
+            return half_part(&self.self_lay, self.ptr, rl, ty, t.c);
+        }
+        return NONE;
+    }
+
+    pub(package) fn ret_stores(self: &mut Self, span_and_half: bool) bool {
+        let b = self.b();
+        let ni = b.insts.len();
+        fill(&mut self.rstore, ni, 0);
+        let rt = b.pool[b.sig as usize + 2];
+        if self.self_lay.ret.kind != ab::L_REG || (rt & AGG) == 0 {
+            return false;
+        }
+        let pv = VPARAM | b.blocks[0].param_start + b.pool[b.sig as usize];
+        for k in 0..b.blocks.len() {
+            let bk = b.blocks[k];
+            let end = bk.start + bk.len - 1;
+            let mut run = end;
+            if b.insts[end as usize].op == O_RET {
+                while run > bk.start && self.part_store(b.insts[run as usize - 1], pv, span_and_half) != NONE {
+                    run -= 1;
+                }
+            }
+            for i in bk.start..end + 1 {
+                let t = b.insts[i as usize];
+                lv::each_use(b, t, &mut self.uses);
+                let mut reads = false;
+                for q in 0..self.uses.len() {
+                    reads = reads || self.lv.seen(self.uses[q]) == pv;
+                }
+                if !reads {
+                    continue;
+                }
+                if i == end && t.op == O_RET {
+                    continue;
+                }
+                if i < run || i == end {
+                    fill(&mut self.rstore, ni, 0);
+                    return false;
+                }
+                self.rstore[i as usize] = self.part_store(t, pv, span_and_half) + 1;
+            }
+        }
+        return true;
+    }
+
+    pub(package) const fn ret_part(self: &Self, v: Value, v0: u8) u8 {
+        if (v & (VPARAM | VFLAG)) != 0 || self.rstore.len() == 0 || self.lv.uses[v as usize] != 1 {
+            return NOREG;
+        }
+        let b = self.b();
+        let bk = b.blocks[self.lv.def_blk[v as usize] as usize];
+        let end = bk.start + bk.len - 1;
+        if b.insts[end as usize].op != O_RET {
+            return NOREG;
+        }
+        let mut j = end;
+        while j > v + 1 && self.rstore[j as usize - 1] != 0 {
+            j -= 1;
+            if b.insts[j as usize].b == v {
+                let sq = self.rstore[j as usize] - 1;
+                if (sq & (HALF_LO | HALF_HI)) != 0 {
+                    return NOREG;
+                }
+                let pa = self.self_lay.parts[(self.self_lay.ret.p0 + (sq & ~SPAN)) as usize];
+                return pa.reg + ast::pick(pa.v, v0, 0);
+            }
+        }
+        return NOREG;
+    }
+}
+
+/// Build the thunk symbol name for rare void call `i` (`t`) when all arguments are integer/pointer
+/// constants or direct symbol addresses, and at most `max_regs` arguments are passed.
+pub(package) fn const_call_key(
+    p: &Package,
+    cr: &mut Core,
+    osym: &mut Osyms,
+    i: u32,
+    t: Inst,
+    max_regs: u32,
+    got_pic: bool,
+    out: &mut String,
+) bool {
+    let b = cr.b();
+    let bk = b.blocks[cr.lv.def_blk[i as usize] as usize];
+    let np = b.pool[t.b as usize];
+    if t.op != O_CALL || b.pool[t.b as usize + 2] != T_NONE as u32 || (bk.flags & BLOCK_RARE) == 0 || np == 0 || np > max_regs || (b.pool[t.b as usize + 1] & SIG_VARIADIC) != 0 {
+        return false;
+    }
+    let o = cr.obj();
+    out.truncate(0);
+    out.format_into("__sc_ct.{}", osym_of(p, b, o, osym, t.a));
+    for k in 0..np {
+        let pt = b.pool[(t.b + 3 + k) as usize];
+        let v = b.pool[(t.c + k) as usize];
+        let mut u: u64 = 0;
+        if (pt & AGG) != 0 || pt as u8 != T_I32 && pt as u8 != T_I64 && pt as u8 != T_PTR {
+            return false;
+        }
+        if cr.const_of(v, &mut u) {
+            out.format_into(".k{}", u & mask_of(type_bits(pt as u8, 8)));
+            continue;
+        }
+        if v == VNONE || (v & (VPARAM | VFLAG)) != 0 || b.insts[v as usize].op != O_SYMADDR {
+            return false;
+        }
+        let st = b.insts[v as usize];
+        let ps = p.syms[b.syms[st.a as usize] as usize];
+        if ps.kind == SK_TLS || ps.ext || got_pic && ps.linkage == SL_GLOBAL {
+            return false;
+        }
+        out.format_into(".s{}+{}", osym_of(p, b, o, osym, st.a), (st.b as i32) as i64);
+    }
+    return true;
 }
 
 /// The mask of register `r`.
@@ -2348,4 +2621,388 @@ pub(package) fn loops_of(b: &Body, blocks: &mut Vector<u32>, ends: &mut Vector<u
             }
         }
     }
+}
+
+/// Target primitives shared by `a64gen` and `x64gen` register-home and edge-move helpers.
+pub(package) interface RegGen {
+    fn cr_ref(self: &Self) &Core;
+    fn cr_mut(self: &mut Self) &mut Core;
+    fn move_reg_x(self: &mut Self, ty: u8, dst: u8, src: u8);
+    fn materialize_x(self: &mut Self, x: u32, r: u8);
+    fn ld_frame_x(self: &mut Self, ty: u8, r: u8, is_arg: bool, off: i32);
+    fn st_sp_x(self: &mut Self, ty: u8, r: u8, off: i32);
+    fn sp_reg(self: &Self) u8;
+    fn fp_reg(self: &Self) u8;
+    fn code_pos(self: &Self) u32;
+    fn edge_moves_x(self: &mut Self, e: u32);
+    fn goto_x(self: &mut Self, k: u32, force: bool);
+}
+
+pub(package) fn spill<G: RegGen>(g: &mut G, x: u32) {
+    let va = g.cr_ref().va[x as usize];
+    if va.reg == NOREG || !va.dirty {
+        return;
+    }
+    let t = g.cr_ref().xty(x);
+    let n = type_bytes(t, g.cr_ref().ptr);
+    if va.home == H_NONE {
+        let px = step_slot(g.cr_ref().b(), &g.cr_ref().lv, &g.cr_ref().va, x);
+        let cr = g.cr_mut();
+        let off = if px != NONE {
+            cr.shared.push(ast::pick(cr.lv.end[x as usize] >= cr.lv.end[px as usize], px, x));
+            cr.va[px as usize].off as u32
+        } else {
+            cr.slot_alloc(n, type_align(t, cr.ptr))
+        };
+        cr.va.index_mut(x as usize).home = H_SLOT;
+        cr.va.index_mut(x as usize).off = off as i32;
+    }
+    let off = g.cr_ref().va[x as usize].off;
+    g.st_sp_x(t, va.reg, off);
+    g.cr_mut().va.index_mut(x as usize).dirty = false;
+}
+
+pub(package) fn evict<G: RegGen>(g: &mut G, r: u8) {
+    let x = g.cr_ref().owner[r as usize];
+    if x == NONE {
+        return;
+    }
+    let va = g.cr_ref().va[x as usize];
+    if va.home == H_FIXED {
+        return;
+    }
+    if va.dirty && (g.cr_ref().live_on(x) || g.cr_ref().read_now(x)) {
+        spill(g, x);
+    }
+    let cr = g.cr_mut();
+    cr.va.index_mut(x as usize).reg = NOREG;
+    cr.va.index_mut(x as usize).dirty = false;
+    cr.set_owner(r, NONE);
+}
+
+pub(package) fn vacate_temp<G: RegGen>(g: &mut G, r: u8, stepping: bool) {
+    let o = g.cr_ref().owner[r as usize];
+    if o == NONE || g.cr_ref().va[o as usize].home == H_FIXED {
+        return;
+    }
+    if !g.cr_ref().live_on(o) && (stepping || !g.cr_ref().read_now(o)) {
+        let cr = g.cr_mut();
+        cr.va.index_mut(o as usize).reg = NOREG;
+        cr.va.index_mut(o as usize).dirty = false;
+        cr.set_owner(r, NONE);
+        return;
+    }
+    evict(g, r);
+}
+
+pub(package) fn vacate_live<G: RegGen>(g: &mut G, r: u8) {
+    let o = g.cr_ref().owner[r as usize];
+    if o != NONE && g.cr_ref().va[o as usize].home != H_FIXED && g.cr_ref().live_on(o) {
+        evict(g, r);
+    }
+}
+
+pub(package) fn seg_bind<G: RegGen>(g: &mut G, s: u32, stepping: bool) {
+    let r = g.cr_ref().seg_reg[s as usize];
+    vacate_temp(g, r, stepping);
+    g.cr_mut().seg_in(s);
+}
+
+pub(package) fn seg_take<G: RegGen>(g: &mut G, x: u32, cur: u32, stepping: bool) u8 {
+    if !g.cr_ref().lv.seg_val(x) {
+        return NOREG;
+    }
+    let s = g.cr_ref().lv.seg_of(x, g.cr_ref().lv.pos[g.cr_ref().lv.def_blk[x as usize] as usize]);
+    if s == NONE {
+        return NOREG;
+    }
+    let r = g.cr_ref().seg_reg[s as usize];
+    let ni = g.cr_ref().b().insts.len();
+    if x as usize >= ni && x as usize < ni + g.cr_ref().b().params.len() {
+        return r;
+    }
+    if x as usize >= ni {
+        seg_bind(g, s, stepping);
+        return r;
+    }
+    let o = g.cr_ref().owner[r as usize];
+    if o != NONE && o != x && !stepping && g.cr_ref().read_now(o) {
+        return NOREG;
+    }
+    if x > cur && !g.cr_ref().early(cur, x, r) {
+        return NOREG;
+    }
+    seg_bind(g, s, stepping);
+    return r;
+}
+
+pub(package) fn settle<G: RegGen>(g: &mut G, i: u32, stepping: &mut bool) {
+    if !g.cr_ref().lv.seg_val(i) || g.cr_ref().lv.uses[i as usize] == 0 {
+        return;
+    }
+    let s = g.cr_ref().lv.seg_of(i, g.cr_ref().pos);
+    if s == NONE || g.cr_ref().seg_holds(s) {
+        return;
+    }
+    let r = g.cr_ref().seg_reg[s as usize];
+    let va = g.cr_ref().va[i as usize];
+    if va.reg != r || g.cr_ref().owner[r as usize] != i {
+        *stepping = true;
+        vacate_temp(g, r, true);
+        if va.reg != NOREG {
+            let ty = g.cr_ref().xty(i);
+            g.move_reg_x(ty, r, va.reg);
+        } else {
+            g.materialize_x(i, r);
+        }
+    }
+    g.cr_mut().seg_in(s);
+}
+
+pub(package) fn seg_block<G: RegGen>(g: &mut G, q: u32, k: u32, stepping: bool) {
+    g.cr_mut().seg_leave(q);
+    let ni = g.cr_ref().b().insts.len() as u32;
+    let a = g.cr_ref().lv.sin_at[q as usize];
+    let e = g.cr_ref().lv.sin_at[q as usize + 1];
+    for j in a..e {
+        let s = g.cr_ref().lv.sin[j as usize];
+        let x = g.cr_ref().lv.seg_x[s as usize];
+        let r = g.cr_ref().seg_reg[s as usize];
+        let was = g.cr_ref().va[x as usize];
+        let own = x >= ni && g.cr_ref().lv.def_blk[x as usize] == k;
+        let t = g.cr_ref().xty(x);
+        if !g.cr_ref().seg_holds(s) && (x >= ni || g.cr_ref().lv.def_blk[x as usize] != k) {
+            seg_bind(g, s, stepping);
+            if own && was.home == H_ARG && was.reg == NOREG {
+                g.ld_frame_x(t, r, true, was.off);
+            }
+            if own && was.home == H_SLOT && was.reg == NOREG {
+                g.ld_frame_x(t, r, false, was.off);
+                continue;
+            }
+        }
+        if own && g.cr_ref().lv.seg_mem[x as usize] && g.cr_ref().sv_home[x as usize] != H_ARG {
+            let off = g.cr_mut().seg_slot(x);
+            g.st_sp_x(t, r, off);
+        }
+    }
+}
+
+pub(package) fn seg_store<G: RegGen>(g: &mut G, i: u32) {
+    if !g.cr_ref().lv.seg_val(i) || !g.cr_ref().lv.seg_mem[i as usize] {
+        return;
+    }
+    let va = g.cr_ref().va[i as usize];
+    if va.home != H_FIXED || va.reg == NOREG {
+        return;
+    }
+    let off = g.cr_mut().seg_slot(i);
+    let ty = g.cr_ref().xty(i);
+    g.st_sp_x(ty, va.reg, off);
+}
+
+pub(package) fn seg_edge<G: RegGen>(g: &mut G, e: u32) {
+    if g.cr_ref().lv.segd.len() == 0 {
+        return;
+    }
+    let b = g.cr_ref().b();
+    let k = b.edge_target(e);
+    let q = g.cr_ref().lv.pos[k as usize] as usize;
+    let a = g.cr_ref().lv.sin_at[q];
+    let z = g.cr_ref().lv.sin_at[q + 1];
+    for j in a..z {
+        let s = g.cr_ref().lv.sin[j as usize];
+        let x = g.cr_ref().lv.seg_x[s as usize];
+        if g.cr_ref().lv.def_blk[x as usize] == k || g.cr_ref().seg_holds(s) {
+            continue;
+        }
+        if g.cr_ref().va[x as usize].dirty && g.cr_ref().lv.seg_mem[x as usize] {
+            spill(g, x);
+        }
+        vacate_live(g, g.cr_ref().seg_reg[s as usize]);
+    }
+}
+
+pub(package) fn spill_live_out<G: RegGen>(g: &mut G) {
+    let b = g.cr_ref().b();
+    let pos = g.cr_ref().pos;
+    let k = g.cr_ref().lv.order[pos as usize];
+    let t = b.insts[(b.blocks[k as usize].start + b.blocks[k as usize].len - 1) as usize];
+    let ne = edge_count(t);
+    let mut m = g.cr_ref().held;
+    while m != 0 {
+        let r = m.trailing_zeros() as u8;
+        m &= m - 1;
+        let x = g.cr_ref().owner[r as usize];
+        if !g.cr_ref().va[x as usize].dirty || g.cr_ref().lv.end[x as usize] <= pos {
+            continue;
+        }
+        let dp = g.cr_ref().lv.pos[g.cr_ref().lv.def_blk[x as usize] as usize];
+        let end = g.cr_ref().lv.end[x as usize];
+        let mut need = false;
+        for e in 0..ne {
+            let sb = b.edge_target(edge_of(b, t, e));
+            let sp = g.cr_ref().lv.pos[sb as usize];
+            if sp == pos + 1 && g.cr_ref().lv.continues(b, sp) {
+                continue;
+            }
+            need = need || dp < sp && sp <= end;
+        }
+        if need {
+            spill(g, x);
+        }
+    }
+}
+
+pub(package) fn param_home<G: RegGen>(g: &mut G, x: u32) {
+    if g.cr_ref().lv.seg_val(x) {
+        let s = g.cr_ref().lv.seg_of(x, g.cr_ref().lv.pos[g.cr_ref().lv.def_blk[x as usize] as usize]);
+        if s != NONE {
+            if !g.cr_ref().stubbing {
+                vacate_live(g, g.cr_ref().seg_reg[s as usize]);
+            }
+            return;
+        }
+    }
+    if g.cr_ref().va[x as usize].home != H_NONE {
+        return;
+    }
+    let t = g.cr_ref().xty(x);
+    let px = back_share(g.cr_ref().b(), &g.cr_ref().lv, &g.cr_ref().va, x);
+    let cr = g.cr_mut();
+    if px != NONE {
+        let pva = cr.va[px as usize];
+        let va = cr.va.index_mut(x as usize);
+        va.home = pva.home;
+        va.dirty = false;
+        va.off = pva.off;
+        cr.shared.push(x);
+        return;
+    }
+    let n = type_bytes(t, cr.ptr);
+    let off = cr.slot_alloc(n, type_align(t, cr.ptr));
+    cr.va.index_mut(x as usize).home = H_SLOT;
+    cr.va.index_mut(x as usize).off = off as i32;
+}
+
+pub(package) fn edge_homes<G: RegGen>(g: &mut G, t: Inst) {
+    let b = g.cr_ref().b();
+    let ni = b.insts.len() as u32;
+    let ne = edge_count(t);
+    for e in 0..ne {
+        let ed = edge_of(b, t, e);
+        if g.cr_ref().lv.late_index(g.cr_ref().lv.order[g.cr_ref().pos as usize], ed) != NONE {
+            continue;
+        }
+        seg_edge(g, ed);
+        let tb = b.blocks[b.edge_target(ed) as usize];
+        for q in 0..tb.param_len as u32 {
+            param_home(g, ni + tb.param_start + q);
+        }
+    }
+}
+
+pub(package) fn edge_list<G: RegGen + Mover>(g: &mut G, e: u32) bool {
+    let b = g.cr_ref().b();
+    let n = b.edge_nargs(e);
+    if n == 0 && !g.cr_ref().seg_enters(e) {
+        return false;
+    }
+    let tb = b.blocks[b.edge_target(e) as usize];
+    let ni = b.insts.len() as u32;
+    let sp = g.sp_reg();
+    let fp = g.fp_reg();
+    g.moves().truncate(0);
+    for q in 0..n {
+        let px = ni + tb.param_start + q;
+        param_home(g, px);
+        let av = b.edge_arg(e, q);
+        let ax = g.cr_ref().vx(av);
+        if ax == px && !g.cr_ref().seg_moved(px) {
+            continue;
+        }
+        let t = g.cr_ref().xty(px);
+        let pva = g.cr_ref().pva(px);
+        let dst = if pva.home == H_FIXED {
+            Lc { kind: LC_REG, reg: pva.reg, off: 0, val: px }
+        } else {
+            Lc { kind: LC_MEM, reg: sp, off: pva.off, val: px }
+        };
+        let src = loc_of(&g.cr_ref().va, ax, sp, fp);
+        let ava = g.cr_ref().va[ax as usize];
+        if src.kind == dst.kind && src.reg == dst.reg && src.off == dst.off && src.kind != LC_VAL || dst.kind == LC_MEM && ava.home == H_SLOT && ava.off == dst.off && !ava.dirty {
+            continue;
+        }
+        let bytes = type_bytes(t, g.cr_ref().ptr);
+        g.moves().push(Mv { src: src, dst: dst, v: is_v(t) || in_mem(t), bytes: bytes, done: false });
+    }
+    let mut mv = replace(g.moves(), Vector::<Mv>::new());
+    g.cr_ref().seg_moves(e, sp, fp, &mut mv);
+    *g.moves() = mv;
+    return true;
+}
+
+pub(package) fn spill_around_call<G: RegGen>(g: &mut G, mut m: u64, keep: &Vector<u32>, back: bool) {
+    while m != 0 {
+        let r = m.trailing_zeros() as u8;
+        m &= m - 1;
+        let x = g.cr_ref().owner[r as usize];
+        if g.cr_ref().va[x as usize].home == H_FIXED {
+            continue;
+        }
+        let mut kept = false;
+        for k in 0..keep.len() {
+            kept = kept || keep[k] == x;
+        }
+        if back && g.cr_ref().live_on(x) || !kept && g.cr_ref().read_now(x) {
+            spill(g, x);
+        }
+        if !kept {
+            let cr = g.cr_mut();
+            cr.va.index_mut(x as usize).reg = NOREG;
+            cr.va.index_mut(x as usize).dirty = false;
+            cr.set_owner(r, NONE);
+        }
+    }
+    let cr = g.cr_mut();
+    cr.lock = 0;
+    cr.tmps = 0;
+}
+
+pub(package) fn late_stubs<G: RegGen>(g: &mut G, late_va: &Vector<(u32, Va)>, blk_at: &mut Vector<u32>) {
+    g.cr_mut().stubbing = true;
+    let nb = g.cr_ref().b().blocks.len();
+    let mut cur = Vector::<Va>::with_capacity(late_va.len());
+    for j in 0..late_va.len() {
+        let (x, va) = late_va[j];
+        cur.push(g.cr_ref().va[x as usize]);
+        let w = g.cr_mut().va.index_mut(x as usize);
+        *w = va;
+        w.dirty = false;
+        if va.home != H_FIXED {
+            w.reg = NOREG;
+        }
+    }
+    let nl = g.cr_ref().lv.late.len();
+    for q in 0..nl {
+        let e = g.cr_ref().lv.late[q] as u32;
+        let mut same = NONE;
+        for p in 0..q {
+            if same == NONE && same_edge(g.cr_ref().b(), g.cr_ref().lv.late[p] as u32, e) {
+                same = p as u32;
+            }
+        }
+        if same != NONE {
+            blk_at[nb + q] = blk_at[nb + same as usize];
+            continue;
+        }
+        blk_at[nb + q] = g.code_pos();
+        g.edge_moves_x(e);
+        let tg = g.cr_ref().b().edge_target(e);
+        g.goto_x(tg, true);
+    }
+    for j in 0..late_va.len() {
+        g.cr_mut().va.set(late_va[j].0 as usize, cur[j]);
+    }
+    g.cr_mut().stubbing = false;
 }

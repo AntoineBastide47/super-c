@@ -2044,23 +2044,31 @@ extend Facts {
         self.heap();
     }
 
-    // The subtree a place through a leading reference deref reaches: (base, place).
-    fn ref_path(self: &Self, b: &ir::CoreBody, pl: u32, base: &mut u32, path: &mut u32) bool {
+    fn leading_deref_base(self: &Self, b: &ir::CoreBody, pl: u32, allow_ptr: bool) u32 {
         let p = *b.places.at(pl as usize);
         if p.proj_len == 0 || b.projections.at(p.proj_start as usize).kind != ir::PJ_DEREF {
-            return false;
+            return ir::IR_NONE;
         }
         for i in 1..p.proj_len {
             if b.projections.at((p.proj_start + i) as usize).kind == ir::PJ_DEREF {
-                return false;
+                return ir::IR_NONE;
             }
         }
         let da = unsafe &*(&*self.pkg).module_ast_const(b.module);
         let bk = da.type_at(b.locals.at(p.base as usize).ty).kind;
-        if bk != TypeKind::TYPE_REFERENCE && bk != TypeKind::TYPE_POINTER {
+        if bk != TypeKind::TYPE_REFERENCE && (!allow_ptr || bk != TypeKind::TYPE_POINTER) {
+            return ir::IR_NONE;
+        }
+        return p.base;
+    }
+
+    // The subtree a place through a leading reference deref reaches: (base, place).
+    fn ref_path(self: &Self, b: &ir::CoreBody, pl: u32, base: &mut u32, path: &mut u32) bool {
+        let pbase = self.leading_deref_base(b, pl, true);
+        if pbase == ir::IR_NONE {
             return false;
         }
-        let r = self.copy_root(p.base);
+        let r = self.copy_root(pbase);
         let rb = *self.refof.at(r as usize);
         if rb.ok && rb.my_v == self.ver(r) && (rb.pl & SYNTH_PL) == 0 {
             if b.place_has_deref(rb.pl) && !self.arg_deref(b, rb.pl, self.copy_root(b.places.at(rb.pl as usize).base)) {
@@ -2597,20 +2605,11 @@ extend Facts {
 
     // ref_path from single definitions for place `pl` with a leading reference deref.
     fn sref_path(self: &Self, b: &ir::CoreBody, pl: u32, base: &mut u32, path: &mut u32) bool {
-        let p = *b.places.at(pl as usize);
-        if p.proj_len == 0 || b.projections.at(p.proj_start as usize).kind != ir::PJ_DEREF {
+        let pbase = self.leading_deref_base(b, pl, false);
+        if pbase == ir::IR_NONE {
             return false;
         }
-        for i in 1..p.proj_len {
-            if b.projections.at((p.proj_start + i) as usize).kind == ir::PJ_DEREF {
-                return false;
-            }
-        }
-        let da = unsafe &*(&*self.pkg).module_ast_const(b.module);
-        if da.type_at(b.locals.at(p.base as usize).ty).kind != TypeKind::TYPE_REFERENCE {
-            return false;
-        }
-        let l = self.def_src(b, p.base);
+        let l = self.def_src(b, pbase);
         if l == ir::IR_NONE {
             return false;
         }

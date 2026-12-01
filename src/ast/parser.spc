@@ -708,9 +708,8 @@ extend Parser {
         return self.finish_range(NodeKind::NODE_PATTERN_RANGE, lo, op_start, inclusive, hi);
     }
 
-    // A range bound of a pattern type: an integer literal, a negated one, or a path to a constant or a
-    // const generic parameter.
-    fn type_pattern_bound(self: &mut Self) NodeId {
+    // A literal or negated literal pattern, or NODE_NONE if neither starts here.
+    fn parse_pattern_literal_opt(self: &mut Self) NodeId {
         let start = self.raw_peek().start();
         if self.match(TokenType::Minus) {
             if !Parser::is_literal_token(self.peek_type()) {
@@ -735,6 +734,16 @@ extend Parser {
                 self.node_span(value),
                 NodeAs { single: SingleData { value: value } },
             );
+        }
+        return NODE_NONE;
+    }
+
+    // A range bound of a pattern type: an integer literal, a negated one, or a path to a constant or a
+    // const generic parameter.
+    fn type_pattern_bound(self: &mut Self) NodeId {
+        let lit = self.parse_pattern_literal_opt();
+        if lit != NODE_NONE {
+            return lit;
         }
         let name = self.identifier();
         if name == NODE_NONE {
@@ -2605,6 +2614,83 @@ extend Parser {
         return f;
     }
 
+    // Copy an aggregate's lifetime and generic parameter nodes and name spans out of the arena before
+    // building synthesized `extend` blocks.
+    fn copy_agg_params(
+        self: &Self,
+        decl: NodeId,
+        agg: AggregateData,
+        lid_copy: &mut Vector<NodeId>,
+        lsp_copy: &mut Vector<Span>,
+        gid_copy: &mut Vector<NodeId>,
+        gsp_copy: &mut Vector<Span>,
+    ) {
+        let lts = self.ast.lifetimes_of(decl);
+        for l in 0..lts.len {
+            let lid = unsafe self.ast.list(lts)[l as usize];
+            lid_copy.push(lid);
+            lsp_copy.push(self.ast.at_const(self.ast.ext_name(lid)).as_data.name.text);
+        }
+        for g in 0..agg.generics.len {
+            let gid = unsafe self.ast.list(agg.generics)[g as usize];
+            gid_copy.push(gid);
+            gsp_copy.push(self.ast.at_const(self.ast.ext_name(gid)).as_data.name.text);
+        }
+    }
+
+    // Build a fresh `T<'a.., G..>` type path from copied name spans.
+    fn make_agg_target(self: &mut Self, nsp: Span, lsp: &Vector<Span>, gsp: &Vector<Span>) NodeId {
+        let pmark = self.ast.mark();
+        self.ast.push(self.make_name(nsp));
+        let parts = self.ast.commit(pmark);
+        let amark = self.ast.mark();
+        for l in 0..lsp.len() {
+            self.ast.push(self.mk(NodeKind::NODE_LIFETIME, lsp[l], NodeAs { name: NameData { text: lsp[l] } }));
+        }
+        for g in 0..gsp.len() {
+            self.ast.push(self.make_simple_type(gsp[g]));
+        }
+        let targs = self.ast.commit(amark);
+        return self.mk(NodeKind::NODE_TYPE_PATH, nsp, NodeAs { type_path: TypePathData { parts: parts, args: targs } });
+    }
+
+    // Build and push a synthesized `extend` for an aggregate, forwarding its `@platform`/`@arch`/`@when` gates.
+    fn push_agg_extend(
+        self: &mut Self,
+        sp: Span,
+        target: NodeId,
+        iface: NodeId,
+        items: NodeList,
+        lid_copy: &Vector<NodeId>,
+        gid_copy: &Vector<NodeId>,
+        attrs: &Vector<Attr>,
+    ) {
+        let gmark = self.ast.mark();
+        for g in 0..gid_copy.len() {
+            self.ast.push(gid_copy[g]);
+        }
+        let egen = self.ast.commit(gmark);
+        let ext = self.mk_ext(
+            NodeKind::NODE_EXTEND,
+            sp,
+            NodeExt {
+                extend_def: ExtendData { generics: egen, interface_type: iface, target_type: target, items: items },
+            },
+        );
+        let lmark = self.ast.mark();
+        for l in 0..lid_copy.len() {
+            self.ast.push(lid_copy[l]);
+        }
+        self.ast.set_lifetimes(ext, self.ast.commit(lmark));
+        for a in 0..attrs.len() {
+            let ga = *attrs.at(a);
+            if ga.kind == AttrKind::ATTR_PLATFORM as u8 || ga.kind == AttrKind::ATTR_ARCH as u8 || ga.kind == AttrKind::ATTR_WHEN as u8 {
+                self.ast.add_attr(Attr { owner: ext, kind: ga.kind, arg: ga.arg, str_span: ga.str_span });
+            }
+        }
+        self.ast.push(ext);
+    }
+
     // The invariants of struct `decl`: `extend<'a.., G..> T<'a.., G..> { spec fn invariant(self: &T<'a.., G..>)
     // bool { return E1 && E2 ..; } }`, pushed as `expand_derives` pushes its extends (the same generic
     // nodes, the same gates). The function's name is the first clause's keyword, its parameter the first
@@ -2630,47 +2716,16 @@ extend Parser {
         let mut gsp_copy = Vector::<Span>::new();
         let mut lid_copy = Vector::<NodeId>::new();
         let mut lsp_copy = Vector::<Span>::new();
-        let lts = self.ast.lifetimes_of(decl);
-        for l in 0..lts.len {
-            let lid = unsafe self.ast.list(lts)[l as usize];
-            lid_copy.push(lid);
-            lsp_copy.push(self.ast.at_const(self.ast.ext_name(lid)).as_data.name.text);
-        }
-        for g in 0..agg.generics.len {
-            let gid = unsafe self.ast.list(agg.generics)[g as usize];
-            gid_copy.push(gid);
-            gsp_copy.push(self.ast.at_const(self.ast.ext_name(gid)).as_data.name.text);
-        }
+        self.copy_agg_params(decl, agg, &mut lid_copy, &mut lsp_copy, &mut gid_copy, &mut gsp_copy);
         // The extend's target, then the parameter's: each its own name references.
-        let mut targets = [NODE_NONE; 2];
-        for k in 0..2 {
-            let pmark = self.ast.mark();
-            self.ast.push(self.make_name(nsp));
-            let parts = self.ast.commit(pmark);
-            let amark = self.ast.mark();
-            for l in 0..lsp_copy.len() {
-                self.ast.push(
-                    self.mk(NodeKind::NODE_LIFETIME, lsp_copy[l], NodeAs { name: NameData { text: lsp_copy[l] } }),
-                );
-            }
-            for g in 0..gsp_copy.len() {
-                self.ast.push(self.make_simple_type(gsp_copy[g]));
-            }
-            let targs = self.ast.commit(amark);
-            targets[k] = self.mk(
-                NodeKind::NODE_TYPE_PATH,
-                nsp,
-                NodeAs { type_path: TypePathData { parts: parts, args: targs } },
-            );
-        }
+        let t0 = self.make_agg_target(nsp, &lsp_copy, &gsp_copy);
+        let t1 = self.make_agg_target(nsp, &lsp_copy, &gsp_copy);
         let last = self.ast.contracts.at((ce - 1) as usize).expr;
         let sp = Span::new(at, self.node_span(last).end);
         let sty = self.mk(
             NodeKind::NODE_REFERENCE_TYPE,
             nsp,
-            NodeAs {
-                indirect_type: IndirectTypeData { ty: targets[1], qualifier: TYPE_QUAL_NONE, lifetime: NODE_NONE },
-            },
+            NodeAs { indirect_type: IndirectTypeData { ty: t1, qualifier: TYPE_QUAL_NONE, lifetime: NODE_NONE } },
         );
         let sname = self.make_name(self.inv_self);
         let param = self.mk(
@@ -2697,36 +2752,7 @@ extend Parser {
         let imark = self.ast.mark();
         self.ast.push(f);
         let items = self.ast.commit(imark);
-        let gmark = self.ast.mark();
-        for g in 0..gid_copy.len() {
-            self.ast.push(gid_copy[g]);
-        }
-        let egen = self.ast.commit(gmark);
-        let ext = self.mk_ext(
-            NodeKind::NODE_EXTEND,
-            sp,
-            NodeExt {
-                extend_def: ExtendData {
-                    generics: egen,
-                    interface_type: NODE_NONE,
-                    target_type: targets[0],
-                    items: items,
-                },
-            },
-        );
-        let lmark = self.ast.mark();
-        for l in 0..lid_copy.len() {
-            self.ast.push(lid_copy[l]);
-        }
-        let elts = self.ast.commit(lmark);
-        self.ast.set_lifetimes(ext, elts);
-        for a in 0..attrs.len() {
-            let ga = *attrs.at(a);
-            if ga.kind == AttrKind::ATTR_PLATFORM as u8 || ga.kind == AttrKind::ATTR_ARCH as u8 || ga.kind == AttrKind::ATTR_WHEN as u8 {
-                self.ast.add_attr(Attr { owner: ext, kind: ga.kind, arg: ga.arg, str_span: ga.str_span });
-            }
-        }
-        self.ast.push(ext);
+        self.push_agg_extend(sp, t0, NODE_NONE, items, &lid_copy, &gid_copy, attrs);
     }
 
     // A pending `@derive` reached a position that cannot take it: report and drop it.
@@ -2773,60 +2799,12 @@ extend Parser {
         let mut gsp_copy = Vector::<Span>::new();
         let mut lid_copy = Vector::<NodeId>::new();
         let mut lsp_copy = Vector::<Span>::new();
-        let lts = self.ast.lifetimes_of(decl);
-        for l in 0..lts.len {
-            let lid = unsafe self.ast.list(lts)[l as usize];
-            lid_copy.push(lid);
-            lsp_copy.push(self.ast.at_const(self.ast.ext_name(lid)).as_data.name.text);
-        }
-        for g in 0..agg.generics.len {
-            let gid = unsafe self.ast.list(agg.generics)[g as usize];
-            gid_copy.push(gid);
-            gsp_copy.push(self.ast.at_const(self.ast.ext_name(gid)).as_data.name.text);
-        }
+        self.copy_agg_params(decl, agg, &mut lid_copy, &mut lsp_copy, &mut gid_copy, &mut gsp_copy);
+        let sp = Span::new(self.derive_start, self.derive_end);
         for i in 0..self.derive_ifaces.len() {
             let iface = *self.derive_ifaces.at(i);
-            let pmark = self.ast.mark();
-            self.ast.push(self.make_name(nsp));
-            let parts = self.ast.commit(pmark);
-            let amark = self.ast.mark();
-            for l in 0..lsp_copy.len() {
-                self.ast.push(
-                    self.mk(NodeKind::NODE_LIFETIME, lsp_copy[l], NodeAs { name: NameData { text: lsp_copy[l] } }),
-                );
-            }
-            for g in 0..gsp_copy.len() {
-                self.ast.push(self.make_simple_type(gsp_copy[g]));
-            }
-            let targs = self.ast.commit(amark);
-            let target = self.mk(
-                NodeKind::NODE_TYPE_PATH,
-                nsp,
-                NodeAs { type_path: TypePathData { parts: parts, args: targs } },
-            );
-            let gmark = self.ast.mark();
-            for g in 0..gid_copy.len() {
-                self.ast.push(gid_copy[g]);
-            }
-            let egen = self.ast.commit(gmark);
-            let ext = self.mk_ext(
-                NodeKind::NODE_EXTEND,
-                Span::new(self.derive_start, self.derive_end),
-                NodeExt { extend_def: ExtendData { generics: egen, interface_type: iface, target_type: target } },
-            );
-            let lmark = self.ast.mark();
-            for l in 0..lid_copy.len() {
-                self.ast.push(lid_copy[l]);
-            }
-            let elts = self.ast.commit(lmark);
-            self.ast.set_lifetimes(ext, elts);
-            for a in 0..attrs.len() {
-                let at = *attrs.at(a);
-                if at.kind == AttrKind::ATTR_PLATFORM as u8 || at.kind == AttrKind::ATTR_ARCH as u8 || at.kind == AttrKind::ATTR_WHEN as u8 {
-                    self.ast.add_attr(Attr { owner: ext, kind: at.kind, arg: at.arg, str_span: at.str_span });
-                }
-            }
-            self.ast.push(ext);
+            let target = self.make_agg_target(nsp, &lsp_copy, &gsp_copy);
+            self.push_agg_extend(sp, target, iface, NodeList {}, &lid_copy, &gid_copy, attrs);
         }
         self.derive_ifaces.clear();
     }
@@ -3067,29 +3045,9 @@ extend Parser {
 
     pub(package) fn parse_pattern_atom(self: &mut Self) NodeId {
         let start = self.raw_peek().start();
-        if self.match(TokenType::Minus) {
-            if !Parser::is_literal_token(self.peek_type()) {
-                return self.error_skip("expected literal");
-            }
-            let value = self.literal();
-            let neg = self.mk(
-                NodeKind::NODE_UNARY,
-                Span::new(start, self.node_span(value).end),
-                NodeAs { unary: UnaryData { op: Minus, operand: value, qualifier: TYPE_QUAL_NONE } },
-            );
-            return self.mk(
-                NodeKind::NODE_PATTERN_LITERAL,
-                Span::new(start, self.node_span(value).end),
-                NodeAs { single: SingleData { value: neg } },
-            );
-        }
-        if Parser::is_literal_token(self.peek_type()) {
-            let value = self.literal();
-            return self.mk(
-                NodeKind::NODE_PATTERN_LITERAL,
-                self.node_span(value),
-                NodeAs { single: SingleData { value: value } },
-            );
+        let lit = self.parse_pattern_literal_opt();
+        if lit != NODE_NONE {
+            return lit;
         }
         if self.match(TokenType::LeftParen) {
             // One element is a parenthesized pattern; two or more are a tuple pattern. Both are a
@@ -5162,35 +5120,16 @@ extend Parser {
         let ns = syntax.namespace;
         let argc = Parser::attr_arg_count(&syntax);
         // The flag attributes: no arguments.
-        let flag = if syntax.parts != 1 {
-            -1
-        } else if self.text_is(ns, "emit_macro") {
-            AttrKind::ATTR_EMIT_MACRO as i32
-        } else if self.text_is(ns, "blocking") {
-            AttrKind::ATTR_BLOCKING as i32
-        } else if self.text_is(ns, "no_const") {
-            AttrKind::ATTR_NO_CONST as i32
-        } else if self.text_is(ns, "tail_recurse") {
-            AttrKind::ATTR_TAIL_RECURSE as i32
-        } else if self.text_is(ns, "thread_local") {
-            AttrKind::ATTR_THREAD_LOCAL as i32
-        } else if self.text_is(ns, "ordered") {
-            AttrKind::ATTR_ORDERED as i32
-        } else if self.text_is(ns, "owned") {
-            AttrKind::ATTR_OWNED as i32
-        } else if self.text_is(ns, "associative_math") {
-            AttrKind::ATTR_ASSOCIATIVE_MATH as i32
-        } else if self.text_is(ns, "prove_exhaustive") {
-            AttrKind::ATTR_PROVE_EXHAUSTIVE as i32
-        } else if self.text_is(ns, "trusted") {
-            AttrKind::ATTR_TRUSTED as i32
-        } else if self.text_is(ns, "constant_time") {
-            AttrKind::ATTR_CONSTANT_TIME as i32
-        } else if self.text_is(ns, "counter_lock") {
-            AttrKind::ATTR_COUNTER_LOCK as i32
-        } else {
-            -1
-        };
+        let mut flag: i32 = -1;
+        if syntax.parts == 1 {
+            for i in 0..FLAG_ATTR_COUNT {
+                let (nm, k) = NAMED_ATTRS[i];
+                if self.text_is(ns, nm) {
+                    flag = k as i32;
+                    break;
+                }
+            }
+        }
         if flag >= 0 {
             *out = Attr { kind: flag as u8, str_span: Span::empty() };
             if syntax.has_args {
@@ -6232,65 +6171,41 @@ pub(package) fn known_attributes(out: &mut Vector<String>) {
 
 // The spelling of attribute `kind` after '@', for the expression-argument and placement kinds.
 fn known_attr_name(kind: u8, out: &mut String) {
-    if kind == AttrKind::ATTR_TARGET_FEATURE as u8 {
-        out.push_str("target_feature");
-        return;
-    }
-    if kind == AttrKind::ATTR_SIMD_IMPL as u8 {
-        out.push_str("simd_impl");
-        return;
-    }
-    if kind == AttrKind::ATTR_TAIL_RECURSE as u8 {
-        out.push_str("tail_recurse");
-        return;
-    }
-    if kind == AttrKind::ATTR_THREAD_LOCAL as u8 {
-        out.push_str("thread_local");
-        return;
-    }
-    if kind == AttrKind::ATTR_ORDERED as u8 {
-        out.push_str("ordered");
-        return;
-    }
-    if kind == AttrKind::ATTR_OWNED as u8 {
-        out.push_str("owned");
-        return;
-    }
-    if kind == AttrKind::ATTR_ASSOCIATIVE_MATH as u8 {
-        out.push_str("associative_math");
-        return;
-    }
-    if kind == AttrKind::ATTR_PROVE_EXHAUSTIVE as u8 {
-        out.push_str("prove_exhaustive");
-        return;
-    }
-    if kind == AttrKind::ATTR_TRUSTED as u8 {
-        out.push_str("trusted");
-        return;
-    }
-    if kind == AttrKind::ATTR_CONSTANT_TIME as u8 {
-        out.push_str("constant_time");
-        return;
-    }
-    if kind == AttrKind::ATTR_COUNTER as u8 {
-        out.push_str("counter");
-        return;
-    }
-    if kind == AttrKind::ATTR_COUNTER_LOCK as u8 {
-        out.push_str("counter_lock");
-        return;
-    }
-    if kind == AttrKind::ATTR_LAYOUT as u8 {
-        out.push_str("layout");
-        return;
+    for i in 0..16 {
+        let (nm, k) = NAMED_ATTRS[i];
+        if k as u8 == kind {
+            out.push_str(nm);
+            return;
+        }
     }
     let t: []str = C_ATTR_NAMES;
     for i in 0..t.len() {
         if (unsafe C_ATTR_KINDS[i]) as u8 == kind {
             out.push_str(t[i]);
+            return;
         }
     }
 }
+
+const FLAG_ATTR_COUNT: usize = 12;
+const NAMED_ATTRS: [(str<'static>, AttrKind); 16] = [
+    ("emit_macro", AttrKind::ATTR_EMIT_MACRO),
+    ("blocking", AttrKind::ATTR_BLOCKING),
+    ("no_const", AttrKind::ATTR_NO_CONST),
+    ("tail_recurse", AttrKind::ATTR_TAIL_RECURSE),
+    ("thread_local", AttrKind::ATTR_THREAD_LOCAL),
+    ("ordered", AttrKind::ATTR_ORDERED),
+    ("owned", AttrKind::ATTR_OWNED),
+    ("associative_math", AttrKind::ATTR_ASSOCIATIVE_MATH),
+    ("prove_exhaustive", AttrKind::ATTR_PROVE_EXHAUSTIVE),
+    ("trusted", AttrKind::ATTR_TRUSTED),
+    ("constant_time", AttrKind::ATTR_CONSTANT_TIME),
+    ("counter_lock", AttrKind::ATTR_COUNTER_LOCK),
+    ("target_feature", AttrKind::ATTR_TARGET_FEATURE),
+    ("simd_impl", AttrKind::ATTR_SIMD_IMPL),
+    ("counter", AttrKind::ATTR_COUNTER),
+    ("layout", AttrKind::ATTR_LAYOUT),
+];
 
 // The attributes that are not C-facing, as `known_attributes` gives them.
 const ATTR_NAMES: [str<'static>; 30] = [

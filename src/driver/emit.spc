@@ -4619,6 +4619,37 @@ const fn cap_pe(rows: &Vector<u32>, a: u32) u32 {
     return rows[a as usize - 1];
 }
 
+fn empty_stat_ref() cbe::StatRef {
+    return cbe::StatRef {
+        em: 0,
+        def: DefId { module: 0, node: NODE_NONE },
+        sym: String::new(),
+        ty: TYPE_NONE,
+        args: Vector::<mbe::MSub>::new(),
+    };
+}
+
+fn merge_str_seg(
+    seen: &mut Set<u64>,
+    dst: &mut String,
+    src: &String,
+    ks: &Vector<u64>,
+    es: &Vector<u32>,
+    a: u32,
+    b: u32,
+) {
+    let mut pe = cap_pe(es, a);
+    for i in a as usize..b as usize {
+        let k = ks[i];
+        let e = es[i];
+        if !seen.contains(&k) {
+            seen.insert(k);
+            dst.push_str(src.as_str().slice(pe as usize, e as usize));
+        }
+        pe = e;
+    }
+}
+
 fn cemit_seed_merge_range(cem: &mut cbe::CEmit, o: &mut SeedShard, a: &CapMark, b: &CapMark) {
     let sc = &mut o.cem;
     // The functions the range's text named outside the seed set, at the master's slot: the late
@@ -4644,16 +4675,7 @@ fn cemit_seed_merge_range(cem: &mut cbe::CEmit, o: &mut SeedShard, a: &CapMark, 
         if !cem.stat_seen.contains(&k) {
             cem.stat_seen.insert(k);
             for j in pv..v {
-                let sr = replace(
-                    sc.stat_items.index_mut(j as usize),
-                    cbe::StatRef {
-                        em: 0,
-                        def: DefId { module: 0, node: NODE_NONE },
-                        sym: String::new(),
-                        ty: TYPE_NONE,
-                        args: Vector::<mbe::MSub>::new(),
-                    },
-                );
+                let sr = replace(sc.stat_items.index_mut(j as usize), empty_stat_ref());
                 cem.stat_items.push(sr);
                 cem.stat_decls.push_str(
                     sc.stat_decls.as_str().slice(cap_pe(&sc.stat_end, j) as usize, sc.stat_end[j as usize] as usize),
@@ -4670,16 +4692,7 @@ fn cemit_seed_merge_range(cem: &mut cbe::CEmit, o: &mut SeedShard, a: &CapMark, 
         if !cem.glue_seen.contains(&k) {
             cem.glue_seen.insert(k);
             for j in pv..v {
-                let sr = replace(
-                    sc.glue.index_mut(j as usize),
-                    cbe::StatRef {
-                        em: 0,
-                        def: DefId { module: 0, node: NODE_NONE },
-                        sym: String::new(),
-                        ty: TYPE_NONE,
-                        args: Vector::<mbe::MSub>::new(),
-                    },
-                );
+                let sr = replace(sc.glue.index_mut(j as usize), empty_stat_ref());
                 cem.glue.push(sr);
                 let ge = replace(sc.glue_envs.index_mut(j as usize), cbe::GlueEnv { subs: Vector::<mbe::MSub>::new() });
                 cem.glue_envs.push(ge);
@@ -4687,26 +4700,16 @@ fn cemit_seed_merge_range(cem: &mut cbe::CEmit, o: &mut SeedShard, a: &CapMark, 
         }
         pv = v;
     }
-    pe = cap_pe(&sc.sh_ext_e, a.ext);
-    for i in a.ext as usize..b.ext as usize {
-        let k = sc.sh_ext_k[i];
-        let e = sc.sh_ext_e[i];
-        if !cem.extern_seen.contains(&k) {
-            cem.extern_seen.insert(k);
-            cem.extern_protos.push_str(sc.extern_protos.as_str().slice(pe as usize, e as usize));
-        }
-        pe = e;
-    }
-    pe = cap_pe(&sc.sh_dyd_e, a.dyd);
-    for i in a.dyd as usize..b.dyd as usize {
-        let k = sc.sh_dyd_k[i];
-        let e = sc.sh_dyd_e[i];
-        if !cem.dyn_def_seen.contains(&k) {
-            cem.dyn_def_seen.insert(k);
-            cem.dyn_defs.push_str(sc.dyn_defs.as_str().slice(pe as usize, e as usize));
-        }
-        pe = e;
-    }
+    merge_str_seg(
+        &mut cem.extern_seen,
+        &mut cem.extern_protos,
+        &sc.extern_protos,
+        &sc.sh_ext_k,
+        &sc.sh_ext_e,
+        a.ext,
+        b.ext,
+    );
+    merge_str_seg(&mut cem.dyn_def_seen, &mut cem.dyn_defs, &sc.dyn_defs, &sc.sh_dyd_k, &sc.sh_dyd_e, a.dyd, b.dyd);
     pe = cap_pe(&sc.sh_dyt_e, a.dyt);
     let mut pe2 = cap_pe(&sc.sh_dyt_e2, a.dyt);
     for i in a.dyt as usize..b.dyt as usize {
@@ -4764,16 +4767,7 @@ fn cemit_seed_merge_range(cem: &mut cbe::CEmit, o: &mut SeedShard, a: &CapMark, 
         if !cem.ti_seen.contains(&k) {
             cem.ti_seen.insert(k);
             for j in pv..v {
-                let sr = replace(
-                    sc.ti_reqs.index_mut(j as usize),
-                    cbe::StatRef {
-                        em: 0,
-                        def: DefId { module: 0, node: NODE_NONE },
-                        sym: String::new(),
-                        ty: TYPE_NONE,
-                        args: Vector::<mbe::MSub>::new(),
-                    },
-                );
+                let sr = replace(sc.ti_reqs.index_mut(j as usize), empty_stat_ref());
                 cem.ti_reqs.push(sr);
             }
         }
@@ -9897,6 +9891,47 @@ const ANY_HOME: u32 = 0xFFFFFFFE;
 /// a payload-less enum in the definition header of the type. Any other header gets a copy of each
 /// one its text spells (C11 allows a repeated typedef; an enum copy keeps its include guard), so
 /// no file depends on the declarations of types it does not spell.
+// Scan forward in `text` from `*i` for the next declared identifier key in `keys`,
+// updating paren nesting `*depth` when non-null; returns `0xFFFFFFFF` at end of text.
+fn c_next_key(filt: &Vector<u64>, keys: &Map<u64, u32>, text: str, i: &mut usize, depth: *mut u32) u32 {
+    let n = text.len();
+    while *i < n {
+        let c = text.byte_at(*i);
+        let cls = c_class(c);
+        if cls != C_IDENT {
+            if depth != null {
+                if c == b'(' {
+                    unsafe *depth += 1;
+                } else if c == b')' && unsafe *depth > 0 {
+                    unsafe *depth -= 1;
+                }
+            }
+            *i = if cls == C_OPEN {
+                c_skip(text, *i)
+            } else {
+                *i + 1
+            };
+            continue;
+        }
+        let mut h: u64 = 0xcbf29ce484222325;
+        while *i < n && c_ident_byte(text.byte_at(*i)) {
+            h = (h ^ text.byte_at(*i) as u64).wrapping_mul(0x100000001b3);
+            *i += 1;
+        }
+        h = nkey(h);
+        if (filt[(h & 0xFFFF) as usize / 64] >> (h & 63) & 1) == 0 {
+            continue;
+        }
+        switch keys.get(&h) {
+            Some(v) => {
+                return *v;
+            },
+            None => {},
+        }
+    }
+    return 0xFFFFFFFFu32;
+}
+
 struct FwdDecls {
     pub(package) seg: Segs, // declaration texts
     pub(package) home: Vector<u32>, // per declaration: its definition header, NO_HOME or ANY_HOME
@@ -9971,32 +10006,13 @@ extend FwdDecls {
     fn copy(self: &mut Self, text: str, own: u32, inc: &Vector<u8>, out: &mut String) {
         self.serial += 1;
         self.hits.clear();
-        let n = text.len();
         let mut i: usize = 0;
-        while i < n {
-            let cls = c_class(text.byte_at(i));
-            if cls != C_IDENT {
-                i = if cls == C_OPEN {
-                    c_skip(text, i)
-                } else {
-                    i + 1
-                };
-                continue;
+        loop {
+            let k = c_next_key(&self.filt, &self.keys, text, &mut i, null);
+            if k == 0xFFFFFFFF {
+                break;
             }
-            let mut h: u64 = 0xcbf29ce484222325;
-            while i < n && c_ident_byte(text.byte_at(i)) {
-                h = (h ^ text.byte_at(i) as u64).wrapping_mul(0x100000001b3);
-                i += 1;
-            }
-            h = nkey(h);
-            if (self.filt[(h & 0xFFFF) as usize / 64] >> (h & 63) & 1) == 0 {
-                continue;
-            }
-            let k = switch self.keys.get(&h) {
-                Some(v) => *v,
-                None => 0xFFFFFFFFu32,
-            };
-            if k == 0xFFFFFFFF || self.stamp[k as usize] == self.serial {
+            if self.stamp[k as usize] == self.serial {
                 continue;
             }
             self.stamp.set(k as usize, self.serial);
@@ -10024,37 +10040,10 @@ extend FwdDecls {
         let n = text.len();
         let mut i: usize = 0;
         let mut depth: u32 = 0;
-        while i < n {
-            let c = text.byte_at(i);
-            let cls = c_class(c);
-            if cls != C_IDENT {
-                if c == b'(' {
-                    depth += 1;
-                } else if c == b')' && depth > 0 {
-                    depth -= 1;
-                }
-                i = if cls == C_OPEN {
-                    c_skip(text, i)
-                } else {
-                    i + 1
-                };
-                continue;
-            }
-            let mut h: u64 = 0xcbf29ce484222325;
-            while i < n && c_ident_byte(text.byte_at(i)) {
-                h = (h ^ text.byte_at(i) as u64).wrapping_mul(0x100000001b3);
-                i += 1;
-            }
-            h = nkey(h);
-            if (self.filt[(h & 0xFFFF) as usize / 64] >> (h & 63) & 1) == 0 {
-                continue;
-            }
-            let k = switch self.keys.get(&h) {
-                Some(v) => *v,
-                None => 0xFFFFFFFFu32,
-            };
+        loop {
+            let k = c_next_key(&self.filt, &self.keys, text, &mut i, &mut depth);
             if k == 0xFFFFFFFF {
-                continue;
+                break;
             }
             let home = self.home[k as usize];
             if home < ANY_HOME && home != own && inc[home as usize] == 0 {
@@ -10471,35 +10460,15 @@ extend XDecls {
     // Append to `out` each declaration `text` names that `stamp` (per declaration) has not marked
     // with `serial` yet, and mark it.
     fn spells(self: &Self, text: str, stamp: &mut Vector<u32>, serial: u32, out: &mut Vector<u32>) {
-        let n = text.len();
         let mut i: usize = 0;
-        while i < n {
-            let cls = c_class(text.byte_at(i));
-            if cls != C_IDENT {
-                i = if cls == C_OPEN {
-                    c_skip(text, i)
-                } else {
-                    i + 1
-                };
-                continue;
+        loop {
+            let k = c_next_key(&self.filt, &self.keys, text, &mut i, null);
+            if k == 0xFFFFFFFF {
+                break;
             }
-            let mut h: u64 = 0xcbf29ce484222325;
-            while i < n && c_ident_byte(text.byte_at(i)) {
-                h = (h ^ text.byte_at(i) as u64).wrapping_mul(0x100000001b3);
-                i += 1;
-            }
-            h = nkey(h);
-            if (self.filt[(h & 0xFFFF) as usize / 64] >> (h & 63) & 1) == 0 {
-                continue;
-            }
-            switch self.keys.get(&h) {
-                Some(v) => {
-                    if stamp[(*v) as usize] != serial {
-                        stamp.set((*v) as usize, serial);
-                        out.push(*v);
-                    }
-                },
-                None => {},
+            if stamp[k as usize] != serial {
+                stamp.set(k as usize, serial);
+                out.push(k);
             }
         }
     }
@@ -18388,14 +18357,12 @@ pub(package) fn run_package(
     return rc;
 }
 
-// The object of the test runner's entry of `plan` (`test_main_lir`) for the build's target, into
-// `out`; false, after a message, when it does not compile.
-fn native_test_main(p: &loader::Package, plan: &TestPlan, out: &mut Vector<u8>) bool {
-    let mut text = String::new();
-    test_main_lir(p, plan, lay::target_for(p.arch).ptr as u32, &mut text);
+// Compile LIR text `text` to a native object for `p`'s target into `out`; prints an error tagged
+// with `what` and returns false on failure.
+fn compile_lir_obj(p: &loader::Package, text: str, what: str, out: &mut Vector<u8>) bool {
     let mut err = String::new();
     let mut ok = false;
-    switch lparse::parse(&text, &mut err) {
+    switch lparse::parse(text, &mut err) {
         Some(pk0) => {
             let mut pk = pk0;
             // The thunks `prepare` adds compile too.
@@ -18416,9 +18383,17 @@ fn native_test_main(p: &loader::Package, plan: &TestPlan, out: &mut Vector<u8>) 
         None => {},
     }
     if !ok {
-        eprintln("super-c: the test runner's entry does not compile natively: {}", err.as_str());
+        eprintln("super-c: {} does not compile natively: {}", what, err.as_str());
     }
     return ok;
+}
+
+// The object of the test runner's entry of `plan` (`test_main_lir`) for the build's target, into
+// `out`; false, after a message, when it does not compile.
+fn native_test_main(p: &loader::Package, plan: &TestPlan, out: &mut Vector<u8>) bool {
+    let mut text = String::new();
+    test_main_lir(p, plan, lay::target_for(p.arch).ptr as u32, &mut text);
+    return compile_lir_obj(p, &text, "the test runner's entry", out);
 }
 
 /// The native registry object's name in the tree: a build that links it links no C registry object.
@@ -18555,32 +18530,7 @@ fn native_registry(p: &loader::Package, zst: &Vector<u64>, roots: str, out: &mut
         t.push_str("  v7 = symaddr @__sc_sve\n  store v6, v7 align 0\n  ret\ndata @__sc_sve size 1 align 0\n");
         t.format_into("data @__sc_sve_ctor size {} align {} reloc 0 @__sc_sve_init\n", ptr, al);
     }
-    let mut err = String::new();
-    let mut ok = false;
-    switch lparse::parse(&t, &mut err) {
-        Some(pk0) => {
-            let mut pk = pk0;
-            // The thunks `prepare` adds compile too.
-            let ready = nat::prepare(&mut pk, p.build_target, p.arch, &mut err);
-            let mut fs = Vector::<u32>::new();
-            let mut ds = Vector::<u32>::new();
-            for i in 0..pk.syms.len() {
-                if pk.syms[i].def != lir_ir::NONE {
-                    if pk.syms[i].kind == lir_ir::SK_FUNC {
-                        fs.push(i as u32);
-                    } else {
-                        ds.push(i as u32);
-                    }
-                }
-            }
-            ok = ready && nat::object(&pk, p.build_target, p.arch, fs[0..fs.len()], ds[0..ds.len()], "", out, &mut err);
-        },
-        None => {},
-    }
-    if !ok {
-        eprintln("super-c: the registry does not compile natively: {}", err.as_str());
-    }
-    return ok;
+    return compile_lir_obj(p, &t, "the registry", out);
 }
 
 // Whether the program's start-up sets `__sc_dit`, the byte its arm64 constant-time bodies read: on a

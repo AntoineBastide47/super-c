@@ -425,9 +425,7 @@ extend Solver {
         }
     }
 
-    /// Explicit evidence (turbofish): binds the slot exactly. First explicit binding wins; the
-    /// argument-compatibility pass reports any later disagreement.
-    pub(package) fn s_explicit(self: &mut Self, slot: u32, ty: TypeId) {
+    fn s_record(self: &mut Self, slot: u32, ty: TypeId, push_bound: bool, eq: bool, bind_unbound: bool) {
         let t = self.slot_ty(slot);
         if ty == TYPE_ERROR {
             self.poison(t);
@@ -438,43 +436,30 @@ extend Solver {
             return;
         }
         let v = it_payload(t);
-        if self.v_binding[v as usize] == IT_UNBOUND {
+        if push_bound {
+            self.bounds.push(BoundRec { var: v, ty: ty, eq: eq });
+        }
+        if bind_unbound && self.v_binding[v as usize] == IT_UNBOUND {
             self.bind(v, ty);
         }
+    }
+
+    /// Explicit evidence (turbofish): binds the slot exactly. First explicit binding wins; the
+    /// argument-compatibility pass reports any later disagreement.
+    pub(package) fn s_explicit(self: &mut Self, slot: u32, ty: TypeId) {
+        self.s_record(slot, ty, false, false, true);
     }
 
     /// Nested (invariant) evidence: bind-if-unbound. A later disagreeing nested use keeps the first
     /// binding; the argument-compatibility pass reports the mismatch at its own position.
     pub(package) fn s_eq(self: &mut Self, slot: u32, ty: TypeId) {
-        let t = self.slot_ty(slot);
-        if ty == TYPE_ERROR {
-            self.poison(t);
-            return;
-        }
-        if it_is_cvar(t) {
-            self.s_const_ev(t, ty);
-            return;
-        }
-        let v = it_payload(t);
-        self.bounds.push(BoundRec { var: v, ty: ty, eq: true });
-        if self.v_binding[v as usize] == IT_UNBOUND {
-            self.bind(v, ty);
-        }
+        self.s_record(slot, ty, true, true, true);
     }
 
     /// Top-level directional evidence: the argument value flows into the parameter, so a safe
     /// conversion is allowed. Recorded; joined at resolve time.
     pub(package) fn s_lb(self: &mut Self, slot: u32, ty: TypeId) {
-        let t = self.slot_ty(slot);
-        if ty == TYPE_ERROR {
-            self.poison(t);
-            return;
-        }
-        if it_is_cvar(t) {
-            self.s_const_ev(t, ty);
-            return;
-        }
-        self.bounds.push(BoundRec { var: it_payload(t), ty: ty, eq: false });
+        self.s_record(slot, ty, true, false, false);
     }
 
     /// Resolve one session slot to a published TypeId. An existing exact binding wins. Directional

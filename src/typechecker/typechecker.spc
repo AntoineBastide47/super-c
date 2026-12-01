@@ -2461,88 +2461,72 @@ extend<'a> TypeChecker<'a> {
         let at = self.tc_attr(m, owner, AttrKind::ATTR_UNSAFE);
         return at != null && (unsafe (*at).arg & claim) != 0;
     }
-    // Whether `t` mentions a '@no_const' declaration anywhere (through pointers, references,
-    // slices, arrays and instance arguments). Used by the `const fn` def-site check: no value of
-    // such a type can exist at compile time, so the signature cannot be part of a const contract.
+    // Walk `t` (through pointer/ref/slice/array/instance args) for one of five properties:
+    // mode 0: mentions `@no_const`; mode 1: contains a raw pointer; mode 2: is or holds a borrow;
+    // mode 3: holds a reference/slice behind any instance arg; mode 4: holds a deferred hole.
+    fn tc_ty_walk(self: &Self, t: TypeId, depth: u32, mode: u8) bool {
+        if t == TYPE_NONE || depth > 16 {
+            return false;
+        }
+        let y = *self.type_at(t);
+        if mode == 1 && y.kind == TypeKind::TYPE_POINTER {
+            return true;
+        }
+        if (mode == 2 || mode == 3) && (y.kind == TypeKind::TYPE_REFERENCE || y.kind == TypeKind::TYPE_SLICE) {
+            return true;
+        }
+        if mode == 4 && y.kind == TypeKind::TYPE_GENERIC {
+            return self.tc_dfr_index(t) >= 0;
+        }
+        let rec_elem = if mode == 3 {
+            y.kind == TypeKind::TYPE_POINTER || y.arr_like()
+        } else {
+            y.kind == TypeKind::TYPE_ARRAY || mode != 2 && (y.kind == TypeKind::TYPE_POINTER || y.kind == TypeKind::TYPE_REFERENCE || y.kind == TypeKind::TYPE_SLICE)
+        };
+        if rec_elem {
+            return self.tc_ty_walk(y.as_data.elem, depth + 1, mode);
+        }
+        if y.kind == TypeKind::TYPE_STRUCT || y.kind == TypeKind::TYPE_ENUM {
+            if mode == 0 {
+                return self.tc_attr(y.module, y.as_data.decl, AttrKind::ATTR_NO_CONST) != null;
+            }
+            if mode == 2 {
+                return unsafe (*self.mod_ast(y.module)).lifetimes_of(y.as_data.decl).len != 0;
+            }
+            return false;
+        }
+        if y.kind == TypeKind::TYPE_INSTANCE && (mode != 3 || y.rec() != NO_REC) {
+            let r = if mode == 3 {
+                y.rec()
+            } else {
+                y.as_data.inst
+            };
+            let it = *unsafe (*self.cur_ast()).instance(r);
+            if mode == 0 && self.tc_attr(it.module, it.decl, AttrKind::ATTR_NO_CONST) != null {
+                return true;
+            }
+            if mode == 2 && unsafe (*self.mod_ast(it.module)).lifetimes_of(it.decl).len != 0 {
+                return true;
+            }
+            for i in 0..it.n {
+                if self.tc_ty_walk(unsafe it.args[i as usize], depth + 1, mode) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
     fn tc_ty_no_const(self: &Self, t: TypeId, depth: u32) bool {
-        if t == TYPE_NONE || depth > 16 {
-            return false;
-        }
-        let y = *self.type_at(t);
-        if y.kind == TypeKind::TYPE_POINTER || y.kind == TypeKind::TYPE_REFERENCE || y.kind == TypeKind::TYPE_SLICE || y.kind == TypeKind::TYPE_ARRAY {
-            return self.tc_ty_no_const(y.as_data.elem, depth + 1);
-        }
-        if y.kind == TypeKind::TYPE_STRUCT || y.kind == TypeKind::TYPE_ENUM {
-            return self.tc_attr(y.module, y.as_data.decl, AttrKind::ATTR_NO_CONST) != null;
-        }
-        if y.kind == TypeKind::TYPE_INSTANCE {
-            let it = *unsafe (*self.cur_ast()).instance(y.as_data.inst);
-            if self.tc_attr(it.module, it.decl, AttrKind::ATTR_NO_CONST) != null {
-                return true;
-            }
-            for i in 0..it.n {
-                if self.tc_ty_no_const(unsafe it.args[i as usize], depth + 1) {
-                    return true;
-                }
-            }
-        }
-        return false;
+        return self.tc_ty_walk(t, depth, 0);
     }
 
-    // Whether `t` is a raw pointer type or names one as an element type (reference, slice, array) or a
-    // generic argument. An `@unsafe(safe)` extern function cannot take one: only `unsafe` code can vouch
-    // for a raw pointer's target. A struct field is its type's own contract (`str` and slices are views
-    // the language treats as valid), so fields are not searched.
     fn tc_ty_has_raw_ptr(self: &Self, t: TypeId, depth: u32) bool {
-        if t == TYPE_NONE || depth > 16 {
-            return false;
-        }
-        let y = *self.type_at(t);
-        if y.kind == TypeKind::TYPE_POINTER {
-            return true;
-        }
-        if y.kind == TypeKind::TYPE_REFERENCE || y.kind == TypeKind::TYPE_SLICE || y.kind == TypeKind::TYPE_ARRAY {
-            return self.tc_ty_has_raw_ptr(y.as_data.elem, depth + 1);
-        }
-        if y.kind == TypeKind::TYPE_INSTANCE {
-            let it = *unsafe (*self.cur_ast()).instance(y.as_data.inst);
-            for i in 0..it.n {
-                if self.tc_ty_has_raw_ptr(unsafe it.args[i as usize], depth + 1) {
-                    return true;
-                }
-            }
-        }
-        return false;
+        return self.tc_ty_walk(t, depth, 1);
     }
 
-    // Whether `t` is a borrow: a reference or slice, an array of one, or a type with a lifetime
-    // parameter (`str<'a>`), directly or through a generic argument.
     fn tc_ty_borrows(self: &Self, t: TypeId, depth: u32) bool {
-        if t == TYPE_NONE || depth > 16 {
-            return false;
-        }
-        let y = *self.type_at(t);
-        if y.kind == TypeKind::TYPE_REFERENCE || y.kind == TypeKind::TYPE_SLICE {
-            return true;
-        }
-        if y.kind == TypeKind::TYPE_ARRAY {
-            return self.tc_ty_borrows(y.as_data.elem, depth + 1);
-        }
-        if y.kind == TypeKind::TYPE_STRUCT || y.kind == TypeKind::TYPE_ENUM {
-            return unsafe (*self.mod_ast(y.module)).lifetimes_of(y.as_data.decl).len != 0;
-        }
-        if y.kind == TypeKind::TYPE_INSTANCE {
-            let it = *unsafe (*self.cur_ast()).instance(y.as_data.inst);
-            if unsafe (*self.mod_ast(it.module)).lifetimes_of(it.decl).len != 0 {
-                return true;
-            }
-            for i in 0..it.n {
-                if self.tc_ty_borrows(unsafe it.args[i as usize], depth + 1) {
-                    return true;
-                }
-            }
-        }
-        return false;
+        return self.tc_ty_walk(t, depth, 2);
     }
 
     // The `@unsafe(safe)` claim on extern function `fnd` is impossible when a safe call could hand C an
@@ -10750,27 +10734,7 @@ extend<'a> TypeChecker<'a> {
 
     // Whether type `t` holds a reference (behind any instance argument), at recursion `depth`.
     fn tc_holds_ref(self: &Self, t: TypeId, depth: u32) bool {
-        if t == TYPE_NONE || depth > 16 {
-            return false;
-        }
-        let y = *self.type_at(t);
-        if y.kind == TypeKind::TYPE_REFERENCE || y.kind == TypeKind::TYPE_SLICE {
-            return true;
-        }
-        if y.kind == TypeKind::TYPE_POINTER || y.arr_like() {
-            return self.tc_holds_ref(y.as_data.elem, depth + 1);
-        }
-        let r = y.rec();
-        if r == NO_REC || y.kind != TypeKind::TYPE_INSTANCE {
-            return false;
-        }
-        let it = *unsafe (*self.cur_ast()).instance(r);
-        for i in 0..it.n {
-            if self.tc_holds_ref(unsafe it.args[i as usize], depth + 1) {
-                return true;
-            }
-        }
-        return false;
+        return self.tc_ty_walk(t, depth, 3);
     }
 
     fn tc_array_type(self: &mut Self, m: ModuleId, lenNode: NodeId, elem: TypeId) TypeId {
@@ -14646,35 +14610,12 @@ extend<'a> TypeChecker<'a> {
         ea: &mut Tys8,
         en: &mut i32,
     ) NodeId {
-        let mut c = self.ext_begin(tmod, tdecl);
-        for _ in 0..self.ext_bound() {
-            let e = self.ext_next(&mut c);
-            if e.node == NODE_NONE {
-                break;
-            }
-            let a = self.mod_ast(e.module);
-            if unsafe (*a).ext(e.node).extend_def.interface_type == NODE_NONE {
-                continue;
-            }
-            let tr = unsafe (*a).resolution_def(unsafe (*a).ext(e.node).extend_def.interface_type);
-            if tr.module != iface.module || tr.node != iface.node {
-                continue;
-            }
-            let g = self.tc_ext_args_for(e.module, e.node, self_ty, ta, tn, &mut ea[0]);
-            if g >= 0 {
-                *imod = e.module;
-                *en = g;
-                return e.node;
-            }
-        }
-        return NODE_NONE;
+        return self.tc_conform_ext_args(tmod, tdecl, iface, ta, tn, self_ty, null, 0, 0, imod, ea, en);
     }
 
     // `tc_conform_ext` restricted to a conformance whose interface arguments, read for `self_ty`, are
     // `wa[0..wn]` (`tc_conf_args_match`); any conformance when `wn` is zero. `skip` passes over that
-    // many such conformances first: several can apply (`i32 as Count<T>` and `i32 as Count<W<T>>`
-    // both match `Count<W<f32>>`; `W<T: Num> as Key` and `W<bool> as Key` both apply to `W<bool>`) and
-    // only their bounds tell them apart, whatever their declaration order.
+    // many such conformances first.
     fn tc_conform_ext_args(
         self: &mut Self,
         tmod: ModuleId,
@@ -14690,9 +14631,6 @@ extend<'a> TypeChecker<'a> {
         ea: &mut Tys8,
         en: &mut i32,
     ) NodeId {
-        if wn == 0 && skip == 0 {
-            return self.tc_conform_ext(tmod, tdecl, iface, self_ty, ta, tn, imod, ea, en);
-        }
         let mut left = skip;
         let mut c = self.ext_begin(tmod, tdecl);
         for _ in 0..self.ext_bound() {
@@ -17528,24 +17466,24 @@ extend<'a> TypeChecker<'a> {
         return true;
     }
     // Does a value of `ty` have bit patterns that are no value (the language's valid-value contract): a
-    // `bool`, a reference, a slice view, an enum that is not C's, a struct with an `invariant`, or a struct
-    // or array holding one in its own storage?
-    fn tc_has_invalid(self: &mut Self, ty: TypeId, depth: i32) bool {
+    fn tc_has_storage(self: &mut Self, ty: TypeId, depth: i32, interior: bool) bool {
         if ty == TYPE_NONE || depth > 8 {
             return false;
         }
         let y = *self.type_at(ty);
-        if y.kind == TypeKind::TYPE_BUILTIN {
-            return unsafe y.as_data.builtin == BuiltinType::BT_BOOL;
-        }
-        if y.kind == TypeKind::TYPE_REFERENCE || y.kind == TypeKind::TYPE_SLICE {
-            return true;
+        if !interior {
+            if y.kind == TypeKind::TYPE_BUILTIN {
+                return unsafe y.as_data.builtin == BuiltinType::BT_BOOL;
+            }
+            if y.kind == TypeKind::TYPE_REFERENCE || y.kind == TypeKind::TYPE_SLICE {
+                return true;
+            }
+            if y.kind == TypeKind::TYPE_ENUM {
+                return !unsafe (*self.mod_ast(y.module)).ext(y.as_data.decl).aggregate.is_extern;
+            }
         }
         if y.kind == TypeKind::TYPE_ARRAY {
-            return self.tc_has_invalid(y.as_data.arr.elem, depth + 1);
-        }
-        if y.kind == TypeKind::TYPE_ENUM {
-            return !unsafe (*self.mod_ast(y.module)).ext(y.as_data.decl).aggregate.is_extern;
+            return self.tc_has_storage(y.as_data.arr.elem, depth + 1, interior);
         }
         let mut om: ModuleId = 0;
         let mut od = NODE_NONE;
@@ -17562,23 +17500,29 @@ extend<'a> TypeChecker<'a> {
         ) {
             return false;
         }
-        let dn = unsafe (*self.mod_ast(om)).at_const(od);
-        if dn.kind == NodeKind::NODE_ENUM {
+        if interior && om == self.ph_unsafecell.mid && od == self.ph_unsafecell.node {
             return true;
         }
-        if dn.kind != NodeKind::NODE_STRUCT || unsafe (*self.mod_ast(om)).ext(od).aggregate.is_union {
+        let dn = unsafe (*self.mod_ast(om)).at_const(od);
+        if !interior && dn.kind == NodeKind::NODE_ENUM {
+            return true;
+        }
+        if dn.kind != NodeKind::NODE_STRUCT || !interior && unsafe (*self.mod_ast(om)).ext(od).aggregate.is_union {
             return false;
         }
-        let (cs, ce) = unsafe (*self.mod_ast(om)).contracts_of(od);
-        if cs != ce || self.tc_is_view_decl(om, od) {
-            return true;
+        if !interior {
+            let (cs, ce) = unsafe (*self.mod_ast(om)).contracts_of(od);
+            if cs != ce || self.tc_is_view_decl(om, od) {
+                return true;
+            }
         }
         let ms = unsafe (*self.mod_ast(om)).ext(od).aggregate.members;
         for j in 0..ms.len {
             let fid = unsafe (*self.mod_ast(om)).list(ms)[j as usize];
-            if unsafe (*self.mod_ast(om)).at_const(fid).kind == NodeKind::NODE_FIELD && self.tc_has_invalid(
+            if unsafe (*self.mod_ast(om)).at_const(fid).kind == NodeKind::NODE_FIELD && self.tc_has_storage(
                 self.subst_type(self.decl_type_in(om, fid), &gp[0], &ga[0], gn),
                 depth + 1,
+                interior,
             ) {
                 return true;
             }
@@ -17586,48 +17530,15 @@ extend<'a> TypeChecker<'a> {
         return false;
     }
 
+    // `bool`, a reference, a slice view, an enum that is not C's, a struct with an `invariant`, or a struct
+    // or array holding one in its own storage?
+    fn tc_has_invalid(self: &mut Self, ty: TypeId, depth: i32) bool {
+        return self.tc_has_storage(ty, depth, false);
+    }
+
     // Does a value of `ty` hold an `UnsafeCell` in its own storage (not behind a pointer)?
     fn tc_has_interior(self: &mut Self, ty: TypeId, depth: i32) bool {
-        if ty == TYPE_NONE || depth > 8 {
-            return false;
-        }
-        let y = *self.type_at(ty);
-        if y.kind == TypeKind::TYPE_ARRAY {
-            return self.tc_has_interior(y.as_data.arr.elem, depth + 1);
-        }
-        let mut om: ModuleId = 0;
-        let mut od = NODE_NONE;
-        let mut gp = Defs8 {};
-        let mut ga = Tys8 {};
-        let mut gn: i32 = 0;
-        if y.kind != TypeKind::TYPE_STRUCT && y.kind != TypeKind::TYPE_INSTANCE || !self.aggregate_of(
-            ty,
-            &mut om,
-            &mut od,
-            &mut gp,
-            &mut ga,
-            &mut gn,
-        ) {
-            return false;
-        }
-        if om == self.ph_unsafecell.mid && od == self.ph_unsafecell.node {
-            return true;
-        }
-        let dn = unsafe (*self.mod_ast(om)).at_const(od);
-        if dn.kind != NodeKind::NODE_STRUCT {
-            return false;
-        }
-        let ms = unsafe (*self.mod_ast(om)).ext(od).aggregate.members;
-        for j in 0..ms.len {
-            let fid = unsafe (*self.mod_ast(om)).list(ms)[j as usize];
-            if unsafe (*self.mod_ast(om)).at_const(fid).kind == NodeKind::NODE_FIELD && self.tc_has_interior(
-                self.subst_type(self.decl_type_in(om, fid), &gp[0], &ga[0], gn),
-                depth + 1,
-            ) {
-                return true;
-            }
-        }
-        return false;
+        return self.tc_has_storage(ty, depth, true);
     }
 
     // The emitted C spells generated symbols in a namespace user names must stay out of: `__` joins
@@ -20718,22 +20629,28 @@ extend<'a> TypeChecker<'a> {
         }
     }
 
-    fn find_extend_item_named(self: &Self, extnode: NodeId, name: tok::Span, nmod: ModuleId) NodeId {
+    fn find_extend_member(self: &Self, extnode: NodeId, kind: NodeKind, name: tok::Span, nmod: ModuleId) NodeId {
         let a = self.cur_ast();
         let have = unsafe (*a).ext(extnode).extend_def.items;
         for j in 0..have.len {
             let hid = unsafe (*a).list(have)[j as usize];
             let hm = unsafe (*a).at_const(hid);
-            if hm.kind == NodeKind::NODE_FUNCTION && spans_eq2(
-                self.mod_src(nmod),
-                name,
-                self.source,
-                unsafe (*a).at_const(unsafe (*a).ext_name(hid)).as_data.name.text,
-            ) {
-                return hid;
+            if hm.kind == kind {
+                let nnode = if kind == NodeKind::NODE_FUNCTION {
+                    unsafe (*a).ext_name(hid)
+                } else {
+                    hm.as_data.type_alias.name
+                };
+                if spans_eq2(self.mod_src(nmod), name, self.source, unsafe (*a).at_const(nnode).as_data.name.text) {
+                    return hid;
+                }
             }
         }
         return NODE_NONE;
+    }
+
+    fn find_extend_item_named(self: &Self, extnode: NodeId, name: tok::Span, nmod: ModuleId) NodeId {
+        return self.find_extend_member(extnode, NodeKind::NODE_FUNCTION, name, nmod);
     }
     // An interface type node `Self::Assoc` projected to the IMPL's concrete associated type (`type
     // Assoc = X` in the extend), or TYPE_NONE if the node is not such a projection. This is what lets a
@@ -21074,21 +20991,7 @@ extend<'a> TypeChecker<'a> {
 
     // A type alias named `name` among an extend's items, or NODE_NONE.
     fn tc_find_extend_alias(self: &Self, extnode: NodeId, name: tok::Span, nmod: ModuleId) NodeId {
-        let a = self.cur_ast();
-        let have = unsafe (*a).ext(extnode).extend_def.items;
-        for j in 0..have.len {
-            let hid = unsafe (*a).list(have)[j as usize];
-            let hm = unsafe (*a).at_const(hid);
-            if hm.kind == NodeKind::NODE_TYPE_ALIAS && spans_eq2(
-                self.mod_src(nmod),
-                name,
-                self.source,
-                unsafe (*a).at_const(hm.as_data.type_alias.name).as_data.name.text,
-            ) {
-                return hid;
-            }
-        }
-        return NODE_NONE;
+        return self.find_extend_member(extnode, NodeKind::NODE_TYPE_ALIAS, name, nmod);
     }
 
     // Whether interface `iface` declares a function named by `name`, a span of the current module's
@@ -23654,37 +23557,39 @@ extend TypeChecker {
         return enum_ty;
     }
 
-    // A generic enum's variant called without type arguments and without an expected instance
-    // (`Option::Some(x)`): the payload arguments bind the enum's parameters as the value arguments
-    // of a generic function call bind its parameters. The callee takes the instance, as a turbofish
-    // would give it. A non-generic enum is returned as is.
-    fn tc_infer_variant_instance(self: &mut Self, id: NodeId, vmod: ModuleId, variant: NodeId, enum_ty: TypeId) TypeId {
-        let et = *self.type_at(enum_ty);
-        let gens = unsafe (*self.mod_ast(et.module)).ext(et.as_data.decl).aggregate.generics;
+    fn tc_infer_ctor_instance(self: &mut Self, id: NodeId, agg_ty: TypeId, m: ModuleId, slots: NodeList) TypeId {
         let a = self.cur_ast();
         let args = unsafe (*a).at_const(id).as_data.call.args;
-        let va = self.mod_ast(vmod);
-        let payload = unsafe (*va).at_const(variant).as_data.variant.payload;
-        if gens.len == 0 || gens.len > 8 || args.len != payload.len {
-            return enum_ty;
+        if args.len != slots.len {
+            return agg_ty;
         }
+        let ma = self.mod_ast(m);
         let mut ptys = Vector::<TypeId>::new();
         let mut vals = Vector::<NodeId>::new();
         ptys.reserve(args.len as usize);
         vals.reserve(args.len as usize);
         for k in 0..args.len {
-            let pid = unsafe (*va).list(payload)[k as usize];
-            ptys.push(self.node_type_in(vmod, pid));
+            ptys.push(self.node_type_in(m, unsafe (*ma).list(slots)[k as usize]));
             vals.push(unsafe (*a).list(args)[k as usize]);
         }
         let odh = replace(&mut self.dfr_here, self.tc_dfr_root(id));
-        let inst = self.tc_infer_agg_instance(unsafe (*a).at_const(id).span, enum_ty, &ptys, &vals, true);
+        let inst = self.tc_infer_agg_instance(unsafe (*a).at_const(id).span, agg_ty, &ptys, &vals, true);
         self.dfr_here = odh;
         if inst != TYPE_NONE {
             unsafe (*self.cur_ast()).set_type(unsafe (*a).at_const(id).as_data.call.callee, inst);
             self.tc_inst_bounds(id, inst);
         }
         return inst;
+    }
+
+    fn tc_infer_variant_instance(self: &mut Self, id: NodeId, vmod: ModuleId, variant: NodeId, enum_ty: TypeId) TypeId {
+        let et = *self.type_at(enum_ty);
+        let gens = unsafe (*self.mod_ast(et.module)).ext(et.as_data.decl).aggregate.generics;
+        if gens.len == 0 || gens.len > 8 {
+            return enum_ty;
+        }
+        let payload = unsafe (*self.mod_ast(vmod)).at_const(variant).as_data.variant.payload;
+        return self.tc_infer_ctor_instance(id, enum_ty, vmod, payload);
     }
 
     // Is `ct` a generic tuple struct (named without type arguments)?
@@ -23695,34 +23600,10 @@ extend TypeChecker {
         )).ext(ct.as_data.decl).aggregate.generics.len != 0;
     }
 
-    // The instance of generic tuple struct `st` that the checked arguments of constructor call `id` give,
-    // as `tc_infer_variant_instance` gives an enum's. `st` itself when the arity is wrong (the caller
-    // reports it); TYPE_NONE when a parameter stays open (reported).
     fn tc_infer_tuple_ctor_instance(self: &mut Self, id: NodeId, st: TypeId) TypeId {
         let y = *self.type_at(st);
-        let sa = self.mod_ast(y.module);
-        let members = unsafe (*sa).ext(y.as_data.decl).aggregate.members;
-        let a = self.cur_ast();
-        let args = unsafe (*a).at_const(id).as_data.call.args;
-        if args.len != members.len {
-            return st;
-        }
-        let mut ptys = Vector::<TypeId>::new();
-        let mut vals = Vector::<NodeId>::new();
-        ptys.reserve(args.len as usize);
-        vals.reserve(args.len as usize);
-        for k in 0..args.len {
-            ptys.push(self.node_type_in(y.module, unsafe (*sa).list(members)[k as usize]));
-            vals.push(unsafe (*a).list(args)[k as usize]);
-        }
-        let odh = replace(&mut self.dfr_here, self.tc_dfr_root(id));
-        let inst = self.tc_infer_agg_instance(unsafe (*a).at_const(id).span, st, &ptys, &vals, true);
-        self.dfr_here = odh;
-        if inst != TYPE_NONE {
-            unsafe (*self.cur_ast()).set_type(unsafe (*a).at_const(id).as_data.call.callee, inst);
-            self.tc_inst_bounds(id, inst);
-        }
-        return inst;
+        let members = unsafe (*self.mod_ast(y.module)).ext(y.as_data.decl).aggregate.members;
+        return self.tc_infer_ctor_instance(id, st, y.module, members);
     }
 
     // The instance of generic aggregate `ety` (a struct or enum named without type arguments) that
@@ -26535,26 +26416,18 @@ extend TypeChecker {
                     let _ct = self.check_expr_w(aid, pt);
                 }
                 if self.type_at(pt).kind == TypeKind::TYPE_FUNCTION {
-                    let at = unsafe (*a).type_of(aid);
-                    if pt != at && at != TYPE_NONE && self.fn_is_capturing(at) {
-                        let asp = unsafe (*a).at_const(aid).span;
-                        self.errors.emit_span(
-                            dc::CAPTURING_CLOSURE_CANNOT_PASSED_BARE_FN,
-                            asp,
-                            format("a capturing closure cannot be passed as a bare 'fn' pointer"),
-                        );
-                    } else if at == TYPE_NONE || self.type_at(at).kind != TypeKind::TYPE_FUNCTION || !self.fn_compatible_subst(
+                    self.tc_check_fn_arg(
                         pt,
-                        at,
+                        aid,
+                        self.cur_module(),
+                        self.tc_sig_param_node(id, i),
                         &none[0],
                         &nonet[0],
                         0,
                         &none[0],
                         &nonet[0],
                         0,
-                    ) && !self.tc_coerce_generic_fn(pt, aid) {
-                        self.err_mismatch_ann(aid, pt, self.cur_module(), self.tc_sig_param_node(id, i));
-                    }
+                    );
                 } else if !self.compatible(pt, aid) {
                     self.err_mismatch_ann(aid, pt, self.cur_module(), self.tc_sig_param_node(id, i));
                 }
@@ -26576,6 +26449,42 @@ extend TypeChecker {
             unsafe self.icx.mret_types[i as usize] = unsafe (*a).sig_at(&fy, true, i);
         }
         return self.mret_result(id);
+    }
+
+    fn tc_check_fn_arg(
+        self: &mut Self,
+        pt: TypeId,
+        aid: NodeId,
+        ann_mod: ModuleId,
+        ann_node: NodeId,
+        gp: *const DefId,
+        ga: *const TypeId,
+        gn: i32,
+        rp: *const DefId,
+        ra: *const TypeId,
+        rn: i32,
+    ) {
+        let a = self.cur_ast();
+        let at = unsafe (*a).type_of(aid);
+        if pt != at && at != TYPE_NONE && self.fn_is_capturing(at) {
+            let asp = unsafe (*a).at_const(aid).span;
+            self.errors.emit_span(
+                dc::CAPTURING_CLOSURE_CANNOT_PASSED_BARE_FN,
+                asp,
+                format("a capturing closure cannot be passed as a bare 'fn' pointer"),
+            );
+        } else if at == TYPE_NONE || self.type_at(at).kind != TypeKind::TYPE_FUNCTION || !self.fn_compatible_subst(
+            pt,
+            at,
+            gp,
+            ga,
+            gn,
+            rp,
+            ra,
+            rn,
+        ) && !self.tc_coerce_generic_fn(pt, aid) {
+            self.err_mismatch_ann(aid, pt, ann_mod, ann_node);
+        }
     }
 
     // The value of call `id` with several results, recorded for the context that takes them; an error
@@ -27432,26 +27341,18 @@ extend TypeChecker {
                     let _ct = self.check_expr_w(aid, pt);
                 }
                 if self.type_at(pt).kind == TypeKind::TYPE_FUNCTION {
-                    let at = unsafe (*a).type_of(aid);
-                    if pt != at && at != TYPE_NONE && self.fn_is_capturing(at) {
-                        let asp = unsafe (*a).at_const(aid).span;
-                        self.errors.emit_span(
-                            dc::CAPTURING_CLOSURE_CANNOT_PASSED_BARE_FN,
-                            asp,
-                            format("a capturing closure cannot be passed as a bare 'fn' pointer"),
-                        );
-                    } else if at == TYPE_NONE || self.type_at(at).kind != TypeKind::TYPE_FUNCTION || !self.fn_compatible_subst(
+                    self.tc_check_fn_arg(
                         pt,
-                        at,
+                        aid,
+                        fmod,
+                        unsafe (*fa).slot_type_node(pid),
                         &gparams[0],
                         &gargs[0],
                         gn,
                         &rsubp[0],
                         &rsuba[0],
                         nrsub,
-                    ) && !self.tc_coerce_generic_fn(pt, aid) {
-                        self.err_mismatch_ann(aid, pt, fmod, unsafe (*fa).slot_type_node(pid));
-                    }
+                    );
                 } else if !self.compatible(pt, aid) && !self.tc_view_arg(pt, aid) {
                     self.err_mismatch_ann(aid, pt, fmod, unsafe (*fa).slot_type_node(pid));
                     self.tc_view_note(pt, aid);
@@ -28380,26 +28281,7 @@ extend TypeChecker {
 
     // Whether type `t` holds a hole.
     fn tc_dfr_holds(self: &Self, t: TypeId, depth: u32) bool {
-        if t == TYPE_NONE || depth > 16 {
-            return false;
-        }
-        let y = *self.type_at(t);
-        if y.kind == TypeKind::TYPE_GENERIC {
-            return self.tc_dfr_index(t) >= 0;
-        }
-        if y.kind == TypeKind::TYPE_INSTANCE {
-            let it = *unsafe (*self.cur_ast()).instance(y.as_data.inst);
-            for i in 0..it.n {
-                if self.tc_dfr_holds(unsafe it.args[i as usize], depth + 1) {
-                    return true;
-                }
-            }
-            return false;
-        }
-        if y.kind == TypeKind::TYPE_POINTER || y.kind == TypeKind::TYPE_REFERENCE || y.kind == TypeKind::TYPE_SLICE || y.kind == TypeKind::TYPE_ARRAY {
-            return self.tc_dfr_holds(y.as_data.elem, depth + 1);
-        }
-        return false;
+        return self.tc_ty_walk(t, depth, 4);
     }
 
     // Match the expected type `e` with the type `a` a use gives, binding the holes either holds (`lit`:

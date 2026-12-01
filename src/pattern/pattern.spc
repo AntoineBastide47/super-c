@@ -1262,22 +1262,11 @@ extend<'a> PatCx<'a> {
             self.seen.push(child);
         }
         // Default child for an incomplete constructor set.
-        let mut dchild = P_NONE;
-        if !complete {
-            for r in 0..rn {
-                let row = *self.trows.at(rs + r);
-                if self.pats.at(self.tpats[(row.start + c) as usize] as usize).kind != PC_WILD {
-                    continue;
-                }
-                let ns = self.tpats.len();
-                self.push_other_columns(row, c);
-                self.trows.push(Row { start: ns as u32, len: (self.tpats.len() - ns) as u32, arm: row.arm });
-            }
-            dchild = self.tree_rec(t, wm_r, self.trows.len() - wm_r);
-            self.trows.truncate(wm_r);
-            self.tpats.truncate(wm_c);
-            self.toccs.truncate(wm_c);
-        }
+        let dchild = if !complete {
+            self.tree_default(t, rs, rn, c, wm_r, wm_c)
+        } else {
+            P_NONE
+        };
         let estart = t.edges.len() as u32;
         for s2 in 0..n {
             t.edges.push(DtEdge { pat: self.seen[wm_s + s2], child: self.seen[wm_s + n + s2] });
@@ -1287,6 +1276,23 @@ extend<'a> PatCx<'a> {
             DtNode { kind: DT_TEST, arm: 0, place: occ, edge_start: estart, edge_len: n as u32, default_child: dchild },
         );
         return t.nodes.len() as u32 - 1;
+    }
+
+    fn tree_default(self: &mut Self, t: &mut DecisionTree, rs: usize, rn: usize, c: u32, wm_r: usize, wm_c: usize) u32 {
+        for r in 0..rn {
+            let row = *self.trows.at(rs + r);
+            if self.pats.at(self.tpats[(row.start + c) as usize] as usize).kind != PC_WILD {
+                continue;
+            }
+            let ns = self.tpats.len();
+            self.push_other_columns(row, c);
+            self.trows.push(Row { start: ns as u32, len: (self.tpats.len() - ns) as u32, arm: row.arm });
+        }
+        let dchild = self.tree_rec(t, wm_r, self.trows.len() - wm_r);
+        self.trows.truncate(wm_r);
+        self.tpats.truncate(wm_c);
+        self.toccs.truncate(wm_c);
+        return dchild;
     }
 
     // Whether the tree tells the distinct heads `seen[from..]` of a column apart by testing them in
@@ -1349,22 +1355,11 @@ extend<'a> PatCx<'a> {
                 self.seen.push(child);
             }
         }
-        let mut dchild = P_NONE;
-        if open {
-            for r in 0..rn {
-                let row = *self.trows.at(rs + r);
-                if self.pats.at(self.tpats[(row.start + c) as usize] as usize).kind != PC_WILD {
-                    continue;
-                }
-                let ns = self.tpats.len();
-                self.push_other_columns(row, c);
-                self.trows.push(Row { start: ns as u32, len: (self.tpats.len() - ns) as u32, arm: row.arm });
-            }
-            dchild = self.tree_rec(t, wm_r, self.trows.len() - wm_r);
-            self.trows.truncate(wm_r);
-            self.tpats.truncate(wm_c);
-            self.toccs.truncate(wm_c);
-        }
+        let dchild = if open {
+            self.tree_default(t, rs, rn, c, wm_r, wm_c)
+        } else {
+            P_NONE
+        };
         let estart = t.edges.len() as u32;
         let ne = (self.seen.len() - nh) / 2;
         for e in 0..ne {

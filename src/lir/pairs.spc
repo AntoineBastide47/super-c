@@ -52,23 +52,7 @@ extend Pairs {
         fill(&mut self.hi, ni + np, VNONE);
         fill(&mut self.whole, ni + np, VNONE);
         self.w64 = NONE;
-        out.clear();
-        out.pool.extend_copy(&b.pool);
-        out.words.extend_copy(&b.words);
-        out.slots.extend_copy(&b.slots);
-        out.syms.extend_copy(&b.syms);
-        out.msgs.extend_copy(&b.msgs);
-        out.lines.truncate(0);
-        out.lines.extend_copy(&b.lines);
-        out.sig = b.sig;
-        out.refs.extend_copy(&b.refs);
-        out.owned.extend_copy(&b.owned);
-        out.bools = b.bools;
-        out.ranges.extend_copy(&b.ranges);
-        out.fmath = b.fmath;
-        out.ct = b.ct;
-        out.cpu = b.cpu;
-        out.naked = b.naked;
+        b.copy_meta_into(out);
         // The blocks, an i128 parameter of a block but the entry as its two words.
         for k in 0..b.blocks.len() {
             let bk = b.blocks[k];

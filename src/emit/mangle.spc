@@ -3859,25 +3859,36 @@ extend Mangler {
         return false;
     }
 
-    fn dyn_in(self: &mut Self, m: ModuleId, t: TypeId, seen: &mut Set<u64>, depth: u32) bool {
+    // Shared recursive type reachability walk under the substitution stack:
+    // mode 0: dyn / generic (`dyn_in`), mode 1: `Secret` (`reaches_secret`), mode 2: `Box` (`holds_box`).
+    fn reaches_kind(self: &mut Self, m: ModuleId, t: TypeId, seen: *mut Set<u64>, depth: u32, mode: u8) bool {
         let mut rm = m;
         let mut rt = t;
-        // A type deeper than 32 levels counts as reaching one: the answer stays sound.
-        if depth > 32 {
-            return true;
+        let limit: u32 = if mode == 2 {
+            64
+        } else {
+            32
+        };
+        if depth > limit {
+            return mode != 2;
         }
         if t == TYPE_NONE || !self.resolve(m, t, &mut rm, &mut rt) {
             return false;
         }
         let ra = unsafe &*self.p().module_ast_const(rm);
         let y = *ra.type_at(rt);
-        if y.kind == TypeKind::TYPE_DYN || y.kind == TypeKind::TYPE_GENERIC {
+        if mode == 0 && (y.kind == TypeKind::TYPE_DYN || y.kind == TypeKind::TYPE_GENERIC) {
             return true;
         }
-        if y.kind == TypeKind::TYPE_ARRAY || y.kind == TypeKind::TYPE_SLICE || y.kind == TypeKind::TYPE_POINTER || y.kind == TypeKind::TYPE_REFERENCE {
-            return self.dyn_in(rm, y.as_data.elem, seen, depth + 1);
+        if y.kind == TypeKind::TYPE_ARRAY || mode != 2 && (y.kind == TypeKind::TYPE_SLICE || y.kind == TypeKind::TYPE_POINTER || y.kind == TypeKind::TYPE_REFERENCE) {
+            let elem = if y.kind == TypeKind::TYPE_ARRAY && mode == 2 {
+                y.as_data.arr.elem
+            } else {
+                y.as_data.elem
+            };
+            return self.reaches_kind(rm, elem, seen, depth + 1, mode);
         }
-        if y.kind == TypeKind::TYPE_FUNCTION {
+        if mode == 0 && y.kind == TypeKind::TYPE_FUNCTION {
             let sm = if y.fn_sig() {
                 rm
             } else {
@@ -3887,15 +3898,14 @@ extend Mangler {
             let cf = unsafe (*fa).closure_fact(y.as_data.decl);
             for k in 0..2u32 {
                 for i in 0..sig_len(fa, &y, cf, k == 1) {
-                    if self.dyn_in(sm, sig_ty(fa, &y, cf, k == 1, i), seen, depth + 1) {
+                    if self.reaches_kind(sm, sig_ty(fa, &y, cf, k == 1, i), seen, depth + 1, mode) {
                         return true;
                     }
                 }
             }
-            // A closure's captures, which its value holds.
             if !y.fn_sig() && cf != null {
                 for i in 0..unsafe (*cf).ncaps {
-                    if self.dyn_in(sm, unsafe (*fa).caps_of(cf)[i as usize].ty, seen, depth + 1) {
+                    if self.reaches_kind(sm, unsafe (*fa).caps_of(cf)[i as usize].ty, seen, depth + 1, mode) {
                         return true;
                     }
                 }
@@ -3910,69 +3920,10 @@ extend Mangler {
             dn = y.as_data.decl;
         } else if y.kind == TypeKind::TYPE_INSTANCE {
             it = *ra.instance(y.as_data.inst);
-            dm = it.module;
-            dn = it.decl;
-        } else {
-            return false;
-        }
-        // A type that holds itself through a pointer: its other members answer.
-        let key = rm as u64 << 32 | rt as u64;
-        if seen.contains(&key) {
-            return false;
-        }
-        seen.insert(key);
-        let da = unsafe &*self.p().module_ast_const(dm);
-        let n = da.at_const(dn);
-        if n.kind != NodeKind::NODE_STRUCT && n.kind != NodeKind::NODE_ENUM {
-            return false;
-        }
-        let mut nb: usize = 0;
-        if it.n != 0 {
-            nb = self.push_generics(dm, da.ext(dn).aggregate.generics, rm, &it);
-        }
-        let is_tuple = unsafe da.ext(dn).aggregate.is_tuple;
-        let ms = da.ext(dn).aggregate.members;
-        let mut hit = false;
-        for i in 0..ms.len {
-            let mid = unsafe da.list(ms)[i as usize];
-            let mk = da.at_const(mid).kind;
-            if n.kind == NodeKind::NODE_STRUCT && (mk == NodeKind::NODE_FIELD || is_tuple) {
-                hit = hit || self.dyn_in(dm, da.member_ty(mid), seen, depth + 1);
-            } else if n.kind == NodeKind::NODE_ENUM && mk == NodeKind::NODE_VARIANT {
-                let pl = da.at_const(mid).as_data.variant.payload;
-                for j in 0..pl.len {
-                    hit = hit || self.dyn_in(dm, da.member_ty(unsafe da.list(pl)[j as usize]), seen, depth + 1);
-                }
+            if mode == 1 && it.module == self.secret.mid && it.decl == self.secret.node {
+                return true;
             }
-        }
-        self.pop_subs(nb);
-        return hit;
-    }
-
-    fn reaches_secret(self: &mut Self, m: ModuleId, t: TypeId, seen: &mut Set<u64>, depth: u32) bool {
-        let mut rm = m;
-        let mut rt = t;
-        // A type deeper than 32 levels counts as holding one: the answer stays sound.
-        if depth > 32 {
-            return true;
-        }
-        if t == TYPE_NONE || !self.resolve(m, t, &mut rm, &mut rt) {
-            return false;
-        }
-        let ra = unsafe &*self.p().module_ast_const(rm);
-        let y = *ra.type_at(rt);
-        if y.kind == TypeKind::TYPE_ARRAY || y.kind == TypeKind::TYPE_SLICE || y.kind == TypeKind::TYPE_POINTER || y.kind == TypeKind::TYPE_REFERENCE {
-            return self.reaches_secret(rm, y.as_data.elem, seen, depth + 1);
-        }
-        let mut it = TyInstance { n: 0 };
-        let mut dm: ModuleId = 0;
-        let mut dn = NODE_NONE;
-        if y.kind == TypeKind::TYPE_STRUCT || y.kind == TypeKind::TYPE_ENUM {
-            dm = y.module;
-            dn = y.as_data.decl;
-        } else if y.kind == TypeKind::TYPE_INSTANCE {
-            it = *ra.instance(y.as_data.inst);
-            if it.module == self.secret.mid && it.decl == self.secret.node {
+            if mode == 2 && it.module == self.ph_box.mid && it.decl == self.ph_box.node {
                 return true;
             }
             dm = it.module;
@@ -3980,73 +3931,16 @@ extend Mangler {
         } else {
             return false;
         }
-        // A type that holds itself through a pointer: its other members answer.
-        let key = rm as u64 << 32 | rt as u64;
-        if seen.contains(&key) {
-            return false;
-        }
-        seen.insert(key);
-        let da = unsafe &*self.p().module_ast_const(dm);
-        let n = da.at_const(dn);
-        if n.kind != NodeKind::NODE_STRUCT && n.kind != NodeKind::NODE_ENUM {
-            return false;
-        }
-        let mut nb: usize = 0;
-        if it.n != 0 {
-            nb = self.push_generics(dm, da.ext(dn).aggregate.generics, rm, &it);
-        }
-        let is_tuple = unsafe da.ext(dn).aggregate.is_tuple;
-        let ms = da.ext(dn).aggregate.members;
-        let mut hit = false;
-        for i in 0..ms.len {
-            let mid = unsafe da.list(ms)[i as usize];
-            let mk = da.at_const(mid).kind;
-            if n.kind == NodeKind::NODE_STRUCT && (mk == NodeKind::NODE_FIELD || is_tuple) {
-                hit = hit || self.reaches_secret(dm, da.member_ty(mid), seen, depth + 1);
-            } else if n.kind == NodeKind::NODE_ENUM && mk == NodeKind::NODE_VARIANT {
-                let pl = da.at_const(mid).as_data.variant.payload;
-                for j in 0..pl.len {
-                    hit = hit || self.reaches_secret(dm, da.member_ty(unsafe da.list(pl)[j as usize]), seen, depth + 1);
-                }
+        if seen != null {
+            let key = rm as u64 << 32 | rt as u64;
+            if unsafe (*seen).contains(&key) {
+                return false;
             }
-        }
-        self.pop_subs(nb);
-        return hit;
-    }
-
-    /// Whether a value of `t` (pool `m`) holds a std `Box` in its own bytes under the substitution
-    /// stack: it is one, or a field, tuple member, array element or variant payload holds one by
-    /// value (the checker's `tc_holds_box` for a concrete type). Such a value has no all-zero form.
-    pub(package) fn holds_box(self: &mut Self, m: ModuleId, t: TypeId, depth: u32) bool {
-        let mut rm = m;
-        let mut rt = t;
-        if t == TYPE_NONE || depth > 64 || !self.resolve(m, t, &mut rm, &mut rt) {
-            return false;
-        }
-        let ra = unsafe &*self.p().module_ast_const(rm);
-        let y = *ra.type_at(rt);
-        if y.kind == TypeKind::TYPE_ARRAY {
-            return self.holds_box(rm, y.as_data.arr.elem, depth + 1);
-        }
-        let mut it = TyInstance { n: 0 };
-        let mut dm: ModuleId = 0;
-        let mut dn = NODE_NONE;
-        if y.kind == TypeKind::TYPE_STRUCT || y.kind == TypeKind::TYPE_ENUM {
-            dm = y.module;
-            dn = y.as_data.decl;
-        } else if y.kind == TypeKind::TYPE_INSTANCE {
-            it = *ra.instance(y.as_data.inst);
-            if it.module == self.ph_box.mid && it.decl == self.ph_box.node {
-                return true;
-            }
-            dm = it.module;
-            dn = it.decl;
-        } else {
-            return false;
+            unsafe (*seen).insert(key);
         }
         let da = unsafe &*self.p().module_ast_const(dm);
         let n = da.at_const(dn);
-        if n.kind != NodeKind::NODE_STRUCT && n.kind != NodeKind::NODE_ENUM || n.kind == NodeKind::NODE_STRUCT && unsafe da.ext(
+        if n.kind != NodeKind::NODE_STRUCT && n.kind != NodeKind::NODE_ENUM || mode == 2 && n.kind == NodeKind::NODE_STRUCT && unsafe da.ext(
             dn,
         ).aggregate.is_union {
             return false;
@@ -4062,16 +3956,37 @@ extend Mangler {
             let mid = unsafe da.list(ms)[i as usize];
             let mk = da.at_const(mid).kind;
             if n.kind == NodeKind::NODE_STRUCT && (mk == NodeKind::NODE_FIELD || is_tuple) {
-                hit = hit || self.holds_box(dm, da.member_ty(mid), depth + 1);
+                hit = hit || self.reaches_kind(dm, da.member_ty(mid), seen, depth + 1, mode);
             } else if n.kind == NodeKind::NODE_ENUM && mk == NodeKind::NODE_VARIANT {
                 let pl = da.at_const(mid).as_data.variant.payload;
                 for j in 0..pl.len {
-                    hit = hit || self.holds_box(dm, da.member_ty(unsafe da.list(pl)[j as usize]), depth + 1);
+                    hit = hit || self.reaches_kind(
+                        dm,
+                        da.member_ty(unsafe da.list(pl)[j as usize]),
+                        seen,
+                        depth + 1,
+                        mode,
+                    );
                 }
             }
         }
         self.pop_subs(nb);
         return hit;
+    }
+
+    fn dyn_in(self: &mut Self, m: ModuleId, t: TypeId, seen: &mut Set<u64>, depth: u32) bool {
+        return self.reaches_kind(m, t, seen, depth, 0);
+    }
+
+    fn reaches_secret(self: &mut Self, m: ModuleId, t: TypeId, seen: &mut Set<u64>, depth: u32) bool {
+        return self.reaches_kind(m, t, seen, depth, 1);
+    }
+
+    /// Whether a value of `t` (pool `m`) holds a std `Box` in its own bytes under the substitution
+    /// stack: it is one, or a field, tuple member, array element or variant payload holds one by
+    /// value (the checker's `tc_holds_box` for a concrete type). Such a value has no all-zero form.
+    pub(package) fn holds_box(self: &mut Self, m: ModuleId, t: TypeId, depth: u32) bool {
+        return self.reaches_kind(m, t, null, depth, 2);
     }
 
     /// The C member path from a value of niche enum `(m, decl)` to its niche word, after `sep` (`.` or

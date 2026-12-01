@@ -9,7 +9,6 @@
 // `.eh_frame` with its binary search table, the symbol table, the debug sections with their
 // relocations applied, and the section headers.
 import link::util as lu;
-import utils::par as par;
 import link::ar;
 import driver::util as dutil;
 import target::native as nat;
@@ -2387,66 +2386,14 @@ fn apply(l: &mut L, b: []u8, img: &mut Vector<u8>, jobs: u32) bool {
             },
         );
     }
-    let mut ends = Vector::<u32>::new();
-    lu::chunk_ends(&w, &mut ends);
-    let mut chunks = Vector::<RelChunk>::with_capacity(ends.len());
-    for c in 0..ends.len() {
-        chunks.push(
-            RelChunk {
-                lo: if c == 0 {
-                    0
-                } else {
-                    ends[c - 1]
-                },
-                hi: ends[c],
-                drels: Vector::<DRel>::new(),
-                bad: false,
-                err: String::new(),
-            },
-        );
+    let mut drels = Vector::<DRel>::new();
+    let mut err = String::new();
+    let ok = lu::run_relocs(l, b, img, &w, jobs, relocate, &mut drels, &mut err);
+    l.drels.extend_from_slice(&drels);
+    if !ok {
+        l.err.push_string(&err);
     }
-    let mut cx = RelCtx { l: l, b: b.ptr, blen: b.len(), img: lu::Img::of(img), chunks: chunks.as_mut_ptr() };
-    par::chunks(chunks.len(), jobs, rel_chunk, (&mut cx) as *mut RelCtx);
-    for c in 0..chunks.len() {
-        let ch = chunks.index_mut(c);
-        l.drels.extend_from_slice(&ch.drels);
-        if ch.bad {
-            l.err.push_string(&ch.err);
-            return false;
-        }
-    }
-    return true;
-}
-
-// One chunk of `apply`: input sections `lo..hi`, the dynamic relocations they add in order, and whether one
-// failed (`err`: why; the sections after it in the chunk stay as they are).
-struct RelChunk {
-    lo: u32,
-    hi: u32,
-    drels: Vector<DRel>,
-    bad: bool,
-    err: String,
-}
-
-// What the chunks read, the image they write, and the chunks, each written by its own task alone.
-struct RelCtx {
-    l: *const L,
-    b: *const u8,
-    blen: usize,
-    img: lu::Img,
-    chunks: *mut RelChunk,
-}
-
-fn rel_chunk(ctx: *mut void, c: usize) {
-    let x = unsafe &*(ctx as *const RelCtx);
-    let ch = unsafe &mut *(x.chunks + c);
-    let b = unsafe Slice::<u8> { ptr: x.b, len: x.blen };
-    for s in ch.lo as usize..ch.hi as usize {
-        if !relocate(unsafe &*x.l, b, x.img, s, &mut ch.drels, &mut ch.err) {
-            ch.bad = true;
-            return;
-        }
-    }
+    return ok;
 }
 
 // Input section `s` into image `img`, its relocations applied: the dynamic relocations it adds into

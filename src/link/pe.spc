@@ -14,7 +14,6 @@
 // implements, which the Super-C runtime defines as `__sc_ucrt_<name>` (`std::rt::builtins`).
 import link::ar;
 import link::util as lu;
-import utils::par as par;
 import target::native as nat;
 import utils::names as nm;
 import std::platform::fs;
@@ -1736,66 +1735,14 @@ fn apply(l: &mut L, b: []u8, img: &mut Vector<u8>, jobs: u32) bool {
     for s in 0..l.secs.len() {
         w.push(l.secs[s].nreloc as u64 + 1);
     }
-    let mut ends = Vector::<u32>::new();
-    lu::chunk_ends(&w, &mut ends);
-    let mut chunks = Vector::<RelChunk>::with_capacity(ends.len());
-    for c in 0..ends.len() {
-        chunks.push(
-            RelChunk {
-                lo: if c == 0 {
-                    0
-                } else {
-                    ends[c - 1]
-                },
-                hi: ends[c],
-                rels: Vector::<u32>::new(),
-                bad: false,
-                err: String::new(),
-            },
-        );
+    let mut rels = Vector::<u32>::new();
+    let mut err = String::new();
+    let ok = lu::run_relocs(l, b, img, &w, jobs, relocate, &mut rels, &mut err);
+    l.relocs.extend_from_slice(&rels);
+    if !ok {
+        l.err.push_string(&err);
     }
-    let mut cx = RelCtx { l: l, b: b.ptr, blen: b.len(), img: lu::Img::of(img), chunks: chunks.as_mut_ptr() };
-    par::chunks(chunks.len(), jobs, rel_chunk, (&mut cx) as *mut RelCtx);
-    for c in 0..chunks.len() {
-        let ch = chunks.index_mut(c);
-        l.relocs.extend_from_slice(&ch.rels);
-        if ch.bad {
-            l.err.push_string(&ch.err);
-            return false;
-        }
-    }
-    return true;
-}
-
-// One chunk of `apply`: input sections `lo..hi`, the base relocations they add in order, and whether one
-// failed (`err`: why; the sections after it in the chunk stay as they are).
-struct RelChunk {
-    lo: u32,
-    hi: u32,
-    rels: Vector<u32>,
-    bad: bool,
-    err: String,
-}
-
-// What the chunks read, the image they write, and the chunks, each written by its own task alone.
-struct RelCtx {
-    l: *const L,
-    b: *const u8,
-    blen: usize,
-    img: lu::Img,
-    chunks: *mut RelChunk,
-}
-
-fn rel_chunk(ctx: *mut void, c: usize) {
-    let x = unsafe &*(ctx as *const RelCtx);
-    let ch = unsafe &mut *(x.chunks + c);
-    let b = unsafe Slice::<u8> { ptr: x.b, len: x.blen };
-    for s in ch.lo as usize..ch.hi as usize {
-        if !relocate(unsafe &*x.l, b, x.img, s, &mut ch.rels, &mut ch.err) {
-            ch.bad = true;
-            return;
-        }
-    }
+    return ok;
 }
 
 // Input section `s` into image `img`, its relocations applied: the base relocations it adds into `rels`, in
