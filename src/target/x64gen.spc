@@ -407,6 +407,299 @@ fn classify(win: bool, sc: bool, b: &Body, sig: u32, ptr: u32, vregs: u32, out: 
     }
 }
 
+// The code bytes of an instruction's code past which `adjoin` moves no comparison.
+const ADJOIN_BYTES: u32 = 256;
+// `XIns.kind`: a move, a load or a store, which reads and writes no flags; a comparison, which writes the
+// flags alone; another instruction.
+const XI_MOVE: u8 = 0;
+const XI_CMP: u8 = 1;
+const XI_OTHER: u8 = 2;
+
+// An instruction `adjoin` reads (`x_inst`): its length (0: a form it does not know), its kind (`XI_*`), the
+// registers a move writes and a comparison reads (bit r: general register r, bit 16 + r: vector register r),
+// whether it reads or writes memory, whether it addresses memory from the code's address, and for an access
+// at rsp plus a displacement alone (`sp`), the displacement and the bytes it may reach.
+struct XIns {
+    len: u32,
+    kind: u8,
+    wr: u64,
+    rd: u64,
+    load: bool,
+    store: bool,
+    rip: bool,
+    sp: bool,
+    disp: i32,
+    size: u32,
+}
+
+// General register `r` as a register bit (`XIns`).
+const fn gbit(r: u32) u64 {
+    return 1u64 << r as u64;
+}
+
+// Byte register `r` as a register bit: without a REX prefix 4 to 7 are ah, ch, dh and bh.
+const fn bbit(r: u32, rex: bool) u64 {
+    if !rex && r >= 4 && r < 8 {
+        return gbit(r - 4);
+    }
+    return gbit(r);
+}
+
+// Vector register `r` as a register bit (`XIns`).
+const fn vbit(r: u32) u64 {
+    return 1u64 << (16 + r) as u64;
+}
+
+// The instruction at code byte `p` of `b` (which ends at `n`) as `adjoin` reads it: the moves `mov`, `movzx`,
+// `movsx`, `movsxd`, `lea`, `movd`, `movq`, `movss`, `movsd`, `movaps`, `movups`, `movdqa`, `movdqu` (legacy or
+// VEX); the comparisons `cmp`, `test`, `ucomis`, `comis`, `ptest`; other integer operations, `cmov` and `setcc`
+// by their length alone. Length 0 for another form.
+const fn x_inst(b: &Vector<u8>, p: u32, n: u32) XIns {
+    let mut x = XIns {
+        len: 0,
+        kind: XI_OTHER,
+        wr: 0,
+        rd: 0,
+        load: false,
+        store: false,
+        rip: false,
+        sp: false,
+        disp: 0,
+        size: 0,
+    };
+    let mut q = p;
+    let mut p66 = false;
+    let mut pf3 = false;
+    let mut pf2 = false;
+    // Each step reads one prefix: at most 3.
+    while q < n && q - p < 3 && (b[q as usize] == 0x66 || b[q as usize] == 0xF2 || b[q as usize] == 0xF3) {
+        p66 = p66 || b[q as usize] == 0x66;
+        pf3 = pf3 || b[q as usize] == 0xF3;
+        pf2 = pf2 || b[q as usize] == 0xF2;
+        q += 1;
+    }
+    let mut rex: u32 = 0;
+    let mut has_rex = false;
+    let mut map: u32 = 0;
+    let mut vl = false;
+    if q + 2 < n && (b[q as usize] == 0xC5 || b[q as usize] == 0xC4) {
+        let v1 = b[q as usize + 1] as u32;
+        let (r_, x_, b_, w_, pp) = if b[q as usize] == 0xC5 {
+            q += 2;
+            (1 - (v1 >> 7), 0u32, 0u32, 0u32, v1 & 3)
+        } else {
+            let v2 = b[q as usize + 2] as u32;
+            if (v1 & 31) < 1 || (v1 & 31) > 3 {
+                return x;
+            }
+            map = (v1 & 31) - 1;
+            q += 3;
+            (1 - (v1 >> 7), 1 - (v1 >> 6 & 1), 1 - (v1 >> 5 & 1), v2 >> 7, v2 & 3)
+        };
+        vl = (b[q as usize - 1] >> 2 & 1) == 1;
+        map += 1;
+        rex = 0x40 | w_ << 3 | r_ << 2 | x_ << 1 | b_;
+        has_rex = true;
+        p66 = pp == 1;
+        pf3 = pp == 2;
+        pf2 = pp == 3;
+    } else {
+        if q < n && (b[q as usize] & 0xF0) == 0x40 {
+            rex = b[q as usize];
+            has_rex = true;
+            q += 1;
+        }
+        if q + 1 < n && b[q as usize] == 0x0F {
+            q += 1;
+            map = 1;
+            if b[q as usize] == 0x38 || b[q as usize] == 0x3A {
+                map = ast::pick(b[q as usize] == 0x38, 2u32, 3u32);
+                q += 1;
+            }
+        }
+    }
+    if q >= n {
+        return x;
+    }
+    let op = b[q as usize] as u32;
+    q += 1;
+    let w = (rex >> 3 & 1) == 1;
+    let imm_v: u32 = ast::pick(p66, 2u32, 4u32);
+    let pfx = p66 || pf3 || pf2;
+    // The form: whether a ModRM byte follows, the immediate's bytes; the kind is set below.
+    let mut modrm = true;
+    let mut imm: u32 = 0;
+    let mut form: u32 = 0;
+    if map == 0 {
+        if op <= 0x3B && (op & 7) <= 3 {
+            // add, or, adc, sbb, and, sub, xor, cmp of a register and a register or memory.
+            form = ast::pick(op >= 0x38, 2u32, 0u32);
+        } else if op == 0x3C || op == 0xA8 {
+            modrm = false;
+            imm = 1;
+            form = 3;
+        } else if op == 0x3D || op == 0xA9 {
+            modrm = false;
+            imm = imm_v;
+            form = 3;
+        } else if op == 0x84 || op == 0x85 {
+            form = 2;
+        } else if op == 0x80 || op == 0x83 || op == 0x81 {
+            imm = ast::pick(op == 0x81, imm_v, 1u32);
+            form = 4;
+        } else if op == 0xF6 || op == 0xF7 {
+            form = 5;
+        } else if op == 0x88 || op == 0x89 || op == 0xC6 || op == 0xC7 {
+            imm = ast::pick(op == 0xC6, 1u32, ast::pick(op == 0xC7, imm_v, 0u32));
+            form = 6;
+        } else if op == 0x8A || op == 0x8B || op == 0x8D || op == 0x63 {
+            form = 7;
+        } else if op >= 0xB0 && op <= 0xBF {
+            modrm = false;
+            imm = ast::pick(op < 0xB8, 1u32, ast::pick(w, 8u32, imm_v));
+            form = 8;
+        } else {
+            return x;
+        }
+    } else if map == 1 {
+        if op == 0xB6 || op == 0xB7 || op == 0xBE || op == 0xBF {
+            form = 7;
+        } else if op >= 0x40 && op <= 0x4F || op >= 0x90 && op <= 0x9F {
+            form = 0;
+        } else if op == 0x10 || op == 0x28 || op == 0x6F && (p66 || pf3) || op == 0x6E && p66 || op == 0x7E && pf3 {
+            form = 9;
+        } else if op == 0x11 || op == 0x29 || op == 0x7F && (p66 || pf3) || op == 0xD6 && p66 || op == 0x7E && p66 {
+            form = 10;
+        } else if (op == 0x2E || op == 0x2F) && !pf3 && !pf2 {
+            form = 11;
+        } else {
+            return x;
+        }
+    } else if map == 2 && op == 0x17 && p66 {
+        form = 11;
+    } else {
+        return x;
+    }
+    let _ = pfx;
+    let mut reg: u32 = 0;
+    let mut rm: u32 = 0;
+    let mut mem = false;
+    let mut ard: u64 = 0;
+    if modrm {
+        if q >= n {
+            return x;
+        }
+        let m = b[q as usize] as u32;
+        q += 1;
+        let md = m >> 6;
+        reg = m >> 3 & 7 | (rex >> 2 & 1) << 3;
+        rm = m & 7 | (rex & 1) << 3;
+        if md != 3 {
+            mem = true;
+            if (m & 7) == 4 {
+                if q >= n {
+                    return x;
+                }
+                let sib = b[q as usize] as u32;
+                q += 1;
+                let idx = sib >> 3 & 7 | (rex >> 1 & 1) << 3;
+                let base = sib & 7 | (rex & 1) << 3;
+                if idx != 4 {
+                    ard |= gbit(idx);
+                }
+                if (sib & 7) == 5 && md == 0 {
+                    q += 4;
+                } else {
+                    ard |= gbit(base);
+                    x.sp = idx == 4 && base == 4;
+                }
+            } else if (m & 7) == 5 && md == 0 {
+                x.rip = true;
+                q += 4;
+            } else {
+                ard |= gbit(rm);
+            }
+            let dn = ast::pick(md == 1, 1u32, ast::pick(md == 2, 4u32, 0u32));
+            if x.sp && q + dn <= n {
+                let mut d: u32 = 0;
+                for k in 0..dn {
+                    d |= b[(q + k) as usize] as u32 << 8 * k;
+                }
+                x.disp = if dn == 1 {
+                    (d as u8) as i8
+                } else {
+                    d as i32
+                };
+            }
+            q += dn;
+        }
+    }
+    // The group forms read their operation from the ModRM reg field.
+    if form == 5 {
+        imm = ast::pick((reg & 7) <= 1, ast::pick(op == 0xF6, 1u32, imm_v), 0u32);
+    }
+    q += imm;
+    if q > n {
+        return x;
+    }
+    x.len = q - p;
+    // The bytes an access may reach: a vector register's whole width.
+    x.size = if form >= 9 || map == 2 {
+        ast::pick(vl, 32u32, 16u32)
+    } else if op == 0x38 || op == 0x3A || op == 0x84 || op == 0x80 || op == 0xF6 || op == 0x88 || op == 0x8A || op == 0xC6 {
+        1
+    } else if w {
+        8
+    } else {
+        imm_v
+    };
+    let byte = op == 0x38 || op == 0x3A || op == 0x84 || op == 0x80 || op == 0xF6 || op == 0x88 || op == 0x8A || op == 0xC6;
+    let rmb = if mem {
+        0u64
+    } else if byte {
+        bbit(rm, has_rex)
+    } else if form >= 9 {
+        vbit(rm)
+    } else {
+        gbit(rm)
+    };
+    let regb = if byte {
+        bbit(reg, has_rex)
+    } else if form >= 9 && !(op == 0x7E && p66) {
+        vbit(reg)
+    } else {
+        gbit(reg)
+    };
+    if form == 2 || form == 11 {
+        x.kind = XI_CMP;
+        x.rd = regb | rmb | ard;
+        x.load = mem;
+    } else if form == 3 {
+        x.kind = XI_CMP;
+        x.rd = gbit(0);
+    } else if form == 4 && (reg & 7) == 7 || form == 5 && (reg & 7) <= 1 {
+        x.kind = XI_CMP;
+        x.rd = rmb | ard;
+        x.load = mem;
+    } else if form == 6 && (op != 0xC6 && op != 0xC7 || (reg & 7) == 0) || form == 10 {
+        // A store, or a move into the r/m register (`movd`/`movq` from a vector register into a general one).
+        x.kind = XI_MOVE;
+        x.store = mem;
+        x.wr = if op == 0x7E && p66 && !mem {
+            gbit(rm)
+        } else {
+            rmb
+        };
+    } else if form == 7 || form == 9 {
+        x.kind = XI_MOVE;
+        x.wr = regb;
+    } else if form == 8 {
+        x.kind = XI_MOVE;
+        x.wr = ast::pick(op < 0xB8, bbit(op & 7 | (rex & 1) << 3, has_rex), gbit(op & 7 | (rex & 1) << 3));
+    }
+    return x;
+}
+
 // The register an `add`, `sub`, `and`, `or` or `xor` of `sz` bytes wrote last, ending at code byte `at`
 // of the block at layout position `pos`: ZF tells whether it is 0 while no other instruction follows.
 struct Zf {
@@ -469,6 +762,9 @@ pub(package) struct Gen {
     rslot: Vector<bool>, // per slot, whether a call's result relays it (`rload`): no memory
     suse: Vector<u32>, // per slot, the uses of its addresses (`place::slot_uses`)
     cur: u32, // the instruction being compiled
+    ist: u32, // the code byte where the current instruction's code starts
+    ctmp: Vector<u64>, // `place::calls_of`'s scratch
+    calls: Vector<ob::OCall>, // the body's calls (`place::calls_of`), taken before `relax` moves the code
     called: bool, // the body's code calls
     taken: Vector<u64>, // the loads of a register-passed aggregate that take its registers (`parts_taken`): part << 32 | load
     // The scratch homes saved around a call (`save_scratch`): the register, its slot, the value it held.
@@ -678,6 +974,9 @@ extend Gen {
             rslot: Vector::<bool>::new(),
             suse: Vector::<u32>::new(),
             cur: 0,
+            ist: 0,
+            ctmp: Vector::<u64>::new(),
+            calls: Vector::<ob::OCall>::new(),
             called: false,
             taken: Vector::<u64>::new(),
             csave: Vector::<(u8, i64, u32)>::new(),
@@ -5195,6 +5494,7 @@ extend Gen {
             if dbg {
                 place::row(&mut self.rows, self.c.len(), b.locs[i as usize]);
             }
+            self.ist = self.c.len();
             self.begin_inst(i);
             if self.fused != NONE {
                 if i == self.fused {
@@ -10560,8 +10860,98 @@ extend Gen {
     // A conditional jump on condition `cc` to block `k`.
     fn cbranch(self: &mut Self, cc: u32, k: u32) {
         self.cr.join_note(k);
+        self.adjoin();
         let at = self.c.jcc32(cc);
         self.fix.push(at as u64 << 32 | k as u64);
+    }
+
+    // Before a conditional jump: the comparison that set the flags moves past the instructions the current
+    // instruction emitted after it (a block's edge moves, the stores of values that live on) when those are
+    // moves, loads and stores (`x_inst`) that write none of its registers, store nothing when it reads memory,
+    // and carry no relocation, jump or operand the frame's size adjusts, so that the comparison and the jump
+    // are adjacent (cores fuse the two).
+    const fn adjoin(self: &mut Self) {
+        let n = self.c.len();
+        let nj = self.c.jumps.len();
+        if n - self.ist > ADJOIN_BYTES || nj != 0 && self.c.jumps[nj - 1] >= self.ist {
+            return;
+        }
+        let mut p = self.ist;
+        let mut s0 = NONE;
+        let mut sx = XIns { len: 0, kind: XI_OTHER, wr: 0, rd: 0, load: false, store: false, rip: false };
+        let mut wr: u64 = 0;
+        let mut store = false;
+        let mut rip = false;
+        // The stores' bytes at rsp: lowest, past the highest; whether one is elsewhere.
+        let mut lo: i64 = i64::MAX;
+        let mut hi: i64 = i64::MIN;
+        let mut other = false;
+        // Each step passes one instruction of at least one byte: at most ADJOIN_BYTES steps.
+        while p < n {
+            let x = x_inst(&self.c.b, p, n);
+            if x.len == 0 {
+                return;
+            }
+            if x.kind != XI_MOVE {
+                s0 = p;
+                sx = x;
+                wr = 0;
+                store = false;
+                rip = x.rip;
+                lo = i64::MAX;
+                hi = i64::MIN;
+                other = false;
+            } else {
+                wr |= x.wr;
+                store = store || x.store;
+                rip = rip || x.rip;
+                if x.store && x.sp {
+                    lo = lo.min(x.disp);
+                    hi = hi.max(x.disp as i64 + x.size as i64);
+                } else {
+                    other = other || x.store;
+                }
+            }
+            p += x.len;
+        }
+        let nr = self.rels.len();
+        let ni = self.c.in_at.len();
+        if s0 == NONE || sx.kind != XI_CMP || rip || s0 + sx.len == n || (sx.rd & wr) != 0 {
+            return;
+        }
+        // A comparison that reads memory passes stores at rsp of other bytes: those it reads at rsp, or, when it
+        // reads through another register, the spill homes, whose address nothing takes.
+        if sx.load && store && (other || sx.sp && sx.disp as i64 < hi && lo < sx.disp as i64 + sx.size as i64 || !sx.sp && lo < self.cr.spill_base as i64) {
+            return;
+        }
+        if nr != 0 && self.rels[nr - 1].at >= s0 || ni != 0 && self.c.in_at[ni - 1] >= s0 {
+            return;
+        }
+        let s1 = s0 + sx.len;
+        let mut w: [u8; 16] = [0; 16];
+        for q in 0..sx.len {
+            w[q as usize] = self.c.b[(s0 + q) as usize];
+        }
+        for q in s1..n {
+            self.c.b[(q - sx.len) as usize] = self.c.b[q as usize];
+        }
+        for q in 0..sx.len {
+            self.c.b[(n - sx.len + q) as usize] = w[q as usize];
+        }
+        // The first use of the stack stays within the moved bytes, where only its order to the framed code
+        // counts (`rare_at`).
+        if self.c.stack_at != 0xFFFFFFFF && self.c.stack_at > s0 {
+            self.c.stack_at = s0;
+        }
+        if self.cmp_at == s0 {
+            self.cmp_at = n - sx.len;
+        }
+        if self.btest_end == s1 {
+            self.btest_end = n;
+        }
+        if self.held_end == s1 {
+            self.held_end = n;
+        }
     }
 
     // Whether block `k` follows the current one.
@@ -11115,6 +11505,7 @@ extend Gen {
         } else if !mt && mf {
             self.branch_over(cc, tt, ef);
         } else {
+            self.adjoin();
             let at = self.c.jcc32(cc);
             // The jump read the condition: the moves may zero by `xor`. A jump that comes back below reads
             // flags no move changed, for those moves left no code.
@@ -11138,6 +11529,7 @@ extend Gen {
     // leave no code (their arguments were in place), the branch inverted to that target alone.
     fn branch_over(self: &mut Self, cc: u32, k: u32, e: u32) {
         self.cr.join_note(k);
+        self.adjoin();
         let at = self.c.jcc32(cc);
         // The jump read the condition (`keep_flags`), as the one that comes back below would.
         self.keep_flags = false;
@@ -12092,6 +12484,19 @@ extend Gen {
             cands.push((self.fix[q] >> 32) as u32);
         }
         self.c.unreached(&cands, &jto);
+        self.calls.truncate(0);
+        if (unsafe (*self.pkg).split & ob::SPLIT_FUNCS) != 0 {
+            place::calls_of(
+                &mut self.calls,
+                &self.cr.lv,
+                &self.blk_at,
+                &self.rels,
+                x::R_PLT32,
+                body_n,
+                0,
+                &mut self.ctmp,
+            );
+        }
         // Every jump that reaches in 2 bytes takes them; the relocations move with the code.
         // The line rows and the epilogue's start move with them.
         let mut ats = Vector::<u32>::with_capacity(self.rels.len() + self.rows.len() + 1);
@@ -12246,6 +12651,9 @@ extend Gen {
         for q in 0..self.rels.len() {
             let r = self.rels[q];
             o.reloc(sec, r.kind, at as u32 + lead + r.at, r.sym, r.addend);
+        }
+        for q in 0..self.calls.len() {
+            o.calls.push(ob::OCall { from: k2, to: self.calls[q].to, w: self.calls[q].w });
         }
         // Each jump table entry: its target less the table's start.
         for q in 0..jto.len() {

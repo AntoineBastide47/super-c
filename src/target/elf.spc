@@ -2,7 +2,8 @@
 // per named section (with `-ffunction-sections` and `-fdata-sections` the code and the variables split at their symbols
 // into a section each, `.text.<name>`), `.eh_frame` with one common entry and a frame entry per function, `.rela`
 // sections, the symbol table (locals first) and the string tables. A thread-local variable is an STT_TLS symbol in
-// `.tdata` or `.tbss`. `.note.GNU-stack` marks the stack non-executable.
+// `.tdata` or `.tbss`. `.note.GNU-stack` marks the stack non-executable. The calls between functions
+// (`ob::OCall`) go to `ob::CALLS_ELF`, which no image keeps (SHF_EXCLUDE).
 import codegen::obj as ob;
 import target::x64 as x;
 import target::a64 as a;
@@ -25,6 +26,7 @@ const SHF_MERGE: u64 = 0x10;
 const SHF_STRINGS: u64 = 0x20;
 const SHF_INFO_LINK: u64 = 0x40;
 pub(package) const SHF_TLS: u64 = 0x400;
+pub(package) const SHF_EXCLUDE: u64 = 0x80000000;
 pub(package) const SHF_GNU_RETAIN: u64 = 0x200000;
 
 const STB_LOCAL: u32 = 0;
@@ -259,6 +261,7 @@ pub(package) fn write(o: &ob::Obj, a64: bool, split: u8, out: &mut Vector<u8>) {
         }
     }
     let eh = o.frames.len() != 0;
+    let cg = o.calls.len() != 0;
     let mut nrela: u32 = eh as u32;
     for q in 0..np {
         nrela += (pfirst[q + 1] != 0) as u32;
@@ -281,6 +284,9 @@ pub(package) fn write(o: &ob::Obj, a64: bool, split: u8, out: &mut Vector<u8>) {
     if eh {
         nsh += ".eh_frame".len() + ".rela.eh_frame".len() + 2;
     }
+    if cg {
+        nsh += ob::CALLS_ELF.len() + 1;
+    }
     for q in 0..np {
         let n = part_name_len(o, parts[q]) + 1;
         nsh += n;
@@ -290,7 +296,7 @@ pub(package) fn write(o: &ob::Obj, a64: bool, split: u8, out: &mut Vector<u8>) {
     }
     let mut shstr = Vector::<u8>::with_capacity(nsh);
     shstr.push(0);
-    let nhdr = 1 + np + 1 + eh as usize + nrela as usize + 3;
+    let nhdr = 1 + np + 1 + eh as usize + cg as usize + nrela as usize + 3;
     let mut hdrs = Vector::<Shdr>::with_capacity(nhdr);
     hdrs.push(Shdr { name: 0, ty: 0, flags: 0, off: 0, size: 0, link: 0, info: 0, align: 0, entsize: 0 });
     // `pos`: the data laid out so far, in header order.
@@ -371,6 +377,25 @@ pub(package) fn write(o: &ob::Obj, a64: bool, split: u8, out: &mut Vector<u8>) {
                 entsize: 0,
             },
         );
+    }
+    let mut cg_sec: u32 = 0;
+    if cg {
+        pos = up(pos, 4);
+        cg_sec = hdrs.len() as u32;
+        hdrs.push(
+            Shdr {
+                name: ob::put_str(&mut shstr, ob::CALLS_ELF),
+                ty: SHT_PROGBITS,
+                flags: SHF_EXCLUDE,
+                off: pos,
+                size: 12 * o.calls.len() as u64,
+                link: 0,
+                info: 0,
+                align: 4,
+                entsize: 12,
+            },
+        );
+        pos += 12 * o.calls.len() as u64;
     }
     // Symbols: locals, then defined globals and undefined ones, each group in symbol order. The tables at
     // their sizes: a name is its bytes and a 0, an entry 24 bytes (the null one, a section's, an object
@@ -602,6 +627,15 @@ pub(package) fn write(o: &ob::Obj, a64: bool, split: u8, out: &mut Vector<u8>) {
             for _ in 4 + 4 + 4 + 1 + fr.cfi_len..len {
                 out.push(0);
             }
+        }
+    }
+    if cg {
+        ob::pad(out, 64 + hdrs[cg_sec as usize].off);
+        for c in 0..o.calls.len() {
+            let x = o.calls[c];
+            ob::w32(out, symix[x.from as usize]);
+            ob::w32(out, symix[x.to as usize]);
+            ob::w32(out, x.w);
         }
     }
     let mut ri = rela0;

@@ -67,6 +67,73 @@ pub(package) struct CRel {
 
 extend CRel as Copy {}
 
+/// Function `from`'s calls into `out` (`ob::OCall`): each relocation of `rels` of kind `kind` (a call's or
+/// a sibling call's) weighs the runs per entry of the block that holds it, found by its position among the
+/// blocks' first positions `blk_at` (per block; NONE: no code) in layout order; one at `end` or past it (after the blocks: an
+/// epilogue's sibling call) runs once. One record per callee, its calls' weights summed. `tmp`: scratch.
+pub(package) fn calls_of(
+    out: &mut Vector<ob::OCall>,
+    lv: &lv::Live,
+    blk_at: &Vector<u32>,
+    rels: &Vector<CRel>,
+    kind: u8,
+    end: u32,
+    from: u32,
+    tmp: &mut Vector<u64>,
+) {
+    tmp.truncate(0);
+    for q in 0..lv.order.len() {
+        let k = lv.order[q] as usize;
+        if blk_at[k] != NONE && blk_at[k] < end {
+            tmp.push(blk_at[k] as u64 << 32 | q as u64);
+        }
+    }
+    // By first position, then layout position: of blocks that start at one position (all but the last
+    // empty), the last.
+    tmp.sort();
+    let nb = tmp.len();
+    for q in 0..rels.len() {
+        let r = rels[q];
+        if r.kind != kind {
+            continue;
+        }
+        let w = if r.at >= end {
+            ob::CALL_UNIT
+        } else {
+            let mut lo: usize = 0;
+            let mut hi = nb;
+            while lo < hi {
+                let mid = (lo + hi) / 2;
+                if (tmp[mid] >> 32) as u32 <= r.at {
+                    lo = mid + 1;
+                } else {
+                    hi = mid;
+                }
+            }
+            if lo == 0 {
+                continue;
+            }
+            lv.runs(lv.order[(tmp[lo - 1] as u32) as usize], ob::CALL_UNIT)
+        };
+        if w != 0 {
+            tmp.push(r.sym as u64 << 32 | w as u64);
+        }
+    }
+    let n = tmp.len();
+    tmp[nb..n].sort();
+    let mut q = nb;
+    // Each step passes the calls of one callee.
+    while q < n {
+        let to = (tmp[q] >> 32) as u32;
+        let mut w: u64 = 0;
+        while q < n && (tmp[q] >> 32) as u32 == to {
+            w += tmp[q] & 0xFFFFFFFF;
+            q += 1;
+        }
+        out.push(ob::OCall { from: from, to: to, w: w.min(0xFFFFFFFF) as u32 });
+    }
+}
+
 // A move of the parallel-move resolver: `src` to `dst` (locations), `bytes` wide in register file `v`.
 pub(package) struct Mv {
     pub(package) src: Lc,

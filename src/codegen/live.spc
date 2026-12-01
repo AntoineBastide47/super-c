@@ -4414,6 +4414,12 @@ extend Live {
         self.kept = kept;
     }
 
+    /// How often block `k` runs per entry into the body (`freq`), in units of `unit` (a power of two up to
+    /// FREQ_ENTRY) per run, at most u32::MAX.
+    pub(package) const fn runs(self: &Self, k: u32, unit: u32) u32 {
+        return (self.freq[k as usize] / (FREQ_ENTRY / unit as u64)).min(0xFFFFFFFF) as u32;
+    }
+
     // `freq`: per block, how often it runs for one entry into the body (FREQ_ENTRY), a static estimate after
     // LLVM's block frequencies: in reverse postorder, each block passes what it runs on to its successors by
     // forward edges, split by weight (`freq_weight`: a rare successor 1, any other FREQ_SPLIT); a loop

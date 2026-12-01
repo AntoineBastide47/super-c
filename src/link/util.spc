@@ -728,3 +728,335 @@ const fn fold_targets(p: &FoldPart, q: &FoldPart, rs: &Vector<FoldRel>, cls: &Ve
     }
     return true;
 }
+
+/// A call between two code sections a link orders (`order`): from section `from` to section `to`, weight
+/// `w` (`ob::OCall`: `ob::CALL_UNIT` per run of the caller).
+pub(package) struct OrderCall {
+    pub(package) from: u32,
+    pub(package) to: u32,
+    pub(package) w: u32,
+}
+
+extend OrderCall as Copy {}
+
+/// The calls between code sections a link reads from the objects' records (`ob::OCall`), the sections
+/// they name numbered in the order they come (`order`'s sections).
+pub(package) struct CallGraph {
+    node: Vector<u32>, // per input section, its number (NONE32: none)
+    of: Vector<u32>, // per number, its input section
+    size: Vector<u64>,
+    cs: Vector<OrderCall>,
+}
+
+extend CallGraph {
+    /// No calls yet, of a link of `ns` input sections.
+    pub(package) fn new(ns: usize) CallGraph {
+        let mut node = Vector::<u32>::with_capacity(ns);
+        for _ in 0..ns {
+            node.push(ob::NONE32);
+        }
+        return CallGraph {
+            node: node,
+            of: Vector::<u32>::new(),
+            size: Vector::<u64>::new(),
+            cs: Vector::<OrderCall>::new(),
+        };
+    }
+
+    /// A call record of section `from` (of `fs` bytes) to section `to` (`ts` bytes), weight `w`.
+    pub(package) fn call(self: &mut Self, from: u32, fs: u64, to: u32, ts: u64, w: u32) {
+        for (x, z) in [(from, fs), (to, ts)] {
+            if self.node[x as usize] == ob::NONE32 {
+                let n = self.of.len() as u32;
+                self.node[x as usize] = n;
+                self.of.push(x);
+                self.size.push(z);
+            }
+        }
+        self.cs.push(OrderCall { from: self.node[from as usize], to: self.node[to as usize], w: w });
+    }
+
+    /// Whether a record names input section `s`.
+    pub(package) const fn named(self: &Self, s: usize) bool {
+        return self.node[s] != ob::NONE32;
+    }
+
+    /// The input sections the records name, in the order of the calls between them (`order`).
+    pub(package) fn sections(self: &Self) Vector<u32> {
+        let ord = order(&self.size, &self.cs);
+        let mut out = Vector::<u32>::with_capacity(ord.len());
+        for i in 0..ord.len() {
+            out.push(self.of[ord[i] as usize]);
+        }
+        return out;
+    }
+}
+
+/// The input sections `0 .. text.len()` in their order, but those of `text` in the order of `placed` (each
+/// of them once).
+pub(package) fn place_seq(text: &Vector<bool>, placed: &Vector<u32>) Vector<u32> {
+    let mut seq = Vector::<u32>::with_capacity(text.len());
+    let mut k: usize = 0;
+    for s in 0..text.len() {
+        if text[s] {
+            seq.push(placed[k]);
+            k += 1;
+        } else {
+            seq.push(s as u32);
+        }
+    }
+    return seq;
+}
+
+// The most bytes a cluster of `order` grows to, and how many times its density (runs per byte) may fall
+// when a section joins it (LLD's call graph sort's).
+const ORDER_CLUSTER: u64 = 1 << 20;
+const ORDER_DENSITY: u64 = 8;
+// The runs `order` counts a section at most.
+const ORDER_RUNS_MAX: u64 = 1 << 62;
+
+/// The order of the code sections of sizes `size` by the calls `cs` between them, after Ottoni and Chen's
+/// C3 (LLD's call graph sort): how often each section runs is estimated first (`runs`); then each section,
+/// the most run first, joins the end of the cluster of its heaviest caller (the runs it brings) while that
+/// cluster stays at most ORDER_CLUSTER bytes and its density falls less than ORDER_DENSITY times; the
+/// clusters follow each other, the densest first, and keep their sections' order. The sections in that
+/// order; ties go to the lower index.
+pub(package) fn order(size: &Vector<u64>, cs: &Vector<OrderCall>) Vector<u32> {
+    let n = size.len();
+    let r = runs(n, cs);
+    // The heaviest caller of each section, ties to the first call.
+    let mut pred = Vector::<u32>::with_capacity(n);
+    for _ in 0..n {
+        pred.push(ob::NONE32);
+    }
+    let mut best = Vector::<u128>::new();
+    best.resize_default(n);
+    for k in 0..cs.len() {
+        let c = cs[k];
+        let w = r[c.from as usize] as u128 * c.w;
+        if c.from != c.to && w > best[c.to as usize] {
+            best[c.to as usize] = w;
+            pred[c.to as usize] = c.from;
+        }
+    }
+    // Clusters: a union-find forest (`up`), each root's sections as a list (`head`, `tail`, `next`), its
+    // runs and bytes.
+    let mut up = Vector::<u32>::with_capacity(n);
+    let mut head = Vector::<u32>::with_capacity(n);
+    let mut tail = Vector::<u32>::with_capacity(n);
+    let mut next = Vector::<u32>::with_capacity(n);
+    for _ in 0..n {
+        next.push(ob::NONE32);
+    }
+    let mut cw = Vector::<u64>::with_capacity(n);
+    let mut cb = Vector::<u64>::with_capacity(n);
+    for v in 0..n {
+        up.push(v as u32);
+        head.push(v as u32);
+        tail.push(v as u32);
+        cw.push(r[v]);
+        cb.push(size[v].max(1));
+    }
+    let mut by = Vector::<u128>::with_capacity(n);
+    for v in 0..n {
+        by.push((ORDER_RUNS_MAX - r[v]) as u128 << 64 | v as u64);
+    }
+    by.sort();
+    for i in 0..n {
+        let v = by[i] as u32;
+        let u = pred[v as usize];
+        if u == ob::NONE32 {
+            continue;
+        }
+        let cu = order_root(&mut up, u);
+        let cv = order_root(&mut up, v);
+        if cu == cv || cb[cu as usize] + cb[cv as usize] > ORDER_CLUSTER {
+            continue;
+        }
+        let (wu, bu) = (cw[cu as usize] as u128, cb[cu as usize] as u128);
+        let (wv, bv) = (cw[cv as usize] as u128, cb[cv as usize] as u128);
+        // The joined density, against the caller's cluster's: (wu + wv) / (bu + bv) < wu / bu / 8.
+        if (wu + wv) * bu * ORDER_DENSITY < wu * (bu + bv) {
+            continue;
+        }
+        up[cv as usize] = cu;
+        next[tail[cu as usize] as usize] = head[cv as usize];
+        tail[cu as usize] = tail[cv as usize];
+        cw[cu as usize] = if wu + wv > ORDER_RUNS_MAX {
+            ORDER_RUNS_MAX
+        } else {
+            (wu + wv) as u64
+        };
+        cb[cu as usize] = (bu + bv) as u64;
+    }
+    let mut roots = Vector::<u32>::new();
+    for v in 0..n {
+        if up[v] == v as u32 {
+            roots.push(v as u32);
+        }
+    }
+    roots.as_mut_slice().sort_stable_by(
+        |x: &u32, y: &u32| {
+            // Density by cross products: runs below 2^62, bytes below 2^32 a cluster's past ORDER_CLUSTER.
+            let dx = cw[(*x) as usize] as u128 * cb[(*y) as usize];
+            let dy = cw[(*y) as usize] as u128 * cb[(*x) as usize];
+            if dx > dy {
+                return -1;
+            }
+            return if dx < dy {
+                1
+            } else {
+                0
+            };
+        },
+    );
+    let mut out = Vector::<u32>::with_capacity(n);
+    for i in 0..roots.len() {
+        let mut v = head[roots[i] as usize];
+        // Each step passes one section of the cluster: at most n steps in all.
+        while v != ob::NONE32 {
+            out.push(v);
+            v = next[v as usize];
+        }
+    }
+    return out;
+}
+
+// The root of section `v`'s cluster in `order`'s forest `up`, the path to it shortened.
+const fn order_root(up: &mut Vector<u32>, v: u32) u32 {
+    let mut r = v;
+    // Each step climbs one level: at most the forest's height.
+    while up[r as usize] != r {
+        r = up[r as usize];
+    }
+    let mut x = v;
+    while up[x as usize] != r {
+        let nx = up[x as usize];
+        up[x as usize] = r;
+        x = nx;
+    }
+    return r;
+}
+
+// How often each of the `n` sections runs, in `ob::CALL_UNIT`s, from the calls `cs`: once, plus for each
+// call into it the caller's runs by the call's weight, the callers first. The sections that call each other
+// in a cycle (a strongly connected component, Tarjan's) are counted together: the calls between them bring
+// nothing. At most ORDER_RUNS_MAX.
+fn runs(n: usize, cs: &Vector<OrderCall>) Vector<u64> {
+    // The calls by caller and by callee.
+    let mut of = Vector::<u32>::new();
+    of.resize_default(n + 1);
+    let mut inf = Vector::<u32>::new();
+    inf.resize_default(n + 1);
+    for k in 0..cs.len() {
+        of[cs[k].from as usize + 1] += 1;
+        inf[cs[k].to as usize + 1] += 1;
+    }
+    for v in 0..n {
+        of[v + 1] += of[v];
+        inf[v + 1] += inf[v];
+    }
+    let mut outs = Vector::<u32>::new();
+    outs.resize_default(cs.len());
+    let mut ins = Vector::<u32>::new();
+    ins.resize_default(cs.len());
+    let mut fo = of.clone();
+    let mut fi = inf.clone();
+    for k in 0..cs.len() {
+        let c = cs[k];
+        outs[fo[c.from as usize] as usize] = k as u32;
+        fo[c.from as usize] += 1;
+        ins[fi[c.to as usize] as usize] = k as u32;
+        fi[c.to as usize] += 1;
+    }
+    // Tarjan's components without recursion: `comp` per section, `done` the sections as their components
+    // complete (callees' first).
+    let mut index = Vector::<u32>::with_capacity(n);
+    let mut comp = Vector::<u32>::with_capacity(n);
+    for _ in 0..n {
+        index.push(ob::NONE32);
+        comp.push(ob::NONE32);
+    }
+    let mut low = Vector::<u32>::new();
+    low.resize_default(n);
+    let mut on = Vector::<bool>::new();
+    on.resize_default(n);
+    let mut stk = Vector::<u32>::new();
+    let mut frames = Vector::<(u32, u32)>::new();
+    let mut done = Vector::<u32>::with_capacity(n);
+    let mut t: u32 = 0;
+    let mut nc: u32 = 0;
+    for s in 0..n {
+        if index[s] != ob::NONE32 {
+            continue;
+        }
+        index[s] = t;
+        low[s] = t;
+        t += 1;
+        stk.push(s as u32);
+        on[s] = true;
+        frames.push((s as u32, of[s]));
+        // Each step passes one call or completes one section: at most n + cs.len() steps per root.
+        while frames.len() != 0 {
+            let top = frames.len() - 1;
+            let (v, e) = frames[top];
+            if e < of[v as usize + 1] {
+                frames[top] = (v, e + 1);
+                let w = cs[outs[e as usize] as usize].to;
+                if index[w as usize] == ob::NONE32 {
+                    index[w as usize] = t;
+                    low[w as usize] = t;
+                    t += 1;
+                    stk.push(w);
+                    on[w as usize] = true;
+                    frames.push((w, of[w as usize]));
+                } else if on[w as usize] {
+                    low[v as usize] = low[v as usize].min(index[w as usize]);
+                }
+                continue;
+            }
+            let _ = frames.pop();
+            if low[v as usize] == index[v as usize] {
+                // Each step pops one section of the component.
+                loop {
+                    let x = stk.pop().unwrap();
+                    on[x as usize] = false;
+                    comp[x as usize] = nc;
+                    done.push(x);
+                    if x == v {
+                        break;
+                    }
+                }
+                nc += 1;
+            }
+            if frames.len() != 0 {
+                let p = frames[frames.len() - 1].0;
+                low[p as usize] = low[p as usize].min(low[v as usize]);
+            }
+        }
+    }
+    // The components in reverse: every caller outside a section's component is counted before it.
+    let mut r = Vector::<u64>::with_capacity(n);
+    for _ in 0..n {
+        r.push(ob::CALL_UNIT);
+    }
+    let mut i = done.len();
+    // Each step counts one section.
+    while i != 0 {
+        i -= 1;
+        let v = done[i] as usize;
+        let mut x = ob::CALL_UNIT as u128;
+        for j in inf[v]..inf[v + 1] {
+            let c = cs[ins[j as usize] as usize];
+            if comp[c.from as usize] != comp[v] {
+                x += r[c.from as usize] as u128 * c.w / ob::CALL_UNIT;
+            }
+        }
+        r[v] = if x > ORDER_RUNS_MAX {
+            ORDER_RUNS_MAX
+        } else {
+            x as u64
+        };
+    }
+    return r;
+}

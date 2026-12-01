@@ -5,7 +5,8 @@
 // `-fdata-sections` the code and the variables split at their symbols into COMDAT sections, as clang's
 // are, each function's `.xdata` and `.pdata` associative to its code. Thread-local variables, all with their bytes,
 // go to `.tls$`, which the linker merges into the image's `.tls` (native TLS, as clang and gcc 16
-// built with it place them).
+// built with it place them). The calls between functions (`ob::OCall`) go to `ob::CALLS_COFF`, which the
+// link reads and removes.
 import codegen::obj as ob;
 import target::x64 as x;
 import ast::ast as ast;
@@ -13,7 +14,10 @@ import ast::ast as ast;
 pub(package) const SCN_CODE: u32 = 0x20;
 const SCN_DATA: u32 = 0x40;
 const SCN_BSS: u32 = 0x80;
+pub(package) const SCN_LNK_INFO: u32 = 0x200;
+pub(package) const SCN_LNK_REMOVE: u32 = 0x800;
 pub(package) const SCN_LNK_COMDAT: u32 = 0x1000;
+const SCN_ALIGN_4: u32 = 0x00300000;
 pub(package) const SCN_NRELOC_OVFL: u32 = 0x01000000;
 pub(package) const SCN_DISCARDABLE: u32 = 0x02000000;
 pub(package) const SCN_EXEC: u32 = 0x20000000;
@@ -33,10 +37,11 @@ const SEL_ANY: u32 = 2;
 const SEL_ASSOCIATIVE: u32 = 5;
 
 // What a section of the file holds: a part of the object's sections, a frame's UNWIND_INFO (`.xdata`) or
-// function table entry (`.pdata`), or every frame's (`q` NONE32).
+// function table entry (`.pdata`), or every frame's (`q` NONE32), or the calls (`ob::CALLS_COFF`).
 const CS_PART: u8 = 0;
 const CS_XDATA: u8 = 1;
 const CS_PDATA: u8 = 2;
+const CS_CALLS: u8 = 3;
 
 // A section of the file: what it holds (`kind`, the part or frame `q`), its flags, size and relocation count;
 // a COMDAT one's selection and, associative, the section number it goes with; where its bytes and its
@@ -62,6 +67,9 @@ fn csec_name<'a>(o: &'a ob::Obj, parts: &Vector<ob::Part>, s: CSec) str<'a> {
     }
     if s.kind == CS_PDATA {
         return ".pdata";
+    }
+    if s.kind == CS_CALLS {
+        return ob::CALLS_COFF;
     }
     let k = parts[s.q as usize].k;
     if k >= ob::S_COUNT {
@@ -320,6 +328,21 @@ pub(package) fn write(o: &ob::Obj, split: u8, out: &mut Vector<u8>) {
         fxs.push(secs.len() as u32 - 1);
         fps.push(secs.len() as u32);
     }
+    if o.calls.len() != 0 {
+        secs.push(
+            CSec {
+                kind: CS_CALLS,
+                q: ob::NONE32,
+                flags: SCN_LNK_INFO | SCN_LNK_REMOVE | SCN_ALIGN_4,
+                size: 12 * o.calls.len() as u64,
+                nrel: 0,
+                sel: 0,
+                assoc: 0,
+                raw: 0,
+                rat: 0,
+            },
+        );
+    }
     // Symbol table indexes: a section symbol (with its auxiliary entry) per file section, then the
     // object's symbols: in their order, or with the sections split each part's first one before its
     // others, as a COMDAT section's symbol is the first that names it.
@@ -465,6 +488,13 @@ pub(package) fn write(o: &ob::Obj, split: u8, out: &mut Vector<u8>) {
                     REL_REL32
                 };
                 put_rel(out, (rl.off as u64 - pt.lo) as u32, symix[rl.sym as usize], ty);
+            }
+        } else if s.kind == CS_CALLS {
+            for c in 0..o.calls.len() {
+                let x = o.calls[c];
+                ob::w32(out, symix[x.from as usize]);
+                ob::w32(out, symix[x.to as usize]);
+                ob::w32(out, x.w);
             }
         } else if s.kind == CS_XDATA {
             let (f0, f1) = if s.q == ob::NONE32 {

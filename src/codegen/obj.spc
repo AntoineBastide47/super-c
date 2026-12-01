@@ -144,6 +144,25 @@ pub(package) struct OFunc {
     pub(package) body: u32,
 }
 
+/// The calls of function `from` to symbol `to`, weighed by how often they run for one entry into `from`
+/// (`CALL_UNIT` per run, a static estimate): the link places a function near the callers that call it most
+/// (`link::util::order`).
+pub(package) struct OCall {
+    pub(package) from: u32,
+    pub(package) to: u32,
+    pub(package) w: u32,
+}
+
+/// An `OCall` weight of a call that runs once per entry into its caller.
+pub(package) const CALL_UNIT: u32 = 16;
+
+/// The section of the `OCall` records, which the link reads and drops: per record the format's symbol
+/// index of the caller and of the callee and the weight, 32-bit little-endian each. Mach-O's is a debug
+/// section of segment `__DWARF`.
+pub(package) const CALLS_ELF: str = ".sc.calls";
+pub(package) const CALLS_MACHO: str = "__sc_calls";
+pub(package) const CALLS_COFF: str = ".sc_calls";
+
 /// A 32-bit offset into the section that defines the symbol (a debug section's start), plus the addend:
 /// the format resolves it (Mach-O), or relocates it against the section (ELF, COFF).
 pub(package) const R_SECOFF32: u8 = 200;
@@ -187,6 +206,7 @@ pub(package) struct Obj {
     pub(package) cfi: Vector<u8>,
     pub(package) lines: Vector<OLine>,
     pub(package) funcs: Vector<OFunc>, // with debug information, every function
+    pub(package) calls: Vector<OCall>, // with functions in sections of their own, each caller's callees
     pub(package) names: nm::Names,
     sym_of: Vector<u32>, // per name id, its symbol plus 1 (0: none)
     /// The byte that pads code sections between functions: x86-64's `int3` (0xCC), so that the processor
@@ -204,6 +224,7 @@ extend Obj {
             cfi: Vector::<u8>::new(),
             lines: Vector::<OLine>::new(),
             funcs: Vector::<OFunc>::new(),
+            calls: Vector::<OCall>::new(),
             names: nm::Names::with_capacity(1 << 12, 1 << 8),
             sym_of: Vector::<u32>::new(),
             code_fill: 0,

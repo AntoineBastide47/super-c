@@ -311,6 +311,7 @@ struct L {
     pub(package) lgot_slot: Map<u32, u32>, // input symbol -> its `lgot` slot
     pub(package) tls_keys: Vector<u64>, // a shared library's thread-local GOT slots (after `lgot`): their symbols
     pub(package) tls_slot: Map<u64, u32>, // symbol key (`tls_key`) -> slot
+    pub(package) seq: Vector<u32>, // the input sections in the order the layout places them (`code_order`)
     pub(package) err: String,
 }
 
@@ -372,6 +373,7 @@ pub(package) fn link(o: &Opts, err: &mut String) bool {
         lgot_slot: Map::<u32, u32>::new(),
         tls_keys: Vector::<u64>::new(),
         tls_slot: Map::<u64, u32>::new(),
+        seq: Vector::<u32>::new(),
         err: String::new(),
     };
     let mut blob = Vector::<u8>::new();
@@ -1882,7 +1884,9 @@ fn layout(l: &mut L, o: &Opts, b: []u8) {
     // The last input's output section and its name: the next input of that name joins it.
     let mut prev = String::new();
     let mut prev_o = NONE;
-    for s in 0..l.secs.len() {
+    l.seq = code_order(l, b);
+    for i in 0..l.seq.len() {
+        let s = l.seq[i] as usize;
         let sc = l.secs[s];
         if !kept(l, sc) || l.sn.spell(sc.name) == ".note.GNU-stack" {
             continue;
@@ -2036,6 +2040,60 @@ fn layout(l: &mut L, o: &Opts, b: []u8) {
     }
 }
 
+// The order the layout places the input sections in (`L.seq`): their input order, but the code that goes
+// to `.text` in the order of the calls between the functions (`lu::order`, from the objects' `ob::CALLS_ELF`
+// records): `.text.hot` first, then the called and calling functions, then the others in input order,
+// `.text.unlikely` last.
+fn code_order(l: &L, b: []u8) Vector<u32> {
+    let ns = l.secs.len();
+    // Per section, whether it is code of `.text`.
+    let mut text = Vector::<bool>::with_capacity(ns);
+    for s in 0..ns {
+        let sc = l.secs[s];
+        text.push(kept(l, sc) && (sc.flags & SHF_EXECINSTR) != 0 && l.sn.spell(sc.name).starts_with(".text"));
+    }
+    let mut g = lu::CallGraph::new(ns);
+    for s in 0..ns {
+        let sc = l.secs[s];
+        if sc.ty != SHT_PROGBITS || l.sn.spell(sc.name) != ob::CALLS_ELF {
+            continue;
+        }
+        let f = l.files[sc.file as usize];
+        for e in 0..(sc.size / 12) as usize {
+            let at = sc.off + 12 * e;
+            let from = def_section(l, f.sym0 + lu::r32(b, at));
+            let to = def_section(l, f.sym0 + lu::r32(b, at + 4));
+            if from != NONE32 && to != NONE32 && text[from as usize] && text[to as usize] {
+                g.call(from, l.secs[from as usize].size, to, l.secs[to as usize].size, lu::r32(b, at + 8));
+            }
+        }
+    }
+    let ord = g.sections();
+    let mut placed = Vector::<u32>::new();
+    for cl in 0..3u32 {
+        for i in 0..ord.len() {
+            if text_class(l.sn.spell(l.secs[ord[i] as usize].name)) == cl {
+                placed.push(ord[i]);
+            }
+        }
+        for s in 0..ns {
+            if text[s] && !g.named(s) && text_class(l.sn.spell(l.secs[s].name)) == cl {
+                placed.push(s as u32);
+            }
+        }
+    }
+    return lu::place_seq(&text, &placed);
+}
+
+// The class of a section of code by its name: 0 `.text.hot`, 2 `.text.unlikely` (each with `.` and a
+// function's name or alone), 1 another.
+const fn text_class(n: str) u32 {
+    if n == ".text.hot" || n.starts_with(".text.hot.") {
+        return 0;
+    }
+    return ast::pick(n == ".text.unlikely" || n.starts_with(".text.unlikely."), 2u32, 1u32);
+}
+
 // The input sections of output section `q`, whose address is `addr`, placed again in their order, each
 // one of arm64 code moved forward off a page boundary that would fall inside a short function or loop of
 // it, and one that fits a 64-byte line into one line (`lu::keep_pad`): the bytes between two functions
@@ -2048,7 +2106,8 @@ fn keep_code(l: &mut L, b: []u8, q: u32, addr: u64) u64 {
     }
     // The bytes the sections before the one at hand moved by.
     let mut moved: u64 = 0;
-    for s in 0..l.secs.len() {
+    for i in 0..l.seq.len() {
+        let s = l.seq[i] as usize;
         let sc = l.secs[s];
         if sc.out != q {
             continue;

@@ -204,6 +204,16 @@ pub(package) fn write(o: &mut ob::Obj, out: &mut Vector<u8>) {
             o.reloc(cu, a::R_ABS64, at, fr.sym, fr.off);
         }
     }
+    // The calls between functions (`ob::OCall`), which no image keeps (a debug section): their symbols'
+    // numbers once known.
+    let mut cg = ob::NOSEC;
+    if o.calls.len() != 0 {
+        cg = o.own_section(format("__DWARF,{},regular,debug", ob::CALLS_MACHO).as_str());
+        let _ = o.align(cg, 2);
+        let mut z = Vector::<u8>::new();
+        z.resize_default(12 * o.calls.len());
+        o.put(cg, &z);
+    }
     // Thread-local variables: the descriptors section, the variable symbols moved onto it, their values
     // under new local symbols.
     let mut tv = Vector::<u8>::new();
@@ -367,6 +377,19 @@ pub(package) fn write(o: &mut ob::Obj, out: &mut Vector<u8>) {
     symix.resize_default(o.syms.len());
     for i in 0..order.len() {
         symix[order[i] as usize] = i as u32;
+    }
+    if cg != ob::NOSEC {
+        let mut z = Vector::<u8>::with_capacity(12 * o.calls.len());
+        for c in 0..o.calls.len() {
+            let x = o.calls[c];
+            ob::w32(&mut z, symix[x.from as usize]);
+            ob::w32(&mut z, symix[x.to as usize]);
+            ob::w32(&mut z, x.w);
+        }
+        let cb = o.secs.index_mut(cg as usize);
+        for j in 0..z.len() {
+            cb.bytes[j] = z[j];
+        }
     }
     let reloc_start = data_start + filesz + 7 & ~7u64;
     relbytes.reserve_exact(8 * (o.rels.len() + tv_rel.len()));

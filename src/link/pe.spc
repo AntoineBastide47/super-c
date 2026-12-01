@@ -314,7 +314,7 @@ fn run(l: &mut L, o: &Opts, blob: &mut Vector<u8>) bool {
     if o.gc {
         collect(l, b, main, o.fold, o.jobs);
     }
-    layout(l, o);
+    layout(l, o, b);
     let mut img = Vector::<u8>::new();
     img.resize_default(file_end(l) as usize);
     if !apply(l, b, &mut img, o.jobs) {
@@ -1330,7 +1330,7 @@ fn grow(l: &mut L, o: u32, size: u64, align: u64) u64 {
     return at;
 }
 
-fn layout(l: &mut L, o: &Opts) {
+fn layout(l: &mut L, o: &Opts, b: []u8) {
     // The fixed order: code, read-only data, data, zero-filled data, imports, thread-local templates, the
     // exception table; then the rest, the base relocations and the debug sections.
     l.o_text = out_section(l, ".text", out_flags(".text"));
@@ -1341,8 +1341,10 @@ fn layout(l: &mut L, o: &Opts) {
     l.o_tls = out_section(l, ".tls", out_flags(".tls"));
     l.o_pdata = out_section(l, ".pdata", out_flags(".pdata"));
     l.entry_at = grow(l, l.o_text, ENTRY_SIZE, 16);
-    // The inputs, each output section's in name order (grouped sections by their suffix), stably.
-    let mut keyed = Vector::<(String, u32)>::new();
+    // The inputs, each output section's in name order (grouped sections by their suffix), then the code in
+    // the order of the calls between the functions (`code_rank`), else stably.
+    let rank = code_rank(l, b);
+    let mut keyed = Vector::<(String, u64, u32)>::new();
     for s in 0..l.secs.len() {
         let sc = l.secs[s];
         if (sc.flags & (SCN_LNK_INFO | SCN_LNK_REMOVE)) != 0 || sc.size == 0 {
@@ -1352,7 +1354,7 @@ fn layout(l: &mut L, o: &Opts) {
         if o.strip && n.starts_with(".debug_") {
             continue;
         }
-        keyed.push((init_key(n), s as u32));
+        keyed.push((init_key(n), rank[s], s as u32));
     }
     keyed.sort();
     let mut xc_first = true;
@@ -1361,7 +1363,7 @@ fn layout(l: &mut L, o: &Opts) {
     let mut prev_o = NONE;
     let mut prev = "";
     for i in 0..keyed.len() {
-        let s = keyed[i].1;
+        let s = keyed[i].2;
         let sc = l.secs[s as usize];
         let n = keyed[i].0.as_str();
         let on = out_name(n, sc.flags);
@@ -1517,6 +1519,46 @@ fn layout(l: &mut L, o: &Opts) {
             ms.at = c.at;
         }
     }
+}
+
+// Per input section, its place among the sections of its name (`layout`): the code the objects'
+// `ob::CALLS_COFF` records name in the order of the calls between the functions (`lu::order`), then the
+// others in input order.
+fn code_rank(l: &L, b: []u8) Vector<u64> {
+    let ns = l.secs.len();
+    // Per section, whether it is code the image keeps.
+    let mut text = Vector::<bool>::with_capacity(ns);
+    for s in 0..ns {
+        let sc = l.secs[s];
+        text.push((sc.flags & SCN_CODE) != 0 && (sc.flags & (SCN_LNK_INFO | SCN_LNK_REMOVE)) == 0 && sc.fold == NONE);
+    }
+    let mut g = lu::CallGraph::new(ns);
+    for s in 0..ns {
+        let sc = l.secs[s];
+        if (sc.flags & SCN_LNK_REMOVE) == 0 || l.sn.spell(sc.name) != ob::CALLS_COFF {
+            continue;
+        }
+        let f = l.files[sc.file as usize];
+        for e in 0..(sc.size / 12) as usize {
+            let at = sc.off + 12 * e;
+            let kf = f.sym0 + lu::r32(b, at);
+            let kt = f.sym0 + lu::r32(b, at + 4);
+            let from = def_sec(l, kf, gof(l, kf));
+            let to = def_sec(l, kt, gof(l, kt));
+            if from != NONE && to != NONE && text[from as usize] && text[to as usize] {
+                g.call(from, l.secs[from as usize].size, to, l.secs[to as usize].size, lu::r32(b, at + 8));
+            }
+        }
+    }
+    let ord = g.sections();
+    let mut rank = Vector::<u64>::with_capacity(ns);
+    for s in 0..ns {
+        rank.push(ord.len() as u64 + s as u64);
+    }
+    for i in 0..ord.len() {
+        rank[ord[i] as usize] = i as u64;
+    }
+    return rank;
 }
 
 // The layout key of input section `n`: its name, but GCC's constructor tables join the initializers

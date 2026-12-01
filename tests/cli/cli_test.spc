@@ -8108,6 +8108,35 @@ fn main() i32 {
     assert(c.ok() && c.out_shows("no format arguments") && c.out_shows("120"), "the C program prints both lines");
 }
 
+// A `UInt<128>` whose width an expression of a generic's parameters gives (`f128`'s significand) is C's
+// `unsigned __int128` in its methods' definitions as in their calls (`Mangler::c128_kind`): the C tree
+// compiles and computes the native result.
+@test
+fn a_folded_128_bit_width_is_cs_int128_in_every_signature() {
+    let p = cli::proj_new();
+    p.mkfile("build.toml", "bin = \"app\"\nroot = \"src/main.spc\"\n");
+    p.mkfile(
+        "src/main.spc",
+        M"(import std::float as fl;
+fn main() i32 {
+    let mut a = fl::f128::from_f64(1.5);
+    for i in 0..10u32 {
+        a = a * fl::f128::from_f64(3.25) + fl::f128::from_f64(i as f64);
+    }
+    return (a.sqrt().to_f64() as i32) % 251;
+}
+)",
+    );
+    let root = p.dir();
+    assert(cli::superc_in(root, "run").exit == 221, "the native program");
+    if !cli::has_cc() {
+        return; // the C compiler builds the C tree
+    }
+    assert(cli::superc_in(root, "build --emit-c").ok(), "the C tree");
+    assert(p.cc_build_plain("").ok(), "the C tree compiles");
+    assert(p.run_bin_env("").exit == 221, "the C program computes the native result");
+}
+
 // An array length an instance folds out of range is an error at the instance: the length as written, the
 // bindings it folded with, and the site that demanded the instance. A concrete type that holds such a
 // length is reported where it is used. No C is emitted for it and no internal refusal follows. `f` takes

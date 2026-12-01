@@ -2773,14 +2773,16 @@ extend Mangler {
         if it.n != 1 {
             return 0;
         }
-        // The width as the instance binds it: in a generic body's instance, through the substitution.
+        // The width as the instance binds it: in a generic body's instance, through the substitution, and an
+        // expression of a generic's parameters (`UInt<{F + 1}>`) folded as the instance's name folds it.
         let mut wm = m;
         let mut wt = it.args[0];
         if unsafe (*a).type_at(wt).kind != TypeKind::TYPE_CONST && !self.resolve(m, it.args[0], &mut wm, &mut wt) {
             return 0;
         }
-        let w = *unsafe (*self.p().module_ast_const(wm)).type_at(wt);
-        if w.kind != TypeKind::TYPE_CONST || w.cval() != 128 {
+        let mut w: i64 = 0;
+        let mut wbt = BuiltinType::BT_COUNT;
+        if !self.fold_cval_at(wm, wt, &mut w, &mut wbt, self.subs.len()) || w != 128 {
             return 0;
         }
         let pth = self.p().modules.at(it.module as usize).path.as_str();

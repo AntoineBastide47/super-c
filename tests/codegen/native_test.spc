@@ -10,6 +10,7 @@ import target::aapcs64 as aa;
 import target::sysv as sv;
 import target::wasmabi as wa;
 import codegen::abi as ab;
+import codegen::obj as ob;
 import tests::cli_harness as cli;
 import std::platform::fs;
 import std::platform::process;
@@ -28,8 +29,8 @@ import std::cpu::detect;
 // multiply-add (`Package.fma`: x86-64's FMA3); x86-64's `lzcnt` (`Package.lzcnt`); loops at 16-byte
 // boundaries in functions placed by their lines (`Package.align_loops`, `Package.fit_lines`); arm64's
 // FEAT_CSSC (`Cpu.cssc`); x86-64's BMI1, BMI2 and MOVBE together (`Cpu.bmi1`, `Cpu.bmi2`, `Cpu.movbe`);
-// the dot products of bytes and of signed 2-byte lanes (`Cpu.vec_dot`); and arm64's SVE predicates
-// (`Cpu.vpred`).
+// the dot products of bytes and of signed 2-byte lanes (`Cpu.vec_dot`); arm64's SVE predicates
+// (`Cpu.vpred`); and functions in sections of their own (`Package.split`).
 const TAIL: u32 = 1;
 const WIDE: u32 = 2;
 const HALF: u32 = 4;
@@ -52,6 +53,7 @@ const DIT: u32 = 262144;
 const CSSC_RT: u32 = 524288;
 const V3_RT: u32 = 1048576;
 const VPRED: u32 = 2097152;
+const SPLIT: u32 = 4194304;
 
 // Compile LIR `text` natively on the host, link it with C `driver` and run it; the exit code, or -1 when
 // a step failed (the failure on stderr). 0 on a host without a native backend.
@@ -381,6 +383,11 @@ fn object_of(text: str, os: i32, isa: i32, opts: u32, obj: &mut Vector<u8>) bool
     p.cpu.popcnt = (opts & POPCNT) != 0;
     p.cpu.lzcnt = (opts & LZCNT) != 0;
     p.align_loops = (opts & LINES) != 0;
+    p.split = if (opts & SPLIT) != 0 {
+        ob::SPLIT_FUNCS
+    } else {
+        0u8
+    };
     p.fit_lines = p.align_loops;
     // The lanes the target counts and swaps in registers, as a build sets them (`CEmit`): with AVX-512 also
     // the leading zeros of 4- and 8-byte lanes (CD and VL).
@@ -4767,6 +4774,226 @@ int main(void) {
         assert_eq(run_native(lir, drv), 0);
         assert_eq(run_wasm(lir, drv), 0);
     }
+}
+
+// A loop's back edge copies its step (`i * i` reads `i` after `i + 1`) and its compare reads neither copy's
+// register: the compare moves past the copy (`adjoin`), next to its branch, on arm64 and x86-64. It gives the
+// C results.
+@test
+fn a_compare_moves_past_the_edge_copies_to_its_branch() {
+    let lir = M"(lir ptr 8
+sym @sumsq fn global
+fn @sumsq
+  sig (i64) -> i64
+b0(v0: i64):
+  v1 = iconst.i64 0
+  v2 = iconst.i64 1
+  jmp b1(v1, v1)
+b1(v3: i64, v4: i64):
+  v5 = add.i64 v3, v2
+  v6 = mul.i64 v3, v3
+  v7 = add.i64 v4, v6
+  v8 = icmp.ult v5, v0
+  br v8, b1(v5, v7), b2
+b2:
+  ret v7
+)";
+    let mut obj = Vector::<u8>::new();
+    assert(object_of(lir, tgt::axis_index("linux", false), tgt::axis_index("aarch64", true), 0, &mut obj), "the object");
+    let (off, size) = elf_text(&obj);
+    let mut conds: u32 = 0;
+    for w in 1..size / 4 {
+        if (le_at(&obj, off + w * 4, 4) as u32 & 0xFF000010) == 0x54000000 {
+            conds += 1;
+            // `cmp` of two registers, either width.
+            assert_eq(le_at(&obj, off + w * 4 - 4, 4) as u32 & 0x7F20001F, 0x6B00001F);
+        }
+    }
+    assert_eq(conds, 1);
+    obj.truncate(0);
+    assert(
+        object_of(lir, tgt::axis_index("linux", false), tgt::axis_index("x86_64", true), 0, &mut obj),
+        "the x86-64 object",
+    );
+    // `mov rax, rcx; cmp rcx, rdi; jb`: the copy of the step, then the compare and its jump.
+    let xr: [u8; 7] = [0x48, 0x89, 0xC8, 0x48, 0x39, 0xF9, 0x72];
+    assert(holds(&obj, xr[0..7]), "the compare next to its jump");
+    let drv = M"(#include <stdint.h>
+uint64_t sumsq(uint64_t);
+int main(void) {
+  for (uint64_t n = 0; n < 50; n++) {
+    uint64_t s = 0;
+    for (uint64_t i = 0; i == 0 || i < n; i++) s += i * i;
+    if (sumsq(n) != s) return 1;
+  }
+  return 0;
+}
+)";
+    if cli::has_cc() {
+        assert_eq(run_native(lir, drv), 0);
+        assert_eq(run_wasm(lir, drv), 0);
+    }
+}
+
+// A function's calls weigh how often their blocks run per entry (`place::calls_of`, `ob::CALL_UNIT` per
+// run, `lv::Live::frequencies`' estimate): the call in the loop's header eight times, the one after the
+// loop half a time (the header's two edges share its runs, and the one that leaves the loop brings eight
+// times less). Each object format carries
+// the records in its section the link reads and drops (`ob::CALLS_ELF`, `ob::CALLS_MACHO`, `ob::CALLS_COFF`),
+// with the format's symbol numbers; without functions in sections of their own, none.
+@test
+fn an_objects_calls_weigh_their_blocks_runs() {
+    let lir = M"(lir ptr 8
+sym @f fn global
+sym @g fn global
+sym @h fn global
+fn @f
+  sig (i64) -> i64
+b0(v0: i64):
+  v1 = iconst.i64 0
+  v2 = iconst.i64 1
+  jmp b1(v1, v1)
+b1(v3: i64, v4: i64):
+  v5 = call.i64 @g(v3) : (i64) -> i64
+  v6 = add.i64 v4, v5
+  v7 = add.i64 v3, v2
+  v8 = icmp.ult v7, v0
+  br v8, b1(v7, v6), b2
+b2:
+  v9 = call.i64 @h(v6) : (i64) -> i64
+  ret v9
+)";
+    for (os, isa) in [("linux", "aarch64"), ("linux", "x86_64"), ("macos", "aarch64"), ("windows", "x86_64")] {
+        let mut obj = Vector::<u8>::new();
+        assert(object_of(lir, tgt::axis_index(os, false), tgt::axis_index(isa, true), SPLIT, &mut obj), "the object");
+        let (off, size) = calls_section(&obj);
+        assert_eq(size, 24);
+        let (f, g, h) = (sym_named(&obj, "f"), sym_named(&obj, "g"), sym_named(&obj, "h"));
+        assert(f != NONE && g != NONE && h != NONE, "the symbols");
+        assert_eq(le_at(&obj, off, 4) as u32, f);
+        assert_eq(le_at(&obj, off + 4, 4) as u32, g);
+        assert_eq(le_at(&obj, off + 8, 4) as u32, 8 * ob::CALL_UNIT);
+        assert_eq(le_at(&obj, off + 12, 4) as u32, f);
+        assert_eq(le_at(&obj, off + 16, 4) as u32, h);
+        assert_eq(le_at(&obj, off + 20, 4) as u32, ob::CALL_UNIT / 2);
+        obj.truncate(0);
+        assert(object_of(lir, tgt::axis_index(os, false), tgt::axis_index(isa, true), 0, &mut obj), "the object");
+        assert_eq(calls_section(&obj).1, 0);
+    }
+}
+
+// The file offset and size of the call records' section of object `o` (ELF, Mach-O or COFF); size 0 when
+// it has none.
+fn calls_section(o: &Vector<u8>) (usize, usize) {
+    if le_at(o, 0, 4) == 0x464C457F {
+        let shoff = le_at(o, 0x28, 8) as usize;
+        let shsize = le_at(o, 0x3A, 2) as usize;
+        let strs = le_at(o, shoff + le_at(o, 0x3E, 2) as usize * shsize + 0x18, 8) as usize;
+        for k in 0..le_at(o, 0x3C, 2) as usize {
+            let sh = shoff + k * shsize;
+            if cstr_is(o, strs + le_at(o, sh, 4) as usize, ob::CALLS_ELF) {
+                return (le_at(o, sh + 0x18, 8) as usize, le_at(o, sh + 0x20, 8) as usize);
+            }
+        }
+        return (0, 0);
+    }
+    if le_at(o, 0, 4) == 0xFEEDFACF {
+        // The one segment command after the header: its sections, 80 bytes each.
+        for k in 0..le_at(o, 32 + 64, 4) as usize {
+            let sh = 32 + 72 + 80 * k;
+            if cstr_is(o, sh, ob::CALLS_MACHO) && cstr_is(o, sh + 16, "__DWARF") {
+                return (le_at(o, sh + 48, 4) as usize, le_at(o, sh + 40, 8) as usize);
+            }
+        }
+        return (0, 0);
+    }
+    assert_eq(le_at(o, 0, 2), 0x8664);
+    let strs = le_at(o, 8, 4) as usize + 18 * le_at(o, 12, 4) as usize;
+    for k in 0..le_at(o, 2, 2) as usize {
+        let sh = 20 + 40 * k;
+        // A long name: "/" and its offset in the string table, in decimal.
+        if o[sh] == b'/' {
+            let mut v: usize = 0;
+            let mut i = sh + 1;
+            while i < sh + 8 && o[i] >= b'0' && o[i] <= b'9' {
+                v = v * 10 + (o[i] - b'0') as usize;
+                i += 1;
+            }
+            if cstr_is(o, strs + v, ob::CALLS_COFF) {
+                return (le_at(o, sh + 20, 4) as usize, le_at(o, sh + 16, 4) as usize);
+            }
+        }
+    }
+    return (0, 0);
+}
+
+// Whether the NUL-terminated name at `at` of `o` is `s`.
+const fn cstr_is(o: &Vector<u8>, at: usize, s: str) bool {
+    for i in 0..s.len() {
+        if at + i >= o.len() || o[at + i] != s.byte_at(i) {
+            return false;
+        }
+    }
+    return at + s.len() < o.len() && o[at + s.len()] == 0;
+}
+
+// The symbol table index of the symbol named `name` (Mach-O: `_name`) of object `o` (ELF, Mach-O or COFF),
+// NONE when it has none.
+const fn sym_named(o: &Vector<u8>, name: str) u32 {
+    if le_at(o, 0, 4) == 0x464C457F {
+        let shoff = le_at(o, 0x28, 8) as usize;
+        let shsize = le_at(o, 0x3A, 2) as usize;
+        for k in 0..le_at(o, 0x3C, 2) as usize {
+            let sh = shoff + k * shsize;
+            if le_at(o, sh + 4, 4) != 2 {
+                continue;
+            }
+            let strs = le_at(o, shoff + le_at(o, sh + 0x28, 4) as usize * shsize + 0x18, 8) as usize;
+            let off = le_at(o, sh + 0x18, 8) as usize;
+            for q in 0..le_at(o, sh + 0x20, 8) as usize / 24 {
+                if cstr_is(o, strs + le_at(o, off + 24 * q, 4) as usize, name) {
+                    return q as u32;
+                }
+            }
+        }
+        return NONE;
+    }
+    if le_at(o, 0, 4) == 0xFEEDFACF {
+        let mut at: usize = 32;
+        for _ in 0..le_at(o, 16, 4) as usize {
+            if le_at(o, at, 4) == 2 {
+                let (symoff, nsyms, stroff) = (
+                    le_at(o, at + 8, 4) as usize,
+                    le_at(o, at + 12, 4) as usize,
+                    le_at(o, at + 16, 4) as usize
+                );
+                for k in 0..nsyms {
+                    let n = stroff + le_at(o, symoff + 16 * k, 4) as usize;
+                    if o[n] == b'_' && cstr_is(o, n + 1, name) {
+                        return k as u32;
+                    }
+                }
+            }
+            at += le_at(o, at + 4, 4) as usize;
+        }
+        return NONE;
+    }
+    let (symtab, nsym) = (le_at(o, 8, 4) as usize, le_at(o, 12, 4) as usize);
+    let mut k: usize = 0;
+    // Each step reads a symbol and skips its auxiliary records.
+    while k < nsym {
+        let y = symtab + 18 * k;
+        let inline = le_at(o, y, 4) != 0;
+        if inline && cstr_is(o, y, name) || !inline && cstr_is(
+            o,
+            symtab + 18 * nsym + le_at(o, y + 4, 4) as usize,
+            name,
+        ) {
+            return k as u32;
+        }
+        k += 1 + o[y + 17] as usize;
+    }
+    return NONE;
 }
 
 // Vectors wider than a register, split into parts (`lir::wide`), move no bytes between memories: `@k`'s

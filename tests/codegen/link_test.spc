@@ -455,6 +455,90 @@ const fn cname<'a>(b: str<'a>, at: usize) str<'a> {
     return b.slice(at, e);
 }
 
+// The order of code by its calls (`lu::order`). Section 1 calls 2 in a loop (8 runs), which calls 4 in a
+// loop; 1 and 0 call 3 once; 1 calls 5 (2,000,000 bytes) once; 4 calls 6 (8192 bytes) once in 16 runs; 0 calls
+// 7, and 7 and 8 call each other in loops. Runs: 4 1168, 2 144, 6 89, 3 48, 5 and 7 32 (8's call brings
+// nothing: one cycle), the others 16. 4 follows 2, 2 follows 1, then 3 (its first heaviest caller); 5 makes
+// the cluster too big, 6 its density more than 8 times smaller; 7 follows 8. The clusters by density:
+// 1's (5.4 runs per byte), 8's (0.38), 6, 0, 5.
+@test
+fn code_follows_the_callers_that_call_it_most() {
+    let mut size = Vector::<u64>::new();
+    for z in [4096u64, 64, 64, 64, 64, 2000000, 8192, 64, 64] {
+        size.push(z);
+    }
+    let mut cs = Vector::<lu::OrderCall>::new();
+    for c in [
+        (1u32, 2u32, 128u32),
+        (2, 4, 128),
+        (1, 3, 16),
+        (0, 3, 16),
+        (1, 5, 16),
+        (4, 6, 1),
+        (0, 7, 16),
+        (7, 8, 128),
+        (8, 7, 128),
+    ] {
+        cs.push(lu::OrderCall { from: c.0, to: c.1, w: c.2 });
+    }
+    let ord = lu::order(&size, &cs);
+    let want: [u32; 9] = [1, 2, 4, 3, 8, 7, 6, 0, 5];
+    assert_eq(ord.len(), 9);
+    for i in 0..9usize {
+        assert_eq(ord[i], want[i]);
+    }
+}
+
+// The link places a function after the caller that calls it most, from the objects' call records
+// (`place::calls_of`, `lu::order`): `main` calls `spin` in a loop and `once` after it, so the image holds
+// `main`, `spin`, `once` in that order, the reverse of the source's.
+const ORDER_MAIN: str = M"(@noinline
+fn spin(x: i64) i64 {
+    return x * 3 + 1;
+}
+
+@noinline
+fn once(x: i64) i64 {
+    return x * 7 - 2;
+}
+
+static mut N: i64 = 1000;
+
+fn main() i32 {
+    let n = unsafe N;
+    let mut s: i64 = 0;
+    for i in 0..n {
+        s += spin(i);
+    }
+    s += once(s);
+    return (s & 1) as i32;
+}
+)";
+
+@test
+fn the_link_places_code_after_its_callers() {
+    let p = cli::proj_new();
+    p.mkfile("main.spc", ORDER_MAIN);
+    let exe = format("{}/order{}", p.dir(), unsafe str::from_cstr(cli::binext()));
+    let a = format("build main.spc -O2 -o \"{}\"", exe.as_str());
+    assert(cli::superc_in(p.dir(), &a).ok(), "the build");
+    let img = loader::read_file(&exe).unwrap();
+    let (mut m, mut sp, mut on) = (Vector::<u64>::new(), Vector::<u64>::new(), Vector::<u64>::new());
+    assert(symbol_addrs(&img, "main", &mut m), "the image has a symbol table");
+    symbol_addrs(&img, "spin", &mut sp);
+    symbol_addrs(&img, "once", &mut on);
+    assert(sp.len() == 1 && on.len() == 1 && m.len() != 0, "the image names each function");
+    // `main` and the C library's or the runtime's entries that hold the name: the program's is before `spin`.
+    let mut before = false;
+    for i in 0..m.len() {
+        before = before || m[i] < sp[0] && sp[0] - m[i] < 256;
+    }
+    assert(before, "main right before spin");
+    assert(sp[0] < on[0], "spin before once");
+    let mut run = format("\"{}\"", exe.as_str());
+    assert_eq(cli::run_with(run.cstr(), null, null, null, ""), 0);
+}
+
 @test
 fn identical_parts_fold_by_their_targets_classes() {
     // Parts 0 and 1 call 2 and 3, which call 0 and 1: two classes of two. Part 4 has 0's bytes but calls 5,

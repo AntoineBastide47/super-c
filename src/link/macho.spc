@@ -281,6 +281,7 @@ struct L {
     pub(package) o_common: u32,
     pub(package) tlv_start: u64, // the thread-local template's image offset
     pub(package) tlv: bool,
+    pub(package) seq: Vector<u32>, // the input sections in the order the layout places them (`code_order`)
     pub(package) err: String,
 }
 
@@ -313,6 +314,7 @@ pub(package) fn link(o: &Opts, err: &mut String) bool {
         o_common: NONE,
         tlv_start: 0,
         tlv: false,
+        seq: Vector::<u32>::new(),
         err: String::new(),
     };
     let mut blob = Vector::<u8>::new();
@@ -1585,7 +1587,9 @@ fn layout(l: &mut L, b: []u8) bool {
     let data = l.sn.intern("__DATA");
     let dconst = l.sn.intern("__DATA_CONST");
     let cnst = l.sn.intern("__const");
-    for s in 0..l.secs.len() {
+    l.seq = code_order(l, b);
+    for i in 0..l.seq.len() {
+        let s = l.seq[i] as usize;
         let sc = l.secs[s];
         if dropped(l, sc) || !sc.live || sc.size == 0 && (sc.flags & S_TYPE) != S_THREAD_LOCAL_VARIABLES {
             continue;
@@ -1797,6 +1801,57 @@ fn layout(l: &mut L, b: []u8) bool {
     return true;
 }
 
+// The order the layout places the input sections in (`L.seq`): their input order, but the live code in
+// the order of the calls between the functions (`lu::order`, from the objects' `__DWARF,ob::CALLS_MACHO`
+// records), then the code no record names in input order.
+fn code_order(l: &L, b: []u8) Vector<u32> {
+    let ns = l.secs.len();
+    let dwarf = l.sn.find("__DWARF");
+    let calls = l.sn.find(ob::CALLS_MACHO);
+    // Per section, whether it is live code.
+    let mut text = Vector::<bool>::with_capacity(ns);
+    for s in 0..ns {
+        let sc = l.secs[s];
+        text.push(sc.live && code(sc) && !dropped(l, sc));
+    }
+    let mut g = lu::CallGraph::new(ns);
+    for s in 0..ns {
+        let sc = l.secs[s];
+        if sc.seg as i64 != dwarf || sc.sect as i64 != calls {
+            continue;
+        }
+        let f = l.files[sc.file as usize];
+        for e in 0..(sc.size / 12) as usize {
+            let at = sc.off + 12 * e;
+            let from = code_part(l, f.sym0 + lu::r32(b, at));
+            let to = code_part(l, f.sym0 + lu::r32(b, at + 4));
+            if from != NONE && to != NONE && text[from as usize] && text[to as usize] {
+                g.call(from, l.secs[from as usize].size, to, l.secs[to as usize].size, lu::r32(b, at + 8));
+            }
+        }
+    }
+    let mut placed = g.sections();
+    for s in 0..ns {
+        if text[s] && !g.named(s) {
+            placed.push(s as u32);
+        }
+    }
+    return lu::place_seq(&text, &placed);
+}
+
+// The input section (a part, when split) that defines symbol `k` (NONE: none).
+const fn code_part(l: &L, k: u32) u32 {
+    let d = defining(l, k);
+    if d == NONE {
+        return NONE;
+    }
+    let y = l.syms[d as usize];
+    if (y.ty & N_TYPE) != N_SECT {
+        return NONE;
+    }
+    return part(l, l.files[y.file as usize].sec0 + y.sect as u32 - 1, y.value);
+}
+
 // The input sections of output section `q`, whose address is `addr`, placed again in their order, each
 // one of code moved forward off a page boundary that would fall inside a short function or loop of it
 // (`lu::keep_pad`): the bytes between two functions never run. The output section's size.
@@ -1804,7 +1859,8 @@ fn keep_code(l: &mut L, b: []u8, q: u32, addr: u64) u64 {
     let mut size = l.osecs[q as usize].size;
     // The bytes the sections before the one at hand moved by.
     let mut moved: u64 = 0;
-    for s in 0..l.secs.len() {
+    for i in 0..l.seq.len() {
+        let s = l.seq[i] as usize;
         let sc = l.secs[s];
         if sc.out != q {
             continue;

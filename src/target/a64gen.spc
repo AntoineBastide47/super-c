@@ -168,6 +168,8 @@ pub(package) struct Gen {
     cur: u32, // the instruction being compiled
     paired: u32, // the last access the one before it took into an `ldp` or `stp` (NONE: none)
     landed: u32, // the code position the last branch `here` patched jumps to (NONE: none)
+    ist: u32, // the code position where the current instruction's code starts
+    ctmp: Vector<u64>, // `place::calls_of`'s scratch
     // The condition value whose flags the block's last test set (a bool's `tst`, `select_op` and
     // `cond_test`; a folded comparison, `folded_cmp`), NONE; the code index and word of the test's last
     // instruction, and the condition on its flags.
@@ -366,6 +368,8 @@ extend Gen {
             cur: 0,
             paired: NONE,
             landed: NONE,
+            ist: 0,
+            ctmp: Vector::<u64>::new(),
             btest_x: NONE,
             btest_at: 0,
             btest_w: 0,
@@ -3837,6 +3841,7 @@ extend Gen {
             if dbg {
                 place::row(&mut self.rows, self.code.len() as u64, b.locs[i as usize]);
             }
+            self.ist = self.code.len() as u32;
             self.begin_inst(i);
             if self.paired != NONE && i <= self.paired {
                 if i == self.paired {
@@ -7550,6 +7555,92 @@ const fn half_conv_of(b: &Body, v: Value) bool {
     return (v & (VPARAM | VFLAG)) == 0 && b.insts[v as usize].op == O_HTOF;
 }
 
+// The words `adjoin` passes a comparison over.
+const ADJOIN_SPAN: u32 = 32;
+// Not a word `adjoin` passes over or moves (`move_writes`, `cmp_reads`).
+const NOT_MOVE: u64 = u64::MAX;
+
+// The general register `r` as a register bit (`move_writes`, `cmp_reads`); none for 31 (the zero register).
+const fn xbit(r: u32) u64 {
+    return ast::pick(r == 31, 0u64, 1u64 << r as u64);
+}
+
+// The vector register `r` as a register bit (`move_writes`, `cmp_reads`).
+const fn vbit(r: u32) u64 {
+    return 1u64 << (32 + r) as u64;
+}
+
+// The registers word `x` writes (`xbit`, `vbit`) when it is a move, a load or a store that reads and writes
+// no flags, no stack pointer and no base register back, and does not read the code's address (`adr`,
+// literal loads): a wide immediate move, a logical, sum or bitfield operation that sets no flags, an access
+// of one register or a pair at an offset, `fmov`, a vector `mov`, `movi` or `dup`. NOT_MOVE for another word.
+const fn move_writes(x: u32) u64 {
+    let rd = x & 31;
+    let sp = rd == 31;
+    if (x & 0x1F800000) == 0x12800000 || (x & 0x1F000000) == 0x0A000000 && (x >> 29 & 3) != 3 || (x & 0x1F800000) == 0x13000000 {
+        return xbit(rd);
+    }
+    if (x & 0x1F800000) == 0x12000000 && (x >> 29 & 3) != 3 || (x & 0x1F000000) == 0x11000000 && (x >> 29 & 1) == 0 {
+        return ast::pick(sp, NOT_MOVE, xbit(rd));
+    }
+    if (x & 0x1F000000) == 0x0B000000 && (x >> 29 & 1) == 0 {
+        // The extended register form's register 31 is the stack pointer.
+        return ast::pick(sp && (x >> 21 & 1) == 1, NOT_MOVE, xbit(rd));
+    }
+    let v = (x >> 26 & 1) == 1;
+    if (x & 0x3B000000) == 0x39000000 || (x & 0x3B200C00) == 0x38200800 || (x & 0x3B200C00) == 0x38000000 {
+        let opc = x >> 22 & 3;
+        // Stores, and PRFM (a 64-bit access of opc 2), write no register.
+        if opc == 0 || v && opc == 2 || !v && opc == 2 && x >> 30 == 3 {
+            return 0;
+        }
+        return ast::pick(v, vbit(rd), xbit(rd));
+    }
+    if (x & 0x3B800000) == 0x29000000 {
+        if (x >> 22 & 1) == 0 {
+            return 0;
+        }
+        let r2 = x >> 10 & 31;
+        return ast::pick(v, vbit(rd) | vbit(r2), xbit(rd) | xbit(r2));
+    }
+    if (x & 0x7F3FFC00) == 0x1E260000 {
+        return xbit(rd);
+    }
+    if (x & 0x7F3FFC00) == 0x1E270000 || (x & 0xFF3FFC00) == 0x1E204000 || (x & 0xBFE0FC00) == 0x0EA01C00 || (x & 0x9FF80400) == 0x0F000400 || (x & 0xBFE0FC00) == 0x0E000C00 {
+        return vbit(rd);
+    }
+    return NOT_MOVE;
+}
+
+// The registers comparison word `x` reads (`xbit`, `vbit`; the stack pointer as none) when it writes the
+// flags alone: `cmp`, `cmn` and `tst` of an immediate or a register, `ccmp`, `ccmn`, `fcmp`, `fcmpe`, `fccmp`.
+// NOT_MOVE for another word.
+const fn cmp_reads(x: u32) u64 {
+    let rn = xbit(x >> 5 & 31);
+    let rm = xbit(x >> 16 & 31);
+    let zd = (x & 31) == 31;
+    if zd && (x & 0x1F000000) == 0x11000000 && (x >> 29 & 1) == 1 || zd && (x & 0x1F800000) == 0x12000000 && (x >> 29 & 3) == 3 {
+        return rn;
+    }
+    if zd && (x & 0x1F000000) == 0x0B000000 && (x >> 29 & 1) == 1 || zd && (x & 0x1F000000) == 0x0A000000 && (x >> 29 & 3) == 3 {
+        return rn | rm;
+    }
+    if (x & 0x3FE00410) == 0x3A400000 {
+        // Bit 11: the immediate form.
+        return rn | ast::pick((x >> 11 & 1) == 0, rm, 0u64);
+    }
+    let vn = vbit(x >> 5 & 31);
+    let vm = vbit(x >> 16 & 31);
+    if (x & 0xFF20FC07) == 0x1E202000 {
+        // Bit 3: a comparison with zero.
+        return vn | ast::pick((x >> 3 & 1) == 0, vm, 0u64);
+    }
+    if (x & 0xFF200C00) == 0x1E200400 {
+        return vn | vm;
+    }
+    return NOT_MOVE;
+}
+
 const fn invert_test(t: Test) Test {
     if t.kind == T_CC {
         return Test { kind: T_CC, cc: a::invert(t.cc), reg: 0 };
@@ -8888,6 +8979,9 @@ extend Gen {
     // A conditional branch on `test` to block `k`.
     fn cbranch(self: &mut Self, test: Test, k: u32) {
         self.cr.join_note(k);
+        if test.kind == T_CC {
+            self.adjoin();
+        }
         // A `cbz` that alone enters a block without parameters leaves its register 0 there (a late edge's
         // stub, past the blocks, is none).
         if test.kind == T_CBZ && k as usize < self.zin.len() && self.cr.lv.npred[k as usize] == 1 && self.cr.b().blocks[k as usize].param_len == 0 {
@@ -8913,6 +9007,44 @@ extend Gen {
             self.emit(a::tbz(test.kind == T_TBNZ, test.reg, test.cc, 0));
         } else {
             self.emit(a::cbz(test.cc == 64, test.kind == T_CBNZ, test.reg, 0));
+        }
+    }
+
+    // Before a branch on the flags: the comparison that set them moves past the words the instruction emitted
+    // after it (a block's edge moves, the stores of values that live on) when those are moves, loads and
+    // stores (`move_writes`) that write none of its registers and carry no relocation or branch, so that the
+    // comparison and the branch are adjacent (cores fuse the two). A branch target between them stops it.
+    const fn adjoin(self: &mut Self) {
+        let n = self.code.len() as u32;
+        let mut s = n;
+        let mut wr: u64 = 0;
+        let mut found = false;
+        // Each step passes one word back: at most ADJOIN_SPAN steps.
+        while s > self.ist && n - s <= ADJOIN_SPAN {
+            s -= 1;
+            let m = move_writes(self.code[s as usize]);
+            if m == NOT_MOVE {
+                found = true;
+                break;
+            }
+            wr |= m;
+        }
+        if !found || s + 1 == n || self.landed != NONE && self.landed > s && self.landed <= n {
+            return;
+        }
+        let rd = cmp_reads(self.code[s as usize]);
+        let nr = self.rels.len();
+        let nf = self.fix.len();
+        if rd == NOT_MOVE || (rd & wr) != 0 || nr != 0 && self.rels[nr - 1].at > s || nf != 0 && (self.fix[nf - 1] >> 32) as u32 > s {
+            return;
+        }
+        let w = self.code[s as usize];
+        for q in s..n - 1 {
+            self.code[q as usize] = self.code[q as usize + 1];
+        }
+        self.code[n as usize - 1] = w;
+        if self.btest_at == s {
+            self.btest_at = n - 1;
         }
     }
 
@@ -9428,6 +9560,9 @@ extend Gen {
         } else if !mt && mf {
             self.branch_over(test, tt, ef);
         } else {
+            if test.kind == T_CC {
+                self.adjoin();
+            }
             let w = self.code.len() as u32;
             self.emit_test(test);
             self.edge_moves(ef);
@@ -10270,6 +10405,18 @@ extend Gen {
         for q in 0..self.rels.len() {
             let r = self.rels[q];
             o.reloc(sec, r.kind, at as u32 + (pl + r.at) * 4, r.sym, r.addend);
+        }
+        if (p.split & ob::SPLIT_FUNCS) != 0 {
+            place::calls_of(
+                &mut o.calls,
+                &self.cr.lv,
+                &self.blk_at,
+                &self.rels,
+                a::R_BRANCH26,
+                body_n,
+                k2,
+                &mut self.ctmp,
+            );
         }
         if sw && self.elf {
             shrink_rules(o, k2, size, ra, &xs, &vs);
