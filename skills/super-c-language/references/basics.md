@@ -285,6 +285,10 @@ its definition, one unfolding per call (a call over constants unfolds further); 
   a range with an end and that calls only functions that end, itself only under its `decreases`).
   A lemma body's direct call of a `const fn` that writes through a `&mut` argument gives the written
   value, and a call with a `bool` argument equals the call with the literal its condition fixes.
+  In a lemma or a spec function, a value the path fixes to a constant (`if ty == 4`) is that constant in
+  the calls that take it, and a value only calls take, with a few values the facts allow (`fits(ty, x)`: `ty` from 1 to 4), is proved
+  case by case: `lemma l(ty: u8, x: u64) requires fits(ty, x) ensures f(ty, x) == g(ty, x) {}` holds where
+  it holds at each width.
 - In a spec function's or a lemma's body and clauses, an `assert .. by` block, a lemma call and a
   `ghost` statement, a call of a `const fn` that ends is its body over any arguments, as a spec
   function's call is: a lemma states a law over the program's own functions

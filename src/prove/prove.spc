@@ -1033,6 +1033,19 @@ const PTR_DEPTH: u32 = 8;
 // The depth `decide` rewrites a goal to, and the equalities of booleans `bool_stated` follows.
 const DECIDE_DEPTH: u32 = 16;
 const BOOL_STATED: u32 = 3;
+// The goal's terms `holds_fixed` looks at for calls, and the depth it rewrites terms to.
+const FIX_TERMS: u32 = 4096;
+// The values `holds_fixed` splits into cases, at most FIX_CASES each, the constants it tries as their bounds,
+// and the steps of each bound's proof.
+const FIX_VALUES: u32 = 2;
+const FIX_BOUNDS: usize = 16;
+const FIX_CASES: u32 = 16;
+const FIX_STEPS: u32 = 5000;
+// The steps of one case analysis of `holds_fixed`, its cases together.
+const FIX_CAP: u32 = 3000000;
+const FIX_DEPTH: u32 = 64;
+// The rounds `with_fixed` takes the rewritten facts' constants in.
+const FIX_ROUNDS: u32 = 8;
 // The definition `defs` anchors on term `t` (`def_of`), NONE for none.
 fn match_def(def_of: &Map<u32, u32>, defs: &Vector<u32>, t: u32) u32 {
     return switch def_of.get(&t) {
@@ -1374,6 +1387,7 @@ struct Prover<const B: usize> {
     spec_pool: Vector<u64>,
     seqw: Map<u32, u32>, // each equality of sequences `seq_ext` made: its elements' width << 1 | signed
     deciding: bool, // `decide` runs: the checks of its paths decide no goal of their own
+    fixing: bool, // `holds_fixed` runs: its goal does not fix values again
     // The pointer a call returns, by its `ensures` (`ptr_defs`): guard << 32 | pointer per case; the
     // call's escapes start at `pdef_esc` (`esc` << 32 | `aesc` lengths).
     pdef: Vector<u64>,
@@ -1740,6 +1754,7 @@ extend<const B: usize> Prover<B> {
             spec_pool: Vector::<u64>::new(),
             seqw: Map::<u32, u32>::new(),
             deciding: false,
+            fixing: false,
             pdef: Vector::<u64>::new(),
             pdef_esc: 0,
             mi_dirty: Vector::<u32>::new(),
@@ -4895,48 +4910,398 @@ extend<const B: usize> Prover<B> {
                 return true;
             }
         }
-        if self.holds_at(pc0, goal) {
+        // A disjunction with disequalities and equalities with a constant: the rest where each fails, their
+        // opposites path facts (`ty != 4 || f(ty) == f(4)`: `f(ty) == f(4)` where `ty == 4`). As facts, the
+        // equalities reach the congruence closure, a goal's disjunct does not; the merged paths' tests of a
+        // value (`ty == 3 || ty == 4 || ..`) leave the rest naming it only in calls (`holds_fixed`).
+        let mut pc2 = pc0.clone();
+        let mut rest = goal;
+        if self.tm.at(goal).op == T_OR {
+            let mut ors = Vector::<u32>::new();
+            let mut stack = Vector::<u32>::new();
+            stack.push(goal);
+            for _k in 0..64 {
+                if stack.len() == 0 {
+                    break;
+                }
+                let t = stack.pop().unwrap();
+                let x = self.tm.at(t);
+                if x.op == T_OR {
+                    stack.push(x.a);
+                    stack.push(x.b);
+                } else {
+                    ors.push(t);
+                }
+            }
+            if stack.len() == 0 {
+                let mut r = self.tm.boolean(false);
+                for j in 0..ors.len() {
+                    let x = self.tm.at(ors[j]);
+                    let kc = x.op == T_EQ && (self.tm.at(x.a).op == T_INT || self.tm.at(x.b).op == T_INT);
+                    if x.op == T_NE || kc {
+                        pc2.push(self.tm.not(ors[j]));
+                    } else {
+                        r = self.tm.or(r, ors[j]);
+                    }
+                }
+                if pc2.len() != pc0.len() && self.tm.at(r).op != T_BOOL {
+                    rest = r;
+                } else {
+                    pc2.truncate(pc0.len());
+                }
+            }
+        }
+        // In a lemma or a spec function, first with the values the path fixes as constants where a call takes
+        // one, then in cases (`holds_fixed`): the constants fold, a cheaper attempt.
+        if self.holds_fixed(&pc2, rest, false) || self.holds_fixed(&pc2, rest, true) || self.holds_at(pc0, goal) {
             return true;
         }
-        // A disjunction with disequalities: the rest where each fails, the equalities path facts
-        // (`ty != 4 || f(ty) == f(4)`: `f(ty) == f(4)` where `ty == 4`). As facts, the equalities reach the
-        // congruence closure; a goal's disjunct does not.
-        if self.tm.at(goal).op != T_OR {
+        return rest != goal && self.holds_at(&pc2, rest);
+    }
+
+    // Goal `t` on path `pc` with each value the path fixes to a constant (a fact `v == k`) that a call
+    // takes replaced by that constant, in the goal, the path's facts and the definitions they reach:
+    // `f(ty) == g(ty)` where `ty == 4` is `f(4) == g(4)`, which a fact over `f(4)` states, and the facts
+    // over `ty` (`fits(ty, x)`: a case of each width) fold. Each rewritten fact follows from its own and
+    // `v == k`, so the attempt is sound.
+    fn holds_fixed(self: &mut Self, pc: &Vector<u32>, goal: u32, cases: bool) bool {
+        // Claims over a width or a kind are a lemma's: a function's checks of its own code are not tried
+        // again with values fixed.
+        if self.fixing || !self.ghost_fn {
             return false;
         }
-        let mut ors = Vector::<u32>::new();
+        self.fixing = true;
+        // The cases within FIX_CAP steps: they come before the path's own attempt.
+        let lim = self.sv.limit;
+        if cases {
+            self.sv.limit = lim.min(self.sv.steps.saturating_add(FIX_CAP));
+        }
+        let ok = self.fixed_in(pc, goal, cases);
+        self.sv.limit = lim;
+        self.fixing = false;
+        return ok;
+    }
+
+    // `holds_fixed`, under its guard.
+    fn fixed_in(self: &mut Self, pc: &Vector<u32>, goal: u32, cases: bool) bool {
+        // The values a call of the goal or of the facts takes, FIX_TERMS terms looked at; those of the goal's
+        // calls in order.
+        let mut args = Map::<u32, bool>::new();
+        let mut gargs = Vector::<u32>::new();
+        let mut direct = Map::<u32, bool>::new();
+        direct.insert(goal, true);
+        let mut seen = Map::<u32, bool>::new();
         let mut stack = Vector::<u32>::new();
+        let mut ops = Vector::<u32>::new();
         stack.push(goal);
-        for _k in 0..64 {
+        for side in 0..2 {
+            for _k in 0..FIX_TERMS {
+                if stack.len() == 0 {
+                    break;
+                }
+                let t = stack.pop().unwrap();
+                if seen.contains_key(&t) {
+                    continue;
+                }
+                seen.insert(t, true);
+                self.tm.operands(t, &mut ops);
+                if self.tm.at(t).op == T_CALL {
+                    for j in 0..ops.len() {
+                        args.insert(ops[j], true);
+                        if side == 0 && !gargs.contains(&ops[j]) {
+                            gargs.push(ops[j]);
+                        }
+                    }
+                } else if side == 0 {
+                    for j in 0..ops.len() {
+                        direct.insert(ops[j], true);
+                    }
+                }
+                stack.extend_copy(&ops);
+            }
+            // The goal's terms first (side 0), then the facts'.
+            if side == 0 {
+                stack.clear();
+                stack.extend_copy(pc);
+            }
+        }
+        // The path's equalities of such a value with a constant.
+        let mut fix = Map::<u32, u32>::new();
+        let mut parts = Vector::<u32>::new();
+        for j in 0..pc.len() {
+            parts.clear();
+            self.conjuncts(pc[j], &mut parts, 0);
+            for q in 0..parts.len() {
+                let e = self.tm.at(parts[q]);
+                if e.op != T_EQ {
+                    continue;
+                }
+                let (v, k) = if self.tm.at(e.b).op == T_INT {
+                    (e.a, e.b)
+                } else {
+                    (e.b, e.a)
+                };
+                if self.tm.at(k).op == T_INT && self.tm.at(v).op != T_INT && args.contains_key(&v) {
+                    fix.insert(v, k);
+                }
+            }
+        }
+        if !cases && fix.len() == 0 {
+            return false;
+        }
+        let mut hyps = pc.clone();
+        self.call_defs(goal, &mut hyps);
+        if !cases {
+            return self.with_fixed(&hyps, goal, &fix);
+        }
+        // Case analysis: a variable a call of the goal takes and no other operation of the goal (a selector:
+        // the type of `folded(op, ty, x, y)`), of at most FIX_CASES values between two constants
+        // the facts and definitions compare it with and prove it within (`fits(ty, x)`: `ty` from 1 to 4),
+        // the goal at each value. A case the facts refute folds to `false`.
+        let mut tried: u32 = 0;
+        for i in 0..gargs.len() {
+            let v = gargs[i];
+            let vx = self.tm.at(v);
+            if tried >= FIX_VALUES || fix.contains_key(&v) || direct.contains_key(&v) || vx.op != T_VAR || vx.w <= W_BOOL || vx.w > 64 {
+                continue;
+            }
+            // The constants it is compared with, FIX_BOUNDS at most, ascending.
+            let mut ks = Vector::<Num<B>>::new();
+            seen.clear();
+            stack.clear();
+            stack.extend_copy(&hyps);
+            // Breadth first, the path's facts before the definitions.
+            let mut head: usize = 0;
+            for _k in 0..FIX_TERMS {
+                if head == stack.len() || ks.len() >= FIX_BOUNDS {
+                    break;
+                }
+                let t = stack[head];
+                head += 1;
+                if seen.contains_key(&t) {
+                    continue;
+                }
+                seen.insert(t, true);
+                let x = self.tm.at(t);
+                if x.op >= T_LT && x.op <= T_NE && (x.a == v || x.b == v) {
+                    let c = self.tm.at(pick(x.a == v, x.b, x.a));
+                    if c.op == T_INT && !ks.contains(&c.k) {
+                        let mut q = ks.len();
+                        ks.push(c.k);
+                        while q > 0 && ks[q] < ks[q - 1] {
+                            ks.swap(q, q - 1);
+                            q -= 1;
+                        }
+                    }
+                }
+                self.tm.operands(t, &mut ops);
+                stack.extend_copy(&ops);
+            }
+            if ks.len() == 0 {
+                continue;
+            }
+            tried += 1;
+            // The greatest of them it is at least and the least it is at most, each within FIX_STEPS.
+            let mut li = NONE;
+            for q in 0..ks.len() {
+                let kt = self.tm.int(ks[ks.len() - 1 - q], vx.w, vx.sg);
+                let e = self.tm.cmp(T_LE, kt, v);
+                if self.holds_within(&hyps, e, FIX_STEPS) {
+                    li = (ks.len() - 1 - q) as u32;
+                    break;
+                }
+            }
+            let mut hj = NONE;
+            for q in 0..ks.len() {
+                if li == NONE || q < li as usize {
+                    continue;
+                }
+                let kt = self.tm.int(ks[q], vx.w, vx.sg);
+                let e = self.tm.cmp(T_LE, v, kt);
+                if self.holds_within(&hyps, e, FIX_STEPS) {
+                    hj = q as u32;
+                    break;
+                }
+            }
+            if hj == NONE || !(ks[hj as usize] - ks[li as usize] < wide::<B>(FIX_CASES)) {
+                continue;
+            }
+            let lo = ks[li as usize];
+            let hi = ks[hj as usize];
+            let mut all = true;
+            let mut c = lo;
+            for _k in 0..FIX_CASES {
+                if hi < c || !all {
+                    break;
+                }
+                let ct = self.tm.int(c, vx.w, vx.sg);
+                fix.insert(v, ct);
+                all = self.with_fixed(&hyps, goal, &fix);
+                c = c + Num::<B>::one();
+            }
+            let _ = fix.remove(&v);
+            if all {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    // Append to `hyps` the definitions of the calls under `goal` and `hyps` and under those definitions, not
+    // those of other terms (a cast's wrapping, which the stages add last): the facts a value fixed as a
+    // constant rewrites.
+    fn call_defs(self: &mut Self, goal: u32, hyps: &mut Vector<u32>) {
+        let mut seen = Map::<u32, bool>::new();
+        let mut stack = hyps.clone();
+        let mut ops = Vector::<u32>::new();
+        stack.push(goal);
+        for _s in 0..FIX_TERMS {
             if stack.len() == 0 {
-                break;
+                return;
             }
             let t = stack.pop().unwrap();
-            let x = self.tm.at(t);
-            if x.op == T_OR {
-                stack.push(x.a);
-                stack.push(x.b);
-            } else {
-                ors.push(t);
+            if seen.contains_key(&t) {
+                continue;
+            }
+            seen.insert(t, true);
+            if self.tm.at(t).op == T_CALL {
+                if let Some(d) = self.def_of.get(&t) {
+                    let f = self.defs[(*d) as usize];
+                    if !hyps.contains(&f) {
+                        hyps.push(f);
+                    }
+                    stack.push(f);
+                }
+            }
+            self.tm.operands(t, &mut ops);
+            stack.extend_copy(&ops);
+        }
+    }
+
+    // Goal `goal` with the facts `hyps`, each term of `fix` its constant in both; then each term the
+    // rewritten facts state equal to a constant (`type_bits(1, 8) == 8` of a definition) a constant too, up
+    // to FIX_ROUNDS rounds: the definitions made over the values become those of the constants.
+    fn with_fixed(self: &mut Self, hyps: &Vector<u32>, goal: u32, fix0: &Map<u32, u32>) bool {
+        let mut fix = fix0.clone();
+        let mut g2 = goal;
+        let mut pc2 = Vector::<u32>::with_capacity(hyps.len());
+        let mut parts = Vector::<u32>::new();
+        for _r in 0..FIX_ROUNDS {
+            let mut memo = Map::<u32, u32>::new();
+            g2 = self.subst_fixed(goal, &fix, &mut memo, 0);
+            pc2.clear();
+            for j in 0..hyps.len() {
+                let f = self.subst_fixed(hyps[j], &fix, &mut memo, 0);
+                if self.tm.is_false(f) {
+                    return true;
+                }
+                if !self.tm.is_true(f) {
+                    pc2.push(f);
+                }
+            }
+            let n = fix.len();
+            for j in 0..pc2.len() {
+                parts.clear();
+                self.conjuncts(pc2[j], &mut parts, 0);
+                for q in 0..parts.len() {
+                    let x = self.tm.at(parts[q]);
+                    if x.op == T_EQ {
+                        let (v, k) = pick(
+                            self.tm.at(x.b).op == T_INT || self.tm.at(x.b).op == T_BOOL,
+                            (x.a, x.b),
+                            (x.b, x.a),
+                        );
+                        let kx = self.tm.at(k);
+                        // A boolean only of a call: another formula equal to `true` is a fact, not a value.
+                        let vx = self.tm.at(v);
+                        if (kx.op == T_INT && vx.op != T_INT || kx.op == T_BOOL && vx.op == T_CALL) && vx.op != T_BOOL {
+                            fix.insert(v, k);
+                        }
+                    } else if x.op == T_CALL || x.op == T_NOT && self.tm.at(x.a).op == T_CALL {
+                        let t = pick(x.op == T_CALL, parts[q], x.a);
+                        fix.insert(t, self.tm.boolean(x.op == T_CALL));
+                    }
+                }
+            }
+            if fix.len() == n {
+                break;
             }
         }
-        if stack.len() != 0 {
-            return false;
+        return self.holds_at(&pc2, g2);
+    }
+
+    // Term `t` with each term of `fix` replaced by its constant, rebuilt through the builders, which fold
+    // the constants; a term of another kind as it is, below FIX_DEPTH levels.
+    fn subst_fixed(self: &mut Self, t: u32, fix: &Map<u32, u32>, memo: &mut Map<u32, u32>, depth: u32) u32 {
+        if let Some(k) = fix.get(&t) {
+            return *k;
         }
-        let mut pc2 = pc0.clone();
-        let mut rest = self.tm.boolean(false);
-        for j in 0..ors.len() {
-            let x = self.tm.at(ors[j]);
-            if x.op == T_NE || x.op == T_NOT && self.tm.at(x.a).op == T_EQ {
-                pc2.push(self.tm.not(ors[j]));
-            } else {
-                rest = self.tm.or(rest, ors[j]);
+        if let Some(r) = memo.get(&t) {
+            return *r;
+        }
+        let x = self.tm.at(t);
+        if depth >= FIX_DEPTH || x.op == T_INT || x.op == T_BOOL || x.op == T_VAR {
+            return t;
+        }
+        let mut r = t;
+        if let Some(ch) = self.tm.choice_of(t) {
+            let (c, a, b) = ch;
+            let c2 = self.subst_fixed(c, fix, memo, depth + 1);
+            let a2 = self.subst_fixed(a, fix, memo, depth + 1);
+            let b2 = self.subst_fixed(b, fix, memo, depth + 1);
+            if c2 != c || a2 != a || b2 != b {
+                r = self.tm.choose(c2, a2, b2, x.w);
+            }
+        } else {
+            if x.op >= T_ADD && x.op <= T_SHR && x.op != T_NEG || x.op >= T_LT && x.op <= T_NE && self.tm.at(x.a).w != W_OTHER || x.op == T_AND || x.op == T_OR || x.op == T_ORD {
+                let a = self.subst_fixed(x.a, fix, memo, depth + 1);
+                let b = self.subst_fixed(x.b, fix, memo, depth + 1);
+                if a != x.a || b != x.b {
+                    r = if x.op == T_AND {
+                        self.tm.and(a, b)
+                    } else if x.op == T_OR {
+                        self.tm.or(a, b)
+                    } else if x.op == T_ORD {
+                        self.tm.ord(a, b, x.w, x.sg)
+                    } else if x.op >= T_LT {
+                        self.tm.cmp(x.op, a, b)
+                    } else {
+                        self.tm.arith(x.op, a, b, x.w, x.sg)
+                    };
+                }
+            } else if x.op == T_NEG || x.op == T_BNOT || x.op == T_CAST || x.op == T_NOT {
+                let a = self.subst_fixed(x.a, fix, memo, depth + 1);
+                if a != x.a {
+                    r = if x.op == T_NOT {
+                        self.tm.not(a)
+                    } else if x.op == T_NEG {
+                        self.tm.neg(a, x.w, x.sg)
+                    } else {
+                        self.tm.unary(x.op, a, x.w, x.sg)
+                    };
+                }
+            } else if x.op == T_CALL {
+                let mut xs = Vector::<u32>::with_capacity(x.b as usize);
+                let mut changed = false;
+                for j in x.a..x.a + x.b {
+                    let a0 = self.tm.args[j as usize];
+                    let a = self.subst_fixed(a0, fix, memo, depth + 1);
+                    changed = changed || a != a0;
+                    xs.push(a);
+                }
+                if changed {
+                    r = self.tm.call_k(x.k, &xs, x.w, x.sg);
+                }
             }
         }
-        if pc2.len() == pc0.len() || self.tm.at(rest).op == T_BOOL {
-            return false;
+        // A rebuilt term the facts fix (`type_bytes(1, 8)` of `type_bytes(ty, 8)`).
+        if r != t {
+            if let Some(k) = fix.get(&r) {
+                r = *k;
+            }
         }
-        return self.holds_at(&pc2, rest);
+        memo.insert(t, r);
+        return r;
     }
 
     // Whether path `pc` states `c`: as a fact or a part of one, or as the equal of a value it states

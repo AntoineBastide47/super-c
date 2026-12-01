@@ -550,6 +550,11 @@ fn unproved_ghost_code_is_an_error() {
         "cannot prove this 'ensures' clause",
     );
     b.add(
+        "a claim over a width false at one width",
+        "const fn width(t: u8) u32 {\n    if t == 1 {\n        return 8;\n    }\n    return 64;\n}\nspec fn fits(t: u8) bool {\n    return t >= 1 && t <= 2;\n}\nlemma l(t: u8) requires fits(t) ensures width(t) < 64 {}\n",
+        "cannot prove this 'ensures' clause",
+    );
+    b.add(
         "a division by 2.0 as a product by 0.25",
         "lemma l(v: f64) ensures v != v || (v / 2.0).to_bits() == (v * 0.25).to_bits() {}\n",
         "cannot prove this 'ensures' clause",
@@ -2460,6 +2465,42 @@ fn main() i32 {
 }
 )",
         24,
+    );
+    // A claim over a value that selects a width, `wrap`'s `t`: it holds at each of the values the facts leave
+    // it (`fits`: 1 to 4), proved case by case with the constant in place of `t`.
+    b.add(
+        "a lemma over a width proved at each width",
+        M"(const fn width(t: u8) u32 {
+    if t == 1 {
+        return 8;
+    }
+    if t == 2 {
+        return 16;
+    }
+    if t == 3 {
+        return 32;
+    }
+    return 64;
+}
+const fn wrap(t: u8, x: u64) u64 {
+    let w = width(t);
+    if w >= 64 {
+        return x;
+    }
+    return x & ((1u64 << w as u64) - 1);
+}
+spec fn fits(t: u8, x: u64) bool {
+    return t >= 1 && t <= 4 && wrap(t, x) == x;
+}
+lemma wrap_add(t: u8, x: u64, y: u64)
+    requires fits(t, x) && fits(t, y)
+    ensures wrap(t, wrap(t, x.wrapping_add(y)).wrapping_sub(y)) == x
+{}
+fn main() i32 {
+    return wrap(1, 300) as i32;
+}
+)",
+        44,
     );
 }
 

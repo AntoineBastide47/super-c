@@ -817,6 +817,10 @@ extend<const B: usize> Terms<B> {
         if op == T_CAST && x.op == T_INT && w > W_BOOL && (!exact_w(w) || w == W_INT || !x.k.is_negative()) {
             return self.int(pick(exact_w(w), x.k, Terms::<B>::wrap(x.k, w, sg)), w, sg);
         }
+        // A boolean constant converted: 0 or 1.
+        if op == T_CAST && x.op == T_BOOL && w > W_BOOL {
+            return self.int(x.k, w, sg);
+        }
         // `~k` of a constant of a fixed width: `-k - 1` signed, `max - k` unsigned.
         if op == T_BNOT && x.op == T_INT && w > W_BOOL && w <= 64 {
             let r = if sg {
@@ -1029,6 +1033,14 @@ extend<const B: usize> Terms<B> {
     // Whether `t` is a `choose` result.
     pub(package) fn is_choice(self: &Self, t: u32) bool {
         return self.choices.contains_key(&t);
+    }
+
+    // The condition and the two values of `choose` result `t`, if it is one.
+    pub(package) fn choice_of(self: &Self, t: u32) Option<(u32, u32, u32)> {
+        return switch self.choices.get(&t) {
+            Some(c) => Some(*c),
+            None => None,
+        };
     }
 
     // A comparison of two integers, or (`T_EQ`, `T_NE`) of two booleans or two other values.
