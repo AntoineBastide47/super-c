@@ -2550,7 +2550,7 @@ fn build_scheduler() *mut Scheduler
     let mut started: usize = 0;
     let mut rc: i32 = 0;
     for i in 0..nw
-        invariant Global::owns(s, sched_bytes(), CO_ALIGN)
+        invariant Global::owns(s, sched_bytes(), CO_ALIGN) && started <= i
     {
         let mut h: *mut void = null;
         rc = unsafe sc_runtime::sc_rt_thread_create(&mut h, worker_main, unsafe (deques + i));

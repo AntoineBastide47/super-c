@@ -16674,7 +16674,7 @@ pub(package) fn skip_kept_contracts(p: &loader::Package, keep: &mut irl::Keep, k
 
 // The module syntax of body `b` when every call of its function is proved, so that its `requires`
 // hold at its entry (`irc::skip_contracts`): the build proves, and `b`'s function is no `@export`,
-// which C calls with any value. Null else.
+// which C calls with any value, and no `main`, which the runtime calls with any arguments. Null else.
 fn req_ast(p: &loader::Package, b: &irc::CoreBody) *const Ast {
     if (p.cg & bman::CG_NO_PROVE) != 0 || b.owner.node == NODE_NONE || (b.owner.node & NODE_BODY) != 0 || !p.modules.at(
         b.owner.module as usize,
@@ -16682,7 +16682,10 @@ fn req_ast(p: &loader::Package, b: &irc::CoreBody) *const Ast {
         return null;
     }
     let oa = unsafe &*p.module_ast_const(b.owner.module);
-    if oa.at_const(b.owner.node).kind != NodeKind::NODE_FUNCTION || oa.attr_of(b.owner.node, AttrKind::ATTR_EXPORT) != null {
+    if oa.at_const(b.owner.node).kind != NodeKind::NODE_FUNCTION || oa.attr_of(b.owner.node, AttrKind::ATTR_EXPORT) != null || p.is_entry(
+        b.owner.module,
+        b.owner.node,
+    ) {
         return null;
     }
     return p.module_ast_const(b.module);

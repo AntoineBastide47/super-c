@@ -22,6 +22,7 @@ import std::parallel::sync as sync;
 import std::parallel::atomics as atomics;
 import std::time;
 import std::parallel::runtime as runtime;
+import std::spec::arith;
 
 /// The outcome of a `send`: `Sent`, or `Rejected(value)` when the channel is closed or has no receivers;
 /// the value is handed back so ownership is never dropped on the floor (and is auto-freed if discarded).
@@ -214,7 +215,18 @@ pub fn new_block<T>(cap: usize, unbounded: bool) *mut ChannelInner<T>
 {
     let mut bytes = sizeof(ChannelInner<T>);
     if sizeof(T) != 0 {
-        bytes = ring_offset::<T>() + cap * sizeof(T);
+        // Past `isize::MAX` bytes the block cannot exist; a build that wraps would allocate a smaller one.
+        let ro = ring_offset::<T>();
+        if ro > isize::MAX as usize || cap > (isize::MAX as usize - ro) / sizeof(T) {
+            if ro <= isize::MAX as usize {
+                arith::div_mod((isize::MAX as usize - ro) as int, sizeof(T) as int);
+                arith::mul_le(((isize::MAX as usize - ro) / sizeof(T)) as int + 1, cap as int, sizeof(T) as int);
+            }
+            panic("channel: capacity overflow");
+        }
+        arith::div_mod((isize::MAX as usize - ro) as int, sizeof(T) as int);
+        arith::mul_le(cap as int, ((isize::MAX as usize - ro) / sizeof(T)) as int, sizeof(T) as int);
+        bytes = ro + cap * sizeof(T);
     }
     let mut g = Global {};
     let p = (unsafe g.alloc(alloc_size(bytes), block_align::<T>())) as *mut ChannelInner<T>;

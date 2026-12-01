@@ -1,3 +1,5 @@
+import std::spec::arith;
+
 // Slice<T> / SliceMut<T>: borrowed (ptr, len) views over a contiguous run of `T`. Non-owning; they
 // never allocate or resize; the backing storage outlives them. `Slice<T>` is read-only; `SliceMut<T>`
 // permits in-place writes and is exclusive like Rust's `&mut [T]` (not `Copy`). These are the prelude
@@ -980,6 +982,31 @@ fn stable_merge<T, L: SortLess<T>>(v: *mut T, n: usize, mid: usize, buf: *mut T,
     }
 }
 
+// One bottom-up merge pass of the stable merge sort: the runs of `w` elements of `src[0..n)` merged
+// pairwise into `dst[0..n)`; a pair already in order is copied without comparisons.
+fn stable_merge_pass<T, L: SortLess<T>>(src: *mut T, dst: *mut T, n: usize, w: usize, less: L)
+    requires w >= 1 && n as int * sizeof(T) as int <= isize::MAX as int
+    panics if true
+{
+    let mut i: usize = 0;
+    while i < n
+        invariant i <= n
+    {
+        let a = unsafe (src + i);
+        let la = w.min(n - i);
+        let lb = w.min(n - i - la);
+        if lb == 0 || !less.lt(&unsafe a[la], &unsafe a[la - 1]) {
+            arith::mul_le((la + lb) as int, n as int, sizeof(T) as int);
+            unsafe memcpy(dst + i, a, (la + lb) * sizeof(T));
+        } else if la == lb {
+            stable_parity_merge(a, unsafe (a + la), la, unsafe (dst + i), less);
+        } else {
+            stable_merge_into(a, la, unsafe (a + la), lb, unsafe (dst + i), less);
+        }
+        i += la + lb;
+    }
+}
+
 // Stable merge sort of `v[0..n)` with a scratch block of n elements from `alloc`. Input that is one
 // ascending or strictly descending run finishes in n - 1 comparisons. Otherwise blocks of
 // STABLE_BLOCK elements are insertion sorted, then merged bottom-up, each pass from one buffer into the
@@ -995,8 +1022,13 @@ fn sort_stable_impl<T, A: Allocator, L: SortLess<T>>(v: *mut T, n: usize, alloc0
         sort_insertion(v, n, less);
         return;
     }
+    // `n * sizeof(T)` stays within `isize::MAX`: the `requires` bounds `n` by the quotient.
+    arith::mul_le(n as int, isize::MAX as int / sizeof(T) as int, sizeof(T) as int);
+    arith::div_mod(isize::MAX as int, sizeof(T) as int);
     let mut asc: usize = 1;
-    while asc < n && !less.lt(&unsafe v[asc], &unsafe v[asc - 1]) {
+    while asc < n && !less.lt(&unsafe v[asc], &unsafe v[asc - 1])
+        invariant asc >= 1 && asc <= n
+    {
         asc += 1;
     }
     if asc == n {
@@ -1004,7 +1036,9 @@ fn sort_stable_impl<T, A: Allocator, L: SortLess<T>>(v: *mut T, n: usize, alloc0
     }
     if asc == 1 {
         let mut desc: usize = 1;
-        while desc < n && less.lt(&unsafe v[desc], &unsafe v[desc - 1]) {
+        while desc < n && less.lt(&unsafe v[desc], &unsafe v[desc - 1])
+            invariant desc >= 1 && desc <= n
+        {
             desc += 1;
         }
         if desc == n {
@@ -1029,21 +1063,10 @@ fn sort_stable_impl<T, A: Allocator, L: SortLess<T>>(v: *mut T, n: usize, alloc0
     let mut src = v;
     let mut dst = buf;
     let mut w = STABLE_BLOCK;
-    while w < n {
-        let mut i: usize = 0;
-        while i < n {
-            let a = unsafe (src + i);
-            let la = w.min(n - i);
-            let lb = w.min(n - i - la);
-            if lb == 0 || !less.lt(&unsafe a[la], &unsafe a[la - 1]) {
-                unsafe memcpy(dst + i, a, (la + lb) * sizeof(T));
-            } else if la == lb {
-                stable_parity_merge(a, unsafe (a + la), la, unsafe (dst + i), less);
-            } else {
-                stable_merge_into(a, la, unsafe (a + la), lb, unsafe (dst + i), less);
-            }
-            i += la + lb;
-        }
+    while w < n
+        invariant w >= 1
+    {
+        stable_merge_pass(src, dst, n, w, less);
         let t = src;
         src = dst;
         dst = t;

@@ -79,7 +79,8 @@ A struct with an invariant behind a raw pointer is memory that holds the struct'
   interface's ("cannot prove this 'panics if' from the interface's 'panics if'"), and the interface's
   `ensures` must hold at each return. A conformance that may panic where its interface states no
   `panics if` cannot be written: change the interface, or prove that the body does not panic.
-- **A function used as a value has no `requires`**, except as a handoff's entry (Handoffs). Give it the
+- **A function used as a value has no `requires`**, except as a handoff's entry (Handoffs); also in the
+  value of a `const` or a `static` (`const TABLE: [fn(u32); 1] = [f];`). Give it the
   blocks it needs through an invariant of its argument's type: `run_ccall` takes the record's unit out of
   its `Job`.
 

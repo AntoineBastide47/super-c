@@ -523,7 +523,36 @@ fn main() i32 {
         "const fn bad(x: u32) u32 {\n    if x == 0 {\n        panic(\"zero\");\n    }\n    return 1;\n}\nfn g() u32 requires bad(0) == 2 ensures |r| r == 0 {\n    return 1;\n}\nfn main() i32 { return 0; }\n",
         "cannot prove this 'ensures' clause",
     );
+    // A build that wraps (`release`) goes on past an overflow where the `panics if` holds: with any value.
+    b.add(
+        "an overflow where the panics if clause holds",
+        "fn inc(x: u8) u8 panics if x == 255 ensures |r| r > x { return x + 1; }\nfn main() i32 { return inc(1) as i32; }\n",
+        "cannot prove this 'ensures' clause",
+    );
+    b.add(
+        "a static mut read as its initializer",
+        "static mut COUNTER: u32 = 0;\nfn current() u32 ensures |r| r == 0 { return unsafe COUNTER; }\nfn main() i32 { return current() as i32; }\n",
+        "cannot prove this 'ensures' clause",
+    );
+    // A `const fn` that reads through a raw pointer is no function of its arguments.
+    b.add(
+        "two reads through a raw pointer by a const fn across a write",
+        "struct W { p: *mut u32 }\nconst fn rd(w: &W) u32 { return unsafe *w.p; }\nfn same(w: W) bool ensures |r| r {\n    let a = rd(&w);\n    unsafe *w.p = 7;\n    return a == rd(&w);\n}\nfn main() i32 { let mut v: u32 = 1; return same(W { p: &mut v as *mut u32 }) as i32; }\n",
+        "cannot prove this 'ensures' clause",
+    );
+    b.add(
+        "a function with a requires clause in a constant's value",
+        "fn put(a: &mut [u8; 4], i: usize) requires i < 4 { a[i] = 7; }\nconst TABLE: [fn(&mut [u8; 4], usize); 1] = [put];\nfn main() i32 { let mut a: [u8; 4] = [0, 0, 0, 0]; TABLE[0](&mut a, 1); return a[1] as i32 - 7; }\n",
+        "a function with a 'requires' clause cannot be used as a value",
+    );
     h::expect_build_errs(b);
+    // The runtime calls `main` with any arguments: its `requires` gives the body no fact.
+    h::expect_run(
+        "a requires of main that the arguments break",
+        "fn main(args: Vector<str>) i32\n    requires args.len() == 1\n{\n    let a: [i32; 1] = [0];\n    return a[args.len() - 1];\n}\n",
+        "x",
+        "index out of bounds",
+    );
 }
 
 // Ghost code never runs: each of its checks is an obligation, it must end, and it assumes only the
@@ -3844,7 +3873,7 @@ fn main() i32 {
 fn invariant_proofs(b: &mut h::ExitBatch) {
     b.add(
         "functions that may panic where their 'panics if' holds, called where it does not",
-        "fn at(xs: []u32, i: usize) u32\n    panics if i >= xs.len()\n{\n    if i >= xs.len() {\n        panic(\"at: out of bounds\");\n    }\n    return xs[i];\n}\n\nfn inc(x: u8) u8\n    panics if x == 255\n    ensures |r| r as int == x as int + 1\n{\n    return x + 1;\n}\n\nfn user(xs: []u32) u32\n    requires xs.len() > 2\n{\n    return at(xs, 1) / 2 + inc(3) as u32;\n}\n\ninterface C {\n    fn get(self: &Self, k: u32) u32 panics if k > 9;\n}\n\nstruct A {}\n\nextend A as C {\n    fn get(self: &Self, k: u32) u32\n        panics if k > 20\n    {\n        if k > 20 {\n            panic(\"big\");\n        }\n        return k;\n    }\n}\n\nfn main() i32 {\n    let mut v = Vector::<u32>::new();\n    v.push(1);\n    v.push(2);\n    v.push(3);\n    let a = A {};\n    return user(v.as_slice()) as i32 + a.get(1) as i32 - 6;\n}\n",
+        "fn at(xs: []u32, i: usize) u32\n    panics if i >= xs.len()\n{\n    if i >= xs.len() {\n        panic(\"at: out of bounds\");\n    }\n    return xs[i];\n}\n\nfn inc(x: u8) u8\n    panics if x == 255\n    ensures |r| r as int == x as int + 1\n{\n    if x == 255 {\n        panic(\"inc: overflow\");\n    }\n    return x + 1;\n}\n\nfn user(xs: []u32) u32\n    requires xs.len() > 2\n{\n    return at(xs, 1) / 2 + inc(3) as u32;\n}\n\ninterface C {\n    fn get(self: &Self, k: u32) u32 panics if k > 9;\n}\n\nstruct A {}\n\nextend A as C {\n    fn get(self: &Self, k: u32) u32\n        panics if k > 20\n    {\n        if k > 20 {\n            panic(\"big\");\n        }\n        return k;\n    }\n}\n\nfn main() i32 {\n    let mut v = Vector::<u32>::new();\n    v.push(1);\n    v.push(2);\n    v.push(3);\n    let a = A {};\n    return user(v.as_slice()) as i32 + a.get(1) as i32 - 6;\n}\n",
         0,
     );
     b.add(

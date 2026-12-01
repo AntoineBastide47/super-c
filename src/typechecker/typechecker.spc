@@ -9541,6 +9541,27 @@ extend<'a> TypeChecker<'a> {
 
     // A local constant's initializer reads `id`, resolved to `d`: a variable bound outside the
     // initializer is a run-time value, so the read is an error.
+    // Function `d` named by `id` as a value in a constant's or a static's initializer: one with a `requires`
+    // clause is an error, as in a body (`Prover::needs_proof`), since a call through the value proves no
+    // `requires` and the initializer is no body the prover walks.
+    fn tc_init_fn_value(self: &mut Self, id: NodeId, d: DefId) {
+        if self.ct_item == NODE_NONE || self.tc_is_callee(id) {
+            return;
+        }
+        let (cs, ce) = unsafe (*self.mod_ast(d.module)).contracts_of(d.node);
+        for c in cs..ce {
+            if unsafe (*self.mod_ast(d.module)).contracts.at(c as usize).kind == CT_REQUIRES {
+                let sp = unsafe (*self.cur_ast()).at_const(id).span;
+                self.errors.emit_span(
+                    dc::CANNOT_PROVE_CONTRACT,
+                    sp,
+                    format("a function with a 'requires' clause cannot be used as a value"),
+                );
+                return;
+            }
+        }
+    }
+
     fn tc_const_init_read(self: &mut Self, id: NodeId, d: DefId) {
         if d.node == NODE_NONE || d.module != self.cur_module() {
             return;
@@ -31836,6 +31857,7 @@ extend TypeChecker {
                 result = self.decl_type_in(d.module, d.node);
                 if d.node != NODE_NONE && unsafe (*self.mod_ast(d.module)).at_const(d.node).kind == NodeKind::NODE_FUNCTION {
                     self.tc_check_test_ref(d, unsafe (*a).at_const(id).span);
+                    self.tc_init_fn_value(id, d);
                 }
                 self.tc_local_const_env(id, d, result);
                 self.tc_static_mut_use(id, d);

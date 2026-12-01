@@ -73,8 +73,8 @@ site is skipped in every build, `is_ghost_site`; the evaluator jumps past a site
 `past_site`; a `CT_PATTERN` site runs under `-fcontract-checks` and `-fno-prove`,
 `Package::pat_checks_run`). A site's blocks are those its chain reaches before `cont` (`site_mark`):
 the drop elaboration appends some at the body's end, outside `[chain, cont)`; a skipped `requires` that compares a parameter with an integer
-constant, of a function every call of which the build proves (not `@export`, not `-fno-prove`:
-`driver::emit::req_ast`), notes the parameter's range (`CoreBody.entry_ranges`), which the LIR's entry
+constant, of a function every call of which the build proves (not `@export`, not the program's `main`, not
+`-fno-prove`: `driver::emit::req_ast`), notes the parameter's range (`CoreBody.entry_ranges`), which the LIR's entry
 ranges take; `skip_tail_ensures` drops a proved `ensures` that follows a
 self tail call. With the chains empty and the size counters subtracted, a body with contracts
 emits the same code as without them. The lowering of an interface's method without a body

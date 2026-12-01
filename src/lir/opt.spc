@@ -23317,6 +23317,9 @@ const fn smagic(d: u64, bits: u32) Smagic
         (bits + r.s) as nat,
     )
 {
+    if !(d >= 3 && (d & d - 1) != 0 && bits >= 3 && bits <= 64 && d < 1u64 << (bits - 1) as u64) {
+        panic("smagic: a divisor or width outside its domain");
+    }
     let p = smagic_p(d, bits);
     smagic_last(d, bits);
     smagic_exit(d, bits, p);
@@ -23337,6 +23340,9 @@ const fn smagic_p(d: u64, bits: u32) u32
         p,
     )) && (p == bits || !s_test(d, bits, p - 1))
 {
+    if !(d >= 3 && (d & d - 1) != 0 && bits >= 3 && bits <= 64 && d < 1u64 << (bits - 1) as u64) {
+        panic("smagic: a divisor or width outside its domain");
+    }
     let one: u128 = 1;
     let h = one << (bits - 1) as usize;
     let ad = d as u128;
@@ -23383,6 +23389,9 @@ const fn magic(d: u64, bits: u32) Magic
     ) * (arith::pow2((r.s + 1) as nat) - d as int) / d as int + 1
     ensures |r| !(d >= 3 && (d & d - 1) != 0 && bits >= 2 && bits <= 64 && (bits == 64 || d < 1u64 << bits as u64)) || r.add || r.m as int * d as int >= (1u128 << (bits + r.s) as usize) as int && r.m as int * d as int - (1u128 << (bits + r.s) as usize) as int <= (1u128 << r.s as usize) as int
 {
+    if !(d >= 3 && (d & d - 1) != 0 && bits >= 2 && bits <= 64 && (bits == 64 || d < 1u64 << bits as u64)) {
+        panic("magic: a divisor or width outside its domain");
+    }
     let one: u128 = 1;
     let l = 64 - (d - 1).leading_zeros() as u32;
     magic_args(d, bits);
@@ -23410,6 +23419,9 @@ const fn magic_add(d: u64, bits: u32) Magic
         bits as nat,
     ) * (arith::pow2((r.s + 1) as nat) - d as int) / d as int + 1
 {
+    if !(d >= 3 && (d & d - 1) != 0 && bits >= 2 && bits <= 64 && (bits == 64 || d < 1u64 << bits as u64)) {
+        panic("magic: a divisor or width outside its domain");
+    }
     let one: u128 = 1;
     let l = 64 - (d - 1).leading_zeros() as u32;
     magic_args(d, bits);

@@ -170,12 +170,16 @@ extend Region {
         ensures |r| r != null && (r as usize & align - 1) == 0
     {
         let a = align.max(8);
-        let at = self.top + HDR;
-        let p = at + (at.wrapping_neg() & a - 1);
         let limit = self.limit();
-        if unlikely(p > limit || size > limit - p) {
+        if unlikely(self.top > limit || limit - self.top < HDR) {
             panic("Stack: the region is full");
         }
+        let at = self.top + HDR;
+        let pad = at.wrapping_neg() & a - 1;
+        if unlikely(pad > limit - at || size > limit - at - pad) {
+            panic("Stack: the region is full");
+        }
+        let p = at + pad;
         let end = p + size;
         if unlikely(end > self.commit) {
             self.grow(end);

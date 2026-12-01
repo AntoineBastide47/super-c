@@ -1538,6 +1538,142 @@ struct Shared {
     shells: Vector<ir::CoreBody>,
     shell_ix: Map<u64, u32>,
     scc: Vector<u32>,
+    // The `const fn`s whose result is not a function of their arguments (`impure_consts`): module << 32 | node.
+    impure: Map<u64, bool>,
+    // Of each `const fn` that calls one, the `const fn`s it reaches through calls: their bodies decide
+    // whether it is in `impure`.
+    deps: Map<u64, Vector<u64>>,
+}
+
+// The kept `const fn` and spec function bodies that read memory their arguments do not hold: through a raw
+// pointer (`*p`, `unsafe` code) or a `static mut`, and the ones that call such a function. A call of one
+// is no value of its arguments: another call over the same values may read other memory, and the call
+// may write it.
+// `deps` receives each function's reached `const fn`s.
+fn impure_consts(p: &loader::Package, keep: &irl::Keep, deps: &mut Map<u64, Vector<u64>>) Map<u64, bool> {
+    let mut out = Map::<u64, bool>::new();
+    let n = keep.kept.len();
+    let mut fns = Vector::<usize>::new();
+    for k in 0..n {
+        let b = &keep.kept.at(k).body;
+        let d = b.owner;
+        if d.node == NODE_NONE || (d.node & NODE_BODY) != 0 || !p.modules.at(d.module as usize).has_ast {
+            continue;
+        }
+        let a = unsafe &*p.module_ast_const(d.module);
+        if a.at_const(d.node).kind != NodeKind::NODE_FUNCTION || !a.ext(d.node).function.is_const() && !a.ext(d.node).function.is_spec() {
+            continue;
+        }
+        fns.push(k);
+        if touches_memory(p, b) {
+            out.insert(d.module as u64 << 32 | d.node as u64, true);
+        }
+    }
+    // The direct `const fn` callees of each, then the ones each reaches (at most every function once).
+    let mut ix = Map::<u64, usize>::new();
+    for j in 0..fns.len() {
+        let b = &keep.kept.at(fns[j]).body;
+        ix.insert(b.owner.module as u64 << 32 | b.owner.node as u64, j);
+    }
+    let mut direct = Vector::<Vector<usize>>::with_capacity(fns.len());
+    for j in 0..fns.len() {
+        let b = &keep.kept.at(fns[j]).body;
+        let mut v = Vector::<usize>::new();
+        for bi in 0..b.blocks.len() {
+            let t = b.blocks.at(bi).term;
+            if t.kind == ir::TM_CALL {
+                if let Some(c) = ix.get(&(t.callee.module as u64 << 32 | t.callee.node as u64)) {
+                    v.push(*c);
+                }
+            }
+        }
+        direct.push(v);
+    }
+    // `seen[c]` is `j + 1` once function `c` is reached from function `j`.
+    let mut seen = Vector::<usize>::with_capacity(fns.len());
+    for _j in 0..fns.len() {
+        seen.push(0);
+    }
+    for j in 0..fns.len() {
+        if direct[j].len() == 0 {
+            continue;
+        }
+        let mut stack = direct[j].clone();
+        let mut out = Vector::<u64>::new();
+        // Each function enters `stack` once after `seen` marks it: at most `fns.len()` pops past the first ones.
+        for _s in 0..fns.len() + direct[j].len() {
+            if stack.len() == 0 {
+                break;
+            }
+            let c = stack[stack.len() - 1];
+            stack.truncate(stack.len() - 1);
+            if seen[c] == j + 1 || c == j {
+                continue;
+            }
+            seen.set(c, j + 1);
+            let cb = &keep.kept.at(fns[c]).body;
+            out.push(cb.owner.module as u64 << 32 | cb.owner.node as u64);
+            for k in 0..direct[c].len() {
+                if seen[direct[c][k]] != j + 1 {
+                    stack.push(direct[c][k]);
+                }
+            }
+        }
+        let b = &keep.kept.at(fns[j]).body;
+        deps.insert(b.owner.module as u64 << 32 | b.owner.node as u64, out);
+    }
+    // Through calls: each round adds the callers of the ones found, at most once per function.
+    for _r in 0..fns.len() + 1 {
+        let mut changed = false;
+        for j in 0..fns.len() {
+            let b = &keep.kept.at(fns[j]).body;
+            let key = b.owner.module as u64 << 32 | b.owner.node as u64;
+            if out.contains_key(&key) {
+                continue;
+            }
+            for bi in 0..b.blocks.len() {
+                let t = b.blocks.at(bi).term;
+                if t.kind == ir::TM_CALL && out.contains_key(&(t.callee.module as u64 << 32 | t.callee.node as u64)) {
+                    out.insert(key, true);
+                    changed = true;
+                    break;
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    return out;
+}
+
+// Whether body `b` dereferences a raw pointer or names a `static mut`.
+fn touches_memory(p: &loader::Package, b: &ir::CoreBody) bool {
+    for l in 0..b.locals.len() {
+        let d = b.locals.at(l).item;
+        if b.locals.at(l).storage != ir::LS_STATIC_REF || d.node == NODE_NONE || (d.node & NODE_BODY) != 0 || !p.modules.at(
+            d.module as usize,
+        ).has_ast {
+            continue;
+        }
+        let n = unsafe (&*p.module_ast_const(d.module)).at_const(d.node);
+        if n.kind == NodeKind::NODE_CONST && unsafe n.as_data.const_def.is_static_mut {
+            return true;
+        }
+    }
+    let a = unsafe &*p.module_ast_const(b.module);
+    for pi in 0..b.places.len() {
+        let pl = b.places.at(pi);
+        let mut ty = b.locals.at(pl.base as usize).ty;
+        for j in 0..pl.proj_len {
+            let pj = b.projections.at((pl.proj_start + j) as usize);
+            if pj.kind == ir::PJ_DEREF && ty != TYPE_NONE && a.type_at(ty).kind == TypeKind::TYPE_POINTER {
+                return true;
+            }
+            ty = pj.ty;
+        }
+    }
+    return false;
 }
 
 // The obligation kinds of `Prover::oblige`, in the report key.
@@ -1931,14 +2067,29 @@ extend<const B: usize> Prover<B> {
         return v;
     }
 
-    // Whether `d` is a `const fn`: its result depends on its arguments alone.
+    // Whether `d` is a `const fn` or a spec function whose result depends on its arguments alone: not one
+    // that reads memory through a raw pointer or a `static mut` (`Shared.impure`).
     fn is_const_fn(self: &Self, d: DefId) bool {
         if d.node == NODE_NONE || (d.node & NODE_BODY) != 0 || !self.pkg().modules.at(d.module as usize).has_ast {
             return false;
         }
-        // A spec function is a function of its arguments too.
         let a = self.ast_of(d.module);
-        return a.at_const(d.node).kind == NodeKind::NODE_FUNCTION && (a.ext(d.node).function.is_const() || a.ext(d.node).function.is_spec());
+        if a.at_const(d.node).kind != NodeKind::NODE_FUNCTION || !a.ext(d.node).function.is_const() && !a.ext(d.node).function.is_spec() {
+            return false;
+        }
+        if self.sh == null {
+            return true;
+        }
+        // The answer reads the bodies of `d` and of the `const fn`s it calls: a cached proof ends with them.
+        let key = d.module as u64 << 32 | d.node as u64;
+        let sh = self.shared();
+        self.note_read(d);
+        if let Some(v) = sh.deps.get(&key) {
+            for j in 0..v.len() {
+                self.note_read(DefId { module: (v[j] >> 32) as ModuleId, node: v[j] as NodeId });
+            }
+        }
+        return !sh.impure.contains_key(&key);
     }
 
     // The (width, signed) of type `ty` in module `m`: W_BOOL, an integer's width, or W_OTHER.
@@ -7509,15 +7660,20 @@ extend<const B: usize> Prover<B> {
         return false;
     }
 
+    // Whether the body's `panics if` excuses a check, a panic or an overflow of its own code where it holds.
+    const fn excused(self: &Self) bool {
+        return self.pan_cond != NONE && !self.in_ghost && self.chain_depth == 0;
+    }
+
     // Prove that the conditions `pc` imply `goal`; report obligation `key` when they do not.
     fn oblige(self: &mut Self, pc: &Vector<u32>, goal0: u32, key: u64, sp: tok::Span, msg: String, note: String) {
         if self.over || self.failed.contains_key(&key) || self.refining && !self.refine_all && key >> 56 != OB_REFINE {
             return;
         }
         // A body with a `panics if` may panic where it holds: a check, a panic or an overflow of its own
-        // code is an obligation only where it is false.
+        // code is an obligation only where it is false (`checked` gives an excused overflow its value).
         let kind = key >> 56;
-        let goal = if self.pan_cond != NONE && !self.in_ghost && self.chain_depth == 0 && (kind == OB_PANIC || kind == OB_OVERFLOW) {
+        let goal = if self.excused() && (kind == OB_PANIC || kind == OB_OVERFLOW) {
             self.tm.or(self.pan_cond, goal0)
         } else {
             goal0
@@ -7667,13 +7823,18 @@ extend<const B: usize> Prover<B> {
         return state[l as usize];
     }
 
-    // Whether local `l` of body `cb` names a `const` item, a value nothing writes.
+    // Whether local `l` of body `cb` names a `const` item, a value nothing writes: not a `static mut`, which
+    // any code may write between two reads.
     fn const_local(self: &Self, cb: &ir::CoreBody, l: u32) bool {
         let ld = cb.locals.at(l as usize);
         let d = ld.item;
-        return ld.storage == ir::LS_STATIC_REF && d.node != NODE_NONE && (d.node & NODE_BODY) == 0 && self.pkg().modules.at(
+        if ld.storage != ir::LS_STATIC_REF || d.node == NODE_NONE || (d.node & NODE_BODY) != 0 || !self.pkg().modules.at(
             d.module as usize,
-        ).has_ast && self.ast_of(d.module).at_const(d.node).kind == NodeKind::NODE_CONST;
+        ).has_ast {
+            return false;
+        }
+        let n = self.ast_of(d.module).at_const(d.node);
+        return n.kind == NodeKind::NODE_CONST && !unsafe n.as_data.const_def.is_static_mut;
     }
 
     // The value place `pl` of body `cb` holds. `all`: every whole local is modeled (a callee frame).
@@ -13105,8 +13266,17 @@ extend<const B: usize> Prover<B> {
             return exact;
         }
         if ovf == OVF_PROVE {
+            // Where a `panics if` excuses the overflow, a build that traps panics, but one that wraps
+            // (`release`) goes on with the wrapped value: unless the value fits, the path goes on with an
+            // unknown value of the type that is the exact one where it fits.
+            let ex = self.excused();
+            if ex && self.holds(pc, fits) {
+                return exact;
+            }
             self.oblige(pc, fits, key, sp, format("cannot prove that this operation does not overflow"), String::new());
-            return exact;
+            if !ex {
+                return exact;
+            }
         }
         let x = self.tm.at(exact);
         let r = self.tm.var(x.w, x.sg);
@@ -18845,7 +19015,8 @@ extend<const B: usize> Prover<B> {
 
     // Whether the walk of body `b` may give facts for the build (step 6): it holds a bounds check, and a
     // fact the checks can use (a contract, a callee's contract, a value of a pattern type); its function
-    // is called only from code the build proves (not `@export`: C passes any value).
+    // is called only from code the build proves (not `@export`: C passes any value; not `main`: the
+    // runtime passes any arguments).
     fn facts_wanted(self: &mut Self, b: &ir::CoreBody) bool {
         let mut any = false;
         for r in 0..b.rvalues.len() {
@@ -18856,7 +19027,10 @@ extend<const B: usize> Prover<B> {
             return false;
         }
         let a = self.ast_of(b.owner.module);
-        if a.at_const(b.owner.node).kind == NodeKind::NODE_FUNCTION && a.attr_of(b.owner.node, AttrKind::ATTR_EXPORT) != null {
+        if a.at_const(b.owner.node).kind == NodeKind::NODE_FUNCTION && (a.attr_of(b.owner.node, AttrKind::ATTR_EXPORT) != null || self.pkg().is_entry(
+            b.owner.module,
+            b.owner.node,
+        )) {
             return false;
         }
         if b.contracts.len() != 0 {
@@ -24443,7 +24617,15 @@ pub(package) fn check_module(
     stop: fn(*mut void, bool) bool,
     sctx: *mut void,
 ) bool {
-    let mut sh = Shared { shells: Vector::<ir::CoreBody>::new(), shell_ix: Map::<u64, u32>::new(), scc: comp.clone() };
+    let mut deps = Map::<u64, Vector<u64>>::new();
+    let impure = impure_consts(p, keep, &mut deps);
+    let mut sh = Shared {
+        shells: Vector::<ir::CoreBody>::new(),
+        shell_ix: Map::<u64, u32>::new(),
+        scc: comp.clone(),
+        impure: impure,
+        deps: deps,
+    };
     let mut pv = Prover::<NUM_NARROW>::new(p, keep, p.prelude_lookup("Slice", true));
     pv.lower_shells(&mut sh, mods);
     if *next != 0 {
@@ -24510,7 +24692,15 @@ pub(package) fn check_kept(
     warned: &mut u32,
     lint: &mut loader::ProofLint,
 ) bool {
-    let mut sh = Shared { shells: Vector::<ir::CoreBody>::new(), shell_ix: Map::<u64, u32>::new(), scc: comp.clone() };
+    let mut deps = Map::<u64, Vector<u64>>::new();
+    let impure = impure_consts(p, keep, &mut deps);
+    let mut sh = Shared {
+        shells: Vector::<ir::CoreBody>::new(),
+        shell_ix: Map::<u64, u32>::new(),
+        scc: comp.clone(),
+        impure: impure,
+        deps: deps,
+    };
     let mut pv = Prover::<NUM_NARROW>::new(p, keep, p.prelude_lookup("Slice", true));
     pv.rd_on = true;
     let mut all = Vector::<bool>::with_capacity(p.modules.len());

@@ -120,7 +120,9 @@ when it finds one (`for example: x = 0, y = 3`). It proves:
   binding lies from the start up to the end);
 - each operation that can trap (overflow, a division by zero, a shift count, a narrowing), each
   `assert` and each `panic` call of its own code does not, in a function with clauses, except where
-  its `panics if` holds; a callee's `panics if` is false at each call from such a function or from
+  its `panics if` holds; there a build that wraps (`release`) goes on past an overflow, so the
+  proof goes on with an unknown value of the type (the exact one where the proof shows it fits);
+  test the condition and call `panic` to panic in every build; a callee's `panics if` is false at each call from such a function or from
   ghost code. A conformance's `panics if` implies its interface method's (none: `false`);
 - `decreases`: at each call of the function to itself, and at each call to a function of the same
   cycle of calls, the measure is at least 0 and below its value at the caller's start; every
@@ -228,7 +230,8 @@ reference, its cast to a pointer and the `ptr` of a slice with a `len` above 0 a
 `sizeof(T)` of a type parameter is at most `isize::MAX` and `alignof(T)` at least 1. A literal's
 omitted fields are 0. Equal
 operands give equal results: `requires i == j` proves `a[i] == a[j]`, `half(x) == half(y)` for a
-`const fn`, `x / 3 == y / 3`, also where the rows imply the equality (`x <= y, y <= x`). A
+`const fn` that reads no memory through a raw pointer or a `static mut` (nor calls one that does),
+`x / 3 == y / 3`, also where the rows imply the equality (`x <= y, y <= x`). A
 proof walks each path of the body; past a cap of steps it walks the body once more with the paths
 merged where branches join, so many branches in a row do not exhaust it. A body whose merged walk
 cannot prove its obligations gets the path walk with the whole budget. A proof that goes over its
