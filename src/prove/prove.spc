@@ -7863,7 +7863,7 @@ extend<const B: usize> Prover<B> {
     }
 
     // A field of slice `v`: its length (`len`) is the sequence's, and its pointer is not null where the
-    // length is not 0, as it points at that many elements.
+    // length is not 0, as it points at that many elements (operations.md, Valid values).
     fn slice_field(self: &mut Self, v: u32, len: bool) u32 {
         let n = self.sq1(SQ_SLEN, v, self.pw, false);
         // A literal `Slice { ptr, len }`: its length is its member.
@@ -11962,16 +11962,17 @@ extend<const B: usize> Prover<B> {
         return r;
     }
 
-    // Pointer `p` moved by `n` elements of `es` bytes (`op` T_ADD or T_SUB). Arithmetic stays inside its
-    // object (operations.md: else undefined), and no object is at address 0: a pointer that is not null
-    // moves to one that is not, by `n * es` bytes with no wrap.
+    // Pointer `p` moved by `n` elements of `es` bytes (`op` T_ADD or T_SUB). Arithmetic that runs stays inside
+    // its object (operations.md: else undefined), and no object is at address 0: a pointer that is not null
+    // moves to one that is not, by `n * es` bytes with no wrap. Ghost code never runs, so no such rule
+    // holds there: a move made in it has no facts (`ghost_blk`).
     fn ptr_offset(self: &mut Self, op: u8, p: u32, n: u32, es: u32) u32 {
         let mut xs = Vector::<u32>::new();
         xs.push(p);
         xs.push(n);
         xs.push(es);
         let r = self.tm.call(skey_mix(16, op), &xs, W_OTHER, false);
-        if !self.ptrd.contains_key(&r) {
+        if !self.ptrd.contains_key(&r) && !self.ghost_blk {
             self.ptrd.insert(r, true);
             let nl = self.null_ptr();
             let a = self.tm.cmp(T_EQ, p, nl);
@@ -17541,17 +17542,18 @@ extend<const B: usize> Prover<B> {
         return i;
     }
 
-    // Whether term `t` is at least 0 by its form: a constant at least 0, a `nat`, or a value of an unsigned
-    // fixed-width type (also cast to `int`).
+    // Whether term `t` is at least 0 by its form: a constant at least 0, a `nat` whose value is one
+    // (`Terms::nat_valued`), a value of an unsigned fixed-width type, or a cast of such a value to `int` or
+    // `nat` (a cast to a signed fixed width may wrap below 0: `x as i64` of an `u64`).
     fn not_negative(self: &Self, t: u32) bool {
         let x = self.tm.at(t);
         if x.op == T_INT {
             return !x.k.is_negative();
         }
-        if x.w == W_NAT || x.w <= 64 && !x.sg && x.w != W_OTHER && x.w != W_BOOL {
+        if x.w == W_NAT && self.tm.nat_valued(t, 0) || x.w <= 64 && !x.sg && x.w != W_OTHER && x.w != W_BOOL {
             return true;
         }
-        return x.op == T_CAST && self.not_negative(x.a);
+        return x.op == T_CAST && exact_w(x.w) && self.not_negative(x.a);
     }
 
     // `len(s)`, a `nat`: of the sequence with no element 0, of a push one more, of a concatenation the sum

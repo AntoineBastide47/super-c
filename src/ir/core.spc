@@ -1313,23 +1313,23 @@ fn note_compare(b: &mut CoreBody, x: OperandId, y: OperandId, op: u8, a: &Ast, p
         if !less(tmin, c) {
             return;
         }
-        hi = c - 1;
+        hi = c.wrapping_sub(1);
     } else if o == tt::TokenType::LessThanEqual as u8 {
         hi = c;
     } else if o == tt::TokenType::GreaterThan as u8 {
         if !less(c, tmax) {
             return;
         }
-        lo = c + 1;
+        lo = c.wrapping_add(1);
     } else if o == tt::TokenType::GreaterThanEqual as u8 {
         lo = c;
     } else if o == tt::TokenType::EqualEqual as u8 {
         lo = c;
         hi = c;
     } else if o == tt::TokenType::BangEqual as u8 && c == tmin {
-        lo = c + 1;
+        lo = c.wrapping_add(1);
     } else if o == tt::TokenType::BangEqual as u8 && c == tmax {
-        hi = c - 1;
+        hi = c.wrapping_sub(1);
     } else {
         return;
     }

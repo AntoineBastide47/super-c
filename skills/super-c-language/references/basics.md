@@ -222,8 +222,9 @@ They also model struct fields, arrays of a constant length and
 their views (an element read by an index the path proves in bounds), and references; a call that
 may write memory, a drop and a write through a pointer forget the values a reference reaches. A
 pointer is `null` or an address: `p as usize` is 0 exactly for `null`, `p + n` of a pointer that is
-not null is not null and lies `n * sizeof(T)` bytes past it (arithmetic stays inside its object), and
-a reference, its cast to a pointer and the `ptr` of a slice with a `len` above 0 are not null.
+not null, in code that runs, is not null and lies `n * sizeof(T)` bytes past it (arithmetic stays
+inside its object; ghost code never runs, so a move in a clause or a lemma has no such fact), and a
+reference, its cast to a pointer and the `ptr` of a slice with a `len` above 0 are not null.
 `sizeof(T)` of a type parameter is at most `isize::MAX` and `alignof(T)` at least 1. A literal's
 omitted fields are 0. Equal
 operands give equal results: `requires i == j` proves `a[i] == a[j]`, `half(x) == half(y)` for a

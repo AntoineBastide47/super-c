@@ -554,6 +554,18 @@ fn unproved_ghost_code_is_an_error() {
         "const fn width(t: u8) u32 {\n    if t == 1 {\n        return 8;\n    }\n    return 64;\n}\nspec fn fits(t: u8) bool {\n    return t >= 1 && t <= 2;\n}\nlemma l(t: u8) requires fits(t) ensures width(t) < 64 {}\n",
         "cannot prove this 'ensures' clause",
     );
+    // `x as i64` of an `u64` of 2^63 is below 0: a cast to a signed width is no length at least 0.
+    b.add(
+        "a length of a sequence cut at a signed cast that wraps",
+        "import std::spec::seq as *;\nlemma l(s: Seq<u8>, x: u64)\n    requires x >= 9223372036854775808\n    requires s.subrange(0, (x as i64) as int).len() >= 0\n    ensures false\n{}\n",
+        "cannot prove this 'ensures' clause",
+    );
+    // A pointer moved in ghost code moves nowhere it must stay: no rule bounds `n` there.
+    b.add(
+        "a pointer moved in a clause bounded as one moved in code that runs",
+        "lemma l(p: *mut u64, n: usize)\n    requires p != null\n    requires unsafe (p + n) != null\n    ensures n < 2305843009213693952\n{}\n",
+        "cannot prove this 'ensures' clause",
+    );
     // `257 as u8` is 1: a narrowing cast of a shift count is part of the count.
     b.add(
         "a shift by a narrowed count read as the wide count",
@@ -2530,6 +2542,26 @@ fn main() i32 {
 }
 )",
         44,
+    );
+    // A `requires` that bounds a parameter by the least or greatest value next to its type's end: the entry
+    // range's bound is one past the constant.
+    b.add(
+        "a parameter required above -1",
+        M"(fn above_m1(x: i32) i32
+    requires x > -1
+{
+    return x;
+}
+fn below_0(x: i32) i32
+    requires x < 0
+{
+    return x + 8;
+}
+fn main() i32 {
+    return above_m1(4) + below_0(-4);
+}
+)",
+        8,
     );
     // A narrowing cast of a shift count wraps it: `257 as u8` is 1, so `4 >> 1 >> 1` is 1.
     b.add(

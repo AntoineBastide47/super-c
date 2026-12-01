@@ -115,14 +115,17 @@ its default, and a table indexed by the tag needs no bound test. A value that br
 undefined. Only `unsafe` code, `std::mem::ptr::cast_mut` and values from C can make one. An
 integer cast to a plain enum (`n as Color`) checks the value outside `unsafe`: a value that is no
 discriminant fails with "assertion failed" (a range test for consecutive discriminants, else one
-test per variant); inside `unsafe` the cast is unchecked. A union member read as a `bool` or an
-enum (or an aggregate holding one) needs `unsafe`.
+test per variant); inside `unsafe` the cast is unchecked. A union member read as a `bool`, an
+enum, a reference, a slice view or a struct with an `invariant` (or an aggregate holding one) needs
+`unsafe`.
 
 | Type | Valid values |
 |------|--------------|
 | `bool` | 0 and 1 |
 | an enum, payload-less or tagged | its declared discriminants (an enum with a negative discriminant carries no fact); a C enum (`extern "C"`) takes every value of its C type |
 | `char` | every byte: 0 to 255 (no invalid value) |
+| a slice view (`[]T`, `[]mut T`) | a `ptr` that is not `null` where `len` is above 0 (only `unsafe` code can build one: a literal of the view, a union read) |
+| a struct with an `invariant` | the values its invariant holds for (its methods keep it; a union read needs `unsafe`) |
 | `&T`, `&mut T` | non-null, aligned to `T`, addressing a live `T` |
 
 ## Floating point
@@ -148,7 +151,7 @@ enum (or an aggregate holding one) needs `unsafe`.
 | an object larger than `isize::MAX` bytes | undefined: no allocation, local or static is that large |
 | a write through the result of `std::mem::ptr::cast_mut` or `from_addr_mut` while a shared borrow (`&T`, `[]T`, `str`) of those bytes is live | undefined: the optimizer keeps a shared borrow's loads across every write |
 | a container's buffer (`Vector.ptr`, `Box.ptr`, `@owned` fields) reached by another path while a reference to the container is live | undefined: under a `&mut` the buffer is exclusive, under a `&` read-only, one level deep |
-| a union member or `bit_cast` read that makes a value no valid bit pattern of its type gives (Valid values) | undefined; a union read of a `bool` or an enum needs `unsafe` |
+| a union member or `bit_cast` read that makes a value no valid bit pattern of its type gives (Valid values) | undefined; a union read of a `bool`, an enum, a reference, a slice view or a struct with an `invariant` needs `unsafe` |
 | a local after its scope ends, or a value after it moved out or was dropped | dead: an access through a pointer to it is undefined. Its storage may hold another value: the optimizer gives locals whose scopes never overlap one stack slot, and drops a store into a local that nothing reads before its scope ends (a call or a panic before the end may read it while unwinding, so a store before one stays) |
 | one-past pointer | can be made, compared, and subtracted; not dereferenced |
 | subtraction | both pointers in one object, the distance an exact multiple of `sizeof(T)`; a zero-sized `T` traps ("pointer distance on a zero-sized element type") |

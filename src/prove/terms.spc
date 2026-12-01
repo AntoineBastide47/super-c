@@ -1654,7 +1654,7 @@ extend<const B: usize> Terms<B> {
     // at least 0 where it is made), a constant at least 0, or a product, quotient or remainder of such
     // values. An operation typed `nat` over an `int` is not: `x as nat` keeps the term `x`, its fact `x >= 0`
     // only on the path, so `(i as nat) / 3` of a spec function's other branch may be below 0.
-    fn nat_valued(self: &Self, t: u32, depth: u32) bool {
+    pub(package) fn nat_valued(self: &Self, t: u32, depth: u32) bool {
         let x = self.ts[t as usize];
         if x.op == T_INT {
             return !x.k.is_negative();

@@ -2269,8 +2269,9 @@ fn const_pointers_never_become_mut() {
     );
 }
 
-// A `bool` or an enum holds only its values: a union read of one needs `unsafe`, and an integer becomes an
-// enum only when it is one of its discriminants (consecutive ones: a range test; others: each value).
+// A `bool`, an enum, a slice view or a struct with an invariant holds only its values: a union read of one
+// needs `unsafe`, and an integer becomes an enum only when it is one of its discriminants (consecutive
+// ones: a range test; others: each value).
 @test
 fn bools_and_enums_hold_only_their_values() {
     h::expect_err_msg(
@@ -2281,6 +2282,16 @@ fn bools_and_enums_hold_only_their_values() {
     h::expect_ok(
         "the read inside unsafe",
         "union U { b: bool, n: u8 }\nfn main() i32 { let u = U { n: 1 }; return unsafe (u.b) as i32 - 1; }\n",
+    );
+    h::expect_err_msg(
+        "a union field read as a struct with an invariant",
+        "struct S invariant self.i < 4 { i: usize }\nunion U { a: usize, b: S }\nfn at(s: S) usize { return s.i; }\nfn main() i32 { let u = U { a: 9 }; return at(u.b) as i32; }\n",
+        "reading a union field of type 'S' requires an 'unsafe' block",
+    );
+    h::expect_err_msg(
+        "a union field read as a slice view",
+        "struct Two { a: usize, b: usize }\nunion U { t: Two, s: []'static u8 }\nfn main() i32 { let u = U { t: Two { a: 16, b: 1 } }; let v = u.s; return v.len() as i32; }\n",
+        "reading a union field of type 'Slice<u8>' requires an 'unsafe' block",
     );
     h::expect_runs(
         "an integer that is no discriminant fails",

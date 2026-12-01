@@ -17507,7 +17507,8 @@ extend<'a> TypeChecker<'a> {
         return true;
     }
     // Does a value of `ty` have bit patterns that are no value (the language's valid-value contract): a
-    // `bool`, a reference, an enum that is not C's, or a struct or array holding one in its own storage?
+    // `bool`, a reference, a slice view, an enum that is not C's, a struct with an `invariant`, or a struct
+    // or array holding one in its own storage?
     fn tc_has_invalid(self: &mut Self, ty: TypeId, depth: i32) bool {
         if ty == TYPE_NONE || depth > 8 {
             return false;
@@ -17516,7 +17517,7 @@ extend<'a> TypeChecker<'a> {
         if y.kind == TypeKind::TYPE_BUILTIN {
             return unsafe y.as_data.builtin == BuiltinType::BT_BOOL;
         }
-        if y.kind == TypeKind::TYPE_REFERENCE {
+        if y.kind == TypeKind::TYPE_REFERENCE || y.kind == TypeKind::TYPE_SLICE {
             return true;
         }
         if y.kind == TypeKind::TYPE_ARRAY {
@@ -17546,6 +17547,10 @@ extend<'a> TypeChecker<'a> {
         }
         if dn.kind != NodeKind::NODE_STRUCT || unsafe (*self.mod_ast(om)).ext(od).aggregate.is_union {
             return false;
+        }
+        let (cs, ce) = unsafe (*self.mod_ast(om)).contracts_of(od);
+        if cs != ce || self.tc_is_view_decl(om, od) {
+            return true;
         }
         let ms = unsafe (*self.mod_ast(om)).ext(od).aggregate.members;
         for j in 0..ms.len {
