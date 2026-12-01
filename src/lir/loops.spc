@@ -4811,12 +4811,15 @@ extend LoopOpt {
             return 0;
         }
         let t = b.insts[w as usize];
+        if t.op != O_ADD && t.op != O_SUB {
+            return 0;
+        }
         let k = count_unit(b, t.b, type_bits(s.ty, 8));
-        if t.op != O_ADD && t.op != O_SUB || t.a != pv || k != 1 && k != -1 || self.reads(b, u, pv) != 2 || self.reads(
+        if t.a != pv || k != 1 && k != -1 || self.reads(b, u, pv) != 2 || self.reads(b, u, w) != 1 || self.reads(
             b,
             u,
-            w,
-        ) != 1 || self.reads(b, u, a) != 1 {
+            a,
+        ) != 1 {
             return 0;
         }
         return self.flag_bytes(b, u, s.a, FLAG_DEPTH);
@@ -12667,9 +12670,11 @@ extend LoopOpt {
         let pa = (ci.a & VPARAM) != 0 && (ci.a & ~VPARAM) >= hb0.param_start && (ci.a & ~VPARAM) < hb0.param_start + hb0.param_len as u32;
         let pb = (ci.b & VPARAM) != 0 && (ci.b & ~VPARAM) >= hb0.param_start && (ci.b & ~VPARAM) < hb0.param_start + hb0.param_len as u32;
         self.gq = NONE;
-        // A counter down by 1 while not 0 (`grev`).
-        let za = is_const(b, ci.a) && raw_const(b, ci.a) == 0;
-        let zb = is_const(b, ci.b) && raw_const(b, ci.b) == 0;
+        // A counter down by 1 while not 0 (`grev`): a comparison's operands (another test, of an offset
+        // head or a rotated loop, has none).
+        let cmp = ci.op == O_ICMP;
+        let za = cmp && is_const(b, ci.a) && raw_const(b, ci.a) == 0;
+        let zb = cmp && is_const(b, ci.b) && raw_const(b, ci.b) == 0;
         let qd = if pa && zb && (in_taken && (ci.aux == C_NE || ci.aux == C_UGT) || !in_taken && (ci.aux == C_EQ || ci.aux == C_ULE)) {
             ci.a
         } else if pb && za && (in_taken && (ci.aux == C_NE || ci.aux == C_ULT) || !in_taken && (ci.aux == C_EQ || ci.aux == C_UGE)) {

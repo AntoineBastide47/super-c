@@ -2915,6 +2915,44 @@ extend Gen {
         self.csave.truncate(0);
     }
 
+    // Whether instruction `i`, a rare block's call right after one whose saved registers are not back yet,
+    // keeps them saved: it reads none of their values, and every scratch home `save_scratch` would save
+    // around it is among them with its value. The restore then waits for `i`'s end.
+    fn keeps_saved(self: &mut Self, i: u32) bool {
+        if !self.rarec[i as usize] {
+            return false;
+        }
+        let us = self.cr.lv.uses_of(i);
+        for q in 0..us.len() {
+            let x = self.cr.vx(us[q]);
+            for k in 0..self.csave.len() {
+                if self.csave[k].2 == x {
+                    return false;
+                }
+            }
+        }
+        let wide = ast::pick(self.vclob(self.cr.b().insts[i as usize]), self.vsave(), 0u64);
+        let mut m = self.cr.held & self.cr.fixed_busy & ~self.xfix & (~self.vsave() | wide);
+        // Each step clears one register's bit: at most 48 steps.
+        while m != 0 {
+            let r = m.trailing_zeros() as u8;
+            m &= m - 1;
+            let x = self.cr.owner[r as usize];
+            let lives = self.cr.live_on(x) && !self.cr.lv.dead_past(self.cr.b(), x, i);
+            if !lives || (wide & bit(r)) != 0 && type_bytes(self.cr.xty(x), self.cr.ptr) <= 16 {
+                continue;
+            }
+            let mut found = false;
+            for k in 0..self.csave.len() {
+                found = found || self.csave[k].0 == r && self.csave[k].2 == x;
+            }
+            if !found {
+                return false;
+            }
+        }
+        return true;
+    }
+
     // `cpre` and `cpos`: the calls that return to a use (`clobbers`, not `dead_end`)
     // before each instruction index, and the blocks holding one before each layout position; `vpre` and
     // `vpos` the same for the ones that write the vector homes (`vclob`).
@@ -4947,7 +4985,13 @@ extend Gen {
             }
         }
         let dbg = unsafe (*self.pkg).debug;
+        // The registers a rare block's call saved and left saved for the call right after it (`keeps_saved`).
+        let mut kept: usize = 0;
         for i in bk.start..bk.start + bk.len {
+            if kept != 0 && !self.keeps_saved(i) {
+                self.restore_scratch(kept);
+                kept = 0;
+            }
             if dbg {
                 place::row(&mut self.rows, self.c.len(), b.locs[i as usize]);
             }
@@ -4961,14 +5005,23 @@ extend Gen {
             }
             // The saves write no register: what the registers hold stands (`left_in`).
             let fresh = self.c.len() == self.arr_at;
-            let saved = self.save_scratch(i);
+            let saved = if kept != 0 {
+                kept
+            } else {
+                self.save_scratch(i)
+            };
+            kept = 0;
             if fresh {
                 self.arr_at = self.c.len();
             }
             if !self.inst(i) {
                 return false;
             }
-            self.restore_scratch(saved);
+            if saved != 0 && self.rarec[i as usize] && i + 1 < bk.start + bk.len && self.rarec[i as usize + 1] {
+                kept = saved;
+            } else {
+                self.restore_scratch(saved);
+            }
             self.end_inst();
         }
         // The values whose range ends here.

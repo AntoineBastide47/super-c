@@ -1599,6 +1599,41 @@ extend Gen {
         self.csown.truncate(0);
     }
 
+    // Whether instruction `i`, a rare block's call right after one whose saved registers are not back yet,
+    // keeps them saved: it reads none of their values, and every scratch home whose value lives past it is
+    // among them with that value. The restore then waits for `i`'s end.
+    fn keeps_saved(self: &mut Self, i: u32) bool {
+        if !self.rarec[i as usize] {
+            return false;
+        }
+        let us = self.cr.lv.uses_of(i);
+        for q in 0..us.len() {
+            let x = self.cr.vx(us[q]);
+            for k in 0..self.csown.len() {
+                if self.csown[k] == x {
+                    return false;
+                }
+            }
+        }
+        let mut m = self.cr.held & self.cr.fixed_busy & (XSCR_LEAF | vscr());
+        // Each step clears one register's bit: at most 64 steps.
+        while m != 0 {
+            let r = m.trailing_zeros() as u8;
+            m &= m - 1;
+            let x = self.cr.owner[r as usize];
+            if self.cr.live_on(x) && !self.cr.lv.dead_past(self.cr.b(), x, i) {
+                let mut found = false;
+                for k in 0..self.csave.len() {
+                    found = found || self.csave[k] == r && self.csown[k] == x;
+                }
+                if !found {
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
+
     // `cpre` and `cpos`: the calls that return to a use (`clobbers`, not `dead_end`)
     // before each instruction index, and the blocks holding one before each layout position.
     // `hform`, with FEAT_FP16 (`Package.half`): an `fadd`, `fsub`, `fmul` or `fdiv` of two f32 values that
@@ -3669,7 +3704,13 @@ extend Gen {
             }
         }
         let dbg = unsafe (*self.pkg).debug;
+        // The registers a rare block's call saved and left saved for the call right after it (`keeps_saved`).
+        let mut kept: usize = 0;
         for i in bk.start..bk.start + bk.len {
+            if kept != 0 && !self.keeps_saved(i) {
+                self.restore_scratch(kept);
+                kept = 0;
+            }
             if dbg {
                 place::row(&mut self.rows, self.code.len() as u64, b.locs[i as usize]);
             }
@@ -3692,14 +3733,23 @@ extend Gen {
             }
             // The saves write no register: what the argument registers hold stands (`arrived_in`).
             let fresh = self.code.len() as u32 == self.arr_at;
-            let saved = self.save_scratch(i);
+            let saved = if kept != 0 {
+                kept
+            } else {
+                self.save_scratch(i)
+            };
+            kept = 0;
             if fresh {
                 self.arr_at = self.code.len() as u32;
             }
             if !self.inst(i) {
                 return false;
             }
-            self.restore_scratch(saved);
+            if saved != 0 && self.rarec[i as usize] && i + 1 < bk.start + bk.len && self.rarec[i as usize + 1] {
+                kept = saved;
+            } else {
+                self.restore_scratch(saved);
+            }
             self.end_inst();
         }
         // The values whose range ends here.
@@ -6003,7 +6053,8 @@ extend Gen {
             base
         };
         let roff = ast::pick(base == a::SP || base == a::FP && boff != 0, 0, boff);
-        if scale != 0 && (scale & scale - 1) == 0 && scale <= 16 {
+        // The shifted-register form shifts by up to 63.
+        if scale != 0 && (scale & scale - 1) == 0 {
             self.emit(a::addsub_reg(true, 0, false, rd, rb, idx, 0, scale.trailing_zeros() as u32));
         } else {
             self.mov_imm(a::IP1 as u8, scale, true);
@@ -6095,25 +6146,36 @@ extend Gen {
         } else {
             first_off
         };
-        if off % size != 0 || off < -64 * size || off > 63 * size {
+        if off % size != 0 {
             return false;
         }
         // Runs of four 8-byte stores of 0 at consecutive offsets: a zeroed q register, stored twice per 32
-        // bytes (clang's `movi` and `stp q`).
+        // bytes (clang's `movi` and `stp q`). Past the reach of a pair of q registers, from x17 set to the
+        // first store's address when one `add` sets it and two runs or more pay for it.
         let quads = if !load && j == i + 1 && !reverse && size == 8 && off % 16 == 0 && step == NONE {
             self.zero_quads(i)
         } else {
             0
         };
-        if quads != 0 && off >= -1024 && off + 32 * (quads as i64 - 1) <= 1008 {
+        let near = off >= -1024 && off + 32 * (quads as i64 - 1) <= 1008;
+        if quads != 0 && (near || quads >= 2 && base != a::IP1 && off >= 0 && off < 4096) {
             self.frame_use(base);
+            let (qb, qo) = if near {
+                (base, off as i32)
+            } else {
+                self.emit(a::add_imm(true, a::IP1, base, off as u32));
+                (a::IP1, 0)
+            };
             // MOVI V31.2D, #0.
             self.emit(0x6F00E41F);
             for q in 0..quads {
-                self.emit(a::ldstp(a::M_VQ, false, 2, 31, 31, base, off as i32 + 32 * q as i32));
+                self.emit(a::ldstp(a::M_VQ, false, 2, 31, 31, qb, qo + 32 * q as i32));
             }
             self.paired = i + 4 * quads - 1;
             return true;
+        }
+        if off < -64 * size || off > 63 * size {
+            return false;
         }
         let m = mkind(ty, load);
         let (ra, rb) = if load {

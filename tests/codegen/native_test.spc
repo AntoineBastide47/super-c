@@ -836,6 +836,158 @@ fn runs_of_zero_stores_run() {
     assert_eq(run_wasm(lir, drv), 0);
 }
 
+// A pointer stepped by a power of two past 16 (64, 4096, of a negative index too) is one `add` of the
+// index shifted (no product of the scale), and runs of eight 8-byte stores of 0 past the
+// reach of a pair of x registers (504) are a zeroed q register stored by `stp q`: at 512 from the
+// pointer, at 1024 from x17 set to that address.
+@test
+fn wide_scales_and_far_zero_runs_take_shifts_and_q_pairs() {
+    let lir = M"(lir ptr 8
+sym @at64 fn global
+sym @at4k fn global
+sym @far fn global
+fn @at64
+  sig (ptr, i64) -> i64
+b0(v0: ptr, v1: i64):
+  v2 = ptradd v0, v1 * 64
+  v3 = load.i64 v2+8 align 3
+  ret v3
+fn @at4k
+  sig (ptr, i64) -> i64
+b0(v0: ptr, v1: i64):
+  v2 = ptradd v0, v1 * 4096
+  v3 = load.i64 v2+16 align 3
+  ret v3
+fn @far
+  sig (ptr) -> void
+b0(v0: ptr):
+  v1 = iconst.i64 0
+  store v1, v0+512 align 0
+  store v1, v0+520 align 0
+  store v1, v0+528 align 0
+  store v1, v0+536 align 0
+  store v1, v0+544 align 0
+  store v1, v0+552 align 0
+  store v1, v0+560 align 0
+  store v1, v0+568 align 0
+  store v1, v0+1024 align 0
+  store v1, v0+1032 align 0
+  store v1, v0+1040 align 0
+  store v1, v0+1048 align 0
+  store v1, v0+1056 align 0
+  store v1, v0+1064 align 0
+  store v1, v0+1072 align 0
+  store v1, v0+1080 align 0
+  ret
+)";
+    let mut o = Vector::<u8>::new();
+    assert(object_of(lir, tgt::axis_index("linux", false), tgt::axis_index("aarch64", true), 0, &mut o), "the object");
+    // MADD; ADD (shifted register) LSL #6 and LSL #12; MOVI v31.2d, #0; STP q (signed offset); ADD x17, xn, #1024.
+    assert_eq(elf_text_count(&o, 0xFFE08000, 0x9B000000), 0);
+    assert_eq(elf_text_count(&o, 0xFFE0FC00, 0x8B001800), 1);
+    assert_eq(elf_text_count(&o, 0xFFE0FC00, 0x8B003000), 1);
+    assert_eq(elf_text_count(&o, 0xFFFFFFFF, 0x6F00E41F), 2);
+    assert_eq(elf_text_count(&o, 0xFFC00000, 0xAD000000), 4);
+    assert_eq(elf_text_count(&o, 0xFFFFFC1F, 0x91100011), 1);
+    if !cli::has_cc() {
+        return; // a C driver links it
+    }
+    let drv = M"(#include <stdint.h>
+int64_t at64(const int64_t *, int64_t);
+int64_t at4k(const int64_t *, int64_t);
+void far(uint64_t *);
+static int64_t big[4096];
+int main(void) {
+  for (int i = 0; i < 4096; i++) big[i] = i * 3 + 1;
+  if (at64(big, 5) != big[41]) return 1;
+  if (at4k(big, 3) != big[1538]) return 2;
+  if (at4k(big + 2048, -1) != big[1538]) return 3;
+  uint64_t z[160];
+  for (int i = 0; i < 160; i++) z[i] = 5;
+  far(z);
+  for (int i = 0; i < 160; i++) {
+    int zero = (i >= 64 && i < 72) || (i >= 128 && i < 136);
+    if (z[i] != (zero ? 0u : 5u)) return 4;
+  }
+  return 0;
+}
+)";
+    assert_eq(run_native(lir, drv), 0);
+    assert_eq(run_wasm(lir, drv), 0);
+}
+
+// Two calls in a row in a rare block save the values that live past them once, before the first, and
+// restore them once, after the second: one `stp` and one `ldp` of x registers at sp on arm64, one store
+// and one load per register on x86-64. The values come back over a callee that writes every
+// caller-saved register.
+@test
+fn back_to_back_rare_calls_save_once() {
+    let lir = M"(lir ptr 8
+sym @twice fn global
+sym @clob fn global
+fn @twice
+  sig (i64, i64, i8) -> i64
+b0(v0: i64, v1: i64, v2: i8):
+  v3 = add.i64 v0, v1
+  v4 = mul.i64 v0, v1
+  br v2, b1, b2
+b1: unlikely
+  call @clob() : () -> void
+  call @clob() : () -> void
+  jmp b2
+b2:
+  v5 = sub.i64 v3, v4
+  ret v5
+)";
+    let mut o = Vector::<u8>::new();
+    assert(
+        object_of(lir, tgt::axis_index("linux", false), tgt::axis_index("aarch64", true), 0, &mut o),
+        "the arm64 object",
+    );
+    // STP and LDP of x registers at sp (signed offset).
+    assert_eq(elf_text_count(&o, 0xFFC003E0, 0xA90003E0), 1);
+    assert_eq(elf_text_count(&o, 0xFFC003E0, 0xA94003E0), 1);
+    let mut x = Vector::<u8>::new();
+    assert(
+        object_of(lir, tgt::axis_index("linux", false), tgt::axis_index("x86_64", true), 0, &mut x),
+        "the x86-64 object",
+    );
+    let (at, size) = elf_text(&x);
+    let mut stores: u32 = 0;
+    let mut loads: u32 = 0;
+    for k in at..at + size - 3 {
+        // MOV [rsp + disp], r64 and MOV r64, [rsp + disp]: REX.W, 89 or 8B, mod 00 or 01 with rm 100, SIB 24.
+        if (x[k] & 0xFB) == 0x48 && (x[k + 2] & 0x87) == 0x04 && x[k + 3] == 0x24 {
+            stores += (x[k + 1] == 0x89) as u32;
+            loads += (x[k + 1] == 0x8B) as u32;
+        }
+    }
+    assert_eq(stores, 2);
+    assert_eq(loads, 2);
+    if !cli::has_cc() {
+        return; // a C driver links it
+    }
+    let drv = M"(#include <stdint.h>
+int64_t twice(int64_t, int64_t, int8_t);
+static int n;
+void clob(void) {
+#if defined(__aarch64__)
+  __asm__ volatile("mov x0, #7\n mov x1, #7\n mov x2, #7\n mov x3, #7\n mov x4, #7\n mov x5, #7\n mov x6, #7\n mov x7, #7\n mov x8, #7\n mov x9, #7\n mov x10, #7\n mov x11, #7\n mov x12, #7\n mov x13, #7\n mov x14, #7\n mov x15, #7" ::: "x0", "x1", "x2", "x3", "x4", "x5", "x6", "x7", "x8", "x9", "x10", "x11", "x12", "x13", "x14", "x15");
+#elif defined(__x86_64__)
+  __asm__ volatile("mov $7, %%eax\n mov $7, %%ecx\n mov $7, %%edx\n mov $7, %%esi\n mov $7, %%edi\n mov $7, %%r8d\n mov $7, %%r9d\n mov $7, %%r10d\n mov $7, %%r11d" ::: "rax", "rcx", "rdx", "rsi", "rdi", "r8", "r9", "r10", "r11");
+#endif
+  n++;
+}
+int main(void) {
+  if (twice(9, 4, 0) != -23) return 1;
+  if (twice(9, 4, 1) != -23 || n != 2) return 2;
+  return 0;
+}
+)";
+    assert_eq(run_native(lir, drv), 0);
+    assert_eq(run_wasm(lir, drv), 0);
+}
+
 // Atomic read-modify-writes that return the old value, compare-and-swaps that store and that do not, and
 // acquire and sequentially consistent loads of 8 to 64 bits: arm64 with LSE (`ldadd`, `cas`) and without
 // (exclusive load and store loops), with RCpc (`ldapr`) and without.

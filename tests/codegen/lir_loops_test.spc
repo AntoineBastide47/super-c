@@ -5001,6 +5001,90 @@ fn sums_of_flags_count_in_lane_accumulators() {
     assert(!text_of(&off, "flag").contains(": v16i8"), "no lane accumulators without the budget");
 }
 
+// Loops that call where a count or a bounds check would be (what calls left in place, as with inlining
+// off, give): `count` steps its sum by a select of a call's result, `scan` tests a call's result in its
+// header, whose other edge enters a cold block. A call's signature index is no value: the vectorizer and
+// the bounds-check versioning read no operand of the call, each loop stays, and both compute as before.
+const CALLS_IN_LOOPS: str = M"(lir ptr 8
+sym @pad fn global noinline
+sym @pick fn global noinline
+sym @ok fn global noinline
+sym @count fn global
+sym @scan fn global
+fn @pad
+  sig (i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64) -> i64
+b0(v0: i64, v1: i64, v2: i64, v3: i64, v4: i64, v5: i64, v6: i64, v7: i64, v8: i64, v9: i64, v10: i64, v11: i64):
+  ret v11
+fn @pick
+  sig (i64) -> i64
+b0(v0: i64):
+  v1 = iconst.i64 3
+  v2 = mul.i64 v0, v1
+  ret v2
+fn @ok
+  sig (i64) -> i8
+b0(v0: i64):
+  v1 = iconst.i64 1000
+  v2 = icmp.ult v0, v1
+  ret v2
+fn @count
+  sig (i64, i64) -> i64
+b0(v0: i64, v1: i64):
+  v2 = iconst.i64 0
+  v3 = iconst.i64 1
+  v4 = call.i64 @pad(v0, v0, v0, v0, v0, v0, v0, v0, v0, v0, v0, v0) : (i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64) -> i64
+  jmp b1(v2, v4)
+b1(v5: i64, v6: i64):
+  v7 = icmp.ult v5, v1
+  br v7, b2, b3
+b2:
+  v8 = icmp.ult v5, v0
+  v9 = call.i64 @pick(v5) : (i64) -> i64
+  v10 = select.i64 v8, v6, v9
+  v11 = add.i64 v5, v3
+  jmp b1(v11, v10)
+b3:
+  ret v6
+fn @scan
+  sig (ptr, i64) -> i64
+b0(v0: ptr, v1: i64):
+  v2 = iconst.i64 0
+  v3 = iconst.i64 1
+  v4 = call.i64 @pad(v1, v1, v1, v1, v1, v1, v1, v1, v1, v1, v1, v1) : (i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64) -> i64
+  v5 = icmp.ult v2, v1
+  br v5, b1(v2, v4), b4(v4)
+b1(v6: i64, v7: i64):
+  v8 = call.i8 @ok(v6) : (i64) -> i8
+  br v8, b2, b3
+b2:
+  v9 = ptradd v0, v6 * 8
+  v10 = load.i64 v9 align 3
+  v11 = add.i64 v7, v10
+  v12 = add.i64 v6, v3
+  v13 = icmp.ult v12, v1
+  br v13, b1(v12, v11), b4(v11)
+b3: cold
+  panic "index out of bounds"
+b4(v14: i64):
+  ret v14
+)";
+
+@test
+fn loops_that_call_in_place_of_a_count_or_a_check_stay() {
+    let (b, a) = optimized_for(CALLS_IN_LOOPS, VECTOR, 16, VOPS_ALL);
+    let (_, v) = optimized(CALLS_IN_LOOPS, VERSION);
+    for t in [0u64, 1, 7, 40] {
+        let x: []u64 = [5, t];
+        let want = run_value(&b, "count", x);
+        assert_eq(run_value(&a, "count", x), want);
+        assert_eq(run_value(&v, "count", x), want);
+    }
+    assert(
+        text_of(&a, "count").contains("call.i64 @pick") && text_of(&v, "scan").contains("call.i8 @ok"),
+        "the calls stay",
+    );
+}
+
 // Vectors of one copy on a processor that predicates loads and stores (`Cpu.vpred`), or whose start-up
 // finds SVE (`Package.sve_byte`), run what they leave as one masked iteration, a count's too: it adds the
 // mask's lanes below the count left to the accumulators. After a full run of 255 vector iterations the
