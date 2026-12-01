@@ -785,6 +785,9 @@ pub(package) struct Gen {
     held_a: Value,
     held_b: Value,
     held_end: u32,
+    // The end of the last register move `move_reg` wrote, and its registers (destination << 8 | source).
+    mv_end: u32,
+    mv_rs: u32,
     // The register `compare` defined for the value it sets (NOREG: none), and whether it zeroed it before
     // the compare (not an operand's), so `setcc` needs no extension after.
     zeroed: u8,
@@ -990,6 +993,8 @@ extend Gen {
             held_a: VNONE,
             held_b: VNONE,
             held_end: NONE,
+            mv_end: NONE,
+            mv_rs: 0,
             zeroed: NOREG,
             zx: false,
             raw: false,
@@ -3959,6 +3964,14 @@ extend Gen {
     }
 
     // Copy register `src` to `dst` (type `t`'s file).
+    // Drop the code from position `n` on, with the record of a register move there (`mv_end`).
+    fn cut(self: &mut Self, n: usize) {
+        self.c.b.truncate(n);
+        if self.mv_end != NONE && self.mv_end as usize > n {
+            self.mv_end = NONE;
+        }
+    }
+
     fn move_reg(self: &mut Self, t: u8, dst: u8, src: u8) {
         if dst == src {
             return;
@@ -3974,7 +3987,21 @@ extend Gen {
             self.c.vmov(dst - V0, src - V0);
         } else {
             let _ = t;
+            // The last instruction copied `dst` into `src` within this code, which nothing enters between:
+            // both hold the value already.
+            let n = self.c.len();
+            // The current block's start (NONE in the entry code, before the blocks).
+            let at = if self.cr.pos as usize < self.cr.lv.order.len() {
+                self.blk_at[self.cr.lv.order[self.cr.pos as usize] as usize]
+            } else {
+                NONE
+            };
+            if n == self.mv_end && self.mv_rs == (src as u32 << 8 | dst as u32) && !self.cr.stubbing && at != NONE && at + 3 <= n && self.c.landed != n {
+                return;
+            }
             self.c.mov_rr(8, dst, src);
+            self.mv_end = self.c.len();
+            self.mv_rs = dst as u32 << 8 | src as u32;
         }
     }
 
@@ -4759,6 +4786,7 @@ extend Gen {
         self.fused = NONE;
         self.cmp_at = NONE;
         self.held_end = NONE;
+        self.mv_end = NONE;
         self.fix.truncate(0);
         self.jt.truncate(0);
         self.epi.truncate(0);
@@ -6758,7 +6786,7 @@ extend Gen {
                 return;
             }
         }
-        self.c.b.truncate(s0 as usize);
+        self.cut(s0 as usize);
     }
 
     // A float comparison: `ucomis` sets ZF, PF and CF; `<` and `<=` compare the operands swapped.
@@ -7186,6 +7214,18 @@ extend Gen {
             let rd = self.def_from(i, t.b, rx);
             self.c.unary(x::NEG, sz, rd);
             self.zf = Zf { reg: rd, sz: sz, at: self.c.len(), pos: self.cr.pos };
+            return true;
+        }
+        // The top bit of 64 added, subtracted or flipped, which no 32-bit immediate holds: `btc` flips it
+        // (LLVM's lowering), no move of the constant.
+        if (op == O_ADD || op == O_SUB || op == O_XOR) && bits == 64 && self.cr.const_of(t.b, &mut z) && z == 1u64 << 63 {
+            let ra = self.reg(t.a);
+            let rd = self.def_over(i, t.a, ra);
+            if rd != ra {
+                self.move_reg(t.ty, rd, ra);
+            }
+            self.c.btc_ri(rd, 63);
+            self.cr.va.index_mut(i as usize).clean = false;
             return true;
         }
         if alu {
@@ -10946,6 +10986,8 @@ extend Gen {
         if self.cmp_at == s0 {
             self.cmp_at = n - sx.len;
         }
+        // The moved bytes end with the comparison: no register move ends there.
+        self.mv_end = NONE;
         if self.btest_end == s1 {
             self.btest_end = n;
         }
@@ -11514,7 +11556,7 @@ extend Gen {
             // No move of `ef` left code (its arguments were in place): its jump alone, inverted.
             if self.c.len() == at + 4 {
                 let _ = self.c.jumps.pop();
-                self.c.b.truncate(at as usize - 2);
+                self.cut(at as usize - 2);
                 self.cbranch(x::invert(cc), tf);
             } else {
                 self.goto(tf, true);
@@ -11537,7 +11579,7 @@ extend Gen {
         let te = self.cr.b().edge_target(e);
         if self.c.len() == at + 4 {
             let _ = self.c.jumps.pop();
-            self.c.b.truncate(at as usize - 2);
+            self.cut(at as usize - 2);
             self.cbranch(x::invert(cc), te);
             self.goto(k, false);
         } else {
@@ -11614,7 +11656,7 @@ extend Gen {
                 let _ = self.fix.pop();
                 let _ = self.c.jumps.pop();
                 let nc = self.c.len();
-                self.c.b.truncate(nc as usize - 6);
+                self.cut(nc as usize - 6);
                 self.cbranch(x::CC_NE, b.edge_target(d));
                 return true;
             }
@@ -12062,7 +12104,7 @@ extend Gen {
             let _ = self.epi.pop();
             let _ = self.c.jumps.pop();
             let nc = self.c.len();
-            self.c.b.truncate(nc as usize - 5);
+            self.cut(nc as usize - 5);
         }
         if self.cr.err.len() != 0 {
             return false;
@@ -12084,7 +12126,7 @@ extend Gen {
             let _ = self.tails.pop();
             let _ = self.c.jumps.pop();
             let nc = self.c.len();
-            self.c.b.truncate(nc as usize - 5);
+            self.cut(nc as usize - 5);
         }
         // Microsoft x64 unwinds an rsp the prologue moves by constants only, or one a frame register gives
         // back: an over-aligned frame keeps the allocated frame's bottom in a callee-saved register the body
@@ -12269,7 +12311,7 @@ extend Gen {
         tpl.extend_from_slice(self.c.b[body_n as usize..epi_end as usize]);
         let en = epi_end - body_n;
         if !(falls || ends || self.canary >= 0 || self.epi_reached(sw, ra, body_n, en <= 5)) {
-            self.c.b.truncate(body_n as usize);
+            self.cut(body_n as usize);
             // Microsoft x64's unwinder looks a frame's return address up as it is: after a last call that does
             // not return, a trap keeps it in the function's code.
             if self.win && self.stop == body_n {

@@ -2221,6 +2221,22 @@ extend Gen {
         } else if is_v(t) {
             self.emit(a::fmov(t == T_F64, dst - V0, src - V0));
         } else {
+            // The last word copied `dst` into `src` within this code, which nothing enters between: both
+            // hold the value already.
+            let n = self.code.len();
+            // The current block's start (NONE in the entry code, before the blocks).
+            let at = if self.cr.pos as usize < self.cr.lv.order.len() {
+                self.blk_at[self.cr.lv.order[self.cr.pos as usize] as usize]
+            } else {
+                NONE
+            };
+            if n != 0 && !self.cr.stubbing && at < n as u32 && self.landed != n as u32 && self.code[n - 1] == a::mov_reg(
+                true,
+                src,
+                dst,
+            ) {
+                return;
+            }
             self.emit(a::mov_reg(true, dst, src));
         }
     }
@@ -2752,14 +2768,17 @@ extend Gen as Mover {
             }
             return;
         }
-        // Into memory through a scratch register.
+        // Into memory through a scratch register; a 0 of the general file from the zero register.
         let s = if v {
             V0 + 30
         } else {
             a::IP0 as u8
         };
+        let mut k: u64 = 1;
         let r = if src.kind == LC_REG {
             src.reg
+        } else if !v && self.cr.const_of(self.xval(src.val), &mut k) && k == 0 {
+            a::ZR as u8
         } else {
             self.materialize(self.xval(src.val), s);
             s
@@ -5042,6 +5061,14 @@ extend Gen {
                 self.emit_cmp(a::cmn_imm(sf, ra, neg as u32));
                 return icond(c);
             }
+            // An unsigned bound at a power of two, which no `cmp` immediate holds: `x > 2^j - 1` and
+            // `x >= 2^j` hold when a bit from j up is set, a run of ones `tst` takes (LLVM's lowering).
+            let m = mask_of(bits);
+            let lo = ast::pick(c == C_UGT || c == C_ULE, k, k.wrapping_sub(1));
+            if (c == C_UGT || c == C_ULE || c == C_UGE || c == C_ULT) && k >= 4096 && k <= m && lo < m && (lo & lo + 1) == 0 {
+                self.emit_cmp(a::logic_imm(sf, 3, a::ZR, ra, a::logical_imm(m & ~lo, sf)));
+                return icond(ast::pick(c == C_UGT || c == C_UGE, C_NE, C_EQ));
+            }
         }
         let rb = if small {
             self.ext(t.b, signed, bits)
@@ -5530,6 +5557,13 @@ extend Gen {
                     return true;
                 }
             }
+        }
+        // The top bit of the width added or subtracted flips it: `eor` of that bit, no move of the constant.
+        if kc && (op == O_ADD || op == O_SUB) && (k & mask_of(bits)) == 1u64 << (bits - 1) as u64 {
+            let ra = self.reg(t.a);
+            let rd = self.def_step(i);
+            self.emit(a::logic_imm(sf, 2, rd, ra, a::logical_imm(1u64 << (bits - 1) as u64, sf)));
+            return true;
         }
         if kc && (op == O_AND || op == O_OR || op == O_XOR) {
             let li = a::logical_imm(k, sf);

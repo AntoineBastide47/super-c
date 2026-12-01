@@ -4835,6 +4835,91 @@ int main(void) {
     }
 }
 
+// An unsigned bound at a power of two tests the bits from it up (`tst` on arm64), and the top bit of 64 added or
+// subtracted flips it (`eor` on arm64, `btc` on x86-64): no instruction moves either constant into a register.
+// They give the C results.
+@test
+fn power_of_two_bounds_and_the_top_bit_move_no_constant() {
+    let lir = M"(lir ptr 8
+sym @hi fn global
+sym @lo fn global
+fn @hi
+  sig (i64) -> i64
+b0(v0: i64):
+  v1 = iconst.i64 2305843009213693951
+  v2 = icmp.ugt v0, v1
+  br v2, b1, b2
+b1:
+  v3 = iconst.i64 -9223372036854775808
+  v4 = add.i64 v0, v3
+  ret v4
+b2:
+  v5 = iconst.i64 4294967296
+  v6 = icmp.ult v0, v5
+  v7 = zext.i64 v6
+  ret v7
+fn @lo
+  sig (i64) -> i64
+b0(v0: i64):
+  v1 = iconst.i64 65536
+  v2 = icmp.uge v0, v1
+  br v2, b1, b2
+b1:
+  v3 = iconst.i64 -9223372036854775808
+  v4 = sub.i64 v0, v3
+  ret v4
+b2:
+  v5 = iconst.i64 8191
+  v6 = icmp.ule v0, v5
+  v7 = zext.i64 v6
+  ret v7
+)";
+    let mut obj = Vector::<u8>::new();
+    assert(object_of(lir, tgt::axis_index("linux", false), tgt::axis_index("aarch64", true), 0, &mut obj), "the object");
+    let (off, size) = elf_text(&obj);
+    let (mut tst, mut eor) = (0u32, 0u32);
+    for w in 0..size / 4 {
+        let x = le_at(&obj, off + w * 4, 4) as u32;
+        // No `movz`, `movn` or `movk`.
+        assert((x & 0x1F800000) != 0x12800000, "a constant moved into a register");
+        tst += ((x & 0xFFC0001F) == 0xF240001F) as u32;
+        eor += ((x & 0xFFFFFC00) == 0xD2410000) as u32;
+    }
+    assert_eq(tst, 4);
+    assert_eq(eor, 2);
+    obj.truncate(0);
+    assert(
+        object_of(lir, tgt::axis_index("linux", false), tgt::axis_index("x86_64", true), 0, &mut obj),
+        "the x86-64 object",
+    );
+    // `btc r, 63` twice, and no 8-byte immediate of the top bit.
+    let mut btc: u32 = 0;
+    for q in 0..obj.len() - 4 {
+        btc += (obj[q] == 0x48 && obj[q + 1] == 0x0F && obj[q + 2] == 0xBA && (obj[q + 3] & 0xF8) == 0xF8 && obj[q + 4] == 0x3F) as u32;
+    }
+    assert_eq(btc, 2);
+    let top: [u8; 8] = [0, 0, 0, 0, 0, 0, 0, 0x80];
+    assert(!holds(&obj, top[0..8]), "the top bit moved into a register");
+    let drv = M"(#include <stdint.h>
+uint64_t hi(uint64_t);
+uint64_t lo(uint64_t);
+int main(void) {
+  const uint64_t xs[] = {0, 1, 8191, 8192, 65535, 65536, 4294967295u, 4294967296u, 0x1fffffffffffffffu,
+                         0x2000000000000000u, 0x8000000000000000u, 0xffffffffffffffffu};
+  for (int i = 0; i < 12; i++) {
+    uint64_t x = xs[i];
+    if (hi(x) != (x > 0x1fffffffffffffffu ? x + 0x8000000000000000u : (uint64_t)(x < 4294967296u))) return 1 + i;
+    if (lo(x) != (x >= 65536 ? x - 0x8000000000000000u : (uint64_t)(x <= 8191))) return 20 + i;
+  }
+  return 0;
+}
+)";
+    if cli::has_cc() {
+        assert_eq(run_native(lir, drv), 0);
+        assert_eq(run_wasm(lir, drv), 0);
+    }
+}
+
 // A function's calls weigh how often their blocks run per entry (`place::calls_of`, `ob::CALL_UNIT` per
 // run, `lv::Live::frequencies`' estimate): the call in the loop's header eight times, the one after the
 // loop half a time (the header's two edges share its runs, and the one that leaves the loop brings eight
@@ -5001,7 +5086,7 @@ const fn sym_named(o: &Vector<u8>, name: str) u32 {
 // `H_REF`), its result's parts store into the caller's result memory (`result_slot`), `@use`'s arguments
 // are the slots their parts were stored to (`load_in_place`, `lends_home`), and its call's result memory
 // is the slot it is split from (`result_into`). No `ldp`/`stp` pair of q30 and q31 (`copy_mem`) on arm64.
-// It gives the C results.
+// It gives the C results; C declares `k`'s vectors as structs of their lanes (`wide_vectors_cross_the_c_abi`).
 @test
 fn wide_vectors_move_no_bytes_between_memories() {
     let lir = M"(lir ptr 8
@@ -5067,7 +5152,7 @@ b0(v0: ptr, v1: ptr, v2: ptr):
         "the x86-64 object",
     );
     let drv = M"(#include <stdint.h>
-typedef float v8 __attribute__((vector_size(32)));
+typedef struct { _Alignas(32) float l[8]; } v8;
 v8 k(v8, v8);
 void use(const float *, const float *, float *);
 int main(void) {
@@ -5075,9 +5160,9 @@ int main(void) {
   for (int i = 0; i < 8; i++) { a[i] = (float)i + 1.0f; b[i] = 2.0f - (float)i; }
   use(a, b, r);
   for (int i = 0; i < 8; i++) if (r[i] != a[i] * b[i] + a[i]) return 1;
-  v8 x = {1, 2, 3, 4, 5, 6, 7, 8}, y = {8, 7, 6, 5, 4, 3, 2, 1};
+  v8 x = {{1, 2, 3, 4, 5, 6, 7, 8}}, y = {{8, 7, 6, 5, 4, 3, 2, 1}};
   v8 z = k(x, y);
-  for (int i = 0; i < 8; i++) if (z[i] != x[i] * y[i] + x[i]) return 2;
+  for (int i = 0; i < 8; i++) if (z.l[i] != x.l[i] * y.l[i] + x.l[i]) return 2;
   return 0;
 }
 )";

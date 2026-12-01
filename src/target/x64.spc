@@ -128,7 +128,7 @@ pub(package) const NO_INS: u32 = 0xFFFFFFFF;
 /// `relax` drops, ascending; `in_at`: the positions of the displacements of
 /// the operands based on `IN`; `stack_at`: the first position in an instruction that uses the stack (a
 /// memory operand based on rsp, rbp or `IN`, a push, a pop, a call), 0xFFFFFFFF before
-/// one.
+/// one; `landed`: the position the last jump `land` patched goes to (0xFFFFFFFF: none).
 pub(package) struct Code {
     pub(package) b: Vector<u8>,
     pub(package) rip_at: u32,
@@ -136,6 +136,7 @@ pub(package) struct Code {
     pub(package) dead: Vector<u32>,
     pub(package) in_at: Vector<u32>,
     pub(package) stack_at: u32,
+    pub(package) landed: u32,
     /// The SSE operations take their VEX forms: a body compiled for AVX, whose ymm registers' upper halves
     /// hold values (the legacy encoding beside them costs a state transition or a false dependency).
     pub(package) vex: bool,
@@ -201,6 +202,7 @@ extend Code {
             dead: Vector::<u32>::new(),
             in_at: Vector::<u32>::new(),
             stack_at: 0xFFFFFFFF,
+            landed: 0xFFFFFFFF,
             vex: false,
             rs: Relax::new(),
         };
@@ -213,6 +215,7 @@ extend Code {
         self.dead.truncate(0);
         self.in_at.truncate(0);
         self.stack_at = 0xFFFFFFFF;
+        self.landed = 0xFFFFFFFF;
     }
 
     /// Add the code of `o` at the end, with its jumps and its operands based on `IN`: its first position
@@ -940,6 +943,12 @@ extend Code {
         self.byte(k);
     }
 
+    /// BTC: flip bit `k` of 64-bit `r`.
+    pub(package) fn btc_ri(self: &mut Self, r: u8, k: u32) {
+        self.rr(0, 0x0FBA, true, 7, r, false);
+        self.byte(k);
+    }
+
     /// Reverse the bytes of `r` (4 or 8 bytes).
     pub(package) fn bswap(self: &mut Self, sz: u32, r: u8) {
         self.rex_rr(sz == 8, 0, r, false, false);
@@ -1086,6 +1095,7 @@ extend Code {
     /// Point the 32-bit displacement field at `at` to code position `to`.
     pub(package) const fn land(self: &mut Self, at: u32, to: u32) {
         self.patch32(at, (to as i64 - (at as i64 + 4)) as u32);
+        self.landed = to;
     }
 
     /// A call with a 32-bit displacement (for a relocation); the field's position.
