@@ -1987,9 +1987,9 @@ extend<const B: usize> Prover<B> {
         let y = a.type_at(ty);
         if y.kind == TypeKind::TYPE_INSTANCE {
             // `UInt<N>` and `Int<N>` up to `int_limit` bits (`u128`, `i128`, `UInt<256>`) are integers of
-            // N bits.
+            // N bits; of one bit, no integer here, as width 1 is the booleans' (`Int<1>` is -1 or 0).
             let (n, sg) = self.wide_bits(m, ty);
-            if n > 0 && n <= int_limit(B) {
+            if n > 1 && n <= int_limit(B) {
                 return n as u16, sg;
             }
             // `Float<E, F, FAMILY>` is the integer of its encoding, as a built-in float.
@@ -13508,18 +13508,26 @@ extend<const B: usize> Prover<B> {
                 if bo != 0 && exact_w(w) {
                     return self.tm.var(w, sg);
                 }
+                // A shift computes at its left operand's type (operations.md), whatever the count's: `x << n`
+                // of an `u8` keeps 8 bits where `n` is an `u32`.
+                let (bw, bsg) = if (bo == T_SHL || bo == T_SHR) && xty != TYPE_NONE {
+                    let (lw, lsg) = self.ty_of(cm, xty);
+                    pick(lw > W_BOOL && !exact_w(lw) && lw != W_OTHER, (lw, lsg), (w, sg))
+                } else {
+                    (w, sg)
+                };
                 if bo == T_SHL || bo == T_SHR {
                     // A count below 0 or of the width or more traps in every profile.
                     let yx = self.tm.at(y);
                     let z = self.tm.int(Num::<B>::zero(), yx.w, yx.sg);
-                    let wv = self.tm.int(wide::<B>(w), yx.w, yx.sg);
+                    let wv = self.tm.int(wide::<B>(bw), yx.w, yx.sg);
                     let c1 = self.tm.cmp(T_LE, z, y);
                     let c2 = self.tm.cmp(T_LT, y, wv);
                     self.check_fact(pc, c1, key, sp);
                     self.check_fact(pc, c2, key, sp);
                 }
                 if bo != 0 {
-                    let r = self.tm.arith(bo, x, y, w, sg);
+                    let r = self.tm.arith(bo, x, y, bw, bsg);
                     if bo == T_SHL || bo == T_SHR {
                         self.shifted(pc, r);
                     } else {

@@ -2775,6 +2775,11 @@ extend<const B: usize> Blaster<B> {
                     None => Vector::<u64>::new(),
                 };
                 let kv = k.limb(0);
+                // A NaN bounds nothing: every order comparison with it is false.
+                let vw = tm.at(v).w;
+                if (vw == 32 || vw == 64) && host_nan(kv, vw) {
+                    continue;
+                }
                 if !cs.contains(&kv) && cs.len() < BOX_CANDS {
                     cs.push(kv);
                     self.cands.insert(v, cs);
@@ -3077,6 +3082,15 @@ const fn host_lt(a: u64, b: u64, w: u16) bool {
         f32::from_bits(a as u32) < f32::from_bits(b as u32)
     } else {
         f64::from_bits(a) < f64::from_bits(b)
+    };
+}
+
+// Whether encoding `v` of the host's width `w` is a NaN.
+const fn host_nan(v: u64, w: u16) bool {
+    return if w == 32 {
+        f32::from_bits(v as u32).is_nan()
+    } else {
+        f64::from_bits(v).is_nan()
     };
 }
 

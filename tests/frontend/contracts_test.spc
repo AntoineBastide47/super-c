@@ -566,6 +566,24 @@ fn unproved_ghost_code_is_an_error() {
         "lemma l(p: *mut u64, n: usize)\n    requires p != null\n    requires unsafe (p + n) != null\n    ensures n < 2305843009213693952\n{}\n",
         "cannot prove this 'ensures' clause",
     );
+    // Every order comparison with a NaN is false: a NaN constant bounds no float.
+    b.add(
+        "a float below a NaN constant",
+        "lemma l(x: f32)\n    requires x <= 0.0\n    ensures x + 1.0 < f32::from_bits(0x7FC00000)\n{}\n",
+        "cannot prove this 'ensures' clause",
+    );
+    // `Int<1>` is -1 or 0, no boolean.
+    b.add(
+        "a one-bit signed integer read as a boolean",
+        "lemma l(x: Int<1>)\n    ensures x as int == 0 || x as int == 1\n{}\n",
+        "cannot prove this 'ensures' clause",
+    );
+    // A shift computes at its left operand's type: `255u8 << 3` keeps 248, so the round trip gives 31.
+    b.add(
+        "a shift of an u8 by an u32 count computed at 32 bits",
+        "lemma l(x: u8, n: u32)\n    requires n < 8\n    ensures (x << n) >> n == x\n{}\n",
+        "cannot prove this 'ensures' clause",
+    );
     // `257 as u8` is 1: a narrowing cast of a shift count is part of the count.
     b.add(
         "a shift by a narrowed count read as the wide count",
@@ -2562,6 +2580,19 @@ fn main() i32 {
 }
 )",
         8,
+    );
+    // A shift of an `u8` by an `u32` count keeps 8 bits: `255 << 3` is 248, and `248 >> 3` is 31.
+    b.add(
+        "a shift of an u8 by a wider count",
+        M"(lemma narrow_shift(x: u8, n: u32)
+    requires x == 255 && n == 3
+    ensures (x << n) >> n == 31
+{}
+fn main() i32 {
+    return 31;
+}
+)",
+        31,
     );
     // A narrowing cast of a shift count wraps it: `257 as u8` is 1, so `4 >> 1 >> 1` is 1.
     b.add(
