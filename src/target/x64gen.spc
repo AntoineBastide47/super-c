@@ -299,6 +299,104 @@ fn win_unwind(
     }
 }
 
+// Tick thunk `nm` (`place::tick_calls`), global and hidden, in the cold text: under a frame record it pushes
+// the general registers a value may hold (rax, rcx, rdx, rsi, rdi, r8, r9 for System V; rax, rcx, rdx, r8,
+// r9 for Microsoft x64, whose callee keeps rsi and rdi), aligns rsp and saves the vector registers the
+// callee may write (xmm0..xmm15; xmm0..xmm5 above the 32-byte shadow space), calls `callees` in turn, puts
+// the last result in r11d and restores them, so its callers lose r10 and r11 alone.
+fn tick_thunk(o: &mut ob::Obj, win: bool, cold: str, nm: str, callees: []str<'static>) {
+    let k = o.sym(nm);
+    let wregs: []u8 = [0u8, 1, 2, 8, 9];
+    let sregs: []u8 = [0u8, 1, 2, 6, 7, 8, 9];
+    let regs = ast::pick(win, wregs, sregs);
+    let nv: u32 = ast::pick(win, 6u32, 16u32);
+    let base: u32 = ast::pick(win, 32u32, 0u32);
+    let mut bs = Vector::<u8>::new();
+    let mut rl = Vector::<CRel>::new();
+    // push rbp; mov rbp, rsp.
+    bs.extend_from_slice([0x55u8, 0x48, 0x89, 0xE5]);
+    for q in 0..regs.len() {
+        if regs[q] >= 8 {
+            bs.push(0x41);
+        }
+        bs.push(0x50 + (regs[q] & 7));
+    }
+    // sub rsp, imm32; and rsp, -16.
+    bs.extend_from_slice([0x48u8, 0x81, 0xEC]);
+    let room = base + 16 * nv;
+    for q in 0..4u32 {
+        bs.push((room >> 8 * q) as u8);
+    }
+    bs.extend_from_slice([0x48u8, 0x83, 0xE4, 0xF0]);
+    for q in 0..nv {
+        tick_movups(&mut bs, 0x11, q as u8, base + 16 * q);
+    }
+    for c in 0..callees.len() {
+        // call rel32.
+        bs.push(0xE8);
+        rl.push(CRel { at: bs.len() as u32, kind: x::R_PLT32, sym: o.sym(callees[c]), addend: -4 });
+        bs.extend_from_slice([0u8, 0, 0, 0]);
+    }
+    // mov r11d, eax.
+    bs.extend_from_slice([0x41u8, 0x89, 0xC3]);
+    for q in 0..nv {
+        tick_movups(&mut bs, 0x10, q as u8, base + 16 * q);
+    }
+    // lea rsp, [rbp - 8 * pushes]; the pops; pop rbp; ret.
+    bs.extend_from_slice([0x48u8, 0x8D, 0x65, (256 - 8 * regs.len()) as u8]);
+    let mut q = regs.len();
+    while q > 0 {
+        q -= 1;
+        if regs[q] >= 8 {
+            bs.push(0x41);
+        }
+        bs.push(0x58 + (regs[q] & 7));
+    }
+    bs.extend_from_slice([0x5Du8, 0xC3]);
+    let named = o.named(cold, true);
+    let sec = ast::pick(named == ob::NOSEC, ob::S_TEXT, named);
+    let size = bs.len() as u32;
+    let at = o.define(k, sec, 4, size, ob::SF_FUNC | ob::SF_GLOBAL | ob::SF_HIDDEN);
+    o.put(sec, &bs);
+    for q in 0..rl.len() {
+        o.reloc(sec, rl[q].kind, at as u32 + rl[q].at, rl[q].sym, rl[q].addend);
+    }
+    // The prologue is `push rbp` and `mov rbp, rsp` (4 bytes); rbp then holds the CFA - 16.
+    let c0 = o.cfi.len() as u32;
+    if win {
+        let none = Vector::<u32>::new();
+        let nregs = Vector::<u8>::new();
+        win_unwind(&mut o.cfi, 4, true, &none, &nregs, 0, 0, &none, &nregs, 0, 5, 4);
+    } else {
+        o.cfi.extend_from_slice([0x41u8, 0x0E, 16, 0x86, 2, 0x43, 0x0D, 6]);
+    }
+    o.frames.push(ob::OFrame { sym: k, size: size, cfi_at: c0, cfi_len: o.cfi.len() as u32 - c0, compact: 0, off: 0 });
+}
+
+// MOVUPS (`op` 0x11 a store, 0x10 a load) of xmm `r` at rsp + `off`.
+fn tick_movups(bs: &mut Vector<u8>, op: u8, r: u8, off: u32) {
+    if r >= 8 {
+        bs.push(0x44);
+    }
+    bs.push(0x0F);
+    bs.push(op);
+    let rr = (r & 7) << 3;
+    if off == 0 {
+        bs.push(0x04 | rr);
+        bs.push(0x24);
+    } else if off < 128 {
+        bs.push(0x44 | rr);
+        bs.push(0x24);
+        bs.push(off as u8);
+    } else {
+        bs.push(0x84 | rr);
+        bs.push(0x24);
+        for q in 0..4u32 {
+            bs.push((off >> 8 * q) as u8);
+        }
+    }
+}
+
 // The layout of signature `sig` of body `b` into `out`, by Microsoft x64 (`win`; Super-C's own variant
 // when `sc`) or System V.
 fn classify(win: bool, sc: bool, b: &Body, sig: u32, ptr: u32, vregs: u32, out: &mut ab::CallLayout) {
@@ -432,6 +530,8 @@ pub(package) struct Gen {
     prot: bool, // the body has a stack canary (`lver::protected`)
     opf: u8, // the body's `lv::op_flags`
     rarec: Vector<bool>, // per instruction, a call that returns in a rare block (`call_tables`)
+    tick: Vector<u8>, // per instruction, how a tick thunk takes it (`place::tick_calls`; `call_tables`)
+    tks: (u32, u32), // the package symbols of the tick's runtime functions (`place::tick_syms`)
     cret: Vector<bool>, // per instruction, a call that returns (`clobbers`, not `dead_end`; `call_tables`)
     wparams: Vector<u32>, // the parameters the current terminator's edges write
     want: Vector<u8>, // per value, its request to `Live::plan`
@@ -608,6 +708,8 @@ extend Gen {
             prot: false,
             opf: 0,
             rarec: Vector::<bool>::new(),
+            tick: Vector::<u8>::new(),
+            tks: place::tick_syms(pkg),
             cret: Vector::<bool>::new(),
             wparams: Vector::<u32>::new(),
             want: Vector::<u8>::new(),
@@ -2278,6 +2380,8 @@ extend Gen {
         self.cr.lv.jcap.truncate(0);
         self.cr.lv.tcap.truncate(0);
         self.cr.lv.cfirst.truncate(0);
+        self.cr.lv.rcall.truncate(0);
+        self.cr.lv.rat.truncate(0);
         self.cr.lv.clast.truncate(0);
         self.cr.lv.vfirst.truncate(0);
         self.cr.lv.vlast.truncate(0);
@@ -2291,8 +2395,12 @@ extend Gen {
             let mut cl = NONE;
             let mut vf = NONE;
             let mut vl = NONE;
+            self.cr.lv.rat.push(self.cr.lv.rcall.len() as u32);
             for i in bk.start..bk.start + bk.len {
                 let ni = self.need(i);
+                if self.rarec[i as usize] {
+                    self.cr.lv.rcall.push(i);
+                }
                 // The terminator's, the last one.
                 tn = NEED_MIN.max(ni + ast::pick(k == 0 && !calls, pins, 0));
                 bn = bn.max(tn);
@@ -2313,6 +2421,7 @@ extend Gen {
             self.cr.lv.cfirst.push(cf);
             self.cr.lv.clast.push(cl);
         }
+        self.cr.lv.rat.push(self.cr.lv.rcall.len() as u32);
         self.cr.lv.ccount.truncate(0);
         self.cr.lv.ccount.extend_copy(&self.cpre);
         self.xhome = self.xscr;
@@ -2964,8 +3073,19 @@ extend Gen {
         self.rarec.truncate(0);
         self.rarec.resize_default(ni);
         fill(&mut self.cret, ni, false);
+        // The thunks keep the low 16 bytes of the vector registers: none in a body with wider vectors.
+        let (pre, can) = if self.avx || self.z512 {
+            (NONE, NONE)
+        } else {
+            self.tks
+        };
+        place::tick_calls(b, &self.cr.lv, pre, can, &mut self.tick);
         for i in 0..ni {
             let t = b.insts[i];
+            // A tick call a thunk takes writes no home (`tick_call`).
+            if self.tick[i] != 0 {
+                continue;
+            }
             // A sibling call does not come back: the body around it may be a leaf. A block out of the layout
             // (the run-time copies' dispatch, which `dispatch` emits) has no code here.
             let d = self.cr.lv.def_blk[i];
@@ -9272,6 +9392,9 @@ extend Gen {
         if self.const_call(i, t) {
             return true;
         }
+        if self.tick[i as usize] != 0 {
+            return self.tick_call(i);
+        }
         let tpl = if t.op == O_CALL {
             self.intrinsic(t.a)
         } else {
@@ -11235,6 +11358,47 @@ extend Gen {
             o.reloc(sec, rl[q].kind, at as u32 + rl[q].at, rl[q].sym, rl[q].addend);
         }
         return have;
+    }
+
+    // Tick call `i` (`tick`, `place::tick_calls`): one call of its thunk, which keeps every register but r10
+    // and r11 and returns the result (of the second call for a pair, which emits nothing) in r11d.
+    fn tick_call(self: &mut Self, i: u32) bool {
+        let both = self.tick[i as usize] == place::TK_BOTH;
+        let th = self.cr.obj().sym(ast::pick(both, place::TK_BOTH_SYM, place::TK_PRE_SYM));
+        let at = self.c.call32();
+        self.called = true;
+        self.rels.push(CRel { at: at, kind: x::R_PLT32, sym: th, addend: -4 });
+        if both {
+            self.fused = i + 1;
+        }
+        let r = ast::pick(both, i + 1, i);
+        if self.cr.lv.uses[r as usize] == 0 {
+            return true;
+        }
+        let rd = if both {
+            let home = self.seg_take(r);
+            let rd = if home != NOREG {
+                home
+            } else {
+                self.alloc(false)
+            };
+            self.cr.bind(r, rd);
+            rd
+        } else {
+            self.def(i)
+        };
+        self.c.mov_rr(4, rd, S1);
+        return true;
+    }
+
+    /// The tick thunks (`place::TK_PRE_SYM`, `TK_BOTH_SYM`) in the object that defines `__sc_preempt_check`.
+    pub(package) fn tick_thunks(self: &mut Self) {
+        let win = self.win;
+        let cold = self.cold_text();
+        let pre: []str<'static> = ["__sc_preempt_check"];
+        let both: []str<'static> = ["__sc_preempt_check", "__sc_cancel_tick"];
+        tick_thunk(self.cr.obj(), win, cold, place::TK_PRE_SYM, pre);
+        tick_thunk(self.cr.obj(), win, cold, place::TK_BOTH_SYM, both);
     }
 
     // The object's thunk of the panic with `text` (`__sc_pk.<the message's symbol>`, local, in the cold

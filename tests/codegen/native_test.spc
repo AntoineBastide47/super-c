@@ -988,6 +988,266 @@ int main(void) {
     assert_eq(run_wasm(lir, drv), 0);
 }
 
+// Values that live across calls of rare blocks (`v4`, `v5`, three each) take the callee-saved registers the
+// body saves already, at no cost (`Live::pick_kept`), in place of scratch ones that each call would save
+// around itself: `v1` lives across the warm call, so the frame saves a callee-saved pair, which `v4` and `v5`
+// hold once `v1` dies. `v6` and `v7`, across one rare call each while no saved register is free, keep
+// scratch ones: a new callee-saved pair costs more than their saves. The values come back over a callee
+// that writes every caller-saved register.
+@test
+fn values_across_three_rare_calls_take_callee_saved_registers() {
+    let lir = M"(lir ptr 8
+sym @thrice fn global
+sym @id fn global
+sym @clob fn global
+fn @thrice
+  sig (i64, i64, i8) -> i64
+b0(v0: i64, v1: i64, v2: i8):
+  v3 = call.i64 @id(v0) : (i64) -> i64
+  v4 = add.i64 v3, v1
+  v5 = mul.i64 v3, v1
+  br v2, b1, b2
+b1: unlikely
+  call @clob() : () -> void
+  jmp b2
+b2:
+  v6 = sub.i64 v4, v5
+  br v2, b3, b4
+b3: unlikely
+  call @clob() : () -> void
+  jmp b4
+b4:
+  v7 = add.i64 v6, v4
+  br v2, b5, b6
+b5: unlikely
+  call @clob() : () -> void
+  jmp b6
+b6:
+  v8 = add.i64 v7, v5
+  v9 = add.i64 v8, v4
+  ret v9
+)";
+    let mut o = Vector::<u8>::new();
+    assert(
+        object_of(lir, tgt::axis_index("linux", false), tgt::axis_index("aarch64", true), 0, &mut o),
+        "the arm64 object",
+    );
+    // STP and STR of x registers at sp (signed offset, unsigned offset): the frame's two (the record and a
+    // callee-saved pair), and in the rare blocks the saves of the values that live across one call alone
+    // (`v6`, `v7`).
+    assert_eq(elf_text_count(&o, 0xFFC003E0, 0xA90003E0) + elf_text_count(&o, 0xFFC003E0, 0xF90003E0), 4);
+    if !cli::has_cc() {
+        return; // a C driver links it
+    }
+    let drv = M"(#include <stdint.h>
+int64_t thrice(int64_t, int64_t, int8_t);
+static int n;
+int64_t id(int64_t x) { return x; }
+void clob(void) {
+#if defined(__aarch64__)
+  __asm__ volatile("mov x0, #7\n mov x1, #7\n mov x2, #7\n mov x3, #7\n mov x4, #7\n mov x5, #7\n mov x6, #7\n mov x7, #7\n mov x8, #7\n mov x9, #7\n mov x10, #7\n mov x11, #7\n mov x12, #7\n mov x13, #7\n mov x14, #7\n mov x15, #7" ::: "x0", "x1", "x2", "x3", "x4", "x5", "x6", "x7", "x8", "x9", "x10", "x11", "x12", "x13", "x14", "x15");
+#elif defined(__x86_64__)
+  __asm__ volatile("mov $7, %%eax\n mov $7, %%ecx\n mov $7, %%edx\n mov $7, %%esi\n mov $7, %%edi\n mov $7, %%r8d\n mov $7, %%r9d\n mov $7, %%r10d\n mov $7, %%r11d" ::: "rax", "rcx", "rdx", "rsi", "rdi", "r8", "r9", "r10", "r11");
+#endif
+  n++;
+}
+int main(void) {
+  if (thrice(9, 4, 0) != 39) return 1;
+  if (thrice(9, 4, 1) != 39 || n != 3) return 2;
+  return 0;
+}
+)";
+    assert_eq(run_native(lir, drv), 0);
+    assert_eq(run_wasm(lir, drv), 0);
+}
+
+// A safepoint tick's runtime calls go through the register-keeping thunks the object that defines
+// `__sc_preempt_check` makes (`__sc_tk.both` for the pair, the second call's result in w16 or r11d): the
+// rare block saves nothing around them, though integers, a float and the counter live across it, and the
+// values come back over runtime functions that write every caller-saved register.
+@test
+fn tick_calls_take_the_thunks_and_keep_every_register() {
+    let lir = M"(lir ptr 8
+sym @hook fn global
+sym @__sc_preempt_check fn global
+sym @__sc_cancel_tick fn global
+sym @spin fn global
+fn @__sc_preempt_check
+  sig () -> i32
+b0:
+  call @hook() : () -> void
+  v0 = iconst.i32 2048
+  ret v0
+fn @__sc_cancel_tick
+  sig () -> i32
+b0:
+  call @hook() : () -> void
+  v0 = iconst.i32 7
+  ret v0
+fn @spin
+  sig (i64, i64, i64, f64, ptr) -> i64
+b0(v0: i64, v1: i64, v2: i64, v3: f64, v4: ptr):
+  v5 = iconst.i64 0
+  v6 = iconst.i32 0
+  v7 = fconst.f64 0x0
+  jmp b1(v5, v5, v6, v7)
+b1(v8: i64, v9: i64, v10: i32, v11: f64):
+  v12 = icmp.ult v8, v0
+  br v12, b2, b5
+b2:
+  v13 = mul.i64 v8, v1
+  v14 = add.i64 v9, v13
+  v15 = add.i64 v14, v2
+  v16 = fadd.f64 v11, v3
+  v17 = iconst.i32 2097152
+  v18 = sub.i32 v10, v17
+  v19 = icmp.eq v18, v6
+  br v19, b3, b4(v6)
+b3: unlikely
+  v20 = call.i32 @__sc_preempt_check() : () -> i32
+  v21 = call.i32 @__sc_cancel_tick() : () -> i32
+  jmp b4(v21)
+b4(v22: i32):
+  v23 = zext.i64 v22
+  v24 = add.i64 v15, v23
+  v25 = iconst.i64 1
+  v26 = add.i64 v8, v25
+  jmp b1(v26, v24, v18, v16)
+b5:
+  store v11, v4 align 3
+  ret v9
+)";
+    let mut o = Vector::<u8>::new();
+    assert(
+        object_of(lir, tgt::axis_index("linux", false), tgt::axis_index("aarch64", true), 0, &mut o),
+        "the arm64 object",
+    );
+    // MOV w16, w0 (the thunks' results); BL (the hooks' 2, `spin`'s 1, the thunks' 3); STP of x registers at
+    // sp (the thunks' 16).
+    assert_eq(elf_texts_count(&o, 0xFFFFFFFF, 0x2A0003F0), 2);
+    assert_eq(elf_texts_count(&o, 0xFC000000, 0x94000000), 6);
+    assert_eq(elf_texts_count(&o, 0xFFC003E0, 0xA90003E0), 16);
+    let mut x = Vector::<u8>::new();
+    assert(
+        object_of(lir, tgt::axis_index("linux", false), tgt::axis_index("x86_64", true), 0, &mut x),
+        "the x86-64 object",
+    );
+    let mut texts = Vector::<(usize, usize)>::new();
+    elf_texts(&x, &mut texts);
+    let mut r11: u32 = 0;
+    for q in 0..texts.len() {
+        let (at, size) = texts[q];
+        for k in at..at + size - 2 {
+            // MOV r11d, eax: the thunks' results.
+            r11 += (x[k] == 0x41 && x[k + 1] == 0x89 && x[k + 2] == 0xC3) as u32;
+        }
+    }
+    assert_eq(r11, 2);
+    if !cli::has_cc() {
+        return; // a C driver links it
+    }
+    let drv = M"(#include <stdint.h>
+int64_t spin(int64_t, int64_t, int64_t, double, double *);
+static int hooks;
+void hook(void) {
+#if defined(__aarch64__)
+  __asm__ volatile("mov x0, #7\n mov x1, #7\n mov x2, #7\n mov x3, #7\n mov x4, #7\n mov x5, #7\n mov x6, #7\n mov x7, #7\n mov x8, #7\n mov x9, #7\n mov x10, #7\n mov x11, #7\n mov x12, #7\n mov x13, #7\n mov x14, #7\n mov x15, #7\n movi v0.16b, #7\n movi v1.16b, #7\n movi v2.16b, #7\n movi v3.16b, #7\n movi v4.16b, #7\n movi v5.16b, #7\n movi v6.16b, #7\n movi v7.16b, #7\n movi v8.16b, #7\n movi v9.16b, #7\n movi v10.16b, #7\n movi v11.16b, #7\n movi v12.16b, #7\n movi v13.16b, #7\n movi v14.16b, #7\n movi v15.16b, #7\n movi v16.16b, #7\n movi v17.16b, #7\n movi v18.16b, #7\n movi v19.16b, #7\n movi v20.16b, #7\n movi v21.16b, #7\n movi v22.16b, #7\n movi v23.16b, #7\n movi v24.16b, #7\n movi v25.16b, #7\n movi v26.16b, #7\n movi v27.16b, #7\n movi v28.16b, #7\n movi v29.16b, #7\n movi v30.16b, #7\n movi v31.16b, #7" ::: "x0", "x1", "x2", "x3", "x4", "x5", "x6", "x7", "x8", "x9", "x10", "x11", "x12", "x13", "x14", "x15", "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7", "v8", "v9", "v10", "v11", "v12", "v13", "v14", "v15", "v16", "v17", "v18", "v19", "v20", "v21", "v22", "v23", "v24", "v25", "v26", "v27", "v28", "v29", "v30", "v31");
+#elif defined(__x86_64__)
+  __asm__ volatile("mov $7, %%eax\n mov $7, %%ecx\n mov $7, %%edx\n mov $7, %%esi\n mov $7, %%edi\n mov $7, %%r8d\n mov $7, %%r9d\n mov $7, %%r10d\n mov $7, %%r11d\n pcmpeqd %%xmm0, %%xmm0\n pcmpeqd %%xmm1, %%xmm1\n pcmpeqd %%xmm2, %%xmm2\n pcmpeqd %%xmm3, %%xmm3\n pcmpeqd %%xmm4, %%xmm4\n pcmpeqd %%xmm5, %%xmm5\n pcmpeqd %%xmm6, %%xmm6\n pcmpeqd %%xmm7, %%xmm7\n pcmpeqd %%xmm8, %%xmm8\n pcmpeqd %%xmm9, %%xmm9\n pcmpeqd %%xmm10, %%xmm10\n pcmpeqd %%xmm11, %%xmm11\n pcmpeqd %%xmm12, %%xmm12\n pcmpeqd %%xmm13, %%xmm13\n pcmpeqd %%xmm14, %%xmm14\n pcmpeqd %%xmm15, %%xmm15" ::: "rax", "rcx", "rdx", "rsi", "rdi", "r8", "r9", "r10", "r11", "xmm0", "xmm1", "xmm2", "xmm3", "xmm4", "xmm5", "xmm6", "xmm7", "xmm8", "xmm9", "xmm10", "xmm11", "xmm12", "xmm13", "xmm14", "xmm15");
+#endif
+  hooks++;
+}
+int main(void) {
+  double f = 0;
+  int64_t want = 0;
+  for (int64_t i = 0; i < 5000; i++) want += i * 3 + 11;
+  if (spin(5000, 3, 11, 0.5, &f) != want + 14 || f != 2500.0 || hooks != 4) return 1;
+  if (spin(100, 3, 11, 0.5, &f) != 15950 || f != 50.0 || hooks != 4) return 2;
+  return 0;
+}
+)";
+    assert_eq(run_native(lir, drv), 0);
+    assert_eq(run_wasm(lir, drv), 0);
+}
+
+// Sixteen 16-byte vectors live across a rare block's call: those the scratch v registers cannot hold take
+// v8..v15, whose bytes past the low 8 a callee need not keep, so the call saves them whole around itself.
+// The callee writes every vector register.
+@test
+fn wide_vectors_in_callee_saved_registers_survive_rare_calls() {
+    let lir = M"(lir ptr 8
+sym @many fn global
+sym @clob fn global
+fn @many
+  sig (ptr, ptr, i8) -> void
+b0(v0: ptr, v1: ptr, v2: i8):
+  v3 = load.v4i32 v0+0 align 0
+  v4 = load.v4i32 v0+16 align 0
+  v5 = load.v4i32 v0+32 align 0
+  v6 = load.v4i32 v0+48 align 0
+  v7 = load.v4i32 v0+64 align 0
+  v8 = load.v4i32 v0+80 align 0
+  v9 = load.v4i32 v0+96 align 0
+  v10 = load.v4i32 v0+112 align 0
+  v11 = load.v4i32 v0+128 align 0
+  v12 = load.v4i32 v0+144 align 0
+  v13 = load.v4i32 v0+160 align 0
+  v14 = load.v4i32 v0+176 align 0
+  v15 = load.v4i32 v0+192 align 0
+  v16 = load.v4i32 v0+208 align 0
+  v17 = load.v4i32 v0+224 align 0
+  v18 = load.v4i32 v0+240 align 0
+  br v2, b1, b2
+b1: unlikely
+  call @clob() : () -> void
+  jmp b2
+b2:
+  v19 = add.v4i32 v3, v4
+  v20 = add.v4i32 v19, v5
+  v21 = add.v4i32 v20, v6
+  v22 = add.v4i32 v21, v7
+  v23 = add.v4i32 v22, v8
+  v24 = add.v4i32 v23, v9
+  v25 = add.v4i32 v24, v10
+  v26 = add.v4i32 v25, v11
+  v27 = add.v4i32 v26, v12
+  v28 = add.v4i32 v27, v13
+  v29 = add.v4i32 v28, v14
+  v30 = add.v4i32 v29, v15
+  v31 = add.v4i32 v30, v16
+  v32 = add.v4i32 v31, v17
+  v33 = add.v4i32 v32, v18
+  store v33, v1 align 0
+  ret
+)";
+    if !cli::has_cc() {
+        return; // a C driver links it
+    }
+    let drv = M"(#include <stdint.h>
+void many(const int32_t *, int32_t *, int8_t);
+static int n;
+void clob(void) {
+#if defined(__aarch64__)
+  __asm__ volatile("movi v0.16b, #7 \n movi v1.16b, #7 \n movi v2.16b, #7 \n movi v3.16b, #7 \n movi v4.16b, #7 \n movi v5.16b, #7 \n movi v6.16b, #7 \n movi v7.16b, #7 \n movi v8.16b, #7 \n movi v9.16b, #7 \n movi v10.16b, #7 \n movi v11.16b, #7 \n movi v12.16b, #7 \n movi v13.16b, #7 \n movi v14.16b, #7 \n movi v15.16b, #7 \n movi v16.16b, #7 \n movi v17.16b, #7 \n movi v18.16b, #7 \n movi v19.16b, #7 \n movi v20.16b, #7 \n movi v21.16b, #7 \n movi v22.16b, #7 \n movi v23.16b, #7 \n movi v24.16b, #7 \n movi v25.16b, #7 \n movi v26.16b, #7 \n movi v27.16b, #7 \n movi v28.16b, #7 \n movi v29.16b, #7 \n movi v30.16b, #7 \n movi v31.16b, #7" ::: "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7", "v8", "v9", "v10", "v11", "v12", "v13", "v14", "v15", "v16", "v17", "v18", "v19", "v20", "v21", "v22", "v23", "v24", "v25", "v26", "v27", "v28", "v29", "v30", "v31");
+#elif defined(__x86_64__)
+  __asm__ volatile("pcmpeqd %%xmm0, %%xmm0 \n pcmpeqd %%xmm1, %%xmm1 \n pcmpeqd %%xmm2, %%xmm2 \n pcmpeqd %%xmm3, %%xmm3 \n pcmpeqd %%xmm4, %%xmm4 \n pcmpeqd %%xmm5, %%xmm5 \n pcmpeqd %%xmm6, %%xmm6 \n pcmpeqd %%xmm7, %%xmm7 \n pcmpeqd %%xmm8, %%xmm8 \n pcmpeqd %%xmm9, %%xmm9 \n pcmpeqd %%xmm10, %%xmm10 \n pcmpeqd %%xmm11, %%xmm11 \n pcmpeqd %%xmm12, %%xmm12 \n pcmpeqd %%xmm13, %%xmm13 \n pcmpeqd %%xmm14, %%xmm14 \n pcmpeqd %%xmm15, %%xmm15" ::: "xmm0", "xmm1", "xmm2", "xmm3", "xmm4", "xmm5", "xmm6", "xmm7", "xmm8", "xmm9", "xmm10", "xmm11", "xmm12", "xmm13", "xmm14", "xmm15");
+#endif
+  n++;
+}
+int main(void) {
+  int32_t in[64], out[4], want[4] = {0, 0, 0, 0};
+  for (int i = 0; i < 64; i++) { in[i] = i * 7 + 1; want[i % 4] += in[i]; }
+  for (int f = 0; f < 2; f++) {
+    many(in, out, (int8_t)f);
+    for (int l = 0; l < 4; l++) if (out[l] != want[l]) return 1 + f;
+  }
+  return n == 1 ? 0 : 3;
+}
+)";
+    assert_eq(run_native(lir, drv), 0);
+    assert_eq(run_wasm(lir, drv), 0);
+}
+
 // Atomic read-modify-writes that return the old value, compare-and-swaps that store and that do not, and
 // acquire and sequentially consistent loads of 8 to 64 bits: arm64 with LSE (`ldadd`, `cas`) and without
 // (exclusive load and store loops), with RCpc (`ldapr`) and without.
@@ -4204,6 +4464,20 @@ const fn elf_text_count(o: &Vector<u8>, mask: u32, want: u32) u32 {
         let off = le_at(o, sh + 0x18, 8) as usize;
         for w in 0..le_at(o, sh + 0x20, 8) as usize / 4 {
             n += ((le_at(o, off + w * 4, 4) as u32 & mask) == want) as u32;
+        }
+    }
+    return n;
+}
+
+// `elf_text_count` over every text section (`elf_texts`: `.text` and `.text.<name>`).
+fn elf_texts_count(o: &Vector<u8>, mask: u32, want: u32) u32 {
+    let mut texts = Vector::<(usize, usize)>::new();
+    elf_texts(o, &mut texts);
+    let mut n: u32 = 0;
+    for k in 0..texts.len() {
+        let (at, size) = texts[k];
+        for w in 0..size / 4 {
+            n += ((le_at(o, at + w * 4, 4) as u32 & mask) == want) as u32;
         }
     }
     return n;

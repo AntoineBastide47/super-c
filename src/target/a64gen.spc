@@ -186,6 +186,8 @@ pub(package) struct Gen {
     cssize: u32, // its size
     rarec: Vector<bool>, // per instruction, a call that returns in a rare block (`call_tables`)
     cret: Vector<bool>, // per instruction, a call that returns (`clobbers`, not `dead_end`; `call_tables`)
+    tick: Vector<u8>, // per instruction, how a tick thunk takes it (`place::tick_calls`; `call_tables`)
+    tks: (u32, u32), // the package symbols of the tick's runtime functions (`place::tick_syms`)
     hform: Vector<bool>, // per instruction, whether it computes in binary16 (`half_forms`)
     kcon: Vector<(u64, u64, u32)>, // the body's 16-byte read-only constants: their words, their symbol
     scr: u64, // the x registers that may be scratch homes (`plan_homes`): XSCR_LEAF, XSCR_RARE or XSCR
@@ -371,6 +373,8 @@ extend Gen {
             cssize: 0,
             rarec: Vector::<bool>::new(),
             cret: Vector::<bool>::new(),
+            tick: Vector::<u8>::new(),
+            tks: place::tick_syms(pkg),
             hform: Vector::<bool>::new(),
             kcon: Vector::<(u64, u64, u32)>::new(),
             scr: XSCR,
@@ -1172,6 +1176,8 @@ extend Gen {
         // `wlast`): those that make a body no leaf, but a call saved around (`rarec`).
         self.cr.lv.scap.truncate(0);
         self.cr.lv.cfirst.truncate(0);
+        self.cr.lv.rcall.truncate(0);
+        self.cr.lv.rat.truncate(0);
         self.cr.lv.clast.truncate(0);
         self.cr.lv.wfirst.truncate(0);
         self.cr.lv.wlast.truncate(0);
@@ -1182,8 +1188,12 @@ extend Gen {
             let mut cl = NONE;
             let mut wf = NONE;
             let mut wl = NONE;
+            self.cr.lv.rat.push(self.cr.lv.rcall.len() as u32);
             for i in bk.start..bk.start + bk.len {
                 bn = bn.max(self.need(i));
+                if self.rarec[i as usize] {
+                    self.cr.lv.rcall.push(i);
+                }
                 if self.cpre[i as usize + 1] != self.cpre[i as usize] {
                     cf = ast::pick(cf == NONE, i, cf);
                     cl = i;
@@ -1199,6 +1209,7 @@ extend Gen {
             self.cr.lv.wfirst.push(wf);
             self.cr.lv.wlast.push(wl);
         }
+        self.cr.lv.rat.push(self.cr.lv.rcall.len() as u32);
         // The calls before each instruction that write the caller-saved homes (`cpre`), and the
         // instructions that write the argument registers (as `wfirst`).
         self.cr.lv.ccount.truncate(0);
@@ -1499,22 +1510,25 @@ extend Gen {
     }
 
     // Before instruction `i` of a rare block that calls and returns: the scratch homes whose values live
-    // past it (`csave`, the x registers first) into one run of stack bytes at `csoff`, two registers of a
-    // file per `stp`. Not a value its range alone keeps (`Live::dead_past`). Before another call that
-    // writes the caller-saved homes (`cpre`): the homes the plan holds across calls (`Live::seg_past`)
-    // whose values live past it. The count saved.
+    // past it, and the 16-byte vectors in v8..v15 that do (`kept_low`) (`csave`, the x registers first),
+    // into one run of stack bytes at `csoff`, two registers of a file per `stp`. Not a value its range
+    // alone keeps (`Live::dead_past`). Before another call that writes the caller-saved homes (`cpre`):
+    // the homes the plan holds across calls (`Live::seg_past`) whose values live past it. The count saved.
     fn save_scratch(self: &mut Self, i: u32) usize {
         let all = self.rarec[i as usize];
         if !all && (self.cpre[i as usize + 1] == self.cpre[i as usize] || self.cr.lv.seg_past.len() == 0) {
             return 0;
         }
-        let mut m = self.cr.held & self.cr.fixed_busy & (XSCR_LEAF | vscr());
+        let mut m = self.cr.held & self.cr.fixed_busy & (XSCR_LEAF | vscr() | ast::pick(all, vfix(), 0u64));
         let mut nx: u32 = 0;
         // Each step clears one register's bit: at most 64 steps.
         while m != 0 {
             let r = m.trailing_zeros() as u8;
             m &= m - 1;
             let x = self.cr.owner[r as usize];
+            if self.kept_low(r, x) {
+                continue;
+            }
             let lives = if all {
                 self.cr.live_on(x) && !self.cr.lv.dead_past(self.cr.b(), x, i)
             } else {
@@ -1540,6 +1554,12 @@ extend Gen {
         self.csoff = self.cr.slot_alloc(self.cssize, ast::pick(nv == 0, 8u32, 16u32));
         self.scratch_run(false, nx);
         return n;
+    }
+
+    // Whether callee home `r` (one of v8..v15) holds value index `x` whole for a callee: in its low 8 bytes, all
+    // AAPCS64 keeps. A 16-byte vector there is saved around a rare block's call (`save_scratch`).
+    const fn kept_low(self: &Self, r: u8, x: u32) bool {
+        return (bit(r) & vfix()) != 0 && type_bytes(self.cr.xty(x), self.cr.ptr) <= 8;
     }
 
     // Store (or `load`) the registers of `csave`, the first `nx` of them x registers, in their run at
@@ -1615,13 +1635,13 @@ extend Gen {
                 }
             }
         }
-        let mut m = self.cr.held & self.cr.fixed_busy & (XSCR_LEAF | vscr());
+        let mut m = self.cr.held & self.cr.fixed_busy & (XSCR_LEAF | vscr() | vfix());
         // Each step clears one register's bit: at most 64 steps.
         while m != 0 {
             let r = m.trailing_zeros() as u8;
             m &= m - 1;
             let x = self.cr.owner[r as usize];
-            if self.cr.live_on(x) && !self.cr.lv.dead_past(self.cr.b(), x, i) {
+            if !self.kept_low(r, x) && self.cr.live_on(x) && !self.cr.lv.dead_past(self.cr.b(), x, i) {
                 let mut found = false;
                 for k in 0..self.csave.len() {
                     found = found || self.csave[k] == r && self.csown[k] == x;
@@ -1710,7 +1730,12 @@ extend Gen {
         self.rarec.truncate(0);
         self.rarec.resize_default(ni);
         fill(&mut self.cret, ni, false);
+        place::tick_calls(b, &self.cr.lv, self.tks.0, self.tks.1, &mut self.tick);
         for i in 0..ni {
+            // A tick call a thunk takes writes no home (`tick_call`).
+            if self.tick[i] != 0 {
+                continue;
+            }
             // An intrinsic's template writes x0, x1 and v0 to v4 and its arguments' registers: no
             // scratch home.
             let t = b.insts[i];
@@ -3021,12 +3046,12 @@ extend Gen {
     }
 
     // Whether a call that returns, in a laid-out block, branches with a link (`BL`, `BLR`; `call_tables`'
-    // `cret`): an intrinsic's does not, nor a sibling call's.
+    // `cret`, and a tick thunk's call): an intrinsic's does not, nor a sibling call's.
     fn links(self: &mut Self) bool {
         let b = self.cr.b();
         for i in 0..b.insts.len() {
             let t = b.insts[i];
-            if !self.cret[i] || self.cr.lv.pos[self.cr.lv.def_blk[i] as usize] == NONE {
+            if !self.cret[i] && self.tick[i] == 0 || self.cr.lv.pos[self.cr.lv.def_blk[i] as usize] == NONE {
                 continue;
             }
             if t.op == O_CALL && self.intrinsic(t.a).len() == 0 || t.op == O_CALLIND && !self.sib_shape(i as u32, t) {
@@ -7528,6 +7553,9 @@ extend Gen {
         if self.const_call(i, t) {
             return true;
         }
+        if self.tick[i as usize] != 0 {
+            return self.tick_call(i);
+        }
         self.call_layout(t);
         self.clob = ~0u64;
         let tpl = if t.op == O_CALL {
@@ -9634,6 +9662,46 @@ extend Gen {
         return th;
     }
 
+    // Tick call `i` (`tick`, `place::tick_calls`): one BL of its thunk, which keeps every register but x16,
+    // x17 and x30 and returns the result (of the second call for a pair, which emits nothing) in w16.
+    fn tick_call(self: &mut Self, i: u32) bool {
+        let both = self.tick[i as usize] == place::TK_BOTH;
+        let th = self.cr.obj().sym(ast::pick(both, place::TK_BOTH_SYM, place::TK_PRE_SYM));
+        self.reloc(a::R_BRANCH26, th, 0);
+        self.emit(a::bl(0));
+        if both {
+            self.stepped.push(i + 1);
+        }
+        let r = ast::pick(both, i + 1, i);
+        if self.cr.lv.uses[r as usize] == 0 {
+            return true;
+        }
+        let rd = if both {
+            let home = self.seg_take(r);
+            let rd = if home != NOREG {
+                home
+            } else {
+                self.alloc(false)
+            };
+            self.cr.bind(r, rd);
+            rd
+        } else {
+            self.def(i)
+        };
+        self.emit(a::mov_reg(false, rd, a::IP0));
+        return true;
+    }
+
+    /// The tick thunks (`place::TK_PRE_SYM`, `TK_BOTH_SYM`) in the object that defines `__sc_preempt_check`.
+    pub(package) fn tick_thunks(self: &mut Self) {
+        let elf = self.elf;
+        let cold = self.cold_text();
+        let pre: []str<'static> = ["__sc_preempt_check"];
+        let both: []str<'static> = ["__sc_preempt_check", "__sc_cancel_tick"];
+        tick_thunk(self.cr.obj(), elf, cold, place::TK_PRE_SYM, pre);
+        tick_thunk(self.cr.obj(), elf, cold, place::TK_BOTH_SYM, both);
+    }
+
     // The object's thunk of the panic with `text` (`__sc_pk.<the message's symbol>`, local, in the cold
     // text), made on its first use: `x0` = the message, then a jump to `__sc_panic`. Its sites call it, one
     // instruction each: the jump keeps their return address in x30, so `__sc_panic`'s caller is the
@@ -10221,6 +10289,52 @@ const fn pair_at(xs: &Vector<u32>, vs: &Vector<u32>, j: u32) (u32, u32) {
     } else {
         (a::M_VD, vs[(j - nx) as usize])
     };
+}
+
+// Tick thunk `nm` (`place::tick_calls`), global and hidden, in the cold text: under a frame record it saves
+// x0..x15 and q0..q31 (640 bytes), calls `callees` in turn, puts the last result in w16 and restores them,
+// so its callers lose x16, x17 and x30 alone.
+fn tick_thunk(o: &mut ob::Obj, elf: bool, cold: str, nm: str, callees: []str<'static>) {
+    let k = o.sym(nm);
+    let mut ws = Vector::<u32>::new();
+    let mut rl = Vector::<CRel>::new();
+    ws.push(a::ldstp(a::M_X, false, 3, a::FP, a::LR, a::SP, -16));
+    ws.push(a::mov_sp(a::FP, a::SP));
+    ws.push(a::sub_imm(true, a::SP, a::SP, 640));
+    for q in 0..8u32 {
+        ws.push(a::ldstp(a::M_X, false, 2, 2 * q, 2 * q + 1, a::SP, 16 * q as i32));
+    }
+    for q in 0..16u32 {
+        ws.push(a::ldstp(a::M_VQ, false, 2, 2 * q, 2 * q + 1, a::SP, 128 + 32 * q as i32));
+    }
+    for c in 0..callees.len() {
+        rl.push(CRel { at: ws.len() as u32, kind: a::R_BRANCH26, sym: o.sym(callees[c]), addend: 0 });
+        ws.push(a::bl(0));
+    }
+    ws.push(a::mov_reg(false, a::IP0, 0));
+    for q in 0..16u32 {
+        ws.push(a::ldstp(a::M_VQ, true, 2, 2 * q, 2 * q + 1, a::SP, 128 + 32 * q as i32));
+    }
+    for q in 0..8u32 {
+        ws.push(a::ldstp(a::M_X, true, 2, 2 * q, 2 * q + 1, a::SP, 16 * q as i32));
+    }
+    ws.push(a::mov_sp(a::SP, a::FP));
+    ws.push(a::ldstp(a::M_X, true, 1, a::FP, a::LR, a::SP, 16));
+    ws.push(a::RET);
+    let named = o.named(cold, true);
+    let sec = ast::pick(named == ob::NOSEC, ob::S_TEXT, named);
+    let size = 4 * ws.len() as u32;
+    let at = o.define(k, sec, 2, size, ob::SF_FUNC | ob::SF_GLOBAL | ob::SF_HIDDEN);
+    o.put_words(sec, &ws);
+    for q in 0..rl.len() {
+        o.reloc(sec, rl[q].kind, at as u32 + 4 * rl[q].at, rl[q].sym, rl[q].addend);
+    }
+    if elf {
+        let none = Vector::<u32>::new();
+        frame_rules(o, k, size, &none, &none);
+    } else {
+        o.frames.push(ob::OFrame { sym: k, size: size, cfi_at: 0, cfi_len: 0, compact: 0x04000000, off: 0 });
+    }
 }
 
 // The unwind rules of function `sym` (`size` bytes) for `.eh_frame`. The prologue stores the callee-saved

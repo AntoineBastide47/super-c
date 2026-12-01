@@ -407,6 +407,56 @@ pub(package) fn osym_of(p: &Package, b: &Body, o: &mut ob::Obj, osym: &mut Osyms
     return osym.at[g];
 }
 
+/// A safepoint tick's call of `__sc_preempt_check` that a register-keeping thunk takes (`tick_calls`): the
+/// thunk saves every register a value may hold, makes the call and returns its result in the generator's
+/// scratch register, so the call writes no home and needs no save around it. It runs once in 2048 ticks.
+pub(package) const TK_PRE: u8 = 1;
+/// That call with the call of `__sc_cancel_tick` right after it (a combined safepoint's), which the thunk
+/// makes too: the thunk returns the second call's result.
+pub(package) const TK_BOTH: u8 = 2;
+/// The second call of a TK_BOTH pair: its thunk makes it, and it emits nothing.
+pub(package) const TK_SKIP: u8 = 3;
+/// The thunks' object symbols: global and hidden in the object that defines `__sc_preempt_check`
+/// (`tick_syms`), which each object's tick calls name.
+pub(package) const TK_PRE_SYM: str<'static> = "__sc_tk.pre";
+pub(package) const TK_BOTH_SYM: str<'static> = "__sc_tk.both";
+
+/// The package symbols of `__sc_preempt_check` and `__sc_cancel_tick` when package `p` defines both (the
+/// object that defines the first makes the thunks), else NONE: the tick calls are then plain calls.
+pub(package) const fn tick_syms(p: &Package) (u32, u32) {
+    let pre = p.find_symbol("__sc_preempt_check");
+    let can = p.find_symbol("__sc_cancel_tick");
+    if pre == NONE || can == NONE || !p.defines(pre) || !p.defines(can) {
+        return (NONE, NONE);
+    }
+    return (pre, can);
+}
+
+/// Per instruction of body `b` (`out`), how a tick thunk takes it (`TK_*`, 0 for none): a call of package
+/// symbol `pre` with no argument, with the call of `can` with no argument right after it in its block when
+/// nothing reads the first's result (`lv.uses`). Nothing when `pre` is NONE (`tick_syms`).
+pub(package) fn tick_calls(b: &Body, lv: &lv::Live, pre: u32, can: u32, out: &mut Vector<u8>) {
+    fill(out, b.insts.len(), 0);
+    if pre == NONE {
+        return;
+    }
+    let n = b.insts.len();
+    for i in 0..n {
+        let t = b.insts[i];
+        if t.op != O_CALL || b.syms[t.a as usize] != pre || b.pool[t.b as usize] != 0 || out[i] != 0 {
+            continue;
+        }
+        out[i] = TK_PRE;
+        if i + 1 < n && lv.def_blk[i + 1] == lv.def_blk[i] && lv.uses[i] == 0 {
+            let u = b.insts[i + 1];
+            if u.op == O_CALL && b.syms[u.a as usize] == can && b.pool[u.b as usize] == 0 {
+                out[i] = TK_BOTH;
+                out[i + 1] = TK_SKIP;
+            }
+        }
+    }
+}
+
 /// A generator whose call arguments the stores before a call may relay (`arg_relays`).
 pub(package) interface Relays {
     /// The body compiling.

@@ -183,7 +183,11 @@ pub(package) fn object_with(
     // The context switch and its entry are their target's assembly (`target::ctxswitch`), after the
     // module-level assembly, as the runtime held them.
     let mut all = String::from_str(text);
+    // The object that defines `__sc_preempt_check` makes the tick thunks (`place::tick_calls`).
+    let (pre, _) = pl::tick_syms(p);
+    let mut ticks = false;
     for i in 0..funcs.len() {
+        ticks = ticks || funcs[i] == pre;
         let op = ctx_op(p, funcs[i]);
         if op != NONE16 {
             if all.len() != 0 && !all.as_str().ends_with("\n") {
@@ -196,6 +200,9 @@ pub(package) fn object_with(
             err.format_into("{}: {}", p.spell(p.syms[funcs[i] as usize].name), g.why());
             return false;
         }
+    }
+    if ticks {
+        g.tick_thunks();
     }
     for i in 0..datas.len() {
         if !g.data(datas[i], false) {
@@ -298,6 +305,14 @@ extend Backend {
             return unsafe (*self.x).data(s, local);
         }
         return unsafe (*self.a).data(s, local);
+    }
+
+    fn tick_thunks(self: &mut Self) {
+        if self.x64 {
+            unsafe (*self.x).tick_thunks();
+        } else {
+            unsafe (*self.a).tick_thunks();
+        }
     }
 
     // The first refusal's reason.

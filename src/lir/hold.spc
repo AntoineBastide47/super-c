@@ -31,8 +31,8 @@ extend HRef as Persist {}
 // whose memory it may write and those it may let escape (`Sym.esc`), its parameters' byte ranges
 // (`Sym.span`'s entries), direct calls (spellings, in instruction order) and, with HELD_OK, its optimized
 // body, whose symbols are `refs`, whose messages and line files are spellings; without, its signature
-// alone (`Body::signature_only`), which a caller's call through its address reads (`lv::call_fits`); the
-// key of the optimizer's entry for its body (`Run::entry_of`, both lanes 0: none).
+// and reference facts alone (`Body::signature_only`), which a caller's call through its address
+// (`lv::call_fits`) and a caller's `const_slots` read; the key of the optimizer's entry for its body (`Run::entry_of`, both lanes 0: none).
 pub(package) struct HFunc {
     pub(package) name: u32,
     pub(package) flags: u8,

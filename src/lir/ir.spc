@@ -2102,8 +2102,9 @@ extend Body {
         return self.move_range(e, 2 + self.pool[e as usize + 1], map, out);
     }
 
-    /// A body of this body's signature alone (its aggregates' layouts with it), as a declaration's
-    /// (`Package.decls`).
+    /// A body of this body's signature alone (its aggregates' layouts with it) and its reference
+    /// parameters' facts (`refs`, which a caller's `const_slots` reads), as a declaration's (`Package.decls`)
+    /// or a replayed unit's record's.
     pub(package) fn signature_only(self: &Self) Body {
         let mut d = Body::new();
         if self.sig != NONE {
@@ -2111,6 +2112,7 @@ extend Body {
             map.resize_default(self.pool.len());
             d.sig = self.move_sig(self.sig, &mut map, &mut d.pool);
         }
+        d.refs.extend_copy(&self.refs);
         return d;
     }
 

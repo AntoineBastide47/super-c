@@ -1230,8 +1230,8 @@ extend Run {
 }
 
 // The hash of a job's result as its callers read it (`lir::ocache`): its inliner facts `ok` and the form
-// they inline, `b`; of a body they may not inline, its signature alone (`lv::call_fits`), which is all a
-// replayed unit's record holds of it (`lir::hold`).
+// they inline, `b`; of a body they may not inline, its signature and reference facts alone
+// (`Body::signature_only`), which is all a replayed unit's record holds of it (`lir::hold`).
 fn out_hash(p: &Package, b: &Body, ok: u8, lines: bool) u128 {
     let mut h = ch::Hash128 { a: 0x9FB21C651E98DF25u64, b: ok };
     let mut refs = Vector::<u32>::new();

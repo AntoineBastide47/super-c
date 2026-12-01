@@ -4217,6 +4217,40 @@ fn a_replayed_module_inlines_as_a_clean_build_does() {
     assert_eq(p.run_bin(), 0);
 }
 
+// A replayed module's record keeps the reference facts of a function it does not let callers inline (`sum`'s
+// read-only view): a caller's constant array goes to read-only data (`const_slots`) as in a clean build, so
+// both write the same objects.
+@test
+fn a_replayed_callee_keeps_the_facts_of_its_views() {
+    let p = cli::proj_new();
+    p.mkfile(
+        "a.spc",
+        "@noinline\npub fn sum(xs: []u32) u32 {\n    let mut s: u32 = 0;\n    for v in xs {\n        s += v;\n    }\n    return s;\n}\n",
+    );
+    let main = "import a;\n\nfn main() i32 {\n    let t: [u32; 6] = [1, 2, 3, 4, 5, 6];\n    return a::sum(t[0..6]) as i32 - ";
+    p.mkfile("main.spc", format("{}21;\n}}\n", main).as_str());
+    let args = "build --profile=release main.spc -o bin";
+    assert(cli::superc_in(p.dir(), args).ok(), "the first build");
+    p.mkfile("main.spc", format("{}20 - 1;\n}}\n", main).as_str());
+    let r = cli::superc_env_in(p.dir(), "SC_NATIVE_STATS", "1", args);
+    assert(r.ok() && r.out_shows("native: a replayed"), "the build after an edit of main replays a");
+    let raw = format("{}/build/release/raw", p.dir());
+    let mut kept = Vector::<(String, String)>::new();
+    objects_of(&raw, "", &mut kept);
+    assert(fs::remove_all(format("{}/build", p.dir()).as_str()).is_ok(), "the tree goes");
+    assert(cli::superc_in(p.dir(), args).ok(), "the clean build");
+    let mut clean = Vector::<(String, String)>::new();
+    objects_of(&raw, "", &mut clean);
+    kept.sort();
+    clean.sort();
+    assert_eq(kept.len(), clean.len());
+    for i in 0..kept.len() {
+        assert(kept[i].0.as_str() == clean[i].0.as_str(), clean[i].0.as_str());
+        assert(kept[i].1.as_str() == clean[i].1.as_str(), clean[i].0.as_str());
+    }
+    assert_eq(p.run_bin(), 0);
+}
+
 // A build that replays a module's cached emission holds the module's data while the optimizer runs, which
 // defines data of its own after them (`pick`'s constant local array): dropping the held data keeps those.
 @test

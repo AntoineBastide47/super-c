@@ -349,7 +349,8 @@ is rewritten).
   type-need row (`RK_TNEED`: its sorted distinct keys as word pairs), array wrapper
   requests (`RK_WRAP`) and result carrier requests (`RK_PACK`); after the sections, per
   module its held record (`lir::hold`: what its own object gives the LIR optimization of
-  the other units; of a function its callers may not inline, its signature alone; in a build without the
+  the other units; of a function its callers may not inline, its signature and reference facts alone
+  (`Body::signature_only`); in a build without the
   optimizer, the symbols it defines with their linkage, `used` and C-library marks and section,
   `lhold::defs`, which a replay gives back, as the other objects' native keys read them), under its key
   and native key; format version 25. A module's key hashes its own

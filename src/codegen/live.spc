@@ -555,6 +555,10 @@ pub(package) struct Live {
     /// Per layout position (the generator's; empty: no segments), the first and the last instruction of its
     /// block that write the caller-saved homes (a call that returns), NONE for none.
     pub(package) cfirst: Vector<u32>,
+    /// The calls of rare blocks that save the caller-saved homes around themselves (the generator's
+    /// `rarec`), those of layout position `q` at `rat[q]..rat[q + 1]` (empty: none): `rare_cost`.
+    pub(package) rcall: Vector<u32>,
+    pub(package) rat: Vector<u32>,
     pub(package) clast: Vector<u32>,
     /// As `cfirst` and `clast` for the instructions that write the vector file's caller-saved homes
     /// (x86-64: not a portable vector operation computed lane by lane); empty: `cfirst` and `clast`.
@@ -671,6 +675,8 @@ extend Live {
             seg_mem: Vector::<bool>::new(),
             seg_past: Vector::<bool>::new(),
             cfirst: Vector::<u32>::new(),
+            rcall: Vector::<u32>::new(),
+            rat: Vector::<u32>::new(),
             vfirst: Vector::<u32>::new(),
             vlast: Vector::<u32>::new(),
             clast: Vector::<u32>::new(),
@@ -5623,6 +5629,8 @@ extend Live {
             }
         }
         let mut cused: u64 = 0;
+        // Whether a rare block's call saves the caller-saved homes around itself (`rare_cost`).
+        let rares = self.rcall.len() != 0 && self.rat.len() == np + 1;
         for c in 0..self.cand.len() {
             let x = n - 1 - (self.cand[c] & 0xFFFFFF) as usize;
             let w = want[x];
@@ -5724,7 +5732,21 @@ extend Live {
             }
             self.hints(b, x as u32, dp, st, own);
             if all != 0 {
-                let r = self.pick(all, sets, cused, bare >= self.save, pinm);
+                // What the rare blocks' calls the value lives across cost it in a caller-saved register.
+                let mut rare: u64 = 0;
+                if rares && (all & sets.xc) != 0 {
+                    for i in 0..nl {
+                        let q = self.lblk[i] as usize;
+                        if self.rat[q] != self.rat[q + 1] {
+                            rare += self.rare_cost(b, q as u32, self.llo[i], self.lhi[i]);
+                        }
+                    }
+                }
+                let r = if rare != 0 {
+                    self.pick_kept(all, sets, cused, rare, bare >= self.save, pinm)
+                } else {
+                    self.pick(all, sets, cused, bare >= self.save, pinm)
+                };
                 if r != REG_NONE {
                     fill(&mut self.lbest, nl, true);
                     cused |= sets.saved(r);
@@ -6802,6 +6824,57 @@ extend Live {
             return REG_NONE;
         }
         return ast::pick((c & sets.first) != 0, (c & sets.first).trailing_zeros() as u8, c.trailing_zeros() as u8);
+    }
+
+    // `pick` for a value that the calls of rare blocks it lives across would save and load back in a
+    // caller-saved register, at `rare` (`rare_cost`): a callee-saved general register of `mask` instead when it
+    // costs less than that less the moves the best hint saves (`hq`); one the body saves already (`cused`)
+    // costs nothing, another `save` (LLVM's greedy allocator weighs a callee-saved register's first use
+    // against the spill weight of a split around a cold call the same way). Not a callee-saved vector
+    // register, whose bits past its low 8 bytes a callee need not keep (AAPCS64 d8..d15), where a rare
+    // call's save keeps the whole register.
+    const fn pick_kept(self: &Self, mask: u64, sets: Sets, cused: u64, rare: u64, pay: bool, pinm: u64) u8 {
+        let mut best: u64 = 0;
+        for i in 0..self.hq.len() {
+            if (mask >> (self.hq[i] & 0xFF) & 1) != 0 && self.hq[i] > best {
+                best = self.hq[i];
+            }
+        }
+        let c = mask & sets.xc;
+        if best != 0 && (c >> (best & 0xFF) & 1) != 0 {
+            return (best & 0xFF) as u8;
+        }
+        let u = c & cused;
+        let k = if u != 0 {
+            u
+        } else {
+            c
+        };
+        let cost = if u != 0 {
+            0u64
+        } else {
+            self.save
+        };
+        if k == 0 || cost + (best >> 8) >= rare {
+            return self.pick(mask, sets, cused, pay, pinm);
+        }
+        return ast::pick((k & sets.first) != 0, (k & sets.first).trailing_zeros() as u8, k.trailing_zeros() as u8);
+    }
+
+    // What a value over its positions `lo..=hi` of the block at layout position `q` (`ends`) pays there in a
+    // caller-saved register: a store and a load at each call of the block that saves the caller-saved homes
+    // around itself (`rcall`) and that the value lives across (defined before it, read after it), as often as
+    // the block runs (at least once: a share `frequencies` rounds to 0 still pays them).
+    const fn rare_cost(self: &Self, b: &Body, q: u32, lo: u32, hi: u32) u64 {
+        let k = self.order[q as usize];
+        let bk = b.blocks[k as usize];
+        let mut n: u64 = 0;
+        for j in self.rat[q as usize]..self.rat[q as usize + 1] {
+            let p = self.base[q as usize] + self.rcall[j as usize] - bk.start;
+            let born = (lo & 1) == 1 && lo >> 1 >= p;
+            n += (!born && lo >> 1 <= p && hi >> 1 > p) as u64;
+        }
+        return 2 * n * self.freq[k as usize].max(1);
     }
 
     // What register `r` gains for the value at hand over the blocks of `lblk` where it may hold it (`lav`), and
