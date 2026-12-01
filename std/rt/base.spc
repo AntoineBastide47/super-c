@@ -1425,7 +1425,12 @@ const fn lk_erase(s: *mut LkShard, entry: *mut LkEnt) {
 fn lk_remember_free(s: *mut LkShard, entry: LkEnt, site: *mut void) {
     unsafe {
         if (*s).freed_count == LK_FREED_HISTORY {
-            lk_release_block(&(*s).freed[(*s).freed_next]);
+            // The oldest freed block leaves the history: no double free of it is reported from here on, so
+            // the cache of freed blocks may hand it out again.
+            let old = (*s).freed[(*s).freed_next];
+            if old.aligned != 0 || !lk_cache_give(old.ptr, old.size) {
+                lk_release_block(&old);
+            }
         }
         let mut freed = entry;
         freed.site = if LK_BT_OFF == 0 {
@@ -1826,6 +1831,11 @@ const fn return_address() *mut void;
 @noinline
 unsafe fn lk_malloc(n: usize) *mut void {
     let site = return_address();
+    let q = lk_cache_take(n);
+    if q != null {
+        lk_track(q, n, site, 0);
+        return q;
+    }
     let p = unsafe c_malloc(n);
     lk_track(p, n, site, 0);
     return p;
@@ -1875,6 +1885,13 @@ fn aligned_block(n: usize, align: usize) *mut void {
 unsafe fn lk_realloc(p: *mut void, n: usize) *mut void {
     let site = return_address();
     let track = lk_on();
+    if p == null {
+        let q = lk_cache_take(n);
+        if q != null {
+            lk_track(q, n, site, 0);
+            return q;
+        }
+    }
     let mut held: *mut LkShard = null;
     let mut old: *mut LkEnt = null;
     if p != null && track {
@@ -2027,6 +2044,293 @@ fn aligned_release(p: *mut void) {
 @platform(!windows)
 fn aligned_release(p: *mut void) {
     unsafe c_free(p);
+}
+
+// A block of `n` bytes, as its owner sized it (std's `Global::dealloc`), freed: kept in this thread's
+// cache for its next allocation (`lk_cache_give`). While the tracker tracks, it first checks that the
+// owner's size is not larger than the size recorded for the block (the size a block the cache hands out
+// must hold), and a block it tracks goes to its freed history, which gives it to the cache when it leaves.
+@export("sc_lk_free_sized")
+@noinline
+unsafe fn lk_free_sized(p: *mut void, n: usize) {
+    let site = return_address();
+    if p == null {
+        return;
+    }
+    if lk_on() {
+        lk_size_check(p, n, site);
+        if lk_untrack(p, site) {
+            return;
+        }
+    }
+    if !lk_cache_give(p, n) {
+        unsafe c_free(p);
+    }
+}
+
+// Report a free of tracked block `p` whose owner sizes it `n` bytes, more than recorded for it.
+fn lk_size_check(p: *mut void, n: usize, site: *mut void) {
+    let s = lk_shard_for(p);
+    lk_acquire(s);
+    let mut rec: usize = 0;
+    let mut bad = false;
+    if lk_get() >= 2 {
+        let e = lk_find(s, p);
+        if e != null && n > unsafe (*e).size {
+            rec = unsafe (*e).size;
+            bad = true;
+        }
+    }
+    lk_release(s);
+    if bad {
+        put("== super-c free of a block sized larger than allocated: ");
+        put_hex(p as u64);
+        put(" (");
+        put_dec(n as u64);
+        put(" byte(s), allocated ");
+        put_dec(rec as u64);
+        put(") ==\nfreed at:\n");
+        lk_site_print(site);
+        lk_fatal_stop();
+    }
+}
+
+// ---- freed-block reuse ----------------------------------------------------------------------------------
+// A block std's allocator frees with its size (`sc_lk_free_sized`) stays in a cache of the freeing thread:
+// one list per size class, linked through the blocks themselves (a block's first word links the next).
+// The classes step by 16 bytes up to 1024, then four per power of two up to LK_CACHE_MAX. A free of `n`
+// bytes enters the largest class not above `n`; the thread's next `sc_lk_malloc` or `sc_lk_realloc` of null
+// for `n` bytes takes from the smallest class not below `n`, instead of the C allocator. A thread holds at
+// most LK_CACHE_N blocks (LK_CACHE_N * LK_CACHE_MAX = 4 MiB); a full cache frees the block. The thread's exit
+// frees its cache: a pthread key's destructor, or an FLS slot's callback on Windows. Under the tracker a
+// freed block enters the cache only when it leaves the freed history (`lk_remember_free`), so the history's
+// double-free reports keep their window, and a block the cache hands out is tracked at its new site. No
+// cache while `sc_lk_cache_hold` holds it (allocation accounting counts each request:
+// std::testing::bench_sys), nor on wasm.
+const LK_CACHE_N: usize = 1024;
+const LK_CACHE_MAX: usize = 4096;
+// A cached block's second word: its address mixed with this constant. A free of a block that holds the mark
+// is a free of a block already in a cache (of any thread): a double free, which the runtime reports and
+// stops at. A block leaves a cache with the mark cleared.
+const LK_CACHE_MARK: usize = 0x5ca1ab1e;
+const LK_BINS: usize = 72;
+static_assert(LK_BINS == lk_class_up(LK_CACHE_MAX) + 1, "a class for each size up to LK_CACHE_MAX");
+
+struct LkCache {
+    pub n: usize,
+    pub head: [*mut void; 72],
+}
+
+// This thread's cache, null before its first cached free.
+@thread_local
+static mut LK_CACHE: *mut LkCache = null;
+// Nonzero while the cache is held: no block enters or leaves it (atomic).
+static mut LK_CACHE_HELD: i32 = 0;
+
+// Hold the cache (`on` nonzero) or release it: while held, each allocation and free reaches the C allocator.
+@export("sc_lk_cache_hold")
+fn lk_cache_hold(on: i32) {
+    unsafe atomic_store_i32(&mut LK_CACHE_HELD, (on != 0) as i32, RELAXED);
+}
+// The exit hook's key: 0 none, 1 being made, 2 made, 3 none to be had (atomic).
+@platform(macos | ios | linux | android | windows)
+static mut LK_KEY_STATE: i32 = 0;
+
+// The smallest class whose size is at least `n0` (at most LK_CACHE_MAX; 0 takes 1).
+const fn lk_class_up(n0: usize) usize {
+    let n = if n0 == 0 {
+        1
+    } else {
+        n0
+    };
+    if n <= 1024 {
+        return (n + 15) / 16 - 1;
+    }
+    let e = 8 * sizeof(usize) - 1 - (n - 1).leading_zeros();
+    let q = 1usize << e - 2;
+    return 64 + (e - 10) * 4 + (n - (1usize << e) + q - 1) / q - 1;
+}
+
+// The largest class whose size is at most `s` (16 to LK_CACHE_MAX).
+const fn lk_class_down(s: usize) usize {
+    if s <= 1024 {
+        return s / 16 - 1;
+    }
+    let e = 8 * sizeof(usize) - 1 - s.leading_zeros();
+    let idx = s - (1usize << e) >> e - 2;
+    if idx == 0 {
+        // 2^e itself: the last class of the power below.
+        return (e - 10) * 4 + 63;
+    }
+    return 64 + (e - 10) * 4 + idx - 1;
+}
+
+// A cached block for a request of `n` bytes, removed from the cache; null for none.
+fn lk_cache_take(n: usize) *mut void {
+    let c = unsafe LK_CACHE;
+    if c == null || n > LK_CACHE_MAX || unsafe atomic_load_i32(&LK_CACHE_HELD, RELAXED) != 0 {
+        return null;
+    }
+    let k = lk_class_up(n);
+    let p = unsafe (*c).head[k];
+    if p == null {
+        return null;
+    }
+    unsafe (*c).head[k] = unsafe *(p as *mut *mut void);
+    unsafe (*c).n -= 1;
+    unsafe *(p as *mut usize + 1) = 0;
+    return p;
+}
+
+// Keep block `p` of `n` bytes in this thread's cache. False when the block is outside the classes, the
+// cache is full or held, or the thread has no cache.
+fn lk_cache_give(p: *mut void, n: usize) bool {
+    if n < 16 || n > LK_CACHE_MAX || unsafe atomic_load_i32(&LK_CACHE_HELD, RELAXED) != 0 {
+        return false;
+    }
+    let mark = p as usize ^ LK_CACHE_MARK;
+    if unsafe *(p as *mut usize + 1) == mark {
+        put("== super-c double free: ");
+        put_hex(p as u64);
+        put(" (");
+        put_dec(n as u64);
+        put(" byte(s)) is already free ==\n");
+        unsafe c_abort();
+    }
+    let mut c = unsafe LK_CACHE;
+    if c == null {
+        c = lk_cache_new();
+        if c == null {
+            return false;
+        }
+    }
+    if unsafe (*c).n == LK_CACHE_N {
+        return false;
+    }
+    let k = lk_class_down(n);
+    unsafe *(p as *mut *mut void) = unsafe (*c).head[k];
+    unsafe *(p as *mut usize + 1) = mark;
+    unsafe (*c).head[k] = p;
+    unsafe (*c).n += 1;
+    return true;
+}
+
+// The exit hook: free the cache `v` of the exiting thread and its blocks.
+@platform(macos | ios | linux | android | windows)
+fn lk_cache_exit(v: *mut void) {
+    let c = v as *mut LkCache;
+    if c == null {
+        return;
+    }
+    unsafe LK_CACHE = null;
+    for k in 0..LK_BINS {
+        let mut p = unsafe (*c).head[k];
+        while p != null {
+            let q = unsafe *(p as *mut *mut void);
+            // The block goes back to the C allocator, which may hand its address out again with this word
+            // untouched: no mark stays on it.
+            unsafe *(p as *mut usize + 1) = 0;
+            unsafe c_free(p);
+            p = q;
+        }
+    }
+    unsafe c_free(c);
+}
+
+// Whether the exit hook's key is made, making it on the first call. A thread that loses the race to make it
+// gets no cache this time.
+@platform(macos | ios | linux | android | windows)
+fn lk_key_ready() bool {
+    let st = unsafe atomic_load_i32(&LK_KEY_STATE, ACQUIRE);
+    if st == 2 {
+        return true;
+    }
+    if st != 0 || !unsafe atomic_cas_i32(&mut LK_KEY_STATE, 0, 1, false, ACQUIRE, RELAXED) {
+        return false;
+    }
+    let ok = lk_key_make();
+    let done = if ok {
+        2
+    } else {
+        3
+    };
+    unsafe atomic_store_i32(&mut LK_KEY_STATE, done, RELEASE);
+    return ok;
+}
+
+// A new empty cache for this thread, its exit hook set; null when no hook can be had.
+@platform(macos | ios | linux | android | windows)
+fn lk_cache_new() *mut LkCache {
+    if !lk_key_ready() {
+        return null;
+    }
+    let c = (unsafe c_malloc(sizeof(LkCache))) as *mut LkCache;
+    if c == null {
+        return null;
+    }
+    unsafe (*c).n = 0;
+    for k in 0..LK_BINS {
+        unsafe (*c).head[k] = null;
+    }
+    if !lk_key_set(c) {
+        unsafe c_free(c);
+        return null;
+    }
+    unsafe LK_CACHE = c;
+    return c;
+}
+@platform(wasm)
+fn lk_cache_new() *mut LkCache {
+    return null;
+}
+
+// The pthread key whose destructor runs `lk_cache_exit`, in `pthread_key_t`'s own integer type: `unsigned
+// long` on Darwin, `unsigned int` on Linux.
+@platform(macos | ios)
+static mut LK_KEY: usize = 0;
+@platform(linux | android)
+static mut LK_KEY: u32 = 0;
+
+@platform(macos | ios | linux | android)
+extern "C" "pthread.h" {
+    @platform(macos | ios)
+    fn pthread_key_create(key: *mut usize, destructor: fn(*mut void)) i32;
+    @platform(linux | android)
+    fn pthread_key_create(key: *mut u32, destructor: fn(*mut void)) i32;
+    @platform(macos | ios)
+    fn pthread_setspecific(key: usize, value: *const void) i32;
+    @platform(linux | android)
+    fn pthread_setspecific(key: u32, value: *const void) i32;
+}
+
+@platform(macos | ios | linux | android)
+fn lk_key_make() bool {
+    return unsafe pthread_key_create(unsafe &mut LK_KEY, lk_cache_exit) == 0;
+}
+@platform(macos | ios | linux | android)
+fn lk_key_set(v: *mut void) bool {
+    return unsafe pthread_setspecific(unsafe LK_KEY, v) == 0;
+}
+
+@platform(windows)
+static mut LK_KEY: u32 = 0;
+
+@platform(windows)
+extern "C" "windows.h" {
+    fn FlsAlloc(callback: fn(*mut void)) u32;
+    fn FlsSetValue(index: u32, value: *mut void) i32;
+    const FLS_OUT_OF_INDEXES: u32 = 0xFFFFFFFF;
+}
+
+@platform(windows)
+fn lk_key_make() bool {
+    let i = unsafe FlsAlloc(lk_cache_exit);
+    unsafe LK_KEY = i;
+    return i != FLS_OUT_OF_INDEXES;
+}
+@platform(windows)
+fn lk_key_set(v: *mut void) bool {
+    return unsafe FlsSetValue(unsafe LK_KEY, v) != 0;
 }
 
 // ---- test-timeout diagnostics -------------------------------------------------------------------------

@@ -618,6 +618,12 @@ pub unsafe const fn sc_bs_alloc_supported() i32 {
 /// Turn allocation accounting on (`on` nonzero) or off. Off, a call costs one relaxed load and a branch.
 pub unsafe fn sc_bs_alloc_enable(on: i32) {
     unsafe atomic::store_i32(&mut ACCT_ON, (on != 0 && counted()) as i32, RELAXED);
+    // Each request reaches the C allocator while counted: the runtime's cache of freed blocks holds.
+    unsafe sc_lk_cache_hold(on);
+}
+
+extern "C" {
+    fn sc_lk_cache_hold(on: i32);
 }
 
 /// Whether accounting is on: 1, else 0.

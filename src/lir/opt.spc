@@ -15075,7 +15075,7 @@ extend Opt {
                             b,
                             t.a,
                         ) == Some(0u64) || int_bits(b, t.b) == Some(0u64));
-                        let free = t.op == O_CALL && t.aux == 1 && named_alloc(pk, b, t) == ALLOC_FREE && self.fresh_free[f] == NONE;
+                        let free = t.op == O_CALL && t.aux >= 1 && b.pool[t.c as usize] == v && named_alloc(pk, b, t) == ALLOC_FREE && self.fresh_free[f] == NONE;
                         if free {
                             self.fresh_free[f] = k as u32;
                         }
@@ -15098,7 +15098,11 @@ extend Opt {
                 let t = b.insts[i];
                 if t.op == O_ICMP && (t.a == v || t.b == v) {
                     b.insts[i] = iconst(t.ty, (t.aux == C_NE) as u64);
-                } else if t.op == O_STORE && t.a == v || t.op == O_CALL && t.aux == 1 && b.pool[t.c as usize] == v {
+                } else if t.op == O_STORE && t.a == v || t.op == O_CALL && t.aux >= 1 && b.pool[t.c as usize] == v && named_alloc(
+                    pk,
+                    b,
+                    t,
+                ) == ALLOC_FREE {
                     b.insts[i] = iconst(T_I8, 0);
                 }
             }

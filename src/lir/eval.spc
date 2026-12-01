@@ -2549,7 +2549,7 @@ const fn icode_of(name0: str) u8 {
     if name == "realloc" || name == "sc_lk_realloc" {
         return IC_REALLOC;
     }
-    if name == "free" || name == "sc_lk_free" || name == "sc_lk_aligned_free" {
+    if name == "free" || name == "sc_lk_free" || name == "sc_lk_aligned_free" || name == "sc_lk_free_sized" {
         return IC_FREE;
     }
     if name == "sc_lk_aligned_alloc" {

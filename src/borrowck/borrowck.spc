@@ -3419,6 +3419,18 @@ extend tc::TypeChecker {
             ptk = unsafe (*fa).at_const(pt).kind;
         }
         if ptk != NodeKind::NODE_POINTER_TYPE && ptk != NodeKind::NODE_REFERENCE_TYPE {
+            // A by-value `self` reached through a reference moves the referent out of it, which its owner
+            // frees again: only a value that owns nothing may be copied out that way.
+            let rt = *self.type_at(unsafe (*a).type_of(recv));
+            if rt.kind == TypeKind::TYPE_REFERENCE && self.tc_value_owns(rt.as_data.elem) {
+                self.errors.emit_span(
+                    dc::CANNOT_CALL_VALUE_SELF_METHOD_THROUGH,
+                    unsafe (*a).at_const(recv).span,
+                    format(
+                        "cannot move a Free value out of a reference to call a by-value 'self' method (it would be freed twice); call it on the owner, or take '&self'",
+                    ),
+                );
+            }
             if unsafe (*a).deref_use_at(mem) != null {
                 self.borrow_report_conflict(recv, BORROW_SHARED, recv);
             }

@@ -2342,6 +2342,57 @@ fn leak_tracker() {
     assert(dblf.exit != 0, "fatal mode aborts on double free");
 }
 
+// The runtime's cache of freed blocks (std/rt/base.spc, `sc_lk_free_sized`): blocks of 0 to 4999 bytes
+// (past the cache's largest class) churn in five threads, each checked byte by byte before its drop, so a
+// block handed out twice or written after its free fails the run, without the tracker and under it (where
+// blocks reach the cache as they leave the freed history), leak-free. Under the tracker, a free whose owner
+// sizes the block larger than it was allocated is reported (fatal mode aborts): the cache would hand such
+// a block out for that size. A second free of a cached block stops the program with a report. Built without
+// proofs, which reject those frees at compile time.
+@test
+fn freed_blocks_return_whole_and_a_free_never_claims_more_than_its_block() {
+    let p = cli::proj_new();
+    p.mkfile(
+        "main.spc",
+        "import std::parallel::thread;\n\n// Blocks of 0 to 4999 bytes, up to 64 live, dropped in pseudo-random order: each block's bytes are checked\n// before its drop, so a block handed out twice or written after its free shows.\nfn churn(seed: u64) u64 {\n    let mut live = Vector::<Vector<u8>>::new();\n    let mut h = seed;\n    let mut bad: u64 = 0;\n    for i in 0..40000u64 {\n        h = h.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);\n        let n = ((h >> 33) % 5000) as usize;\n        let mut v = Vector::<u8>::with_capacity(n);\n        for k in 0..n {\n            v.push((i as usize).wrapping_add(k) as u8);\n        }\n        live.push(v);\n        if live.len() > 64 {\n            let w = live.pop().unwrap();\n            for k in 0..w.len() {\n                bad += (w[k] != w[0].wrapping_add(k as u8)) as u64;\n            }\n        }\n    }\n    return bad;\n}\n\nfn main() i32 {\n    let mut hs = Vector::<thread::JoinHandle<u64>>::new();\n    for t in 0..4u64 {\n        hs.push(thread::spawn(fn() u64 {\n            return churn(t + 1);\n        }));\n    }\n    let mut bad = churn(99);\n    while hs.len() > 0 {\n        bad += hs.pop().unwrap().join();\n    }\n    return (bad != 0) as i32;\n}\n",
+    );
+    assert(p.native_build("", "main.spc").ok());
+    assert(p.run_bin_env("SC_LEAK_CHECK=0 ").ok());
+    assert(p.run_bin_env("SC_LEAK_CHECK=fatal ").ok());
+    let q = cli::proj_new();
+    q.mkfile(
+        "main.spc",
+        "fn main() i32 {\n    let mut g = Global {};\n    let p = unsafe g.alloc(16, 8);\n    println(\"{}\", p as usize % 7 < 7);\n    unsafe g.dealloc(p, 64, 8);\n    return 0;\n}\n",
+    );
+    assert(q.native_build("-fno-prove", "main.spc").ok());
+    let r = q.run_bin_env("SC_LEAK_CHECK=1 ");
+    assert(r.ok());
+    assert(r.out_has("super-c free of a block sized larger than allocated"), "the oversized free is reported");
+    assert(q.run_bin_env("SC_LEAK_CHECK=fatal ").exit != 0, "fatal mode aborts on it");
+    // A second free of a block the cache holds stops the program, as the tracker's history does.
+    let d = cli::proj_new();
+    d.mkfile(
+        "main.spc",
+        "fn main() i32 {\n    let mut g = Global {};\n    let p = unsafe g.alloc(32, 8);\n    println(\"{}\", p as usize % 7 < 7);\n    unsafe g.dealloc(p, 32, 8);\n    unsafe g.dealloc(p, 32, 8);\n    return 0;\n}\n",
+    );
+    assert(d.native_build("-fno-prove", "main.spc").ok());
+    let off = d.run_bin_env("SC_LEAK_CHECK=0 ");
+    assert(off.exit != 0, "a double free stops the program");
+    assert(off.out_has("super-c double free:"), "the cache reports it");
+    let on = d.run_bin_env("SC_LEAK_CHECK=1 ");
+    assert(on.out_has("super-c double free:"), "the tracker reports it");
+    // A thread's exit gives its cached blocks back to the C allocator with no mark, which may hand their
+    // addresses out again with the marked word untouched: freeing those blocks again is no double free.
+    let x = cli::proj_new();
+    x.mkfile(
+        "main.spc",
+        "import std::parallel::thread;\n\n// 1000 blocks of 64 bytes holding one byte each: the second word of each block stays as the allocator left it.\nfn round() u64 {\n    let mut vs = Vector::<Vector<u8>>::with_capacity(1000);\n    for i in 0..1000usize {\n        let mut v = Vector::<u8>::with_capacity(64);\n        v.push(i as u8);\n        vs.push(v);\n    }\n    let mut s: u64 = 0;\n    for i in 0..vs.len() {\n        s += vs[i][0];\n    }\n    return s;\n}\n\nfn main() i32 {\n    // A thread frees its blocks into its cache, then exits: its cache goes back to the C allocator.\n    let h = thread::spawn(fn() u64 {\n        return round();\n    });\n    let a = h.join();\n    // The C allocator hands those addresses out again; freeing them is no double free.\n    let mut b: u64 = 0;\n    for _ in 0..4 {\n        b += round();\n    }\n    return (a * 4 != b) as i32;\n}\n",
+    );
+    assert(x.native_build("", "main.spc").ok());
+    assert(x.run_bin_env("SC_LEAK_CHECK=fatal ").ok());
+    assert(x.run_bin_env("SC_LEAK_CHECK=0 ").ok());
+}
+
 // A leak's site is the function that asked for the block, in every profile: the tracker's entry
 // points never inline into their caller (whose return address would name the caller's caller), and
 // `Global`'s methods inline into the container that calls them. The push is onto a vector of unknown

@@ -373,6 +373,8 @@ extern "C" {
         requires size != 0 && align >= sizeof(usize) && (align & align - 1) == 0
         ensures |r| r == null || (r as usize & align - 1) == 0;
     fn sc_lk_aligned_free(ptr: *mut void) void;
+    // A `malloc` block of `size` bytes freed into the thread's cache of blocks for reuse (std/rt/base.spc).
+    fn sc_lk_free_sized(ptr: *mut void, size: usize) void;
 }
 
 // The alignment every `malloc` result has on the supported targets: 16 bytes on 64-bit ones. On wasm32 it
@@ -385,7 +387,8 @@ const MALLOC_ALIGN: usize = 2 * sizeof(usize);
 /// `Box<T>` is `{ ptr }` with no space overhead. An `align` up to what `malloc` guarantees takes
 /// `malloc`/`realloc`/`free`; a larger one takes the platform's aligned allocation (`aligned_alloc`, or
 /// `_aligned_malloc` on Windows), and the same `align` must be passed back to `realloc` and `dealloc`.
-/// The bookkeeping `size`s matter only for moving an over-aligned block.
+/// The bookkeeping `size`s move an over-aligned block, and `dealloc`'s keeps a freed block for reuse by the
+/// thread's next allocation of at most its size (the runtime's `sc_lk_free_sized`).
 @derive(Copy)
 pub struct Global {}
 
@@ -449,7 +452,7 @@ extend Global as Allocator {
             unsafe sc_lk_aligned_free(ptr);
             return;
         }
-        unsafe free(ptr);
+        unsafe sc_lk_free_sized(ptr, size);
     }
 }
 

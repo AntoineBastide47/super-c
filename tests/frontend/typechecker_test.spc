@@ -1906,6 +1906,23 @@ fn deref() {
         "struct Inner { pub k: i32 }\nextend Inner { pub fn consume(self: Inner) i32 { return self.k; } }\nstruct W { pub inner: Inner }\nextend W { pub fn deref(self: &W) &Inner { return &self.inner; } }\nfn main() i32 { let w = W { inner: Inner { k: 1 } }; return w.consume(); }\n",
         "cannot call a by-value 'self' method through auto-deref",
     );
+    // A by-value `self` reached through a reference moves the referent out of its owner, which frees it
+    // again: rejected for a value that owns memory, through a reference binding or a call's result; a value
+    // that owns nothing is copied.
+    h::expect_err_msg(
+        "a by-value self method does not move an owning value out of a reference",
+        "struct H { pub p: Box<u64> }\nextend H { pub fn take(self: H) u64 { return *self.p; } }\nfn main() i32 { let mut h = H { p: Box::new(7) }; let r = &mut h; return r.take() as i32; }\n",
+        "cannot move a Free value out of a reference to call a by-value 'self' method",
+    );
+    h::expect_err_msg(
+        "a by-value self method does not move an owning vector element out",
+        "struct H { pub p: Box<u64> }\nextend H { pub fn take(self: H) u64 { return *self.p; } }\nfn main() i32 { let mut v = Vector::<H>::new(); v.push(H { p: Box::new(7) }); return v.index_mut(0).take() as i32; }\n",
+        "cannot move a Free value out of a reference to call a by-value 'self' method",
+    );
+    h::expect_ok(
+        "a by-value self method copies a value that owns nothing out of a reference",
+        "struct K { pub k: i32 }\nextend K { pub fn get(self: K) i32 { return self.k; } }\nfn main() i32 { let mut k = K { k: 7 }; let r = &mut k; return r.get(); }\n",
+    );
 }
 
 // A struct literal of a type that resolves to no struct, union or enum is an error at the literal, never a

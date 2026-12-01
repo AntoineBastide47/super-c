@@ -4858,8 +4858,14 @@ extend Interp {
                 unsafe (*self.obj_ptr(pid)).bytes = nbytes;
                 out = iv_ptr(b.module, rt, pid, 0);
             }
-        } else if self.span_is(fm, nm, "free") {
-            if nargs != 1 || args.at(0).kind != IV_PTR {
+        } else if self.span_is(fm, nm, "free") || self.span_is(fm, nm, "sc_lk_free_sized") {
+            // std's `Global::dealloc` frees through the runtime's sized free (block, size).
+            let want: usize = if self.span_is(fm, nm, "free") {
+                1
+            } else {
+                2
+            };
+            if nargs != want || args.at(0).kind != IV_PTR {
                 return self.fail();
             }
             let pid = pv_obj(*args.at(0));
@@ -11332,23 +11338,24 @@ extend Interp {
         if self.span_is(fm, nm, "malloc") || self.span_is(fm, nm, "realloc") || self.span_is(fm, nm, "free") || self.span_is(
             fm,
             nm,
-            "memset",
-        ) || self.span_is(fm, nm, "memcpy") || self.span_is(fm, nm, "memmove") || self.span_is(fm, nm, "memcmp") || self.span_is(
+            "sc_lk_free_sized",
+        ) || self.span_is(fm, nm, "memset") || self.span_is(fm, nm, "memcpy") || self.span_is(fm, nm, "memmove") || self.span_is(
             fm,
             nm,
-            "abort",
-        ) || self.span_is(fm, nm, "__sc_panic_str") || self.span_is(fm, nm, "__sc_panic_str2") || self.span_is(
+            "memcmp",
+        ) || self.span_is(fm, nm, "abort") || self.span_is(fm, nm, "__sc_panic_str") || self.span_is(
             fm,
             nm,
-            "__sc_panic",
-        ) || self.span_is(fm, nm, "sc_int_overflow") || self.span_is(fm, nm, "sc_int_div_zero") || self.span_is(
+            "__sc_panic_str2",
+        ) || self.span_is(fm, nm, "__sc_panic") || self.span_is(fm, nm, "sc_int_overflow") || self.span_is(
             fm,
             nm,
-            "sc_int_div_overflow",
-        ) || self.span_is(fm, nm, "sc_has_i128") || self.span_is(fm, nm, "sc_has_f16") || self.bits_name(fm, nm) || self.wrap_name(
+            "sc_int_div_zero",
+        ) || self.span_is(fm, nm, "sc_int_div_overflow") || self.span_is(fm, nm, "sc_has_i128") || self.span_is(
             fm,
             nm,
-        ) {
+            "sc_has_f16",
+        ) || self.bits_name(fm, nm) || self.wrap_name(fm, nm) {
             return true;
         }
         let mut f32suf = false;
