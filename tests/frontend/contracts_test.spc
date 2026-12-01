@@ -554,6 +554,29 @@ fn unproved_ghost_code_is_an_error() {
         "const fn width(t: u8) u32 {\n    if t == 1 {\n        return 8;\n    }\n    return 64;\n}\nspec fn fits(t: u8) bool {\n    return t >= 1 && t <= 2;\n}\nlemma l(t: u8) requires fits(t) ensures width(t) < 64 {}\n",
         "cannot prove this 'ensures' clause",
     );
+    // `257 as u8` is 1: a narrowing cast of a shift count is part of the count.
+    b.add(
+        "a shift by a narrowed count read as the wide count",
+        "lemma l(x: u64, n: u32)\n    requires n == 257\n    ensures (x >> (n as u8)) >> 1u8 == 0\n{}\n",
+        "cannot prove this 'ensures' clause",
+    );
+    // `-i` is 10 where `i == -10`: the quotient and product of that `nat` are not the negated ones of `i`.
+    b.add(
+        "a nat quotient of a negation read as the negated quotient",
+        "lemma l(i: int, n: nat)\n    requires i == -10 && n == 1\n    ensures ((-i) as nat) / n == 0\n{}\n",
+        "cannot prove this 'ensures' clause",
+    );
+    b.add(
+        "a nat product of a negation read through its negated factor",
+        "lemma l(i: int, n: nat)\n    requires i == -2 && n == 3\n    ensures ((-i) as nat) * n == 0\n{}\n",
+        "cannot prove this 'ensures' clause",
+    );
+    // `h`'s first branch only takes `i >= 0`: its `nat` quotient is no bound on the other branch.
+    b.add(
+        "a nat quotient of a spec function's other branch",
+        "spec fn h(i: int) int {\n    if i >= 0 {\n        return ((i as nat) / 3) as int;\n    }\n    return 0;\n}\nlemma l(i: int)\n    requires i < -5\n    ensures h(i) == 5\n{}\n",
+        "cannot prove this 'ensures' clause",
+    );
     // `(a - b) / 2^64` truncates to 0 where `a < b`; the cast's own quotient, the floor -1, is another term.
     b.add(
         "a wrapping cast's quotient read as a division",
@@ -2507,6 +2530,19 @@ fn main() i32 {
 }
 )",
         44,
+    );
+    // A narrowing cast of a shift count wraps it: `257 as u8` is 1, so `4 >> 1 >> 1` is 1.
+    b.add(
+        "a shift by a narrowed count",
+        M"(lemma narrowed(x: u64, n: u32)
+    requires n == 257 && x == 4
+    ensures (x >> (n as u8)) >> 1u8 == 1
+{}
+fn main() i32 {
+    return 9;
+}
+)",
+        9,
     );
     // A signed range check as one unsigned comparison of wrapping differences: the quotients of the casts
     // are 0 or 1 (`wrap_facts`), so the linear facts prove it without a search over the bits.

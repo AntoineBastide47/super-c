@@ -650,14 +650,19 @@ extend<const B: usize> Terms<B> {
     // B bits (an arithmetic one only: the atoms keep their node).
     pub(package) fn arith(self: &mut Self, op: u8, a: u32, b0: u32, w: u16, sg: bool) u32 {
         let x = self.ts[a as usize];
-        // A shift's count has one term whatever its type: `x << 24u32` is `x << 24usize`, `x >> (n as u32)`
-        // is `x >> n`. Every path that shifts has a count below the width (the check before the shift),
-        // which each integer type holds.
+        // A shift's count has one term whatever its type: `x << 24u32` is `x << 24usize`, `x >> (n as i32)`
+        // of an `u32` is `x >> n`. Every path that shifts has a count from 0 to below the width (the check
+        // before the shift), which a cast of the count's own width or wider keeps: a negative or wrapped
+        // count fails that check. A narrowing cast changes the count (`257 as u8` is 1) and stays.
         let mut b = b0;
         if op == T_SHL || op == T_SHR {
             for _k in 0..4 {
                 let c = self.ts[b as usize];
                 if c.op != T_CAST || !self.is_int(c.a) {
+                    break;
+                }
+                let src = self.ts[c.a as usize];
+                if exact_w(src.w) || exact_w(c.w) || c.w < src.w {
                     break;
                 }
                 b = c.a;
@@ -668,15 +673,15 @@ extend<const B: usize> Terms<B> {
             }
         }
         let y = self.ts[b as usize];
-        // An exact integer's quotient by a negation (truncated toward zero) is the negated quotient, its
-        // remainder the remainder: `x / -y == -(x / y)`, `x % -y == x % y`. Not at a fixed width, where `-y`
-        // of the least value is that value.
-        if (op == T_DIV || op == T_REM) && exact_w(w) && y.op == T_NEG && exact_w(y.w) {
+        // An `int`'s quotient by a negation (truncated toward zero) is the negated quotient, its remainder the
+        // remainder: `x / -y == -(x / y)`, `x % -y == x % y`. Not at a fixed width, where `-y` of the least
+        // value is that value, nor at `nat`, whose inner quotient may be below 0.
+        if (op == T_DIV || op == T_REM) && w == W_INT && y.op == T_NEG && exact_w(y.w) {
             let q = self.arith(op, a, y.a, w, sg);
             return pick(op == T_DIV, self.neg(q, w, sg), q);
         }
         // So is a negation's: `-x / y == -(x / y)`, `-x % y == -(x % y)`.
-        if (op == T_DIV || op == T_REM) && exact_w(w) && x.op == T_NEG && exact_w(x.w) {
+        if (op == T_DIV || op == T_REM) && w == W_INT && x.op == T_NEG && exact_w(x.w) {
             let q = self.arith(op, x.a, b, w, sg);
             return self.neg(q, w, sg);
         }
@@ -1633,15 +1638,42 @@ extend<const B: usize> Terms<B> {
         return Some((lo, hi));
     }
 
-    // The least value of atom `t`: its bounds' (`bounds`), 0 for a `nat`, None where it has none.
+    // The least value of atom `t`: its bounds' (`bounds`), 0 for a `nat` whose value is one (`nat_valued`),
+    // None where it has none.
     pub(package) fn low(self: &Self, t: u32) Option<Num<B>> {
-        if self.ts[t as usize].w == W_NAT {
+        if self.ts[t as usize].w == W_NAT && self.nat_valued(t, 0) {
             return Some(Num::<B>::zero());
         }
         return switch self.bounds(t) {
             Some((l, _h)) => Some(l),
             None => None,
         };
+    }
+
+    // Whether `nat` term `t` is at least 0 by what it is: a variable, a call, a member or a load (each checked
+    // at least 0 where it is made), a constant at least 0, or a product, quotient or remainder of such
+    // values. An operation typed `nat` over an `int` is not: `x as nat` keeps the term `x`, its fact `x >= 0`
+    // only on the path, so `(i as nat) / 3` of a spec function's other branch may be below 0.
+    fn nat_valued(self: &Self, t: u32, depth: u32) bool {
+        let x = self.ts[t as usize];
+        if x.op == T_INT {
+            return !x.k.is_negative();
+        }
+        if x.w == W_NAT && (x.op == T_VAR || x.op == T_CALL || x.op == T_SEL || x.op == T_LOAD) {
+            return true;
+        }
+        if depth >= 4 || x.op != T_MUL && x.op != T_DIV && x.op != T_REM {
+            return false;
+        }
+        for side in 0..2u32 {
+            let u = pick(side == 0, x.a, x.b);
+            let ut = self.ts[u as usize];
+            let fixed = !exact_w(ut.w) && ut.w > W_BOOL && !ut.sg;
+            if !fixed && !(ut.w == W_NAT && self.nat_valued(u, depth + 1)) && !(ut.op == T_INT && !ut.k.is_negative()) {
+                return false;
+            }
+        }
+        return true;
     }
 
     // The greatest value of atom `t` (`bounds`), None where it has none.
