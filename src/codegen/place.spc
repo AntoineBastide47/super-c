@@ -4,6 +4,7 @@
 // symbols of a body's package symbols.
 import lir::ir as *;
 import codegen::live as lv;
+import lir::verify as lver;
 import codegen::abi as ab;
 import codegen::obj as ob;
 import ir::core as core;
@@ -40,6 +41,9 @@ pub(package) const H_FPADDR: u8 = 6; // the address frame pointer + off
 // An aggregate parameter's parts in the registers they arrive in, kept for the one call that reads it
 // (`parts_passed`); `off` is the parameter's index.
 pub(package) const H_PASSED: u8 = 7;
+// A memory value at the address the stack slot at the stack pointer + off holds (read-only): a by-reference
+// parameter in the caller's memory (`Core::stored_only`).
+pub(package) const H_REF: u8 = 8;
 
 /// Per value: where it is.
 pub(package) struct Va {
@@ -1388,6 +1392,207 @@ extend Core {
         self.va.index_mut(x as usize).home = H_SLOT;
         self.va.index_mut(x as usize).off = off as i32;
         return off;
+    }
+
+    // Whether memory value `i`, a load of the stack bytes at sp offset `off`, takes those bytes as its home
+    // (no copy): its range ends in its block and no instruction up to its last read there writes memory but
+    // into another slot, or as that last read, a call (the span of the slot it loads reaches that read, `lv::Live::place_slots`, so no
+    // slot that shares its bytes is written while it lives). Bound when so.
+    pub(package) fn load_in_place(self: &mut Self, i: u32, off: i64) bool {
+        let b = self.b();
+        let k = self.lv.def_blk[i as usize];
+        if !lv::wide_vec(b.insts[i as usize].ty) || k == NONE || self.lv.pos[k as usize] == NONE || self.lv.end[i as usize] != self.lv.pos[k as usize] {
+            return false;
+        }
+        let ta = b.insts[i as usize].a;
+        let s = ast::pick(
+            (ta & (VPARAM | VFLAG)) == 0 && b.insts[ta as usize].op == O_SLOTADDR,
+            b.insts[ta as usize].a,
+            NONE,
+        );
+        let bk = b.blocks[k as usize];
+        for j in i + 1..bk.start + bk.len {
+            let t = b.insts[j as usize];
+            let other = (t.op == O_STORE || t.op == O_MEMSET || t.op == O_MEMCPY) && s != NONE && (t.a & (VPARAM | VFLAG)) == 0 && b.insts[t.a as usize].op == O_SLOTADDR && b.insts[t.a as usize].a != s;
+            // A call that is the last read takes its arguments before it runs.
+            let last_arg = (t.op == O_CALL || t.op == O_CALLIND) && !self.lv.reads_after(b, k, j, i);
+            if lv::writes_mem(t) && !other && !last_arg && self.lv.reads_after(b, k, j - 1, i) {
+                return false;
+            }
+        }
+        let x = self.vx(i);
+        self.va.index_mut(x as usize).home = H_SLOT;
+        self.va.index_mut(x as usize).off = off as i32;
+        self.shared.push(x);
+        return true;
+    }
+
+    // Whether memory value index `x` (value `v`), an argument call `i` passes by reference, may pass its own
+    // bytes rather than a copy: the call is its last use and reads it once, and the bytes are its alone (no
+    // other value's, `is_shared`) or a slot it was loaded from in place (`load_in_place`, sp offsets
+    // `slot_off`) whose last access is the call (`lv::Live::slot_end`), so what the callee writes there
+    // nothing reads.
+    pub(package) const fn lends_home(self: &Self, x: u32, v: Value, i: u32, slot_off: &Vector<u32>) bool {
+        let va = self.va[x as usize];
+        if va.home != H_SLOT || !self.dies(x) {
+            return false;
+        }
+        if self.is_shared(x) {
+            let b = self.b();
+            if x as usize >= b.insts.len() || b.insts[x as usize].op != O_LOAD || b.insts[x as usize].c != 0 {
+                return false;
+            }
+            let a = b.insts[x as usize].a;
+            if (a & (VPARAM | VFLAG)) != 0 || b.insts[a as usize].op != O_SLOTADDR {
+                return false;
+            }
+            let s = b.insts[a as usize].a as usize;
+            if s >= self.lv.slot_end.len() || self.lv.slot_end[s] != i || slot_off[s] as i32 != va.off {
+                return false;
+            }
+        }
+        let mut n: u32 = 0;
+        for k in 0..self.uses.len() {
+            n += (self.uses[k] == v) as u32;
+        }
+        return n == 1;
+    }
+
+    // The slot of `b` whose bytes are always those of entry parameter `x`, a memory value whose home holds it
+    // for the whole call (`H_REF`, `H_ARG`): every write of the slot is a whole store of `x` at its start,
+    // of its size, and every other use of its address a load, which may read `x`'s home in its place; the
+    // stores then copy nothing. NONE for none.
+    pub(package) fn slot_alias(self: &Self, x: u32) u32 {
+        let b = self.b();
+        let ni = b.insts.len() as u32;
+        let v = VPARAM | x - ni;
+        let n = type_bytes(self.xty(x), self.ptr);
+        let mut us = Vector::<Value>::new();
+        let mut s = NONE;
+        for j in 0..ni {
+            let t = b.insts[j as usize];
+            if t.op == O_STORE && t.b == v && t.a != v && t.c == 0 && (t.a & (VPARAM | VFLAG)) == 0 && b.insts[t.a as usize].op == O_SLOTADDR {
+                let a = b.insts[t.a as usize].a;
+                if s != NONE && s != a {
+                    return NONE;
+                }
+                s = a;
+            }
+        }
+        if s == NONE || b.slots[s as usize].size != n {
+            return NONE;
+        }
+        for j in 0..ni {
+            let t = b.insts[j as usize];
+            lver::uses_edges(b, t, &mut us);
+            for u in 0..us.len() {
+                let a = us[u];
+                if a == VNONE || (a & (VPARAM | VFLAG)) != 0 || b.insts[a as usize].op != O_SLOTADDR || b.insts[a as usize].a != s {
+                    continue;
+                }
+                if !(t.op == O_LOAD && t.a == a || t.op == O_STORE && t.a == a && t.b == v && t.c == 0) {
+                    return NONE;
+                }
+            }
+        }
+        return s;
+    }
+
+    // The slot of `b` that a memory result goes through, and the load of it the returns read, when the
+    // slot's bytes may be the caller's result memory itself: every return returns that one whole load of
+    // the slot's start, which nothing else reads, and every other use of the slot's address is a store into
+    // it. (NONE, NONE) for none.
+    pub(package) fn result_slot(self: &Self) (u32, u32) {
+        let b = self.b();
+        let ni = b.insts.len() as u32;
+        let mut l = NONE;
+        for j in 0..ni {
+            let t = b.insts[j as usize];
+            if t.op != O_RET {
+                continue;
+            }
+            if t.a == VNONE || (t.a & (VPARAM | VFLAG)) != 0 || l != NONE && l != t.a {
+                return (NONE, NONE);
+            }
+            l = t.a;
+        }
+        if l == NONE {
+            return (NONE, NONE);
+        }
+        let d = b.insts[l as usize];
+        if d.op != O_LOAD || d.c != 0 || (d.a & (VPARAM | VFLAG)) != 0 || b.insts[d.a as usize].op != O_SLOTADDR {
+            return (NONE, NONE);
+        }
+        let s = b.insts[d.a as usize].a;
+        if b.slots[s as usize].size != type_bytes(d.ty, self.ptr) {
+            return (NONE, NONE);
+        }
+        let mut us = Vector::<Value>::new();
+        for j in 0..ni {
+            let t = b.insts[j as usize];
+            lver::uses_edges(b, t, &mut us);
+            for u in 0..us.len() {
+                let a = us[u];
+                if a == l && t.op != O_RET {
+                    return (NONE, NONE);
+                }
+                if a == VNONE || (a & (VPARAM | VFLAG)) != 0 || b.insts[a as usize].op != O_SLOTADDR || b.insts[a as usize].a != s {
+                    continue;
+                }
+                if !(j == l || t.op == O_STORE && t.a == a && t.b != a) {
+                    return (NONE, NONE);
+                }
+            }
+        }
+        return (s, l);
+    }
+
+    // The store call `i`'s result in memory goes to, and its slot, when the result memory may be that slot
+    // in place of a slot of its own: the result's one use is a whole store into the slot's start, of the
+    // slot's size, after it but for slot addresses (`into_store`), which then writes nothing (the slot's
+    // span begins at the call, `lv::Live::place_slots`). (NONE, NONE) for none.
+    pub(package) fn result_into(self: &Self, i: u32) (u32, u32) {
+        let b = self.b();
+        let ni = b.insts.len() as u32;
+        let j = lv::into_store(b, i);
+        if j == NONE {
+            return (NONE, NONE);
+        }
+        let t = b.insts[j as usize];
+        let s = b.insts[t.a as usize].a;
+        if b.slots[s as usize].size != type_bytes(b.insts[i as usize].ty, self.ptr) {
+            return (NONE, NONE);
+        }
+        let mut us = Vector::<Value>::new();
+        for q in 0..ni {
+            lver::uses_edges(b, b.insts[q as usize], &mut us);
+            for u in 0..us.len() {
+                if us[u] == i && q != j {
+                    return (NONE, NONE);
+                }
+            }
+        }
+        return (j, s);
+    }
+
+    // Whether entry parameter `x`, a memory value the caller passes by reference, is only the value of
+    // whole stores (a wide vector's split, `lir::wide`): it may then stay in the caller's memory (`H_REF`),
+    // which only those stores read.
+    pub(package) fn stored_only(self: &Self, x: u32) bool {
+        let b = self.b();
+        let ni = b.insts.len() as u32;
+        let v = VPARAM | x - ni;
+        let mut us = Vector::<Value>::new();
+        for j in 0..ni {
+            let t = b.insts[j as usize];
+            lver::uses_edges(b, t, &mut us);
+            for u in 0..us.len() {
+                if us[u] == v && (t.op != O_STORE || t.b != v || t.a == v) {
+                    return false;
+                }
+            }
+        }
+        return true;
     }
 
     pub(package) fn refuse(self: &mut Self, why: str) bool {

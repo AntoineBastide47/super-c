@@ -137,6 +137,9 @@ struct Cond {
 extend Cond as Copy {}
 
 /// The arm64 generator of one object.
+// `Gen.salias`: the slot's bytes are the caller's result memory.
+const SLOT_RET: u32 = NONE - 1;
+
 pub(package) struct Gen {
     pub(package) cr: place::Core,
     pkg: *const Package,
@@ -207,6 +210,13 @@ pub(package) struct Gen {
     pend: Cond, // the flags the instruction being compiled may read
     // Frame.
     slot_off: Vector<u32>,
+    // Per slot, the memory its bytes are (`slot_mem`): NONE its own, a memory parameter's value index
+    // (`place::Core::slot_alias`), or SLOT_RET the caller's result memory (`place::Core::result_slot`);
+    // `ret_load`: the load of that slot the returns read, which loads nothing.
+    salias: Vector<u32>,
+    into_store: u32, // the store after a call that put its result in the store's slot (`result_into`)
+    sahome: Vector<u64>, // per aliased slot, the parameter's home kind << 32 | its offset, kept past its range
+    ret_load: u32,
     max_align: u32,
     // Without a frame pointer, nothing reaches the caller's frame through x29: the body keeps no frame
     // record when its code calls nothing (`finish`).
@@ -391,6 +401,10 @@ extend Gen {
             cond: Cond { inst: NONE, cc: 0 },
             pend: Cond { inst: NONE, cc: 0 },
             slot_off: Vector::<u32>::new(),
+            salias: Vector::<u32>::new(),
+            into_store: NONE,
+            sahome: Vector::<u64>::new(),
+            ret_load: NONE,
             max_align: 16,
             frameless: false,
             sret_off: -1,
@@ -1220,11 +1234,14 @@ extend Gen {
         }
         // An intrinsic whose template writes its result over a vector argument in the register both arrive
         // in: the plan may give them one register (`Live::cover`), which `call` renames the template's to.
+        // A call reads its arguments before it returns: its result may take the register of any.
         fill(&mut self.cr.lv.cover, ni, NONE);
         for i in 0..ni {
             let t = b.insts[i];
             if t.op == O_CALL && self.intrinsic(t.a).len() != 0 {
                 self.cr.lv.cover[i] = self.call_over(t);
+            } else if t.op == O_CALL || t.op == O_CALLIND {
+                self.cr.lv.cover[i] = lv::COVER_ALL;
             }
         }
         // A scalar the body returns from a register: the plan gives it that register when it can.
@@ -1564,8 +1581,7 @@ extend Gen {
 
     // Store (or `load`) the registers of `csave`, the first `nx` of them x registers, in their run at
     // `csoff`: from the stack pointer when every pair's offset fits its 7 bits, else from x17 set to the
-    // run's start. A load leaves out a register that no longer holds its value (`csown`): the value's
-    // segment ended at the instruction, whose result may hold the register now.
+    // run's start. A load leaves out a register that no longer holds its value (`scratch_gone`).
     fn scratch_run(self: &mut Self, load: bool, nx: u32) {
         let n = self.csave.len() as u32;
         let vat = 8 * nx as i64 + 15 & ~15i64;
@@ -1589,12 +1605,12 @@ extend Gen {
             } else {
                 d + 8 * k as i64
             };
-            if load && self.cr.owner[r as usize] != self.csown[k as usize] {
+            if load && self.scratch_gone(k) {
                 k += 1;
                 continue;
             }
             let two = k + 1 < n && k + 1 >= nx == v;
-            if two && !(load && self.cr.owner[self.csave[k as usize + 1] as usize] != self.csown[k as usize + 1]) {
+            if two && !(load && self.scratch_gone(k + 1)) {
                 self.emit(a::ldstp(m, load, 2, r as u32 & 31, self.csave[k as usize + 1] as u32 & 31, base, off as i32));
                 k += 2;
             } else {
@@ -1602,6 +1618,14 @@ extend Gen {
                 k += 1;
             }
         }
+    }
+
+    // Whether register `csave[k]` no longer holds the value saved from it after the current instruction:
+    // the value's segment ended there and the result may hold the register, or the result is there while
+    // the parameter keeps the register's ownership (`jump_reg`).
+    const fn scratch_gone(self: &Self, k: u32) bool {
+        let r = self.csave[k as usize];
+        return self.cr.owner[r as usize] != self.csown[k as usize] || self.cr.va[self.cur as usize].reg == r;
     }
 
     // After the instruction `save_scratch` saved `n` registers around: those registers back.
@@ -2131,6 +2155,9 @@ extend Gen {
             self.mov_imm(r, i.b as u64 << 32 | i.a as u64, type_bytes(t, self.cr.ptr) == 8);
         } else if i.op == O_FCONST {
             self.fconst(r, t == T_F64, i.b as u64 << 32 | i.a as u64);
+        } else if i.op == O_SLOTADDR && self.salias[i.a as usize] != NONE {
+            let (b, o) = self.slot_mem(i.a, 0);
+            self.add_off(r, b, o);
         } else if i.op == O_SLOTADDR {
             self.add_off(r, a::SP, self.slot_off[i.a as usize]);
         } else {
@@ -3341,6 +3368,68 @@ extend Gen {
         self.cr.spill_top = 0;
     }
 
+    // `salias` and `ret_load`, once the entry parameters have their homes.
+    fn slot_aliases(self: &mut Self) {
+        let b = self.cr.b();
+        let ni = b.insts.len() as u32;
+        fill(&mut self.salias, b.slots.len(), NONE);
+        fill(&mut self.sahome, b.slots.len(), 0);
+        self.into_store = NONE;
+        self.ret_load = NONE;
+        let e0 = b.blocks[0];
+        for q in e0.param_start..e0.param_start + e0.param_len as u32 {
+            let x = ni + q;
+            let h = self.cr.va[x as usize].home;
+            if in_mem(self.cr.xty(x)) && (h == H_REF || h == H_ARG) {
+                let s = self.cr.slot_alias(x);
+                if s != NONE && self.salias[s as usize] == NONE {
+                    self.salias.set(s as usize, x);
+                    self.sahome.set(s as usize, h as u64 << 32 | (self.cr.va[x as usize].off as u32) as u64);
+                }
+            }
+        }
+        if self.sret_off >= 0 {
+            let (s, l) = self.cr.result_slot();
+            if s != NONE && self.salias[s as usize] == NONE {
+                self.salias.set(s as usize, SLOT_RET);
+                self.ret_load = l;
+            }
+        }
+    }
+
+    // The base register and offset of byte `off` of slot `s` whose bytes are other memory (`salias`): the
+    // parameter's home (through x17 for the caller's memory), or the result memory through x17.
+    fn slot_mem(self: &mut Self, s: u32, off: i64) (u32, i64) {
+        let x = self.salias[s as usize];
+        if x == SLOT_RET {
+            self.mem(a::M_X, true, (a::IP0 + 1) as u8, a::SP, self.sret_off);
+            return (a::IP0 + 1, off);
+        }
+        // The parameter's home as it arrived: its range may have ended (it lends the slot its bytes).
+        let h = self.sahome[s as usize];
+        let o = ((h as u32) as i32) as i64;
+        if (h >> 32) as u8 == H_REF {
+            self.mem(a::M_X, true, (a::IP0 + 1) as u8, a::SP, o);
+            return (a::IP0 + 1, off);
+        }
+        return (self.arg_base(), o + off);
+    }
+
+    // Whether by-reference entry parameter `x`, a memory value whose address register `r` holds, stays in
+    // the caller's memory (`H_REF`: the address saved to a slot of its own), as whole stores alone read it
+    // (`place::Core::stored_only`): each copies from there, where a copy into a slot of its own would
+    // copy it once more.
+    fn ref_home(self: &mut Self, x: u32, r: u8) bool {
+        if !self.cr.stored_only(x) {
+            return false;
+        }
+        let off = self.cr.slot_alloc(8, 8);
+        self.mem(a::M_X, false, r, a::SP, off);
+        self.cr.va.index_mut(x as usize).home = H_REF;
+        self.cr.va.index_mut(x as usize).off = off as i32;
+        return true;
+    }
+
     // The entry block's parameters where the calling convention passes them.
     fn entry(self: &mut Self) bool {
         let b = self.cr.b();
@@ -3407,11 +3496,15 @@ extend Gen {
                 self.cr.va.index_mut(x as usize).off = (above + loc.off) as i32;
             } else if loc.kind == ab::L_REF_STACK {
                 if !agg && in_mem(t) {
-                    // A wide vector: copy the caller's bytes, through the pointer on the stack, into the
-                    // value's slot (x17 holds the pointer; the copy goes through x16 and v30).
+                    // A wide vector: the caller's bytes where they are (`ref_home`), else copied through the
+                    // pointer on the stack into the value's slot (x17 holds the pointer; the copy goes through
+                    // x16 and v30).
                     let sz = type_bytes(t, self.cr.ptr);
-                    let off = self.cr.slot_alloc(sz, 16);
                     self.mem(a::M_X, true, (a::IP0 + 1) as u8, self.arg_base(), above + loc.off);
+                    if self.ref_home(x, (a::IP0 + 1) as u8) {
+                        continue;
+                    }
+                    let off = self.cr.slot_alloc(sz, 16);
                     self.copy_mem(a::SP, off, a::IP0 + 1, 0, sz);
                     self.cr.va.index_mut(x as usize).home = H_SLOT;
                     self.cr.va.index_mut(x as usize).off = off as i32;
@@ -3424,7 +3517,11 @@ extend Gen {
                 if agg {
                     self.entry_reg(x, r);
                 } else {
-                    // A wide vector: copy the caller's bytes into the value's slot.
+                    // A wide vector: the caller's bytes where they are (`ref_home`), else copied into the
+                    // value's slot.
+                    if self.ref_home(x, r) {
+                        continue;
+                    }
                     let sz = type_bytes(t, self.cr.ptr);
                     let off = self.cr.slot_alloc(sz, 16);
                     self.copy_mem(a::SP, off, r, 0, sz);
@@ -3480,6 +3577,7 @@ extend Gen {
                 self.cr.va.index_mut(x as usize).off = off as i32;
             }
         }
+        self.slot_aliases();
         self.arr = 0;
         // Not for an entry block that is a loop's header, which a branch enters with other values.
         self.arr_at = if self.cr.lv.npred[0] == 0 {
@@ -4571,6 +4669,11 @@ extend Gen {
         if va.home == H_ARG {
             return (self.arg_base(), va.off);
         }
+        // In the caller's memory (`ref_home`): only a store reads it, whose address is in no scratch register.
+        if va.home == H_REF {
+            self.mem(a::M_X, true, (a::IP0 + 1) as u8, a::SP, va.off);
+            return (a::IP0 + 1, 0);
+        }
         assert(va.home == H_SLOT, "a64gen: a memory value without a slot");
         return (a::SP, va.off);
     }
@@ -4588,7 +4691,7 @@ extend Gen {
         }
         if va.home == H_REMAT && va.reg == NOREG && (v & (VPARAM | VFLAG)) == 0 {
             let it = self.cr.b().insts[v as usize];
-            if it.op == O_SLOTADDR {
+            if it.op == O_SLOTADDR && self.salias[it.a as usize] == NONE {
                 return (true, a::SP, self.slot_off[it.a as usize]);
             }
         }
@@ -4607,6 +4710,9 @@ extend Gen {
         }
         if va.home == H_REMAT && va.reg == NOREG {
             let it = self.cr.b().insts[v as usize];
+            if it.op == O_SLOTADDR && self.salias[it.a as usize] != NONE {
+                return self.slot_mem(it.a, off);
+            }
             if it.op == O_SLOTADDR {
                 return (a::SP, self.slot_off[it.a as usize] as i64 + off);
             }
@@ -6367,6 +6473,10 @@ extend Gen {
         if self.cr.lv.pfold[i as usize] {
             return true; // its shuffles load the group (`lv::FOLD_LD3`)
         }
+        // The result in the caller's memory already (`ret_load`).
+        if i == self.ret_load {
+            return true;
+        }
         let ty = t.ty;
         // A part of a register-passed aggregate: its register already.
         for q in 0..self.taken.len() {
@@ -6433,6 +6543,10 @@ extend Gen {
             return true;
         }
         if in_mem(ty) {
+            // Read in place when nothing writes the bytes while the value lives (`load_in_place`).
+            if base == a::SP && self.cr.load_in_place(i, off) {
+                return true;
+            }
             let d = self.cr.mdef(i);
             self.copy_mem(a::SP, d, base, off, type_bytes(ty, self.cr.ptr));
             return true;
@@ -6617,6 +6731,17 @@ extend Gen {
                 self.ret_moves(c);
             }
             return true;
+        }
+        // A call's result store into the slot the call wrote it to (`into_store`) writes nothing.
+        if self.cur == self.into_store {
+            return true;
+        }
+        // A parameter's store into the slot whose bytes are its own (`salias`) writes nothing.
+        if (t.a & (VPARAM | VFLAG)) == 0 && self.cr.b().insts[t.a as usize].op == O_SLOTADDR {
+            let x = self.salias[self.cr.b().insts[t.a as usize].a as usize];
+            if x != NONE && x != SLOT_RET && x == self.cr.vx(t.b) {
+                return true;
+            }
         }
         let partner = self.pair_next(self.cur);
         if partner != NONE {
@@ -8171,7 +8296,18 @@ extend Gen {
             if (rt & AGG) != 0 {
                 self.materialize(b.pool[(t.c + np) as usize], 8);
             } else {
-                let d = self.cr.mdef(i);
+                // Into the slot the store after the call puts it in (`place::Core::result_into`).
+                let (j, s) = self.cr.result_into(i);
+                let d = if s != NONE {
+                    self.into_store = j;
+                    let x = self.cr.vx(i);
+                    self.cr.va.index_mut(x as usize).home = H_SLOT;
+                    self.cr.va.index_mut(x as usize).off = self.slot_off[s as usize] as i32;
+                    self.cr.shared.push(x);
+                    self.slot_off[s as usize] as i64
+                } else {
+                    self.cr.mdef(i)
+                };
                 self.add_off(8, a::SP, d);
             }
         }
@@ -8564,6 +8700,12 @@ extend Gen {
     fn ref_arg(self: &mut Self, v: Value, agg: bool, r: u8) {
         if agg {
             self.materialize(v, r);
+            return;
+        }
+        // Its own slot when the call is its last use (`place::Core::lends_home`), else a copy.
+        let x = self.cr.vx(v);
+        if self.cr.lends_home(x, v, self.cur, &self.slot_off) {
+            self.add_off(r, a::SP, self.cr.va[x as usize].off);
             return;
         }
         let sz = type_bytes(self.cr.vt(v), self.cr.ptr);
@@ -9489,7 +9631,7 @@ extend Gen {
                     self.materialize(t.a, r);
                 }
             }
-        } else if self.sret_off >= 0 {
+        } else if self.sret_off >= 0 && t.a != self.ret_load {
             let p = self.tmp(false);
             self.mem(a::M_X, true, p, a::SP, self.sret_off);
             let (base, off) = self.mloc(t.a);

@@ -458,6 +458,7 @@ pub(package) struct Opt {
     insrc: Vector<u32>, // the block each of those edges leaves
     nxt: Vector<u32>, // per block, the block that continues it (NONE: none)
     sread: Vector<bool>, // per slot, whether it is read (`slot_reads`)
+    sskip: Vector<bool>, // per instruction, a dead load the rebuild's second walk counts as no read (`dead_slot_loads`)
     strk: Vector<bool>, // per slot, whether each use of its address is an access `slot_reads` places
     suse: Vector<SlotUse>, // those accesses in block order, then (`path_dead`) by slot in `sbuf`
     sbuf: Vector<SlotUse>,
@@ -814,6 +815,7 @@ extend Opt {
             insrc: Vector::<u32>::new(),
             nxt: Vector::<u32>::new(),
             sread: Vector::<bool>::new(),
+            sskip: Vector::<bool>::new(),
             strk: Vector::<bool>::new(),
             suse: Vector::<SlotUse>::new(),
             sbuf: Vector::<SlotUse>::new(),
@@ -17791,34 +17793,32 @@ extend Opt {
     }
 
     // Whether body `b`, which the walk left as it was, has a write into a slot that no path reads
-    // (`path_dead`): the rebuild then runs and drops it.
+    // (`path_dead`), or a load of a slot that nothing uses (`dead_slot_loads`), which may be the slot's only
+    // read: the rebuild then runs and drops them.
     fn dead_writes(self: &mut Self, pk: &Package, b: &Body) bool {
         if b.slots.len() == 0 {
             return false;
         }
         self.edges_in(b);
         fill(&mut self.live, b.insts.len() + b.params.len(), false);
-        return self.slot_reads(pk, b);
+        if self.slot_reads(pk, b) {
+            return true;
+        }
+        let nofx = replace(&mut self.nofx, Vector::<bool>::new());
+        self.live_walk(pk, b, &nofx);
+        self.nofx = nofx;
+        let dead = self.dead_slot_loads(b);
+        self.sskip.truncate(0);
+        return dead;
     }
 
-    // The body without what the entry no longer reaches, what was replaced, and the pure instructions and
-    // block parameters nothing uses (an edge argument is a use only for a parameter that stays); a block
-    // whose one predecessor jumps to it continues that block; each moved instruction at the end of its
-    // new block before the terminator, in the order they moved; every block, parameter and value
-    // renumbered. No operand names a replaced value: the walk visits a definition before its uses.
-    fn rebuild(self: &mut Self, pk: &Package, b: &mut Body) {
-        self.kept = K_NONE;
+    // Liveness over instructions and parameters for the rebuild: what has an effect in a reached block
+    // (and the entry block's parameters, the signature's), then what it uses; a parameter that stays keeps
+    // its edges' arguments. The slots' reads first (`slot_reads`), which name the stores that stay.
+    fn live_walk(self: &mut Self, pk: &Package, b: &Body, nofx: &Vector<bool>) {
         let ni = b.insts.len();
         let nb = b.blocks.len();
-        // The walk's removable calls (`nofx`) hold for this rebuild alone: another runs on renumbered
-        // instructions.
-        let mut nofx = replace(&mut self.nofx, Vector::<bool>::new());
         let npar = b.params.len();
-        fill(&mut self.sused, b.slots.len(), NONE);
-        self.edges_in(b);
-        // Liveness over instructions and parameters: what has an effect in a reached block (and the entry
-        // block's parameters, the signature's), then what it uses; a parameter that stays keeps its
-        // edges' arguments.
         fill(&mut self.live, ni + npar, false);
         let _ = self.slot_reads(pk, b);
         self.work.truncate(0);
@@ -17885,6 +17885,55 @@ extend Opt {
                 );
             }
         }
+    }
+
+    // After `live_walk`: `sskip` marks each reached load of a slot's bytes the walk left dead. Whether any.
+    fn dead_slot_loads(self: &mut Self, b: &Body) bool {
+        let ni = b.insts.len();
+        fill(&mut self.sskip, ni, false);
+        let mut any = false;
+        for k in 0..b.blocks.len() {
+            if self.bmap[k] == NONE {
+                continue;
+            }
+            let bk = b.blocks[k];
+            for i in bk.start..bk.start + bk.len {
+                let t = b.insts[i as usize];
+                if t.op != O_LOAD || self.live[i as usize] || self.repl[i as usize] != VNONE || (t.a & (VPARAM | VFLAG)) != 0 {
+                    continue;
+                }
+                let d = b.insts[t.a as usize].op;
+                if d == O_SLOTADDR || d == O_PTRADD {
+                    self.sskip[i as usize] = true;
+                    any = true;
+                }
+            }
+        }
+        return any;
+    }
+
+    // The body without what the entry no longer reaches, what was replaced, and the pure instructions and
+    // block parameters nothing uses (an edge argument is a use only for a parameter that stays); a block
+    // whose one predecessor jumps to it continues that block; each moved instruction at the end of its
+    // new block before the terminator, in the order they moved; every block, parameter and value
+    // renumbered. No operand names a replaced value: the walk visits a definition before its uses.
+    fn rebuild(self: &mut Self, pk: &Package, b: &mut Body) {
+        self.kept = K_NONE;
+        let ni = b.insts.len();
+        let nb = b.blocks.len();
+        // The walk's removable calls (`nofx`) hold for this rebuild alone: another runs on renumbered
+        // instructions.
+        let mut nofx = replace(&mut self.nofx, Vector::<bool>::new());
+        let npar = b.params.len();
+        fill(&mut self.sused, b.slots.len(), NONE);
+        self.edges_in(b);
+        // Liveness over instructions and parameters (`live_walk`); again when a load of a slot it leaves
+        // dead read the slot: that load reads nothing then, so a store only it read goes too.
+        self.live_walk(pk, b, &nofx);
+        if self.dead_slot_loads(b) {
+            self.live_walk(pk, b, &nofx);
+        }
+        self.sskip.truncate(0);
         // Merges: `nxt[p]` is the block that continues block `p` (NONE: none), a block it alone jumps to.
         fill(&mut self.nxt, nb, NONE);
         for k in 1..nb {
@@ -18211,7 +18260,7 @@ extend Opt {
     // SU_LISTED: another visit places it), unless the walk replaced it.
     fn slot_reads_of(self: &mut Self, pk: &Package, b: &Body, k: u32, at: u32, i: u32) {
         let t = b.insts[i as usize];
-        if self.repl[i as usize] != VNONE {
+        if self.repl[i as usize] != VNONE || i as usize < self.sskip.len() && self.sskip[i as usize] {
             return;
         }
         lv::uses_edges(b, t, &mut self.uses);

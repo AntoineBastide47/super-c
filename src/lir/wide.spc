@@ -13,9 +13,10 @@
 // whole mask joins them by shifts.
 //
 // An entry parameter, a call's or a vector operation's result and every operation without a part form keep
-// the vector whole: a use that needs parts stores the whole vector to a slot of its own and loads the parts
-// back, and a use that needs the whole stores the parts there and loads it, each at the use (its block
-// need not be dominated by another use's). The body is rebuilt in reverse postorder, so each value is
+// the vector whole: the first use in a block that needs parts stores the whole vector to a slot of its own
+// and loads the parts back, which the block's later uses read, and so do every block's when that use is in
+// the entry (another block need not be dominated by it); a use that needs the whole stores the parts there
+// and loads it, at the use. The body is rebuilt in reverse postorder, so each value is
 // split before its uses; an unreached block becomes `unreachable`.
 //
 // Instructions in a row that each make part j from their operands' part j alone, with no trap and no
@@ -42,6 +43,12 @@ pub(package) struct Wide {
     accs: u32, // the vector registers a loop's reductions may hold (`Package.vec_accs`), half the target's
     seen: Vector<Value>, // the split values a run reads or makes (`crowded`)
     mk: Vector<Value>, // the values whose bits join into one lane mask (`whole`, `mask_packs`)
+    // Per whole old value, its parts the last split of it loaded (`parts_of`) start at in `sparts`, in
+    // block `sblk`; NONE when none.
+    sat: Vector<u32>,
+    sblk: Vector<u32>,
+    sparts: Vector<Value>,
+    blk: u32, // the old block the rebuild is in
 }
 
 extend Wide {
@@ -60,6 +67,10 @@ extend Wide {
             accs: 0,
             seen: Vector::<Value>::new(),
             mk: Vector::<Value>::new(),
+            sat: Vector::<u32>::new(),
+            sblk: Vector::<u32>::new(),
+            sparts: Vector::<Value>::new(),
+            blk: 0,
         };
     }
 
@@ -76,6 +87,9 @@ extend Wide {
         fill(&mut self.at, ni + np, NONE);
         fill(&mut self.slot, ni + np, NONE);
         fill(&mut self.mask, ni + np, 0);
+        fill(&mut self.sat, ni + np, NONE);
+        fill(&mut self.sblk, ni + np, NONE);
+        self.sparts.truncate(0);
         self.parts.truncate(0);
         out.clear();
         out.pool.extend_copy(&b.pool);
@@ -141,6 +155,7 @@ extend Wide {
             let k = order[n];
             let bk = b.blocks[k as usize];
             out.begin(k);
+            self.blk = k;
             let end = bk.start + bk.len;
             let mut i = bk.start;
             // Each step takes at least one instruction of the block.
@@ -459,7 +474,8 @@ extend Wide {
     }
 
     // The new parts of wide `v` into `tmp`: its own, or its whole value stored to its slot and loaded back
-    // by parts; a splat's scalar in each part.
+    // by parts, once in a block: a later use in that block, or in any block after the entry's, reads the
+    // loads of the first (`sat`).
     fn parts_of(self: &mut Self, b: &Body, out: &mut Body, i: u32, v: Value) {
         self.tmp.truncate(0);
         let x = self.ix(v);
@@ -470,14 +486,23 @@ extend Wide {
             }
             return;
         }
+        if self.sat[x] != NONE && (self.sblk[x] == self.blk || self.sblk[x] == 0) {
+            for j in 0..self.count(t) {
+                self.tmp.push(self.sparts[(self.sat[x] + j) as usize]);
+            }
+            return;
+        }
         let s = self.slot_of(out, v, t);
         let a = self.put(b, out, i, Inst { op: O_SLOTADDR, ty: T_PTR, aux: 0, a: s, b: VNONE, c: VNONE });
         let al = self.rb.trailing_zeros() as u16;
         let _ = self.put(b, out, i, Inst { op: O_STORE, ty: T_NONE, aux: al, a: a, b: self.val[x], c: 0 });
         let pt = self.part_type(t);
+        self.sat[x] = self.sparts.len() as u32;
+        self.sblk[x] = self.blk;
         for j in 0..self.count(t) {
             let p = self.put(b, out, i, Inst { op: O_LOAD, ty: pt, aux: al, a: a, b: VNONE, c: j * self.rb });
             self.tmp.push(p);
+            self.sparts.push(p);
         }
     }
 

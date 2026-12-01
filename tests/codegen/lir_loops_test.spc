@@ -8096,6 +8096,32 @@ b0(v0: ptr, v1: ptr, v2: ptr):
     assert(count(&g, "gather_unchecked.v4f32") == 4, g.as_str());
 }
 
+// A wide parameter two operations read splits into its parts once: one store to its slot and one load of
+// each part (`lir::wide` `parts_of`), where each use stored and loaded it again.
+@test
+fn a_wide_parameter_splits_once_for_its_uses() {
+    let src = M"(lir ptr 8
+sym @k fn global
+fn @k
+  sig (v16f32, v16f32, ptr) -> void
+b0(v0: v16f32, v1: v16f32, v2: ptr):
+  v3 = fmul.v16f32 v0, v1
+  v4 = fadd.v16f32 v3, v0
+  store v4, v2 align 2
+  ret
+)";
+    let mut err = String::new();
+    let mut after = lparse::parse(src, &mut err).unwrap();
+    after.cpu.vector = 16;
+    let none = Vector::<bool>::new();
+    lrun::optimize(&mut after, &none, lopt::Config { inline: il::SPEED, loops: NO_LOOPS });
+    let mut v = verify::Verifier::new();
+    let kb = after.syms[after.find_symbol("k") as usize].def;
+    assert(v.check(&after, "k", &after.bodies[kb as usize]), v.err.as_str());
+    let t = text_of(&after, "k");
+    assert(count(&t, "load.v4f32") == 8 && count(&t, "store v0,") == 1, t.as_str());
+}
+
 // A masked access through a pointer under a constant mask of lane 0 alone is the lane's scalar load into
 // the fallback or the store of the vector's lane 0 (`opt` `lane0_access`), which here is the loaded scalar
 // itself; where the target moves one lane at an address in one instruction (`Package.lane_mem`) both stay.

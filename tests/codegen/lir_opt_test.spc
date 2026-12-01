@@ -21820,3 +21820,32 @@ fn a_store_written_over_goes_past_a_load_of_other_bytes() {
     let m = text_of(&a, "may_read");
     assert(count_of(&m, "store ") == 2, m.as_str());
 }
+
+// A load of a slot through an index whose value nothing uses is the slot's only read: a walk that changes
+// nothing still rebuilds (`dead_writes`), which drops the load, the stores into the slot and the slot
+// (`dead_slot_loads`).
+@test
+fn a_store_whose_only_reader_is_a_dead_load_goes() {
+    let (_, after) = optimized(
+        M"(lir ptr 8
+sym @f fn global
+sym @g fn global
+fn @f
+  sig (i64, i64, i64) -> i64
+  slot s0 size 32 align 3
+b0(v0: i64, v1: i64, v2: i64):
+  v3 = slotaddr s0
+  store v0, v3 align 3
+  store v1, v3+8 align 3
+  v4 = iconst.i64 3
+  v5 = and.i64 v2, v4
+  v6 = ptradd v3, v5 * 8 inbounds nonnull
+  v7 = load.i64 v6 align 3
+  v8 = add.i64 v7, v0
+  call @g(v0) : (i64) -> void
+  ret v1
+)",
+    );
+    let t = text_of(&after, "f");
+    assert(t.as_str().find("store") < 0 && t.as_str().find("slot") < 0, t.as_str());
+}

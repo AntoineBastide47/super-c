@@ -4674,6 +4674,191 @@ b3:
     }
 }
 
+// A call's result that the back edge passes to the loop's parameter, read past the loop across another
+// call, takes a callee-saved register, and the parameter, whose last read is the call, takes it too
+// (`lv::Live::assign`, `over`): one copy to the argument register and one from the result register per
+// round, none on the back edge (arm64 and x86-64). In `@scan` the call is in a rare block, which saves
+// the scratch homes around it: its result, in the parameter's register, stays (`scratch_gone`). It gives
+// the C results.
+@test
+fn a_call_result_a_loop_passes_back_shares_the_parameters_register() {
+    let lir = M"(lir ptr 8
+sym @g fn global
+sym @h fn global
+sym @f fn global
+sym @skip fn global
+sym @scan fn global
+fn @f
+  sig (i64, i32) -> i64
+b0(v0: i64, v1: i32):
+  v2 = iconst.i32 0
+  v3 = iconst.i32 1
+  jmp b1(v0, v1)
+b1(v4: i64, v5: i32):
+  v6 = call.i64 @g(v4) : (i64) -> i64
+  v7 = sub.i32 v5, v3
+  v8 = icmp.ne v7, v2
+  br v8, b1(v6, v7), b2
+b2:
+  call @h() : () -> void
+  ret v6
+fn @scan
+  sig (ptr, i64) -> i64
+b0(v0: ptr, v1: i64):
+  v2 = iconst.i64 1
+  v3 = iconst.i8 0
+  jmp b1(v1)
+b1(v4: i64):
+  v5 = ptradd v0, v4 * 1 inbounds nonnull
+  v6 = load.i8 v5 align 0
+  v7 = icmp.eq v6, v3
+  br v7, b5, b2
+b2:
+  v8 = icmp.slt v6, v3
+  br v8, b3, b4
+b3: unlikely
+  v9 = call.i64 @skip(v0, v4) : (ptr, i64) -> i64
+  jmp b6(v9)
+b4:
+  v10 = add.i64 v4, v2
+  jmp b6(v10)
+b5:
+  ret v4
+b6(v11: i64):
+  jmp b1(v11)
+)";
+    let mut obj = Vector::<u8>::new();
+    assert(object_of(lir, tgt::axis_index("linux", false), tgt::axis_index("aarch64", true), 0, &mut obj), "the object");
+    // Register copies (`mov`: ORR with the zero register, either width).
+    // f: two copies into its homes, two in and out of the call per round, the result back to x0; scan:
+    // two into its homes, the result back to x0, two arguments, the call's result into its parameter's
+    // register.
+    assert_eq(elf_text_count(&obj, 0x7FE0FFE0, 0x2A0003E0), 11);
+    obj.truncate(0);
+    assert(
+        object_of(lir, tgt::axis_index("linux", false), tgt::axis_index("x86_64", true), 0, &mut obj),
+        "the x86-64 object",
+    );
+    // f: `call g; mov r12, rax; sub ebx, 1`, no move on the back edge. scan: `call skip; mov rsi, rax`, no
+    // reload of rsi after it.
+    let fr: [u8; 6] = [0x49, 0x89, 0xC4, 0x83, 0xEB, 0x01];
+    let sr: [u8; 8] = [0xE8, 0x00, 0x00, 0x00, 0x00, 0x48, 0x89, 0xC6];
+    assert(holds(&obj, fr[0..6]), "f's result in its parameter's register");
+    assert(holds(&obj, sr[0..8]), "scan's result kept after the call");
+    let drv = M"(#include <stdint.h>
+uint64_t f(uint64_t, uint32_t);
+uint64_t scan(const char *, uint64_t);
+static int hs;
+uint64_t g(uint64_t x) { return x * 3 + 1; }
+void h(void) { hs++; }
+uint64_t skip(const char *s, uint64_t i) { return (s[i] & 0xF0) == 0xE0 ? i + 3 : i + 2; }
+int main(void) {
+  for (uint32_t n = 1; n < 30; n++) {
+    uint64_t x = n * 7;
+    for (uint32_t k = 0; k < n; k++) x = x * 3 + 1;
+    if (f(n * 7, n) != x) return 1;
+  }
+  if (hs != 29) return 2;
+  const char *t = "a\xC3\xA9" "b\xE2\x82\xAC" "cd";
+  return scan(t, 0) == 9 && scan(t, 4) == 9 ? 0 : 3;
+}
+)";
+    if cli::has_cc() {
+        assert_eq(run_native(lir, drv), 0);
+        assert_eq(run_wasm(lir, drv), 0);
+    }
+}
+
+// Vectors wider than a register, split into parts (`lir::wide`), move no bytes between memories: `@k`'s
+// parameters stay in the caller's memory and its parts load from there (`place::Core::slot_alias`,
+// `H_REF`), its result's parts store into the caller's result memory (`result_slot`), `@use`'s arguments
+// are the slots their parts were stored to (`load_in_place`, `lends_home`), and its call's result memory
+// is the slot it is split from (`result_into`). No `ldp`/`stp` pair of q30 and q31 (`copy_mem`) on arm64.
+// It gives the C results.
+@test
+fn wide_vectors_move_no_bytes_between_memories() {
+    let lir = M"(lir ptr 8
+sym @k fn global
+sym @use fn global
+fn @k
+  sig (v8f32, v8f32) -> v8f32
+  slot s0 size 32 align 4
+  slot s1 size 32 align 4
+  slot s2 size 32 align 4
+b0(v0: v8f32, v1: v8f32):
+  v2 = slotaddr s0
+  store v0, v2 align 4
+  v3 = load.v4f32 v2 align 4
+  v4 = load.v4f32 v2+16 align 4
+  v5 = slotaddr s1
+  store v1, v5 align 4
+  v6 = load.v4f32 v5 align 4
+  v7 = load.v4f32 v5+16 align 4
+  v8 = fmul.v4f32 v3, v6
+  v9 = fmul.v4f32 v4, v7
+  v10 = fadd.v4f32 v8, v3
+  v11 = fadd.v4f32 v9, v4
+  v12 = slotaddr s2
+  store v10, v12 align 4
+  store v11, v12+16 align 4
+  v13 = load.v8f32 v12 align 4
+  ret v13
+fn @use
+  sig (ptr, ptr, ptr) -> void
+  slot s0 size 32 align 4
+  slot s1 size 32 align 4
+  slot s2 size 32 align 4
+b0(v0: ptr, v1: ptr, v2: ptr):
+  v3 = load.v4f32 v0 align 2
+  v4 = load.v4f32 v0+16 align 2
+  v5 = load.v4f32 v1 align 2
+  v6 = load.v4f32 v1+16 align 2
+  v7 = slotaddr s0
+  store v3, v7 align 4
+  store v4, v7+16 align 4
+  v8 = load.v8f32 v7 align 4
+  v9 = slotaddr s1
+  store v5, v9 align 4
+  store v6, v9+16 align 4
+  v10 = load.v8f32 v9 align 4
+  v11 = call.v8f32 @k(v8, v10) : (v8f32, v8f32) -> v8f32
+  v12 = slotaddr s2
+  store v11, v12 align 4
+  v13 = load.v4f32 v12 align 4
+  v14 = load.v4f32 v12+16 align 4
+  store v13, v2 align 2
+  store v14, v2+16 align 2
+  ret
+)";
+    let mut obj = Vector::<u8>::new();
+    assert(object_of(lir, tgt::axis_index("linux", false), tgt::axis_index("aarch64", true), 0, &mut obj), "the object");
+    // LDP and STP of q30 and q31, any offset and index form.
+    assert_eq(elf_text_count(&obj, 0x7E007C1F, 0x2C007C1E), 0);
+    obj.truncate(0);
+    assert(
+        object_of(lir, tgt::axis_index("linux", false), tgt::axis_index("x86_64", true), 0, &mut obj),
+        "the x86-64 object",
+    );
+    let drv = M"(#include <stdint.h>
+typedef float v8 __attribute__((vector_size(32)));
+v8 k(v8, v8);
+void use(const float *, const float *, float *);
+int main(void) {
+  float a[8], b[8], r[8];
+  for (int i = 0; i < 8; i++) { a[i] = (float)i + 1.0f; b[i] = 2.0f - (float)i; }
+  use(a, b, r);
+  for (int i = 0; i < 8; i++) if (r[i] != a[i] * b[i] + a[i]) return 1;
+  v8 x = {1, 2, 3, 4, 5, 6, 7, 8}, y = {8, 7, 6, 5, 4, 3, 2, 1};
+  v8 z = k(x, y);
+  for (int i = 0; i < 8; i++) if (z[i] != x[i] * y[i] + x[i]) return 2;
+  return 0;
+}
+)";
+    if cli::has_cc() {
+        assert_eq(run_native(lir, drv), 0);
+    }
+}
+
 // An edge that passes only constants past a loop has its moves in a stub at the first place no block falls
 // into (`lv::Live::late`); a block with no code falls into the next, so that is not such a place: `b27`,
 // whose arguments already sit in `b1`'s parameter registers (`lv::Live::assign`), has none after

@@ -405,6 +405,10 @@ pub(package) struct Live {
     /// Per slot, its alignment in the frame, 0 for one with no memory (the generator's, before
     /// `place_slots`).
     pub(package) slot_al: Vector<u32>,
+    /// Per slot, the instruction its last access is when its accesses are in one block, the first a write,
+    /// and it shares bytes (`place_slots`): no read of it follows in its block before the block runs again;
+    /// NONE else.
+    pub(package) slot_end: Vector<u32>,
     spans: Spans,
     /// Per instruction, the first of its entries in `relayed`, NONE for none (empty without any): a call's
     /// entries are adjacent (`relayed_of`).
@@ -484,7 +488,8 @@ pub(package) struct Live {
     pub(package) rhint: Vector<u8>,
     /// Per instruction (the generator's, before `assign`; empty: none), the argument a call writes its
     /// result over (an intrinsic's template that writes the register both arrive in, which the generator
-    /// renames when the argument ends there: `over`), NONE for none.
+    /// renames when the argument ends there: `over`), COVER_ALL for a call the generator makes (it reads
+    /// every argument before it writes its result), NONE for none.
     pub(package) cover: Vector<u32>,
     /// Per value (the generator's, before `assign`; empty: none), the register a load of one part of an
     /// aggregate the body takes in registers finds its value in (`place::parts_taken`), REG_NONE for
@@ -636,6 +641,7 @@ extend Live {
             relay: Vector::<u32>::new(),
             relayed: Vector::<u64>::new(),
             slot_al: Vector::<u32>::new(),
+            slot_end: Vector::<u32>::new(),
             spans: Spans {
                 of: Vector::<u32>::new(),
                 pos: Vector::<u32>::new(),
@@ -3313,6 +3319,7 @@ extend Live {
     pub(package) fn place_slots(self: &mut Self, pk: &Package, b: &Body, at: u32, off: &mut Vector<u32>) u32 {
         let ns = b.slots.len();
         let ni = b.insts.len();
+        fill(&mut self.slot_end, ns, NONE);
         let sp = &mut self.spans;
         fill(off, ns, 0);
         // One slot or none shares no bytes.
@@ -3372,9 +3379,25 @@ extend Live {
                         sp.escape(t.b);
                     } else if t.op == O_LOAD {
                         sp.access(t.a, kb, p, false);
+                        // A vector wider than a register may stay in the bytes it loads (`place::Core::
+                        // load_in_place`): its last read is the slot's too, or the slot keeps bytes of its own
+                        // when the value lives past the block.
+                        if wide_vec(t.ty) {
+                            let l = self.last[j as usize];
+                            if self.end[j as usize] == self.pos[k] && l != 0 {
+                                sp.access(t.a, kb, sp.pos[l as usize], false);
+                            } else {
+                                sp.escape(t.a);
+                            }
+                        }
                     } else if t.op == O_STORE {
                         sp.access(t.a, kb, p, true);
                         sp.escape(t.b);
+                        // A call's result in memory stored right after it: the call may write the slot in its
+                        // place (`place::Core::result_into`).
+                        if is_inst(t.b) && into_store(b, t.b) == j {
+                            sp.access(t.a, kb, sp.pos[t.b as usize], true);
+                        }
                     } else if t.op == O_MEMCPY || t.op == O_MEMSET {
                         if t.op == O_MEMCPY {
                             sp.access(t.b, kb, p, false);
@@ -3463,6 +3486,7 @@ extend Live {
             off[k] = o;
             top = top.max(o + size);
             sp.live.push(sp.last[k] as u64 << 32 | k as u64);
+            self.slot_end.set(k, sp.last[k]);
         }
         return top;
     }
@@ -5457,6 +5481,9 @@ extend Sets {
 /// `Live::seg_r`: no register.
 pub(package) const REG_NONE: u8 = 0xFF;
 
+/// `Live::cover`: any argument.
+pub(package) const COVER_ALL: u32 = NONE - 1;
+
 extend Live {
     /// Plan the registers: each value `want` asks one for (heaviest first, `frequencies`) takes one
     /// register of `sets` in the blocks where it is live (a backward walk from its reads: `spread`), from
@@ -5521,8 +5548,11 @@ extend Live {
         // placed first takes one that another value may hold in the parameter's blocks. When a call runs
         // between the parameter's block and the step (in a block laid out from the one to the other, or
         // before the step in its own), the parameter lives across it and the step does not: only a step
-        // that may write over the parameter, in the block where the parameter's range ends. Each edge's
-        // arguments once.
+        // that may write over the parameter, in the block where the parameter's range ends. A step that lives
+        // past its block across a call (a call result a loop passes back and reads after the loop, past
+        // another call) is ordered first when the parameter's range ends in the step's block, at or before
+        // the step, across no call: the step takes a callee-saved register, which the parameter, placed
+        // first, would not, and the parameter takes the step's. Each edge's arguments once.
         self.kw.truncate(0);
         self.kw.extend_copy(&self.wt);
         // `kc`: the blocks with a call before each layout position.
@@ -5544,7 +5574,16 @@ extend Live {
                 for j in 0..b.edge_nargs(ed) as usize {
                     let a = self.arg(b, ed, j as u32);
                     let y = ni + ps + j;
-                    if a == VNONE || (a & (VPARAM | VFLAG)) != 0 || self.def_blk[a as usize] != k || self.kw[y] >= self.wt[a as usize] {
+                    if a == VNONE || (a & (VPARAM | VFLAG)) != 0 || self.def_blk[a as usize] != k {
+                        continue;
+                    }
+                    let quiet = self.kc[p] == self.kc[pt as usize] && (!calls || self.cfirst[p] == NONE || self.last[y] <= self.cfirst[p]);
+                    let past = self.end[a as usize] != p as u32 && self.kc[self.end[a as usize] as usize + 1] > self.kc[p + 1];
+                    if quiet && past && self.end[y] == p as u32 && self.last[y] <= a {
+                        self.kw[a as usize] = self.kw[a as usize].max(self.kw[y] + 1);
+                        continue;
+                    }
+                    if self.kw[y] >= self.wt[a as usize] {
                         continue;
                     }
                     let near = self.kc[p] == self.kc[pt as usize] && (!calls || self.cfirst[p] == NONE || a < self.cfirst[p]);
@@ -6206,7 +6245,7 @@ extend Live {
     // emits reading its first operand before it writes its result (`over_inst`), `x` its first operand
     // alone; on a target that reads them all before (`three`), any operand of a `three_op`; on one that
     // writes over an operand (`two`), an operand a `two_op` may be written over; a call's argument the
-    // generator writes its result over (`cover`).
+    // generator writes its result over (`cover`), any of a call the generator makes.
     const fn over(self: &Self, b: &Body, x: u32, l: u32) bool {
         let v = Live::val_of(b, x);
         if v == VNONE {
@@ -6229,8 +6268,9 @@ extend Live {
             }
             return m == n;
         }
-        if t.op == O_CALL && l as usize < self.cover.len() && self.cover[l as usize] != NONE {
-            return n == 1 && self.seen(b.pool[(t.c + self.cover[l as usize]) as usize]) == v;
+        if (t.op == O_CALL || t.op == O_CALLIND) && l as usize < self.cover.len() && self.cover[l as usize] != NONE {
+            let c = self.cover[l as usize];
+            return c == COVER_ALL && n != 0 || c != COVER_ALL && n == 1 && self.seen(b.pool[(t.c + c) as usize]) == v;
         }
         // BLSR, BLSMSK or BLSI (`FOLD_BLS`) reads its one source, `v` and the folded `v - 1` or `-v`, before
         // it writes its result.
@@ -7665,7 +7705,35 @@ pub(package) const fn rmw_load(b: &Body, folded: &Vector<bool>, t: Inst) Value {
 
 // Whether instruction `t` may write memory: a store, a call, a block copy or fill, an atomic operation,
 // inline assembly, a system call or a variadic access.
-const fn writes_mem(t: Inst) bool {
+/// Whether type `t` is a vector wider than a register, which a load may leave in the bytes it reads
+/// (`place::Core::load_in_place`, `Live::place_slots`).
+pub(package) const fn wide_vec(t: u8) bool {
+    return is_vec(t) && type_bytes(t, 8) > 16;
+}
+
+/// The store of `b` right after call `i` (but for slot addresses, which run no code) of `i`'s result into
+/// a slot's start, NONE for none (`place::Core::result_into`).
+pub(package) const fn into_store(b: &Body, i: u32) u32 {
+    let c = b.insts[i as usize].op;
+    if c != O_CALL && c != O_CALLIND {
+        return NONE;
+    }
+    let mut j = i + 1;
+    // Each step passes one slot address: at most the body's instructions.
+    while j as usize < b.insts.len() && b.insts[j as usize].op == O_SLOTADDR {
+        j += 1;
+    }
+    if j as usize >= b.insts.len() {
+        return NONE;
+    }
+    let t = b.insts[j as usize];
+    if t.op != O_STORE || t.b != i || t.c != 0 || t.a == i || (t.a & (VPARAM | VFLAG)) != 0 || b.insts[t.a as usize].op != O_SLOTADDR {
+        return NONE;
+    }
+    return j;
+}
+
+pub(package) const fn writes_mem(t: Inst) bool {
     let op = t.op;
     return op == O_STORE || op == O_CALL || op == O_CALLIND || op == O_MEMCPY || op == O_MEMSET || op >= O_ALOAD && op <= O_FENCE || op == O_ASM || op == O_SYS || op == O_VASTART || op == O_VAARG;
 }
