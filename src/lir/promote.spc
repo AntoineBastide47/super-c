@@ -8,7 +8,7 @@
 // edge into the block passes. The parameters go at the iterated dominance frontier of the stores,
 // where the field is live (Cytron et al.'s placement, pruned by liveness, then renaming in one walk of
 // the dominator tree); a copy into the slot becomes loads of the source's fields, a copy out of it
-// stores of its fields, a copy between two promoted slots nothing. A field read where no store reaches
+// stores of its fields a store reaches, a copy between two promoted slots nothing. A field read where no store reaches
 // reads the zero of its type (the slot's bytes are unspecified there). A load or store of a vector field's
 // lane (of its lane type, at a lane's offset) reads it as `vextract` or sets it as `vinsert`. An integer
 // load that other accesses overlap spans their fields (LLVM SROA's rewrite of a wide access over several
@@ -1874,10 +1874,11 @@ extend Promoter {
         }
         self.drop[i as usize] = true;
         if sc && !dc {
-            // Out of the promoted source: one store per field into the destination.
+            // Out of the promoted source: one store per field into the destination, but a field no store
+            // reaches, whose bytes are undefined (the destination's are as good).
             for f2 in self.fat[cp.sslot as usize]..self.fat[cp.sslot as usize + 1] {
                 let fl = self.flds[f2 as usize];
-                if !in_range(fl, cp.soff, cp.size, self.ptr) {
+                if !in_range(fl, cp.soff, cp.size, self.ptr) || self.cur[f2 as usize] == NONE {
                     continue;
                 }
                 let off = (fl.off - cp.soff) as i32;

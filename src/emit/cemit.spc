@@ -798,6 +798,8 @@ extend CEmit {
             l.pkg.vucmp = tgt::isa(pk.arch).vector_ucmp;
             l.pkg.ccmp = tgt::isa(pk.arch).ccmp;
             l.pkg.postinc = tgt::isa(pk.arch).post_index;
+            l.pkg.store_pairs = tgt::isa(pk.arch).store_pair;
+            l.pkg.fill_inline = tgt::isa(pk.arch).fill_inline;
             l.pkg.wide_ivs = tgt::isa(pk.arch).wide_counters;
             l.pkg.arg_copy = if tgt::callconv_of(pk.build_target, pk.arch).arg_copy != 0 {
                 tgt::callconv_of(pk.build_target, pk.arch).arg_copy

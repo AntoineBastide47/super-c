@@ -87,7 +87,7 @@ pub(package) struct Run {
 
 // `Run::use_cache` hashes every setting of a package: a field added to it is added there. (The dyn
 // tables' facts, `Package::dyn_used`, `dyn_own` and `dyn_tabs`, are no setting: no pass reads them.)
-static_assert(sizeof(usize) != 8 || sizeof(Package) == 960, "use_cache hashes every setting of a package");
+static_assert(sizeof(usize) != 8 || sizeof(Package) == 968, "use_cache hashes every setting of a package");
 
 // The result of an earlier build's job (`Run::cached`): the form callers inline, the final form, the
 // inliner facts, the hash of what callers read of them and the entry's place.
@@ -324,7 +324,7 @@ extend Run {
         let mut h = ch::Hash128 { a: salt, b: 0x2127599BF4325C37u64 };
         h.w(p.ptr_bytes as u64 | p.vec_regs as u64 << 32);
         h.w(
-            p.pic as u64 | p.no_plt as u64 << 1 | p.debug as u64 << 2 | p.omit_fp as u64 << 3 | p.tail as u64 << 4 | p.vfloat as u64 << 5 | p.vround_away as u64 << 6 | p.mul_high as u64 << 7 | p.bswap as u64 << 8 | p.bitrev as u64 << 9 | p.vucmp as u64 << 10 | p.ccmp as u64 << 11 | p.postinc as u64 << 12 | p.hfa_regs as u64 << 13 | p.apairs as u64 << 14 | p.sum_trees as u64 << 15 | p.pairs as u64 << 16 | p.align_loops as u64 << 17 | p.fit_lines as u64 << 18 | p.mask_bits as u64 << 19 | p.lane_insert as u64 << 20 | p.switch_tree as u64 << 21 | p.switch_tables as u64 << 22 | p.cmp_bits as u64 << 23 | p.wide_ivs as u64 << 24,
+            p.pic as u64 | p.no_plt as u64 << 1 | p.debug as u64 << 2 | p.omit_fp as u64 << 3 | p.tail as u64 << 4 | p.vfloat as u64 << 5 | p.vround_away as u64 << 6 | p.mul_high as u64 << 7 | p.bswap as u64 << 8 | p.bitrev as u64 << 9 | p.vucmp as u64 << 10 | p.ccmp as u64 << 11 | p.postinc as u64 << 12 | p.hfa_regs as u64 << 13 | p.apairs as u64 << 14 | p.sum_trees as u64 << 15 | p.pairs as u64 << 16 | p.align_loops as u64 << 17 | p.fit_lines as u64 << 18 | p.mask_bits as u64 << 19 | p.lane_insert as u64 << 20 | p.switch_tree as u64 << 21 | p.switch_tables as u64 << 22 | p.cmp_bits as u64 << 23 | p.wide_ivs as u64 << 24 | p.store_pairs as u64 << 25 | p.fill_inline as u64 << 26,
         );
         h.w(
             p.protect as u64 | p.vops as u64 << 8 | p.vec_mulh as u64 << 16 | p.vec_sat as u64 << 24 | p.vec_absd as u64 << 32 | p.vec_reduce as u64 << 40 | p.vminnum as u64 << 48 | p.fmath as u64 << 56,
@@ -482,6 +482,8 @@ extend Run {
         if sc.o.return_slot(p, b) {
             let _ = sc.o.run(p, b, true);
         }
+        // No walk follows: the rebuilt body is complete, and a walk after it made larger code.
+        let _ = sc.o.results_in_place(p, b);
         if sc.o.tail_self(p, b, j) {
             let _ = sc.o.run(p, b, true);
         }
@@ -1115,8 +1117,9 @@ extend Run {
     }
 
     /// Give the bodies back to `pk`, the package `new` took them from, in their final forms, their constant
-    /// slots in read-only data (`const_slots`).
+    /// slots in read-only data (`const_slots`), their runs of stores of 0 as fills (`zero_fill_bodies`).
     pub(package) fn finish(self: &mut Self, pk: &mut Package) {
+        let mut sc = self.take();
         let finals = self.finals.get_mut();
         let bodies = self.bodies.get_mut();
         for j in 0..finals.len() {
@@ -1137,9 +1140,11 @@ extend Run {
         }
         const_slots(pk, finals, self.cf.jobs);
         symbol_tables(pk, finals);
+        zero_fill_bodies(pk, finals, &mut sc.o);
         // The calls through a method a constant table holds (`fold_ptr`): the jobs, which ran at once, did
         // not read another body's signature.
         direct_calls(pk);
+        self.give(sc);
     }
 
     /// After `finish`, the form of body `k` its callers inlined, moved out: the one before the loop

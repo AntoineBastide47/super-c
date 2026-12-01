@@ -21459,3 +21459,364 @@ b0(v0: i64, v1: f64):
     let ge: []u64 = [0x4008000000000000, 0x4000000000000000];
     same_result(&b, &a, "f", ge, 0);
 }
+
+const ZERO_RUNS: str = M"(lir ptr 8
+sym @sink fn global noinline
+sym @mixed fn global
+sym @apart fn global
+sym @read fn global
+sym @crossed fn global
+sym @wide fn global
+fn @wide
+  sig () -> void
+  slot s0 size 24 align 3
+b0:
+  v0 = slotaddr s0
+  v1 = iconst.i64 0
+  store v1, v0 align 3
+  store v1, v0+8 align 3
+  store v1, v0+16 align 3
+  call @sink(v0) : (ptr) -> void
+  ret
+fn @mixed
+  sig (i64) -> void
+  slot s0 size 48 align 3
+b0(v0: i64):
+  v1 = slotaddr s0
+  v2 = iconst.i64 0
+  v3 = iconst.i32 0
+  store v0, v1 align 3
+  store v3, v1+8 align 2
+  store v2, v1+12 align 2
+  store v0, v1+40 align 3
+  store v2, v1+20 align 2
+  call @sink(v1) : (ptr) -> void
+  ret
+fn @apart
+  sig (ptr) -> void
+b0(v0: ptr):
+  v1 = iconst.i64 0
+  v2 = iconst.i32 0
+  store v2, v0+4 align 2
+  store v1, v0+8 align 3
+  store v1, v0+16 align 3
+  ret
+fn @read
+  sig (ptr) -> i64
+  slot s0 size 32 align 3
+b0(v0: ptr):
+  v1 = slotaddr s0
+  v2 = iconst.i64 0
+  store v2, v1 align 3
+  v3 = load.i64 v0 align 3
+  store v2, v1+8 align 3
+  call @sink(v1) : (ptr) -> void
+  ret v3
+fn @crossed
+  sig (i32) -> void
+  slot s0 size 32 align 3
+b0(v0: i32):
+  v1 = slotaddr s0
+  v2 = iconst.i64 0
+  store v2, v1 align 3
+  store v0, v1+4 align 2
+  store v2, v1+8 align 3
+  store v2, v1+16 align 3
+  call @sink(v1) : (ptr) -> void
+  ret
+)";
+
+// Stores of 0 of mixed sizes into one range of a slot, a store of other bytes between them, become one fill
+// for the code generators (`Opt::zero_fills`): bytes 8 to 28, the other stores stay.
+@test
+fn stores_of_zero_over_one_range_become_one_fill() {
+    let (_, a) = optimized(ZERO_RUNS);
+    let s = text_of(&a, "mixed");
+    assert(count_of(&s, "memset ") == 1 && count_of(&s, "store ") == 2 && s.contains("iconst.i64 20"), s.as_str());
+}
+
+// Stores of 0 stay stores on two sides of a load (it may read their bytes: neither side alone covers
+// RUN_FILL bytes), and when another store writes into their range (its bytes must come after theirs). A walk
+// that changes nothing there leaves no constant outside the blocks (`constant_rest`'s for `@crossed`).
+@test
+fn stores_of_zero_stay_where_a_fill_would_cost_or_reorder() {
+    let (_, a) = optimized(ZERO_RUNS);
+    let r = text_of(&a, "read");
+    assert(count_of(&r, "memset ") == 0 && count_of(&r, "store ") == 2, r.as_str());
+    let c = text_of(&a, "crossed");
+    assert(count_of(&c, "memset ") == 0 && count_of(&c, "store ") == 4, c.as_str());
+}
+
+// `ZERO_RUNS` optimized for a target whose stores pair (`Package.store_pairs`) or whose fills are calls at
+// every size (`Package.fill_inline` false).
+fn zero_runs_for(pairs: bool, inline: bool) Package {
+    let mut err = String::new();
+    let mut p = lparse::parse(ZERO_RUNS, &mut err).unwrap();
+    p.store_pairs = pairs;
+    p.fill_inline = inline;
+    let none = Vector::<bool>::new();
+    lrun::optimize(
+        &mut p,
+        &none,
+        lopt::Config {
+            inline: il::SPEED,
+            loops: lu::Budgets {
+                peel: 0,
+                partial: 0,
+                version: 0,
+                version_checks: u32::MAX,
+                unswitch: 0,
+                rotate: 0,
+                vector: 0,
+                interleave: 0,
+                fin: 0,
+            },
+        },
+    );
+    verified(&p);
+    return p;
+}
+
+// On a target that stores two registers by one instruction (`Package.store_pairs`), stores of 0 of 8 bytes
+// stay stores, which the generator joins by pairs, and so do stores through a base that is no slot past
+// offset 0 (the fill's address would take one more instruction); a range of a slot with a narrower store
+// still becomes one fill. Where a fill is a call at every size (`Package.fill_inline` false: wasm's
+// `memory.fill`), each range under FILL_CALL bytes stays stores. Elsewhere each of those ranges becomes one.
+@test
+fn stores_of_zero_of_eight_bytes_stay_where_stores_pair() {
+    let (_, a) = optimized(ZERO_RUNS);
+    let w = text_of(&a, "wide");
+    assert(count_of(&w, "memset ") == 1 && count_of(&w, "store ") == 0, w.as_str());
+    let ap = text_of(&a, "apart");
+    assert(count_of(&ap, "memset ") == 1 && count_of(&ap, "store ") == 0, ap.as_str());
+    let p = zero_runs_for(true, true);
+    let pw = text_of(&p, "wide");
+    assert(count_of(&pw, "memset ") == 0 && count_of(&pw, "store ") == 3, pw.as_str());
+    let pa = text_of(&p, "apart");
+    assert(count_of(&pa, "memset ") == 0 && count_of(&pa, "store ") == 3, pa.as_str());
+    let pm = text_of(&p, "mixed");
+    assert(count_of(&pm, "memset ") == 1 && count_of(&pm, "store ") == 2, pm.as_str());
+    let c = zero_runs_for(false, false);
+    for name in ["wide", "apart", "mixed"] {
+        let t = text_of(&c, name);
+        assert(count_of(&t, "memset ") == 0, t.as_str());
+    }
+}
+
+const IN_PLACE: str = M"(lir ptr 8
+sym @make fn global noinline
+sym @sink fn global noinline
+sym @built fn global
+sym @chain fn global
+sym @chain0 fn global
+sym @looped fn global
+sym @peeked fn global
+sym @leaves fn global
+sym @stops fn global noinline
+sym @assigns fn global
+fn @make
+  layout l0 size 16 align 3 []
+  sig () -> l0
+b0(v0: ptr):
+  v1 = iconst.i64 7
+  store v1, v0 align 3
+  store v1, v0+8 align 3
+  ret
+fn @sink
+  sig (i64) -> void
+b0(v0: i64):
+  ret
+fn @built
+  layout l0 size 32 align 3 []
+  layout l1 size 16 align 3 []
+  sig (i64) -> l0
+  slot s0 size 32 align 3
+b0(v0: i64, v1: ptr):
+  v2 = slotaddr s0
+  call @make(v2) : () -> l1
+  store v0, v2+16 align 3
+  call @sink(v0) : (i64) -> void
+  store v0, v2+24 align 3
+  v3 = iconst.i64 32
+  memcpy v1, v2, v3
+  ret
+fn @chain
+  layout l0 size 32 align 3 []
+  layout l1 size 16 align 3 []
+  sig () -> l0
+  slot s0 size 16 align 3
+  slot s1 size 32 align 3
+b0(v0: ptr):
+  v1 = slotaddr s0
+  v2 = slotaddr s1
+  call @make(v1) : () -> l1
+  call @make(v2) : () -> l1
+  v3 = ptradd v2+16
+  v4 = iconst.i64 16
+  memcpy v3, v1, v4
+  v5 = iconst.i64 32
+  memcpy v0, v2, v5
+  ret
+fn @chain0
+  layout l0 size 32 align 3 []
+  layout l1 size 16 align 3 []
+  sig () -> l0
+  slot s0 size 16 align 3
+  slot s1 size 32 align 3
+b0(v0: ptr):
+  v1 = slotaddr s0
+  v2 = slotaddr s1
+  call @make(v1) : () -> l1
+  v3 = ptradd v2+16
+  call @make(v3) : () -> l1
+  v4 = iconst.i64 16
+  memcpy v2, v1, v4
+  v5 = iconst.i64 32
+  memcpy v0, v2, v5
+  ret
+fn @looped
+  layout l0 size 16 align 3 []
+  sig (i64) -> l0
+  slot s0 size 16 align 3
+b0(v0: i64, v1: ptr):
+  v2 = slotaddr s0
+  v3 = iconst.i64 16
+  jmp b1
+b1:
+  v4 = load.i64 v2 align 3
+  call @sink(v4) : (i64) -> void
+  call @make(v2) : () -> l0
+  memcpy v1, v2, v3
+  v5 = load.i64 v1 align 3
+  v6 = icmp.eq v5, v0
+  br v6, b2, b1
+b2:
+  ret
+fn @peeked
+  layout l0 size 16 align 3 []
+  sig (ptr) -> l0
+  slot s0 size 16 align 3
+b0(v0: ptr, v1: ptr):
+  v2 = slotaddr s0
+  call @make(v2) : () -> l0
+  v3 = load.i64 v1+8 align 3
+  store v3, v0 align 3
+  v4 = iconst.i64 16
+  memcpy v1, v2, v4
+  ret
+fn @leaves
+  layout l0 size 16 align 3 []
+  sig (i8) -> l0
+  slot s0 size 16 align 3
+b0(v0: i8, v1: ptr):
+  v2 = slotaddr s0
+  call @make(v2) : () -> l0
+  br v0, b1, b2
+b1:
+  v3 = iconst.i64 16
+  memcpy v1, v2, v3
+  ret
+b2:
+  ret
+fn @stops
+  layout l0 size 16 align 3 []
+  sig (i64) -> l0
+  slot s0 size 16 align 3
+b0(v0: i64, v1: ptr):
+  v2 = slotaddr s0
+  call @make(v2) : () -> l0
+  v3 = iconst.i64 0
+  v4 = icmp.eq v0, v3
+  br v4, b1, b2
+b1:
+  panic "mid-build"
+b2:
+  v5 = iconst.i64 16
+  memcpy v1, v2, v5
+  ret
+fn @assigns
+  layout l0 size 16 align 3 []
+  sig (ptr, i64) -> void
+  ref p0 16 noalias
+  slot s0 size 16 align 3
+b0(v0: ptr, v1: i64):
+  v2 = slotaddr s0
+  call @stops(v1, v2) : (i64) -> l0
+  v3 = iconst.i64 16
+  memcpy v0, v2, v3
+  ret
+)";
+
+// A slot that one copy of all of it reads last is built in the copy's destination: the call writes its
+// result there and the stores go there (`Opt::results_in_place`); a slot copied into another slot that the
+// body's result takes goes there too, at offset 0 in the same round, past it in the second round when the
+// destination's address comes after its own.
+@test
+fn a_slot_copied_last_is_built_in_its_destination() {
+    let (_, a) = optimized(IN_PLACE);
+    let s = text_of(&a, "built");
+    // No slot is left to write: the call and the stores write the result.
+    assert(count_of(&s, "memcpy") == 0 && count_of(&s, "slotaddr") == 0 && count_of(&s, "store ") == 2, s.as_str());
+    for name in ["chain", "chain0"] {
+        let c = text_of(&a, name);
+        assert(count_of(&c, "memcpy") == 0 && count_of(&c, "slotaddr") == 0 && count_of(&c, "call ") == 2, c.as_str());
+    }
+}
+
+// A body that may stop (a panic) builds its result in place before the panic's test: its result is never
+// a real object, as a caller gives its own object (a parameter's referent) as the result only of a callee
+// that comes back (`Opt::result_into`); `@assigns` keeps its slot and copies after `@stops` comes back,
+// so a panic leaves its object as it was.
+@test
+fn a_result_built_before_a_panic_is_no_callers_object() {
+    let (_, a) = optimized(IN_PLACE);
+    let s = text_of(&a, "stops");
+    assert(count_of(&s, "memcpy") == 0 && count_of(&s, "slotaddr") == 0 && s.contains("panic"), s.as_str());
+    let c = text_of(&a, "assigns");
+    assert(count_of(&c, "slotaddr") == 1 && !c.contains("@stops(v1, v0)"), c.as_str());
+}
+
+// A slot stays when a loop takes its bytes from one pass to the next, when the destination's bytes are read
+// before the copy, and when a path from its first write returns without the copy.
+@test
+fn a_slot_whose_destination_another_path_sees_stays() {
+    let (_, a) = optimized(IN_PLACE);
+    for name in ["looped", "peeked", "leaves"] {
+        let s = text_of(&a, name);
+        assert(count_of(&s, "memcpy") == 1 && count_of(&s, "slotaddr") == 1, s.as_str());
+    }
+}
+
+const OVERWRITES: str = M"(lir ptr 8
+sym @apart fn global
+sym @may_read fn global
+fn @apart
+  sig (ptr, ptr, i64) -> i64
+  ref p0 16 readonly
+  ref p1 8 noalias
+b0(v0: ptr, v1: ptr, v2: i64):
+  store v2, v1 align 3
+  v3 = load.i64 v0+8 align 3
+  v4 = add.i64 v3, v2
+  store v4, v1 align 3
+  ret v3
+fn @may_read
+  sig (ptr, ptr, i64) -> i64
+b0(v0: ptr, v1: ptr, v2: i64):
+  store v2, v0 align 3
+  v3 = load.i64 v1 align 3
+  v4 = add.i64 v3, v2
+  store v4, v0 align 3
+  ret v3
+)";
+
+// A store that a later one writes over goes past a load of other bytes: of a read-only parameter's referent
+// past an exclusive one's (`Opt::overwrite`); past a load of memory that may hold its bytes, it stays.
+@test
+fn a_store_written_over_goes_past_a_load_of_other_bytes() {
+    let (_, a) = optimized(OVERWRITES);
+    let s = text_of(&a, "apart");
+    assert(count_of(&s, "store ") == 1, s.as_str());
+    let m = text_of(&a, "may_read");
+    assert(count_of(&m, "store ") == 2, m.as_str());
+}

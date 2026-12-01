@@ -75,6 +75,12 @@ pub(package) struct Isa {
     /// An access may step its base register by a constant (arm64's post-indexed forms), so a loop's
     /// counted addresses become pointers it steps: `lir::ir::Package::postinc`.
     pub(package) post_index: bool,
+    /// One instruction stores two registers at adjacent places (arm64's STP), so the generator joins two
+    /// stores of 0 of 8 bytes as one fill would: `lir::ir::Package::store_pairs`.
+    pub(package) store_pair: bool,
+    /// The generator stores the bytes of a fill of at most `codegen::place::MEM_INLINE` bytes itself (wasm's
+    /// `memory.fill` is a call into the engine at every size): `lir::ir::Package::fill_inline`.
+    pub(package) fill_inline: bool,
     /// A 32-bit operation clears its register's bits above and an address takes no zero-extended 32-bit
     /// index (x86-64), so a loop's 32-bit counter that an address reads extended is carried extended:
     /// `lir::ir::Package::wide_ivs`.
@@ -371,6 +377,8 @@ pub(package) const ISAS: [Isa; 3] = [
         vector_ucmp: false,
         ccmp: false,
         post_index: false,
+        store_pair: false,
+        fill_inline: true,
         wide_counters: true,
         arg_copy: 0xFFFFFFFF,
         vector_copies: 4,
@@ -428,6 +436,8 @@ pub(package) const ISAS: [Isa; 3] = [
         vector_ucmp: true,
         ccmp: true,
         post_index: true,
+        store_pair: true,
+        fill_inline: true,
         wide_counters: false,
         arg_copy: 16,
         vector_copies: 2,
@@ -485,6 +495,8 @@ pub(package) const ISAS: [Isa; 3] = [
         vector_ucmp: true,
         ccmp: false,
         post_index: false,
+        store_pair: false,
+        fill_inline: false,
         wide_counters: false,
         arg_copy: 0,
         vector_copies: 2,
@@ -861,6 +873,8 @@ const UNKNOWN_ISA: Isa = Isa {
     vector_ucmp: true,
     ccmp: false,
     post_index: false,
+    store_pair: false,
+    fill_inline: false,
     wide_counters: false,
     arg_copy: 0,
     vector_copies: 4,

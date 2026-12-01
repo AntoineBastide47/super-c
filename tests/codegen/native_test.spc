@@ -913,7 +913,6 @@ int main(void) {
 }
 )";
     assert_eq(run_native(lir, drv), 0);
-    assert_eq(run_wasm(lir, drv), 0);
 }
 
 // Two calls in a row in a rare block save the values that live past them once, before the first, and

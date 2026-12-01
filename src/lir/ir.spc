@@ -2634,6 +2634,14 @@ pub(package) struct Package {
     /// Whether the native backend's accesses step their base (`target::table::Isa::post_index`): the
     /// loops' counted addresses become pointers (`lir::loops::pointer_ivs`).
     pub(package) postinc: bool,
+    /// Whether the native backend stores two registers at adjacent places by one instruction
+    /// (`target::table::Isa::store_pair`): runs of stores of 0 of 8 bytes then stay stores
+    /// (`lir::opt::Opt::zero_fills`).
+    pub(package) store_pairs: bool,
+    /// Whether the code generator stores the bytes of a small fill itself (`target::table::Isa::fill_inline`):
+    /// else a fill is a call at every size, and runs of stores of 0 stay stores below FILL_CALL bytes
+    /// (`lir::opt::Opt::zero_fills`).
+    pub(package) fill_inline: bool,
     /// Whether the native backend's 32-bit operations clear the bits above and its addresses take no
     /// zero-extended 32-bit index (`target::table::Isa::wide_counters`): a loop's 32-bit counter that an
     /// address reads extended is carried extended (`lir::loops::wide_ivs`).
@@ -2871,6 +2879,8 @@ extend Package {
             vucmp: true,
             ccmp: true,
             postinc: false,
+            store_pairs: false,
+            fill_inline: true,
             wide_ivs: false,
             arg_copy: 0,
             ret_regs: 16,

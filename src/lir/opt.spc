@@ -98,6 +98,17 @@ const NE_KEY: u64 = 1u64 << 48;
 // `Opt::overwrite` keeps at most PEND_MAX stores, and a fill of at most FILL_MAX bytes.
 const PEND_MAX: u32 = 8;
 const FILL_MAX: u32 = 512;
+// `Opt::results_in_place`' mark of a slot some other instruction uses.
+const BAD_USE: u32 = 0xFFFFFFFE;
+// `Opt::results_in_place` looks at most at this many instructions of a body between calls and copies.
+const IN_PLACE_WORK: u32 = 1 << 18;
+// `Opt::zero_fills` merges stores of 0 into a fill when they cover at least RUN_FILL bytes; where stores
+// pair (`Package.store_pairs`), at most FILL_INLINE (the generators store those bytes themselves:
+// `codegen::place::MEM_INLINE`) or at least FILL_CALL (a call of `memset` is then smaller than the pairs);
+// where a fill is always a call (`Package.fill_inline` false), at least FILL_CALL.
+const RUN_FILL: i64 = 16;
+const FILL_INLINE: i64 = 128;
+const FILL_CALL: i64 = 1024;
 // `Opt::ubound` follows at most UB_DEPTH instructions.
 const UB_DEPTH: u32 = 4;
 // `Opt::room` follows at most ROOM_DEPTH facts and differences.
@@ -419,6 +430,25 @@ pub(package) struct Opt {
     rstack: Vector<u32>,
     stack: Vector<u64>,
     pend: Vector<u32>, // the walk's block's stores no instruction since may read (`overwrite`)
+    // `zero_fills`' scratch (`zero_window`, `fill_ranges`).
+    zrun: Vector<(u32, i64, i64, bool)>,
+    zsort: Vector<u64>,
+    zfill: Vector<(i64, i64, u32)>,
+    // `results_in_place`' scratch: per value, the memory it addresses (a slot, or the slot count for the
+    // body's result `ip_rp`; NONE: none) and the offset; per memory, whether only accesses and calls'
+    // results take its addresses, and its accesses (a list in `ip_acc`: instruction, next; first and
+    // last); per slot, the one copy of all of it (NONE: none, BAD_USE: more, or a part); the blocks a check saw and the ones it has
+    // still to see.
+    ip_base: Vector<u32>,
+    ip_off: Vector<i64>,
+    ip_ok: Vector<bool>,
+    ip_copy: Vector<u32>,
+    ip_head: Vector<u32>,
+    ip_tail: Vector<u32>,
+    ip_acc: Vector<(u32, u32)>,
+    ip_seen: Vector<bool>,
+    ip_todo: Vector<u32>,
+    ip_rp: Value,
     fillc: Vector<u64>, // the bytes of the fill in `pend` (at most one) that later stores wrote
     work: Vector<u32>,
     // The rebuild.
@@ -763,6 +793,19 @@ extend Opt {
             tags: Vector::<u16>::new(),
             stack: Vector::<u64>::new(),
             pend: Vector::<u32>::new(),
+            zrun: Vector::<(u32, i64, i64, bool)>::new(),
+            zsort: Vector::<u64>::new(),
+            zfill: Vector::<(i64, i64, u32)>::new(),
+            ip_base: Vector::<u32>::new(),
+            ip_off: Vector::<i64>::new(),
+            ip_ok: Vector::<bool>::new(),
+            ip_copy: Vector::<u32>::new(),
+            ip_head: Vector::<u32>::new(),
+            ip_tail: Vector::<u32>::new(),
+            ip_acc: Vector::<(u32, u32)>::new(),
+            ip_seen: Vector::<bool>::new(),
+            ip_todo: Vector::<u32>::new(),
+            ip_rp: VNONE,
             fillc: Vector::<u64>::new(),
             work: Vector::<u32>::new(),
             bmap: Vector::<u32>::new(),
@@ -1545,6 +1588,7 @@ extend Opt {
         self.waited = false;
         // A walk that changed nothing may still leave a write no path reads (`dead_writes`): the rebuild
         // drops it.
+        let ni = b.insts.len();
         let mut changed = self.walk(pk, b) || force || threaded || entered || self.unused_call(b) || self.dead_writes(
             pk,
             b,
@@ -1554,6 +1598,14 @@ extend Opt {
         }
         if changed {
             self.rebuild(pk, b);
+        } else if b.insts.len() != ni {
+            // Else the body stays as it was: the constants the walk made for its memory facts alone
+            // (`constant_rest`), which the rebuild would place, have no reader.
+            b.insts.truncate(ni);
+            b.locs.truncate(ni);
+            if b.inl.len() != 0 {
+                b.inl.truncate(ni);
+            }
         }
         // The by-value aggregate parameters a loop writes, once the walk forwarded the parameters an inlined
         // body's entry takes (their uses are then their own): slots (`param_slots`), whose addresses one
@@ -5926,12 +5978,13 @@ extend Opt {
     }
 
     // Instruction `i`, which stays, in the walk's order within its block: a store drops each earlier one
-    // of `pend` it writes all bytes of through the same address (no instruction between reads memory or
-    // leaves the block), then joins `pend`; a fill of at most FILL_MAX bytes joins an empty `pend`, and goes
-    // once the stores through its address after it wrote each of its bytes (`fillc`); a call keeps the
+    // of `pend` it writes all bytes of through the same address (no instruction between reads their bytes
+    // or leaves the block), then joins `pend`; a fill of at most FILL_MAX bytes joins an empty `pend`, and
+    // goes once the stores through its address after it wrote each of its bytes (`fillc`); a call keeps the
     // stores it cannot read: the ones of a class it does not reach, and, for a call that comes back (no
-    // `FX_STALL`), the ones whose bytes it does not read (`call_apart`); any other instruction but a pure one
-    // that cannot trap empties `pend`. Whether it dropped any.
+    // `FX_STALL`), the ones whose bytes it does not read (`call_apart`); a load keeps the stores and the
+    // fill whose bytes it does not read; any other instruction but a pure one that cannot trap empties
+    // `pend`. Whether it dropped any.
     fn overwrite(self: &mut Self, pk: &Package, b: &Body, i: u32) bool {
         let t = b.insts[i as usize];
         if pure_op(t.op) && !tls_addr(pk, b, t) && (t.op < O_SDIV || t.op > O_UREM) {
@@ -5979,6 +6032,45 @@ extend Opt {
             self.pend.truncate(0);
             self.pend.push(i);
             fill(&mut self.fillc, (n as usize + 63) / 64, 0);
+            return false;
+        }
+        if t.op == O_LOAD && self.pend.len() == 0 {
+            return false;
+        }
+        if t.op == O_LOAD && (t.aux & (MEM_VOLATILE | MEM_BLOCK)) == 0 {
+            // A load keeps the stores and the fill whose bytes it does not read: through its address apart
+            // from its bytes, of another alias class, or of a slot its address does not derive and that no
+            // address of escaped before it (`slot_apart`).
+            let a = self.val(t.a);
+            let lo = (t.c as i32) as i64;
+            let hi = lo + type_bytes(t.ty, pk.ptr_bytes) as i64;
+            let cl = self.acc(b, i, t.a);
+            let mut x: usize = 0;
+            // Each step keeps or drops one entry.
+            while x < self.pend.len() {
+                let j = self.pend[x];
+                let s = b.insts[j as usize];
+                let (slo, shi) = if s.op == O_MEMSET {
+                    (0i64, int_bits(b, s.c).unwrap_or(0) as i64)
+                } else {
+                    let o = (s.c as i32) as i64;
+                    (o, o + type_bytes(b.type_of(s.b), pk.ptr_bytes) as i64)
+                };
+                let cs = self.acc(b, j, s.a);
+                if self.val(s.a) == a && (hi <= slo || shi <= lo) || cs < CL_MANY && cl < CL_MANY && cs != cl || self.slot_apart(
+                    pk,
+                    b,
+                    i,
+                    t,
+                    s.a,
+                    slo,
+                    shi,
+                ) {
+                    x += 1;
+                } else {
+                    let _ = self.pend.swap_remove(x);
+                }
+            }
             return false;
         }
         if t.op != O_STORE || (t.aux & MEM_VOLATILE) != 0 {
@@ -6051,6 +6143,470 @@ extend Opt {
         }
         self.pend.push(i);
         return dropped;
+    }
+
+    /// Each slot that one copy of all of it reads last is built in the copy's destination in place, and the
+    /// copy goes (C++'s copy elision, LLVM's MemCpyOpt call slot optimization): its addresses become the
+    /// destination's, at a constant offset of the body's result memory or of another slot, aligned for the
+    /// slot. The two take addresses only for accesses and calls' results, which their callees keep no
+    /// copy of (`Sym.esc`), so no call reaches them otherwise. The block that dominates the slot's accesses
+    /// dominates the copy's, and each path from its first access reaches the copy, but one that stops (a
+    /// panic, a trap), with no access of the destination's bytes on the way, and holds each access of the
+    /// slot; no path from the copy comes back to them. A path that stops leaves the destination to no code:
+    /// a slot's frame is gone, and a body's result is a real object only for a callee that comes back
+    /// (`result_into`), in which no path stops. Whether any.
+    pub(package) fn results_in_place(self: &mut Self, pk: &Package, b: &mut Body) bool {
+        let ni = b.insts.len();
+        let ns = b.slots.len();
+        if b.naked || ns == 0 || !whole_slot_copy(b) {
+            return false;
+        }
+        self.tables(pk, b, K_NEST);
+        self.fresh(b);
+        // The body's result memory, memory `ns`, and its alignment.
+        let mut rp = VNONE;
+        let mut ralign: u32 = 0;
+        if b.sig != NONE && (b.pool[b.sig as usize + 2] & AGG) != 0 && b.blocks[0].param_len as u32 > b.pool[b.sig as usize] {
+            rp = VPARAM | b.blocks[0].param_start + b.pool[b.sig as usize];
+            ralign = b.pool[(b.pool[b.sig as usize + 2] & ~AGG) as usize + 1];
+        }
+        self.ip_rp = rp;
+        fill(&mut self.ip_base, ni, NONE);
+        fill(&mut self.ip_off, ni, 0);
+        fill(&mut self.ip_ok, ns + 1, true);
+        fill(&mut self.ip_copy, ns, NONE);
+        fill(&mut self.ip_head, ns + 1, NONE);
+        fill(&mut self.ip_tail, ns + 1, NONE);
+        self.ip_acc.truncate(0);
+        let mut cand = false;
+        // In reverse postorder: an address's definition comes before its uses.
+        for r in 0..self.order.len() {
+            let bk = b.blocks[self.order[r] as usize];
+            for i in bk.start..bk.start + bk.len {
+                let t = b.insts[i as usize];
+                if t.op == O_SLOTADDR {
+                    self.ip_base[i as usize] = t.a;
+                    continue;
+                }
+                if t.op == O_PTRADD && t.b == VNONE && self.mem_of(t.a) != NONE {
+                    self.ip_base[i as usize] = self.mem_of(t.a);
+                    self.ip_off[i as usize] = self.off_of(t.a) + (t.c as i32) as i64;
+                    continue;
+                }
+                lv::uses_edges(b, t, &mut self.uses);
+                for u in 0..self.uses.len() {
+                    let v = self.uses[u];
+                    let x = self.mem_of(v);
+                    if x == NONE {
+                        continue;
+                    }
+                    let mut n: u32 = 0;
+                    for q in 0..self.uses.len() {
+                        n += (self.uses[q] == v) as u32;
+                    }
+                    let access = t.op == O_LOAD || t.op == O_STORE && t.b != v || t.op == O_MEMSET && t.b != v && t.c != v || t.op == O_MEMCPY && t.c != v;
+                    if !access && !(result_arg(pk, b, t) == v && n == 1) || (t.aux & MEM_VOLATILE) != 0 && t.op != O_CALL {
+                        self.ip_ok[x as usize] = false;
+                    }
+                    self.ip_link(x, i);
+                    if x as usize >= ns || t.op != O_MEMCPY || v != t.b || t.a == v {
+                        continue;
+                    }
+                    let whole = self.off_of(v) == 0 && int_bits(b, t.c) == Option::<u64>::Some(b.slots[x as usize].size);
+                    self.ip_copy[x as usize] = ast::pick(whole && self.ip_copy[x as usize] == NONE, i, BAD_USE);
+                    cand = cand || whole;
+                }
+            }
+        }
+        if !cand {
+            return false;
+        }
+        let mut work = IN_PLACE_WORK;
+        let mut any = false;
+        // Two rounds: a slot whose destination slot's address comes after its own (`dest_addr`) may go in
+        // the second, once that destination is in place.
+        for r in 0..2 * ns {
+            let s = (r % ns) as u32;
+            let i = self.ip_copy[s as usize];
+            if i == NONE || i == BAD_USE || !self.ip_ok[s as usize] || work < ni as u32 {
+                continue;
+            }
+            let m = b.insts[i as usize];
+            let d = self.mem_of(m.a);
+            let off = self.off_of(m.a);
+            let size = b.slots[s as usize].size as i64;
+            let al = b.slots[s as usize].align_log2 as u32;
+            if d == NONE || d == s || !self.ip_ok[d as usize] {
+                continue;
+            }
+            let (dalign, dsize) = if d as usize == ns {
+                (ralign, b.pool[(b.pool[b.sig as usize + 2] & ~AGG) as usize] as i64)
+            } else {
+                (b.slots[d as usize].align_log2 as u32, b.slots[d as usize].size as i64)
+            };
+            if al > dalign || (off & (1i64 << al) - 1) != 0 || off < 0 || off + size > dsize {
+                continue;
+            }
+            // The block that dominates the slot's accesses, and the first of them there.
+            let mut kc = NONE;
+            let mut q = self.ip_head[s as usize];
+            while q != NONE {
+                let (x, next) = self.ip_acc[q as usize];
+                kc = self.reader(kc, self.blk_of[x as usize]);
+                q = next;
+            }
+            if kc == NONE || kc == MULTI {
+                continue;
+            }
+            let mut j = b.blocks[kc as usize].start + b.blocks[kc as usize].len;
+            q = self.ip_head[s as usize];
+            while q != NONE {
+                let (x, next) = self.ip_acc[q as usize];
+                if self.blk_of[x as usize] == kc {
+                    j = j.min(x);
+                }
+                q = next;
+            }
+            j = j.min(b.blocks[kc as usize].start + b.blocks[kc as usize].len - 1);
+            if !self.clear_between(pk, b, j, i, (d, off, size), &mut work) || !self.ip_held(s, j, i) || self.ip_again(
+                b,
+                i,
+                kc,
+            ) {
+                continue;
+            }
+            // Each of the slot's addresses has one of the destination's before it to add the offset to
+            // (`dest_addr`: a look at each instruction for a slot's address at an offset).
+            let mut sa: u64 = 0;
+            for x in 0..ni {
+                sa += (self.ip_base[x] == s && b.insts[x].op == O_SLOTADDR) as u64;
+            }
+            let cost = ni as u64 * (1 + ast::pick(d as usize < ns && off != 0, 2 * sa, 0));
+            if cost > work as u64 {
+                continue;
+            }
+            work -= cost as u32;
+            let mut based = true;
+            for x in 0..ni as u32 {
+                based = based && (self.ip_base[x as usize] != s || b.insts[x as usize].op != O_SLOTADDR || self.dest_addr(
+                    b,
+                    d,
+                    off,
+                    x,
+                ) != NONE);
+            }
+            if !based {
+                continue;
+            }
+            // The slot's addresses become the destination's.
+            for x in 0..ni as u32 {
+                if self.ip_base[x as usize] != s {
+                    continue;
+                }
+                if b.insts[x as usize].op == O_SLOTADDR {
+                    let a = self.dest_addr(b, d, off, x);
+                    b.insts[x as usize] = if a == x {
+                        Inst { op: O_SLOTADDR, ty: T_PTR, aux: 0, a: d, b: VNONE, c: VNONE }
+                    } else {
+                        Inst { op: O_PTRADD, ty: T_PTR, aux: 0, a: a, b: VNONE, c: (off as i32) as u32 }
+                    };
+                }
+                self.ip_base[x as usize] = d;
+                self.ip_off[x as usize] += off;
+            }
+            // Its accesses are the destination's.
+            if self.ip_head[d as usize] == NONE {
+                self.ip_head[d as usize] = self.ip_head[s as usize];
+            } else {
+                self.ip_acc.index_mut(self.ip_tail[d as usize] as usize).1 = self.ip_head[s as usize];
+            }
+            self.ip_tail[d as usize] = self.ip_tail[s as usize];
+            self.repl[i as usize] = DROPPED;
+            self.ip_copy[s as usize] = NONE;
+            any = true;
+        }
+        if any {
+            self.rebuild(pk, b);
+        }
+        return any;
+    }
+
+    // Access `i` of memory `x` joins its list (`results_in_place`).
+    fn ip_link(self: &mut Self, x: u32, i: u32) {
+        let q = self.ip_acc.len() as u32;
+        self.ip_acc.push((i, NONE));
+        if self.ip_head[x as usize] == NONE {
+            self.ip_head[x as usize] = q;
+        } else {
+            self.ip_acc.index_mut(self.ip_tail[x as usize] as usize).1 = q;
+        }
+        self.ip_tail[x as usize] = q;
+    }
+
+    // Whether each access of slot `s` but copy `i` lies on the paths `clear_between` saw from instruction
+    // `j` to `i`.
+    const fn ip_held(self: &Self, s: u32, j: u32, i: u32) bool {
+        let kc = self.blk_of[j as usize];
+        let km = self.blk_of[i as usize];
+        let mut q = self.ip_head[s as usize];
+        // Each step takes one access of the list.
+        while q != NONE {
+            let (x, next) = self.ip_acc[q as usize];
+            q = next;
+            let k = self.blk_of[x as usize];
+            let held = if k == km && k == kc {
+                x >= j && x <= i
+            } else if k == km {
+                x <= i
+            } else if k == kc {
+                x >= j
+            } else {
+                km != kc && self.ip_seen[k as usize]
+            };
+            if !held {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    // The address of memory `d` (`results_in_place`) that slot address `x` becomes, at offset `off`, adds
+    // to: the body's result; `x` itself, as `d`'s `slotaddr`, at offset 0; else a `slotaddr` of `d` before
+    // `x` (NONE: none).
+    const fn dest_addr(self: &Self, b: &Body, d: u32, off: i64, x: u32) u32 {
+        if d as usize == b.slots.len() {
+            return self.ip_rp;
+        }
+        if off == 0 {
+            return x;
+        }
+        let k = self.blk_of[x as usize];
+        for y in 0..self.ip_base.len() as u32 {
+            let t = b.insts[y as usize];
+            let ky = self.blk_of[y as usize];
+            if t.op == O_SLOTADDR && t.a == d && self.ip_base[y as usize] == d && (ky == k && y < x || ky != k && self.dominates(
+                ky,
+                k,
+            )) {
+                return y;
+            }
+        }
+        return NONE;
+    }
+
+    // Whether a path from copy `i` (`results_in_place`) enters block `kc` again: a loop around both, along
+    // which the slot's bytes the next pass reads first would no longer be the destination's.
+    fn ip_again(self: &mut Self, b: &Body, i: u32, kc: u32) bool {
+        fill(&mut self.ip_seen, b.blocks.len(), false);
+        self.ip_todo.truncate(0);
+        self.ip_todo.push(self.blk_of[i as usize]);
+        // Each step takes one block off the list; a block enters it at most once.
+        while self.ip_todo.len() > 0 {
+            let x = self.ip_todo.pop().unwrap();
+            b.succ_edges(term(b, x), &mut self.edges);
+            for g in 0..self.edges.len() {
+                let y = b.edge_target(self.edges[g]);
+                if y == kc {
+                    return true;
+                }
+                if !self.ip_seen[y as usize] {
+                    self.ip_seen[y as usize] = true;
+                    self.ip_todo.push(y);
+                }
+            }
+        }
+        return false;
+    }
+
+    // The memory value `v` addresses for `results_in_place` (`ip_base`; `ip_rp` the body's result, memory
+    // `ip_ok.len() - 1`), NONE when none.
+    const fn mem_of(self: &Self, v: Value) u32 {
+        if v == self.ip_rp && v != VNONE {
+            return self.ip_ok.len() as u32 - 1;
+        }
+        if (v & (VPARAM | VFLAG)) != 0 || v as usize >= self.ip_base.len() {
+            return NONE;
+        }
+        return self.ip_base[v as usize];
+    }
+
+    // The offset in its memory of an address `mem_of` knows.
+    const fn off_of(self: &Self, v: Value) i64 {
+        if (v & (VPARAM | VFLAG)) != 0 || v as usize >= self.ip_off.len() {
+            return 0;
+        }
+        return self.ip_off[v as usize];
+    }
+
+    // Whether each path from instruction `j` reaches copy `i` (in a block `j`'s dominates, of its loop) or
+    // stops, with no access of the bytes of write `w` (memory, offset, size: `results_in_place`) from `j` on;
+    // `work` the instructions it may still look at. The blocks it saw past `j`'s are `ip_seen`.
+    fn clear_between(self: &mut Self, pk: &Package, b: &Body, j: u32, i: u32, w: (u32, i64, i64), work: &mut u32) bool {
+        let kc = self.blk_of[j as usize];
+        let km = self.blk_of[i as usize];
+        if kc == km {
+            return i >= j && self.clear_range(pk, b, j, i, w, work);
+        }
+        if !self.dominates(kc, km) || self.inner[kc as usize] != self.inner[km as usize] {
+            return false;
+        }
+        let bc = b.blocks[kc as usize];
+        if !self.clear_range(pk, b, j, bc.start + bc.len, w, work) {
+            return false;
+        }
+        fill(&mut self.ip_seen, b.blocks.len(), false);
+        self.ip_todo.truncate(0);
+        self.ip_todo.push(kc);
+        // Each step takes one block off the list; a block enters it at most once per edge into it.
+        while self.ip_todo.len() > 0 {
+            let x = self.ip_todo.pop().unwrap();
+            if x != kc {
+                if self.ip_seen[x as usize] {
+                    continue;
+                }
+                self.ip_seen[x as usize] = true;
+                let bx = b.blocks[x as usize];
+                if x == km {
+                    if !self.clear_range(pk, b, bx.start, i, w, work) {
+                        return false;
+                    }
+                    continue;
+                }
+                if !self.clear_range(pk, b, bx.start, bx.start + bx.len, w, work) {
+                    return false;
+                }
+            }
+            b.succ_edges(term(b, x), &mut self.edges);
+            if self.edges.len() == 0 && term(b, x).op == O_RET {
+                return false;
+            }
+            for g in 0..self.edges.len() {
+                let y = b.edge_target(self.edges[g]);
+                if y == kc {
+                    return false;
+                }
+                self.ip_todo.push(y);
+            }
+        }
+        return true;
+    }
+
+    // Whether instructions `from` to `to` (excluded) of one block (`clear_between`) access no byte of write
+    // `w` (memory, offset, size).
+    const fn clear_range(self: &Self, pk: &Package, b: &Body, from: u32, to: u32, w: (u32, i64, i64), work: &mut u32) bool {
+        if to - from > *work {
+            return false;
+        }
+        *work -= to - from;
+        for x in from..to {
+            let t = b.insts[x as usize];
+            if self.repl[x as usize] != VNONE || pure_op(t.op) {
+                continue;
+            }
+            let ptr = pk.ptr_bytes;
+            // The bytes it accesses at each of its addresses into `d`.
+            let n: i64 = if t.op == O_LOAD {
+                type_bytes(t.ty, ptr)
+            } else if t.op == O_STORE {
+                type_bytes(b.type_of(t.b), ptr)
+            } else if t.op == O_MEMSET || t.op == O_MEMCPY {
+                int_bits(b, t.c).unwrap_or(u64::MAX >> 2) as i64
+            } else if t.op == O_CALL && (b.pool[t.b as usize + 2] & AGG) != 0 {
+                b.pool[(b.pool[t.b as usize + 2] & ~AGG) as usize]
+            } else {
+                0
+            };
+            let a = if t.op == O_CALL {
+                result_arg(pk, b, t)
+            } else {
+                t.a
+            };
+            let c = ast::pick(t.op == O_MEMCPY, t.b, VNONE);
+            // A load's or store's own offset.
+            let at: i64 = ast::pick(t.op == O_LOAD || t.op == O_STORE, t.c as i32, 0);
+            if self.touches(a, at, n, w) || self.touches(c, 0, n, w) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    // Whether the `n` bytes at `at` past address `a` (VNONE: none) reach the bytes of write `w` (memory,
+    // offset, size: `results_in_place`).
+    const fn touches(self: &Self, a: Value, at: i64, n: i64, w: (u32, i64, i64)) bool {
+        let (d, off, size) = w;
+        if a == VNONE || self.mem_of(a) != d {
+            return false;
+        }
+        let o = self.off_of(a) + at;
+        return o < off + size && off < o + n;
+    }
+
+    /// Whether body `b` has a run of stores of 0 `zero_fills` makes one fill.
+    pub(package) fn zero_fill_any(self: &mut Self, pk: &Package, b: &Body) bool {
+        return has_zero_fill(pk, b, &mut self.zrun, &mut self.zsort, &mut self.zfill);
+    }
+
+    /// Each run of stores of 0 of body `b` (`fill_ranges`) as one fill in place of its first store, the others
+    /// dropped (LLVM's MemCpyOpt merges such stores into a memset): for the code generators, which store a
+    /// small fill's bytes by pairs of general and vector registers. Not the form callers inline, whose
+    /// promotion and forwarding read the stores. Whether any.
+    pub(package) fn zero_fills(self: &mut Self, pk: &Package, b: &mut Body) bool {
+        if b.naked {
+            return false;
+        }
+        self.tables(pk, b, K_GRAPH);
+        self.fresh(b);
+        let mut any = false;
+        for k in 0..b.blocks.len() as u32 {
+            let bk = b.blocks[k as usize];
+            let end = bk.start + bk.len;
+            let mut i = bk.start;
+            // Each step moves `i` past one window of at least one instruction (windows do not overlap, so
+            // none holds a store an earlier one dropped).
+            while i < end {
+                if !zero_store(pk, b, i) {
+                    i += 1;
+                    continue;
+                }
+                let a = b.insts[i as usize].a;
+                let next = zero_window(pk, b, i, end, &mut self.zrun);
+                fill_ranges(b, a, pk.store_pairs, pk.fill_inline, &self.zrun, &mut self.zsort, &mut self.zfill);
+                for f in 0..self.zfill.len() {
+                    let (lo, hi, first) = self.zfill[f];
+                    let addr = if lo == 0 {
+                        a
+                    } else {
+                        self.before(
+                            b,
+                            k,
+                            first,
+                            Inst { op: O_PTRADD, ty: T_PTR, aux: 0, a: a, b: VNONE, c: (lo as i32) as u32 },
+                        )
+                    };
+                    let byte = self.before(b, k, first, iconst(T_I8, 0));
+                    let len = self.before(
+                        b,
+                        k,
+                        first,
+                        iconst(ast::pick(pk.ptr_bytes == 8, T_I64, T_I32), (hi - lo) as u64),
+                    );
+                    b.insts[first as usize] = Inst { op: O_MEMSET, ty: T_NONE, aux: 0, a: addr, b: byte, c: len };
+                    for x in 0..self.zrun.len() {
+                        let (q, slo, shi, zero) = self.zrun[x];
+                        if zero && q != first && slo >= lo && shi <= hi {
+                            self.repl[q as usize] = DROPPED;
+                        }
+                    }
+                    any = true;
+                }
+                i = next;
+            }
+        }
+        if any {
+            self.rebuild(pk, b);
+        }
+        return any;
     }
 
     // The type tags (`bwrites`) the blocks on the paths from block `k`'s immediate dominator into `k` write,
@@ -16798,16 +17354,16 @@ extend Opt {
         self.sl_queued = queued;
     }
 
-    // Whether write `t`, instruction `i` of `b`, a call or a store, touches none of the bytes `[lo, hi)` past
-    // address `a` in a slot whose address has not escaped before it (`sl_at`): a store through no value that
-    // slot derives; a call none of whose arguments that slot derives, or each at a constant offset from the
+    // Whether access `t`, instruction `i` of `b`, a call, a store or a load, touches none of the bytes
+    // `[lo, hi)` past address `a` in a slot whose address has not escaped before it (`sl_at`): a store or a
+    // load through no value that slot derives; a call none of whose arguments that slot derives, or each at a constant offset from the
     // same address, through which the callee reaches only bytes apart from those (`Sym.span`).
     const fn slot_apart(self: &Self, pk: &Package, b: &Body, i: u32, t: Inst, a: Value, lo: i64, hi: i64) bool {
         let q = self.der_slot(b, a);
         if q >= 64 || i as usize >= self.sl_at.len() || (self.sl_at[i as usize] >> q as u64 & 1) != 0 {
             return false;
         }
-        if t.op == O_STORE {
+        if t.op == O_STORE || t.op == O_LOAD {
             return self.der_slot(b, t.a) != q;
         }
         if t.op != O_CALL {
@@ -18225,6 +18781,28 @@ pub(package) fn symbol_tables(pk: &mut Package, pre: &mut Vector<Option<Box<Body
             o.estimate(pk, &mut b);
             pk.bodies[j] = b;
         }
+    }
+}
+
+// Each run of stores of 0 of the optimized bodies as one fill (`Opt::zero_fills`, by `o`), after
+// `const_slots`, whose slots of constant stores then hold no fill. Its form before, the one its callers
+// inlined, stays in `pre` (`Run::take_inlined`) unless an earlier one does.
+pub(package) fn zero_fill_bodies(pk: &mut Package, pre: &mut Vector<Option<Box<Body>>>, o: &mut Opt) {
+    let held = pk.held_bodies();
+    let owner = pk.body_owners();
+    for j in 0..held {
+        if owner[j] == NONE || !o.zero_fill_any(pk, &pk.bodies[j]) {
+            continue;
+        }
+        if pre.at(j).is_none() {
+            pre.set(j, Some(Box::new(pk.bodies[j].compact())));
+        }
+        let mut b = replace(pk.bodies.index_mut(j), Body::empty());
+        o.forget();
+        o.unit = pk.syms[owner[j] as usize].unit;
+        let _ = o.zero_fills(pk, &mut b);
+        o.estimate(pk, &mut b);
+        pk.bodies[j] = b;
     }
 }
 
@@ -28300,3 +28878,153 @@ lemma order_facts_64(x: u64, w: u64, a: u64)
     ensures !le::icmp(C_ULE, T_I64, 8, w, x) || !le::icmp(C_ULT, T_I64, 8, x, folded(O_SUB, T_I64, x, w))
     ensures !le::icmp(C_ULT, T_I64, 8, a, x) || !le::icmp(C_ULT, T_I64, 8, x, folded(O_ADD, T_I64, a, 1))
 {}
+
+// Whether body `b` has a run of stores of 0 `Opt::zero_fills` makes one fill, `w`, `z` and `out` scratch.
+fn has_zero_fill(
+    pk: &Package,
+    b: &Body,
+    w: &mut Vector<(u32, i64, i64, bool)>,
+    z: &mut Vector<u64>,
+    out: &mut Vector<(i64, i64, u32)>,
+) bool {
+    if b.naked {
+        return false;
+    }
+    for k in 0..b.blocks.len() {
+        let bk = b.blocks[k];
+        let end = bk.start + bk.len;
+        let mut i = bk.start;
+        // Each step moves `i` past one window of at least one instruction.
+        while i < end {
+            if !zero_store(pk, b, i) {
+                i += 1;
+                continue;
+            }
+            let a = b.insts[i as usize].a;
+            i = zero_window(pk, b, i, end, w);
+            fill_ranges(b, a, pk.store_pairs, pk.fill_inline, w, z, out);
+            if out.len() != 0 {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+// Whether `b` copies all of a slot through its address (`Opt::results_in_place`' candidates).
+const fn whole_slot_copy(b: &Body) bool {
+    for i in 0..b.insts.len() {
+        let t = b.insts[i];
+        if t.op == O_MEMCPY && is_op(b, t.b, O_SLOTADDR) && int_bits(b, t.c) == Option::<u64>::Some(
+            b.slots[b.insts[t.b as usize].a as usize].size,
+        ) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// The aggregate result's address call `t` of `b` passes (VNONE: none, or one the callee may keep:
+// `Sym.esc`).
+const fn result_arg(pk: &Package, b: &Body, t: Inst) Value {
+    if t.op != O_CALL {
+        return VNONE;
+    }
+    let np = b.pool[t.b as usize];
+    if (b.pool[t.b as usize + 2] & AGG) == 0 || t.aux != np + 1 || np >= 64 || (pk.syms[b.syms[t.a as usize] as usize].esc >> np as u64 & 1) != 0 {
+        return VNONE;
+    }
+    return b.pool[(t.c + np) as usize];
+}
+
+// Whether instruction `i` of `b` stores 0, a scalar's of at most 8 bytes.
+const fn zero_store(pk: &Package, b: &Body, i: u32) bool {
+    let t = b.insts[i as usize];
+    return t.op == O_STORE && (t.aux & MEM_VOLATILE) == 0 && type_bytes(b.type_of(t.b), pk.ptr_bytes) <= 8 && const_bits(
+        b,
+        t.b,
+    ).unwrap_or(1) == 0;
+}
+
+// From store of 0 `i` of a block that ends before `end`, the stores through its address into `w` (each one, its
+// bytes, whether it stores 0) up to the first instruction that is neither such a store nor a pure operation
+// that cannot trap: no instruction in between reads memory or writes bytes those stores may share. That
+// instruction's index.
+fn zero_window(pk: &Package, b: &Body, i: u32, end: u32, w: &mut Vector<(u32, i64, i64, bool)>) u32 {
+    let a = b.insts[i as usize].a;
+    w.truncate(0);
+    let mut j = i;
+    // Each step reads one instruction of the block.
+    while j < end {
+        let u = b.insts[j as usize];
+        if u.op == O_STORE && (u.aux & MEM_VOLATILE) == 0 && u.a == a {
+            let lo = (u.c as i32) as i64;
+            w.push((j, lo, lo + type_bytes(b.type_of(u.b), pk.ptr_bytes) as i64, zero_store(pk, b, j)));
+        } else if !pure_op(u.op) || tls_addr(pk, b, u) || u.op >= O_SDIV && u.op <= O_UREM {
+            break;
+        }
+        j += 1;
+    }
+    return j;
+}
+
+// The ranges of window `w` (`zero_window`) through address `a` of `b` one fill writes into `out` (start, end,
+// the first of their stores in the block): each range two stores of 0 or more cover without a gap, of at
+// least RUN_FILL bytes, that no other store of the window writes into. With `pairs` (`Package.store_pairs`:
+// the generator joins stores of 8 bytes by pairs), only a range with a store of less than 8 bytes, of at
+// most FILL_INLINE or at least FILL_CALL bytes, at offset 0 or of a slot's address (an address the
+// generators fold, where another base takes one more instruction). Without `inline` (`Package.fill_inline`:
+// a fill is a call at every size), only a range of at least FILL_CALL bytes. `z` scratch: the stores of 0 by offset
+// (biased past the sign) then window index.
+fn fill_ranges(
+    b: &Body,
+    a: Value,
+    pairs: bool,
+    inline: bool,
+    w: &Vector<(u32, i64, i64, bool)>,
+    z: &mut Vector<u64>,
+    out: &mut Vector<(i64, i64, u32)>,
+) {
+    z.truncate(0);
+    out.truncate(0);
+    for x in 0..w.len() {
+        let (_, lo, _, zero) = w[x];
+        if zero {
+            z.push((lo + (1i64 << 31)) as u64 << 32 | x as u64);
+        }
+    }
+    z.sort();
+    let mut s: usize = 0;
+    // Each step takes the stores of one range.
+    while s < z.len() {
+        let (q0, lo, h0, _) = w[(z[s] & 0xFFFFFFFF) as usize];
+        let mut hi = h0;
+        let mut first = q0;
+        let mut e = s + 1;
+        while e < z.len() {
+            let (q, slo, shi, _) = w[(z[e] & 0xFFFFFFFF) as usize];
+            if slo > hi {
+                break;
+            }
+            hi = hi.max(shi);
+            first = first.min(q);
+            e += 1;
+        }
+        let mut crossed = false;
+        let mut small = !pairs;
+        for x in 0..w.len() {
+            let (_, ol, oh, zero) = w[x];
+            crossed = crossed || !zero && ol < hi && oh > lo;
+            small = small || zero && ol >= lo && oh <= hi && oh - ol < 8;
+        }
+        let n = hi - lo;
+        if e - s >= 2 && n >= RUN_FILL && (n <= FILL_INLINE && inline || n >= FILL_CALL || !pairs && inline) && (lo == 0 || !pairs || is_op(
+            b,
+            a,
+            O_SLOTADDR,
+        )) && !crossed && small {
+            out.push((lo, hi, first));
+        }
+        s = e;
+    }
+}
