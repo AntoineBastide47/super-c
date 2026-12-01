@@ -554,6 +554,12 @@ fn unproved_ghost_code_is_an_error() {
         "const fn width(t: u8) u32 {\n    if t == 1 {\n        return 8;\n    }\n    return 64;\n}\nspec fn fits(t: u8) bool {\n    return t >= 1 && t <= 2;\n}\nlemma l(t: u8) requires fits(t) ensures width(t) < 64 {}\n",
         "cannot prove this 'ensures' clause",
     );
+    // `(a - b) / 2^64` truncates to 0 where `a < b`; the cast's own quotient, the floor -1, is another term.
+    b.add(
+        "a wrapping cast's quotient read as a division",
+        "lemma l(a: u64, b: u64)\n    requires a < b\n    ensures ((a as int - b as int) as u64) == 0 || (a as int - b as int) / 18446744073709551616 == -1\n{}\n",
+        "cannot prove this 'ensures' clause",
+    );
     b.add(
         "a division by 2.0 as a product by 0.25",
         "lemma l(v: f64) ensures v != v || (v / 2.0).to_bits() == (v * 0.25).to_bits() {}\n",
@@ -2501,6 +2507,19 @@ fn main() i32 {
 }
 )",
         44,
+    );
+    // A signed range check as one unsigned comparison of wrapping differences: the quotients of the casts
+    // are 0 or 1 (`wrap_facts`), so the linear facts prove it without a search over the bits.
+    b.add(
+        "a signed range check by its wrapping differences",
+        M"(lemma range_signed(x: u64, lo: u64, hi: u64)
+    ensures !(lo as i64 <= hi as i64) || (lo as i64 <= x as i64 && x as i64 <= hi as i64) == (x.wrapping_sub(lo) <= hi.wrapping_sub(lo))
+{}
+fn main() i32 {
+    return 7;
+}
+)",
+        7,
     );
 }
 

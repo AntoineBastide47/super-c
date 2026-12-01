@@ -16745,9 +16745,6 @@ extend<const B: usize> Prover<B> {
         }
     }
 
-    // The facts of cast `r` of an integer `e` to a fixed type of `w` bits (a wrapping operation's, a narrowing
-    // cast's): `e` less the multiple of `2^w` that brings it into the type, `q` the quotient `floor((e + o) / 2^w)` (`o`: 0, or
-    // `2^(w - 1)` for a signed type) with its facts (`quotient`). `q`, NONE for no such cast.
     // Integer `x` (of a fixed width) as `w` bits of signedness `sg`, a wide integer's `as`: itself where the
     // type holds every value of `x`'s, else its value modulo 2^w (`wrap_facts`).
     fn wide_cast(self: &mut Self, pc: &mut Vector<u32>, x: u32, w: u16, sg: bool) u32 {
@@ -16760,6 +16757,13 @@ extend<const B: usize> Prover<B> {
         return r;
     }
 
+    // The facts of cast `r` of an integer `e` to a fixed type of `w` bits (a wrapping operation's, a narrowing
+    // cast's): `e` less the multiple of `2^w` that brings it into the type, `q` the quotient `floor(n / 2^w)`
+    // (`n = e + o`, `o`: 0, or `2^(w - 1)` for a signed type) with its facts (`quotient`). A quotient truncates
+    // toward zero (`T_DIV`, as `Eval` reads it), so the quotient is that of `n + K * 2^w`, never below 0,
+    // less `K`: `K` from the least value of `n`, which the bounds of its atoms give (`lin_bounds`); a cast of
+    // a value without bounds has no facts. The quotient's own bounds come from the same range: 0 or 1 for
+    // a difference of two unsigned words. `q`, NONE for no such cast.
     fn wrap_facts(self: &mut Self, pc: &mut Vector<u32>, r: u32) u32 {
         let t = self.tm.at(r);
         // A wide integer's cast too, up to half the numbers' bits: its quotient times 2^w stays within them.
@@ -16770,24 +16774,94 @@ extend<const B: usize> Prover<B> {
         if self.tm.at(e).op == T_INT {
             return NONE;
         }
+        let p = Num::<B>::one().shl(t.w as usize);
+        let h = pick(t.sg, Num::<B>::one().shl(t.w as usize - 1), Num::<B>::zero());
+        let (elo, ehi) = switch self.lin_bounds(e) {
+            Some(b) => b,
+            None => {
+                return NONE;
+            },
+        };
+        // `n + K * 2^w` from `lo + K * 2^w` to `hi + K * 2^w`: `K` the least that keeps it at least 0.
+        let (lo, hi) = switch (ck(elo.checked_add(&h)), ck(ehi.checked_add(&h))) {
+            (Some(x), Some(y)) => (x, y),
+            _ => {
+                return NONE;
+            },
+        };
+        let k = pick(lo.is_negative(), (Num::<B>::zero() - lo + p - Num::<B>::one()).div_euclid(&p), Num::<B>::zero());
+        let base = switch ck(k.checked_mul(&p)) {
+            Some(x) => x,
+            None => {
+                return NONE;
+            },
+        };
+        let top = switch ck(hi.checked_add(&base)) {
+            Some(x) => x,
+            None => {
+                return NONE;
+            },
+        };
         let o = self.late_on;
         self.late_on = true;
-        let p = Num::<B>::one().shl(t.w as usize);
-        let num = if t.sg {
-            let h = self.tm.int(Num::<B>::one().shl(t.w as usize - 1), W_INT, true);
-            self.tm.arith(T_ADD, e, h, W_INT, true)
-        } else {
-            e
-        };
+        let off = self.tm.int(h + base, W_INT, true);
+        let num = self.tm.arith(T_ADD, e, off, W_INT, true);
         let pv = self.tm.int(p, W_INT, true);
-        let q = self.tm.arith(T_DIV, num, pv, W_INT, true);
-        self.quotient(pc, num, q, p, W_INT, true, true);
+        let q0 = self.tm.arith(T_DIV, num, pv, W_INT, true);
+        self.quotient(pc, num, q0, p, W_INT, true, true);
+        // Its bounds: from `floor((lo + K * 2^w) / 2^w)` to `floor((hi + K * 2^w) / 2^w)`, the integers branch
+        // and bound would otherwise reach through cuts.
+        let ql = self.tm.int((lo + base).div_euclid(&p), W_INT, true);
+        let qh = self.tm.int(top.div_euclid(&p), W_INT, true);
+        let fl = self.tm.cmp(T_LE, ql, q0);
+        let fh = self.tm.cmp(T_LE, q0, qh);
+        let fb = self.tm.and(fl, fh);
+        self.derive(pc, fb, q0);
+        let kv = self.tm.int(k, W_INT, true);
+        let q = self.tm.arith(T_SUB, q0, kv, W_INT, true);
         let qp = self.tm.arith(T_MUL, q, pv, W_INT, true);
         let d = self.tm.arith(T_SUB, e, qp, W_INT, true);
         let eq = self.tm.cmp(T_EQ, r, d);
         self.derive(pc, eq, r);
         self.late_on = o;
         return q;
+    }
+
+    // The least and the greatest value of integer `t` from the bounds of the atoms of its linear form
+    // (`Terms::bounds`): None where an atom has none or a value leaves B bits.
+    fn lin_bounds(self: &Self, t: u32) Option<(Num<B>, Num<B>)> {
+        let mut lin = Vector::<LinTerm<B>>::new();
+        let mut stack = Vector::<LinTerm<B>>::new();
+        let mut k = Num::<B>::zero();
+        if !lin_form(&self.tm, t, Num::<B>::one(), &mut k, &mut lin, &mut stack) {
+            return None;
+        }
+        let (mut lo, mut hi) = (k, k);
+        for j in 0..lin.len() {
+            let (l, h) = switch self.tm.bounds(lin[j].atom) {
+                Some(b) => b,
+                None => {
+                    return None;
+                },
+            };
+            let c = lin[j].c;
+            let (cl, ch) = switch (ck(c.checked_mul(&l)), ck(c.checked_mul(&h))) {
+                (Some(x), Some(y)) => pick(c.is_negative(), (y, x), (x, y)),
+                _ => {
+                    return None;
+                },
+            };
+            switch (ck(lo.checked_add(&cl)), ck(hi.checked_add(&ch))) {
+                (Some(x), Some(y)) => {
+                    lo = x;
+                    hi = y;
+                },
+                _ => {
+                    return None;
+                },
+            }
+        }
+        return Some((lo, hi));
     }
 
     // The fact of remainder `r` of `x` by a constant `c` above 0 where `x` is a multiple of `c` by its form:
