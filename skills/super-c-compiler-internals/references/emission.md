@@ -1,6 +1,4 @@
-# Emission Buffers, Probes and the Output Tree
-
-## Emission Buffers and Probes
+# Emission Buffers and Probes
 
 `CemitOut` holds one geometrically grown buffer per TU (`TuBufs`: `tus[t]` plus
 `tu_incs[t]`, `tu_heads[t][k]` per shard, `tu_tail[t]` and the chunk table
@@ -91,30 +89,7 @@ operation is one branch.
 
 ## Output Tree
 
-`gen_root` defaults to `<root_dir>/build/<profile>/raw`; manifest builds point it into
-their target's profile directory (`<out-dir>/<profile>/raw`). Module paths map to nested directories (`::` → `/`):
-
-```
-<gen_root>/
-  super_rt.h               # C backend header (src/emit/rt_h.spc): libc includes, arithmetic helpers, runtime prototypes
-  std/
-    rt/base.c              # the runtime module (traps, leak tracker, overflow report), as every module
-    rt/libc.c  rt/libm.c   # wasm only: the C library (std/rt/libc.spc, std/rt/libm.spc), units of __units_nobuiltin
-  __sc_fwd.h               # runtime and extern-block includes, dyn/extern declarations, shared by every TU
-  __sc_t/app__Point.h      # one definition header per type: its typedef, definition and layout check
-  app.h  app.c             # per module: .h holds its prototypes and `_ret` typedefs, .c the TU body
-  app__p1.c                # module shards (__p<k>, k from 1): the size policy's count, or the build.toml [shards] override
-  app__inst.c              # generic instances, glue, constants and dyn tables app owns
-                           # (+ app__inst__p<k>.c when the owner's instances need more than one shard)
-  __std/string.h  __std/string.c  # prelude: loaded under the reserved __std:: namespace
-                           # so output never collides with a user std/ directory
-  __sc_registry.c          # ZST sentinels and the reflection registry
-  __sc_manifest            # paths, content hashes, header dependencies, owners, shard counts
-  __sc_shards              # the shard counts this build used; the next build starts from them
-  __ldflags                # one @link flag per line
-  __test_main.c            # the test table and the `main` that calls std/rt/test.spc (--test only)
-```
-
-Dead modules are pruned transitively (scan-live plus everything a kept TU spells symbols
-from), and `prune_orphans` deletes outputs a previous build wrote that this one no
-longer emits.
+For the full emitted directory tree, header ownership, and shard layout, see
+[output-layout.md](output-layout.md) and `super-c-binary`
+([generated-output.md](../../super-c-binary/references/generated-output.md)). Dead modules are
+pruned transitively, and `prune_orphans` removes stale files from prior builds.

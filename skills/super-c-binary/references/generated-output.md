@@ -1,7 +1,5 @@
 # Generated Output
 
-## Generated Output
-
 `super-c build app.spc` writes its tree into `build/<profile>/raw/` (`build/debug/raw/` without
 `--profile`): `PROFILE` makes the emission depend on the profile, so every profile has its own tree,
 per-TU cache, manifest and orphan pruning, and switching profiles never mixes trees. A linking build
@@ -68,12 +66,8 @@ the lock it would rewrite the files the first one reads, which could compile or 
 OS releases the lock when the
 process ends, also by a crash; a transpiler child (`--emit-sub`) runs under its engine's lock.
 
-Parallel analysis (the resolve frontier, the type check, borrow check and always-panics
-item jobs, the emission frontier) is used only when the package holds at least 256 KiB of
-non-prelude source (`Package::analysis_jobs`,
-`loader::PAR_MIN_USER_BYTES`); below that the worker pool costs about as much CPU as the
-serial compile and gains a few milliseconds at most, so small compiles run serially and
-hand their jobserver slots back. The native compile of the modules is parallel either way.
+For detailed C header/shard ownership rules, see `super-c-compiler-internals`
+([output-layout.md](../../super-c-compiler-internals/references/output-layout.md)).
 
 The C tree of `--emit-c` builds with any C compiler and no `-I` flag: compile each C unit `__units`
 lists with the flags of `__cflags`, then link the objects, and an object unit (`__sc_ct.o`) as it is,

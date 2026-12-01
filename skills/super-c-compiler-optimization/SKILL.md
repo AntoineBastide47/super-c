@@ -10,69 +10,40 @@ allowed-tools: Bash Read
 
 - Profile the release or bench binary before selecting a target.
 - Check the build's optimizer (`lir::opt`) before keeping a micro-optimization.
-- Measure the serial benchmark in interleaved A/B runs.
-- Verify byte-identical self-hosting output after structural changes.
+- Measure interleaved A/B runs on cycles and allocations (`Mcyc`/`Kalloc`), never wall-clock ms.
+- Verify the byte-identical two-generation native fixpoint after structural changes.
 
-This skill covers optimizing the **compiler itself**. Generated-code changes can use
-release self-builds or focused temporary benchmarks to measure their effect. Every
-compiler change must preserve the byte-identical two-generation native fixpoint.
-The correctness gate also checks deterministic C emission and native objects across worker counts.
+This skill covers optimizing the **compiler itself**. Every change must preserve the
+byte-identical native fixpoint and deterministic output across worker counts.
 
 ## Hard Contracts
 
-Before any optimization work, understand these non-negotiable constraints:
-
-1. **Byte-identical fixpoint.** Every change must preserve the gen-1 vs gen-2 native
-   binary comparison. A difference is a correctness failure. See
-   [fixpoint.md](references/fixpoint.md) for the verification protocol.
-
-2. **Optimizer gate.** Know which optimizer built the binary, and do not keep a
-   micro-optimization it already performs. The `release` and `bench` profiles build
-   natively: the LIR optimizer (`lir::opt`, super-c-compiler-internals, "LIR") inlines
-   small bodies across modules, numbers values, forwards loads and stores, promotes the
-   loads of private memory one store writes, moves invariant code out of loops and folds
-   constants and branches, expands a `memcmp` of a known count (`memcmp_eq`: at most 32
-   bytes, 64 for an equality), forwards copied arguments (`copied_args`), forwards private-copy loads
-   (`private_load`), and reads a local copy's fields from the copied memory (`copy_fed`); at 2 and 3 it also vectorizes counted loops over slices, and every level's
-   passes and flags are in the binary skill ("Optimization levels and code-generation
-   flags"). If a target shows ~0 samples under the build's optimizer, the optimization will
-   not produce a corpus-level win.
-
-3. **Benchmark protocol.** Measure with `super-c bench --filter=self_compile` (25 rounds
-   of a whole cold native build of the compiler at the release profile with one job, then
-   25 with one job per core, each timed per build phase from setup to link, the backend's
-   lower, optimize and codegen included); `--filter=self_transpile` times the front end
-   and the C emission (`--emit-c`) in 100 serial rounds.
-   Judge on **Mcyc/Kalloc**, not wall-clock ms (clock frequency varies 2.0–3.8 GHz
-   between E/P cores and thermal state); the run prints min/median/p95/sd of every
-   round, and a wide spread means the box was not quiet. First run after a rebuild is
-   a cold outlier. Ignore it. Run 3x interleaved A/B on a quiet machine. A run that
-   reports a compile or link failure exits nonzero and measures nothing.
-   Run the benchmark binary directly (`build/bench-bin`). Judge a build's memory on the lane's
-   "peak memory of one build in a process of its own" line, never on the bench process's final
-   peak RSS (Build memory in [measurement.md](references/measurement.md)).
+1. **Byte-identical fixpoint.** Every change must preserve the gen-1 vs gen-2 native binary
+   comparison. See `super-c-self-hosting`
+   ([fixpoint-verification.md](../super-c-self-hosting/references/fixpoint-verification.md)).
+2. **Optimizer gate.** `release` and `bench` profiles build natively with `lir::opt`
+   (`super-c-compiler-internals` [lir.md](../super-c-compiler-internals/references/lir.md),
+   `super-c-binary` [build-toml.md](../super-c-binary/references/build-toml.md)). Do not keep
+   a micro-optimization that `lir::opt` already performs or that shows ~0 samples under the
+   target profile.
+3. **Benchmark protocol.** Measure with `super-c bench --filter=self_compile` (25 cold native
+   release builds at `--jobs=1` and all cores) or `--filter=self_transpile` (100 serial
+   `--emit-c` rounds). Run `build/bench-bin` directly, discard the first post-rebuild run, run
+   3x interleaved A/B on a quiet machine, judge on **Mcyc/Kalloc**, and judge build memory on
+   the lane's single-build peak memory line ([measurement.md](references/measurement.md)).
 
 ## Rationalizations to Reject
 
-- **"This function looks slow."** Profile it. Intuition is wrong more often than right.
-- **"I'll optimize this loop later."** If it is not hot, do not touch it. If it is hot,
-  fix it now.
-- **"The benchmark is too small to show a difference."** The self-transpile benchmark
-  corpus is the ground truth. Inspect its current size from `bench/` before judging a
-  corpus-scale result.
-- **"The optimizer will fix it."** Check. Profile the build the change targets (the release
-  or bench profile). If its optimizer already optimizes the site, your
-  change is dead weight.
-- **"I'll add parallelism to make it faster."** Serial optimization first. The serial
-  reference pipeline must be fast on its own.
-- **"Allocations don't matter, the allocator is fast."** Every allocation is a cache
-  pollution event. In hot loops, it is the dominant cost.
+- **"This function looks slow."** Profile it first.
+- **"The benchmark is too small."** Check `bench/` corpus size before dismissing a flat result.
+- **"The optimizer will fix it."** Profile the release/bench build and verify.
+- **"I'll add parallelism to make it faster."** Optimize the serial pipeline first.
+- **"Allocations don't matter."** In hot loops, allocation cache churn is often dominant.
 
 ## Reference files
 
-Read only the file the task needs. Section names are kept, so a pointer such as
-"see Header Types" names a heading in one of these files.
+Read only the file the task needs:
 
-- [phases.md](references/phases.md): phases 0 to 6: profile, hotspots and allocations, hot structs, complexity, stack over heap, assembly, compiler-specific work.
-- [measurement.md](references/measurement.md): before starting, the A/B protocol, what to report, whole-build phases, build work count, SIMD baselines, borrow-check probe, instance budget, bench gate.
-- [compiler-patterns.md](references/compiler-patterns.md): optimization patterns proven in this codebase.
+- [phases.md](references/phases.md): phases 0 to 6 (profiling with `samply`, allocation elimination, struct compaction, complexity, assembly inspection, compiler-specific levers).
+- [measurement.md](references/measurement.md): A/B protocol, whole-build phases, build memory, CI work counts, SIMD baselines, probe budgets, and bench gate policy.
+- [compiler-patterns.md](references/compiler-patterns.md): proven Super-C compiler patterns, duplicate-work forms, and measured rejected levers.

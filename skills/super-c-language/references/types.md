@@ -190,6 +190,12 @@ let q: Pair<u8, bool> = Pair { a: 1, b: true };
 let a = Array::<u8, 16>::new();
 ```
 
+An unbounded type parameter **owns** (moves on use, drops on exit/return/`?`/cancellation;
+`*r = v` drops the old value; `T: Copy` makes it copyable; `F: fn(..)` copies, `F: fn move(..)`
+owns; scalar instances emit zero drop code). `for x in arr` consumes an owned array element by
+element and frees unreached elements on `break`/`return`; `for` accepts irrefutable patterns
+(`for (k, v) in ..`, `for mut i in a..b`) and evaluates range bounds once.
+
 A symbolic array length is part of the type: `[T; N]` is a generic argument like any type
 (`W<[T; N]>`), and an instance folds `N` (also `{N * 2}` or `(BITS + 63) / 64` forms) wherever
 the array appears.
@@ -505,6 +511,32 @@ Capture rules:
 - **Borrowed**: the closure meets a plain `F: fn(..)` bound → its `Free` captures are borrowed
   (`&`, or `&mut` when mutated) and the closure owns nothing. The outer binding stays borrowed
   (not moved) while the closure lives. A closure with a `&mut` capture is not `Sync`.
+
+## Interfaces and `@derive`
+
+```superc
+interface Shape {
+    fn area(self: &Self) i32;
+    fn tag(self: &Self) i32 { return 0; }    // default body
+}
+
+extend Circle as Shape {
+    pub fn area(self: &Circle) i32 { return 3 * self.r * self.r; }
+}
+```
+
+- A conformance block defines only members of its interface; put superinterface methods in that
+  superinterface's own conformance block, and helper methods in a plain `extend`.
+- `Self::f()`, `Self::K`, and `Self { .. }` name the implementing type inside an `extend` or
+  interface default body. Interface-qualified calls (`Shape::area(&c)`) infer `Self` from the
+  receiver argument.
+- `@derive(I, J)` on a struct or enum expands to `extend<params> T<params> as I {}` with all
+  generic/lifetime bounds and `@platform`/`@arch`/`@when` gates (not valid on unions). Use
+  `@derive` for every empty conformance ([style.md](style.md)).
+- Prelude defaults for `Clone`, `Default`, `Eq`, `Ord`, `Format`, and `Hash` walk fields or
+  active enum variants (enums must define `clone`/`default` themselves; unions also `eq`/`cmp`;
+  a custom `eq` requires a custom `hash_into`).
+- Bounds check at instantiation (`T: Add<i32, Output = T>`), supporting `where` clauses.
 
 ## Trait Objects (dyn)
 

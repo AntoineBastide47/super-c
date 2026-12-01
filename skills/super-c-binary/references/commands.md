@@ -1,7 +1,5 @@
 # Subcommands
 
-## Subcommands
-
 ### Compile
 
 ```sh
@@ -99,80 +97,37 @@ as its transpile step and links with its own wasm linker.
 
 ### Testing
 
-Always pass `--quiet` (only the failures and the tally print; failed tests replay
-their captured output regardless). Drop it only to watch a passing test's output
-under `--test-no-fork`.
+Always pass `--quiet` unless debugging a passing test under `--test-no-fork`:
 
 ```sh
-super-c test --quiet                   # the standard form: discover tests/**/*.spc, build, run
-super-c test --quiet --filter=parse  # substring match on test name; builds only the matching files
-super-c test --quiet --test-shard=1/4  # one-based CI sharding, balanced by tests/durations.tsv
-super-c test --quiet --test-record-durations  # refresh tests/durations.tsv from this run
-super-c test --test-shard=1/2 --test-durations=tests/durations/<lane>.tsv --test-record-durations=s1.tsv  # CI lane: its weights, this shard's times alone
-super-c test --quiet --test-jobs=8     # bound the fork pool (default: one per core)
-super-c test --quiet --test-timeout=120 # fail a test that runs past 120 s (default 90, 0: none)
+super-c test --quiet                   # discover tests/**/*.spc, build, run
+super-c test --quiet --filter=parse    # build-time and run-time substring match
+super-c test --quiet --test-shard=1/4  # CI sharding balanced by tests/durations.tsv
+super-c test --quiet --test-record-durations
+super-c test --test-shard=1/2 --test-durations=tests/durations/<lane>.tsv --test-record-durations=s1.tsv
+super-c test --quiet --test-jobs=8 --test-timeout=120
 super-c test --test-no-fork            # in-process (for debuggers; should_panic skipped)
-super-c test --quiet app.spc           # one file's @test functions (same --test-* and --filter flags apply)
+super-c test --quiet app.spc           # run one file's @test functions
 ```
 
-Each `@test` function runs in a forked child. `@test_init` provides fixtures;
-`@test(should_panic)` passes only when the body aborts; `@test(timeout = N)` overrides the
-run's `--test-timeout` for one test (the two combine: `@test(should_panic, timeout = 5)`), and a
-test past its timeout fails as timed out with a dump of every thread's stack (super-c-testing,
-"Timeouts"). Each child's output is captured
-and replayed only for failed tests, in a `failures:` section after the run (one header per
-failed test, its output, how the process ended, then the list of failed names).
-`--test-no-fork` captures nothing.
+For `@test` attributes, fixtures, fork isolation, output replay, and sharding details, see
+`super-c-testing`.
 
 ### Benchmarking
 
 ```sh
-super-c bench                # generate a runner over bench/'s @bench fns, build, run
-super-c bench --no-run       # build only (for profiler attachment; binary: build/bench-bin)
-super-c bench --filter=S     # build and run only benchmarks whose name contains S
-super-c command profile      # build then run under samply (if [command.profile] defined)
+super-c bench                # build and run pub @bench fns under bench/
+super-c bench --no-run       # build build/bench-bin only (for profiling)
+super-c bench --filter=S     # build and run only matching benchmarks (avoids cross-lane reachability)
+super-c command profile      # run [command.profile] from build.toml
 ```
 
-`super-c bench` writes an import-only root covering every `.spc` under `bench/` and
-collects the `pub @bench` functions that `@platform` and `@arch` keep for the target
-(`@bench` applies to top-level functions only). `--filter=S` keeps in the generated runner
-only the benchmarks whose name (`<module>::<fn>` without the `bench::` prefix) contains S,
-so only their files build; `build/bench-bin --filter=S` selects among the built ones at
-run time. The generated `main` calls each benchmark directly, never through a fn value
-(`std::testing::bench::Run`). The coroutine and cancellation reachability is package-wide:
-a benchmark that cancels tasks puts cancellation ticks and probes into the code of every
-other benchmark of the binary, so build a profiling or measuring binary with `--filter`. `tests/` and `bench/` sit beside `src/` at the project
-root. A bench file that imports the program's root module links a second `main`
-(duplicate `__sc_user_main`): put the code under benchmark in a module other than the
-root. In this repository a build that includes `simd_baseline` (an unfiltered one too)
-links its prebuilt C kernels: run `sh bench/simd_baseline/kernels.sh` first, see
-`super-c-compiler-optimization`. The generated runner carries the checkout's identity
-(the short commit, `-dirty` when tracked files differ, `unknown` without version
-control) and prints it as `running benchmarks (build <id>)`. The filter is forwarded to the
-bench binary as a run-time argument, so a filtered run never relinks; a filter that
-selects no benchmark exits nonzero, and so does any benchmark that calls
-`bench::fail`. The compiler's own benchmarks (`bench/transpile_bench.spc`, release profile)
-sample wall time, CPU time of every thread, cycles and allocations at the build's own phase boundaries
-(`driver::stats::set_hook`, the backend's sub-boundaries through `mark_sub`), so their phases
-are the build's, plus a lexer-only pass reported as a share of parse. `self_transpile` runs
-100 serial rounds of the transpile step of an emission (`build_system::build::root_transpile`
-with no link: the program's C, as `--emit-c` writes it; one worker, a fresh scratch tree):
-stamp, parse (load, lex and parse), resolve, typecheck, borrowck, checks, prepare, plan,
-render and publish, then one cold build of the compiler through the real build engine (every
-core, caches and emit stamp off) with the engine's phase record; a build or link failure there
-fails the run and keeps the scratch tree. `self_compile` runs 25 rounds of a whole cold native
-build (`build_system::build::manifest_build`, every cache off, a fresh scratch tree) with one
-job, then 25 with one job per core: setup, the same front end, then lower (the declarations and
-the LIR), optimize (the LIR optimizer), codegen (the native objects), publish, sync and link
-(the own linker). Each job count gets its own table: per-phase averages (wall ms, CPU ms, Mcyc,
-Kalloc, MiB, throughput of wall time with a dash under 1 ms, share of wall time), the effective
-GHz and cores in use, the min/median/p95/sd of wall ms, CPU ms and Mcyc, heap requested per
-round, and the peak memory of one more cold build in a process of its own (the compiler the rounds
-linked builds the compiler; `fresh_peak_mib`): the physical footprint on Apple (`time -l`'s peak
-memory footprint), the resident set's high-water mark on Linux (from the child's `SC_BUILD_STATS`
-record), the peak working set on Windows. Then the bench process's peak RSS over every round, which
-also holds what the allocator kept from earlier rounds. `SC_BENCH_OUT=<file>` writes the whole record
-as JSON (schema `"v":3`: the lane in `lane`, one entry per job count in `modes`).
+Always filter profiling/measurement builds (`--filter=self_transpile` or `self_compile`) so
+concurrency cancellation probes do not enter compiler loops; prebuild `bench/simd_baseline`
+with `sh bench/simd_baseline/kernels.sh` before unfiltered or SIMD runs. `SC_BENCH_OUT=<file>`
+writes the JSON bench report (schema `"v":3`). For the full A/B protocol and phase metrics, see
+`super-c-compiler-optimization`
+([measurement.md](../../super-c-compiler-optimization/references/measurement.md)).
 
 ### Gates
 

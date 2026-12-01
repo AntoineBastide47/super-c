@@ -1,7 +1,5 @@
 # Drop Elaboration
 
-## Drop Elaboration
-
 `src/ir/drops.spc`: destruction is a Core IR property. The storage markers the lowerer
 places at every scope exit ARE the lexical drop points; the pass classifies each against
 the move/init dataflow. Five classifications:
@@ -38,42 +36,17 @@ wrapper struct's `.e` when `ptr_wraps`). A local never takes a spelling the gene
 (`CEmit::generated_spelling`: `__` anywhere, `_` and an uppercase letter, `str`, `size_t`, `intN_t`):
 it is spelled `_<id>`.
 
-The emitter spells an integer comparison that the range of an operand's C type decides against a
-constant (`u < 0`, `i8 >= -128`, `u64 <= u64::MAX`, a const-generic bound, a folded array length,
-seen through inlined copies and value-preserving casts) as its result with the operand still
-evaluated, `((void)(x), false)` (`CEmit::cmp_fold`), and only where C compares exact values.
-gcc's and clang's `-Wtype-limits` (in `-Wextra`) reject the tautology otherwise; every other
-comparison keeps its spelling. A constant is every operand C reads as an integer constant
-expression: a literal, a folded count or parameter, `~c`, a cast of a constant (converted to the
-target width as C converts it) and a plain C operator over two constants (`(intptr_t)(~0ULL >>
-1)`; `c_const_op`), evaluated from the constants' values. A named constant item (`isize::MAX`)
-spells its global symbol, which C does not read as a constant. A `const` of a scalar, a
-payload-free enum, `str` or an array of them is a read-only C object: its definition and every
-`extern` declaration say `const` (`CEmit::stat_specs`, `stat_ro`), so the C compiler keeps its
-loads out of the alias analysis (a non-LTO MinGW lexer object: 111 to 62 loads of
-`TOKEN_MAX_LEN`); a constant of any other type (a struct may hold an `UnsafeCell`) and every
-`static mut` stay writable. A literal's exact value comes from
-`Constant::int_value` (`val` holds only the plain decimal case); `arith_fn` reads a constant shift
-count or divisor the same way, so a hex count past the width reaches the checked helper. `Copy` itself is derived in the checker (`tc_copy_marker`, answered in
+`Copy` itself is derived in the checker (`tc_copy_marker`, answered in
 `type_satisfies`); an explicit `extend X as Copy {}` is checked against the derivation
 (`check_copy_conformance`).
 
-Production consumer: the borrow pass (`flow_ir::bc_elaborate`, `src/borrowck/flow_ir.spc`),
-once per kept body, right after that body's analyses: the feature bits (an owning local) or
-`ird::assign_may_schedule` (a store whose projected destination owns through auto-freeing
-storage) decide whether anything can be scheduled; the rest is skipped. Otherwise the
-forest, facts and move/init solution the analyses built (the CFG and the solution are
-built here when a skip left them out) feed `elaborate_into` + `insert_drops(body, &mut
-ElabCtx, forest)`, which rewrites the body with explicit `TM_DROP` terminators; the
-scratch rides in `BorrowCtx.el` and survives across bodies. The keep holds the elaborated
-body (`CoreBody.elaborated`), emission's `DropCtx::apply_drops` elaborates only a body it
-lowered itself (a per-instance re-lowering, a macro wrapper) and does so BEFORE the
-inliner, and the inliner's callees are elaborated bodies: a splice carries the callee's
-drops, flag temps (`TM_DROP.args_start` rebases with the locals) and markers, so no
-ownership analysis ever runs on a merged body. Elaboration runs once per kept lowering;
-instances share it as they share the lowering. A native build whose LIR optimizer runs
-skips this inliner (`DropCtx.lir_inlines`: the LIR inliner inlines) but for a backend file's entry. The
-inliner's callees come from the package's `InlineStore` (`src/ir/inline.spc`): every kept env-free lowering is vetted once
+Production consumer: the borrow pass (`flow_ir::bc_elaborate`, `src/borrowck/flow_ir.spc`)
+elaborates each kept body once right after its analyses (see
+[ownership-analysis.md](ownership-analysis.md)). Emission's `DropCtx::apply_drops` elaborates
+only bodies lowered during emission (per-instance re-lowerings, macro wrappers) before the
+inliner. A native build whose LIR optimizer runs skips the Core IR inliner
+(`DropCtx.lir_inlines`) except for vector backend entries. The inliner's callees come from the
+package's `InlineStore` (`src/ir/inline.spc`): every kept env-free lowering is vetted once
 at the start of `cemit_package` (the size gate reads `CoreBody.inline_size_ok`, recorded
 before the rewrite; an `@always_inline` callee passes it, as std's view `index_range` methods do so
 their guards fold against the caller's facts), and the accepted ones are copied compact; no task

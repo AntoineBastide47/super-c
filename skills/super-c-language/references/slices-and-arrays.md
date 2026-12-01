@@ -1,7 +1,5 @@
 # Slices and Arrays
 
-## Slices and Arrays
-
 ```superc
 fn sum(xs: []i32) i32 {       // []T is a (ptr, len) view
     let mut t = 0;
@@ -17,8 +15,7 @@ the lifetime (`Slice<'a, T>` / `SliceMut<'a, T>`), which binds right after `[]` 
 `mut`, as after `&`. `[]mut T` follows Rust's `&mut [T]`: it is not `Copy`, it moves, reborrows
 and conflicts as a `&mut` does (see Unsafe), and building a view from raw parts or writing its
 `ptr` or `len` needs `unsafe`. A by-value `[]mut T` parameter reaches C as a `restrict` element
-pointer and a length (`types.md`). The compiler's own sources (`src/`, `std/`, `ffi/`) spell the named form
-`Slice<'a, T>` until a release parses the sugar. Arrays coerce to slices; the view borrows the
+pointer and a length (`types.md`). Arrays coerce to slices; the view borrows the
 array like `&a` (`&mut a` for `[]mut`) and never moves it: the array must outlive the view and
 cannot be written, moved or viewed mutably while the view is live. A `[]mut T` coerces to `[]T` (a
 generic `[]T` parameter infers `T` from it); the `[]T` borrows the `[]mut T` shared, and a `[]mut T`

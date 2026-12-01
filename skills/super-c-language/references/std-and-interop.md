@@ -1,62 +1,10 @@
-# C FFI, Testing, Concurrency and std Highlights
+# Standard Library Highlights and Interop Pointers
 
-## C FFI
+## Interop, Testing, and Concurrency
 
-```superc
-extern "C" {
-    type FILE;
-    fn fopen(path: *const char, mode: *const char) *mut FILE;
-    fn fclose(file: *mut FILE) i32;
-}
-
-extern "C" "native.h" {     // discovers native.c beside the .spc file
-    fn native_mix(a: i32, b: i32) i32;
-}
-```
-
-An opaque `type X;` renders as its bare C name, so it must name a type some included
-header actually defines (`FILE` works because stdio.h is auto-included; an invented name
-fails when the `--emit-c` tree compiles). A `struct`, `union` or `enum` in the block is a header
-type: the C type (`struct stat`, `enum color`, or a typedef name through `@import`), with the fields
-the declaration lists and the header's layout, which the build checks field by field; the block
-must name that header. It has no drop glue (see `super-c-ffi`, Header Types). No type of an extern
-block implements `Free`: wrap it in a struct that does. C code comes in as a library (`@link`).
-`@link("m")` declares a library. Variadics work in both directions (`...`, `va_list`,
-`va_start`, `va_arg`, `va_end`); `va_arg` needs `unsafe` (see `super-c-ffi`).
-
-## Testing
-
-```superc
-@test_init
-fn setup() Fx {
-    let mut v = Vector::<i32>::new();
-    v.push(1); v.push(2);
-    return Fx { v: v };
-}
-
-@test
-fn drains(fx: &mut Fx) {
-    let mut s = 0;
-    while let Some(x) = fx.v.pop() { s += x; }
-    assert_eq(s, 3);
-}
-
-@test(should_panic)
-fn rejects_bad() { panic("boom"); }
-
-@test(should_panic, timeout = 5) // a list: should_panic and timeout = N seconds, each at most once
-fn rejects_quickly() { panic("boom"); }
-```
-
-`assert(cond)`, `assert_eq(a, b)`, `assert_ne(a, b)` are compiler builtins that print
-source text, values, and file:line on failure.
-
-## Concurrency
-
-`launch || { .. };` spawns a stackful coroutine on a work-stealing pool. `Arc<T>` for
-shared ownership across threads. `Mutex<T>`, `RwLock<T>`, `Channel<T>`, atomics, and
-`parallel::range`/`each`/`reduce` for data parallelism. `Send`/`Sync` marker interfaces
-enforced at spawn boundaries.
+- **C FFI (`extern "C"`, header types, `@link`, `str`/NUL, variadics, `bindgen`):** see `super-c-ffi`.
+- **Testing (`@test`, `@test_init`/`@test_free`, `assert_eq`, runner):** see `super-c-testing` and `super-c-test-design`.
+- **Concurrency (`launch`, coroutines, `Arc`, `Mutex`, `Channel`, `select`, `parallel for`):** see `super-c-concurrency`.
 
 ## Standard Library Highlights
 
@@ -90,7 +38,7 @@ enforced at spawn boundaries.
 | `std::crypto::secret` | `Secret<T>`, a value constant-time code computes on without revealing it by its timing, and its branch-free operations; the processor's SHA-256, SHA-512 and SHA-3 instructions over secret words, `@trusted` with the vendor's pseudocode (basics.md, Constant-Time Code) |
 | `std::crypto::sha256` | `sha256` (FIPS 180-4, proved, constant-time) with the processor's SHA-256 instructions where the machine has them (arm64 FEAT_SHA256, x86-64 SHA-NI with SSE4.1; proved equal to the standard's rounds), `sha256_portable` without them: one digest. Also `mlkem`, `chacha20`, `poly1305`, `chacha20poly1305`, `x25519` |
 | `std::crypto::sha512` | `sha512` (FIPS 180-4, proved, constant-time) with the processor's SHA-512 instructions where the machine has them (arm64 FEAT_SHA512, x86-64 SHA512, `cpu::Feature::Sha512ni`; proved equal to the standard's rounds), `sha512_portable` without them: one digest |
-| `std::crypto::sha3` | `sha3_256`, `sha3_512`, `shake128`, `shake256` (FIPS 202, proved, constant-time); the permutation `keccak_f1600` (Keccak-f[1600], spec `keccak_f`) with arm64's SHA-3 instructions (`eor3`, `rax1`, `xar`, `bcax`) where the machine has FEAT_SHA3, `keccak_f1600_portable` without them, for other Keccak primitives. The hashes take the instructions too. On some cores the instructions are slower than the scalar rounds (Neoverse N2: 0.57 against 0.48 µs per permutation), where a caller may take `keccak_f1600_portable` |
+| `std::crypto::sha3` | `sha3_256`, `sha3_512`, `shake128`, `shake256` (FIPS 202, proved, constant-time); `keccak_f1600` (spec `keccak_f`) uses arm64 FEAT_SHA3 where available, with `keccak_f1600_portable` for cores where scalar rounds are faster |
 | `std::hash::crc` | `crc32c` (CRC-32C, continued from a previous value) with x86-64 SSE4.2 `crc32` or arm64 `crc32c` where the machine has them, else a table |
 | `std::hash::keyed` | `KeyedHash` (SipHash-1-3 under a 128-bit key from `with_key` or the process's entropy, `random`), `SipHasher13`, `SipHasher24`: the builder for maps whose keys come from untrusted input |
 | `std::platform::*` | std's internal operating-system layer (files, paths, clocks, entropy, memory, threads, processes, environment, signals, sockets, libraries): unstable, for std and projects with `std_internals = true` |

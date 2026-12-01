@@ -13,18 +13,13 @@ allowed-tools: Bash Read
 - Use `@platform` for target selection and keep generated C portable.
 - Format changed `.spc` files with `super-c fmt`.
 
-Super-C is a statically-typed systems language that compiles to native code, and to readable
-C11 with `--emit-c`. It pairs a modern frontend (RAII, borrow checking, generics, closures,
-compile-time evaluation, coroutines) with C's portability and performance model.
-
-Source files use the `.spc` extension. The canonical formatter is `super-c fmt` (Wadler,
-width 120, 4-space indent). Treat its output as authoritative.
+Super-C is a statically-typed systems language compiling to native code (and readable C11 with
+`--emit-c`). Source files use `.spc`; the canonical formatter is `super-c fmt` (Wadler, width
+120, 4-space indent).
 
 ## Rust Habits and the Super-C Form
 
-Super-C takes ideas from Rust but is not compatible with it and never will be. The compiler
-does not accept Rust syntax and its diagnostics never mention it. Write the Super-C form from
-the start:
+Super-C is not Rust-compatible. Write the Super-C form from the start:
 
 | Rust habit | Super-C form |
 |------------|--------------|
@@ -33,56 +28,37 @@ the start:
 | `trait Shape { .. }` | `interface Shape { .. }` |
 | `impl Shape for Circle { .. }` | `extend Circle as Shape { .. }` (not `extend Circle: Shape`) |
 | `impl Circle { .. }` | `extend Circle { .. }` |
-| `#[derive(Clone, Eq)]`, an empty `impl I for T {}` | `@derive(Clone, Eq)` on the declaration; never an empty `extend T as I {}` |
+| `#[derive(Clone, Eq)]`, empty `impl I for T {}` | `@derive(Clone, Eq)` on the declaration; never an empty `extend T as I {}` |
 | `#[test]`, `#[inline]` | `@test`, `@inline` |
-| `match x { .. }` | `switch x { .. }`, as a statement or a value |
+| `match x { .. }` | `switch x { .. }`, as a statement or value |
 | `[4]i32` | `[i32; 4]` |
 | `&[T]`, `&mut [T]` | `[]T`, `[]mut T` |
-| `a.len()`, `a.as_slice()` on `[T; N]` | the length is `N`; pass `a` where a `[]T` is expected: `sum(a)` |
-| `v.as_slice()` on a `Vector` | `&v` converts to `[]T` at a call: `sum(&v)` |
+| `a.len()`, `a.as_slice()` on `[T; N]` | length is `N`; pass `a` directly where `[]T` is expected (`sum(a)`) |
+| `v.as_slice()` on `Vector` | `&v` converts to `[]T` at a call (`sum(&v)`) |
 | `for x in xs.iter() { .. *x .. }` | `for x in xs { .. x .. }`: each element by value |
-| `&str`, `s.as_bytes()` | `str` (a view, passed by value), `s.byte_at(i)`, `s.bytes()` |
+| `&str`, `s.as_bytes()` | `str` (view, passed by value), `s.byte_at(i)`, `s.bytes()` |
 | `String::from("x")` | `String::from_str("x")` |
 | `Vec<T>`, `vec![..]` | `Vector<T>`, `Vector::<T>::new()` and `push` (no macros) |
 | `println!("{}", x)` | `println("{}", x)` |
 | `use a::b;`, `mod m;` | `import a::b;`, `import a::b as c;`, `import a as *;`; a file is a module |
-| `static X: T = v;` | `const X: T = v;`; `static mut X: T = v;` for a mutable global, accessed in `unsafe` |
-| `let y = x as i64;` for a lossless widening | `let y: i64 = x;`: the lint rejects the unnecessary cast |
-| `let h = thread::spawn(..)` | `launch || { .. };`, a statement that gives no handle |
-
-## Quick Reference
-
-See [types.md](references/types.md) for the full type system reference (scalars, structs,
-enums, pattern types, generics, closures, trait objects, slices, arrays, tuples, pointers, references).
-
-See [operations.md](references/operations.md) for the normative result of every scalar,
-conversion, float, pointer, atomic and control operation (wraps, traps, defined value, or
-undefined), identical at compile time and at run time.
-
-See [style.md](references/style.md) for naming conventions, file organization, comment
-rules, and the formatting contract.
-
-See [inference.md](references/inference.md) for the local type-inference rules: literal
-defaults, safe-conversion ranks, branch joins, generic-argument evidence, const generic
-solving, closures, and overload ambiguity.
-
-See [simd.md](references/simd.md) for the vector and mask types `Simd<T, N>` and `Mask<N>`:
-their rules, layout, lane access, mask operations and diagnostics, and for CPU features,
-`@target_feature`, the `@simd_impl` backend files, run-time detection and `detect::dispatch`, and
-the architecture modules `std::simd::x86`, `std::simd::aarch64` and `std::simd::wasm`.
+| `static X: T = v;` | `const X: T = v;`; `static mut X: T = v;` for mutable globals (`unsafe`) |
+| `let y = x as i64;` (lossless widening) | `let y: i64 = x;` (lint rejects unnecessary cast) |
+| `let h = thread::spawn(..)` | `launch || { .. };` (statement, no handle) |
 
 ## Reference files
 
-Read only the file the task needs. Section names are kept, so a pointer such as
-"see Header Types" names a heading in one of these files.
+Read only the file the task needs:
 
-- [basics.md](references/basics.md): bindings and mutability, functions, contracts, ghost code and specifications (`forall`, `old`, `Seq`), constant-time code (`Secret`, `@constant_time`), structs and methods, enums and pattern matching.
-- [ownership.md](references/ownership.md): ownership and RAII, references and borrowing, unsafe.
-- [heap-proofs.md](references/heap-proofs.md): proved heap ownership: allocator blocks and their holders, memory invariants, counted shares (`rc_share`, `@counter` fields), handoffs (`pre_of`), static invariants.
-- [generics.md](references/generics.md): generics, closures, interfaces and @derive.
-- [modules.md](references/modules.md): import forms, module paths, visibility.
-- [slices-and-arrays.md](references/slices-and-arrays.md): []T views and [T; N] arrays.
-- [compile-time.md](references/compile-time.md): const evaluation, build constants, @platform and @when.
-- [attributes.md](references/attributes.md): the attribute table, branch hints, unsafe placement, module-level assembly.
-- [std-and-interop.md](references/std-and-interop.md): short forms of C FFI, tests, concurrency, and the standard library.
-- [migration.md](references/migration.md): the Super-C name of each common contract, by its names in other languages.
+- [basics.md](references/basics.md): bindings, mutability, functions, contracts, ghost code and specs (`forall`, `old`, `Seq`), constant-time code (`Secret`, `@constant_time`), structs, enums, pattern matching.
+- [types.md](references/types.md): full type system (scalars, structs, enums, pattern types, generics, interfaces, `@derive`, closures, `dyn`, tuples, unions, aliases).
+- [ownership.md](references/ownership.md): ownership and RAII, references and borrowing, `unsafe`.
+- [heap-proofs.md](references/heap-proofs.md): proved heap ownership (`owns`, memory invariants, `@counter` counted shares, `pre_of` handoffs, static invariants).
+- [operations.md](references/operations.md): normative semantics of integer, float, conversion, pointer, atomic, and control operations.
+- [inference.md](references/inference.md): local type inference, literal defaults, safe conversions, branch joins, generic/const inference, closures, overloads.
+- [slices-and-arrays.md](references/slices-and-arrays.md): `[]T` / `[]mut T` views and `[T; N]` arrays.
+- [modules.md](references/modules.md): import forms, directory modules, visibility (`pub(module)`, `pub(package)`).
+- [compile-time.md](references/compile-time.md): `const fn`, compile-time evaluation, build constants, `@platform`, `@arch`, `@when`.
+- [attributes.md](references/attributes.md): attribute table, branch hints, `@unsafe` placement, module-level assembly.
+- [simd.md](references/simd.md): `Simd<T, N>`, `Mask<N>`, lane/mask/math/matrix ops, `@target_feature`, `detect::dispatch`, architecture modules.
+- [style.md](references/style.md): naming, file layout, methods, formatting, buffer loops, imports, platform code.
+- [std-and-interop.md](references/std-and-interop.md): standard library highlights and pointers to FFI, testing, and concurrency skills.

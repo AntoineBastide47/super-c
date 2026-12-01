@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Validate Super-C skill references and report skills affected by source changes."""
+"""Validate Super-C skill references, authoring rules, and changed-file impact."""
 
 from __future__ import annotations
 
@@ -18,8 +18,11 @@ LINK_RE = re.compile(r"\[[^]]+\]\(([^)]+)\)")
 FLAG_RE = re.compile(r"(?<![A-Za-z0-9_,])--[a-z][a-z0-9-]*")
 ENV_RE = re.compile(r"\bSC_[A-Z0-9_]+\b")
 ATTRIBUTE_RE = re.compile(r"(?<![A-Za-z0-9_])@[a-z][a-z0-9_.]*(?:\([^\n)]*\))?")
-# Flags of other tools the binary skill shows in their own command lines: samply's `--rate`,
-# wasmtime's `--argv0`.
+DATE_RE = re.compile(r"\b202[0-9]-[0-9]{2}\b")
+DOUBLED_HEADING_RE = re.compile(r"^# (.+)\n\n## \1$", re.M)
+MAX_LINE_LEN = 2000
+
+# Flags of other tools the binary skill shows in their own command lines.
 EXTERNAL_FLAGS = {"--rate", "--argv0", "--strip-all", "--in-process", "--show-sdk-path", "--icf"}
 
 SKILL_BY_PREFIX = {
@@ -30,15 +33,20 @@ SKILL_BY_PREFIX = {
     "src/ast/": "super-c-compiler-internals",
     "src/hir/": "super-c-compiler-internals",
     "src/ir/": "super-c-compiler-internals",
+    "src/lir/": "super-c-compiler-internals",
     "src/emit/": "super-c-compiler-internals",
     "src/borrowck/": "super-c-compiler-internals",
+    "src/prove/": "super-c-compiler-internals",
     "src/typechecker/": "super-c-language",
     "src/target/": "super-c-targets",
     "src/link/": "super-c-targets",
     "src/codegen/": "super-c-targets",
     "std/parallel/": "super-c-concurrency",
+    "std/platform/": "super-c-targets",
     "std/": "super-c-language",
     "ffi/": "super-c-ffi",
+    "bench/": "super-c-compiler-optimization",
+    "ci/": "super-c-self-hosting",
     "tests/": "super-c-testing",
     "skills/": "super-c-skill-maintenance",
 }
@@ -93,7 +101,6 @@ def check_source_references(errors: list[str]) -> None:
                 continue
             if match.group(1).endswith("/X.spc"):
                 continue
-            # A `.c` or `.h` file the compiler emits for a module (`std/rt/base.c` of `std/rt/base.spc`).
             if match.group(1).endswith((".c", ".h")) and (ROOT / match.group(1)).with_suffix(".spc").exists():
                 continue
             path = ROOT / match.group(1)
@@ -142,10 +149,47 @@ def check_claims(errors: list[str]) -> None:
         errors.append(f"super-c-language: documented attribute is absent from source: {attribute}")
 
     internals = skill_text("super-c-compiler-internals")
-    required_symbols = ("run_package", "platform_filter", "hir::lower_module", "cemit_package")
+    required_symbols = ("run_package", "platform_filter", "lower_module", "cemit_package")
     for symbol in required_symbols:
-        if symbol not in source and symbol not in internals:
-            errors.append(f"super-c-compiler-internals: missing pipeline symbol: {symbol}")
+        if symbol not in source or symbol not in internals:
+            errors.append(f"super-c-compiler-internals: missing pipeline symbol in source or docs: {symbol}")
+
+
+def check_authoring_rules(errors: list[str]) -> None:
+    for doc in markdown_files():
+        rel = doc.relative_to(ROOT)
+        text = doc.read_text(encoding="utf-8")
+
+        if DOUBLED_HEADING_RE.search(text):
+            errors.append(f"{rel}: doubled title heading (# Title followed by ## Title)")
+
+        for lineno, line in enumerate(text.splitlines(), 1):
+            if len(line) > MAX_LINE_LEN:
+                errors.append(
+                    f"{rel}:{lineno}: line length {len(line)} exceeds {MAX_LINE_LEN} chars (split wall of text)"
+                )
+            if DATE_RE.search(line):
+                errors.append(f"{rel}:{lineno}: hardcoded calendar date found (use git tag or remove)")
+            if "see Header Types" in line and doc.parent.name not in ("super-c-ffi", "skills", "super-c-skill-maintenance"):
+                errors.append(f"{rel}:{lineno}: stray 'see Header Types' boilerplate")
+
+    for skill_dir in sorted(p for p in SKILLS.iterdir() if p.is_dir() and p.name.startswith("super-c-")):
+        skill_md = skill_dir / "SKILL.md"
+        refs_dir = skill_dir / "references"
+        if not skill_md.exists() or not refs_dir.exists():
+            continue
+        skill_body = skill_md.read_text(encoding="utf-8")
+        for ref in sorted(refs_dir.glob("*.md")):
+            needle = f"references/{ref.name}"
+            if needle not in skill_body:
+                errors.append(f"{skill_md.relative_to(ROOT)}: unindexed reference file {needle}")
+
+    tracked = git("ls-files", "skills").splitlines()
+    for path in tracked:
+        if (ROOT / path).exists() and (
+            path.endswith((".pyc", ".DS_Store")) or "__pycache__" in path.split("/")
+        ):
+            errors.append(f"skills: tracked build/OS artifact must be removed: {path}")
 
 
 def check_tag(errors: list[str], expected_tag: str | None) -> None:
@@ -185,12 +229,15 @@ def report() -> None:
     print("Skills that need review after the current diff:\n")
     reasons = {
         "super-c-binary": "Review CLI flags, environment variables, manifest behavior, and LSP capabilities.",
-        "super-c-compiler-internals": "Review pipeline order, IR records, freeze rules, and emitted output invariants.",
-        "super-c-language": "Review syntax, type rules, ownership, standard-library contracts, and attributes.",
-        "super-c-testing": "Review test discovery, fixture lifecycle, isolation, and leak behavior.",
+        "super-c-compiler-internals": "Review pipeline order, IR records, freeze rules, and reusable analyses.",
+        "super-c-compiler-optimization": "Review profiling protocol, measurement commands, and optimization patterns.",
+        "super-c-concurrency": "Review scheduler, synchronization, Send/Sync, cancellation, and concurrency tests.",
         "super-c-ffi": "Review extern syntax, C symbols, headers, ownership, and link behavior.",
-        "super-c-concurrency": "Review scheduler, synchronization, Send/Sync, and shutdown behavior.",
-        "super-c-skill-maintenance": "Review documentation links, source references, and the declared verification tag.",
+        "super-c-language": "Review syntax, type rules, ownership, standard-library contracts, and attributes.",
+        "super-c-self-hosting": "Review fixpoint contract, bootstrap sequence, and platform quirks.",
+        "super-c-skill-maintenance": "Review documentation links, source references, authoring rules, and verification tag.",
+        "super-c-targets": "Review target table, platform layer, code generator, object writers, and linkers.",
+        "super-c-testing": "Review test discovery, fixture lifecycle, isolation, leak checks, and test-design rules.",
     }
     for skill in sorted(affected):
         print(f"- {skill}")
@@ -209,6 +256,7 @@ def main() -> int:
     check_links(errors)
     check_source_references(errors)
     check_claims(errors)
+    check_authoring_rules(errors)
     check_tag(errors, args.tag)
     if args.report:
         report()

@@ -1,7 +1,5 @@
 # build.toml
 
-## build.toml
-
 The manifest file configures any Super-C project, not just the compiler.
 
 ```toml
@@ -199,160 +197,37 @@ host. Absent: long double conversions (`%Lf` fails), and `fork`, `execvp`, `pipe
 
 ### CPU features
 
-A CPU feature lets the compiler select instructions of an instruction-set extension. It
-never changes a program's results: a vector operation gives the same lanes and the same
-traps with and without it. The table is `src/ir/cpu_features.spc` (`CPU_FEATURES`), mirrored
-by `std::cpu::Feature`; the C flag column is what the C tree of `--emit-c` compiles with:
+A CPU feature selects instruction-set extensions without changing program results. The
+authoritative feature table lives in `src/ir/cpu_features.spc` (`CPU_FEATURES`, mirrored by
+`std::cpu::Feature`):
+- **x86_64:** baseline `sse2` (plus platform defaults on macOS/iOS/Android); psABI levels
+  `x86-64`, `x86-64-v2`, `x86-64-v3`, `x86-64-v4`; extensions including `avx`, `avx2`, `fma`,
+  `bmi1`/`bmi2`, `avx512*`, `aes`, `sha`, `sha512` (`Feature::Sha512ni`), `avx10.1`/`10.2`.
+- **aarch64:** baseline `neon` (`apple-m1` features on macOS, `apple-a7` on iOS); extensions
+  including `fp16`, `dotprod`, `rdm`, `i8mm`, `bf16`, `aes`, `sha2`, `sha3`, `sha512`
+  (`Feature::Sha512`), `crc`, `lse`, `rcpc`, `cssc`, `sve`/`sve2`, `sme`/`sme2`.
+- **wasm32:** `simd128`, `relaxed-simd` (implies `simd128`).
 
-| Name | Instruction set | Implies | C flag | Default |
-|------|-----------------|---------|--------|---------|
-| `simd128` | wasm32 | | `-msimd128` | off |
-| `relaxed-simd` | wasm32 | `simd128` | `-mrelaxed-simd` | off |
-| `sse2` | x86_64 | | | always on |
-| `sse3` | x86_64 | `sse2` | `-msse3` | macOS, iOS, Android |
-| `ssse3` | x86_64 | `sse3` | `-mssse3` | macOS, iOS, Android |
-| `sse4.1` | x86_64 | `ssse3` | `-msse4.1` | Android |
-| `sse4.2` | x86_64 | `sse4.1`, `popcnt` | `-msse4.2` | Android |
-| `popcnt` | x86_64 | | `-mpopcnt` | Android |
-| `cx16` | x86_64 | | `-mcx16` | macOS, iOS, Android |
-| `lahf-sahf` | x86_64 | | `-msahf` | macOS, iOS |
-| `avx` | x86_64 | `sse4.2` | `-mavx` | off |
-| `avx2` | x86_64 | `avx` | `-mavx2` | off |
-| `fma` | x86_64 | `avx` | `-mfma` | off |
-| `bmi1` | x86_64 | | `-mbmi` | off |
-| `bmi2` | x86_64 | | `-mbmi2` | off |
-| `f16c` | x86_64 | `avx` | `-mf16c` | off |
-| `lzcnt` | x86_64 | | `-mlzcnt` | off |
-| `movbe` | x86_64 | | `-mmovbe` | off |
-| `avx512f` | x86_64 | `avx2`, `fma`, `f16c` | `-mavx512f` | off |
-| `avx512bw`, `avx512cd`, `avx512dq`, `avx512vl` | x86_64 | `avx512f` | `-m<name>` | off |
-| `avx512vbmi`, `avx512vbmi2`, `avx512bitalg`, `avx512fp16` | x86_64 | `avx512bw` | `-m<name>` | off |
-| `avx512vpopcntdq`, `avx512vnni` | x86_64 | `avx512f` | `-m<name>` | off |
-| `gfni` | x86_64 | `sse2` | `-mgfni` | off |
-| `vaes` | x86_64 | `avx2`, `aes` | `-mvaes` | off |
-| `vpclmulqdq` | x86_64 | `avx`, `pclmulqdq` | `-mvpclmulqdq` | off |
-| `aes` | x86_64 | `sse2` | `-maes` | off |
-| `pclmulqdq` | x86_64 | `sse2` | `-mpclmul` | off |
-| `sha` | x86_64 | `sse2` | `-msha` | off |
-| `sha512` | x86_64 | `avx2` | `-msha512` | off |
-| `amx-tile` | x86_64 | | `-mamx-tile` | off |
-| `amx-int8` | x86_64 | `amx-tile` | `-mamx-int8` | off |
-| `avx10.1` | x86_64 | `x86-64-v4`, `avx512vbmi` to `avx512fp16` | `-mavx10.1` | off |
-| `avx10.2` | x86_64 | `avx10.1` | `-mavx10.2` | off |
-| `neon` | aarch64 | | | always on |
-| `fp16` | aarch64 | `neon`, `rdm` | `+fp16` | macOS |
-| `dotprod` | aarch64 | `neon`, `rdm` | `+dotprod` | macOS |
-| `rdm` | aarch64 | `neon`, `crc`, `lse` | (Armv8.1-A) | macOS |
-| `i8mm` | aarch64 | `neon`, `rdm` | `+i8mm` | off |
-| `bf16` | aarch64 | `neon`, `rdm` | `+bf16` | off |
-| `aes` | aarch64 | `neon` | `+aes` | macOS, iOS |
-| `pmull` | aarch64 | `neon`, `aes` | `+aes` | macOS, iOS |
-| `sha2` | aarch64 | `neon` | `+sha2` | macOS, iOS |
-| `sha3` | aarch64 | `neon`, `rdm`, `sha2` | `+sha3` | macOS |
-| `sha512` | aarch64 | `neon`, `sha2` | `+sha3` | macOS |
-| `crc` | aarch64 | | `+crc` | macOS |
-| `lse` | aarch64 | | `+lse` | macOS |
-| `rcpc` | aarch64 | `neon`, `rdm` | `+rcpc` | macOS |
-| `cssc` | aarch64 | `neon`, `rdm` | `+cssc` | off |
-| `sve` | aarch64 | `fp16`, `rdm` | `+sve` | off |
-| `sve2` | aarch64 | `sve` | `+sve2` | off |
-| `sme` | aarch64 | `neon`, `rdm` | `+sme` | off |
-| `sme2` | aarch64 | `sme` | `+sme2` | off |
-| `sme-f64f64` | aarch64 | `sme` | `+sme-f64f64` | off |
-
-Two instruction sets share the name `sha512`: arm64's is `cpu::Feature::Sha512`, x86-64's
-`cpu::Feature::Sha512ni`.
-
-The x86_64 baseline is `sse2` and, by platform, what the table's last column names (macOS and
-the iOS simulator: `core2`, which every C compiler for them assumes; Android: its ABI). The x86-64 psABI levels
-name sets: `x86-64` the baseline, `x86-64-v2` adds `sse3` to `lahf-sahf`, `x86-64-v3` adds `avx`
-to `movbe`, `x86-64-v4` adds `avx512f`, `avx512bw`, `avx512cd`, `avx512dq` and `avx512vl`. A
-feature list item may be a level name (x86_64 only; a build.toml list skips it on another
-instruction set), and `--target-cpu=L` (`-march=L`) or the build.toml key `target-cpu = "L"` puts a level before
-every feature list (the flag replaces the key, and the last flag wins; another name is an error, and
-so is the flag on another instruction set, which the key skips). The C tree of an x86_64 build always
-names its level, never the C compiler's default (Ubuntu 26.04's GCC defaults to `x86-64-v3`): its C
-flags are `-march=x86-64-vN` for the highest level the set holds, else `-march=x86-64`, and then the
-`-m` flag of each feature beyond that level, the platform baseline's included (macOS: `-msse3 -mssse3
--mcx16 -msahf`), in table order.
-
-The aarch64 baseline depends on the platform: macOS has every feature of Apple clang's default
-CPU (`apple-m1`, the oldest Apple silicon Mac); iOS those of its default CPU (`apple-a7`, which
-the iOS 13 floor still allows); Linux, Android and Windows `neon` alone. `sve` (which `sve2`
-implies) keeps vectors at NEON's 16 bytes and runs masked loads and stores through SVE predicates:
-the vectorizer's masked last iterations and masked accesses whose mask is a lane comparison
-(super-c-compiler-internals `references/lir.md`); no macOS or iOS build takes them (no Apple core
-has them). `sme`, `sme2` and `sme-f64f64` are detected (Apple M4 and later, Armv9.2 cores) and
-select C kernels that enter streaming mode themselves; no vector operation uses them, and outside
-streaming mode an SME core may lack SVE (Apple M4 and M5), so a build that enables them must not
-let the C compiler use SVE (GCC's `+sme` implies `+sve2`). A feature whose flag raises the architecture implies the Armv8.1-A features that
-architecture brings (`rdm`, `crc`, `lse`), so the set names what the C compiler enables. The
-features beyond the baseline make one C flag:
-on macOS `-mcpu=apple-m1+<f>...`; elsewhere `-march=` the lowest architecture whose assembler
-and intrinsics take them all (`armv8.2-a` for `fp16`, `dotprod`, `i8mm`, `bf16`, `sha3`,
-`sve`, which only Armv8.2 cores have; `armv8.1-a` for `rdm`, whose intrinsics Clang guards
-with Armv8.1; else `armv8-a`), then each enabled extension that architecture lacks (Armv8.1-A
-has `rdm`, `lse` and `crc`). GCC 13 with binutils 2.40 rejects `+dotprod`, `+i8mm` and `+sha3`
-on `armv8-a`, and `+rdm` (it spells `+rdma`).
-
-A build starts from its instruction set's baseline (the rows that are always on), applies
-the build.toml `target-features` list (a profile's list replaces the build-level one), then
-the `--target-feature=L` list (repeated flags join in order). Each list item is `+name` or
-`name` (enable) or `-name` (disable), applied in order; the implications close the set
-after the last item. An unknown name is an error before anything builds ("unknown target
-feature 'avx2' for wasm32; the wasm32 features are: simd128, relaxed-simd"), and so is a
-baseline feature disabled ("target feature 'sse2' is part of every x86_64 build"; "target
-feature 'dotprod' is part of every aarch64 build for macos"). A
-build.toml list may name features of several instruction sets: a build skips the others';
-on the command line another instruction set's feature is an error ("no target feature
-'neon' for wasm32; .."). The set is part of the emit stamp, of the per-unit cache key and of the
-native record's key (a changed set emits and compiles every module again), puts each enabled feature's
-C flag in the C tree's `__cflags`, and selects the instructions the native generators may use and the
-`@simd_impl` entries the vector planner may use; a
-build with no feature loads no backend file. A function with `@target_feature` is callable only from a build, or a function, that
-holds its features.
+Application order: target baseline -> `build.toml` `target-cpu` / `--target-cpu=L` (`-march=L`)
+-> `target-features` (profile replaces build-level) -> `--target-feature=L` (`+name`/`-name`,
+repeated flags join in order) -> implication closure. Disabling a baseline feature or passing
+another ISA's feature on the CLI is an error (manifest lists skip other ISAs' features). The
+closed feature set keys the emit stamp, TU cache, and native object record.
 
 ```sh
 super-c build --target=wasm --target-feature=+simd128
-super-c build --target=wasm --target-feature=+relaxed-simd   # simd128 too
 super-c build --target-feature=+i8mm,+bf16
 super-c build --target-cpu=x86-64-v3
-super-c build --target-feature=x86-64-v2,+avx2               # x86-64-v2, avx and avx2
+super-c build --target-feature=x86-64-v2,+avx2
 ```
 
-On AVX-512 the vector planner prefers 256-bit entries: `--simd-width=512` or the build.toml key
-`simd-width = 512` lets it use 512-bit ones (the width is part of the emit stamp). A function's
-`@target_feature` adds its features to the build's set for that function and the functions with
-vector code it calls: its code may use them, the planner
-serves its vector operations from the entries that set holds, and, when the set holds entries the
-build's does not, a call of a function with vector code that states no features runs a copy of it
-compiled with the same set (`<symbol>__fs<hex>`,
-in the callee module's instance file), whose calls do the same.
-
-On x86_64 each function with vector code and no features of its own (one that holds a vector value, or
-calls a small vector function inside a loop) also gets a copy per level of
-`--simd-dispatch=L` (build.toml `simd-dispatch`; a comma list of `x86-64-v2` .. `x86-64-v4`, default
-`x86-64-v3` in a profile at opt-level 2 or more, `off` at 0 or 1 (`debug`, `test`: the copies make
-the compile of vector code longer) and in a script build without `--profile`;
-levels the build's set holds skipped; `off` for none), and opens with a check: when the CPU has a
-level's features, it calls that level's copy, the highest first (`__sc_simd_lvl()`: the
-detector's answer, read once per TU of the C tree; in a native build a byte a constructor sets before
-`main`, 0 (no copy) until then). A copy calls copies, so one check runs where code without the
-features enters vector code; a build at a level above the list makes none. The level list is part
-of the emit stamp. `SC_SIMD_LEVEL=<k>` (a test switch) sets the level the checks read.
-
-The same levels give the native code's scalar copies: on x86_64 a function where the level's scalar
-instructions (POPCNT, LZCNT, BMI1, FMA) save one instruction in eight of a loop, or of a small body, gets
-a copy per level, chosen by the same byte; on Linux arm64 the target's own levels apply whatever the
-list names (LSE and RCPC, then CSSC too, read from HWCAP at start-up) for atomics, bit counts and
-trailing zeros. A native Linux arm64 build without `sve` also tests SVE at start-up (HWCAP_SVE into
-the byte `__sc_sve`): a vector loop of 8 lanes or more runs the elements its vectors leave as one
-SVE-predicated iteration where the CPU has it, the scalar loop elsewhere, with no copy of the function. `--simd-dispatch=off` and opt-level 0 or 1 make none of these. On Windows arm64 (a C tree) the
-atomics go through compiler-rt's helpers (`-moutline-atomics` in `__cflags`), which pick LSE by the CPU,
-unless the build has `+lse`.
-
-`std::cpu::detect` reads the features of the machine a program runs on (`ffi/sc_cpu.spc`), with
-the build's set included: a program can choose code at run time, never a result.
+- `--simd-width=256|512` (`simd-width`): preferred AVX-512 width (default 256).
+- `--simd-dispatch=L|off` (`simd-dispatch`): x86_64 run-time vector and scalar copy levels
+  (default `x86-64-v3` at `opt-level >= 2`, `off` at 0/1 or profile-less script builds); `off`
+  also disables Linux arm64 LSE/RCPC/CSSC copies and start-up SVE tail dispatch.
+- For `@target_feature`, `@simd_impl`, `std::cpu::detect`, and lowering-planner details, see
+  `super-c-language` ([simd.md](../../super-c-language/references/simd.md)) and
+  `super-c-compiler-internals` ([simd-backends.md](../../super-c-compiler-internals/references/simd-backends.md)).
 
 ### Common flags
 

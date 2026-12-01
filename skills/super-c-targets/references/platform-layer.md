@@ -11,6 +11,15 @@ The operating system enters through std, gated by `@platform(...)` on the `OSES`
 | Compiler routines | `std/rt/builtins.spc` | 128-bit division, conversions and multiplication where the C library lacks them |
 | SIMD | `std/simd/backend/` | the vector operations of an instruction set (`Isa.simd_backend` names the file) |
 
+The runtime keeps a per-thread cache of freed blocks up to 4096 bytes (`lk_cache_give`, `lk_cache_take`
+in `std/rt/base.spc`, whose comment holds the size classes and bounds). Only std's `Global::dealloc`
+feeds it, through `sc_lk_free_sized` (the block's size is known there); a C `free` never does. A cached
+block carries a mark in its second word, so a free of a block already in a cache stops the program with
+a double-free report; every path out of a cache (a take, the thread's exit through a pthread key or an
+FLS callback) clears the mark first, since the C allocator may hand the address out again with that
+word untouched (the Windows heap does). `sc_lk_cache_hold` turns the cache off while
+`std::testing::bench_sys` counts allocations; wasm has none.
+
 ## Porting std to a new OS
 
 1. Every `std/platform/` module compiles for the new name: add it to the `@platform` gate of the

@@ -1,7 +1,5 @@
 # Attributes
 
-## Attributes
-
 | Attribute | Effect |
 |-----------|--------|
 | `@inline` | Suggest inlining |
@@ -83,8 +81,7 @@ for x in xs {
 
 Use a hint where the branch is predictable and its taken side is rare: an error or slow path, a
 new minimum in a scan. There it also stops the compiler from turning the branch into selects,
-which chain each iteration to the previous one: Apple clang does this to the loop above without
-the hint (3.06 ns per element on an M5 Pro, 0.55 with it). A wrong hint costs the mispredicted
+which chain each iteration to the previous one. A wrong hint costs the mispredicted
 side; leave unpredictable branches unhinted.
 
 ### Unsafe Placement

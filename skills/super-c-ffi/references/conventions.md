@@ -105,22 +105,14 @@ still folds to the one instruction at `-O1` and above.
 
 ## Platform C Pitfalls
 
-The build reads the C headers with `-std=c11 -D_POSIX_C_SOURCE=200809L -D_XOPEN_SOURCE=700`
-(`push_c_env`: POSIX 2008 with the XSI extension, which declares `realpath` on glibc and
-wasi-libc) and `-funsigned-char`; the C tree of `--emit-c` compiles with the same flags, plus
-`-ffp-contract=off -Werror=incompatible-pointer-types` and the libm `-fno-builtin-<f>` set
-(`LIBM_AS_WRITTEN` in `src/driver/emit.spc`: `sin(x)` is a libm call, never a constant fold or a
-`sincos`). Windows also gets `-D_WIN32_WINNT=0x0A00` (`push_c_env` in `src/driver/util.spc`):
-the Windows 10 API level on every mingw toolchain. MSYS2 defaults to it; llvm-mingw defaults to
-Windows 7, whose headers hide the Windows 8 functions the runtime calls.
+Header parsing and `--emit-c` builds use `push_c_env` (`-std=c11 -D_POSIX_C_SOURCE=200809L
+-D_XOPEN_SOURCE=700 -funsigned-char`, plus `-D_WIN32_WINNT=0x0A00` on Windows; see
+`super-c-binary` [generated-output.md](../../super-c-binary/references/generated-output.md)):
 
-- macOS: strict `_POSIX_C_SOURCE` breaks `<sys/sysctl.h>`, `<libproc.h>` and
-  `<malloc/malloc.h>`, hides `struct rusage_info_v4` and names `struct rusage`'s counters
-  `ru_opaque`. std/platform/process.spc and std/testing/bench_sys.spc bind such functions in blocks without a
-  header (each gets a prototype from its Super-C declaration) and mirrors the hidden records as
-  Super-C structs with the header's layout.
-- Windows (mingw) fakes POSIX. `stat().st_ino` is 0, so a dev+ino identity test matches
-  unrelated files (std/platform/fs.spc uses `GetFileInformationByHandle`). Files and stdio
-  default to text mode: CRLF breaks `\`-continued macros and byte framing, so open with
-  `"wb"` and set stdio binary. `tmpfile()` writes to the drive root: use `GetTempPathA`
-  (`%TEMP%`) and `fopen(.., "wb")`. There is no `open_memstream`.
+- **macOS:** strict `_POSIX_C_SOURCE` breaks `<sys/sysctl.h>`, `<libproc.h>`, and
+  `<malloc/malloc.h>` and hides `struct rusage_info_v4`. `std/platform/process.spc` and
+  `std/testing/bench_sys.spc` bind these in headerless `extern "C"` blocks with mirrored
+  structs.
+- **Windows (mingw):** see `super-c-self-hosting`
+  ([bootstrap.md](../../super-c-self-hosting/references/bootstrap.md), Windows (mingw)) for
+  POSIX emulation quirks (`st_ino`, text mode, `tmpfile`, `abort`).

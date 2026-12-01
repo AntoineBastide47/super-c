@@ -1,7 +1,5 @@
 # Pipeline Overview
 
-## Pipeline Overview
-
 The compiler lowers Super-C through Core IR to LIR, optimizes LIR, emits native objects,
 and links them with its own linker. `--emit-c` selects readable C11 output instead.
 Stages operate on per-module data within a shared `Package`. The production pipeline

@@ -1,7 +1,5 @@
 # CTFE (Compile-Time Function Evaluation)
 
-## CTFE (Compile-Time Function Evaluation)
-
 `src/ir/interp.spc` is the Core IR interpreter, the only evaluator (the AST-based one
 was deleted). It serves typechecker folds (array lengths, const args, static_assert,
 `const`/`static mut` initializers, the constant-trap scan), `const`/`static` emission,

@@ -44,7 +44,4 @@ interface members take the visibility of their declaration; a conformance (`exte
 associated constant is at most as visible as its type. A signature, field type, alias target or bound of an item
 visible beyond its file names no type less visible than the item ("'T' is less visible than the pub item that names
 it"); an associated type has its interface's visibility. A call that lowering synthesizes (format sugar, `launch`)
-reaches its target whatever its level. The levels are source rules: `pub(module)`, `pub(package)` and `pub` emit the
-same C.
-[migration.md](migration.md) maps the levels and the std contracts to their Go, Rust, Odin and C++
-names.
+reaches its target whatever its level. The levels are source rules: `pub(module)`, `pub(package)` and `pub` emit the same C.

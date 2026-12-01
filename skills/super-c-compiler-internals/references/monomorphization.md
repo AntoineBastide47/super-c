@@ -1,7 +1,5 @@
 # Monomorphization
 
-## Monomorphization
-
 Full monomorphization is the only generic backend.
 
 - **During typecheck:** each module records the concrete generic instantiations its checked

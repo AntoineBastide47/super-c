@@ -57,90 +57,31 @@ that way re-contends even when a cancellation landed after the claim (the reques
 taken at its next cancellation point, this loop's next park included). Giving the wait
 up there left every waiter queued behind it parked for good; the test
 `a_cancel_after_the_wake_claim_passes_the_release_on` pins the window with one busy
-worker.
-
-Measured lock decisions (`std/parallel/sync.spc`):
-
-- Lost acquisitions count against `MUTEX_LOSSES`, not `MUTEX_SPIN`: charged to the spin
-  budget, they made contended channels park too early.
-- `MUTEX_SPIN_QUEUED` at 32 instead of 128 cost channel_mpmc 9.5% and channel_cap64 7.6%.
-- `MUTEX_SPIN` at 32 instead of 256 cost mpmc 92% and section_64 75%; at 0, mpmc 129%.
-- The arm64 spin hint is `isb` (`sc_rt_cpu_relax`). `yield` at the same spin time cost
-  section_0 31% and mixed_callers 36%: it is a no-op on Apple cores, so the loop polls
-  the line many times more.
-- The lock word is inline in `Mutex<T>`: one allocation fewer per lock for +0.4 ns on
-  mutex_uncontended (not false sharing: padding changed nothing).
-- The channel_mpmc residual (39% in `raw_mutex_lock_slow` on one state lock) is accepted:
-  `select` needs one lock per channel, and a shorter spin only buys parks (0.724
-  contended locks against 0.011 parks per message).
+worker. The arm64 spin hint is `isb` (`sc_rt_cpu_relax`); `Mutex<T>` keeps its lock word
+inline (no per-lock heap allocation).
 
 Parking an OS thread retains a little: on POSIX, one parker (a mutex, a condvar and a
 flag) per thread that has parked at least once, held for that thread's life so a waker
 can always reach it, plus a fixed bucket table. Windows parks through `WaitOnAddress`
 and retains nothing. Wait records themselves live in the parking frame and are not
 retained; `sc_rt_parked()` counts them, so a test can wait until its plain threads are
-asleep (zero on Windows, which keeps no records; pool workers sleep elsewhere). The bucket
-table (`sc_rt_lot_bucket` in `ffi/sc_runtime.spc`) is a fixed power of two, each bucket aligned.
-Bucket count did not matter (one bucket against sixteen for sixteen locks measured the
-same), and padding each mutex to a line is the wrong trade: `Mutex<i64>` is 16 bytes.
+asleep (zero on Windows, which keeps no records; pool workers sleep elsewhere).
 
-Method calls auto-deref through the guard (`guard.push(42)`); deref-assignment goes
-through `.get_mut()` (`*guard.get_mut() = v`; plain `*guard = v` is rejected), and any
-mutation needs a `mut` guard binding:
-
-```superc
-let data = Arc::<Mutex<Vector<i32>>>::new(Mutex::<Vector<i32>>::new(Vector::<i32>::new()));
-
-launch || {
-    let mut guard = data.get().lock();   // Arc exposes its value via .get() (no deref)
-    guard.push(42);                      // auto-derefs to &mut Vector<i32>
-};   // guard drops -> mutex released
-```
-
-(Imports: `std::parallel::arc`, `std::parallel::sync`, `std::parallel::runtime`;
-aliased or glob, e.g. `import std::parallel::sync as *;`.)
+For `Mutex`, `RwLock`, `Channel`, `WaitGroup`, `Condvar`, and `Arc` API syntax, see
+[primitives.md](primitives.md).
 
 ## Channels
 
-```superc
-let ch = Channel::<i32>::bounded(16);      // backpressure at 16; unbounded() = none
-let tx = ch.sender();                       // cloneable Sender<i32>
-let rx = ch.receiver();                     // cloneable Receiver<i32>
-
-launch || {
-    let _ = tx.send(42);                    // returns SendResult<i32>
-};
-
-while let Some(val) = rx.recv() {           // Option<T>: None once closed and drained
-    process(val);
-}
-```
-
-- `bounded(n)` / `unbounded()` return a `Channel<T>` value; handles come from
-  `.sender()` / `.receiver()` and are cloneable.
-- A borrow sent into a channel is stored in it: the channel, its senders and its receivers hold
-  it, so a `Channel<&i32>` and its handles cannot outlive what was sent. A `Mutex<&T>` and its
-  guards hold what is stored through them the same way.
-- `send` and `try_send` return `SendResult<T>` (the value comes back on a closed or full
-  channel); `recv` returns `Option<T>`, `try_recv` and the timed forms likewise.
-- Timed/batch forms: `send_timeout`, `send_deadline`, `recv_timeout`, `recv_deadline`,
-  `send_batch`, `recv_batch`. `Sender::close` closes explicitly; the channel also closes
-  when the last handle of either side drops.
-- Import: `import std::parallel::channel as chan;` (or `as *` for unqualified names).
-
-**A channel is one allocation.** The handle count, the state lock, the ring state, both
-wait queues and the ring itself live in one block that the last handle out releases;
-handles are counted atomically like an `Arc`. An unbounded channel starts on that inline
-ring and moves to a heap ring when it outgrows it (doubling); a heap ring halves again when
-fewer than a quarter of its slots are in use and it holds more than 16, so a drained burst
-gives its memory back. A zero-sized payload has no ring at all. Waits allocate nothing; only
-an unbounded channel's ring growth or shrink allocates.
-
-**Batches wake what they can use.** `send_batch` and `recv_batch` take the lock once per
-run and then wake at most as many waiters as the run delivered items or freed slots,
-rather than broadcasting: each item admits one waiter, and any further wake would only
-queue again. A batch that hits a closed channel, loses its last peer or is cancelled
-leaves its remainder in the caller's vector, in the original order.
+For channel construction and method signatures, see [primitives.md](primitives.md). Semantic
+contracts:
+- A borrow sent into a channel is stored in it: the channel, its senders, and its receivers
+  hold it, so a `Channel<&i32>` cannot outlive what was sent (same for `Mutex<&T>`).
+- **One allocation:** handle count, state lock, ring state, wait queues, and inline ring live
+  in one block freed by the last handle; unbounded channels move to a doubling heap ring on
+  growth and halve below 25% occupancy above 16 slots. ZST payloads use no ring.
+- **Batches wake what they can use:** `send_batch` and `recv_batch` acquire the lock once and
+  wake at most as many waiters as items delivered or slots freed; any remainder stays in order
+  in the caller's vector.
 
 ## select
 

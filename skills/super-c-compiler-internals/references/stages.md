@@ -508,8 +508,11 @@ its `main` hands to `atexit`, which reads the counters' registry (`Lower::count_
 (filter, shards balanced by recorded durations), runs each in its own process (POSIX: a fork
 pool; Windows: the binary again with `--run-one`), enforces the timeouts, and reports.
 
-## 13. C Compilation
+## 13. LIR Optimization, Native Objects, and Linking
 
-External `cc` invocation over the emitted tree plus `$(cat __ldflags)`. Incremental,
-parallel, content-fingerprinted, longest-job-first; the window is bounded by the same
-`--jobs` count.
+In a linking build (the default): `lir_stage` optimizes LIR (`opt-level > 0`), runs the
+constant-time check (`lir::ct`), and writes per-TU held records. Native backends
+(`src/target/a64gen.spc`, `x64gen.spc`, `wasmgen.spc`) compile objects in parallel under
+`--jobs`, reusing unchanged objects by content key (`__sc_native_keys`), and the compiler's
+own linker (`src/link/`) links the executable or library. No C compiler runs. With `--emit-c`,
+the build stops after writing the C tree (`__units`, `__cflags`, `__ldflags`).

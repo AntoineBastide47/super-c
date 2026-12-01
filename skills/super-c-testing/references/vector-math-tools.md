@@ -1,6 +1,4 @@
-# The vector math tools
-
-## The vector math tools
+# The Vector Math Tools
 
 `tools/simd_math` is one project with three binaries (one root: imports cannot cross project
 roots): `simd-math-gen` (`gen.spc`), `simd-math-check` (`check.spc`) and `simd-math-bench`

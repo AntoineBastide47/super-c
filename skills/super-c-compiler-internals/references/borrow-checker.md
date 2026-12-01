@@ -1,7 +1,5 @@
 # Borrow Checker
 
-## Borrow Checker
-
 `src/borrowck/borrowck.spc` is a pipeline stage of its own, run after the whole package
 is typed. It **extends `TypeChecker`** (same state, helpers, and diagnostics) rather
 than defining a new context. Two layers:

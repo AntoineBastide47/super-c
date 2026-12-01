@@ -76,12 +76,6 @@ reject is too: until the release that accepts it, std writes a form both accept.
 ships in the same commit as the parser: an old `fmt` deletes syntax it does not know. Until
 step 4, tests embed the new syntax only inside string literals.
 
-The visibility levels `pub(module)` and `pub(package)` and the implicit directory imports are such new syntax: until
-a release parses them, `std/` and `src/` write `pub` and import each file of a directory (`std::platform` items
-are `pub`, documented as unstable), and tests use the new forms only inside string literals. The release after
-that turns every `std::platform` item into `pub(package)`; the compiler's `build.toml` already sets
-`std_internals = true`.
-
 ## Runtime Helpers Called by std
 
 No hand-written C sits beside std or ffi. The runtime every program links is Super-C,

@@ -1,24 +1,21 @@
 # Fixpoint Verification Protocol
 
-The clean-room protocol for verifying the byte-identical two-generation fixpoint.
-`sh ci/gate.sh` runs it (and, with generation two, the one-worker versus every-core
-identity check under each `SC_TASK_DELAY` seed of `ci/contract.sh`: emitted tree, type
-table, item index digest and diagnostics) as part of the correctness gate; the steps
-below are the manual form.
+Clean-room protocol for verifying the byte-identical two-generation fixpoint.
+`sh ci/gate.sh` runs the full contract (`sh ci/gate.sh --core` skips `check.sh` and profile
+builds), including one-worker versus every-core identity checks under each `SC_TASK_DELAY`
+seed (`ci/contract.sh`).
 
-The gate keeps the per-TU cache on and excludes the files in `CONTRACT_NONDET_FILES`
-(`.tu_cache`, `.opt_cache`) from every tree comparison (`same_tree` in `ci/gate.sh`). It excludes nothing
-else and normalizes nothing: both generations build in one checkout, so the
-files with absolute paths are identical. The manual form
-below disables every cache and compares the two binaries.
+The gate keeps the per-TU cache on and excludes only `CONTRACT_NONDET_FILES` (`.tu_cache`,
+`.opt_cache`) in `same_tree`. The manual form below disables all caches and compares the two
+binaries directly.
 
-Emission hashes include paths. Both generations must use the same source, output,
-standard-library, and FFI paths. Place the bootstrap binary beside the copied `std/`
-and `ffi/` directories so executable-relative library lookup stays consistent.
+Both generations must use the same source, output, `std/`, and `ffi/` paths. Place the
+bootstrap binary beside the copied `std/` and `ffi/` directories so executable-relative library
+lookup stays identical.
 
 ## Steps
 
-Run from the repository root with a rebuilt `./super-c`.
+Run from the repository root with a rebuilt `./super-c`:
 
 ```sh
 set -eu
@@ -38,34 +35,33 @@ rm -rf "$fix_dir/build"
 cmp "$fix_dir/gen1-bin" "$fix_dir/build/test/super-c"
 ```
 
-The binaries must be identical. For the additional worker-count checks of C trees,
-native objects, type tables, item indexes and diagnostics, run `sh ci/gate.sh --core`.
-To compile a C tree, use `ci/cc_tree.sh`, never a command over every `.c` file: a pack
-or unity file includes its members, so compiling every file defines those members twice, and
-wasm32's C library units (`__units_nobuiltin`) need `-fno-builtin`.
+For fast local C-tree diffs between optimization steps, compare `<out-dir>/<profile>/raw`
+from two compilers run in the same checkout with `--jobs=1` and every core
+(`SC_NO_CACHE=1 SC_NO_TU_CACHE=1`); the emitted tree does not depend on `--out-dir`.
 
-## Absolute Paths in the Emitted Tree
+To compile an emitted C tree (`--emit-c`), use `ci/cc_tree.sh`, never a loop over every `.c`
+file: pack/unity files include their members, and wasm32's `__units_nobuiltin` need
+`-fno-builtin`.
 
-`__sc_fwd.h` embeds absolute include paths, `__sc_manifest` records their hashes, and every std TU that spells an assertion
-location embeds the absolute std path (for example `__std/int__inst.c`). A bootstrap binary
-outside the temporary tree can select a different `std/` and `ffi/` even when the source
-and output paths match. Correct the library selection and repeat from clean output
-trees; do not normalize or exclude these files. Never compare trees from two checkouts:
-run both compilers in one tree (see the optimization skill's `references/fixpoint.md`).
+## Paths in the Emitted Tree
+
+Include paths in `__sc_fwd.h` are relative when the included file and the tree lie below the
+working directory, and absolute otherwise (`include_name`); `__sc_manifest` hashes follow them.
+Every std TU that spells an assertion location also embeds the std path. A bootstrap binary
+outside the temporary tree can pick a different `std/` and `ffi/`. Run both generations inside
+one tree with matching library roots; never normalize or exclude path diffs.
 
 ## Do Not Trust the Cache
 
-Disable build-record, emit-stamp, and per-TU caches for both generations with the three
-environment variables above. Start each generation without a `build/` directory.
-`touch` does not invalidate content-hash caches.
+Disable build-record, emit-stamp, and per-TU caches with the three variables above, and start
+each generation without a `build/` directory. `touch` does not invalidate content-hash caches.
 
-The per-TU cache header hashes the running compiler's content (`header_hash` in
-`src/driver/tuc.spc`, through `compiler_id`). Gen-1 and gen-2 are different binaries, so
-even a fresh cache file differs between generations.
-`SC_NO_TU_CACHE=1` prevents that file from being written; deleting it after emission
-would hide a difference instead of checking the complete output tree.
+The per-TU cache header hashes the running compiler (`header_hash` in `src/driver/tuc.spc`,
+`compiler_id` in `src/driver/util.spc`), and `.opt_cache` hashes optimizer settings, so both
+differ between gen-1 and gen-2 by construction. Setting `SC_NO_TU_CACHE=1` prevents writing
+them so the diff needs no exclusions.
 
-## Common Breakages
+## Common Breakages and Prevention
 
 | Symptom | Cause |
 |---------|-------|
@@ -73,7 +69,12 @@ would hide a difference instead of checking the complete output tree.
 | Different interning IDs | New interning entries from changed code |
 | Missing or extra function | Dead code elimination changed |
 | Different constant values | Compile-time evaluation order dependency |
-| Whole-tree diff from a path change | Trees emitted at different paths (see above) |
-| Different absolute include paths | Compilers selected different library roots |
-| Only `.tu_cache` or `.opt_cache` differs | Per-TU caching was not disabled |
-| `super_rt.h` static assertion on `CHAR_MIN` | `-funsigned-char` is missing from the C compile |
+| Different line/column in emitted comments | Formatter or emitter position tracking changed |
+| Path-only diffs in `__sc_fwd.h`, `__sc_manifest` | Compilers selected different `std/`/`ffi/` roots outside cwd |
+| Only `.tu_cache` or `.opt_cache` differs | Per-TU cache not disabled or excluded |
+| `super_rt.h` static assertion on `CHAR_MIN` | `-funsigned-char` missing from C compile |
+
+Prevention:
+- Never leak hash map iteration order into emitted output; use sorted or insertion-order iteration.
+- Prefilter in-place without reordering so interning and emit order stay identical.
+- Run the full fixpoint gate once after the complete change; use focused checks while editing.

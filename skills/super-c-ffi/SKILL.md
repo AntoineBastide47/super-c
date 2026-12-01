@@ -36,8 +36,7 @@ symbols with no wrapper or mangling.
 
 ## Reference files
 
-Read only the file the task needs. Section names are kept, so a pointer such as
-"see Header Types" names a heading in one of these files.
+Read only the file the task needs:
 
 - [bindings.md](references/bindings.md): basic bindings, header bindings, C libraries, link flags.
 - [types.md](references/types.md): opaque types, @layout, @value, header types, field order, header constants, C integer widths, macro objects, thread-locals, pointers to arrays.

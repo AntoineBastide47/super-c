@@ -233,7 +233,7 @@ the single largest waste before the keep existed.
 ## Duplicate Analysis and Work
 
 Duplicate computation recurs in this compiler; per-body lowering above was one case. The
-procedure that prevents it is in `super-c-task-discipline` section 10; the facts each phase
+procedure that prevents it is in `super-c-task-discipline` section 7; the facts each phase
 holds are in the analysis inventory (`super-c-compiler-internals`,
 [analyses.md](../../super-c-compiler-internals/references/analyses.md)). Look for these forms
 when you write, review, or audit a phase:
@@ -251,21 +251,13 @@ when you write, review, or audit a phase:
 
 ## What to Avoid
 
-- **Blanket memoization.** A memo whose probe cost exceeds the recomputation cost is a
-  net loss.
-- **Hash map for small N.** Below ~16 elements, linear scan on a flat array beats a hash
-  map (the constant factor of hashing dominates).
-- **Premature SIMD.** Let the vectorizer (`-fvectorize`, `lir::loops`) take counted loops over
-  slices. Only hand-write SIMD if the profiler shows it left a hot loop scalar and you understand
-  why.
-- **Loops over raw pointers or `Vector` fields.** Their buffers may overlap, so the vectorized loop
-  keeps a run-time check (or stays scalar). Write the loop over views (`[]mut T` and `[]T`, a helper
-  of view parameters) or use `copy_from_slice` and `fill` (`super-c-language`, references/style.md,
-  Loops Over Buffers). No `@owned` in the compiler or `std`.
-- **Parallelism as a substitute for serial efficiency.** Optimize the serial path first.
-  A parallel version of a slow algorithm is still slow.
-- **Speculative prefetch.** Modern CPUs have hardware prefetchers that handle sequential
-  and strided access. Manual prefetch is almost never a win in compiler workloads.
+- **Blanket memoization:** never memoize when probe cost exceeds recomputation cost.
+- **Premature hand-written SIMD:** let the LIR vectorizer (`-fvectorize`, `lir::loops`) take
+  counted slice loops first; hand-write `std::simd` only when `SC_VEC_REPORT=1` and profiling
+  prove it cannot.
+- **Loops over raw pointers or `Vector` fields:** pass views (`[]mut T`, `[]T`) or use
+  `copy_from_slice`/`fill` (`super-c-language`, `references/style.md`, Loops Over Buffers) so
+  the vectorizer needs no overlap check. No `@owned` in the compiler or `std` loop parameters.
 
 ### Rejected levers
 

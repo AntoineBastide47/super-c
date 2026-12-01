@@ -39,13 +39,12 @@ marker. The runtime module is loaded conditionally: programs without `launch` pa
 
 ## Reference files
 
-Read only the file the task needs. Section names are kept, so a pointer such as
-"see Header Types" names a heading in one of these files.
+Read only the file the task needs:
 
 - [coroutines.md](references/coroutines.md): stackful coroutines, the scheduler, Send and Sync.
 - [sync-and-channels.md](references/sync-and-channels.md): Mutex, RwLock, atomics, channels, select.
 - [data-parallelism.md](references/data-parallelism.md): parallel range, each, reduce, inline for.
 - [io-and-blocking.md](references/io-and-blocking.md): async I/O and blocking calls.
-- [diagnostics.md](references/diagnostics.md): task diagnostics, hunting races and hangs, measuring the runtime.
+- [diagnostics.md](references/diagnostics.md): task diagnostics, deterministic concurrency tests, hunting races/hangs, measuring the runtime.
 - [cancellation.md](references/cancellation.md): cancellation sources and groups, shutdown.
-- [primitives.md](references/primitives.md): the API of atomics, locks and the other primitives.
+- [primitives.md](references/primitives.md): API reference for atomics, threads, Arc, locks, channels, WaitGroup, and Condvar.

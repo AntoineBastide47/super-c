@@ -35,6 +35,10 @@ pointer (`unsafe *p = v`, also into an element `p[i]`) frees nothing: it may wri
 uninitialized storage. To replace an initialized value there, store through a reference
 (`*unsafe &mut *p = v`).
 
+A by-value `self` method cannot be called through a reference to an owning value (`r.consume()` with
+`r: &mut String`): "cannot move a Free value out of a reference to call a by-value 'self' method (it
+would be freed twice)". Call it on the owner, or take `&self`.
+
 A by-value pattern cannot move an owning part out of a value whose type has a user `free`
 (`switch v { W { s } => .. }` for `extend W as Free`): "cannot move a part out of a value whose
 type implements Free: its 'free' would not run; bind by reference or move the whole value". A

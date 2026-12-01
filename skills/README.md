@@ -3,7 +3,7 @@
 The skills in this directory are the operational documentation for the Super-C
 compiler and language.
 
-Verified against git tag: `v0.15.11`
+Verified against git tag: `v0.17.38`
 
 ## Precedence
 
@@ -18,13 +18,45 @@ correct.
 
 ## Skill layout
 
-- `SKILL.md` contains routing, hard constraints, and the agent checklist.
-- `references/` contains focused procedures and domain detail.
+- `SKILL.md` contains routing, hard constraints, the agent checklist, and an index
+  of every file in `references/`.
+- `references/` contains focused procedures, contracts, and file pointers.
 - `scripts/` contains deterministic validation or analysis tools.
 
 Read only the selected skill and the references needed for the task. The compiler
 source is authoritative for volatile details such as flags, environment variables,
-pipeline order, and file paths.
+pipeline order, and internal helper names.
+
+## Skill authoring rules
+
+Every edit to a skill or reference must obey these rules:
+
+1. **Routing over transcription.** State contracts, invariants, and where to look
+   in source. Do not transcribe private helper names, internal struct fields, or
+   per-pass implementation trivia into prose; point to the `.spc` file so readers
+   inspect current code with `git grep`.
+2. **One canonical owner per fact.** State each rule, command, table, or platform
+   quirk once in its owning skill and link to it from other skills. Do not repeat
+   rules already in `AGENTS.md`, and do not copy large tables that live in source
+   (`src/ir/cpu_features.spc`, `src/target/table.spc`).
+3. **No walls of text or bloated table cells.** Keep every line and table cell
+   short (under 2,000 characters; `validate_skills.py` enforces this). Move
+   multi-sentence explanations out of table cells into headed subsections.
+4. **Current behavior only.** Do not keep historical PR logs, before/after
+   benchmark tables, superseded design histories, single-machine timing numbers,
+   calendar dates (`202x-xx`), or "until a release" notes once the feature ships.
+   State the current rule or threshold as a fact, or give the command that measures it.
+5. **Super-C specific only.** Omit generic CS textbook advice (big-O, stack vs
+   heap, keep functions small) and cross-language comparison tables (Go, Odin, C++).
+6. **File placement discipline.** Put each fact in the file its title names. Do
+   not park unrelated CI, WASI, or emitter notes inside another topic's reference.
+7. **Clean structure and artifacts.** Index every `references/*.md` file in its
+   `SKILL.md`. Do not double headings (`# Title` immediately followed by
+   `## Title`). Do not copy cross-skill boilerplate (such as `"see Header Types"`
+   outside `super-c-ffi`). Never commit `.pyc`, `__pycache__`, or `.DS_Store` files.
+8. **No plan or phase references.** Skills and references contain no plan or
+   phase labels ("plan v2", "the plan's gate", "Phase-3"). Driver phase names
+   (`plan`, `borrowck`, `render`) and the optimization skill's numbered steps stay.
 
 ## Update policy
 
@@ -32,18 +64,9 @@ Use git tags instead of dates for documentation baselines. Update the verificati
 after a release tag changes the documented behavior. Do not record untagged commits as
 verification baselines.
 
-Keep stable contracts separate from current implementation details. Replace exact
-counts and historical dates with commands or source references that produce current
-values.
-
-Skills and their references contain no plan or phase references ("plan v2", "the plan's
-gate", "Phase-3"): state the design fact, the threshold as a number, the decision as a
-fact. Driver phase identifiers (`plan`, `borrowck`, `render`) and the optimization
-skill's numbered steps are identifiers and stay.
-
 Every change to compiler, language, build, standard-library, or tooling behavior must
-end with a stale-skill review. The review must name the affected skill, section, stale
-claim, and corrected claim. If no skill is stale, say so.
+end with a stale-skill review (`super-c-skill-maintenance`). The review must name the
+affected skill, section, stale claim, and corrected claim. If no skill is stale, say so.
 
 ## Validation
 
@@ -57,8 +80,9 @@ Use `--report` to map changed source files to skills that require review. Use
 `--tag TAG` to validate the declared documentation baseline.
 
 The validator checks local links, source references, documented CLI flags,
-environment variables, attributes, pipeline symbols, and the declared git tag. It
-does not replace code review.
+environment variables, attributes, pipeline symbols, the declared git tag,
+reference indexing, line length limits, doubled headings, calendar dates, stray
+boilerplate, and tracked bytecode artifacts. It does not replace code review.
 
 ## Agent checklist
 
@@ -66,7 +90,6 @@ does not replace code review.
 - Read only the linked references required by the task.
 - Treat source as authoritative when a volatile claim differs.
 - Preserve the self-hosting fixpoint for compiler changes.
-- Run the focused validation required by the selected skill.
 - Review the diff for stale skills before handoff.
-- After a skill edit, run `grep -rnE 'plan v|v2/|the plan|Phase-' skills/` and remove
-  every plan or phase reference it finds.
+- After any skill edit, run `python3 skills/scripts/validate_skills.py` and
+  `grep -rnE 'plan v|v2/|the plan|Phase-' skills/`.

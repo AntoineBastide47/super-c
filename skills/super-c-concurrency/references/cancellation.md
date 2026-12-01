@@ -70,14 +70,8 @@ it reports through its result so the primitive finishes removing its registratio
 back the value it waited with, and the edge fires after the primitive, at its caller. A probe
 placed right after it unwound the primitive mid-cleanup and leaked a channel's unsent payload.
 Whether a body is task-reachable comes from the whole-package analysis above; targets differ
-here, so a probe that is absent on one target may be present on another. Constant evaluation
-runs the same bodies: no task exists at compile time, so the evaluator folds the probe to 0
+here, so a probe that is absent on one target may be present on another. Constant evaluation runs the same bodies: no task exists at compile time, so the evaluator folds the probe to 0
 (no cancellation), as it folds the combined safepoint.
-
-Known gap: in a generic body an unbounded `T` is not an owning type, so a `T` value a
-path does not consume is never dropped in an instance with an owning argument (a
-never-moved `T` parameter, `Option::unwrap_or`'s unused default). Bound it with `Free`
-where a drop is required.
 
 Timed waits live in one indexed binary min-heap under the scheduler lock, ordered by
 (deadline, arm sequence): arming and disarming are logarithmic, the earliest deadline is

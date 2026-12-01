@@ -1,7 +1,5 @@
 # The Compiler's Own Test Corpus
 
-## The Compiler's Own Test Corpus
-
 The compiler's tests live in `tests/` at the repo root. Count test files with
 `find tests -name '*_test.spc' -type f | wc -l` and test functions with
 `rg -n '^\s*@test' tests`. An in-process harness (`tests/harness.spc`) provides test helpers:
@@ -19,7 +17,7 @@ The compiler's tests live in `tests/` at the repo root. Count test files with
 | `compile_and_run(src)` | Compile, link, execute, return exit code |
 | `compile_and_run_env(src, env)` | Same, with environment variables set |
 | `expect_trap(label, src, msg)` | Build and run `src`; require a failing exit and `msg` in its stdout and stderr |
-| `ExitBatch` (`new`, `add(label, src, code)`, `add_trap(label, src, msg)`, `run`) | Exit-code and trap cases built as one program: each case becomes module `c<k>` with its `fn main()` or `fn main(NAME: Vector<str>)` renamed `case_main` and public, the program builds once and runs once per case (`prog <k>`); a `main` that takes the arguments gets them without `<k>`, as a run of its own program does. A case with another `main` builds alone through `expect_exit` or `expect_trap`. When the batch does not build, every case builds alone, and the test fails after them even when each passes alone ("the batch builds as one program"): a case that breaks only the batch is a defect to fix. A case module's items take its module prefix in C (`c3__Node`): a case about a root module's bare C names builds alone. A test file turns its exit-code tests into provider functions `fn name(b: &mut h::ExitBatch)` that tests `exit_cases_NN` run in groups of about 20 cases |
+| `ExitBatch` (`new`, `add(label, src, code)`, `add_trap(label, src, msg)`, `run`) | Batch exit-code and trap cases into one compiled program (`c<k>` modules, one run per case `prog <k>`); falls back per-case to localize failures while still failing the batch. See `super-c-test-design` (Rung 4) for provider grouping rules |
 | `expect_same_output(label, src, opts_a, opts_b)` | Build `src` with each option list, run both, require equal exit code, stdout and trap text |
 | `expect_run(label, src, arg, msg)` | Build `src` (debug profile), run it with `arg`; require exit 0, or a trap whose stderr holds `msg` |
 | `expect_runs(label, src, args, msgs)` | `expect_run` for each argument `args[i]` with message `msgs[i]`, from one build per option set |
@@ -210,6 +208,17 @@ set) returns early under `h::target_lane()` (a `@blocking` call runs inline on w
 stay below 126 (wasmtime rejects larger ones), and a program that ends with `exit` while it holds a
 `String` longer than 11 bytes leaks on wasm32 (its inline capacity) where it does not on a 64-bit host.
 The release workflow's `wasm-target` job runs it in two shards.
+
+The wasm-compiler lane runs with `SC_TEST_SUPERC=ci/wasm-superc.sh` (dispatches transpile-class
+commands into `wasmtime` with absolute paths and `--argv0`, and process-spawning commands to the
+native binary; forwards all `SC_*` vars except `SC_WASM_MODULE`, `SC_WASM_NATIVE`,
+`SC_TEST_SUPERC`). CLI tests that rely on guest `chdir` or shell lines return early under
+`cli::on_wasm()`. Run locally with `SC_TEST_SUPERC=$PWD/ci/wasm-superc.sh ./super-c test --quiet
+--filter=NAME` (`WASMTIME_BACKTRACE_DETAILS=1` for trap locations; see `super-c-self-hosting`
+[bootstrap.md](../../super-c-self-hosting/references/bootstrap.md) for wasm object bisection).
+Platform and wasm-libc conformance tests live in `tests/platform/platform_*_test.spc`,
+`tests/cli/std_packages_test.spc`, and `tests/codegen/wasm_libc_test.spc` (compares
+`std::rt::libc`/`libm` against wasi-libc when `WASI_SDK_PATH` is set).
 
 On an aarch64 host every build calls the Neon entries (`neon` is the baseline), so without the
 lane `expect_run` builds again with `SC_SIMD_SCALAR=1` and requires the same output, the entry

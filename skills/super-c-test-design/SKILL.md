@@ -27,8 +27,9 @@ fixtures, helpers, runner flags).
 - Test the contract: exit codes, diagnostics, emitted C needles, files a command writes. Not
   internal data structure shapes.
 - One assertion per concept, each with a label that names the case.
-- Deterministic: no dependence on the scheduler's order, the clock, the host's core count,
-  or another test. Wait for a state, never for a duration (`super-c-testing`, Test Design Rules).
+- Deterministic: no dependence on scheduler order, clock, host core count, or another test.
+  Wait for a state, never for a duration (`super-c-concurrency`,
+  [diagnostics.md](../super-c-concurrency/references/diagnostics.md)).
 - A host-specific output difference is a defect where the bytes are produced. Never normalize
   it in the test.
 - Every test is isolated by fork; shared state goes through `@test_init(global)`, and the
@@ -62,10 +63,10 @@ implementation it rejects; when you cannot name one, the assertion is not an ora
   bound the claim states.
 - A `should_panic` body holds no assertion that fails on the result of the unchecked code: that
   panic passes the test. Call the function and discard its result.
-- A scenario program (rungs 4 and 5) obeys the concurrency rules of `super-c-testing` (Test Design
-  Rules) too: it waits for a state (`rt::tasks_waiting(rt::WK_MUTEX)`, a counter), never for a sleep
-  to let another task arrive, and takes a start time before it starts what it measures. A test of
-  file times sets the time it needs (`touch -t`), never two builds within one second.
+- A scenario program (rungs 4 and 5) obeys the concurrency test rules in `super-c-concurrency`
+  ([diagnostics.md](../super-c-concurrency/references/diagnostics.md)): wait for a state
+  (`rt::tasks_waiting(rt::WK_MUTEX)`, a counter), never for a sleep, and take start times
+  before starting what you measure. For file timestamps, set them explicitly (`touch -t`).
 - A fixed size that must fit a host limit (recursion depth in a stack, a buffer in a page) depends
   on the frame size of each ABI and profile. Derive it from the limit, or keep a margin of several
   times the largest frame the lanes show.
@@ -147,6 +148,16 @@ Rules for the costly rungs:
   least 256 KiB of sources (`Package::analysis_jobs`), with the workers it asks for: pad the
   program with `cli::par_sized`, build with `--jobs=N` and `cli::NO_JOBSERVER` (the suite's
   jobserver may give fewer), and assert the worker count where the build prints it.
+
+## Harness and Platform Rules
+
+- **Fixture values, not fixture effects:** `@test_init` returns a value; out-of-band cleanup goes in `@test_free`.
+- **Restore environment mutations:** use `cli::set_env(name, value)` (RAII guard) because `--test-no-fork` shares one process. Remove env vars with `std::platform::env::unset` rather than setting `""` (`getenv != NULL` still passes on POSIX).
+- **No shell syntax on Windows:** `cli::run_with` and `[command]` pass lines to `CreateProcessW` on Windows without `/bin/sh -c`. Pass env via `run_with`'s env parameter and change directory via `std::platform::process::set_current_dir` (`cli::superc_env_in`) after resolving `cli::superc_path()`. Return early on shell-only tests under `if cli::on_wasm() || cli::on_windows() { return; }`.
+- **No parallel `system()`:** macOS `system()` serializes across threads; use `popen` or spawn for parallel subprocess work.
+- **Probe markers go to stderr:** `SC_LEAK_CHECK=fatal` exits with `_Exit(23)`, dropping buffered stdout.
+- **Allocation-count and failure-injection tests:** average allocation counts over many runs (64) to smooth `SC_LEAK_CHECK` tracker warmup; edit `sc_rt_fail_arm(FAIL_ALLOC, n)` calls by unique context, never blind search-and-replace.
+- **Pin Super-C rules, not libc quirks:** assert Super-C's own zero-sign/float rules (e.g., `fmin`/`fmax` on `(+0, -0)`) and drive the real compiler driver via subprocess tests for prune/macro-paste behavior that does not affect emitted C.
 
 ## Measuring
 

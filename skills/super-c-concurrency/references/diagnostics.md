@@ -1,95 +1,80 @@
-# Task Diagnostics
+# Task Diagnostics and Concurrency Testing
 
-## Task Diagnostics
+## Diagnostic Tools
 
 | Tool | Purpose |
 |------|---------|
 | `SC_TASK_TRACE=1` | Trace scheduler decisions for the life of the process |
 | Panic messages | Include task id: `panic: [task 7] message` |
 | Stack overflow report | Names the stack that ran out, exits 134 (see below) |
-| Illegal instruction report | POSIX: `super-c: illegal instruction at 0x<pc>` (a jump through a corrupt code address, or code for a CPU feature the machine lacks), then the previous handler or the default action (the status stays SIGILL) |
-| `runtime::live_tasks()` | Return count of tasks still alive |
-| Shutdown report | Account for tasks that never finished |
-| A profile with `lockdep = true`, `SC_LOCK_ORDER=1` | Lock-order inversion reports (`ffi/sc_runtime.spc`); `f`/`F` aborts on the first |
+| Illegal instruction report | POSIX: `super-c: illegal instruction at 0x<pc>`, then previous handler or default SIGILL |
+| `runtime::live_tasks()` | Count of tasks still alive |
+| Shutdown report | Lists unfinished tasks (`state`, `phase`, `done`, `handoff`) |
+| `lockdep = true` + `SC_LOCK_ORDER=1` | Lock-order inversion reports (`ffi/sc_runtime.spc`); `f`/`F` aborts on first |
 
-**Stack overflow report.** The program's runtime (`std/rt/base.spc`) arms the
-main thread before `main`; every thread std starts (pool workers, blocking-pool threads, the
-reactor, `thread::spawn`) calls `sc_rt_stack_guard_install` first. On POSIX an armed thread has a
-signal stack whose base records its own stack's bounds; a SIGSEGV (SIGBUS on macOS) is an
-overflow at the guard of the thread's own stack or, on a coroutine stack, within 128 KiB of the
-stack pointer, so nothing is tracked per switch. Any other fault goes to the handler installed
-before, or to the default action. Windows reports `EXCEPTION_STACK_OVERFLOW` from a vectored
-handler, each armed thread keeping a 16 KiB stack guarantee. The report is one line on stderr,
-then exit 134 (the test runner counts it as a panic):
+**Stack overflow report.** `std/rt/base.spc` arms the main thread and every std-spawned thread
+(`sc_rt_stack_guard_install`). POSIX detects guard-page faults via an alternate signal stack
+(128 KiB window on coroutine stacks); Windows handles `EXCEPTION_STACK_OVERFLOW` via a vectored
+handler. Output is one async-signal-safe line on stderr (flushes nothing), then exit 134:
 
 ```
 super-c: stack overflow in the main thread (8388608 byte stack)
-super-c: stack overflow in a thread (8388608 byte stack)
 super-c: [task 3] stack overflow (262144 byte task stack exhausted; raise it with runtime::set_stack_size)
 ```
 
-A job on a worker's own stack prints `[task N]` with the thread form. The handler is
-async-signal-safe, so it flushes nothing: output still buffered in stdout is
-lost. Signal stacks of ended threads wait in a 64-slot lock-free cache: arming costs about 0.2 us
-per thread from it (macOS; 0.4 us on Linux) against 2 us for a fresh mapping, and about 2 us once
-at startup.
+In the shutdown report, `done true handoff 1` indicates a worker stuck in a task's park hand-off
+tail; get that worker's backtrace. Every `Coroutine` field read cross-thread after the owner's
+last write must be atomic (`check.sh` runs `ci/*_hunt.spc`). Under checking profiles, avoid
+unsigned/signed subtraction across cross-thread timestamps (`now < last + interval`, never
+`now - last`), and read lower-bound counters before upper-bound counters (`live_tasks` reads
+completions before spawns).
 
-The shutdown report prints each unfinished task's `state`, `phase`, `done` and `handoff`:
-`done true handoff 1` is a worker stuck in that task's park hand-off tail, and the cure is
-that worker's backtrace, not a guess. Every `Coroutine` field another thread may read or
-compare after the task's own worker last wrote it is accessed atomically, `done` (the
-report reads it) and `park_state` on block reuse (a waker that lost the last claim may
-still be finishing its compare) included: `check.sh` runs `ci/*_hunt.spc`, which check their
-counts and bound their waits, and fails on any nonzero exit.
+## Writing Deterministic Concurrency Tests
 
-Checking profiles trap on integer overflow, so runtime arithmetic on values that other
-threads write must hold for every order of the reads. A clock value published by another
-worker can be LATER than this thread's own earlier clock read: compare `now < last + interval`,
-never `now - last` (`pool_trim`). A difference of two summed counters reads the one that
-must be smaller FIRST, with a Release store on its side: `live_tasks` reads completions
-before spawns, so while tasks run it can be high but never below the truth. A trap without
-`[task N]` came from a worker's scheduler loop or a plain thread; on macOS the crash report
-in `~/Library/Logs/DiagnosticReports` names the function and line.
+Never depend on scheduler order or sleep durations (`time::sleep` is valid only as a
+cancellation point, as a negative-test defect window, or as a bounded poll interval):
 
-### Hunting races and hangs
+- **Report cancellation via `defer`:** code after a cancelled wait never runs, so put
+  `WaitGroup::done` or completion counters in a `defer` at the top of the task body.
+- **Wait on state through `tests/concurrency/parallel_harness.spc`** (`import
+  tests::concurrency::parallel_harness as ph;`, all bounded at 5 s): `wait_parked(key)`,
+  `wait_waiting(kind, n)` (e.g. `rt::WK_IO`, `rt::WK_MUTEX`), `wait_gone(key)`,
+  `wait_quiescent()`, `wait_count(&counter, n)`, `wait_os_parked(n)` (no-op on Windows),
+  `wait_pool_within(bytes)`, and `blocking::stats()`.
+- **Hold with a gate, not a clock:** keep a holder busy on a shared counter (`hold_open` /
+  `hold_until`) and release it once queueing is observed.
+- **Signals fire before cleanup:** `defer w.done()` runs before locals drop, and a blocking
+  caller wakes before the pool thread decrements its counter. Drop guards in an inner block
+  before signaling, and poll for destruction counts (`wait_frees`, `wait_quiet`).
+- **No upper-bound latency assertions:** assert that a wake followed its cause (wait with no
+  deadline such as `io::wait_until(fd, w, 0)`), never that it arrived within N ms. Keep only
+  lower-bound assertions (a sleep/deadline did not end early).
+- **Prove `@blocking` parks with a gate:** have a C call wait on a gate that another task on
+  the same single worker opens (`blocking_attribute` in `tests/cli/cli_test.spc`).
+- **Equal deadlines:** compute one absolute `base` and pass it to every `wait_until(&g, base)`.
+- **Grep check:** grep every new or reviewed concurrency test for `time::sleep(` and
+  `now_ns() - `; replace non-exempt hits with state waits.
 
-- Get the stuck thread's backtrace before any fix; a guessed fix hides the cause. Probe
-  with a program that parks instead of aborting on the bad state, then attach `gdb -p`
-  (in a Linux container started with `--cap-add=SYS_PTRACE`) or run macOS `sample` on the
-  child. lldb cannot unwind coroutine stacks; gdb in a Linux container can.
-- Rare races show only under load: run about eight processes at once in a Linux container
-  limited to two to four CPUs.
-- Prove a hunt shape reaches its window: flip `RT_HOOKS`, rebuild, and count the hook hits.
-  A passing hunt proves nothing about its shape.
-- In `ci/mutex_hunt.spc`, create the `Sender` before the holder (a `recv` with no live
-  sender returns at once). A "cancel after selection" shape must release first and cancel
-  inside the held-open pop window.
-- In a hunt's `fail`, print `rt::task_snapshot` (state, phase, wait kind, wait object).
-  `rt::try_shutdown` reports nothing there: its own cancellation releases the parked tasks.
-- After a counter change in runtime or sync code, run race_hunt, cancel_hunt and
-  queue_hunt twice each under a profile with `lockdep = true` and `SC_LOCK_ORDER=fatal`; expect
-  zero failures. No build has ThreadSanitizer: a hunt finds a race by its checks and the leak
-  tracker.
-- `Condvar::unlink` walks the wait queue, so thousands of timed waiters on one condvar cost
-  O(n^2). A timed-wait benchmark spreads its waiters over many condvars.
+## Hunting Races and Hangs
 
-### Measuring the runtime
+- Capture the stuck thread's backtrace before fixing (`gdb -p` in a Linux container with
+  `--cap-add=SYS_PTRACE`, or macOS `sample`; `lldb` cannot unwind coroutine stacks).
+- Reproduce rare races with ~8 parallel processes in a Linux container limited to 2 to 4 CPUs
+  (never run parallel thread-spawning stress loops directly on the developer's host).
+- Verify a hunt reaches its target window by enabling `RT_HOOKS` and counting hits.
+- In `ci/mutex_hunt.spc`, create `Sender` before the holder; print `rt::task_snapshot` in a
+  hunt's `fail` (`rt::try_shutdown` cancels waiters and hides the hung state).
+- After counter changes in runtime/sync code, run `race_hunt`, `cancel_hunt`, and `queue_hunt`
+  twice each under `lockdep = true` and `SC_LOCK_ORDER=fatal`.
+- `Condvar::unlink` is O(n) per waiter; spread timed waiters across multiple condvars in
+  benchmarks.
 
-- Keep construction, spawn and join out of the timed round: `bench/mutex_bench.spc`
-  builds a `Crew` once and parks it on a `Barrier` between rounds. A crew that spins
-  between rounds takes the workers the lock needs.
-- mutex_section_0, mutex_section_64 and mutex_handoff are bimodal (all spin, or waiters
-  park). Judge a contention policy on mutex_starvation's distribution, not on a throughput
-  median. A per-round minimum is useless for contended lanes.
-- To show caller-class bias, give all callers one shared budget; a fixed quota per caller
-  cannot show it.
-- Socket echo lanes leave thousands of sockets in TIME_WAIT (30 s on macOS). Back-to-back
-  runs exhaust ephemeral ports and look like a reactor hang: let TIME_WAIT drain between
-  passes.
-- Faster spawn raises resident memory in bursts (more tasks live at once). That is not a
-  leak.
-- A lane stalled at 0% CPU is a runtime deadlock: sample it and fix it before measuring.
-- A scheduler A/B base build also needs `RT_STATS` on; drop calls to entry points the base
-  lacks.
-- A tail-recursive deep-stack helper becomes a loop under optimization. Escape the frame
-  address with `bench::black_box` (`deep` in `bench/micro_bench.spc`).
+## Measuring the Runtime
+
+- Keep setup, spawn, and join outside timed rounds (`Crew` + `Barrier` in
+  `bench/mutex_bench.spc`).
+- Judge bimodal mutex lanes (`mutex_section_0/64`, `mutex_handoff`) on `mutex_starvation`
+  distribution, not throughput median; give all callers one shared budget to measure fairness.
+- Let socket `TIME_WAIT` drain between echo-lane runs so ephemeral ports do not exhaust.
+- Enable `RT_STATS` on both base and candidate builds for scheduler A/B runs, and escape deep
+  tail-recursive helpers with `bench::black_box`.

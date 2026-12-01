@@ -1,7 +1,5 @@
 # Writing Tests
 
-## Writing Tests
-
 ### Basic test
 
 ```superc
@@ -84,8 +82,7 @@ s". The run's timeout is `--test-timeout=S` (default 90 s, `0` turns it off); a 
 `@test(timeout = N)` (seconds, at least 1) overrides it in either direction. The arguments of
 `@test` are a list: `should_panic` and `timeout = N`, in any order, each at most once.
 `--test-no-fork` applies no timeout. A forked run ends with its five slowest tests and their wall
-times (`slowest tests:`), so a CI log shows the margin a timeout leaves. Until a release parses the list form, the repository's
-own tests use it only inside string literals (super-c-self-hosting, "New Syntax Cadence").
+times (`slowest tests:`), so a CI log shows the margin a timeout leaves.
 
 On POSIX the runner then dumps the state of the test's whole process tree into the test's
 replayed output, and kills the tree 3 s later. Each test's capture file is a named file, and

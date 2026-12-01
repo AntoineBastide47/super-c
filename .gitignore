@@ -4,6 +4,8 @@
 *.lo
 *.slo
 *.ko
+__pycache__/
+*.pyc
 
 # Precompiled headers
 *.gch

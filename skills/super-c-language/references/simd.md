@@ -456,114 +456,33 @@ the features to code:
 
 | Attribute | Where | Meaning |
 |-----------|-------|---------|
-| `@target_feature([cpu::Feature::X, ..])` or `@target_feature(cpu::X86_64_V3)` | a function whose `@arch` gate (or its extend's) holds every feature's instruction set (checked at the parse for a list of `cpu::Feature` values, so on every target alike); not a method of a conformance, which a bound or `dyn` calls unnamed | the function needs the features, and its effective set is the build's and its own, closed under `implies` (on wasm32 the build's alone: features are per build there). A call or a function value of it is safe where the caller's effective set holds them; else, on x86_64 and aarch64, it needs `unsafe` after a run-time check (`std::cpu::detect::has`; "`f` needs `+avx2,..`: use it in a function whose `@target_feature` enables it, or inside `unsafe` after a run-time check"), and on wasm32, or for an extern binding or a `@always_inline` function (inlined into a C caller that lacks them), it is an error ("`f` needs `+relaxed-simd` (`--target-feature=+relaxed-simd`)"). It is no value of a closure bound `F: fn(..)` ("pass a function pointer `fn(..)` instead"); `main`, `@test` and `@bench` functions need the features in the build ("..; it is called from outside the program"), and a `@export` function cannot have any. Its code may use the features beyond the build's (under `--emit-c` its C definition carries their C target attribute), the release inliner never inlines it into a caller whose set lacks them, and the planner serves its vector code from its own set. When its set holds vector entries the build's does not, its calls of functions with vector code and no features of their own run copies of them compiled with its set, and so do those copies' calls: a kernel written once runs at each level a `@target_feature` wrapper names (`fn k_v3(..) { k(..) }` under `cpu::X86_64_V3` runs a copy of `k` built for it). On x86_64 the build makes such copies of every function with vector code by itself, chosen at run time (`--simd-dispatch`, below). A function without vector code, a closure, an interface call and a function value keep their one copy. A function the build cannot call emits nothing; the compile-time evaluator has no value for it ("`f` has no compile-time value"). An `unsafe` whose only reason is such a use is unnecessary where the caller's set holds the features (a lint) |
-| `@simd_impl(simd::Op::X, [cpu::Feature::Y, ..])` | a function of `std` (else "'@simd_impl' is reserved for the standard library") | a backend entry: an implementation of operation `X` for the lane type and count of its signature, under the features. Never `RelaxedSimd` |
-| `@value(size, align)` | an opaque type (`type T;`) of an `extern "C"` block | a C register type (`v128_t`) with that layout, which a `_Static_assert` beside the header include checks: `Copy`, `sizeof`/`alignof` read it; a local, a parameter or a result only, never a field, variant payload, element, static, pointer or reference target, capture or generic argument, written or inferred (`[x, x]`, `(x, 1)`, `&x`, `\|\| x`, `id(x)`): "`v128_t` is a register type; store it through `Simd<T, N>`" |
+| `@target_feature([cpu::Feature::X, ..])` or `@target_feature(cpu::X86_64_V3)` | function whose `@arch` holds the features' ISA (not a conformance method or `@export`) | Enables listed features (closed under `implies`) for this function and vector callees; see rules below |
+| `@simd_impl(simd::Op::X, [cpu::Feature::Y, ..])` | `std` function only | Backend entry implementing `X` for its signature's lane type/count under the features (never `RelaxedSimd`) |
+| `@value(size, align)` | opaque `extern "C"` `type T;` | C register type (`v128_t`): `Copy`, local/param/result only, never field/element/pointer target/generic arg |
 
-A misspelled variant is an error at the argument ("no variant, method, or constant 'Neonn'"),
-a value of another enum a type error. `std::cpu::Feature` follows the compiler's feature table
-and `std::simd::Op` its operation table, name and discriminant (`tests/simd/target_feature_test.spc`
-asserts both at compile time).
+`@target_feature` rules:
+- Safe to call when the caller's effective feature set holds the callee's features; otherwise
+  requires `unsafe` after a runtime check (`std::cpu::detect::has`) on x86_64/aarch64, and is
+  a compile error on wasm32, for extern bindings, or for `@always_inline` functions.
+- Cannot be passed to a closure bound `F: fn(..)` (use a function pointer `fn(..)`), cannot be
+  `@export`, and `main`/`@test`/`@bench` require the features in the build. Has no CTFE value.
+- Vector callees without their own features get cloned for the caller's feature set (and x86_64
+  auto-dispatches vector functions under `--simd-dispatch`).
+- A misspelled variant is a compile error; `std::cpu::Feature` and `std::simd::Op` mirror the
+  compiler tables (`tests/simd/target_feature_test.spc`).
 
-### Backend files
+### Backend files and lowering planner
 
-`std/simd/backend/<x86_64|aarch64|wasm>.spc`, the file of the build's instruction set, loads with
-the prelude when it exists, the build has a feature, and a module of the program names a vector
-(`Simd<`, `Mask<`, `simd::`, a lane or mask alias; std's `simd.spc` aside) (`wasm.spc`, header
-`<wasm_simd128.h>`, bindings in `ffi/wasm_simd128.spc`; `aarch64.spc`, header `<arm_neon.h>`,
-bindings in `ffi/arm_neon.spc`, which every aarch64 build may load since `neon` is its baseline;
-`x86_64.spc`, header `<immintrin.h>`, bindings in `ffi/immintrin.spc`, `sse2` its baseline);
-an entry's definition header is written only when a unit calls it, and the file emits no unit
-of its own, so a program without vectors emits the same C with and without the features. Each entry is a plain
-function with `@arch` and `@simd_impl`; the file's helpers `reg` and `vec` move a vector into a
-register and back (`wasm_v128_load`, `wasm_v128_store`), and the compiler splices them into
-every entry:
+`std/simd/backend/<x86_64|aarch64|wasm>.spc` loads lazily when a module names a vector and the
+build has a feature (no unit is emitted for programs without vectors). Each `@simd_impl` entry
+must match the operation's signature and exact lane semantics (`tests/simd/simd_entry_test.spc`
+checks every entry against the scalar lane loop). For `x86_64`, edit `scripts/x86gen/gen.py`
+(never hand-edit `std/simd/backend/x86_64.spc` or `ffi/immintrin.spc`).
 
-```superc
-@arch(wasm32)
-@simd_impl(simd::Op::Add, [cpu::Feature::Simd128])
-fn add_f32x4(a: f32x4, b: f32x4) f32x4 {
-    return vec::<f32, 4>(wasm_f32x4_add(reg(a), reg(b)));
-}
-```
-
-The signature must have the operation's shape ("a '@simd_impl(simd::Op::Add, ..)' entry has
-the signature `fn(Simd<T, N>, Simd<T, N>) Simd<T, N>`"). The lane-mask forms take and give
-`Simd<U, N>`, `U` the unsigned type of the lane width, all ones for a true lane: `CmpEqLanes`
-to `CmpGeLanes`, `ChooseLanes`, `LanesToMask`, `MaskToLanes`, `AnyLanes`, `AllLanes`; a
-constant index list (`swizzle`, `shuffle`) has no entry: under the planner it is the C
-compiler's shuffle of the lanes (`__builtin_shufflevector`), one `i8x16.shuffle` per 16 result
-bytes; `LoadMasked` and
-`StoreMasked` take the elements' address, the mask and the fallback or stored vector, and touch
-an inactive lane's element never. A trapping operator has no entry of its own: its
-`OverflowAdd`, `OverflowSub` or `OverflowMul` entry names the failing lanes (a shift by a scalar
-count checks the count once), then its wrapping twin's entry computes the lanes. One entry per
-operation, lane type, lane count and feature set (closed under `implies`): two are an error
-naming both. An entry may
-call bindings, and functions of its file that inline (one that does not fails the build); it
-must give the operation's exact result for
-every input, NaN payloads aside (`tests/simd/simd_entry_test.spc` compares every entry with the lane
-loop on boundary inputs, in the wasm conformance lane and on an aarch64 or x86_64 host; with
-`SC_SIMD_FEATURES` it requires the entries the run's features reach and the baseline does not).
-
-The aarch64 file, the second worked example, has one register type per lane type and width
-(`int8x16_t` .. `float64x2_t`, `@value(16, 16)`; `int8x8_t` .. `float32x2_t`, `@value(8,
-8)`), so its helpers are one pair per type: `q_s8` loads a 128-bit vector with `vld1q_s8`, `v_s8`
-stores a register back with `vst1q_s8`, and `d_s8`/`w_s8` do the same for a 64-bit vector
-(`Simd<i8, 8>`) with `vld1_s8`/`vst1_s8`. A 64-bit vector has the lane-wise entries in `d` form
-and the conversions to and from 128 bits (`vmovl`, `vmovn`, `vqmovn`, `vcvt`). Its entries cover
-the 128-bit lane-wise arithmetic (signed wrapping `+ - *` and negation on the
-unsigned forms: GCC spells the signed ones as C arithmetic, whose overflow is undefined),
-saturating, min, max, bits (`count_ones`, `leading_zeros`, `trailing_zeros`, `reverse_bits`,
-`swap_bytes`, rotations), shifts (a scalar count after its check, a vector count wrapped),
-float rounding, `fma`, `min_num`/`max_num` (`bsl(y == y, fminnm(fmax(x, x), y), fmax(x, x))`: `fmax`
-quiets a signaling NaN, for which `fminnm` gives NaN, and the C compilers fold `x * 1.0` away; a NaN
-`y` selects `x` quieted, since the C compilers may swap `fminnm`'s operands), the lane-mask
-forms (`LanesToMask` sums each lane's power of two: `addv`, or three `addp` for byte lanes),
-overflow masks, conversions, saturating narrowing, loads, stores, masked accesses, run-time
-byte indexes (`tbl`, 16 to 64 bytes), `compress` and `expand` of up to 8 lanes (`tbl` and `tbx`
-with byte indexes from a constant table indexed by the mask, 4 KiB at most) and reductions. A float
-tree reduction adds the upper half
-onto the lower half (`vadd_f32` of the halves): never adjacent pairs (`faddp` over four lanes,
-`vaddvq_f32`), whose order differs. `dot::<i32>` of byte lanes has two entries: `sdot`/`udot`
-under `[Neon, Dotprod]`, and the widened products added pairwise under `[Neon]`; the planner
-takes the one with more features the build holds.
-
-The x86_64 file has one entry per operation, lane shape and feature level whose instructions
-differ: SSE2 to SSE4.2 on 128 bits, AVX and AVX2 on 256 bits (FMA, F16C, BMI where an entry uses
-them), AVX-512 with the comparisons into mask bits (`CmpEq` .. `CmpGe`: the mask register is the
-result), the choice by mask bits (`Choose`), masked memory, `Compress` (a `compress_store` is a
-`Compress` and a masked store of the first `count` lanes), `Gather` and `Scatter` (index lanes
-widened to 64 bits: a `u32` index from 2^31 is no negative offset), on 128 to 512 bits with
-AVX512VL. Its helpers move a vector through unaligned loads and stores (`_mm_loadu_si128` ..
-`_mm512_storeu_si512`); a GCC register type without its feature may have a lower alignment, so
-the layout check of `@value` is a lower bound there. `scripts/x86gen/gen.py` generates it and `ffi/immintrin.spc` from GCC's
-prototypes (`protos.py`): change the generator, not the files, and run both scripts and `fmt` (the
-command is in the script's header). An intrinsic with an
-immediate operand is an unsafe binding (the operand must be a constant); `std::simd::x86` takes
-such operands as const parameters with a range check.
-
-To add a backend: write the file with entries for the operations whose instructions match
-the lane rule exactly, and a binding module for the header; an operation without an entry
-keeps its lane loop. A backend for another architecture follows the acceptance rules and work
-order of super-c-compiler-internals `references/simd-backends.md` (New instruction sets).
-
-### Lowering planner
-
-`src/emit/simd_plan.spc` decides each vector statement from the backend table and the effective
-features of the function that holds it (the build's, with its `@target_feature`'s), and the
-preferred width (`--simd-width`: 256 bits unless 512; a wider operation splits, and one that
-cannot split takes the wider entry): `Native` (an entry for the lanes), `Split` (the widest entry for a power-of-two
-fraction of the lanes, applied to each chunk in lane order; a reduction combines its chunks
-with the lane-wise entry its definition names), or `Scalar` (the lane loop). Among usable
-entries the one with the largest feature set wins (the table orders entries by it); a comparison
-or choice prefers the mask-bit form (`CmpEq`, `Choose`) where the set has one. A comparison read only by one `choose` keeps its
-lanes in lane-mask temporaries; one read only by `any`, `none`, `all` or `!all` (through copies
-and a cast to `u64`) reduces its lane masks with `AnyLanes` or `AllLanes`; otherwise it packs
-its lanes into the mask with `LanesToMask`. A choice of a stored mask unpacks it with
-`MaskToLanes`. A split reads every operand before it writes a chunk, so a pointer may alias a
-vector operand or the result. Entries render as `static inline` C functions, always inlined. A
-build under a memory checker never plans an entry that calls a `@lane_access` binding.
+`src/emit/simd_plan.spc` lowers each vector operation as `Native`, `Split` (power-of-two
+chunks), or `Scalar` using the function's effective features and `--simd-width`. For full
+backend-table, planner, feature-clone, and rendering internals, see
+`super-c-compiler-internals` ([simd-backends.md](../../super-c-compiler-internals/references/simd-backends.md)).
 
 ### CPU detection
 

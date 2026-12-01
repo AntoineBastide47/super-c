@@ -1,7 +1,5 @@
 # Data Parallelism
 
-## Data Parallelism
-
 ```superc
 // Parallel for loop
 parallel for i in 0..1000 {
@@ -12,24 +10,23 @@ parallel for i in 0..1000 {
 parallel::each(v[0..n], fn(x: &i64) { process(x); });
 parallel::each_mut(v.index_range_mut(0..n), fn(x: &mut i64) { *x += 1; });
 
-// Reduce: identity is a CLOSURE (a copied init value would double-free owning
-// accumulators); per-worker results merge through a separate combine closure.
+// Reduce: identity is a closure (a copied init would double-free owning accumulators)
 let total = parallel::reduce(v[0..n], fn() i64 { return 0; },
     fn(a: i64, x: &i64) i64 { return a + *x; },
     fn(a: i64, b: i64) i64 { return a + b; });
 ```
 
-`parallel for` is a sugar keyword lowered to `std::parallel::data::range(...)`; the
-index binder is `usize`. The parser wraps the body in a closure node so the resolver
-fills captures. The body's `fn(..) + Send + Sync` bound prevents data races: the plain `fn(..)`
-bound makes the body borrow its `Free` captures, a mutated capture is a `&mut` borrow, and a
-closure that holds one is not `Sync`, so the classic parallel data race does not compile. The functions come from `import std::parallel::data as parallel;`.
+`parallel for` lowers to `std::parallel::data::range(...)` (`import std::parallel::data as
+parallel;`, `usize` index). The `fn(..) + Send + Sync` bound rejects data races because a
+mutated capture is `&mut`, which is not `Sync`.
 
-Also available: `parallel::chunks_mut`, `parallel::sections` (fork-join via a builder
-closure that calls `Sections::add`), and `*_with` variants (`range_with`, `each_with`,
-`reduce_with`, ...) taking an `Options` for schedule and grain.
+Also available: `parallel::chunks_mut`, `parallel::sections` (fork-join via `Sections::add`),
+and `*_with` variants taking `Options` (`grain_size`, schedule). Calls split into at most 4
+chunks per worker and 1 chunk per 16 units (or per `grain_size` when non-zero; set
+`grain_size: 1` for a few heavy units). `chunks_mut` uses 1 window per grain; `sections`
+claims 1 section per chunk.
 
-### inline for
+## `inline for`
 
 ```superc
 inline for i in 0..4 {
@@ -37,5 +34,5 @@ inline for i in 0..4 {
 }
 ```
 
-Requires a const-foldable closed range. `break`/`continue` targeting it are rejected.
-Each iteration emits `{ const T i = k; <block> }`.
+Requires a const-foldable closed range. `break`/`continue` targeting it are rejected. Each
+iteration emits `{ const T i = k; <block> }`.
