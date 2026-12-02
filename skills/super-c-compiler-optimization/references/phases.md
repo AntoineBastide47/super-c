@@ -80,5 +80,6 @@ objdump -d build/super-c | grep -A 100 '<function_name>'
 
 Apply the codebase-proven patterns and check the measured rejected levers in
 [compiler-patterns.md](compiler-patterns.md) before experimenting. Before adding any new walk,
-hash, file read, or analysis, apply `super-c-task-discipline` section 7 and check
+hash, file read, or analysis, apply `super-c-task-discipline`
+([duplicate-analysis.md](../../super-c-task-discipline/references/duplicate-analysis.md)) and check
 [analyses.md](../../super-c-compiler-internals/references/analyses.md).

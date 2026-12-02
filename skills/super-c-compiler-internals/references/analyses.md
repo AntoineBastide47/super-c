@@ -2,7 +2,8 @@
 
 Durable, cross-pass, and reusable analyses across the compiler pipeline, where each result
 lives, and what invalidates it. Read the relevant phase before adding a traversal, analysis,
-table, or pass (`super-c-task-discipline` section 7). Keep this file focused on reusable facts
+table, or pass (`super-c-task-discipline`,
+[duplicate-analysis.md](../../super-c-task-discipline/references/duplicate-analysis.md)). Keep this file focused on reusable facts
 and update it when adding, moving, or removing one; inspect the `.spc` files for local
 single-call helpers.
 

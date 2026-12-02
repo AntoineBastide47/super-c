@@ -1,5 +1,11 @@
 # Emission Buffers and Probes
 
+**Direct C (`--emit-c`):** `src/emit/cemit.spc` moves values by assignment, compound literal, or lane
+loop rather than `memcpy` into copy-only temporaries, coalescing copies, folding single-use pure
+expressions and addresses, and keeping temporaries only where intervening effects require them.
+`memcpy`/`memmove` stay only where C has no other legal spelling (array copy, bitcast, potentially
+overlapping raw pointers).
+
 `CemitOut` holds one geometrically grown buffer per TU (`TuBufs`: `tus[t]` plus
 `tu_incs[t]`, `tu_heads[t][k]` per shard, `tu_tail[t]` and the chunk table
 `ck_off`/`ck_end`/`ck_shard` indexed by `tu_chunks[t]`; `inst_c` with

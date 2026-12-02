@@ -1,7 +1,7 @@
 # Heap Proofs: Owned Blocks, Shares, Handoffs, Static Invariants
 
 Every build proves that each block an allocator gives is freed at most once, by a holder of it. This
-file gives the model and the clauses that state it. The contract syntax is in [basics.md](basics.md).
+file gives the model and the clauses that state it. The contract syntax is in [contracts-and-specs.md](contracts-and-specs.md).
 
 ## Blocks and Their Holders
 

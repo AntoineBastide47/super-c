@@ -16,6 +16,14 @@ super-c test --test-no-fork            # in-process (for debuggers; shows passin
 
 ## How the Suite Is Built
 
+`super-c test` imports every `.spc` file under `tests/` (path = module path, e.g.,
+`tests/simd/simd_x86_test.spc` -> `tests::simd::simd_x86_test::*`). Areas: `frontend/`,
+`borrowck/`, `ir/`, `codegen/`, `simd/`, `math/`, `stdlib/`, `concurrency/`, `platform/`, `cli/`,
+`lsp/`, `tooling/`, `gen/`. Shared helpers live in `tests/harness.spc` and `tests/cli_harness.spc`;
+area helpers live inside their folder (`tests/concurrency/parallel_harness.spc`,
+`tests/platform/platform_harness.spc`). Keep area prefixes (`simd_`, `math_`, `cli_`, `lsp_`,
+`platform_`) so `--filter` selects the area.
+
 1. `super-c test` builds the compiler under test with the `test` profile (`opt-level = 1`, or
    `--profile=P`) into `<out-dir>/test-bin`, exporting `$SUPERC` (and `SC_STD_DIR` when the
    project holds `std/core.spc`).

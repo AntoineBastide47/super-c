@@ -1,5 +1,16 @@
 # Coroutine Model and Send / Sync
 
+## `launch`
+
+`launch || { .. };` (or `launch fn() { .. };`) spawns a stackful coroutine on a lazily-started
+work-stealing pool (one pthread per CPU by default, or `runtime::set_worker_count(n)`). Call
+`runtime::shutdown()` before `main` returns (`import std::parallel::runtime as runtime;`).
+
+- **Bound:** `fn move() + Send + 'static` (`Send` blocks un-sendable captures, `'static` prevents
+  borrowing the launcher's stack, `fn move` owns captures).
+- **Lowering:** `launch` is sugar (`NODE_LAUNCH`) desugared to `runtime::submit(...)` before
+  typecheck. Programs without `launch` do not load the runtime module.
+
 ## Coroutine Model
 
 Each task is a stackful coroutine on its own guard-paged stack (256 KiB via

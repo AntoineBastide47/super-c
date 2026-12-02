@@ -1,336 +1,94 @@
 # Subcommands
 
-### Compile
+## Compile and Build System
 
 ```sh
-super-c build --emit-c app.spc # write the build/ C tree, link nothing
-super-c build app.spc -o app   # compile + link only, name the binary (default: a.out)
+super-c build app.spc -o app       # compile + link single file (default output: a.out)
+super-c build --emit-c app.spc     # emit build/ C tree only, link nothing
+super-c build                      # manifest build (debug profile, incremental)
+super-c build app -o out-app       # build project in directory app; -o stays caller-relative
+super-c build --bin=tool -o t      # build [bin.tool] target
+super-c release                    # --profile=release (alias)
+super-c run                        # build + run manifest binary
+super-c clean                      # run stale-cache/out-dir sweeps now
+super-c clean --full               # remove out-dir, emitted trees, and project cache root
 ```
 
-A bare `.spc` argument compiles the file (and its transitive imports) and emits a `build/`
-tree of `.h`/`.c` files. It links and runs nothing.
-Use `super-c build <file.spc> -o <name>` to link a named binary, then run it yourself. A single-file build
-takes every option of its built-in profile (`--profile=release` or `super-c release file.spc` strips the
-binary, as a manifest build does); a profile with other options needs a `build.toml`. Single-file programs
-emit plain C names (a name that a prelude item also has gains `_`: `format` becomes `format_`);
-multi-module programs mangle symbols by module path.
+- **Finding `std/` and copied/older compilers:** `super-c` searches beside itself and in its two
+  parent directories, else `$SC_STD_DIR` (`ffi/` resolves beside `std/`). Std always compiles
+  from source (no `libstd.a`). To build a tree with a copied or older binary:
+  `cd <tree> && SC_STD_DIR=$PWD/std <compiler> build --bootstrap-tags -o <out>` (invoke by its
+  own path, not `./super-c`).
+- **macOS overwrite & debugging:** `rm` before `cp` over a Mach-O (or `codesign -f -s -`) to
+  avoid SIGKILL. Crash trace: `lldb -b -o run -k "bt 30" -k quit -- <cmd>`.
+- **Emit stamp:** skips transpile when inputs match (`exe_id` UUID/build-id/hash, std dir,
+  profile/flags, module texts/mtimes, searched dir `.spc` listings; WASI requires absolute
+  `--argv0`). Deleted before transpile and renamed atomically from `.emit_stamp.new` on success.
+  Native objects reuse unchanged modules via `__sc_native` (large modules split ~60k LIR insns).
 
-The binary finds `std/` in its own directory or in one of its two parent directories
-(`exe_std_dir` in `src/main.spc`: the real executable path, else argv[0]), or where a non-empty
-`SC_STD_DIR` names it; `ffi/` resolves beside that `std/`. A copy of the binary with no `std/`
-near it loses the prelude ("cannot find type 'Vector'"): run test binaries from the repository
-root, set `SC_STD_DIR`, or put `std/` and `ffi/` beside the copy. There is no prebuilt `libstd.a`: std compiles from
-source into each binary, because monomorphization needs its generic source.
+## External Transpiler (`--transpiler=CMD`)
 
-On macOS, a `cp` over a running Mach-O gets the binary killed (SIGKILL) by code signing:
-`rm` the target before `cp`, or re-sign it (`codesign -f -s -`). The engine installs the
-manifest binary by rename, so `super-c build` is not affected. For a symbolized crash
-trace of the debug build, run it under `lldb -b -o run -k "bt 30" -k quit -- <cmd>` (`-b`: batch mode).
-A fixed-array value parameter shows as `__sc_ap<N>` there (`super-c-compiler-internals`).
-
-### Build system (manifest-driven)
-
-```sh
-super-c build                # build from build.toml (debug profile, incremental)
-super-c build -o out         # override output binary name
-super-c build app -o out-app # build the project of directory app (its build.toml); -o stays the caller's path
-super-c build --bin=tool -o t # link the [bin.tool] target at t (an unknown name is an error; --lib with -o is one too)
-super-c release              # optimized build (release profile; alias for --profile=release)
-super-c run                  # build + execute the manifest binary
-super-c clean                # run the project's sweeps now (see Build cache in build-toml.md)
-super-c clean --full         # remove the out-dir, every <root dir>/build/<profile> tree and the project's cache root; never a user directory
-```
-
-The build system reads `build.toml` in the working directory. An emit stamp skips the
-entire transpile when no input changed (~25 ms no-op); it records the identity of the compiler
-that emitted the tree (`exe_id`: the content hash its linker recorded, a Mach-O `LC_UUID` or an ELF
-GNU build-id note, read from the file's head; else the content hash of the whole file. A different
-compiler at the same path with the same mtime transpiles again,
-as does the per-TU cache, keyed on the same identity; a WASI guest hashes the module file its absolute
-argv[0] names, as `wasmtime run --dir=/ --argv0 <abs path>` gives it, and keeps neither stamp nor
-cache when argv[0] is relative), the std directory (a build under another std tree transpiles
-again, `stamp_opt_line`), the profile's `opt-level` and code-generation flags with the command line's
-`-O` and `-f` flags over them (`profile_codegen`), the loaded module files and
-the `.spc` listing of every directory the loader searched, so a new file that would shadow an
-import also makes the stamp stale. A module and `build.toml` are recorded as the build read them (the
-content hash of the text read, the mtime of the stat before the read), so an edit made during the
-build makes the next one transpile again; a directory whose listing changed during the build writes
-no stamp. The stamp lives in the target's profile directory, so it
-is per profile. A build that transpiles deletes the stamp first; the emission writes its record to
-`.emit_stamp.new`, and the engine moves it into place only after the whole tree is written, so a
-build that stops part way leaves no stamp for a mixed tree. The native backend compiles the modules in
-parallel, largest first, a large module as several objects of about 60000 LIR instructions each, and a
-module whose key matches the native record (`__sc_native`) keeps its objects.
-
-### External transpiler
+Manifest `build`/`release` only: runs `CMD` (whitespace-split, no shell) for transpilation, then
+links with the host engine:
 
 ```sh
 super-c build --target=wasm --profile=release -o gen2.wasm \
     --transpiler="wasmtime run --dir=/ --argv0 /abs/gen1.wasm -- /abs/gen1.wasm"
 ```
 
-`--transpiler=CMD` (`build` and `release` from build.toml only) runs CMD as the transpile step in
-place of the engine's own frontend; the engine then links that tree's objects with its own target and
-profile settings and link record. CMD is split on whitespace like every
-command string of the engine and runs with no shell, so its words hold no space. The engine appends the
-transpile form, each argument one argv entry:
+Appends `<root> --emit-sub=<sub> --manifest-dir=<abs> --out-dir=<dir> --profile=<p> --target=<t> --arch=<a> [...] [--emit-id=<id>]`
+and reads `.emit_rewritten` for changed files. Used by the wasm self-host fixpoint.
+
+## Testing, Benchmarking, and Gates
 
 ```sh
-CMD <root> --emit-sub=<sub> --manifest-dir=<abs project dir> --out-dir=<out-dir> --profile=<p> \
-    --target=<t> --arch=<a> [--target-feature=<list>] [--bootstrap-tags] [--no-lint] \
-    [--const-eval-steps=N] [--const-eval-memory=N] [--emit-id=<id>]
+super-c test --quiet [--filter=S] [--test-shard=K/N] [--test-durations=F] [--test-record-durations[=F]]
+super-c test --quiet [--test-jobs=N] [--test-timeout=S] [--test-no-fork] [app.spc]
+super-c bench [--no-run] [--filter=S]     # SC_BENCH_OUT=<file> writes JSON v3 report
+super-c command gate                      # runs ci/gate.sh (settings in ci/contract.sh; runs tools/std_packages first)
 ```
 
-`super-c <root> --emit-sub=SUB ...` (`bsys::manifest_emit`) enters the project directory, reads its
-build.toml (shards, profiles, the root's directory), and writes `<out-dir>/SUB/raw` exactly as the
-engine's own frontend does, the same bytes for the same compiler; with `--emit-id` it writes the stamp
-record under that identity. It also writes `<out-dir>/SUB/.emit_rewritten`, the tree-relative paths of
-the files it rewrote, one per line: the engine counts them as changed whatever their mtimes say, and
-counts every file as rewritten when a transpiler leaves no such record. The directory is absolute because a WASI guest starts in `/`. The stamp
-identity of an external transpiler (`transpiler_id`) hashes the words of CMD and the content of each
-word that names a file, the program found through PATH: a different transpiler, or new content at the
-same path (a rebuilt `.wasm`), transpiles again, and so does a switch back to the engine's own frontend.
-A transpiler that exits nonzero fails the build: its own diagnostics print on the inherited stderr,
-then `build: transpiler failed (exit N): <argv>`. The wasm self-host fixpoint in the release and debug
-workflows uses this: WASI has no processes, so the native engine runs the wasm compiler under wasmtime
-as its transpile step and links with its own wasm linker.
-
-### Testing
-
-Always pass `--quiet` unless debugging a passing test under `--test-no-fork`:
-
-```sh
-super-c test --quiet                   # discover tests/**/*.spc, build, run
-super-c test --quiet --filter=parse    # build-time and run-time substring match
-super-c test --quiet --test-shard=1/4  # CI sharding balanced by tests/durations.tsv
-super-c test --quiet --test-record-durations
-super-c test --test-shard=1/2 --test-durations=tests/durations/<lane>.tsv --test-record-durations=s1.tsv
-super-c test --quiet --test-jobs=8 --test-timeout=120
-super-c test --test-no-fork            # in-process (for debuggers; should_panic skipped)
-super-c test --quiet app.spc           # run one file's @test functions
-```
-
-For `@test` attributes, fixtures, fork isolation, output replay, and sharding details, see
-`super-c-testing`.
-
-### Benchmarking
-
-```sh
-super-c bench                # build and run pub @bench fns under bench/
-super-c bench --no-run       # build build/bench-bin only (for profiling)
-super-c bench --filter=S     # build and run only matching benchmarks (avoids cross-lane reachability)
-super-c command profile      # run [command.profile] from build.toml
-```
-
-Always filter profiling/measurement builds (`--filter=self_transpile` or `self_compile`) so
-concurrency cancellation probes do not enter compiler loops; prebuild `bench/simd_baseline`
-with `sh bench/simd_baseline/kernels.sh` before unfiltered or SIMD runs. `SC_BENCH_OUT=<file>`
-writes the JSON bench report (schema `"v":3`). For the full A/B protocol and phase metrics, see
-`super-c-compiler-optimization`
+Always pass `--quiet` for tests (drop only with `--test-no-fork`). Always `--filter` compiler
+benchmarks (`self_transpile`/`self_compile`) so concurrency probes do not enter compiler loops;
+prebuild `bench/simd_baseline` via `sh bench/simd_baseline/kernels.sh`. Details:
+`super-c-testing` and `super-c-compiler-optimization`
 ([measurement.md](../../super-c-compiler-optimization/references/measurement.md)).
 
-### Gates
+## Formatting (`fmt`) and Linting (`lint`)
 
 ```sh
-super-c command gate         # ci/gate.sh: the full correctness gate (settings in ci/contract.sh)
+super-c fmt [--check] [-s] [path|-]       # Wadler width 120; @fmt.skip exempts; -s (--simplify) strips unneeded turbofish/let annotations
+super-c lint [--fix] [--const] [--proofs] [--target=T --arch=A --target-cpu=C]
 ```
 
-`ci/contract.sh` holds the gate's settings: the profiles, the worker count and task-delay
-seeds, the strict C flags, the readability rules and the files excluded from byte
-comparison. Before the fixpoint the gate builds and runs `tools/std_packages` over
-`std/packages.toml` (both modes): every std package declared with its tier, no upward tier edge,
-no import cycle across packages, and platform FFI only in `std::platform` and the exempt substrate
-modules.
+- `fmt` preserves trailing `;` (value vs statement blocks) and `return a, b;` vs `return (a, b);`.
+  `fmt -s` requires an error-free program and cannot combine with `--check`.
+- `lint` checks unused imports/members/labels/`pub` (only in non-`[lib]` projects with `src/` or
+  standalone scripts), unnecessary `mut`/`unsafe`/casts, unreachable code, constant conditions
+  (skips build constants and `do { } while false`), dead stores, discarded pure results,
+  `missing-free` (error), bare variant/slice-arg simplifications, and redundant `@target_feature`
+  `unsafe`. Nested subdirectories with `build.toml` lint as nested projects.
+- `--const` suggests `const fn` (skips `@no_const` and `@platform`/`@arch`/`@when`-gated items).
+- `--proofs` flags costly `assert`s with proved lemma rewrites (`--fix` trims unneeded proof steps).
 
-### Formatting
+## Language Server (`super-c lsp`)
+
+Stdio JSON-RPC server (`src/lsp/server.spc`, VS Code extension in `editors/vscode/`):
+- Capabilities: diagnostics, hover (with reflection docs and struct/field layout), goto def/type/
+  impl, references, highlight, rename, formatting, quick fixes, completion (including header
+  probes), signature help (including `<` type args), document/workspace symbols, folding,
+  selection ranges, inlay hints, semantic tokens.
+- Keeps bodies only for open docs, CTFE demands, and pending borrowck (closed bodies re-parse on
+  demand). Coalesces waiting `didChange` messages, runs full analysis + always-panics + deferred
+  asserts + lints with nearest `build.toml` settings, then incremental `borrowck_round` (with
+  `@tail_recurse` and cross-module recursion checks), yielding to incoming edits/requests.
+- Benchmark with `super-c bench --filter=lsp_` (`lsp_session`, `lsp_reuse`; `SC_LSP_STATS`).
+
+## Scaffolding, Custom Commands, Bindgen, and Vendor
 
 ```sh
-super-c fmt                  # format all .spc files in-place (the default; Wadler, width 120)
-super-c fmt --check          # exit non-zero if any file would change (CI gate)
-super-c fmt path/file.spc    # format specific paths; `fmt -` reads stdin
-super-c fmt -s               # first remove what bodies do not need (`--simplify`, below)
+super-c new <dir> | super-c init
+super-c command <name>                    # runs [command.<name>] from build.toml (built-ins reserved)
+super-c bindgen header.h -o out.spc       # flags: --link=, --header=, -I, --from=, --cflag=, --sysroot=
+super-c vendor <source>                   # copies into vendor/<name> (--dir=, --ref=, --force); strips .git, writes .vendor
 ```
-
-`@fmt.skip` on an item exempts it from formatting. fmt keeps a block's last `;` as written: it
-decides whether the block is a value (`{ x }`) or a statement block (`{ x; }`). It keeps
-`return a, b;` and `return (a, b);` as written.
-
-`fmt -s` (`--simplify`) removes the turbofish lists (`Vector::<u8>::new()`, `id::<u8>(x)`,
-`x.f::<T>()`) and `let` annotations (`let n: usize = v.len();`) that function bodies do not need,
-then formats. It loads the paths as `lint` does and checks them once: after a body checks, the
-checker takes its candidates out of the syntax and checks that body again (`tc_simplify`); a group
-that changes a node's type or reports an error goes back and splits in two. A check of the edited
-batch from its text then confirms the removals: a function whose nodes type otherwise or that
-reports an error keeps all its candidates, and the batch is checked again. The cost is about two
-`lint` runs. An annotation that gives an unsuffixed literal another type than its default
-(`let x: u8 = 3;`) is not a candidate. The program must check before ("'-s' needs a program without
-errors"); `--check` does not combine with `-s`. A removed turbofish can leave a qualified variant
-(`Option::None`), which the default lint then shortens.
-
-### Linting
-
-```sh
-super-c lint                 # default-on lints (errors on missing-free)
-super-c lint --fix           # apply machine fixes, re-lint to fixpoint
-super-c lint --const         # flag functions provably const-evaluable
-super-c lint --fix --const   # make those functions const, save compile time
-super-c lint --target=linux --arch=x86_64 --target-cpu=x86-64-v3   # another target's items and features
-super-c lint --proofs        # also prove the contracts; flag costly asserts with a proved lemma rewrite
-super-c lint --proofs --fix  # also remove the proof steps no proof needs
-```
-
-`--proofs` proves the contracts of the linted files and records the solver steps of each obligation.
-An `assert` whose condition or `by` block splits the paths (`||`, `==>`, `if`) and makes the
-obligations after it prove on 4 or more paths for 50000 steps or more (`proof_paths`), or whose own
-proof takes 200000 steps or more (`proof_cost`), gets a lemma rewrite: the condition as the
-`ensures`, the `by` block as the body, the locals it names as parameters, and the parts of the
-function's `requires` over them. The lint applies the rewrite to a copy of the file, proves the
-function and its lemmas again (on top of the function's rewrites it kept), and shows the warning
-with the lemma and the call (`= help:`) only when they prove in 90% of the steps or fewer; it shows
-nothing for another. With `--fix`, a file whose proofs take 20000 steps or more loses each lemma call,
-and each assert inside a lemma or inside another assert's `by` block, whose removal keeps every proof
-of the file within its first steps; an unneeded assert of a function's body is reported, not removed.
-
-Two default lints write the shorter forms, with fixes: a qualified variant value that resolves bare
-(`Option::Some(x)` to `Some(x)` through the expected type or as a prelude variant; a qualifier with
-type arguments only where the expected type gives them; none where another binding in scope takes
-the bare name), and a call argument `x.as_str()` (`as_slice`, `as_mut_slice`) on a place that
-converts as `&x` (`&mut x`).
-
-`lint` applies build.toml's `target-cpu` and `target-features` when the file exists, then the
-command line's, as a build does. In a project with `src/`, a subdirectory with its own
-`build.toml` is a nested project: `lint` checks it as `lint` run in that subdirectory does
-(its manifest, its imports; `lint_project` in `src/main.spc`). A batch that holds a file of the
-manifest's test directory lints with `TEST` set, as `super-c test` builds it.
-
-Lints: unused imports/members/labels, unnecessary `mut`/`unsafe`/cast, unreachable
-statements/arms/branches (after a `return`, an `if` whose two branches both leave, a
-`switch` whose arms all leave, a `loop` no `break` leaves; the dead branch of a constant
-condition), constant conditions
-(a closed `if`/`while` condition the engine folds: `--fix` folds an `if` statement into
-its live branch, drops `while false`, spells `while true` as `loop`; `do { } while
-false` is the run-once idiom and is left alone; a condition over a build constant such as
-`PLATFORM` or `PROFILE` is a deliberate switch and never reported), dead stores, discarded
-pure results, redundant casts, owning unions without `Free`. A module whose code the
-platform filter removed (a build-constant `if` or `switch`) skips the lints that count
-uses or reachability, as a module with `@platform` or `@arch` items skips the unused-import
-and unused-member lints.
-An `unsafe` whose only reason is a call or pointer of a `@target_feature` function is
-unnecessary where the caller's features hold the callee's; a build reports it with its other
-lints.
-
-`print`, `println`, `eprint` and `eprintln` are prelude functions (`std/string.spc`) the
-compiler lowers itself, so an `import stdio;` used only for printing is unused. The
-unused-`pub` lint runs only where no external caller can exist: `super-c lint` with no path of a
-project with `src/` whose `build.toml` declares no `[lib]` (listed files load without the modules
-that import them, so their `pub` items stay live), and a script build with no `build.toml`
-in the working directory (`src/main.spc`); it never applies to std or ffi
-modules (`lint_pub_applies` in `src/driver/emit.spc`). A `[lib]` build lints its closure
-once: in the static pass when `type` holds `static`, else in the shared pass. `--const` never suggests a
-`@no_const` function: a `const fn` whose call always panics turns the call into an error in every
-program that makes it, so a function such as std's `panic` takes the tag (`cs_check_fn` in
-`src/driver/emit.spc`). Nor does it suggest a `@platform`-, `@arch`- or `@when`-gated function, or a
-function that calls one: another build compiles another variant (`Ast::build_gated`), so every target
-gets the same suggestions. It lints std modules only when a listed file names one. A listed file of
-the std tree in use (`std/` or `ffi/` beside the `SC_STD_DIR` directory, such as a copy inside the
-workspace) loads as the std module its imports name, wherever the project roots, and so does a
-swept file in the language server (`loader::batch_module`).
-
-### Language server
-
-```sh
-super-c lsp                  # stdio JSON-RPC language server
-```
-
-Advertised capabilities (`src/lsp/server.spc:capabilities_with`): push diagnostics,
-hover, go-to-definition, type definition, implementation, references, document
-highlight, rename (with prepare), document formatting, code actions (quick fixes),
-completion, signature help, document and workspace symbols, folding ranges, selection
-ranges, inlay hints, and semantic tokens (full + range). Definition, hover and implementation on an
-operator (`+`, a unary `-`, `+=`, the brackets of `v[i]`) name the method the checker chose for it
-(`op_method`: `index_mut` for a written element); rename and references do not, since an operator
-site does not spell the method's name. Hover documents the reflection
-constructs no declaration documents (`reflect_hover`): the intrinsics and the members of an
-`inline for` binder, by binder kind. Hover on an interface in a bound or a conformance shows the interface
-instance with its defaulted arguments (`Mul<V<T, N>>`); a type's signature shows its generic
-parameters. Hover adds the layout, as C++ language servers do (`layout_line`), one item per line in a
-code block: a struct, union or enum's size and alignment, a variable's, a field's offset, size and
-alignment. A use takes the instance it names (`S<i32>`, `g.t`); a declaration lays out its default
-instance (each defaulted parameter bound to its default, `Svc.defaults`); none where a parameter without
-a default decides it. Signature help (also on `<`) covers a type argument list (`Mul<`, `f::<`), read from the
-text so a list still being typed is found (`type_args_help`). Completion offers the generic
-parameters of every declaration around the cursor; where no parsed item spans the cursor (a header
-that does not parse yet), it completes from a probe that splices `__lsp_c`, `__lsp_c;` or `__lsp_c>`. The VS Code extension is in
-`editors/vscode/`. Between analysis
-rounds the server keeps only the open documents' function bodies, the bodies the constant engine
-demanded and the bodies of modules that owe a borrow check; a closed module's bodies parse back
-on demand (`syntax-ownership.md` in the compiler-internals skill). The workspace sweep analyzes every file with the import roots `super-c lint` gives it
-(`Server::roots_of`), and so does the root of an open document outside every package
-(`Server::file_roots`): a directory with its own `build.toml` is a nested project, with its own
-roots, manifest settings and out-dir. The server handles one message
-at a time over a reader on its descriptor: a `didChange` folds every `didChange` already
-waiting into its round, so a superseded buffer is never analyzed; every `publishDiagnostics`
-for an open document carries the `version` it analyzed.
-
-An analysis round reports what `super-c build` reports up to the borrow check: parse, resolve
-and type errors, the feature errors, the always-panics check (an error, with or without lints),
-the deferred static_asserts and constants, the lints and the package-wide unused-item lint (only
-for a package without an analysis error), with the profile names, the constant engine budgets
-(`const-eval-steps`, `const-eval-memory`), the proof budget (`prove-steps`) and the CPU level and features (`target-cpu`,
-`target-features`, at the `debug` profile, as `super-c build` takes them) of the nearest
-`build.toml`; without one, the target's baseline features (`lsp_build_settings`).
-It publishes, then the borrow round (`Server::borrowck_round`) runs the borrow checks the round
-owes, module by module, with the `@tail_recurse` errors (it elaborates and converts only a
-tagged function's bodies), and publishes again when records changed. The round lowers with the
-build's cancellation checks only a module with a `@tail_recurse` function (one of its reasons is
-a check after the self call, `it can accept a task cancellation`): every analysis of a module
-records its reachability scan (`Package.reach_scans`, `Package::co_scan`, kept while its bodies
-are released), and after an analysis round that changed a scan, the scans are solved
-(`Package::reach_solve`) when such a module exists; when the answer changed, every such module
-owes its borrow check again, so an edit of the module that launches a task reaches the error. A
-round that finishes
-runs the unbounded-recursion check over the function summaries each module's last borrow
-check recorded (`Package.recur`), so a cycle through modules is reported and cleared as
-either module changes. A `didChange` that arrives
-during the round stops it at the next item, and nothing it found is published before the
-edit's analysis round; a request stops it after the check in progress (a request waits for one
-module's check at most), and the next round resumes, so every round that no edit stops finishes
-a check. A module whose own analysis failed owes no borrow check; a module whose import closure
-has an error waits for it.
-
-To measure the server, run `super-c bench --filter=lsp_` from the repository root (POSIX only):
-`lsp_session` runs a scripted session on this repository in-process and reports latency, cycles,
-allocations and peak memory per step; `lsp_reuse` reports the modules each edit analyzes again and
-the bytes the manifest root retains by kind. `SC_LSP_STATS` shows what each round retains.
-
-### Project scaffolding
-
-```sh
-super-c new hello            # create a new project directory
-super-c init                 # initialize in the current directory
-```
-
-### Custom commands
-
-```sh
-super-c command bootstrap    # run [command.bootstrap] from build.toml
-super-c command profile      # run [command.profile] from build.toml
-```
-
-Built-in subcommand names are reserved and cannot be shadowed.
-
-### Bindings and vendoring
-
-```sh
-super-c bindgen header.h -o out.spc    # generate .spc bindings from a C header
-                                       # (--link=, --header=, -I, --from=, --cflag=, --sysroot=)
-super-c vendor <source>                # vendor a dependency (--dir=, --ref=, --force)
-```
-
-`vendor` copies a dependency into `<root>/vendor/<name>` (`vendor_dep` in
-`src/build_system/build.spc`). A git source (a scheme, `git@`, or a `.git` suffix) gets a
-full clone that includes its submodules; `--ref` checks out a branch, tag or commit, and the
-submodules follow it; then every `.git` entry is removed, at every level. A local directory is
-copied without any `.git` entry.
-`vendor/<name>/.vendor` records the source and, for git, the commit. The manifest records
-nothing: `import vendor::<name>::<module>;` resolves by path.

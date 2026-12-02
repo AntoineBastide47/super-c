@@ -1,50 +1,28 @@
 ---
 name: super-c-concurrency
-description: "Covers concurrent programming in Super-C: the launch keyword, stackful coroutines, work-stealing scheduler, Arc/Mutex/RwLock/Channel, Send/Sync enforcement, data parallelism, async I/O, select, and task diagnostics. Use when writing concurrent Super-C programs, debugging races, or understanding the runtime model."
+description: "Super-C concurrency: launch coroutines, M:N scheduler, Arc/Mutex/RwLock/Channel, Send/Sync, data parallelism, async I/O, select, diagnostics."
 allowed-tools: Bash Read
 ---
 
 # Super-C Concurrency
 
+Structured concurrency via stackful coroutines (`launch || { .. };`) on a lazily-started M:N
+work-stealing pool, with compile-time `Send`/`Sync` checks (`fn move() + Send + 'static`).
+
 ## Agent checklist
 
-- Identify task, thread, and blocking-pool boundaries.
-- Check `Send` and `Sync` requirements at every cross-thread boundary.
-- Use task-aware primitives for coroutine code.
-- Define shutdown ownership for every runtime pool started by the program.
-
-Super-C provides structured concurrency through stackful coroutines on an M:N scheduler,
-with compile-time safety enforced by `Send`/`Sync` marker interfaces.
-
-## launch
-
-```superc
-launch || {
-    println("hello from a coroutine");
-};
-```
-
-`launch` spawns a stackful coroutine on a lazily-started work-stealing pool (one pthread
-per CPU by default, or `runtime::set_worker_count(n)`). Both closure spellings work:
-`launch || { .. };` and `launch fn() { .. };`. Call `runtime::shutdown()` before main
-returns (`import std::parallel::runtime as runtime;`).
-
-**Bound:** `fn move() + Send + 'static`. `Send` prevents un-sendable values from crossing
-thread boundaries. `'static` prevents borrowing the launcher's stack frame. `fn move`
-ensures the closure owns its captures.
-
-`launch` is a **sugar keyword**: the parser emits a `NODE_LAUNCH` marker, and a desugar
-pass lowers it to `runtime::submit(...)` before typecheck. No later pass ever sees the
-marker. The runtime module is loaded conditionally: programs without `launch` pay nothing.
+- Identify task, thread, and blocking-pool boundaries; use task-aware primitives inside coroutines.
+- Verify `Send`/`Sync` at every cross-thread boundary.
+- Call `runtime::shutdown()` before `main` returns (`import std::parallel::runtime as runtime;`).
 
 ## Reference files
 
 Read only the file the task needs:
 
-- [coroutines.md](references/coroutines.md): stackful coroutines, the scheduler, Send and Sync.
-- [sync-and-channels.md](references/sync-and-channels.md): Mutex, RwLock, atomics, channels, select.
-- [data-parallelism.md](references/data-parallelism.md): parallel range, each, reduce, inline for.
+- [coroutines.md](references/coroutines.md): `launch` desugar, stackful coroutines, preemption/safepoints, scheduler, `Send`/`Sync`.
+- [sync-and-channels.md](references/sync-and-channels.md): `Mutex`, `RwLock`, atomics, channels, `select`.
+- [data-parallelism.md](references/data-parallelism.md): parallel range, each, reduce, inline `for`.
 - [io-and-blocking.md](references/io-and-blocking.md): async I/O and blocking calls.
-- [diagnostics.md](references/diagnostics.md): task diagnostics, deterministic concurrency tests, hunting races/hangs, measuring the runtime.
+- [diagnostics.md](references/diagnostics.md): task diagnostics, deterministic concurrency tests, race/hang hunting, runtime measurement.
 - [cancellation.md](references/cancellation.md): cancellation sources and groups, shutdown.
-- [primitives.md](references/primitives.md): API reference for atomics, threads, Arc, locks, channels, WaitGroup, and Condvar.
+- [primitives.md](references/primitives.md): API reference for atomics, threads, `Arc`, locks, channels, `WaitGroup`, `Condvar`.

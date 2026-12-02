@@ -27,6 +27,17 @@ bootstrap) and checks out the tag. No persistent semantic cache exists: the per-
 native record are keyed by the compiler binary and the emitted bytes, and the prelude images by the
 compiler identity, so a rollback converts nothing.
 
+### Bootstrap Command and Recovery from a Broken Compiler
+
+`super-c command bootstrap` runs three steps: current compiler builds stage-1 with
+`--bootstrap-tags`, stage-1 builds stage-2, and stage-1 is removed (stage-2 is the verified binary).
+
+A compiler that over-rejects valid source cannot rebuild itself, and reverting source does not
+help. Download the release binary (`gh release download --pattern super-c-macos-arm64.tar.gz`)
+and rebuild with `build --bootstrap-tags -fno-prove` as `check.sh` does, then continue with the
+rebuilt compiler. The same command with the current binary recovers from a pull whose std proofs
+the current binary cannot prove.
+
 ## @platform Bootstrap Tags
 
 ```superc

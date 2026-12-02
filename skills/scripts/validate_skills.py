@@ -20,7 +20,11 @@ ENV_RE = re.compile(r"\bSC_[A-Z0-9_]+\b")
 ATTRIBUTE_RE = re.compile(r"(?<![A-Za-z0-9_])@[a-z][a-z0-9_.]*(?:\([^\n)]*\))?")
 DATE_RE = re.compile(r"\b202[0-9]-[0-9]{2}\b")
 DOUBLED_HEADING_RE = re.compile(r"^# (.+)\n\n## \1$", re.M)
+FRONTMATTER_RE = re.compile(r"^---\n(.*?)\n---\n", re.S)
 MAX_LINE_LEN = 2000
+MAX_FRONTMATTER_BYTES = 260
+MAX_SKILL_BYTES = 4000
+MAX_REF_BYTES = 18000
 
 # Flags of other tools the binary skill shows in their own command lines.
 EXTERNAL_FLAGS = {"--rate", "--argv0", "--strip-all", "--in-process", "--show-sdk-path", "--icf"}
@@ -170,16 +174,37 @@ def check_authoring_rules(errors: list[str]) -> None:
                 )
             if DATE_RE.search(line):
                 errors.append(f"{rel}:{lineno}: hardcoded calendar date found (use git tag or remove)")
-            if "see Header Types" in line and doc.parent.name not in ("super-c-ffi", "skills", "super-c-skill-maintenance"):
+            if "see Header Types" in line and not any(
+                part in ("super-c-ffi", "super-c-skill-maintenance") for part in doc.parts
+            ) and doc.name != "README.md":
                 errors.append(f"{rel}:{lineno}: stray 'see Header Types' boilerplate")
 
     for skill_dir in sorted(p for p in SKILLS.iterdir() if p.is_dir() and p.name.startswith("super-c-")):
         skill_md = skill_dir / "SKILL.md"
         refs_dir = skill_dir / "references"
-        if not skill_md.exists() or not refs_dir.exists():
+        if not skill_md.exists():
             continue
         skill_body = skill_md.read_text(encoding="utf-8")
+        skill_bytes = len(skill_body.encode("utf-8"))
+        if skill_bytes > MAX_SKILL_BYTES:
+            errors.append(
+                f"{skill_md.relative_to(ROOT)}: size {skill_bytes} B exceeds {MAX_SKILL_BYTES} B budget (move detail to references/)"
+            )
+        fm_match = FRONTMATTER_RE.match(skill_body)
+        if fm_match is not None:
+            fm_bytes = len(fm_match.group(1).encode("utf-8"))
+            if fm_bytes > MAX_FRONTMATTER_BYTES:
+                errors.append(
+                    f"{skill_md.relative_to(ROOT)}: frontmatter {fm_bytes} B exceeds {MAX_FRONTMATTER_BYTES} B budget"
+                )
+        if not refs_dir.exists():
+            continue
         for ref in sorted(refs_dir.glob("*.md")):
+            ref_bytes = ref.stat().st_size
+            if ref_bytes > MAX_REF_BYTES:
+                errors.append(
+                    f"{ref.relative_to(ROOT)}: size {ref_bytes} B exceeds {MAX_REF_BYTES} B budget (trim or split by topic)"
+                )
             needle = f"references/{ref.name}"
             if needle not in skill_body:
                 errors.append(f"{skill_md.relative_to(ROOT)}: unindexed reference file {needle}")

@@ -116,3 +116,19 @@ Header parsing and `--emit-c` builds use `push_c_env` (`-std=c11 -D_POSIX_C_SOUR
 - **Windows (mingw):** see `super-c-self-hosting`
   ([bootstrap.md](../../super-c-self-hosting/references/bootstrap.md), Windows (mingw)) for
   POSIX emulation quirks (`st_ino`, text mode, `tmpfile`, `abort`).
+
+## Common Mistakes
+
+| Mistake | Fix |
+|---|---|
+| Passing `str` to C `%s` | Use `%.*s` with `.len()` + `.ptr()` (`str` has no `.cstr()`) |
+| Missing `unsafe` on extern call | Add `unsafe` prefix or block |
+| Repeating `@link` in importers | Declare it once on the binding module |
+| Using `void` for opaque types | Use `type X;` (with its defining header) |
+| Assuming `String::ptr()` is NUL-terminated | Use `String::cstr()` (or `std::platform::path::native` in std) |
+| Inventing an opaque type name (`type CFile;`) | Name a real C type defined by the header |
+| Mirroring a C struct as a Super-C `struct` | Declare it in the header's extern block (header type) |
+| Passing a Super-C struct via `*void` or wrapper | Pass directly in the `extern "C"` call, use a header type, or tag `@ordered` |
+| Typedef'd header type as `struct pthread_attr_t {}` | Add `@import("pthread_attr_t")` |
+| `@import` before the extern block | Put `@import` on the `fn` inside the block |
+| Declaring `bool` for a C `int`-returning fn | Declare `i32` and compare with 0 (`bool` tests only the low bit) |

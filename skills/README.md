@@ -29,32 +29,39 @@ pipeline order, and internal helper names.
 
 ## Skill authoring rules
 
-Every edit to a skill or reference must obey these rules:
+Every edit to a skill or reference must obey these rules (checked by
+`skills/scripts/validate_skills.py`):
 
-1. **Routing over transcription.** State contracts, invariants, and where to look
+1. **Progressive disclosure and size budgets.** Keep frontmatter **<= 260 B** and
+   `SKILL.md` **<= 4,000 B** (target **<= 2,500 B**): routing, hard constraints,
+   checklist, and reference index only. Put procedures, tables, and examples in
+   focused `references/*.md` files (**<= 18,000 B** per file; split by topic if a
+   reference grows past the budget). Repeated `SKILL.md` loads stay cheap, and
+   reading one reference never floods context.
+2. **Routing over transcription.** State contracts, invariants, and where to look
    in source. Do not transcribe private helper names, internal struct fields, or
    per-pass implementation trivia into prose; point to the `.spc` file so readers
    inspect current code with `git grep`.
-2. **One canonical owner per fact.** State each rule, command, table, or platform
+3. **One canonical owner per fact.** State each rule, command, table, or platform
    quirk once in its owning skill and link to it from other skills. Do not repeat
    rules already in `AGENTS.md`, and do not copy large tables that live in source
    (`src/ir/cpu_features.spc`, `src/target/table.spc`).
-3. **No walls of text or bloated table cells.** Keep every line and table cell
+4. **No walls of text or bloated table cells.** Keep every line and table cell
    short (under 2,000 characters; `validate_skills.py` enforces this). Move
    multi-sentence explanations out of table cells into headed subsections.
-4. **Current behavior only.** Do not keep historical PR logs, before/after
+5. **Current behavior only.** Do not keep historical PR logs, before/after
    benchmark tables, superseded design histories, single-machine timing numbers,
    calendar dates (`202x-xx`), or "until a release" notes once the feature ships.
    State the current rule or threshold as a fact, or give the command that measures it.
-5. **Super-C specific only.** Omit generic CS textbook advice (big-O, stack vs
+6. **Super-C specific only.** Omit generic CS textbook advice (big-O, stack vs
    heap, keep functions small) and cross-language comparison tables (Go, Odin, C++).
-6. **File placement discipline.** Put each fact in the file its title names. Do
+7. **File placement discipline.** Put each fact in the file its title names. Do
    not park unrelated CI, WASI, or emitter notes inside another topic's reference.
-7. **Clean structure and artifacts.** Index every `references/*.md` file in its
+8. **Clean structure and artifacts.** Index every `references/*.md` file in its
    `SKILL.md`. Do not double headings (`# Title` immediately followed by
    `## Title`). Do not copy cross-skill boilerplate (such as `"see Header Types"`
    outside `super-c-ffi`). Never commit `.pyc`, `__pycache__`, or `.DS_Store` files.
-8. **No plan or phase references.** Skills and references contain no plan or
+9. **No plan or phase references.** Skills and references contain no plan or
    phase labels ("plan v2", "the plan's gate", "Phase-3"). Driver phase names
    (`plan`, `borrowck`, `render`) and the optimization skill's numbered steps stay.
 
@@ -81,8 +88,9 @@ Use `--report` to map changed source files to skills that require review. Use
 
 The validator checks local links, source references, documented CLI flags,
 environment variables, attributes, pipeline symbols, the declared git tag,
-reference indexing, line length limits, doubled headings, calendar dates, stray
-boilerplate, and tracked bytecode artifacts. It does not replace code review.
+reference indexing, frontmatter/`SKILL.md`/reference size budgets, line length
+limits, doubled headings, calendar dates, stray boilerplate, and tracked bytecode
+artifacts. It does not replace code review.
 
 ## Agent checklist
 
