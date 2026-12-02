@@ -444,52 +444,70 @@ pub(package) struct Owner {
 /// pure function of (module, type), so jobs that set one at once write the same bits, by an atomic or; a
 /// type id past its row stays in the job's own memo.
 pub(package) struct SharedMemos {
-    words: UnsafeCell<Vector<u64>>,
-    at: Vector<usize>, // per module, its first row's first word
-    n: Vector<usize>, // per module, the words of a row
+    gwords: UnsafeCell<Vector<u64>>, // published package-wide types: 3 rows of `gw` words
+    gw: usize,
+    words: UnsafeCell<Vector<u64>>, // per-module provisional types: 3 rows of `n[m]` words
+    at: Vector<usize>, // per module, its first provisional row's first word
+    n: Vector<usize>, // per module, the words of a provisional row
 }
 
 extend SharedMemos {
-    /// The rows of every module of package `p`.
+    /// The shared global rows (published types) and per-module provisional rows of package `p`.
     pub(package) fn new(p: &loader::Package) SharedMemos {
         let nm = p.modules.len();
+        let mut gw: usize = 0;
         let mut at = Vector::<usize>::with_capacity(nm);
         let mut n = Vector::<usize>::with_capacity(nm);
         let mut total: usize = 0;
         for m in 0..nm {
-            let w = if p.modules.at(m).has_ast {
-                memo_words(unsafe &*p.module_ast_const(m as ModuleId))
-            } else {
-                0usize
-            };
+            let mut w: usize = 0;
+            if p.modules.at(m).has_ast {
+                let a = unsafe &*p.module_ast_const(m as ModuleId);
+                if gw == 0 && a.gt.p != null {
+                    gw = (unsafe (*a.gt.p).len() + 31) / 32;
+                }
+                w = (a.pool.len() + 31) / 32;
+            }
             at.push(total);
             n.push(w);
             total += 3 * w;
         }
+        let mut gwords = Vector::<u64>::with_capacity(3 * gw);
+        gwords.resize_default(3 * gw);
         let mut words = Vector::<u64>::with_capacity(total);
         words.resize_default(total);
-        return SharedMemos { words: UnsafeCell::<Vector<u64>>::new(words), at: at, n: n };
+        return SharedMemos {
+            gwords: UnsafeCell::<Vector<u64>>::new(gwords),
+            gw: gw,
+            words: UnsafeCell::<Vector<u64>>::new(words),
+            at: at,
+            n: n,
+        };
     }
 }
 
-// The words of a memo of a module (`cache_set`) for every type id `ty_dense` gives there: the package's
-// types and the module's own (`a`).
-const fn memo_words(a: &Ast) usize {
-    let mut n = a.pool.len();
-    if a.gt.p != null {
-        n = n.max(unsafe (*a.gt.p).len());
+const fn memo_words_for(a: &Ast, global: bool) usize {
+    if global {
+        return (unsafe (*a.gt.p).len() + 31) / 32;
     }
-    return (2 * n + 31) / 32;
+    return (a.pool.len() + 31) / 32;
 }
 
-// The shared word of memo `k` (0 owns, 1 carries, 2 observes) that holds dense type index `i` of module
-// `mid`, null when `sh` is or the row ends before it.
+// The shared word of memo `k` (0 owns, 1 carries, 2 observes) that holds type index `i` (global
+// published id when `global`, else module `mid`'s provisional index), null when out of range.
 @always_inline
-const fn shared_word(sh: *const SharedMemos, k: usize, mid: ModuleId, i: usize) *mut u64 {
+const fn shared_word(sh: *const SharedMemos, k: usize, mid: ModuleId, i: usize, global: bool) *mut u64 {
     if sh == null {
         return null;
     }
     let s = unsafe &*sh;
+    if global {
+        if i >> 5 >= s.gw {
+            return null;
+        }
+        let base = unsafe (*s.gwords.get()).as_mut_ptr();
+        return unsafe (base + k * s.gw + (i >> 5));
+    }
     let m = mid as usize;
     if i >> 5 >= s.n[m] {
         return null;
@@ -499,22 +517,37 @@ const fn shared_word(sh: *const SharedMemos, k: usize, mid: ModuleId, i: usize) 
     return unsafe (base + off);
 }
 
-// Read/grow a `[mid][ty]` cache entry of memo `k` (`shared_word`); -1 means uncomputed. Type ids are dense
-// per module.
+// Read a cache entry of memo `k` (`shared_word` or local `arr`); -1 means uncomputed. Published
+// global types share one row (`slot = 0` locally, `gwords` in `SharedMemos`) across all modules.
 @always_inline
-const fn cache_get(arr: &mut Vector<Vector<u64>>, sh: *const SharedMemos, k: usize, mid: ModuleId, ty: TypeId) i32 {
-    let i = ty_dense(ty);
-    let w = shared_word(sh, k, mid, i);
+const fn cache_get(
+    arr: &mut Vector<Vector<u64>>,
+    sh: *const SharedMemos,
+    k: usize,
+    mid: ModuleId,
+    ty: TypeId,
+    global: bool,
+) i32 {
+    let i = if global {
+        ty as usize
+    } else {
+        (ty & TYPE_PROV_MASK) as usize
+    };
+    let w = shared_word(sh, k, mid, i, global);
     if w != null {
         return (unsafe atomic::load_u64(w, 0) >> (i & 31) as u64 * 2 & 3) as i32 - 1;
     }
-    if arr.len() <= mid as usize {
+    let slot = if global {
+        0usize
+    } else {
+        mid as usize + 1
+    };
+    if arr.len() <= slot {
         return -1;
     }
-    return memo2_get(arr.at(mid as usize), i);
+    return memo2_get(arr.at(slot), i);
 }
 
-// A module's own memo takes `words` (`memo_words`) at its first entry: most grow to about that.
 @always_inline
 fn cache_set(
     arr: &mut Vector<Vector<u64>>,
@@ -522,11 +555,16 @@ fn cache_set(
     k: usize,
     mid: ModuleId,
     ty: TypeId,
+    global: bool,
     r: bool,
     words: usize,
 ) {
-    let i = ty_dense(ty);
-    let w = shared_word(sh, k, mid, i);
+    let i = if global {
+        ty as usize
+    } else {
+        (ty & TYPE_PROV_MASK) as usize
+    };
+    let w = shared_word(sh, k, mid, i, global);
     if w != null {
         let val: u64 = if r {
             2
@@ -536,10 +574,15 @@ fn cache_set(
         let _ = unsafe atomic::or_u64(w, val << (i & 31) as u64 * 2, 0);
         return;
     }
-    while arr.len() <= mid as usize {
+    let slot = if global {
+        0usize
+    } else {
+        mid as usize + 1
+    };
+    while arr.len() <= slot {
         arr.push(Vector::<u64>::new());
     }
-    let v = arr.index_mut(mid as usize);
+    let v = arr.index_mut(slot);
     if v.capacity() == 0 {
         v.reserve_exact(words);
     }
@@ -1660,8 +1703,11 @@ extend Gen {
     // container, on through the container's references (MB_THROUGH; `store_through` marks a store
     // through a reference).
     fn member_store(self: &mut Self, s: &ir::Statement, mark: usize) {
+        if !self.loans || mark == self.f.subsets.len() {
+            return;
+        }
         let dor = self.origin_of_place(s.place);
-        if !self.loans || dor == BF_NONE || self.place_of(s.place).proj_len == 0 || self.behind_raw(s.place) {
+        if dor == BF_NONE || self.place_of(s.place).proj_len == 0 || self.behind_raw(s.place) {
             return;
         }
         let pb = self.place_bounds(s.place);
@@ -2053,6 +2099,9 @@ extend Gen {
     // outlive (`Ast::call_lts`), into `out`.
     fn call_lt_pairs(self: &Self, sp: tok::Span, out: &mut Vector<u64>) {
         let a = self.owner().ast_of(self.body().module);
+        if a.call_lts.len() == 0 {
+            return;
+        }
         let key = sp.start as u64 << 32 | sp.end as u64;
         let mut i = switch a.call_lt_at.get(&key) {
             Some(v) => *v,
@@ -4800,6 +4849,9 @@ extend Gen {
         }
         let na = self.assign_sites.len();
         let nl = self.f.loans.len();
+        if nl == 0 {
+            return;
+        }
         if na * nl >= 1024 {
             // Loans bucketed by their place's base local: a site can only kill loans on its own
             // base (kill_covers demands equal bases), so the na*nl sweep shrinks to the matches.
@@ -4826,8 +4878,24 @@ extend Gen {
             self.owner().sc_lb_flat = lb_flat;
             self.owner().sc_curp = curp;
         } else {
+            let nloc = self.body().locals.len();
+            let mut lmask: u64 = ~0u64;
+            if nloc <= 64 {
+                lmask = 0;
+                for l in 0..nl {
+                    lmask |= 1u64 << self.place_of(self.f.loans.at(l).place).base as u64;
+                }
+            }
             for a in 0..na {
                 let site = *self.assign_sites.at(a);
+                let base = if site.local != BF_NONE {
+                    site.local
+                } else {
+                    self.place_of(site.place).base
+                };
+                if nloc <= 64 && (lmask >> base as u64 & 1u64) == 0 {
+                    continue;
+                }
                 for l in 0..nl {
                     let lp = self.f.loans.at(l).place;
                     if site.local != BF_NONE {
@@ -5503,7 +5571,8 @@ extend Owner {
             self.low = BUSY_CUT;
             return false;
         }
-        let y = *self.ast_of(mid).type_at(ty);
+        let a = self.ast_of(mid);
+        let y = *a.type_at(ty);
         if y.kind == TypeKind::TYPE_GENERIC {
             for i in f0..f1 {
                 let e = self.subst[i as usize];
@@ -5517,11 +5586,16 @@ extend Owner {
             // `T::Output` is known per instance only: it owns, as an unbounded parameter does.
             return true;
         }
-        if !self.ast_of(mid).type_concrete(ty) {
+        if y.kind != TypeKind::TYPE_ARRAY && y.kind != TypeKind::TYPE_DYN && y.kind != TypeKind::TYPE_FUNCTION && y.kind != TypeKind::TYPE_STRUCT && y.kind != TypeKind::TYPE_ENUM && y.kind != TypeKind::TYPE_INSTANCE {
+            return false;
+        }
+        if !y.concrete {
             return self.owns_raw(mid, &y, f0, f1, depth);
         }
-        // A concrete type reads no frame, so its verdict is a pure function of (mid, ty).
-        let c = cache_get(&mut self.owns_arr, self.shared, 0, mid, ty);
+        // A concrete type reads no frame, so its verdict is a pure function of (mid, ty) — and of
+        // `ty` alone when published in the package table.
+        let global = (ty & TYPE_PROV) == 0 && a.gt.p != null;
+        let c = cache_get(&mut self.owns_arr, self.shared, 0, mid, ty, global);
         if c >= 0 {
             return c != 0;
         }
@@ -5532,7 +5606,7 @@ extend Owner {
         }
         let r = self.owns_raw(mid, &y, 0, 0, depth);
         if self.busy_leave(at, outer) {
-            cache_set(&mut self.owns_arr, self.shared, 0, mid, ty, r, memo_words(self.ast_of(mid)));
+            cache_set(&mut self.owns_arr, self.shared, 0, mid, ty, global, r, memo_words_for(self.ast_of(mid), global));
         }
         return r;
     }
@@ -5657,6 +5731,7 @@ extend Owner {
         for i in base..self.tys.len() {
             if self.owns_f(om, self.tys[i], s0, s1, depth + 1) {
                 r = true;
+                break;
             }
         }
         self.tys.truncate(base);
@@ -5786,16 +5861,18 @@ extend Owner {
         if depth > WALK_DEPTH_MAX {
             return true;
         }
-        let front = self.ast_of(mid).type_concrete(ty);
+        let a = self.ast_of(mid);
+        let front = a.type_concrete(ty);
+        let global = (ty & TYPE_PROV) == 0 && a.gt.p != null;
         if front {
-            let c = cache_get(&mut self.obs_arr, self.shared, 2, mid, ty);
+            let c = cache_get(&mut self.obs_arr, self.shared, 2, mid, ty, global);
             if c >= 0 {
                 return c != 0;
             }
         }
         let r = self.observes_go(mid, ty, depth);
         if front {
-            cache_set(&mut self.obs_arr, self.shared, 2, mid, ty, r, memo_words(self.ast_of(mid)));
+            cache_set(&mut self.obs_arr, self.shared, 2, mid, ty, global, r, memo_words_for(self.ast_of(mid), global));
         }
         return r;
     }
@@ -6134,14 +6211,20 @@ extend Owner {
             self.low = BUSY_CUT;
             return true;
         }
-        // Front cache: mut_caps bits are final before any Owner query runs (bc_ir_lower sets
-        // them), so closure-typed results are stable, unlike the walk-side memo.
-        let front = self.ast_of(mid).type_concrete(ty);
-        if front {
-            let c = cache_get(&mut self.carry_arr, self.shared, 1, mid, ty);
-            if c >= 0 {
-                return c != 0;
-            }
+        let a = self.ast_of(mid);
+        let y = *a.type_at(ty);
+        if y.kind == TypeKind::TYPE_REFERENCE || y.kind == TypeKind::TYPE_DYN {
+            return true;
+        }
+        if y.kind != TypeKind::TYPE_ARRAY && y.kind != TypeKind::TYPE_FUNCTION && y.kind != TypeKind::TYPE_STRUCT && y.kind != TypeKind::TYPE_ENUM && y.kind != TypeKind::TYPE_INSTANCE {
+            return false;
+        }
+        // `carries_go` reads no substitution frame, so its verdict is a pure function of (mid, ty)
+        // even for non-concrete types, and of `ty` alone when published in the package table.
+        let global = (ty & TYPE_PROV) == 0 && a.gt.p != null;
+        let c = cache_get(&mut self.carry_arr, self.shared, 1, mid, ty, global);
+        if c >= 0 {
+            return c != 0;
         }
         let outer = self.low;
         let at = self.busy_enter(mid, ty);
@@ -6149,8 +6232,8 @@ extend Owner {
             return false;
         }
         let r = self.carries_go(mid, ty, depth);
-        if self.busy_leave(at, outer) && front {
-            cache_set(&mut self.carry_arr, self.shared, 1, mid, ty, r, memo_words(self.ast_of(mid)));
+        if self.busy_leave(at, outer) {
+            cache_set(&mut self.carry_arr, self.shared, 1, mid, ty, global, r, memo_words_for(self.ast_of(mid), global));
         }
         return r;
     }

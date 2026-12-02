@@ -2549,8 +2549,25 @@ extend tc::TypeChecker {
     // The verdict of function `f`: a caller reads it only for a result that carries a borrow, so a
     // function without results records true without the body scan.
     fn bc_fn_ret_attr(self: &mut Self, m: ModuleId, f: NodeId) bool {
-        let fd = unsafe (*self.cur_ast()).ext(f).function;
-        return fd.returns.len == 0 || self.tc_scan_returns_attributable(m, fd.body, 0);
+        let a = self.cur_ast();
+        let fd = unsafe (*a).ext(f).function;
+        if fd.returns.len == 0 {
+            return true;
+        }
+        let mut any_borrow = false;
+        for i in 0..fd.returns.len {
+            let rn = unsafe (*a).slot_type_node(unsafe (*a).list(fd.returns)[i as usize]);
+            let rt = if rn != NODE_NONE {
+                unsafe (*a).type_of(rn)
+            } else {
+                TYPE_NONE
+            };
+            if rt == TYPE_NONE || !unsafe (*a).type_concrete(rt) || self.tc_carries_borrow(rt) {
+                any_borrow = true;
+                break;
+            }
+        }
+        return !any_borrow || self.tc_scan_returns_attributable(m, fd.body, 0);
     }
 
     /// Is `md`'s result lifetime fully attributable to bare-parameter returns? Only then has the modular

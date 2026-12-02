@@ -134,6 +134,7 @@ pub(package) struct ItemSched {
     pub(package) ret_attr: Vector<u8>,
     pub(package) dyn_edges: UnsafeCell<Set<u64>>, // caller item << 32 | callee item, recorded by the master engine
     pub(package) by_node: Vector<u32>,
+    pub(package) by_node_key: Vector<u64>, // parallel to `by_node`: decl node << 32 | item id
     /// Per item: the declaration node of the top-level item before it in node order (0 for a
     /// module's first), the exclusive start of the item's own module-arena range; a member
     /// carries its extend's. `body_hi` is a function's body block id (untagged), else 0.
@@ -4274,11 +4275,12 @@ extend Package {
                     site_named.push(2);
                 }
             } else if nk != NodeKind::NODE_CALL {
-                // The type test first and without a branch on TYPE_NONE (it reads slot 0, the
-                // error type): it is rarely true, while the kind tests are not.
-                if !spar && a.type_at(a.type_of(ni)).kind == TypeKind::TYPE_FUNCTION && (nk == NodeKind::NODE_IDENTIFIER || nk == NodeKind::NODE_MEMBER && unsafe n.as_data.member.path || nk == NodeKind::NODE_GENERIC_SPECIALIZATION) {
-                    sites.push(ni);
-                    site_named.push(1);
+                if !spar && (nk == NodeKind::NODE_IDENTIFIER || nk == NodeKind::NODE_MEMBER && unsafe n.as_data.member.path || nk == NodeKind::NODE_GENERIC_SPECIALIZATION) {
+                    let nt = a.type_of(ni);
+                    if nt != TYPE_NONE && a.type_at(nt).kind == TypeKind::TYPE_FUNCTION {
+                        sites.push(ni);
+                        site_named.push(1);
+                    }
                 }
             } else {
                 sites.push(ni);
@@ -5325,7 +5327,8 @@ extend Package {
     // Take module `mid`'s write lock when the running task holds the engine lock and not yet the
     // module's lock.
     fn wl_take(self: &Self, mid: ModuleId) {
-        if unsafe atomic::load_usize(self.wl_eng.get(), 0) != Ast::itok() {
+        let eng = unsafe atomic::load_usize(self.wl_eng.get(), 0);
+        if eng == 0 || eng != Ast::itok() {
             return;
         }
         let a = unsafe &mut *self.modules[mid as usize].ast.get();
@@ -5425,21 +5428,22 @@ extend Package {
     /// The index record of declaration node `node` in module `m`, or ITEM_NONE when the node is
     /// not a top-level or associated declaration (`by_node` binary search over the module).
     pub(package) const fn item_of(self: &Self, m: ModuleId, node: NodeId) ItemId {
-        if !self.sched.built || m as usize + 1 >= self.idx().mod_items.len() {
+        if (node & NODE_BODY) != 0 || !self.sched.built || m as usize + 1 >= self.idx().mod_items.len() {
             return ITEM_NONE;
         }
         let mut lo = self.idx().mod_items[m as usize] as usize;
         let mut hi = self.idx().mod_items[m as usize + 1] as usize;
+        let ptr = self.sched.by_node_key.as_ptr();
         while lo < hi {
-            let mid = (lo + hi) / 2;
-            let it = self.sched.by_node[mid];
-            let n = self.idx().items.at(it as usize).node;
+            let mid = lo + (hi - lo) / 2;
+            let kv = unsafe ptr[mid];
+            let n = (kv >> 32) as NodeId;
             if n < node {
                 lo = mid + 1;
             } else if n > node {
                 hi = mid;
             } else {
-                return it;
+                return kv as ItemId;
             }
         }
         return ITEM_NONE;
@@ -7851,6 +7855,26 @@ extend Package {
             return;
         }
         let ra = self.modules[from].ast.get_ref();
+        if !ra.resolutions.frozen() && !ra.b.resolutions.frozen() {
+            let rp = row.as_mut_ptr();
+            let p0 = ra.resolutions.base_ptr();
+            for i in 0..ra.resolutions.base_len() {
+                let d = unsafe p0[i];
+                let to = d.module as usize;
+                if d.node != NODE_NONE && to < n {
+                    unsafe rp[to >> 6] = unsafe rp[to >> 6] | 1u64 << (to & 63) as u64;
+                }
+            }
+            let p1 = ra.b.resolutions.base_ptr();
+            for i in 0..ra.b.resolutions.base_len() {
+                let d = unsafe p1[i];
+                let to = d.module as usize;
+                if d.node != NODE_NONE && to < n {
+                    unsafe rp[to >> 6] = unsafe rp[to >> 6] | 1u64 << (to & 63) as u64;
+                }
+            }
+            return;
+        }
         let nb = ra.nodes.len();
         for i in 0..ra.nnodes() {
             let d = ra.resolution_def(Ast::nth_id_n(nb, i));

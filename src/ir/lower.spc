@@ -27,12 +27,14 @@ import ir::interp as iri;
 import pattern::pattern as pat;
 
 /// One binding in scope: the declaring node (LET name / parameter / pattern name) -> its local.
+@derive(Copy)
 struct Binding {
     pub(package) decl: NodeId,
     pub(package) local: ir::LocalId,
 }
 
 /// One enclosing loop, for break/continue routing (label span empty = unlabeled).
+@derive(Copy)
 struct LoopCtx {
     pub(package) label: tok::Span,
     pub(package) brk: ir::BlockId,
@@ -45,6 +47,7 @@ struct LoopCtx {
 
 /// The elements of consumed array `arr` after index `idx` (`idx + 1 .. len`): freed at every exit
 /// of a by-value `for` over the array. A `defers` entry tagged DEFER_TAIL names one by index.
+@derive(Copy)
 struct TailDrop {
     pub(package) arr: ir::PlaceId,
     pub(package) idx: ir::PlaceId,
@@ -74,6 +77,7 @@ const fn span_len(r: (u32, u32)) u32 {
 
 /// One instance-env binding for substitution-aware lowering: generic param decl `(pm, pnode)`
 /// resolves to pool type `(am, at)` (a copy of the backend demand chain, innermost last).
+@derive(Copy)
 pub(package) struct LSub {
     pub(package) pm: ModuleId,
     pub(package) pnode: NodeId,
@@ -83,6 +87,7 @@ pub(package) struct LSub {
 
 // One active reflection-binder copy: `inline for f in fields/variants/payloads(..)` re-lowers its
 // body once per copy with this frame on the stack; member reads on `f` resolve through it.
+@derive(Copy)
 struct ProjFrame {
     pub(package) binder: NodeId,
     pub(package) idx: i64,

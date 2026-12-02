@@ -6035,13 +6035,22 @@ extend<'a> TypeChecker<'a> {
     // `tc_frame_call` for callee function `cd`, whose first `skip` parameters the receiver of callee
     // node `callee_id` takes.
     fn tc_frame_call_in(self: &mut Self, id: NodeId, cd: DefId, skip: u32, callee_id: NodeId, args: NodeList) {
-        let a = self.cur_ast();
-        let cn = *unsafe (*a).at_const(callee_id);
         let fa = self.mod_ast(cd.module);
         let fd = unsafe (*fa).ext(cd.node).function;
+        let ctr = unsafe (*fa).container_of(cd.node);
+        let ctr_has_gen = ctr != NODE_NONE && (unsafe (*fa).at_const(ctr).kind == NodeKind::NODE_EXTEND && unsafe (*fa).ext(
+            ctr,
+        ).extend_def.generics.len != 0 || unsafe (*fa).at_const(ctr).kind == NodeKind::NODE_INTERFACE && unsafe (*fa).ext(
+            ctr,
+        ).interface_def.generics.len != 0);
+        if fd.generics.len == 0 && !ctr_has_gen {
+            return;
+        }
         let ext = self.enclosing(cd.module, cd.node, NodeKind::NODE_EXTEND);
         self.frame_gk.clear();
         self.frame_gf.clear();
+        let a = self.cur_ast();
+        let cn = *unsafe (*a).at_const(callee_id);
         if skip == 1 && cn.kind == NodeKind::NODE_MEMBER {
             let rn = self.tc_value_decl_node(cn.as_data.member.object, 0);
             if rn != NODE_NONE {
@@ -6063,6 +6072,9 @@ extend<'a> TypeChecker<'a> {
                 &mut self.frame_gf,
                 0,
             );
+        }
+        if self.frame_gk.len() == 0 {
+            return;
         }
         for i in 0..args.len {
             if i + skip >= fd.params.len {
@@ -7855,6 +7867,10 @@ extend<'a> TypeChecker<'a> {
         if ty == TYPE_NONE || n == 0 {
             return ty;
         }
+        let y0 = *self.type_at(ty);
+        if y0.concrete && !y0.has_pat() {
+            return ty;
+        }
         let r = self.subst_rec(ty, params, args, n, true);
         // A large table is dropped, not cleared: `clear` costs its capacity on every later call.
         if self.subst_memo.len() > 64 {
@@ -7872,6 +7888,9 @@ extend<'a> TypeChecker<'a> {
             return ty;
         }
         let y = *self.type_at(ty);
+        if y.concrete && !y.has_pat() {
+            return ty;
+        }
         if y.has_pat() {
             // A pattern type: its base and its bounds (`usize is 0..N`); a bound made constant is inclusive.
             let b0 = unsafe (*self.cur_ast()).pat_base(ty);
@@ -16248,7 +16267,8 @@ extend<'a> TypeChecker<'a> {
                 continue;
             }
             let fa = self.mod_ast(cd.module);
-            if unsafe (*fa).at_const(cd.node).kind != NodeKind::NODE_FUNCTION || (unsafe (*fa).proj_obs).len() == 0 {
+            let ostart0 = (unsafe starts[cd.module as usize]) as usize;
+            if unsafe (*fa).at_const(cd.node).kind != NodeKind::NODE_FUNCTION || (unsafe (*fa).proj_obs).len() <= ostart0 {
                 continue;
             }
             let gens = unsafe (*fa).ext(cd.node).function.generics;
@@ -16292,6 +16312,11 @@ extend<'a> TypeChecker<'a> {
             if unsafe (*fa).at_const(cd.node).kind != NodeKind::NODE_FUNCTION {
                 continue;
             }
+            let is_dflt = unsafe (*fa).at_const(unsafe (*fa).container_of(cd.node)).kind == NodeKind::NODE_INTERFACE;
+            let ostart = (unsafe starts[cd.module as usize]) as usize;
+            if !is_dflt && (unsafe (*fa).proj_obs).len() <= ostart {
+                continue;
+            }
             // The receiver's arguments, then the call's own (`dmd_params` order).
             let mut ps = Array::<DefId, 16> {};
             let np = self.dmd_params(cd, &mut ps);
@@ -16307,7 +16332,6 @@ extend<'a> TypeChecker<'a> {
                     TYPE_NONE
                 };
             }
-            let is_dflt = unsafe (*fa).at_const(unsafe (*fa).container_of(cd.node)).kind == NodeKind::NODE_INTERFACE;
             let s0 = d.args[0];
             if is_dflt && (s0 == TYPE_NONE || !unsafe (*self.cur_ast()).type_concrete(s0)) {
                 // Which `Self` runs the default is open: demand the instance.
@@ -21263,9 +21287,25 @@ extend<'a> TypeChecker<'a> {
                 prior.push(e.node);
             }
         }
+        let use_ht = ed.items.len >= 8;
+        let mut ht = Vector::<u32>::new();
+        let mut hmask: usize = 0;
+        let mut names = Vector::<tok::Span>::new();
+        if use_ht {
+            let mut cap: usize = 16;
+            while cap < ed.items.len as usize * 2 {
+                cap *= 2;
+            }
+            ht.resize_default(cap);
+            hmask = cap - 1;
+            names.reserve(ed.items.len as usize);
+        }
         for j in 0..ed.items.len {
             let it = unsafe (*self.cur_ast()).list(ed.items)[j as usize];
             let nm = self.tc_item_name(m, it);
+            if use_ht {
+                names.push(nm);
+            }
             if nm.end == nm.start {
                 continue;
             }
@@ -21276,11 +21316,33 @@ extend<'a> TypeChecker<'a> {
                     break;
                 }
             }
-            for k in 0..j {
-                let pk = unsafe (*self.cur_ast()).list(ed.items)[k as usize];
-                let pn = self.tc_item_name(m, pk);
-                if first == NODE_NONE && pn.end != pn.start && spans_eq2(self.source, nm, self.source, pn) {
-                    first = pk;
+            if use_ht {
+                let mut h: u64 = 0xCBF29CE484222325u64;
+                for bi in nm.start..nm.end {
+                    h = (h ^ self.source[bi as usize] as u64).wrapping_mul(0x100000001B3u64);
+                }
+                let mut slot = h as usize & hmask;
+                loop {
+                    let e = ht[slot];
+                    if e == 0 {
+                        ht[slot] = j + 1;
+                        break;
+                    }
+                    if spans_eq2(self.source, nm, self.source, names[(e - 1) as usize]) {
+                        if first == NODE_NONE {
+                            first = unsafe (*self.cur_ast()).list(ed.items)[(e - 1) as usize];
+                        }
+                        break;
+                    }
+                    slot = slot + 1 & hmask;
+                }
+            } else {
+                for k in 0..j {
+                    let pk = unsafe (*self.cur_ast()).list(ed.items)[k as usize];
+                    let pn = self.tc_item_name(m, pk);
+                    if first == NODE_NONE && pn.end != pn.start && spans_eq2(self.source, nm, self.source, pn) {
+                        first = pk;
+                    }
                 }
             }
             if first != NODE_NONE {

@@ -71,20 +71,27 @@ const K: [u32; 64] = [
 
 const H0: [u32; 8] = [0x6A09E667, 0xBB67AE85, 0x3C6EF372, 0xA54FF53A, 0x510E527F, 0x9B05688C, 0x1F83D9AB, 0x5BE0CD19];
 
-// One 64-byte block at `at` of `b` into state `h`.
+@always_inline
+const fn sha_round(a: u32, bb: u32, c: u32, d: &mut u32, e: u32, f: u32, g: u32, hh: &mut u32, wk: u32) {
+    let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+    let ch = e & f ^ ~e & g;
+    let t1 = hh.wrapping_add(s1).wrapping_add(ch).wrapping_add(wk);
+    let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+    let maj = a & bb ^ a & c ^ bb & c;
+    *d = d.wrapping_add(t1);
+    *hh = t1.wrapping_add(s0.wrapping_add(maj));
+}
+
+// One 64-byte block at `at` of `b` into state `h` (16-word circular schedule + unrolled-8 rounds).
 const fn block(h: &mut [u32; 8], b: []u8, at: usize) {
     let k: []u32 = K;
-    let mut w = [0u32; 64];
+    let p = unsafe (b.ptr + at);
+    let mut w = [0u32; 16];
     for t in 0..16usize {
-        let i = at + 4 * t;
-        unsafe w[t] = b[i] as u32 << 24 | b[i + 1] as u32 << 16 | b[i + 2] as u32 << 8 | b[i + 3] as u32;
-    }
-    for t in 16..64usize {
-        let x = unsafe w[t - 15];
-        let y = unsafe w[t - 2];
-        let s0 = x.rotate_right(7) ^ x.rotate_right(18) ^ x >> 3;
-        let s1 = y.rotate_right(17) ^ y.rotate_right(19) ^ y >> 10;
-        unsafe w[t] = unsafe w[t - 16].wrapping_add(s0).wrapping_add(unsafe w[t - 7]).wrapping_add(s1);
+        let i = 4 * t;
+        unsafe {
+            w[t] = p[i] as u32 << 24 | p[i + 1] as u32 << 16 | p[i + 2] as u32 << 8 | p[i + 3] as u32;
+        }
     }
     let mut a = h[0];
     let mut bb = h[1];
@@ -94,21 +101,39 @@ const fn block(h: &mut [u32; 8], b: []u8, at: usize) {
     let mut f = h[5];
     let mut g = h[6];
     let mut hh = h[7];
-    for t in 0..64usize {
-        let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
-        let ch = e & f ^ ~e & g;
-        let t1 = hh.wrapping_add(s1).wrapping_add(ch).wrapping_add(k[t]).wrapping_add(unsafe w[t]);
-        let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
-        let maj = a & bb ^ a & c ^ bb & c;
-        let t2 = s0.wrapping_add(maj);
-        hh = g;
-        g = f;
-        f = e;
-        e = d.wrapping_add(t1);
-        d = c;
-        c = bb;
-        bb = a;
-        a = t1.wrapping_add(t2);
+    // Rounds 0..16: schedule words already loaded in `w[0..16]`.
+    for g0 in 0..2usize {
+        let t = g0 * 8;
+        sha_round(a, bb, c, &mut d, e, f, g, &mut hh, k[t].wrapping_add(unsafe w[t]));
+        sha_round(hh, a, bb, &mut c, d, e, f, &mut g, k[t + 1].wrapping_add(unsafe w[t + 1]));
+        sha_round(g, hh, a, &mut bb, c, d, e, &mut f, k[t + 2].wrapping_add(unsafe w[t + 2]));
+        sha_round(f, g, hh, &mut a, bb, c, d, &mut e, k[t + 3].wrapping_add(unsafe w[t + 3]));
+        sha_round(e, f, g, &mut hh, a, bb, c, &mut d, k[t + 4].wrapping_add(unsafe w[t + 4]));
+        sha_round(d, e, f, &mut g, hh, a, bb, &mut c, k[t + 5].wrapping_add(unsafe w[t + 5]));
+        sha_round(c, d, e, &mut f, g, hh, a, &mut bb, k[t + 6].wrapping_add(unsafe w[t + 6]));
+        sha_round(bb, c, d, &mut e, f, g, hh, &mut a, k[t + 7].wrapping_add(unsafe w[t + 7]));
+    }
+    // Rounds 16..64: update 16-word circular schedule in place, unrolled by 8.
+    let mut t: usize = 16;
+    while t < 64 {
+        for r in 0..8usize {
+            let j = t + r & 15;
+            let x = unsafe w[j + 1 & 15];
+            let y = unsafe w[j + 14 & 15];
+            let s0 = x.rotate_right(7) ^ x.rotate_right(18) ^ x >> 3;
+            let s1 = y.rotate_right(17) ^ y.rotate_right(19) ^ y >> 10;
+            unsafe w[j] = unsafe w[j].wrapping_add(s0).wrapping_add(unsafe w[j + 9 & 15]).wrapping_add(s1);
+        }
+        let b0 = t & 15;
+        sha_round(a, bb, c, &mut d, e, f, g, &mut hh, k[t].wrapping_add(unsafe w[b0]));
+        sha_round(hh, a, bb, &mut c, d, e, f, &mut g, k[t + 1].wrapping_add(unsafe w[b0 + 1]));
+        sha_round(g, hh, a, &mut bb, c, d, e, &mut f, k[t + 2].wrapping_add(unsafe w[b0 + 2]));
+        sha_round(f, g, hh, &mut a, bb, c, d, &mut e, k[t + 3].wrapping_add(unsafe w[b0 + 3]));
+        sha_round(e, f, g, &mut hh, a, bb, c, &mut d, k[t + 4].wrapping_add(unsafe w[b0 + 4]));
+        sha_round(d, e, f, &mut g, hh, a, bb, &mut c, k[t + 5].wrapping_add(unsafe w[b0 + 5]));
+        sha_round(c, d, e, &mut f, g, hh, a, &mut bb, k[t + 6].wrapping_add(unsafe w[b0 + 6]));
+        sha_round(bb, c, d, &mut e, f, g, hh, &mut a, k[t + 7].wrapping_add(unsafe w[b0 + 7]));
+        t += 8;
     }
     h[0] = h[0].wrapping_add(a);
     h[1] = h[1].wrapping_add(bb);

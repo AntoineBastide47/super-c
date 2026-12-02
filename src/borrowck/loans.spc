@@ -758,54 +758,8 @@ extend Solver {
     // `from` reach everything `to` reaches, so a worklist re-joins only the sources of an origin
     // whose row grew. Rows only gain bits, so an origin is queued at most norigins + 1 times.
     fn prepass(self: &mut Self) {
-        let f = unsafe &*self.f;
         self.subset_sources();
-        if self.sparse {
-            self.reach_targets();
-            return;
-        }
-        self.owords = (f.norigins + 63) / 64;
-        if self.owords == 0 {
-            self.owords = 1;
-        }
-        for o in 0..f.norigins {
-            for w in 0..self.owords {
-                let mut v: u64 = 0;
-                if w == o / 64 {
-                    v = 1u64 << (o & 63) as u64;
-                }
-                self.oreach.push(v);
-            }
-        }
-        let no = f.norigins as usize;
-        let ow = self.owords as usize;
-        self.s_flow_queue.truncate(0);
-        self.s_flow_queued.truncate(0);
-        for o in 0..no {
-            self.s_flow_queue.push((no - 1 - o) as u32);
-            self.s_flow_queued.push(true);
-        }
-        while self.s_flow_queue.len() != 0 {
-            let to = self.s_flow_queue[self.s_flow_queue.len() - 1] as usize;
-            let _ = self.s_flow_queue.pop();
-            self.s_flow_queued.set(to, false);
-            for k in self.s_lb_start[to]..self.s_lb_start[to + 1] {
-                let from = self.s_lb_flat[k as usize] as usize;
-                let mut grew = false;
-                for w in 0..ow {
-                    let d = from * ow + w;
-                    let v = self.oreach[d] | self.oreach[to * ow + w];
-                    if v != self.oreach[d] {
-                        self.oreach.set(d, v);
-                        grew = true;
-                    }
-                }
-                if grew && !self.s_flow_queued[from] {
-                    self.s_flow_queued.set(from, true);
-                    self.s_flow_queue.push(from as u32);
-                }
-            }
-        }
+        self.reach_targets();
     }
 
     // Subset sources grouped by target origin (counting sort) into s_lb_start / s_lb_flat.
@@ -892,12 +846,11 @@ extend Solver {
     }
 
     const fn prereach(self: &Self, from: u32, to: u32) bool {
-        if self.sparse {
-            let col = self.tgt_col[to as usize];
-            assert(col != bf::BF_NONE, "the sparse prepass has a column for every asked target");
-            return (*self.oreach.at(from as usize * self.owords as usize + (col / 64) as usize) >> (col & 63) as u64 & 1u64) != 0;
+        let col = self.tgt_col[to as usize];
+        if col == bf::BF_NONE {
+            panic("the prepass has a column for every asked target");
         }
-        return (*self.oreach.at(from as usize * self.owords as usize + (to / 64) as usize) >> (to & 63) as u64 & 1u64) != 0;
+        return (*self.oreach.at(from as usize * self.owords as usize + (col / 64) as usize) >> (col & 63) as u64 & 1u64) != 0;
     }
 
     /// Conservative origin reachability over subsets (the prepass relation).

@@ -186,15 +186,6 @@ pub(package) fn object_with(
     if x64 {
         o.code_fill = 0xCC;
     }
-    let mut ga = gen::Gen::new(p, &mut o, apple, !apple);
-    let mut gx = xgen::Gen::new(p, &mut o, win);
-    let tab = replace(syms, pl::Osyms::new());
-    if x64 {
-        gx.use_osyms(tab);
-    } else {
-        ga.use_osyms(tab);
-    }
-    let mut g = Backend { a: &mut ga, x: &mut gx, x64: x64 };
     let fmt = if apple {
         asmr::FMT_MACHO
     } else if win {
@@ -205,69 +196,23 @@ pub(package) fn object_with(
     // The context switch and its entry are their target's assembly (`target::ctxswitch`), after the
     // module-level assembly, as the runtime held them.
     let mut all = String::from_str(text);
-    // The object that defines `__sc_preempt_check` makes the tick thunks (`place::tick_calls`).
-    let (pre, _) = pl::tick_syms(p);
-    let mut ticks = false;
-    for i in 0..funcs.len() {
-        ticks = ticks || funcs[i] == pre;
-        let op = ctx_op(p, funcs[i]);
-        if op != NONE16 {
-            if all.len() != 0 && !all.as_str().ends_with("\n") {
-                all.push_byte(b'\n');
-            }
-            ctxs::text(op, isa, fmt, p.spell(p.syms[funcs[i] as usize].name), &mut all);
-            continue;
-        }
-        if !g.func(funcs[i], false) {
-            err.format_into("{}: {}", p.spell(p.syms[funcs[i] as usize].name), g.why());
+    if x64 {
+        let mut gx = xgen::Gen::new(p, &mut o, win);
+        gx.use_osyms(replace(syms, pl::Osyms::new()));
+        let mut g = Backend { a: null, x: &mut gx, x64: true };
+        if !emit_items(p, &o, &mut g, funcs, datas, isa, fmt, &mut all, err) {
             return false;
         }
-    }
-    if ticks {
-        g.tick_thunks();
-    }
-    for i in 0..datas.len() {
-        if !g.data(datas[i], false) {
-            err.format_into("{}: {}", p.spell(p.syms[datas[i] as usize].name), g.why());
-            return false;
-        }
-    }
-    // Copies of what the object references that the package defines and no unit owns (string literals,
-    // say: `ob::copy_flags`); the zero-sized sentinels are the registry's. Each step defines a symbol or
-    // ends.
-    let mut k: usize = 0;
-    while k < o.syms.len() {
-        let y = o.syms[k];
-        k += 1;
-        if y.sec != ob::NOSEC {
-            continue;
-        }
-        // The name is the package symbol's (`p.spell`): the object's may move as the generator adds one.
-        let on = o.name_of(k as u32 - 1);
-        let s = p.find_symbol(on);
-        if s == NONE || on.starts_with("__sc_zst_") {
-            continue;
-        }
-        let ps = p.syms[s as usize];
-        if ps.def == NONE || ps.unit != NONE {
-            continue;
-        }
-        let nm = p.spell(ps.name);
-        if ps.kind == SK_FUNC {
-            if !g.func(s, true) {
-                err.format_into("{}: {}", nm, g.why());
-                return false;
-            }
-        } else if !g.data(s, true) {
-            err.format_into("{}: {}", nm, g.why());
-            return false;
-        }
-    }
-    *syms = if x64 {
-        gx.take_osyms()
+        *syms = gx.take_osyms();
     } else {
-        ga.take_osyms()
-    };
+        let mut ga = gen::Gen::new(p, &mut o, apple, !apple);
+        ga.use_osyms(replace(syms, pl::Osyms::new()));
+        let mut g = Backend { a: &mut ga, x: null, x64: false };
+        if !emit_items(p, &o, &mut g, funcs, datas, isa, fmt, &mut all, err) {
+            return false;
+        }
+        *syms = ga.take_osyms();
+    }
     if all.len() != 0 {
         let mut asr = asmr::Asm::new(ast::pick(x64, asmr::ISA_X64, asmr::ISA_A64), fmt);
         if !asr.module(&mut o, &all) {
@@ -304,6 +249,79 @@ pub(package) fn object_with(
         }
     }
     mo::write(&mut o, out);
+    return true;
+}
+
+// Emit the object's functions, tick thunks, data, and local copies through `g`.
+fn emit_items(
+    p: &Package,
+    o: *const ob::Obj,
+    g: &mut Backend,
+    funcs: []u32,
+    datas: []u32,
+    isa: i32,
+    fmt: u8,
+    all: &mut String,
+    err: &mut String,
+) bool {
+    // The object that defines `__sc_preempt_check` makes the tick thunks (`place::tick_calls`).
+    let (pre, _) = pl::tick_syms(p);
+    let mut ticks = false;
+    for i in 0..funcs.len() {
+        ticks = ticks || funcs[i] == pre;
+        let op = ctx_op(p, funcs[i]);
+        if op != NONE16 {
+            if all.len() != 0 && !all.as_str().ends_with("\n") {
+                all.push_byte(b'\n');
+            }
+            ctxs::text(op, isa, fmt, p.spell(p.syms[funcs[i] as usize].name), all);
+            continue;
+        }
+        if !g.func(funcs[i], false) {
+            err.format_into("{}: {}", p.spell(p.syms[funcs[i] as usize].name), g.why());
+            return false;
+        }
+    }
+    if ticks {
+        g.tick_thunks();
+    }
+    for i in 0..datas.len() {
+        if !g.data(datas[i], false) {
+            err.format_into("{}: {}", p.spell(p.syms[datas[i] as usize].name), g.why());
+            return false;
+        }
+    }
+    // Copies of what the object references that the package defines and no unit owns (string literals,
+    // say: `ob::copy_flags`); the zero-sized sentinels are the registry's. Each step defines a symbol or
+    // ends.
+    let mut k: usize = 0;
+    while k < unsafe (*o).syms.len() {
+        let y = unsafe (*o).syms[k];
+        k += 1;
+        if y.sec != ob::NOSEC {
+            continue;
+        }
+        // The name is the package symbol's (`p.spell`): the object's may move as the generator adds one.
+        let on = unsafe (*o).name_of(k as u32 - 1);
+        let s = p.find_symbol(on);
+        if s == NONE || on.starts_with("__sc_zst_") {
+            continue;
+        }
+        let ps = p.syms[s as usize];
+        if ps.def == NONE || ps.unit != NONE {
+            continue;
+        }
+        let nm = p.spell(ps.name);
+        if ps.kind == SK_FUNC {
+            if !g.func(s, true) {
+                err.format_into("{}: {}", nm, g.why());
+                return false;
+            }
+        } else if !g.data(s, true) {
+            err.format_into("{}: {}", nm, g.why());
+            return false;
+        }
+    }
     return true;
 }
 

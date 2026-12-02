@@ -296,22 +296,39 @@ extend<const B: usize> Built<B> {
     }
 }
 
-// The LRAT checker's clauses (those a proof adds) and assignment.
+const HINT_SAT: u32 = NONE - 1;
+
+// Scan hint clause `lits[cs..ce]` under 3-state `val` (0 unset, 1 true, 2 false):
+// returns HINT_SAT if satisfied or >= 2 unset literals, NONE if all false (conflict), else the sole unset lit.
+@inline
+const fn scan_hint(lits: []u32, cs: usize, ce: usize, val: []u8) u32 {
+    let mut free = NONE;
+    for q in cs..ce {
+        let l = lits[q];
+        let v = val[l as usize];
+        if v == 1 {
+            return HINT_SAT;
+        }
+        if v == 0 && l != free {
+            if free != NONE {
+                return HINT_SAT;
+            }
+            free = l;
+        }
+    }
+    return free;
+}
+
+// The LRAT checker's clauses (spans into `proof`, zero copy) and grow-only 3-state assignment.
 pub(package) struct Lrat {
-    start: Vector<u32>,
-    pool: Vector<u32>,
-    val: Vector<bool>, // by literal: true when it holds
+    spans: Vector<u64>, // ls << 32 | (ls + n)
+    val: Vector<u8>, // 0 unset, 1 true, 2 false (always all-0 between steps)
     touched: Vector<u32>,
 }
 
 extend Lrat {
     pub(package) fn new() Lrat {
-        return Lrat {
-            start: Vector::<u32>::new(),
-            pool: Vector::<u32>::new(),
-            val: Vector::<bool>::new(),
-            touched: Vector::<u32>::new(),
-        };
+        return Lrat { spans: Vector::<u64>::new(), val: Vector::<u8>::new(), touched: Vector::<u32>::new() };
     }
 
     // Whether `proof` (steps `id, n, n literals, m, m hints`) derives the empty clause from `cnf`. The
@@ -319,13 +336,13 @@ extend Lrat {
     // each an earlier clause, become unit in turn and then empty under the negation of its literals.
     pub(package) fn check(self: &mut Self, cnf: &Cnf, proof: &Vector<u32>) bool {
         let m = cnf.ends.len() as u32;
-        self.start.clear();
-        self.pool.clear();
-        self.start.push(0);
-        self.val.clear();
-        for _j in 0..2 * cnf.nv {
-            self.val.push(false);
+        self.spans.clear();
+        let nl = 2 * cnf.nv as usize;
+        if self.val.len() < nl {
+            self.val.resize_default(nl);
         }
+        let cnf_lits = cnf.lits.as_slice();
+        let pf_lits = proof.as_slice();
         let mut p: usize = 0;
         for _s in 0..proof.len() {
             if p + 2 > proof.len() {
@@ -333,7 +350,7 @@ extend Lrat {
             }
             let id = proof[p];
             let n = proof[p + 1] as usize;
-            if id != m + self.start.len() as u32 || p + 3 + n > proof.len() {
+            if id != m + self.spans.len() as u32 + 1 || p + 3 + n > proof.len() {
                 return false;
             }
             let ls = p + 2;
@@ -352,7 +369,9 @@ extend Lrat {
                     return false;
                 }
                 // A literal and its negation: the clause holds by itself.
-                holds = holds || self.val[l as usize];
+                if self.val[l as usize] == 1 {
+                    holds = true;
+                }
                 self.set(l ^ 1);
             }
             for j in hs..hs + nh {
@@ -364,42 +383,27 @@ extend Lrat {
                     self.undo();
                     return false;
                 }
-                let (cs, ce, own) = if h == 1 {
-                    (0u32, cnf.ends[0], false)
+                let res = if h == 1 {
+                    scan_hint(cnf_lits, 0, cnf.ends[0] as usize, &self.val)
                 } else if h <= m {
-                    (cnf.ends[(h - 2) as usize], cnf.ends[(h - 1) as usize], false)
+                    scan_hint(
+                        cnf_lits,
+                        cnf.ends[(h - 2) as usize] as usize,
+                        cnf.ends[(h - 1) as usize] as usize,
+                        &self.val,
+                    )
                 } else {
-                    let q = (h - m) as usize;
-                    (self.start[q - 1], self.start[q], true)
+                    let sp = self.spans[(h - m - 1) as usize];
+                    scan_hint(pf_lits, (sp >> 32) as usize, (sp & 0xFFFFFFFFu64) as usize, &self.val)
                 };
-                let mut free = NONE;
-                let mut sat = false;
-                for q in cs..ce {
-                    let l = if own {
-                        self.pool[q as usize]
-                    } else {
-                        cnf.lits[q as usize]
-                    };
-                    if self.val[l as usize] {
-                        sat = true;
-                        break;
-                    }
-                    if !self.val[(l ^ 1) as usize] && l != free {
-                        if free != NONE {
-                            sat = true;
-                            break;
-                        }
-                        free = l;
-                    }
-                }
-                if sat {
+                if res == HINT_SAT {
                     self.undo();
                     return false;
                 }
-                if free == NONE {
+                if res == NONE {
                     holds = true;
                 } else {
-                    self.set(free);
+                    self.set(res);
                 }
             }
             self.undo();
@@ -409,24 +413,25 @@ extend Lrat {
             if n == 0 {
                 return true;
             }
-            for j in ls..ls + n {
-                self.pool.push(proof[j]);
-            }
-            self.start.push(self.pool.len() as u32);
+            self.spans.push(ls as u64 << 32 | (ls + n) as u64);
         }
         return false;
     }
 
+    @always_inline
     fn set(self: &mut Self, l: u32) {
-        if !self.val[l as usize] {
-            self.val.set(l as usize, true);
+        if self.val[l as usize] == 0 {
+            self.val.set(l as usize, 1);
+            self.val.set((l ^ 1) as usize, 2);
             self.touched.push(l);
         }
     }
 
     fn undo(self: &mut Self) {
         for j in 0..self.touched.len() {
-            self.val.set(self.touched[j] as usize, false);
+            let l = self.touched[j] as usize;
+            self.val.set(l, 0);
+            self.val.set(l ^ 1, 0);
         }
         self.touched.clear();
     }
@@ -451,6 +456,8 @@ pub(package) struct Kernel<const B: usize> {
     // clauses (`seal`), the bits of the last literals blasted (`blits`), the LRAT scratch.
     lems: Vector<u64>,
     lend: Vector<u32>,
+    lmask: Vector<u64>,
+    have: Vector<u64>,
     // The lemmas by their least literal (`subsumed`); the first lemma of the current refutation, and the
     // earlier ones it used (`seal`).
     lwatch: Map<u64, Vector<u32>>,
@@ -556,6 +563,7 @@ extend<const B: usize> Kernel<B> {
     pub(package) fn forget(self: &mut Self) {
         self.lems.clear();
         self.lend.clear();
+        self.lmask.clear();
         self.lwatch.clear();
     }
 
@@ -597,32 +605,43 @@ extend<const B: usize> Kernel<B> {
     }
 
     fn accept(self: &mut Self, lits: &Vector<u64>) {
-        let mut c = lits.clone();
-        c.sort();
+        self.have.clear();
+        self.have.extend_copy(lits);
+        self.have.sort();
         let id = self.lend.len() as u32;
-        self.lems.extend_copy(&c);
+        let mut mask: u64 = 0;
+        for q in 0..self.have.len() {
+            let x = self.have[q];
+            mask |= 1u64 << (x.wrapping_mul(0x9e3779b97f4a7c15) >> 58);
+        }
+        self.lems.extend_copy(&self.have);
         self.lend.push(self.lems.len() as u32);
-        if c.len() != 0 {
-            if !self.lwatch.contains_key(&c[0]) {
-                self.lwatch.insert(c[0], Vector::<u32>::new());
+        self.lmask.push(mask);
+        if self.have.len() != 0 {
+            let k0 = self.have[0];
+            if !self.lwatch.contains_key(&k0) {
+                self.lwatch.insert(k0, Vector::<u32>::new());
             }
-            self.lwatch.get_mut(&c[0]).unwrap().push(id);
+            self.lwatch.get_mut(&k0).unwrap().push(id);
         }
     }
 
     /// Whether literals `lits` hold every literal of a lemma: they cannot all hold. A lemma of an earlier
     /// refutation joins this one's (`seal`).
     pub(package) fn subsumed(self: &mut Self, lits: &Vector<u64>) bool {
-        if self.lend.len() == 0 {
+        if self.lend.len() == 0 || lits.len() == 0 {
             return false;
         }
-        let mut have = lits.clone();
-        have.sort();
-        for h in 0..have.len() {
-            if h > 0 && have[h] == have[h - 1] {
-                continue;
-            }
-            let ids = switch self.lwatch.get(&have[h]) {
+        let mut hmask: u64 = 0;
+        for i in 0..lits.len() {
+            let x = lits[i];
+            hmask |= 1u64 << (x.wrapping_mul(0x9e3779b97f4a7c15) >> 58);
+        }
+        let n = lits.len();
+        let mut sorted = false;
+        for i in 0..n {
+            let l0 = lits[i];
+            let ids = switch self.lwatch.get(&l0) {
                 Some(v) => v,
                 None => {
                     continue;
@@ -632,13 +651,30 @@ extend<const B: usize> Kernel<B> {
                 let id = ids[x] as usize;
                 let s = self.lemma_start(id);
                 let e = self.lend[id] as usize;
-                let mut k = h;
+                if e - s > n || (self.lmask[id] & ~hmask) != 0 {
+                    continue;
+                }
+                if e - s == 1 {
+                    let idu = id as u32;
+                    if idu < self.call0 && !self.lused.contains(&idu) {
+                        self.lused.push(idu);
+                    }
+                    return true;
+                }
+                if !sorted {
+                    self.have.clear();
+                    self.have.extend_copy(lits);
+                    self.have.sort();
+                    sorted = true;
+                }
+                let mut k: usize = 0;
                 let mut all = true;
                 for q in s..e {
-                    while k < have.len() && have[k] < self.lems[q] {
+                    let target = self.lems[q];
+                    while k < self.have.len() && self.have[k] < target {
                         k += 1;
                     }
-                    if k == have.len() || have[k] != self.lems[q] {
+                    if k == self.have.len() || self.have[k] != target {
                         all = false;
                         break;
                     }

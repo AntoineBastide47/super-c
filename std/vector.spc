@@ -608,6 +608,24 @@ extend<T: Default, A: Allocator> Vector<T, A> {
 }
 
 extend<T: Copy, A: Allocator> Vector<T, A> {
+    /// Overwrite with `n` copies of `x`, reusing the buffer in one write pass.
+    pub fn assign_fill(self: &mut Vector<T, A>, n: usize, x: T)
+        panics if n as int > Vector::<T, A>::max_len()
+        ensures self.view().len() == n as int
+    {
+        self.len = 0;
+        self.reserve(n);
+        ghost let b0 = block(self.ptr);
+        let mut i: usize = 0;
+        while i < n
+            invariant self.invariant() && self.len == 0 && i <= n && n <= self.cap && block(self.ptr).len() == b0.len()
+        {
+            unsafe self.ptr[i] = x;
+            i += 1;
+        }
+        self.len = n;
+    }
+
     /// Append a copy of every element of `src` with one byte copy.
     pub fn extend_copy(self: &mut Vector<T, A>, src: &Vector<T, A>)
         panics if self.view().len() + src.view().len() > Vector::<T, A>::max_len()
@@ -638,6 +656,9 @@ extend<T: Copy, A: Allocator> Vector<T, A> {
 
 extend<T, A: Allocator> Vector<T, A> as Free {
     pub fn free(self: &mut Vector<T, A>) {
+        if self.ptr == null {
+            return;
+        }
         self.clear();
         if sizeof(T) == 0 {
             self.ptr = null;

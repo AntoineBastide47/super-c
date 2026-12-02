@@ -1574,6 +1574,10 @@ pub(package) fn call_collect_keep<G: RegGen + NativeGen>(
     keep: &mut Vector<u32>,
     crefmv: &mut Vector<bool>,
 ) bool {
+    late.truncate(0);
+    keep.truncate(0);
+    let mut other = replace(&mut g.cr_mut().cother, Vector::<u32>::new());
+    other.truncate(0);
     let cr = g.cr_ref();
     let b = cr.b();
     let sig = t.b;
@@ -1581,7 +1585,6 @@ pub(package) fn call_collect_keep<G: RegGen + NativeGen>(
     let rt = b.pool[sig as usize + 2];
     let nops = np + ((rt & AGG) != 0) as u32;
     let v0 = g.vreg0();
-    let mut other = Vector::<u32>::new();
     for k in 0..nops {
         let v = b.pool[(t.c + k) as usize];
         let ref_agg = !a64 && k < np && cr.lay.locs[k as usize].kind == ab::L_REF_REG && g.call_by_ref_x(t, k);
@@ -1655,6 +1658,7 @@ pub(package) fn call_collect_keep<G: RegGen + NativeGen>(
             keep.push(x);
         }
     }
+    g.cr_mut().cother = other;
     return resmv;
 }
 

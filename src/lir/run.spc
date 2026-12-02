@@ -418,7 +418,7 @@ extend Run {
             }
         }
         // The other jobs' results, read only through `rd`, which notes each one (`lir::ocache`).
-        let rd = oc::Reads::new(base, unsafe (*r.ok.get()).as_ptr());
+        let rd = oc::Reads::new(base, unsafe (*r.ok.get()).as_ptr(), r.oc.on);
         let mut sc = r.take();
         // The passes work on the body out of the package, which gets it back at the end at about its size
         // (`take_compact`): the rebuilds swap it with the scratch's spares, whose buffers it then keeps
@@ -458,8 +458,7 @@ extend Run {
             if more {
                 sc.o.forget();
                 let _ = sc.o.run(p, b, true);
-                sc.o.forget();
-                let _ = sc.o.run(p, b, true);
+                let _ = sc.o.run(p, b, false);
             }
         }
         // The calls through a method of a constant table the walk read (`fold_ptr`, a known `&dyn`), or through

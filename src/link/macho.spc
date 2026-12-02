@@ -350,8 +350,9 @@ fn run(l: &mut L, o: &Opts, blob: &mut Vector<u8>) bool {
     if !scan_relocations(l, b) || !layout(l, b) {
         return false;
     }
-    let mut img = Vector::<u8>::new();
-    img.resize_default(l.segs[l.segs.len() - 1].off as usize);
+    let le_off = l.segs[l.segs.len() - 1].off as usize;
+    let mut img = Vector::<u8>::with_capacity(le_off + le_off / 4 + 65536);
+    img.resize_default(le_off);
     if !apply_relocations(l, b, &mut img, o.jobs) || !write_synthetic(l, &mut img) {
         return false;
     }
@@ -1497,7 +1498,11 @@ fn layout(l: &mut L, b: []u8) bool {
             let zf = zerofill(l.osecs[q].flags);
             at = lu::align_up(at, 1u64 << l.osecs[q].align as u64);
             let addr = l.base + seg_va + at;
-            let size = keep_code(l, b, q as u32, addr);
+            let size = if (l.osecs[q].flags & (S_ATTR_PURE_INSTRUCTIONS | S_ATTR_SOME_INSTRUCTIONS)) != 0 {
+                keep_code(l, b, q as u32, addr)
+            } else {
+                l.osecs[q].size
+            };
             let os = l.osecs.index_mut(q);
             os.addr = addr;
             os.off = ast::pick(zf, 0u64, seg_fo + at);

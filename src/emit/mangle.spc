@@ -563,6 +563,14 @@ pub(package) struct Mangler {
     // << 1 | escaped per slot: a name spells about 6 times, mostly close together, and the keyword
     // and macro tests cost more than the probe.
     esc_seen: Vector<u64>,
+    // Precomputed module symbol prefixes (`short_table` / `share_short`): flat byte buffer + offsets.
+    pfx_own: String,
+    pfx_off_own: Vector<u32>,
+    pfx_bytes: *const u8,
+    pfx_at: *const u32,
+    // Reusable scratch and top-level memo for `reaches_dyn`.
+    dyn_seen: Set<u64>,
+    dyn_memo: Map<u64, bool>,
 }
 
 /// Spell item `d`'s C name, `out[st..]`, as its alias when its extern block's header is scoped
@@ -1579,6 +1587,45 @@ extend Mangler {
             }
             g = e;
         }
+        self.pfx_own.clear();
+        self.pfx_off_own.clear();
+        self.pfx_off_own.reserve(n + 1);
+        for m in 0..n {
+            self.pfx_off_own.push(self.pfx_own.len() as u32);
+            let md = p.modules.at(m);
+            if md.prelude {
+                continue;
+            }
+            let path = md.path.as_str();
+            let plen = path.len();
+            let v = self.short_own[m];
+            let mut i: usize = if (v & 1) != 0 {
+                path_base_start(path)
+            } else {
+                0
+            };
+            let mut esc = (v & 2) != 0;
+            while i < plen {
+                if path.byte_at(i) == b':' && i + 1 < plen && path.byte_at(i + 1) == b':' {
+                    if esc {
+                        self.pfx_own.push_str("_");
+                        esc = false;
+                    }
+                    self.pfx_own.push_str("__");
+                    i += 2;
+                } else {
+                    self.pfx_own.push_byte(path.byte_at(i));
+                    i += 1;
+                }
+            }
+            if esc {
+                self.pfx_own.push_str("_");
+            }
+            self.pfx_own.push_str("__");
+        }
+        self.pfx_off_own.push(self.pfx_own.len() as u32);
+        self.pfx_bytes = self.pfx_own.as_str().ptr();
+        self.pfx_at = self.pfx_off_own.as_ptr();
         self.short_ok = self.short_own.as_ptr();
         return self.short_ok;
     }
@@ -1587,6 +1634,8 @@ extend Mangler {
     /// it again.
     pub(package) fn share_short(self: &mut Self, from: &mut Mangler) {
         self.short_ok = from.short_table();
+        self.pfx_bytes = from.pfx_bytes;
+        self.pfx_at = from.pfx_at;
     }
 
     /// Record the cross-TU edge for module `enc` (a module id, bit 15 set when the spelling
@@ -1955,32 +2004,12 @@ extend Mangler {
         if !self.mangle && !self.p().is_rt(m) && !self.p().prelude_dep(m as usize) || self.p().modules.at(m as usize).prelude {
             return;
         }
-        let path = self.p().modules.at(m as usize).path.as_str();
-        let n = path.len();
-        let mut i: usize = 0;
-        let v = unsafe self.short_table()[m as usize];
-        if (v & 1) != 0 {
-            i = path_base_start(path);
+        let _ = self.short_table();
+        let lo = (unsafe self.pfx_at[m as usize]) as usize;
+        let hi = (unsafe self.pfx_at[m as usize + 1]) as usize;
+        if lo < hi {
+            out.push_str(unsafe str::from_raw(self.pfx_bytes + lo, hi - lo));
         }
-        // Bit 1: the first segment begins a prelude symbol and takes one more `_` (`short_table`).
-        let mut esc = (v & 2) != 0;
-        while i < n {
-            if path.byte_at(i) == b':' && i + 1 < n && path.byte_at(i + 1) == b':' {
-                if esc {
-                    out.push_str("_");
-                    esc = false;
-                }
-                out.push_str("__");
-                i += 2;
-            } else {
-                out.push_byte(path.byte_at(i));
-                i += 1;
-            }
-        }
-        if esc {
-            out.push_str("_");
-        }
-        out.push_str("__");
     }
 
     /// The identifier at `s` in module `m`'s source, suffixed with one `_` when it is a C keyword, a
@@ -3331,63 +3360,66 @@ extend Mangler {
         );
         switch self.conf_memo.get(&key) {
             Some(v) => {
-                *em = (*v >> 32) as ModuleId;
-                return (*v) as NodeId;
+                let nd = (*v) as NodeId;
+                if nd != NODE_NONE {
+                    *em = (*v >> 32) as ModuleId;
+                }
+                return nd;
             },
             None => {},
         }
-        for xm in 0..self.p().modules.len() {
-            if !self.p().modules.at(xm).has_ast {
+        let et = self.ext_tabs();
+        let mut r = Mangler::ext_first(unsafe &*et, DefId { module: it.module, node: it.decl });
+        let mut any_iface = false;
+        while r != EXT_END {
+            let row = *unsafe (*et).ext_rows.at(r as usize);
+            r = *unsafe (*et).ext_next.at(r as usize);
+            let xm = (row >> 32) as ModuleId;
+            let iid = row as NodeId;
+            let da = self.p().module_ast_const(xm);
+            let ed = unsafe (*da).ext(iid).extend_def;
+            if ed.interface_type == NODE_NONE {
                 continue;
             }
-            let da = self.p().module_ast_const(xm as ModuleId);
-            let items = unsafe (*da).at_const((*da).root).as_data.program.items;
-            for i in 0..items.len {
-                let iid = unsafe (*da).list(items)[i as usize];
-                if unsafe (*da).at_const(iid).kind != NodeKind::NODE_EXTEND {
-                    continue;
-                }
-                let ed = unsafe (*da).ext(iid).extend_def;
-                if ed.interface_type == NODE_NONE {
-                    continue;
-                }
-                let ir = unsafe (*da).resolution_def(ed.interface_type);
-                let tg = unsafe (*da).resolution_def(ed.target_type);
-                if ir.module != iface.module || ir.node != iface.node || tg.module != it.module || tg.node != it.decl {
-                    continue;
-                }
-                let pat = unsafe (*da).type_of(ed.target_type);
-                let identity = ext_is_identity(unsafe &*da, pat, unsafe &*da, xm as ModuleId, iid);
-                if !identity && (it.n == 0 || !self.ext_applies_inst(xm as ModuleId, iid, rm, &it)) {
-                    continue;
-                }
-                // Of conformances that apply to the instance, the one whose bounds hold
-                // (`V<T: Int, N>` is not `V<bool, 2>`'s); only a bound-free one answers every instance.
-                let mut bounded = false;
-                for g in 0..ed.generics.len {
-                    bounded = bounded || unsafe (*da).ext(unsafe (*da).list(ed.generics)[g as usize]).generic_param.bounds.len != 0;
-                }
-                if bounded {
-                    let mut lp: [DefId; 8] = [[0] = DefId { module: 0, node: NODE_NONE }];
-                    let mut la: [TypeId; 8] = [[0] = TYPE_NONE];
-                    let mut ln: u32 = 0;
-                    if it.n != 0 && ed.generics.len <= 8 && self.p().ext_solve(
-                        xm as ModuleId,
-                        iid,
-                        rm,
-                        &it,
-                        &mut lp[0],
-                        &mut la[0],
-                        &mut ln,
-                    ) && !self.p().ext_bounds_concrete(xm as ModuleId, iid, &lp[0], &la[0], ln, rm, 0) {
-                        continue;
-                    }
-                } else if identity {
-                    self.conf_memo.insert(key, xm as u64 << 32 | iid as u64);
-                }
-                *em = xm as ModuleId;
-                return iid;
+            let ir = unsafe (*da).resolution_def(ed.interface_type);
+            if ir.module != iface.module || ir.node != iface.node {
+                continue;
             }
+            any_iface = true;
+            let pat = unsafe (*da).type_of(ed.target_type);
+            let identity = ext_is_identity(unsafe &*da, pat, unsafe &*da, xm, iid);
+            if !identity && (it.n == 0 || !self.ext_applies_inst(xm, iid, rm, &it)) {
+                continue;
+            }
+            // Of conformances that apply to the instance, the one whose bounds hold
+            // (`V<T: Int, N>` is not `V<bool, 2>`'s); only a bound-free one answers every instance.
+            let mut bounded = false;
+            for g in 0..ed.generics.len {
+                bounded = bounded || unsafe (*da).ext(unsafe (*da).list(ed.generics)[g as usize]).generic_param.bounds.len != 0;
+            }
+            if bounded {
+                let mut lp: [DefId; 8] = [[0] = DefId { module: 0, node: NODE_NONE }];
+                let mut la: [TypeId; 8] = [[0] = TYPE_NONE];
+                let mut ln: u32 = 0;
+                if it.n != 0 && ed.generics.len <= 8 && self.p().ext_solve(
+                    xm,
+                    iid,
+                    rm,
+                    &it,
+                    &mut lp[0],
+                    &mut la[0],
+                    &mut ln,
+                ) && !self.p().ext_bounds_concrete(xm, iid, &lp[0], &la[0], ln, rm, 0) {
+                    continue;
+                }
+            } else if identity {
+                self.conf_memo.insert(key, xm as u64 << 32 | iid as u64);
+            }
+            *em = xm;
+            return iid;
+        }
+        if !any_iface || it.n == 0 {
+            self.conf_memo.insert(key, NODE_NONE);
         }
         return NODE_NONE;
     }
@@ -3704,8 +3736,26 @@ extend Mangler {
     /// captures (a generic parameter left counts as one): code built apart
     /// that it crosses to through a C boundary may call through the value's table (`lir::ir::DYN_OUT`).
     pub(package) fn reaches_dyn(self: &mut Self, m: ModuleId, t: TypeId) bool {
-        let mut seen = Set::<u64>::new();
-        return self.dyn_in(m, t, &mut seen, 0);
+        if self.subs.len() == 0 {
+            let key = m as u64 << 32 | t as u64;
+            switch self.dyn_memo.get(&key) {
+                Some(v) => {
+                    return *v;
+                },
+                None => {},
+            }
+            let mut seen = replace(&mut self.dyn_seen, Set::<u64>::new());
+            seen.clear();
+            let r = self.dyn_in(m, t, &mut seen, 0);
+            self.dyn_seen = seen;
+            self.dyn_memo.insert(key, r);
+            return r;
+        }
+        let mut seen = replace(&mut self.dyn_seen, Set::<u64>::new());
+        seen.clear();
+        let r = self.dyn_in(m, t, &mut seen, 0);
+        self.dyn_seen = seen;
+        return r;
     }
 
     /// Whether a parameter or result of function `node` of module `m` reaches a `dyn` value (`reaches_dyn`).
@@ -3825,17 +3875,20 @@ extend Mangler {
             let mid = unsafe da.list(ms)[i as usize];
             let mk = da.at_const(mid).kind;
             if n.kind == NodeKind::NODE_STRUCT && (mk == NodeKind::NODE_FIELD || is_tuple) {
-                hit = hit || self.reaches_kind(dm, da.member_ty(mid), seen, depth + 1, mode);
+                if self.reaches_kind(dm, da.member_ty(mid), seen, depth + 1, mode) {
+                    hit = true;
+                    break;
+                }
             } else if n.kind == NodeKind::NODE_ENUM && mk == NodeKind::NODE_VARIANT {
                 let pl = da.at_const(mid).as_data.variant.payload;
                 for j in 0..pl.len {
-                    hit = hit || self.reaches_kind(
-                        dm,
-                        da.member_ty(unsafe da.list(pl)[j as usize]),
-                        seen,
-                        depth + 1,
-                        mode,
-                    );
+                    if self.reaches_kind(dm, da.member_ty(unsafe da.list(pl)[j as usize]), seen, depth + 1, mode) {
+                        hit = true;
+                        break;
+                    }
+                }
+                if hit {
+                    break;
                 }
             }
         }

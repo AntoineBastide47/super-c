@@ -1040,6 +1040,10 @@ fn dq_pop(w: *mut Worker) *mut Runnable {
 // Bounded: a victim whose head keeps moving under us is being drained by others, and a fresh victim
 // choice beats another round on this one.
 fn dq_steal(victim: *mut Worker, thief: *mut Worker) *mut Runnable {
+    // Quick relaxed empty check before acquire loads on the victim deque.
+    if unsafe atomic::load_usize(dq_tail(victim), 0) == unsafe atomic::load_usize(dq_head(victim), 0) {
+        return null;
+    }
     let mut tries: i32 = 0;
     while tries < CLAIM_RETRY {
         tries = tries + 1;
@@ -1725,7 +1729,6 @@ fn dequeue_runnable(s: *mut Scheduler, me: usize) *mut Runnable {
             sc_runtime::sc_rt_cpu_relax();
             continue;
         }
-        unsafe sc_runtime::sc_rt_mutex_lock((*s).lock);
         // Give the spin flag up BEFORE registering as sleeping: a submitter that sees it set issues no
         // signal, so leaving it set across the park would lose the wakeup outright.
         if spinning {
@@ -1738,54 +1741,61 @@ fn dequeue_runnable(s: *mut Scheduler, me: usize) *mut Runnable {
                 unsafe atomic::store_i32(&mut unsafe (*s).spin_budget, b / 2, 0);
             }
         }
-        // A due timer is the only source of work left that needs this mutex, and we are holding it anyway.
-        // Doing it here rather than round the loop is what keeps an armed-but-distant deadline from putting
-        // every idle worker through the mutex on every spin iteration.
-        let mut woken: i32 = 0;
-        if promote_expired(s, &mut woken) {
-            spins = 0;
-            unsafe sc_runtime::sc_rt_mutex_unlock((*s).lock);
-            // This worker runs one of them; every other one gets a parked worker of its own, if one is
-            // left. This worker is not the spinner, so nobody else would hand the rest on.
-            let mut k: i32 = 1;
-            while k < woken {
-                let idx = claim_idle(s);
-                if idx < 0 {
-                    break;
-                }
-                wake_parked(s, idx as usize);
-                k = k + 1;
-            }
-            continue;
-        }
-        // Shutting down drains: workers keep going until every deque, the injection queue AND every pending
-        // timer is empty, so no submitted or sleeping task is silently dropped (one still parked on a wait
-        // queue is, since nothing will ever wake it).
-        if unsafe (*s).shutting_down != 0 {
-            let drained = unsafe atomic::load_i32(&mut unsafe (*s).timer_len, 0) == 0 && unsafe atomic::load_i32(
-                &mut unsafe (*s).inj_len,
-                1,
-            ) == 0 && all_deques_empty(s);
-            if drained {
+        let mut dl: u64 = 0;
+        if unsafe atomic::load_i32(&mut unsafe (*s).timer_len, 1) != 0 || unsafe atomic::load_i32(
+            &mut unsafe (*s).shutting_down,
+            1,
+        ) != 0 || unsafe G_SEED != 0 {
+            unsafe sc_runtime::sc_rt_mutex_lock((*s).lock);
+            // A due timer is the only source of work left that needs this mutex, and we are holding it anyway.
+            // Doing it here rather than round the loop is what keeps an armed-but-distant deadline from putting
+            // every idle worker through the mutex on every spin iteration.
+            let mut woken: i32 = 0;
+            if promote_expired(s, &mut woken) {
+                spins = 0;
                 unsafe sc_runtime::sc_rt_mutex_unlock((*s).lock);
-                return null;
+                // This worker runs one of them; every other one gets a parked worker of its own, if one is
+                // left. This worker is not the spinner, so nobody else would hand the rest on.
+                let mut k: i32 = 1;
+                while k < woken {
+                    let idx = claim_idle(s);
+                    if idx < 0 {
+                        break;
+                    }
+                    wake_parked(s, idx as usize);
+                    k = k + 1;
+                }
+                continue;
             }
-        }
-        if unsafe G_SEED != 0 {
-            // The drain ran dry: give the admission back and go round, which waits for the next release; or
-            // for the nearest armed deadline, read here because this is the one place holding the lock that
-            // guards the timer heap.
-            replay_deadline = timer_top(s);
+            // Shutting down drains: workers keep going until every deque, the injection queue AND every pending
+            // timer is empty, so no submitted or sleeping task is silently dropped (one still parked on a wait
+            // queue is, since nothing will ever wake it).
+            if unsafe (*s).shutting_down != 0 {
+                let drained = unsafe atomic::load_i32(&mut unsafe (*s).timer_len, 0) == 0 && unsafe atomic::load_i32(
+                    &mut unsafe (*s).inj_len,
+                    1,
+                ) == 0 && all_deques_empty(s);
+                if drained {
+                    unsafe sc_runtime::sc_rt_mutex_unlock((*s).lock);
+                    return null;
+                }
+            }
+            if unsafe G_SEED != 0 {
+                // The drain ran dry: give the admission back and go round, which waits for the next release; or
+                // for the nearest armed deadline, read here because this is the one place holding the lock that
+                // guards the timer heap.
+                replay_deadline = timer_top(s);
+                unsafe sc_runtime::sc_rt_mutex_unlock((*s).lock);
+                unsafe G_ACTIVE = 0;
+                spins = 0;
+                continue;
+            }
+            // The nearest deadline, read while we still hold the timer lock, decides whether this is a timed
+            // park; then the scheduler mutex is dropped entirely. Parking happens on this worker's OWN mutex, so
+            // a submitter waking us never has to queue behind the rest of the pool.
+            dl = timer_top(s);
             unsafe sc_runtime::sc_rt_mutex_unlock((*s).lock);
-            unsafe G_ACTIVE = 0;
-            spins = 0;
-            continue;
         }
-        // The nearest deadline, read while we still hold the timer lock, decides whether this is a timed
-        // park; then the scheduler mutex is dropped entirely. Parking happens on this worker's OWN mutex, so
-        // a submitter waking us never has to queue behind the rest of the pool.
-        let dl = timer_top(s);
-        unsafe sc_runtime::sc_rt_mutex_unlock((*s).lock);
         // Idle: give the OS the pages of a few cached stacks before sleeping. Bounded per park, and only
         // here, so a busy pool never pays for it and an idle one trims a little on every park.
         pool_trim(s);
@@ -1807,7 +1817,8 @@ fn dequeue_runnable(s: *mut Scheduler, me: usize) *mut Runnable {
         // Shutdown wakes every worker without claiming its bit, so its wake-up can land before the
         // `notified` reset above and be lost: the flag it set first is what this look catches.
         let stopping = unsafe atomic::load_i32(&mut unsafe (*s).shutting_down, 1) != 0;
-        if unsafe atomic::load_i32(&mut unsafe (*s).inj_len, 1) > 0 || due || stopping {
+        let armed = dl == 0 && unsafe atomic::load_i32(&mut unsafe (*s).timer_len, 1) != 0;
+        if unsafe atomic::load_i32(&mut unsafe (*s).inj_len, 1) > 0 || due || stopping || armed {
             let _ = unsafe atomic::and_u64(word, ~bit, 4); // leave the mask; a claimed bit is already gone
             unsafe sc_runtime::sc_rt_mutex_unlock((*pk).mtx);
             // There is something after all: look properly, shared queue included.

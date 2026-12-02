@@ -797,6 +797,9 @@ pub(package) struct Gen {
     // layout need not visit blocks in instruction order).
     zero_from: u32,
     zero_end: u32,
+    clate: Vector<u32>,
+    ckeep: Vector<u32>,
+    crefmv: Vector<bool>,
 }
 
 extend Gen {
@@ -3062,8 +3065,10 @@ extend Gen as gc::NativeGen {
             t.ty,
         ) && type_bytes(t.ty, 8) == 8) || lv::lane0_op(self.cr.b(), &self.cr.lv.pfold, t);
         if !reg_form && !is_terminator(t.op) {
-            for k in 0..self.cr.uses.len() {
-                self.sync(self.cr.uses[k]);
+            let a = self.cr.lv.ua[i as usize];
+            let end = a + self.cr.lv.un[i as usize];
+            for k in a..end {
+                self.sync(self.cr.lv.uv[k as usize]);
             }
         }
     }
@@ -3071,7 +3076,10 @@ extend Gen as gc::NativeGen {
     fn end_inst(self: &mut Self) {
         let w = self.cr.va[self.cr.cur as usize];
         if self.cr.lv.wide_at(self.cr.cur) && w.reg != NOREG && !w.clean {
-            self.c.ext(type_bytes(self.cr.b().insts[self.cr.cur as usize].ty, self.cr.ptr), 4, false, w.reg, w.reg);
+            let bytes = type_bytes(self.cr.b().insts[self.cr.cur as usize].ty, self.cr.ptr);
+            if bytes < 8 {
+                self.c.ext(bytes, 4, false, w.reg, w.reg);
+            }
             self.cr.va.index_mut(self.cr.cur as usize).clean = true;
         }
         gc::end_inst_pre(self);
@@ -5468,7 +5476,7 @@ extend Gen {
                 } else {
                     self.def_over(i, t.a, ra)
                 };
-                if rd != ra && zx {
+                if zx {
                     let w: u32 = ast::pick(k == 0xFF, 1, 2);
                     self.c.ext(w, 4, false, rd, ra);
                     self.cr.va.index_mut(i as usize).clean = true;
@@ -6101,6 +6109,7 @@ extend Gen {
                 self.c.setcc(cc, r);
                 self.c.ext(1, 4, false, r, r);
                 self.cr.va.index_mut(f as usize).clean = true;
+                self.cr.cond = Cond { inst: f, cc: cc };
             }
         }
     }
@@ -7601,9 +7610,9 @@ extend Gen {
             rreg,
             self.valloc,
         );
-        let mut late = Vector::<u32>::new();
-        let mut keep = Vector::<u32>::new();
-        let mut crefmv = Vector::<bool>::new();
+        let mut late = replace(&mut self.clate, Vector::<u32>::new());
+        let mut keep = replace(&mut self.ckeep, Vector::<u32>::new());
+        let mut crefmv = replace(&mut self.crefmv, Vector::<bool>::new());
         let resmv = gc::call_collect_keep(self, i, t, tpl.len(), false, &mut late, &mut keep, &mut crefmv);
         let nops = np + ((rt & AGG) != 0) as u32;
         let mut ctarget = NOREG;
@@ -7635,6 +7644,7 @@ extend Gen {
         }
         let back = !((t.op == O_CALL || !self.win) && gc::sib_shape(self, i, t, true));
         self.spill_around_call(&keep, back);
+        self.ckeep = keep;
         self.cr.lock |= to_mask;
         let mut gfrom = Vector::<u8>::new();
         let mut gto = Vector::<u8>::new();
@@ -7749,6 +7759,8 @@ extend Gen {
         }
         let sret_r = self.arg(0);
         gc::call_reg_moves(self, i, t, tpl.len(), false, rmov, rres, resmv, sret_r, ctarget, &late, &crefmv);
+        self.clate = late;
+        self.crefmv = crefmv;
         gc::call_post_args(self, i, t, rmov, rres, resmv, sret_r, S1);
         let sib = tpl.len() == 0 && (t.op == O_CALL || !self.win) && self.sibling(i, t);
         let creg = ctarget != NOREG && (ast::pick(self.win, XFIX_WIN, XFIX_SYSV) & bit(ctarget)) == 0;
@@ -8242,9 +8254,10 @@ extend Gen {
     // (an argument that is a view, as its read reads it: `lv::Live::arg`).
     const fn cond_reads(self: &Self, v: Value, t: Inst) bool {
         let b = self.cr.b();
+        let us = self.cr.lv.uses_of(self.cr.cur);
         let mut n: u32 = 0;
-        for k in 0..self.cr.uses.len() {
-            n += (self.cr.uses[k] == v) as u32;
+        for k in 0..us.len() {
+            n += (us[k] == v) as u32;
         }
         for e in [t.b, t.c] {
             for q in 0..b.edge_nargs(e) {
@@ -8268,8 +8281,10 @@ extend Gen {
         // uses are counted at the branch already, so nothing else keeps them. Not the edges' arguments
         // (a value the uses hold no more times than the edges pass it), which the first comparison may
         // evict as a plain branch's does: the eviction stores what the branch reads.
-        for k in 0..self.cr.uses.len() {
-            let v = self.cr.uses[k];
+        let a = self.cr.lv.ua[self.cr.cur as usize];
+        let end = a + self.cr.lv.un[self.cr.cur as usize];
+        for k in a..end {
+            let v = self.cr.lv.uv[k as usize];
             let r = self.cr.va[self.cr.vx(v) as usize].reg;
             if r != NOREG && self.cond_reads(v, t) {
                 self.cr.lock |= bit(r);
@@ -11418,7 +11433,7 @@ extend Gen {
         let fb = type_bytes(lane_type(self.cr.vt(t.a)), 8);
         let tb = type_bytes(lane_type(t.ty), 8);
         let rx = self.vec_use(t.a, self.vs0) - V0;
-        let rd = self.vec_def(i) - V0;
+        let rd = self.def_over(i, t.a, rx + V0) - V0;
         let lg = fb.trailing_zeros() as u32;
         if type_bytes(t.ty, 8) == 32 || type_bytes(self.cr.vt(t.a), 8) == 32 {
             self.vconv_ymm(t, fb, tb, rd, rx);
@@ -11426,7 +11441,9 @@ extend Gen {
         }
         if op == O_SEXT && lane_mask(self.cr.b(), t.a, lv::MASK_DEPTH) {
             // A mask's lanes are all ones or 0: each lane beside itself (`punpckl`).
-            self.c.vmov(rd, rx);
+            if rd != rx {
+                self.c.vmov(rd, rx);
+            }
             self.c.sse_rr(0x66, 0x0F60 + lg, rd, rd);
         } else if (op == O_SEXT || op == O_ZEXT) && self.cpu.sse41 {
             // SSE4.1 `pmovsx`, `pmovzx` (66 0F38 20 bw, 21 bd, 22 bq, 23 wd, 24 wq, 25 dq; + 0x10 for zeros).
@@ -11440,12 +11457,14 @@ extend Gen {
             let z: u32 = ast::pick(op == O_ZEXT, 0x10, 0);
             self.c.sse_rr(0x66, 0x0F3800 + base + z, rd, rx);
         } else if op == O_SEXT || op == O_ZEXT {
-            let s = self.tmp(true) - V0;
+            let s = self.vs1 - V0;
             self.c.sse_rr(0x66, 0x0FEF, s, s);
             if op == O_SEXT {
                 self.c.sse_rr(0x66, 0x0F64 + lg, s, rx);
             }
-            self.c.vmov(rd, rx);
+            if rd != rx {
+                self.c.vmov(rd, rx);
+            }
             self.c.sse_rr(0x66, 0x0F60 + lg, rd, s);
         } else if op == O_TRUNC && fb == 8 {
             self.c.sse_rr(0x66, 0x0F70, rd, rx);

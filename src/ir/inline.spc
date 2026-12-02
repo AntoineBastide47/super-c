@@ -1346,6 +1346,15 @@ extend InlineStore {
                 self.vec_ix.insert(key, self.vec_bodies.len() as u64);
                 self.vec_bodies.push(ir::CoreBody::compact_from(&lw.body));
             }
+            // When LIR inlines (`native && lir_opt`) and the program has no SIMD (`!vec_prog`), Core IR
+            // only queries `InlineStore` in `bound_calls` (for interface conformance methods).
+            if p.native && p.lir_opt && !vec_prog {
+                let a = unsafe &*p.module_ast_const(d.module);
+                let ext = extend_of(a, d.node);
+                if ext == NODE_NONE || a.ext(ext).extend_def.interface_type == NODE_NONE {
+                    continue;
+                }
+            }
             // A body without a bit is no candidate: an absent entry reads as `vet_decl`'s rejection
             // of a module without an Ast (`callee_slot`).
             let at = called_bit(&base, d);

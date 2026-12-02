@@ -813,83 +813,87 @@ extend Promoter {
     // names become integer fields. False when no candidate is left.
     fn fields(self: &mut Self, b: &Body) bool {
         let ns = b.slots.len();
-        // Two rounds of sharing, on the accesses alone; then the gaps.
-        for _round in 0..2 {
+        if self.copies.len() == 0 {
             self.build_fields(b, false);
-            // A copy between two candidates gives each side the other's fields.
-            let n0 = self.accs.len();
+        } else {
+            // Two rounds of sharing, on the accesses alone; then the gaps.
+            for _round in 0..2 {
+                self.build_fields(b, false);
+                // A copy between two candidates gives each side the other's fields.
+                let n0 = self.accs.len();
+                for c in 0..self.copies.len() {
+                    let cp = self.copies[c];
+                    if cp.dslot == NONE || cp.sslot == NONE || !self.cand[cp.dslot as usize] || !self.cand[cp.sslot as usize] {
+                        continue;
+                    }
+                    self.share(cp.sslot, cp.soff, cp.dslot, cp.doff, cp.size);
+                    self.share(cp.dslot, cp.doff, cp.sslot, cp.soff, cp.size);
+                }
+                if self.accs.len() == n0 {
+                    break;
+                }
+            }
+            // A slot only copies touch, copied to or from a slot that stays in memory, stays too: its fields
+            // would be integer words, whose stores into the other slot keep that one in memory for good,
+            // where a later promotion (once unrolling gives its accesses constant offsets) takes both with
+            // the other's types.
+            fill(&mut self.typed, ns, false);
+            for a in 0..self.accs.len() {
+                self.typed[self.accs[a].slot as usize] = true;
+            }
+            for c in 0..self.copies.len() {
+                let cp = self.copies[c];
+                if cp.dslot != NONE && cp.sslot != NONE {
+                    if !self.typed[cp.dslot as usize] && !self.cand[cp.sslot as usize] {
+                        self.cand[cp.dslot as usize] = false;
+                    }
+                    if !self.typed[cp.sslot as usize] && !self.cand[cp.dslot as usize] {
+                        self.cand[cp.sslot as usize] = false;
+                    }
+                }
+            }
+            self.build_fields(b, true);
+            // A field a copy or a fill covers in part keeps its slot in memory: the copy writes or reads some
+            // of its bytes only. Each round drops a slot or ends.
+            for _ in 0..ns + 1 {
+                let mut dropped = false;
+                for c in 0..self.copies.len() {
+                    let cp = self.copies[c];
+                    for side in 0..2 {
+                        let (cs, co) = if side == 0 {
+                            (cp.dslot, cp.doff)
+                        } else {
+                            (cp.sslot, cp.soff)
+                        };
+                        if cs == NONE || !self.cand[cs as usize] {
+                            continue;
+                        }
+                        for f in self.fat[cs as usize]..self.fat[cs as usize + 1] {
+                            let fl = self.flds[f as usize];
+                            let overlaps = fl.off < co + cp.size && co < fl.off + size_of(fl.ty, self.ptr);
+                            if overlaps && !in_range(fl, co, cp.size, self.ptr) {
+                                self.cand[cs as usize] = false;
+                                dropped = true;
+                            }
+                        }
+                    }
+                }
+                if !dropped {
+                    break;
+                }
+                self.build_fields(b, true);
+            }
+            // The two sides of a copy between candidates must have the same fields.
             for c in 0..self.copies.len() {
                 let cp = self.copies[c];
                 if cp.dslot == NONE || cp.sslot == NONE || !self.cand[cp.dslot as usize] || !self.cand[cp.sslot as usize] {
                     continue;
                 }
-                self.share(cp.sslot, cp.soff, cp.dslot, cp.doff, cp.size);
-                self.share(cp.dslot, cp.doff, cp.sslot, cp.soff, cp.size);
-            }
-            if self.accs.len() == n0 {
-                break;
-            }
-        }
-        // A slot only copies touch, copied to or from a slot that stays in memory, stays too: its fields
-        // would be integer words, whose stores into the other slot keep that one in memory for good,
-        // where a later promotion (once unrolling gives its accesses constant offsets) takes both with
-        // the other's types.
-        fill(&mut self.typed, ns, false);
-        for a in 0..self.accs.len() {
-            self.typed[self.accs[a].slot as usize] = true;
-        }
-        for c in 0..self.copies.len() {
-            let cp = self.copies[c];
-            if cp.dslot != NONE && cp.sslot != NONE {
-                if !self.typed[cp.dslot as usize] && !self.cand[cp.sslot as usize] {
+                if !self.same_fields(cp.dslot, cp.doff, cp.sslot, cp.soff, cp.size) {
                     self.cand[cp.dslot as usize] = false;
-                }
-                if !self.typed[cp.sslot as usize] && !self.cand[cp.dslot as usize] {
                     self.cand[cp.sslot as usize] = false;
+                    self.build_fields(b, true);
                 }
-            }
-        }
-        self.build_fields(b, true);
-        // A field a copy or a fill covers in part keeps its slot in memory: the copy writes or reads some
-        // of its bytes only. Each round drops a slot or ends.
-        for _ in 0..ns + 1 {
-            let mut dropped = false;
-            for c in 0..self.copies.len() {
-                let cp = self.copies[c];
-                for side in 0..2 {
-                    let (cs, co) = if side == 0 {
-                        (cp.dslot, cp.doff)
-                    } else {
-                        (cp.sslot, cp.soff)
-                    };
-                    if cs == NONE || !self.cand[cs as usize] {
-                        continue;
-                    }
-                    for f in self.fat[cs as usize]..self.fat[cs as usize + 1] {
-                        let fl = self.flds[f as usize];
-                        let overlaps = fl.off < co + cp.size && co < fl.off + size_of(fl.ty, self.ptr);
-                        if overlaps && !in_range(fl, co, cp.size, self.ptr) {
-                            self.cand[cs as usize] = false;
-                            dropped = true;
-                        }
-                    }
-                }
-            }
-            if !dropped {
-                break;
-            }
-            self.build_fields(b, true);
-        }
-        // The two sides of a copy between candidates must have the same fields.
-        for c in 0..self.copies.len() {
-            let cp = self.copies[c];
-            if cp.dslot == NONE || cp.sslot == NONE || !self.cand[cp.dslot as usize] || !self.cand[cp.sslot as usize] {
-                continue;
-            }
-            if !self.same_fields(cp.dslot, cp.doff, cp.sslot, cp.soff, cp.size) {
-                self.cand[cp.dslot as usize] = false;
-                self.cand[cp.sslot as usize] = false;
-                self.build_fields(b, true);
             }
         }
         // The field of each load and store, or whether it spans fields (`spanned`); a slot with a spanning

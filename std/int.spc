@@ -67,12 +67,292 @@ extern "C" {
     fn sc_div128by64(u1: u64, u0: u64, v: u64, r: *mut u64) u64;
 }
 
+// Precomputed `floor((2^19 - 3 * 2^8) / (256 + i))` for Moller-Granlund Algorithm 2 (`reciprocal`).
+const RECIP_TABLE: [u16; 256] = [
+    2045,
+    2037,
+    2029,
+    2021,
+    2013,
+    2005,
+    1998,
+    1990,
+    1983,
+    1975,
+    1968,
+    1960,
+    1953,
+    1946,
+    1938,
+    1931,
+    1924,
+    1917,
+    1910,
+    1903,
+    1896,
+    1889,
+    1883,
+    1876,
+    1869,
+    1863,
+    1856,
+    1849,
+    1843,
+    1836,
+    1830,
+    1824,
+    1817,
+    1811,
+    1805,
+    1799,
+    1792,
+    1786,
+    1780,
+    1774,
+    1768,
+    1762,
+    1756,
+    1750,
+    1745,
+    1739,
+    1733,
+    1727,
+    1722,
+    1716,
+    1710,
+    1705,
+    1699,
+    1694,
+    1688,
+    1683,
+    1677,
+    1672,
+    1667,
+    1661,
+    1656,
+    1651,
+    1646,
+    1641,
+    1636,
+    1630,
+    1625,
+    1620,
+    1615,
+    1610,
+    1605,
+    1600,
+    1596,
+    1591,
+    1586,
+    1581,
+    1576,
+    1572,
+    1567,
+    1562,
+    1558,
+    1553,
+    1548,
+    1544,
+    1539,
+    1535,
+    1530,
+    1526,
+    1521,
+    1517,
+    1513,
+    1508,
+    1504,
+    1500,
+    1495,
+    1491,
+    1487,
+    1483,
+    1478,
+    1474,
+    1470,
+    1466,
+    1462,
+    1458,
+    1454,
+    1450,
+    1446,
+    1442,
+    1438,
+    1434,
+    1430,
+    1426,
+    1422,
+    1418,
+    1414,
+    1411,
+    1407,
+    1403,
+    1399,
+    1396,
+    1392,
+    1388,
+    1384,
+    1381,
+    1377,
+    1374,
+    1370,
+    1366,
+    1363,
+    1359,
+    1356,
+    1352,
+    1349,
+    1345,
+    1342,
+    1338,
+    1335,
+    1332,
+    1328,
+    1325,
+    1322,
+    1318,
+    1315,
+    1312,
+    1308,
+    1305,
+    1302,
+    1299,
+    1295,
+    1292,
+    1289,
+    1286,
+    1283,
+    1280,
+    1276,
+    1273,
+    1270,
+    1267,
+    1264,
+    1261,
+    1258,
+    1255,
+    1252,
+    1249,
+    1246,
+    1243,
+    1240,
+    1237,
+    1234,
+    1231,
+    1228,
+    1226,
+    1223,
+    1220,
+    1217,
+    1214,
+    1211,
+    1209,
+    1206,
+    1203,
+    1200,
+    1197,
+    1195,
+    1192,
+    1189,
+    1187,
+    1184,
+    1181,
+    1179,
+    1176,
+    1173,
+    1171,
+    1168,
+    1165,
+    1163,
+    1160,
+    1158,
+    1155,
+    1153,
+    1150,
+    1148,
+    1145,
+    1143,
+    1140,
+    1138,
+    1135,
+    1133,
+    1130,
+    1128,
+    1125,
+    1123,
+    1121,
+    1118,
+    1116,
+    1113,
+    1111,
+    1109,
+    1106,
+    1104,
+    1102,
+    1099,
+    1097,
+    1095,
+    1092,
+    1090,
+    1088,
+    1086,
+    1083,
+    1081,
+    1079,
+    1077,
+    1074,
+    1072,
+    1070,
+    1068,
+    1066,
+    1064,
+    1061,
+    1059,
+    1057,
+    1055,
+    1053,
+    1051,
+    1049,
+    1047,
+    1044,
+    1042,
+    1040,
+    1038,
+    1036,
+    1034,
+    1032,
+    1030,
+    1028,
+    1026,
+    1024,
+];
+
 // The reciprocal of a normalized limb d (its top bit set): floor((2^128 - 1) / d) - 2^64, for
-// `div2by1_pre` (Moller and Granlund, "Improved division by invariant integers", IEEE TC 2011, Algorithm 2's
-// value, here by one 2-by-1 division).
+// `div2by1_pre` (Moller and Granlund, "Improved division by invariant integers", IEEE TC 2011, Algorithm 2).
 fn reciprocal(d: u64) u64 {
-    let mut r: u64 = 0;
-    return div2by1(~d, 0xFFFFFFFFFFFFFFFF, d, &mut r);
+    let d0 = d & 1;
+    let d9 = (d >> 55) as usize;
+    let d40 = (d >> 24) + 1;
+    let d63 = (d >> 1) + d0;
+    let v0 = (unsafe RECIP_TABLE[d9 - 256]) as u64;
+    let v1 = (v0 << 11) - (v0 * v0 * d40 >> 40) - 1;
+    let v2 = (v1 << 13) + (v1 * ((1u64 << 60) - v1 * d40) >> 47);
+    let e = if d0 != 0 {
+        v2 >> 1
+    } else {
+        0u64
+    }.wrapping_sub(v2.wrapping_mul(d63));
+    let mut p_hi: u64 = 0;
+    let _ = mul_wide(v2, e, &mut p_hi);
+    let mut v3 = (v2 << 31).wrapping_add(p_hi >> 1);
+    if v3 != 0xFFFFFFFFFFFFFFFF {
+        let mut hi: u64 = 0;
+        let _ = mul_wide(v3 + 1, d, &mut hi);
+        if d.wrapping_add(hi) >= d {
+            v3 += 1;
+        }
+    }
+    return v3;
 }
 
 // (u1 : u0) / d for a normalized d and u1 < d, by the reciprocal `v` of d: one full and one low
@@ -93,49 +373,6 @@ fn div2by1_pre(u1: u64, u0: u64, d: u64, v: u64, r: *mut u64) u64 {
     }
     unsafe *r = rem;
     return q1;
-}
-
-// (u1 : u0) / v for u1 < v, the remainder stored through `r`: the quotient fits one limb. The C
-// compiler's 128-bit division where it has the type; else Hacker's Delight's `divlu`: the divisor
-// normalized, two 32-bit quotient digits, each estimate corrected at most twice.
-fn div2by1(u1: u64, u0: u64, v: u64, r: *mut u64) u64 {
-    if use_i128() {
-        return unsafe sc_div128by64(u1, u0, v, r);
-    }
-    let b: u64 = 1u64 << 32;
-    let s = v.leading_zeros() as u64;
-    let vn = v << s;
-    let vn1 = vn >> 32;
-    let vn0 = vn & 0xFFFFFFFFu64;
-    let un32 = if s == 0 {
-        u1
-    } else {
-        u1 << s | u0 >> 64 - s
-    };
-    let un10 = u0 << s;
-    let un1 = un10 >> 32;
-    let un0 = un10 & 0xFFFFFFFFu64;
-    let mut q1 = un32 / vn1;
-    let mut rhat = un32 - q1 * vn1;
-    while q1 >= b || q1 * vn0 > (rhat << 32 | un1) {
-        q1 = q1 - 1;
-        rhat = rhat + vn1;
-        if rhat >= b {
-            break;
-        }
-    }
-    let un21 = (un32 << 32 | un1).wrapping_sub(q1.wrapping_mul(vn));
-    let mut q0 = un21 / vn1;
-    rhat = un21 - q0 * vn1;
-    while q0 >= b || q0 * vn0 > (rhat << 32 | un0) {
-        q0 = q0 - 1;
-        rhat = rhat + vn1;
-        if rhat >= b {
-            break;
-        }
-    }
-    unsafe *r = (un21 << 32 | un0).wrapping_sub(q0.wrapping_mul(vn)) >> s;
-    return q1 << 32 | q0;
 }
 
 const fn use_i128() bool {
@@ -750,6 +987,57 @@ extend<const BITS: usize> IntBits<BITS> {
         if m == 1 {
             q.set(0, self.get(0) / divisor.get(0));
             r.set(0, self.get(0) % divisor.get(0));
+            unsafe *quot = q;
+            unsafe *rem = r;
+            return;
+        }
+        // Single-limb divisor fast paths: d == 1, power of 2, or streaming 1-limb division without normalizing arrays.
+        if n == 1 {
+            let d0 = divisor.get(0);
+            if d0 == 1 {
+                unsafe *quot = *self;
+                unsafe *rem = r;
+                return;
+            }
+            if (d0 & d0 - 1) == 0 {
+                let sh = d0.trailing_zeros() as u64;
+                r.set(0, self.get(0) & d0 - 1);
+                if sh == 0 {
+                    unsafe *quot = *self;
+                } else {
+                    for i in 0..m {
+                        let hi = if i + 1 < m {
+                            self.get(i + 1) << 64 - sh
+                        } else {
+                            0u64
+                        };
+                        q.set(i, self.get(i) >> sh | hi);
+                    }
+                    unsafe *quot = q;
+                }
+                unsafe *rem = r;
+                return;
+            }
+            let s = d0.leading_zeros() as u64;
+            let vtop = d0 << s;
+            let vinv = reciprocal(vtop);
+            let mut rl: u64 = if s == 0 {
+                0u64
+            } else {
+                self.get(m - 1) >> 64 - s
+            };
+            let mut j = m;
+            while j > 0 {
+                j = j - 1;
+                let lo = if s == 0 || j == 0 {
+                    0u64
+                } else {
+                    self.get(j - 1) >> 64 - s
+                };
+                let uj = self.get(j) << s | lo;
+                q.set(j, div2by1_pre(rl, uj, vtop, vinv, &mut rl));
+            }
+            r.set(0, rl >> s);
             unsafe *quot = q;
             unsafe *rem = r;
             return;
@@ -2182,6 +2470,52 @@ extend<const BITS: usize> Int<BITS> {
     // product below 2^(BITS-1), a negative one at most that). The wrapped magnitude product, negated
     // for a negative result, is the wrapped signed product.
     fn mul_over(self: &Int<BITS>, other: &Int<BITS>, overflow: *mut bool) Int<BITS> {
+        if BITS > 128 {
+            let nl = IntBits::<BITS>::nlimbs();
+            let a0 = self.bits.get(0);
+            let b0 = other.bits.get(0);
+            let a_fill = if a0 >> 63 != 0 {
+                0xFFFFFFFFFFFFFFFFu64
+            } else {
+                0u64
+            };
+            let b_fill = if b0 >> 63 != 0 {
+                0xFFFFFFFFFFFFFFFFu64
+            } else {
+                0u64
+            };
+            let mut small = true;
+            for i in 1..nl {
+                if self.bits.get(i) != a_fill || other.bits.get(i) != b_fill {
+                    small = false;
+                    break;
+                }
+            }
+            if small {
+                let aneg = a_fill != 0;
+                let bneg = b_fill != 0;
+                let ma = if aneg {
+                    0u64.wrapping_sub(a0)
+                } else {
+                    a0
+                };
+                let mb = if bneg {
+                    0u64.wrapping_sub(b0)
+                } else {
+                    b0
+                };
+                let mut hi: u64 = 0;
+                let lo = mul_wide(ma, mb, &mut hi);
+                let mut r = Int::<BITS>::zero();
+                r.bits.set(0, lo);
+                r.bits.set(1, hi);
+                if aneg != bneg && (lo != 0 || hi != 0) {
+                    r = r.wrapping_neg();
+                }
+                unsafe *overflow = false;
+                return r;
+            }
+        }
         let neg = self.is_negative() != other.is_negative();
         // Two's-complement magnitudes: MIN's is 2^(BITS-1), which the unsigned reading holds exactly.
         let ma = if self.is_negative() {

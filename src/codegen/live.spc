@@ -329,9 +329,9 @@ pub(package) struct Live {
     pub(package) preds: Vector<u32>,
     // Per instruction of a laid-out block, its uses as `uses_at` gives them: `uv[ua[i]..ua[i] + un[i]]`
     // (`ranges`; `uses_of`).
-    ua: Vector<u32>,
-    un: Vector<u32>,
-    uv: Vector<Value>,
+    pub(package) ua: Vector<u32>,
+    pub(package) un: Vector<u32>,
+    pub(package) uv: Vector<Value>,
     pub(package) next: Vector<u32>, // per value, its next use's layout ordinal, NONE after the last use
     use_next: Vector<u32>, // per folded operand, the next use of that value
     pub(package) end: Vector<u32>, // per value, the last layout position it is live in
@@ -521,6 +521,10 @@ pub(package) struct Live {
     save: u64,
     thru: Vector<u64>,
     part: Vector<u64>,
+    add_ok: Vector<u64>,
+    part_any: Vector<u64>,
+    pred_ec: Vector<u64>,
+    pred_ec_ok: bool,
     lblk: Vector<u32>,
     lin: Vector<u32>,
     lout: Vector<u32>,
@@ -548,8 +552,8 @@ pub(package) struct Live {
     // `evict`: per register the last segment that took it and per segment the one before (`rhead`, `rnext`);
     // the holder's blocks that read it and the ones it leaves, by stamp (`emark`, `egen`); the blocks the
     // holder at hand and the best one leave (`ev`, `evb`).
-    rhead: Vector<u32>,
-    rnext: Vector<u32>,
+    pub(package) rhead: Vector<u32>,
+    pub(package) rnext: Vector<u32>,
     emark: Vector<u32>,
     egen: u32,
     ev: Vector<u32>,
@@ -1191,13 +1195,19 @@ extend Live {
     // `scan`: the instructions of the opcodes `ops` lists (each once), in index order (`by_op`).
     fn scan_ops(self: &mut Self, ops: []u8) {
         self.scan.truncate(0);
+        let mut nonempty: u32 = 0;
         for k in 0..ops.len() {
             let o = ops[k] as usize;
-            for j in self.op_at[o]..self.op_at[o + 1] {
-                self.scan.push(self.by_op[j as usize]);
+            let lo = self.op_at[o];
+            let hi = self.op_at[o + 1];
+            if lo < hi {
+                nonempty += 1;
+                for j in lo..hi {
+                    self.scan.push(self.by_op[j as usize]);
+                }
             }
         }
-        if ops.len() > 1 {
+        if nonempty > 1 {
             self.scan.sort();
         }
     }
@@ -2322,15 +2332,37 @@ extend Live {
             return false;
         }
         let t = b.insts[v as usize];
-        if t.op == O_LOAD || t.op == O_ZEXT {
+        if t.op == O_LOAD || t.op == O_ZEXT || t.op == O_ICMP || t.op == O_FCMP {
             return true;
         }
         let bits = word_bits(t.ty);
         if d == 0 || bits == 0 || !is_int(t.ty) {
             return false;
         }
-        if t.op == O_OR || t.op == O_XOR || t.op == O_AND {
+        if t.op == O_AND {
+            let mut k: u64 = 0;
+            if bits < 64 && (const_of(b, t.b, &mut k) || const_of(b, t.a, &mut k)) && k >> bits as u64 == 0 {
+                return true;
+            }
             return self.zero_above(b, t.a, d - 1) && self.zero_above(b, t.b, d - 1);
+        }
+        if t.op == O_OR || t.op == O_XOR {
+            return self.zero_above(b, t.a, d - 1) && self.zero_above(b, t.b, d - 1);
+        }
+        if t.op == O_TRUNC && bits < 64 && is_inst(t.a) && !self.sunk[t.a as usize] && self.carry[t.a as usize] == CARRY_NONE {
+            let s = b.insts[t.a as usize];
+            let sbits = word_bits(s.ty);
+            let mut k: u64 = 0;
+            if s.op == O_LSHR && const_of(b, s.b, &mut k) && k < sbits as u64 && sbits as u64 - k <= bits as u64 && (sbits >= 32 || self.zero_above(
+                b,
+                s.a,
+                d - 1,
+            )) {
+                return true;
+            }
+            if s.op == O_AND && sbits >= 32 && (const_of(b, s.b, &mut k) || const_of(b, s.a, &mut k)) && k >> bits as u64 == 0 {
+                return true;
+            }
         }
         let mut k: u64 = 0;
         if t.op != O_SHL && t.op != O_LSHR || !const_of(b, t.b, &mut k) || k >= bits as u64 {
@@ -4402,18 +4434,12 @@ extend Live {
     }
 
     /// The segment that holds value `x` in its register through the block at layout position `q`, NONE
-    /// for none: at most one entry per register (`sin`).
+    /// for none: at most `SEG_PARTS` segments per value (`vseg`, `vnext`).
     pub(package) const fn seg_of(self: &Self, x: u32, q: u32) u32 {
-        if q as usize + 1 >= self.sin_at.len() {
+        if self.seg_x.len() == 0 || x as usize >= self.vseg.len() {
             return NONE;
         }
-        for j in self.sin_at[q as usize]..self.sin_at[q as usize + 1] {
-            let s = self.sin[j as usize];
-            if self.seg_x[s as usize] == x {
-                return s;
-            }
-        }
-        return NONE;
+        return self.held(x, q);
     }
 
     /// Whether `plan` gave no register to a used value that `want` asked one for, in a block the layout
@@ -5209,10 +5235,7 @@ extend Live {
                 if lo > hi {
                     break;
                 }
-                let mut j: usize = 0;
-                while 2usize << j <= hi - lo + 1 {
-                    j += 1;
-                }
+                let j = 63 - (hi - lo + 1).leading_zeros();
                 let a = sp[j * np + lo];
                 let c = sp[j * np + hi + 1 - (1usize << j)];
                 let e = ast::pick(a > c, a, c);
@@ -5457,6 +5480,12 @@ extend Live {
         fill(&mut self.vseg, n, NONE);
         fill(&mut self.thru, np, 0);
         fill(&mut self.part, 2 * self.base[np] as usize, 0);
+        fill(&mut self.part_any, np, 0);
+        fill(&mut self.add_ok, np, 0);
+        for q in 0..np {
+            self.add_ok[q] = self.addable(q as u32, caps, sets);
+        }
+        self.pred_ec_ok = false;
         fill(&mut self.lin, np, 0);
         fill(&mut self.lout, np, 0);
         fill(&mut self.lrd, np, 0);
@@ -5525,10 +5554,12 @@ extend Live {
                 0
             };
             let nl = self.lblk.len();
-            fill(&mut self.llo, nl, 0);
-            fill(&mut self.lhi, nl, 0);
-            fill(&mut self.lav, nl, 0);
-            fill(&mut self.lnow, nl, 0);
+            if self.llo.len() < nl {
+                self.llo.resize_default(nl);
+                self.lhi.resize_default(nl);
+                self.lav.resize_default(nl);
+                self.lnow.resize_default(nl);
+            }
             let mut all: u64 = ~0u64;
             let mut any: u64 = 0;
             // What the value weighs: its reads, and its definition (`wt` counts an instruction's).
@@ -5539,10 +5570,11 @@ extend Live {
                 let (lo, hi) = self.ends(b, x as u32, q, dp, st);
                 self.llo[i] = lo;
                 self.lhi[i] = hi;
-                let a = self.room(b, w, caps, sets, x as u32, q, dp, lo, hi, st, own, pinm, keep, false);
+                let a = self.room(b, w, sets, x as u32, q, dp, lo, hi, st, own, pinm, keep, false);
                 self.lav[i] = a;
                 all &= a;
                 any |= a;
+                self.lnow[i] = 0;
                 if self.lrd[q as usize] == st {
                     let loads = if q == dp {
                         x >= ni
@@ -5707,25 +5739,13 @@ extend Live {
     // The caller-saved registers candidate `x` may hold over all of its blocks (`lblk`, `llo`, `lhi`) when
     // each call it lives across saves its register around itself (`room` with `past`): an argument
     // register too, where those calls alone write the argument registers.
-    fn across(
-        self: &mut Self,
-        b: &Body,
-        w: u8,
-        caps: Caps,
-        sets: Sets,
-        x: u32,
-        dp: u32,
-        st: u32,
-        own: u64,
-        pinm: u64,
-        keep: u64,
-    ) u64 {
+    fn across(self: &mut Self, b: &Body, w: u8, sets: Sets, x: u32, dp: u32, st: u32, own: u64, pinm: u64, keep: u64) u64 {
         let mut m = sets.xs | sets.vs | sets.xw;
         for i in 0..self.lblk.len() {
             if m == 0 {
                 break;
             }
-            m &= self.room(b, w, caps, sets, x, self.lblk[i], dp, self.llo[i], self.lhi[i], st, own, pinm, keep, true);
+            m &= self.room(b, w, sets, x, self.lblk[i], dp, self.llo[i], self.lhi[i], st, own, pinm, keep, true);
         }
         return m;
     }
@@ -5783,7 +5803,7 @@ extend Live {
         if self.saves_cost(b) >= mem {
             return;
         }
-        let m = self.across(b, w, caps, sets, x, dp, st, own, pinm, keep);
+        let m = self.across(b, w, sets, x, dp, st, own, pinm, keep);
         if m == 0 {
             return;
         }
@@ -5819,7 +5839,7 @@ extend Live {
     ) bool {
         let counted = self.ccount.len() == b.insts.len() + 1;
         let m = if counted {
-            self.across(b, w, caps, sets, x, dp, st, own, pinm, keep)
+            self.across(b, w, sets, x, dp, st, own, pinm, keep)
         } else {
             0
         };
@@ -5835,7 +5855,7 @@ extend Live {
             if self.after[k as usize] {
                 into &= self.lav[i];
             } else if stay != 0 {
-                out &= self.room(b, w, caps, sets, x, q, dp, self.llo[i], self.lhi[i], st, own, pinm, stay, false);
+                out &= self.room(b, w, sets, x, q, dp, self.llo[i], self.lhi[i], st, own, pinm, stay, false);
             } else {
                 out &= self.lav[i];
             }
@@ -5900,6 +5920,7 @@ extend Live {
                 if self.gpool[(self.seg_at[s] + q - a) as usize] {
                     self.multi[q as usize] |= self.solo[q as usize] & bit;
                     self.solo[q as usize] |= bit;
+                    self.sin_at[q as usize] += 1;
                 }
             }
             // A block parameter held in its block: the edges into the block write its register.
@@ -5921,28 +5942,22 @@ extend Live {
         for q in 0..np {
             self.solo[q] &= ~self.multi[q];
         }
-        for pass in 0..2u32 {
-            if pass == 1 {
-                let mut acc: u32 = 0;
-                for q in 0..np {
-                    let c = self.sin_at[q];
-                    self.sin_at[q] = acc;
-                    acc += c;
+        let mut acc: u32 = 0;
+        for q in 0..np {
+            let c = self.sin_at[q];
+            self.sin_at[q] = acc;
+            acc += c;
+        }
+        self.sin_at[np] = acc;
+        fill(&mut self.sin, acc as usize, 0);
+        for s in 0..ns {
+            let a = self.seg_a[s];
+            for q in a..self.seg_b[s] + 1 {
+                if !self.gpool[(self.seg_at[s] + q - a) as usize] {
+                    continue;
                 }
-                self.sin_at[np] = acc;
-                fill(&mut self.sin, acc as usize, 0);
-            }
-            for s in 0..ns {
-                let a = self.seg_a[s];
-                for q in a..self.seg_b[s] + 1 {
-                    if !self.gpool[(self.seg_at[s] + q - a) as usize] {
-                        continue;
-                    }
-                    if pass == 1 {
-                        self.sin[self.sin_at[q as usize] as usize] = s as u32;
-                    }
-                    self.sin_at[q as usize] += 1;
-                }
+                self.sin[self.sin_at[q as usize] as usize] = s as u32;
+                self.sin_at[q as usize] += 1;
             }
         }
         // The second pass left each position's end where its start goes.
@@ -6009,6 +6024,8 @@ extend Live {
     fn spread(self: &mut Self, x: usize, dp: u32, st: u32) {
         self.lblk.truncate(0);
         self.stack.truncate(0);
+        let mut lo_q = dp;
+        let mut hi_q = dp;
         for k in self.su_at[x]..self.su_at[x + 1] {
             let q = self.su[k as usize];
             self.lrd[q as usize] = st;
@@ -6016,6 +6033,8 @@ extend Live {
                 self.lin[q as usize] = st;
                 self.stack.push(q);
                 self.lblk.push(q);
+                lo_q = lo_q.min(q);
+                hi_q = hi_q.max(q);
             }
         }
         // Each step takes a block that entered the stack once.
@@ -6034,10 +6053,33 @@ extend Live {
                     self.lin[pp as usize] = st;
                     self.stack.push(pp);
                     self.lblk.push(pp);
+                    lo_q = lo_q.min(pp);
+                    hi_q = hi_q.max(pp);
                 }
             }
         }
         self.lblk.push(dp);
+        let nl = self.lblk.len();
+        if nl <= 1 {
+            return;
+        }
+        if nl == 2 {
+            if self.lblk[0] > self.lblk[1] {
+                let t = self.lblk[0];
+                self.lblk[0] = self.lblk[1];
+                self.lblk[1] = t;
+            }
+            return;
+        }
+        if (hi_q - lo_q) as usize <= 2 * nl {
+            self.lblk.truncate(0);
+            for q in lo_q..hi_q + 1 {
+                if q == dp || self.lin[q as usize] == st {
+                    self.lblk.push(q);
+                }
+            }
+            return;
+        }
         self.lblk.sort();
     }
 
@@ -6315,7 +6357,6 @@ extend Live {
         self: &mut Self,
         b: &Body,
         w: u8,
-        caps: Caps,
         sets: Sets,
         x: u32,
         q: u32,
@@ -6331,55 +6372,6 @@ extend Live {
         let ni = b.insts.len() as u32;
         let n = self.end.len() as u32;
         let k = self.order[q as usize];
-        let p0 = 2 * self.base[q as usize];
-        let p1 = 2 * self.base[q as usize + 1] - 1;
-        // The registers of the parameters the terminator's edges pass `x` to: at the terminator's result
-        // they hold `x`'s own value.
-        let v = Live::val_of(b, x);
-        let mut recv: u64 = 0;
-        if hi >= p1 - 1 && v != VNONE && self.lrd[q as usize] == st && self.read_last(x, q) == b.blocks[k as usize].start + b.blocks[k as usize].len - 1 {
-            let t = term(b, k);
-            for e in 0..edge_count(t) {
-                let ed = edge_of(b, t, e);
-                let tk = b.edge_target(ed);
-                for j in 0..b.edge_nargs(ed) {
-                    let y = ni + b.blocks[tk as usize].param_start + j;
-                    if self.arg(b, ed, j) != v {
-                        continue;
-                    }
-                    let s = self.held(y, self.pos[tk as usize]);
-                    if s != NONE {
-                        recv |= 1u64 << self.seg_r[s as usize] as u64;
-                    }
-                }
-            }
-        }
-        let mut acc = if lo == p0 && hi == p1 && recv == 0 {
-            self.bmask[q as usize]
-        } else {
-            let mut m = self.thru[q as usize];
-            for hp in lo..hi.min(p1 - 1) + 1 {
-                m |= self.part[hp as usize];
-            }
-            if lo == p0 && hi == p1 {
-                m |= self.bmask[q as usize] & ~recv;
-            }
-            m
-        };
-        if hi >= p1 - 1 {
-            acc |= self.part[p1 as usize] & ~recv;
-        }
-        if q == 0 {
-            let mut m = pinm & ~own;
-            // Each step clears one register's bit.
-            while m != 0 {
-                let r = m.trailing_zeros();
-                m &= m - 1;
-                if lo <= self.arr_hi[r] {
-                    acc |= 1u64 << r as u64;
-                }
-            }
-        }
         let vf = (w & WANT_V) != 0;
         let (c, s, wd) = if vf {
             (sets.vc, sets.vs, 0u64)
@@ -6403,8 +6395,62 @@ extend Live {
         if vf && (w & WANT_UPPER) != 0 {
             m |= sets.vu;
         }
-        m &= ~acc & self.addable(q, caps, sets);
-        if x < ni || x >= ni + b.params.len() as u32 || q != dp {
+        m &= self.add_ok[q as usize] & ~self.thru[q as usize];
+        if m == 0 {
+            return 0;
+        }
+        let p0 = 2 * self.base[q as usize];
+        let p1 = 2 * self.base[q as usize + 1] - 1;
+        let full_blk = lo == p0 && hi == p1;
+        // The registers of the parameters the terminator's edges pass `x` to: at the terminator's result
+        // they hold `x`'s own value.
+        let mut recv: u64 = 0;
+        if hi >= p1 - 1 && (full_blk && (m & self.bmask[q as usize]) != 0 || (m & self.part[p1 as usize]) != 0) && self.lrd[q as usize] == st {
+            let v = Live::val_of(b, x);
+            if v != VNONE && self.read_last(x, q) == b.blocks[k as usize].start + b.blocks[k as usize].len - 1 {
+                let t = term(b, k);
+                for e in 0..edge_count(t) {
+                    let ed = edge_of(b, t, e);
+                    let tk = b.edge_target(ed);
+                    for j in 0..b.edge_nargs(ed) {
+                        let y = ni + b.blocks[tk as usize].param_start + j;
+                        if self.arg(b, ed, j) != v {
+                            continue;
+                        }
+                        let s = self.held(y, self.pos[tk as usize]);
+                        if s != NONE {
+                            recv |= 1u64 << self.seg_r[s as usize] as u64;
+                        }
+                    }
+                }
+            }
+        }
+        let mut acc: u64 = 0;
+        if full_blk {
+            acc = self.bmask[q as usize] & ~recv;
+        }
+        if (m & ~acc & self.part_any[q as usize]) != 0 {
+            let lim = hi.min(p1 - 1);
+            for hp in lo..lim + 1 {
+                acc |= self.part[hp as usize];
+            }
+        }
+        if hi >= p1 - 1 {
+            acc |= self.part[p1 as usize] & ~recv;
+        }
+        if q == 0 {
+            let mut pm = m & ~acc & pinm & ~own;
+            // Each step clears one register's bit.
+            while pm != 0 {
+                let r = pm.trailing_zeros();
+                pm &= pm - 1;
+                if lo <= self.arr_hi[r] {
+                    acc |= 1u64 << r as u64;
+                }
+            }
+        }
+        m &= ~acc;
+        if m == 0 || x < ni || x >= ni + b.params.len() as u32 || q != dp {
             return m;
         }
         let j = x - ni - b.blocks[k as usize].param_start;
@@ -6474,11 +6520,14 @@ extend Live {
                     }
                 }
             }
-            m &= ~((self.thru[pp as usize] | self.part[d as usize] | pins) & ~mine | others & ~mine) & (self.addable(
+            m &= ~((self.thru[pp as usize] | self.part[d as usize] | pins) & ~mine | others & ~mine) & (self.add_ok[pp as usize] | self.edge_room(
                 pp,
-                caps,
+                d,
                 sets,
-            ) | self.edge_room(pp, d, sets));
+            ));
+            if m == 0 {
+                return 0;
+            }
         }
         return m;
     }
@@ -6841,6 +6890,7 @@ extend Live {
                 let q = self.ev[j] as usize;
                 self.thru[q] &= ~bit;
                 self.bmask[q] &= ~bit;
+                self.add_ok[q] = self.addable(q as u32, caps, sets);
                 self.emark[q] = g + 1;
             }
             // `x` may hold the register there, the holder out; the holder's loads and its store.
@@ -6851,7 +6901,6 @@ extend Live {
                 ok = ok && (self.room(
                     b,
                     want[x as usize],
-                    caps,
                     sets,
                     x,
                     q,
@@ -6877,8 +6926,10 @@ extend Live {
                 }
             }
             for j in 0..self.ev.len() {
-                self.thru[self.ev[j] as usize] |= bit;
-                self.bmask[self.ev[j] as usize] |= bit;
+                let q = self.ev[j];
+                self.thru[q as usize] |= bit;
+                self.bmask[q as usize] |= bit;
+                self.add_ok[q as usize] = self.addable(q, caps, sets);
             }
             if ok && bare > cost && bare - cost > best_net {
                 best = r;
@@ -6896,6 +6947,7 @@ extend Live {
             let q = self.evb[j];
             self.thru[q as usize] &= ~bit;
             self.bmask[q as usize] &= ~bit;
+            self.add_ok[q as usize] = self.addable(q, caps, sets);
             self.gpool[(self.seg_at[best_s as usize] + q - self.seg_a[best_s as usize]) as usize] = false;
         }
         self.seg_mem[self.seg_x[best_s as usize] as usize] = true;
@@ -6903,11 +6955,30 @@ extend Live {
     }
 
     // Whether segment `s` holds its value in the block at layout position `q`.
-    const fn holds_at(self: &Self, s: u32, q: u32) bool {
+    pub(package) const fn holds_at(self: &Self, s: u32, q: u32) bool {
         return self.seg_a[s as usize] <= q && q <= self.seg_b[s as usize] && self.gpool[(self.seg_at[s as usize] + q - self.seg_a[s as usize]) as usize];
     }
 
     fn spans(self: &mut Self, b: &Body, dp: u32, st: u32, r: u8, fresh: bool) u64 {
+        if !self.pred_ec_ok {
+            self.pred_ec_ok = true;
+            let npr = self.preds.len();
+            self.pred_ec.truncate(0);
+            self.pred_ec.reserve(npr);
+            for k in 0..b.blocks.len() as u32 {
+                for j in self.pat[k as usize]..self.pat[k as usize + 1] {
+                    let p = self.preds[j as usize];
+                    let c = if self.pos[p as usize] == NONE {
+                        0u64
+                    } else if self.late_target(b, p) == k {
+                        u64::MAX
+                    } else {
+                        self.edge_freq(b, p, k) * self.edge_load(b, p, k)
+                    };
+                    self.pred_ec.push(c);
+                }
+            }
+        }
         let nl = self.lblk.len();
         let bit = 1u64 << r as u64;
         fill(&mut self.lcomp, nl, 0);
@@ -6952,12 +7023,11 @@ extend Live {
                 if pp == NONE || (pp == dp || self.lin[pp as usize] == st) && (self.lav[self.lix[pp as usize] as usize] & bit) != 0 {
                     continue;
                 }
-                if self.late_target(b, p) == k {
+                let c = self.pred_ec[j as usize];
+                if c == u64::MAX {
                     self.lbad[g] = true;
                 } else {
-                    // The edge loads the value, as often as it runs (`edge_freq`) by what its load weighs
-                    // (`edge_load`).
-                    self.lcost[g] += self.edge_freq(b, p, k) * self.edge_load(b, p, k);
+                    self.lcost[g] += c;
                 }
             }
         }
@@ -7029,11 +7099,13 @@ extend Live {
             if self.llo[i] == 2 * self.base[q as usize] && self.lhi[i] == 2 * self.base[q as usize + 1] - 1 {
                 self.thru[q as usize] |= bit;
             } else {
+                self.part_any[q as usize] |= bit;
                 for hp in self.llo[i]..self.lhi[i] + 1 {
                     self.part[hp as usize] |= bit;
                 }
             }
             self.bmask[q as usize] |= bit;
+            self.add_ok[q as usize] = self.addable(q, caps, sets);
         }
         if a == NONE {
             return;
@@ -7061,8 +7133,9 @@ extend Live {
                 self.part[2 * self.base[pp as usize + 1] as usize - 1] |= bit;
                 // A block with no room for one more home (`edge_room` gave the register): its temporaries
                 // take the register before the terminator.
-                if (self.addable(pp, caps, sets) & bit) != 0 {
+                if (self.add_ok[pp as usize] & bit) != 0 {
                     self.bmask[pp as usize] |= bit;
+                    self.add_ok[pp as usize] = self.addable(pp, caps, sets);
                 }
             }
         }

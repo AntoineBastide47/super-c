@@ -2934,11 +2934,20 @@ pub(package) struct SplitVec<T: Copy> {
     // Frozen: the base's length, published to readers on other tasks (atomic); they never read the
     // base vector's own length, which the writer's push updates.
     blen: usize,
+    // Frozen: immutable base length captured at `freeze()` before worker spawn. Every index below
+    // `fast_len` is readable without an atomic acquire barrier.
+    fast_len: usize,
 }
 
 extend<T: Copy> SplitVec<T> {
     pub(package) fn new() SplitVec<T> {
-        return SplitVec::<T> { base: Vector::<T>::new(), split: SV_UNFROZEN, ovf: ChunkPool::<T>::new(), blen: 0 };
+        return SplitVec::<T> {
+            base: Vector::<T>::new(),
+            split: SV_UNFROZEN,
+            ovf: ChunkPool::<T>::new(),
+            blen: 0,
+            fast_len: 0,
+        };
     }
 
     pub(package) fn len(self: &Self) usize {
@@ -2948,19 +2957,33 @@ extend<T: Copy> SplitVec<T> {
         return unsafe atomic::load_usize(&self.blen, 1) + self.ovf.len();
     }
 
-    // Base entries inline. The frozen push fills the base to the split before it spills, so
-    // `i < blen` implies `i < split`. `at_slow` is cold so that clang does not lay out the frozen
-    // branch as the fall-through.
+    // Base entries inline. Unfrozen reads `base.len()`, frozen reads immutable `fast_len` (captured
+    // single-threaded at `freeze()`), avoiding acquire barriers on all pre-existing entries.
     @always_inline
     pub(package) const fn at(self: &Self, i: usize) &T {
-        if self.split == SV_UNFROZEN {
-            if i < self.base.len() {
-                return unsafe &*(self.base.as_ptr() + i);
-            }
-        } else if i < unsafe atomic::load_usize(&self.blen, 1) {
+        let n = if self.split == SV_UNFROZEN {
+            self.base.len()
+        } else {
+            self.fast_len
+        };
+        if i < n {
             return unsafe &*(self.base.as_ptr() + i);
         }
         return self.at_slow(i);
+    }
+
+    // Read entry `i` or return `def` when out of bounds, in one split/length check.
+    @always_inline
+    pub(package) const fn get_or(self: &Self, i: usize, def: T) T {
+        let n = if self.split == SV_UNFROZEN {
+            self.base.len()
+        } else {
+            self.fast_len
+        };
+        if i < n {
+            return unsafe *(self.base.as_ptr() + i);
+        }
+        return self.get_or_slow(i, def);
     }
 
     // The overflow chunks and the bounds failure. `@cold` implies `noinline`.
@@ -2976,6 +2999,23 @@ extend<T: Copy> SplitVec<T> {
             return unsafe &*(self.base.as_ptr() + i);
         }
         return self.ovf.at(i - self.split);
+    }
+
+    @cold
+    const fn get_or_slow(self: &Self, i: usize, def: T) T {
+        if self.split == SV_UNFROZEN {
+            return def;
+        }
+        if i < self.split {
+            if i < unsafe atomic::load_usize(&self.blen, 1) {
+                return unsafe *(self.base.as_ptr() + i);
+            }
+            return def;
+        }
+        if i - self.split < self.ovf.len() {
+            return *self.ovf.at(i - self.split);
+        }
+        return def;
     }
 
     pub(package) const fn index_mut(self: &mut Self, i: usize) &mut T {
@@ -3003,6 +3043,24 @@ extend<T: Copy> SplitVec<T> {
         } else {
             self.ovf.push(v);
         }
+    }
+
+    @always_inline
+    pub(package) fn push_idx(self: &mut Self, v: T) usize {
+        if self.split == SV_UNFROZEN {
+            let idx = self.base.len();
+            self.base.push(v);
+            return idx;
+        }
+        if self.base.len() < self.split {
+            let idx = self.base.len();
+            self.base.push(v);
+            unsafe atomic::store_usize(&mut self.blen, idx + 1, 2);
+            return idx;
+        }
+        let idx = self.split + self.ovf.len();
+        self.ovf.push(v);
+        return idx;
     }
 
     pub(package) fn reserve(self: &mut Self, n: usize) {
@@ -3060,6 +3118,7 @@ extend<T: Copy> SplitVec<T> {
         }
         self.split = self.base.capacity();
         self.blen = self.base.len();
+        self.fast_len = self.base.len();
     }
 
     /// Fold the overflow back into the flat base (single-threaded; frontier pointers are dead).
@@ -3073,6 +3132,7 @@ extend<T: Copy> SplitVec<T> {
         }
         self.ovf.clear();
         self.split = SV_UNFROZEN;
+        self.fast_len = 0;
     }
 
     pub(package) const fn retained(self: &Self) usize {
@@ -3083,6 +3143,7 @@ extend<T: Copy> SplitVec<T> {
         self.base.clear();
         self.ovf.clear();
         self.split = SV_UNFROZEN;
+        self.fast_len = 0;
     }
 }
 
@@ -3140,14 +3201,11 @@ pub(package) const fn memo2_get(v: &Vector<u64>, i: usize) i32 {
 
 pub(package) fn memo2_set(v: &mut Vector<u64>, i: usize, r: bool) {
     let w = i >> 5;
-    while v.len() <= w {
-        v.push(0);
+    if v.len() <= w {
+        v.resize_default(w + 1);
     }
     let sh = (i & 31) as u64 * 2;
-    let mut val: u64 = 1;
-    if r {
-        val = 2;
-    }
+    let val: u64 = pick(r, 2u64, 1u64);
     v[w] = v[w] & ~(3u64 << sh) | val << sh;
 }
 // Rebuild index `ix` over `pool` when it is empty or at the 0.75 load trigger; true when it did.
@@ -3685,7 +3743,7 @@ pub(package) struct Ast {
     pub(package) where_bounds: Vector<WhereBound>,
     /// The contract clauses, each owner's contiguous in source order (`contracts_of`).
     pub(package) contracts: Vector<Contract>,
-    contract_at: Map<NodeId, u32>, // owner -> its first `contracts` index
+    contract_at: Map<NodeId, u64>, // owner -> start << 32 | end in `contracts`
     /// The functions with type parameters (their own or their extend's) whose bodies hold a
     /// static_assert (the resolver records them): each is evaluated per instance, for a concrete
     /// call (`Interp::defer_inst_assert`) and for every instance the instance graph finds.
@@ -3932,26 +3990,22 @@ extend Ast {
             types: SplitVec::<u32>::new(),
             pool: TypePool::new(),
         };
-        // nodes/tokens sits at ~0.78 across real corpora, with bodies holding about 87% of the
-        // nodes and 65% of the list entries; the reserves keep the high-ratio outlier modules from
-        // doubling past them (a freeze pins capacity, and a full arena would double on its headroom).
+        // nodes/tokens sits at ~0.78 across real corpora; keeping node reserves at the measured
+        // ceiling prevents large modules (typechecker, prove) from doubling past it, while tighter
+        // children reserves save unused list capacity.
         a.nodes.reserve(token_count / 8);
         a.b.nodes.reserve(token_count - token_count * 7 / 32);
-        a.children.reserve(token_count / 8);
-        a.b.children.reserve(token_count / 4);
+        a.children.reserve(token_count / 12);
+        a.b.children.reserve(token_count / 6);
         a.nodes.push(Node { kind: NODE_NONE_KIND });
         return a;
     }
 
     pub(package) fn add(self: &mut Self, node: Node) NodeId {
         if self.sink_body {
-            let id = self.b.nodes.len() as NodeId | NODE_BODY;
-            self.b.nodes.push(node);
-            return id;
+            return self.b.nodes.push_idx(node) as NodeId | NODE_BODY;
         }
-        let id = self.nodes.len() as NodeId;
-        self.nodes.push(node);
-        return id;
+        return self.nodes.push_idx(node) as NodeId;
     }
 
     /// Add a node of `kind` whose payload `data` it keeps outside itself (`NodeExt`), in the arena
@@ -4491,8 +4545,8 @@ extend Ast {
     /// Record a package-table id this module touched (first touch appends to `used`).
     fn mark_used(self: &mut Self, id: TypeId) {
         let w = (id >> 6) as usize;
-        while w >= self.used_bits.len() {
-            self.used_bits.push(0);
+        if w >= self.used_bits.len() {
+            self.used_bits.resize_default(w + 1);
         }
         let bit = 1u64 << (id & 63) as u64;
         if (self.used_bits[w] & bit) != 0 {
@@ -4860,12 +4914,8 @@ extend Ast {
     /// (`map` by pool index, `imap` for instance records), the `used` list is rewritten and its
     /// membership bits rebuilt, and the pool is cleared.
     pub(package) fn publish_remap(self: &mut Self, map: &Vector<TypeId>, imap: &Vector<u32>) {
-        for i in 0..self.types.len() {
-            self.types.set(i, pub_map1(map, *self.types.at(i)));
-        }
-        for i in 0..self.b.types.len() {
-            self.b.types.set(i, pub_map1(map, *self.b.types.at(i)));
-        }
+        remap_types_vec(&mut self.types, map);
+        remap_types_vec(&mut self.b.types, map);
         for i in 0..self.cap_facts.len() {
             let c = self.cap_facts.index_mut(i);
             c.ty = pub_map1(map, c.ty);
@@ -4927,13 +4977,20 @@ extend Ast {
             }
         }
         self.used_bits.clear();
+        let mut max_w: usize = 0;
         for i in 0..self.used.len() {
-            let id = self.used[i];
-            let w = (id >> 6) as usize;
-            while w >= self.used_bits.len() {
-                self.used_bits.push(0);
+            let w = (self.used[i] >> 6) as usize;
+            if w > max_w {
+                max_w = w;
             }
-            self.used_bits[w] = self.used_bits[w] | 1u64 << (id & 63) as u64;
+        }
+        if self.used.len() != 0 {
+            self.used_bits.resize_default(max_w + 1);
+            for i in 0..self.used.len() {
+                let id = self.used[i];
+                let w = (id >> 6) as usize;
+                self.used_bits[w] = self.used_bits[w] | 1u64 << (id & 63) as u64;
+            }
         }
         // Every provisional record is published: release the pool's chunks (a module that interns
         // again after the checkpoint allocates one fresh chunk). A published type a rolled-back stage
@@ -5110,28 +5167,30 @@ extend Ast {
         if cs.len() == 0 {
             return;
         }
-        self.contract_at.insert(owner, self.contracts.len() as u32);
+        let start = self.contracts.len() as u64;
         for i in 0..cs.len() {
             let mut c = *cs.at(i);
             c.owner = owner;
             self.contracts.push(c);
         }
+        let end = self.contracts.len() as u64;
+        self.contract_at.insert(owner, start << 32 | end);
     }
 
     /// The `[start, end)` range of `owner`'s clauses in `contracts`; empty without any.
+    @always_inline
     pub(package) fn contracts_of(self: &Self, owner: NodeId) (u32, u32) {
-        let start = switch self.contract_at.get(&owner) {
-            Some(i) => *i,
-            None => u32::MAX,
-        };
-        if start == u32::MAX {
+        if self.contracts.len() == 0 {
             return 0, 0;
         }
-        let mut end = start;
-        while end as usize < self.contracts.len() && self.contracts.at(end as usize).owner == owner {
-            end += 1;
-        }
-        return start, end;
+        return self.contracts_of_slow(owner);
+    }
+
+    fn contracts_of_slow(self: &Self, owner: NodeId) (u32, u32) {
+        return switch self.contract_at.get(&owner) {
+            Some(r) => ((*r >> 32) as u32, (*r) as u32),
+            None => (0, 0),
+        };
     }
 
     pub(package) fn lifetimes_of(self: &Self, owner: NodeId) NodeList {
@@ -5671,11 +5730,7 @@ extend Ast {
         } else {
             &self.resolutions
         };
-        let k = (ref_id & NODE_BODY_MASK) as usize;
-        if k >= sv.len() {
-            return DefId { module: 0, node: NODE_NONE };
-        }
-        return *sv.at(k);
+        return sv.get_or((ref_id & NODE_BODY_MASK) as usize, DefId { module: 0, node: NODE_NONE });
     }
     @always_inline
     pub(package) const fn set_resolution_def(self: &mut Self, ref_id: NodeId, decl: DefId) {
@@ -5989,12 +6044,17 @@ extend Ast {
     }
 
     /// The type of aggregate member `mid`: its recorded type, else a named member's declared type.
+    @always_inline
     pub(package) const fn member_ty(self: &Self, mid: NodeId) TypeId {
         let t = self.type_of(mid);
-        if t == TYPE_NONE && self.at_const(mid).kind == NodeKind::NODE_FIELD {
-            return self.type_of(self.at_const(mid).as_data.field.ty);
+        if t != TYPE_NONE {
+            return t;
         }
-        return t;
+        let n = self.at_const(mid);
+        if n.kind == NodeKind::NODE_FIELD {
+            return self.type_of(n.as_data.field.ty);
+        }
+        return TYPE_NONE;
     }
 
     /// The name node of item `decl` (a function, struct, enum, interface, type alias or constant);
@@ -6085,11 +6145,7 @@ extend Ast {
         } else {
             &self.types
         };
-        let k = (n & NODE_BODY_MASK) as usize;
-        if k >= tv.len() {
-            return TYPE_NONE;
-        }
-        return *tv.at(k);
+        return tv.get_or((n & NODE_BODY_MASK) as usize, TYPE_NONE);
     }
     pub(package) const fn type_at(self: &Self, t: TypeId) &Ty {
         if self.gt.p != null && (t & TYPE_PROV) == 0 {
@@ -6185,28 +6241,109 @@ fn ensure_u32_len(v: &mut Vector<u32>, nodes_len: usize, need: usize) {
     }
 }
 
+fn remap_types_vec(sv: &mut SplitVec<TypeId>, map: &Vector<TypeId>) {
+    let mp = map.as_ptr();
+    let bl = sv.base.len();
+    let bp = sv.base.as_mut_ptr();
+    for i in 0..bl {
+        let t = unsafe bp[i];
+        if (t & TYPE_PROV) != 0 {
+            unsafe bp[i] = unsafe mp[(t & TYPE_PROV_MASK) as usize];
+        }
+    }
+    if sv.split != SV_UNFROZEN {
+        let ol = sv.ovf.len();
+        for i in 0..ol {
+            let p = sv.ovf.index_mut(i);
+            let t = *p;
+            if (t & TYPE_PROV) != 0 {
+                *p = unsafe mp[(t & TYPE_PROV_MASK) as usize];
+            }
+        }
+    }
+}
+
 /// The builtin type a numeric literal's suffix names, or BT_COUNT if it has none. On a match,
 /// *sfx_start receives the suffix's start offset. In a hex literal, f32/f64 only
 /// count as a suffix after a 'p' exponent -- otherwise those bytes are hex digits.
 pub(package) const fn ast_numeric_suffix(src: str, start: u32, end: u32, sfx_start: &mut u32) BuiltinType {
-    let hex = end - start > 2 && src[start as usize] == b'0' && (src[(start + 1) as usize] | 0x20u8) == b'x';
-    let mut hexf = false;
-    let mut i = start + 2;
-    while hex && i < end && !hexf {
-        hexf = (src[i as usize] | 0x20u8) == b'p';
-        i = i + 1;
+    let len = end - start;
+    if len <= 2 {
+        return BT_COUNT;
     }
-    // The suffixes are the names from i8 to f64; no one of them ends another.
-    for k in BuiltinType::BT_I8 as u32..BuiltinType::BT_C32 as u32 {
-        let name = bt_name(k as BuiltinType);
-        let n = name.len() as u32;
-        if end - start > n && (k < BuiltinType::BT_F32 as u32 || !hex || hexf) && unsafe cstring::memcmp(
-            unsafe (src.ptr() + (end - n) as usize),
-            name.ptr(),
-            n as usize,
-        ) == 0 {
-            *sfx_start = end - n;
-            return k as BuiltinType;
+    let last = src[(end - 1) as usize];
+    if last == b'8' {
+        let c = src[(end - 2) as usize];
+        if c == b'i' {
+            *sfx_start = end - 2;
+            return BT_I8;
+        }
+        if c == b'u' {
+            *sfx_start = end - 2;
+            return BT_U8;
+        }
+        return BT_COUNT;
+    }
+    if last == b'6' {
+        if len > 3 && src[(end - 2) as usize] == b'1' {
+            let c = src[(end - 3) as usize];
+            if c == b'i' {
+                *sfx_start = end - 3;
+                return BT_I16;
+            }
+            if c == b'u' {
+                *sfx_start = end - 3;
+                return BT_U16;
+            }
+        }
+        return BT_COUNT;
+    }
+    if last == b'2' || last == b'4' {
+        let d2 = if last == b'2' {
+            b'3'
+        } else {
+            b'6'
+        };
+        if len > 3 && src[(end - 2) as usize] == d2 {
+            let c = src[(end - 3) as usize];
+            if c == b'i' {
+                *sfx_start = end - 3;
+                return pick(last == b'2', BuiltinType::BT_I32, BuiltinType::BT_I64);
+            }
+            if c == b'u' {
+                *sfx_start = end - 3;
+                return pick(last == b'2', BuiltinType::BT_U32, BuiltinType::BT_U64);
+            }
+            if c == b'f' {
+                let hex = src[start as usize] == b'0' && (src[(start + 1) as usize] | 0x20u8) == b'x';
+                let mut ok = !hex;
+                if hex {
+                    let mut i = start + 2;
+                    while i < end - 3 {
+                        if (src[i as usize] | 0x20u8) == b'p' {
+                            ok = true;
+                            break;
+                        }
+                        i += 1;
+                    }
+                }
+                if ok {
+                    *sfx_start = end - 3;
+                    return pick(last == b'2', BuiltinType::BT_F32, BuiltinType::BT_F64);
+                }
+            }
+        }
+        return BT_COUNT;
+    }
+    if last == b'e' && len > 5 && src[(end - 2) as usize] == b'z' && src[(end - 3) as usize] == b'i' && src[(end - 4) as usize] == b's' {
+        let c = src[(end - 5) as usize];
+        if c == b'i' {
+            *sfx_start = end - 5;
+            return BT_ISIZE;
+        }
+        if c == b'u' {
+            *sfx_start = end - 5;
+            return BT_USIZE;
         }
     }
     return BT_COUNT;

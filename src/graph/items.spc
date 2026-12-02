@@ -485,6 +485,12 @@ pub(package) fn open(p: &mut loader::Package) {
             sch.by_node.set(j, v);
         }
     }
+    sch.by_node_key.reserve(n);
+    for k in 0..n {
+        let it = sch.by_node[k];
+        let nd = p.idx().items.at(it as usize).node;
+        sch.by_node_key.push(nd as u64 << 32 | it as u64);
+    }
     // Own ranges: a top-level item's module-arena nodes are (previous top-level node, its node];
     // a member shares its extend's. `body_hi` runs over the by_node positions as the largest
     // body block id so far (bodies follow source order), for the body-arena owner search;

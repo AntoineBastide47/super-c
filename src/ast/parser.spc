@@ -94,10 +94,9 @@ pub(package) struct Parser<'a> {
     // invariant's expansion parses again (`expand_static_invariants`).
     pub(package) static_ty: usize,
     pub(package) static_val: usize,
-    // Per node (`paren_key`): the parenthesized expression's text with its parentheses (`start << 32 |
-    // end`, 0 when none). The node keeps its own span, which the formatter prints verbatim; a node built around it
-    // covers the parentheses (`outer`).
-    pub(package) parens: Vector<u64>,
+    // Per parenthesized expression node: its text with parentheses (`start << 32 | end`). Sparse
+    // map instead of a dense per-node vector avoids ~30-50 MiB of zero-filled arena churn.
+    pub(package) parens: Map<NodeId, u64>,
     // While the items parse (`build_ast`): a pinned body (`parse_function`) is skipped and parses after the
     // last item (`parse_deferred`), so the module arena's declarations keep their ids when such a body
     // changes. `defers` holds the skipped bodies in source order, `dcons` their functions' clauses.
@@ -131,7 +130,7 @@ extend Parser {
             nrets: Vector::<NodeId>::new(),
             derive_ifaces: Vector::<NodeId>::new(),
             bind_buf: Vector::<NodeId>::new(),
-            parens: Vector::<u64>::new(),
+            parens: Map::<NodeId, u64>::new(),
             expand_derive: true,
             pending_metas: Vector::<MetaAttr>::new(),
         };
@@ -254,17 +253,15 @@ extend Parser {
 
     // The text of operand `id` with the parentheses around it: a node built around an operand covers them.
     const fn outer(self: &Self, id: NodeId) Span {
-        let k = Parser::paren_key(id);
-        if k < self.parens.len() && self.parens[k] != 0 {
-            let p = self.parens[k];
-            return Span::new((p >> 32) as u32, p as u32);
+        if self.parens.len() != 0 {
+            switch self.parens.get(&id) {
+                Some(p) => {
+                    return Span::new((*p >> 32) as u32, (*p) as u32);
+                },
+                None => {},
+            }
         }
         return self.node_span(id);
-    }
-
-    // The dense `parens` index of node `id`: its arena index, interleaving the two arenas.
-    const fn paren_key(id: NodeId) usize {
-        return (id & NODE_BODY_MASK) as usize << 1 | Ast::in_body(id) as usize;
     }
 
     // Report `message` at the current token, skip that token, and return NODE_NONE.
@@ -3371,11 +3368,7 @@ extend Parser {
             }
             self.expect(TokenType::RightParen, "')'");
             if value != NODE_NONE {
-                let k = Parser::paren_key(value);
-                if self.parens.len() <= k {
-                    self.parens.resize_default(k + 1);
-                }
-                self.parens.set(k, start as u64 << 32 | self.previous_end() as u64);
+                self.parens.insert(value, start as u64 << 32 | self.previous_end() as u64);
             }
             return value;
         }

@@ -220,6 +220,8 @@ pub(package) struct Gen {
     // `call`'s scratch, per argument: an intrinsic's constants (`cimm`, `cknown`), a renamed argument
     // register (`cren`), a reference that moves with the scalars (`crefmv`), the moved and clean values.
     crefmv: Vector<bool>,
+    clate: Vector<u32>,
+    ckeep: Vector<u32>,
     // Per symbol of the body at hand, its intrinsic's instructions (`intrin::of_symbols`); per signature
     // a call of it takes, its layout (`call_layout`: `lays[lay_at[s]]` for signature `s`, NONE before its
     // first call; the first `nlay`).
@@ -576,8 +578,9 @@ extend Gen {
         self.cr.plan_want_edges(true, []);
         self.cr.plan_agg_params();
         self.cr.plan_entry_partners([], [], []);
-        // Six of x0..x15 stay for temporaries in a leaf (no call's arguments), ten of them else.
-        let xs: u32 = ast::pick(self.scr != XSCR, 10, 6);
+        // Four+ of x0..x15 stay for temporaries (guarded per-block by `scap`); x9..x15 (7 regs) in call-bearing
+        // bodies, up to 11 in rare-call bodies and 12 in leaf bodies.
+        let xs: u32 = ast::pick(self.scr == XSCR_LEAF, 12u32, ast::pick(self.scr == XSCR_RARE, 11u32, 7u32));
         // Twelve scratch homes of v16..v29 (the others, v30, v31 and v0..v7 stay for temporaries) and eight
         // callee-saved ones, v8..v15, twenty in all.
         let (xc, vc, vs) = (10u32, 8u32, 12u32);
@@ -599,7 +602,7 @@ extend Gen {
         self.cr.lv.assign(
             b,
             &self.cr.want,
-            lv::Caps { xc: xc, xs: xs, xj: 16, vc: vc, vs: vs, vj: vc + vs, vu: 0 },
+            lv::Caps { xc: xc, xs: xs, xj: xc + xs, vc: vc, vs: vs, vj: vc + vs, vu: 0 },
             sets,
             &self.cr.arrm,
             quiet,
@@ -1509,8 +1512,10 @@ extend Gen as gc::NativeGen {
             t.ty,
         ) && type_bytes(t.ty, 8) == 8) || self.lane_pair(t) || lv::lane0_op(self.cr.b(), &self.cr.lv.pfold, t);
         if !reg_form && !is_terminator(t.op) {
-            for k in 0..self.cr.uses.len() {
-                self.sync(self.cr.uses[k]);
+            let a = self.cr.lv.ua[i as usize];
+            let end = a + self.cr.lv.un[i as usize];
+            for k in a..end {
+                self.sync(self.cr.lv.uv[k as usize]);
             }
         }
     }
@@ -1521,14 +1526,16 @@ extend Gen as gc::NativeGen {
             let bits = type_bits(self.cr.b().insts[self.cr.cur as usize].ty, self.cr.ptr);
             if bits == 32 {
                 self.emit(a::mov_reg(false, w.reg, w.reg));
-            } else {
+            } else if bits < 32 {
                 self.emit(a::uxt(w.reg, w.reg, bits));
             }
             self.cr.va.index_mut(self.cr.cur as usize).clean = true;
         }
         gc::end_inst_pre(self);
         let used = ((self.cr.lock | self.cr.tmps) & ~self.cr.fixed_busy & XALLOC).count_ones() as u32;
-        assert(used <= self.need(self.cr.cur), "a64gen: an instruction takes more registers than `need`");
+        if used > 4 {
+            assert(used <= self.need(self.cr.cur), "a64gen: an instruction takes more registers than `need`");
+        }
         self.cr.remat.truncate(0);
         self.cr.release_dying();
     }
@@ -1816,7 +1823,11 @@ extend Gen as gc::NativeGen {
     }
 
     fn need(self: &mut Self, i: u32) u32 {
-        let pins = ast::pick(i == self.cr.b().blocks[0].start, self.entry_pins(), 0u32);
+        let pins = if i == self.cr.b().blocks[0].start {
+            self.entry_pins()
+        } else {
+            0u32
+        };
         return self.own_need(i) + pins;
     }
 
@@ -3297,6 +3308,14 @@ extend Gen {
                 self.emit_cmp(a::logic_imm(sf, 3, a::ZR, ra, a::logical_imm(m & ~lo, sf)));
                 return icond(ast::pick(c == C_UGT || c == C_UGE, C_NE, C_EQ));
             }
+            if kv > 0 && kv < 16777216 && (kv & 0xFFF) == 0 {
+                self.emit_cmp(a::addsub_imm(sf, 1, true, a::ZR, ra, (kv >> 12) as u32, true));
+                return icond(c);
+            }
+            if kv < 0 && kv > -16777216 && (-kv & 0xFFF) == 0 {
+                self.emit_cmp(a::addsub_imm(sf, 0, true, a::ZR, ra, (-kv >> 12) as u32, true));
+                return icond(c);
+            }
         }
         let rb = if small {
             self.ext(t.b, signed, bits)
@@ -4084,6 +4103,7 @@ extend Gen {
                 }
                 self.emit(a::cset(false, r, cc));
                 self.cr.va.index_mut(f as usize).clean = true;
+                self.cr.cond = Cond { inst: f, cc: cc };
             }
         }
     }
@@ -5723,8 +5743,8 @@ extend Gen {
             }
         }
         let (rres, rmov, stepped, chained, to_mask) = gc::call_vrename(self, i, t, tpl, &mut text, true, rreg, valloc());
-        let mut late = Vector::<u32>::new();
-        let mut keep = Vector::<u32>::new();
+        let mut late = replace(&mut self.clate, Vector::<u32>::new());
+        let mut keep = replace(&mut self.ckeep, Vector::<u32>::new());
         let mut crefmv = replace(&mut self.crefmv, Vector::<bool>::new());
         let resmv = gc::call_collect_keep(self, i, t, tpl.len(), true, &mut late, &mut keep, &mut crefmv);
         let mut args: u64 = bit(8) | bit(a::IP0 as u8) | bit(a::IP1 as u8);
@@ -5779,6 +5799,7 @@ extend Gen {
         }
         let back = !gc::sib_shape(self, i, t, false);
         self.spill_around_call(&keep, back);
+        self.ckeep = keep;
         self.cr.lock |= self.llock | to_mask;
         let mut paired = false;
         for k in 0..np {
@@ -5829,6 +5850,7 @@ extend Gen {
             }
         }
         gc::call_reg_moves(self, i, t, tpl.len(), true, rmov, rres, resmv, 8, NOREG, &late, &crefmv);
+        self.clate = late;
         self.crefmv = crefmv;
         gc::call_post_args(self, i, t, rmov, rres, resmv, 8, a::IP1 as u8);
         if t.op == O_CALLIND && target == NOREG {

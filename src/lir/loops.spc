@@ -15967,6 +15967,15 @@ pub(package) fn wide_ivs(b: &mut Body, inner: []u32, lparent: []u32, map: &mut V
     }
     let ni = b.insts.len();
     let npar = b.params.len();
+    // Per parameter, its block (`pblk`), so the scan below is O(1) per zext instead of O(nb).
+    let mut pblk = Vector::<u32>::new();
+    fill(&mut pblk, npar, NONE);
+    for h in 0..nb {
+        let hb = b.blocks[h];
+        for q in hb.param_start..hb.param_start + hb.param_len as u32 {
+            pblk[q as usize] = h as u32;
+        }
+    }
     // Per parameter, whether an extension in a loop it heads reads it.
     let mut read = Vector::<bool>::new();
     read.resize_default(npar);
@@ -15979,18 +15988,11 @@ pub(package) fn wide_ivs(b: &mut Body, inner: []u32, lparent: []u32, map: &mut V
                 continue;
             }
             let q = t.a & ~VPARAM;
+            let h = pblk[q as usize];
             // The parameter's block heads a loop that holds the extension.
-            for h in 0..nb {
-                let hb = b.blocks[h];
-                if q >= hb.param_start && q < hb.param_start + hb.param_len as u32 && (h == k || piv_within(
-                    inner,
-                    lparent,
-                    h as u32,
-                    k as u32,
-                )) {
-                    read[q as usize] = true;
-                    any_read = true;
-                }
+            if h != NONE && (h == k as u32 || piv_within(inner, lparent, h, k as u32)) {
+                read[q as usize] = true;
+                any_read = true;
             }
         }
     }

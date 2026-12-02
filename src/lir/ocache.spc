@@ -111,6 +111,7 @@ extend Ent as Persist {}
 pub(package) struct Reads {
     base: *const Body,
     ok: *const u8,
+    on: bool,
     read: UnsafeCell<Vector<u32>>,
     calls: UnsafeCell<Vector<u32>>,
     took: UnsafeCell<Vector<u32>>,
@@ -118,10 +119,11 @@ pub(package) struct Reads {
 
 extend Reads {
     /// The reads of the results at `base` (bodies) and `ok` (inliner facts), per body.
-    pub(package) fn new(base: *const Body, ok: *const u8) Reads {
+    pub(package) fn new(base: *const Body, ok: *const u8, on: bool) Reads {
         return Reads {
             base: base,
             ok: ok,
+            on: on,
             read: UnsafeCell::<Vector<u32>>::new(Vector::<u32>::new()),
             calls: UnsafeCell::<Vector<u32>>::new(Vector::<u32>::new()),
             took: UnsafeCell::<Vector<u32>>::new(Vector::<u32>::new()),
@@ -130,24 +132,32 @@ extend Reads {
 
     /// Body `c`'s result: the form callers inline.
     pub(package) fn body(self: &Self, c: u32) &Body {
-        unsafe (*self.read.get()).push(c);
+        if self.on {
+            unsafe (*self.read.get()).push(c);
+        }
         return unsafe &*(self.base + c as usize);
     }
 
     /// Body `c`'s inliner facts (`il::facts`).
     pub(package) fn facts(self: &Self, c: u32) u8 {
-        unsafe (*self.read.get()).push(c);
+        if self.on {
+            unsafe (*self.read.get()).push(c);
+        }
         return unsafe *(self.ok + c as usize);
     }
 
     /// The inliner looked at the callee of a call of package symbol `s`.
     pub(package) fn call(self: &Self, s: u32) {
-        unsafe (*self.calls.get()).push(s);
+        if self.on {
+            unsafe (*self.calls.get()).push(s);
+        }
     }
 
     /// The inliner copied body `c`.
     pub(package) fn copied(self: &Self, c: u32) {
-        unsafe (*self.took.get()).push(c);
+        if self.on {
+            unsafe (*self.took.get()).push(c);
+        }
     }
 
     pub(package) const fn read(self: &Self) &Vector<u32> {

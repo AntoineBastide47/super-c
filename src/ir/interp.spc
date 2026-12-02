@@ -2958,12 +2958,17 @@ extend Interp {
                 // a reference-typed parameter binds the caller's value WITHOUT a copy: an
                 // aggregate handle is the reference, so cloning would sever the aliasing
                 let lty = b.locals.at(li).ty;
-                let mut av = if self.ref_like(b.module, lty) {
-                    *args.at(i)
+                let a0 = *args.at(i);
+                let mut av = if a0.kind != IV_OBJ && a0.kind != IV_STR && a0.kind != IV_PTR {
+                    a0
+                } else if self.ref_like(b.module, lty) {
+                    a0
                 } else {
-                    self.obj_clone(*args.at(i), 0)
+                    self.obj_clone(a0, 0)
                 };
-                av = self.maybe_slice_wrap(b.module, lty, av);
+                if av.kind == IV_OBJ || av.kind == IV_PTR {
+                    av = self.maybe_slice_wrap(b.module, lty, av);
+                }
                 unsafe (*self.obj_ptr(env)).slots.set(li, av);
             }
         }
@@ -3033,6 +3038,7 @@ extend Interp {
                     let pair = b.switch_pool[(t.sw_start + k) as usize];
                     if (pair >> 32) as i64 == (d.i & 0xFFFFFFFF) {
                         target = (pair & 0xFFFFFFFFu64) as u32;
+                        break;
                     }
                 }
                 blk = target;
@@ -6553,6 +6559,10 @@ extend Interp {
     }
 
     fn read_place(self: &mut Self, b: &ir::CoreBody, env: u32, pid: ir::PlaceId) IVal {
+        let pl = *b.places.at(pid as usize);
+        if pl.proj_len == 0 && b.locals.at(pl.base as usize).storage != ir::LS_STATIC_REF {
+            return unsafe (*self.obj_ptr(env)).slots[pl.base as usize];
+        }
         let mut obj: u32 = 0;
         let mut slot: u32 = 0;
         self.pun_ok = true;
@@ -6566,7 +6576,7 @@ extend Interp {
         if self.pun_slot < 0 {
             return v;
         }
-        return self.repun(v, b.module, b.places.at(pid as usize).ty);
+        return self.repun(v, b.module, pl.ty);
     }
 
     // Scalar `v` of the active union member read as `(m, t)`, another member of its width: its bits
@@ -6599,15 +6609,30 @@ extend Interp {
             return v;
         }
         let pty = b.places.at(pid as usize).ty;
+        if v.ty == pty && v.tm == b.module {
+            return v;
+        }
+        if pty == TYPE_NONE {
+            return v;
+        }
+        if pty <= BuiltinType::BT_COUNT as u32 {
+            return IVal { kind: v.kind, tm: b.module, ty: pty, i: v.i, f: v.f };
+        }
         let mut pb = BuiltinType::BT_COUNT;
-        if pty == TYPE_NONE || !self.bt_of(b.module, pty, &mut pb) || pb == BuiltinType::BT_COUNT {
+        if !self.bt_of(b.module, pty, &mut pb) || pb == BuiltinType::BT_COUNT {
             return v;
         }
         return IVal { kind: v.kind, tm: b.module, ty: pty, i: v.i, f: v.f };
     }
 
     fn write_place(self: &mut Self, b: &ir::CoreBody, env: u32, pid: ir::PlaceId, v0: IVal) {
-        let v = self.place_typed(b, pid, self.maybe_slice_wrap(b.module, b.places.at(pid as usize).ty, v0));
+        let pl = *b.places.at(pid as usize);
+        if pl.proj_len == 0 && b.locals.at(pl.base as usize).storage != ir::LS_STATIC_REF && v0.kind != IV_OBJ && v0.kind != IV_STR && v0.kind != IV_PTR && v0.kind != IV_NONE {
+            let v = self.place_typed(b, pid, v0);
+            unsafe (*self.obj_ptr(env)).slots.set(pl.base as usize, v);
+            return;
+        }
+        let v = self.place_typed(b, pid, self.maybe_slice_wrap(b.module, pl.ty, v0));
         let mut obj: u32 = 0;
         let mut slot: u32 = 0;
         self.pun_ok = true;
@@ -6626,7 +6651,6 @@ extend Interp {
         }
         // A reference-typed local binds an aggregate handle without a copy, as a reference-typed
         // parameter does (`run`): the handle is the reference.
-        let pl = *b.places.at(pid as usize);
         if v.kind == IV_OBJ && obj == env && pl.proj_len == 0 && self.ref_like(b.module, pl.ty) {
             unsafe (*self.obj_ptr(env)).slots.set(slot as usize, v);
             return;

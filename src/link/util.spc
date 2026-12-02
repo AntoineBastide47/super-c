@@ -135,14 +135,17 @@ const fn keep_mode(_path: str, _mode: u32) bool {
     return true;
 }
 
+@always_inline
 pub(package) const fn r16(b: []u8, at: usize) u32 {
     return b[at] as u32 | b[at + 1] as u32 << 8;
 }
 
+@always_inline
 pub(package) const fn r32(b: []u8, at: usize) u32 {
     return r16(b, at) | r16(b, at + 2) << 16;
 }
 
+@always_inline
 pub(package) const fn r64(b: []u8, at: usize) u64 {
     return r32(b, at) as u64 | r32(b, at + 4) as u64 << 32;
 }
@@ -736,19 +739,20 @@ struct FoldCtx {
 // The hashes of chunk `c` of the parts, each part's into its own `hash`.
 const fn fold_chunk(ctx: *mut void, c: usize) {
     let fc = unsafe &*(ctx as *const FoldCtx);
-    let b = unsafe Slice::<u8> { ptr: fc.b, len: fc.blen };
     let lo = c * FOLD_CHUNK;
     let hi = (lo + FOLD_CHUNK).min(fc.n);
     for i in lo..hi {
         let p = unsafe &mut fc.ps[i];
         let mut h = (p.key ^ p.len as u64).wrapping_mul(0x9E3779B97F4A7C15);
+        let base = unsafe (fc.b + p.at);
         let mut k: usize = 0;
         while k + 8 <= p.len {
-            h = (h ^ r64(b, p.at + k)).wrapping_mul(0x100000001B3);
+            let v = unsafe *((base + k) as *const u64);
+            h = (h ^ v).wrapping_mul(0x100000001B3);
             k += 8;
         }
         while k < p.len {
-            h = (h ^ b[p.at + k] as u64).wrapping_mul(0x100000001B3);
+            h = (h ^ (unsafe base[k]) as u64).wrapping_mul(0x100000001B3);
             k += 1;
         }
         p.hash = h;

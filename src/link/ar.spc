@@ -282,6 +282,18 @@ pub(package) fn load_inputs<M: Members>(
     blob: &mut Vector<u8>,
     parse: fn(&mut M, str, usize, &Vector<u8>) bool,
 ) bool {
+    if mem != null {
+        let mut est: usize = 0;
+        let m = unsafe &*mem;
+        for i in 0..objs.len() {
+            if let Some(v) = m.objs.get(&objs[i]) {
+                est += v.len();
+            }
+        }
+        if est != 0 {
+            blob.reserve(est);
+        }
+    }
     for i in 0..objs.len() {
         let p = objs[i].as_str();
         let at = blob.len();

@@ -26,6 +26,8 @@ const ACT_MAX: u64 = 1 << 60;
 const V_UNSET: u8 = 0;
 const V_TRUE: u8 = 1;
 const V_FALSE: u8 = 2;
+// High bit of a `wlink` entry: set when the watched clause has length 2 (binary clause fast path).
+const BIN_BIT: u64 = 1u64 << 63;
 
 pub(package) struct Sat {
     // Clause `c`: its literals [cstart[c], cstart[c] + clen[c]) of `pool`, its proof id. The first two
@@ -35,8 +37,7 @@ pub(package) struct Sat {
     cid: Vector<u32>,
     pool: Vector<u32>,
     // Watch lists: node `2c + k` watches literal `pool[cstart[c] + k]`; `whead` per literal, and per
-    // node `wlink`: the clause's other watched literal `<< 32 | the next node`, so a clause that literal
-    // satisfies is passed without reading it.
+    // node `wlink`: `BIN_BIT (when len == 2) | other_lit << 32 | next_node`.
     whead: Vector<u32>,
     wlink: Vector<u64>,
     val: Vector<u8>,
@@ -45,7 +46,9 @@ pub(package) struct Sat {
     tpos: Vector<u32>,
     unit: Vector<u32>, // the proof id of a level-0 variable's unit clause
     phase: Vector<bool>,
+    phase_dirty: bool,
     act: Vector<u64>,
+    bumped: Vector<u32>,
     inc: u64,
     // The decision order: the variables of activity above 0 in a max-heap (`hpos`: a variable's place,
     // NONE outside), the others by index from `cursor` on; every unassigned variable is in one of them.
@@ -58,7 +61,7 @@ pub(package) struct Sat {
     trail: Vector<u32>,
     lims: Vector<u32>,
     qhead: usize,
-    seen: Vector<bool>,
+    seen: Vector<u8>, // 0 unseen, 1 in conflict/removable, 2 known non-redundant in current conflict
     learnt: Vector<u32>,
     hints: Vector<u64>, // trail position << 32 | clause id
     units: Vector<u32>,
@@ -88,10 +91,16 @@ extend Sat {
     // empty clause) or SAT_ABORT.
     pub(package) fn solve(self: &mut Self, cnf: &Cnf, budget: u32) u8 {
         self.reset(cnf.nv);
+        let nc = cnf.ends.len();
+        self.cstart.reserve(nc);
+        self.clen.reserve(nc);
+        self.cid.reserve(nc);
+        self.wlink.reserve(2 * nc);
+        self.pool.reserve(cnf.lits.len());
         self.steps = 0;
         let mut s: u32 = 0;
-        self.next_id = cnf.ends.len() as u32 + 1;
-        for j in 0..cnf.ends.len() {
+        self.next_id = nc as u32 + 1;
+        for j in 0..nc {
             let e = cnf.ends[j];
             if !self.load(cnf, s, e, j as u32 + 1) {
                 return SAT_REFUTED;
@@ -137,7 +146,7 @@ extend Sat {
         return SAT_ABORT;
     }
 
-    // Empty state for `nv` variables: the arrays keep their buffers, and each is filled in one pass.
+    // Empty state for `nv` variables: the arrays keep their buffers, with sparse reset of activity/heap.
     fn reset(self: &mut Self, nv: u32) {
         self.cstart.clear();
         self.clen.clear();
@@ -145,21 +154,41 @@ extend Sat {
         self.pool.clear();
         let nl = 2 * nv as usize;
         self.wlink.clear();
-        Sat::fill(&mut self.whead, nl, NONE);
+        self.whead.assign_fill(nl, NONE);
+        self.val.assign_fill(nl, V_UNSET);
         let n = nv as usize;
-        Sat::fill(&mut self.val, nl, V_UNSET);
-        Sat::fill(&mut self.level, n, 0);
-        Sat::fill(&mut self.reason, n, NONE);
-        Sat::fill(&mut self.tpos, n, 0);
-        Sat::fill(&mut self.unit, n, NONE);
-        Sat::fill(&mut self.phase, n, false);
-        Sat::fill(&mut self.act, n, 0);
-        Sat::fill(&mut self.seen, n, false);
-        Sat::fill(&mut self.hpos, n, NONE);
+        if self.level.len() < n {
+            self.level.resize_default(n);
+            self.reason.resize_default(n);
+            self.tpos.resize_default(n);
+            self.unit.resize_default(n);
+            self.seen.resize_default(n);
+        }
+        for j in 0..self.heap.len() {
+            self.hpos.set(self.heap[j] as usize, NONE);
+        }
+        self.heap.clear();
+        if self.hpos.len() < n {
+            let old = self.hpos.len();
+            self.hpos.reserve(n - old);
+            for _ in old..n {
+                self.hpos.push(NONE);
+            }
+        }
+        for j in 0..self.bumped.len() {
+            self.act.set(self.bumped[j] as usize, 0);
+        }
+        self.bumped.clear();
+        if self.act.len() < n {
+            self.act.resize_default(n);
+        }
+        if self.phase_dirty || self.phase.len() < n {
+            self.phase.assign_fill(n, false);
+            self.phase_dirty = false;
+        }
         if self.lmark.len() < nl {
             self.lmark.resize_default(nl);
         }
-        self.heap.clear();
         self.cursor = 0;
         self.trail.clear();
         self.lims.clear();
@@ -169,18 +198,70 @@ extend Sat {
         self.next_id = 1;
     }
 
-    // `v` as `n` copies of `x`.
-    fn fill<T: Clone + Default>(v: &mut Vector<T>, n: usize, x: T) {
-        v.clear();
-        v.resize_default(n);
-        v.as_mut_slice().fill(x);
-    }
-
     // Clause [s, e) of `cnf` with proof id `id`: dropped when it holds both a literal and its negation,
     // assigned at level 0 when it is a unit. False when it refutes the clauses loaded before (the
     // proof then ends with the empty clause).
     fn load(self: &mut Self, cnf: &Cnf, s: u32, e: u32, id: u32) bool {
+        let raw = e - s;
         let start = self.pool.len() as u32;
+        if raw == 2 {
+            let l0 = cnf.lits[s as usize];
+            let l1 = cnf.lits[(s + 1) as usize];
+            if l0 == (l1 ^ 1) {
+                return true;
+            }
+            if l0 != l1 {
+                self.pool.push(l0);
+                self.pool.push(l1);
+                self.add_clause(start, 2, id);
+                return true;
+            }
+            // Duplicate -> unit clause l0.
+            if self.val[l0 as usize] == V_TRUE {
+                return true;
+            }
+            if self.val[l0 as usize] == V_FALSE {
+                self.units.clear();
+                self.units.push(self.unit[(l0 >> 1) as usize]);
+                self.units.push(id);
+                self.empty_step();
+                return false;
+            }
+            self.assign(l0, NONE);
+            self.unit.set((l0 >> 1) as usize, id);
+            return true;
+        }
+        if raw == 3 {
+            let l0 = cnf.lits[s as usize];
+            let l1 = cnf.lits[(s + 1) as usize];
+            let l2 = cnf.lits[(s + 2) as usize];
+            if l0 == (l1 ^ 1) || l0 == (l2 ^ 1) || l1 == (l2 ^ 1) {
+                return true;
+            }
+            if l0 != l1 && l0 != l2 && l1 != l2 {
+                self.pool.push(l0);
+                self.pool.push(l1);
+                self.pool.push(l2);
+                self.add_clause(start, 3, id);
+                return true;
+            }
+        }
+        if raw == 1 {
+            let l = cnf.lits[s as usize];
+            if self.val[l as usize] == V_TRUE {
+                return true;
+            }
+            if self.val[l as usize] == V_FALSE {
+                self.units.clear();
+                self.units.push(self.unit[(l >> 1) as usize]);
+                self.units.push(id);
+                self.empty_step();
+                return false;
+            }
+            self.assign(l, NONE);
+            self.unit.set((l >> 1) as usize, id);
+            return true;
+        }
         self.lstamp = self.lstamp.wrapping_add(1);
         if self.lstamp == 0 {
             self.lmark.as_mut_slice().fill(0);
@@ -239,20 +320,27 @@ extend Sat {
         self.proof.extend_copy(&self.units);
     }
 
+    @always_inline
     fn add_clause(self: &mut Self, start: u32, n: u32, id: u32) u32 {
         let c = self.cstart.len() as u32;
         self.cstart.push(start);
         self.clen.push(n);
         self.cid.push(id);
-        for k in 0..2u32 {
-            let l = self.pool[(start + k) as usize];
-            let b = self.pool[(start + 1 - k) as usize];
-            self.wlink.push(b as u64 << 32 | self.whead[l as usize] as u64);
-            self.whead.set(l as usize, 2 * c + k);
-        }
+        let bin = if n == 2 {
+            BIN_BIT
+        } else {
+            0u64
+        };
+        let l0 = self.pool[start as usize];
+        let l1 = self.pool[(start + 1) as usize];
+        self.wlink.push(bin | l1 as u64 << 32 | self.whead[l0 as usize] as u64);
+        self.whead.set(l0 as usize, 2 * c);
+        self.wlink.push(bin | l0 as u64 << 32 | self.whead[l1 as usize] as u64);
+        self.whead.set(l1 as usize, 2 * c + 1);
         return c;
     }
 
+    @always_inline
     fn assign(self: &mut Self, l: u32, r: u32) {
         let v = (l >> 1) as usize;
         self.val.set(l as usize, V_TRUE);
@@ -268,6 +356,7 @@ extend Sat {
 
     // The unit clause of `l`, propagated at level 0 by clause `r`: its hints are the units of `r`'s
     // other literals, then `r`.
+    @noinline
     fn unit_step(self: &mut Self, l: u32, r: u32) {
         let id = self.next_id;
         self.next_id += 1;
@@ -289,28 +378,44 @@ extend Sat {
 
     // Propagate the trail from `qhead`: the clause in conflict, or NONE.
     fn propagate(self: &mut Self) u32 {
-        for _q in 0..self.trail.len() + self.val.len() {
+        let mut steps = self.steps;
+        let max_q = self.trail.len() + self.val.len();
+        for _q in 0..max_q {
             if self.qhead >= self.trail.len() {
+                self.steps = steps;
                 return NONE;
             }
             let f = self.trail[self.qhead] ^ 1;
             self.qhead += 1;
             let mut prev = NONE;
             let mut node = self.whead[f as usize];
-            for _w in 0..self.wlink.len() + 1 {
+            let max_w = self.wlink.len() + 1;
+            for _w in 0..max_w {
                 if node == NONE {
                     break;
                 }
-                self.steps += 1;
+                steps += 1;
                 let link = self.wlink[node as usize];
                 let next = link as u32;
-                let other = (link >> 32) as u32;
-                if self.val[other as usize] == V_TRUE {
+                let other = (link >> 32 & 0x7FFFFFFFu64) as u32;
+                let ov = self.val[other as usize];
+                if ov == V_TRUE {
                     prev = node;
                     node = next;
                     continue;
                 }
                 let c = node >> 1;
+                if (link & BIN_BIT) != 0 {
+                    if ov == V_FALSE {
+                        self.steps = steps;
+                        self.qhead = self.trail.len();
+                        return c;
+                    }
+                    self.assign(other, c);
+                    prev = node;
+                    node = next;
+                    continue;
+                }
                 let k = node & 1;
                 let s = self.cstart[c as usize];
                 let n = self.clen[c as usize];
@@ -338,7 +443,8 @@ extend Sat {
                     node = next;
                     continue;
                 }
-                if self.val[other as usize] == V_FALSE {
+                if ov == V_FALSE {
+                    self.steps = steps;
                     self.qhead = self.trail.len();
                     return c;
                 }
@@ -347,6 +453,7 @@ extend Sat {
                 node = next;
             }
         }
+        self.steps = steps;
         return NONE;
     }
 
@@ -371,6 +478,7 @@ extend Sat {
         self.touched.clear();
         let top = self.lims.len() as u32;
         let mut count: u32 = 0;
+        let mut abs_lv: u64 = 0;
         let mut c = c0;
         let mut p = NONE;
         let mut idx = self.trail.len();
@@ -379,10 +487,10 @@ extend Sat {
             for j in s..s + self.clen[c as usize] {
                 let q = self.pool[j as usize];
                 let v = (q >> 1) as usize;
-                if q == p || self.seen[v] {
+                if q == p || self.seen[v] != 0 {
                     continue;
                 }
-                self.seen.set(v, true);
+                self.seen.set(v, 1);
                 self.touched.push(v as u32);
                 self.bump(v as u32);
                 let lv = self.level[v];
@@ -392,11 +500,12 @@ extend Sat {
                     count += 1;
                 } else {
                     self.learnt.push(q);
+                    abs_lv |= 1u64 << (lv & 63) as u64;
                 }
             }
             for _t in 0..idx {
                 idx -= 1;
-                if self.seen[(self.trail[idx] >> 1) as usize] {
+                if self.seen[(self.trail[idx] >> 1) as usize] == 1 {
                     break;
                 }
             }
@@ -409,20 +518,31 @@ extend Sat {
             self.hints.push(self.tpos[(p >> 1) as usize] as u64 << 32 | self.cid[c as usize] as u64);
         }
         self.learnt.set(0, p ^ 1);
+        let n_uip = self.hints.len();
         // Drop each literal whose reason's other literals are in the clause, at level 0, or dropped the
         // same way: their reasons join the hints.
         let mut o: usize = 1;
         for j in 1..self.learnt.len() {
             let q = self.learnt[j];
-            if self.reason[(q >> 1) as usize] == NONE || !self.redundant(q >> 1) {
+            if self.reason[(q >> 1) as usize] == NONE || !self.redundant(q >> 1, abs_lv) {
                 self.learnt.set(o, q);
                 o += 1;
             }
         }
         self.learnt.truncate(o);
-        self.hints.sort();
+        let rev_only = self.hints.len() == n_uip;
+        if !rev_only {
+            // `0..n_uip` is strictly descending in trail position; reverse it first so sort sees a long run.
+            for j in 0..n_uip / 2 {
+                let a = self.hints[j];
+                let b = self.hints[n_uip - 1 - j];
+                self.hints.set(j, b);
+                self.hints.set(n_uip - 1 - j, a);
+            }
+            self.hints.sort();
+        }
         for j in 0..self.touched.len() {
-            self.seen.set(self.touched[j] as usize, false);
+            self.seen.set(self.touched[j] as usize, 0);
         }
         self.inc += self.inc / 19 + 1;
         if self.inc > ACT_MAX {
@@ -436,8 +556,14 @@ extend Sat {
         self.proof.extend_copy(&self.learnt);
         self.proof.push((self.units.len() + self.hints.len() + 1) as u32);
         self.proof.extend_copy(&self.units);
-        for j in 0..self.hints.len() {
-            self.proof.push(self.hints[j] as u32);
+        if rev_only {
+            for j in 0..n_uip {
+                self.proof.push(self.hints[n_uip - 1 - j] as u32);
+            }
+        } else {
+            for j in 0..self.hints.len() {
+                self.proof.push(self.hints[j] as u32);
+            }
         }
         self.proof.push(self.cid[c0 as usize]);
         // Backjump to the highest level among the other literals, which goes second (watched).
@@ -465,15 +591,16 @@ extend Sat {
     }
 
     // Whether variable `v` of the learned clause follows from the others: every literal of its reason
-    // is in the clause, at level 0, or follows the same way. The reasons and units it reads join the
-    // hints; on failure they and the marks it set are undone.
-    fn redundant(self: &mut Self, v0: u32) bool {
+    // is in the clause, at level 0, or follows the same way. Uses MiniSat's `abstractLevel` bitmask and
+    // per-conflict failed-variable marking (`seen == 2`) to prune unreachable levels in O(1).
+    fn redundant(self: &mut Self, v0: u32, abs_lv: u64) bool {
         let top = self.touched.len();
         let nh = self.hints.len();
         let nu = self.units.len();
         self.mstack.clear();
         self.mstack.push(v0);
         self.hints.push(self.tpos[v0 as usize] as u64 << 32 | self.cid[self.reason[v0 as usize] as usize] as u64);
+        let mut bad_u = NONE;
         for _k in 0..self.trail.len() + 1 {
             if self.mstack.len() == 0 {
                 return true;
@@ -484,16 +611,26 @@ extend Sat {
             let mut ok = true;
             for j in s..s + self.clen[r] {
                 let u = self.pool[j as usize] >> 1;
-                if u == v || self.seen[u as usize] {
+                if u == v {
                     continue;
                 }
-                if self.level[u as usize] != 0 && self.reason[u as usize] == NONE {
+                let st = self.seen[u as usize];
+                if st == 1 {
+                    continue;
+                }
+                if st == 2 {
                     ok = false;
                     break;
                 }
-                self.seen.set(u as usize, true);
+                let lv = self.level[u as usize];
+                if lv != 0 && (self.reason[u as usize] == NONE || (abs_lv & 1u64 << (lv & 63) as u64) == 0) {
+                    bad_u = u;
+                    ok = false;
+                    break;
+                }
+                self.seen.set(u as usize, 1);
                 self.touched.push(u);
-                if self.level[u as usize] == 0 {
+                if lv == 0 {
                     self.units.push(self.unit[u as usize]);
                 } else {
                     self.hints.push(
@@ -507,9 +644,13 @@ extend Sat {
             }
         }
         for j in top..self.touched.len() {
-            self.seen.set(self.touched[j] as usize, false);
+            self.seen.set(self.touched[j] as usize, 0);
         }
         self.touched.truncate(top);
+        if bad_u != NONE {
+            self.seen.set(bad_u as usize, 2);
+            self.touched.push(bad_u);
+        }
         self.hints.truncate(nh);
         self.units.truncate(nu);
         return false;
@@ -520,19 +661,26 @@ extend Sat {
             return;
         }
         let keep = self.lims[lv as usize] as usize;
-        for _j in keep..self.trail.len() {
-            let l = self.trail.pop().unwrap();
-            let v = l >> 1;
-            self.val.set(l as usize, V_UNSET);
-            self.val.set((l ^ 1) as usize, V_UNSET);
-            self.phase.set(v as usize, (l & 1) == 0);
-            if self.hpos[v as usize] == NONE {
-                if self.act[v as usize] != 0 {
-                    self.heap_push(v);
-                } else if v < self.cursor {
-                    self.cursor = v;
+        let tn = self.trail.len();
+        if tn > keep {
+            self.phase_dirty = true;
+            let mut j = tn;
+            while j > keep {
+                j -= 1;
+                let l = self.trail[j];
+                let v = l >> 1;
+                self.val.set(l as usize, V_UNSET);
+                self.val.set((l ^ 1) as usize, V_UNSET);
+                self.phase.set(v as usize, (l & 1) == 0);
+                if self.hpos[v as usize] == NONE {
+                    if self.act[v as usize] != 0 {
+                        self.heap_push(v);
+                    } else if v < self.cursor {
+                        self.cursor = v;
+                    }
                 }
             }
+            self.trail.truncate(keep);
         }
         self.lims.truncate(lv as usize);
         self.qhead = keep;
@@ -540,26 +688,36 @@ extend Sat {
 
     // ---- decisions: a max-heap of the variables by activity ---------------------------------------
 
-    // Every activity and the increment halved 30 times: each stays below 2 * ACT_MAX. The heap is built
-    // again: the halving makes ties that its order breaks by index.
+    // Every activity and the increment halved 30 times: each stays below 2 * ACT_MAX. Built in place
+    // with Floyd O(n) heapify (zero allocation).
     fn rescale(self: &mut Self) {
-        for v in 0..self.act.len() {
-            self.act.set(v, self.act[v] >> 30);
+        let mut o: usize = 0;
+        for j in 0..self.bumped.len() {
+            let v = self.bumped[j];
+            let nv = self.act[v as usize] >> 30;
+            self.act.set(v as usize, nv);
+            if nv != 0 {
+                self.bumped.set(o, v);
+                o += 1;
+            }
         }
+        self.bumped.truncate(o);
         self.inc = (self.inc >> 30) + 1;
         let n = self.heap.len();
-        for p in 0..n {
-            self.hpos.set(self.heap[n - 1 - p] as usize, NONE);
-        }
-        let hv = replace(&mut self.heap, Vector::<u32>::new());
-        for p in 0..n {
-            self.heap_push(hv[p]);
+        let mut p = n / 2;
+        while p > 0 {
+            p -= 1;
+            self.heap_down(p as u32);
         }
     }
 
     // Raise the activity of `v`: an unassigned variable leaves the index order for the heap.
     fn bump(self: &mut Self, v: u32) {
-        self.act.set(v as usize, self.act[v as usize] + self.inc);
+        let old = self.act[v as usize];
+        if old == 0 {
+            self.bumped.push(v);
+        }
+        self.act.set(v as usize, old + self.inc);
         if self.act[v as usize] > ACT_MAX {
             self.rescale();
         }
@@ -574,7 +732,7 @@ extend Sat {
     // The unassigned variable of highest activity, the lower index first, NONE when every variable has a
     // value: the heap's first unassigned one, or the first unassigned one of activity 0 from `cursor`.
     fn pick_var(self: &mut Self) u32 {
-        let nv = self.act.len() as u32;
+        let nv = (self.val.len() >> 1) as u32;
         for _k in 0..nv + 1 {
             if self.cursor >= nv || self.in_order(self.cursor) {
                 break;
@@ -625,13 +783,15 @@ extend Sat {
     const fn heap_up(self: &mut Self, p0: u32) {
         let mut p = p0;
         let v = self.heap[p as usize];
+        let av = self.act[v as usize];
         for _k in 0..32 {
             if p == 0 {
                 break;
             }
-            let up = (p - 1) / 2;
+            let up = p - 1 >> 1;
             let u = self.heap[up as usize];
-            if !self.before(v, u) {
+            let au = self.act[u as usize];
+            if !(av > au || av == au && v < u) {
                 break;
             }
             self.heap.set(p as usize, u);
@@ -646,16 +806,24 @@ extend Sat {
         let mut p = p0;
         let n = self.heap.len() as u32;
         let v = self.heap[p as usize];
+        let av = self.act[v as usize];
         for _k in 0..32 {
-            let mut ch = 2 * p + 1;
+            let mut ch = (p << 1) + 1;
             if ch >= n {
                 break;
             }
-            if ch + 1 < n && self.before(self.heap[(ch + 1) as usize], self.heap[ch as usize]) {
-                ch += 1;
+            let mut u = self.heap[ch as usize];
+            let mut au = self.act[u as usize];
+            if ch + 1 < n {
+                let r = self.heap[(ch + 1) as usize];
+                let ar = self.act[r as usize];
+                if ar > au || ar == au && r < u {
+                    ch += 1;
+                    u = r;
+                    au = ar;
+                }
             }
-            let u = self.heap[ch as usize];
-            if !self.before(u, v) {
+            if !(au > av || au == av && u < v) {
                 break;
             }
             self.heap.set(p as usize, u);

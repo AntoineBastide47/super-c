@@ -245,6 +245,101 @@ const K_MEM: u8 = 4; // `memory`
 const K_SLOTS: u8 = 5; // `slot_writes`
 
 /// The optimizer's scratch, reused from body to body.
+// Intrusive flat-array scoped hash map for `Opt::walk`: O(1) push, O(1) hash-free pop on `unwind`,
+// and zero-memset reset between walks (since `unwind(0)` leaves `head` all-`NONE`).
+@derive(Copy)
+struct ScopedNode {
+    pub key: u64,
+    pub val: u32,
+    pub prev: u32,
+    pub bkt: u32,
+}
+
+struct ScopedMap {
+    pub head: Vector<u32>,
+    pub nodes: Vector<ScopedNode>,
+    pub shift: u32,
+}
+
+extend ScopedMap as Default {
+    pub const fn default() ScopedMap {
+        return ScopedMap { head: Vector::<u32>::new(), nodes: Vector::<ScopedNode>::new(), shift: 0 };
+    }
+}
+
+extend ScopedMap {
+    pub const fn len(self: &Self) usize {
+        return self.nodes.len();
+    }
+
+    @always_inline
+    pub const fn get(self: &Self, key: &u64) Option<&u32> {
+        if self.nodes.len() == 0 {
+            return None;
+        }
+        let k = *key;
+        let bkt = ((k ^ k >> 32).wrapping_mul(0x9e3779b97f4a7c15) >> self.shift as u64) as usize;
+        let mut cur = self.head[bkt];
+        while cur != NONE {
+            let n = &self.nodes[cur as usize];
+            if n.key == k {
+                return Some(&n.val);
+            }
+            cur = n.prev;
+        }
+        return None;
+    }
+
+    @noinline
+    fn grow(self: &mut Self) {
+        let nc = if self.head.len() == 0 {
+            64usize
+        } else {
+            self.head.len() * 2
+        };
+        fill(&mut self.head, nc, NONE);
+        self.shift = 64 - nc.trailing_zeros() as u32;
+        for i in 0..self.nodes.len() {
+            let k = self.nodes[i].key;
+            let bkt = ((k ^ k >> 32).wrapping_mul(0x9e3779b97f4a7c15) >> self.shift as u64) as u32;
+            let prev = self.head[bkt as usize];
+            self.nodes.index_mut(i).bkt = bkt;
+            self.nodes.index_mut(i).prev = prev;
+            self.head[bkt as usize] = i as u32;
+        }
+    }
+
+    @always_inline
+    pub fn push_scoped(self: &mut Self, key: u64, val: u32) {
+        if self.nodes.len() >= self.head.len() {
+            self.grow();
+        }
+        let bkt = ((key ^ key >> 32).wrapping_mul(0x9e3779b97f4a7c15) >> self.shift as u64) as u32;
+        let prev = self.head[bkt as usize];
+        let idx = self.nodes.len() as u32;
+        self.nodes.push(ScopedNode { key: key, val: val, prev: prev, bkt: bkt });
+        self.head[bkt as usize] = idx;
+    }
+
+    @always_inline
+    pub fn pop_scoped(self: &mut Self) u64 {
+        let n = self.nodes.pop().unwrap();
+        self.head[n.bkt as usize] = n.prev;
+        return n.key;
+    }
+
+    pub fn clear_keeping(self: &mut Self, max_slots: usize) {
+        while self.nodes.len() != 0 {
+            let n = self.nodes.pop().unwrap();
+            self.head[n.bkt as usize] = n.prev;
+        }
+        if self.head.len() > max_slots {
+            self.head = Vector::<u32>::new();
+            self.shift = 0;
+        }
+    }
+}
+
 pub(package) struct Opt {
     // The control flow graph: per block, its successors and predecessors as ranges of one list each.
     succ_at: Vector<u32>,
@@ -429,16 +524,16 @@ pub(package) struct Opt {
     pc_bad: Vector<bool>,
     pre_list: Vector<u32>,
     // The scoped tables: a pure instruction's hash to the instruction, a memory place's hash to its
-    // `places` entry, a branch condition the edge into the scope decides to 0 or 1. `log` holds each
-    // insertion of the open scopes: its table, key and the entry it replaced (NONE: none).
-    pure: Map<u64, u32>,
-    mem: Map<u64, u32>,
-    cond: Map<u64, u32>,
-    rel: Map<u64, u32>, // `y << 32 | x` -> whether `x <u y` holds (`rel_key`)
-    eqs: Map<u64, u32>, // the pairs of values the branches in scope make equal (`rel_key` of the lower first)
-    ub: Map<u64, u32>, // value -> constant `k` << 1 | 1 when `value <u k` holds, `k` << 1 when `value <=u k`
+    // `places` entry, a branch condition the edge into the scope decides to 0 or 1. `log` holds the
+    // table tag of each insertion of the open scopes.
+    pure: ScopedMap,
+    mem: ScopedMap,
+    cond: ScopedMap,
+    rel: ScopedMap, // `y << 32 | x` -> whether `x <u y` holds (`rel_key`)
+    eqs: ScopedMap, // the pairs of values the branches in scope make equal (`rel_key` of the lower first)
+    ub: ScopedMap, // value -> constant `k` << 1 | 1 when `value <u k` holds, `k` << 1 when `value <=u k`
     nsigned: u32, // the signed bounds `ub` holds (`SLO_KEY`, `SHI_KEY`): not 0 while it holds one
-    log: Vector<(u8, u64, u32)>,
+    log: Vector<u8>,
     places: Vector<Place>,
     recent: Vector<u32>, // the `places` entries made last in the walk's block and its dominators (`carry`)
     // Per depth in the dominator tree, `recent` at the end of the walk's block there: RECENT_MAX entries, NONE
@@ -550,12 +645,10 @@ pub(package) struct Opt {
     // The analyses that describe the body at hand (`K_*`, `tables`); a change of the body drops them.
     kept: u8,
     // Per instruction, its operands, then a terminator's edges' arguments: `ops[ops_at[i]..ops_at[i + 1]]`,
-    // the arguments from `ops_arg[i]`; per entry, the block parameter an argument passes to (`ops_dst`,
-    // 0 for an operand, which none reads; `graph`).
+    // the arguments from `ops_arg[i]` (`graph`).
     ops_at: Vector<u32>,
     ops_arg: Vector<u32>,
     ops: Vector<Value>,
-    ops_dst: Vector<u32>,
     // Per loop header, its blocks in `lbs` as start << 32 | end, in block order (`nest`).
     lb_at: Vector<u64>,
     lbs: Vector<u32>,
@@ -579,7 +672,6 @@ pub(package) struct Opt {
     xat: Vector<u32>,
     xarg: Vector<u32>,
     xops: Vector<Value>,
-    xdst: Vector<u32>,
     splices: u32,
     saved: Vector<Vector<u32>>,
     saved_lb: Vector<u64>,
@@ -805,6 +897,9 @@ extend Opt {
             return false;
         }
         self.tables(pk, b, K_NEST);
+        if self.lbs.len() == 0 {
+            return false;
+        }
         let mut any = false;
         for h1 in 0..b.blocks.len() as u32 {
             let hb = b.blocks[h1 as usize];
@@ -1039,6 +1134,9 @@ extend Opt {
             return false;
         }
         self.tables(pk, b, K_NEST);
+        if self.lbs.len() == 0 {
+            return false;
+        }
         if !lu::pointer_ivs(b, &self.inner, &self.lparent, &mut self.mark) {
             return false;
         }
@@ -1300,6 +1398,9 @@ extend Opt {
             return false;
         }
         self.tables(pk, b, K_NEST);
+        if self.lbs.len() == 0 {
+            return false;
+        }
         if !lu::wide_ivs(b, &self.inner, &self.lparent, &mut self.mark) {
             return false;
         }
@@ -1314,6 +1415,9 @@ extend Opt {
             return false;
         }
         self.tables(pk, b, K_NEST);
+        if self.lbs.len() == 0 {
+            return false;
+        }
         if !lu::down_counts(b, &self.inner, &self.lparent) {
             return false;
         }
@@ -1405,14 +1509,20 @@ extend Opt {
         }
         if changed {
             self.rebuild(pk, b);
-        } else if b.insts.len() != ni {
-            // Else the body stays as it was: the constants the walk made for its memory facts alone
-            // (`constant_rest`), which the rebuild would place, have no reader.
-            b.insts.truncate(ni);
-            b.locs.truncate(ni);
-            if b.inl.len() != 0 {
-                b.inl.truncate(ni);
+        } else {
+            if b.insts.len() != ni {
+                // Else the body stays as it was: the constants the walk made for its memory facts alone
+                // (`constant_rest`), which the rebuild would place, have no reader.
+                b.insts.truncate(ni);
+                b.locs.truncate(ni);
+                if b.inl.len() != 0 {
+                    b.inl.truncate(ni);
+                }
+                if self.blk_of.len() > ni {
+                    self.blk_of.truncate(ni);
+                }
             }
+            self.kept = K_SLOTS;
         }
         // The by-value aggregate parameters a loop writes, once the walk forwarded the parameters an inlined
         // body's entry takes (their uses are then their own): slots (`param_slots`), whose addresses one
@@ -1432,7 +1542,7 @@ extend Opt {
             return self.settle(pk, b) || w || changed;
         }
         if b.slots.len() == 0 || !self.promote {
-            let r = self.thread_rounds(pk, b) || changed;
+            let r = changed && self.thread_rounds(pk, b) || changed;
             let w = self.rewalk(pk, b);
             return self.settle(pk, b) || w || r;
         }
@@ -1469,7 +1579,7 @@ extend Opt {
             pool_give(&r.free_lock, &r.proms, replace(&mut self.prom, x));
         }
         if !promoted {
-            let r = self.thread_rounds(pk, b) || changed;
+            let r = changed && self.thread_rounds(pk, b) || changed;
             let w = self.rewalk(pk, b);
             return self.settle(pk, b) || w || r;
         }
@@ -1518,19 +1628,49 @@ extend Opt {
         }
         self.rethru = false;
         self.tables(pk, b, K_SLOTS);
-        let _ = self.walk(pk, b);
-        self.rebuild(pk, b);
+        let ni0 = b.insts.len();
+        if self.walk(pk, b) || self.merged {
+            self.rebuild(pk, b);
+        } else {
+            if b.insts.len() != ni0 {
+                b.insts.truncate(ni0);
+                b.locs.truncate(ni0);
+                if b.inl.len() != 0 {
+                    b.inl.truncate(ni0);
+                }
+                if self.blk_of.len() > ni0 {
+                    self.blk_of.truncate(ni0);
+                }
+            }
+            self.kept = K_SLOTS;
+            self.merged = false;
+        }
         // Two checks into one failure block that only that walk made one branch (`merge_exits`): once
         // more, with the preheaders `bound_min` puts the one bound in, the form the loop transforms read.
         if self.exits {
             self.tables(pk, b, K_NEST);
             let entered = self.preheaders(b, false);
             self.tables(pk, b, K_SLOTS);
-            let _ = self.walk(pk, b);
+            let ni1 = b.insts.len();
+            let w1 = self.walk(pk, b);
             if entered {
                 self.unenter(b);
             }
-            self.rebuild(pk, b);
+            if w1 || entered || self.merged {
+                self.rebuild(pk, b);
+            } else {
+                if b.insts.len() != ni1 {
+                    b.insts.truncate(ni1);
+                    b.locs.truncate(ni1);
+                    if b.inl.len() != 0 {
+                        b.inl.truncate(ni1);
+                    }
+                    if self.blk_of.len() > ni1 {
+                        self.blk_of.truncate(ni1);
+                    }
+                }
+                self.kept = K_SLOTS;
+            }
         }
         // A block this rebuild left with one predecessor (`merged`; the sides of a choice of two loads
         // become one): one more walk forwards its parameters, and the rebuild joins it to that predecessor,
@@ -1827,6 +1967,9 @@ extend Opt {
             return false;
         }
         self.tables(pk, b, K_NEST);
+        if self.lbs.len() == 0 {
+            return false;
+        }
         let any = self.unr.rotate(
             b,
             max,
@@ -2299,7 +2442,6 @@ extend Opt {
             return false;
         }
         if !self.placeable(b) {
-            self.fresh(b);
             return false;
         }
         self.tables(pk, b, K_MEM);
@@ -3121,11 +3263,9 @@ extend Opt {
         let oat = replace(&mut self.ops_at, replace(&mut self.xat, Vector::<u32>::new()));
         let oarg = replace(&mut self.ops_arg, replace(&mut self.xarg, Vector::<u32>::new()));
         let oops = replace(&mut self.ops, replace(&mut self.xops, Vector::<Value>::new()));
-        let odst = replace(&mut self.ops_dst, replace(&mut self.xdst, Vector::<u32>::new()));
         self.ops_at.truncate(0);
         self.ops_arg.truncate(0);
         self.ops.truncate(0);
-        self.ops_dst.truncate(0);
         self.counted = false;
         let ni0 = oat.len() - 1;
         let mut c: usize = 0;
@@ -3146,7 +3286,6 @@ extend Opt {
                 self.ops_arg.push((oarg[j] as i64 + d) as u32);
             }
             self.ops.extend_from_slice(oops[a0..a1]);
-            self.ops_dst.extend_from_slice(odst[a0..a1]);
             if next == ni0 {
                 break;
             }
@@ -3163,7 +3302,6 @@ extend Opt {
         self.xat = oat;
         self.xarg = oarg;
         self.xops = oops;
-        self.xdst = odst;
         self.splices += 1;
     }
 
@@ -3368,8 +3506,6 @@ extend Opt {
         self.ops_arg = replace(&mut self.xarg, tg);
         let tv = replace(&mut self.ops, Vector::<Value>::new());
         self.ops = replace(&mut self.xops, tv);
-        let td = replace(&mut self.ops_dst, Vector::<u32>::new());
-        self.ops_dst = replace(&mut self.xdst, td);
         self.blk_of.truncate(self.saved_ni as usize);
         self.pblock.truncate(self.saved_np as usize);
         self.saved_on = false;
@@ -3542,7 +3678,6 @@ extend Opt {
         self.ops_at.truncate(0);
         self.ops_arg.truncate(0);
         self.ops.truncate(0);
-        self.ops_dst.truncate(0);
         self.rcall = false;
         self.counted = false;
         for i in 0..ni {
@@ -3583,21 +3718,48 @@ extend Opt {
     }
 
     // Instruction `i`'s entries of `operands`, appended.
+    @always_inline
     fn operands_of(self: &mut Self, b: &Body, i: usize) {
         let t = b.insts[i];
-        self.rcall = self.rcall || (t.op == O_CALL || t.op == O_CALLIND) && (b.pool[t.b as usize + 2] & AGG) != 0 && b.pool[(b.pool[t.b as usize + 2] & ~AGG) as usize] <= 16;
         self.ops_at.push(self.ops.len() as u32);
-        lv::uses_into(b, t, &mut self.ops);
-        self.ops_dst.resize_default(self.ops.len());
+        let m = lv::op_use_mask(t.op);
+        if (m & lv::U_A) != 0 && t.a != VNONE {
+            self.ops.push(t.a);
+        }
+        if (m & lv::U_B) != 0 && t.b != VNONE {
+            self.ops.push(t.b);
+        }
+        if (m & lv::U_C) != 0 && t.c != VNONE {
+            self.ops.push(t.c);
+        }
+        if (m & lv::U_POOL) != 0 {
+            if t.op == O_CALL || t.op == O_CALLIND {
+                let rt = b.pool[t.b as usize + 2];
+                if (rt & AGG) != 0 && b.pool[(rt & ~AGG) as usize] <= 16 {
+                    self.rcall = true;
+                }
+                let n = t.aux as usize;
+                if n != 0 {
+                    let s = t.c as usize;
+                    self.ops.extend_from_slice(b.pool[s..s + n]);
+                }
+            } else {
+                let n = t.b as usize;
+                if n != 0 {
+                    let s = t.a as usize;
+                    self.ops.extend_from_slice(b.pool[s..s + n]);
+                }
+            }
+        }
         self.ops_arg.push(self.ops.len() as u32);
-        if is_terminator(t.op) {
-            b.succ_edges(t, &mut self.edges);
-            for e in 0..self.edges.len() {
-                let ed = self.edges[e];
-                let ps = b.blocks[b.edge_target(ed) as usize].param_start;
-                for q in 0..b.edge_nargs(ed) {
-                    self.ops.push(b.edge_arg(ed, q));
-                    self.ops_dst.push(ps + q);
+        if (m & lv::U_EDGE) != 0 {
+            let nec = edge_count(t);
+            for e in 0..nec {
+                let ed = edge_of(b, t, e);
+                let na = b.edge_nargs(ed) as usize;
+                if na != 0 {
+                    let s = ed as usize + 2;
+                    self.ops.extend_from_slice(b.pool[s..s + na]);
                 }
             }
         }
@@ -3619,36 +3781,73 @@ extend Opt {
         }
     }
 
-    // Immediate dominators by Cooper, Harvey and Kennedy's iteration in reverse postorder, then the
-    // dominator tree's children and its preorder and postorder numbers.
+    // Immediate dominators by Cooper, Harvey and Kennedy's iteration in reverse postorder (RPO-indexed),
+    // skipping the confirmation pass on acyclic CFGs, then the dominator tree's children and pre/post numbers.
     fn dominators(self: &mut Self, b: &Body) {
         let nb = b.blocks.len();
+        let n = self.order.len();
         fill(&mut self.idom, nb, NONE);
         self.idom[0] = 0;
+        fill(&mut self.work, n, NONE);
+        self.work[0] = 0;
+        let mut saw_back = false;
         let mut changed = true;
-        // A reducible graph settles in two passes; any graph in at most its block count.
+        // A reducible graph settles in two passes; a DAG in one; any graph in at most its block count.
         let mut passes: usize = 0;
         while changed && passes <= nb {
             changed = false;
             passes += 1;
-            for i in 1..self.order.len() {
+            for i in 1..n {
                 let k = self.order[i] as usize;
+                let p0 = self.pred_at[k];
+                let p1 = self.pred_at[k + 1];
                 let mut d = NONE;
-                for p in self.pred_at[k]..self.pred_at[k + 1] {
-                    let q = self.preds[p as usize];
-                    if self.idom[q as usize] == NONE {
-                        continue;
-                    }
-                    d = if d == NONE {
-                        q
+                if p1 - p0 == 1 {
+                    let qr = self.rpo[self.preds[p0 as usize] as usize];
+                    if self.work[qr as usize] != NONE {
+                        d = qr;
                     } else {
-                        dom_meet(&self.idom, &self.rpo, d, q)
-                    };
+                        saw_back = true;
+                    }
+                } else {
+                    for p in p0..p1 {
+                        let qr = self.rpo[self.preds[p as usize] as usize];
+                        if qr >= i as u32 {
+                            saw_back = true;
+                        }
+                        if self.work[qr as usize] == NONE {
+                            continue;
+                        }
+                        if d == NONE {
+                            d = qr;
+                        } else {
+                            let mut a = d;
+                            let mut c = qr;
+                            while a != c {
+                                while a > c {
+                                    a = self.work[a as usize];
+                                }
+                                while c > a {
+                                    c = self.work[c as usize];
+                                }
+                            }
+                            d = a;
+                        }
+                    }
                 }
-                if d != self.idom[k] {
-                    self.idom[k] = d;
+                if d != self.work[i] {
+                    self.work[i] = d;
                     changed = true;
                 }
+            }
+            if passes == 1 && !saw_back {
+                break;
+            }
+        }
+        for i in 1..n {
+            let d = self.work[i];
+            if d != NONE {
+                self.idom[self.order[i] as usize] = self.order[d as usize];
             }
         }
         self.dom_tree(nb);
@@ -4260,14 +4459,20 @@ extend Opt {
             for w in 0..self.cf_work.len() {
                 let x = self.cf_work[w];
                 if (x & CF_EDGES) != 0 {
-                    // The edges' arguments (`operands`).
                     let ti = (x & ~CF_EDGES) as usize;
-                    for u in self.ops_arg[ti]..self.ops_at[ti + 1] {
-                        let q = self.ops_dst[u as usize] as usize;
-                        let c = join(self.pcls[q], self.class(self.ops[u as usize]));
-                        if c != self.pcls[q] && !self.ppin[q] {
-                            self.pcls[q] = c;
-                            changed = true;
+                    let term = b.insts[ti];
+                    let nec = edge_count(term);
+                    for e in 0..nec {
+                        let ed = edge_of(b, term, e);
+                        let ps = b.blocks[b.edge_target(ed) as usize].param_start as usize;
+                        let na = b.edge_nargs(ed);
+                        for q in 0..na {
+                            let pq = ps + q as usize;
+                            let c = join(self.pcls[pq], self.class(b.edge_arg(ed, q)));
+                            if c != self.pcls[pq] && !self.ppin[pq] {
+                                self.pcls[pq] = c;
+                                changed = true;
+                            }
                         }
                     }
                     continue;
@@ -5638,6 +5843,16 @@ extend Opt {
                 // A write starts a new state for its tag's accesses and the untagged ones; an untagged
                 // write, for all.
                 let t = b.insts[i as usize];
+                if t.op <= O_SLOTADDR && (t.op != O_SYMADDR || !tls_addr(pk, b, t)) {
+                    if !self.moved[i as usize] {
+                        if self.repl[i as usize] == VNONE {
+                            changed = self.number(pk, b, k as u32, i) || changed;
+                        } else {
+                            changed = true;
+                        }
+                    }
+                    continue;
+                }
                 let g = write_tag(pk, b, t);
                 let pbefore = self.pstate;
                 // An access of a private slot's memory has states of its own: no other access touches it.
@@ -5744,10 +5959,10 @@ extend Opt {
                         }
                         self.pstate = pbefore;
                         self.unstored = self.unstored || self.inner[k] != NONE;
-                    } else if !private && wr {
+                    } else if !private && wr && self.recent.len() != 0 {
                         self.carry(pk, b, i);
                     }
-                    if self.repl[i as usize] == VNONE {
+                    if self.repl[i as usize] == VNONE && (self.pend.len() != 0 || t.op == O_STORE || t.op == O_MEMSET) {
                         changed = self.overwrite(pk, b, i) || changed;
                     }
                 } else {
@@ -6449,7 +6664,7 @@ extend Opt {
     }
 
     // The scoped table `LOG_*` `t` names.
-    const fn table(self: &mut Self, t: u8) &mut Map<u64, u32> {
+    const fn table(self: &mut Self, t: u8) &mut ScopedMap {
         return if t == LOG_PURE {
             &mut self.pure
         } else if t == LOG_MEM {
@@ -6464,31 +6679,22 @@ extend Opt {
             &mut self.ub
         };
     }
+
     fn unwind(self: &mut Self, to: usize) {
-        // Each entry undoes one insertion.
+        // Each entry undoes one insertion in O(1) without hashing.
         while self.log.len() > to {
-            let (table, key, prev) = self.log.pop().unwrap();
-            let m = self.table(table);
-            if prev == NONE {
-                let _ = m.remove(&key);
-                if table == LOG_UB && (key & (SLO_KEY | SHI_KEY)) != 0 {
-                    self.nsigned -= 1;
-                }
-            } else {
-                m.insert(key, prev);
+            let table = self.log.pop().unwrap();
+            let key = self.table(table).pop_scoped();
+            if table == LOG_UB && (key & (SLO_KEY | SHI_KEY)) != 0 {
+                self.nsigned -= 1;
             }
         }
     }
 
     fn enter(self: &mut Self, table: u8, key: u64, v: u32) {
-        let m = self.table(table);
-        let prev = switch m.get(&key) {
-            Some(p) => *p,
-            None => NONE,
-        };
-        m.insert(key, v);
-        self.log.push((table, key, prev));
-        if prev == NONE && table == LOG_UB && (key & (SLO_KEY | SHI_KEY)) != 0 {
+        self.table(table).push_scoped(key, v);
+        self.log.push(table);
+        if table == LOG_UB && (key & (SLO_KEY | SHI_KEY)) != 0 {
             self.nsigned += 1;
         }
     }
@@ -7521,16 +7727,19 @@ extend Opt {
             return Some(k.unwrap() & width_mask(b.type_of(v), pk.ptr_bytes));
         }
         let mut best = Option::<u64>::None;
-        if let Some(f) = self.ub.get(&(v as u64)) {
-            let c = int_bits(b, *f >> 1).unwrap() & width_mask(b.type_of(*f >> 1), pk.ptr_bytes);
-            best = if (*f & 1) == 0 {
-                Some(c)
-            } else if c == 0 {
-                // No value is below 0: the block does not run.
-                Some(0)
-            } else {
-                Some(c - 1)
-            };
+        let has_ub = self.ub.len() != 0;
+        if has_ub {
+            if let Some(f) = self.ub.get(&(v as u64)) {
+                let c = int_bits(b, *f >> 1).unwrap() & width_mask(b.type_of(*f >> 1), pk.ptr_bytes);
+                best = if (*f & 1) == 0 {
+                    Some(c)
+                } else if c == 0 {
+                    // No value is below 0: the block does not run.
+                    Some(0)
+                } else {
+                    Some(c - 1)
+                };
+            }
         }
         // An unsigned parameter's range for the call (a signed one is `srange`'s, below).
         if let Some((sg, _, phi)) = param_range(b, v) {
@@ -7539,23 +7748,30 @@ extend Opt {
             }
         }
         // A value at least 0 as a signed one (`param_bounds`) clears its sign bit.
-        if self.ub.get(&(NN_KEY | v as u64)).is_some() {
+        if has_ub && self.ub.get(&(NN_KEY | v as u64)).is_some() {
             let h = width_mask(b.type_of(v), pk.ptr_bytes) >> 1;
             if best.is_none() || h < best.unwrap() {
                 best = Some(h);
             }
         }
         // At most the bound of a value the branches keep it at most (`note_le`), below it where `v <u f` holds.
-        if depth != 0 {
-            for key in [UP_KEY, UP2_KEY] {
-                if let Some(f) = self.ub.get(&(key | v as u64)) {
-                    let mut u = self.ubound(pk, b, *f, depth - 1);
-                    if u.is_some() && self.below(v, *f) {
-                        u = Some(u.unwrap().max(1) - 1);
-                    }
-                    if u.is_some() && (best.is_none() || u.unwrap() < best.unwrap()) {
-                        best = u;
-                    }
+        if depth != 0 && has_ub {
+            if let Some(f) = self.ub.get(&(UP_KEY | v as u64)) {
+                let mut u = self.ubound(pk, b, *f, depth - 1);
+                if u.is_some() && self.below(v, *f) {
+                    u = Some(u.unwrap().max(1) - 1);
+                }
+                if u.is_some() && (best.is_none() || u.unwrap() < best.unwrap()) {
+                    best = u;
+                }
+            }
+            if let Some(f) = self.ub.get(&(UP2_KEY | v as u64)) {
+                let mut u = self.ubound(pk, b, *f, depth - 1);
+                if u.is_some() && self.below(v, *f) {
+                    u = Some(u.unwrap().max(1) - 1);
+                }
+                if u.is_some() && (best.is_none() || u.unwrap() < best.unwrap()) {
+                    best = u;
                 }
             }
         }
@@ -7865,7 +8081,7 @@ extend Opt {
     }
 
     // Whether `x <u y` holds in the scope (`rel`).
-    fn below(self: &Self, x: Value, y: Value) bool {
+    const fn below(self: &Self, x: Value, y: Value) bool {
         return switch self.rel.get(&rel_key(x, y)) {
             Some(r) => *r != 0,
             None => false,
@@ -7917,7 +8133,7 @@ extend Opt {
 
     // Whether `u <=u y` holds in the scope: `u` is `y`, the order facts give it, or `y` is a value `u` is at
     // most (`note_le`).
-    fn known_le(self: &Self, u: Value, y: Value) bool {
+    const fn known_le(self: &Self, u: Value, y: Value) bool {
         if u == y {
             return true;
         }
@@ -8650,7 +8866,7 @@ extend Opt {
 
     // A value from before join block `j` that `a` is at most as a signed one: `a` itself, else the value a counter
     // down `a` is stays at most (`SHV_KEY`); VNONE for none.
-    fn sle_first(self: &Self, b: &Body, j: u32, a: Value) Value {
+    const fn sle_first(self: &Self, b: &Body, j: u32, a: Value) Value {
         if a == VNONE || (a & VFLAG) != 0 || int_bits(b, a).is_some() {
             return VNONE;
         }
@@ -8922,7 +9138,7 @@ extend Opt {
     // (`p`) at most: on a back edge its test `a <=u w` (or `a <u w`), or the argument is `p`; on an edge from
     // outside the argument is 0, `w`, or a value the facts in scope keep at most `w`. VNONE when none (a
     // rotated loop's `while i <= len - 128`).
-    fn edge_le(self: &mut Self, b: &Body, h: u32, q: u32, p: Value) Value {
+    const fn edge_le(self: &mut Self, b: &Body, h: u32, q: u32, p: Value) Value {
         let mut w = VNONE;
         for pass in 0..2u32 {
             let mut pe = PredEdges::new(self, h);
@@ -8965,7 +9181,7 @@ extend Opt {
     // `LB_KEY` entry: the edge's test `a >=u c` (or `c <u a`), or on an edge from outside a constant or the
     // bound the facts in scope give it (`lbound`'s entry); `(0, 0)` when some edge gives none (a counter down
     // by 2 while `i >= 2`).
-    fn edge_floor(self: &mut Self, pk: &Package, b: &Body, h: u32, q: u32, p: Value) (u64, u32) {
+    const fn edge_floor(self: &mut Self, pk: &Package, b: &Body, h: u32, q: u32, p: Value) (u64, u32) {
         let mut best: (u64, u32) = (u64::MAX, 0);
         let mut pe = PredEdges::new(self, h);
         while pe.next(self, b, h) {
@@ -11747,13 +11963,14 @@ extend Opt {
     fn known_const(self: &Self, b: &Body, ty: u8, v: u64) Value {
         let t = iconst(ty, v & mask_of(type_bits(ty, 8)));
         let h = hash(t);
-        for m in 0..2u32 {
-            let found = switch ast::pick(m == 0, &self.pure, &self.made).get(&h) {
-                Some(x) => *x,
-                None => NONE,
-            };
-            if found != NONE && same(b.insts[found as usize], t) {
-                return found;
+        if let Some(x) = self.pure.get(&h) {
+            if same(b.insts[(*x) as usize], t) {
+                return *x;
+            }
+        }
+        if let Some(x) = self.made.get(&h) {
+            if same(b.insts[(*x) as usize], t) {
+                return *x;
             }
         }
         return NONE;
@@ -12460,7 +12677,7 @@ extend Opt {
                 self.exact_reciprocal(b, i);
             }
             // Two operands the branches in scope make equal: one of them twice (`x - y` is 0 where `x == y`).
-            if (t.op == O_SUB || t.op == O_XOR || t.op == O_AND || t.op == O_OR || t.op == O_ICMP) && t.a != t.b && !is_vec(
+            if self.eqs.len() != 0 && (t.op == O_SUB || t.op == O_XOR || t.op == O_AND || t.op == O_OR || t.op == O_ICMP) && t.a != t.b && !is_vec(
                 t.ty,
             ) && self.eqs.get(&eq_key(t.a, t.b)).is_some() {
                 let mut u = b.insts[i as usize];
@@ -12488,18 +12705,26 @@ extend Opt {
                 self.repl[i as usize] = r;
                 return true;
             }
-            self.invariant_sum(b, k, i);
-            if b.insts[i as usize].op == O_OR && (self.combine_loads(pk, b, k, i) || self.byte_perm(pk, b, i)) {
+            let sop = b.insts[i as usize].op;
+            if (sop == O_ADD || sop == O_SUB) && self.inner[k as usize] != NONE {
+                self.invariant_sum(b, k, i);
+            }
+            let sop2 = b.insts[i as usize].op;
+            if sop2 == O_OR && (self.combine_loads(pk, b, k, i) || self.byte_perm(pk, b, i)) {
                 return true;
             }
-            if b.insts[i as usize].op == O_OR && pk.bitrev && bit_reverse(pk, b, i) {
+            if sop2 == O_OR && pk.bitrev && bit_reverse(pk, b, i) {
                 let _ = self.number(pk, b, k, i);
                 return true;
             }
-            if b.insts[i as usize].op == O_SELECT {
+            if sop2 == O_SELECT {
                 nonzero_arm(b, i);
             }
-            if self.wide_trunc(b, k, i) {
+            if self.inner[k as usize] == NONE && (sop2 == O_SELECT || sop2 == O_ADD || sop2 == O_SUB || sop2 == O_AND || sop2 == O_OR || sop2 == O_XOR) && self.wide_trunc(
+                b,
+                k,
+                i,
+            ) {
                 return true;
             }
             if b.insts[i as usize].op == O_SELECT && self.sign_select(pk, b, k, i) {
@@ -12557,11 +12782,23 @@ extend Opt {
             )) || lop == O_OR && self.bit_set(pk, b, k, i) || lop == O_ICMP && self.srem_cmp(pk, b, k, i) {
                 return true;
             }
-            self.pow2(b, i);
-            self.shift_pair(pk, b, i);
-            self.add_pair(pk, b, i);
-            self.split_base(b, k, i);
-            if self.divide(pk, b, k, i) || self.rem_by_quotient(b, k, i) {
+            if lop == O_MUL || lop == O_UDIV || lop == O_UREM {
+                self.pow2(b, i);
+            }
+            let lop2 = b.insts[i as usize].op;
+            if lop2 == O_LSHR || lop2 == O_SHL || lop2 == O_ASHR {
+                self.shift_pair(pk, b, i);
+            } else if lop2 == O_ADD || lop2 == O_SUB {
+                self.add_pair(pk, b, i);
+            } else if lop2 == O_PTRADD && self.inner[k as usize] != NONE {
+                self.split_base(b, k, i);
+            }
+            let lop3 = b.insts[i as usize].op;
+            if lop3 >= O_SDIV && lop3 <= O_UREM && (self.divide(pk, b, k, i) || (lop3 == O_UREM || lop3 == O_SREM) && self.rem_by_quotient(
+                b,
+                k,
+                i,
+            )) {
                 return true;
             }
             return self.number(pk, b, k, i) || !same(b.insts[i as usize], t0);
@@ -15893,7 +16130,7 @@ extend Opt {
     // backend copies; a larger one when the callee neither writes nor keeps its parameter nor compares its
     // address (`Sym.wargs`, `Sym.esc`) and nothing writes the source during the call (`kept_source`). The
     // copy may then go. The call.
-    fn copied_args(self: &mut Self, pk: &Package, b: &mut Body, i: u32) Inst {
+    const fn copied_args(self: &mut Self, pk: &Package, b: &mut Body, i: u32) Inst {
         let t = b.insts[i as usize];
         let np = b.pool[t.b as usize].min(t.aux);
         for k in 0..np {
@@ -16251,10 +16488,6 @@ extend Opt {
     fn slot_writes(self: &mut Self, pk: &Package, b: &Body) {
         let ns = b.slots.len() + b.blocks[0].param_len as usize;
         let ni = b.insts.len();
-        fill(&mut self.sbase, ni, NONE);
-        self.soff.truncate(0);
-        self.soff.resize_default(ni);
-        fill(&mut self.sesc, ns, false);
         self.wr.truncate(0);
         // Without a slot or an aggregate parameter no value has private memory (`base`).
         let mut mem = b.slots.len() != 0;
@@ -16263,12 +16496,18 @@ extend Opt {
                 mem = mem || (b.pool[(b.sig + 3 + p) as usize] & AGG) != 0;
             }
         }
-        let nq = if mem {
-            self.order.len()
-        } else {
-            0
-        };
-        for q in 0..nq {
+        if !mem {
+            self.sbase.truncate(0);
+            self.soff.truncate(0);
+            fill(&mut self.sesc, ns, false);
+            fill(&mut self.wat, ns + 1, 0);
+            self.wl.truncate(0);
+            return;
+        }
+        fill(&mut self.sbase, ni, NONE);
+        fill(&mut self.soff, ni, 0i64);
+        fill(&mut self.sesc, ns, false);
+        for q in 0..self.order.len() {
             let k = self.order[q];
             let bk = b.blocks[k as usize];
             for i in bk.start..bk.start + bk.len {
@@ -16278,23 +16517,26 @@ extend Opt {
                     continue;
                 }
                 // A constant index too: a slot's address keeps its index (`simplify`).
-                let ix = if t.op == O_PTRADD && t.b != VNONE {
-                    int_bits(b, t.b)
-                } else {
-                    Option::<u64>::None
-                };
-                let at = if ix.is_some() {
-                    sign_extend(ix.unwrap(), type_bits(b.type_of(t.b), pk.ptr_bytes)) as i128 * scale_of(t)
-                } else {
-                    0i128
-                };
-                if t.op == O_PTRADD && (t.b == VNONE || ix.is_some() && at >= -0x80000000 && at <= 0x7FFFFFFF) && self.base(
-                    b,
-                    t.a,
-                ) != NONE {
-                    self.sbase[i as usize] = self.base(b, t.a);
-                    self.soff[i as usize] = self.base_off(t.a) + (t.c as i32) as i64 + at as i64;
-                    continue;
+                if t.op == O_PTRADD {
+                    let sb = self.base(b, t.a);
+                    if sb != NONE {
+                        if t.b == VNONE {
+                            self.sbase[i as usize] = sb;
+                            self.soff[i as usize] = self.base_off(t.a) + (t.c as i32) as i64;
+                            continue;
+                        }
+                        let ix = int_bits(b, t.b);
+                        if ix.is_some() {
+                            let at = sign_extend(ix.unwrap(), type_bits(b.type_of(t.b), pk.ptr_bytes)) as i128 * scale_of(
+                                t,
+                            );
+                            if at >= -0x80000000 && at <= 0x7FFFFFFF {
+                                self.sbase[i as usize] = sb;
+                                self.soff[i as usize] = self.base_off(t.a) + (t.c as i32) as i64 + at as i64;
+                                continue;
+                            }
+                        }
+                    }
                 }
                 let u0 = self.ops_at[i as usize];
                 for u in 0..self.ops_at[i as usize + 1] - u0 {
@@ -16717,7 +16959,7 @@ extend Opt {
     }
 
     // The value a load of `addr + off` of type `ty` reads in memory state `state`, VNONE when unknown.
-    fn recall(self: &Self, addr: u32, off: u32, ty: u8, state: u32) Value {
+    const fn recall(self: &Self, addr: u32, off: u32, ty: u8, state: u32) Value {
         let found = switch self.mem.get(&place_hash(addr, off, ty, state)) {
             Some(v) => *v,
             None => NONE,
@@ -16786,15 +17028,23 @@ extend Opt {
         let wb = self.read_bits(pk, b, i, t);
         let inside = wb & self.sbits & self.member(i);
         let n = self.recent.len();
+        let is_store = t.op == O_STORE;
+        let tlo = (t.c as i32) as i64;
+        let t_bytes = if is_store {
+            type_bytes(b.type_of(t.b), pk.ptr_bytes) as i64
+        } else {
+            0i64
+        };
         // Each entry is checked once; the carried ones join `recent` after the old ones.
         for r in 0..n {
             let p = self.places[self.recent[r] as usize];
             let mut to = NONE;
-            let tags: [usize; 2] = [0, tbaa_of(p.ty) as usize];
-            for g in tags {
-                if unsafe self.tbefore[g] == p.state && unsafe self.tstate[g] != p.state {
-                    to = unsafe self.tstate[g];
-                }
+            if self.tbefore[0] == p.state && self.tstate[0] != p.state {
+                to = self.tstate[0];
+            }
+            let g1 = tbaa_of(p.ty) as usize;
+            if g1 != 0 && unsafe self.tbefore[g1] == p.state && unsafe self.tstate[g1] != p.state {
+                to = unsafe self.tstate[g1];
             }
             if to == NONE {
                 continue;
@@ -16802,12 +17052,9 @@ extend Opt {
             let c = self.class(p.addr);
             let other_class = c < CL_MANY && (class_bit(c) & self.sbits) == 0 && (wb & class_bit(c)) == 0 && (inside & ~p.mem) == 0;
             let lo = (p.off as i32) as i64;
-            let tlo = (t.c as i32) as i64;
-            let other_bytes = t.op == O_STORE && t.a == p.addr && (tlo >= lo + type_bytes(p.ty, pk.ptr_bytes) as i64 || lo >= tlo + type_bytes(
-                b.type_of(t.b),
-                pk.ptr_bytes,
-            ) as i64);
-            let hi = lo + type_bytes(p.ty, pk.ptr_bytes) as i64;
+            let p_bytes = type_bytes(p.ty, pk.ptr_bytes) as i64;
+            let hi = lo + p_bytes;
+            let other_bytes = is_store && t.a == p.addr && (tlo >= hi || lo >= tlo + t_bytes);
             let apart = !other_class && !other_bytes && (t.op == O_CALL && self.call_apart(pk, b, i, t, p.addr, lo, hi) || self.slot_apart(
                 pk,
                 b,
@@ -16819,10 +17066,9 @@ extend Opt {
             ));
             if (other_class || other_bytes || apart) && self.recall(p.addr, p.off, p.ty, to) == VNONE {
                 self.remember(p.addr, p.off, p.ty, p.val, to, p.mem);
-            } else if t.op == O_STORE && t.a == p.addr && !other_bytes && self.tbefore[0] == p.state {
-                let tn = type_bytes(b.type_of(t.b), pk.ptr_bytes) as i64;
+            } else if is_store && t.a == p.addr && !other_bytes && self.tbefore[0] == p.state {
                 self.constant_rest(b, p, lo, tlo.max(lo).min(hi));
-                self.constant_rest(b, p, (tlo + tn).max(lo).min(hi), hi);
+                self.constant_rest(b, p, (tlo + t_bytes).max(lo).min(hi), hi);
             }
         }
     }
@@ -16841,11 +17087,15 @@ extend Opt {
         let sh = 8 * (lo - (p.off as i32) as i64) as u64;
         let v = self.constant(b, ty, kv.unwrap() >> sh & ~0u64 >> 64 - 8 * n as u64);
         let off = (lo as i32) as u32;
-        let tags: [usize; 2] = [0, tbaa_of(ty) as usize];
-        for g in tags {
-            let st = unsafe self.tstate[g];
-            if self.recall(p.addr, off, ty, st) == VNONE {
-                self.remember(p.addr, off, ty, v, st, p.mem);
+        let st0 = self.tstate[0];
+        if self.recall(p.addr, off, ty, st0) == VNONE {
+            self.remember(p.addr, off, ty, v, st0, p.mem);
+        }
+        let g1 = tbaa_of(ty) as usize;
+        if g1 != 0 {
+            let st1 = unsafe self.tstate[g1];
+            if st1 != st0 && self.recall(p.addr, off, ty, st1) == VNONE {
+                self.remember(p.addr, off, ty, v, st1, p.mem);
             }
         }
     }
@@ -16900,19 +17150,22 @@ extend Opt {
     fn slot_escapes(self: &mut Self, b: &Body) {
         let nb = b.blocks.len();
         let ni = b.insts.len();
-        fill(&mut self.sl_at, ni, 0);
-        fill(&mut self.sl_in, nb, 0);
         // A use that escapes here escapes in `privates` (which also counts volatile accesses): with no slot
-        // of those escaped, every set stays empty.
+        // of those escaped, every set stays empty (`slot_apart` treats `i >= sl_at.len()` as 0).
         let mut any = false;
         for s in 0..self.pesc.len().min(64) {
-            any = any || self.pesc[s];
+            if self.pesc[s] {
+                any = true;
+                break;
+            }
         }
         if !any {
+            self.sl_at.truncate(0);
+            self.sl_in.truncate(0);
             return;
         }
-        let mut bout = replace(&mut self.sl_bout, Vector::<u64>::new());
-        fill(&mut bout, nb, 0);
+        fill(&mut self.sl_at, ni, 0);
+        fill(&mut self.sl_in, nb, 0);
         let mut bgen = replace(&mut self.sl_bgen, Vector::<u64>::new());
         fill(&mut bgen, nb, 0);
         for k in 0..nb {
@@ -16920,14 +17173,19 @@ extend Opt {
             for i in bk.start..bk.start + bk.len {
                 let t = b.insts[i as usize];
                 let mut e: u64 = 0;
-                for u in self.ops_at[i as usize]..self.ops_at[i as usize + 1] {
+                let u0 = self.ops_at[i as usize];
+                let u1 = self.ops_at[i as usize + 1];
+                for u in u0..u1 {
                     let v = self.ops[u as usize];
-                    let q = self.der_slot(b, v);
+                    if (v & (VPARAM | VFLAG)) != 0 || v as usize >= ni {
+                        continue;
+                    }
+                    let q = self.pder[v as usize];
                     if q >= 64 {
                         continue;
                     }
-                    let addr = (t.op == O_LOAD || t.op == O_STORE || t.op == O_PTRADD) && u == self.ops_at[i as usize] && v == t.a;
-                    let mem = (t.op == O_MEMCPY && u < self.ops_at[i as usize] + 2 || t.op == O_MEMSET && u == self.ops_at[i as usize]) && (v == t.a || v == t.b && t.op == O_MEMCPY);
+                    let addr = (t.op == O_LOAD || t.op == O_STORE || t.op == O_PTRADD) && u == u0 && v == t.a;
+                    let mem = (t.op == O_MEMCPY && u < u0 + 2 || t.op == O_MEMSET && u == u0) && (v == t.a || v == t.b && t.op == O_MEMCPY);
                     if !addr && !mem {
                         e |= 1u64 << q as u64;
                     }
@@ -16936,31 +17194,27 @@ extend Opt {
                 self.sl_at[i as usize] = e;
             }
         }
-        // A worklist of blocks whose entry set grew (each at most 64 times).
-        let mut work = replace(&mut self.sl_work, Vector::<u32>::new());
-        work.truncate(0);
-        let mut queued = replace(&mut self.sl_queued, Vector::<bool>::new());
-        fill(&mut queued, nb, true);
-        for k in 0..nb {
-            work.push(k as u32);
-        }
-        while work.len() != 0 {
-            let k = work.pop().unwrap() as usize;
-            queued[k] = false;
-            let out = self.sl_in[k] | bgen[k];
-            if out == bout[k] && k != 0 {
-                continue;
-            }
-            bout[k] = out;
-            for x in self.succ_at[k]..self.succ_at[k + 1] {
-                let s = self.succs[x as usize] as usize;
-                if (self.sl_in[s] | out) != self.sl_in[s] {
-                    self.sl_in[s] |= out;
-                    if !queued[s] {
-                        queued[s] = true;
-                        work.push(s as u32);
+        // Forward RPO sweep: acyclic graphs converge in 1 pass, reducible loops in 2.
+        let n = self.order.len();
+        for _ in 0..nb + 1 {
+            let mut changed = false;
+            for q in 0..n {
+                let k = self.order[q] as usize;
+                let out = self.sl_in[k] | bgen[k];
+                if out == 0 {
+                    continue;
+                }
+                for x in self.succ_at[k]..self.succ_at[k + 1] {
+                    let s = self.succs[x as usize] as usize;
+                    let nxt = self.sl_in[s] | out;
+                    if nxt != self.sl_in[s] {
+                        self.sl_in[s] = nxt;
+                        changed = true;
                     }
                 }
+            }
+            if !changed {
+                break;
             }
         }
         // Per instruction, the escapes before it: its block's entry set and those of the instructions before
@@ -16974,10 +17228,7 @@ extend Opt {
                 acc |= e;
             }
         }
-        self.sl_bout = bout;
         self.sl_bgen = bgen;
-        self.sl_work = work;
-        self.sl_queued = queued;
     }
 
     const fn arg_span_apart(pk: &Package, b: &Body, sy: Sym, base: Value, off: i64, lo: i64, hi: i64, k: u32, v: Value) bool {
@@ -17093,6 +17344,9 @@ extend Opt {
     // whose blocks do not define its operands (and, for a load, write no memory); with `one`, of the
     // innermost loop only. Whether it moved.
     fn hoist(self: &mut Self, pk: &Package, b: &Body, k: u32, i: u32, load: bool, kept: bool, one: bool) bool {
+        if self.inner[k as usize] == NONE {
+            return false;
+        }
         let t = b.insts[i as usize];
         // A constant leaves its loops too: the backends rebuild one that one instruction makes at each use
         // and keep the others in a register (a 64-bit integer on arm64, a float, a wide constant). A slot's
@@ -17481,16 +17735,30 @@ extend Opt {
         while self.work.len() != 0 {
             let x = self.work.pop().unwrap();
             if x as usize < ni {
-                lv::uses(b, b.insts[x as usize], &mut self.uses);
-                for u in 0..self.uses.len() {
-                    let v = self.uses[u];
-                    self.mark(
-                        if (v & VPARAM) != 0 {
-                            ni as u32 + (v & ~VPARAM)
-                        } else {
-                            v & ~VFLAG
-                        },
-                    );
+                let t = b.insts[x as usize];
+                let m = lv::op_use_mask(t.op);
+                if (m & lv::U_A) != 0 && t.a != VNONE {
+                    let v = t.a;
+                    self.mark(ast::pick((v & VPARAM) != 0, ni as u32 + (v & ~VPARAM), v & ~VFLAG));
+                }
+                if (m & lv::U_B) != 0 && t.b != VNONE {
+                    let v = t.b;
+                    self.mark(ast::pick((v & VPARAM) != 0, ni as u32 + (v & ~VPARAM), v & ~VFLAG));
+                }
+                if (m & lv::U_C) != 0 && t.c != VNONE {
+                    let v = t.c;
+                    self.mark(ast::pick((v & VPARAM) != 0, ni as u32 + (v & ~VPARAM), v & ~VFLAG));
+                }
+                if (m & lv::U_POOL) != 0 {
+                    let (s, n) = if t.op == O_CALL || t.op == O_CALLIND {
+                        (t.c as usize, t.aux as usize)
+                    } else {
+                        (t.a as usize, t.b as usize)
+                    };
+                    for q in s..s + n {
+                        let v = b.pool[q];
+                        self.mark(ast::pick((v & VPARAM) != 0, ni as u32 + (v & ~VPARAM), v & ~VFLAG));
+                    }
                 }
                 continue;
             }
@@ -17879,44 +18147,80 @@ extend Opt {
         return self.suse.len() != 0 && self.path_dead(b);
     }
 
+    // `slot_reads` of one operand `v` of instruction `i` (`t`).
+    @always_inline
+    fn slot_read_val(self: &mut Self, pk: &Package, b: &Body, k: u32, at: u32, i: u32, t: Inst, v: Value) {
+        if (v & (VPARAM | VFLAG)) != 0 {
+            return;
+        }
+        let d = b.insts[v as usize].op;
+        if d != O_SLOTADDR && d != O_PTRADD {
+            return;
+        }
+        // An offset from a parameter or from another instruction's result is no slot's address.
+        let r = b.insts[v as usize].a;
+        if d == O_PTRADD && ((r & (VPARAM | VFLAG)) != 0 || b.insts[r as usize].op != O_SLOTADDR && b.insts[r as usize].op != O_PTRADD) {
+            return;
+        }
+        if d == O_SLOTADDR {
+            let into = (t.op == O_STORE || t.op == O_MEMSET || t.op == O_MEMCPY) && t.a == v && t.b != v && (t.op == O_STORE || t.c != v);
+            if !into {
+                self.sread[r as usize] = true;
+            }
+        }
+        if at == SU_LISTED {
+            return;
+        }
+        let (s, off, exact) = if d == O_SLOTADDR {
+            (r, 0i64, true)
+        } else {
+            slot_at(pk, b, v)
+        };
+        if s != NONE && self.strk[s as usize] {
+            self.slot_use(pk, b, k, at, i, v, s, off, exact);
+        }
+    }
+
     // `slot_reads` of instruction `i`, at place `at` of block `k` (`SlotUse.at`; NONE: it has no place;
     // SU_LISTED: another visit places it), unless the walk replaced it.
+    @always_inline
     fn slot_reads_of(self: &mut Self, pk: &Package, b: &Body, k: u32, at: u32, i: u32) {
-        let t = b.insts[i as usize];
         if self.repl[i as usize] != VNONE || i as usize < self.sskip.len() && self.sskip[i as usize] {
             return;
         }
-        lv::uses_edges(b, t, &mut self.uses);
-        for u in 0..self.uses.len() {
-            let v = self.uses[u];
-            if (v & (VPARAM | VFLAG)) != 0 {
-                continue;
-            }
-            let d = b.insts[v as usize].op;
-            if d != O_SLOTADDR && d != O_PTRADD {
-                continue;
-            }
-            // An offset from a parameter or from another instruction's result is no slot's address.
-            let r = b.insts[v as usize].a;
-            if d == O_PTRADD && ((r & (VPARAM | VFLAG)) != 0 || b.insts[r as usize].op != O_SLOTADDR && b.insts[r as usize].op != O_PTRADD) {
-                continue;
-            }
-            if d == O_SLOTADDR {
-                let into = (t.op == O_STORE || t.op == O_MEMSET || t.op == O_MEMCPY) && t.a == v && t.b != v && (t.op == O_STORE || t.c != v);
-                if !into {
-                    self.sread[b.insts[v as usize].a as usize] = true;
-                }
-            }
-            if at == SU_LISTED {
-                continue;
-            }
-            let (s, off, exact) = if d == O_SLOTADDR {
-                (r, 0i64, true)
+        let t = b.insts[i as usize];
+        let m = lv::op_use_mask(t.op);
+        if m == 0 {
+            return;
+        }
+        if (m & lv::U_A) != 0 && t.a != VNONE {
+            self.slot_read_val(pk, b, k, at, i, t, t.a);
+        }
+        if (m & lv::U_B) != 0 && t.b != VNONE {
+            self.slot_read_val(pk, b, k, at, i, t, t.b);
+        }
+        if (m & lv::U_C) != 0 && t.c != VNONE {
+            self.slot_read_val(pk, b, k, at, i, t, t.c);
+        }
+        if (m & lv::U_POOL) != 0 {
+            let (s, n) = if t.op == O_CALL || t.op == O_CALLIND {
+                (t.c as usize, t.aux as usize)
             } else {
-                slot_at(pk, b, v)
+                (t.a as usize, t.b as usize)
             };
-            if s != NONE && self.strk[s as usize] {
-                self.slot_use(pk, b, k, at, i, v, s, off, exact);
+            for q in s..s + n {
+                self.slot_read_val(pk, b, k, at, i, t, b.pool[q]);
+            }
+        }
+        if (m & lv::U_EDGE) != 0 {
+            let nec = edge_count(t);
+            for e in 0..nec {
+                let ed = edge_of(b, t, e);
+                let na = b.edge_nargs(ed) as usize;
+                let s = ed as usize + 2;
+                for q in s..s + na {
+                    self.slot_read_val(pk, b, k, at, i, t, b.pool[q]);
+                }
             }
         }
     }
@@ -20137,6 +20441,7 @@ const fn cells_any(v: &Vector<u64>, at: usize, c0: u32, c1: u32) bool {
     return any;
 }
 
+@always_inline
 const fn droppable(t: Inst) bool {
     let code = (t.aux & VOP_CODE) as u32;
     let cmp = code >= core::OP_SIMD + core::SIMD_CMP_EQ as u32 && code <= core::OP_SIMD + core::SIMD_CMP_GE as u32;

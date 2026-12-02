@@ -483,11 +483,19 @@ fn discharge_obligations(p: &mut loader::Package, n: usize, dup_done: bool, dup_
     starts.resize_default(n);
     loop {
         let mut ends = Vector::<u32>::new();
+        let mut any_obs = false;
         for i in 0..n {
-            ends.push((unsafe p.modules[i].ast.get_ref().proj_obs).len() as u32);
+            let e = (unsafe p.modules[i].ast.get_ref().proj_obs).len() as u32;
+            if e > starts[i] {
+                any_obs = true;
+            }
+            ends.push(e);
         }
         let mut grew = false;
         for i in 0..n {
+            if !any_obs && (unsafe p.modules[i].ast.get_ref().frame_uses).len() == 0 {
+                continue;
+            }
             let pkg = p as *mut loader::Package;
             let m = &mut p.modules[i];
             let src = m.source.as_str().ptr() as *const char;
@@ -496,7 +504,9 @@ fn discharge_obligations(p: &mut loader::Package, n: usize, dup_done: bool, dup_
             if t.discharge_foreign_obligations(starts.as_ptr()) {
                 grew = true;
             }
-            t.discharge_conformance_obligations(starts.as_ptr(), ends.as_ptr());
+            if any_obs {
+                t.discharge_conformance_obligations(starts.as_ptr(), ends.as_ptr());
+            }
             if t.has_errors() {
                 t.errors.finalize(unsafe str::from_raw(src as *const u8, len), &p.modules[i].file);
                 t.log_errors();
@@ -4812,7 +4822,7 @@ pub(package) fn cemit_package(
         reach_roots(p, &g, live, testing, &mut rf);
         // A call of an inline candidate splices its body: with the inliner on, the call alone does
         // not make the callee emitted (`InstGraph::reach`).
-        let st = if stdlib::env_is("SC_INLINE", "0") {
+        let st = if stdlib::env_is("SC_INLINE", "0") || p.native && p.lir_opt && inls.vec_bodies.len() == 0 {
             null
         } else {
             (&inls) as *const inl::InlineStore
@@ -5395,8 +5405,11 @@ pub(package) fn cemit_package(
                 wcur += 1;
                 {
                     let jd = cem.demand.at(j).def;
-                    let jsubs = mbe::subs_copy(&cem.demand.at(j).subs);
-                    cemit_inst_asserts(p, &mut cem.mg, jd, &jsubs, dkj, &mut sa_seen);
+                    let af = &(unsafe &*p.module_ast_const(jd.module)).assert_fns;
+                    if af.len() != 0 && af.contains(&jd.node) {
+                        let jsubs = mbe::subs_copy(&cem.demand.at(j).subs);
+                        cemit_inst_asserts(p, &mut cem.mg, jd, &jsubs, dkj, &mut sa_seen);
+                    }
                 }
                 {
                     let o = dsh.index_mut(scur);

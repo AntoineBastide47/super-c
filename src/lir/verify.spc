@@ -937,7 +937,15 @@ extend Verifier {
 }
 
 // Per form, whether its operand `a` (bit 1) or `b` (bit 2) is a value; a byte indexes the 256 entries.
-const OPS: [u8; 256] = operand_bits();
+const FORM_OPS: [u8; 256] = operand_bits();
+
+pub(package) const U_A: u8 = 1;
+pub(package) const U_B: u8 = 2;
+pub(package) const U_C: u8 = 4;
+pub(package) const U_POOL: u8 = 8;
+pub(package) const U_EDGE: u8 = 16;
+
+const OP_USES: [u8; 256] = op_use_table();
 
 const fn operand_bits() [u8; 256] {
     let mut t = [0u8; 256];
@@ -972,63 +980,122 @@ const fn operand_bits() [u8; 256] {
     return t;
 }
 
+const fn op_use_table() [u8; 256] {
+    let forms = operand_bits();
+    let ops: []OpInfo = OPS;
+    let mut t = [0u8; 256];
+    for op in 0..ops.len() {
+        let f = ops[op].form;
+        let mut m = unsafe forms[f as usize];
+        if operand_c(f) {
+            m |= U_C;
+        }
+        if f == F_CALL || f == F_CALLIND || f == F_VOP || f == F_ASM {
+            m |= U_POOL;
+        }
+        if op as u8 == O_JMP || op as u8 == O_BR || op as u8 == O_SWITCH {
+            m |= U_EDGE;
+        }
+        unsafe {
+            t[op] = m;
+        }
+    }
+    return t;
+}
+
+/// Packed operand-use flags (`U_*`) for opcode `op`: one unchecked table byte.
+@always_inline
+pub(package) const fn op_use_mask(op: u8) u8 {
+    return unsafe OP_USES[op as usize];
+}
+
 /// Whether operand `a` of form `f` is a value.
 pub(package) const fn operand_a(f: u8) bool {
-    return (unsafe OPS[f as usize] & 1) != 0;
+    return (unsafe FORM_OPS[f as usize] & 1) != 0;
 }
 
 /// Whether operand `b` of form `f` is a value (VNONE allowed where optional).
 pub(package) const fn operand_b(f: u8) bool {
-    return (unsafe OPS[f as usize] & 2) != 0;
+    return (unsafe FORM_OPS[f as usize] & 2) != 0;
 }
 
 /// The values instruction `t` of `b` uses into `out`: its operands, a call's arguments, a vector operation's
 /// or an assembly statement's operands; not its edges' arguments.
+@always_inline
 pub(package) fn uses(b: &Body, t: Inst, out: &mut Vector<Value>) {
     out.truncate(0);
     uses_into(b, t, out);
 }
 
 /// `uses`, then the arguments of each edge of terminator `t`.
+@always_inline
 pub(package) fn uses_edges(b: &Body, t: Inst, out: &mut Vector<Value>) {
-    uses(b, t, out);
-    for k in 0..edge_count(t) {
-        let e = edge_of(b, t, k);
-        for x in 0..b.edge_nargs(e) {
-            out.push(b.edge_arg(e, x));
-        }
+    out.truncate(0);
+    let m = op_use_mask(t.op);
+    if (m & U_A) != 0 && t.a != VNONE {
+        out.push(t.a);
+    }
+    if (m & U_B) != 0 && t.b != VNONE {
+        out.push(t.b);
+    }
+    if (m & U_C) != 0 && t.c != VNONE {
+        out.push(t.c);
+    }
+    if (m & U_POOL) != 0 {
+        pool_uses(b, t, out);
+    }
+    if (m & U_EDGE) != 0 {
+        edge_uses(b, t, out);
     }
 }
 
 /// `uses`, appended to `out`. Inline: the passes over a body call it per instruction.
 @always_inline
 pub(package) fn uses_into(b: &Body, t: Inst, out: &mut Vector<Value>) {
-    let f = op_info(t.op).form;
-    if operand_a(f) && t.a != VNONE {
+    let m = op_use_mask(t.op);
+    if (m & U_A) != 0 && t.a != VNONE {
         out.push(t.a);
     }
-    if operand_b(f) && t.b != VNONE {
+    if (m & U_B) != 0 && t.b != VNONE {
         out.push(t.b);
     }
-    if operand_c(f) && t.c != VNONE {
+    if (m & U_C) != 0 && t.c != VNONE {
         out.push(t.c);
     }
-    if f == F_CALL || f == F_CALLIND || f == F_VOP || f == F_ASM {
-        pool_uses(b, t, f, out);
+    if (m & U_POOL) != 0 {
+        pool_uses(b, t, out);
     }
 }
 
-// `uses_into` of the operands in the pool of `t` (form `f`): a call's arguments, a vector operation's or an
+// `uses_into` of the operands in the pool of `t`: a call's arguments, a vector operation's or an
 // assembly statement's operands. Apart, so the common path saves no registers for its loops.
 @noinline
-fn pool_uses(b: &Body, t: Inst, f: u8, out: &mut Vector<Value>) {
-    if f == F_CALL || f == F_CALLIND {
-        for q in 0..t.aux as u32 {
-            out.push(b.pool[(t.c + q) as usize]);
+fn pool_uses(b: &Body, t: Inst, out: &mut Vector<Value>) {
+    if t.op == O_CALL || t.op == O_CALLIND {
+        let s = t.c as usize;
+        let n = t.aux as usize;
+        if n != 0 {
+            out.extend_from_slice(b.pool[s..s + n]);
         }
     } else {
-        for q in 0..t.b {
-            out.push(b.pool[(t.a + q) as usize]);
+        let s = t.a as usize;
+        let n = t.b as usize;
+        if n != 0 {
+            out.extend_from_slice(b.pool[s..s + n]);
+        }
+    }
+}
+
+// Edge arguments of terminator `t`, appended to `out`. Apart from the hot path of `uses_edges`.
+@noinline
+fn edge_uses(b: &Body, t: Inst, out: &mut Vector<Value>) {
+    let n = edge_count(t);
+    for k in 0..n {
+        let e = edge_of(b, t, k);
+        let na = b.edge_nargs(e) as usize;
+        if na != 0 {
+            let s = e as usize + 2;
+            out.extend_from_slice(b.pool[s..s + na]);
         }
     }
 }

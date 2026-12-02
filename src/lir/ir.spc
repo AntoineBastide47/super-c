@@ -942,12 +942,8 @@ pub(package) const fn dom_meet(idom: &Vector<u32>, num: &Vector<u32>, a0: u32, c
 }
 
 /// `v` as `n` copies of `x`, its buffer reused.
-pub(package) fn fill<T: Clone + Default + Eq>(v: &mut Vector<T>, n: usize, x: T) {
-    v.truncate(0);
-    v.resize_default(n);
-    if x != T::default() {
-        v.as_mut_slice().fill(x);
-    }
+pub(package) fn fill<T: Copy>(v: &mut Vector<T>, n: usize, x: T) {
+    v.assign_fill(n, x);
 }
 
 /// The slots up to which a map a pass clears per body or per walk keeps its storage (`Map::clear_keeping`):

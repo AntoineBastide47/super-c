@@ -1665,31 +1665,37 @@ fn lk_report() {
     }
 }
 
+// First-time probe of SC_LEAK_CHECK; kept out of line from `lk_on`.
+@noinline
+fn lk_init() i32 {
+    let e = unsafe c_getenv("SC_LEAK_CHECK");
+    let mut st: i32 = 1;
+    if e != null && (unsafe e[0]) as u8 != 0 && (unsafe e[0]) as u8 != b'0' {
+        st = if (unsafe e[0]) as u8 == b'f' || (unsafe e[0]) as u8 == b'F' {
+            3
+        } else {
+            2
+        };
+    }
+    if st >= 2 && !lk_made() {
+        st = 1; // no memory for the table: no tracking
+    }
+    // One probe wins the move out of the unprobed state, so the exit report is registered once.
+    if unsafe atomic_cas_i32(&mut LK_STATE, 0, st, false, RELAXED, RELAXED) {
+        if st >= 2 {
+            unsafe c_atexit(lk_report);
+        }
+        return st;
+    }
+    return lk_get();
+}
+
 // Whether tracking is on, probing SC_LEAK_CHECK the first time.
+@always_inline
 fn lk_on() bool {
     let mut cur = lk_get();
     if cur == 0 {
-        let e = unsafe c_getenv("SC_LEAK_CHECK");
-        let mut st: i32 = 1;
-        if e != null && (unsafe e[0]) as u8 != 0 && (unsafe e[0]) as u8 != b'0' {
-            st = if (unsafe e[0]) as u8 == b'f' || (unsafe e[0]) as u8 == b'F' {
-                3
-            } else {
-                2
-            };
-        }
-        if st >= 2 && !lk_made() {
-            st = 1; // no memory for the table: no tracking
-        }
-        // One probe wins the move out of the unprobed state, so the exit report is registered once.
-        if unsafe atomic_cas_i32(&mut LK_STATE, 0, st, false, RELAXED, RELAXED) {
-            if st >= 2 {
-                unsafe c_atexit(lk_report);
-            }
-            cur = st;
-        } else {
-            cur = lk_get();
-        }
+        cur = lk_init();
     }
     // The state is relaxed: the table's own load makes its pages visible to this thread.
     return cur >= 2 && unsafe atomic_load_usize(&mut LK_TABLE, ACQUIRE) != 0;
@@ -1808,6 +1814,7 @@ fn lk_insert(s: *mut LkShard, e: LkEnt) bool {
 }
 
 // Record new block `p` of `n` bytes allocated at `site`.
+@noinline
 fn lk_track(p: *mut void, n: usize, site: *mut void, aligned: u32) {
     if p == null || !lk_on() {
         return;
@@ -1833,11 +1840,15 @@ unsafe fn lk_malloc(n: usize) *mut void {
     let site = return_address();
     let q = lk_cache_take(n);
     if q != null {
-        lk_track(q, n, site, 0);
+        if lk_on() {
+            lk_track(q, n, site, 0);
+        }
         return q;
     }
     let p = unsafe c_malloc(n);
-    lk_track(p, n, site, 0);
+    if lk_on() {
+        lk_track(p, n, site, 0);
+    }
     return p;
 }
 
@@ -1984,6 +1995,7 @@ unsafe fn lk_realloc(p: *mut void, n: usize) *mut void {
 
 // Unrecord block `p` freed at `site`, reporting a double free. True when the caller must not release the
 // block: the freed history holds it, or it was freed before.
+@noinline
 fn lk_untrack(p: *mut void, site: *mut void) bool {
     if p == null || !lk_on() {
         return false;
@@ -2069,6 +2081,7 @@ unsafe fn lk_free_sized(p: *mut void, n: usize) {
 }
 
 // Report a free of tracked block `p` whose owner sizes it `n` bytes, more than recorded for it.
+@noinline
 fn lk_size_check(p: *mut void, n: usize, site: *mut void) {
     let s = lk_shard_for(p);
     lk_acquire(s);
@@ -2148,7 +2161,7 @@ const fn lk_class_up(n0: usize) usize {
     }
     let e = 8 * sizeof(usize) - 1 - (n - 1).leading_zeros();
     let q = 1usize << e - 2;
-    return 64 + (e - 10) * 4 + (n - (1usize << e) + q - 1) / q - 1;
+    return 64 + (e - 10) * 4 + (n - (1usize << e) + q - 1 >> e - 2) - 1;
 }
 
 // The largest class whose size is at most `s` (16 to LK_CACHE_MAX).
@@ -2165,7 +2178,18 @@ const fn lk_class_down(s: usize) usize {
     return 64 + (e - 10) * 4 + idx - 1;
 }
 
+@noinline
+fn lk_cache_double_free(p: *mut void, n: usize) {
+    put("== super-c double free: ");
+    put_hex(p as u64);
+    put(" (");
+    put_dec(n as u64);
+    put(" byte(s)) is already free ==\n");
+    unsafe c_abort();
+}
+
 // A cached block for a request of `n` bytes, removed from the cache; null for none.
+@always_inline
 fn lk_cache_take(n: usize) *mut void {
     let c = unsafe LK_CACHE;
     if c == null || n > LK_CACHE_MAX || unsafe atomic_load_i32(&LK_CACHE_HELD, RELAXED) != 0 {
@@ -2184,18 +2208,14 @@ fn lk_cache_take(n: usize) *mut void {
 
 // Keep block `p` of `n` bytes in this thread's cache. False when the block is outside the classes, the
 // cache is full or held, or the thread has no cache.
+@always_inline
 fn lk_cache_give(p: *mut void, n: usize) bool {
     if n < 16 || n > LK_CACHE_MAX || unsafe atomic_load_i32(&LK_CACHE_HELD, RELAXED) != 0 {
         return false;
     }
     let mark = p as usize ^ LK_CACHE_MARK;
     if unsafe *(p as *mut usize + 1) == mark {
-        put("== super-c double free: ");
-        put_hex(p as u64);
-        put(" (");
-        put_dec(n as u64);
-        put(" byte(s)) is already free ==\n");
-        unsafe c_abort();
+        lk_cache_double_free(p, n);
     }
     let mut c = unsafe LK_CACHE;
     if c == null {

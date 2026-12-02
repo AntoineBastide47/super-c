@@ -1034,6 +1034,7 @@ pub(package) struct Core {
     // (`jbad`); `stubbing` while the late stubs are emitted.
     pub(package) jneed: Vector<u32>,
     jat: Vector<u32>,
+    jmask: Vector<u64>,
     jpool: Vector<u32>,
     jcnt: Vector<u32>,
     jlast: Vector<u32>,
@@ -1129,6 +1130,7 @@ pub(package) struct Core {
     pub(package) csave: Vector<u8>,
     pub(package) csown: Vector<u32>,
     pub(package) crelay: Vector<bool>,
+    pub(package) cother: Vector<u32>,
     pub(package) remat: Vector<u64>,
     pub(package) kcon: Vector<(u32, u32, u32)>,
     pub(package) kwords: Vector<u64>,
@@ -1508,8 +1510,9 @@ extend Core {
 
     // Whether the current instruction reads value `x`.
     pub(package) const fn read_now(self: &Self, x: u32) bool {
-        for k in 0..self.uses.len() {
-            if self.vx(self.uses[k]) == x {
+        let us = self.lv.uses_of(self.cur);
+        for k in 0..us.len() {
+            if self.vx(us[k]) == x {
                 return true;
             }
         }
@@ -1600,9 +1603,10 @@ extend Core {
                 return false;
             }
         }
+        let us = self.lv.uses_of(i);
         let mut n: u32 = 0;
-        for k in 0..self.uses.len() {
-            n += (self.uses[k] == v) as u32;
+        for k in 0..us.len() {
+            n += (us[k] == v) as u32;
         }
         return n == 1;
     }
@@ -2197,6 +2201,22 @@ extend Core {
         return self.crosses_in(x, &self.cpre, &self.cpos);
     }
 
+    const fn home_dead_check(self: &Self, b: &Body, o: u32, k: u32, pk: u32, z: u32) bool {
+        let d = self.lv.def_blk[z as usize];
+        if d == NONE || self.lv.pos[d as usize] == NONE || self.lv.pos[d as usize] > self.pos || self.lv.end[z as usize] < self.pos {
+            return true;
+        }
+        for j in 0..b.edge_nargs(o) {
+            if self.vx(b.edge_arg(o, j)) == z {
+                return false;
+            }
+        }
+        if pk != NONE && self.lv.end[z as usize] >= pk && self.lv.live_in(b, z, k) {
+            return false;
+        }
+        return true;
+    }
+
     pub(package) fn home_dead_on(self: &Self, o: u32, px: u32) bool {
         let b = self.b();
         let k = b.edge_target(o);
@@ -2205,23 +2225,24 @@ extend Core {
             return false;
         }
         let r = self.pva(px).reg;
+        if !self.home_dead_check(b, o, k, pk, px) {
+            return false;
+        }
         let y = ast::pick((self.held & bit(r)) != 0, self.owner[r as usize], NONE);
-        for z in 0..self.va.len() as u32 {
-            let vz = self.va[z as usize];
-            if z != px && z != y && !(vz.home == H_FIXED && vz.reg == r) {
-                continue;
-            }
-            let d = self.lv.def_blk[z as usize];
-            if d == NONE || self.lv.pos[d as usize] == NONE || self.lv.pos[d as usize] > self.pos || self.lv.end[z as usize] < self.pos {
-                continue;
-            }
-            for j in 0..b.edge_nargs(o) {
-                if self.vx(b.edge_arg(o, j)) == z {
-                    return false;
+        if y != NONE && y != px && !self.home_dead_check(b, o, k, pk, y) {
+            return false;
+        }
+        if r as usize < self.lv.rhead.len() {
+            let mut s = self.lv.rhead[r as usize];
+            while s != NONE {
+                let z = self.lv.seg_x[s as usize];
+                if z != px && z != y {
+                    let vz = self.va[z as usize];
+                    if vz.home == H_FIXED && vz.reg == r && !self.home_dead_check(b, o, k, pk, z) {
+                        return false;
+                    }
                 }
-            }
-            if pk != NONE && self.lv.end[z as usize] >= pk && self.lv.live_in(b, z, k) {
-                return false;
+                s = self.lv.rnext[s as usize];
             }
         }
         return true;
@@ -2540,6 +2561,7 @@ extend Core {
         let nb = self.b().blocks.len();
         fill(&mut self.jneed, nb, NONE);
         fill(&mut self.jat, nb, NONE);
+        fill(&mut self.jmask, nb, 0);
         fill(&mut self.jcnt, nb, 0);
         fill(&mut self.jlast, nb, NONE);
         fill(&mut self.jbad, nb, false);
@@ -2582,23 +2604,48 @@ extend Core {
         }
         let p = self.lv.order[self.pos as usize];
         let ni = self.b().insts.len() as u32;
-        let first = self.jat[k as usize] == NONE;
-        if first {
-            self.jat[k as usize] = self.jpool.len() as u32;
-            for _ in 0..self.owner.len() {
-                self.jpool.push(NONE);
+        if self.jat[k as usize] == NONE {
+            let mut m: u64 = 0;
+            let mut h = self.held;
+            while h != 0 {
+                let r = h.trailing_zeros();
+                h &= h - 1;
+                let x = self.owner[r];
+                if x != NONE && x < ni && self.va[x as usize].home != H_FIXED && self.va[x as usize].reg == r as u8 {
+                    m |= 1u64 << r as u64;
+                }
             }
-        }
-        let at = self.jat[k as usize] as usize;
-        for r in 0..self.owner.len() {
-            let x = self.owner[r];
-            let keep = (self.held & bit(r as u8)) != 0 && x != NONE && x < ni && self.va[x as usize].home != H_FIXED && self.va[x as usize].reg == r as u8;
-            let y = ast::pick(keep, x, NONE);
-            self.jpool[at + r] = if first {
-                y
+            if m == 0 {
+                self.jat[k as usize] = NONE - 1;
+                self.jmask[k as usize] = 0;
             } else {
-                ast::pick(self.jpool[at + r] == y, y, NONE)
-            };
+                let at = self.jpool.len();
+                self.jat[k as usize] = at as u32;
+                self.jmask[k as usize] = m;
+                let nregs = self.owner.len();
+                self.jpool.resize_default(at + nregs);
+                let mut cur = m;
+                while cur != 0 {
+                    let r = cur.trailing_zeros();
+                    cur &= cur - 1;
+                    self.jpool[at + r] = self.owner[r];
+                }
+            }
+        } else {
+            let mut cur = self.jmask[k as usize];
+            if cur != 0 {
+                let at = self.jat[k as usize] as usize;
+                let mut keep: u64 = 0;
+                while cur != 0 {
+                    let r = cur.trailing_zeros();
+                    cur &= cur - 1;
+                    let x = self.owner[r];
+                    if (self.held & 1u64 << r as u64) != 0 && x != NONE && x < ni && self.va[x as usize].home != H_FIXED && self.va[x as usize].reg == r as u8 && self.jpool[at + r] == x {
+                        keep |= 1u64 << r as u64;
+                    }
+                }
+                self.jmask[k as usize] = keep;
+            }
         }
         if self.jlast[k as usize] != p {
             self.jlast[k as usize] = p;
@@ -2610,12 +2657,15 @@ extend Core {
     // predecessor branched into it (`jneed`, no stub), each instruction value they all left in one register,
     // live into the block, stays there.
     pub(package) fn join_in(self: &mut Self, q: u32, k: u32) {
-        let at = self.jat[k as usize];
-        if at == NONE || self.jbad[k as usize] || self.jcnt[k as usize] != self.jneed[k as usize] {
+        let mut m = self.jmask[k as usize];
+        if m == 0 || self.jbad[k as usize] || self.jcnt[k as usize] != self.jneed[k as usize] {
             return;
         }
-        for r in 0..self.owner.len() {
-            let x = self.jpool[at as usize + r];
+        let at = self.jat[k as usize] as usize;
+        while m != 0 {
+            let r = m.trailing_zeros();
+            m &= m - 1;
+            let x = self.jpool[at + r];
             // A register a segment opened since holds no temporary.
             if x == NONE || self.owner[r] != NONE || self.va[x as usize].reg != NOREG || (self.fixed_busy & bit(r as u8)) != 0 {
                 continue;
@@ -2766,7 +2816,7 @@ extend Core {
                 let s = self.lv.sin[j as usize];
                 let x = self.lv.seg_x[s as usize];
                 let va = self.va[x as usize];
-                if self.lv.seg_of(x, q) == s || va.home != H_FIXED || va.reg != self.seg_reg[s as usize] {
+                if self.lv.holds_at(s, q) || va.home != H_FIXED || va.reg != self.seg_reg[s as usize] {
                     continue;
                 }
                 if self.owner[va.reg as usize] == x {
@@ -3567,10 +3617,10 @@ pub(package) fn slot_layout(cr: &mut Core, out: u32, a16: []bool) u32 {
 
 /// Record uses of instruction `i` and (for terminators) its edge parameters on `cr`.
 pub(package) fn begin_uses(cr: &mut Core, i: u32) {
-    cr.uses.truncate(0);
-    cr.uses.extend_from_slice(cr.lv.uses_of(i));
-    for k in 0..cr.uses.len() {
-        let x = cr.vx(cr.uses[k]);
+    let a = cr.lv.ua[i as usize];
+    let end = a + cr.lv.un[i as usize];
+    for k in a..end {
+        let x = cr.vx(cr.lv.uv[k as usize]);
         cr.use_once(x);
     }
     let t = cr.b().insts[i as usize];

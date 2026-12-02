@@ -805,11 +805,14 @@ extend<const B: usize> Blaster<B> {
     // `x + y + cin` modulo 2^n.
     fn add(self: &mut Self, x: &Vector<u32>, y: &Vector<u32>, cin: u32, out: &mut Vector<u32>) {
         out.clear();
+        let n = x.len();
         let mut c = cin;
-        for i in 0..x.len() {
+        for i in 0..n {
             let s = self.xor2(x[i], y[i]);
             out.push(self.xor2(s, c));
-            c = self.maj(x[i], y[i], c);
+            if i + 1 < n {
+                c = self.maj(x[i], y[i], c);
+            }
         }
     }
 
@@ -857,14 +860,16 @@ extend<const B: usize> Blaster<B> {
         return lt;
     }
 
-    // `x < y` as two's-complement numbers: the unsigned order with the sign bits flipped.
+    // `x < y` as two's-complement numbers: the unsigned order with the sign bits flipped (zero clone).
     fn slt(self: &mut Self, x: &Vector<u32>, y: &Vector<u32>) u32 {
         let n = x.len();
-        let mut p = x.clone();
-        let mut q = y.clone();
-        p.set(n - 1, x[n - 1] ^ 1);
-        q.set(n - 1, y[n - 1] ^ 1);
-        return self.ult(&p, &q);
+        let mut lt = L_FALSE;
+        for i in 0..n - 1 {
+            let d = self.xor2(x[i], y[i]);
+            lt = self.mux(d, y[i], lt);
+        }
+        let d = self.xor2(x[n - 1] ^ 1, y[n - 1] ^ 1);
+        return self.mux(d, y[n - 1] ^ 1, lt);
     }
 
     fn eqv(self: &mut Self, x: &Vector<u32>, y: &Vector<u32>) u32 {
