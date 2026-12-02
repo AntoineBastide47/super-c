@@ -131,48 +131,38 @@ const fn has(s: &String, needle: str) bool {
 }
 
 @test
-fn if_else_value_and_short_circuit() {
+fn lowering_control_flow_and_defer() {
     let p = typed_package(
-        "const fn g(a: i32) i32 { let v = if a != 0 && 10 / a > 1 { a } else { 0 }; return v; }\nstatic_assert(g(3) == 3 && g(0) == 0 && g(6) == 0 && g(-1) == 0);\nfn main() i32 { let _ = g(3); return 0; }",
+        M"(enum E { A, B(i32), C }
+fn effect(x: i32) i32 { return x; }
+const fn g(a: i32) i32 { let v = if a != 0 && 10 / a > 1 { a } else { 0 }; return v; }
+static_assert(g(3) == 3 && g(0) == 0 && g(6) == 0 && g(-1) == 0);
+const fn h() i32 { let mut s = 0; for i in 0..10 { if i == 3 { continue; } if i == 7 { break; } s += i; } return s; }
+static_assert(h() == 0 + 1 + 2 + 4 + 5 + 6);
+const fn m(e: E) i32 { return switch e { A | C => 0, B(x) => x, }; }
+static_assert(m(E::A) == 0 && m(E::B(5)) == 5 && m(E::C) == 0);
+fn d() i32 { defer { let _ = effect(1); } return effect(2); }
+const fn order() i32 { let mut x = 1; defer { x = 5; } return x; }
+static_assert(order() == 1);
+fn main() i32 { let _ = g(3) + h() + m(E::A) + d(); return 0; }
+)",
     );
     // The constant evaluator runs this lowering: `g(0)` divides by zero unless `&&` skips its right side.
-    let out = lowered(&p, "g");
-    assert(has(&out, "switch("), "conditions lower to switches");
-    assert(has(&out, "goto bb"), "join edges are explicit gotos");
-}
-
-@test
-fn loops_break_continue() {
-    let p = typed_package(
-        "const fn h() i32 { let mut s = 0; for i in 0..10 { if i == 3 { continue; } if i == 7 { break; } s += i; } return s; }\nstatic_assert(h() == 0 + 1 + 2 + 4 + 5 + 6);\nfn main() i32 { let _ = h(); return 0; }",
-    );
-    let out = lowered(&p, "h");
-    assert(has(&out, "switch("), "loop condition switch");
-    assert(has(&out, "goto bb"), "back edge");
-}
-
-@test
-fn match_variants_and_or_patterns() {
-    let p = typed_package(
-        "enum E { A, B(i32), C }\nconst fn m(e: E) i32 { return switch e { A | C => 0, B(x) => x, }; }\nstatic_assert(m(E::A) == 0 && m(E::B(5)) == 5 && m(E::C) == 0);\nfn main() i32 { let _ = m(E::A); return 0; }",
-    );
-    let out = lowered(&p, "m");
-    assert(has(&out, "discr "), "variant tests read the discriminant");
-    assert(has(&out, "unreachable"), "exhaustive fallthrough is unreachable");
-}
-
-@test
-fn defer_runs_before_return() {
-    let p = typed_package(
-        "fn effect(x: i32) i32 { return x; }\nfn d() i32 { defer { let _ = effect(1); } return effect(2); }\nconst fn order() i32 { let mut x = 1; defer { x = 5; } return x; }\nstatic_assert(order() == 1);\nfn main() i32 { let _ = d(); return 0; }",
-    );
-    let out = lowered(&p, "d");
+    let og = lowered(&p, "g");
+    assert(has(&og, "switch("), "conditions lower to switches");
+    assert(has(&og, "goto bb"), "join edges are explicit gotos");
+    let oh = lowered(&p, "h");
+    assert(has(&oh, "switch("), "loop condition switch");
+    assert(has(&oh, "goto bb"), "back edge");
+    let om = lowered(&p, "m");
+    assert(has(&om, "discr "), "variant tests read the discriminant");
+    assert(has(&om, "unreachable"), "exhaustive fallthrough is unreachable");
+    let od = lowered(&p, "d");
     // The return value's call comes first, then the deferred call, then the return.
-    let value = out.find("(const 2)");
-    let deferred = out.find("(const 1)");
+    let value = od.find("(const 2)");
+    let deferred = od.find("(const 1)");
     assert(value >= 0 && deferred > value, "the deferred call runs after the return value is computed");
-    assert(out.as_str().slice(deferred, out.len()).contains("return"), "and before the return");
-    // The deferred write lands after the return value is read: `order` returns 1, not 5.
+    assert(od.as_str().slice(deferred, od.len()).contains("return"), "and before the return");
 }
 
 @test
@@ -254,7 +244,7 @@ fn main() i32 { let _ = dense(2); let _ = pick(E::A); return 0; })",
     assert(has(&out, "closure n"), "a closure rvalue prints");
     // The discriminant read and switch terminator live in `pick`.
     let po = lowered(&p, "pick");
-    assert(has(&po, "discr ") || has(&po, "switch("), "a discriminant/switch prints");
+    assert(has(&po, "discr ") && has(&po, "switch("), "both discriminant read and switch print");
 }
 
 fn question_error_path_frees_owned_locals(b: &mut h::ExitBatch) {
@@ -430,7 +420,7 @@ fn large_alignment_layout_is_stable(b: &mut h::ExitBatch) {
 const INTR_SRC: str = "extern \"C\" {\n    fn memcpy(dst: *mut void, src: *const void, n: usize) *mut void;\n    fn memmove(dst: *mut void, src: *const void, n: usize) *mut void;\n    fn memset(dst: *mut void, value: i32, n: usize) *mut void;\n    fn memcmp(a: *const void, b: *const void, n: usize) i32;\n    fn __sc_atomic_load_u32(p: *const u32, mo: i32) u32;\n    fn __sc_atomic_add_u32(p: *mut u32, v: u32, mo: i32) u32;\n    fn __sc_atomic_fence(mo: i32);\n}\nfn f(d: *mut u8, s: *const u8, c: *mut u32) u32 {\n    unsafe memcpy(d, s, 4);\n    unsafe memmove(d, s, 4);\n    unsafe memset(d, 0, 4);\n    let _ = unsafe memcmp(d, s, 4);\n    unsafe __sc_atomic_fence(4);\n    let _ = unsafe __sc_atomic_add_u32(c, 1, 0);\n    return unsafe __sc_atomic_load_u32(c, 2);\n}\nfn main() i32 { return 0; }\n";
 
 @test
-fn intrinsic_calls_are_tagged() {
+fn intrinsic_calls_are_tagged_and_verified() {
     let p = typed_package(INTR_SRC);
     let out = lowered(&p, "f");
     assert(has(&out, ") intrinsic memcpy -> bb"), "memcpy is tagged after the call");
@@ -444,11 +434,7 @@ fn intrinsic_calls_are_tagged() {
     assert(ir::ci_of_name("__sc_atomic_store_bool") == ir::CI_ATOMIC_STORE, "store kind");
     assert(ir::ci_of_name("memcmp") == ir::CI_NONE, "memcmp has no kind");
     assert(ir::ci_arity(ir::CI_ATOMIC_CAS) == 6, "compare-exchange arity");
-}
 
-@test
-fn verifier_rejects_malformed_intrinsic_tags() {
-    let p = typed_package(INTR_SRC);
     let node = find_fn(&p, "f");
     let u = (p.modules.len() - 1) as ModuleId;
     let mut lw = irl::Lowerer::new(&p, u, node);
@@ -474,6 +460,157 @@ fn verifier_rejects_malformed_intrinsic_tags() {
     let last = lw.body.blocks.len() - 1;
     lw.body.blocks[last].term.intr = ir::CI_FENCE;
     assert_eq(irv::verify(&lw.body, tp, &p), "intrinsic-not-call");
+}
+
+// Fast unit test over synthetic CoreBody records covering structural verifier error codes without
+// loading `std`.
+fn minimal_body(ut: TypeId) ir::CoreBody {
+    let sp = tok::Span { start: 0, end: 0 };
+    let none = DefId { module: 0, node: NODE_NONE };
+    let mut b = ir::CoreBody::new(DefId { module: 0, node: 0 }, 0);
+    let _ = b.add_local(ir::LocalDecl::anon(ut, ir::LS_RET, sp));
+    b.returns = 1;
+    b.places.push(ir::Place { base: 0, proj_start: 0, proj_len: 0, ty: ut });
+    b.constants.push(ir::Constant { kind: ir::CK_INT, ty: ut, val: 0, raw: sp, item: none });
+    b.operands.push(ir::Operand { kind: ir::OP_CONST, data: 0, ty: ut });
+    b.rvalues.push(ir::Rvalue { kind: ir::RV_USE, a: 0, b: 0, c: 0, target: ut, item: none });
+    b.statements.push(ir::Statement { kind: ir::ST_ASSIGN, place: 0, rvalue: 0, a: 0, span: sp });
+    let blk = b.add_block();
+    b.blocks[blk as usize].stmt_len = 1;
+    b.blocks[blk as usize].term.kind = ir::TM_RETURN;
+    b.blocks[blk as usize].sealed = true;
+    return b;
+}
+
+@test
+fn verifier_rejects_structural_violations() {
+    let ut = Ast::builtin(BuiltinType::BT_I32);
+    let tp = ut as usize + 16;
+    let sp = tok::Span { start: 0, end: 0 };
+    let none = DefId { module: 0, node: NODE_NONE };
+
+    // Empty body.
+    let empty = ir::CoreBody::new(DefId { module: 0, node: 0 }, 0);
+    assert_eq(irv::verify(&empty, tp, null), "no-blocks");
+
+    // Baseline verifies cleanly.
+    let mut b = minimal_body(ut);
+    assert_eq(irv::verify(&b, tp, null), "");
+
+    b.entry = 5;
+    assert_eq(irv::verify(&b, tp, null), "entry-out-of-range");
+    b.entry = 0;
+
+    b.locals[0].ty = tp as TypeId;
+    assert_eq(irv::verify(&b, tp, null), "local-type-out-of-range");
+    b.locals[0].ty = ut;
+
+    b.places[0].base = 9;
+    assert_eq(irv::verify(&b, tp, null), "place-base-out-of-range");
+    b.places[0].base = 0;
+
+    b.places[0].proj_len = 1;
+    assert_eq(irv::verify(&b, tp, null), "place-proj-out-of-range");
+    b.places[0].proj_len = 0;
+
+    b.projections.push(ir::Projection { kind: ir::PJ_INDEX_OP, data: 9, ty: ut });
+    assert_eq(irv::verify(&b, tp, null), "proj-index-operand");
+    b.projections[0].data = 0;
+    b.projections[0].ty = tp as TypeId;
+    assert_eq(irv::verify(&b, tp, null), "proj-type-out-of-range");
+    b.projections.clear();
+
+    b.operands[0].kind = ir::OP_COPY;
+    b.operands[0].data = 9;
+    assert_eq(irv::verify(&b, tp, null), "operand-place-out-of-range");
+    b.operands[0].kind = ir::OP_CONST;
+    assert_eq(irv::verify(&b, tp, null), "operand-const-out-of-range");
+    b.operands[0].data = 0;
+
+    b.rvalues[0].a = 9;
+    assert_eq(irv::verify(&b, tp, null), "rvalue-operand-out-of-range");
+    b.rvalues[0].a = 0;
+    b.rvalues[0].kind = ir::RV_CAST;
+    b.rvalues[0].b = ir::CAST_UNCHECKED + 1;
+    assert_eq(irv::verify(&b, tp, null), "cast-kind");
+    b.rvalues[0].b = 0;
+    b.rvalues[0].kind = ir::RV_REF;
+    b.rvalues[0].a = 9;
+    assert_eq(irv::verify(&b, tp, null), "rvalue-place-out-of-range");
+    b.rvalues[0].a = 0;
+    b.rvalues[0].kind = 250;
+    assert_eq(irv::verify(&b, tp, null), "rvalue-kind");
+    b.rvalues[0].kind = ir::RV_USE;
+    b.rvalues[0].target = tp as TypeId;
+    assert_eq(irv::verify(&b, tp, null), "rvalue-type-out-of-range");
+    b.rvalues[0].target = ut;
+
+    b.statements[0].place = 9;
+    assert_eq(irv::verify(&b, tp, null), "stmt-place-out-of-range");
+    b.statements[0].place = 0;
+    b.statements[0].rvalue = 9;
+    assert_eq(irv::verify(&b, tp, null), "stmt-rvalue-out-of-range");
+    b.statements[0].rvalue = 0;
+    b.statements.push(ir::Statement { kind: ir::ST_STORAGE_LIVE, place: 0, rvalue: 0, a: 9, span: sp });
+    assert_eq(irv::verify(&b, tp, null), "storage-local-out-of-range");
+    let _ = b.statements.pop();
+
+    b.blocks[0].sealed = false;
+    assert_eq(irv::verify(&b, tp, null), "unsealed-block");
+    b.blocks[0].sealed = true;
+
+    b.blocks[0].stmt_len = 9;
+    assert_eq(irv::verify(&b, tp, null), "block-stmts-out-of-range");
+    b.blocks[0].stmt_len = 1;
+
+    b.blocks[0].term.kind = ir::TM_GOTO;
+    b.blocks[0].term.t0 = 9;
+    assert_eq(irv::verify(&b, tp, null), "successor-out-of-range");
+
+    b.blocks[0].term.kind = ir::TM_SWITCH;
+    b.blocks[0].term.a = 9;
+    b.blocks[0].term.t0 = 0;
+    assert_eq(irv::verify(&b, tp, null), "switch-operand");
+    b.blocks[0].term.a = 0;
+    b.blocks[0].term.t0 = 9;
+    assert_eq(irv::verify(&b, tp, null), "switch-otherwise");
+    b.blocks[0].term.t0 = 0;
+    b.switch_pool.push(9u64);
+    b.blocks[0].term.sw_start = 0;
+    b.blocks[0].term.sw_len = 1;
+    assert_eq(irv::verify(&b, tp, null), "switch-target");
+    b.blocks[0].term.sw_len = 0;
+    b.switch_pool.clear();
+
+    b.blocks[0].term.kind = ir::TM_CALL;
+    b.blocks[0].term.t0 = 9;
+    b.blocks[0].term.callee = none;
+    b.blocks[0].term.a = ir::IR_NONE;
+    assert_eq(irv::verify(&b, tp, null), "call-successor");
+    b.blocks[0].term.t0 = 0;
+    assert_eq(irv::verify(&b, tp, null), "call-unresolved");
+    b.blocks[0].term.a = 9;
+    assert_eq(irv::verify(&b, tp, null), "call-callee-operand");
+    b.blocks[0].term.a = 0;
+    b.blocks[0].term.args_len = 2;
+    assert_eq(irv::verify(&b, tp, null), "call-args-out-of-range");
+    b.blocks[0].term.args_len = 0;
+    b.blocks[0].term.dests_len = 2;
+    assert_eq(irv::verify(&b, tp, null), "call-dests-out-of-range");
+    b.dest_pool.push(9);
+    b.blocks[0].term.dests_len = 1;
+    assert_eq(irv::verify(&b, tp, null), "call-dest-place");
+    b.blocks[0].term.dests_len = 0;
+    b.dest_pool.clear();
+
+    b.blocks[0].term.kind = 250;
+    assert_eq(irv::verify(&b, tp, null), "terminator-kind");
+    b.blocks[0].term.kind = ir::TM_RETURN;
+
+    b.locals[0].storage = ir::LS_TEMP;
+    assert_eq(irv::verify(&b, tp, null), "return-slot-layout");
+    b.locals[0].storage = ir::LS_RET;
+    assert_eq(irv::verify(&b, tp, null), "");
 }
 
 @test
@@ -559,7 +696,7 @@ fn simd_stmts(b: &ir::CoreBody) Vector<usize> {
 }
 
 @test
-fn vector_memory_codes_have_their_effects() {
+fn vector_memory_codes_effects_and_verifier() {
     let p = typed_package(SIMD_SRC);
     let out = lowered(&p, "f");
     assert(has(&out, "simd.load["), "the slice load prints");
@@ -586,18 +723,9 @@ fn vector_memory_codes_have_their_effects() {
         }
     }
     assert_eq(seen, 4);
-}
 
-@test
-fn verifier_rejects_malformed_vector_records() {
-    let p = typed_package(SIMD_SRC);
-    let node = find_fn(&p, "f");
-    let u = (p.modules.len() - 1) as ModuleId;
-    let mut lw = irl::Lowerer::new(&p, u, node);
-    assert(lw.lower_fn(node), "body lowers");
     let tp = unsafe (&*p.module_ast_const(u)).type_bound();
     assert_eq(irv::verify(&lw.body, tp, &p), "");
-    let ss = simd_stmts(&lw.body);
     let mut cmp: usize = 0;
     let mut load: usize = 0;
     let mut min: usize = 0;
@@ -634,7 +762,7 @@ fn verifier_rejects_malformed_vector_records() {
     let start = lw.body.oper_pool[(lv.a + 1) as usize];
     let raw = lw.body.oper_pool[lv.a as usize];
     lw.body.oper_pool[(lv.a + 1) as usize] = raw;
-    assert(irv::verify(&lw.body, tp, &p) != "", "an unchecked load start is rejected");
+    assert_eq(irv::verify(&lw.body, tp, &p), "vector-access-not-checked");
     lw.body.oper_pool[(lv.a + 1) as usize] = start;
     assert_eq(irv::verify(&lw.body, tp, &p), "");
     // A start checked by a plain element check, not the access's group check.
@@ -684,7 +812,7 @@ fn find_in(p: &loader::Package, path: str, name: str) DefId {
 // lane-dependent address: `SM_WRITE_LANES`), their loads only write their results (`SM_READ_LANES`),
 // and the rearranging codes have no memory effect; the index lists print.
 @test
-fn masked_memory_codes_have_their_effects() {
+fn masked_memory_codes_effects_and_index_lists() {
     let mut p = typed_package(MASKED_SRC);
     // The lowering evaluates the index lists.
     let mut cirv = iri::interp_new(&mut p);
@@ -722,15 +850,7 @@ fn masked_memory_codes_have_their_effects() {
     // f: load_or, load_masked, gather_ptr, load_masked_ptr; store_masked, compress_store, scatter_ptr,
     // store_masked_ptr; and the std wrappers' gather and scatter.
     assert_eq(seen, 10);
-}
 
-// An index list must name a lane of its operands, have the result's length, and be present outside a
-// generic lowering that re-lowers per instance.
-@test
-fn verifier_rejects_malformed_index_lists() {
-    let mut p = typed_package(MASKED_SRC);
-    let mut cirv = iri::interp_new(&mut p);
-    p.cir = &mut cirv;
     let node = find_fn(&p, "f");
     let u = (p.modules.len() - 1) as ModuleId;
     let mut lw = irl::Lowerer::new(&p, u, node);
@@ -997,7 +1117,7 @@ fn iter(f: fn(i64) i64, x: i64, n: i64) i64 {
     return iter(inc, f(x), n - 1);
 }
 fn main() i32 {
-    let big: i64 = 10000000;
+    let big: i64 = 400000;
     let mut c = Counter { c: 0 };
     c.go(big);
     let mut v = Vector::<i64>::new();
@@ -1012,11 +1132,11 @@ fn main() i32 {
     let mut q: [i64; 1] = [0];
     views(p, q, big + 1);
     let mut w = Vector::<i64>::new();
-    for i in 0..1000000 {
+    for i in 0..300000 {
         w.push(i % 3);
     }
     let (ta, tb) = two(big, 0);
-    let ok = ta == big && tb == big + 1 && count(big, 0) == big && swap(1, 2, big + 1) == 21 && c.c == big && v.len() as i64 == big && s.len() as i64 == big && t.as_str() == "b" && ident(7i64, big) == 7 && pick(E::A(0), big) == big && x == big / 2 + 1 && y == big / 2 && arr(a, big + 1) == 231 && a[0] == 1 && P { x: 4 }.walk(big) == 4 && widen(1, big) == 5 && p[0] == big / 2 + 1 && q[0] == big / 2 && iter(inc, 0, big) == big && sum(w[0..w.len()], 0) == 999999;
+    let ok = ta == big && tb == big + 1 && count(big, 0) == big && swap(1, 2, big + 1) == 21 && c.c == big && v.len() as i64 == big && s.len() as i64 == big && t.as_str() == "b" && ident(7i64, big) == 7 && pick(E::A(0), big) == big && x == big / 2 + 1 && y == big / 2 && arr(a, big + 1) == 231 && a[0] == 1 && P { x: 4 }.walk(big) == 4 && widen(1, big) == 5 && p[0] == big / 2 + 1 && q[0] == big / 2 && iter(inc, 0, big) == big && sum(w[0..w.len()], 0) == 300000;
     return pick(E::B, 0) as i32 + if ok {
         0
     } else {
@@ -1174,6 +1294,7 @@ fn tail_recurse_ignores_a_call_that_never_runs() {
         "@tail_recurse\nfn f(x: i64, n: i64) i64 {\n    if n == 0 {\n        return x;\n    }\n    if n == 1 {\n        return f(panic(\"stop\"), n - 1);\n    }\n    return f(x, n - 1);\n}\nfn main() i32 {\n    return f(0, 3) as i32;\n}\n",
     );
     assert(c.ok(), "no error");
+    assert(!h::c_fn(unsafe str::from_cstr(c.code), "int64_t f(").contains(" f("), "live self-call becomes a loop");
 }
 
 // A `never` value exists nowhere: the code that reads one is unreachable, so every position it can

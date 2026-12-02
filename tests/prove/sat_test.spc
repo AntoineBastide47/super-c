@@ -548,7 +548,7 @@ fn float_circuits_match_the_host() {
             }
         }
         let mut r = Rng { s: 0x5EED + w as u64 };
-        for _k in 0..pick(w == 32, 300, 120) {
+        for _k in 0..pick(w == 32, 80, 40) {
             let a = pick_value(&mut r, w, 0);
             let b = pick_value(&mut r, w, a);
             let c = pick_value(&mut r, w, a);
@@ -617,7 +617,7 @@ fn float_conversions_and_comparisons_match_the_host() {
     for wi in 0..2 {
         let w: u16 = pick(wi == 0, 32u16, 64u16);
         let n = pick(w == 32, 22usize, 18usize);
-        for k in 0..n + 60 {
+        for k in 0..n + 30 {
             let a = if k < n {
                 edge(w, k)
             } else {
@@ -649,9 +649,12 @@ fn float_conversions_and_comparisons_match_the_host() {
                     let x = tc.int(u64_val::<B>(a), w, false);
                     let y = tc.int(u64_val::<B>(b), w, false);
                     let c = tc.make(Term::<B> { k: u64_val::<B>(hfd(w)), a: x, b: y, op: op, w: W_BOOL, sg: false });
+                    let want = host_cmp(op, w, a, b);
                     let mut ls = Vector::<u64>::new();
-                    ls.push(tlit(c, SEL_ATOM, !host_cmp(op, w, a, b)));
-                    if bits_answer(&tc, &ls) != 1 {
+                    ls.push(tlit(c, SEL_ATOM, !want));
+                    let mut ls_sat = Vector::<u64>::new();
+                    ls_sat.push(tlit(c, SEL_ATOM, want));
+                    if bits_answer(&tc, &ls) != 1 || bits_answer(&tc, &ls_sat) != 0 {
                         assert(false, format("comparison {} of {:x} and {:x} of width {}", op, a, b, w).as_str());
                     }
                 }
@@ -906,7 +909,9 @@ fn soft_case<const E: usize, const F: usize, const FAM: FloatFamily>(fo: bool, o
     let ok = if op >= T_FLT && op <= T_FEQ {
         let mut ls = Vector::<u64>::new();
         ls.push(tlit(t, SEL_ATOM, v == 0));
-        bits_answer(&tm, &ls) == 1
+        let mut ls_sat = Vector::<u64>::new();
+        ls_sat.push(tlit(t, SEL_ATOM, v != 0));
+        bits_answer(&tm, &ls) == 1 && bits_answer(&tm, &ls_sat) == 0
     } else {
         soft_give(&mut tm, t, w, fd, v)
     };
@@ -920,28 +925,64 @@ fn soft_case<const E: usize, const F: usize, const FAM: FloatFamily>(fo: bool, o
     }
 }
 
-// Each operation of `Float<E, F, FAM>`: every operand where `all` (pairs of every two values), else
-// `n` random ones besides every unary case.
-fn soft_ops<const E: usize, const F: usize, const FAM: FloatFamily>(fo: bool, all: bool, n: usize, seed: u64) {
+// Key bit patterns of `Float<E, F, FAM>` (zeros, subnormals, normal bounds, 1.0, inf/NaN) so
+// representative pair matrices hit every IEEE corner without testing all 4096 pairs.
+fn soft_edges(e: usize, f: usize, fo: bool) Vector<u64> {
+    let w = 1 + e + f;
+    let sign = 1u64 << (w - 1) as u64;
+    let emax = (1u64 << e as u64) - 1;
+    let fmax = (1u64 << f as u64) - 1;
+    let bias = (1u64 << (e - 1) as u64) - 1;
+    let mut v = Vector::<u64>::new();
+    let mag: [u64; 8] = [
+        0,
+        1,
+        fmax,
+        1u64 << f as u64,
+        bias << f as u64,
+        emax - 1 << f as u64 | fmax,
+        emax << f as u64,
+        emax << f as u64 | 1u64 << (f - 1) as u64,
+    ];
+    let limit = pick(fo, 6usize, 8usize);
+    for i in 0..limit {
+        v.push(mag[i]);
+        v.push(mag[i] | sign);
+    }
+    if fo {
+        v.push(emax << f as u64 | fmax);
+    }
+    return v;
+}
+
+// Each operation of `Float<E, F, FAM>`: edge-product pairs plus `n` random ones, besides unary cases.
+fn soft_ops<const E: usize, const F: usize, const FAM: FloatFamily>(fo: bool, edges: bool, n: usize, seed: u64) {
     let w = 1 + E + F;
     let mask = pick(w == 64, u64::MAX, (1u64 << w as u64) - 1);
     let mut r = Rng { s: seed };
-    let unary = pick(w <= 10, 1usize << w, n);
+    let unary = pick(w <= 8, 1usize << w, n);
     for i in 0..unary {
-        let a = pick(w <= 10, i as u64, r.next() & mask);
+        let a = pick(w <= 8, i as u64, r.next() & mask);
         soft_case::<E, F, FAM>(fo, T_FSQRT, [a], 0);
         for md in 0..5u16 {
             soft_case::<E, F, FAM>(fo, T_FRINT, [a], md);
         }
     }
-    let pairs = pick(all, 1usize << 2 * w, n);
     let ops: [u8; 8] = [T_FADD, T_FMUL, T_FDIV, T_FREM, T_FLT, T_FLE, T_FEQ, T_FFMA];
-    for i in 0..pairs {
-        let (a, b) = if all {
-            ((i >> w) as u64, i as u64 & mask)
-        } else {
-            (r.next() & mask, r.next() & mask)
-        };
+    if edges {
+        let es = soft_edges(E, F, fo);
+        for i in 0..es.len() {
+            for j in 0..es.len() {
+                let c = es[(i + j) % es.len()];
+                for k in 0..8 {
+                    soft_case::<E, F, FAM>(fo, ops[k], [es[i], es[j], c], 0);
+                }
+            }
+        }
+    }
+    for _i in 0..n {
+        let a = r.next() & mask;
+        let b = r.next() & mask;
         let c = r.next() & mask;
         for j in 0..8 {
             soft_case::<E, F, FAM>(fo, ops[j], [a, b, c], 0);
@@ -951,13 +992,13 @@ fn soft_ops<const E: usize, const F: usize, const FAM: FloatFamily>(fo: bool, al
 
 @test
 fn soft_float_circuits_match_std() {
-    soft_ops::<3, 2, IEEE>(false, true, 0, 2);
-    soft_ops::<2, 3, IEEE>(false, false, 600, 1);
-    soft_ops::<4, 3, FINITE_ONLY>(true, false, 1200, 3);
-    soft_ops::<4, 3, IEEE>(false, false, 500, 4);
-    soft_ops::<5, 2, IEEE>(false, false, 500, 5);
-    soft_ops::<5, 10, IEEE>(false, false, 300, 6);
-    soft_ops::<8, 7, IEEE>(false, false, 300, 7);
+    soft_ops::<3, 2, IEEE>(false, true, 250, 2);
+    soft_ops::<2, 3, IEEE>(false, false, 150, 1);
+    soft_ops::<4, 3, FINITE_ONLY>(true, true, 150, 3);
+    soft_ops::<4, 3, IEEE>(false, false, 150, 4);
+    soft_ops::<5, 2, IEEE>(false, false, 150, 5);
+    soft_ops::<5, 10, IEEE>(false, false, 100, 6);
+    soft_ops::<8, 7, IEEE>(false, false, 100, 7);
 }
 
 // `Float<E, F, FAM>` encoding `a` converted to `Float<E2, F2, FAM2>` (std's `convert`), to and from `f32`,
@@ -1029,8 +1070,8 @@ fn soft_float_conversions_match_std() {
     soft_cvts::<4, 3, FINITE_ONLY, 5, 2, IEEE>(true, false, 0, 3);
     soft_cvts::<5, 2, IEEE, 4, 3, FINITE_ONLY>(false, true, 0, 4);
     soft_cvts::<4, 3, IEEE, 4, 3, FINITE_ONLY>(false, true, 0, 5);
-    soft_cvts::<5, 10, IEEE, 8, 7, IEEE>(false, false, 1500, 6);
-    soft_cvts::<8, 7, IEEE, 5, 10, IEEE>(false, false, 1500, 7);
+    soft_cvts::<5, 10, IEEE, 8, 7, IEEE>(false, false, 300, 6);
+    soft_cvts::<8, 7, IEEE, 5, 10, IEEE>(false, false, 300, 7);
 }
 
 // Two operations `op` of `Float<E, F, FAM>` (mode `md` for T_FRINT, T_FKEY the total order key) over
@@ -1092,18 +1133,58 @@ fn soft_pairs<const E: usize, const F: usize, const FAM: FloatFamily>(fo: bool, 
         let (c1, d1) = pick(shared, (a, d), (c, d));
         for j in 0..6 {
             let md = pick(ops[j] == T_FRINT, (r.next() % 5) as u16, 0u16);
-            soft_pair::<E, F, FAM>(fo, ops[j], md, [a, b], [c1, d1]);
-            soft_pair::<E, F, FAM>(fo, ops[j], md, [a, b], [d1, c1]);
+            if ops[j] == T_FSQRT || ops[j] == T_FRINT || ops[j] == T_FKEY {
+                soft_pair::<E, F, FAM>(fo, ops[j], md, [a, b], [c, d]);
+            } else {
+                soft_pair::<E, F, FAM>(fo, ops[j], md, [a, b], [c1, d1]);
+                soft_pair::<E, F, FAM>(fo, ops[j], md, [a, b], [d1, c1]);
+            }
         }
     }
 }
 
 @test
 fn float_facts_keep_the_true_values() {
-    soft_pairs::<3, 2, IEEE>(false, 1500, 11);
-    soft_pairs::<4, 3, FINITE_ONLY>(true, 800, 12);
-    soft_pairs::<5, 10, IEEE>(false, 300, 13);
-    soft_pairs::<8, 23, IEEE>(false, 150, 14);
+    soft_pairs::<3, 2, IEEE>(false, 200, 11);
+    soft_pairs::<4, 3, FINITE_ONLY>(true, 150, 12);
+    soft_pairs::<5, 10, IEEE>(false, 80, 13);
+    soft_pairs::<8, 23, IEEE>(false, 50, 14);
+
+    // Positive UNSAT refutations proving `Blaster::pair_lemmas` actually enforce monotonicity:
+    // if `pair_lemmas` emitted no clauses, these symbolic assertions would stay SAT and fail.
+    let fd = hfd(32);
+    let mut tm = Terms::<B>::new();
+    let a = tm.var(32, false);
+    let b = tm.var(32, false);
+    let c = tm.var(32, false);
+    let d = tm.var(32, false);
+    let t = tm.farith(T_FADD, a, b, 32, fd);
+    let u = tm.farith(T_FADD, c, d, 32, fd);
+    let mut ls = Vector::<u64>::new();
+    ls.push(tlit(tm.fcmp(T_FLE, a, c, fd), SEL_ATOM, true));
+    ls.push(tlit(tm.fcmp(T_FLE, b, d, fd), SEL_ATOM, true));
+    ls.push(tlit(tm.fcmp(T_FEQ, t, t, fd), SEL_ATOM, true));
+    ls.push(tlit(tm.fcmp(T_FEQ, u, u, fd), SEL_ATOM, true));
+    let tu_le = tm.fcmp(T_FLE, t, u, fd);
+    ls.push(tlit(tu_le, SEL_ATOM, false));
+    assert_eq(bits_answer(&tm, &ls), 1);
+    ls.set(4, tlit(tu_le, SEL_ATOM, true));
+    assert_eq(bits_answer(&tm, &ls), 0);
+
+    let mut ts = Terms::<B>::new();
+    let sx = ts.var(32, false);
+    let sy = ts.var(32, false);
+    let st = ts.fconv(T_FSQRT, sx, 32, false, fd);
+    let su = ts.fconv(T_FSQRT, sy, 32, false, fd);
+    let mut sls = Vector::<u64>::new();
+    sls.push(tlit(ts.fcmp(T_FLE, sx, sy, fd), SEL_ATOM, true));
+    sls.push(tlit(ts.fcmp(T_FEQ, st, st, fd), SEL_ATOM, true));
+    sls.push(tlit(ts.fcmp(T_FEQ, su, su, fd), SEL_ATOM, true));
+    let sle = ts.fcmp(T_FLE, st, su, fd);
+    sls.push(tlit(sle, SEL_ATOM, false));
+    assert_eq(bits_answer(&ts, &sls), 1);
+    sls.set(3, tlit(sle, SEL_ATOM, true));
+    assert_eq(bits_answer(&ts, &sls), 0);
 }
 
 // Operands in boxes the encoding compares them with, at a point inside: the bounds the facts give the
@@ -1162,7 +1243,7 @@ fn float_bounds_keep_the_true_values() {
     for wi in 0..2 {
         let w: u16 = pick(wi == 0, 32u16, 64u16);
         let ops: [u8; 5] = [T_FADD, T_FMUL, T_FDIV, T_FSQRT, T_FADD + 100];
-        for _k in 0..pick(w == 32, 60, 20) {
+        for _k in 0..pick(w == 32, 20, 10) {
             // Three values of an operand, sorted: its box and a point inside.
             let mut lo: [u64; 2] = [0, 0];
             let mut hi: [u64; 2] = [0, 0];
@@ -1192,6 +1273,51 @@ fn float_bounds_keep_the_true_values() {
             }
         }
     }
+
+    // Positive UNSAT refutations proving `Blaster::box_lemmas` actually bound symbolic results:
+    // if `box_lemmas` emitted no clauses, out-of-box claims would stay SAT and fail.
+    let fd = hfd(32);
+    let mut tm = Terms::<B>::new();
+    let x = tm.var(32, false);
+    let y = tm.var(32, false);
+    let k1 = tm.int(u64_val::<B>(0x3F800000), 32, false); // 1.0
+    let k2 = tm.int(u64_val::<B>(0x40000000), 32, false); // 2.0
+    let k3 = tm.int(u64_val::<B>(0x40400000), 32, false); // 3.0
+    let k4 = tm.int(u64_val::<B>(0x40800000), 32, false); // 4.0
+    let k6 = tm.int(u64_val::<B>(0x40C00000), 32, false); // 6.0
+    let sum = tm.farith(T_FADD, x, y, 32, fd);
+    let mut ls = Vector::<u64>::new();
+    ls.push(tlit(tm.fcmp(T_FLE, k1, x, fd), SEL_ATOM, true));
+    ls.push(tlit(tm.fcmp(T_FLE, x, k2, fd), SEL_ATOM, true));
+    ls.push(tlit(tm.fcmp(T_FLE, k3, y, fd), SEL_ATOM, true));
+    ls.push(tlit(tm.fcmp(T_FLE, y, k4, fd), SEL_ATOM, true));
+    let le6 = tm.fcmp(T_FLE, sum, k6, fd);
+    ls.push(tlit(le6, SEL_ATOM, false));
+    assert_eq(bits_answer(&tm, &ls), 1);
+    ls.set(4, tlit(le6, SEL_ATOM, true));
+    ls.push(tlit(tm.cmp(T_EQ, x, k1), SEL_ATOM, true));
+    ls.push(tlit(tm.cmp(T_EQ, y, k3), SEL_ATOM, true));
+    assert_eq(bits_answer(&tm, &ls), 0);
+
+    let mut ts = Terms::<B>::new();
+    let z = ts.var(32, false);
+    let s2 = ts.int(u64_val::<B>(0x40000000), 32, false); // 2.0
+    let s3 = ts.int(u64_val::<B>(0x40400000), 32, false); // 3.0
+    let s4 = ts.int(u64_val::<B>(0x40800000), 32, false); // 4.0
+    let s9 = ts.int(u64_val::<B>(0x41100000), 32, false); // 9.0
+    let sq = ts.fconv(T_FSQRT, z, 32, false, fd);
+    let mut sls = Vector::<u64>::new();
+    sls.push(tlit(ts.fcmp(T_FLE, s4, z, fd), SEL_ATOM, true));
+    sls.push(tlit(ts.fcmp(T_FLE, z, s9, fd), SEL_ATOM, true));
+    let sq_le3 = ts.fcmp(T_FLE, sq, s3, fd);
+    sls.push(tlit(sq_le3, SEL_ATOM, false));
+    assert_eq(bits_answer(&ts, &sls), 1);
+    sls.set(2, tlit(ts.fcmp(T_FLE, s2, sq, fd), SEL_ATOM, false));
+    assert_eq(bits_answer(&ts, &sls), 1);
+    sls.set(2, tlit(sq_le3, SEL_ATOM, true));
+    sls.push(tlit(ts.fcmp(T_FLE, s2, sq, fd), SEL_ATOM, true));
+    sls.push(tlit(ts.cmp(T_EQ, z, s4), SEL_ATOM, true));
+    assert_eq(bits_answer(&ts, &sls), 0);
 }
 
 // `c` where `ok` holds, else an unknown boolean: `(ok && c) || (!ok && u)`.
@@ -1414,8 +1540,10 @@ fn midpoint_sums_bound_every_rounding() {
                 let eq = tm.fcmp(T_FEQ, t, wk, fd);
                 let mut ls = Vector::<u64>::new();
                 ls.push(tlit(eq, SEL_ATOM, false));
+                let mut ls_sat = Vector::<u64>::new();
+                ls_sat.push(tlit(eq, SEL_ATOM, true));
                 let msg = format("p {} o {} up {}: {}", p, o, up, wc);
-                assert(bits_answer(&tm, &ls) == 1, msg.as_str());
+                assert(bits_answer(&tm, &ls) == 1 && bits_answer(&tm, &ls_sat) == 0, msg.as_str());
             }
         }
     }

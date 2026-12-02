@@ -57,9 +57,20 @@ fn text_uri_conversion() {
     assert_eq(p.as_str(), "/Users/a b/x.spc");
     let h = text::uri_to_path("file://localhost/tmp/x.spc");
     assert_eq(h.as_str(), "/tmp/x.spc");
+    // Windows drive-letter spellings must not drop the drive into the URI authority.
+    let w1 = text::uri_to_path("file://C:/w/a.spc");
+    assert_eq(w1.as_str(), "C:/w/a.spc");
+    let w2 = text::uri_to_path("file:///C:/w/a.spc");
+    assert_eq(w2.as_str(), "C:/w/a.spc");
+    let w3 = text::uri_to_path("file:///c%3A/w/a.spc");
+    assert_eq(w3.as_str(), "c:/w/a.spc");
     let u = text::path_to_uri("/Users/a b/x.spc");
     assert_eq(u.as_str(), "file:///Users/a%20b/x.spc");
     // Roundtrip through both directions.
     let rt = text::uri_to_path(&u);
     assert_eq(rt.as_str(), "/Users/a b/x.spc");
+    let wu = text::path_to_uri("C:/w/a b.spc");
+    assert(wu.as_str().starts_with("file:///"), "the authority is empty and the path is absolute");
+    let wrt = text::uri_to_path(&wu);
+    assert_eq(wrt.as_str(), "C:/w/a b.spc");
 }

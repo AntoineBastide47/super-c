@@ -28,8 +28,14 @@ extend Seeded as BuildHasher {
 }
 
 fn s(x: i64) String {
-    let mut out = String::from_str("v");
+    let mut out = String::from_str("map-ext-heap-owned-value-");
     out.push_i64(x);
+    return out;
+}
+
+fn kstr(tag: str) String {
+    let mut out = String::from_str("map-ext-heap-owned-key-00-");
+    out.push_str(tag);
     return out;
 }
 
@@ -63,32 +69,32 @@ fn default_map_keeps_its_hash_and_order() {
 fn entry_api_inserts_once_and_modifies_in_place() {
     let mut m = Map::<String, i64>::new();
     for word in ["a", "b", "a", "c", "a", "b"] {
-        *m.entry(String::from_str(word)).or_insert(0) += 1;
+        *m.entry(kstr(word)).or_insert(0) += 1;
     }
-    let ka = String::from_str("a");
-    let kb = String::from_str("b");
-    let ke = String::from_str("e");
-    let kz = String::from_str("z");
+    let ka = kstr("a");
+    let kb = kstr("b");
+    let ke = kstr("e");
+    let kz = kstr("z");
     assert_eq(*m.get(&ka).unwrap(), 3);
     assert_eq(*m.get(&kb).unwrap(), 2);
-    let k = String::from_str("c");
-    let e = m.entry(String::from_str("c"));
-    assert(e.key().as_str() == "c");
+    let k = kstr("c");
+    let e = m.entry(kstr("c"));
+    assert(e.key().as_str() == k.as_str());
     let v = e.and_modify(
         |x: &mut i64| {
             *x = *x * 10;
         },
     ).or_default();
     assert_eq(*v, 10);
-    assert_eq(*m.entry(String::from_str("d")).or_default(), 0);
+    assert_eq(*m.entry(kstr("d")).or_default(), 0);
     let mut calls = 0;
-    let _ = m.entry(String::from_str("e")).or_insert_with(
+    let _ = m.entry(kstr("e")).or_insert_with(
         fn() i64 {
             calls += 1;
             return 42;
         },
     );
-    let _ = m.entry(String::from_str("e")).or_insert_with(
+    let _ = m.entry(kstr("e")).or_insert_with(
         fn() i64 {
             calls += 1;
             return 43;
@@ -96,7 +102,7 @@ fn entry_api_inserts_once_and_modifies_in_place() {
     );
     assert_eq(calls, 1);
     assert_eq(*m.get(&ke).unwrap(), 42);
-    switch m.entry(String::from_str("a")) {
+    switch m.entry(kstr("a")) {
         Occupied(o) => {
             assert_eq(*o.get(), 3);
             assert_eq(o.remove(), 3);
@@ -104,25 +110,25 @@ fn entry_api_inserts_once_and_modifies_in_place() {
         Vacant(_) => assert(false, "a is present"),
     }
     assert(!m.contains_key(&ka));
-    switch m.entry(String::from_str("z")) {
+    switch m.entry(kstr("z")) {
         Occupied(_) => assert(false, "z is absent"),
         Vacant(v) => {
             let back = v.into_key();
-            assert(back.as_str() == "z");
+            assert(back.as_str() == kz.as_str());
         },
     }
     assert(!m.contains_key(&kz));
-    switch m.entry(String::from_str("b")) {
+    switch m.entry(kstr("b")) {
         Occupied(mut o) => {
             assert_eq(o.insert(7), 2);
             let (key, val) = o.remove_entry();
-            assert(key.as_str() == "b");
+            assert(key.as_str() == kb.as_str());
             assert_eq(val, 7);
         },
         Vacant(_) => assert(false, "b is present"),
     }
     assert_eq(m.len(), 3);
-    assert(k.as_str() == "c");
+    assert(k.as_str() == kstr("c").as_str());
 }
 
 @test
@@ -167,14 +173,14 @@ fn iterators_visit_every_entry_once_from_either_end() {
     for v in m.values_mut() {
         v.push_str("?");
     }
-    assert(m.get(&3).unwrap().as_str() == "v3!?");
+    assert(m.get(&3).unwrap().as_str() == "map-ext-heap-owned-value-3!?");
     let mut kb: i64 = 0;
     let mut kit = m.keys();
     while let Some(k) = kit.next_back() {
         kb += *k;
     }
     assert_eq(kb, sum);
-    assert_eq(m.get_key_value(&9).unwrap()._1.as_str(), "v9!?");
+    assert_eq(m.get_key_value(&9).unwrap()._1.as_str(), "map-ext-heap-owned-value-9!?");
 }
 
 @test
@@ -341,12 +347,12 @@ fn sets_compute_relations_lazily() {
     assert_eq(a.take(&3).unwrap(), 3);
     assert(!a.contains(&3));
     let mut t = Set::<String, Global, OneSlot>::new();
-    t.insert(String::from_str("x"));
-    t.insert(String::from_str("y"));
-    t.insert(String::from_str("x"));
+    t.insert(kstr("x"));
+    t.insert(kstr("y"));
+    t.insert(kstr("x"));
     assert_eq(t.len(), 2);
-    let kx = String::from_str("x");
-    assert(t.take(&kx).unwrap().as_str() == "x");
+    let kx = kstr("x");
+    assert(t.take(&kx).unwrap().as_str() == kx.as_str());
 }
 
 // A stateful allocator that counts its blocks through a pointer to shared counters.

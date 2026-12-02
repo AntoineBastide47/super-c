@@ -85,9 +85,21 @@ fn module_level_asm_defines_symbols() {
 
 @test
 fn module_level_asm_errors() {
-    assert(h::parse_has_error("asm(\"nop\" : : \"r\"(1));\nfn main() i32 { return 0; }\n"), "operands are rejected");
-    assert(h::parse_has_error("asm(\"nop\" : : : \"memory\");\nfn main() i32 { return 0; }\n"), "clobbers are rejected");
-    assert(h::parse_has_error("asm(x);\nfn main() i32 { return 0; }\n"), "a template is a string literal");
+    h::expect_err_msg(
+        "operands are rejected",
+        "asm(\"nop\" : : \"r\"(1));\nfn main() i32 { return 0; }\n",
+        "a module-level 'asm' takes only its template: no operands or clobbers",
+    );
+    h::expect_err_msg(
+        "clobbers are rejected",
+        "asm(\"nop\" : : : \"memory\");\nfn main() i32 { return 0; }\n",
+        "a module-level 'asm' takes only its template: no operands or clobbers",
+    );
+    h::expect_err_msg(
+        "a template is a string literal",
+        "asm(x);\nfn main() i32 { return 0; }\n",
+        "an asm template must be a string literal",
+    );
     assert(!h::parse_has_error("asm(\"nop\");\nfn main() i32 { return 0; }\n"), "a template alone parses");
 }
 

@@ -148,6 +148,13 @@ fn on_abort(_sig: i32) {
     unsafe stdio::fflush(stdio::stderr());
 }
 
+// A forked `should_panic` child catches SIGABRT and exits 134 directly, avoiding OS crash-report
+// generation (macOS ReportCrash) while preserving the expected-panic exit status (`run_pool`).
+@platform(macos | ios | linux | android)
+fn on_expected_abort(_sig: i32) {
+    unsafe exit_now(134);
+}
+
 /// Run the tests of the table the generated `main` passes (`names`, `fns`, `panics` and `timeouts` hold
 /// `n` entries each) with the command line `argv`; the exit code: the failures, at most 100, 2 for a bad
 /// argument, 101 when the runner cannot go on.
@@ -1637,6 +1644,9 @@ fn run_pool(t: &Table, o: &Opts, sel: &Vector<usize>, genv: *mut void, r: &mut R
                 let _ = unsafe setenv(dn.cstr(), path.cstr(), 1);
                 unsafe __sc_diag_install();
                 unsafe sc_lk_fork_child_reset();
+                if t.should_panic(ti) {
+                    unsafe signal::signal(signal::SIGABRT, on_expected_abort);
+                }
                 errno::set_errno(0);
                 t.run(ti, genv);
                 unsafe stdio::fflush(null);

@@ -45,6 +45,11 @@ const NEG: vec4 = -vec4::new(1.0, -2.0, 0.0, 4.0);
 const U8W: u8vec2 = u8vec2::new(250, 3) + u8vec2::splat(10);
 const L2: usize = vec2::LEN;
 
+static_assert(sizeof(vec1) == 4 && sizeof(dvec1) == 8 && vec1::LEN == 1 && dvec1::LEN == 1);
+static_assert(sizeof(vec2) == 8 && sizeof(dvec2) == 16 && vec2::LEN == 2 && dvec2::LEN == 2 && L2 == 2);
+static_assert(sizeof(vec3) == 12 && sizeof(dvec3) == 24 && vec3::LEN == 3 && dvec3::LEN == 3);
+static_assert(sizeof(vec4) == 16 && sizeof(dvec4) == 32 && vec4::LEN == 4 && dvec4::LEN == 4);
+
 // vec1.
 
 @test
@@ -61,14 +66,6 @@ fn vec1_ctor() {
     assert(near(e, vec1::new(2.0), eps));
     let f: vec1 = ivec2::splat(2).truncate::<1>().cast::<f32>();
     assert(near(f, vec1::new(2.0), eps));
-}
-
-@test
-fn vec1_size() {
-    assert_eq(sizeof(vec1), 4);
-    assert_eq(sizeof(dvec1), 8);
-    assert_eq(vec1::LEN, 1);
-    assert_eq(dvec1::LEN, 1);
 }
 
 // vec2.
@@ -252,15 +249,6 @@ fn vec2_ctor() {
     }
     {
         let r = vec1::new(1.0);
-        let s = vec1::new(2.0);
-        let o = vec2::new(1.0, 2.0);
-        assert(near(vec2::splat(r.x()), vec2::splat(1.0), 0.0001));
-        assert(near(r.concat(s), o, 0.0001));
-        assert(near(r.append(2.0), o, 0.0001));
-        assert(near(vec1::new(1.0).concat(s), o, 0.0001));
-    }
-    {
-        let r = vec1::new(1.0);
         let s = dvec1::new(2.0).cast::<f32>();
         let o = vec2::new(1.0, 2.0);
         assert(near(vec2::splat(r.x()), vec2::splat(1.0), 0.0001));
@@ -268,15 +256,6 @@ fn vec2_ctor() {
         assert(near(r.append(2.0), o, 0.0001));
         assert(near(vec1::new(1.0).concat(s), o, 0.0001));
     }
-}
-
-@test
-fn vec2_size() {
-    assert_eq(sizeof(vec2), 8);
-    assert_eq(sizeof(dvec2), 16);
-    assert_eq(vec2::LEN, 2);
-    assert_eq(dvec2::LEN, 2);
-    assert_eq(L2, 2);
 }
 
 @test
@@ -321,19 +300,6 @@ fn vec3_ctor() {
         for t in tests {
             assert(t == ivec3::new(1, 2, 3));
         }
-    }
-    {
-        let r = vec1::new(1.0);
-        let s = vec1::new(2.0);
-        let t = vec1::new(3.0);
-        let o = vec3::new(1.0, 2.0, 3.0);
-        assert(near(vec3::splat(r.x()), vec3::splat(1.0), eps));
-        assert(near(r.concat(s).concat(t), o, eps));
-        assert(near(r.append(2.0).append(3.0), o, eps));
-        assert(near(vec1::new(1.0).concat(s).append(3.0), o, eps));
-        assert(near(vec1::new(1.0).concat(s).concat(t), o, eps));
-        assert(near(r.append(2.0).concat(t), o, eps));
-        assert(near(r.concat(s).append(3.0), o, eps));
     }
     {
         let r = vec1::new(1.0);
@@ -466,16 +432,6 @@ fn vec3_operators() {
 }
 
 @test
-fn vec3_size() {
-    assert_eq(sizeof(vec3), 12);
-    assert_eq(sizeof(dvec3), 24);
-    assert_eq(vec3::LEN, 3);
-    assert_eq(dvec3::LEN, 3);
-    const L: usize = vec3::LEN;
-    assert_eq(L, 3);
-}
-
-@test
 fn vec3_swizzle() {
     let eps = f32::epsilon();
     let a = vec3::new(1.0, 2.0, 3.0);
@@ -541,25 +497,6 @@ fn vec3_swizzle3_3() {
     u = v.swizzle3::<2, 1, 0>();
     assert(u.x() == 3 && u.y() == 2 && u.z() == 1);
     assert(u.r() == 3 && u.g() == 2 && u.b() == 1);
-}
-
-@test
-fn vec3_swizzle_partial() {
-    {
-        let a = vec3::new(1.0, 2.0, 3.0);
-        let b = a.xy().append(3.0);
-        assert(near(a, b, f32::epsilon()));
-    }
-    {
-        let a = ivec3::new(1, 2, 3);
-        let b = ivec1::new(1).concat(a.swizzle2::<1, 2>());
-        assert(a == b);
-    }
-    {
-        let a = ivec3::new(1, 2, 3);
-        let b = a.swizzle3::<0, 1, 2>();
-        assert(a == b);
-    }
 }
 
 @test
@@ -653,43 +590,17 @@ fn vec4_ctor() {
         assert(a == b);
     }
     {
-        let tests: [ivec4; 8] = [
+        let tests: [ivec4; 6] = [
             ivec2::new(1, 2).append(3).append(4),
             ivec1::new(1).concat(ivec2::new(2, 3)).append(4),
             ivec2::new(1, 2).concat(ivec2::new(3, 4)),
             ivec3::new(1, 2, 3).append(4),
             ivec1::new(1).concat(ivec3::new(2, 3, 4)),
-            ivec2::new(1, 2).concat(ivec2::new(3, 4)),
-            ivec4::new(1, 2, 3, 4),
             ivec4::new(1, 2, 3, 4),
         ];
         for t in tests {
             assert(t == ivec4::new(1, 2, 3, 4));
         }
-    }
-    {
-        let r = vec1::new(1.0);
-        let s = vec1::new(2.0);
-        let t = vec1::new(3.0);
-        let u = vec1::new(4.0);
-        let o = vec4::new(1.0, 2.0, 3.0, 4.0);
-        let one = vec1::new(1.0);
-        assert(near(vec4::splat(r.x()), vec4::splat(1.0), eps));
-        assert(near(r.concat(s).concat(t).concat(u), o, eps));
-        assert(near(r.append(2.0).append(3.0).append(4.0), o, eps));
-        assert(near(one.concat(s).append(3.0).append(4.0), o, eps));
-        assert(near(r.concat(s).append(3.0).append(4.0), o, eps));
-        assert(near(one.append(2.0).concat(t).append(4.0), o, eps));
-        assert(near(r.append(2.0).concat(t).append(4.0), o, eps));
-        assert(near(one.concat(s).concat(t).append(4.0), o, eps));
-        assert(near(r.concat(s).concat(t).append(4.0), o, eps));
-        assert(near(r.append(2.0).append(3.0).concat(u), o, eps));
-        assert(near(one.concat(s).append(3.0).concat(u), o, eps));
-        assert(near(r.concat(s).append(3.0).concat(u), o, eps));
-        assert(near(one.append(2.0).concat(t).concat(u), o, eps));
-        assert(near(r.append(2.0).concat(t).concat(u), o, eps));
-        assert(near(one.concat(s).concat(t).concat(u), o, eps));
-        assert(near(r.concat(s).concat(t).concat(u), o, eps));
     }
     {
         let r = vec1::new(1.0);
@@ -714,7 +625,6 @@ fn vec4_ctor() {
         assert(near(one.append(2.0).concat(t).concat(u), o, eps));
         assert(near(r.append(2.0).concat(t).concat(u), o, eps));
         assert(near(one.concat(s).concat(t).concat(u), o, eps));
-        assert(near(r.concat(s).concat(t).concat(u), o, eps));
     }
     {
         let v1_0 = vec1::new(1.0);
@@ -857,26 +767,6 @@ fn vec4_operators() {
 }
 
 @test
-fn vec4_size() {
-    assert_eq(sizeof(vec4), 16);
-    assert_eq(sizeof(dvec4), 32);
-    assert_eq(vec4::LEN, 4);
-    assert_eq(dvec4::LEN, 4);
-}
-
-@test
-fn vec4_swizzle_partial() {
-    let eps = f32::epsilon();
-    let a = vec4::new(1.0, 2.0, 3.0, 4.0);
-    assert(near(a, a.xy().concat(a.swizzle2::<2, 3>()), eps));
-    assert(near(a, a.xy().append(3.0).append(4.0), eps));
-    assert(near(a, vec1::new(1.0).concat(a.swizzle2::<1, 2>()).append(4.0), eps));
-    assert(near(a, vec2::new(1.0, 2.0).concat(a.swizzle2::<2, 3>()), eps));
-    assert(near(a, a.xyz().append(4.0), eps));
-    assert(near(a, vec1::new(1.0).concat(a.swizzle3::<1, 2, 3>()), eps));
-}
-
-@test
 fn vec4_swizzle() {
     {
         let a = ivec4::new(1, 2, 3, 4);
@@ -921,22 +811,10 @@ fn vec4_swizzle() {
 // Bits of the constructed vectors.
 
 @test
-fn vec1_ctor_bits() {
+fn vec_ctor_bits() {
     pack_bits::<1>();
-}
-
-@test
-fn vec2_ctor_bits() {
     pack_bits::<2>();
-}
-
-@test
-fn vec3_ctor_bits() {
     pack_bits::<3>();
-}
-
-@test
-fn vec4_ctor_bits() {
     pack_bits::<4>();
 }
 
@@ -1143,8 +1021,7 @@ fn vec_index_mut_out_of_range_traps() {
 @test(should_panic)
 fn vec_index_range_out_of_range_traps() {
     let v = vec4::splat(1.0);
-    let s = v.index_range(2..5);
-    assert_eq(s.len(), 3);
+    let _ = v.index_range(2..5);
 }
 
 @test

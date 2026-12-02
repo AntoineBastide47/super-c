@@ -13,7 +13,7 @@ Tests live under `tests/` (`tests/harness.spc`, `tests/cli_harness.spc`).
 | `compile_and_run` / `compile_and_run_env` | Build, link, run, return exit code |
 | `expect_trap(label, src, msg)` | Require failing exit + `msg` in output |
 | `ExitBatch` (`new`/`add`/`add_trap`/`run`) | Batch exit/trap cases into one compiled binary (falls back per-case on failure) |
-| `expect_run` / `expect_runs` | Build debug once, run args and assert exit 0 or trap `msg` |
+| `expect_runs` | Build debug once, run args and assert exit 0 or trap `msg` |
 | `expect_same_output` / `same_output` / `same_runs` | Compare exit code, stdout, and `super-c:`/`panic:` stderr across two option sets |
 | `expect_build_err` / `cli::Batch` | Batch negative compile cases (`case_k` modules) and verify primary-location diagnostics |
 | `cli::diag_has(text, needle)` | Match diagnostic `needle` outside numbered source lines |
@@ -35,7 +35,8 @@ Tests live under `tests/` (`tests/harness.spc`, `tests/cli_harness.spc`).
   against `cc -E` / `cc -E -dM`.
 - **LIR checks:** `check.sh` and CI shard 1 run under `SC_LIR=1` (verifies every lowered body).
   `tests/codegen/lir_test.spc` tests LIR parser/verifier/evaluator; `lir_eval_test.spc` checks
-  `SC_LIR_EVAL=1` and `SC_LIR_OPT=1` against CTFE (debug via `SC_LIR_RUN=<sym> SC_LIR_TRACE=1`).
+  unoptimized and optimized LIR against CTFE in one build via `SC_LIR_EVAL=both` (debug via
+  `SC_LIR_RUN=<sym> SC_LIR_TRACE=1`).
 - **Native backend & linker:** `tests/codegen/native_test.spc` (`run_native`, `run_wasm` with
   `WASI_SDK_PATH`, `SC_NATIVE_KEEP=1`), `lir_opt_test.spc`, `lir_loops_test.spc`,
   `asm_test.spc` (compares encodings with clang only), `link_test.spc`, `debug_info_test.spc`,

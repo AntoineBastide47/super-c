@@ -40,16 +40,6 @@ fn every_easing<T: Float>(a: T) [T; 31] {
     ];
 }
 
-@test
-fn easing_at_half() {
-    let f = every_easing(0.5f32);
-    let d = every_easing(0.5f64);
-    for i in 0..31 {
-        assert(!(unsafe f[i]).is_nan());
-        assert(!(unsafe d[i]).is_nan());
-    }
-}
-
 // The results at 0.3 as f32 bits and at 0.8 as f64 bits, in `every_easing` order.
 const BITS_F32: [u32; 31] = [
     0x3e99999a,

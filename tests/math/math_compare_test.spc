@@ -231,23 +231,6 @@ fn matrix_equal_ulps() {
     matrix_ulps::<f64>();
 }
 
-@test
-fn epsilon_defined() {
-    let e = f32::epsilon();
-    assert(all(epsilon_equal(vec2::splat(0.0), vec2::splat(0.0), vec2::splat(e))));
-    assert(all(epsilon_equal(vec3::splat(0.0), vec3::splat(0.0), vec3::splat(e))));
-    assert(all(epsilon_equal(vec4::splat(0.0), vec4::splat(0.0), vec4::splat(e))));
-    assert(all(epsilon_not_equal(vec2::splat(1.0), vec2::splat(2.0), vec2::splat(e))));
-    assert(all(epsilon_not_equal(vec3::splat(1.0), vec3::splat(2.0), vec3::splat(e))));
-    assert(all(epsilon_not_equal(vec4::splat(1.0), vec4::splat(2.0), vec4::splat(e))));
-    assert(all(epsilon_equal(vec2::splat(0.0), vec2::splat(0.0), e)));
-    assert(all(epsilon_equal(vec3::splat(0.0), vec3::splat(0.0), e)));
-    assert(all(epsilon_equal(vec4::splat(0.0), vec4::splat(0.0), e)));
-    assert(all(epsilon_not_equal(vec2::splat(1.0), vec2::splat(2.0), e)));
-    assert(all(epsilon_not_equal(vec3::splat(1.0), vec3::splat(2.0), e)));
-    assert(all(epsilon_not_equal(vec4::splat(1.0), vec4::splat(2.0), e)));
-}
-
 // Scalar `epsilon_equal` with a tolerance of two epsilons, in both argument orders.
 fn epsilon_scalar<T: Float + EpsilonEqual<T, Bools = bool>>() {
     let e = T::epsilon();

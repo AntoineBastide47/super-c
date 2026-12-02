@@ -51,7 +51,7 @@
 | `SC_LIR_INLINE` | `0`: disable LIR inlining |
 | `SC_LIR_PROMOTE` | `0`: disable LIR slot promotion and copy merging |
 | `SC_LIR_PRINT` | Substring: print optimized LIR bodies matching name to stderr |
-| `SC_LIR_EVAL` | With `SC_LIR` in `super-c test`: compare LIR evaluator against CTFE (`tests/codegen/lir_eval_test.spc`) |
+| `SC_LIR_EVAL` | With `SC_LIR` in `super-c test`: compare LIR evaluator against CTFE (`both`: unoptimized and optimized LIR in one build; `tests/codegen/lir_eval_test.spc`) |
 | `SC_LIR_STATS` | With `SC_LIR`: print body counts and `SC_LIR_EVAL` comparison tallies |
 | `SC_LIR_TEXT` | With `SC_LIR`: write rendered LIR text to path |
 | `SC_LIR_DUMP` | With `SC_LIR`: print Core IR of matching refused or verifier-failing bodies |

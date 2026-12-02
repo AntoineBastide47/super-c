@@ -147,24 +147,56 @@ fn twice<T: SimdInt, const N: usize>(x: Simd<T, N>) Simd<T, N> {
 }
 fn main_1(args: Vector<str>) i32 {
     let k = args.len() as f32;
-    let v = Simd::<f32, 8>::splat(k + 1.0);
+    let v = Simd::<f32, 8>::from_array([k + 1.0, k + 2.0, k - 1.0, k + 0.5, k + 3.0, k - 2.0, k + 4.0, k + 5.0]);
     let a = v * 3.0 + k - 0.5;
     let q = v / (1.0 + 3.0);
-    let w = Simd::<u8, 16>::splat(args.len() as u8 * 200);
+    let m1 = args.len() as u8;
+    let w = Simd::<u8, 16>::from_array([
+        m1 * 200, m1 * 100, m1 * 50, m1 * 25, m1 * 12, m1 * 6, m1 * 3, m1 * 1,
+        m1 * 150, m1 * 75, m1 * 37, m1 * 18, m1 * 9, m1 * 4, m1 * 2, m1 * 210,
+    ]);
     let b = w ^ (3 | 4) * 2;
     let c = (w % 7 & 6 | 1) - 1u8;
-    let r = axpy::<f32, 4>(2.0, Simd::<f32, 4>::splat(k), Simd::<f32, 4>::splat(1.0));
-    let t = twice::<i16, 8>(Simd::<i16, 8>::splat(3));
-    if a[7] != 6.5 || q[0] != 0.5 || b[15] != 198 || c[3] != 4 || r[2] != 3.0 || t[7] != 6 {
-        return 1;
+    let x4 = Simd::<f32, 4>::from_array([k, k + 1.0, k - 2.0, k + 3.5]);
+    let y4 = Simd::<f32, 4>::from_array([1.0, -2.0, 4.0, 0.5]);
+    let r = axpy::<f32, 4>(2.0, x4, y4);
+    let ti = Simd::<i16, 8>::from_array([3, -4, 7, 0, -1, 12, -20, 9]);
+    let t = twice::<i16, 8>(ti);
+    for i in 0..8usize {
+        if a[i] != v[i] * 3.0 + k - 0.5 || q[i] != v[i] / 4.0 || t[i] != ti[i] * 2 {
+            return 1;
+        }
+    }
+    for i in 0..16usize {
+        if b[i] != (w[i] ^ 14u8) || c[i] != ((w[i] % 7u8 & 6u8 | 1u8) - 1u8) {
+            return 1;
+        }
+    }
+    for i in 0..4usize {
+        if r[i] != x4[i] * 2.0 + y4[i] {
+            return 1;
+        }
     }
     let l = 3.0 * v + k;
     let m = 10.0 - v;
-    let s = 1u8 << Simd::<u8, 16>::splat(args.len() as u8 * 3);
-    let e = 200 - w ^ 1;
-    let rl = axpy_left::<f32, 4>(2.0, Simd::<f32, 4>::splat(k), Simd::<f32, 4>::splat(1.0));
-    if l[0] != 7.0 || m[1] != 8.0 || s[2] != 8 || e[3] != 1 || rl[0] != 3.0 {
-        return 2;
+    let sh = Simd::<u8, 16>::from_array([0, 1, 2, 3, 4, 5, 6, 7, 7, 6, 5, 4, 3, 2, 1, 0]);
+    let s = 1u8 << sh;
+    let e = 210 - w ^ 1;
+    let rl = axpy_left::<f32, 4>(2.0, x4, y4);
+    for i in 0..8usize {
+        if l[i] != 3.0 * v[i] + k || m[i] != 10.0 - v[i] {
+            return 2;
+        }
+    }
+    for i in 0..16usize {
+        if s[i] != (1u8 << sh[i]) || e[i] != ((210u8 - w[i]) ^ 1u8) {
+            return 2;
+        }
+    }
+    for i in 0..4usize {
+        if rl[i] != 2.0 * x4[i] + y4[i] {
+            return 2;
+        }
     }
     return 0;
 }
@@ -184,13 +216,25 @@ fn main_2() i32 {
     let r = f(s * s, s).sqrt().low_half();
     let m = r.greater_than(a);
     let c = simd::choose(m, r, a) + m.choose(a, r);
-    let n = neg(Simd::<i8, 4>::splat(5));
+    let ni = Simd::<i8, 4>::from_array([5, -3, 0, 127]);
+    let n = neg(ni);
     let mut k = iota::<u16, 8>();
     k <<= 2;
     k >>= 1u16;
-    k += Simd::<u16, 8>::splat(1);
-    if s[1] != -6.0 || r[1] != 6.0 || c[3] != 2.0 || n[2] != -5 || k[7] != 15 {
-        return 1;
+    k += Simd::<u16, 8>::from_array([1, 2, 3, 4, 5, 6, 7, 8]);
+    let exp_s: [f32; 4] = [3.0, -6.0, 9.0, 1.5];
+    let exp_r: [f32; 4] = [3.0, 6.0, 9.0, 1.5];
+    let exp_c: [f32; 4] = [4.0, 4.0, 12.0, 2.0];
+    let exp_n: [i8; 4] = [-5, 3, 0, -127];
+    for i in 0..4usize {
+        if s[i] != exp_s[i] || r[i] != exp_r[i] || c[i] != exp_c[i] || n[i] != exp_n[i] {
+            return 1;
+        }
+    }
+    for i in 0..8usize {
+        if k[i] != (i as u16 * 2 + i as u16 + 1) {
+            return 2;
+        }
     }
     return 0;
 }
@@ -202,8 +246,8 @@ fn ud<T: SimdInt, const N: usize>(a: Simd<T, N>, b: Simd<T, N>) Simd<T::Unsigned
 }
 
 fn main_3() i32 {
-    let a = Simd::<i32, 4>::from_array([5, -3, 7, 0]);
-    let b = Simd::<i32, 4>::splat(2);
+    let a = Simd::<i32, 4>::from_array([5, -3, 7, 1]);
+    let b = Simd::<i32, 4>::from_array([2, -5, 1, 2147483647]);
     let (w, o) = simd::checked_add(a, b);
     let f = Simd::<f32, 4>::from_array([1.5, -2.0, 4.0, 9.0]);
     let g = simd::fma(f, f, f);
@@ -211,12 +255,31 @@ fn main_3() i32 {
     let back = simd::from_bits::<f32, 4>(bits);
     let d = ud(a, b);
     let m = simd::less_than(a, b);
-    let c = simd::clamp(a, Simd::<i32, 4>::splat(-1), b);
-    if w[0] != 7 || o.any() || g[0] != 3.75 || back[3] != 9.0 || d[1] != 5 || !m.get(1) || c[0] != 2 || c[1] != -1 {
+    let lo = Simd::<i32, 4>::from_array([-1, -10, 0, -5]);
+    let hi = Simd::<i32, 4>::from_array([2, 0, 5, 10]);
+    let c = simd::clamp(a, lo, hi);
+    let exp_w: [i32; 4] = [7, -8, 8, -2147483648];
+    let exp_g: [f32; 4] = [3.75, 2.0, 20.0, 90.0];
+    let exp_d: [u32; 4] = [3, 2, 6, 2147483646];
+    let exp_c: [i32; 4] = [2, -3, 5, 1];
+    let exp_min: [i32; 4] = [2, -5, 1, 1];
+    let exp_abs: [i32; 4] = [5, 3, 7, 1];
+    let mn = simd::min(a, b);
+    let ab = simd::abs(a);
+    let sq = simd::sqrt(Simd::<f32, 4>::from_array([1.0, 4.0, 16.0, 9.0]));
+    let exp_sq: [f32; 4] = [1.0, 2.0, 4.0, 3.0];
+    let co = simd::count_ones(Simd::<i32, 4>::from_array([2, 3, 7, 15]));
+    let exp_co: [i32; 4] = [1, 2, 3, 4];
+    if o.to_bits() != 8 || m.to_bits() != 8 {
         return 1;
     }
-    if simd::min(a, b)[2] != 2 || simd::abs(a)[1] != 3 || simd::sqrt(f)[3] != 3.0 || simd::count_ones(b)[0] != 1 {
-        return 2;
+    for i in 0..4usize {
+        if w[i] != exp_w[i] || g[i] != exp_g[i] || back[i] != f[i] || d[i] != exp_d[i] || c[i] != exp_c[i] {
+            return 1;
+        }
+        if mn[i] != exp_min[i] || ab[i] != exp_abs[i] || sq[i] != exp_sq[i] || co[i] != exp_co[i] {
+            return 2;
+        }
     }
     return 0;
 }
@@ -271,12 +334,13 @@ fn main_4() i32 {
     if h != T || h != table() {
         return 1;
     }
-    let e: f64 = 1.0 + 0.0000000074505805969238281;
-    let v = Simd::<f64, 2>::splat(e);
-    let c = Simd::<f64, 2>::splat(-1.0 - 0.000000014901161193847656f64);
+    let e0: f64 = 1.0 + 0x1p-27;
+    let e1: f64 = 1.0 + 0x1p-28;
+    let v = Simd::<f64, 2>::from_array([e0, e1]);
+    let c = Simd::<f64, 2>::from_array([-1.0 - 0x1p-26, -1.0 - 0x1p-27]);
     let fused = v.fma(v, c);
     let split = v * v + c;
-    if fused[0] != 0.0000000000000000555111512312578270 || split[0] != 0.0 {
+    if fused[0] != 0x1p-54 || fused[1] != 0x1p-56 || split[0] != 0.0 || split[1] != 0.0 {
         return 2;
     }
     return 0;
@@ -737,12 +801,13 @@ fn mask_counts_summed_in_loops_match() {
     let d = h::diff_build(MASK_COUNTS, ["--profile=debug"]);
     let r = h::diff_build(MASK_COUNTS, ["--profile=release"]);
     assert(d.built && r.built, "the program builds");
-    let m = h::same_runs(&d, &r, [""]);
-    if m.len() != 0 {
-        eprintln("debug and release: {}", m.as_str());
+    let dr = h::diff_run(&d, "");
+    let rr = h::diff_run(&r, "");
+    assert(dr.exit == 0 && rr.exit == 0, "the count of equal elements is their count");
+    if dr.out.as_str() != rr.out.as_str() {
+        eprintln("debug:\n{}\nrelease:\n{}", dr.out.as_str(), rr.out.as_str());
     }
-    assert(m.len() == 0, "a release build counts as a debug build");
-    assert(h::diff_run(&r, "").exit == 0, "the count of equal elements is their count");
+    assert(dr.out.as_str() == rr.out.as_str(), "a release build counts as a debug build");
     // In the vector lane the program is wasm32: no x86-64 copies or levels.
     if ARCH == Arch::X86_64 && !h::simd_lane() {
         let s = h::diff_build(MASK_COUNTS, ["--profile=release", "--simd-dispatch=off"]);
@@ -768,18 +833,18 @@ fn mask_counts_summed_in_loops_match() {
 fn operator_misuse_is_diagnosed() {
     let main = "\nfn main() i32 {\n    return 0;\n}\n";
     let cases: [[str; 2]; 10] = [
-        ["fn f(a: i32x4, b: f32x4) { let _ = a + b; }", "mismatched types"],
+        ["fn f(a: i32x4, b: f32x4) { let _ = a + b; }", "mismatched types: expected '&Simd<i32, 4>', found 'f32x4'"],
         ["fn f(a: f32x4, b: f64) { let _ = a + b; }", "the right operand is the vector type or its lane type"],
         ["fn f(a: f32x4, b: f64) { let _ = b + a; }", "the left operand is the vector type or its lane type"],
         ["fn f(a: i32x4) { let _ = a << 1u32; }", "the right operand is the vector type or its lane type"],
-        ["fn f(a: f32x4) { let _ = a << a; }", "unsatisfied interface bounds"],
-        ["fn f(a: f32x4) { let _ = a % a; }", "unsatisfied interface bounds"],
-        ["fn f(a: f32x4) { let _ = ~a; }", "unsatisfied interface bounds"],
+        ["fn f(a: f32x4) { let _ = a << a; }", "cannot call 'Simd<f32, 4>::shl': unsatisfied interface bounds"],
+        ["fn f(a: f32x4) { let _ = a % a; }", "cannot call 'Simd<f32, 4>::rem': unsatisfied interface bounds"],
+        ["fn f(a: f32x4) { let _ = ~a; }", "cannot call 'Simd<f32, 4>::bit_not': unsatisfied interface bounds"],
         [
             "fn f(a: u32x4) { let _ = -a; }",
             "cannot apply unary operator '-' to type 'Simd<u32, 4>' (its lanes have no sign)",
         ],
-        ["fn f(a: f32x4) { let _ = a.min(a); }", "unsatisfied interface bounds"],
+        ["fn f(a: f32x4) { let _ = a.min(a); }", "cannot call 'Simd<f32, 4>::min': unsatisfied interface bounds"],
         [
             "@intrinsic(\"simd.add\")\nfn g(a: f32x4, b: f32x4) f32x4;",
             "'@intrinsic' is reserved for the standard library",
@@ -791,31 +856,33 @@ fn operator_misuse_is_diagnosed() {
         h::expect_err_msg(c[1], &src, c[1]);
     }
     // The reserved attribute is the first error of the check; the build reports the unknown name too.
-    h::expect_build_err(
+    let mut errs = cli::Batch::new("", "");
+    errs.add(
         "an unknown intrinsic",
         "@intrinsic(\"simd.nope\")\nfn g(a: f32x4) f32x4;\nfn main() i32 {\n    return 0;\n}\n",
         "unknown intrinsic 'simd.nope'",
     );
-    h::expect_build_err(
+    errs.add(
         "widen to a narrower type",
         "fn main() i32 {\n    let v = Simd::<i32, 4>::splat(1).widen::<i16>();\n    return v[0] as i32 - 1;\n}\n",
         "widen: U must be a wider lane type of the same kind as T",
     );
-    h::expect_build_err(
+    errs.add(
         "bitcast to another size",
         "fn main() i32 {\n    let v = Simd::<i32, 4>::splat(1).bitcast::<u8, 8>();\n    return v[0] as i32;\n}\n",
         "bitcast: the two vectors must have the same size",
     );
-    h::expect_build_err(
+    errs.add(
         "narrow to a wider type",
         "fn main() i32 {\n    let v = Simd::<i16, 4>::splat(1).narrow::<i32>();\n    return v[0];\n}\n",
         "narrow: U must be a narrower integer type than T",
     );
-    h::expect_build_err(
+    errs.add(
         "low half of two lanes",
         "fn main() i32 {\n    let v = Simd::<i32, 2>::splat(1).low_half();\n    return v[0];\n}\n",
         "low_half: the vector needs at least 4 lanes",
     );
+    h::expect_build_errs(errs);
 }
 
 // Under --bootstrap-tags a std intrinsic whose name this compiler does not know is accepted, and so is a
@@ -921,27 +988,27 @@ fn vector_access_borrows_its_slice() {
     h::expect_err_msg(
         "a store under a shared borrow",
         "import std::simd;\nfn main() i32 {\n    let mut a = [1, 2, 3, 4];\n    let r = &a[0];\n    simd::store(a, 0, Simd::<i32, 4>::splat(0));\n    return *r;\n}\n",
-        "borrow",
+        "cannot borrow this value as mutable while it is already borrowed as immutable",
     );
     h::expect_err_msg(
         "a load under a mutable borrow",
         "import std::simd;\nfn main() i32 {\n    let mut a = [1, 2, 3, 4];\n    let m = &mut a[0];\n    let v = simd::load::<i32, 4>(a, 0);\n    *m = v[1];\n    return a[0];\n}\n",
-        "borrow",
+        "cannot borrow this value as immutable while it is already borrowed as mutable",
     );
     h::expect_err_msg(
         "a store through a `[]mut` view under a shared borrow of it",
         "import std::simd;\nfn main() i32 {\n    let mut a = [1, 2, 3, 4];\n    let s: []mut i32 = a;\n    let r = &s[0];\n    simd::store(s, 0, Simd::<i32, 4>::splat(7));\n    return *r;\n}\n",
-        "borrow",
+        "cannot assign to this value while it is borrowed",
     );
     h::expect_err_msg(
         "a `[]mut` view passed to a call under a shared borrow of it",
         "fn g(s: []mut i32) {\n    s[0] = 7;\n}\nfn main() i32 {\n    let mut a = [1, 2, 3, 4];\n    let s: []mut i32 = a;\n    let r = &s[0];\n    g(s);\n    return *r;\n}\n",
-        "borrow",
+        "cannot borrow this value as mutable while it is already borrowed as immutable",
     );
     h::expect_err_msg(
         "a write through a `[]mut` view while its `[]T` view is live",
         "fn main() i32 {\n    let mut a = [3, 4];\n    let y: []mut i32 = a;\n    let r: []i32 = y;\n    y[0] = 5;\n    return r[0];\n}\n",
-        "borrow",
+        "cannot borrow this value as mutable while it is already borrowed as immutable",
     );
 }
 
@@ -949,10 +1016,12 @@ fn vector_access_borrows_its_slice() {
 // simd128) the C of the vector operations is plain C: no target intrinsic header, no vector extension.
 @test
 fn vector_c_is_portable() {
-    let src = "fn main() i32 {\n    let v = Simd::<f32, 4>::splat(2.0);\n    let w = (v * v).sqrt().min_num(v);\n    return w[0] as i32 - 2;\n}\n";
-    h::expect_exit("the program runs", src, 0);
+    let src = "fn main() i32 {\n    let v = Simd::<f32, 4>::from_array([0.25, 1.0, 2.0, 9.0]);\n    let u = Simd::<f32, 4>::from_array([1.0, 0.5, 4.0, 2.0]);\n    let w = (v * v).sqrt().min_num(u);\n    let exp: [f32; 4] = [0.25, 0.5, 2.0, 2.0];\n    for i in 0..4usize {\n        if w[i] != exp[i] {\n            return 1 + i as i32;\n        }\n    }\n    return 0;\n}\n";
     let _env1 = cli::set_env("SC_SIMD_SCALAR", "1");
+    h::expect_exit("the scalar lowering runs", src, 0);
+    let c = h::compile_c(src);
+    assert(c.ok(), "portable C compiles");
     for needle in ["immintrin", "arm_neon", "wasm_simd128", "vector_size", "__m128"] {
-        h::expect_c_absent(needle, src, needle);
+        assert(!c.code_has(needle), needle);
     }
 }

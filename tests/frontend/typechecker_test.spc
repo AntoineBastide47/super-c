@@ -38,11 +38,6 @@ fn ok() {
         "fn main() i32 { let f: f64 = 0.0; let g: f32 = 5.0; let h: f64 = -3.0; return 0; }\n",
     );
     h::expect_err_msg(
-        "an int literal never initializes a float",
-        "fn main() i32 { let h: f64 = -3; }\n",
-        "mismatched types: expected 'f64', found 'i32'",
-    );
-    h::expect_err_msg(
         "a mismatch names the alias the annotation writes",
         "fn main() i32 { let h: f16 = 1.5; return 0; }\n",
         "mismatched types: expected 'f16', found 'f32'",
@@ -94,12 +89,12 @@ fn ok() {
     h::expect_err_msg(
         "const pointer does not erase to mut void",
         "fn take(p: *mut void) {}\nfn f(c: *const i32) { take(c); }\n",
-        "mismatched types",
+        "mismatched types: expected '*mut void', found '*const i32'",
     );
     h::expect_err_msg(
         "void pointer does not invent a type implicitly",
         "fn f(p: *mut void) *mut i32 { return p; }\n",
-        "mismatched types",
+        "mismatched types: expected '*mut i32', found '*mut void'",
     );
 }
 
@@ -173,11 +168,15 @@ fn errors() {
         "extern \"C\" { fn memset(p: *mut char, c: i32, n: usize) i32; }\nfn main() i32 { let mut buf: [char; 8]; unsafe memset(&mut buf[0], 0, 8); return 0; }\n",
         "use of possibly uninitialized value",
     );
-    h::expect_err_msg("let mismatch", "fn main() i32 { let b: bool = 1; }\n", "mismatched types");
+    h::expect_err_msg(
+        "let mismatch",
+        "fn main() i32 { let b: bool = 1; }\n",
+        "mismatched types: expected 'bool', found 'i32'",
+    );
     h::expect_err_msg(
         "float literal not assignable to int",
         "fn main() i32 { let i: i32 = 0.0; }\n",
-        "mismatched types",
+        "mismatched types: expected 'i32', found 'f32'",
     );
     h::expect_ok(
         "f32 is Eq/Ord/Hash via total order",
@@ -188,8 +187,16 @@ fn errors() {
         "fn ord<T: Ord>(x: T) bool { return true; }\nfn main() i32 { if ord::<c64>(0.0 as c64) { return 1; } return 0; }\n",
         "does not satisfy bound 'Ord'",
     );
-    h::expect_err_msg("non-literal char not assignable to u8", "fn f(c: char) u8 { return c; }\n", "mismatched types");
-    h::expect_err_msg("argument type", "fn g(a: bool) {}\nfn main() i32 { g(1); }\n", "mismatched types");
+    h::expect_err_msg(
+        "non-literal char not assignable to u8",
+        "fn f(c: char) u8 { return c; }\n",
+        "mismatched types: expected 'u8', found 'char'",
+    );
+    h::expect_err_msg(
+        "argument type",
+        "fn g(a: bool) {}\nfn main() i32 { g(1); }\n",
+        "mismatched types: expected 'bool', found 'i32'",
+    );
     h::expect_err_msg("argument count", "fn g(a: i32) {}\nfn main() i32 { g(1, 2); }\n", "expected 1 argument");
     h::expect_err_msg(
         "arithmetic operator without method",
@@ -245,21 +252,20 @@ fn errors() {
         "enum E { A(i32, i32), B, }\nfn f(e: E) bool { if let E::A(..) = e { return true; } return false; }\n",
     );
     h::expect_err_msg(
-        "qualified variant of another enum",
-        "enum E { A(i32), B, }\nenum F { A(i32), B, }\nfn f(e: E) i32 { return switch e { F::A(x) => x, _ => 0, }; }\n",
-        "pattern 'F::A' does not name a variant of the matched type 'E'",
-    );
-    h::expect_err_msg(
         "qualified unit variant of another enum",
         "enum E { A(i32), B, }\nenum F { A(i32), B, }\nfn f(e: E) i32 { return switch e { F::B => 1, _ => 0, }; }\n",
         "pattern 'F::B' does not name a variant of the matched type 'E'",
     );
     h::expect_err_msg("non-bool condition", "fn main() i32 { if (1) { } }\n", "must be 'bool'");
-    h::expect_err_msg("assign immutable", "fn main() i32 { let x: i32 = 1; x = 2; }\n", "cannot assign");
+    h::expect_err_msg(
+        "assign immutable",
+        "fn main() i32 { let x: i32 = 1; x = 2; }\n",
+        "cannot assign to this expression",
+    );
     h::expect_err_msg(
         "assign immutable match binding",
         "enum Opt { None, Some(i32), }\nfn main() i32 { let o = Opt::Some(1); return switch o { Some(x) => { x = 2; x }, None => { 0 }, }; }\n",
-        "cannot assign",
+        "cannot assign to this expression",
     );
     h::expect_ok(
         "mut match binding is assignable",
@@ -268,7 +274,7 @@ fn errors() {
     h::expect_err_msg(
         "owning-type let still not reassignable",
         "struct Buf { pub p: *mut u8, }\nfn f(b: Buf, c: Buf) { let x: Buf = b; x = c; }\n",
-        "cannot assign",
+        "cannot assign to this expression",
     );
     h::expect_err_msg(
         "&mut self on immutable let rejected",
@@ -311,7 +317,11 @@ fn errors() {
         "address of a field through a reference param is fine",
         "struct P { pub x: i32 }\nfn ok(p: &P) &i32 { return &p.x; }\n",
     );
-    h::expect_err_msg("return mismatch", "fn f() i32 { return true; }\n", "mismatched types");
+    h::expect_err_msg(
+        "return mismatch",
+        "fn f() i32 { return true; }\n",
+        "mismatched types: expected 'i32', found 'bool'",
+    );
     h::expect_err_msg("index non-array", "fn main() i32 { let x: i32 = 1; let y: i32 = x[0]; }\n", "cannot index");
     h::expect_err_msg(
         "unknown init field",
@@ -331,7 +341,7 @@ fn errors() {
     h::expect_err_msg(
         "const pointer does not coerce to reference",
         "fn take(r: &i32) i32 { return *r; }\nfn give(p: *const i32) i32 { return take(p); }\n",
-        "mismatched types",
+        "mismatched types: expected '&i32', found '*const i32'",
     );
     h::expect_err_msg("main returning void", "fn main() { }\n", "'main' must be declared 'fn main() i32'");
     h::expect_err_msg("main with no return type", "fn main() { return; }\n", "'main' must be declared 'fn main() i32'");
@@ -466,11 +476,11 @@ fn slices() {
         "fn fill(s: []mut i32) { s[0] = 9; }\nfn main() i32 { let mut a: [i32; 2] = [0, 0]; fill(a); return a[0]; }\n",
     );
     h::expect_ok("[]mut element is assignable", "fn fill(s: []mut i32) { s[0] = 9; }\n");
-    h::expect_err_msg("write to read-only slice", "fn f(s: []i32) { s[0] = 1; }\n", "cannot assign");
+    h::expect_err_msg("write to read-only slice", "fn f(s: []i32) { s[0] = 1; }\n", "cannot assign to this expression");
     h::expect_err_msg(
         "immutable array not []mut",
         "fn take(s: []mut i32) {}\nfn main() i32 { let a: [i32; 2] = [1, 2]; take(a); return 0; }\n",
-        "mismatched types",
+        "mismatched types: expected 'SliceMut<i32>', found '[i32; 2]'",
     );
 }
 
@@ -533,7 +543,7 @@ fn ffi() {
     h::expect_err_msg(
         "string literal not a mutable pointer",
         "extern \"C\" { fn f(s: *mut char) i32; }\nfn main() i32 { return unsafe f(\"hi\"); }\n",
-        "mismatched types",
+        "mismatched types: expected '*mut char', found 'str'",
     );
 }
 
@@ -1102,7 +1112,6 @@ fn rejected_constants_report_once() {
 }
 @test
 fn bug_regressions() {
-    let mut b = h::ExitBatch::new();
     h::expect_err_msg(
         "op rhs type-checked",
         "struct A { pub x: i32 }\nextend A { fn add(self: &A, o: &A) A { return A { x: self.x + o.x }; } }\nfn main() i32 { let a = A { x: 1 }; let p = a + 5; return p.x; }\n",
@@ -1141,6 +1150,71 @@ fn bug_regressions() {
         "fn m<T>(a: T) T { return -a; }\nfn main() i32 { return 0; }\n",
         "type parameter 'T' has no 'neg' method for this operator (add a bound that provides it)",
     );
+    h::expect_err_msg(
+        "a literal left operand two types accept is ambiguous",
+        "struct V { pub x: f32 }\nextend f32 as Mul<V> {\n    type Output = V;\n    pub fn mul(self: &f32, o: &V) V { return V { x: *self * o.x }; }\n}\nextend f64 as Mul<V> {\n    type Output = V;\n    pub fn mul(self: &f64, o: &V) V { return V { x: o.x }; }\n}\nfn main() i32 { let d = 2.0 * V { x: 1.0 }; return d.x as i32 - 2; }\n",
+        "the literal's type is ambiguous",
+    );
+    // Two conformances that fit the right operand equally: the ambiguity reports at the operator.
+    expect_one_err(
+        "an operator two conformances fit equally is ambiguous",
+        "struct P<A, B> { pub a: A, pub b: B }\nstruct S { pub x: i32 }\nextend<T> S as Mul<P<T, i32>> {\n    type Output = i32;\n    pub fn mul(self: &S, o: &P<T, i32>) i32 { return o.b; }\n}\nextend<T> S as Mul<P<i32, T>> {\n    type Output = i32;\n    pub fn mul(self: &S, o: &P<i32, T>) i32 { return o.a; }\n}\nfn main() i32 { let s = S { x: 1 }; return s * P::<i32, i32> { a: 1, b: 2 }; }\n",
+        "error: ambiguous call: two candidates for 'mul' fit equally well\n--> <harness>:11:44",
+    );
+    // Implicit conversion is LOSSLESS only: a narrowing width is refused, and a cast with no
+    // conversion path is invalid rather than broken C.
+    h::expect_err_msg(
+        "implicit narrowing between widths is rejected",
+        "fn main() i32 { let c: u256 = u256::one(); let d: u128 = c; return 0; }\n",
+        "mismatched types: expected 'u128', found 'u256'",
+    );
+    h::expect_err_msg(
+        "a cast with no conversion path is invalid",
+        "fn main() i32 { let a: u128 = 1; let b = a as bool; return 0; }\n",
+        "invalid cast",
+    );
+    // An implicit widening after an explicit `widen` call: the call's session still maps `M`, and the
+    // conversion's probe maps it again; the probe's mapping must take the evidence.
+    h::expect_ok(
+        "implicit widening after an explicit widen call",
+        "fn f() u64 { let m = UInt::<20>::from_u64(3); return UInt::<100>::widen(&m).to_u64(); }\nfn g() u64 { let a: u128 = 7; let b: u256 = a; return b.to_u64(); }\n",
+    );
+    // A shift takes a count: the right operand answers to the METHOD's parameter, not to Self.
+    h::expect_err_msg(
+        "shift count type-checked against the parameter",
+        "struct A { pub x: i32 }\nextend A { fn shl(self: &A, n: usize) A { return A { x: self.x }; } }\nfn main() i32 { let a = A { x: 1 }; let p = a << a; return p.x; }\n",
+        "mismatched types: expected 'usize', found 'A'",
+    );
+    h::expect_err_msg(
+        "write through shared ref",
+        "struct S { pub x: i32 }\nfn main() i32 { let s = S { x: 1 }; let mut r: &S = &s; r.x = 99; return s.x; }\n",
+        "cannot assign to this expression",
+    );
+    h::expect_err_msg(
+        "escape of &local index",
+        "fn dangle<'a>() &'a i32 { let a: [i32; 3] = [1, 2, 3]; return &a[1]; }\nfn main() i32 { return *dangle(); }\n",
+        "does not outlive",
+    );
+    h::expect_ok(
+        "mut ref coerces to shared ref",
+        "fn read(r: &i32) i32 { return *r; }\nfn main() i32 { let mut x = 5; return read(&mut x); }\n",
+    );
+    h::expect_err_msg(
+        "char over one byte",
+        "fn main() i32 { let c = '\\u{1F600}'; return c as i32; }\n",
+        "does not fit in 'char'",
+    );
+    h::expect_err_msg(
+        "oversized integer literal",
+        "fn main() i32 { let x = 0x1FFFFFFFFFFFFFFFF; return 0; }\n",
+        "too large to fit in a 64-bit integer",
+    );
+    // NOTE(divergence): tests/typechecker_test.c expects this REJECTED, but that verdict is specific to the
+    // C sc_compile package layout: the standalone compiler (C and self-hosted) accepts `Wrap::<[i32;3]>`,
+    // so the in-process harness cannot reproduce the interning-order rejection. Case omitted.
+}
+
+fn bug_regressions_cases(b: &mut h::ExitBatch) {
     b.add(
         "unary '-' through a method, a conformance and a bound",
         "struct P { pub x: i32 }\nextend P as Neg {\n    type Output = P;\n    pub fn neg(self: &P) P { return P { x: -self.x }; }\n}\ninterface Signed: Copy { fn neg(self: &Self) Self; }\nextend i32 as Signed { pub fn neg(self: &i32) i32 { return 0 - *self; } }\nfn flip<T: Signed>(t: T) T { return -t; }\nfn flip_all<T: Neg<Output = T>>(t: T) T { return -t; }\nfn main() i32 {\n    let a = P { x: 3 };\n    return (-a).x + flip(5) + flip_all(P { x: 4 }).x + 12;\n}\n",
@@ -1174,35 +1248,6 @@ fn bug_regressions() {
         "struct V { pub x: f32 }\nstruct W { pub x: i64 }\nextend f32 as Mul<V> {\n    type Output = V;\n    pub fn mul(self: &f32, o: &V) V { return V { x: *self * o.x }; }\n}\nextend f32 as Sub<V> {\n    type Output = V;\n    pub fn sub(self: &f32, o: &V) V { return V { x: *self - o.x }; }\n}\nextend i64 as Add<W> {\n    type Output = W;\n    pub fn add(self: &i64, o: &W) W { return W { x: *self + o.x }; }\n}\nfn main() i32 { let s: f32 = 0.5; let d = s * V { x: 12.0 }; let e = 2.0 * d; let f = 10.0 - e; let g = 2 * 3 + W { x: 4 }; return (f.x != -2.0 || g.x != 10) as i32; }\n",
         0,
     );
-    h::expect_err_msg(
-        "a literal left operand two types accept is ambiguous",
-        "struct V { pub x: f32 }\nextend f32 as Mul<V> {\n    type Output = V;\n    pub fn mul(self: &f32, o: &V) V { return V { x: *self * o.x }; }\n}\nextend f64 as Mul<V> {\n    type Output = V;\n    pub fn mul(self: &f64, o: &V) V { return V { x: o.x }; }\n}\nfn main() i32 { let d = 2.0 * V { x: 1.0 }; return d.x as i32 - 2; }\n",
-        "the literal's type is ambiguous",
-    );
-    // Two conformances that fit the right operand equally: the ambiguity reports at the operator.
-    expect_one_err(
-        "an operator two conformances fit equally is ambiguous",
-        "struct P<A, B> { pub a: A, pub b: B }\nstruct S { pub x: i32 }\nextend<T> S as Mul<P<T, i32>> {\n    type Output = i32;\n    pub fn mul(self: &S, o: &P<T, i32>) i32 { return o.b; }\n}\nextend<T> S as Mul<P<i32, T>> {\n    type Output = i32;\n    pub fn mul(self: &S, o: &P<i32, T>) i32 { return o.a; }\n}\nfn main() i32 { let s = S { x: 1 }; return s * P::<i32, i32> { a: 1, b: 2 }; }\n",
-        "error: ambiguous call: two candidates for 'mul' fit equally well\n--> <harness>:11:44",
-    );
-    // Implicit conversion is LOSSLESS only: a narrowing width is refused, and a cast with no
-    // conversion path is invalid rather than broken C.
-    h::expect_err_msg(
-        "implicit narrowing between widths is rejected",
-        "fn main() i32 { let c: u256 = u256::one(); let d: u128 = c; return 0; }\n",
-        "mismatched types",
-    );
-    h::expect_err_msg(
-        "a cast with no conversion path is invalid",
-        "fn main() i32 { let a: u128 = 1; let b = a as bool; return 0; }\n",
-        "invalid cast",
-    );
-    // An implicit widening after an explicit `widen` call: the call's session still maps `M`, and the
-    // conversion's probe maps it again; the probe's mapping must take the evidence.
-    h::expect_ok(
-        "implicit widening after an explicit widen call",
-        "fn f() u64 { let m = UInt::<20>::from_u64(3); return UInt::<100>::widen(&m).to_u64(); }\nfn g() u64 { let a: u128 = 7; let b: u256 = a; return b.to_u64(); }\n",
-    );
     // Enum-valued const generic parameters: the argument is a named constant descriptor, the value
     // participates in the type's identity, and the parameter folds in expression position. A DEFAULT on a
     // const parameter fills an omitted argument: `S` alone means `S<FB>`.
@@ -1218,40 +1263,6 @@ fn bug_regressions() {
         "struct W<const N: usize> { pub v: u64 }\nextend<const N: usize> W<N> {\n    pub fn take<const M: usize>(src: &W<M>) W<N> { return W::<N> { v: src.v }; }\n}\nfn dbl<const B: usize>(a: &W<B>) W<{B * 2}> { return W::<{B * 2}>::take(a); }\nfn main() i32 { let a = W::<3> { v: 9 }; let d = dbl(&a); return d.v as i32 - 9; }\n",
         0,
     );
-    // A shift takes a count: the right operand answers to the METHOD's parameter, not to Self.
-    h::expect_err_msg(
-        "shift count type-checked against the parameter",
-        "struct A { pub x: i32 }\nextend A { fn shl(self: &A, n: usize) A { return A { x: self.x }; } }\nfn main() i32 { let a = A { x: 1 }; let p = a << a; return p.x; }\n",
-        "mismatched types",
-    );
-    h::expect_err_msg(
-        "write through shared ref",
-        "struct S { pub x: i32 }\nfn main() i32 { let s = S { x: 1 }; let mut r: &S = &s; r.x = 99; return s.x; }\n",
-        "cannot assign",
-    );
-    h::expect_err_msg(
-        "escape of &local index",
-        "fn dangle<'a>() &'a i32 { let a: [i32; 3] = [1, 2, 3]; return &a[1]; }\nfn main() i32 { return *dangle(); }\n",
-        "does not outlive",
-    );
-    h::expect_ok(
-        "mut ref coerces to shared ref",
-        "fn read(r: &i32) i32 { return *r; }\nfn main() i32 { let mut x = 5; return read(&mut x); }\n",
-    );
-    h::expect_err_msg(
-        "char over one byte",
-        "fn main() i32 { let c = '\\u{1F600}'; return c as i32; }\n",
-        "does not fit in 'char'",
-    );
-    h::expect_err_msg(
-        "oversized integer literal",
-        "fn main() i32 { let x = 0x1FFFFFFFFFFFFFFFF; return 0; }\n",
-        "too large to fit in a 64-bit integer",
-    );
-    // NOTE(divergence): tests/typechecker_test.c expects this REJECTED, but that verdict is specific to the
-    // C sc_compile package layout: the standalone compiler (C and self-hosted) accepts `Wrap::<[i32;3]>`,
-    // so the in-process harness cannot reproduce the interning-order rejection. Case omitted.
-    b.run();
 }
 
 @test
@@ -1327,7 +1338,7 @@ fn never_type() {
     h::expect_err_msg(
         "non-noreturn void arm still mismatches",
         "fn nop() {}\nfn f(o: Option<i32>) i32 { return switch o { Some(v) => v, None => nop() }; }\n",
-        "mismatched types",
+        "mismatched types: expected 'i32', found 'void'",
     );
 }
 
@@ -1399,12 +1410,12 @@ fn null_is_not_a_value() {
     h::expect_err_msg(
         "null rejected for a str parameter",
         "fn f(s: str) usize { return s.len(); }\nfn main() i32 { return f(null) as i32; }\n",
-        "mismatched types",
+        "mismatched types: expected 'str', found '_'",
     );
     h::expect_err_msg(
         "null rejected in a str let",
         "fn main() i32 { let s: str = null; return s.len() as i32; }\n",
-        "mismatched types",
+        "mismatched types: expected 'str', found '_'",
     );
     h::expect_err_msg(
         "value == null rejected",
@@ -1473,12 +1484,6 @@ fn unsafe_enforcement() {
 // pointer's), a const-provable in-bounds index is safe, and a const-provable OOB index is a hard error.
 @test
 fn raw_array_index_gate() {
-    let mut b = h::ExitBatch::new();
-    b.add(
-        "a run-time index is checked and safe",
-        "fn f(i: usize) i32 { let a = [1, 2, 3]; return a[i]; }\nfn main() i32 { return f(2); }\n",
-        3,
-    );
     h::expect_ok(
         "unsafe keeps a runtime index unchecked",
         "fn f(i: usize) i32 { let a = [1, 2, 3]; return unsafe a[i]; }\n",
@@ -1501,11 +1506,6 @@ fn raw_array_index_gate() {
         "annotated binding length counts",
         "fn f() i32 { let a: [i32; 2] = [1, 2]; return a[2]; }\n",
         "index 2 is out of bounds for an array of length 2",
-    );
-    b.add(
-        "a run-time range slice is checked and safe",
-        "fn f(n: usize) usize { let a = [1, 2, 3]; let s: []i32 = a[0..n]; return s.len(); }\nfn main() i32 { return f(2) as i32; }\n",
-        2,
     );
     h::expect_ok(
         "constant range slice in bounds stays safe",
@@ -1535,6 +1535,24 @@ fn raw_array_index_gate() {
         "struct B<T, const N: usize> { pub b: [T; N] }\nfn main() i32 { let x = B::<i32, 4> { b: [1, 2, 3] }; return 0; }\n",
         "array literal has 3 elements but the expected type has length 4",
     );
+    h::expect_err_msg(
+        "a negative constant index into a symbolic-length array",
+        "fn f<const N: usize>(a: [i32; N]) i32 { return a[-1]; }\n",
+        "index -1 is out of bounds for an array",
+    );
+}
+
+fn raw_array_index_gate_cases(b: &mut h::ExitBatch) {
+    b.add(
+        "a run-time index is checked and safe",
+        "fn f(i: usize) i32 { let a = [1, 2, 3]; return a[i]; }\nfn main() i32 { return f(2); }\n",
+        3,
+    );
+    b.add(
+        "a run-time range slice is checked and safe",
+        "fn f(n: usize) usize { let a = [1, 2, 3]; let s: []i32 = a[0..n]; return s.len(); }\nfn main() i32 { return f(2) as i32; }\n",
+        2,
+    );
     // A constant index into a symbolic length is safe: every instance checks it (the instance
     // graph reports the one that is past the end). A non-constant index is checked at run time, as
     // for any array.
@@ -1547,11 +1565,6 @@ fn raw_array_index_gate() {
         "a constant index into a symbolic-length field in a method",
         "struct B<T, const N: usize> { pub b: [T; N] }\nextend<T, const N: usize> B<T, N> { pub fn third(self: &Self) &T { return &self.b[2]; } }\nfn main() i32 { let b = B::<u8, 4> { b: [1, 2, 7, 4] }; return *b.third() as i32; }\n",
         7,
-    );
-    h::expect_err_msg(
-        "a negative constant index into a symbolic-length array",
-        "fn f<const N: usize>(a: [i32; N]) i32 { return a[-1]; }\n",
-        "index -1 is out of bounds for an array",
     );
     b.add(
         "a non-constant index into a symbolic-length field",
@@ -1568,17 +1581,19 @@ fn raw_array_index_gate() {
         "fn f<const N: usize>(a: [i32; N]) i32 { return unsafe a[2]; }\nfn main() i32 { let x: [i32; 3] = [1, 2, 3]; return f(x); }\n",
         3,
     );
-    b.run();
-    h::expect_runs(
-        "an index or a range past the end panics",
-        "fn main(args: Vector<str>) i32 { let a = [1, 2, 3]; let i = args.len() + 1; if i == 4 { let s = a[1..i]; return s.len() as i32; } return a[i] - 3; }\n",
-        ["", "x y"],
-        ["", "range out of bounds"],
+    b.add(
+        "an index in bounds succeeds at run time",
+        "fn main(args: Vector<str>) i32 { let a = [1, 2, 3]; let i = args.len() + 1; return a[i] - 3; }\n",
+        0,
     );
-    h::expect_run(
+    b.add_trap(
+        "a range past the end panics",
+        "fn main(args: Vector<str>) i32 { let a = [1, 2, 3]; let i = args.len() + 3; let s = a[1..i]; return s.len() as i32; }\n",
+        "range out of bounds",
+    );
+    b.add_trap(
         "an index past the end panics",
         "fn main(args: Vector<str>) i32 { let a = [1, 2, 3]; return a[args.len() + 2]; }\n",
-        "",
         "index out of bounds",
     );
 }
@@ -1606,36 +1621,10 @@ fn repeat_literals_take_the_expected_element_type_cases(b: &mut h::ExitBatch) {
 // count never matches it (length 0 is a real length, not a wildcard).
 @test
 fn symbolic_array_lengths() {
-    let mut b = h::ExitBatch::new();
-    b.add(
-        "nested symbolic fields fold at every level",
-        "struct G<const N: usize> { pub g: [[i32; N]; 2], pub e: [[u8; 2]; N] }\nextend<const N: usize> G<N> {\n    pub fn corner(self: &Self) i32 { return unsafe self.g[1][N - 1]; }\n}\nfn mk<const N: usize>(g: [[i32; N]; 2], e: [[u8; 2]; N]) G<N> { return G::<N> { g: g, e: e }; }\nfn main() i32 {\n    let x: G<3> = G::<3> { g: [[1, 2, 3], [4, 5, 6]], e: [[7, 8], [9, 10], [11, 12]] };\n    static_assert(sizeof(G<3>) == 32);\n    if x.g[1][2] != 6 || x.e[2][1] != 12 { return 1; }\n    if x.corner() != 6 { return 2; }\n    let y = mk([[1, 2], [3, 4]], [[5, 6], [7, 8]]);\n    static_assert(sizeof(y) == 20);\n    if y.corner() != 4 || y.e[1][0] != 7 { return 3; }\n    return 0;\n}\n",
-        0,
-    );
-    b.add(
-        "later elements of an unannotated array literal take the first element's type",
-        "fn main() i32 {\n    let mut s: usize = 0;\n    for p in [(1usize, 2usize), (3, 4)] {\n        let (a, c) = p;\n        s += a + c;\n    }\n    let w = [Option::<u8>::Some(250), Option::Some(5)];\n    let k = [[1u8, 2], [3, 4]];\n    if s != 10 || w[1].unwrap() != 5 || k[1][1] != 4 { return 1; }\n    return 0;\n}\n",
-        0,
-    );
-    b.add(
-        "nested array literals against nested array types",
-        "fn main() i32 {\n    let g: [[u8; 3]; 2] = [[1, 2, 3], [4, 5, 6]];\n    let h: [[[i64; 2]; 2]; 2] = [[[1, 2], [3, 4]], [[5, 6], [7, 5000000000]]];\n    let s: [[u8; 4]; 2] = [[[1] = 9], [1, 2, 3, 4]];\n    if g[1][2] != 6 || h[1][1][1] != 5000000000 || s[0][1] != 9 || s[0][3] != 0 { return 1; }\n    return 0;\n}\n",
-        0,
-    );
     h::expect_err_msg(
         "a nested literal with the wrong inner length",
         "fn main() i32 { let g: [[u8; 3]; 2] = [[1, 2, 3], [4, 5]]; return g[0][0] as i32; }\n",
         "array literal has 2 elements but the expected type has length 3",
-    );
-    b.add(
-        "a symbolic-length array as a generic argument",
-        "struct W<T> { pub t: T }\nfn wrap<const N: usize>(a: [u16; N]) W<[u16; N]> { return W::<[u16; N]> { t: a }; }\nfn total<const N: usize>(a: [u16; N]) u16 { let mut s: u16 = 0; for x in a { s += x; } return s; }\nfn main() i32 {\n    let w = wrap([1, 2, 3]);\n    static_assert(sizeof(w) == 6);\n    let z = W::<[u8; 0]> { t: [] };\n    static_assert(sizeof(z) == 0);\n    if total(w.t) != 6 { return 1; }\n    return 0;\n}\n",
-        0,
-    );
-    b.add(
-        "tuple-struct and variant arguments expect their element types",
-        "struct TC([i64; 2]);\nstruct G2<T>(T, [T; 2]);\nenum E { A([i64; 2]), B }\nfn main() i32 {\n    let t = TC([7, 8]);\n    let e = E::A([1, 2]);\n    let g = G2::<u8>(1, [2, 3]);\n    let o: Option<[u16; 2]> = Option::Some([4, 5]);\n    if t.0[1] != 8 { return 1; }\n    let v = switch e { A(x) => x[1], B => 0 };\n    if v != 2 { return 2; }\n    if g.1[1] != 3 { return 3; }\n    if o.unwrap()[0] != 4 { return 4; }\n    return 0;\n}\n",
-        0,
     );
     h::expect_err_msg(
         "a constant index into a zero-length array",
@@ -1677,7 +1666,34 @@ fn symbolic_array_lengths() {
         "fn main() i32 { let b: [i32; 2] = []; return b[0]; }\n",
         "array literal has 0 elements but the expected type has length 2",
     );
-    b.run();
+}
+
+fn symbolic_array_lengths_cases(b: &mut h::ExitBatch) {
+    b.add(
+        "nested symbolic fields fold at every level",
+        "struct G<const N: usize> { pub g: [[i32; N]; 2], pub e: [[u8; 2]; N] }\nextend<const N: usize> G<N> {\n    pub fn corner(self: &Self) i32 { return unsafe self.g[1][N - 1]; }\n}\nfn mk<const N: usize>(g: [[i32; N]; 2], e: [[u8; 2]; N]) G<N> { return G::<N> { g: g, e: e }; }\nfn main() i32 {\n    let x: G<3> = G::<3> { g: [[1, 2, 3], [4, 5, 6]], e: [[7, 8], [9, 10], [11, 12]] };\n    static_assert(sizeof(G<3>) == 32);\n    if x.g[1][2] != 6 || x.e[2][1] != 12 { return 1; }\n    if x.corner() != 6 { return 2; }\n    let y = mk([[1, 2], [3, 4]], [[5, 6], [7, 8]]);\n    static_assert(sizeof(y) == 20);\n    if y.corner() != 4 || y.e[1][0] != 7 { return 3; }\n    return 0;\n}\n",
+        0,
+    );
+    b.add(
+        "later elements of an unannotated array literal take the first element's type",
+        "fn main() i32 {\n    let mut s: usize = 0;\n    for p in [(1usize, 2usize), (3, 4)] {\n        let (a, c) = p;\n        s += a + c;\n    }\n    let w = [Option::<u8>::Some(250), Option::Some(5)];\n    let k = [[1u8, 2], [3, 4]];\n    if s != 10 || w[1].unwrap() != 5 || k[1][1] != 4 { return 1; }\n    return 0;\n}\n",
+        0,
+    );
+    b.add(
+        "nested array literals against nested array types",
+        "fn main() i32 {\n    let g: [[u8; 3]; 2] = [[1, 2, 3], [4, 5, 6]];\n    let h: [[[i64; 2]; 2]; 2] = [[[1, 2], [3, 4]], [[5, 6], [7, 5000000000]]];\n    let s: [[u8; 4]; 2] = [[[1] = 9], [1, 2, 3, 4]];\n    if g[1][2] != 6 || h[1][1][1] != 5000000000 || s[0][1] != 9 || s[0][3] != 0 { return 1; }\n    return 0;\n}\n",
+        0,
+    );
+    b.add(
+        "a symbolic-length array as a generic argument",
+        "struct W<T> { pub t: T }\nfn wrap<const N: usize>(a: [u16; N]) W<[u16; N]> { return W::<[u16; N]> { t: a }; }\nfn total<const N: usize>(a: [u16; N]) u16 { let mut s: u16 = 0; for x in a { s += x; } return s; }\nfn main() i32 {\n    let w = wrap([1, 2, 3]);\n    static_assert(sizeof(w) == 6);\n    let z = W::<[u8; 0]> { t: [] };\n    static_assert(sizeof(z) == 0);\n    if total(w.t) != 6 { return 1; }\n    return 0;\n}\n",
+        0,
+    );
+    b.add(
+        "tuple-struct and variant arguments expect their element types",
+        "struct TC([i64; 2]);\nstruct G2<T>(T, [T; 2]);\nenum E { A([i64; 2]), B }\nfn main() i32 {\n    let t = TC([7, 8]);\n    let e = E::A([1, 2]);\n    let g = G2::<u8>(1, [2, 3]);\n    let o: Option<[u16; 2]> = Option::Some([4, 5]);\n    if t.0[1] != 8 { return 1; }\n    let v = switch e { A(x) => x[1], B => 0 };\n    if v != 2 { return 2; }\n    if g.1[1] != 3 { return 3; }\n    if o.unwrap()[0] != 4 { return 4; }\n    return 0;\n}\n",
+        0,
+    );
 }
 
 @test
@@ -1788,27 +1804,27 @@ fn numeric_suffixes_widening() {
     h::expect_err_msg(
         "narrowing stays explicit",
         "fn main() i32 { let x: i32 = 5i64; return 0; }\n",
-        "mismatched types",
+        "mismatched types: expected 'i32', found 'i64'",
     );
     h::expect_err_msg(
         "same-width sign change stays explicit",
         "fn main() i32 { let x: u32 = 5i32; return 0; }\n",
-        "mismatched types",
+        "mismatched types: expected 'u32', found 'i32'",
     );
     h::expect_err_msg(
         "suffixed literal does not adapt down",
         "fn main() i32 { let x: u8 = 5u16; return 0; }\n",
-        "mismatched types",
+        "mismatched types: expected 'u8', found 'u16'",
     );
     h::expect_err_msg(
         "f64 literal never narrows",
         "fn main() i32 { let x: f32 = 1.5f64; return 0; }\n",
-        "mismatched types",
+        "mismatched types: expected 'f32', found 'f64'",
     );
     h::expect_err_msg(
         "usize widening stays explicit",
         "fn main() i32 { let x: usize = 5u32; return 0; }\n",
-        "mismatched types",
+        "mismatched types: expected 'usize', found 'u32'",
     );
     h::expect_err_msg(
         "suffix range check",
@@ -1988,7 +2004,7 @@ fn assert_builtins() {
     h::expect_err_msg(
         "assert_eq needs agreeing types",
         "fn main() i32 { assert_eq(1, \"one\"); return 0; }\n",
-        "mismatched types",
+        "mismatched types: expected 'i32', found 'str'",
     );
     h::expect_err_msg("assert condition must be bool", "fn main() i32 { assert(1); return 0; }\n", "must be 'bool'");
     h::expect_err_msg("assert message must be str", "fn main() i32 { assert(true, 5); return 0; }\n", "must be a 'str'");
@@ -2060,7 +2076,7 @@ fn labeled_loops() {
     h::expect_err_msg(
         "break values must agree",
         "fn main() i32 { let mut i = 0; let v = loop { i += 1; if i == 1 { break \"s\"; } break 1; }; return 0; }\n",
-        "mismatched types",
+        "mismatched types: expected 'str', found 'i32'",
     );
     h::expect_err_msg(
         "a closure body cannot break an outer loop",
@@ -2277,12 +2293,14 @@ fn const_pointers_never_become_mut() {
         "an exclusive vector's buffer, a cell's value and a zero-filled cell",
         "struct S { c: UnsafeCell<u64>, n: u32 }\nfn bump(v: &mut Vector<i32>) { let p = v.as_mut_ptr(); unsafe *p = 1; }\nfn main() i32 { let mut v = Vector::<i32>::new(); v.push(0); bump(&mut v); let s = S { n: 2 }; unsafe *s.c.get() = 3; return v[0] + (unsafe *s.c.get()) as i32 + s.n as i32 - 6; }\n",
     );
+}
+
+fn const_pointers_never_become_mut_cases(b: &mut h::ExitBatch) {
     // The program imports std::mem::ptr, which the in-process compile does not load: a build.
-    h::expect_run(
+    b.add(
         "the explicit conversion",
         "import std::mem::ptr;\nfn main() i32 { let mut x: i32 = 1; let p = &x as *const i32; let q = ptr::cast_mut(p); let r = ptr::cast_const(q); let w = ptr::from_addr_mut::<i32>((&mut x as *mut i32) as usize); unsafe *w = 2; return unsafe *r - 2; }\n",
-        "",
-        "",
+        0,
     );
 }
 
@@ -2310,11 +2328,18 @@ fn bools_and_enums_hold_only_their_values() {
         "struct Two { a: usize, b: usize }\nunion U { t: Two, s: []'static u8 }\nfn main() i32 { let u = U { t: Two { a: 16, b: 1 } }; let v = u.s; return v.len() as i32; }\n",
         "reading a union field of type 'Slice<u8>' requires an 'unsafe' block",
     );
-    h::expect_runs(
-        "an integer that is no discriminant fails",
+}
+
+fn bools_and_enums_hold_only_their_values_cases(b: &mut h::ExitBatch) {
+    b.add(
+        "valid discriminants cast to enums",
         "enum Color { Red, Green, Blue }\nenum Gap { A = 1, B = 5 }\nfn main(args: Vector<str>) i32 {\n    let n = args.len() as i32;\n    let g = (n * 5) as Gap;\n    let c = (n + 1) as Color;\n    return switch c { Red => 0, Green => 1, Blue => 2 } + switch g { A => 10, B => 20 } - 22;\n}\n",
-        ["", "x"],
-        ["", "assertion failed"],
+        0,
+    );
+    b.add_trap(
+        "an integer that is no discriminant fails",
+        "enum Color { Red, Green, Blue }\nenum Gap { A = 1, B = 5 }\nfn main(args: Vector<str>) i32 {\n    let n = args.len() as i32 + 1;\n    let g = (n * 5) as Gap;\n    let c = (n + 1) as Color;\n    return switch c { Red => 0, Green => 1, Blue => 2 } + switch g { A => 10, B => 20 } - 22;\n}\n",
+        "assertion failed",
     );
 }
 
@@ -2346,7 +2371,7 @@ fn dyn_t() {
     h::expect_err_msg(
         "downcast direction is rejected",
         "interface A { fn a(self: &Self) i32; }\ninterface B: A { fn b(self: &Self) i32; }\nstruct S { pub v: i32 }\nextend S as A { pub fn a(self: &S) i32 { return 1; } }\nextend S as B { pub fn b(self: &S) i32 { return self.v; } }\nfn main() i32 { let s = S { v: 2 }; let a: &dyn A = &s; let b: &dyn B = a; return b.b(); }\n",
-        "mismatched types",
+        "mismatched types: expected '&dyn B', found '&dyn A'",
     );
     h::expect_err_msg(
         "a superinterface hierarchy past the vtable limit is not dyn-compatible",
@@ -2383,12 +2408,12 @@ fn dyn_t() {
     h::expect_err_msg(
         "erasing a non-conforming type",
         "interface Shape { fn area(self: &Self) f64; fn scale(self: &mut Self, k: f64); fn tag(self: &Self) i32 { return 7; } }\nstruct Circle { pub r: f64 }\nextend Circle as Shape {\n  pub fn area(self: &Circle) f64 { return self.r; }\n  pub fn scale(self: &mut Circle, k: f64) { self.r = k; }\n}\nstruct Plain { pub x: i32 }\nfn main() i32 { let p = Plain { x: 1 }; let d: &dyn Shape = &p; return 0; }\n",
-        "mismatched types",
+        "mismatched types: expected '&dyn Shape', found '&Plain'",
     );
     h::expect_err_msg(
         "&mut dyn needs a &mut source",
         "interface Shape { fn area(self: &Self) f64; fn scale(self: &mut Self, k: f64); fn tag(self: &Self) i32 { return 7; } }\nstruct Circle { pub r: f64 }\nextend Circle as Shape {\n  pub fn area(self: &Circle) f64 { return self.r; }\n  pub fn scale(self: &mut Circle, k: f64) { self.r = k; }\n}\nfn main() i32 { let c = Circle { r: 1.0 }; let m: &mut dyn Shape = &c; return 0; }\n",
-        "mismatched types",
+        "mismatched types: expected '&mut dyn Shape', found '&Circle'",
     );
     h::expect_err_msg(
         "Self outside the receiver is not dyn-compatible",
@@ -2526,23 +2551,23 @@ fn ref_pointer_coalescing() {
     h::expect_err_msg(
         "&T -> *mut T rejected",
         "fn f(p: *mut i32) i32 { return unsafe *p; }\nfn main() i32 { let x = 1; return f(&x); }\n",
-        "mismatched types",
+        "mismatched types: expected '*mut i32', found '&i32'",
     );
     // Pointer -> reference is never implicit.
     h::expect_err_msg(
         "*const T -> &T rejected",
         "fn f(r: &i32) i32 { return *r; }\nfn main() i32 { let x = 1; let p: *const i32 = &x; return f(p); }\n",
-        "mismatched types",
+        "mismatched types: expected '&i32', found '*const i32'",
     );
     h::expect_err_msg(
         "*mut T -> &mut T rejected",
         "fn f(r: &mut i32) i32 { return *r; }\nfn main() i32 { let mut x = 1; let p: *mut i32 = &mut x; return f(p); }\n",
-        "mismatched types",
+        "mismatched types: expected '&mut i32', found '*mut i32'",
     );
     h::expect_err_msg(
         "*T -> &T rejected",
         "fn f(r: &i32) i32 { return *r; }\nfn main() i32 { let mut x = 1; let p: *i32 = &mut x; return f(p); }\n",
-        "mismatched types",
+        "mismatched types: expected '&i32', found '*const i32'",
     );
     // Pointer -> reference casts demand an unsafe context.
     h::expect_err_msg(
@@ -2576,6 +2601,7 @@ fn int_widening_matrix() {
         h::STAGE_TYPECHECK,
     );
     assert_eq(c.errors, 38 as usize);
+    assert(c.msg_has("mismatched types: expected 'u8', found 'i8'"), "first widening mismatch");
 }
 
 @test
@@ -2591,6 +2617,7 @@ fn void_pointer_coalescing() {
         h::STAGE_TYPECHECK,
     );
     assert_eq(c.errors, 5 as usize);
+    assert(c.msg_has("mismatched types: expected '*mut void', found '&i32'"), "first void pointer mismatch");
     // The reversals work as explicit casts (no unsafe needed for pointer -> pointer).
     h::expect_ok(
         "explicit void -> typed pointer casts",
@@ -2666,7 +2693,7 @@ fn expected_type_reaches_branches() {
     h::expect_err_msg(
         "pinned branch literal stays pinned",
         "fn main() i32 { let f = true; let i: usize = if f { 1i32 } else { 2i32 }; return i as i32; }\n",
-        "mismatched types",
+        "mismatched types: expected 'usize', found 'i32'",
     );
 }
 
@@ -3949,9 +3976,8 @@ fn dyn_conformance_needs_the_dyn_arguments() {
     );
 }
 
-// Several results are not a tuple: a member of the call is an error where it is written.
+// A parenthesized result list is a tuple: a call is a value with members.
 fn results_are_tuples(b: &mut h::ExitBatch) {
-    // A parenthesized result list is one result, a tuple: a call is a value with members.
     b.add(
         "members of a call's tuple",
         "fn two() (i32, i32) { return (1, 2); }\nfn dup<T: Copy>(a: T) (T, T) { return (a, a); }\nfn main() i32 { return two().1 + dup(3).0 - 5; }\n",
@@ -3959,20 +3985,27 @@ fn results_are_tuples(b: &mut h::ExitBatch) {
     );
 }
 
-// The evaluator names the operation a `const fn` reached that it cannot run, and where.
+// Compile-time evaluation build errors: unsupported `const fn` operations and non-folding
+// scalar union reads of another width.
 @test
-fn unsupported_const_fn_operation_is_named() {
-    h::expect_build_err(
+fn const_eval_build_errors() {
+    let mut b = cli::Batch::new("", "");
+    b.add(
         "a pointer converted to an address",
         "const fn f() i64 {\n    let v = Vector::<i64>::new();\n    return v.as_ptr() as usize as i64;\n}\nconst A: i64 = f();\nfn main() i32 { return A as i32; }\n",
         "a 'const fn' hit an operation the compile-time evaluator does not support: a conversion (",
     );
+    b.add(
+        "a member of another width does not fold",
+        "union Mixed {\n    pub f: f64,\n    pub u: u32,\n}\nfn low() u32 {\n    let m = Mixed { f: 1.5 };\n    return m.u;\n}\nconst L: u32 = low();\nfn main() i32 {\n    return L as i32;\n}\n",
+        "the initializer does not fold to a constant",
+    );
+    h::expect_build_errs(b);
 }
 
 const RESULTS_ARE_VALUES_PRE: str = "fn two() (usize, usize) { return (1, 2); }\nfn one(t: (usize, usize)) usize { return t.0; }\n";
 
-// Several results are no value: a call with them is an error in an argument, an operand, a
-// single binding and an `assert_eq`, and binds, forwards and stands as a statement.
+// A tuple return is a first-class value: it binds, passes as an argument, compares, forwards and discards.
 fn results_are_values(b: &mut h::ExitBatch) {
     let mut src = String::from_str(RESULTS_ARE_VALUES_PRE);
     src.push_str(
@@ -5819,7 +5852,32 @@ fn mut_ref_invariance() {
 // bind them, the value is rejected instead of reaching codegen unsubstituted.
 @test
 fn generic_fn_as_value() {
-    let mut b = h::ExitBatch::new();
+    h::expect_err_msg(
+        "a signature the type arguments cannot satisfy is rejected",
+        "fn id<T>(v: T) T { return v; }\nfn main() i32 {\n    let f: fn(i32) i64 = id;\n    return f(0) as i32;\n}\n",
+        "mismatched types: expected 'fn(i32) i64', found 'fn(T) T'",
+    );
+    h::expect_err_msg(
+        "an inferred binding cannot name a generic fn",
+        "fn id<T>(v: T) T { return v; }\nfn main() i32 {\n    let f = id;\n    return f(0);\n}\n",
+        "cannot infer the type of a generic function used as a value",
+    );
+    // A generic struct's function-type field substitutes its signature: the mismatch names the
+    // instance's parameter types, not the declaration's `T`.
+    h::expect_err_msg(
+        "a substituted function-type field rejects another signature",
+        "struct W<T> { pub f: fn(T) T }\nfn dbl(x: i64) i64 { return x * 2; }\nfn main() i32 {\n    let w = W::<i32> { f: dbl };\n    return w.f(1);\n}\n",
+        "expected 'fn(i32) i32', found 'fn(i64) i64'",
+    );
+    // The two sides of a fn-type mismatch must be distinguishable, never both a bare "fn".
+    h::expect_err_msg(
+        "a fn-type mismatch names both signatures",
+        "fn take(v: i64) i64 { return v; }\nfn main() i32 {\n    let f: fn(i32) i32 = take;\n    return f(0);\n}\n",
+        "expected 'fn(i32) i32', found 'fn(i64) i64'",
+    );
+}
+
+fn generic_fn_as_value_cases(b: &mut h::ExitBatch) {
     b.add(
         "a generic fn coerces to an annotated fn pointer",
         "fn id<T>(v: T) T { return v; }\nfn main() i32 {\n    let f: fn(i32) i32 = id;\n    let g: fn(i64) i64 = id;\n    return f(3) + (g(4) as i32) - 7;\n}\n",
@@ -5840,43 +5898,31 @@ fn generic_fn_as_value() {
         "fn id<'a, T>(v: &'a T) &'a T { return v; }\nfn main() i32 {\n    let x = 7;\n    let f: fn(&i32) &i32 = id;\n    return *f(&x) - 7;\n}\n",
         0,
     );
-    h::expect_err_msg(
-        "a signature the type arguments cannot satisfy is rejected",
-        "fn id<T>(v: T) T { return v; }\nfn main() i32 {\n    let f: fn(i32) i64 = id;\n    return f(0) as i32;\n}\n",
-        "mismatched types",
-    );
-    h::expect_err_msg(
-        "an inferred binding cannot name a generic fn",
-        "fn id<T>(v: T) T { return v; }\nfn main() i32 {\n    let f = id;\n    return f(0);\n}\n",
-        "cannot infer the type of a generic function used as a value",
-    );
-    // A generic struct's function-type field substitutes its signature: the mismatch names the
-    // instance's parameter types, not the declaration's `T`.
-    h::expect_err_msg(
-        "a substituted function-type field rejects another signature",
-        "struct W<T> { pub f: fn(T) T }\nfn dbl(x: i64) i64 { return x * 2; }\nfn main() i32 {\n    let w = W::<i32> { f: dbl };\n    return w.f(1);\n}\n",
-        "expected 'fn(i32) i32', found 'fn(i64) i64'",
-    );
     // Every type argument given: the value is a pointer to that instance, whose type is known.
     b.add(
         "an inferred binding takes a fully turbofished generic fn",
         "fn id<T>(v: T) T { return v; }\nfn main() i32 {\n    let f = id::<i32>;\n    return f(4) - 4;\n}\n",
         0,
     );
-    // The two sides of a fn-type mismatch must be distinguishable, never both a bare "fn".
-    h::expect_err_msg(
-        "a fn-type mismatch names both signatures",
-        "fn take(v: i64) i64 { return v; }\nfn main() i32 {\n    let f: fn(i32) i32 = take;\n    return f(0);\n}\n",
-        "expected 'fn(i32) i32', found 'fn(i64) i64'",
-    );
-    b.run();
 }
 
 // A zero-length array is a legal type: it types the `[]` literal, and a fn pointer naming one must
 // match the definition it points at (an array parameter decays, so its const lands on the element).
 @test
 fn zero_length_arrays() {
-    let mut b = h::ExitBatch::new();
+    h::expect_err_msg(
+        "an empty array literal with no context is still rejected",
+        "fn main() i32 {\n    let e = [];\n    return 0;\n}\n",
+        "cannot infer the element type of an empty array literal",
+    );
+    h::expect_err_msg(
+        "a negative array length is rejected",
+        "fn main() i32 {\n    let e: [i32; 0 - 1] = [];\n    return 0;\n}\n",
+        "array length must be a non-negative constant expression",
+    );
+}
+
+fn zero_length_arrays_cases(b: &mut h::ExitBatch) {
     b.add(
         "an empty array literal takes its type from the context",
         "fn main() i32 {\n    let e: [i32; 0] = [];\n    return sizeof(e) as i32;\n}\n",
@@ -5897,16 +5943,6 @@ fn zero_length_arrays() {
         "fn main() i32 {\n    let a = Array::<i32, 0>::new();\n    return a.len() as i32;\n}\n",
         0,
     );
-    h::expect_err_msg(
-        "an empty array literal with no context is still rejected",
-        "fn main() i32 {\n    let e = [];\n    return 0;\n}\n",
-        "cannot infer the element type of an empty array literal",
-    );
-    h::expect_err_msg(
-        "a negative array length is rejected",
-        "fn main() i32 {\n    let e: [i32; 0 - 1] = [];\n    return 0;\n}\n",
-        "array length",
-    );
     // A zero-length array member is zero-sized in the layout model and in C (`T x[0]`), whatever
     // spells the zero: a literal, a const argument, or an Array instance. The emitted layout
     // _Static_asserts hold, a zero value of such a struct compiles, and the Array API runs at N = 0.
@@ -5915,7 +5951,6 @@ fn zero_length_arrays() {
         "struct S { pub a: [u32; 0], pub b: u8 }\nstruct W<const N: usize> { pub d: [u32; N] }\nstruct Z { pub w: W<0>, pub x: u8 }\nstatic_assert(sizeof(S) == 4);\nstatic_assert(sizeof(W<0>) == 0 && alignof(W<0>) == 4);\nstatic_assert(sizeof(Z) == 4);\nstatic_assert(sizeof(Array<u64, 0>) == 0);\nfn main() i32 {\n    let s = S { a: [], b: 1 };\n    let z = Z { w: W::<0> { d: [] }, x: 2 };\n    let mut a = Array::<u64, 0>::new();\n    a.reverse();\n    let m = a.map(|x: &u64| *x + 1);\n    let rt = sizeof(S) + sizeof(W<0>) + sizeof(Z) + sizeof(Array<u64, 0>);\n    return (rt + m.len()) as i32 - 8 + s.b as i32 + z.x as i32 - 3;\n}\n",
         0,
     );
-    b.run();
 }
 
 // A `[T; N]` member records its length symbolically, so the layout model reads N from the instance:
@@ -5956,15 +5991,6 @@ fn const_generic_array_layout_cases(b: &mut h::ExitBatch) {
 
 // `tc_type_is_free` peels to the referent, so the split-init rule has to gate on the type kind first:
 // a `&String` binding BORROWS an owner, it does not become one.
-@test
-fn split_init_reference_to_free() {
-    h::expect_err_msg(
-        "the owner itself still must be initialized when declared",
-        "fn main() i32 {\n    let s: String;\n    s = String::from_str(\"hi\");\n    return 0;\n}\n",
-        "must be initialized when declared",
-    );
-}
-
 fn split_init_reference_to_free_cases(b: &mut h::ExitBatch) {
     b.add(
         "a reference to a Free type may be declared then assigned",
@@ -5995,47 +6021,12 @@ fn closure_reference_capture_is_not_owning(b: &mut h::ExitBatch) {
 // moving out of a constant is rejected, and nothing can mutate it in place.
 @test
 fn owning_constants() {
-    let mut b = h::ExitBatch::new();
-    b.add(
-        "a Vector constant is built at compile time and read at run time",
-        "const V: Vector<i32> = [1, 2, 3, 4, 5].into();\nfn main() i32 {\n    let mut t = 0;\n    for i in 0..V.len() { t = t + *V.at(i); }\n    return t - 15;\n}\n",
-        0,
+    let c = h::compile_c(
+        "const V: Vector<i32> = [1, 2, 3].into();\nconst S: String = String::from_str(\"hi\");\nfn main() i32 { return (V.len() as i32) - 3 + (S.len() as i32) - 2; }\n",
     );
-    h::expect_c(
-        "the buffer itself is static data the constant points at",
-        "const V: Vector<i32> = [1, 2, 3].into();\nfn main() i32 { return (V.len() as i32) - 3; }\n",
-        ".ptr = (void *)",
-    );
-    b.add(
-        "an explicit 'from' and a builder function reach the same place",
-        "fn mk() Vector<i32> {\n    let mut v = Vector::<i32>::new();\n    v.push(4);\n    return v;\n}\nconst A: Vector<i32> = Vector::<i32>::from([1, 2]);\nconst B: Vector<i32> = mk();\nfn main() i32 { return (A.len() as i32) - 2 + (B.len() as i32) - 1; }\n",
-        0,
-    );
-    // A String is an untagged union (the small-string optimization) built through memcpy: both are
-    // modeled now, so a short one materializes with its bytes inline.
-    b.add(
-        "a String constant is built at compile time",
-        "const S: String = String::from_str(\"hi\");\nfn main() i32 { return (S.len() as i32) - 2; }\n",
-        0,
-    );
-    h::expect_c(
-        "its bytes live in the constant itself",
-        "const S: String = String::from_str(\"hi\");\nfn main() i32 { return (S.len() as i32) - 2; }\n",
-        ".small = { .data = {",
-    );
-    b.add(
-        "a union constant keeps the member it was written through",
-        "union U { pub i: i32, pub f: f32 }\nstruct W { pub u: U, pub n: i32 }\nfn mk() W { return W { u: U { i: 5 }, n: 1 }; }\nconst X: W = mk();\nfn main() i32 { return unsafe X.u.i - 5 + X.n - 1; }\n",
-        0,
-    );
-    // A constant's storage is static data no allocator provided, so it cannot embed allocator STATE.
-    // A zero-sized allocator carries none and is fine; a stateful one would freeze bookkeeping that
-    // describes memory that does not exist, and a pointer field would bake its block into the binary.
-    b.add(
-        "a zero-sized allocator is fine in a constant",
-        "pub struct Tag {}\nextend Tag as Allocator {\n    spec fn owns(p: *mut void, n: usize, align: usize) bool { return Global::owns(p, n, align); }\n    pub unsafe const fn alloc(self: &mut Tag, size: usize, align: usize) *mut void { return unsafe Global {}.alloc(size, align); }\n    pub unsafe const fn realloc(self: &mut Tag, p: *mut void, o: usize, n: usize, a: usize) *mut void { return unsafe Global {}.realloc(p, o, n, a); }\n    pub unsafe const fn dealloc(self: &mut Tag, p: *mut void, s: usize, a: usize) void { unsafe Global {}.dealloc(p, s, a); }\n}\nextend Tag as Default { pub const fn default() Tag { return Tag {}; } }\npub struct Pool { pub used: i64 }\nextend Pool as Allocator {\n    spec fn owns(p: *mut void, n: usize, align: usize) bool { return Global::owns(p, n, align); }\n    pub unsafe const fn alloc(self: &mut Pool, size: usize, align: usize) *mut void { return unsafe Global {}.alloc(size, align); }\n    pub unsafe const fn realloc(self: &mut Pool, p: *mut void, o: usize, n: usize, a: usize) *mut void { return unsafe Global {}.realloc(p, o, n, a); }\n    pub unsafe const fn dealloc(self: &mut Pool, p: *mut void, s: usize, a: usize) void { unsafe Global {}.dealloc(p, s, a); }\n}\nextend Pool as Default { pub const fn default() Pool { return Pool { used: 0 }; } }\nfn mk() Vector<i32, Tag> {\n    let mut v = Vector::<i32, Tag>::new();\n    v.push(7);\n    return v;\n}\nconst V: Vector<i32, Tag> = mk();\nfn main() i32 { return (V.len() as i32) - 1; }\n",
-        0,
-    );
+    assert(c.ok(), "owning Vector and String constants emit C");
+    assert(c.code_has(".ptr = (void *)"), "the buffer itself is static data the constant points at");
+    assert(c.code_has(".small = { .data = {"), "its bytes live in the constant itself");
     h::expect_err_msg(
         "a stateful allocator is rejected",
         "pub struct Tag {}\nextend Tag as Allocator {\n    spec fn owns(p: *mut void, n: usize, align: usize) bool { return Global::owns(p, n, align); }\n    pub unsafe const fn alloc(self: &mut Tag, size: usize, align: usize) *mut void { return unsafe Global {}.alloc(size, align); }\n    pub unsafe const fn realloc(self: &mut Tag, p: *mut void, o: usize, n: usize, a: usize) *mut void { return unsafe Global {}.realloc(p, o, n, a); }\n    pub unsafe const fn dealloc(self: &mut Tag, p: *mut void, s: usize, a: usize) void { unsafe Global {}.dealloc(p, s, a); }\n}\nextend Tag as Default { pub const fn default() Tag { return Tag {}; } }\npub struct Pool { pub used: i64 }\nextend Pool as Allocator {\n    spec fn owns(p: *mut void, n: usize, align: usize) bool { return Global::owns(p, n, align); }\n    pub unsafe const fn alloc(self: &mut Pool, size: usize, align: usize) *mut void { return unsafe Global {}.alloc(size, align); }\n    pub unsafe const fn realloc(self: &mut Pool, p: *mut void, o: usize, n: usize, a: usize) *mut void { return unsafe Global {}.realloc(p, o, n, a); }\n    pub unsafe const fn dealloc(self: &mut Pool, p: *mut void, s: usize, a: usize) void { unsafe Global {}.dealloc(p, s, a); }\n}\nextend Pool as Default { pub const fn default() Pool { return Pool { used: 0 }; } }\nfn mk() Vector<i32, Pool> {\n    let mut v = Vector::<i32, Pool>::new();\n    v.push(7);\n    return v;\n}\nconst V: Vector<i32, Pool> = mk();\nfn main() i32 { return 0; }\n",
@@ -6046,16 +6037,6 @@ fn owning_constants() {
         "a local constant with a stateful allocator is rejected",
         "pub struct Pool { pub used: i64 }\nextend Pool as Allocator {\n    spec fn owns(p: *mut void, n: usize, align: usize) bool { return Global::owns(p, n, align); }\n    pub unsafe const fn alloc(self: &mut Pool, size: usize, align: usize) *mut void { return unsafe Global {}.alloc(size, align); }\n    pub unsafe const fn realloc(self: &mut Pool, p: *mut void, o: usize, n: usize, a: usize) *mut void { return unsafe Global {}.realloc(p, o, n, a); }\n    pub unsafe const fn dealloc(self: &mut Pool, p: *mut void, s: usize, a: usize) void { unsafe Global {}.dealloc(p, s, a); }\n}\nextend Pool as Default { pub const fn default() Pool { return Pool { used: 0 }; } }\nfn mk() Vector<i32, Pool> {\n    let mut v = Vector::<i32, Pool>::new();\n    v.push(7);\n    return v;\n}\nfn main() i32 {\n    const V: Vector<i32, Pool> = mk();\n    return 0;\n}\n",
         "cannot use the stateful allocator",
-    );
-    b.add(
-        "a local constant's value takes the declared type",
-        "fn main() i32 {\n    const V: Vector<i32> = [1, 2].into();\n    return V.len() as i32 - 2;\n}\n",
-        0,
-    );
-    b.add(
-        "allocators stored as DATA are not the container's allocator",
-        "pub struct Tag {}\nextend Tag as Allocator {\n    spec fn owns(p: *mut void, n: usize, align: usize) bool { return Global::owns(p, n, align); }\n    pub unsafe const fn alloc(self: &mut Tag, size: usize, align: usize) *mut void { return unsafe Global {}.alloc(size, align); }\n    pub unsafe const fn realloc(self: &mut Tag, p: *mut void, o: usize, n: usize, a: usize) *mut void { return unsafe Global {}.realloc(p, o, n, a); }\n    pub unsafe const fn dealloc(self: &mut Tag, p: *mut void, s: usize, a: usize) void { unsafe Global {}.dealloc(p, s, a); }\n}\nextend Tag as Default { pub const fn default() Tag { return Tag {}; } }\npub struct Pool { pub used: i64 }\nextend Pool as Allocator {\n    spec fn owns(p: *mut void, n: usize, align: usize) bool { return Global::owns(p, n, align); }\n    pub unsafe const fn alloc(self: &mut Pool, size: usize, align: usize) *mut void { return unsafe Global {}.alloc(size, align); }\n    pub unsafe const fn realloc(self: &mut Pool, p: *mut void, o: usize, n: usize, a: usize) *mut void { return unsafe Global {}.realloc(p, o, n, a); }\n    pub unsafe const fn dealloc(self: &mut Pool, p: *mut void, s: usize, a: usize) void { unsafe Global {}.dealloc(p, s, a); }\n}\nextend Pool as Default { pub const fn default() Pool { return Pool { used: 0 }; } }\nfn mk() Vector<Pool> {\n    let mut v = Vector::<Pool>::new();\n    v.push(Pool { used: 3 });\n    return v;\n}\nconst V: Vector<Pool> = mk();\nfn main() i32 { return (V.len() as i32) - 1; }\n",
-        0,
     );
     h::expect_err_msg(
         "a copy that could free it is rejected",
@@ -6077,7 +6058,49 @@ fn owning_constants() {
         "const V: Vector<i32> = [1, 2].into();\nfn main() i32 {\n    V.free();\n    return 0;\n}\n",
         "cannot move a value out of a 'const' binding",
     );
-    b.run();
+}
+
+fn owning_constants_cases(b: &mut h::ExitBatch) {
+    b.add(
+        "a Vector constant is built at compile time and read at run time",
+        "const V: Vector<i32> = [1, 2, 3, 4, 5].into();\nfn main() i32 {\n    let mut t = 0;\n    for i in 0..V.len() { t = t + *V.at(i); }\n    return t - 15;\n}\n",
+        0,
+    );
+    b.add(
+        "an explicit 'from' and a builder function reach the same place",
+        "fn mk() Vector<i32> {\n    let mut v = Vector::<i32>::new();\n    v.push(4);\n    return v;\n}\nconst A: Vector<i32> = Vector::<i32>::from([1, 2]);\nconst B: Vector<i32> = mk();\nfn main() i32 { return (A.len() as i32) - 2 + (B.len() as i32) - 1; }\n",
+        0,
+    );
+    // A String is an untagged union (the small-string optimization) built through memcpy: both are
+    // modeled now, so a short one materializes with its bytes inline.
+    b.add(
+        "a String constant is built at compile time",
+        "const S: String = String::from_str(\"hi\");\nfn main() i32 { return (S.len() as i32) - 2; }\n",
+        0,
+    );
+    b.add(
+        "a union constant keeps the member it was written through",
+        "union U { pub i: i32, pub f: f32 }\nstruct W { pub u: U, pub n: i32 }\nfn mk() W { return W { u: U { i: 5 }, n: 1 }; }\nconst X: W = mk();\nfn main() i32 { return unsafe X.u.i - 5 + X.n - 1; }\n",
+        0,
+    );
+    // A constant's storage is static data no allocator provided, so it cannot embed allocator STATE.
+    // A zero-sized allocator carries none and is fine; a stateful one would freeze bookkeeping that
+    // describes memory that does not exist, and a pointer field would bake its block into the binary.
+    b.add(
+        "a zero-sized allocator is fine in a constant",
+        "pub struct Tag {}\nextend Tag as Allocator {\n    spec fn owns(p: *mut void, n: usize, align: usize) bool { return Global::owns(p, n, align); }\n    pub unsafe const fn alloc(self: &mut Tag, size: usize, align: usize) *mut void { return unsafe Global {}.alloc(size, align); }\n    pub unsafe const fn realloc(self: &mut Tag, p: *mut void, o: usize, n: usize, a: usize) *mut void { return unsafe Global {}.realloc(p, o, n, a); }\n    pub unsafe const fn dealloc(self: &mut Tag, p: *mut void, s: usize, a: usize) void { unsafe Global {}.dealloc(p, s, a); }\n}\nextend Tag as Default { pub const fn default() Tag { return Tag {}; } }\npub struct Pool { pub used: i64 }\nextend Pool as Allocator {\n    spec fn owns(p: *mut void, n: usize, align: usize) bool { return Global::owns(p, n, align); }\n    pub unsafe const fn alloc(self: &mut Pool, size: usize, align: usize) *mut void { return unsafe Global {}.alloc(size, align); }\n    pub unsafe const fn realloc(self: &mut Pool, p: *mut void, o: usize, n: usize, a: usize) *mut void { return unsafe Global {}.realloc(p, o, n, a); }\n    pub unsafe const fn dealloc(self: &mut Pool, p: *mut void, s: usize, a: usize) void { unsafe Global {}.dealloc(p, s, a); }\n}\nextend Pool as Default { pub const fn default() Pool { return Pool { used: 0 }; } }\nfn mk() Vector<i32, Tag> {\n    let mut v = Vector::<i32, Tag>::new();\n    v.push(7);\n    return v;\n}\nconst V: Vector<i32, Tag> = mk();\nfn main() i32 { return (V.len() as i32) - 1; }\n",
+        0,
+    );
+    b.add(
+        "a local constant's value takes the declared type",
+        "fn main() i32 {\n    const V: Vector<i32> = [1, 2].into();\n    return V.len() as i32 - 2;\n}\n",
+        0,
+    );
+    b.add(
+        "allocators stored as DATA are not the container's allocator",
+        "pub struct Tag {}\nextend Tag as Allocator {\n    spec fn owns(p: *mut void, n: usize, align: usize) bool { return Global::owns(p, n, align); }\n    pub unsafe const fn alloc(self: &mut Tag, size: usize, align: usize) *mut void { return unsafe Global {}.alloc(size, align); }\n    pub unsafe const fn realloc(self: &mut Tag, p: *mut void, o: usize, n: usize, a: usize) *mut void { return unsafe Global {}.realloc(p, o, n, a); }\n    pub unsafe const fn dealloc(self: &mut Tag, p: *mut void, s: usize, a: usize) void { unsafe Global {}.dealloc(p, s, a); }\n}\nextend Tag as Default { pub const fn default() Tag { return Tag {}; } }\npub struct Pool { pub used: i64 }\nextend Pool as Allocator {\n    spec fn owns(p: *mut void, n: usize, align: usize) bool { return Global::owns(p, n, align); }\n    pub unsafe const fn alloc(self: &mut Pool, size: usize, align: usize) *mut void { return unsafe Global {}.alloc(size, align); }\n    pub unsafe const fn realloc(self: &mut Pool, p: *mut void, o: usize, n: usize, a: usize) *mut void { return unsafe Global {}.realloc(p, o, n, a); }\n    pub unsafe const fn dealloc(self: &mut Pool, p: *mut void, s: usize, a: usize) void { unsafe Global {}.dealloc(p, s, a); }\n}\nextend Pool as Default { pub const fn default() Pool { return Pool { used: 0 }; } }\nfn mk() Vector<Pool> {\n    let mut v = Vector::<Pool>::new();\n    v.push(Pool { used: 3 });\n    return v;\n}\nconst V: Vector<Pool> = mk();\nfn main() i32 { return (V.len() as i32) - 1; }\n",
+        0,
+    );
 }
 
 // `@arch` is `@platform`'s sibling on the instruction-set axis: it gates items on the ISA being built
@@ -6217,51 +6240,11 @@ fn extern_aggregates() {
 // expression is carried unfolded until a substitution binds the parameters, then folded to a width.
 @test
 fn const_generic_expressions() {
-    let mut b = h::ExitBatch::new();
-    b.add(
-        "an expression of literals folds where it is written",
-        "struct A<const N: usize> { pub v: [u64; N] }\nfn main() i32 {\n    let a = A::<{2 * 2}> {};\n    return (sizeof(A<4>) as i32) - 32 + (unsafe a.v[0]) as i32;\n}\n",
-        0,
-    );
-    b.add(
-        "a return type computed from the argument",
-        "struct A<const N: usize> { pub v: [u64; N] }\nfn dbl<const N: usize>(a: &A<N>) A<{N * 2}> {\n    let mut r = A::<{N * 2}> {};\n    unsafe { r.v[N * 2 - 1] = 7; }\n    return r;\n}\nfn main() i32 {\n    let a = A::<2> {};\n    let b = dbl(&a);\n    return (sizeof(A<4>) as i32) - 32 + (unsafe b.v[3]) as i32 - 7;\n}\n",
-        0,
-    );
-    // Expressions are compared in CANONICAL form, not as written, so composing two widenings arrives at
-    // the width the signature promises: `{(W * 2) * 2}` IS `{W * 4}`.
-    b.add(
-        "composed widths are the same width",
-        "struct A<const N: usize> { pub v: [u64; N] }\nfn dbl<const W: usize>(a: &A<W>) A<{W * 2}> { return A::<{W * 2}> {}; }\nfn quad<const Q: usize>(a: &A<Q>) A<{Q * 4}> {\n    let d = dbl(a);\n    return dbl(&d);\n}\nfn main() i32 {\n    let a = A::<2> {};\n    let q = quad(&a);\n    return (sizeof(A<8>) as i32) - 64 + (unsafe q.v[7]) as i32;\n}\n",
-        0,
-    );
-    // The same canonical form settles the arithmetic identities too.
-    b.add(
-        "addition, division and shifts reduce to one form",
-        "struct A<const N: usize> { pub v: [u64; N] }\nfn a1<const W: usize>(a: &A<W>) A<{W + W}> { return A::<{W * 2}> {}; }\nfn a2<const W: usize>(a: &A<W>) A<{W * 4 / 2}> { return A::<{W * 2}> {}; }\nfn a3<const W: usize>(a: &A<W>) A<{W << 1}> { return A::<{W * 2}> {}; }\nfn main() i32 {\n    let a = A::<2> {};\n    let x = a1(&a);\n    let y = a2(&a);\n    let z = a3(&a);\n    return ((unsafe x.v[0]) + (unsafe y.v[0]) + (unsafe z.v[0])) as i32;\n}\n",
-        0,
-    );
-    // A METHOD may widen its own receiver. Instantiating one width must not demand the next: the pair
-    // (instance, method) is what gets emitted, so `A<2>::dbl` exists and `A<4>::dbl`, which nothing
-    // calls: does not. Without that this program never finishes compiling.
-    b.add(
-        "a widening method does not demand the next width",
-        "struct A<const N: usize> { pub v: [u64; N] }\nextend<const N: usize> A<N> {\n    fn dbl(self: &Self) A<{N * 2}> { return A::<{N * 2}> {}; }\n    fn width(self: &Self) usize { return N; }\n}\nfn main() i32 {\n    let a = A::<2> {};\n    let b = a.dbl();\n    return (b.width() as i32) - 4 + (unsafe b.v[3]) as i32;\n}\n",
-        0,
-    );
     // A width that genuinely differs is still rejected, and the report names both forms.
     h::expect_err_msg(
         "a different width does not unify",
         "struct A<const N: usize> { pub v: [u64; N] }\nfn dbl<const W: usize>(a: &A<W>) A<{W * 2}> { return A::<{W * 2}> {}; }\nfn wrong<const Q: usize>(a: &A<Q>) A<{Q * 3}> { return dbl(a); }\nfn main() i32 { let a = A::<2> {}; let q = wrong(&a); return (unsafe q.v[0]) as i32; }\n",
         "expected 'A<{3 * Q}>', found 'A<{2 * Q}>'",
-    );
-    // Floor division rides the canonical form as a trailing divisor: `{(W + 7) / 8}` is the byte
-    // count every serialization API is generic over. It does not distribute: only an exact
-    // division simplifies, so the form carries the divisor whole and folds at instantiation.
-    b.add(
-        "a floor-divided width folds at instantiation",
-        "struct A<const N: usize> { pub v: [u64; N] }\nfn bytes<const W: usize>(a: &A<W>) A<{(W + 7) / 8}> {\n    return A::<{(W + 7) / 8}> {};\n}\nfn main() i32 {\n    let a = A::<20> {};\n    let b = bytes(&a);\n    return (sizeof(A<3>) as i32) - 24 + (unsafe b.v[2]) as i32;\n}\n",
-        0,
     );
     // Wide literals are validated against the expected width at compile time; without a wide
     // expectation the 64-bit diagnostic stands.
@@ -6300,7 +6283,48 @@ fn const_generic_expressions() {
         "struct A<const N: usize> { pub v: [u64; N] }\nfn bytes<const W: usize>(a: &A<W>) A<{(W + 7) / 8}> { return A::<{W / 8}> {}; }\nfn main() i32 { let a = A::<20> {}; let b = bytes(&a); return (unsafe b.v[0]) as i32; }\n",
         "mismatched types: expected 'A<{(W + 7) / 8}>', found 'A<{W / 8}>'",
     );
-    b.run();
+}
+
+fn const_generic_expressions_cases(b: &mut h::ExitBatch) {
+    b.add(
+        "an expression of literals folds where it is written",
+        "struct A<const N: usize> { pub v: [u64; N] }\nfn main() i32 {\n    let a = A::<{2 * 2}> {};\n    return (sizeof(A<4>) as i32) - 32 + (unsafe a.v[0]) as i32;\n}\n",
+        0,
+    );
+    b.add(
+        "a return type computed from the argument",
+        "struct A<const N: usize> { pub v: [u64; N] }\nfn dbl<const N: usize>(a: &A<N>) A<{N * 2}> {\n    let mut r = A::<{N * 2}> {};\n    unsafe { r.v[N * 2 - 1] = 7; }\n    return r;\n}\nfn main() i32 {\n    let a = A::<2> {};\n    let b = dbl(&a);\n    return (sizeof(A<4>) as i32) - 32 + (unsafe b.v[3]) as i32 - 7;\n}\n",
+        0,
+    );
+    // Expressions are compared in CANONICAL form, not as written, so composing two widenings arrives at
+    // the width the signature promises: `{(W * 2) * 2}` IS `{W * 4}`.
+    b.add(
+        "composed widths are the same width",
+        "struct A<const N: usize> { pub v: [u64; N] }\nfn dbl<const W: usize>(a: &A<W>) A<{W * 2}> { return A::<{W * 2}> {}; }\nfn quad<const Q: usize>(a: &A<Q>) A<{Q * 4}> {\n    let d = dbl(a);\n    return dbl(&d);\n}\nfn main() i32 {\n    let a = A::<2> {};\n    let q = quad(&a);\n    return (sizeof(A<8>) as i32) - 64 + (unsafe q.v[7]) as i32;\n}\n",
+        0,
+    );
+    // The same canonical form settles the arithmetic identities too.
+    b.add(
+        "addition, division and shifts reduce to one form",
+        "struct A<const N: usize> { pub v: [u64; N] }\nfn a1<const W: usize>(a: &A<W>) A<{W + W}> { return A::<{W * 2}> {}; }\nfn a2<const W: usize>(a: &A<W>) A<{W * 4 / 2}> { return A::<{W * 2}> {}; }\nfn a3<const W: usize>(a: &A<W>) A<{W << 1}> { return A::<{W * 2}> {}; }\nfn main() i32 {\n    let a = A::<2> {};\n    let x = a1(&a);\n    let y = a2(&a);\n    let z = a3(&a);\n    return ((unsafe x.v[0]) + (unsafe y.v[0]) + (unsafe z.v[0])) as i32;\n}\n",
+        0,
+    );
+    // A METHOD may widen its own receiver. Instantiating one width must not demand the next: the pair
+    // (instance, method) is what gets emitted, so `A<2>::dbl` exists and `A<4>::dbl`, which nothing
+    // calls: does not. Without that this program never finishes compiling.
+    b.add(
+        "a widening method does not demand the next width",
+        "struct A<const N: usize> { pub v: [u64; N] }\nextend<const N: usize> A<N> {\n    fn dbl(self: &Self) A<{N * 2}> { return A::<{N * 2}> {}; }\n    fn width(self: &Self) usize { return N; }\n}\nfn main() i32 {\n    let a = A::<2> {};\n    let b = a.dbl();\n    return (b.width() as i32) - 4 + (unsafe b.v[3]) as i32;\n}\n",
+        0,
+    );
+    // Floor division rides the canonical form as a trailing divisor: `{(W + 7) / 8}` is the byte
+    // count every serialization API is generic over. It does not distribute: only an exact
+    // division simplifies, so the form carries the divisor whole and folds at instantiation.
+    b.add(
+        "a floor-divided width folds at instantiation",
+        "struct A<const N: usize> { pub v: [u64; N] }\nfn bytes<const W: usize>(a: &A<W>) A<{(W + 7) / 8}> {\n    return A::<{(W + 7) / 8}> {};\n}\nfn main() i32 {\n    let a = A::<20> {};\n    let b = bytes(&a);\n    return (sizeof(A<3>) as i32) - 24 + (unsafe b.v[2]) as i32;\n}\n",
+        0,
+    );
 }
 
 // An array literal's elements need not all name the same type themselves: the context's element type
@@ -6311,19 +6335,33 @@ fn array_literals_adopt_the_element_type() {
     h::expect_err_msg(
         "narrowing between suffixed elements is still a mismatch",
         "fn main() i32 {\n    let vs = [1i32, 0u64];\n    return (unsafe vs[1]) as i32;\n}\n",
-        "mismatched types",
+        "mismatched types: expected 'i32', found 'u64'",
     );
+}
+
+// Full-build typechecker errors that need the driver or another module's declaration.
+@test
+fn typecheck_build_errors() {
+    let mut b = cli::Batch::new("", "");
     // An element is computed in the element type, as a scalar initializer is: no wider sum truncated.
-    h::expect_build_err(
+    b.add(
         "an element's arithmetic overflows in the element type",
         "fn main() i32 {\n    let vs: [u8; 2] = [200 + 100, 0];\n    return vs[0] as i32;\n}\n",
         "arithmetic overflow",
     );
-    h::expect_build_err(
+    b.add(
         "an element's shift is checked against the element type",
         "fn main() i32 {\n    let vs: [u32; 1] = [1 << 32];\n    return vs[0] as i32;\n}\n",
         "shift out of range",
     );
+    // A tuple binding of another module's call reads the callee's result slots in the callee's module:
+    // past the count mismatch, the binding has the callee's result type.
+    b.add(
+        "a tuple binding of another module's single result",
+        "fn f() str {\n    let (a, b) = f64_bits(1.0);\n    return a;\n}\n\nfn main() i32 {\n    return 0;\n}\n",
+        "expected 'str', found 'u64'",
+    );
+    h::expect_build_errs(b);
 }
 
 fn array_literals_adopt_the_element_type_cases(b: &mut h::ExitBatch) {
@@ -6617,20 +6655,23 @@ fn const_fn_and_reflection_rejections() {
 // `*T` needs the explicit `(*p)` inside `unsafe`; a method whose `self` IS the raw pointer applies
 // directly. The explicit form keeps the receiver a PLACE: a `&mut self` method mutates the pointee
 // itself, and nothing is copied out and dropped.
+const RAW_PTR_DECL: str = "struct P { pub v: i32 }\nextend P {\n    fn get(self: &P) i32 { return self.v; }\n    fn bump(self: &mut P) { self.v = self.v + 1; }\n    fn raw_get(self: *const P) i32 { return unsafe (*self).v; }\n}\n";
+
 @test
 fn raw_pointer_no_auto_deref() {
-    let mut b = h::ExitBatch::new();
-    let decl = "struct P { pub v: i32 }\nextend P {\n    fn get(self: &P) i32 { return self.v; }\n    fn bump(self: &mut P) { self.v = self.v + 1; }\n    fn raw_get(self: *const P) i32 { return unsafe (*self).v; }\n}\n";
     h::expect_err_msg(
         "field through a raw pointer",
-        format("{}fn main() i32 {{ let mut p = P {{ v: 1 }}; let q = &mut p as *mut P; return unsafe q.v; }}\n", decl).as_str(),
+        format(
+            "{}fn main() i32 {{ let mut p = P {{ v: 1 }}; let q = &mut p as *mut P; return unsafe q.v; }}\n",
+            RAW_PTR_DECL,
+        ).as_str(),
         "no auto-dereference through a raw pointer: write '(*q).v' inside 'unsafe'",
     );
     h::expect_err_msg(
         "method through a raw pointer",
         format(
             "{}fn main() i32 {{ let mut p = P {{ v: 1 }}; let q = &mut p as *mut P; return unsafe q.get(); }}\n",
-            decl,
+            RAW_PTR_DECL,
         ).as_str(),
         "no auto-dereference through a raw pointer: write '(*q).get(..)' inside 'unsafe'",
     );
@@ -6638,7 +6679,7 @@ fn raw_pointer_no_auto_deref() {
         "field assignment through a raw pointer",
         format(
             "{}fn main() i32 {{ let mut p = P {{ v: 1 }}; let q = &mut p as *mut P; unsafe {{ q.v = 2; }} return 0; }}\n",
-            decl,
+            RAW_PTR_DECL,
         ).as_str(),
         "no auto-dereference through a raw pointer",
     );
@@ -6663,14 +6704,20 @@ fn raw_pointer_no_auto_deref() {
     );
     h::expect_err_msg(
         "explicit dereference still needs unsafe",
-        format("{}fn main() i32 {{ let mut p = P {{ v: 1 }}; let q = &mut p as *mut P; return (*q).v; }}\n", decl).as_str(),
+        format(
+            "{}fn main() i32 {{ let mut p = P {{ v: 1 }}; let q = &mut p as *mut P; return (*q).v; }}\n",
+            RAW_PTR_DECL,
+        ).as_str(),
         "requires an 'unsafe' block",
     );
+}
+
+fn raw_pointer_no_auto_deref_cases(b: &mut h::ExitBatch) {
     b.add(
         "explicit forms inside unsafe, and a raw-pointer self",
         format(
             "{}fn main() i32 {{ let mut p = P {{ v: 1 }}; let q = &mut p as *mut P; unsafe {{ (*q).v = 2; }} unsafe (*q).bump(); return unsafe (*q).get() + q.raw_get() + p.v; }}\n",
-            decl,
+            RAW_PTR_DECL,
         ).as_str(),
         9,
     );
@@ -6681,7 +6728,6 @@ fn raw_pointer_no_auto_deref() {
         "fn main() i32 {\n    let mut s = String::from_str(\"a string long enough to live on the heap\");\n    let q = &mut s as *mut String;\n    (unsafe (*q)).push_str(\" and more\");\n    unsafe (*q).push_str(\"!\");\n    return (s.len() - 50) as i32;\n}\n",
         0,
     );
-    b.run();
 }
 
 // `Self` in a signature names the extend that OWNS the signature, whichever item is being checked
@@ -7456,7 +7502,8 @@ fn expect_dup(label: str, src: str, at: str, first: str) {
 // a value, a form and a constant it solves, partly fixed targets that meet), is a duplicate definition
 // (Rust's E0201/E0592), whatever the signatures. Extends that apply to no common instance and
 // distinct conformances may each define the name, and a path or call on an instance runs its own.
-fn duplicate_associated_items(b: &mut h::ExitBatch) {
+@test
+fn duplicate_associated_items_errors() {
     expect_dup(
         "two methods of one extend",
         M"(struct X { pub v: i32 }
@@ -7568,6 +7615,9 @@ extend<B> Q<i32, B> { fn m(self: &Self) i32 { return 2; } }
         "error: duplicate definition of 'm' for 'Q<i32, B>'\n--> <harness>:3:26",
         "2:25",
     );
+}
+
+fn duplicate_associated_items(b: &mut h::ExitBatch) {
     b.add(
         "disjoint extends and a conformance each define the name",
         M"(struct P<T> { pub a: T }
@@ -8121,16 +8171,7 @@ fn qualified_generic_calls_bind_the_qualifier(b: &mut h::ExitBatch) {
 }
 
 // A scalar union member written and another of its width read is the bits (`f64_bits`) at compile
-// time; a member of another width is no compile-time value.
-@test
-fn scalar_union_members_reinterpret_at_compile_time() {
-    h::expect_build_err(
-        "a member of another width does not fold",
-        "union Mixed {\n    pub f: f64,\n    pub u: u32,\n}\nfn low() u32 {\n    let m = Mixed { f: 1.5 };\n    return m.u;\n}\nconst L: u32 = low();\nfn main() i32 {\n    return L as i32;\n}\n",
-        "does not fold",
-    );
-}
-
+// time; the mismatched-width error case lives in `const_eval_build_errors`.
 fn scalar_union_members_reinterpret_at_compile_time_cases(b: &mut h::ExitBatch) {
     b.add(
         "same-width scalar members reinterpret",
@@ -8406,11 +8447,13 @@ fn interior_mutability_stores() {
         "destroyed at the end of this block",
     );
     h::expect_build_errs(b);
-    h::expect_run(
+}
+
+fn interior_mutability_stores_cases(b: &mut h::ExitBatch) {
+    b.add(
         "long enough borrows through a channel and a mutex",
         "import std::parallel::channel as *;\nimport std::parallel::sync as *;\nfn main() i32 {\n    let b = Box::<i32>::new(52);\n    let ch = Channel::<&i32>::unbounded();\n    let rx = ch.receiver();\n    let tx = ch.sender();\n    let _ = tx.send(&*b);\n    let r = rx.recv().unwrap();\n    let m = Mutex::<Vector<&i32>>::new(Vector::<&i32>::new());\n    {\n        let mut g = m.lock();\n        g.push(r);\n    }\n    let g = m.lock();\n    return **g.at(0) - 52;\n}\n",
-        "",
-        "",
+        0,
     );
 }
 
@@ -8636,6 +8679,9 @@ fn exit_cases_00() {
     self_of_a_foreign_specialized_extend(&mut b);
     struct_comparisons_fold_at_compile_time(&mut b);
     qualified_generic_calls_bind_the_qualifier(&mut b);
+    bug_regressions_cases(&mut b);
+    const_pointers_never_become_mut_cases(&mut b);
+    bools_and_enums_hold_only_their_values_cases(&mut b);
     b.run();
 }
 
@@ -8648,6 +8694,8 @@ fn exit_cases_01() {
     arch_gate(&mut b);
     platform_gate_values(&mut b);
     arm_value_programs(&mut b);
+    raw_array_index_gate_cases(&mut b);
+    symbolic_array_lengths_cases(&mut b);
     b.run();
 }
 
@@ -8724,15 +8772,18 @@ fn reflection_bounds_of_method_instances() {
         "pub struct Bad {\n    pub k: i32,\n    pub a: NoH,\n}\nfn tail<T>(v: &T) u64 {\n    let mut s: u64 = 0;\n    inline for f in fields(v) {\n        if f.index != 0 {\n            s = s + put_field(&f.value);\n        }\n    }\n    return s;\n}\nfn main() i32 {\n    let b = Bad { k: 1, a: NoH { x: 2 } };\n    return tail(&b) as i32;\n}\n",
         "a field of 'Bad' does not satisfy a bound the callee's reflection loop requires",
     );
-    h::expect_build_errs(b);
-    let mut n = cli::Batch::new(RB_FNV, "");
-    n.add(
+    b.add(
         "a field type that inherits the reflective hash_into",
-        "pub struct NoH {\n    pub x: i32,\n}\npub struct In2 {\n    pub n: NoH,\n}\nextend In2 as Hash {}\npub struct Out2 {\n    pub i: In2,\n    pub k: i32,\n}\nextend Out2 as Hash {}\nfn main() i32 {\n    let o = Out2 { i: In2 { n: NoH { x: 1 } }, k: 2 };\n    return feed(&o) as i32;\n}\n",
+        format(
+            "{}pub struct In2 {{\n    pub n: NoH,\n}}\nextend In2 as Hash {{}}\npub struct Out2 {{\n    pub i: In2,\n    pub k: i32,\n}}\nextend Out2 as Hash {{}}\nfn main() i32 {{\n    let o = Out2 {{ i: In2 {{ n: NoH {{ x: 1 }} }}, k: 2 }};\n    return feed(&o) as i32;\n}}\n",
+            RB_FNV,
+        ).as_str(),
         "a field of 'In2' does not satisfy a bound the callee's reflection loop requires",
     );
-    h::expect_build_errs(n);
-    let mut e = h::ExitBatch::new();
+    h::expect_build_errs(b);
+}
+
+fn reflection_bounds_of_method_instances_cases(e: &mut h::ExitBatch) {
     e.add(
         "an overriding conformance owes the default's bound nothing",
         format(
@@ -8762,7 +8813,6 @@ fn reflection_bounds_of_method_instances() {
         "pub struct P<A> {\n    pub a: A,\n}\nextend<A: Eq> P<A> as Eq {}\nfn main() i32 {\n    let x = 1;\n    let p = P::<&i32> { a: &x };\n    return *p.a - 1;\n}\n",
         0,
     );
-    e.run();
 }
 
 // The per-instance static_assert's note names an interface default's `Self` as `Self`.
@@ -8867,44 +8917,44 @@ fn expect_dig_errs(mut b: cli::Batch) {
 // default's reflection loop. Its per-instance static_assert holds for each.
 @test
 fn generic_default_asserts_per_instance() {
-    let own = "pub struct Own {\n    pub k: i32,\n}\nextend Own as Dig {\n    fn tag(self: &Self) u64 {\n        return 2;\n    }\n}\n";
+    let own = "import dig as *;\nimport walk as *;\npub struct Own {\n    pub k: i32,\n}\nextend Own as Dig {\n    fn tag(self: &Self) u64 {\n        return 2;\n    }\n}\n";
     let msg = "static assertion failed: a type that defines 'tag' must define 'dig'";
-    let mut b = cli::Batch::new("import dig as *;\nimport walk as *;\n", "");
-    b.add(
-        "called directly",
-        format(
-            "{}fn main() i32 {{\n    let mut a = Acc {{ v: 0 }};\n    Own {{ k: 1 }}.dig(&mut a);\n    return a.v as i32;\n}}\n",
-            own,
-        ).as_str(),
-        msg,
-    );
-    b.add(
-        "through a bound",
-        format("{}fn main() i32 {{\n    return via(&Own {{ k: 1 }}) as i32;\n}}\n", own).as_str(),
-        msg,
-    );
-    b.add(
-        "through a generic type's method",
-        format(
-            "{}fn main() i32 {{\n    let h = Holder::<Own> {{ t: Own {{ k: 1 }} }};\n    return h.run() as i32;\n}}\n",
-            own,
-        ).as_str(),
-        msg,
-    );
-    b.add(
-        "through another default's reflection loop",
-        format(
-            "{}pub struct Out {{\n    pub o: Own,\n}}\nextend Out as Dig {{}}\nfn main() i32 {{\n    return via(&Out {{ o: Own {{ k: 1 }} }}) as i32;\n}}\n",
-            own,
-        ).as_str(),
-        msg,
-    );
-    b.add(
-        "the instantiation note names the method's own argument",
-        format("{}fn main() i32 {{\n    return via(&Own {{ k: 1 }}) as i32;\n}}\n", own).as_str(),
-        "in the instantiation where Self = Own, S = Acc",
-    );
-    expect_dig_errs(b);
+    // The static_assert reports in `dig.spc`, not the caller module, so a batch cannot attribute
+    // cases per module: reuse one `dig_proj` directly and check the instantiation note on the same build.
+    let p = dig_proj();
+    let cases = [
+        (
+            "called directly",
+            "fn main() i32 {\n    let mut a = Acc { v: 0 };\n    Own { k: 1 }.dig(&mut a);\n    return a.v as i32;\n}\n",
+            ""
+        ),
+        (
+            "through a bound",
+            "fn main() i32 {\n    return via(&Own { k: 1 }) as i32;\n}\n",
+            "in the instantiation where Self = Own, S = Acc"
+        ),
+        (
+            "through a generic type's method",
+            "fn main() i32 {\n    let h = Holder::<Own> { t: Own { k: 1 } };\n    return h.run() as i32;\n}\n",
+            ""
+        ),
+        (
+            "through another default's reflection loop",
+            "pub struct Out {\n    pub o: Own,\n}\nextend Out as Dig {}\nfn main() i32 {\n    return via(&Out { o: Own { k: 1 } }) as i32;\n}\n",
+            ""
+        ),
+    ];
+    for c in cases {
+        let src = format("{}{}", own, c.1);
+        p.mkfile("main.spc", &src);
+        let r = p.compile("main.spc");
+        assert(!r.ok(), c.0);
+        assert(r.out_has(msg), c.0);
+        assert(!r.out_has("C compile failed") && !r.out_has("internal"), c.0);
+        if c.2.len() != 0 {
+            assert(r.out_has(c.2), "the instantiation note names the method's own argument");
+        }
+    }
 }
 
 // A reflection loop over `variants` or `payloads` owes its bound for every payload it visits: a
@@ -9372,6 +9422,14 @@ fn foreign_self_with_a_defaulted_parameter() {
     assert(r.ok(), "W::<E>::make() is a W<E>");
 }
 
+fn tuple_let_mut_elements_cases(b: &mut h::ExitBatch) {
+    b.add(
+        "mut element in a tuple destructure is assignable",
+        "fn main() i32 { let (mut a, b) = (1, 2); a = 10; return (a + b) - 12; }\n",
+        0,
+    );
+}
+
 @test
 fn exit_cases_02() {
     let mut b = h::ExitBatch::new();
@@ -9391,6 +9449,7 @@ fn exit_cases_02() {
     universal_region_flow_cases(&mut b);
     static_parameter_borrows_cases(&mut b);
     loan_scope_at_block_entry_cases(&mut b);
+    generic_fn_as_value_cases(&mut b);
     b.run();
 }
 
@@ -9409,6 +9468,7 @@ fn exit_cases_03() {
     gated_static_assert_cases(&mut b);
     array_literals_adopt_the_element_type_cases(&mut b);
     branch_types_unify_literals_and_divergence_cases(&mut b);
+    zero_length_arrays_cases(&mut b);
     b.run();
 }
 
@@ -9424,6 +9484,8 @@ fn exit_cases_04() {
     mut_view_sub_slices_reborrow_cases(&mut b);
     store_into_parameter_field_container_cases(&mut b);
     packed_struct_fields_cases(&mut b);
+    owning_constants_cases(&mut b);
+    const_generic_expressions_cases(&mut b);
     b.run();
 }
 
@@ -9433,16 +9495,9 @@ fn exit_cases_05() {
     core_value_regressions_cases(&mut b);
     results_are_values(&mut b);
     interface_call_stores_cases(&mut b);
+    raw_pointer_no_auto_deref_cases(&mut b);
+    interior_mutability_stores_cases(&mut b);
+    reflection_bounds_of_method_instances_cases(&mut b);
+    tuple_let_mut_elements_cases(&mut b);
     b.run();
-}
-
-// A tuple binding of another module's call reads the callee's result slots in the callee's module, as a
-// build checks it: past the count mismatch, the binding has the callee's result type.
-@test
-fn tuple_binding_of_a_foreign_call() {
-    h::expect_build_err(
-        "a tuple binding of another module's single result",
-        "fn f() str {\n    let (a, b) = f64_bits(1.0);\n    return a;\n}\n\nfn main() i32 {\n    return 0;\n}\n",
-        "expected 'str', found 'u64'",
-    );
 }

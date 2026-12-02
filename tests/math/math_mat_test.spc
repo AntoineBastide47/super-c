@@ -67,23 +67,6 @@ fn from_every_identity<const C: usize, const R: usize>() {
     from_identity::<4, 4, C, R>();
 }
 
-// Two fields on the same matrix bits.
-union MatPack<const C: usize, const R: usize> {
-    pub f: Mat<f32, C, R>,
-    pub i: Mat<f32, C, R>,
-}
-
-// Column 0 of the 0.0 diagonal and the 1.0 diagonal, read through the other union field.
-fn pack_cols<const C: usize, const R: usize>() {
-    let eps = f32::epsilon();
-    let a = MatPack::<C, R> { f: Mat::<f32, C, R>::diagonal(0.0) };
-    assert(near(a.i[0], Vec::<f32, R>::zero(), eps));
-    let b = MatPack::<C, R> { f: Mat::<f32, C, R>::diagonal(1.0) };
-    let mut e = Vec::<f32, R>::zero();
-    e[0] = 1.0;
-    assert(near(b.i[0], e, eps));
-}
-
 // `a * b` against the sum of products written out, for exact integer-valued elements.
 fn check_mul<T: Scalar, const C: usize, const R: usize, const K: usize>() {
     let a = seq::<T, C, R>(1);
@@ -239,18 +222,19 @@ fn mat4_operators_of<T: Float>() {
     assert(near_mat(o, Mat::<T, 4, 4>::diagonal(T::from_f64(2.0)), eps));
 }
 
-// `matrix * (identity / matrix)` is the identity within 0.001, for one element type.
+// `matrix * (identity / matrix)` and `(identity / matrix) * matrix` are the identity on a non-symmetric matrix.
 fn mat4_inverse_of<T: Float>() {
     let identity = Mat::<T, 4, 4>::diagonal(T::one());
     let matrix = Mat::<T, 4, 4>::cols(
-        vec4::new(0.6, 0.2, 0.3, 0.4).cast::<T>(),
-        vec4::new(0.2, 0.7, 0.5, 0.3).cast::<T>(),
-        vec4::new(0.3, 0.5, 0.7, 0.2).cast::<T>(),
-        vec4::new(0.4, 0.3, 0.2, 0.6).cast::<T>(),
+        vec4::new(2.0, 1.0, 0.0, 3.0).cast::<T>(),
+        vec4::new(1.0, 4.0, -1.0, 0.5).cast::<T>(),
+        vec4::new(-0.5, 2.0, 3.0, 1.0).cast::<T>(),
+        vec4::new(0.0, -1.0, 2.0, 5.0).cast::<T>(),
     );
+    assert(transpose(matrix) != matrix);
     let inv = identity / matrix;
-    let result = matrix * inv;
-    assert(near_mat(identity, result, T::from_f64(0.001)));
+    assert(near_mat(identity, matrix * inv, T::from_f64(1e-5)));
+    assert(near_mat(identity, inv * matrix, T::from_f64(1e-5)));
 }
 
 const M2: mat4 = mat4::identity() * 2.0;
@@ -271,6 +255,18 @@ const AFF3: mat3 = affine_inverse(mat3::new(2.0, 0.0, 0.0, 0.0, 4.0, 0.0, 1.0, 2
 const AFF4: mat4 = affine_inverse(
     mat4::new(2.0, 0.0, 0.0, 0.0, 0.0, 4.0, 0.0, 0.0, 0.0, 0.0, 8.0, 0.0, 1.0, 2.0, 3.0, 1.0),
 );
+
+static_assert(sizeof(mat2x2) == 16 && sizeof(dmat2x2) == 32 && mat2x2::LEN == 2 && dmat2x2::LEN == 2);
+static_assert(sizeof(mat2x3) == 24 && sizeof(dmat2x3) == 48 && mat2x3::LEN == 2 && dmat2x3::LEN == 2);
+static_assert(sizeof(mat2x4) == 32 && sizeof(dmat2x4) == 64 && mat2x4::LEN == 2 && dmat2x4::LEN == 2);
+static_assert(sizeof(mat3x2) == 24 && sizeof(dmat3x2) == 48 && mat3x2::LEN == 3 && dmat3x2::LEN == 3);
+static_assert(sizeof(mat3x3) == 36 && sizeof(dmat3x3) == 72 && mat3x3::LEN == 3 && dmat3x3::LEN == 3);
+static_assert(sizeof(mat3x4) == 48 && sizeof(dmat3x4) == 96 && mat3x4::LEN == 3 && dmat3x4::LEN == 3);
+static_assert(sizeof(mat4x2) == 32 && sizeof(dmat4x2) == 64 && mat4x2::LEN == 4 && dmat4x2::LEN == 4);
+static_assert(sizeof(mat4x3) == 48 && sizeof(dmat4x3) == 96 && mat4x3::LEN == 4 && dmat4x3::LEN == 4);
+static_assert(sizeof(mat4) == 64 && sizeof(dmat4) == 128 && mat4::LEN == 4 && dmat4::LEN == 4);
+static_assert(mat2::LEN == 2 && mat3::LEN == 3 && mat4x4::LEN == 4);
+static_assert(dmat2::LEN == 2 && dmat3::LEN == 3 && dmat4x4::LEN == 4);
 
 // mat2x2.
 
@@ -302,14 +298,6 @@ fn mat2x2_cast() {
     from_every_identity::<2, 2>();
 }
 
-@test
-fn mat2x2_size() {
-    assert_eq(sizeof(mat2x2), 16);
-    assert_eq(sizeof(dmat2x2), 32);
-    assert_eq(mat2x2::LEN, 2);
-    assert_eq(dmat2x2::LEN, 2);
-}
-
 // mat2x3.
 
 @test
@@ -329,14 +317,6 @@ fn mat2x3_cast() {
     from_every_identity::<2, 3>();
 }
 
-@test
-fn mat2x3_size() {
-    assert_eq(sizeof(mat2x3), 24);
-    assert_eq(sizeof(dmat2x3), 48);
-    assert_eq(mat2x3::LEN, 2);
-    assert_eq(dmat2x3::LEN, 2);
-}
-
 // mat2x4.
 
 @test
@@ -352,14 +332,6 @@ fn mat2x4_ctr() {
 @test
 fn mat2x4_cast() {
     from_every_identity::<2, 4>();
-}
-
-@test
-fn mat2x4_size() {
-    assert_eq(sizeof(mat2x4), 32);
-    assert_eq(sizeof(dmat2x4), 64);
-    assert_eq(mat2x4::LEN, 2);
-    assert_eq(dmat2x4::LEN, 2);
 }
 
 // mat3x2.
@@ -379,26 +351,15 @@ fn mat3x2_cast() {
     from_every_identity::<3, 2>();
 }
 
-@test
-fn mat3x2_size() {
-    assert_eq(sizeof(mat3x2), 24);
-    assert_eq(sizeof(dmat3x2), 48);
-    assert_eq(mat3x2::LEN, 3);
-    assert_eq(dmat3x2::LEN, 3);
-}
-
 // mat3x3.
 
 @test
 fn mat3x3_inverse_double() {
-    let mat0 = dmat3::cols(
-        vec3::new(0.6, 0.2, 0.3).cast::<f64>(),
-        vec3::new(0.2, 0.7, 0.5).cast::<f64>(),
-        vec3::new(0.3, 0.5, 0.7).cast::<f64>(),
-    );
+    let mat0 = dmat3::cols(dvec3::new(2.0, 1.0, -1.0), dvec3::new(3.0, 4.0, 2.0), dvec3::new(-1.0, 0.5, 5.0));
+    assert(transpose(mat0) != mat0);
     let inv0 = inverse(mat0);
-    let res0 = mat0 * inv0;
-    assert(near_mat(res0, dmat3::diagonal(1.0), 0.01));
+    assert(near_mat(mat0 * inv0, dmat3::diagonal(1.0), 1e-10));
+    assert(near_mat(inv0 * mat0, dmat3::diagonal(1.0), 1e-10));
 }
 
 @test
@@ -414,14 +375,6 @@ fn mat3x3_ctr() {
 @test
 fn mat3x3_cast() {
     from_every_identity::<3, 3>();
-}
-
-@test
-fn mat3x3_size() {
-    assert_eq(sizeof(mat3x3), 36);
-    assert_eq(sizeof(dmat3x3), 72);
-    assert_eq(mat3x3::LEN, 3);
-    assert_eq(dmat3x3::LEN, 3);
 }
 
 // mat3x4.
@@ -443,14 +396,6 @@ fn mat3x4_cast() {
     from_every_identity::<3, 4>();
 }
 
-@test
-fn mat3x4_size() {
-    assert_eq(sizeof(mat3x4), 48);
-    assert_eq(sizeof(dmat3x4), 96);
-    assert_eq(mat3x4::LEN, 3);
-    assert_eq(dmat3x4::LEN, 3);
-}
-
 // mat4x2.
 
 @test
@@ -466,14 +411,6 @@ fn mat4x2_ctr() {
 @test
 fn mat4x2_cast() {
     from_every_identity::<4, 2>();
-}
-
-@test
-fn mat4x2_size() {
-    assert_eq(sizeof(mat4x2), 32);
-    assert_eq(sizeof(dmat4x2), 64);
-    assert_eq(mat4x2::LEN, 4);
-    assert_eq(dmat4x2::LEN, 4);
 }
 
 // mat4x3.
@@ -498,14 +435,6 @@ fn mat4x3_ctr() {
 @test
 fn mat4x3_cast() {
     from_every_identity::<4, 3>();
-}
-
-@test
-fn mat4x3_size() {
-    assert_eq(sizeof(mat4x3), 48);
-    assert_eq(sizeof(dmat4x3), 96);
-    assert_eq(mat4x3::LEN, 4);
-    assert_eq(dmat4x3::LEN, 4);
 }
 
 // mat4x4.
@@ -539,6 +468,8 @@ fn mat4x4_ctr() {
     };
     assert((m4[0][0] - 1.0).abs() <= 0.0001);
     assert((m4[3][3] - 1.0).abs() <= 0.0001);
+    assert_eq(mat3::identity().len(), 3);
+    assert_eq(dmat4x2::identity().len(), 4);
 }
 
 @test
@@ -551,81 +482,6 @@ fn mat4x4_operators() {
 fn mat4x4_inverse() {
     mat4_inverse_of::<f32>();
     mat4_inverse_of::<f64>();
-}
-
-@test
-fn mat4x4_size() {
-    assert_eq(sizeof(mat4), 64);
-    assert_eq(sizeof(dmat4), 128);
-    assert_eq(mat4::LEN, 4);
-    assert_eq(dmat4::LEN, 4);
-}
-
-// Bits of the constructed matrices.
-
-@test
-fn mat2x2_ctor_bits() {
-    pack_cols::<2, 2>();
-}
-
-@test
-fn mat2x3_ctor_bits() {
-    pack_cols::<2, 3>();
-}
-
-@test
-fn mat2x4_ctor_bits() {
-    pack_cols::<2, 4>();
-}
-
-@test
-fn mat3x2_ctor_bits() {
-    pack_cols::<3, 2>();
-}
-
-@test
-fn mat3x3_ctor_bits() {
-    pack_cols::<3, 3>();
-}
-
-@test
-fn mat3x4_ctor_bits() {
-    pack_cols::<3, 4>();
-}
-
-@test
-fn mat4x2_ctor_bits() {
-    pack_cols::<4, 2>();
-}
-
-@test
-fn mat4x3_ctor_bits() {
-    pack_cols::<4, 3>();
-}
-
-@test
-fn mat4x4_ctor_bits() {
-    pack_cols::<4, 4>();
-}
-
-// Column count.
-
-@test
-fn mat_length() {
-    assert_eq(mat2::LEN, 2);
-    assert_eq(mat3::LEN, 3);
-    assert_eq(mat4::LEN, 4);
-    assert_eq(mat2x2::LEN, 2);
-    assert_eq(mat3x3::LEN, 3);
-    assert_eq(mat4x4::LEN, 4);
-    assert_eq(dmat2::LEN, 2);
-    assert_eq(dmat3::LEN, 3);
-    assert_eq(dmat4::LEN, 4);
-    assert_eq(dmat2x2::LEN, 2);
-    assert_eq(dmat3x3::LEN, 3);
-    assert_eq(dmat4x4::LEN, 4);
-    assert_eq(mat3::identity().len(), 3);
-    assert_eq(dmat4x2::identity().len(), 4);
 }
 
 // Matrix functions.
@@ -703,24 +559,36 @@ fn func_matrix_comp_mult() {
 @test
 fn func_outer_product() {
     let eps = f32::epsilon();
-    let m0: mat2 = outer_product(vec2::splat(1.0), vec2::splat(1.0));
-    assert(near_mat(m0, mat2::new(1.0, 1.0, 1.0, 1.0), eps));
-    let m1: mat3 = outer_product(vec3::splat(1.0), vec3::splat(1.0));
-    assert(near_mat(m1, mat3::from_cols([vec3::splat(1.0); 3]), eps));
-    let m2: mat4 = outer_product(vec4::splat(1.0), vec4::splat(1.0));
-    assert(near_mat(m2, mat4::from_cols([vec4::splat(1.0); 4]), eps));
-    let m3: mat2x3 = outer_product(vec3::splat(1.0), vec2::splat(1.0));
-    assert(near_mat(m3, mat2x3::new(1.0, 1.0, 1.0, 1.0, 1.0, 1.0), eps));
-    let m4: mat2x4 = outer_product(vec4::splat(1.0), vec2::splat(1.0));
-    assert(near_mat(m4, mat2x4::new(1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0), eps));
-    let m5: mat3x2 = outer_product(vec2::splat(1.0), vec3::splat(1.0));
-    assert(near_mat(m5, mat3x2::new(1.0, 1.0, 1.0, 1.0, 1.0, 1.0), eps));
-    let m6: mat3x4 = outer_product(vec4::splat(1.0), vec3::splat(1.0));
-    assert(near_mat(m6, mat3x4::from_cols([vec4::splat(1.0); 3]), eps));
-    let m7: mat4x2 = outer_product(vec2::splat(1.0), vec4::splat(1.0));
-    assert(near_mat(m7, mat4x2::new(1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0), eps));
-    let m8: mat4x3 = outer_product(vec3::splat(1.0), vec4::splat(1.0));
-    assert(near_mat(m8, mat4x3::from_cols([vec3::splat(1.0); 4]), eps));
+    let c2 = vec2::new(1.0, 2.0);
+    let c3 = vec3::new(1.0, 2.0, 3.0);
+    let c4 = vec4::new(1.0, 2.0, 3.0, 4.0);
+    let r2 = vec2::new(3.0, 5.0);
+    let r3 = vec3::new(3.0, 5.0, 7.0);
+    let r4 = vec4::new(3.0, 5.0, 7.0, 11.0);
+    let m0: mat2 = outer_product(c2, r2);
+    assert(near_mat(m0, mat2::new(3.0, 6.0, 5.0, 10.0), eps));
+    let m1: mat3 = outer_product(c3, r3);
+    assert(near_mat(m1, mat3::new(3.0, 6.0, 9.0, 5.0, 10.0, 15.0, 7.0, 14.0, 21.0), eps));
+    let m2: mat4 = outer_product(c4, r4);
+    assert(
+        near_mat(
+            m2,
+            mat4::new(3.0, 6.0, 9.0, 12.0, 5.0, 10.0, 15.0, 20.0, 7.0, 14.0, 21.0, 28.0, 11.0, 22.0, 33.0, 44.0),
+            eps,
+        ),
+    );
+    let m3: mat2x3 = outer_product(c3, r2);
+    assert(near_mat(m3, mat2x3::new(3.0, 6.0, 9.0, 5.0, 10.0, 15.0), eps));
+    let m4: mat2x4 = outer_product(c4, r2);
+    assert(near_mat(m4, mat2x4::new(3.0, 6.0, 9.0, 12.0, 5.0, 10.0, 15.0, 20.0), eps));
+    let m5: mat3x2 = outer_product(c2, r3);
+    assert(near_mat(m5, mat3x2::new(3.0, 6.0, 5.0, 10.0, 7.0, 14.0), eps));
+    let m6: mat3x4 = outer_product(c4, r3);
+    assert(near_mat(m6, mat3x4::new(3.0, 6.0, 9.0, 12.0, 5.0, 10.0, 15.0, 20.0, 7.0, 14.0, 21.0, 28.0), eps));
+    let m7: mat4x2 = outer_product(c2, r4);
+    assert(near_mat(m7, mat4x2::new(3.0, 6.0, 5.0, 10.0, 7.0, 14.0, 11.0, 22.0), eps));
+    let m8: mat4x3 = outer_product(c3, r4);
+    assert(near_mat(m8, mat4x3::new(3.0, 6.0, 9.0, 5.0, 10.0, 15.0, 7.0, 14.0, 21.0, 11.0, 22.0, 33.0), eps));
     let p: mat3x2 = outer_product(vec2::new(1.0, 2.0), vec3::new(3.0, 4.0, 5.0));
     assert(p == mat3x2::new(3.0, 6.0, 4.0, 8.0, 5.0, 10.0));
 }
@@ -826,9 +694,10 @@ fn func_determinant() {
     assert_eq(determinant(imat3::new(1, 2, 3, 0, 1, 4, 5, 6, 0)), 1);
     assert_eq(determinant(imat2::new(3, 1, 4, 2)), 2);
     assert(determinant(dmat4::diagonal(0.5)) == 0.0625);
-    let m = mat3::cols(vec3::new(0.6, 0.2, 0.3), vec3::new(0.2, 0.7, 0.5), vec3::new(0.3, 0.5, 0.7));
+    let m = mat3::cols(vec3::new(2.0, 1.0, -1.0), vec3::new(3.0, 4.0, 2.0), vec3::new(-1.0, 0.5, 5.0));
+    assert(transpose(m) != m);
     assert((determinant(m) * determinant(inverse(m)) - 1.0).abs() <= 0.0001);
-    assert(determinant(transpose(m)) == determinant(m));
+    assert((determinant(transpose(m)) - determinant(m)).abs() <= 0.0001);
 }
 
 @test

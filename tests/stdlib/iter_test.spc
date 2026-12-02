@@ -48,10 +48,26 @@ struct Counting {
 
 static mut KEY_CMPS: usize = 0;
 
+const NAME_PFX: str = "iter-heap-owned-string-0";
+const NAME_ONE: usize = 26;
+
 fn name(i: i32) String {
-    let mut s = String::from_str("s");
+    let mut s = String::from_str(NAME_PFX);
+    s.push_str("s");
     s.push_i64(i);
     return s;
+}
+
+fn named(short: str) String {
+    let mut out = String::new();
+    for i in 0..short.len() {
+        let b = short.byte_at(i);
+        if b == b's' {
+            out.push_str(NAME_PFX);
+        }
+        out.push_byte(b);
+    }
+    return out;
 }
 
 const fn gen(lo: i32, hi: i32, made: &mut i32) Gen {
@@ -91,6 +107,11 @@ fn check(got: String, want: str) {
     assert_eq(got.as_str(), want);
 }
 
+fn check_named(got: String, short: str) {
+    let want = named(short);
+    assert_eq(got.as_str(), want.as_str());
+}
+
 fn hint_is<I: Iterator<T>, T>(it: &I, lo: usize, hi: Option<usize>) {
     let (l, h) = it.size_hint();
     assert_eq(l, lo);
@@ -123,7 +144,7 @@ const fn is_even(x: &i32) bool {
 }
 
 const fn long_name(s: &String) bool {
-    return s.len() > 2;
+    return s.len() > NAME_ONE;
 }
 
 extend Gen as Iterator<String> {
@@ -246,12 +267,12 @@ fn map_forward_backward_and_lazy() {
     let mut m = map(gen(0, 4, &mut made), |s: String| s.len());
     assert_eq(made, 0);
     exact_is(&m, 4);
-    assert_eq(m.next().unwrap(), 2);
+    assert_eq(m.next().unwrap(), NAME_ONE);
     assert_eq(made, 1);
     exact_is(&m, 3);
-    assert_eq(m.next_back().unwrap(), 2);
+    assert_eq(m.next_back().unwrap(), NAME_ONE);
     assert_eq(made, 2);
-    check(show(m), "2,2");
+    check(show(m), "26,26");
     check(show_back(map(0..4, |x: i32| x * 10)), "30,20,10,0");
     let v = ints(3);
     check(show(map(v.iter(), |x: &i32| *x + 1)), "1,2,3");
@@ -265,9 +286,9 @@ fn filter_forward_backward_and_hint() {
     check(show(copied(f)), "0,3,6,9");
     check(show_back(filter(0..10, is_even)), "8,6,4,2,0");
     let mut made = 0;
-    check(show(filter(gen(8, 12, &mut made), long_name)), "s10,s11");
+    check_named(show(filter(gen(8, 12, &mut made), long_name)), "s10,s11");
     assert_eq(made, 4);
-    check(show_back(filter(bag(12), long_name)), "s11,s10");
+    check_named(show_back(filter(bag(12), long_name)), "s11,s10");
 }
 
 @test
@@ -277,11 +298,11 @@ fn enumerate_counts_from_both_ends() {
     exact_is(&e, 4);
     let (i, s) = e.next().unwrap();
     assert_eq(i, 0);
-    check(s, "s0");
+    check_named(s, "s0");
     let (j, t) = e.next_back().unwrap();
     assert_eq(j, 3);
-    check(t, "s3");
-    check(show(e), "(1, s1),(2, s2)");
+    check_named(t, "s3");
+    check_named(show(e), "(1, s1),(2, s2)");
     check(show_back(enumerate(10..13)), "(2, 12),(1, 11),(0, 10)");
 }
 
@@ -297,15 +318,15 @@ fn zip_trims_the_longer_side_from_the_back() {
     let mut made = 0;
     let z = zip(0..3, gen(0, 5, &mut made));
     exact_is(&z, 3);
-    check(show_back(z), "(2, s2),(1, s1),(0, s0)");
+    check_named(show_back(z), "(2, s2),(1, s1),(0, s0)");
     assert_eq(made, 5);
     let v = ints(4);
     let mut z2 = zip(copied(v.iter()), bag(2));
     hint_is(&z2, 2, Option::<usize>::Some(2));
     let (a, s) = z2.next_back().unwrap();
     assert_eq(a, 1);
-    check(s, "s1");
-    check(show(z2), "(0, s0)");
+    check_named(s, "s1");
+    check_named(show(z2), "(0, s0)");
     check(show(zip(0..10, 5..7)), "(0, 5),(1, 6)");
 }
 
@@ -314,17 +335,17 @@ fn take_stops_pulling_the_source() {
     let mut made = 0;
     let mut t = take(gen(0, 100, &mut made), 3);
     exact_is(&t, 3);
-    check(show(t), "s0,s1,s2");
+    check_named(show(t), "s0,s1,s2");
     assert_eq(made, 3);
-    check(show_back(take(gen(0, 10, &mut made), 3)), "s2,s1,s0");
+    check_named(show_back(take(gen(0, 10, &mut made), 3)), "s2,s1,s0");
     check(show_back(take(0..2, 5)), "1,0");
     exact_of_value(take(0..2, 5), 2);
     hint_of_value(take(Vague { g: gen(0, 1, &mut made) }, 4), 0, Option::<usize>::Some(4));
     exact_of_value(take(0..9, 0), 0);
     let mut b = take(bag(6), 4);
-    check(b.next_back().unwrap(), "s3");
-    check(b.next().unwrap(), "s0");
-    check(show(b), "s1,s2");
+    check_named(b.next_back().unwrap(), "s3");
+    check_named(b.next().unwrap(), "s0");
+    check_named(show(b), "s1,s2");
     let mut z = 0;
     t = take(gen(0, 3, &mut z), 0);
     assert(t.next().is_none());
@@ -336,15 +357,15 @@ fn skip_drops_the_front_once() {
     let mut made = 0;
     let s = skip(gen(0, 6, &mut made), 4);
     exact_is(&s, 2);
-    check(show(s), "s4,s5");
+    check_named(show(s), "s4,s5");
     assert_eq(made, 6);
     check(show_back(skip(0..6, 4)), "5,4");
     check(show(skip(0..3, 5)), "");
     exact_of_value(skip(0..3, 5), 0);
     let mut b = skip(bag(5), 2);
-    check(b.next_back().unwrap(), "s4");
-    check(b.next().unwrap(), "s2");
-    check(b.next_back().unwrap(), "s3");
+    check_named(b.next_back().unwrap(), "s4");
+    check_named(b.next().unwrap(), "s2");
+    check_named(b.next_back().unwrap(), "s3");
     assert(b.next_back().is_none());
 }
 
@@ -353,7 +374,7 @@ fn chain_joins_and_meets_in_the_middle() {
     let mut made = 0;
     let c = chain(gen(0, 2, &mut made), bag(3));
     exact_is(&c, 5);
-    check(show(c), "s0,s1,s0,s1,s2");
+    check_named(show(c), "s0,s1,s0,s1,s2");
     check(show_back(chain(0..2, 5..7)), "6,5,1,0");
     let mut m = chain(0..2, 5..7);
     assert_eq(m.next().unwrap(), 0);
@@ -365,7 +386,7 @@ fn chain_joins_and_meets_in_the_middle() {
     assert(m.next_back().is_none());
     hint_of_value(chain(0..usize::MAX, 0usize..2), usize::MAX, Option::<usize>::None);
     let mut early = chain(bag(2), bag(2));
-    check(early.next().unwrap(), "s0");
+    check_named(early.next().unwrap(), "s0");
 }
 
 @test
@@ -375,8 +396,8 @@ fn rev_swaps_the_ends() {
     check(show(rev(rev(0..3))), "0,1,2");
     let mut r = rev(bag(3));
     exact_is(&r, 3);
-    check(r.next_back().unwrap(), "s0");
-    check(show(r), "s2,s1");
+    check_named(r.next_back().unwrap(), "s0");
+    check_named(show(r), "s2,s1");
 }
 
 fn twice(s: String) Bag {
@@ -403,35 +424,35 @@ fn flat_map_and_flatten_walk_inner_iterators() {
     assert(m.next_back().is_none());
     let mut made = 0;
     let mut owned = flat_map(gen(0, 3, &mut made), twice);
-    check(owned.next().unwrap(), "s0");
-    check(owned.next_back().unwrap(), "s2");
+    check_named(owned.next().unwrap(), "s0");
+    check_named(owned.next_back().unwrap(), "s2");
     assert_eq(made, 2);
-    check(show(take(owned, 3)), "s0,s1,s1");
+    check_named(show(take(owned, 3)), "s0,s1,s1");
     check(show(flatten(map(0..3, |n: i32| n..3))), "0,1,2,1,2,2");
     check(show_back(flatten(map(0..3, |n: i32| n..3))), "2,2,1,2,1,0");
     check(show(flatten(map(0..3, |_n: i32| 0..0))), "");
     made = 0;
     let mut fl = flatten(map(gen(0, 4, &mut made), twice));
-    check(fl.next_back().unwrap(), "s3");
-    check(fl.next().unwrap(), "s0");
+    check_named(fl.next_back().unwrap(), "s3");
+    check_named(fl.next().unwrap(), "s0");
     assert_eq(made, 2);
-    check(show(take(fl, 2)), "s0,s1");
+    check_named(show(take(fl, 2)), "s0,s1");
 }
 
 @test
 fn take_while_skip_while_map_while() {
     let mut made = 0;
-    let t = take_while(gen(8, 20, &mut made), |s: &String| s.len() < 3);
-    check(show(t), "s8,s9");
+    let t = take_while(gen(8, 20, &mut made), |s: &String| s.len() < NAME_ONE + 1);
+    check_named(show(t), "s8,s9");
     assert_eq(made, 3);
     let mut tw = take_while(0..10, |x: &i32| *x < 2);
     assert_eq(tw.next().unwrap(), 0);
     assert_eq(tw.next().unwrap(), 1);
     assert(tw.next().is_none());
     exact_is(&tw, 0);
-    let s = skip_while(gen(8, 12, &mut made), |s: &String| s.len() < 3);
+    let s = skip_while(gen(8, 12, &mut made), |s: &String| s.len() < NAME_ONE + 1);
     hint_is(&s, 0, Option::<usize>::Some(4));
-    check(show(s), "s10,s11");
+    check_named(show(s), "s10,s11");
     let mut sw = skip_while(0..6, |x: &i32| *x < 3);
     assert_eq(sw.next().unwrap(), 3);
     exact_is(&sw, 2);
@@ -453,7 +474,7 @@ fn take_while_skip_while_map_while() {
         show(
             map_while(
                 bag(4),
-                |s: String| if s.len() < 2 {
+                |s: String| if s.len() < NAME_ONE {
                     Option::<String>::Some(s)
                 } else {
                     Option::<String>::None
@@ -484,9 +505,9 @@ fn step_by_keeps_the_grid_from_both_ends() {
     check(show(step_by(0..1, 5)), "0");
     exact_of_value(step_by(0..0, 5), 0);
     let mut made = 0;
-    check(show(step_by(gen(0, 7, &mut made), 2)), "s0,s2,s4,s6");
+    check_named(show(step_by(gen(0, 7, &mut made), 2)), "s0,s2,s4,s6");
     assert_eq(made, 7);
-    check(show_back(step_by(bag(7), 4)), "s4,s0");
+    check_named(show_back(step_by(bag(7), 4)), "s4,s0");
 }
 
 // A range drops `n` values at once (`advance_by`): on every small range, both kinds, each `n`, the result and
@@ -539,15 +560,15 @@ fn peekable_shows_the_next_value() {
     let mut made = 0;
     let mut p = peekable(gen(0, 3, &mut made));
     exact_is(&p, 3);
-    assert_eq(p.peek().unwrap().as_str(), "s0");
-    assert_eq(p.peek().unwrap().as_str(), "s0");
+    assert_eq(p.peek().unwrap().as_str(), named("s0").as_str());
+    assert_eq(p.peek().unwrap().as_str(), named("s0").as_str());
     assert_eq(made, 1);
     exact_is(&p, 3);
-    assert(p.next_if(|s: &String| s.len() > 5).is_none());
-    check(p.next_if(|s: &String| s.len() == 2).unwrap(), "s0");
-    assert_eq(p.peek().unwrap().as_str(), "s1");
-    check(p.next_back().unwrap(), "s2");
-    check(p.next_back().unwrap(), "s1");
+    assert(p.next_if(|s: &String| s.len() > NAME_ONE + 3).is_none());
+    check_named(p.next_if(|s: &String| s.len() == NAME_ONE).unwrap(), "s0");
+    assert_eq(p.peek().unwrap().as_str(), named("s1").as_str());
+    check_named(p.next_back().unwrap(), "s2");
+    check_named(p.next_back().unwrap(), "s1");
     assert(p.next_back().is_none());
     assert(p.peek().is_none());
     exact_is(&p, 0);
@@ -564,12 +585,12 @@ fn inspect_sees_each_value_once() {
     let mut seen = 0;
     let p = (&mut seen) as *mut i32;
     let mut it = inspect(bag(4), |s: &String| unsafe *p += s.len() as i32);
-    check(it.next().unwrap(), "s0");
-    check(it.next_back().unwrap(), "s3");
-    assert_eq(seen, 4);
+    check_named(it.next().unwrap(), "s0");
+    check_named(it.next_back().unwrap(), "s3");
+    assert_eq(seen, 2 * NAME_ONE as i32);
     exact_is(&it, 2);
-    check(show(it), "s1,s2");
-    assert_eq(seen, 8);
+    check_named(show(it), "s1,s2");
+    assert_eq(seen, 4 * NAME_ONE as i32);
 }
 
 @test
@@ -588,8 +609,8 @@ fn fuse_stops_at_the_first_none() {
     exact_is(&g, 2);
     check(show(g), "0,1");
     let mut h = fuse(bag(3));
-    check(h.next_back().unwrap(), "s2");
-    check(h.next().unwrap(), "s0");
+    check_named(h.next_back().unwrap(), "s2");
+    check_named(h.next().unwrap(), "s0");
 }
 
 @test
@@ -597,7 +618,7 @@ fn cycle_restarts_a_copy() {
     let v = ints(3);
     check(show(take(cycle(copied(v.iter())), 7)), "0,1,2,0,1,2,0");
     let mut made = 0;
-    check(show(take(cycle(gen(0, 2, &mut made)), 5)), "s0,s1,s0,s1,s0");
+    check_named(show(take(cycle(gen(0, 2, &mut made)), 5)), "s0,s1,s0,s1,s0");
     assert_eq(made, 5);
     let mut e = cycle(0..0);
     assert(e.next().is_none());
@@ -626,7 +647,7 @@ fn scan_threads_a_state() {
         gen(0, 9, &mut made),
         String::new(),
         fn(acc: &mut String, x: String) Option<String> {
-            if acc.len() >= 4 {
+            if acc.len() >= 2 * NAME_ONE {
                 return None;
             }
             acc.push_string(&x);
@@ -634,7 +655,7 @@ fn scan_threads_a_state() {
         },
     );
     hint_is(&s, 0, Option::<usize>::Some(9));
-    check(show(s), "s0,s0s1");
+    check_named(show(s), "s0,s0s1");
     assert_eq(made, 3);
 }
 
@@ -649,8 +670,8 @@ fn copied_and_cloned_borrowing_sources() {
     w.push(name(2));
     let c = collect(cloned(w.iter()));
     assert_eq(c.len(), 2);
-    check(show_back(cloned(w.iter())), "s2,s1");
-    assert_eq(w.at(0).as_str(), "s1");
+    check_named(show_back(cloned(w.iter())), "s2,s1");
+    assert_eq(w.at(0).as_str(), named("s1").as_str());
 }
 
 @test
@@ -681,10 +702,10 @@ fn fold_reduce_for_each_count() {
             return s;
         },
     );
-    check(joined, "s0s1s2");
+    check_named(joined, "s0s1s2");
     assert_eq(reduce(1..5, |a: i32, x: i32| a * x).unwrap(), 24);
     assert(reduce(0..0, |a: i32, x: i32| a + x).is_none());
-    check(
+    check_named(
         reduce(
             bag(3),
             |a: String, x: String| if a.len() >= x.len() {
@@ -698,7 +719,7 @@ fn fold_reduce_for_each_count() {
     let mut n = 0;
     let p = (&mut n) as *mut i32;
     for_each(bag(4), |s: String| unsafe *p += s.len() as i32);
-    assert_eq(n, 8);
+    assert_eq(n, 4 * NAME_ONE as i32);
     assert_eq(count(bag(7)), 7);
     assert_eq(count(0..0), 0);
 }
@@ -710,7 +731,7 @@ fn collect_reserves_the_lower_hint() {
     assert_eq(v.capacity(), 37);
     let w = collect(bag(5));
     assert_eq(w.len(), 5);
-    assert_eq(w.at(4).as_str(), "s4");
+    assert_eq(w.at(4).as_str(), named("s4").as_str());
     let e = collect(0..0);
     assert_eq(e.len(), 0);
     let mut c = Counts { allocs: 0, deallocs: 0 };
@@ -718,7 +739,7 @@ fn collect_reserves_the_lower_hint() {
         let a = Counting { c: &mut c };
         let s = collect_in(take(bag(9), 6), a);
         assert_eq(s.len(), 6);
-        assert_eq(s.at(5).as_str(), "s5");
+        assert_eq(s.at(5).as_str(), named("s5").as_str());
         assert_eq(s.capacity(), 6);
     }
     assert_eq(c.allocs, 1);
@@ -726,7 +747,7 @@ fn collect_reserves_the_lower_hint() {
 }
 
 const fn parse_digit(s: String) Result<i32, String> {
-    let b = s.as_str().byte_at(1);
+    let b = s.as_str().byte_at(NAME_PFX.len() + 1);
     if b >= b'0' && b <= b'4' {
         return Ok(b - b'0');
     }
@@ -740,12 +761,12 @@ fn try_collect_stops_at_the_first_failure() {
     assert_eq(ok.unwrap().len(), 5);
     made = 0;
     let bad = try_collect(map(gen(2, 9, &mut made), parse_digit));
-    check(bad.unwrap_err(), "s5");
+    check_named(bad.unwrap_err(), "s5");
     assert_eq(made, 4);
     let owned = try_collect(
         map(
             bag(8),
-            |s: String| if s.as_str() != "s5" {
+            |s: String| if s.as_str() != named("s5").as_str() {
                 Result::<String, i32>::Ok(s)
             } else {
                 Result::<String, i32>::Err(7)
@@ -760,7 +781,7 @@ fn try_collect_stops_at_the_first_failure() {
     let none = try_collect_option(
         map(
             bag(6),
-            |s: String| if s.as_str() != "s3" {
+            |s: String| if s.as_str() != named("s3").as_str() {
                 Option::<String>::Some(s)
             } else {
                 Option::<String>::None
@@ -778,49 +799,49 @@ fn partition_and_unzip() {
     assert_eq(*odd.at(2), 5);
     let (long, short) = partition(bag(12), long_name);
     assert_eq(short.len(), 10);
-    assert_eq(long.at(1).as_str(), "s11");
+    assert_eq(long.at(1).as_str(), named("s11").as_str());
     let (a, b) = unzip(zip(0..3, bag(3)));
     assert_eq(*a.at(2), 2);
-    assert_eq(b.at(2).as_str(), "s2");
+    assert_eq(b.at(2).as_str(), named("s2").as_str());
     assert_eq(a.capacity(), 3);
 }
 
 @test
 fn short_circuit_consumers_stop_and_drop_the_rest() {
     let mut made = 0;
-    assert(any(gen(0, 100, &mut made), |s: &String| s.as_str() == "s3"));
+    assert(any(gen(0, 100, &mut made), |s: &String| s.as_str() == named("s3").as_str()));
     assert_eq(made, 4);
     made = 0;
-    assert(!all(gen(0, 100, &mut made), |s: &String| s.len() == 2 && s.as_str() != "s1"));
+    assert(!all(gen(0, 100, &mut made), |s: &String| s.len() == NAME_ONE && s.as_str() != named("s1").as_str()));
     assert_eq(made, 2);
     assert(all(0..0, is_even));
     assert(!any(0..0, is_even));
     made = 0;
-    check(find(gen(5, 100, &mut made), long_name).unwrap(), "s10");
+    check_named(find(gen(5, 100, &mut made), long_name).unwrap(), "s10");
     assert_eq(made, 6);
     assert(find(bag(3), long_name).is_none());
-    assert(any(bag(30), |s: &String| s.as_str() == "s2"));
+    assert(any(bag(30), |s: &String| s.as_str() == named("s2").as_str()));
     made = 0;
     let fm = find_map(
         gen(0, 100, &mut made),
-        |s: String| if s.as_str() == "s2" {
+        |s: String| if s.as_str() == named("s2").as_str() {
             Option::<String>::Some(s)
         } else {
             Option::<String>::None
         },
     );
-    check(fm.unwrap(), "s2");
+    check_named(fm.unwrap(), "s2");
     assert_eq(made, 3);
     made = 0;
-    assert_eq(position(gen(0, 50, &mut made), |s: &String| s.as_str() == "s4").unwrap(), 4);
+    assert_eq(position(gen(0, 50, &mut made), |s: &String| s.as_str() == named("s4").as_str()).unwrap(), 4);
     assert_eq(made, 5);
     assert(position(0..3, |x: &i32| *x > 5).is_none());
     made = 0;
-    check(nth(gen(0, 50, &mut made), 6).unwrap(), "s6");
+    check_named(nth(gen(0, 50, &mut made), 6).unwrap(), "s6");
     assert_eq(made, 7);
     assert(nth(bag(3), 3).is_none());
-    check(nth(bag(9), 0).unwrap(), "s0");
-    check(last(bag(4)).unwrap(), "s3");
+    check_named(nth(bag(9), 0).unwrap(), "s0");
+    check_named(last(bag(4)).unwrap(), "s3");
     assert(last(0..0).is_none());
 }
 
@@ -829,18 +850,24 @@ fn min_max_take_the_first_and_last_of_equals() {
     assert_eq(min(copied(ints(5).iter())).unwrap(), 0);
     assert_eq(max(rev(0..5)).unwrap(), 4);
     assert(min(0..0).is_none());
-    check(max(bag(12)).unwrap(), "s9");
+    check_named(max(bag(12)).unwrap(), "s9");
     let v: Vector<String> = [
-        String::from_str("bb"),
-        String::from_str("a"),
-        String::from_str("cc"),
-        String::from_str("d"),
+        String::from_str("iter-heap-owned-element-bb"),
+        String::from_str("iter-heap-owned-element-a"),
+        String::from_str("iter-heap-owned-element-cc"),
+        String::from_str("iter-heap-owned-element-d"),
     ].into();
-    check(min_by_key(cloned(v.iter()), |s: &String| s.len()).unwrap(), "a");
-    check(max_by_key(cloned(v.iter()), |s: &String| s.len()).unwrap(), "cc");
-    check(min_by(cloned(v.iter()), |a: &String, b: &String| a.len() as i32 - b.len() as i32).unwrap(), "a");
-    check(max_by(cloned(v.iter()), |a: &String, b: &String| a.len() as i32 - b.len() as i32).unwrap(), "cc");
-    check(max_by_key(bag(3), |s: &String| s.len()).unwrap(), "s2");
+    check(min_by_key(cloned(v.iter()), |s: &String| s.len()).unwrap(), "iter-heap-owned-element-a");
+    check(max_by_key(cloned(v.iter()), |s: &String| s.len()).unwrap(), "iter-heap-owned-element-cc");
+    check(
+        min_by(cloned(v.iter()), |a: &String, b: &String| a.len() as i32 - b.len() as i32).unwrap(),
+        "iter-heap-owned-element-a",
+    );
+    check(
+        max_by(cloned(v.iter()), |a: &String, b: &String| a.len() as i32 - b.len() as i32).unwrap(),
+        "iter-heap-owned-element-cc",
+    );
+    check_named(max_by_key(bag(3), |s: &String| s.len()).unwrap(), "s2");
 }
 
 @test
@@ -1009,7 +1036,7 @@ fn work_stays_within_the_written_bounds() {
     assert_eq(count(step_by(gen(0, 30, &mut made), 7)), 5);
     assert_eq(made, 30);
     made = 0;
-    assert_eq(count(skip_while(gen(0, 30, &mut made), |s: &String| s.len() == 2)), 20);
+    assert_eq(count(skip_while(gen(0, 30, &mut made), |s: &String| s.len() == NAME_ONE)), 20);
     assert_eq(made, 30);
     let mut keys = Vector::<Key>::new();
     for i in 0..64 {

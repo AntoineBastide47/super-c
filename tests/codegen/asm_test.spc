@@ -2206,12 +2206,14 @@ fn wasm_generated_code_round_trips() {
     }
     let p = cli::proj_new();
     p.mkfile("main.spc", CORPUS);
-    let _ = p.run_raw(format("build --target=wasm \"{}/main.spc\"", p.dir()).as_str());
+    let r = p.run_raw(format("build --target=wasm \"{}/main.spc\"", p.dir()).as_str());
+    assert(r.ok(), r.text());
     let mut objs = Vector::<String>::new();
     obj_files(format("{}/build/debug/raw", p.dir()).as_str(), &mut objs);
     assert(objs.len() > 5, "the build's objects");
     let mut insts: u64 = 0;
     let mut bad: u32 = 0;
+    let mut re = Vector::<u8>::new();
     for i in 0..objs.len() {
         let o = read_bytes(&objs[i]);
         let mut bodies = Vector::<(usize, usize)>::new();
@@ -2229,6 +2231,26 @@ fn wasm_generated_code_round_trips() {
                     eprint("{} body {} at {}: 0x{} decodes to no row\n", objs[i].as_str(), k, p2 - a0, hex(o[p2]));
                     bad += 1;
                     break;
+                }
+                re.clear();
+                let mut f = wt::Field { at: 0, wide: false };
+                let mut f2 = wt::Field { at: 0, wide: false };
+                let mut same = wt::encode(&n, &mut re, &mut f, &mut f2) && re.len() == l;
+                for j in 0..re.len() {
+                    same = same && j < l && re[j] == o[p2 + j];
+                }
+                if !same {
+                    if bad < 30 {
+                        eprint(
+                            "{} body {} at {}: re-encoded {} bytes, expected {}\n",
+                            objs[i].as_str(),
+                            k,
+                            p2 - a0,
+                            re.len(),
+                            l,
+                        );
+                    }
+                    bad += 1;
                 }
                 p2 += l;
             }

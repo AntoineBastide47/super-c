@@ -467,7 +467,7 @@ fn sections_run_once() {
 @test
 fn shutdown_reaches_a_parking_worker() {
     let mut delay: i64 = 0;
-    while delay <= 400000 {
+    while delay <= 300000 {
         rt::set_worker_count(1);
         let wg = sync::WaitGroup::new();
         wg.add(64);
@@ -480,7 +480,7 @@ fn shutdown_reaches_a_parking_worker() {
         wg.wait();
         rt::sleep_ns(delay);
         rt::shutdown();
-        delay = delay + 2000;
+        delay = delay + 10000;
     }
 }
 

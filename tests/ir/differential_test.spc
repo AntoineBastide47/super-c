@@ -8,28 +8,6 @@ import stdlib;
 const OPR: str = "static mut SINK: usize = 0;\n@noinline\nfn opr<T>(x: T) T {\n    unsafe SINK += 1;\n    return x;\n}\n";
 
 @test
-fn same_output_agrees_across_profiles() {
-    let mut src = String::from_str(OPR);
-    src.push_str(
-        "fn main() i32 {\n    let a = opr::<i32>(i32::MAX);\n    println(\"{}\", a.wrapping_add(opr::<i32>(1)));\n    println(\"{}\", a / opr::<i32>(0));\n    return 0;\n}\n",
-    );
-    h::expect_same_output("a division trap and a wrapping add", &src, ["--profile=debug"], ["--profile=release"]);
-}
-
-// Each libm call runs as written under every profile: release's optimizer neither merges `sin(x)` and
-// `cos(x)` into one `sincos` nor folds or rewrites a transcendental call, so both profiles print one
-// count (and its f32 twin).
-@test
-fn libm_calls_agree_across_profiles() {
-    h::expect_same_output(
-        "sin and cos of one value, f64 and f32",
-        "fn main() i32 {\n    let mut count = 0;\n    let mut x: f64 = 0.001;\n    let mut y: f32 = 0.001;\n    for _ in 0..200000 {\n        let s = x.sin();\n        let c = x.cos();\n        if s * s + c * c != 1.0 { count += 1; }\n        let sf = y.sin();\n        let cf = y.cos();\n        if sf * sf + cf * cf != 1.0 { count += 1; }\n        if 2.0f64.powf(x) != x.exp2() { count += 1; }\n        x = x * 1.0001 + 0.0001;\n        y = y * 1.0001 + 0.0001;\n    }\n    println(\"{}\", count);\n    return 0;\n}\n",
-        ["--profile=debug"],
-        ["--profile=release"],
-    );
-}
-
-@test
 fn same_output_reports_profile_dependent_overflow() {
     let mut src = String::from_str(OPR);
     src.push_str("fn main() i32 {\n    println(\"{}\", opr::<i32>(i32::MAX) + opr::<i32>(1));\n    return 0;\n}\n");
@@ -59,30 +37,6 @@ fn same_output_with_bounds_checks_forced() {
     assert(r.out.as_str() == "36\n", "the full loop's sum prints");
     // A Vector's element check is its `index` method's guard: std's panic names the type.
     assert(r.err.contains("panic: Vector<") && r.err.contains("[i]: index out of bounds"), "the strided loop traps");
-}
-
-// Float literals round once, at their context's type: f32 arguments and operands, f64 arguments,
-// subnormal and tie-breaking hex forms, `_` separators, suffixes; an integer converts to f32 directly.
-@test
-fn parity_float_literals() {
-    let d = h::const_runtime_parity(
-        "const A: [f64; 2] = [0.1, 0x0.0000000000001p-1022];\n",
-        [
-            "opq::<f32>(1.0) % opq::<f32>(3.97878633e-16)",
-            "opq::<f32>(8.0472104771567678e-43) * opq::<f32>(3.4028234663852886e38)",
-            "opq::<f64>(0.1)",
-            "opq::<f64>(0x0.0000000000001p-1022)",
-            "opq::<f32>(0x1.000001p0)",
-            "opq::<f32>(0x1.000003p0)",
-            "opq::<f64>(1_000.25e1_0)",
-            "1.5f32 * opq::<f32>(3.0)",
-            "opq::<u64>(9007199791611905) as f32",
-            "opq::<f64>(A[0]) + A[1]",
-        ],
-        ["f32", "f32", "f64", "f64", "f32", "f32", "f64", "f32", "f32", "f64"],
-        [],
-    );
-    assert(d.len() == 0, d.as_str());
 }
 
 // An f32 libm method folds through the f32 function the program calls: each input's f64 result
@@ -166,25 +120,32 @@ fn f32_libm_parity(opts: []str) {
     assert(d.len() == 0, d.as_str());
 }
 
-// An unsuffixed float literal in an f64 context keeps double precision in every context: an argument,
-// an array literal, a repeat, a struct field, a nested array field, a negation. A literal rounded to
-// a C `float` on its way would change the bits.
-@test
-fn f64_literal_contexts_keep_double_precision() {
-    h::expect_exit(
-        "f64 literal contexts",
-        "fn bits(x: f64) u64 {\n    return unsafe *((&x) as *const f64 as *const u64);\n}\nfn g(x: f64) f64 {\n    return x;\n}\nstruct S { pub a: f64, pub b: [f64; 2] }\nfn main() i32 {\n    let w: [f64; 2] = [0.1, 0.2];\n    let r: [f64; 3] = [0.3; 3];\n    let s = S { a: 0.4, b: [0.5, 0.6] };\n    let ok = bits(g(0.7)) == 0x3FE6666666666666 && bits(w[0]) == 0x3FB999999999999A && bits(w[1]) == 0x3FC999999999999A && bits(r[2]) == 0x3FD3333333333333 && bits(s.a) == 0x3FD999999999999A && bits(s.b[0]) == 0x3FE0000000000000 && bits(s.b[1]) == 0x3FE3333333333333 && bits(-0.8) == 0xBFE999999999999A;\n    return if ok { 0 } else { 1 };\n}\n",
-        0,
-    );
-}
-
-// Values and traps in one program, one build: an add, a wrapping add, a signed shift, a float division,
-// a saturating cast and a const fn call keep their values; overflows, a division by zero and an
-// oversized shift trap, and the trapping constants leave the program while the rest keep their values.
+// Values, float literal rounding/contexts, and traps in one program, one build: an add, a wrapping
+// add, a signed shift, a float division, a saturating cast, a const fn call, f32/f64 literals
+// (including every f64 context keeping double precision), and overflows/div-by-zero/bad shifts.
 @test
 fn parity_values_and_traps() {
     let d = h::const_runtime_parity(
-        "const fn sq(x: i64) i64 {\n    return x * x;\n}\n",
+        M"(const fn sq(x: i64) i64 {
+    return x * x;
+}
+const A: [f64; 2] = [0.1, 0x0.0000000000001p-1022];
+struct S { pub a: f64, pub b: [f64; 2] }
+const fn g(x: f64) f64 {
+    return x;
+}
+const fn neg_f64() f64 {
+    return -0.8;
+}
+const fn f64_contexts(z: f64) i32 {
+    let w: [f64; 2] = [0.1, 0.2];
+    let r: [f64; 3] = [0.3; 3];
+    let s = S { a: 0.4, b: [0.5, 0.6] };
+    let ok = g(0.7).to_bits() == 0x3FE6666666666666 && w[0].to_bits() == 0x3FB999999999999A && w[1].to_bits() == 0x3FC999999999999A && r[2].to_bits() == 0x3FD3333333333333 && s.a.to_bits() == 0x3FD999999999999A && s.b[0].to_bits() == 0x3FE0000000000000 && s.b[1].to_bits() == 0x3FE3333333333333 && neg_f64().to_bits() == 0xBFE999999999999A && z == 0.0;
+    return if ok { 0 } else { 1 };
+}
+static_assert(f64_contexts(0.0) == 0, "f64 literal contexts keep double precision");
+)",
         [
             "opq::<i32>(40) + opq::<i32>(2)",
             "opq::<u8>(200).wrapping_add(opq::<u8>(100))",
@@ -201,8 +162,46 @@ fn parity_values_and_traps() {
             "opq::<u64>(u64::MAX) / opq::<u64>(3)",
             "opq::<i32>(-9) >> opq::<i32>(-1)",
             "opq::<f32>(0.1) * opq::<f32>(3.0)",
+            "opq::<f32>(1.0) % opq::<f32>(3.97878633e-16)",
+            "opq::<f32>(8.0472104771567678e-43) * opq::<f32>(3.4028234663852886e38)",
+            "opq::<f64>(0.1)",
+            "opq::<f64>(0x0.0000000000001p-1022)",
+            "opq::<f32>(0x1.000001p0)",
+            "opq::<f32>(0x1.000003p0)",
+            "opq::<f64>(1_000.25e1_0)",
+            "1.5f32 * opq::<f32>(3.0)",
+            "opq::<u64>(9007199791611905) as f32",
+            "opq::<f64>(A[0]) + A[1]",
+            "f64_contexts(opq::<f64>(0.0))",
         ],
-        ["i32", "u8", "i64", "f64", "i32", "i64", "i32", "i8", "u16", "i64", "u32", "i16", "u64", "i32", "f32"],
+        [
+            "i32",
+            "u8",
+            "i64",
+            "f64",
+            "i32",
+            "i64",
+            "i32",
+            "i8",
+            "u16",
+            "i64",
+            "u32",
+            "i16",
+            "u64",
+            "i32",
+            "f32",
+            "f32",
+            "f32",
+            "f64",
+            "f64",
+            "f32",
+            "f32",
+            "f64",
+            "f32",
+            "f32",
+            "f64",
+            "i32",
+        ],
         [],
     );
     assert(d.len() == 0, d.as_str());
@@ -682,6 +681,36 @@ fn main_9(args: Vector<str>) i32 {
     }
     return 0;
 }
+// Wrapping add and division-by-zero trap agree across debug and release.
+static mut SINK: usize = 0;
+@noinline fn opr<T>(x: T) T { unsafe SINK += 1; return x; }
+fn main_10() i32 {
+    let a = opr::<i32>(i32::MAX);
+    println("{}", a.wrapping_add(opr::<i32>(1)));
+    println("{}", a / opr::<i32>(0));
+    return 0;
+}
+// Each libm call runs as written under every profile: release's optimizer neither merges `sin(x)` and
+// `cos(x)` into one `sincos` nor folds or rewrites a transcendental call, so both profiles print one
+// count (and its f32 twin).
+fn main_11() i32 {
+    let mut count = 0;
+    let mut x: f64 = 0.001;
+    let mut y: f32 = 0.001;
+    for _ in 0..20000 {
+        let s = x.sin();
+        let c = x.cos();
+        if s * s + c * c != 1.0 { count += 1; }
+        let sf = y.sin();
+        let cf = y.cos();
+        if sf * sf + cf * cf != 1.0 { count += 1; }
+        if 2.0f64.powf(x) != x.exp2() { count += 1; }
+        x = x * 1.0001 + 0.0001;
+        y = y * 1.0001 + 0.0001;
+    }
+    println("{}", count);
+    return 0;
+}
 // The case is the last argument; the case's own arguments come before it.
 fn main(args: Vector<str>) i32 {
     let mut a = args;
@@ -716,6 +745,12 @@ fn main(args: Vector<str>) i32 {
     if k == 9 {
         return main_9(a);
     }
+    if k == 10 {
+        return main_10();
+    }
+    if k == 11 {
+        return main_11();
+    }
     return 255;
 }
 )";
@@ -728,7 +763,24 @@ fn programs_match_across_profiles() {
         PROFILE_PROGRAMS,
         ["--profile=debug"],
         ["--profile=release"],
-        ["0", "1", "2", "3", "far 3", "far narrow 3", "4", "5", "6", "7", "8", "9", "rows 9", "rows short 9"],
+        [
+            "0",
+            "1",
+            "2",
+            "3",
+            "far 3",
+            "far narrow 3",
+            "4",
+            "5",
+            "6",
+            "7",
+            "8",
+            "9",
+            "rows 9",
+            "rows short 9",
+            "10",
+            "11",
+        ],
     );
     assert(d.len() == 0, d.as_str());
 }

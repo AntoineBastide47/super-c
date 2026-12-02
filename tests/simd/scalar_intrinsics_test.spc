@@ -83,12 +83,15 @@ fn check_bmi() {
             assert_eq(immintrin::_blsi_u64(a), a & a.wrapping_neg());
             assert_eq(immintrin::_blsmsk_u64(a), a ^ a.wrapping_sub(1));
             assert_eq(immintrin::_blsr_u32(a32), a32 & a32.wrapping_sub(1));
+            assert_eq(immintrin::_blsi_u32(a32), a32 & a32.wrapping_neg());
+            assert_eq(immintrin::_blsmsk_u32(a32), a32 ^ a32.wrapping_sub(1));
             let start = b & 63;
             let len = b >> 8 & 63;
             assert_eq(immintrin::_bextr_u64(a, start as u32, len as u32), low_bits(a >> start, len));
+            assert_eq(immintrin::_bextr_u32(a32, start as u32, len as u32), low_bits(a32 as u64 >> start, len) as u32);
             let n = b & 0x7F;
             assert_eq(immintrin::_bzhi_u64(a, n as u32), low_bits(a, n));
-            assert_eq(immintrin::_bzhi_u32(a32, (n & 31) as u32), low_bits(a, n & 31) as u32);
+            assert_eq(immintrin::_bzhi_u32(a32, n as u32), low_bits(a32 as u64, n) as u32);
             assert_eq(immintrin::_pdep_u64(a, b), pdep_model(a, b));
             assert_eq(immintrin::_pext_u64(a, b), pext_model(a, b));
             assert_eq(immintrin::_pdep_u32(a32, b32), pdep_model(a, b & 0xFFFFFFFF) as u32);
@@ -109,14 +112,20 @@ fn clmul(a: u64, b: u64) u128 {
     return r;
 }
 
-// Four rounds of SHA-1 with the choice function (Arm's SHA1C pseudocode): `x` the state's words a to d,
-// `y` its word e, `w` the round inputs plus constants.
+// Four rounds of SHA-1 (Arm's SHA1C/SHA1P/SHA1M pseudocode; `mode`: 0 choice, 1 parity, 2 majority):
+// `x` the state's words a to d, `y` its word e, `w` the round inputs plus constants.
 @arch(aarch64)
-fn sha1c_model(x0: [u32; 4], y0: u32, w: [u32; 4]) [u32; 4] {
+fn sha1_round_model(mode: i32, x0: [u32; 4], y0: u32, w: [u32; 4]) [u32; 4] {
     let mut x = x0;
     let mut y = y0;
     for e in 0..4usize {
-        let t = x[1] & x[2] | ~x[1] & x[3];
+        let t = if mode == 0 {
+            x[1] & x[2] | ~x[1] & x[3]
+        } else if mode == 1 {
+            x[1] ^ x[2] ^ x[3]
+        } else {
+            x[1] & x[2] | (x[1] | x[2]) & x[3]
+        };
         y = y.wrapping_add(x[0].rotate_left(5)).wrapping_add(t).wrapping_add(w[e]);
         x[1] = x[1].rotate_left(30);
         let top = x[3];
@@ -127,6 +136,20 @@ fn sha1c_model(x0: [u32; 4], y0: u32, w: [u32; 4]) [u32; 4] {
         y = top;
     }
     return x;
+}
+
+@arch(aarch64)
+const fn sha1su0_model(a: [u32; 4], b: [u32; 4], c: [u32; 4]) [u32; 4] {
+    return [a[0] ^ a[2] ^ c[0], a[1] ^ a[3] ^ c[1], a[2] ^ b[0] ^ c[2], a[3] ^ b[1] ^ c[3]];
+}
+
+@arch(aarch64)
+const fn sha1su1_model(tw: [u32; 4], d: [u32; 4]) [u32; 4] {
+    let t0 = (tw[0] ^ d[1]).rotate_left(1);
+    let t1 = (tw[1] ^ d[2]).rotate_left(1);
+    let t2 = (tw[2] ^ d[3]).rotate_left(1);
+    let t3 = (tw[3] ^ t0).rotate_left(1);
+    return [t0, t1, t2, t3];
 }
 
 @arch(aarch64)
@@ -172,16 +195,85 @@ fn check_sha1() {
         let x = (V[i] >> 13) as u32;
         assert_eq(arm_neon::vsha1h_u32(x), x.rotate_left(30));
     }
-    let abcd: [u32; 4] = [0x67452301, 0xEFCDAB89, 0x98BADCFE, 0x10325476];
-    let w: [u32; 4] = [0x5A827999, 0x12345678, 0x9ABCDEF0, 0x0F1E2D3C];
+    let mut seed: u32 = 0x67452301;
     let mut out: [u32; 4] = [0; 4];
-    unsafe {
-        let r = arm_neon::vsha1cq_u32(arm_neon::vld1q_u32(&abcd[0]), 0xC3D2E1F0, arm_neon::vld1q_u32(&w[0]));
-        arm_neon::vst1q_u32(&mut out[0], r);
-    }
-    let want = sha1c_model(abcd, 0xC3D2E1F0, w);
-    for k in 0..4usize {
-        assert_eq(out[k], want[k]);
+    for r in 0..8usize {
+        let mut abcd: [u32; 4] = [0x67452301, 0xEFCDAB89, 0x98BADCFE, 0x10325476];
+        let mut w0: [u32; 4] = [0x5A827999, 0x12345678, 0x9ABCDEF0, 0x0F1E2D3C];
+        let mut w1: [u32; 4] = [0x11223344, 0x55667788, 0x99AABBCC, 0xDDEEFF00];
+        let mut w2: [u32; 4] = [0xCAFEBABE, 0xDEADBEEF, 0xFEEDFACE, 0x8BADF00D];
+        let mut w3: [u32; 4] = [0x01020304, 0x05060708, 0x090A0B0C, 0x0D0E0F10];
+        let mut e: u32 = 0xC3D2E1F0;
+        if r != 0 {
+            for k in 0..4usize {
+                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                abcd[k] = seed;
+                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                w0[k] = seed;
+                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                w1[k] = seed;
+                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                w2[k] = seed;
+                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                w3[k] = seed;
+            }
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            e = seed;
+        }
+        let wc = sha1_round_model(0, abcd, e, w0);
+        let wp = sha1_round_model(1, abcd, e, w0);
+        let wm = sha1_round_model(2, abcd, e, w0);
+        let ws0 = sha1su0_model(w0, w1, w2);
+        let ws1 = sha1su1_model(ws0, w3);
+        unsafe {
+            arm_neon::vst1q_u32(
+                &mut out[0],
+                arm_neon::vsha1cq_u32(arm_neon::vld1q_u32(&abcd[0]), e, arm_neon::vld1q_u32(&w0[0])),
+            );
+        }
+        for k in 0..4usize {
+            assert_eq(out[k], wc[k]);
+        }
+        unsafe {
+            arm_neon::vst1q_u32(
+                &mut out[0],
+                arm_neon::vsha1pq_u32(arm_neon::vld1q_u32(&abcd[0]), e, arm_neon::vld1q_u32(&w0[0])),
+            );
+        }
+        for k in 0..4usize {
+            assert_eq(out[k], wp[k]);
+        }
+        unsafe {
+            arm_neon::vst1q_u32(
+                &mut out[0],
+                arm_neon::vsha1mq_u32(arm_neon::vld1q_u32(&abcd[0]), e, arm_neon::vld1q_u32(&w0[0])),
+            );
+        }
+        for k in 0..4usize {
+            assert_eq(out[k], wm[k]);
+        }
+        unsafe {
+            arm_neon::vst1q_u32(
+                &mut out[0],
+                arm_neon::vsha1su0q_u32(
+                    arm_neon::vld1q_u32(&w0[0]),
+                    arm_neon::vld1q_u32(&w1[0]),
+                    arm_neon::vld1q_u32(&w2[0]),
+                ),
+            );
+        }
+        for k in 0..4usize {
+            assert_eq(out[k], ws0[k]);
+        }
+        unsafe {
+            arm_neon::vst1q_u32(
+                &mut out[0],
+                arm_neon::vsha1su1q_u32(arm_neon::vld1q_u32(&ws0[0]), arm_neon::vld1q_u32(&w3[0])),
+            );
+        }
+        for k in 0..4usize {
+            assert_eq(out[k], ws1[k]);
+        }
     }
 }
 
@@ -574,12 +666,28 @@ fn check_clmul256() {
         let mut o: [u64; 4] = [0; 4];
         unsafe immintrin::_mm256_storeu_si256(
             ((&mut o[0]) as *mut u64) as *mut immintrin::__m256i_u,
+            unsafe immintrin::_mm256_clmulepi64_epi128(vx, vy, 0x00),
+        );
+        assert_eq(o[0] as u128 | o[1] as u128 << 64, clmul(x[0], y[0]));
+        assert_eq(o[2] as u128 | o[3] as u128 << 64, clmul(x[2], y[2]));
+        unsafe immintrin::_mm256_storeu_si256(
+            ((&mut o[0]) as *mut u64) as *mut immintrin::__m256i_u,
             unsafe immintrin::_mm256_clmulepi64_epi128(vx, vy, 0x01),
         );
-        let lo = clmul(x[1], y[0]);
-        let hi = clmul(x[3], y[2]);
-        assert_eq(o[0] as u128 | o[1] as u128 << 64, lo);
-        assert_eq(o[2] as u128 | o[3] as u128 << 64, hi);
+        assert_eq(o[0] as u128 | o[1] as u128 << 64, clmul(x[1], y[0]));
+        assert_eq(o[2] as u128 | o[3] as u128 << 64, clmul(x[3], y[2]));
+        unsafe immintrin::_mm256_storeu_si256(
+            ((&mut o[0]) as *mut u64) as *mut immintrin::__m256i_u,
+            unsafe immintrin::_mm256_clmulepi64_epi128(vx, vy, 0x10),
+        );
+        assert_eq(o[0] as u128 | o[1] as u128 << 64, clmul(x[0], y[1]));
+        assert_eq(o[2] as u128 | o[3] as u128 << 64, clmul(x[2], y[3]));
+        unsafe immintrin::_mm256_storeu_si256(
+            ((&mut o[0]) as *mut u64) as *mut immintrin::__m256i_u,
+            unsafe immintrin::_mm256_clmulepi64_epi128(vx, vy, 0x11),
+        );
+        assert_eq(o[0] as u128 | o[1] as u128 << 64, clmul(x[1], y[1]));
+        assert_eq(o[2] as u128 | o[3] as u128 << 64, clmul(x[3], y[3]));
     }
 }
 

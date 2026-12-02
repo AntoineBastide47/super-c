@@ -470,6 +470,15 @@ extend ScalarModel {
         }
         return v;
     }
+    pub fn append(self: &mut ScalarModel, rng: &mut Rng) {
+        let cases = 1 + rng.below(self.cases_max);
+        for _ in 0..cases {
+            let t = rng.below(TYPES_N) as u8;
+            let d = 1 + rng.below(self.depth_max);
+            let r = self.gen_expr(rng, t, d);
+            self.roots.push(r);
+        }
+    }
 }
 
 extend ScalarModel as Model {
@@ -480,13 +489,7 @@ extend ScalarModel as Model {
     pub fn generate(self: &mut Self, rng: &mut Rng) {
         self.nodes.clear();
         self.roots.clear();
-        let cases = 1 + rng.below(self.cases_max);
-        for _ in 0..cases {
-            let t = rng.below(TYPES_N) as u8;
-            let d = 1 + rng.below(self.depth_max);
-            let r = self.gen_expr(rng, t, d);
-            self.roots.push(r);
-        }
+        self.append(rng);
     }
 
     pub fn oracles(self: &Self) usize {

@@ -172,80 +172,74 @@ fn derived_euler_angles() {
 
 @test
 fn euler_angle_xy_test() {
-    let v = vec4::splat(1.0);
     let (ax, ay) = (pi::<f32>() * 0.5, pi::<f32>() * 0.25);
-    let v1 = rotate(mat4::identity(), ax, vec3::new(1.0, 0.0, 0.0)) * rotate(
+    let m1 = rotate(mat4::identity(), ax, vec3::new(1.0, 0.0, 0.0)) * rotate(
         mat4::identity(),
         ay,
         vec3::new(0.0, 1.0, 0.0),
-    ) * v;
-    assert(eps_near(v1, euler_angle_xy(ax, ay) * v, 0.00001));
-    assert(eps_near(v1, euler_angle_x(ax) * euler_angle_y(ay) * v, 0.00001));
+    );
+    assert(eps_near_mat(m1, euler_angle_xy(ax, ay), 0.00001));
+    assert(eps_near_mat(m1, euler_angle_x(ax) * euler_angle_y(ay), 0.00001));
 }
 
 @test
 fn euler_angle_yx_test() {
-    let v = vec4::splat(1.0);
     let (ax, ay) = (pi::<f32>() * 0.5, pi::<f32>() * 0.25);
-    let v1 = rotate(mat4::identity(), ay, vec3::new(0.0, 1.0, 0.0)) * rotate(
+    let m1 = rotate(mat4::identity(), ay, vec3::new(0.0, 1.0, 0.0)) * rotate(
         mat4::identity(),
         ax,
         vec3::new(1.0, 0.0, 0.0),
-    ) * v;
-    assert(eps_near(v1, euler_angle_yx(ay, ax) * v, 0.00001));
-    assert(eps_near(v1, euler_angle_y(ay) * euler_angle_x(ax) * v, 0.00001));
+    );
+    assert(eps_near_mat(m1, euler_angle_yx(ay, ax), 0.00001));
+    assert(eps_near_mat(m1, euler_angle_y(ay) * euler_angle_x(ax), 0.00001));
 }
 
 @test
 fn euler_angle_xz_test() {
-    let v = vec4::splat(1.0);
     let (ax, az) = (pi::<f32>() * 0.5, pi::<f32>() * 0.25);
-    let v1 = rotate(mat4::identity(), ax, vec3::new(1.0, 0.0, 0.0)) * rotate(
+    let m1 = rotate(mat4::identity(), ax, vec3::new(1.0, 0.0, 0.0)) * rotate(
         mat4::identity(),
         az,
         vec3::new(0.0, 0.0, 1.0),
-    ) * v;
-    assert(eps_near(v1, euler_angle_xz(ax, az) * v, 0.00001));
-    assert(eps_near(v1, euler_angle_x(ax) * euler_angle_z(az) * v, 0.00001));
+    );
+    assert(eps_near_mat(m1, euler_angle_xz(ax, az), 0.00001));
+    assert(eps_near_mat(m1, euler_angle_x(ax) * euler_angle_z(az), 0.00001));
 }
 
 @test
 fn euler_angle_zx_test() {
-    let v = vec4::splat(1.0);
     let (ax, az) = (pi::<f32>() * 0.5, pi::<f32>() * 0.25);
-    let v1 = rotate(mat4::identity(), az, vec3::new(0.0, 0.0, 1.0)) * rotate(
+    let m1 = rotate(mat4::identity(), az, vec3::new(0.0, 0.0, 1.0)) * rotate(
         mat4::identity(),
         ax,
         vec3::new(1.0, 0.0, 0.0),
-    ) * v;
-    assert(eps_near(v1, euler_angle_zx(az, ax) * v, 0.00001));
-    assert(eps_near(v1, euler_angle_z(az) * euler_angle_x(ax) * v, 0.00001));
+    );
+    assert(eps_near_mat(m1, euler_angle_zx(az, ax), 0.00001));
+    assert(eps_near_mat(m1, euler_angle_z(az) * euler_angle_x(ax), 0.00001));
 }
 
 @test
 fn euler_angle_yz_test() {
-    let v = vec4::splat(1.0);
     let (ay, az) = (pi::<f32>() * 0.5, pi::<f32>() * 0.25);
-    let v1 = rotate(mat4::identity(), ay, vec3::new(0.0, 1.0, 0.0)) * rotate(
+    let m1 = rotate(mat4::identity(), ay, vec3::new(0.0, 1.0, 0.0)) * rotate(
         mat4::identity(),
         az,
         vec3::new(0.0, 0.0, 1.0),
-    ) * v;
-    assert(eps_near(v1, euler_angle_yz(ay, az) * v, 0.00001));
-    assert(eps_near(v1, euler_angle_y(ay) * euler_angle_z(az) * v, 0.00001));
+    );
+    assert(eps_near_mat(m1, euler_angle_yz(ay, az), 0.00001));
+    assert(eps_near_mat(m1, euler_angle_y(ay) * euler_angle_z(az), 0.00001));
 }
 
 @test
 fn euler_angle_zy_test() {
-    let v = vec4::splat(1.0);
     let (ay, az) = (pi::<f32>() * 0.5, pi::<f32>() * 0.25);
-    let v1 = rotate(mat4::identity(), az, vec3::new(0.0, 0.0, 1.0)) * rotate(
+    let m1 = rotate(mat4::identity(), az, vec3::new(0.0, 0.0, 1.0)) * rotate(
         mat4::identity(),
         ay,
         vec3::new(0.0, 1.0, 0.0),
-    ) * v;
-    assert(eps_near(v1, euler_angle_zy(az, ay) * v, 0.00001));
-    assert(eps_near(v1, euler_angle_z(az) * euler_angle_y(ay) * v, 0.00001));
+    );
+    assert(eps_near_mat(m1, euler_angle_zy(az, ay), 0.00001));
+    assert(eps_near_mat(m1, euler_angle_z(az) * euler_angle_y(ay), 0.00001));
 }
 
 // The rotation sequence y, x, z from the identity equals euler_angle_yxz; negating the yaw gives a
@@ -265,7 +259,6 @@ fn euler_angle_yxz_test() {
 
 @test
 fn euler_angles_test() {
-    let v = vec4::splat(1.0);
     for (func, i, j, k) in sequences() {
         for angles in test_angles() {
             let euler = func(angles.x(), angles.y(), angles.z());
@@ -273,7 +266,7 @@ fn euler_angles_test() {
             dumb = rotate(dumb, angles.x(), i);
             dumb = rotate(dumb, angles.y(), j);
             dumb = rotate(dumb, angles.z(), k);
-            assert(eps_near(euler * v, dumb * v, 0.00001));
+            assert(eps_near_mat(euler, dumb, 0.00001));
         }
     }
 }
@@ -293,23 +286,21 @@ fn extracts_euler_angles() {
         (euler_angle_zyx::<f32>, extract_euler_angle_zyx::<f32>),
         (euler_angle_zxy::<f32>, extract_euler_angle_zxy::<f32>),
     ];
-    let v = vec4::splat(1.0);
     for (rotation, extract) in pairs {
         for angles in test_angles() {
             let m = rotation(angles.x(), angles.y(), angles.z());
             let (t1, t2, t3) = extract(m);
-            assert(eps_near(m * v, rotation(t1, t2, t3) * v, 0.00001));
+            assert(eps_near_mat(m, rotation(t1, t2, t3), 0.00001));
         }
     }
 }
 
 @test
 fn extract_euler_angle_xyz_round_trip() {
-    let v = vec4::splat(1.0);
     for angles in test_angles() {
         let m = euler_angle_xyz(angles.x(), angles.y(), angles.z());
         let (t1, t2, t3) = extract_euler_angle_xyz(m);
-        assert(eps_near(m * v, euler_angle_xyz(t1, t2, t3) * v, 0.00001));
+        assert(eps_near_mat(m, euler_angle_xyz(t1, t2, t3), 0.00001));
     }
     let (t1, t2, t3) = extract_euler_angle_xyz(euler_angle_xyz(0.1f64, -0.2f64, 0.3f64));
     assert((t1 - 0.1).abs() < 1e-15);

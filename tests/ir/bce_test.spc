@@ -64,13 +64,9 @@ const fn spelled(c: &h::CompiledC, kind: str) bool {
     return c.code != null && check_count(unsafe str::from_cstr(c.code), kind) != 0;
 }
 
-// The snippet's C function `def` opens spells a check of kind `kind` (`check_count`) when `present`, and
-// none otherwise. A program's own container keeps its `index` method, guard included, in the snippet's
-// unit: only the function under test counts.
-fn expect_in_fn(label: str, src: str, def: str, kind: str, present: bool) {
-    let c = h::compile_c_user(src);
-    assert(c.ok(), label);
-    let body = h::c_fn(unsafe str::from_cstr(c.code), def);
+// Check `kind` inside C function `def` of an already-compiled `code`.
+fn check_in_fn(label: str, code: str, def: str, kind: str, present: bool) {
+    let body = h::c_fn(code, def);
     if check_count(body, kind) != 0 != present {
         eprintln("{}", body);
     }
@@ -106,20 +102,51 @@ fn case_module(s: str) String {
     return m;
 }
 
-// The root over modules `case_0` .. `case_<n-1>`: it runs the `case_main` that `BATCH_CASE` names with
-// its own arguments.
+// The root over modules `case_0` .. `case_<n-1>`: dispatches by the trailing CLI argument so each
+// case sees `argv.len() == 1` on both native and wasm targets.
 fn case_root(n: usize) String {
-    let mut root = String::from_str("import stdlib;\n");
+    let mut root = String::new();
     let mut arms = String::new();
     for k in 0..n {
         root.format_into("import case_{};\n", k);
-        arms.format_into("    if k == {} {{\n        return case_{}::case_main(argv);\n    }}\n", k, k);
+        arms.format_into("    if k == {} {{\n        return case_{}::case_main(a);\n    }}\n", k, k);
     }
     root.format_into(
-        "fn main(argv: Vector<str>) i32 {{\n    let e = stdlib::getenv(\"BATCH_CASE\");\n    let k = if e == null {{\n        -1\n    }} else {{\n        unsafe str::from_cstr(e).parse_i64().unwrap_or(-1)\n    }};\n{}    return 99;\n}}\n",
+        "fn main(argv: Vector<str>) i32 {{\n    let mut a = argv;\n    let k = a.pop().unwrap().parse_i64().unwrap();\n{}    return 99;\n}}\n",
         arms.as_str(),
     );
     return root;
+}
+
+// Build `cases` (`(label, src, code, trap)`) once under `opts` (passed directly to `h::diff_build_in`
+// without mutating process env) and verify each case's exit code or trap message.
+fn run_env_batch(opts: []str, cases: [](str, str, i32, str)) {
+    let p = h::diff_proj();
+    for k in 0..cases.len() {
+        let (_, src, _, _) = cases[k];
+        let m = case_module(src);
+        p.mkfile(format("case_{}.spc", k).as_str(), &m);
+    }
+    p.mkfile("main.spc", case_root(cases.len()).as_str());
+    let b = h::diff_build_in(p, opts);
+    if !b.built {
+        eprintln("env batch build failed:\n{}", b.diag.as_str());
+    }
+    assert(b.built, "env batch builds");
+    for k in 0..cases.len() {
+        let (label, _, code, trap) = cases[k];
+        let arg = format("{}", k);
+        let r = h::diff_run(&b, &arg);
+        let ok = if trap.len() == 0 {
+            r.exit == code
+        } else {
+            r.exit != 0 && r.err.contains(trap)
+        };
+        if !ok {
+            eprintln("{}: exit {}: {}", label, r.exit, r.err.as_str());
+        }
+        assert(ok, label);
+    }
 }
 
 fn safety_element_checks(b: &mut h::ExitBatch) {
@@ -229,20 +256,79 @@ fn safety_mutation_and_zst(b: &mut h::ExitBatch) {
 // a range check from the facts of its bounds; the length of `[T; N]` is the constant N.
 @test
 fn removal_array_constant_bounds() {
-    let SRC: str = "fn two(m: &[[i32; 8]; 4], i: usize, j: usize) i32 {\n    if i < 4 && j < 8 {\n        return m[i][j];\n    }\n    return 0;\n}\nfn prev(a: &[i32; 16], i: usize) i32 {\n    if i >= 1 && i <= 16 {\n        return a[i - 1];\n    }\n    return 0;\n}\nfn via(a: &[i32; 16], i: usize, n: usize) i32 {\n    if n == 16 && i < n {\n        return a[i];\n    }\n    return 0;\n}\nfn part(a: &[i32; 16], lo: usize, hi: usize) usize {\n    if lo <= hi && hi <= 16 {\n        return a[lo..hi].len();\n    }\n    return 0;\n}\nfn upto(a: &[i32; 16], lo: usize, hi: usize) usize {\n    if lo <= hi && hi < 16 {\n        return a[lo..=hi].len();\n    }\n    return 0;\n}\n";
-    expect_in_fn("an `&&` of constant bounds", SRC, "int32_t two(", "__sc_bounds(", false);
-    expect_in_fn("a bound at another offset", SRC, "int32_t prev(", "__sc_bounds(", false);
-    expect_in_fn("a bound through one value", SRC, "int32_t via(", "__sc_bounds(", false);
-    expect_in_fn("a range from its bounds' facts", SRC, "size_t part(", "__sc_range(", false);
-    expect_in_fn("an inclusive range from its bounds' facts", SRC, "size_t upto(", "__sc_range(", false);
-    expect_in_fn("an inclusive range end check", SRC, "size_t upto(", "__sc_bounds(", false);
+    let SRC: str = M"(fn two(m: &[[i32; 8]; 4], i: usize, j: usize) i32 {
+    if i < 4 && j < 8 {
+        return m[i][j];
+    }
+    return 0;
+}
+fn prev(a: &[i32; 16], i: usize) i32 {
+    if i >= 1 && i <= 16 {
+        return a[i - 1];
+    }
+    return 0;
+}
+fn via(a: &[i32; 16], i: usize, n: usize) i32 {
+    if n == 16 && i < n {
+        return a[i];
+    }
+    return 0;
+}
+fn part(a: &[i32; 16], lo: usize, hi: usize) usize {
+    if lo <= hi && hi <= 16 {
+        return a[lo..hi].len();
+    }
+    return 0;
+}
+fn upto(a: &[i32; 16], lo: usize, hi: usize) usize {
+    if lo <= hi && hi < 16 {
+        return a[lo..=hi].len();
+    }
+    return 0;
+}
+fn even(a: &[i32; 16]) i32 {
+    let mut s = 0;
+    let mut i: usize = 0;
+    while i < 16 {
+        s += a[i] + a[i + 1];
+        i += 2;
+    }
+    return s;
+}
+fn odd(a: &[i32; 16], i0: usize) i32 {
+    let mut s = 0;
+    let mut i = i0;
+    while i < 16 {
+        s += a[i] + a[i + 1];
+        i += 2;
+    }
+    return s;
+}
+fn bce_clamp(a: &[i32; 16], i: i64) i32 {
+    let mut k = i;
+    if k < 0 {
+        k = 0;
+    }
+    if k > 15 {
+        k = 15;
+    }
+    return a[k];
+}
+)";
+    let c = h::compile_c_user(SRC);
+    assert(c.ok(), "array constant bounds compile");
+    let code = unsafe str::from_cstr(c.code);
+    check_in_fn("an `&&` of constant bounds", code, "int32_t two(", "__sc_bounds(", false);
+    check_in_fn("a bound at another offset", code, "int32_t prev(", "__sc_bounds(", false);
+    check_in_fn("a bound through one value", code, "int32_t via(", "__sc_bounds(", false);
+    check_in_fn("a range from its bounds' facts", code, "size_t part(", "__sc_range(", false);
+    check_in_fn("an inclusive range from its bounds' facts", code, "size_t upto(", "__sc_range(", false);
+    check_in_fn("an inclusive range end check", code, "size_t upto(", "__sc_bounds(", false);
     // A counter of stride 2 from 0 below 16 is at most 14: `i + 1` is in bounds; from 1 it is not.
-    let STEP: str = "fn even(a: &[i32; 16]) i32 {\n    let mut s = 0;\n    let mut i: usize = 0;\n    while i < 16 {\n        s += a[i] + a[i + 1];\n        i += 2;\n    }\n    return s;\n}\nfn odd(a: &[i32; 16], i0: usize) i32 {\n    let mut s = 0;\n    let mut i = i0;\n    while i < 16 {\n        s += a[i] + a[i + 1];\n        i += 2;\n    }\n    return s;\n}\n";
-    expect_in_fn("a stride rounds the bound down", STEP, "int32_t even(", "__sc_bounds(", false);
-    expect_in_fn("an unknown phase keeps the check", STEP, "int32_t odd(", "__sc_bounds(", true);
+    check_in_fn("a stride rounds the bound down", code, "int32_t even(", "__sc_bounds(", false);
+    check_in_fn("an unknown phase keeps the check", code, "int32_t odd(", "__sc_bounds(", true);
     // A signed index clamped on two branches: each literal lands at the index's width.
-    let CLAMP: str = "fn bce_clamp(a: &[i32; 16], i: i64) i32 {\n    let mut k = i;\n    if k < 0 {\n        k = 0;\n    }\n    if k > 15 {\n        k = 15;\n    }\n    return a[k];\n}\n";
-    expect_in_fn("a signed clamp", CLAMP, "int32_t bce_clamp(", "__sc_bounds(", false);
+    check_in_fn("a signed clamp", code, "int32_t bce_clamp(", "__sc_bounds(", false);
 }
 
 // Std guards a debug build proves: where overflow traps a computed `i + 1` is exact (`i + 1 < len`
@@ -250,45 +336,204 @@ fn removal_array_constant_bounds() {
 // minimum with `len - 1` after a non-empty test.
 @test
 fn removal_slice_offsets() {
-    let SRC: str = "fn bce_pairs(a: []i32) i32 {\n    let mut s = 0;\n    let mut i: usize = 0;\n    while i + 1 < a.len() {\n        s += a[i] * a[i + 1];\n        i += 2;\n    }\n    return s;\n}\nfn bce_rev(a: []i32) i32 {\n    let n = a.len();\n    let mut s = 0;\n    for k in 0..n {\n        s += a[n - 1 - k];\n    }\n    return s;\n}\nfn bce_inner(a: []i32) usize {\n    if a.len() < 4 {\n        return 0;\n    }\n    return a[1..a.len() - 1].len();\n}\nfn bce_lastmin(a: []i32, i: usize) i32 {\n    if a.len() == 0 {\n        return 0;\n    }\n    return a[i.min(a.len() - 1)];\n}\n";
-    expect_in_fn("a step-2 pair loop", SRC, "int32_t bce_pairs(", "__sc_bounds(", false);
-    expect_in_fn("a step-2 pair loop needs no widened guard", SRC, "int32_t bce_pairs(", "__sc_bounds_group(", false);
-    expect_in_fn("a reverse index", SRC, "int32_t bce_rev(", "__sc_bounds(", false);
-    expect_in_fn("an inner range", SRC, "size_t bce_inner(", "__sc_range(", false);
-    expect_in_fn("a minimum with the last index", SRC, "int32_t bce_lastmin(", "__sc_bounds(", false);
-    // A minimum written out: the false side's `len - 1` is the comparison's own value (an offset copy
-    // of one length read); with `len` instead it is not below the length.
-    let MIN: str = "fn bce_minif(a: []i32, i: usize) i32 {\n    if a.len() == 0 {\n        return 0;\n    }\n    let j = if i < a.len() - 1 {\n        i\n    } else {\n        a.len() - 1\n    };\n    return a[j];\n}\nfn bce_minlen(a: []i32, i: usize) i32 {\n    if a.len() == 0 {\n        return 0;\n    }\n    let j = if i < a.len() - 1 {\n        i\n    } else {\n        a.len()\n    };\n    return a[j];\n}\n";
-    expect_in_fn("a minimum with two length reads", MIN, "int32_t bce_minif(", "__sc_bounds(", false);
-    expect_in_fn("a length on the false side keeps the check", MIN, "int32_t bce_minlen(", "__sc_bounds(", true);
-    // A row's length read through another copy of an unchanged index is the row's length; a write of
-    // the index between them ends that.
-    let ROWS: str = "fn bce_rows(m: &Vector<Vector<i32>>) i32 {\n    let mut s: i32 = 0;\n    for i in 0..m.len() {\n        for j in 0..m[i].len() {\n            s += m[i][j];\n        }\n    }\n    return s;\n}\nfn bce_moved(m: &Vector<Vector<i32>>, d: usize) i32 {\n    let mut s: i32 = 0;\n    for i0 in 0..m.len() {\n        let mut i = i0;\n        let n = m[i].len();\n        i = (i + d) % m.len();\n        for j in 0..n {\n            s += m[i][j];\n        }\n    }\n    return s;\n}\n";
-    expect_in_fn("the rows of a vector of vectors", ROWS, "int32_t bce_rows(", "__sc_bounds(", false);
-    expect_in_fn("a row index written between keeps the check", ROWS, "int32_t bce_moved(", "__sc_bounds(", true);
-    // A window's last element: `i + k <= len` for `i < len - k + 1` (`len - k` exact past `k <= len`);
-    // without the `- 1`, or with `k` written after the difference, the check stays.
-    let WIN: str = "fn bce_win(a: []i32, k: usize) i32 {\n    let mut s: i32 = 0;\n    if k > a.len() {\n        return 0;\n    }\n    for i in 0..(a.len() - k + 1) {\n        s += a[i + k - 1];\n    }\n    return s;\n}\nfn bce_winend(a: []i32, k: usize) i32 {\n    let mut s: i32 = 0;\n    if k > a.len() {\n        return 0;\n    }\n    for i in 0..(a.len() - k + 1) {\n        s += a[i + k];\n    }\n    return s;\n}\nfn bce_winmoved(a: []i32, k0: usize, d: usize) i32 {\n    let mut k = k0;\n    if k > a.len() {\n        return 0;\n    }\n    let n = a.len() - k + 1;\n    k = k + d;\n    let mut s: i32 = 0;\n    for i in 0..n {\n        s += a[i + k - 1];\n    }\n    return s;\n}\n";
-    expect_in_fn("a window's last element", WIN, "int32_t bce_win(", "__sc_bounds(", false);
-    expect_in_fn("one past a window keeps the check", WIN, "int32_t bce_winend(", "__sc_bounds(", true);
-    expect_in_fn(
+    let SRC: str = M"(fn bce_pairs(a: []i32) i32 {
+    let mut s = 0;
+    let mut i: usize = 0;
+    while i + 1 < a.len() {
+        s += a[i] * a[i + 1];
+        i += 2;
+    }
+    return s;
+}
+fn bce_rev(a: []i32) i32 {
+    let n = a.len();
+    let mut s = 0;
+    for k in 0..n {
+        s += a[n - 1 - k];
+    }
+    return s;
+}
+fn bce_inner(a: []i32) usize {
+    if a.len() < 4 {
+        return 0;
+    }
+    return a[1..a.len() - 1].len();
+}
+fn bce_lastmin(a: []i32, i: usize) i32 {
+    if a.len() == 0 {
+        return 0;
+    }
+    return a[i.min(a.len() - 1)];
+}
+fn bce_minif(a: []i32, i: usize) i32 {
+    if a.len() == 0 {
+        return 0;
+    }
+    let j = if i < a.len() - 1 {
+        i
+    } else {
+        a.len() - 1
+    };
+    return a[j];
+}
+fn bce_minlen(a: []i32, i: usize) i32 {
+    if a.len() == 0 {
+        return 0;
+    }
+    let j = if i < a.len() - 1 {
+        i
+    } else {
+        a.len()
+    };
+    return a[j];
+}
+fn bce_rows(m: &Vector<Vector<i32>>) i32 {
+    let mut s: i32 = 0;
+    for i in 0..m.len() {
+        for j in 0..m[i].len() {
+            s += m[i][j];
+        }
+    }
+    return s;
+}
+fn bce_moved(m: &Vector<Vector<i32>>, d: usize) i32 {
+    let mut s: i32 = 0;
+    for i0 in 0..m.len() {
+        let mut i = i0;
+        let n = m[i].len();
+        i = (i + d) % m.len();
+        for j in 0..n {
+            s += m[i][j];
+        }
+    }
+    return s;
+}
+fn bce_win(a: []i32, k: usize) i32 {
+    let mut s: i32 = 0;
+    if k > a.len() {
+        return 0;
+    }
+    for i in 0..(a.len() - k + 1) {
+        s += a[i + k - 1];
+    }
+    return s;
+}
+fn bce_winend(a: []i32, k: usize) i32 {
+    let mut s: i32 = 0;
+    if k > a.len() {
+        return 0;
+    }
+    for i in 0..(a.len() - k + 1) {
+        s += a[i + k];
+    }
+    return s;
+}
+fn bce_winmoved(a: []i32, k0: usize, d: usize) i32 {
+    let mut k = k0;
+    if k > a.len() {
+        return 0;
+    }
+    let n = a.len() - k + 1;
+    k = k + d;
+    let mut s: i32 = 0;
+    for i in 0..n {
+        s += a[i + k - 1];
+    }
+    return s;
+}
+fn bce_bs(a: []i32, x: i32) usize {
+    let mut lo: usize = 0;
+    let mut hi: usize = a.len();
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        if a[mid] < x {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    return lo;
+}
+fn bce_bsa(a: &[i32; 16], x: i32) usize {
+    let mut lo: usize = 0;
+    let mut hi: usize = 16;
+    while lo < hi {
+        let mid = lo + ((hi - lo) >> 1);
+        if a[mid] < x {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    return lo;
+}
+fn bce_bslo(a: []i32, x: i32, d: usize) usize {
+    let mut lo: usize = 0;
+    let mut hi: usize = a.len();
+    while lo < hi {
+        lo = lo + d;
+        let mid = (lo + hi) / 2;
+        if a[mid] < x {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    return lo;
+}
+fn bce_bsle(a: []i32, x: i32) usize {
+    let mut lo: usize = 0;
+    let mut hi: usize = a.len();
+    while lo <= hi {
+        let mid = lo + (hi - lo) / 2;
+        if a[mid] < x {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    return lo;
+}
+fn bce_bsgap(a: []i32, lo0: usize) i32 {
+    let mut lo = lo0;
+    let hi: usize = a.len();
+    if lo + 1 < hi {
+        let d = hi - lo;
+        lo = lo + 1;
+        let mid = lo + d / 2;
+        return a[mid];
+    }
+    return 0;
+}
+)";
+    let c = h::compile_c_user(SRC);
+    assert(c.ok(), "slice offset cases compile");
+    let code = unsafe str::from_cstr(c.code);
+    check_in_fn("a step-2 pair loop", code, "int32_t bce_pairs(", "__sc_bounds(", false);
+    check_in_fn("a step-2 pair loop needs no widened guard", code, "int32_t bce_pairs(", "__sc_bounds_group(", false);
+    check_in_fn("a reverse index", code, "int32_t bce_rev(", "__sc_bounds(", false);
+    check_in_fn("an inner range", code, "size_t bce_inner(", "__sc_range(", false);
+    check_in_fn("a minimum with the last index", code, "int32_t bce_lastmin(", "__sc_bounds(", false);
+    check_in_fn("a minimum with two length reads", code, "int32_t bce_minif(", "__sc_bounds(", false);
+    check_in_fn("a length on the false side keeps the check", code, "int32_t bce_minlen(", "__sc_bounds(", true);
+    check_in_fn("the rows of a vector of vectors", code, "int32_t bce_rows(", "__sc_bounds(", false);
+    check_in_fn("a row index written between keeps the check", code, "int32_t bce_moved(", "__sc_bounds(", true);
+    check_in_fn("a window's last element", code, "int32_t bce_win(", "__sc_bounds(", false);
+    check_in_fn("one past a window keeps the check", code, "int32_t bce_winend(", "__sc_bounds(", true);
+    check_in_fn(
         "a width written after the difference keeps the check",
-        WIN,
+        code,
         "int32_t bce_winmoved(",
         "__sc_bounds(",
         true,
     );
-    // A midpoint is below `hi` where `lo < hi`, and `hi = mid` keeps `hi` at most its entry value; a
-    // write of `lo` before the midpoint, or an inclusive test, keeps the check.
-    let BS: str = "fn bce_bs(a: []i32, x: i32) usize {\n    let mut lo: usize = 0;\n    let mut hi: usize = a.len();\n    while lo < hi {\n        let mid = lo + (hi - lo) / 2;\n        if a[mid] < x {\n            lo = mid + 1;\n        } else {\n            hi = mid;\n        }\n    }\n    return lo;\n}\nfn bce_bsa(a: &[i32; 16], x: i32) usize {\n    let mut lo: usize = 0;\n    let mut hi: usize = 16;\n    while lo < hi {\n        let mid = lo + ((hi - lo) >> 1);\n        if a[mid] < x {\n            lo = mid + 1;\n        } else {\n            hi = mid;\n        }\n    }\n    return lo;\n}\nfn bce_bslo(a: []i32, x: i32, d: usize) usize {\n    let mut lo: usize = 0;\n    let mut hi: usize = a.len();\n    while lo < hi {\n        lo = lo + d;\n        let mid = (lo + hi) / 2;\n        if a[mid] < x {\n            lo = mid + 1;\n        } else {\n            hi = mid;\n        }\n    }\n    return lo;\n}\nfn bce_bsle(a: []i32, x: i32) usize {\n    let mut lo: usize = 0;\n    let mut hi: usize = a.len();\n    while lo <= hi {\n        let mid = lo + (hi - lo) / 2;\n        if a[mid] < x {\n            lo = mid + 1;\n        } else {\n            hi = mid;\n        }\n    }\n    return lo;\n}\n";
-    expect_in_fn("a binary search", BS, "size_t bce_bs(", "__sc_bounds(", false);
-    expect_in_fn("a binary search of an array", BS, "size_t bce_bsa(", "__sc_bounds(", false);
-    expect_in_fn("a write of `lo` before the midpoint keeps the check", BS, "size_t bce_bslo(", "__sc_bounds(", true);
-    expect_in_fn("an inclusive search keeps the check", BS, "size_t bce_bsle(", "__sc_bounds(", true);
-    let GAP: str = "fn bce_bsgap(a: []i32, lo0: usize) i32 {\n    let mut lo = lo0;\n    let hi: usize = a.len();\n    if lo + 1 < hi {\n        let d = hi - lo;\n        lo = lo + 1;\n        let mid = lo + d / 2;\n        return a[mid];\n    }\n    return 0;\n}\n";
-    expect_in_fn(
+    check_in_fn("a binary search", code, "size_t bce_bs(", "__sc_bounds(", false);
+    check_in_fn("a binary search of an array", code, "size_t bce_bsa(", "__sc_bounds(", false);
+    check_in_fn("a write of `lo` before the midpoint keeps the check", code, "size_t bce_bslo(", "__sc_bounds(", true);
+    check_in_fn("an inclusive search keeps the check", code, "size_t bce_bsle(", "__sc_bounds(", true);
+    check_in_fn(
         "a write of `lo` between the midpoint's parts keeps the check",
-        GAP,
+        code,
         "int32_t bce_bsgap(",
         "__sc_bounds(",
         true,
@@ -297,91 +542,124 @@ fn removal_slice_offsets() {
 
 @test
 fn removal_canonical_loops() {
-    // The canonical indexed `for` loop body carries no element check.
-    expect_c_user_absent(
-        "for-in-slice loop has no bounds call",
-        "fn sum(s: []i32) i32 {\n    let mut t = 0;\n    for v in s { t += v; }\n    return t;\n}\n",
-        "__sc_bounds(",
-    );
-    // `for i in 0..s.len()` with a same-index access proves through the guard.
-    expect_c_user_absent(
-        "indexed range loop has no bounds call",
-        "fn sum(s: []i32) i32 {\n    let mut t = 0;\n    for i in 0..s.len() { t += s[i]; }\n    return t;\n}\n",
-        "__sc_bounds(",
-    );
-    // A dominating guard proves the guarded access.
-    expect_c_user_absent(
-        "dominating guard proves access",
-        "fn get(s: []i32, i: usize) i32 {\n    if i < s.len() {\n        return s[i];\n    }\n    return 0;\n}\n",
-        "__sc_bounds(",
-    );
-    // The full-view range check is proved away.
-    expect_c_user_absent(
-        "full-view slice has no range call",
-        "fn all(s: []i32) []i32 { return s[0..s.len()]; }\n",
-        "__sc_range(",
-    );
-    // A byte, cast up, indexes 256 elements in bounds.
-    expect_in_fn(
-        "a byte index into 256 elements",
-        "pub struct T { pub c: Array<u8, 256> }\n@noinline\npub fn at(t: &T, b: u8) u8 {\n    return t.c[b as usize];\n}\n",
-        "at(",
-        "__sc_bounds(",
-        false,
-    );
-    // A signed counter from 0 (`0..1024` is of `i32`) indexes 1024 elements in bounds: its interval is not
-    // negative.
-    expect_in_fn(
-        "an i32 counter from 0 into 1024 elements",
-        "@noinline\npub fn add7(a: &mut [i32; 1024]) {\n    for i in 0..1024 {\n        a[i] = a[i] + 7;\n    }\n}\n",
-        "add7(",
-        "__sc_bounds(",
-        false,
-    );
+    let SRC: str = M"(pub struct T { pub c: Array<u8, 256> }
+fn sum_in(s: []i32) i32 {
+    let mut t = 0;
+    for v in s { t += v; }
+    return t;
+}
+fn sum_range(s: []i32) i32 {
+    let mut t = 0;
+    for i in 0..s.len() { t += s[i]; }
+    return t;
+}
+fn get_guard(s: []i32, i: usize) i32 {
+    if i < s.len() {
+        return s[i];
+    }
+    return 0;
+}
+fn all_slice(s: []i32) []i32 { return s[0..s.len()]; }
+@noinline
+pub fn at_byte(t: &T, b: u8) u8 {
+    return t.c[b as usize];
+}
+@noinline
+pub fn add7(a: &mut [i32; 1024]) {
+    for i in 0..1024 {
+        a[i] = a[i] + 7;
+    }
+}
+)";
+    let c = h::compile_c_user(SRC);
+    assert(c.ok(), "canonical loops compile");
+    let code = unsafe str::from_cstr(c.code);
+    check_in_fn("for-in-slice loop has no bounds call", code, "int32_t sum_in(", "__sc_bounds(", false);
+    check_in_fn("indexed range loop has no bounds call", code, "int32_t sum_range(", "__sc_bounds(", false);
+    check_in_fn("dominating guard proves access", code, "int32_t get_guard(", "__sc_bounds(", false);
+    check_in_fn("full-view slice has no range call", code, "Slice__i32 all_slice(", "__sc_range(", false);
+    check_in_fn("a byte index into 256 elements", code, "at_byte(", "__sc_bounds(", false);
+    check_in_fn("an i32 counter from 0 into 1024 elements", code, "add7(", "__sc_bounds(", false);
 }
 
 @test
 fn removal_keeps_unproved() {
-    // An arbitrary dynamic index keeps exactly its check.
-    expect_c_user_present(
-        "unproved index keeps its check",
-        "fn get(s: []i32, i: usize) i32 { return s[i]; }\n",
-        "__sc_bounds(",
-    );
-    // A mutation between the guard and the access keeps the check.
-    expect_c_user_present(
-        "mutating call between guard and access keeps the check",
-        "fn get(v: &mut Vector<i32>, i: usize) i32 {\n    if i < v.len() {\n        v.push(0);\n        return (*v)[i];\n    }\n    return 0;\n}\n",
-        "__sc_bounds(",
-    );
-    // an unclassifiable call (a fn value) between guard and access keeps the check of a view it can
-    // reach (behind a reference); a view in the frame's own storage, whose address never escaped,
-    // is out of the callee's reach.
-    {
-        let c = h::compile_c_user(
-            "struct W<'a> { pub s: []'a i32 }\nfn poke() {}\nfn get(w: &mut W, i: usize) i32 {\n    if i < w.s.len() {\n        let f: fn() = poke;\n        f();\n        return w.s[i];\n    }\n    return 0;\n}\nfn main(argv: Vector<str>) i32 {\n    let mut v = Vector::<i32>::new();\n    v.push(3);\n    let mut w = W { s: v[0..1] };\n    return get(&mut w, argv.len() - 1) - 3;\n}\n",
-        );
-        assert(c.ok(), "fn-value call snippet compiles");
-        assert(spelled(&c, "__sc_bounds("), "a fn-value call between guard and access keeps the check");
-        expect_c_user_absent(
-            "a fn-value call cannot reach a local view",
-            "fn poke() {}\nfn get(s: []i32, i: usize) i32 {\n    if i < s.len() {\n        let f: fn() = poke;\n        f();\n        return s[i];\n    }\n    return 0;\n}\n",
-            "__sc_bounds(",
-        );
+    let SRC: str = M"(struct W<'a> { pub s: []'a i32 }
+fn poke() {}
+fn get_dyn(s: []i32, i: usize) i32 { return s[i]; }
+fn get_mut(v: &mut Vector<i32>, i: usize) i32 {
+    if i < v.len() {
+        v.push(0);
+        return (*v)[i];
     }
-    // A signed index below the length but maybe negative keeps its check.
-    expect_in_fn(
-        "a signed index that may be negative keeps its check",
-        "@noinline\npub fn at(a: &[i32; 8], i: i32) i32 {\n    if i < 8 {\n        return a[i];\n    }\n    return 0;\n}\n",
-        "at(",
+    return 0;
+}
+fn get_fn_ref(w: &mut W, i: usize) i32 {
+    if i < w.s.len() {
+        let f: fn() = poke;
+        f();
+        return w.s[i];
+    }
+    return 0;
+}
+fn get_fn_local(s: []i32, i: usize) i32 {
+    if i < s.len() {
+        let f: fn() = poke;
+        f();
+        return s[i];
+    }
+    return 0;
+}
+@noinline
+pub fn at_signed(a: &[i32; 8], i: i32) i32 {
+    if i < 8 {
+        return a[i];
+    }
+    return 0;
+}
+@noinline
+pub fn at_signed_neg1(a: &[i32; 8], i: i32) i32 {
+    if i >= -1 && i < 8 {
+        return a[i];
+    }
+    return 0;
+}
+fn cut_dyn(s: []i32, a: usize, b: usize) []i32 { return s[a..b]; }
+fn cut_hi_only(s: []i32, lo: usize, hi: usize) []i32 {
+    if hi <= s.len() {
+        return s[lo..hi];
+    }
+    return s;
+}
+)";
+    let c = h::compile_c_user(SRC);
+    assert(c.ok(), "unproved cases compile");
+    let code = unsafe str::from_cstr(c.code);
+    check_in_fn("unproved index keeps its check", code, "int32_t get_dyn(", "__sc_bounds(", true);
+    check_in_fn(
+        "mutating call between guard and access keeps the check",
+        code,
+        "int32_t get_mut(",
         "__sc_bounds(",
         true,
     );
-    // A dynamic range keeps its range check.
-    expect_c_user_present(
-        "dynamic range keeps its check",
-        "fn cut(s: []i32, a: usize, b: usize) []i32 { return s[a..b]; }\n",
+    check_in_fn(
+        "a fn-value call between guard and access keeps the check",
+        code,
+        "int32_t get_fn_ref(",
+        "__sc_bounds(",
+        true,
+    );
+    check_in_fn("a fn-value call cannot reach a local view", code, "int32_t get_fn_local(", "__sc_bounds(", false);
+    check_in_fn("a signed index that may be negative keeps its check", code, "at_signed(", "__sc_bounds(", true);
+    check_in_fn("off-by-one signed lower bound (-1) keeps its check", code, "at_signed_neg1(", "__sc_bounds(", true);
+    check_in_fn("dynamic range keeps its check", code, "Slice__i32 cut_dyn(", "__sc_range(", true);
+    check_in_fn(
+        "range with hi <= len but unknown lo <= hi keeps its check",
+        code,
+        "Slice__i32 cut_hi_only(",
         "__sc_range(",
+        true,
     );
 }
 
@@ -464,8 +742,10 @@ fn affine_guard_removes_check(b: &mut h::ExitBatch) {
 fn coalescing_groups_adjacent_checks(b: &mut h::ExitBatch) {
     // Three adjacent accesses collapse to ONE group check at the first site.
     let SRC: str = "fn main(argv: Vector<str>) i32 {\n    let mut v = Vector::<i32>::new();\n    for i in 0..64 {\n        v.push(i);\n    }\n    let j = argv.len() + 40;\n    let x = v[j];\n    let y = v[j + 1];\n    let z = v[j + 2];\n    return x + y + z - 126;\n}\n";
-    expect_c_user_present("group check emitted", SRC, "__sc_bounds_group(");
-    expect_c_user_absent("no per-element checks in the group", SRC, "__sc_bounds(");
+    let c = h::compile_c_user(SRC);
+    assert(c.ok(), "coalescing snippet compiles");
+    assert(spelled(&c, "__sc_bounds_group("), "group check emitted");
+    assert(!spelled(&c, "__sc_bounds("), "no per-element checks in the group");
     b.add("group behavior", SRC, 0);
     // Where overflow traps (opt-level 0 and 1), a sum between two members panics first when it
     // overflows: the group stops before it, and the program traps on the overflow.
@@ -474,13 +754,6 @@ fn coalescing_groups_adjacent_checks(b: &mut h::ExitBatch) {
 }
 
 const COALESCING_PANIC_PARITY_SRC: str = "fn main(argv: Vector<str>) i32 {\n    let mut v = Vector::<i32>::new();\n    for i in 0..64 {\n        v.push(i);\n    }\n    let j = argv.len() + 61; // == 62: j + 2 is out of bounds\n    let mut s = 0;\n    s += v[j] + v[j + 1] + v[j + 2];\n    return s;\n}\n";
-
-@test
-fn coalescing_panic_parity() {
-    // The guard restores the variable when the test ends; the spawned build inherits it.
-    let _env2 = cli::set_env("SC_BCE", "0");
-    h::expect_trap("disabled pass panics identically", COALESCING_PANIC_PARITY_SRC, "index out of bounds");
-}
 
 fn coalescing_panic_parity_cases(b: &mut h::ExitBatch) {
     // A failing group panics (earlier site, same panic class); disabled BCE panics too.
@@ -509,24 +782,21 @@ extend Buf as Index<i32, []i32> {
 fn guard_widening_groups_any_container() {
     // Three guards over one root and one length, with pure code between: one group test at the first,
     // and the member guards fold, for std's Vector and for the program's own container alike.
-    let tri_user = format(
-        "{}fn tri(b: &Buf, j: usize) i32 {{\n    let x = b[j];\n    let y = b[j + 1];\n    let z = b[j + 2];\n    return x + y + z;\n}}\n",
+    let SRC = format(
+        "{}fn tri_user(b: &Buf, j: usize) i32 {{\n    let x = b[j];\n    let y = b[j + 1];\n    let z = b[j + 2];\n    return x + y + z;\n}}\nfn tri_vec(v: &Vector<i32>, j: usize) i32 {{\n    let x = v[j];\n    let y = v[j + 1];\n    let z = v[j + 2];\n    return x + y + z;\n}}\nfn tri_sum(v: &Vector<i32>, j: usize) i32 {{\n    return v[j] + v[j + 1] + v[j + 2];\n}}\nfn sum_user(b: &Buf) i32 {{\n    let mut s = 0;\n    for i in 0..b.n {{\n        s += b[i];\n    }}\n    return s;\n}}\n",
         BUF,
     );
-    expect_in_fn("a user container's guards widen", &tri_user, "int32_t tri(", "__sc_bounds_group(", true);
-    expect_in_fn("no member guard of a user container", &tri_user, "int32_t tri(", "__sc_bounds(", false);
-    let tri_vec = "fn tri(v: &Vector<i32>, j: usize) i32 {\n    let x = v[j];\n    let y = v[j + 1];\n    let z = v[j + 2];\n    return x + y + z;\n}\n";
-    expect_c_user_present("a Vector's guards widen", tri_vec, "__sc_bounds_group(");
-    expect_c_user_absent("no member guard of a Vector", tri_vec, "__sc_bounds(");
+    let c = h::compile_c_user(&SRC);
+    assert(c.ok(), "guard widening cases compile");
+    let code = unsafe str::from_cstr(c.code);
+    check_in_fn("a user container's guards widen", code, "int32_t tri_user(", "__sc_bounds_group(", true);
+    check_in_fn("no member guard of a user container", code, "int32_t tri_user(", "__sc_bounds(", false);
+    check_in_fn("a Vector's guards widen", code, "int32_t tri_vec(", "__sc_bounds_group(", true);
+    check_in_fn("no member guard of a Vector", code, "int32_t tri_vec(", "__sc_bounds(", false);
     // Where overflow traps, the sum `v[j] + v[j + 1]` can panic before the third guard: it keeps its own.
-    let tri_sum = "fn tri(v: &Vector<i32>, j: usize) i32 {\n    return v[j] + v[j + 1] + v[j + 2];\n}\n";
-    expect_c_user_present("a trapping sum stops the widening", tri_sum, "__sc_bounds(");
+    check_in_fn("a trapping sum stops the widening", code, "int32_t tri_sum(", "__sc_bounds(", true);
     // A loop bounded by the container's own length field proves its guard.
-    let sum_user = format(
-        "{}fn sum(b: &Buf) i32 {{\n    let mut s = 0;\n    for i in 0..b.n {{\n        s += b[i];\n    }}\n    return s;\n}}\n",
-        BUF,
-    );
-    expect_in_fn("a user container's loop guard folds", &sum_user, "int32_t sum(", "__sc_bounds(", false);
+    check_in_fn("a user container's loop guard folds", code, "int32_t sum_user(", "__sc_bounds(", false);
 }
 
 fn guard_widening_keeps_its_panic(b: &mut h::ExitBatch) {
@@ -542,25 +812,26 @@ fn guard_widening_keeps_its_panic(b: &mut h::ExitBatch) {
 
 @test
 fn guard_widening_stops_at_effects_and_other_panics() {
-    // A store between the guards: each keeps its own guard.
-    let store = format(
-        "{}fn f(b: &Buf, j: usize, out: &mut i32) i32 {{\n    let x = b[j];\n    *out = x;\n    return x + b[j + 1];\n}}\n",
+    let SRC = format(
+        "{}fn f_store(b: &Buf, j: usize, out: &mut i32) i32 {{\n    let x = b[j];\n    *out = x;\n    return x + b[j + 1];\n}}\nfn g_same(s: []i32, j: usize) i32 {{\n    if j >= s.len() {{\n        panic(\"out\");\n    }}\n    if j + 1 >= s.len() {{\n        panic(\"out\");\n    }}\n    return 0;\n}}\nfn g_differ(s: []i32, j: usize) i32 {{\n    if j >= s.len() {{\n        panic(\"first\");\n    }}\n    if j + 1 >= s.len() {{\n        panic(\"second\");\n    }}\n    return 0;\n}}\n",
         BUF,
     );
-    expect_in_fn("no group across a store", &store, "int32_t f(", "__sc_bounds_group(", false);
-    expect_in_fn("each guard stays across a store", &store, "int32_t f(", "__sc_bounds(", true);
-    // Guards written by hand widen when they panic alike, and not when the panics differ.
-    let same = "fn g(s: []i32, j: usize) i32 {\n    if j >= s.len() {\n        panic(\"out\");\n    }\n    if j + 1 >= s.len() {\n        panic(\"out\");\n    }\n    return 0;\n}\n";
-    expect_c_user_present("one panic: the guards widen", same, "__sc_fits(");
-    let differ = "fn g(s: []i32, j: usize) i32 {\n    if j >= s.len() {\n        panic(\"first\");\n    }\n    if j + 1 >= s.len() {\n        panic(\"second\");\n    }\n    return 0;\n}\n";
-    expect_c_user_absent("two panics: no widening", differ, "__sc_fits(");
+    let c = h::compile_c_user(&SRC);
+    assert(c.ok(), "guard widening effect cases compile");
+    let code = unsafe str::from_cstr(c.code);
+    check_in_fn("no group across a store", code, "int32_t f_store(", "__sc_bounds_group(", false);
+    check_in_fn("each guard stays across a store", code, "int32_t f_store(", "__sc_bounds(", true);
+    check_in_fn("one panic: the guards widen", code, "int32_t g_same(", "__sc_fits(", true);
+    check_in_fn("two panics: no widening", code, "int32_t g_differ(", "__sc_fits(", false);
 }
 
 fn coalescing_blocked_by_mutation(b: &mut h::ExitBatch) {
     // A growth call between the accesses invalidates the group: per-element checks stay.
     let SRC: str = "fn main(argv: Vector<str>) i32 {\n    let mut v = Vector::<i32>::new();\n    for i in 0..64 {\n        v.push(i);\n    }\n    let j = argv.len() + 40;\n    let mut s = 0;\n    s += v[j];\n    v.push(64);\n    s += v[j + 1];\n    return s - 83;\n}\n";
-    expect_c_user_absent("no group across a mutating call", SRC, "__sc_bounds_group(");
-    expect_c_user_present("per-element checks retained", SRC, "__sc_bounds(");
+    let c = h::compile_c_user(SRC);
+    assert(c.ok(), "blocked group snippet compiles");
+    assert(!spelled(&c, "__sc_bounds_group("), "no group across a mutating call");
+    assert(spelled(&c, "__sc_bounds("), "per-element checks retained");
     b.add("blocked group behavior", SRC, 0);
 }
 
@@ -692,57 +963,87 @@ fn verifier_rejects_unvalidated_slice_end() {
 
 @test
 fn inline_fold_canonical_at_loop() {
-    // The inlined Vector::at guard folds against the cached loop bound: no panic branch survives
-    // in the user TU (the standalone at() instance lives in the owner TU, not here).
-    expect_c_user_absent(
-        "canonical at() loop folds its guard",
-        "fn sum(v: &Vector<i32>) i32 {\n    let mut t = 0;\n    for i in 0..v.len() {\n        t += *v.at(i);\n    }\n    return t;\n}\nfn main(argv: Vector<str>) i32 {\n    let mut v = Vector::<i32>::new();\n    v.push(1);\n    v.push(2);\n    return sum(&v) - 3 - (argv.len() as i32 - 1);\n}\n",
-        "Vector::at: index out of bounds",
-    );
-}
-
-@test
-fn inline_unproven_at_keeps_guard() {
-    // An unproven index keeps the inlined guard, with the callee's exact panic message.
+    // The inlined Vector::at guard folds against the cached loop bound: the inlined element load
+    // stays in `sum`, no call to `Vector::at` remains, and no panic branch survives.
     let c = h::compile_c_user(
-        "fn get(v: &Vector<i32>, k: usize) i32 {\n    return *v.at(k);\n}\nfn main(argv: Vector<str>) i32 {\n    let mut v = Vector::<i32>::new();\n    v.push(7);\n    return get(&v, argv.len() - 1) - 7;\n}\n",
+        "@noinline\nfn sum(v: &Vector<i32>) i32 {\n    let mut t = 0;\n    for i in 0..v.len() {\n        t += *v.at(i);\n    }\n    return t;\n}\nfn main(argv: Vector<str>) i32 {\n    let mut v = Vector::<i32>::new();\n    v.push(1);\n    v.push(2);\n    return sum(&v) - 3 - (argv.len() as i32 - 1);\n}\n",
     );
-    assert(c.ok(), "unproven at() compiles");
-    assert(c.code_has("Vector::at: index out of bounds"), "inlined guard keeps the panic message");
+    assert(c.ok(), "canonical at() loop compiles");
+    let body = h::c_fn(unsafe str::from_cstr(c.code), "int32_t sum(");
+    assert(!body.contains("__at("), "Vector::at is inlined into sum");
+    assert(body.contains("ptr["), "inlined Vector::at element read is present in sum");
+    assert(!body.contains("Vector::at: index out of bounds"), "canonical at() loop folds its guard");
 }
 
 @test
-fn inline_fold_blocked_by_mutation() {
-    // A mutating call between the bound and the access keeps the inlined guard.
+fn inline_unproven_and_mutated_at_keep_guard() {
     let c = h::compile_c_user(
-        "fn poke(v: &mut Vector<i32>) i32 {\n    let mut t = 0;\n    for i in 0..v.len() {\n        v.push(0);\n        t += *v.at(i);\n    }\n    return t;\n}\nfn main(argv: Vector<str>) i32 {\n    let mut v = Vector::<i32>::new();\n    v.push(1);\n    return poke(&mut v) - 1;\n}\n",
+        "fn get(v: &Vector<i32>, k: usize) i32 {\n    return *v.at(k);\n}\nfn poke(v: &mut Vector<i32>) i32 {\n    let mut t = 0;\n    for i in 0..v.len() {\n        v.push(0);\n        t += *v.at(i);\n    }\n    return t;\n}\n",
     );
-    assert(c.ok(), "mutating loop compiles");
-    assert(c.code_has("Vector::at: index out of bounds"), "mutation keeps the guard");
+    assert(c.ok(), "unproven and mutating at() compile");
+    let code = unsafe str::from_cstr(c.code);
+    assert(
+        h::c_fn(code, "int32_t get(").contains("Vector::at: index out of bounds"),
+        "inlined guard keeps the panic message",
+    );
+    assert(h::c_fn(code, "int32_t poke(").contains("Vector::at: index out of bounds"), "mutation keeps the guard");
 }
 
-@test
-fn inline_behavior_parity() {
-    // Identical results with the inliner off, the fold rule off, and both off.
-    let SRC: str = "fn main(argv: Vector<str>) i32 {\n    let mut v = Vector::<i32>::new();\n    for k in 0..10 {\n        v.push(k);\n    }\n    let mut t = 0;\n    for i in 0..v.len() {\n        t += *v.at(i);\n    }\n    let mut s = String::new();\n    s.push_str(\"ab\");\n    t += s.len() as i32;\n    return t - 47 - (argv.len() as i32 - 1);\n}\n";
-    h::expect_exit("inline+fold on", SRC, 0);
-    let _env3 = cli::set_env("SC_BCE_DISABLE", "fold");
-    h::expect_exit("fold off", SRC, 0);
-    let _env4 = cli::set_env("SC_INLINE", "0");
-    h::expect_exit("inline off, fold off", SRC, 0);
-    let _env5 = cli::set_env("SC_BCE_DISABLE", "");
-    h::expect_exit("inline off", SRC, 0);
+const INLINE_PARITY_SRC: str = "fn main(argv: Vector<str>) i32 {\n    let mut v = Vector::<i32>::new();\n    for k in 0..10 {\n        v.push(k);\n    }\n    let mut t = 0;\n    for i in 0..v.len() {\n        t += *v.at(i);\n    }\n    let mut s = String::new();\n    s.push_str(\"ab\");\n    t += s.len() as i32;\n    return t - 47 - (argv.len() as i32 - 1);\n}\n";
+const INLINE_PARITY_BAD: str = "fn main(argv: Vector<str>) i32 {\n    let mut v = Vector::<i32>::new();\n    v.push(1);\n    return *v.at(argv.len() + 5);\n}\n";
+const SIG_PARITY_SRC: str = "@noinline\nfn peek(v: &Vector<i32>) i32 {\n    if v.len() > 2 {\n        return *v.at(0);\n    }\n    return 0;\n}\nfn main(argv: Vector<str>) i32 {\n    let mut v = Vector::<i32>::new();\n    for i in 0..8 {\n        v.push(i);\n    }\n    let mut s = 0;\n    let k = argv.len() + 3;\n    if k < v.len() {\n        s += peek(&v);\n        s += v[k];\n    }\n    return s - 4 - (argv.len() as i32 - 1);\n}\n";
+const SIG_PARITY_BAD: str = "@noinline\nfn peek(v: &Vector<i32>) i32 {\n    return v.len() as i32;\n}\nfn main(argv: Vector<str>) i32 {\n    let mut v = Vector::<i32>::new();\n    v.push(1);\n    let k = argv.len() + 4;\n    let _ = peek(&v);\n    return v[k];\n}\n";
+
+fn default_mode_parity_cases(b: &mut h::ExitBatch) {
+    b.add("inline+fold on", INLINE_PARITY_SRC, 0);
+    b.add_trap("oob panics (inline+fold on)", INLINE_PARITY_BAD, "index out of bounds");
+    b.add("sig on", SIG_PARITY_SRC, 0);
+    b.add_trap("sig on, oob panics", SIG_PARITY_BAD, "index out of bounds");
 }
 
+// Batched parity under each BCE/inliner disable switch: passes env flags directly to child builds
+// via `h::diff_build_in` without mutating process env.
 @test
-fn inline_panic_site_parity() {
-    // An out-of-range at() panics under every switch combination.
-    let BAD: str = "fn main(argv: Vector<str>) i32 {\n    let mut v = Vector::<i32>::new();\n    v.push(1);\n    return *v.at(argv.len() + 5);\n}\n";
-    h::expect_trap("oob panics (inline+fold on)", BAD, "index out of bounds");
-    let _env6 = cli::set_env("SC_BCE_DISABLE", "fold");
-    h::expect_trap("oob panics (fold off)", BAD, "index out of bounds");
-    let _env7 = cli::set_env("SC_INLINE", "0");
-    h::expect_trap("oob panics (both off)", BAD, "index out of bounds");
+fn env_flag_parity() {
+    run_env_batch(
+        ["SC_BCE=0"],
+        [
+            ("coalescing: SC_BCE=0 panics identically", COALESCING_PANIC_PARITY_SRC, 0, "index out of bounds"),
+            ("inline: SC_BCE=0", INLINE_PARITY_SRC, 0, ""),
+            ("sig: SC_BCE=0", SIG_PARITY_SRC, 0, ""),
+        ],
+    );
+    run_env_batch(
+        ["SC_BCE_DISABLE=fold"],
+        [("fold off", INLINE_PARITY_SRC, 0, ""), ("oob panics (fold off)", INLINE_PARITY_BAD, 0, "index out of bounds")],
+    );
+    run_env_batch(
+        ["SC_BCE_DISABLE=sig"],
+        [("sig off", SIG_PARITY_SRC, 0, ""), ("sig off, oob panics", SIG_PARITY_BAD, 0, "index out of bounds")],
+    );
+    run_env_batch(
+        ["SC_INLINE=0"],
+        [
+            ("inline off", INLINE_PARITY_SRC, 0, ""),
+            ("inline off, oob panics", INLINE_PARITY_BAD, 0, "index out of bounds"),
+            ("sig on, inline off", SIG_PARITY_SRC, 0, ""),
+            ("sig on, inline off, oob panics", SIG_PARITY_BAD, 0, "index out of bounds"),
+        ],
+    );
+    run_env_batch(
+        ["SC_INLINE=0", "SC_BCE_DISABLE=fold"],
+        [
+            ("inline off, fold off", INLINE_PARITY_SRC, 0, ""),
+            ("oob panics (inline off, fold off)", INLINE_PARITY_BAD, 0, "index out of bounds"),
+        ],
+    );
+    run_env_batch(
+        ["SC_INLINE=0", "SC_BCE_DISABLE=sig"],
+        [
+            ("sig off, inline off", SIG_PARITY_SRC, 0, ""),
+            ("sig off, inline off, oob panics", SIG_PARITY_BAD, 0, "index out of bounds"),
+        ],
+    );
 }
 
 fn inline_omitted_aggregate_members(b: &mut h::ExitBatch) {
@@ -809,70 +1110,151 @@ fn sig_escaped_ref_kills() {
 
 @test
 fn sig_held_target_kills() {
-    // A `&mut` parameter held by a guard whose drop glue clears the vector: the drop writes the
-    // parameter's target.
-    let drop = "struct G<'a> {\n    v: &'a mut Vector<i32>,\n}\nextend<'a> G<'a> as Free {\n    fn free(self: &mut Self) {\n        self.v.clear();\n    }\n}\nfn f(v: &mut Vector<i32>, i: usize) i32 {\n    if i < v.len() {\n        {\n            let _g = G { v: v };\n        }\n        return v[i];\n    }\n    return 0;\n}\n";
-    expect_in_fn("a guard's drop kills its target's length", drop, "int32_t f(", "__sc_bounds(", true);
-    // A raw pointer parameter held by a struct a callee reads through a shared reference: the
-    // callee writes through the pointer.
-    let ptr = "struct H {\n    p: *mut Vector<i32>,\n}\n@noinline\nfn clear(h: &H) {\n    unsafe {\n        (*h.p).clear();\n    }\n}\nfn f(p: *mut Vector<i32>, i: usize) i32 {\n    let h = H { p: p };\n    if i < unsafe (*p).len() {\n        clear(&h);\n        return unsafe (*p)[i];\n    }\n    return 0;\n}\n";
-    expect_in_fn("a held pointer's callee kills its target's length", ptr, "int32_t f(", "__sc_bounds(", true);
-    // A callee with a result that keeps nothing of its `&mut` argument (its capture summary): the
-    // vector stays in the call, so a later call of no argument keeps its length; a callee whose
-    // result holds the pointer hands it on, and the later call may write through it.
-    let kept = "struct P {\n    a: i32,\n    b: i32,\n}\nstruct W {\n    p: *mut Vector<i32>,\n}\n@noinline\nfn peek(v: &mut Vector<i32>) P {\n    return P { a: v[0], b: 1 };\n}\n@noinline\nfn wrap(v: &mut Vector<i32>) W {\n    return W { p: v as *mut Vector<i32> };\n}\n@noinline\nfn other() {\n}\nfn bce_peek(v: &mut Vector<i32>, i: usize) i32 {\n    let p = peek(v);\n    if i < v.len() {\n        other();\n        return v[i] + p.a;\n    }\n    return 0;\n}\nfn bce_wrap(v: &mut Vector<i32>, i: usize) i32 {\n    let w = wrap(v);\n    if i < v.len() {\n        other();\n        return v[i] + unsafe (*w.p).len() as i32;\n    }\n    return 0;\n}\n";
-    expect_in_fn("a callee that keeps nothing keeps the facts", kept, "int32_t bce_peek(", "__sc_bounds(", false);
-    expect_in_fn("a callee whose result holds the pointer kills them", kept, "int32_t bce_wrap(", "__sc_bounds(", true);
-    // A raw pointer compared, or a cast or offset of it compared, hands its target on to no one: a later
-    // call of no argument keeps the facts behind it. A raw address held in a struct escapes only the
-    // place it names: another vector keeps its facts.
-    let stay = "struct H {\n    p: *mut Vector<i32>,\n}\n@noinline\nfn other() {\n}\nfn bce_cmp(p: *mut Vector<i32>, i: usize) i32 {\n    if p != null && i < unsafe (*p).len() {\n        other();\n        return unsafe (*p)[i];\n    }\n    return 0;\n}\nfn bce_cast(p: *mut Vector<i32>, i: usize) i32 {\n    let q = p as *mut u8;\n    if q != null && i < unsafe (*p).len() {\n        other();\n        return unsafe (*p)[i];\n    }\n    return 0;\n}\nfn bce_off(p: *mut Vector<i32>, i: usize) i32 {\n    let q = unsafe (p + 0);\n    if q != null && i < unsafe (*p).len() {\n        other();\n        return unsafe (*p)[i];\n    }\n    return 0;\n}\nfn bce_addr(w: &mut Vector<i32>, i: usize) i32 {\n    let mut v = Vector::<i32>::new();\n    let p = &mut v as *mut Vector<i32>;\n    let h = H { p: p };\n    if i < w.len() {\n        other();\n        return w[i] + unsafe (*h.p).len() as i32;\n    }\n    return 0;\n}\n";
-    expect_in_fn("a compared pointer stays", stay, "int32_t bce_cmp(", "__sc_bounds(", false);
-    expect_in_fn("a compared cast stays", stay, "int32_t bce_cast(", "__sc_bounds(", false);
-    expect_in_fn("a compared offset stays", stay, "int32_t bce_off(", "__sc_bounds(", false);
-    expect_in_fn("a held raw address escapes its place only", stay, "int32_t bce_addr(", "__sc_bounds(", false);
+    let SRC: str = M"(struct G<'a> {
+    v: &'a mut Vector<i32>,
 }
-
-@test
-fn sig_disable_and_inline_parity() {
-    // Identical behavior with transparency off and with the inliner off; the OOB path panics the
-    // same way in every mode.
-    let SRC: str = "@noinline\nfn peek(v: &Vector<i32>) i32 {\n    if v.len() > 2 {\n        return *v.at(0);\n    }\n    return 0;\n}\nfn main(argv: Vector<str>) i32 {\n    let mut v = Vector::<i32>::new();\n    for i in 0..8 {\n        v.push(i);\n    }\n    let mut s = 0;\n    let k = argv.len() + 3;\n    if k < v.len() {\n        s += peek(&v);\n        s += v[k];\n    }\n    return s - 4 - (argv.len() as i32 - 1);\n}\n";
-    let BAD: str = "@noinline\nfn peek(v: &Vector<i32>) i32 {\n    return v.len() as i32;\n}\nfn main(argv: Vector<str>) i32 {\n    let mut v = Vector::<i32>::new();\n    v.push(1);\n    let k = argv.len() + 4;\n    let _ = peek(&v);\n    return v[k];\n}\n";
-    // One build per setting: both programs share it.
-    let mut on = h::ExitBatch::new();
-    on.add("sig on", SRC, 0);
-    on.add_trap("sig on, oob panics", BAD, "index out of bounds");
-    on.run();
-    let _env8 = cli::set_env("SC_BCE_DISABLE", "sig");
-    let mut off = h::ExitBatch::new();
-    off.add("sig off", SRC, 0);
-    off.add_trap("sig off, oob panics", BAD, "index out of bounds");
-    off.run();
-    let _env9 = cli::set_env("SC_INLINE", "0");
-    h::expect_exit("sig off, inline off", SRC, 0);
-    let _env10 = cli::set_env("SC_BCE_DISABLE", "");
-    let mut no_inline = h::ExitBatch::new();
-    no_inline.add("sig on, inline off", SRC, 0);
-    no_inline.add_trap("sig on inline off, oob panics", BAD, "index out of bounds");
-    no_inline.run();
-    let _env11 = cli::set_env("SC_INLINE", "");
+extend<'a> G<'a> as Free {
+    fn free(self: &mut Self) {
+        self.v.clear();
+    }
+}
+struct H {
+    p: *mut Vector<i32>,
+}
+struct P {
+    a: i32,
+    b: i32,
+}
+struct W {
+    p: *mut Vector<i32>,
+}
+@noinline
+fn clear(h: &H) {
+    unsafe {
+        (*h.p).clear();
+    }
+}
+@noinline
+fn peek(v: &mut Vector<i32>) P {
+    return P { a: v[0], b: 1 };
+}
+@noinline
+fn wrap(v: &mut Vector<i32>) W {
+    return W { p: v as *mut Vector<i32> };
+}
+@noinline
+fn other() {
+}
+fn f_drop(v: &mut Vector<i32>, i: usize) i32 {
+    if i < v.len() {
+        {
+            let _g = G { v: v };
+        }
+        return v[i];
+    }
+    return 0;
+}
+fn f_ptr(p: *mut Vector<i32>, i: usize) i32 {
+    let h = H { p: p };
+    if i < unsafe (*p).len() {
+        clear(&h);
+        return unsafe (*p)[i];
+    }
+    return 0;
+}
+fn bce_peek(v: &mut Vector<i32>, i: usize) i32 {
+    let p = peek(v);
+    if i < v.len() {
+        other();
+        return v[i] + p.a;
+    }
+    return 0;
+}
+fn bce_wrap(v: &mut Vector<i32>, i: usize) i32 {
+    let w = wrap(v);
+    if i < v.len() {
+        other();
+        return v[i] + unsafe (*w.p).len() as i32;
+    }
+    return 0;
+}
+fn bce_cmp(p: *mut Vector<i32>, i: usize) i32 {
+    if p != null && i < unsafe (*p).len() {
+        other();
+        return unsafe (*p)[i];
+    }
+    return 0;
+}
+fn bce_cast(p: *mut Vector<i32>, i: usize) i32 {
+    let q = p as *mut u8;
+    if q != null && i < unsafe (*p).len() {
+        other();
+        return unsafe (*p)[i];
+    }
+    return 0;
+}
+fn bce_off(p: *mut Vector<i32>, i: usize) i32 {
+    let q = unsafe (p + 0);
+    if q != null && i < unsafe (*p).len() {
+        other();
+        return unsafe (*p)[i];
+    }
+    return 0;
+}
+fn bce_addr(w: &mut Vector<i32>, i: usize) i32 {
+    let mut v = Vector::<i32>::new();
+    let p = &mut v as *mut Vector<i32>;
+    let h = H { p: p };
+    if i < w.len() {
+        other();
+        return w[i] + unsafe (*h.p).len() as i32;
+    }
+    return 0;
+}
+)";
+    let c = h::compile_c_user(SRC);
+    assert(c.ok(), "sig_held_target_kills compiles");
+    let code = unsafe str::from_cstr(c.code);
+    check_in_fn("a guard's drop kills its target's length", code, "int32_t f_drop(", "__sc_bounds(", true);
+    check_in_fn("a held pointer's callee kills its target's length", code, "int32_t f_ptr(", "__sc_bounds(", true);
+    check_in_fn("a callee that keeps nothing keeps the facts", code, "int32_t bce_peek(", "__sc_bounds(", false);
+    check_in_fn("a callee whose result holds the pointer kills them", code, "int32_t bce_wrap(", "__sc_bounds(", true);
+    check_in_fn("a compared pointer stays", code, "int32_t bce_cmp(", "__sc_bounds(", false);
+    check_in_fn("a compared cast stays", code, "int32_t bce_cast(", "__sc_bounds(", false);
+    check_in_fn("a compared offset stays", code, "int32_t bce_off(", "__sc_bounds(", false);
+    check_in_fn("a held raw address escapes its place only", code, "int32_t bce_addr(", "__sc_bounds(", false);
 }
 
 @test
 fn asm_write_kills_bounds_facts() {
-    // An assembly output that rewrites the guarded index keeps the access check.
-    expect_c_user_present(
-        "asm output rewrites the index",
-        "fn get(s: []i32, k0: usize) i32 {\n    let mut k = k0 * 2;\n    if k < s.len() {\n        unsafe { asm(\"\" : \"=r\"(k) : \"0\"(100usize)); }\n        return s[k];\n    }\n    return 0;\n}\n",
-        "__sc_bounds(",
+    let c = h::compile_c_user(
+        M"(fn get_idx(s: []i32, k0: usize) i32 {
+    let mut k = k0 * 2;
+    if k < s.len() {
+        unsafe { asm("" : "=r"(k) : "0"(100usize)); }
+        return s[k];
+    }
+    return 0;
+}
+fn get_mem(argv: Vector<str>) i32 {
+    let mut v = Vector::<i32>::new();
+    for i in 0..8 {
+        v.push(i);
+    }
+    let k = argv.len() + 3;
+    let p = &mut v as *mut Vector<i32>;
+    if k < v.len() {
+        unsafe { asm("" : : "r"(p) : "memory"); }
+        return v[k];
+    }
+    return 0;
+}
+)",
     );
-    // Assembly with a pointer to the vector and a memory clobber may write its length.
-    expect_c_user_present(
-        "asm writes the length through a pointer",
-        "fn main(argv: Vector<str>) i32 {\n    let mut v = Vector::<i32>::new();\n    for i in 0..8 {\n        v.push(i);\n    }\n    let k = argv.len() + 3;\n    let p = &mut v as *mut Vector<i32>;\n    if k < v.len() {\n        unsafe { asm(\"\" : : \"r\"(p) : \"memory\"); }\n        return v[k];\n    }\n    return 0;\n}\n",
-        "__sc_bounds(",
-    );
+    assert(c.ok(), "asm kill cases compile");
+    let code = unsafe str::from_cstr(c.code);
+    check_in_fn("asm output rewrites the index", code, "int32_t get_idx(", "__sc_bounds(", true);
+    check_in_fn("asm writes the length through a pointer", code, "int32_t get_mem(", "__sc_bounds(", true);
 }
 
 const JOIN_VERSIONS_ARE_PATH_SOUND_SRC: str = "fn get(v: []i32, s0: usize, c: bool) i32 {\n    let big = s0 + 100;\n    let mut x = s0;\n    if c {\n        x = s0;\n    } else {\n        x = big;\n    }\n    if x < v.len() {\n        return v[big];\n    }\n    return 7;\n}\nfn main(argv: Vector<str>) i32 {\n    let mut w = Vector::<i32>::new();\n    w.push(1);\n    w.push(2);\n    return get(w[0..2], argv.len() - 1, true);\n}\n";
@@ -881,18 +1263,13 @@ const JOIN_VERSIONS_ARE_PATH_SOUND_SRC: str = "fn get(v: []i32, s0: usize, c: bo
 fn join_versions_are_path_sound() {
     // After a join, the guard on `x` says nothing about `big`, whatever branch the walk saw last.
     expect_c_user_present("the unrelated access keeps its check", JOIN_VERSIONS_ARE_PATH_SOUND_SRC, "__sc_bounds(");
-    // `c || i < len` does not bound `i` on its true edge.
-    expect_c_user_present(
-        "an or-condition keeps the check",
-        "fn get(s: []i32, i: usize, c: bool) i32 {\n    if c || i < s.len() {\n        return s[i];\n    }\n    return 0;\n}\n",
-        "__sc_bounds(",
+    let c = h::compile_c_user(
+        "fn get_or(s: []i32, i: usize, c: bool) i32 {\n    if c || i < s.len() {\n        return s[i];\n    }\n    return 0;\n}\nfn get_and(s: []i32, i: usize, c: bool) i32 {\n    if c && i < s.len() {\n        return s[i];\n    }\n    return 0;\n}\n",
     );
-    // `c && i < len` bounds `i` on its true edge.
-    expect_c_user_absent(
-        "an and-condition proves the access",
-        "fn get(s: []i32, i: usize, c: bool) i32 {\n    if c && i < s.len() {\n        return s[i];\n    }\n    return 0;\n}\n",
-        "__sc_bounds(",
-    );
+    assert(c.ok(), "or/and guard cases compile");
+    let code = unsafe str::from_cstr(c.code);
+    check_in_fn("an or-condition keeps the check", code, "int32_t get_or(", "__sc_bounds(", true);
+    check_in_fn("an and-condition proves the access", code, "int32_t get_and(", "__sc_bounds(", false);
 }
 
 fn join_versions_are_path_sound_cases(b: &mut h::ExitBatch) {
@@ -925,8 +1302,10 @@ fn interval_facts_remove_strided_checks(b: &mut h::ExitBatch) {
     // `n = len - len % 4` is a multiple of 4 below the length and `i` steps by 4 from 0, so
     // `i + 3 < n <= len` for every access of the unrolled body.
     let SRC: str = "fn sum4(s: []i32) i32 {\n    let n = s.len() - s.len() % 4;\n    let mut t = 0;\n    let mut i: usize = 0;\n    while i < n {\n        t += s[i] + s[i + 1] + s[i + 2] + s[i + 3];\n        i += 4;\n    }\n    return t;\n}\nfn main(argv: Vector<str>) i32 {\n    let mut v = Vector::<i32>::new();\n    for k in 0..argv.len() + 9 {\n        v.push(k as i32);\n    }\n    return sum4(v[0..v.len()]) - 28;\n}\n";
-    expect_c_user_absent("no element check", SRC, "__sc_bounds(");
-    expect_c_user_absent("no group check", SRC, "__sc_bounds_group(");
+    let c = h::compile_c_user(SRC);
+    assert(c.ok(), "strided sum compiles");
+    assert(!spelled(&c, "__sc_bounds("), "no element check");
+    assert(!spelled(&c, "__sc_bounds_group("), "no group check");
     b.add("strided sum", SRC, 0);
 }
 
@@ -1009,17 +1388,6 @@ extend VecProgs {
     }
 
     fn check(self: &VecProgs) {
-        if h::simd_lane() {
-            for k in 0..self.srcs.len() {
-                vec_check(
-                    self.labels.at(k).as_str(),
-                    self.srcs.at(k).as_str(),
-                    *self.present.at(k),
-                    self.traps.at(k).as_str(),
-                );
-            }
-            return;
-        }
         let p = h::diff_proj();
         let q = h::diff_proj();
         for k in 0..self.srcs.len() {
@@ -1031,7 +1399,6 @@ extend VecProgs {
         q.mkfile("main.spc", case_root(self.srcs.len()).as_str());
         let cb = h::diff_build_in(p, ["--emit-c"]);
         let b = h::diff_build_in(q, []);
-        let root = b.proj.dir();
         for k in 0..self.srcs.len() {
             let label = self.labels.at(k).as_str();
             let c = cli::read_text(format("{}/build/debug/raw/case_{}.c", cb.proj.dir(), k).as_str());
@@ -1044,18 +1411,16 @@ extend VecProgs {
             assert(c.contains("__sc_bounds_vec(") == present, label);
             // a proven vector access leaves no element check either
             assert(present || !c.contains("__sc_bounds("), label);
-            let mut cmd = format("\"{}/prog{}\"", root, unsafe str::from_cstr(cli::binext()));
-            let mut errp = format("{}/.err", root);
-            let exit = cli::run_with(cmd.cstr(), null, null, errp.cstr(), format("BATCH_CASE={}", k).as_str());
-            let err = cli::read_text(&errp);
+            let arg = format("{}", k);
+            let r = h::diff_run(&b, &arg);
             let trap = self.traps.at(k).as_str();
             let ok = if trap.len() == 0 {
-                exit == 0
+                r.exit == 0
             } else {
-                exit != 0 && err.contains(trap)
+                r.exit != 0 && r.err.contains(trap)
             };
             if !ok {
-                eprintln("{}: exit {}: {}", label, exit, err.as_str());
+                eprintln("{}: exit {}: {}", label, r.exit, r.err.as_str());
             }
             assert(ok, label);
         }
@@ -1978,6 +2343,13 @@ fn removal_by_rule() {
         assert(check_count(body, "__sc_bounds(") + check_count(body, "__sc_range(") == 0, def);
     }
     let kept: []str = [
+        // Unproved rule shapes (kept by design until BCE proves them):
+        "int32_t sub_views(Slice__i32 xs, size_t n) {",
+        "int32_t pairs(Slice__i32 xs) {",
+        "int32_t loops(Slice__i32 xs, size_t start) {",
+        "int32_t switches(Slice__i32 xs, const Array__i32__4 *a, size_t i) {",
+        "int32_t casts_and_bridges(Slice__i32 xs, size_t i, size_t i0) {",
+        // Must-keep safety checks:
         "int32_t keep_closure(Slice__i32 xs, size_t start) {",
         "int32_t keep_raw_alias(const UnsafeCell__Vector__i32 *c, size_t i) {",
         "int32_t keep_step2(Slice__i32 xs) {",
@@ -2029,15 +2401,10 @@ fn rule_programs(b: &mut h::ExitBatch) {
 fn exit_cases_02() {
     let mut b = h::ExitBatch::new();
     rule_programs(&mut b);
-    b.run();
-}
-
-@test
-fn exit_cases_03() {
-    let mut b = h::ExitBatch::new();
     coalescing_panic_parity_cases(&mut b);
     guard_widening_keeps_its_panic(&mut b);
     join_versions_are_path_sound_cases(&mut b);
     loop_header_kills_lengths_the_loop_writes_cases(&mut b);
+    default_mode_parity_cases(&mut b);
     b.run();
 }

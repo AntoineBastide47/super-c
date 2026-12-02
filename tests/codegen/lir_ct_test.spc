@@ -274,3 +274,64 @@ fn secrets_reach_listed_instructions_plain_vector_operations_and_bodies() {
     );
     assert_eq(hw_rules("x86_64").as_str(), x64.as_str());
 }
+
+// Atomic operations, system operations, indirect calls, switches and memory copies/fills on secrets:
+// each breaks its rule, while public twins (and `memset` with a secret fill byte alone) break none.
+@test
+fn atomic_sys_indirect_switch_and_mem_ops_check_secret_taint() {
+    let src = M"(lir ptr 8
+sym @f fn global
+sym @other fn global
+fn @f
+  sig (i64, ptr) -> void
+  ct
+b0(v0: i64, v1: ptr):
+  v2 = secret.i64 v0
+  v3 = public.i64 v2
+  v4 = iconst.i64 8
+  astore v2, v1 release
+  astore v3, v1 release
+  v5 = sys.gsload.i64 v2
+  v6 = sys.gsload.i64 v3
+  v7 = inttoptr.ptr v2
+  call.ind v7(v3) : (i64) -> void
+  v8 = symaddr @other
+  call.ind v8(v2) : (i64) -> void
+  call.ind v8(v3) : (i64) -> void
+  v9 = trunc.i8 v2
+  v10 = trunc.i8 v3
+  memset v1, v9, v4
+  memset v1, v10, v2
+  memcpy v1, v7, v4
+  memcpy v1, v1, v2
+  memcpy v1, v1, v4
+  switch v3 [0 -> b1] else b2
+b1:
+  switch v2 [0 -> b2] else b2
+b2:
+  ret
+)";
+    let p = parsed(src);
+    let k = p.syms[p.find_symbol("f") as usize].def;
+    let mut c = lct::Check::new();
+    let mut found = Vector::<u64>::new();
+    c.violations(&p, k, &mut found);
+    let b = &p.bodies[k as usize];
+    let mut got = String::new();
+    for q in 0..found.len() {
+        let t = b.insts[(found[q] >> 8) as usize];
+        got.format_into("{}:{} ", OPS[t.op as usize].name, found[q] & 0xFF);
+    }
+    let want = format(
+        "astore:{} sys:{} call.ind:{} call.ind:{} memset:{} memcpy:{} memcpy:{} switch:{} ",
+        lct::R_ATOMIC,
+        lct::R_SYS,
+        lct::R_INDIRECT,
+        lct::R_INDIRECT,
+        lct::R_ADDR,
+        lct::R_ADDR,
+        lct::R_ADDR,
+        lct::R_BRANCH,
+    );
+    assert_eq(got.as_str(), want.as_str());
+}

@@ -187,3 +187,43 @@ fn matches_structure_with_semantic_predicates(fx: &mut Fx) {
     assert_eq(ms[0].get(&t, "call").unwrap().text(), "util::add(1, 2)");
     assert(has_type(&fx.s, &fx.main, ms[1].get(&t, "").unwrap(), "i32"), "a call's type");
 }
+
+// A refactoring whose edit parses cleanly but introduces a type error (`return true;` in `fn main() i32`).
+struct BreakType {}
+
+extend BreakType as Refactoring {
+    pub fn id(self: &Self) str {
+        return "test.break-type";
+    }
+
+    pub fn applies(self: &mut Self, s: &mut ses::Session, sel: &Selection) bool {
+        return s.module_of(&sel.file).is_some() && sel.end > sel.start;
+    }
+
+    pub fn edit(self: &mut Self, s: &mut ses::Session, sel: &Selection, _params: str) Result<
+        syn::WorkspaceEdit,
+        ApiError
+    > {
+        let mut we = syn::WorkspaceEdit::new();
+        we.expect(&sel.file, s.version(&sel.file));
+        we.replace(&sel.file, sel.start, sel.end, "true");
+        return Ok(we);
+    }
+}
+
+@test
+fn semantic_validation_rejects_an_edit_that_adds_errors(fx: &mut Fx) {
+    let at = MAIN.find("total - 21") as u32;
+    let mut r = BreakType {};
+    // Syntax validation accepts the edit because the edited file parses cleanly.
+    let syn_ok = prepare(&mut r, &mut fx.s, sel(&fx.main, at, at + 10), "", Validation::Syntax).unwrap();
+    assert(syn_ok.files[0].text.as_str().find("return true;") >= 0, "syntax validation accepts parseable edit");
+    // Semantic validation rejects the same edit because it introduces a type error, leaving the session unchanged.
+    let sem_err = prepare(&mut r, &mut fx.s, sel(&fx.main, at, at + 10), "", Validation::Semantic).unwrap_err();
+    assert(
+        sem_err.code == Code::VerificationFailed && sem_err.message.as_str().contains("adds errors"),
+        "semantic validation rejects an edit that adds errors",
+    );
+    assert(fx.s.text(&fx.main).unwrap().unwrap().as_str().find("return total - 21;") >= 0, "the session is unchanged");
+    assert_eq(errors(&mut fx.s), 0);
+}

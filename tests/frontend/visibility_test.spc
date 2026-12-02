@@ -139,6 +139,7 @@ fn field_levels() {
         "import a::m1 as *;\nfn main() i32 {\n    let y = F { m: 1, p: 2, q: 3 };\n    let z = switch y { F { q, .. } => q, };\n    if let F { q: w, .. } = y { return w; }\n    return z;\n}\n",
     );
     let r2 = p.compile("main.spc");
+    assert(r2.exit != 0);
     assert(r_has(&r2, "error: field 'm' is not visible here", "main.spc:3:17"));
     assert(r_has(&r2, "error: field 'q' is private", "main.spc:3:29"));
     assert(r_has(&r2, "error: field 'q' is private", "main.spc:4:28"));
@@ -179,6 +180,7 @@ pub(module) fn tuple() (i32, m1::MS) { return (1, m1::MS { v: 1 }); }
     p.mkfile("b/m7.spc", "import a::m1;\npub fn far() i32 { return m1::MS::get(&m1::MS { v: 1 }); }\n");
     p.mkfile("main.spc", "import b::m7;\nfn main() i32 {\n    return m7::far();\n}\n");
     let r2 = p.compile("main.spc");
+    assert(r2.exit != 0);
     assert(r_has(&r2, "error: no visible type 'MS' in the imported module", "b/m7.spc:2:31"));
 }
 
@@ -207,6 +209,7 @@ fn implicit_directory_modules() {
         "import geo;\nimport geo as *;\nfn main() i32 {\n    return geo::twice(1) + twice(2) + geo::deep();\n}\n",
     );
     let r = p.compile("main.spc");
+    assert(r.exit != 0);
     assert(r_has(&r, "error: 'twice' is ambiguous: two files of directory module 'geo' declare it", "main.spc:4:17"));
     assert(r_has(&r, "error: 'twice' is ambiguous: two files of directory module 'geo' declare it", "main.spc:4:28"));
     assert(r_has(&r, "error: no visible item 'deep' in module 'geo'", "main.spc:4:44"));
@@ -218,6 +221,8 @@ fn implicit_directory_modules() {
 fn std_internals_and_synthesized_calls() {
     let p = cli::proj_new();
     let root = p.dir();
+    let cache = format("{}/cache", root);
+    let _cache = cli::set_env("SC_CACHE_DIR", &cache);
     cli::copy_std(root);
     let sp = format("{}/sc/std/string.spc", root);
     let s = loader::read_file(&sp).unwrap();
@@ -232,13 +237,22 @@ fn std_internals_and_synthesized_calls() {
     p.mkfile("build.toml", "bin = \"app\"\nroot = \"src/main.spc\"\n");
     let sd = format("{}/sc/std", root);
     let r = cli::superc_env_in(root, "SC_STD_DIR", &sd, "build");
+    assert(r.exit != 0);
     assert(r.out_has("error: no visible item 'secret' in module 'inner'"));
     assert(
         r.out_has("unstable std internals, which a project names only with 'std_internals = true' in its build.toml"),
     );
     p.mkfile("build.toml", "bin = \"app\"\nroot = \"src/main.spc\"\nstd_internals = true\n");
     assert(cli::superc_env_in(root, "SC_STD_DIR", &sd, "build").ok());
-    p.mkfile("src/main.spc", "fn main() i32 {\n    let s = sugar_fmt_new();\n    return s.len() as i32;\n}\n");
+    // Format sugar synthesizes a call to pub(package) sugar_fmt_new without std_internals.
+    p.mkfile("src/main.spc", "fn main() i32 {\n    println(\"{}\", 7);\n    return 0;\n}\n");
     p.mkfile("build.toml", "bin = \"app\"\nroot = \"src/main.spc\"\n");
-    assert(cli::superc_env_in(root, "SC_STD_DIR", &sd, "build").out_has("error: cannot find value 'sugar_fmt_new'"));
+    assert(
+        cli::superc_env_in(root, "SC_STD_DIR", &sd, "build").ok(),
+        "format sugar reaches pub(package) sugar_fmt_new without std_internals",
+    );
+    p.mkfile("src/main.spc", "fn main() i32 {\n    let s = sugar_fmt_new();\n    return s.len() as i32;\n}\n");
+    let r3 = cli::superc_env_in(root, "SC_STD_DIR", &sd, "build");
+    assert(r3.exit != 0);
+    assert(r3.out_has("error: cannot find value 'sugar_fmt_new'"));
 }

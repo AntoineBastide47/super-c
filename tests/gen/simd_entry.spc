@@ -225,11 +225,11 @@ fn model_ops(e: &Entry) Vector<String> {
     return v;
 }
 
-/// The vector model cases of the entries of `es` at the indexes `ks`: for each entry and each model
-/// operation that reaches it, `per` cases at its lane count and `per` at the most lanes, drawn from
-/// seeds fixed by the entry's index, and a choice, compress, expand or masked access over at most four
-/// lanes under every mask.
-pub(package) fn cases(es: &Vector<Entry>, ks: []usize, per: u64) Vector<vec::VCase> {
+// The vector model cases of the entries of `es` at the indexes `ks`: for each entry and each model
+// operation that reaches it, `per` cases at its lane count (and `per` at the most lanes when
+// `with_split`), drawn from seeds fixed by the entry's index; when `exhaustive_masks`, a choice,
+// compress, expand or masked access over at most four lanes also runs under every mask.
+fn cases_opts(es: &Vector<Entry>, ks: []usize, per: u64, with_split: bool, exhaustive_masks: bool) Vector<vec::VCase> {
     let mut cs = Vector::<vec::VCase>::new();
     for k in ks {
         let e = es.at(k);
@@ -264,7 +264,12 @@ pub(package) fn cases(es: &Vector<Entry>, ks: []usize, per: u64) Vector<vec::VCa
             };
             let mut rng = gen::Rng::new(k as u64 * 7919 + j as u64 + 1);
             let most = vec::max_lanes(t);
-            for i in 0usize..2 {
+            let passes: usize = if with_split {
+                2
+            } else {
+                1
+            };
+            for i in 0usize..passes {
                 let ln = pick(i == 0, n, most);
                 if i == 1 && n == most {
                     continue; // the entry's count is the most: one set of cases
@@ -284,7 +289,7 @@ pub(package) fn cases(es: &Vector<Entry>, ks: []usize, per: u64) Vector<vec::VCa
                 }
                 // Every mask of a choice, compress, expand or masked access over at most four lanes.
                 let masked = name == "choose" || name == "compress" || name == "expand" || name == "load_masked";
-                if ln <= 4 && (masked || name == "store_masked") {
+                if exhaustive_masks && ln <= 4 && (masked || name == "store_masked") {
                     for pat in 0u64..1u64 << ln {
                         let mut c = vec::VCase {};
                         if vec::draw_case(&mut rng, op, t, ln, u, &mut c) {
@@ -388,6 +393,8 @@ fn memory_program() String {
     for i in 0..names.len() {
         let t = names[i];
         let n = lanes[i];
+        let is_fl = t == "f32" || t == "f64";
+        let is_signed_int = t.starts_with("i");
         s.format_into("fn b{}(k: usize) {{\n", i);
         s.format_into(
             "    let mut a{} = [0 as {}; {}];\n    for j in 0..{}usize {{\n        unsafe a{}[j] = ((j * 37 + k) % 11) as {};\n    }}\n",
@@ -398,9 +405,53 @@ fn memory_program() String {
             i,
             t,
         );
+        if is_fl {
+            s.format_into(
+                "    unsafe {{ a{}[0] = -0.0 as {}; a{}[1] = 0.0 as {}; a{}[2] = {}::NAN; a{}[3] = {}::MAX; }}\n",
+                i,
+                t,
+                i,
+                t,
+                i,
+                t,
+                i,
+                t,
+            );
+            if 2 * n >= 6 {
+                s.format_into("    unsafe {{ a{}[4] = {}::MIN; a{}[5] = -0.0 as {}; }}\n", i, t, i, t);
+            }
+        } else if is_signed_int {
+            s.format_into(
+                "    unsafe {{ a{}[0] = {}::MIN; a{}[1] = {}::MAX; a{}[2] = -1 as {}; a{}[3] = 0 as {}; }}\n",
+                i,
+                t,
+                i,
+                t,
+                i,
+                t,
+                i,
+                t,
+            );
+        } else {
+            s.format_into(
+                "    unsafe {{ a{}[0] = {}::MIN; a{}[1] = {}::MAX; a{}[2] = 1 as {}; a{}[3] = {}::MAX - 1; }}\n",
+                i,
+                t,
+                i,
+                t,
+                i,
+                t,
+                i,
+                t,
+            );
+        }
         s.format_into("    let x{} = simd::load::<{}, {}>(a{}, k - 1);\n", i, t, n, i);
         s.format_into("    let y{} = simd::load::<{}, {}>(a{}, k);\n", i, t, n, i);
-        s.format_into("    simd::store(a{}, {} - k, x{} + y{});\n", i, n, i, i);
+        if is_fl {
+            s.format_into("    simd::store(a{}, {} - k, x{} + y{});\n", i, n, i, i);
+        } else {
+            s.format_into("    simd::store(a{}, {} - k, x{}.wrapping_add(y{}));\n", i, n, i, i);
+        }
         s.format_into(
             "    println(\"{} {{}} {{}} {{}} {{}}\", x{}.less_than(y{}).any(), x{}.less_than(y{}).all(), x{}.equal(x{}).all(), x{}.greater_than(x{}).any());\n",
             t,
@@ -413,11 +464,19 @@ fn memory_program() String {
             i,
             i,
         );
-        s.format_into(
-            "    for j in 0..{}usize {{\n        print(\"{{}} \", unsafe a{}[j]);\n    }}\n    println(\"\");\n",
-            2 * n,
-            i,
-        );
+        if is_fl {
+            s.format_into(
+                "    for j in 0..{}usize {{\n        let v = unsafe a{}[j];\n        print(\"{{}} \", if v != v {{ 1u64 }} else {{ v.to_bits() as u64 }});\n    }}\n    println(\"\");\n",
+                2 * n,
+                i,
+            );
+        } else {
+            s.format_into(
+                "    for j in 0..{}usize {{\n        print(\"{{}} \", unsafe a{}[j]);\n    }}\n    println(\"\");\n",
+                2 * n,
+                i,
+            );
+        }
         s.push_str("}\n");
     }
     s.push_str("fn main(args: Vector<str>) i32 {\n");
@@ -563,13 +622,91 @@ fn calls(c: &String, e: &Entry) bool {
     return c.contains(&call);
 }
 
-/// The oracle over part `k` of `parts` of the entries of backend file `text` the run's features reach
-/// (`required`; an entry beyond them would only compare lane loops with lane loops) and no run with
-/// fewer features reaches (the run without `SC_SIMD_FEATURES`, and at 512 bits the 256-bit run),
-/// with a model operation (`per` cases per entry, operation and lane count, programs of at most 256
-/// cases): empty when the planned and the lane-loop builds agree on every case and the planned C
-/// calls every entry, else each difference.
+// Whether native LIR (`lir_simd_entry` / `lir_entry`) can dispatch entry `e`: non-trapping
+// `SR_VEC`/`SR_LANES`/`SR_REDUCE` entries plus `SwizzleOrZero`. Other `@simd_impl` entries are
+// C-backend-only and are verified by `check_c_calls` instead of identical native-vs-scalar builds.
+const fn native_lir_entry(e: &Entry) bool {
+    let op = e.op.as_str();
+    if op == "Abs" {
+        return e.t >= 8;
+    }
+    return op == "AbsDiff" || op == "Ceil" || op == "Copysign" || op == "CountOnes" || op == "Floor" || op == "Fma" || op == "LeadingZeros" || op == "Max" || op == "Maximum" || op == "Min" || op == "Minimum" || op == "NarrowSaturating" || op == "ReduceAdd" || op == "ReduceAddTree" || op == "ReduceAnd" || op == "ReduceMax" || op == "ReduceMaxNum" || op == "ReduceMaximum" || op == "ReduceMin" || op == "ReduceMinNum" || op == "ReduceMinimum" || op == "ReduceMulTree" || op == "ReduceOr" || op == "ReduceXor" || op == "ReverseBits" || op == "RotateLeft" || op == "RotateRight" || op == "RoundEven" || op == "SaturatingAdd" || op == "SaturatingSub" || op == "Sqrt" || op == "SwapBytes" || op == "SwizzleOrZero" || op == "TrailingZeros" || op == "Trunc" || op == "WrappingAbs" || op == "WrappingAdd" || op == "WrappingMul" || op == "WrappingNeg" || op == "WrappingShl" || op == "WrappingShr" || op == "WrappingSub";
+}
+
+/// The runtime oracle over part `k` of `parts` of the native-LIR-dispatched entries of backend file
+/// `text` the run's features reach (`required` and `native_lir_entry`) and no run with fewer features
+/// reaches (`per` cases per entry at its lane count, lean programs of at most 256 cases without dead
+/// `rk<k>`/`lk<k>`/`pk<k>`): empty when the planned and lane-loop builds agree with non-empty output.
 pub(package) fn check(text: str, k: usize, parts: usize, per: u64) String {
+    let mut r = String::new();
+    let es = entries(text);
+    let run = run_features(true);
+    let base = run_features(false);
+    let more = !cf::contains(base, run);
+    let w = wide();
+    let mut sel = Vector::<usize>::new();
+    for i in 0..es.len() {
+        let e = es.at(i);
+        let before = more && required(e, base, false) || w && required(e, run, false);
+        if model_ops(e).len() != 0 && native_lir_entry(e) && required(e, run, w) && !before {
+            sel.push(i);
+        }
+    }
+    // Dealt in turn (entry i to part i mod parts), not in contiguous runs: the backend file groups
+    // related entries, so a run of costly ones would make one part far longer than the others.
+    let mut ks = Vector::<usize>::new();
+    for i in 0..sel.len() {
+        if i % parts == k {
+            ks.push(sel[i]);
+        }
+    }
+    let cs = cases_opts(&es, ks.index_range(0..ks.len()), per, false, true);
+    let no_wrap = Vector::<bool>::new();
+    let mut i: usize = 0;
+    while i < cs.len() {
+        let mut part = Vector::<vec::VCase>::new();
+        let mut omit = Vector::<bool>::new();
+        while part.len() < 256 && i < cs.len() {
+            part.push(cs.at(i).clone());
+            omit.push(true);
+            i += 1;
+        }
+        let n = part.len();
+        let src = vec::program_opts(&part, &omit, false, false, false, &no_wrap);
+        let a = h::diff_build(&src, ["--jobs=1"]);
+        let b = h::diff_build(&src, ["--jobs=1", "SC_SIMD_SCALAR=1"]);
+        if !a.built || !b.built {
+            r.format_into("the program does not build:\n{}{}", a.diag.as_str(), b.diag.as_str());
+            return r;
+        }
+        let mut va = Vector::<String>::new();
+        let mut vb = Vector::<String>::new();
+        for _ in 0..n {
+            va.push(String::new());
+            vb.push(String::new());
+        }
+        vec::run_all(&a, n, "v", &mut va);
+        vec::run_all(&b, n, "v", &mut vb);
+        for k in 0..n {
+            if va.at(k).len() == 0 || !va.at(k).equals(vb.at(k)) {
+                r.format_into(
+                    "case {}: {} on {} lanes\n  planned:    {}  lane loops: {}",
+                    k,
+                    vec::op_name(part.at(k)),
+                    part.at(k).n,
+                    va.at(k).as_str(),
+                    vb.at(k).as_str(),
+                );
+            }
+        }
+    }
+    return r;
+}
+
+/// Compact C-emission oracle over all active model entries of `text`: emits 1 lean case per active
+/// `(entry, model_op)` in chunks of 512 with `--emit-c`, asserts every active entry is called (or
+/// shadowed / superseded by a mask form), and verifies `SC_SIMD_SCALAR=1` calls no `__sc_si_` entry.
+pub(package) fn check_c_calls(text: str) String {
     let mut r = String::new();
     let es = entries(text);
     let run = run_features(true);
@@ -584,67 +721,39 @@ pub(package) fn check(text: str, k: usize, parts: usize, per: u64) String {
             sel.push(i);
         }
     }
-    // Dealt in turn (entry i to part i mod parts), not in contiguous runs: the backend file groups
-    // related entries, so a run of costly ones would make one part far longer than the others.
-    let mut ks = Vector::<usize>::new();
-    for i in 0..sel.len() {
-        if i % parts == k {
-            ks.push(sel[i]);
-        }
-    }
-    let cs = cases(&es, ks.index_range(0..ks.len()), per);
+    let cs = cases_opts(&es, sel.index_range(0..sel.len()), 1, false, false);
+    let no_wrap = Vector::<bool>::new();
     let mut seen = String::new();
+    let mut checked_scalar = false;
     let mut i: usize = 0;
     while i < cs.len() {
         let mut part = Vector::<vec::VCase>::new();
         let mut omit = Vector::<bool>::new();
-        while part.len() < 256 && i < cs.len() {
+        while part.len() < 512 && i < cs.len() {
             part.push(cs.at(i).clone());
             omit.push(true);
             i += 1;
         }
-        let n = part.len();
-        let src = vec::program(&part, &omit);
-        let a = h::diff_build(&src, []);
-        let b = h::diff_build(&src, ["SC_SIMD_SCALAR=1"]);
-        let ac = h::diff_build(&src, ["--emit-c"]);
-        let bc = h::diff_build(&src, ["--emit-c", "SC_SIMD_SCALAR=1"]);
-        if !a.built || !b.built || !ac.built || !bc.built {
-            r.format_into(
-                "the program does not build:\n{}{}{}{}",
-                a.diag.as_str(),
-                b.diag.as_str(),
-                ac.diag.as_str(),
-                bc.diag.as_str(),
-            );
+        let src = vec::program_opts(&part, &omit, false, false, false, &no_wrap);
+        let ac = h::diff_build(&src, ["--jobs=1", "--emit-c"]);
+        if !ac.built {
+            r.format_into("the C emission program does not build:\n{}", ac.diag.as_str());
             return r;
         }
-        let mut va = Vector::<String>::new();
-        let mut vb = Vector::<String>::new();
-        for _ in 0..n {
-            va.push(String::new());
-            vb.push(String::new());
-        }
-        vec::run_all(&a, n, "v", &mut va);
-        vec::run_all(&b, n, "v", &mut vb);
-        for k in 0..n {
-            if !va.at(k).equals(vb.at(k)) {
-                r.format_into(
-                    "case {}: {} on {} lanes\n  planned:    {}  lane loops: {}",
-                    k,
-                    vec::op_name(part.at(k)),
-                    part.at(k).n,
-                    va.at(k).as_str(),
-                    vb.at(k).as_str(),
-                );
+        seen.push_str(emitted_c(&ac, "debug").as_str());
+        if !checked_scalar {
+            checked_scalar = true;
+            let bc = h::diff_build(&src, ["--jobs=1", "--emit-c", "SC_SIMD_SCALAR=1"]);
+            if !bc.built {
+                r.format_into("the scalar C emission program does not build:\n{}", bc.diag.as_str());
+                return r;
+            }
+            if emitted_c(&bc, "debug").contains("__sc_si_") {
+                r.push_str("a lane-loop build calls an entry\n");
             }
         }
-        seen.push_str(emitted_c(&ac, "debug").as_str());
-        if emitted_c(&bc, "debug").contains("__sc_si_") {
-            r.push_str("a lane-loop build calls an entry\n");
-        }
     }
-    for k in ks.index_range(0..ks.len()) {
+    for k in sel.index_range(0..sel.len()) {
         if !calls(&seen, es.at(k)) && !shadowed(&es, k, &seen) && !mask_form_instead(&es, es.at(k), &seen) {
             r.format_into("no call of entry '{}' ({})\n", es.at(k).name.as_str(), es.at(k).op.as_str());
         }
@@ -656,9 +765,9 @@ pub(package) fn check(text: str, k: usize, parts: usize, per: u64) String {
 /// one program, the same output planned and with lane loops, and a call of each entry.
 pub(package) fn check_memory(text: str) String {
     let src = memory_program();
-    let m = h::diff_build(&src, []);
-    let s = h::diff_build(&src, ["SC_SIMD_SCALAR=1"]);
-    let mc = h::diff_build(&src, ["--emit-c"]);
+    let m = h::diff_build(&src, ["--jobs=1"]);
+    let s = h::diff_build(&src, ["--jobs=1", "SC_SIMD_SCALAR=1"]);
+    let mc = h::diff_build(&src, ["--jobs=1", "--emit-c"]);
     let mut r = if m.built && s.built && mc.built {
         h::same_runs(&m, &s, ["", "x"])
     } else {

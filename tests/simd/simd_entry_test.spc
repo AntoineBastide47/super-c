@@ -1,7 +1,7 @@
 // The backend entries against the lane loops (tests/gen/simd_entry.spc): std/simd/backend/wasm.spc on
 // the vector conformance lane (`SC_SIMD_LANE=wasm`), the aarch64 or x86_64 file on such a host; every
-// entry the run's features allow (with `SC_SIMD_FEATURES`, those the baseline does not), in sixteen
-// parts that run in parallel.
+// native-LIR entry the run's features allow in eight parts that run in parallel, plus a compact
+// C-emission check covering every active entry.
 import tests::gen::simd_entry as se;
 import tests::harness as h;
 import tests::cli_harness as cli;
@@ -28,15 +28,14 @@ fn part(k: usize) {
     }
     let text = cli::read_text(backend());
     assert(se::entries(&text).len() > 200, "the backend file parses");
-    let r = se::check(&text, k, 16, 4);
+    let r = se::check(&text, k, 8, 2);
     if r.len() != 0 {
         eprintln("{}", r.as_str());
     }
     assert(r.len() == 0, "an entry differs from its lane loop");
 }
 
-// Each part builds and runs a program per few entries the run's features reach: sixteen parts keep
-// one under its timeout when every x86_64 entry is reached (`x86-64-v4`).
+// Each part builds and runs a lean program of the native-LIR entries the run's features reach.
 @test(timeout = 300)
 fn entries_part_00() {
     part(0);
@@ -78,43 +77,17 @@ fn entries_part_07() {
 }
 
 @test(timeout = 300)
-fn entries_part_08() {
-    part(8);
-}
-
-@test(timeout = 300)
-fn entries_part_09() {
-    part(9);
-}
-
-@test(timeout = 300)
-fn entries_part_10() {
-    part(10);
-}
-
-@test(timeout = 300)
-fn entries_part_11() {
-    part(11);
-}
-
-@test(timeout = 300)
-fn entries_part_12() {
-    part(12);
-}
-
-@test(timeout = 300)
-fn entries_part_13() {
-    part(13);
-}
-
-@test(timeout = 300)
-fn entries_part_14() {
-    part(14);
-}
-
-@test(timeout = 300)
-fn entries_part_15() {
-    part(15);
+fn entries_c_calls() {
+    if backend().len() == 0 {
+        return;
+    }
+    let text = cli::read_text(backend());
+    assert(se::entries(&text).len() > 200, "the backend file parses");
+    let r = se::check_c_calls(&text);
+    if r.len() != 0 {
+        eprintln("{}", r.as_str());
+    }
+    assert(r.len() == 0, "an active entry is not called in planned C or scalar C calls an entry");
 }
 
 @test

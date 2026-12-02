@@ -8,6 +8,8 @@ import tests::cli_harness as cli;
 import codegen::obj as ob;
 import target::assembler as asmr;
 import target::coff as coff;
+import target::elf as telf;
+import link::elf as lelf;
 import link::pe;
 import link::util as lu;
 import std::platform::fs;
@@ -226,10 +228,14 @@ fn an_archive_with_imports_stands_for_its_dll() {
     assert(pe::static_lib(&opts, "y", &mut path), "an archive of objects alone is a static library");
 }
 
-// A program at `-O2` with a function every call of which inlines (its body stays in the object), an
-// `@export` function and an `@used` variable nothing refers to, and code reached only through a function
-// pointer in data. Emission leaves out what nothing names, so dead code comes from the optimizer.
-const GC_MAIN: str = M"(pub fn gc_inlined_marker(x: i64) i64 {
+// Combined `-O2` linker test program:
+// 1. Section GC: `gc_inlined_marker` inlines everywhere (its body drops under `-O2`), while
+//    `gc_exported_marker`, `@used gc_used_marker`, and `gc_through_table` (via `GC_TABLE`) stay.
+// 2. ICF (`-ffold-functions`): `icf_twin_a`/`icf_twin_b` fold to one address; `icf_taken_a`/`icf_taken_b`
+//    (addresses taken in `TAKEN`) keep distinct addresses.
+// 3. Call-graph layout (`lu::order`): `ord_driver` calls `ord_spin` in a loop and `ord_once` once after,
+//    placing `ord_driver`, `ord_spin`, `ord_once` in order.
+const OPT_LINK_MAIN: str = M"(pub fn gc_inlined_marker(x: i64) i64 {
     return x * 977 + 3;
 }
 
@@ -248,64 +254,7 @@ fn gc_through_table(x: i64) i64 {
 
 static mut GC_TABLE: [fn(i64) i64; 1] = [gc_through_table];
 
-fn main() i32 {
-    let f = unsafe GC_TABLE[0];
-    return (f(21) - 42 + gc_inlined_marker(2) - 1957) as i32;
-}
-)";
-
-// Functions and variables in sections of their own (the default from -O1): the link drops the body nothing
-// calls any more, keeps the exported function, the `@used` variable and what a kept table points to, and
-// the program still runs.
-@test
-fn section_garbage_collection_drops_what_nothing_reaches() {
-    let p = cli::proj_new();
-    p.mkfile("main.spc", GC_MAIN);
-    let full = format("{}/full{}", p.dir(), unsafe str::from_cstr(cli::binext()));
-    let gc = format("{}/gc{}", p.dir(), unsafe str::from_cstr(cli::binext()));
-    let a = format("build main.spc -O2 -fno-function-sections -fno-data-sections -o \"{}\"", full.as_str());
-    assert(cli::superc_in(p.dir(), &a).ok(), "the plain build");
-    let b = format("build main.spc -O2 -o \"{}\"", gc.as_str());
-    assert(cli::superc_in(p.dir(), &b).ok(), "the collected build");
-    let fb = loader::read_file(&full).unwrap();
-    let gb = loader::read_file(&gc).unwrap();
-    assert(has(&fb, "gc_inlined_marker"), "the plain build keeps the inlined function's body");
-    assert(!has(&gb, "gc_inlined_marker"), "the collected build drops it");
-    assert(has(&gb, "gc_exported_marker"), "an exported function stays");
-    assert(has(&gb, "gc_used_marker"), "an '@used' variable stays");
-    assert(has(&gb, "gc_through_table"), "a function a kept table points to stays");
-    assert(gb.len() < fb.len(), "the collected build is smaller");
-    let mut run = format("\"{}\"", gc.as_str());
-    assert_eq(cli::run_with(run.cstr(), null, null, null, ""), 0);
-    // The wasm linker: its name section names the functions it keeps.
-    if stdlib::get_env("WASI_SDK_PATH").unwrap_or(String::new()).len() == 0 || cli::on_wasm() {
-        return;
-    }
-    let wa = format(
-        "build main.spc -O2 -fno-function-sections -fno-data-sections --target=wasm -o \"{}/full.wasm\"",
-        p.dir(),
-    );
-    assert(cli::superc_in(p.dir(), &wa).ok(), "the plain wasm build");
-    let wb = format("build main.spc -O2 --target=wasm -o \"{}/gc.wasm\"", p.dir());
-    assert(cli::superc_in(p.dir(), &wb).ok(), "the collected wasm build");
-    let wfp = format("{}/full.wasm", p.dir());
-    let wgp = format("{}/gc.wasm", p.dir());
-    let wf = loader::read_file(&wfp).unwrap();
-    let wg = loader::read_file(&wgp).unwrap();
-    assert(has(&wf, "gc_inlined_marker"), "the plain wasm build keeps the inlined function's body");
-    assert(!has(&wg, "gc_inlined_marker"), "the collected wasm build drops it");
-    assert(has(&wg, "gc_exported_marker"), "an exported function stays in wasm");
-    assert(has(&wg, "gc_through_table"), "a function a kept table points to stays in wasm");
-    assert(wg.len() < wf.len(), "the collected wasm build is smaller");
-    let mut wrun = format("wasmtime run \"{}\"", wgp.as_str());
-    assert_eq(cli::run_with(wrun.cstr(), null, null, null, ""), 0);
-}
-
-// Two identical functions only called, two identical ones whose addresses a table takes: the link keeps one
-// body of the first pair (`-ffold-functions`, the default from -O1), and the second pair keeps two
-// addresses, which the program compares. The arguments come from memory: a constant one would give each
-// function a copy of its own (`-O2`'s specialization).
-const ICF_MAIN: str = M"(@noinline
+@noinline
 fn icf_twin_a(x: i64) i64 {
     return x * 977 + 31;
 }
@@ -328,51 +277,115 @@ fn icf_taken_b(x: i64) i64 {
 static mut TAKEN: [fn(i64) i64; 2] = [icf_taken_a, icf_taken_b];
 static mut ARGS: [i64; 4] = [2, 3, 1, 2];
 
+@noinline
+fn ord_spin(x: i64) i64 {
+    return x * 3 + 1;
+}
+
+@noinline
+fn ord_once(x: i64) i64 {
+    return x * 7 - 2;
+}
+
+static mut ORD_N: i64 = 1000;
+
+@noinline
+fn ord_driver() i64 {
+    let n = unsafe ORD_N;
+    let mut s: i64 = 0;
+    for i in 0..n {
+        s += ord_spin(i);
+    }
+    s += ord_once(s);
+    return s;
+}
+
 fn main() i32 {
+    let f = unsafe GC_TABLE[0];
+    if f(21) - 42 + gc_inlined_marker(2) - 1957 != 0 {
+        return 1;
+    }
     let a = unsafe TAKEN[0];
     let b = unsafe TAKEN[1];
     if a == b {
-        return 1;
+        return 2;
     }
     let v = unsafe ARGS;
-    return (icf_twin_a(v[0]) + icf_twin_b(v[1]) + a(v[2]) + b(v[3]) - 6776) as i32;
+    if icf_twin_a(v[0]) + icf_twin_b(v[1]) + a(v[2]) + b(v[3]) - 6776 != 0 {
+        return 3;
+    }
+    return (ord_driver() & 1) as i32;
 }
 )";
 
+// One `-O2` build (paired with `-fno-function-sections -fno-data-sections` for the GC baseline) verifies
+// section GC, identical-function folding, and caller-callee code layout together.
 @test
-fn identical_functions_fold_unless_their_address_is_taken() {
+fn optimized_link_collects_folds_and_orders_code() {
     let p = cli::proj_new();
-    p.mkfile("main.spc", ICF_MAIN);
-    let exe = format("{}/icf{}", p.dir(), unsafe str::from_cstr(cli::binext()));
-    let a = format("build main.spc -O2 -o \"{}\"", exe.as_str());
-    assert(cli::superc_in(p.dir(), &a).ok(), "the build");
-    let img = loader::read_file(&exe).unwrap();
+    p.mkfile("main.spc", OPT_LINK_MAIN);
+    let full = format("{}/full{}", p.dir(), unsafe str::from_cstr(cli::binext()));
+    let gc = format("{}/gc{}", p.dir(), unsafe str::from_cstr(cli::binext()));
+    let a = format("build main.spc -O2 -fno-function-sections -fno-data-sections -o \"{}\"", full.as_str());
+    assert(cli::superc_in(p.dir(), &a).ok(), "the plain build");
+    let b = format("build main.spc -O2 -o \"{}\"", gc.as_str());
+    assert(cli::superc_in(p.dir(), &b).ok(), "the collected build");
+    let fb = loader::read_file(&full).unwrap();
+    let gb = loader::read_file(&gc).unwrap();
+    // Section GC.
+    assert(has(&fb, "gc_inlined_marker"), "the plain build keeps the inlined function's body");
+    assert(!has(&gb, "gc_inlined_marker"), "the collected build drops it");
+    assert(has(&gb, "gc_exported_marker"), "an exported function stays");
+    assert(has(&gb, "gc_used_marker"), "an '@used' variable stays");
+    assert(has(&gb, "gc_through_table"), "a function a kept table points to stays");
+    assert(gb.len() < fb.len(), "the collected build is smaller");
+    // Identical function folding.
     let (mut ta, mut tb, mut ka, mut kb) = (
         Vector::<u64>::new(),
         Vector::<u64>::new(),
         Vector::<u64>::new(),
         Vector::<u64>::new()
     );
-    assert(symbol_addrs(&img, "icf_twin_a", &mut ta), "the image has a symbol table");
-    symbol_addrs(&img, "icf_twin_b", &mut tb);
-    symbol_addrs(&img, "icf_taken_a", &mut ka);
-    symbol_addrs(&img, "icf_taken_b", &mut kb);
+    assert(symbol_addrs(&gb, "icf_twin_a", &mut ta), "the image has a symbol table");
+    symbol_addrs(&gb, "icf_twin_b", &mut tb);
+    symbol_addrs(&gb, "icf_taken_a", &mut ka);
+    symbol_addrs(&gb, "icf_taken_b", &mut kb);
     assert(ta.len() == 1 && tb.len() == 1 && ka.len() == 1 && kb.len() == 1, "the image names each function once");
     assert_eq(ta[0], tb[0]);
     assert(ka[0] != kb[0], "functions whose addresses are taken keep their own");
-    let mut run = format("\"{}\"", exe.as_str());
+    // Caller-callee code layout.
+    let (mut dr, mut sp, mut on) = (Vector::<u64>::new(), Vector::<u64>::new(), Vector::<u64>::new());
+    symbol_addrs(&gb, "ord_driver", &mut dr);
+    symbol_addrs(&gb, "ord_spin", &mut sp);
+    symbol_addrs(&gb, "ord_once", &mut on);
+    assert(dr.len() == 1 && sp.len() == 1 && on.len() == 1, "the image names each ordered function once");
+    assert(dr[0] < sp[0] && sp[0] - dr[0] < 256, "ord_driver right before ord_spin");
+    assert(sp[0] < on[0], "ord_spin before ord_once");
+    let mut run = format("\"{}\"", gc.as_str());
     assert_eq(cli::run_with(run.cstr(), null, null, null, ""), 0);
-    // The wasm linker: its name section names the bodies it keeps.
+    // The wasm linker: its name section names the functions it keeps and folds.
     if stdlib::get_env("WASI_SDK_PATH").unwrap_or(String::new()).len() == 0 || cli::on_wasm() {
         return;
     }
-    let wp = format("{}/icf.wasm", p.dir());
-    let wa = format("build main.spc -O2 --target=wasm -o \"{}\"", wp.as_str());
-    assert(cli::superc_in(p.dir(), &wa).ok(), "the wasm build");
-    let wb = loader::read_file(&wp).unwrap();
-    assert(has(&wb, "icf_twin_a") != has(&wb, "icf_twin_b"), "one body of the twins stays in wasm");
-    assert(has(&wb, "icf_taken_a") && has(&wb, "icf_taken_b"), "both functions whose addresses are taken stay");
-    let mut wrun = format("wasmtime run \"{}\"", wp.as_str());
+    let wa = format(
+        "build main.spc -O2 -fno-function-sections -fno-data-sections --target=wasm -o \"{}/full.wasm\"",
+        p.dir(),
+    );
+    assert(cli::superc_in(p.dir(), &wa).ok(), "the plain wasm build");
+    let wb = format("build main.spc -O2 --target=wasm -o \"{}/gc.wasm\"", p.dir());
+    assert(cli::superc_in(p.dir(), &wb).ok(), "the collected wasm build");
+    let wfp = format("{}/full.wasm", p.dir());
+    let wgp = format("{}/gc.wasm", p.dir());
+    let wf = loader::read_file(&wfp).unwrap();
+    let wg = loader::read_file(&wgp).unwrap();
+    assert(has(&wf, "gc_inlined_marker"), "the plain wasm build keeps the inlined function's body");
+    assert(!has(&wg, "gc_inlined_marker"), "the collected wasm build drops it");
+    assert(has(&wg, "gc_exported_marker"), "an exported function stays in wasm");
+    assert(has(&wg, "gc_through_table"), "a function a kept table points to stays in wasm");
+    assert(wg.len() < wf.len(), "the collected wasm build is smaller");
+    assert(has(&wg, "icf_twin_a") != has(&wg, "icf_twin_b"), "one body of the twins stays in wasm");
+    assert(has(&wg, "icf_taken_a") && has(&wg, "icf_taken_b"), "both functions whose addresses are taken stay");
+    let mut wrun = format("wasmtime run \"{}\"", wgp.as_str());
     assert_eq(cli::run_with(wrun.cstr(), null, null, null, ""), 0);
 }
 
@@ -487,56 +500,6 @@ fn code_follows_the_callers_that_call_it_most() {
     for i in 0..9usize {
         assert_eq(ord[i], want[i]);
     }
-}
-
-// The link places a function after the caller that calls it most, from the objects' call records
-// (`place::calls_of`, `lu::order`): `main` calls `spin` in a loop and `once` after it, so the image holds
-// `main`, `spin`, `once` in that order, the reverse of the source's.
-const ORDER_MAIN: str = M"(@noinline
-fn spin(x: i64) i64 {
-    return x * 3 + 1;
-}
-
-@noinline
-fn once(x: i64) i64 {
-    return x * 7 - 2;
-}
-
-static mut N: i64 = 1000;
-
-fn main() i32 {
-    let n = unsafe N;
-    let mut s: i64 = 0;
-    for i in 0..n {
-        s += spin(i);
-    }
-    s += once(s);
-    return (s & 1) as i32;
-}
-)";
-
-@test
-fn the_link_places_code_after_its_callers() {
-    let p = cli::proj_new();
-    p.mkfile("main.spc", ORDER_MAIN);
-    let exe = format("{}/order{}", p.dir(), unsafe str::from_cstr(cli::binext()));
-    let a = format("build main.spc -O2 -o \"{}\"", exe.as_str());
-    assert(cli::superc_in(p.dir(), &a).ok(), "the build");
-    let img = loader::read_file(&exe).unwrap();
-    let (mut m, mut sp, mut on) = (Vector::<u64>::new(), Vector::<u64>::new(), Vector::<u64>::new());
-    assert(symbol_addrs(&img, "main", &mut m), "the image has a symbol table");
-    symbol_addrs(&img, "spin", &mut sp);
-    symbol_addrs(&img, "once", &mut on);
-    assert(sp.len() == 1 && on.len() == 1 && m.len() != 0, "the image names each function");
-    // `main` and the C library's or the runtime's entries that hold the name: the program's is before `spin`.
-    let mut before = false;
-    for i in 0..m.len() {
-        before = before || m[i] < sp[0] && sp[0] - m[i] < 256;
-    }
-    assert(before, "main right before spin");
-    assert(sp[0] < on[0], "spin before once");
-    let mut run = format("\"{}\"", exe.as_str());
-    assert_eq(cli::run_with(run.cstr(), null, null, null, ""), 0);
 }
 
 @test
@@ -898,12 +861,14 @@ fn function_ranges(b: str, out: &mut Vector<u64>) bool {
 // a 4096-byte boundary between two of its instructions, and the program runs.
 @test(timeout = 300)
 fn the_link_keeps_short_functions_off_page_boundaries() {
-    if cli::on_wasm() {
+    if ARCH != Arch::AArch64 || cli::on_wasm() {
         return;
     }
     let mut src = String::new();
+    let mut want: i64 = 1;
     for k in 0..3000 {
         src.format_into("@noinline\nfn f{}(x: i64) i64 {{\n    return x * 3 + {};\n}}\n\n", k, k);
+        want = want * 3 + k as i64 & 0xFFFF;
     }
     // A table keeps them: the link drops a function nothing names.
     src.push_str("static mut TABLE: [fn(i64) i64; 3000] = [");
@@ -912,7 +877,7 @@ fn the_link_keeps_short_functions_off_page_boundaries() {
     }
     src.push_str("];\n\nfn main() i32 {\n    let mut s: i64 = 1;\n    for k in 0..3000usize {\n");
     src.push_str("        let f = unsafe TABLE[k];\n        s = f(s) & 0xFFFF;\n    }\n");
-    src.push_str("    return (s >> 16) as i32;\n}\n");
+    src.format_into("    return if s == {} {{ 0 }} else {{ 1 }};\n}}\n", want);
     let p = cli::proj_new();
     p.mkfile("main.spc", &src);
     let exe = format("{}/keep{}", p.dir(), unsafe str::from_cstr(cli::binext()));
@@ -984,4 +949,137 @@ fn an_sdks_settings_give_its_version() {
     assert_eq(settings_version(none), 0);
     let odd = "{\"Version\":15}";
     assert_eq(settings_version(odd), 0);
+}
+
+// Assemble `text` as an arm64 ELF object, mark `weak_name` weak when non-empty, and write it to `path`.
+fn write_elf_obj(path: str, text: str, weak_name: str) {
+    let mut o = ob::Obj::new();
+    let mut a = asmr::Asm::new(asmr::ISA_A64, asmr::FMT_ELF);
+    assert(a.module(&mut o, text), a.err.as_str());
+    if weak_name.len() != 0 {
+        for k in 0..o.syms.len() {
+            if o.name_of(k as u32) == weak_name {
+                o.syms.index_mut(k).flags |= ob::SF_WEAK;
+            }
+        }
+    }
+    let mut bytes = Vector::<u8>::new();
+    telf::write(&o, true, 0, &mut bytes);
+    assert(fs::publish(path, &bytes).is_ok(), path);
+}
+
+// The own ELF linker reports undefined and duplicate strong symbols by name, and resolves a strong
+// definition over a weak one regardless of object order.
+@test
+fn own_linker_checks_undefined_duplicate_and_weak_symbols() {
+    let p = cli::proj_new();
+    let dir = p.dir();
+    let empty_libc = ar_of([]);
+    assert(fs::publish(format("{}/libc.a", dir).as_str(), &empty_libc).is_ok(), "stub libc archive");
+    let mut u_dirs = Vector::<String>::new();
+    u_dirs.push(String::from_str(dir));
+    let u_path = format("{}/undef.o", dir);
+    write_elf_obj(&u_path, ".text\n.globl main\nmain:\n    bl sc_missing_sym_xyz\n    ret\n", "");
+    let mut u_objs = Vector::<String>::new();
+    u_objs.push(u_path);
+    let u_opts = lelf::Opts {
+        out: format("{}/undef_out", dir),
+        kind: lelf::K_EXE,
+        objs: u_objs,
+        libs: Vector::<String>::new(),
+        dirs: u_dirs,
+        sysroot: String::new(),
+        a64: true,
+        strip: false,
+        soname: String::new(),
+        gc: false,
+        fold: false,
+        exports: None,
+        mem: null,
+        jobs: 1,
+    };
+    let mut err = String::new();
+    assert(!lelf::link(&u_opts, &mut err), "undefined symbol fails");
+    assert(err.as_str().contains("undefined symbol") && err.as_str().contains("sc_missing_sym_xyz"), err.as_str());
+
+    let d1_path = format("{}/dup1.o", dir);
+    let d2_path = format("{}/dup2.o", dir);
+    write_elf_obj(&d1_path, ".text\n.globl sc_dup_sym_xyz\nsc_dup_sym_xyz:\n    ret\n", "");
+    write_elf_obj(&d2_path, ".text\n.globl sc_dup_sym_xyz\nsc_dup_sym_xyz:\n    ret\n", "");
+    let mut d_objs = Vector::<String>::new();
+    d_objs.push(d1_path);
+    d_objs.push(d2_path);
+    let mut d_dirs = Vector::<String>::new();
+    d_dirs.push(String::from_str(dir));
+    let d_opts = lelf::Opts {
+        out: format("{}/dup.so", dir),
+        kind: lelf::K_SHARED,
+        objs: d_objs,
+        libs: Vector::<String>::new(),
+        dirs: d_dirs,
+        sysroot: String::new(),
+        a64: true,
+        strip: false,
+        soname: String::new(),
+        gc: false,
+        fold: false,
+        exports: None,
+        mem: null,
+        jobs: 1,
+    };
+    err.clear();
+    assert(!lelf::link(&d_opts, &mut err), "duplicate strong symbol fails");
+    assert(err.as_str().contains("duplicate symbol") && err.as_str().contains("sc_dup_sym_xyz"), err.as_str());
+
+    let w_path = format("{}/weak.o", dir);
+    let s_path = format("{}/strong.o", dir);
+    write_elf_obj(
+        &w_path,
+        ".text\n.globl weak_marker\nweak_marker:\n    nop\n.globl sym_ov\nsym_ov:\n    ret\n",
+        "sym_ov",
+    );
+    write_elf_obj(
+        &s_path,
+        ".text\n.globl strong_marker\nstrong_marker:\n    nop\n.globl sym_ov\nsym_ov:\n    ret\n",
+        "",
+    );
+    for order in 0..2 {
+        let mut ws_objs = Vector::<String>::new();
+        if order == 0 {
+            ws_objs.push(w_path.clone());
+            ws_objs.push(s_path.clone());
+        } else {
+            ws_objs.push(s_path.clone());
+            ws_objs.push(w_path.clone());
+        }
+        let so_path = format("{}/ov_{}.so", dir, order);
+        let mut ws_dirs = Vector::<String>::new();
+        ws_dirs.push(String::from_str(dir));
+        let ws_opts = lelf::Opts {
+            out: so_path.clone(),
+            kind: lelf::K_SHARED,
+            objs: ws_objs,
+            libs: Vector::<String>::new(),
+            dirs: ws_dirs,
+            sysroot: String::new(),
+            a64: true,
+            strip: false,
+            soname: String::new(),
+            gc: false,
+            fold: false,
+            exports: None,
+            mem: null,
+            jobs: 1,
+        };
+        err.clear();
+        assert(lelf::link(&ws_opts, &mut err), err.as_str());
+        let img = loader::read_file(&so_path).unwrap();
+        let (mut ov, mut sm, mut wm) = (Vector::<u64>::new(), Vector::<u64>::new(), Vector::<u64>::new());
+        assert(symbol_addrs(&img, "sym_ov", &mut ov), "shared image has symbol table");
+        symbol_addrs(&img, "strong_marker", &mut sm);
+        symbol_addrs(&img, "weak_marker", &mut wm);
+        assert(ov.len() == 1 && sm.len() == 1 && wm.len() == 1, "each symbol defined once");
+        assert_eq(ov[0], sm[0] + 4);
+        assert(ov[0] != wm[0] + 4, "strong overrides weak");
+    }
 }

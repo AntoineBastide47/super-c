@@ -160,7 +160,7 @@ fn deferred_inference_cases(b: &mut h::ExitBatch) {
 fn tuple_conformances_at_every_arity(b: &mut h::ExitBatch) {
     b.add(
         "an 8-tuple's conformances",
-        "fn eight() (i32, u8, i64, u16, i32, i32, i32, i32) { return 1, 2, 3, 4, 5, 6, 7, 8; }\nfn main() i32 {\n    let t = eight();\n    let u = t.clone();\n    let s = t.fmt();\n    let mut m = Map::<(i32, i32, i32, i32, i32), i32>::new();\n    m.insert((1, 2, 3, 4, 5), 9);\n    let d: (i32, i32, i32, i32, i32, i32) = Default::default();\n    let less = (1, 2, 3, 4, 5) < (1, 2, 3, 4, 6);\n    if t != u || !s.eq_str(\"(1, 2, 3, 4, 5, 6, 7, 8)\") || !less {\n        return 1;\n    }\n    return t.7 + *m.get(&(1, 2, 3, 4, 5)).unwrap() + d.5 - 17;\n}\n",
+        "fn eight() (i32, u8, i64, u16, i32, i32, i32, i32) { return 1, 2, 3, 4, 5, 6, 7, 8; }\nfn main() i32 {\n    let t = eight();\n    let u = t.clone();\n    let s = t.fmt();\n    let mut m = Map::<(i32, i32, i32, i32, i32), i32>::new();\n    m.insert((1, 2, 3, 4, 5), 9);\n    let d: (i32, i32, i32, i32, i32, i32) = Default::default();\n    let less = (1, 2, 3, 4, 5) < (1, 2, 3, 4, 6);\n    let eq_less = (1, 2, 3, 4, 5) < (1, 2, 3, 4, 5);\n    if t != u || !s.eq_str(\"(1, 2, 3, 4, 5, 6, 7, 8)\") || !less || eq_less {\n        return 1;\n    }\n    return t.7 + *m.get(&(1, 2, 3, 4, 5)).unwrap() + d.5 - 17;\n}\n",
         0,
     );
 }

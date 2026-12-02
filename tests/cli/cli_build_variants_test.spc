@@ -6,31 +6,22 @@ import build_system::build as bsys;
 import driver_shim as shim;
 import std::platform::fs;
 
-@test
-fn manifest_test_runs_the_tests_directory() {
-    let p = cli::proj_new();
-    p.mkfile("build.toml", "bin = \"app\"\nroot = \"src/main.spc\"\n");
-    p.mkfile("src/util.spc", "pub fn add(a: i32, b: i32) i32 {\n    return a + b;\n}\n");
-    p.mkfile("src/main.spc", "import util;\n\nfn main() i32 {\n    return util::add(2, 3) - 5;\n}\n");
-    p.mkfile("tests/t.spc", "import util;\n\n@test\nfn adds() {\n    assert_eq(util::add(2, 3), 5);\n}\n");
-    let root = p.dir();
-    // `super-c test` builds the tests/ tree against the src closure and runs it.
-    let r = cli::superc_in(root, "test --quiet");
-    assert(r.ok(), "the manifest test run succeeds");
-    assert(r.out_shows("1 passed, 0 failed"), "the tests/ test ran and passed");
-}
-
 // The shards of `super-c test` balance by tests/durations.tsv: the longest test first, each to the shard
-// with the least recorded time (a: 10 s alone; d, b, c: 8 + 1 + 1 s). --test-record-durations merges the
-// run's times into the file: every test of the suite listed, a name the suite no longer has dropped. A
-// filtered run builds only the files with a match, so it keeps the lines of the other files.
-// --test-durations names another weights file and --test-record-durations=F another output.
+// with the least recorded time (a: 10 s alone; d, b, c: 8 + 1 + 1 s). Also covers `tests/` importing
+// from `src/`. --test-record-durations merges the run's times into the file: every test of the suite
+// listed, a name the suite no longer has dropped. A filtered run builds only the files with a match, so
+// it keeps the lines of the other files. --test-durations names another weights file and
+// --test-record-durations=F another output.
 @test
 fn manifest_test_shards_by_duration() {
     let p = cli::proj_new();
     p.mkfile("build.toml", "bin = \"app\"\nroot = \"src/main.spc\"\n");
-    p.mkfile("src/main.spc", "fn main() i32 {\n    return 0;\n}\n");
-    p.mkfile("tests/t.spc", "@test\nfn a() {}\n@test\nfn b() {}\n@test\nfn c() {}\n@test\nfn d() {}\n");
+    p.mkfile("src/util.spc", "pub fn add(a: i32, b: i32) i32 {\n    return a + b;\n}\n");
+    p.mkfile("src/main.spc", "import util;\n\nfn main() i32 {\n    return util::add(2, 3) - 5;\n}\n");
+    p.mkfile(
+        "tests/t.spc",
+        "import util;\n\n@test\nfn a() {\n    assert_eq(util::add(2, 3), 5);\n}\n@test\nfn b() {}\n@test\nfn c() {}\n@test\nfn d() {}\n",
+    );
     p.mkfile(
         "tests/durations.tsv",
         "# weights\n10.00\ttests::t::a\n1.00\ttests::t::b\n1.00\ttests::t::c\n8.00\ttests::t::d\n3.00\ttests::t::gone\n",
@@ -118,7 +109,7 @@ fn library_build(stat: bool, shared: bool) {
         let leaf = bsys::lib_file("mylib", kind == 1, host);
         let rel = format("build/debug-lib/{}", leaf.as_str());
         assert(r.out_has(format("built {}", rel.as_str()).as_str()) == want, leaf.as_str());
-        assert(cli::read_text(format("{}/{}", root, rel.as_str()).as_str()).len() != 0 == want, "the artifact exists");
+        assert(fs::stat(format("{}/{}", root, rel.as_str()).as_str()).is_ok() == want, "the artifact exists");
     }
     let out = unsafe str::from_cstr(r.out);
     let at = out.find("unused function 'helper'");
@@ -228,7 +219,8 @@ fn failed_emission_keeps_the_tree() {
         "@link(\"m\")\nextern \"C\" {\n    fn abs(x: i32) i32;\n}\n\nfn main() i32 {\n    return unsafe abs(-3);\n}\n",
     );
     let bad = cli::superc_in(root, "build");
-    assert(!bad.ok() && bad.out_has("__ldflags"), "unwritable link flags fail the emission");
+    assert(bad.exit != 0 && bad.out_has("__ldflags"), "unwritable link flags fail the emission");
+    assert(before.len() > 16, "the full object file was read");
     assert(cli::read_text(&c).as_str() == before.as_str(), "the failed emission wrote no object");
 }
 

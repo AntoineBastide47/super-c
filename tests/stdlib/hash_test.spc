@@ -29,6 +29,12 @@ fn tape_of<T: Hash>(v: &T) Vector<u8> {
     return replace(&mut t.bytes, Vector::<u8>::new());
 }
 
+fn digest_of<T: Hash>(v: &T) u64 {
+    let mut h = DefaultHasher::new();
+    v.hash_into(&mut h);
+    return h.finish();
+}
+
 @derive(Hash, Eq)
 struct Point {
     pub x: i32,
@@ -47,7 +53,16 @@ fn integers_feed_their_hash_as_eight_bytes() {
     assert_eq(t.len(), 8);
     assert_eq(*t.at(0), 2u8);
     assert_eq(*t.at(1), 1u8);
-    assert_eq(*t.at(7), 0u8);
+    for i in 2usize..8 {
+        assert_eq(*t.at(i), 0u8);
+    }
+    let neg = tape_of(&-1i32);
+    assert_eq(neg.len(), 8);
+    for i in 0usize..8 {
+        assert_eq(*neg.at(i), 0xFFu8);
+    }
+    assert_eq(digest_of(&0x0102i32), digest_of(&0x0102i32));
+    assert(digest_of(&0x0102i32) != digest_of(&-1i32));
 }
 
 @test
@@ -83,19 +98,52 @@ fn derived_struct_walks_its_fields() {
 fn derived_enum_feeds_tag_then_payload() {
     let d = tape_of(&Shape::Dot);
     assert_eq(d.len(), 8);
+    assert_eq(*d.at(0), 0u8);
     let circle = Shape::Circle(9);
     let c = tape_of(&circle);
     assert_eq(c.len(), 16);
     assert_eq(*c.at(0), 1u8);
     assert_eq(*c.at(8), 9u8);
+    let c0 = Shape::Circle(0);
+    let c10 = Shape::Circle(10);
+    assert(digest_of(&Shape::Dot) != digest_of(&c0));
+    assert(digest_of(&circle) != digest_of(&c10));
 }
 
 @test
 fn options_and_vectors_mark_presence_and_length() {
     let none: Option<u8> = None;
-    assert_eq(tape_of(&none).len(), 1);
+    let tn = tape_of(&none);
+    assert_eq(tn.len(), 1);
+    assert_eq(*tn.at(0), 0u8);
     let some = Option::<u8>::Some(3);
-    assert_eq(tape_of(&some).len(), 9);
+    let ts = tape_of(&some);
+    assert_eq(ts.len(), 9);
+    assert_eq(*ts.at(0), 1u8);
+    assert_eq(*ts.at(1), 3u8);
+    for i in 2usize..9 {
+        assert_eq(*ts.at(i), 0u8);
+    }
+    let some_zero = Option::<u8>::Some(0);
+    let some_four = Option::<u8>::Some(4);
+    let some3 = Option::<u8>::Some(3);
+    assert_eq(digest_of(&some), digest_of(&some3));
+    assert(digest_of(&none) != digest_of(&some_zero));
+    assert(digest_of(&some) != digest_of(&some_four));
+
     let v: Vector<u8> = [1u8, 2u8].into();
-    assert_eq(tape_of(&v).len(), 24);
+    let tv = tape_of(&v);
+    assert_eq(tv.len(), 24);
+    assert_eq(*tv.at(0), 2u8);
+    assert_eq(*tv.at(8), 1u8);
+    assert_eq(*tv.at(16), 2u8);
+    let v_same: Vector<u8> = [1u8, 2u8].into();
+    let v_rev: Vector<u8> = [2u8, 1u8].into();
+    let v_longer: Vector<u8> = [1u8, 2u8, 0u8].into();
+    let v_empty = Vector::<u8>::new();
+    let v_zero: Vector<u8> = [0u8].into();
+    assert_eq(digest_of(&v), digest_of(&v_same));
+    assert(digest_of(&v) != digest_of(&v_rev));
+    assert(digest_of(&v) != digest_of(&v_longer));
+    assert(digest_of(&v_empty) != digest_of(&v_zero));
 }

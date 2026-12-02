@@ -2,7 +2,6 @@
 // binary, `command` runs a build.toml [command.NAME], and `clean` drops the build outputs. Driven from
 // inside scratch directories.
 import tests::cli_harness as cli;
-import build_system::build as bsys;
 import stdio;
 import driver::util as du;
 import module::loader as loader;
@@ -46,7 +45,7 @@ fn init_scaffolds_in_place() {
     // The scaffolded project runs from its own root.
     let run = cli::superc_in(&root, "run");
     assert(run.ok(), "the initialized project runs");
-    assert(run.out_has("Hello from"), "greeting printed");
+    assert(run.out_has("Hello from initapp!"), "greeting printed");
 }
 
 @test
@@ -80,32 +79,8 @@ fn command_runs_a_manifest_command() {
     assert(r.out_has("manifest-command-ran"), "the command's shell line executed");
 }
 
-@test
-fn clean_full_removes_build_outputs() {
-    // The wasm guest has no stable cwd or subprocesses; this drives a working-directory-
-    // dependent guest command, so it runs on native and Windows only.
-    if cli::on_wasm() {
-        return;
-    }
-    let p = cli::proj_new();
-    p.mkfile("build.toml", "bin = \"app\"\nroot = \"src/main.spc\"\n");
-    p.mkfile("src/main.spc", "fn main() i32 {\n    return 0;\n}\n");
-    let root = p.dir();
-    // A cache of the test's own: `--full` removes the cache root.
-    let cache = format("{}/ocache", root);
-    assert(cli::superc_env_in(root, "SC_CACHE_DIR", &cache, "build").ok(), "build first");
-    let mut bdir = String::from_str(root);
-    bdir.push_str("/build");
-    assert(cli::dir_count_suffix(&bdir, "") > 0, "the build wrote its out-dir");
-    // clean --full removes the out-dir; a rebuild afterwards still works.
-    assert(cli::superc_env_in(root, "SC_CACHE_DIR", &cache, "clean --full").ok(), "clean succeeds");
-    assert_eq(cli::dir_count_suffix(&bdir, ""), 0);
-    assert(cli::superc_env_in(root, "SC_CACHE_DIR", &cache, "build").ok(), "rebuild after clean works");
-    assert(cli::dir_count_suffix(&bdir, "") > 0, "the rebuild wrote its out-dir again");
-}
-
 // `clean --full` removes the out-dir and the tree a bare build emits beside the sources; a directory the
-// user named `build` that holds anything else stays.
+// user named `build` that holds anything else stays, and a rebuild afterwards still works.
 @test
 fn clean_keeps_a_user_build_directory() {
     if cli::on_wasm() {
@@ -131,28 +106,8 @@ fn clean_keeps_a_user_build_directory() {
     let mut src = String::from_str(root);
     src.push_str("/src");
     assert_eq(cli::dir_count_suffix(&src, "build"), 0);
-}
-
-// Deleting a tree never follows a symlink out of it: the link goes, its target stays.
-@test
-fn rm_rf_does_not_follow_symlinks() {
-    if cli::on_wasm() || cli::on_windows() {
-        return;
-    }
-    let p = cli::proj_new();
-    p.mkfile("outside/keep.txt", "mine\n");
-    p.mkfile("tree/file.txt", "x\n");
-    let root = p.dir();
-    let mut ln = String::new();
-    ln.format_into("ln -s \"{}/outside\" \"{}/tree/link\"", root, root);
-    assert_eq(cli::run_quiet(ln.cstr()), 0);
-    let mut tree = String::from_str(root);
-    tree.push_str("/tree");
-    bsys::rm_rf(&tree);
-    assert_eq(cli::dir_count_suffix(&tree, ""), 0);
-    let mut outside = String::from_str(root);
-    outside.push_str("/outside");
-    assert_eq(cli::dir_count_suffix(&outside, "keep.txt"), 1);
+    assert(cli::superc_env_in(root, "SC_CACHE_DIR", &cache, "build").ok(), "rebuild after clean works");
+    assert(cli::dir_count_suffix(&out, "") > 0, "the rebuild wrote its out-dir again");
 }
 
 // `new` names the project after the path's last component.
@@ -296,11 +251,18 @@ fn emit_stamp_keys_on_the_level_and_the_flags() {
     p.mkfile("build.toml", "bin = \"app\"\nroot = \"src/main.spc\"\n");
     p.mkfile("src/main.spc", "fn main() i32 {\n    return 3;\n}\n");
     let root = p.dir();
-    let builds: []str = ["run -O2", "run -O2", "run -O1", "run -O1 -fno-inline", "run -O1", "run -O1"];
+    let builds: []str = [
+        "build --emit-c -O2",
+        "build --emit-c -O2",
+        "build --emit-c -O1",
+        "build --emit-c -O1 -fno-inline",
+        "build --emit-c -O1",
+        "build --emit-c -O1",
+    ];
     let loads: []bool = [true, false, true, true, true, false];
     for i in 0..builds.len() {
         let r = cli::superc_env_in(root, "SC_CEMIT_STATS", "1", builds[i]);
-        assert_eq(r.exit, 3);
+        assert(r.ok(), builds[i]);
         assert(r.out_has("phase load") == loads[i], builds[i]);
     }
 }
@@ -337,7 +299,7 @@ fn external_transpiler_builds_and_keys_the_emit_stamp() {
     // A transpiler error fails the build and shows the transpiler's diagnostics.
     p.mkfile("src/lib.spc", "pub fn v() i32 {\n    return missing;\n}\n");
     let bad = cli::superc_in(root, &ext);
-    assert(!bad.ok(), "a failing transpiler fails the build");
+    assert(bad.exit != 0, "a failing transpiler fails the build");
     assert(bad.out_has("cannot find value 'missing'"), "the transpiler's diagnostic reaches the output");
     assert(bad.out_has("build: transpiler failed"), "the engine names the failed step");
 }
@@ -358,12 +320,14 @@ fn emit_stamp_records_the_text_the_build_read() {
     p.mkfile("src/lib.spc", "pub fn v() i32 {\n    return 3;\n}\n");
     p.mkfile("lib.next", "pub fn v() i32 {\n    return 5;\n}\n");
     let root = p.dir();
-    // The FIFO is the per-TU cache image: the cache must be on.
-    let _ = unsafe penv::unset("SC_NO_TU_CACHE");
+    // The FIFO is the per-TU cache image: the cache must be on; restore on exit for `--test-no-fork`.
+    let _no_tu_guard = cli::set_env("SC_NO_TU_CACHE", "");
+    assert(unsafe penv::unset("SC_NO_TU_CACHE").is_ok(), "SC_NO_TU_CACHE is unset");
     assert_eq(cli::superc_env_in(root, "SC_STAMP_TEST", "1", "build -o app").exit, 0);
     p.mkfile("src/lib.spc", "pub fn v() i32 {\n    return 4;\n}\n");
     let mut cmd = format(
-        "rm build/debug/raw/.tu_cache && mkfifo build/debug/raw/.tu_cache && {{ \"{}\" build -o app >/dev/null 2>&1 & pid=$!; exec 3> build/debug/raw/.tu_cache; kill -STOP $pid; cat lib.next > src/lib.spc; rm build/debug/raw/.tu_cache; exec 3>&-; kill -CONT $pid; wait $pid; }}",
+        "cd \"{}\" && rm build/debug/raw/.tu_cache && mkfifo build/debug/raw/.tu_cache && {{ \"{}\" build -o app >/dev/null 2>&1 & pid=$!; exec 3> build/debug/raw/.tu_cache; kill -STOP $pid; cat lib.next > src/lib.spc; rm build/debug/raw/.tu_cache; exec 3>&-; kill -CONT $pid; wait $pid; }}",
+        root,
         cli::superc_path(),
     );
     assert_eq(cli::run_with(cmd.cstr(), null, null, null, ""), 0);

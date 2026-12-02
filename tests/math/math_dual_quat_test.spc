@@ -12,9 +12,7 @@ import std::math::transform as *;
 import std::math::euler as *;
 import std::math::dual_quat as *;
 
-// A linear congruential generator; `frand` divides its 15-bit value by 0x7ffff in f64, converts the
-// quotient to f32 and maps it as `* 2 - 1`. The divisor is 0x7ffff, not 0x7fff, so values lie in
-// [-1, -0.875].
+// A linear congruential generator; `frand` maps its 15-bit value [0, 0x7fff] to [-1, 1].
 struct Rand {
     hold: i32,
 }
@@ -28,7 +26,7 @@ extend Rand {
         return self.hold >> 16 & 0x7fff;
     }
     const fn frand(self: &mut Rand) f32 {
-        return (self.next() as f64 / 0x7ffff as f64) as f32 * 2.0 - 1.0;
+        return (self.next() as f64 / 0x7fff as f64) as f32 * 2.0 - 1.0;
     }
 }
 
@@ -102,8 +100,7 @@ fn inverse_test() {
         let roll = r.frand() * 360.0;
         let rot = yaw_pitch_roll(yaw, pitch, roll);
         let vt = vec3::new(r.frand() * 10.0, r.frand() * 10.0, r.frand() * 10.0);
-        let m = translate(mat4::identity(), vt) * rot;
-        let dq = dualquat::from_real(quat_cast(m));
+        let dq = dualquat::from_orientation_translation(quat_cast(rot), vt);
         let invdq = inverse(dq);
         assert(eps_dq(invdq * dq, id, eps));
         assert(eps_dq(dq * invdq, id, eps));
@@ -112,7 +109,7 @@ fn inverse_test() {
         let y = r.frand();
         let z = r.frand();
         let t = vec3::new(r.frand() * 10.0, r.frand() * 10.0, r.frand() * 10.0);
-        let rq = dualquat::from_orientation_translation(quat::new(w, x, y, z), t);
+        let rq = dualquat::from_orientation_translation(normalize(quat::new(w, x, y, z)), t);
         assert(eps_dq(rq * invdq * dq, rq * dq * invdq, eps));
     }
 }
@@ -207,12 +204,18 @@ fn normalize_divides_by_the_real_length() {
 
 @test
 fn lerp_takes_the_shorter_arc() {
-    let a = DualQuat::<f64>::from_orientation_translation(dquat::identity(), dvec3::new(0.0, 0.0, 0.0));
-    let b = DualQuat::<f64>::from_orientation_translation(dquat::identity(), dvec3::new(2.0, 0.0, 0.0));
+    let qa = angle_axis(0.25f64, normalize(dvec3::new(1.0, 0.5, -0.25)));
+    let qb = angle_axis(1.0f64, normalize(dvec3::new(-0.3, 1.0, 0.4)));
+    let a = DualQuat::<f64>::from_orientation_translation(qa, dvec3::new(0.0, 1.0, -2.0));
+    let b = DualQuat::<f64>::from_orientation_translation(qb, dvec3::new(2.0, -1.0, 4.0));
     let m = lerp(a, b, 0.5);
-    assert(all(epsilon_equal(m * dvec3::zero(), dvec3::new(1.0, 0.0, 0.0), 1e-15f64)));
+    let expected = a * 0.5 + b * 0.5;
+    assert(all(epsilon_equal(m.real, expected.real, 1e-15f64)));
+    assert(all(epsilon_equal(m.dual, expected.dual, 1e-15f64)));
     let m2 = lerp(a, -b, 0.5);
-    assert(m2 == m);
+    assert(all(epsilon_equal(m2.real, m.real, 1e-15f64)));
+    assert(all(epsilon_equal(m2.dual, m.dual, 1e-15f64)));
+    assert(!all(epsilon_equal(m2.real, (a * 0.5 + -b * 0.5).real, 1e-6f64)));
     assert(lerp(a, b, 0.0) == a * 1.0 + b * 0.0);
 }
 

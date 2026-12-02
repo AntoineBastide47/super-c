@@ -6446,6 +6446,13 @@ fn lir_stage(p: &mut loader::Package, o: &mut CemitOut) {
     // An optimizing build optimizes the finished LIR: every constant's data is defined by now.
     if p.lir_opt && p.ok && o.lir.is_some() {
         let mut l = replace(&mut o.lir, Option::<Box<lw::Lower>>::None).unwrap();
+        // `SC_LIR_EVAL=both` verifies and checks the unoptimized LIR against CTFE before optimizing,
+        // so both unoptimized and optimized LIR are checked in one build.
+        if stdlib::env_is("SC_LIR_EVAL", "both") && o.refused.len() == 0 && cbe::lir_requested(p) {
+            if !l.deref_mut().check_all(p) {
+                p.ok = false;
+            }
+        }
         // A module's own assembly may give its symbols what a reference elsewhere cannot carry (a wasm
         // import module): its bodies stay in its object.
         let mut sealed = Vector::<bool>::with_capacity(p.modules.len());

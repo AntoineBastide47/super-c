@@ -4,6 +4,10 @@ import tests::harness as h;
 import tests::cli_harness as cli;
 import module::loader as loader;
 
+// The redundant-cast lint covers reference->pointer coalescing (and its `--fix` auto-removal),
+// every implicit conversion (reference weakening, literal adaptation, null-to-pointer) while staying
+// quiet on unannotated bindings and failed operands, and keeps casts to a type alias while flagging
+// casts to the same underlying type.
 @test
 fn redundant_coalescing_cast_lint_and_fix() {
     let p = cli::proj_new();
@@ -11,21 +15,38 @@ fn redundant_coalescing_cast_lint_and_fix() {
         "main.spc",
         "fn take(p: *mut i32) i32 {\n    return unsafe *p;\n}\n\nfn main() i32 {\n    let mut x = 1;\n    return take((&mut x) as *mut i32) - 1;\n}\n",
     );
+    p.mkfile(
+        "implicits.spc",
+        "fn share(r: &i32) i32 {\n    return *r;\n}\n\nfn sink(v: i64) i64 {\n    return v;\n}\n\nfn psink(p: *mut i32) i32 {\n    return 0;\n}\n\nfn main() i32 {\n    let mut x = 1;\n    let mr: &mut i32 = &mut x;\n    let a = share(mr as &i32);\n    let n: u8 = 3;\n    let b = sink(n as i64);\n    let c = sink(300 as i64);\n    let f = psink(null as *mut i32);\n    let keep = (&mut x) as *mut i32;\n    let g = sink(n.nope() as i64);\n    return (a as i64 + b + c + g) as i32 + f + (keep as usize) as i32 * 0;\n}\n",
+    );
+    p.mkfile(
+        "alias.spc",
+        "type mode = u32;\n\nfn widen(x: u32) mode {\n    return x as mode;\n}\n\nfn same(x: u32) u32 {\n    return x as u32;\n}\n\nfn main() i32 {\n    return (widen(1) + same(1)) as i32 - 2;\n}\n",
+    );
     let root = p.dir();
-    let mut args = String::from_str("lint \"");
-    args.push_str(root);
-    args.push_str("/main.spc\"");
+    let args = format("lint \"{}/main.spc\" \"{}/implicits.spc\" \"{}/alias.spc\"", root, root, root);
     let r = p.run_raw(&args);
+    assert(r.exit != 0);
     assert(r.out_has("unnecessary cast: '&mut i32' converts to '*mut i32' implicitly here"));
+    assert(r.out_has("'&mut i32' converts to '&i32' implicitly here"));
+    assert(r.out_has("'u8' converts to 'i64' implicitly here"));
+    assert(r.out_has("'i32' converts to 'i64' implicitly here"));
+    assert(r.out_has("'null' converts to '*mut i32' implicitly here"));
+    // The unannotated-let cast in `implicits.spc` is load-bearing: quiet.
+    assert(!r.out_has("implicits.spc:21:"));
+    assert(r.out_has("no field or method 'nope' on 'u8'"));
+    assert(!r.out_has("'_' converts"), "a failed operand's cast is not linted");
+    assert(
+        r.out_has("unnecessary cast: the expression already has this type") && r.out_has("alias.spc:8:12"),
+        "the cast to the type itself is reported",
+    );
+    assert(!r.out_has("alias.spc:4:12"), "the cast to the alias is not");
 
-    let mut fargs = String::from_str("lint --fix \"");
-    fargs.push_str(root);
-    fargs.push_str("/main.spc\"");
+    let fargs = format("lint --fix \"{}/main.spc\"", root);
     let fr = p.run_raw(&fargs);
     // Clean after the fix.
     assert(fr.ok());
-    let mut mp = String::from_str(root);
-    mp.push_str("/main.spc");
+    let mp = format("{}/main.spc", root);
     let fixed = loader::read_file(&mp).unwrap();
     assert(fixed.as_str().contains("return take(&mut x) - 1;"));
     assert(!fixed.as_str().contains("as *mut i32"));
@@ -45,31 +66,6 @@ fn lint_without_a_manifest() {
     assert(!r.out_has("build.toml"), "no manifest is read");
 }
 
-// The probe-backed lint covers EVERY implicit conversion, not an enumerated subset: reference
-// weakening, literal adaptation, and null-to-pointer all flag; a cast that picks an unannotated
-// binding's type never does, nor one of an operand whose check failed.
-@test
-fn redundant_cast_lint_covers_all_implicits() {
-    let p = cli::proj_new();
-    p.mkfile(
-        "main.spc",
-        "fn share(r: &i32) i32 {\n    return *r;\n}\n\nfn sink(v: i64) i64 {\n    return v;\n}\n\nfn psink(p: *mut i32) i32 {\n    return 0;\n}\n\nfn main() i32 {\n    let mut x = 1;\n    let mr: &mut i32 = &mut x;\n    let a = share(mr as &i32);\n    let n: u8 = 3;\n    let b = sink(n as i64);\n    let c = sink(300 as i64);\n    let f = psink(null as *mut i32);\n    let keep = (&mut x) as *mut i32;\n    let g = sink(n.nope() as i64);\n    return (a as i64 + b + c + g) as i32 + f + (keep as usize) as i32 * 0;\n}\n",
-    );
-    let root = p.dir();
-    let mut args = String::from_str("lint \"");
-    args.push_str(root);
-    args.push_str("/main.spc\"");
-    let r = p.run_raw(&args);
-    assert(r.out_has("'&mut i32' converts to '&i32' implicitly here"));
-    assert(r.out_has("'u8' converts to 'i64' implicitly here"));
-    assert(r.out_has("'i32' converts to 'i64' implicitly here"));
-    assert(r.out_has("'null' converts to '*mut i32' implicitly here"));
-    // The unannotated-let cast is load-bearing: quiet.
-    assert(!r.out_has("'&mut i32' converts to '*mut i32'"));
-    assert(r.out_has("no field or method 'nope' on 'u8'"));
-    assert(!r.out_has("'_' converts"), "a failed operand's cast is not linted");
-}
-
 // `--const`: the deep (all-paths) CTFE scan flags functions provably evaluable at compile
 // time: through branches, matches, loops and statically-resolved method calls, and stays silent
 // on extern calls (also in a loop body), recursion, `@no_const` functions, declared `const fn`s,
@@ -81,7 +77,7 @@ fn const_suggestion_lint() {
     let p = cli::proj_new();
     p.mkfile(
         "main.spc",
-        "struct P {\n    pub x: i32,\n}\n\nextend P {\n    fn norm(self: Self) i32 {\n        if self.x < 0 {\n            return -self.x;\n        }\n        return self.x;\n    }\n}\n\nfn branchy(a: i32) i32 {\n    if a > 10 {\n        return a - 10;\n    }\n    return 10 - a;\n}\n\nfn use_method(p: P) i32 {\n    return p.norm();\n}\n\nconst fn already(a: i32) i32 {\n    return a + 1;\n}\n\nfn looping(n: i32) i32 {\n    let mut s = 0;\n    for i in 0..n {\n        s = s + i;\n    }\n    while s > 100 {\n        s = s - 1;\n        if s == 50 {\n            break;\n        }\n    }\n    return s;\n}\n\nfn loop_prints(n: i32) i32 {\n    for i in 0..n {\n        println(\"{}\", i);\n    }\n    return n;\n}\n\nfn prints(a: i32) i32 {\n    println(\"{}\", a);\n    return a;\n}\n\nfn rec(n: i32) i32 {\n    if n <= 1 {\n        return 1;\n    }\n    return n * rec(n - 1);\n}\n\n@no_const\nfn tagged(a: i32) i32 {\n    return a + 1;\n}\n\nfn gated() i32 {\n    if LOCKDEP {\n        return 1;\n    }\n    return 0;\n}\n\n@platform(linux)\nfn stub() i32 {\n    return 1;\n}\n\n@platform(macos | ios | windows | android | wasm)\nfn stub() i32 {\n    return 1;\n}\n\nfn calls_stub() i32 {\n    return stub();\n}\n\nfn main() i32 {\n    let p = P { x: 3 };\n    return branchy(4) + use_method(p) + already(1) + looping(2) + loop_prints(0) + prints(0) + rec(2) + tagged(0) + gated() + calls_stub() - 23;\n}\n",
+        "struct P {\n    pub x: i32,\n}\n\nextend P {\n    fn norm(self: Self) i32 {\n        if self.x < 0 {\n            return -self.x;\n        }\n        return self.x;\n    }\n}\n\nfn branchy(a: i32) i32 {\n    if a > 10 {\n        return a - 10;\n    }\n    return 10 - a;\n}\n\nfn classify(n: i32) i32 {\n    return switch n {\n        0 => 10,\n        1..=5 => 20,\n        _ => 0,\n    };\n}\n\nfn use_method(p: P) i32 {\n    return p.norm();\n}\n\nconst fn already(a: i32) i32 {\n    return a + 1;\n}\n\nfn looping(n: i32) i32 {\n    let mut s = 0;\n    for i in 0..n {\n        s = s + i;\n    }\n    while s > 100 {\n        s = s - 1;\n        if s == 50 {\n            break;\n        }\n    }\n    return s;\n}\n\nfn loop_prints(n: i32) i32 {\n    for i in 0..n {\n        println(\"{}\", i);\n    }\n    return n;\n}\n\nfn prints(a: i32) i32 {\n    println(\"{}\", a);\n    return a;\n}\n\nfn rec(n: i32) i32 {\n    if n <= 1 {\n        return 1;\n    }\n    return n * rec(n - 1);\n}\n\n@no_const\nfn tagged(a: i32) i32 {\n    return a + 1;\n}\n\nfn gated() i32 {\n    if LOCKDEP {\n        return 1;\n    }\n    return 0;\n}\n\n@platform(linux)\nfn stub() i32 {\n    return 1;\n}\n\n@platform(macos | ios | windows | android | wasm)\nfn stub() i32 {\n    return 1;\n}\n\nfn calls_stub() i32 {\n    return stub();\n}\n\nfn main() i32 {\n    let p = P { x: 3 };\n    return branchy(4) + classify(1) + use_method(p) + already(1) + looping(2) + loop_prints(0) + prints(0) + rec(2) + tagged(0) + gated() + calls_stub() - 43;\n}\n",
     );
     let root = p.dir();
     let mut args = String::from_str("lint --const \"");
@@ -92,6 +88,7 @@ fn const_suggestion_lint() {
     assert(r.exit != 0);
     assert(r.out_has("function 'norm' can be declared 'const fn'"));
     assert(r.out_has("function 'branchy' can be declared 'const fn'"));
+    assert(r.out_has("function 'classify' can be declared 'const fn'"), "the scan sees through the switch");
     assert(r.out_has("function 'use_method' can be declared 'const fn'"));
     assert(!r.out_has("'already'"));
     assert(r.out_has("function 'looping' can be declared 'const fn'"));
@@ -121,6 +118,7 @@ fn const_suggestion_lint() {
     mp.push_str("/main.spc");
     let fixed = loader::read_file(&mp).unwrap();
     assert(fixed.as_str().contains("const fn branchy"));
+    assert(fixed.as_str().contains("const fn classify"));
     assert(fixed.as_str().contains("const fn use_method"));
     // Extend member.
     assert(fixed.as_str().contains("const fn norm"));
@@ -135,7 +133,8 @@ fn const_suggestion_lint() {
 
 // Ownership is DERIVED for structs and enums (their members' frees are synthesized), so plain
 // aggregates lint clean, but a UNION cannot derive (only the author knows the active member):
-// an owning union without an explicit Free impl is an error, with no machine fix.
+// an owning union without an explicit Free impl is an error, with no machine fix, including through
+// nested generic instances (`W<W<String>>`).
 @test
 fn union_free_lint() {
     let p = cli::proj_new();
@@ -143,10 +142,12 @@ fn union_free_lint() {
         "main.spc",
         "struct Derived {\n    pub s: String,\n}\n\nunion Bad {\n    pub s: String,\n    pub n: u64,\n}\n\nunion Good {\n    pub s: String,\n    pub n: u64,\n}\n\nextend Good as Free {\n    pub fn free(self: &mut Good) {\n        unsafe self.s.free();\n    }\n}\n\nfn main() i32 {\n    let d = Derived { s: String::from_str(\"x\") };\n    let b = Bad { n: 3u64 };\n    let g = Good { s: String::from_str(\"y\") };\n    let k = d.s.len() + unsafe b.n as usize + unsafe g.s.len();\n    return (k - 5) as i32;\n}\n",
     );
+    p.mkfile(
+        "nested.spc",
+        "struct W<T> {\n    pub x: T,\n}\n\nunion Deep {\n    pub a: W<W<String>>,\n    pub n: u64,\n}\n\nunion Flat {\n    pub a: W<String>,\n    pub n: u64,\n}\n\nfn main() i32 {\n    let d = Deep { n: 1u64 };\n    let f = Flat { n: 1u64 };\n    return (unsafe d.n + unsafe f.n) as i32 - 2;\n}\n",
+    );
     let root = p.dir();
-    let mut dargs = String::from_str("lint \"");
-    dargs.push_str(root);
-    dargs.push_str("/main.spc\"");
+    let dargs = format("lint \"{}/main.spc\" \"{}/nested.spc\"", root, root);
     let d = p.run_raw(&dargs);
     assert(d.exit != 0);
     assert(d.out_has("union 'Bad' has owning fields ('s') but no 'free'"));
@@ -154,30 +155,14 @@ fn union_free_lint() {
     assert(!d.out_has("'Derived'"));
     // Explicit impl satisfies the rule.
     assert(!d.out_has("union 'Good'"));
-}
-
-// Ownership derives through nested instances of one generic declaration: `W<W<String>>` owns
-// exactly as `W<String>` does, so both unions are flagged.
-@test
-fn union_free_lint_nested_instance() {
-    let p = cli::proj_new();
-    p.mkfile(
-        "main.spc",
-        "struct W<T> {\n    pub x: T,\n}\n\nunion Deep {\n    pub a: W<W<String>>,\n    pub n: u64,\n}\n\nunion Flat {\n    pub a: W<String>,\n    pub n: u64,\n}\n\nfn main() i32 {\n    let d = Deep { n: 1u64 };\n    let f = Flat { n: 1u64 };\n    return (unsafe d.n + unsafe f.n) as i32 - 2;\n}\n",
-    );
-    let root = p.dir();
-    let mut dargs = String::from_str("lint \"");
-    dargs.push_str(root);
-    dargs.push_str("/main.spc\"");
-    let d = p.run_raw(&dargs);
     assert(d.out_has("union 'Deep' has owning fields ('a') but no 'free'"));
     assert(d.out_has("union 'Flat' has owning fields ('a') but no 'free'"));
 }
 
-// The local-analysis lints: unnecessary `mut`, back-to-back dead stores, unused loop labels,
-// unreachable statements after a diverging one, unreachable arms after a catch-all, and the
-// cancelling `*&` / `&*` operator pairs. `--fix` deletes `mut ` and the operator pairs; the
-// report-only findings survive the fix pass.
+// The local-analysis lints: unnecessary `mut` (including tuple-let elements), back-to-back dead
+// stores, unused loop labels, unreachable statements after diverging `return`/`if`/`loop`,
+// unreachable arms after a catch-all, and the cancelling `*&` / `&*` operator pairs. `--fix`
+// deletes `mut ` and the operator pairs; the report-only findings survive the fix pass.
 @test
 fn local_analysis_lints() {
     let p = cli::proj_new();
@@ -185,10 +170,43 @@ fn local_analysis_lints() {
         "main.spc",
         "enum E {\n    A(i32),\n    B,\n}\n\nfn muts(a: i32) i32 {\n    let mut kept = a;\n    kept = kept + 1;\n    let mut extra = a;\n    return kept + extra;\n}\n\nfn stores(a: i32) i32 {\n    let mut v = a;\n    v = 7;\n    return v;\n}\n\nfn labeled(n: i32) i32 {\n    let mut s = 0;\n    'outer: for i in 0..n {\n        s = s + i;\n    }\n    'used: for i in 0..n {\n        if i == 1 {\n            break 'used;\n        }\n        s = s + i;\n    }\n    return s;\n}\n\nfn unreach(a: i32) i32 {\n    let mut s = a;\n    if a > 0 {\n        return s;\n        s = 0;\n    }\n    return -s;\n}\n\nfn arms(e: E) i32 {\n    return switch e {\n        _ => {\n            0\n        },\n        B => {\n            1\n        },\n    };\n}\n\nfn derefs(a: i32) i32 {\n    let r = &a;\n    let b = *&a;\n    let c = &*r;\n    return b + *c;\n}\n\nfn aliased(a: i32) i32 {\n    let mut w = a;\n    w = 2;\n    let r = &w;\n    let mut z = a;\n    z = 4;\n    let f = |q: i32, y: i32| q + z;\n    let mut s = 0;\n    'w: while s < 100 {\n        s = s + 1;\n        'inner: while s < 50 {\n            continue 'w;\n        }\n    }\n    return *r + f(1, 2) + s;\n}\n\nfn main() i32 {\n    let e = E::A(2);\n    return muts(1) + stores(2) + labeled(3) + unreach(4) + arms(e) + derefs(5) + aliased(1) - 30;\n}\n",
     );
+    p.mkfile(
+        "unreach.spc",
+        M"(fn a(x: i32) i32 {
+    if x > 0 {
+        return 1;
+    } else {
+        return 2;
+    }
+    return 3;
+}
+fn b() i32 {
+    loop {
+        a(1);
+    }
+    return 4;
+}
+fn c() i32 {
+    let mut n = 0;
+    loop {
+        n = n + 1;
+        if n > 2 {
+            break;
+        }
+    }
+    return n;
+}
+fn main() i32 {
+    return a(1) + b() + c();
+}
+)",
+    );
+    p.mkfile(
+        "tuple.spc",
+        "fn f() (i32, i32) {\n    return (1, 2);\n}\n\nfn main() i32 {\n    let (mut ta, mut tb) = f();\n    ta += 1;\n    return ta + tb - 4;\n}\n",
+    );
     let root = p.dir();
-    let mut args = String::from_str("lint \"");
-    args.push_str(root);
-    args.push_str("/main.spc\"");
+    let args = format("lint \"{}/main.spc\" \"{}/unreach.spc\" \"{}/tuple.spc\"", root, root, root);
     let r = p.run_raw(&args);
     assert(r.exit != 0);
     assert(r.out_has("'extra' does not need to be mutable"));
@@ -208,14 +226,19 @@ fn local_analysis_lints() {
     assert(r.out_has("unreachable arm: a previous arm matches every value"));
     assert(r.out_has("unnecessary '*&': the expression can be used directly"));
     assert(r.out_has("unnecessary '&*': the reference can be used directly"));
+    assert(r.out_has("unreach.spc:7:5"), "the statement after the diverging `if` is reported");
+    assert(r.out_has("unreach.spc:13:5"), "the statement after the endless `loop` is reported");
+    assert(!r.out_has("unreach.spc:23:5"), "the statement after a loop with a `break` is not");
+    assert(r.out_has("'tb' does not need to be mutable"));
+    assert(!r.out_has("'ta' does not need"));
 
-    let mut fargs = String::from_str("lint --fix \"");
-    fargs.push_str(root);
-    fargs.push_str("/main.spc\"");
+    let fargs = format("lint --fix \"{}/main.spc\"", root);
     // Report-only findings remain, so the final pass still exits 1.
-    p.run_raw(&fargs);
-    let mut mp = String::from_str(root);
-    mp.push_str("/main.spc");
+    let fr = p.run_raw(&fargs);
+    assert(fr.exit != 0, "report-only findings survive --fix");
+    assert(fr.out_has("unreachable statement"), "report-only findings are still reported");
+    assert(!fr.out_has("'extra' does not need"), "the fixed mut warning is gone");
+    let mp = format("{}/main.spc", root);
     let fixed = loader::read_file(&mp).unwrap();
     // Mut dropped.
     assert(fixed.as_str().contains("let extra = a;"));
@@ -275,23 +298,6 @@ fn lint_resolves_a_standalone_program_beside_itself() {
     assert_eq(rd.exit, 0);
 }
 
-// Char-range patterns compare decoded code points: two ranges of different non-ASCII chars that
-// share a UTF-8 lead byte are disjoint, so neither arm is reported unreachable.
-@test
-fn non_ascii_char_ranges_are_disjoint() {
-    let p = cli::proj_new();
-    p.mkfile(
-        "main.spc",
-        "fn cls(c: char) i32 {\n    return switch c {\n        'à'..='ÿ' => 1,\n        'À'..='Ö' => 2,\n        _ => 3,\n    };\n}\n\nfn main() i32 {\n    return cls('a') - 3;\n}\n",
-    );
-    let mut args = String::from_str("lint \"");
-    args.push_str(p.dir());
-    args.push_str("/main.spc\"");
-    let r = p.run_raw(&args);
-    assert(!r.out_has("unreachable arm"));
-    assert_eq(r.exit, 0);
-}
-
 // A glob import re-exports its module's names: unused, it is reported only in a module nothing imports.
 @test
 fn glob_imports_re_export() {
@@ -333,7 +339,10 @@ fn driver_lints() {
     let mut fargs = String::from_str("lint --fix \"");
     fargs.push_str(root);
     fargs.push_str("/main.spc\"");
-    p.run_raw(&fargs);
+    let fr = p.run_raw(&fargs);
+    assert(fr.exit != 0, "report-only findings survive --fix");
+    assert(!fr.out_has("unused import 'stdio'"), "the unused import warning is gone");
+    assert(fr.out_has("field 'ghost' is never read"), "report-only findings remain");
     let mut mp = String::from_str(root);
     mp.push_str("/main.spc");
     let fixed = loader::read_file(&mp).unwrap();
@@ -363,33 +372,19 @@ fn always_panics_lint() {
     p.expect_batch(c);
     let root = p.dir();
     p.mkfile("main.spc", at);
-    let mut args = String::from_str("lint \"");
-    args.push_str(root);
-    args.push_str("/main.spc\"");
-    let r = p.run_raw(&args);
-    assert(r.exit != 0, "the lint fails on a provable panic");
-    assert(r.out_has("error: this statement always panics at runtime"), "and names it");
-
     // UB through folded locals errors too (its own wording: UB is not a panic).
     p.mkfile("ub.spc", "fn main() i32 {\n    let z = 0;\n    let q = 1 / z;\n    return q;\n}\n");
-    let mut uargs = String::from_str("lint \"");
-    uargs.push_str(root);
-    uargs.push_str("/ub.spc\"");
-    let u = p.run_raw(&uargs);
-    assert(u.exit != 0, "the lint fails on a provable division by zero");
-    assert(u.out_has("error: this statement is undefined behavior when executed: division by zero"), "and names it");
-
     // Silent: an explicit panic helper (intent), a runtime-dependent index, and a guard that folds false.
     p.mkfile(
         "quiet.spc",
         "fn die(msg: str) {\n    panic(msg);\n}\n\nfn with_param(i: usize) i32 {\n    let a = [1, 2, 3];\n    return unsafe a[i];\n}\n\nfn main() i32 {\n    let ok = [1, 2, 3];\n    let v = ok[1];\n    if v > 5 {\n        die(\"big\");\n    }\n    return with_param(0) + v;\n}\n",
     );
-    let mut qargs = String::from_str("lint \"");
-    qargs.push_str(root);
-    qargs.push_str("/quiet.spc\"");
-    let q = p.run_raw(&qargs);
-    assert_eq(q.exit, 0);
-    assert(!q.out_has("always panics"), "intent, run-time indexes and folded guards are silent");
+    let args = format("lint \"{}/main.spc\" \"{}/ub.spc\" \"{}/quiet.spc\"", root, root, root);
+    let r = p.run_raw(&args);
+    assert(r.exit != 0, "the lint fails on provable panic and UB");
+    assert(r.out_has("error: this statement always panics at runtime"), "and names the panic");
+    assert(r.out_has("error: this statement is undefined behavior when executed: division by zero"), "and names the UB");
+    assert(!r.out_has("quiet.spc"), "intent, run-time indexes and folded guards are silent");
 
     // Silent: a vector load through a slice built from a pointer parameter and a constant length (the
     // probe has no value of the pointer).
@@ -699,50 +694,42 @@ fn constant_traps_at_the_operation() {
     assert(p.compile("dead.spc").ok(), "a branch a closed guard removes does not trap");
 }
 
-// A private associated function reached only through a type path (`S::helper(..)`) is resolved by
-// the type checker, not the resolver: the unused-item lint must read the post-typecheck item edges,
-// or it reports the function unused.
+// Clean single-file lint regressions batched into one multi-file `super-c lint` invocation:
+// - disjoint non-ASCII char ranges sharing a UTF-8 lead byte
+// - private associated function reached via type path (`S::helper(..)`)
+// - spec function named by `@counter("name")`
+// - leading turbofish call at body-arena id 0 (four root files)
+// - explicit import of a prelude module (`import std::vector;`)
+// - import used only inside an `@arch`-gated item
+// - constant evaluation reading foreign provisional operator parameter types
 @test
-fn type_path_call_marks_a_private_associated_function_used() {
-    // The wasm guest has no stable cwd or subprocesses; this drives a working-directory-
-    // dependent guest command, so it runs on native and Windows only.
-    if cli::on_wasm() {
-        return;
-    }
+fn clean_lint_regressions() {
     let p = cli::proj_new();
+    let root = p.dir();
     p.mkfile(
-        "solo.spc",
+        "char_ranges.spc",
+        "fn cls(c: char) i32 {\n    return switch c {\n        'à'..='ÿ' => 1,\n        'À'..='Ö' => 2,\n        _ => 3,\n    };\n}\n\nfn main() i32 {\n    return cls('a') - 3;\n}\n",
+    );
+    p.mkfile(
+        "type_path.spc",
         "struct S {\n    pub v: i32,\n}\n\nextend S {\n    fn helper(v: i32) i32 {\n        return v + 1;\n    }\n\n    pub fn run(self: &S) i32 {\n        return S::helper(self.v);\n    }\n}\n\nfn main() i32 {\n    let s = S { v: 1 };\n    return s.run() - 2;\n}\n",
     );
-    let root = p.dir();
-    let r = cli::superc_in(root, "lint solo.spc");
-    assert(r.ok(), "a private associated function called through a type path is used");
-}
-
-// A spec function an `@counter("name")` attribute names is the counter's guard, which the prover reads:
-// the unused-item lint counts it as used.
-@test
-fn a_counter_guard_is_used() {
-    let p = cli::proj_new();
     p.mkfile(
         "ctr.spc",
         "struct Blk {\n    @counter(\"blk_guard\")\n    n: usize,\n}\n\nspec fn blk_guard(p: *mut Blk) bool {\n    return Global::owns(p, sizeof(Blk), alignof(Blk));\n}\n\nfn main() i32 {\n    let b = Blk { n: 1 };\n    return b.n as i32 - 1;\n}\n",
     );
-    // An absolute path: the wasm lane's guest has no working directory.
-    let r = cli::superc_in(p.dir(), format("lint {}/ctr.spc", p.dir()).as_str());
-    if !r.ok() {
-        r.show();
-    }
-    assert(!r.out_has("unused function 'blk_guard'"), "the guard is used");
-    assert(r.ok(), "no other warning");
-}
-
-// A reference that is the first node of a module's first releasable body (a leading turbofish
-// callee) sits at body-arena id 0, a real node: the item edges must keep it, or the unused-item
-// lint reports the generic function unused.
-@test
-fn leading_turbofish_call_marks_a_generic_function_used() {
-    let p = cli::proj_new();
+    p.mkfile(
+        "prelude_imp.spc",
+        "import std::vector;\n\nfn main() i32 {\n    let v = vector::Vector::<i32>::new();\n    let w: Vector<i32> = v;\n    return w.len() as i32;\n}\n",
+    );
+    p.mkfile(
+        "arch_imp.spc",
+        "import string as cstring;\n\n@arch(wasm32)\nfn len_of(s: str) usize {\n    return unsafe cstring::strlen(s.ptr() as *const char);\n}\n\n@arch(x86_64 | aarch64)\nfn len_of(s: str) usize {\n    return s.len();\n}\n\nfn main() i32 {\n    return len_of(\"ab\") as i32 - 2;\n}\n",
+    );
+    p.mkfile(
+        "const_op.spc",
+        "import std::math::scalar as *;\nconst fn twice<T: Scalar>(a: T) T { return a + a; }\nconst X: f32 = twice(1.5);\nfn main() i32 {\n    return (X != 3.0) as i32;\n}\n",
+    );
     let g = "fn g<T>(x: T) T {\n    return x;\n}\n\n";
     let mains = [
         "fn main() i32 {\n    g::<i32>(1);\n    return 0;\n}\n",
@@ -750,58 +737,31 @@ fn leading_turbofish_call_marks_a_generic_function_used() {
         "fn main() i32 {\n    return (g::<i32>(1)) - 1;\n}\n",
         "fn k() i32 {\n    return g::<i32>(1);\n}\n\nfn main() i32 {\n    return k() - 1;\n}\n",
     ];
-    // One lint run over a file per form: each file is a root of its own, its first body at id 0.
-    let mut args = String::from_str("lint");
+    let mut args = format(
+        "lint \"{}/char_ranges.spc\" \"{}/type_path.spc\" \"{}/ctr.spc\" \"{}/prelude_imp.spc\" \"{}/arch_imp.spc\" \"{}/const_op.spc\"",
+        root,
+        root,
+        root,
+        root,
+        root,
+        root,
+    );
     for k in 0..4usize {
         let name = format("m{}.spc", k);
         let mut src = String::from_str(g);
         src.push_str(unsafe mains[k]);
         p.mkfile(&name, &src);
-        args.format_into(" \"{}/{}\"", p.dir(), name.as_str());
+        args.format_into(" \"{}/{}\"", root, name.as_str());
     }
     let r = p.run_raw(&args);
-    if r.out_has("unused function 'g'") || r.exit != 0 {
+    if !r.ok() {
         r.show();
     }
-    assert(!r.out_has("unused function 'g'"), "a leading turbofish call uses the generic function");
+    assert(!r.out_has("unreachable arm"), "non-ASCII char ranges are disjoint");
+    assert(!r.out_has("unused function"), "type-path, counter-guard, and turbofish targets are used");
+    assert(!r.out_has("mismatched types"), "explicit prelude import matches prelude types");
+    assert(!r.out_has("unused import"), "arch-gated item uses its import");
     assert_eq(r.exit, 0);
-}
-
-// A cast to a type alias is not unnecessary: the alias may name another type on another target (`mode_t`
-// is `u16` on macOS, `u32` on Linux). A cast to the type itself is.
-@test
-fn a_cast_to_an_alias_is_kept() {
-    let p = cli::proj_new();
-    p.mkfile(
-        "main.spc",
-        "type mode = u32;\n\nfn widen(x: u32) mode {\n    return x as mode;\n}\n\nfn same(x: u32) u32 {\n    return x as u32;\n}\n\nfn main() i32 {\n    return (widen(1) + same(1)) as i32 - 2;\n}\n",
-    );
-    let r = p.run_raw(format("lint \"{}/main.spc\"", p.dir()).as_str());
-    assert(r.out_has("main.spc:8:12"), "the cast to the type itself is reported");
-    assert(!r.out_has("main.spc:4:12"), "the cast to the alias is not");
-}
-
-// The const-suggestion lint (`lint --const`) proves whether a function is fully compile-time
-// evaluable. Its deep effect scan recurses into `switch`/`match` arms and their patterns, so a
-// const-foldable function built around a switch exercises that scan.
-@test
-fn const_suggestion_scans_a_switch() {
-    // The wasm guest has no stable cwd or subprocesses; this drives a working-directory-
-    // dependent guest command, so it runs on native and Windows only.
-    if cli::on_wasm() {
-        return;
-    }
-    let p = cli::proj_new();
-    // `classify` is scanned through its switch arms and patterns; `dbl` is a straight-line
-    // const-eligible function the lint flags, proving the sweep ran.
-    p.mkfile(
-        "solo.spc",
-        "fn classify(n: i32) i32 {\n    return switch n {\n        0 => 10,\n        1..=5 => 20,\n        _ => 0,\n    };\n}\nfn dbl(n: i32) i32 {\n    return n * 2;\n}\nfn main() i32 { return classify(1) + dbl(0) - 20; }\n",
-    );
-    let root = p.dir();
-    let r = cli::superc_in(root, "lint --const solo.spc");
-    assert(r.out_shows("function 'dbl' can be declared 'const fn'"), "the sweep ran");
-    assert(r.out_shows("function 'classify' can be declared 'const fn'"), "the scan sees through the switch");
 }
 
 // A closed `if`/`while` condition the engine folds is always true or false: the warning names
@@ -866,70 +826,6 @@ fn main() i32 {
     assert(run.ok(), "the folded program compiles");
 }
 
-// Code after a statement that never completes is unreachable: a `return`, an `if` whose two
-// branches both return, and a `loop` no `break` leaves; a `loop` with a `break` is not.
-@test
-fn unreachable_code_lint() {
-    let p = cli::proj_new();
-    p.mkfile(
-        "main.spc",
-        M"(fn a(x: i32) i32 {
-    if x > 0 {
-        return 1;
-    } else {
-        return 2;
-    }
-    return 3;
-}
-fn b() i32 {
-    loop {
-        a(1);
-    }
-    return 4;
-}
-fn c() i32 {
-    let mut n = 0;
-    loop {
-        n = n + 1;
-        if n > 2 {
-            break;
-        }
-    }
-    return n;
-}
-fn main() i32 {
-    return a(1) + b() + c();
-}
-)",
-    );
-    let root = p.dir();
-    let mut args = String::from_str("lint \"");
-    args.push_str(root);
-    args.push_str("/main.spc\"");
-    let r = p.run_raw(&args);
-    assert(r.out_has("main.spc:7:5"), "the statement after the diverging `if` is reported");
-    assert(r.out_has("main.spc:13:5"), "the statement after the endless `loop` is reported");
-    assert(!r.out_has("main.spc:23:5"), "the statement after a loop with a `break` is not");
-}
-
-// A `mut` on one tuple-let element is checked like any binding's.
-@test
-fn tuple_let_element_mut_lint() {
-    let p = cli::proj_new();
-    p.mkfile(
-        "main.spc",
-        "fn f() (i32, i32) {\n    return (1, 2);\n}\n\nfn main() i32 {\n    let (mut a, mut b) = f();\n    a += 1;\n    return a + b - 4;\n}\n",
-    );
-    let root = p.dir();
-    let mut args = String::from_str("lint \"");
-    args.push_str(root);
-    args.push_str("/main.spc\"");
-    let r = p.run_raw(&args);
-    assert(r.exit != 0);
-    assert(r.out_has("'b' does not need to be mutable"));
-    assert(!r.out_has("'a' does not need"));
-}
-
 // A format argument is checked once before the call rewrites into its format block and again
 // inside the block: its warnings and fixes are reported once, and `--fix` deletes the unnecessary
 // `unsafe` once.
@@ -942,6 +838,7 @@ fn format_argument_warnings_report_once() {
     args.push_str(root);
     args.push_str("/main.spc\"");
     let r = p.run_raw(&args);
+    assert(r.exit != 0);
     let out = unsafe str::from_cstr(r.out);
     let needle = "unnecessary 'unsafe'";
     let first = out.find(needle);
@@ -951,7 +848,8 @@ fn format_argument_warnings_report_once() {
     let mut fargs = String::from_str("lint --fix \"");
     fargs.push_str(root);
     fargs.push_str("/main.spc\"");
-    p.run_raw(&fargs);
+    let fr = p.run_raw(&fargs);
+    assert(fr.ok(), "fixed file lints clean");
     let mut mp = String::from_str(root);
     mp.push_str("/main.spc");
     let fixed = loader::read_file(&mp).unwrap();
@@ -1014,96 +912,35 @@ fn main() i32 {
 }
 )";
 
-// Code the platform filter removed suppresses only the answers it could change: a name its text
-// spells (`win_only`, `z`, the write to `y`) is used, an `unsafe` that holds it may be needed, and a
-// statement after a decided branch may be reachable elsewhere. Every other warning of the module
-// stays, on every target.
+// Conditions over build constants are deliberate switches (quiet on every target), and code the
+// platform filter removed suppresses only the answers it could change while every other warning of
+// the module stays, on every distinct target.
 @test
-fn build_constant_removed_code_suppresses_only_its_names() {
+fn build_constant_lint_across_targets() {
     let p = cli::proj_new();
-    p.mkfile("main.spc", BC_LINT_REST);
+    p.mkfile("quiet.spc", BC_LINT);
+    p.mkfile("rest.spc", BC_LINT_REST);
     let root = p.dir();
-    for t in 0..3 {
+    let mut targets = Vector::<str>::new();
+    targets.push("");
+    if PLATFORM != Platform::Windows {
+        targets.push(" --target=windows");
+    }
+    if PLATFORM != Platform::Linux {
+        targets.push(" --target=linux");
+    }
+    for i in 0..targets.len() {
         let mut args = String::new();
-        args.format_into(
-            "lint{} \"{}/main.spc\"",
-            if t == 0 {
-                ""
-            } else if t == 1 {
-                " --target=windows"
-            } else {
-                " --target=linux"
-            },
-            root,
-        );
+        args.format_into("lint{} \"{}/quiet.spc\" \"{}/rest.spc\"", targets[i], root, root);
         let r = p.run_raw(&args);
+        assert(r.exit != 0);
+        assert(!r.out_has("quiet.spc"), "the build-constant conditions lint clean on every target");
         assert(r.out_has("unused variable 'w'"));
         assert(r.out_has("unused function 'never'"));
         assert(r.out_has("'m' does not need to be mutable"));
         assert(!r.out_has("win_only") && !r.out_has("'z'") && !r.out_has("'y'"));
         assert(!r.out_has("unsafe") && !r.out_has("unreachable"));
     }
-}
-
-// Conditions over build constants are deliberate switches: no constant-condition or unreachable
-// warning, and the code the platform filter removed (the only use of `n` and the only write to `v`
-// outside Windows) does not make a binding look unused or needlessly mutable.
-@test
-fn build_constant_conditions_lint_quietly() {
-    let p = cli::proj_new();
-    p.mkfile("main.spc", BC_LINT);
-    let root = p.dir();
-    for t in 0..3 {
-        let mut args = String::new();
-        args.format_into(
-            "lint{} \"{}/main.spc\"",
-            if t == 0 {
-                ""
-            } else if t == 1 {
-                " --target=windows"
-            } else {
-                " --target=linux"
-            },
-            root,
-        );
-        let r = p.run_raw(&args);
-        assert(r.ok(), "the build-constant conditions lint clean on every target");
-        assert(!r.out_has("warning"));
-    }
-}
-
-// Lint loads the prelude before the files: an explicit import of a prelude file reaches the prelude
-// module, as in a build, so its types are the prelude's, not a second copy's.
-@test
-fn lint_explicit_prelude_import_is_the_prelude_module() {
-    let p = cli::proj_new();
-    p.mkfile(
-        "main.spc",
-        "import std::vector;\n\nfn main() i32 {\n    let v = vector::Vector::<i32>::new();\n    let w: Vector<i32> = v;\n    return w.len() as i32;\n}\n",
-    );
-    let mut args = String::from_str("lint \"");
-    args.push_str(p.dir());
-    args.push_str("/main.spc\"");
-    let r = p.run_raw(&args);
-    assert(!r.out_has("mismatched types"));
-    assert_eq(r.exit, 0);
-}
-
-// An import that only an item gated out by `@arch` uses is not reported: another instruction set
-// compiles the item.
-@test
-fn arch_gated_uses_keep_imports() {
-    let p = cli::proj_new();
-    p.mkfile(
-        "main.spc",
-        "import string as cstring;\n\n@arch(wasm32)\nfn len_of(s: str) usize {\n    return unsafe cstring::strlen(s.ptr() as *const char);\n}\n\n@arch(x86_64 | aarch64)\nfn len_of(s: str) usize {\n    return s.len();\n}\n\nfn main() i32 {\n    return len_of(\"ab\") as i32 - 2;\n}\n",
-    );
-    let mut args = String::from_str("lint \"");
-    args.push_str(p.dir());
-    args.push_str("/main.spc\"");
-    let r = p.run_raw(&args);
-    assert(!r.out_has("unused import"), "the gated item uses it");
-    assert_eq(r.exit, 0);
 }
 
 // A byte pointer across the elements of a nested array or a vector stays inside one object, which
@@ -1139,23 +976,6 @@ fn conformances_use_their_interfaces() {
     let r = p.run_raw(&args);
     assert(!r.out_has("unused interface 'Lane'") && !r.out_has("unused interface 'Twice'"), "conformed interfaces");
     assert(r.out_has("unused interface 'Never'") && r.out_has("unused struct 'Lonely'"), "unused items");
-}
-
-// A constant evaluation that lowers a std operator method reads that method's parameter types from the
-// method's module pool. `lint` type-checks the prelude in process, so the method's types are still
-// provisional (one pool each) and a read through the wrong pool trips the pool bounds assert of
-// `Ast::type_at`. Without that assert the pre-fix compiler passes this test by chance.
-@test
-fn const_eval_operator_reads_foreign_provisional_types() {
-    let p = cli::proj_new();
-    p.mkfile(
-        "main.spc",
-        "import std::math::scalar as *;\nconst fn twice<T: Scalar>(a: T) T { return a + a; }\nconst X: f32 = twice(1.5);\nfn main() i32 {\n    return (X != 3.0) as i32;\n}\n",
-    );
-    let mut args = String::new();
-    args.format_into("lint \"{}/main.spc\"", p.dir());
-    let r = p.run_raw(&args);
-    assert(r.ok(), "lint evaluates the constant");
 }
 
 // A file of the test suite lints as `super-c test` builds it, with TEST set: an `@when(TEST)` item

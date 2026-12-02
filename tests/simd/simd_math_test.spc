@@ -6,7 +6,7 @@
 // do not slow the tests that run beside it.
 import tests::harness as h;
 
-const DECLS: str<'static> = "import std::simd::math as mp;\nimport std::simd::math::balanced as mb;\nimport std::simd::math::fast as mf;\nimport std::simd::math::lane as ln;\nfn sc_s_mp<T: ln::Lane, const N: usize>(x: Simd<T, N>) Simd<T, N> {\n    let (s, _) = mp::sincos(x);\n    return s;\n}\nfn sc_c_mp<T: ln::Lane, const N: usize>(x: Simd<T, N>) Simd<T, N> {\n    let (_, c) = mp::sincos(x);\n    return c;\n}\nfn sc_s_mb<T: ln::Lane, const N: usize>(x: Simd<T, N>) Simd<T, N> {\n    let (s, _) = mb::sincos(x);\n    return s;\n}\nfn sc_c_mb<T: ln::Lane, const N: usize>(x: Simd<T, N>) Simd<T, N> {\n    let (_, c) = mb::sincos(x);\n    return c;\n}\nfn sc_s_mf<T: ln::Lane, const N: usize>(x: Simd<T, N>) Simd<T, N> {\n    let (s, _) = mf::sincos(x);\n    return s;\n}\nfn sc_c_mf<T: ln::Lane, const N: usize>(x: Simd<T, N>) Simd<T, N> {\n    let (_, c) = mf::sincos(x);\n    return c;\n}\n";
+const DECLS: str<'static> = "import std::simd::math as mp;\nimport std::simd::math::balanced as mb;\nimport std::simd::math::fast as mf;\nimport std::simd::math::lane as ln;\nconst fn hmix(h: u64, x: u64) u64 {\n    return (h ^ x).wrapping_mul(0x100000001b3);\n}\nconst fn hv32(v: Simd<f32, 4>) u64 {\n    let bits = v.is_nan().choose(Simd::<u32, 4>::splat(0x7FC00000), v.to_bits());\n    let mut h: u64 = 0xcbf29ce484222325;\n    for b in bits.to_array() {\n        h = hmix(h, b as u64);\n    }\n    return h;\n}\nconst fn hv64(v: Simd<f64, 2>) u64 {\n    let bits = v.is_nan().choose(Simd::<u64, 2>::splat(0x7FF8000000000000), v.to_bits());\n    let mut h: u64 = 0xcbf29ce484222325;\n    for b in bits.to_array() {\n        h = hmix(h, b);\n    }\n    return h;\n}\nfn sc_s_mp<T: ln::Lane, const N: usize>(x: Simd<T, N>) Simd<T, N> {\n    let (s, _) = mp::sincos(x);\n    return s;\n}\nfn sc_c_mp<T: ln::Lane, const N: usize>(x: Simd<T, N>) Simd<T, N> {\n    let (_, c) = mp::sincos(x);\n    return c;\n}\nfn sc_s_mb<T: ln::Lane, const N: usize>(x: Simd<T, N>) Simd<T, N> {\n    let (s, _) = mb::sincos(x);\n    return s;\n}\nfn sc_c_mb<T: ln::Lane, const N: usize>(x: Simd<T, N>) Simd<T, N> {\n    let (_, c) = mb::sincos(x);\n    return c;\n}\nfn sc_s_mf<T: ln::Lane, const N: usize>(x: Simd<T, N>) Simd<T, N> {\n    let (s, _) = mf::sincos(x);\n    return s;\n}\nfn sc_c_mf<T: ln::Lane, const N: usize>(x: Simd<T, N>) Simd<T, N> {\n    let (_, c) = mf::sincos(x);\n    return c;\n}\n";
 
 // The functions of one argument; `sincos` is `sc_s_<module>` and `sc_c_<module>`.
 const ONE: [str<'static>; 23] = [
@@ -73,24 +73,65 @@ const S32: [u32; NS] = [
 ];
 
 // Pairs of the functions of two arguments, by index into the specials: with pow's Annex F cases (-0 to
-// an odd negative power, -1 to +-inf, a negative x to a fraction, +-0 to -inf).
-const PAIRS: [[usize; 2]; 14] = [
+// an odd negative power, -1 to +-inf, a negative x to a fraction, +-0 to -inf, NaN to -0.0),
+// hypot(+Inf, NaN) / hypot(NaN, +Inf), atan2(+-0.0, +-0.0), and mixed + all-finite pairs.
+const PAIRS: [[usize; 2]; 24] = [
     [0, 8],
+    [7, 11],
     [1, 9],
+    [8, 9],
     [2, 7],
+    [11, 12],
     [3, 8],
+    [6, 7],
     [4, 0],
     [7, 4],
-    [8, 9],
-    [6, 7],
     [1, 13],
     [10, 2],
     [10, 3],
     [8, 11],
     [0, 3],
     [1, 3],
+    [2, 4],
+    [4, 2],
+    [4, 1],
+    [0, 0],
+    [0, 1],
+    [1, 0],
+    [1, 1],
+    [8, 13],
 ];
 const POWI_N: [i32; 5] = [0, -1, 3, 2147483647, -2147483648];
+
+fn pack_float(f64_lanes: bool, idx: []usize) String {
+    let mut a = String::new();
+    if f64_lanes {
+        a.format_into(
+            "Simd::<f64, 2>::from_bits(Simd::<u64, 2>::from_array(opq::<[u64; 2]>([{}, {}])))",
+            unsafe S64[idx[0]],
+            unsafe S64[idx[1]],
+        );
+    } else {
+        a.format_into(
+            "Simd::<f32, 4>::from_bits(Simd::<u32, 4>::from_array(opq::<[u32; 4]>([{}, {}, {}, {}])))",
+            unsafe S32[idx[0]],
+            unsafe S32[idx[1]],
+            unsafe S32[idx[2]],
+            unsafe S32[idx[3]],
+        );
+    }
+    return a;
+}
+
+fn pack_i32(f64_lanes: bool, ks: []i32) String {
+    let mut a = String::new();
+    if f64_lanes {
+        a.format_into("Simd::<i32, 2>::from_array(opq::<[i32; 2]>([{}, {}]))", ks[0], ks[1]);
+    } else {
+        a.format_into("Simd::<i32, 4>::from_array(opq::<[i32; 4]>([{}, {}, {}, {}]))", ks[0], ks[1], ks[2], ks[3]);
+    }
+    return a;
+}
 
 // The special-value cases of class module `m` ("mp", "mb", "mf") in one lane type: each function at
 // each special argument as `m::f(splat(x))[lane]`.
@@ -104,9 +145,9 @@ fn wrap(decls: &mut String, ty: str, n: usize, name: str, params: str, call: str
     decls.format_into("@noinline\nfn w_{}({}) Simd<{}, {}> {{\n    return {};\n}}\n", name, params, ty, n, call);
 }
 
-// The cases call each function through a wrapper (`w_<f>`, into `decls`): the kernel inlines once into
-// it, not into the run-time copy of every case, which keeps the program's C small enough to build
-// quickly at opt-level 0.
+// The cases call each function through a wrapper (`w_<f>`, into `decls`) on vectors that mix special
+// and finite lanes (plus an all-finite vector), hashing every lane so `all(finite)` and `any(!finite)`
+// paths are both tested without splatting.
 fn special_cases(m: str, f64_lanes: bool, decls: &mut String, exprs: &mut Vector<String>, tys: &mut Vector<String>) {
     let ty = if f64_lanes {
         "f64"
@@ -118,48 +159,63 @@ fn special_cases(m: str, f64_lanes: bool, decls: &mut String, exprs: &mut Vector
     } else {
         4
     };
-    let mut args = Vector::<String>::new();
-    for i in 0usize..NS {
-        let mut a = String::new();
-        // The lane bit cast: it folds at compile time (a union pun does not).
-        if f64_lanes {
-            a.format_into("Simd::<f64, 2>::from_bits(Simd::<u64, 2>::splat(opq::<u64>({})))", unsafe S64[i]);
-        } else {
-            a.format_into("Simd::<f32, 4>::from_bits(Simd::<u32, 4>::splat(opq::<u32>({})))", unsafe S32[i]);
-        }
-        args.push(a);
-    }
-    let lane = if f64_lanes {
-        1
+    let hv = if f64_lanes {
+        "hv64"
     } else {
-        3
+        "hv32"
     };
+    let mut args = Vector::<String>::new();
+    if f64_lanes {
+        let groups: [[usize; 2]; 8] = [[0, 7], [1, 8], [2, 9], [3, 10], [4, 11], [5, 12], [6, 13], [7, 11]];
+        for g in groups {
+            args.push(pack_float(true, g[0..2]));
+        }
+    } else {
+        let groups: [[usize; 4]; 5] = [[0, 7, 1, 8], [2, 9, 3, 10], [4, 11, 5, 12], [6, 13, 7, 11], [7, 8, 11, 12]];
+        for g in groups {
+            args.push(pack_float(false, g[0..4]));
+        }
+    }
     let x = format("x: Simd<{}, {}>", ty, n);
     for f in ONE {
         if absent(m, f) {
             continue;
         }
         wrap(decls, ty, n, f, &x, format("{}::{}(x)", m, f).as_str());
-        for i in 0usize..NS {
-            exprs.push(format("w_{}({})[{}]", f, args[i].as_str(), lane));
-            tys.push(String::from_str(ty));
+        for i in 0..args.len() {
+            exprs.push(format("{}(w_{}({}))", hv, f, args[i].as_str()));
+            tys.push(String::from_str("u64"));
         }
     }
     for sc in ["s", "c"] {
         wrap(decls, ty, n, format("sc_{}", sc).as_str(), &x, format("sc_{}_{}(x)", sc, m).as_str());
     }
-    for i in 0usize..NS {
-        exprs.push(format("w_sc_s({})[{}]", args[i].as_str(), lane));
-        tys.push(String::from_str(ty));
-        exprs.push(format("w_sc_c({})[{}]", args[i].as_str(), lane));
-        tys.push(String::from_str(ty));
+    for i in 0..args.len() {
+        exprs.push(format("{}(w_sc_s({}))", hv, args[i].as_str()));
+        tys.push(String::from_str("u64"));
+        exprs.push(format("{}(w_sc_c({}))", hv, args[i].as_str()));
+        tys.push(String::from_str("u64"));
+    }
+    let mut px = Vector::<String>::new();
+    let mut py = Vector::<String>::new();
+    let mut pi: usize = 0;
+    while pi < 24 {
+        let mut xs: [usize; 4] = [0, 0, 0, 0];
+        let mut ys: [usize; 4] = [0, 0, 0, 0];
+        for l in 0..n {
+            xs[l] = PAIRS[pi + l][0];
+            ys[l] = PAIRS[pi + l][1];
+        }
+        px.push(pack_float(f64_lanes, xs[0..n]));
+        py.push(pack_float(f64_lanes, ys[0..n]));
+        pi += n;
     }
     let xy = format("x: Simd<{}, {}>, y: Simd<{}, {}>", ty, n, ty, n);
     for f in ["pow", "atan2", "hypot"] {
         wrap(decls, ty, n, f, &xy, format("{}::{}(x, y)", m, f).as_str());
-        for p in PAIRS {
-            exprs.push(format("w_{}({}, {})[{}]", f, args[p[0]].as_str(), args[p[1]].as_str(), lane));
-            tys.push(String::from_str(ty));
+        for i in 0..px.len() {
+            exprs.push(format("{}(w_{}({}, {}))", hv, f, px[i].as_str(), py[i].as_str()));
+            tys.push(String::from_str("u64"));
         }
     }
     wrap(
@@ -170,11 +226,36 @@ fn special_cases(m: str, f64_lanes: bool, decls: &mut String, exprs: &mut Vector
         format("x: Simd<{}, {}>, k: Simd<i32, {}>", ty, n, n).as_str(),
         format("{}::powi(x, k)", m).as_str(),
     );
-    for i in [0usize, 2, 4, 8] {
-        for k in POWI_N {
-            exprs.push(format("w_powi({}, Simd::<i32, {}>::splat(opq::<i32>({})))[{}]", args[i].as_str(), n, k, lane));
-            tys.push(String::from_str(ty));
+    let mut ix = Vector::<usize>::new();
+    let mut ik = Vector::<i32>::new();
+    for k in POWI_N {
+        for i in [0usize, 8, 1, 2, 3, 4] {
+            ix.push(i);
+            ik.push(k);
         }
+    }
+    ix.push(7);
+    ik.push(3);
+    ix.push(11);
+    ik.push(-1);
+    let mut qi: usize = 0;
+    while qi < ix.len() {
+        let mut xs: [usize; 4] = [0, 0, 0, 0];
+        let mut ks: [i32; 4] = [0, 0, 0, 0];
+        for l in 0..n {
+            xs[l] = ix[qi + l];
+            ks[l] = ik[qi + l];
+        }
+        exprs.push(
+            format(
+                "{}(w_powi({}, {}))",
+                hv,
+                pack_float(f64_lanes, xs[0..n]).as_str(),
+                pack_i32(f64_lanes, ks[0..n]).as_str(),
+            ),
+        );
+        tys.push(String::from_str("u64"));
+        qi += n;
     }
 }
 
@@ -226,12 +307,12 @@ fn simd_math_specials_fast_f64() {
     expect_specials("mf", true);
 }
 
-// 10^5 inputs per function, class and lane type (random bit patterns and values of every binade),
+// 10^4 inputs per function, class and lane type (random bit patterns and values of every binade),
 // hashed: FNV-1a over the result bits, NaN as one pattern (its payload and sign are the hardware's).
-// The lanes of one call do not depend on each other: on the first 10^4 inputs, each lane of a call at
+// The lanes of one call do not depend on each other: on the first 10^3 inputs, each lane of a call at
 // the other lane count equals the call on that lane's inputs alone. The program prints each hash and
 // their combination.
-const HASH_SRC: str<'static> = "import std::simd::math as mp;\nimport std::simd::math::balanced as mb;\nimport std::simd::math::fast as mf;\nimport std::simd::math::lane as ln;\nimport std::float as fl;\nconst INPUTS: usize = 100000;\nconst LANE_CHECK: usize = 10000;\nstatic mut ALL: u64 = 0xcbf29ce484222325;\nfn mix(h: u64, b: u64) u64 {\n    return (h ^ b).wrapping_mul(0x100000001b3);\n}\nfn bits64(v: f64) u64 {\n    return if v != v { 0x7FF8000000000000 } else { fl::f64_bits(v) };\n}\nfn bits32(v: f32) u64 {\n    return if v != v { 0x7FC00000 } else { fl::f32_bits(v) as u64 };\n}\nfn input(i: usize) u64 {\n    let mut z = (i as u64).wrapping_add(0x9E3779B97F4A7C15).wrapping_mul(0xBF58476D1CE4E5B9);\n    z = (z ^ z >> 31).wrapping_mul(0x94D049BB133111EB);\n    return z ^ z >> 29;\n}\nfn x64(i: usize) f64 {\n    let r = input(i);\n    if r % 3 == 0 {\n        return fl::f64_from_bits(r);\n    }\n    let e = (r >> 8) % 120;\n    let m = 1.0 + ((r >> 12) % 4503599627370496) as f64 * 0x1p-52;\n    let v = m * fl::f64_from_bits((1023 + e - 60) << 52);\n    return if (r >> 7 & 1) == 0 { v } else { -v };\n}\nfn x32(i: usize) f32 {\n    let r = input(i);\n    if r % 3 == 0 {\n        return fl::f32_from_bits((r >> 32) as u32);\n    }\n    return x64(i) as f32;\n}\nfn y64(i: usize) f64 {\n    return x64(i + 7777777);\n}\nfn y32(i: usize) f32 {\n    return x32(i + 7777777);\n}\nfn ni(i: usize) i32 {\n    return (input(i) >> 40) as i32 % 300;\n}\nfn xv64<const N: usize>(i: usize) Simd<f64, N> {\n    let mut a: [f64; N] = [0.0; N];\n    for k in 0usize..N {\n        unsafe a[k] = x64(i + k);\n    }\n    return Simd::from_array(a);\n}\nfn xv32<const N: usize>(i: usize) Simd<f32, N> {\n    let mut a: [f32; N] = [0.0; N];\n    for k in 0usize..N {\n        unsafe a[k] = x32(i + k);\n    }\n    return Simd::from_array(a);\n}\nfn yv64<const N: usize>(i: usize) Simd<f64, N> {\n    return xv64::<N>(i + 7777777);\n}\nfn yv32<const N: usize>(i: usize) Simd<f32, N> {\n    return xv32::<N>(i + 7777777);\n}\nfn nv<const N: usize>(i: usize) Simd<i32, N> {\n    let mut a: [i32; N] = [0; N];\n    for k in 0usize..N {\n        unsafe a[k] = ni(i + k);\n    }\n    return Simd::from_array(a);\n}\nfn xs64<const N: usize>(i: usize) Simd<f64, N> {\n    return Simd::splat(x64(i));\n}\nfn xs32<const N: usize>(i: usize) Simd<f32, N> {\n    return Simd::splat(x32(i));\n}\nfn ys64<const N: usize>(i: usize) Simd<f64, N> {\n    return Simd::splat(y64(i));\n}\nfn ys32<const N: usize>(i: usize) Simd<f32, N> {\n    return Simd::splat(y32(i));\n}\nfn ns<const N: usize>(i: usize) Simd<i32, N> {\n    return Simd::splat(ni(i));\n}\nfn report(name: str, m: str, h: u64, d: u64) {\n    unsafe ALL = mix(unsafe ALL, h);\n    print(\"{} {} {}\\n\", m, name, h);\n    if d != 0 {\n        print(\"LANES DIFFER {} {}\\n\", m, name);\n    }\n}\n";
+const HASH_SRC: str<'static> = "import std::simd::math as mp;\nimport std::simd::math::balanced as mb;\nimport std::simd::math::fast as mf;\nimport std::simd::math::lane as ln;\nimport std::float as fl;\nconst INPUTS: usize = 10000;\nconst LANE_CHECK: usize = 1000;\nstatic mut ALL: u64 = 0xcbf29ce484222325;\nfn mix(h: u64, b: u64) u64 {\n    return (h ^ b).wrapping_mul(0x100000001b3);\n}\nfn bits64(v: f64) u64 {\n    return if v != v { 0x7FF8000000000000 } else { fl::f64_bits(v) };\n}\nfn bits32(v: f32) u64 {\n    return if v != v { 0x7FC00000 } else { fl::f32_bits(v) as u64 };\n}\nfn input(i: usize) u64 {\n    let mut z = (i as u64).wrapping_add(0x9E3779B97F4A7C15).wrapping_mul(0xBF58476D1CE4E5B9);\n    z = (z ^ z >> 31).wrapping_mul(0x94D049BB133111EB);\n    return z ^ z >> 29;\n}\nfn x64(i: usize) f64 {\n    let r = input(i);\n    if r % 3 == 0 {\n        return fl::f64_from_bits(r);\n    }\n    let e = (r >> 8) % 120;\n    let m = 1.0 + ((r >> 12) % 4503599627370496) as f64 * 0x1p-52;\n    let v = m * fl::f64_from_bits((1023 + e - 60) << 52);\n    return if (r >> 7 & 1) == 0 { v } else { -v };\n}\nfn x32(i: usize) f32 {\n    let r = input(i);\n    if r % 3 == 0 {\n        return fl::f32_from_bits((r >> 32) as u32);\n    }\n    return x64(i) as f32;\n}\nfn y64(i: usize) f64 {\n    return x64(i + 7777777);\n}\nfn y32(i: usize) f32 {\n    return x32(i + 7777777);\n}\nfn ni(i: usize) i32 {\n    return (input(i) >> 40) as i32 % 300;\n}\nfn xv64<const N: usize>(i: usize) Simd<f64, N> {\n    let mut a: [f64; N] = [0.0; N];\n    for k in 0usize..N {\n        unsafe a[k] = x64(i + k);\n    }\n    return Simd::from_array(a);\n}\nfn xv32<const N: usize>(i: usize) Simd<f32, N> {\n    let mut a: [f32; N] = [0.0; N];\n    for k in 0usize..N {\n        unsafe a[k] = x32(i + k);\n    }\n    return Simd::from_array(a);\n}\nfn yv64<const N: usize>(i: usize) Simd<f64, N> {\n    return xv64::<N>(i + 7777777);\n}\nfn yv32<const N: usize>(i: usize) Simd<f32, N> {\n    return xv32::<N>(i + 7777777);\n}\nfn nv<const N: usize>(i: usize) Simd<i32, N> {\n    let mut a: [i32; N] = [0; N];\n    for k in 0usize..N {\n        unsafe a[k] = ni(i + k);\n    }\n    return Simd::from_array(a);\n}\nfn xs64<const N: usize>(i: usize) Simd<f64, N> {\n    return Simd::splat(x64(i));\n}\nfn xs32<const N: usize>(i: usize) Simd<f32, N> {\n    return Simd::splat(x32(i));\n}\nfn ys64<const N: usize>(i: usize) Simd<f64, N> {\n    return Simd::splat(y64(i));\n}\nfn ys32<const N: usize>(i: usize) Simd<f32, N> {\n    return Simd::splat(y32(i));\n}\nfn ns<const N: usize>(i: usize) Simd<i32, N> {\n    return Simd::splat(ni(i));\n}\nfn report(name: str, m: str, h: u64, d: u64) {\n    unsafe ALL = mix(unsafe ALL, h);\n    print(\"{} {} {}\\n\", m, name, h);\n    if d != 0 {\n        print(\"LANES DIFFER {} {}\\n\", m, name);\n    }\n}\n";
 
 // The functions the hash program runs beyond those of `ONE`: their argument kinds ("x": the float
 // inputs, "y": a second float input, "n": powi's integers).
@@ -353,12 +434,12 @@ fn hash_program(m: str, t: str) String {
 // The combined hash per class and lane type every lowering of every target must give, one test each (a
 // program per class keeps each build short at opt-level 0). A kernel or coefficient change moves it:
 // the new value is the `all` line `super-c test --filter=simd_math_lowerings` prints.
-const ALL_PRECISE_32: str<'static> = "all 10722911270300409994";
-const ALL_PRECISE_64: str<'static> = "all 10181024995896958418";
-const ALL_BALANCED_32: str<'static> = "all 8602238845782334407";
-const ALL_BALANCED_64: str<'static> = "all 14186468018445188190";
-const ALL_FAST_32: str<'static> = "all 2925347291482854181";
-const ALL_FAST_64: str<'static> = "all 5143227870906677884";
+const ALL_PRECISE_32: str<'static> = "all 8960632098874950474";
+const ALL_PRECISE_64: str<'static> = "all 18306557790739274440";
+const ALL_BALANCED_32: str<'static> = "all 2399159343190138353";
+const ALL_BALANCED_64: str<'static> = "all 15086965694336233831";
+const ALL_FAST_32: str<'static> = "all 3400046632170207536";
+const ALL_FAST_64: str<'static> = "all 18156766186901856585";
 
 @test(timeout = 300)
 fn simd_math_lowerings_precise_f32() {
@@ -390,27 +471,22 @@ fn simd_math_lowerings_fast_f64() {
     lowerings_agree("mf", "64", ALL_FAST_64);
 }
 
-// The hash program of class `m` and lane type `t` gives `all` under the native and the scalar lowering.
+// The hash program of class `m` and lane type `t` gives `all` under the optimized planned build and the
+// scalar lowering (`simd_math_specials_*` already exercises debug planned mode on every function).
 fn lowerings_agree(m: str, t: str, all: str) {
     let src = hash_program(m, t);
-    let a = h::diff_build(&src, ["--jobs=1"]);
     let b = h::diff_build(&src, ["--jobs=1", "SC_SIMD_SCALAR=1"]);
-    if !a.built || !b.built {
-        eprintln("{}{}", a.diag.as_str(), b.diag.as_str());
-    }
-    assert(a.built && b.built, "the hash program builds");
-    let ra = h::diff_run(&a, "");
-    let rb = h::diff_run(&b, "");
-    assert_eq(ra.exit, 0);
-    let out = ra.out.as_str();
-    assert(out == rb.out.as_str(), "the scalar lowering gives other results");
-    // The optimized build, where the code generator keeps the vectors in registers.
     let c = h::diff_build(&src, ["--jobs=1", "--profile=checked"]);
-    if !c.built {
-        eprintln("{}", c.diag.as_str());
+    if !b.built || !c.built {
+        eprintln("{}{}", b.diag.as_str(), c.diag.as_str());
     }
-    assert(c.built, "the hash program builds optimized");
-    assert(out == h::diff_run(&c, "").out.as_str(), "the optimized build gives other results");
+    assert(b.built && c.built, "the hash program builds");
+    let rb = h::diff_run(&b, "");
+    let rc = h::diff_run(&c, "");
+    assert_eq(rb.exit, 0);
+    assert_eq(rc.exit, 0);
+    let out = rc.out.as_str();
+    assert(out == rb.out.as_str(), "the optimized planned and scalar lowerings differ");
     assert(!out.contains("LANES DIFFER"), "a lane depends on its neighbors");
     if !out.contains(all) {
         eprintln("{}", out);

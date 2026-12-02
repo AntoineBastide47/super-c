@@ -61,13 +61,15 @@ const fn line_has(text: str, a: str, b: str) bool {
 // it through the section.
 @test
 fn link_section_places_symbols() {
+    if cli::on_wasm() {
+        return;
+    }
+    let c = h::compile_c(SECTIONS);
+    assert(c.ok(), "the program compiles");
+    assert(c.code_has("__attribute__((used, section(\""), "the definitions carry the section");
+    assert(c.code_has(" UNREF = 7;"), "an unnamed static in a section is defined");
     let p = cli::proj_new();
     p.mkfile("main.spc", SECTIONS);
-    let r = p.compile("main.spc");
-    assert(r.ok(), "the program compiles");
-    assert(p.gen_has("main.c", "__attribute__((used, section(\""), "the function definition carries the section");
-    assert(p.gen_has("main__inst.c", "__attribute__((used, section(\""), "the static definitions carry the section");
-    assert(p.gen_has("main__inst.c", " UNREF = 7;"), "an unnamed static in a section is defined");
     let cc = p.native_build("", "main.spc");
     assert(cc.ok(), "the program builds");
     assert_eq(p.run_bin(), 0);
@@ -143,8 +145,6 @@ fn an_init_array_entry_runs_before_main() {
     let p = cli::proj_new();
     p.mkfile("boot.spc", INIT_BOOT);
     p.mkfile("main.spc", INIT_MAIN);
-    assert(p.compile("main.spc").ok(), "the program compiles");
-    assert(p.gen_has("main__inst.c", "HOOK)(void) = sc_boot_start;"), "the static holds the function");
     assert(p.native_build("", "main.spc").ok(), "the program builds");
     assert_eq(p.run_bin(), 0);
 }

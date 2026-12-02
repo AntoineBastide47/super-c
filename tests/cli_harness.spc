@@ -76,14 +76,27 @@ extend CliResult as Free {
     }
 }
 
-/// The whole file at `path` as text (empty when it cannot be opened).
+/// The whole file at `path` as bytes in a `String`, preserving embedded NULs (empty when it cannot be opened).
 pub fn read_text(path: str) String {
-    let mut p = String::from_str(path);
-    let buf = slurp(p.cstr());
-    if buf == null {
+    let f = stdio::fopen(path, "rb");
+    if f == null {
         return String::new();
     }
-    let text = unsafe String::from_cstr(buf);
+    let _ = unsafe stdio::fseek(f, 0, stdio::SEEK_END);
+    let sz = unsafe stdio::ftell(f);
+    if sz <= 0 {
+        unsafe stdio::fclose(f);
+        return String::new();
+    }
+    unsafe stdio::rewind(f);
+    let buf = (unsafe stdlib::malloc(sz as usize)) as *mut u8;
+    if buf == null {
+        unsafe stdio::fclose(f);
+        return String::new();
+    }
+    let got = unsafe stdio::fread(buf as *mut char, 1, sz as usize, f);
+    unsafe stdio::fclose(f);
+    let text = String::from_str(unsafe str::from_raw(buf, got));
     unsafe stdlib::free(buf);
     return text;
 }

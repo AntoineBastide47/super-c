@@ -90,7 +90,37 @@ fn core_ir_shows_moves_borrows_and_drops(fx: &mut Fx) {
     assert(take, "the call of 'take'");
     assert(f.moves.len() >= 1, "'s' and 'p' move");
     assert(f.borrows.len() >= 1, "'&p.b' borrows");
-    assert(f.blocks.len() >= 1 && f.blocks[f.blocks.len() - 1].successors.len() <= 2, "blocks with their successors");
+    let mut has_call_blk = false;
+    let mut has_ret_blk = false;
+    for i in 0..f.blocks.len() {
+        let b = &f.blocks[i];
+        if b.terminator == Terminator::Call && b.successors.len() == 1 {
+            has_call_blk = true;
+        }
+        if b.terminator == Terminator::Return && b.successors.len() == 0 {
+            has_ret_blk = true;
+        }
+    }
+    assert(has_call_blk && has_ret_blk, "blocks with call and return terminators");
+    // `take` owns `p: Pair` (which holds a `String`) and drops it before returning.
+    let take_at = SRC.find("fn take") as u32 + 3;
+    let tf = core_function(&mut fx.s, &fx.main, take_at).unwrap();
+    assert(tf.drops.len() >= 1, "'take' drops its Pair parameter");
+    let mut dropped_p = false;
+    for i in 0..tf.drops.len() {
+        let loc = &tf.locals[tf.drops[i].local as usize];
+        if loc.name.as_str() == "p" && loc.param {
+            dropped_p = true;
+        }
+    }
+    assert(dropped_p, "the drop targets parameter 'p'");
+    let mut has_drop_blk = false;
+    for i in 0..tf.blocks.len() {
+        if tf.blocks[i].terminator == Terminator::Drop {
+            has_drop_blk = true;
+        }
+    }
+    assert(has_drop_blk, "a drop terminator block");
     let none = core_function(&mut fx.s, &fx.main, 0);
     assert(none.unwrap_err().code == Code::InvalidArgument, "no function at a struct");
 }
@@ -138,10 +168,12 @@ fn lir_programs_compile_and_run_natively() {
     let a64 = p.object("linux", "aarch64").unwrap();
     assert(a64[0] == 0x7F && a64[18] == 0xB7, "an ELF object for arm64");
     assert(p.object("windows", "aarch64").unwrap_err().code == Code::UnsupportedCapability, "no Windows arm64 backend");
-    let lib = p.load().unwrap();
-    let f = unsafe ((lib.symbol("add3").unwrap() as usize) as fn(i32, i32) i32);
-    let r = f(4, 5);
-    assert_eq(r, 12);
+    if PLATFORM != Platform::Wasm {
+        let lib = p.load().unwrap();
+        let f = unsafe ((lib.symbol("add3").unwrap() as usize) as fn(i32, i32) i32);
+        let r = f(4, 5);
+        assert_eq(r, 12);
+    }
 }
 
 @test(timeout = 300)

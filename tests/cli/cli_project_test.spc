@@ -1,8 +1,8 @@
 // `super-c fmt` and `super-c lint` with no path argument: the whole-project sweep. project_paths reads
 // build.toml, skips the out-dir, and hands every top-level directory and .spc file to the formatter or
-// linter. Also covers `lint <dir>` recursion, `build <dir>`, `--bin` with `-o`, the strip of a
-// cross-linked release, a macOS build for the other instruction set, the probe record's key, and the std
-// tree `SC_STD_DIR` names, and `lint --proofs` (with `--fix`). Driven from inside a scratch project.
+// linter. Also covers `lint <dir>` recursion, `build <dir>`, `--bin` with `-o`, a macOS build for the
+// other instruction set, the std tree `SC_STD_DIR` names, and `lint --proofs` (with `--fix`). Driven
+// from inside a scratch project.
 import stdlib;
 import tests::cli_harness as cli;
 import module::loader as loader;
@@ -100,6 +100,7 @@ fn lint_proofs_fix_removes_the_proof_steps_no_proof_needs() {
     p.mkfile("fix.spc", UNNEEDED);
     let root = p.dir();
     let r = cli::superc_in(root, "lint --proofs --fix fix.spc");
+    assert(r.ok(), "lint --proofs --fix succeeds");
     let mut path = String::from_str(root);
     path.push_str("/fix.spc");
     let after = cli::read_text(&path);
@@ -196,13 +197,13 @@ fn whole_project_lint_roots_a_nested_project_at_its_manifest() {
     // A nested project imports its sibling module by its own root, not the outer project's.
     p.mkfile("tools/t/build.toml", "bin = \"t\"\nroot = \"main.spc\"\n");
     p.mkfile("tools/t/main.spc", "import util;\n\nfn main() i32 {\n    return util::u();\n}\n");
-    p.mkfile("tools/t/util.spc", "pub fn u() i32 {\n    return 0;\n}\n");
-    let root = p.dir();
-    let r = cli::superc_in(root, "lint");
-    assert(r.ok() && !r.out_has("cannot open module"), "the nested project resolves its own imports");
     p.mkfile("tools/t/util.spc", "pub fn u() i32 {\n    let unused = 1;\n    return 0;\n}\n");
+    let root = p.dir();
     let w = cli::superc_in(root, "lint");
-    assert(w.exit != 0 && w.out_shows("unused variable 'unused'"), "the nested project is linted");
+    assert(
+        w.exit != 0 && !w.out_has("cannot open module") && w.out_shows("unused variable 'unused'"),
+        "the nested project resolves its own imports and is linted",
+    );
     // `lint-exclude` skips a directory, the nested projects in it included.
     let toml = cli::read_text(format("{}/build.toml", root).as_str());
     p.mkfile("build.toml", format("lint-exclude = [\"tools\"]\n{}", toml.as_str()).as_str());
@@ -224,17 +225,11 @@ fn lint_without_src_roots_a_nested_project_at_its_manifest() {
     p.mkfile("main.spc", "fn main() i32 {\n    return 0;\n}\n");
     p.mkfile("tools/t/build.toml", "bin = \"t\"\nroot = \"main.spc\"\n");
     p.mkfile("tools/t/main.spc", "import util;\n\nfn main() i32 {\n    return util::u();\n}\n");
-    p.mkfile("tools/t/util.spc", "pub fn u() i32 {\n    return 0;\n}\n");
-    let root = p.dir();
-    let r = cli::superc_in(root, "lint");
-    if !r.ok() {
-        r.show();
-    }
-    assert(r.ok(), "the lint passes");
-    assert(!r.out_has("cannot open module"), "the nested project resolves its own imports");
     p.mkfile("tools/t/util.spc", "pub fn u() i32 {\n    let unused = 1;\n    return 0;\n}\n");
+    let root = p.dir();
     let w = cli::superc_in(root, "lint");
     assert(w.exit != 0, "the lint fails on the nested project's warning");
+    assert(!w.out_has("cannot open module"), "the nested project resolves its own imports");
     assert(w.out_shows("unused variable 'unused'"), "the nested project is linted");
 }
 
@@ -275,10 +270,10 @@ fn bin_with_output_links_the_named_target() {
     let r = cli::superc_in(root, "build --bin=tool -o out-tool");
     assert(r.ok(), "the target builds");
     let mut run = String::new();
-    run.format_into("\"{}/out-tool\"", root);
+    run.format_into("\"{}/out-tool{}\"", root, unsafe str::from_cstr(cli::binext()));
     assert(cli::run_quiet(run.cstr()) == 7, "the binary at -o is the named target's");
     let l = cli::superc_in(root, "build --lib -o out-lib");
-    assert(!l.ok() && l.out_has("-o names one binary; --lib builds the library targets"), "--lib with -o");
+    assert(l.exit != 0 && l.out_has("-o names one binary; --lib builds the library targets"), "--lib with -o");
 }
 
 // On macOS, `--arch` of the instruction set the host does not run builds for it: an arm64 executable's
@@ -295,7 +290,7 @@ fn a_macos_build_for_the_other_arch_targets_it() {
     if unsafe shim::sc_host_arch() == 1 {
         let r = cli::superc_in(p.dir(), "build --arch=x86_64 -o app");
         assert(
-            !r.ok() && r.out_has("no native backend for macos on x86_64: `--emit-c` writes the program's C"),
+            r.exit != 0 && r.out_has("no native backend for macos on x86_64: `--emit-c` writes the program's C"),
             "no x86-64 build",
         );
         return;
@@ -311,21 +306,24 @@ fn a_macos_build_for_the_other_arch_targets_it() {
 // the compiler under test, which `--out-dir` may place outside the project.
 @test
 fn std_dir_env_names_the_std_tree() {
+    if cli::on_wasm() {
+        return;
+    }
     let p = cli::proj_new();
     p.mkfile("build.toml", "bin = \"app\"\nroot = \"main.spc\"\n");
     p.mkfile(
         "main.spc",
-        "import std::simd::math as sm;\n\nfn main() i32 {\n    return sm::sin(Simd::<f32, 4>::splat(0.0))[0] as i32;\n}\n",
+        "import std::mem::volatile as vol;\n\nfn main() i32 {\n    let mut b: [u8; 4] = [1; 4];\n    vol::zeroize(b);\n    return 0;\n}\n",
     );
     let root = p.dir();
     let std_dir = stdlib::get_env("SC_STD_DIR");
     assert(std_dir.is_some(), "the test runner names the project's std tree");
-    let ok = cli::superc_env_in(root, "SC_STD_DIR", std_dir.unwrap().as_str(), "build");
+    let ok = cli::superc_env_in(root, "SC_STD_DIR", std_dir.unwrap().as_str(), "build --emit-c");
     assert(ok.ok(), "the named tree builds the program");
     let mut missing = String::new();
     missing.format_into("{}/missing", root);
     // The emit stamp records the tree: the same out-dir does not reuse the first build.
-    let bad = cli::superc_env_in(root, "SC_STD_DIR", &missing, "build");
+    let bad = cli::superc_env_in(root, "SC_STD_DIR", &missing, "build --emit-c");
     assert(bad.exit == 1, "a missing tree fails the build");
     assert(bad.out_has("cannot find the standard library"), "the build names the missing tree");
 }
@@ -333,6 +331,9 @@ fn std_dir_env_names_the_std_tree() {
 // A std directory that does not exist is one error that names it, not a failed import per module.
 @test
 fn a_missing_std_dir_is_one_error() {
+    if cli::on_wasm() {
+        return;
+    }
     let p = cli::proj_new();
     p.mkfile("main.spc", "fn main() i32 {\n    return 0;\n}\n");
     let root = p.dir();

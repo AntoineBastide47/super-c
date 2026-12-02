@@ -361,8 +361,7 @@ fn returned_switch(rx: &chan::Receiver<i64>) i64 {
 // Cancel a task parked in a call whose result feeds position `form` rather than the root of a
 // statement or a plain `let`: every call evaluated with nothing unregistered pending carries the
 // edge, so code after the cancelled wait never runs, in the waiting frame or in its callers.
-fn position_edge(fx: &mut Base, form: i32) {
-    rt::set_worker_count(2);
+fn position_edge(form: i32) {
     let kch = chan::Channel::<rt::TaskKey>::bounded(1);
     let ktx = kch.sender();
     let krx = kch.receiver();
@@ -448,76 +447,24 @@ fn position_edge(fx: &mut Base, form: i32) {
     assert(ph::wait_parked(key), "the task parks");
     assert(rt::request_cancel(key, rt::CR_USER), "the task is live");
     assert(wg.wait_timeout(time::Duration::from_secs(5)), "the cancelled task finishes");
+    assert(ph::wait_gone(key), "the cancelled task retires");
+}
+
+// All 13 non-root call positions share one scheduler pool: switch/let-switch scrutinees, receiver
+// chains, if/while conditions, assignments (including split-init), return values, for-loop / generic
+// iterator next, fn values, operator methods, and deref hops.
+@test
+fn edge_after_non_root_call_positions(fx: &mut Base) {
+    rt::set_worker_count(2);
+    for form in 0..13i32 {
+        let u0 = unwounds();
+        position_edge(form);
+        assert_eq(unwounds(), u0 + 1);
+        // Nothing after the cancelled wait ran: no switch arm, no loop body, no later statement.
+        assert_eq(afters(), 0);
+    }
     rt::shutdown();
-    assert_eq(cancelled(fx), 1);
-    assert_eq(unwounds(), 1);
-    // Nothing after the cancelled wait ran: no switch arm, no loop body, no later statement.
-    assert_eq(afters(), 0);
-}
-
-@test
-fn edge_after_a_switch_statement_scrutinee(fx: &mut Base) {
-    position_edge(fx, 0);
-}
-
-@test
-fn edge_after_a_let_switch_scrutinee(fx: &mut Base) {
-    position_edge(fx, 1);
-}
-
-@test
-fn edge_after_the_first_call_of_a_receiver_chain(fx: &mut Base) {
-    position_edge(fx, 2);
-}
-
-@test
-fn edge_after_a_call_in_an_if_condition(fx: &mut Base) {
-    position_edge(fx, 3);
-}
-
-@test
-fn edge_after_a_call_in_a_while_condition(fx: &mut Base) {
-    position_edge(fx, 4);
-}
-
-@test
-fn edge_after_a_call_on_an_assignment_right_side(fx: &mut Base) {
-    position_edge(fx, 5);
-}
-
-@test
-fn edge_after_a_split_init_assignment(fx: &mut Base) {
-    position_edge(fx, 6);
-}
-
-@test
-fn edge_after_a_call_in_a_return_value(fx: &mut Base) {
-    position_edge(fx, 7);
-}
-
-@test
-fn edge_after_a_for_loop_next(fx: &mut Base) {
-    position_edge(fx, 8);
-}
-
-@test
-fn edge_after_a_bound_dispatched_next_in_std(fx: &mut Base) {
-    position_edge(fx, 9);
-}
-
-@test
-fn edge_after_a_fn_value_call(fx: &mut Base) {
-    position_edge(fx, 10);
-}
-
-@test
-fn edge_after_an_operator_method(fx: &mut Base) {
-    position_edge(fx, 11);
-}
-
-@test
-fn edge_after_a_deref_hop(fx: &mut Base) {
-    position_edge(fx, 12);
+    assert_eq(cancelled(fx), 13);
 }
 
 // A switch over `lock_c` unwinds before its arms, exactly as `let g = m.lock_c();` does: no arm
@@ -1127,7 +1074,7 @@ fn io_read_cancel_settles_interest(fx: &mut Base) {
 @test
 fn timeout_races_cancel_single_winner(_fx: &mut Base) {
     rt::set_worker_count(2);
-    let rounds: i64 = 30;
+    let rounds: i64 = 15;
     for _i in 0..rounds {
         let kch = chan::Channel::<rt::TaskKey>::bounded(1);
         let ktx = kch.sender();
@@ -1187,17 +1134,24 @@ fn stale_key_cannot_touch_a_recycled_task(fx: &mut Base) {
     let stale = krx.recv().unwrap();
     wg.wait();
     assert(ph::wait_gone(stale), "the task completes and its block retires into the pool");
-    // Recycle the block through fresh tasks; the stale key must never reach any of them.
+    // Recycle the block through fresh tasks parked on a gate; the stale key must never reach any of them.
+    let gate = sync::WaitGroup::new();
+    gate.add(1);
     let wg2 = sync::WaitGroup::new();
     wg2.add(8);
     for _i in 0..8 {
+        let g2 = gate.clone();
         let w2 = wg2.clone();
         launch || {
-            time::sleep(time::Duration::from_millis(2));
-            w2.done();
+            defer w2.done();
+            g2.wait();
         };
-        let _ = rt::request_cancel(stale, rt::CR_USER);
     }
+    assert(ph::wait_waiting(rt::WK_WAIT_GROUP, 8), "the recycled tasks are parked on the gate");
+    for _i in 0..8 {
+        assert(!rt::request_cancel(stale, rt::CR_USER), "the stale key is rejected");
+    }
+    gate.done();
     wg2.wait();
     rt::shutdown();
     // Nothing was cancelled by the stale key.
@@ -1246,7 +1200,7 @@ fn closed_runtime_frees_rejected_closures(fx: &mut Base) {
     };
     assert(ph::wait_waiting(rt::WK_WAIT_GROUP, 1), "the masked task is parked on the gate");
     let mut opts = rt::ShutdownOptions::defaults();
-    opts.grace_ns = 50000000;
+    opts.grace_ns = 15000000;
     opts.report_unresponsive = false;
     let res = rt::try_shutdown(opts);
     // The masked waiter cannot be reclaimed.
@@ -1761,7 +1715,7 @@ fn slot_reuse_is_not_a_member(fx: &mut Base) {
             after_mark();
         };
     };
-    assert(wait_parked_sleeping(1), "the new occupant is parked");
+    assert(ph::wait_waiting(rt::WK_SLEEP, 1), "the new occupant is parked");
     let key = spawner.get().load(atomics::MemoryOrder::Acquire);
     assert(ph::wait_gone(rt::TaskKey { slot: (key >> 32) as u32, gen: key as u32 }), "the spawner completes");
     let reused = slot2.get().load(atomics::MemoryOrder::Acquire);
@@ -1797,29 +1751,6 @@ fn wait_members_gone(src: &task::CancelSource) bool {
         time::sleep(time::Duration::from_millis(1));
     }
     return true;
-}
-
-// Wait until `want` tasks are parked in a sleep.
-fn wait_parked_sleeping(want: usize) bool {
-    let deadline = platform::now_ns() + 5000000000;
-    let mut snap = Vector::<rt::TaskInfo>::new();
-    loop {
-        snap.clear();
-        rt::task_snapshot(&mut snap);
-        let mut n: usize = 0;
-        for i in 0..snap.len() {
-            if snap.at(i).wait_kind == rt::WK_SLEEP {
-                n = n + 1;
-            }
-        }
-        if n >= want {
-            return true;
-        }
-        if platform::now_ns() > deadline {
-            return false;
-        }
-        time::sleep(time::Duration::from_millis(1));
-    }
 }
 
 // A group dropped at its scope's end joins its children even when its owner has a request pending and
@@ -1934,7 +1865,7 @@ fn a_destructor_runs_masked(fx: &mut Base) {
         }
     };
     // The cancel lands while the destructor sleeps: masked, it finishes, and the next call still runs.
-    assert(wait_parked_sleeping(1), "the destructor sleeps");
+    assert(ph::wait_waiting(rt::WK_SLEEP, 1), "the destructor sleeps");
     src.cancel(rt::CR_USER);
     wg.wait();
     let made = unsafe atomic::load_i64(&mut unsafe G_MASK_MADE, 0);

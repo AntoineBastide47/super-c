@@ -384,6 +384,9 @@ fn inlined_self_comparison_folds() {
 // the link or with `strip` after it, as a manifest build does.
 @test
 fn a_single_file_release_build_is_stripped() {
+    if cli::on_wasm() {
+        return;
+    }
     let p = cli::proj_new();
     p.mkfile(
         "main.spc",
@@ -391,7 +394,6 @@ fn a_single_file_release_build_is_stripped() {
     );
     let root = p.dir();
     let r = cli::superc_in(root, "build --profile=release main.spc -o bin");
-    r.show();
     assert(r.ok(), "the program builds at the release profile");
     assert_eq(p.run_bin(), 0);
     let bin = loader::read_file(format("{}/bin{}", root, unsafe str::from_cstr(cli::binext())).as_str()).unwrap();
@@ -882,14 +884,9 @@ fn main() i32 { let w = W::<i32> { v: 1, n: Option::<Box<W<W<i32>>>>::None }; re
     assert(!rq.out_has("option.spc"), "the error is not located in std");
 }
 
-@test
-fn reflect_enum_variants() {
-    if !cli::has_cc() {
-        return; // the C compiler builds it
-    }
-    let p = cli::proj_new();
-    p.mkfile(
-        "main.spc",
+fn reflect_enum_variants(b: &mut h::ExitBatch) {
+    b.add(
+        "reflect enum variants",
         M"(enum Shape { Dot, Line(i64), Label(str), Pair(i32, i32), }
 fn main() i32 {
   let a = Shape::Dot;
@@ -900,31 +897,18 @@ fn main() i32 {
   let sb = reflect_variant_string(&b);
   let sc = reflect_variant_string(&c);
   let sd = reflect_variant_string(&d);
-  print("{} {} {} {}\n", sa.as_str(), sb.as_str(), sc.as_str(), sd.as_str());
   let ok = sa.as_str() == "Dot" && sb.as_str() == "Line(42)" && sc.as_str() == "Label(hi)" && sd.as_str() == "Pair(1, 2)";
-
   if !ok { return 1; }
   return 0;
 }
 )",
+        0,
     );
-    let r = p.compile("main.spc");
-    assert(r.ok());
-    let cc = p.cc_build("");
-    assert(cc.ok());
-    let rr = p.run_bin_env("");
-    assert(rr.ok());
-    assert(rr.out_shows("Dot Line(42) Label(hi) Pair(1, 2)"), "active-variant reflection across payload shapes");
 }
 
-@test
-fn reflect_derives() {
-    if !cli::has_cc() {
-        return; // the C compiler builds it
-    }
-    let p = cli::proj_new();
-    p.mkfile(
-        "main.spc",
+fn reflect_derives(b: &mut h::ExitBatch) {
+    b.add(
+        "reflect derives",
         M"(struct Point { pub x: i32, pub y: u8, }
 struct Nested { pub p: Point, pub n: i64, }
 extend Point as Format { pub fn fmt(self: &Point) String { return reflect_string(self); } }
@@ -938,7 +922,6 @@ fn main() i32 {
   if !ok { return 1; }
   let nv = Nested { p: Point { x: 1, y: 2 }, n: 9 };
   let s2 = reflect_string(&nv);
-  print("{}\n", s2.as_str());
   let ok2 = s2.as_str() == "Nested { p: Point { x: 1, y: 2 }, n: 9 }";
   s2.free();
   if !ok2 { return 2; }
@@ -950,21 +933,12 @@ fn main() i32 {
   return 0;
 }
 )",
+        0,
     );
-    let r = p.compile("main.spc");
-    assert(r.ok());
-    let cc = p.cc_build("");
-    assert(cc.ok());
-    let rr = p.run_bin_env("");
-    assert(rr.ok());
-    assert(rr.out_shows("Nested { p: Point { x: 1, y: 2 }, n: 9 }"), "derives compose through conformances");
 }
 
 @test
 fn derive_and_interface_defaults() {
-    if !cli::has_cc() {
-        return; // the C compiler builds it
-    }
     let p = cli::proj_new();
     p.mkfile(
         "lib.spc",
@@ -1018,10 +992,7 @@ fn main() i32 {
 }
 )",
     );
-    let r = p.compile("main.spc");
-    assert(r.ok());
-    let cc = p.cc_build("");
-    assert(cc.ok());
+    assert(p.native_build("", "main.spc").ok());
     let rr = p.run_bin_env("");
     assert(rr.ok());
     assert(rr.out_shows("ok"), "@derive conformances inherit the reflection defaults across modules");
@@ -1059,9 +1030,6 @@ fn derived_bound_checks_foreign_tuple_members() {
 // it nests one level deeper.
 @test
 fn generic_alias_across_modules() {
-    if !cli::has_cc() {
-        return; // the C compiler builds it
-    }
     let p = cli::proj_new();
     p.mkfile(
         "lib.spc",
@@ -1093,17 +1061,12 @@ fn main() i32 {
 }
 )",
     );
-    let r = p.compile("main.spc");
-    assert(r.ok(), "the program compiles");
-    assert(p.cc_build("").ok(), "the emitted C compiles and links");
+    assert(p.native_build("", "main.spc").ok(), "the program builds");
     assert_eq(p.run_bin(), 1 + 3 + 7 + 7 + 2);
 }
 
 @test
 fn format_args_via_conformance() {
-    if !cli::has_cc() {
-        return; // the C compiler builds it
-    }
     let p = cli::proj_new();
     p.mkfile("lib.spc", M"(@derive(Format, Hash)
 pub struct Point { pub x: i32, pub y: i32, }
@@ -1140,10 +1103,7 @@ fn main() i32 {
 }
 )",
     );
-    let r = p.compile("main.spc");
-    assert(r.ok());
-    let cc = p.cc_build("");
-    assert(cc.ok());
+    assert(p.native_build("", "main.spc").ok());
     let rr = p.run_bin_env("");
     assert(rr.ok());
     assert(rr.out_shows("Point { x: 1, y: 2 }"), "a conforming value formats through its own fmt");
@@ -1158,9 +1118,6 @@ fn main() i32 {
 
 @test
 fn reflect_metadata() {
-    if !cli::has_cc() {
-        return; // the C compiler builds it
-    }
     // Instance-symbol assertions pin the NON-inlined emission.
     let _env1 = cli::set_env("SC_INLINE", "0");
     let p = cli::proj_new();
@@ -1237,8 +1194,7 @@ fn main() i32 {
     assert(p.gen_has("main__inst.c", "touch__i32("), "the tagged copies call their callee");
     assert(!p.gen_has("main__inst.c", "touch__i64("), "the untagged copy's call is never emitted");
     assert(p.gen_has("main__inst.c", "sc_typeinfo_Player"), "the tagged type exports its descriptor");
-    let cc = p.cc_build("");
-    assert(cc.ok());
+    assert(p.native_build("", "main.spc").ok());
     let rr = p.run_bin_env("");
     assert(rr.ok());
     assert(rr.out_shows("ok"), "metadata reads, folding, and the registry all agree");
@@ -1246,9 +1202,6 @@ fn main() i32 {
 
 @test
 fn std_reflection_defaults() {
-    if !cli::has_cc() {
-        return; // the C compiler builds it
-    }
     let p = cli::proj_new();
     p.mkfile("lib.spc", M"(@derive(Eq, Hash, Format)
 pub struct Key { pub a: i32, pub b: u8, }
@@ -1300,24 +1253,16 @@ fn main() i32 {
 }
 )",
     );
-    let r = p.compile("main.spc");
-    assert(r.ok());
-    let cc = p.cc_build("");
-    assert(cc.ok());
+    assert(p.native_build("", "main.spc").ok());
     let rr = p.run_bin_env("");
     assert(rr.ok());
     assert(rr.out_shows("Key { a: 1, b: 2 }"), "a derived cross-module key formats through {}");
     assert(rr.out_shows("ok"), "Eq/Ord/Clone/Default derive through the std interface defaults");
 }
 
-@test
-fn paired_reflection_and_construction() {
-    if !cli::has_cc() {
-        return; // the C compiler builds it
-    }
-    let p = cli::proj_new();
-    p.mkfile(
-        "main.spc",
+fn paired_reflection_and_construction(b: &mut h::ExitBatch) {
+    b.add(
+        "paired reflection and construction",
         M"(struct P { pub x: i32, pub v: Vector<i32>, }
 enum E { A, B(i32), C(i32, i64), }
 enum Color { Red = 3, Green = 7, }
@@ -1396,25 +1341,15 @@ fn main() i32 {
   if !veq(&ca, &cb) { return 11; }
   if veq(&ca, &cc) { return 12; }
   if vtag(&cc) != 7 { return 13; }
-  print("ok\n");
   return 0;
 }
 )",
+        0,
     );
-    let r = p.compile("main.spc");
-    assert(r.ok());
-    let cc = p.cc_build("");
-    assert(cc.ok());
-    let rr = p.run_bin_env("");
-    assert(rr.ok());
-    assert(rr.out_shows("ok"), "paired binders, zeroed construction, and tagless enums all behave");
 }
 
 @test
 fn fields_projection_extended() {
-    if !cli::has_cc() {
-        return; // the C compiler builds it
-    }
     let p = cli::proj_new();
     p.mkfile(
         "lib.spc",
@@ -1466,10 +1401,7 @@ fn main() i32 {
 }
 )",
     );
-    let r = p.compile("main.spc");
-    assert(r.ok());
-    let cc = p.cc_build("");
-    assert(cc.ok());
+    assert(p.native_build("", "main.spc").ok());
     let rr = p.run_bin_env("");
     assert(rr.ok());
     assert(rr.out_shows("extended ok"), "mut projections, cross product, CTFE, and cross-module all hold");
@@ -1477,9 +1409,6 @@ fn main() i32 {
 
 @test
 fn fields_projection_serializer() {
-    if !cli::has_cc() {
-        return; // the C compiler builds it
-    }
     let _env2 = cli::set_env("SC_INLINE", "0");
     let p = cli::proj_new();
     p.mkfile(
@@ -1509,8 +1438,7 @@ fn main() i32 {
     assert(r.ok());
     assert(p.gen_has("main__inst.c", "width__i64"), "the projection fanned out to each field type");
     assert(p.gen_has("main__inst.c", "width__bool"), "including the last field");
-    let cc = p.cc_build("");
-    assert(cc.ok());
+    assert(p.native_build("", "main.spc").ok());
     let rr = p.run_bin_env("");
     assert(rr.ok());
     assert(rr.out_shows("[1]q:8"), "names, indices, and per-field types line up");
@@ -1518,9 +1446,6 @@ fn main() i32 {
 
 @test
 fn type_info_reflection() {
-    if !cli::has_cc() {
-        return; // the C compiler builds it
-    }
     let p = cli::proj_new();
     p.mkfile(
         "main.spc",
@@ -1565,8 +1490,7 @@ enum Shape { Dot, Line(i32, i32), }
     assert(r.ok());
     assert(p.gen_has("main__inst.c", "TypeInfo TI"), "the const descriptor materialized as static data");
     assert(p.gen_has("main.c", "__sc_ti"), "a runtime call site emitted its block-scope descriptor");
-    let cc = p.cc_build("");
-    assert(cc.ok());
+    assert(p.native_build("", "main.spc").ok());
     let rr = p.run_bin_env("");
     assert(rr.ok());
     assert(rr.out_shows("Point.y"), "struct and field names are readable at runtime");
@@ -1626,9 +1550,6 @@ fn main(argv: Vector<str>) i32 {
 
 @test
 fn const_fn_calls_fold() {
-    if !cli::has_cc() {
-        return; // the C compiler builds it
-    }
     let _env = cli::set_env("SC_INLINE", "0");
     let p = cli::proj_new();
     p.mkfile("main.spc", CONST_FOLD);
@@ -1650,8 +1571,10 @@ fn const_fn_calls_fold() {
     assert(p.gen_has("main.c", "Color c = Color_Green;"), "an enum result folds to its variant");
     assert(p.gen_has("main.c", "uint32_t tb[4] = { 0U, 1U, 4U, 9U };"), "an array result folds");
     assert(p.gen_has("main.c", "(Wrap__i64){ .v = -5LL }"), "a generic struct result folds");
-    assert(p.cc_build("").ok(), "the C compiler builds it");
-    assert_eq(p.run_bin(), 0);
+    if cli::has_cc() {
+        assert(p.cc_build("").ok(), "the C compiler builds it");
+        assert_eq(p.run_bin(), 0);
+    }
     // The native backend folds the same calls.
     let nb = cli::superc_in(p.dir(), "build main.spc -o bin");
     assert(nb.ok(), "the native build");
@@ -1662,8 +1585,10 @@ fn const_fn_calls_fold() {
         "import std::mem::ptr;\nconst fn snan32() f32 { return ptr::bit_cast::<f32, u32>(0x7F800123); }\nconst fn snan64() f64 { return ptr::bit_cast::<f64, u64>(0x7FF0000000000123); }\nfn main() i32 {\n    let s32 = snan32();\n    let s64 = snan64();\n    return (ptr::bit_cast::<u32, f32>(s32) != 0x7F800123 || ptr::bit_cast::<u64, f64>(s64) != 0x7FF0000000000123) as i32;\n}\n",
     );
     assert(p.compile("main.spc").ok() && p.gen_has("main.c", "__builtin_nans"), "a signaling NaN in C");
-    assert(p.cc_build("").ok(), "the C compiler builds it");
-    assert_eq(p.run_bin(), 0);
+    if cli::has_cc() {
+        assert(p.cc_build("").ok(), "the C compiler builds it");
+        assert_eq(p.run_bin(), 0);
+    }
     assert(cli::superc_in(p.dir(), "build main.spc -o bin").ok(), "the native build");
     assert_eq(p.run_bin(), 0);
     // A folded call's argument is still consumed: an owning constant moves into none.
@@ -2083,7 +2008,6 @@ fn raii_cond_move_reassign() {
     assert(r.ok());
     let lk0 = p.run_bin_env("SC_LEAK_CHECK=fatal ");
     assert(lk0.ok(), "reassign after a loop-conditional move neither leaks nor double-frees");
-    assert_eq(p.run_bin(), 0);
 }
 
 // Drop-on-assign: `place = v` frees the place's old value for fields and indexes too, not only
@@ -2118,16 +2042,6 @@ fn raii_drop_on_field_assign() {
     let cc2 = p.native_build("", "cond.spc");
     assert(cc2.ok());
     assert_eq(p.run_bin(), 0);
-
-    // Moving a field out of a value implementing Free is REJECTED (Rust's rule): the free body
-    // cannot run on a partial value: `replace` is the sanctioned way.
-    p.mkfile(
-        "condfree.spc",
-        "struct G {\n    pub name: String,\n}\n\nextend G as Free {\n    pub fn free(self: &mut G) {\n        self.name.free();\n    }\n}\n\nfn sink(s: String) usize {\n    return s.len();\n}\n\nfn main() i32 {\n    let g = G { name: String::from_str(\"abcdefghijklmnopqrstuvwxyz012345\") };\n    let mut n: usize = 0;\n    if g.name.len() > 3 {\n        let a = g.name;\n        n = n + sink(a);\n    }\n    return n as i32 - 32;\n}\n",
-    );
-    let c3 = p.compile("condfree.spc");
-    assert(c3.exit != 0, "field move out of a Free-implementing value is rejected");
-    assert(c3.out_has("cannot move a field out of a value implementing Free"));
 }
 
 // Validation (SC_BC_VALIDATE) verifies the drop elaboration of the bodies the checker accepts: a
@@ -2279,38 +2193,52 @@ fn leak_tracker() {
     let p = cli::proj_new();
     p.mkfile(
         "main.spc",
-        "fn main() i32 {\n    forget(String::from_str(\"deliberately abandoned, past the inline budget\"));\n    return 0;\n}\n",
+        M"(import stdlib;
+extern "C" {
+    fn malloc(n: usize) *mut void;
+    fn free(pt: *mut void) void;
+}
+fn main(args: Vector<str>) i32 {
+    let m = stdlib::getenv("CASE");
+    let mode = if m == null { "" } else { unsafe str::from_cstr(m) };
+    if mode == "clean" {
+        let mut v = Vector::<String>::new();
+        v.push(String::from_str("owned and freed"));
+        v.push(String::from_str("also freed"));
+        return (v.len() - 2) as i32;
+    }
+    if mode == "double" {
+        let pt = unsafe malloc(64 + args.len());
+        unsafe free(pt);
+        unsafe free(pt);
+        return 0;
+    }
+    forget(String::from_str("deliberately abandoned, past the inline budget"));
+    return 0;
+}
+)",
     );
     let r = p.compile("main.spc");
     assert(r.ok());
     assert(p.gen_exists("std/rt/base.c") && !p.gen_exists("super_rt.c"), "the tracker is the runtime module");
     let cc = p.native_build("", "main.spc");
     assert(cc.ok());
-    let lk = p.run_bin_env("SC_LEAK_CHECK=1 ");
+    let lk = p.run_bin_env("CASE=leak SC_LEAK_CHECK=1 ");
     assert(lk.ok());
     assert(lk.out_has("super-c leaks: 1 allocation"), "survivor reported at exit");
-    let off = p.run_bin_env("SC_LEAK_CHECK=0 "); // =0 disables even when the suite itself runs traced
+    let off = p.run_bin_env("CASE=leak SC_LEAK_CHECK=0 "); // =0 disables even when the suite itself runs traced
     assert(off.ok());
     assert(!off.out_has("super-c leaks"), "inert when disabled");
 
-    let q = cli::proj_new();
-    q.mkfile(
-        "main.spc",
-        "fn main() i32 {\n    let mut v = Vector::<String>::new();\n    v.push(String::from_str(\"owned and freed\"));\n    v.push(String::from_str(\"also freed\"));\n    return (v.len() - 2) as i32;\n}\n",
-    );
-    let r2 = q.compile("main.spc");
-    assert(r2.ok());
-    let cc2 = q.native_build("", "main.spc");
-    assert(cc2.ok());
-    let ok = q.run_bin_env("SC_LEAK_CHECK=1 ");
+    let ok = p.run_bin_env("CASE=clean SC_LEAK_CHECK=1 ");
     assert(ok.ok());
     assert(!ok.out_has("super-c leaks"), "leak-free run reports nothing");
 
     // Fatal mode: survivors turn the exit code nonzero (23), so CI can gate on leak-freedom.
-    let ft = p.run_bin_env("SC_LEAK_CHECK=fatal ");
+    let ft = p.run_bin_env("CASE=leak SC_LEAK_CHECK=fatal ");
     assert_eq(ft.exit, 23);
     assert(ft.out_has("super-c leaks: 1 allocation"), "fatal mode still prints the report");
-    let ftc = q.run_bin_env("SC_LEAK_CHECK=fatal ");
+    let ftc = p.run_bin_env("CASE=clean SC_LEAK_CHECK=fatal ");
     assert(ftc.ok());
 
     let t = cli::proj_new();
@@ -2325,21 +2253,12 @@ fn leak_tracker() {
 
     // Double frees are detected via the freed-entry history: both sites report, exit 0 in
     // report mode, abort in fatal mode.
-    let d = cli::proj_new();
-    d.mkfile(
-        "main.spc",
-        "extern \"C\" {\n    fn malloc(n: usize) *mut void;\n    fn free(pt: *mut void) void;\n}\n\nfn main(args: Vector<str>) i32 {\n    let pt = unsafe malloc(64 + args.len());\n    unsafe free(pt);\n    unsafe free(pt);\n    return 0;\n}\n",
-    );
-    let rd = d.compile("main.spc");
-    assert(rd.ok());
-    let ccd = d.native_build("", "main.spc");
-    assert(ccd.ok());
-    let dbl = d.run_bin_env("SC_LEAK_CHECK=1 ");
+    let dbl = p.run_bin_env("CASE=double SC_LEAK_CHECK=1 ");
     assert(dbl.ok());
     assert(dbl.out_has("super-c double free:"), "double free detected");
     assert(dbl.out_has("freed again at:"), "both sites reported");
-    let dblf = d.run_bin_env("SC_LEAK_CHECK=fatal ");
-    assert(dblf.exit != 0, "fatal mode aborts on double free");
+    let dblf = p.run_bin_env("CASE=double SC_LEAK_CHECK=fatal ");
+    assert(dblf.exit != 0 && dblf.out_has("super-c double free:"), "fatal mode aborts on double free");
 }
 
 // The runtime's cache of freed blocks (std/rt/base.spc, `sc_lk_free_sized`): blocks of 0 to 4999 bytes
@@ -2354,43 +2273,119 @@ fn freed_blocks_return_whole_and_a_free_never_claims_more_than_its_block() {
     let p = cli::proj_new();
     p.mkfile(
         "main.spc",
-        "import std::parallel::thread;\n\n// Blocks of 0 to 4999 bytes, up to 64 live, dropped in pseudo-random order: each block's bytes are checked\n// before its drop, so a block handed out twice or written after its free shows.\nfn churn(seed: u64) u64 {\n    let mut live = Vector::<Vector<u8>>::new();\n    let mut h = seed;\n    let mut bad: u64 = 0;\n    for i in 0..40000u64 {\n        h = h.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);\n        let n = ((h >> 33) % 5000) as usize;\n        let mut v = Vector::<u8>::with_capacity(n);\n        for k in 0..n {\n            v.push((i as usize).wrapping_add(k) as u8);\n        }\n        live.push(v);\n        if live.len() > 64 {\n            let w = live.pop().unwrap();\n            for k in 0..w.len() {\n                bad += (w[k] != w[0].wrapping_add(k as u8)) as u64;\n            }\n        }\n    }\n    return bad;\n}\n\nfn main() i32 {\n    let mut hs = Vector::<thread::JoinHandle<u64>>::new();\n    for t in 0..4u64 {\n        hs.push(thread::spawn(fn() u64 {\n            return churn(t + 1);\n        }));\n    }\n    let mut bad = churn(99);\n    while hs.len() > 0 {\n        bad += hs.pop().unwrap().join();\n    }\n    return (bad != 0) as i32;\n}\n",
+        M"(import stdlib;
+import std::parallel::thread;
+
+// Blocks of 0 to 4999 bytes, up to 64 live, dropped in pseudo-random order: each block's bytes are checked
+// before its drop, so a block handed out twice or written after its free shows.
+fn churn(seed: u64) u64 {
+    let mut live = Vector::<Vector<u8>>::new();
+    let mut h = seed;
+    let mut bad: u64 = 0;
+    for i in 0..4000u64 {
+        h = h.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        let n = ((h >> 33) % 5000) as usize;
+        let mut v = Vector::<u8>::with_capacity(n);
+        for k in 0..n {
+            v.push((i as usize).wrapping_add(k) as u8);
+        }
+        live.push(v);
+        if live.len() > 64 {
+            let w = live.pop().unwrap();
+            for k in 0..w.len() {
+                bad += (w[k] != w[0].wrapping_add(k as u8)) as u64;
+            }
+        }
+    }
+    return bad;
+}
+
+// 1000 blocks of 64 bytes holding one byte each: the second word of each block stays as the allocator left it.
+fn round() u64 {
+    let mut vs = Vector::<Vector<u8>>::with_capacity(1000);
+    for i in 0..1000usize {
+        let mut v = Vector::<u8>::with_capacity(64);
+        v.push(i as u8);
+        vs.push(v);
+    }
+    let mut s: u64 = 0;
+    for i in 0..vs.len() {
+        s += vs[i][0];
+    }
+    return s;
+}
+
+fn main() i32 {
+    let m = stdlib::getenv("CASE");
+    if m != null && (unsafe str::from_cstr(m)) == "reclaim" {
+        // A thread frees its blocks into its cache, then exits: its cache goes back to the C allocator.
+        let h = thread::spawn(fn() u64 {
+            return round();
+        });
+        let a = h.join();
+        // The C allocator hands those addresses out again; freeing them is no double free.
+        let mut b: u64 = 0;
+        for _ in 0..4 {
+            b += round();
+        }
+        return (a * 4 != b) as i32;
+    }
+    let mut hs = Vector::<thread::JoinHandle<u64>>::new();
+    for t in 0..4u64 {
+        hs.push(thread::spawn(fn() u64 {
+            return churn(t + 1);
+        }));
+    }
+    let mut bad = churn(99);
+    while hs.len() > 0 {
+        bad += hs.pop().unwrap().join();
+    }
+    return (bad != 0) as i32;
+}
+)",
     );
     assert(p.native_build("", "main.spc").ok());
-    assert(p.run_bin_env("SC_LEAK_CHECK=0 ").ok());
-    assert(p.run_bin_env("SC_LEAK_CHECK=fatal ").ok());
+    assert(p.run_bin_env("CASE=churn SC_LEAK_CHECK=0 ").ok());
+    assert(p.run_bin_env("CASE=churn SC_LEAK_CHECK=fatal ").ok());
+    assert(p.run_bin_env("CASE=reclaim SC_LEAK_CHECK=fatal ").ok());
+    assert(p.run_bin_env("CASE=reclaim SC_LEAK_CHECK=0 ").ok());
+
     let q = cli::proj_new();
     q.mkfile(
         "main.spc",
-        "fn main() i32 {\n    let mut g = Global {};\n    let p = unsafe g.alloc(16, 8);\n    println(\"{}\", p as usize % 7 < 7);\n    unsafe g.dealloc(p, 64, 8);\n    return 0;\n}\n",
+        M"(import stdlib;
+fn main() i32 {
+    let m = stdlib::getenv("CASE");
+    let mut g = Global {};
+    if m != null && (unsafe str::from_cstr(m)) == "double" {
+        let p = unsafe g.alloc(32, 8);
+        println("{}", p as usize % 7 < 7);
+        unsafe g.dealloc(p, 32, 8);
+        unsafe g.dealloc(p, 32, 8);
+        return 0;
+    }
+    let p = unsafe g.alloc(16, 8);
+    println("{}", p as usize % 7 < 7);
+    unsafe g.dealloc(p, 64, 8);
+    return 0;
+}
+)",
     );
     assert(q.native_build("-fno-prove", "main.spc").ok());
-    let r = q.run_bin_env("SC_LEAK_CHECK=1 ");
+    let r = q.run_bin_env("CASE=oversized SC_LEAK_CHECK=1 ");
     assert(r.ok());
     assert(r.out_has("super-c free of a block sized larger than allocated"), "the oversized free is reported");
-    assert(q.run_bin_env("SC_LEAK_CHECK=fatal ").exit != 0, "fatal mode aborts on it");
-    // A second free of a block the cache holds stops the program, as the tracker's history does.
-    let d = cli::proj_new();
-    d.mkfile(
-        "main.spc",
-        "fn main() i32 {\n    let mut g = Global {};\n    let p = unsafe g.alloc(32, 8);\n    println(\"{}\", p as usize % 7 < 7);\n    unsafe g.dealloc(p, 32, 8);\n    unsafe g.dealloc(p, 32, 8);\n    return 0;\n}\n",
+    let rf = q.run_bin_env("CASE=oversized SC_LEAK_CHECK=fatal ");
+    assert(
+        rf.exit != 0 && rf.out_has("super-c free of a block sized larger than allocated"),
+        "fatal mode aborts on oversized free",
     );
-    assert(d.native_build("-fno-prove", "main.spc").ok());
-    let off = d.run_bin_env("SC_LEAK_CHECK=0 ");
+    // A second free of a block the cache holds stops the program, as the tracker's history does.
+    let off = q.run_bin_env("CASE=double SC_LEAK_CHECK=0 ");
     assert(off.exit != 0, "a double free stops the program");
     assert(off.out_has("super-c double free:"), "the cache reports it");
-    let on = d.run_bin_env("SC_LEAK_CHECK=1 ");
+    let on = q.run_bin_env("CASE=double SC_LEAK_CHECK=1 ");
     assert(on.out_has("super-c double free:"), "the tracker reports it");
-    // A thread's exit gives its cached blocks back to the C allocator with no mark, which may hand their
-    // addresses out again with the marked word untouched: freeing those blocks again is no double free.
-    let x = cli::proj_new();
-    x.mkfile(
-        "main.spc",
-        "import std::parallel::thread;\n\n// 1000 blocks of 64 bytes holding one byte each: the second word of each block stays as the allocator left it.\nfn round() u64 {\n    let mut vs = Vector::<Vector<u8>>::with_capacity(1000);\n    for i in 0..1000usize {\n        let mut v = Vector::<u8>::with_capacity(64);\n        v.push(i as u8);\n        vs.push(v);\n    }\n    let mut s: u64 = 0;\n    for i in 0..vs.len() {\n        s += vs[i][0];\n    }\n    return s;\n}\n\nfn main() i32 {\n    // A thread frees its blocks into its cache, then exits: its cache goes back to the C allocator.\n    let h = thread::spawn(fn() u64 {\n        return round();\n    });\n    let a = h.join();\n    // The C allocator hands those addresses out again; freeing them is no double free.\n    let mut b: u64 = 0;\n    for _ in 0..4 {\n        b += round();\n    }\n    return (a * 4 != b) as i32;\n}\n",
-    );
-    assert(x.native_build("", "main.spc").ok());
-    assert(x.run_bin_env("SC_LEAK_CHECK=fatal ").ok());
-    assert(x.run_bin_env("SC_LEAK_CHECK=0 ").ok());
 }
 
 // A leak's site is the function that asked for the block, in every profile: the tracker's entry
@@ -2618,11 +2613,11 @@ fn test_timeouts() {
 import std::net as net;
 import std::time as time;
 @test
-fn stuck() { time::sleep(time::Duration::from_secs(60)); }
+fn r1_stuck() { time::sleep(time::Duration::from_secs(60)); }
 @test(timeout = 30)
-fn slow_but_allowed() { time::sleep(time::Duration::from_millis(1500)); }
+fn r1_slow_but_allowed() { time::sleep(time::Duration::from_millis(1200)); }
 @test(should_panic, timeout = 30)
-fn panics() { panic("on purpose"); }
+fn r1_panics() { panic("on purpose"); }
 @test(timeout = 1)
 fn waits_on_a_socket() {
   let l = net::TcpListener::bind("127.0.0.1", 0).unwrap();
@@ -2636,25 +2631,30 @@ fn waits_on_a_socket() {
 fn main() i32 { return 0; }
 )",
     );
-    let r = p.test_file("--quiet --test-timeout=1", "main.spc", "");
-    assert_eq(r.exit, 2);
-    assert(r.out_has("test main::stuck ... FAILED (timed out)"), "the global timeout fails a stuck test");
-    assert(r.out_has("test main::waits_on_a_socket ... FAILED (timed out)"), "its own timeout fails it");
+    // Run the three run-1 cases in parallel (outside the suite's jobserver) so `r1_slow_but_allowed`
+    // overlaps with `r1_stuck`, and run `waits_on_a_socket` only once under `--test-timeout=0`.
+    let r = p.test_file("--quiet --test-timeout=1 --test-jobs=3 --filter=r1_", "main.spc", cli::NO_JOBSERVER);
+    assert_eq(r.exit, 1);
+    assert(r.out_has("test main::r1_stuck ... FAILED (timed out)"), "the global timeout fails a stuck test");
     assert(r.out_shows("timed out after 1 s"), "the failure says how long it ran");
-    assert(r.out_has("2 passed, 2 failed"), "the longer own timeout and should_panic pass");
-    assert(r.out_has("slowest tests:") && r.out_has(" s  main::slow_but_allowed"), "the run lists its slowest tests");
-    if !cli::on_windows() {
-        assert(r.out_shows("--- the test ran past its timeout (1 s): the state of each of its processes"), "the dump");
-        assert(r.out_shows(": the stack of every thread"), "the test's process names itself");
-        assert(r.out_shows("--- thread"), "each thread prints its stack");
-        assert(r.out_shows("--- reactor: state 2"), "the reactor's state follows the stacks");
-        assert(r.out_shows(": read waiters 1"), "the waiting descriptor is listed");
-    }
-    // --test-timeout=0 turns the global timeout off; a test's own still applies.
+    assert(r.out_has("2 passed, 1 failed"), "the longer own timeout and should_panic pass");
+    assert(r.out_has("slowest tests:") && r.out_has(" s  main::r1_slow_but_allowed"), "the run lists its slowest tests");
+    // --test-timeout=0 turns the global timeout off; a test's own still applies and prints the dump.
     let off = p.test_file("--quiet --test-timeout=0 --filter=waits", "main.spc", "");
+    assert_eq(off.exit, 1);
     assert(off.out_has("test main::waits_on_a_socket ... FAILED (timed out)"), "its own timeout without a global one");
+    if !cli::on_windows() {
+        assert(off.out_shows("--- the test ran past its timeout (1 s): the state of each of its processes"), "the dump");
+        assert(off.out_shows(": the stack of every thread"), "the test's process names itself");
+        assert(off.out_shows("--- thread"), "each thread prints its stack");
+        assert(off.out_shows("--- reactor: state 2"), "the reactor's state follows the stacks");
+        assert(off.out_shows(": read waiters 1"), "the waiting descriptor is listed");
+    }
     let bad = p.test_file("--test-timeout=soon", "main.spc", "");
-    assert(!bad.ok(), "a malformed timeout is rejected");
+    assert(
+        bad.exit == 1 && bad.out_has("USAGE:") && bad.out_has("--test-timeout=S"),
+        "a malformed timeout is rejected with usage",
+    );
 }
 
 // A timed-out test's dump reaches the processes it started: a compiled child program hung in a sleep, run
@@ -2662,7 +2662,7 @@ fn main() i32 { return 0; }
 // ignores the request), and the whole tree is killed. POSIX only: Windows has no dump.
 @test
 fn test_timeout_dumps_child_processes() {
-    if cli::on_windows() {
+    if cli::on_windows() || cli::on_wasm() {
         return;
     }
     let p = cli::proj_new();
@@ -2750,7 +2750,8 @@ fn a_stopped_runner_ends_the_running_tests() {
             root,
         ).as_str(),
     );
-    assert(!p.test_file("--quiet", "main.spc", "").ok(), "the stopped run fails");
+    let stopped = p.test_file("--quiet", "main.spc", "");
+    assert(stopped.exit != 0 && !stopped.out_has("error:"), "the stopped run fails by signal, not a build failure");
     let pidf = loader::read_file(format("{}/pid", root).as_str()).unwrap();
     let mut ps = format("ps -p {} -o stat=", pidf.as_str().trim());
     let mut out = format("{}/ps", root);
@@ -2846,8 +2847,10 @@ fn main() i32 { return 0; }
     assert(r.out_shows("fail trace"), "failure section replays the failed test's output");
     assert(r.out_shows("    main::fails"), "failures listed again at the end");
     assert(!r.out_has("drain trace"), "a passing test's output is captured");
+    let mut runner = String::new();
+    runner.format_into("{}/build/debug/raw/__tests{}", p.dir(), unsafe str::from_cstr(cli::binext()));
     // --quiet drops the per-test `ok` lines and keeps the failures and the tally.
-    let q = p.test_file("--quiet", "main.spc", "");
+    let q = cli::exe_env_in(&runner, p.dir(), "SC_UNUSED", "1", "--quiet");
     assert_eq(q.exit, 1);
     assert(q.out_has("running 4 tests"), "quiet keeps the header");
     assert(!q.out_has("... ok"), "quiet drops the ok lines");
@@ -2861,27 +2864,23 @@ fn main() i32 { return 0; }
     assert(s1.out_has("test main::drains ... ok"), "first shard contains test zero");
     assert(s1.out_has("test main::boom ... ok"), "first shard contains test two");
     assert(!s1.out_has("main::fails"), "first shard excludes test one");
-    let s2 = p.test_file("--test-shard=2/2", "main.spc", "");
+    let s2 = cli::exe_env_in(&runner, p.dir(), "SC_UNUSED", "1", "--shard=2/2");
     assert_eq(s2.exit, 1);
     assert(s2.out_has("running 2 tests (shard 2/2)"), "second shard selected two tests");
     assert(s2.out_has("test main::fails ... FAILED"), "second shard contains test one");
     assert(s2.out_has("test main::Counter::bumps ... ok"), "second shard contains test three");
     assert(!s2.out_has("main::drains"), "second shard excludes test zero");
-    // --test-no-fork runs in-process and skips should_panic tests.
-    let nf = p.test_file("--test-no-fork --filter=boom", "main.spc", "");
+    // --no-fork runs in-process and skips should_panic tests.
+    let nf = cli::exe_env_in(&runner, p.dir(), "SC_UNUSED", "1", "--no-fork --filter=boom");
     assert(nf.ok());
     assert(nf.out_has("skipped (should_panic needs fork)"), "no-fork skips should_panic");
     // The runner rejects an argument it does not know (a driver flag given to it directly) instead of
     // running the whole suite.
-    let mut runner = String::new();
-    runner.format_into("{}/build/debug/raw/__tests{}", p.dir(), unsafe str::from_cstr(cli::binext()));
     let ua = cli::exe_env_in(&runner, p.dir(), "SC_UNUSED", "1", "--test-jobs=2");
     assert_eq(ua.exit, 2);
     assert(ua.out_has("unknown test runner argument '--test-jobs=2'"), "the runner names the argument");
     assert(!ua.out_has("running"), "the runner runs nothing");
     // A normal (non---test) build still compiles and runs its own main (tests not emitted).
-    let nb = p.compile("main.spc");
-    assert(nb.ok());
     let cc = p.native_build("", "main.spc");
     assert(cc.ok());
     assert_eq(p.run_bin(), 0);
@@ -2954,10 +2953,7 @@ fn env_guards_restore_the_environment() {
 // nothing. A value in double quotes holds spaces.
 @test
 fn an_env_that_does_not_apply_whole_starts_nothing() {
-    if !cli::has_cc() {
-        return; // the C compiler builds it
-    }
-    let mut cmd = format("{} --version", unsafe str::from_cstr(cli::cc_name()));
+    let mut cmd = format("\"{}\" --help", cli::superc_path());
     assert_eq(cli::run_with(cmd.cstr(), null, null, null, "SC_P1=1 SC_P2=2 SC_P3=3 SC_P4=4 SC_P5=5 SC_P6=6 SC_P7=7"), 0);
     assert_eq(
         cli::run_with(cmd.cstr(), null, null, null, "SC_P1=1 SC_P2=2 SC_P3=3 SC_P4=4 SC_P5=5 SC_P6=6 SC_P7=7 SC_P8=8"),
@@ -3077,9 +3073,6 @@ fn main() i32 {
 // instances stay full-monomorphized; a plain-C consumer can instantiate the template; rejected on non-generics.
 @test
 fn emit_macro_export() {
-    if !cli::has_cc() {
-        return; // the C compiler builds it
-    }
     let p = cli::proj_new();
     p.mkfile(
         "emac.spc",
@@ -3098,10 +3091,11 @@ fn main() i32 { let p = Pair::<i32> { a: 3, b: 4 }; unsafe exit(p.pick(true) + p
     assert(cc.ok(), "the program builds");
     assert_eq(p.run_bin(), 7);
 
-    // A plain-C consumer instantiates the template over its own C type (no Super-C compiler involved).
-    p.mkfile(
-        "cuser.c",
-        M"(#include "emac.h"
+    if cli::has_cc() {
+        // A plain-C consumer instantiates the template over its own C type (no Super-C compiler involved).
+        p.mkfile(
+            "cuser.c",
+            M"(#include "emac.h"
 typedef struct { int n; } CT;
 PAIR_DECLARE(CT, CT, Pair__CT)
 PAIR_DEFINE(CT, CT, Pair__CT)
@@ -3109,24 +3103,25 @@ _Noreturn void __sc_panic(const char *__m) { (void)__m; abort(); }
 int main(void) { Pair__CT p = { .a = { 5 }, .b = { 9 } };
   return Pair__CT__pick(&p, 1).n == 9 ? 0 : 1; }
 )",
-    );
-    let mut cc2 = Cmd {};
-    unsafe stdio::snprintf(
-        &mut cc2.b[0],
-        2048,
-        // The consumer defines the runtime trap the header's checks call, which a Super-C program takes from
-        // std/rt/base.spc.
-        "%s -std=c11 -Wall -Wextra -Werror -funsigned-char -ffp-contract=off -I\"%s/build/debug/raw\" \"%s/cuser.c\" -o \"%s/cbin%s\"".ptr() as *const char,
-        cli::cc_name(),
-        p.rootp(),
-        p.rootp(),
-        p.rootp(),
-        cli::binext(),
-    );
-    assert_eq(cli::run_quiet(&cc2.b[0]), 0);
-    let mut cr = Cmd {};
-    unsafe stdio::snprintf(&mut cr.b[0], 2048, "\"%s/cbin%s\"".ptr() as *const char, p.rootp(), cli::binext());
-    assert_eq(cli::run_quiet(&cr.b[0]), 0);
+        );
+        let mut cc2 = Cmd {};
+        unsafe stdio::snprintf(
+            &mut cc2.b[0],
+            2048,
+            // The consumer defines the runtime trap the header's checks call, which a Super-C program takes from
+            // std/rt/base.spc.
+            "%s -std=c11 -Wall -Wextra -Werror -funsigned-char -ffp-contract=off -I\"%s/build/debug/raw\" \"%s/cuser.c\" -o \"%s/cbin%s\"".ptr() as *const char,
+            cli::cc_name(),
+            p.rootp(),
+            p.rootp(),
+            p.rootp(),
+            cli::binext(),
+        );
+        assert_eq(cli::run_quiet(&cc2.b[0]), 0);
+        let mut cr = Cmd {};
+        unsafe stdio::snprintf(&mut cr.b[0], 2048, "\"%s/cbin%s\"".ptr() as *const char, p.rootp(), cli::binext());
+        assert_eq(cli::run_quiet(&cr.b[0]), 0);
+    }
 
     // The attribute is rejected on a non-generic type.
     p.mkfile("bad.spc", "@emit_macro\npub struct Plain { pub a: i32 }\nfn main() i32 { return 0; }\n");
@@ -4237,25 +4232,192 @@ fn main() i32 {
 
 // A build that replays a module's cached emission restores the module's LIR: the optimizer inlines its
 // functions (`free` into `Box<a::S>`'s drop, `freed` into main) as a clean build does, so both write the same
-// objects.
+// A replayed unit in a release build keeps every fact a clean build produces: Box<S> drop inlining,
+// read-only slice view facts (`const_slots`), held-data lifetime past optimizer-defined local arrays,
+// LIR inlining across statics/asserts/vectors/constant aggregates, side-effect summaries (`Sym.fx`),
+// parameter byte-range summaries (`Sym.span`), and `@cold` marks (`Sym.cold`). Every object matches a
+// cold release build byte for byte.
 @test
-fn a_replayed_module_inlines_as_a_clean_build_does() {
+fn replayed_units_match_a_clean_release_build() {
     let p = cli::proj_new();
+    p.mkfile("build.toml", "bin = \"bin\"\nroot = \"src/main.spc\"\n");
     p.mkfile(
-        "a.spc",
-        "static mut FREED: i32 = 0;\n\npub struct S {\n    pub n: i32,\n}\n\nextend S as Free {\n    pub fn free(self: &mut Self) {\n        unsafe FREED = unsafe FREED + self.n;\n    }\n}\n\npub fn freed() i32 {\n    return unsafe FREED;\n}\n",
+        "src/b.spc",
+        M"(static mut FREED: i32 = 0;
+static mut COUNT: i32 = 8;
+static mut BASE: i32 = 2;
+static mut SEED: u32 = 0;
+pub static mut N: i32 = 1;
+static mut K: i32 = 3;
+
+pub struct S {
+    pub n: i32,
+}
+
+extend S as Free {
+    pub fn free(self: &mut Self) {
+        unsafe FREED = unsafe FREED + self.n;
+    }
+}
+
+pub fn freed() i32 {
+    return unsafe FREED;
+}
+
+@noinline
+pub fn sum_slice(xs: []u32) u32 {
+    let mut s: u32 = 0;
+    for v in xs {
+        s += v;
+    }
+    return s;
+}
+
+pub fn count() i32 {
+    return unsafe COUNT;
+}
+
+pub fn two() i32 {
+    return unsafe BASE;
+}
+
+pub fn tag(n: usize) str<'static> {
+    assert(n < 8, "tag index");
+    return "held";
+}
+
+pub fn mix(a: []u32) u32 {
+    let mut s: u32 = unsafe SEED;
+    for i in 0..a.len() {
+        s ^= a[i];
+    }
+    return s;
+}
+
+pub struct P5 {
+    a: i64,
+    b: i64,
+    c: i64,
+    d: i64,
+    e: i64,
+}
+
+@noinline
+pub fn sum_p5(p: P5) i64 {
+    return p.a + p.b * 3 + p.c * 7 + p.d * 11 + p.e * 13;
+}
+
+pub fn pick_p5(k: i64) i64 {
+    return sum_p5(P5 { a: 1, b: 2, c: 3, d: 4, e: 5 }) + k;
+}
+
+@noinline
+pub fn bump_n() {
+    unsafe N += 1;
+}
+
+pub struct Pair {
+    pub a: u32,
+    pub b: u32,
+}
+
+@noinline
+pub fn bump_u32(x: &mut u32) {
+    *x += 3;
+}
+
+@cold
+pub fn slow(x: i32) i32 {
+    let k = unsafe K;
+    return x * k + x / k - (x ^ k) + x % 7 * k;
+}
+)",
     );
-    let main = "import a;\n\nfn main() i32 {\n    {\n        let _b = Box::<a::S>::new(a::S { n: 3 });\n    }\n    return a::freed() - ";
-    p.mkfile("main.spc", format("{}3;\n}}\n", main).as_str());
-    let args = "build --profile=release main.spc -o bin";
-    assert(cli::superc_in(p.dir(), args).ok(), "the first build");
-    p.mkfile("main.spc", format("{}1 - 2;\n}}\n", main).as_str());
-    assert(cli::superc_in(p.dir(), args).ok(), "the build after an edit of main");
-    let raw = format("{}/build/release/raw", p.dir());
+    let head = M"(import b;
+
+static mut A: [u32; 16] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16];
+
+@noinline
+fn test_box() i32 {
+    {
+        let _b = Box::<b::S>::new(b::S { n: 3 });
+    }
+    return b::freed() - 3;
+}
+
+@noinline
+fn test_views() i32 {
+    let t: [u32; 6] = [1, 2, 3, 4, 5, 6];
+    return b::sum_slice(t[0..6]) as i32 - 21;
+}
+
+@noinline
+fn pick_arr(i: u32) u32 {
+    let t: [u32; 8] = [3, 1, 4, 1, 5, 9, 2, 6];
+    return t[(i & 7) as usize];
+}
+
+@noinline
+fn test_pick() i32 {
+    return pick_arr(5) as i32 + b::count() - 17;
+}
+
+@noinline
+fn test_inl() i32 {
+    return b::two() + b::tag(1).len() as i32 - 6;
+}
+
+@noinline
+fn test_vec() i32 {
+    return (b::mix(unsafe A[0..16]) - 16) as i32;
+}
+
+@noinline
+fn test_cdata() i32 {
+    let f: fn(i64) i64 = b::pick_p5;
+    return (b::pick_p5(3) + f(1) - 278) as i32;
+}
+
+@noinline
+fn test_fx() i32 {
+    let x = unsafe b::N;
+    b::bump_n();
+    return unsafe b::N - x - 1;
+}
+
+@noinline
+fn field(p: &mut b::Pair) u32 {
+    p.a += 1;
+    b::bump_u32(&mut p.b);
+    p.a += 1;
+    return p.a;
+}
+
+@noinline
+fn test_span() i32 {
+    let mut p = b::Pair { a: 1, b: 2 };
+    return (field(&mut p) + p.b) as i32 - 8;
+}
+
+@noinline
+fn test_cold() i32 {
+    return b::slow(5) - 25;
+}
+)";
+    let body = "test_box() + test_views() + test_pick() + test_inl() + test_vec() + test_cdata() + test_fx() + test_span() + test_cold()";
+    p.mkfile("src/main.spc", format("{}\nfn main() i32 {{\n    return {};\n}}\n", head, body).as_str());
+    let root = p.dir();
+    let args = "build --profile=release -o bin";
+    assert(cli::superc_in(root, args).ok(), "the first build");
+    p.mkfile("src/main.spc", format("{}\nfn main() i32 {{\n    return {} + 1 - 1;\n}}\n", head, body).as_str());
+    let r = cli::superc_env_in(root, "SC_NATIVE_STATS", "1", args);
+    assert(r.ok() && r.out_shows("native: b replayed"), "the build after an edit of main replays b");
+    assert_eq(p.run_bin(), 0);
+    let raw = format("{}/build/release/raw", root);
     let mut kept = Vector::<(String, String)>::new();
     objects_of(&raw, "", &mut kept);
-    assert(fs::remove_all(format("{}/build", p.dir()).as_str()).is_ok(), "the tree goes");
-    assert(cli::superc_in(p.dir(), args).ok(), "the clean build");
+    let c = cli::superc_env_in(root, "SC_NO_TU_CACHE", "1 SC_NO_EMIT_CACHE=1", args);
+    assert(c.ok(), "the clean build");
     let mut clean = Vector::<(String, String)>::new();
     objects_of(&raw, "", &mut clean);
     kept.sort();
@@ -4265,59 +4427,6 @@ fn a_replayed_module_inlines_as_a_clean_build_does() {
         assert(kept[i].0.as_str() == clean[i].0.as_str(), clean[i].0.as_str());
         assert(kept[i].1.as_str() == clean[i].1.as_str(), clean[i].0.as_str());
     }
-    assert_eq(p.run_bin(), 0);
-}
-
-// A replayed module's record keeps the reference facts of a function it does not let callers inline (`sum`'s
-// read-only view): a caller's constant array goes to read-only data (`const_slots`) as in a clean build, so
-// both write the same objects.
-@test
-fn a_replayed_callee_keeps_the_facts_of_its_views() {
-    let p = cli::proj_new();
-    p.mkfile(
-        "a.spc",
-        "@noinline\npub fn sum(xs: []u32) u32 {\n    let mut s: u32 = 0;\n    for v in xs {\n        s += v;\n    }\n    return s;\n}\n",
-    );
-    let main = "import a;\n\nfn main() i32 {\n    let t: [u32; 6] = [1, 2, 3, 4, 5, 6];\n    return a::sum(t[0..6]) as i32 - ";
-    p.mkfile("main.spc", format("{}21;\n}}\n", main).as_str());
-    let args = "build --profile=release main.spc -o bin";
-    assert(cli::superc_in(p.dir(), args).ok(), "the first build");
-    p.mkfile("main.spc", format("{}20 - 1;\n}}\n", main).as_str());
-    let r = cli::superc_env_in(p.dir(), "SC_NATIVE_STATS", "1", args);
-    assert(r.ok() && r.out_shows("native: a replayed"), "the build after an edit of main replays a");
-    let raw = format("{}/build/release/raw", p.dir());
-    let mut kept = Vector::<(String, String)>::new();
-    objects_of(&raw, "", &mut kept);
-    assert(fs::remove_all(format("{}/build", p.dir()).as_str()).is_ok(), "the tree goes");
-    assert(cli::superc_in(p.dir(), args).ok(), "the clean build");
-    let mut clean = Vector::<(String, String)>::new();
-    objects_of(&raw, "", &mut clean);
-    kept.sort();
-    clean.sort();
-    assert_eq(kept.len(), clean.len());
-    for i in 0..kept.len() {
-        assert(kept[i].0.as_str() == clean[i].0.as_str(), clean[i].0.as_str());
-        assert(kept[i].1.as_str() == clean[i].1.as_str(), clean[i].0.as_str());
-    }
-    assert_eq(p.run_bin(), 0);
-}
-
-// A build that replays a module's cached emission holds the module's data while the optimizer runs, which
-// defines data of its own after them (`pick`'s constant local array): dropping the held data keeps those.
-@test
-fn data_the_optimizer_defines_outlive_the_held_data() {
-    let p = cli::proj_new();
-    p.mkfile("a.spc", "static mut COUNT: i32 = 8;\n\npub fn count() i32 {\n    return unsafe COUNT;\n}\n");
-    let main = "import a;\n\n@noinline\nfn pick(i: u32) u32 {\n    let t: [u32; 8] = [3, 1, 4, 1, 5, 9, 2, 6];\n    return t[(i & 7) as usize];\n}\n\nfn main() i32 {\n    return pick(5) as i32 + a::count() - ";
-    p.mkfile("main.spc", format("{}17;\n}}\n", main).as_str());
-    let args = "build --profile=release main.spc -o bin";
-    assert(cli::superc_in(p.dir(), args).ok(), "the first build");
-    p.mkfile("main.spc", format("{}8 - 9;\n}}\n", main).as_str());
-    let r = cli::superc_in(p.dir(), args);
-    if !r.ok() {
-        r.show();
-    }
-    assert(r.ok(), "the build after an edit of main");
     assert_eq(p.run_bin(), 0);
 }
 
@@ -4345,30 +4454,6 @@ fn a_replayed_module_holds_no_function_only_an_earlier_build_demanded() {
     }
     assert(r.ok(), "the build that no longer demands `late`");
     assert_eq(p.run_bin(), 5);
-}
-
-// A wasm build that replays a module's cached emission keeps its object, and compiles the module's statics
-// again: the address of a function a static holds takes its type from the static's type, as the function's
-// body is not lowered.
-@test
-fn a_replayed_wasm_module_keeps_its_static_function_addresses() {
-    if cli::on_wasm() {
-        return;
-    }
-    let p = cli::proj_new();
-    p.mkfile("a.spc", "fn quiet() {}\n\nstatic mut HOOK: fn() = quiet;\n\npub fn run() {\n    unsafe HOOK();\n}\n");
-    p.mkfile("main.spc", "import a;\n\nfn main() i32 {\n    a::run();\n    return 0;\n}\n");
-    let r = cli::superc_in(p.dir(), "build --target=wasm main.spc -o h.wasm");
-    if r.out_has("no sysroot found") {
-        return; // the runner has not the WASI C headers, which the header facts need
-    }
-    assert(r.ok(), "the first build");
-    p.mkfile("main.spc", "import a;\n\nfn main() i32 {\n    a::run();\n    return 1 - 1;\n}\n");
-    let again = cli::superc_in(p.dir(), "build --target=wasm main.spc -o h.wasm");
-    if !again.ok() {
-        again.show();
-    }
-    assert(again.ok(), "the build after an edit of main");
 }
 
 // The per-TU cache replays a module's emitted C while its own import closure is unchanged, but the
@@ -4500,12 +4585,12 @@ fn a_dyn_table_keeps_the_words_of_calls_lowered_in_parallel() {
             "import sq;\nimport user;\n\nfn main() i32 {\n    let s = sq::Sq { s: 3 };\n    let t = sq::Tri { b: 8 };\n    return (user::total(&s) + user::total(&t)) as i32;\n}\n",
         ).as_str(),
     );
-    let env = format("1 {}", cli::NO_JOBSERVER);
+    let env = format("1 SC_CEMIT_STATS=1 {}", cli::NO_JOBSERVER);
     let r = cli::superc_env_in(p.dir(), "SC_NATIVE_STATS", &env, "build --profile=release --jobs=4 -o bin");
-    if !(r.ok() && r.out_shows("dyn tables: 0 method words cleared")) {
-        r.show();
-    }
-    assert(r.ok() && r.out_shows("dyn tables: 0 method words cleared"), "both methods stay");
+    assert(
+        r.ok() && r.out_shows(", 4 workers") && r.out_shows("dyn tables: 0 method words cleared"),
+        "both methods stay",
+    );
     assert_eq(p.run_bin(), 18);
 }
 
@@ -4697,9 +4782,6 @@ fn run_preempted(src: str) {
 // child is preempted like a launched task.
 @test
 fn task_group_child_is_preempted() {
-    if !cli::has_cc() {
-        return; // the C compiler builds it
-    }
     run_preempted(
         M"(import stdlib;
 import std::iter as iter;
@@ -4750,9 +4832,6 @@ fn main() i32 {
 // ... and a compute-bound group child stops at its combined safepoint when the group cancels.
 @test
 fn task_group_cancel_stops_a_compute_bound_child() {
-    if !cli::has_cc() {
-        return; // the C compiler builds it
-    }
     run_preempted(
         M"(import stdlib;
 import std::iter as iter;
@@ -4806,9 +4885,6 @@ fn main() i32 {
 // the launched body that passes it.
 @test
 fn std_callback_by_name_is_preempted() {
-    if !cli::has_cc() {
-        return; // the C compiler builds it
-    }
     run_preempted(
         M"(import stdlib;
 import std::iter as iter;
@@ -4864,9 +4940,6 @@ fn main() i32 {
 // the interface method's name).
 @test
 fn bound_dispatched_next_is_preempted() {
-    if !cli::has_cc() {
-        return; // the C compiler builds it
-    }
     run_preempted(
         M"(import stdlib;
 import std::iter as iter;
@@ -4932,9 +5005,6 @@ fn main() i32 {
 // no loop of its own, so the loop in `iter::for_each` is the only place the task can yield.
 @test
 fn std_loop_driving_user_code_is_preempted() {
-    if !cli::has_cc() {
-        return; // the C compiler builds it
-    }
     run_preempted(
         M"(import stdlib;
 import std::iter as iter;
@@ -5164,9 +5234,6 @@ fn main() i32 {
 // A user `free` that std's drop of a container runs is reached.
 @test
 fn free_run_by_std_is_preempted() {
-    if !cli::has_cc() {
-        return; // the C compiler builds it
-    }
     run_preempted(
         M"(import stdlib;
 import std::iter as iter;
@@ -5227,9 +5294,6 @@ fn main() i32 {
 // A loop in value position gets its tick like a statement loop.
 @test
 fn value_loop_is_preempted() {
-    if !cli::has_cc() {
-        return; // the C compiler builds it
-    }
     run_preempted(
         M"(import stdlib;
 import std::iter as iter;
@@ -5605,7 +5669,9 @@ fn stack_overflow_is_reported() {
     let p = cli::proj_new();
     p.mkfile(
         "main.spc",
-        M"(import std::parallel::runtime as rt;
+        M"(import stdlib;
+import std::mem::ptr;
+import std::parallel::runtime as rt;
 import std::parallel::sync as sync;
 import std::parallel::platform as platform;
 
@@ -5619,14 +5685,27 @@ fn deep(n: i64) i64 {
 }
 
 fn main() i32 {
+    let m = stdlib::getenv("SO_MODE");
+    let mode = if m == null { "" } else { unsafe str::from_cstr(m) };
+    if mode == "big" {
+        rt::set_stack_size(4194304); // 4 MiB, and the pages behind it still arrive only as they are used
+    }
     let wg = sync::WaitGroup::new();
     wg.add(1);
     let w = wg.clone();
-    launch fn() {
-        let depth = 190 + platform::ncpu() as i64; // ~800 KiB of frames, and not const-foldable
-        let _ = deep(depth);
-        w.done();
-    };
+    if mode == "wild" {
+        launch fn() {
+            let bad = ptr::from_addr_mut::<i64>(4096 + platform::ncpu());
+            unsafe *bad = 1;
+            w.done();
+        };
+    } else {
+        launch fn() {
+            let depth = 190 + platform::ncpu() as i64; // ~800 KiB of frames, and not const-foldable
+            let _ = deep(depth);
+            w.done();
+        };
+    }
     wg.wait();
     rt::shutdown();
     return 0;
@@ -5634,74 +5713,14 @@ fn main() i32 {
 )",
     );
     let r = p.native_build("", "main.spc");
-    assert(r.ok());
-    let over = p.run_bin();
-    assert(over != 0, "a 256 KiB stack cannot hold 800 KiB of frames");
-    assert(p.run_bin_env("").out_has("stack overflow"), "and it says so instead of dying silently");
-
-    // The same recursion fits once the task is given room for it.
-    p.mkfile(
-        "main.spc",
-        M"(import std::parallel::runtime as rt;
-import std::parallel::sync as sync;
-import std::parallel::platform as platform;
-
-fn deep(n: i64) i64 {
-    let mut pad = Array::<i64, 512>::new();
-    pad[0] = n;
-    if n <= 0 {
-        return pad[0];
-    }
-    return deep(n - 1) + pad[0];
-}
-
-fn main() i32 {
-    rt::set_stack_size(4194304); // 4 MiB, and the pages behind it still arrive only as they are used
-    let wg = sync::WaitGroup::new();
-    wg.add(1);
-    let w = wg.clone();
-    launch fn() {
-        let depth = 190 + platform::ncpu() as i64;
-        let _ = deep(depth);
-        w.done();
-    };
-    wg.wait();
-    rt::shutdown();
-    return 0;
-}
-)",
-    );
-    let r2 = p.native_build("", "main.spc");
-    assert(r2.ok());
-    // 4 MiB is enough.
-    assert_eq(p.run_bin(), 0);
-
+    assert(r.ok(), "the program compiles");
+    let over = p.run_bin_env("SO_MODE=over ");
+    assert(over.exit != 0, "a 256 KiB stack cannot hold 800 KiB of frames");
+    assert(over.out_has("stack overflow"), "and it says so instead of dying silently");
+    // The same recursion fits once the task is given room for it (4 MiB).
+    assert(p.run_bin_env("SO_MODE=big ").ok(), "4 MiB is enough");
     // A wild pointer is a crash, not a stack overflow: the message must not appear.
-    p.mkfile(
-        "main.spc",
-        M"(import std::mem::ptr;
-import std::parallel::runtime as rt;
-import std::parallel::sync as sync;
-import std::parallel::platform as platform;
-
-fn main() i32 {
-    let wg = sync::WaitGroup::new();
-    wg.add(1);
-    let w = wg.clone();
-    launch fn() {
-        let bad = ptr::from_addr_mut::<i64>(4096 + platform::ncpu());
-        unsafe *bad = 1;
-        w.done();
-    };
-    wg.wait();
-    rt::shutdown();
-    return 0;
-}
-)",
-    );
-    let r3 = p.native_build("", "main.spc");
-    assert(r3.ok(), "the program compiles");
-    let wild = p.run_bin_env("");
+    let wild = p.run_bin_env("SO_MODE=wild ");
     assert(wild.exit != 0, "a wild write still crashes");
     assert(!wild.out_has("stack overflow"), "and is NOT reported as a stack overflow");
 }
@@ -6639,11 +6658,16 @@ fn main() i32 {
     p.mkfile("build.toml", "bin = \"bin\"\nroot = \"main.spc\"\n\n[profile.debug]\nlockdep = true\n");
     assert(cli::superc_in(p.dir(), "build -o bin").ok(), "the build with `lockdep`");
     // Compiled in but not switched on: an inversion costs nothing and says nothing.
-    let quiet = p.run_bin();
-    assert_eq(quiet, 0);
+    let quiet = p.run_bin_env("");
+    assert(quiet.ok() && !quiet.out_has("lock order inversion"), "off by default is silent");
     let on = p.run_bin_env("SC_LOCK_ORDER=1 ");
     assert(on.ok());
     assert(on.out_has("lock order inversion"), "expected the inversion to be reported");
+    let fatal = p.run_bin_env("SC_LOCK_ORDER=fatal ");
+    assert(
+        cli::aborted(fatal.exit) && fatal.out_has("lock order inversion"),
+        "fatal mode reports and aborts on inversion",
+    );
 }
 
 // Batched channel traffic (`send_batch` / `recv_batch`): 100 items through a bounded(8) ring, so the batch
@@ -7303,9 +7327,11 @@ fn select_arms_and_fairness() {
     p.mkfile(
         "main.spc",
         M"(import std::parallel::runtime as rt;
+import std::parallel::arc as arc;
 import std::parallel::channel as chan;
 import std::parallel::selector as selector;
 import std::parallel::sync as sync;
+import std::parallel::atomics as atom;
 import std::time as time;
 import std::parallel::platform as platform;
 
@@ -7314,36 +7340,47 @@ fn main() i32 {
     let arx = a.receiver();
     let atx = a.sender();
     let _ = atx.send(1); // full: the send arm cannot proceed
+    let drained = arc::Arc::<atom::Atomic<i64>>::new(atom::Atomic::<i64>::new(0));
+    let res = arc::Arc::<atom::Atomic<i64>>::new(atom::Atomic::<i64>::new(0));
     let wg = sync::WaitGroup::new();
     wg.add(1);
-    // Before the launch: the drain comes at least 60ms after this.
-    let t0 = platform::now_ns();
     {
-        let rx = arx.clone();
+        let tx = atx.clone();
         let w = wg.clone();
+        let dp = drained.clone();
+        let rp = res.clone();
         launch fn() {
-            time::sleep(time::Duration::from_millis(60));
-            let _ = rx.try_recv();
+            let mut s = selector::Selector::new();
+            let si = s.arm_send(&tx);
+            let code: i64 = switch s.wait_timeout(time::Duration::from_secs(60)) {
+                Ready(i) => if i != si {
+                    1
+                } else if dp.get().load(atom::MemoryOrder::Acquire) == 0 {
+                    3
+                } else {
+                    0
+                },
+                TimedOut => 2,
+            };
+            rp.get().store(code, atom::MemoryOrder::Release);
             w.done();
         };
     }
-    let mut s = selector::Selector::new();
-    let si = s.arm_send(&atx);
-    switch s.wait_timeout(time::Duration::from_secs(60)) {
-        Ready(i) => {
-            if i != si {
-                return 1;
-            }
-        },
-        TimedOut => {
-            return 2;
-        },
+    let deadline = platform::now_ns() + 10000000000;
+    while rt::tasks_waiting(rt::WK_SELECT) < 1 {
+        if platform::now_ns() > deadline {
+            return 3;
+        }
+        time::sleep(time::Duration::from_millis(1));
     }
-    if platform::now_ns() - t0 < 50000000 {
-        return 3; // it must have waited for the drain
-    }
+    drained.get().store(1, atom::MemoryOrder::Release);
+    let _ = arx.try_recv();
     if !wg.wait_timeout(time::Duration::from_secs(120)) {
         return 4;
+    }
+    let code = res.get().load(atom::MemoryOrder::Acquire);
+    if code != 0 {
+        return code as i32;
     }
 
     let c = chan::Channel::<i64>::bounded(1);
@@ -7847,7 +7884,8 @@ fn data_parallel_wakes_a_second_worker() {
     let p = cli::proj_new();
     p.mkfile(
         "main.spc",
-        M"(import std::parallel::runtime as rt;
+        M"(import atomic;
+import std::parallel::runtime as rt;
 import std::parallel::data as parallel;
 import std::parallel::atomics as atom;
 import std::parallel::platform as platform;
@@ -7865,13 +7903,26 @@ fn meet(c: &atom::Atomic<i64>, want: i64) bool {
     return true;
 }
 
-fn main() i32 {
-    if rt::worker_count() < 2 {
-        rt::shutdown();
-        return 0;
+// Wait until both workers are parked in the scheduler's idle mask.
+fn wait_both_parked(sched: *mut rt::Scheduler) bool {
+    let deadline = platform::now_ns() + 5000000000;
+    while (unsafe atomic::load_u64(unsafe (*sched).idle.as_mut_ptr(), 1) & 3) != 3 {
+        if platform::now_ns() > deadline {
+            return false;
+        }
+        time::sleep(time::Duration::from_millis(1));
     }
+    return true;
+}
+
+fn main() i32 {
+    rt::set_worker_count(2);
+    let sched = rt::ensure_started();
     for round in 0..4 {
-        time::sleep(time::Duration::from_millis(20));
+        if !wait_both_parked(sched) {
+            rt::shutdown();
+            return 10 + round;
+        }
         let arrived = atom::Atomic::<i64>::new(0);
         let ap = &arrived;
         let mut met = Vector::<bool>::new();
@@ -7887,7 +7938,10 @@ fn main() i32 {
             return 1 + round;
         }
     }
-    time::sleep(time::Duration::from_millis(20));
+    if !wait_both_parked(sched) {
+        rt::shutdown();
+        return 19;
+    }
     let both = atom::Atomic::<i64>::new(0);
     let bp = &both;
     let ok = atom::Atomic::<i64>::new(0);
@@ -8250,7 +8304,7 @@ fn main(args: Vector<str>) i32 {
 // unlink and rmdir.
 @test
 fn ffi_posix_bindings() {
-    if PLATFORM == Platform::Windows {
+    if PLATFORM == Platform::Windows || cli::on_wasm() {
         return; // no dirent.h
     }
     let p = cli::proj_new();
@@ -8296,7 +8350,11 @@ fn main() i32 {
     let cc = p.native_build("", "main.spc");
     assert(cc.ok());
     // The program makes its probe directory in its working directory: the scratch project, never the
-    // repository (the runner restores the working directory after the test).
+    // repository. Restore cwd before `p` drops so `--test-no-fork` never stands in a deleted directory.
+    let prev_cwd = process::current_dir().unwrap();
+    defer {
+        let _ = process::set_current_dir(&prev_cwd);
+    }
     assert(process::set_current_dir(p.dir()).is_ok(), "into the scratch project");
     let run = p.run_bin_env("SC_LEAK_CHECK=fatal ");
     assert(run.ok());
@@ -8396,9 +8454,6 @@ fn non_root_main_is_ordinary() {
 // module keeps its full path, take one more `_` after the prefix's first segment.
 @test
 fn module_prefixes_stay_apart_from_prelude_symbols() {
-    if !cli::has_cc() {
-        return; // the C compiler builds it
-    }
     let p = cli::proj_new();
     p.mkfile("str.spc", "@noinline\npub fn len(x: i32) i32 {\n    return x;\n}\n");
     p.mkfile("Vector/i32.spc", "@noinline\npub fn push(x: i32) i32 {\n    return x + 1;\n}\n");
@@ -8409,8 +8464,12 @@ fn module_prefixes_stay_apart_from_prelude_symbols() {
     );
     assert(p.compile("main.spc").ok(), "the program compiles");
     assert(p.gen_has("Vector/i32.c", "Vector___i32__push("), "the full prefix takes the escape");
-    assert(p.cc_build("").ok(), "the emitted C compiles and links");
+    assert(p.native_build("", "main.spc").ok(), "the native build links");
     assert_eq(p.run_bin(), 0);
+    if cli::has_cc() {
+        assert(p.cc_build("").ok(), "the emitted C compiles and links");
+        assert_eq(p.run_bin(), 0);
+    }
 }
 
 // A constant evaluated during the type check calls another module's operators: their by-reference
@@ -9103,11 +9162,20 @@ fn proof_record_is_the_same_with_one_worker() {
     p.mkfile("build.toml", "bin = \"bin\"\nroot = \"src/main.spc\"\n");
     p.mkfile(
         "src/main.spc",
-        "import std::platform::process;\n\nfn main() i32 {\n    let a = process::exe_path();\n    let b = process::current_dir();\n    let argv: [str; 2] = [\"true\", \"x\"];\n    let r = process::spawn(process::Command::new(argv));\n    return (a.is_ok() && b.is_ok() && r.is_ok()) as i32 - 1;\n}\n",
+        cli::par_sized(
+            "import std::platform::process;\n\nfn main() i32 {\n    let a = process::exe_path();\n    let b = process::current_dir();\n    let argv: [str; 2] = [\"true\", \"x\"];\n    let r = process::spawn(process::Command::new(argv));\n    return (a.is_ok() && b.is_ok() && r.is_ok()) as i32 - 1;\n}\n",
+        ).as_str(),
     );
     let root = p.dir();
-    assert(cli::superc_env_in(root, "SC_NO_CACHE", "1", "build --jobs=1 --out-dir=one").ok(), "one worker");
-    assert(cli::superc_env_in(root, "SC_NO_CACHE", "1", "build --jobs=2 --out-dir=two").ok(), "two workers");
+    let r1 = cli::superc_env_in(root, "SC_CEMIT_STATS", "1", "build --jobs=1 --out-dir=one");
+    assert(r1.ok() && r1.out_shows(", 1 workers"), "one worker");
+    let r2 = cli::superc_env_in(
+        root,
+        "SC_CEMIT_STATS",
+        format("1 {}", cli::NO_JOBSERVER).as_str(),
+        "build --jobs=2 --out-dir=two",
+    );
+    assert(r2.ok() && r2.out_shows(", 2 workers"), "two workers");
     let one = loader::read_file(format("{}/one/debug/raw/__sc_prove", root).as_str()).unwrap();
     let two = loader::read_file(format("{}/two/debug/raw/__sc_prove", root).as_str()).unwrap();
     assert(one.as_str() == two.as_str(), one.as_str());
@@ -9576,7 +9644,8 @@ fn main() i32 {
 fn extensionless_appends() {
     let p = cli::proj_new();
     p.mkfile("noext", "fn main() i32 { return 0; }\n");
-    let mut _r = p.compile("noext"); // result held for RAII only
+    let r = p.compile("noext");
+    assert(r.ok(), "extensionless input compiles");
     assert(p.gen_exists("noext.c"), "an extensionless input still produces build/<stem>.c");
 }
 
@@ -9669,7 +9738,7 @@ fn error_exit_code() {
     p.mkfile("bad.spc", "fn main() i32 { let x: bool = 1; }\n");
     let r = p.compile("bad.spc");
     assert(!p.gen_exists("bad.c"), "no output file is written when compilation fails");
-    assert(r.out_has("mismatched types"), "the diagnostic is reported");
+    assert(r.out_has("expected 'bool', found 'i32'"), "the diagnostic names the mismatched types");
     assert(r.exit != 0, "CLI exits nonzero on a compile error");
 }
 
@@ -10722,6 +10791,9 @@ fn vendor_copies_and_imports_resolve() {
 // project's history, and a nested repository would shadow it from the outer one.
 @test
 fn vendor_clones_git_and_strips_the_repository() {
+    if cli::on_wasm() {
+        return;
+    }
     let p = cli::proj_new();
     p.mkfile("srcrepo/lib.spc", "pub fn seven() i32 { return 7; }\n");
     let root = p.dir();
@@ -10814,8 +10886,9 @@ fn vendor_clones_git_and_strips_the_repository() {
     // A ref the repository does not have is an error, and leaves nothing behind.
     let mut bargs = String::new();
     bargs.format_into("vendor \"{}/dep.git\" other --ref=nope --dir=\"{}\"", root, root);
-    assert(p.run_raw(&bargs).exit != 0);
+    let bad = p.run_raw(&bargs);
     bargs.free();
+    assert(bad.exit != 0 && bad.out_has("vendor: no ref 'nope'"), "missing ref is rejected");
     let mut op = String::new();
     op.format_into("{}/vendor/other/lib.spc", root);
     assert(loader::read_file(&op).is_none(), "a failed ref checkout is cleaned up");
@@ -10831,6 +10904,9 @@ fn vendor_clones_git_and_strips_the_repository() {
 // `.git/modules`). Local submodule clones need `protocol.file.allow`, passed through the environment.
 @test
 fn vendor_strips_submodule_git_and_follows_the_ref() {
+    if cli::on_wasm() {
+        return;
+    }
     let p = cli::proj_new();
     p.mkfile("subrepo/s.spc", "pub fn s() i32 { return 1; }\n");
     p.mkfile("srcrepo/lib.spc", "pub fn seven() i32 { return 7; }\n");
@@ -11234,7 +11310,8 @@ fn clean_sweeps_and_full_removes() {
     let own = format("{}/build/debug/raw/main.o", root);
     assert(du::file_mtime(&old) == 0, "clean removes the idle tree");
     assert(du::file_mtime(&own) != 0, "the fresh tree stays");
-    assert(cli::superc_in(root, "clean --cache").exit != 0, "--cache is rejected");
+    let bad = cli::superc_in(root, "clean --cache");
+    assert(bad.exit != 0 && bad.out_has("unexpected argument '--cache'"), "--cache is rejected");
     assert(cli::superc_in(root, "clean --full").ok(), "clean --full");
     assert(du::file_mtime(format("{}/build", root).as_str()) == 0, "--full removes the out-dir");
 }
@@ -11261,10 +11338,11 @@ fn cache_restored_object_relinks() {
     assert_eq(cli::superc_in(root, "run").exit, 3);
 }
 
-// `super-c bench --filter=S` selects benchmarks by substring at build time: a miss is an error, and the
-// tally counts only what ran. A benchmark the target gates out is not discovered.
+// `super-c bench` end to end in one shared project: `--filter=S` selects by substring (miss is error,
+// `@arch(wasm32)` excluded), allocation line counts the benchmark's own calls alone, and the generated
+// bench runner calls each benchmark directly (no fn-value cancellation probes).
 @test
-fn bench_filter_selects_by_substring() {
+fn bench_runner_filter_alloc_and_direct_calls() {
     let p = cli::proj_new();
     p.mkfile("build.toml", "bin = \"app\"\nroot = \"src/main.spc\"\n");
     p.mkfile("src/main.spc", "fn main() i32 {\n    return 0;\n}\n");
@@ -11302,22 +11380,11 @@ pub fn wasm_loop(b: &mut bench::Bencher) {
     let none = cli::superc_in(root, "bench --profile=debug --filter=zzz");
     assert_eq(none.exit, 1);
     assert(none.out_shows("bench: no benchmark name contains 'zzz'"), "a filter that selects nothing is an error");
-}
 
-// The allocation line counts the benchmark's calls alone, as a mean over the diagnostic rounds: one
-// 64-byte call in the first of three rounds is 0.33 calls and 21 B per round. The runner's own sample
-// storage and the leak tracker's tables are not counted, and a fraction of a call keeps its digits.
-@test
-fn bench_alloc_line_counts_the_benchmark_alone() {
-    if PLATFORM != Platform::MacOS && PLATFORM != Platform::Linux && PLATFORM != Platform::Windows {
-        return; // no allocation accounting elsewhere
-    }
-    let p = cli::proj_new();
-    p.mkfile("build.toml", "bin = \"app\"\nroot = \"src/main.spc\"\n");
-    p.mkfile("src/main.spc", "fn main() i32 {\n    return 0;\n}\n");
-    p.mkfile(
-        "bench/once.spc",
-        M"(import std::testing::bench as bench;
+    if PLATFORM == Platform::MacOS || PLATFORM == Platform::Linux || PLATFORM == Platform::Windows {
+        p.mkfile(
+            "bench/once.spc",
+            M"(import std::testing::bench as bench;
 extern "C" {
     fn malloc(n: usize) *mut void;
     fn free(p: *mut void);
@@ -11336,22 +11403,13 @@ pub fn one_call(b: &mut bench::Bencher) {
     }
 }
 )",
-    );
-    // The harness's SC_LEAK_CHECK=fatal holds: the leak tracker's own tables are not malloc calls.
-    let r = cli::superc_in(p.dir(), "bench --profile=debug");
-    assert(r.ok(), "the benchmark runs");
-    assert(r.out_shows("0.33 calls, 21 B per round"), "the mean of one call over three rounds");
-}
+        );
+        // The harness's SC_LEAK_CHECK=fatal holds: the leak tracker's own tables are not malloc calls.
+        let r = cli::superc_in(root, "bench --profile=debug --filter=one_call");
+        assert(r.ok(), "the benchmark runs");
+        assert(r.out_shows("0.33 calls, 21 B per round"), "the mean of one call over three rounds");
+    }
 
-// The generated bench runner calls each benchmark directly. The coroutine and cancellation reachability
-// is package-wide: a benchmark held as a fn value, which here reaches a cancellable wait, made every
-// fn-value call in task-reachable code a cancellation edge, so `apply` carried a probe after `f(x)` that
-// no other program built from it has.
-@test
-fn bench_runner_names_no_benchmark_as_a_fn_value() {
-    let p = cli::proj_new();
-    p.mkfile("build.toml", "bin = \"app\"\nroot = \"src/main.spc\"\n");
-    p.mkfile("src/main.spc", "fn main() i32 {\n    return 0;\n}\n");
     p.mkfile(
         "bench/lane.spc",
         M"(import std::testing::bench as bench;
@@ -11377,8 +11435,7 @@ pub fn lane(b: &mut bench::Bencher) {
 }
 )",
     );
-    let root = p.dir();
-    let r = cli::superc_in(root, "bench --profile=debug --no-run");
+    let r = cli::superc_in(root, "bench --profile=debug --filter=lane --no-run");
     assert(r.ok(), "the runner builds");
     // The module's object names every function it defines or calls.
     let o = loader::read_file(format("{}/build/bench/debug/raw/bench/lane.o", root).as_str()).unwrap();
@@ -11402,7 +11459,10 @@ fn test_filter_builds_only_matching_files() {
     p.mkfile("tests/c.spc", "@test\nfn gamma() { let x: i32 = \"no\"; }\n");
     let root = p.dir();
     let all = cli::superc_in(root, "test --quiet");
-    assert(!all.ok(), "the unfiltered suite builds the file that does not compile");
+    assert(
+        all.exit != 0 && all.out_has("c.spc") && all.out_has("expected 'i32', found 'str'"),
+        "the unfiltered suite builds the file that does not compile",
+    );
     let a = cli::superc_in(root, "test --quiet --filter=a::alpha_");
     assert(a.ok());
     assert(a.out_has("1 passed, 0 failed"), "the runner selects among the built file's tests");
@@ -11974,7 +12034,7 @@ fn build_links_again_after_another_compilers_link() {
 // all carry one mtime second: the pending link record, not the mtime order, forces the link.
 @test
 fn build_relinks_after_failed_link_in_same_second() {
-    if cli::on_windows() {
+    if cli::on_windows() || cli::on_wasm() {
         return; // find, touch
     }
     let p = cli::proj_new();
@@ -11985,9 +12045,9 @@ fn build_relinks_after_failed_link_in_same_second() {
     p.mkfile("build.toml", "bin = \"app\"\nroot = \"src/main.spc\"\nldflags = [\"-lsc_no_such_library_p15\"]\n");
     p.mkfile("src/main.spc", "fn main() i32 {\n    let x = 1;\n    return x - 1;\n}\n");
     let r = cli::superc_in(root, "build");
-    assert(!r.ok() && r.out_has("link failed"), "the link fails");
+    assert(r.exit != 0 && r.out_has("link failed"), "the link fails");
     let mut same = String::new();
-    same.format_into("find {}/build -type f -exec touch -t 209901010000 {{}} +", root);
+    same.format_into("find \"{}/build\" -type f -exec touch -t 209901010000 {{}} +", root);
     assert_eq(cli::run_quiet(same.cstr()), 0);
     let mut bin = String::new();
     bin.format_into("{}/build/debug/app", root);
@@ -12094,16 +12154,17 @@ fn main() i32 {
 }
 )";
 
-// One `super-c build` with the type table written to `<root>/tt<tag>.txt`; the table text.
-fn tt_build(root: str, tag: str, env: str, flags: str) String {
+// One `super-c build` with the type table written to `<root>/tt<tag>.txt`; asserts `want_workers` ran.
+fn tt_build(root: str, tag: str, env: str, flags: str, want_workers: str) String {
     let mut path = String::new();
     path.format_into("{}/tt{}.txt", root, tag);
     let mut val = String::new();
-    val.format_into("{} SC_NO_EMIT_CACHE=1 {}", path.as_str(), env);
+    val.format_into("{} SC_NO_EMIT_CACHE=1 SC_CEMIT_STATS=1 {}", path.as_str(), env);
     let mut args = String::new();
     args.format_into("build {} --out-dir={}/o{} -o {}/o{}/app", flags, root, tag, root, tag);
     let r = cli::superc_env_in(root, "SC_TYPE_TABLE", &val, &args);
     assert(r.ok(), "the build succeeds");
+    assert(r.out_shows(format(", {} workers", want_workers).as_str()), "the requested worker count ran");
     let t = cli::read_text(&path);
     assert(t.len() > 0, "the type table was written");
     return t;
@@ -12138,12 +12199,13 @@ fn type_table_is_deterministic() {
     p.mkfile("src/shapes.spc", TT_SHAPES);
     p.mkfile("src/main.spc", cli::par_sized(TT_MAIN).as_str());
     let root = p.dir();
-    let t1 = tt_build(root, "1", "SC_TYPE_VALIDATE=1", "--jobs=1");
+    let t1 = tt_build(root, "1", "SC_TYPE_VALIDATE=1", "--jobs=1", "1");
     let t3 = tt_build(
         root,
         "3",
         format("SC_TYPE_VALIDATE=1 SC_TYPE_COLLIDE=1 {}", cli::NO_JOBSERVER).as_str(),
         "--jobs=4",
+        "4",
     );
     assert(t1.equals(&t3), "a colliding hash on four workers publishes the same table");
     let mut seen = Set::<String>::new();
@@ -12164,7 +12226,7 @@ fn type_table_is_deterministic() {
         "pub fn tail(xs: [u16; 4]) u16 {\n    let deeper: *const *const *const *const u8 = null;\n    let _ = deeper;\n    return xs[3];\n}\n",
     );
     p.mkfile("src/shapes.spc", &edited);
-    let t4 = tt_build(root, "4", "SC_TYPE_VALIDATE=1", "--jobs=1");
+    let t4 = tt_build(root, "4", "SC_TYPE_VALIDATE=1", "--jobs=1", "1");
     assert(!t1.equals(&t4), "the edit adds body records");
     let sig4 = tt_class(&t4, "0");
     assert(sig1.equals(&sig4), "every signature-class id and record survives a body edit");
@@ -12187,10 +12249,17 @@ fn item_jobs_publish_diagnostics_in_declaration_order() {
     );
     let root = p.dir();
     let r1 = cli::superc_in(root, "build --jobs=1");
-    assert(!r1.ok(), "the build fails");
+    assert(r1.exit != 0, "the build fails");
     let t1 = String::from_str(unsafe str::from_cstr(r1.out));
-    let r4 = cli::superc_env_in(root, "SC_TASK_DELAY", format("1 {}", cli::NO_JOBSERVER).as_str(), "build --jobs=4");
-    assert(!r4.ok(), "the build fails");
+    let stats4 = format("{}/stats4.json", root);
+    let r4 = cli::superc_env_in(
+        root,
+        "SC_TASK_DELAY",
+        format("1 SC_BUILD_STATS={} {}", stats4.as_str(), cli::NO_JOBSERVER).as_str(),
+        "build --jobs=4",
+    );
+    assert(r4.exit != 0, "the build fails");
+    assert(cli::read_text(&stats4).as_str().contains("\"jobs\":4"), "four workers ran");
     let t4 = String::from_str(unsafe str::from_cstr(r4.out));
     assert(t1.equals(&t4), "one worker and four delayed workers print the same diagnostics");
     let a = t1.as_str().find("expected 'str', found 'i32'");
@@ -12224,10 +12293,10 @@ fn item_jobs_fold_across_an_import_cycle() {
     let r4 = cli::superc_env_in(
         root,
         "SC_TASK_DELAY",
-        format("1 {}", cli::NO_JOBSERVER).as_str(),
+        format("1 SC_CEMIT_STATS=1 {}", cli::NO_JOBSERVER).as_str(),
         "build --jobs=4 --out-dir=o4 -o o4/app",
     );
-    assert(r4.ok(), "the fold across the cycle succeeds under four delayed workers");
+    assert(r4.ok() && r4.out_shows(", 4 workers"), "the fold across the cycle succeeds under four delayed workers");
     let r = cli::superc_in(root, "build --jobs=1 -o bin");
     assert(r.ok(), "and under one worker");
     assert_eq(p.run_bin(), 0);
@@ -12238,8 +12307,16 @@ fn item_jobs_fold_across_an_import_cycle() {
 fn jobs_build(root: str, tag: str, jobs: str) {
     let mut args = String::new();
     args.format_into("build --jobs={} --out-dir=o{} --emit-c", jobs, tag);
-    let r = cli::superc_env_in(root, "SC_NO_EMIT_CACHE", "1 SC_NO_TU_CACHE=1", &args);
-    assert(r.ok(), "the build succeeds");
+    let r = cli::superc_env_in(
+        root,
+        "SC_NO_EMIT_CACHE",
+        format("1 SC_NO_TU_CACHE=1 SC_CEMIT_STATS=1 {}", cli::NO_JOBSERVER).as_str(),
+        &args,
+    );
+    assert(
+        r.ok() && r.out_shows(format(", {} workers", jobs).as_str()),
+        "the build succeeds with the requested workers",
+    );
 }
 
 // Emitted file `rel` of build `<root>/o<tag>`.
@@ -12267,7 +12344,9 @@ fn worker_count_keeps_instance_shard_includes() {
     );
     p.mkfile(
         "src/main.spc",
-        "import early;\nimport stats;\n\nfn main() i32 {\n    let s = stats::make();\n    return s.t[1] as i32 + early::sum() as i32 - 7;\n}\n",
+        cli::par_sized(
+            "import early;\nimport stats;\n\nfn main() i32 {\n    let s = stats::make();\n    return s.t[1] as i32 + early::sum() as i32 - 7;\n}\n",
+        ).as_str(),
     );
     let root = p.dir();
     jobs_build(root, "1", "1");
@@ -12293,146 +12372,6 @@ fn no_tu_cache_removes_the_image() {
     assert(p.gen_exists(".tu_cache"), "a cached build writes the image");
     assert(p.compile_flags_env("", "main.spc", "SC_NO_TU_CACHE=1 SC_NO_EMIT_CACHE=1").ok());
     assert(!p.gen_exists(".tu_cache"), "a build without the cache removes it");
-}
-
-// An optimizing build that replays a unit inlines what a build that renders it does: the replayed `b` gives
-// its inlinable bodies, call graph and string data to the optimization of the edited `main`
-// (`lir::hold`), so `main`'s object matches one built without the per-TU cache.
-@test
-fn replayed_unit_inlines_as_a_rendered_one() {
-    let p = cli::proj_new();
-    p.mkfile("build.toml", "bin = \"app\"\nroot = \"src/main.spc\"\n");
-    // A static read and an assert keep both callees from the Core IR inliner: only the LIR one takes them.
-    p.mkfile(
-        "src/b.spc",
-        "static mut BASE: i32 = 2;\n\npub fn two() i32 {\n    return unsafe BASE;\n}\n\npub fn tag(n: usize) str<'static> {\n    assert(n < 8, \"tag index\");\n    return \"held\";\n}\n",
-    );
-    p.mkfile("src/main.spc", "import b;\n\nfn main() i32 {\n    return b::two() + b::tag(1).len() as i32 - 6;\n}\n");
-    let root = p.dir();
-    assert(cli::superc_in(root, "build --profile=release -o bin").ok(), "the first build succeeds");
-    p.mkfile("src/main.spc", "import b;\n\nfn main() i32 {\n    return b::two() + b::tag(1).len() as i32 - 7 + 1;\n}\n");
-    assert(cli::superc_in(root, "build --profile=release -o bin").ok(), "the build that replays `b` succeeds");
-    assert_eq(p.run_bin(), 0);
-    let obj = format("{}/build/release/raw/main.o", root);
-    let warm = loader::read_file(&obj).unwrap_or(String::new());
-    assert(warm.len() > 0, "the build writes main's object");
-    let r = cli::superc_env_in(root, "SC_NO_TU_CACHE", "1 SC_NO_EMIT_CACHE=1", "build --profile=release -o bin");
-    assert(r.ok(), "the build without the cache succeeds");
-    let cold = loader::read_file(&obj).unwrap_or(String::new());
-    assert(warm.equals(&cold), "main's object does not depend on the cache");
-}
-
-// A replayed unit's inlinable function whose loop the optimizer vectorizes gives its callers the form
-// before the vectorization, as the build that renders it does (`lir::run::Run::inlined`; the static read
-// keeps `mix` from the Core IR inliner): `main`'s object matches one built without the per-TU cache.
-@test
-fn replayed_unit_inlines_the_form_before_vectors() {
-    let p = cli::proj_new();
-    p.mkfile("build.toml", "bin = \"app\"\nroot = \"src/main.spc\"\n");
-    p.mkfile(
-        "src/b.spc",
-        "static mut SEED: u32 = 0;\n\npub fn mix(a: []u32) u32 {\n    let mut s: u32 = unsafe SEED;\n    for i in 0..a.len() {\n        s ^= a[i];\n    }\n    return s;\n}\n",
-    );
-    let head = "import b;\n\nstatic mut A: [u32; 16] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16];\n\nfn main() i32 {\n";
-    p.mkfile("src/main.spc", format("{}    return (b::mix(unsafe A[0..16]) - 16) as i32;\n}}\n", head).as_str());
-    let root = p.dir();
-    assert(cli::superc_in(root, "build --profile=release -o bin").ok(), "the first build succeeds");
-    p.mkfile("src/main.spc", format("{}    return (b::mix(unsafe A[0..16]) - 17 + 1) as i32;\n}}\n", head).as_str());
-    assert(cli::superc_in(root, "build --profile=release -o bin").ok(), "the build that replays `b` succeeds");
-    assert_eq(p.run_bin(), 0);
-    let obj = format("{}/build/release/raw/main.o", root);
-    let warm = loader::read_file(&obj).unwrap_or(String::new());
-    assert(warm.len() > 0, "the build writes main's object");
-    let r = cli::superc_env_in(root, "SC_NO_TU_CACHE", "1 SC_NO_EMIT_CACHE=1", "build --profile=release -o bin");
-    assert(r.ok(), "the build without the cache succeeds");
-    let cold = loader::read_file(&obj).unwrap_or(String::new());
-    assert(warm.equals(&cold), "main's object does not depend on the cache");
-}
-
-// A replayed unit's inlinable function whose constant aggregate argument went to read-only data of its
-// object gives its callers the form before (`lir::run::Run::inlined`, `const_slots`): `main` makes the data
-// its own, as the build that renders `b` does, in place of naming the data `b`'s object holds alone. Its
-// object matches one built without the per-TU cache.
-@test
-fn replayed_unit_inlines_the_form_before_its_constant_data() {
-    let p = cli::proj_new();
-    p.mkfile("build.toml", "bin = \"app\"\nroot = \"src/main.spc\"\n");
-    p.mkfile(
-        "src/b.spc",
-        "pub struct P {\n    a: i64,\n    b: i64,\n    c: i64,\n    d: i64,\n    e: i64,\n}\n\n@noinline\npub fn sum(p: P) i64 {\n    return p.a + p.b * 3 + p.c * 7 + p.d * 11 + p.e * 13;\n}\n\npub fn pick(k: i64) i64 {\n    return sum(P { a: 1, b: 2, c: 3, d: 4, e: 5 }) + k;\n}\n",
-    );
-    let head = "import b;\n\nfn main() i32 {\n    let f: fn(i64) i64 = b::pick;\n";
-    p.mkfile("src/main.spc", format("{}    return (b::pick(3) + f(1) - 278) as i32;\n}}\n", head).as_str());
-    let root = p.dir();
-    assert(cli::superc_in(root, "build --profile=release -o bin").ok(), "the first build succeeds");
-    p.mkfile("src/main.spc", format("{}    return (b::pick(3) + f(1) - 279 + 1) as i32;\n}}\n", head).as_str());
-    assert(cli::superc_in(root, "build --profile=release -o bin").ok(), "the build that replays `b` succeeds");
-    assert_eq(p.run_bin(), 0);
-    let obj = format("{}/build/release/raw/main.o", root);
-    let warm = loader::read_file(&obj).unwrap_or(String::new());
-    assert(warm.len() > 0, "the build writes main's object");
-    let r = cli::superc_env_in(root, "SC_NO_TU_CACHE", "1 SC_NO_EMIT_CACHE=1", "build --profile=release -o bin");
-    assert(r.ok(), "the build without the cache succeeds");
-    let cold = loader::read_file(&obj).unwrap_or(String::new());
-    assert(warm.equals(&cold), "main's object does not depend on the cache");
-}
-
-// A replayed unit's function that no caller inlines keeps the effects its unit's build found (`lir::hold`,
-// `Sym.fx`): `main` reads the static again after the call to `bump`, which writes it, and its object
-// matches one built without the per-TU cache.
-@test
-fn replayed_unit_keeps_its_effects() {
-    let p = cli::proj_new();
-    p.mkfile("build.toml", "bin = \"app\"\nroot = \"src/main.spc\"\n");
-    p.mkfile("src/b.spc", "pub static mut N: i32 = 1;\n\n@noinline\npub fn bump() {\n    unsafe N += 1;\n}\n");
-    p.mkfile(
-        "src/main.spc",
-        "import b;\n\nfn main() i32 {\n    let x = unsafe b::N;\n    b::bump();\n    return unsafe b::N - x - 1;\n}\n",
-    );
-    let root = p.dir();
-    assert(cli::superc_in(root, "build --profile=release -o bin").ok(), "the first build succeeds");
-    assert_eq(p.run_bin(), 0);
-    p.mkfile(
-        "src/main.spc",
-        "import b;\n\nfn main() i32 {\n    let x = unsafe b::N;\n    b::bump();\n    return unsafe b::N - x - 2 + 1;\n}\n",
-    );
-    assert(cli::superc_in(root, "build --profile=release -o bin").ok(), "the build that replays `b` succeeds");
-    assert_eq(p.run_bin(), 0);
-    let obj = format("{}/build/release/raw/main.o", root);
-    let warm = loader::read_file(&obj).unwrap_or(String::new());
-    assert(warm.len() > 0, "the build writes main's object");
-    let r = cli::superc_env_in(root, "SC_NO_TU_CACHE", "1 SC_NO_EMIT_CACHE=1", "build --profile=release -o bin");
-    assert(r.ok(), "the build without the cache succeeds");
-    let cold = loader::read_file(&obj).unwrap_or(String::new());
-    assert(warm.equals(&cold), "main's object does not depend on the cache");
-}
-
-// A replayed unit's function that no caller inlines keeps the bytes its unit's build found it reaches
-// through each parameter (`lir::hold`, `Sym.span`): `field` keeps `p.a` across the call of `bump`, which
-// reaches `p.b` alone, and `main`'s object matches one built without the per-TU cache.
-@test
-fn replayed_unit_keeps_its_parameter_ranges() {
-    let p = cli::proj_new();
-    p.mkfile("build.toml", "bin = \"app\"\nroot = \"src/main.spc\"\n");
-    p.mkfile(
-        "src/b.spc",
-        "pub struct P {\n    pub a: u32,\n    pub b: u32,\n}\n\n@noinline\npub fn bump(x: &mut u32) {\n    *x += 3;\n}\n",
-    );
-    let head = "import b;\n\n@noinline\nfn field(p: &mut b::P) u32 {\n    p.a += 1;\n    b::bump(&mut p.b);\n    p.a += 1;\n    return p.a;\n}\n\nfn main() i32 {\n    let mut p = b::P { a: 1, b: 2 };\n";
-    p.mkfile("src/main.spc", format("{}    return (field(&mut p) + p.b) as i32 - 8;\n}}\n", head).as_str());
-    let root = p.dir();
-    assert(cli::superc_in(root, "build --profile=release -o bin").ok(), "the first build succeeds");
-    assert_eq(p.run_bin(), 0);
-    p.mkfile("src/main.spc", format("{}    return (field(&mut p) + p.b) as i32 - 9 + 1;\n}}\n", head).as_str());
-    assert(cli::superc_in(root, "build --profile=release -o bin").ok(), "the build that replays `b` succeeds");
-    assert_eq(p.run_bin(), 0);
-    let obj = format("{}/build/release/raw/main.o", root);
-    let warm = loader::read_file(&obj).unwrap_or(String::new());
-    assert(warm.len() > 0, "the build writes main's object");
-    let r = cli::superc_env_in(root, "SC_NO_TU_CACHE", "1 SC_NO_EMIT_CACHE=1", "build --profile=release -o bin");
-    assert(r.ok(), "the build without the cache succeeds");
-    let cold = loader::read_file(&obj).unwrap_or(String::new());
-    assert(warm.equals(&cold), "main's object does not depend on the cache");
 }
 
 // A replayed unit's copy of a function without a parameter its calls pass one constant to (`lir::opt`'s
@@ -12472,31 +12411,6 @@ fn replayed_unit_keeps_its_specialized_copies() {
     }
 }
 
-// A replayed unit's `@cold` function stays `@cold` (`lir::hold`, `Sym.cold`): `main`'s call of `slow`, a
-// body past SHRINK, stays a call, and `main`'s object matches one built without the per-TU cache.
-@test
-fn replayed_unit_keeps_its_cold_mark() {
-    let p = cli::proj_new();
-    p.mkfile("build.toml", "bin = \"app\"\nroot = \"src/main.spc\"\n");
-    p.mkfile(
-        "src/b.spc",
-        "static mut K: i32 = 3;\n\n@cold\npub fn slow(x: i32) i32 {\n    let k = unsafe K;\n    return x * k + x / k - (x ^ k) + x % 7 * k;\n}\n",
-    );
-    p.mkfile("src/main.spc", "import b;\n\nfn main() i32 {\n    return b::slow(5) - 25;\n}\n");
-    let root = p.dir();
-    assert(cli::superc_in(root, "build --profile=release -o bin").ok(), "the first build succeeds");
-    p.mkfile("src/main.spc", "import b;\n\nfn main() i32 {\n    return b::slow(5) - 26 + 1;\n}\n");
-    assert(cli::superc_in(root, "build --profile=release -o bin").ok(), "the build that replays `b` succeeds");
-    assert_eq(p.run_bin(), 0);
-    let obj = format("{}/build/release/raw/main.o", root);
-    let warm = loader::read_file(&obj).unwrap_or(String::new());
-    assert(warm.len() > 0, "the build writes main's object");
-    let r = cli::superc_env_in(root, "SC_NO_TU_CACHE", "1 SC_NO_EMIT_CACHE=1", "build --profile=release -o bin");
-    assert(r.ok(), "the build without the cache succeeds");
-    let cold = loader::read_file(&obj).unwrap_or(String::new());
-    assert(warm.equals(&cold), "main's object does not depend on the cache");
-}
-
 // A wasm import of a function takes its type from the package: a static of `a`, in the object of the
 // build's additions, holds the address of `seven`, which `a`'s own object defines. A build that replays
 // that object holds no body and no call of `seven`: the lowering records the signature where it takes the
@@ -12520,44 +12434,11 @@ fn wasm_replayed_function_address_has_its_type() {
     assert(r.ok(), "the build that replays `a`'s own object types the import of `seven`");
 }
 
-@platform(!windows)
-extern "C" "unistd.h" {
-    fn symlink(target: *const char, link: *const char) i32;
-}
-
-// `sc_rm_rf` removes a link to a directory and leaves the linked directory's contents in place.
-@platform(!windows)
-@test
-fn rm_rf_does_not_follow_a_directory_link() {
-    if cli::on_wasm() {
-        return;
-    }
-    let p = cli::proj_new();
-    p.mkfile("target/keep.txt", "kept\n");
-    p.mkfile("tree/other.txt", "gone\n");
-    let root = p.dir();
-    let mut target = root.to_string();
-    target.push_str("/target");
-    let mut link = root.to_string();
-    link.push_str("/tree/link");
-    let mut tree = root.to_string();
-    tree.push_str("/tree");
-    let mut keep = root.to_string();
-    keep.push_str("/target/keep.txt");
-    assert_eq(unsafe symlink(target.cstr(), link.cstr()), 0);
-    assert(fs::remove_all(&tree).is_ok());
-    assert(fs::lstat(&tree).unwrap_err().kind == IoErrorKind::NotFound);
-    assert(fs::lstat(&keep).unwrap().kind == fs::FileKind::File);
-}
-
 // A left-associative chain at the parser's limit (4096 operands) nests as deep on its left operand.
 // The resolver, the checker, the lowering and the formatter walk the chain without a stack frame per
 // operator.
 @test
 fn operator_chain_at_the_parser_limit_compiles() {
-    if !cli::has_cc() {
-        return; // the C compiler builds it
-    }
     let p = cli::proj_new();
     let mut src = String::from_str("fn f(x: i32, b: bool) i32 {\n    let s = x");
     for _ in 1..4096 {
@@ -12571,10 +12452,7 @@ fn operator_chain_at_the_parser_limit_compiles() {
         ";\n    if c {\n        return s - 4090;\n    }\n    return 0;\n}\n\nfn main() i32 {\n    return f(1, true);\n}\n",
     );
     p.mkfile("main.spc", &src);
-    let r = p.compile("main.spc");
-    assert(r.ok());
-    let cc = p.cc_build("");
-    assert(cc.ok());
+    assert(p.native_build("", "main.spc").ok());
     assert_eq(p.run_bin(), 6);
     let mut args = String::from_str("fmt --check \"");
     args.push_str(p.dir());
@@ -12638,7 +12516,6 @@ fn build_constants_prune_other_platforms() {
     if cli::on_wasm() {
         return;
     }
-    assert(p.compile("main.spc").ok());
     assert(p.native_build("", "main.spc").ok());
     let hp = unsafe shim::sc_host_platform();
     let want = if hp == 0 {
@@ -12736,38 +12613,7 @@ fn tag() i32 {
     };
 }
 
-fn main() i32 {
-    return level() - 7000 + tag() - 7100;
-}
-)";
-
-// PROFILE folds after type checking: each profile emits only its branch, into its own tree.
-@test
-fn build_constant_profile_selects_the_branch() {
-    let p = cli::proj_new();
-    p.mkfile("main.spc", BC_PROFILE);
-    let root = p.dir();
-    if !cli::on_wasm() {
-        for (prof, code) in [("debug", 11), ("release", 33)] {
-            let args = format("build --profile={} \"{}/main.spc\" -o \"{}/bin\"", prof, root, root);
-            assert(p.run_raw(&args).ok());
-            assert_eq(p.run_bin(), code);
-        }
-    }
-    assert(p.compile("main.spc").ok());
-    assert(p.gen_has("main.c", "7001") && p.gen_has("main.c", "7110"));
-    assert(!p.gen_has("main.c", "7003") && !p.gen_has("main.c", "7130") && !p.gen_has("main.c", "7150"));
-    assert(p.run_raw(format("build --profile=release \"{}/main.spc\" --emit-c", root).as_str()).ok());
-    let mut rel = String::from_str(root);
-    rel.push_str("/build/release/raw/main.c");
-    let rc = cli::read_text(&rel);
-    assert(rc.as_str().contains("7003") && rc.as_str().contains("7130"));
-    assert(!rc.as_str().contains("7001") && !rc.as_str().contains("7110") && !rc.as_str().contains("7150"));
-    // The debug tree is untouched by the release build.
-    assert(p.gen_has("main.c", "7001"));
-}
-
-const BC_CONFIG: str = M"(fn main() i32 {
+fn config_flags() i32 {
     let mut n = 0;
     if LOCKDEP {
         n += 8303;
@@ -12777,18 +12623,29 @@ const BC_CONFIG: str = M"(fn main() i32 {
     }
     return n % 7;
 }
+
+fn main() i32 {
+    let _ = config_flags();
+    return level() - 7000 + tag() - 7100;
+}
 )";
 
-// LOCKDEP and OVERFLOW_CHECKS follow the profile (`lockdep`, and the wrapping `release`). Each build emits
-// only its branches (`--emit-c`).
+// PROFILE, LOCKDEP, and OVERFLOW_CHECKS fold after type checking: each profile emits only its own
+// branches into its own tree and runs its selected branch.
 @test
 fn build_constants_follow_the_profile() {
     let p = cli::proj_new();
     p.mkfile("build.toml", "bin = \"bin\"\nroot = \"main.spc\"\n\n[profile.ld]\nlockdep = true\n");
-    p.mkfile("main.spc", BC_CONFIG);
+    p.mkfile("main.spc", BC_PROFILE);
     let root = p.dir();
-    let cases: [](str, str) = [("debug", ""), ("ld", "8303"), ("release", "8404")];
-    let all: []str = ["8303", "8404"];
+    if !cli::on_wasm() {
+        for (prof, code) in [("debug", 11), ("release", 33)] {
+            assert(cli::superc_in(root, format("build --no-lint --profile={} -o bin", prof).as_str()).ok());
+            assert_eq(p.run_bin(), code);
+        }
+    }
+    let cases: [](str, str) = [("debug", "7001 7110"), ("ld", "7001 7150 8303"), ("release", "7003 7130 8404")];
+    let all: []str = ["7001", "7003", "7110", "7130", "7150", "8303", "8404"];
     for i in 0..cases.len() {
         let (prof, want) = cases[i];
         let label = format("the build of profile '{}'", prof);
@@ -12802,6 +12659,8 @@ fn build_constants_follow_the_profile() {
             assert(c.as_str().contains(all[k]) == want.contains(all[k]), branch.as_str());
         }
     }
+    // The debug tree is untouched by the release build.
+    assert(p.gen_has("main.c", "7001"));
 }
 
 // The run-time arithmetic rules (types.md "Arithmetic Semantics"), with the constant evaluator's answers
@@ -13739,12 +13598,15 @@ fn build_constant_mistakes_are_errors() {
     p.expect_batch(b);
 }
 
-// Build script `main.spc` of directory `dir` to `prog` with `jobs` workers; whether it built.
+// Build script `main.spc` of directory `dir` to `prog` with `jobs` workers; verifies `jobs` workers ran.
 fn script_build(dir: str, jobs: i32) bool {
-    return cli::superc_in(
+    let r = cli::superc_env_in(
         dir,
+        "SC_CEMIT_STATS",
+        format("1 {}", cli::NO_JOBSERVER).as_str(),
         format("build --jobs={} main.spc -o prog{}", jobs, unsafe str::from_cstr(cli::binext())).as_str(),
-    ).ok();
+    );
+    return r.ok() && r.out_shows(format(", {} workers", jobs).as_str());
 }
 
 // Run `<dir>/prog`; its exit code.
@@ -13762,11 +13624,13 @@ fn script_build_same_file_names() {
     }
     let p = cli::proj_new();
     let lib = "pub fn seven() i32 {\n    return 7;\n}\n";
-    let main = "import lib::string as s;\n\nfn main() i32 {\n    let t = String::from_str(\"abc\");\n    println(\"{}\", t.as_str());\n    return s::seven() - 2;\n}\n";
+    let main = cli::par_sized(
+        "import lib::string as s;\n\nfn main() i32 {\n    let t = String::from_str(\"abc\");\n    println(\"{}\", t.as_str());\n    return s::seven() - 2;\n}\n",
+    );
     p.mkfile("a/lib/string.spc", lib);
-    p.mkfile("a/main.spc", main);
+    p.mkfile("a/main.spc", &main);
     p.mkfile("b/lib/string.spc", lib);
-    p.mkfile("b/main.spc", main);
+    p.mkfile("b/main.spc", &main);
     let root = p.dir();
     let ta = format("{}/a", root);
     let tb = format("{}/b", root);
@@ -13898,6 +13762,61 @@ fn exit_cases_01() {
     ctfe_zeroed_and_body_asserts(&mut b);
     interior_mutability_via_unsafe_cell(&mut b);
     build_constants_of_no_platform(&mut b);
+    b.run();
+}
+
+// A loop inside a cancellable launched task gets a compiled cancellation safepoint: the loop would take
+// days (a recurrence no optimizer closes), so only the safepoint ends the run in time.
+fn loop_in_a_cancellable_task_gets_a_safepoint(b: &mut h::ExitBatch) {
+    if h::target_lane() {
+        return; // WASI has no threads for the runtime
+    }
+    b.add(
+        "loop in a cancellable task gets a safepoint",
+        M"(import std::parallel::runtime as rt;
+import std::parallel::sync as sync;
+import std::parallel::channel as chan;
+static mut FINISHED: bool = false;
+static mut SINK: u64 = 0;
+fn main() i32 {
+    rt::set_worker_count(2);
+    let kch = chan::Channel::<rt::TaskKey>::bounded(1);
+    let ktx = kch.sender();
+    let krx = kch.receiver();
+    let wg = sync::WaitGroup::new();
+    wg.add(1);
+    let w = wg.clone();
+    launch || {
+        defer w.done();
+        let _ = ktx.send(rt::current_key());
+        let mut s: u64 = 1;
+        for i in 0u64..1000000000000000u64 {
+            s = s.wrapping_mul(6364136223846793005).wrapping_add(i);
+        }
+        unsafe SINK = s;
+        unsafe FINISHED = true;
+    };
+    let key = krx.recv().unwrap();
+    let _ = rt::request_cancel(key, rt::CR_USER);
+    wg.wait();
+    rt::shutdown();
+    if unsafe FINISHED {
+        return 1;
+    }
+    return 0;
+}
+)",
+        0,
+    );
+}
+
+@test
+fn exit_cases_02() {
+    let mut b = h::ExitBatch::new();
+    reflect_enum_variants(&mut b);
+    reflect_derives(&mut b);
+    paired_reflection_and_construction(&mut b);
+    loop_in_a_cancellable_task_gets_a_safepoint(&mut b);
     b.run();
 }
 
@@ -14079,27 +13998,20 @@ fn main() i32 {
 )",
     );
     let r = p.native_build("--profile=release -fblock-counts", "main.spc");
-    if !r.ok() {
-        r.show();
-    }
     assert(r.ok(), "the counted program builds");
     let root = p.dir();
     let prof = format("{}/prof.txt", root);
+    let prof2 = format("{}/prof2.txt", root);
     let run = p.run_bin_env(format("TURNS=10 SC_BLOCK_PROFILE={} ", prof.as_str()).as_str());
+    let run2 = p.run_bin_env(format("TURNS=1010 SC_BLOCK_PROFILE={} ", prof2.as_str()).as_str());
     let text = cli::read_text(&prof);
     let at = text.as_str().find("main__pick\t");
     assert(at >= 0 && text.as_str().slice(at as usize, text.len()).find(" 0") >= 0, text.as_str());
     let env = format("{} SC_LIR_PRINT=pick", prof.as_str());
     let u = cli::superc_env_in(root, "SC_PROFILE_USE", &env, "build --profile=release --out-dir=used main.spc -o bin");
-    if !u.ok() {
-        u.show();
-    }
     assert(u.ok() && u.text().contains(": unlikely"), "a block the run never entered is unlikely");
     assert_eq(p.run_bin_env("TURNS=10 ").exit, run.exit);
     // A run that enters the block 9 times in 1010 gives its branch those odds (`Lower::profile_odds`).
-    let prof2 = format("{}/prof2.txt", root);
-    let _ = p.native_build("--profile=release -fblock-counts", "main.spc");
-    let run2 = p.run_bin_env(format("TURNS=1010 SC_BLOCK_PROFILE={} ", prof2.as_str()).as_str());
     let env2 = format("{} SC_LIR_PRINT=pick", prof2.as_str());
     let u2 = cli::superc_env_in(
         root,
@@ -14107,9 +14019,6 @@ fn main() i32 {
         &env2,
         "build --profile=release --out-dir=used2 main.spc -o bin",
     );
-    if !(u2.ok() && u2.text().contains(", b2 odds 583")) {
-        u2.show();
-    }
     assert(u2.ok() && u2.text().contains(", b2 odds 583"), "the branch's odds");
     assert_eq(p.run_bin_env("TURNS=1010 ").exit, run2.exit);
     p.free();

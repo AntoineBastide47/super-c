@@ -1,8 +1,8 @@
 // Tests of the C preprocessor `bindgen::cpp`: the C11 6.10.3.5 examples, each directive and operator, error
 // paths, and an oracle run against the host's clang (`host_clang`) on synthetic and system headers.
 import bindgen::cpp as *;
+import std::platform::process;
 import tests::cli_harness as cli;
-import unistd;
 
 fn memory_file(path: str, text: str) VFile {
     return VFile { path: String::from_str(path), text: String::from_str(text) };
@@ -330,7 +330,6 @@ fn host_clang(p: &cli::Proj) String {
 fn host_info(p: &cli::Proj) Host {
     let cc = host_clang(p);
     if cc.len() == 0 {
-        println("skipped: no clang to compare with");
         return Host {
             cc: cc,
             dirs: Vector::<String>::new(),
@@ -526,8 +525,15 @@ fn expect_host_equal_at(p: &cli::Proj, host: &Host, undefs: &String, label: str,
     } else {
         root
     };
+    let mut saved_cwd = String::new();
     if relative {
-        assert_eq(unsafe unistd::chdir(p.rootp()), 0);
+        saved_cwd = process::current_dir().unwrap();
+        process::set_current_dir(root).unwrap();
+    }
+    defer {
+        if saved_cwd.len() > 0 {
+            let _ = process::set_current_dir(&saved_cwd);
+        }
     }
     let mut has = Vector::<String>::new();
     let mut known = Set::<String>::new();
@@ -675,7 +681,6 @@ fn expect_host_equal_at(p: &cli::Proj, host: &Host, undefs: &String, label: str,
         }
         assert_eq(r.lines[i], scan.lines[i]);
     }
-    eprintln("{}: {} tokens, origins and lines equal, {} macros equal", label, n, our_macros.len());
 }
 
 // The names of `names` that the host's search list holds, by one `__has_include` run.
@@ -724,6 +729,9 @@ fn host_system_headers() {
 // Framework headers, an umbrella with subframeworks among them, where the host searches framework directories.
 @test(timeout = 120)
 fn host_framework_headers() {
+    if !cli::has_cc() {
+        return;
+    }
     let p = cli::proj_new();
     let host = host_info(&p);
     if host.frameworks.len() == 0 {
@@ -852,6 +860,9 @@ fn lines(l: []str) String {
 // A synthetic source compared with the host clang's `-E`. The scratch directory holds the files the
 // source includes.
 fn oracle(label: str, src: &String) {
+    if !cli::has_cc() {
+        return;
+    }
     let p = cli::proj_new();
     let host = host_info(&p);
     if host.cc.len() == 0 {
@@ -1002,8 +1013,6 @@ fn oracle_variadic() {
             "V3(\"x\") V3(\"x\", 1) V3(\"x\", 1, 2) V3(\"x\",)",
             "V4(\"y\") V4(\"y\", 1) V4(\"y\", 1, 2)",
             "V5(1) V5(1, 2) V5(1, 2, 3) V5(1,)",
-            "#define VS(...) #__VA_OPT__(x __VA_ARGS__) end",
-            "VS() VS(1, 2)",
             "#define VS(...) #__VA_OPT__(x __VA_ARGS__) end",
             "VS() VS(1, 2)",
             "#define SHOW(...) f(0, ## __VA_ARGS__)",
@@ -1853,6 +1862,9 @@ fn ternary_nesting_is_bounded() {
 
 @test(timeout = 60)
 fn oracle_relative_main_and_spellings() {
+    if !cli::has_cc() {
+        return;
+    }
     let p = cli::proj_new();
     let host = host_info(&p);
     if host.cc.len() == 0 {

@@ -184,17 +184,22 @@ fn instances_through_bounds_and_dyn_are_checked() {
     bound.push_str(
         "fn via<U: Take<[f32; 1]>>(u: U) usize { return u.take(&[1.0]); }\nfn main() i32 {\n    return via(1.0f32) as i32;\n}\n",
     );
-    // The build checks an instance when it lowers it.
-    let mut b = cli::Batch::new("", "");
-    b.add("through a bound", &bound, "array length N - 2 is negative (-1) for N = 1");
-    b.add("the bound call demands it", &bound, "demanded here");
     let mut dyn_ = String::from_str(decl);
     dyn_.push_str(
         "fn main() i32 {\n    let x = 1.0f32;\n    let d: &dyn Take<[f32; 1]> = &x;\n    return d.take(&[1.0]) as i32;\n}\n",
     );
-    b.add("through dyn", &dyn_, "array length N - 2 is negative (-1) for N = 1");
-    b.add("the dyn call demands it", &dyn_, "demanded here");
-    h::expect_build_errs(b);
+    // The build checks an instance when it lowers it (each demand stops at its fault).
+    let p = cli::proj_new();
+    p.mkfile("bound.spc", &bound);
+    let rb = p.compile("bound.spc");
+    assert(rb.exit != 0, "through a bound fails");
+    assert(rb.out_has("array length N - 2 is negative (-1) for N = 1"), "through a bound");
+    assert(rb.out_has("demanded here"), "the bound call demands it");
+    p.mkfile("dyn_.spc", &dyn_);
+    let rd = p.compile("dyn_.spc");
+    assert(rd.exit != 0, "through dyn fails");
+    assert(rd.out_has("array length N - 2 is negative (-1) for N = 1"), "through dyn");
+    assert(rd.out_has("demanded here"), "the dyn call demands it");
 }
 
 // Reflection lists the methods of the generic conformances whose bounds the type satisfies, a
@@ -261,7 +266,7 @@ fn main() i32 {
 // chooses among several.
 @test
 fn an_interface_qualified_call_finds_its_implementer() {
-    h::expect_build_err(
+    h::expect_err_msg(
         "several conformances, no expected type",
         "interface Conv<R> { fn conv(self: &Self) R; }\nstruct P { pub x: i64 }\nextend P as Conv<i64> { fn conv(self: &Self) i64 { return 40; } }\nextend P as Conv<u8> { fn conv(self: &Self) u8 { return 7; } }\nfn main() i32 {\n    let p = P { x: 1 };\n    let _ = Conv::conv(&p);\n    return 0;\n}\n",
         "ambiguous call to 'conv': 'P' conforms to 'Conv' with several arguments that fit",
@@ -386,11 +391,12 @@ fn main() i32 {
     b.add("a conformance method returns a wider instance", src, 0);
 }
 
-// An inherited default's field obligation runs against every instance the checked code names, one
-// the result of another conformance's method included.
+// Inherited default-method field obligations run against every instance the checked code names:
+// one returned by another conformance's method, and one with a lifetime parameter (`View<'a, T>`).
 @test
-fn an_instance_a_conformance_method_returns_meets_the_default_bounds() {
-    h::expect_build_err(
+fn instances_meet_default_bounds() {
+    let mut b = cli::Batch::new("", "");
+    b.add(
         "the returned instance's field lacks the bound",
         M"(interface Sz {
     fn sz(self: &Self) i32 {
@@ -437,14 +443,7 @@ fn main() i32 {
 )",
         "a field of 'G<NoSz>' does not satisfy a bound required by the interface's default method 'sz'",
     );
-}
-
-// The instance obligation pairs the extend's written arguments with the instance's: a lifetime argument
-// (`View<'a, T>`) takes no instance argument, so `View<i32>` is checked with `T = i32`, and its `&'a T`
-// field, a reference, lacks `Eq`.
-@test
-fn an_instance_of_a_lifetime_generic_meets_the_default_bounds() {
-    h::expect_build_err(
+    b.add(
         "a reference field lacks Eq",
         M"(struct View<'a, T> {
     pub r: &'a T,
@@ -458,6 +457,7 @@ fn main() i32 {
 )",
         "a field of 'View<i32>' does not satisfy a bound required by the interface's default method 'eq'",
     );
+    h::expect_build_errs(b);
 }
 
 // The exit-code cases of the provider functions above, one program per group (`h::ExitBatch`):
@@ -466,15 +466,9 @@ fn main() i32 {
 fn exit_cases_00() {
     let mut b = h::ExitBatch::new();
     reflection_lists_applying_generic_conformances(&mut b);
+    an_interface_qualified_call_finds_its_implementer_cases(&mut b);
     user_extends_of_std_types(&mut b);
     lane_interfaces_and_aliases(&mut b);
     wider_conformance_results(&mut b);
-    b.run();
-}
-
-@test
-fn exit_cases_01() {
-    let mut b = h::ExitBatch::new();
-    an_interface_qualified_call_finds_its_implementer_cases(&mut b);
     b.run();
 }

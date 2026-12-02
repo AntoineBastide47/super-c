@@ -84,7 +84,6 @@ fn names_what_a_position_refers_to(fx: &mut Fx) {
     assert(sq.kind() == SymbolKind::Struct, "a struct");
     assert_eq(sq.doc().as_str(), "A square.");
     // A method's key names its extend.
-    let mat = SHAPES.find("self.side * ") as u32 - 40;
     let mut method = Option::<SymbolKey>::None;
     let ol = outline(&fx.s, &fx.shapes).unwrap();
     for i in 0..ol.len() {
@@ -97,7 +96,6 @@ fn names_what_a_position_refers_to(fx: &mut Fx) {
         }
     }
     assert(method.is_some(), "the method's key names 'Square as Shape'");
-    assert(mat > 0, "offset in range");
 }
 
 @test
@@ -157,6 +155,11 @@ fn reads_calls_relations_and_names(fx: &mut Fx) {
     let sq = symbol_at(&fx.s, &fx.main, MAIN.find("Square") as u32).unwrap().unwrap();
     let up = relations(sq, true);
     assert_eq(up.len(), 1);
+    assert_eq(SHAPES.slice(up[0].start as usize, up[0].end as usize), "Shape");
+    let shape = symbol_at(&fx.s, &fx.shapes, SHAPES.find("Shape {") as u32).unwrap().unwrap();
+    let down = relations(shape, false);
+    assert_eq(down.len(), 1);
+    assert_eq(SHAPES.slice(down[0].start as usize, down[0].end as usize), "Square");
     let found = find_symbols(&fx.s, "Squ", 10).unwrap();
     assert(found.len() >= 1 && found[0].file.as_str() == fx.shapes.as_str(), "the declaration is found by name");
 }
@@ -167,8 +170,20 @@ fn finds_references_by_key_and_implementations(fx: &mut Fx) {
     let key = symbol_at(&fx.s, &fx.main, at).unwrap().unwrap().key().unwrap();
     let opts = ses::RequestOptions::none();
     let refs = references_to(&mut fx.s, &key, false, &opts).unwrap();
-    assert(refs.len() >= 2, "the struct's uses in both files");
+    let mut in_main = false;
+    let mut in_shapes: usize = 0;
+    for i in 0..refs.len() {
+        if refs[i].file.as_str() == fx.main.as_str() && MAIN.slice(refs[i].start as usize, refs[i].end as usize) == "Square" {
+            in_main = true;
+        }
+        if refs[i].file.as_str() == fx.shapes.as_str() && SHAPES.slice(refs[i].start as usize, refs[i].end as usize) == "Square" {
+            in_shapes += 1;
+        }
+    }
+    assert(in_main && in_shapes == 2, "the struct's uses in both files");
     let iat = SHAPES.find("Shape {") as u32;
     let impls = implementations(&fx.s, &fx.shapes, iat).unwrap();
     assert_eq(impls.len(), 1);
+    assert_eq(impls[0].file.as_str(), fx.shapes.as_str());
+    assert_eq(SHAPES.slice(impls[0].start as usize, impls[0].end as usize), "Square");
 }

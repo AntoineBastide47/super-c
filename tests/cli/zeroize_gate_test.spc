@@ -5,19 +5,23 @@ import tests::cli_harness as cli;
 import driver_shim as shim;
 
 const DEAD_KEY: str = M"(import std::mem::volatile as vol;
-fn main(args: Vector<str>) i32 {
-    let mut key: [u8; 40] = [0; 40];
+@noinline
+fn wipe_zeroize(seed: usize) u32 {
+    let mut key: [u8; 40] = [0x5a; 40];
     let mut s: u32 = 0;
     unsafe {
         for i in 0usize..40 {
-            key[i] = (args.len() + i + 1) as u8;
+            key[i] = (seed + i + 1) as u8;
         }
         for i in 0usize..40 {
             s += key[i];
         }
     }
     vol::zeroize(key);
-    return (s % 7) as i32;
+    return s % 7;
+}
+fn main(args: Vector<str>) i32 {
+    return wipe_zeroize(args.len()) as i32;
 }
 )";
 
@@ -47,8 +51,8 @@ const fn label_of(l: str) str {
     return l.slice(0, l.len() - 1);
 }
 
-// The zero stores in the functions of disassembly `text` whose name holds `main` or `zeroize`. A line
-// ends at "\n" or "\r\n": a Windows disassembler writes its output in text mode.
+// The zero stores in the functions of disassembly `text` whose name holds `zeroize` (`wipe_zeroize` and
+// `std::mem::volatile::zeroize`), excluding `main` so unrelated stack initialization cannot satisfy it.
 const fn zero_stores_in_scope(text: str) u32 {
     let mut n: u32 = 0;
     let mut inside = false;
@@ -67,7 +71,7 @@ const fn zero_stores_in_scope(text: str) u32 {
         }
         let lab = label_of(line);
         if lab.len() != 0 {
-            inside = lab.find("main") >= 0 || lab.find("zeroize") >= 0;
+            inside = lab.find("zeroize") >= 0;
         } else if inside && zero_store(line) {
             n += 1;
         }
@@ -85,9 +89,9 @@ fn zeroize_of_a_dead_buffer_survives_release() {
     // The release profile with its symbols: the disassembly must name the functions it scopes to.
     p.mkfile("build.toml", "bin = \"bin\"\nroot = \"main.spc\"\n\n[profile.release]\nstrip = false\n");
     let root = p.dir();
-    let r = cli::superc_in(root, "build --profile=release");
-    r.show();
+    let r = cli::superc_env_in(root, "SC_LIR_PRINT", "zeroize", "build --profile=release");
     assert(r.ok(), "the program builds at the release profile");
+    assert(r.out_shows(" volatile"), "the optimized LIR keeps the volatile stores");
     assert_eq(p.run_bin(), 6);
     // The C backend's emission keeps the volatile stores too.
     let rc = cli::superc_in(root, "build --profile=release --out-dir=cbuild --emit-c");

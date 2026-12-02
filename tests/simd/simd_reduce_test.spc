@@ -1,7 +1,8 @@
 // Reductions (std/simd.spc): the float orders the definitions fix (left to right from -0.0, and by
 // halves), NaN lanes, integer wrapping and the exact-result tests at their boundaries, the extreme
-// lanes, and `dot` in its accumulation type; each at run time and as a constant.
+// lanes, and `dot` in its accumulation type.
 import tests::harness as h;
+import tests::cli_harness as cli;
 
 const REDUCTIONS: str = M"(import std::simd;
 // [1e8, 1, -1e8, 1] in f32: left to right gives 1, by halves 2, and by adjacent pairs 0, so each result
@@ -22,7 +23,8 @@ fn main_0(args: Vector<str>) i32 {
         return 2;
     }
     let m = Simd::<f64, 4>::from_array([3.0, 0.5, 4.0, 0.25 * k as f64]);
-    if simd::reduce_mul_ordered(m) != 1.5 || simd::reduce_mul_tree(m) != 1.5 {
+    let mp = Simd::<f32, 4>::from_array([1.0e20f32 * k, 1.0e20f32, 1.0e-20f32, 1.0e-20f32]);
+    if simd::reduce_mul_ordered(m) != 1.5 || simd::reduce_mul_tree(m) != 1.5 || !simd::reduce_mul_ordered(mp).is_infinite() || simd::reduce_mul_tree(mp) != 1.0 {
         return 3;
     }
     let nan = 0.0f32 / 0.0;
@@ -146,6 +148,7 @@ fn run_cases() {
 // -0.0; and an accumulation type that is narrower or of another kind is refused.
 @test
 fn dot_rounds_in_its_accumulation_type() {
+    let mut errs = cli::Batch::new("", "");
     let bad: [[str; 2]; 3] = [["i16", "i32"], ["f32", "f64"], ["f64", "i64"]];
     for c in bad {
         let mut s = String::new();
@@ -155,6 +158,7 @@ fn dot_rounds_in_its_accumulation_type() {
             c[1],
             c[0],
         );
-        h::expect_build_err(c[0], &s, "dot: A must be a type of the same kind as T, at least as wide");
+        errs.add(c[0], &s, "dot: A must be a type of the same kind as T, at least as wide");
     }
+    h::expect_build_errs(errs);
 }

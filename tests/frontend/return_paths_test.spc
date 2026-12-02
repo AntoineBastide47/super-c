@@ -6,8 +6,9 @@ import tests::harness as h;
 
 const END: str = "can reach the end of its body without returning a value";
 
-fn every_path_returns(b: &mut h::ExitBatch) {
-    b.add(
+@test
+fn every_path_returns() {
+    h::expect_ok(
         "each ending of a body that cannot complete",
         M"(extern "C" {
     @noreturn fn exit(code: i32) void;
@@ -69,16 +70,7 @@ fn main() i32 {
     return (both(0) + arms(1) - 11 + spin(0) - 4 + guarded(2) - 2 + named(1) - 2 + c(5) - 5 + p + q - 3) as i32;
 }
 )",
-        0,
     );
-}
-
-// The exit-code cases of the provider functions above, one program per group (`h::ExitBatch`).
-@test
-fn exit_cases_00() {
-    let mut b = h::ExitBatch::new();
-    every_path_returns(&mut b);
-    b.run();
 }
 
 @test
@@ -123,6 +115,16 @@ fn a_reachable_end_is_an_error() {
         "a closure",
         "fn main() i32 {\n    let c = fn(x: i64) i64 {\n        if x > 0 {\n            return 1;\n        }\n    };\n    return c(1) as i32;\n}\n",
         "this closure can reach the end of its body without returning a value",
+    );
+    h::expect_err_msg(
+        "a for loop may run no iteration",
+        "fn f(x: i64) i64 {\n    for _ in 0..x {\n        return 1;\n    }\n}\nfn main() i32 { return f(1) as i32; }\n",
+        END,
+    );
+    h::expect_err_msg(
+        "a named result without bare return",
+        "fn f(x: i64) (r: i64) {\n    r = x + 1;\n}\nfn main() i32 { return f(1) as i32; }\n",
+        END,
     );
     h::expect_ok(
         "a void function may end",

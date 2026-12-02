@@ -1865,82 +1865,6 @@ fn division_satisfies_its_identity() {
     check_division::<512>(5, 20000);
 }
 
-// Compile time (the limb code: the interpreter has no 128-bit type) and run time (the C compiler's
-// 128-bit division where it has one) divide 256-bit values alike, at the estimate's corners and at random.
-const DIV_DECLS: str<'static> = "fn w(a: u64, b: u64, c: u64, d: u64) UInt<256> {\n    let mut x = UInt::<256>::zero();\n    x.set_limb(0, a);\n    x.set_limb(1, b);\n    x.set_limb(2, c);\n    x.set_limb(3, d);\n    return x;\n}\nfn dv(a0: u64, a1: u64, a2: u64, a3: u64, b0: u64, b1: u64, b2: u64, b3: u64) u64 {\n    let a = w(a0, a1, a2, a3);\n    let b = w(b0, b1, b2, b3);\n    let mut r = UInt::<256>::zero();\n    let q = a.divmod(&b, &mut r);\n    let mut h: u64 = 0xcbf29ce484222325;\n    for i in 0usize..4 {\n        h = (h ^ q.limb(i)).wrapping_mul(0x100000001b3);\n        h = (h ^ r.limb(i)).wrapping_mul(0x100000001b3);\n    }\n    return h;\n}\n";
-
-@test
-fn division_is_the_same_at_compile_time() {
-    let exprs = [
-        "dv(opq::<u64>(0x0), opq::<u64>(0x0), opq::<u64>(0x8000000000000000), opq::<u64>(0x7FFFFFFFFFFFFFFF), opq::<u64>(0x1), opq::<u64>(0x0), opq::<u64>(0x8000000000000000), opq::<u64>(0x0))",
-        "dv(opq::<u64>(0xFFFFFFFFFFFFFFFF), opq::<u64>(0xFFFFFFFFFFFFFFFF), opq::<u64>(0xFFFFFFFFFFFFFFFF), opq::<u64>(0xFFFFFFFFFFFFFFFF), opq::<u64>(0xFFFFFFFFFFFFFFFF), opq::<u64>(0xFFFFFFFFFFFFFFFF), opq::<u64>(0x0), opq::<u64>(0x0))",
-        "dv(opq::<u64>(0x0), opq::<u64>(0x0), opq::<u64>(0x0), opq::<u64>(0x8000000000000000), opq::<u64>(0x1), opq::<u64>(0x0), opq::<u64>(0x8000000000000000), opq::<u64>(0x0))",
-        "dv(opq::<u64>(0x0), opq::<u64>(0xFFFFFFFFFFFFFFFF), opq::<u64>(0xFFFFFFFFFFFFFFFF), opq::<u64>(0x7FFFFFFFFFFFFFFF), opq::<u64>(0xFFFFFFFFFFFFFFFF), opq::<u64>(0x8000000000000000), opq::<u64>(0x0), opq::<u64>(0x0))",
-        "dv(opq::<u64>(0x3), opq::<u64>(0x0), opq::<u64>(0x0), opq::<u64>(0x0), opq::<u64>(0x2), opq::<u64>(0x0), opq::<u64>(0x0), opq::<u64>(0x0))",
-        "dv(opq::<u64>(0xFFFFFFFFFFFFFFFF), opq::<u64>(0xFFFFFFFFFFFFFFFF), opq::<u64>(0xFFFFFFFFFFFFFFFF), opq::<u64>(0xFFFFFFFFFFFFFFFF), opq::<u64>(0xFFFFFFFFFFFFFFFF), opq::<u64>(0xFFFFFFFFFFFFFFFF), opq::<u64>(0xFFFFFFFFFFFFFFFF), opq::<u64>(0xFFFFFFFFFFFFFFFF))",
-        "dv(opq::<u64>(0x3039), opq::<u64>(0x0), opq::<u64>(0x0), opq::<u64>(0x0), opq::<u64>(0x0), opq::<u64>(0x1), opq::<u64>(0x0), opq::<u64>(0x0))",
-        "dv(opq::<u64>(0x0), opq::<u64>(0x0), opq::<u64>(0x7FFFFFFF00000000), opq::<u64>(0x8000), opq::<u64>(0x1), opq::<u64>(0x0), opq::<u64>(0x8000), opq::<u64>(0x0))",
-        "dv(opq::<u64>(0xFFFFFFFFFFFFFFFF), opq::<u64>(0x0), opq::<u64>(0xFFFFFFFFFFFFFFFF), opq::<u64>(0x0), opq::<u64>(0xFFFFFFFF), opq::<u64>(0x0), opq::<u64>(0x0), opq::<u64>(0x0))",
-        "dv(opq::<u64>(0x1), opq::<u64>(0x0), opq::<u64>(0x0), opq::<u64>(0x8000000000000000), opq::<u64>(0xFFFFFFFFFFFFFFFF), opq::<u64>(0x7FFFFFFFFFFFFFFF), opq::<u64>(0x0), opq::<u64>(0x0))",
-        "dv(opq::<u64>(0x0), opq::<u64>(0x7FFFFFFFFFFFFFFF), opq::<u64>(0x0), opq::<u64>(0x0), opq::<u64>(0x7FFFFFFFFFFFFFFF), opq::<u64>(0x7FFFFFFFFFFFFFFF), opq::<u64>(0x0), opq::<u64>(0x0))",
-        "dv(opq::<u64>(0x0), opq::<u64>(0xD3AC94AF0F21DDB6), opq::<u64>(0x39263059F28C105D), opq::<u64>(0xF29D0DA9953F48F1), opq::<u64>(0x7FFFFFFFFFFFFFFF), opq::<u64>(0x1), opq::<u64>(0x100000000), opq::<u64>(0x8000000000000000))",
-        "dv(opq::<u64>(0xD0EDA82F8F6D0558), opq::<u64>(0x0), opq::<u64>(0x0), opq::<u64>(0x0), opq::<u64>(0x94E3BF911A61DBE2), opq::<u64>(0x5F557203301850C5), opq::<u64>(0x0), opq::<u64>(0x0))",
-        "dv(opq::<u64>(0x34B9B5DF9E7769B1), opq::<u64>(0x0), opq::<u64>(0x0), opq::<u64>(0x0), opq::<u64>(0x6D76B07E881ED162), opq::<u64>(0x0), opq::<u64>(0x0), opq::<u64>(0x0))",
-        "dv(opq::<u64>(0x5C90A9587403E430), opq::<u64>(0x100000000), opq::<u64>(0x100000000), opq::<u64>(0x7FFFFFFFFFFFFFFF), opq::<u64>(0x8000000000000000), opq::<u64>(0x72E6CC3ABABCED20), opq::<u64>(0x0), opq::<u64>(0x0))",
-        "dv(opq::<u64>(0xFFFFFFFFFFFFFFFF), opq::<u64>(0x8000000000000000), opq::<u64>(0xAB1031D0F646E1F4), opq::<u64>(0x7FFFFFFFFFFFFFFF), opq::<u64>(0xD17F9ACAE01F5057), opq::<u64>(0x0), opq::<u64>(0x0), opq::<u64>(0x0))",
-        "dv(opq::<u64>(0x7F26144B98289FCD), opq::<u64>(0x119A72D174C9DF6A), opq::<u64>(0x451ABD81F1D69ED6), opq::<u64>(0x0), opq::<u64>(0x10A3D6B2AA05E11A), opq::<u64>(0xFFFFFFFF), opq::<u64>(0x7FFFFFFFFFFFFFFF), opq::<u64>(0x0))",
-        "dv(opq::<u64>(0xAB2CD31EE3151288), opq::<u64>(0x8000000000000000), opq::<u64>(0x7FFFFFFFFFFFFFFF), opq::<u64>(0x0), opq::<u64>(0x0), opq::<u64>(0xFFFFFFFFFFFFFFFF), opq::<u64>(0x1), opq::<u64>(0x100000000))",
-        "dv(opq::<u64>(0x8000000000000000), opq::<u64>(0x0), opq::<u64>(0x0), opq::<u64>(0x0), opq::<u64>(0x230D977EE2257159), opq::<u64>(0x8CDB305FDD2E1609), opq::<u64>(0x8000000000000000), opq::<u64>(0xE25A7605AEC6F024))",
-        "dv(opq::<u64>(0x1), opq::<u64>(0xFFFFFFFF), opq::<u64>(0x0), opq::<u64>(0x0), opq::<u64>(0x8000000000000000), opq::<u64>(0x43435CC52EAE05CF), opq::<u64>(0x1), opq::<u64>(0x9C1CAAF75E8766ED))",
-        "dv(opq::<u64>(0xF341E07A83F73F16), opq::<u64>(0xBD628881AD1B72DB), opq::<u64>(0x0), opq::<u64>(0x0), opq::<u64>(0x100000000), opq::<u64>(0xAE3A2B7FDFE01893), opq::<u64>(0x65E7E4236472F1A3), opq::<u64>(0x0))",
-        "dv(opq::<u64>(0xFFFFFFFF), opq::<u64>(0x113DB17D30CBC97D), opq::<u64>(0x298CB3A570CCEC31), opq::<u64>(0x7FFFFFFFFFFFFFFF), opq::<u64>(0x0), opq::<u64>(0x19F9919C895FD7B3), opq::<u64>(0x68739FA9D1DE2A0), opq::<u64>(0x1))",
-        "dv(opq::<u64>(0x58EE8571F4998D7C), opq::<u64>(0x1F7296AB7961FD92), opq::<u64>(0x0), opq::<u64>(0x0), opq::<u64>(0x8000000000000000), opq::<u64>(0x7AFB2C68774B15D7), opq::<u64>(0x24E4E25A15FC899E), opq::<u64>(0xFFFFFFFFFFFFFFFF))",
-        "dv(opq::<u64>(0x842E7FC229540A6E), opq::<u64>(0x7FFFFFFFFFFFFFFF), opq::<u64>(0xFFFFFFFF), opq::<u64>(0xC215A82A06EC41AD), opq::<u64>(0xA49636A2FA7F0EAB), opq::<u64>(0xD86F40F6B239F3C7), opq::<u64>(0xFFFFFFFFFFFFFFFF), opq::<u64>(0x0))",
-        "dv(opq::<u64>(0x8AA4248C8857F9A4), opq::<u64>(0xA2EDDBBD5464ECC2), opq::<u64>(0x100000000), opq::<u64>(0x0), opq::<u64>(0xDA45E18AC2216B02), opq::<u64>(0x1), opq::<u64>(0x0), opq::<u64>(0x0))",
-        "dv(opq::<u64>(0x8000000000000000), opq::<u64>(0x0), opq::<u64>(0x0), opq::<u64>(0x0), opq::<u64>(0x4787F93BCA44EB86), opq::<u64>(0xB1491E243192B704), opq::<u64>(0x727D83495822CB77), opq::<u64>(0xFCF00FECB91EE9E5))",
-        "dv(opq::<u64>(0x0), opq::<u64>(0x1), opq::<u64>(0x8000000000000000), opq::<u64>(0x0), opq::<u64>(0x9C3A23CDE67A9B75), opq::<u64>(0xE8C147437ABEC539), opq::<u64>(0xA4A45EFFCCB573D9), opq::<u64>(0x0))",
-        "dv(opq::<u64>(0xB6246771C8450070), opq::<u64>(0x0), opq::<u64>(0x0), opq::<u64>(0x0), opq::<u64>(0xE39639BE7A605A91), opq::<u64>(0x0), opq::<u64>(0x0), opq::<u64>(0x0))",
-        "dv(opq::<u64>(0x16353D03551FD8F9), opq::<u64>(0xB8C9817AF8BE8831), opq::<u64>(0x8000000000000000), opq::<u64>(0xB98C67C215BD448F), opq::<u64>(0x1), opq::<u64>(0x7FFFFFFFFFFFFFFF), opq::<u64>(0x0), opq::<u64>(0x0))",
-        "dv(opq::<u64>(0xFAF55496988AF3FB), opq::<u64>(0x59B44E92EFFDDEEA), opq::<u64>(0x0), opq::<u64>(0x0), opq::<u64>(0x7FFFFFFFFFFFFFFF), opq::<u64>(0x0), opq::<u64>(0xA6511445B9F3635C), opq::<u64>(0xFFFFFFFF))",
-        "dv(opq::<u64>(0xD37EE91531DEC4F4), opq::<u64>(0x40783F0A072A98D2), opq::<u64>(0x7FFFFFFFFFFFFFFF), opq::<u64>(0x7FFFFFFFFFFFFFFF), opq::<u64>(0x7FFFFFFFFFFFFFFF), opq::<u64>(0xF977044218E0B7B), opq::<u64>(0x0), opq::<u64>(0x0))",
-        "dv(opq::<u64>(0xE77FFE48D0A6EC17), opq::<u64>(0xEAEFC4D2D3BF6D01), opq::<u64>(0x8825AE562179B37D), opq::<u64>(0x7FFFFFFFFFFFFFFF), opq::<u64>(0x8000000000000000), opq::<u64>(0x101B8119BCA3CB7), opq::<u64>(0x2C1EEA1F265974A7), opq::<u64>(0x0))",
-        "dv(opq::<u64>(0x8E752FDF1ECE615D), opq::<u64>(0xFFFFFFFF), opq::<u64>(0x7B8444D18E317041), opq::<u64>(0xE21B37CA1B29FC99), opq::<u64>(0x30F970583F9D52F9), opq::<u64>(0x100000000), opq::<u64>(0x0), opq::<u64>(0x0))",
-        "dv(opq::<u64>(0xE4DDF9B9C28EE907), opq::<u64>(0x535B6A437178BA0A), opq::<u64>(0x9B2BD6C0816BEE06), opq::<u64>(0x46F5A1B4B156D1AD), opq::<u64>(0xCEAF4915888564E8), opq::<u64>(0x0), opq::<u64>(0x0), opq::<u64>(0x0))",
-        "dv(opq::<u64>(0xE040015CE064A114), opq::<u64>(0xEC3B96054274A3EB), opq::<u64>(0x0), opq::<u64>(0x0), opq::<u64>(0x33DCD77FF179F2D2), opq::<u64>(0x6AA8B9E0231B3E14), opq::<u64>(0x8000000000000000), opq::<u64>(0xFFFFFFFF))",
-        "dv(opq::<u64>(0xFFFFFFFF), opq::<u64>(0x0), opq::<u64>(0xF08360852789D059), opq::<u64>(0x5DBE3023A906922F), opq::<u64>(0x1), opq::<u64>(0xBF268EA03836E865), opq::<u64>(0x0), opq::<u64>(0x0))",
-        "dv(opq::<u64>(0x8000000000000000), opq::<u64>(0x0), opq::<u64>(0x0), opq::<u64>(0x0), opq::<u64>(0x626467BA04A10547), opq::<u64>(0x7FFFFFFFFFFFFFFF), opq::<u64>(0x0), opq::<u64>(0x0))",
-        "dv(opq::<u64>(0x15850A031AD2D5F1), opq::<u64>(0x0), opq::<u64>(0x0), opq::<u64>(0x0), opq::<u64>(0x453BF4912E7A26E9), opq::<u64>(0x0), opq::<u64>(0x0), opq::<u64>(0x0))",
-        "dv(opq::<u64>(0xD1A89B37AD0C9BB6), opq::<u64>(0x263CFA5E67EC326A), opq::<u64>(0x9212824C83C8CB28), opq::<u64>(0x16E6FEC353B97377), opq::<u64>(0x100000000), opq::<u64>(0xE53169606CE193C2), opq::<u64>(0x0), opq::<u64>(0x0))",
-        "dv(opq::<u64>(0x16AC4191A26AA0AE), opq::<u64>(0x9BB183E11570266B), opq::<u64>(0x43B30F66110E2CB6), opq::<u64>(0x0), opq::<u64>(0x2F4B342742A8063), opq::<u64>(0x0), opq::<u64>(0x0), opq::<u64>(0x0))",
-        "dv(opq::<u64>(0x9F27F52C449274D2), opq::<u64>(0x7FFFFFFFFFFFFFFF), opq::<u64>(0x1C0502C6F0290531), opq::<u64>(0xCE5AF69430B91ED), opq::<u64>(0xFFFFFFFFFFFFFFFF), opq::<u64>(0xC26E7A4287F53DDD), opq::<u64>(0x8000000000000000), opq::<u64>(0x0))",
-        "dv(opq::<u64>(0x0), opq::<u64>(0x3EDB92009758340), opq::<u64>(0x7FFFFFFFFFFFFFFF), opq::<u64>(0x0), opq::<u64>(0x83A4E62930803889), opq::<u64>(0x72723B9CEF44C0D5), opq::<u64>(0x0), opq::<u64>(0x0))",
-        "dv(opq::<u64>(0xD5A9422A8BC08311), opq::<u64>(0x81B62BB5F86664AE), opq::<u64>(0x1), opq::<u64>(0x32D90DCD57BB7D97), opq::<u64>(0xBA958810B4EBF4B6), opq::<u64>(0x0), opq::<u64>(0x0), opq::<u64>(0x0))",
-        "dv(opq::<u64>(0xDEC6823FB5C9D56), opq::<u64>(0x121AE3E603A63966), opq::<u64>(0x416E99B0E13E213E), opq::<u64>(0x15A0CCE60E2EC40A), opq::<u64>(0xDEDB9109618177FF), opq::<u64>(0x482CC78EF88EDE10), opq::<u64>(0x0), opq::<u64>(0x0))",
-        "dv(opq::<u64>(0x1), opq::<u64>(0x8000000000000000), opq::<u64>(0xFFFFFFFFFFFFFFFF), opq::<u64>(0x0), opq::<u64>(0xFC2325A9F8FDD208), opq::<u64>(0x8D180113E940BB4), opq::<u64>(0x0), opq::<u64>(0x0))",
-        "dv(opq::<u64>(0x0), opq::<u64>(0x0), opq::<u64>(0x0), opq::<u64>(0x0), opq::<u64>(0xA7F0C99E80B5244A), opq::<u64>(0x7FFFFFFFFFFFFFFF), opq::<u64>(0x43A08F0617420E94), opq::<u64>(0x0))",
-        "dv(opq::<u64>(0x0), opq::<u64>(0xFFFFFFFFFFFFFFFF), opq::<u64>(0x0), opq::<u64>(0x0), opq::<u64>(0x1), opq::<u64>(0x0), opq::<u64>(0x0), opq::<u64>(0x0))",
-        "dv(opq::<u64>(0xC8B6EAFFB74B589B), opq::<u64>(0xC3A9E88963B759F5), opq::<u64>(0x0), opq::<u64>(0x0), opq::<u64>(0x8000000000000000), opq::<u64>(0x0), opq::<u64>(0x0), opq::<u64>(0x0))",
-        "dv(opq::<u64>(0x250E7B34A4AA07B4), opq::<u64>(0x100000000), opq::<u64>(0xA098D6918352BC85), opq::<u64>(0x0), opq::<u64>(0xCFED943BB3783A7C), opq::<u64>(0x8614F504E8EE65A1), opq::<u64>(0x0), opq::<u64>(0x0))",
-        "dv(opq::<u64>(0x0), opq::<u64>(0xFFFFFFFFFFFFFFFF), opq::<u64>(0x0), opq::<u64>(0x0), opq::<u64>(0xD5F860C3606A0DEB), opq::<u64>(0x0), opq::<u64>(0x0), opq::<u64>(0x0))",
-        "dv(opq::<u64>(0x880CB401A0506098), opq::<u64>(0x0), opq::<u64>(0x0), opq::<u64>(0x0), opq::<u64>(0x4387EE7B7D42646F), opq::<u64>(0x100000000), opq::<u64>(0x7FFFFFFFFFFFFFFF), opq::<u64>(0xA8C7D9E01789819F))",
-        "dv(opq::<u64>(0x0), opq::<u64>(0xBAB5B3733C1AE917), opq::<u64>(0xBD65680C3B1185D9), opq::<u64>(0x7E736D5F75D8D8A4), opq::<u64>(0x7AA068F113A5397F), opq::<u64>(0x0), opq::<u64>(0x0), opq::<u64>(0x0))",
-        "dv(opq::<u64>(0x32C32444A48C1D5C), opq::<u64>(0x0), opq::<u64>(0x0), opq::<u64>(0x0), opq::<u64>(0x1), opq::<u64>(0xFFFFFFFF), opq::<u64>(0x9F03BC5A4DEE4812), opq::<u64>(0x0))",
-        "dv(opq::<u64>(0x44CE4AB37C5D42DC), opq::<u64>(0x0), opq::<u64>(0x0), opq::<u64>(0x0), opq::<u64>(0xB1330C3F197A14E2), opq::<u64>(0x8000000000000000), opq::<u64>(0x0), opq::<u64>(0x0))",
-        "dv(opq::<u64>(0xC4653CDE776200B5), opq::<u64>(0x7FFFFFFFFFFFFFFF), opq::<u64>(0x0), opq::<u64>(0x0), opq::<u64>(0x4A227F39047B2C10), opq::<u64>(0x81B1C025D1E4D0A3), opq::<u64>(0xFE749E67730F37F1), opq::<u64>(0x0))",
-        "dv(opq::<u64>(0x1), opq::<u64>(0x0), opq::<u64>(0x7FFFFFFFFFFFFFFF), opq::<u64>(0xFFFFFFFFFFFFFFFF), opq::<u64>(0x100000000), opq::<u64>(0xE30966194791C2E9), opq::<u64>(0xFFFFFFFFFFFFFFFF), opq::<u64>(0x0))",
-        "dv(opq::<u64>(0x64E276027C73B6C9), opq::<u64>(0x0), opq::<u64>(0x736506ECAE7C8F09), opq::<u64>(0x24056360BA28A679), opq::<u64>(0x50EA7DA760487E15), opq::<u64>(0xFFFFFFFFFFFFFFFF), opq::<u64>(0x0), opq::<u64>(0x0))",
-        "dv(opq::<u64>(0x65F456AAD6CFF718), opq::<u64>(0x1), opq::<u64>(0xBD6A996DE6CD10F1), opq::<u64>(0x0), opq::<u64>(0xFFFFFFFFFFFFFFFF), opq::<u64>(0x0), opq::<u64>(0x0), opq::<u64>(0x0))",
-        "dv(opq::<u64>(0x100000000), opq::<u64>(0xECE807995C57722E), opq::<u64>(0xDAB0792946709312), opq::<u64>(0x0), opq::<u64>(0xFFFFFFFF), opq::<u64>(0x0), opq::<u64>(0x0), opq::<u64>(0x0))",
-        "dv(opq::<u64>(0xFFFFFFFFFFFFFFFF), opq::<u64>(0x3099F27150CB407A), opq::<u64>(0x0), opq::<u64>(0x0), opq::<u64>(0xF4C73F2BC8FF1C38), opq::<u64>(0xCFDCC257076D490A), opq::<u64>(0xE9D625C966692158), opq::<u64>(0x0))",
-    ];
-    let tys: [str; 60] = ["u64"; 60];
-    let d = h::const_runtime_parity(DIV_DECLS, exprs[0..60], tys[0..60], []);
-    if d.len() != 0 {
-        eprintln("{}", d.as_str());
-    }
-    assert(d.len() == 0, "a quotient or remainder differs between compile time and run time");
-}
-
 // Random operands with a random count of live limbs, each limb 0, 1, all ones, the top bit alone or random
 // bits: the short and full lengths the multiplication and division loops take.
 const fn rand_uint<const W: usize>(s: &mut u64) UInt<W> {
@@ -2166,15 +2090,75 @@ fn reversal_matches_the_bits_and_bytes() {
     check_swap_bytes::<1024>(39, 200);
 }
 
-// Compile time (the limb code: the interpreter has no 128-bit type) and run time compute the products,
-// comparisons, digits, reversals, parsing and float casts of 320-bit values, and f128's arithmetic,
-// remainder, root and parsing, alike. No digit output: a `String` past its inline bytes switches its
-// union's member, which compile time refuses.
-const ARITH_DECLS: str<'static> = "fn u(a: u64, b: u64, c: u64, d: u64) UInt<320> {\n    let mut x = UInt::<320>::zero();\n    x.set_limb(0, a);\n    x.set_limb(1, b);\n    x.set_limb(2, c);\n    x.set_limb(3, d);\n    x.set_limb(4, a ^ d);\n    return x;\n}\nfn mix(h: u64, v: u64) u64 {\n    return (h ^ v).wrapping_mul(0x100000001b3);\n}\nfn mh(a0: u64, a1: u64, a2: u64, a3: u64, b0: u64, b1: u64, b2: u64, b3: u64) u64 {\n    let a = u(a0, a1, a2, a3);\n    let b = u(b0, b1, b2, b3);\n    let mut h: u64 = 0xcbf29ce484222325;\n    let (w, o) = a.overflowing_mul(&b);\n    let f = a.full_mul(&b);\n    let ib = Int::<320>::from_unsigned(&b);\n    let (sw, so) = Int::<320>::from_unsigned(&a).overflowing_mul(&ib);\n    for i in 0usize..5 {\n        h = mix(h, w.limb(i));\n        h = mix(h, sw.limb(i));\n        h = mix(h, a.reverse_bits().limb(i));\n        h = mix(h, a.swap_bytes().limb(i));\n    }\n    for i in 0usize..10 {\n        h = mix(h, f.limb(i));\n    }\n    h = mix(h, o as u64 * 2 + so as u64 + (a < b) as u64 * 4 + (a == b) as u64 * 8);\n    let t = UInt::<320>::from_str(\"98765432109876543210987654321098765432109876543210\").unwrap();\n    h = mix(h, t.wrapping_mul(&a).limb(2));\n    h = mix(h, Int::<320>::from_str_radix(\"-1z2y3x4w5v6u7t8s9r0q\", 36).unwrap().wrapping_mul(&ib).limb(4));\n    h = mix(h, (a.to_f64() / 1.0e70) as u64);\n    h = mix(h, (b.to_f32() as f64 / 1.0e20) as u64);\n    h = mix(h, UInt::<320>::from_f64((a0 >> 11) as f64 * 1.0e80).limb(2));\n    return h;\n}\nfn fh(a0: u64, a1: u64, b0: u64, b1: u64) u64 {\n    let mut ra = UInt::<128>::from_u64(a0);\n    ra.set_limb(1, a1);\n    let mut rb = UInt::<128>::from_u64(b0);\n    rb.set_limb(1, b1);\n    let x = f128::from_raw(ra);\n    let y = f128::from_raw(rb);\n    let mut h: u64 = 0xcbf29ce484222325;\n    let rs: [f128; 6] = [x + y, x * y, x / y, x % y, x.abs().sqrt(), x.fma(&y, &x)];\n    for i in 0usize..6 {\n        h = mix(h, unsafe rs[i].to_raw().limb(0));\n        h = mix(h, unsafe rs[i].to_raw().limb(1));\n    }\n    h = mix(h, f128::from_str(\"-3.14159265358979323846e-12\").unwrap().to_raw().limb(0));\n    let w = f256::convert(&x);\n    h = mix(h, w.abs().sqrt().to_raw().limb(1));\n    return h;\n}\n";
+// Compile time (the limb code: the interpreter has no 128-bit type) and run time compute 256-bit
+// division, 320-bit products, comparisons, digits, reversals, parsing and float casts, and f128's
+// arithmetic, remainder, root and parsing, alike. No digit output: a `String` past its inline bytes
+// switches its union's member, which compile time refuses.
+const ARITH_DECLS: str<'static> = "fn u256(a: u64, b: u64, c: u64, d: u64) UInt<256> {\n    let mut x = UInt::<256>::zero();\n    x.set_limb(0, a);\n    x.set_limb(1, b);\n    x.set_limb(2, c);\n    x.set_limb(3, d);\n    return x;\n}\nfn dv(a0: u64, a1: u64, a2: u64, a3: u64, b0: u64, b1: u64, b2: u64, b3: u64) u64 {\n    let a = u256(a0, a1, a2, a3);\n    let b = u256(b0, b1, b2, b3);\n    let mut r = UInt::<256>::zero();\n    let q = a.divmod(&b, &mut r);\n    let mut h: u64 = 0xcbf29ce484222325;\n    for i in 0usize..4 {\n        h = (h ^ q.limb(i)).wrapping_mul(0x100000001b3);\n        h = (h ^ r.limb(i)).wrapping_mul(0x100000001b3);\n    }\n    return h;\n}\nfn u(a: u64, b: u64, c: u64, d: u64) UInt<320> {\n    let mut x = UInt::<320>::zero();\n    x.set_limb(0, a);\n    x.set_limb(1, b);\n    x.set_limb(2, c);\n    x.set_limb(3, d);\n    x.set_limb(4, a ^ d);\n    return x;\n}\nfn mix(h: u64, v: u64) u64 {\n    return (h ^ v).wrapping_mul(0x100000001b3);\n}\nfn mh(a0: u64, a1: u64, a2: u64, a3: u64, b0: u64, b1: u64, b2: u64, b3: u64) u64 {\n    let a = u(a0, a1, a2, a3);\n    let b = u(b0, b1, b2, b3);\n    let mut h: u64 = 0xcbf29ce484222325;\n    let (w, o) = a.overflowing_mul(&b);\n    let f = a.full_mul(&b);\n    let ib = Int::<320>::from_unsigned(&b);\n    let (sw, so) = Int::<320>::from_unsigned(&a).overflowing_mul(&ib);\n    let rb = a.reverse_bits();\n    let sb = a.swap_bytes();\n    for i in 0usize..5 {\n        h = mix(h, w.limb(i));\n        h = mix(h, sw.limb(i));\n        h = mix(h, rb.limb(i));\n        h = mix(h, sb.limb(i));\n    }\n    for i in 0usize..10 {\n        h = mix(h, f.limb(i));\n    }\n    h = mix(h, o as u64 * 2 + so as u64 + (a < b) as u64 * 4 + (a == b) as u64 * 8);\n    let t = UInt::<320>::from_str(\"98765432109876543210987654321098765432109876543210\").unwrap();\n    h = mix(h, t.wrapping_mul(&a).limb(2));\n    h = mix(h, Int::<320>::from_str_radix(\"-1z2y3x4w5v6u7t8s9r0q\", 36).unwrap().wrapping_mul(&ib).limb(4));\n    h = mix(h, (a.to_f64() / 1.0e70) as u64);\n    h = mix(h, (b.to_f32() as f64 / 1.0e20) as u64);\n    h = mix(h, UInt::<320>::from_f64((a0 >> 11) as f64 * 1.0e80).limb(2));\n    return h;\n}\nfn fh(a0: u64, a1: u64, b0: u64, b1: u64) u64 {\n    let mut ra = UInt::<128>::from_u64(a0);\n    ra.set_limb(1, a1);\n    let mut rb = UInt::<128>::from_u64(b0);\n    rb.set_limb(1, b1);\n    let x = f128::from_raw(ra);\n    let y = f128::from_raw(rb);\n    let mut h: u64 = 0xcbf29ce484222325;\n    let rs: [f128; 6] = [x + y, x * y, x / y, x % y, x.abs().sqrt(), x.fma(&y, &x)];\n    for i in 0usize..6 {\n        h = mix(h, unsafe rs[i].to_raw().limb(0));\n        h = mix(h, unsafe rs[i].to_raw().limb(1));\n    }\n    h = mix(h, f128::from_str(\"-3.14159265358979323846e-12\").unwrap().to_raw().limb(0));\n    let w = f256::convert(&x);\n    h = mix(h, w.abs().sqrt().to_raw().limb(1));\n    return h;\n}\n";
 
 @test
 fn arithmetic_is_the_same_at_compile_time() {
     let exprs = [
+        "dv(opq::<u64>(0x0), opq::<u64>(0x0), opq::<u64>(0x8000000000000000), opq::<u64>(0x7FFFFFFFFFFFFFFF), opq::<u64>(0x1), opq::<u64>(0x0), opq::<u64>(0x8000000000000000), opq::<u64>(0x0))",
+        "dv(opq::<u64>(0xFFFFFFFFFFFFFFFF), opq::<u64>(0xFFFFFFFFFFFFFFFF), opq::<u64>(0xFFFFFFFFFFFFFFFF), opq::<u64>(0xFFFFFFFFFFFFFFFF), opq::<u64>(0xFFFFFFFFFFFFFFFF), opq::<u64>(0xFFFFFFFFFFFFFFFF), opq::<u64>(0x0), opq::<u64>(0x0))",
+        "dv(opq::<u64>(0x0), opq::<u64>(0x0), opq::<u64>(0x0), opq::<u64>(0x8000000000000000), opq::<u64>(0x1), opq::<u64>(0x0), opq::<u64>(0x8000000000000000), opq::<u64>(0x0))",
+        "dv(opq::<u64>(0x0), opq::<u64>(0xFFFFFFFFFFFFFFFF), opq::<u64>(0xFFFFFFFFFFFFFFFF), opq::<u64>(0x7FFFFFFFFFFFFFFF), opq::<u64>(0xFFFFFFFFFFFFFFFF), opq::<u64>(0x8000000000000000), opq::<u64>(0x0), opq::<u64>(0x0))",
+        "dv(opq::<u64>(0x3), opq::<u64>(0x0), opq::<u64>(0x0), opq::<u64>(0x0), opq::<u64>(0x2), opq::<u64>(0x0), opq::<u64>(0x0), opq::<u64>(0x0))",
+        "dv(opq::<u64>(0xFFFFFFFFFFFFFFFF), opq::<u64>(0xFFFFFFFFFFFFFFFF), opq::<u64>(0xFFFFFFFFFFFFFFFF), opq::<u64>(0xFFFFFFFFFFFFFFFF), opq::<u64>(0xFFFFFFFFFFFFFFFF), opq::<u64>(0xFFFFFFFFFFFFFFFF), opq::<u64>(0xFFFFFFFFFFFFFFFF), opq::<u64>(0xFFFFFFFFFFFFFFFF))",
+        "dv(opq::<u64>(0x3039), opq::<u64>(0x0), opq::<u64>(0x0), opq::<u64>(0x0), opq::<u64>(0x0), opq::<u64>(0x1), opq::<u64>(0x0), opq::<u64>(0x0))",
+        "dv(opq::<u64>(0x0), opq::<u64>(0x0), opq::<u64>(0x7FFFFFFF00000000), opq::<u64>(0x8000), opq::<u64>(0x1), opq::<u64>(0x0), opq::<u64>(0x8000), opq::<u64>(0x0))",
+        "dv(opq::<u64>(0xFFFFFFFFFFFFFFFF), opq::<u64>(0x0), opq::<u64>(0xFFFFFFFFFFFFFFFF), opq::<u64>(0x0), opq::<u64>(0xFFFFFFFF), opq::<u64>(0x0), opq::<u64>(0x0), opq::<u64>(0x0))",
+        "dv(opq::<u64>(0x1), opq::<u64>(0x0), opq::<u64>(0x0), opq::<u64>(0x8000000000000000), opq::<u64>(0xFFFFFFFFFFFFFFFF), opq::<u64>(0x7FFFFFFFFFFFFFFF), opq::<u64>(0x0), opq::<u64>(0x0))",
+        "dv(opq::<u64>(0x0), opq::<u64>(0x7FFFFFFFFFFFFFFF), opq::<u64>(0x0), opq::<u64>(0x0), opq::<u64>(0x7FFFFFFFFFFFFFFF), opq::<u64>(0x7FFFFFFFFFFFFFFF), opq::<u64>(0x0), opq::<u64>(0x0))",
+        "dv(opq::<u64>(0x0), opq::<u64>(0xD3AC94AF0F21DDB6), opq::<u64>(0x39263059F28C105D), opq::<u64>(0xF29D0DA9953F48F1), opq::<u64>(0x7FFFFFFFFFFFFFFF), opq::<u64>(0x1), opq::<u64>(0x100000000), opq::<u64>(0x8000000000000000))",
+        "dv(opq::<u64>(0xD0EDA82F8F6D0558), opq::<u64>(0x0), opq::<u64>(0x0), opq::<u64>(0x0), opq::<u64>(0x94E3BF911A61DBE2), opq::<u64>(0x5F557203301850C5), opq::<u64>(0x0), opq::<u64>(0x0))",
+        "dv(opq::<u64>(0x34B9B5DF9E7769B1), opq::<u64>(0x0), opq::<u64>(0x0), opq::<u64>(0x0), opq::<u64>(0x6D76B07E881ED162), opq::<u64>(0x0), opq::<u64>(0x0), opq::<u64>(0x0))",
+        "dv(opq::<u64>(0x5C90A9587403E430), opq::<u64>(0x100000000), opq::<u64>(0x100000000), opq::<u64>(0x7FFFFFFFFFFFFFFF), opq::<u64>(0x8000000000000000), opq::<u64>(0x72E6CC3ABABCED20), opq::<u64>(0x0), opq::<u64>(0x0))",
+        "dv(opq::<u64>(0xFFFFFFFFFFFFFFFF), opq::<u64>(0x8000000000000000), opq::<u64>(0xAB1031D0F646E1F4), opq::<u64>(0x7FFFFFFFFFFFFFFF), opq::<u64>(0xD17F9ACAE01F5057), opq::<u64>(0x0), opq::<u64>(0x0), opq::<u64>(0x0))",
+        "dv(opq::<u64>(0x7F26144B98289FCD), opq::<u64>(0x119A72D174C9DF6A), opq::<u64>(0x451ABD81F1D69ED6), opq::<u64>(0x0), opq::<u64>(0x10A3D6B2AA05E11A), opq::<u64>(0xFFFFFFFF), opq::<u64>(0x7FFFFFFFFFFFFFFF), opq::<u64>(0x0))",
+        "dv(opq::<u64>(0xAB2CD31EE3151288), opq::<u64>(0x8000000000000000), opq::<u64>(0x7FFFFFFFFFFFFFFF), opq::<u64>(0x0), opq::<u64>(0x0), opq::<u64>(0xFFFFFFFFFFFFFFFF), opq::<u64>(0x1), opq::<u64>(0x100000000))",
+        "dv(opq::<u64>(0x8000000000000000), opq::<u64>(0x0), opq::<u64>(0x0), opq::<u64>(0x0), opq::<u64>(0x230D977EE2257159), opq::<u64>(0x8CDB305FDD2E1609), opq::<u64>(0x8000000000000000), opq::<u64>(0xE25A7605AEC6F024))",
+        "dv(opq::<u64>(0x1), opq::<u64>(0xFFFFFFFF), opq::<u64>(0x0), opq::<u64>(0x0), opq::<u64>(0x8000000000000000), opq::<u64>(0x43435CC52EAE05CF), opq::<u64>(0x1), opq::<u64>(0x9C1CAAF75E8766ED))",
+        "dv(opq::<u64>(0xF341E07A83F73F16), opq::<u64>(0xBD628881AD1B72DB), opq::<u64>(0x0), opq::<u64>(0x0), opq::<u64>(0x100000000), opq::<u64>(0xAE3A2B7FDFE01893), opq::<u64>(0x65E7E4236472F1A3), opq::<u64>(0x0))",
+        "dv(opq::<u64>(0xFFFFFFFF), opq::<u64>(0x113DB17D30CBC97D), opq::<u64>(0x298CB3A570CCEC31), opq::<u64>(0x7FFFFFFFFFFFFFFF), opq::<u64>(0x0), opq::<u64>(0x19F9919C895FD7B3), opq::<u64>(0x68739FA9D1DE2A0), opq::<u64>(0x1))",
+        "dv(opq::<u64>(0x58EE8571F4998D7C), opq::<u64>(0x1F7296AB7961FD92), opq::<u64>(0x0), opq::<u64>(0x0), opq::<u64>(0x8000000000000000), opq::<u64>(0x7AFB2C68774B15D7), opq::<u64>(0x24E4E25A15FC899E), opq::<u64>(0xFFFFFFFFFFFFFFFF))",
+        "dv(opq::<u64>(0x842E7FC229540A6E), opq::<u64>(0x7FFFFFFFFFFFFFFF), opq::<u64>(0xFFFFFFFF), opq::<u64>(0xC215A82A06EC41AD), opq::<u64>(0xA49636A2FA7F0EAB), opq::<u64>(0xD86F40F6B239F3C7), opq::<u64>(0xFFFFFFFFFFFFFFFF), opq::<u64>(0x0))",
+        "dv(opq::<u64>(0x8AA4248C8857F9A4), opq::<u64>(0xA2EDDBBD5464ECC2), opq::<u64>(0x100000000), opq::<u64>(0x0), opq::<u64>(0xDA45E18AC2216B02), opq::<u64>(0x1), opq::<u64>(0x0), opq::<u64>(0x0))",
+        "dv(opq::<u64>(0x8000000000000000), opq::<u64>(0x0), opq::<u64>(0x0), opq::<u64>(0x0), opq::<u64>(0x4787F93BCA44EB86), opq::<u64>(0xB1491E243192B704), opq::<u64>(0x727D83495822CB77), opq::<u64>(0xFCF00FECB91EE9E5))",
+        "dv(opq::<u64>(0x0), opq::<u64>(0x1), opq::<u64>(0x8000000000000000), opq::<u64>(0x0), opq::<u64>(0x9C3A23CDE67A9B75), opq::<u64>(0xE8C147437ABEC539), opq::<u64>(0xA4A45EFFCCB573D9), opq::<u64>(0x0))",
+        "dv(opq::<u64>(0xB6246771C8450070), opq::<u64>(0x0), opq::<u64>(0x0), opq::<u64>(0x0), opq::<u64>(0xE39639BE7A605A91), opq::<u64>(0x0), opq::<u64>(0x0), opq::<u64>(0x0))",
+        "dv(opq::<u64>(0x16353D03551FD8F9), opq::<u64>(0xB8C9817AF8BE8831), opq::<u64>(0x8000000000000000), opq::<u64>(0xB98C67C215BD448F), opq::<u64>(0x1), opq::<u64>(0x7FFFFFFFFFFFFFFF), opq::<u64>(0x0), opq::<u64>(0x0))",
+        "dv(opq::<u64>(0xFAF55496988AF3FB), opq::<u64>(0x59B44E92EFFDDEEA), opq::<u64>(0x0), opq::<u64>(0x0), opq::<u64>(0x7FFFFFFFFFFFFFFF), opq::<u64>(0x0), opq::<u64>(0xA6511445B9F3635C), opq::<u64>(0xFFFFFFFF))",
+        "dv(opq::<u64>(0xD37EE91531DEC4F4), opq::<u64>(0x40783F0A072A98D2), opq::<u64>(0x7FFFFFFFFFFFFFFF), opq::<u64>(0x7FFFFFFFFFFFFFFF), opq::<u64>(0x7FFFFFFFFFFFFFFF), opq::<u64>(0xF977044218E0B7B), opq::<u64>(0x0), opq::<u64>(0x0))",
+        "dv(opq::<u64>(0xE77FFE48D0A6EC17), opq::<u64>(0xEAEFC4D2D3BF6D01), opq::<u64>(0x8825AE562179B37D), opq::<u64>(0x7FFFFFFFFFFFFFFF), opq::<u64>(0x8000000000000000), opq::<u64>(0x101B8119BCA3CB7), opq::<u64>(0x2C1EEA1F265974A7), opq::<u64>(0x0))",
+        "dv(opq::<u64>(0x8E752FDF1ECE615D), opq::<u64>(0xFFFFFFFF), opq::<u64>(0x7B8444D18E317041), opq::<u64>(0xE21B37CA1B29FC99), opq::<u64>(0x30F970583F9D52F9), opq::<u64>(0x100000000), opq::<u64>(0x0), opq::<u64>(0x0))",
+        "dv(opq::<u64>(0xE4DDF9B9C28EE907), opq::<u64>(0x535B6A437178BA0A), opq::<u64>(0x9B2BD6C0816BEE06), opq::<u64>(0x46F5A1B4B156D1AD), opq::<u64>(0xCEAF4915888564E8), opq::<u64>(0x0), opq::<u64>(0x0), opq::<u64>(0x0))",
+        "dv(opq::<u64>(0xE040015CE064A114), opq::<u64>(0xEC3B96054274A3EB), opq::<u64>(0x0), opq::<u64>(0x0), opq::<u64>(0x33DCD77FF179F2D2), opq::<u64>(0x6AA8B9E0231B3E14), opq::<u64>(0x8000000000000000), opq::<u64>(0xFFFFFFFF))",
+        "dv(opq::<u64>(0xFFFFFFFF), opq::<u64>(0x0), opq::<u64>(0xF08360852789D059), opq::<u64>(0x5DBE3023A906922F), opq::<u64>(0x1), opq::<u64>(0xBF268EA03836E865), opq::<u64>(0x0), opq::<u64>(0x0))",
+        "dv(opq::<u64>(0x8000000000000000), opq::<u64>(0x0), opq::<u64>(0x0), opq::<u64>(0x0), opq::<u64>(0x626467BA04A10547), opq::<u64>(0x7FFFFFFFFFFFFFFF), opq::<u64>(0x0), opq::<u64>(0x0))",
+        "dv(opq::<u64>(0x15850A031AD2D5F1), opq::<u64>(0x0), opq::<u64>(0x0), opq::<u64>(0x0), opq::<u64>(0x453BF4912E7A26E9), opq::<u64>(0x0), opq::<u64>(0x0), opq::<u64>(0x0))",
+        "dv(opq::<u64>(0xD1A89B37AD0C9BB6), opq::<u64>(0x263CFA5E67EC326A), opq::<u64>(0x9212824C83C8CB28), opq::<u64>(0x16E6FEC353B97377), opq::<u64>(0x100000000), opq::<u64>(0xE53169606CE193C2), opq::<u64>(0x0), opq::<u64>(0x0))",
+        "dv(opq::<u64>(0x16AC4191A26AA0AE), opq::<u64>(0x9BB183E11570266B), opq::<u64>(0x43B30F66110E2CB6), opq::<u64>(0x0), opq::<u64>(0x2F4B342742A8063), opq::<u64>(0x0), opq::<u64>(0x0), opq::<u64>(0x0))",
+        "dv(opq::<u64>(0x9F27F52C449274D2), opq::<u64>(0x7FFFFFFFFFFFFFFF), opq::<u64>(0x1C0502C6F0290531), opq::<u64>(0xCE5AF69430B91ED), opq::<u64>(0xFFFFFFFFFFFFFFFF), opq::<u64>(0xC26E7A4287F53DDD), opq::<u64>(0x8000000000000000), opq::<u64>(0x0))",
+        "dv(opq::<u64>(0x0), opq::<u64>(0x3EDB92009758340), opq::<u64>(0x7FFFFFFFFFFFFFFF), opq::<u64>(0x0), opq::<u64>(0x83A4E62930803889), opq::<u64>(0x72723B9CEF44C0D5), opq::<u64>(0x0), opq::<u64>(0x0))",
+        "dv(opq::<u64>(0xD5A9422A8BC08311), opq::<u64>(0x81B62BB5F86664AE), opq::<u64>(0x1), opq::<u64>(0x32D90DCD57BB7D97), opq::<u64>(0xBA958810B4EBF4B6), opq::<u64>(0x0), opq::<u64>(0x0), opq::<u64>(0x0))",
+        "dv(opq::<u64>(0xDEC6823FB5C9D56), opq::<u64>(0x121AE3E603A63966), opq::<u64>(0x416E99B0E13E213E), opq::<u64>(0x15A0CCE60E2EC40A), opq::<u64>(0xDEDB9109618177FF), opq::<u64>(0x482CC78EF88EDE10), opq::<u64>(0x0), opq::<u64>(0x0))",
+        "dv(opq::<u64>(0x1), opq::<u64>(0x8000000000000000), opq::<u64>(0xFFFFFFFFFFFFFFFF), opq::<u64>(0x0), opq::<u64>(0xFC2325A9F8FDD208), opq::<u64>(0x8D180113E940BB4), opq::<u64>(0x0), opq::<u64>(0x0))",
+        "dv(opq::<u64>(0x0), opq::<u64>(0x0), opq::<u64>(0x0), opq::<u64>(0x0), opq::<u64>(0xA7F0C99E80B5244A), opq::<u64>(0x7FFFFFFFFFFFFFFF), opq::<u64>(0x43A08F0617420E94), opq::<u64>(0x0))",
+        "dv(opq::<u64>(0x0), opq::<u64>(0xFFFFFFFFFFFFFFFF), opq::<u64>(0x0), opq::<u64>(0x0), opq::<u64>(0x1), opq::<u64>(0x0), opq::<u64>(0x0), opq::<u64>(0x0))",
+        "dv(opq::<u64>(0xC8B6EAFFB74B589B), opq::<u64>(0xC3A9E88963B759F5), opq::<u64>(0x0), opq::<u64>(0x0), opq::<u64>(0x8000000000000000), opq::<u64>(0x0), opq::<u64>(0x0), opq::<u64>(0x0))",
+        "dv(opq::<u64>(0x250E7B34A4AA07B4), opq::<u64>(0x100000000), opq::<u64>(0xA098D6918352BC85), opq::<u64>(0x0), opq::<u64>(0xCFED943BB3783A7C), opq::<u64>(0x8614F504E8EE65A1), opq::<u64>(0x0), opq::<u64>(0x0))",
+        "dv(opq::<u64>(0x0), opq::<u64>(0xFFFFFFFFFFFFFFFF), opq::<u64>(0x0), opq::<u64>(0x0), opq::<u64>(0xD5F860C3606A0DEB), opq::<u64>(0x0), opq::<u64>(0x0), opq::<u64>(0x0))",
+        "dv(opq::<u64>(0x880CB401A0506098), opq::<u64>(0x0), opq::<u64>(0x0), opq::<u64>(0x0), opq::<u64>(0x4387EE7B7D42646F), opq::<u64>(0x100000000), opq::<u64>(0x7FFFFFFFFFFFFFFF), opq::<u64>(0xA8C7D9E01789819F))",
+        "dv(opq::<u64>(0x0), opq::<u64>(0xBAB5B3733C1AE917), opq::<u64>(0xBD65680C3B1185D9), opq::<u64>(0x7E736D5F75D8D8A4), opq::<u64>(0x7AA068F113A5397F), opq::<u64>(0x0), opq::<u64>(0x0), opq::<u64>(0x0))",
+        "dv(opq::<u64>(0x32C32444A48C1D5C), opq::<u64>(0x0), opq::<u64>(0x0), opq::<u64>(0x0), opq::<u64>(0x1), opq::<u64>(0xFFFFFFFF), opq::<u64>(0x9F03BC5A4DEE4812), opq::<u64>(0x0))",
+        "dv(opq::<u64>(0x44CE4AB37C5D42DC), opq::<u64>(0x0), opq::<u64>(0x0), opq::<u64>(0x0), opq::<u64>(0xB1330C3F197A14E2), opq::<u64>(0x8000000000000000), opq::<u64>(0x0), opq::<u64>(0x0))",
+        "dv(opq::<u64>(0xC4653CDE776200B5), opq::<u64>(0x7FFFFFFFFFFFFFFF), opq::<u64>(0x0), opq::<u64>(0x0), opq::<u64>(0x4A227F39047B2C10), opq::<u64>(0x81B1C025D1E4D0A3), opq::<u64>(0xFE749E67730F37F1), opq::<u64>(0x0))",
+        "dv(opq::<u64>(0x1), opq::<u64>(0x0), opq::<u64>(0x7FFFFFFFFFFFFFFF), opq::<u64>(0xFFFFFFFFFFFFFFFF), opq::<u64>(0x100000000), opq::<u64>(0xE30966194791C2E9), opq::<u64>(0xFFFFFFFFFFFFFFFF), opq::<u64>(0x0))",
+        "dv(opq::<u64>(0x64E276027C73B6C9), opq::<u64>(0x0), opq::<u64>(0x736506ECAE7C8F09), opq::<u64>(0x24056360BA28A679), opq::<u64>(0x50EA7DA760487E15), opq::<u64>(0xFFFFFFFFFFFFFFFF), opq::<u64>(0x0), opq::<u64>(0x0))",
+        "dv(opq::<u64>(0x65F456AAD6CFF718), opq::<u64>(0x1), opq::<u64>(0xBD6A996DE6CD10F1), opq::<u64>(0x0), opq::<u64>(0xFFFFFFFFFFFFFFFF), opq::<u64>(0x0), opq::<u64>(0x0), opq::<u64>(0x0))",
+        "dv(opq::<u64>(0x100000000), opq::<u64>(0xECE807995C57722E), opq::<u64>(0xDAB0792946709312), opq::<u64>(0x0), opq::<u64>(0xFFFFFFFF), opq::<u64>(0x0), opq::<u64>(0x0), opq::<u64>(0x0))",
+        "dv(opq::<u64>(0xFFFFFFFFFFFFFFFF), opq::<u64>(0x3099F27150CB407A), opq::<u64>(0x0), opq::<u64>(0x0), opq::<u64>(0xF4C73F2BC8FF1C38), opq::<u64>(0xCFDCC257076D490A), opq::<u64>(0xE9D625C966692158), opq::<u64>(0x0))",
         "mh(opq::<u64>(0x0), opq::<u64>(0xA9D9A5102EC74699), opq::<u64>(0xFFFFFFFFFFFFFFFF), opq::<u64>(0x0), opq::<u64>(0x2D22BF79964DC0C2), opq::<u64>(0xFA8C2E87ECDC92F9), opq::<u64>(0x903E33C18CC9C5BC), opq::<u64>(0xFFFFFFFFFFFFFFFF))",
         "mh(opq::<u64>(0x8000000000000000), opq::<u64>(0x8000000000000000), opq::<u64>(0x0), opq::<u64>(0x0), opq::<u64>(0x730EF045E7849B99), opq::<u64>(0x8000000000000000), opq::<u64>(0x0), opq::<u64>(0x0))",
         "mh(opq::<u64>(0x8000000000000000), opq::<u64>(0x0), opq::<u64>(0xFFFFFFFFFFFFFFFF), opq::<u64>(0x0), opq::<u64>(0x823B2BA861B03F5E), opq::<u64>(0xE65B58E37EBC9B7F), opq::<u64>(0x2A04BA6EC48129D3), opq::<u64>(0x0))",
@@ -2212,8 +2196,8 @@ fn arithmetic_is_the_same_at_compile_time() {
         "fh(opq::<u64>(0xAD62C4F89275E82B), opq::<u64>(0x401BC3EBD375BC4A), opq::<u64>(0xBBA1B2A93290DED0), opq::<u64>(0x401A57F8FC221A97))",
         "fh(opq::<u64>(0x4E476C0A1E375F9D), opq::<u64>(0xC096600367904403), opq::<u64>(0x9A70A6B336CA211), opq::<u64>(0x4006FD88E4FC8FDF))",
     ];
-    let tys: [str; 36] = ["u64"; 36];
-    let d = h::const_runtime_parity(ARITH_DECLS, exprs[0..36], tys[0..36], []);
+    let tys: [str; 96] = ["u64"; 96];
+    let d = h::const_runtime_parity(ARITH_DECLS, exprs[0..96], tys[0..96], []);
     if d.len() != 0 {
         eprintln("{}", d.as_str());
     }

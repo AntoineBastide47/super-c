@@ -116,8 +116,11 @@ fn unsafe_extend() {
     assert(unsafe item_ext(&c.ast, 0).extend_def.is_unsafe, "expected the extend to be marked unsafe");
     assert(!unsafe item_ext(&c.ast, 1).extend_def.is_unsafe, "a plain extend stays unmarked");
     assert(item_ext(&c.ast, 2).function.is_unsafe(), "unsafe fn still parses after the new branch");
-    let bad = h::parse_ast("unsafe struct S {}\n");
-    assert(bad.errors > 0, "unsafe on a non-fn, non-extend item is rejected");
+    h::expect_err_msg(
+        "unsafe on a non-fn, non-extend item is rejected",
+        "unsafe struct S {}\n",
+        "expected 'fn', 'const fn' or 'extend' after 'unsafe' at item scope",
+    );
 }
 
 @test
@@ -257,7 +260,11 @@ fn bare_instance_constant_argument() {
         w.kind == NodeKind::NODE_TYPE_PATH && c.ast.at_const(unsafe c.ast.list(tp.args)[1]).as_data.type_path.args.len == 1,
         "W<u8> stays a type",
     );
-    assert(h::parse_has_error("type A = F<W::<u8>>;\n"), "a turbofish needs the constant's name after it");
+    h::expect_err_msg(
+        "a turbofish needs the constant's name after it",
+        "type A = F<W::<u8>>;\n",
+        "expected '::' and a constant's name after the type arguments",
+    );
 }
 
 @test
@@ -378,9 +385,10 @@ fn condition_expression_grammar() {
         let idx_id = c.ast.at_const(let2).as_data.let_stmt.value;
         assert(c.ast.at_const(idx_id).kind == NodeKind::NODE_INDEX, "`m::G { .. }.v[0]` is an index");
     }
-    assert(
-        h::parse_has_error("struct G<T> { v: T }\nfn g() { if G::<i32> { v: 1 }.v == 1 { } }\n"),
+    h::expect_err_msg(
         "a turbofish struct literal is not a condition's value",
+        "struct G<T> { v: T }\nfn g() { if G::<i32> { v: 1 }.v == 1 { } }\n",
+        "expected ';'",
     );
 }
 
@@ -544,8 +552,16 @@ fn bare_conditions_and_ranges() {
         "6.. has no end",
     );
 
-    assert(h::parse_has_error("fn f() { for i in .. { } }\n"), "bare '..' range is rejected");
-    assert(h::parse_has_error("fn f() { for i in 0..= { } }\n"), "inclusive range without an end is rejected");
+    h::expect_err_msg(
+        "bare '..' range is rejected",
+        "fn f() { for i in .. { } }\n",
+        "a range needs a start and/or an end",
+    );
+    h::expect_err_msg(
+        "inclusive range without an end is rejected",
+        "fn f() { for i in 0..= { } }\n",
+        "an inclusive range '..=' needs an end",
+    );
 }
 
 // The postfix `?` early-return operator parses to a NODE_UNARY whose op is the `?` token.
@@ -640,10 +656,15 @@ fn switch_pattern_ranges() {
     let p4 = c.ast.at_const(a4).as_data.match_arm.pattern;
     assert(c.ast.at_const(p4).kind == NodeKind::NODE_PATTERN_WILDCARD, "_ is a wildcard");
 
-    assert(h::parse_has_error("fn f(n: i32) i32 { return switch n { .. => 1, }; }\n"), "bare '..' pattern is rejected");
-    assert(
-        h::parse_has_error("fn f(n: i32) i32 { return switch n { 0..= => 1, }; }\n"),
+    h::expect_err_msg(
+        "bare '..' pattern is rejected",
+        "fn f(n: i32) i32 { return switch n { .. => 1, }; }\n",
+        "a range needs a start and/or an end",
+    );
+    h::expect_err_msg(
         "inclusive pattern without an end is rejected",
+        "fn f(n: i32) i32 { return switch n { 0..= => 1, }; }\n",
+        "an inclusive range '..=' needs an end",
     );
 }
 
@@ -695,7 +716,7 @@ fn pub_modifiers() {
         item(&c.ast, 9).kind == NodeKind::NODE_TYPE_ALIAS && item(&c.ast, 9).as_data.type_alias.vis == VIS_PRIVATE,
         "non-pub type is private",
     );
-    assert(h::parse_has_error("pub let x: i32 = 1;\n"), "pub before a non-item is rejected");
+    h::expect_err_msg("pub before a non-item is rejected", "pub let x: i32 = 1;\n", "'pub' may only be applied to");
 }
 
 // `pub(module)` and `pub(package)` set their levels.
@@ -750,11 +771,23 @@ fn attributes() {
     assert(c.ast.attrs.len() == 3, "three attributes recorded");
     assert(item(&c.ast, 0).kind == NodeKind::NODE_STRUCT, "attributed struct parses");
     assert(item(&c.ast, 1).kind == NodeKind::NODE_FUNCTION, "attributed fn parses");
-    assert(h::parse_has_error("@frobnicate\nfn m() {}\n"), "unknown attribute rejected");
-    assert(h::parse_has_error("@rust.inline\nfn m() {}\n"), "unknown namespace rejected");
-    assert(h::parse_has_error("@align\nstruct S { x: i32 }\n"), "align without an argument rejected");
-    assert(h::parse_has_error("@gnu.attribute(\"hot\")\nfn m() {}\n"), "a namespace is no attribute");
-    assert(h::parse_has_error("@inline(3)\nfn m() {}\n"), "no-arg attribute given an argument rejected");
+    h::expect_err_msg("unknown attribute rejected", "@frobnicate\nfn m() {}\n", "unknown attribute '@frobnicate'");
+    h::expect_err_msg("unknown namespace rejected", "@rust.inline\nfn m() {}\n", "unknown attribute '@rust.inline'");
+    h::expect_err_msg(
+        "align without an argument rejected",
+        "@align\nstruct S { x: i32 }\n",
+        "attribute '@align' requires an argument",
+    );
+    h::expect_err_msg(
+        "a namespace is no attribute",
+        "@gnu.attribute(\"hot\")\nfn m() {}\n",
+        "unknown attribute '@gnu.attribute'",
+    );
+    h::expect_err_msg(
+        "no-arg attribute given an argument rejected",
+        "@inline(3)\nfn m() {}\n",
+        "attribute '@inline' takes no arguments",
+    );
     {
         let recovered = h::parse_ast("@unknown(foo(bar))\nfn m() {}\n");
         assert(recovered.errors != 0, "unknown generic attribute rejected");
@@ -771,26 +804,34 @@ fn one_part_c_attributes() {
     let src = "@packed\n@align(8)\nstruct H { x: u32, }\n@inline\n@always_inline\n@noinline\n@cold\n@noreturn\n@used\n@unused\n@export(\"sym\")\nfn f() {}\n@link(\"m\")\nextern \"C\" {\n    @import(\"abs\")\n    fn a(x: i32) i32;\n    @reads(p, n)\n    @writes(q, n)\n    fn g(p: *const u8, q: *mut u8, n: usize);\n    @lane_access\n    fn l(p: *const u8);\n    @value(16, 16)\n    pub type R;\n}\n";
     let a = h::parse_ast(src);
     assert(a.errors == 0, "the one-part spellings parse");
-    assert(a.ast.attrs.len() != 0, "the attributes are recorded");
+    assert_eq(a.ast.attrs.len(), 16usize);
     let mut names = Vector::<String>::new();
     par::known_attributes(&mut names);
     for i in 0..names.len() {
         let n = names[i].as_str();
-        if n.find_byte(b'.') >= 0 {
+        if n.find_byte(b'.') >= 0 || n.find_byte(b'(') >= 0 {
             continue;
         }
         let old = format("@c.{}\nfn f() {{}}\n", n);
-        assert(h::parse_has_error(&old), "a '@c.' spelling is an unknown attribute");
+        let want = format("unknown attribute '@c.{}'", n);
+        h::expect_err_msg("a '@c.' spelling is an unknown attribute", &old, &want);
     }
+    h::expect_err_msg("'@source' is no attribute", "@source(\"x.c\")\nextern \"C\" {}\n", "unknown attribute '@source'");
     h::expect_err_msg(
-        "old spelling",
-        "@c.inline\nfn f() {}\nfn main() i32 { return 0; }\n",
-        "unknown attribute '@c.inline'",
+        "'@c.source' is no attribute",
+        "@c.source(\"x.c\")\nextern \"C\" {}\n",
+        "unknown attribute '@c.source'",
     );
-    assert(h::parse_has_error("@source(\"x.c\")\nextern \"C\" {}\n"), "'@source' is no attribute");
-    assert(h::parse_has_error("@c.source(\"x.c\")\nextern \"C\" {}\n"), "'@c.source' is no attribute");
-    assert(h::parse_has_error("@inline(3)\nfn m() {}\n"), "a flag attribute given an argument is rejected");
-    assert(h::parse_has_error("@export\nfn m() {}\n"), "'@export' without its symbol is rejected");
+    h::expect_err_msg(
+        "a flag attribute given an argument is rejected",
+        "@inline(3)\nfn m() {}\n",
+        "attribute '@inline' takes no arguments",
+    );
+    h::expect_err_msg(
+        "'@export' without its symbol is rejected",
+        "@export\nfn m() {}\n",
+        "attribute '@export' requires an argument",
+    );
 }
 
 // `@test` takes a list of `should_panic` and `timeout = N` in any order, each at most once, N at least 1:
@@ -805,6 +846,7 @@ fn test_attribute_list() {
     assert_eq(c.ast.attrs[0].arg, TEST_SHOULD_PANIC | 7u32 << TEST_TIMEOUT_SHIFT);
     assert_eq(c.ast.attrs[1].arg, 16u32 << TEST_TIMEOUT_SHIFT);
     assert_eq(c.ast.attrs[2].arg, 0);
+    let test_err = "attribute '@test' accepts 'should_panic' and 'timeout = N' (N seconds, at least 1), each at most once";
     for bad in [
         "timeout",
         "timeout = 0",
@@ -817,13 +859,8 @@ fn test_attribute_list() {
         let mut src = String::from_str("@test(");
         src.push_str(bad);
         src.push_str(")\nfn t() {}\n");
-        assert(h::parse_has_error(&src), bad);
+        h::expect_err_msg(bad, &src, test_err);
     }
-    h::expect_err_msg(
-        "unknown test argument",
-        "@test(slow)\nfn t() {}\n",
-        "attribute '@test' accepts 'should_panic' and 'timeout = N' (N seconds, at least 1), each at most once",
-    );
 }
 
 // `@align` takes a constant expression besides an integer literal: the record keeps the
@@ -845,7 +882,11 @@ fn attribute_constant_expression() {
     assert_eq(c.ast.attrs[1].arg, 16);
     // A size guard: one Attr record per attribute of every module; a growth must be deliberate.
     assert_eq(sizeof(Attr), 20);
-    assert(h::parse_has_error("@align(8 9)\nstruct A { x: u8 }\n"), "a token after the argument rejected");
+    h::expect_err_msg(
+        "a token after the argument rejected",
+        "@align(8 9)\nstruct A { x: u8 }\n",
+        "expected ')' after the attribute argument",
+    );
     let lit = h::parse_ast("@align(8 + 8)\nstruct A { x: u8 }\n@align(8 as u32)\nstruct B { x: u8 }\n");
     assert(lit.errors == 0, "a literal-headed expression parses");
     assert(lit.ast.at_const(lit.ast.attrs[0].arg).kind == NodeKind::NODE_BINARY, "literal head, binary tail");
@@ -854,7 +895,7 @@ fn attribute_constant_expression() {
 
 // A constant-expression argument resolves, checks against the attribute's type and folds like a
 // constant initializer; each failure is an error at the argument. Its value is validated like the
-// literal form: a power of two from 1 to 2^28.
+// literal form: a power of two from 1 to 4096.
 @test
 fn attribute_constant_expression_errors() {
     h::expect_err_msg(
@@ -997,13 +1038,30 @@ fn reflect_attribute() {
     assert(c.errors == 0, "@reflect parses at type, field, and variant positions");
     assert(c.ast.metas.len() == 6, "six entries recorded");
     assert(!h::parse_has_error("@reflect(x)\nfn m() {}\n"), "@reflect on a fn accepted (method reflection)");
-    assert(h::parse_has_error("@reflect(x)\nconst C: i32 = 1;\n"), "@reflect on a non-declaration rejected");
-    assert(h::parse_has_error("@reflect\nstruct S { x: i32, }\n"), "argument-less @reflect rejected");
-    assert(h::parse_has_error("@reflect()\nstruct S { x: i32, }\n"), "empty @reflect rejected");
-    assert(h::parse_has_error("@reflect(k = 1.5)\nstruct S { x: i32, }\n"), "a float value rejected");
-    assert(
-        h::parse_has_error("struct S {\n    @packed\n    x: i32,\n}\n"),
+    h::expect_err_msg(
+        "@reflect on a non-declaration rejected",
+        "@reflect(x)\nconst C: i32 = 1;\n",
+        "'@reflect' applies to a struct, enum, field, variant, or function declaration",
+    );
+    h::expect_err_msg(
+        "argument-less @reflect rejected",
+        "@reflect\nstruct S { x: i32, }\n",
+        "attribute '@reflect' requires entries",
+    );
+    h::expect_err_msg(
+        "empty @reflect rejected",
+        "@reflect()\nstruct S { x: i32, }\n",
+        "attribute '@reflect' requires entries",
+    );
+    h::expect_err_msg(
+        "a float value rejected",
+        "@reflect(k = 1.5)\nstruct S { x: i32, }\n",
+        "a '@reflect' value is an integer, a string, 'true', or 'false'",
+    );
+    h::expect_err_msg(
         "non-reflect attributes rejected at field position",
+        "struct S {\n    @packed\n    x: i32,\n}\n",
+        "only '@reflect', '@ordered', '@owned', '@counter' and '@counter_lock' apply to a field declaration",
     );
 }
 
@@ -1021,12 +1079,25 @@ fn derive_attribute() {
         assert(g.errors == 0, "@derive on a generic struct parses");
         assert(item_ext(&g.ast, 0).extend_def.generics.len == 2, "extend inherits both type parameters");
     }
-    assert(h::parse_has_error("@derive(Format)\nfn m() {}\n"), "@derive on a fn rejected");
-    assert(h::parse_has_error("@derive()\nstruct S { x: i32, }\n"), "empty @derive list rejected");
-    assert(h::parse_has_error("@derive\nstruct S { x: i32, }\n"), "argument-less @derive rejected");
-    assert(
-        h::parse_has_error("extend i32 { @derive(Format)\npub fn f(self: &i32) i32 { return *self; } }\n"),
+    h::expect_err_msg(
+        "@derive on a fn rejected",
+        "@derive(Format)\nfn m() {}\n",
+        "'@derive' may only be applied to a struct, union, or enum declaration",
+    );
+    h::expect_err_msg(
+        "empty @derive list rejected",
+        "@derive()\nstruct S { x: i32, }\n",
+        "attribute '@derive' requires an interface list",
+    );
+    h::expect_err_msg(
+        "argument-less @derive rejected",
+        "@derive\nstruct S { x: i32, }\n",
+        "attribute '@derive' requires an interface list",
+    );
+    h::expect_err_msg(
         "@derive inside an extend rejected",
+        "extend i32 { @derive(Format)\npub fn f(self: &i32) i32 { return *self; } }\n",
+        "'@derive' may only be applied to a struct, union, or enum declaration",
     );
 }
 
@@ -1051,7 +1122,7 @@ fn bug_regressions() {
             i = i + 1;
         }
         s.push_str("}");
-        assert(h::parse_has_error(&s), "deeply nested blocks should diagnose, not crash");
+        h::expect_err_msg("deeply nested blocks should diagnose, not crash", &s, "nested too deeply");
     }
     // P3: an expression statement exactly at the depth cap consumed no token; the block loop must still
     // make progress instead of spinning on the same token.
@@ -1066,20 +1137,30 @@ fn bug_regressions() {
             s.push_str("}");
         }
         s.push_str(" return 0; }");
-        assert(h::parse_has_error(&s), "an expression at the depth cap should diagnose, not hang");
+        h::expect_err_msg("an expression at the depth cap should diagnose, not hang", &s, "nested too deeply");
     }
     // P4: `@bench()` at end of input reads no argument past the token stream.
-    assert(h::parse_has_error("@bench()"), "empty @bench arguments rejected");
+    h::expect_err_msg(
+        "empty @bench arguments rejected",
+        "@bench()",
+        "attribute '@bench' accepts only '(log_results = true)' or '(log_results = false)'",
+    );
     // The benchmark runner calls a `@bench` function by module path, which a method has not.
-    assert(
-        h::parse_has_error("struct S {}\nextend S {\n    @bench\n    pub fn m() {}\n}\n"),
+    h::expect_err_msg(
         "@bench on a method rejected",
+        "struct S {}\nextend S {\n    @bench\n    pub fn m() {}\n}\n",
+        "'@bench' may only be applied to a top-level function",
     );
-    assert(
-        h::parse_has_error("struct S {}\nextend S {\n    @bench\n    pub const fn m() {}\n}\n"),
+    h::expect_err_msg(
         "@bench on a const method rejected",
+        "struct S {}\nextend S {\n    @bench\n    pub const fn m() {}\n}\n",
+        "'@bench' may only be applied to a top-level function",
     );
-    assert(h::parse_has_error("@bench\npub unsafe fn f() {}\n"), "@bench on an unsafe fn rejected");
+    h::expect_err_msg(
+        "@bench on an unsafe fn rejected",
+        "@bench\npub unsafe fn f() {}\n",
+        "'@bench' may not be applied to an 'unsafe fn'",
+    );
     assert(!h::parse_has_error("@bench\npub fn f() {}\n"), "@bench on a top-level function accepted");
     // P5: a struct-literal path deeper than 16 segments keeps every segment.
     {
@@ -1105,7 +1186,11 @@ fn bug_regressions() {
         assert_eq(c.ast.attrs[0].arg, 16);
         assert_eq(c.ast.attrs[1].arg, 8);
         assert_eq(c.ast.attrs[2].arg, 16);
-        assert(h::parse_has_error("@align(0x1_0000_0000)\nstruct A { x: u8 }\n"), "u32 overflow rejected");
+        h::expect_err_msg(
+            "u32 overflow rejected",
+            "@align(0x1_0000_0000)\nstruct A { x: u8 }\n",
+            "integer argument does not fit in u32",
+        );
     }
     {
         // More attributes than the first reservation (16), each once: every one is kept.
@@ -1129,7 +1214,7 @@ fn pathological_depth() {
             i = i + 1;
         }
         s.push_str("; }\n");
-        assert(h::parse_has_error(&s), "over-long binary chain is rejected");
+        h::expect_err_msg("over-long binary chain is rejected", &s, "expression nested too deeply");
     }
     {
         let mut s = String::new();
@@ -1140,7 +1225,7 @@ fn pathological_depth() {
             i = i + 1;
         }
         s.push_str("1; }\n");
-        assert(h::parse_has_error(&s), "over-deep assignment chain is rejected");
+        h::expect_err_msg("over-deep assignment chain is rejected", &s, "expression nested too deeply");
     }
 }
 
@@ -1193,7 +1278,11 @@ fn lifetimes() {
         ),
         "lifetime argument parses",
     );
-    assert(h::parse_has_error("fn f<T, 'a>(x: &'a T) {}\n"), "lifetime params must precede type params");
+    h::expect_err_msg(
+        "lifetime params must precede type params",
+        "fn f<T, 'a>(x: &'a T) {}\n",
+        "lifetime parameters must come before type parameters",
+    );
 }
 
 // Slice lifetime sugar: `[]'a T` / `[]'a mut T` put the lifetime right after `[]`, one `Label`
@@ -1212,7 +1301,7 @@ fn slice_lifetimes() {
     assert(unsafe y.as_data.indirect_type.qualifier == TypeQualifier::TYPE_QUAL_MUT, "`[]'a mut T` is mutable");
     let z = c.ast.at_const(c.ast.at_const(unsafe c.ast.list(fnd.params)[2]).as_data.parameter.ty);
     assert(z.as_data.indirect_type.lifetime == NODE_NONE, "`[]T` is elided");
-    assert(h::parse_has_error("fn f(x: []mut 'a u8) {}\n"), "the lifetime precedes `mut`");
+    h::expect_err_msg("the lifetime precedes `mut`", "fn f(x: []mut 'a u8) {}\n", "expected type");
 }
 
 // The grammar batch: a higher-ranked bound `for<'a>` and a lifetime-parameterised associated type.
@@ -1428,15 +1517,11 @@ fn tuple_let_mut_elements() {
     h::expect_err_msg(
         "tuple let element without mut stays immutable",
         "fn f() (i32, i32) { return (1, 2); }\nfn main() i32 { let (a, mut b) = f(); a += 1; b += 1; return a + b; }\n",
-        "cannot assign",
+        "cannot assign to this expression",
     );
-}
-
-fn tuple_let_mut_elements_cases(b: &mut h::ExitBatch) {
-    b.add(
+    h::expect_ok(
         "tuple let takes mut per element",
         "fn f() (i32, i32) { return (1, 2); }\nfn main() i32 { let (_, mut x) = f(); x += 10; let (mut a, b) = f(); a += b; return x + a - 15; }\n",
-        0,
     );
 }
 
@@ -1455,11 +1540,4 @@ fn method_turbofish_shape() {
     let s1 = c.ast.at_const(c.ast.at_const(c1).as_data.call.callee);
     assert(s1.kind == NodeKind::NODE_GENERIC_SPECIALIZATION, "a path's turbofish wraps the path");
     assert(s1.as_data.specialization.types.len == 1, "the specialization holds the path's turbofish");
-}
-
-@test
-fn exit_cases_00() {
-    let mut b = h::ExitBatch::new();
-    tuple_let_mut_elements_cases(&mut b);
-    b.run();
 }

@@ -14,23 +14,6 @@ import std::platform::clock;
 import std::platform::fs;
 import std::parallel::runtime as prt;
 
-// Copy the files and directories under `src` to `dst`.
-fn copy_tree(src: str, dst: str) {
-    du::mkdir_p(dst);
-    let names = du::list_dir(src, false).unwrap();
-    for i in 0..names.len() {
-        let mut s = String::new();
-        s.format_into("{}/{}", src, names.at(i).as_str());
-        let mut d = String::new();
-        d.format_into("{}/{}", dst, names.at(i).as_str());
-        if du::is_dir(&s) {
-            copy_tree(&s, &d);
-        } else {
-            assert(du::copy_file(&s, &d), "the file copies");
-        }
-    }
-}
-
 // Build `main.spc` under `root` into `o<tag>/app` with the copied std tree and the test's own cache;
 // the type table goes to `tt<tag>.txt`. The table.
 fn build(root: str, tag: str) String {
@@ -79,9 +62,12 @@ fn prelude_image_matches_a_checked_prelude_and_follows_std_edits() {
     let mut env = String::new();
     env.format_into("{}/cache SC_STD_DIR={}/sc/std", root, root);
     let r = cli::superc_env_in(root, "SC_CACHE_DIR", &env, "build main.spc");
-    assert(!r.ok() && r.out_has("names module 'zz_bind', which the std prelude loads from"), "a project file clashes");
+    assert(
+        r.exit != 0 && r.out_has("names module 'zz_bind', which the std prelude loads from"),
+        "a project file clashes",
+    );
     let r2 = cli::superc_env_in(root, "SC_CACHE_DIR", &env, "build zz_bind.spc");
-    assert(!r2.ok() && r2.out_has("the root file 'zz_bind.spc' names module 'zz_bind'"), "a root file clashes");
+    assert(r2.exit != 0 && r2.out_has("the root file 'zz_bind.spc' names module 'zz_bind'"), "a root file clashes");
 }
 
 // A std type whose layout a `const fn` of std computes: the prelude check runs it, and the image keeps that
@@ -115,17 +101,6 @@ fn prelude_image_keeps_the_functions_its_check_ran() {
     assert(cli::exe_env_in(&exe, root, "SC_NONE", "1", "").exit == 8, "the edited layout");
 }
 
-// Copy std and ffi below `root`; the std copy's path.
-fn copy_std_ffi(root: str) String {
-    let std_dir = stdlib::get_env("SC_STD_DIR").unwrap();
-    let sd = format("{}/std", root);
-    copy_tree(&std_dir, &sd);
-    let fd = format("{}/ffi", root);
-    let ffi = format("{}/../ffi", std_dir.as_str());
-    copy_tree(&ffi, &fd);
-    return sd;
-}
-
 // The prelude of std copy `sd` below `root`, loaded.
 fn load_prelude(root: str, sd: str) loader::Package {
     let host = unsafe shim::sc_host_platform();
@@ -152,21 +127,25 @@ fn a_prelude_file_imports_std_modules() {
     p.mkfile("main.spc", "fn main() i32 {\n    return zz_o();\n}\n");
     let sd = format("{}/sc/std", root);
     // The serial loader and the parallel one, which replays the roots after reading them all.
-    for jobs in [1u32, 2u32] {
-        loader::set_load_jobs(jobs);
-        let q = load_prelude(root, &sd);
-        let mut copies: usize = 0;
-        for i in 0..q.modules.len() {
-            assert(q.modules.at(i).path.len() != 0, "every module has a path");
-            if q.modules.at(i).file.as_str().ends_with("/zz_p.spc") {
-                copies += 1;
-                assert(q.modules.at(i).prelude, "the imported prelude file is a prelude module");
-            }
+    {
+        defer {
+            loader::set_load_jobs(1);
+            prt::shutdown();
         }
-        assert_eq(copies, 1);
+        for jobs in [1u32, 2u32] {
+            loader::set_load_jobs(jobs);
+            let q = load_prelude(root, &sd);
+            let mut copies: usize = 0;
+            for i in 0..q.modules.len() {
+                assert(q.modules.at(i).path.len() != 0, "every module has a path");
+                if q.modules.at(i).file.as_str().ends_with("/zz_p.spc") {
+                    copies += 1;
+                    assert(q.modules.at(i).prelude, "the imported prelude file is a prelude module");
+                }
+            }
+            assert_eq(copies, 1);
+        }
     }
-    loader::set_load_jobs(1);
-    prt::shutdown();
     let _ = build(root, "0");
     assert(run(root, "0") == 42, "the program runs");
 }
@@ -177,7 +156,8 @@ fn a_prelude_file_imports_std_modules() {
 fn prelude_image_records_the_std_text_it_checked() {
     let p = cli::proj_new();
     let root = p.dir();
-    let sd = copy_std_ffi(root);
+    cli::copy_std(root);
+    let sd = format("{}/sc/std", root);
     let cache = format("{}/cache", root);
     let taken = clock::wall_ns();
     let q = load_prelude(root, &sd);
@@ -189,7 +169,7 @@ fn prelude_image_records_the_std_text_it_checked() {
     f.format_into("{}/option.spc", sd.as_str());
     let mut text = cli::read_text(&f);
     text.push_str("\n");
-    p.mkfile("std/option.spc", &text);
+    p.mkfile("sc/std/option.spc", &text);
     pimg::write(&cache, 1, 2, &q, &sd, pimg::dir_id(&sd), taken, &img);
     assert(pimg::read(&cache, 1, 2, &mut at).is_none(), "a std file edited after the load rejects the image");
 }
@@ -201,7 +181,8 @@ fn prelude_image_records_the_std_text_it_checked() {
 fn prelude_image_trusts_an_old_unchanged_modification_time() {
     let p = cli::proj_new();
     let root = p.dir();
-    let sd = copy_std_ffi(root);
+    cli::copy_std(root);
+    let sd = format("{}/sc/std", root);
     let f = format("{}/option.spc", sd.as_str());
     let old = clock::wall_ns() - 10000000000;
     assert(fs::set_times(&f, fs::FileTime::Keep, fs::FileTime::At(old)).is_ok(), "the time sets");
@@ -212,7 +193,7 @@ fn prelude_image_trusts_an_old_unchanged_modification_time() {
     pimg::write(&cache, 1, 2, &q, &sd, pimg::dir_id(&sd), taken, &img);
     let mut text = cli::read_text(&f);
     text.push_str("\n");
-    p.mkfile("std/option.spc", &text);
+    p.mkfile("sc/std/option.spc", &text);
     let mut at: usize = 0;
     assert(pimg::read(&cache, 1, 2, &mut at).is_none(), "the edited file's new time rejects the image");
     assert(fs::set_times(&f, fs::FileTime::Keep, fs::FileTime::At(old)).is_ok(), "the time sets back");
@@ -245,10 +226,14 @@ fn file_count(dir: str) usize {
 // recently used ones stay whatever their idle time.
 @test
 fn sweep_deletes_stale_prelude_images() {
+    if cli::on_wasm() {
+        return;
+    }
     let p = cli::proj_new();
     let root = p.dir();
     p.mkfile("build.toml", "bin = \"app\"\nroot = \"main.spc\"\n");
-    let sd = copy_std_ffi(root);
+    cli::copy_std(root);
+    let sd = format("{}/sc/std", root);
     let cache = format("{}/cache", root);
     let croot = format("{}/app", cache.as_str());
     let me = du::compiler_id();
@@ -258,7 +243,7 @@ fn sweep_deletes_stale_prelude_images() {
     let f = format("{}/option.spc", sd.as_str());
     let mut text = cli::read_text(&f);
     text.push_str("\n");
-    p.mkfile("std/option.spc", &text);
+    p.mkfile("sc/std/option.spc", &text);
     let q2 = load_prelude(root, &sd);
     pimg::write(&croot, 1, me, &q2, &sd, pimg::dir_id(&sd), clock::wall_ns(), &img);
     pimg::write(&croot, 2, me ^ 1, &q2, &sd, pimg::dir_id(&sd), clock::wall_ns(), &img);
@@ -302,7 +287,7 @@ fn default_method_needs_its_conformance_bounds() {
     );
     let r = cli::superc_in(p.dir(), "build main.spc");
     assert(
-        !r.ok() && r.out_has("cannot call 'Vector<S, Global>::tag': unsatisfied interface bounds"),
+        r.exit != 0 && r.out_has("cannot call 'Vector<S, Global>::tag': unsatisfied interface bounds"),
         "the bound fails",
     );
 }

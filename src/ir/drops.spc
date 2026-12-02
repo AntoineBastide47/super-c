@@ -90,6 +90,18 @@ fn place_over_class(a: &Ast, b: &ir::CoreBody, pl: &ir::Place) u8 {
     return cls;
 }
 
+// True when any `EV_MOVE_CUT` event in `facts` targets local `l` (an unsafe move through a
+// reference or container element that clears `l`'s runtime drop guard flag).
+const fn local_has_cut_move(forest: &mp::MoveForest, facts: &bf::BodyFacts, l: u32) bool {
+    for i in 0..facts.events.len() {
+        let e = *facts.events.at(i);
+        if e.kind() == bf::EV_MOVE_CUT && forest.paths.at(e.path() as usize).base == l {
+            return true;
+        }
+    }
+    return false;
+}
+
 // A tuple member's fdecl is a bare type node (not NODE_FIELD); its move path is keyed positionally.
 fn tuple_member_child(ow: &bf::Owner, forest: &mp::MoveForest, root: u32, m: ModuleId, fdecl: NodeId, idx: u32) u32 {
     if fdecl != NODE_NONE && unsafe (&*(&*ow.pkg).module_ast_const(m)).at_const(fdecl).kind != NodeKind::NODE_FIELD {
@@ -226,20 +238,33 @@ pub(package) fn elaborate_into(
                             dp0 = forest.place_cut[s.place as usize];
                         }
                         if dp0 != mp::MP_NONE {
-                            if bits::bit_get(di, dp0) && !bits::bit_get(mi, dp0) {
-                                sched.drops.push(drop_at(pl0.base, s.place, DK_OVER, sx as u32, bi as u32));
-                            } else if bits::bit_get(mi, dp0) && bits::bit_get(di, dp0) {
-                                sched.drops.push(drop_at(pl0.base, s.place, DK_OVERC, sx as u32, bi as u32));
-                            } else if cls0 == 1 {
-                                // A place reached through a REFERENCE deref (cls == 1) names storage
-                                // the referent owns: the borrow checker guarantees it holds an
-                                // initialized value (a field cannot be moved out through a reference,
-                                // an out-of-bounds element traps before the store), so its overwrite
-                                // frees the old value. The dataflow bit above tracks LOCAL init and
-                                // is not seeded for such a referent -- a spliced-in block boundary
-                                // (an inlined call) can leave it clear -- so cls == 1 frees here
-                                // regardless, as place_over_class documents.
-                                sched.drops.push(drop_at(pl0.base, s.place, DK_OVER, sx as u32, bi as u32));
+                            if cls0 == 1 {
+                                // A place reached through a REFERENCE deref or container element (cls == 1):
+                                // the referent holds an initialized value unless an `unsafe` move cut it out
+                                // (`EV_MOVE_CUT`), in which case the overwrite drop must test the guard flag.
+                                let kind = if local_has_cut_move(forest, facts, pl0.base) {
+                                    DK_OVERC
+                                } else {
+                                    DK_OVER
+                                };
+                                sched.drops.push(drop_at(pl0.base, s.place, kind, sx as u32, bi as u32));
+                            } else {
+                                forest.subtree(dp0, scratch, sub);
+                                let mut all_di = true;
+                                let mut sub_moved = false;
+                                for i in 0..sub.len() {
+                                    if !bits::bit_get(di, sub[i]) {
+                                        all_di = false;
+                                    }
+                                    if sub[i] != dp0 && bits::bit_get(mm, sub[i]) && !bits::bit_get(di, sub[i]) {
+                                        sub_moved = true;
+                                    }
+                                }
+                                if all_di {
+                                    sched.drops.push(drop_at(pl0.base, s.place, DK_OVER, sx as u32, bi as u32));
+                                } else if bits::bit_get(mi, dp0) && (!sub_moved || bits::bit_get(mm, dp0)) {
+                                    sched.drops.push(drop_at(pl0.base, s.place, DK_OVERC, sx as u32, bi as u32));
+                                }
                             }
                         }
                     }

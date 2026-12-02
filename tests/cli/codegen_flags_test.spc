@@ -88,50 +88,88 @@ fn main() i32 {
     let mut f: [f64; 4] = [0.0, 0.0, 0.0, 0.0];
     let buf = Buf { data: &mut f[0], n: 4 };
     spread(&buf, 1.5);
-    println("{} {} {} {} {} {} {}", sum4(a), dot(a, b, 5), tiny(a[4]), mid(a[0], a[1]), mix(3.0, 5.0), fold(a), f[3]);
+    let _ = unsafe stdio::printf(
+        "%d %d %d %d %.1f %d %.1f\n",
+        sum4(a) as i32,
+        dot(a, b, 5) as i32,
+        tiny(a[4]) as i32,
+        mid(a[0], a[1]) as i32,
+        mix(3.0, 5.0),
+        fold(a) as i32,
+        f[3],
+    );
     return 0;
 }
 )";
 
-// Build `main.spc` of project `p` with `flags` into `<dir>/prog` (one file name: a Mach-O signature
-// holds it); its bytes and what it prints.
-fn built(p: &cli::Proj, flags: str, dir: str) (String, String) {
+// Build `main.spc` of project `p` with `flags` (and optional `SC_LIR_PRINT=<lir_fn>`) into `<dir>/prog`
+// (one file name: a Mach-O signature holds it); its binary bytes, runtime output, and build output.
+fn built_lir(p: &cli::Proj, flags: str, dir: str, lir_fn: str) (String, String, cli::CliResult) {
     let root = p.dir();
     p.mkfile(format("{}/.keep", dir).as_str(), "");
-    let b = cli::superc_in(root, format("build {} main.spc -o {}/prog", flags, dir).as_str());
+    let args = format("build {} main.spc -o {}/prog", flags, dir);
+    let b = if lir_fn.len() != 0 {
+        cli::superc_env_in(root, "SC_LIR_PRINT", lir_fn, &args)
+    } else {
+        cli::superc_in(root, &args)
+    };
     assert(b.ok(), flags);
     let exe = format("{}/{}/prog{}", root, dir, unsafe str::from_cstr(cli::binext()));
     let r = cli::exe_env_in(&exe, root, "SC_NONE", "", "");
     assert(r.ok(), flags);
-    return (ph::read_text(&exe), String::from_str(unsafe str::from_cstr(r.out)));
+    return (ph::read_text(&exe), String::from_str(unsafe str::from_cstr(r.out)), b);
 }
 
-// Each level builds its own binary; each one prints the same. The levels and flags reach a build without
-// a manifest.
+fn built(p: &cli::Proj, flags: str, dir: str) (String, String) {
+    let (bin, out, _) = built_lir(p, flags, dir, "");
+    return (bin, out);
+}
+
+// Each optimization level builds distinct code and prints the same; at `-O3` turning one flag off (or
+// the protector / float rewrites on) changes the code and produces the expected pass effect; on ELF
+// `-fno-plt` calls through address slots. Shares one project so `-O0`, `-O2`, and `-O3` build once.
 @test
-fn each_level_builds_its_own_code() {
+fn levels_and_flags_reach_the_build() {
     let p = cli::proj_new();
     p.mkfile("main.spc", PROGRAM);
     let levels: []str = ["-O0", "-O1", "-O2", "-O3", "-Os", "-Oz"];
-    let (_, want) = built(&p, "-O0", "b");
-    assert(want.as_str().contains("-58 -79 -4 3891 15.5 -27 4.5"), want.as_str());
     let mut bins = Vector::<String>::new();
+    let mut want = String::new();
     for k in 0..levels.len() {
-        let (bin, out) = built(&p, levels[k], format("b{}", k).as_str());
-        assert(out.as_str() == want.as_str(), levels[k]);
+        let (bin, out, b) = built_lir(
+            &p,
+            levels[k],
+            format("b{}", k).as_str(),
+            if k == 3 {
+                "__sc_user_main"
+            } else {
+                ""
+            },
+        );
+        if k == 0 {
+            assert(out.as_str().contains("-58 -79 -4 3891 15.5 -27 4.5"), out.as_str());
+            want = out;
+        } else {
+            assert(out.as_str() == want.as_str(), levels[k]);
+        }
+        if k == 3 {
+            assert(!b.out_has("tiny") && !b.out_has("mid"), "-O3 inlines both tiny and mid");
+        }
         bins.push(bin);
     }
-    for k in 1..bins.len() {
-        assert(bins.at(k).as_str() != bins.at(k - 1).as_str(), levels[k]);
+    for i in 0..bins.len() {
+        for j in i + 1..bins.len() {
+            assert(bins.at(i).as_str() != bins.at(j).as_str(), levels[j]);
+        }
     }
-}
 
-// At `-O3`, turning one flag off (or the protector on) changes the binary and keeps what it prints.
-@test
-fn each_flag_changes_the_code() {
-    let p = cli::proj_new();
-    p.mkfile("main.spc", PROGRAM);
-    let (base, want) = built(&p, "-O3", "base");
+    // Reuse `-O2` (index 2) to verify `-fno-plt` on ELF vs other formats.
+    let (noplt, noplt_out) = built(&p, "-O2 -fno-plt", "noplt");
+    assert(noplt_out.as_str() == want.as_str(), "-fno-plt");
+    assert(noplt.as_str() != bins.at(2).as_str() == (PLATFORM == Platform::Linux), "-fno-plt");
+
+    // Reuse `-O3` (index 3) as the base for every single-flag toggle.
+    let base = bins.at(3).as_str();
     let flags: []str = [
         "-fno-omit-frame-pointer",
         "-fno-inline",
@@ -146,31 +184,42 @@ fn each_flag_changes_the_code() {
         "-freciprocal-math",
     ];
     for k in 0..flags.len() {
-        let (bin, out) = built(&p, format("-O3 {}", flags[k]).as_str(), format("f{}", k).as_str());
+        let lir_fn = if flags[k] == "-fno-inline" || flags[k] == "-fno-inline-functions" {
+            "__sc_user_main"
+        } else if flags[k] == "-fno-vectorize" {
+            "fold"
+        } else if flags[k] == "-ffast-math" || flags[k] == "-freciprocal-math" {
+            "mix"
+        } else {
+            ""
+        };
+        let (bin, out, b) = built_lir(&p, format("-O3 {}", flags[k]).as_str(), format("f{}", k).as_str(), lir_fn);
         assert(out.as_str() == want.as_str(), flags[k]);
-        assert(bin.as_str() != base.as_str(), flags[k]);
+        assert(bin.as_str() != base, flags[k]);
+        if flags[k] == "-fno-inline" {
+            assert(b.out_has("tiny") && b.out_has("mid"), "-fno-inline keeps both calls");
+        } else if flags[k] == "-fno-inline-functions" {
+            assert(!b.out_has("tiny") && b.out_has("mid"), "-fno-inline-functions inlines tiny but keeps mid");
+        } else if flags[k] == "-fno-vectorize" {
+            assert(!b.out_has("vop."), "-fno-vectorize keeps fold scalar");
+        } else if flags[k] == "-freciprocal-math" {
+            assert(!b.out_has("fdiv.f64") && b.out_has("fmul.f64"), "-freciprocal-math replaces fdiv with fmul");
+        } else if flags[k] == "-ffast-math" {
+            assert(!b.out_has("fdiv.f64"), "-ffast-math eliminates fdiv");
+        }
     }
     // The last flag wins: on, then off again, is the base.
     let (same, _) = built(&p, "-O3 -fno-unroll-loops -funroll-loops", "again");
-    assert(same.as_str() == base.as_str(), "-funroll-loops after -fno-unroll-loops");
-}
-
-// On ELF, `-fno-plt` calls the C library through its address slots: the code changes and prints the
-// same; on the other formats it changes nothing.
-@test
-fn no_plt_calls_through_address_slots_on_elf() {
-    let p = cli::proj_new();
-    p.mkfile("main.spc", PROGRAM);
-    let (base, want) = built(&p, "-O2", "base");
-    let (bin, out) = built(&p, "-O2 -fno-plt", "noplt");
-    assert(out.as_str() == want.as_str(), "-fno-plt");
-    assert(bin.as_str() != base.as_str() == (PLATFORM == Platform::Linux), "-fno-plt");
+    assert(same.as_str() == base, "-funroll-loops after -fno-unroll-loops");
 }
 
 // A function whose stack memory overflows past its slots stops at its return under a stack protector;
 // without an overflow it runs as before.
 @test
 fn the_stack_protector_stops_an_overflow() {
+    if cli::on_wasm() {
+        return;
+    }
     let p = cli::proj_new();
     p.mkfile(
         "main.spc",
@@ -189,7 +238,7 @@ fn smash(n: usize) u64 {
 
 fn main() i32 {
     let n = unsafe stdlib::atoi(stdlib::getenv("N")) as usize;
-    println("{}", smash(n));
+    let _ = unsafe stdio::printf("%d\n", smash(n) as i32);
     return 0;
 }
 )",
@@ -215,5 +264,5 @@ fn march_is_target_cpu() {
     let p = cli::proj_new();
     p.mkfile("main.spc", "fn main() i32 {\n    return 0;\n}\n");
     let r = cli::superc_in(p.dir(), "build -march=no-such-cpu main.spc -o b");
-    assert(!r.ok() && r.out_has("unknown target CPU 'no-such-cpu'"), "-march");
+    assert(r.exit != 0 && r.out_has("unknown target CPU 'no-such-cpu'"), "-march");
 }

@@ -14,6 +14,10 @@ fn frees() i64 {
     return unsafe atomic::load_i64(&FREES, atomics::MemoryOrder::SeqCst as i32);
 }
 
+fn reset_frees() {
+    unsafe atomic::store_i64(&mut FREES, 0, atomics::MemoryOrder::SeqCst as i32);
+}
+
 // Counts its frees in `FREES`.
 struct Tracked {
     pub v: i64,
@@ -27,6 +31,7 @@ extend Tracked as Free {
 
 @test
 fn weak_follows_the_strong_count_on_one_thread() {
+    reset_frees();
     let a = Arc::<Tracked>::new(Tracked { v: 3 });
     let w = a.downgrade();
     assert_eq(a.strong_count(), 1);
@@ -57,6 +62,7 @@ fn weak_follows_the_strong_count_on_one_thread() {
 
 @test
 fn try_unwrap_and_get_mut_on_one_thread() {
+    reset_frees();
     let mut a = Arc::<Tracked>::new(Tracked { v: 1 });
     a.get_mut().unwrap().v = 2;
     let b = a.clone();
@@ -79,6 +85,7 @@ fn try_unwrap_and_get_mut_on_one_thread() {
 
 @test
 fn weak_upgrades_in_a_task_until_the_last_strong_drop() {
+    reset_frees();
     rt::set_worker_count(2);
     let strong = Arc::<Tracked>::new(Tracked { v: 7 });
     let weak = strong.downgrade();
@@ -121,6 +128,7 @@ fn weak_upgrades_in_a_task_until_the_last_strong_drop() {
 
 @test
 fn a_weak_from_another_task_blocks_get_mut_until_dropped() {
+    reset_frees();
     rt::set_worker_count(2);
     let mut a = Arc::<Tracked>::new(Tracked { v: 1 });
     // The strong handle travels through a channel, so the task owns it as a local it can drop early.

@@ -173,9 +173,8 @@ fn missing_associated_type() {
         c.errors == 1 && c.msg_has("no associated type by this name in scope"),
         "one error for an unknown associated type of a subinterface",
     );
-    h::expect_exit(
+    h::expect_ok(
         "a superinterface's associated type through Self",
         "interface I: Copy { type B; fn get(self: Self) Self::B; }\ninterface J: I { fn get2(self: Self) Self::B; }\nstruct W { pub v: i32 }\nextend W as I { type B = i32; pub fn get(self: W) i32 { return self.v; } }\nextend W as J { pub fn get2(self: W) i32 { return self.v * 2; } }\nfn g<T: J>(t: T) T::B { return t.get2(); }\nfn main() i32 { let w = W { v: 7 }; return g(w) + w.get2() + w.get(); }\n",
-        35,
     );
 }

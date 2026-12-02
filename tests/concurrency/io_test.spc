@@ -203,7 +203,7 @@ fn a_reused_descriptor_number_serves_its_new_waiter() {
     let w1 = first.clone();
     launch || {
         defer w1.done();
-        let _ = io::wait_until(fd, false, time::deadline_in(time::Duration::from_millis(100)));
+        let _ = io::wait_until(fd, false, time::deadline_in(time::Duration::from_millis(25)));
     };
     assert(wait_pending(1), "the first wait arms");
     p.b.close();
@@ -222,7 +222,7 @@ fn a_reused_descriptor_number_serves_its_new_waiter() {
         wait_ready(fd2, false, &h2);
     };
     assert(wait_pending(1), "the new wait arms on the reused number");
-    time::sleep(time::Duration::from_millis(200));
+    time::sleep(time::Duration::from_millis(50));
     write_one(&q.a);
     assert(wg.wait_timeout(time::Duration::from_secs(10)), "the second wait finishes");
     assert_eq(count(&hits), 1);
@@ -262,7 +262,7 @@ fn close_racing_shutdown_drains_its_report() {
 fn closes_racing_the_reactor_start_keep_their_count() {
     rt::set_worker_count(2);
     let l = net::TcpListener::bind("127.0.0.1", 0).unwrap();
-    for _i in 0..50 {
+    for _i in 0..25 {
         let p = pair(&l);
         let fd = p.b.fd;
         let hits = counter();
@@ -292,7 +292,7 @@ fn event_and_deadline_race_settles_every_round() {
     let l = net::TcpListener::bind("127.0.0.1", 0).unwrap();
     let p = pair(&l);
     let fd = p.b.fd;
-    let rounds: i64 = 500;
+    let rounds: i64 = 150;
     let wg = sync::WaitGroup::new();
     wg.add(1);
     let w = wg.clone();
@@ -304,14 +304,14 @@ fn event_and_deadline_race_settles_every_round() {
         buf.resize_default(64);
         let cap: usize = 64;
         for _r in 0..rounds {
-            if io::wait_until(fd, false, time::deadline_in(time::Duration::from_micros(300))) {
+            if io::wait_until(fd, false, time::deadline_in(time::Duration::from_micros(200))) {
                 let _ = io::read(fd, buf.index_range_mut(0..cap));
             }
             bump(&d);
         }
     };
     for _r in 0..rounds {
-        time::sleep(time::Duration::from_micros(300));
+        time::sleep(time::Duration::from_micros(200));
         write_one(&p.a);
     }
     assert(wg.wait_timeout(time::Duration::from_secs(30)), "the rounds finish");

@@ -104,6 +104,7 @@ fn fmt_unparseable_file_is_not_rewritten() {
     let r = p.run_raw(&args);
     // A file the compiler cannot parse: diagnostics, exit 1, and the bytes are left as they were.
     assert_eq(r.exit, 1);
+    assert(r.out_shows("error: expected ')'") && r.out_shows("bad.spc:1:10"), "the parse error is reported");
     assert(read(root, "bad.spc").as_str() == BAD, "an unparseable file is never rewritten");
 }
 

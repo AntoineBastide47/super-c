@@ -328,7 +328,7 @@ fn validation_failures() {
     assert_eq(md::MdSpan::<usize, 2>::strided(data[0..], [2, 1], [usize::MAX, 1]).unwrap_err(), over);
     let mut buf = offsets(4);
     let bad = md::MdSpanMut::<usize, 2>::row_major(buf.index_range_mut(0..4), [2, 3]);
-    assert(bad.is_err());
+    assert_eq(bad.unwrap_err(), md::MdSpanError::TooShort { required: 6, len: 4 });
     assert_eq(md::MdSpanError::TooShort { required: 6, len: 4 }.fmt().as_str(), "TooShort(6, 4)");
 }
 
@@ -610,47 +610,74 @@ fn zero_sized_elements() {
     assert_eq(n, 6);
     assert_eq(v.fix(1, 2).size(), 2);
     let _u = v.get([1, 2]);
-    assert(md::MdSpan::<Unit, 2>::row_major(s, [3, 3]).is_err());
+    assert_eq(
+        md::MdSpan::<Unit, 2>::row_major(s, [3, 3]).unwrap_err(),
+        md::MdSpanError::TooShort { required: 9, len: 6 },
+    );
 }
 
 @test(should_panic)
 fn get_panics_out_of_bounds() {
     let data = offsets(6);
-    let v = md::MdSpan::<usize, 2>::row_major(data[0..], [2, 3]).unwrap();
-    let _x = v.get([0, 3]);
+    switch md::MdSpan::<usize, 2>::row_major(data[0..], [2, 3]) {
+        Ok(v) => {
+            let _x = v.get([0, 3]);
+        },
+        Err(_) => {},
+    }
 }
 
 @test(should_panic)
 fn extent_panics_past_the_rank() {
     let data = offsets(6);
-    let v = md::MdSpan::<usize, 2>::row_major(data[0..], [2, 3]).unwrap();
-    let _x = v.extent(2);
+    switch md::MdSpan::<usize, 2>::row_major(data[0..], [2, 3]) {
+        Ok(v) => {
+            let _x = v.extent(2);
+        },
+        Err(_) => {},
+    }
 }
 
 @test(should_panic)
 fn slice_dim_panics_on_a_reversed_range() {
     let data = offsets(6);
-    let v = md::MdSpan::<usize, 2>::row_major(data[0..], [2, 3]).unwrap();
-    let _x = v.slice_dim(1, 2, 1);
+    switch md::MdSpan::<usize, 2>::row_major(data[0..], [2, 3]) {
+        Ok(v) => {
+            let _x = v.slice_dim(1, 2, 1);
+        },
+        Err(_) => {},
+    }
 }
 
 @test(should_panic)
 fn slice_dim_panics_past_the_extent() {
     let data = offsets(6);
-    let v = md::MdSpan::<usize, 2>::row_major(data[0..], [2, 3]).unwrap();
-    let _x = v.slice_dim(1, 0, 4);
+    switch md::MdSpan::<usize, 2>::row_major(data[0..], [2, 3]) {
+        Ok(v) => {
+            let _x = v.slice_dim(1, 0, 4);
+        },
+        Err(_) => {},
+    }
 }
 
 @test(should_panic)
 fn fix_panics_out_of_bounds() {
     let data = offsets(6);
-    let v = md::MdSpan::<usize, 2>::row_major(data[0..], [2, 3]).unwrap();
-    let _x = v.fix(0, 2);
+    switch md::MdSpan::<usize, 2>::row_major(data[0..], [2, 3]) {
+        Ok(v) => {
+            let _x = v.fix(0, 2);
+        },
+        Err(_) => {},
+    }
 }
 
 @test(should_panic)
 fn set_panics_out_of_bounds() {
     let mut buf = offsets(6);
-    let mut m = md::MdSpanMut::<usize, 2>::row_major(buf.index_range_mut(0..6), [2, 3]).unwrap();
-    m.set([2, 0], 1);
+    switch md::MdSpanMut::<usize, 2>::row_major(buf.index_range_mut(0..6), [2, 3]) {
+        Ok(mut m) => {
+            m.set([2, 0], 1);
+        },
+        Err(_) => {},
+    }
 }

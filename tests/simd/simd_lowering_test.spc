@@ -48,6 +48,19 @@ fn split_entries_skip_nan_lanes() {
     }
     let (a, b) = min_max16(x[0..64]);
     assert(a == -18.5 && b == 74.5, "min_num and max_num by chunks");
+    // Signed zeros across chunk boundaries: min_num picks -0.0 and max_num picks +0.0.
+    let mut z = Vector::<f32>::new();
+    for k in 0..32usize {
+        z.push(
+            if k % 2 == 0 {
+                0.0f32
+            } else {
+                -0.0f32
+            },
+        );
+    }
+    let (zlo, zhi) = min_max16(z[0..32]);
+    assert(zlo.to_bits() == 0x80000000 && zhi.to_bits() == 0, "signed zeros in chunked min_num/max_num");
 }
 
 // The bits, the count and a choice of bytes by a comparison of 16 floats, and the bits of 32 bytes and of 8
@@ -370,7 +383,7 @@ fn compress_store_fits_every_destination_and_start() {
 }
 
 @noinline
-const fn gather_mix(x: []f32, idx: []u32) f32 {
+const fn gather_mix(x: []f32, idx: []u32) [f32; 16] {
     let all = Mask::<16>::splat(true);
     let some = Mask::<16>::from_bits(0x0F0F).unwrap();
     let mut acc = Simd::<f32, 16>::splat(0.0);
@@ -381,11 +394,7 @@ const fn gather_mix(x: []f32, idx: []u32) f32 {
         acc = acc + unsafe simd::gather_unchecked(x, ix, some, Simd::<f32, 16>::splat(1000.0));
         i += 16;
     }
-    let mut r: f32 = 0.0;
-    for k in 0..16usize {
-        r += acc[k];
-    }
-    return r;
+    return acc.to_array();
 }
 
 @test
@@ -396,16 +405,20 @@ fn unchecked_gathers_load_each_active_lane() {
         x.push((k % 13) as f32);
         ix.push((k * 97 % 256) as u32);
     }
-    let mut want: f32 = 0.0;
+    let mut want: [f32; 16] = [0.0; 16];
     for k in 0..256usize {
+        let lane = k % 16;
         let e = x[ix[k] as usize];
-        want += e + if (0x0F0Fu32 >> (k % 16) as u32 & 1) != 0 {
+        want[lane] += e + if (0x0F0Fu32 >> lane as u32 & 1) != 0 {
             e
         } else {
             1000.0
         };
     }
-    assert(gather_mix(x[0..256], ix[0..256]) == want, "the gathered lanes");
+    let got = gather_mix(x[0..256], ix[0..256]);
+    for lane in 0..16usize {
+        assert(got[lane] == want[lane], "each gathered lane matches");
+    }
 }
 
 // Whether lane `j` of `g` is element `(7j + 3) % 32` of the gathered slice (3 times its place plus 1) where
@@ -502,24 +515,12 @@ const fn tree2(x: []f64) f64 {
     return simd::reduce_add_tree(simd::load::<f64, 2>(x, 0));
 }
 
-// A float sum by halves in registers (arm64 EXT, FADD and FADDP): the lanes pair as the halving defines,
-// which a sum in lane order would not give for these values.
+// A float sum by halves in registers (arm64 EXT, FADD and FADDP): the lanes pair as the halving defines
+// (12.0), separating halving from left-to-right ordered summation (3.0) and adjacent-pair summation (0.0).
 @test
 fn a_tree_sum_adds_by_halves() {
-    let mut x = Vector::<f32>::new();
-    for k in 0..16usize {
-        x.push(
-            if k % 2 == 0 {
-                1.0e8
-            } else {
-                -1.0e8
-            } + k as f32 * 0.25,
-        );
-    }
-    let mut w: [f32; 16] = [0.0; 16];
-    for k in 0..16usize {
-        w[k] = x[k];
-    }
+    let x: [f32; 16] = [1.0e8, 1.0, 1.0, 1.0, -1.0e8, 1.0, 1.0, 1.0, -1.0e8, 1.0, 1.0, 1.0, 1.0e8, 1.0, 1.0, 1.0];
+    let mut w: [f32; 16] = x;
     let mut h: usize = 8;
     while h >= 1 {
         for k in 0..h {
@@ -527,6 +528,19 @@ fn a_tree_sum_adds_by_halves() {
         }
         h /= 2;
     }
+    let mut ord: f32 = -0.0;
+    for k in 0..16usize {
+        ord = ord + x[k];
+    }
+    let mut pairs: [f32; 16] = x;
+    let mut plen: usize = 16;
+    while plen > 1 {
+        for k in 0..plen / 2 {
+            pairs[k] = pairs[2 * k] + pairs[2 * k + 1];
+        }
+        plen /= 2;
+    }
+    assert(w[0] == 12.0 && ord == 3.0 && pairs[0] == 0.0, "the input separates halving, ordered, and pair sums");
     assert(tree16(x[0..16]).to_bits() == w[0].to_bits(), "16 f32 lanes by halves");
     let d: [f64; 2] = [0.1, 0.2];
     assert(tree2(d[0..2]).to_bits() == (0.1f64 + 0.2f64).to_bits(), "2 f64 lanes");

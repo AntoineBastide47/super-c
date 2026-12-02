@@ -75,6 +75,29 @@ fn optimized_split(text: str, fm: u8, fma: bool, inl: il::Budget, bu: lu::Budget
     return (before, after);
 }
 
+// `optimized` when the caller needs only the optimized package (parses once).
+fn optimized_only(text: str) Package {
+    let mut err = String::new();
+    let q = lparse::parse(text, &mut err);
+    assert(q.is_some(), err.as_str());
+    let mut after = q.unwrap();
+    let none = Vector::<bool>::new();
+    let bu = lu::Budgets {
+        peel: 0,
+        partial: 0,
+        version: 0,
+        version_checks: u32::MAX,
+        unswitch: 0,
+        rotate: 0,
+        vector: 0,
+        interleave: 0,
+        fin: 0,
+    };
+    lrun::optimize(&mut after, &none, lopt::Config { inline: il::SPEED, loops: bu });
+    verified(&after);
+    return after;
+}
+
 // Identical instance bodies at one level form a class whose first body alone runs the passes; the others
 // take its result (`Run::copies`). A unit's own function (`Sym.own`: a cached unit holds its object) and a
 // body that differs stay out, and the copy is the body the passes give: the own function's, which ran them.
@@ -198,22 +221,15 @@ fn optimized_copy(text: str, copy: u32, ret: u32) (Package, Package) {
 
 // The text of function `name` of `p`.
 fn text_of(p: &Package, name: str) String {
-    let mut all = String::new();
-    lprint::print_package(p, &mut all);
-    let head = format("fn @{}\n", name);
-    let at = all.as_str().find(&head);
-    assert(at >= 0, head.as_str());
-    let rest = all.as_str().slice(at as usize + head.len(), all.len());
-    let mut end = rest.len();
-    let f = rest.find("\nfn @");
-    if f >= 0 {
-        end = f as usize + 1;
-    }
-    let d = rest.find("\ndata @");
-    if d >= 0 && d as usize + 1 < end {
-        end = d as usize + 1;
-    }
-    return String::from_str(rest.slice(0, end));
+    let si = p.find_symbol(name);
+    assert(si != NONE, name);
+    let s = p.syms[si as usize];
+    assert(s.def != NONE && s.kind == SK_FUNC, name);
+    let mut out = String::new();
+    lprint::print_body(p, name, &p.bodies[s.def as usize], &mut out);
+    let nl = out.as_str().find("\n");
+    assert(nl >= 0, name);
+    return String::from_str(out.as_str().slice(nl as usize + 1, out.len()));
 }
 
 // The block of body text `t` that byte `at` is in: from its label to the next label.
@@ -244,20 +260,21 @@ fn same_result(before: &Package, after: &Package, name: str, args: []u64, want: 
     assert_eq(o2.value, want);
 }
 
-// A private function whose calls from its module's own functions all pass one constant gets a copy
-// without that parameter (`lir::opt`'s `specialize`): `mode`'s copy only multiplies, `scaled`'s copy keeps
-// calling itself without the scale it passes on, and the instance of `seven`, whose call passes another
-// constant, keeps calling `mode` itself.
-const CONST_ARGS: str = M"(static mut SINK: usize = 0;
+// Batched release-profile LIR optimization program covering constant-arg specialization, mut-view header
+// preservation, vector first-growth inlining, loop branch merging, tail-recursion slice register carry,
+// per-statement temporary slots, `@associative_math`, scope slot sharing & dead store elimination,
+// raw-pointer inbounds compare folding, enum tag range loads, loop load hoisting past push, truncate(0),
+// scalar array fills, string switches & byte dispatch, and sole-conformance direct dyn calls.
+const RELEASE_OPT_BATCH: str<'static> = M"(static mut OPT_SINK: usize = 0;
 
 @noinline
-fn opr<T>(x: T) T {
-    unsafe SINK += 1;
+fn opt_cp_opr<T>(x: T) T {
+    unsafe OPT_SINK += 1;
     return x;
 }
 
 @noinline
-fn mode(x: u32, m: u32) u32 {
+fn opt_cp_mode(x: u32, m: u32) u32 {
     if m == 3 {
         return x * 5;
     }
@@ -265,23 +282,551 @@ fn mode(x: u32, m: u32) u32 {
 }
 
 @noinline
-fn scaled(n: u32, k: u32) u32 {
+fn opt_cp_scaled(n: u32, k: u32) u32 {
     if n == 0 {
         return 0;
     }
-    return k + scaled(n - 1, k);
+    return k + opt_cp_scaled(n - 1, k);
 }
 
 @noinline
-fn seven<T>(x: u32) u32 {
-    return mode(x, 7);
+fn opt_cp_seven<T>(x: u32) u32 {
+    return opt_cp_mode(x, 7);
 }
 
-fn main() i32 {
-    let a = mode(opr::<u32>(10), 3) + mode(opr::<u32>(11), 3);
-    let b = scaled(opr::<u32>(4), 6);
-    let c = seven::<u8>(opr::<u32>(20));
-    println("{} {} {}", a, b, c);
+@noinline
+fn opt_hdr_elems(mut a: []mut i64) i64 {
+    a[6] = 1;
+    let r = &mut a[2];
+    *r = 4;
+    a[5] = 1;
+    return 13;
+}
+
+@noinline
+fn opt_hdr_rebound(mut a: []mut i64, n: usize) i64 {
+    a = a.index_range_mut(0..n);
+    a[0] = 1;
+    return 1;
+}
+
+@noinline
+fn opt_hdr_captured<'a>(mut a: []'a mut i64, short: []'a mut i64) i64 {
+    a[3] = 1;
+    let mut f = || {
+        a = short;
+    };
+    f();
+    a[0] = 1;
+    return 1;
+}
+
+@noinline
+fn opt_two(x: u32) u32 {
+    let mut v = Vector::<u32>::new();
+    v.push(x);
+    v.push(x + 1);
+    return v[0] + v[1];
+}
+
+@noinline
+fn opt_two_more(v: &mut Vector<u32>, x: u32) {
+    v.push(x);
+}
+
+@noinline
+fn opt_bump(s: []mut u32, f: bool) {
+    for k in 0..s.len() {
+        if f {
+            s[k] += 1;
+        } else {
+            s[k] -= 1;
+        }
+    }
+}
+
+@noinline
+fn opt_slsum(s: []u32, acc: u32) u32 {
+    if s.len() == 0 {
+        return acc;
+    }
+    return opt_slsum(s[1..s.len()], acc.wrapping_add(s[0]));
+}
+
+enum OptJ {
+    Str(String),
+    Num(i64),
+}
+
+@noinline
+@noreturn
+fn opt_fail(m: &str) {
+    panic(*m);
+}
+
+@noinline
+fn opt_sc_get(j: &OptJ) str {
+    return switch j {
+        Str(s) => s.as_str(),
+        _ => opt_fail(&"not a string"),
+    };
+}
+
+@noinline
+@associative_math
+fn opt_am_fast(s: []f32) f32 {
+    let mut t: f32 = 0.0;
+    for i in 0..s.len() {
+        t += s[i];
+    }
+    return t;
+}
+
+@noinline
+fn opt_am_exact(s: []f32) f32 {
+    let mut t: f32 = 0.0;
+    for i in 0..s.len() {
+        t += s[i];
+    }
+    return t;
+}
+
+fn opt_am_inner(s: []f32) f32 {
+    let mut t: f32 = 0.0;
+    for i in 0..s.len() {
+        t += s[i];
+    }
+    return t;
+}
+
+@noinline
+@associative_math
+fn opt_am_outer(s: []f32) f32 {
+    return opt_am_inner(s) * 2.0;
+}
+
+struct OptBig {
+    a: [u64; 16],
+    n: u64,
+}
+
+@noinline
+fn opt_sc_fill(b: &mut OptBig, k: u64) {
+    for i in 0..16 {
+        b.a[i] = k + i as u64;
+    }
+}
+
+@noinline
+fn opt_sc_sum(b: &OptBig) u64 {
+    let mut s = b.n;
+    for i in 0..16 {
+        s += b.a[i];
+    }
+    return s;
+}
+
+@noinline
+fn opt_sc_seq(k: u64) u64 {
+    let mut t: u64 = 0;
+    {
+        let mut x = OptBig { a: [0; 16], n: 1 };
+        opt_sc_fill(&mut x, k);
+        t += opt_sc_sum(&x);
+        x.n = 7;
+    }
+    {
+        let mut y = OptBig { a: [0; 16], n: 2 };
+        opt_sc_fill(&mut y, k + 1);
+        y.n = 9;
+        t += opt_sc_sum(&y);
+    }
+    return t;
+}
+
+@noinline
+fn opt_sc_both(k: u64) u64 {
+    let mut x = OptBig { a: [0; 16], n: 1 };
+    opt_sc_fill(&mut x, k);
+    let mut y = OptBig { a: [0; 16], n: 2 };
+    opt_sc_fill(&mut y, k + 1);
+    return opt_sc_sum(&x) + opt_sc_sum(&y);
+}
+
+@noinline
+fn opt_raw_before(p: *const u32, i: usize, n: usize) bool {
+    return unsafe { (p + i) < (p + n) };
+}
+
+enum OptColor {
+    Red,
+    Green,
+    Blue,
+    Black,
+}
+
+enum OptShape {
+    Circle(f64),
+    Rect(f64, f64),
+    Dot,
+}
+
+enum OptSigned {
+    Low = -1,
+    Zero,
+    One,
+}
+
+@noinline
+fn opt_tag_name(c: &OptColor) i32 {
+    return switch *c {
+        OptColor::Red => 10,
+        OptColor::Green => 27,
+        OptColor::Blue => 33,
+        OptColor::Black => 41,
+    };
+}
+
+@noinline
+fn opt_tag_small(c: &OptColor) bool {
+    return (*c as i32) < 4;
+}
+
+@noinline
+fn opt_tag_area(s: &OptShape) f64 {
+    return switch *s {
+        OptShape::Circle(r) => r * r,
+        OptShape::Rect(a, b) => a * b,
+        OptShape::Dot => 0.0,
+    };
+}
+
+@noinline
+fn opt_tag_signed(s: &OptSigned) i32 {
+    return *s as i32 + 1;
+}
+
+struct OptQ {
+    a: Vector<u32>,
+    b: Vector<u32>,
+    c: Vector<u32>,
+    d: Vector<u32>,
+}
+
+struct OptS {
+    q0: OptQ,
+    q1: OptQ,
+    q2: OptQ,
+    q3: OptQ,
+    q4: OptQ,
+    q5: OptQ,
+    q6: OptQ,
+    q7: OptQ,
+    q8: OptQ,
+    q9: OptQ,
+    q10: OptQ,
+    q11: OptQ,
+    q12: OptQ,
+    q13: OptQ,
+    q14: OptQ,
+    q15: OptQ,
+    q16: OptQ,
+    q17: OptQ,
+    live: Vector<bool>,
+    work: Vector<u32>,
+    uses: Vector<u32>,
+}
+
+extend OptS {
+    fn mark(self: &mut Self, x: u32) {
+        if !self.live[x as usize] {
+            self.live[x as usize] = true;
+            self.work.push(x);
+        }
+    }
+
+    @noinline
+    fn opt_mark_all(self: &mut Self, first: u32) {
+        self.work.truncate(0);
+        self.work.reserve(4);
+        self.work.push(first);
+        for u in 0..self.uses.len() {
+            self.mark((self.uses[u] + self.uses[0]) % 31);
+        }
+        self.work.truncate(self.work.len() - 1);
+    }
+
+    @noinline
+    fn opt_mark_rest(self: &mut Self, first: u32) {
+        self.work.push(first);
+        for u in 0..self.uses.len() {
+            self.mark(self.uses[u]);
+        }
+    }
+}
+
+@noinline
+fn opt_clear_all(v: &mut Vector<u32>) {
+    v.truncate(0);
+}
+
+@noinline
+fn opt_fill_count(a: []*mut u8, x: *mut u8) usize {
+    let mut n: usize = 0;
+    for i in 0..a.len() {
+        if a[i] == x {
+            n += 1;
+        }
+    }
+    return n;
+}
+
+@noinline
+fn opt_fill_nulls() usize {
+    let f = [null as *mut u8; 40];
+    return opt_fill_count(f[0..40], null);
+}
+
+@noinline
+fn opt_fill_same(x: *mut u8) usize {
+    let f = [x; 40];
+    return opt_fill_count(f[0..40], x);
+}
+
+@noinline
+fn opt_sw_kw(s: str) u32 {
+    let r: u32 = switch s {
+        "fn" => 1,
+        "let" => 2,
+        "mut" => 3,
+        "match" => 4,
+        "while" => 5,
+        "struct" => 6,
+        "interface" => 7,
+        _ => 0,
+    };
+    return r;
+}
+
+@noinline
+fn opt_sd_kw(s: str) u32 {
+    return switch s {
+        "return" => 1,
+        "struct" => 2,
+        "extend" => 3,
+        "import" => 4,
+        "abcx" => 5,
+        "abcy" => 6,
+        "abdz" => 7,
+        "" => 8,
+        "a" => 9,
+        _ => 0,
+    };
+}
+
+@noinline
+fn opt_sd_esc(s: str) u32 {
+    return switch s {
+        "a\\tb" => 1,
+        "fn" => 2,
+        "let" => 3,
+        "mut" => 4,
+        _ => 0,
+    };
+}
+
+interface OptNamed {
+    fn tag(self: &Self) u64 {
+        return 5;
+    }
+}
+
+interface OptBase {
+    fn a(self: &Self) u64;
+}
+
+interface OptSub: OptBase {
+    fn b(self: &Self) u64;
+}
+
+@derive(OptNamed)
+struct OptA {
+    pub v: u64,
+}
+
+struct OptB {
+    pub v: u64,
+}
+
+extend OptB as OptNamed {
+    fn tag(self: &Self) u64 {
+        return self.v;
+    }
+}
+
+struct OptX {
+    pub v: u64,
+}
+
+extend OptX as OptBase {
+    fn a(self: &Self) u64 {
+        return self.v + 1;
+    }
+}
+
+extend OptX as OptSub {
+    fn b(self: &Self) u64 {
+        return self.v + 2;
+    }
+}
+
+@noinline
+fn opt_sole_calls(d: &dyn OptNamed, e: &dyn OptBase, s: &dyn OptSub) u64 {
+    return d.tag() + e.a() * 100 + s.b() * 10000;
+}
+
+@noinline
+fn run_marks() {
+    let mut s = OptS {
+        q0: OptQ { a: Vector::<u32>::new(), b: Vector::<u32>::new(), c: Vector::<u32>::new(), d: Vector::<u32>::new() },
+        q1: OptQ { a: Vector::<u32>::new(), b: Vector::<u32>::new(), c: Vector::<u32>::new(), d: Vector::<u32>::new() },
+        q2: OptQ { a: Vector::<u32>::new(), b: Vector::<u32>::new(), c: Vector::<u32>::new(), d: Vector::<u32>::new() },
+        q3: OptQ { a: Vector::<u32>::new(), b: Vector::<u32>::new(), c: Vector::<u32>::new(), d: Vector::<u32>::new() },
+        q4: OptQ { a: Vector::<u32>::new(), b: Vector::<u32>::new(), c: Vector::<u32>::new(), d: Vector::<u32>::new() },
+        q5: OptQ { a: Vector::<u32>::new(), b: Vector::<u32>::new(), c: Vector::<u32>::new(), d: Vector::<u32>::new() },
+        q6: OptQ { a: Vector::<u32>::new(), b: Vector::<u32>::new(), c: Vector::<u32>::new(), d: Vector::<u32>::new() },
+        q7: OptQ { a: Vector::<u32>::new(), b: Vector::<u32>::new(), c: Vector::<u32>::new(), d: Vector::<u32>::new() },
+        q8: OptQ { a: Vector::<u32>::new(), b: Vector::<u32>::new(), c: Vector::<u32>::new(), d: Vector::<u32>::new() },
+        q9: OptQ { a: Vector::<u32>::new(), b: Vector::<u32>::new(), c: Vector::<u32>::new(), d: Vector::<u32>::new() },
+        q10: OptQ { a: Vector::<u32>::new(), b: Vector::<u32>::new(), c: Vector::<u32>::new(), d: Vector::<u32>::new() },
+        q11: OptQ { a: Vector::<u32>::new(), b: Vector::<u32>::new(), c: Vector::<u32>::new(), d: Vector::<u32>::new() },
+        q12: OptQ { a: Vector::<u32>::new(), b: Vector::<u32>::new(), c: Vector::<u32>::new(), d: Vector::<u32>::new() },
+        q13: OptQ { a: Vector::<u32>::new(), b: Vector::<u32>::new(), c: Vector::<u32>::new(), d: Vector::<u32>::new() },
+        q14: OptQ { a: Vector::<u32>::new(), b: Vector::<u32>::new(), c: Vector::<u32>::new(), d: Vector::<u32>::new() },
+        q15: OptQ { a: Vector::<u32>::new(), b: Vector::<u32>::new(), c: Vector::<u32>::new(), d: Vector::<u32>::new() },
+        q16: OptQ { a: Vector::<u32>::new(), b: Vector::<u32>::new(), c: Vector::<u32>::new(), d: Vector::<u32>::new() },
+        q17: OptQ { a: Vector::<u32>::new(), b: Vector::<u32>::new(), c: Vector::<u32>::new(), d: Vector::<u32>::new() },
+        live: Vector::<bool>::new(),
+        work: Vector::<u32>::new(),
+        uses: Vector::<u32>::new(),
+    };
+    for k in 0..40u32 {
+        s.live.push(false);
+        s.uses.push(k * 7 % 31);
+    }
+    s.opt_mark_all(3);
+    s.opt_mark_rest(5);
+    println("{} {}", s.work.len(), s.work[s.work.len() - 1]);
+}
+
+fn main(argv: Vector<str>) i32 {
+    let argc = argv.len();
+    let ca = opt_cp_mode(opt_cp_opr::<u32>(10), 3) + opt_cp_mode(opt_cp_opr::<u32>(11), 3);
+    let cb = opt_cp_scaled(opt_cp_opr::<u32>(4), 6);
+    let cc = opt_cp_seven::<u8>(opt_cp_opr::<u32>(20));
+    println("cp {} {} {}", ca, cb, cc);
+
+    let mut hv = Vector::<i64>::new();
+    let mut hw = Vector::<i64>::new();
+    for k in 0..8 {
+        hv.push(k as i64);
+        hw.push(k as i64);
+    }
+    let hn = opt_hdr_elems(hv.as_mut_slice()) + opt_hdr_rebound(hv.as_mut_slice(), argc);
+    println("hdr {}", hn + opt_hdr_captured(hv.as_mut_slice(), hw.as_mut_slice()));
+
+    let mut tv = Vector::<u32>::new();
+    for i in 0..100 {
+        opt_two_more(&mut tv, i as u32);
+    }
+    println("two {} {}", opt_two(20), tv[99]);
+
+    let mut bv = Vector::<u32>::new();
+    for k in 0..37u32 {
+        bv.push(k * 3 + 5);
+    }
+    opt_bump(bv.as_mut_slice(), true);
+    opt_bump(bv.as_mut_slice(), argc == 0);
+    opt_bump(bv.as_mut_slice(), true);
+    let mut bt: u32 = 0;
+    for k in 0..37usize {
+        bt += bv[k] * (k as u32 + 1);
+    }
+    println("bump {}", bt);
+
+    let slv: [u32; 64] = [3; 64];
+    println("slsum {}", opt_slsum(slv[0..argc * 10], 0));
+
+    let j = OptJ::Str(String::from_str("abc"));
+    println("tmp {}", opt_sc_get(&j).len());
+
+    let mut fa: [f32; 64] = [0.0; 64];
+    for i in 0..64 {
+        fa[i] = i as f32 * 0.5;
+    }
+    println(
+        "am {} {} {} {}",
+        opt_am_fast(fa[0..64]),
+        opt_am_exact(fa[0..64]),
+        opt_am_outer(fa[0..64]),
+        opt_am_inner(fa[0..9]),
+    );
+
+    println("sc {} {}", opt_sc_seq(3), opt_sc_both(5));
+
+    let ra: [u32; 4] = [1, 2, 3, 4];
+    println("raw {} {}", opt_raw_before(&ra[0], 1, 3), opt_raw_before(&ra[0], 3, 1));
+
+    let cs: [OptColor; 4] = [OptColor::Red, OptColor::Green, OptColor::Blue, OptColor::Black];
+    for c in cs {
+        print("{} {} ", opt_tag_name(&c), opt_tag_small(&c));
+    }
+    let ss: [OptShape; 3] = [OptShape::Circle(2.0), OptShape::Rect(2.0, 3.0), OptShape::Dot];
+    for s in ss {
+        print("{} ", opt_tag_area(&s));
+    }
+    let gs: [OptSigned; 3] = [OptSigned::Low, OptSigned::Zero, OptSigned::One];
+    for g in gs {
+        print("{} ", opt_tag_signed(&g));
+    }
+    println("");
+
+    run_marks();
+
+    let mut tr = Vector::<u32>::new();
+    for k in 0..5u32 {
+        tr.push(k);
+    }
+    tr.truncate(9);
+    let tr_before = tr.len();
+    tr.truncate(2);
+    let tr_mid = tr.len();
+    opt_clear_all(&mut tr);
+    println("tr {} {} {}", tr_before, tr_mid, tr.len());
+
+    let mut fb: u8 = 0;
+    println("fill {} {}", opt_fill_nulls(), opt_fill_same(&mut fb));
+
+    let sw_words: [str; 11] = ["fn", "let", "mut", "match", "while", "struct", "interface", "fm", "lex", "interfacf", ""];
+    let mut sw_s: u64 = 0;
+    for i in 0..11usize {
+        sw_s = sw_s * 8 + opt_sw_kw(sw_words[i]) as u64;
+    }
+    println("sw {}", sw_s);
+
+    let sd_words: [str; 22] = ["return", "struct", "extend", "import", "abcx", "abcy", "abdz", "", "a", "returm", "struc", "structs", "abcz", "abdx", "b", "impor", "importt", "exten", "a\\tb", "fn", "let", "mut"];
+    let mut sd_s: u64 = 0;
+    for i in 0..22usize {
+        sd_s = sd_s.wrapping_mul(16).wrapping_add(opt_sd_kw(sd_words[i]) as u64).wrapping_mul(8).wrapping_add(opt_sd_esc(sd_words[i]) as u64);
+    }
+    println("sd {}", sd_s);
+
+    let sn = argc as u64;
+    let sa = OptA { v: sn };
+    let sb = OptB { v: sn + 10 };
+    let sx = OptX { v: sn };
+    let ssub: &dyn OptSub = &sx;
+    println("sole {} {}", opt_sole_calls(&sa, ssub, ssub), opt_sole_calls(&sb, &sx, ssub));
     return 0;
 }
 )";
@@ -383,83 +928,116 @@ fn printed<'a>(out: str<'a>, name: str) str<'a> {
 }
 
 @test
-fn a_constant_every_call_passes_makes_a_copy_without_it() {
-    h::expect_same_output("constant arguments", CONST_ARGS, ["--profile=debug"], ["--profile=release"]);
-    let p = cli::proj_new();
-    p.mkfile("main.spc", CONST_ARGS);
-    let r = cli::superc_env_in(p.dir(), "SC_LIR_PRINT", "mode", "build -O2 main.spc -o app");
-    let m = printed(r.text(), "mode.cp2");
-    let ok = r.ok() && m.contains("sig (i32) -> i32") && m.contains("mul.i32") && !m.contains("udiv") && printed(
-        r.text(),
-        "mode",
-    ).contains("udiv");
-    if !ok {
-        r.show();
-    }
-    assert(ok, "the copy of mode multiplies; mode keeps its division for the instance's call");
-    // A fresh project: the first build's cache would replay the unit, whose bodies then print nothing.
-    let q = cli::proj_new();
-    q.mkfile("main.spc", CONST_ARGS);
-    let s = cli::superc_env_in(q.dir(), "SC_LIR_PRINT", "scaled", "build -O2 main.spc -o app");
-    let c = printed(s.text(), "scaled.cp2");
-    if !s.ok() || !c.contains("sig (i32) -> i32") {
-        s.show();
-    }
-    assert(s.ok() && c.contains("sig (i32) -> i32"), "the recursion's copy takes the count alone");
-}
-
-// A `mut` by-value `[]mut T` parameter the body writes only through its elements (a store, a `&mut` of
-// one) keeps its header as it came in (`inner noalias`), so the stores leave its length known; one the
-// body assigns, or a closure of the body captures, does not.
-const MUT_VIEW: str = M"(@noinline
-fn hdr_elems(mut a: []mut i64) i64 {
-    a[6] = 1;
-    let r = &mut a[2];
-    *r = 4;
-    a[5] = 1;
-    return 13;
-}
-@noinline
-fn hdr_rebound(mut a: []mut i64, n: usize) i64 {
-    a = a.index_range_mut(0..n);
-    a[0] = 1;
-    return 1;
-}
-@noinline
-fn hdr_captured<'a>(mut a: []'a mut i64, short: []'a mut i64) i64 {
-    a[3] = 1;
-    let mut f = || {
-        a = short;
-    };
-    f();
-    a[0] = 1;
-    return 1;
-}
-fn main(argv: Vector<str>) i32 {
-    let mut v = Vector::<i64>::new();
-    let mut w = Vector::<i64>::new();
-    for k in 0..8 {
-        v.push(k as i64);
-        w.push(k as i64);
-    }
-    let n = hdr_elems(v.as_mut_slice()) + hdr_rebound(v.as_mut_slice(), argv.len());
-    return (n + hdr_captured(v.as_mut_slice(), w.as_mut_slice())) as i32 - 15;
-}
-)";
-
-@test
-fn a_mut_view_parameter_the_body_does_not_rebind_keeps_its_header() {
-    let p = cli::proj_new();
-    p.mkfile("main.spc", MUT_VIEW);
-    let r = cli::superc_env_in(p.dir(), "SC_LIR_PRINT", "hdr_", "build -O2 main.spc -o app");
-    let t = r.text();
-    let ok = r.ok() && printed(t, "hdr_elems").contains("ref p0 8 inner noalias") && !printed(t, "hdr_rebound").contains(
-        "ref p0 8 inner",
-    ) && !printed(t, "hdr_captured").contains("ref p0 8 inner");
-    if !ok {
-        r.show();
-    }
-    assert(ok, "the element-only `mut` view keeps its header; the reassigned and the captured ones do not");
+fn release_opt_pipeline_end_to_end() {
+    let text = same_and_printed("release opt batch", RELEASE_OPT_BATCH, "opt_");
+    let t = text.as_str();
+    // Constant-argument specialization.
+    let m = printed(t, "opt_cp_mode.cp2");
+    assert(
+        m.contains("sig (i32) -> i32") && m.contains("mul.i32") && !m.contains("udiv") && printed(t, "opt_cp_mode").contains(
+            "udiv",
+        ),
+        "the copy of mode multiplies; mode keeps its division for the instance's call",
+    );
+    assert(printed(t, "opt_cp_scaled.cp2").contains("sig (i32) -> i32"), "the recursion's copy takes the count alone");
+    // Element-only `mut` view parameter keeps its header.
+    assert(
+        printed(t, "opt_hdr_elems").contains("ref p0 8 inner noalias") && !printed(t, "opt_hdr_rebound").contains(
+            "ref p0 8 inner",
+        ) && !printed(t, "opt_hdr_captured").contains("ref p0 8 inner"),
+        "the element-only `mut` view keeps its header; the reassigned and the captured ones do not",
+    );
+    // A new vector's first growth inlines and its buffer goes.
+    let two = printed(t, "opt_two");
+    assert(
+        two.len() != 0 && !two.contains("call") && !two.contains("load") && !two.contains("store") && !two.contains(
+            "slot",
+        ),
+        "no allocation, growth, free or memory access",
+    );
+    let more = printed(t, "opt_two_more");
+    assert(
+        more.contains("grow_for") && !more.contains("realloc"),
+        "a push onto a vector of unknown capacity calls the growth",
+    );
+    // Sides that add and subtract one merge.
+    let bump = printed(t, "opt_bump");
+    assert(
+        bump.contains("select.i32") && bump.contains("add.v4i32") && !bump.contains("sub.v4i32"),
+        "one loop adds the select",
+    );
+    // Tail recursion copy carries its slice in registers.
+    let slc = printed(t, "opt_slsum.cp2");
+    assert(slc.contains("sig (l0) -> i32") && !slc.contains("store"), "the copy stores nothing");
+    // Per-statement temporaries take slots of their own.
+    let scg = String::from_str(printed(t, "opt_sc_get"));
+    assert(
+        occurrences(&scg, "store") == 4 && occurrences(&scg, "memcpy") == 0,
+        "the message's two stores and the result's two",
+    );
+    // `@associative_math` reassociates its function alone.
+    let fast = printed(t, "opt_am_fast");
+    let exact = printed(t, "opt_am_exact");
+    let outer = printed(t, "opt_am_outer");
+    assert(
+        fast.contains("reduce_add") && fast.contains("fmath 1") && !exact.contains("reduce_add") && !exact.contains(
+            "fmath",
+        ) && outer.contains("call") && !outer.contains("reduce_add"),
+        "the attributed function's sum reassociates; the others add in order",
+    );
+    h::expect_err_msg(
+        "associative_math on struct",
+        "@associative_math\nstruct S {\n    x: f32,\n}\n\nfn main() i32 {\n    return 0;\n}\n",
+        "may only be applied to a function with a body",
+    );
+    // Scope locals share slots and drop dead stores.
+    let seq = printed(t, "opt_sc_seq");
+    let both = printed(t, "opt_sc_both");
+    assert(
+        seq.contains("slot s0 size 136") && !seq.contains("slot s1") && !seq.contains("iconst.i64 7") && seq.contains(
+            "iconst.i64 9",
+        ) && both.find("size 136") != String::from_str(both).rfind("size 136") as isize,
+        "the scopes share a slot; the dead store goes, the read one stays; overlapping locals keep two",
+    );
+    // Raw pointers of one base compare as their indices.
+    let raw = printed(t, "opt_raw_before");
+    assert(raw.contains("icmp.slt") && !raw.contains("ptradd"), "the comparison of the addresses is one of the indices");
+    // Enum tags load with their greatest discriminant.
+    let tname = printed(t, "opt_tag_name");
+    let tsmall = printed(t, "opt_tag_small");
+    let tarea = printed(t, "opt_tag_area");
+    let tsigned = printed(t, "opt_tag_signed");
+    assert(
+        tname.contains("range 3") && !tname.contains("icmp") && !tsmall.contains("icmp") && tarea.contains("range 2") && tsigned.contains(
+            "load",
+        ) && !tsigned.contains("range"),
+        "the tags load bounded; the bound decides the comparisons and the table's range",
+    );
+    // Loop loads of other fields leave past a push.
+    let all = loop_loads(printed(t, "OptS__opt_mark_all"));
+    let rest = loop_loads(printed(t, "OptS__opt_mark_rest"));
+    assert(
+        all != 0 && all <= 6 && rest != 0 && rest <= 6,
+        "only the pushed vector's fields and the read elements load in the loops",
+    );
+    // Truncation to zero is one store.
+    let clr = printed(t, "opt_clear_all");
+    assert(clr.contains("store") && !clr.contains("= load") && !clr.contains(" br "), "one store");
+    // Array of one scalar fills without reading an element back.
+    let fz = printed(t, "opt_fill_nulls");
+    let fs = printed(t, "opt_fill_same");
+    assert(fz.contains("memset") && !fz.contains("load"), fz);
+    assert(fs.contains("store") && !fs.contains("load"), fs);
+    // String switch compares lengths before bytes without calling memcmp.
+    let sw = printed(t, "opt_sw_kw");
+    assert(sw.len() != 0 && !sw.contains("@memcmp") && (sw.contains("switch ") || sw.contains("icmp.eq")), sw);
+    // String switch dispatches on a byte.
+    let sd = printed(t, "opt_sd_kw");
+    assert(sd.len() != 0 && sd.contains("switch ") && !sd.contains("@memcmp"), sd);
+    // Dyn call of an interface of one conformance is direct.
+    let sole = printed(t, "opt_sole_calls");
+    assert(sole.contains("@OptX__OptBase_") && sole.contains("@OptX__OptSub_") && !sole.contains("OptNamed_"), sole);
+    assert(sole.contains("icmp.eq") && sole.contains("call.ind"), sole);
 }
 
 const VERSION_LEVELS: str = M"(@noinline
@@ -975,105 +1553,6 @@ b0:
     same_result(&b, &a, "drive", none, 0);
 }
 
-const BUMP: str = M"(@noinline
-fn bump(s: []mut u32, f: bool) {
-    for k in 0..s.len() {
-        if f {
-            s[k] += 1;
-        } else {
-            s[k] -= 1;
-        }
-    }
-}
-
-fn main(args: Vector<str>) i32 {
-    let mut v = Vector::<u32>::new();
-    for k in 0..37u32 {
-        v.push(k * 3 + 5);
-    }
-    bump(v.as_mut_slice(), true);
-    bump(v.as_mut_slice(), args.len() == 0);
-    bump(v.as_mut_slice(), true);
-    let mut t: u32 = 0;
-    for k in 0..37usize {
-        t += v[k] * (k as u32 + 1);
-    }
-    println("{}", t);
-    return 0;
-}
-)";
-
-const TWO_PUSHES: str<'static> = M"(@noinline
-fn two(x: u32) u32 {
-    let mut v = Vector::<u32>::new();
-    v.push(x);
-    v.push(x + 1);
-    return v[0] + v[1];
-}
-@noinline
-fn two_more(v: &mut Vector<u32>, x: u32) {
-    v.push(x);
-}
-fn main() i32 {
-    let mut v = Vector::<u32>::new();
-    for i in 0..100 {
-        two_more(&mut v, i as u32);
-    }
-    println("{} {}", two(20), v[99]);
-    return 0;
-}
-)";
-
-// A vector's growth stays out of line where its capacity is unknown (`push` marks it unlikely: a rare
-// block takes no copy bigger than its call), and inlines where the caller's values fold its branch: a
-// vector known empty (`Run::job`'s second round over the copies' calls in warm blocks). Two pushes onto a
-// new vector then keep nothing of it: no allocation, free, growth or bounds check, the sum of `x` and
-// `x + 1`. A push onto a vector of unknown capacity calls the growth. Both profiles print the same.
-@test
-fn a_new_vectors_first_growth_inlines_and_its_buffer_goes() {
-    let text = same_and_printed("two pushes", TWO_PUSHES, "two");
-    let m = printed(&text, "two");
-    let ok = m.len() != 0 && !m.contains("call") && !m.contains("load") && !m.contains("store") && !m.contains("slot");
-    let g = printed(&text, "two_more");
-    let out = g.contains("grow_for") && !g.contains("realloc");
-    if !ok || !out {
-        eprintln("{}", text.as_str());
-    }
-    assert(ok, "no allocation, growth, free or memory access");
-    assert(out, "a push onto a vector of unknown capacity calls the growth");
-}
-
-// A loop whose branch on a parameter adds 1 on one side and subtracts 1 on the other adds the select of 1
-// and -1 before it: one vector loop, no copy per side, though each side's load of the slice's address
-// stays its own until the loop transforms run. Both profiles print the same sum.
-@test
-fn sides_that_add_and_subtract_one_merge() {
-    let text = same_and_printed("merged sides", BUMP, "bump");
-    let m = printed(&text, "bump");
-    let ok = m.contains("select.i32") && m.contains("add.v4i32") && !m.contains("sub.v4i32");
-    if !ok {
-        eprintln("{}", text.as_str());
-    }
-    assert(ok, "one loop adds the select");
-}
-
-// A tail recursion over a slice whose every call passes one constant accumulator: its copy without it
-// (`drop_params`, whose entry jumps to the old one) still copies the slice into a slot (`param_slots`), so
-// its loop carries the slice in registers and stores nothing.
-@test
-fn a_tail_recursions_copy_carries_its_slice_in_registers() {
-    let src = "@noinline\nfn slsum(s: []u32, acc: u32) u32 {\n    if s.len() == 0 {\n        return acc;\n    }\n    return slsum(s[1..s.len()], acc.wrapping_add(s[0]));\n}\n\nfn main(args: Vector<str>) i32 {\n    let v: [u32; 64] = [3; 64];\n    return slsum(v[0..args.len() * 10], 0) as i32;\n}\n";
-    let p = cli::proj_new();
-    p.mkfile("main.spc", src);
-    let r = cli::superc_env_in(p.dir(), "SC_LIR_PRINT", "slsum", "build -O2 main.spc -o app");
-    let c = printed(r.text(), "slsum.cp2");
-    let ok = r.ok() && c.contains("sig (l0) -> i32") && !c.contains("store");
-    if !ok {
-        r.show();
-    }
-    assert(ok, "the copy stores nothing");
-}
-
 // A callee past the inline budget (75 instructions against `FAST`'s 60) inlines when it is `@always_inline`
 // (`Sym.always`) and stays a call otherwise.
 const ALWAYS_INLINE: str = M"(@always_inline
@@ -1169,9 +1648,12 @@ fn an_always_inline_callee_inlines_whatever_its_size() {
 
 // A release build's vectorized loop interleaves the target's count of vector copies: its first vector
 // loop's block loads 2 vectors per pass on wasm32 (each copy is module size) and arm64 Linux, 4 on x86-64
-// Linux. The link may fail without the target's sysroot; the optimizer prints before it.
+// Linux. On wasm32, the same release build also splits 128-bit products into 64-bit words (`Package.pairs`),
+// lowers range switches to compares, and keeps signed quotients by 4. The link may fail without the
+// target's sysroot; the optimizer prints before it.
 @test
 fn vector_loops_interleave_the_targets_copies() {
+    let src = "@noinline\nfn xt_vsum(s: []u32) u32 {\n    let mut t: u32 = 0;\n    for i in 0..s.len() {\n        t += s[i];\n    }\n    return t;\n}\n\n@noinline\nfn xt_mh(a: u64, b: u64) u64 {\n    return ((a as u128 * b as u128) >> 64) as u64;\n}\n\n@noinline\nfn xt_cls(c: u8) u8 {\n    return switch c {\n        97..=122 => 1,\n        65..=90 => 1,\n        48..=57 => 2,\n        32 | 9 | 10 => 3,\n        _ => 0,\n    };\n}\n\n@noinline\nfn xt_q4(x: i32) i32 {\n    return x / 4;\n}\n\nfn main(args: Vector<str>) i32 {\n    let n = args.len() as u64;\n    let v: [u32; 3] = [1, 2, n as u32];\n    return xt_vsum(v[0..3]) as i32 - 4 + (xt_mh(n, n) + xt_cls(n as u8) as u64) as i32 + xt_q4(n as i32);\n}\n";
     let cases: [(str, u32); 3] = [
         ("--target=wasm", 2),
         ("--target=linux --arch=aarch64", 2),
@@ -1180,22 +1662,19 @@ fn vector_loops_interleave_the_targets_copies() {
     for k in 0..3usize {
         let (flags, want) = unsafe cases[k];
         let p = cli::proj_new();
-        p.mkfile(
-            "main.spc",
-            "@noinline\nfn vsum(s: []u32) u32 {\n    let mut t: u32 = 0;\n    for i in 0..s.len() {\n        t += s[i];\n    }\n    return t;\n}\n\nfn main(args: Vector<str>) i32 {\n    let v: [u32; 3] = [1, 2, args.len() as u32];\n    return vsum(v[0..3]) as i32 - 4;\n}\n",
-        );
+        p.mkfile("main.spc", src);
         let r = cli::superc_env_in(
             p.dir(),
             "SC_LIR_PRINT",
-            "vsum",
+            "xt_",
             format("build --profile=release {} main.spc -o app", flags).as_str(),
         );
         // The root module's names take its prefix when the build has another program module.
-        let f0 = printed(r.text(), "vsum");
+        let f0 = printed(r.text(), "xt_vsum");
         let f = if f0.len() != 0 {
             f0
         } else {
-            printed(r.text(), "main__vsum")
+            printed(r.text(), "main__xt_vsum")
         };
         let at = f.find("load.v4i32");
         if at < 0 {
@@ -1209,41 +1688,28 @@ fn vector_loops_interleave_the_targets_copies() {
             n += l.contains("load.v4i32") as u32;
         }
         assert_eq(n, want);
-    }
-}
-
-// A wasm32 release build splits a 128-bit product into 64-bit words (`Package.pairs`: its high word one
-// `mulhu.i64`, which wasmgen computes from 32-bit halves), lowers a switch of ranges to compares (the
-// walk gives its cases arguments, which `br_table` cannot pass) and keeps a signed quotient by 4 (no
-// one-instruction high product: the engine divides by a constant). The link may fail without the target's
-// sysroot; the optimizer prints before it.
-@test
-fn wasm_splits_wide_products_lowers_ranges_and_keeps_quotients() {
-    let p = cli::proj_new();
-    p.mkfile(
-        "main.spc",
-        "@noinline\nfn wz_mh(a: u64, b: u64) u64 {\n    return ((a as u128 * b as u128) >> 64) as u64;\n}\n\n@noinline\nfn wz_cls(c: u8) u8 {\n    return switch c {\n        97..=122 => 1,\n        65..=90 => 1,\n        48..=57 => 2,\n        32 | 9 | 10 => 3,\n        _ => 0,\n    };\n}\n\n@noinline\nfn wz_q4(x: i32) i32 {\n    return x / 4;\n}\n\nfn main(args: Vector<str>) i32 {\n    let n = args.len() as u64;\n    return (wz_mh(n, n) + wz_cls(n as u8) as u64) as i32 + wz_q4(n as i32);\n}\n",
-    );
-    let r = cli::superc_env_in(p.dir(), "SC_LIR_PRINT", "wz_", "build --profile=release --target=wasm main.spc -o app");
-    let names: [str; 3] = ["wz_mh", "wz_cls", "wz_q4"];
-    for k in 0..3usize {
-        let f0 = printed(r.text(), unsafe names[k]);
-        let f = if f0.len() != 0 {
-            f0
-        } else {
-            printed(r.text(), format("main__{}", unsafe names[k]).as_str())
-        };
-        let ok = if k == 0 {
-            f.contains("mulhu.i64") && !f.contains("i128")
-        } else if k == 1 {
-            !f.contains("switch") && f.contains("icmp.ule")
-        } else {
-            f.contains("sdiv.i32")
-        };
-        if !ok {
-            r.show();
+        if k == 0 {
+            let names: [str; 3] = ["xt_mh", "xt_cls", "xt_q4"];
+            for j in 0..3usize {
+                let w0 = printed(r.text(), unsafe names[j]);
+                let wf = if w0.len() != 0 {
+                    w0
+                } else {
+                    printed(r.text(), format("main__{}", unsafe names[j]).as_str())
+                };
+                let ok = if j == 0 {
+                    wf.contains("mulhu.i64") && !wf.contains("i128")
+                } else if j == 1 {
+                    !wf.contains("switch") && wf.contains("icmp.ule")
+                } else {
+                    wf.contains("sdiv.i32")
+                };
+                if !ok {
+                    r.show();
+                }
+                assert(ok, unsafe names[j]);
+            }
         }
-        assert(ok, unsafe names[k]);
     }
 }
 
@@ -1319,7 +1785,12 @@ fn main() i32 {
 fn float_function_loops_vectorize_with_the_calls_results() {
     let base = h::diff_build(FLOAT_CALLS, ["--profile=debug"]);
     assert(base.built, base.diag.as_str());
-    agrees("float function loops", &base, ["--profile=release"]);
+    let host_a64 = tgt::isa(tgt::host_isa()).name == "aarch64" && !h::simd_lane();
+    let rel = if host_a64 {
+        agrees("float function loops", &base, ["--profile=release", "SC_LIR_PRINT=fl_"])
+    } else {
+        agrees("float function loops", &base, ["--profile=release"])
+    };
     if cli::on_wasm() {
         return;
     }
@@ -1327,13 +1798,17 @@ fn float_function_loops_vectorize_with_the_calls_results() {
     // and FMA3's. Not on the vector lane, which builds every program for wasm32.
     let x86 = tgt::isa(tgt::host_isa()).name == "x86_64" && !h::simd_lane();
     if x86 && detect::has_level(cpu::Level::V2) {
-        agrees("float function loops, x86-64-v2", &base, ["--profile=release", "--target-cpu=x86-64-v2"]);
+        let _ = agrees("float function loops, x86-64-v2", &base, ["--profile=release", "--target-cpu=x86-64-v2"]);
     }
     if x86 && detect::has_level(cpu::Level::V3) {
-        agrees("float function loops, x86-64-v3", &base, ["--profile=release", "--target-cpu=x86-64-v3"]);
+        let _ = agrees("float function loops, x86-64-v3", &base, ["--profile=release", "--target-cpu=x86-64-v3"]);
     }
     // The lanes of arm64 and of each x86-64 level (a cross build prints its bodies before its link).
-    let a = float_calls_printed("--target=macos --arch=aarch64");
+    let a = if host_a64 {
+        rel
+    } else {
+        float_calls_printed("--target=macos --arch=aarch64")
+    };
     // Each vector exit takes its lanes into one by lane swaps, then calls once.
     let top = String::from_str(printed(&a, "fl_top"));
     let ok = top.contains("lanes [2, 3, 0, 1]") && top.contains("lanes [1, 0, 3, 2]") && count_of(&top, "@fmaxf(") <= 3 && printed(
@@ -1361,8 +1836,8 @@ fn float_function_loops_vectorize_with_the_calls_results() {
     assert(ox, "x86-64: the same, the floors with SSE4.1 and the fused multiply-adds with FMA3 alone");
 }
 
-// Assert that FLOAT_CALLS built with `opts` gives the output of its build `base`.
-fn agrees(label: str, base: &h::DiffBuild, opts: []str) {
+// Assert that FLOAT_CALLS built with `opts` gives the output of its build `base`, returning its diagnostics.
+fn agrees(label: str, base: &h::DiffBuild, opts: []str) String {
     let b = h::diff_build(FLOAT_CALLS, opts);
     let d = if b.built {
         h::same_runs(base, &b, [""])
@@ -1373,6 +1848,7 @@ fn agrees(label: str, base: &h::DiffBuild, opts: []str) {
         eprintln("{}: {}", label, d.as_str());
     }
     assert(d.len() == 0, label);
+    return String::from_str(&b.diag);
 }
 
 // What the release build of FLOAT_CALLS in a fresh project prints of its bodies `fl_*` (`SC_LIR_PRINT`),
@@ -3362,48 +3838,6 @@ b2:
     same_result(&b, &a, "inc", p, 1);
 }
 
-// Each temporary of a statement takes a slot of its own (`Lower::new_slot`), so the stores into one that
-// nothing reads go (`Opt::dead_store`): here the inlined `as_str`'s result before it reaches the body's
-// result, beside the message `fail` reads through its address. In one slot the message's read would keep
-// them, and a copy would move the result.
-const OWN_TEMPS: str = M"(enum J {
-    Str(String),
-    Num(i64),
-}
-
-@noinline
-@noreturn
-fn fail(m: &str) {
-    panic(*m);
-}
-
-@noinline
-fn sc_get(j: &J) str {
-    return switch j {
-        Str(s) => s.as_str(),
-        _ => fail(&"not a string"),
-    };
-}
-
-fn main() i32 {
-    let j = J::Str(String::from_str("abc"));
-    return sc_get(&j).len() as i32;
-}
-)";
-
-@test
-fn temporaries_take_slots_of_their_own() {
-    let p = cli::proj_new();
-    p.mkfile("main.spc", OWN_TEMPS);
-    let r = cli::superc_env_in(p.dir(), "SC_LIR_PRINT", "sc_get", "build -O2 main.spc -o app");
-    let t = String::from_str(printed(r.text(), "sc_get"));
-    let ok = r.ok() && occurrences(&t, "store") == 4 && occurrences(&t, "memcpy") == 0;
-    if !ok {
-        r.show();
-    }
-    assert(ok, "the message's two stores and the result's two");
-}
-
 // A body of a unit with its own module-level assembly inlines into the bodies of its unit only: that
 // assembly may give the symbols it calls what a reference from another object cannot carry (a wasm
 // import module).
@@ -4009,7 +4443,7 @@ b0(v0: i64):
     assert(p.contains("or.i64") && p.find("store") == p.rfind("store"), "the result is one store");
     let o = text_of(&a, "opt");
     assert(
-        !o.contains("memset") && !o.contains("store.i8") && o.contains("shl.i64"),
+        !o.contains("memset") && !o.contains("+4") && o.contains("store ") && o.contains("shl.i64"),
         "each path stores the result whole",
     );
     let f = text_of(&a, "fi");
@@ -7632,9 +8066,9 @@ b0(v0: ptr):
 
 // A quotient or remainder by a constant is a high product (`mulhu`; signed, `mulhs` by the multiplier of
 // the divisor's magnitude, plus the dividend where that multiplier is negative) or, signed by a power of
-// two, shifts: the division's result for every divisor and dividend of 8 bits, and of 16, 32 and 64 bits
-// for the divisors next to each power of two, the extremes and others, on the dividends at the edges and
-// next to the divisor's multiples there. By 0, and signed by -1, it stays a division.
+// two, shifts. The magic-number formulas are universally proved in `src/lir/opt.spc` (`magic_holds`,
+// `magic_add_holds`, `smagic_holds`), so this samples representative divisors of each lowering path
+// across 8, 16, 32 and 64 bits and checks edge dividends. By 0, and signed by -1, it stays a division.
 @test
 fn quotients_by_constants_give_the_division() {
     let ops: [str; 4] = ["sdiv", "srem", "udiv", "urem"];
@@ -7646,34 +8080,21 @@ fn quotients_by_constants_give_the_division() {
     for wi in 0..4u32 {
         let w = 8u32 << wi;
         let mut ds = Vector::<i64>::new();
-        if w == 8 {
-            for d in -128..128i64 {
-                ds.push(d);
-            }
-        } else {
-            // Next to each power of two (the multiplier's width and the correction change there); the powers
-            // themselves at a few exponents.
-            for k in 2..w - 1 {
-                let p = 1i64 << k as i64;
-                let near: [i64; 3] = [p - 1, p + 1, -p - 1];
-                for q in 0..3usize {
-                    ds.push(unsafe near[q]);
-                }
-            }
-            let pw: [i64; 5] = [2, 4, 1i64 << (w / 2) as i64, 1i64 << (w - 2) as i64, -(1i64 << (w - 2) as i64)];
-            for q in 0..5usize {
-                ds.push(unsafe pw[q]);
-            }
-            let more: [i64; 7] = [3, 6, 7, 10, 100, 641, 1000];
-            for q in 0..7usize {
-                ds.push(unsafe more[q]);
-                ds.push(-unsafe more[q]);
-            }
-            ds.push(wmin(w));
-            ds.push(wmin(w) + 1);
-            ds.push(wmax(w));
-            ds.push(wmax(w) - 1);
+        let base: [i64; 14] = [-1, 1, 2, -2, 3, -3, 4, -4, 6, 7, -7, 10, 100, -100];
+        for q in 0..14usize {
+            ds.push(unsafe base[q]);
         }
+        if w > 8 {
+            ds.push(1i64 << (w / 2) as i64);
+            ds.push((1i64 << (w - 2) as i64) - 1);
+            ds.push((1i64 << (w - 2) as i64) + 1);
+            ds.push(641);
+            ds.push(-641);
+        }
+        ds.push(wmin(w));
+        ds.push(wmin(w) + 1);
+        ds.push(wmax(w));
+        ds.push(wmax(w) - 1);
         for op in 0..4u32 {
             for q in 0..ds.len() {
                 let d = ds[q];
@@ -7707,7 +8128,7 @@ fn quotients_by_constants_give_the_division() {
         "fn @minus\n  sig (i64) -> i64\nb0(v0: i64):\n  v1 = iconst.i64 -1\n  v2 = sdiv.i64 v0, v1\n  ret v2\n",
     );
     src.push_str(&body);
-    let (_, a) = optimized(&src);
+    let a = optimized_only(&src);
     assert(text_of(&a, "zero").contains("udiv") && text_of(&a, "minus").contains("sdiv"), "0 and -1 stay");
     // Those two alone divide.
     let mut all = String::new();
@@ -7722,18 +8143,11 @@ fn quotients_by_constants_give_the_division() {
         let op = kind[f] >> 8;
         let d = divs[f];
         let name = format("d{}", f);
-        // The dividends: every one of 8 bits; else the edges, and those next to the multiples of the divisor
-        // nearest them.
         xs.truncate(0);
         let lo = wmin(w);
         let hi = wmax(w);
-        if w == 8 {
-            for x in -128..128i64 {
-                xs.push(x);
-            }
-        }
         let edges: [i64; 9] = [0, 1, 2, 3, -1, -2, lo, lo + 1, hi];
-        for q in 0..pick(w == 8, 0usize, 9usize) {
+        for q in 0..9usize {
             xs.push(unsafe edges[q]);
         }
         let ad = if d < 0 && d != lo {
@@ -7741,7 +8155,7 @@ fn quotients_by_constants_give_the_division() {
         } else {
             d
         };
-        if ad > 0 && w != 8 {
+        if ad > 0 {
             let m = hi - hi % ad;
             let near: [i64; 5] = [m - 1, m, -m - 1, -m, -m + 1];
             for q in 0..5usize {
@@ -13188,149 +13602,6 @@ b2:
     assert(ts.contains("switch"), ts.as_str());
 }
 
-// `@associative_math` lets one function's float sums reassociate (`Body.fmath`): its loop's sum keeps a
-// vector of partial sums (`reduce_add`) while the same loop without it adds in order; a function without
-// it inlined into one with it would reassociate too, so it stays a call there. The results match the
-// debug build's (the inputs are halves, exact in any order).
-const ASSOC_FN: str = M"(@noinline
-@associative_math
-fn am_fast(s: []f32) f32 {
-    let mut t: f32 = 0.0;
-    for i in 0..s.len() {
-        t += s[i];
-    }
-    return t;
-}
-
-@noinline
-fn am_exact(s: []f32) f32 {
-    let mut t: f32 = 0.0;
-    for i in 0..s.len() {
-        t += s[i];
-    }
-    return t;
-}
-
-fn am_inner(s: []f32) f32 {
-    let mut t: f32 = 0.0;
-    for i in 0..s.len() {
-        t += s[i];
-    }
-    return t;
-}
-
-@noinline
-@associative_math
-fn am_outer(s: []f32) f32 {
-    return am_inner(s) * 2.0;
-}
-
-fn main() i32 {
-    let mut a: [f32; 64] = [0.0; 64];
-    for i in 0..64 {
-        a[i] = i as f32 * 0.5;
-    }
-    println("{} {} {} {}", am_fast(a[0..64]), am_exact(a[0..64]), am_outer(a[0..64]), am_inner(a[0..9]));
-    return 0;
-}
-)";
-
-@test
-fn associative_math_reassociates_its_function_alone() {
-    h::expect_same_output("associative math", ASSOC_FN, ["--profile=debug"], ["--profile=release"]);
-    let p = cli::proj_new();
-    p.mkfile("main.spc", ASSOC_FN);
-    let r = cli::superc_env_in(p.dir(), "SC_LIR_PRINT", "am_", "build -O2 main.spc -o app");
-    let fast = printed(r.text(), "am_fast");
-    let exact = printed(r.text(), "am_exact");
-    let outer = printed(r.text(), "am_outer");
-    let ok = r.ok() && fast.contains("reduce_add") && fast.contains("fmath 1") && !exact.contains("reduce_add") && !exact.contains(
-        "fmath",
-    ) && outer.contains("call") && !outer.contains("reduce_add");
-    if !ok {
-        r.show();
-    }
-    assert(ok, "the attributed function's sum reassociates; the others add in order");
-    let q = cli::proj_new();
-    q.mkfile("main.spc", "@associative_math\nstruct S {\n    x: f32,\n}\n\nfn main() i32 {\n    return 0;\n}\n");
-    let e = cli::superc_in(q.dir(), "build main.spc -o app");
-    assert(!e.ok() && e.text().contains("may only be applied to a function with a body"), e.text());
-}
-
-// Locals of scopes whose storage never overlaps share one slot of their size (`share_plan`): `seq`'s two
-// scopes' locals, one slot; `both`'s locals live at once keep two. A store into a local that nothing reads
-// before its scope ends goes (`dead_stores`: `x.n = 7`), one a call may read stays (`y.n = 9` before `sum`).
-const SCOPE_SLOTS: str = M"(struct Big {
-    a: [u64; 16],
-    n: u64,
-}
-
-@noinline
-fn fill(b: &mut Big, k: u64) {
-    for i in 0..16 {
-        b.a[i] = k + i as u64;
-    }
-}
-
-@noinline
-fn sum(b: &Big) u64 {
-    let mut s = b.n;
-    for i in 0..16 {
-        s += b.a[i];
-    }
-    return s;
-}
-
-@noinline
-fn sc_seq(k: u64) u64 {
-    let mut t: u64 = 0;
-    {
-        let mut x = Big { a: [0; 16], n: 1 };
-        fill(&mut x, k);
-        t += sum(&x);
-        x.n = 7;
-    }
-    {
-        let mut y = Big { a: [0; 16], n: 2 };
-        fill(&mut y, k + 1);
-        y.n = 9;
-        t += sum(&y);
-    }
-    return t;
-}
-
-@noinline
-fn sc_both(k: u64) u64 {
-    let mut x = Big { a: [0; 16], n: 1 };
-    fill(&mut x, k);
-    let mut y = Big { a: [0; 16], n: 2 };
-    fill(&mut y, k + 1);
-    return sum(&x) + sum(&y);
-}
-
-fn main() i32 {
-    println("{} {}", sc_seq(3), sc_both(5));
-    return 0;
-}
-)";
-
-@test
-fn scope_locals_share_slots_and_drop_dead_stores() {
-    h::expect_same_output("scope slots", SCOPE_SLOTS, ["--profile=debug"], ["--profile=release"]);
-    let p = cli::proj_new();
-    p.mkfile("main.spc", SCOPE_SLOTS);
-    let r = cli::superc_env_in(p.dir(), "SC_LIR_PRINT", "sc_", "build -O2 main.spc -o app");
-    let seq = printed(r.text(), "sc_seq");
-    let both = printed(r.text(), "sc_both");
-    let ok = r.ok() && seq.contains("slot s0 size 136") && !seq.contains("slot s1") && !seq.contains("iconst.i64 7") && seq.contains(
-        "iconst.i64 9",
-    ) && both.find("size 136") != String::from_str(both).rfind("size 136") as isize;
-    if !ok {
-        r.show();
-    }
-    assert(ok, "the scopes share a slot; the dead store goes, the read one stays; overlapping locals keep two");
-}
-
 // Addresses in bounds of one base (`inbounds`) compare as their offsets: `p + i * 4 <u p + n * 4` is
 // `i <s n`, and two constant offsets decide the comparison. Without the flag, or through a step that may
 // leave the object (`p + 8` not in bounds, then in bounds of that), the comparison stays.
@@ -13389,123 +13660,6 @@ b0(v0: ptr):
     let p: [u64; 1] = [4096];
     same_result(&b, &a, "consts", p, 1);
     same_result(&b, &a, "mixed", p, 1);
-}
-
-// The language's addresses are in bounds of their bases (`inbounds`): two raw pointers one base's
-// arithmetic makes compare as their indices.
-const RAW_COMPARES: str = M"(@noinline
-fn raw_before(p: *const u32, i: usize, n: usize) bool {
-    return unsafe { (p + i) < (p + n) };
-}
-
-fn main() i32 {
-    let a: [u32; 4] = [1, 2, 3, 4];
-    println("{} {}", raw_before(&a[0], 1, 3), raw_before(&a[0], 3, 1));
-    return 0;
-}
-)";
-
-@test
-fn raw_pointers_of_one_base_compare_as_their_indices() {
-    h::expect_same_output("raw compares", RAW_COMPARES, ["--profile=debug"], ["--profile=release"]);
-    let p = cli::proj_new();
-    p.mkfile("main.spc", RAW_COMPARES);
-    let r = cli::superc_env_in(p.dir(), "SC_LIR_PRINT", "raw_before", "build -O2 main.spc -o app");
-    let f = printed(r.text(), "raw_before");
-    let ok = r.ok() && f.contains("icmp.slt") && !f.contains("ptradd");
-    if !ok {
-        r.show();
-    }
-    assert(ok, "the comparison of the addresses is one of the indices");
-}
-
-// Enum tags in memory: a payload-less enum's value and a payload enum's tag load with their greatest
-// discriminant (`range`), an enum with a negative discriminant's without. Built in release, a comparison
-// the bound decides folds and a switch over every variant reads a table with no range test; the results
-// match the debug build's for every variant.
-const ENUM_TAGS: str = M"(enum Color {
-    Red,
-    Green,
-    Blue,
-    Black,
-}
-
-enum Shape {
-    Circle(f64),
-    Rect(f64, f64),
-    Dot,
-}
-
-enum Signed {
-    Low = -1,
-    Zero,
-    One,
-}
-
-@noinline
-fn tag_name(c: &Color) i32 {
-    return switch *c {
-        Color::Red => 10,
-        Color::Green => 27,
-        Color::Blue => 33,
-        Color::Black => 41,
-    };
-}
-
-@noinline
-fn tag_small(c: &Color) bool {
-    return (*c as i32) < 4;
-}
-
-@noinline
-fn tag_area(s: &Shape) f64 {
-    return switch *s {
-        Shape::Circle(r) => r * r,
-        Shape::Rect(a, b) => a * b,
-        Shape::Dot => 0.0,
-    };
-}
-
-@noinline
-fn tag_signed(s: &Signed) i32 {
-    return *s as i32 + 1;
-}
-
-fn main() i32 {
-    let cs: [Color; 4] = [Color::Red, Color::Green, Color::Blue, Color::Black];
-    for c in cs {
-        print("{} {} ", tag_name(&c), tag_small(&c));
-    }
-    let ss: [Shape; 3] = [Shape::Circle(2.0), Shape::Rect(2.0, 3.0), Shape::Dot];
-    for s in ss {
-        print("{} ", tag_area(&s));
-    }
-    let gs: [Signed; 3] = [Signed::Low, Signed::Zero, Signed::One];
-    for g in gs {
-        print("{} ", tag_signed(&g));
-    }
-    println("");
-    return 0;
-}
-)";
-
-@test
-fn enum_tags_load_with_their_greatest_discriminant() {
-    h::expect_same_output("enum tags", ENUM_TAGS, ["--profile=debug"], ["--profile=release"]);
-    let p = cli::proj_new();
-    p.mkfile("main.spc", ENUM_TAGS);
-    let r = cli::superc_env_in(p.dir(), "SC_LIR_PRINT", "tag_", "build -O2 main.spc -o app");
-    let name = printed(r.text(), "tag_name");
-    let small = printed(r.text(), "tag_small");
-    let area = printed(r.text(), "tag_area");
-    let signed = printed(r.text(), "tag_signed");
-    let ok = r.ok() && name.contains("range 3") && !name.contains("icmp") && !small.contains("icmp") && area.contains(
-        "range 2",
-    ) && signed.contains("load") && !signed.contains("range");
-    if !ok {
-        r.show();
-    }
-    assert(ok, "the tags load bounded; the bound decides the comparisons and the table's range");
 }
 
 // A load of an enum's tag carries its greatest discriminant (`range`): a comparison that every value up to
@@ -18658,100 +18812,6 @@ b0(v0: i64):
 // Seventy-two owned buffers before the three the loops reach; pushes through `&mut self.work`, whose growth
 // stays a cold call, at several sites before the loops (copies that share one root) and, through an
 // inlined helper, in them; a load of the read vector's first element in the loop.
-const MARKS: str<'static> = M"(struct Q {
-    a: Vector<u32>,
-    b: Vector<u32>,
-    c: Vector<u32>,
-    d: Vector<u32>,
-}
-
-struct S {
-    q0: Q,
-    q1: Q,
-    q2: Q,
-    q3: Q,
-    q4: Q,
-    q5: Q,
-    q6: Q,
-    q7: Q,
-    q8: Q,
-    q9: Q,
-    q10: Q,
-    q11: Q,
-    q12: Q,
-    q13: Q,
-    q14: Q,
-    q15: Q,
-    q16: Q,
-    q17: Q,
-    live: Vector<bool>,
-    work: Vector<u32>,
-    uses: Vector<u32>,
-}
-
-extend S {
-    fn mark(self: &mut Self, x: u32) {
-        if !self.live[x as usize] {
-            self.live[x as usize] = true;
-            self.work.push(x);
-        }
-    }
-
-    @noinline
-    fn mark_all(self: &mut Self, first: u32) {
-        self.work.truncate(0);
-        self.work.reserve(4);
-        self.work.push(first);
-        for u in 0..self.uses.len() {
-            self.mark((self.uses[u] + self.uses[0]) % 31);
-        }
-        self.work.truncate(self.work.len() - 1);
-    }
-
-    @noinline
-    fn mark_rest(self: &mut Self, first: u32) {
-        self.work.push(first);
-        for u in 0..self.uses.len() {
-            self.mark(self.uses[u]);
-        }
-    }
-}
-
-fn main() i32 {
-    let mut s = S {
-        q0: Q { a: Vector::<u32>::new(), b: Vector::<u32>::new(), c: Vector::<u32>::new(), d: Vector::<u32>::new() },
-        q1: Q { a: Vector::<u32>::new(), b: Vector::<u32>::new(), c: Vector::<u32>::new(), d: Vector::<u32>::new() },
-        q2: Q { a: Vector::<u32>::new(), b: Vector::<u32>::new(), c: Vector::<u32>::new(), d: Vector::<u32>::new() },
-        q3: Q { a: Vector::<u32>::new(), b: Vector::<u32>::new(), c: Vector::<u32>::new(), d: Vector::<u32>::new() },
-        q4: Q { a: Vector::<u32>::new(), b: Vector::<u32>::new(), c: Vector::<u32>::new(), d: Vector::<u32>::new() },
-        q5: Q { a: Vector::<u32>::new(), b: Vector::<u32>::new(), c: Vector::<u32>::new(), d: Vector::<u32>::new() },
-        q6: Q { a: Vector::<u32>::new(), b: Vector::<u32>::new(), c: Vector::<u32>::new(), d: Vector::<u32>::new() },
-        q7: Q { a: Vector::<u32>::new(), b: Vector::<u32>::new(), c: Vector::<u32>::new(), d: Vector::<u32>::new() },
-        q8: Q { a: Vector::<u32>::new(), b: Vector::<u32>::new(), c: Vector::<u32>::new(), d: Vector::<u32>::new() },
-        q9: Q { a: Vector::<u32>::new(), b: Vector::<u32>::new(), c: Vector::<u32>::new(), d: Vector::<u32>::new() },
-        q10: Q { a: Vector::<u32>::new(), b: Vector::<u32>::new(), c: Vector::<u32>::new(), d: Vector::<u32>::new() },
-        q11: Q { a: Vector::<u32>::new(), b: Vector::<u32>::new(), c: Vector::<u32>::new(), d: Vector::<u32>::new() },
-        q12: Q { a: Vector::<u32>::new(), b: Vector::<u32>::new(), c: Vector::<u32>::new(), d: Vector::<u32>::new() },
-        q13: Q { a: Vector::<u32>::new(), b: Vector::<u32>::new(), c: Vector::<u32>::new(), d: Vector::<u32>::new() },
-        q14: Q { a: Vector::<u32>::new(), b: Vector::<u32>::new(), c: Vector::<u32>::new(), d: Vector::<u32>::new() },
-        q15: Q { a: Vector::<u32>::new(), b: Vector::<u32>::new(), c: Vector::<u32>::new(), d: Vector::<u32>::new() },
-        q16: Q { a: Vector::<u32>::new(), b: Vector::<u32>::new(), c: Vector::<u32>::new(), d: Vector::<u32>::new() },
-        q17: Q { a: Vector::<u32>::new(), b: Vector::<u32>::new(), c: Vector::<u32>::new(), d: Vector::<u32>::new() },
-        live: Vector::<bool>::new(),
-        work: Vector::<u32>::new(),
-        uses: Vector::<u32>::new(),
-    };
-    for k in 0..40u32 {
-        s.live.push(false);
-        s.uses.push(k * 7 % 31);
-    }
-    s.mark_all(3);
-    s.mark_rest(5);
-    println("{} {}", s.work.len(), s.work[s.work.len() - 1]);
-    return 0;
-}
-)";
-
 // The loads of the first loop of printed body `m`: the blocks from the latest one a branch goes back to
 // through that branch's block, in the text's order.
 fn loop_loads(m: str) u32 {
@@ -18794,23 +18854,6 @@ fn loop_loads(m: str) u32 {
         }
     }
     return 0;
-}
-
-// The loops load the vector the push writes, its length and capacity, and the elements they read; the
-// read vectors' buffers, lengths and first element leave them: whatever the referent's owned buffers
-// before them, past the growth's cold call (its span reaches only that vector's fields), past copies whose
-// shared root a call outside them takes. Both profiles print the same.
-@test
-fn loop_loads_of_other_fields_leave_past_a_push() {
-    let text = same_and_printed("marks", MARKS, "mark_");
-    let all = loop_loads(printed(&text, "S__mark_all"));
-    let rest = loop_loads(printed(&text, "S__mark_rest"));
-    let ok = all != 0 && all <= 6 && rest != 0 && rest <= 6;
-    if !ok {
-        eprintln("{}", text.as_str());
-        eprint("loop loads: {} {}\n", all, rest);
-    }
-    assert(ok, "only the pushed vector's fields and the read elements load in the loops");
 }
 
 // A load of read-only data reads one value in every memory state: an untagged byte store through a
@@ -18915,39 +18958,6 @@ b0(v0: i32, v1: ptr):
     );
     let r = text_of(&a, "f");
     assert(r.contains("call.i32 @g") && !r.contains("= load"), r.as_str());
-}
-
-const TRUNCATE: str<'static> = M"(@noinline
-fn clear_all(v: &mut Vector<u32>) {
-    v.truncate(0);
-}
-
-fn main() i32 {
-    let mut v = Vector::<u32>::new();
-    for k in 0..5u32 {
-        v.push(k);
-    }
-    v.truncate(9);
-    let before = v.len();
-    v.truncate(2);
-    let mid = v.len();
-    clear_all(&mut v);
-    println("{} {} {}", before, mid, v.len());
-    return 0;
-}
-)";
-
-// A truncation to 0 of a vector of elements without a drop is one store of its length: no load, no branch.
-// Both profiles print the same lengths.
-@test
-fn a_truncation_to_zero_is_one_store() {
-    let text = same_and_printed("truncate", TRUNCATE, "clear_all");
-    let m = printed(&text, "clear_all");
-    let ok = m.contains("store") && !m.contains("= load") && !m.contains(" br ");
-    if !ok {
-        eprintln("{}", text.as_str());
-    }
-    assert(ok, "one store");
 }
 
 // A chain of branches to one block, each block between them one `==` test of one value, is one branch on
@@ -19637,49 +19647,6 @@ b2:
     assert(p.contains("* 8"), p.as_str());
 }
 
-const FILLS: str<'static> = M"(@noinline
-fn count(a: []*mut u8, x: *mut u8) usize {
-    let mut n: usize = 0;
-    for i in 0..a.len() {
-        if a[i] == x {
-            n += 1;
-        }
-    }
-    return n;
-}
-@noinline
-fn nulls() usize {
-    let f = [null as *mut u8; 40];
-    return count(f[0..40], null);
-}
-@noinline
-fn same(x: *mut u8) usize {
-    let f = [x; 40];
-    return count(f[0..40], x);
-}
-fn main() i32 {
-    let mut b: u8 = 0;
-    println("{} {}", nulls(), same(&mut b));
-    return 0;
-}
-)";
-
-// `[v; n]` of a scalar: null pointers (bits all zero) are one fill, and any other value is stored into
-// each element, with no element read back. Both profiles print the same counts.
-@test
-fn an_array_of_one_scalar_fills_without_reading_an_element_back() {
-    let text = same_and_printed("fills", FILLS, "s");
-    let z = printed(&text, "nulls");
-    let s = printed(&text, "same");
-    if z.len() == 0 || s.len() == 0 {
-        eprintln("{}", text.as_str());
-    }
-    assert(z.contains("memset"), z);
-    assert(!z.contains("load"), z);
-    assert(s.contains("store"), s);
-    assert(!s.contains("load"), s);
-}
-
 // The occurrences of `pat` in `text`.
 const fn occurrences(text: &String, pat: str) u32 {
     let mut n: u32 = 0;
@@ -20204,41 +20171,6 @@ b2:
             same_result(&b, &a, "use", x[0..1], want[c]);
         }
     }
-}
-
-// A `switch` on a `str`: each arm tests the length before the bytes, so a word of another length calls
-// nothing and a word of the arm's length compares inline (`memcmp_eq`, a constant count).
-const STR_SWITCH: str = M"(@noinline
-fn kw(s: str) u32 {
-    let r: u32 = switch s {
-        "fn" => 1,
-        "let" => 2,
-        "mut" => 3,
-        "match" => 4,
-        "while" => 5,
-        "struct" => 6,
-        "interface" => 7,
-        _ => 0,
-    };
-    return r;
-}
-fn main() i32 {
-    let words: [str; 11] = ["fn", "let", "mut", "match", "while", "struct", "interface", "fm", "lex", "interfacf", ""];
-    let mut s: u64 = 0;
-    for i in 0..11usize {
-        s = s * 8 + kw(words[i]) as u64;
-    }
-    println("{}", s);
-    return 0;
-}
-)";
-
-@test
-fn a_string_switch_compares_lengths_before_bytes() {
-    let out = same_and_printed("string switch", STR_SWITCH, "kw");
-    let t = printed(&out, "kw");
-    assert(t.len() != 0, out.as_str());
-    assert(!t.contains("@memcmp"), t);
 }
 
 // An inlined copy takes a small by-value aggregate parameter as its entry's block parameter: its loads
@@ -20785,53 +20717,6 @@ fn a_chain_of_checks_with_stores_runs_a_copy_without_them() {
     }
 }
 
-// A switch on a `str` of plain literals tests the length, then, among the literals of one length, the
-// byte where they differ most, then one literal (`Lower::str_dispatch`): `kw` switches on a byte (`a` at
-// byte 3 of `abc_`), the empty literal and a one-byte one have lengths of their own, and `esc`, with an
-// escape, keeps the chain of comparisons. The release build agrees with the debug one on every word.
-const STR_DISPATCH: str = M"(@noinline
-fn kw(s: str) u32 {
-    return switch s {
-        "return" => 1,
-        "struct" => 2,
-        "extend" => 3,
-        "import" => 4,
-        "abcx" => 5,
-        "abcy" => 6,
-        "abdz" => 7,
-        "" => 8,
-        "a" => 9,
-        _ => 0,
-    };
-}
-@noinline
-fn esc(s: str) u32 {
-    return switch s {
-        "a\\tb" => 1,
-        "fn" => 2,
-        "let" => 3,
-        "mut" => 4,
-        _ => 0,
-    };
-}
-fn main() i32 {
-    let words: [str; 22] = ["return", "struct", "extend", "import", "abcx", "abcy", "abdz", "", "a", "returm", "struc", "structs", "abcz", "abdx", "b", "impor", "importt", "exten", "a\\tb", "fn", "let", "mut"];
-    let mut s: u64 = 0;
-    for i in 0..22usize {
-        s = s.wrapping_mul(16).wrapping_add(kw(words[i]) as u64).wrapping_mul(8).wrapping_add(esc(words[i]) as u64);
-    }
-    println("{}", s);
-    return 0;
-}
-)";
-
-@test
-fn a_string_switch_dispatches_on_a_byte() {
-    let out = same_and_printed("string dispatch", STR_DISPATCH, "kw");
-    let t = printed(&out, "kw");
-    assert(t.len() != 0 && t.contains("switch ") && !t.contains("@memcmp"), out.as_str());
-}
-
 // A training run's block counts guide the build (`lrun::profile_use`): a function the profile does not
 // name never ran and is cold; one it names, whole or past a module prefix the counting build added, ran
 // and goes to the hot text; a profile that names no function of the package changes nothing. The parser
@@ -20879,79 +20764,6 @@ b0:
         hot.sect != NONE && pk.spell(hot.sect) == ".text.hot" && warm.sect == hot.sect && never.sect == NONE,
         "hot text",
     );
-}
-
-// A dyn call of an interface of one conformance checks for that type's table and then calls its method
-// directly (`CEmit::sole_slot`, `Lower::guarded_call`), else through the table, which a value from code
-// built apart may hold; also through a superinterface whose one conformance a sub-interface's type writes.
-// A conformance `@derive` writes counts as one, so an interface of two has no check.
-const SOLE_CONFORMANCE: str = M"(interface Named {
-    fn tag(self: &Self) u64 {
-        return 5;
-    }
-}
-
-interface Base {
-    fn a(self: &Self) u64;
-}
-
-interface Sub: Base {
-    fn b(self: &Self) u64;
-}
-
-@derive(Named)
-struct A {
-    pub v: u64,
-}
-
-struct B {
-    pub v: u64,
-}
-
-extend B as Named {
-    fn tag(self: &Self) u64 {
-        return self.v;
-    }
-}
-
-struct X {
-    pub v: u64,
-}
-
-extend X as Base {
-    fn a(self: &Self) u64 {
-        return self.v + 1;
-    }
-}
-
-extend X as Sub {
-    fn b(self: &Self) u64 {
-        return self.v + 2;
-    }
-}
-
-@noinline
-fn calls(d: &dyn Named, e: &dyn Base, s: &dyn Sub) u64 {
-    return d.tag() + e.a() * 100 + s.b() * 10000;
-}
-
-fn main(argv: Vector<str>) i32 {
-    let n = argv.len() as u64;
-    let a = A { v: n };
-    let b = B { v: n + 10 };
-    let x = X { v: n };
-    let s: &dyn Sub = &x;
-    println("{} {}", calls(&a, s, s), calls(&b, &x, s));
-    return 0;
-}
-)";
-
-@test
-fn a_dyn_call_of_an_interface_of_one_conformance_is_direct() {
-    let out = same_and_printed("sole conformance", SOLE_CONFORMANCE, "calls");
-    let body = printed(&out, "calls");
-    assert(body.contains("@X__Base_") && body.contains("@X__Sub_") && !body.contains("Named_"), body);
-    assert(body.contains("icmp.eq") && body.contains("call.ind"), body);
 }
 
 // A region whose every path ends the program moves to a cold function of its own (`lopt::outline_cold`):

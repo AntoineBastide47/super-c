@@ -76,6 +76,13 @@ fn farkas(which: u32) bool {
         mult(pick(which == 1, 2i64, 1), pick(which == 2, 5u32, 0), RW_IN),
         mult(pick(which == 3, -1i64, pick(which == 4, 0i64, 1)), 1, RW_IN),
     );
+    if which == 5 {
+        // `x <= 1` and `x >= 1` sum to `0 <= 0`, not a positive contradiction.
+        st.rows.clear();
+        st.pool.clear();
+        row1(&mut st, 1, x, -1);
+        row1(&mut st, -1, x, 1);
+    }
     end_tree(&mut pf, n, 0);
     return accepts(&tm, &st, &pf);
 }
@@ -87,6 +94,7 @@ fn farkas_leaves() {
     assert(!farkas(2), "a row the branch does not have");
     assert(!farkas(3), "a negative multiplier");
     assert(!farkas(4), "a zero multiplier");
+    assert(!farkas(5), "a sum of rows that is 0 <= 0");
 }
 
 // The rows of `farkas`, refuted below a split of `x` at 1: each leaf takes its own side's bound.
@@ -117,9 +125,13 @@ fn split(which: u32) bool {
     } else {
         let _ = leaf2(&mut pf, mult(1, 0, RW_SPLIT_HI), mult(1, 0, RW_IN));
     }
-    if which == 2 {
+    if which == 2 || which == 4 {
         let mut root = pf.nodes[0];
-        root.left = 0;
+        if which == 2 {
+            root.left = 0;
+        } else {
+            root.right = 0;
+        }
         pf.nodes.set(0, root);
     }
     end_tree(&mut pf, 0, 0);
@@ -130,8 +142,9 @@ fn split(which: u32) bool {
 fn split_trees() {
     assert(split(VALID), "each side refuted with its own bound");
     assert(!split(1), "a bound of the other side");
-    assert(!split(2), "a child before its parent");
+    assert(!split(2), "a left child before its parent");
     assert(!split(3), "a split of a boolean");
+    assert(!split(4), "a right child before its parent");
 }
 
 // `y >= 3`, `y <= 3` and `x * y >= 3 * x + 1`: splits of `y` at 2 and 3 leave the middle leaf `y` 3 only,
@@ -146,8 +159,9 @@ fn fixed_product(which: u32) bool {
     row1(&mut st, -1, y, 3);
     row1(&mut st, 1, y, -3);
     let mut v = Vector::<LinTerm<B>>::new();
-    v.push(LinTerm::<B> { c: wide::<B>(-1), atom: p });
-    v.push(LinTerm::<B> { c: wide::<B>(3), atom: x });
+    let ge = which == 4 || which == 5;
+    v.push(LinTerm::<B> { c: wide::<B>(pick(ge, 1i64, -1)), atom: p });
+    v.push(LinTerm::<B> { c: wide::<B>(pick(ge, -3i64, 3)), atom: x });
     row(&mut st, &v, 1);
     let mut pf = Proof::<B>::new();
     pf.nodes.push(TreeNode::<B> { v: wide::<B>(2), atom: y, left: 1, right: 2, ms: 0, mn: 0, kind: N_SPLIT });
@@ -171,7 +185,12 @@ fn fixed_product(which: u32) bool {
     } else {
         p << 1 | o
     };
-    let _ = leaf2(&mut pf, mult(1, fi, RW_FIX_LE), mult(1, 2, RW_IN));
+    let kind = if which == 4 {
+        RW_FIX_GE
+    } else {
+        RW_FIX_LE
+    };
+    let _ = leaf2(&mut pf, mult(1, fi, kind), mult(1, 2, RW_IN));
     let _ = leaf2(&mut pf, mult(1, 2, RW_SPLIT_HI), mult(1, 1, RW_IN));
     end_tree(&mut pf, 0, 0);
     return accepts(&tm, &st, &pf);
@@ -183,6 +202,8 @@ fn products_of_fixed_operands() {
     assert(!fixed_product(1), "an operand the splits leave two values");
     assert(!fixed_product(2), "the operand the splits do not fix");
     assert(!fixed_product(3), "a term that is not a product");
+    assert(fixed_product(4), "RW_FIX_GE: `x * y >= 3 * x` refutes `x * y <= 3 * x - 1`");
+    assert(!fixed_product(5), "RW_FIX_LE in place of RW_FIX_GE does not cancel");
 }
 
 // `a <= c`, `b >= 0` and `a * b >= c * b + 1`: the product of the first two rows is `a * b - c * b <= 0`
@@ -465,4 +486,118 @@ fn seal_keeps_its_formulas() {
     assert(!kn.seal(&tm, &none, q), "a call with other formulas");
     kn.begin();
     assert(kn.seal(&tm, &none, q), "a new refutation");
+}
+
+// `RW_LO` (`lo - x <= 0`) and `RW_HI` (`x - hi <= 0`) for an unsigned 8-bit atom (`0 <= x <= 255`).
+fn type_bound(which: u32) bool {
+    let mut tm = Terms::<B>::new();
+    let x = tm.var(8, false);
+    let flag = tm.var(W_BOOL, false);
+    let mut st = Stated::<B>::new();
+    let hi = which == 1 || which == 3;
+    if hi {
+        // `x >= 256` (`-x + 256 <= 0`), refuted by `RW_HI` (`x - 255 <= 0`).
+        row1(&mut st, -1, x, pick(which == 3, 255i64, 256));
+    } else {
+        // `x <= -1` (`x + 1 <= 0`), refuted by `RW_LO` (`-x <= 0`).
+        row1(&mut st, 1, x, 1);
+    }
+    let mut pf = Proof::<B>::new();
+    let atom = pick(which == 2, flag, x);
+    let kind = if hi {
+        RW_HI
+    } else {
+        RW_LO
+    };
+    let n = leaf2(&mut pf, mult(1, atom, kind), mult(1, 0, RW_IN));
+    end_tree(&mut pf, n, 0);
+    return accepts(&tm, &st, &pf);
+}
+
+@test
+fn atom_type_bounds() {
+    assert(type_bound(VALID), "RW_LO refutes `u8 <= -1`");
+    assert(type_bound(1), "RW_HI refutes `u8 >= 256`");
+    assert(!type_bound(2), "RW_LO rejects a boolean atom");
+    assert(!type_bound(3), "RW_HI does not refute `u8 >= 255`");
+}
+
+// `RW_EQ_LE` (`a - b <= 0` from fact `a == b`) refutes `a >= b + 1` (`-a + b + 1 <= 0`).
+fn eq_le_row(which: u32) bool {
+    let mut tm = Terms::<B>::new();
+    let x = tm.var(32, false);
+    let y = tm.var(32, false);
+    let mut st = Stated::<B>::new();
+    st.eqs.push(x as u64 << 32 | y as u64);
+    let mut v = Vector::<LinTerm<B>>::new();
+    v.push(LinTerm::<B> { c: wide::<B>(-1), atom: x });
+    v.push(LinTerm::<B> { c: i128::one(), atom: y });
+    row(&mut st, &v, 1);
+    let mut pf = Proof::<B>::new();
+    pf.facts.push(Fact { a: x, b: y, p: 0, q: NONE, kind: F_IN });
+    let kind = if which == 1 {
+        RW_EQ_GE
+    } else {
+        RW_EQ_LE
+    };
+    let n = leaf2(&mut pf, mult(1, 0, RW_IN), mult(1, 0, kind));
+    end_tree(&mut pf, n, 1);
+    return accepts(&tm, &st, &pf);
+}
+
+// `F_TRANS` joins `x == y` and `y == z` into `x == z`, refuted against `z != x`.
+fn trans_fact(which: u32) bool {
+    let mut tm = Terms::<B>::new();
+    let x = tm.var(W_OTHER, false);
+    let y = tm.var(W_OTHER, false);
+    let z = tm.var(W_OTHER, false);
+    let w = tm.var(W_OTHER, false);
+    let mut st = Stated::<B>::new();
+    st.eqs.push(x as u64 << 32 | y as u64);
+    st.eqs.push(pick(which == 1, w, y) as u64 << 32 | z as u64);
+    st.neqs.push(z as u64 << 32 | x as u64);
+    let mut pf = Proof::<B>::new();
+    pf.facts.push(Fact { a: x, b: y, p: 0, q: NONE, kind: F_IN });
+    pf.facts.push(Fact { a: pick(which == 1, w, y), b: z, p: 1, q: NONE, kind: F_IN });
+    pf.facts.push(Fact { a: x, b: z, p: pick(which == 2, 2u32, 0), q: 1, kind: F_TRANS });
+    pf.end = X_NEQ;
+    pf.p = 2;
+    pf.q = 0;
+    return accepts(&tm, &st, &pf);
+}
+
+// `F_LIT` turns a stated boolean literal into `b == true` / `b == false`; joined with `b1 == b2` by
+// `F_TRANS` it yields `true == false` (`X_CONST`).
+fn lit_fact(which: u32) bool {
+    let mut tm = Terms::<B>::new();
+    let b1 = tm.var(W_BOOL, false);
+    let b2 = tm.var(W_BOOL, false);
+    let t = tm.boolean(true);
+    let f = tm.boolean(false);
+    let mut st = Stated::<B>::new();
+    st.eqs.push(b1 as u64 << 32 | b2 as u64);
+    st.lits.push(b1 as u64 << 1 | 1);
+    st.lits.push(b2 as u64 << 1 | 0);
+    let mut pf = Proof::<B>::new();
+    pf.facts.push(Fact { a: b1, b: pick(which == 1, f, t), p: pick(which == 2, 5u32, 0), q: NONE, kind: F_LIT });
+    pf.facts.push(Fact { a: b2, b: f, p: 1, q: NONE, kind: F_LIT });
+    pf.facts.push(Fact { a: b1, b: b2, p: 0, q: NONE, kind: F_IN });
+    pf.facts.push(Fact { a: t, b: b2, p: 0, q: 2, kind: F_TRANS });
+    pf.facts.push(Fact { a: t, b: f, p: 3, q: 1, kind: F_TRANS });
+    pf.end = X_CONST;
+    pf.p = 4;
+    pf.q = 0;
+    return accepts(&tm, &st, &pf);
+}
+
+@test
+fn eq_le_trans_and_lit_rules() {
+    assert(eq_le_row(VALID), "RW_EQ_LE cancels `-x + y + 1 <= 0`");
+    assert(!eq_le_row(1), "RW_EQ_GE has the opposite sign");
+    assert(trans_fact(VALID), "F_TRANS joins `x == y` and `y == z`");
+    assert(!trans_fact(1), "F_TRANS rejects facts with no shared term");
+    assert(!trans_fact(2), "F_TRANS rejects self/forward fact reference");
+    assert(lit_fact(VALID), "F_LIT joins boolean literals with their constants");
+    assert(!lit_fact(1), "F_LIT rejects wrong boolean polarity");
+    assert(!lit_fact(2), "F_LIT rejects out-of-range literal index");
 }

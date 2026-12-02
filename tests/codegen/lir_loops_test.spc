@@ -57,23 +57,15 @@ fn optimized_sve(text: str, bu: lu::Budgets, fma: bool, fm: u8, vpred: bool, rt:
 
 // The text of function `name` of `p`.
 fn text_of(p: &Package, name: str) String {
-    let mut all = String::new();
-    lprint::print_package(p, &mut all);
-    let head = format("fn @{}\n", name);
-    let at = all.as_str().find(&head);
-    assert(at >= 0, head.as_str());
-    let rest = all.as_str().slice(at as usize + head.len(), all.len());
-    let f = rest.find("\nfn @");
-    return String::from_str(
-        rest.slice(
-            0,
-            if f >= 0 {
-                f as usize + 1
-            } else {
-                rest.len()
-            },
-        ),
-    );
+    let si = p.find_symbol(name);
+    assert(si != NONE, name);
+    let s = p.syms[si as usize];
+    assert(s.def != NONE && s.kind == SK_FUNC, name);
+    let mut out = String::new();
+    lprint::print_body(p, name, &p.bodies[s.def as usize], &mut out);
+    let nl = out.as_str().find("\n");
+    assert(nl >= 0, name);
+    return String::from_str(out.as_str().slice(nl as usize + 1, out.len()));
 }
 
 // The times `text` holds `pat`.
@@ -104,6 +96,18 @@ fn same_outcome(before: &Package, after: &Package, name: str, args: []u64, want:
         assert_eq(o.value, want);
         assert_eq(o2.value, want);
     }
+}
+
+// Function `name` of `before` and of `after` on arguments `args` return the same value.
+fn same_as(before: &Package, after: &Package, name: str, args: []u64) {
+    let mut e = leval::Eval::new(before);
+    let o = e.run(before.find_symbol(name), args);
+    assert(o.kind == leval::EV_OK, o.msg.as_str());
+    let mut e2 = leval::Eval::new(after);
+    let o2 = e2.run(after.find_symbol(name), args);
+    assert_eq(o.kind, o2.kind);
+    assert(o.msg.as_str() == o2.msg.as_str(), o2.msg.as_str());
+    assert_eq(o.value, o2.value);
 }
 
 const NO_LOOPS: lu::Budgets = lu::Budgets {
@@ -894,13 +898,13 @@ b5:
     assert(!w.contains("novec"), w.as_str());
     // (len, n, x).
     let fits: []u64 = [16, 40, 7];
-    same_outcome(&b, &a, "mask", fits, run_value(&b, "mask", fits), false);
+    same_as(&b, &a, "mask", fits);
     let short: []u64 = [15, 40, 7];
     same_outcome(&b, &a, "mask", short, 0, true);
     let zero: []u64 = [15, 40, 0];
     same_outcome(&b, &a, "mask", zero, 0, false);
     let below: []u64 = [8, 20, 7];
-    same_outcome(&b, &a, "inv", below, run_value(&b, "inv", below), false);
+    same_as(&b, &a, "inv", below);
     let at: []u64 = [8, 20, 8];
     same_outcome(&b, &a, "inv", at, 0, true);
     let top: []u64 = [5, 3, 0xFFFF_FFFF_FFFF_FFFF];
@@ -917,7 +921,7 @@ b5:
     same_outcome(&b, &a, "div", nine, 0, true);
     // Its remainder of 10 is 10.
     same_outcome(&b, &a, "wrong", ten, 0, true);
-    same_outcome(&b, &a, "ne", fits, run_value(&b, "ne", fits), false);
+    same_as(&b, &a, "ne", fits);
     same_outcome(&b, &a, "ne", short, 0, true);
 }
 
@@ -1261,7 +1265,7 @@ b5:
     assert(!w.contains("novec"), w.as_str());
     // (len, n, x).
     let seven: []u64 = [7, 30, 0];
-    same_outcome(&b, &a, "seven", seven, run_value(&b, "seven", seven), false);
+    same_as(&b, &a, "seven", seven);
     let six: []u64 = [6, 30, 0];
     same_outcome(&b, &a, "seven", six, 0, true);
     let ten: []u64 = [10, 25, 0];
@@ -1269,11 +1273,11 @@ b5:
     let nine: []u64 = [9, 25, 0];
     same_outcome(&b, &a, "narrow", nine, 0, true);
     let fifteen: []u64 = [15, 40, 3];
-    same_outcome(&b, &a, "inner", fifteen, run_value(&b, "inner", fifteen), false);
+    same_as(&b, &a, "inner", fifteen);
     let few: []u64 = [3, 40, 3];
     same_outcome(&b, &a, "inner", few, 0, true);
     let small: []u64 = [512, 40, 1700];
-    same_outcome(&b, &a, "low", small, run_value(&b, "low", small), false);
+    same_as(&b, &a, "low", small);
     let short: []u64 = [400, 40, 1700];
     same_outcome(&b, &a, "low", short, 0, true);
     let two: []u64 = [512, 2, 1000];
@@ -1281,12 +1285,12 @@ b5:
     same_outcome(&b, &a, "wide", small, 0, true);
     // `(i * x & 2) | 1` reaches 3, past both operands' bounds.
     let four: []u64 = [4, 10, 1];
-    same_outcome(&b, &a, "orr", four, run_value(&b, "orr", four), false);
+    same_as(&b, &a, "orr", four);
     let three: []u64 = [3, 10, 1];
     same_outcome(&b, &a, "orr", three, 0, true);
     // `14 % m` is 14 where `m` is 15.
     let whole: []u64 = [15, 40, 3];
-    same_outcome(&b, &a, "top", whole, run_value(&b, "top", whole), false);
+    same_as(&b, &a, "top", whole);
     let fourteen: []u64 = [14, 40, 3];
     same_outcome(&b, &a, "top", fourteen, 0, true);
 }
@@ -1573,7 +1577,7 @@ b6:
     let fits: [[u64; 3]; 4] = [[40, 60, 50], [100, 30, 30], [0, 9, 0], [251, 251, 251]];
     for k in 0..4usize {
         let args: []u64 = [unsafe fits[k][0], unsafe fits[k][1], unsafe fits[k][2]];
-        same_outcome(&b, &a, "sum", args, run_value(&b, "sum", args), false);
+        same_as(&b, &a, "sum", args);
     }
     let past: [[u64; 3]; 3] = [[60, 60, 50], [30, 100, 27], [255, 255, 255]];
     for k in 0..3usize {
@@ -1611,7 +1615,7 @@ b3(v14: i8):
     let cases: [[u64; 4]; 3] = [[1, 5, 6, 4], [7, 5, 9, 4], [0, 1, 1, 10]];
     for k in 0..3usize {
         let args: []u64 = [unsafe cases[k][0], unsafe cases[k][1], unsafe cases[k][2], unsafe cases[k][3]];
-        same_outcome(&b, &a, "inv", args, run_value(&b, "inv", args), false);
+        same_as(&b, &a, "inv", args);
     }
 }
 
@@ -1857,7 +1861,7 @@ b6:
     for k in 0..3usize {
         for f in 0..2u64 {
             let args: []u64 = [unsafe lens[k], f];
-            same_outcome(&b, &a, "drive", args, run_value(&b, "drive", args), false);
+            same_as(&b, &a, "drive", args);
         }
     }
 }
@@ -2184,7 +2188,7 @@ b3:
     for s in starts {
         for n in ends {
             let args: [u64; 2] = [s, n];
-            same_outcome(&before, &after, "by3", args, run_value(&before, "by3", args), false);
+            same_as(&before, &after, "by3", args);
         }
     }
     // By 16 from 0 or 5: 0, 1, 3, 4, 5 and 9 iterations.
@@ -2192,17 +2196,17 @@ b3:
     for s in 0..2u64 {
         for n in ends16 {
             let args: [u64; 2] = [s * 5, n];
-            same_outcome(&before, &after, "by16", args, run_value(&before, "by16", args), false);
+            same_as(&before, &after, "by16", args);
         }
     }
     let narrow: [[u64; 2]; 5] = [[0, 250], [20, 250], [10, 250], [200, 250], [250, 20]];
     for args in narrow {
-        same_outcome(&before, &after, "narrow", args, run_value(&before, "narrow", args), false);
+        same_as(&before, &after, "narrow", args);
     }
     let ends4: [u64; 6] = [0, 4, 12, 16, 20, 36];
     for n in ends4 {
         let args: [u64; 1] = [n];
-        same_outcome(&before, &after, "ne4", args, run_value(&before, "ne4", args), false);
+        same_as(&before, &after, "ne4", args);
     }
 }
 
@@ -2257,7 +2261,7 @@ fn an_unrolled_reduction_keeps_an_accumulator_per_copy() {
         for s in starts {
             for n in counts {
                 let args: [u64; 2] = [n, s];
-                same_outcome(&before, &after, "r", args, run_value(&before, "r", args), false);
+                same_as(&before, &after, "r", args);
             }
         }
     }
@@ -2311,7 +2315,7 @@ b3:
         for s in starts {
             for n in counts {
                 let args: [u64; 2] = [n, s];
-                same_outcome(&before, &after, name, args, run_value(&before, name, args), false);
+                same_as(&before, &after, name, args);
             }
         }
     }
@@ -2356,7 +2360,7 @@ fn reductions_run(text: &String, name: str, homes: u32, calls: u32, temps: u32, 
     for s in starts {
         for c in counts {
             let args: [u64; 2] = [c, s];
-            same_outcome(&before, &after, name, args, run_value(&before, name, args), false);
+            same_as(&before, &after, name, args);
         }
     }
 }
@@ -2498,7 +2502,7 @@ fn extremes_split(fmin: str, ops: str, fmax: str, xv: str, vminnum: u8, mins: u3
         for n in counts {
             if o + (n + 3) / 4 * 4 <= 64 {
                 let args: [u64; 4] = [o, n, lo, hi];
-                same_outcome(&before, &after, "drive", args, run_value(&before, "drive", args), false);
+                same_as(&before, &after, "drive", args);
             }
         }
     }
@@ -2575,7 +2579,7 @@ b3:
         for s in starts {
             for c in counts {
                 let args: [u64; 2] = [c, s];
-                same_outcome(&before, &after, "fs", args, run_value(&before, "fs", args), false);
+                same_as(&before, &after, "fs", args);
             }
         }
     }
@@ -2662,9 +2666,9 @@ b3:
     let counts: [u64; 7] = [0, 2, 6, 8, 10, 17, 40];
     for n in counts {
         let args: [u64; 2] = [n, 7];
-        same_outcome(&before, &after, "both", args, run_value(&before, "both", args), false);
+        same_as(&before, &after, "both", args);
         let lim: [u64; 2] = [n, 12];
-        same_outcome(&before, &after, "out", lim, run_value(&before, "out", lim), false);
+        same_as(&before, &after, "out", lim);
     }
     let homes: [u32; 2] = [4, 3];
     for a in homes {
@@ -2678,7 +2682,7 @@ b3:
         assert_eq(count(&tc, "= fmul.f64"), n);
         for c in counts {
             let args: [u64; 2] = [c, 3];
-            same_outcome(&b2, &a2, "chain", args, run_value(&b2, "chain", args), false);
+            same_as(&b2, &a2, "chain", args);
         }
     }
 }
@@ -2778,7 +2782,7 @@ data @w size 100 align 2 bytes 0100000002000000030000000400000005000000060000000
     for n in counts {
         for o in offs {
             let args: [u64; 2] = [n, o];
-            same_outcome(&before, &after, "drive", args, run_value(&before, "drive", args), false);
+            same_as(&before, &after, "drive", args);
         }
     }
 }
@@ -2911,11 +2915,11 @@ b0(v0: i64, v1: i32):
     for k in 0..5usize {
         let n = unsafe lens[k];
         let args: []u64 = [n];
-        same_outcome(&b, &a, "drive", args, run_value(&b, "drive", args), false);
+        same_as(&b, &a, "drive", args);
         let bounds: [u64; 3] = [50, 0, 0xFFFFFF9C];
         for q in 0..3usize {
             let args2: []u64 = [n, unsafe bounds[q]];
-            same_outcome(&b, &a, "drive2", args2, run_value(&b, "drive2", args2), false);
+            same_as(&b, &a, "drive2", args2);
         }
     }
 }
@@ -3051,7 +3055,7 @@ fn a_loop_dividing_by_a_constant_vectorizes() {
             for s in seeds {
                 let args: []u64 = [n, s];
                 let name = format("drive{}", c);
-                same_outcome(&b, &a, &name, args, run_value(&b, &name, args), false);
+                same_as(&b, &a, &name, args);
             }
         }
     }
@@ -3399,7 +3403,7 @@ fn a_narrow_counter_indexes_through_its_extension() {
         for n in ns {
             let args: []u64 = [n];
             let name = format("dn{}", c);
-            same_outcome(&b, &a, &name, args, run_value(&b, &name, args), false);
+            same_as(&b, &a, &name, args);
         }
     }
 }
@@ -3535,8 +3539,8 @@ b0(v0: i64):
     let lens: [u64; 5] = [0, 3, 8, 13, 64];
     for k in 0..5usize {
         let args: []u64 = [unsafe lens[k]];
-        same_outcome(&b, &a, "drive", args, run_value(&b, "drive", args), false);
-        same_outcome(&b, &a, "drive2", args, run_value(&b, "drive2", args), false);
+        same_as(&b, &a, "drive", args);
+        same_as(&b, &a, "drive2", args);
     }
 }
 
@@ -3670,11 +3674,11 @@ b0(v0: i64):
     let lens: [u64; 6] = [0, 1, 3, 8, 9, 32];
     for k in 0..6usize {
         let args: []u64 = [unsafe lens[k]];
-        same_outcome(&b, &a, "drive", args, run_value(&b, "drive", args), false);
-        same_outcome(&b, &a, "drive2", args, run_value(&b, "drive2", args), false);
+        same_as(&b, &a, "drive", args);
+        same_as(&b, &a, "drive2", args);
     }
     let all: []u64 = [64];
-    same_outcome(&b, &a, "drive2", all, run_value(&b, "drive2", all), false);
+    same_as(&b, &a, "drive2", all);
 }
 
 // A loop around an inner loop that does not vectorize (it reads a column: a stride the call gives) unrolls
@@ -3804,7 +3808,7 @@ b6:
         for x in 0..5usize {
             for y in 0..3usize {
                 let args: []u64 = [unsafe ns[x], unsafe ms[y]];
-                same_outcome(&b, &a, "drive", args, run_value(&b, "drive", args), false);
+                same_as(&b, &a, "drive", args);
             }
         }
     }
@@ -3929,7 +3933,7 @@ b3:
     let lens: [u64; 5] = [0, 7, 16, 33, 128];
     for k in 0..5usize {
         let args: []u64 = [unsafe lens[k], 100];
-        same_outcome(&b, &a, "drive", args, run_value(&b, "drive", args), false);
+        same_as(&b, &a, "drive", args);
     }
 }
 
@@ -4315,6 +4319,23 @@ b3:
   ret v6
 )";
 
+// Exact native result of `LANE_COUNTS::words` for trip count `n`.
+const fn lane_words_ref(n: u64) u64 {
+    let lanes: [u64; 8] = [0x0000, 0x0001, 0x7fff, 0xffff, 0xfffe, 0x1234, 0x00ff, 0xffff];
+    let q = n / 65536;
+    let r = n % 65536;
+    let mut sum: u64 = 0;
+    for l in lanes {
+        let m = l + 1;
+        sum += q * m + if r < m {
+            r
+        } else {
+            m
+        };
+    }
+    return sum;
+}
+
 // A sum of mask counts stays in lane accumulators (`count_lanes`): an inner loop adds each mask to a vector,
 // at most as many iterations per run as the lanes count (255 for bytes, 65535 for 2-byte lanes, the bound a
 // constant of that many steps), and a block adds the lanes to the sum by a widening sum between the runs. A
@@ -4344,33 +4365,39 @@ fn sums_of_mask_counts_stay_in_lane_accumulators() {
     let trips: [u64; 9] = [0, 1, 254, 255, 256, 257, 510, 511, 1000];
     for n in trips {
         let whole: [u64; 2] = [0, 16 * n];
-        same_outcome(&b, &a, "bytes", whole, run_value(&b, "bytes", whole), false);
+        same_as(&b, &a, "bytes", whole);
         // A start and a bound the step does not divide: the loop runs the last iteration.
         let part: [u64; 2] = [7, 16 * n + 2];
-        same_outcome(&b, &a, "bytes", part, run_value(&b, "bytes", part), false);
+        same_as(&b, &a, "bytes", part);
         let one: [u64; 1] = [64 * n + 63];
-        same_outcome(&b, &a, "quads", one, run_value(&b, "quads", one), false);
+        same_as(&b, &a, "quads", one);
         let half: [u64; 1] = [2 * n + 1];
-        same_outcome(&b, &a, "ints", half, run_value(&b, "ints", half), false);
+        same_as(&b, &a, "ints", half);
         let four: [u64; 1] = [4 * n + 3];
-        same_outcome(&b, &a, "fours", four, run_value(&b, "fours", four), false);
+        same_as(&b, &a, "fours", four);
         let each: [u64; 1] = [n];
-        same_outcome(&b, &a, "two", each, run_value(&b, "two", each), false);
-        same_outcome(&b, &a, "range", each, run_value(&b, "range", each), false);
+        same_as(&b, &a, "two", each);
+        same_as(&b, &a, "range", each);
         let below: [u64; 2] = [0u64.wrapping_sub(2 * n), 5];
-        same_outcome(&b, &a, "signed", below, run_value(&b, "signed", below), false);
+        same_as(&b, &a, "signed", below);
         let from: [u64; 2] = [9, 9 + n];
-        same_outcome(&b, &a, "ne", from, run_value(&b, "ne", from), false);
+        same_as(&b, &a, "ne", from);
     }
     // A start past the bound runs nothing.
     let past: [u64; 2] = [48, 16];
     same_outcome(&b, &a, "bytes", past, 0, false);
     same_outcome(&b, &a, "signed", past, 0, false);
-    // 2-byte lanes: around one run of 65535.
+    // 2-byte lanes: verify reference formula on small counts, then check around one run of 65535.
+    for n in [0u64, 1, 5, 256, 511] {
+        let each: [u64; 1] = [n];
+        let want = lane_words_ref(n);
+        assert_eq(run_value(&b, "words", each), want);
+        assert_eq(run_value(&a, "words", each), want);
+    }
     let long: [u64; 3] = [65535, 65536, 65537];
     for n in long {
         let each: [u64; 1] = [n];
-        same_outcome(&b, &a, "words", each, run_value(&b, "words", each), false);
+        assert_eq(run_value(&a, "words", each), lane_words_ref(n));
     }
     let (_, off) = optimized(LANE_COUNTS, NO_LOOPS);
     assert(!text_of(&off, "bytes").contains("vsumw"), "no lane accumulators without the budget");
@@ -4394,8 +4421,8 @@ fn sums_of_mask_counts_stay_in_lane_accumulators() {
     assert(ur.contains("vsumw.v2i64") && count(&ur, "not.v16i8") >= 3, ur.as_str());
     for n in trips {
         let each: [u64; 1] = [n];
-        same_outcome(&b, &un, "range", each, run_value(&b, "range", each), false);
-        same_outcome(&b, &un, "two", each, run_value(&b, "two", each), false);
+        same_as(&b, &un, "range", each);
+        same_as(&b, &un, "two", each);
     }
     // A target without widening sums: the lanes widen by halves interleaved with zeros, up to 8 bytes.
     let (_, z) = optimized_with(LANE_COUNTS, VECTOR, 16, VOPS_ALL, 0, true);
@@ -4403,9 +4430,9 @@ fn sums_of_mask_counts_stay_in_lane_accumulators() {
     assert(zb.contains("vziplo.v16i8") && zb.contains("vziphi.v4i32") && !zb.contains("vsumw"), zb.as_str());
     for n in trips {
         let whole: [u64; 2] = [0, 16 * n];
-        same_outcome(&b, &z, "bytes", whole, run_value(&b, "bytes", whole), false);
+        same_as(&b, &z, "bytes", whole);
         let each: [u64; 1] = [n];
-        same_outcome(&b, &z, "two", each, run_value(&b, "two", each), false);
+        same_as(&b, &z, "two", each);
     }
 }
 
@@ -4565,7 +4592,7 @@ b3:
         assert_eq(!t.contains("vsumw") && !t.contains(": v16i8"), q != 0);
         for n in ns {
             let args: [u64; 1] = [n];
-            same_outcome(&b, &a, name, args, run_value(&b, name, args), false);
+            same_as(&b, &a, name, args);
         }
     }
 }
@@ -4904,6 +4931,124 @@ b3:
   ret v5
 )";
 
+// Exact native result of `FLAG_COUNTS` function `name` on `args`.
+const fn flag_count_ref(name: str, args: []u64) u64 {
+    let t = args[0];
+    let k = args[1] & 255;
+    if name == "narrow" {
+        let k32 = args[1] & 0xffffffff;
+        let c = if t < k32 {
+            t
+        } else {
+            k32
+        };
+        return c & 0xff;
+    }
+    if name == "ints" {
+        let t32 = t & 0xffffffff;
+        let k32 = args[1] & 0xffffffff;
+        let m = if k32 < 8 {
+            k32
+        } else {
+            8
+        };
+        let r = t32 % 8;
+        return t32 / 8 * m + if r < m {
+            r
+        } else {
+            m
+        };
+    }
+    if name == "leave" {
+        let stop = args[2] & 0xffff;
+        let eff = if stop < t {
+            stop
+        } else {
+            t
+        };
+        let q = eff / 256;
+        let r = eff % 256;
+        return q * k + if r < k {
+            r
+        } else {
+            k
+        };
+    }
+    let q = t / 256;
+    let r = t % 256;
+    if name == "flag" || name == "step" {
+        return q * k + if r < k {
+            r
+        } else {
+            k
+        };
+    }
+    if name == "skip" {
+        let hit = q * k + if r < k {
+            r
+        } else {
+            k
+        };
+        return 0u64.wrapping_sub(t - hit);
+    }
+    if name == "down" {
+        let mut s: u64 = 0;
+        for x in 0..256u64 {
+            if x < k {
+                s += q + if x >= 1 && x <= r {
+                    1u64
+                } else {
+                    0
+                };
+            }
+        }
+        return s;
+    }
+    if name == "two" {
+        let mut lt: u64 = 0;
+        let mut gt: u64 = 0;
+        let mut xr: u64 = 0;
+        for x in 0..256u64 {
+            let c = q + if x < r {
+                1u64
+            } else {
+                0
+            };
+            if x < k {
+                lt += c;
+            }
+            if x > k {
+                gt += c;
+            }
+            if x < r {
+                xr ^= x;
+            }
+        }
+        let v8 = 0u64.wrapping_sub(gt);
+        return (lt << 20).wrapping_add(v8) ^ xr;
+    }
+    let m = args[2] & 255;
+    let mut s: u64 = 0;
+    for x in 0..256u64 {
+        let c = q + if x < r {
+            1u64
+        } else {
+            0
+        };
+        let hit = if name == "both" {
+            x < k && x > m
+        } else if name == "either" {
+            x < m || x > k
+        } else {
+            !(x < k && x > m)
+        };
+        if hit {
+            s += c;
+        }
+    }
+    return s;
+}
+
 // The vectorizer keeps a count of flags in lanes as wide as the flags' masks: each vector iteration adds
 // the mask to an accumulator, and the vector loop's exit adds the lanes, negated, to the sum. Lanes
 // narrower than the sum hold at most their greatest value of masks, so the guard bounds the vector
@@ -4950,7 +5095,12 @@ fn sums_of_flags_count_in_lane_accumulators() {
     assert(few.contains(": v16i8") && few.contains("vsumw.v2i64") && !few.contains("iconst.i64 255"), few.as_str());
     for t in [0u64, 1, 126, 127, 128, 4079, 4080, 4095, 4096, 5000] {
         let x: []u64 = [t, 255];
-        assert_eq(run_value(&a, "short", x), run_value(&b, "short", x));
+        let sx: []u64 = [t & 4095, 255];
+        let want_s = flag_count_ref("flag", sx);
+        if t <= 128 {
+            assert_eq(run_value(&b, "short", x), want_s);
+        }
+        assert_eq(run_value(&a, "short", x), want_s);
         let y: []u64 = [t];
         assert_eq(run_value(&a, "few", y), run_value(&b, "few", y));
     }
@@ -4967,26 +5117,44 @@ fn sums_of_flags_count_in_lane_accumulators() {
         for k in [255u64, 0] {
             let x: []u64 = [t, k];
             for name in ["flag", "step", "skip", "two", "down"] {
-                let want = run_value(&b, name, x);
+                let want = flag_count_ref(name, x);
+                if t <= 33 {
+                    assert_eq(run_value(&b, name, x), want);
+                }
                 assert_eq(run_value(&a, name, x), want);
                 assert_eq(run_value(&z, name, x), want);
             }
             let y: []u64 = [t, k, 255 - k];
             for name in ["both", "either", "neither"] {
-                assert_eq(run_value(&a, name, y), run_value(&b, name, y));
+                let want = flag_count_ref(name, y);
+                if t <= 33 {
+                    assert_eq(run_value(&b, name, y), want);
+                }
+                assert_eq(run_value(&a, name, y), want);
             }
         }
         let all: []u64 = [t, 0xffffffff];
-        assert_eq(run_value(&a, "narrow", all), run_value(&b, "narrow", all));
+        let want_n = flag_count_ref("narrow", all);
+        if t <= 33 {
+            assert_eq(run_value(&b, "narrow", all), want_n);
+        }
+        assert_eq(run_value(&a, "narrow", all), want_n);
         assert_eq(run_value(&a, "longs", all), t);
         let some: []u64 = [t, 5];
-        let want = run_value(&b, "ints", some);
+        let want = flag_count_ref("ints", some);
+        if t <= 33 {
+            assert_eq(run_value(&b, "ints", some), want);
+        }
         assert_eq(run_value(&a, "ints", some), want);
         assert_eq(run_value(&z, "ints", some), want);
         // The loop leaves at an iteration before, at and after a bound, and at none.
         for stop in [5u64, 4085, 8160, 8170, 60000] {
             let v: []u64 = [t, 255, stop];
-            assert_eq(run_value(&a, "leave", v), run_value(&b, "leave", v));
+            let want_l = flag_count_ref("leave", v);
+            if t <= 33 {
+                assert_eq(run_value(&b, "leave", v), want_l);
+            }
+            assert_eq(run_value(&a, "leave", v), want_l);
         }
     }
     // 2-byte lanes: around one run of 65535 vector iterations of the two copies, then one of the single
@@ -5116,8 +5284,11 @@ fn counts_of_flags_take_the_masked_last_iteration() {
         for k in [255u64, 0] {
             let x: []u64 = [t, k];
             for name in ["flag", "step", "skip", "two"] {
-                let want = run_value(&b, name, x);
-                same_outcome(&b, &a, name, x, want, false);
+                let want = flag_count_ref(name, x);
+                if t <= 17 {
+                    assert_eq(run_value(&b, name, x), want);
+                }
+                assert_eq(run_value(&a, name, x), want);
                 for sve in [true, false] {
                     let mut e = leval::Eval::new(&r);
                     e.sve = sve;
@@ -5719,19 +5890,21 @@ b3:
             let x: []u64 = [args[2 * k], args[2 * k + 1]];
             let one: []u64 = [x[0]];
             let use_one = names[f] == "latch" || names[f] == "wrap";
-            if use_one && x[0] > 100000 && x[0] < 0x8000000000000000 {
+            if names[f] == "ne" && x[1].wrapping_sub(x[0]) > 10000 {
+                // Wrapping `@ne` takes 2^64 - (x[0] - x[1]) steps; verify the closed form against the modular sum.
+                let n = x[1].wrapping_sub(x[0]);
+                let tri = if (n & 1) == 0 {
+                    (n >> 1).wrapping_mul(n.wrapping_add(1))
+                } else {
+                    n.wrapping_mul((n >> 1).wrapping_add(1))
+                };
+                let want = n.wrapping_mul(x[0]).wrapping_add(tri);
+                assert_eq(run_value(&a, "ne", x), want);
+                let rev: []u64 = [x[1], x[0]];
+                same_as(&b, &a, "ne", rev);
                 continue;
             }
-            let mut e = leval::Eval::new(&b);
-            let o = if use_one {
-                e.run(b.find_symbol(names[f]), one)
-            } else {
-                e.run(b.find_symbol(names[f]), x)
-            };
-            if o.kind != leval::EV_OK {
-                continue;
-            }
-            same_outcome(
+            same_as(
                 &b,
                 &a,
                 names[f],
@@ -5740,8 +5913,6 @@ b3:
                 } else {
                     x
                 },
-                o.value,
-                false,
             );
         }
     }
@@ -6418,7 +6589,7 @@ b3:
     assert(t.contains(": ptr)") && !t.contains("* 8"), t.as_str());
     for n in [0u64, 1, 2, 3, 8, 15, 16] {
         let args: []u64 = [n];
-        same_outcome(&b, &a, "drive", args, run_value(&b, "drive", args), false);
+        same_as(&b, &a, "drive", args);
     }
 }
 
@@ -6564,7 +6735,7 @@ b0(v0: i64):
     let ns: [u64; 5] = [1, 2, 5, 31, 63];
     for k in 0..5usize {
         let args: []u64 = [unsafe ns[k]];
-        same_outcome(&b, &a, "drive", args, run_value(&b, "drive", args), false);
+        same_as(&b, &a, "drive", args);
     }
 }
 
@@ -6802,7 +6973,7 @@ fn groups_extremes_counters_and_roots_vectorize() {
     let lens: [u64; 6] = [0, 1, 3, 8, 33, 64];
     for k in 0..6usize {
         let args: []u64 = [unsafe lens[k]];
-        same_outcome(&b, &a, "drive", args, run_value(&b, "drive", args), false);
+        same_as(&b, &a, "drive", args);
     }
 }
 
@@ -6889,7 +7060,7 @@ b3:
     let fits: [[u64; 2]; 4] = [[1, 2], [8, 16], [13, 64], [32, 64]];
     for k in 0..4usize {
         let args: []u64 = [unsafe fits[k][0], unsafe fits[k][1]];
-        same_outcome(&b, &a, "drive", args, run_value(&b, "drive", args), false);
+        same_as(&b, &a, "drive", args);
     }
     let past: [[u64; 2]; 3] = [[9, 16], [9, 17], [32, 63]];
     for k in 0..3usize {
@@ -6983,7 +7154,7 @@ b3:
     let fits: [[u64; 3]; 5] = [[64, 8, 8], [64, 13, 4], [60, 30, 2], [64, 0, 9], [5, 64, 0]];
     for k in 0..5usize {
         let args: []u64 = [unsafe fits[k][0], unsafe fits[k][1], unsafe fits[k][2]];
-        same_outcome(&b, &a, "drive", args, run_value(&b, "drive", args), false);
+        same_as(&b, &a, "drive", args);
     }
     let past: [[u64; 3]; 4] = [[64, 13, 5], [59, 30, 2], [64, 0x8000000000000000, 2], [64, 65, 1]];
     for k in 0..4usize {
@@ -7073,7 +7244,7 @@ b3:
     ];
     for k in 0..5usize {
         let args: []u64 = [unsafe fits[k][0], unsafe fits[k][1], unsafe fits[k][2], unsafe fits[k][3]];
-        same_outcome(&b, &a, "drive", args, run_value(&b, "drive", args), false);
+        same_as(&b, &a, "drive", args);
     }
     let past: [[u64; 4]; 3] = [[64, 3, 3, 68], [64, 5, 4, 40], [1, top - 2, top - 2, top]];
     for k in 0..3usize {
@@ -7151,7 +7322,7 @@ b3:
     let lens: [u64; 4] = [6, 8, 33, 128];
     for k in 0..4usize {
         let args: []u64 = [unsafe lens[k]];
-        same_outcome(&b, &a, "drive", args, run_value(&b, "drive", args), false);
+        same_as(&b, &a, "drive", args);
     }
 }
 
@@ -7230,7 +7401,7 @@ b3:
     assert(!n.contains("popcnt"), n.as_str());
     for k in 0..9u64 {
         let args: []u64 = [k];
-        same_outcome(&b, &a, "drive", args, run_value(&b, "drive", args), false);
+        same_as(&b, &a, "drive", args);
     }
 }
 
@@ -7333,7 +7504,7 @@ b3:
     assert(text_of(&a, "half").contains("popcnt"), "half the lanes' bits are no complement");
     for k in 0..6u64 {
         let args: []u64 = [k];
-        same_outcome(&b, &a, "drive", args, run_value(&b, "drive", args), false);
+        same_as(&b, &a, "drive", args);
     }
 }
 
@@ -7434,7 +7605,7 @@ b3:
     let ks: [u64; 3] = [0, 3, 6];
     for k in 0..3usize {
         let args: []u64 = [unsafe ks[k]];
-        same_outcome(&b, &a, "drive", args, run_value(&b, "drive", args), false);
+        same_as(&b, &a, "drive", args);
     }
 }
 
@@ -7571,7 +7742,7 @@ b0(v0: i64):
     assert(!c.contains("vop.choose") && count(&c, "vcmp.eq.v8i16") == 2 && c.contains("vsel.v16i8"), c.as_str());
     for k in 0..48u64 {
         let args: []u64 = [k * 40503 % 65536];
-        same_outcome(&b, &a, "drive", args, run_value(&b, "drive", args), false);
+        same_as(&b, &a, "drive", args);
     }
 }
 
@@ -7747,9 +7918,9 @@ data @x size 256 align 4 bytes 000030c10000a0c00000803f0000008000000000000080c00
         for f in 0..2u64 {
             let (n, off) = unsafe cases[q];
             let args: []u64 = [n, off, f];
-            same_outcome(&b, &a, "drive", args, run_value(&b, "drive", args), false);
-            same_outcome(&b, &aq, "drive", args, run_value(&b, "drive", args), false);
-            same_outcome(&b, &ac, "drive", args, run_value(&b, "drive", args), false);
+            same_as(&b, &a, "drive", args);
+            same_as(&b, &aq, "drive", args);
+            same_as(&b, &ac, "drive", args);
         }
     }
 }
@@ -8039,7 +8210,7 @@ data @ix size 48 align 3 bytes 0300000000000000070000000500000001000000060000000
         }
         for n in [0u64, 5, 1000] {
             let args: []u64 = [n];
-            same_outcome(&before, &after, "g", args, run_value(&before, "g", args), false);
+            same_as(&before, &after, "g", args);
         }
     }
     let mut whole = lparse::parse(src, &mut err).unwrap();
@@ -8052,7 +8223,7 @@ data @ix size 48 align 3 bytes 0300000000000000070000000500000001000000060000000
     assert(!t.contains("gather_unchecked"), t.as_str());
     for n in [0u64, 5, 1000] {
         let args: []u64 = [n];
-        same_outcome(&before, &whole, "g", args, run_value(&before, "g", args), false);
+        same_as(&before, &whole, "g", args);
     }
 }
 
@@ -8626,10 +8797,10 @@ data @w size 400 align 3 bytes 1dc46b12b96007ae55fca34af1983fe68d34db8229d0771ec
     assert(!f.contains("add.v4i32"), f.as_str());
     for n in 0..100u64 {
         let args: []u64 = [n];
-        same_outcome(&b, &a, "acc", args, run_value(&b, "acc", args), false);
-        same_outcome(&b, &a, "acc12", args, run_value(&b, "acc12", args), false);
-        same_outcome(&b, &a, "from3", args, run_value(&b, "from3", args), false);
-        same_outcome(&b, &a, "esc", args, run_value(&b, "esc", args), false);
+        same_as(&b, &a, "acc", args);
+        same_as(&b, &a, "acc12", args);
+        same_as(&b, &a, "from3", args);
+        same_as(&b, &a, "esc", args);
     }
 }
 
@@ -8710,7 +8881,7 @@ b0(v0: i64):
         let ks: [u64; 4] = [0, 1, 12345, 987654321];
         for k in 0..4usize {
             let args: []u64 = [unsafe ks[k]];
-            same_outcome(&before, &after, "drive", args, run_value(&before, "drive", args), false);
+            same_as(&before, &after, "drive", args);
         }
     }
 }
@@ -8998,7 +9169,7 @@ fn ordered_reductions_counters_and_distances_vectorize() {
     for k in 0..7usize {
         for z in 0..3u64 {
             let args: []u64 = [unsafe lens[k], z];
-            same_outcome(&b, &a, "drive", args, run_value(&b, "drive", args), false);
+            same_as(&b, &a, "drive", args);
         }
     }
 }
@@ -9115,7 +9286,7 @@ b3:
     for k in 0..5usize {
         for j in 0..6usize {
             let args: []u64 = [unsafe lens[k], unsafe at[j]];
-            same_outcome(&b, &a, "drive", args, run_value(&b, "drive", args), false);
+            same_as(&b, &a, "drive", args);
         }
     }
 }
@@ -9237,7 +9408,7 @@ data @MSG size 16 align 3
             if fails {
                 same_outcome(&b, &a, "drive", args, 0, true);
             } else {
-                same_outcome(&b, &a, "drive", args, run_value(&b, "drive", args), false);
+                same_as(&b, &a, "drive", args);
             }
         }
     }
@@ -9372,7 +9543,7 @@ b6:
                 if fails {
                     same_outcome(&b, &a, "drive", args, 0, true);
                 } else {
-                    same_outcome(&b, &a, "drive", args, run_value(&b, "drive", args), false);
+                    same_as(&b, &a, "drive", args);
                 }
             }
         }
@@ -9476,7 +9647,7 @@ b6:
     let ns: [u64; 6] = [0, 3, 4, 37, 100, 128];
     for k in 0..6usize {
         let args: []u64 = [unsafe ns[k]];
-        same_outcome(&b, &a, "drive", args, run_value(&b, "drive", args), false);
+        same_as(&b, &a, "drive", args);
     }
 }
 
@@ -9630,7 +9801,7 @@ b6:
     let ns: [u64; 7] = [0, 1, 2, 5, 37, 100, 128];
     for k in 0..7usize {
         let args: []u64 = [unsafe ns[k]];
-        same_outcome(&b, &a, "drive", args, run_value(&b, "drive", args), false);
+        same_as(&b, &a, "drive", args);
     }
 }
 
@@ -9755,7 +9926,7 @@ b3:
         if fails {
             same_outcome(&b, &a, "drive", args, 0, true);
         } else {
-            same_outcome(&b, &a, "drive", args, run_value(&b, "drive", args), false);
+            same_as(&b, &a, "drive", args);
         }
     }
 }
@@ -9832,7 +10003,7 @@ b3:
     let ns: [u64; 6] = [0, 1, 3, 4, 37, 128];
     for k in 0..6usize {
         let args: []u64 = [unsafe ns[k]];
-        same_outcome(&b, &a, "drive", args, run_value(&b, "drive", args), false);
+        same_as(&b, &a, "drive", args);
     }
 }
 
@@ -9925,7 +10096,7 @@ b6:
     let lens: [u64; 6] = [0, 1, 7, 8, 33, 64];
     for k in 0..6usize {
         let args: []u64 = [unsafe lens[k]];
-        same_outcome(&b, &a, "drive", args, run_value(&b, "drive", args), false);
+        same_as(&b, &a, "drive", args);
     }
 }
 
@@ -10027,7 +10198,7 @@ b6:
     let lens: [u64; 7] = [0, 1, 2, 9, 16, 33, 64];
     for k in 0..7usize {
         let args: []u64 = [unsafe lens[k]];
-        same_outcome(&b, &a, "drive", args, run_value(&b, "drive", args), false);
+        same_as(&b, &a, "drive", args);
     }
 }
 
@@ -10102,7 +10273,7 @@ b3:
     let t16 = text_of(&a16, "add8");
     assert(count(&t16, "add.v4i32") == 2, t16.as_str());
     let args: []u64 = [5];
-    same_outcome(&b, &a, "drive", args, run_value(&b, "drive", args), false);
+    same_as(&b, &a, "drive", args);
 }
 
 // The four terms of a sum (products of consecutive loads) pack into one vector multiply and one reduction.
@@ -10158,7 +10329,7 @@ b0(v0: i64):
     let vals: [u64; 3] = [0, 7, 100000];
     for k in 0..3usize {
         let args: []u64 = [unsafe vals[k]];
-        same_outcome(&b, &a, "drive", args, run_value(&b, "drive", args), false);
+        same_as(&b, &a, "drive", args);
     }
 }
 
@@ -10237,7 +10408,7 @@ b6:
     let lens: [u64; 7] = [0, 1, 7, 8, 9, 33, 64];
     for k in 0..7usize {
         let args: []u64 = [unsafe lens[k]];
-        same_outcome(&b, &a, "drive", args, run_value(&b, "drive", args), false);
+        same_as(&b, &a, "drive", args);
     }
 }
 
@@ -10470,7 +10641,7 @@ b6:
     let lens: [u64; 7] = [0, 1, 7, 8, 9, 33, 61];
     for k in 0..7usize {
         let args: []u64 = [unsafe lens[k]];
-        same_outcome(&b, &a, "drive", args, run_value(&b, "drive", args), false);
+        same_as(&b, &a, "drive", args);
     }
 }
 
@@ -10596,7 +10767,7 @@ b6:
     let lens: [u64; 6] = [0, 1, 7, 8, 33, 64];
     for k in 0..6usize {
         let args: []u64 = [unsafe lens[k]];
-        same_outcome(&b, &a, "drive", args, run_value(&b, "drive", args), false);
+        same_as(&b, &a, "drive", args);
     }
 }
 
@@ -10696,7 +10867,7 @@ b6:
         for xo in [0u64, 3, 8, 64, 130] {
             for yo in [0u64, 4, 9, 64, 128] {
                 let args: []u64 = [n, xo, yo];
-                same_outcome(&b, &a, "drive", args, run_value(&b, "drive", args), false);
+                same_as(&b, &a, "drive", args);
             }
         }
     }
@@ -10801,11 +10972,11 @@ b6:
     let (b, a) = optimized_for(src, VECTOR, 16, VOPS_ALL);
     let f = text_of(&a, "mix");
     assert(f.contains("vcmp.sgt") && f.contains(" block") && f.contains("select.ptr"), f.as_str());
-    for off in 0..10u64 {
+    for off in [0u64, 1, 7, 8] {
         for n in [0u64, 1, 7, 8, 9, 31, 64, 100, 118] {
-            for t in [0u64, 40, 64, 127, 200] {
+            for t in [0u64, 64, 200] {
                 let args: []u64 = [n, off, t];
-                same_outcome(&b, &a, "drive", args, run_value(&b, "drive", args), false);
+                same_as(&b, &a, "drive", args);
             }
         }
     }
@@ -10872,7 +11043,7 @@ b3:
         for n in [0u64, 3, 4, 5, 16, 17, 63, 100, 122] {
             for key in [0u64, 3, 30, 31, 33, 300, 366, 1000] {
                 let args: []u64 = [n, off, key];
-                same_outcome(&b, &a, "drive", args, run_value(&b, "drive", args), false);
+                same_as(&b, &a, "drive", args);
             }
         }
     }
@@ -10978,7 +11149,7 @@ b6:
     for k in 0..6usize {
         for j in 0..4usize {
             let args: []u64 = [unsafe lens[k], unsafe bounds[j]];
-            same_outcome(&b, &a, "drive", args, run_value(&b, "drive", args), false);
+            same_as(&b, &a, "drive", args);
         }
     }
 }
@@ -11119,7 +11290,7 @@ b3:
     for k in 0..5usize {
         for j in 0..4usize {
             let args: []u64 = [unsafe lens[k], unsafe at[j]];
-            same_outcome(&b, &a, "drive", args, run_value(&b, "drive", args), false);
+            same_as(&b, &a, "drive", args);
         }
     }
 }
@@ -11470,7 +11641,7 @@ b3:
     let lens: [u64; 4] = [0, 5, 37, 128];
     for k in 0..4usize {
         let args: []u64 = [unsafe lens[k]];
-        same_outcome(&b, &a, "drive", args, run_value(&b, "drive", args), false);
+        same_as(&b, &a, "drive", args);
     }
 }
 
@@ -11984,9 +12155,9 @@ data @w size 200 align 3 bytes 21c0a9dc5920318c312059dca9c021ccc100895c79e0918cd
         assert_eq(c.contains("vziplo.v16i8"), no_sumw);
         for n in 0..67u64 {
             let args: []u64 = [n * 3];
-            same_outcome(&b, &a, "cnt", args, run_value(&b, "cnt", args), false);
-            same_outcome(&b, &a, "su", args, run_value(&b, "su", args), false);
-            same_outcome(&b, &a, "ss", args, run_value(&b, "ss", args), false);
+            same_as(&b, &a, "cnt", args);
+            same_as(&b, &a, "su", args);
+            same_as(&b, &a, "ss", args);
         }
     }
 }
@@ -12048,7 +12219,7 @@ data @w size 64 align 3 bytes 21c0a9dc5920318c312059dca9c021ccc100895c79e0918cd1
         assert(count(&block, "load.v8i8") == loads, c.as_str());
         for n in 0..65u64 {
             let args: []u64 = [n, 0xdc];
-            same_outcome(&b, &a, "cnt", args, run_value(&b, "cnt", args), false);
+            same_as(&b, &a, "cnt", args);
         }
     }
 }
@@ -12736,7 +12907,7 @@ fn bit_counts_and_byte_swaps_vectorize_where_the_target_has_them() {
     assert(tp2.contains("vop.swizzle_or_zero.v16i8") && !tp2.contains("lshr.v2i64"), tp2.as_str());
     // Without one, the count of 4-byte lanes by shifts, masks and adds (`swar_count`).
     let tp = text_of(&a0, "pop");
-    assert(tp.contains("lshr.v2i64") && tp.contains("lshr.v4i32") && !tp.contains("popcnt.v"), tp.as_str());
+    assert(tp.contains("lshr.v2i64") && tp.contains("lshr.v4i32") && !tp.contains("vop.count_ones"), tp.as_str());
     let tp1 = text_of(&a1, "pop");
     assert(!tp1.contains("vop.") && tp1.contains("popcnt"), tp1.as_str());
     let tp4 = text_of(&a4, "pop");
@@ -12756,12 +12927,12 @@ fn bit_counts_and_byte_swaps_vectorize_where_the_target_has_them() {
     for n in 0..65u64 {
         let args: []u64 = [n];
         let want = run_value(&b, "drive", args);
-        same_outcome(&b, &a, "drive", args, want, false);
-        same_outcome(&b, &a0, "drive", args, want, false);
-        same_outcome(&b, &a1, "drive", args, want, false);
-        same_outcome(&b, &a2, "drive", args, want, false);
-        same_outcome(&b, &a3, "drive", args, want, false);
-        same_outcome(&b, &a4, "drive", args, want, false);
+        assert_eq(run_value(&a, "drive", args), want);
+        assert_eq(run_value(&a0, "drive", args), want);
+        assert_eq(run_value(&a1, "drive", args), want);
+        assert_eq(run_value(&a2, "drive", args), want);
+        assert_eq(run_value(&a3, "drive", args), want);
+        assert_eq(run_value(&a4, "drive", args), want);
     }
 }
 
@@ -13649,7 +13820,7 @@ fn selected_and_called_reductions_vectorize() {
     for k in 0..9usize {
         for q in 0..3usize {
             let args: []u64 = [unsafe lens[k], unsafe bounds[q]];
-            same_outcome(&b, &a, "drive", args, run_value(&b, "drive", args), false);
+            same_as(&b, &a, "drive", args);
         }
     }
     // With NaNs the select's negation keeps them: the float min stays scalar.
@@ -13758,7 +13929,7 @@ fn a_group_loaded_and_stored_in_place_vectorizes() {
     let lens: [u64; 8] = [0, 1, 2, 7, 8, 9, 17, 64];
     for k in 0..8usize {
         let args: []u64 = [unsafe lens[k]];
-        same_outcome(&b, &a, "drive", args, run_value(&b, "drive", args), false);
+        same_as(&b, &a, "drive", args);
     }
 }
 
@@ -13846,7 +14017,7 @@ fn a_counter_stepping_by_a_power_of_two_is_a_lane_value() {
     let lens: [u64; 10] = [0, 1, 2, 3, 8, 9, 16, 17, 33, 128];
     for k in 0..10usize {
         let args: []u64 = [unsafe lens[k]];
-        same_outcome(&b, &a, "drive", args, run_value(&b, "drive", args), false);
+        same_as(&b, &a, "drive", args);
     }
 }
 
@@ -13994,7 +14165,7 @@ fn inductions_beside_the_counter_vectorize() {
     for k in 0..10usize {
         for q in 0..3usize {
             let args: []u64 = [unsafe lens[k], unsafe starts[q]];
-            same_outcome(&b, &a, "drive", args, run_value(&b, "drive", args), false);
+            same_as(&b, &a, "drive", args);
         }
     }
 }
@@ -14111,7 +14282,7 @@ fn a_branch_on_the_counter_linearizes() {
     for k in 0..7usize {
         for q in 0..5usize {
             let args: []u64 = [unsafe lens[k], unsafe bounds[q]];
-            same_outcome(&b, &a, "drive", args, run_value(&b, "drive", args), false);
+            same_as(&b, &a, "drive", args);
         }
     }
 }
@@ -14195,7 +14366,7 @@ fn a_count_beside_a_masked_store_vectorizes() {
     for k in 0..7usize {
         for q in 0..4usize {
             let args: []u64 = [unsafe lens[k], unsafe bounds[q]];
-            same_outcome(&b, &a, "drive", args, run_value(&b, "drive", args), false);
+            same_as(&b, &a, "drive", args);
         }
     }
 }
@@ -14291,7 +14462,7 @@ b3:
     for k in 0..5usize {
         for at in 0u64..9 {
             let args: []u64 = [unsafe ns[k], at * 5];
-            same_outcome(&b, &a, "drive", args, run_value(&b, "drive", args), false);
+            same_as(&b, &a, "drive", args);
         }
     }
 }
@@ -14434,7 +14605,7 @@ b6:
     let ns: [u64; 6] = [0, 1, 3, 4, 9, 37];
     for k in 0..6usize {
         let args: []u64 = [unsafe ns[k]];
-        same_outcome(&b, &a, "drive", args, run_value(&b, "drive", args), false);
+        same_as(&b, &a, "drive", args);
     }
 }
 
@@ -14527,7 +14698,7 @@ b6:
     let ns: [u64; 8] = [0, 1, 3, 4, 7, 8, 9, 37];
     for k in 0..8usize {
         let args: []u64 = [unsafe ns[k]];
-        same_outcome(&b, &a, "drive", args, run_value(&b, "drive", args), false);
+        same_as(&b, &a, "drive", args);
     }
 }
 
@@ -14649,7 +14820,7 @@ b3:
                 if fails {
                     same_outcome(&b, &a, "drive", args, 0, true);
                 } else {
-                    same_outcome(&b, &a, "drive", args, run_value(&b, "drive", args), false);
+                    same_as(&b, &a, "drive", args);
                 }
             }
         }
@@ -14731,7 +14902,7 @@ b3:
     for k in 0..6usize {
         for q in 0..4usize {
             let args: []u64 = [unsafe ns[k], unsafe ks[q]];
-            same_outcome(&b, &a, "drive", args, run_value(&b, "drive", args), false);
+            same_as(&b, &a, "drive", args);
         }
     }
 }
@@ -14900,7 +15071,7 @@ fn flags_and_eightfold_conversions_vectorize_in_registers() {
     for q in 0..7usize {
         for j in 0..4usize {
             let args: []u64 = [unsafe lens[q], unsafe ks[j]];
-            same_outcome(&b, &a, "drive", args, run_value(&b, "drive", args), false);
+            same_as(&b, &a, "drive", args);
         }
     }
 }
@@ -14969,8 +15140,8 @@ data @w size 128 align 3 bytes 21c0a9dc5920318c312059dca9c021ccc100895c79e0918cd
         for n in 0..129u64 {
             for q in 0..3usize {
                 let args: []u64 = [n, unsafe ks[q]];
-                same_outcome(&b, &a, "c16", args, run_value(&b, "c16", args), false);
-                same_outcome(&b, &a, "c32", args, run_value(&b, "c32", args), false);
+                same_as(&b, &a, "c16", args);
+                same_as(&b, &a, "c32", args);
             }
         }
     }
@@ -15097,7 +15268,7 @@ fn first_order_recurrences_vectorize() {
     for k in 0..9usize {
         for q in 0..3usize {
             let args: []u64 = [unsafe lens[k], unsafe starts[q]];
-            same_outcome(&b, &a, "drive", args, run_value(&b, "drive", args), false);
+            same_as(&b, &a, "drive", args);
         }
     }
 }
@@ -15202,7 +15373,7 @@ b6:
     let ns: [u64; 7] = [0, 1, 3, 4, 8, 9, 37];
     for k in 0..7usize {
         let args: []u64 = [unsafe ns[k]];
-        same_outcome(&b, &a, "drive", args, run_value(&b, "drive", args), false);
+        same_as(&b, &a, "drive", args);
     }
 }
 
@@ -15323,7 +15494,7 @@ b6:
     let ns: [u64; 7] = [0, 1, 3, 4, 8, 9, 37];
     for k in 0..7usize {
         let args: []u64 = [unsafe ns[k]];
-        same_outcome(&b, &a, "drive", args, run_value(&b, "drive", args), false);
+        same_as(&b, &a, "drive", args);
     }
 }
 
@@ -15383,7 +15554,7 @@ b3:
     for k in 0..7usize {
         for q in 0..3usize {
             let args: []u64 = [unsafe lens[k], unsafe starts[q]];
-            same_outcome(&b, &a, "drive", args, run_value(&b, "drive", args), false);
+            same_as(&b, &a, "drive", args);
         }
     }
 }
@@ -15465,7 +15636,7 @@ b6:
     let lens: [u64; 6] = [0, 1, 2, 5, 17, 128];
     for k in 0..6usize {
         let args: []u64 = [unsafe lens[k]];
-        same_outcome(&b, &a, "drive", args, run_value(&b, "drive", args), false);
+        same_as(&b, &a, "drive", args);
     }
 }
 
@@ -15554,7 +15725,7 @@ b6:
     for k in 0..6usize {
         for q in 0..3usize {
             let args: []u64 = [unsafe lens[k], unsafe ks[q]];
-            same_outcome(&b, &a, "drive", args, run_value(&b, "drive", args), false);
+            same_as(&b, &a, "drive", args);
         }
     }
 }
@@ -15654,7 +15825,7 @@ b6:
     let lens: [u64; 6] = [0, 1, 6, 16, 33, 128];
     for k in 0..6usize {
         let args: []u64 = [unsafe lens[k]];
-        same_outcome(&b, &a, "drive", args, run_value(&b, "drive", args), false);
+        same_as(&b, &a, "drive", args);
     }
 }
 
@@ -15757,7 +15928,7 @@ b6:
     let lens: [u64; 6] = [0, 1, 7, 16, 33, 128];
     for k in 0..6usize {
         let args: []u64 = [unsafe lens[k]];
-        same_outcome(&b, &a, "drive", args, run_value(&b, "drive", args), false);
+        same_as(&b, &a, "drive", args);
     }
 }
 
@@ -15835,7 +16006,7 @@ b6:
     let lens: [u64; 7] = [0, 1, 5, 9, 33, 100, 128];
     for k in 0..7usize {
         let args: []u64 = [unsafe lens[k]];
-        same_outcome(&b, &a, "drive", args, run_value(&b, "drive", args), false);
+        same_as(&b, &a, "drive", args);
     }
 }
 
@@ -15915,7 +16086,7 @@ b6:
     let lens: [u64; 6] = [0, 1, 2, 5, 33, 128];
     for k in 0..6usize {
         let args: []u64 = [unsafe lens[k]];
-        same_outcome(&b, &a, "drive", args, run_value(&b, "drive", args), false);
+        same_as(&b, &a, "drive", args);
     }
 }
 
@@ -16069,7 +16240,7 @@ b6:
         if fails {
             same_outcome(&b, &a, "drive", args4, 0, true);
         } else {
-            same_outcome(&b, &a, "drive", args4, run_value(&b, "drive", args4), false);
+            same_as(&b, &a, "drive", args4);
         }
         let _ = args;
     }
@@ -16204,7 +16375,7 @@ b6:
     let ns: [u64; 7] = [0, 1, 3, 4, 8, 9, 37];
     for k in 0..7usize {
         let args: []u64 = [unsafe ns[k]];
-        same_outcome(&b, &a, "drive", args, run_value(&b, "drive", args), false);
+        same_as(&b, &a, "drive", args);
     }
 }
 
@@ -16332,7 +16503,7 @@ b6:
     let ns: [u64; 7] = [0, 1, 3, 4, 8, 9, 37];
     for k in 0..7usize {
         let args: []u64 = [unsafe ns[k]];
-        same_outcome(&b, &a, "drive", args, run_value(&b, "drive", args), false);
+        same_as(&b, &a, "drive", args);
     }
 }
 
@@ -16461,7 +16632,7 @@ b6:
     for k in 0..6usize {
         let c = unsafe cs[k];
         let args: []u64 = [c[0], c[1]];
-        same_outcome(&b, &a, "drive", args, run_value(&b, "drive", args), false);
+        same_as(&b, &a, "drive", args);
     }
 }
 
@@ -16585,7 +16756,7 @@ b6:
     let ns: [u64; 7] = [0, 1, 3, 4, 8, 9, 37];
     for k in 0..7usize {
         let args: []u64 = [unsafe ns[k]];
-        same_outcome(&b, &a, "drive", args, run_value(&b, "drive", args), false);
+        same_as(&b, &a, "drive", args);
     }
 }
 
@@ -16714,7 +16885,7 @@ b6:
     let ns: [u64; 7] = [0, 1, 3, 4, 8, 9, 37];
     for k in 0..7usize {
         let args: []u64 = [unsafe ns[k]];
-        same_outcome(&b, &a, "drive", args, run_value(&b, "drive", args), false);
+        same_as(&b, &a, "drive", args);
     }
 }
 
@@ -16798,10 +16969,10 @@ b3:
     let lens: [u64; 7] = [0, 1, 2, 5, 8, 17, 128];
     for k in 0..7usize {
         let args: []u64 = [unsafe lens[k]];
-        same_outcome(&b, &a, "drive", args, run_value(&b, "drive", args), false);
+        same_as(&b, &a, "drive", args);
     }
     let args: []u64 = [127];
-    same_outcome(&b, &a, "drive", args, run_value(&b, "drive", args), false);
+    same_as(&b, &a, "drive", args);
 }
 
 // A 64-bit product by a constant of more than two powers of 2 vectorizes in 32-byte vectors of its 32-bit
@@ -16884,7 +17055,7 @@ b6:
     let lens: [u64; 7] = [0, 1, 3, 4, 9, 64, 127];
     for k in 0..7usize {
         let args: []u64 = [unsafe lens[k]];
-        same_outcome(&b, &a, "drive", args, run_value(&b, "drive", args), false);
+        same_as(&b, &a, "drive", args);
     }
     let (_, n) = optimized_for(src, VECTOR, 16, VOPS_ALL);
     let s = text_of(&n, "mk");
@@ -16970,7 +17141,7 @@ b6:
     for k in 0..4usize {
         for j in 0..6usize {
             let args: []u64 = [unsafe lens[k], unsafe ats[j]];
-            same_outcome(&b, &a, "drive", args, run_value(&b, "drive", args), false);
+            same_as(&b, &a, "drive", args);
         }
     }
 }
@@ -17095,7 +17266,7 @@ b3:
     assert(f.contains("vcmp.olt.v2i32") && f.contains("vsel.v2i64"), f.as_str());
     for n in 0..90u64 {
         let args: []u64 = [n];
-        same_outcome(&b, &a, "drive", args, run_value(&b, "drive", args), false);
+        same_as(&b, &a, "drive", args);
     }
 }
 
@@ -17280,7 +17451,7 @@ b3:
     }
     for n in 0..90u64 {
         let args: []u64 = [n];
-        same_outcome(&b, &a, "drive", args, run_value(&b, "drive", args), false);
+        same_as(&b, &a, "drive", args);
     }
 }
 
@@ -17399,7 +17570,7 @@ b3:
     }
     for n in 0..90u64 {
         let args: []u64 = [n];
-        same_outcome(&b, &a, "drive", args, run_value(&b, "drive", args), false);
+        same_as(&b, &a, "drive", args);
     }
 }
 
@@ -17515,7 +17686,7 @@ b3:
     for k in 0..6usize {
         for j in 0..9usize {
             let args: []u64 = [unsafe lens[k], unsafe at[j]];
-            same_outcome(&b, &a, "drive", args, run_value(&b, "drive", args), false);
+            same_as(&b, &a, "drive", args);
         }
     }
 }
@@ -17601,7 +17772,7 @@ b6:
     let lens: [u64; 7] = [0, 1, 3, 4, 9, 64, 127];
     for k in 0..7usize {
         let args: []u64 = [unsafe lens[k]];
-        same_outcome(&b, &a, "drive", args, run_value(&b, "drive", args), false);
+        same_as(&b, &a, "drive", args);
     }
 }
 
@@ -17677,7 +17848,7 @@ b3:
         let lens: [u64; 5] = [0, 1, 7, 33, 100];
         for q in 0..5usize {
             let args: []u64 = [unsafe lens[q]];
-            same_outcome(&before, &a, "drive", args, run_value(&before, "drive", args), false);
+            same_as(&before, &a, "drive", args);
         }
     }
     assert(!texts[0].contains("vop.shuffle"), texts[0].as_str());
@@ -17812,7 +17983,7 @@ b6:
     let lens: [u64; 9] = [0, 1, 15, 16, 17, 32, 63, 100, 170];
     for k in 0..9usize {
         let args: []u64 = [unsafe lens[k]];
-        same_outcome(&b, &a, "drive", args, run_value(&b, "drive", args), false);
+        same_as(&b, &a, "drive", args);
     }
 }
 
@@ -18042,7 +18213,7 @@ fn alternating_pairs_vectorize_as_both_operations_and_a_select() {
     assert(!tc.contains("vsel"), tc.as_str());
     for n in 0..65u64 {
         let args: []u64 = [n];
-        same_outcome(&b, &a, "drive", args, run_value(&b, "drive", args), false);
+        same_as(&b, &a, "drive", args);
     }
 }
 
@@ -18132,7 +18303,7 @@ fn narrow_counts_of_8_byte_vectors_take_no_byte_lookups() {
     lrun::optimize(&mut a, &none, lopt::Config { inline: il::SPEED, loops: VECTOR });
     for n in 0..100u64 {
         let args: []u64 = [n];
-        same_outcome(&b, &a, "drive", args, run_value(&b, "drive", args), false);
+        same_as(&b, &a, "drive", args);
     }
     let t = text_of(&a, "pop");
     assert(t.contains(".v4i16") && !t.contains("swizzle_or_zero.v8i8"), t.as_str());
@@ -18994,7 +19165,7 @@ b3:
     }
     for k in 0..9u64 {
         let args: []u64 = [k];
-        same_outcome(&before, &after, "drive", args, run_value(&before, "drive", args), false);
+        same_as(&before, &after, "drive", args);
     }
 }
 

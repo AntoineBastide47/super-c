@@ -208,9 +208,18 @@ fn step_against_scalar_and_vector_edges() {
 fn smoothstep_midpoint() {
     let eps = epsilon::<f32>();
     let edge: f32 = 2.0;
+    // t = 0.25 -> 0.15625 and t = 0.75 -> 0.84375 separate the Hermite cubic from linear interpolation.
+    assert(near(smoothstep(0.0f32, edge, 0.5f32), 0.15625, eps));
     assert(near(smoothstep(0.0f32, edge, 1.0f32), 0.5, eps));
-    assert(near_v(smoothstep(0.0f32, edge, vec4::splat(1.0)), vec4::splat(0.5), eps));
-    assert(near_v(smoothstep(vec4::splat(0.0), vec4::splat(edge), vec4::splat(1.0)), vec4::splat(0.5), eps));
+    assert(near(smoothstep(0.0f32, edge, 1.5f32), 0.84375, eps));
+    assert(near_v(smoothstep(0.0f32, edge, vec4::new(-1.0, 0.5, 1.5, 3.0)), vec4::new(0.0, 0.15625, 0.84375, 1.0), eps));
+    assert(
+        near_v(
+            smoothstep(vec4::new(0.0, 1.0, -2.0, 10.0), vec4::new(2.0, 5.0, 2.0, 14.0), vec4::new(0.5, 2.0, 1.0, 13.0)),
+            vec4::new(0.15625, 0.15625, 0.84375, 0.84375),
+            eps,
+        ),
+    );
     assert_eq(smoothstep(0.0f32, edge, -1.0f32), 0.0);
     assert_eq(smoothstep(0.0f32, edge, 3.0f32), 1.0);
 }
@@ -219,16 +228,14 @@ fn smoothstep_midpoint() {
 fn round_halves_away_from_zero() {
     let eps = epsilon::<f32>();
     assert(near(round(0.0f32), 0.0, eps));
-    let b = round(0.5f32);
-    assert(near(b, 1.0, eps) || near(b, 0.0, eps));
+    assert(near(round(0.5f32), 1.0, eps));
     assert(near(round(1.0f32), 1.0, eps));
     assert(near(round(0.1f32), 0.0, eps));
     assert(near(round(0.9f32), 1.0, eps));
     assert(near(round(1.5f32), 2.0, eps));
     assert(near(round(1.9f32), 2.0, eps));
     assert(near(round(-0.0f32), 0.0, eps));
-    let nb = round(-0.5f32);
-    assert(near(nb, -1.0, eps) || near(nb, 0.0, eps));
+    assert(near(round(-0.5f32), -1.0, eps));
     assert(near(round(-1.0f32), -1.0, eps));
     assert(near(round(-0.1f32), 0.0, eps));
     assert(near(round(-0.9f32), -1.0, eps));
@@ -352,9 +359,9 @@ fn fma_scalar_rounds_once_vector_twice() {
     let a: f32 = 1.0 + 1.0e-7;
     let b: f32 = 1.0 - 1.0e-7;
     let c: f32 = -1.0;
-    // The scalar `fma` keeps the -2^-46 that `a * b` rounds away; the vector `fma` rounds `a * b`, then the
-    // sum.
-    assert(fma(a, b, c) != 0.0);
+    // The scalar `fma` keeps the -2^-46 (0xa8800000) that `a * b` rounds away; the vector `fma` rounds `a * b`,
+    // then the sum.
+    assert_eq(f32_bits(fma(a, b, c)), 0xa8800000u32);
     assert_eq(fma(vec1::splat(a), vec1::splat(b), vec1::splat(c)), vec1::splat(0.0));
     assert_eq(fma(2.0f64, 3.0f64, 4.0f64), 10.0);
 }
@@ -595,22 +602,22 @@ fn texture_coordinate_wraps() {
     for i in 0..9 {
         assert(near(mirror_repeat(unsafe mp[i]), unsafe mq[i], eps));
     }
-    assert(near_v(clamp_unit(vec2::splat(0.5)), vec2::splat(0.5), eps));
-    assert(near_v(clamp_unit(vec3::splat(0.5)), vec3::splat(0.5), eps));
-    assert(near_v(clamp_unit(vec4::splat(0.5)), vec4::splat(0.5), eps));
-    assert(near_v(clamp_unit(vec1::splat(0.5)), vec1::splat(0.5), eps));
-    assert(near_v(repeat(vec2::splat(0.5)), vec2::splat(0.5), eps));
-    assert(near_v(repeat(vec3::splat(0.5)), vec3::splat(0.5), eps));
-    assert(near_v(repeat(vec4::splat(0.5)), vec4::splat(0.5), eps));
-    assert(near_v(repeat(vec1::splat(0.5)), vec1::splat(0.5), eps));
-    assert(near_v(mirror_clamp(vec2::splat(0.5)), vec2::splat(0.5), eps));
-    assert(near_v(mirror_clamp(vec3::splat(0.5)), vec3::splat(0.5), eps));
-    assert(near_v(mirror_clamp(vec4::splat(0.5)), vec4::splat(0.5), eps));
-    assert(near_v(mirror_clamp(vec1::splat(0.5)), vec1::splat(0.5), eps));
-    assert(near_v(mirror_repeat(vec2::splat(0.5)), vec2::splat(0.5), eps));
-    assert(near_v(mirror_repeat(vec3::splat(0.5)), vec3::splat(0.5), eps));
-    assert(near_v(mirror_repeat(vec4::splat(0.5)), vec4::splat(0.5), eps));
-    assert(near_v(mirror_repeat(vec1::splat(0.5)), vec1::splat(0.5), eps));
+    assert(near_v(clamp_unit(vec1::new(-0.25)), vec1::new(0.0), eps));
+    assert(near_v(clamp_unit(vec2::new(-0.25, 1.4)), vec2::new(0.0, 1.0), eps));
+    assert(near_v(clamp_unit(vec3::new(-0.25, 0.3, 1.4)), vec3::new(0.0, 0.3, 1.0), eps));
+    assert(near_v(clamp_unit(vec4::new(-0.25, 0.3, 1.4, 2.7)), vec4::new(0.0, 0.3, 1.0, 1.0), eps));
+    assert(near_v(repeat(vec1::new(-0.25)), vec1::new(0.75), eps));
+    assert(near_v(repeat(vec2::new(-0.25, 1.4)), vec2::new(0.75, 0.4), eps));
+    assert(near_v(repeat(vec3::new(-0.25, 0.3, 1.4)), vec3::new(0.75, 0.3, 0.4), eps));
+    assert(near_v(repeat(vec4::new(-0.25, 0.3, 1.4, 2.7)), vec4::new(0.75, 0.3, 0.4, 0.7), eps));
+    assert(near_v(mirror_clamp(vec1::new(-0.25)), vec1::new(0.25), eps));
+    assert(near_v(mirror_clamp(vec2::new(-0.25, 1.4)), vec2::new(0.25, 0.4), eps));
+    assert(near_v(mirror_clamp(vec3::new(-0.25, 0.3, 1.4)), vec3::new(0.25, 0.3, 0.4), eps));
+    assert(near_v(mirror_clamp(vec4::new(-0.25, 0.3, 1.4, 2.7)), vec4::new(0.25, 0.3, 0.4, 0.7), eps));
+    assert(near_v(mirror_repeat(vec1::new(1.4)), vec1::new(0.6), eps));
+    assert(near_v(mirror_repeat(vec2::new(-0.25, 1.4)), vec2::new(0.25, 0.6), eps));
+    assert(near_v(mirror_repeat(vec3::new(-0.25, 0.3, 1.4)), vec3::new(0.25, 0.3, 0.6), eps));
+    assert(near_v(mirror_repeat(vec4::new(-0.25, 0.3, 1.4, 2.7)), vec4::new(0.25, 0.3, 0.6, 0.7), eps));
     assert_eq(clamp(ivec3::new(-5, 5, 50), 0, 10), ivec3::new(0, 5, 10));
     assert_eq(clamp_unit(ivec2::new(-3, 3)), ivec2::new(0, 1));
 }
@@ -675,23 +682,24 @@ fn check_abs_matrix<const C: usize, const R: usize>(a: Mat<f32, C, R>, b: Mat<f3
 
 @test
 fn mix_of_matrices() {
-    let a = mat4::diagonal(2.0);
-    let b = mat4::diagonal(4.0);
-    check_mat_near(mix(a, b, 0.5f32), mat4::diagonal(3.0));
-    check_mat_near(mix(a, b, 0.5f64), mat4::diagonal(3.0));
-    let da = dmat4::diagonal(2.0);
-    let db = dmat4::diagonal(4.0);
-    check_mat_near(mix(da, db, 0.5f64).cast::<f32>(), mat4::diagonal(3.0));
-    check_mat_near(mix(da, db, 0.5f32).cast::<f32>(), mat4::diagonal(3.0));
+    let a = mat4::new(1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0, 11.0, 12.0, 13.0, 14.0, 15.0, 16.0);
+    let b = mat4::new(5.0, 6.0, 7.0, 8.0, 9.0, 10.0, 11.0, 12.0, 13.0, 14.0, 15.0, 16.0, 17.0, 18.0, 19.0, 20.0);
+    let q = mat4::new(2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0, 11.0, 12.0, 13.0, 14.0, 15.0, 16.0, 17.0);
+    check_mat_near(mix(a, b, 0.25f32), q);
+    check_mat_near(mix(a, b, 0.25f64), q);
+    let da = a.cast::<f64>();
+    let db = b.cast::<f64>();
+    check_mat_near(mix(da, db, 0.25f64).cast::<f32>(), q);
+    check_mat_near(mix(da, db, 0.25f32).cast::<f32>(), q);
     check_mat_near(
         mix(a, b, mat4::diagonal(0.5)),
-        mat4::new(3.0, 0.0, 0.0, 0.0, 0.0, 3.0, 0.0, 0.0, 0.0, 0.0, 3.0, 0.0, 0.0, 0.0, 0.0, 3.0),
+        mat4::new(3.0, 2.0, 3.0, 4.0, 5.0, 8.0, 7.0, 8.0, 9.0, 10.0, 13.0, 12.0, 13.0, 14.0, 15.0, 18.0),
     );
 }
 
 fn check_mat_near(x: mat4, y: mat4) {
     for i in 0usize..4 {
-        assert(near_v(x[i], y[i], 1.0));
+        assert(near_v(x[i], y[i], 1e-5f32));
     }
 }
 

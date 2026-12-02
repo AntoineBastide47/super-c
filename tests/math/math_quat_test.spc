@@ -221,8 +221,7 @@ fn quat_index_mut_out_of_range_traps() {
 @test(should_panic)
 fn quat_index_range_out_of_range_traps() {
     let q = Quat::<f32>::identity();
-    let s = q.index_range(2..5);
-    assert_eq(s.len(), 3);
+    let _ = q.index_range(2..5);
 }
 
 @test
@@ -252,11 +251,11 @@ fn x_to_x() quat {
 
 @test
 fn quat_conjugate() {
-    let a = x_to_y::<f32>();
+    let a = Quat::<f32>::new(1.5, -2.25, 3.5, -4.75);
     let c = conjugate(a);
-    assert(any(not_equal_eps(a, c, f32::epsilon())));
+    assert_eq(c, Quat::<f32>::new(a.w, -a.x, -a.y, -a.z));
     let b = conjugate(c);
-    assert(all(equal_eps(a, b, f32::epsilon())));
+    assert_eq(b, a);
 }
 
 @test
@@ -334,18 +333,18 @@ fn quat_look_at_matches_matrix() {
 
     let q = quat_look_at(normalize(center - eye), up);
     let m = conjugate(quat_cast(look_at(eye, center, up)));
-    assert(!(abs(length(q) - 1.0f32) > eps));
-    assert(!(min(length(q + -m), length(q + m)) > eps));
+    assert(abs(length(q) - 1.0f32) <= eps);
+    assert(min(length(q + -m), length(q + m)) <= eps);
 
     let q_lh = quat_look_at_lh(normalize(center - eye), up);
     let m_lh = conjugate(quat_cast(look_at_lh(eye, center, up)));
-    assert(!(abs(length(q_lh) - 1.0f32) > eps));
-    assert(!(min(length(q_lh - m_lh), length(q_lh + m_lh)) > eps));
+    assert(abs(length(q_lh) - 1.0f32) <= eps);
+    assert(min(length(q_lh - m_lh), length(q_lh + m_lh)) <= eps);
 
     let q_rh = quat_look_at_rh(normalize(center - eye), up);
     let m_rh = conjugate(quat_cast(look_at_rh(eye, center, up)));
-    assert(!(abs(length(q_rh) - 1.0f32) > eps));
-    assert(!(min(length(q_rh - m_rh), length(q_rh + m_rh)) > eps));
+    assert(abs(length(q_rh) - 1.0f32) <= eps);
+    assert(min(length(q_rh - m_rh), length(q_rh + m_rh)) <= eps);
 }
 
 // Trigonometric functions
@@ -433,7 +432,9 @@ fn quat_slerp() {
     assert(equal_eps(angle(xz90), pi::<f32>() * 0.25, eps));
 
     let almost_id = slerp(id, angle_axis(0.1f32, vec3::new(0.0, 1.0, 0.0)), 0.5f32);
-    assert(all(equal_eps(almost_id, Quat::<f32>::new(1.0, 0.0, 0.0, 0.0), 0.1f32)));
+    assert(all(equal_eps(almost_id, angle_axis(0.05f32, vec3::new(0.0, 1.0, 0.0)), 1e-5f32)));
+    let quarter_arc = slerp(id, angle_axis(0.8f32, vec3::new(0.0, 1.0, 0.0)), 0.25f32);
+    assert(all(equal_eps(quarter_arc, angle_axis(0.2f32, vec3::new(0.0, 1.0, 0.0)), 1e-5f32)));
 
     let a = Quat::<f32>::new(-1.0, 0.0, 0.0, 0.0);
     let result = slerp(a, id, 0.5f32);

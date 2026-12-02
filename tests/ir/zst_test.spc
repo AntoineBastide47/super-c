@@ -97,6 +97,11 @@ fn zst_ffi_by_value_rejected() {
         "struct Z {}\nextern \"C\" {\n    fn takes_zst(z: Z) void;\n}\nfn main() i32 {\n    return 0;\n}\n",
         "zero-sized",
     );
+    h::expect_err_msg(
+        "extern C cannot return a ZST by value",
+        "struct Z {}\nextern \"C\" {\n    fn mk_zst() Z;\n}\nfn main() i32 {\n    return 0;\n}\n",
+        "zero-sized",
+    );
 }
 
 // An over-aligned zero-sized field (an empty struct with a larger @align than its non-ZST sibling)
@@ -104,8 +109,8 @@ fn zst_ffi_by_value_rejected() {
 // the C layout matches the semantic one. Covers the ZST over-alignment padding planner.
 fn over_aligned_zst_field_pads_the_layout(b: &mut h::ExitBatch) {
     b.add(
-        "over-aligned elided field keeps the sibling's value",
-        "@align(16)\nstruct Marker {}\nstruct Holder { pub m: Marker, pub b: i32 }\nfn main() i32 {\n    let h = Holder { m: Marker {}, b: 9 };\n    return h.b - 9;\n}\n",
+        "over-aligned elided field pads the enclosing struct and keeps the sibling's value",
+        "@align(16)\nstruct Marker {}\nstruct Holder { pub m: Marker, pub b: i32 }\nfn main() i32 {\n    if sizeof(Holder) != 16 { return 1; }\n    if alignof(Holder) != 16 { return 2; }\n    let h = Holder { m: Marker {}, b: 9 };\n    if h.b != 9 { return 3; }\n    return 0;\n}\n",
         0,
     );
 }
@@ -155,7 +160,7 @@ fn main() i32 {
     if unsafe RS as *const Z as usize != a || RH.z as *const Z as usize != a || *RR as *const Z as usize != a { bad += 1; }
     if E1 as *const Z as usize != a || CZ as *const [Z; 2] as usize != a || HZ as *const [Z; 2] as usize != a { bad += 2; }
     if R8 as *const Z8 as usize % 8 != 0 { bad += 4; }
-    if let Some(r) = OR { if r as *const Z as usize != a { bad += 8; } }
+    if let Some(r) = OR { if r as *const Z as usize != a { bad += 8; } } else { bad += 8; }
     if HH.n != 3 || ZS.len() != 3 { bad += 16; }
     return bad;
 }
@@ -166,17 +171,11 @@ fn main() i32 {
 // storage. Every such address is equal.
 @test
 fn zst_constant_references() {
-    h::expect_c(
-        "a field addressing a zero-sized constant",
-        ZST_CONSTANT_REFERENCES_SRC,
-        "H HH = { .z = (void *)&__sc_zst_1, .n = 3 };",
-    );
-    h::expect_c(
-        "a slice of a zero-sized array",
-        ZST_CONSTANT_REFERENCES_SRC,
-        "Slice__Z ZS = { .ptr = (void *)&__sc_zst_1, .len = 3 };",
-    );
-    h::expect_c("an aligned zero-sized constant", ZST_CONSTANT_REFERENCES_SRC, "const Z8 *R8 = (void *)&__sc_zst_8;");
+    let c = h::compile_c(ZST_CONSTANT_REFERENCES_SRC);
+    assert(c.ok(), "ZST constant references emit C");
+    assert(c.code_has("H HH = { .z = (void *)&__sc_zst_1, .n = 3 };"), "a field addressing a zero-sized constant");
+    assert(c.code_has("Slice__Z ZS = { .ptr = (void *)&__sc_zst_1, .len = 3 };"), "a slice of a zero-sized array");
+    assert(c.code_has("const Z8 *R8 = (void *)&__sc_zst_8;"), "an aligned zero-sized constant");
 }
 
 fn zst_constant_references_cases(b: &mut h::ExitBatch) {
@@ -225,9 +224,11 @@ fn main() i32 {
 
 @test
 fn zero_length_arrays_are_zero_sized() {
-    h::expect_c_absent("no zero-length local", ZERO_LEN, "int32_t e[0]");
-    h::expect_c_absent("no zero-length member", ZERO_LEN, "uint32_t a[0]");
-    h::expect_c("a pointer to a zero-length array is a data pointer", ZERO_LEN, "const void *ps = ");
+    let c = h::compile_c(ZERO_LEN);
+    assert(c.ok(), "zero-length arrays emit C");
+    assert(!c.code_has("int32_t e[0]"), "no zero-length local");
+    assert(!c.code_has("uint32_t a[0]"), "no zero-length member");
+    assert(c.code_has("const void *ps = "), "a pointer to a zero-length array is a data pointer");
 }
 
 fn zero_length_arrays_are_zero_sized_cases(b: &mut h::ExitBatch) {
@@ -252,12 +253,6 @@ fn exit_cases_00() {
     over_aligned_zst_field_pads_the_layout(&mut b);
     zst_element_array_elides(&mut b);
     zst_nested_generic_agrees_with_concrete(&mut b);
-    b.run();
-}
-
-@test
-fn exit_cases_01() {
-    let mut b = h::ExitBatch::new();
     zst_constant_references_cases(&mut b);
     zero_length_arrays_are_zero_sized_cases(&mut b);
     b.run();

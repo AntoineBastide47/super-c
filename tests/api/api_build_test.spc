@@ -7,6 +7,21 @@ import api::errors as *;
 import tests::cli_harness as cli;
 import std::platform::fs;
 import std::platform::process;
+import stdio;
+@platform(macos | linux)
+import unistd;
+
+@platform(windows)
+extern "C" "io.h" {
+    fn _dup(fd: i32) i32;
+    fn _dup2(from: i32, to: i32) i32;
+    fn _close(fd: i32) i32;
+}
+
+@platform(windows)
+extern "C" "stdio.h" {
+    fn _fileno(f: *mut stdio::FILE) i32;
+}
 
 // The step's program: writes into file `args[2]` a module whose `n()` is the size of file `args[1]`.
 const GEN: str = M"(import std::platform::fs;
@@ -80,10 +95,11 @@ fn step_manifest(argv_extra: str, inputs_extra: str) String {
 struct Fx {
     pub proj: cli::Proj,
     pub std_dir: String,
+    pub prev_cwd: String,
 }
 
-// A project whose manifest runs the step tool, entered as the working directory. The tests of steps
-// build the tool (`build_tool`); the hook tests replace the manifest and need none.
+// A project whose manifest runs the step tool, entered as the working directory. The step test builds
+// the tool once (`build_tool`); the hook tests replace the manifest and need none.
 @test_init
 fn fx() Fx {
     let cwd = process::current_dir().unwrap();
@@ -95,7 +111,12 @@ fn fx() Fx {
     proj.mkfile("data.txt", "hello");
     proj.mkfile("build.toml", step_manifest("", "").as_str());
     assert(process::set_current_dir(proj.dir()).is_ok(), "the project is the working directory");
-    return Fx { proj: proj, std_dir: format("{}/std", cwd.as_str()) };
+    return Fx { proj: proj, std_dir: format("{}/std", cwd.as_str()), prev_cwd: cwd };
+}
+
+@test_free
+fn fx_free(fx: &mut Fx) {
+    assert(process::set_current_dir(&fx.prev_cwd).is_ok(), "the working directory restores");
 }
 
 // Build the step tool of the fixture's project.
@@ -117,9 +138,69 @@ fn plan(fx: &Fx) Result<bld::Plan, ApiError> {
     return bld::plan(&req);
 }
 
+@platform(macos | linux)
+fn build_captured(fx: &Fx) (Result<bld::Report, ApiError>, String) {
+    let path = format("{}/.bld_err", fx.proj.dir());
+    let mut res = Option::<Result<bld::Report, ApiError>>::None;
+    {
+        let f = fs::open(
+            &path,
+            fs::OpenOptions {
+                read: false,
+                write: true,
+                append: false,
+                truncate: true,
+                create: true,
+                create_new: false,
+                mode: 0o644,
+            },
+        ).unwrap();
+        let _ = unsafe stdio::fflush(stdio::stderr());
+        let saved = unsafe unistd::dup(2);
+        assert(saved >= 0, "stderr duplicates");
+        assert(unsafe unistd::dup2(f.raw(), 2) >= 0, "stderr redirects");
+        defer {
+            let _ = unsafe stdio::fflush(stdio::stderr());
+            let _ = unsafe unistd::dup2(saved, 2);
+            let _ = unsafe unistd::close(saved);
+        }
+        res = Some(build(fx));
+    }
+    return (res.unwrap(), cli::read_text(&path));
+}
+
+@platform(windows)
+fn build_captured(fx: &Fx) (Result<bld::Report, ApiError>, String) {
+    let path = format("{}/.bld_err", fx.proj.dir());
+    let f = stdio::fopen(&path, "wb");
+    assert(f != null, "error capture file opens");
+    let _ = unsafe stdio::fflush(stdio::stderr());
+    let err_fd = unsafe _fileno(stdio::stderr());
+    let saved = unsafe _dup(err_fd);
+    assert(saved >= 0, "stderr duplicates");
+    assert(unsafe _dup2(unsafe _fileno(f), err_fd) == 0, "stderr redirects");
+    let res = build(fx);
+    let _ = unsafe stdio::fflush(stdio::stderr());
+    assert(unsafe _dup2(saved, err_fd) == 0, "stderr restores");
+    let _ = unsafe _close(saved);
+    let _ = unsafe stdio::fclose(f);
+    return (res, cli::read_text(&path));
+}
+
+@platform(wasm)
+fn build_captured(fx: &Fx) (Result<bld::Report, ApiError>, String) {
+    return (build(fx), String::new());
+}
+
+fn check_err(err: &String, want: str) {
+    if PLATFORM != Platform::Wasm {
+        assert(err.as_str().contains(want), err.as_str());
+    }
+}
+
 // The exit status of the built program.
 fn run_app(fx: &Fx) i32 {
-    let mut cmd = format("\"{}/build/debug/app\"", fx.proj.dir());
+    let mut cmd = format("\"{}/build/debug/app{}\"", fx.proj.dir(), unsafe str::from_cstr(cli::binext()));
     let mut op = format("{}/.runout", fx.proj.dir());
     return cli::exec_env(cmd.cstr(), op.cstr(), "").exit;
 }
@@ -128,9 +209,11 @@ fn exists(path: str) bool {
     return fs::stat(path).is_ok();
 }
 
-// A plan reads the manifest, the profile, the target, the steps and the package graph, and starts no step.
+// A plan reads the manifest, profile, target, steps and package graph without writing or running anything;
+// steps run on input/config changes, no-op builds start no process, and undeclared/missing inputs or
+// unwritten/out-of-order outputs fail with diagnostics. Built once for all step checks.
 @test(timeout = 300)
-fn a_plan_writes_and_runs_nothing(fx: &mut Fx) {
+fn plans_and_steps_track_inputs_and_outputs(fx: &mut Fx) {
     build_tool(fx);
     fx.proj.mkfile("src/gen.spc", "pub fn n() i32 {\n    return 5;\n}\n");
     let p = plan(fx).unwrap();
@@ -156,16 +239,8 @@ fn a_plan_writes_and_runs_nothing(fx: &mut Fx) {
     assert(paths.contains(&gen) && paths.contains(&util), "the package graph");
     assert(main_imports >= 2, "main imports gen and util");
     assert(!exists("build"), "a plan writes no build tree");
-    assert(build(fx).unwrap().ok, "the build succeeds");
-    let again = plan(fx).unwrap();
-    assert(again.steps[0].current, "the plan sees the step current after the build");
-}
 
-// A step runs before the compile and again only when an input changes; a build that changes nothing starts
-// no process and links nothing.
-@test(timeout = 300)
-fn steps_run_when_their_inputs_change(fx: &mut Fx) {
-    build_tool(fx);
+    // First build runs the step, emits, links, and marks the step current.
     let r1 = build(fx).unwrap();
     assert(r1.ok, "the first build succeeds");
     assert_eq(r1.targets.len(), 1usize);
@@ -178,30 +253,35 @@ fn steps_run_when_their_inputs_change(fx: &mut Fx) {
         assert(u.compiled && u.object.as_str().ends_with(".o"), "the first build writes every object");
     }
     assert_eq(run_app(fx), 0);
+    let again = plan(fx).unwrap();
+    assert(again.steps[0].current, "the plan sees the step current after the build");
+
+    // No-op build starts no process and links nothing.
     let r2 = build(fx).unwrap();
     let t2 = &r2.targets[0];
     assert(r2.ok && t2.steps_run.len() == 0, "the step is current");
     assert(!t2.emitted && !t2.linked && t2.link.len() == 0, "a no-op build emits and links nothing");
     assert_eq(r2.processes, 0u32);
+
+    // Changed input reruns the step, relinks, and updates the binary's exit code (2 * 12 - 10 = 14).
     fx.proj.mkfile("data.txt", "hello, world");
     let r3 = build(fx).unwrap();
     assert(r3.ok && r3.targets[0].steps_run.len() == 1, "a changed input runs the step");
     assert(r3.targets[0].linked, "the new module relinks");
-    // A changed step configuration changes the emit stamp and the per-TU cache key: the emission runs again.
+    assert_eq(run_app(fx), 14);
+
+    // A changed step configuration: tool rejects extra argument with exit 2.
     fx.proj.mkfile("build.toml", step_manifest(", \"--\"", "").as_str());
-    let r4 = build(fx).unwrap();
-    assert(!r4.ok, "the step tool rejects a fourth argument");
+    let (r4_res, err4) = build_captured(fx);
+    assert(!r4_res.unwrap().ok, "the step tool rejects a fourth argument");
+    check_err(&err4, "[step.gen] failed (exit 2)");
     let mut toml = step_manifest("", "");
     toml.push_str("env = [\"SC_NONE\"]\n");
     fx.proj.mkfile("build.toml", &toml);
     let r5 = build(fx).unwrap();
     assert(r5.ok && r5.targets[0].emitted, "a changed step re-emits");
-}
 
-// A step must declare the project files it reads, its inputs must exist, and it must write its outputs.
-@test(timeout = 300)
-fn steps_declare_what_they_read_and_write(fx: &mut Fx) {
-    build_tool(fx);
+    // A step must declare the project files it reads, its inputs must exist, and it must write its outputs.
     fx.proj.mkfile("other.txt", "x");
     fx.proj.mkfile(
         "build.toml",
@@ -211,10 +291,16 @@ fn steps_declare_what_they_read_and_write(fx: &mut Fx) {
             gen_exe(),
         ).as_str(),
     );
-    let r = build(fx).unwrap();
-    assert(!r.ok && r.processes == 0, "an undeclared input stops the build before the step runs");
+    let (ru_res, erru) = build_captured(fx);
+    let ru = ru_res.unwrap();
+    assert(!ru.ok && ru.processes == 0, "an undeclared input stops the build before the step runs");
+    check_err(&erru, "[step.gen] names the project file 'other.txt' in its argv but not in 'inputs'");
+
     fx.proj.mkfile("build.toml", step_manifest("", ", \"missing.txt\"").as_str());
-    assert(!build(fx).unwrap().ok, "a missing input stops the build");
+    let (rm_res, errm) = build_captured(fx);
+    assert(!rm_res.unwrap().ok, "a missing input stops the build");
+    check_err(&errm, "[step.gen]: the input 'missing.txt' does not exist");
+
     fx.proj.mkfile(
         "build.toml",
         format(
@@ -223,12 +309,21 @@ fn steps_declare_what_they_read_and_write(fx: &mut Fx) {
             gen_exe(),
         ).as_str(),
     );
-    assert(!build(fx).unwrap().ok, "an output the step does not write fails the build");
+    let (ro_res, erro) = build_captured(fx);
+    assert(!ro_res.unwrap().ok, "an output the step does not write fails the build");
+    check_err(&erro, "[step.gen] did not write 'src/never.spc'");
+
     fx.proj.mkfile(
         "build.toml",
         "bin = \"app\"\nroot = \"src/main.spc\"\n\n[step.a]\nargv = [\"x\"]\ninputs = [\"b.txt\"]\noutputs = [\"a.txt\"]\n\n[step.b]\nargv = [\"x\"]\noutputs = [\"b.txt\"]\n",
     );
-    assert(build(fx).is_err(), "a step that reads a later step's output is a manifest error");
+    let (rd_res, errd) = build_captured(fx);
+    let rd_err = rd_res.unwrap_err();
+    assert(
+        rd_err.code == Code::InvalidArgument && rd_err.message.as_str().contains("build.toml"),
+        "a step that reads a later step's output is a manifest error",
+    );
+    check_err(&errd, "[step.a] reads 'b.txt', which [step.b] writes");
 }
 
 // A hook that logs each stage, lists the project's modules and the LIR functions (`+`: the user's `main` is
@@ -365,7 +460,11 @@ fn hooks_run_at_every_stage(fx: &mut Fx) {
     let mut hooks = probe(&mut log, 1, true, false);
     hooks.push(Box::new(bld::BackendHook::new("test.native", Box::new(be::NativeBackend {}))));
     let inst = bld::install(hooks).unwrap();
-    assert(bld::install(Vector::<Box<dyn bld::Hook>>::new()).is_err(), "one installation at a time");
+    let dup = bld::install(Vector::<Box<dyn bld::Hook>>::new()).unwrap_err();
+    assert(
+        dup.code == Code::InvalidArgument && dup.message.as_str().contains("installed already"),
+        "one installation at a time",
+    );
     let p = plan(fx).unwrap();
     assert(p.hooks.len() == 2 && p.hooks[0].as_str() == "test.native", "the installed hooks, by id");
     let r = build(fx).unwrap();

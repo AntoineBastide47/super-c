@@ -6,7 +6,7 @@ import utils::errors as diag;
 import string as cstring;
 import utils::diag_codes as dc;
 
-// Array-field wrappers: `{}` init zero-fills the omitted array (Super-C has no `[v; N]` repeat literal).
+// Array-field wrappers: `{}` init zero-fills the omitted array.
 struct Buf202 {
     pub b: [char; 202],
 }
@@ -120,6 +120,8 @@ fn offset_past_eof() {
     let mut e = diag::Errors::new();
     let b = render_into(&mut e, src, "eof", src.len() as u32 + 50, 1, ""); // clamped to src_len, no OOB
     assert(contains(&b, "error: eof"), "renders without overrun");
+    assert(contains(&b, "--> 2:1"), "clamped to end of source");
+    assert(contains(&b, "^") && !contains(&b, "^^"), "single caret at EOF");
 }
 
 // Every diagnostic code but a removed one (5) has a stable name, and the name gives the code back.

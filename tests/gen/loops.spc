@@ -170,19 +170,52 @@ extend Stmt {
 }
 
 extend LoopModel {
-    fn program(self: &LoopModel) String {
-        let mut s = String::from_str("static mut SINK: usize = 0;\n@noinline\nfn opr<T>(x: T) T {\n");
-        s.push_str("    unsafe SINK += 1;\n    return x;\n}\n");
-        s.push_str("fn main() i32 {\n    let mut v = Vector::<i64>::new();\n");
+    fn render_body(self: &LoopModel, s: &mut String) {
+        s.push_str("    let mut v = Vector::<i64>::new();\n");
         s.format_into("    for k in 0..opr::<usize>({}) {{\n        v.push(k as i64 * 3 + 1);\n    }}\n", self.n);
         s.format_into("    let s: []i64 = v[opr::<usize>({})..opr::<usize>({})];\n", self.slo, self.shi);
         s.push_str("    let mut acc: i64 = 0;\n");
         for i in 0..self.stmts.len() {
-            self.stmts.at(i).render(&mut s);
+            self.stmts.at(i).render(s);
         }
+    }
+
+    fn program(self: &LoopModel) String {
+        let mut s = String::from_str("static mut SINK: usize = 0;\n@noinline\nfn opr<T>(x: T) T {\n");
+        s.push_str("    unsafe SINK += 1;\n    return x;\n}\n");
+        s.push_str("fn main() i32 {\n");
+        self.render_body(&mut s);
         s.push_str("    return 0;\n}\n");
         return s;
     }
+}
+
+/// Check every seed in `seeds` in one BCE-on vs `SC_BCE=0` build pair, dispatching by CLI arg.
+pub fn check_seeds(stmts_max: u64, seeds: []u64) String {
+    let mut s = String::from_str("static mut SINK: usize = 0;\n@noinline\nfn opr<T>(x: T) T {\n");
+    s.push_str("    unsafe SINK += 1;\n    return x;\n}\n");
+    let mut m = loop_model(stmts_max);
+    let mut runs = Vector::<String>::new();
+    for k in 0..seeds.len() {
+        let mut rng = Rng::new(seeds[k]);
+        m.generate(&mut rng);
+        s.format_into("fn seed_{}() {{\n", k);
+        m.render_body(&mut s);
+        s.push_str("}\n");
+        let mut a = String::new();
+        a.push_u64(k as u64);
+        runs.push(a);
+    }
+    s.push_str("fn main(args: Vector<str>) i32 {\n    let k = args.at(1).parse_i64().unwrap();\n");
+    for k in 0..seeds.len() {
+        s.format_into("    if k == {} {{\n        seed_{}();\n    }}\n", k, k);
+    }
+    s.push_str("    return 0;\n}\n");
+    let mut rv = Vector::<str>::new();
+    for i in 0..runs.len() {
+        rv.push(runs.at(i).as_str());
+    }
+    return h::same_output(&s, [], ["SC_BCE=0"], rv[0..rv.len()]);
 }
 
 extend LoopModel as Model {

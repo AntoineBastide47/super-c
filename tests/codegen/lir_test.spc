@@ -141,6 +141,7 @@ fn the_verifier_checks_system_operations() {
         &mut err,
     );
     assert(q2.is_none(), "a result without a name");
+    assert(err.as_str().contains("an instruction with a result names it"), err.as_str());
     let q3 = lparse::parse(
         "lir ptr 8\nsym @h fn global\nfn @h\n  sig (ptr) -> void\nb0(v0: ptr):\n  v1 = sys.gsload.i64 v0\n  ret\n",
         &mut err,
@@ -149,6 +150,7 @@ fn the_verifier_checks_system_operations() {
     let p3 = q3.unwrap();
     let h = p3.syms[p3.find_symbol("h") as usize];
     assert(!v.check(&p3, "h", &p3.bodies[h.def as usize]), "a pointer offset into the gs segment");
+    assert(v.err.as_str().contains("the operands and the result its operation takes"), v.err.as_str());
 }
 
 @test
@@ -162,6 +164,82 @@ fn the_parser_names_the_line_and_column_of_an_error() {
     assert(err.as_str().starts_with("7:"), err.as_str());
     let q2 = lparse::parse("lir ptr 8\nsym @f fn global\nfn @f\n  sig () -> i32\nb0:\n  v0 = bogus.i32 1\n", &mut err);
     assert(q2.is_none(), "an unknown opcode");
+    assert(err.as_str().contains("unknown opcode"), err.as_str());
+}
+
+@test
+fn the_verifier_and_parser_reject_malformed_ir() {
+    let bad_verify: [(str, str); 8] = [
+        (
+            "lir ptr 8\nsym @f fn global\nfn @f\n  sig (i8) -> i64\nb0(v0: i8):\n  br v0, b1, b2\nb1:\n  v1 = iconst.i64 1\n  ret v1\nb2:\n  ret v1\n",
+            "does not dominate"
+        ),
+        (
+            "lir ptr 8\nsym @f fn global\nfn @f\n  sig (i64) -> i64\nb0(v0: i64):\n  jmp b1(v0)\nb1(v1: i64, v2: i64):\n  ret v1\n",
+            "one argument per parameter"
+        ),
+        (
+            "lir ptr 8\nsym @f fn global\nfn @f\n  sig (i32) -> i64\nb0(v0: i32):\n  jmp b1(v0)\nb1(v1: i64):\n  ret v1\n",
+            "edge argument of its parameter's type"
+        ),
+        (
+            "lir ptr 8\nsym @f fn global\nfn @f\n  sig () -> ptr\n  slot s0 size 8 align 3\nb0:\n  v0 = slotaddr s1\n  ret v0\n",
+            "the address of a slot"
+        ),
+        (
+            "lir ptr 8\nsym @f fn global\nfn @f\n  sig (ptr) -> i64\nb0(v0: ptr):\n  v1 = load.i64 v0 align 3 tbaa 1\n  ret v1\n",
+            "a type tag of the accessed type"
+        ),
+        (
+            "lir ptr 8\nsym @f fn global\nfn @f\n  sig (i64) -> void\nb0(v0: i64):\n  br v0, b1, b2\nb1:\n  ret\nb2:\n  ret\n",
+            "an i8 condition"
+        ),
+        (
+            "lir ptr 8\nsym @f fn global\nfn @f\n  sig (i8) -> void\nb0(v0: i8):\n  br v0, b1, b2\nb1:\n  jmp b2\nb2:\n  jmp b1\n",
+            "the CFG is irreducible"
+        ),
+        (
+            "lir ptr 8\nsym @f fn global\nfn @f\n  sig (ptr) -> i32\nb0(v0: ptr):\n  v1 = aload.i32 v0 release\n  ret v1\n",
+            "a pointer and a load order"
+        ),
+    ];
+    let mut err = String::new();
+    let mut v = verify::Verifier::new();
+    for k in 0..8usize {
+        let (src, want) = unsafe bad_verify[k];
+        let q = lparse::parse(src, &mut err);
+        assert(q.is_some(), err.as_str());
+        let p = q.unwrap();
+        let f = p.syms[p.find_symbol("f") as usize];
+        assert(!v.check(&p, "f", &p.bodies[f.def as usize]), want);
+        assert(v.err.as_str().contains(want), v.err.as_str());
+    }
+    let bad_parse: [(str, str); 6] = [
+        ("lir ptr 3\n", "the pointer size is 4 or 8"),
+        ("lir ptr 8\nsym @f fn global\nsym @f fn global\n", "the symbol is declared twice"),
+        (
+            "lir ptr 8\nsym @f fn global\nfn @f\n  sig () -> i32\nb0:\n  v0 = iconst.i32 1\n  ret v0\n  v1 = iconst.i32 2\n",
+            "an instruction after its block's terminator"
+        ),
+        (
+            "lir ptr 8\nsym @f fn global\nfn @f\n  sig () -> i32\nb0:\n  v0 = iconst.i32 1\n",
+            "last block has no terminator"
+        ),
+        (
+            "lir ptr 8\nsym @f fn global\nfn @f\n  sig (ptr) -> i64\nb0(v0: ptr):\n  v1 = load.i64 v0 align 99\n  ret v1\n",
+            "an alignment is 0 to 15"
+        ),
+        (
+            "lir ptr 8\nsym @f fn global\nfn @f\n  sig (ptr) -> i64\nb0(v0: ptr):\n  v1 = load.i64 v0 align 3 tbaa 99\n  ret v1\n",
+            "a type tag is 0 to 15"
+        ),
+    ];
+    for k in 0..6usize {
+        let (src, want) = unsafe bad_parse[k];
+        let q = lparse::parse(src, &mut err);
+        assert(q.is_none(), want);
+        assert(err.as_str().contains(want), err.as_str());
+    }
 }
 
 @test

@@ -9,9 +9,30 @@ import std::parallel::runtime as rt;
 import std::parallel::arc as arc;
 import std::parallel::atomics as atomics;
 import std::parallel::platform as platform;
-import std::time as time;
 
 const BOUND_NS: u64 = 5000000000;
+
+/// Short spin/yield followed by bounded backoff (50 us -> 200 us -> 1 ms) so fast state changes settle
+/// without waiting a full 1 ms (or 15.6 ms Windows clock tick), while replay mode still yields the CPU.
+pub fn poll_pause(spins: &mut u32) {
+    let s = *spins;
+    if s < 4 {
+        *spins = s + 1;
+        rt::yield_now();
+        return;
+    }
+    if s < 12 {
+        *spins = s + 1;
+        rt::sleep_ns(50000);
+        return;
+    }
+    if s < 20 {
+        *spins = s + 1;
+        rt::sleep_ns(200000);
+        return;
+    }
+    rt::sleep_ns(1000000);
+}
 
 /// Whether the task `key` names has a wait record: it is at (or past) the park it is heading for, so a
 /// cancellation requested now is claimed by that park rather than delivered to a task still running.
@@ -31,11 +52,12 @@ fn parked(key: rt::TaskKey, rows: &mut Vector<rt::TaskInfo>) bool {
 pub fn wait_parked(key: rt::TaskKey) bool {
     let deadline = platform::now_ns() + BOUND_NS;
     let mut rows = Vector::<rt::TaskInfo>::new();
+    let mut spins: u32 = 0;
     while !parked(key, &mut rows) {
         if platform::now_ns() > deadline {
             return false;
         }
-        time::sleep(time::Duration::from_millis(1));
+        poll_pause(&mut spins);
     }
     return true;
 }
@@ -43,11 +65,12 @@ pub fn wait_parked(key: rt::TaskKey) bool {
 /// Wait until at least `want` live tasks wait on `kind` (a `rt::WK_*` value).
 pub fn wait_waiting(kind: i32, want: usize) bool {
     let deadline = platform::now_ns() + BOUND_NS;
+    let mut spins: u32 = 0;
     while rt::tasks_waiting(kind) < want {
         if platform::now_ns() > deadline {
             return false;
         }
-        time::sleep(time::Duration::from_millis(1));
+        poll_pause(&mut spins);
     }
     return true;
 }
@@ -70,6 +93,7 @@ fn live_tasks(rows: &mut Vector<rt::TaskInfo>) usize {
 pub fn wait_gone(key: rt::TaskKey) bool {
     let deadline = platform::now_ns() + BOUND_NS;
     let mut rows = Vector::<rt::TaskInfo>::new();
+    let mut spins: u32 = 0;
     loop {
         rows.clear();
         rt::task_snapshot(&mut rows);
@@ -86,7 +110,7 @@ pub fn wait_gone(key: rt::TaskKey) bool {
         if platform::now_ns() > deadline {
             return false;
         }
-        time::sleep(time::Duration::from_millis(1));
+        poll_pause(&mut spins);
     }
 }
 
@@ -94,11 +118,12 @@ pub fn wait_gone(key: rt::TaskKey) bool {
 pub fn wait_quiescent() bool {
     let deadline = platform::now_ns() + BOUND_NS;
     let mut rows = Vector::<rt::TaskInfo>::new();
+    let mut spins: u32 = 0;
     while live_tasks(&mut rows) != 0 {
         if platform::now_ns() > deadline {
             return false;
         }
-        time::sleep(time::Duration::from_millis(1));
+        poll_pause(&mut spins);
     }
     return true;
 }
@@ -107,11 +132,12 @@ pub fn wait_quiescent() bool {
 /// back and the pool released what is past its budget.
 pub fn wait_pool_within(bytes: usize) bool {
     let deadline = platform::now_ns() + BOUND_NS;
+    let mut spins: u32 = 0;
     while rt::pool_retained_bytes() > bytes {
         if platform::now_ns() > deadline {
             return false;
         }
-        time::sleep(time::Duration::from_millis(1));
+        poll_pause(&mut spins);
     }
     return true;
 }
@@ -119,11 +145,12 @@ pub fn wait_pool_within(bytes: usize) bool {
 /// Wait until a shared counter reaches `want`.
 pub fn wait_count(c: &arc::Arc<atomics::Atomic<i64>>, want: i64) bool {
     let deadline = platform::now_ns() + BOUND_NS;
+    let mut spins: u32 = 0;
     while c.get().load(atomics::MemoryOrder::Acquire) < want {
         if platform::now_ns() > deadline {
             return false;
         }
-        time::sleep(time::Duration::from_millis(1));
+        poll_pause(&mut spins);
     }
     return true;
 }
@@ -148,11 +175,12 @@ pub fn wait_os_parked(want: usize) bool {
         return true;
     }
     let deadline = platform::now_ns() + BOUND_NS;
+    let mut spins: u32 = 0;
     while sc_runtime::sc_rt_parked() < want {
         if platform::now_ns() > deadline {
             return false;
         }
-        time::sleep(time::Duration::from_millis(1));
+        poll_pause(&mut spins);
     }
     return true;
 }

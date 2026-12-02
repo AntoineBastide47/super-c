@@ -34,7 +34,7 @@ fn guarded(n: usize) SliceMut<'static, i32> {
     let base = unsafe VirtualAlloc(null, 131072, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE) as *mut u8;
     let mut old: u64 = 0; // a DWORD, written through `void *`
     if base == null || unsafe VirtualProtect(base + 65536, 65536, PAGE_NOACCESS, (&mut old) as *mut u64 as *mut void) == 0 {
-        return guarded(0);
+        panic("guarded: VirtualAlloc/VirtualProtect failed");
     }
     return unsafe SliceMut::<i32> { ptr: (base + 65536 - n * 4) as *mut i32, len: n };
 }
@@ -51,21 +51,24 @@ fn guarded(n: usize) SliceMut<'static, i32> {
     let pg = unsafe sc_runtime::sc_rt_page_size();
     let base = unsafe sc_runtime::sc_rt_stack_alloc(2 * pg) as *mut u8;
     if base == null || unsafe mprotect(base + pg, pg, PROT_NONE) != 0 {
-        return guarded(0);
+        panic("guarded: mprotect failed");
     }
     return unsafe SliceMut::<i32> { ptr: (base + pg - n * 4) as *mut i32, len: n };
 }
 )";
 }
 
-// Thirteen elements end at a page with no access: every form whose inactive lanes cover that page
-// runs without a fault, and the active lanes read and write their elements.
+// Batched runtime tests for masked memory: guard-page non-faulting, lowest-active-lane trap messages,
+// compress_store slice bounds, and disjoint-half masked stores (threaded on native, sequential on wasm).
 @test
-fn inactive_lanes_never_touch_a_guard_page() {
+fn masked_memory_runtime_cases() {
     let mut src = String::from_str("import std::simd;\n");
+    if !h::simd_lane() {
+        src.push_str("import std::parallel::thread as thread;\n");
+    }
     src.push_str(guard_prelude());
     src.push_str(
-        M"(fn main() i32 {
+        M"(fn case_guard() i32 {
     let s = guarded(13);
     for i in 0..13usize {
         s[i] = i as i32;
@@ -95,9 +98,135 @@ fn inactive_lanes_never_touch_a_guard_page() {
     }
     return 0;
 }
+fn case_trap(k: u64) i32 {
+    let a = [1, 2, 3, 4, 5, 6];
+    let ix = Simd::<u64, 4>::from_array([5, k, 0, k + 1]);
+    let v = simd::gather(a, ix, Mask::<4>::splat(true), Simd::<i32, 4>::splat(0));
+    let w = simd::load_masked(a, k as usize, Mask::<4>::from_bits_truncate(0b1110), v);
+    return w[1] - w[1];
+}
+fn case_compress(k: usize) i32 {
+    let mut a = [0.0f32; 12];
+    let mut d = [0i64; 3];
+    let v = simd::iota::<f32, 16>();
+    let w = simd::iota::<i64, 4>() + Simd::<i64, 4>::splat(1);
+    if k >= 200 {
+        return simd::compress_store(a, k - 200, Mask::<16>::from_bits_truncate(0), v) as i32;
+    }
+    if k >= 100 {
+        let n = simd::compress_store(d, k - 100, Mask::<4>::from_bits_truncate(0b1011), w);
+        if n != 3 || d[0] != 1 || d[1] != 2 || d[2] != 4 {
+            return 1;
+        }
+        return 0;
+    }
+    let n = simd::compress_store(a, k, Mask::<16>::from_bits_truncate(0b1000_0001_0100), v);
+    if n != 3 || a[8] != 0.0 || a[9] != 2.0 || a[10] != 4.0 || a[11] != 11.0 {
+        return 2;
+    }
+    return 0;
+}
+static mut DISJOINT: [i32; 8] = [0; 8];
+fn half(hi: bool) {
+    let s = unsafe SliceMut::<i32> { ptr: &mut DISJOINT[0], len: 8 };
+    let m = Mask::<8>::from_bits_truncate(if hi {
+        0xF0u64
+    } else {
+        0x0Fu64
+    });
+    let base = if hi {
+        1000
+    } else {
+        1
+    };
+    let step = if hi {
+        3
+    } else {
+        2
+    };
+    for r in 0..200 {
+        let v = Simd::<i32, 8>::splat(r * step + base) + simd::iota::<i32, 8>();
+        simd::store_masked(s, 0, m, v);
+        simd::scatter(s, simd::iota::<u32, 8>(), m, v + v);
+    }
+}
+fn check_disjoint_lanes() i32 {
+    for i in 0..4usize {
+        if unsafe DISJOINT[i] != 798 + 2 * i as i32 {
+            return 1 + i as i32;
+        }
+    }
+    for i in 4..8usize {
+        if unsafe DISJOINT[i] != 3194 + 2 * i as i32 {
+            return 10 + i as i32;
+        }
+    }
+    return 0;
+}
 )",
     );
-    h::expect_run("guard page", &src, "", "");
+    if h::simd_lane() {
+        src.push_str(
+            M"(fn case_disjoint() i32 {
+    half(true);
+    for i in 0..4usize {
+        if unsafe DISJOINT[i] != 0 {
+            return 20 + i as i32;
+        }
+    }
+    half(false);
+    return check_disjoint_lanes();
+}
+)",
+        );
+    } else {
+        src.push_str(
+            M"(fn case_disjoint() i32 {
+    let t = thread::spawn(fn() {
+        half(true);
+    });
+    half(false);
+    t.join();
+    return check_disjoint_lanes();
+}
+)",
+        );
+    }
+    src.push_str(
+        M"(fn main(args: Vector<str>) i32 {
+    let k = args.at(1).parse_u64().unwrap();
+    if k == 0 {
+        return case_guard();
+    }
+    if k == 1 {
+        return case_disjoint();
+    }
+    if k < 20 {
+        return case_trap(k - 10);
+    }
+    return case_compress((k - 100) as usize);
+}
+)",
+    );
+    h::expect_runs(
+        "masked memory runtime cases",
+        &src,
+        ["0", "1", "16", "15", "13", "109", "110", "113", "200", "201", "312", "313"],
+        [
+            "",
+            "",
+            "lane 1: index out of bounds: the index is 6 but the length is 6",
+            "lane 3: index out of bounds: the index is 6 but the length is 6",
+            "lane 3: index out of bounds: the index is 3 + 3 but the length is 6",
+            "",
+            "index out of bounds: 3 lanes from 10 but the length is 12",
+            "index out of bounds: 3 lanes from 13 but the length is 12",
+            "",
+            "index out of bounds: 3 lanes from 1 but the length is 3",
+            "",
+            "index out of bounds: 0 lanes from 13 but the length is 12",
+        ],
+    );
 }
 
 // A store whose active lanes include one out of bounds traps before any write: the SIGABRT handler
@@ -187,6 +316,9 @@ fn pick3(ok: bool) i32 {
             eprintln("mode {}: exit {}: {}", mode, r.exit, r.err.as_str());
         }
         assert(r.exit == 0, "unchanged before the trap, lane order, and the count inside its window");
+        if mi < 2 {
+            assert(r.err.contains("index out of bounds"), "aborted specifically due to out-of-bounds lane");
+        }
     }
 }
 
@@ -257,66 +389,6 @@ const fn raw(m: u64) i32 {
         eprintln("{}", d.as_str());
     }
     assert(d.len() == 0, "masked memory as constants");
-    let src = M"(import std::simd;
-fn main(args: Vector<str>) i32 {
-    let a = [1, 2, 3, 4, 5, 6];
-    let k = args.at(1).parse_u64().unwrap();
-    let ix = Simd::<u64, 4>::from_array([5, k, 0, k + 1]);
-    let v = simd::gather(a, ix, Mask::<4>::splat(true), Simd::<i32, 4>::splat(0));
-    let w = simd::load_masked(a, k as usize, Mask::<4>::from_bits_truncate(0b1110), v);
-    return w[1] - w[1];
-}
-)";
-    // An index past the slice, the lowest of two, a start past.
-    h::expect_runs(
-        "masked traps",
-        src,
-        ["6", "5", "3"],
-        [
-            "lane 1: index out of bounds: the index is 6 but the length is 6",
-            "lane 3: index out of bounds: the index is 6 but the length is 6",
-            "lane 3: index out of bounds: the index is 3 + 3 but the length is 6",
-        ],
-    );
-}
-
-// `compress_store` at the end of its slice: a count that ends at the slice's end stores, one past it
-// traps with the count, the start and the length, and so does a start past the slice under no lane.
-// Lanes of 4 bytes of a 64-byte vector, and of 8 bytes into a slice shorter than the vector.
-@test
-fn compress_store_traps_on_a_count_past_its_slice() {
-    let src = M"(import std::simd;
-fn main(args: Vector<str>) i32 {
-    let mut a = [0.0f32; 12];
-    let mut d = [0i64; 3];
-    let k = args.at(1).parse_u64().unwrap() as usize;
-    let v = simd::iota::<f32, 16>();
-    let w = simd::iota::<i64, 4>() + Simd::<i64, 4>::splat(1);
-    if k >= 200 {
-        return simd::compress_store(a, k - 200, Mask::<16>::from_bits_truncate(0), v) as i32;
-    }
-    if k >= 100 {
-        let n = simd::compress_store(d, k - 100, Mask::<4>::from_bits_truncate(0b1011), w);
-        return (n - 3) as i32 + (d[0] - 1) as i32 + (d[1] - 2) as i32 + (d[2] - 4) as i32;
-    }
-    let n = simd::compress_store(a, k, Mask::<16>::from_bits_truncate(0b1000_0001_0100), v);
-    return (n - 3) as i32 + (a[8] + a[9] - 2.0 + a[10] - 4.0 + a[11] - 11.0) as i32;
-}
-)";
-    h::expect_runs(
-        "compress_store at the end of its slice",
-        src,
-        ["9", "10", "13", "100", "101", "212", "213"],
-        [
-            "",
-            "index out of bounds: 3 lanes from 10 but the length is 12",
-            "index out of bounds: 3 lanes from 13 but the length is 12",
-            "",
-            "index out of bounds: 3 lanes from 1 but the length is 3",
-            "",
-            "index out of bounds: 0 lanes from 13 but the length is 12",
-        ],
-    );
 }
 
 // A masked store needs its slice mutably borrowed: a live shared borrow conflicts, as for `store`.
@@ -331,7 +403,7 @@ fn masked_stores_borrow_their_slice() {
     for c in calls {
         let mut src = String::from_str(pre);
         src.format_into("{}\n    return *r;\n}}\n", c);
-        h::expect_err_msg(c, &src, "borrow");
+        h::expect_err_msg(c, &src, "cannot borrow this value as mutable while it is already borrowed as immutable");
     }
 }
 
@@ -341,78 +413,6 @@ const fn pick_lane(lane: bool) usize {
         return 2;
     }
     return 0;
-}
-
-// Two threads store to the two halves of one slice through masked stores and scatters whose inactive
-// lanes cover the other half: no lane outside its mask is written, so each half ends with its own
-// thread's last values. WASI has no threads: there one half runs first, and the other half must hold its
-// zeros.
-@test
-fn disjoint_masked_stores_keep_their_halves() {
-    if h::simd_lane() {
-        h::expect_run(
-            "disjoint masked stores",
-            M"(import std::simd;
-static mut A: [i32; 8] = [0; 8];
-fn half(hi: bool) {
-    let s = unsafe SliceMut::<i32> { ptr: &mut A[0], len: 8 };
-    let m = Mask::<8>::from_bits_truncate(if hi {
-        0xF0u64
-    } else {
-        0x0Fu64
-    });
-    for r in 0..200 {
-        let v = Simd::<i32, 8>::splat(r);
-        simd::store_masked(s, 0, m, v);
-        simd::scatter(s, simd::iota::<u32, 8>(), m, v + v);
-    }
-}
-fn main() i32 {
-    half(true);
-    if unsafe A[0] != 0 || unsafe A[3] != 0 {
-        return 1;
-    }
-    half(false);
-    return unsafe A[0] + unsafe A[7] - 796;
-}
-)",
-            "",
-            "",
-        );
-        return;
-    }
-    let src = M"(import std::simd;
-import std::parallel::thread as thread;
-static mut A: [i32; 8] = [0; 8];
-fn half(hi: bool) {
-    let s = unsafe SliceMut::<i32> { ptr: &mut A[0], len: 8 };
-    let m = Mask::<8>::from_bits_truncate(if hi {
-        0xF0u64
-    } else {
-        0x0Fu64
-    });
-    for r in 0..200 {
-        let v = Simd::<i32, 8>::splat(r);
-        simd::store_masked(s, 0, m, v);
-        simd::scatter(s, simd::iota::<u32, 8>(), m, v + v);
-    }
-}
-fn main() i32 {
-    let t = thread::spawn(fn() {
-        half(true);
-    });
-    half(false);
-    t.join();
-    return unsafe A[0] + unsafe A[7] - 796;
-}
-)";
-    let b = h::diff_build(src, []);
-    assert(b.built, b.diag.as_str());
-    let r = h::diff_run(&b, "");
-    if r.exit != 0 {
-        eprintln("exit {}: {}", r.exit, r.err.as_str());
-    }
-    assert(r.exit == 0, "each half holds its own thread's stores");
 }
 
 // Every rearranging, reducing and memory form over integer and float lanes, emitted and compiled with

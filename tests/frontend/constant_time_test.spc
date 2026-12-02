@@ -76,13 +76,16 @@ fn secrets_reach_no_c_function() {
     );
     b.add_at(
         "a call outside it",
-        format("{}fn main() i32 {{\n    return unsafe leak(Secret::new(1)) as i32;\n}}\n", ext).as_str(),
+        format("{}@used fn f() i32 {{\n    return unsafe leak(Secret::new(1)) as i32;\n}}\n", ext).as_str(),
         leak,
         "6:19",
     );
     b.add_at(
         "its address",
-        format("{}fn main() i32 {{\n    let g = unsafe leak;\n    return unsafe g(Secret::new(1)) as i32;\n}}\n", ext).as_str(),
+        format(
+            "{}@used fn f() i32 {{\n    let g = unsafe leak;\n    return unsafe g(Secret::new(1)) as i32;\n}}\n",
+            ext,
+        ).as_str(),
         leak,
         "7:21",
     );
@@ -99,19 +102,16 @@ fn secrets_reach_no_c_function() {
 }
 
 @test
-fn exit_cases_01() {
+fn exit_cases_00() {
     let mut b = h::ExitBatch::new();
     secret_operations(&mut b);
     b.run();
 }
 
-// Each operation of `Secret` against the integer it models, at each width, and the constant-time
-// kernels against their plain versions: a quarter round, a conditional swap, a table read at a secret
-// index, a comparison of byte strings, a loop over secret bytes (vectorized in release), and secrets
-// through a closure, a `dyn` call, a `Vector` and a helper that is not constant-time.
+// Each operation of `Secret` against the integer it models, at each width (the kernels are built
+// and run in both debug and release by `constant_time_holds_in_release`).
 fn secret_operations(b: &mut h::ExitBatch) {
     b.add("operations against their integers", OPERATIONS, 0);
-    b.add("kernels against their plain versions", KERNELS, 0);
 }
 
 const OPERATIONS: str = M"(import std::crypto::secret as *;

@@ -91,7 +91,8 @@ fn from_heap<T>(p: *mut T) T
 
 // Record `e` as handle `h`'s last error; its status.
 fn fail(h: *mut Handle, e: ApiError) i32 {
-    unsafe (*h).err = e.message.clone();
+    unsafe (*h).err.clear();
+    unsafe (*h).err.push_str(&e.message);
     return status(e.code);
 }
 

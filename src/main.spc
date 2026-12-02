@@ -218,7 +218,11 @@ fn lint_project(
     let mut lf = cpu_set;
     let mut lerr = String::new();
     let lm = if has_manifest(".") {
-        bman::load("build.toml", false)
+        let mo = bman::load("build.toml", false);
+        if mo.is_none() {
+            return 1;
+        }
+        mo
     } else {
         Option::<bman::Manifest>::None
     };
@@ -2731,31 +2735,34 @@ pub(package) fn run(argv: Vector<str>, tools: Option<LintTools>) i32 {
         let whole = file.len() == 0;
         if whole && tools.is_none() && has_manifest(".") && stdlib::getenv("SC_TOOLS_RUN") == null {
             // A project with analyzers lints through its tool compiler, which runs them after.
-            if let Some(tm) = bman::load("build.toml", co.bootstrap_tags) {
-                if tm.tools.len() != 0 {
-                    let tcx = bsys::BuildCtx {
-                        jobs: jobs,
-                        std_dir: std_dir.as_str(),
-                        ce_steps: if co.ce_steps != 0 {
-                            co.ce_steps
-                        } else {
-                            tm.ce_steps
-                        },
-                        ce_mem: if co.ce_mem != 0 {
-                            co.ce_mem
-                        } else {
-                            tm.ce_mem
-                        },
-                        target: co.target,
-                        bootstrap_tags: co.bootstrap_tags,
-                        lint: co.lint,
-                        transpiler: "",
-                        target_features: co.target_features.as_str(),
-                        simd_width: co.simd_width,
-                        simd_dispatch: co.simd_dispatch.as_str(),
-                    };
-                    return bsys::manifest_tools(&tm, &argv, &tcx);
-                }
+            let tmo = bman::load("build.toml", co.bootstrap_tags);
+            if tmo.is_none() {
+                return 1;
+            }
+            let tm = tmo.unwrap();
+            if tm.tools.len() != 0 {
+                let tcx = bsys::BuildCtx {
+                    jobs: jobs,
+                    std_dir: std_dir.as_str(),
+                    ce_steps: if co.ce_steps != 0 {
+                        co.ce_steps
+                    } else {
+                        tm.ce_steps
+                    },
+                    ce_mem: if co.ce_mem != 0 {
+                        co.ce_mem
+                    } else {
+                        tm.ce_mem
+                    },
+                    target: co.target,
+                    bootstrap_tags: co.bootstrap_tags,
+                    lint: co.lint,
+                    transpiler: "",
+                    target_features: co.target_features.as_str(),
+                    simd_width: co.simd_width,
+                    simd_dispatch: co.simd_dispatch.as_str(),
+                };
+                return bsys::manifest_tools(&tm, &argv, &tcx);
             }
         }
         unsafe LINT_PROOFS = lint_proofs;

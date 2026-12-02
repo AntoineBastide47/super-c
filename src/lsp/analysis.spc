@@ -1866,6 +1866,7 @@ pub(package) fn lower_item(p: &mut loader::Package, d: DefId, out: &mut core::Co
     let pkg = p as *mut loader::Package;
     let mut ow = bfx::Owner::new(pkg);
     let mut ctx = bfi::BorrowCtx::new();
+    ctx.elaborate = true;
     reach_for(p, m);
     let mut cirv = lsp_engine(p);
     cirv.all_typed = true;

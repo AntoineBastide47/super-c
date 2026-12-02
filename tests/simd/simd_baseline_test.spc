@@ -2,13 +2,14 @@
 // runs. The kernels come prebuilt (kernels.sh): this test compiles the host's C files into the library the
 // module links, `build/simd_baseline/<arch>/libsimd_baseline.a`, under a scratch project, and builds and
 // runs a program over the module there, so the suite itself links no C kernel.
+import tests::harness as h;
 import tests::cli_harness as cli;
 import std::platform::fs;
 
 @test(timeout = 300)
 fn simd_baseline_kernels_match_the_scalar_loops() {
-    if !cli::has_cc() {
-        return; // the C compiler builds it
+    if cli::on_wasm() || h::simd_lane() || !cli::has_cc() {
+        return; // native C compiler builds it
     }
     let arch = if ARCH == Arch::AArch64 {
         "aarch64"

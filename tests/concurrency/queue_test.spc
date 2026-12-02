@@ -8,7 +8,6 @@ import tests::concurrency::parallel_harness as ph;
 import std::parallel::sync as sync;
 import std::parallel::atomics as atomics;
 import std::parallel::arc as arc;
-import std::parallel::platform as platform;
 import std::parallel::task as task;
 import std::time as time;
 

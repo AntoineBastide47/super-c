@@ -129,7 +129,7 @@ fn numbered(n: usize, seed: u64) Vector<String> {
     let mut rng = random::Pcg32::new(seed, 3);
     let mut v = Vector::<String>::new();
     for _ in 0..n {
-        let mut s = String::from_str("item-");
+        let mut s = String::from_str("slice-algo-heap-owned-string-item-");
         s.push_i64(rng.next_u32() % 500);
         v.push(s);
     }
@@ -341,9 +341,10 @@ fn selection_is_correct_and_linear() {
             continue;
         }
         for kind in 0..PATTERNS {
+            let base = pattern(kind, n, 3 + kind as u64);
+            let want = reference_sorted(&base);
             for k in [0usize, n / 3, n / 2, n - 1] {
-                let mut v = pattern(kind, n, 3 + k as u64);
-                let want = reference_sorted(&v);
+                let mut v = base.clone();
                 let cmps = count_select_cmps(&mut v, k);
                 assert_eq(*v.at(k), *want.at(k));
                 for i in 0..n {
@@ -568,7 +569,7 @@ fn stable_sort_scratch_comes_from_the_given_allocator() {
     {
         let mut v = Vector::<String, Counting>::new_in(Counting { c: cp });
         for i in 0..200 {
-            let mut s = String::from_str("k");
+            let mut s = String::from_str("slice-algo-scratch-sort-heap-key-");
             s.push_i64(i * 7919 % 200);
             v.push(s);
         }
@@ -631,13 +632,25 @@ fn integer_stable_sort_takes_the_radix_path() {
     radix_case(|x: u32| x as usize % 7);
 }
 
+extern "C" {
+    fn sc_lk_stats_enable() i32;
+    fn sc_lk_counts(out: *mut u64) void;
+}
+
 @test
 fn in_place_stable_sort_is_stable_and_allocation_free_by_design() {
+    let _ = unsafe sc_lk_stats_enable();
+    let mut before: [u64; 2] = [0, 0];
+    let mut after: [u64; 2] = [0, 0];
     for n in SIZES {
         for kind in 0..PATTERNS {
             let mut v = pattern(kind, n, 31 + n as u64);
             let want = reference_sorted(&v);
+            unsafe sc_lk_counts(&mut before[0]);
             v.sort_stable_in_place();
+            unsafe sc_lk_counts(&mut after[0]);
+            assert_eq(after[0], before[0]);
+            assert_eq(after[1], before[1]);
             assert(v == want, "sort_stable_in_place");
         }
     }
@@ -647,7 +660,11 @@ fn in_place_stable_sort_is_stable_and_allocation_free_by_design() {
         for i in 0..n {
             v.push(Tagged { key: rng.next_u32() % 11, pos: i as u32 });
         }
+        unsafe sc_lk_counts(&mut before[0]);
         v.sort_stable_in_place_by(|a: &Tagged, b: &Tagged| a.key.cmp(&b.key));
+        unsafe sc_lk_counts(&mut after[0]);
+        assert_eq(after[0], before[0]);
+        assert_eq(after[1], before[1]);
         for i in 1..n {
             let a = v.at(i - 1);
             let b = v.at(i);
@@ -657,7 +674,11 @@ fn in_place_stable_sort_is_stable_and_allocation_free_by_design() {
         for i in 0..n {
             k.push(Tagged { key: (n - i) as u32 % 5, pos: i as u32 });
         }
+        unsafe sc_lk_counts(&mut before[0]);
         k.as_mut_slice().sort_stable_in_place_by_key(|t: &Tagged| t.key);
+        unsafe sc_lk_counts(&mut after[0]);
+        assert_eq(after[0], before[0]);
+        assert_eq(after[1], before[1]);
         for i in 1..n {
             assert(
                 k.at(i - 1).key < k.at(i).key || k.at(i - 1).key == k.at(i).key && k.at(i - 1).pos < k.at(i).pos,
@@ -668,7 +689,11 @@ fn in_place_stable_sort_is_stable_and_allocation_free_by_design() {
     // Owned elements move by rotations only: none is lost or duplicated (the leak gate checks).
     for n in [0usize, 5, 21, 300, 1500] {
         let mut s = numbered(n, n as u64 + 9);
+        unsafe sc_lk_counts(&mut before[0]);
         s.sort_stable_in_place();
+        unsafe sc_lk_counts(&mut after[0]);
+        assert_eq(after[0], before[0]);
+        assert_eq(after[1], before[1]);
         assert(strings_sorted(&s), "in-place strings");
     }
     let mut a = Array::<i64, 5>::new();

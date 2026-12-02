@@ -16,21 +16,26 @@ fn inline_splices_a_void_callee() {
         "fn bump(p: &mut i32) {\n    *p = *p + 1;\n}\nfn main() i32 {\n    let mut x = 1;\n    bump(&mut x);\n    return x - 2;\n}\n",
     );
     let root = p.dir();
-    let r = cli::superc_env_in(root, "SC_INLINE_STATS", "1", "build");
+    let r = cli::superc_env_in(root, "SC_INLINE_STATS", "1", "build --emit-c");
     assert(r.ok(), "the build succeeds");
     assert(r.out_has("inline considered 1 inlined 1 "), "the void call is inlined");
 }
 
 // One build with every report switch on. SC_BUILD_STATS names a sink for one JSON object per engine build:
 // every phase of the partition, the objects, and the cache switches ("-" is stderr, which the harness
-// captures). SC_BCE_STATS, SC_INLINE_STATS and SC_CEMIT_STATS print their own lines.
+// captures). SC_BCE_STATS, SC_INLINE_STATS, SC_CEMIT_STATS, and SC_BORROW_STATS print their own lines.
 @test
 fn stats_switches_report_in_one_build() {
     let p = cli::proj_new();
     p.mkfile("build.toml", "bin = \"app\"\nroot = \"src/main.spc\"\n");
     p.mkfile("src/main.spc", PROG);
     let root = p.dir();
-    let r = cli::superc_env_in(root, "SC_BUILD_STATS", "- SC_BCE_STATS=1 SC_INLINE_STATS=1 SC_CEMIT_STATS=1", "build");
+    let r = cli::superc_env_in(
+        root,
+        "SC_BUILD_STATS",
+        "- SC_BCE_STATS=1 SC_INLINE_STATS=1 SC_CEMIT_STATS=1 SC_BORROW_STATS=1",
+        "build",
+    );
     assert(r.ok(), "the build succeeds");
     assert(r.out_has("bce total"), "the bounds-check stats line is printed");
     assert(r.out_has("inline considered"), "the inliner stats line is printed");
@@ -42,21 +47,11 @@ fn stats_switches_report_in_one_build() {
     assert(r.out_has(",\"total\":"), "the total is reported");
     assert(r.out_has("\"mem\":{\"on\":false"), "memory tracking is off without SC_BUILD_MEM");
     assert(r.out_has("\"emit_cache\":true"), "the cache switches are recorded");
-    assert(!r.out_has("\"units\":0,") && !r.out_has("\"stale\":0,"), "a cold build writes every object the link takes");
-}
-
-// The borrow pass frees each analysis slot once no job will lease it again, except under the borrow
-// probe: SC_BORROW_STATS reads every slot after the stage, its retained scratch included. The table
-// accounts for the whole stage: its prologue (the type publication, the per-module scans) and the
-// keep run once, each module's checker setup once per module.
-@test
-fn borrow_probe_reads_the_slots_after_the_stage() {
-    let p = cli::proj_new();
-    p.mkfile("build.toml", "bin = \"app\"\nroot = \"src/main.spc\"\n");
-    p.mkfile("src/main.spc", PROG);
-    let root = p.dir();
-    let r = cli::superc_env_in(root, "SC_BORROW_STATS", "1", "build");
-    assert(r.ok(), "the build succeeds");
+    assert(
+        r.out_has("\"units\":") && !r.out_has("\"units\":0,") && r.out_has("\"stale\":") && !r.out_has("\"stale\":0,"),
+        "a cold build writes every object the link takes",
+    );
+    // SC_BORROW_STATS reads every slot after the stage, its retained scratch included.
     assert(r.out_has("borrow-probe"), "the probe report is printed");
     assert(r.out_has("retained scratch: forest "), "the report reads the slot's retained scratch");
     let t = r.text();
@@ -162,9 +157,11 @@ fn vector_report_names_each_scalar_loop_once() {
     let root = p.dir();
     let r = cli::superc_env_in(root, "SC_VEC_REPORT", "1", "build -O3");
     assert(r.ok(), "the build succeeds");
-    assert(
-        r.out_has(":3:5: not vectorized: an instruction it does not widen (`mul`)"),
-        "the products' loop is reported",
-    );
+    let needle = ":3:5: not vectorized: an instruction it does not widen (`mul`)";
+    let out = r.text();
+    let first = out.find(needle);
+    assert(first >= 0, "the products' loop is reported");
+    let rest = out.slice(first as usize + needle.len(), out.len());
+    assert(rest.find(needle) < 0, "the products' loop is reported once");
     assert(!r.out_has(":10:5: not vectorized"), "the sum's loop is not");
 }

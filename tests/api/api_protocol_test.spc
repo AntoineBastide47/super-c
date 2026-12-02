@@ -177,8 +177,6 @@ fn requests_check_revisions_and_page_results() {
     assert_eq(seen, 3usize);
     assert_eq(cursor, -1);
     // A change makes the revision stale until the next commit.
-    let rev = all.at_key("id").get_i64();
-    let _ = rev;
     let set = obj(["workspace", "1", "file", q(APP).as_str(), "text", q(SRC).as_str(), "expected_version", "0"]);
     let sr = call(&mut sv, req(10, "set_file_text", set).as_str());
     assert_eq(code_of(sr).as_str(), "invalid_argument"); // the file is at no version 0: it was never set
@@ -232,12 +230,35 @@ fn every_query_answers() {
     assert_eq(sym.at_key("result").at_key("symbol").value_str("name"), "twice");
     assert_eq(sym.at_key("result").at_key("symbol").value_str("kind"), "Function");
     let hov = query(&mut sv, "navigation", "hover", &fa, "");
-    assert(hov.at_key("result").value_str("text").contains("twice"), "the hover text");
-    let none = query(&mut sv, "navigation", "hover", format("{{\"file\":{},\"offset\":0}}", f.as_str()).as_str(), "");
     assert(
-        none.at_key("result").at_key("text").is_null() || none.at_key("result").at_key("text").is_string(),
-        "hover answers",
+        hov.at_key("result").at_key("text").is_string() && hov.at_key("result").value_str("text").contains(
+            "fn twice(x: i32) i32",
+        ),
+        "the hover text at call site",
     );
+    let decl_at = SRC.find("twice(x") as i64;
+    let decl_hov = query(
+        &mut sv,
+        "navigation",
+        "hover",
+        format("{{\"file\":{},\"offset\":{}}}", f.as_str(), decl_at).as_str(),
+        "",
+    );
+    assert(
+        decl_hov.at_key("result").at_key("text").is_string() && decl_hov.at_key("result").value_str("text").contains(
+            "fn twice(x: i32) i32",
+        ),
+        "the hover text at declaration",
+    );
+    let blank = SRC.find("\n\n") as i64 + 1;
+    let none = query(
+        &mut sv,
+        "navigation",
+        "hover",
+        format("{{\"file\":{},\"offset\":{}}}", f.as_str(), blank).as_str(),
+        "",
+    );
+    assert(none.at_key("result").at_key("text").is_null(), "no hover on blank line");
     let out = query(&mut sv, "navigation", "outline", format("{{\"file\":{}}}", f.as_str()).as_str(), "");
     assert_eq(out.at_key("result").at_key("items").size(), 2);
     let fs = query(&mut sv, "navigation", "find_symbols", "{\"query\":\"twi\"}", "");
@@ -287,16 +308,20 @@ fn protocol_results_equal_native_results() {
         assert_eq(it.at(i).value_i64("end", -1), native[i].end as i64);
         assert_eq(it.at(i).value_str("file"), native[i].file.as_str());
     }
-    let mut nd = Vector::<(u32, u16)>::new();
+    let mut nd = Vector::<(u32, u32, u8, String, String)>::new();
     let mut ds = s.diagnostics().unwrap();
     while let Some(d) = ds.next() {
-        nd.push((d.start(), d.code()));
+        nd.push((d.start(), d.end(), d.severity(), String::from_str(d.code_name()), String::from_str(d.message())));
     }
     let pq = query(&mut sv, "session", "diagnostics", "{}", "");
     let pd = pq.at_key("result").at_key("items");
     assert_eq(pd.size(), nd.len());
     for i in 0..nd.len() {
         assert_eq(pd.at(i).value_i64("start", -1), nd[i].0 as i64);
+        assert_eq(pd.at(i).value_i64("end", -1), nd[i].1 as i64);
+        assert_eq(pd.at(i).value_i64("severity", -1), nd[i].2 as i64);
+        assert_eq(pd.at(i).value_str("code"), nd[i].3.as_str());
+        assert_eq(pd.at(i).value_str("message"), nd[i].4.as_str());
     }
 }
 
@@ -340,8 +365,11 @@ fn workspaces_are_isolated_and_confined() {
     assert(!reads(&mut sv, &outside), "a file outside the roots does not read");
     // A symbolic link inside a root that points outside it does not read either.
     let link = format("{}/inside/link.spc", proj.dir());
-    assert(fs::symlink(&outside, &link).is_ok(), "the link is made");
-    assert(!reads(&mut sv, &link), "a link out of the roots does not read");
+    let linked = fs::symlink(&outside, &link).is_ok();
+    assert(linked || PLATFORM == Platform::Windows, "the link is made");
+    if linked {
+        assert(!reads(&mut sv, &link), "a link out of the roots does not read");
+    }
     // Two memory workspaces of one path keep their own texts.
     let mut two = pr::Server::new(limits());
     let _ = hello(&mut two, "[\"session\"]");
@@ -411,6 +439,7 @@ fn malformed_requests_get_errors() {
     );
     seeds.push(String::from_str("{\"id\":8,\"method\":\"cancel\",\"params\":{\"target\":3}}"));
     let mut x: u64 = 0x9E3779B97F4A7C15;
+    let mut errors: usize = 0;
     for i in 0..600 {
         x ^= x << 13;
         x ^= x >> 7;
@@ -440,7 +469,11 @@ fn malformed_requests_get_errors() {
         let r = sv.handle(&m, &none);
         let v = json::parse(&r).unwrap();
         assert(v.contains_key("id") && (v.contains_key("result") || v.contains_key("error")), r.as_str());
+        if v.contains_key("error") {
+            errors += 1;
+        }
     }
+    assert(errors >= 400, "malformed requests get error replies");
 }
 
 // The little-endian u32 at byte `o` of `p`.
@@ -517,6 +550,10 @@ fn a_large_reference_list_comes_as_a_binary_batch() {
 // its cap without reading it.
 @test(timeout = 300)
 fn the_stdio_server_answers_frames() {
+    let cwd = process::current_dir().unwrap();
+    defer {
+        let _ = process::set_current_dir(&cwd);
+    }
     let proj = cli::proj_new();
     let mut input = String::new();
     frame(&mut input, req(1, "hello", obj(["protocol_versions", "[1]", "required", "[\"session\"]"])).as_str());
@@ -525,7 +562,7 @@ fn the_stdio_server_answers_frames() {
     input.push_str("Content-Length: 99999999\r\n\r\n");
     frame(&mut input, req(3, "close_workspace", obj(["workspace", "9"])).as_str());
     proj.mkfile("in.bin", &input);
-    let mut cmd = format("{} tool-server --stdio --max-frame=4096", cli::superc_path());
+    let mut cmd = format("\"{}\" tool-server --stdio --max-frame=4096", cli::superc_path());
     let mut ip = format("{}/in.bin", proj.dir());
     let mut op = format("{}/out.bin", proj.dir());
     let mut ep = format("{}/err.txt", proj.dir());
@@ -544,7 +581,7 @@ fn the_stdio_server_answers_frames() {
     assert(replies[1].as_str().contains("protocol_failed"), out.as_str());
     assert(replies[2].as_str().contains("wrong_workspace"), out.as_str());
     let bad = cli::superc_in(proj.dir(), "tool-server --stdio --socket=/x");
-    assert(!bad.ok(), "one transport");
+    assert(!bad.ok() && bad.out_has("tool-server"), "one transport");
 }
 
 // A cancel stops the running commit of this repository; the workspace reports `cancelled`.
@@ -558,7 +595,7 @@ fn a_cancel_stops_a_running_commit() {
     frame(&mut input, req(3, "commit", obj(["workspace", "1"])).as_str());
     frame(&mut input, req(4, "cancel", obj(["target", "3"])).as_str());
     proj.mkfile("in.bin", &input);
-    let mut cmd = format("{} tool-server --stdio --root={}", cli::superc_path(), cwd.as_str());
+    let mut cmd = format("\"{}\" tool-server --stdio \"--root={}\"", cli::superc_path(), cwd.as_str());
     let mut ip = format("{}/in.bin", proj.dir());
     let mut op = format("{}/out.bin", proj.dir());
     let mut ep = format("{}/err.txt", proj.dir());
@@ -640,6 +677,7 @@ fn the_v1_transcript_replays_exactly() {
     let mut out = String::new();
     let mut want = String::new();
     let mut replies = 0;
+    let mut checked = 0;
     for line in text.as_str().lines() {
         if line.starts_with("> ") {
             out.push_str(line);
@@ -653,12 +691,16 @@ fn the_v1_transcript_replays_exactly() {
             if !record {
                 assert_eq(line.slice(2, line.len()), want.as_str());
             }
+            checked += 1;
         } else {
             out.push_str(line);
             out.push_str("\n");
         }
     }
     assert(replies >= 16, "the transcript holds its requests");
+    if !record {
+        assert_eq(checked, replies);
+    }
     if record {
         let f = stdio::fopen(path, "wb");
         assert(f != null, "the transcript opens");

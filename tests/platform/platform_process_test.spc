@@ -184,6 +184,9 @@ fn the_running_process_answers_its_queries(fx: &mut Fx) {
     assert(fs::stat(&exe).unwrap().kind == fs::FileKind::File);
     let cwd = process::current_dir().unwrap();
     process::set_current_dir(&fx.s.dir).unwrap();
+    defer {
+        let _ = process::set_current_dir(&cwd);
+    }
     let here = process::current_dir().unwrap();
     let real = fs::realpath(&fx.s.dir).unwrap();
     assert(here.equals(&real));

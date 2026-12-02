@@ -71,7 +71,11 @@ fn pattern_types_are_checked() {
         "fn f(c: Option<u32> is Some(_)) u32 { return c.1; }\nfn main() i32 { return 0; }\n",
         "'Option<u32> is Some(..)' has no payload member '1'",
     );
-    assert(h::parse_has_error("fn main() i32 { let x = 3 as u32 is 1..; return 0; }\n"), "a cast into a pattern type");
+    h::expect_err_msg(
+        "a cast into a pattern type",
+        "fn main() i32 { let x = 3 as u32 is 1..; return 0; }\n",
+        "a cast cannot make a pattern type: 'as?' gives an Option of it",
+    );
     assert(!h::parse_has_error("fn f() u32 is 1.. requires true { return 1; }\n"), "a range ends before a clause");
 }
 

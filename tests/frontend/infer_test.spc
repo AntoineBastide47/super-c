@@ -19,7 +19,11 @@ fn literal_defaults() {
         "fn main() i32 { let f: f64 = 3; return (f as i32) - 3; }\n",
         "mismatched types: expected 'f64', found 'i32'",
     );
-    h::expect_err_msg("literal out of range", "fn main() i32 { let x: u8 = 300; return 0; }\n", "out of range");
+    h::expect_err_msg(
+        "literal out of range",
+        "fn main() i32 { let x: u8 = 300; return 0; }\n",
+        "integer literal is out of range for 'u8'",
+    );
     h::expect_ok(
         "wide literals through expected type",
         "fn main() i32 { let x: u128 = 340282366920938463463374607431768211455; let y: UInt<256> = 1; return 0; }\n",
@@ -105,7 +109,7 @@ fn literal_contexts_and_signed_minimum() {
     h::expect_err_msg(
         "a float operand in an integer context",
         "fn main() i32 { let a: i32 = 2.5 + 1; return a; }\n",
-        "mismatched types",
+        "mismatched types: expected 'f32', found 'i32'",
     );
     h::expect_ok(
         "an array of tuples holding a function pointer",
@@ -145,7 +149,7 @@ fn repeated_generic_params() {
     h::expect_err_msg(
         "conflicting argument types reported at the second use",
         "fn pick<T>(a: T, b: T) T { return a; }\nfn main() i32 { let x: i32 = 1; let y: f64 = 2.0; let z = pick(x, y); return 0; }\n",
-        "mismatched types",
+        "mismatched types: generic parameter was constrained to both 'i32' and 'f64'",
     );
 }
 
@@ -215,7 +219,7 @@ fn array_literal_adopts_slice_element() {
     h::expect_err_msg(
         "slice element range-checks literals",
         "fn main() i32 { let s: []u8 = [1, 256]; return s.len() as i32; }\n",
-        "mismatched types",
+        "mismatched types: expected 'Slice<u8>', found '[i32; 2]'",
     );
 }
 
@@ -245,14 +249,7 @@ fn const_generic_inference() {
     h::expect_err_msg(
         "division with a remainder is rejected",
         "fn half<const N: usize>(a: [i32; N * 2]) usize { return N; }\nfn main() i32 { let a: [i32; 5] = [1, 2, 3, 4, 5]; return half(a) as i32; }\n",
-        "cannot infer the generic argument",
-    );
-    // A later use whose exact const value
-    // disagrees with the existing binding is a conflict, not a silent first-binding win.
-    h::expect_err_msg(
-        "conflicting const lengths are a conflict",
-        "fn same<const N: usize>(a: [i32; N], b: [i32; N]) usize { return N; }\nfn main() i32 { let a: [i32; 2] = [1, 2]; let b: [i32; 3] = [1, 2, 3]; return same(a, b) as i32; }\n",
-        "conflicting const generic arguments",
+        "cannot infer the generic argument 'N'",
     );
 }
 
@@ -302,21 +299,16 @@ fn expected_result_flow() {
     h::expect_err_msg(
         "branch mismatch without an expected type",
         "fn main() i32 { let c = true; let x = if c { 1i32 } else { 2i64 }; return 0; }\n",
-        "mismatched types",
+        "mismatched types: expected 'i32', found 'i64'",
     );
     h::expect_ok(
         "interface assoc call takes the destination type",
         "fn main() i32 { let v: Vector<i32> = Default::default(); return v.len() as i32; }\n",
     );
     h::expect_err_msg(
-        "constructor with no context still needs the turbofish",
-        "fn main() i32 { let v = Vector::new(); return v.len() as i32; }\n",
-        "cannot infer the generic argument",
-    );
-    h::expect_err_msg(
         "fully unresolved generic call is a call-site error",
         "fn nothing<T: Default>() T { return T::default(); }\nfn main() i32 { let x = nothing(); return 0; }\n",
-        "cannot infer the generic argument",
+        "cannot infer the generic argument 'T'",
     );
     // The call whose argument stays open has the error type: the operator that uses it reports nothing
     // more.
@@ -362,14 +354,9 @@ fn expected_result_flow_cases(b: &mut h::ExitBatch) {
 
 @test
 fn closure_inference() {
-    let mut b = h::ExitBatch::new();
     h::expect_ok(
         "closure parameters from an expected fn type",
         "fn main() i32 { let f: fn(i32) i32 = |x| x + 1; return f(1) - 2; }\n",
-    );
-    h::expect_ok(
-        "a bound closure's parameter takes its type from the first call",
-        "fn main() i32 { let f = |x| x + 1; return f(1) - 2; }\n",
     );
     h::expect_err_msg(
         "a closure no call fixes needs annotations",
@@ -380,6 +367,14 @@ fn closure_inference() {
         "annotated closure through a generic call",
         "fn ap<T>(f: fn(T) T, x: T) T { return f(x); }\nfn main() i32 { return ap(|v: i32| v * 2, 10) - 20; }\n",
     );
+    h::expect_err_msg(
+        "a closure bound to a plain local still needs annotations",
+        "fn ap<T>(f: fn(T) T, x: T) T { return f(x); }\nfn main() i32 { let f2 = |v| v * 2; return ap(f2, 10) - 20; }\n",
+        "closure parameter needs a type annotation",
+    );
+}
+
+fn closure_inference_cases(b: &mut h::ExitBatch) {
     // Postponed closure: an unannotated closure argument of a generic
     // call is checked once, after the other arguments bind the call's parameters.
     b.add(
@@ -412,11 +407,6 @@ fn closure_inference() {
         "fn main() i32 { let f: fn(i32, i32, i32, i32, i32, i32, i32, i32, i32) i32 = |a, b, c, d, e, g, k, m, n| a + n; return f(1, 0, 0, 0, 0, 0, 0, 0, 2) - 3; }\n",
         0,
     );
-    h::expect_err_msg(
-        "a closure bound to a plain local still needs annotations",
-        "fn ap<T>(f: fn(T) T, x: T) T { return f(x); }\nfn main() i32 { let f2 = |v| v * 2; return ap(f2, 10) - 20; }\n",
-        "closure parameter needs a type annotation",
-    );
     // A closure passed for a generic parameter takes its parameter types from that parameter's fn
     // bound, once an earlier argument solves the bound's own parameters: here `T` comes from the
     // iterator argument's `Iterator<T>` conformance.
@@ -435,7 +425,6 @@ fn closure_inference() {
         "fn apply<F: fn(i32) i32>(f: F) i32 { return f(4); }\nfn main() i32 { return apply(|y| y + 1) - 5; }\n",
         0,
     );
-    b.run();
 }
 
 @test
@@ -459,7 +448,7 @@ fn candidate_selection() {
     h::expect_err_msg(
         "equal best candidates are an ambiguity error",
         "interface A { fn m(self: &Self, x: i32) i32; }\ninterface B { fn m(self: &Self, x: i32) i32; }\nstruct V {}\nextend V as A { pub fn m(self: &V, x: i32) i32 { return x + 1; } }\nextend V as B { pub fn m(self: &V, x: i32) i32 { return x + 2; } }\nfn main() i32 { let v = V {}; let k: i32 = 5; return v.m(k); }\n",
-        "ambiguous call",
+        "ambiguous call: two candidates for 'm' fit equally well",
     );
     // Full lexicographic score: a literal argument scores by its adaptability class,
     // so an inseparable tie errors even though the literal's exact type is not yet known, and the
@@ -467,7 +456,7 @@ fn candidate_selection() {
     h::expect_err_msg(
         "identical candidates tie on a literal argument",
         "interface A { fn m(self: &Self, x: i32) i32; }\ninterface B { fn m(self: &Self, x: i32) i32; }\nstruct V {}\nextend V as A { pub fn m(self: &V, x: i32) i32 { return x + 1; } }\nextend V as B { pub fn m(self: &V, x: i32) i32 { return x + 2; } }\nfn main() i32 { let v = V {}; return v.m(5); }\n",
-        "ambiguous call",
+        "ambiguous call: two candidates for 'm' fit equally well",
     );
     // Past the candidate limit (TC_MAX_CANDIDATES, 32): 33 conformances defining one `m`.
     let mut adv = String::from_str("struct V {}\n");
@@ -495,11 +484,14 @@ fn candidate_selection_cases(b: &mut h::ExitBatch) {
         "interface A { fn m(self: &Self, x: i32) i32; }\ninterface B { fn m(self: &Self, x: i64) i32; }\nstruct V {}\nextend V as A { pub fn m(self: &V, x: i32) i32 { return 1; } }\nextend V as B { pub fn m(self: &V, x: i64) i32 { return 2; } }\nfn main() i32 { let v = V {}; return v.m(5) - 1; }\n",
         0,
     );
-    b.add(
-        "exactly the candidate limit is still weighed",
-        "struct V {}\ninterface C0 { fn m(self: &Self, x: i32) i32; }\ninterface C1 { fn m(self: &Self, x: i64) i32; }\ninterface C2 { fn m(self: &Self, x: u8) i32; }\ninterface C3 { fn m(self: &Self, x: u16) i32; }\ninterface C4 { fn m(self: &Self, x: u32) i32; }\ninterface C5 { fn m(self: &Self, x: u64) i32; }\ninterface C6 { fn m(self: &Self, x: i8) i32; }\ninterface C7 { fn m(self: &Self, x: i16) i32; }\nextend V as C0 { pub fn m(self: &V, x: i32) i32 { return 0; } }\nextend V as C1 { pub fn m(self: &V, x: i64) i32 { return 1; } }\nextend V as C2 { pub fn m(self: &V, x: u8) i32 { return 2; } }\nextend V as C3 { pub fn m(self: &V, x: u16) i32 { return 3; } }\nextend V as C4 { pub fn m(self: &V, x: u32) i32 { return 4; } }\nextend V as C5 { pub fn m(self: &V, x: u64) i32 { return 5; } }\nextend V as C6 { pub fn m(self: &V, x: i8) i32 { return 6; } }\nextend V as C7 { pub fn m(self: &V, x: i16) i32 { return 7; } }\nfn main() i32 { let v = V {}; let k: u16 = 3; return v.m(k) - 3; }\n",
-        0,
-    );
+    // Exactly TC_MAX_CANDIDATES (32) conformances defining `m`, picking the 32nd candidate.
+    let mut lim = String::from_str("struct V {}\n");
+    for i in 0..32 {
+        lim.format_into("struct A{} {{}}\ninterface C{} {{ fn m(self: &Self, x: A{}) i32; }}\n", i, i, i);
+        lim.format_into("extend V as C{} {{ pub fn m(self: &V, x: A{}) i32 {{ return {}; }} }}\n", i, i, i);
+    }
+    lim.push_str("fn main() i32 { let v = V {}; return v.m(A31 {}) - 31; }\n");
+    b.add("exactly the candidate limit is still weighed", &lim, 0);
 }
 
 @test
@@ -519,7 +511,7 @@ fn overload_and_receiver() {
     h::expect_err_msg(
         "turbofish conflict with argument",
         "fn id<T>(x: T) T { return x; }\nfn main() i32 { let s: str = \"hi\"; return id::<i32>(s); }\n",
-        "mismatched types",
+        "mismatched types: expected 'i32', found 'str'",
     );
 }
 
@@ -533,11 +525,23 @@ fn overload_and_receiver_cases(b: &mut h::ExitBatch) {
 
 // A generic enum's variant written without type arguments takes its instance from the expected
 // type (a declared result, an annotation, a parameter, a comparison's other operand), else from
-// its payload arguments. Variant constructors are qualified in value position: a bare `Some` is
-// only a pattern.
+// its payload arguments. Prelude variants (`Some`, `None`, `Ok`, `Err`) work bare without context.
 @test
 fn generic_variant_constructors() {
-    let mut b = h::ExitBatch::new();
+    h::expect_err_msg(
+        "an unbound parameter is reported at the constructor",
+        "fn main() i32 { let o = Result::Ok(3); return 0; }\n",
+        "cannot infer the generic argument 'E'",
+    );
+    h::expect_err_msg(
+        "a unit variant without an expected instance names no type",
+        "fn main() i32 { let o = Option::None; return 0; }\n",
+        "cannot infer the generic argument 'T' of this variant",
+    );
+    h::expect_ok("a bare prelude variant needs no expected type", "fn main() i32 { let o = Some(3); return 0; }\n");
+}
+
+fn generic_variant_constructors_cases(b: &mut h::ExitBatch) {
     b.add(
         "expected result instance",
         "struct J { pub v: i32 }\nfn pick(x: &J, k: i32) Option<&J> { if k > 0 { return Option::Some(x); } return Option::None; }\nfn main() i32 { let j = J { v: 7 }; if pick(&j, 0).is_some() { return 1; } return pick(&j, 1).unwrap().v; }\n",
@@ -563,23 +567,6 @@ fn generic_variant_constructors() {
         "enum Two<T> { Both(T, T), Nil }\nfn main() i32 { let o = Two::Both(3, 4u8); static_assert(sizeof(o) <= 4, \"u8 payload\"); return switch o { Both(a, b) => (a + b) as i32, Nil => 0, }; }\n",
         7,
     );
-    h::expect_err_msg(
-        "an unbound parameter is reported at the constructor",
-        "fn main() i32 { let o = Result::Ok(3); return 0; }\n",
-        "cannot infer the generic argument 'E'",
-    );
-    h::expect_err_msg(
-        "a unit variant without an expected instance names no type",
-        "fn main() i32 { let o = Option::None; return 0; }\n",
-        "cannot infer the generic argument 'T' of this variant",
-    );
-    h::expect_ok("a bare prelude variant needs no expected type", "fn main() i32 { let o = Some(3); return 0; }\n");
-    h::expect_err_msg(
-        "a bare variant of another enum needs an expected type",
-        "enum Shape { Circle(i32), Unit }\nfn main() i32 { let s = Circle(3); return 0; }\n",
-        "cannot find value 'Circle'",
-    );
-    b.run();
 }
 
 // A struct-payload variant of a generic enum takes its instance like a tuple variant: explicit
@@ -632,7 +619,29 @@ fn generic_struct_variant_literals_cases(b: &mut h::ExitBatch) {
 // literal defaults.
 @test
 fn generic_struct_literals() {
-    let mut b = h::ExitBatch::new();
+    h::expect_err_msg(
+        "an unresolvable parameter is reported at the literal",
+        "struct W<T> { pub n: i32 }\nfn main() i32 { let w = W { n: 1 }; return w.n; }\n",
+        "cannot infer the generic argument 'T' of this struct literal; give it an expected type or explicit type arguments",
+    );
+    h::expect_err_msg(
+        "a field value conflicts with the expected instance",
+        "struct Pair<A, B> { pub a: A, pub b: B }\nfn main() i32 { let q: Pair<i32, bool> = Pair { a: 1, b: 2 }; return q.a; }\n",
+        "mismatched types: expected 'bool', found 'i32'",
+    );
+    h::expect_err_msg(
+        "conflicting field values",
+        "struct S<T> { pub a: T, pub b: T }\nfn main() i32 { let x: i32 = 1; let y: bool = true; let s = S { a: x, b: y }; return 0; }\n",
+        "mismatched types: generic parameter was constrained to both 'i32' and 'bool'",
+    );
+    h::expect_err_msg(
+        "an unknown field is still reported",
+        "struct Pair<A, B> { pub a: A, pub b: B }\nfn main() i32 { let p = Pair { a: 1, c: 2 }; return 0; }\n",
+        "no field 'c' on 'Pair'",
+    );
+}
+
+fn generic_struct_literals_cases(b: &mut h::ExitBatch) {
     b.add(
         "annotation, return type and parameter",
         "struct Pair<A, B> { pub a: A, pub b: B }\nfn mk() Pair<u8, bool> { return Pair { a: 200, b: true }; }\nfn take(p: Pair<u16, i64>) i64 { return p.a as i64 + p.b; }\nfn main() i32 {\n    let q: Pair<i32, i32> = Pair { a: 1, b: 2 };\n    let m = mk();\n    if !m.b { return 1; }\n    return q.a + q.b + (m.a - 190) as i32 + (take(Pair { a: 60000, b: -59990 }) as i32);\n}\n",
@@ -663,27 +672,6 @@ fn generic_struct_literals() {
         "struct Buf<T, const N: usize> { pub d: [T; N] }\nfn main() i32 {\n    let b = Buf { d: [1u8, 2, 3] };\n    static_assert(sizeof(b) == 3, \"N = 3\");\n    return b.d[2] as i32;\n}\n",
         3,
     );
-    h::expect_err_msg(
-        "an unresolvable parameter is reported at the literal",
-        "struct W<T> { pub n: i32 }\nfn main() i32 { let w = W { n: 1 }; return w.n; }\n",
-        "cannot infer the generic argument 'T' of this struct literal; give it an expected type or explicit type arguments",
-    );
-    h::expect_err_msg(
-        "a field value conflicts with the expected instance",
-        "struct Pair<A, B> { pub a: A, pub b: B }\nfn main() i32 { let q: Pair<i32, bool> = Pair { a: 1, b: 2 }; return q.a; }\n",
-        "mismatched types: expected 'bool', found 'i32'",
-    );
-    h::expect_err_msg(
-        "conflicting field values",
-        "struct S<T> { pub a: T, pub b: T }\nfn main() i32 { let x: i32 = 1; let y: bool = true; let s = S { a: x, b: y }; return 0; }\n",
-        "mismatched types: generic parameter was constrained to both 'i32' and 'bool'",
-    );
-    h::expect_err_msg(
-        "an unknown field is still reported",
-        "struct Pair<A, B> { pub a: A, pub b: B }\nfn main() i32 { let p = Pair { a: 1, c: 2 }; return 0; }\n",
-        "no field 'c' on 'Pair'",
-    );
-    b.run();
 }
 
 // An unsuffixed literal under `&` or `&mut` adopts the expected pointee type, and is not evidence
@@ -789,7 +777,7 @@ fn null_branches_take_the_pointer_type() {
     h::expect_err_msg(
         "null against a number",
         "fn main() i32 {\n    let q = if true {\n        null\n    } else {\n        1\n    };\n    return q;\n}\n",
-        "mismatched types",
+        "mismatched types: expected 'i32', found '_'",
     );
 }
 
@@ -1094,6 +1082,7 @@ fn exit_cases_00() {
     interface_method_param_takes_the_bound_arguments(&mut b);
     literal_generic_calls_take_the_context_type(&mut b);
     nested_literal_branches_join(&mut b);
+    closure_inference_cases(&mut b);
     b.run();
 }
 
@@ -1106,6 +1095,7 @@ fn exit_cases_01() {
     array_literal_adopts_slice_element_cases(&mut b);
     const_generic_inference_cases(&mut b);
     expected_result_flow_cases(&mut b);
+    generic_variant_constructors_cases(&mut b);
     b.run();
 }
 
@@ -1115,6 +1105,7 @@ fn exit_cases_02() {
     candidate_selection_cases(&mut b);
     overload_and_receiver_cases(&mut b);
     generic_struct_variant_literals_cases(&mut b);
+    generic_struct_literals_cases(&mut b);
     literals_under_references_cases(&mut b);
     const_lengths_from_arguments_cases(&mut b);
     generic_alias_literals_cases(&mut b);

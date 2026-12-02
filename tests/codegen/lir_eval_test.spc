@@ -8,24 +8,23 @@ import lir::print as lprint;
 import lir::parse as lparse;
 
 // The evaluator check over the tests whose name holds `filter`, built in scratch project `p` (the LIR
-// text into `<p>/pkg.lir` when `text`; optimized, `lir::opt`, when `opt`; without the proofs of the
-// contracts, `-fno-prove`, when `!prove`). Its tally: the tests, those compared with CTFE, those that
-// disagree, those CTFE does not finish checked against their expectation, those that fail it, those
-// that call FFI and those past a budget.
-fn eval_check(p: &cli::Proj, filter: str, text: bool, opt: bool, prove: bool) Vector<u64> {
-    let mut env = String::from_str("SC_LIR=1 SC_LIR_EVAL=1 SC_LIR_STATS=1");
-    env.push_str(
-        if opt {
-            " SC_LIR_OPT=1"
+// text into `<p>/pkg.lir` when `text`; `opt`: 0 unoptimized, 1 optimized, 2 both in one build; without
+// contract proofs, `-fno-prove`, when `!prove`). Verifies every `lir: ctfe:` tally line emitted.
+fn eval_check(p: &cli::Proj, filter: str, text: bool, opt: i32, prove: bool) Vector<u64> {
+    let mut env = String::from_str(
+        if opt == 2 {
+            "SC_LIR=1 SC_LIR_EVAL=both SC_LIR_STATS=1 SC_LIR_OPT=1"
+        } else if opt == 1 {
+            "SC_LIR=1 SC_LIR_EVAL=1 SC_LIR_STATS=1 SC_LIR_OPT=1"
         } else {
-            " SC_LIR_OPT=0"
+            "SC_LIR=1 SC_LIR_EVAL=1 SC_LIR_STATS=1 SC_LIR_OPT=0"
         },
     );
     if text {
         env.format_into(" SC_LIR_TEXT={}/pkg.lir", p.dir());
     }
     let mut cmd = format(
-        "\"{}\" test --quiet{} --filter={} --out-dir={}/out",
+        "\"{}\" test --quiet --jobs=1{} --filter={} --out-dir={}/out",
         cli::superc_path(),
         pick(prove, "", " -fno-prove"),
         filter,
@@ -35,36 +34,41 @@ fn eval_check(p: &cli::Proj, filter: str, text: bool, opt: bool, prove: bool) Ve
     let rc = cli::run_with(cmd.cstr(), null, log.cstr(), null, &env);
     let out = cli::read_text(&log);
     assert(rc == 0, out.as_str());
-    // The tally line: `lir: ctfe: <n> tests: ..` (a test's own line names it after the prefix).
-    let mut line: str = "";
+    // The tally line(s): `lir: ctfe: <n> tests: ..` (two lines when `opt == 2`: before and after `lir::opt`).
+    let mut seen: i32 = 0;
+    let mut last = Vector::<u64>::new();
     for l in out.as_str().lines() {
-        if l.starts_with("lir: ctfe: ") && l.len() > 11 && l.byte_at(11) >= b'0' && l.byte_at(11) <= b'9' {
-            line = l;
+        if !(l.starts_with("lir: ctfe: ") && l.len() > 11 && l.byte_at(11) >= b'0' && l.byte_at(11) <= b'9') {
+            continue;
         }
-    }
-    assert(line.len() != 0, out.as_str());
-    let mut nums = Vector::<u64>::new();
-    let mut cur: u64 = 0;
-    let mut digits = false;
-    for i in 0..line.len() {
-        let c = line.byte_at(i);
-        if c >= b'0' && c <= b'9' {
-            cur = cur * 10 + (c - b'0') as u64;
-            digits = true;
-        } else if digits {
-            nums.push(cur);
-            cur = 0;
-            digits = false;
+        seen += 1;
+        let mut nums = Vector::<u64>::new();
+        let mut cur: u64 = 0;
+        let mut digits = false;
+        for i in 0..l.len() {
+            let c = l.byte_at(i);
+            if c >= b'0' && c <= b'9' {
+                cur = cur * 10 + (c - b'0') as u64;
+                digits = true;
+            } else if digits {
+                nums.push(cur);
+                cur = 0;
+                digits = false;
+            }
         }
+        assert(nums.len() == 7, l);
+        assert(nums[2] == 0 && nums[4] == 0, l);
+        // At least three quarters of the tests run under the evaluator: compared with CTFE, or checked
+        // against their expectation.
+        assert(nums[1] != 0 && (nums[1] + nums[3]) * 4 >= 3 * nums[0], l);
+        last = nums;
     }
-    assert(nums.len() == 7, line);
-    assert(nums[2] == 0 && nums[4] == 0, line);
-    // At least three quarters of the tests run under the evaluator: compared with CTFE, or checked
-    // against their expectation.
-    assert(nums[1] != 0 && (nums[1] + nums[3]) * 4 >= 3 * nums[0], line);
-    return nums;
+    let want = pick(opt == 2, 2, 1);
+    assert(seen == want, out.as_str());
+    return last;
 }
 
+// Both unoptimized and optimized LIR of all math tests agree with CTFE in one build (`SC_LIR_EVAL=both`).
 @test(timeout = 300)
 fn the_evaluator_agrees_with_ctfe_on_the_math_tests() {
     // The wasm guest starts no process.
@@ -72,13 +76,12 @@ fn the_evaluator_agrees_with_ctfe_on_the_math_tests() {
         return;
     }
     let p = cli::proj_new();
-    read_back(&p, false);
+    let _ = eval_check(&p, "tests::math::", false, 2, false);
 }
 
-// The math tests' check (`eval_check`), optimized or not; then the build's LIR text parses, each body
-// verifies and takes its callees' signatures, and it prints back to the same text.
-fn read_back(p: &cli::Proj, opt: bool) {
-    let _ = eval_check(p, "tests::math::", true, opt, true);
+// The math LIR text round-trips (`print -> parse -> verify -> print`) both unoptimized and optimized.
+fn read_back(p: &cli::Proj, opt: i32) {
+    let _ = eval_check(p, "tests::math::math_extra_test::", true, opt, false);
     let text = cli::read_text(format("{}/pkg.lir", p.dir()).as_str());
     let mut err = String::new();
     let q = lparse::parse(&text, &mut err);
@@ -104,18 +107,19 @@ fn the_evaluator_agrees_with_ctfe_on_the_std_tests() {
     }
     let p = cli::proj_new();
     // Without the proofs: the std crypto proofs take most of a build and change no test's result.
-    let _ = eval_check(&p, "tests::stdlib::", false, false, false);
+    let _ = eval_check(&p, "tests::stdlib::", false, 0, false);
 }
 
-// The optimizer (`lir::opt`, the inliner first) keeps the evaluator's results: the optimized LIR of the
-// math tests agrees with CTFE and reads back from its text (inlined call sites, `noinline`).
+// The LIR text of both unoptimized and optimized math code parses, verifies, and prints back identically.
 @test(timeout = 300)
-fn the_optimized_lir_agrees_with_ctfe_on_the_math_tests() {
+fn the_math_lir_text_round_trips() {
     if cli::on_wasm() {
         return;
     }
-    let p = cli::proj_new();
-    read_back(&p, true);
+    let p0 = cli::proj_new();
+    read_back(&p0, 0);
+    let p1 = cli::proj_new();
+    read_back(&p1, 1);
 }
 
 const LIR_HEADS: str = M"(// A closure a generic function takes is called directly: its type names its body, so the call needs no
@@ -344,7 +348,14 @@ fn the_lowered_lir_names_its_facts() {
     let r = p.compile_flags_env("", "main.spc", &env);
     assert(r.ok(), "the program builds");
     let text = cli::read_text(format("{}/pkg.lir", p.dir()).as_str());
-    assert(!text.contains("callind") && text.contains("closure_s"), text.as_str());
+    let m0 = body_of(&text, "main__main_0");
+    assert(!m0.contains("call.ind") && m0.contains("closure_s"), m0.as_str());
+    let ap_at = text.as_str().find("fn @main__apply__main__closure_s");
+    assert(ap_at >= 0, "specialized apply body is emitted");
+    let ap_rest = text.as_str().slice(ap_at as usize, text.len());
+    let ap_end = ap_rest.find("\nfn @");
+    let ap = pick(ap_end < 0, ap_rest, ap_rest.slice(0, ap_end as usize));
+    assert(!ap.contains("call.ind") && ap.contains("@main__closure_s"), ap);
     assert(head_of(&text, "main__pair_sum").contains("ref p0 24 readonly"), text.as_str());
     assert(head_of(&text, "main__text_len").contains("ref p0 1 inner readonly"), text.as_str());
     assert(!head_of(&text, "main__counted").contains("readonly"), text.as_str());

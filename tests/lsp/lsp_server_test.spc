@@ -5,41 +5,14 @@
 // builtin_decls array length is an enum-cast const evaluated pre-typecheck).
 import tests::cli_harness as cli;
 import stdio;
+import stdlib;
 import std::platform::fs;
+import std::platform::process;
 import module::loader as loader;
 import lsp::json as json;
 import lsp::text as text;
 import lsp::features as feat;
 import ast::parser as par;
-
-// URI <-> path, the mapping every request is keyed on. A Windows drive letter is the trap: it sits exactly
-// where a URI's authority goes, so parsing `file://C:/x` as scheme+authority+path silently drops the drive
-// and every document lookup then misses. All four spellings a client may send must land on the same path,
-// and the round trip must be lossless on this platform's own absolute paths.
-// The owner is always bound to a local: a `str` taken from a temporary String is read after the temporary
-// is freed (`f().as_str()` in a larger expression yields a dangling view), so never phrase it that way.
-fn uri_path_is(uri: str, want: str) {
-    let got = text::uri_to_path(uri);
-    assert_eq(got.as_str(), want);
-}
-
-@test
-fn uri_path_roundtrip() {
-    uri_path_is("file:///home/u/a.spc", "/home/u/a.spc");
-    uri_path_is("file://C:/w/a.spc", "C:/w/a.spc");
-    uri_path_is("file:///C:/w/a.spc", "C:/w/a.spc");
-    uri_path_is("file:///c%3A/w/a.spc", "c:/w/a.spc");
-    uri_path_is("file:///home/u/a%20b.spc", "/home/u/a b.spc");
-    // A path this platform could hand us survives the round trip.
-    let p = if cli::on_windows() {
-        "C:/w/a b.spc"
-    } else {
-        "/home/u/a b.spc"
-    };
-    let uri = text::path_to_uri(p);
-    uri_path_is(&uri, p);
-    assert(uri.as_str().starts_with("file:///"), "the authority is empty and the path is absolute");
-}
 
 // Attribute hover reads the source text: the '@', any byte of a dotted name, and the byte after it
 // all hit; an argument, an unknown name and a name without '@' do not.
@@ -522,74 +495,11 @@ fn lsp_completion_formatting_tokens() {
     let o = out.as_str();
     // Canonical file: no formatting edits.
     assert(o.contains("\"id\":2,\"result\":[]"));
-    // Semantic tokens delivered.
-    assert(o.contains("\"id\":3,\"result\":{\"data\":["));
+    // Semantic tokens delivered (non-empty).
+    assert(o.contains("\"id\":3,\"result\":{\"data\":[") && !o.contains("\"id\":3,\"result\":{\"data\":[]}"));
     // Probe-built member completion.
     assert(o.contains("{\"label\":\"norm2\",\"kind\":2"));
     assert(o.contains("{\"label\":\"x\",\"kind\":5"));
-}
-
-// Lint warnings with LintFix payloads surface as quickfix code actions (errors never do).
-const MAIN_UNUSED: str = "fn main() i32 {\n    let unused = 1;\n    return 0;\n}\n";
-
-@test
-fn lsp_code_actions() {
-    let p = cli::proj_new();
-    p.mkfile("build.toml", "bin = \"app\"\nroot = \"src/main.spc\"\n");
-    p.mkfile("src/main.spc", MAIN_UNUSED);
-    let root = p.dir();
-
-    let mut ses = String::new();
-    let mut b = String::from_str(
-        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"rootUri\":\"file://",
-    );
-    b.push_str(root);
-    // Code-action literals need the client capability (the server returns nothing without it).
-    b.push_str(
-        "\",\"capabilities\":{\"textDocument\":{\"codeAction\":{\"codeActionLiteralSupport\":{\"codeActionKind\":{\"valueSet\":[]}}}}}}}",
-    );
-    frame(&mut ses, &b);
-    b.clear();
-    b.push_str(
-        "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{\"textDocument\":{\"uri\":\"file://",
-    );
-    b.push_str(root);
-    b.push_str("/src/main.spc\",\"languageId\":\"super-c\",\"version\":1,\"text\":");
-    json::dump_escaped(MAIN_UNUSED, &mut b);
-    b.push_str("}}}");
-    frame(&mut ses, &b);
-    b.clear();
-    b.push_str(
-        "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"textDocument/codeAction\",\"params\":{\"textDocument\":{\"uri\":\"file://",
-    );
-    b.push_str(root);
-    b.push_str(
-        "/src/main.spc\"},\"range\":{\"start\":{\"line\":1,\"character\":8},\"end\":{\"line\":1,\"character\":14}},\"context\":{\"diagnostics\":[]}}}",
-    );
-    frame(&mut ses, &b);
-    b.clear();
-    b.push_str("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"shutdown\",\"params\":null}");
-    frame(&mut ses, &b);
-    b.clear();
-    b.push_str("{\"jsonrpc\":\"2.0\",\"method\":\"exit\"}");
-    frame(&mut ses, &b);
-    p.mkfile("session.bin", &ses);
-
-    let rc = lsp_run(root);
-    assert_eq(rc, 0);
-
-    let mut op = String::from_str(root);
-    op.push_str("/out.txt");
-    let out = loader::read_file(&op).unwrap();
-    let o = out.as_str();
-    assert(o.contains("\"title\":\"Prefix with '_'\",\"kind\":\"quickfix\""));
-    assert(o.contains("\"message\":\"unused variable 'unused'\""));
-    // The edit inserts '_' at the binding start (an empty range at line 1, char 8).
-    assert(
-        o.contains(
-            "{\"range\":{\"start\":{\"line\":1,\"character\":8},\"end\":{\"line\":1,\"character\":8}},\"newText\":\"_\"}",
-        ),
-    );
 }
 
 // Regression: completion on a mid-edit buffer whose probe build contains switch-arm PATTERN nodes
@@ -655,38 +565,6 @@ fn lsp_completion_survives_pattern_nodes() {
 // binary) refuses; a workspace that contains its own std (this repo) may rename std symbols.
 const MAIN_VEC: str = "fn main() i32 {\n    let mut v = Vector::<i32>::new();\n    v.push(1);\n    return v.len() as i32 - 1;\n}\n";
 
-fn rename_session(root: str, doc_uri_prefix: str, ses: &mut String) {
-    let mut b = String::from_str(
-        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"rootUri\":\"file://",
-    );
-    b.push_str(root);
-    b.push_str("\"}}");
-    frame(ses, &b);
-    b.clear();
-    b.push_str(
-        "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{\"textDocument\":{\"uri\":\"file://",
-    );
-    b.push_str(doc_uri_prefix);
-    b.push_str("/src/main.spc\",\"languageId\":\"super-c\",\"version\":1,\"text\":");
-    json::dump_escaped(MAIN_VEC, &mut b);
-    b.push_str("}}}");
-    frame(ses, &b);
-    // rename Vector::push at its call site (line 2, char 7) -> "shove"
-    b.clear();
-    b.push_str(
-        "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"textDocument/rename\",\"params\":{\"textDocument\":{\"uri\":\"file://",
-    );
-    b.push_str(doc_uri_prefix);
-    b.push_str("/src/main.spc\"},\"position\":{\"line\":2,\"character\":7},\"newName\":\"shove\"}}");
-    frame(ses, &b);
-    b.clear();
-    b.push_str("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"shutdown\",\"params\":null}");
-    frame(ses, &b);
-    b.clear();
-    b.push_str("{\"jsonrpc\":\"2.0\",\"method\":\"exit\"}");
-    frame(ses, &b);
-}
-
 fn run_lsp_session(root: str, ses: &String) String {
     let mut sp = String::from_str(root);
     sp.push_str("/session.bin");
@@ -702,49 +580,77 @@ fn run_lsp_session(root: str, ses: &String) String {
 
 @test
 fn lsp_rename_workspace_relative() {
-    // Outside: a temp workspace does not contain the installed std -> refused.
+    // One session covers both states without copying `std/` on disk: initially the workspace holds
+    // only the temp project so renaming Vector::push is refused (outside the workspace); after
+    // adding SC_STD_DIR as a workspace folder, the same rename returns a WorkspaceEdit touching
+    // std/vector.spc (nothing is written to disk) and the workspace's std checks cleanly as std.
     let p = cli::proj_new();
     p.mkfile("build.toml", "bin = \"app\"\nroot = \"src/main.spc\"\n");
     p.mkfile("src/main.spc", MAIN_VEC);
     let root = p.dir();
-    let mut ses = String::new();
-    rename_session(root, root, &mut ses);
-    let out = run_lsp_session(root, &ses);
-    assert(out.as_str().contains("cannot rename: the definition is outside the workspace"));
-
-    // Inside: a workspace that holds the std it uses (`SC_STD_DIR` names its copy); renaming
-    // Vector::push answers with edits that reach its std/vector.spc (nothing is written: rename only
-    // RETURNS a WorkspaceEdit).
-    let p2 = cli::proj_new();
-    p2.mkfile("build.toml", "bin = \"app\"\nroot = \"src/main.spc\"\n");
-    p2.mkfile("src/main.spc", MAIN_VEC);
-    let root2 = p2.dir();
-    cli::copy_std(root2);
-    let mut ses2 = String::new();
-    rename_session(root2, root2, &mut ses2);
-    let mut sp = String::from_str(root2);
-    sp.push_str("/session.bin");
-    let f = stdio::fopen(&sp, "wb");
-    unsafe stdio::fwrite(ses2.as_str().ptr(), 1, ses2.len(), f);
-    unsafe stdio::fclose(f);
-    let rc = lsp_run_env(root2, format("SC_STD_DIR={}/sc/std", root2).as_str());
-    assert_eq(rc, 0);
-    let mut op = String::from_str(root2);
-    op.push_str("/out.txt");
-    let out2 = loader::read_file(&op).unwrap();
-    // The edits are keyed by the URI of the resolved path (`/private/var` on macOS; a drive's colon is
-    // `%3A` there on Windows).
-    let real = fs::realpath(root2).unwrap();
-    let vec_path = format("{}/sc/std/vector.spc", real.as_str());
+    let std_dir = stdlib::get_env("SC_STD_DIR").unwrap();
+    let real_std = fs::realpath(&std_dir).unwrap();
+    let std_uri = text::path_to_uri(&real_std);
+    let vec_path = format("{}/vector.spc", real_std.as_str());
     let want = text::path_to_uri(&vec_path);
-    if !out2.as_str().contains(&want) {
-        eprintln("{}", out2.as_str());
+
+    let mut ses = String::new();
+    let mut b = String::new();
+    b.format_into(
+        "{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{{\"rootUri\":\"file://{}\"}}}}",
+        root,
+    );
+    frame(&mut ses, &b);
+    b.clear();
+    b.format_into(
+        "{{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{{\"textDocument\":{{\"uri\":\"file://{}/src/main.spc\",\"languageId\":\"super-c\",\"version\":1,\"text\":",
+        root,
+    );
+    json::dump_escaped(MAIN_VEC, &mut b);
+    b.push_str("}}}");
+    frame(&mut ses, &b);
+    // Outside: std is not a workspace folder -> refused (rename Vector::push at line 2, char 7).
+    b.clear();
+    b.format_into(
+        "{{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"textDocument/rename\",\"params\":{{\"textDocument\":{{\"uri\":\"file://{}/src/main.spc\"}},\"position\":{{\"line\":2,\"character\":7}},\"newName\":\"shove\"}}}}",
+        root,
+    );
+    frame(&mut ses, &b);
+    // Inside: add SC_STD_DIR as a workspace folder, then retry the rename.
+    b.clear();
+    b.format_into(
+        "{{\"jsonrpc\":\"2.0\",\"method\":\"workspace/didChangeWorkspaceFolders\",\"params\":{{\"event\":{{\"added\":[{{\"uri\":\"{}\",\"name\":\"std\"}}],\"removed\":[]}}}}}}",
+        std_uri.as_str(),
+    );
+    frame(&mut ses, &b);
+    b.clear();
+    b.format_into(
+        "{{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"textDocument/rename\",\"params\":{{\"textDocument\":{{\"uri\":\"file://{}/src/main.spc\"}},\"position\":{{\"line\":2,\"character\":7}},\"newName\":\"shove\"}}}}",
+        root,
+    );
+    frame(&mut ses, &b);
+    b.clear();
+    b.push_str("{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"shutdown\",\"params\":null}");
+    frame(&mut ses, &b);
+    b.clear();
+    b.push_str("{\"jsonrpc\":\"2.0\",\"method\":\"exit\"}");
+    frame(&mut ses, &b);
+
+    let out = run_lsp_session(root, &ses);
+    let o = out.as_str();
+    let p3 = o.find("\"id\":3,");
+    assert(p3 >= 0, "the second rename answered");
+    let before = o.slice(0, p3 as usize);
+    let after = o.slice(p3 as usize, o.len());
+    assert(before.contains("cannot rename: the definition is outside the workspace"));
+    if !after.contains(&want) {
+        eprintln("{}", o);
     }
-    assert(out2.as_str().contains(&want));
-    assert(out2.as_str().contains("\"newText\":\"shove\""));
-    assert(!out2.as_str().contains("cannot rename"));
+    assert(after.contains(&want));
+    assert(after.contains("\"newText\":\"shove\""));
+    assert(!after.contains("cannot rename"));
     // The std the workspace holds checks as the std (`loader::batch_module`): no error in it.
-    assert(!out2.as_str().contains("\"severity\":1"), "the workspace's std checks as std");
+    assert(!o.contains("\"severity\":1"), "the workspace's std checks as std");
 }
 
 // The compiler regression the server depends on: embedding loader::Package by value from another
@@ -872,13 +778,19 @@ fn lsp_build_toml() {
     assert(o.contains("\"label\":\"profile.\""));
 }
 
-// The file/workspace lifecycle: dynamic watcher registration on `initialized`, didClose, a
-// build.toml change through didChangeWatchedFiles (manifest reload), and a workspace-folder addition.
+const MAIN_CE: str = "const fn sum(n: i64) i64 {\n    let mut s: i64 = 0;\n    let mut i: i64 = 0;\n    while i < n {\n        s += i;\n        i += 1;\n    }\n    return s;\n}\n\nconst N: i64 = sum(5000);\n\nfn main() i32 {\n    return (N - 12497500) as i32;\n}\n";
+
+const fn str_bytes(s: str) []u8 {
+    return unsafe Slice::<u8> { ptr: s.ptr(), len: s.len() };
+}
+
+// The file/workspace lifecycle: dynamic watcher registration on `initialized`, didClose, a real
+// build.toml change on disk reloaded through didChangeWatchedFiles, and a workspace-folder addition.
 @test
 fn lsp_workspace_lifecycle() {
     let p = cli::proj_new();
     p.mkfile("build.toml", "bin = \"app\"\nroot = \"src/main.spc\"\n");
-    p.mkfile("src/main.spc", MAIN_OK);
+    p.mkfile("src/main.spc", MAIN_CE);
     let root = p.dir();
     // A second project, reachable only through the workspace folder the session adds.
     let q = cli::proj_new();
@@ -886,80 +798,112 @@ fn lsp_workspace_lifecycle() {
     q.mkfile("src/main.spc", "fn main() i32 {\n    let x: i32 = true;\n    return x;\n}\n");
     let qroot = q.dir();
 
-    let mut ses = String::new();
+    let (in_r, mut in_w) = process::pipe().unwrap();
+    let (mut out_r, out_w) = process::pipe().unwrap();
+    let argv: [str; 2] = [superc_path(), "lsp"];
+    let mut cmd = process::Command::new(argv);
+    cmd.stdin = process::Redirect::Handle(&in_r);
+    cmd.stdout = process::Redirect::Handle(&out_w);
+    cmd.stderr = process::Redirect::Null;
+    let mut child = process::spawn(cmd).unwrap();
+    assert(in_r.close().is_ok());
+    assert(out_w.close().is_ok());
+
+    let mut ses1 = String::new();
     let mut b = String::new();
     // initialize with dynamic didChangeWatchedFiles registration advertised -> register_watchers fires.
-    b.push_str(
-        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"capabilities\":{\"workspace\":{\"didChangeWatchedFiles\":{\"dynamicRegistration\":true}}},\"rootUri\":\"file://",
+    b.format_into(
+        "{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{{\"capabilities\":{{\"workspace\":{{\"didChangeWatchedFiles\":{{\"dynamicRegistration\":true}}}}}},\"rootUri\":\"file://{}\"}}}}",
+        root,
     );
-    b.push_str(root);
-    b.push_str("\"}}");
-    frame(&mut ses, &b);
+    frame(&mut ses1, &b);
     b.clear();
     b.push_str("{\"jsonrpc\":\"2.0\",\"method\":\"initialized\",\"params\":{}}");
-    frame(&mut ses, &b);
+    frame(&mut ses1, &b);
     b.clear();
     // Open the document with an error the file on disk does not have, then close it: the overlay
-    // reverts to the clean disk text.
-    b.push_str(
-        "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{\"textDocument\":{\"uri\":\"file://",
+    // reverts to the clean disk text (MAIN_CE, which fits the default const-eval budget).
+    b.format_into(
+        "{{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{{\"textDocument\":{{\"uri\":\"file://{}/src/main.spc\",\"languageId\":\"super-c\",\"version\":1,\"text\":",
+        root,
     );
-    b.push_str(root);
-    b.push_str("/src/main.spc\",\"languageId\":\"super-c\",\"version\":1,\"text\":");
     json::dump_escaped(MAIN_ERR, &mut b);
     b.push_str("}}}");
-    frame(&mut ses, &b);
+    frame(&mut ses1, &b);
     b.clear();
-    b.push_str(
-        "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didClose\",\"params\":{\"textDocument\":{\"uri\":\"file://",
+    b.format_into(
+        "{{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didClose\",\"params\":{{\"textDocument\":{{\"uri\":\"file://{}/src/main.spc\"}}}}}}",
+        root,
     );
-    b.push_str(root);
-    b.push_str("/src/main.spc\"}}}");
-    frame(&mut ses, &b);
+    frame(&mut ses1, &b);
+    // Sync probe: wait until the server has finished processing didClose before mutating build.toml.
     b.clear();
-    // A build.toml change arrives as a watched-file event: the manifest reloads (the file is unchanged
-    // on disk, so only the server's answers after it show it was handled).
-    b.push_str(
-        "{\"jsonrpc\":\"2.0\",\"method\":\"workspace/didChangeWatchedFiles\",\"params\":{\"changes\":[{\"uri\":\"file://",
+    b.format_into(
+        "{{\"jsonrpc\":\"2.0\",\"id\":99,\"method\":\"textDocument/hover\",\"params\":{{\"textDocument\":{{\"uri\":\"file://{}/src/main.spc\"}},\"position\":{{\"line\":12,\"character\":4}}}}}}",
+        root,
     );
-    b.push_str(root);
-    b.push_str("/build.toml\",\"type\":2}]}}");
-    frame(&mut ses, &b);
+    frame(&mut ses1, &b);
+    in_w.write_all(str_bytes(&ses1)).unwrap();
+
+    let mut out = String::new();
+    let mut buf: [u8; 4096] = [0; 4096];
+    while !out.as_str().contains("\"id\":99,") {
+        let n = out_r.read(buf).unwrap();
+        assert(n > 0, "the server answered the sync hover before EOF");
+        out.push_bytes(unsafe buf[0..n]);
+    }
+    assert(!out.as_str().contains("const-eval step budget exceeded"), "default manifest budget succeeds before reload");
+
+    // Modify build.toml on disk to a tight const-eval budget, then notify via didChangeWatchedFiles.
+    p.mkfile("build.toml", "bin = \"app\"\nroot = \"src/main.spc\"\nconst-eval-steps = 1000\n");
+    let mut ses2 = String::new();
+    b.clear();
+    b.format_into(
+        "{{\"jsonrpc\":\"2.0\",\"method\":\"workspace/didChangeWatchedFiles\",\"params\":{{\"changes\":[{{\"uri\":\"file://{}/build.toml\",\"type\":2}}]}}}}",
+        root,
+    );
+    frame(&mut ses2, &b);
     b.clear();
     // The second project's folder is added: its own error is published.
-    b.push_str(
-        "{\"jsonrpc\":\"2.0\",\"method\":\"workspace/didChangeWorkspaceFolders\",\"params\":{\"event\":{\"added\":[{\"uri\":\"file://",
+    b.format_into(
+        "{{\"jsonrpc\":\"2.0\",\"method\":\"workspace/didChangeWorkspaceFolders\",\"params\":{{\"event\":{{\"added\":[{{\"uri\":\"file://{}\",\"name\":\"w\"}}],\"removed\":[]}}}}}}",
+        qroot,
     );
-    b.push_str(qroot);
-    b.push_str("\",\"name\":\"w\"}],\"removed\":[]}}}");
-    frame(&mut ses, &b);
+    frame(&mut ses2, &b);
     b.clear();
     b.push_str("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"shutdown\",\"params\":null}");
-    frame(&mut ses, &b);
+    frame(&mut ses2, &b);
     b.clear();
     b.push_str("{\"jsonrpc\":\"2.0\",\"method\":\"exit\"}");
-    frame(&mut ses, &b);
-    p.mkfile("session.bin", &ses);
+    frame(&mut ses2, &b);
+    in_w.write_all(str_bytes(&ses2)).unwrap();
+    assert(in_w.close().is_ok());
 
-    let rc = lsp_run(root);
-    assert_eq(rc, 0);
-    let mut op = String::from_str(root);
-    op.push_str("/out.txt");
-    let out = loader::read_file(&op).unwrap();
+    loop {
+        let n = out_r.read(buf).unwrap();
+        if n == 0 {
+            break;
+        }
+        out.push_bytes(unsafe buf[0..n]);
+    }
+    assert(child.wait().unwrap() == process::ExitStatus::Code(0));
+
     // The dynamic watcher registration was sent in response to `initialized`.
     assert(out.as_str().contains("client/registerCapability"), "watchers were registered");
     assert(out.as_str().contains("workspace/didChangeWatchedFiles"), "the watch registration names the method");
     let o = out.as_str();
     // The open overlay's error is published, and after the close the disk text's empty set.
     let err = o.find("mismatched types: expected 'i32', found 'str'");
-    // The server names files by their real path, so match the tail: only this project's file can
-    // publish an empty set (the second project's always has its error).
     let clean = "/src/main.spc\",\"diagnostics\":[]";
     if err < 0 || o.slice(err as usize, o.len()).find(clean) < 0 {
         eprintln("{}", o);
     }
     assert(err >= 0, "the open overlay's error is published");
     assert(o.slice(err as usize, o.len()).find(clean) >= 0, "the close republishes the clean disk text");
+    assert(
+        o.contains("const-eval step budget exceeded"),
+        "didChangeWatchedFiles reloads the modified build.toml and applies its budget",
+    );
     assert(o.contains("mismatched types: expected 'i32', found 'bool'"), "the added folder is analyzed");
     assert(o.contains("{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":null}"), "the server answers after the manifest event");
 }

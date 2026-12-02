@@ -13,8 +13,6 @@ const SWITCH_RANGES: str = "fn classify(n: i32) i32 {\n  return switch n {\n    
 
 const REFS: str = "struct P { pub x: i32, }\nfn reads(r: &P) i32 { return r.x; }\nfn writes(w: &mut P) { w.x = 1; }\nfn raw_c(pc: *const i32) i32 { return unsafe *pc; }\nfn raw_m(pm: *mut i32) { unsafe *pm = 1; }\n";
 
-const EXTERN: str = "extern \"C\" {\n  fn putchar(c: i32) i32;\n}\nfn main() i32 { let r: i32 = unsafe putchar(72); return r - 72; }\n";
-
 const STR: str = "fn f(s: str) usize { return s.len(); }\nfn main() i32 { let g: str = \"hi\"; return f(g) as i32; }\n";
 
 // The streaming backend reconstructs structured C (if/else, native switch, while) from Core IR and
@@ -23,71 +21,82 @@ const STRUCT: str = "@noinline\nfn f(n: i32) i32 { if n > 0 { return 1; } return
 
 // These pin the structured SHAPES the backend produces, plus behavior. (The whole-program goto
 // reduction is measured separately.)
+const SUGAR: str = "struct S { pub n: i32 }\nextend S { fn bump(self: &mut S, v: i32) { self.n = self.n + v; } }\nfn sugar(s: S, v: i32) S { let mut r = s; r.bump(v); return r; }\nfn main() i32 { let a = sugar(S { n: 1 }, 2); return a.n - 3; }\n";
+const ENUM_SRC: str = "enum C { Red, Green, Blue }\n@noinline\nfn f(c: C) i32 { return switch c { Red => 1, Green => 2, Blue => 3, }; }\nfn main() i32 { return f(C::Green) - 2; }\n";
+const EARLY_SRC: str = "@noinline\nfn e(n: i32) i32 { let mut i: i32 = 0; while i < n { if i == 5 { return i; } i = i + 1; } return -1; }\nfn main() i32 { return e(10) - 5; }\n";
+const DEADL_SRC: str = "fn dead() i32 { let unused: i32 = 9; return 0; }\nfn main() i32 { return dead(); }\n";
+const IRRED_SRC: str = "@noinline\nfn f(n: i32) i32 { let mut s: i32 = 0; 'outer: for i in 0..n { for j in 0..n { if i + j == 3 { break 'outer; } s = s + 1; } } return s; }\nfn main() i32 { return f(3) - 5; }\n";
+
 @test
 fn structured_backend() {
-    let mut b = h::ExitBatch::new();
-    h::expect_c("branches emit structured if", STRUCT, "if (");
-    h::expect_c("loops emit a structured while", STRUCT, "while (i < n)");
-    h::expect_c("an early return forwards its value", STRUCT, "return 1LL;");
-    b.add("structured straight-line + branch + loop behave", STRUCT, 0);
+    let cs = h::compile_c_user(STRUCT);
+    assert(cs.ok(), "STRUCT compiles");
+    let sf = h::c_fn(unsafe str::from_cstr(cs.code), "int32_t f(");
+    let sg = h::c_fn(unsafe str::from_cstr(cs.code), "int32_t g(");
+    assert(sf.contains("if ("), "branches emit structured if");
+    assert(sf.contains("return 1LL;"), "an early return forwards its value");
+    assert(sg.contains("while (i < n)"), "loops emit a structured while");
 
     // sugar_fmt_str: one call, then a direct forwarded return of the owning value.
-    let SUGAR: str = "struct S { pub n: i32 }\nextend S { fn bump(self: &mut S, v: i32) { self.n = self.n + v; } }\nfn sugar(s: S, v: i32) S { let mut r = s; r.bump(v); return r; }\nfn main() i32 { let a = sugar(S { n: 1 }, 2); return a.n - 3; }\n";
-    h::expect_c("the owning parameter is coalesced and returned directly", SUGAR, "return s;");
-    b.add("owning-value forwarding behaves", SUGAR, 0);
+    let csu = h::compile_c_user(SUGAR);
+    assert(csu.ok(), "SUGAR compiles");
+    assert(
+        h::c_fn(unsafe str::from_cstr(csu.code), "sugar(").contains("return s;"),
+        "the owning parameter is coalesced and returned directly",
+    );
 
     // A discriminant match lowers to a native C switch, not a goto chain.
-    let ENUM: str = "enum C { Red, Green, Blue }\n@noinline\nfn f(c: C) i32 { return switch c { Red => 1, Green => 2, Blue => 3, }; }\nfn main() i32 { return f(C::Green) - 2; }\n";
-    h::expect_c("discriminant match is a native switch", ENUM, "switch (");
-    h::expect_c("switch case on the tag", ENUM, "case 1:");
-    b.add("native switch behaves", ENUM, 0);
+    let ce = h::compile_c_user(ENUM_SRC);
+    assert(ce.ok(), "ENUM compiles");
+    let ef = h::c_fn(unsafe str::from_cstr(ce.code), "int32_t f(");
+    assert(ef.contains("switch ("), "discriminant match is a native switch");
+    assert(ef.contains("case 1:"), "switch case on the tag");
 
     // An early return inside a loop stays fully structured (a while plus an inner if).
-    let EARLY: str = "@noinline\nfn e(n: i32) i32 { let mut i: i32 = 0; while i < n { if i == 5 { return i; } i = i + 1; } return -1; }\nfn main() i32 { return e(10) - 5; }\n";
-    h::expect_c("early-return-in-loop is structured", EARLY, "while (i < n)");
-    b.add("early-return-in-loop behaves", EARLY, 0);
+    let cea = h::compile_c_user(EARLY_SRC);
+    assert(cea.ok(), "EARLY compiles");
+    assert(
+        h::c_fn(unsafe str::from_cstr(cea.code), "int32_t e(").contains("while (i < n)"),
+        "early-return-in-loop is structured",
+    );
 
     // A root module's items keep their bare C names (a module prefixes its own), so the collision
-    // programs build alone.
-    // A parameter named after a type in scope must not hide the typedef: the whole TU stays legal
-    // C and behaves (the emitter disambiguates the variable name).
-    let COLLIDE: str = "struct Node { pub v: i32 }\nfn take(Node: i32, n: Node) i32 { return Node + n.v; }\nfn main() i32 { return take(2, Node { v: 3 }) - 5; }\n";
-    h::expect_exit("a variable named after a type stays legal C", COLLIDE, 0);
-
-    // A parameter named after an enum constant the body constructs must not hide it: the emitted
-    // `return C::Red` still reads the constant, not the parameter.
-    let ECOLLIDE: str = "enum C { Red, Green }\nfn pick(C_Red: i32) C { return C::Red; }\nfn main() i32 { return pick(1) as i32; }\n";
-    h::expect_exit("a variable named after an enum constant stays correct", ECOLLIDE, 0);
-
-    // A parameter named after the MANGLED symbol of a generic call (`id__i32`) must not hide it.
-    let GCOLLIDE: str = "fn id<T>(x: T) T { return x; }\nfn collide(id__i32: i32) i32 { return id::<i32>(7) + id__i32; }\nfn main() i32 { return collide(1) - 8; }\n";
-    h::expect_exit("a variable named after a mangled call symbol stays correct", GCOLLIDE, 0);
+    // checks build together in one root program: parameters named after a type, an enum constant,
+    // and a mangled generic call symbol must not hide those symbols.
+    let COLLIDES: str = "struct Node { pub v: i32 }\nfn take(Node: i32, n: Node) i32 { return Node + n.v; }\nenum C { Red, Green }\nfn pick(C_Red: i32) C { return C::Red; }\nfn id<T>(x: T) T { return x; }\nfn collide(id__i32: i32) i32 { return id::<i32>(7) + id__i32; }\nfn main() i32 { return (take(2, Node { v: 3 }) - 5) + (pick(1) as i32) + (collide(1) - 8); }\n";
+    h::expect_exit("variables named after types, enum constants, and mangled symbols stay correct", COLLIDES, 0);
 
     // A user item cannot spell a generated symbol (`id__i32_1` beside the instance `id__i32`): the
     // name is reserved, so no item collides with an instance.
     let GCOLLIDE2: str = "fn id<T>(x: T) T { return x; }\nfn id__i32_1(x: i32) i32 { return x + 1; }\nfn collide(id__i32: i32) i32 { return id::<i32>(7) + id__i32_1(id__i32); }\nfn main() i32 { return collide(1) - 9; }\n";
     h::expect_err_msg("an item named like an instance symbol", GCOLLIDE2, "the name 'id__i32_1' is reserved");
 
-    // A never-read local is a dead store: dropping it must preserve behavior. (The structural check
-    // that neither declaration nor assignment is emitted: is in cemit_test on an isolated
-    // function, since the whole program includes the -Wunused pragma text.)
-    let DEADL: str = "fn dead() i32 { let unused: i32 = 9; return 0; }\nfn main() i32 { return dead(); }\n";
-    b.add("dropping the dead store preserves behavior", DEADL, 0);
+    // A labeled multi-level break is not simple: the body uses the goto layout as its fallback.
+    let ci = h::compile_c_user(IRRED_SRC);
+    assert(ci.ok(), "IRRED compiles");
+    assert(
+        h::c_fn(unsafe str::from_cstr(ci.code), "int32_t f(").contains("goto "),
+        "labeled multi-level control uses the goto fallback",
+    );
+}
 
-    // A labeled multi-level break is not simple: the body uses the goto layout as its fallback, and
-    // still runs correctly.
-    let IRRED: str = "@noinline\nfn f(n: i32) i32 { let mut s: i32 = 0; 'outer: for i in 0..n { for j in 0..n { if i + j == 3 { break 'outer; } s = s + 1; } } return s; }\nfn main() i32 { return f(3) - 5; }\n";
-    h::expect_c("labeled multi-level control uses the goto fallback", IRRED, "goto ");
-    b.add("the goto-fallback body still behaves", IRRED, 0);
-    b.run();
+fn structured_backend_cases(b: &mut h::ExitBatch) {
+    b.add("structured straight-line + branch + loop behave", STRUCT, 0);
+    b.add("owning-value forwarding behaves", SUGAR, 0);
+    b.add("native switch behaves", ENUM_SRC, 0);
+    b.add("early-return-in-loop behaves", EARLY_SRC, 0);
+    b.add("dropping the dead store preserves behavior", DEADL_SRC, 0);
+    b.add("the goto-fallback body still behaves", IRRED_SRC, 0);
 }
 
 @test
 fn broad() {
     // A single-file program keeps plain C names for its functions and types.
-    h::expect_c("function", BROAD, "int32_t add(");
-    h::expect_c("struct decl", BROAD, "struct Point");
-    h::expect_c("struct field", BROAD, "int32_t x;");
+    let c = h::compile_c(BROAD);
+    assert(c.ok(), "BROAD compiles");
+    assert(c.code_has("int32_t add("), "function");
+    assert(c.code_has("struct Point"), "struct decl");
+    assert(c.code_has("int32_t x;"), "struct field");
 }
 
 fn broad_cases(b: &mut h::ExitBatch) {
@@ -100,9 +109,14 @@ fn broad_cases(b: &mut h::ExitBatch) {
 
 @test
 fn control() {
-    h::expect_c("a for over an array lowers to a counted C for", CONTROL, "for (size_t ");
-    h::expect_c("switch lowered to if", CONTROL, "if (");
-    h::expect_c("switch literal test", CONTROL, " == ");
+    let c = h::compile_c_user(CONTROL);
+    assert(c.ok(), "CONTROL compiles");
+    let code = unsafe str::from_cstr(c.code);
+    let cl = h::c_fn(code, "int32_t classify(");
+    let sm = h::c_fn(code, "int32_t sum(");
+    assert(sm.contains("for (size_t "), "a for over an array lowers to a counted C for");
+    assert(cl.contains("if ("), "switch lowered to if");
+    assert(cl.contains(" == "), "switch literal test");
 }
 
 fn control_cases(b: &mut h::ExitBatch) {
@@ -114,11 +128,14 @@ fn control_cases(b: &mut h::ExitBatch) {
 @test
 fn ranges() {
     // Range loops lower to head/body/step blocks; the arithmetic is the observable contract.
-    h::expect_c("exclusive bound test", RANGES, "< 10LL");
-    h::expect_c("inclusive bound test", RANGES, "<= 5LL");
-    h::expect_c("open-start counts from zero", RANGES, "< 4LL");
-    h::expect_c("bare if lowers", RANGES, ">= 103LL");
-    h::expect_c("bare while lowers", RANGES, "< 0LL");
+    let c = h::compile_c_user(RANGES);
+    assert(c.ok(), "RANGES compiles");
+    let f = h::c_fn(unsafe str::from_cstr(c.code), "int32_t f(");
+    assert(f.contains("< 10LL"), "exclusive bound test");
+    assert(f.contains("<= 5LL"), "inclusive bound test");
+    assert(f.contains("< 4LL"), "open-start counts from zero");
+    assert(f.contains(">= 103LL"), "bare if lowers");
+    assert(f.contains("< 0LL"), "bare while lowers");
 }
 
 fn ranges_cases(b: &mut h::ExitBatch) {
@@ -147,14 +164,15 @@ fn pointer_arith(b: &mut h::ExitBatch) {
 // object); equality stays a pointer comparison.
 @test
 fn pointer_compare() {
-    h::expect_c("ordered", "fn f(p: *const i32, q: *mut i32) bool { return p < q; }\n", "((uintptr_t)p < (uintptr_t)q)");
-    h::expect_c(
-        "negated in an assert",
-        "fn f(p: *const i32, q: *const i32) { assert(p <= q, \"o\"); }\n",
-        "if ((uintptr_t)p > (uintptr_t)q)",
+    let c = h::compile_c_user(
+        "fn f_ord(p: *const i32, q: *mut i32) bool { return p < q; }\nfn f_assert(p: *const i32, q: *const i32) { assert(p <= q, \"o\"); }\nfn f_eq(p: *const i32, q: *const i32) bool { return p == q; }\nfn f_int(a: usize, b: usize) bool { return a < b; }\n",
     );
-    h::expect_c("equality", "fn f(p: *const i32, q: *const i32) bool { return p == q; }\n", "(p == q)");
-    h::expect_c_absent("integer order", "fn f(a: usize, b: usize) bool { return a < b; }\n", "uintptr_t");
+    assert(c.ok(), "pointer_compare compiles");
+    let code = unsafe str::from_cstr(c.code);
+    assert(h::c_fn(code, "f_ord(").contains("((uintptr_t)p < (uintptr_t)q)"), "ordered");
+    assert(h::c_fn(code, "f_assert(").contains("if ((uintptr_t)p > (uintptr_t)q)"), "negated in an assert");
+    assert(h::c_fn(code, "f_eq(").contains("(p == q)"), "equality");
+    assert(!h::c_fn(code, "f_int(").contains("uintptr_t"), "integer order");
 }
 
 // The temporaries of a contract the build does not check are `int` values (`Vector::push`'s
@@ -182,12 +200,14 @@ fn bare_pointer_is_const() {
 
 @test
 fn references() {
-    h::expect_c("&T is const pointee", REFS, "reads(const P *");
-    h::expect_c("&mut T is mutable pointee", REFS, "writes(P *");
-    h::expect_c_absent("&mut T is not const", REFS, "writes(const P");
-    h::expect_c("*const T is const pointee", REFS, "raw_c(const int32_t *");
-    h::expect_c("*mut T is mutable pointee", REFS, "raw_m(int32_t *");
-    h::expect_c_absent("*mut T is not const", REFS, "raw_m(const int32_t");
+    let c = h::compile_c_user(REFS);
+    assert(c.ok(), "REFS compiles");
+    assert(c.code_has("reads(const P *"), "&T is const pointee");
+    assert(c.code_has("writes(P *"), "&mut T is mutable pointee");
+    assert(!c.code_has("writes(const P"), "&mut T is not const");
+    assert(c.code_has("raw_c(const int32_t *"), "*const T is const pointee");
+    assert(c.code_has("raw_m(int32_t *"), "*mut T is mutable pointee");
+    assert(!c.code_has("raw_m(const int32_t"), "*mut T is not const");
 }
 
 // A function that copies an array parameter on entry reads the caller's array through a plain pointer, so no
@@ -195,15 +215,15 @@ fn references() {
 @test
 fn array_parameter_clears_restrict() {
     let src = "fn f(a: [u8; 4], r: &mut u8, v: []mut u8) u8 { *r = a[0]; v[0] = a[1]; return a[2]; }\nfn g(r: &mut u8, v: []mut u8) u8 { *r = 1; v[0] = 2; return *r; }\n";
-    h::expect_c(
+    let c = h::compile_c(src);
+    assert(c.ok(), "array_parameter_clears_restrict compiles");
+    assert(
+        c.code_has("g__r(uint8_t *restrict r, uint8_t *restrict "),
         "a function with no array parameter keeps restrict",
-        src,
-        "g__r(uint8_t *restrict r, uint8_t *restrict ",
     );
-    h::expect_c(
+    assert(
+        c.code_has("f__r(uint8_t const __sc_ap1[4], uint8_t *r, uint8_t *__sc_sp3, size_t __sc_sn3)"),
         "an array parameter clears restrict on a &mut parameter and a split view",
-        src,
-        "f__r(uint8_t const __sc_ap1[4], uint8_t *r, uint8_t *__sc_sp3, size_t __sc_sn3)",
     );
 }
 
@@ -213,68 +233,30 @@ fn array_parameter_clears_restrict() {
 @test
 fn a_captured_restrict_parameter_converts_through_void() {
     let src = "struct P {\n    n: u64,\n}\nfn walk<F: fn(u64)>(k: u64, f: F) {\n    for i in 0..k {\n        f(i);\n    }\n}\nfn add(p: &mut P, k: u64) {\n    walk(k, |i: u64| {\n        p.n += i;\n    });\n}\n";
-    h::expect_c("the parameter stays restrict", src, "add(P *restrict p, uint64_t k)");
-    h::expect_c("its address converts through void *", src, ".p = (void *)&p }");
+    let c = h::compile_c(src);
+    assert(c.ok(), "a_captured_restrict_parameter_converts_through_void compiles");
+    assert(c.code_has("add(P *restrict p, uint64_t k)"), "the parameter stays restrict");
+    assert(c.code_has(".p = (void *)&p }"), "its address converts through void *");
 }
 
 @test
 fn externs() {
-    h::expect_c_absent("extern prototype suppressed", EXTERN, "(putchar)(");
-    h::expect_c("extern call site", EXTERN, "putchar(72");
-
-    h::expect_c(
-        "extern system header include",
-        "extern \"C\" \"pthread.h\" { @layout(sizeof(usize), sizeof(usize)) type pthread_t; fn pthread_self() pthread_t; }\nfn main() i32 { let t: pthread_t = unsafe pthread_self(); return 0; }\n",
-        "#include <pthread.h>",
+    let c = h::compile_c(
+        "extern \"C\" {\n  fn putchar(c: i32) i32;\n  @unsafe(safe) fn abs(x: i32) i32;\n  @unsafe(safe) fn labs(x: i64) i64;\n  fn printf(fmt: *const char, ...) i32;\n  fn f_u8(s: *const u8) i32;\n}\nextern \"C\" \"pthread.h\" { @layout(sizeof(usize), sizeof(usize)) type pthread_t; fn pthread_self() pthread_t; }\nextern \"C\" \"./lib.h\" { fn answer() i32; }\n@noinline\nfn id_c64(z: c64) c64 { return z; }\n@noinline\nfn id_c32(w: c32) c32 { return w; }\nfn main() i32 {\n  let r: i32 = unsafe putchar(72);\n  let _ = unsafe pthread_self();\n  let _ = unsafe answer();\n  let a = abs(-3) + labs(-4) as i32;\n  let f: char = '%';\n  unsafe printf(&f, 1, 2, 3);\n  unsafe printf(\"%s\\n\", \"hi\");\n  let _ = unsafe f_u8(\"hi\");\n  let s: str = \"zq9\";\n  let _ = id_c64(3.0);\n  let _ = id_c32(1.0);\n  return r - 72 + a - 7 + s.len() as i32 - 3;\n}\n",
     );
-    h::expect_c(
-        "extern local header include",
-        "extern \"C\" \"./lib.h\" { fn answer() i32; }\nfn main() i32 { return unsafe answer(); }\n",
-        "#include \"./lib.h\"",
-    );
-
-    // A constant argument of a C function has the parameter's C type: an `i32` is an `int` literal,
-    // never the `long long` one that would pass `abs` a wider argument (clang's -Wabsolute-value).
-    let ab = h::compile_c(
-        "extern \"C\" { @unsafe(safe) fn abs(x: i32) i32; @unsafe(safe) fn labs(x: i64) i64; }\nfn main() i32 { return abs(-3) + labs(-4) as i32 - 7; }\n",
-    );
-    assert(ab.ok(), "a C call with constant arguments compiles");
-    assert(ab.code_has("abs(-3)"), "an i32 constant is an int literal");
-    assert(ab.code_has("labs(-4LL)"), "an i64 constant keeps its suffix");
-
-    // A variadic argument is read as its promoted C type: an `i32` constant is cast to `int32_t`.
-    h::expect_c(
-        "variadic call passes all args",
-        "extern \"C\" { fn printf(fmt: *const char, ...) i32; }\nfn main() i32 { let f: char = '%'; unsafe printf(&f, 1, 2, 3); return 0; }\n",
-        "(int32_t)1LL, (int32_t)2LL, (int32_t)3LL)",
-    );
-
-    h::expect_c(
-        "string literal -> bare C string in fmt position",
-        "extern \"C\" { fn printf(fmt: *const char, ...) i32; }\nfn main() i32 { unsafe printf(\"%s\\n\", \"hi\"); return 0; }\n",
-        "(const char *)\"%s\\n\"",
-    );
-    h::expect_c(
-        "string literal -> *const u8 adds cast",
-        "extern \"C\" { fn f(s: *const u8) i32; }\nfn main() i32 { return unsafe f(\"hi\"); }\n",
-        "(const uint8_t *)\"hi\"",
-    );
-    h::expect_c(
-        "string literal stays str view by default",
-        "fn main() i32 { let s: str = \"zq9\"; return s.len() as i32; }\n",
-        "(str){ (const uint8_t *)\"zq9\"",
-    );
-
-    h::expect_c(
-        "complex builtin renders to _Complex",
-        "@noinline\nfn id(z: c64) c64 { return z; }\nfn main() i32 { let _ = id(3.0); return 0; }\n",
-        "double _Complex",
-    );
-    h::expect_c(
-        "c32 renders to float _Complex",
-        "@noinline\nfn id(w: c32) c32 { return w; }\nfn main() i32 { let _ = id(1.0); return 0; }\n",
-        "float _Complex",
-    );
+    assert(c.ok(), "externs compiles");
+    assert(!c.code_has("(putchar)("), "extern prototype suppressed");
+    assert(c.code_has("putchar(72"), "extern call site");
+    assert(c.code_has("#include <pthread.h>"), "extern system header include");
+    assert(c.code_has("#include \"./lib.h\""), "extern local header include");
+    assert(c.code_has("abs(-3)"), "an i32 constant is an int literal");
+    assert(c.code_has("labs(-4LL)"), "an i64 constant keeps its suffix");
+    assert(c.code_has("(int32_t)1LL, (int32_t)2LL, (int32_t)3LL)"), "variadic call passes all args");
+    assert(c.code_has("(const char *)\"%s\\n\""), "string literal -> bare C string in fmt position");
+    assert(c.code_has("(const uint8_t *)\"hi\""), "string literal -> *const u8 adds cast");
+    assert(c.code_has("(str){ (const uint8_t *)\"zq9\""), "string literal stays str view by default");
+    assert(c.code_has("double _Complex"), "complex builtin renders to _Complex");
+    assert(c.code_has("float _Complex"), "c32 renders to float _Complex");
 }
 
 fn str(b: &mut h::ExitBatch) {
@@ -314,9 +296,12 @@ const IF_EXPRESSION_SRC: str = "fn f(n: i32) i32 { let x: i32 = if n > 0 { 1 } e
 
 @test
 fn if_expression() {
-    h::expect_c("then arm assigns the result temp", IF_EXPRESSION_SRC, "= 1LL;");
-    h::expect_c("else arm assigns the result temp", IF_EXPRESSION_SRC, "= 2LL;");
-    h::expect_c("the chain branches structurally", IF_EXPRESSION_SRC, "if (");
+    let c = h::compile_c_user(IF_EXPRESSION_SRC);
+    assert(c.ok(), "IF_EXPRESSION_SRC compiles");
+    let f = h::c_fn(unsafe str::from_cstr(c.code), "int32_t f(");
+    assert(f.contains("= 1LL;"), "then arm assigns the result temp");
+    assert(f.contains("= 2LL;"), "else arm assigns the result temp");
+    assert(f.contains("if ("), "the chain branches structurally");
 }
 
 fn if_expression_cases(b: &mut h::ExitBatch) {
@@ -497,38 +482,19 @@ fn static_initializers_leave_out_zero_members() {
 
 @test
 fn attributes() {
-    h::expect_c("noreturn", "@noreturn\n@used\nfn die() {}\nfn main() i32 { return 0; }\n", "_Noreturn void die(");
-    h::expect_c(
-        "always_inline",
-        "@always_inline\nfn a(x: i32) i32 { return x; }\nfn main() i32 { let f: fn(i32) i32 = a; return f(0); }\n",
-        "inline __attribute__((always_inline))",
+    let c = h::compile_c(
+        "extern \"C\" { fn putchar(c: i32) i32; @import(\"puts\") fn line(s: *const char) i32; }\n@noreturn\n@used\nfn die() {}\n@always_inline\nfn a_inl(x: i32) i32 { return x; }\n@platform(macos | ios)\n@unsafe(link_section = \"__TEXT,__hot\")\n@used\nfn a_sec() i32 { return 0; }\n@platform(windows | linux | android)\n@unsafe(link_section = \".hot\")\n@used\nfn a_sec() i32 { return 0; }\n@packed\nstruct H { pub x: u32 }\n@align(64)\nstruct L { pub x: i64 }\n@export(\"sc_init\")\nfn init() i32 { unsafe putchar(0); return 0; }\n@noinline\nfn call_init() i32 { return init(); }\nfn main() i32 {\n    let f: fn(i32) i32 = a_inl;\n    let h = H { x: 1 };\n    let l = L { x: 0 };\n    unsafe line(\"x\");\n    return f(0) + a_sec() + h.x as i32 + l.x as i32 + call_init();\n}\n",
     );
-    h::expect_c(
-        "section + used",
-        "@platform(macos | ios)\n@unsafe(link_section = \"__TEXT,__hot\")\n@used\nfn a() i32 { return 0; }\n@platform(windows | linux | android)\n@unsafe(link_section = \".hot\")\n@used\nfn a() i32 { return 0; }\nfn main() i32 { return a(); }\n",
-        "__attribute__((used, section(\"",
-    );
-    h::expect_c(
-        "packed struct",
-        "@packed\nstruct H { pub x: u32 }\nfn main() i32 { let h = H { x: 1 }; return h.x as i32; }\n",
-        "struct __attribute__((packed)) H",
-    );
-    h::expect_c(
-        "aligned struct",
-        "@align(64)\nstruct L { pub x: i64 }\nfn main() i32 { let l = L { x: 0 }; return l.x as i32; }\n",
-        "__attribute__((aligned(64)))",
-    );
-
-    let EX: str = "extern \"C\" { fn putchar(c: i32) i32; }\n@export(\"sc_init\")\nfn init() i32 { unsafe putchar(0); return 0; }\nfn main() i32 { return init(); }\n";
-    h::expect_c("export defines the exact symbol", EX, "int32_t (sc_init)(void)");
-    h::expect_c("export rewrites the call site", EX, "return sc_init()");
-    h::expect_c_absent("export elides the Super-C name", EX, " init(");
-
-    h::expect_c(
-        "import binds to the C symbol",
-        "extern \"C\" { @import(\"puts\") fn line(s: *const char) i32; }\nfn main() i32 { unsafe line(\"x\"); return 0; }\n",
-        "puts(",
-    );
+    assert(c.ok(), "attributes compiles");
+    assert(c.code_has("_Noreturn void die("), "noreturn");
+    assert(c.code_has("inline __attribute__((always_inline))"), "always_inline");
+    assert(c.code_has("__attribute__((used, section(\""), "section + used");
+    assert(c.code_has("struct __attribute__((packed)) H"), "packed struct");
+    assert(c.code_has("__attribute__((aligned(64)))"), "aligned struct");
+    assert(c.code_has("int32_t (sc_init)(void)"), "export defines the exact symbol");
+    assert(c.code_has("return sc_init()"), "export rewrites the call site");
+    assert(!c.code_has(" init("), "export elides the Super-C name");
+    assert(c.code_has("puts("), "import binds to the C symbol");
 }
 
 fn generics(b: &mut h::ExitBatch) {
@@ -566,15 +532,16 @@ fn const_generics(b: &mut h::ExitBatch) {
 @test
 fn lifetimes_are_erased() {
     // A lifetime-only generic is NOT generic for codegen: `Ref<'a>` emits a plain `Ref`.
-    let LT: str = "struct Ref<'a> { pub p: &'a i32 }\nfn borrow<'a>(x: &'a i32) &'a i32 { return x; }\nfn main() i32 { let v = 5; let r = Ref::<'static> { p: &v }; return *borrow(&v) + *r.p - 10; }\n";
-    h::expect_c("lifetime-only struct emits an unmangled name", LT, "typedef struct Ref Ref;");
-    h::expect_c_absent("no lifetime in the struct symbol", LT, "Ref__");
-    h::expect_c_absent("no lifetime in the fn symbol", LT, "borrow__");
-
     // Mixed `<'a, T>`: only the TYPE arg mangles, so two lifetimes collapse to one instance.
-    let MIX: str = "struct Pair<'a, T> { pub p: &'a T, pub n: T }\nfn main() i32 { let a = 3; let b = 4; let p1 = Pair::<i32> { p: &a, n: 1 }; let p2 = Pair::<i32> { p: &b, n: 2 }; return *p1.p + *p2.p - 7; }\n";
-    h::expect_c("mixed lifetime+type generic mangles only the type arg", MIX, "Pair__i32");
-    h::expect_c_absent("the lifetime never appears in the mangled name", MIX, "Pair__a");
+    let c = h::compile_c(
+        "struct Ref<'a> { pub p: &'a i32 }\nfn borrow<'a>(x: &'a i32) &'a i32 { return x; }\nstruct Pair<'a, T> { pub p: &'a T, pub n: T }\nfn main() i32 {\n  let v = 5; let r = Ref::<'static> { p: &v };\n  let a = 3; let b = 4; let p1 = Pair::<i32> { p: &a, n: 1 }; let p2 = Pair::<i32> { p: &b, n: 2 };\n  return *borrow(&v) + *r.p - 10 + *p1.p + *p2.p - 7;\n}\n",
+    );
+    assert(c.ok(), "lifetimes_are_erased compiles");
+    assert(c.code_has("typedef struct Ref Ref;"), "lifetime-only struct emits an unmangled name");
+    assert(!c.code_has("Ref__"), "no lifetime in the struct symbol");
+    assert(!c.code_has("borrow__"), "no lifetime in the fn symbol");
+    assert(c.code_has("Pair__i32"), "mixed lifetime+type generic mangles only the type arg");
+    assert(!c.code_has("Pair__a"), "the lifetime never appears in the mangled name");
 }
 
 // Prelude `likely`/`unlikely`: they return their condition (also in a constant), and the branch that
@@ -635,8 +602,11 @@ fn main() i32 {
 
 @test
 fn integer_switch_is_native() {
-    h::expect_c("an integer match is a native switch", BYTE_SWITCH, "switch (c)");
-    h::expect_c("a range piece lists each value", BYTE_SWITCH, "case 48: case 49:");
+    let c = h::compile_c_user(BYTE_SWITCH);
+    assert(c.ok(), "BYTE_SWITCH compiles");
+    let f = h::c_fn(unsafe str::from_cstr(c.code), "int32_t sw_byte(");
+    assert(f.contains("switch (c)"), "an integer match is a native switch");
+    assert(f.contains("case 48: case 49:"), "a range piece lists each value");
 }
 
 fn int_switches(b: &mut h::ExitBatch) {
@@ -784,11 +754,13 @@ fn main() i32 {
 
 @test
 fn read_only_constants() {
-    h::expect_c("a scalar constant is const", RO_CONSTS, "const uint8_t K = 3;");
-    h::expect_c("an array constant is const", RO_CONSTS, "const uint16_t T[3]");
-    h::expect_c("a str constant is const", RO_CONSTS, "const str S");
-    h::expect_c_absent("a struct constant stays writable", RO_CONSTS, "const P Q");
-    h::expect_c_absent("a static mut stays writable", RO_CONSTS, "const int32_t M");
+    let c = h::compile_c(RO_CONSTS);
+    assert(c.ok(), "RO_CONSTS compiles");
+    assert(c.code_has("const uint8_t K = 3;"), "a scalar constant is const");
+    assert(c.code_has("const uint16_t T[3]"), "an array constant is const");
+    assert(c.code_has("const str S"), "a str constant is const");
+    assert(!c.code_has("const P Q"), "a struct constant stays writable");
+    assert(!c.code_has("const int32_t M"), "a static mut stays writable");
 }
 
 fn read_only_constants_cases(b: &mut h::ExitBatch) {
@@ -820,11 +792,12 @@ fn a_proven_bounds_check_stores_no_condition_cases(b: &mut h::ExitBatch) {
     b.add("the loop reads every byte", PROVEN_INDEX, 0);
 }
 
-// The exit-code cases of the provider functions above, one program per group (`h::ExitBatch`):
-// a group builds once where each case built alone.
+// The exit-code cases of the provider functions above, one program (`h::ExitBatch`):
+// builds once where each case built alone.
 @test
 fn exit_cases_00() {
     let mut b = h::ExitBatch::new();
+    structured_backend_cases(&mut b);
     switch_ranges(&mut b);
     pointer_arith(&mut b);
     str(&mut b);
@@ -838,6 +811,14 @@ fn exit_cases_00() {
     const_generics(&mut b);
     branch_hints(&mut b);
     int_switches(&mut b);
+    broad_cases(&mut b);
+    control_cases(&mut b);
+    ranges_cases(&mut b);
+    if_expression_cases(&mut b);
+    array_literals_cases(&mut b);
+    aligned_statics_cases(&mut b);
+    read_only_constants_cases(&mut b);
+    a_proven_bounds_check_stores_no_condition_cases(&mut b);
     b.run();
 }
 
@@ -851,18 +832,4 @@ fn borrowed_local_declares_at_its_initializer() {
         "fn f(n: u64) u64 {\n    let mut pad = Array::<u64, 8>::new();\n    pad[7] = n;\n    return pad[7] + n;\n}\nfn main() i32 { return f(1) as i32 - 2; }\n",
         "Array__u64__8 pad = ",
     );
-}
-
-@test
-fn exit_cases_01() {
-    let mut b = h::ExitBatch::new();
-    broad_cases(&mut b);
-    control_cases(&mut b);
-    ranges_cases(&mut b);
-    if_expression_cases(&mut b);
-    array_literals_cases(&mut b);
-    aligned_statics_cases(&mut b);
-    read_only_constants_cases(&mut b);
-    a_proven_bounds_check_stores_no_condition_cases(&mut b);
-    b.run();
 }

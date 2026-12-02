@@ -11,8 +11,27 @@ import std::platform::socket;
 import tests::platform::platform_harness as ph;
 
 @platform(macos | ios | linux | android)
+import errno;
+@platform(macos | ios | linux | android)
+import stdio;
+@platform(macos | ios | linux | android)
+import stdlib;
+@platform(macos | ios | linux | android)
+import unistd;
+
+@platform(macos | ios | linux | android)
 extern "C" "unistd.h" {
     fn geteuid() u32;
+}
+
+@platform(macos | ios | linux | android)
+extern "C" "sys/wait.h" {
+    fn waitpid(pid: i32, status: *mut i32, options: i32) i32;
+}
+
+@platform(macos | ios | linux | android)
+extern "C" "errno.h" {
+    const EINTR: i32;
 }
 
 struct Fx {
@@ -351,13 +370,61 @@ fn temp_dir_is_a_directory_without_a_trailing_separator() {
     }
 }
 
+// Try to acquire the exclusive lock on `p` from a contending actor (a forked child on POSIX because
+// fcntl record locks are per-process; a second handle on Windows where LockFileEx conflicts per handle).
+@platform(macos | ios | linux | android)
+fn try_lock_contender(p: str) bool {
+    unsafe stdio::fflush(null);
+    let pid = unsafe unistd::fork();
+    assert(pid >= 0);
+    if pid == 0 {
+        let mut g = fs::open(p, fs::OpenOptions { read: true, write: true }).unwrap();
+        let r = g.lock_exclusive(0);
+        let mut code: i32 = 3;
+        if r.is_ok() {
+            let _ = g.unlock();
+            code = 0;
+        } else if r.unwrap_err().kind == IoErrorKind::TimedOut {
+            code = 2;
+        }
+        unsafe stdlib::exit_now(code);
+    }
+    let mut st: i32 = 0;
+    let mut got = unsafe waitpid(pid, &mut st, 0);
+    while got < 0 && errno::errno() == EINTR {
+        got = unsafe waitpid(pid, &mut st, 0);
+    }
+    assert_eq(got, pid);
+    assert_eq(st & 0x7f, 0);
+    let code = st >> 8 & 0xff;
+    assert(code == 0 || code == 2);
+    return code == 0;
+}
+
+@platform(windows)
+fn try_lock_contender(p: str) bool {
+    let mut g = fs::open(p, fs::OpenOptions { read: true, write: true }).unwrap();
+    let r = g.lock_exclusive(0);
+    if r.is_ok() {
+        g.unlock().unwrap();
+        return true;
+    }
+    assert(r.unwrap_err().kind == IoErrorKind::TimedOut);
+    return false;
+}
+
+@platform(!wasm)
 @test
 fn locks_are_taken_and_released(fx: &mut Fx) {
     let p = fx.s.at("lock");
     let mut f = fs::open(&p, fs::OpenOptions { read: true, write: true, create: true }).unwrap();
     f.lock_exclusive(0).unwrap();
+    assert(!try_lock_contender(&p), "a contender cannot acquire a held exclusive lock");
     f.unlock().unwrap();
+    assert(try_lock_contender(&p), "a contender acquires the lock after unlock");
     f.lock_exclusive(1000000).unwrap();
+    assert(!try_lock_contender(&p), "a re-acquired lock blocks a contender again");
+    f.unlock().unwrap();
 }
 
 @test
@@ -382,6 +449,9 @@ fn appends_and_creates_exclusively(fx: &mut Fx) {
 @test
 fn a_write_fault_after_a_partial_write_shows_on_the_next_call() {
     signal::ignore(signal::Signal::Pipe).unwrap();
+    defer {
+        let _ = signal::set_default(signal::Signal::Pipe);
+    }
     let (mut r, mut w) = process::pipe().unwrap();
     socket::set_nonblocking(w.raw()).unwrap();
     let mut big = Vector::<u8>::new();
@@ -398,7 +468,6 @@ fn a_write_fault_after_a_partial_write_shows_on_the_next_call() {
     assert(r.close().is_ok());
     let gone = w.write(big[0..16]).unwrap_err();
     assert(gone.kind == IoErrorKind::Closed);
-    signal::set_default(signal::Signal::Pipe).unwrap();
 }
 
 // A pipe's reader sees each write as it arrives, then the end once every writer closed.

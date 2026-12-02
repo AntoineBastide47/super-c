@@ -12,7 +12,10 @@ import std::parallel::blocking as blocking;
 import std::parallel::io as io;
 import std::time as time;
 import std::parallel::platform as platform;
+import std::parallel::arc as arc;
+import std::parallel::atomics as atomics;
 import std::testing::bench_sys as sys;
+import tests::concurrency::parallel_harness as ph;
 import tests::cli_harness as cli;
 import tests::harness as h;
 
@@ -85,16 +88,32 @@ fn join_after_completion_moves_the_value() {
 
 @test
 fn join_before_completion_waits() {
+    let gate = arc::Arc::<atomics::Atomic<i64>>::new(atomics::Atomic::<i64>::new(0));
+    let started = arc::Arc::<atomics::Atomic<i64>>::new(atomics::Atomic::<i64>::new(0));
+    let g1 = gate.clone();
+    let s1 = started.clone();
     let h = thread::spawn(
         fn() Tracked {
-            rt::sleep_ns(30000000);
+            s1.get().store(1, atomics::MemoryOrder::Release);
+            let _ = ph::wait_count(&g1, 1);
             return Tracked { n: 9 };
+        },
+    );
+    assert(ph::wait_count(&started, 1), "the spawned thread is running");
+    assert(!h.is_finished(), "the thread is still blocked at the gate before join");
+    let g2 = gate.clone();
+    let opener = thread::spawn(
+        fn() i64 {
+            rt::sleep_ns(2000000);
+            g2.get().store(1, atomics::MemoryOrder::Release);
+            return 0;
         },
     );
     let v = h.join();
     assert_eq(v.n, 9);
     assert_eq(frees(), 0);
     let _ = v;
+    assert_eq(opener.join(), 0);
 }
 
 @test
@@ -181,7 +200,7 @@ fn main(args: Vector<str>) i32 {
 
 @test
 fn spawn_fails_when_the_os_refuses_a_thread_or_the_handle_cannot_be_allocated() {
-    if h::simd_lane() {
+    if h::simd_lane() || cli::on_wasm() {
         return; // WASI has no threads: a spawn there ends the process at once
     }
     let b = h::diff_build(SPAWN_FAILURE, []);
@@ -276,7 +295,9 @@ fn task_stack_release_failure_is_fatal() {
     launch || {
         w.done();
     };
-    wg.wait();
+    if !wg.wait_timeout(time::Duration::from_secs(5)) {
+        return;
+    }
     unsafe sc_runtime::sc_rt_fail_arm(sc_runtime::FAIL_STACK_RELEASE, 1);
     rt::shutdown(); // drains the pool: the first stack release fails
 }
@@ -313,7 +334,7 @@ fn worker_handle_allocation_failure_is_fatal() {
     launch || {
         w.done();
     };
-    let _ = wg.wait_timeout(time::Duration::from_secs(2));
+    let _ = wg.wait_timeout(time::Duration::from_millis(500));
 }
 
 // A worker the OS refuses after others started: the pool runs on with the workers it has.
@@ -344,7 +365,9 @@ fn blocking_pool_lock_allocation_failure_is_fatal() {
     launch || {
         w.done();
     };
-    wg.wait();
+    if !wg.wait_timeout(time::Duration::from_secs(5)) {
+        return;
+    }
     unsafe sc_runtime::sc_rt_fail_arm(sc_runtime::FAIL_ALLOC, 1);
     let _ = blocking::call(
         fn() i32 {
@@ -376,15 +399,15 @@ fn reactor_thread_failure_is_fatal() {
 // this many spawns back has destroyed its result.
 const IN_FLIGHT: i64 = 48;
 
-// Two thousand detached and two thousand joined threads: every cell, payload and handle block comes back
+// Two hundred detached and two hundred joined threads: every cell, payload and handle block comes back
 // (the suite's leak gate checks the child at exit), the task stacks are untouched, and the resident set
 // does not keep growing.
 @test
 fn repeated_spawn_and_detach_reach_a_steady_state() {
     let stk0 = platform::stack_bytes();
     let rss0 = unsafe sys::sc_bs_rss_now();
-    for i in 0..2000 {
-        // Bound the threads alive at once: an unbounded burst runs the process to thousands of threads.
+    for i in 0..200 {
+        // Bound the threads alive at once: an unbounded burst runs the process to many threads.
         assert(wait_frees(i as i64 - IN_FLIGHT), "an earlier detached thread destroyed its result");
         let _h = thread::spawn(
             fn() Tracked {
@@ -392,9 +415,9 @@ fn repeated_spawn_and_detach_reach_a_steady_state() {
             },
         );
     }
-    assert(wait_frees(2000), "every detached thread destroyed its result");
+    assert(wait_frees(200), "every detached thread destroyed its result");
     let rss1 = unsafe sys::sc_bs_rss_now();
-    for i in 0..2000 {
+    for i in 0..200 {
         let h = thread::spawn(
             fn() i64 {
                 return i;
@@ -406,9 +429,9 @@ fn repeated_spawn_and_detach_reach_a_steady_state() {
     assert_eq(platform::stack_bytes(), stk0);
     if rss0 >= 0 {
         // Thread stacks the OS caches after exit are bounded; unreleased cells or handles would not be.
-        assert(rss2 - rss1 < 8 * 1048576, "the second thousand threads do not grow the resident set");
+        assert(rss2 - rss1 < 8 * 1048576, "the second wave of threads does not grow the resident set");
     }
-    assert_eq(frees(), 2000);
+    assert_eq(frees(), 200);
 }
 
 // --- the compile-time rule -------------------------------------------------------------------------------

@@ -44,12 +44,12 @@ fn matrix_still_rejects_partial_covers() {
     h::expect_err_msg(
         "partial payload split stays non-exhaustive",
         "fn f(o: Option<bool>) i32 { return switch o { Some(true) => 1, None => 0 }; }\n",
-        "not exhaustive",
+        "switch is not exhaustive",
     );
     h::expect_err_msg(
         "guarded arms cover nothing",
         "enum E { A, B }\nfn f(e: E) i32 { return switch e { A if true => 1, B => 0 }; }\n",
-        "not exhaustive",
+        "switch is not exhaustive",
     );
 }
 
@@ -88,29 +88,15 @@ fn t_resolve(p: &mut loader::Package, i: usize) bool {
     return !had;
 }
 
-// Resolve `src`, find its first switch, feed the unguarded arms to a PatCx, and answer one probe:
-// `probe_arm` < 0 asks whether a wildcard is still useful (NOT exhaustive); otherwise whether that
-// arm is still reachable behind its predecessors.
-fn engine_over(src: str, probe_arm: i64) bool {
-    let mut p = loader::package_from_source(src, "std", unsafe shim::sc_host_platform());
-    assert(p.ok, "snippet parses");
-    let n = p.modules.len();
-    let mut ok = true;
-    for i in 0..n {
-        ok = t_resolve(&mut p, i) && ok;
-    }
-    assert(ok, "snippet resolves");
-    let u = n - 1;
+// Feed the unguarded arms of switch `nth` in resolved package `p` (user module `u`) to a PatCx,
+// and answer one probe: `probe_arm` < 0 asks whether a wildcard is still useful (NOT exhaustive);
+// otherwise whether that arm is still reachable behind its predecessors.
+fn probe_switch(p: &loader::Package, u: usize, nth: usize, probe_arm: i64) bool {
     let a = unsafe &*p.module_ast_const(u as ModuleId);
-    let mut mid = NODE_NONE;
-    for k in 0..a.nnodes() {
-        if a.at_const(a.nth_id(k)).kind == NodeKind::NODE_MATCH && mid == NODE_NONE {
-            mid = a.nth_id(k);
-        }
-    }
+    let mid = h::nth_kind(a, NodeKind::NODE_MATCH, nth);
     assert(mid != NODE_NONE, "switch found");
     let src2 = p.modules.at(u).source.as_str();
-    let mut cx = pat::PatCx::new(&p, a, src2);
+    let mut cx = pat::PatCx::new(p, a, src2);
     let arms = a.at_const(mid).as_data.match_expr.arms;
     for i in 0..arms.len {
         let arm = a.at_const(unsafe a.list(arms)[i as usize]).as_data.match_arm;
@@ -130,32 +116,30 @@ fn engine_over(src: str, probe_arm: i64) bool {
 
 @test
 fn usefulness_verdicts() {
-    // The snippets are resolved, not checked, so no integer pattern has a recorded value: a literal
-    // equals only a literal spelled alike, and the catch-all is reachable behind any literal set.
-    assert(
-        engine_over("fn f(n: i32) i32 { return switch n { 1 => 1, 2 => 2, _ => 0 }; }\n", 2),
-        "catch-all reachable behind integer literals",
-    );
-    // A duplicate literal arm is not.
-    assert(
-        !engine_over("fn f(n: i32) i32 { return switch n { 1 => 1, 1 => 2, _ => 0 }; }\n", 1),
-        "duplicate literal arm unreachable",
-    );
-    // An arm behind a complete or-cover is not.
-    assert(
-        !engine_over("enum E { A, B }\nfn f(e: E) i32 { return switch e { A | B => 1, B => 2 }; }\n", 1),
-        "arm behind a complete or-cover unreachable",
-    );
-    // A complete variant switch leaves no wildcard useful.
-    assert(
-        !engine_over("enum E { A, B(i32), C }\nfn f(e: E) i32 { return switch e { A => 0, B(x) => x, C => 2 }; }\n", -1),
-        "complete variant switch exhaustive",
-    );
-    // A catch-all row absorbs the wildcard probe.
-    assert(
-        engine_over("fn f(n: u8) i32 { return switch n { 0..=255 => 1, _ => 0 }; }\n", -1) == false,
-        "a catch-all row absorbs the wildcard probe",
-    );
+    // One resolved package serves all 5 switches: snippets are resolved, not checked, so no integer
+    // pattern has a recorded value (a literal equals only a literal spelled alike).
+    let src = M"(enum E2 { A2, B2 }
+enum E3 { A3, B3(i32), C3 }
+fn f0(n: i32) i32 { return switch n { 1 => 1, 2 => 2, _ => 0 }; }
+fn f1(n: i32) i32 { return switch n { 1 => 1, 1 => 2, _ => 0 }; }
+fn f2(e: E2) i32 { return switch e { A2 | B2 => 1, B2 => 2 }; }
+fn f3(e: E3) i32 { return switch e { A3 => 0, B3(x) => x, C3 => 2 }; }
+fn f4(n: u8) i32 { return switch n { 0..=255 => 1, _ => 0 }; }
+)";
+    let mut p = loader::package_from_source(src, "std", unsafe shim::sc_host_platform());
+    assert(p.ok, "snippet parses");
+    let n = p.modules.len();
+    let mut ok = true;
+    for i in 0..n {
+        ok = t_resolve(&mut p, i) && ok;
+    }
+    assert(ok, "snippet resolves");
+    let u = n - 1;
+    assert(probe_switch(&p, u, 0, 2), "catch-all reachable behind integer literals");
+    assert(!probe_switch(&p, u, 1, 1), "duplicate literal arm unreachable");
+    assert(!probe_switch(&p, u, 2, 1), "arm behind a complete or-cover unreachable");
+    assert(!probe_switch(&p, u, 3, -1), "complete variant switch exhaustive");
+    assert(!probe_switch(&p, u, 4, -1), "a catch-all row absorbs the wildcard probe");
 }
 
 // A qualified path in a pattern names a constant: a builtin limit reads as the literal of its value in
@@ -458,7 +442,7 @@ fn for_pattern_errors() {
     h::expect_err_msg(
         "an assignment to an immutable pattern name",
         "fn main() i32 {\n    let ps: [(i32, i32); 1] = [(1, 2)];\n    for (a, b) in ps {\n        a = b;\n    }\n    return 0;\n}\n",
-        "cannot assign",
+        "cannot assign to this expression",
     );
 }
 
@@ -471,12 +455,12 @@ fn tuple_pattern_coverage_and_arity() {
     h::expect_err_msg(
         "a tuple arm split that misses a value",
         "fn f(t: (bool, bool)) i32 { return switch t { (true, _) => 1, (false, true) => 2 }; }\n",
-        "not exhaustive",
+        "switch is not exhaustive",
     );
     h::expect_err_msg(
         "a tuple pattern with the wrong element count",
         "fn f(t: (i32, bool)) i32 { return switch t { (a, b, c) => a, _ => 0 }; }\n",
-        "a tuple pattern with 3 elements cannot match a value of type",
+        "a tuple pattern with 3 elements cannot match a value of type '(i32, bool)'",
     );
     h::expect_err_msg(
         "a tuple pattern against a value that is not a tuple",
@@ -502,14 +486,8 @@ fn exit_cases_00() {
     reference_patterns_evaluate_at_compile_time(&mut b);
     constant_path_patterns(&mut b);
     overlapping_constructors_match_in_arm_order(&mut b);
-    tuple_patterns_evaluate_at_compile_time(&mut b);
-    b.run();
-}
-
-@test
-fn exit_cases_01() {
-    let mut b = h::ExitBatch::new();
     tuple_patterns_destructure_tuples(&mut b);
     for_patterns_destructure_elements(&mut b);
+    tuple_patterns_evaluate_at_compile_time(&mut b);
     b.run();
 }

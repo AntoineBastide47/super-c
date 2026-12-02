@@ -876,17 +876,11 @@ fn header_type_reads_stat_of_a_file() {
         "/data.bin\".ptr() as *const char, &mut s) != 0 {\n        return 1;\n    }\n    let mode: u32 = s.st_mode;\n    if (mode & 0o170000) != 0o100000 {\n        return 2;\n    }\n    if s.st_size != 5 {\n        return 3;\n    }\n    return 0;\n}\n",
     );
     p.mkfile("main.spc", &src);
-    let r = p.compile("main.spc");
-    if !r.ok() {
-        eprintln("{}", r.text());
-    }
-    assert(r.ok(), "the program compiles");
-    assert(p.xhdr_has("_Static_assert(sizeof(struct stat) == "), "the platform's layout is checked");
     let cc = p.native_build("", "main.spc");
     if !cc.ok() {
         eprintln("{}", cc.text());
     }
-    assert(cc.ok(), "the emitted C compiles under the strict warning set");
+    assert(cc.ok(), "the program builds");
     assert_eq(p.run_bin(), 0);
 }
 

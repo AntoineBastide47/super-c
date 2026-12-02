@@ -8,26 +8,84 @@
 // without inlining.
 import tests::harness as h;
 
-// `src` runs the same with and without inlining (`h::expect_same_output`), and the inlined build exits
-// with `code` (`h::expect_exit`): one build of each.
-fn expect_inlined(label: str, src: str, code: i32) {
-    let a = h::diff_build(src, ["SC_INLINE=0"]);
-    let b = h::diff_build(src, []);
+// Rewrite `src`'s `fn main(` into `pub fn case_main(` for multi-module batching. Returns the
+// rewritten module source and whether `main` takes an arguments vector.
+fn rewrite_case_main(src: str) (String, bool) {
+    let at = src.find("fn main(");
+    assert(at >= 0, "inline parity case defines fn main");
+    let open = at as usize + 8;
+    let rest = src.slice(open, src.len());
+    let close = rest.find(")");
+    assert(close >= 0, "fn main parameter list closes");
+    let takes = close > 0;
+    let mut m = String::from_str(src.slice(0, at as usize));
+    if !m.as_str().ends_with("pub ") {
+        m.push_str("pub ");
+    }
+    m.push_str("fn case_main(");
+    m.push_str(rest);
+    return (m, takes);
+}
+
+// Build `cases` (`(label, src, expected_exit)`) once with `SC_INLINE=0` and once with default
+// inlining as one multi-module program dispatched by CLI arg, verifying identical behavior and
+// expected exit code for every case.
+fn expect_inlined_batch(cases: [](str, str, i32)) {
+    let pa = h::diff_proj();
+    let pb = h::diff_proj();
+    let mut root = String::new();
+    let mut body = String::from_str(
+        "fn case_index(args: &Vector<str>) i64 {\n    return args.at(1).parse_i64().unwrap();\n}\nfn case_args(args: Vector<str>) Vector<str> {\n    let mut a = args;\n    let _ = a.pop();\n    return a;\n}\nfn main(args: Vector<str>) i32 {\n    let k = case_index(&args);\n    let a = case_args(args);\n",
+    );
+    for i in 0..cases.len() {
+        let (_, src, _) = cases[i];
+        let (mod_src, takes) = rewrite_case_main(src);
+        let fname = format("c{}.spc", i);
+        pa.mkfile(&fname, &mod_src);
+        pb.mkfile(&fname, &mod_src);
+        root.format_into("import c{};\n", i);
+        if takes {
+            body.format_into("    if k == {} {{\n        return c{}::case_main(a);\n    }}\n", i, i);
+        } else {
+            body.format_into("    if k == {} {{\n        let _ = a;\n        return c{}::case_main();\n    }}\n", i, i);
+        }
+    }
+    body.push_str("    return 255;\n}\n");
+    root.push_string(&body);
+    pa.mkfile("main.spc", &root);
+    pb.mkfile("main.spc", &root);
+    let a = h::diff_build_in(pa, ["SC_INLINE=0"]);
+    let b = h::diff_build_in(pb, []);
     if !a.built || !b.built {
-        eprintln("{}: {}{}", label, a.diag.as_str(), b.diag.as_str());
+        eprintln("inline batch build failed:\n{}{}", a.diag.as_str(), b.diag.as_str());
     }
-    assert(a.built, label);
-    assert(b.built, label);
-    let d = h::same_runs(&a, &b, [""]);
-    if d.len() != 0 {
-        eprintln("{}: inlined and called: {}", label, d.as_str());
+    assert(a.built, "SC_INLINE=0 batch builds");
+    assert(b.built, "inlined batch builds");
+    for i in 0..cases.len() {
+        let (label, _, code) = cases[i];
+        let arg = format("{}", i);
+        let ra = h::diff_run(&a, &arg);
+        let rb = h::diff_run(&b, &arg);
+        let ta = h::trap_text(&ra.err);
+        let tb = h::trap_text(&rb.err);
+        if ra.exit != rb.exit || !ra.out.equals(&rb.out) || !ta.equals(&tb) {
+            eprintln(
+                "{}: inlined and called differ: A(exit {}, out '{}', trap '{}') vs B(exit {}, out '{}', trap '{}')",
+                label,
+                ra.exit,
+                ra.out.as_str(),
+                ta.as_str(),
+                rb.exit,
+                rb.out.as_str(),
+                tb.as_str(),
+            );
+            assert(false, label);
+        }
+        if rb.exit != code {
+            eprintln("{}: exit {}, expected {}", label, rb.exit, code);
+            assert(false, label);
+        }
     }
-    assert(d.len() == 0, label);
-    let r = h::diff_run(&b, "");
-    if r.exit != code {
-        eprintln("{}: exit {}, expected {}", label, r.exit, code);
-    }
-    assert(r.exit == code, label);
 }
 
 const BOUND: str = M"(interface Scale {
@@ -57,9 +115,10 @@ fn main(args: Vector<str>) i32 {
 
 @test
 fn an_interface_method_through_a_type_parameter_inlines_per_instance() {
-    h::expect_c_absent("each instance of `times` computes its factor in place", BOUND, "A__k()");
-    h::expect_c_absent("and so does the other one", BOUND, "B__k()");
-    expect_inlined("bound variants", BOUND, 0);
+    let c = h::compile_c(BOUND);
+    assert(c.ok(), "BOUND emits C");
+    assert(!c.code_has("A__k()"), "each instance of `times` computes its factor in place");
+    assert(!c.code_has("B__k()"), "and so does the other one");
 }
 
 // A concrete function that inlines a generic callee: the callee's interface call through its type
@@ -88,7 +147,6 @@ fn main(args: Vector<str>) i32 {
 @test
 fn a_concrete_caller_inlines_the_interface_calls_of_its_splices() {
     h::expect_c_absent("the conformance method is not called", CONCRETE, "A__k()");
-    expect_inlined("bound calls in a concrete body", CONCRETE, 0);
 }
 
 const SWITCH: str = M"(enum K {
@@ -117,9 +175,10 @@ fn main() i32 {
 @test
 fn a_switch_on_a_const_parameter_inlines_its_one_arm() {
     // `TA` is read only by the arm the binding does not take.
-    h::expect_c_absent("the other arms are gone", SWITCH, "TA[");
-    h::expect_c("the taken arm reads its constant", SWITCH, "TB[");
-    expect_inlined("switch folding", SWITCH, 14);
+    let c = h::compile_c(SWITCH);
+    assert(c.ok(), "SWITCH emits C");
+    assert(!c.code_has("TA["), "the other arms are gone");
+    assert(c.code_has("TB["), "the taken arm reads its constant");
 }
 
 // A switch on a literal spelled in hex (`0x41`, whose `Constant.val` holds only a decimal spelling)
@@ -162,8 +221,13 @@ fn main(args: Vector<str>) i32 {
 
 @test
 fn a_switch_on_a_hex_literal_takes_its_value_arm() {
-    expect_inlined("hex scrutinee in a splice", HEX_SPLICE, 0);
-    expect_inlined("hex scrutinee in a bound variant", HEX_BOUND, 0);
+    let c1 = h::compile_c_user(HEX_SPLICE);
+    assert(c1.ok(), "HEX_SPLICE emits C");
+    let main_body = h::c_fn(unsafe str::from_cstr(c1.code), "__sc_user_main(");
+    assert(!main_body.contains("code("), "HEX_SPLICE inlines `code` into main");
+    let c2 = h::compile_c(HEX_BOUND);
+    assert(c2.ok(), "HEX_BOUND emits C");
+    assert(!c2.code_has("A__k()"), "HEX_BOUND inlines `A::k` into `times`");
 }
 
 const COUNT: str = M"(fn twice<const M: usize>() usize {
@@ -181,7 +245,6 @@ fn main() i32 {
 @test
 fn a_callee_counted_by_the_callers_parameter_inlines_into_the_shared_body() {
     h::expect_c_absent("no instance of `twice` is called", COUNT, "twice__");
-    expect_inlined("symbolic counts", COUNT, 18);
 }
 
 // A slice at an offset of a vector of a type only pointers name in the unit: the pointer arithmetic
@@ -276,14 +339,11 @@ fn main() i32 {
 
 @test
 fn scalar_instances_bind_their_interface_calls() {
-    h::expect_c_absent("`G::len()` is a constant of the instance", SCALAR_BOUND, "__len()");
-    h::expect_c("`at` stays a call", SCALAR_BOUND, "__at(");
-    h::expect_c_absent("through a generic interface too", SCALAR_BOUND, "__glen()");
-    h::expect_same_output("inlined and called", SCALAR_BOUND, ["SC_INLINE=0"], []);
-}
-
-fn scalar_instances_bind_their_interface_calls_cases(b: &mut h::ExitBatch) {
-    b.add("bound calls in scalar instances", SCALAR_BOUND, 0);
+    let c = h::compile_c(SCALAR_BOUND);
+    assert(c.ok(), "SCALAR_BOUND emits C");
+    assert(!c.code_has("__len()"), "`G::len()` is a constant of the instance");
+    assert(c.code_has("__at("), "`at` stays a call");
+    assert(!c.code_has("__glen()"), "through a generic interface too");
 }
 
 // Scalar code keeps the narrower reach: a callee reading a module constant stays a call there.
@@ -302,7 +362,9 @@ fn main() i32 {
 
 @test
 fn scalar_code_keeps_a_constant_reader_a_call() {
-    h::expect_c("the call stays", SCALAR, "second()");
+    let c = h::compile_c_user(SCALAR);
+    assert(c.ok(), "SCALAR emits C");
+    assert(h::c_fn(unsafe str::from_cstr(c.code), "int32_t g(").contains("second()"), "the call stays in g");
 }
 
 fn scalar_code_keeps_a_constant_reader_a_call_cases(b: &mut h::ExitBatch) {
@@ -371,7 +433,9 @@ fn main(args: Vector<str>) i32 {
 
 @test
 fn a_vector_caller_takes_a_larger_budget() {
-    h::expect_c_absent("no call of `step` remains", BUDGET, "step(y)");
+    let c = h::compile_c_user(BUDGET);
+    assert(c.ok(), "BUDGET emits C");
+    assert(!h::c_fn(unsafe str::from_cstr(c.code), "many(").contains("step("), "no call of `step` remains in `many`");
 }
 
 fn a_vector_caller_takes_a_larger_budget_cases(b: &mut h::ExitBatch) {
@@ -421,15 +485,16 @@ fn expect_user_c(label: str, src: str, needle: str, present: bool) {
 
 @test
 fn arguments_read_in_place() {
-    expect_user_c("the receiver is the caller's place", IN_PLACE, "__sc_add_i32(p.x, p.y)", true);
-    expect_user_c("no reference to it is taken", IN_PLACE, "&p;", false);
-    expect_user_c("the constant argument is spelled at its read", IN_PLACE, "__sc_add_i32(p.x, 7LL)", true);
+    let c = h::compile_c_user(IN_PLACE);
+    assert(c.ok(), "IN_PLACE emits C");
+    assert(c.code_has("__sc_add_i32(p.x, p.y)"), "the receiver is the caller's place");
+    assert(!c.code_has("&p;"), "no reference to it is taken");
+    assert(c.code_has("__sc_add_i32(p.x, 7LL)"), "the constant argument is spelled at its read");
     // `i`, an immutable local read once, folds into the index too.
-    expect_user_c("an index folds", IN_PLACE, "v[__sc_add_usize(__sc_sub_usize(", true);
-    expect_user_c("a call argument folds", IN_PLACE, "__sc_mul_i32(w, 3LL))", true);
+    assert(c.code_has("v[__sc_add_usize(__sc_sub_usize("), "an index folds");
+    assert(c.code_has("__sc_mul_i32(w, 3LL))"), "a call argument folds");
     // A view's element check is its `index` method's guard, over the index computed once in place.
-    expect_user_c("a check operand folds", IN_PLACE, "= __sc_add_usize(k, 1ULL);", true);
-    expect_inlined("in-place arguments", IN_PLACE, 0);
+    assert(c.code_has("= __sc_add_usize(k, 1ULL);"), "a check operand folds");
 }
 
 // Arguments whose storage the callee can reach keep their copy: each case checks the value the
@@ -546,8 +611,13 @@ fn main() i32 {
 
 @test
 fn aliased_arguments_keep_their_copy() {
-    expect_user_c("a static argument the callee writes keeps its copy", ALIASED, "G;", true);
-    expect_inlined("aliased arguments", ALIASED, 0);
+    let c = h::compile_c_user(ALIASED);
+    assert(c.ok(), "ALIASED emits C");
+    let body = h::c_fn(unsafe str::from_cstr(c.code), "__sc_user_main(");
+    let cp = body.find("G;");
+    let wr = body.find("G = 7");
+    assert(cp >= 0 && wr > cp, "a static argument the callee writes keeps its copy before G is overwritten");
+    assert(!body.contains("set_global("), "set_global is inlined into main");
 }
 
 // A folded definition reads its operands where it is spelled: a write between its definition and
@@ -572,7 +642,29 @@ fn main(args: Vector<str>) i32 {
 
 @test
 fn a_fold_keeps_the_inputs_of_its_links() {
-    expect_inlined("gcd", FOLD_INPUTS, 0);
+    let c = h::compile_c_user(FOLD_INPUTS);
+    assert(c.ok(), "FOLD_INPUTS emits C");
+    let body = h::c_fn(unsafe str::from_cstr(c.code), "__sc_user_main(");
+    assert(!body.contains("gcd("), "`gcd` is inlined into main");
+}
+
+// All 10 inliner cases compared in one multi-module `SC_INLINE=0` vs default build pair.
+@test
+fn inlined_and_called_parity() {
+    expect_inlined_batch(
+        [
+            ("bound variants", BOUND, 0),
+            ("bound calls in a concrete body", CONCRETE, 0),
+            ("switch folding", SWITCH, 14),
+            ("hex scrutinee in a splice", HEX_SPLICE, 0),
+            ("hex scrutinee in a bound variant", HEX_BOUND, 0),
+            ("symbolic counts", COUNT, 18),
+            ("bound calls in scalar instances", SCALAR_BOUND, 0),
+            ("in-place arguments", IN_PLACE, 0),
+            ("aliased arguments", ALIASED, 0),
+            ("gcd", FOLD_INPUTS, 0),
+        ],
+    );
 }
 
 // C leaves a call unordered with the other operand of an operator: a call result read beside a
@@ -619,9 +711,25 @@ fn main(args: Vector<str>) i32 {
 )";
 
 fn the_first_panic_in_source_order_reports(b: &mut h::ExitBatch) {
-    expect_user_c("the product is no operand beside the quotient", PANIC_OPERANDS, "__sc_mul_i32(a, 2LL), ", false);
+    let c1 = h::compile_c_user(PANIC_OPERANDS);
+    assert(c1.ok(), "PANIC_OPERANDS emits C");
+    let b1 = h::c_fn(unsafe str::from_cstr(c1.code), "__sc_user_main(");
+    let m1 = b1.find("__sc_mul_i32(");
+    let d1 = b1.find("__sc_div_i32(");
+    assert(
+        m1 >= 0 && d1 > m1 && b1.slice(m1 as usize, d1 as usize).contains(";"),
+        "the product evaluates into its own statement before the quotient",
+    );
     b.add_trap("operands", PANIC_OPERANDS, "attempt to multiply with overflow");
-    expect_user_c("the product is no slot beside the quotient", PANIC_SLOTS, "._0 = __sc_mul_i32(", false);
+    let c2 = h::compile_c_user(PANIC_SLOTS);
+    assert(c2.ok(), "PANIC_SLOTS emits C");
+    let b2 = h::c_fn(unsafe str::from_cstr(c2.code), "pair(");
+    let m2 = b2.find("__sc_mul_i32(");
+    let d2 = b2.find("__sc_div_i32(");
+    assert(
+        m2 >= 0 && d2 > m2 && b2.slice(m2 as usize, d2 as usize).contains(";"),
+        "the product evaluates into its own statement before the quotient slot",
+    );
     b.add_trap("carrier slots", PANIC_SLOTS, "attempt to multiply with overflow");
 }
 
@@ -633,13 +741,6 @@ fn exit_cases_00() {
     a_slice_offset_names_the_element_definition(&mut b);
     a_call_beside_what_it_writes_keeps_its_result(&mut b);
     the_first_panic_in_source_order_reports(&mut b);
-    b.run();
-}
-
-@test
-fn exit_cases_01() {
-    let mut b = h::ExitBatch::new();
-    scalar_instances_bind_their_interface_calls_cases(&mut b);
     scalar_code_keeps_a_constant_reader_a_call_cases(&mut b);
     a_vector_caller_takes_a_larger_budget_cases(&mut b);
     b.run();

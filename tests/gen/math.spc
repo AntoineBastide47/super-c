@@ -222,27 +222,58 @@ extend MathCase {
     }
 }
 
-const DECLS: str<'static> = "import std::simd::math as mp;\nimport std::simd::math::balanced as mb;\nimport std::simd::math::fast as mf;\n";
+const DECLS: str<'static> = "import std::simd::math as mp;\nimport std::simd::math::balanced as mb;\nimport std::simd::math::fast as mf;\nconst fn mix_u64(h: u64, x: u64) u64 {\n    let mut z = h ^ x;\n    z = (z ^ (z >> 30)).wrapping_mul(0xBF58476D1CE4E5B9);\n    z = (z ^ (z >> 27)).wrapping_mul(0x94D049BB133111EB);\n    return z ^ (z >> 31);\n}\nconst fn pack2(v: Simd<f64, 2>) u64 {\n    let b = v.to_bits();\n    let b0: u64 = if v[0] != v[0] { 1 } else { b[0] };\n    let b1: u64 = if v[1] != v[1] { 1 } else { b[1] };\n    return mix_u64(mix_u64(0x9E3779B97F4A7C15, b0), b1);\n}\nconst fn pack4(v: Simd<f32, 4>) u64 {\n    let b = v.to_bits();\n    let b0: u64 = if v[0] != v[0] { 1 } else { b[0] as u64 };\n    let b1: u64 = if v[1] != v[1] { 1 } else { b[1] as u64 };\n    let b2: u64 = if v[2] != v[2] { 1 } else { b[2] as u64 };\n    let b3: u64 = if v[3] != v[3] { 1 } else { b[3] as u64 };\n    return mix_u64(mix_u64(mix_u64(mix_u64(0x9E3779B97F4A7C15, b0), b1), b2), b3);\n}\n";
 
 extend MathModel {
+    pub fn append(self: &mut MathModel, rng: &mut Rng) {
+        let count = 1 + rng.below(self.cases_max);
+        for _ in 0..count {
+            let mut c = MathCase {
+                m: rng.below(3) as usize,
+                f: rng.below(27) as usize,
+                t64: rng.one_in(2),
+                xs: Vector::<u64>::new(),
+                ys: Vector::<u64>::new(),
+            };
+            // erf is precise only, erfc precise and balanced.
+            if c.f == 21 {
+                c.m = 0;
+            } else if c.f == 22 && c.m == 2 {
+                c.m = 1;
+            }
+            for _ in 0..lanes(c.t64) {
+                c.xs.push(draw(rng, c.t64));
+                if c.f == 26 {
+                    let ns: [u64; 6] = [0, 1, 3, 0xFFFFFFFF, 0x7FFFFFFF, 0x80000000];
+                    c.ys.push(
+                        if rng.one_in(2) {
+                            unsafe ns[rng.below(6) as usize]
+                        } else {
+                            rng.below(80)
+                        },
+                    );
+                } else {
+                    c.ys.push(draw(rng, c.t64));
+                }
+            }
+            self.cases.push(c);
+        }
+    }
+
     fn parity(self: &MathModel, exprs: &mut Vector<String>, tys: &mut Vector<String>) {
         for i in 0..self.cases.len() {
             let c = self.cases.at(i);
-            for k in 0..lanes(c.t64) {
-                let mut e = String::new();
-                c.call("opq", &mut e);
-                e.format_into("[{}]", k);
-                exprs.push(e);
-                tys.push(
-                    String::from_str(
-                        if c.t64 {
-                            "f64"
-                        } else {
-                            "f32"
-                        },
-                    ),
-                );
-            }
+            let mut e = String::from_str(
+                if c.t64 {
+                    "pack2("
+                } else {
+                    "pack4("
+                },
+            );
+            c.call("opq", &mut e);
+            e.push_byte(b')');
+            exprs.push(e);
+            tys.push(String::from_str("u64"));
         }
     }
 
@@ -306,38 +337,7 @@ extend MathModel as Model {
 
     pub fn generate(self: &mut Self, rng: &mut Rng) {
         self.cases.clear();
-        let count = 1 + rng.below(self.cases_max);
-        for _ in 0..count {
-            let mut c = MathCase {
-                m: rng.below(3) as usize,
-                f: rng.below(27) as usize,
-                t64: rng.one_in(2),
-                xs: Vector::<u64>::new(),
-                ys: Vector::<u64>::new(),
-            };
-            // erf is precise only, erfc precise and balanced.
-            if c.f == 21 {
-                c.m = 0;
-            } else if c.f == 22 && c.m == 2 {
-                c.m = 1;
-            }
-            for _ in 0..lanes(c.t64) {
-                c.xs.push(draw(rng, c.t64));
-                if c.f == 26 {
-                    let ns: [u64; 6] = [0, 1, 3, 0xFFFFFFFF, 0x7FFFFFFF, 0x80000000];
-                    c.ys.push(
-                        if rng.one_in(2) {
-                            unsafe ns[rng.below(6) as usize]
-                        } else {
-                            rng.below(80)
-                        },
-                    );
-                } else {
-                    c.ys.push(draw(rng, c.t64));
-                }
-            }
-            self.cases.push(c);
-        }
+        self.append(rng);
     }
 
     pub fn oracles(self: &Self) usize {
@@ -365,6 +365,18 @@ extend MathModel as Model {
         }
         let ra = h::diff_run(&a, "");
         let rb = h::diff_run(&b, "");
+        if ra.exit != 0 || rb.exit != 0 {
+            return format(
+                "math run exited non-zero: planned {} ({}), scalar {} ({})\n",
+                ra.exit,
+                ra.err.as_str(),
+                rb.exit,
+                rb.err.as_str(),
+            );
+        }
+        if ra.out.len() == 0 {
+            return String::from_str("math run produced empty output\n");
+        }
         if !ra.out.equals(&rb.out) {
             return format("the scalar lowering prints other bits:\n{}\n{}", ra.out.as_str(), rb.out.as_str());
         }

@@ -2,7 +2,12 @@
 // sdk/libsuperc.h uses it through its functions and its version 1 table: sessions, generation checks,
 // diagnostics with stable codes, symbols, references, formatting, and balanced result ownership.
 import tests::cli_harness as cli;
+import build_system::build as bsys;
 import driver::util as dutil;
+import target::table as tgt;
+import std::platform::dylib;
+import std::platform::fs;
+import std::platform::process;
 import stdlib;
 import api::c_abi as abi;
 import api::errors as apierr;
@@ -85,7 +90,7 @@ fn exports_only_the_c_abi(libdir: str) {
     } else {
         "-D --defined-only"
     };
-    let mut cmd = format("nm {} {}", flags, lib.as_str());
+    let mut cmd = format("nm {} \"{}\"", flags, lib.as_str());
     let mut op = format("{}/.nm", libdir);
     let r = cli::exec_env(cmd.cstr(), op.cstr(), "");
     assert(r.ok(), "nm lists the library");
@@ -122,35 +127,82 @@ fn beside_the_client(dir: str, libdir: str) {
 @platform(!windows)
 fn beside_the_client(_dir: str, _libdir: str) {}
 
+// Attach the repository's compiler under `<proj>/vendor/superc`: symlink `src` on POSIX, copy on Windows/Wasm.
+fn vendor_superc(proj: &cli::Proj, repo: str) {
+    assert(proj.copyfile("vendor/superc/build.toml", format("{}/build.toml", repo).as_str()), "the manifest copies");
+    let src = format("{}/src", repo);
+    let dst = format("{}/vendor/superc/src", proj.dir());
+    if !cli::on_windows() && !cli::on_wasm() && fs::symlink(&src, &dst).is_ok() {
+        return;
+    }
+    cli::copy_tree(&src, &dst);
+}
+
+// Load the built shared library dynamically and verify its version and v1 function table.
+@platform(!wasm)
+fn verify_dylib(libdir: str) {
+    let lib_path = format("{}/{}", libdir, bsys::lib_file("superc", true, tgt::host_os()).as_str());
+    let lib = (unsafe dylib::open(&lib_path)).unwrap();
+    let ver_sym = (unsafe lib.symbol("superc_api_version")).unwrap();
+    let api_ver = unsafe ((ver_sym as usize) as fn() u32);
+    assert_eq(api_ver(), apierr::API_VERSION);
+    let tbl_sym = (unsafe lib.symbol("superc_api_table")).unwrap();
+    let api_tbl = unsafe ((tbl_sym as usize) as fn(u32, *mut abi::TableV1, usize) i32);
+    let mut t = unsafe zeroed::<abi::TableV1>();
+    assert_eq(api_tbl(99, &mut t, sizeof(abi::TableV1)), apierr::Code::VersionMismatch as i32 + 1);
+    assert_eq(api_tbl(abi::TABLE_V1, &mut t, sizeof(abi::TableV1)), 0);
+    assert_eq(t.version, abi::TABLE_V1);
+    assert_eq(t.api_version(), apierr::API_VERSION);
+}
+
+@platform(wasm)
+fn verify_dylib(_libdir: str) {}
+
 @test(timeout = 900)
 fn a_c_client_uses_libsuperc() {
+    let repo = process::current_dir().unwrap();
+    defer {
+        let _ = process::set_current_dir(&repo);
+    }
     let proj = cli::proj_new();
-    cli::copy_tree("src", format("{}/vendor/superc/src", proj.dir()).as_str());
-    assert(proj.copyfile("vendor/superc/build.toml", "build.toml"), "the manifest copies");
-    assert(proj.copyfile("libsuperc.h", "sdk/libsuperc.h"), "the header copies");
+    vendor_superc(&proj, &repo);
+    assert(proj.copyfile("libsuperc.h", format("{}/sdk/libsuperc.h", repo.as_str()).as_str()), "the header copies");
     proj.mkfile("lib.spc", "import vendor::superc::src::api::c_abi;\n");
     proj.mkfile("build.toml", "[lib]\nname = \"superc\"\nroot = \"lib.spc\"\ntype = [\"shared\"]\nexports = \"c\"\n");
     proj.mkfile("app/main.spc", "fn main() i32 {\n    return 0;\n}\n");
     proj.mkfile("client.c", CLIENT);
-    let r = cli::superc_env_in(proj.dir(), "SC_NONE", "", "build --lib");
+    let r = cli::superc_in(proj.dir(), "build --lib");
     if !r.ok() {
         r.show();
     }
     assert(r.ok(), "libsuperc builds");
     let libdir = format("{}/build/debug-lib", proj.dir());
     exports_only_the_c_abi(&libdir);
+    verify_dylib(&libdir);
     if !cli::has_cc() {
         return;
     }
-    let mut cmd = format(
-        "{} -I{} -o {}/client {}/client.c -L{} -lsuperc -Wl,-rpath,{}",
-        unsafe str::from_cstr(cli::cc_name()),
-        proj.dir(),
-        proj.dir(),
-        proj.dir(),
-        libdir.as_str(),
-        libdir.as_str(),
-    );
+    let client_exe = format("{}/client{}", proj.dir(), unsafe str::from_cstr(cli::binext()));
+    let mut cmd = if cli::on_windows() {
+        format(
+            "\"{}\" -I\"{}\" -o \"{}\" \"{}/client.c\" -L\"{}\" -lsuperc",
+            unsafe str::from_cstr(cli::cc_name()),
+            proj.dir(),
+            client_exe.as_str(),
+            proj.dir(),
+            libdir.as_str(),
+        )
+    } else {
+        format(
+            "\"{}\" -I\"{}\" -o \"{}\" \"{}/client.c\" -L\"{}\" -lsuperc \"-Wl,-rpath,{}\"",
+            unsafe str::from_cstr(cli::cc_name()),
+            proj.dir(),
+            client_exe.as_str(),
+            proj.dir(),
+            libdir.as_str(),
+            libdir.as_str(),
+        )
+    };
     let mut op = format("{}/.ccout", proj.dir());
     let cc = cli::exec_env(cmd.cstr(), op.cstr(), "");
     if !cc.ok() {
@@ -159,13 +211,17 @@ fn a_c_client_uses_libsuperc() {
     assert(cc.ok(), "the C client compiles against the header");
     beside_the_client(proj.dir(), &libdir);
     let std_dir = stdlib::get_env("SC_STD_DIR").unwrap();
-    let mut run = format("{}/client {}/app/main.spc", proj.dir(), proj.dir());
+    let mut run = format("\"{}\" \"{}/app/main.spc\"", client_exe.as_str(), proj.dir());
     let mut rp = format("{}/.runout", proj.dir());
-    let res = cli::exec_env(run.cstr(), rp.cstr(), format("SC_STD_DIR={}", std_dir.as_str()).as_str());
+    let res = cli::exec_env(run.cstr(), rp.cstr(), format("SC_STD_DIR=\"{}\"", std_dir.as_str()).as_str());
     if res.exit != 0 {
         res.show();
     }
     assert_eq(res.exit, 0);
+}
+
+const fn c_status(code: apierr::Code) i32 {
+    return code as i32 + 1;
 }
 
 // The same calls in process, through the exported functions themselves.
@@ -180,10 +236,23 @@ fn the_exported_functions_follow_their_contract() {
     let std_dir = "std";
     let mut h = null as *mut abi::Handle;
     assert_eq(abi::session_open_file(path.as_ptr(), path.len(), std_dir.ptr(), std_dir.len(), &mut h), 0);
+    let mut r = null as *mut abi::Res;
+    // Reading diagnostics before `session_check` fails with NotChecked and records the session error.
+    let gen0 = abi::session_generation(h);
+    assert_eq(abi::session_diagnostics(h, gen0, &mut r), c_status(apierr::Code::NotChecked));
+    assert_eq(abi::session_error(h, &mut r), 0);
+    let mut ep = null as *const u8;
+    let mut el: usize = 0;
+    abi::result_text(r, &mut ep, &mut el);
+    assert(unsafe str::from_raw(ep, el).contains("no analysis"), "session_error reports NotChecked");
+    abi::result_free(r);
     assert_eq(abi::session_check(h), 0);
     let gen = abi::session_generation(h);
-    let mut r = null as *mut abi::Res;
-    assert_eq(abi::session_diagnostics(h, gen + 1, &mut r), 2);
+    assert_eq(abi::session_diagnostics(h, gen + 1, &mut r), c_status(apierr::Code::StaleHandle));
+    assert_eq(abi::session_error(h, &mut r), 0);
+    abi::result_text(r, &mut ep, &mut el);
+    assert(unsafe str::from_raw(ep, el).contains("generation"), "session_error reports StaleHandle");
+    abi::result_free(r);
     assert_eq(abi::session_diagnostics(h, gen, &mut r), 0);
     assert_eq(abi::result_count(r), 0);
     abi::result_free(r);
@@ -206,22 +275,33 @@ fn the_exported_functions_follow_their_contract() {
     assert_eq(abi::session_set_text(h, path.as_ptr(), path.len(), bad.ptr(), bad.len(), &mut v), 0);
     assert_eq(v, 0);
     assert_eq(abi::session_check(h), 0);
-    assert_eq(abi::session_error(h, &mut r), 0);
-    abi::result_free(r);
     let mut np = null as *const u8;
     let mut nl: usize = 0;
     abi::code_name(1, &mut np, &mut nl);
     assert_eq(unsafe str::from_raw(np, nl), "lexical_error");
     let txt = "fn  main( )i32{return 0;}";
     assert_eq(abi::format_text(txt.ptr(), txt.len(), &mut r), 0);
+    let mut fp = null as *const u8;
+    let mut fl: usize = 0;
+    abi::result_text(r, &mut fp, &mut fl);
+    assert_eq(unsafe str::from_raw(fp, fl), "fn main() i32 {\n    return 0;\n}\n");
     abi::result_free(r);
+    let bad_fmt = "fn ;";
+    assert_eq(abi::format_text(bad_fmt.ptr(), bad_fmt.len(), &mut r), c_status(apierr::Code::ParseFailed));
     assert_eq(abi::api_version(), apierr::API_VERSION);
     let mut t = unsafe zeroed::<abi::TableV1>();
-    assert_eq(abi::api_table(2, &mut t, sizeof(abi::TableV1)), 16);
+    assert_eq(abi::api_table(2, &mut t, sizeof(abi::TableV1)), c_status(apierr::Code::VersionMismatch));
     assert_eq(abi::api_table(abi::TABLE_V1, &mut t, sizeof(abi::TableV1)), 0);
     assert_eq(t.api_version(), apierr::API_VERSION);
     abi::session_free(h);
     let dir = proj.dir();
     let mut hp = null as *mut abi::Handle;
-    assert_eq(abi::session_open_project(dir.ptr(), dir.len(), std_dir.ptr(), std_dir.len(), &mut hp), 1);
+    assert_eq(
+        abi::session_open_project(dir.ptr(), dir.len(), std_dir.ptr(), std_dir.len(), &mut hp),
+        c_status(apierr::Code::InvalidArgument),
+    );
+    proj.mkfile("build.toml", "bin = \"app\"\nroot = \"main.spc\"\n");
+    assert_eq(abi::session_open_project(dir.ptr(), dir.len(), std_dir.ptr(), std_dir.len(), &mut hp), 0);
+    assert_eq(abi::session_check(hp), 0);
+    abi::session_free(hp);
 }

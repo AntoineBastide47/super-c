@@ -216,12 +216,16 @@ fn dirs_of(t: &ct::CTarget) String {
 }
 
 // The environment of (`target`, `arch`) over a scratch sysroot.
-fn table_of(target: i32, arch: i32, t: &mut ct::CTarget) {
-    let tmp = cli::proj_new();
+fn table_in(tmp: &cli::Proj, target: i32, arch: i32, t: &mut ct::CTarget) {
     let ri = tgt::find(target, arch);
     assert(ri >= 0, "the pair has a row");
-    let root = fake_root(&tmp, ri as usize);
+    let root = fake_root(tmp, ri as usize);
     assert(ct::c_target(target, arch, &root, t), row_at(ri as usize).triple);
+}
+
+fn table_of(target: i32, arch: i32, t: &mut ct::CTarget) {
+    let tmp = cli::proj_new();
+    table_in(&tmp, target, arch, t);
 }
 
 @test
@@ -277,9 +281,10 @@ fn system_dirs_follow_the_compiler_order() {
 fn every_pair_has_an_environment() {
     let rows: []data::Row = data::ROWS;
     assert_eq(rows.len(), 11usize);
+    let tmp = cli::proj_new();
     for i in 0..rows.len() {
         let mut t = ct::CTarget::new();
-        table_of(target_at(i).os, target_at(i).isa, &mut t);
+        table_in(&tmp, target_at(i).os, target_at(i).isa, &mut t);
         let builtin = String::from_str(ct::BUILTIN_DIR);
         assert(t.sys_dirs.contains(&builtin), rows[i].triple);
         assert(t.predefs.as_str().contains("#define __clang_major__ "), "the version macros");
@@ -296,51 +301,57 @@ fn every_pair_has_an_environment() {
     assert_eq(ct::builtin_header("nothing.h").len(), 0usize);
 }
 
-// True when the environment of (`target`, `arch`) predefines `text` (`NAME VALUE`).
-fn fact(target: i32, arch: i32, text: str) bool {
-    let mut t = ct::CTarget::new();
-    table_of(target, arch, &mut t);
+// True when `t` predefines `text` (`NAME VALUE`).
+fn has_def(t: &ct::CTarget, text: str) bool {
     return t.predefs.as_str().contains(format("#define {}\n", text).as_str());
 }
 
 @test
 fn predefined_abi_facts() {
+    let tmp = cli::proj_new();
+    let mut t = ct::CTarget::new();
     // Sizes and signedness that decide how bindgen maps C types: LP64 on Unix, LLP64 on Windows, ILP32 on wasm.
     for target in [1, 4, 2, 5] {
         for arch in [0, 1] {
-            assert(fact(target, arch, "__SIZEOF_LONG__ 8"), "long");
-            assert(fact(target, arch, "__SIZEOF_POINTER__ 8"), "pointer");
-            assert(fact(target, arch, "__SIZEOF_INT__ 4"), "int");
-            assert(fact(target, arch, "__LP64__ 1"), "LP64");
+            table_in(&tmp, target, arch, &mut t);
+            assert(has_def(&t, "__SIZEOF_LONG__ 8"), "long");
+            assert(has_def(&t, "__SIZEOF_POINTER__ 8"), "pointer");
+            assert(has_def(&t, "__SIZEOF_INT__ 4"), "int");
+            assert(has_def(&t, "__LP64__ 1"), "LP64");
         }
     }
     for arch in [0, 1] {
-        assert(fact(0, arch, "__SIZEOF_LONG__ 4"), "windows long");
-        assert(fact(0, arch, "__SIZEOF_POINTER__ 8"), "windows pointer");
-        assert(fact(0, arch, "__SIZEOF_WCHAR_T__ 2"), "windows wchar_t");
-        assert(fact(0, arch, "_WIN64 1"), "windows");
-        assert(fact(0, arch, "__MINGW64__ 1"), "mingw");
-        assert(!fact(0, arch, "__LP64__ 1"), "windows is not LP64");
+        table_in(&tmp, 0, arch, &mut t);
+        assert(has_def(&t, "__SIZEOF_LONG__ 4"), "windows long");
+        assert(has_def(&t, "__SIZEOF_POINTER__ 8"), "windows pointer");
+        assert(has_def(&t, "__SIZEOF_WCHAR_T__ 2"), "windows wchar_t");
+        assert(has_def(&t, "_WIN64 1"), "windows");
+        assert(has_def(&t, "__MINGW64__ 1"), "mingw");
+        assert(!has_def(&t, "__LP64__ 1"), "windows is not LP64");
     }
-    assert(fact(3, 2, "__SIZEOF_LONG__ 4"), "wasm long");
-    assert(fact(3, 2, "__SIZEOF_POINTER__ 4"), "wasm pointer");
-    assert(fact(3, 2, "__wasm32__ 1"), "wasm32");
-    assert(fact(3, 2, "__wasi__ 1"), "wasi");
-    assert(fact(3, 2, "_WASI_EMULATED_SIGNAL 1"), "emulated signal");
-    assert(fact(1, 1, "__APPLE__ 1"), "apple");
-    assert(fact(1, 1, "__ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__ 110000"), "macOS floor");
-    assert(fact(4, 1, "__ENVIRONMENT_IPHONE_OS_VERSION_MIN_REQUIRED__ 130000"), "iOS floor");
-    assert(fact(2, 1, "__linux__ 1"), "linux");
-    assert(fact(5, 0, "__ANDROID__ 1"), "android");
-    assert(fact(1, 0, "__x86_64__ 1"), "x86_64");
-    assert(fact(1, 1, "__aarch64__ 1"), "aarch64");
-    assert(!fact(1, 1, "__x86_64__ 1"), "no x86_64 on aarch64");
+    table_in(&tmp, 3, 2, &mut t);
+    assert(has_def(&t, "__SIZEOF_LONG__ 4"), "wasm long");
+    assert(has_def(&t, "__SIZEOF_POINTER__ 4"), "wasm pointer");
+    assert(has_def(&t, "__wasm32__ 1"), "wasm32");
+    assert(has_def(&t, "__wasi__ 1"), "wasi");
+    assert(has_def(&t, "_WASI_EMULATED_SIGNAL 1"), "emulated signal");
+    table_in(&tmp, 1, 1, &mut t);
+    assert(has_def(&t, "__APPLE__ 1"), "apple");
+    assert(has_def(&t, "__ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__ 110000"), "macOS floor");
+    assert(has_def(&t, "__aarch64__ 1"), "aarch64");
+    assert(!has_def(&t, "__x86_64__ 1"), "no x86_64 on aarch64");
+    table_in(&tmp, 4, 1, &mut t);
+    assert(has_def(&t, "__ENVIRONMENT_IPHONE_OS_VERSION_MIN_REQUIRED__ 130000"), "iOS floor");
+    table_in(&tmp, 2, 1, &mut t);
+    assert(has_def(&t, "__linux__ 1"), "linux");
+    table_in(&tmp, 5, 0, &mut t);
+    assert(has_def(&t, "__ANDROID__ 1"), "android");
+    table_in(&tmp, 1, 0, &mut t);
+    assert(has_def(&t, "__x86_64__ 1"), "x86_64");
 }
 
-// True when the environment of (`target`, `arch`) answers `key` true.
-fn answers_yes(target: i32, arch: i32, key: str) bool {
-    let mut t = ct::CTarget::new();
-    table_of(target, arch, &mut t);
+// True when `t` answers `key` true.
+const fn has_key(t: &ct::CTarget, key: str) bool {
     for i in 0..t.has.len() {
         if t.has[i] == key {
             return true;
@@ -351,6 +362,9 @@ fn answers_yes(target: i32, arch: i32, key: str) bool {
 
 @test
 fn has_table_answers_the_sdk_questions() {
+    let tmp = cli::proj_new();
+    let mut t = ct::CTarget::new();
+    table_in(&tmp, 1, 1, &mut t);
     // The questions the macOS SDK headers ask, as the preprocessor passes them on.
     for key in [
         "builtin:__is_target_os",
@@ -363,13 +377,15 @@ fn has_table_answers_the_sdk_questions() {
         "feature:attribute_ns_consumed",
         "builtin:__builtin_memmove",
     ] {
-        assert(answers_yes(1, 1, key), key);
+        assert(has_key(&t, key), key);
     }
-    assert(answers_yes(4, 0, "target_environment:simulator"), "simulator");
-    assert(answers_yes(4, 0, "target_os:ios"), "ios");
-    assert(answers_yes(2, 0, "target_os:linux"), "linux");
-    assert(answers_yes(2, 0, "attribute:__cold__"), "glibc attribute");
-    assert(!answers_yes(1, 1, "target_os:ios"), "macOS is not iOS");
+    assert(!has_key(&t, "target_os:ios"), "macOS is not iOS");
+    table_in(&tmp, 4, 0, &mut t);
+    assert(has_key(&t, "target_environment:simulator"), "simulator");
+    assert(has_key(&t, "target_os:ios"), "ios");
+    table_in(&tmp, 2, 0, &mut t);
+    assert(has_key(&t, "target_os:linux"), "linux");
+    assert(has_key(&t, "attribute:__cold__"), "glibc attribute");
 }
 
 // Clang's own dialects, each a distinct set of predefined macros; the others are aliases.
@@ -914,7 +930,8 @@ fn stdarg_accepts_the_c23_va_start() {
     let c23 = format("{} {} -std=c23 -ffreestanding -fsyntax-only {}/va.c", o.clang.as_str(), flags.as_str(), p.dir());
     assert_eq(run(&c23, format("{}/va.txt", p.dir()).as_str(), &mut out), 0);
     let c17 = format("{} {} -std=c17 -ffreestanding -fsyntax-only {}/va.c", o.clang.as_str(), flags.as_str(), p.dir());
-    assert(run(&c17, format("{}/va.txt", p.dir()).as_str(), &mut out) != 0, "C17 refuses it");
+    let rc17 = run(&c17, format("{}/va.txt", p.dir()).as_str(), &mut out);
+    assert(rc17 != 0 && (out.as_str().contains("va_start") || out.as_str().contains("argument")), out.as_str());
 }
 
 // The values the headers give, printed one per line.

@@ -130,6 +130,9 @@ fn expect_case(p: &cli::Proj, exe: &String, name: str, rel: str, text: str, exit
 
 @test(timeout = 300)
 fn checker_cases() {
+    if cli::on_wasm() {
+        return;
+    }
     let p = cli::proj_new();
     for f in ["build.toml", "main.spc", "files.spc", "scan.spc", "manifest.spc"] {
         let src = format("tools/std_packages/{}", f);

@@ -4,6 +4,31 @@
 // own parts, and the values the std seeds build (`Array`, derived `Clone` and `Default`) hold real boxes.
 import tests::harness as h;
 
+static mut BOX_OWNER_DROPS: i32 = 0;
+
+struct BoxOwner {
+    pub b: Box<i32>,
+}
+
+extend BoxOwner as Free {
+    pub fn free(self: &mut BoxOwner) {
+        self.b.free();
+        unsafe {
+            BOX_OWNER_DROPS += 1;
+        }
+    }
+}
+
+@derive(Clone, Default)
+struct BoxPair {
+    pub b: Box<i32>,
+    pub n: i32,
+}
+
+fn seed_zeroed<T>() T {
+    return unsafe zeroed::<T>();
+}
+
 @test
 fn zeroed_cannot_build_a_box() {
     h::expect_err_msg(
@@ -16,16 +41,16 @@ fn zeroed_cannot_build_a_box() {
         "struct S { pub n: i32, pub b: Option<Box<i32>> }\nfn main() i32 { let z = unsafe zeroed::<S>(); return z.n; }\n",
         "'zeroed' cannot build a value that holds a Box",
     );
-    h::expect_trap(
-        "a generic zeroed Box",
-        "fn seed<T>() T { return unsafe zeroed::<T>(); }\nfn main() i32 { let b = seed::<Box<i32>>(); return *b.get(); }\n",
-        "zeroed: a value that holds a Box has no all-zero form",
-    );
     h::expect_err_msg(
         "an omitted Box field",
         "struct S { pub n: i32, pub b: Box<i32> }\nfn main() i32 { let s = S { n: 1 }; return s.n; }\n",
         "missing field 'b'",
     );
+}
+
+@test(should_panic)
+fn generic_zeroed_cannot_build_a_box() {
+    let _ = seed_zeroed::<Box<i32>>();
 }
 
 @test
@@ -46,9 +71,31 @@ fn free_through_a_reference_is_an_error() {
 fn boxes_free_once() {
     // A destructor frees its own box, an assignment frees the replaced one, and the std seeds
     // (`Array::filled`, derived `Clone` and `Default`) hold real boxes.
-    h::expect_exit(
-        "boxes free once",
-        "struct S { pub b: Box<i32> }\nextend S as Free { fn free(self: &mut S) { self.b.free(); } }\n@derive(Clone, Default)\nstruct D { pub b: Box<i32>, pub n: i32 }\nfn main() i32 {\n    let s = S { b: Box::<i32>::new(3) };\n    let mut o = Option::<Box<i32>>::Some(Box::<i32>::new(4));\n    if let Some(b) = &o { if *b.get() != 4 { return 1; } }\n    o = Option::<Box<i32>>::None;\n    let five = Box::<i32>::new(5);\n    let a = Array::<Box<i32>, 3>::filled(&five);\n    let d = D { b: Box::<i32>::new(6), n: 1 };\n    let c = d.clone();\n    let z = D::default();\n    return *s.b.get() + *a.at(2).get() + *c.b.get() + *z.b.get() - 14 + o.is_some() as i32 + c.n - 1;\n}\n",
-        0,
-    );
+    unsafe {
+        BOX_OWNER_DROPS = 0;
+    }
+    {
+        let s = BoxOwner { b: Box::<i32>::new(3) };
+        assert_eq(*s.b.get(), 3);
+        let mut o = Option::<Box<i32>>::Some(Box::<i32>::new(4));
+        assert(o.is_some());
+        if let Some(b) = &o {
+            assert_eq(*b.get(), 4);
+        }
+        o = None;
+        assert(o.is_none());
+        let five = Box::<i32>::new(5);
+        let a = Array::<Box<i32>, 3>::filled(&five);
+        assert_eq(*a.at(0).get(), 5);
+        assert_eq(*a.at(1).get(), 5);
+        assert_eq(*a.at(2).get(), 5);
+        let d = BoxPair { b: Box::<i32>::new(6), n: 1 };
+        let c = d.clone();
+        assert_eq(*c.b.get(), 6);
+        assert_eq(c.n, 1);
+        let z = BoxPair::default();
+        assert_eq(*z.b.get(), 0);
+        assert_eq(z.n, 0);
+    }
+    assert_eq(unsafe BOX_OWNER_DROPS, 1);
 }

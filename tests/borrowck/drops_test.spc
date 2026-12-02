@@ -92,6 +92,8 @@ struct DropCounts {
     pub uncond: u32,
     pub cond: u32,
     pub fields: u32,
+    pub over: u32,
+    pub overc: u32,
 }
 
 // Elaborate `name`, assert the rewritten body still verifies, and return schedule counts.
@@ -109,16 +111,17 @@ fn schedule(p: &loader::Package, name: str) DropCounts {
     let mut ecx = ird::ElabCtx::empty();
     ird::elaborate_into(&mut ow, &lw.body, &forest, &bfacts, &mv, &mut ecx);
     let sched = &ecx.sched;
-    let mut c = DropCounts { uncond: 0, cond: 0, fields: 0 };
-    let mut overs: u32 = 0;
+    let mut c = DropCounts { uncond: 0, cond: 0, fields: 0, over: 0, overc: 0 };
     for d in 0..sched.drops.len() {
         let k = sched.drops.at(d).kind;
         if k == ird::DK_UNCOND {
             c.uncond += 1;
         } else if k == ird::DK_COND {
             c.cond += 1;
-        } else if k == ird::DK_OVER || k == ird::DK_OVERC {
-            overs += 1;
+        } else if k == ird::DK_OVER {
+            c.over += 1;
+        } else if k == ird::DK_OVERC {
+            c.overc += 1;
         } else {
             c.fields += 1;
         }
@@ -134,92 +137,118 @@ fn schedule(p: &loader::Package, name: str) DropCounts {
         }
     }
     // Whole-value, overwrite AND still-owned-field entries all rewrite to explicit terminators.
-    assert(drops_in_ir == c.uncond + c.cond + overs + c.fields, "one Drop terminator per schedule entry");
+    assert(drops_in_ir == c.uncond + c.cond + c.over + c.overc + c.fields, "one Drop terminator per schedule entry");
     return c;
 }
 
-@test
-fn simple_scope_drop() {
-    let p = typed_package("fn main() i32 { let s = String::new(); let n = s.len(); return n as i32; }");
-    let c = schedule(&p, "main");
-    assert(c.uncond == 1 && c.cond == 0, "one unconditional drop");
+const SCHED_SRC: str = M"(struct P { pub a: String, pub b: String }
+struct T(String, String);
+fn take(s: String) { s.free(); }
+fn mk_opt(c: bool) Option<String> {
+    if c { return Option::<String>::Some(String::new()); }
+    return Option::<String>::None;
 }
+fn f_simple() i32 { let s = String::new(); let n = s.len(); return n as i32; }
+fn f_moved() i32 { let s = String::new(); take(s); return 0; }
+fn f_cond(c: bool) { let s = String::new(); if c { take(s); } }
+fn f_loop(n: i32) i32 {
+    let s = String::new();
+    let mut i = 0;
+    while i < n {
+        let t = String::new();
+        if i == 3 { return s.len() as i32 + t.len() as i32; }
+        i += 1;
+    }
+    return s.len() as i32;
+}
+fn f_part() i32 {
+    let p = P { a: String::new(), b: String::new() };
+    take(p.a);
+    return 0;
+}
+fn f_tpart() i32 {
+    let t = T(String::new(), String::new());
+    take(t.0);
+    return 0;
+}
+fn f_match() i32 {
+    switch mk_opt(true) {
+        Some(s) => { let n = s.len(); let _ = n; },
+        None => {},
+    }
+    return 0;
+}
+fn f_eat(s: String) i32 { return s.len() as i32; }
+fn f_over(t: String) usize {
+    let mut s = String::new();
+    let _ = s.len();
+    s = t;
+    return s.len();
+}
+fn f_over_ref(r: &mut String, t: String) {
+    *r = t;
+}
+fn f_over_cond(c: bool, t: String) usize {
+    let mut s = String::new();
+    if c {
+        take(s);
+    }
+    s = t;
+    return s.len();
+}
+fn main() i32 { return f_simple() + f_moved() + f_loop(0) + f_part() + f_tpart() + f_match() + f_eat(String::new()); }
+)";
 
 @test
-fn moved_out_omitted() {
-    let p = typed_package(
-        "fn take(s: String) { s.free(); }\nfn main() i32 { let s = String::new(); take(s); return 0; }",
-    );
-    let c = schedule(&p, "main");
-    assert(c.uncond == 0 && c.cond == 0, "a moved value is not dropped");
-}
+fn drop_schedules() {
+    let p = typed_package(SCHED_SRC);
+    let c1 = schedule(&p, "f_simple");
+    assert(c1.uncond == 1 && c1.cond == 0 && c1.over + c1.overc == 0, "one unconditional drop");
 
-@test
-fn conditional_move_flagged() {
-    let p = typed_package(
-        "fn take(s: String) { s.free(); }\nfn f(c: bool) { let s = String::new(); if c { take(s); } }\nfn main() i32 { f(true); return 0; }",
-    );
-    let c = schedule(&p, "f");
-    assert(c.cond == 1, "a maybe-moved value gets one flag-guarded drop");
-}
+    let c2 = schedule(&p, "f_moved");
+    assert(c2.uncond == 0 && c2.cond == 0, "a moved value is not dropped");
 
-@test
-fn early_return_and_loop() {
-    // The early return, the per-iteration scope, and the fall-off exit each destroy correctly.
-    let p = typed_package(
-        "fn f(n: i32) i32 { let s = String::new(); let mut i = 0; while i < n { let t = String::new(); if i == 3 { return s.len() as i32 + t.len() as i32; } i += 1; } return s.len() as i32; }\nfn main() i32 { return f(0); }",
-    );
-    let c = schedule(&p, "f");
+    let c3 = schedule(&p, "f_cond");
+    assert(c3.cond == 1, "a maybe-moved value gets one flag-guarded drop");
+
     // `s` and `t` at the early return, `t` at each iteration's end, `s` at the fall-off exit.
-    assert_eq(c.uncond, 4);
-    assert_eq(c.cond, 0);
-}
+    let c4 = schedule(&p, "f_loop");
+    assert_eq(c4.uncond, 4);
+    assert_eq(c4.cond, 0);
 
-@test
-fn partial_move_field_drops() {
     // After a field moves out, only the still-owned sibling drops (per-field entries).
-    let p = typed_package(
-        "struct P { pub a: String, pub b: String }\nfn takes(s: String) { s.free(); }\nfn main() i32 { let p = P { a: String::new(), b: String::new() }; takes(p.a); return 0; }",
-    );
-    let c = schedule(&p, "main");
-    assert(c.fields == 1, "exactly the unmoved field drops");
-    assert(c.uncond == 0 && c.cond == 0, "no whole-value drop after a partial move");
-}
+    let c5 = schedule(&p, "f_part");
+    assert(c5.fields == 1, "exactly the unmoved field drops");
+    assert(c5.uncond == 0 && c5.cond == 0, "no whole-value drop after a partial move");
 
-@test
-fn tuple_partial_move_field_drops() {
-    // The tuple analogue of partial_move_field_drops: a tuple member's move path is keyed
-    // positionally, so the still-owned member must resolve through `tuple_child` (a named-key
-    // lookup misses it, leaving the MOVED member falsely live: a second drop, i.e. a double free).
-    let p = typed_package(
-        "struct T(String, String);\nfn takes(s: String) { s.free(); }\nfn main() i32 { let t = T(String::new(), String::new()); takes(t.0); return 0; }",
-    );
-    let c = schedule(&p, "main");
-    assert(c.fields == 1, "exactly the unmoved tuple member drops");
-    assert(c.uncond == 0 && c.cond == 0, "no whole-value drop after a partial tuple move");
-}
+    // Tuple member move path resolves positionally through `tuple_child`.
+    let c6 = schedule(&p, "f_tpart");
+    assert(c6.fields == 1, "exactly the unmoved tuple member drops");
+    assert(c6.uncond == 0 && c6.cond == 0, "no whole-value drop after a partial tuple move");
 
-@test
-fn match_arm_payload() {
-    // A by-value payload binding consumed in one arm drops there and nowhere else.
-    let p = typed_package(
-        "fn mk(c: bool) Option<String> { if c { return Option::<String>::Some(String::new()); } return Option::<String>::None; }\nfn main() i32 { switch mk(true) { Some(s) => { let n = s.len(); let _ = n; }, None => {} } return 0; }",
-    );
-    let c = schedule(&p, "main");
-    // One drop per path: `s` at the end of the `Some` arm, whose scrutinee is then only dead (its
-    // payload moved into `s`), and the scrutinee itself in the `None` arm.
-    assert_eq(c.uncond, 2);
-    assert_eq(c.cond, 0);
-    assert_eq(c.fields, 0);
-}
+    // One drop per path: `s` at the end of `Some`, and the scrutinee in `None`.
+    let c7 = schedule(&p, "f_match");
+    assert_eq(c7.uncond, 2);
+    assert_eq(c7.cond, 0);
+    assert_eq(c7.fields, 0);
 
-@test
-fn owning_param_drops() {
-    let p = typed_package(
-        "fn eat(s: String) i32 { return s.len() as i32; }\nfn main() i32 { return eat(String::new()); }",
-    );
-    let c = schedule(&p, "eat");
-    assert(c.uncond == 1, "an owning by-value parameter drops at the exit");
+    let c8 = schedule(&p, "f_eat");
+    assert(c8.uncond == 1, "an owning by-value parameter drops at the exit");
+
+    // Overwriting a definitely-initialized local or reference target schedules an unconditional overwrite
+    // drop (`DK_OVER`); overwriting a conditionally-moved local schedules a guarded one (`DK_OVERC`).
+    let c9 = schedule(&p, "f_over");
+    assert_eq(c9.over, 1);
+    assert_eq(c9.overc, 0);
+    assert_eq(c9.uncond, 1);
+    let c10 = schedule(&p, "f_over_ref");
+    assert_eq(c10.over, 1);
+    assert_eq(c10.overc, 0);
+    assert_eq(c10.uncond, 0);
+    let c11 = schedule(&p, "f_over_cond");
+    assert_eq(c11.over, 0);
+    assert_eq(c11.overc, 1);
+    assert_eq(c11.uncond, 1);
 }
 
 const F_COND: str = "fn take(s: String) { s.free(); }\nfn f(c: bool) { let s = String::new(); if c { take(s); } }\nfn main() i32 { f(true); return 0; }";
@@ -245,62 +274,194 @@ fn elaborated(p: &loader::Package, name: str, lw: &mut irl::Lowerer) {
 @test
 fn conditional_temporary_flag_starts_clear() {
     let p = typed_package(
-        "fn mk() String { return String::new(); }\nfn f(c: bool) bool { return c || mk().len() > 1; }\nfn main() i32 { return f(true) as i32 - 1; }",
+        "fn mk() String { return String::new(); }\nfn f_or(c: bool) bool { return c || mk().len() > 1; }\nfn f_and(c: bool) bool { return c && mk().len() > 1; }\nfn main() i32 { return (f_or(true) && f_and(false)) as i32; }",
     );
     let u = (p.modules.len() - 1) as ModuleId;
-    let mut lw = irl::Lowerer::new(&p, u, NODE_NONE);
-    elaborated(&p, "f", &mut lw);
-    let b = &lw.body;
-    let mut fl: u32 = 0xFFFFFFFF;
-    for bi in 0..b.blocks.len() {
-        let t = b.blocks.at(bi).term;
-        if t.kind == irc::TM_DROP && t.args_len == 1 {
-            fl = t.args_start;
+    for name in ["f_or", "f_and"] {
+        let mut lw = irl::Lowerer::new(&p, u, NODE_NONE);
+        elaborated(&p, name, &mut lw);
+        let b = &lw.body;
+        let mut fl: u32 = 0xFFFFFFFF;
+        for bi in 0..b.blocks.len() {
+            let t = b.blocks.at(bi).term;
+            if t.kind == irc::TM_DROP && t.args_len == 1 {
+                fl = t.args_start;
+            }
         }
-    }
-    assert(fl != 0xFFFFFFFF, "the temporary gets a guarded drop");
-    let entry = *b.blocks.at(b.entry as usize);
-    let mut init: i64 = -1;
-    for si in 0..entry.stmt_len {
-        let st = *b.statements.at((entry.stmt_start + si) as usize);
-        if init < 0 && st.kind == irc::ST_ASSIGN && b.places.at(st.place as usize).base == fl {
-            let rv = *b.rvalues.at(st.rvalue as usize);
-            init = b.constants.at(b.operands.at(rv.a as usize).data as usize).val;
+        assert(fl != 0xFFFFFFFF, "the temporary gets a guarded drop");
+        let entry = *b.blocks.at(b.entry as usize);
+        let mut init: i64 = -1;
+        for si in 0..entry.stmt_len {
+            let st = *b.statements.at((entry.stmt_start + si) as usize);
+            if init < 0 && st.kind == irc::ST_ASSIGN && b.places.at(st.place as usize).base == fl {
+                let rv = *b.rvalues.at(st.rvalue as usize);
+                init = b.constants.at(b.operands.at(rv.a as usize).data as usize).val;
+            }
         }
+        assert(init == 0, "the flag is clear at entry");
     }
-    assert(init == 0, "the flag is clear at entry");
 }
+
+const TAMPER_SRC: str = M"(struct P { pub a: String, pub b: String }
+struct P3 { pub a: String, pub b: String, pub c: String }
+fn take(s: String) { s.free(); }
+fn f_cond(c: bool) { let s = String::new(); if c { take(s); } }
+fn f_moved() i32 { { let s = String::new(); take(s); } return 0; }
+fn f_part() { let p = P { a: String::new(), b: String::new() }; take(p.a); }
+fn f_part3() { let p = P3 { a: String::new(), b: String::new(), c: String::new() }; take(p.a); }
+fn f_simple() i32 { let s = String::new(); let n = s.len(); return n as i32; }
+fn main() i32 { return f_moved() + f_simple(); }
+)";
 
 @test
 fn verifier_rejects_tampered_drops() {
-    // The elaborated body passes; removing the guard of the flag-guarded drop (an unguarded drop
-    // of a value the path only maybe holds), or the drop itself, is caught at the storage marker
-    // the drop belongs to.
-    let p = typed_package(F_COND);
+    // Exercises all 8 error codes of `ird::verify_drops` over real elaborated bodies.
+    let p = typed_package(TAMPER_SRC);
     let u = (p.modules.len() - 1) as ModuleId;
-    let mut lw = irl::Lowerer::new(&p, u, NODE_NONE);
-    elaborated(&p, "f", &mut lw);
     let mut ow = bfx::Owner::new(&p);
-    assert(ird::verify_drops(&mut ow, &lw.body).len() == 0, "the elaborated body verifies");
-    let mut gb: usize = 0xFFFFFFFF;
-    for b in 0..lw.body.blocks.len() {
-        let t = lw.body.blocks.at(b).term;
-        if t.kind == irc::TM_DROP && t.args_len == 1 {
-            gb = b;
+
+    // 1 & 2: drop-of-unowned and dead-without-drop on `f_cond`.
+    {
+        let mut lw = irl::Lowerer::new(&p, u, NODE_NONE);
+        elaborated(&p, "f_cond", &mut lw);
+        assert_eq(ird::verify_drops(&mut ow, &lw.body), "");
+        let mut gb: usize = 0xFFFFFFFF;
+        for b in 0..lw.body.blocks.len() {
+            let t = lw.body.blocks.at(b).term;
+            if t.kind == irc::TM_DROP && t.args_len == 1 {
+                gb = b;
+            }
         }
+        assert(gb != 0xFFFFFFFF, "the maybe-moved local gets a guarded drop");
+        let keep = lw.body.blocks.at(gb).term;
+        let mut t1 = keep;
+        t1.args_len = 0;
+        lw.body.blocks[gb].term = t1;
+        assert_eq(ird::verify_drops(&mut ow, &lw.body), "drop-of-unowned");
+        let mut t2 = keep;
+        t2.kind = irc::TM_GOTO;
+        lw.body.blocks[gb].term = t2;
+        assert_eq(ird::verify_drops(&mut ow, &lw.body), "dead-without-drop");
+        lw.body.blocks[gb].term = keep;
+        assert_eq(ird::verify_drops(&mut ow, &lw.body), "");
     }
-    assert(gb != 0xFFFFFFFF, "the maybe-moved local gets a guarded drop");
-    let keep = lw.body.blocks.at(gb).term;
-    let mut t1 = keep;
-    t1.args_len = 0;
-    lw.body.blocks[gb].term = t1;
-    assert(ird::verify_drops(&mut ow, &lw.body) == "drop-of-unowned", "a dropped guard is caught");
-    let mut t2 = keep;
-    t2.kind = irc::TM_GOTO;
-    lw.body.blocks[gb].term = t2;
-    assert(ird::verify_drops(&mut ow, &lw.body) == "dead-without-drop", "a removed drop is caught");
-    lw.body.blocks[gb].term = keep;
-    assert(ird::verify_drops(&mut ow, &lw.body).len() == 0, "restored");
+
+    // 3: guarded-drop-of-unowned on `f_moved` (guarded drop on a definitely-moved local).
+    {
+        let mut lw = irl::Lowerer::new(&p, u, NODE_NONE);
+        elaborated(&p, "f_moved", &mut lw);
+        assert_eq(ird::verify_drops(&mut ow, &lw.body), "");
+        let mut db: usize = 0xFFFFFFFF;
+        let mut sl: u32 = 0;
+        for b in 0..lw.body.blocks.len() {
+            let blk = *lw.body.blocks.at(b);
+            for si in 0..blk.stmt_len {
+                let st = *lw.body.statements.at((blk.stmt_start + si) as usize);
+                if st.kind == irc::ST_STORAGE_DEAD {
+                    let ld = *lw.body.locals.at(st.a as usize);
+                    if ld.decl != NODE_NONE && ow.owns(lw.body.owner, lw.body.module, ld.ty) {
+                        db = b;
+                        sl = st.a;
+                    }
+                }
+            }
+        }
+        assert(db != 0xFFFFFFFF, "moved local storage-dead block found");
+        let ty = lw.body.locals.at(sl as usize).ty;
+        lw.body.places.push(irc::Place { base: sl, proj_start: 0, proj_len: 0, ty: ty });
+        let pl = (lw.body.places.len() - 1) as u32;
+        let next = lw.body.add_block();
+        lw.body.blocks[next as usize].term.kind = irc::TM_RETURN;
+        lw.body.blocks[next as usize].sealed = true;
+        lw.body.blocks[db].term.kind = irc::TM_DROP;
+        lw.body.blocks[db].term.a = pl;
+        lw.body.blocks[db].term.args_len = 1;
+        lw.body.blocks[db].term.t0 = next;
+        assert_eq(ird::verify_drops(&mut ow, &lw.body), "guarded-drop-of-unowned");
+    }
+
+    // 4, 5, 6: field-drop-of-unowned, guarded-field-drop-of-unowned, and guarded-drop-of-partial on `f_part`.
+    {
+        let mut lw = irl::Lowerer::new(&p, u, NODE_NONE);
+        elaborated(&p, "f_part", &mut lw);
+        assert_eq(ird::verify_drops(&mut ow, &lw.body), "");
+        let mut db: usize = 0xFFFFFFFF;
+        for b in 0..lw.body.blocks.len() {
+            if lw.body.blocks.at(b).term.kind == irc::TM_DROP {
+                db = b;
+            }
+        }
+        assert(db != 0xFFFFFFFF, "partial move field drop found");
+        let keep = lw.body.blocks.at(db).term;
+        let p_local = lw.body.places.at(keep.a as usize).base;
+        let mut moved_field: u32 = 0xFFFFFFFF;
+        for pi in 0..lw.body.places.len() {
+            let pl = *lw.body.places.at(pi);
+            if pl.base == p_local && pl.proj_len == 1 && pi as u32 != keep.a {
+                moved_field = pi as u32;
+                break;
+            }
+        }
+        assert(moved_field != 0xFFFFFFFF, "moved-out field place found");
+        let mut tf = keep;
+        tf.a = moved_field;
+        tf.args_len = 0;
+        lw.body.blocks[db].term = tf;
+        assert_eq(ird::verify_drops(&mut ow, &lw.body), "field-drop-of-unowned");
+        tf.args_len = 1;
+        lw.body.blocks[db].term = tf;
+        assert_eq(ird::verify_drops(&mut ow, &lw.body), "guarded-field-drop-of-unowned");
+        let pty = lw.body.locals.at(p_local as usize).ty;
+        lw.body.places.push(irc::Place { base: p_local, proj_start: 0, proj_len: 0, ty: pty });
+        let mut tw = keep;
+        tw.a = (lw.body.places.len() - 1) as u32;
+        tw.args_len = 1;
+        lw.body.blocks[db].term = tw;
+        assert_eq(ird::verify_drops(&mut ow, &lw.body), "guarded-drop-of-partial");
+        lw.body.blocks[db].term = keep;
+        assert_eq(ird::verify_drops(&mut ow, &lw.body), "");
+    }
+
+    // 7: dead-with-unreleased-value on `f_part3` (drop chain stops after p.b, leaving p.c unreleased).
+    {
+        let mut lw = irl::Lowerer::new(&p, u, NODE_NONE);
+        elaborated(&p, "f_part3", &mut lw);
+        assert_eq(ird::verify_drops(&mut ow, &lw.body), "");
+        let mut b2: usize = 0xFFFFFFFF;
+        for b in 0..lw.body.blocks.len() {
+            let t = lw.body.blocks.at(b).term;
+            if t.kind == irc::TM_DROP {
+                let nxt = t.t0 as usize;
+                if nxt < lw.body.blocks.len() && lw.body.blocks.at(nxt).term.kind == irc::TM_DROP {
+                    b2 = nxt;
+                    break;
+                }
+            }
+        }
+        assert(b2 != 0xFFFFFFFF, "two-field drop chain found");
+        lw.body.blocks[b2].term.kind = irc::TM_GOTO;
+        assert_eq(ird::verify_drops(&mut ow, &lw.body), "dead-with-unreleased-value");
+    }
+
+    // 8: return-with-live-value on `f_simple` (erase storage-dead and drop before return).
+    {
+        let mut lw = irl::Lowerer::new(&p, u, NODE_NONE);
+        elaborated(&p, "f_simple", &mut lw);
+        assert_eq(ird::verify_drops(&mut ow, &lw.body), "");
+        let mut db: usize = 0xFFFFFFFF;
+        for b in 0..lw.body.blocks.len() {
+            if lw.body.blocks.at(b).term.kind == irc::TM_DROP {
+                db = b;
+            }
+        }
+        assert(db != 0xFFFFFFFF, "unconditional drop found");
+        let blk = *lw.body.blocks.at(db);
+        let dead_idx = (blk.stmt_start + blk.stmt_len - 1) as usize;
+        assert(lw.body.statements.at(dead_idx).kind == irc::ST_STORAGE_DEAD, "drop follows storage-dead");
+        lw.body.blocks[db].stmt_len -= 1;
+        lw.body.blocks[db].term.kind = irc::TM_GOTO;
+        assert_eq(ird::verify_drops(&mut ow, &lw.body), "return-with-live-value");
+    }
 }
 
 @test
@@ -335,4 +496,46 @@ fn borrow_pass_keeps_elaborated_bodies() {
         }
     }
     assert(guarded == 1, "the kept body carries the flag-guarded drop");
+}
+
+struct TrackDrop {
+    pub tag: i32,
+    pub log: *mut i32,
+}
+extend TrackDrop as Free {
+    pub fn free(self: &mut Self) {
+        unsafe *self.log += self.tag;
+    }
+}
+const fn consume_track(v: TrackDrop) {
+    let _ = v.tag;
+}
+const fn cond_overwrite(take_first: bool, log: *mut i32) {
+    let mut x = TrackDrop { tag: 10, log: log };
+    if take_first {
+        consume_track(x);
+    }
+    x = TrackDrop { tag: 100, log: log };
+}
+
+@test
+fn conditional_overwrite_drops_without_leak_or_double_free() {
+    let mut sum_keep: i32 = 0;
+    cond_overwrite(false, &mut sum_keep);
+    assert_eq(sum_keep, 110);
+
+    let mut sum_move: i32 = 0;
+    cond_overwrite(true, &mut sum_move);
+    assert_eq(sum_move, 110);
+
+    // Same pattern with heap-owning Strings (checked by SC_LEAK_CHECK=fatal).
+    for take_first in [false, true] {
+        let mut s = String::from_str("first heap string");
+        if take_first {
+            let moved = s;
+            assert_eq(moved.len(), 17usize);
+        }
+        s = String::from_str("second heap string");
+        assert_eq(s.len(), 18usize);
+    }
 }

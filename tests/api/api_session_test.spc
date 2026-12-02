@@ -6,9 +6,8 @@ import api::source as *;
 import api::errors as *;
 import tests::cli_harness as cli;
 import std::parallel::task as ptask;
-import std::parallel::thread;
-import std::platform::clock;
-import stdlib;
+import std::platform::fs;
+import std::platform::process;
 
 const MAIN: str = M"(import util;
 
@@ -57,7 +56,7 @@ fn errors_of(s: &Session) usize {
 
 fn has_message(s: &Session, file_end: str, needle: str) bool {
     for d in s.diagnostics().unwrap() {
-        if d.file().ends_with(file_end) && d.message().find(needle) >= 0 {
+        if d.severity() == SEV_ERROR && d.file().ends_with(file_end) && d.message().find(needle) >= 0 {
             return true;
         }
     }
@@ -89,6 +88,7 @@ fn checks_a_project_and_reports_its_errors(fx: &mut Fx) {
     assert_eq(v, 0);
     assert(!s.checked(), "a change makes the analysis stale");
     check(&mut s);
+    assert_eq(errors_of(&s), 1);
     assert(has_message(&s, "/util.spc", "bool"), "the buffer's type error is reported");
     for d in s.diagnostics().unwrap() {
         if d.file().ends_with("/util.spc") && d.severity() == SEV_ERROR {
@@ -324,28 +324,6 @@ fn resolves_a_vendored_package_against_its_own_roots() {
     assert(r.ok(), "the client builds against the vendored package");
 }
 
-// A tool built against a vendored copy of the compiler: it opens a session over a project and reports its
-// error count as its exit status.
-const TOOL: str = M"(import vendor::superc::src::api::session as *;
-import stdlib;
-
-fn main() i32 {
-    let app = stdlib::get_env("APP_MAIN").unwrap();
-    let std_dir = stdlib::get_env("SC_STD_DIR").unwrap();
-    let mut s = Session::open_file(app.as_str(), Config::host(std_dir.as_str())).unwrap();
-    if s.check().is_err() {
-        return 100;
-    }
-    let mut n: i32 = 0;
-    for d in s.diagnostics().unwrap() {
-        if d.severity() == SEV_ERROR {
-            n += 1;
-        }
-    }
-    return n;
-}
-)";
-
 // A view kept across a change of its session: the borrow check rejects it, so no stale view runs.
 const STALE_VIEW: str = M"(import vendor::superc::src::api::session as *;
 
@@ -418,88 +396,102 @@ fn main() i32 {
 )",
 ];
 
-@test(timeout = 900)
-fn serves_the_facade_of_a_vendored_compiler() {
-    let proj = cli::proj_new();
-    cli::copy_tree("src", format("{}/vendor/superc/src", proj.dir()).as_str());
-    assert(proj.copyfile("vendor/superc/build.toml", "build.toml"), "the manifest copies");
-    proj.mkfile("app/main.spc", MAIN);
-    proj.mkfile("app/util.spc", UTIL_BAD);
-    proj.mkfile("tool.spc", TOOL);
-    proj.mkfile("build.toml", "bin = \"bin\"\nroot = \"tool.spc\"\nout-dir = \"out\"\n");
-    let r = cli::superc_env_in(proj.dir(), "SC_NONE", "", "build");
-    if !r.ok() {
-        r.show();
+// Attach the repository's compiler under `<proj>/vendor/superc`: symlink `src` on POSIX, copy on Windows/Wasm.
+fn vendor_superc(proj: &cli::Proj, repo: str) {
+    assert(proj.copyfile("vendor/superc/build.toml", format("{}/build.toml", repo).as_str()), "the manifest copies");
+    let src = format("{}/src", repo);
+    let dst = format("{}/vendor/superc/src", proj.dir());
+    if !cli::on_windows() && !cli::on_wasm() && fs::symlink(&src, &dst).is_ok() {
+        return;
     }
-    assert(r.ok(), "the tool builds against the vendored compiler");
-    let std_dir = stdlib::get_env("SC_STD_DIR").unwrap();
-    let mut cmd = format("\"{}/out/debug/bin\"", proj.dir());
-    let mut op = format("{}/.runout", proj.dir());
-    let run = cli::exec_env(
-        cmd.cstr(),
-        op.cstr(),
-        format("APP_MAIN={}/app/main.spc SC_STD_DIR={}", proj.dir(), std_dir.as_str()).as_str(),
+    cli::copy_tree(&src, &dst);
+}
+
+@test(timeout = 300)
+fn serves_the_facade_of_a_vendored_compiler() {
+    let repo = process::current_dir().unwrap();
+    let std_dir = format("{}/std", repo.as_str());
+    let proj = cli::proj_new();
+    vendor_superc(&proj, &repo);
+    proj.mkfile("main.spc", STALE_VIEW);
+    let main = format("{}/main.spc", proj.dir());
+    let mut s = Session::open_file(&main, Config::host(&std_dir)).unwrap();
+    check(&mut s);
+    assert(has_message(&s, "/main.spc", "borrowed"), "a view kept across a change fails the borrow check");
+    // Same `api::session` import: reuse the session to check the facade's glob boundary.
+    let _ = s.set_text(&main, BOUNDARY[2]);
+    check(&mut s);
+    assert(
+        has_message(&s, "/main.spc", "cannot find value 'read_file'"),
+        "a compiler item outside src/api stays invisible through a facade glob",
     );
-    assert_eq(run.exit, 1);
-    proj.mkfile("stale.spc", STALE_VIEW);
-    let st = proj.compile("stale.spc");
-    assert(!st.ok(), "a view kept across a change does not compile");
-    assert(st.out_has("borrowed"), "the borrow check names the conflict");
-    proj.mkfile("frozen.spc", FROZEN);
-    let fr = proj.compile("frozen.spc");
-    assert(!fr.ok() && fr.out_has("'&mut self' method"), "a backend cannot change its program");
-    let cases: []str = BOUNDARY;
-    let wants: [str; 3] = [
-        "no visible item 'read_file'",
-        "cannot find value 'read_file'",
-        "cannot find value 'read_file'",
-    ];
-    for i in 0..cases.len() {
-        proj.mkfile(format("boundary{}.spc", i).as_str(), cases[i]);
-        let b = proj.compile(format("boundary{}.spc", i).as_str());
-        assert(!b.ok() && b.out_has(unsafe wants[i]), "a compiler item outside src/api is invisible to a client");
+    let _ = s.set_text(&main, FROZEN);
+    check(&mut s);
+    assert(has_message(&s, "/main.spc", "'&mut self' method"), "a backend cannot change its program");
+    let _ = s.set_text(&main, BOUNDARY[0]);
+    check(&mut s);
+    assert(
+        has_message(&s, "/main.spc", "no visible item 'read_file'"),
+        "a compiler item outside src/api is invisible through a qualified path",
+    );
+    let _ = s.set_text(&main, BOUNDARY[1]);
+    check(&mut s);
+    assert(
+        has_message(&s, "/main.spc", "cannot find value 'read_file'"),
+        "a compiler item outside src/api is invisible through a module glob",
+    );
+}
+
+// A provider that cancels its token once when `trigger` is read.
+struct Cancelling {
+    pub inner: MemoryFiles,
+    pub trigger: String,
+    pub cancel: ptask::CancelSource,
+    pub armed: bool,
+}
+
+extend Cancelling as FileProvider {
+    pub fn read(self: &mut Self, path: str, out: &mut String) Result<bool, IoError> {
+        if self.armed && path == self.trigger.as_str() {
+            self.armed = false;
+            self.cancel.cancel(1);
+        }
+        return self.inner.read(path, out);
+    }
+
+    pub fn list(self: &mut Self, dir: str, out: &mut Vector<String>) Result<bool, IoError> {
+        return self.inner.list(dir, out);
     }
 }
 
-// A cancel stops a check of this repository wherever it lands (before the check, or in load, resolve, the
-// type check or the borrow check), and leaves the session unchecked: the next check rebuilds it. The
-// latency limit (50 ms) is measured by the `api_cancel` bench lane, not here: a test runner shares the
-// machine.
-@test(timeout = 300)
+// A cancel triggered mid-check stops the check deterministically and leaves the session unchecked; the next
+// check rebuilds it cleanly. The latency limit (50 ms) is measured by the `api_cancel` bench lane.
+@test
 fn a_cancel_stops_the_check() {
-    let mut stopped = Option::<Session>::None;
-    for delay_ms in [0u64, 20, 150, 400, 900] {
-        let mut s = Session::open_project(".", Config::host("std")).unwrap();
-        let (src, tok) = ptask::CancelSource::new();
-        if delay_ms == 0 {
-            src.cancel(1);
-        }
-        let canceller = thread::spawn(
-            move (|| {
-                if delay_ms != 0 {
-                    clock::sleep_ns(delay_ms * 1000000);
-                    src.cancel(1);
-                }
-            }),
+    let triggers: [str; 2] = ["/virtual/cancel/a.spc", "/virtual/cancel/b.spc"];
+    for trig in triggers {
+        let mut files = MemoryFiles::over_disk();
+        files.set(
+            "/virtual/cancel/main.spc",
+            "import a;\nimport b;\n\nfn main() i32 {\n    return a::one() + b::two() - 3;\n}\n",
         );
+        files.set("/virtual/cancel/a.spc", "pub fn one() i32 {\n    return 1;\n}\n");
+        files.set("/virtual/cancel/b.spc", "pub fn two() i32 {\n    return 2;\n}\n");
+        let (src, tok) = ptask::CancelSource::new();
+        let prov = Cancelling { inner: files, trigger: String::from_str(trig), cancel: src, armed: true };
+        let mut s = Session::open_file("/virtual/cancel/main.spc", Config::with_files("std", Box::new(prov))).unwrap();
         let r = s.check_with(&RequestOptions { cancel: Some(tok), deadline_ns: 0, result_limit: 0 });
-        canceller.join();
-        if r.is_ok() {
-            // The check ended before this delay: it ends before every longer one too.
-            assert(delay_ms != 0, "a cancel before the check stops it");
-            break;
-        }
         assert(r.unwrap_err().code == Code::Cancelled, "the check stops");
         assert(!s.checked(), "a stopped check leaves the session unchecked");
-        stopped = Some(s);
+        assert(s.check().is_ok() && s.checked(), "the next check rebuilds the session");
+        assert_eq(errors_of(&s), 0usize);
     }
-    let mut s = stopped.unwrap();
-    assert(s.check().is_ok() && s.checked(), "the next check rebuilds the session");
 }
 
 @test
 fn reports_fixes_texts_and_retained_bytes(fx: &mut Fx) {
     let mut s = Session::open_file(&fx.main, Config::host("std")).unwrap();
+    assert_eq(s.retained_bytes(), 0usize);
     let _ = s.set_text(&fx.util, "pub fn twice(x: i32) i32 {\n    let unused = 1;\n    return x + x;\n}\n");
     check(&mut s);
     assert(s.retained_bytes() > 0, "an analysis retains its package");

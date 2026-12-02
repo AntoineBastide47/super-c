@@ -25,6 +25,12 @@ fn distance_to_self() {
     assert(epsilon_equal(distance(vec2::new(1.0, 0.0), vec2::new(1.0, 0.0)), 0.0f32, e));
     assert(epsilon_equal(distance(vec3::new(1.0, 0.0, 0.0), vec3::new(1.0, 0.0, 0.0)), 0.0f32, e));
     assert(epsilon_equal(distance(vec4::new(1.0, 0.0, 0.0, 0.0), vec4::new(1.0, 0.0, 0.0, 0.0)), 0.0f32, e));
+    assert(epsilon_equal(distance(vec1::new(-2.0), vec1::new(3.5)), 5.5f32, e));
+    assert(epsilon_equal(distance(vec2::new(1.0, 2.0), vec2::new(4.0, 6.0)), 5.0f32, e));
+    assert(epsilon_equal(distance(vec3::new(1.0, -2.0, 3.0), vec3::new(3.0, 1.0, 9.0)), 7.0f32, e));
+    assert(
+        epsilon_equal(distance(vec4::new(1.0, 2.0, 3.0, 4.0), vec4::new(2.0, 4.0, 5.0, 6.0)), 13.0f32.sqrt(), 1e-5f32),
+    );
 }
 
 @test
@@ -48,18 +54,27 @@ fn cross_of_axes() {
 @test
 fn normalize_basis() {
     let e = f32::epsilon();
-    let n1 = normalize(vec3::new(1.0, 0.0, 0.0));
-    let n2 = normalize(vec3::new(2.0, 0.0, 0.0));
-    assert(all(epsilon_equal(n1, vec3::new(1.0, 0.0, 0.0), e)));
-    assert(all(epsilon_equal(n2, vec3::new(1.0, 0.0, 0.0), e)));
+    let n1 = normalize(vec3::new(3.0, 4.0, 0.0));
+    let n2 = normalize(vec3::new(2.0, -3.0, 6.0));
+    assert(all(epsilon_equal(n1, vec3::new(0.6, 0.8, 0.0), 1e-6f32)));
+    assert(all(epsilon_equal(n2, vec3::new(2.0 / 7.0, -3.0 / 7.0, 6.0 / 7.0), 1e-6f32)));
+    assert(epsilon_equal(length(n1), 1.0f32, 1e-6f32));
+    assert(epsilon_equal(length(n2), 1.0f32, 1e-6f32));
 
     let five: f32 = 5.0;
     let ro = vec3::new(five.cos() * 3.0, 2.0, five.sin() * 3.0);
-    let w = normalize(vec3::new(0.0, -0.2, 0.0) - ro);
+    let raw_w = vec3::new(0.0, -0.2, 0.0) - ro;
+    let w = normalize(raw_w);
     let u = normalize(cross(w, vec3::new(0.0, 1.0, 0.0)));
     let v = cross(u, w);
-    let x = cross(w, u);
-    assert(all(equal_eps(x + v, vec3::splat(0.0), 0.01f32)));
+    assert(epsilon_equal(length(w), 1.0f32, 1e-5f32));
+    assert(epsilon_equal(length(u), 1.0f32, 1e-5f32));
+    assert(epsilon_equal(length(v), 1.0f32, 1e-5f32));
+    assert(epsilon_equal(dot(w, u), 0.0f32, 1e-5f32));
+    assert(epsilon_equal(dot(u, v), 0.0f32, 1e-5f32));
+    assert(epsilon_equal(dot(v, w), 0.0f32, 1e-5f32));
+    assert(epsilon_equal(dot(w, raw_w), length(raw_w), 1e-5f32));
+    assert(epsilon_equal(length(normalize(vec3::new(1.0, 0.0, 0.0))), 1.0f32, e));
 }
 
 @test
@@ -83,12 +98,20 @@ fn reflect_vec2() {
 fn refract_forms() {
     let c = refract(-1.0f32, 1.0f32, 0.5f32);
     assert(equal_eps(c, -1.0f32, 0.0001f32));
-    let v = refract(vec2::new(0.0, -1.0), vec2::new(0.0, 1.0), 0.5f32);
-    assert(all(equal_eps(v, vec2::new(0.0, -1.0), 0.0001f32)));
-    let d = refract(dvec2::new(0.0, -1.0), dvec2::new(0.0, 1.0), 0.5f64);
-    assert(all(equal_eps(d, dvec2::new(0.0, -1.0), 0.0001f64)));
-    let w = refract(vec4::new(0.0, -1.0, 0.0, 0.0), vec4::new(0.0, 1.0, 0.0, 0.0), 0.5f32);
-    assert(all(equal_eps(w, vec4::new(0.0, -1.0, 0.0, 0.0), 0.0001f32)));
+    // Oblique incidence: I = (0.8, -0.6), N = (0, 1), eta = 0.75 -> Snell exact (0.6, -0.8).
+    let v = refract(vec2::new(0.8, -0.6), vec2::new(0.0, 1.0), 0.75f32);
+    assert(all(equal_eps(v, vec2::new(0.6, -0.8), 1e-6f32)));
+    assert(equal_eps(length(v), 1.0f32, 1e-6f32));
+    // Non-axis normal oblique incidence: I = (1, 0), N = (-0.6, 0.8), eta = 0.75 -> (0.96, -0.28).
+    let d = refract(dvec2::new(1.0, 0.0), dvec2::new(-0.6, 0.8), 0.75f64);
+    assert(all(equal_eps(d, dvec2::new(0.96, -0.28), 1e-12f64)));
+    let w = refract(vec4::new(0.8, -0.6, 0.0, 0.0), vec4::new(0.0, 1.0, 0.0, 0.0), 0.75f32);
+    assert(all(equal_eps(w, vec4::new(0.6, -0.8, 0.0, 0.0), 1e-6f32)));
+    // Total internal reflection: eta = 1.5 with sin(theta_i) = 0.8 gives k = -0.44 < 0 -> zero vector.
+    let tir2 = refract(vec2::new(0.8, -0.6), vec2::new(0.0, 1.0), 1.5f32);
+    assert_eq(tir2, vec2::zero());
+    let tir4 = refract(vec4::new(0.8, -0.6, 0.0, 0.0), vec4::new(0.0, 1.0, 0.0, 0.0), 1.5f32);
+    assert_eq(tir4, vec4::zero());
 }
 
 // Dot sums a vec3's products left to right and a vec4's in pairs. In f32, 1e8 + 1 and -1e8 + 1 round

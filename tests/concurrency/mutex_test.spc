@@ -371,7 +371,7 @@ fn a_plain_acquisition_is_not_a_cancellation_point(fx: &mut Base) {
     assert(ph::wait_parked(key), "the waiter reaches the queue");
     assert(rt::request_cancel(key, rt::CR_USER), "the waiter is live");
     // Still blocked on the lock, which no cancellation may cut short.
-    assert(!waiter.wait_timeout(time::Duration::from_millis(200)), "a plain acquisition waits through a cancellation");
+    assert(!waiter.wait_timeout(time::Duration::from_millis(40)), "a plain acquisition waits through a cancellation");
     assert_eq(count(&took), 0);
     release.get().store(1, atomics::MemoryOrder::Release);
     assert(holder.wait_timeout(time::Duration::from_secs(5)), "the holder finishes");

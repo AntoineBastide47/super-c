@@ -8,7 +8,7 @@
 import math;
 import tests::cli_harness as cli;
 
-const fn dvals() [f64; 22] {
+const fn dvals() [f64; 25] {
     return [
         0.0,
         -0.0,
@@ -32,6 +32,9 @@ const fn dvals() [f64; 22] {
         1024.25,
         6.62607015e-34,
         123456789.123456789,
+        f64_from_bits(0x7ff0000000000000u64),
+        f64_from_bits(0xfff0000000000000u64),
+        f64_from_bits(0x7ff8000000000000u64),
     ];
 }
 
@@ -57,10 +60,10 @@ const fn same32(x: f32, y: f32) bool {
 @test
 fn matches_hardware_f64_bit_for_bit() {
     let vs = dvals();
-    for i in 0..22 {
+    for i in 0..25 {
         let a = unsafe vs[i];
-        assert_eq(f64_bits(Float::<11, 52>::from_f64(a).to_f64()), f64_bits(a));
-        for j in 0..22 {
+        assert(same64(Float::<11, 52>::from_f64(a).to_f64(), a));
+        for j in 0..25 {
             let b = unsafe vs[j];
             let fa = Float::<11, 52>::from_f64(a);
             let fb = Float::<11, 52>::from_f64(b);
@@ -74,7 +77,7 @@ fn matches_hardware_f64_bit_for_bit() {
 
 @test
 fn matches_hardware_f32_bit_for_bit() {
-    let vs: [f32; 18] = [
+    let vs: [f32; 21] = [
         0.0f32,
         -0.0f32,
         1.0f32,
@@ -93,11 +96,14 @@ fn matches_hardware_f32_bit_for_bit() {
         -7.0f32,
         0.33333334f32,
         123456.79f32,
+        f32_from_bits(0x7f800000u32),
+        f32_from_bits(0xff800000u32),
+        f32_from_bits(0x7fc00000u32),
     ];
-    for i in 0..18 {
+    for i in 0..21 {
         let a = unsafe vs[i];
-        assert_eq(f32_bits(Float::<8, 23>::from_f32(a).to_f32()), f32_bits(a));
-        for j in 0..18 {
+        assert(same32(Float::<8, 23>::from_f32(a).to_f32(), a));
+        for j in 0..21 {
             let b = unsafe vs[j];
             let fa = Float::<8, 23>::from_f32(a);
             let fb = Float::<8, 23>::from_f32(b);
@@ -544,14 +550,14 @@ fn decimal_text_round_trips() {
 @test
 fn rem_and_rounding_match_libm() {
     let vs = dvals();
-    for i in 0..22 {
+    for i in 0..25 {
         let a = unsafe vs[i];
         let fa = Float::<11, 52>::from_f64(a);
         assert(same64(fa.trunc().to_f64(), math::trunc(a)));
         assert(same64(fa.floor().to_f64(), math::floor(a)));
         assert(same64(fa.ceil().to_f64(), math::ceil(a)));
         assert(same64(fa.round().to_f64(), math::round(a)));
-        for j in 0..22 {
+        for j in 0..25 {
             let b = unsafe vs[j];
             let fb = Float::<11, 52>::from_f64(b);
             assert(same64((fa % fb).to_f64(), math::fmod(a, b)));

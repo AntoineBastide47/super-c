@@ -7,8 +7,10 @@
 import tests::harness as h;
 import tests::cli_harness as cli;
 import build_system::build as bsys;
+import build_system::manifest as mf;
 import driver_shim as shim;
 import std::cpu;
+import std::cpu::detect as detect;
 import sc_cpu;
 
 const V3: str = "import std::cpu;\n@arch(x86_64)\n@target_feature(cpu::X86_64_V3)\nfn wide(a: i32) i32 {\n    return a + 1;\n}\n";
@@ -44,7 +46,7 @@ fn uses_beyond_the_callers_features_need_unsafe() {
     );
     assert(ok.ok(), "inside the features, and inside `unsafe`");
     let lint = p.run_raw(format("lint --arch=x86_64 --target=linux \"{}/main.spc\"", p.dir()).as_str());
-    assert(!lint.out_has("unnecessary 'unsafe'"), "each `unsafe` is needed");
+    assert(lint.ok() && !lint.out_has("unnecessary 'unsafe'"), "each `unsafe` is needed");
     p.mkfile(
         "main.spc",
         format(
@@ -53,7 +55,10 @@ fn uses_beyond_the_callers_features_need_unsafe() {
         ).as_str(),
     );
     let l2 = p.run_raw(format("lint --arch=x86_64 --target=linux \"{}/main.spc\"", p.dir()).as_str());
-    assert(l2.out_has("unnecessary 'unsafe': nothing inside requires it"), "the function's own features");
+    assert(
+        !l2.out_has("error:") && l2.out_has("unnecessary 'unsafe': nothing inside requires it"),
+        "the function's own features",
+    );
     // A build whose features hold the function's needs no `unsafe`.
     let b = x86(&p, "fn main() i32 {\n    return wide(0) - 1;\n}\n", "--target-cpu=x86-64-v3");
     assert(b.ok(), "the build's features");
@@ -62,7 +67,7 @@ fn uses_beyond_the_callers_features_need_unsafe() {
     let sha = "import std::cpu;\n@arch(aarch64)\n@target_feature([cpu::Feature::Sha2])\nfn h(a: i32) i32 {\n    return a + 1;\n}\n";
     p.mkfile("main.spc", format("{}fn main() i32 {{\n    return unsafe h(0) - 1;\n}}\n", sha).as_str());
     let mac = p.run_raw(format("lint --arch=aarch64 --target=macos \"{}/main.spc\"", p.dir()).as_str());
-    assert(!mac.out_has("unnecessary 'unsafe'"), "another platform of the instruction set needs it");
+    assert(mac.ok() && !mac.out_has("unnecessary 'unsafe'"), "another platform of the instruction set needs it");
     p.mkfile(
         "main.spc",
         format(
@@ -71,7 +76,7 @@ fn uses_beyond_the_callers_features_need_unsafe() {
         ).as_str(),
     );
     let own = p.run_raw(format("lint --arch=aarch64 --target=macos \"{}/main.spc\"", p.dir()).as_str());
-    assert(own.out_has("unnecessary 'unsafe'"), "the caller's features give it");
+    assert(!own.out_has("error:") && own.out_has("unnecessary 'unsafe'"), "the caller's features give it");
 }
 
 // Such a function is no value of a closure bound: the bound's caller runs it without the check. A
@@ -117,9 +122,10 @@ fn feature_functions_keep_their_calls() {
         ).as_str(),
     );
     let root = p.dir();
-    let _ = p.run_raw(
+    let rb = p.run_raw(
         format("build \"{}/main.spc\" --emit-c --profile=release --arch=x86_64 --target=linux", root).as_str(),
     );
+    assert(rb.ok(), "release emit-c builds");
     let c = cli::read_text(format("{}/build/release/raw/main.c", p.dir()).as_str());
     assert(
         c.contains(
@@ -133,10 +139,10 @@ fn feature_functions_keep_their_calls() {
     let body = c.as_str().slice(m, c.len());
     assert(body.contains("wide(") && !body.contains("narrow("), "wide is called, narrow inlined");
     // An AArch64 function's set renders in clang's spelling and GCC's (an architecture base and the
-    // extensions beyond it).
+    // extensions beyond it); an SME set has a third spelling, without the SME features, for GCC 13.
     p.mkfile(
         "main.spc",
-        "import std::cpu;\n@arch(aarch64)\n@target_feature([cpu::Feature::I8mm])\nfn mm(a: i32) i32 {\n    return a;\n}\nfn main() i32 {\n    return unsafe mm(0);\n}\n",
+        "import std::cpu;\n@arch(aarch64)\n@target_feature([cpu::Feature::I8mm])\nfn mm(a: i32) i32 {\n    return a;\n}\n@arch(aarch64)\n@target_feature([cpu::Feature::Sme2])\nfn sm(a: i32) i32 {\n    return a;\n}\nfn main() i32 {\n    return unsafe mm(0) + unsafe sm(0);\n}\n",
     );
     assert(p.compile_flags("--arch=aarch64 --target=linux", "main.spc").ok(), "aarch64");
     let a = cli::read_text(format("{}/build/debug/raw/main.c", p.dir()).as_str());
@@ -144,15 +150,8 @@ fn feature_functions_keep_their_calls() {
         a.contains("SC_TGT_A64(\"+rdm+i8mm+crc+lse\", \"arch=armv8.2-a+i8mm\")))) int32_t mm("),
         "the aarch64 target",
     );
-    // An SME set has a third spelling, without the SME features, for GCC 13, which has no SME.
-    p.mkfile(
-        "main.spc",
-        "import std::cpu;\n@arch(aarch64)\n@target_feature([cpu::Feature::Sme2])\nfn sm(a: i32) i32 {\n    return a;\n}\nfn main() i32 {\n    return unsafe sm(0);\n}\n",
-    );
-    assert(p.compile_flags("--arch=aarch64 --target=linux", "main.spc").ok(), "aarch64 SME");
-    let s = cli::read_text(format("{}/build/debug/raw/main.c", p.dir()).as_str());
     assert(
-        s.contains(
+        a.contains(
             "SC_TGT_A64_SME(\"+rdm+crc+lse+sme+sme2\", \"arch=armv8.2-a+sme+sme2\", \"arch=armv8.1-a\")))) int32_t sm(",
         ),
         "the aarch64 SME target",
@@ -170,11 +169,12 @@ fn feature_functions_compile_their_vector_callees_with_their_features() {
         "import std::cpu;\nimport std::simd;\n\n@noinline\nfn kern(c: []mut f32, a: []f32) {\n    let mut i: usize = 0;\n    while i + 8 <= a.len() {\n        simd::store(c, i, simd::load::<f32, 8>(a, i).fma(simd::load::<f32, 8>(a, i), simd::load::<f32, 8>(c, i)));\n        i += 8;\n    }\n}\n\n// 128-bit lanes: the copy declares the original's vector type.\n@noinline\nfn kern4(c: []mut f32, a: []f32) {\n    simd::store(c, 0, simd::load::<f32, 4>(a, 0) + simd::load::<f32, 4>(c, 0));\n}\n\n@noinline\nfn plain(a: i32) i32 {\n    return a * 3;\n}\n\n@arch(x86_64)\n@target_feature([cpu::Feature::Fma])\nfn fast(c: []mut f32, a: []f32, x: i32) i32 {\n    kern(c, a);\n    kern4(c, a);\n    return plain(x);\n}\n\nfn main(args: Vector<str>) i32 {\n    let a: [f32; 8] = [1.0; 8];\n    let mut c: [f32; 8] = [0.0; 8];\n    kern(c, a);\n    kern4(c, a);\n    return unsafe fast(c, a, args.len() as i32) + plain(0) - 3;\n}\n",
     );
     let root = p.dir();
-    let _ = p.run_raw(
-        format("build \"{}/main.spc\" --emit-c --profile=release --arch=x86_64 --target=linux --jobs=1", root).as_str(),
+    let rb = p.run_raw(
+        format("build \"{}/main.spc\" --emit-c --profile=debug --arch=x86_64 --target=linux --jobs=1", root).as_str(),
     );
-    let c = cli::read_text(format("{}/build/release/raw/main.c", root).as_str());
-    let i = cli::read_text(format("{}/build/release/raw/main__inst.c", root).as_str());
+    assert(rb.ok(), "debug emit-c builds");
+    let c = cli::read_text(format("{}/build/debug/raw/main.c", root).as_str());
+    let i = cli::read_text(format("{}/build/debug/raw/main__inst.c", root).as_str());
     // One emitter renders both files (`--jobs=1`): the copies' file includes the vector type the
     // original declared first.
     assert(i.contains("__sc_v4_f32 _") && i.contains("#include \"__sc_t/__sc_v4_f32.h\""), "the copies' type headers");
@@ -192,31 +192,36 @@ fn feature_functions_compile_their_vector_callees_with_their_features() {
 
 // The run-time choice: an x86_64 function with vector code opens with a call of its copy at each
 // `--simd-dispatch` level the CPU has (`__sc_simd_lvl()`, the forward header), the highest first; a
-// function without vector code has none, and `off`, another instruction set, or a `debug` build or a
-// script without `--profile` (no level set) none at all.
+// function without vector code has none, a loop over a small vector helper gets a copy while a single
+// call does not, and `off`, another instruction set, or a `debug` build without `--simd-dispatch` emit
+// none at all.
 @test
 fn vector_functions_choose_their_copy_at_run_time() {
+    let m = mf::builtins_only();
+    assert(bsys::dispatch_for(&m, "release", "") == "", "release uses default dispatch");
+    assert(bsys::dispatch_for(&m, "debug", "") == "off", "debug disables dispatch by default");
+    assert(bsys::dispatch_for(&m, "test", "") == "off", "test disables dispatch by default");
+    assert(bsys::dispatch_for(&m, "", "") == "off", "no profile disables dispatch by default");
+    assert(bsys::dispatch_for(&m, "debug", "x86-64-v3") == "x86-64-v3", "explicit spec overrides debug");
+    assert(bsys::dispatch_for(&m, "release", "off") == "off", "explicit off overrides release");
     let p = cli::proj_new();
     p.mkfile(
         "main.spc",
-        "import std::simd;\n\n@noinline\nfn kern(c: []mut f32, a: []f32) {\n    let mut i: usize = 0;\n    while i + 8 <= a.len() {\n        simd::store(c, i, simd::load::<f32, 8>(a, i).fma(simd::load::<f32, 8>(a, i), simd::load::<f32, 8>(c, i)));\n        i += 8;\n    }\n}\n\n@noinline\nfn plain(a: i32) i32 {\n    return a * 3;\n}\n\nfn main(args: Vector<str>) i32 {\n    let a: [f32; 8] = [1.0; 8];\n    let mut c: [f32; 8] = [0.0; 8];\n    kern(c, a);\n    return plain(args.len() as i32) - 3;\n}\n",
+        "import std::simd;\n\n@noinline\nfn kern(c: []mut f32, a: []f32) {\n    let mut i: usize = 0;\n    while i + 8 <= a.len() {\n        simd::store(c, i, simd::load::<f32, 8>(a, i).fma(simd::load::<f32, 8>(a, i), simd::load::<f32, 8>(c, i)));\n        i += 8;\n    }\n}\n\nfn step(c: []mut f32, a: []f32, i: usize) {\n    simd::store(c, i, simd::load::<f32, 8>(a, i).fma(simd::load::<f32, 8>(a, i), simd::load::<f32, 8>(c, i)));\n}\n\n@noinline\nfn outer(c: []mut f32, a: []f32) {\n    let mut i: usize = 0;\n    while i + 8 <= a.len() {\n        step(c, a, i);\n        i += 8;\n    }\n}\n\n@noinline\nfn once(c: []mut f32, a: []f32) {\n    step(c, a, 0);\n}\n\n@noinline\nfn plain(a: i32) i32 {\n    return a * 3;\n}\n\nfn main(args: Vector<str>) i32 {\n    let a: [f32; 8] = [1.0; 8];\n    let mut c: [f32; 8] = [0.0; 8];\n    kern(c, a);\n    outer(c, a);\n    once(c, a);\n    return plain(args.len() as i32) - 3;\n}\n",
     );
     let root = p.dir();
     let mut texts = Vector::<String>::new();
-    // The profile directory, then the flags (a script without `--profile` builds into `debug`).
-    let profs: [str; 7] = ["release", "release", "release", "release", "debug", "debug", "debug"];
-    let flags: [str; 7] = [
+    let profs: [str; 4] = ["release", "debug", "debug", "debug"];
+    let flags: [str; 4] = [
         "--profile=release --arch=x86_64 --target=linux",
-        "--profile=release --arch=x86_64 --target=linux --simd-dispatch=x86-64-v3,x86-64-v4",
-        "--profile=release --arch=x86_64 --target=linux --simd-dispatch=off",
-        "--profile=release --arch=aarch64 --target=linux",
+        "--profile=debug --arch=x86_64 --target=linux --simd-dispatch=x86-64-v3,x86-64-v4",
         "--profile=debug --arch=x86_64 --target=linux",
-        "--profile=debug --arch=x86_64 --target=linux --simd-dispatch=x86-64-v3",
-        "--arch=x86_64 --target=linux",
+        "--profile=debug --arch=aarch64 --target=linux",
     ];
-    for i in 0..7 {
+    for i in 0..4 {
         bsys::rm_rf(format("{}/build", root).as_str());
-        let _ = p.run_raw(format("build \"{}/main.spc\" --emit-c {}", root, unsafe flags[i]).as_str());
+        let rb = p.run_raw(format("build \"{}/main.spc\" --emit-c {}", root, unsafe flags[i]).as_str());
+        assert(rb.ok(), "dispatch build succeeds");
         let raw = format("{}/build/{}/raw", root, unsafe profs[i]);
         let mut t = cli::read_text(format("{}/main.c", raw).as_str());
         t.push_str(cli::read_text(format("{}/main__inst.c", raw).as_str()).as_str());
@@ -228,40 +233,21 @@ fn vector_functions_choose_their_copy_at_run_time() {
     assert(d.contains("  if (__sc_simd_lvl() >= 1) { main__kern__fs") && !d.contains(">= 2"), "the default level");
     assert(d.contains(v3) && d.contains("__sc_simd_lvl_init(void)"), "the copy and the level");
     assert(d.find("int32_t main__plain(") > 0 && !d.contains("main__plain__fs"), "no copy without vector code");
+    assert(d.contains("main__outer__fs"), "the loop's caller has a copy");
+    assert(!d.contains("main__once__fs"), "a single call keeps the callee's check");
     let two = texts[1].as_str();
+    assert(two.contains(v3), "debug explicit dispatch emits copy");
     assert(
         two.find("__sc_simd_lvl() >= 2") > 0 && two.find("__sc_simd_lvl() >= 2") < two.find("__sc_simd_lvl() >= 1"),
         "the highest first",
     );
-    assert(!texts[2].contains("__sc_simd_lvl") && !texts[3].contains("__sc_simd_lvl"), "off, and aarch64");
-    assert(!texts[4].contains("__sc_simd_lvl") && texts[5].contains(v3), "debug: off unless set");
-    assert(texts[6].contains("main__kern(") && !texts[6].contains("__sc_simd_lvl"), "no profile: off");
+    assert(texts[2].contains("main__kern(") && !texts[2].contains("__sc_simd_lvl"), "debug default: off");
+    assert(texts[3].contains("main__kern(") && !texts[3].contains("__sc_simd_lvl"), "aarch64: no x86 dispatch");
     let bad = p.run_raw(format("build \"{}/main.spc\" -o \"{}/app\" --simd-dispatch=x86-64-v9", root, root).as_str());
     assert(!bad.ok() && bad.out_has("simd dispatch: unknown target CPU 'x86-64-v9'"), "a bad level");
     p.mkfile("build.toml", "bin = \"app\"\nroot = \"main.spc\"\nsimd-dispatch = \"x86-64-v9\"\n");
     let man = cli::superc_in(root, "build");
     assert(!man.ok() && man.out_has("simd dispatch: unknown target CPU 'x86-64-v9'"), "a bad manifest level");
-}
-
-// A function without vector values that calls a small vector function in a loop has run-time copies too:
-// inlined, the callee's level check would run at each step, where the caller's runs once at its entry.
-// Called outside a loop, the callee keeps its own check and the caller has no copy.
-@test
-fn loops_over_vector_helpers_choose_their_copy_at_run_time() {
-    let p = cli::proj_new();
-    p.mkfile(
-        "main.spc",
-        "import std::simd;\n\nfn step(c: []mut f32, a: []f32, i: usize) {\n    simd::store(c, i, simd::load::<f32, 8>(a, i).fma(simd::load::<f32, 8>(a, i), simd::load::<f32, 8>(c, i)));\n}\n\n@noinline\nfn outer(c: []mut f32, a: []f32) {\n    let mut i: usize = 0;\n    while i + 8 <= a.len() {\n        step(c, a, i);\n        i += 8;\n    }\n}\n\n@noinline\nfn once(c: []mut f32, a: []f32) {\n    step(c, a, 0);\n}\n\nfn main(args: Vector<str>) i32 {\n    let a: [f32; 8] = [1.0; 8];\n    let mut c: [f32; 8] = [0.0; 8];\n    outer(c, a);\n    once(c, a);\n    return args.len() as i32 - 1;\n}\n",
-    );
-    let root = p.dir();
-    let _ = p.run_raw(
-        format("build \"{}/main.spc\" --emit-c --profile=release --arch=x86_64 --target=linux", root).as_str(),
-    );
-    let raw = format("{}/build/release/raw", root);
-    let mut t = cli::read_text(format("{}/main.c", raw).as_str());
-    t.push_str(cli::read_text(format("{}/main__inst.c", raw).as_str()).as_str());
-    assert(t.contains("main__outer__fs"), "the loop's caller has a copy");
-    assert(!t.contains("main__once__fs"), "a single call keeps the callee's check");
 }
 
 // A native x86_64 build makes the same choice: the function with vector code reads the level the
@@ -275,11 +261,11 @@ fn native_vector_functions_choose_their_copy_at_run_time() {
         "import std::simd;\n\n@noinline\nfn kern(c: []mut f32, a: []f32) {\n    let mut i: usize = 0;\n    while i + 8 <= a.len() {\n        simd::store(c, i, simd::load::<f32, 8>(a, i).fma(simd::load::<f32, 8>(a, i), simd::load::<f32, 8>(c, i)));\n        i += 8;\n    }\n}\n\nfn main(args: Vector<str>) i32 {\n    let a: [f32; 8] = [1.0; 8];\n    let mut c: [f32; 8] = [0.0; 8];\n    kern(c, a);\n    return args.len() as i32 - 1;\n}\n",
     );
     let root = p.dir();
-    let flags: [str; 2] = ["", " --simd-dispatch=off"];
+    let flags: [str; 2] = [" --simd-dispatch=x86-64-v3", " --simd-dispatch=off"];
     for i in 0..2 {
         bsys::rm_rf(format("{}/build", root).as_str());
         let env = format("1 SC_LIR_OPT=0 SC_NO_TU_CACHE=1 SC_NO_EMIT_CACHE=1 SC_LIR_TEXT={}/pkg.lir", root);
-        let cmd = format("build main.spc --profile=release --arch=x86_64 --target=linux -o app{}", unsafe flags[i]);
+        let cmd = format("build main.spc --profile=debug --arch=x86_64 --target=linux -o app{}", unsafe flags[i]);
         let _ = cli::superc_env_in(root, "SC_LIR", &env, &cmd);
         let text = cli::read_text(format("{}/pkg.lir", root).as_str());
         if i == 0 {
@@ -324,7 +310,7 @@ fn function_address_casts_are_checked() {
     errs.add(
         "a closure bound is no function pointer",
         "import std::cpu;\nimport std::cpu::detect as detect;\nstatic mut D: detect::Dispatch = detect::Dispatch::new();\nfn main() i32 {\n    let k = 1;\n    let c = fn() i32 { return k; };\n    let f = unsafe detect::dispatch(&mut unsafe D, [(cpu::Feature::Neon, c)], c);\n    return f() - 1;\n}\n",
-        "FnPtr",
+        "type 'fn() i32' does not satisfy bound 'FnPtr'",
     );
     errs.add(
         "a generic cast to a struct",
@@ -344,7 +330,7 @@ fn function_address_casts_are_checked() {
     h::expect_err_msg(
         "a closure as an address",
         "fn main(args: Vector<str>) i32 {\n    let k = args.len();\n    let c = fn(x: usize) usize { return x + k; };\n    let u = c as usize;\n    return (u - u) as i32;\n}\n",
-        "invalid cast from",
+        "invalid cast from 'fn(usize) usize' to 'usize'",
     );
     h::expect_build_errs(errs);
 }
@@ -519,16 +505,19 @@ fn dispatch_chooses_once_in_table_order() {
     let (p, built) = dispatch_build("");
     let all = dispatch_exec(&p, built, "");
     assert(all.as_str() != "fail", "the machine's choice");
-    // The masked features: the build's own set stays.
+    // The masked features: the build's own baseline stays.
+    // macOS x86_64 has `sse3` and macOS aarch64 has `dotprod`, so the `lo` row ("1") stays; Linux falls back to "0".
     let none = dispatch_exec(&p, built, "SC_CPU_OFF=0xFFFFFFFFFFFFFFFF");
-    // macOS x86_64 builds have `sse3`, so there the `lo` row stays.
     let mac = unsafe shim::sc_host_platform() == 1;
     assert(none.as_str() != "fail", "the run without features");
-    assert(a == 1 || none.as_str() == pick(mac, "1", "0"), "the fallback");
+    assert(none.as_str() == pick(mac, "1", "0"), "the fallback");
     let hi = pick(a == 0, cpu::Feature::Avx2, cpu::Feature::I8mm) as u64;
     let off = dispatch_exec(&p, built, format("SC_CPU_OFF={}", 1u64 << hi).as_str());
     assert(off.as_str() != "fail", "the run without the first entry's feature");
     assert(off.as_str() != "2", "the next entry");
+    if mac {
+        assert(off.as_str() == "1", "the baseline lo entry stays");
+    }
     assert(dispatch_run("--profile=release").as_str() == all.as_str(), "release");
 }
 
@@ -615,9 +604,13 @@ fn x86_detection_reports_the_machine() {
     if unsafe shim::sc_host_arch() != 0 || h::simd_lane() {
         return;
     }
-    h::expect_exit(
-        "x86 detection",
-        "import std::cpu;\nimport std::cpu::detect as detect;\nfn main() i32 {\n    let d = detect::detected();\n    let v2 = d.has(cpu::Feature::Sse42) && d.has(cpu::Feature::Popcnt);\n    let mut all = true;\n    for f in cpu::X86_64_V3 {\n        all = all && detect::has(f);\n    }\n    return pick(d.has(cpu::Feature::Sse2) && (!v2 || d.has(cpu::Feature::Cx16)) && detect::has_level(cpu::Level::V3) == all, 0, 1);\n}\nfn pick(c: bool, a: i32, b: i32) i32 {\n    if c {\n        return a;\n    }\n    return b;\n}\n",
-        0,
-    );
+    let d = detect::detected();
+    let v2 = d.has(cpu::Feature::Sse42) && d.has(cpu::Feature::Popcnt);
+    let mut all = true;
+    for f in cpu::X86_64_V3 {
+        all = all && detect::has(f);
+    }
+    assert(d.has(cpu::Feature::Sse2), "x86-64 baseline has SSE2");
+    assert(!v2 || d.has(cpu::Feature::Cx16), "x86-64-v2 has CX16");
+    assert(detect::has_level(cpu::Level::V3) == all, "has_level agrees with V3 features");
 }

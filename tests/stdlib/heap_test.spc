@@ -57,7 +57,7 @@ fn peek_mut_restores_the_order_on_drop() {
 }
 
 fn word(i: i64) String {
-    let mut s = String::from_str("w");
+    let mut s = String::from_str("heap-owned-string-element-");
     s.push_i64(i);
     return s;
 }
@@ -74,7 +74,7 @@ fn owned_elements_are_freed_exactly_once() {
     }
     h.append(&mut other);
     assert(other.is_empty());
-    h.retain(|s: &String| s.len() > 2);
+    h.retain(|s: &String| s.len() > 27);
     assert(h.as_slice().is_heap());
     let c = h.clone();
     let sorted = c.into_sorted_vector();

@@ -123,6 +123,9 @@ fn node_side_tables_grow_to_the_node_count() {
 fn interner_index_rebuilds_geometrically() {
     ts_init();
     let was = unsafe TS_ON;
+    defer {
+        unsafe TS_ON = was;
+    }
     unsafe TS_ON = true;
     let before = ts_get(TS_INTERN_REBUILD);
     let mut a = Ast::new(8);
@@ -136,7 +139,6 @@ fn interner_index_rebuilds_geometrically() {
         assert(again == last, "a repeated Ty is a hit");
     }
     let rebuilds = ts_get(TS_INTERN_REBUILD) - before;
-    unsafe TS_ON = was;
     assert(rebuilds <= 12, "3000 distinct types take at most log2 rebuilds");
 }
 
@@ -145,6 +147,9 @@ fn interner_index_rebuilds_geometrically() {
 @test
 fn interner_survives_full_collisions() {
     let was = unsafe TS_COLLIDE;
+    defer {
+        unsafe TS_COLLIDE = was;
+    }
     unsafe TS_COLLIDE = true;
     let mut a = Ast::new(8);
     let _ = a.add(Node { kind: NODE_IDENTIFIER });
@@ -162,7 +167,6 @@ fn interner_survives_full_collisions() {
         again = a.intern_type(Ty { kind: TYPE_POINTER, as_data: TyAs { elem: again } });
         assert(again == ids[i], "a repeated Ty is a hit under full collisions");
     }
-    unsafe TS_COLLIDE = was;
     assert_eq(a.pool.len(), seeds + n);
 }
 
@@ -186,7 +190,7 @@ fn facts_check_follows_the_table_releases() {
     a.release_body_facts();
     assert_eq(a.call_info.len(), 1usize);
     assert_eq(facts::watermark_check(&a, &w, 0, false), 0u32);
-    assert(facts::watermark_check(&a, &w, 0, true) != 0, "the checked tables are due after the checks");
+    assert_eq(facts::watermark_check(&a, &w, 0, true), 1u32);
     a.release_checked_tables();
     assert_eq(facts::watermark_check(&a, &w, 0, true), 0u32);
 

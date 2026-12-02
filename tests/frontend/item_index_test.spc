@@ -251,39 +251,36 @@ const fn fin(p: &loader::Package, from: loader::ItemId, to: loader::ItemId) bool
     return has_edge(&p.sched.fin_off, &p.sched.fin_edges, from, to);
 }
 
-@test
-fn index_edges_cover_reference_kinds() {
-    let ws = ws_new(A0, B0, C0);
-    let p = indexed(&ws, A0, B0, C0, true);
-    let am = mod_of(&p, "/a.spc");
-    let bm = mod_of(&p, "/b.spc");
-    let cm = mod_of(&p, "/c.spc");
-    let main = item_named(&p, am, "main");
-    let sum = item_named(&p, am, "sum");
-    let twice = item_named(&p, am, "twice");
-    let pt = item_named(&p, am, "Pt");
-    let k = item_named(&p, am, "K");
-    let g = item_named(&p, am, "G");
-    let gen = item_named(&p, am, "generic_id");
-    let even = item_named(&p, am, "even");
-    let bee = item_named(&p, bm, "bee");
-    let cee = item_named(&p, cm, "cee");
+fn check_edges(p: &loader::Package) {
+    let am = mod_of(p, "/a.spc");
+    let bm = mod_of(p, "/b.spc");
+    let cm = mod_of(p, "/c.spc");
+    let main = item_named(p, am, "main");
+    let sum = item_named(p, am, "sum");
+    let twice = item_named(p, am, "twice");
+    let pt = item_named(p, am, "Pt");
+    let k = item_named(p, am, "K");
+    let g = item_named(p, am, "G");
+    let gen = item_named(p, am, "generic_id");
+    let even = item_named(p, am, "even");
+    let bee = item_named(p, bm, "bee");
+    let cee = item_named(p, cm, "cee");
     assert(main != loader::ITEM_NONE && sum != loader::ITEM_NONE && pt != loader::ITEM_NONE, "items indexed");
     // Precheck: resolved names.
-    assert(pre(&p, main, bee) && pre(&p, main, cee), "cross-module calls");
-    assert(pre(&p, main, k), "a constant read inside a closure");
-    assert(pre(&p, main, g), "a static");
-    assert(pre(&p, main, gen), "a generic template instantiation");
-    assert(pre(&p, main, pt), "a struct literal");
-    assert(pre(&p, main, even), "a same-module call");
-    assert(pre(&p, sum, pt), "a field access names the aggregate");
-    assert(pre(&p, bee, cee), "an import-cycle module's call");
+    assert(pre(p, main, bee) && pre(p, main, cee), "cross-module calls");
+    assert(pre(p, main, k), "a constant read inside a closure");
+    assert(pre(p, main, g), "a static");
+    assert(pre(p, main, gen), "a generic template instantiation");
+    assert(pre(p, main, pt), "a struct literal");
+    assert(pre(p, main, even), "a same-module call");
+    assert(pre(p, sum, pt), "a field access names the aggregate");
+    assert(pre(p, bee, cee), "an import-cycle module's call");
     let ext = p.idx().items.at(sum as usize).owner;
-    assert(ext != loader::ITEM_NONE && pre(&p, sum, ext) && pre(&p, twice, ext), "members own their extend");
-    assert(!pre(&p, main, main) && !pre(&p, sum, sum), "no self edges");
+    assert(ext != loader::ITEM_NONE && pre(p, sum, ext) && pre(p, twice, ext), "members own their extend");
+    assert(!pre(p, main, main) && !pre(p, sum, sum), "no self edges");
     // Final: the method calls typecheck resolved, and the generated format body's shim.
-    assert(fin(&p, twice, sum), "a method call resolved at typecheck");
-    assert(fin(&p, main, twice), "a method call from main");
+    assert(fin(p, twice, sum), "a method call resolved at typecheck");
+    assert(fin(p, main, twice), "a method call from main");
     let mut prelude_edge = false;
     for e in p.sched.fin_off[main as usize] as usize..p.sched.fin_off[main as usize + 1] as usize {
         let t = p.sched.fin_edges[e] as usize;
@@ -412,19 +409,16 @@ fn index_edges_reach_builtin_extends() {
     assert(p.sched.comp[conf as usize] < p.sched.comp[f as usize], "the extend precedes its caller");
 }
 
-@test
-fn index_components_collapse_cycles() {
-    let ws = ws_new(A0, B0, C0);
-    let p = indexed(&ws, A0, B0, C0, true);
-    let am = mod_of(&p, "/a.spc");
-    let bm = mod_of(&p, "/b.spc");
-    let cm = mod_of(&p, "/c.spc");
-    let even = item_named(&p, am, "even");
-    let odd = item_named(&p, am, "odd");
+fn check_components(p: &loader::Package) {
+    let am = mod_of(p, "/a.spc");
+    let bm = mod_of(p, "/b.spc");
+    let cm = mod_of(p, "/c.spc");
+    let even = item_named(p, am, "even");
+    let odd = item_named(p, am, "odd");
     assert(p.sched.comp[even as usize] == p.sched.comp[odd as usize], "mutual recursion is one component");
-    let bee = item_named(&p, bm, "bee");
-    let cee = item_named(&p, cm, "cee");
-    let back = item_named(&p, cm, "back");
+    let bee = item_named(p, bm, "bee");
+    let cee = item_named(p, cm, "cee");
+    let back = item_named(p, cm, "back");
     assert(p.sched.comp[bee as usize] != p.sched.comp[cee as usize], "a plain call is no cycle");
     assert(p.sched.comp[back as usize] != p.sched.comp[bee as usize], "recursion through a callee is no cycle with it");
     // Dependency-first numbering: a callee's component precedes its caller's.
@@ -432,16 +426,16 @@ fn index_components_collapse_cycles() {
     assert(p.sched.ncomp as usize <= p.idx().items.len(), "bounded");
     // A const fn recursion is one component and no error; a conformance names its interface and
     // target, and the interface default's call to `area` reaches the conformer only at final time.
-    let fact = item_named(&p, cm, "fact");
-    let f5 = item_named(&p, cm, "F5");
-    assert(fact != loader::ITEM_NONE && pre(&p, f5, fact), "a constant's initializer depends on its const fn");
+    let fact = item_named(p, cm, "fact");
+    let f5 = item_named(p, cm, "F5");
+    assert(fact != loader::ITEM_NONE && pre(p, f5, fact), "a constant's initializer depends on its const fn");
     assert(p.sched.comp[fact as usize] != p.sched.comp[f5 as usize], "the constant is not in its const fn's component");
-    let shape = item_named(&p, cm, "Shape");
-    let sq = item_named(&p, cm, "Sq");
-    let area = item_named(&p, cm, "area");
+    let shape = item_named(p, cm, "Shape");
+    let sq = item_named(p, cm, "Sq");
+    let area = item_named(p, cm, "area");
     let ext = p.idx().items.at(area as usize).owner;
     assert(
-        ext != loader::ITEM_NONE && pre(&p, ext, shape) && pre(&p, ext, sq),
+        ext != loader::ITEM_NONE && pre(p, ext, shape) && pre(p, ext, sq),
         "the conformance names interface and target",
     );
     assert(p.sched.comp[shape as usize] < p.sched.comp[ext as usize], "the interface precedes its conformer");
@@ -449,18 +443,12 @@ fn index_components_collapse_cycles() {
 
 @test(should_panic)
 fn index_states_never_move_down() {
-    let ws = ws_new(A0, B0, C0);
-    let mut p = indexed(&ws, A0, B0, C0, false);
-    let am = mod_of(&p, "/a.spc");
-    let main = item_named(&p, am, "main");
-    assert(p.item_state_at(main) == loader::IS_CHECKED, "checked");
-    p.set_item_state(main, loader::IS_RESOLVED);
+    let mut p = loader::Package::new();
+    p.sched.state.push(loader::IS_CHECKED);
+    p.set_item_state(0, loader::IS_RESOLVED);
 }
 
-@test
-fn index_keys_and_hashes_survive_a_body_edit() {
-    let ws = ws_new(A0, B0, C0);
-    let p0 = indexed(&ws, A0, B0, C0, true);
+fn check_body_edit(ws: &Ws, p0: &loader::Package) {
     let a1 = M"(import b;
 import c;
 
@@ -517,7 +505,7 @@ fn main() i32 {
     return r;
 }
 )";
-    let p1 = indexed(&ws, a1, B0, C0, true);
+    let p1 = indexed(ws, a1, B0, C0, true);
     assert(p0.idx().items.len() == p1.idx().items.len(), "same items");
     for i in 0..p0.idx().items.len() {
         assert(p0.sched.key[i] == p1.sched.key[i], "keys are node-id independent");
@@ -531,8 +519,8 @@ fn main() i32 {
     // `sum`'s body lives in the body arena and a generic's past the module's declarations
     // (`Ast.decl_end`): the edit of `generic_id` keeps the id of `main`, declared after it, and moves
     // only the pinned bodies' nodes.
-    let am = mod_of(&p0, "/a.spc");
-    let main0 = item_named(&p0, am, "main");
+    let am = mod_of(p0, "/a.spc");
+    let main0 = item_named(p0, am, "main");
     assert(
         p0.idx().items.at(main0 as usize).node == p1.idx().items.at(main0 as usize).node,
         "the edited generic body keeps the later declarations' ids",
@@ -542,10 +530,7 @@ fn main() i32 {
     assert(t0.decl_end == t1.decl_end && t1.nodes.len() > t0.nodes.len(), "the new nodes are past the declarations");
 }
 
-@test
-fn index_signature_hash_follows_the_signature() {
-    let ws = ws_new(A0, B0, C0);
-    let p0 = indexed(&ws, A0, B0, C0, true);
+fn check_signature_edit(ws: &Ws, p0: &loader::Package) {
     let b1 = M"(import c;
 
 pub fn bee(extra: i32) i32 {
@@ -645,27 +630,24 @@ extend Sq as Shape {
 
 pub const F5: i32 = fact(5);
 )";
-    let p1 = indexed(&ws, a1, b1, c1, true);
-    let bm = mod_of(&p0, "/b.spc");
-    let am = mod_of(&p0, "/a.spc");
-    let bee = item_named(&p0, bm, "bee");
-    let main = item_named(&p0, am, "main");
-    let cee = item_named(&p0, mod_of(&p0, "/c.spc"), "cee");
+    let p1 = indexed(ws, a1, b1, c1, true);
+    let bm = mod_of(p0, "/b.spc");
+    let am = mod_of(p0, "/a.spc");
+    let bee = item_named(p0, bm, "bee");
+    let main = item_named(p0, am, "main");
+    let cee = item_named(p0, mod_of(p0, "/c.spc"), "cee");
     assert(p0.sched.key[bee as usize] == p1.sched.key[bee as usize], "the key survives a signature edit");
     assert(p0.sched.sig_hash[bee as usize] != p1.sched.sig_hash[bee as usize], "the hash follows the signature");
     assert(p0.sched.sig_hash[main as usize] == p1.sched.sig_hash[main as usize], "a caller's hash is untouched");
     assert(p0.sched.sig_hash[cee as usize] == p1.sched.sig_hash[cee as usize], "an unrelated hash is untouched");
-    let back = item_named(&p0, mod_of(&p0, "/c.spc"), "back");
+    let back = item_named(p0, mod_of(p0, "/c.spc"), "back");
     assert(
         p0.sched.sig_hash[back as usize] == p1.sched.sig_hash[back as usize],
         "a caller with a changed body keeps its hash",
     );
 }
 
-@test
-fn index_states_after_analysis() {
-    let ws = ws_new(A0, B0, C0);
-    let p = indexed(&ws, A0, B0, C0, false);
+fn check_states_after_analysis(p: &loader::Package) {
     // Every workspace item is Checked; a prelude item the platform filter removed after the
     // index was built stays Resolved (it is never checked); nothing is left mid-transition.
     for i in 0..p.idx().items.len() {
@@ -675,11 +657,26 @@ fn index_states_after_analysis() {
             assert(st == loader::IS_CHECKED, "every workspace item checked by the analysis");
         }
     }
-    let am = mod_of(&p, "/a.spc");
-    let main = item_named(&p, am, "main");
+    let am = mod_of(p, "/a.spc");
+    let main = item_named(p, am, "main");
     assert(p.item_state(am as ModuleId, p.idx().items.at(main as usize).node) == loader::IS_CHECKED, "the node query");
     assert(p.item_state(am as ModuleId, 1) == loader::IS_PARSED, "a node that is no item");
     // The index stays a few dozen bytes per item (34 at the time of writing), the prelude's items
     // (std/simd.spc's lane operations among them) most of them.
     assert(p.sched.retained() < p.idx().items.len() * 64, "the index holds a small record per item");
+}
+
+// Share one compiled A0/B0/C0 baseline across readiness states, dependency edges, components,
+// body-edit stability, and signature-hash sensitivity.
+@test
+fn index_states_edges_components_and_edits() {
+    let ws = ws_new(A0, B0, C0);
+    let mut p0 = indexed(&ws, A0, B0, C0, false);
+    check_states_after_analysis(&p0);
+    gitems::build_serial(&mut p0);
+    gitems::finalize(&mut p0);
+    check_edges(&p0);
+    check_components(&p0);
+    check_body_edit(&ws, &p0);
+    check_signature_edit(&ws, &p0);
 }

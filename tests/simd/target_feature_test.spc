@@ -382,7 +382,8 @@ fn memory_annotations_are_checked() {
         s.push_str(c[0]);
         s.push_str("}\nfn main() i32 {\n    return 0;\n}\n");
         if c[1].starts_with("attribute") {
-            assert(h::parse_has_error(&s), c[1]);
+            let pr = h::compile(&s, h::STAGE_PARSE);
+            assert(!pr.ok() && pr.msg_has(c[1]), c[1]);
         } else if c[1].starts_with("cannot") {
             h::expect_resolve_err_msg(c[1], &s, c[1]);
         } else {
@@ -526,7 +527,12 @@ fn outside_callers_and_implied_features() {
         "an exported function",
     );
     let r2 = p.compile_flags("--target=wasm --target-feature=+relaxed-simd", "main.spc");
-    assert(!r2.ok() && !r2.out_has("`main` needs"), "with the feature, the export alone fails");
+    assert(
+        !r2.ok() && !r2.out_has("`main` needs") && r2.out_has(
+            "a '@export' function cannot need CPU features: C code calls it without a check",
+        ),
+        "with the feature, the export alone fails",
+    );
     p.mkfile(
         "main.spc",
         "import std::cpu;\n@arch(wasm32)\n@target_feature([cpu::Feature::Simd128])\nfn base() i32 {\n    return 1;\n}\n@arch(wasm32)\n@target_feature([cpu::Feature::RelaxedSimd])\nfn relaxed() i32 {\n    return base();\n}\nfn main() i32 {\n    return 0;\n}\n",
@@ -612,8 +618,7 @@ fn memory_annotation_counts() {
     );
 }
 
-// Register types stay out of storage the checker infers too, and two register types never share a
-// symbol.
+// Register types stay out of storage the checker infers too, including tuple results.
 @test
 fn register_types_in_inferred_storage() {
     let decl = "extern \"C\" {\n    @value(16, 16)\n    pub type reg_t;\n}\nfn id<T>(x: T) T {\n    return x;\n}\n";
@@ -634,12 +639,10 @@ fn register_types_in_inferred_storage() {
     let mut e = String::from_str(decl);
     e.push_str("enum E {\n    A(reg_t),\n}\nfn main() i32 {\n    return 0;\n}\n");
     h::expect_err_msg("an enum payload", &e, "`reg_t` is a register type");
-    let p = cli::proj_new();
-    p.mkfile(
-        "main.spc",
-        "extern \"C\" \"stdint.h\" {\n    @value(8, 8)\n    pub type int64_t;\n}\nextern \"C\" \"math.h\" {\n    @value(8, 8)\n    pub type double_t;\n}\n@noinline\nfn two(a: int64_t) (int64_t, int64_t) {\n    return (a, a);\n}\n@noinline\nfn twod(a: double_t) (double_t, double_t) {\n    return (a, a);\n}\n@used\npub fn use_both(a: int64_t, d: double_t) {\n    let (x, _y) = two(a);\n    let (u, _v) = twod(d);\n    let _ = x;\n    let _ = u;\n}\nfn main() i32 {\n    return 0;\n}\n",
-    );
     // Several results are a tuple, which a register type cannot be an element of.
-    let r = p.compile("main.spc");
-    assert(!r.ok() && r.out_has("`int64_t` is a register type; store it through `Simd<T, N>`"), "a tuple result");
+    h::expect_err_msg(
+        "a tuple result",
+        "extern \"C\" \"stdint.h\" {\n    @value(8, 8)\n    pub type int64_t;\n}\n@noinline\nfn two(a: int64_t) (int64_t, int64_t) {\n    return (a, a);\n}\nfn main() i32 {\n    return 0;\n}\n",
+        "`int64_t` is a register type; store it through `Simd<T, N>`",
+    );
 }

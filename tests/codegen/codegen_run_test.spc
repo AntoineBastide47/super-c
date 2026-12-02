@@ -1474,38 +1474,21 @@ fn a_harness_run_fails_on_a_leak_without_the_gate() {
 
 // `type_info::<T>().qualified_name` spells an instance's type with the trailing arguments that equal their parameter's
 // default dropped, at run time per instance and folded in a constant.
-@test
-fn qualified_name_spells_each_instance() {
-    let r = h::compile_and_run(
-        "struct P {\n    pub x: i32,\n}\n@derive(Copy)\nstruct Arena {}\nextend Arena as Allocator {\n    spec fn owns(p: *mut void, n: usize, align: usize) bool { return Global::owns(p, n, align); }\n    pub unsafe fn alloc(self: &mut Self, size: usize, align: usize) *mut void {\n        return unsafe Global {}.alloc(size, align);\n    }\n    pub unsafe fn realloc(self: &mut Self, ptr: *mut void, old_size: usize, new_size: usize, align: usize) *mut void {\n        return unsafe Global {}.realloc(ptr, old_size, new_size, align);\n    }\n    pub unsafe fn dealloc(self: &mut Self, ptr: *mut void, size: usize, align: usize) {\n        unsafe Global {}.dealloc(ptr, size, align);\n    }\n}\nfn show<T>() {\n    println(\"{}\", type_info::<T>().qualified_name);\n}\nconst K: str = type_info::<Vector<P>>().qualified_name;\nfn main() i32 {\n    show::<Vector<i32>>();\n    show::<Vector<Vector<str>>>();\n    show::<Vector<i32, Arena>>();\n    show::<Array<P, 4>>();\n    show::<String>();\n    show::<[i64; 3]>();\n    show::<&mut Vector<u8>>();\n    let t = type_info::<Vector<P>>();\n    println(\"{} {}\", t.name, t.qualified_name);\n    println(\"{}\", K);\n    return 0;\n}\n",
-    );
-    assert(r.built, "qualified_name builds");
-    assert_eq(r.exit, 0);
-    assert_eq(
-        unsafe str::from_cstr(r.out),
-        "Vector<i32>\nVector<Vector<str>>\nVector<i32, Arena>\nArray<P, 4>\nString\n[i64; 3]\n&mut Vector<u8>\nVector Vector<P>\nVector<P>\n",
+fn qualified_name_spells_each_instance(b: &mut h::ExitBatch) {
+    b.add(
+        "qualified_name spells each instance",
+        "struct P {\n    pub x: i32,\n}\n@derive(Copy)\nstruct Arena {}\nextend Arena as Allocator {\n    spec fn owns(p: *mut void, n: usize, align: usize) bool { return Global::owns(p, n, align); }\n    pub unsafe fn alloc(self: &mut Self, size: usize, align: usize) *mut void {\n        return unsafe Global {}.alloc(size, align);\n    }\n    pub unsafe fn realloc(self: &mut Self, ptr: *mut void, old_size: usize, new_size: usize, align: usize) *mut void {\n        return unsafe Global {}.realloc(ptr, old_size, new_size, align);\n    }\n    pub unsafe fn dealloc(self: &mut Self, ptr: *mut void, size: usize, align: usize) {\n        unsafe Global {}.dealloc(ptr, size, align);\n    }\n}\nfn qn<T>() str<'static> {\n    return type_info::<T>().qualified_name;\n}\nconst K: str = type_info::<Vector<P>>().qualified_name;\nfn main() i32 {\n    let t = type_info::<Vector<P>>();\n    let ok = qn::<Vector<i32>>() == \"Vector<i32>\" && qn::<Vector<Vector<str>>>() == \"Vector<Vector<str>>\" && qn::<Vector<i32, Arena>>() == \"Vector<i32, Arena>\" && qn::<Array<P, 4>>() == \"Array<P, 4>\" && qn::<String>() == \"String\" && qn::<[i64; 3]>() == \"[i64; 3]\" && qn::<&mut Vector<u8>>() == \"&mut Vector<u8>\" && t.name == \"Vector\" && t.qualified_name == \"Vector<P>\" && K == \"Vector<P>\";\n    return if ok { 0 } else { 1 };\n}\n",
+        0,
     );
 }
 
 // A method of an instance that is called, not inlined, spells `Self` through the instance's bindings: the
 // shared lowering names `W<T>`, the instance `W<u32>`.
-@test
-fn qualified_name_of_self_in_a_called_method() {
-    let r = h::compile_and_run(
-        "struct W<T> {\n    pub x: T,\n}\nextend<T> W<T> {\n    @noinline\n    pub fn name(self: &W<T>) str {\n        return type_info::<Self>().qualified_name;\n    }\n}\nfn main() i32 {\n    let w = W::<u32> { x: 1 };\n    println(\"{}\", w.name());\n    return 0;\n}\n",
-    );
-    assert(r.built, "the method builds");
-    assert_eq(r.exit, 0);
-    assert_eq(unsafe str::from_cstr(r.out), "W<u32>\n");
-}
-
-// `panic_parts(head, tail)` panics with `head` then `tail`, at run time and at compile time.
-@test
-fn panic_parts_joins_its_message() {
-    h::expect_build_err(
-        "a compile-time panic_parts",
-        "const fn f() i32 {\n    panic_parts(\"head \", \"tail\");\n    return 0;\n}\nconst X: i32 = f();\nfn main() i32 {\n    return X;\n}\n",
-        "head tail",
+fn qualified_name_of_self_in_a_called_method(b: &mut h::ExitBatch) {
+    b.add(
+        "qualified_name of Self in a called method",
+        "struct W<T> {\n    pub x: T,\n}\nextend<T> W<T> {\n    @noinline\n    pub fn name(self: &W<T>) str {\n        return type_info::<Self>().qualified_name;\n    }\n}\nfn main() i32 {\n    let w = W::<u32> { x: 1 };\n    return if w.name() == \"W<u32>\" { 0 } else { 1 };\n}\n",
+        0,
     );
 }
 
@@ -1519,13 +1502,16 @@ fn panic_parts_joins_its_message_cases(b: &mut h::ExitBatch) {
 
 // An omitted field is zero-filled where its type is valid as zero: std's containers assert `Zeroable`
 // for their private fields, a program's type does the same with `unsafe extend`, and nothing else does.
+fn zeroable_std_containers(b: &mut h::ExitBatch) {
+    b.add(
+        "std's containers zero-fill",
+        "struct W {\n    pub v: Vector<i32>,\n    pub s: String,\n    pub m: Map<i32, i32>,\n    pub t: Set<i32>,\n    pub a: Array<i32, 3>,\n    pub r: str<'static>,\n}\nfn main() i32 {\n    let w = W {};\n    return (w.v.len() + w.s.len() + w.m.len() + w.t.len() + w.r.len()) as i32 + w.a[0];\n}\n",
+        0,
+    );
+}
+
 @test
 fn zeroable_asserts_private_fields() {
-    let r = h::compile_and_run(
-        "struct W {\n    pub v: Vector<i32>,\n    pub s: String,\n    pub m: Map<i32, i32>,\n    pub t: Set<i32>,\n    pub a: Array<i32, 3>,\n    pub r: str<'static>,\n}\nfn main() i32 {\n    let w = W {};\n    return (w.v.len() + w.s.len() + w.m.len() + w.t.len() + w.r.len()) as i32 + w.a[0];\n}\n",
-    );
-    assert(r.built, "std's containers zero-fill");
-    assert_eq(r.exit, 0);
     h::expect_err_msg(
         "the assertion without unsafe",
         "struct Z {\n    n: usize,\n}\nextend Z as Zeroable {}\nfn main() i32 {\n    return 0;\n}\n",
@@ -1539,11 +1525,8 @@ fn zeroable_asserts_private_fields() {
     p.mkfile("src/z.spc", "pub struct Z {\n    n: usize,\n}\nunsafe extend Z as Zeroable {}\n");
     let ok = cli::superc_in(p.dir(), "run");
     assert_eq(ok.exit, 0);
-    let q = cli::proj_new();
-    q.mkfile("build.toml", "bin = \"app\"\nroot = \"src/main.spc\"\n");
-    q.mkfile("src/main.spc", main);
-    q.mkfile("src/z.spc", "pub struct Z {\n    n: usize,\n}\n");
-    let bad = cli::superc_in(q.dir(), "build");
+    p.mkfile("src/z.spc", "pub struct Z {\n    n: usize,\n}\n");
+    let bad = cli::superc_in(p.dir(), "build");
     assert(bad.exit != 0 && bad.out_has("missing field 'z'"), "a private field without the assertion");
 }
 
@@ -1589,9 +1572,7 @@ fn compile_time_layout_and_zero_sized_maps(b: &mut h::ExitBatch) {
 
 // A closure inside a generic function is monomorphized WITH that function: one C function per
 // instantiation, so its parameter, return and capture types follow the type arguments.
-@test
-fn closures_in_generic_fns() {
-    let mut b = h::ExitBatch::new();
+fn closures_in_generic_fns_cases(b: &mut h::ExitBatch) {
     b.add(
         "a closure over the type parameter, at two instantiations",
         "fn twice<T>(v: T) T {\n    let f = fn(x: T) T { return x; };\n    return f(v);\n}\nfn main() i32 { return twice(3) - 3 + (twice(4i64) as i32) - 4; }\n",
@@ -1607,6 +1588,10 @@ fn closures_in_generic_fns() {
         "fn gen<T>(v: T) i32 {\n    let f = fn() i32 { return 1; };\n    return f();\n}\nfn main() i32 { return gen(9) - 1 + gen(true) - 1; }\n",
         0,
     );
+}
+
+@test
+fn closures_in_generic_fns() {
     // The one shape still out of reach: the callee's instance would have to be keyed on WHICH
     // instantiation produced the closure, which the closure's type does not record.
     h::expect_err_msg(
@@ -1614,7 +1599,6 @@ fn closures_in_generic_fns() {
         "fn apply<T, F: fn(T) T>(f: F, v: T) T { return f(v); }\nfn twice<T>(v: T) T { return apply(fn(x: T) T { return x; }, v); }\nfn main() i32 { return twice(3) - 3; }\n",
         "cannot be passed to another generic function",
     );
-    b.run();
 }
 
 // `From<[]T>` on the containers: an array literal coerces to the slice, so a list of elements builds a
@@ -1650,9 +1634,7 @@ fn container_from_list(b: &mut h::ExitBatch) {
 
 // A temporary that OWNS memory is freed whichever way it is used. A method call on one already bound
 // and freed it; a field read did not, so the owner was dropped on the floor and its allocation leaked.
-@test
-fn free_temporary_field_read() {
-    let mut b = h::ExitBatch::new();
+fn free_temporary_field_read_cases(b: &mut h::ExitBatch) {
     b.add(
         "a field read from an owning temporary frees it",
         "struct R { pub v: i32, pub buf: Vector<i32> }\nextend R { pub fn get(self: &R) i32 { return self.v; } }\nfn mk() R {\n    let mut b = Vector::<i32>::new();\n    b.push(1);\n    return R { v: 7, buf: b };\n}\nfn main() i32 { return mk().v - 7; }\n",
@@ -1663,24 +1645,30 @@ fn free_temporary_field_read() {
         "struct R { pub v: i32, pub buf: Vector<i32> }\nextend R { pub fn get(self: &R) i32 { return self.v; } }\nfn mk() R {\n    let mut b = Vector::<i32>::new();\n    b.push(1);\n    return R { v: 7, buf: b };\n}\nfn main() i32 { return mk().get() - 7; }\n",
         0,
     );
+}
+
+@test
+fn free_temporary_field_read() {
     h::expect_c(
         "the temporary is bound around the field read",
         "struct R { pub v: i32, pub buf: Vector<i32> }\nextend R { pub fn get(self: &R) i32 { return self.v; } }\nfn mk() R {\n    let mut b = Vector::<i32>::new();\n    b.push(1);\n    return R { v: 7, buf: b };\n}\nfn main() i32 { return mk().v - 7; }\n",
         "R__free__d(&",
     );
-    b.run();
 }
 
 // Inline assembly is a pass-through to the C compiler's extended asm: the checker owns the SHAPE (string
 // literals, assignable outputs, an `unsafe` context) and never reads the template. `@arch` picks the
 // variant for the instruction set being built for.
-@test
-fn inline_asm() {
-    h::expect_exit(
+fn inline_asm_cases(b: &mut h::ExitBatch) {
+    b.add(
         "assembly runs, and @arch picks the variant",
         "@arch(aarch64)\nfn triple(x: i64) i64 {\n    let mut out: i64 = 0;\n    unsafe { asm(\"add %0, %1, %1, lsl #1\" : \"=r\"(out) : \"r\"(x)); }\n    return out;\n}\n@arch(x86_64)\nfn triple(x: i64) i64 {\n    let mut out: i64 = x;\n    unsafe {\n        asm(\"addq %1, %0\" : \"+r\"(out) : \"r\"(x));\n        asm(\"addq %1, %0\" : \"+r\"(out) : \"r\"(x));\n    }\n    return out;\n}\n@arch(wasm32)\nfn triple(x: i64) i64 { return x * 3; }\nfn main() i32 { unsafe { asm(\"\" : : : \"memory\"); } return (triple(7) - 21) as i32; }\n",
         0,
     );
+}
+
+@test
+fn inline_asm() {
     h::expect_c(
         "it lowers to volatile extended asm",
         "fn main() i32 {\n    let mut o: i64 = 0;\n    unsafe { asm(\"mov %0, #7\" : \"=r\"(o) : : \"memory\"); }\n    return (o - 7) as i32;\n}\n",
@@ -1777,9 +1765,7 @@ fn tuple_slots_widen_their_numbers(b: &mut h::ExitBatch) {
     );
 }
 
-@test
-fn tuple_structs_byte_strings_and_slice_for() {
-    let mut b = h::ExitBatch::new();
+fn tuple_structs_byte_strings_and_slice_for(b: &mut h::ExitBatch) {
     // Tuple-struct construction lowers to positional aggregate init; reads spell `._N` in C.
     b.add(
         "tuple struct positional fields",
@@ -1841,7 +1827,6 @@ fn tuple_structs_byte_strings_and_slice_for() {
         "struct Wrap([i32; 3]);\nfn sum(s: []i32) i32 { return s[0] + s[1] + s[2]; }\nfn main() i32 { let w = Wrap([1, 2, 3]); return sum(w.0) - 6; }\n",
         0,
     );
-    b.run();
 }
 
 @test
@@ -3257,36 +3242,30 @@ fn main() i32 {
 // The default `Hash::hash_into` hashes every field, which matches only the default `Eq`: a type that
 // writes its own `eq` and keeps the default stops the build, however the hash is reached (the method,
 // the prelude `hash`, a `Map` key). Writing `hash_into` or keeping both defaults builds.
-@test
-fn own_eq_requires_own_hash_into() {
-    const K: str = "struct K {\n    pub a: u32,\n    pub b: u32,\n}\nextend K as Eq {\n    pub fn eq(self: &K, o: &K) bool {\n        return self.a == o.a;\n    }\n}\n";
-    const MSG: str = "static assertion failed: a type that defines its own 'eq' must define 'hash_into'";
-    const USES: [str; 3] = [
-        "fn main() i32 {\n    let k = K { a: 1, b: 2 };\n    let mut h = DefaultHasher::new();\n    k.hash_into(&mut h);\n    let _ = h.finish();\n    return 0;\n}\n",
-        "fn main() i32 {\n    let k = K { a: 1, b: 2 };\n    let j = K { a: 1, b: 9 };\n    return (hash(&k) != hash(&j)) as i32;\n}\n",
-        "fn main() i32 {\n    let mut m = Map::<K, i32>::new();\n    m.insert(K { a: 1, b: 2 }, 5);\n    let k = K { a: 1, b: 3 };\n    return *m.get(&k).unwrap_or(&0) - 5;\n}\n",
-    ];
-    let mut b = h::ExitBatch::new();
-    for u in USES {
-        h::expect_build_err(u, format("{}extend K as Hash {{}}\n{}", K, u).as_str(), MSG);
-        let own = "extend K as Hash {\n    pub fn hash_into<H: Hasher>(self: &K, h: &mut H) {\n        h.write_u64(self.a as u64);\n    }\n}\n";
-        b.add(u, format("{}{}{}", K, own, u).as_str(), 0);
+const OWN_EQ_K: str = "struct K {\n    pub a: u32,\n    pub b: u32,\n}\nextend K as Eq {\n    pub fn eq(self: &K, o: &K) bool {\n        return self.a == o.a;\n    }\n}\n";
+const OWN_EQ_USES: [str; 3] = [
+    "fn main() i32 {\n    let k = K { a: 1, b: 2 };\n    let mut h = DefaultHasher::new();\n    k.hash_into(&mut h);\n    let _ = h.finish();\n    return 0;\n}\n",
+    "fn main() i32 {\n    let k = K { a: 1, b: 2 };\n    let j = K { a: 1, b: 9 };\n    return (hash(&k) != hash(&j)) as i32;\n}\n",
+    "fn main() i32 {\n    let mut m = Map::<K, i32>::new();\n    m.insert(K { a: 1, b: 2 }, 5);\n    let k = K { a: 1, b: 3 };\n    return *m.get(&k).unwrap_or(&0) - 5;\n}\n",
+];
+
+fn own_eq_requires_own_hash_into_cases(b: &mut h::ExitBatch) {
+    let own = "extend K as Hash {\n    pub fn hash_into<H: Hasher>(self: &K, h: &mut H) {\n        h.write_u64(self.a as u64);\n    }\n}\n";
+    for u in OWN_EQ_USES {
+        b.add(u, format("{}{}{}", OWN_EQ_K, own, u).as_str(), 0);
     }
     b.add(
         "both defaults",
         "@derive(Eq, Hash)\nstruct D {\n    pub a: u32,\n    pub s: String,\n}\nfn main() i32 {\n    let mut m = Map::<D, i32>::new();\n    m.insert(D { a: 1, s: String::from_str(\"x\") }, 7);\n    let k = D { a: 1, s: String::from_str(\"x\") };\n    return *m.get(&k).unwrap_or(&0) - 7;\n}\n",
         0,
     );
-    b.run();
 }
 
 // A local bound to a call and read by an `assert_eq` and by a later call runs the call once, whatever
 // the right side; a failing assert spells each side as written, parentheses included.
-@test
-fn assert_eq_reads_a_call_result_once() {
+fn assert_eq_reads_a_call_result_once(b: &mut h::ExitBatch) {
     const C: str = "struct C {\n    pub n: i64,\n}\nextend C {\n    @noinline\n    fn bump(self: &mut C) i64 {\n        self.n += 1;\n        return self.n;\n    }\n}\n@noinline\nfn sink(x: i64) i64 {\n    return x;\n}\n";
     const RIGHTS: [str; 3] = ["1", "k as i64", "(k - 1) as i64 + 1"];
-    let mut b = h::ExitBatch::new();
     for r in RIGHTS {
         b.add(
             r,
@@ -3303,88 +3282,88 @@ fn assert_eq_reads_a_call_result_once() {
         "fn main() i32 {\n    let k: usize = 2;\n    assert_eq(k * 3, (k - 1) * 2 + (1));\n    return 0;\n}\n",
         "assertion failed: `k * 3 == (k - 1) * 2 + (1)`",
     );
-    b.run();
 }
+
+const INST_SA_SRC: str = "interface Num: Copy { fn is_signed() bool; }\nextend u32 as Num { pub fn is_signed() bool { return false; } }\nextend i32 as Num { pub fn is_signed() bool { return true; } }\nfn only_signed<T: Num>(x: T) T { static_assert(T::is_signed(), \"only signed types\"); return x; }\n";
+const INST_SA_NESTED: str = "fn outer<T: Num>(x: T) T { return only_signed(x); }\n";
+const INST_SA_BLANKET: str = "interface Lane {}\n@derive(Lane)\nstruct G<T> { pub v: T, pub w: T, pub z: T }\ninterface Twice { fn twice(self: &Self) i64; }\n";
+const INST_SA_CALL: str = "fn main() i32 { let g = G::<u8> { v: 1, w: 2, z: 3 }; return (g.twice() - 1) as i32; }\n";
 
 // A static_assert of a generic function whose condition calls a function evaluates for each
 // instance a concrete call makes, whatever else evaluated that function.
-@test
-fn instance_static_assert_calls_a_function() {
-    let mut b = h::ExitBatch::new();
-    const SRC: str = "interface Num: Copy { fn is_signed() bool; }\nextend u32 as Num { pub fn is_signed() bool { return false; } }\nextend i32 as Num { pub fn is_signed() bool { return true; } }\nfn only_signed<T: Num>(x: T) T { static_assert(T::is_signed(), \"only signed types\"); return x; }\n";
-    b.add("a signed instance", format("{}fn main() i32 {{ return only_signed(3i32); }}\n", SRC).as_str(), 3);
-    h::expect_build_err(
-        "an unsigned instance",
-        format("{}fn main() i32 {{ return only_signed(3u32) as i32; }}\n", SRC).as_str(),
-        "static assertion failed: only signed types",
+fn instance_static_assert_calls_a_function_cases(b: &mut h::ExitBatch) {
+    b.add("a signed instance", format("{}fn main() i32 {{ return only_signed(3i32); }}\n", INST_SA_SRC).as_str(), 3);
+    b.add(
+        "a signed nested instance",
+        format("{}{}fn main() i32 {{ return outer(3i32); }}\n", INST_SA_SRC, INST_SA_NESTED).as_str(),
+        3,
     );
-    // std::math's `sign` takes signed inputs only (its static_assert).
-    h::expect_build_err(
-        "std::math sign of an unsigned value",
-        "import std::math::common as *;\nfn main() i32 { return sign(3u32) as i32; }\n",
-        "static assertion failed: 'sign' only accepts signed inputs",
-    );
-    // An instance only another generic body reaches is checked too (the instance graph's check).
-    const NESTED: str = "fn outer<T: Num>(x: T) T { return only_signed(x); }\n";
-    b.add("a signed nested instance", format("{}{}fn main() i32 {{ return outer(3i32); }}\n", SRC, NESTED).as_str(), 3);
-    h::expect_build_err(
-        "an unsigned nested instance",
-        format("{}{}fn main() i32 {{ return outer(3u32) as i32; }}\n", SRC, NESTED).as_str(),
-        "static assertion failed: only signed types",
-    );
-    // A method of a generic extend with no parameters of its own.
-    h::expect_build_err(
-        "a method of a generic extend",
-        format(
-            "{}struct W<T> {{ pub v: T }}\nextend<T: Num> W<T> {{ fn get(self: W<T>) T {{ static_assert(T::is_signed(), \"signed W\"); return self.v; }} }}\nfn main() i32 {{ let w = W::<u32> {{ v: 3 }}; return w.get() as i32; }}\n",
-            SRC,
-        ).as_str(),
-        "static assertion failed: signed W",
-    );
-    // A blanket conformance's method on an instance receiver binds T to the receiver `G<u8>`, never
-    // to the instance's own argument `u8`; the note names the instance with its arguments.
-    const BLANKET: str = "interface Lane {}\n@derive(Lane)\nstruct G<T> { pub v: T, pub w: T, pub z: T }\ninterface Twice { fn twice(self: &Self) i64; }\n";
-    const CALL: str = "fn main() i32 { let g = G::<u8> { v: 1, w: 2, z: 3 }; return (g.twice() - 1) as i32; }\n";
     b.add(
         "a blanket conformance's method on an instance",
         format(
             "{}extend<T: Lane> T as Twice {{ fn twice(self: &Self) i64 {{ static_assert(sizeof(T) > 2, \"T is wide\"); return 1; }} }}\n{}",
-            BLANKET,
-            CALL,
+            INST_SA_BLANKET,
+            INST_SA_CALL,
         ).as_str(),
         0,
-    );
-    h::expect_build_err(
-        "a blanket conformance's method failing for an instance",
-        format(
-            "{}extend<T: Lane> T as Twice {{ fn twice(self: &Self) i64 {{ static_assert(sizeof(T) > 3, \"T is wide\"); return 1; }} }}\n{}",
-            BLANKET,
-            CALL,
-        ).as_str(),
-        "in the instantiation where T = G<u8>",
-    );
-    b.run();
-}
-
-// A static_assert in a body that names no generic parameter must fold, as one at item level must: a
-// condition over a C call is an error, never dropped.
-@test
-fn body_static_assert_must_fold() {
-    h::expect_build_err(
-        "a body static_assert over a C call",
-        "extern \"C\" { @unsafe(safe) fn abs(x: i32) i32; }\nfn main() i32 {\n    static_assert(abs(-1) == 2, \"abs\");\n    return 0;\n}\n",
-        "static assertion cannot be evaluated: the condition does not fold to a constant",
     );
 }
 
 const INSTANCE_STATIC_ASSERT_OF_A_METHOD_WITH_ITS_OWN_PARAMETERS_SRC: str = "struct W<T: Copy, const N: usize> { pub e: [T; N] }\nextend<T: Copy, const N: usize> W<T, N> { pub fn pick<const I: usize, const J: usize, const K: usize>(self: W<T, N>) T { static_assert(I < N && J < N && K < N, \"index past the end\"); return unsafe self.e[I]; } }\n";
 
-// A method of a generic extend with const parameters of its own binds the extend's parameters from its
-// receiver and its own from the call's: `pick::<2, 1, 2>()` on `W<i32, 3>` is I = 2, J = 1, K = 2
-// under N = 3, never the call's arguments read as the extend's (T = 2, N = 1, I = 2).
+// Batched compile-time / instance-monomorphization build errors across `panic_parts`,
+// `own_eq_requires_own_hash_into`, `instance_static_assert_*`, `body_static_assert_must_fold`,
+// and `float_to_int_unchecked`.
 @test
-fn instance_static_assert_of_a_method_with_its_own_parameters() {
-    h::expect_build_err(
+fn build_error_cases() {
+    let mut b = cli::Batch::new("", "");
+    b.add(
+        "a compile-time panic_parts",
+        "const fn f() i32 {\n    panic_parts(\"head \", \"tail\");\n    return 0;\n}\nconst X: i32 = f();\nfn main() i32 {\n    return X;\n}\n",
+        "head tail",
+    );
+    const MSG: str = "static assertion failed: a type that defines its own 'eq' must define 'hash_into'";
+    for u in OWN_EQ_USES {
+        b.add(u, format("{}extend K as Hash {{}}\n{}", OWN_EQ_K, u).as_str(), MSG);
+    }
+    b.add(
+        "an unsigned instance",
+        format("{}fn main() i32 {{ return only_signed(3u32) as i32; }}\n", INST_SA_SRC).as_str(),
+        "static assertion failed: only signed types",
+    );
+    b.add(
+        "std::math sign of an unsigned value",
+        "import std::math::common as *;\nfn main() i32 { return sign(3u32) as i32; }\n",
+        "static assertion failed: 'sign' only accepts signed inputs",
+    );
+    b.add(
+        "an unsigned nested instance",
+        format("{}{}fn main() i32 {{ return outer(3u32) as i32; }}\n", INST_SA_SRC, INST_SA_NESTED).as_str(),
+        "static assertion failed: only signed types",
+    );
+    b.add(
+        "a method of a generic extend",
+        format(
+            "{}struct W<T> {{ pub v: T }}\nextend<T: Num> W<T> {{ fn get(self: W<T>) T {{ static_assert(T::is_signed(), \"signed W\"); return self.v; }} }}\nfn main() i32 {{ let w = W::<u32> {{ v: 3 }}; return w.get() as i32; }}\n",
+            INST_SA_SRC,
+        ).as_str(),
+        "static assertion failed: signed W",
+    );
+    b.add(
+        "a blanket conformance's method failing for an instance",
+        format(
+            "{}extend<T: Lane> T as Twice {{ fn twice(self: &Self) i64 {{ static_assert(sizeof(T) > 3, \"T is wide\"); return 1; }} }}\n{}",
+            INST_SA_BLANKET,
+            INST_SA_CALL,
+        ).as_str(),
+        "in the instantiation where T = G<u8>",
+    );
+    b.add(
+        "a body static_assert over a C call",
+        "extern \"C\" { @unsafe(safe) fn abs(x: i32) i32; }\nfn main() i32 {\n    static_assert(abs(-1) == 2, \"abs\");\n    return 0;\n}\n",
+        "static assertion cannot be evaluated: the condition does not fold to a constant",
+    );
+    b.add(
         "an index past the end",
         format(
             "{}fn main() i32 {{ let w = W::<i32, 3> {{ e: [1, 2, 3] }}; return w.pick::<0, 3, 1>(); }}\n",
@@ -3392,6 +3371,17 @@ fn instance_static_assert_of_a_method_with_its_own_parameters() {
         ).as_str(),
         "static assertion failed: index past the end",
     );
+    b.add(
+        "a constant out of range",
+        "const E: u8 = unsafe 256.0f32.to_int_unchecked::<u8>();\nfn main() i32 { return E as i32; }\n",
+        "`to_int_unchecked` of NaN or of a value outside the integer type",
+    );
+    b.add(
+        "a NaN constant",
+        "const F: i32 = unsafe (0.0f64 / 0.0).to_int_unchecked::<i32>();\nfn main() i32 { return F; }\n",
+        "`to_int_unchecked` of NaN or of a value outside the integer type",
+    );
+    h::expect_build_errs(b);
 }
 
 fn instance_static_assert_of_a_method_with_its_own_parameters_cases(b: &mut h::ExitBatch) {
@@ -3507,9 +3497,7 @@ fn main() i32 {
 
 // `return pair();` forwards a multi-value call's results as the return list: owned results move
 // through without a leak, in a generic function and in a constant evaluation.
-@test
-fn multi_value_call_forwarded_by_return() {
-    let mut b = h::ExitBatch::new();
+fn multi_value_call_forwarded_by_return_cases(b: &mut h::ExitBatch) {
     b.add(
         "return pair();",
         M"(fn pair(n: i32) (String, i32) { let mut s = String::new(); s.push_str("abc"); return (s, n); }
@@ -3540,12 +3528,15 @@ fn main() i32 {
 )",
         14,
     );
+}
+
+@test
+fn multi_value_call_forwarded_by_return() {
     h::expect_err_msg(
         "a forwarded result of another type",
         "fn pair() (i32, i64) { return (1, 2); }\nfn forward() (i32, i32) { return pair(); }\nfn main() i32 { let (a, b) = forward(); return a + b; }\n",
         "mismatched types: expected '(i32, i32)', found '(i32, i64)'",
     );
-    b.run();
 }
 
 // A by-value builtin method called through a reference receiver (`x.wrapping_sub(1)`, `x: &u32`)
@@ -3560,15 +3551,12 @@ fn constant_of_a_builtin_method_through_a_reference(b: &mut h::ExitBatch) {
 
 // A generic extend's constant a parallel seed task references is defined: the shard's demand reaches
 // the master (the fresh build of a program over std::math seeds in parallel).
-@test
-fn generic_extend_constant_from_a_parallel_seed() {
-    let mut b = h::ExitBatch::new();
+fn generic_extend_constant_from_a_parallel_seed(b: &mut h::ExitBatch) {
     b.add(
         "Quat::<f32>::LEN through std::math::all",
         "import std::math::all as *;\nfn main() i32 { return Quat::<f32>::LEN as i32 + vec3::LEN as i32; }\n",
         7,
     );
-    b.run();
 }
 
 // An array argument for a generic `[]T` parameter binds T from its elements, as the array coerces to
@@ -3748,23 +3736,13 @@ fn main() i32 {
 }
 
 // `to_int_unchecked` truncates as `as` does for every value that fits, as one C cast; it needs
-// `unsafe`, and in a constant NaN or a value that does not fit is an error.
+// `unsafe`, and in a constant NaN or a value that does not fit is an error (checked in `build_error_cases`).
 @test
 fn float_to_int_unchecked() {
-    h::expect_build_err(
+    h::expect_err_msg(
         "a call outside unsafe",
         "fn main() i32 { let x: f32 = 3.5; return x.to_int_unchecked::<i32>(); }\n",
         "calling an unsafe function requires an 'unsafe' block",
-    );
-    h::expect_build_err(
-        "a constant out of range",
-        "const E: u8 = unsafe 256.0f32.to_int_unchecked::<u8>();\nfn main() i32 { return E as i32; }\n",
-        "`to_int_unchecked` of NaN or of a value outside the integer type",
-    );
-    h::expect_build_err(
-        "a NaN constant",
-        "const F: i32 = unsafe (0.0f64 / 0.0).to_int_unchecked::<i32>();\nfn main() i32 { return F; }\n",
-        "`to_int_unchecked` of NaN or of a value outside the integer type",
     );
 }
 
@@ -3872,12 +3850,12 @@ fn main(args: Vector<str>) i32 {
 // stays an error.
 @test
 fn box_deref_place_writes() {
-    h::expect_build_err(
+    h::expect_err_msg(
         "an immutable binding",
         "fn main() i32 { let b = Box::new([1, 2]); *b = [3, 4]; return (*b)[0]; }\n",
         "cannot assign to this expression",
     );
-    h::expect_build_err(
+    h::expect_err_msg(
         "&mut of an immutable binding",
         "fn main() i32 { let b = Box::new([1, 2]); let r = &mut *b; r[0] = 5; return (*b)[0]; }\n",
         "cannot take '&mut' of an immutable binding",
@@ -3913,9 +3891,7 @@ fn main() i32 {
 // Constant evaluation reclaims a call's objects (its frame, argument copies and cells) when nothing older
 // holds one: a 32x32 product makes about 65 000 scalar calls through `Scalar` and stays within the
 // memory budget; a callee that grows a vector its caller holds keeps what it stores.
-@test
-fn constant_evaluation_reclaims_dead_call_objects() {
-    let mut b = h::ExitBatch::new();
+fn constant_evaluation_reclaims_dead_call_objects(b: &mut h::ExitBatch) {
     b.add(
         "a 32x32 product and 20 000 pushes through a callee in constants",
         M"(import std::math::scalar as *;
@@ -3923,7 +3899,6 @@ import std::math::vec as *;
 import std::math::mat as *;
 struct H {
     pub v: Vector<i64>,
-    b.run();
 }
 fn put(h: &mut H, n: i64) i64 {
     h.v.push(n);
@@ -5210,6 +5185,7 @@ fn pointer_order_across_objects(b: &mut h::ExitBatch) {
 
 // Operation OP (0 load, 1 store, 2 read-modify-write, 3 compare-exchange success, 4 compare-exchange
 // failure, 5 fence, 6 bool load, 7 compare-exchange with success order SO) with memory-order code MO.
+// When OP is unset, runs all 33 valid combinations in one invocation.
 const ATOMIC_ORDERS: str = M"(import atomic;
 import stdlib;
 
@@ -5217,9 +5193,7 @@ fn arg(name: str) i32 {
     return unsafe stdlib::atoi(stdlib::getenv(name));
 }
 
-fn main() i32 {
-    let op = arg("OP");
-    let mo = arg("MO");
+fn check(op: i32, mo: i32, so: i32) i32 {
     let mut x: i32 = 5;
     let b = false;
     if op == 0 {
@@ -5243,7 +5217,6 @@ fn main() i32 {
     } else if op == 6 {
         return unsafe atomic::load_bool(&b, mo) as i32;
     } else if op == 7 {
-        let so = arg("SO");
         let hit = unsafe atomic::cas_i32(&mut x, 5, 7, false, so, mo);
         let miss = unsafe atomic::cas_i32(&mut x, 5, 9, true, so, mo);
         if hit && !miss && x == 7 {
@@ -5251,6 +5224,32 @@ fn main() i32 {
         }
     }
     return 1;
+}
+
+fn main() i32 {
+    if unsafe stdlib::getenv("OP") == null {
+        let cases: [(i32, i32, i32); 33] = [
+            (0, 0, 0), (0, 1, 0), (0, 4, 0),
+            (1, 0, 0), (1, 2, 0), (1, 4, 0),
+            (2, 0, 0), (2, 1, 0), (2, 2, 0), (2, 3, 0), (2, 4, 0),
+            (3, 0, 0), (3, 1, 0), (3, 2, 0), (3, 3, 0), (3, 4, 0),
+            (4, 0, 0), (4, 1, 0), (4, 4, 0),
+            (5, 0, 0), (5, 1, 0), (5, 2, 0), (5, 3, 0), (5, 4, 0),
+            (6, 0, 0), (6, 1, 0), (6, 4, 0),
+            (7, 1, 0), (7, 1, 2), (7, 4, 0), (7, 4, 1), (7, 4, 2), (7, 4, 3),
+        ];
+        for i in 0..33usize {
+            let (op, mo, so) = cases[i];
+            if check(op, mo, so) != 0 {
+                return (i + 1) as i32;
+            }
+        }
+        return 0;
+    }
+    let op = arg("OP");
+    let mo = arg("MO");
+    let so = if op == 7 { arg("SO") } else { 0 };
+    return check(op, mo, so);
 }
 )";
 
@@ -5267,43 +5266,7 @@ fn atomic_memory_orders_are_checked() {
     let mut args = String::new();
     args.format_into("build \"{}/main.spc\" -o \"{}/bin\"", root, root);
     assert(p.run_raw(&args).ok());
-    // Per operation, its valid codes, then (OP=7) each failure order stronger than its success order:
-    // Relaxed + Acquire, Release + Acquire, and each weaker success with SeqCst.
-    let valid: []str = [
-        "OP=0 MO=0 ",
-        "OP=0 MO=1 ",
-        "OP=0 MO=4 ",
-        "OP=1 MO=0 ",
-        "OP=1 MO=2 ",
-        "OP=1 MO=4 ",
-        "OP=2 MO=0 ",
-        "OP=2 MO=1 ",
-        "OP=2 MO=2 ",
-        "OP=2 MO=3 ",
-        "OP=2 MO=4 ",
-        "OP=3 MO=0 ",
-        "OP=3 MO=1 ",
-        "OP=3 MO=2 ",
-        "OP=3 MO=3 ",
-        "OP=3 MO=4 ",
-        "OP=4 MO=0 ",
-        "OP=4 MO=1 ",
-        "OP=4 MO=4 ",
-        "OP=5 MO=0 ",
-        "OP=5 MO=1 ",
-        "OP=5 MO=2 ",
-        "OP=5 MO=3 ",
-        "OP=5 MO=4 ",
-        "OP=6 MO=0 ",
-        "OP=6 MO=1 ",
-        "OP=6 MO=4 ",
-        "OP=7 SO=0 MO=1 ",
-        "OP=7 SO=2 MO=1 ",
-        "OP=7 SO=0 MO=4 ",
-        "OP=7 SO=1 MO=4 ",
-        "OP=7 SO=2 MO=4 ",
-        "OP=7 SO=3 MO=4 ",
-    ];
+    assert_eq(p.run_bin(), 0);
     // The codes between 0 and 4 each operation cannot take, one past the end, and a negative one.
     let invalid: []str = [
         "OP=0 MO=2 ",
@@ -5329,9 +5292,6 @@ fn atomic_memory_orders_are_checked() {
         "OP=6 MO=5 ",
         "OP=6 MO=-1 ",
     ];
-    for i in 0..valid.len() {
-        assert(p.run_bin_env(valid[i]).ok());
-    }
     for i in 0..invalid.len() {
         let r = p.run_bin_env(invalid[i]);
         assert(r.exit != 0 && r.out_shows("invalid memory order"));
@@ -5553,6 +5513,10 @@ fn exit_cases_00() {
     escaped_names_stay_distinct(&mut b);
     inlined_callee_keeps_its_guarded_drop(&mut b);
     enum_payloads_rebuilt(&mut b);
+    qualified_name_spells_each_instance(&mut b);
+    qualified_name_of_self_in_a_called_method(&mut b);
+    zeroable_std_containers(&mut b);
+    closures_in_generic_fns_cases(&mut b);
     b.run();
 }
 
@@ -5569,6 +5533,9 @@ fn exit_cases_01() {
     local_constants_of_one_name(&mut b);
     compile_time_layout_and_zero_sized_maps(&mut b);
     constant_references_address_items(&mut b);
+    free_temporary_field_read_cases(&mut b);
+    inline_asm_cases(&mut b);
+    tuple_structs_byte_strings_and_slice_for(&mut b);
     b.run();
 }
 
@@ -5585,6 +5552,9 @@ fn exit_cases_02() {
     static_slice_result(&mut b);
     question_moves_a_free_payload(&mut b);
     for_over_array_literal(&mut b);
+    own_eq_requires_own_hash_into_cases(&mut b);
+    assert_eq_reads_a_call_result_once(&mut b);
+    instance_static_assert_calls_a_function_cases(&mut b);
     b.run();
 }
 
@@ -5604,6 +5574,8 @@ fn exit_cases_03() {
     flagged_drop_keeps_array_local_names(&mut b);
     array_parameter_element_is_complete_in_prototype_header(&mut b);
     pointer_to_array_of_enclosing_aggregate(&mut b);
+    multi_value_call_forwarded_by_return_cases(&mut b);
+    generic_extend_constant_from_a_parallel_seed(&mut b);
     b.run();
 }
 
@@ -5624,6 +5596,8 @@ fn exit_cases_04() {
     constant_through_a_bound_picks_the_instance_extend(&mut b);
     constant_through_a_cancellation_check(&mut b);
     operator_takes_its_interface_method(&mut b);
+    constant_evaluation_reclaims_dead_call_objects(&mut b);
+    release_runtime_debug_cases(&mut b);
     b.run();
 }
 
@@ -6222,6 +6196,21 @@ fn exit_cases_09() {
     literal_spellings_reach_a_c_parameter(&mut b);
     loop_condition_temporaries_drop_per_evaluation(&mut b);
     rare_paths_set_the_frame_up(&mut b);
+    matchertext(&mut b);
+    generic_enum_constants_cases(&mut b);
+    results_spelled_around_the_declarator_cases(&mut b);
+    payload_enum_discriminants(&mut b);
+    non_ascii_char_literals(&mut b);
+    structs_and_methods(&mut b);
+    const_generics(&mut b);
+    generic_type_aliases(&mut b);
+    mut_match_binding(&mut b);
+    array_repeat_literal(&mut b);
+    array_repeat_symbolic_count(&mut b);
+    literals_compute_at_their_declared_width(&mut b);
+    wide_literals_and_negated_constants(&mut b);
+    designated_array_literal_short_tail(&mut b);
+    array_of_pointers_and_functions(&mut b);
     b.run();
 }
 
@@ -6303,27 +6292,6 @@ fn boxed_zero_sized_dyn_values_drop_without_freeing(b: &mut h::ExitBatch) {
 @test
 fn exit_cases_10() {
     let mut b = h::ExitBatch::new();
-    matchertext(&mut b);
-    generic_enum_constants_cases(&mut b);
-    results_spelled_around_the_declarator_cases(&mut b);
-    payload_enum_discriminants(&mut b);
-    non_ascii_char_literals(&mut b);
-    structs_and_methods(&mut b);
-    const_generics(&mut b);
-    generic_type_aliases(&mut b);
-    mut_match_binding(&mut b);
-    array_repeat_literal(&mut b);
-    array_repeat_symbolic_count(&mut b);
-    literals_compute_at_their_declared_width(&mut b);
-    wide_literals_and_negated_constants(&mut b);
-    designated_array_literal_short_tail(&mut b);
-    array_of_pointers_and_functions(&mut b);
-    b.run();
-}
-
-@test
-fn exit_cases_11() {
-    let mut b = h::ExitBatch::new();
     closure_declared_return_type_resolves(&mut b);
     array_field_coerces_to_slice(&mut b);
     array_coerces_to_slice_everywhere(&mut b);
@@ -6339,22 +6307,6 @@ fn exit_cases_11() {
     scalar_instance_drops_nothing_cases(&mut b);
     leak_tracker_reports_over_aligned_blocks(&mut b);
     panic_parts_joins_its_message_cases(&mut b);
-    b.run();
-}
-
-// The iterable is a range stored in a binding, not a literal `a..b` in the loop header: this takes the
-// range-value lowering rather than the fast literal-range path.
-fn for_over_a_range_value(b: &mut h::ExitBatch) {
-    b.add(
-        "a for over a range value",
-        "fn main() i32 {\n    let r = 0..10;\n    let mut s = 0;\n    for i in r {\n        s += i;\n    }\n    return s - 45;\n}\n",
-        0,
-    );
-}
-
-@test
-fn exit_cases_12() {
-    let mut b = h::ExitBatch::new();
     a_program_interface_named_free_is_not_the_marker(&mut b);
     box_reaches_a_generic_reference_param_unchanged(&mut b);
     derive_takes_lifetime_parameters(&mut b);
@@ -6376,16 +6328,22 @@ fn exit_cases_12() {
     b.run();
 }
 
-// Call results the targets return in registers, copied as their words (`lir::lower::Lower::word_result`),
-// keep every byte in both profiles: two words, an `i128`, a word and a half (12 bytes), a narrow struct
-// with padding, a pointer and a length; and one whose word is of 3 bytes, copied as memory. Each call's
-// result outlives the next call's.
-@test
-fn register_results_keep_their_words() {
-    let p = cli::proj_new();
-    p.mkfile(
-        "main.spc",
-        M"(struct Two {
+// The iterable is a range stored in a binding, not a literal `a..b` in the loop header: this takes the
+// range-value lowering rather than the fast literal-range path.
+fn for_over_a_range_value(b: &mut h::ExitBatch) {
+    b.add(
+        "a for over a range value",
+        "fn main() i32 {\n    let r = 0..10;\n    let mut s = 0;\n    for i in r {\n        s += i;\n    }\n    return s - 45;\n}\n",
+        0,
+    );
+}
+
+// Batched release-profile runtime tests:
+// 1. Register-returned call results keep their words (`word_result`).
+// 2. Converted call results (`as`, implicit widening) keep their callee symbol.
+// 3. A loop filling a local array before a rare call sets up the frame before the loop.
+// 4. A countdown loop reading its stepped counter keeps its values when vectorized.
+const RELEASE_RUNTIME_CASES: str<'static> = M"(struct Two {
     a: u64,
     b: u64,
 }
@@ -6406,45 +6364,46 @@ struct Odd {
 }
 
 @noinline
-fn two(k: u64) Two {
+fn rr_two(k: u64) Two {
     return Two { a: k * 3, b: ~k };
 }
 
 @noinline
-fn wide(k: i64) i128 {
+fn rr_wide(k: i64) i128 {
     let x: i128 = k;
     return x << 64 | x * 3;
 }
 
 @noinline
-fn tri(k: u32) Tri {
+fn rr_tri(k: u32) Tri {
     return Tri { a: k, b: k ^ 0xA5A5A5A5, c: k * 7 };
 }
 
 @noinline
-fn pad(k: u16) Pad {
+fn rr_pad(k: u16) Pad {
     return Pad { a: k + 1, b: k as u8 ^ 0x5A };
 }
 
 @noinline
-fn odd(k: u8) Odd {
+fn rr_odd(k: u8) Odd {
     return Odd { a: [k, k + 1, k + 2] };
 }
 
 @noinline
-fn text(s: str) str {
+fn rr_text(s: str) str {
     return s.slice(1, s.len());
 }
 
-fn main() i32 {
+@noinline
+fn run_register_results() i32 {
     let mut bad: i32 = 0;
     for k in 1..40u64 {
-        let x = two(k);
-        let w = wide(k as i64);
-        let t = tri(k as u32);
-        let q = pad(k as u16);
-        let o = odd(k as u8);
-        let s = text("hello");
+        let x = rr_two(k);
+        let w = rr_wide(k as i64);
+        let t = rr_tri(k as u32);
+        let q = rr_pad(k as u16);
+        let o = rr_odd(k as u8);
+        let s = rr_text("hello");
         bad |= (x.a != k * 3 || x.b != ~k) as i32;
         bad |= ((w >> 64) as i64 != k as i64 || w as i64 != 3 * k as i64) as i32 << 1;
         bad |= (t.a != k as u32 || t.b != (k as u32 ^ 0xA5A5A5A5) || t.c != k as u32 * 7) as i32 << 2;
@@ -6454,63 +6413,29 @@ fn main() i32 {
     }
     return bad;
 }
-)",
-    );
-    for prof in ["debug", "release"] {
-        let r = cli::superc_in(p.dir(), format("build --profile={} main.spc -o bin", prof).as_str());
-        if !r.ok() {
-            r.show();
-        }
-        assert(r.ok(), prof);
-        assert_eq(p.run_bin(), 0);
-    }
-}
 
-// A conversion of a call's result (`as`, an implicit widening into a parameter or a `let`) records nothing at
-// the call: the call to the non-generic function keeps its own symbol, and its body, released after
-// lowering, lowers once.
-@test
-fn a_converted_call_result_keeps_its_callee() {
-    let p = cli::proj_new();
-    p.mkfile(
-        "main.spc",
-        M"(fn g(a: u128) u128 {
+fn conv_g(a: u128) u128 {
     return a >> 2;
 }
 
-fn h(x: u256) bool {
+fn conv_h(x: u256) bool {
     return x == 2;
 }
 
-fn main() i32 {
-    let x = g(9) as i128;
-    let y: u256 = g(10);
-    return (x == 2 && y == 2 && h(g(11))) as i32 - 1;
-}
-)",
-    );
-    for prof in ["debug", "release"] {
-        let r = cli::superc_in(p.dir(), format("build --profile={} main.spc -o bin", prof).as_str());
-        if !r.ok() {
-            r.show();
-        }
-        assert(r.ok(), prof);
-        assert_eq(p.run_bin(), 0);
-    }
+@noinline
+fn run_converted_result() i32 {
+    let x = conv_g(9) as i128;
+    let y: u256 = conv_g(10);
+    return (x == 2 && y == 2 && conv_h(conv_g(11))) as i32 - 1;
 }
 
-// A release build of a body that fills a local array in a loop before its first call, with a call in a
-// rare block after it: the loop's indexed address reads the stack pointer, so the frame is set up before
-// the loop (arm64 shrink-wrapping set it up at the call, and the loop wrote above the frame).
-@test
-fn a_loop_fills_a_local_array_inside_the_frame() {
-    let src = M"(const fn view<'a, T>(p: *const T, n: usize) []'a T {
+const fn frame_view<'a, T>(p: *const T, n: usize) []'a T {
     return unsafe Slice::<T> { ptr: p, len: n };
 }
 
 @noinline
-const fn sum(xp: *const i32, n: usize) i32 {
-    let x = view(xp, n);
+const fn frame_sum(xp: *const i32, n: usize) i32 {
+    let x = frame_view(xp, n);
     let mut s: i32 = 0;
     let mut i: usize = 0;
     while i < n {
@@ -6520,28 +6445,19 @@ const fn sum(xp: *const i32, n: usize) i32 {
     return s;
 }
 
-fn main() i32 {
+@noinline
+fn run_local_array_frame() i32 {
     let xs = [1i32; 100];
-    let a = sum(&xs[0], 100);
+    let a = frame_sum(&xs[0], 100);
     let mut v = Vector::<i32>::new();
     for _ in 0..100usize {
         v.push(1);
     }
-    let b = sum(v.as_ptr(), 100);
+    let b = frame_sum(v.as_ptr(), 100);
     return (a != 100) as i32 + 2 * (b != 100) as i32;
 }
-)";
-    let r = h::diff_build(src, ["--profile=release"]);
-    assert(r.built, r.diag.as_str());
-    assert_eq(h::diff_run(&r, "").exit, 0);
-}
 
-// A release build of a loop that counts down and reads its stepped counter as a value: the vector loop
-// makes its lanes from the counter, so it does not count its steps down from their sum (it did, and the
-// lanes held that count: 14 for 100 passes, not 7).
-@test
-fn a_loop_that_counts_down_and_reads_its_stepped_counter_keeps_its_values() {
-    let src = M"(@noinline
+@noinline
 fn down_count(n: usize, k: u8) usize {
     let mut c: usize = 0;
     let mut i = n;
@@ -6552,9 +6468,8 @@ fn down_count(n: usize, k: u8) usize {
     return c;
 }
 
-fn main(args: Vector<str>) i32 {
-    // No argument count reaches a million: the lengths are not constants of the build.
-    let z = args.len() >> 20;
+@noinline
+fn run_down_count(z: usize) i32 {
     let mut bad = 0;
     for n in [0usize, 1, 31, 32, 33, 40, 100, 300] {
         // The values of `i as u8` under 7: those under `min(n, 7)`, and 7 more past 262.
@@ -6565,8 +6480,23 @@ fn main(args: Vector<str>) i32 {
     }
     return bad;
 }
+
+fn main(args: Vector<str>) i32 {
+    let mut bad = run_register_results();
+    bad |= run_converted_result() << 6;
+    bad |= run_local_array_frame() << 8;
+    bad |= run_down_count(args.len() >> 20) << 10;
+    return bad;
+}
 )";
-    let r = h::diff_build(src, ["--profile=release"]);
+
+fn release_runtime_debug_cases(b: &mut h::ExitBatch) {
+    b.add("register results, converted calls, frame setup, countdown (debug)", RELEASE_RUNTIME_CASES, 0);
+}
+
+@test
+fn release_runtime_cases() {
+    let r = h::diff_build(RELEASE_RUNTIME_CASES, ["--profile=release"]);
     assert(r.built, r.diag.as_str());
     assert_eq(h::diff_run(&r, "").exit, 0);
 }

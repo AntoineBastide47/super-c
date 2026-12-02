@@ -31,16 +31,6 @@ fn near_mat<T: Float, const C: usize, const R: usize>(a: Mat<T, C, R>, b: Mat<T,
     return true;
 }
 
-// Every component of `a` strictly within `eps` of `b`.
-fn eps_near<T: Float, const N: usize>(a: Vec<T, N>, b: Vec<T, N>, eps: T) bool {
-    for i in 0..N {
-        if !(a[i] - b[i]).abs().less(eps) {
-            return false;
-        }
-    }
-    return true;
-}
-
 const TRANSLATED: mat4 = translate(mat4::identity(), vec3::new(1.0, 2.0, 3.0));
 const SCALED: dmat4 = scale(dmat4::identity(), dvec3::new(2.0, 3.0, 4.0));
 const ROW1: vec3 = row(mat3::new(1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0), 1);
@@ -145,226 +135,90 @@ fn shearing() {
     }
 }
 
-@test
-fn mat2x2_row_set() {
-    let mut m = mat2x2::identity();
-    m = set_row(m, 0, vec2::new(0.0, 1.0));
-    m = set_row(m, 1, vec2::new(4.0, 5.0));
-    assert(near(row(m, 0), vec2::new(0.0, 1.0), epsilon::<f32>()));
-    assert(near(row(m, 1), vec2::new(4.0, 5.0), epsilon::<f32>()));
-}
-
-@test
-fn mat2x2_col_set() {
-    let mut m = mat2x2::identity();
-    m = set_column(m, 0, vec2::new(0.0, 1.0));
-    m = set_column(m, 1, vec2::new(4.0, 5.0));
-    assert(near(column(m, 0), vec2::new(0.0, 1.0), epsilon::<f32>()));
-    assert(near(column(m, 1), vec2::new(4.0, 5.0), epsilon::<f32>()));
-}
-
-@test
-fn mat2x3_row_set() {
-    let mut m = mat2x3::identity();
-    m = set_row(m, 0, vec2::new(0.0, 1.0));
-    m = set_row(m, 1, vec2::new(4.0, 5.0));
-    m = set_row(m, 2, vec2::new(8.0, 9.0));
-    assert(near(row(m, 0), vec2::new(0.0, 1.0), epsilon::<f32>()));
-    assert(near(row(m, 1), vec2::new(4.0, 5.0), epsilon::<f32>()));
-    assert(near(row(m, 2), vec2::new(8.0, 9.0), epsilon::<f32>()));
-}
-
-@test
-fn mat2x3_col_set() {
-    let mut m = mat2x3::identity();
-    m = set_column(m, 0, vec3::new(0.0, 1.0, 2.0));
-    m = set_column(m, 1, vec3::new(4.0, 5.0, 6.0));
-    assert(near(column(m, 0), vec3::new(0.0, 1.0, 2.0), epsilon::<f32>()));
-    assert(near(column(m, 1), vec3::new(4.0, 5.0, 6.0), epsilon::<f32>()));
-}
-
-@test
-fn mat2x4_row_set() {
-    let mut m = mat2x4::identity();
-    m = set_row(m, 0, vec2::new(0.0, 1.0));
-    m = set_row(m, 1, vec2::new(4.0, 5.0));
-    m = set_row(m, 2, vec2::new(8.0, 9.0));
-    m = set_row(m, 3, vec2::new(12.0, 13.0));
-    assert(near(row(m, 0), vec2::new(0.0, 1.0), epsilon::<f32>()));
-    assert(near(row(m, 1), vec2::new(4.0, 5.0), epsilon::<f32>()));
-    assert(near(row(m, 2), vec2::new(8.0, 9.0), epsilon::<f32>()));
-    assert(near(row(m, 3), vec2::new(12.0, 13.0), epsilon::<f32>()));
-}
-
-@test
-fn mat2x4_col_set() {
-    let mut m = mat2x4::identity();
-    m = set_column(m, 0, vec4::new(0.0, 1.0, 2.0, 3.0));
-    m = set_column(m, 1, vec4::new(4.0, 5.0, 6.0, 7.0));
-    assert(near(column(m, 0), vec4::new(0.0, 1.0, 2.0, 3.0), epsilon::<f32>()));
-    assert(near(column(m, 1), vec4::new(4.0, 5.0, 6.0, 7.0), epsilon::<f32>()));
-}
-
-@test
-fn mat3x2_row_set() {
-    let mut m = mat3x2::identity();
-    m = set_row(m, 0, vec3::new(0.0, 1.0, 2.0));
-    m = set_row(m, 1, vec3::new(4.0, 5.0, 6.0));
-    assert(near(row(m, 0), vec3::new(0.0, 1.0, 2.0), epsilon::<f32>()));
-    assert(near(row(m, 1), vec3::new(4.0, 5.0, 6.0), epsilon::<f32>()));
-}
-
-@test
-fn mat3x2_col_set() {
-    let mut m = mat3x2::identity();
-    m = set_column(m, 0, vec2::new(0.0, 1.0));
-    m = set_column(m, 1, vec2::new(4.0, 5.0));
-    m = set_column(m, 2, vec2::new(8.0, 9.0));
-    assert(near(column(m, 0), vec2::new(0.0, 1.0), epsilon::<f32>()));
-    assert(near(column(m, 1), vec2::new(4.0, 5.0), epsilon::<f32>()));
-    assert(near(column(m, 2), vec2::new(8.0, 9.0), epsilon::<f32>()));
-}
-
-@test
-fn mat3x3_row_set() {
-    let mut m = mat3x3::identity();
-    m = set_row(m, 0, vec3::new(0.0, 1.0, 2.0));
-    m = set_row(m, 1, vec3::new(4.0, 5.0, 6.0));
-    m = set_row(m, 2, vec3::new(8.0, 9.0, 10.0));
-    assert(near(row(m, 0), vec3::new(0.0, 1.0, 2.0), epsilon::<f32>()));
-    assert(near(row(m, 1), vec3::new(4.0, 5.0, 6.0), epsilon::<f32>()));
-    assert(near(row(m, 2), vec3::new(8.0, 9.0, 10.0), epsilon::<f32>()));
-}
-
-@test
-fn mat3x3_col_set() {
-    let mut m = mat3x3::identity();
-    m = set_column(m, 0, vec3::new(0.0, 1.0, 2.0));
-    m = set_column(m, 1, vec3::new(4.0, 5.0, 6.0));
-    m = set_column(m, 2, vec3::new(8.0, 9.0, 10.0));
-    assert(near(column(m, 0), vec3::new(0.0, 1.0, 2.0), epsilon::<f32>()));
-    assert(near(column(m, 1), vec3::new(4.0, 5.0, 6.0), epsilon::<f32>()));
-    assert(near(column(m, 2), vec3::new(8.0, 9.0, 10.0), epsilon::<f32>()));
-}
-
-@test
-fn mat3x4_row_set() {
-    let mut m = mat3x4::identity();
-    m = set_row(m, 0, vec3::new(0.0, 1.0, 2.0));
-    m = set_row(m, 1, vec3::new(4.0, 5.0, 6.0));
-    m = set_row(m, 2, vec3::new(8.0, 9.0, 10.0));
-    m = set_row(m, 3, vec3::new(12.0, 13.0, 14.0));
-    assert(near(row(m, 0), vec3::new(0.0, 1.0, 2.0), epsilon::<f32>()));
-    assert(near(row(m, 1), vec3::new(4.0, 5.0, 6.0), epsilon::<f32>()));
-    assert(near(row(m, 2), vec3::new(8.0, 9.0, 10.0), epsilon::<f32>()));
-    assert(near(row(m, 3), vec3::new(12.0, 13.0, 14.0), epsilon::<f32>()));
-}
-
-@test
-fn mat3x4_col_set() {
-    let mut m = mat3x4::identity();
-    m = set_column(m, 0, vec4::new(0.0, 1.0, 2.0, 3.0));
-    m = set_column(m, 1, vec4::new(4.0, 5.0, 6.0, 7.0));
-    m = set_column(m, 2, vec4::new(8.0, 9.0, 10.0, 11.0));
-    assert(near(column(m, 0), vec4::new(0.0, 1.0, 2.0, 3.0), epsilon::<f32>()));
-    assert(near(column(m, 1), vec4::new(4.0, 5.0, 6.0, 7.0), epsilon::<f32>()));
-    assert(near(column(m, 2), vec4::new(8.0, 9.0, 10.0, 11.0), epsilon::<f32>()));
-}
-
-@test
-fn mat4x2_row_set() {
-    let mut m = mat4x2::identity();
-    m = set_row(m, 0, vec4::new(0.0, 1.0, 2.0, 3.0));
-    m = set_row(m, 1, vec4::new(4.0, 5.0, 6.0, 7.0));
-    assert(near(row(m, 0), vec4::new(0.0, 1.0, 2.0, 3.0), epsilon::<f32>()));
-    assert(near(row(m, 1), vec4::new(4.0, 5.0, 6.0, 7.0), epsilon::<f32>()));
-}
-
-@test
-fn mat4x2_col_set() {
-    let mut m = mat4x2::identity();
-    m = set_column(m, 0, vec2::new(0.0, 1.0));
-    m = set_column(m, 1, vec2::new(4.0, 5.0));
-    m = set_column(m, 2, vec2::new(8.0, 9.0));
-    m = set_column(m, 3, vec2::new(12.0, 13.0));
-    assert(near(column(m, 0), vec2::new(0.0, 1.0), epsilon::<f32>()));
-    assert(near(column(m, 1), vec2::new(4.0, 5.0), epsilon::<f32>()));
-    assert(near(column(m, 2), vec2::new(8.0, 9.0), epsilon::<f32>()));
-    assert(near(column(m, 3), vec2::new(12.0, 13.0), epsilon::<f32>()));
-}
-
-@test
-fn mat4x3_row_set() {
-    let mut m = mat4x3::identity();
-    m = set_row(m, 0, vec4::new(0.0, 1.0, 2.0, 3.0));
-    m = set_row(m, 1, vec4::new(4.0, 5.0, 6.0, 7.0));
-    m = set_row(m, 2, vec4::new(8.0, 9.0, 10.0, 11.0));
-    assert(near(row(m, 0), vec4::new(0.0, 1.0, 2.0, 3.0), epsilon::<f32>()));
-    assert(near(row(m, 1), vec4::new(4.0, 5.0, 6.0, 7.0), epsilon::<f32>()));
-    assert(near(row(m, 2), vec4::new(8.0, 9.0, 10.0, 11.0), epsilon::<f32>()));
-}
-
-@test
-fn mat4x3_col_set() {
-    let mut m = mat4x3::identity();
-    m = set_column(m, 0, vec3::new(0.0, 1.0, 2.0));
-    m = set_column(m, 1, vec3::new(4.0, 5.0, 6.0));
-    m = set_column(m, 2, vec3::new(8.0, 9.0, 10.0));
-    m = set_column(m, 3, vec3::new(12.0, 13.0, 14.0));
-    assert(near(column(m, 0), vec3::new(0.0, 1.0, 2.0), epsilon::<f32>()));
-    assert(near(column(m, 1), vec3::new(4.0, 5.0, 6.0), epsilon::<f32>()));
-    assert(near(column(m, 2), vec3::new(8.0, 9.0, 10.0), epsilon::<f32>()));
-    assert(near(column(m, 3), vec3::new(12.0, 13.0, 14.0), epsilon::<f32>()));
-}
-
-@test
-fn mat4x4_row_set() {
-    let mut m = mat4::identity();
-    m = set_row(m, 0, vec4::new(0.0, 1.0, 2.0, 3.0));
-    m = set_row(m, 1, vec4::new(4.0, 5.0, 6.0, 7.0));
-    m = set_row(m, 2, vec4::new(8.0, 9.0, 10.0, 11.0));
-    m = set_row(m, 3, vec4::new(12.0, 13.0, 14.0, 15.0));
-    assert(near(row(m, 0), vec4::new(0.0, 1.0, 2.0, 3.0), epsilon::<f32>()));
-    assert(near(row(m, 1), vec4::new(4.0, 5.0, 6.0, 7.0), epsilon::<f32>()));
-    assert(near(row(m, 2), vec4::new(8.0, 9.0, 10.0, 11.0), epsilon::<f32>()));
-    assert(near(row(m, 3), vec4::new(12.0, 13.0, 14.0, 15.0), epsilon::<f32>()));
-}
-
-@test
-fn mat4x4_col_set() {
-    let mut m = mat4::identity();
-    m = set_column(m, 0, vec4::new(0.0, 1.0, 2.0, 3.0));
-    m = set_column(m, 1, vec4::new(4.0, 5.0, 6.0, 7.0));
-    m = set_column(m, 2, vec4::new(8.0, 9.0, 10.0, 11.0));
-    m = set_column(m, 3, vec4::new(12.0, 13.0, 14.0, 15.0));
-    assert(near(column(m, 0), vec4::new(0.0, 1.0, 2.0, 3.0), epsilon::<f32>()));
-    assert(near(column(m, 1), vec4::new(4.0, 5.0, 6.0, 7.0), epsilon::<f32>()));
-    assert(near(column(m, 2), vec4::new(8.0, 9.0, 10.0, 11.0), epsilon::<f32>()));
-    assert(near(column(m, 3), vec4::new(12.0, 13.0, 14.0, 15.0), epsilon::<f32>()));
-}
-
-@test
-fn affine() {
-    {
-        let m = mat3::new(2.0, 0.0, 0.0, 0.0, 2.0, 0.0, 0.0, 0.0, 1.0);
-        let a = affine_inverse(m);
-        let i = inverse(m);
-        let r = affine_inverse(a);
-        for k in 0..mat3::LEN {
-            assert(eps_near(m[k], r[k], 0.01));
-            assert(eps_near(a[k], i[k], 0.01));
+fn distinct_mat<const C: usize, const R: usize>() Mat<f32, C, R> {
+    let mut m = Mat::<f32, C, R>::zero();
+    for c in 0..C {
+        for r in 0..R {
+            m[c][r] = (c * 10 + r + 1) as f32;
         }
     }
-    {
-        let m = mat4::new(2.0, 0.0, 0.0, 0.0, 0.0, 2.0, 0.0, 0.0, 0.0, 0.0, 2.0, 0.0, 0.0, 0.0, 0.0, 1.0);
-        let a = affine_inverse(m);
-        let i = inverse(m);
-        let r = affine_inverse(a);
-        for k in 0..mat4::LEN {
-            assert(eps_near(m[k], r[k], 0.01));
-            assert(eps_near(a[k], i[k], 0.01));
+    return m;
+}
+
+fn check_row_get_set<const C: usize, const R: usize>() {
+    let m = distinct_mat::<C, R>();
+    for r in 0..R {
+        let got = row(m, r);
+        for c in 0..C {
+            assert_eq(got[c], m[c][r]);
         }
+        let mut repl = Vec::<f32, C>::zero();
+        for c in 0..C {
+            repl[c] = (100 + r * 10 + c) as f32;
+        }
+        let m2 = set_row(m, r, repl);
+        for c in 0..C {
+            for r2 in 0..R {
+                if r2 == r {
+                    assert_eq(m2[c][r2], repl[c]);
+                } else {
+                    assert_eq(m2[c][r2], m[c][r2]);
+                }
+            }
+        }
+        assert_eq(row(m2, r), repl);
     }
+}
+
+fn check_column_get_set<const C: usize, const R: usize>() {
+    let m = distinct_mat::<C, R>();
+    for c in 0..C {
+        let got = column(m, c);
+        for r in 0..R {
+            assert_eq(got[r], m[c][r]);
+        }
+        let mut repl = Vec::<f32, R>::zero();
+        for r in 0..R {
+            repl[r] = (200 + c * 10 + r) as f32;
+        }
+        let m2 = set_column(m, c, repl);
+        for c2 in 0..C {
+            for r in 0..R {
+                if c2 == c {
+                    assert_eq(m2[c2][r], repl[r]);
+                } else {
+                    assert_eq(m2[c2][r], m[c2][r]);
+                }
+            }
+        }
+        assert_eq(column(m2, c), repl);
+    }
+}
+
+@test
+fn row_get_set_all_shapes() {
+    check_row_get_set::<2, 2>();
+    check_row_get_set::<2, 3>();
+    check_row_get_set::<2, 4>();
+    check_row_get_set::<3, 2>();
+    check_row_get_set::<3, 3>();
+    check_row_get_set::<3, 4>();
+    check_row_get_set::<4, 2>();
+    check_row_get_set::<4, 3>();
+    check_row_get_set::<4, 4>();
+}
+
+@test
+fn column_get_set_all_shapes() {
+    check_column_get_set::<2, 2>();
+    check_column_get_set::<2, 3>();
+    check_column_get_set::<2, 4>();
+    check_column_get_set::<3, 2>();
+    check_column_get_set::<3, 3>();
+    check_column_get_set::<3, 4>();
+    check_column_get_set::<4, 2>();
+    check_column_get_set::<4, 3>();
+    check_column_get_set::<4, 4>();
 }
 
 @test
@@ -509,11 +363,10 @@ fn axis_angle_round_trip<T: Float>(axis_true: Vec<T, 3>, angle_true: T) bool {
 @test
 fn axis_angle2() {
     let pi = pi::<f32>();
-    let cases: [(vec3, f32); 17] = [
+    let cases: [(vec3, f32); 16] = [
         (vec3::new(0.0, 1.0, 0.0), 0.0),
         (vec3::new(0.358, 0.0716, 0.9309), 0.00001),
         (vec3::new(1.0, 0.0, 0.0), 0.0001),
-        (vec3::new(0.0, 0.0, 1.0), 0.001),
         (vec3::new(0.0, 0.0, 1.0), 0.001),
         (vec3::new(0.0, 1.0, 0.0), 0.005),
         (vec3::new(0.0, 0.0, 1.0), 0.005),

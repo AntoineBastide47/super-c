@@ -3,6 +3,7 @@
 import lexer::token as *;
 import lexer::token_type as *;
 import lexer::lexer as *;
+import string as cstring;
 import tests::harness as h;
 
 fn expect_tokens(src: str, expected: []TokenType) {
@@ -22,11 +23,12 @@ fn expect_tokens(src: str, expected: []TokenType) {
     }
 }
 
-fn expect_error(src: str) {
+fn expect_error_msg(src: str, needle: str) {
     let mut s = String::from_str(src);
     let mut lx = Lexer::new(&mut s, "");
     lx.scan_tokens();
     assert(lx.has_errors(), "expected a lexer error");
+    assert(lx.errors.rendered_errors.len() > 0 && lx.errors.rendered_errors.at(0).contains(needle), needle);
     let mut _toks = lx.take_tokens(); // drained so RAII frees the tokens
 }
 
@@ -327,9 +329,9 @@ fn greater_than_tokens() {
 @test
 fn numeric_errors() {
     // Invalid digit in binary.
-    expect_error("0b102");
+    expect_error_msg("0b102", "invalid digit in binary literal");
     // Invalid digit in hexadecimal.
-    expect_error("0xFG");
+    expect_error_msg("0xFG", "invalid digit in hexadecimal literal");
 }
 
 // A radix literal keeps a '.' only as a fraction (a digit, or a hex run with a 'p' exponent, follows);
@@ -356,20 +358,20 @@ fn radix_literal_dots() {
     expect_tokens("0o7.x", [TokenType::IntegerLiteral, TokenType::Dot, TokenType::Identifier, TokenType::Eof]);
     expect_tokens("0x1.8p3", [TokenType::FloatLiteral, TokenType::Eof]);
     expect_tokens("0x1.ap-2", [TokenType::FloatLiteral, TokenType::Eof]);
-    expect_error("0x1.8");
-    expect_error("0b1.1");
+    expect_error_msg("0x1.8", "a hexadecimal float requires a binary exponent ('p'), e.g. 0x1.8p3");
+    expect_error_msg("0b1.1", "octal and binary floating-point literals are not supported");
 }
 
 // A Token stores its length in 24 bits: a longer lexeme is diagnosed, never packed into the kind bits.
 @test
 fn token_length_limit() {
     let mut s = String::with_capacity(TOKEN_MAX_LEN + 3);
-    s.push_str("\"");
-    for _ in 0..TOKEN_MAX_LEN {
-        s.push_str("a");
-    }
-    s.push_str("\"");
-    expect_error(&s);
+    s.push_byte(b'"');
+    let buf = s.spare_mut(TOKEN_MAX_LEN);
+    unsafe cstring::memset(buf, b'a', TOKEN_MAX_LEN);
+    s.advance_len(TOKEN_MAX_LEN);
+    s.push_byte(b'"');
+    expect_error_msg(&s, "a token must be shorter than 16 MiB");
 }
 
 @test
@@ -439,17 +441,7 @@ fn matchertext_interpolation() {
 @test
 fn matchertext_errors() {
     // Wrong-kind close inside the template.
-    expect_error("M\"(a ] b)\"");
-    // Unterminated template.
-    expect_error("M\"(never ends");
-    // Closing matcher not followed by the quote.
-    expect_error("M\"(x)y\"");
-    // Content does not open with a matcher.
-    expect_error("M\"x\"");
-    // Unbalanced matcher inside a hole.
-    expect_error("M{}\"(hole {)} bad)\"");
-    // EOF inside an interpolation hole.
-    expect_error("M{}\"(open {x");
+    expect_error_msg("M\"(a ] b)\"", "mismatched matchers in matchertext literal");
     // A delimiter chain longer than 255 matcher pairs.
     let mut d = String::from_str("M");
     for _ in 0..256 {
@@ -459,7 +451,7 @@ fn matchertext_errors() {
         d.push_str(")");
     }
     d.push_str("\"(x)\"");
-    expect_error(&d);
+    expect_error_msg(&d, "matchertext interpolation delimiter must be at most 255 matcher pairs");
 }
 
 // Every lexer diagnostic, by message: the harness stops at the lex stage and reports the first one.

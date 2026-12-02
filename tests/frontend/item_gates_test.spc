@@ -10,9 +10,6 @@ import tests::cli_harness as cli;
 // code names them, and the `@used` static carries C `used`.
 @test
 fn used_and_exported_data_is_defined() {
-    if !cli::has_cc() {
-        return; // the C compiler builds it
-    }
     let p = cli::proj_new();
     p.mkfile(
         "main.spc",
@@ -40,6 +37,9 @@ fn main() i32 {
     assert(p.gen_has("main__inst.c", "int32_t sc_shared = 40;"), "the exported static is defined");
     assert(p.gen_has("main__inst.c", "uint32_t sc_limit = 2;"), "the exported constant is defined");
     assert(p.gen_has("main__inst.c", "__attribute__((used)) int32_t KEPT = 5;"), "the used static is defined and kept");
+    if !cli::has_cc() {
+        return; // the C compiler links and runs it
+    }
     // `reader.c`, the C library beside the program, compiles apart and links with the tree.
     let cc = p.cc_build_with(format("-I\"{}\"", p.dir()).as_str(), "reader.c");
     assert(cc.ok(), "the tree and the C reader compile and link");
@@ -54,19 +54,19 @@ fn member_gates_filter_members(b: &mut h::ExitBatch) {
 extend S {
     @platform(windows)
     fn os() i32 {
-        return 1;
+        return 10;
     }
     @platform(!windows)
     fn os() i32 {
-        return 1;
+        return 11;
     }
     @arch(x86_64)
     fn isa() i32 {
-        return 2;
+        return 20;
     }
     @arch(!x86_64)
     fn isa() i32 {
-        return 2;
+        return 21;
     }
 }
 extern "C" {
@@ -76,7 +76,15 @@ extern "C" {
     fn abs(x: i32) i32;
 }
 fn main() i32 {
-    return S::os() + S::isa() + unsafe abs(-3) - 6;
+    let want_os = if PLATFORM == Platform::Windows { 10 } else { 11 };
+    let want_isa = if ARCH == Arch::X86_64 { 20 } else { 21 };
+    if S::os() != want_os {
+        return 1;
+    }
+    if S::isa() != want_isa {
+        return 2;
+    }
+    return unsafe abs(-3) - 3;
 }
 )",
         0,
@@ -103,29 +111,40 @@ fn never() i32 {
 }
 @when(!LOCKDEP && !OVERFLOW_CHECKS || LOCKDEP || OVERFLOW_CHECKS)
 fn always() i32 {
-    return 0;
+    return 1;
 }
 @when(LOCKDEP)
 fn mode() i32 {
-    return 0;
+    return 10;
 }
 @when(!LOCKDEP)
 fn mode() i32 {
-    return 0;
+    return 11;
 }
 struct S {}
 extend S {
     @when(!(TEST || OVERFLOW_CHECKS))
     fn m() i32 {
-        return 0;
+        return 20;
     }
     @when(TEST || OVERFLOW_CHECKS)
     fn m() i32 {
-        return 0;
+        return 21;
     }
 }
 fn main() i32 {
-    return always() + mode() + S::m();
+    let want_mode = if LOCKDEP { 10 } else { 11 };
+    let want_m = if TEST || OVERFLOW_CHECKS { 21 } else { 20 };
+    if always() != 1 {
+        return 1;
+    }
+    if mode() != want_mode {
+        return 2;
+    }
+    if S::m() != want_m {
+        return 3;
+    }
+    return 0;
 }
 )",
         0,

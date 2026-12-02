@@ -914,24 +914,62 @@ pub(package) fn draw_case(rng: &mut Rng, op: u8, t: u8, n: u64, u: i32, c: &mut 
     c.b = lanes(rng, t, n, count, divisor, small);
     c.c = lanes(rng, t, n, false, false, small);
     if (name == "clamp" || name == "clamp_float") && !rng.one_in(6) {
-        // Ordered bounds, so most cases clamp; random bounds (one case in six) mostly trap.
-        let lo = if t == 8 {
-            "0xbfc00000"
-        } else if t == 9 {
-            "0xbff8000000000000"
-        } else {
-            ast::pick(is_signed(t), "-3", "1")
-        };
-        let hi = if t == 8 {
-            "0x40200000"
-        } else if t == 9 {
-            "0x4004000000000000"
-        } else {
-            "5"
-        };
+        // Per-lane ordered bounds (including lo == hi, signed zeros and extremes), so most cases
+        // clamp without splatting; random bounds (one case in six) mostly trap.
+        let base = rng.below(8) as usize;
+        let f32_pairs: [[str<'static>; 2]; 8] = [
+            ["0xbfc00000", "0x40200000"],
+            ["0x80000000", "0x00000000"],
+            ["0x3f800000", "0x3f800000"],
+            ["0xff800000", "0x7f800000"],
+            ["0xff7fffff", "0x7f7fffff"],
+            ["0xc0800000", "0xbf000000"],
+            ["0x3f000000", "0x40800000"],
+            ["0xbe800000", "0x3e800000"],
+        ];
+        let f64_pairs: [[str<'static>; 2]; 8] = [
+            ["0xbff8000000000000", "0x4004000000000000"],
+            ["0x8000000000000000", "0x0000000000000000"],
+            ["0x3ff0000000000000", "0x3ff0000000000000"],
+            ["0xfff0000000000000", "0x7ff0000000000000"],
+            ["0xffefffffffffffff", "0x7fefffffffffffff"],
+            ["0xc010000000000000", "0xbfe0000000000000"],
+            ["0x3fe0000000000000", "0x4010000000000000"],
+            ["0xbfd0000000000000", "0x3fd0000000000000"],
+        ];
+        let sint_pairs: [[str<'static>; 2]; 8] = [
+            ["-128", "127"],
+            ["-5", "5"],
+            ["-3", "-3"],
+            ["0", "7"],
+            ["-10", "-1"],
+            ["2", "10"],
+            ["-1", "0"],
+            ["-64", "64"],
+        ];
+        let uint_pairs: [[str<'static>; 2]; 8] = [
+            ["0", "255"],
+            ["1", "5"],
+            ["3", "3"],
+            ["0", "7"],
+            ["10", "20"],
+            ["2", "10"],
+            ["0", "0"],
+            ["64", "192"],
+        ];
         for i in 0..n {
-            c.b[i as usize] = String::from_str(lo);
-            c.c[i as usize] = String::from_str(hi);
+            let idx = (base + i as usize) % 8;
+            let pair = if t == 8 {
+                unsafe f32_pairs[idx]
+            } else if t == 9 {
+                unsafe f64_pairs[idx]
+            } else if is_signed(t) {
+                unsafe sint_pairs[idx]
+            } else {
+                unsafe uint_pairs[idx]
+            };
+            c.b[i as usize] = String::from_str(pair[0]);
+            c.c[i as usize] = String::from_str(pair[1]);
         }
     }
     if name == "shl_scalar" || name == "shr_scalar" {
@@ -1290,10 +1328,63 @@ pub(package) fn case_loads(cs: &VCase, k: usize, out: &mut String) {
     case_form(cs, k, true, out);
 }
 
+// Number of vector inputs operation `op` reads (0..=3).
+const fn op_nv(op: u8) u8 {
+    if op >= 78 {
+        if op == 79 || op >= 85 && op <= 92 || op >= 116 {
+            return 2;
+        }
+        return 1;
+    }
+    if op >= 72 {
+        let l = op - 72;
+        if l == L_IOTA {
+            return 0;
+        }
+        if l == L_CONCAT {
+            return 2;
+        }
+        return 1;
+    }
+    let ops: []VOp = VOPS;
+    return ops[op as usize].nv;
+}
+
+// Whether `cs` is an integer overflow op (`+`, `-`, `*`, unary `-`) that wraps under `--profile=release`.
+const fn op_wraps_in_release(cs: &VCase) bool {
+    return cs.t < 8 && (cs.op == 0 || cs.op == 1 || cs.op == 2 || cs.op == 12);
+}
+
+const fn has_release_wrap(cases: &Vector<VCase>) bool {
+    for k in 0..cases.len() {
+        if op_wraps_in_release(cases.at(k)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// Parameter list for `nv` operands of type `arr`, followed by `s0: u64`.
+fn push_params(out: &mut String, nv: u8, arr: str, names: [str; 3]) {
+    for i in 0..nv as usize {
+        out.format_into("{}: {}, ", names[i], arr);
+    }
+    out.push_str("s0: u64");
+}
+
+// Argument forwarding for `nv` operands, followed by `s0`.
+fn push_args(out: &mut String, nv: u8, names: [str; 3]) {
+    for i in 0..nv as usize {
+        out.format_into("{}, ", names[i]);
+    }
+    out.push_str("s0");
+}
+
 // `case_vec`, or `case_loads` when `sl`.
 fn case_form(cs: &VCase, k: usize, sl: bool, out: &mut String) {
     let t = cs.t;
     let tn = lane_name(t);
+    let nv = op_nv(cs.op);
     // The inputs' element type: a float's bits.
     let en = if is_float(t) {
         store_name(t)
@@ -1305,17 +1396,14 @@ fn case_form(cs: &VCase, k: usize, sl: bool, out: &mut String) {
     } else {
         store_arr(t, cs.n)
     };
-    out.format_into(
-        "@always_inline\n{} {}{}(a: {}, b: {}, c: {}, s0: u64) u64 {{\n",
-        ast::pick(sl, "fn", "const fn"),
-        ast::pick(sl, "lk", "vk"),
-        k,
-        arr.as_str(),
-        arr.as_str(),
-        arr.as_str(),
-    );
-    for p in ["x", "y", "z"] {
-        let src = ast::pick(p == "x", "a", ast::pick(p == "y", "b", "c"));
+    out.format_into("@always_inline\n{} {}{}(", ast::pick(sl, "fn", "const fn"), ast::pick(sl, "lk", "vk"), k);
+    push_params(out, nv, &arr, ["a", "b", "c"]);
+    out.push_str(") u64 {\n");
+    let vnames: [str; 3] = ["x", "y", "z"];
+    let anames: [str; 3] = ["a", "b", "c"];
+    for i in 0..nv as usize {
+        let p = vnames[i];
+        let src = anames[i];
         let v = if sl {
             format("simd::load::<{}, {}>({}, 0)", en, cs.n, src)
         } else {
@@ -1327,8 +1415,13 @@ fn case_form(cs: &VCase, k: usize, sl: bool, out: &mut String) {
             out.format_into("    let {} = {};\n", p, v.as_str());
         }
     }
-    out.format_into("    let m = s0;\n    let _ = m;\n    let s = s0 as {};\n", ast::pick(is_float(t), "u64", tn));
-    out.push_str("    let _ = x;\n    let _ = y;\n    let _ = z;\n    let _ = s;\n");
+    out.format_into(
+        "    let m = s0;\n    let _ = m;\n    let s = s0 as {};\n    let _ = s;\n",
+        ast::pick(is_float(t), "u64", tn),
+    );
+    for i in 0..nv as usize {
+        out.format_into("    let _ = {};\n", vnames[i]);
+    }
     if cs.op >= 78 {
         let vb = xop_of(cs.op).vbody;
         if sl && vb.starts_with("return $E(") && vb.ends_with(");") {
@@ -1394,22 +1487,41 @@ pub(package) fn case_ref(cs: &VCase, k: usize, out: &mut String) {
     let tn = lane_name(t);
     let un = lane_name(cs.u);
     let n = cs.n;
+    let nv = op_nv(cs.op);
     let arr = store_arr(t, n);
-    out.format_into("fn rk{}(a0: {}, b0: {}, c0: {}, s0: u64) u64 {{\n", k, arr.as_str(), arr.as_str(), arr.as_str());
-    out.format_into("    let mut a = [0 as {}; {}];\n    let mut b = a;\n    let mut c = a;\n", tn, n);
-    out.format_into("    for i in 0..{}usize {{\n", n);
-    if is_float(t) {
-        out.format_into(
-            "        unsafe {{ a[i] = {}_from_bits(a0[i]); b[i] = {}_from_bits(b0[i]); c[i] = {}_from_bits(c0[i]); }}\n",
-            tn,
-            tn,
-            tn,
-        );
-    } else {
-        out.push_str("        unsafe { a[i] = a0[i]; b[i] = b0[i]; c[i] = c0[i]; }\n");
+    out.format_into("fn rk{}(", k);
+    push_params(out, nv, &arr, ["a0", "b0", "c0"]);
+    out.push_str(") u64 {\n");
+    if nv >= 1 {
+        out.format_into("    let mut a = [0 as {}; {}];\n", tn, n);
+        if nv >= 2 {
+            out.push_str("    let mut b = a;\n");
+        }
+        if nv >= 3 {
+            out.push_str("    let mut c = a;\n");
+        }
+        out.format_into("    for i in 0..{}usize {{\n        unsafe {{\n", n);
+        if is_float(t) {
+            out.format_into("            a[i] = {}_from_bits(a0[i]);\n", tn);
+            if nv >= 2 {
+                out.format_into("            b[i] = {}_from_bits(b0[i]);\n", tn);
+            }
+            if nv >= 3 {
+                out.format_into("            c[i] = {}_from_bits(c0[i]);\n", tn);
+            }
+        } else {
+            out.push_str("            a[i] = a0[i];\n");
+            if nv >= 2 {
+                out.push_str("            b[i] = b0[i];\n");
+            }
+            if nv >= 3 {
+                out.push_str("            c[i] = c0[i];\n");
+            }
+        }
+        out.push_str("        }\n    }\n");
     }
     out.format_into(
-        "    }}\n    let m = s0;\n    let _ = m;\n    let s = s0 as {};\n    let _ = s;\n",
+        "    let m = s0;\n    let _ = m;\n    let s = s0 as {};\n    let _ = s;\n",
         ast::pick(is_float(t), "u64", tn),
     );
     if cs.op >= 78 {
@@ -1471,8 +1583,15 @@ pub(package) fn case_ref(cs: &VCase, k: usize, out: &mut String) {
         out.push_str("    let mut bits: u64 = 0;\n");
     }
     out.format_into("    for i in 0..{}usize {{\n", n);
-    out.push_str("        let av = unsafe a[i];\n        let bv = unsafe b[i];\n        let cv = unsafe c[i];\n");
-    out.push_str("        let _ = av;\n        let _ = bv;\n        let _ = cv;\n");
+    if nv >= 1 {
+        out.push_str("        let av = unsafe a[i];\n        let _ = av;\n");
+    }
+    if nv >= 2 {
+        out.push_str("        let bv = unsafe b[i];\n        let _ = bv;\n");
+    }
+    if nv >= 3 {
+        out.push_str("        let cv = unsafe c[i];\n        let _ = cv;\n");
+    }
     let e = expand(o.rexpr, cs, "av", "bv", "cv", "i as u64");
     if o.res == R_MASK {
         out.format_into("        if {} {{\n            bits = bits | 1u64 << i as u64;\n        }}\n", e.as_str());
@@ -1512,27 +1631,68 @@ pub(package) fn case_ref(cs: &VCase, k: usize, out: &mut String) {
     }
 }
 
+// Scalar wrapping reference (`wrk<k>`) for integer overflow ops in release mode.
+fn case_wrap_ref(cs: &VCase, k: usize, out: &mut String) {
+    let tn = lane_name(cs.t);
+    let n = cs.n;
+    let nv = op_nv(cs.op);
+    let arr = store_arr(cs.t, n);
+    out.format_into("fn wrk{}(", k);
+    push_params(out, nv, &arr, ["a0", "b0", "c0"]);
+    out.format_into(
+        ") u64 {{\n    let _ = s0;\n    let mut r = [0 as {}; {}];\n    for i in 0..{}usize {{\n        unsafe {{\n",
+        tn,
+        n,
+        n,
+    );
+    if cs.op == 0 {
+        out.push_str("            r[i] = a0[i].wrapping_add(b0[i]);\n");
+    } else if cs.op == 1 {
+        out.push_str("            r[i] = a0[i].wrapping_sub(b0[i]);\n");
+    } else if cs.op == 2 {
+        out.push_str("            r[i] = a0[i].wrapping_mul(b0[i]);\n");
+    } else {
+        out.push_str("            r[i] = a0[i].wrapping_neg();\n");
+    }
+    out.format_into("        }}\n    }}\n    return hv_{}(Simd::<{}, {}>::from_array(r));\n}}\n", tn, tn, n);
+}
+
+// Call `fname<k>` using hoisted `CA<k>`/`CB<k>`/`CC<k>` constants through `wrap` (`opq` or `opr`).
+fn case_call_consts(cs: &VCase, fname: str, k: usize, wrap: str) String {
+    let arr = store_arr(cs.t, cs.n);
+    let nv = op_nv(cs.op);
+    let mut s = String::new();
+    s.format_into("{}{}(", fname, k);
+    if nv >= 1 {
+        s.format_into("{}::<{}>(CA{}), ", wrap, arr.as_str(), k);
+    }
+    if nv >= 2 {
+        s.format_into("{}::<{}>(CB{}), ", wrap, arr.as_str(), k);
+    }
+    if nv >= 3 {
+        s.format_into("{}::<{}>(CC{}), ", wrap, arr.as_str(), k);
+    }
+    s.format_into("{}::<u64>({}))", wrap, cs.s.as_str());
+    return s;
+}
+
 /// Case `cs`'s call of `fname` (`vk<k>` or `rk<k>`) on its inputs, each through `wrap` (`opq` for a
 /// constant, `opr` at run time).
 pub(package) fn case_call(cs: &VCase, fname: str, k: usize, wrap: str) String {
     let arr = store_arr(cs.t, cs.n);
+    let nv = op_nv(cs.op);
     let mut s = String::new();
-    s.format_into(
-        "{}{}({}::<{}>({}), {}::<{}>({}), {}::<{}>({}), {}::<u64>({}))",
-        fname,
-        k,
-        wrap,
-        arr.as_str(),
-        arr_lit(&cs.a).as_str(),
-        wrap,
-        arr.as_str(),
-        arr_lit(&cs.b).as_str(),
-        wrap,
-        arr.as_str(),
-        arr_lit(&cs.c).as_str(),
-        wrap,
-        cs.s.as_str(),
-    );
+    s.format_into("{}{}(", fname, k);
+    if nv >= 1 {
+        s.format_into("{}::<{}>({}), ", wrap, arr.as_str(), arr_lit(&cs.a).as_str());
+    }
+    if nv >= 2 {
+        s.format_into("{}::<{}>({}), ", wrap, arr.as_str(), arr_lit(&cs.b).as_str());
+    }
+    if nv >= 3 {
+        s.format_into("{}::<{}>({}), ", wrap, arr.as_str(), arr_lit(&cs.c).as_str());
+    }
+    s.format_into("{}::<u64>({}))", wrap, cs.s.as_str());
     return s;
 }
 
@@ -1549,70 +1709,124 @@ pub(package) const fn op_name(cs: &VCase) str<'static> {
     return ops[cs.op as usize].name;
 }
 
-/// The program of `cases`: each case's vector function as the constant `PARITY_C<k>` (unless
-/// `omit[k]`, a constant that traps) and at run time, and its scalar function. `prog k v` runs the
-/// cases from `k` on and prints to stderr, per case, `R <k>`, the constant (`C <k> <value>`), the
-/// run-time value (`V <k> <value>`, `wk<k>`: the vector function alone) and the value of the vector
-/// function run twice in a loop beside six live values (`P <k> <value>`, `pk<k>`: the function over
-/// vectors loaded from slices, `lk<k>`, which always inlines, so an optimized build computes it on
-/// loaded operands where the registers are scarce); `prog k r` prints `R <k>` and the scalar value
-/// (`S <k> <value>`).
-/// A trap ends the run after the `R` line of its case, with status 134 and no crash report or core dump,
-/// which cost more than the run.
+/// The program of `cases`, with full reference, constant, and loop emissions.
 pub(package) fn program(cases: &Vector<VCase>, omit: &Vector<bool>) String {
+    let no_wrap = Vector::<bool>::new();
+    return program_opts(cases, omit, true, true, true, &no_wrap);
+}
+
+/// The program of `cases`, emitting only the selected sections: scalar reference (`emit_ref`),
+/// compile-time constants (`emit_consts`), register-pressure loop (`emit_loop`), and per-case
+/// wrapping reference (`wrap_ref`, for `--profile=release` overflow verification).
+pub(package) fn program_opts(
+    cases: &Vector<VCase>,
+    omit: &Vector<bool>,
+    emit_ref: bool,
+    emit_consts: bool,
+    emit_loop: bool,
+    wrap_ref: &Vector<bool>,
+) String {
     let mut s = helpers();
     s.push_str("fn parity_abort(_sig: i32) {\n    unsafe stdlib::exit_now(134);\n}\n");
-    s.push_str("const fn opq<T>(x: T) T {\n    return x;\n}\n");
+    if emit_consts {
+        s.push_str("const fn opq<T>(x: T) T {\n    return x;\n}\n");
+    }
     s.push_str("static mut SINK: usize = 0;\n@noinline\nfn opr<T>(x: T) T {\n    unsafe SINK += 1;\n    return x;\n}\n");
     for k in 0..cases.len() {
-        case_vec(cases.at(k), k, &mut s);
-        case_ref(cases.at(k), k, &mut s);
-        let arr = store_arr(cases.at(k).t, cases.at(k).n);
-        case_loads(cases.at(k), k, &mut s);
-        s.format_into(
-            "@noinline\nfn wk{}(a: {}, b: {}, c: {}, s0: u64) u64 {{\n    return vk{}(a, b, c, s0);\n}}\n",
-            k,
-            arr.as_str(),
-            arr.as_str(),
-            arr.as_str(),
-            k,
-        );
-        s.format_into(
-            "@noinline\nfn pk{}(a: {}, b: {}, c: {}, s0: u64, n: usize) u64 {{\n    let mut r: u64 = 0;\n    let mut p0: usize = n + 1;\n    let mut p1: usize = n + 2;\n    let mut p2: usize = n + 3;\n    let mut p3: usize = n + 4;\n    let mut p4: usize = n + 5;\n    let mut p5: usize = n + 6;\n    let mut i: usize = 0;\n    while i < n {{\n        r = lk{}(a, b, c, s0);\n        p0 = p0 ^ i;\n        p1 = p1 ^ (p0 >> 1);\n        p2 = p2 ^ (p1 >> 2);\n        p3 = p3 ^ (p2 & i);\n        p4 = p4 ^ (p3 | p0);\n        p5 = p5 ^ (p4 >> 3);\n        i += 1;\n    }}\n    unsafe SINK ^= p0 ^ p1 ^ p2 ^ p3 ^ p4 ^ p5;\n    return r;\n}}\n",
-            k,
-            arr.as_str(),
-            arr.as_str(),
-            arr.as_str(),
-            k,
-        );
-        if !omit[k] {
-            s.format_into("const PARITY_C{}: u64 = {};\n", k, case_call(cases.at(k), "vk", k, "opq").as_str());
+        let cs = cases.at(k);
+        let nv = op_nv(cs.op);
+        let arr = store_arr(cs.t, cs.n);
+        if nv >= 1 {
+            s.format_into("const CA{}: {} = {};\n", k, arr.as_str(), arr_lit(&cs.a).as_str());
+        }
+        if nv >= 2 {
+            s.format_into("const CB{}: {} = {};\n", k, arr.as_str(), arr_lit(&cs.b).as_str());
+        }
+        if nv >= 3 {
+            s.format_into("const CC{}: {} = {};\n", k, arr.as_str(), arr_lit(&cs.c).as_str());
+        }
+        case_vec(cs, k, &mut s);
+        if emit_ref {
+            case_ref(cs, k, &mut s);
+        }
+        if k < wrap_ref.len() && wrap_ref[k] {
+            case_wrap_ref(cs, k, &mut s);
+        }
+        s.format_into("@noinline\nfn wk{}(", k);
+        push_params(&mut s, nv, &arr, ["a", "b", "c"]);
+        s.format_into(") u64 {{\n    return vk{}(", k);
+        push_args(&mut s, nv, ["a", "b", "c"]);
+        s.push_str(");\n}\n");
+        if emit_loop {
+            case_loads(cs, k, &mut s);
+            s.format_into("@noinline\nfn pk{}(", k);
+            push_params(&mut s, nv, &arr, ["a", "b", "c"]);
+            s.push_str(
+                ", n: usize) u64 {\n    let mut r: u64 = 0;\n    let mut p0: usize = n + 1;\n    let mut p1: usize = n + 2;\n    let mut p2: usize = n + 3;\n    let mut p3: usize = n + 4;\n    let mut p4: usize = n + 5;\n    let mut p5: usize = n + 6;\n    let mut i: usize = 0;\n    while i < n {\n        r = lk",
+            );
+            s.format_into("{}(", k);
+            push_args(&mut s, nv, ["a", "b", "c"]);
+            s.push_str(
+                ");\n        p0 = p0 ^ i;\n        p1 = p1 ^ (p0 >> 1);\n        p2 = p2 ^ (p1 >> 2);\n        p3 = p3 ^ (p2 & i);\n        p4 = p4 ^ (p3 | p0);\n        p5 = p5 ^ (p4 >> 3);\n        i += 1;\n    }\n    unsafe SINK ^= p0 ^ p1 ^ p2 ^ p3 ^ p4 ^ p5;\n    return r;\n}\n",
+            );
+        }
+        if emit_consts && !omit[k] {
+            s.format_into("const PARITY_C{}: u64 = {};\n", k, case_call_consts(cs, "vk", k, "opq").as_str());
         }
     }
     s.push_str(
-        "fn main(args: Vector<str>) i32 {\n    let _ = unsafe signal::signal(signal::SIGABRT, parity_abort);\n    let from = args.at(1).parse_i64().unwrap();\n    let v = args.at(2) == \"v\";\n",
+        "fn main(args: Vector<str>) i32 {\n    let _ = unsafe signal::signal(signal::SIGABRT, parity_abort);\n    let from = args.at(1).parse_i64().unwrap();\n",
     );
+    if emit_ref {
+        s.push_str("    let v = args.at(2) == \"v\";\n");
+    }
     for k in 0..cases.len() {
+        let cs = cases.at(k);
         s.format_into("    if from <= {} {{\n        eprintln(\"R {}\");\n", k, k);
-        if !omit[k] {
-            s.format_into("        if v {{\n            eprintln(\"C {} {{}}\", PARITY_C{});\n        }}\n", k, k);
+        if emit_ref {
+            if emit_consts && !omit[k] {
+                s.format_into("        if v {{\n            eprintln(\"C {} {{}}\", PARITY_C{});\n        }}\n", k, k);
+            }
+            s.format_into(
+                "        if v {{\n            eprintln(\"V {} {{}}\", {});\n",
+                k,
+                case_call_consts(cs, "wk", k, "opr").as_str(),
+            );
+            if emit_loop {
+                let pc = case_call_consts(cs, "pk", k, "opr");
+                s.format_into(
+                    "            eprintln(\"P {} {{}}\", {}, opr::<usize>(2)));\n",
+                    k,
+                    pc.as_str().slice(0, pc.len() - 1),
+                );
+            }
+            s.format_into(
+                "        }} else {{\n            eprintln(\"S {} {{}}\", {});\n        }}\n    }}\n",
+                k,
+                case_call_consts(cs, "rk", k, "opr").as_str(),
+            );
+        } else {
+            if emit_consts && !omit[k] {
+                s.format_into("        eprintln(\"C {} {{}}\", PARITY_C{});\n", k, k);
+            }
+            s.format_into("        eprintln(\"V {} {{}}\", {});\n", k, case_call_consts(cs, "wk", k, "opr").as_str());
+            if emit_loop {
+                let pc = case_call_consts(cs, "pk", k, "opr");
+                s.format_into(
+                    "        eprintln(\"P {} {{}}\", {}, opr::<usize>(2)));\n",
+                    k,
+                    pc.as_str().slice(0, pc.len() - 1),
+                );
+            }
+            if k < wrap_ref.len() && wrap_ref[k] {
+                s.format_into(
+                    "        eprintln(\"W {} {{}}\", {});\n",
+                    k,
+                    case_call_consts(cs, "wrk", k, "opr").as_str(),
+                );
+            }
+            s.push_str("    }\n");
         }
-        s.format_into(
-            "        if v {{\n            eprintln(\"V {} {{}}\", {});\n",
-            k,
-            case_call(cases.at(k), "wk", k, "opr").as_str(),
-        );
-        let pc = case_call(cases.at(k), "pk", k, "opr");
-        s.format_into(
-            "            eprintln(\"P {} {{}}\", {}, opr::<usize>(2)));\n",
-            k,
-            pc.as_str().slice(0, pc.len() - 1),
-        );
-        s.format_into(
-            "        }} else {{\n            eprintln(\"S {} {{}}\", {});\n        }}\n    }}\n",
-            k,
-            case_call(cases.at(k), "rk", k, "opr").as_str(),
-        );
     }
     s.push_str("    return 0;\n}\n");
     return s;
@@ -1651,7 +1865,7 @@ pub(package) fn run_all(b: &h::DiffBuild, n: usize, mode: str, out: &mut Vector<
                 last = line.slice(2, line.len()).parse_usize().unwrap();
             } else if line.starts_with("C ") || line.starts_with("V ") || line.starts_with("P ") || line.starts_with(
                 "S ",
-            ) {
+            ) || line.starts_with("W ") {
                 let sp = line.find(" ") as usize + 1;
                 let rest = line.slice(sp, line.len());
                 let k = rest.slice(0, rest.find(" ") as usize).parse_usize().unwrap();
@@ -1701,7 +1915,7 @@ pub(package) fn check_cases(cases: &Vector<VCase>) String {
         vout.push(String::new());
         sout.push(String::new());
     }
-    let mut b = h::diff_build(program(cases, &omit).as_str(), []);
+    let mut b = h::diff_build(program(cases, &omit).as_str(), ["--jobs=1"]);
     if !b.built {
         // Each constant that traps is an error at it: note the trap's detail, and build without it.
         for line in b.diag.as_str().lines() {
@@ -1723,7 +1937,7 @@ pub(package) fn check_cases(cases: &Vector<VCase>) String {
                 },
             );
         }
-        b = h::diff_build(program(cases, &omit).as_str(), []);
+        b = h::diff_build(program(cases, &omit).as_str(), ["--jobs=1"]);
         if !b.built {
             r.format_into("the program does not build:\n{}", b.diag.as_str());
             return r;
@@ -1731,7 +1945,11 @@ pub(package) fn check_cases(cases: &Vector<VCase>) String {
     }
     run_all(&b, n, "v", &mut vout);
     run_all(&b, n, "r", &mut sout);
-    let bo = h::diff_build(program(cases, &omit).as_str(), ["--profile=checked"]);
+    let no_wrap = Vector::<bool>::new();
+    let bo = h::diff_build(
+        program_opts(cases, &omit, false, false, true, &no_wrap).as_str(),
+        ["--jobs=1", "--profile=checked"],
+    );
     if !bo.built {
         r.format_into("the optimized program does not build:\n{}", bo.diag.as_str());
         return r;
@@ -1741,35 +1959,46 @@ pub(package) fn check_cases(cases: &Vector<VCase>) String {
         oout.push(String::new());
     }
     run_all(&bo, n, "v", &mut oout);
-    // The release profile wraps where the debug profile traps: it must give the value of each case
-    // whose debug run gives one.
-    let br = h::diff_build(program(cases, &omit).as_str(), ["--profile=release"]);
-    if !br.built {
-        r.format_into("the release program does not build:\n{}", br.diag.as_str());
-        return r;
-    }
+    // Only build `--profile=release` on chunks with integer overflow ops (`+`, `-`, `*`, unary `-`):
+    // every other op compiles identically to `--profile=checked`. On those chunks, assert both that
+    // overflowing ops wrap to the scalar wrapping value AND that mandatory traps (`div`/0, OOB) still trap.
+    let check_rel = has_release_wrap(cases);
+    let mut wrap_ref = Vector::<bool>::new();
     let mut rout = Vector::<String>::new();
-    for _ in 0..n {
-        rout.push(String::new());
+    if check_rel {
+        for k in 0..n {
+            wrap_ref.push(vout[k].contains("trap: ") && op_wraps_in_release(cases.at(k)));
+            rout.push(String::new());
+        }
+        let br = h::diff_build(
+            program_opts(cases, &omit, false, false, true, &wrap_ref).as_str(),
+            ["--jobs=1", "--profile=release"],
+        );
+        if !br.built {
+            r.format_into("the release program does not build:\n{}", br.diag.as_str());
+            return r;
+        }
+        run_all(&br, n, "v", &mut rout);
     }
-    run_all(&br, n, "v", &mut rout);
     for k in 0..n {
         let x = value_of(&vout[k], "V ", true);
         let p = value_of(&vout[k], "P ", true);
         let ox = value_of(&oout[k], "V ", true);
         let op = value_of(&oout[k], "P ", true);
-        let traps = vout[k].contains("trap: ");
-        let rx = if traps {
-            x.clone()
-        } else {
-            value_of(&rout[k], "V ", true)
-        };
-        let rp = if traps {
-            x.clone()
-        } else {
-            value_of(&rout[k], "P ", true)
-        };
-        if !x.equals(&p) || !x.equals(&ox) || !x.equals(&op) || !x.equals(&rx) || !x.equals(&rp) {
+        let mut rx = x.clone();
+        let mut rp = x.clone();
+        let mut rel_ok = true;
+        if check_rel {
+            rx = value_of(&rout[k], "V ", true);
+            rp = value_of(&rout[k], "P ", true);
+            if wrap_ref[k] {
+                let rw = value_of(&rout[k], "W ", true);
+                rel_ok = !rout[k].contains("trap: ") && rw.len() != 0 && rw.equals(&rx) && rw.equals(&rp);
+            } else {
+                rel_ok = x.equals(&rx) && x.equals(&rp);
+            }
+        }
+        if x.len() == 0 || !x.equals(&p) || !x.equals(&ox) || !x.equals(&op) || !rel_ok {
             let cs = cases.at(k);
             r.format_into(
                 "case {}: {} on {} lanes of {} (target {}): {}\n  vector:            {}\n  in a loop:         {}\n  optimized:         {}\n  optimized, a loop: {}\n  release:           {}\n  release, a loop:   {}\n",

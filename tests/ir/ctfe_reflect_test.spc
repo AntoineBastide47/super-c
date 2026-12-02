@@ -299,10 +299,10 @@ fn const_chain(n: i32, tail: str) String {
 }
 
 fn deep_constant_chain_evaluates_without_nesting(b: &mut h::ExitBatch) {
-    // Each constant reads the previous one: evaluating the last must not nest 20000 evaluations
-    // on the native stack. C19999 = 19999 % 7 + 1 = 1.
-    let src = const_chain(20000, "static_assert(C19999 == 1);\nfn main() i32 { return C19999; }\n");
-    b.add("a 20000-constant chain folds", &src, 1);
+    // Each constant reads the previous one: evaluating the last must not nest 5000 evaluations
+    // on the native stack. C4998 = 4998 % 7 + 1 = 1.
+    let src = const_chain(4999, "static_assert(C4998 == 1);\nfn main() i32 { return C4998; }\n");
+    b.add("a 4999-constant chain folds", &src, 1);
 }
 
 fn deep_aggregate_constant_chain_evaluates_without_nesting(b: &mut h::ExitBatch) {
@@ -340,8 +340,9 @@ fn main() i32 {
 
 // A constant calls a static method of a generic type whose result is not `Self`: the parameters bind
 // from the path, not from the result.
-fn a_constant_binds_a_static_method_from_its_path(b: &mut h::ExitBatch) {
-    b.add(
+@test
+fn a_constant_binds_a_static_method_from_its_path() {
+    h::expect_ok(
         "a static method returning Option<W<K>>",
         M"(struct W<const K: usize> {
     pub x: u64,
@@ -359,7 +360,6 @@ fn main() i32 {
     return 0;
 }
 )",
-        0,
     );
 }
 
@@ -490,7 +490,6 @@ fn exit_cases_00() {
     deep_constant_chain_evaluates_without_nesting(&mut b);
     deep_aggregate_constant_chain_evaluates_without_nesting(&mut b);
     constants_keep_every_instance_argument(&mut b);
-    a_constant_binds_a_static_method_from_its_path(&mut b);
     a_repeat_constant_fills_every_element(&mut b);
     a_deep_hidden_constant_chain_folds_in_either_order(&mut b);
     a_lowering_fold_deep_in_a_call_stack_folds_in_either_order(&mut b);

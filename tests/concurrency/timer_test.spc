@@ -56,7 +56,7 @@ fn sleeps_never_end_early() {
 // A wait notified before its deadline leaves no entry behind: the old deadline passing later must not
 // wake the task out of its next park. The task's second wait is a longer sleep; a stale wake would end it
 // early. The margins hold on a loaded runner with a coarse clock (Windows sleeps in about 15.6 ms
-// steps): the notify comes well inside the 200 ms deadline, which then passes during the 300 ms sleep.
+// steps): the notify comes well inside the 25 ms deadline, which then passes during the 45 ms sleep.
 @test
 fn early_notify_leaves_no_stale_entry() {
     rt::set_worker_count(2);
@@ -74,13 +74,13 @@ fn early_notify_leaves_no_stale_entry() {
         for _k in 0..2 {
             {
                 let g = m1.get().lock();
-                // Woken by the notify well before this 200 ms deadline.
-                let _ = cv1.get().wait_until(&g, time::deadline_in(time::Duration::from_millis(200)));
+                // Woken by the notify well before this 25 ms deadline.
+                let _ = cv1.get().wait_until(&g, time::deadline_in(time::Duration::from_millis(25)));
             }
             // The cancelled deadline passes during this sleep; it must not cut it short.
             let t0 = platform::now_ns();
-            rt::sleep_ns(300000000);
-            if platform::now_ns() - t0 < 300000000 {
+            rt::sleep_ns(45000000);
+            if platform::now_ns() < t0 + 45000000u64 {
                 let _ = e.get().fetch_add(1, atomics::MemoryOrder::Relaxed);
             }
         }
@@ -130,6 +130,7 @@ fn equal_deadlines_keep_arm_order_under_replay() {
     assert(wg.wait_timeout(time::Duration::from_secs(10)), "every sleeper wakes");
     rt::shutdown();
     let g = order.get().lock();
+    assert(g.len() >= 2, "at least two tasks armed the shared deadline in time");
     for i in 1..g.len() {
         assert(*g.at(i - 1) < *g.at(i), "the tasks armed in time come due in arm order");
     }
@@ -183,43 +184,57 @@ fn overflowing_deadline_saturates() {
 }
 
 // Repeatedly cancelled deadlines: a waiter whose timed waits are always notified first arms and disarms
-// a thousand times while other sleepers hold the heap; the disarm must find its entry every time.
+// two hundred times while other sleepers hold the heap; each round verifies the waiter parked before the
+// notify and disarmed its entry on wake.
 @test
 fn repeated_cancellation_finds_its_entry() {
     rt::set_worker_count(4);
+    let rounds: i64 = 200;
     let m = arc::Arc::<sync::Mutex<i64>>::new(sync::Mutex::<i64>::new(0));
     let cv = arc::Arc::<sync::Condvar>::new(sync::Condvar::new());
+    let stop = arc::Arc::<atomics::Atomic<i64>>::new(atomics::Atomic::<i64>::new(0));
+    let disarms = arc::Arc::<atomics::Atomic<i64>>::new(atomics::Atomic::<i64>::new(0));
     let wg = sync::WaitGroup::new();
     wg.add(9);
-    // Eight background sleepers keep the heap populated around the waiter's entries.
+    // Eight background sleepers keep the heap populated around the waiter's entries until the rounds end.
     for _i in 0..8 {
         let w = wg.clone();
+        let st = stop.clone();
         launch || {
             defer w.done();
-            for _k in 0..40 {
-                rt::sleep_ns(5000000);
+            while st.get().load(atomics::MemoryOrder::Acquire) == 0 {
+                rt::sleep_ns(2000000);
             }
         };
     }
     let w = wg.clone();
     let m1 = m.clone();
     let cv1 = cv.clone();
+    let d1 = disarms.clone();
     launch || {
         defer w.done();
         let g = m1.get().lock();
-        while *g.get() < 1000 {
-            // Each wait arms a deadline and a notify usually ends it first, so its entry is removed.
-            let _ = cv1.get().wait_until(&g, time::deadline_in(time::Duration::from_secs(2)));
+        for k in 0..rounds {
+            let target = k + 1;
+            while *g.get() < target {
+                // Each wait arms a deadline and the notify ends it first, so its entry is removed.
+                let _ = cv1.get().wait_until(&g, time::deadline_in(time::Duration::from_secs(2)));
+            }
+            let _ = d1.get().fetch_add(1, atomics::MemoryOrder::Release);
         }
     };
-    for _k in 0..1000 {
+    for k in 0..rounds {
+        let target = k + 1;
+        assert(ph::wait_waiting(rt::WK_CONDVAR, 1), "the waiter parks with an armed deadline");
         {
             let mut g = m.get().lock();
-            *g.get_mut() = *g.get() + 1;
+            *g.get_mut() = target;
         }
         cv.get().notify_one();
-        rt::sleep_ns(100000);
+        assert(ph::wait_count(&disarms, target), "the notified waiter disarms its timer");
     }
+    stop.get().store(1, atomics::MemoryOrder::Release);
     assert(wg.wait_timeout(time::Duration::from_secs(20)), "every task finishes");
     rt::shutdown();
+    assert_eq(disarms.get().load(atomics::MemoryOrder::Acquire), rounds);
 }

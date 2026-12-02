@@ -63,9 +63,10 @@ fn rejects_bad_input() {
 ```
 
 Passes only when the body aborts. Skipped under `--test-no-fork` (no fork to catch the
-signal). A panic is SIGABRT, or exit code 134 from the stack-overflow report (Windows: exit code
-3 or 0xC0000409 from `abort()`, or 134). Any other end fails the test: a SIGSEGV, or a leak
-report's exit 23 under `SC_LEAK_CHECK=fatal`.
+signal). A panic is SIGABRT, or exit code 134 (from the stack-overflow report or the POSIX
+`should_panic` `SIGABRT` handler installed in forked children to bypass `ReportCrash`; Windows:
+exit code 3 or 0xC0000409 from `abort()`, or 134). Any other end fails the test: a SIGSEGV, or a
+leak report's exit 23 under `SC_LEAK_CHECK=fatal`.
 
 ### Timeouts
 

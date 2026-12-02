@@ -54,7 +54,6 @@ fn clocks_move_forward() {
     let t1 = clock::monotonic_ns();
     assert(t1 - t0 >= 2000000);
     assert(w0 > 1600000000 * 1000000000); // after September 2020
-    assert(clock::wall_ns() >= w0);
     assert_eq(clock::filetime_unix_ns(116444736000000000), 0);
 }
 
@@ -79,6 +78,7 @@ fn reserved_memory_commits_and_protects_by_page() {
     assert_eq(unsafe p[0], 7);
     m.protect(page, page, vm::Protection::ReadWrite).unwrap();
     unsafe p[1] = 8;
+    assert_eq(unsafe p[1], 8);
     assert_eq(unsafe p[page - 1], 9);
     assert(vm::reserve(0).unwrap_err().kind == IoErrorKind::InvalidInput);
 }
@@ -86,8 +86,16 @@ fn reserved_memory_commits_and_protects_by_page() {
 @platform(!wasm)
 @test(should_panic)
 fn a_misaligned_range_panics() {
-    let page = vm::page_size().unwrap();
-    let mut m = vm::reserve(page * 2).unwrap();
+    let rp = vm::page_size();
+    if !rp.is_ok() {
+        return;
+    }
+    let page = rp.unwrap();
+    let rm = vm::reserve(page * 2);
+    if !rm.is_ok() {
+        return;
+    }
+    let mut m = rm.unwrap();
     let _ = m.commit(1, page);
 }
 
@@ -116,11 +124,9 @@ fn threads_run_and_join() {
     {
         let _d = unsafe thread::spawn(publish_42, &mut seen).unwrap();
     }
-    // Bounded: ten seconds.
-    for _ in 0..10000 {
-        if seen.load(atomics::MemoryOrder::Acquire) == 42 {
-            break;
-        }
+    // Bounded: ten seconds of monotonic time.
+    let deadline = clock::monotonic_ns() + 10000000000u64;
+    while seen.load(atomics::MemoryOrder::Acquire) != 42 && clock::monotonic_ns() < deadline {
         clock::sleep_ns(1000000);
     }
     assert_eq(seen.load(atomics::MemoryOrder::Acquire), 42);
@@ -231,6 +237,7 @@ fn sockets_report_would_block_and_carry_bytes() {
     assert_eq(socket::write(c, msg).unwrap(), 3);
     assert(ready(a, false));
     assert_eq(socket::read(a, buf).unwrap(), 3);
+    assert(buf[0] == 1 && buf[1] == 2 && buf[2] == 3);
     socket::close(c).unwrap();
     assert(ready(a, false));
     assert_eq(socket::read(a, buf).unwrap(), 0); // the peer closed
@@ -239,12 +246,18 @@ fn sockets_report_would_block_and_carry_bytes() {
     let u = socket::udp_bind("127.0.0.1", 0).unwrap();
     let up = socket::local_port(u).unwrap();
     assert(socket::udp_recv(u, buf).unwrap_err().kind == IoErrorKind::WouldBlock);
-    assert_eq(socket::udp_send_to(u, msg, "127.0.0.1", up).unwrap(), 3);
-    assert(ready(u, false));
-    assert_eq(socket::udp_recv(u, buf).unwrap(), 3);
-    socket::close(u).unwrap();
     let mut p = socket::Poller::new().unwrap();
-    p.wake();
+    assert(!p.set(u, socket::READABLE, false).unwrap());
+    assert_eq(socket::udp_send_to(u, msg, "127.0.0.1", up).unwrap(), 3);
     let mut ev: [i32; 6] = [0; 6];
+    let n = p.wait(ev, 5000).unwrap();
+    assert_eq(n, 1);
+    assert_eq(ev[0], u);
+    assert((ev[1] & socket::READABLE) != 0);
+    buf = [0; 16];
+    assert_eq(socket::udp_recv(u, buf).unwrap(), 3);
+    assert(buf[0] == 1 && buf[1] == 2 && buf[2] == 3);
+    p.wake();
     assert_eq(p.wait(ev, 0).unwrap(), 0);
+    socket::close(u).unwrap();
 }

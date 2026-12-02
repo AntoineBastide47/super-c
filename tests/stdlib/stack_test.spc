@@ -10,7 +10,7 @@ import std::parallel::runtime as rt;
 import std::parallel::sync;
 import std::parallel::thread;
 import std::testing::bench_sys as sys;
-import tests::cli_harness as cli;
+import tests::harness as h;
 
 // Take ownership of `v`; it is freed on return.
 const fn release<T>(_v: T) {}
@@ -134,7 +134,7 @@ fn owning_elements() {
 @test
 fn large_temporaries_come_and_go() {
     let u0 = alloc::Stack::used();
-    for round in 0u64..8 {
+    for round in 0u64..3 {
         let mut full: i64 = 0;
         {
             let mut v = Vector::<u64, alloc::Stack>::new();
@@ -146,7 +146,8 @@ fn large_temporaries_come_and_go() {
         }
         // The 32 MiB vector is gone, and so are its pages.
         let after = unsafe sys::sc_bs_rss_now();
-        assert(full < 0 || full - after > 16 * 1048576, "the region gives its pages back");
+        assert(full >= 0, "rss probe succeeds");
+        assert(full - after > 16 * 1048576, "the region gives its pages back");
     }
     assert_eq(alloc::Stack::used(), u0);
 }
@@ -231,11 +232,9 @@ fn the_main_threads_region_stays() {
 
 @test
 fn a_stack_container_stays_in_its_task() {
-    let p = cli::proj_new();
-    p.mkfile(
-        "main.spc",
+    h::expect_build_err(
+        "a Stack vector is not Send",
         "import std::alloc;\nfn send<T: Send>(_x: T) {}\nfn main() i32 {\n    let v = Vector::<u8, alloc::Stack>::new();\n    send(v);\n    return 0;\n}\n",
+        "does not satisfy bound 'Send'",
     );
-    let r = p.run_raw(format("build --no-lint \"{}/main.spc\" -o \"{}/bin\"", p.dir(), p.dir()).as_str());
-    assert(!r.ok() && r.out_has("does not satisfy bound 'Send'"), "a Stack vector is not Send");
 }

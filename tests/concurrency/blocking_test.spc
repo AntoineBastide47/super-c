@@ -73,8 +73,9 @@ fn hold(ms: u64, v: i64) i64 {
 // A blocking body: hold a pool thread until `gate` opens and return `v`. A hold measured in time loses to
 // a loaded runner; one that ends on a signal ends exactly when the test says.
 fn hold_open(gate: &arc::Arc<atomics::Atomic<i64>>, v: i64) i64 {
+    let mut spins: u32 = 0;
     while count(gate) == 0 {
-        time::sleep(time::Duration::from_millis(1));
+        ph::poll_pause(&mut spins);
     }
     return v;
 }
@@ -84,6 +85,7 @@ fn hold_open(gate: &arc::Arc<atomics::Atomic<i64>>, v: i64) i64 {
 // by a few instructions; a thread created for the last calls may still be starting after they return.
 fn wait_quiet() bool {
     let deadline = platform::now_ns() + 5000000000;
+    let mut spins: u32 = 0;
     loop {
         let s = blocking::stats();
         if s.queued == 0 && s.running == 0 && s.starting == 0 {
@@ -92,18 +94,19 @@ fn wait_quiet() bool {
         if platform::now_ns() > deadline {
             return false;
         }
-        time::sleep(time::Duration::from_millis(1));
+        ph::poll_pause(&mut spins);
     }
 }
 
 // Wait, bounded, until `frees()` reaches `want`: a deferred signal fires before the task's locals drop.
 fn wait_frees(want: i64) bool {
     let deadline = platform::now_ns() + 5000000000;
+    let mut spins: u32 = 0;
     while frees() < want {
         if platform::now_ns() > deadline {
             return false;
         }
-        time::sleep(time::Duration::from_millis(1));
+        ph::poll_pause(&mut spins);
     }
     return true;
 }
@@ -348,29 +351,72 @@ fn a_failed_creation_with_a_live_thread_strands_nothing() {
             return 0i64;
         },
     );
-    // The thread counts itself out after its caller is woken: both launches must find it spinning or
-    // parked, so the first pops or is covered by it and only the second reserves a creation.
+    // The thread counts itself out after its caller is woken: the first call holds that one live thread
+    // on a gate while the second reserves a creation that hits `FAIL_THREAD_CREATE` and queues behind it.
     assert(wait_quiet(), "the first call has settled");
-    unsafe sc_runtime::sc_rt_fail_arm(sc_runtime::FAIL_THREAD_CREATE, 1);
+    let gate = counter();
     let got = counter();
     let wg = sync::WaitGroup::new();
     wg.add(2);
-    for k in 0..2 {
+    {
         let w = wg.clone();
         let g = got.clone();
+        let ga = gate.clone();
         launch || {
             defer w.done();
-            let v = k + 1;
+            let gi = ga.clone();
             let _ = g.get().fetch_add(
                 blocking::call(
                     fn() i64 {
-                        return hold(50, v);
+                        return hold_open(&gi, 1);
                     },
                 ),
                 atomics::MemoryOrder::Relaxed,
             );
         };
     }
+    let dl1 = platform::now_ns() + 5000000000;
+    let mut spins1: u32 = 0;
+    while blocking::stats().running < 1 && platform::now_ns() < dl1 {
+        ph::poll_pause(&mut spins1);
+    }
+    assert_eq(blocking::stats().running, 1usize);
+    unsafe sc_runtime::sc_rt_fail_arm(sc_runtime::FAIL_THREAD_CREATE, 1);
+    {
+        let w = wg.clone();
+        let g = got.clone();
+        launch || {
+            defer w.done();
+            let _ = g.get().fetch_add(
+                blocking::call(
+                    fn() i64 {
+                        return 2i64;
+                    },
+                ),
+                atomics::MemoryOrder::Relaxed,
+            );
+        };
+    }
+    // Wait until the second call has attempted and rolled back its failed creation (peak_threads == 2,
+    // starting == 0, created == 1) and sits queued for the one live thread.
+    let dl2 = platform::now_ns() + 5000000000;
+    let mut spins2: u32 = 0;
+    loop {
+        let s = blocking::stats();
+        if s.peak_threads >= 2 && s.starting == 0 && s.queued == 1 {
+            break;
+        }
+        if platform::now_ns() >= dl2 {
+            break;
+        }
+        ph::poll_pause(&mut spins2);
+    }
+    let mid = blocking::stats();
+    assert_eq(mid.peak_threads, 2usize);
+    assert_eq(mid.created, 1usize);
+    assert_eq(mid.starting, 0usize);
+    assert_eq(mid.queued, 1usize);
+    gate.get().store(1, atomics::MemoryOrder::Release);
     assert(wg.wait_timeout(time::Duration::from_secs(10)), "both calls return through the one thread");
     assert_eq(count(&got), 3i64);
     let st = blocking::stats();
@@ -630,7 +676,7 @@ fn shutdown_with_an_unreturned_call_is_bounded() {
     while blocking::stats().running < 1 && platform::now_ns() < deadline {
         time::sleep(time::Duration::from_millis(1));
     }
-    let r = blocking::try_shutdown(50000000);
+    let r = blocking::try_shutdown(15000000);
     assert(!r.released, "the pool is not released under an unreturned call");
     assert_eq(r.running, 1usize);
     assert_eq(r.queued, 0usize);
@@ -704,7 +750,7 @@ fn shutdown_with_an_abandoned_call_is_bounded() {
     assert(wg.wait_timeout(time::Duration::from_secs(10)), "the caller leaves at once");
     assert_eq(afters(), 0i64);
     assert_eq(frees(), 0i64);
-    let r = blocking::try_shutdown(50000000);
+    let r = blocking::try_shutdown(15000000);
     assert(!r.released, "the body still runs");
     assert_eq(r.running, 1usize);
     gate.get().store(1, atomics::MemoryOrder::Release);
@@ -740,7 +786,7 @@ fn shutdown_with_an_unreturned_foreign_call_is_bounded() {
     while blocking::stats().running < 1 && platform::now_ns() < deadline {
         time::sleep(time::Duration::from_millis(1));
     }
-    let r = blocking::try_shutdown(50000000);
+    let r = blocking::try_shutdown(15000000);
     assert(!r.released, "the foreign call is still running");
     assert_eq(r.running, 1usize);
     let one: u8 = 1;

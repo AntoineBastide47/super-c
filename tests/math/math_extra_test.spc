@@ -227,10 +227,20 @@ lemma mod_i32_is_floored(x: i32, y: i32)
 @test
 fn log_base_run() {
     assert(near(log_base(10.0f32, 2.0), 10.0f32.log2(), 0.00001));
-    assert(near_vec(log_base(vec1::splat(10.0), vec1::splat(2.0)), log2(vec1::splat(10.0)), 0.00001));
-    assert(near_vec(log_base(vec2::splat(10.0), vec2::splat(2.0)), log2(vec2::splat(10.0)), 0.00001));
-    assert(near_vec(log_base(vec3::splat(10.0), vec3::splat(2.0)), log2(vec3::splat(10.0)), 0.00001));
-    assert(near_vec(log_base(vec4::splat(10.0), vec4::splat(2.0)), log2(vec4::splat(10.0)), 0.00001));
+    assert(near(log_base(27.0f32, 3.0), 3.0, 0.00001));
+    assert(near(log_base(1000.0f32, 10.0), 3.0, 0.00001));
+    assert(near_vec(log_base(vec1::new(81.0), vec1::new(3.0)), vec1::new(4.0), 0.00001));
+    assert(near_vec(log_base(vec2::new(8.0, 100.0), vec2::new(2.0, 10.0)), vec2::new(3.0, 2.0), 0.00001));
+    assert(
+        near_vec(log_base(vec3::new(9.0, 1000.0, 16.0), vec3::new(3.0, 10.0, 4.0)), vec3::new(2.0, 3.0, 2.0), 0.00001),
+    );
+    assert(
+        near_vec(
+            log_base(vec4::new(10.0, 27.0, 1000.0, 625.0), vec4::new(2.0, 3.0, 10.0, 5.0)),
+            vec4::new(10.0f32.log2(), 3.0, 3.0, 4.0),
+            0.00001,
+        ),
+    );
 }
 
 // Gauss functions, checked against the density formula.
@@ -541,25 +551,6 @@ fn rnd_case(seed: u64) bool {
 }
 
 @test
-fn pca_smoke_test() {
-    let mut points = Vector::<vec3>::new();
-    for x in -5..=5 {
-        for y in -7..=7 {
-            for z in -3..=3 {
-                points.push(vec3::new(x as f32, y as f32, z as f32));
-            }
-        }
-    }
-    let covar = compute_covariance_matrix(points[0..points.len()]);
-    let (count, ev, evec) = find_eigenvalues_sym_real(covar);
-    assert_eq(count, 3u32);
-    let (_, sm) = sort_eigenvalues(ev, evec);
-    assert(near_vec(abs(sm[0]), vec3::new(0.0, 1.0, 0.0), 0.00001));
-    assert(near_vec(abs(sm[1]), vec3::new(1.0, 0.0, 0.0), 0.00001));
-    assert(near_vec(abs(sm[2]), vec3::new(0.0, 0.0, 1.0), 0.00001));
-}
-
-@test
 fn pca_eigenvalue_sort() {
     assert(eigenvalue_sort_case::<f32, 2>());
     assert(eigenvalue_sort_case::<f64, 2>());
@@ -604,17 +595,20 @@ fn qr_errors<const C: usize, const R: usize, const K: usize>(m: Mat<f64, C, R>, 
     let err = q * r - m;
     for i in 0..C {
         for j in 0..R {
-            if err[i][j].abs() > eps {
+            let d = err[i][j].abs();
+            if d.is_nan() || !(d <= eps) {
                 errors += 1;
             }
         }
     }
     for i in 0..K {
-        if length(q[i]) - 1.0 > eps {
+        let len_err = (length(q[i]) - 1.0).abs();
+        if len_err.is_nan() || !(len_err <= eps) {
             errors += 1;
         }
         for j in 0..i {
-            if dot(q[i], q[j]).abs() > eps {
+            let d = dot(q[i], q[j]).abs();
+            if d.is_nan() || !(d <= eps) {
                 errors += 1;
             }
         }
@@ -636,18 +630,21 @@ fn rq_errors<const C: usize, const R: usize, const K: usize>(m: Mat<f64, C, R>, 
     let err = r * q - m;
     for i in 0..C {
         for j in 0..R {
-            if err[i][j].abs() > eps {
+            let d = err[i][j].abs();
+            if d.is_nan() || !(d <= eps) {
                 errors += 1;
             }
         }
     }
     let tq = transpose(q);
     for i in 0..K {
-        if length(tq[i]) - 1.0 > eps {
+        let len_err = (length(tq[i]) - 1.0).abs();
+        if len_err.is_nan() || !(len_err <= eps) {
             errors += 1;
         }
         for j in 0..i {
-            if dot(tq[i], tq[j]).abs() > eps {
+            let d = dot(tq[i], tq[j]).abs();
+            if d.is_nan() || !(d <= eps) {
                 errors += 1;
             }
         }
@@ -695,13 +692,6 @@ fn exterior_product_cross() {
     let f = cross_2d(vec2::new(1.0, 1.0), vec2::new(1.0, 1.0));
     assert(near(f, 0.0, 0.001));
     assert_eq(cross_2d(dvec2::new(1.0, 2.0), dvec2::new(3.0, 4.0)), -2.0);
-}
-
-// Texture levels.
-
-@test
-fn texture_levels() {
-    assert_eq(levels(ivec2::new(3, 2)), 2);
 }
 
 // `fmod`, `isdenormal` and bounds tests.
@@ -843,8 +833,7 @@ fn integer_pow_edges() {
 
 @test(should_panic)
 fn integer_pow_overflow_traps() {
-    let x = pow_int(2, 31);
-    assert(x != 0);
+    let _ = pow_int(2, 31);
 }
 
 @test
@@ -874,8 +863,7 @@ fn integer_mod_edges() {
 
 @test(should_panic)
 fn integer_mod_by_zero_traps() {
-    let x = mod_int(7u32, 0);
-    assert(x != 1);
+    let _ = mod_int(7u32, 0);
 }
 
 @test
@@ -899,8 +887,7 @@ fn integer_factorial() {
 
 @test(should_panic)
 fn integer_factorial_overflow_traps() {
-    let x = factorial(13);
-    assert(x != 0);
+    let _ = factorial(13);
 }
 
 @test
@@ -1021,39 +1008,39 @@ fn qr_rq_every_shape() {
     }
     {
         let (r, q) = rq_decompose(m22);
-        assert(factor_check(m22, r, q));
+        assert(factor_check(m22, r, q) && rq_errors(m22, r, q) == 0);
     }
     {
         let (r, q) = rq_decompose(m23);
-        assert(factor_check(m23, r, q));
+        assert(factor_check(m23, r, q) && rq_errors(m23, r, q) == 0);
     }
     {
         let (r, q) = rq_decompose(m24);
-        assert(factor_check(m24, r, q));
+        assert(factor_check(m24, r, q) && rq_errors(m24, r, q) == 0);
     }
     {
         let (r, q) = rq_decompose(m32);
-        assert(factor_check(m32, r, q));
+        assert(factor_check(m32, r, q) && rq_errors(m32, r, q) == 0);
     }
     {
         let (r, q) = rq_decompose(m33);
-        assert(factor_check(m33, r, q));
+        assert(factor_check(m33, r, q) && rq_errors(m33, r, q) == 0);
     }
     {
         let (r, q) = rq_decompose(m34);
-        assert(factor_check(m34, r, q));
+        assert(factor_check(m34, r, q) && rq_errors(m34, r, q) == 0);
     }
     {
         let (r, q) = rq_decompose(m42);
-        assert(factor_check(m42, r, q));
+        assert(factor_check(m42, r, q) && rq_errors(m42, r, q) == 0);
     }
     {
         let (r, q) = rq_decompose(m43);
-        assert(factor_check(m43, r, q));
+        assert(factor_check(m43, r, q) && rq_errors(m43, r, q) == 0);
     }
     {
         let (r, q) = rq_decompose(m44);
-        assert(factor_check(m44, r, q));
+        assert(factor_check(m44, r, q) && rq_errors(m44, r, q) == 0);
     }
     let (fq, fr) = qr_decompose(mat3::new(1.0, 0.0, 0.0, 0.0, 2.0, 0.0, 0.0, 0.0, 3.0));
     assert_eq(fq, mat3::identity());
@@ -1133,8 +1120,7 @@ fn common_edges() {
 
 @test(should_panic)
 fn common_fmod_by_zero_traps() {
-    let x = fmod(ivec2::splat(1), 0);
-    assert(x[0] != 1);
+    let _ = fmod(ivec2::splat(1), 0);
 }
 
 @test

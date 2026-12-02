@@ -12436,6 +12436,9 @@ int main(void) {
 // access, no load faults and each length (0 to 40) comes out.
 @test
 fn an_unbounded_scan_reads_no_page_past_its_string() {
+    if cli::on_wasm() {
+        return;
+    }
     let p = cli::proj_new();
     p.mkfile(
         "main.spc",
@@ -12759,17 +12762,14 @@ int main(void) {
 fn a_long_bodys_slice_indexes_inline() {
     let p = cli::proj_new();
     let mut src = String::from_str(
-        "@noinline\nfn many(d: []mut i32, a0: []i32) i32 {\n    let n = d.len().min(a0.len());\n    let a = &a0[0..n];\n    let mut s: i32 = 0;\n",
+        "@noinline\nfn many(d: []mut i32, a0: []i32) i32 {\n    let n = d.len().min(a0.len());\n    let a = &a0[0..n];\n    let mut s: i32 = if n > 0 { a[0] } else { 0 };\n",
     );
-    for k in 0..300 {
-        src.format_into(
-            "    for i in 0..n {{\n        d[i] = a[i] + {};\n    }}\n    for i in 0..n {{\n        s = s.wrapping_add(a[i] ^ {});\n    }}\n",
-            k,
-            k,
-        );
+    // Straight-line dynamic ops exceed CALLER_MAX (8000 LIR instructions) without creating 600 loops.
+    for k in 0..2800 {
+        src.format_into("    s = (s ^ (s >> 7)).wrapping_mul(1664525).wrapping_add({});\n", k);
     }
     src.push_str(
-        "    return s;\n}\n\nfn main() i32 {\n    let mut d = Vector::<i32>::new();\n    d.push(1);\n    let a = d.clone();\n    return many(&mut d, &a);\n}\n",
+        "    for i in 0..n {\n        d[i] = a[i] + s;\n    }\n    for i in 0..n {\n        s = s.wrapping_add(a[i] ^ 1);\n    }\n    return s;\n}\n\nfn main() i32 {\n    let mut d = Vector::<i32>::new();\n    d.push(1);\n    let a = d.clone();\n    return many(&mut d, &a);\n}\n",
     );
     p.mkfile("main.spc", &src);
     let r = cli::superc_env_in(p.dir(), "SC_LIR_PRINT", "many", "build -O2 main.spc -o app");
@@ -18964,7 +18964,7 @@ fn std_128_bit_integers_cross_the_c_abi_through_c() {
     let log = format("{}/.cc", p.dir());
     let rc = cli::cc_tree_link(
         format("{}/build/debug/raw", p.dir()).as_str(),
-        format("{}/bin", p.dir()).as_str(),
+        format("{}/bin{}", p.dir(), unsafe str::from_cstr(cli::binext())).as_str(),
         "",
         &log,
     );
@@ -19490,8 +19490,11 @@ fn inline_assembly_compiles_natively() {
     }
     let p = cli::proj_new();
     p.mkfile("main.spc", INLINE_ASM);
-    // The x86-64 forms compile for both of its targets; the link needs their C toolchains.
+    // The x86-64 forms compile for both of its targets; skip the host target, which runs below.
     for os in ["linux", "windows"] {
+        if ARCH == Arch::X86_64 && (os == "linux" && PLATFORM == Platform::Linux || os == "windows" && PLATFORM == Platform::Windows) {
+            continue;
+        }
         let r = cli::superc_env_in(
             p.dir(),
             "SC_NATIVE_STATS",
@@ -19503,7 +19506,8 @@ fn inline_assembly_compiles_natively() {
     if !nat::supported(tgt::host_os(), tgt::host_isa()) {
         return;
     }
-    assert(cli::superc_in(p.dir(), "build main.spc -o bin").ok(), "the program builds");
+    let hr = cli::superc_env_in(p.dir(), "SC_NATIVE_STATS", "1", "build main.spc -o bin");
+    assert(hr.ok() && hr.out_has("main native"), "the program builds natively");
     assert_eq(p.run_bin(), 0);
 }
 
@@ -19553,8 +19557,11 @@ fn a_loop_step_in_its_parameters_register_moves_before_the_plan_takes_it() {
     }
     let p = cli::proj_new();
     p.mkfile("main.spc", STEP_UNDER_PLAN);
-    // The code generators run before the link, which needs the target's C toolchain.
+    // The code generators run before the link; skip the target whose ISA/ABI the host build covers below.
     for t in ["--target=linux --arch=x86_64", "--target=windows --arch=x86_64", "--target=linux --arch=aarch64"] {
+        if t == "--target=linux --arch=x86_64" && PLATFORM == Platform::Linux && ARCH == Arch::X86_64 || t == "--target=windows --arch=x86_64" && PLATFORM == Platform::Windows && ARCH == Arch::X86_64 || t == "--target=linux --arch=aarch64" && ARCH == Arch::AArch64 {
+            continue;
+        }
         let r = cli::superc_env_in(
             p.dir(),
             "SC_NATIVE_STATS",
@@ -19569,7 +19576,13 @@ fn a_loop_step_in_its_parameters_register_moves_before_the_plan_takes_it() {
     if !nat::supported(tgt::host_os(), tgt::host_isa()) {
         return;
     }
-    assert(cli::superc_in(p.dir(), "build --profile=release -fblock-counts main.spc -o bin").ok(), "the program builds");
+    let hr = cli::superc_env_in(
+        p.dir(),
+        "SC_NATIVE_STATS",
+        "1",
+        "build --profile=release -fblock-counts main.spc -o bin",
+    );
+    assert(hr.ok() && hr.out_has("main native"), "the program builds natively");
     assert_eq(p.run_bin(), 0);
 }
 

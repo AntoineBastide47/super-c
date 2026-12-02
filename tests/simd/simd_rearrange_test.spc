@@ -1,9 +1,10 @@
 // Lane rearrangement (std/simd.spc): `swizzle` and `shuffle` over constant index lists and the
 // compositions written over them, the run-time `swizzle_or_zero` and `swizzle_checked`, and `compress`
-// and `expand`. Each runs against a scalar lane loop in one program, as a constant against its run
-// time, and the index list's rules are diagnosed at compile time or, over a generic parameter, per
-// instance; `interleave_rows4` against its byte rule.
+// and `expand`. Each runs against a scalar lane loop in one program, and the index list's rules are
+// diagnosed at compile time or, over a generic parameter, per instance; `interleave_rows4` against
+// its byte rule.
 import tests::harness as h;
+import tests::cli_harness as cli;
 
 const REARRANGEMENTS: str = M"(import std::simd;
 // Constant lists: identity, reverse, broadcast, the last lane of each operand, results narrower and
@@ -76,8 +77,10 @@ fn main_0(args: Vector<str>) i32 {
             return 13;
         }
     }
-    let r = comp(v, w) + comp(simd::iota::<f64, 8>(), Simd::<f64, 8>::splat(-0.5)) + comp(b, b + b);
-    return r + comp(simd::iota::<i64, 2>(), Simd::<i64, 2>::splat(9));
+    let f8 = Simd::<f64, 8>::from_array([-0.5, 1.5, -2.5, 3.5, -4.5, 5.5, -6.5, 7.5]);
+    let i2 = Simd::<i64, 2>::from_array([9, -13]);
+    let r = comp(v, w) + comp(simd::iota::<f64, 8>(), f8) + comp(b, b + b);
+    return r + comp(simd::iota::<i64, 2>(), i2);
 }
 // The run-time index vector: every index from 0 to N + 1 and the index type's maximum, for each
 // unsigned index type; `swizzle_checked` reports exactly the lanes past `N`.
@@ -138,10 +141,16 @@ fn all<const N: usize>(v: Simd<i32, N>, f: Simd<i32, N>) i32 {
 }
 fn main_2(args: Vector<str>) i32 {
     let k = args.len() as i32;
-    let r = all(simd::iota::<i32, 2>() + Simd::<i32, 2>::splat(k), Simd::<i32, 2>::splat(-k));
-    return r + all(simd::iota::<i32, 4>() + Simd::<i32, 4>::splat(k), Simd::<i32, 4>::splat(-k)) + all(
+    let r = all(
+        simd::iota::<i32, 2>() + Simd::<i32, 2>::splat(k),
+        Simd::<i32, 2>::from_array([-k, -k - 10]),
+    );
+    return r + all(
+        simd::iota::<i32, 4>() + Simd::<i32, 4>::splat(k),
+        Simd::<i32, 4>::from_array([-k, -k - 10, -k - 20, -k - 30]),
+    ) + all(
         simd::iota::<i32, 8>() + Simd::<i32, 8>::splat(k),
-        Simd::<i32, 8>::splat(-k),
+        Simd::<i32, 8>::from_array([-k, -k - 10, -k - 20, -k - 30, -k - 40, -k - 50, -k - 60, -k - 70]),
     );
 }
 // `interleave_rows4` against its byte rule: one to four rows, under, at and past a step of 16 columns and
@@ -240,8 +249,9 @@ fn index_list_rules_are_diagnosed() {
         "import std::simd;\nconst fn g<const K: usize>(v: Simd<u32, 4>) u32 {\n    return simd::swizzle(v, [K, 0, 0, 0])[0];\n}\nconst C: u32 = g::<5>(Simd::<u32, 4>::splat(1));\nfn main() i32 {\n    return C as i32;\n}\n",
         "constant 'C' cannot be evaluated at compile time: the index list names a lane past the lanes of its operands",
     );
-    // An instance's list is checked when the build lowers the instance.
-    h::expect_build_err(
+    // Instance-lowered diagnostics batched into one build: OOB generic index list and signed runtime indexes.
+    let mut errs = cli::Batch::new("", "");
+    errs.add(
         "a list past the lanes of one instance",
         M"(import std::simd;
 const fn up<const N: usize>() [usize; 2] {
@@ -256,15 +266,15 @@ fn main() i32 {
 )",
         "the index list names a lane past the lanes of its operands",
     );
-}
-
-// The run-time index vector: every index from 0 to N + 1 and the index type's maximum, for each
-// unsigned index type; `swizzle_checked` reports exactly the lanes past `N`.
-@test
-fn runtime_indexes_zero_and_report_the_lanes_past() {
-    h::expect_build_err(
-        "signed indexes",
+    errs.add(
+        "signed indexes for swizzle_or_zero",
         "import std::simd;\nfn main() i32 {\n    return simd::swizzle_or_zero(Simd::<i32, 4>::splat(1), Simd::<i32, 4>::splat(0))[0];\n}\n",
         "swizzle_or_zero: the indexes must be unsigned",
     );
+    errs.add(
+        "signed indexes for swizzle_checked",
+        "import std::simd;\nfn main() i32 {\n    let (v, _) = simd::swizzle_checked(Simd::<i32, 4>::splat(1), Simd::<i32, 4>::splat(0));\n    return v[0];\n}\n",
+        "swizzle_checked: the indexes must be unsigned",
+    );
+    h::expect_build_errs(errs);
 }

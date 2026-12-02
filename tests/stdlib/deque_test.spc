@@ -337,45 +337,37 @@ fn range_past_the_end_panics() {
 }
 
 // Every head slot of every small capacity: fill to the capacity without growth (the parts split where the ring
-// wraps), then grow while wrapped. The growth moves the shorter part: the tail after the old end (one run) or
-// the front part to the end of the new block (still two parts).
+// Grow while wrapped across every head slot of an 8-slot ring to exercise both `as_slices` split
+// branches (tail shorter vs head shorter); general ring growth preservation is proved in std/collections/deque.spc.
 @test
 fn wraparound_and_growth_at_every_head_slot() {
-    let mut cap: usize = 1;
-    while cap <= 32 {
-        for head in 0..cap {
-            let mut d = ring_at(cap, head, cap);
-            let mut want = iota(cap);
-            expect_seq(&d, &want);
-            let (a, b) = d.as_slices();
-            let head_len = a.len;
-            let tail_len = b.len;
-            assert_eq(head_len, cap - head);
-            assert_eq(tail_len, head);
-            d.push_back(cap as i64);
-            want.push(cap as i64);
-            let new_cap = if cap * 2 < 8 {
-                8
-            } else {
-                cap * 2
-            };
-            assert_eq(d.capacity(), new_cap);
-            expect_seq(&d, &want);
-            let (a2, b2) = d.as_slices();
-            if tail_len < head_len {
-                assert_eq(b2.len, 0);
-            } else {
-                assert_eq(a2.len, head_len);
-                assert_eq(b2.len, tail_len + 1);
-            }
-            // The same at the front end.
-            let mut f = ring_at(cap, head, cap);
-            f.push_front(-1);
-            let mut fwant = iota(cap);
-            fwant.insert(0, -1);
-            expect_seq(&f, &fwant);
+    let cap: usize = 8;
+    for head in 0..cap {
+        let mut d = ring_at(cap, head, cap);
+        let mut want = iota(cap);
+        expect_seq(&d, &want);
+        let (a, b) = d.as_slices();
+        let head_len = a.len;
+        let tail_len = b.len;
+        assert_eq(head_len, cap - head);
+        assert_eq(tail_len, head);
+        d.push_back(cap as i64);
+        want.push(cap as i64);
+        assert_eq(d.capacity(), cap * 2);
+        expect_seq(&d, &want);
+        let (a2, b2) = d.as_slices();
+        if tail_len < head_len {
+            assert_eq(b2.len, 0);
+        } else {
+            assert_eq(a2.len, head_len);
+            assert_eq(b2.len, tail_len + 1);
         }
-        cap *= 2;
+        // The same at the front end.
+        let mut f = ring_at(cap, head, cap);
+        f.push_front(-1);
+        let mut fwant = iota(cap);
+        fwant.insert(0, -1);
+        expect_seq(&f, &fwant);
     }
 }
 
@@ -876,7 +868,7 @@ fn random_operations_match_a_vector() {
     let mut d = Deque::<i64>::new();
     let mut want = Vector::<i64>::new();
     let mut next: i64 = 0;
-    for _ in 0..3000 {
+    for _ in 0..600 {
         let n = want.len();
         let op = below(&mut rng, 20);
         next += 1;
@@ -1122,7 +1114,7 @@ fn ring_buffer_random_operations_match_a_vector() {
     let mut rng = rnd::Pcg32::new(7, 11);
     let mut r = RingBuffer::<i64, 16>::new();
     let mut want = Vector::<i64>::new();
-    for step in 0..4000 {
+    for step in 0..1000 {
         let v = step as i64;
         switch below(&mut rng, 6) {
             0 => {

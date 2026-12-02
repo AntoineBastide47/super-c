@@ -5,6 +5,9 @@ import std::platform::env;
 
 @test
 fn set_get_unset_and_snapshot() {
+    defer {
+        let _ = unsafe env::unset("SC_PLAT_ENV_T");
+    }
     unsafe env::set("SC_PLAT_ENV_T", "a b=c \xC3\xA9").unwrap();
     let v = env::get("SC_PLAT_ENV_T").unwrap().unwrap();
     // The copy stays valid across a later change.

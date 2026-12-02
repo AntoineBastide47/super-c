@@ -54,19 +54,23 @@ const fn spread_u64(rng: &mut random::Pcg32) u64 {
     return next_u64(rng) >> rng.next_u32() % 64;
 }
 
-@test
-fn i8_methods_match_the_model_at_compile_time() {
-    assert_eq(I8_CHECK, 0u32);
-}
+static_assert(I8_CHECK == 0u32);
+static_assert(I16_CHECK == 0u32);
+static_assert(I32_CHECK == 0u32);
+static_assert(I64_CHECK == 0u32);
+static_assert(ISIZE_CHECK == 0u32);
+static_assert(U8_CHECK == 0u32);
+static_assert(U16_CHECK == 0u32);
+static_assert(U32_CHECK == 0u32);
+static_assert(U64_CHECK == 0u32);
+static_assert(USIZE_CHECK == 0u32);
+static_assert(F32_CHECK == 0u32);
+static_assert(F64_CHECK == 0u32);
+static_assert(TEXT_CHECK == 0u32);
 
 @test
 fn i8_methods_match_the_model_at_run_time() {
     assert_eq(i8_check(), 0u32);
-}
-
-@test
-fn i16_methods_match_the_model_at_compile_time() {
-    assert_eq(I16_CHECK, 0u32);
 }
 
 @test
@@ -75,18 +79,8 @@ fn i16_methods_match_the_model_at_run_time() {
 }
 
 @test
-fn i32_methods_match_the_model_at_compile_time() {
-    assert_eq(I32_CHECK, 0u32);
-}
-
-@test
 fn i32_methods_match_the_model_at_run_time() {
     assert_eq(i32_check(), 0u32);
-}
-
-@test
-fn i64_methods_match_the_model_at_compile_time() {
-    assert_eq(I64_CHECK, 0u32);
 }
 
 @test
@@ -95,18 +89,8 @@ fn i64_methods_match_the_model_at_run_time() {
 }
 
 @test
-fn isize_methods_match_the_model_at_compile_time() {
-    assert_eq(ISIZE_CHECK, 0u32);
-}
-
-@test
 fn isize_methods_match_the_model_at_run_time() {
     assert_eq(isize_check(), 0u32);
-}
-
-@test
-fn u8_methods_match_the_model_at_compile_time() {
-    assert_eq(U8_CHECK, 0u32);
 }
 
 @test
@@ -115,18 +99,8 @@ fn u8_methods_match_the_model_at_run_time() {
 }
 
 @test
-fn u16_methods_match_the_model_at_compile_time() {
-    assert_eq(U16_CHECK, 0u32);
-}
-
-@test
 fn u16_methods_match_the_model_at_run_time() {
     assert_eq(u16_check(), 0u32);
-}
-
-@test
-fn u32_methods_match_the_model_at_compile_time() {
-    assert_eq(U32_CHECK, 0u32);
 }
 
 @test
@@ -135,18 +109,8 @@ fn u32_methods_match_the_model_at_run_time() {
 }
 
 @test
-fn u64_methods_match_the_model_at_compile_time() {
-    assert_eq(U64_CHECK, 0u32);
-}
-
-@test
 fn u64_methods_match_the_model_at_run_time() {
     assert_eq(u64_check(), 0u32);
-}
-
-@test
-fn usize_methods_match_the_model_at_compile_time() {
-    assert_eq(USIZE_CHECK, 0u32);
 }
 
 @test
@@ -155,28 +119,13 @@ fn usize_methods_match_the_model_at_run_time() {
 }
 
 @test
-fn f32_methods_match_at_compile_time() {
-    assert_eq(F32_CHECK, 0u32);
-}
-
-@test
 fn f32_methods_match_at_run_time() {
     assert_eq(f32_check(), 0u32);
 }
 
 @test
-fn f64_methods_match_at_compile_time() {
-    assert_eq(F64_CHECK, 0u32);
-}
-
-@test
 fn f64_methods_match_at_run_time() {
     assert_eq(f64_check(), 0u32);
-}
-
-@test
-fn char_and_bool_methods_match_at_compile_time() {
-    assert_eq(TEXT_CHECK, 0u32);
 }
 
 @test
@@ -631,12 +580,12 @@ fn bool_then_runs_only_when_true() {
     let zero = "".len();
     let skipped = false.then(|| 1 / zero);
     assert(skipped.is_none(), "then ran its closure on false");
-    let taken = true.then(|| String::from("kept"));
-    assert(taken.unwrap().as_str() == "kept", "then lost its value");
-    let dropped = false.then_some(String::from("dropped"));
+    let taken = true.then(|| String::from_str("scalar-bool-then-heap-owned-kept"));
+    assert(taken.unwrap().as_str() == "scalar-bool-then-heap-owned-kept", "then lost its value");
+    let dropped = false.then_some(String::from_str("scalar-bool-then-heap-owned-dropped"));
     assert(dropped.is_none(), "then_some kept a value on false");
-    let some = true.then_some(String::from("some"));
-    assert(some.unwrap().as_str() == "some", "then_some lost its value");
+    let some = true.then_some(String::from_str("scalar-bool-then-heap-owned-some"));
+    assert(some.unwrap().as_str() == "scalar-bool-then-heap-owned-some", "then_some lost its value");
 }
 
 // A concrete f32 takes the prelude's `to_bits` (u32); a generic `T: sc::Float` keeps the interface's

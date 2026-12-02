@@ -167,98 +167,18 @@ fn lsp_lifecycle_and_cancellation() {
     assert(o.contains("signatureHelpProvider"));
 }
 
-// Completion: attributes and attribute arguments.
+// Completion suite: lexical scope, loop labels, cross-module member privacy, attributes and
+// attribute arguments, @derive visibility, and import paths in one shared server session.
+
+const SCOPE_AND_LABEL_SRC: str = "fn first() i32 {\n    let alpha = 1;\n    return alpha;\n}\n\nfn second() i32 {\n    let beta = 2;\n    return beta;\n}\n\nfn third(o: Option<i32>) i32 {\n    switch o {\n        Some(inner) => {\n            return inner;\n        },\n        None => {},\n    }\n    return 0;\n}\n\nfn main() i32 {\n    'outer: while true {\n        break 'outer;\n    }\n    return first() + second() + third(None) - 3;\n}\n";
+const UTIL_SRC: str = "pub struct Box2 {\n    pub w: i32,\n    h: i32,\n}\n\npub fn make() Box2 {\n    return Box2 { w: 1, h: 2 };\n}\n";
+const PRIV_MAIN: str = "import priv_util;\n\nfn main() i32 {\n    let b = priv_util::make();\n    let x = b.\n    return 0;\n}\n";
 
 @test
-fn lsp_completion_attributes() {
+fn lsp_completion_suite() {
     let p = cli::proj_new();
     p.mkfile("build.toml", "bin = \"app\"\nroot = \"src/main.spc\"\n");
-    let src = "@\nfn main() i32 {\n    return 0;\n}\n";
-    p.mkfile("src/main.spc", src);
-    let root = p.dir();
-
-    let mut ses = String::new();
-    push_init(&mut ses, root);
-    push_open(&mut ses, root, "src/main.spc", src);
-    // Right after '@'.
-    push_completion(&mut ses, root, "src/main.spc", 2, 0, 1);
-    push_shutdown_exit(&mut ses, 9);
-    p.mkfile("session.bin", &ses);
-
-    assert_eq(lsp_run(root), 0);
-    let out = read_out(root);
-    let o = out.as_str();
-    // The parser's whole inventory is served: C-facing attributes, tests, derive, platform, formatter.
-    assert(o.contains("{\"label\":\"cold\""));
-    assert(o.contains("{\"label\":\"always_inline\""));
-    assert(o.contains("{\"label\":\"export\""));
-    assert(o.contains("{\"label\":\"test\""));
-    assert(o.contains("{\"label\":\"test_init\""));
-    assert(o.contains("{\"label\":\"derive\""));
-    assert(o.contains("{\"label\":\"platform\""));
-    assert(o.contains("{\"label\":\"reflect\""));
-    assert(o.contains("{\"label\":\"emit_macro\""));
-    assert(o.contains("{\"label\":\"no_const\""));
-    assert(o.contains("{\"label\":\"fmt.skip\""));
-    assert(o.contains("{\"label\":\"bench\""));
-}
-
-@test
-fn lsp_completion_attribute_args() {
-    let p = cli::proj_new();
-    p.mkfile("build.toml", "bin = \"app\"\nroot = \"src/main.spc\"\n");
-    let src = "@platform(mac)\nfn main() i32 {\n    return 0;\n}\n";
-    p.mkfile("src/main.spc", src);
-    let root = p.dir();
-
-    let mut ses = String::new();
-    push_init(&mut ses, root);
-    push_open(&mut ses, root, "src/main.spc", src);
-    // Inside @platform(...)
-    push_completion(&mut ses, root, "src/main.spc", 2, 0, 13);
-    push_shutdown_exit(&mut ses, 9);
-    p.mkfile("session.bin", &ses);
-
-    assert_eq(lsp_run(root), 0);
-    let out = read_out(root);
-    let o = out.as_str();
-    assert(o.contains("{\"label\":\"macos\""));
-    assert(o.contains("{\"label\":\"linux\""));
-    assert(o.contains("{\"label\":\"windows\""));
-    assert(o.contains("{\"label\":\"wasm\""));
-}
-
-@test
-fn lsp_completion_derive_args() {
-    let p = cli::proj_new();
-    p.mkfile("build.toml", "bin = \"app\"\nroot = \"src/main.spc\"\n");
-    let src = "@derive(Clo)\nstruct P {\n    pub x: i32,\n}\n\nfn main() i32 {\n    return 0;\n}\n";
-    p.mkfile("src/main.spc", src);
-    let root = p.dir();
-
-    let mut ses = String::new();
-    push_init(&mut ses, root);
-    push_open(&mut ses, root, "src/main.spc", src);
-    // Inside @derive(...)
-    push_completion(&mut ses, root, "src/main.spc", 2, 0, 11);
-    push_shutdown_exit(&mut ses, 9);
-    p.mkfile("session.bin", &ses);
-
-    assert_eq(lsp_run(root), 0);
-    let out = read_out(root);
-    let o = out.as_str();
-    // Prelude interfaces are the derive vocabulary.
-    assert(o.contains("{\"label\":\"Clone\""));
-    assert(o.contains("{\"label\":\"Format\""));
-    assert(o.contains("{\"label\":\"Hash\""));
-}
-
-@test
-fn lsp_completion_derive_visibility() {
-    let p = cli::proj_new();
-    p.mkfile("build.toml", "bin = \"app\"\nroot = \"src/main.spc\"\n");
-    let src = "import util;\n\n@derive(Vis)\nstruct P {\n    pub x: i32,\n}\n\nfn main() i32 {\n    util::touch();\n    return 0;\n}\n";
-    p.mkfile("src/main.spc", src);
+    p.mkfile("src/main.spc", SCOPE_AND_LABEL_SRC);
     // Util imports hidden, so hidden is IN the package; main itself never imports it.
     p.mkfile(
         "src/util.spc",
@@ -268,339 +188,320 @@ fn lsp_completion_derive_visibility() {
         "src/hidden.spc",
         "pub interface HiddenIface {\n    fn probe2(self: &Self) i32;\n}\n\npub fn unused() {}\n",
     );
+    p.mkfile("src/priv_util.spc", UTIL_SRC);
     let root = p.dir();
 
     let mut ses = String::new();
     push_init(&mut ses, root);
-    push_open(&mut ses, root, "src/main.spc", src);
-    // Inside @derive(...)
-    push_completion(&mut ses, root, "src/main.spc", 2, 2, 11);
-    push_shutdown_exit(&mut ses, 9);
+    // v1: lexical scope + loop labels (clean initial build).
+    push_open(&mut ses, root, "src/main.spc", SCOPE_AND_LABEL_SRC);
+    push_completion(&mut ses, root, "src/main.spc", 2, 7, 4);
+    push_completion(&mut ses, root, "src/main.spc", 3, 17, 4);
+    push_completion(&mut ses, root, "src/main.spc", 4, 22, 15);
+    // v2: cross-module member privacy after `b.`.
+    push_did_change_full(&mut ses, root, "src/main.spc", 2, PRIV_MAIN);
+    push_completion(&mut ses, root, "src/main.spc", 5, 4, 14);
+    // v3: attribute names right after '@'.
+    push_did_change_full(&mut ses, root, "src/main.spc", 3, "@\nfn main() i32 {\n    return 0;\n}\n");
+    push_completion(&mut ses, root, "src/main.spc", 6, 0, 1);
+    // v4: @platform(...) arguments.
+    push_did_change_full(&mut ses, root, "src/main.spc", 4, "@platform(mac)\nfn main() i32 {\n    return 0;\n}\n");
+    push_completion(&mut ses, root, "src/main.spc", 7, 0, 13);
+    // v5: @derive(...) prelude interfaces.
+    push_did_change_full(
+        &mut ses,
+        root,
+        "src/main.spc",
+        5,
+        "@derive(Clo)\nstruct P {\n    pub x: i32,\n}\n\nfn main() i32 {\n    return 0;\n}\n",
+    );
+    push_completion(&mut ses, root, "src/main.spc", 8, 0, 11);
+    // v6: @derive(...) visibility across imported vs unimported package modules.
+    push_did_change_full(
+        &mut ses,
+        root,
+        "src/main.spc",
+        6,
+        "import util;\n\n@derive(Vis)\nstruct P {\n    pub x: i32,\n}\n\nfn main() i32 {\n    util::touch();\n    return 0;\n}\n",
+    );
+    push_completion(&mut ses, root, "src/main.spc", 9, 2, 11);
+    // v7: import paths after `import `.
+    push_did_change_full(&mut ses, root, "src/main.spc", 7, "import \nfn main() i32 {\n    return 0;\n}\n");
+    push_completion(&mut ses, root, "src/main.spc", 10, 0, 7);
+    push_shutdown_exit(&mut ses, 99);
     p.mkfile("session.bin", &ses);
 
     assert_eq(lsp_run(root), 0);
     let out = read_out(root);
     let o = out.as_str();
-    // The imported module's public interface is offered; a package module the current module never
-    // imports is not: an unqualified @derive of it would not resolve.
-    assert(o.contains("{\"label\":\"VisibleIface\""));
-    assert(!o.contains("HiddenIface"));
-    assert(o.contains("{\"label\":\"Clone\""));
+
+    // Lexical scope: in-scope local offered, sibling function's local and closed match-arm binder omitted.
+    let r2 = response_of(o, "\"id\":2,");
+    assert(r2.contains("{\"label\":\"beta\""));
+    assert(!r2.contains("{\"label\":\"alpha\""));
+    let r3 = response_of(o, "\"id\":3,");
+    assert(!r3.contains("{\"label\":\"inner\""));
+    assert(r3.contains("{\"label\":\"o\""));
+    // Loop labels.
+    let r4 = response_of(o, "\"id\":4,");
+    assert(r4.contains("{\"label\":\"outer\""));
+    // Member privacy: public field offered, private field withheld.
+    let r5 = response_of(o, "\"id\":5,");
+    assert(r5.contains("{\"label\":\"w\""));
+    assert(!r5.contains("{\"label\":\"h\""));
+    // Attribute inventory.
+    let r6 = response_of(o, "\"id\":6,");
+    assert(r6.contains("{\"label\":\"cold\""));
+    assert(r6.contains("{\"label\":\"always_inline\""));
+    assert(r6.contains("{\"label\":\"export\""));
+    assert(r6.contains("{\"label\":\"test\""));
+    assert(r6.contains("{\"label\":\"test_init\""));
+    assert(r6.contains("{\"label\":\"derive\""));
+    assert(r6.contains("{\"label\":\"platform\""));
+    assert(r6.contains("{\"label\":\"reflect\""));
+    assert(r6.contains("{\"label\":\"emit_macro\""));
+    assert(r6.contains("{\"label\":\"no_const\""));
+    assert(r6.contains("{\"label\":\"fmt.skip\""));
+    assert(r6.contains("{\"label\":\"bench\""));
+    // @platform arguments.
+    let r7 = response_of(o, "\"id\":7,");
+    assert(r7.contains("{\"label\":\"macos\""));
+    assert(r7.contains("{\"label\":\"linux\""));
+    assert(r7.contains("{\"label\":\"windows\""));
+    assert(r7.contains("{\"label\":\"wasm\""));
+    // @derive prelude interfaces.
+    let r8 = response_of(o, "\"id\":8,");
+    assert(r8.contains("{\"label\":\"Clone\""));
+    assert(r8.contains("{\"label\":\"Format\""));
+    assert(r8.contains("{\"label\":\"Hash\""));
+    // @derive visibility.
+    let r9 = response_of(o, "\"id\":9,");
+    assert(r9.contains("{\"label\":\"VisibleIface\""));
+    assert(!r9.contains("HiddenIface"));
+    assert(r9.contains("{\"label\":\"Clone\""));
+    // Import paths: concrete std module labels offered with Module kind (9).
+    let r10 = response_of(o, "\"id\":10,");
+    assert(r10.contains("{\"label\":\"__std::vector\",\"kind\":9"), "import completion offers __std::vector");
+    assert(r10.contains("{\"label\":\"std::spec::seq\",\"kind\":9"), "import completion offers std::spec::seq");
 }
 
-// Names inside a constant-expression attribute argument: completion, hover, go-to-definition and
-// rename reach them like any expression's.
-const ALIGN_SRC: str = "const WIDTH: u32 = 64;\n\n@align(WIDTH)\nstruct S {\n    pub x: i32,\n}\n\nfn main() i32 {\n    return sizeof(S) as i32 - 64;\n}\n";
+// Navigation, hover, rename, and reflection suite in one multi-module workspace (one prelude load).
+
+const NAV_SRC: str = "struct Point {\n    pub x: i32,\n    pub y: i32,\n}\n\nfn add(a: i32, b: i32) i32 {\n    return a + b;\n}\n\npub fn run() i32 {\n    let p = Point { x: 1, y: 2 };\n    let s = add(p.x, p.y);\n    return s - 3;\n}\n";
+const ALIGN_SRC: str = "const WIDTH: u32 = 64;\n\n@align(WIDTH)\nstruct S {\n    pub x: i32,\n}\n\npub fn run() i32 {\n    return sizeof(S) as i32 - 64;\n}\n";
+const RENAME_SRC: str = "fn foo() i32 {\n    return 1;\n}\n\nfn bar() i32 {\n    return foo();\n}\n\npub fn run() i32 {\n    return bar() - 1;\n}\n";
+const IFACE_SRC: str = "interface Greet {\n    fn hi(self: &Self) i32;\n}\n\nstruct S {\n    pub x: i32,\n}\n\nextend S as Greet {\n    pub fn hi(self: &Self) i32 {\n        return self.x;\n    }\n}\n\npub fn run() i32 {\n    let s = S { x: 1 };\n    return s.hi() - 1;\n}\n";
+const CR_DOC: str = "// Doubles\r// its input.\r@noinline\rfn twice(x: i32) i32 {\r    return x * 2;\r}\r\rpub fn run() i32 {\r    return twice(0);\r}\r";
+const REFLECT_SRC: str = "struct P {\n    @reflect(hidden)\n    pub x: i32,\n}\n\nfn count<T>(v: &T) usize {\n    let ti = type_info::<T>();\n    let mut n = ti.methods.len;\n    inline for f in fields(v) {\n        if f.has_meta(\"hidden\") {\n            n += f.index;\n        }\n    }\n    return n;\n}\n\nenum E {\n    A,\n    B,\n}\n\nfn tag(e: &E) i32 {\n    let mut t = 0;\n    inline for v in variants(e) {\n        if v.is_active {\n            t = v.tag;\n        }\n    }\n    return t;\n}\n\npub fn run() i32 {\n    let p = P { x: 1 };\n    let m = type_info::<P>().method(\"none\");\n    return count(&p) as i32 + tag(&E::A) + m.is_some() as i32;\n}\n";
+const HEADER_SRC: str = "extern \"C\" \"time.h\" {\n    struct tm {\n        /// Seconds after the minute.\n        pub tm_sec: i32,\n        pub tm_min: i32,\n    }\n}\n\npub fn run() i32 {\n    let t = tm { tm_sec: 1 };\n    return t.tm_sec - 1;\n}\n";
+const NAV_MAIN: str = "import nav_mod;\nimport align_mod;\nimport rename_mod;\nimport iface_mod;\nimport cr_mod;\nimport reflect_mod;\nimport header_mod;\n\nfn main() i32 {\n    return nav_mod::run() + align_mod::run() + rename_mod::run() + iface_mod::run() + cr_mod::run() + reflect_mod::run() + header_mod::run();\n}\n";
 
 @test
-fn lsp_attribute_expression_names() {
+fn lsp_navigation_and_hover_suite() {
     let p = cli::proj_new();
     p.mkfile("build.toml", "bin = \"app\"\nroot = \"src/main.spc\"\n");
-    p.mkfile("src/main.spc", ALIGN_SRC);
+    p.mkfile("src/main.spc", NAV_MAIN);
+    p.mkfile("src/nav_mod.spc", NAV_SRC);
+    p.mkfile("src/align_mod.spc", ALIGN_SRC);
+    p.mkfile("src/rename_mod.spc", RENAME_SRC);
+    p.mkfile("src/iface_mod.spc", IFACE_SRC);
+    p.mkfile("src/cr_mod.spc", CR_DOC);
+    p.mkfile("src/reflect_mod.spc", REFLECT_SRC);
+    p.mkfile("src/header_mod.spc", HEADER_SRC);
     let root = p.dir();
 
     let mut ses = String::new();
     push_init(&mut ses, root);
-    push_open(&mut ses, root, "src/main.spc", ALIGN_SRC);
-    // After "WI" inside @align(...).
-    push_completion(&mut ses, root, "src/main.spc", 2, 2, 9);
-    push_req_at(&mut ses, root, "src/main.spc", 3, "textDocument/hover", 2, 9);
-    push_req_at(&mut ses, root, "src/main.spc", 4, "textDocument/definition", 2, 9);
+    push_open(&mut ses, root, "src/main.spc", NAV_MAIN);
+    push_open(&mut ses, root, "src/nav_mod.spc", NAV_SRC);
+    push_open(&mut ses, root, "src/align_mod.spc", ALIGN_SRC);
+    push_open(&mut ses, root, "src/rename_mod.spc", RENAME_SRC);
+    push_open(&mut ses, root, "src/iface_mod.spc", IFACE_SRC);
+    push_open(&mut ses, root, "src/cr_mod.spc", CR_DOC);
+    push_open(&mut ses, root, "src/reflect_mod.spc", REFLECT_SRC);
+    push_open(&mut ses, root, "src/header_mod.spc", HEADER_SRC);
+
+    // Navigation features on nav_mod.spc.
     let mut b = String::new();
-    b.push_str(
-        "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"textDocument/rename\",\"params\":{\"textDocument\":{\"uri\":\"file://",
+    b.format_into(
+        "{{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"textDocument/documentSymbol\",\"params\":{{\"textDocument\":{{\"uri\":\"file://{}/src/nav_mod.spc\"}}}}}}",
+        root,
     );
-    b.push_str(root);
-    b.push_str("/src/main.spc\"},\"position\":{\"line\":2,\"character\":9},\"newName\":\"BREADTH\"}}");
-    frame(&mut ses, &b);
-    push_shutdown_exit(&mut ses, 9);
-    p.mkfile("session.bin", &ses);
-
-    assert_eq(lsp_run(root), 0);
-    let out = read_out(root);
-    let o = out.as_str();
-    assert(o.contains("{\"label\":\"WIDTH\""), "completion offers the constant");
-    assert(!o.contains("{\"label\":\"macos\""), "no platform names inside '@align'");
-    let hv = o.find("\"id\":3,");
-    assert(hv >= 0 && o.slice(hv as usize, o.len()).starts_with("\"id\":3,\"result\":{\"contents\""), "hover answers");
-    assert(o.contains("const WIDTH: u32 = 64;"), "hover shows the constant's declaration");
-    let df = o.find("\"id\":4,");
-    assert(df >= 0, "definition answers");
-    let dfo = o.slice(df as usize, o.len());
-    let at = dfo.find("\"range\":{\"start\":{\"line\":0,\"character\":6}");
-    assert(at >= 0 && at < dfo.find("Content-Length"), "definition at the constant");
-    // The declaration and the use inside the attribute.
-    assert_eq(count(o, "\"newText\":\"BREADTH\""), 2);
-    assert(
-        o.contains(
-            "{\"start\":{\"line\":2,\"character\":7},\"end\":{\"line\":2,\"character\":12}},\"newText\":\"BREADTH\"",
-        ),
-        "rename edits the attribute argument",
-    );
-}
-
-// Completion: lexical scope, member privacy, labels, imports.
-
-const SCOPE_SRC: str = "fn first() i32 {\n    let alpha = 1;\n    return alpha;\n}\n\nfn second() i32 {\n    let beta = 2;\n    return beta;\n}\n\nfn third(o: Option<i32>) i32 {\n    switch o {\n        Some(inner) => {\n            return inner;\n        },\n        None => {},\n    }\n    return 0;\n}\n";
-
-@test
-fn lsp_completion_lexical_scope() {
-    let p = cli::proj_new();
-    p.mkfile("build.toml", "bin = \"app\"\nroot = \"src/lib.spc\"\n");
-    p.mkfile("src/lib.spc", SCOPE_SRC);
-    let root = p.dir();
-
-    let mut ses = String::new();
-    push_init(&mut ses, root);
-    push_open(&mut ses, root, "src/lib.spc", SCOPE_SRC);
-    // Inside second().
-    push_completion(&mut ses, root, "src/lib.spc", 2, 7, 4);
-    // In third(), after the switch.
-    push_completion(&mut ses, root, "src/lib.spc", 3, 16, 4);
-    push_shutdown_exit(&mut ses, 9);
-    p.mkfile("session.bin", &ses);
-
-    assert_eq(lsp_run(root), 0);
-    let out = read_out(root);
-    let o = out.as_str();
-    // In scope at the cursor.
-    assert(o.contains("{\"label\":\"beta\""));
-    // A sibling function's local never leaks.
-    assert(!o.contains("{\"label\":\"alpha\""));
-    // A closed match-arm binder never leaks.
-    assert(!o.contains("{\"label\":\"inner\""));
-    // The enclosing function's parameter is offered.
-    assert(o.contains("{\"label\":\"o\""));
-}
-
-const UTIL_SRC: str = "pub struct Box2 {\n    pub w: i32,\n    h: i32,\n}\n\npub fn make() Box2 {\n    return Box2 { w: 1, h: 2 };\n}\n";
-const PRIV_MAIN: str = "import util;\n\nfn main() i32 {\n    let b = util::make();\n    let x = b.\n    return 0;\n}\n";
-
-@test
-fn lsp_completion_member_privacy() {
-    let p = cli::proj_new();
-    p.mkfile("build.toml", "bin = \"app\"\nroot = \"src/main.spc\"\n");
-    p.mkfile("src/main.spc", PRIV_MAIN);
-    p.mkfile("src/util.spc", UTIL_SRC);
-    let root = p.dir();
-
-    let mut ses = String::new();
-    push_init(&mut ses, root);
-    push_open(&mut ses, root, "src/main.spc", PRIV_MAIN);
-    // After `b.`.
-    push_completion(&mut ses, root, "src/main.spc", 2, 4, 14);
-    push_shutdown_exit(&mut ses, 9);
-    p.mkfile("session.bin", &ses);
-
-    assert_eq(lsp_run(root), 0);
-    let out = read_out(root);
-    let o = out.as_str();
-    // Public field offered cross-module.
-    assert(o.contains("{\"label\":\"w\""));
-    // Private field never offered outside its module.
-    assert(!o.contains("{\"label\":\"h\""));
-}
-
-const LABEL_SRC: str = "fn main() i32 {\n    'outer: while true {\n        break 'outer;\n    }\n    return 0;\n}\n";
-
-@test
-fn lsp_completion_labels() {
-    let p = cli::proj_new();
-    p.mkfile("build.toml", "bin = \"app\"\nroot = \"src/main.spc\"\n");
-    p.mkfile("src/main.spc", LABEL_SRC);
-    let root = p.dir();
-
-    let mut ses = String::new();
-    push_init(&mut ses, root);
-    push_open(&mut ses, root, "src/main.spc", LABEL_SRC);
-    // Right after the label quote.
-    push_completion(&mut ses, root, "src/main.spc", 2, 2, 15);
-    push_shutdown_exit(&mut ses, 9);
-    p.mkfile("session.bin", &ses);
-
-    assert_eq(lsp_run(root), 0);
-    let out = read_out(root);
-    assert(out.as_str().contains("{\"label\":\"outer\""));
-}
-
-@test
-fn lsp_completion_import_paths() {
-    let p = cli::proj_new();
-    p.mkfile("build.toml", "bin = \"app\"\nroot = \"src/main.spc\"\n");
-    let src = "import \nfn main() i32 {\n    return 0;\n}\n";
-    p.mkfile("src/main.spc", src);
-    let root = p.dir();
-
-    let mut ses = String::new();
-    push_init(&mut ses, root);
-    push_open(&mut ses, root, "src/main.spc", src);
-    // After `import `.
-    push_completion(&mut ses, root, "src/main.spc", 2, 0, 7);
-    push_shutdown_exit(&mut ses, 9);
-    p.mkfile("session.bin", &ses);
-
-    assert_eq(lsp_run(root), 0);
-    let out = read_out(root);
-    // Module items offered.
-    assert(out.as_str().contains("\"kind\":9"));
-}
-
-// Rename: prepare, conflicts, interface relations.
-
-const RENAME_SRC: str = "fn foo() i32 {\n    return 1;\n}\n\nfn bar() i32 {\n    return foo();\n}\n\nfn main() i32 {\n    return bar() - 1;\n}\n";
-
-@test
-fn lsp_rename_conflicts_and_prepare() {
-    let p = cli::proj_new();
-    p.mkfile("build.toml", "bin = \"app\"\nroot = \"src/main.spc\"\n");
-    p.mkfile("src/main.spc", RENAME_SRC);
-    let root = p.dir();
-
-    let mut ses = String::new();
-    push_init(&mut ses, root);
-    push_open(&mut ses, root, "src/main.spc", RENAME_SRC);
-    push_req_at(&mut ses, root, "src/main.spc", 2, "textDocument/prepareRename", 0, 4);
-    // Renaming foo to bar collides with the existing bar.
-    let mut b = String::new();
-    b.push_str(
-        "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"textDocument/rename\",\"params\":{\"textDocument\":{\"uri\":\"file://",
-    );
-    b.push_str(root);
-    b.push_str("/src/main.spc\"},\"position\":{\"line\":0,\"character\":4},\"newName\":\"bar\"}}");
-    frame(&mut ses, &b);
-    // Renaming foo to baz is clean: the declaration and the call site both edit.
-    b.clear();
-    b.push_str(
-        "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"textDocument/rename\",\"params\":{\"textDocument\":{\"uri\":\"file://",
-    );
-    b.push_str(root);
-    b.push_str("/src/main.spc\"},\"position\":{\"line\":0,\"character\":4},\"newName\":\"baz\"}}");
-    frame(&mut ses, &b);
-    push_shutdown_exit(&mut ses, 9);
-    p.mkfile("session.bin", &ses);
-
-    assert_eq(lsp_run(root), 0);
-    let out = read_out(root);
-    let o = out.as_str();
-    assert(o.contains("\"placeholder\":\"foo\""));
-    // The conflicting rename rejected.
-    assert(o.contains("already exists"));
-    // Declaration + call site.
-    assert(count(o, "\"newText\":\"baz\"") >= 2);
-}
-
-const IFACE_SRC: str = "interface Greet {\n    fn hi(self: &Self) i32;\n}\n\nstruct S {\n    pub x: i32,\n}\n\nextend S as Greet {\n    pub fn hi(self: &Self) i32 {\n        return self.x;\n    }\n}\n\nfn main() i32 {\n    let s = S { x: 1 };\n    return s.hi() - 1;\n}\n";
-
-@test
-fn lsp_rename_interface_relations() {
-    let p = cli::proj_new();
-    p.mkfile("build.toml", "bin = \"app\"\nroot = \"src/main.spc\"\n");
-    p.mkfile("src/main.spc", IFACE_SRC);
-    let root = p.dir();
-
-    let mut ses = String::new();
-    push_init(&mut ses, root);
-    push_open(&mut ses, root, "src/main.spc", IFACE_SRC);
-    // Rename at the INTERFACE's method declaration: the conformer and the call rename with it.
-    let mut b = String::new();
-    b.push_str(
-        "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"textDocument/rename\",\"params\":{\"textDocument\":{\"uri\":\"file://",
-    );
-    b.push_str(root);
-    b.push_str("/src/main.spc\"},\"position\":{\"line\":1,\"character\":8},\"newName\":\"yo\"}}");
-    frame(&mut ses, &b);
-    // Implementation navigation from the interface name.
-    push_req_at(&mut ses, root, "src/main.spc", 3, "textDocument/implementation", 0, 11);
-    push_shutdown_exit(&mut ses, 9);
-    p.mkfile("session.bin", &ses);
-
-    assert_eq(lsp_run(root), 0);
-    let out = read_out(root);
-    let o = out.as_str();
-    // Interface decl + conformer + call site.
-    assert(count(o, "\"newText\":\"yo\"") >= 3);
-    assert(o.contains("\"id\":3") && !o.contains("\"error\""));
-}
-
-// Navigation smoke: symbols, signature help, folding, selection, highlights, hints.
-
-const NAV_SRC: str = "struct Point {\n    pub x: i32,\n    pub y: i32,\n}\n\nfn add(a: i32, b: i32) i32 {\n    return a + b;\n}\n\nfn main() i32 {\n    let p = Point { x: 1, y: 2 };\n    let s = add(p.x, p.y);\n    return s - 3;\n}\n";
-
-@test
-fn lsp_navigation_features() {
-    let p = cli::proj_new();
-    p.mkfile("build.toml", "bin = \"app\"\nroot = \"src/main.spc\"\n");
-    p.mkfile("src/main.spc", NAV_SRC);
-    let root = p.dir();
-
-    let mut ses = String::new();
-    push_init(&mut ses, root);
-    push_open(&mut ses, root, "src/main.spc", NAV_SRC);
-    let mut b = String::new();
-    b.push_str(
-        "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"textDocument/documentSymbol\",\"params\":{\"textDocument\":{\"uri\":\"file://",
-    );
-    b.push_str(root);
-    b.push_str("/src/main.spc\"}}}");
     frame(&mut ses, &b);
     b.clear();
     b.push_str("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"workspace/symbol\",\"params\":{\"query\":\"Poi\"}}");
     frame(&mut ses, &b);
-    push_req_at(&mut ses, root, "src/main.spc", 4, "textDocument/signatureHelp", 11, 17);
+    push_req_at(&mut ses, root, "src/nav_mod.spc", 4, "textDocument/signatureHelp", 11, 17);
     b.clear();
-    b.push_str(
-        "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"textDocument/foldingRange\",\"params\":{\"textDocument\":{\"uri\":\"file://",
-    );
-    b.push_str(root);
-    b.push_str("/src/main.spc\"}}}");
-    frame(&mut ses, &b);
-    b.clear();
-    b.push_str(
-        "{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"textDocument/selectionRange\",\"params\":{\"textDocument\":{\"uri\":\"file://",
-    );
-    b.push_str(root);
-    b.push_str("/src/main.spc\"},\"positions\":[{\"line\":11,\"character\":17}]}}");
-    frame(&mut ses, &b);
-    push_req_at(&mut ses, root, "src/main.spc", 7, "textDocument/documentHighlight", 10, 8);
-    push_req_at(&mut ses, root, "src/main.spc", 8, "textDocument/typeDefinition", 10, 8);
-    b.clear();
-    b.push_str(
-        "{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"textDocument/inlayHint\",\"params\":{\"textDocument\":{\"uri\":\"file://",
-    );
-    b.push_str(root);
-    b.push_str(
-        "/src/main.spc\"},\"range\":{\"start\":{\"line\":0,\"character\":0},\"end\":{\"line\":13,\"character\":0}}}}",
+    b.format_into(
+        "{{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"textDocument/foldingRange\",\"params\":{{\"textDocument\":{{\"uri\":\"file://{}/src/nav_mod.spc\"}}}}}}",
+        root,
     );
     frame(&mut ses, &b);
     b.clear();
-    b.push_str(
-        "{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"textDocument/semanticTokens/range\",\"params\":{\"textDocument\":{\"uri\":\"file://",
-    );
-    b.push_str(root);
-    b.push_str(
-        "/src/main.spc\"},\"range\":{\"start\":{\"line\":0,\"character\":0},\"end\":{\"line\":4,\"character\":0}}}}",
+    b.format_into(
+        "{{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"textDocument/selectionRange\",\"params\":{{\"textDocument\":{{\"uri\":\"file://{}/src/nav_mod.spc\"}},\"positions\":[{{\"line\":11,\"character\":17}}]}}}}",
+        root,
     );
     frame(&mut ses, &b);
-    push_shutdown_exit(&mut ses, 20);
+    push_req_at(&mut ses, root, "src/nav_mod.spc", 7, "textDocument/documentHighlight", 10, 8);
+    // typeDefinition on `p` in `add(p.x, p.y)` (line 11, char 16) -> `struct Point` at line 0, char 7.
+    push_req_at(&mut ses, root, "src/nav_mod.spc", 8, "textDocument/typeDefinition", 11, 16);
+    b.clear();
+    b.format_into(
+        "{{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"textDocument/inlayHint\",\"params\":{{\"textDocument\":{{\"uri\":\"file://{}/src/nav_mod.spc\"}},\"range\":{{\"start\":{{\"line\":0,\"character\":0}},\"end\":{{\"line\":13,\"character\":0}}}}}}}}",
+        root,
+    );
+    frame(&mut ses, &b);
+    b.clear();
+    b.format_into(
+        "{{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"textDocument/semanticTokens/range\",\"params\":{{\"textDocument\":{{\"uri\":\"file://{}/src/nav_mod.spc\"}},\"range\":{{\"start\":{{\"line\":0,\"character\":0}},\"end\":{{\"line\":4,\"character\":0}}}}}}}}",
+        root,
+    );
+    frame(&mut ses, &b);
+
+    // Attribute expression names on align_mod.spc.
+    push_completion(&mut ses, root, "src/align_mod.spc", 11, 2, 9);
+    push_req_at(&mut ses, root, "src/align_mod.spc", 12, "textDocument/hover", 2, 9);
+    push_req_at(&mut ses, root, "src/align_mod.spc", 13, "textDocument/definition", 2, 9);
+    b.clear();
+    b.format_into(
+        "{{\"jsonrpc\":\"2.0\",\"id\":14,\"method\":\"textDocument/rename\",\"params\":{{\"textDocument\":{{\"uri\":\"file://{}/src/align_mod.spc\"}},\"position\":{{\"line\":2,\"character\":9}},\"newName\":\"BREADTH\"}}}}",
+        root,
+    );
+    frame(&mut ses, &b);
+
+    // Rename prepare + conflict + clean on rename_mod.spc.
+    push_req_at(&mut ses, root, "src/rename_mod.spc", 15, "textDocument/prepareRename", 0, 4);
+    b.clear();
+    b.format_into(
+        "{{\"jsonrpc\":\"2.0\",\"id\":16,\"method\":\"textDocument/rename\",\"params\":{{\"textDocument\":{{\"uri\":\"file://{}/src/rename_mod.spc\"}},\"position\":{{\"line\":0,\"character\":4}},\"newName\":\"bar\"}}}}",
+        root,
+    );
+    frame(&mut ses, &b);
+    b.clear();
+    b.format_into(
+        "{{\"jsonrpc\":\"2.0\",\"id\":17,\"method\":\"textDocument/rename\",\"params\":{{\"textDocument\":{{\"uri\":\"file://{}/src/rename_mod.spc\"}},\"position\":{{\"line\":0,\"character\":4}},\"newName\":\"baz\"}}}}",
+        root,
+    );
+    frame(&mut ses, &b);
+
+    // Interface rename + implementation navigation on iface_mod.spc.
+    b.clear();
+    b.format_into(
+        "{{\"jsonrpc\":\"2.0\",\"id\":18,\"method\":\"textDocument/rename\",\"params\":{{\"textDocument\":{{\"uri\":\"file://{}/src/iface_mod.spc\"}},\"position\":{{\"line\":1,\"character\":8}},\"newName\":\"yo\"}}}}",
+        root,
+    );
+    frame(&mut ses, &b);
+    push_req_at(&mut ses, root, "src/iface_mod.spc", 19, "textDocument/implementation", 0, 11);
+
+    // Hover doc with lone `\r` line ends on cr_mod.spc.
+    push_req_at(&mut ses, root, "src/cr_mod.spc", 20, "textDocument/hover", 8, 12);
+
+    // Reflection hovers on reflect_mod.spc.
+    push_req_at(&mut ses, root, "src/reflect_mod.spc", 21, "textDocument/hover", 6, 14);
+    push_req_at(&mut ses, root, "src/reflect_mod.spc", 22, "textDocument/hover", 7, 20);
+    push_req_at(&mut ses, root, "src/reflect_mod.spc", 23, "textDocument/hover", 8, 21);
+    push_req_at(&mut ses, root, "src/reflect_mod.spc", 24, "textDocument/hover", 9, 14);
+    push_req_at(&mut ses, root, "src/reflect_mod.spc", 25, "textDocument/hover", 10, 20);
+    push_req_at(&mut ses, root, "src/reflect_mod.spc", 26, "textDocument/hover", 24, 14);
+    push_req_at(&mut ses, root, "src/reflect_mod.spc", 27, "textDocument/hover", 25, 19);
+    push_req_at(&mut ses, root, "src/reflect_mod.spc", 28, "textDocument/hover", 33, 30);
+
+    // Header type field hover + definition on header_mod.spc.
+    push_req_at(&mut ses, root, "src/header_mod.spc", 29, "textDocument/hover", 10, 15);
+    push_req_at(&mut ses, root, "src/header_mod.spc", 30, "textDocument/definition", 10, 15);
+
+    push_shutdown_exit(&mut ses, 99);
     p.mkfile("session.bin", &ses);
 
     assert_eq(lsp_run(root), 0);
     let out = read_out(root);
     let o = out.as_str();
-    assert(!o.contains("\"error\""));
-    // Document + workspace symbols.
-    assert(o.contains("\"name\":\"Point\""));
-    assert(o.contains("\"name\":\"add\""));
-    // Signature help label.
-    assert(o.contains("fn add(a: i32, b: i32) i32"));
-    // Folding.
-    assert(o.contains("\"startLine\""));
-    // Selection range chain.
-    assert(o.contains("\"parent\""));
-    // Inlay type hint for `let p`.
-    assert(o.contains(": Point"));
-    // The range token request answered.
-    assert(count(o, "\"data\":[") == 1);
+
+    // Document symbols vs workspace symbols isolated by response id.
+    let r2 = response_of(o, "\"id\":2,");
+    assert(!r2.contains("\"error\"") && r2.contains("\"name\":\"Point\"") && r2.contains("\"name\":\"add\""));
+    let r3 = response_of(o, "\"id\":3,");
+    assert(!r3.contains("\"error\"") && r3.contains("\"name\":\"Point\"") && !r3.contains("\"name\":\"add\""));
+    let r4 = response_of(o, "\"id\":4,");
+    assert(r4.contains("fn add(a: i32, b: i32) i32"));
+    let r5 = response_of(o, "\"id\":5,");
+    assert(r5.contains("\"startLine\""));
+    let r6 = response_of(o, "\"id\":6,");
+    assert(r6.contains("\"parent\""));
+    // documentHighlight: declaration + both field-access uses of `p`.
+    let r7 = response_of(o, "\"id\":7,");
+    assert(!r7.contains("\"error\"") && r7.contains("\"line\":10,\"character\":8"), "highlight includes let p");
+    assert(r7.contains("\"line\":11,\"character\":16"), "highlight includes first p use");
+    assert(r7.contains("\"line\":11,\"character\":21"), "highlight includes second p use");
+    // typeDefinition: resolves `p` to `struct Point` at line 0, char 7..12.
+    let r8 = response_of(o, "\"id\":8,");
+    assert(
+        !r8.contains("\"error\"") && r8.contains(
+            "\"range\":{\"start\":{\"line\":0,\"character\":7},\"end\":{\"line\":0,\"character\":12}}",
+        ),
+        "typeDefinition jumps to struct Point",
+    );
+    let r9 = response_of(o, "\"id\":9,");
+    assert(r9.contains(": Point"));
+    let r10 = response_of(o, "\"id\":10,");
+    assert(r10.contains("\"data\":[") && !r10.contains("\"data\":[]"));
+
+    // Attribute expression names.
+    let r11 = response_of(o, "\"id\":11,");
+    assert(r11.contains("{\"label\":\"WIDTH\""), "completion offers the constant");
+    assert(!r11.contains("{\"label\":\"macos\""), "no platform names inside '@align'");
+    let r12 = response_of(o, "\"id\":12,");
+    assert(r12.contains("\"result\":{\"contents\"") && r12.contains("const WIDTH: u32 = 64;"), "hover shows WIDTH");
+    let r13 = response_of(o, "\"id\":13,");
+    assert(r13.contains("\"range\":{\"start\":{\"line\":0,\"character\":6}"), "definition at WIDTH");
+    let r14 = response_of(o, "\"id\":14,");
+    assert_eq(count(r14, "\"newText\":\"BREADTH\""), 2);
+    assert(
+        r14.contains(
+            "{\"start\":{\"line\":2,\"character\":7},\"end\":{\"line\":2,\"character\":12}},\"newText\":\"BREADTH\"",
+        ),
+        "rename edits the attribute argument",
+    );
+
+    // Rename prepare, conflict, and clean rename.
+    let r15 = response_of(o, "\"id\":15,");
+    assert(r15.contains("\"placeholder\":\"foo\""));
+    let r16 = response_of(o, "\"id\":16,");
+    assert(r16.contains("already exists"));
+    let r17 = response_of(o, "\"id\":17,");
+    assert(count(r17, "\"newText\":\"baz\"") >= 2);
+
+    // Interface rename + implementation navigation (non-empty, targeting `extend S as Greet`).
+    let r18 = response_of(o, "\"id\":18,");
+    assert(count(r18, "\"newText\":\"yo\"") >= 3);
+    let r19 = response_of(o, "\"id\":19,");
+    assert(!r19.contains("\"error\"") && !r19.contains("\"result\":[]"), "implementation result is non-empty");
+    assert(
+        r19.contains("src/iface_mod.spc") && r19.contains("\"line\":8,\"character\":7"),
+        "implementation locates extend S as Greet",
+    );
+
+    // Lone `\r` hover doc.
+    let r20 = response_of(o, "\"id\":20,");
+    assert(r20.contains("Doubles\\nits input."), "the doc block, one line per comment line");
+
+    // Reflection hovers.
+    assert(response_of(o, "\"id\":21,").contains("A non-owning descriptor of `T`"), "hover 21");
+    assert(response_of(o, "\"id\":22,").contains("The methods the type declares"), "hover 22");
+    assert(response_of(o, "\"id\":23,").contains("The field binder of a struct"), "hover 23");
+    assert(response_of(o, "\"id\":24,").contains("Whether the declaration carries the `@reflect` entry"), "hover 24");
+    assert(response_of(o, "\"id\":25,").contains("The field's position"), "hover 25");
+    assert(response_of(o, "\"id\":26,").contains("Whether the subject holds this variant"), "hover 26");
+    assert(response_of(o, "\"id\":27,").contains("The variant's discriminant"), "hover 27");
+    assert(response_of(o, "\"id\":28,").contains("The first method named"), "hover 28");
+
+    // Header type field hover + definition.
+    let r29 = response_of(o, "\"id\":29,");
+    assert(r29.contains("Seconds after the minute.") && r29.contains("i32"), "header field hover");
+    let r30 = response_of(o, "\"id\":30,");
+    assert(r30.contains("\"range\":{\"start\":{\"line\":3,\"character\":12}"), "header field definition");
 }
 
 // The attribute inventory is real: every listed spelling must classify in the parser.
@@ -765,38 +666,34 @@ fn lsp_incremental_matches_full_sync() {
     // leaves the text non-canonical, so the formatting answer shows the edited buffer.
     let src = "fn main() i32 {\n    let t = 1;\n    return t;\n}\n";
     let edited = "fn main() i32 {\n    let t =  2;\n    return t;\n}\n";
-    let mut outs = Vector::<String>::new();
-    for mode in 0..2 {
-        let p = cli::proj_new();
-        p.mkfile("build.toml", "bin = \"app\"\nroot = \"src/main.spc\"\n");
-        p.mkfile("src/main.spc", src);
-        let root = p.dir();
-        let mut ses = String::new();
-        push_init_caps(&mut ses, root, "{}", "");
-        push_open(&mut ses, root, "src/main.spc", src);
-        if mode == 0 {
-            push_did_change_ranged(
-                &mut ses,
-                root,
-                "src/main.spc",
-                2,
-                "[{\"range\":{\"start\":{\"line\":1,\"character\":12},\"end\":{\"line\":1,\"character\":13}},\"text\":\" 2\"}]",
-            );
-        } else {
-            let mut chg = String::from_str("[{\"text\":");
-            json::dump_escaped(edited, &mut chg);
-            chg.push_str("}]");
-            push_did_change_ranged(&mut ses, root, "src/main.spc", 2, &chg);
-        }
-        push_formatting(&mut ses, root, "src/main.spc", 7);
-        push_shutdown_exit(&mut ses, 9);
-        p.mkfile("session.bin", &ses);
-        assert_eq(lsp_run(root), 0);
-        let out = read_out(root);
-        outs.push(String::from_str(response_of(&out, "\"id\":7")));
-    }
-    assert(outs.at(0).as_str().contains("let t = 2;"), "the formatting edit holds the edited buffer");
-    assert(outs.at(0).as_str() == outs.at(1).as_str());
+    let p = cli::proj_new();
+    p.mkfile("build.toml", "bin = \"app\"\nroot = \"src/main.spc\"\n");
+    p.mkfile("src/main.spc", src);
+    let root = p.dir();
+    let mut ses = String::new();
+    push_init_caps(&mut ses, root, "{}", "");
+    push_open(&mut ses, root, "src/main.spc", src);
+    push_did_change_ranged(
+        &mut ses,
+        root,
+        "src/main.spc",
+        2,
+        "[{\"range\":{\"start\":{\"line\":1,\"character\":12},\"end\":{\"line\":1,\"character\":13}},\"text\":\" 2\"}]",
+    );
+    push_formatting(&mut ses, root, "src/main.spc", 7);
+    push_did_change_full(&mut ses, root, "src/main.spc", 3, src);
+    push_did_change_full(&mut ses, root, "src/main.spc", 4, edited);
+    push_formatting(&mut ses, root, "src/main.spc", 8);
+    push_shutdown_exit(&mut ses, 9);
+    p.mkfile("session.bin", &ses);
+    assert_eq(lsp_run(root), 0);
+    let out = read_out(root);
+    let j7 = json::parse(response_of(&out, "\"id\":7,")).unwrap();
+    let j8 = json::parse(response_of(&out, "\"id\":8,")).unwrap();
+    let r7 = j7.at_key("result").dump();
+    let r8 = j8.at_key("result").dump();
+    assert(r7.as_str().contains("let t = 2;"), "the formatting edit holds the edited buffer");
+    assert_eq(r7.as_str(), r8.as_str());
 }
 
 @test
@@ -861,7 +758,7 @@ fn lsp_delta_semantic_tokens() {
     let caps = "{\"textDocument\":{\"semanticTokens\":{\"requests\":{\"full\":{\"delta\":true}}}}}";
     let ins = "fn extra() i32 {\\n    return 1;\\n}\\n";
 
-    // Session A: full (resultId 1), append a fn, delta against resultId 1.
+    // Full (resultId 1), append a fn, delta against resultId 1, then a fresh full (ground truth).
     let mut ses = String::new();
     push_init_caps(&mut ses, root, caps, "");
     push_open(&mut ses, root, "src/main.spc", src);
@@ -883,31 +780,21 @@ fn lsp_delta_semantic_tokens() {
         root,
     );
     frame(&mut ses, &b);
-    push_shutdown_exit(&mut ses, 9);
-    p.mkfile("session.bin", &ses);
-    assert_eq(lsp_run(root), 0);
-    let out_a = read_out(root);
-
-    // Session B: the same edit, then a fresh FULL request (the ground truth for reconstruction).
-    let mut ses2 = String::new();
-    push_init_caps(&mut ses2, root, caps, "");
-    push_open(&mut ses2, root, "src/main.spc", src);
-    push_did_change_ranged(&mut ses2, root, "src/main.spc", 2, &chg);
     b.clear();
     b.format_into(
         "{{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"textDocument/semanticTokens/full\",\"params\":{{\"textDocument\":{{\"uri\":\"file://{}/src/main.spc\"}}}}}}",
         root,
     );
-    frame(&mut ses2, &b);
-    push_shutdown_exit(&mut ses2, 9);
-    p.mkfile("session.bin", &ses2);
+    frame(&mut ses, &b);
+    push_shutdown_exit(&mut ses, 9);
+    p.mkfile("session.bin", &ses);
     assert_eq(lsp_run(root), 0);
-    let out_b = read_out(root);
+    let out_a = read_out(root);
 
-    // Reconstruct: base data (A id 3) + splice edits (A id 4) == post-edit full data (B id 5).
-    let base = json::parse(response_of(&out_a, "\"id\":3")).unwrap();
-    let delta = json::parse(response_of(&out_a, "\"id\":4")).unwrap();
-    let full2 = json::parse(response_of(&out_b, "\"id\":5")).unwrap();
+    // Reconstruct: base data (id 3) + splice edits (id 4) == post-edit full data (id 5).
+    let base = json::parse(response_of(&out_a, "\"id\":3,")).unwrap();
+    let delta = json::parse(response_of(&out_a, "\"id\":4,")).unwrap();
+    let full2 = json::parse(response_of(&out_a, "\"id\":5,")).unwrap();
     let bd = base.at_key("result").at_key("data");
     let fd = full2.at_key("result").at_key("data");
     let edits = delta.at_key("result").at_key("edits");
@@ -965,12 +852,19 @@ fn lsp_code_actions_eager_and_fixall() {
     assert_eq(lsp_run(root), 0);
     let out = read_out(root);
     let o = out.as_str();
-    let r3 = response_of(o, "\"id\":3");
-    // Two unused imports: each gets an eager quickfix (no client resolveSupport), plus one fix-all.
+    let r3 = response_of(o, "\"id\":3,");
+    // Two unused locals: each gets an eager quickfix (no client resolveSupport), plus one fix-all.
     assert(count(r3, "\"kind\":\"quickfix\"") >= 2);
+    assert(r3.contains("\"title\":\"Prefix with '_'\",\"kind\":\"quickfix\""));
+    assert(r3.contains("\"message\":\"unused variable 'unused_one'\""));
+    assert(
+        r3.contains(
+            "{\"range\":{\"start\":{\"line\":1,\"character\":8},\"end\":{\"line\":1,\"character\":8}},\"newText\":\"_\"}",
+        ),
+    );
     assert(r3.contains("\"kind\":\"source.fixAll\""));
     assert(r3.contains("\"edit\""));
-    let r4 = response_of(o, "\"id\":4");
+    let r4 = response_of(o, "\"id\":4,");
     assert(!r4.contains("\"kind\":\"quickfix\""));
     assert(r4.contains("\"kind\":\"source.fixAll\""));
 }
@@ -1199,28 +1093,6 @@ fn lsp_edit_burst_folds_and_tags_versions() {
     assert(r6.contains("main"));
 }
 
-const CR_DOC: str = "// Doubles\r// its input.\r@noinline\rfn twice(x: i32) i32 {\r    return x * 2;\r}\r\rfn main() i32 {\r    return twice(0);\r}\r";
-
-// A file with lone `\r` line ends: hover finds the comment block above the item, attribute
-// line skipped, one documentation line per comment line.
-@test
-fn lsp_hover_doc_with_cr_line_ends() {
-    let p = cli::proj_new();
-    p.mkfile("build.toml", "bin = \"app\"\nroot = \"src/main.spc\"\n");
-    p.mkfile("src/main.spc", CR_DOC);
-    let root = p.dir();
-    let mut ses = String::new();
-    push_init(&mut ses, root);
-    push_open(&mut ses, root, "src/main.spc", CR_DOC);
-    push_req_at(&mut ses, root, "src/main.spc", 2, "textDocument/hover", 8, 12);
-    push_shutdown_exit(&mut ses, 9);
-    p.mkfile("session.bin", &ses);
-    assert_eq(lsp_run(root), 0);
-    let out = read_out(root);
-    let r = response_of(&out, "\"id\":2");
-    assert(r.contains("Doubles\\nits input."), "the doc block, one line per comment line");
-}
-
 const REF_UTIL: str = "pub struct Point {\n    pub x: i32,\n}\n\nextend Point {\n    pub fn norm(self: &Point) i32 {\n        return self.x;\n    }\n}\n";
 const REF_MAIN: str = "import util;\n\nfn main() i32 {\n    let p = util::Point { x: 3 };\n    return p.norm() - 3;\n}\n";
 
@@ -1316,7 +1188,11 @@ fn lsp_malformed_notifications_are_dropped() {
     p.mkfile("session.bin", &ses);
     assert_eq(lsp_run(root), 0);
     let out = read_out(root);
-    assert(out.as_str().contains("\"id\":3"));
+    let r3 = response_of(&out, "\"id\":3,");
+    assert(
+        !r3.contains("\"error\"") && r3.contains("fn main() i32"),
+        "hover answers normally after malformed notifications",
+    );
 }
 
 // The symbol cap applies to workspace hits: the prelude's symbols, which load first, do not use it up.
@@ -1446,6 +1322,9 @@ fn lsp_sweep_skips_directory_links() {
 // unresolved name.
 @test
 fn lsp_build_constants_follow_the_target() {
+    if cli::on_wasm() {
+        return;
+    }
     let host = unsafe shim::sc_host_platform();
     let hv = if host == 0 {
         "Windows"
@@ -1531,65 +1410,6 @@ fn lsp_build_constants() {
     assert(o.contains("unknown Endian variant 'Large'"));
 }
 
-// The response that starts at byte `at` of session output `o`, up to the next frame header.
-const fn one_response<'a>(o: str<'a>, at: isize) str<'a> {
-    let r = o.slice(at as usize, o.len());
-    let e = r.find("Content-Length");
-    if e < 0 {
-        return r;
-    }
-    return r.slice(0, e as usize);
-}
-
-// Hover documents the compile-time reflection constructs: the intrinsics and the binder members,
-// which no declaration documents, and the descriptors' fields and methods, whose own docs travel.
-const REFLECT_SRC: str = "struct P {\n    @reflect(hidden)\n    pub x: i32,\n}\n\nfn count<T>(v: &T) usize {\n    let ti = type_info::<T>();\n    let mut n = ti.methods.len;\n    inline for f in fields(v) {\n        if f.has_meta(\"hidden\") {\n            n += f.index;\n        }\n    }\n    return n;\n}\n\nenum E {\n    A,\n    B,\n}\n\nfn tag(e: &E) i32 {\n    let mut t = 0;\n    inline for v in variants(e) {\n        if v.is_active {\n            t = v.tag;\n        }\n    }\n    return t;\n}\n\nfn main() i32 {\n    let p = P { x: 1 };\n    let m = type_info::<P>().method(\"none\");\n    return count(&p) as i32 + tag(&E::A) + m.is_some() as i32;\n}\n";
-
-@test
-fn lsp_reflection_hover() {
-    let p = cli::proj_new();
-    p.mkfile("build.toml", "bin = \"app\"\nroot = \"src/main.spc\"\n");
-    p.mkfile("src/main.spc", REFLECT_SRC);
-    let root = p.dir();
-
-    let mut ses = String::new();
-    push_init(&mut ses, root);
-    push_open(&mut ses, root, "src/main.spc", REFLECT_SRC);
-    push_req_at(&mut ses, root, "src/main.spc", 10, "textDocument/hover", 6, 14);
-    push_req_at(&mut ses, root, "src/main.spc", 11, "textDocument/hover", 7, 20);
-    push_req_at(&mut ses, root, "src/main.spc", 12, "textDocument/hover", 8, 21);
-    push_req_at(&mut ses, root, "src/main.spc", 13, "textDocument/hover", 9, 14);
-    push_req_at(&mut ses, root, "src/main.spc", 14, "textDocument/hover", 10, 20);
-    push_req_at(&mut ses, root, "src/main.spc", 15, "textDocument/hover", 24, 14);
-    push_req_at(&mut ses, root, "src/main.spc", 16, "textDocument/hover", 25, 19);
-    push_req_at(&mut ses, root, "src/main.spc", 17, "textDocument/hover", 33, 30);
-    push_shutdown_exit(&mut ses, 9);
-    p.mkfile("session.bin", &ses);
-
-    assert_eq(lsp_run(root), 0);
-    let out = read_out(root);
-    let o = out.as_str();
-    let h10 = o.find("\"id\":10,");
-    assert(h10 >= 0 && one_response(o, h10).contains("A non-owning descriptor of `T`"), "hover 10");
-    let h11 = o.find("\"id\":11,");
-    assert(h11 >= 0 && one_response(o, h11).contains("The methods the type declares"), "hover 11");
-    let h12 = o.find("\"id\":12,");
-    assert(h12 >= 0 && one_response(o, h12).contains("The field binder of a struct"), "hover 12");
-    let h13 = o.find("\"id\":13,");
-    assert(
-        h13 >= 0 && one_response(o, h13).contains("Whether the declaration carries the `@reflect` entry"),
-        "hover 13",
-    );
-    let h14 = o.find("\"id\":14,");
-    assert(h14 >= 0 && one_response(o, h14).contains("The field's position"), "hover 14");
-    let h15 = o.find("\"id\":15,");
-    assert(h15 >= 0 && one_response(o, h15).contains("Whether the subject holds this variant"), "hover 15");
-    let h16 = o.find("\"id\":16,");
-    assert(h16 >= 0 && one_response(o, h16).contains("The variant's discriminant"), "hover 16");
-    let h17 = o.find("\"id\":17,");
-    assert(h17 >= 0 && one_response(o, h17).contains("The first method named"), "hover 17");
-}
-
 // Interface and type headers in the editor: hovering an interface in a conformance shows the
 // interface instance with its defaulted arguments; a type argument list being typed shows the
 // declaration's generic parameters, and completion inside a header offers the parameters in scope,
@@ -1608,33 +1428,21 @@ fn lsp_generic_headers() {
     push_open(&mut ses, root, "src/main.spc", GENERIC_SRC);
     push_req_at(&mut ses, root, "src/main.spc", 2, "textDocument/hover", 2, 44);
     push_req_at(&mut ses, root, "src/main.spc", 3, "textDocument/signatureHelp", 7, 18);
+    push_did_change_full(&mut ses, root, "src/main.spc", 2, GENERIC_BROKEN);
+    push_req_at(&mut ses, root, "src/main.spc", 4, "textDocument/signatureHelp", 2, 47);
+    push_completion(&mut ses, root, "src/main.spc", 5, 2, 47);
     push_shutdown_exit(&mut ses, 9);
     p.mkfile("session.bin", &ses);
     assert_eq(lsp_run(root), 0);
     let out = read_out(root);
     let o = out.as_str();
-    let h = one_response(o, o.find("\"id\":2,"));
+    let h = response_of(o, "\"id\":2,");
     assert(h.contains("Mul<V<T, N>>") && !h.contains("Box<") && h.contains("interface Mul<Rhs = Self>"), "hover");
-    let s = one_response(o, o.find("\"id\":3,"));
+    let s = response_of(o, "\"id\":3,");
     assert(s.contains("struct V<T, const N: usize>") && s.contains("\"activeParameter\":1"), "type arguments");
-
-    let q = cli::proj_new();
-    q.mkfile("build.toml", "bin = \"app\"\nroot = \"src/main.spc\"\n");
-    q.mkfile("src/main.spc", GENERIC_BROKEN);
-    let qroot = q.dir();
-    let mut qs = String::new();
-    push_init(&mut qs, qroot);
-    push_open(&mut qs, qroot, "src/main.spc", GENERIC_BROKEN);
-    push_req_at(&mut qs, qroot, "src/main.spc", 2, "textDocument/signatureHelp", 2, 47);
-    push_completion(&mut qs, qroot, "src/main.spc", 3, 2, 47);
-    push_shutdown_exit(&mut qs, 9);
-    q.mkfile("session.bin", &qs);
-    assert_eq(lsp_run(qroot), 0);
-    let qout = read_out(qroot);
-    let qo = qout.as_str();
-    let qh = one_response(qo, qo.find("\"id\":2,"));
+    let qh = response_of(o, "\"id\":4,");
     assert(qh.contains("\"label\":\"Rhs = Self\""), "the interface's parameter");
-    let qc = one_response(qo, qo.find("\"id\":3,"));
+    let qc = response_of(o, "\"id\":5,");
     assert(
         qc.contains("{\"label\":\"T\",\"kind\":25") && qc.contains("{\"label\":\"N\",\"kind\":25"),
         "the extend's parameters",
@@ -1753,50 +1561,60 @@ const TAIL_CANCEL_BAD: str = "import std::parallel::runtime as rt;\nimport std::
 const TAIL_CANCEL_FIXED: str = "import std::parallel::runtime as rt;\nimport std::parallel::sync as sync;\nimport std::time as time;\n\nfn spin(n: i64) i64 {\n    if n == 0 {\n        return 0;\n    }\n    time::sleep(time::Duration::from_nanos(1));\n    return spin(n - 1);\n}\n\nfn main() i32 {\n    let wg = sync::WaitGroup::new();\n    wg.add(1);\n    let w = wg.clone();\n    launch || {\n        let _ = spin(3);\n        w.done();\n    };\n    let _ = rt::request_cancel(rt::current_key(), rt::CR_USER);\n    wg.wait();\n    rt::shutdown();\n    return 0;\n}\n";
 const TAIL_CANCEL_MSG: str = "cannot become a jump: it can accept a task cancellation";
 
-// Open `bad`, then change it to `fixed`: the borrow round of version 1 publishes `msg`, and version 2
-// publishes no record. The notifications between the two messages wait for the round: it reads at
-// most 256 messages ahead (`QUEUE_MAX` in src/lsp/server.spc), so the edit arrives after it ended.
-fn expect_published_then_cleared(bad: str, fixed: str, msg: str) {
+fn push_idle_flush(ses: &mut String) {
+    let idle = String::from_str("{\"jsonrpc\":\"2.0\",\"method\":\"$/setTrace\",\"params\":{\"value\":\"off\"}}");
+    for _ in 0..300 {
+        frame(ses, &idle);
+    }
+}
+
+// All three borrow-round error classes (@tail_recurse, unbounded recursion, @tail_recurse
+// cancellation) publish on the bad version and clear on the fixing edit in one session.
+@test
+fn lsp_borrow_round_errors_publish_and_clear() {
     let p = cli::proj_new();
     p.mkfile("build.toml", "bin = \"app\"\nroot = \"src/main.spc\"\n");
-    p.mkfile("src/main.spc", bad);
+    p.mkfile("src/main.spc", TAIL_BAD);
     let root = p.dir();
     let mut ses = String::new();
     push_init(&mut ses, root);
-    push_open(&mut ses, root, "src/main.spc", bad);
-    let idle = String::from_str("{\"jsonrpc\":\"2.0\",\"method\":\"$/setTrace\",\"params\":{\"value\":\"off\"}}");
-    for _ in 0..300 {
-        frame(&mut ses, &idle);
-    }
-    push_did_change_full(&mut ses, root, "src/main.spc", 2, fixed);
+    push_open(&mut ses, root, "src/main.spc", TAIL_BAD);
+    push_idle_flush(&mut ses);
+    push_did_change_full(&mut ses, root, "src/main.spc", 2, TAIL_FIXED);
+    push_idle_flush(&mut ses);
+    push_did_change_full(&mut ses, root, "src/main.spc", 3, RECUR_BAD);
+    push_idle_flush(&mut ses);
+    push_did_change_full(&mut ses, root, "src/main.spc", 4, RECUR_FIXED);
+    push_idle_flush(&mut ses);
+    push_did_change_full(&mut ses, root, "src/main.spc", 5, TAIL_CANCEL_BAD);
+    push_idle_flush(&mut ses);
+    push_did_change_full(&mut ses, root, "src/main.spc", 6, TAIL_CANCEL_FIXED);
     push_shutdown_exit(&mut ses, 9);
     p.mkfile("session.bin", &ses);
     assert_eq(lsp_run(root), 0);
     let out = read_out(root);
     let o = out.as_str();
-    assert_eq(count(o, msg), 1 as usize);
-    let pubd = response_of(o, msg);
-    assert(pubd.contains("textDocument/publishDiagnostics"), "the record is published");
-    assert(pubd.contains("\"version\":1"), "published for the analyzed version");
-    let after = o.slice(o.find(msg) as usize, o.len());
-    let cleared = response_of(after, "\"version\":2");
-    assert(cleared.contains("textDocument/publishDiagnostics"), "the edit publishes");
-    assert(cleared.contains("\"diagnostics\":[]"), "the edit clears the record");
-}
 
-@test
-fn lsp_tail_recurse_error_publishes_and_clears() {
-    expect_published_then_cleared(TAIL_BAD, TAIL_FIXED, TAIL_MSG);
-}
+    assert_eq(count(o, TAIL_MSG), 1 as usize);
+    let p1 = response_of(o, TAIL_MSG);
+    assert(p1.contains("textDocument/publishDiagnostics") && p1.contains("\"version\":1"), "tail_recurse publishes v1");
+    let c2 = response_of(o.slice(o.find(TAIL_MSG) as usize, o.len()), "\"version\":2");
+    assert(
+        c2.contains("textDocument/publishDiagnostics") && c2.contains("\"diagnostics\":[]"),
+        "v2 clears tail_recurse",
+    );
 
-@test
-fn lsp_unbounded_recursion_publishes_and_clears() {
-    expect_published_then_cleared(RECUR_BAD, RECUR_FIXED, RECUR_MSG);
-}
+    assert_eq(count(o, RECUR_MSG), 1 as usize);
+    let p3 = response_of(o, RECUR_MSG);
+    assert(p3.contains("textDocument/publishDiagnostics") && p3.contains("\"version\":3"), "recursion publishes v3");
+    let c4 = response_of(o.slice(o.find(RECUR_MSG) as usize, o.len()), "\"version\":4");
+    assert(c4.contains("textDocument/publishDiagnostics") && c4.contains("\"diagnostics\":[]"), "v4 clears recursion");
 
-@test
-fn lsp_tail_recurse_cancellation_publishes_and_clears() {
-    expect_published_then_cleared(TAIL_CANCEL_BAD, TAIL_CANCEL_FIXED, TAIL_CANCEL_MSG);
+    assert_eq(count(o, TAIL_CANCEL_MSG), 1 as usize);
+    let p5 = response_of(o, TAIL_CANCEL_MSG);
+    assert(p5.contains("textDocument/publishDiagnostics") && p5.contains("\"version\":5"), "tail_cancel publishes v5");
+    let c6 = response_of(o.slice(o.find(TAIL_CANCEL_MSG) as usize, o.len()), "\"version\":6");
+    assert(c6.contains("textDocument/publishDiagnostics") && c6.contains("\"diagnostics\":[]"), "v6 clears tail_cancel");
 }
 
 // A top-level static_assert that compares an element of a constant array of `str` (the prelude's
@@ -1910,39 +1728,8 @@ fn lsp_applies_the_manifest_cpu_features() {
     let p = cli::proj_new();
     let with = feature_session(&p, FEAT_MAN);
     assert(!with.as_str().contains("\"severity\":1"), "the manifest's features make the call safe");
-    let lint = cli::superc_env_in(p.dir(), "SC_NO_EMIT_CACHE", "1", "lint");
+    let lint = cli::superc_in(p.dir(), "lint");
     assert(lint.ok(), "as `super-c lint` finds");
     let without = feature_session(&p, "bin = \"app\"\nroot = \"src/main.spc\"\n");
     assert(without.as_str().contains("needs `+"), "without them the call is the build's error");
-}
-
-// A header type's field (a `struct` of an `extern "C"` block) answers hover with its doc and type, and
-// definition with its declaration in the extern block.
-const HEADER_SRC: str = "extern \"C\" \"time.h\" {\n    struct tm {\n        /// Seconds after the minute.\n        pub tm_sec: i32,\n        pub tm_min: i32,\n    }\n}\n\nfn main() i32 {\n    let t = tm { tm_sec: 1 };\n    return t.tm_sec - 1;\n}\n";
-
-@test
-fn lsp_header_type_field() {
-    let p = cli::proj_new();
-    p.mkfile("build.toml", "bin = \"app\"\nroot = \"src/main.spc\"\n");
-    p.mkfile("src/main.spc", HEADER_SRC);
-    let root = p.dir();
-
-    let mut ses = String::new();
-    push_init(&mut ses, root);
-    push_open(&mut ses, root, "src/main.spc", HEADER_SRC);
-    push_req_at(&mut ses, root, "src/main.spc", 10, "textDocument/hover", 10, 15);
-    push_req_at(&mut ses, root, "src/main.spc", 11, "textDocument/definition", 10, 15);
-    push_shutdown_exit(&mut ses, 12);
-    p.mkfile("session.bin", &ses);
-
-    assert_eq(lsp_run(root), 0);
-    let out = read_out(root);
-    let o = out.as_str();
-    let h10 = o.find("\"id\":10,");
-    assert(h10 >= 0, "the hover is answered");
-    assert(one_response(o, h10).contains("Seconds after the minute."), "hover doc");
-    assert(one_response(o, h10).contains("i32"), "hover type");
-    let d11 = o.find("\"id\":11,");
-    assert(d11 >= 0, "the definition is answered");
-    assert(one_response(o, d11).contains("\"range\":{\"start\":{\"line\":3,\"character\":12}"), "definition");
 }

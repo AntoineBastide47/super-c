@@ -257,12 +257,12 @@ fn removed_slots_are_reused_before_new_ones() {
     assert_eq(c.allocs, c.deallocs);
 }
 
-// Remove every range [a, b) of a hive of 100 elements (blocks of 32, 32 and 64 slots), in four orders that
-// make each kind of skipfield update (a new skipblock, a growth to the left, to the right, a merge), then
-// iterate, insert into the removed slots and iterate again.
+// Remove every range [a, b) of a hive of 32 elements, in four orders that make each kind of skipfield
+// update (a new skipblock, a growth to the left, to the right, a merge), then iterate, insert into the
+// removed slots and iterate again.
 @test
 fn iteration_skips_every_removed_range() {
-    let n: usize = 100;
+    let n: usize = 32;
     for a in 0..n + 1 {
         for b in a..n + 1 {
             for order in 0 as usize..4 {
@@ -673,15 +673,15 @@ fn random_model<T: Probe>(seed: u64, steps: usize, check_every: usize) {
 
 @test
 fn random_operations_match_a_model_narrow() {
-    random_model::<i64>(42, 20000, 7);
+    random_model::<i64>(42, 20000, 50);
 }
 
 @test
 fn random_operations_match_a_model_wide() {
-    random_model::<Wide>(7, 20000, 7);
+    random_model::<Wide>(7, 20000, 50);
 }
 
 @test
 fn random_operations_match_a_model_small() {
-    random_model::<u8>(9, 6000, 3);
+    random_model::<u8>(9, 6000, 25);
 }

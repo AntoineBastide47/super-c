@@ -69,12 +69,7 @@ const fn zero_lit(float: bool) str<'static> {
 @test
 fn every_vector_and_mask_has_its_size_alignment_and_lane_count() {
     let src = layout_source();
-    // The host build compiles the C, whose own static assertions check the layout model.
-    let b = h::diff_build(&src, []);
-    if !b.built {
-        eprintln("{}", b.diag.as_str());
-    }
-    assert(b.built, "the host layout");
+    h::expect_ok("the host layout", &src);
     let p = cli::proj_new();
     p.mkfile("main.spc", &src);
     assert(p.compile_flags("--target=wasm", "main.spc").ok(), "the wasm32 layout, where i64 aligns to 8");
@@ -118,7 +113,7 @@ fn invalid_vectors_and_vector_misuse_are_diagnosed() {
     h::expect_err_msg(
         "a lane of the wrong type",
         "fn f() { let v: i32x4 = [1, 2, 3, 4.5]; }\nfn main() i32 {\n    return 0;\n}\n",
-        "mismatched types",
+        "mismatched types: expected 'i32', found 'f32'",
     );
 }
 
@@ -142,8 +137,7 @@ fn main() i32 {
     assert(r.out_shows("5 |     let v = mk::<3>();"), "the demanding code");
     assert(!r.out_has("simd.spc"), "one error, at the user's instance, not one per std instance it reaches");
     // Two demands of one generic: the fault names the call with its arguments.
-    let p2 = cli::proj_new();
-    p2.mkfile(
+    p.mkfile(
         "main.spc",
         M"(fn mk<const N: usize>() Simd<f32, N> {
     return Simd::<f32, N>::splat(1.0);
@@ -159,18 +153,17 @@ fn main() i32 {
 }
 )",
     );
-    let r3 = p2.compile("main.spc");
+    let r3 = p.compile("main.spc");
     assert(r3.exit != 0 && r3.out_shows("10 |     let c = mk::<6>();"), "the call with the faulty arguments");
     assert(
         r3.out_shows("const expression {2 * N} overflows usize for N = 9223372036854775810"),
         "an overflowing lane count",
     );
-    let q = cli::proj_new();
-    q.mkfile(
+    p.mkfile(
         "main.spc",
         "fn main(args: Vector<str>) i32 {\n    let v: f32x4 = [args.len() as f32; 4];\n    return v.extract::<4>() as i32;\n}\n",
     );
-    let r2 = q.compile("main.spc");
+    let r2 = p.compile("main.spc");
     assert(r2.exit != 0, "a lane past the vector");
     assert(r2.out_shows("extract: the lane index I must be below the lane count N"), "the extract bound");
     assert(r2.out_shows("in the instantiation where T = f32, N = 4, I = 4"), "the instance's arguments");
@@ -207,13 +200,13 @@ fn main() i32 {
     assert(c.ok(), "alias identity");
 }
 
-// Lane accesses, bit-exact round trips and every mask operation, as constants and at run time.
-const PARITY_DECLS: str = M"(const fn lane(i: usize) f32 {
+// Minimal lane/mask access helpers shared with trap tests (without heavy CTFE `mask_check`).
+const LANE_DECLS: str = M"(const fn lane(i: usize) f32 {
     let v: f32x4 = [1.5, 2.5, 3.5, 4.5];
     return v[i];
 }
 const fn get_lane(i: usize) i64 {
-    let v = Simd::<i64, 2>::splat(7);
+    let v = Simd::<i64, 2>::from_array([7, 11]);
     return v.get(i);
 }
 const fn set_lane(i: usize) u8 {
@@ -234,7 +227,11 @@ const fn mask_set(i: usize) u64 {
     m.set(i, true);
     return m.to_bits();
 }
-const fn f32_trip(f: f32) f32 {
+)";
+
+// Round trips and mask checks used by `const_runtime_parity` (no duplicate `static_assert`s that
+// would re-run CTFE across parity rebuilds).
+const PARITY_EXTRA_DECLS: str = M"(const fn f32_trip(f: f32) f32 {
     let v = Simd::<f32, 4>::from_array([f, 1.0, f, 0.0]);
     return v.to_array()[2];
 }
@@ -322,11 +319,6 @@ const fn mask_check<const N: usize>(z: u64) u64 {
     }
     return bad;
 }
-static_assert(lane(3) == 4.5 && get_lane(1) == 7 && set_lane(15) == 9 && store_lane(7) == 5, "lane values");
-static_assert(mask_get(3) && mask_set(7) == 128, "mask lanes");
-static_assert(f32_trip(1.0e-45) == 1.0e-45 && f64_trip(5.0e-324) == 5.0e-324, "subnormal lanes");
-static_assert(mask_check::<2>(0) + mask_check::<4>(0) + mask_check::<8>(0) == 0, "narrow masks");
-static_assert(mask_check::<16>(0) + mask_check::<32>(0) + mask_check::<64>(0) == 0, "wide masks");
 )";
 
 @test
@@ -387,11 +379,19 @@ fn lanes_round_trips_and_masks_agree_as_constants_and_at_run_time() {
         "u64",
         "u64",
     ];
-    let d = h::const_runtime_parity(PARITY_DECLS, exprs, tys, []);
+    let decls = format("{}{}", LANE_DECLS, PARITY_EXTRA_DECLS);
+    let d = h::const_runtime_parity(&decls, exprs, tys, ["--jobs=1"]);
     if d.len() != 0 {
         eprintln("{}", d.as_str());
     }
     assert(d.len() == 0, "constants and run time agree");
+    // Verify the expected constant values once at Rung 2 (not duplicated across parity rebuilds).
+    let check_src = format(
+        "{}{}static_assert(lane(3) == 4.5 && get_lane(1) == 11 && set_lane(15) == 9 && store_lane(7) == 5, \"lane values\");\nstatic_assert(mask_get(3) && mask_set(7) == 128, \"mask lanes\");\nstatic_assert(f32_trip(1.0e-45) == 1.0e-45 && f64_trip(5.0e-324) == 5.0e-324, \"subnormal lanes\");\nstatic_assert(mask_check::<2>(0) + mask_check::<4>(0) + mask_check::<8>(0) == 0, \"narrow masks\");\nstatic_assert(mask_check::<16>(0) + mask_check::<32>(0) + mask_check::<64>(0) == 0, \"wide masks\");\nfn main() i32 {{\n    return 0;\n}}\n",
+        LANE_DECLS,
+        PARITY_EXTRA_DECLS,
+    );
+    h::expect_ok("constant lane and mask checks", &check_src);
 }
 
 // Run-time bits: a lane keeps a NaN payload, either sign of NaN, -0.0 and a subnormal.
@@ -430,61 +430,36 @@ fn main() i32 {
     );
 }
 
-@test
-fn a_lane_index_past_the_lanes_traps() {
-    let mut src = String::from_str(PARITY_DECLS);
-    src.push_str(
-        M"(@noinline
-fn opr(x: usize) usize {
-    return x;
-}
-fn main(args: Vector<str>) i32 {
-    let k = args.at(1).parse_i64().unwrap();
-    if k == 0 {
-        println("{}", lane(opr(4)));
-    } else if k == 1 {
-        println("{}", get_lane(opr(2)));
-    } else if k == 2 {
-        println("{}", mask_get(opr(4)));
-    } else {
-        println("{}", mask_set(opr(9)));
-    }
-    return 0;
-}
-)",
-    );
-    let b = h::diff_build(&src, []);
-    assert(b.built, "the trap program");
-    let wants: [str; 4] = [
-        "super-c: index out of bounds: the index is 4 but the length is 4",
-        "super-c: index out of bounds: the index is 2 but the length is 2",
-        "panic: Mask::get: index out of bounds",
-        "panic: Mask::set: index out of bounds",
+fn lane_index_traps(b: &mut h::ExitBatch) {
+    let cases: [[str; 3]; 4] = [
+        ["lane index OOB", "println(\"{}\", lane(opr(4)));", "index out of bounds: the index is 4 but the length is 4"],
+        [
+            "get_lane OOB",
+            "println(\"{}\", get_lane(opr(2)));",
+            "index out of bounds: the index is 2 but the length is 2",
+        ],
+        ["mask_get OOB", "println(\"{}\", mask_get(opr(4)));", "Mask::get: index out of bounds"],
+        ["mask_set OOB", "println(\"{}\", mask_set(opr(9)));", "Mask::set: index out of bounds"],
     ];
-    for k in 0..4 {
-        let mut arg = String::new();
-        arg.push_u64(k as u64);
-        let run = h::diff_run(&b, &arg);
-        let t = h::trap_text(&run.err);
-        if !t.contains(unsafe wants[k]) {
-            eprintln("case {}: {}", k, run.err.as_str());
-        }
-        assert(run.exit != 0 && t.contains(unsafe wants[k]), "a vector's trap names the index and the lane count");
+    for c in cases {
+        let src = format(
+            "{}static mut Z: usize = 0;\n@noinline\nfn opr(x: usize) usize {{\n    return unsafe Z + x;\n}}\nfn main() i32 {{\n    {}\n    return 0;\n}}\n",
+            LANE_DECLS,
+            c[1],
+        );
+        b.add_trap(c[0], &src, c[2]);
     }
-    let mut csrc = String::from_str(PARITY_DECLS);
-    csrc.push_str("const X: f32 = lane(6);\nfn main() i32 {\n    return 0;\n}\n");
-    let c = h::diff_build(&csrc, []);
-    assert(
-        !c.built && c.diag.contains("index out of bounds: the index is 6 but the length is 4"),
-        "the constant's trap",
-    );
 }
 
 @test
-fn generic_code_runs_over_three_lane_types() {
-    let p = cli::proj_new();
-    p.mkfile(
-        "main.spc",
+fn a_constant_lane_index_past_the_lanes_traps() {
+    let csrc = format("{}const X: f32 = lane(6);\nfn main() i32 {{\n    return 0;\n}}\n", LANE_DECLS);
+    h::expect_build_err("the constant's trap", &csrc, "index out of bounds: the index is 6 but the length is 4");
+}
+
+fn generic_code_runs_over_three_lane_types(b: &mut h::ExitBatch) {
+    b.add(
+        "generic lanes and reflection",
         M"(fn rev<T: SimdElement, const N: usize>(v: Simd<T, N>) Simd<T, N> {
     let mut r = v;
     for i in 0..N {
@@ -499,44 +474,34 @@ fn main() i32 {
     let f = rev(Simd::<f32, 4>::from_array([1.0, 2.0, 3.0, 4.0]));
     let b = rev(Simd::<i8, 16>::from_array([0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, -14, 15]));
     let u = rev(Simd::<u64, 2>::from_array([7, 18446744073709551615]));
-    println("{} {} {} {} {} {}", f[0], f[3], b[0], b[1], u[0], lanes(b));
+    if f[0] != 4.0 || f[3] != 1.0 || b[0] != 15 || b[1] != -14 || u[0] != 18446744073709551615 || lanes(b) != 16 {
+        return 1;
+    }
     let t = type_info::<f32x4>();
-    println("{} {} {} {} {} {}", t.name, t.kind == TypeTag::Simd, t.elem == TypeTag::Float, t.len, t.size, t.align);
+    if t.name != "Simd" || t.kind != TypeTag::Simd || t.elem != TypeTag::Float || t.len != 4 || t.size != 16 || t.align != 16 {
+        return 2;
+    }
     let m = type_info::<mask16>();
-    println("{} {} {} {} {} {}", m.name, m.kind == TypeTag::Mask, m.elem == TypeTag::Bool, m.len, m.size, m.align);
+    if m.name != "Mask" || m.kind != TypeTag::Mask || m.elem != TypeTag::Bool || m.len != 16 || m.size != 2 || m.align != 2 {
+        return 3;
+    }
     return 0;
 }
 )",
-    );
-    assert(p.native_build("", "main.spc").ok(), "the program builds");
-    let r = p.run_bin_env("");
-    assert(r.exit == 0, "runs");
-    assert(
-        r.out_shows("4 1 15 -14 18446744073709551615 16\nSimd true true 4 16 16\nMask true true 16 2 2\n"),
-        "lanes reversed, reflection",
+        0,
     );
 }
 
 @test
 fn a_program_without_vectors_gets_no_vector_c() {
-    h::expect_c_absent(
-        "no vector types",
-        "fn main() i32 {\n    let a: [u8; 4] = [1, 2, 3, 4];\n    return a[3] as i32;\n}\n",
-        "__sc_v",
-    );
-    h::expect_c_absent(
-        "no lane check",
-        "fn main() i32 {\n    let a: [u8; 4] = [1, 2, 3, 4];\n    return a[3] as i32;\n}\n",
-        "__sc_lane",
-    );
+    let src = "fn main() i32 {\n    let a: [u8; 4] = [1, 2, 3, 4];\n    return a[3] as i32;\n}\n";
+    let c = h::compile_c(src);
+    assert(c.ok(), "plain program compiles");
+    assert(!c.code_has("__sc_v"), "no vector types");
+    assert(!c.code_has("__sc_lane"), "no lane check");
 }
 
-@test
-fn a_vector_constant_is_static_data() {
-    let p = cli::proj_new();
-    p.mkfile(
-        "main.spc",
-        M"(const V: f32x4 = [1.5, 2.5, 3.5, 4.5];
+const VECTOR_CONSTANTS_SRC: str = M"(const V: f32x4 = [1.5, 2.5, 3.5, 4.5];
 const Q: &f32 = &V[2];
 struct H {
     pub v: i16x8,
@@ -560,18 +525,25 @@ fn pick(b: bool) f32x4 {
     return v;
 }
 fn main() i32 {
-    println("{} {} {} {} {}", V[3], *Q, HH.v[7], A[1][15], M.to_bits());
-    println("{} {} {} {} {} {} {}", X[3], unsafe Y[1], R[1], L[1][2], *LP, BIG[0], pick(true)[2] + pick(false)[2]);
+    if V[3] != 4.5 || *Q != 3.5 || HH.v[7] != -3 || A[1][15] != 5 || M.to_bits() != 129 {
+        return 1;
+    }
+    if X[3] != 1.5 || unsafe Y[1] != 3 || R[1] != 7.0 || L[1][2] != 7.0 || *LP != 8.0 || BIG[0] != 18446744073709551615 || pick(true)[2] + pick(false)[2] != 3.0 {
+        return 2;
+    }
     return 0;
 }
-)",
-    );
-    assert(p.native_build("", "main.spc").ok(), "the program builds");
-    let r = p.run_bin_env("");
-    assert(
-        r.exit == 0 && r.out_shows("4.5 3.5 -3 5 129\n1.5 3 7 7 8 18446744073709551615 3\n"),
-        "the constants' values",
-    );
+)";
+
+@test
+fn a_vector_constant_is_static_data() {
+    let c = h::compile_c(VECTOR_CONSTANTS_SRC);
+    assert(c.ok(), "vector constants emit C");
+    assert(c.code_has("main__V") && c.code_has("main__Q") && c.code_has("main__L"), "constants emit as static symbols");
+}
+
+fn vector_constants_run(b: &mut h::ExitBatch) {
+    b.add("vector constants values", VECTOR_CONSTANTS_SRC, 0);
 }
 
 // A mask satisfies the bounds a generic body needs of it: `Option<Mask<N>>` compares through `Mask<N>: Eq`.
@@ -596,6 +568,9 @@ fn main() i32 {
 fn exit_cases_00() {
     let mut b = h::ExitBatch::new();
     lanes_keep_float_bits_through_a_round_trip(&mut b);
+    lane_index_traps(&mut b);
+    generic_code_runs_over_three_lane_types(&mut b);
+    vector_constants_run(&mut b);
     a_mask_meets_interface_bounds(&mut b);
     b.run();
 }

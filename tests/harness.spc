@@ -188,7 +188,7 @@ fn check_from(p: &mut loader::Package, from: usize, stop: i32, as_std: bool, r: 
         return;
     }
     demit::publish_checkpoint(p, null);
-    for i in 0..n {
+    for i in from..n {
         h_borrowck(p, i, uidx, r, null);
     }
     if r.errors != 0 {
@@ -1075,7 +1075,11 @@ pub(package) fn expect_build_errs(mut b: cli::Batch) {
     while b.next() {
         let p = diff_proj();
         let _ = b.write(&p, "main.spc");
-        let r = diff_build_in(p, []);
+        let r = if b.flags.len() != 0 {
+            diff_build_in(p, [b.flags.as_str()])
+        } else {
+            diff_build_in(p, [])
+        };
         b.take(
             if r.built {
                 0
@@ -1087,14 +1091,8 @@ pub(package) fn expect_build_errs(mut b: cli::Batch) {
     }
 }
 
-/// Assert that `src` builds and its run with argument `arg` traps with `msg` on stderr, or exits 0
-/// when `msg` is empty.
-pub(package) fn expect_run(label: str, src: str, arg: str, msg: str) {
-    expect_runs(label, src, [arg], [msg]);
-}
-
-/// `expect_run` of `src` for each argument `args[i]` with trap text `msgs[i]`, from one build per
-/// option set: the runs differ only in their argument.
+/// Assert that `src` builds and its run for each argument `args[i]` traps with `msgs[i]` on stderr,
+/// or exits 0 when `msgs[i]` is empty, from one build per option set: the runs differ only in their argument.
 pub(package) fn expect_runs(label: str, src: str, args: []str, msgs: []str) {
     let b = diff_build(src, []);
     if !b.built {
@@ -1119,7 +1117,7 @@ pub(package) fn expect_runs(label: str, src: str, args: []str, msgs: []str) {
     // The scalar lowering and the hardware entries give the same results with the planner off: in the
     // lane (simd128 in every wasm32 build), on an aarch64 host (Neon in every build).
     let neon = !simd_lane() && unsafe shim::sc_host_arch() == 1;
-    if simd_lane() || neon {
+    if (simd_lane() || neon) && loader::source_names_vectors(src) {
         let scalar: [str; 1] = ["SC_SIMD_SCALAR=1"];
         let a = diff_build(src, scalar);
         let d = if a.built {

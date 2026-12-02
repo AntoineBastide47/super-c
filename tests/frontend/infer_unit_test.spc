@@ -1,28 +1,28 @@
 // Direct tests of the inference solver core (src/typechecker/infer.spc): binding, rollback
 // restoration, const conflicts, nested sessions, and order-independent session resolution.
-import tests::harness as h;
 import ast::ast as *;
 import typechecker::infer as inf;
 
-// The compiled AST is boxed: the solver stores `&mut c.ast` as a raw pointer, and the fixture
+// The AST is boxed: the solver stores `&mut *fx.ast` as a raw pointer, and the fixture
 // value moves from setup into the runner's frame, so the pointee must not live inline in Fx.
 struct Fx {
-    pub c: Box<h::CompiledAst>,
+    pub ast: Box<Ast>,
     pub sv: inf::Solver,
 }
 
 extend Fx as Free {
     pub fn free(self: &mut Fx) {
         self.sv.free();
-        self.c.free();
+        self.ast.free();
     }
 }
 
 @test_init
 fn setup() Fx {
-    let c = Box::new(h::compile_ast("fn main() i32 { return 0; }\n", h::STAGE_TYPECHECK));
-    let mut fx = Fx { c: c, sv: inf::Solver::new() };
-    fx.sv.ast = &mut fx.c.ast;
+    let mut a = Box::new(Ast::new(8));
+    a.init_types();
+    let mut fx = Fx { ast: a, sv: inf::Solver::new() };
+    fx.sv.ast = fx.ast.deref_mut();
     return fx;
 }
 
@@ -55,8 +55,8 @@ fn rollback_restores_every_cell(fx: &mut Fx) {
     // Speculative work: a new bound variable, a const binding and a conflicting one, a bound.
     let v = fx.sv.var_new();
     fx.sv.bind(v, i64t);
-    let two = fx.c.ast.const_value(2, BuiltinType::BT_USIZE);
-    let three = fx.c.ast.const_value(3, BuiltinType::BT_USIZE);
+    let two = fx.ast.const_value(2, BuiltinType::BT_USIZE);
+    let three = fx.ast.const_value(3, BuiltinType::BT_USIZE);
     fx.sv.s_eq(c, two);
     fx.sv.s_eq(c, three);
     fx.sv.s_lb(t, i64t);
@@ -103,8 +103,8 @@ fn nested_session_keeps_the_outer_one(fx: &mut Fx) {
 
 @test
 fn const_conflicts_are_recorded(fx: &mut Fx) {
-    let two = fx.c.ast.const_value(2, BuiltinType::BT_USIZE);
-    let three = fx.c.ast.const_value(3, BuiltinType::BT_USIZE);
+    let two = fx.ast.const_value(2, BuiltinType::BT_USIZE);
+    let three = fx.ast.const_value(3, BuiltinType::BT_USIZE);
     let c = fx.sv.cvar_new();
     assert(fx.sv.cbind(c, two), "first const value binds");
     assert(!fx.sv.cbind(c, three), "a later disagreeing value is a conflict");

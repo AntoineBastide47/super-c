@@ -6,19 +6,80 @@ import tests::harness as h;
 @test
 fn an_owned_dyn_result_is_not_tied_to_its_input() {
     let c = h::compile(
-        "interface I {\n    fn f(self: &Self) i32;\n}\n\nstruct A {\n    pub n: i32,\n}\n\nextend A as I {\n    pub fn f(self: &Self) i32 {\n        return self.n;\n    }\n}\n\nfn mk(p: str) Box<dyn I> {\n    return Box::<A>::new(A { n: p.len() as i32 });\n}\n\nfn wrap() Box<dyn I> {\n    let name = String::from_str(\"x\");\n    let b = mk(name.as_str());\n    return b;\n}\n\nfn main() i32 {\n    return wrap().f() - 1;\n}\n",
-        h::STAGE_TYPECHECK,
-    );
-    assert(c.ok(), "the result outlives the string it was made from");
+        M"(interface I {
+    fn f(self: &Self) i32;
 }
-
-@test
-fn a_struct_holding_an_owned_dyn_is_not_tied_to_its_input() {
-    let c = h::compile(
-        "interface I {\n    fn f(self: &Self) i32;\n}\n\nstruct S {\n    pub b: Option<Box<dyn I>>,\n    pub n: i32,\n}\n\nfn make(p: str) S {\n    return S { b: Option::<Box<dyn I>>::None, n: p.len() as i32 };\n}\n\nfn keep() S {\n    let name = String::from_str(\"x\");\n    let s = make(name.as_str());\n    return s;\n}\n\nfn main() i32 {\n    return keep().n - 1;\n}\n",
+struct A {
+    pub n: i32,
+}
+extend A as I {
+    pub fn f(self: &Self) i32 {
+        return self.n;
+    }
+}
+struct S {
+    pub b: Option<Box<dyn I>>,
+    pub n: i32,
+}
+fn mk(p: str) Box<dyn I> {
+    return Box::<A>::new(A { n: p.len() as i32 });
+}
+fn wrap() Box<dyn I> {
+    let name = String::from_str("x");
+    let b = mk(name.as_str());
+    return b;
+}
+fn make(p: str) S {
+    return S { b: Option::<Box<dyn I>>::None, n: p.len() as i32 };
+}
+fn keep() S {
+    let name = String::from_str("x");
+    let s = make(name.as_str());
+    return s;
+}
+fn main() i32 {
+    return wrap().f() + keep().n - 2;
+}
+)",
         h::STAGE_TYPECHECK,
     );
-    assert(c.ok(), "the struct outlives the string it was made from");
+    assert(c.ok(), "owned dyn and struct holding owned dyn outlive their borrowing inputs");
+
+    // Contrast: a borrowed `&dyn I` result IS tied to its borrowing input and cannot outlive a local.
+    let tied = h::compile(
+        M"(interface I {
+    fn f(self: &Self) i32;
+}
+struct A {
+    pub n: i32,
+}
+extend A as I {
+    pub fn f(self: &Self) i32 {
+        return self.n;
+    }
+}
+fn borrow_dyn<'a>(a: &'a A) &'a dyn I {
+    return a;
+}
+fn escape() i32 {
+    let r: &dyn I;
+    {
+        let a = A { n: 5 };
+        r = borrow_dyn(&a);
+    }
+    return r.f();
+}
+fn main() i32 {
+    return escape();
+}
+)",
+        h::STAGE_TYPECHECK,
+    );
+    assert(!tied.ok() && tied.stage == h::STAGE_BORROWCK, "borrowed dyn result stays tied to its input");
+    assert(
+        tied.msg_has("does not live long enough") || tied.msg_has("dangling") || tied.msg_has("outlive"),
+        "borrowed dyn reports lifetime error",
+    );
 }
 
 @test

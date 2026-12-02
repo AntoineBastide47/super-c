@@ -486,6 +486,8 @@ pub(package) struct BorrowCtx {
     pub(package) st: BcStats,
     /// Validation build (SC_BC_VALIDATE): every skipped stage runs and its emptiness is asserted.
     pub(package) validate: bool,
+    /// Elaborate drops even without `keep` (used by `api::ir::core_function` via `lsp::analysis::lower_item`).
+    pub(package) elaborate: bool,
 }
 
 /// Heap the analyses and the elaboration may keep across bodies. One outsized body grows the
@@ -1190,7 +1192,7 @@ extend tc::TypeChecker {
         // converted only under `@tail_recurse`, for its errors.
         let f = self.icx.current_fn;
         let tagged = unsafe (*self.cur_ast()).attr_of(f, AttrKind::ATTR_TAIL_RECURSE) != null;
-        let convert = ctx.keep != null || tagged;
+        let convert = ctx.keep != null || ctx.elaborate || tagged;
         for oi in 0..n {
             let b = if n > 1 {
                 order[oi]

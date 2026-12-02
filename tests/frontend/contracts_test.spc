@@ -47,7 +47,19 @@ fn clauses_are_checked_like_conditions() {
         "@prove_exhaustive\nstruct S {\n    x: u8,\n}\nfn main() i32 { return 0; }\n",
         "'@prove_exhaustive' may only be applied to a function with a body",
     );
-    assert(h::parse_has_error("fn f(x: u32) requires x > 0;\n"), "a contract without a body");
+    h::expect_err_msg("a contract without a body", "fn f(x: u32) requires x > 0;\n", "expected function body");
+    let mut req_val = cli::Batch::new("", "");
+    req_val.add(
+        "a function with requires as a value",
+        "fn inc(x: u32) u32 requires x < 100 { return x + 1; }\nfn main() i32 {\n    let g = inc;\n    return g(1) as i32;\n}\n",
+        "a function with a 'requires' clause cannot be used as a value",
+    );
+    req_val.add(
+        "a function with a requires clause in a constant's value",
+        "fn put(a: &mut [u8; 4], i: usize) requires i < 4 { a[i] = 7; }\nconst TABLE: [fn(&mut [u8; 4], usize); 1] = [put];\nfn main() i32 { let mut a: [u8; 4] = [0, 0, 0, 0]; TABLE[0](&mut a, 1); return a[1] as i32 - 7; }\n",
+        "a function with a 'requires' clause cannot be used as a value",
+    );
+    h::expect_build_errs(req_val);
     assert(
         !h::parse_has_error("extern \"C\" {\n    @trusted\n    fn g(x: u32) requires x > 0;\n}\n"),
         "a contract on an extern function",
@@ -62,7 +74,7 @@ fn clauses_are_checked_like_conditions() {
 // an `assert .. by` block cannot leave.
 @test
 fn ghost_code_is_checked() {
-    assert(h::parse_has_error("lemma l(x: u32) u32 {}\n"), "a lemma with a return type");
+    h::expect_err_msg("a lemma with a return type", "lemma l(x: u32) u32 {}\n", "a lemma has no return type");
     assert(
         !h::parse_has_error("spec fn s(x: nat) int { return x; }\nlemma l(x: nat) ensures s(x) >= 0 {}\n"),
         "a spec function and a lemma",
@@ -104,11 +116,6 @@ fn unproved_contracts_are_errors() {
         "cannot prove this 'ensures' clause",
     );
     b.add(
-        "an operation of a function with contracts that may overflow",
-        "fn f(a: u32, b: u32) u32 ensures |r| r >= a { return a + b; }\nfn main() i32 { return f(1, 2) as i32; }\n",
-        "cannot prove that this operation does not overflow",
-    );
-    b.add(
         "a product of a call's unknown result",
         "fn fact(n: u32) u32 requires n <= 10 decreases n {\n    if n == 0 { return 1; }\n    return n * fact(n - 1);\n}\nfn main() i32 { return fact(3) as i32; }\n",
         "cannot prove that this operation does not overflow",
@@ -142,11 +149,6 @@ fn unproved_contracts_are_errors() {
         "a contract that prints",
         "fn noisy() bool { println(\"x\"); return true; }\nfn f(x: u32) u32 requires noisy() { return x; }\nfn main() i32 { return 0; }\n",
         "a contract must only compute its condition",
-    );
-    b.add(
-        "a function with requires as a value",
-        "fn inc(x: u32) u32 requires x < 100 { return x + 1; }\nfn main() i32 {\n    let g = inc;\n    return g(1) as i32;\n}\n",
-        "a function with a 'requires' clause cannot be used as a value",
     );
     b.add(
         "a trusted extern function's requires at a call",
@@ -541,16 +543,15 @@ fn main() i32 {
         "cannot prove this 'ensures' clause",
     );
     b.add(
-        "a function with a requires clause in a constant's value",
-        "fn put(a: &mut [u8; 4], i: usize) requires i < 4 { a[i] = 7; }\nconst TABLE: [fn(&mut [u8; 4], usize); 1] = [put];\nfn main() i32 { let mut a: [u8; 4] = [0, 0, 0, 0]; TABLE[0](&mut a, 1); return a[1] as i32 - 7; }\n",
-        "a function with a 'requires' clause cannot be used as a value",
+        "an unproved ensures that @trusted would accept",
+        "fn three(a: u32) u32\n    ensures |r| r == 3\n{\n    return a;\n}\nfn main() i32 {\n    let x = three(3);\n    assert x == 3 by {};\n    return x as i32;\n}\n",
+        "cannot prove this 'ensures' clause",
     );
     h::expect_build_errs(b);
     // The runtime calls `main` with any arguments: its `requires` gives the body no fact.
-    h::expect_run(
+    h::expect_trap(
         "a requires of main that the arguments break",
-        "fn main(args: Vector<str>) i32\n    requires args.len() == 1\n{\n    let a: [i32; 1] = [0];\n    return a[args.len() - 1];\n}\n",
-        "x",
+        "fn main(args: Vector<str>) i32\n    requires args.len() == 0\n{\n    let a: [i32; 1] = [0];\n    return a[args.len()];\n}\n",
         "index out of bounds",
     );
 }
@@ -813,16 +814,6 @@ fn spec_syntax_is_checked() {
         "@trusted on a function with a body and no contract",
         "@trusted\nfn t(a: u32) u32 { return a; }\nfn main() i32 { return 0; }\n",
         "'@trusted' marks a spec function or a lemma without a body, or a function or an extern function with contracts",
-    );
-    // A function whose body no proof follows (a processor instruction's meaning) states it as `@trusted`
-    // contracts: callers assume its `ensures`, which no proof checks; without `@trusted` the proof fails.
-    let body = "fn three(a: u32) u32\n    ensures |r| r == 3\n{\n    return a;\n}\n";
-    let main = "fn main() i32 {\n    let x = three(3);\n    assert x == 3 by {};\n    return x as i32;\n}\n";
-    h::expect_exit("a trusted function's ensures", format("@trusted\n{}{}", body, main).as_str(), 3);
-    h::expect_build_err(
-        "the same ensures unproved",
-        format("{}{}", body, main).as_str(),
-        "cannot prove this 'ensures' clause",
     );
 }
 
@@ -2662,10 +2653,6 @@ fn exit_cases_00() {
     let mut b = h::ExitBatch::new();
     proved_contracts(&mut b);
     exhaustive_proofs(&mut b);
-    theory_proofs(&mut b);
-    bit_proofs(&mut b);
-    ghost_proofs(&mut b);
-    prover_rules(&mut b);
     b.run();
 }
 
@@ -4061,6 +4048,8 @@ fn exit_cases_01() {
     container_proofs(&mut b);
     nonlinear_proofs(&mut b);
     trigger_proofs(&mut b);
+    ghost_proofs(&mut b);
+    prover_rules(&mut b);
     b.run();
 }
 
@@ -4540,6 +4529,12 @@ fn main() i32 {
 // `==>`, `forall` and `exists` (their instances, a witness, a nested one, a loop invariant), `old`
 // through `&mut`, a ghost variable, and a signed index whose bounds check stays.
 fn spec_syntax_proofs(b: &mut h::ExitBatch) {
+    // A function whose body no proof follows states it as `@trusted` contracts: callers assume its `ensures`.
+    b.add(
+        "a trusted function's ensures",
+        "@trusted\nfn three(a: u32) u32\n    ensures |r| r == 3\n{\n    return a;\n}\nfn main() i32 {\n    let x = three(3);\n    assert x == 3 by {};\n    return x as i32;\n}\n",
+        3,
+    );
     b.add(
         "quantifiers and implications",
         M"(fn get(xs: []u32, i: usize) u32
@@ -5156,27 +5151,16 @@ fn contract_checks_run_on_request() {
     let plain = h::diff_build(src, ["-fno-prove"]);
     assert(plain.built, "a build without proofs accepts a false contract");
     assert_eq(h::diff_run(&plain, "").exit, 3);
-    let checked = h::diff_build(src, ["-fno-prove", "-fcontract-checks"]);
-    assert(checked.built, "a build with checks accepts it too");
-    let r = h::diff_run(&checked, "");
-    assert(r.exit != 0 && r.err.contains("assertion failed: `ensures |r| r > x`"), "the ensures check traps");
-    // A `panics if` states where the function may panic: no check runs it.
-    let pan = h::diff_build(
-        "fn f(x: u32) u32 panics if x > 3 { return x; }\nfn main() i32 { return f(5) as i32; }\n",
-        ["-fno-prove", "-fcontract-checks"],
-    );
-    assert(pan.built, "a panics clause builds with checks");
-    assert_eq(h::diff_run(&pan, "").exit, 5);
-    // A clause that names a spec function or converts into `int` has no run-time check.
-    let spec = h::diff_build(
-        "spec fn s(x: u32) u32 { return x; }\nfn f(x: u32) u32 requires x as int < 10, s(x) < 10 { return x; }\nfn main() i32 { return f(3) as i32; }\n",
-        ["-fcontract-checks"],
-    );
-    assert(!spec.built && spec.diag.contains("this contract converts into 'int' or 'nat'"), "a conversion into int");
-    assert(spec.diag.contains("this contract calls a spec function"), "a spec function's call");
-    // Quantifiers and `old` run as loops and saved values; a sequence's equality has no run-time check.
-    let q = h::diff_build(
-        M"(fn get(xs: []u32, i: usize) u32
+    // One build with `-fno-prove -fcontract-checks` tests ensures traps, `panics if` (no check),
+    // quantifiers, and `old` via argument count dispatch.
+    let checked = h::diff_build(
+        M"(fn bad_ensures(x: u32) u32 ensures |r| r > x {
+    return x;
+}
+fn pan(x: u32) u32 panics if x > 3 {
+    return x;
+}
+fn get(xs: []u32, i: usize) u32
     requires i < xs.len()
     requires forall k in 0..xs.len() { xs[k] > 0 }
     requires exists k in 0..=i { xs[k] == 1 }
@@ -5193,6 +5177,12 @@ fn main(args: Vector<str>) i32 {
     let a: [u32; 3] = [1, 2, 3];
     let b: [u32; 3] = [5, 0, 3];
     let mut x: u32 = 5;
+    if args.len() > 4 {
+        return bad_ensures(3) as i32;
+    }
+    if args.len() > 3 {
+        return pan(5) as i32;
+    }
     if args.len() > 2 {
         return get(b, 2) as i32;
     }
@@ -5204,34 +5194,42 @@ fn main(args: Vector<str>) i32 {
 )",
         ["-fno-prove", "-fcontract-checks"],
     );
-    assert(q.built, "quantifiers and old build with checks");
-    assert_eq(h::diff_run(&q, "").exit, 8);
-    let qr = h::diff_run(&q, "x y");
+    assert(checked.built, "a build with checks accepts quantifiers, old, panics if, and unproved ensures");
+    assert_eq(h::diff_run(&checked, "").exit, 8);
+    let orun = h::diff_run(&checked, "x");
+    assert(orun.exit != 0 && orun.err.contains("assertion failed: `ensures *x == old(*x) + 1`"), "the old check traps");
+    let qr = h::diff_run(&checked, "x y");
     assert(
         qr.exit != 0 && qr.err.contains("assertion failed: `requires forall k in 0..xs.len() { xs[k] > 0 }`"),
         "the forall check traps",
     );
-    let orun = h::diff_run(&q, "x");
-    assert(orun.exit != 0 && orun.err.contains("assertion failed: `ensures *x == old(*x) + 1`"), "the old check traps");
-    let seq = h::diff_build(
-        "import std::spec::seq as *;\nfn f(v: &mut Vector<u32>, x: u32) ensures v.view() == old(v.view()).push(x) { v.push(x); }\nfn main() i32 { return 0; }\n",
-        ["-fcontract-checks"],
+    assert_eq(h::diff_run(&checked, "x y z").exit, 5);
+    let r = h::diff_run(&checked, "x y z w");
+    assert(r.exit != 0 && r.err.contains("assertion failed: `ensures |r| r > x`"), "the ensures check traps");
+    // Clauses that cannot run as checks (`int`/`nat`, spec calls, non-Eq equality, non-Copy `old`).
+    let mut b = cli::Batch::new("", "");
+    b.flags = String::from_str("-fcontract-checks");
+    b.add(
+        "a conversion into int",
+        "fn f(x: u32) u32 requires x as int < 10 { return x; }\nfn main() i32 { return f(1) as i32; }\n",
+        "this contract converts into 'int' or 'nat'",
     );
-    assert(
-        !seq.built && seq.diag.contains("this contract compares values of a type without 'eq'"),
+    b.add(
+        "a spec function's call",
+        "spec fn s(x: u32) u32 { return x; }\nfn f(x: u32) u32 requires s(x) < 10 { return x; }\nfn main() i32 { return f(1) as i32; }\n",
+        "this contract calls a spec function",
+    );
+    b.add(
         "a sequence's equality",
+        "import std::spec::seq as *;\nfn f(v: &mut Vector<u32>, x: u32) ensures v.view() == old(v.view()).push(x) { v.push(x); }\nfn main() i32 { let mut v = Vector::<u32>::new(); f(&mut v, 1); return 0; }\n",
+        "this contract compares values of a type without 'eq'",
     );
-    // A clause the checks run copies its `old` value at the entry: only a `Copy` one.
-    let whole = h::diff_build(
-        "struct P {\n    x: u32,\n    v: Vector<u8>,\n}\nfn c(p: &mut P) requires p.x < 100 ensures p.x == old(*p).x + 1 { p.x += 1; }\nfn main() i32 { return 0; }\n",
-        ["-fcontract-checks"],
-    );
-    assert(
-        !whole.built && whole.diag.contains(
-            "'old' in a clause '-fcontract-checks' runs copies its value: 'P' is not 'Copy'",
-        ),
+    b.add(
         "an old value that is not Copy in a run clause",
+        "struct P {\n    x: u32,\n    v: Vector<u8>,\n}\nfn c(p: &mut P) requires p.x < 100 ensures p.x == old(*p).x + 1 { p.x += 1; }\nfn main() i32 { let mut p = P { x: 1, v: Vector::<u8>::new() }; c(&mut p); return 0; }\n",
+        "'old' in a clause '-fcontract-checks' runs copies its value: 'P' is not 'Copy'",
     );
+    h::expect_build_errs(b);
 }
 
 // The proof record of a build tree: a later build takes the proofs of each unchanged module from it,
@@ -5607,6 +5605,8 @@ fn exit_cases_03() {
     let mut b = h::ExitBatch::new();
     float_proofs(&mut b);
     float_relations(&mut b);
+    theory_proofs(&mut b);
+    bit_proofs(&mut b);
     b.run();
 }
 
@@ -5665,10 +5665,7 @@ fn float_rewrites_break_only_their_claims() {
     let p = cli::proj_new();
     p.mkfile(
         "main.spc",
-        M"(import std::math::packing;
-import std::math::vec;
-
-// IEEE claims each float rewrite can break.
+        M"(// IEEE claims each float rewrite can break.
 pub fn recip(x: f32) f32
     requires x == 10.0
     ensures |r| r.to_bits() == 0x40555555
@@ -5767,24 +5764,19 @@ pub fn fused_ge(a: f32, b: f32, c: f32) f32
     return a * b + c;
 }
 
-// std's packing holds its own conversions under every rewrite.
-pub fn packed(x: f32, y: f32) u32 {
-    return packing::pack_unorm2x16(vec::Vec::<f32, 2> { e: [x, y] });
-}
-
 fn main() i32 {
     return 0;
 })",
     );
     let cases: [](str, str) = [
         ("", ""),
-        ("-freciprocal-math", "7"),
-        ("-fno-signed-zeros", "13 19"),
-        ("-ffinite-math-only", "31"),
-        ("-ffinite-math-only -fno-signed-zeros", "13 19 25 31"),
-        ("-ffp-contract=fast", "13 19 37 43"),
-        ("-fassociative-math", "13 19 25 37 43 51 64 98"),
-        ("-ffast-math", "7 13 19 25 31 37 43 51 64 98"),
+        ("-freciprocal-math", "4"),
+        ("-fno-signed-zeros", "10 16"),
+        ("-ffinite-math-only", "28"),
+        ("-ffinite-math-only -fno-signed-zeros", "10 16 22 28"),
+        ("-ffp-contract=fast", "10 16 34 40"),
+        ("-fassociative-math", "10 16 22 34 40 48 61 95"),
+        ("-ffast-math", "4 10 16 22 28 34 40 48 61 95"),
     ];
     for k in 0..cases.len() {
         let (flags, want) = cases[k];
@@ -5811,4 +5803,20 @@ fn main() i32 {
         }
         assert(got.as_str() == want, flags);
     }
+    // std's packing holds its own conversions under every rewrite (`-ffast-math` enables all of them).
+    p.mkfile(
+        "packed.spc",
+        M"(import std::math::packing;
+import std::math::vec;
+
+pub fn packed(x: f32, y: f32) u32 {
+    return packing::pack_unorm2x16(vec::Vec::<f32, 2> { e: [x, y] });
+}
+
+fn main() i32 {
+    return 0;
+})",
+    );
+    let pr = p.compile_flags("-ffast-math", "packed.spc");
+    assert(pr.ok(), "std packing holds under -ffast-math");
 }

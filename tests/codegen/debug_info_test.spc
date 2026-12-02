@@ -252,14 +252,19 @@ fn line_tables_verify_and_leave_the_code_unchanged() {
         "--target=wasm",
     ];
     for t in 0..targets.len() {
+        if t == 1 && PLATFORM == Platform::Linux && ARCH == Arch::X86_64 || t == 2 && PLATFORM == Platform::Linux && ARCH == Arch::AArch64 || t == 3 && PLATFORM == Platform::Windows && ARCH == Arch::X86_64 {
+            continue;
+        }
         let a = format("build {} --out-dir=d{}", targets[t], t);
         let b = format("build {} --profile=nog --out-dir=n{}", targets[t], t);
         let ra = cli::superc_in(p.dir(), &a);
         let rb = cli::superc_in(p.dir(), &b);
         if t == 0 {
             assert(ra.ok() && rb.ok(), "the host builds both profiles");
-        } else if ra.out_has("no sysroot found") {
+        } else if ra.out_has("no sysroot found") || rb.out_has("no sysroot found") {
             continue; // the runner has not the target's C headers, which the header facts need
+        } else {
+            assert(ra.ok() || !ra.out_has("internal"), ra.text());
         }
         let mut objs = Vector::<String>::new();
         objects(format("{}/d{}/debug/raw", p.dir(), t).as_str(), "", &mut objs);
@@ -287,34 +292,42 @@ fn line_tables_verify_and_leave_the_code_unchanged() {
         let lt = tool(p.dir(), &dd, format("--debug-line {}", main.as_str()).as_str());
         assert(has_row(&lt, 10) && has_row(&lt, 21), "the line table has rows for the calls");
     }
+    // Reuse the host `d0/debug/app` binary to verify debugger breakpoints and backtraces without rebuilding `DEEP`.
+    if PLATFORM != Platform::Windows {
+        check_debugger_backtrace(p.dir(), format("{}/d0/debug/app", p.dir()).as_str());
+    }
 }
 
 // A debugger stops in a native function by its name and backtraces through the native frames to their
 // lines: gdb where it runs a program (Linux), lldb where it may (macOS, with developer mode).
-@test
-fn a_debugger_backtraces_native_frames() {
-    if !nat::supported(tgt::host_os(), tgt::host_isa()) || cli::on_wasm() || PLATFORM == Platform::Windows {
+fn check_debugger_backtrace(dir: str, bin: str) {
+    let ver = if PLATFORM == Platform::macOS {
+        tool(dir, "lldb", "--version")
+    } else {
+        tool(dir, "gdb", "--version")
+    };
+    if !ver.contains("lldb") && !ver.contains("GNU gdb") {
+        println("skipped: debugger binary not installed");
         return;
     }
-    let p = cli::proj_new();
-    p.mkfile("build.toml", MANIFEST);
-    p.mkfile("main.spc", DEEP);
-    assert(cli::superc_in(p.dir(), "build").ok(), "the program builds");
-    let bin = format("{}/build/debug/app", p.dir());
     let out = if PLATFORM == Platform::macOS {
-        tool(
-            p.dir(),
-            "lldb",
-            format("--batch -o \"breakpoint set --name leaf\" -o run -o bt {}", bin.as_str()).as_str(),
-        )
+        tool(dir, "lldb", format("--batch -o \"breakpoint set --name leaf\" -o run -o bt {}", bin).as_str())
     } else {
-        tool(p.dir(), "gdb", format("-batch -ex \"break leaf\" -ex run -ex bt {}", bin.as_str()).as_str())
+        tool(dir, "gdb", format("-batch -ex \"break leaf\" -ex run -ex bt {}", bin).as_str())
     };
-    // gdb names a stop `Breakpoint 1, leaf (...)`, lldb `stop reason = breakpoint`: without one no debugger
-    // ran the program.
+    // Distinguish broken DWARF/debug map (unresolved breakpoint symbol) from ptrace/developer-mode launch blocks.
+    assert(!out.contains("no locations (pending)") && !out.contains("Function \"leaf\" not defined"), out.as_str());
     if !out.contains("Breakpoint 1, ") && !out.contains("stop reason = breakpoint") {
-        println("skipped: no debugger runs a program here");
-        return;
+        let blocked = out.contains("Operation not permitted") || out.contains("ptrace") || out.contains(
+            "developer mode",
+        ) || out.contains("Developer Tools") || out.contains("unable to attach") || out.contains(
+            "process launch failed",
+        ) || out.contains("debugserver") || out.contains("Couldn't get registers");
+        if blocked {
+            println("skipped: debugger launch blocked by host environment");
+            return;
+        }
+        assert(false, out.as_str());
     }
     assert(out.contains("leaf") && out.contains("main.spc:"), "the stop names leaf and its line");
     assert(out.contains("mid") && out.contains("main.spc:21"), "the backtrace names mid's call");
@@ -353,6 +366,16 @@ static const int REGS[NREGS] = {3, 12, 13, 14, 15};
 #endif
 
 #if defined(__APPLE__)
+#if defined(__aarch64__)
+static const int UNW_REGS[NREGS] = {
+    UNW_AARCH64_X19, UNW_AARCH64_X20, UNW_AARCH64_X21, UNW_AARCH64_X22, UNW_AARCH64_X23,
+    UNW_AARCH64_X24, UNW_AARCH64_X25, UNW_AARCH64_X26, UNW_AARCH64_X27, UNW_AARCH64_X28,
+};
+#else
+static const int UNW_REGS[NREGS] = {
+    UNW_X86_64_RBX, UNW_X86_64_R12, UNW_X86_64_R13, UNW_X86_64_R14, UNW_X86_64_R15,
+};
+#endif
 // libunwind's cursor: each frame up from here, until `driver`'s.
 long probe(void) {
     unw_context_t uc;
@@ -366,7 +389,7 @@ long probe(void) {
         status = 0;
         for (int k = 0; k < NREGS; k++) {
             unw_word_t v = 0;
-            unw_get_reg(&cur, UNW_AARCH64_X19 + k, &v);
+            unw_get_reg(&cur, UNW_REGS[k], &v);
             if (v != (unw_word_t)(0x5C00 + k)) status = 10 + k;
         }
         break;

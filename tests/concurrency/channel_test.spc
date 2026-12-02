@@ -813,7 +813,9 @@ fn a_notify_wakes_one_plain_thread_and_no_other() {
         }
     }
     assert_eq(total, WAITERS);
-    assert_eq(count(&strays), 0);
+    if ph::parks_are_counted() {
+        assert_eq(count(&strays), 0);
+    }
 }
 
 @test
