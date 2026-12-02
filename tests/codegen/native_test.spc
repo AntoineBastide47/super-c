@@ -4754,11 +4754,11 @@ b6(v11: i64):
     assert(holds(&obj, sr[0..8]), "scan's result kept after the call");
     let drv = M"(#include <stdint.h>
 uint64_t f(uint64_t, uint32_t);
-uint64_t scan(const char *, uint64_t);
+uintptr_t scan(const char *, uintptr_t);
 static int hs;
 uint64_t g(uint64_t x) { return x * 3 + 1; }
 void h(void) { hs++; }
-uint64_t skip(const char *s, uint64_t i) { return (s[i] & 0xF0) == 0xE0 ? i + 3 : i + 2; }
+uintptr_t skip(const char *s, uintptr_t i) { return (s[i] & 0xF0) == 0xE0 ? i + 3 : i + 2; }
 int main(void) {
   for (uint32_t n = 1; n < 30; n++) {
     uint64_t x = n * 7;
@@ -4772,7 +4772,10 @@ int main(void) {
 )";
     if cli::has_cc() {
         assert_eq(run_native(lir, drv), 0);
-        assert_eq(run_wasm(lir, drv), 0);
+        // wasm32's pointer sums take a 32-bit index: `@scan`'s positions are 32-bit there.
+        let at = lir.find("fn @scan") as usize;
+        let w = format("{}{}", lir.slice(0, at), String::from_str(lir.slice(at, lir.len())).replace("i64", "i32"));
+        assert_eq(run_wasm(&w, drv), 0);
     }
 }
 
