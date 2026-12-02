@@ -44,19 +44,33 @@ pub(package) const fn constant_time(isa: str, ops: str, name: str) bool {
     return true;
 }
 
-// Whether `w` is a word of the space-separated list `ops`.
-const fn listed(ops: str, w: str) bool {
+// Whether `w` matches any space-separated entry in `ops`: mode 0 exact, 1 prefix (`w.starts_with(e)`),
+// 2 `implicit_of(w, e)`.
+const fn listed_mode(ops: str, w: str, mode: u8) bool {
     let mut a: usize = 0;
     for i in 0..ops.len() + 1 {
         if i < ops.len() && ops.byte_at(i) != b' ' {
             continue;
         }
-        if i - a == w.len() && ops.slice(a, i) == w {
+        let e = ops.slice(a, i);
+        let hit = if mode == 0 {
+            e.len() == w.len() && e == w
+        } else if mode == 1 {
+            w.starts_with(e)
+        } else {
+            implicit_of(w, e)
+        };
+        if hit {
             return true;
         }
         a = i + 1;
     }
     return false;
+}
+
+// Whether `w` is a word of the space-separated list `ops`.
+const fn listed(ops: str, w: str) bool {
+    return listed_mode(ops, w, 0);
 }
 
 /// Whether `isa` has intrinsic `name`: an empty row (`_mm_castps_si128`, `vget_low_f32`) reinterprets its
@@ -107,17 +121,8 @@ pub(package) const fn x64_sse41(p: &Package, b: &Body, out: &mut Vector<str<'sta
     }
 }
 
-// The row of intrinsic `name` of `isa`: whether there is one, and its instructions.
-const fn row(isa: str, name: str) (bool, str<'static>) {
-    let rows: [](str<'static>, str<'static>) = if isa == "aarch64" {
-        a64i::ROWS
-    } else if isa == "x86_64" {
-        x64i::ROWS
-    } else if isa == "wasm32" {
-        wasmi::ROWS
-    } else {
-        return (false, "");
-    };
+// Binary search `rows` for `name`.
+const fn bsearch(rows: [](str<'static>, str<'static>), name: str) (bool, str<'static>) {
     let mut lo: usize = 0;
     let mut hi = rows.len();
     while lo < hi {
@@ -131,6 +136,192 @@ const fn row(isa: str, name: str) (bool, str<'static>) {
         } else {
             hi = mid;
         }
+    }
+    return (false, "");
+}
+
+// Binary search `rows` for `name` with byte `at` replaced by `rep`.
+const fn bsearch_sub(rows: [](str<'static>, str<'static>), name: str, at: usize, rep: u8) (bool, str<'static>) {
+    let mut lo: usize = 0;
+    let mut hi = rows.len();
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        let k = rows[mid].0;
+        let n = k.len().min(name.len());
+        let mut c: i32 = 0;
+        for i in 0..n {
+            let kb = k.byte_at(i);
+            let nb = ast::pick(i == at, rep, name.byte_at(i));
+            if kb != nb {
+                c = kb as i32 - nb as i32;
+                break;
+            }
+        }
+        if c == 0 {
+            c = k.len() as i32 - name.len() as i32;
+        }
+        if c == 0 {
+            return (true, rows[mid].1);
+        }
+        if c < 0 {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    return (false, "");
+}
+
+// Whether `t` is a NEON lane type suffix; `w64` allows 64-bit lanes and `fl` allows floats.
+const fn neon_ty(t: str, w64: bool, fl: bool) bool {
+    return listed("s8 s16 s32 u8 u16 u32", t) || fl && t == "f32" || w64 && (t == "s64" || t == "u64" || fl && t == "f64");
+}
+
+// Resolve arm64 zero-instruction casts and lane-type aliases that share a canonical row in `a64i::ROWS`.
+const fn a64_alias(name: str) (bool, str<'static>) {
+    if name.starts_with("vget_low_") && neon_ty(name.slice(9, name.len()), false, true) {
+        return (true, "");
+    }
+    if name.starts_with("vreinterpret_") || name.starts_with("vreinterpretq_") {
+        let q = name.byte_at(12) == b'q';
+        let rest = name.slice(ast::pick(q, 14usize, 13usize), name.len());
+        let sep = rest.find("_");
+        if sep > 0 && neon_ty(rest.slice(0, sep as usize), q, true) && neon_ty(
+            rest.slice(sep as usize + 1, rest.len()),
+            q,
+            true,
+        ) {
+            return (true, "");
+        }
+        return (false, "");
+    }
+    let fams: [](str, bool, bool, str) = [
+        ("vand_", false, false, "vand_u8"),
+        ("vandq_", true, false, "vandq_u8"),
+        ("vorr_", false, false, "vorr_u8"),
+        ("vorrq_", true, false, "vorrq_u8"),
+        ("veor_", false, false, "veor_u8"),
+        ("veorq_", true, false, "veorq_u8"),
+        ("vbsl_", false, true, "vbsl_u8"),
+        ("vbslq_", true, true, "vbslq_u8"),
+        ("vld1_", false, true, "vld1_u8"),
+        ("vld1q_", true, true, "vld1q_u8"),
+        ("vst1_", false, true, "vst1_u8"),
+        ("vst1q_", true, true, "vst1q_u8"),
+    ];
+    for i in 0..fams.len() {
+        let f = fams[i];
+        if name.starts_with(f.0) && neon_ty(name.slice(f.0.len(), name.len()), f.1, f.2) {
+            return bsearch(a64i::ROWS, f.3);
+        }
+    }
+    let lpre: [](str, bool, bool) = [
+        ("vld1_lane_", false, true),
+        ("vld1q_lane_", true, true),
+        ("vst1_lane_", false, false),
+        ("vst1q_lane_", true, false),
+    ];
+    for i in 0..lpre.len() {
+        let lp = lpre[i];
+        if name.starts_with(lp.0) {
+            let ty = name.slice(lp.0.len(), name.len());
+            if !neon_ty(ty, lp.1, true) {
+                return (false, "");
+            }
+            let bits = ty.slice(1, ty.len());
+            let canon = if lp.2 {
+                switch bits {
+                    "8" => "vld1_lane_u8",
+                    "16" => "vld1_lane_u16",
+                    "32" => "vld1_lane_u32",
+                    _ => "vld1q_lane_u64",
+                }
+            } else {
+                switch bits {
+                    "8" => "vst1_lane_u8",
+                    "16" => "vst1_lane_u16",
+                    "32" => "vst1_lane_u32",
+                    _ => "vst1q_lane_u64",
+                }
+            };
+            return bsearch(a64i::ROWS, canon);
+        }
+    }
+    let su: []str = ["vsub_", "vsubq_", "vdup_n_", "vdupq_n_", "vceq_", "vceqq_", "vclz_", "vclzq_", "vmovn_"];
+    for i in 0..su.len() {
+        let p = su[i];
+        if name.starts_with(p) && name.len() > p.len() && name.byte_at(p.len()) == b's' {
+            return bsearch_sub(a64i::ROWS, name, p.len(), b'u');
+        }
+    }
+    return (false, "");
+}
+
+// Resolve x86-64 zero-instruction casts and `_pd`/`_si*` aliases of `_ps` rows in `x64i::ROWS`.
+const fn x64_alias(name: str) (bool, str<'static>) {
+    let pre: [](str, str) = [("_mm_", "si128"), ("_mm256_", "si256"), ("_mm512_", "si512")];
+    for p in 0..pre.len() {
+        if !name.starts_with(pre[p].0) {
+            continue;
+        }
+        let rest = name.slice(pre[p].0.len(), name.len());
+        if rest.starts_with("cast") {
+            let tail = rest.slice(4, rest.len());
+            let sep = tail.find("_");
+            if sep > 0 && listed("ps pd si128 si256 si512 ps256 ps512 pd256 pd512", tail.slice(0, sep as usize)) && listed(
+                "ps pd si128 si256 si512 ps256 ps512 pd256 pd512",
+                tail.slice(sep as usize + 1, tail.len()),
+            ) {
+                return (true, "");
+            }
+            return (false, "");
+        }
+        let sep = rest.find("_");
+        if sep <= 0 {
+            return (false, "");
+        }
+        let op = rest.slice(0, sep as usize);
+        let ty = rest.slice(sep as usize + 1, rest.len());
+        if ty != "pd" && ty != pre[p].1 {
+            return (false, "");
+        }
+        let ops: [](str, str, str, str) = [
+            ("and", "_mm_and_ps", "_mm256_and_ps", "_mm512_and_ps"),
+            ("andnot", "_mm_andnot_ps", "_mm256_andnot_ps", "_mm512_andnot_ps"),
+            ("or", "_mm_or_ps", "_mm256_or_ps", "_mm512_or_ps"),
+            ("xor", "_mm_xor_ps", "_mm256_xor_ps", "_mm512_xor_ps"),
+            ("loadu", "_mm_loadu_ps", "_mm256_loadu_ps", "_mm512_loadu_ps"),
+            ("storeu", "_mm_storeu_ps", "_mm256_storeu_ps", "_mm512_storeu_ps"),
+        ];
+        for o in 0..ops.len() {
+            if op == ops[o].0 {
+                let canon = if p == 0 {
+                    ops[o].1
+                } else if p == 1 {
+                    ops[o].2
+                } else {
+                    ops[o].3
+                };
+                return bsearch(x64i::ROWS, canon);
+            }
+        }
+        return (false, "");
+    }
+    return (false, "");
+}
+
+// The row of intrinsic `name` of `isa`: whether there is one, and its instructions.
+const fn row(isa: str, name: str) (bool, str<'static>) {
+    if isa == "aarch64" {
+        let hit = bsearch(a64i::ROWS, name);
+        return ast::pick(hit.0, hit, a64_alias(name));
+    }
+    if isa == "x86_64" {
+        let hit = bsearch(x64i::ROWS, name);
+        return ast::pick(hit.0, hit, x64_alias(name));
+    }
+    if isa == "wasm32" {
+        return bsearch(wasmi::ROWS, name);
     }
     return (false, "");
 }
@@ -447,90 +638,12 @@ const fn dest_span(a64: bool, text: str) (usize, usize) {
 
 // The arm64 vector instructions that read their destination register: accumulations, bit selects,
 // inserts, table extensions, narrowings into the high half, the cryptographic rounds.
-const READS_DEST: [str; 63] = [
-    "bsl",
-    "bit",
-    "bif",
-    "mla",
-    "mls",
-    "fmla",
-    "fmls",
-    "fmlal",
-    "fmlal2",
-    "fmlsl",
-    "fmlsl2",
-    "sdot",
-    "udot",
-    "usdot",
-    "sudot",
-    "bfdot",
-    "bfmmla",
-    "smmla",
-    "ummla",
-    "usmmla",
-    "saba",
-    "uaba",
-    "sabal",
-    "sabal2",
-    "uabal",
-    "uabal2",
-    "sadalp",
-    "uadalp",
-    "smlal",
-    "smlal2",
-    "umlal",
-    "umlal2",
-    "smlsl",
-    "smlsl2",
-    "umlsl",
-    "umlsl2",
-    "sqdmlal",
-    "sqdmlal2",
-    "sqdmlsl",
-    "sqdmlsl2",
-    "sqrdmlah",
-    "sqrdmlsh",
-    "ssra",
-    "usra",
-    "srsra",
-    "ursra",
-    "sri",
-    "sli",
-    "tbx",
-    "ins",
-    "fcmla",
-    "aese",
-    "aesd",
-    "sha1c",
-    "sha1m",
-    "sha1p",
-    "sha1su0",
-    "sha1su1",
-    "sha256h",
-    "sha256h2",
-    "sha256su0",
-    "sha256su1",
-    "sm4e",
-];
+const READS_DEST: str = "bsl bit bif mla mls fmla fmls fmlal fmlal2 fmlsl fmlsl2 sdot udot usdot sudot bfdot bfmmla smmla ummla usmmla saba uaba sabal sabal2 uabal uabal2 sadalp uadalp smlal smlal2 umlal umlal2 smlsl smlsl2 umlsl umlsl2 sqdmlal sqdmlal2 sqdmlsl sqdmlsl2 sqrdmlah sqrdmlsh ssra usra srsra ursra sri sli tbx ins fcmla aese aesd sha1c sha1m sha1p sha1su0 sha1su1 sha256h sha256h2 sha256su0 sha256su1 sm4e";
 
 // The x86-64 three-operand (VEX) vector instructions that read their destination register: the fused
 // multiply-adds, the dot products, the two-table permutations, the gathers and scatters, the funnel shifts
 // by vector amounts.
-const READS_DEST_X64: [str; 13] = [
-    "vfmadd",
-    "vfmsub",
-    "vfnmadd",
-    "vfnmsub",
-    "vpdp",
-    "vpermi2",
-    "vpermt2",
-    "vpgather",
-    "vgather",
-    "vpscatter",
-    "vscatter",
-    "vpshldv",
-    "vpshrdv",
-];
+const READS_DEST_X64: str = "vfmadd vfmsub vfnmadd vfnmsub vpdp vpermi2 vpermt2 vpgather vgather vpscatter vscatter vpshldv vpshrdv";
 
 /// Whether template `text` is one instruction that writes vector register `r` whole as its destination
 /// (arm64's first operand: no lane, no list; x86-64's last, of a three-operand `v` form without masking),
@@ -554,23 +667,11 @@ pub(package) const fn vsplit_dest(a64: bool, text: str, r: u32) bool {
     }
     let mn = text.slice(ms, m);
     if a64 {
-        if mn.ends_with("n2") || mn.starts_with("ld") {
+        if mn.ends_with("n2") || mn.starts_with("ld") || listed(READS_DEST, mn) {
             return false;
         }
-        for k in 0..63usize {
-            if mn == unsafe READS_DEST[k] {
-                return false;
-            }
-        }
-    } else {
-        if !mn.starts_with("v") {
-            return false;
-        }
-        for k in 0..13usize {
-            if mn.starts_with(unsafe READS_DEST_X64[k]) {
-                return false;
-            }
-        }
+    } else if !mn.starts_with("v") || listed_mode(READS_DEST_X64, mn, 1) {
+        return false;
     }
     let (ds, de) = dest_span(a64, text);
     if a64 && de == text.len() || !a64 && ds == text.len() {
@@ -628,43 +729,7 @@ const GP64_X64: [str; 16] = [
 // one operand, exchanges, string operations, the processor's identity and counters, the stack, the
 // non-temporal masked stores (rdi), compare-exchanges, state saves, the explicit- and implicit-length
 // string compares (rax, rdx, rcx).
-const IMPLICIT_GP_X64: [str; 35] = [
-    "mul",
-    "imul",
-    "div",
-    "idiv",
-    "xadd",
-    "xchg",
-    "rep",
-    "repe",
-    "repne",
-    "movs",
-    "stos",
-    "lods",
-    "scas",
-    "cmps",
-    "xlat",
-    "cpuid",
-    "rdpid",
-    "rdmsr",
-    "wrmsr",
-    "push",
-    "pop",
-    "call",
-    "ret",
-    "enter",
-    "leave",
-    "maskmovdqu",
-    "maskmovq",
-    "cmpxchg*",
-    "xsave*",
-    "xrstor*",
-    "rdtsc*",
-    "pcmpestr*",
-    "vpcmpestr*",
-    "pcmpistr*",
-    "vpcmpistr*",
-];
+const IMPLICIT_GP_X64: str = "mul imul div idiv xadd xchg rep repe repne movs stos lods scas cmps xlat cpuid rdpid rdmsr wrmsr push pop call ret enter leave maskmovdqu maskmovq cmpxchg* xsave* xrstor* rdtsc* pcmpestr* vpcmpestr* pcmpistr* vpcmpistr*";
 
 /// The general registers x86-64 template `text` names (bit `r` for register `r`, rax 0 .. r15 15) when it
 /// names each only as the 64-bit base or index of a memory operand, which its instruction only reads, and
@@ -686,10 +751,8 @@ pub(package) const fn gp_addresses(text: str) u64 {
             ms += 1;
         }
         let mn = ins.slice(0, ms);
-        for k in 0..35usize {
-            if implicit_of(mn, unsafe IMPLICIT_GP_X64[k]) {
-                return ~0u64;
-            }
+        if listed_mode(IMPLICIT_GP_X64, mn, 2) {
+            return ~0u64;
         }
         let mut depth: u32 = 0;
         let mut j = ms;
@@ -805,78 +868,19 @@ pub(package) fn lane_form(isa: str, name: str) u32 {
 // read machine state beyond their operands: time stamps, random numbers, fences, system registers, hints,
 // traps, the stack, the implicit memory of `maskmovdqu`, the x87 and MMX state, cache maintenance, the
 // tile registers and their configuration (AMX).
-const IMPURE_X64: [str; 36] = [
-    "rdtsc",
-    "rdrand",
-    "rdseed",
-    "rdpid",
-    "rdpmc",
-    "rdfsbase",
-    "rdgsbase",
-    "wrfsbase",
-    "wrgsbase",
-    "cpuid",
-    "xgetbv",
-    "xsetbv",
-    "lfence",
-    "mfence",
-    "sfence",
-    "pause",
-    "serialize",
-    "xbegin",
-    "xend",
-    "xabort",
-    "xtest",
-    "maskmov",
-    "push",
-    "pop",
-    "ud2",
-    "vzero",
-    "emms",
-    "femms",
-    "monitor",
-    "mwait",
-    "umonitor",
-    "tpause",
-    "tile",
-    "ldtilecfg",
-    "sttilecfg",
-    "tdp",
-];
-const IMPURE_A64: [str; 21] = [
-    "mrs",
-    "msr",
-    "rndr",
-    "rndrrs",
-    "dmb",
-    "dsb",
-    "isb",
-    "yield",
-    "wfe",
-    "wfi",
-    "sev",
-    "sevl",
-    "hint",
-    "svc",
-    "brk",
-    "clrex",
-    "dc",
-    "ic",
-    "tlbi",
-    "sys",
-    "udf",
-];
+const IMPURE_X64: str = "rdtsc rdrand rdseed rdpid rdpmc rdfsbase rdgsbase wrfsbase wrgsbase cpuid xgetbv xsetbv lfence mfence sfence pause serialize xbegin xend xabort xtest maskmov push pop ud2 vzero emms femms monitor mwait umonitor tpause tile ldtilecfg sttilecfg tdp";
+const IMPURE_A64: str = "mrs msr rndr rndrrs dmb dsb isb yield wfe wfi sev sevl hint svc brk clrex dc ic tlbi sys udf";
 
 /// Whether intrinsic `name` of `isa` computes its result from its arguments alone: its instructions have no
 /// memory operand (x86-64's `(`, arm64's `[`, no wasm load, store, atomic or memory operation) and are none
 /// of `IMPURE_X64` or `IMPURE_A64`. The floating-point environment counts as no state, as C compilers count
 /// it without `#pragma STDC FENV_ACCESS`. A call of one is a value the optimizer numbers and hoists.
 pub(package) const fn pure(isa: str, name0: str) bool {
-    let name = if name0.starts_with("__sc_x_") {
-        name0.slice(7, name0.len())
-    } else {
-        name0
-    };
+    let name = ast::pick(
+        name0.starts_with("__sc_x_"),
+        name0.slice(ast::pick(name0.starts_with("__sc_x_"), 7usize, 0usize), name0.len()),
+        name0,
+    );
     let t = find(isa, name);
     let x64 = isa == "x86_64";
     let a64 = isa == "aarch64";
@@ -897,18 +901,8 @@ pub(package) const fn pure(isa: str, name0: str) bool {
             i += 1;
         }
         let mn = t.slice(ms, i);
-        if x64 {
-            for k in 0..36usize {
-                if mn.starts_with(unsafe IMPURE_X64[k]) {
-                    return false;
-                }
-            }
-        } else if a64 {
-            for k in 0..21usize {
-                if mn == unsafe IMPURE_A64[k] {
-                    return false;
-                }
-            }
+        if x64 && listed_mode(IMPURE_X64, mn, 1) || a64 && listed(IMPURE_A64, mn) {
+            return false;
         }
         while i < t.len() && t.byte_at(i) != b'\n' && t.byte_at(i) != b';' {
             i += 1;
@@ -1137,30 +1131,12 @@ pub(package) const fn mem_form(name: str) u8 {
     let neon: []str = ["vld1q_", "vld1_", "vst1q_", "vst1_"];
     for k in 0..neon.len() {
         if name.starts_with(neon[k]) {
-            let lanes: []str = [
-                "s8",
-                "s16",
-                "s32",
-                "s64",
-                "u8",
-                "u16",
-                "u32",
-                "u64",
-                "f16",
-                "f32",
-                "f64",
-                "p8",
-                "p16",
-                "p64",
-                "bf16",
-            ];
             let rest = name.slice(neon[k].len(), name.len());
-            for j in 0..lanes.len() {
-                if rest == lanes[j] {
-                    return ast::pick(k < 2, MF_LOAD, MF_STORE);
-                }
-            }
-            return MF_NONE;
+            return ast::pick(
+                listed("s8 s16 s32 s64 u8 u16 u32 u64 f16 f32 f64 p8 p16 p64 bf16", rest),
+                ast::pick(k < 2, MF_LOAD, MF_STORE),
+                MF_NONE,
+            );
         }
     }
     // `_mm`, `_mm256` or `_mm512`, then the operation, then the type.

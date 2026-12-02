@@ -16,13 +16,10 @@ import link::ar;
 import link::util as lu;
 import target::native as nat;
 import utils::names as nm;
-import std::platform::fs;
 import stdlib;
 import ast::ast as ast;
 import codegen::obj as ob;
 import target::coff as *;
-
-const NONE: u32 = 0xFFFFFFFF;
 
 /// A link: the objects, the libraries (`-l` names, each a DLL found in `dirs` or the system directory),
 /// the output (a DLL when `shared`), whether to leave out the debug sections (`strip`), and the main
@@ -140,12 +137,6 @@ struct ISym {
     pub(package) file: u32,
 }
 
-const G_UNDEF: u8 = 0;
-const G_DEF: u8 = 1; // an object defines it: `sym`
-const G_IMPORT: u8 = 2; // DLL `lib` exports it, at name table index `hint`
-const G_COMMON: u8 = 3; // tentative: `size` bytes aligned to `align`, at `at` of `.bss`
-const G_SYNTH: u8 = 4; // the linker defines it: relative address `at`
-
 struct GSym {
     pub(package) name: u32,
     pub(package) kind: u8,
@@ -161,6 +152,27 @@ struct GSym {
     pub(package) need: bool, // an import the image imports
     pub(package) slot: u32, // an import's index in `imports`
     pub(package) wdef: u32, // a weak external's default (an input symbol) while no object defines it, else NONE
+}
+
+extend GSym as lu::LinkGlobal {
+    fn blank(id: u32) GSym {
+        return GSym {
+            name: id,
+            kind: lu::G_UNDEF,
+            sym: lu::NONE,
+            lib: lu::NONE,
+            hint: 0,
+            size: 0,
+            align: 1,
+            at: 0,
+            alias: lu::NONE,
+            iat: false,
+            strong: false,
+            need: false,
+            slot: lu::NONE,
+            wdef: lu::NONE,
+        };
+    }
 }
 
 // An output section.
@@ -191,10 +203,8 @@ struct L {
     pub(package) paths: Vector<String>,
     pub(package) secs: Vector<ISec>,
     pub(package) syms: Vector<ISym>,
-    pub(package) names: nm::Names,
+    pub(package) st: lu::SymTab<GSym>,
     pub(package) sn: nm::Names,
-    pub(package) glob: Vector<u32>,
-    pub(package) gs: Vector<GSym>,
     pub(package) libs: Vector<Lib>,
     pub(package) osecs: Vector<OSec>,
     pub(package) imports: Vector<u32>, // the imported globals, by library
@@ -236,21 +246,19 @@ pub(package) fn link(o: &Opts, err: &mut String) bool {
         paths: Vector::<String>::new(),
         secs: Vector::<ISec>::new(),
         syms: Vector::<ISym>::new(),
-        names: nm::Names::with_capacity(1 << 20, 1 << 14),
+        st: lu::SymTab::<GSym>::new(),
         sn: nm::Names::with_capacity(1 << 10, 1 << 6),
-        glob: Vector::<u32>::new(),
-        gs: Vector::<GSym>::new(),
         libs: Vector::<Lib>::new(),
         osecs: Vector::<OSec>::new(),
         imports: Vector::<u32>::new(),
         relocs: Vector::<u32>::new(),
-        o_text: NONE,
-        o_rdata: NONE,
-        o_data: NONE,
-        o_bss: NONE,
-        o_idata: NONE,
-        o_tls: NONE,
-        o_pdata: NONE,
+        o_text: lu::NONE,
+        o_rdata: lu::NONE,
+        o_data: lu::NONE,
+        o_bss: lu::NONE,
+        o_idata: lu::NONE,
+        o_tls: lu::NONE,
+        o_pdata: lu::NONE,
         entry_at: 0,
         thunks_at: 0,
         xdata_at: 0,
@@ -280,19 +288,9 @@ pub(package) fn link(o: &Opts, err: &mut String) bool {
 }
 
 fn run(l: &mut L, o: &Opts, blob: &mut Vector<u8>) bool {
-    // The archives, positional and the `-l` static libraries, give the members the objects need.
     let mut ars = ar::Archives::new();
-    for i in 0..o.objs.len() {
-        let p = o.objs[i].as_str();
-        let at = blob.len();
-        let held = lu::take_held(o.mem, p, blob);
-        if !held && ar::is_archive(p) {
-            if !ars.add(nat::OBJ_COFF, p, &mut l.err) {
-                return false;
-            }
-        } else if !held && !lu::read_input(p, blob, &mut l.err) || !parse_object(l, p, at, blob) {
-            return false;
-        }
+    if !ar::load_inputs(l, &mut ars, nat::OBJ_COFF, &o.objs, o.mem, blob, parse_object) {
+        return false;
     }
     for i in 0..o.libs.len() {
         let mut path = String::new();
@@ -300,8 +298,8 @@ fn run(l: &mut L, o: &Opts, blob: &mut Vector<u8>) bool {
             return false;
         }
     }
-    let main = global(l, l.names.intern("main"));
-    l.gs.index_mut(main as usize).strong = !l.shared;
+    let main = l.st.intern("main");
+    l.st.gs.index_mut(main as usize).strong = !l.shared;
     if !resolve_objects(l, 0) || !ar::take_members(l, &mut ars, blob) {
         return false;
     }
@@ -321,43 +319,33 @@ fn run(l: &mut L, o: &Opts, blob: &mut Vector<u8>) bool {
     }
     write_synthetic(l, o, main, &mut img);
     finish(l, o, &mut img);
-    if !lu::write(&o.out, &img, 0o755) {
-        l.err.format_into("cannot write '{}'", o.out.as_str());
-        return false;
-    }
-    return true;
+    return lu::write_out(&o.out, &img, &mut l.err);
 }
 
 extend L as ar::Members {
     fn globals(self: &Self) usize {
-        return self.gs.len();
+        return self.st.gs.len();
     }
 
     fn wanted(self: &Self, g: usize) bool {
-        return self.gs[g].kind == G_UNDEF && self.gs[g].strong && self.gs[g].wdef == NONE;
+        return self.st.gs[g].kind == lu::G_UNDEF && self.st.gs[g].strong && self.st.gs[g].wdef == lu::NONE;
     }
 
     fn global_name(self: &Self, g: usize) str {
-        return self.names.spell(self.gs[g].name);
+        return self.st.spell(self.st.gs[g].name);
     }
 
     fn enter_member(self: &mut Self, name: str, at: usize, blob: &mut Vector<u8>) bool {
         let f0 = self.files.len();
         return parse_object(self, name, at, blob) && resolve_objects(self, f0);
     }
+
+    fn err_mut(self: &mut Self) &mut String {
+        return &mut self.err;
+    }
 }
 
 // ---- input ----------------------------------------------------------------------------------------------
-
-// The name of a section or symbol: inline up to 8 bytes, else at an offset into the string table
-// (`str_at`: `/<decimal>` for a section, the second word for a symbol).
-const fn short_name<'a>(b: Slice<'a, u8>, at: usize) str<'a> {
-    let mut n: usize = 0;
-    while n < 8 && b[at + n] != 0 {
-        n += 1;
-    }
-    return unsafe str::from_raw(b.as_ptr() + at, n);
-}
 
 // Enter the object at `at` of `blob` (named `path` in messages).
 fn parse_object(l: &mut L, path: str, at: usize, blob: &Vector<u8>) bool {
@@ -375,66 +363,49 @@ fn parse_object(l: &mut L, path: str, at: usize, blob: &Vector<u8>) bool {
     let sec0 = l.secs.len() as u32;
     for k in 0..nsec {
         let h = at + 20 + 40 * k;
-        let mut name = short_name(b, h);
+        let mut name = lu::cstr(b[h..h + 8], 0);
         if name.starts_with("/") {
-            let mut v: usize = 0;
-            for i in 1..name.len() {
-                v = v * 10 + (name.byte_at(i) - b'0') as usize;
-            }
-            name = lu::cstr(b, strtab + v);
+            name = lu::cstr(b, strtab + lu::parse_dec(name.slice(1, name.len())).unwrap_or(0) as usize);
         }
         let flags = lu::r32(b, h + 36);
         let al = flags >> 20 & 0xF;
         let raw = lu::r32(b, h + 20) as usize;
-        let mut nrel = lu::r16(b, h + 32);
+        let nrel0 = lu::r16(b, h + 32);
+        let ovfl = (flags & SCN_NRELOC_OVFL) != 0 && nrel0 == 0xFFFF;
         let reloff = at + lu::r32(b, h + 24) as usize;
-        if (flags & SCN_NRELOC_OVFL) != 0 && nrel == 0xFFFF {
-            // The first entry counts them, itself included.
-            nrel = lu::r32(b, reloff) - 1;
-        }
+        let nrel = if ovfl {
+            lu::r32(b, reloff) - 1
+        } else {
+            nrel0
+        };
         l.secs.push(
             ISec {
                 file: fi,
                 name: l.sn.intern(name),
                 flags: flags,
-                align: if al == 0 {
-                    1u64
-                } else {
-                    1u64 << (al - 1) as u64
-                },
+                align: ast::pick(al == 0, 1u64, 1u64 << (al.max(1) - 1) as u64),
                 size: lu::r32(b, h + 16),
-                off: if raw == 0 {
-                    0usize
-                } else {
-                    at + raw
-                },
-                reloff: if (flags & SCN_NRELOC_OVFL) != 0 && lu::r16(b, h + 32) == 0xFFFF {
-                    reloff + 10
-                } else {
-                    reloff
-                },
+                off: ast::pick(raw == 0, 0usize, at + raw),
+                reloff: ast::pick(ovfl, reloff + 10, reloff),
                 nreloc: nrel,
-                out: NONE,
+                out: lu::NONE,
                 at: 0,
-                assoc: NONE,
+                assoc: lu::NONE,
                 sel: 0,
-                fold: NONE,
+                fold: lu::NONE,
             },
         );
     }
     let sym0 = l.syms.len() as u32;
     let mut k: usize = 0;
-    // Each step reads one symbol and skips its auxiliary records.
     while k < nsym {
         let e = symtab + 18 * k;
         let name = if lu::r32(b, e) == 0 {
             lu::cstr(b, strtab + lu::r32(b, e + 4) as usize)
         } else {
-            short_name(b, e)
+            lu::cstr(b[e..e + 8], 0)
         };
         let naux = b[e + 17] as usize;
-        // A COMDAT section's definition (its section symbol's auxiliary record): the selection, and an
-        // associative one's section.
         let sec = lu::r16(b, e + 12) as i16;
         if b[e + 16] == CLASS_STATIC && naux != 0 && sec > 0 && sec as usize <= nsec {
             let s = (sec0 + sec as u32 - 1) as usize;
@@ -448,14 +419,13 @@ fn parse_object(l: &mut L, path: str, at: usize, blob: &Vector<u8>) bool {
         }
         l.syms.push(
             ISym {
-                name: l.names.intern(name),
-                // A weak external's: its default's index (its auxiliary record's first word).
+                name: l.st.names.intern(name),
                 value: if b[e + 16] == CLASS_WEAK && naux != 0 {
                     lu::r32(b, e + 18)
                 } else {
                     lu::r32(b, e + 8)
                 },
-                sec: lu::r16(b, e + 12) as i16,
+                sec: sec,
                 class: b[e + 16],
                 file: fi,
             },
@@ -478,109 +448,74 @@ fn parse_object(l: &mut L, path: str, at: usize, blob: &Vector<u8>) bool {
     return true;
 }
 
-fn global(l: &mut L, id: u32) u32 {
-    while l.glob.len() <= id as usize {
-        l.glob.push(0);
-    }
-    if l.glob[id as usize] == 0 {
-        l.gs.push(
-            GSym {
-                name: id,
-                kind: G_UNDEF,
-                sym: NONE,
-                lib: NONE,
-                hint: 0,
-                size: 0,
-                align: 1,
-                at: 0,
-                alias: NONE,
-                iat: false,
-                strong: false,
-                need: false,
-                slot: NONE,
-                wdef: NONE,
-            },
-        );
-        l.glob[id as usize] = l.gs.len() as u32;
-    }
-    return l.glob[id as usize] - 1;
-}
-
 // The global an input symbol names (NONE: a local one).
 const fn gof(l: &L, k: u32) u32 {
     let y = l.syms[k as usize];
     if y.class != CLASS_EXTERNAL && y.class != CLASS_WEAK {
-        return NONE;
+        return lu::NONE;
     }
-    return l.glob[y.name as usize] - 1;
+    return l.st.of(y.name);
 }
 
-// Enter the external symbols of the objects from file `from` on: one definition each, but a COMDAT
-// section that defines a defined name is dropped (with its associative sections) unless either selects no
-// duplicates; a tentative one (no
-// section, a size) takes the largest size; a weak external keeps its default until an object defines it.
+// Enter the external symbols of the objects from file `from` on.
 fn resolve_objects(l: &mut L, from: usize) bool {
     for f in from..l.files.len() {
         let fl = l.files[f];
-        let mut k = fl.sym0;
-        // Each step enters one symbol.
-        while k < fl.sym0 + fl.nsym {
+        for k in fl.sym0..fl.sym0 + fl.nsym {
             let y = l.syms[k as usize];
-            k += 1;
             if y.class == CLASS_WEAK {
-                // `value`: the default's index in the object.
-                let g = global(l, y.name);
-                let tag = y.value;
-                if l.gs[g as usize].kind == G_UNDEF && l.gs[g as usize].wdef == NONE {
-                    l.gs.index_mut(g as usize).wdef = fl.sym0 + tag;
+                let g = l.st.get(y.name);
+                if l.st.gs[g as usize].kind == lu::G_UNDEF && l.st.gs[g as usize].wdef == lu::NONE {
+                    l.st.gs.index_mut(g as usize).wdef = fl.sym0 + y.value;
                 }
                 continue;
             }
             if y.class != CLASS_EXTERNAL {
                 continue;
             }
-            let g = global(l, y.name);
-            let mut gy = l.gs[g as usize];
+            let g = l.st.get(y.name);
+            let mut gy = l.st.gs[g as usize];
             if y.sec == 0 && y.value == 0 {
                 gy.strong = true;
-                l.gs[g as usize] = gy;
+                l.st.gs[g as usize] = gy;
                 continue;
             }
             if y.sec == 0 {
-                if gy.kind != G_DEF {
-                    gy.kind = G_COMMON;
+                if gy.kind != lu::G_DEF {
+                    gy.kind = lu::G_COMMON;
                     gy.size = gy.size.max(y.value);
-                    // Aligned as its size's largest power of two up to 16.
                     let mut a: u64 = 1;
                     while a < 16 && y.value as u64 % (2 * a) == 0 {
                         a *= 2;
                     }
                     gy.align = gy.align.max(a);
                 }
-                l.gs[g as usize] = gy;
+                l.st.gs[g as usize] = gy;
                 continue;
             }
-            if gy.kind == G_DEF && y.sec > 0 && (l.secs[(fl.sec0 + y.sec as u32 - 1) as usize].flags & SCN_LNK_COMDAT) != 0 && l.secs[(fl.sec0 + y.sec as u32 - 1) as usize].sel != SEL_NODUPLICATES && def_sel(
-                l,
-                gy.sym,
-            ) != SEL_NODUPLICATES {
-                drop_section(l, fl.sec0 + y.sec as u32 - 1);
-                continue;
+            if gy.kind == lu::G_DEF && y.sec > 0 {
+                let s = fl.sec0 + y.sec as u32 - 1;
+                if (l.secs[s as usize].flags & SCN_LNK_COMDAT) != 0 && l.secs[s as usize].sel != SEL_NODUPLICATES && def_sel(
+                    l,
+                    gy.sym,
+                ) != SEL_NODUPLICATES {
+                    drop_section(l, s);
+                    continue;
+                }
             }
-            if gy.kind == G_DEF {
-                let prev = l.syms[gy.sym as usize];
-                l.err.format_into(
-                    "duplicate symbol '{}' in '{}' and '{}'",
-                    l.names.spell(y.name),
-                    l.paths[l.files[prev.file as usize].path as usize].as_str(),
-                    l.paths[fl.path as usize].as_str(),
+            if gy.kind == lu::G_DEF {
+                let pf = l.syms[gy.sym as usize].file as usize;
+                return lu::dup_err(
+                    &mut l.err,
+                    l.st.spell(y.name),
+                    &l.paths[l.files[pf].path as usize],
+                    &l.paths[fl.path as usize],
                 );
-                return false;
             }
-            gy.kind = G_DEF;
-            gy.sym = k - 1;
-            gy.wdef = NONE;
-            l.gs[g as usize] = gy;
+            gy.kind = lu::G_DEF;
+            gy.sym = k;
+            gy.wdef = lu::NONE;
+            l.st.gs[g as usize] = gy;
         }
     }
     return true;
@@ -626,11 +561,11 @@ fn drop_section(l: &mut L, s: u32) {
 
 // A weak external no object defines: its default.
 fn bind_weak(l: &mut L) {
-    for g in 0..l.gs.len() {
-        let gy = l.gs[g];
-        if gy.kind == G_UNDEF && gy.wdef != NONE {
-            let m = l.gs.index_mut(g);
-            m.kind = G_DEF;
+    for g in 0..l.st.gs.len() {
+        let gy = l.st.gs[g];
+        if gy.kind == lu::G_UNDEF && gy.wdef != lu::NONE {
+            let m = l.st.gs.index_mut(g);
+            m.kind = lu::G_DEF;
             m.sym = gy.wdef;
         }
     }
@@ -638,100 +573,86 @@ fn bind_weak(l: &mut L) {
 
 // ---- garbage collection ---------------------------------------------------------------------------------
 
-// Drop the COMDAT sections no root reaches through relocations (`/OPT:REF`, as lld-link does): the roots
-// are every other loaded section, `main` and a DLL's exports. A section kept keeps its associative
-// sections (its function table entries and unwind information). Debug sections are no roots: a relocation
-// of theirs into a dropped section stays unapplied (`apply`). Each round marks a new section or ends the
-// loop. With `fold`, the identical functions whose address nothing takes fold (`fold_code`): the roots and
-// the relocations but a call's and a section's own unwind information's mark the taken ones.
-fn collect(l: &mut L, b: []u8, main: u32, fold: bool, jobs: u32) {
-    let mut live = Vector::<bool>::new();
-    live.resize_default(l.secs.len());
-    let mut work = Vector::<u32>::new();
-    let mut taken = Vector::<bool>::new();
-    if fold {
-        taken.resize_default(l.secs.len());
+fn mark_sec(l: &L, s: u32, gc: &mut lu::Gc) {
+    if s != lu::NONE && (l.secs[s as usize].flags & SCN_LNK_REMOVE) == 0 {
+        gc.mark(s);
     }
+}
+
+extend L as lu::GcHost {
+    fn gc_visit(self: &mut Self, b: []u8, s: u32, gc: &mut lu::Gc) {
+        let sc = self.secs[s as usize];
+        let f = self.files[sc.file as usize];
+        for i in 0..sc.nreloc as usize {
+            let e = sc.reloff + 10 * i;
+            let k = f.sym0 + lu::r32(b, e + 4);
+            let t = def_sec(self, k, gof(self, k));
+            mark_sec(self, t, gc);
+            if t != lu::NONE && sc.assoc != t && !call_at(b, sc, lu::r32(b, e) as usize, lu::r16(b, e + 8)) {
+                gc.take(t);
+            }
+        }
+    }
+
+    fn gc_extra(self: &mut Self, _b: []u8, gc: &mut lu::Gc) bool {
+        let n0 = gc.work.len();
+        for s in 0..self.secs.len() {
+            let a = self.secs[s].assoc;
+            if a != lu::NONE && gc.live[a as usize] && (self.secs[s].flags & SCN_LNK_REMOVE) == 0 {
+                gc.mark(s as u32);
+            }
+        }
+        return gc.work.len() != n0;
+    }
+}
+
+fn root_sec(l: &L, s: u32, gc: &mut lu::Gc) {
+    mark_sec(l, s, gc);
+    gc.take(s);
+}
+
+fn collect(l: &mut L, b: []u8, main: u32, fold: bool, jobs: u32) {
+    let mut gc = lu::Gc::new(l.secs.len(), ast::pick(fold, l.secs.len(), 0usize));
     for s in 0..l.secs.len() {
-        let fl = l.secs[s].flags;
-        if (fl & (SCN_LNK_COMDAT | SCN_LNK_INFO | SCN_LNK_REMOVE | SCN_DISCARDABLE)) == 0 {
-            live[s] = true;
-            work.push(s as u32);
+        if (l.secs[s].flags & (SCN_LNK_COMDAT | SCN_LNK_INFO | SCN_LNK_REMOVE | SCN_DISCARDABLE)) == 0 {
+            gc.mark(s as u32);
         }
     }
     if !l.shared {
-        reach_global(l, main, &mut live, &mut work);
-        take(def_sec(l, l.gs[main as usize].sym, main), &mut taken);
-    }
-    for g in 0..l.gs.len() {
-        if l.shared && l.gs[g].alias == NONE {
-            reach_global(l, g as u32, &mut live, &mut work);
-            take(def_sec(l, l.gs[g].sym, g as u32), &mut taken);
-        }
-    }
-    loop {
-        while let Some(s) = work.pop() {
-            let sc = l.secs[s as usize];
-            let f = l.files[sc.file as usize];
-            for i in 0..sc.nreloc as usize {
-                let k = f.sym0 + lu::r32(b, sc.reloff + 10 * i + 4);
-                reach_sym(l, k, &mut live, &mut work);
-                if fold {
-                    let t = def_sec(l, k, gof(l, k));
-                    if t != NONE && sc.assoc != t && !call_at(
-                        b,
-                        sc,
-                        lu::r32(b, sc.reloff + 10 * i) as usize,
-                        lu::r16(b, sc.reloff + 10 * i + 8),
-                    ) {
-                        taken[t as usize] = true;
-                    }
-                }
+        root_sec(l, def_sec(l, l.st.gs[main as usize].sym, main), &mut gc);
+    } else {
+        for g in 0..l.st.gs.len() {
+            if l.st.gs[g].alias == lu::NONE {
+                root_sec(l, def_sec(l, l.st.gs[g].sym, g as u32), &mut gc);
             }
         }
-        for s in 0..l.secs.len() {
-            let a = l.secs[s].assoc;
-            if a != NONE && live[a as usize] && !live[s] && (l.secs[s].flags & SCN_LNK_REMOVE) == 0 {
-                live[s] = true;
-                work.push(s as u32);
-            }
-        }
-        if work.len() == 0 {
-            break;
-        }
     }
+    lu::run_gc(l, b, &mut gc);
     for s in 0..l.secs.len() {
-        if (l.secs[s].flags & SCN_LNK_COMDAT) != 0 && !live[s] {
+        if (l.secs[s].flags & SCN_LNK_COMDAT) != 0 && !gc.live[s] {
             l.secs.index_mut(s).flags |= SCN_LNK_REMOVE;
         }
     }
     if fold {
-        fold_code(l, b, &taken, jobs);
+        fold_code(l, b, &gc.taken, jobs);
     }
 }
 
 // The section that defines the target of symbol `k` (global `g`, NONE: a local), NONE when none does.
 const fn def_sec(l: &L, k: u32, g: u32) u32 {
     let mut kk = k;
-    if g != NONE {
+    if g != lu::NONE {
         let t = res(l, g);
-        if l.gs[t as usize].kind != G_DEF {
-            return NONE;
+        if l.st.gs[t as usize].kind != lu::G_DEF {
+            return lu::NONE;
         }
-        kk = l.gs[t as usize].sym;
+        kk = l.st.gs[t as usize].sym;
     }
     let y = l.syms[kk as usize];
     if y.sec <= 0 {
-        return NONE;
+        return lu::NONE;
     }
     return l.files[y.file as usize].sec0 + (y.sec - 1) as u32;
-}
-
-// Mark section `s` taken, when `taken` is in use.
-const fn take(s: u32, taken: &mut Vector<bool>) {
-    if s != NONE && taken.len() != 0 {
-        taken[s as usize] = true;
-    }
 }
 
 // Whether the relocation of type `ty` at offset `at` of section `sc` is a call's or a jump's target, which
@@ -746,12 +667,52 @@ const fn call_at(b: []u8, sc: ISec, at: usize, ty: u32) bool {
 
 // ---- identical code folding -----------------------------------------------------------------------------
 
-// Fold each live COMDAT code section into the first identical one (`lu::fold`), as lld-link's `/OPT:ICF`
-// does with the sections whose address nothing takes (`taken`), so no two functions a program can tell
-// apart by address share one. A section's key holds its output section, flags and alignment; one whose
-// unwind information names a handler (relocations in its `.xdata`) stays. A folded section and its
-// associative sections but the debug ones go: its copy's function table entry describes the same code.
-fn fold_code(l: &mut L, b: []u8, taken: &Vector<bool>, jobs: u32) {
+extend L as lu::FoldHost {
+    fn fold_rels(self: &mut Self, b: []u8, s: u32, ci: &Vector<u32>, rs: &mut Vector<lu::FoldRel>) {
+        let sc = self.secs[s as usize];
+        let f = self.files[sc.file as usize];
+        for j in 0..sc.nreloc as usize {
+            let e = sc.reloff + 10 * j;
+            let k = f.sym0 + lu::r32(b, e + 4);
+            let g = gof(self, k);
+            let mut fr = lu::FoldRel {
+                off: lu::r32(b, e),
+                kind: lu::r16(b, e + 8),
+                part: lu::FOLD_NONE,
+                tgt: 0,
+                val: 0,
+            };
+            let d = def_sec(self, k, g);
+            if d != lu::NONE && ci[d as usize] != 0 {
+                fr.part = ci[d as usize] - 1;
+                let mut dk = k;
+                if g != lu::NONE {
+                    dk = self.st.gs[res(self, g) as usize].sym;
+                }
+                fr.val = self.syms[dk as usize].value;
+            } else if g != lu::NONE {
+                fr.tgt = lu::FOLD_GLOBAL | res(self, g) as u64;
+                fr.val = self.st.gs[g as usize].iat as u64;
+            } else if d != lu::NONE {
+                fr.tgt = lu::FOLD_SECTION | d as u64;
+                fr.val = self.syms[k as usize].value;
+            } else {
+                let y = self.syms[k as usize];
+                fr.tgt = lu::FOLD_ABS;
+                fr.val = (y.sec as u16) as u64 << 32 | y.value as u64;
+            }
+            rs.push(fr);
+        }
+    }
+
+    fn fold_apply(self: &mut Self, from: u32, into: u32) {
+        let ms = self.secs.index_mut(from as usize);
+        ms.flags |= SCN_LNK_REMOVE;
+        ms.fold = into;
+    }
+}
+
+fn fold_code(l: &mut L, b: []u8, taken: &Vector<u8>, jobs: u32) {
     let ns = l.secs.len();
     let mut cand = Vector::<bool>::new();
     cand.resize_default(ns);
@@ -759,7 +720,7 @@ fn fold_code(l: &mut L, b: []u8, taken: &Vector<bool>, jobs: u32) {
     for s in 0..ns {
         let sc = l.secs[s];
         let comdat = (sc.flags & (SCN_LNK_COMDAT | SCN_LNK_REMOVE | SCN_WRITE)) == SCN_LNK_COMDAT;
-        if !taken[s] && comdat && sc.assoc == NONE && (sc.flags & SCN_CODE) != 0 && sc.size != 0 && sc.off != 0 {
+        if taken[s] == 0 && comdat && sc.assoc == lu::NONE && (sc.flags & SCN_CODE) != 0 && sc.size != 0 && sc.off != 0 {
             cand[s] = true;
             nc += 1;
         }
@@ -769,143 +730,25 @@ fn fold_code(l: &mut L, b: []u8, taken: &Vector<bool>, jobs: u32) {
     }
     for s in 0..ns {
         let sc = l.secs[s];
-        if sc.assoc != NONE && sc.nreloc != 0 && l.sn.spell(sc.name).starts_with(".xdata") {
+        if sc.assoc != lu::NONE && sc.nreloc != 0 && l.sn.spell(sc.name).starts_with(".xdata") {
             cand[sc.assoc as usize] = false;
         }
     }
-    // The candidates' keys and bytes hashed; only those that share a hash with another stay candidates.
     let mut all = Vector::<lu::FoldPart>::new();
     for s in 0..ns {
         if !cand[s] {
             continue;
         }
         let sc = l.secs[s];
-        let mut key = (sc.flags as u64 ^ sc.align << 40).wrapping_mul(0x9E3779B97F4A7C15);
-        for c in out_name(l.sn.spell(sc.name), sc.flags).bytes() {
-            key = (key ^ c as u64).wrapping_mul(0x100000001B3);
-        }
+        let key = lu::hash_str(sc.flags as u64 ^ sc.align << 40, out_name(l.sn.spell(sc.name), sc.flags));
         all.push(lu::FoldPart { at: sc.off, len: sc.size as usize, key: key, hash: 0, r0: s as u32, rn: 0 });
     }
-    lu::fold_hashes(&mut all, b, jobs);
-    let mut hs = Vector::<u128>::with_capacity(all.len());
-    for i in 0..all.len() {
-        hs.push(all[i].hash as u128 << 32 | i as u64);
-    }
-    hs.sort();
-    let mut shared = Vector::<bool>::new();
-    shared.resize_default(all.len());
-    for k in 0..hs.len() {
-        if k > 0 && hs[k] >> 32 == hs[k - 1] >> 32 || k + 1 < hs.len() && hs[k] >> 32 == hs[k + 1] >> 32 {
-            shared[(hs[k] & 0xFFFFFFFF) as usize] = true;
-        }
-    }
-    // Per input section, its index among the candidates plus 1 (0: none).
-    let mut ci = Vector::<u32>::new();
-    ci.resize_default(ns);
-    let mut ps = Vector::<lu::FoldPart>::new();
-    for i in 0..all.len() {
-        if shared[i] {
-            ci[all[i].r0 as usize] = ps.len() as u32 + 1;
-            ps.push(all[i]);
-        }
-    }
-    // The candidates' relocations (their addends in the bytes), their targets as candidates, globals or
-    // places.
-    let mut rs = Vector::<lu::FoldRel>::new();
-    for i in 0..ps.len() {
-        let sc = l.secs[ps[i].r0 as usize];
-        let f = l.files[sc.file as usize];
-        let r0 = rs.len() as u32;
-        for j in 0..sc.nreloc as usize {
-            let e = sc.reloff + 10 * j;
-            let k = f.sym0 + lu::r32(b, e + 4);
-            let g = gof(l, k);
-            let mut fr = lu::FoldRel {
-                off: lu::r32(b, e),
-                kind: lu::r16(b, e + 8),
-                part: lu::FOLD_NONE,
-                tgt: 0,
-                val: 0,
-            };
-            let d = def_sec(l, k, g);
-            if d != NONE && ci[d as usize] != 0 {
-                fr.part = ci[d as usize] - 1;
-                let dk = if g != NONE {
-                    l.gs[res(l, g) as usize].sym
-                } else {
-                    k
-                };
-                fr.val = l.syms[dk as usize].value;
-            } else if g != NONE {
-                fr.tgt = lu::FOLD_GLOBAL | res(l, g) as u64;
-                fr.val = l.gs[g as usize].iat as u64;
-            } else if d != NONE {
-                fr.tgt = lu::FOLD_SECTION | d as u64;
-                fr.val = l.syms[k as usize].value;
-            } else {
-                let y = l.syms[k as usize];
-                fr.tgt = lu::FOLD_ABS;
-                fr.val = (y.sec as u16) as u64 << 32 | y.value as u64;
-            }
-            rs.push(fr);
-        }
-        let pi = ps.index_mut(i);
-        pi.r0 = r0;
-        pi.rn = rs.len() as u32 - r0;
-    }
-    let into = lu::fold(&ps, &rs, b);
-    let mut idx = Vector::<u32>::with_capacity(ps.len());
-    for s in 0..ns {
-        if ci[s] != 0 {
-            idx.push(s as u32);
-        }
-    }
-    let mut gone = Vector::<bool>::new();
-    gone.resize_default(ns);
-    for i in 0..into.len() {
-        if into[i] != lu::FOLD_NONE {
-            let ms = l.secs.index_mut(idx[i] as usize);
-            ms.flags |= SCN_LNK_REMOVE;
-            ms.fold = idx[into[i] as usize];
-            gone[idx[i] as usize] = true;
-        }
-    }
+    lu::run_fold(l, &mut all, b, ns, jobs);
     for s in 0..ns {
         let sc = l.secs[s];
-        if sc.assoc != NONE && gone[sc.assoc as usize] && (sc.flags & SCN_DISCARDABLE) == 0 {
+        if sc.assoc != lu::NONE && l.secs[sc.assoc as usize].fold != lu::NONE && (sc.flags & SCN_DISCARDABLE) == 0 {
             l.secs.index_mut(s).flags |= SCN_LNK_REMOVE;
         }
-    }
-}
-
-// Mark live the section that defines global `g`.
-fn reach_global(l: &L, g: u32, live: &mut Vector<bool>, work: &mut Vector<u32>) {
-    let t = res(l, g);
-    if l.gs[t as usize].kind == G_DEF {
-        reach_def(l, l.gs[t as usize].sym, live, work);
-    }
-}
-
-// Mark live the section that holds the target of symbol `k`.
-fn reach_sym(l: &L, k: u32, live: &mut Vector<bool>, work: &mut Vector<u32>) {
-    let g = gof(l, k);
-    if g != NONE {
-        reach_global(l, g, live, work);
-    } else {
-        reach_def(l, k, live, work);
-    }
-}
-
-// Mark live the section that defines symbol `k`.
-fn reach_def(l: &L, k: u32, live: &mut Vector<bool>, work: &mut Vector<u32>) {
-    let y = l.syms[k as usize];
-    if y.sec <= 0 {
-        return;
-    }
-    let s = l.files[y.file as usize].sec0 + (y.sec - 1) as u32;
-    if !live[s as usize] && (l.secs[s as usize].flags & SCN_LNK_REMOVE) == 0 {
-        live[s as usize] = true;
-        work.push(s);
     }
 }
 
@@ -1014,30 +857,30 @@ pub(package) fn static_lib(o: &Opts, name: str, path: &mut String) bool {
 // The import-only globals: each undefined `__imp_X` stands for X's slot; the targets of `RENAMES`, the
 // old names' `_X` and the entry's imports are looked up too.
 fn prepare_imports(l: &mut L) {
-    let n = l.gs.len();
+    let n = l.st.gs.len();
     for g in 0..n {
-        let gy = l.gs[g];
-        let s = l.names.spell(gy.name);
-        if gy.kind == G_UNDEF && s.starts_with("__imp_") {
+        let gy = l.st.gs[g];
+        let s = l.st.spell(gy.name);
+        if gy.kind == lu::G_UNDEF && s.starts_with("__imp_") {
             let base = String::from_str(s.slice(6, s.len()));
-            let t = global(l, l.names.intern(&base));
-            let m = l.gs.index_mut(g);
+            let t = l.st.intern(&base);
+            let m = l.st.gs.index_mut(g);
             m.alias = t;
             m.iat = true;
-        } else if gy.kind == G_UNDEF && !s.starts_with("_") {
+        } else if gy.kind == lu::G_UNDEF && !s.starts_with("_") {
             let old = format("_{}", s);
-            let _ = global(l, l.names.intern(&old));
+            let _ = l.st.intern(&old);
         }
     }
     for i in 0..RENAMES.len() {
-        let _ = global(l, l.names.intern(RENAMES[i].1));
+        let _ = l.st.intern(RENAMES[i].1);
     }
     let ei = entry_imports(l.shared);
     for i in 0..ei.len() {
-        let _ = global(l, l.names.intern(ei[i]));
+        let _ = l.st.intern(ei[i]);
     }
     if l.shared {
-        let _ = global(l, l.names.intern("__sc_dll_atexit"));
+        let _ = l.st.intern("__sc_dll_atexit");
     }
 }
 
@@ -1048,9 +891,9 @@ const fn entry_imports(shared: bool) Slice<'static, str<'static>> {
 
 // Whether a global still needs a definition: undefined, and not an alias.
 const fn open(l: &L) bool {
-    for g in 0..l.gs.len() {
-        let gy = l.gs[g];
-        if gy.kind == G_UNDEF && gy.alias == NONE && gy.strong {
+    for g in 0..l.st.gs.len() {
+        let gy = l.st.gs[g];
+        if gy.kind == lu::G_UNDEF && gy.alias == lu::NONE && gy.strong {
             return true;
         }
     }
@@ -1083,38 +926,34 @@ fn resolve_imports(l: &mut L, o: &Opts) bool {
     }
     // A C function the DLLs lack: a renamed export, else its old POSIX name's `_X` export (mingw-w64's
     // `getcwd` is `_getcwd`), else the runtime's own.
-    for g in 0..l.gs.len() {
-        let gy = l.gs[g];
-        if gy.kind != G_UNDEF || gy.alias != NONE {
+    for g in 0..l.st.gs.len() {
+        let gy = l.st.gs[g];
+        if gy.kind != lu::G_UNDEF || gy.alias != lu::NONE {
             continue;
         }
-        let s = String::from_str(l.names.spell(gy.name));
+        let s = String::from_str(l.st.spell(gy.name));
         if l.shared && s.as_str() == "atexit" {
-            l.gs.index_mut(g).alias = l.glob[l.names.find("__sc_dll_atexit") as usize] - 1;
+            l.st.gs.index_mut(g).alias = l.st.find("__sc_dll_atexit");
             continue;
         }
         for i in 0..RENAMES.len() {
             if s.as_str() == RENAMES[i].0 {
-                let t = l.glob[l.names.find(RENAMES[i].1) as usize] - 1;
-                if l.gs[t as usize].kind == G_IMPORT {
-                    l.gs.index_mut(g).alias = t;
+                let t = l.st.find(RENAMES[i].1);
+                if l.st.gs[t as usize].kind == lu::G_IMPORT {
+                    l.st.gs.index_mut(g).alias = t;
                 }
             }
         }
-        if l.gs[g].alias == NONE && !s.as_str().starts_with("_") {
-            let old = l.names.find(format("_{}", s.as_str()).as_str());
-            if old >= 0 && old as usize < l.glob.len() && l.glob[old as usize] != 0 {
-                let t = l.glob[old as usize] - 1;
-                if l.gs[t as usize].kind == G_IMPORT {
-                    l.gs.index_mut(g).alias = t;
-                }
+        if l.st.gs[g].alias == lu::NONE && !s.as_str().starts_with("_") {
+            let t = l.st.find(format("_{}", s.as_str()).as_str());
+            if t != lu::NONE && l.st.gs[t as usize].kind == lu::G_IMPORT {
+                l.st.gs.index_mut(g).alias = t;
             }
         }
-        let own = l.names.find(format("__sc_ucrt_{}", s.as_str()).as_str());
-        if l.gs[g].alias == NONE && own >= 0 && own as usize < l.glob.len() && l.glob[own as usize] != 0 {
-            let t = l.glob[own as usize] - 1;
-            if l.gs[t as usize].kind == G_DEF {
-                l.gs.index_mut(g).alias = t;
+        if l.st.gs[g].alias == lu::NONE {
+            let t = l.st.find(format("__sc_ucrt_{}", s.as_str()).as_str());
+            if t != lu::NONE && l.st.gs[t as usize].kind == lu::G_DEF {
+                l.st.gs.index_mut(g).alias = t;
             }
         }
     }
@@ -1140,9 +979,8 @@ fn load_dll(l: &mut L, o: &Opts, dll: str, required: bool) bool {
         }
         return true;
     }
-    let data = lu::read(&path);
+    let data = lu::read_err(&path, &mut l.err);
     if data.is_none() {
-        l.err.format_into("cannot read '{}'", path.as_str());
         return false;
     }
     let d = data.unwrap();
@@ -1184,14 +1022,13 @@ const fn rva_off(b: []u8, sh: usize, nsec: usize, rva: u32) usize {
 }
 
 fn bind_export(l: &mut L, lib: u32, name: str, hint: u32) {
-    let id = l.names.find(name);
-    if id < 0 || id as usize >= l.glob.len() || l.glob[id as usize] == 0 {
+    let g = l.st.find(name);
+    if g == lu::NONE {
         return;
     }
-    let g = (l.glob[id as usize] - 1) as usize;
-    if l.gs[g].kind == G_UNDEF && l.gs[g].alias == NONE {
-        let y = l.gs.index_mut(g);
-        y.kind = G_IMPORT;
+    let y = l.st.gs.index_mut(g as usize);
+    if y.kind == lu::G_UNDEF && y.alias == lu::NONE {
+        y.kind = lu::G_IMPORT;
         y.lib = lib;
         y.hint = hint;
     }
@@ -1199,8 +1036,8 @@ fn bind_export(l: &mut L, lib: u32, name: str, hint: u32) {
 
 // The global `g` stands for.
 fn res(l: &L, g: u32) u32 {
-    let a = l.gs[g as usize].alias;
-    if a == NONE {
+    let a = l.st.gs[g as usize].alias;
+    if a == lu::NONE {
         return g;
     }
     return res(l, a);
@@ -1209,24 +1046,24 @@ fn res(l: &L, g: u32) u32 {
 // The linker's own symbols, then every strong reference must be defined; mark the imports the image
 // takes.
 fn finish_symbols(l: &mut L, main: u32) bool {
-    for g in 0..l.gs.len() {
-        let gy = l.gs[g];
-        if gy.kind == G_UNDEF && gy.alias == NONE {
-            let s = l.names.spell(gy.name);
+    for g in 0..l.st.gs.len() {
+        let gy = l.st.gs[g];
+        if gy.kind == lu::G_UNDEF && gy.alias == lu::NONE {
+            let s = l.st.spell(gy.name);
             if s == "_tls_index" || s == "_tls_used" || s == "__ImageBase" || s == "__sc_dll_atexit" && l.shared {
-                l.gs.index_mut(g).kind = G_SYNTH;
                 l.tls_used = l.tls_used || s == "_tls_used";
+                l.st.gs.index_mut(g).kind = lu::G_SYNTH;
             }
         }
     }
-    if !l.shared && l.gs[main as usize].kind != G_DEF {
+    if !l.shared && l.st.gs[main as usize].kind != lu::G_DEF {
         l.err.push_str("undefined symbol: main");
         return false;
     }
     let mut miss = lu::Missing::new();
-    for g in 0..l.gs.len() {
-        let gy = l.gs[g];
-        let s = l.names.spell(gy.name);
+    for g in 0..l.st.gs.len() {
+        let gy = l.st.gs[g];
+        let s = l.st.spell(gy.name);
         let mut entry = false;
         let ei = entry_imports(l.shared);
         for i in 0..ei.len() {
@@ -1236,12 +1073,12 @@ fn finish_symbols(l: &mut L, main: u32) bool {
             continue;
         }
         let t = res(l, g as u32);
-        let k = l.gs[t as usize].kind;
-        if k == G_IMPORT {
-            l.gs.index_mut(t as usize).need = true;
+        let k = l.st.gs[t as usize].kind;
+        if k == lu::G_IMPORT {
+            l.st.gs.index_mut(t as usize).need = true;
             continue;
         }
-        if k != G_UNDEF && !(gy.iat && k != G_IMPORT) {
+        if k != lu::G_UNDEF && !(gy.iat && k != lu::G_IMPORT) {
             continue;
         }
         miss.add(s);
@@ -1359,7 +1196,7 @@ fn layout(l: &mut L, o: &Opts, b: []u8) {
     let mut xc_first = true;
     let mut xl_first = true;
     // The last input's output section: the next input of the same output name joins it.
-    let mut prev_o = NONE;
+    let mut prev_o = lu::NONE;
     let mut prev = "";
     for i in 0..keyed.len() {
         let s = keyed[i].2;
@@ -1370,7 +1207,7 @@ fn layout(l: &mut L, o: &Opts, b: []u8) {
         if !xl_first && l.xl_hi == l.osecs[l.o_rdata as usize].size && !n.starts_with(".CRT$XL") {
             let _ = grow(l, l.o_rdata, 8, 8);
         }
-        if prev_o == NONE || on != prev {
+        if prev_o == lu::NONE || on != prev {
             let mut fl = out_flags(on);
             if on != ".text" && on != ".rdata" && on != ".data" && on != ".bss" && on != ".tls" && on != ".pdata" && !on.starts_with(
                 ".debug_",
@@ -1404,21 +1241,21 @@ fn layout(l: &mut L, o: &Opts, b: []u8) {
         let _ = grow(l, l.o_rdata, 8, 8);
     }
     // Tentative definitions in `.bss`.
-    for g in 0..l.gs.len() {
-        let gy = l.gs[g];
-        if gy.kind == G_COMMON {
+    for g in 0..l.st.gs.len() {
+        let gy = l.st.gs[g];
+        if gy.kind == lu::G_COMMON {
             let at = grow(l, l.o_bss, gy.size, gy.align);
-            l.gs.index_mut(g).at = at;
+            l.st.gs.index_mut(g).at = at;
         }
     }
     // The import thunks, the entry's unwind information and its exception table entry, the TLS directory
     // and its empty callback list, `_tls_index`.
     let mut nimp: u64 = 0;
     for li in 0..l.libs.len() {
-        for g in 0..l.gs.len() {
-            let gy = l.gs[g];
-            if gy.kind == G_IMPORT && gy.need && gy.lib == li as u32 {
-                l.gs.index_mut(g).slot = l.imports.len() as u32;
+        for g in 0..l.st.gs.len() {
+            let gy = l.st.gs[g];
+            if gy.kind == lu::G_IMPORT && gy.need && gy.lib == li as u32 {
+                l.st.gs.index_mut(g).slot = l.imports.len() as u32;
                 l.imports.push(g as u32);
                 l.libs.index_mut(li).used = true;
                 nimp += 1;
@@ -1438,13 +1275,13 @@ fn layout(l: &mut L, o: &Opts, b: []u8) {
         // The exports: every global an object defines, or the ones the export list names, by name (the
         // loader searches the names).
         let mut keyed = Vector::<(String, u32)>::new();
-        for g in 0..l.gs.len() {
-            let k = l.gs[g].kind;
-            if (k == G_DEF || k == G_COMMON) && l.gs[g].alias == NONE && lu::listed(
+        for g in 0..l.st.gs.len() {
+            let gy = l.st.gs[g];
+            if (gy.kind == lu::G_DEF || gy.kind == lu::G_COMMON) && gy.alias == lu::NONE && lu::listed(
                 &o.exports,
-                l.names.spell(l.gs[g].name),
+                l.st.spell(gy.name),
             ) {
-                keyed.push((String::from_str(l.names.spell(l.gs[g].name)), g as u32));
+                keyed.push((String::from_str(l.st.spell(gy.name)), g as u32));
             }
         }
         keyed.sort();
@@ -1466,7 +1303,7 @@ fn layout(l: &mut L, o: &Opts, b: []u8) {
         }
     }
     for i in 0..l.imports.len() {
-        names += lu::align_up(2 + l.names.spell(l.gs[l.imports[i] as usize].name).len() as u64 + 1, 2);
+        names += lu::align_up(2 + l.st.spell(l.st.gs[l.imports[i] as usize].name).len() as u64 + 1, 2);
     }
     let _ = grow(l, l.o_idata, 20 * (nlib + 1) + 16 * (nimp + nlib) + names, 8);
     // Drop the empty sections.
@@ -1477,22 +1314,21 @@ fn layout(l: &mut L, o: &Opts, b: []u8) {
             keep.push(kept.len() as u32);
             kept.push(l.osecs[i]);
         } else {
-            keep.push(NONE);
+            keep.push(lu::NONE);
         }
     }
     l.osecs = kept;
     for s in 0..l.secs.len() {
-        if l.secs[s].out != NONE {
-            let v = keep[l.secs[s].out as usize];
-            l.secs.index_mut(s).out = v;
+        if l.secs[s].out != lu::NONE {
+            l.secs.index_mut(s).out = keep[l.secs[s].out as usize];
         }
     }
     l.o_text = keep[l.o_text as usize];
     l.o_rdata = keep[l.o_rdata as usize];
     l.o_data = keep[l.o_data as usize];
-    l.o_bss = remap(&keep, l.o_bss);
+    l.o_bss = lu::remap(l.o_bss, &keep);
     l.o_idata = keep[l.o_idata as usize];
-    l.o_tls = remap(&keep, l.o_tls);
+    l.o_tls = lu::remap(l.o_tls, &keep);
     l.o_pdata = keep[l.o_pdata as usize];
     // The base relocation section is sized once the relocations are known (`finish`), after the others.
     // Addresses: after the headers, each section on its own page, its bytes on the file's alignment.
@@ -1511,7 +1347,7 @@ fn layout(l: &mut L, o: &Opts, b: []u8) {
     // A folded section lands where its copy does (`fold_code`).
     for s in 0..l.secs.len() {
         let d = l.secs[s].fold;
-        if d != NONE {
+        if d != lu::NONE {
             let c = l.secs[d as usize];
             let ms = l.secs.index_mut(s);
             ms.out = c.out;
@@ -1529,7 +1365,9 @@ fn code_rank(l: &L, b: []u8) Vector<u64> {
     let mut text = Vector::<bool>::with_capacity(ns);
     for s in 0..ns {
         let sc = l.secs[s];
-        text.push((sc.flags & SCN_CODE) != 0 && (sc.flags & (SCN_LNK_INFO | SCN_LNK_REMOVE)) == 0 && sc.fold == NONE);
+        text.push(
+            (sc.flags & SCN_CODE) != 0 && (sc.flags & (SCN_LNK_INFO | SCN_LNK_REMOVE)) == 0 && sc.fold == lu::NONE,
+        );
     }
     let mut g = lu::CallGraph::new(ns);
     for s in 0..ns {
@@ -1544,7 +1382,7 @@ fn code_rank(l: &L, b: []u8) Vector<u64> {
             let kt = f.sym0 + lu::r32(b, at + 4);
             let from = def_sec(l, kf, gof(l, kf));
             let to = def_sec(l, kt, gof(l, kt));
-            if from != NONE && to != NONE && text[from as usize] && text[to as usize] {
+            if from != lu::NONE && to != lu::NONE && text[from as usize] && text[to as usize] {
                 g.call(from, l.secs[from as usize].size, to, l.secs[to as usize].size, lu::r32(b, at + 8));
             }
         }
@@ -1568,25 +1406,16 @@ fn init_key(n: str) String {
         return String::from_str(".CRT$XCU");
     }
     if n.starts_with(".ctors.") && n.len() == 12 {
-        let mut v: u32 = 0;
-        for i in 7..12usize {
-            v = v * 10 + (n.byte_at(i) - b'0') as u32;
+        if let Some(v) = lu::parse_dec(n.slice(7, 12)) {
+            let mut k = String::from_str(".CRT$XCT");
+            let p = 65535 - (v as u32).min(65535);
+            for d in [10000u32, 1000, 100, 10, 1] {
+                k.push_byte(b'0' + (p / d % 10) as u8);
+            }
+            return k;
         }
-        let mut k = String::from_str(".CRT$XCT");
-        let p = 65535 - v.min(65535);
-        for d in [10000u32, 1000, 100, 10, 1] {
-            k.push_byte(b'0' + (p / d % 10) as u8);
-        }
-        return k;
     }
     return String::from_str(n);
-}
-
-const fn remap(keep: &Vector<u32>, o: u32) u32 {
-    if o == NONE {
-        return NONE;
-    }
-    return keep[o as usize];
 }
 
 // The size of the headers for `nsec` sections: the DOS header, the signature, the COFF and the optional
@@ -1621,29 +1450,32 @@ const fn sym_rva(l: &L, k: u32) u64 {
 }
 
 const fn thunk_rva(l: &L, g: u32) u64 {
-    return l.osecs[l.o_text as usize].rva + l.thunks_at + 8 * l.gs[g as usize].slot as u64;
+    return l.osecs[l.o_text as usize].rva + l.thunks_at + 8 * l.st.gs[g as usize].slot as u64;
 }
 
 // The import address table slot of import `g`: the address tables follow the directory and the lookup
 // tables, one per DLL in `imports` order, each ending with a zero entry.
 const fn iat_rva(l: &L, g: u32) u64 {
     let (_lookup, iat) = import_tables(l);
-    let gy = l.gs[g as usize];
+    let gy = l.st.gs[g as usize];
     let mut before: u64 = 0;
     for li in 0..gy.lib as usize {
-        if l.libs[li].used {
-            before += 1;
-        }
+        before += l.libs[li].used as u64;
     }
     return iat + 8 * (gy.slot as u64 + before);
 }
 
+const fn used_libs(l: &L) u64 {
+    let mut n: u64 = 0;
+    for li in 0..l.libs.len() {
+        n += l.libs[li].used as u64;
+    }
+    return n;
+}
+
 // The relative addresses of the lookup tables and of the address tables.
 const fn import_tables(l: &L) (u64, u64) {
-    let mut nlib: u64 = 0;
-    for li in 0..l.libs.len() {
-        nlib += l.libs[li].used as u64;
-    }
+    let nlib = used_libs(l);
     let base = l.osecs[l.o_idata as usize].rva + 20 * (nlib + 1);
     return (base, base + 8 * (l.imports.len() as u64 + nlib));
 }
@@ -1651,26 +1483,27 @@ const fn import_tables(l: &L) (u64, u64) {
 // The relative address of global `g` (`__imp_X`: X's slot; an import: its thunk).
 fn g_rva(l: &L, g0: u32) u64 {
     let g = res(l, g0);
-    let gy = l.gs[g as usize];
-    if l.gs[g0 as usize].iat {
+    let gy = l.st.gs[g as usize];
+    if l.st.gs[g0 as usize].iat {
         return iat_rva(l, g);
     }
-    if gy.kind == G_DEF {
+    if gy.kind == lu::G_DEF {
         return sym_rva(l, gy.sym);
     }
-    if gy.kind == G_IMPORT {
+    if gy.kind == lu::G_IMPORT {
         return thunk_rva(l, g);
     }
-    if gy.kind == G_COMMON {
+    if gy.kind == lu::G_COMMON {
         return l.osecs[l.o_bss as usize].rva + gy.at;
     }
-    if l.names.spell(gy.name) == "_tls_index" {
+    let s = l.st.spell(gy.name);
+    if s == "_tls_index" {
         return l.osecs[l.o_data as usize].rva + l.tls_index_at;
     }
-    if l.names.spell(gy.name) == "_tls_used" {
+    if s == "_tls_used" {
         return l.osecs[l.o_rdata as usize].rva + l.tlsdir_at;
     }
-    if l.names.spell(gy.name) == "__sc_dll_atexit" {
+    if s == "__sc_dll_atexit" {
         return l.osecs[l.o_text as usize].rva + l.entry_at + DLL_ATEXIT;
     }
     return 0;
@@ -1678,38 +1511,24 @@ fn g_rva(l: &L, g0: u32) u64 {
 
 fn target_rva(l: &L, k: u32) u64 {
     let g = gof(l, k);
-    if g == NONE {
+    if g == lu::NONE {
         return sym_rva(l, k);
     }
     return g_rva(l, g);
 }
 
-// The output section that holds the target of symbol `k` (NONE: none).
-fn target_osec(l: &L, k: u32) u32 {
-    let g = gof(l, k);
-    let mut kk = k;
-    if g != NONE {
-        let t = res(l, g);
-        if l.gs[t as usize].kind != G_DEF {
-            return NONE;
-        }
-        kk = l.gs[t as usize].sym;
+// The output section that holds the target of symbol `k` (lu::NONE: none).
+const fn target_osec(l: &L, k: u32) u32 {
+    let s = def_sec(l, k, gof(l, k));
+    if s == lu::NONE {
+        return lu::NONE;
     }
-    let y = l.syms[kk as usize];
-    if y.sec <= 0 {
-        return NONE;
-    }
-    return l.secs[(l.files[y.file as usize].sec0 + (y.sec - 1) as u32) as usize].out;
+    return l.secs[s as usize].out;
 }
 
 // Whether symbol `k`'s target is defined in a section (of an object).
-fn in_section(l: &L, k: u32) bool {
-    let g = gof(l, k);
-    if g == NONE {
-        return l.syms[k as usize].sec > 0;
-    }
-    let t = res(l, g);
-    return l.gs[t as usize].kind == G_DEF && l.syms[l.gs[t as usize].sym as usize].sec > 0;
+const fn in_section(l: &L, k: u32) bool {
+    return def_sec(l, k, gof(l, k)) != lu::NONE;
 }
 
 // ---- section bytes and relocations ----------------------------------------------------------------------
@@ -1719,11 +1538,13 @@ const fn fill_code(l: &L, img: &mut Vector<u8>) {
     for k in 0..l.osecs.len() {
         let os = l.osecs[k];
         if (os.flags & SCN_CODE) != 0 && os.raw != 0 {
-            for q in os.off..os.off + os.size.min(os.raw) {
-                img[q as usize] = 0xCC;
-            }
+            lu::fill(img, os.off as usize, os.size.min(os.raw) as usize, 0xCC);
         }
     }
+}
+
+const fn reloc_weight(l: &L, s: usize) u64 {
+    return l.secs[s].nreloc as u64 + 1;
 }
 
 // Copy each input section into the image and apply its relocations: the sections by chunks on worker
@@ -1731,13 +1552,9 @@ const fn fill_code(l: &L, img: &mut Vector<u8>) {
 // order. The first error in section order fails the link.
 fn apply(l: &mut L, b: []u8, img: &mut Vector<u8>, jobs: u32) bool {
     fill_code(l, img);
-    let mut w = Vector::<u64>::with_capacity(l.secs.len());
-    for s in 0..l.secs.len() {
-        w.push(l.secs[s].nreloc as u64 + 1);
-    }
     let mut rels = Vector::<u32>::new();
     let mut err = String::new();
-    let ok = lu::run_relocs(l, b, img, &w, jobs, relocate, &mut rels, &mut err);
+    let ok = lu::run_relocs(l, b, img, l.secs.len(), reloc_weight, jobs, relocate, &mut rels, &mut err);
     l.relocs.extend_from_slice(&rels);
     if !ok {
         l.err.push_string(&err);
@@ -1749,7 +1566,7 @@ fn apply(l: &mut L, b: []u8, img: &mut Vector<u8>, jobs: u32) bool {
 // order. False, with the reason in `err`, when a relocation cannot be applied.
 fn relocate(l: &L, b: []u8, img: lu::Img, s: usize, rels: &mut Vector<u32>, err: &mut String) bool {
     let sc = l.secs[s];
-    if sc.out == NONE || sc.fold != NONE {
+    if sc.out == lu::NONE || sc.fold != lu::NONE {
         return true;
     }
     if sc.off != 0 && (l.osecs[sc.out as usize].flags & SCN_UDATA) == 0 {
@@ -1769,7 +1586,7 @@ fn relocate(l: &L, b: []u8, img: lu::Img, s: usize, rels: &mut Vector<u32>, err:
         let ty = lu::r16(b, e + 8);
         let p = (os_off + sc.at + at) as usize;
         let pr = os_rva + sc.at + at;
-        if debug && target_osec(l, k) == NONE && in_section(l, k) {
+        if debug && target_osec(l, k) == lu::NONE && in_section(l, k) {
             // Debug information on a dropped section's code: left unapplied, as lld-link leaves it.
             continue;
         }
@@ -1786,7 +1603,7 @@ fn relocate(l: &L, b: []u8, img: lu::Img, s: usize, rels: &mut Vector<u32>, err:
             img.p32(p, img.r32(p).wrapping_add(d));
         } else if ty == REL_SECREL {
             let o = target_osec(l, k);
-            let base = if o == NONE {
+            let base = if o == lu::NONE {
                 0u64
             } else {
                 l.osecs[o as usize].rva
@@ -1794,14 +1611,7 @@ fn relocate(l: &L, b: []u8, img: lu::Img, s: usize, rels: &mut Vector<u32>, err:
             img.p32(p, img.r32(p).wrapping_add(t.wrapping_sub(base) as u32));
         } else if ty == REL_SECTION {
             let o = target_osec(l, k);
-            img.p16(
-                p,
-                if o == NONE {
-                    0u32
-                } else {
-                    o + 1
-                },
-            );
+            img.p16(p, ast::pick(o == lu::NONE, 0u32, o.wrapping_add(1)));
         } else if ty == REL_ADDR32 {
             err.format_into(
                 "'{}': a 32-bit absolute address (the image loads above 4 GiB)",
@@ -1818,248 +1628,248 @@ fn relocate(l: &L, b: []u8, img: lu::Img, s: usize, rels: &mut Vector<u32>, err:
 
 // ---- synthetic sections ---------------------------------------------------------------------------------
 
-// The entry: the C runtime's invalid parameter handler (one that returns, as mingw-w64's), the console
-// application type, the unexpanded arguments and the environment; the initializers; then
-// `exit(main(argc, argv))`. Its unwind information: a 40-byte frame (shadow space and alignment), so a
-// backtrace stops cleanly.
-const ENTRY: [u8; 114] = [
+// The entry: configures the C runtime as mingw-w64 does, runs `.CRT$XC*` initializers, calls
+// `exit(main(argc, argv))`. Unwind info: 40-byte frame. Trailing `ret` at offset 113 is the invalid-param handler.
+const ENTRY: []u8 = [
     0x48,
     0x83,
     0xEC,
-    0x28, // sub rsp, 40
+    0x28,
     0x48,
     0x8D,
     0x0D,
     0,
     0,
     0,
-    0, // lea rcx, [rip + ret]
+    0,
     0xFF,
     0x15,
     0,
     0,
     0,
-    0, // call [_set_invalid_parameter_handler]
+    0,
     0xB9,
     1,
     0,
     0,
-    0, // mov ecx, 1 (_crt_console_app)
+    0,
     0xFF,
     0x15,
     0,
     0,
     0,
-    0, // call [_set_app_type]
+    0,
     0xB9,
     1,
     0,
     0,
-    0, // mov ecx, 1 (_crt_argv_unexpanded_arguments)
+    0,
     0xFF,
     0x15,
     0,
     0,
     0,
-    0, // call [_configure_narrow_argv]
+    0,
     0xFF,
     0x15,
     0,
     0,
     0,
-    0, // call [_initialize_narrow_environment]
+    0,
     0x48,
     0x8D,
     0x35,
     0,
     0,
     0,
-    0, // lea rsi, [rip + initializers]
+    0,
     0x48,
     0x8D,
     0x3D,
     0,
     0,
     0,
-    0, // lea rdi, [rip + their end]
+    0,
     0x48,
     0x39,
-    0xFE, // 59: cmp rsi, rdi
+    0xFE,
     0x73,
-    0x10, // jae 80
+    0x10,
     0x48,
     0x8B,
-    0x06, // mov rax, [rsi]
+    0x06,
     0x48,
     0x83,
     0xC6,
-    0x08, // add rsi, 8
+    0x08,
     0x48,
     0x85,
-    0xC0, // test rax, rax
+    0xC0,
     0x74,
-    0xEF, // jz 59
+    0xEF,
     0xFF,
-    0xD0, // call rax
+    0xD0,
     0xEB,
-    0xEB, // jmp 59
+    0xEB,
     0xFF,
     0x15,
     0,
     0,
     0,
-    0, // 80: call [__p___argc]
+    0,
     0x8B,
-    0x18, // mov ebx, [rax]
+    0x18,
     0xFF,
     0x15,
     0,
     0,
     0,
-    0, // call [__p___argv]
+    0,
     0x48,
     0x8B,
-    0x10, // mov rdx, [rax]
+    0x10,
     0x89,
-    0xD9, // mov ecx, ebx
+    0xD9,
     0xE8,
     0,
     0,
     0,
-    0, // call main
+    0,
     0x89,
-    0xC1, // mov ecx, eax
+    0xC1,
     0xFF,
     0x15,
     0,
     0,
     0,
-    0, // call [exit]
-    0xCC, // int3
-    0xC3, // 113: ret (the invalid parameter handler)
+    0,
+    0xCC,
+    0xC3,
 ];
 
 // The rel32 fields of `ENTRY` that call through the import slots, in `ENTRY_IMPORTS` order.
 const ENTRY_CALLS: []u64 = [13, 24, 35, 41, 82, 90, 108];
 
-// A DLL's entry: on attach (reason 1) its exit-handler table and the initializers; on detach (0) the
-// table's handlers; TRUE. Its unwind information: two pushes and a 40-byte frame. `atexit` then adds
-// to the table.
-const DLL_ENTRY: [u8; 90] = [
-    0x56, // push rsi
-    0x57, // push rdi
+// A DLL's entry: on attach (reason 1) initializes onexit table and runs `.CRT$XC*`; on detach (0) runs
+// exit handlers; returns TRUE. Unwind info: two pushes + 40-byte frame.
+const DLL_ENTRY: []u8 = [
+    0x56,
+    0x57,
     0x48,
     0x83,
     0xEC,
-    0x28, // sub rsp, 40
+    0x28,
     0x83,
     0xFA,
-    0x01, // cmp edx, 1
+    0x01,
     0x74,
-    0x13, // je 30
+    0x13,
     0x85,
-    0xD2, // test edx, edx
+    0xD2,
     0x75,
-    0x3F, // jne 78
+    0x3F,
     0x48,
     0x8D,
     0x0D,
     0,
     0,
     0,
-    0, // lea rcx, [table]
+    0,
     0xFF,
     0x15,
     0,
     0,
     0,
-    0, // call [_execute_onexit_table]
+    0,
     0xEB,
-    0x30, // jmp 78
+    0x30,
     0x48,
     0x8D,
     0x0D,
     0,
     0,
     0,
-    0, // 30: lea rcx, [table]
+    0,
     0xFF,
     0x15,
     0,
     0,
     0,
-    0, // call [_initialize_onexit_table]
+    0,
     0x48,
     0x8D,
     0x35,
     0,
     0,
     0,
-    0, // lea rsi, [rip + initializers]
+    0,
     0x48,
     0x8D,
     0x3D,
     0,
     0,
     0,
-    0, // lea rdi, [rip + their end]
+    0,
     0x48,
     0x39,
-    0xFE, // 57: cmp rsi, rdi
+    0xFE,
     0x73,
-    0x10, // jae 78
+    0x10,
     0x48,
     0x8B,
-    0x06, // mov rax, [rsi]
+    0x06,
     0x48,
     0x83,
     0xC6,
-    0x08, // add rsi, 8
+    0x08,
     0x48,
     0x85,
-    0xC0, // test rax, rax
+    0xC0,
     0x74,
-    0xEF, // jz 57
+    0xEF,
     0xFF,
-    0xD0, // call rax
+    0xD0,
     0xEB,
-    0xEB, // jmp 57
+    0xEB,
     0x48,
     0x83,
     0xC4,
-    0x28, // 78: add rsp, 40
-    0x5F, // pop rdi
-    0x5E, // pop rsi
+    0x28,
+    0x5F,
+    0x5E,
     0xB8,
     1,
     0,
     0,
-    0, // mov eax, 1
-    0xC3, // ret
+    0,
+    0xC3,
 ];
 
 // The DLL's `atexit`, after its entry: mov rdx, rcx; lea rcx, [table]; jmp [_register_onexit_function].
 const DLL_ATEXIT: u64 = 96;
-const DLL_ATEXIT_CODE: [u8; 16] = [0x48, 0x89, 0xCA, 0x48, 0x8D, 0x0D, 0, 0, 0, 0, 0xFF, 0x25, 0, 0, 0, 0];
+const DLL_ATEXIT_CODE: []u8 = [0x48, 0x89, 0xCA, 0x48, 0x8D, 0x0D, 0, 0, 0, 0, 0xFF, 0x25, 0, 0, 0, 0];
 
 // The import slot of entry function `name`.
 fn entry_slot(l: &L, name: str) u64 {
-    return iat_rva(l, res(l, l.glob[l.names.find(name) as usize] - 1));
+    return iat_rva(l, res(l, l.st.find(name)));
+}
+
+// Entry unwind info (`xd` into `.rdata`) and exception table entry (`er .. er + len` into `.pdata`).
+const fn write_entry_unwind(l: &L, img: &mut Vector<u8>, er: u64, len: u64, xd: []u8) {
+    let rd = l.osecs[l.o_rdata as usize];
+    let x = (rd.off + l.xdata_at) as usize;
+    img[x..x + xd.len()].copy_from_slice(xd);
+    let pd = l.osecs[l.o_pdata as usize];
+    lu::p32s(img, (pd.off + l.entry_pdata_at) as usize, [er as u32, (er + len) as u32, (rd.rva + l.xdata_at) as u32]);
 }
 
 fn write_dll_entry(l: &mut L, img: &mut Vector<u8>) {
     let text = l.osecs[l.o_text as usize];
     let e = (text.off + l.entry_at) as usize;
     let er = text.rva + l.entry_at;
-    for i in 0..ENTRY_SIZE as usize {
-        img[e + i] = if i < 90 {
-            unsafe DLL_ENTRY[i]
-        } else if i >= DLL_ATEXIT as usize && i < DLL_ATEXIT as usize + 16 {
-            unsafe DLL_ATEXIT_CODE[i - DLL_ATEXIT as usize]
-        } else {
-            0xCC
-        };
-    }
+    lu::fill(img, e, ENTRY_SIZE as usize, 0xCC);
+    img[e..e + 90].copy_from_slice(DLL_ENTRY);
+    img[e + DLL_ATEXIT as usize..e + DLL_ATEXIT as usize + 16].copy_from_slice(DLL_ATEXIT_CODE);
     let rel = |img: &mut Vector<u8>, field: u64, target: u64| {
         lu::p32(img, e + field as usize, target.wrapping_sub(er + field + 4) as u32);
     };
@@ -2073,16 +1883,7 @@ fn write_dll_entry(l: &mut L, img: &mut Vector<u8>) {
     rel(img, 53, rd.rva + l.xc_hi);
     rel(img, DLL_ATEXIT + 6, table);
     rel(img, DLL_ATEXIT + 12, entry_slot(l, "_register_onexit_function"));
-    let x = (rd.off + l.xdata_at) as usize;
-    let xd: [u8; 12] = [0x01, 0x06, 0x03, 0x00, 0x06, 0x42, 0x02, 0x70, 0x01, 0x60, 0x00, 0x00];
-    for i in 0..12usize {
-        img[x + i] = unsafe xd[i];
-    }
-    let pd = l.osecs[l.o_pdata as usize];
-    let pe = (pd.off + l.entry_pdata_at) as usize;
-    lu::p32(img, pe, er as u32);
-    lu::p32(img, pe + 4, (er + 90) as u32);
-    lu::p32(img, pe + 8, (rd.rva + l.xdata_at) as u32);
+    write_entry_unwind(l, img, er, 90, [0x01u8, 0x06, 0x03, 0x00, 0x06, 0x42, 0x02, 0x70, 0x01, 0x60, 0x00, 0x00]);
 }
 
 // A DLL's export directory: its name, then the addresses, the names and their ordinals, all exports
@@ -2098,26 +1899,16 @@ fn write_exports(l: &L, o: &Opts, img: &mut Vector<u8>) {
     let mut str_at = eord + 2 * n;
     let leaf = ar::base(&o.out);
     let name_rva = str_at;
-    for i in 0..leaf.len() {
-        img[d + (str_at - dr) as usize + i] = leaf.byte_at(i);
-    }
+    lu::put_str_at(img, d + (str_at - dr) as usize, leaf);
     str_at += leaf.len() as u64 + 1;
-    lu::p32(img, d + 12, name_rva as u32);
-    lu::p32(img, d + 16, 1);
-    lu::p32(img, d + 20, n as u32);
-    lu::p32(img, d + 24, n as u32);
-    lu::p32(img, d + 28, eat as u32);
-    lu::p32(img, d + 32, enpt as u32);
-    lu::p32(img, d + 36, eord as u32);
+    lu::p32s(img, d + 12, [name_rva as u32, 1, n as u32, n as u32, eat as u32, enpt as u32, eord as u32]);
     for i in 0..l.exports.len() {
         let g = l.exports[i];
         lu::p32(img, d + (eat - dr) as usize + 4 * i, g_rva(l, g) as u32);
         lu::p32(img, d + (enpt - dr) as usize + 4 * i, str_at as u32);
         lu::p16(img, d + (eord - dr) as usize + 2 * i, i as u32);
-        let s = l.names.spell(l.gs[g as usize].name);
-        for q in 0..s.len() {
-            img[d + (str_at - dr) as usize + q] = s.byte_at(q);
-        }
+        let s = l.st.spell(l.st.gs[g as usize].name);
+        lu::put_str_at(img, d + (str_at - dr) as usize, s);
         str_at += s.len() as u64 + 1;
     }
 }
@@ -2136,36 +1927,21 @@ fn write_entry(l: &mut L, main: u32, img: &mut Vector<u8>) {
     let text = l.osecs[l.o_text as usize];
     let e = (text.off + l.entry_at) as usize;
     let er = text.rva + l.entry_at;
-    for i in 0..ENTRY_SIZE as usize {
-        img[e + i] = if i < 114 {
-            unsafe ENTRY[i]
-        } else {
-            0xCC
-        };
-    }
+    lu::fill(img, e, ENTRY_SIZE as usize, 0xCC);
+    img[e..e + 114].copy_from_slice(ENTRY);
     let rel = |img: &mut Vector<u8>, field: u64, target: u64| {
         lu::p32(img, e + field as usize, target.wrapping_sub(er + field + 4) as u32);
     };
     rel(img, 7, er + 113);
     for i in 0..ENTRY_IMPORTS.len() {
-        let g = res(l, l.glob[l.names.find(ENTRY_IMPORTS[i]) as usize] - 1);
-        rel(img, ENTRY_CALLS[i], iat_rva(l, g));
+        rel(img, ENTRY_CALLS[i], entry_slot(l, ENTRY_IMPORTS[i]));
     }
     let rd = l.osecs[l.o_rdata as usize];
     rel(img, 48, rd.rva + l.xc_lo);
     rel(img, 55, rd.rva + l.xc_hi);
     rel(img, 100, g_rva(l, main));
     // Its unwind information: version 1, a 4-byte prologue, one code: a small allocation of 40 bytes.
-    let x = (rd.off + l.xdata_at) as usize;
-    let xd: [u8; 8] = [0x01, 0x04, 0x01, 0x00, 0x04, 0x42, 0x00, 0x00];
-    for i in 0..8usize {
-        img[x + i] = unsafe xd[i];
-    }
-    let pd = l.osecs[l.o_pdata as usize];
-    let pe = (pd.off + l.entry_pdata_at) as usize;
-    lu::p32(img, pe, er as u32);
-    lu::p32(img, pe + 4, (er + 114) as u32);
-    lu::p32(img, pe + 8, (rd.rva + l.xdata_at) as u32);
+    write_entry_unwind(l, img, er, 114, [0x01u8, 0x04, 0x01, 0x00, 0x04, 0x42, 0x00, 0x00]);
 }
 
 // The import thunks, the TLS directory, the import tables and the sorted exception table.
@@ -2189,18 +1965,23 @@ fn write_tables(l: &mut L, img: &mut Vector<u8>) {
     if l.tlsdir {
         let d = (rd.off + l.tlsdir_at) as usize;
         let dr = rd.rva + l.tlsdir_at;
-        let (t0, t1, ta) = if l.o_tls != NONE {
+        let (t0, t1, ta) = if l.o_tls != lu::NONE {
             let tl = l.osecs[l.o_tls as usize];
             (tl.rva, tl.rva + tl.size, tl.align)
         } else {
             (dr, dr, 1u64)
         };
-        lu::p64(img, d, l.base + t0);
-        lu::p64(img, d + 8, l.base + t1);
-        lu::p64(img, d + 16, l.base + l.osecs[l.o_data as usize].rva + l.tls_index_at);
-        lu::p64(img, d + 24, l.base + ast::pick(l.xl_hi != l.xl_lo, rd.rva + l.xl_lo, dr + 40));
-        lu::p32(img, d + 32, 0);
-        lu::p32(img, d + 36, ta.trailing_zeros() as u32 + 1 << 20);
+        lu::p64s(
+            img,
+            d,
+            [
+                l.base + t0,
+                l.base + t1,
+                l.base + l.osecs[l.o_data as usize].rva + l.tls_index_at,
+                l.base + ast::pick(l.xl_hi != l.xl_lo, rd.rva + l.xl_lo, dr + 40),
+            ],
+        );
+        lu::p32s(img, d + 32, [0, ta.trailing_zeros() as u32 + 1 << 20]);
         for q in 0..4u64 {
             l.relocs.push((dr + 8 * q) as u32);
         }
@@ -2217,13 +1998,9 @@ fn write_tables(l: &mut L, img: &mut Vector<u8>) {
     let mut sorted = Vector::<u8>::with_capacity(12 * n);
     for i in 0..n {
         let j = pd2.off as usize + 12 * (keyed[i] & 0xFFFFFFFF) as usize;
-        for q in 0..12usize {
-            sorted.push(img[j + q]);
-        }
+        sorted.extend_from_slice(&img.as_slice()[j..j + 12]);
     }
-    for i in 0..sorted.len() {
-        img[pd2.off as usize + i] = sorted[i];
-    }
+    img[pd2.off as usize..pd2.off as usize + sorted.len()].copy_from_slice(&sorted);
 }
 
 // The import directory: per DLL its lookup table and its address table (the same hint/name entries
@@ -2240,17 +2017,15 @@ const fn write_imports(l: &L, img: &mut Vector<u8>) {
         }
         let first = slot;
         for i in 0..l.imports.len() {
-            let gy = l.gs[l.imports[i] as usize];
+            let gy = l.st.gs[l.imports[i] as usize];
             if gy.lib != li as u32 {
                 continue;
             }
             let hn = names;
             let ho = (id.off + hn - id.rva) as usize;
             lu::p16(img, ho, gy.hint);
-            let s = l.names.spell(gy.name);
-            for q in 0..s.len() {
-                img[ho + 2 + q] = s.byte_at(q);
-            }
+            let s = l.st.spell(gy.name);
+            lu::put_str_at(img, ho + 2, s);
             names += lu::align_up(2 + s.len() as u64 + 1, 2);
             lu::p64(img, (id.off + lookup + 8 * slot - id.rva) as usize, hn);
             lu::p64(img, (id.off + iat + 8 * slot - id.rva) as usize, hn);
@@ -2259,9 +2034,7 @@ const fn write_imports(l: &L, img: &mut Vector<u8>) {
         slot += 1; // the zero entry
         let dn = names;
         let dll = l.libs[li].dll.as_str();
-        for q in 0..dll.len() {
-            img[(id.off + dn - id.rva) as usize + q] = dll.byte_at(q);
-        }
+        lu::put_str_at(img, (id.off + dn - id.rva) as usize, dll);
         names += dll.len() as u64 + 1;
         lu::p32(img, dir, (lookup + 8 * first) as u32);
         lu::p32(img, dir + 12, dn as u32);
@@ -2330,38 +2103,25 @@ fn finish(l: &mut L, o: &Opts, img: &mut Vector<u8>) {
                 continue;
             }
             let sc = l.secs[(fl.sec0 + y.sec as u32 - 1) as usize];
-            let n = l.names.spell(y.name);
-            if sc.out == NONE || n.len() == 0 || n.starts_with(".") || (l.osecs[sc.out as usize].flags & SCN_DISCARDABLE) != 0 {
+            let n = l.st.spell(y.name);
+            if sc.out == lu::NONE || n.len() == 0 || n.starts_with(".") || (l.osecs[sc.out as usize].flags & SCN_DISCARDABLE) != 0 {
                 continue;
             }
             if n.len() <= 8 {
-                for i in 0..8usize {
-                    syms.push(
-                        if i < n.len() {
-                            n.byte_at(i)
-                        } else {
-                            0u8
-                        },
-                    );
-                }
+                ob::put_padded(&mut syms, n, 8);
             } else {
                 ob::w32(&mut syms, 0);
                 let at = ob::put_str(&mut strs, n);
                 ob::w32(&mut syms, at);
             }
             ob::w32(&mut syms, (sc.at + y.value as u64) as u32);
-            ob::w16(&mut syms, sc.out + 1);
-            ob::w16(&mut syms, ast::pick((sc.flags & SCN_CODE) != 0, 0x20u32, 0u32));
+            lu::w16s(&mut syms, [sc.out + 1, ast::pick((sc.flags & SCN_CODE) != 0, 0x20u32, 0u32)]);
             syms.push(y.class);
             syms.push(0);
             nsyms += 1;
         }
     }
-    let sym_off = if strs.len() > 4 || nsyms != 0 {
-        img.len() as u64
-    } else {
-        0u64
-    };
+    let sym_off = ast::pick(strs.len() > 4 || nsyms != 0, img.len() as u64, 0u64);
     if sym_off != 0 {
         img.extend_from_slice(&syms);
         let n = strs.len() as u32;
@@ -2372,19 +2132,12 @@ fn finish(l: &mut L, o: &Opts, img: &mut Vector<u8>) {
     let nsec = l.osecs.len() + nrel_sec;
     let mut h = Vector::<u8>::new();
     ob::w16(&mut h, 0x5A4D);
-    for _ in 0..29 {
-        ob::w16(&mut h, 0);
-    }
-    ob::w32(&mut h, 64);
-    ob::w32(&mut h, 0x00004550);
-    ob::w16(&mut h, 0x8664);
-    ob::w16(&mut h, nsec as u32);
-    ob::w32(&mut h, 0);
-    ob::w32(&mut h, sym_off as u32);
-    ob::w32(&mut h, nsyms);
-    ob::w16(&mut h, 240);
+    ob::pad(&mut h, 60);
+    lu::w32s(&mut h, [64, 0x00004550]);
+    lu::w16s(&mut h, [0x8664, nsec as u32]);
+    lu::w32s(&mut h, [0, sym_off as u32, nsyms]);
     // An executable image, large-address aware; a DLL.
-    ob::w16(&mut h, ast::pick(l.shared, 0x2022u32, 0x0022u32));
+    lu::w16s(&mut h, [240, ast::pick(l.shared, 0x2022u32, 0x0022u32)]);
     // The optional header.
     let mut code: u64 = 0;
     let mut idata: u64 = 0;
@@ -2405,40 +2158,19 @@ fn finish(l: &mut L, o: &Opts, img: &mut Vector<u8>) {
     ob::w16(&mut h, 0x20B);
     h.push(14);
     h.push(0);
-    ob::w32(&mut h, code as u32);
-    ob::w32(&mut h, idata as u32);
-    ob::w32(&mut h, udata as u32);
-    ob::w32(&mut h, (text.rva + l.entry_at) as u32);
-    ob::w32(&mut h, text.rva as u32);
+    lu::w32s(&mut h, [code as u32, idata as u32, udata as u32, (text.rva + l.entry_at) as u32, text.rva as u32]);
     ob::w64(&mut h, l.base);
-    ob::w32(&mut h, SECT_ALIGN as u32);
-    ob::w32(&mut h, FILE_ALIGN as u32);
-    ob::w16(&mut h, 6);
-    ob::w16(&mut h, 0);
-    ob::w16(&mut h, 0);
-    ob::w16(&mut h, 0);
-    ob::w16(&mut h, 6);
-    ob::w16(&mut h, 0);
-    ob::w32(&mut h, 0);
-    ob::w32(&mut h, image_end as u32);
-    ob::w32(&mut h, lu::align_up(headers_size(nsec), FILE_ALIGN) as u32);
-    ob::w32(&mut h, 0);
-    ob::w16(&mut h, 3); // the console subsystem
-    // High-entropy addresses, a movable image, no-execute data, terminal-server aware.
-    ob::w16(&mut h, 0x8160);
+    lu::w32s(&mut h, [SECT_ALIGN as u32, FILE_ALIGN as u32]);
+    lu::w16s(&mut h, [6, 0, 0, 0, 6, 0]);
+    lu::w32s(&mut h, [0, image_end as u32, lu::align_up(headers_size(nsec), FILE_ALIGN) as u32, 0]);
+    // Console subsystem; high-entropy addresses, movable image, no-execute data, terminal-server aware.
+    lu::w16s(&mut h, [3, 0x8160]);
     // The stack (mingw-w64's 2 MiB reserved unless the link names its size) and mingw-w64's heap defaults.
-    ob::w64(&mut h, ast::pick(o.stack != 0, o.stack, 0x200000u64));
-    ob::w64(&mut h, 0x1000);
-    ob::w64(&mut h, 0x100000);
-    ob::w64(&mut h, 0x1000);
-    ob::w32(&mut h, 0);
-    ob::w32(&mut h, 16);
+    lu::w64s(&mut h, [ast::pick(o.stack != 0, o.stack, 0x200000u64), 0x1000, 0x100000, 0x1000]);
+    lu::w32s(&mut h, [0, 16]);
     // The data directories: import, exception, base relocation, TLS, import address table.
     let (_lookup, iat) = import_tables(l);
-    let mut nlib: u64 = 0;
-    for li in 0..l.libs.len() {
-        nlib += l.libs[li].used as u64;
-    }
+    let nlib = used_libs(l);
     let idt = l.osecs[l.o_idata as usize].rva;
     let pd = &l.osecs[l.o_pdata as usize];
     for d in 0..16u32 {
@@ -2457,8 +2189,7 @@ fn finish(l: &mut L, o: &Opts, img: &mut Vector<u8>) {
         } else {
             (0u64, 0u64)
         };
-        ob::w32(&mut h, rva as u32);
-        ob::w32(&mut h, size as u32);
+        lu::w32s(&mut h, [rva as u32, size as u32]);
     }
     // The section headers, `.reloc` last.
     for k in 0..l.osecs.len() {
@@ -2469,34 +2200,10 @@ fn finish(l: &mut L, o: &Opts, img: &mut Vector<u8>) {
         section_header(&mut h, ".reloc", rb.len() as u64, rel_rva, rel_raw, rel_off, out_flags(".reloc"));
     }
     assert(h.len() as u64 == headers_size(nsec), "pe: the headers' size");
-    for q in 0..h.len() {
-        img[q] = h[q];
-    }
+    img[0..h.len()].copy_from_slice(&h);
 }
 
 fn section_header(h: &mut Vector<u8>, name: str, vsize: u64, rva: u64, raw: u64, off: u64, flags: u32) {
-    for i in 0..8usize {
-        h.push(
-            if i < name.len() {
-                name.byte_at(i)
-            } else {
-                0u8
-            },
-        );
-    }
-    ob::w32(h, vsize as u32);
-    ob::w32(h, rva as u32);
-    ob::w32(h, raw as u32);
-    ob::w32(
-        h,
-        if raw == 0 {
-            0u32
-        } else {
-            off as u32
-        },
-    );
-    ob::w32(h, 0);
-    ob::w32(h, 0);
-    ob::w32(h, 0);
-    ob::w32(h, flags);
+    ob::put_padded(h, name, 8);
+    lu::w32s(h, [vsize as u32, rva as u32, raw as u32, ast::pick(raw == 0, 0u32, off as u32), 0, 0, 0, flags]);
 }

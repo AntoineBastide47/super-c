@@ -13,7 +13,7 @@
 // is rebuilt in reverse postorder, so each value is split before its uses; an unreached block becomes
 // `unreachable`.
 import lir::ir as *;
-import lir::verify as lv;
+import lir::rebuild as rb;
 import lir::eval as le;
 
 pub(package) struct Pairs {
@@ -21,10 +21,40 @@ pub(package) struct Pairs {
     lo: Vector<Value>, // per old value (instructions, then parameters): its new value, an i128's low word
     hi: Vector<Value>, // an i128's high word; VNONE for any other value
     whole: Vector<Value>, // an i128 the new body holds whole (an entry parameter, a call's result), else VNONE
-    args: Vector<Value>, // an edge's or a list's new values
-    edges: Vector<u32>, // a switch's new edges
-    types: Vector<u8>, // a block's new parameter types
     w64: u32, // the `words` index of the 128-bit constant 64 in the new body, NONE until made
+}
+
+extend Pairs as rb::Rebuilder {
+    fn is_split(self: &Self, t: u8) bool {
+        return t == T_I128;
+    }
+
+    fn push_split_types(self: &Self, _t: u8, types: &mut Vector<u8>) {
+        types.push(T_I64);
+        types.push(T_I64);
+    }
+
+    fn bind_param(self: &mut Self, x: usize, t: u8, split: bool, p: u32) u32 {
+        self.lo[x] = VPARAM | p;
+        if split {
+            self.hi[x] = VPARAM | p + 1;
+            return 2;
+        }
+        if t == T_I128 {
+            self.whole[x] = VPARAM | p;
+        }
+        return 1;
+    }
+
+    fn whole_val(self: &mut Self, b: &Body, out: &mut Body, i: u32, v: Value) Value {
+        return self.arg(b, out, i, v);
+    }
+
+    fn push_edge_parts(self: &mut Self, _b: &Body, _out: &mut Body, _i: u32, a: Value, vs: &mut Vector<Value>) {
+        let x = rb::val_ix(self.ni, a);
+        vs.push(self.lo[x]);
+        vs.push(self.hi[x]);
+    }
 }
 
 extend Pairs {
@@ -34,9 +64,6 @@ extend Pairs {
             lo: Vector::<Value>::new(),
             hi: Vector::<Value>::new(),
             whole: Vector::<Value>::new(),
-            args: Vector::<Value>::new(),
-            edges: Vector::<u32>::new(),
-            types: Vector::<u8>::new(),
             w64: NONE,
         };
     }
@@ -46,56 +73,16 @@ extend Pairs {
     /// `out`.
     pub(package) fn run(self: &mut Self, b: &Body, order: []u32, rpo: []u32, out: &mut Body) {
         let ni = b.insts.len();
-        let np = b.params.len();
+        let n = ni + b.params.len();
         self.ni = ni;
-        fill(&mut self.lo, ni + np, VNONE);
-        fill(&mut self.hi, ni + np, VNONE);
-        fill(&mut self.whole, ni + np, VNONE);
+        fill(&mut self.lo, n, VNONE);
+        fill(&mut self.hi, n, VNONE);
+        fill(&mut self.whole, n, VNONE);
         self.w64 = NONE;
-        b.copy_meta_into(out);
-        // The blocks, an i128 parameter of a block but the entry as its two words.
-        for k in 0..b.blocks.len() {
-            let bk = b.blocks[k];
-            self.types.truncate(0);
-            for q in bk.param_start..bk.param_start + bk.param_len as u32 {
-                let t = b.params[q as usize];
-                if t == T_I128 && k != 0 {
-                    self.types.push(T_I64);
-                    self.types.push(T_I64);
-                } else {
-                    self.types.push(t);
-                }
-            }
-            let nk = out.add_block(&self.types) as usize;
-            out.blocks.index_mut(nk).flags = bk.flags;
-            let mut p = out.blocks[nk].param_start;
-            for q in bk.param_start..bk.param_start + bk.param_len as u32 {
-                let x = ni + q as usize;
-                self.lo[x] = VPARAM | p;
-                if b.params[q as usize] == T_I128 && k != 0 {
-                    self.hi[x] = VPARAM | p + 1;
-                    p += 2;
-                } else {
-                    if b.params[q as usize] == T_I128 {
-                        self.whole[x] = VPARAM | p;
-                    }
-                    p += 1;
-                }
-            }
-        }
-        for k in 0..b.blocks.len() {
-            if rpo[k] == NONE {
-                out.begin(k as u32);
-                let _ = self.put(
-                    b,
-                    out,
-                    b.blocks[k].start,
-                    Inst { op: O_UNREACHABLE, ty: T_NONE, aux: 0, a: VNONE, b: VNONE, c: VNONE },
-                );
-            }
-        }
-        for n in 0..order.len() {
-            let k = order[n];
+        let mut sc = rb::Scratch::new();
+        rb::init_blocks(self, &mut sc, b, rpo, out);
+        for k_idx in 0..order.len() {
+            let k = order[k_idx];
             let bk = b.blocks[k as usize];
             out.begin(k);
             if k == 0 {
@@ -104,31 +91,21 @@ extend Pairs {
                     let x = ni + q as usize;
                     if b.params[q as usize] == T_I128 {
                         let v = self.whole[x];
-                        self.lo[x] = self.un(b, out, bk.start, O_TRUNC, T_I64, v);
+                        self.lo[x] = rb::un(b, out, bk.start, O_TRUNC, T_I64, v);
                         self.hi[x] = self.high(b, out, bk.start, v);
                     }
                 }
             }
             for i in bk.start..bk.start + bk.len {
-                self.inst(b, out, i);
+                self.inst(&mut sc, b, out, i);
             }
         }
-        // A scope's root, renumbered; one in no reached block goes.
-        for x in 0..b.scopes.len() {
-            let sc = b.scopes[x];
-            let v = self.val(sc.root);
-            if v != VNONE {
-                out.scopes.push(Scope { site: sc.site, group: sc.group, root: v });
-            }
-        }
+        rb::remap_scopes(b, out, ni, &self.lo);
     }
 
     // The value index of `v` in `lo`, `hi` and `whole`.
     const fn ix(self: &Self, v: Value) usize {
-        if (v & VPARAM) != 0 {
-            return self.ni + (v & ~VPARAM) as usize;
-        }
-        return (v & ~VFLAG) as usize;
+        return rb::val_ix(self.ni, v);
     }
 
     // The new value of `v` (an i128's low word).
@@ -152,40 +129,18 @@ extend Pairs {
             return self.whole[x];
         }
         // `hi << 64 | lo`, made at each use: the use's block need not be dominated by another use's.
-        let zl = self.un(b, out, i, O_ZEXT, T_I128, self.lo[x]);
-        let zh = self.un(b, out, i, O_ZEXT, T_I128, self.hi[x]);
-        let sh = self.bin(b, out, i, O_SHL, T_I128, zh, self.c64(b, out, i));
-        return self.bin(b, out, i, O_OR, T_I128, sh, zl);
-    }
-
-    // Append `t` at old instruction `i`'s location; its value.
-    fn put(self: &Self, b: &Body, out: &mut Body, i: u32, t: Inst) Value {
-        let v = out.emit(t, b.locs[i as usize]);
-        if b.inl.len() != 0 {
-            out.inl.push(b.inl[i as usize]);
-        }
-        return v;
-    }
-
-    fn un(self: &Self, b: &Body, out: &mut Body, i: u32, op: u8, ty: u8, a: Value) Value {
-        return self.put(b, out, i, Inst { op: op, ty: ty, aux: 0, a: a, b: VNONE, c: VNONE });
-    }
-
-    fn bin(self: &Self, b: &Body, out: &mut Body, i: u32, op: u8, ty: u8, x: Value, y: Value) Value {
-        return self.put(b, out, i, Inst { op: op, ty: ty, aux: 0, a: x, b: y, c: VNONE });
+        let zl = rb::un(b, out, i, O_ZEXT, T_I128, self.lo[x]);
+        let zh = rb::un(b, out, i, O_ZEXT, T_I128, self.hi[x]);
+        let sh = rb::bin(b, out, i, O_SHL, T_I128, zh, self.c64(b, out, i));
+        return rb::bin(b, out, i, O_OR, T_I128, sh, zl);
     }
 
     fn cmp(self: &Self, b: &Body, out: &mut Body, i: u32, c: u16, x: Value, y: Value) Value {
-        return self.put(b, out, i, Inst { op: O_ICMP, ty: T_I8, aux: c, a: x, b: y, c: VNONE });
+        return rb::bin_aux(b, out, i, O_ICMP, T_I8, c, x, y);
     }
 
     fn sel(self: &Self, b: &Body, out: &mut Body, i: u32, ty: u8, c: Value, x: Value, y: Value) Value {
-        return self.put(b, out, i, Inst { op: O_SELECT, ty: ty, aux: 0, a: c, b: x, c: y });
-    }
-
-    // The i64 constant `k`.
-    fn k64(self: &Self, b: &Body, out: &mut Body, i: u32, k: u64) Value {
-        return self.put(b, out, i, Inst { op: O_ICONST, ty: T_I64, aux: 0, a: k as u32, b: (k >> 32) as u32, c: VNONE });
+        return rb::put(b, out, i, Inst { op: O_SELECT, ty: ty, aux: 0, a: c, b: x, c: y });
     }
 
     // The i128 constant 64.
@@ -195,83 +150,28 @@ extend Pairs {
             out.words.push(64);
             out.words.push(0);
         }
-        return self.put(b, out, i, Inst { op: O_WCONST, ty: T_I128, aux: 0, a: self.w64, b: 2, c: VNONE });
+        return rb::put(b, out, i, Inst { op: O_WCONST, ty: T_I128, aux: 0, a: self.w64, b: 2, c: VNONE });
     }
 
     // The high word of i128 `v` (a value of the new body).
     fn high(self: &mut Self, b: &Body, out: &mut Body, i: u32, v: Value) Value {
-        let sh = self.bin(b, out, i, O_LSHR, T_I128, v, self.c64(b, out, i));
-        return self.un(b, out, i, O_TRUNC, T_I64, sh);
-    }
-
-    // The new edge of edge `e` of instruction `i`: an i128 argument as its two words, but into the entry.
-    fn edge(self: &mut Self, b: &Body, out: &mut Body, i: u32, e: u32) u32 {
-        let tk = b.edge_target(e);
-        let na = b.edge_nargs(e);
-        let mut vs = Vector::<Value>::with_capacity(na as usize + 2);
-        for q in 0..na {
-            let a = b.edge_arg(e, q);
-            if tk != 0 && (a & VFLAG) == 0 && b.type_of(a) == T_I128 {
-                let x = self.ix(a);
-                vs.push(self.lo[x]);
-                vs.push(self.hi[x]);
-            } else {
-                vs.push(self.arg(b, out, i, a));
-            }
-        }
-        return out.edge(tk, &vs);
-    }
-
-    // The new pool list of the `n` values at `at` of `b` (a call's arguments, a vector operation's or an
-    // assembly statement's operands), each whole.
-    fn list(self: &mut Self, b: &Body, out: &mut Body, i: u32, at: u32, n: u32) u32 {
-        let mut vs = Vector::<Value>::with_capacity(n as usize);
-        for q in 0..n {
-            vs.push(self.arg(b, out, i, b.pool[(at + q) as usize]));
-        }
-        return out.pool_list(&vs);
+        let sh = rb::bin(b, out, i, O_LSHR, T_I128, v, self.c64(b, out, i));
+        return rb::un(b, out, i, O_TRUNC, T_I64, sh);
     }
 
     // Instruction `i` of `b` into `out`.
-    fn inst(self: &mut Self, b: &Body, out: &mut Body, i: u32) {
+    fn inst(self: &mut Self, sc: &mut rb::Scratch, b: &Body, out: &mut Body, i: u32) {
         let t = b.insts[i as usize];
         let x = i as usize;
         if self.words(b, out, i, t) {
             return;
         }
-        let f = op_info(t.op).form;
-        let mut u = t;
-        if lv::operand_a(f) {
-            u.a = self.arg(b, out, i, t.a);
-        }
-        if lv::operand_b(f) {
-            u.b = self.arg(b, out, i, t.b);
-        }
-        if lv::operand_c(f) {
-            u.c = self.arg(b, out, i, t.c);
-        }
-        if f == F_CALL || f == F_CALLIND {
-            u.c = self.list(b, out, i, t.c, t.aux);
-        } else if f == F_VOP || f == F_ASM {
-            u.a = self.list(b, out, i, t.a, t.b);
-        } else if f == F_JMP {
-            u.a = self.edge(b, out, i, t.a);
-        } else if f == F_BR {
-            u.b = self.edge(b, out, i, t.b);
-            u.c = self.edge(b, out, i, t.c);
-        } else if f == F_SWITCH {
-            let mut es = Vector::<u32>::with_capacity(t.aux as usize + 1);
-            for q in 0..t.aux as u32 + 1 {
-                es.push(self.edge(b, out, i, b.switch_edge(t, q)));
-            }
-            u.c = out.pool_list(&es);
-        }
-        let v = self.put(b, out, i, u);
+        let v = rb::rewrite_inst(self, sc, b, out, i, t);
         self.lo[x] = v;
         if t.ty == T_I128 {
             // Kept whole (a call's result, a division): split for its uses.
             self.whole[x] = v;
-            self.lo[x] = self.un(b, out, i, O_TRUNC, T_I64, v);
+            self.lo[x] = rb::un(b, out, i, O_TRUNC, T_I64, v);
             self.hi[x] = self.high(b, out, i, v);
         }
     }
@@ -286,7 +186,7 @@ extend Pairs {
             self.lo[x] = if t.ty == T_I64 {
                 l
             } else {
-                self.un(b, out, i, O_TRUNC, t.ty, l)
+                rb::un(b, out, i, O_TRUNC, t.ty, l)
             };
             return true;
         }
@@ -294,16 +194,16 @@ extend Pairs {
             let (al, ah) = (self.lo[self.ix(t.a)], self.hi[self.ix(t.a)]);
             let (bl, bh) = (self.lo[self.ix(t.b)], self.hi[self.ix(t.b)]);
             if t.aux == C_EQ || t.aux == C_NE {
-                let d = self.bin(
+                let d = rb::bin(
                     b,
                     out,
                     i,
                     O_OR,
                     T_I64,
-                    self.bin(b, out, i, O_XOR, T_I64, al, bl),
-                    self.bin(b, out, i, O_XOR, T_I64, ah, bh),
+                    rb::bin(b, out, i, O_XOR, T_I64, al, bl),
+                    rb::bin(b, out, i, O_XOR, T_I64, ah, bh),
                 );
-                self.lo[x] = self.cmp(b, out, i, t.aux, d, self.k64(b, out, i, 0));
+                self.lo[x] = self.cmp(b, out, i, t.aux, d, rb::iconst(b, out, i, T_I64, 0));
                 return true;
             }
             // The low words compare unsigned whatever the order's sign.
@@ -325,8 +225,8 @@ extend Pairs {
             let a = self.val(t.a);
             let v = self.ix(t.b);
             let al = t.aux & ~15u16 | (t.aux & 15).min(3);
-            let _ = self.put(b, out, i, Inst { op: O_STORE, ty: T_NONE, aux: al, a: a, b: self.lo[v], c: t.c });
-            let _ = self.put(
+            let _ = rb::put(b, out, i, Inst { op: O_STORE, ty: T_NONE, aux: al, a: a, b: self.lo[v], c: t.c });
+            let _ = rb::put(
                 b,
                 out,
                 i,
@@ -340,27 +240,27 @@ extend Pairs {
         let mut l = VNONE;
         let mut h = VNONE;
         if op == O_WCONST {
-            l = self.k64(b, out, i, b.words[t.a as usize]);
-            h = self.k64(b, out, i, b.words[t.a as usize + 1]);
+            l = rb::iconst(b, out, i, T_I64, b.words[t.a as usize]);
+            h = rb::iconst(b, out, i, T_I64, b.words[t.a as usize + 1]);
         } else if op == O_LOAD {
             if !word_access(t) {
                 return false;
             }
             let a = self.val(t.a);
             let al = t.aux & ~15u16 | (t.aux & 15).min(3);
-            l = self.put(b, out, i, Inst { op: O_LOAD, ty: T_I64, aux: al, a: a, b: VNONE, c: t.c });
-            h = self.put(b, out, i, Inst { op: O_LOAD, ty: T_I64, aux: al, a: a, b: VNONE, c: (t.c as i32 + 8) as u32 });
+            l = rb::put(b, out, i, Inst { op: O_LOAD, ty: T_I64, aux: al, a: a, b: VNONE, c: t.c });
+            h = rb::put(b, out, i, Inst { op: O_LOAD, ty: T_I64, aux: al, a: a, b: VNONE, c: (t.c as i32 + 8) as u32 });
         } else if op == O_ZEXT || op == O_SEXT {
             let a = self.val(t.a);
             l = if b.type_of(t.a) == T_I64 {
                 a
             } else {
-                self.un(b, out, i, op, T_I64, a)
+                rb::un(b, out, i, op, T_I64, a)
             };
             h = if op == O_ZEXT {
-                self.k64(b, out, i, 0)
+                rb::iconst(b, out, i, T_I64, 0)
             } else {
-                self.bin(b, out, i, O_ASHR, T_I64, l, self.k64(b, out, i, 63))
+                rb::bin(b, out, i, O_ASHR, T_I64, l, rb::iconst(b, out, i, T_I64, 63))
             };
         } else if op == O_SELECT {
             let c = self.val(t.a);
@@ -371,14 +271,14 @@ extend Pairs {
         } else if op >= O_ADD && op <= O_NOT && op != O_SDIV && op != O_UDIV && op != O_SREM && op != O_UREM {
             let (al, ah) = (self.lo[self.ix(t.a)], self.hi[self.ix(t.a)]);
             if op == O_NOT {
-                l = self.un(b, out, i, O_NOT, T_I64, al);
-                h = self.un(b, out, i, O_NOT, T_I64, ah);
+                l = rb::un(b, out, i, O_NOT, T_I64, al);
+                h = rb::un(b, out, i, O_NOT, T_I64, ah);
             } else if op == O_NEG {
                 // -x: the low word negated; the high one negated, less 1 when the low word is not 0.
-                l = self.un(b, out, i, O_NEG, T_I64, al);
-                let nz = self.cmp(b, out, i, C_NE, al, self.k64(b, out, i, 0));
-                let nw = self.un(b, out, i, O_ZEXT, T_I64, nz);
-                h = self.bin(b, out, i, O_SUB, T_I64, self.un(b, out, i, O_NEG, T_I64, ah), nw);
+                l = rb::un(b, out, i, O_NEG, T_I64, al);
+                let nz = self.cmp(b, out, i, C_NE, al, rb::iconst(b, out, i, T_I64, 0));
+                let nw = rb::un(b, out, i, O_ZEXT, T_I64, nz);
+                h = rb::bin(b, out, i, O_SUB, T_I64, rb::un(b, out, i, O_NEG, T_I64, ah), nw);
             } else if op == O_SHL || op == O_LSHR || op == O_ASHR {
                 let (l2, h2) = self.shift(b, out, i, op, al, ah, self.lo[self.ix(t.b)]);
                 l = l2;
@@ -386,22 +286,22 @@ extend Pairs {
             } else {
                 let (bl, bh) = (self.lo[self.ix(t.b)], self.hi[self.ix(t.b)]);
                 if op == O_ADD {
-                    l = self.bin(b, out, i, O_ADD, T_I64, al, bl);
-                    let c = self.un(b, out, i, O_ZEXT, T_I64, self.cmp(b, out, i, C_ULT, l, al));
-                    h = self.bin(b, out, i, O_ADD, T_I64, self.bin(b, out, i, O_ADD, T_I64, ah, bh), c);
+                    l = rb::bin(b, out, i, O_ADD, T_I64, al, bl);
+                    let c = rb::un(b, out, i, O_ZEXT, T_I64, self.cmp(b, out, i, C_ULT, l, al));
+                    h = rb::bin(b, out, i, O_ADD, T_I64, rb::bin(b, out, i, O_ADD, T_I64, ah, bh), c);
                 } else if op == O_SUB {
-                    l = self.bin(b, out, i, O_SUB, T_I64, al, bl);
-                    let c = self.un(b, out, i, O_ZEXT, T_I64, self.cmp(b, out, i, C_ULT, al, bl));
-                    h = self.bin(b, out, i, O_SUB, T_I64, self.bin(b, out, i, O_SUB, T_I64, ah, bh), c);
+                    l = rb::bin(b, out, i, O_SUB, T_I64, al, bl);
+                    let c = rb::un(b, out, i, O_ZEXT, T_I64, self.cmp(b, out, i, C_ULT, al, bl));
+                    h = rb::bin(b, out, i, O_SUB, T_I64, rb::bin(b, out, i, O_SUB, T_I64, ah, bh), c);
                 } else if op == O_MUL {
                     // The low words' full product, plus the cross products shifted up by 64.
-                    l = self.bin(b, out, i, O_MUL, T_I64, al, bl);
-                    let p = self.bin(b, out, i, O_MULHU, T_I64, al, bl);
-                    let q = self.bin(b, out, i, O_ADD, T_I64, p, self.bin(b, out, i, O_MUL, T_I64, al, bh));
-                    h = self.bin(b, out, i, O_ADD, T_I64, q, self.bin(b, out, i, O_MUL, T_I64, ah, bl));
+                    l = rb::bin(b, out, i, O_MUL, T_I64, al, bl);
+                    let p = rb::bin(b, out, i, O_MULHU, T_I64, al, bl);
+                    let q = rb::bin(b, out, i, O_ADD, T_I64, p, rb::bin(b, out, i, O_MUL, T_I64, al, bh));
+                    h = rb::bin(b, out, i, O_ADD, T_I64, q, rb::bin(b, out, i, O_MUL, T_I64, ah, bl));
                 } else {
-                    l = self.bin(b, out, i, op, T_I64, al, bl);
-                    h = self.bin(b, out, i, op, T_I64, ah, bh);
+                    l = rb::bin(b, out, i, op, T_I64, al, bl);
+                    h = rb::bin(b, out, i, op, T_I64, ah, bh);
                 }
             }
         } else {
@@ -416,31 +316,31 @@ extend Pairs {
     // the bits that cross between them through a shift by 1 and one by `63 - (n & 63)` (so 0 crosses
     // nothing), then, when `n` is 64 or more, the words moved over.
     fn shift(self: &mut Self, b: &Body, out: &mut Body, i: u32, op: u8, l: Value, h: Value, n: Value) (Value, Value) {
-        let s = self.bin(b, out, i, O_AND, T_I64, n, self.k64(b, out, i, 63));
-        let r = self.bin(b, out, i, O_XOR, T_I64, s, self.k64(b, out, i, 63));
+        let s = rb::bin(b, out, i, O_AND, T_I64, n, rb::iconst(b, out, i, T_I64, 63));
+        let r = rb::bin(b, out, i, O_XOR, T_I64, s, rb::iconst(b, out, i, T_I64, 63));
         let big = self.cmp(
             b,
             out,
             i,
             C_NE,
-            self.bin(b, out, i, O_AND, T_I64, n, self.k64(b, out, i, 64)),
-            self.k64(b, out, i, 0),
+            rb::bin(b, out, i, O_AND, T_I64, n, rb::iconst(b, out, i, T_I64, 64)),
+            rb::iconst(b, out, i, T_I64, 0),
         );
-        let one = self.k64(b, out, i, 1);
+        let one = rb::iconst(b, out, i, T_I64, 1);
         if op == O_SHL {
-            let lw = self.bin(b, out, i, O_SHL, T_I64, l, s);
-            let cross = self.bin(b, out, i, O_LSHR, T_I64, self.bin(b, out, i, O_LSHR, T_I64, l, one), r);
-            let hw = self.bin(b, out, i, O_OR, T_I64, self.bin(b, out, i, O_SHL, T_I64, h, s), cross);
-            let z = self.k64(b, out, i, 0);
+            let lw = rb::bin(b, out, i, O_SHL, T_I64, l, s);
+            let cross = rb::bin(b, out, i, O_LSHR, T_I64, rb::bin(b, out, i, O_LSHR, T_I64, l, one), r);
+            let hw = rb::bin(b, out, i, O_OR, T_I64, rb::bin(b, out, i, O_SHL, T_I64, h, s), cross);
+            let z = rb::iconst(b, out, i, T_I64, 0);
             return (self.sel(b, out, i, T_I64, big, z, lw), self.sel(b, out, i, T_I64, big, lw, hw));
         }
-        let hw = self.bin(b, out, i, op, T_I64, h, s);
-        let cross = self.bin(b, out, i, O_SHL, T_I64, self.bin(b, out, i, O_SHL, T_I64, h, one), r);
-        let lw = self.bin(b, out, i, O_OR, T_I64, self.bin(b, out, i, O_LSHR, T_I64, l, s), cross);
+        let hw = rb::bin(b, out, i, op, T_I64, h, s);
+        let cross = rb::bin(b, out, i, O_SHL, T_I64, rb::bin(b, out, i, O_SHL, T_I64, h, one), r);
+        let lw = rb::bin(b, out, i, O_OR, T_I64, rb::bin(b, out, i, O_LSHR, T_I64, l, s), cross);
         let fill = if op == O_ASHR {
-            self.bin(b, out, i, O_ASHR, T_I64, h, self.k64(b, out, i, 63))
+            rb::bin(b, out, i, O_ASHR, T_I64, h, rb::iconst(b, out, i, T_I64, 63))
         } else {
-            self.k64(b, out, i, 0)
+            rb::iconst(b, out, i, T_I64, 0)
         };
         return (self.sel(b, out, i, T_I64, big, hw, lw), self.sel(b, out, i, T_I64, big, fill, hw));
     }

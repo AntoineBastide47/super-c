@@ -1,13 +1,37 @@
-// Byte helpers the linkers share: whole-file reads and writes, little-endian fields, LEB128.
+// Shared linker core: file I/O, binary helpers, symbol table, GC worklist, ICF, parallel relocs.
 import std::platform::fs;
 import codegen::obj as ob;
 import utils::par as par;
+import utils::names as nm;
+import ast::ast as ast;
 import std::spec::arith as arith;
+
+pub(package) const NONE: u32 = 0xFFFFFFFF;
+pub(package) const G_UNDEF: u8 = 0;
+pub(package) const G_DEF: u8 = 1;
+pub(package) const G_IMPORT: u8 = 2;
+pub(package) const G_COMMON: u8 = 3;
+pub(package) const G_SYNTH: u8 = 4;
+pub(package) const LIB_NONE: u8 = 0;
+pub(package) const LIB_SHARED: u8 = 1;
+pub(package) const LIB_ARCHIVE: u8 = 2;
+pub(package) const DEF_SKIP: u8 = 0;
+pub(package) const DEF_TAKE: u8 = 1;
+pub(package) const DEF_DUP: u8 = 2;
 
 /// The bytes of file `path`, None when it cannot be read in full.
 pub(package) fn read(path: str) Option<Vector<u8>> {
     let mut b = Vector::<u8>::new();
     if !read_append(path, &mut b) {
+        return None;
+    }
+    return Some(b);
+}
+
+/// The bytes of file `path`, None with `"cannot read '...'"` in `err` on failure.
+pub(package) fn read_err(path: str, err: &mut String) Option<Vector<u8>> {
+    let mut b = Vector::<u8>::new();
+    if !read_input(path, &mut b, err) {
         return None;
     }
     return Some(b);
@@ -79,6 +103,15 @@ pub(package) fn take_held(mem: *mut Mem, path: str, blob: &mut Vector<u8>) bool 
     }
 }
 
+/// Write `bytes` to `path` with mode 0o755, formatting `"cannot write '...'"` into `err` on failure.
+pub(package) fn write_out(path: str, bytes: []u8, err: &mut String) bool {
+    if !write(path, bytes, 0o755) {
+        err.format_into("cannot write '{}'", path);
+        return false;
+    }
+    return true;
+}
+
 /// Write `bytes` to a new file `path` with permission bits `mode`: any file there is removed first, so a
 /// running or code-signed copy keeps its own bytes. False when a step fails.
 pub(package) fn write(path: str, bytes: []u8, mode: u32) bool {
@@ -127,6 +160,184 @@ pub(package) const fn p32(b: &mut Vector<u8>, at: usize, v: u32) {
 pub(package) const fn p64(b: &mut Vector<u8>, at: usize, v: u64) {
     p32(b, at, v as u32);
     p32(b, at + 4, (v >> 32) as u32);
+}
+
+pub(package) const fn p32s(b: &mut Vector<u8>, at: usize, ws: []u32) {
+    for i in 0..ws.len() {
+        p32(b, at + 4 * i, ws[i]);
+    }
+}
+
+pub(package) const fn p64s(b: &mut Vector<u8>, at: usize, ws: []u64) {
+    for i in 0..ws.len() {
+        p64(b, at + 8 * i, ws[i]);
+    }
+}
+
+pub(package) fn w16s(o: &mut Vector<u8>, ws: []u32) {
+    for w in ws {
+        ob::w16(o, w);
+    }
+}
+
+pub(package) fn w32s(o: &mut Vector<u8>, ws: []u32) {
+    for w in ws {
+        ob::w32(o, w);
+    }
+}
+
+pub(package) fn w64s(o: &mut Vector<u8>, ws: []u64) {
+    for w in ws {
+        ob::w64(o, w);
+    }
+}
+
+pub(package) fn w32s_be(o: &mut Vector<u8>, ws: []u32) {
+    for w in ws {
+        ob::w32be(o, w);
+    }
+}
+
+pub(package) fn w64s_be(o: &mut Vector<u8>, ws: []u64) {
+    for w in ws {
+        w32s_be(o, [(w >> 32) as u32, w as u32]);
+    }
+}
+
+pub(package) fn pad_align(o: &mut Vector<u8>, a: u64) {
+    ob::pad(o, align_up(o.len() as u64, a));
+}
+
+pub(package) const fn put_str_at(img: &mut Vector<u8>, at: usize, s: str) {
+    for i in 0..s.len() {
+        img[at + i] = s.byte_at(i);
+    }
+}
+
+pub(package) const fn fill(img: &mut Vector<u8>, at: usize, len: usize, v: u8) {
+    for i in at..at + len {
+        img[i] = v;
+    }
+}
+
+pub(package) const fn fits(v: i64, bits: u32) bool {
+    return v >= -(1i64 << (bits - 1) as i64) && v < 1i64 << (bits - 1) as i64;
+}
+
+pub(package) const fn a64_page_delta(target: u64, pc: u64) i64 {
+    return (target & ~0xFFFu64).wrapping_sub(pc & ~0xFFFu64) as i64 >> 12;
+}
+
+pub(package) const fn a64_adrp(insn: u32, delta: i64) u32 {
+    let imm = delta as u32;
+    return insn & 0x9F00001F | (imm & 3) << 29 | (imm >> 2 & 0x7FFFF) << 5;
+}
+
+pub(package) const fn a64_lo12(insn: u32, target: u64, sh: u32) u32 {
+    return insn & 0xFFC003FF | (target & 0xFFF) as u32 >> sh << 10;
+}
+
+pub(package) const fn a64_branch26(insn: u32, delta: i64) u32 {
+    return insn & 0xFC000000 | (delta >> 2) as u32 & 0x3FFFFFF;
+}
+
+pub(package) const fn hash_str(seed: u64, s: str) u64 {
+    let mut h = seed.wrapping_mul(0x9E3779B97F4A7C15);
+    for c in s.bytes() {
+        h = (h ^ c as u64).wrapping_mul(0x100000001B3);
+    }
+    return h;
+}
+
+pub(package) const fn parse_dec(s: str) Option<u64> {
+    if s.len() == 0 {
+        return None;
+    }
+    let mut v: u64 = 0;
+    for i in 0..s.len() {
+        let c = s.byte_at(i);
+        if c < b'0' || c > b'9' {
+            return None;
+        }
+        v = v * 10 + (c - b'0') as u64;
+    }
+    return Some(v);
+}
+
+/// Locate the arm64 slice of a Mach-O universal binary (`0xCAFEBABE`), or `(true, 0, b.len())` if not fat.
+pub(package) const fn fat_arm64(b: []u8) (bool, usize, usize) {
+    if b.len() < 8 || be32(b, 0) != 0xCAFEBABE {
+        return (true, 0, b.len());
+    }
+    let n = be32(b, 4) as usize;
+    for i in 0..n {
+        let e = 8 + 20 * i;
+        if e + 20 > b.len() {
+            return (false, 0, 0);
+        }
+        let off = be32(b, e + 8) as usize;
+        let size = be32(b, e + 12) as usize;
+        if be32(b, e) == 0x0100000C && off + size <= b.len() {
+            return (true, off, size);
+        }
+    }
+    return (false, 0, 0);
+}
+
+/// Reorder `items` in place by ascending `keys` (low 32 bits = old index), returning `old -> new`.
+pub(package) fn sort_reorder<T: Copy>(items: &mut Vector<T>, keys: &mut Vector<u64>) Vector<u32> {
+    keys.sort();
+    let n = items.len();
+    let mut newix = Vector::<u32>::new();
+    newix.resize_default(n);
+    let mut sorted = Vector::<T>::with_capacity(n);
+    for i in 0..n {
+        let old = (keys[i] & 0xFFFFFFFF) as usize;
+        newix[old] = i as u32;
+        sorted.push(items[old]);
+    }
+    *items = sorted;
+    return newix;
+}
+
+/// First index in `lo..hi` where `pred(i)` is false.
+pub(package) const fn bsearch<F: fn(usize) bool>(mut lo: usize, mut hi: usize, pred: F) usize {
+    while lo < hi {
+        let mid = (lo + hi) / 2;
+        if pred(mid) {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    return lo;
+}
+
+pub(package) const fn remap(o: u32, ix: &Vector<u32>) u32 {
+    if o == NONE {
+        return NONE;
+    }
+    return ix[o as usize];
+}
+
+/// Advance arm64 code section placement with `keep_pad`, updating `moved` and returning the new offset.
+pub(package) const fn keep_pad_step(
+    b: []u8,
+    off: usize,
+    size: u64,
+    addr: u64,
+    align: u64,
+    line: u64,
+    is_code: bool,
+    cur_at: u64,
+    moved: &mut u64,
+) u64 {
+    let mut at = align_up(cur_at + *moved, align);
+    if is_code {
+        at += keep_pad(b[off..off + size as usize], addr + at, align.max(4), line);
+    }
+    *moved = at - cur_at;
+    return at;
 }
 
 /// An output image by its address and size: the tasks that copy and relocate input sections write
@@ -303,11 +514,7 @@ pub(package) const fn sdk_settings_version(b: []u8) u32 {
         if at + k > n {
             break;
         }
-        let mut same = true;
-        for q in 0..k {
-            same = same && b[at + q] == key.byte_at(q);
-        }
-        if !same {
+        if unsafe str::from_raw(b.as_ptr() + at, k) != key {
             continue;
         }
         // The colon and the string's quote.
@@ -327,12 +534,7 @@ pub(package) const fn sdk_settings_version(b: []u8) u32 {
                 x = x * 10 + (b[i] - b'0') as u32;
                 i += 1;
             }
-            let mask: u32 = if part == 0 {
-                0xFFFF
-            } else {
-                0xFF
-            };
-            v |= (x & mask) << 16 - 8 * part;
+            v |= (x & ast::pick(part == 0, 0xFFFFu32, 0xFFu32)) << 16 - 8 * part;
             if i >= n || b[i] != b'.' {
                 break;
             }
@@ -581,7 +783,8 @@ pub(package) fn fold(ps: &Vector<FoldPart>, rs: &Vector<FoldRel>, b: []u8) Vecto
     }
     keys.sort();
     // The first classes: the same constant parts (`fold_same`).
-    let mut nc = fold_split(&keys, &mut cls, |x: usize, y: usize| fold_same(&ps[x], &ps[y], rs, b));
+    let empty_cls: []u32 = [];
+    let mut nc = fold_group(&keys, empty_cls, &mut cls, 0, false, |x: usize, y: usize| fold_same(&ps[x], &ps[y], rs, b));
     let mut next = Vector::<u32>::new();
     next.resize_default(n);
     // Each round splits a class or ends: at most one round per part.
@@ -600,10 +803,15 @@ pub(package) fn fold(ps: &Vector<FoldPart>, rs: &Vector<FoldRel>, b: []u8) Vecto
         }
         keys.sort();
         // A class keeps its id when no part of it moves; a split gives the moved parts new ones.
-        for i in 0..n {
-            next[i] = cls[i];
-        }
-        let m = fold_refine(&keys, &cls, &mut next, nc, |x: usize, y: usize| fold_targets(&ps[x], &ps[y], rs, &cls));
+        next[0..n].copy_from_slice(&cls);
+        let m = fold_group(
+            &keys,
+            &cls,
+            &mut next,
+            nc,
+            true,
+            |x: usize, y: usize| fold_targets(&ps[x], &ps[y], rs, &cls),
+        );
         let done = m == nc;
         let t = replace(&mut cls, Vector::<u32>::new());
         cls = replace(&mut next, t);
@@ -630,52 +838,22 @@ pub(package) fn fold(ps: &Vector<FoldPart>, rs: &Vector<FoldRel>, b: []u8) Vecto
     return out;
 }
 
-// Class ids into `cls` for the parts `keys` lists sorted (`hash << 32 | part`): a part takes the class of the
-// first earlier part of its run of equal hashes that `same` holds for, else a new one. The class count.
-fn fold_split<F: fn(usize, usize) bool>(keys: &Vector<u128>, cls: &mut Vector<u32>, same: F) u32 {
-    let mut nc: u32 = 0;
-    // The parts of the current run that started a class.
-    let mut heads = Vector::<u32>::new();
-    for k in 0..keys.len() {
-        let i = (keys[k] & 0xFFFFFFFF) as usize;
-        if k == 0 || keys[k] >> 32 != keys[k - 1] >> 32 {
-            heads.truncate(0);
-        }
-        let mut c = FOLD_NONE;
-        for q in heads.iter() {
-            if same((*q) as usize, i) {
-                c = cls[(*q) as usize];
-                break;
-            }
-        }
-        if c == FOLD_NONE {
-            c = nc;
-            nc += 1;
-            heads.push(i as u32);
-        }
-        cls[i] = c;
-    }
-    return nc;
-}
-
-// One round of the refinement: the parts `keys` lists sorted (`old class << 96 | hash << 32 | part`, the
-// parts that depend on others) split their old classes `cls` into `next`, which holds the old ones. The
-// first group of an old class keeps its id, each other group takes a new one past `nc`. The class count.
-fn fold_refine<F: fn(usize, usize) bool>(
+// Group sorted `keys` (`[old << 96 |] hash << 32 | part`) into classes in `out` (`refine`: keep first
+// group's old class from `cls`, else allocate fresh ids from `nc0`). Returns the class count.
+fn fold_group<F: fn(usize, usize) bool>(
     keys: &Vector<u128>,
-    cls: &Vector<u32>,
-    next: &mut Vector<u32>,
+    cls: []u32,
+    out: &mut Vector<u32>,
     nc0: u32,
+    refine: bool,
     same: F,
 ) u32 {
     let mut nc = nc0;
-    // The parts of the current run of one old class and hash that started a group, and the groups' ids.
     let mut heads = Vector::<u32>::new();
-    // Whether the current old class gave out its id yet.
     let mut kept = false;
     for k in 0..keys.len() {
         let i = (keys[k] & 0xFFFFFFFF) as usize;
-        if k == 0 || keys[k] >> 96 != keys[k - 1] >> 96 {
+        if refine && (k == 0 || keys[k] >> 96 != keys[k - 1] >> 96) {
             kept = false;
         }
         if k == 0 || keys[k] >> 32 != keys[k - 1] >> 32 {
@@ -684,21 +862,21 @@ fn fold_refine<F: fn(usize, usize) bool>(
         let mut c = FOLD_NONE;
         for q in heads.iter() {
             if same((*q) as usize, i) {
-                c = next[(*q) as usize];
+                c = out[(*q) as usize];
                 break;
             }
         }
         if c == FOLD_NONE {
-            if kept {
-                c = nc;
-                nc += 1;
-            } else {
+            if refine && !kept {
                 c = cls[i];
                 kept = true;
+            } else {
+                c = nc;
+                nc += 1;
             }
             heads.push(i as u32);
         }
-        next[i] = c;
+        out[i] = c;
     }
     return nc;
 }
@@ -1090,20 +1268,25 @@ fn rel_chunk_run<L, R>(ctx: *mut void, c: usize) {
     }
 }
 
-/// Apply per-section relocation callback `f` in parallel chunks weighted by `w`, merging per-chunk
-/// outputs into `out` in section order. Fails on the first chunk error in section order.
+/// Apply per-section relocation callback `f` across `0..n` in parallel chunks weighted by `weight`,
+/// merging per-chunk outputs into `out` in section order. Fails on the first chunk error in section order.
 pub(package) fn run_relocs<L, R: Copy>(
     l: &L,
     b: []u8,
     img: &mut Vector<u8>,
-    w: &Vector<u64>,
+    n: usize,
+    weight: fn(&L, usize) u64,
     jobs: u32,
     f: fn(&L, []u8, Img, usize, &mut Vector<R>, &mut String) bool,
     out: &mut Vector<R>,
     err: &mut String,
 ) bool {
+    let mut w = Vector::<u64>::with_capacity(n);
+    for s in 0..n {
+        w.push(weight(l, s));
+    }
     let mut ends = Vector::<u32>::new();
-    chunk_ends(w, &mut ends);
+    chunk_ends(&w, &mut ends);
     let mut chunks = Vector::<RelChunk<R>>::with_capacity(ends.len());
     for c in 0..ends.len() {
         chunks.push(
@@ -1131,4 +1314,196 @@ pub(package) fn run_relocs<L, R: Copy>(
         }
     }
     return true;
+}
+
+/// Format-specific hooks for identical code folding (`run_fold`).
+pub(package) interface FoldHost {
+    /// Emit relocations of shared candidate `s` into `rs`, using 1-based candidate index `ci`.
+    fn fold_rels(self: &mut Self, b: []u8, s: u32, ci: &Vector<u32>, rs: &mut Vector<FoldRel>);
+    /// Fold item `from` into canonical item `into`.
+    fn fold_apply(self: &mut Self, from: u32, into: u32);
+}
+
+/// Run safe identical code folding over candidate `all` (each `r0` its item index in `0..n`).
+pub(package) fn run_fold<H: FoldHost>(h: &mut H, all: &mut Vector<FoldPart>, b: []u8, n: usize, jobs: u32) {
+    if all.len() < 2 {
+        return;
+    }
+    fold_hashes(all, b, jobs);
+    let mut hs = Vector::<u128>::with_capacity(all.len());
+    for i in 0..all.len() {
+        hs.push(all[i].hash as u128 << 32 | i as u64);
+    }
+    hs.sort();
+    let mut shared = Vector::<bool>::new();
+    shared.resize_default(all.len());
+    for k in 0..hs.len() {
+        if k > 0 && hs[k] >> 32 == hs[k - 1] >> 32 || k + 1 < hs.len() && hs[k] >> 32 == hs[k + 1] >> 32 {
+            shared[(hs[k] & 0xFFFFFFFF) as usize] = true;
+        }
+    }
+    let mut ci = Vector::<u32>::new();
+    ci.resize_default(n);
+    let mut ps = Vector::<FoldPart>::new();
+    let mut idx = Vector::<u32>::new();
+    for i in 0..all.len() {
+        if shared[i] {
+            let s = all[i].r0;
+            ci[s as usize] = ps.len() as u32 + 1;
+            idx.push(s);
+            ps.push(all[i]);
+        }
+    }
+    if ps.len() < 2 {
+        return;
+    }
+    let mut rs = Vector::<FoldRel>::new();
+    for i in 0..ps.len() {
+        let r0 = rs.len() as u32;
+        h.fold_rels(b, idx[i], &ci, &mut rs);
+        let pi = ps.index_mut(i);
+        pi.r0 = r0;
+        pi.rn = rs.len() as u32 - r0;
+    }
+    let into = fold(&ps, &rs, b);
+    for i in 0..into.len() {
+        if into[i] != FOLD_NONE {
+            h.fold_apply(idx[i], idx[into[i] as usize]);
+        }
+    }
+}
+
+// ---- shared global symbol table -------------------------------------------------------------------------
+
+/// A linker's global symbol entry, default-initialized for a name id.
+pub(package) interface LinkGlobal: Copy {
+    fn blank(id: u32) Self;
+}
+
+/// Shared interned global symbol table: name pool, name-id -> 1-based global map, and global entries.
+pub(package) struct SymTab<G: LinkGlobal> {
+    pub(package) names: nm::Names,
+    pub(package) glob: Vector<u32>,
+    pub(package) gs: Vector<G>,
+}
+
+extend<G: LinkGlobal> SymTab<G> {
+    pub(package) fn new() SymTab<G> {
+        return SymTab::<G> {
+            names: nm::Names::with_capacity(1 << 20, 1 << 14),
+            glob: Vector::<u32>::new(),
+            gs: Vector::<G>::new(),
+        };
+    }
+
+    /// Global index for interned name `id`, creating an undefined entry when new.
+    pub(package) fn get(self: &mut Self, id: u32) u32 {
+        if self.glob.len() <= id as usize {
+            self.glob.resize_default(id as usize + 1);
+        }
+        if self.glob[id as usize] == 0 {
+            self.gs.push(G::blank(id));
+            self.glob[id as usize] = self.gs.len() as u32;
+        }
+        return self.glob[id as usize] - 1;
+    }
+
+    /// Intern `s` and return its global index.
+    pub(package) fn intern(self: &mut Self, s: str) u32 {
+        let id = self.names.intern(s);
+        return self.get(id);
+    }
+
+    /// Global index of `s` when already present, else NONE.
+    pub(package) const fn find(self: &Self, s: str) u32 {
+        let id = self.names.find(s);
+        if id < 0 || id as usize >= self.glob.len() || self.glob[id as usize] == 0 {
+            return NONE;
+        }
+        return self.glob[id as usize] - 1;
+    }
+
+    pub(package) const fn of(self: &Self, id: u32) u32 {
+        return self.glob[id as usize] - 1;
+    }
+
+    pub(package) const fn spell(self: &Self, id: u32) str {
+        return self.names.spell(id);
+    }
+}
+
+/// Resolution outcome for an incoming definition against an existing global of `kind`.
+pub(package) const fn check_def(kind: u8, inc_weak: bool, prev_weak: bool) u8 {
+    if kind != G_DEF {
+        return DEF_TAKE;
+    }
+    if inc_weak {
+        return DEF_SKIP;
+    }
+    return ast::pick(prev_weak, DEF_TAKE, DEF_DUP);
+}
+
+/// Record a duplicate symbol diagnostic in `err` and return false.
+pub(package) fn dup_err(err: &mut String, name: str, prev: str, cur: str) bool {
+    err.format_into("duplicate symbol '{}' in '{}' and '{}'", name, prev, cur);
+    return false;
+}
+
+// ---- shared section garbage collection ------------------------------------------------------------------
+
+/// Reachability worklist and safe-ICF address-taken flags shared by all linkers.
+pub(package) struct Gc {
+    pub(package) live: Vector<bool>,
+    pub(package) work: Vector<u32>,
+    pub(package) taken: Vector<u8>,
+}
+
+extend Gc {
+    pub(package) fn new(n: usize, ntaken: usize) Gc {
+        let mut live = Vector::<bool>::new();
+        live.resize_default(n);
+        let mut taken = Vector::<u8>::new();
+        if ntaken != 0 {
+            taken.resize_default(ntaken);
+        }
+        return Gc { live: live, work: Vector::<u32>::new(), taken: taken };
+    }
+
+    pub(package) fn mark(self: &mut Self, s: u32) {
+        if s != NONE && !self.live[s as usize] {
+            self.live[s as usize] = true;
+            self.work.push(s);
+        }
+    }
+
+    pub(package) const fn take(self: &mut Self, s: u32) {
+        if s != NONE && s as usize < self.taken.len() {
+            self.taken[s as usize] |= 1;
+        }
+    }
+
+    pub(package) fn root(self: &mut Self, s: u32) {
+        self.mark(s);
+        self.take(s);
+    }
+}
+
+/// Format-specific hooks for reachability garbage collection (`run_gc`).
+pub(package) interface GcHost {
+    /// Scan live item `s`, marking targets live and non-call targets taken.
+    fn gc_visit(self: &mut Self, b: []u8, s: u32, gc: &mut Gc);
+    /// Format-specific side edges (`SHF_LINK_ORDER`, `.eh_frame`, COMDAT assoc); false if none.
+    fn gc_extra(self: &mut Self, b: []u8, gc: &mut Gc) bool;
+}
+
+/// Drain `gc.work` to a fixed point via `h`.
+pub(package) fn run_gc<H: GcHost>(h: &mut H, b: []u8, gc: &mut Gc) {
+    loop {
+        while let Some(s) = gc.work.pop() {
+            h.gc_visit(b, s, gc);
+        }
+        if !h.gc_extra(b, gc) || gc.work.len() == 0 {
+            break;
+        }
+    }
 }

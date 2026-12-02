@@ -6,15 +6,15 @@ import link::util as lu;
 import target::native as nat;
 import utils::names as nm;
 import codegen::obj as ob;
+import ast::ast as ast;
 
 /// Archive the objects `objs` (object format `fmt`, `target::native::OBJ_*`) into `out`. False with the reason in `err` when it fails.
 pub(package) fn archive(fmt: u8, out: str, objs: &Vector<String>, err: &mut String) bool {
     let mut data = Vector::<Vector<u8>>::new();
     let mut syms = Vector::<(String, u32)>::new(); // (name, member)
     for i in 0..objs.len() {
-        let d = lu::read(&objs[i]);
+        let d = lu::read_err(&objs[i], err);
         if d.is_none() {
-            err.format_into("cannot read '{}'", objs[i].as_str());
             return false;
         }
         let bytes = d.unwrap();
@@ -31,6 +31,7 @@ pub(package) fn archive(fmt: u8, out: str, objs: &Vector<String>, err: &mut Stri
         data.push(bytes);
     }
     let mut a = Vector::<u8>::new();
+    a.extend_from_slice([0x21u8, 0x3C, 0x61, 0x72, 0x63, 0x68, 0x3E, 0x0A]); // "!<arch>\n"
     if fmt == nat::OBJ_MACHO {
         bsd(objs, &data, &mut syms, &mut a);
     } else {
@@ -65,13 +66,7 @@ pub(package) fn read<'a>(
     err: &mut String,
 ) bool {
     if b.len() < 8 || lu::cstr(b[0..8], 0) != "!<arch>\n" {
-        err.push_str(
-            if b.len() >= 8 && lu::cstr(b[0..8], 0) == "!<thin>\n" {
-                "a thin archive"
-            } else {
-                "not an archive"
-            },
-        );
+        err.push_str(ast::pick(b.len() >= 8 && lu::cstr(b[0..8], 0) == "!<thin>\n", "a thin archive", "not an archive"));
         return false;
     }
     let mut longs: usize = 0; // the `//` member's data
@@ -104,13 +99,7 @@ pub(package) fn read<'a>(
         let mut special = false;
         if field[0] == b'#' && field[1] == b'1' && field[2] == b'/' {
             // BSD: the name's length, the name first in the data.
-            let mut n: usize = 0;
-            for k in 3..16usize {
-                let d = field[k];
-                if d >= b'0' && d <= b'9' {
-                    n = n * 10 + (d - b'0') as usize;
-                }
-            }
+            let n = dec_digits(field[3..16]);
             if n > size {
                 err.format_into("a malformed member name at byte {}", h);
                 return false;
@@ -122,13 +111,7 @@ pub(package) fn read<'a>(
         } else if field[0] == b'/' {
             if field[1] >= b'0' && field[1] <= b'9' {
                 // System V: an offset into the long-name table, the name ending in `/\n` (GNU) or NUL.
-                let mut off: usize = 0;
-                for k in 1..16usize {
-                    let d = field[k];
-                    if d >= b'0' && d <= b'9' {
-                        off = off * 10 + (d - b'0') as usize;
-                    }
-                }
+                let off = dec_digits(field[1..16]);
                 if off >= nlongs {
                     err.format_into("a long member name outside the name table at byte {}", h);
                     return false;
@@ -200,9 +183,8 @@ extend Archives {
 
     /// Add archive `path` (object format `fmt`). False with the reason in `err` when it cannot be read.
     pub(package) fn add(self: &mut Self, fmt: u8, path: str, err: &mut String) bool {
-        let d = lu::read(path);
+        let d = lu::read_err(path, err);
         if d.is_none() {
-            err.format_into("cannot read '{}'", path);
             return false;
         }
         let mut bytes = d.unwrap();
@@ -285,6 +267,34 @@ pub(package) interface Members {
     /// Enter member `name`, the bytes of `blob` from `at` on; false, with the error, when it does not
     /// parse or clashes.
     fn enter_member(self: &mut Self, name: str, at: usize, blob: &mut Vector<u8>) bool;
+    /// Error buffer for input loading.
+    fn err_mut(self: &mut Self) &mut String;
+}
+
+/// Load positional inputs `objs` (archives into `ars`, objects into `blob` + `parse`), reading held
+/// in-memory objects from `mem` first.
+pub(package) fn load_inputs<M: Members>(
+    l: &mut M,
+    ars: &mut Archives,
+    fmt: u8,
+    objs: &Vector<String>,
+    mem: *mut lu::Mem,
+    blob: &mut Vector<u8>,
+    parse: fn(&mut M, str, usize, &Vector<u8>) bool,
+) bool {
+    for i in 0..objs.len() {
+        let p = objs[i].as_str();
+        let at = blob.len();
+        let held = lu::take_held(mem, p, blob);
+        if !held && is_archive(p) {
+            if !ars.add(fmt, p, l.err_mut()) {
+                return false;
+            }
+        } else if !held && !lu::read_input(p, blob, l.err_mut()) || !parse(l, p, at, blob) {
+            return false;
+        }
+    }
+    return true;
 }
 
 /// Take into `l` each member of `ars` that defines a global `l` wants, its bytes appended to `blob`, until
@@ -321,28 +331,28 @@ pub(package) fn take_members<L: Members>(l: &mut L, ars: &mut Archives, blob: &m
     return true;
 }
 
-// A Mach-O universal file (big-endian `fat_header`, then a `fat_arch` per slice) becomes its arm64
-// slice; any other file stays. False when a universal file has no arm64 slice.
+const fn dec_digits(b: []u8) usize {
+    let mut n: usize = 0;
+    for d in b {
+        if d >= b'0' && d <= b'9' {
+            n = n * 10 + (d - b'0') as usize;
+        }
+    }
+    return n;
+}
+
+// A Mach-O universal file becomes its arm64 slice; any other file stays. False if no arm64 slice.
 fn arm64_slice(b: &mut Vector<u8>) bool {
-    if b.len() < 8 || lu::be32(b.as_slice(), 0) != 0xCAFEBABE {
-        return true;
+    let (ok, off, size) = lu::fat_arm64(b.as_slice());
+    if !ok {
+        return false;
     }
-    let n = lu::be32(b.as_slice(), 4) as usize;
-    for i in 0..n {
-        let e = 8 + 20 * i;
-        if e + 20 > b.len() {
-            return false;
-        }
-        let off = lu::be32(b.as_slice(), e + 8) as usize;
-        let size = lu::be32(b.as_slice(), e + 12) as usize;
-        if lu::be32(b.as_slice(), e) == 0x0100000C && off + size <= b.len() {
-            let mut s = Vector::<u8>::with_capacity(size);
-            s.extend_from_slice(b.as_slice()[off..off + size]);
-            *b = s;
-            return true;
-        }
+    if off != 0 || size != b.len() {
+        let mut s = Vector::<u8>::with_capacity(size);
+        s.extend_from_slice(b.as_slice()[off..off + size]);
+        *b = s;
     }
-    return false;
+    return true;
 }
 
 /// Whether input `path` names a static library: `.a`, or `.lib` on Windows.
@@ -353,13 +363,15 @@ pub(package) const fn is_archive(path: str) bool {
 // A member header: the name field, then the fixed fields, the size, the terminator.
 fn header(a: &mut Vector<u8>, name: str, size: u64) {
     field(a, name, 16);
-    field(a, "0", 12);
-    field(a, "0", 6);
-    field(a, "0", 6);
-    field(a, "644", 8);
+    field(a, "0           0     0     644", 32);
     field(a, format("{}", size).as_str(), 10);
-    a.push(b'`');
-    a.push(b'\n');
+    a.extend_from_slice([b'`', b'\n']);
+}
+
+fn pad2(a: &mut Vector<u8>) {
+    if a.len() % 2 != 0 {
+        a.push(b'\n');
+    }
 }
 
 fn field(a: &mut Vector<u8>, s: str, n: usize) {
@@ -393,11 +405,10 @@ fn sysv(objs: &Vector<String>, data: &Vector<Vector<u8>>, syms: &Vector<(String,
             names.push(format("{}/", b));
         } else {
             names.push(format("/{}", longs.len()));
-            for q in 0..b.len() {
-                longs.push(b.byte_at(q));
+            for c in b.bytes() {
+                longs.push(c);
             }
-            longs.push(b'/');
-            longs.push(b'\n');
+            longs.extend_from_slice([b'/', b'\n']);
         }
     }
     let mut strsz: u64 = 0;
@@ -414,7 +425,6 @@ fn sysv(objs: &Vector<String>, data: &Vector<Vector<u8>>, syms: &Vector<(String,
         offs.push(at as u32);
         at += 60 + lu::align_up(data.at(i).len() as u64, 2);
     }
-    a.extend_from_slice([0x21u8, 0x3C, 0x61, 0x72, 0x63, 0x68, 0x3E, 0x0A]); // "!<arch>\n"
     header(a, "/", idx);
     ob::w32be(a, syms.len() as u32);
     for k in 0..syms.len() {
@@ -423,22 +433,16 @@ fn sysv(objs: &Vector<String>, data: &Vector<Vector<u8>>, syms: &Vector<(String,
     for k in 0..syms.len() {
         let _ = ob::put_str(a, &syms[k].0);
     }
-    if a.len() % 2 != 0 {
-        a.push(b'\n');
-    }
+    pad2(a);
     if longs.len() != 0 {
         header(a, "//", longs.len() as u64);
         a.extend_from_slice(&longs);
-        if a.len() % 2 != 0 {
-            a.push(b'\n');
-        }
+        pad2(a);
     }
     for i in 0..data.len() {
         header(a, &names[i], data.at(i).len() as u64);
         a.extend_from_slice(data.at(i).as_slice());
-        if a.len() % 2 != 0 {
-            a.push(b'\n');
-        }
+        pad2(a);
     }
 }
 
@@ -457,9 +461,7 @@ fn bsd(objs: &Vector<String>, data: &Vector<Vector<u8>>, syms: &mut Vector<(Stri
     for k in 0..syms.len() {
         strx.push(ob::put_str(&mut strs, &syms[k].0));
     }
-    while strs.len() % 8 != 0 {
-        strs.push(0);
-    }
+    lu::pad_align(&mut strs, 8);
     let symdef = "__.SYMDEF SORTED";
     let sym_body = 4 + 8 * syms.len() as u64 + 4 + strs.len() as u64;
     let nl0 = bsd_name_len(8, symdef);
@@ -472,36 +474,22 @@ fn bsd(objs: &Vector<String>, data: &Vector<Vector<u8>>, syms: &mut Vector<(Stri
         nls.push(nl);
         at += 60 + nl + lu::align_up(data.at(i).len() as u64, 8);
     }
-    a.extend_from_slice([0x21u8, 0x3C, 0x61, 0x72, 0x63, 0x68, 0x3E, 0x0A]); // "!<arch>\n"
     header(a, format("#1/{}", nl0).as_str(), nl0 + sym_body);
-    name_field(a, symdef, nl0);
+    ob::put_padded(a, symdef, nl0 as usize);
     ob::w32(a, 8 * syms.len() as u32);
     for k in 0..syms.len() {
-        ob::w32(a, strx[k]);
-        ob::w32(a, offs[syms[k].1 as usize]);
+        lu::w32s(a, [strx[k], offs[syms[k].1 as usize]]);
     }
     ob::w32(a, strs.len() as u32);
     a.extend_from_slice(&strs);
     for i in 0..data.len() {
         let len = lu::align_up(data.at(i).len() as u64, 8);
         header(a, format("#1/{}", nls[i]).as_str(), nls[i] + len);
-        name_field(a, base(&objs[i]), nls[i]);
+        ob::put_padded(a, base(&objs[i]), nls[i] as usize);
         a.extend_from_slice(data.at(i).as_slice());
         while a.len() % 8 != 0 {
             a.push(b'\n');
         }
-    }
-}
-
-fn name_field(a: &mut Vector<u8>, name: str, n: u64) {
-    for i in 0..n as usize {
-        a.push(
-            if i < name.len() {
-                name.byte_at(i)
-            } else {
-                0u8
-            },
-        );
     }
 }
 
@@ -572,8 +560,6 @@ fn elf_syms<'a>(b: Slice<'a, u8>, out: &mut Vector<str<'a>>) bool {
     return true;
 }
 
-// An import library's members (a short import object, or binutils' `.idata$` sections) are no objects:
-// the import library stands for its DLL. A weak external defines its name (its default stands in).
 // Whether COFF archive member `b` is an import: a short import object (signatures 0 and 0xFFFF), or an
 // x86-64 object with an `.idata$` section.
 const fn coff_import(b: Slice<u8>) bool {
@@ -583,8 +569,7 @@ const fn coff_import(b: Slice<u8>) bool {
     if b.len() < 20 || lu::r16(b, 0) != 0x8664 {
         return false;
     }
-    let nsec = lu::r16(b, 2) as usize;
-    for k in 0..nsec {
+    for k in 0..lu::r16(b, 2) as usize {
         let h = 20 + 40 * k;
         if h + 40 <= b.len() && lu::cstr(b[h..h + 8], 0).starts_with(".idata$") {
             return true;
@@ -594,15 +579,8 @@ const fn coff_import(b: Slice<u8>) bool {
 }
 
 fn coff_syms<'a>(b: Slice<'a, u8>, out: &mut Vector<str<'a>>) bool {
-    if b.len() < 20 || lu::r16(b, 0) != 0x8664 {
+    if b.len() < 20 || lu::r16(b, 0) != 0x8664 || 20 + 40 * lu::r16(b, 2) as usize > b.len() || coff_import(b) {
         return false;
-    }
-    let nsec = lu::r16(b, 2) as usize;
-    for k in 0..nsec {
-        let h = 20 + 40 * k;
-        if h + 40 > b.len() || lu::cstr(b[h..h + 8], 0).starts_with(".idata$") {
-            return false;
-        }
     }
     let symtab = lu::r32(b, 8) as usize;
     let nsym = lu::r32(b, 12) as usize;
@@ -617,11 +595,7 @@ fn coff_syms<'a>(b: Slice<'a, u8>, out: &mut Vector<str<'a>>) bool {
             if lu::r32(b, e) == 0 {
                 out.push(lu::cstr(b, strtab + lu::r32(b, e + 4) as usize));
             } else {
-                let mut n: usize = 0;
-                while n < 8 && b[e + n] != 0 {
-                    n += 1;
-                }
-                out.push(unsafe str::from_raw(b.as_ptr() + e, n));
+                out.push(lu::cstr(b[e..e + 8], 0));
             }
         }
         k += 1 + b[e + 17] as usize;

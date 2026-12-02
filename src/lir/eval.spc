@@ -7,6 +7,7 @@
 // here alike; any other extern call ends the run as FFI. Steps, memory and call depth are budgeted.
 import std::spec::arith as arith;
 import lir::ir as *;
+import lir::ir as ir;
 import lir::print as lprint;
 import ir::interp as iri;
 import ast::ast as ast;
@@ -84,7 +85,7 @@ pub(package) struct Eval {
     frames: Vector<Frame>,
     words: Vector<Words>, // per body, built on first call
     sym_obj: Vector<u32>, // per symbol, its object, 0 before its first address
-    icode: Vector<u8>, // per symbol, the routine the evaluator models (`IC_*`), IC_NONE for none
+    icode: Vector<u8>, // per symbol, the routine the evaluator models (`IC_*`), Ic::NONE for none
     vargs: Vector<u64>,
     vatys: Vector<u8>,
     tmp: Vector<u64>,
@@ -141,7 +142,7 @@ extend Eval {
                 if pkg.syms[i].kind == SK_FUNC {
                     icode_of(pkg.spell(pkg.syms[i].name))
                 } else {
-                    IC_NONE
+                    Ic::NONE
                 },
             );
         }
@@ -489,9 +490,7 @@ extend Eval {
         if op == O_VINSERT {
             let wa = self.word(&f, b, t.a);
             let x = self.val(&f, b, t.b);
-            for k in 0..value_words(t.ty, ptr) {
-                self.vals[(dst + k) as usize] = self.vals[(wa + k) as usize];
-            }
+            self.copy_words(dst, wa, value_words(t.ty, ptr));
             set_lane(&mut self.vals, dst, t.aux, type_bits(lane_type(t.ty), ptr), x);
             return true;
         }
@@ -500,11 +499,7 @@ extend Eval {
             let n = lanes(t.ty);
             let wa = self.word(&f, b, t.a);
             let wb = self.word(&f, b, t.b);
-            let h = if op == O_VZIPHI {
-                n / 2
-            } else {
-                0
-            };
+            let h = ast::pick(op == O_VZIPHI, n / 2, 0u32);
             for k in 0..n / 2 {
                 let x = get_lane(&self.vals, wa, h + k, lb);
                 let y = get_lane(&self.vals, wb, h + k, lb);
@@ -529,41 +524,33 @@ extend Eval {
             }
             return true;
         }
-        if op == O_VSUMW {
+        if op == O_VSUMW || op == O_VDOT {
             let lb = type_bits(lane_type(t.ty), ptr);
             let nb = type_bits(lane_type(b.type_of(t.b)), ptr);
             let n = lanes(t.ty);
             let g = lanes(b.type_of(t.b)) / n;
             let wa = self.word(&f, b, t.a);
             let wb = self.word(&f, b, t.b);
-            for k in 0..n {
-                let mut x = get_lane(&self.vals, wa, k, lb);
-                for j in 0..g {
-                    x = x.wrapping_add(get_lane(&self.vals, wb, k * g + j, nb));
-                }
-                set_lane(&mut self.vals, dst, k, lb, x);
-            }
-            return true;
-        }
-        if op == O_VDOT {
-            let lb = type_bits(lane_type(t.ty), ptr);
-            let nb = type_bits(lane_type(b.type_of(t.b)), ptr);
-            let n = lanes(t.ty);
-            let g = lanes(b.type_of(t.b)) / n;
-            let wa = self.word(&f, b, t.a);
-            let wb = self.word(&f, b, t.b);
-            let wc = self.word(&f, b, t.c);
+            let wc = if op == O_VDOT {
+                self.word(&f, b, t.c)
+            } else {
+                0u32
+            };
             for k in 0..n {
                 let mut x = get_lane(&self.vals, wa, k, lb);
                 for j in 0..g {
                     let y = get_lane(&self.vals, wb, k * g + j, nb);
-                    let z = get_lane(&self.vals, wc, k * g + j, nb);
-                    let p = if (t.aux & DOT_SIGNED) != 0 {
-                        sign_extend(y, nb).wrapping_mul(sign_extend(z, nb)) as u64
+                    let addend = if op == O_VSUMW {
+                        y
                     } else {
-                        y.wrapping_mul(z)
+                        let z = get_lane(&self.vals, wc, k * g + j, nb);
+                        ast::pick(
+                            (t.aux & DOT_SIGNED) != 0,
+                            sign_extend(y, nb).wrapping_mul(sign_extend(z, nb)) as u64,
+                            y.wrapping_mul(z),
+                        )
                     };
-                    x = x.wrapping_add(p);
+                    x = x.wrapping_add(addend);
                 }
                 set_lane(&mut self.vals, dst, k, lb, x);
             }
@@ -578,11 +565,7 @@ extend Eval {
             for k in 0..lanes(t.ty) {
                 let x = get_lane(&self.vals, wa, h + k, nb);
                 let y = get_lane(&self.vals, wb, h + k, nb);
-                let p = if (t.aux & MULW_SIGNED) != 0 {
-                    (sign_extend(x, nb) * sign_extend(y, nb)) as u64
-                } else {
-                    x * y
-                };
+                let p = ast::pick((t.aux & MULW_SIGNED) != 0, (sign_extend(x, nb) * sign_extend(y, nb)) as u64, x * y);
                 set_lane(&mut self.vals, dst, k, lb, p);
             }
             return true;
@@ -701,11 +684,7 @@ extend Eval {
             return self.convert(&f, b, t, dst);
         }
         if op == O_SECRET || op == O_PUBLIC {
-            // The operand's words unchanged.
-            let w = self.word(&f, b, t.a);
-            for k in 0..value_words(t.ty, (unsafe &*self.pkg).ptr_bytes) {
-                self.vals[(dst + k) as usize] = self.vals[(w + k) as usize];
-            }
+            self.copy_words(dst, self.word(&f, b, t.a), value_words(t.ty, ptr));
             return true;
         }
         if op == O_PTRADD {
@@ -735,46 +714,31 @@ extend Eval {
             }
             let old = self.vals[dst as usize];
             let v = self.val(&f, b, t.b);
-            let r = t.aux >> 4;
-            let nv = if r == RMW_XCHG {
-                v
-            } else if r == RMW_ADD {
-                old.wrapping_add(v)
-            } else if r == RMW_SUB {
-                old.wrapping_sub(v)
-            } else if r == RMW_AND {
-                old & v
-            } else if r == RMW_OR {
-                old | v
-            } else {
-                old ^ v
+            let nv = switch t.aux >> 4 {
+                ir::RMW_XCHG => v,
+                ir::RMW_ADD => old.wrapping_add(v),
+                ir::RMW_SUB => old.wrapping_sub(v),
+                ir::RMW_AND => old & v,
+                ir::RMW_OR => old | v,
+                _ => old ^ v,
             };
-            self.tmp.truncate(0);
-            self.tmp.push(trunc_bits(nv, type_bits(t.ty, ptr)));
-            return self.store_words(p, t.ty);
+            return self.store1(p, t.ty, trunc_bits(nv, type_bits(t.ty, ptr)));
         }
         if op == O_ACAS {
             let p = self.val(&f, b, t.a);
             let ty = b.type_of(t.b);
-            let w0 = self.vals.len();
-            self.vals.push(0);
-            if !self.load(p, ty, w0 as u32) {
+            let mut old: u64 = 0;
+            if !self.load1(p, ty, &mut old) {
                 return false;
             }
-            let old = self.vals[w0];
-            self.vals.truncate(w0);
             let hit = old == self.val(&f, b, t.b);
-            if hit {
-                self.tmp.truncate(0);
-                self.tmp.push(self.val(&f, b, t.c));
-                if !self.store_words(p, ty) {
-                    return false;
-                }
+            if hit && !self.store1(p, ty, self.val(&f, b, t.c)) {
+                return false;
             }
             self.vals[dst as usize] = hit as u64;
             return true;
         }
-        if op == O_FENCE {
+        if op == O_FENCE || op == O_VAEND {
             return true;
         }
         if op == O_MEMCPY {
@@ -797,11 +761,8 @@ extend Eval {
             return true;
         }
         if op == O_SELECT {
-            let src = ast::pick(self.val(&f, b, t.a) != 0, t.b, t.c);
-            let sw = self.word(&f, b, src);
-            for k in 0..value_words(t.ty, ptr) {
-                self.vals[(dst + k) as usize] = self.vals[(sw + k) as usize];
-            }
+            let sw = self.word(&f, b, ast::pick(self.val(&f, b, t.a) != 0, t.b, t.c));
+            self.copy_words(dst, sw, value_words(t.ty, ptr));
             return true;
         }
         if op == O_RETADDR {
@@ -836,19 +797,14 @@ extend Eval {
         }
         if op == O_VASTART {
             // A va_list holds the frame's first variadic word and the next one to read.
-            self.tmp.truncate(0);
-            self.tmp.push(f.va as u64 << 32 | 0);
-            return self.store_words(self.val(&f, b, t.a), T_I64);
+            return self.store1(self.val(&f, b, t.a), T_I64, f.va as u64 << 32);
         }
         if op == O_VAARG {
             let p = self.val(&f, b, t.a);
-            let w0 = self.vals.len();
-            self.vals.push(0);
-            if !self.load(p, T_I64, w0 as u32) {
+            let mut st: u64 = 0;
+            if !self.load1(p, T_I64, &mut st) {
                 return false;
             }
-            let st = self.vals[w0];
-            self.vals.truncate(w0);
             let base = (st >> 32) as u32;
             let k = st as u32;
             let nw = value_words(t.ty, ptr);
@@ -858,12 +814,7 @@ extend Eval {
             for j in 0..nw {
                 self.vals[(dst + j) as usize] = self.vargs[(base + k + j) as usize];
             }
-            self.tmp.truncate(0);
-            self.tmp.push(base as u64 << 32 | (k + nw) as u64);
-            return self.store_words(p, T_I64);
-        }
-        if op == O_VAEND {
-            return true;
+            return self.store1(p, T_I64, base as u64 << 32 | (k + nw) as u64);
         }
         if op == O_JMP {
             return self.take(&f, b, t.a);
@@ -1097,6 +1048,42 @@ extend Eval {
         return true;
     }
 
+    const fn copy_words(self: &mut Self, dst: u32, src: u32, nw: u32) {
+        for k in 0..nw {
+            self.vals[(dst + k) as usize] = self.vals[(src + k) as usize];
+        }
+    }
+
+    fn load1(self: &mut Self, p: u64, ty: u8, out: &mut u64) bool {
+        let w0 = self.vals.len() as u32;
+        self.vals.push(0);
+        let ok = self.load(p, ty, w0);
+        *out = self.vals[w0 as usize];
+        self.vals.truncate(w0 as usize);
+        return ok;
+    }
+
+    fn store1(self: &mut Self, p: u64, ty: u8, v: u64) bool {
+        self.tmp.truncate(0);
+        self.tmp.push(v);
+        return self.store_words(p, ty);
+    }
+
+    const fn mem_get(self: &Self, heap: bool, at: u64) u8 {
+        if heap {
+            return self.heap[at as usize];
+        }
+        return self.stack[at as usize];
+    }
+
+    const fn mem_put(self: &mut Self, heap: bool, at: u64, v: u8) {
+        if heap {
+            self.heap[at as usize] = v;
+        } else {
+            self.stack[at as usize] = v;
+        }
+    }
+
     // Write the value of type `ty` in the words from `src` at `p`.
     fn store(self: &mut Self, p: u64, ty: u8, src: u32) bool {
         let nw = value_words(ty, (unsafe &*self.pkg).ptr_bytes);
@@ -1116,12 +1103,7 @@ extend Eval {
             return false;
         }
         for j in 0..n {
-            let byte = (self.tmp[(j / 8) as usize] >> j % 8 * 8) as u8;
-            if heap {
-                self.heap[(base + j) as usize] = byte;
-            } else {
-                self.stack[(base + j) as usize] = byte;
-            }
+            self.mem_put(heap, base + j, (self.tmp[(j / 8) as usize] >> j % 8 * 8) as u8);
         }
         return true;
     }
@@ -1132,11 +1114,7 @@ extend Eval {
         if !self.locate(p, 1, &mut base, &mut heap) {
             return false;
         }
-        *out = if heap {
-            self.heap[base as usize]
-        } else {
-            self.stack[base as usize]
-        };
+        *out = self.mem_get(heap, base);
         return true;
     }
 
@@ -1156,21 +1134,9 @@ extend Eval {
         // Within one arena, copy away from the overlap: forward when the destination is below the source.
         let back = sh == dh && db > sb;
         for k in 0..n {
-            let j = if back {
-                n - 1 - k
-            } else {
-                k
-            };
-            let c = if sh {
-                self.heap[(sb + j) as usize]
-            } else {
-                self.stack[(sb + j) as usize]
-            };
-            if dh {
-                self.heap[(db + j) as usize] = c;
-            } else {
-                self.stack[(db + j) as usize] = c;
-            }
+            let j = ast::pick(back, n - 1 - k, k);
+            let c = self.mem_get(sh, sb + j);
+            self.mem_put(dh, db + j, c);
         }
         return true;
     }
@@ -1185,11 +1151,7 @@ extend Eval {
             return false;
         }
         for j in 0..n {
-            if dh {
-                self.heap[(db + j) as usize] = v;
-            } else {
-                self.stack[(db + j) as usize] = v;
-            }
+            self.mem_put(dh, db + j, v);
         }
         return true;
     }
@@ -1279,7 +1241,7 @@ extend Eval {
         // runtime's allocator and traps are Super-C).
         let sy = (unsafe &*self.pkg).syms[s as usize];
         let ic = self.icode[s as usize];
-        if ic != IC_NONE {
+        if ic != Ic::NONE {
             return self.intercept(ic, (unsafe &*self.pkg).spell(sy.name), t.ty, dst);
         }
         if sy.def != NONE && sy.kind == SK_FUNC {
@@ -1297,7 +1259,7 @@ extend Eval {
         }
     }
 
-    // An arm64 SHA3 or SHA512 instruction's intrinsic (`IC_A64_CRYPTO`) on the argument words in `tmp`:
+    // An arm64 SHA3 or SHA512 instruction's intrinsic (`Ic::A64_CRYPTO`) on the argument words in `tmp`:
     // 16-byte vectors of two words each (lane 0 first), `vxarq_u64`'s rotation last. Arm's pseudocode;
     // the two-word result at `dst`.
     fn a64_crypto(self: &mut Self, name0: str, dst: u32) bool {
@@ -1354,239 +1316,214 @@ extend Eval {
     }
 
     fn intercept(self: &mut Self, ic: u8, name: str, rt: u8, dst: u32) bool {
-        if ic == IC_A64_CRYPTO {
+        if ic == Ic::A64_CRYPTO {
             return self.a64_crypto(name, dst);
         }
         // Every modeled routine takes at most four words.
         let n = self.tmp.len();
         let mut args: [u64; 4] = [0, 0, 0, 0];
-        for k in 0..ast::pick(n < 4, n, 4) {
+        for k in 0..n.min(4) {
             unsafe args[k] = self.tmp[k];
         }
-        if ic == IC_MALLOC || ic == IC_ALIGNED {
-            if ic == IC_MALLOC {
-                self.count_alloc(args[0]);
-            }
-            let p = self.heap_new(args[0], OB_HEAP, NONE);
-            self.put(dst, p);
-            return p != 0;
-        }
-        if ic == IC_CALLOC {
-            self.count_alloc(args[0].wrapping_mul(args[1]));
-            let p = self.heap_new(args[0].wrapping_mul(args[1]), OB_HEAP, NONE);
-            self.put(dst, p);
-            return p != 0;
-        }
-        if ic == IC_ACCT_ON {
-            self.acct_on = args[0] as u32 != 0;
-            return true;
-        }
-        if ic == IC_ACCT_ENABLED {
-            self.put(dst, ast::pick(self.acct_on, 1u64, 0));
-            return true;
-        }
-        if ic == IC_ACCT_SNAPSHOT {
-            // calls, bytes, one thread, no shared line.
-            let words: [u64; 4] = [self.acct_calls, self.acct_bytes, 1, 0];
-            for k in 0..4u64 {
-                self.vals.push(unsafe words[k as usize]);
-                let w = self.vals.len() as u32 - 1;
-                if !self.store(args[0] + k * 8, T_I64, w) {
+        switch ic {
+            Ic::MALLOC | Ic::ALIGNED | Ic::CALLOC => {
+                let sz = ast::pick(ic == Ic::CALLOC, args[0].wrapping_mul(args[1]), args[0]);
+                if ic != Ic::ALIGNED {
+                    self.count_alloc(sz);
+                }
+                let p = self.heap_new(sz, OB_HEAP, NONE);
+                self.put(dst, p);
+                return p != 0;
+            },
+            Ic::ACCT_ON => {
+                self.acct_on = args[0] as u32 != 0;
+                return true;
+            },
+            Ic::ACCT_ENABLED => {
+                self.put(dst, self.acct_on as u64);
+                return true;
+            },
+            Ic::ACCT_SNAPSHOT => {
+                // calls, bytes, one thread, no shared line.
+                let words: [u64; 4] = [self.acct_calls, self.acct_bytes, 1, 0];
+                for k in 0..4u64 {
+                    if !self.store1(args[0] + k * 8, T_I64, unsafe words[k as usize]) {
+                        return false;
+                    }
+                }
+                return true;
+            },
+            Ic::REALLOC => {
+                self.count_alloc(args[1]);
+                let old = args[0];
+                let np = self.heap_new(args[1], OB_HEAP, NONE);
+                if np == 0 {
                     return false;
                 }
-                self.vals.truncate(w as usize);
-            }
-            return true;
-        }
-        if ic == IC_REALLOC {
-            self.count_alloc(args[1]);
-            let old = args[0];
-            let np = self.heap_new(args[1], OB_HEAP, NONE);
-            if np == 0 {
-                return false;
-            }
-            if old != 0 {
-                let o = (old >> 32) as u32;
-                if o as usize >= self.objs.len() || self.objs[o as usize].kind != OB_HEAP || (old & 0xFFFFFFFF) != 0 {
-                    return self.stop(iri::IT_TRAP_UB_OOB, "realloc of no heap block");
+                if old != 0 {
+                    let o = (old >> 32) as u32;
+                    if o as usize >= self.objs.len() || self.objs[o as usize].kind != OB_HEAP || (old & 0xFFFFFFFF) != 0 {
+                        return self.stop(iri::IT_TRAP_UB_OOB, "realloc of no heap block");
+                    }
+                    if !self.objs[o as usize].live {
+                        return self.stop(iri::IT_TRAP_UB_USE_AFTER_FREE, "use after free");
+                    }
+                    if !self.copy_bytes(np, old, self.objs[o as usize].size.min(args[1])) {
+                        return false;
+                    }
+                    self.objs.index_mut(o as usize).live = false;
+                }
+                self.put(dst, np);
+                return true;
+            },
+            Ic::FREE => {
+                let p = args[0];
+                if p == 0 {
+                    return true;
+                }
+                let o = (p >> 32) as u32;
+                if o as usize >= self.objs.len() || self.objs[o as usize].kind != OB_HEAP || (p & 0xFFFFFFFF) != 0 {
+                    return self.stop(iri::IT_TRAP_UB_OOB, "free of no heap block");
                 }
                 if !self.objs[o as usize].live {
-                    return self.stop(iri::IT_TRAP_UB_USE_AFTER_FREE, "use after free");
-                }
-                let keep = ast::pick(self.objs[o as usize].size < args[1], self.objs[o as usize].size, args[1]);
-                if !self.copy_bytes(np, old, keep) {
-                    return false;
+                    return self.stop(iri::IT_TRAP_UB_DOUBLE_FREE, "double free");
                 }
                 self.objs.index_mut(o as usize).live = false;
-            }
-            self.put(dst, np);
-            return true;
-        }
-        if ic == IC_FREE {
-            let p = args[0];
-            if p == 0 {
                 return true;
-            }
-            let o = (p >> 32) as u32;
-            if o as usize >= self.objs.len() || self.objs[o as usize].kind != OB_HEAP || (p & 0xFFFFFFFF) != 0 {
-                return self.stop(iri::IT_TRAP_UB_OOB, "free of no heap block");
-            }
-            if !self.objs[o as usize].live {
-                return self.stop(iri::IT_TRAP_UB_DOUBLE_FREE, "double free");
-            }
-            self.objs.index_mut(o as usize).live = false;
-            return true;
-        }
-        if ic == IC_MEMCPY {
-            self.put(dst, args[0]);
-            return self.copy_bytes(args[0], args[1], args[2]);
-        }
-        if ic == IC_MEMSET {
-            self.put(dst, args[0]);
-            return self.set_bytes(args[0], args[1] as u8, args[2]);
-        }
-        if ic == IC_MEMCMP {
-            let mut r: i32 = 0;
-            for j in 0..args[2] {
-                let mut x: u8 = 0;
-                let mut y: u8 = 0;
-                if !self.byte_at(args[0] + j, &mut x) || !self.byte_at(args[1] + j, &mut y) {
+            },
+            Ic::MEMCPY | Ic::MEMSET => {
+                self.put(dst, args[0]);
+                return if ic == Ic::MEMCPY {
+                    self.copy_bytes(args[0], args[1], args[2])
+                } else {
+                    self.set_bytes(args[0], args[1] as u8, args[2])
+                };
+            },
+            Ic::MEMCMP => {
+                let mut r: i32 = 0;
+                for j in 0..args[2] {
+                    let mut x: u8 = 0;
+                    let mut y: u8 = 0;
+                    if !self.byte_at(args[0] + j, &mut x) || !self.byte_at(args[1] + j, &mut y) {
+                        return false;
+                    }
+                    if x != y {
+                        r = ast::pick(x < y, -1i32, 1);
+                        break;
+                    }
+                }
+                self.put(dst, r as u32);
+                return true;
+            },
+            Ic::STRLEN => {
+                let mut m = String::new();
+                if !self.cstring(args[0], &mut m) {
                     return false;
                 }
-                if x != y {
-                    r = ast::pick(x < y, -1i32, 1);
-                    break;
-                }
-            }
-            self.put(dst, r as u32);
-            return true;
-        }
-        if ic == IC_STRLEN {
-            let mut m = String::new();
-            if !self.cstring(args[0], &mut m) {
-                return false;
-            }
-            self.put(dst, m.len() as u64);
-            return true;
-        }
-        if ic == IC_STRCMP {
-            let mut x = String::new();
-            let mut y = String::new();
-            if !self.cstring(args[0], &mut x) || !self.cstring(args[1], &mut y) {
-                return false;
-            }
-            let r: i32 = if x.as_str() < y.as_str() {
-                -1
-            } else if x.as_str() == y.as_str() {
-                0
-            } else {
-                1
-            };
-            self.put(dst, r as u32);
-            return true;
-        }
-        if ic == IC_ABORT {
-            return self.stop(iri::IT_TRAP_PANIC, "abort reached at compile time");
-        }
-        if ic == IC_PANIC {
-            let mut m = String::new();
-            if !self.cstring(args[0], &mut m) {
-                return false;
-            }
-            return self.stop(iri::IT_TRAP_PANIC, &m);
-        }
-        if ic == IC_PANIC_STR {
-            let mut m = String::new();
-            for j in 0..args[1] {
-                let mut c: u8 = 0;
-                if !self.byte_at(args[0] + j, &mut c) {
+                self.put(dst, m.len() as u64);
+                return true;
+            },
+            Ic::STRCMP => {
+                let mut x = String::new();
+                let mut y = String::new();
+                if !self.cstring(args[0], &mut x) || !self.cstring(args[1], &mut y) {
                     return false;
                 }
-                m.push_byte(c);
-            }
-            return self.stop(iri::IT_TRAP_PANIC, &m);
-        }
-        if ic == IC_ASSERT {
-            return self.stop(iri::IT_TRAP_PANIC, "assertion failed");
-        }
-        if ic == IC_TRAP_ORDER {
-            return self.stop(iri::IT_TRAP_PANIC, "invalid memory order");
-        }
-        if ic == IC_INDEX_BOUNDS {
-            let m = format("index out of bounds: the index is {} but the length is {}", args[0], args[1]);
-            return self.stop(iri::IT_TRAP_UB_OOB, &m);
-        }
-        if ic == IC_VEC_BOUNDS {
-            let m = format("index out of bounds: {} lanes from {} but the length is {}", args[0], args[1], args[2]);
-            return self.stop(iri::IT_TRAP_UB_OOB, &m);
-        }
-        if ic == IC_LANE_BOUNDS {
-            let mut m = format("lane {}: index out of bounds: the index is {}", args[0], args[1]);
-            if (args[3] & 1) != 0 {
-                m.format_into(" + {}", args[0]);
-            }
-            m.format_into(" but the length is {}", args[2]);
-            return self.stop(iri::IT_TRAP_UB_OOB, &m);
-        }
-        if ic == IC_LANE_PANIC {
-            let mut t = String::new();
-            if !self.cstring(args[1], &mut t) {
-                return false;
-            }
-            let m = format("lane {}: {}", args[0], t.as_str());
-            return self.stop(iri::IT_TRAP_PANIC, &m);
-        }
-        if ic == IC_ZST_DIFF {
-            return self.stop(iri::IT_TRAP_PANIC, "pointer distance on a zero-sized element type");
-        }
-        if ic == IC_OVERFLOW {
-            return self.stop(iri::IT_TRAP_UB_OVERFLOW, "arithmetic overflow");
-        }
-        if ic == IC_DIV_ZERO {
-            return self.stop(iri::IT_TRAP_UB_DIV_ZERO, "division by zero");
-        }
-        if ic == IC_ZERO {
-            self.put(dst, 0);
-            return true;
-        }
-        if ic == IC_PREEMPT {
-            self.put(dst, 2048);
-            return true;
-        }
-        if ic == IC_WRAP {
-            let x = args[0];
-            let y = args[1];
-            let rv = if name == "sc_mulo_u64" {
-                ov64(O_MULO, false, x, y) as u64
-            } else if name == "sc_mulo_i64" {
-                ov64(O_MULO, true, x, y) as u64
-            } else if name == "sc_wadd64" {
-                x.wrapping_add(y)
-            } else if name == "sc_wsub64" {
-                x.wrapping_sub(y)
-            } else if name == "sc_wmul64" {
-                x.wrapping_mul(y)
-            } else if name == "sc_wshl64" {
-                x.wrapping_shl(y as u32)
-            } else if name == "sc_wshr64" {
-                x.wrapping_shr(y as u32)
-            } else {
-                (x as i64).wrapping_shr(y as u32) as u64
-            };
-            self.put(dst, rv);
-            return true;
-        }
-        if ic == IC_BITS {
-            let x = args[0];
-            let rv = if name == "sc_ctz64" {
-                x.trailing_zeros()
-            } else if name == "sc_clz64" {
-                x.leading_zeros()
-            } else {
-                x.count_ones()
-            } as u64;
-            self.put(dst, rv);
-            return true;
+                let r: i32 = ast::pick(x.as_str() < y.as_str(), -1i32, ast::pick(x.as_str() == y.as_str(), 0i32, 1i32));
+                self.put(dst, r as u32);
+                return true;
+            },
+            Ic::ABORT => {
+                return self.stop(iri::IT_TRAP_PANIC, "abort reached at compile time");
+            },
+            Ic::PANIC => {
+                let mut m = String::new();
+                if !self.cstring(args[0], &mut m) {
+                    return false;
+                }
+                return self.stop(iri::IT_TRAP_PANIC, &m);
+            },
+            Ic::PANIC_STR => {
+                let mut m = String::new();
+                for j in 0..args[1] {
+                    let mut c: u8 = 0;
+                    if !self.byte_at(args[0] + j, &mut c) {
+                        return false;
+                    }
+                    m.push_byte(c);
+                }
+                return self.stop(iri::IT_TRAP_PANIC, &m);
+            },
+            Ic::ASSERT => {
+                return self.stop(iri::IT_TRAP_PANIC, "assertion failed");
+            },
+            Ic::TRAP_ORDER => {
+                return self.stop(iri::IT_TRAP_PANIC, "invalid memory order");
+            },
+            Ic::INDEX_BOUNDS => {
+                let m = format("index out of bounds: the index is {} but the length is {}", args[0], args[1]);
+                return self.stop(iri::IT_TRAP_UB_OOB, &m);
+            },
+            Ic::VEC_BOUNDS => {
+                let m = format("index out of bounds: {} lanes from {} but the length is {}", args[0], args[1], args[2]);
+                return self.stop(iri::IT_TRAP_UB_OOB, &m);
+            },
+            Ic::LANE_BOUNDS => {
+                let mut m = format("lane {}: index out of bounds: the index is {}", args[0], args[1]);
+                if (args[3] & 1) != 0 {
+                    m.format_into(" + {}", args[0]);
+                }
+                m.format_into(" but the length is {}", args[2]);
+                return self.stop(iri::IT_TRAP_UB_OOB, &m);
+            },
+            Ic::LANE_PANIC => {
+                let mut t = String::new();
+                if !self.cstring(args[1], &mut t) {
+                    return false;
+                }
+                let m = format("lane {}: {}", args[0], t.as_str());
+                return self.stop(iri::IT_TRAP_PANIC, &m);
+            },
+            Ic::ZST_DIFF => {
+                return self.stop(iri::IT_TRAP_PANIC, "pointer distance on a zero-sized element type");
+            },
+            Ic::OVERFLOW => {
+                return self.stop(iri::IT_TRAP_UB_OVERFLOW, "arithmetic overflow");
+            },
+            Ic::DIV_ZERO => {
+                return self.stop(iri::IT_TRAP_UB_DIV_ZERO, "division by zero");
+            },
+            Ic::ZERO | Ic::PREEMPT => {
+                self.put(dst, ast::pick(ic == Ic::ZERO, 0u64, 2048u64));
+                return true;
+            },
+            Ic::WRAP => {
+                let x = args[0];
+                let y = args[1];
+                let rv = switch name {
+                    "sc_mulo_u64" => ov64(O_MULO, false, x, y) as u64,
+                    "sc_mulo_i64" => ov64(O_MULO, true, x, y) as u64,
+                    "sc_wadd64" => x.wrapping_add(y),
+                    "sc_wsub64" => x.wrapping_sub(y),
+                    "sc_wmul64" => x.wrapping_mul(y),
+                    "sc_wshl64" => x.wrapping_shl(y as u32),
+                    "sc_wshr64" => x.wrapping_shr(y as u32),
+                    _ => (x as i64).wrapping_shr(y as u32) as u64,
+                };
+                self.put(dst, rv);
+                return true;
+            },
+            Ic::BITS => {
+                let x = args[0];
+                let rv = (switch name {
+                    "sc_ctz64" => x.trailing_zeros(),
+                    "sc_clz64" => x.leading_zeros(),
+                    _ => x.count_ones(),
+                }) as u64;
+                self.put(dst, rv);
+                return true;
+            },
+            _ => {},
         }
         // libm: a trailing `f` selects the f32 function.
         let f32suf = name.len() > 1 && name.ends_with("f") && rt == T_F32;
@@ -1860,54 +1797,66 @@ pub(package) const fn int_fold(op: u8, ty: u8, ptr: u32, x: u64, y: u64, out: &m
     let sx = sign_extend(x, bits);
     let sy = sign_extend(y, bits);
     let mut r: u64 = 0;
-    if op == O_ADD {
-        r = x.wrapping_add(y);
-    } else if op == O_SUB {
-        r = x.wrapping_sub(y);
-    } else if op == O_MUL {
-        r = x.wrapping_mul(y);
-    } else if op == O_SDIV || op == O_SREM {
-        if sy == 0 {
-            return FOLD_DIV_ZERO;
-        }
-        if sy == -1 && sx == sign_extend(1u64 << (bits - 1) as u64, bits) {
-            return FOLD_OVERFLOW;
-        }
-        r = if op == O_SDIV {
-            (sx / sy) as u64
-        } else {
-            (sx % sy) as u64
-        };
-    } else if op == O_UDIV || op == O_UREM {
-        if y == 0 {
-            return FOLD_DIV_ZERO;
-        }
-        r = if op == O_UDIV {
-            x / y
-        } else {
-            x % y
-        };
-    } else if op == O_AND {
-        r = x & y;
-    } else if op == O_OR {
-        r = x | y;
-    } else if op == O_XOR {
-        r = x ^ y;
-    } else if op == O_SHL || op == O_LSHR || op == O_ASHR {
-        if y >= bits as u64 {
-            return FOLD_SHIFT;
-        }
-        if op == O_SHL {
-            r = x << y;
-        } else if op == O_LSHR {
-            r = x >> y;
-        } else {
-            r = (sx >> y as i64) as u64;
-        }
-    } else if op == O_NEG {
-        r = 0u64.wrapping_sub(x);
-    } else {
-        r = ~x;
+    switch op {
+        ir::O_ADD => {
+            r = x.wrapping_add(y);
+        },
+        ir::O_SUB => {
+            r = x.wrapping_sub(y);
+        },
+        ir::O_MUL => {
+            r = x.wrapping_mul(y);
+        },
+        ir::O_SDIV | ir::O_SREM => {
+            if sy == 0 {
+                return FOLD_DIV_ZERO;
+            }
+            if sy == -1 && sx == sign_extend(1u64 << (bits - 1) as u64, bits) {
+                return FOLD_OVERFLOW;
+            }
+            r = if op == O_SDIV {
+                (sx / sy) as u64
+            } else {
+                (sx % sy) as u64
+            };
+        },
+        ir::O_UDIV | ir::O_UREM => {
+            if y == 0 {
+                return FOLD_DIV_ZERO;
+            }
+            r = if op == O_UDIV {
+                x / y
+            } else {
+                x % y
+            };
+        },
+        ir::O_AND => {
+            r = x & y;
+        },
+        ir::O_OR => {
+            r = x | y;
+        },
+        ir::O_XOR => {
+            r = x ^ y;
+        },
+        ir::O_SHL | ir::O_LSHR | ir::O_ASHR => {
+            if y >= bits as u64 {
+                return FOLD_SHIFT;
+            }
+            if op == O_SHL {
+                r = x << y;
+            } else if op == O_LSHR {
+                r = x >> y;
+            } else {
+                r = (sx >> y as i64) as u64;
+            }
+        },
+        ir::O_NEG => {
+            r = 0u64.wrapping_sub(x);
+        },
+        _ => {
+            r = ~x;
+        },
     }
     *out = trunc_bits(r, bits);
     return FOLD_OK;
@@ -2257,100 +2206,57 @@ const fn ov64(op: u8, signed: bool, x: u64, y: u64) bool {
     if signed {
         let a = x as i64;
         let c = y as i64;
-        if op == O_ADDO {
-            let (_, o) = a.overflowing_add(c);
-            return o;
-        }
-        if op == O_SUBO {
-            let (_, o) = a.overflowing_sub(c);
-            return o;
-        }
-        let (_, o) = a.overflowing_mul(c);
-        return o;
+        return switch op {
+            ir::O_ADDO => a.overflowing_add(c).1,
+            ir::O_SUBO => a.overflowing_sub(c).1,
+            _ => a.overflowing_mul(c).1,
+        };
     }
-    if op == O_ADDO {
-        let (_, o) = x.overflowing_add(y);
-        return o;
-    }
-    if op == O_SUBO {
-        let (_, o) = x.overflowing_sub(y);
-        return o;
-    }
-    let (_, o) = x.overflowing_mul(y);
-    return o;
+    return switch op {
+        ir::O_ADDO => x.overflowing_add(y).1,
+        ir::O_SUBO => x.overflowing_sub(y).1,
+        _ => x.overflowing_mul(y).1,
+    };
 }
 
 pub(package) const fn icmp(c: u16, ty: u8, ptr: u32, x: u64, y: u64) bool {
     let bits = type_bits(ty, ptr);
     let a = sign_extend(x, bits);
     let d = sign_extend(y, bits);
-    if c == C_EQ {
-        return x == y;
-    }
-    if c == C_NE {
-        return x != y;
-    }
-    if c == C_SLT {
-        return a < d;
-    }
-    if c == C_SLE {
-        return a <= d;
-    }
-    if c == C_SGT {
-        return a > d;
-    }
-    if c == C_SGE {
-        return a >= d;
-    }
-    if c == C_ULT {
-        return x < y;
-    }
-    if c == C_ULE {
-        return x <= y;
-    }
-    if c == C_UGT {
-        return x > y;
-    }
-    return x >= y;
+    return switch c {
+        ir::C_EQ => x == y,
+        ir::C_NE => x != y,
+        ir::C_SLT => a < d,
+        ir::C_SLE => a <= d,
+        ir::C_SGT => a > d,
+        ir::C_SGE => a >= d,
+        ir::C_ULT => x < y,
+        ir::C_ULE => x <= y,
+        ir::C_UGT => x > y,
+        _ => x >= y,
+    };
 }
 
 const fn fcmp(c: u16, x: f64, y: f64) bool {
     let uno = x != x || y != y;
-    if c == C_UNO {
-        return uno;
-    }
-    if c == C_UEQ {
-        return uno || x == y;
-    }
-    if c == C_UNE {
-        return uno || x != y;
+    if c == C_UNO || c == C_UEQ || c == C_UNE {
+        return uno || c == C_UEQ && x == y || c == C_UNE && x != y;
     }
     if uno {
         return false;
     }
-    if c == C_OEQ {
-        return x == y;
-    }
-    if c == C_ONE {
-        return x != y;
-    }
-    if c == C_OLT {
-        return x < y;
-    }
-    if c == C_OLE {
-        return x <= y;
-    }
-    if c == C_OGT {
-        return x > y;
-    }
-    return x >= y;
+    return switch c {
+        ir::C_OEQ => x == y,
+        ir::C_ONE => x != y,
+        ir::C_OLT => x < y,
+        ir::C_OLE => x <= y,
+        ir::C_OGT => x > y,
+        _ => x >= y,
+    };
 }
 
 const fn to_f64(ty: u8, w: u64) f64 {
-    if ty == T_F32 {
-        return fl::f32_from_bits(w as u32);
-    }
-    return fl::f64_from_bits(w);
+    return ast::pick(ty == T_F32, fl::f32_from_bits(w as u32), fl::f64_from_bits(w));
 }
 
 /// A float operation on f32 rounds to f32. A NaN result is the first NaN operand quieted, else the
@@ -2359,55 +2265,33 @@ pub(package) const fn float_op(op: u8, ty: u8, x: u64, y: u64) u64 {
     if ty == T_F32 {
         let a = fl::f32_from_bits(x as u32);
         let c = fl::f32_from_bits(y as u32);
-        let r = if op == O_FADD {
-            a + c
-        } else if op == O_FSUB {
-            a - c
-        } else if op == O_FMUL {
-            a * c
-        } else if op == O_FDIV {
-            a / c
-        } else if op == O_FSQRT {
-            a.sqrt()
-        } else {
-            -a
+        let r = switch op {
+            ir::O_FADD => a + c,
+            ir::O_FSUB => a - c,
+            ir::O_FMUL => a * c,
+            ir::O_FDIV => a / c,
+            ir::O_FSQRT => a.sqrt(),
+            _ => -a,
         };
         if r == r || op == O_FNEG {
             return fl::f32_bits(r);
         }
-        if a != a {
-            return x | 0x400000;
-        }
-        if c != c {
-            return y | 0x400000;
-        }
-        return 0x7FC00000;
+        return ast::pick(a != a, x | 0x400000, ast::pick(c != c, y | 0x400000, 0x7FC00000u64));
     }
     let a = fl::f64_from_bits(x);
     let c = fl::f64_from_bits(y);
-    let r = if op == O_FADD {
-        a + c
-    } else if op == O_FSUB {
-        a - c
-    } else if op == O_FMUL {
-        a * c
-    } else if op == O_FDIV {
-        a / c
-    } else if op == O_FSQRT {
-        a.sqrt()
-    } else {
-        -a
+    let r = switch op {
+        ir::O_FADD => a + c,
+        ir::O_FSUB => a - c,
+        ir::O_FMUL => a * c,
+        ir::O_FDIV => a / c,
+        ir::O_FSQRT => a.sqrt(),
+        _ => -a,
     };
     if r == r || op == O_FNEG {
         return fl::f64_bits(r);
     }
-    if a != a {
-        return x | 0x8000000000000;
-    }
-    if c != c {
-        return y | 0x8000000000000;
-    }
-    return 0x7FF8000000000000;
+    return ast::pick(a != a, x | 0x8000000000000, ast::pick(c != c, y | 0x8000000000000, 0x7FF8000000000000u64));
 }
 
 // Integer conversion `op` (`O_SEXT`, `O_ZEXT`, `O_TRUNC`, `O_PTRTOINT`, `O_INTTOPTR`) of `x` from `from` to
@@ -2494,43 +2378,47 @@ const fn wrap_name(n: str) bool {
 }
 
 // The routines the evaluator models.
-const IC_NONE: u8 = 0;
-const IC_MALLOC: u8 = 1;
-const IC_CALLOC: u8 = 2;
-const IC_REALLOC: u8 = 3;
-const IC_FREE: u8 = 4;
-const IC_MEMCPY: u8 = 5;
-const IC_MEMSET: u8 = 6;
-const IC_MEMCMP: u8 = 7;
-const IC_STRLEN: u8 = 8;
-const IC_STRCMP: u8 = 9;
-const IC_ABORT: u8 = 10;
-const IC_PANIC: u8 = 11;
-const IC_PANIC_STR: u8 = 12;
-const IC_ASSERT: u8 = 13;
-const IC_TRAP_ORDER: u8 = 14;
-const IC_ZST_DIFF: u8 = 15;
-const IC_OVERFLOW: u8 = 16;
-const IC_DIV_ZERO: u8 = 17;
-const IC_ZERO: u8 = 18;
-const IC_PREEMPT: u8 = 19;
-const IC_WRAP: u8 = 20;
-const IC_BITS: u8 = 21;
-const IC_LIBM: u8 = 22;
-const IC_ALIGNED: u8 = 23; // sc_lk_aligned_alloc(n, align)
-const IC_ACCT_ON: u8 = 24; // std::testing::bench_sys's allocation accounting switch
-const IC_ACCT_ENABLED: u8 = 25;
-const IC_ACCT_SNAPSHOT: u8 = 26;
-const IC_INDEX_BOUNDS: u8 = 27; // __sc_index_bounds(i, n)
-const IC_VEC_BOUNDS: u8 = 28; // __sc_vec_bounds(w, i, n)
-const IC_LANE_BOUNDS: u8 = 29; // __sc_lane_bounds(lane, x, n, start)
-const IC_LANE_PANIC: u8 = 30; // __sc_lane_panic(lane, m)
-const IC_A64_CRYPTO: u8 = 31; // arm64's SHA3 and SHA512 instructions (`a64_crypto`)
+struct Ic {}
+
+extend Ic {
+    const NONE: u8 = 0;
+    const MALLOC: u8 = 1;
+    const CALLOC: u8 = 2;
+    const REALLOC: u8 = 3;
+    const FREE: u8 = 4;
+    const MEMCPY: u8 = 5;
+    const MEMSET: u8 = 6;
+    const MEMCMP: u8 = 7;
+    const STRLEN: u8 = 8;
+    const STRCMP: u8 = 9;
+    const ABORT: u8 = 10;
+    const PANIC: u8 = 11;
+    const PANIC_STR: u8 = 12;
+    const ASSERT: u8 = 13;
+    const TRAP_ORDER: u8 = 14;
+    const ZST_DIFF: u8 = 15;
+    const OVERFLOW: u8 = 16;
+    const DIV_ZERO: u8 = 17;
+    const ZERO: u8 = 18;
+    const PREEMPT: u8 = 19;
+    const WRAP: u8 = 20;
+    const BITS: u8 = 21;
+    const LIBM: u8 = 22;
+    const ALIGNED: u8 = 23; // sc_lk_aligned_alloc(n, align)
+    const ACCT_ON: u8 = 24; // std::testing::bench_sys's allocation accounting switch
+    const ACCT_ENABLED: u8 = 25;
+    const ACCT_SNAPSHOT: u8 = 26;
+    const INDEX_BOUNDS: u8 = 27; // __sc_index_bounds(i, n)
+    const VEC_BOUNDS: u8 = 28; // __sc_vec_bounds(w, i, n)
+    const LANE_BOUNDS: u8 = 29; // __sc_lane_bounds(lane, x, n, start)
+    const LANE_PANIC: u8 = 30; // __sc_lane_panic(lane, m)
+    const A64_CRYPTO: u8 = 31; // arm64's SHA3 and SHA512 instructions (`a64_crypto`)
+}
 
 /// Whether the evaluator runs function `name` as it models it, not its body: the optimizer keeps the
 /// calls of such a function.
 pub(package) const fn modeled(name: str) bool {
-    return icode_of(name) != IC_NONE;
+    return icode_of(name) != Ic::NONE;
 }
 
 // The routine function symbol `name` names (`__sc_x_<c name>` is a C library name's alias).
@@ -2540,102 +2428,40 @@ const fn icode_of(name0: str) u8 {
     } else {
         name0
     };
-    if name == "malloc" || name == "sc_lk_malloc" {
-        return IC_MALLOC;
-    }
-    if name == "calloc" || name == "sc_lk_calloc" {
-        return IC_CALLOC;
-    }
-    if name == "realloc" || name == "sc_lk_realloc" {
-        return IC_REALLOC;
-    }
-    if name == "free" || name == "sc_lk_free" || name == "sc_lk_aligned_free" || name == "sc_lk_free_sized" {
-        return IC_FREE;
-    }
-    if name == "sc_lk_aligned_alloc" {
-        return IC_ALIGNED;
-    }
-    // `std::testing::bench_sys`'s accounting counts the C malloc family's calls, which the evaluator's
-    // heap replaces: it counts its own.
-    if name == "bench_sys__sc_bs_alloc_enable" {
-        return IC_ACCT_ON;
-    }
-    if name == "bench_sys__sc_bs_alloc_enabled" {
-        return IC_ACCT_ENABLED;
-    }
-    if name == "bench_sys__sc_bs_alloc_snapshot" {
-        return IC_ACCT_SNAPSHOT;
-    }
-    if name == "memcpy" || name == "memmove" {
-        return IC_MEMCPY;
-    }
-    if name == "memset" {
-        return IC_MEMSET;
-    }
-    if name == "memcmp" {
-        return IC_MEMCMP;
-    }
-    if name == "strlen" {
-        return IC_STRLEN;
-    }
-    if name == "strcmp" {
-        return IC_STRCMP;
-    }
-    if name == "abort" {
-        return IC_ABORT;
-    }
-    if name == "__sc_panic" {
-        return IC_PANIC;
-    }
-    if name == "__sc_panic_str" {
-        return IC_PANIC_STR;
-    }
-    if name == "__sc_assert_fail" || name == "__sc_assert_vals" {
-        return IC_ASSERT;
-    }
-    if name == "__sc_trap_order" {
-        return IC_TRAP_ORDER;
-    }
-    if name == "__sc_index_bounds" {
-        return IC_INDEX_BOUNDS;
-    }
-    if name == "__sc_vec_bounds" {
-        return IC_VEC_BOUNDS;
-    }
-    if name == "__sc_lane_bounds" {
-        return IC_LANE_BOUNDS;
-    }
-    if name == "__sc_lane_panic" {
-        return IC_LANE_PANIC;
-    }
-    if name == "__sc_zst_ptrdiff" {
-        return IC_ZST_DIFF;
-    }
-    if name == "sc_int_overflow" || name == "sc_int_div_overflow" {
-        return IC_OVERFLOW;
-    }
-    if name == "sc_int_div_zero" {
-        return IC_DIV_ZERO;
-    }
-    if name == "sc_has_i128" || name == "sc_has_f128" || name == "sc_has_f16" || name == "__sc_cancel_tick" {
-        return IC_ZERO;
-    }
-    // The CPU detector's query of the OS (`ffi/sc_cpu.spc`): the evaluated machine has no feature the
-    // build does not enable, so a program's dispatch takes the path the build alone allows.
-    if name == "sc_cpu__detect" {
-        return IC_ZERO;
-    }
-    if name == "veor3q_u8" || name == "vbcaxq_u8" || name == "vrax1q_u64" || name == "vxarq_u64" || name == "vsha512hq_u64" || name == "vsha512h2q_u64" || name == "vsha512su0q_u64" || name == "vsha512su1q_u64" {
-        return IC_A64_CRYPTO;
-    }
-    if name == "__sc_preempt_check" {
-        return IC_PREEMPT;
-    }
-    if wrap_name(name) {
-        return IC_WRAP;
-    }
-    if name == "sc_ctz64" || name == "sc_clz64" || name == "sc_popcount64" {
-        return IC_BITS;
+    let c = switch name {
+        "malloc" | "sc_lk_malloc" => Ic::MALLOC,
+        "calloc" | "sc_lk_calloc" => Ic::CALLOC,
+        "realloc" | "sc_lk_realloc" => Ic::REALLOC,
+        "free" | "sc_lk_free" | "sc_lk_aligned_free" | "sc_lk_free_sized" => Ic::FREE,
+        "sc_lk_aligned_alloc" => Ic::ALIGNED,
+        "bench_sys__sc_bs_alloc_enable" => Ic::ACCT_ON,
+        "bench_sys__sc_bs_alloc_enabled" => Ic::ACCT_ENABLED,
+        "bench_sys__sc_bs_alloc_snapshot" => Ic::ACCT_SNAPSHOT,
+        "memcpy" | "memmove" => Ic::MEMCPY,
+        "memset" => Ic::MEMSET,
+        "memcmp" => Ic::MEMCMP,
+        "strlen" => Ic::STRLEN,
+        "strcmp" => Ic::STRCMP,
+        "abort" => Ic::ABORT,
+        "__sc_panic" => Ic::PANIC,
+        "__sc_panic_str" => Ic::PANIC_STR,
+        "__sc_assert_fail" | "__sc_assert_vals" => Ic::ASSERT,
+        "__sc_trap_order" => Ic::TRAP_ORDER,
+        "__sc_index_bounds" => Ic::INDEX_BOUNDS,
+        "__sc_vec_bounds" => Ic::VEC_BOUNDS,
+        "__sc_lane_bounds" => Ic::LANE_BOUNDS,
+        "__sc_lane_panic" => Ic::LANE_PANIC,
+        "__sc_zst_ptrdiff" => Ic::ZST_DIFF,
+        "sc_int_overflow" | "sc_int_div_overflow" => Ic::OVERFLOW,
+        "sc_int_div_zero" => Ic::DIV_ZERO,
+        "sc_has_i128" | "sc_has_f128" | "sc_has_f16" | "__sc_cancel_tick" | "sc_cpu__detect" => Ic::ZERO,
+        "veor3q_u8" | "vbcaxq_u8" | "vrax1q_u64" | "vxarq_u64" | "vsha512hq_u64" | "vsha512h2q_u64" | "vsha512su0q_u64" | "vsha512su1q_u64" => Ic::A64_CRYPTO,
+        "__sc_preempt_check" => Ic::PREEMPT,
+        "sc_ctz64" | "sc_clz64" | "sc_popcount64" => Ic::BITS,
+        _ => ast::pick(wrap_name(name), Ic::WRAP, Ic::NONE),
+    };
+    if c != Ic::NONE {
+        return c;
     }
     let base = if name.len() > 1 && name.ends_with("f") {
         name.slice(0, name.len() - 1)
@@ -2647,9 +2473,9 @@ const fn icode_of(name0: str) u8 {
         1.0,
         1.0,
     ).ok || base == "fma" {
-        return IC_LIBM;
+        return Ic::LIBM;
     }
-    return IC_NONE;
+    return Ic::NONE;
 }
 
 extend Eval {
@@ -2867,38 +2693,30 @@ extend Eval {
             *r = trunc_bits(x, w);
             return true;
         }
-        let v: i64 = if c == core::SIMD_WRAP_NEG {
-            a.wrapping_neg()
-        } else if c == core::SIMD_WRAP_SHL {
-            (u << k) as i64
-        } else if c == core::SIMD_WRAP_SHR {
-            ast::pick(sg, a >> k as i64, (u >> k) as i64)
-        } else if c == core::SIMD_MIN {
-            ast::pick(lt_, a, c2)
-        } else if c == core::SIMD_MAX {
-            ast::pick(lt_, c2, a)
-        } else if c == core::SIMD_ABS || c == core::SIMD_WRAP_ABS {
-            ast::pick(sg && a < 0, a.wrapping_neg(), a)
-        } else if c == core::SIMD_ABS_DIFF {
-            let d = ast::pick(
-                ast::pick(sg, a > c2, a as u64 > c2 as u64),
-                (a as u64).wrapping_sub(c2 as u64),
-                (c2 as u64).wrapping_sub(a as u64),
-            );
-            *r = trunc_bits(d, type_bits(rlt, 8));
-            return true;
-        } else if c == core::SIMD_CLZ {
-            (u.leading_zeros() as u64 - (64 - w as u64)) as i64
-        } else if c == core::SIMD_CTZ {
-            ast::pick(u == 0, w, u.trailing_zeros() as u64) as i64
-        } else if c == core::SIMD_POPCNT {
-            u.count_ones() as i64
-        } else if c == core::SIMD_ROTL {
-            (u << k | u >> (w as u64 - k & w as u64 - 1)) as i64
-        } else if c == core::SIMD_ROTR {
-            (u >> k | u << (w as u64 - k & w as u64 - 1)) as i64
-        } else {
-            return self.stop(EV_ERROR, "an integer vector operation the evaluator does not model");
+        let v: i64 = switch c {
+            core::SIMD_WRAP_NEG => a.wrapping_neg(),
+            core::SIMD_WRAP_SHL => (u << k) as i64,
+            core::SIMD_WRAP_SHR => ast::pick(sg, a >> k as i64, (u >> k) as i64),
+            core::SIMD_MIN => ast::pick(lt_, a, c2),
+            core::SIMD_MAX => ast::pick(lt_, c2, a),
+            core::SIMD_ABS | core::SIMD_WRAP_ABS => ast::pick(sg && a < 0, a.wrapping_neg(), a),
+            core::SIMD_ABS_DIFF => {
+                let d = ast::pick(
+                    ast::pick(sg, a > c2, a as u64 > c2 as u64),
+                    (a as u64).wrapping_sub(c2 as u64),
+                    (c2 as u64).wrapping_sub(a as u64),
+                );
+                *r = trunc_bits(d, type_bits(rlt, 8));
+                return true;
+            },
+            core::SIMD_CLZ => (u.leading_zeros() as u64 - (64 - w as u64)) as i64,
+            core::SIMD_CTZ => ast::pick(u == 0, w, u.trailing_zeros() as u64) as i64,
+            core::SIMD_POPCNT => u.count_ones() as i64,
+            core::SIMD_ROTL => (u << k | u >> (w as u64 - k & w as u64 - 1)) as i64,
+            core::SIMD_ROTR => (u >> k | u << (w as u64 - k & w as u64 - 1)) as i64,
+            _ => {
+                return self.stop(EV_ERROR, "an integer vector operation the evaluator does not model");
+            },
         };
         *r = trunc_bits(v as u64, w);
         return true;
@@ -2907,10 +2725,7 @@ extend Eval {
 
 // Lane bits `x` of `w` bits as a value: sign-extended for a signed lane.
 const fn lane_val(x: u64, w: u32, sg: bool) i64 {
-    if sg {
-        return sign_extend(x, w);
-    }
-    return trunc_bits(x, w) as i64;
+    return ast::pick(sg, sign_extend(x, w), trunc_bits(x, w) as i64);
 }
 
 // Whether `v` fits a lane of `w` bits (signed `sg`).
@@ -2918,10 +2733,7 @@ const fn lane_fits(v: i64, w: u32, sg: bool) bool {
     if w >= 64 {
         return sg || v >= 0;
     }
-    if sg {
-        return sign_extend(trunc_bits(v as u64, w), w) == v;
-    }
-    return v >= 0 && v as u64 >> w as u64 == 0;
+    return ast::pick(sg, sign_extend(trunc_bits(v as u64, w), w) == v, v >= 0 && v as u64 >> w as u64 == 0);
 }
 
 // Comparison `c` (SIMD_CMP_EQ to SIMD_CMP_GE) of lanes `a`, `b` of `lt`.
@@ -2929,36 +2741,26 @@ const fn lane_cmp(c: u8, a: u64, b: u64, lt: u8, sg: bool) bool {
     if is_float(lt) {
         let x = to_f64(lt, a);
         let y = to_f64(lt, b);
-        return if c == core::SIMD_CMP_EQ {
-            x == y
-        } else if c == core::SIMD_CMP_NE {
-            x != y
-        } else if c == core::SIMD_CMP_LT {
-            x < y
-        } else if c == core::SIMD_CMP_LE {
-            x <= y
-        } else if c == core::SIMD_CMP_GT {
-            x > y
-        } else {
-            x >= y
+        return switch c {
+            core::SIMD_CMP_EQ => x == y,
+            core::SIMD_CMP_NE => x != y,
+            core::SIMD_CMP_LT => x < y,
+            core::SIMD_CMP_LE => x <= y,
+            core::SIMD_CMP_GT => x > y,
+            _ => x >= y,
         };
     }
     let w = type_bits(lt, 8);
     let x = lane_val(a, w, sg);
     let y = lane_val(b, w, sg);
     let less = ast::pick(sg, x < y, x as u64 < y as u64);
-    return if c == core::SIMD_CMP_EQ {
-        x == y
-    } else if c == core::SIMD_CMP_NE {
-        x != y
-    } else if c == core::SIMD_CMP_LT {
-        less
-    } else if c == core::SIMD_CMP_LE {
-        less || x == y
-    } else if c == core::SIMD_CMP_GT {
-        !less && x != y
-    } else {
-        !less
+    return switch c {
+        core::SIMD_CMP_EQ => x == y,
+        core::SIMD_CMP_NE => x != y,
+        core::SIMD_CMP_LT => less,
+        core::SIMD_CMP_LE => less || x == y,
+        core::SIMD_CMP_GT => !less && x != y,
+        _ => !less,
     };
 }
 
@@ -3032,19 +2834,14 @@ fn lane_float(c: u8, num: bool, a0: u64, c20: u64, c30: u64, lt: u8, bit: &mut b
     let maxf = ast::pick(f32l, 3.4028234663852886e38, 1.7976931348623157e308);
     let ab = math::fabs(a);
     if c >= core::SIMD_IS_NAN && c <= core::SIMD_IS_SIGN_NEG {
-        *bit = if c == core::SIMD_IS_NAN {
-            a != a
-        } else if c == core::SIMD_IS_INF {
-            ab > maxf
-        } else if c == core::SIMD_IS_FINITE {
-            ab <= maxf
-        } else if c == core::SIMD_IS_NORMAL {
-            ab >= minn && ab <= maxf
-        } else if c == core::SIMD_IS_SUBNORMAL {
-            ab != 0.0 && ab < minn
-        } else {
-            (a0 & sb) != 0
-        };
+        *bit = (switch c {
+            core::SIMD_IS_NAN => a != a,
+            core::SIMD_IS_INF => ab > maxf,
+            core::SIMD_IS_FINITE => ab <= maxf,
+            core::SIMD_IS_NORMAL => ab >= minn && ab <= maxf,
+            core::SIMD_IS_SUBNORMAL => ab != 0.0 && ab < minn,
+            _ => (a0 & sb) != 0,
+        });
         return 0;
     }
     if c == core::SIMD_FMA && f32l {
@@ -3063,22 +2860,14 @@ fn lane_float(c: u8, num: bool, a0: u64, c20: u64, c30: u64, lt: u8, bit: &mut b
         };
         return from_f64(lt, r);
     }
-    let r = if c == core::SIMD_SQRT {
-        math::sqrt(a)
-    } else if c == core::SIMD_CEIL {
-        math::ceil(a)
-    } else if c == core::SIMD_FLOOR {
-        math::floor(a)
-    } else if c == core::SIMD_TRUNC {
-        math::trunc(a)
-    } else if c == core::SIMD_ROUND_EVEN && num {
-        math::round(a)
-    } else if c == core::SIMD_ROUND_EVEN {
-        math::nearbyint(a)
-    } else if c == core::SIMD_FMA {
-        math::fma(a, c2, c3)
-    } else {
-        0.0
+    let r = switch c {
+        core::SIMD_SQRT => math::sqrt(a),
+        core::SIMD_CEIL => math::ceil(a),
+        core::SIMD_FLOOR => math::floor(a),
+        core::SIMD_TRUNC => math::trunc(a),
+        core::SIMD_ROUND_EVEN => ast::pick(num, math::round(a), math::nearbyint(a)),
+        core::SIMD_FMA => math::fma(a, c2, c3),
+        _ => 0.0,
     };
     return from_f64(lt, r);
 }
@@ -3135,26 +2924,13 @@ extend Eval {
         let mut start: u64 = 0;
         if !raw {
             // Operand 0 is the slice view's address: its pointer is the first field.
-            let w0 = self.vals.len() as u32;
-            self.vals.push(0);
-            let ok = self.load(p, T_PTR, w0);
-            p = self.vals[w0 as usize];
-            self.vals.truncate(w0 as usize);
-            if !ok {
+            if !self.load1(p, T_PTR, &mut p) {
                 return false;
             }
             start = trunc_bits(self.vals[w[1] as usize], ptr * 8);
         }
-        let vt = if load {
-            t.ty
-        } else {
-            unsafe ty[ast::pick(raw, 1usize, 2)]
-        };
-        let vw = if load {
-            dst
-        } else {
-            unsafe w[ast::pick(raw, 1usize, 2)]
-        };
+        let vt = ast::pick(load, t.ty, unsafe ty[ast::pick(raw, 1usize, 2)]);
+        let vw = ast::pick(load, dst, unsafe w[ast::pick(raw, 1usize, 2)]);
         for i in 0..lanes(vt) {
             if !self.lane_mem(p, start + i as u64, lane_type(vt), vw, i, load) {
                 return false;
@@ -3179,17 +2955,12 @@ extend Eval {
         let sl = c < core::SIMD_GATHER_PTR;
         let mut p = self.vals[w[0] as usize];
         let mut len: u64 = 0;
-        if sl {
-            let w0 = self.vals.len() as u32;
-            self.vals.push(0);
-            self.vals.push(0);
-            let ok = self.load(p, T_PTR, w0) && self.load(p + ptr as u64, ast::pick(ptr == 8, T_I64, T_I32), w0 + 1);
-            p = self.vals[w0 as usize];
-            len = self.vals[(w0 + 1) as usize];
-            self.vals.truncate(w0 as usize);
-            if !ok {
-                return false;
-            }
+        if sl && (!self.load1(p + ptr as u64, ast::pick(ptr == 8, T_I64, T_I32), &mut len) || !self.load1(
+            p,
+            T_PTR,
+            &mut p,
+        )) {
+            return false;
         }
         let start = if sl && !gat {
             trunc_bits(self.vals[w[1] as usize], ptr * 8)
@@ -3255,9 +3026,7 @@ extend Eval {
         }
         // A load starts from the fallback lanes.
         if !store {
-            for k in 0..value_words(t.ty, ptr) {
-                self.vals[(dst + k) as usize] = self.vals[(vw0 + k) as usize];
-            }
+            self.copy_words(dst, vw0, value_words(t.ty, ptr));
         }
         let vw = ast::pick(store, vw0, dst);
         let mut k: u64 = 0;
@@ -3268,12 +3037,7 @@ extend Eval {
             let mut base = p;
             let at = if ptrs {
                 // Lane i's pointer: element i of the pointer array at operand 0's address.
-                let w0 = self.vals.len() as u32;
-                self.vals.push(0);
-                let ok = self.load(p + i as u64 * ptr as u64, T_PTR, w0);
-                base = self.vals[w0 as usize];
-                self.vals.truncate(w0 as usize);
-                if !ok {
+                if !self.load1(p + i as u64 * ptr as u64, T_PTR, &mut base) {
                     return false;
                 }
                 0
@@ -3285,13 +3049,7 @@ extend Eval {
                 start + i as u64
             };
             k += 1;
-            let ok = if c == core::SIMD_COMPRESS_STORE {
-                // Lane i goes to the next packed position.
-                self.lane_mem(base, at, lt, vw, i, false)
-            } else {
-                self.lane_mem(base, at, lt, vw, i, !store)
-            };
-            if !ok {
+            if !self.lane_mem(base, at, lt, vw, i, !store && c != core::SIMD_COMPRESS_STORE) {
                 return false;
             }
         }

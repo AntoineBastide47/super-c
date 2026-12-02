@@ -663,257 +663,40 @@ extend Budgets as Copy {}
 extend LoopOpt {
     pub(package) fn new() LoopOpt {
         return LoopOpt {
-            owner: Vector::<u32>::new(),
-            powner: Vector::<u32>::new(),
-            inl: Vector::<bool>::new(),
-            lblocks: Vector::<u32>::new(),
-            imap: Vector::<u32>::new(),
-            pmap: Vector::<u32>::new(),
-            bmap: Vector::<u32>::new(),
-            uses: Vector::<Value>::new(),
-            edges: Vector::<u32>::new(),
-            args: Vector::<Value>::new(),
-            lout: Vector::<Value>::new(),
-            tgts: Vector::<u32>::new(),
-            lbase: Vector::<u32>::new(),
-            tgt_of: Vector::<u32>::new(),
-            tused: Vector::<bool>::new(),
-            tblk: Vector::<u32>::new(),
-            inl_at: Vector::<u32>::new(),
-            xs_at: Vector::<u32>::new(),
-            xs: Vector::<u32>::new(),
-            ps_at: Vector::<u32>::new(),
-            ps: Vector::<u32>::new(),
-            xnb: 0,
-            xdone: Vector::<(u32, u32, u32, u32, u32)>::new(),
-            xb: Vector::<u32>::new(),
-            xof: Vector::<u32>::new(),
-            xloose: Vector::<u32>::new(),
-            xseen: Vector::<u32>::new(),
-            xstamp: 0,
-            xcur: 0,
-            xdom: Vector::<bool>::new(),
-            xord: Vector::<u32>::new(),
-            xscan: Vector::<u32>::new(),
-            proxy: Vector::<u32>::new(),
             latch: NONE,
             ctr: VNONE,
-            fixed: Vector::<bool>::new(),
-            fixed_at: Vector::<u32>::new(),
-            fixes: Vector::<u32>::new(),
-            fside: Vector::<u8>::new(),
-            gx: Vector::<Value>::new(),
-            gsh: Vector::<u8>::new(),
-            goff: Vector::<u64>::new(),
-            gred: Vector::<u64>::new(),
-            gbase: Vector::<Value>::new(),
-            ginv: Vector::<Value>::new(),
-            ginh: Vector::<bool>::new(),
-            gsub: Vector::<u64>::new(),
-            gsubv: Vector::<Value>::new(),
-            gmul: Vector::<Value>::new(),
             grot: NONE,
-            gchecks: 0,
-            cap_len: Vector::<Value>::new(),
-            cap_v: Vector::<Value>::new(),
-            cap_k: Vector::<u64>::new(),
-            cap_x: Vector::<bool>::new(),
-            gy: Vector::<Value>::new(),
-            gcond: 0,
             gn: VNONE,
-            gcmp: 0,
-            gin: false,
-            gplain: false,
-            gclip: false,
             gu: NONE,
-            hvals: Vector::<Value>::new(),
-            hp: Vector::<u32>::new(),
-            hi: Vector::<u32>::new(),
-            hf: Vector::<u32>::new(),
-            bnew: 0,
-            bold: 0,
-            blen: 0,
-            cps: 0,
-            cis: 0,
-            vk: Vector::<u8>::new(),
             viv: VNONE,
             vn: VNONE,
-            vsigned: false,
-            vred: Vector::<Value>::new(),
-            vrup: Vector::<u32>::new(),
-            vrel: Vector::<u16>::new(),
-            vord: Vector::<bool>::new(),
-            vzr: Vector::<bool>::new(),
-            vfr: Vector::<u8>::new(),
-            vcw: Vector::<u32>::new(),
-            vbo: Vector::<u8>::new(),
             vnv: 1,
-            vne: false,
-            vrev: false,
-            vexit: false,
             vqk: 1,
-            vtail: false,
-            vmt: false,
             vtr: VNONE,
             vtl: [VNONE; 8],
-            vback: 0,
             vxc: VNONE,
             vxs: true,
             vxbr: NONE,
             gq: NONE,
             wq: NONE,
-            wty: 0,
-            wtop: 0,
             wn: VNONE,
-            narrowed: false,
-            grev: false,
-            hn: Vector::<Value>::new(),
-            hoff: 0,
-            vacc: Vector::<u32>::new(),
-            vblk: Vector::<u32>::new(),
             vblkt: T_NONE,
             abase: [VNONE, VNONE],
-            ascale: [0, 0],
-            alo: [0, 0],
-            ahi: [0, 0],
-            asink: false,
             vdummy: NONE,
-            vca: Vector::<u32>::new(),
-            vcb: Vector::<u32>::new(),
-            vsz: 0,
-            vlanes: 0,
-            vone: false,
             report: stdlib::env_is("SC_VEC_REPORT", "1"),
-            why: "",
-            why_op: 0,
-            rejected: Vector::<(Loc, String)>::new(),
-            rkept: Vector::<bool>::new(),
-            wide: false,
             vbytes: VBYTES,
-            vstrided: false,
-            vgroups: false,
-            vind: Vector::<u32>::new(),
-            vctr: false,
             vptr: 8,
             vpre: NONE,
-            vctrv: Vector::<Value>::new(),
             vstep: VNONE,
-            vstepv: Vector::<Value>::new(),
-            vivp: Vector::<Value>::new(),
-            vfop: Vector::<Value>::new(),
-            vfox: Vector::<Value>::new(),
-            vcar: Vector::<(Value, u32, u16)>::new(),
-            vcur: Vector::<Value>::new(),
-            vfov: Vector::<Value>::new(),
-            vivk: Vector::<u64>::new(),
-            vivv: Vector::<Value>::new(),
-            vivs: Vector::<Value>::new(),
-            vivn: Vector::<bool>::new(),
-            vnc: 0,
-            vqc: Vector::<Value>::new(),
-            vic: Vector::<u64>::new(),
-            vlord: Vector::<u32>::new(),
-            vpow: Vector::<Value>::new(),
-            vmax: 0,
-            vmin: 0,
-            vops: 0,
             apairs: true,
-            vmulh: 0,
-            vaccs: 0,
-            vhomes: 0,
-            vtemps: 0,
-            vminnum: 0,
-            vfn: Vector::<u8>::new(),
-            vfma: false,
-            vfloat: false,
-            vrnda: false,
-            vsat: 0,
-            vabsd: 0,
-            vbits: 0,
-            vpopcnt: false,
-            vtbl: false,
-            vpred: false,
-            vsve: false,
-            vmsk: false,
-            vperm3: 0,
-            vsumw: 0,
-            vld3: 0,
-            vmulw: 0,
-            vdot: 0,
-            vid: Vector::<u8>::new(),
-            vida: Vector::<Value>::new(),
-            vidb: Vector::<Value>::new(),
-            vidk: Vector::<u64>::new(),
-            vtried: false,
-            vnoid: false,
-            vwa: Vector::<u32>::new(),
-            vrn: Vector::<Value>::new(),
-            vwn: Vector::<u32>::new(),
-            vdr: Vector::<u32>::new(),
-            vdot_at: 0,
-            vmodk: 0,
-            vam: Vector::<Value>::new(),
-            vak: Vector::<Value>::new(),
-            vapr: Vector::<u16>::new(),
-            vares: Vector::<Value>::new(),
-            vgat: Vector::<u32>::new(),
-            vmap: Vector::<Value>::new(),
-            vinv: Vector::<Value>::new(),
-            vspl: Vector::<Value>::new(),
-            lsave: [0, 0, 0, 0, 0, 0],
             lsplit: NONE,
-            lkeep: false,
-            lold: Vector::<u32>::new(),
-            lcs: Vector::<u32>::new(),
-            lcc: Vector::<Value>::new(),
-            lcw: Vector::<bool>::new(),
-            lcc2: Vector::<Value>::new(),
-            lcw2: Vector::<bool>::new(),
-            lcl: Vector::<u32>::new(),
-            lclc: Vector::<Value>::new(),
-            lclw: Vector::<bool>::new(),
             ledge: NONE,
-            lorig: Vector::<u32>::new(),
             cf_h: NONE,
             cf_x: VNONE,
             cf_q: VNONE,
             cf_bound: VNONE,
-            cf_c: 0,
-            cf_up: false,
-            cf_ns: false,
-            cf_ne: false,
             cf_bits: CB_NONE,
-            cf_signed: false,
-            cf_w: 0,
-            cf_guard: false,
-            cf_limit: 0,
-            cf_at: 0,
-            cf_base: 0,
-            cf_init: Vector::<Value>::new(),
-            cf_next: Vector::<Value>::new(),
-            cf_hp: Vector::<Poly>::new(),
-            cf_st: Vector::<u8>::new(),
-            cf_fv: Vector::<Poly>::new(),
-            cf_lst: Vector::<u8>::new(),
-            cf_lco: Vector::<i64>::new(),
-            cf_lre: Vector::<Poly>::new(),
-            cf_order: Vector::<u32>::new(),
-            cf_idx: Vector::<u32>::new(),
-            cf_need: Vector::<bool>::new(),
-            cf_poly: Vector::<bool>::new(),
-            cf_leave: Vector::<Value>::new(),
-            cf_read: Vector::<bool>::new(),
-            cf_val: Vector::<Value>::new(),
-            cf_pv: Vector::<Value>::new(),
-            jb: [0, 0, 0, 0],
             jiv: VNONE,
-            jblk: Vector::<u32>::new(),
-            jna: 0,
-            jq: Vector::<Value>::new(),
-            jcopy: Vector::<Value>::new(),
-            jargs: Vector::<Value>::new(),
-            ured: Vector::<u8>::new(),
-            ucur: Vector::<Value>::new(),
         };
     }
 
@@ -1931,18 +1714,7 @@ extend LoopOpt {
             return none;
         }
         let e = scale_of(b.insts[a0 as usize]);
-        let mut m = MemRun {
-            copy: true,
-            dst: VNONE,
-            src: VNONE,
-            idx: NONE,
-            scale: e,
-            doff: 0,
-            soff: 0,
-            byte: VNONE,
-            k: 0,
-            extra: extra,
-        };
+        let mut m = MemRun { copy: true, dst: VNONE, src: VNONE, idx: NONE, scale: e, byte: VNONE, extra: extra };
         // Per pair, the stored bytes' offset from the destination's element and the loaded one's.
         let mut offs = StaticVector::<(i64, i64, u32), MR_PAIRS>::new();
         for x in 0..sts.len() {
@@ -2342,14 +2114,7 @@ extend LoopOpt {
                         l.rest.deg as u32 + 1
                     };
                     if deg <= CF_DEG {
-                        f = Poly {
-                            st: PS_YES,
-                            deg: deg as u8,
-                            m: (l.rest.m as u32).min(w) as u8,
-                            rng: false,
-                            lo: 0,
-                            hi: 0,
-                        };
+                        f = Poly { st: PS_YES, deg: deg as u8, m: (l.rest.m as u32).min(w) as u8 };
                         if deg == 0 {
                             f.m = w as u8;
                         }
@@ -2618,9 +2383,6 @@ extend LoopOpt {
                         st: PS_YES,
                         deg: x.rest.deg,
                         m: (x.rest.m as u32).min(fw).min(w) as u8,
-                        rng: false,
-                        lo: 0,
-                        hi: 0,
                         tog: x.rest.tog,
                     },
                 };
@@ -3912,21 +3674,10 @@ extend LoopOpt {
         // runs while `q + k <= n` (unsigned) runs only iterations the loop runs, and leaves the rest to it.
         let ne = in_taken && ci.aux == C_NE || !in_taken && ci.aux == C_EQ;
         self.vne = ne;
-        let (q, n, cond) = if ne && pa {
-            (ci.a, ci.b, C_ULT)
-        } else if ne {
-            (ci.b, ci.a, C_ULT)
-        } else if in_taken && (ci.aux == C_ULT || ci.aux == C_SLT) {
-            (ci.a, ci.b, ci.aux)
-        } else if in_taken && (ci.aux == C_UGT || ci.aux == C_SGT) {
-            (ci.b, ci.a, ci.aux - C_SGT + C_SLT)
-        } else if !in_taken && (ci.aux == C_UGE || ci.aux == C_SGE) {
-            (ci.a, ci.b, ci.aux - C_SGE + C_SLT)
-        } else if !in_taken && (ci.aux == C_ULE || ci.aux == C_SLE) {
-            (ci.b, ci.a, ci.aux - C_SLE + C_SLT)
-        } else {
+        let (q, n, cond) = loop_lt_cmp(ci, in_taken, ne, pa);
+        if q == VNONE {
             return self.no("its test is no `i < n`", ci.op);
-        };
+        }
         if (q & VPARAM) == 0 || (q & ~VPARAM) < hb.param_start || (q & ~VPARAM) >= hb.param_start + hb.param_len as u32 || n == VNONE || self.defined_in(
             n,
         ) {
@@ -8053,7 +7804,7 @@ extend LoopOpt {
 
     // The constant counted loop `h` (latch `u`) adds to its counter (`viv`) per iteration, 0 when it adds
     // another value or one with the sign bit set (a counter that steps down).
-    fn up_step(self: &mut Self, b: &Body, h: u32, u: u32) u64 {
+    const fn up_step(self: &mut Self, b: &Body, h: u32, u: u32) u64 {
         let c = self.step_of(b, h, u, self.viv, (self.viv & ~VPARAM) - b.blocks[h as usize].param_start);
         return ast::pick(c >> (type_bits(b.type_of(self.viv), 8) - 1) as u64 == 0, c, 0u64);
     }
@@ -8838,26 +8589,14 @@ extend LoopOpt {
     // (`vmap`), another parameter's (`pmap`, NONE: itself), a body instruction's copy (`imap`), any other
     // as it is.
     const fn um(self: &Self, b: &Body, h: u32, v: Value) Value {
-        if v == VNONE {
-            return v;
-        }
         let hb = b.blocks[h as usize];
-        if (v & VPARAM) != 0 {
+        if v != VNONE && (v & VPARAM) != 0 {
             let x = v & ~VPARAM;
-            return if x >= hb.param_start && x < hb.param_start + hb.param_len as u32 {
-                self.vmap[(x - hb.param_start) as usize]
-            } else if x as usize < self.pmap.len() && self.pmap[x as usize] != NONE {
-                self.pmap[x as usize]
-            } else {
-                v
-            };
+            if x >= hb.param_start && x < hb.param_start + hb.param_len as u32 {
+                return self.vmap[(x - hb.param_start) as usize];
+            }
         }
-        let x = v & ~VFLAG;
-        return if x as usize < self.imap.len() && self.imap[x as usize] != NONE {
-            self.imap[x as usize] | v & VFLAG
-        } else {
-            v
-        };
+        return self.lin_map(v);
     }
 
     // Body instruction `t0` of loop `h` for the copy at hand (`um`): its values the copy's.
@@ -10769,18 +10508,11 @@ extend LoopOpt {
             let ks = self.vi(b, Inst { op: O_SPLAT, ty: vt, aux: 0, a: kx, b: VNONE, c: VNONE }, l);
             let w = b.words.len() as u32;
             b.words.resize_default(b.words.len() + nw as usize);
+            let mask = mask_of(lb);
             for j in 0..self.vlanes {
-                if (j >> x & 1) == 0 {
-                    continue;
+                if (j >> x & 1) != 0 {
+                    pack_lane(b, w, j, lb, mask);
                 }
-                let v = if lb < 64 {
-                    (1u64 << lb as u64) - 1
-                } else {
-                    ~0u64
-                };
-                let bit = (j * lb) as u64;
-                let at = (w as u64 + bit / 64) as usize;
-                b.words[at] = b.words[at] | v << bit % 64;
             }
             let m = self.vi(b, Inst { op: O_WCONST, ty: vt, aux: 0, a: w, b: nw, c: VNONE }, l);
             let part = self.vi(b, Inst { op: O_AND, ty: vt, aux: 0, a: ks, b: m, c: VNONE }, l);
@@ -10807,14 +10539,9 @@ extend LoopOpt {
         let nw = (self.vlanes * lb + 63) / 64;
         let w = b.words.len() as u32;
         b.words.resize_default(b.words.len() + nw as usize);
+        let mask = mask_of(lb);
         for j in 0..self.vlanes {
-            let mut v = ((c * self.vlanes + j) as u64).wrapping_mul(k);
-            if lb < 64 {
-                v &= (1u64 << lb as u64) - 1;
-            }
-            let bit = (j * lb) as u64;
-            let at = (w as u64 + bit / 64) as usize;
-            b.words[at] = b.words[at] | v << bit % 64;
+            pack_lane(b, w, j, lb, ((c * self.vlanes + j) as u64).wrapping_mul(k) & mask);
         }
         return self.vi(b, Inst { op: O_WCONST, ty: vt, aux: 0, a: w, b: nw, c: VNONE }, l);
     }
@@ -12111,8 +11838,8 @@ extend LoopOpt {
     }
 
     // Rewrite instruction `t0`'s operands, value lists, and edges under `mode`:
-    // 0: `rn(b, p0, v)` (rename past header `p0`), 1: `landed(v, p0)` (outside loop -> landing params),
-    // 2: `cv(v)` (unroll/peel copy with header `p0` -> `p1`).
+    // 0: `rn(b, p0, v)`, 1: `landed(v, p0)`, 2: `cv(v)` (unroll/peel `p0 -> p1`),
+    // 3: land edges (`p0 -> p1`) only, 4: header copy (`hc` + `header_edge` copy), 5: header edges only.
     const fn rw_val(self: &Self, b: &Body, mode: u8, p0: u32, v: Value) Value {
         if mode == 0 {
             return self.rn(b, p0, v);
@@ -12120,11 +11847,14 @@ extend LoopOpt {
         if mode == 1 {
             return self.landed(v, p0);
         }
+        if mode == 4 {
+            return self.hc(b, p0, v);
+        }
         return self.cv(v);
     }
 
     fn rw_list(self: &Self, b: &mut Body, mode: u8, at: u32, n: u32, p0: u32) u32 {
-        if mode != 2 {
+        if mode < 2 {
             let mut any = false;
             for q in 0..n {
                 let v = b.pool[(at + q) as usize];
@@ -12143,11 +11873,27 @@ extend LoopOpt {
     }
 
     fn rw_edge(self: &mut Self, b: &mut Body, mode: u8, e: u32, p0: u32, p1: u32) u32 {
-        if mode == 0 {
-            return self.renamed_edge(b, e, p0);
+        if mode < 2 {
+            let mut any = false;
+            for q in 0..b.edge_nargs(e) {
+                let v = b.edge_arg(e, q);
+                any = any || self.rw_val(b, mode, p0, v) != v;
+            }
+            if !any {
+                return e;
+            }
+            self.args.truncate(0);
+            for q in 0..b.edge_nargs(e) {
+                let v = self.rw_val(b, mode, p0, b.edge_arg(e, q));
+                self.args.push(v);
+            }
+            return b.edge(b.edge_target(e), &self.args);
         }
-        if mode == 1 {
-            return self.landed_edge(b, e, p0);
+        if mode == 3 {
+            return self.land_edge(b, e, p0, p1);
+        }
+        if mode >= 4 {
+            return self.header_edge(b, e, p0, p1, mode == 4);
         }
         return self.copy_edge(b, e, p0, p1);
     }
@@ -12155,20 +11901,30 @@ extend LoopOpt {
     fn rw_inst(self: &mut Self, b: &mut Body, t0: Inst, mode: u8, p0: u32, p1: u32) Inst {
         let mut t = t0;
         let f = op_info(t.op).form;
-        if lv::operand_a(f) {
-            t.a = self.rw_val(b, mode, p0, t.a);
+        if mode != 3 && mode != 5 {
+            if lv::operand_a(f) {
+                t.a = self.rw_val(b, mode, p0, t.a);
+            }
+            if lv::operand_b(f) {
+                t.b = self.rw_val(b, mode, p0, t.b);
+            }
+            if lv::operand_c(f) {
+                t.c = self.rw_val(b, mode, p0, t.c);
+            }
+            if f == F_CALL || f == F_CALLIND {
+                t.c = self.rw_list(b, mode, t.c, t.aux, p0);
+            } else if f == F_VOP || f == F_ASM {
+                t.a = self.rw_list(b, mode, t.a, t.b, p0);
+            }
         }
-        if lv::operand_b(f) {
-            t.b = self.rw_val(b, mode, p0, t.b);
+        if mode >= 4 {
+            if f == F_BR {
+                t.b = self.rw_edge(b, mode, t.b, p0, p1);
+                t.c = self.rw_edge(b, mode, t.c, p0, p1);
+            }
+            return t;
         }
-        if lv::operand_c(f) {
-            t.c = self.rw_val(b, mode, p0, t.c);
-        }
-        if f == F_CALL || f == F_CALLIND {
-            t.c = self.rw_list(b, mode, t.c, t.aux, p0);
-        } else if f == F_VOP || f == F_ASM {
-            t.a = self.rw_list(b, mode, t.a, t.b, p0);
-        } else if f == F_JMP {
+        if f == F_JMP {
             t.a = self.rw_edge(b, mode, t.a, p0, p1);
         } else if f == F_BR {
             t.b = self.rw_edge(b, mode, t.b, p0, p1);
@@ -12194,83 +11950,29 @@ extend LoopOpt {
         return self.rw_inst(b, t0, 0, h, 0);
     }
 
-    fn renamed_edge(self: &mut Self, b: &mut Body, e: u32, h: u32) u32 {
-        let mut any = false;
-        for q in 0..b.edge_nargs(e) {
-            let v = b.edge_arg(e, q);
-            any = any || self.rn(b, h, v) != v;
-        }
-        if !any {
-            return e;
-        }
-        self.args.truncate(0);
-        for q in 0..b.edge_nargs(e) {
-            let v = self.rn(b, h, b.edge_arg(e, q));
-            self.args.push(v);
-        }
-        return b.edge(b.edge_target(e), &self.args);
-    }
-
     // Instruction `t0` of header `h` for its copy (`copy`: its values the copy's) or for the header itself;
     // a branch's edge into `body` adds the header values the body takes (`hvals`), in the copy the copy's.
     fn header_copy(self: &mut Self, b: &mut Body, t0: Inst, h: u32, body: u32, copy: bool) Inst {
-        let mut t = t0;
-        let f = op_info(t.op).form;
-        if copy {
-            if lv::operand_a(f) {
-                t.a = self.hc(b, h, t.a);
-            }
-            if lv::operand_b(f) {
-                t.b = self.hc(b, h, t.b);
-            }
-            if lv::operand_c(f) {
-                t.c = self.hc(b, h, t.c);
-            }
-            if f == F_CALL || f == F_CALLIND {
-                t.c = self.header_list(b, t.c, t.aux, h);
-            } else if f == F_VOP || f == F_ASM {
-                t.a = self.header_list(b, t.a, t.b, h);
-            }
-        }
-        if f == F_BR {
-            t.b = self.header_edge(b, t.b, h, body, copy);
-            t.c = self.header_edge(b, t.c, h, body, copy);
-        }
-        return t;
-    }
-
-    fn header_list(self: &Self, b: &mut Body, at: u32, n: u32, h: u32) u32 {
-        let out = b.pool.len() as u32;
-        for q in 0..n {
-            let v = self.hc(b, h, b.pool[(at + q) as usize]);
-            b.pool.push(v);
-        }
-        return out;
+        return self.rw_inst(b, t0, ast::pick(copy, 4u8, 5u8), h, body);
     }
 
     fn header_edge(self: &mut Self, b: &mut Body, e: u32, h: u32, body: u32, copy: bool) u32 {
         let tg = b.edge_target(e);
         self.args.truncate(0);
         for q in 0..b.edge_nargs(e) {
-            let v = b.edge_arg(e, q);
-            self.args.push(
-                if copy {
-                    self.hc(b, h, v)
-                } else {
-                    v
-                },
-            );
+            let mut v = b.edge_arg(e, q);
+            if copy {
+                v = self.hc(b, h, v);
+            }
+            self.args.push(v);
         }
         if tg == body {
             for j in 0..self.hvals.len() {
-                let v = self.hvals[j];
-                self.args.push(
-                    if copy {
-                        self.hc(b, h, v)
-                    } else {
-                        v
-                    },
-                );
+                let mut v = self.hvals[j];
+                if copy {
+                    v = self.hc(b, h, v);
+                }
+                self.args.push(v);
             }
         }
         return b.edge(tg, &self.args);
@@ -12702,20 +12404,12 @@ extend LoopOpt {
             (oq, self.hn[0], C_ULT)
         } else if self.grev {
             (qd, VNONE, C_ULT)
-        } else if ne && pa {
-            (ci.a, ci.b, C_ULT)
-        } else if ne {
-            (ci.b, ci.a, C_ULT)
-        } else if in_taken && (ci.aux == C_ULT || ci.aux == C_SLT) {
-            (ci.a, ci.b, ci.aux)
-        } else if in_taken && (ci.aux == C_UGT || ci.aux == C_SGT) {
-            (ci.b, ci.a, ci.aux - C_SGT + C_SLT)
-        } else if !in_taken && (ci.aux == C_UGE || ci.aux == C_SGE) {
-            (ci.a, ci.b, ci.aux - C_SGE + C_SLT)
-        } else if !in_taken && (ci.aux == C_ULE || ci.aux == C_SLE) {
-            (ci.b, ci.a, ci.aux - C_SLE + C_SLT)
         } else {
-            return false;
+            let r = loop_lt_cmp(ci, in_taken, ne, pa);
+            if r.0 == VNONE {
+                return false;
+            }
+            r
         };
         let hb = b.blocks[h as usize];
         if (q & VPARAM) == 0 || (q & ~VPARAM) < hb.param_start || (q & ~VPARAM) >= hb.param_start + hb.param_len as u32 {
@@ -13417,7 +13111,7 @@ extend LoopOpt {
     // `(q, n)` when latch `u` of loop `h` branches on `q + 1 <u n` (or its negation) into the header,
     // its other edge leaving, `q` a header parameter that the back edge steps by 1 and `n` from before the
     // loop: below `n` in every iteration after the first. `(VNONE, VNONE)` else.
-    fn rotated_test(self: &mut Self, b: &Body, h: u32, u: u32) (Value, Value) {
+    const fn rotated_test(self: &mut Self, b: &Body, h: u32, u: u32) (Value, Value) {
         let none = (VNONE, VNONE);
         let t = term(b, u);
         if t.op != O_BR || (t.a & (VPARAM | VFLAG)) != 0 || t.a == VNONE || b.edge_target(t.b) == b.edge_target(t.c) {
@@ -13554,7 +13248,7 @@ extend LoopOpt {
     // `c` when `x` is `q - c`, `c` a value from before loop `h` (latch `u`) that is no constant, `q` a header
     // parameter that steps by 1: under the loop's test `q <u n` no step wraps, so every `q` is at least `c`
     // where the start is (the guard tests it). VNONE else.
-    fn counted_from_value(self: &mut Self, b: &Body, h: u32, u: u32, x: Value, q: Value) Value {
+    const fn counted_from_value(self: &mut Self, b: &Body, h: u32, u: u32, x: Value, q: Value) Value {
         if x == VNONE || (x & (VPARAM | VFLAG)) != 0 || !self.defined_in(x) || b.insts[x as usize].op != O_SUB || b.insts[x as usize].a != q {
             return VNONE;
         }
@@ -13569,7 +13263,7 @@ extend LoopOpt {
     // `k` when `x` is `q - k` (a constant from 1), `q` header parameter `qi` of loop `h` (preheader `p`,
     // latch `u`) that starts at a constant of at least `k` and steps by 1: under the loop's test `q <u n`
     // no step wraps, so every `q` is at least `k`. 0 else.
-    fn counted_from(self: &mut Self, b: &Body, h: u32, p: u32, u: u32, x: Value, q: Value) u64 {
+    const fn counted_from(self: &mut Self, b: &Body, h: u32, p: u32, u: u32, x: Value, q: Value) u64 {
         if x == VNONE || (x & (VPARAM | VFLAG)) != 0 || !self.defined_in(x) || b.insts[x as usize].op != O_SUB || b.insts[x as usize].a != q || !is_const(
             b,
             b.insts[x as usize].b,
@@ -13619,28 +13313,24 @@ extend LoopOpt {
 
     // The constant the back edge from latch `u` to `h` adds to header parameter `q` (its `qi`-th), in the
     // parameter's width; 0 for another value.
-    fn step_of(self: &mut Self, b: &Body, h: u32, u: u32, q: Value, qi: u32) u64 {
-        b.succ_edges(term(b, u), &mut self.edges);
-        for j in 0..self.edges.len() {
-            let e = self.edges[j];
-            if b.edge_target(e) != h {
-                continue;
-            }
-            let nv = b.edge_arg(e, qi);
-            if (nv & (VPARAM | VFLAG)) != 0 || nv == VNONE {
-                return 0;
-            }
-            let si = b.insts[nv as usize];
-            if si.op != O_ADD && si.op != O_ADDO || si.a != q || !is_const(b, si.b) {
-                return 0;
-            }
-            return raw_const(b, si.b) & mask_of(type_bits(b.type_of(q), 8));
+    const fn step_of(self: &Self, b: &Body, h: u32, u: u32, q: Value, qi: u32) u64 {
+        let e = back_edge(b, h, u);
+        if e == NONE {
+            return 0;
         }
-        return 0;
+        let nv = b.edge_arg(e, qi);
+        if (nv & (VPARAM | VFLAG)) != 0 || nv == VNONE {
+            return 0;
+        }
+        let si = b.insts[nv as usize];
+        if si.op != O_ADD && si.op != O_ADDO || si.a != q || !is_const(b, si.b) {
+            return 0;
+        }
+        return raw_const(b, si.b) & mask_of(type_bits(b.type_of(q), 8));
     }
 
     // Whether the back edge from latch `u` to `h` passes header parameter `q` (its `qi`-th) plus 1.
-    fn steps_by_one(self: &mut Self, b: &Body, h: u32, u: u32, q: Value, qi: u32) bool {
+    const fn steps_by_one(self: &Self, b: &Body, h: u32, u: u32, q: Value, qi: u32) bool {
         return self.step_of(b, h, u, q, qi) == 1;
     }
 
@@ -13648,7 +13338,7 @@ extend LoopOpt {
     // parameter narrower than `n` stepping by 1 and `n` from outside the loop: `zext q <u n` is `q <u trunc n`
     // where `n` is at most `q`'s greatest value (the counter cannot wrap there), so `version` makes a copy
     // that tests `q`. Sets `wq`, `wty`, `wtop`, `wn`.
-    fn narrow_head(self: &mut Self, b: &Body, h: u32, u: u32) bool {
+    const fn narrow_head(self: &mut Self, b: &Body, h: u32, u: u32) bool {
         let hb = b.blocks[h as usize];
         if hb.len != 3 || (hb.flags & BLOCK_NOVEC) != 0 || u == h {
             return false;
@@ -13689,17 +13379,13 @@ extend LoopOpt {
     }
 
     // Whether the back edge of loop `h` from `u` passes `q - 1` (`down_by_one`) as `q` (header parameter `qi`).
-    fn steps_down(self: &mut Self, b: &Body, h: u32, u: u32, q: Value, qi: u32) bool {
-        b.succ_edges(term(b, u), &mut self.edges);
-        for j in 0..self.edges.len() {
-            let e = self.edges[j];
-            if b.edge_target(e) != h {
-                continue;
-            }
-            let nv = b.edge_arg(e, qi);
-            return (nv & (VPARAM | VFLAG)) == 0 && nv != VNONE && down_by_one(b, b.insts[nv as usize], q);
+    const fn steps_down(self: &Self, b: &Body, h: u32, u: u32, q: Value, qi: u32) bool {
+        let e = back_edge(b, h, u);
+        if e == NONE {
+            return false;
         }
-        return false;
+        let nv = b.edge_arg(e, qi);
+        return (nv & (VPARAM | VFLAG)) == 0 && nv != VNONE && down_by_one(b, b.insts[nv as usize], q);
     }
 
     // Whether `x` is `q - 1` (`down_by_one`), defined in the loop.
@@ -14347,26 +14033,7 @@ extend LoopOpt {
     // Terminator `t` with each edge into `tg` a new one into `land` that adds the values that leave
     // (`lout`, as the loop has them) after its arguments.
     fn land_edges(self: &mut Self, b: &mut Body, t0: Inst, tg: u32, land: u32) Inst {
-        let mut t = t0;
-        let f = op_info(t.op).form;
-        if f == F_JMP {
-            t.a = self.land_edge(b, t.a, tg, land);
-        } else if f == F_BR {
-            t.b = self.land_edge(b, t.b, tg, land);
-            t.c = self.land_edge(b, t.c, tg, land);
-        } else if f == F_SWITCH {
-            let at = b.pool.len() as u32;
-            for _ in 0..t.aux as u32 + 1 {
-                b.pool.push(0);
-            }
-            for k in 0..t.aux as u32 + 1 {
-                let e0 = b.pool[(t.c + k) as usize];
-                let e = self.land_edge(b, e0, tg, land);
-                b.pool[(at + k) as usize] = e;
-            }
-            t.c = at;
-        }
-        return t;
+        return self.rw_inst(b, t0, 3, tg, land);
     }
 
     fn land_edge(self: &mut Self, b: &mut Body, e: u32, tg: u32, land: u32) u32 {
@@ -14397,22 +14064,6 @@ extend LoopOpt {
             }
         }
         return v;
-    }
-
-    // Edge `e`, or a new one with the landing block's parameters when an argument leaves the loop.
-    fn landed_edge(self: &mut Self, b: &mut Body, e: u32, base: u32) u32 {
-        let mut any = false;
-        for q in 0..b.edge_nargs(e) {
-            any = any || self.lout.contains(&b.edge_arg(e, q));
-        }
-        if !any {
-            return e;
-        }
-        self.args.truncate(0);
-        for q in 0..b.edge_nargs(e) {
-            self.args.push(self.landed(b.edge_arg(e, q), base));
-        }
-        return b.edge(b.edge_target(e), &self.args);
     }
 
     // Whether value `v` is defined in the loop at hand.
@@ -14721,7 +14372,7 @@ extend LoopOpt {
     // Whether counted loop `h` (body `u`) loads through one pointer `x + q * sx` (at constant offsets) after
     // storing through another, `y + q * sy`, with no other effect: `x` and `y` from before the loop, the
     // scales positive, the counter stepping by one up to its bound. Sets `abase`, `ascale`, `alo`, `ahi`.
-    fn apart_plan(self: &mut Self, b: &Body, h: u32, u: u32) bool {
+    const fn apart_plan(self: &mut Self, b: &Body, h: u32, u: u32) bool {
         if !self.counted(b, h, u) || self.vne || self.vrev || self.vexit || !self.steps_by_one(
             b,
             h,
@@ -15613,15 +15264,7 @@ const fn arith_fact(op: u8, x: Poly, y: Poly, w: u32) Poly {
     if deg > CF_DEG {
         return p_of(PS_NO);
     }
-    let mut r = Poly {
-        st: PS_YES,
-        deg: deg as u8,
-        m: (x.m as u32).min(y.m).min(w) as u8,
-        rng: false,
-        lo: 0,
-        hi: 0,
-        tog: false,
-    };
+    let mut r = Poly { st: PS_YES, deg: deg as u8, m: (x.m as u32).min(y.m).min(w) as u8 };
     if deg == 0 {
         r.m = w as u8;
     }
@@ -15986,35 +15629,128 @@ const fn piv_within(inner: []u32, lparent: []u32, h: u32, x: u32) bool {
 /// `lparent`: the loop nesting of `opt::Opt`), which passes the stepped pointers. Whether it changed a
 /// loop; the caller's rebuild then drops what it left unused and renumbers the body
 /// (`opt::Opt::pointer_ivs`). `map` is scratch.
+fn piv_retarget_entry(b: &mut Body, e: u32, te: Inst, ee: u32, pre: u32) {
+    let noargs: []Value = [];
+    let to_pre = b.edge(pre, noargs);
+    let ek = b.blocks[e as usize];
+    let ti = (ek.start + ek.len - 1) as usize;
+    if te.op == O_JMP {
+        b.insts.index_mut(ti).a = to_pre;
+    } else if ee == te.b {
+        b.insts.index_mut(ti).b = to_pre;
+    } else {
+        b.insts.index_mut(ti).c = to_pre;
+    }
+}
+
+fn piv_count_all(b: &Body, ni: usize, npar: usize, es: &mut Vector<u32>) Vector<u32> {
+    let mut cnt = Vector::<u32>::new();
+    cnt.resize_default(ni + npar);
+    for k in 0..b.blocks.len() {
+        piv_count(b, k as u32, &mut cnt, ni, npar, true, es);
+    }
+    return cnt;
+}
+
+const fn loop_lt_cmp(ci: Inst, in_taken: bool, ne: bool, pa: bool) (Value, Value, u16) {
+    if ne && pa {
+        return (ci.a, ci.b, C_ULT);
+    }
+    if ne {
+        return (ci.b, ci.a, C_ULT);
+    }
+    if in_taken && (ci.aux == C_ULT || ci.aux == C_SLT) {
+        return (ci.a, ci.b, ci.aux);
+    }
+    if in_taken && (ci.aux == C_UGT || ci.aux == C_SGT) {
+        return (ci.b, ci.a, ci.aux - C_SGT + C_SLT);
+    }
+    if !in_taken && (ci.aux == C_UGE || ci.aux == C_SGE) {
+        return (ci.a, ci.b, ci.aux - C_SGE + C_SLT);
+    }
+    if !in_taken && (ci.aux == C_ULE || ci.aux == C_SLE) {
+        return (ci.b, ci.a, ci.aux - C_SLE + C_SLT);
+    }
+    return (VNONE, VNONE, 0);
+}
+
+const fn pack_lane(b: &mut Body, w: u32, j: u32, lb: u32, v: u64) {
+    let bit = (j * lb) as u64;
+    let at = (w as u64 + bit / 64) as usize;
+    b.words[at] = b.words[at] | v << bit % 64;
+}
+
+const fn back_edge(b: &Body, h: u32, u: u32) u32 {
+    let tu = term(b, u);
+    for j in 0..edge_count(tu) {
+        let e = edge_of(b, tu, j);
+        if b.edge_target(e) == h {
+            return e;
+        }
+    }
+    return NONE;
+}
+
+struct LoopLatches {
+    into: Vector<u32>,
+    psum: Vector<u32>,
+    latch: Vector<u32>,
+    es: Vector<u32>,
+    has_loops: bool,
+}
+
+extend LoopLatches {
+    fn build(b: &Body, inner: []u32, lparent: []u32) Self {
+        let nb = b.blocks.len();
+        let mut r = LoopLatches {};
+        r.into.resize_default(nb);
+        r.psum.resize_default(nb);
+        fill(&mut r.latch, nb, NONE);
+        for k in 0..nb {
+            b.succ_edges(term(b, k as u32), &mut r.es);
+            for e in 0..r.es.len() {
+                let tg = b.edge_target(r.es[e]) as usize;
+                r.into[tg] += 1;
+                r.psum[tg] = r.psum[tg].wrapping_add(k as u32);
+                if tg == k || piv_within(inner, lparent, tg as u32, k as u32) {
+                    r.latch[tg] = ast::pick(r.latch[tg] == NONE, k as u32, PIV_MANY);
+                    r.has_loops = true;
+                }
+            }
+        }
+        return r;
+    }
+}
+
+fn piv_apply_map(b: &mut Body, map: &Vector<Value>, ni: usize, npar: usize, skip: []u32, es: &mut Vector<u32>) {
+    for k in 0..b.blocks.len() {
+        let bk = b.blocks[k];
+        for i in bk.start..bk.start + bk.len {
+            if !skip.contains(&i) {
+                let t = piv_mapped(b, b.insts[i as usize], map, ni, npar, es);
+                b.insts[i as usize] = t;
+            }
+        }
+    }
+}
+
 pub(package) fn pointer_ivs(b: &mut Body, inner: []u32, lparent: []u32, map: &mut Vector<Value>) bool {
     let nb = b.blocks.len();
-    let mut into = Vector::<u32>::new();
-    let mut psum = Vector::<u32>::new();
-    let mut latch = Vector::<u32>::new();
-    let mut es = Vector::<u32>::new();
-    // Without a loop, nothing to do.
-    if !loop_latches(b, inner, lparent, &mut into, &mut psum, &mut latch, &mut es) {
+    let mut ll = LoopLatches::build(b, inner, lparent);
+    if !ll.has_loops {
         return false;
     }
-    // Per value of the body as it was (instructions, then parameters), its new value once a loop
-    // changes (NONE: the same), and how many instructions and edges read it, kept per changed block. The
-    // blocks read the new values in one pass at the end: each loop's values are its own.
     let ni = b.insts.len();
     let npar = b.params.len();
     fill(map, ni + npar, NONE);
-    let mut cnt = Vector::<u32>::new();
-    cnt.resize_default(ni + npar);
-    for k in 0..nb {
-        piv_count(b, k as u32, &mut cnt, ni, npar, true, &mut es);
-    }
+    let mut cnt = piv_count_all(b, ni, npar, &mut ll.es);
     let mut any = false;
     for h in 0..nb as u32 {
-        let u = latch[h as usize];
-        // The other edge into the loop comes from the block before it.
-        if into[h as usize] == 2 && u != NONE && u != PIV_MANY && piv_loop(
+        let u = ll.latch[h as usize];
+        if ll.into[h as usize] == 2 && u != NONE && u != PIV_MANY && piv_loop(
             b,
             h,
-            psum[h as usize].wrapping_sub(u),
+            ll.psum[h as usize].wrapping_sub(u),
             u,
             map,
             ni,
@@ -16025,49 +15761,10 @@ pub(package) fn pointer_ivs(b: &mut Body, inner: []u32, lparent: []u32, map: &mu
         }
     }
     if any {
-        for k in 0..b.blocks.len() {
-            let bk = b.blocks[k];
-            for i in bk.start..bk.start + bk.len {
-                let t = piv_mapped(b, b.insts[i as usize], map, ni, npar, &mut es);
-                b.insts[i as usize] = t;
-            }
-        }
+        let empty: []u32 = [];
+        piv_apply_map(b, map, ni, npar, empty, &mut ll.es);
     }
     return any;
-}
-
-// Per block of `b` (loop nesting `inner`, `lparent`), the edges into it (`into`), the sum of the blocks
-// they leave (`psum`), and the block of the loop it heads that jumps back to it (`latch`: itself for a
-// loop of one block; NONE: none, PIV_MANY: several edges back). Whether the body has a loop. `es`: scratch.
-fn loop_latches(
-    b: &Body,
-    inner: []u32,
-    lparent: []u32,
-    into: &mut Vector<u32>,
-    psum: &mut Vector<u32>,
-    latch: &mut Vector<u32>,
-    es: &mut Vector<u32>,
-) bool {
-    let nb = b.blocks.len();
-    into.truncate(0);
-    psum.truncate(0);
-    into.resize_default(nb);
-    psum.resize_default(nb);
-    fill(latch, nb, NONE);
-    let mut loops = false;
-    for k in 0..nb {
-        b.succ_edges(term(b, k as u32), es);
-        for e in 0..es.len() {
-            let tg = b.edge_target(es[e]) as usize;
-            into[tg] += 1;
-            psum[tg] = psum[tg].wrapping_add(k as u32);
-            if tg == k || piv_within(inner, lparent, tg as u32, k as u32) {
-                latch[tg] = ast::pick(latch[tg] == NONE, k as u32, PIV_MANY);
-                loops = true;
-            }
-        }
-    }
-    return loops;
 }
 
 /// The loops whose counter feeds only its step by 1 and the exit test (`while i < n`, `i != n`, signed
@@ -16078,28 +15775,19 @@ fn loop_latches(
 /// loop; the caller's rebuild renumbers the body (`opt::Opt::down_counts`).
 pub(package) fn down_counts(b: &mut Body, inner: []u32, lparent: []u32) bool {
     let nb = b.blocks.len();
-    let mut into = Vector::<u32>::new();
-    let mut psum = Vector::<u32>::new();
-    let mut latch = Vector::<u32>::new();
-    let mut es = Vector::<u32>::new();
-    if !loop_latches(b, inner, lparent, &mut into, &mut psum, &mut latch, &mut es) {
+    let mut ll = LoopLatches::build(b, inner, lparent);
+    if !ll.has_loops {
         return false;
     }
     let ni = b.insts.len();
     let npar = b.params.len();
-    let mut cnt = Vector::<u32>::new();
-    cnt.resize_default(ni + npar);
-    for k in 0..nb {
-        piv_count(b, k as u32, &mut cnt, ni, npar, true, &mut es);
-    }
+    let cnt = piv_count_all(b, ni, npar, &mut ll.es);
     let mut any = false;
     for h in 0..nb as u32 {
-        let u = latch[h as usize];
-        // The other edge into the loop comes from the block before it, which may only jump from the
-        // block of the loop's guard.
-        if into[h as usize] == 2 && u != NONE && u != PIV_MANY {
-            let e = psum[h as usize].wrapping_sub(u);
-            let g = ast::pick(into[e as usize] == 1, psum[e as usize], NONE);
+        let u = ll.latch[h as usize];
+        if ll.into[h as usize] == 2 && u != NONE && u != PIV_MANY {
+            let e = ll.psum[h as usize].wrapping_sub(u);
+            let g = ast::pick(ll.into[e as usize] == 1, ll.psum[e as usize], NONE);
             if e != u && down_loop(b, h, e, g, u, &cnt, ni) {
                 any = true;
             }
@@ -16273,11 +15961,8 @@ const fn entry_below(b: &Body, cd: u16, i0: Value, n: Value, cd0: u16, l: Value,
 /// the caller's rebuild drops the extensions and renumbers the body (`opt::Opt::wide_ivs`).
 pub(package) fn wide_ivs(b: &mut Body, inner: []u32, lparent: []u32, map: &mut Vector<Value>) bool {
     let nb = b.blocks.len();
-    let mut into = Vector::<u32>::new();
-    let mut psum = Vector::<u32>::new();
-    let mut latch = Vector::<u32>::new();
-    let mut es = Vector::<u32>::new();
-    if !loop_latches(b, inner, lparent, &mut into, &mut psum, &mut latch, &mut es) {
+    let mut ll = LoopLatches::build(b, inner, lparent);
+    if !ll.has_loops {
         return false;
     }
     let ni = b.insts.len();
@@ -16318,11 +16003,11 @@ pub(package) fn wide_ivs(b: &mut Body, inner: []u32, lparent: []u32, map: &mut V
     let mut skip = Vector::<u32>::new();
     let mut any = false;
     for h in 0..nb as u32 {
-        let u = latch[h as usize];
-        if into[h as usize] != 2 || u == NONE || u == PIV_MANY {
+        let u = ll.latch[h as usize];
+        if ll.into[h as usize] != 2 || u == NONE || u == PIV_MANY {
             continue;
         }
-        let e = psum[h as usize].wrapping_sub(u);
+        let e = ll.psum[h as usize].wrapping_sub(u);
         if e == u || touched[h as usize] || touched[u as usize] || touched[e as usize] {
             continue;
         }
@@ -16337,15 +16022,7 @@ pub(package) fn wide_ivs(b: &mut Body, inner: []u32, lparent: []u32, map: &mut V
         return false;
     }
     // The readers read the new values; not the truncations, which read the parameters themselves.
-    for k in 0..b.blocks.len() {
-        let bk = b.blocks[k];
-        for i in bk.start..bk.start + bk.len {
-            if !skip.contains(&i) {
-                let t = piv_mapped(b, b.insts[i as usize], map, ni, npar, &mut es);
-                b.insts[i as usize] = t;
-            }
-        }
-    }
+    piv_apply_map(b, map, ni, npar, skip[0..skip.len()], &mut ll.es);
     return true;
 }
 
@@ -16396,7 +16073,6 @@ fn wide_loop(
         return false;
     }
     let none: []u8 = [];
-    let noargs: []Value = [];
     let mut args = Vector::<Value>::new();
     let at = hb.start;
     // The entry edge passes each counter's start extended, from a new block.
@@ -16416,16 +16092,7 @@ fn wide_loop(
     }
     let to_h = b.edge(h, &args);
     let _ = piv_put(b, Inst { op: O_JMP, ty: T_NONE, aux: 0, a: to_h, b: 0, c: 0 }, at);
-    let to_pre = b.edge(pre, noargs);
-    let ek = b.blocks[e as usize];
-    let ti = (ek.start + ek.len - 1) as usize;
-    if te.op == O_JMP {
-        b.insts.index_mut(ti).a = to_pre;
-    } else if ee == te.b {
-        b.insts.index_mut(ti).b = to_pre;
-    } else {
-        b.insts.index_mut(ti).c = to_pre;
-    }
+    piv_retarget_entry(b, e, te, ee, pre);
     // The parameters hold the extended values: their 32-bit readers read the truncations, their extensions
     // the parameters.
     for g in 0..qs.len() {
@@ -16773,17 +16440,7 @@ fn piv_loop(
     let to_h = b.edge(h, &args);
     let _ = piv_put(b, Inst { op: O_JMP, ty: T_NONE, aux: 0, a: to_h, b: 0, c: 0 }, last);
     // The entry edge enters the new preheader.
-    let noargs: []Value = [];
-    let to_pre = b.edge(pre, noargs);
-    let ek = b.blocks[e as usize];
-    let ti = (ek.start + ek.len - 1) as usize;
-    if te.op == O_JMP {
-        b.insts.index_mut(ti).a = to_pre;
-    } else if ee == te.b {
-        b.insts.index_mut(ti).b = to_pre;
-    } else {
-        b.insts.index_mut(ti).c = to_pre;
-    }
+    piv_retarget_entry(b, e, te, ee, pre);
     // The loop's parameters: its own, then the pointers. Per old instruction and parameter, its new value
     // (NONE: the same).
     let start = b.params.len() as u32;
@@ -17210,17 +16867,7 @@ fn pc_loop(b: &mut Body, h: u32, ptr: u32, pa: []u32, ps: []u32, map: &mut Vecto
     args.push(ast::pick(down, n, zero));
     let to_h = b.edge(h, &args);
     let _ = piv_put(b, Inst { op: O_JMP, ty: T_NONE, aux: 0, a: to_h, b: 0, c: 0 }, th.a);
-    let noargs: []Value = [];
-    let to_pre = b.edge(pre, noargs);
-    let ek = b.blocks[e as usize];
-    let ti = (ek.start + ek.len - 1) as usize;
-    if te.op == O_JMP {
-        b.insts.index_mut(ti).a = to_pre;
-    } else if ee == te.b {
-        b.insts.index_mut(ti).b = to_pre;
-    } else {
-        b.insts.index_mut(ti).c = to_pre;
-    }
+    piv_retarget_entry(b, e, te, ee, pre);
     // The header's parameters: its own, then the counter. Per old instruction and parameter, its new value
     // (NONE: the same).
     let start = b.params.len() as u32;

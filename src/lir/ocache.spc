@@ -18,66 +18,16 @@ import std::platform::process;
 import std::platform::clock as pclock;
 import sc_runtime;
 
-extend Inst as Persist {
-    fn plain() bool {
-        return true;
-    }
-
-    fn save(self: &Inst, w: &mut Writer) {
-        save_bytes(self, w);
-    }
-
-    fn load(self: &mut Inst, r: &mut Reader) {
-        load_bytes(self, r);
-    }
-}
-
-extend Block as Persist {
-    fn plain() bool {
-        return true;
-    }
-
-    fn save(self: &Block, w: &mut Writer) {
-        save_bytes(self, w);
-    }
-
-    fn load(self: &mut Block, r: &mut Reader) {
-        load_bytes(self, r);
-    }
-}
-
-extend Loc as Persist {
-    fn plain() bool {
-        return true;
-    }
-
-    fn save(self: &Loc, w: &mut Writer) {
-        save_bytes(self, w);
-    }
-
-    fn load(self: &mut Loc, r: &mut Reader) {
-        load_bytes(self, r);
-    }
-}
+extend Inst as PlainPersist {}
+extend Block as PlainPersist {}
+extend Loc as PlainPersist {}
 
 // A slot has padding after its alignment: field by field.
 extend Slot as Persist {}
 
 extend Cpu as Persist {}
 
-extend Scope as Persist {
-    fn plain() bool {
-        return true;
-    }
-
-    fn save(self: &Scope, w: &mut Writer) {
-        save_bytes(self, w);
-    }
-
-    fn load(self: &mut Scope, r: &mut Reader) {
-        load_bytes(self, r);
-    }
-}
+extend Scope as PlainPersist {}
 
 extend Body as Persist {
     fn save(self: &Body, w: &mut Writer) {

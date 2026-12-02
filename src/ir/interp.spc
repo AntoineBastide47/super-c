@@ -538,221 +538,153 @@ const fn libm_exact(name: str) bool {
     return name == "sqrt" || name == "fabs" || name == "floor" || name == "ceil" || name == "trunc" || name == "round" || name == "fmod" || name == "copysign" || name == "fmin" || name == "fmax" || name == "fma";
 }
 
+const LIBM1_NAMES: [str<'static>; 26] = [
+    "sqrt",
+    "cbrt",
+    "exp",
+    "exp2",
+    "expm1",
+    "log",
+    "log2",
+    "log10",
+    "log1p",
+    "sin",
+    "cos",
+    "tan",
+    "asin",
+    "acos",
+    "atan",
+    "sinh",
+    "cosh",
+    "tanh",
+    "asinh",
+    "acosh",
+    "atanh",
+    "floor",
+    "ceil",
+    "round",
+    "trunc",
+    "fabs",
+];
+
+const LIBM2_NAMES: [str<'static>; 7] = ["pow", "hypot", "atan2", "fmod", "copysign", "fmin", "fmax"];
+
+const fn libm_idx(names: []str<'static>, name: str) i32 {
+    for i in 0..names.len() {
+        if names[i] == name {
+            return i as i32;
+        }
+    }
+    return -1;
+}
+
 pub(package) const fn libm1(name: str, x: f64) DblRes {
-    if name == "sqrt" {
-        return DblRes { ok: true, v: math::sqrt(x) };
+    let k = libm_idx(LIBM1_NAMES[0..26], name);
+    if k < 0 {
+        return DblRes { ok: false, v: 0.0 };
     }
-    if name == "cbrt" {
-        return DblRes { ok: true, v: math::cbrt(x) };
-    }
-    if name == "exp" {
-        return DblRes { ok: true, v: math::exp(x) };
-    }
-    if name == "exp2" {
-        return DblRes { ok: true, v: math::exp2(x) };
-    }
-    if name == "expm1" {
-        return DblRes { ok: true, v: math::expm1(x) };
-    }
-    if name == "log" {
-        return DblRes { ok: true, v: math::log(x) };
-    }
-    if name == "log2" {
-        return DblRes { ok: true, v: math::log2(x) };
-    }
-    if name == "log10" {
-        return DblRes { ok: true, v: math::log10(x) };
-    }
-    if name == "log1p" {
-        return DblRes { ok: true, v: math::log1p(x) };
-    }
-    if name == "sin" {
-        return DblRes { ok: true, v: math::sin(x) };
-    }
-    if name == "cos" {
-        return DblRes { ok: true, v: math::cos(x) };
-    }
-    if name == "tan" {
-        return DblRes { ok: true, v: math::tan(x) };
-    }
-    if name == "asin" {
-        return DblRes { ok: true, v: math::asin(x) };
-    }
-    if name == "acos" {
-        return DblRes { ok: true, v: math::acos(x) };
-    }
-    if name == "atan" {
-        return DblRes { ok: true, v: math::atan(x) };
-    }
-    if name == "sinh" {
-        return DblRes { ok: true, v: math::sinh(x) };
-    }
-    if name == "cosh" {
-        return DblRes { ok: true, v: math::cosh(x) };
-    }
-    if name == "tanh" {
-        return DblRes { ok: true, v: math::tanh(x) };
-    }
-    if name == "asinh" {
-        return DblRes { ok: true, v: math::asinh(x) };
-    }
-    if name == "acosh" {
-        return DblRes { ok: true, v: math::acosh(x) };
-    }
-    if name == "atanh" {
-        return DblRes { ok: true, v: math::atanh(x) };
-    }
-    if name == "floor" {
-        return DblRes { ok: true, v: math::floor(x) };
-    }
-    if name == "ceil" {
-        return DblRes { ok: true, v: math::ceil(x) };
-    }
-    if name == "round" {
-        return DblRes { ok: true, v: math::round(x) };
-    }
-    if name == "trunc" {
-        return DblRes { ok: true, v: math::trunc(x) };
-    }
-    if name == "fabs" {
-        return DblRes { ok: true, v: math::fabs(x) };
-    }
-    return DblRes { ok: false, v: 0.0 };
+    let v = switch k {
+        0 => math::sqrt(x),
+        1 => math::cbrt(x),
+        2 => math::exp(x),
+        3 => math::exp2(x),
+        4 => math::expm1(x),
+        5 => math::log(x),
+        6 => math::log2(x),
+        7 => math::log10(x),
+        8 => math::log1p(x),
+        9 => math::sin(x),
+        10 => math::cos(x),
+        11 => math::tan(x),
+        12 => math::asin(x),
+        13 => math::acos(x),
+        14 => math::atan(x),
+        15 => math::sinh(x),
+        16 => math::cosh(x),
+        17 => math::tanh(x),
+        18 => math::asinh(x),
+        19 => math::acosh(x),
+        20 => math::atanh(x),
+        21 => math::floor(x),
+        22 => math::ceil(x),
+        23 => math::round(x),
+        24 => math::trunc(x),
+        _ => math::fabs(x),
+    };
+    return DblRes { ok: true, v: v };
 }
 
 pub(package) const fn libm2(name: str, x: f64, y: f64) DblRes {
-    if name == "pow" {
-        return DblRes { ok: true, v: math::pow(x, y) };
+    let k = libm_idx(LIBM2_NAMES[0..7], name);
+    if k < 0 {
+        return DblRes { ok: false, v: 0.0 };
     }
-    if name == "hypot" {
-        return DblRes { ok: true, v: math::hypot(x, y) };
-    }
-    if name == "atan2" {
-        return DblRes { ok: true, v: math::atan2(x, y) };
-    }
-    if name == "fmod" {
-        return DblRes { ok: true, v: math::fmod(x, y) };
-    }
-    if name == "copysign" {
-        return DblRes { ok: true, v: math::copysign(x, y) };
-    }
-    if name == "fmin" {
-        return DblRes { ok: true, v: math::fmin(x, y) };
-    }
-    if name == "fmax" {
-        return DblRes { ok: true, v: math::fmax(x, y) };
-    }
-    return DblRes { ok: false, v: 0.0 };
+    let v = switch k {
+        0 => math::pow(x, y),
+        1 => math::hypot(x, y),
+        2 => math::atan2(x, y),
+        3 => math::fmod(x, y),
+        4 => math::copysign(x, y),
+        5 => math::fmin(x, y),
+        _ => math::fmax(x, y),
+    };
+    return DblRes { ok: true, v: v };
 }
 
 // libm1 over the f32 function of the same name (`sqrtf` for "sqrt"): the f64 result narrowed to
 // f32 can differ from the f32 function the program calls.
 pub(package) const fn libm1f(name: str, x: f32) DblRes {
-    if name == "sqrt" {
-        return DblRes { ok: true, v: math::sqrtf(x) };
+    let k = libm_idx(LIBM1_NAMES[0..26], name);
+    if k < 0 {
+        return DblRes { ok: false, v: 0.0 };
     }
-    if name == "cbrt" {
-        return DblRes { ok: true, v: math::cbrtf(x) };
-    }
-    if name == "exp" {
-        return DblRes { ok: true, v: math::expf(x) };
-    }
-    if name == "exp2" {
-        return DblRes { ok: true, v: math::exp2f(x) };
-    }
-    if name == "expm1" {
-        return DblRes { ok: true, v: math::expm1f(x) };
-    }
-    if name == "log" {
-        return DblRes { ok: true, v: math::logf(x) };
-    }
-    if name == "log2" {
-        return DblRes { ok: true, v: math::log2f(x) };
-    }
-    if name == "log10" {
-        return DblRes { ok: true, v: math::log10f(x) };
-    }
-    if name == "log1p" {
-        return DblRes { ok: true, v: math::log1pf(x) };
-    }
-    if name == "sin" {
-        return DblRes { ok: true, v: math::sinf(x) };
-    }
-    if name == "cos" {
-        return DblRes { ok: true, v: math::cosf(x) };
-    }
-    if name == "tan" {
-        return DblRes { ok: true, v: math::tanf(x) };
-    }
-    if name == "asin" {
-        return DblRes { ok: true, v: math::asinf(x) };
-    }
-    if name == "acos" {
-        return DblRes { ok: true, v: math::acosf(x) };
-    }
-    if name == "atan" {
-        return DblRes { ok: true, v: math::atanf(x) };
-    }
-    if name == "sinh" {
-        return DblRes { ok: true, v: math::sinhf(x) };
-    }
-    if name == "cosh" {
-        return DblRes { ok: true, v: math::coshf(x) };
-    }
-    if name == "tanh" {
-        return DblRes { ok: true, v: math::tanhf(x) };
-    }
-    if name == "asinh" {
-        return DblRes { ok: true, v: math::asinhf(x) };
-    }
-    if name == "acosh" {
-        return DblRes { ok: true, v: math::acoshf(x) };
-    }
-    if name == "atanh" {
-        return DblRes { ok: true, v: math::atanhf(x) };
-    }
-    if name == "floor" {
-        return DblRes { ok: true, v: math::floorf(x) };
-    }
-    if name == "ceil" {
-        return DblRes { ok: true, v: math::ceilf(x) };
-    }
-    if name == "round" {
-        return DblRes { ok: true, v: math::roundf(x) };
-    }
-    if name == "trunc" {
-        return DblRes { ok: true, v: math::truncf(x) };
-    }
-    if name == "fabs" {
-        return DblRes { ok: true, v: math::fabsf(x) };
-    }
-    return DblRes { ok: false, v: 0.0 };
+    let v = switch k {
+        0 => math::sqrtf(x),
+        1 => math::cbrtf(x),
+        2 => math::expf(x),
+        3 => math::exp2f(x),
+        4 => math::expm1f(x),
+        5 => math::logf(x),
+        6 => math::log2f(x),
+        7 => math::log10f(x),
+        8 => math::log1pf(x),
+        9 => math::sinf(x),
+        10 => math::cosf(x),
+        11 => math::tanf(x),
+        12 => math::asinf(x),
+        13 => math::acosf(x),
+        14 => math::atanf(x),
+        15 => math::sinhf(x),
+        16 => math::coshf(x),
+        17 => math::tanhf(x),
+        18 => math::asinhf(x),
+        19 => math::acoshf(x),
+        20 => math::atanhf(x),
+        21 => math::floorf(x),
+        22 => math::ceilf(x),
+        23 => math::roundf(x),
+        24 => math::truncf(x),
+        _ => math::fabsf(x),
+    };
+    return DblRes { ok: true, v: v };
 }
 
 // libm2 over the f32 function of the same name.
 pub(package) const fn libm2f(name: str, x: f32, y: f32) DblRes {
-    if name == "pow" {
-        return DblRes { ok: true, v: math::powf(x, y) };
+    let k = libm_idx(LIBM2_NAMES[0..7], name);
+    if k < 0 {
+        return DblRes { ok: false, v: 0.0 };
     }
-    if name == "hypot" {
-        return DblRes { ok: true, v: math::hypotf(x, y) };
-    }
-    if name == "atan2" {
-        return DblRes { ok: true, v: math::atan2f(x, y) };
-    }
-    if name == "fmod" {
-        return DblRes { ok: true, v: math::fmodf(x, y) };
-    }
-    if name == "copysign" {
-        return DblRes { ok: true, v: math::copysignf(x, y) };
-    }
-    if name == "fmin" {
-        return DblRes { ok: true, v: math::fminf(x, y) };
-    }
-    if name == "fmax" {
-        return DblRes { ok: true, v: math::fmaxf(x, y) };
-    }
-    return DblRes { ok: false, v: 0.0 };
+    let v = switch k {
+        0 => math::powf(x, y),
+        1 => math::hypotf(x, y),
+        2 => math::atan2f(x, y),
+        3 => math::fmodf(x, y),
+        4 => math::copysignf(x, y),
+        5 => math::fminf(x, y),
+        _ => math::fmaxf(x, y),
+    };
+    return DblRes { ok: true, v: v };
 }
 
 /// A concrete call's instance of generic function `f` whose body holds a static_assert: its own
@@ -766,19 +698,7 @@ pub(package) struct InstAssert {
     pub(package) ats: [TypeId; 8],
 }
 
-extend InstAssert as Persist {
-    fn plain() bool {
-        return true;
-    }
-
-    fn save(self: &InstAssert, w: &mut Writer) {
-        save_bytes(self, w);
-    }
-
-    fn load(self: &mut InstAssert, r: &mut Reader) {
-        load_bytes(self, r);
-    }
-}
+extend InstAssert as PlainPersist {}
 
 /// A recorded failed fold (deduped per node); the driver renders these after emission.
 pub(package) struct IFoldErr {
@@ -1191,163 +1111,30 @@ pub(package) struct Interp {
 pub(package) fn interp_new(pkg: *const loader::Package) Interp {
     return Interp {
         pkg: pkg,
-        steps: 0,
         max_steps: IT_DEFAULT_STEPS,
         max_slots: IT_DEFAULT_SLOTS,
-        build_steps: 0,
-        build_mem: 0,
         objs: UnsafeCell::<Vector<IObj>>::new(Vector::<IObj>::new()),
-        objs_live: 0,
-        live_slots: 0,
-        free_ids: Vector::<u32>::new(),
-        alog: Vector::<u32>::new(),
-        lvl: 0,
-        ndepth: 0,
-        inst_n: 0,
         defer_base: -1,
-        deferred: false,
         defer_task: DTask { kind: DT_ITEM, id: 0, m: 0, node: NODE_NONE },
-        fold_fail: Set::<u64>::new(),
-        lane_fail: Map::<u64, u8>::new(),
-        esc_work: Vector::<u32>::new(),
-        esc_ptrs: Vector::<u32>::new(),
-        slot_cap: 0,
-        zcell: 0,
-        failed: false,
-        ffi: false,
-        pun_ok: false,
         pun_slot: -1,
-        deref_obj: 0,
-        trap: "",
         trap_kind: IT_TRAP_NONE,
-        trap_steps: 0,
-        trap_depth: 0,
-        nframes: 0,
-        trap_nframes: 0,
         lsvc: lay::Svc::new(pkg),
-        csteps: Vector::<ConstStep>::new(),
-        bodies: Vector::<Box<irl::Lowerer>>::new(),
-        body_keys: Vector::<u64>::new(),
-        body_plain: Vector::<u64>::new(),
-        body_ix: Map::<u64, u64>::new(),
-        body_def: Vector::<BodyKey>::new(),
-        body_binds: Vector::<ISub>::new(),
-        body_slot: Vector::<u64>::new(),
-        keep_view: null,
-        copy_kept: false,
-        parent: null,
-        st_lookups: 0,
-        st_kept_hits: 0,
-        st_fresh: 0,
-        st_fresh_generic: 0,
-        st_fresh_miss: 0,
-        cont_memo: Map::<u64, u64>::new(),
-        method_memo: Map::<MKey, u64>::new(),
-        conf_memo: Map::<MKey, u64>::new(),
-        conf_pool: Vector::<DefId>::new(),
-        ext_ix: Map::<u64, u64>::new(),
-        ext_pool: Vector::<DefId>::new(),
-        ext_built: false,
-        libm_ix: Map::<u64, u32>::new(),
-        libm_built: false,
         call_memo: CallMemo::new(),
-        item_memo: Map::<u64, IVal>::new(),
-        item_active: Vector::<u64>::new(),
-        item_seen: Set::<u64>::new(),
-        item_fail: Map::<u64, ItemFail>::new(),
-        item_fail_frames: Vector::<DefId>::new(),
-        item_objs: Map::<u64, IVal>::new(),
-        item_aggs: Map::<u64, IVal>::new(),
-        item_frozen: Vector::<IObj>::new(),
-        item_dead: Map::<u64, ItemFail>::new(),
-        item_dead_frames: Vector::<DefId>::new(),
-        item_cells: Map::<u64, u32>::new(),
-        rets: Vector::<IVal>::new(),
-        argpool: Vector::<Vector<IVal>>::new(),
-        ufree: Set::<u64>::new(),
-        ufree_built: false,
-        subst: Vector::<ISub>::new(),
-        sub_base: 0,
-        view_memo: Map::<u64, DeclView>::new(),
-        lane_memo: Map::<u64, u32>::new(),
-        fold_memo: Map::<u64, i64>::new(),
-        fold_rows: Vector::<FoldRow>::new(),
-        lane_rows: Vector::<LaneRow>::new(),
-        lane_envs: Vector::<irl::LSub>::new(),
-        lane_pool: Vector::<u64>::new(),
-        statics: Vector::<StaticObj>::new(),
-        all_typed: false,
-        record_folds: false,
-        record_pause: 0,
-        trap_in_constfn: false,
-        elock_on: false,
         cur_item: loader::ITEM_NONE,
-        reach: null,
         elock_sem: psy::Semaphore::new(1),
-        elock_owner: 0,
-        elock_depth: 0,
         wl_own: -1,
-        lint_on: false,
         top_span: tok::Span { start: 0, end: 0 },
         trap_span: tok::Span { start: 0, end: 0 },
-        in_run: 0,
-        ev_depth: 0,
-        fold_errs: Vector::<IFoldErr>::new(),
-        fold_seen: Set::<u64>::new(),
-        ememo: Map::<u64, IVal>::new(),
-        dbuf: String::new(),
-        trap_texts: Vector::<String>::new(),
-        sref: Map::<u64, i64>::new(),
-        whole: Set::<u64>::new(),
-        ran0: Set::<u64>::new(),
-        fx: Vector::<Vector<u8>>::new(),
-        fxd: Vector::<Vector<u8>>::new(),
-        fx_no: Map::<u64, FxNo>::new(),
-        fx_depth: 0,
-        pending: Vector::<u64>::new(),
-        pending_consts: Vector::<u64>::new(),
-        pending_strict: Vector::<bool>::new(),
-        inst_asserts: Vector::<InstAssert>::new(),
-        inst_asserts_failed: false,
-        sa_list: Vector::<Vector<NodeId>>::new(),
-        sa_built: Vector::<bool>::new(),
-        sa_done: Set::<u64>::new(),
-        body_missing: Vector::<bool>::new(),
-        body_miss_n: 0,
-        dyn_rec: false,
-        reads: null,
-        vals: null,
-        breads: null,
-        breads_seen: Set::<u64>::new(),
-        rd_owner: Vector::<u64>::new(),
-        cinit: Map::<u64, u64>::new(),
-        cinit_mods: Set::<u32>::new(),
-        reads_seen: Set::<u64>::new(),
         reads_last: u64::MAX,
-        reads_ba: Map::<u64, bool>::new(),
-        rd_log: Vector::<u64>::new(),
-        rd_cap: 0,
         entry_site: loader::CE_SITE_NONE,
-        rd_sites: Vector::<u32>::new(),
-        rdeps: Map::<u64, Vector<u64>>::new(),
-        err_refused: false,
-        ticks: 0,
-        unsup_ticks: 0,
         unsup_rv: 0xFF,
         unsup_term: 0xFF,
         unsup_callee: DefId { module: 0, node: NODE_NONE },
-        unsup_m: 0,
         unsup_span: tok::Span { start: 0, end: 0 },
-        line_tabs: Map::<ModuleId, Vector<u32>>::new(),
-        pa_on: false,
-        pa_set: false,
         pa_kind: PA_PLAIN,
-        pa_clause: 0,
         pa_owner: DefId { module: 0, node: NODE_NONE },
-        pa_depth: 0,
         pa_span: tok::Span { start: 0, end: 0 },
         pa_top: tok::Span { start: 0, end: 0 },
-        pa_refs: Vector::<u32>::new(),
     };
 }
 
@@ -1554,10 +1341,7 @@ extend Interp {
             self.trap_depth = self.item_active.len() as u32;
             self.trap_kind = kind;
             self.trap_steps = self.steps;
-            let mut n = self.nframes;
-            if n > IT_MAX_FRAMES {
-                n = IT_MAX_FRAMES;
-            }
+            let n = self.nframes.min(IT_MAX_FRAMES);
             self.trap_nframes = n as u8;
             self.trap_span = self.top_span;
             for i in 0..n {
@@ -1565,6 +1349,12 @@ extend Interp {
             }
         }
         self.failed = true;
+    }
+
+    @cold
+    const fn trap_none(self: &mut Self, kind: u8, msg: str<'static>) IVal {
+        self.it_trap(kind, msg);
+        return none();
     }
 
     // A vector's lanes object (`vec_tag`) as static data: an array of its lanes inside its struct.
@@ -2082,27 +1872,39 @@ extend Interp {
         return out;
     }
 
-    // Write `v` through abstract pointer `pv` with `loadp`'s trap ladder; an aggregate the pointer
-    // addresses takes `v`'s contents in place, as `*r = v` does (`write_place`).
-    fn store_through(self: &mut Self, pv: IVal, v: IVal) bool {
+    // Validate pointer `pv` against null and dead traps and return its live object (or null).
+    const fn deref_obj(self: &mut Self, pv: IVal) *mut IObj {
         if pv.kind != IV_PTR {
-            return false;
+            return null;
         }
         let id = pv_obj(pv);
         if id == 0 {
             if pv_off(pv) != 0 {
-                return self.fail();
+                let _ = self.fail();
+                return null;
             }
             self.it_trap(IT_TRAP_UB_NULL_DEREF, "null dereference");
-            return false;
+            return null;
         }
         let o = self.obj_ptr(id);
         if o == null {
-            return false;
+            return null;
         }
         if unsafe (*o).dead != 0 {
-            return self.dead_trap(unsafe (*o).dead);
+            let _ = self.dead_trap(unsafe (*o).dead);
+            return null;
         }
+        return o;
+    }
+
+    // Write `v` through abstract pointer `pv` with `loadp`'s trap ladder; an aggregate the pointer
+    // addresses takes `v`'s contents in place, as `*r = v` does (`write_place`).
+    fn store_through(self: &mut Self, pv: IVal, v: IVal) bool {
+        let o = self.deref_obj(pv);
+        if o == null {
+            return false;
+        }
+        let id = pv_obj(pv);
         let off = pv_off(pv) as usize;
         if off >= unsafe (*o).slots.len() {
             self.it_trap(IT_TRAP_UB_OOB, "out-of-bounds access");
@@ -2130,26 +1932,11 @@ extend Interp {
 
     // Read through an abstract pointer with the null/dead/bounds trap ladder.
     const fn loadp(self: &mut Self, pv: IVal, out: &mut IVal) bool {
-        if pv.kind != IV_PTR {
-            return false;
-        }
-        let id = pv_obj(pv);
-        if id == 0 {
-            // offset 0 is the true null; a nonzero offset is a storage-free SENTINEL (see
-            // cast_pointer): its access is elided by the backend, so it fails benignly here
-            if pv_off(pv) != 0 {
-                return self.fail();
-            }
-            self.it_trap(IT_TRAP_UB_NULL_DEREF, "null dereference");
-            return false;
-        }
-        let o = self.obj_ptr(id);
+        let o = self.deref_obj(pv);
         if o == null {
             return false;
         }
-        if unsafe (*o).dead != 0 {
-            return self.dead_trap(unsafe (*o).dead);
-        }
+        let id = pv_obj(pv);
         if pv_off(pv) as usize >= unsafe (*o).slots.len() {
             let mut fo: u32 = 0;
             let mut fs: u32 = 0;
@@ -2698,6 +2485,57 @@ extend Interp {
         return false;
     }
 
+    // Unify conformance `iid` (module `xm`, extend `ed`, `list` already bound for the target)
+    // against resolved bound interface arguments `wm[0..dn]`/`wt[0..dn]`, verify bounds in pool
+    // `bmod`, and append the bindings to `obinds`.
+    fn match_conf_args(
+        self: &mut Self,
+        xm: ModuleId,
+        iid: NodeId,
+        gens: NodeList,
+        dt: TypeId,
+        dn: u8,
+        wm: []ModuleId,
+        wt: []TypeId,
+        bmod: ModuleId,
+        list: &mut Vector<ISub>,
+        obinds: &mut Vector<ISub>,
+    ) bool {
+        let xa = unsafe &*self.p().module_syntax(xm);
+        let ci = *xa.instance(xa.type_at(dt).as_data.inst);
+        if ci.n != dn {
+            return false;
+        }
+        for k in 0..ci.n {
+            if !self.iunify(xm, unsafe ci.args[k as usize], wm[k as usize], wt[k as usize], xm, gens, list, 0) {
+                return false;
+            }
+        }
+        if !self.isub_bounds_hold(xm, iid, list, bmod) {
+            return false;
+        }
+        for q in 0..list.len() {
+            obinds.push(*list.at(q));
+        }
+        return true;
+    }
+
+    // Resolve the arguments of bound interface `iface` (a `dyn I<..>` in pool `bmod`) into `wm`/`wt`.
+    fn resolve_iface_args(self: &mut Self, bmod: ModuleId, iface: TypeId, wm: []mut ModuleId, wt: []mut TypeId) (
+        bool,
+        DefId,
+        u8
+    ) {
+        let ba = unsafe &*self.p().module_ast_const(bmod);
+        let di = *ba.instance(ba.type_at(iface).as_data.inst);
+        for k in 0..di.n {
+            if !self.rty(bmod, unsafe di.args[k as usize], &mut wm[k as usize], &mut wt[k as usize]) {
+                return (false, DefId { module: di.module, node: di.decl }, di.n);
+            }
+        }
+        return (true, DefId { module: di.module, node: di.decl }, di.n);
+    }
+
     // The generic conformance (`ext_blanket`) to the interface of member `fm`/`container` whose
     // target parameter takes receiver `(sm, st)` and whose arguments match bound interface `iface`
     // (a `dyn I<..>` type of `b`'s module; TYPE_NONE: any), its parameters bound into `obinds`; node
@@ -2712,54 +2550,48 @@ extend Interp {
         obinds: &mut Vector<ISub>,
     ) DefId {
         let none = DefId { module: 0, node: NODE_NONE };
-        let mut di = TyInstance { module: 0, decl: NODE_NONE, n: 0 };
+        let mut wm: [ModuleId; 8] = [[0] = 0];
+        let mut wt: [TypeId; 8] = [[0] = TYPE_NONE];
+        let mut dn: u8 = 0;
         if iface != TYPE_NONE {
-            let ba = unsafe &*self.p().module_ast_const(b.module);
-            di = *ba.instance(ba.type_at(iface).as_data.inst);
+            let (rok, _, n) = self.resolve_iface_args(b.module, iface, wm[0..8], wt[0..8]);
+            if !rok {
+                return none;
+            }
+            dn = n;
         }
         let mut cands = Vector::<DefId>::new();
         self.iface_exts(ifd, &mut cands);
         for ci0 in 0..cands.len() {
-            let xm = cands.at(ci0).module as usize;
+            let xm = cands.at(ci0).module;
             let iid = cands.at(ci0).node;
-            let xa = unsafe &*self.p().module_syntax(xm as ModuleId);
+            let xa = unsafe &*self.p().module_syntax(xm);
             let ed = unsafe xa.ext(iid).extend_def;
-            let bp = ext_blanket_syn(xa, xm as ModuleId, iid);
+            let bp = ext_blanket_syn(xa, xm, iid);
             if bp < 0 {
                 continue;
             }
-            if !self.ext_readable(xm as ModuleId, iid) {
+            if !self.ext_readable(xm, iid) {
                 return none;
             }
             let mut list = Vector::<ISub>::new();
-            if !self.subst_add(&mut list, xm as ModuleId, unsafe xa.list(ed.generics)[bp as usize], sm, st) {
+            if !self.subst_add(&mut list, xm, unsafe xa.list(ed.generics)[bp as usize], sm, st) {
                 continue;
             }
             let dt = xa.type_of(ed.interface_type);
-            let mut ok = true;
             if iface != TYPE_NONE && dt != TYPE_NONE {
-                let ci = *xa.instance(xa.type_at(dt).as_data.inst);
-                ok = ci.n == di.n;
-                for k in 0..ci.n {
-                    let mut wm: ModuleId = 0;
-                    let mut wt = TYPE_NONE;
-                    ok = ok && self.rty(b.module, unsafe di.args[k as usize], &mut wm, &mut wt) && self.iunify(
-                        xm as ModuleId,
-                        unsafe ci.args[k as usize],
-                        wm,
-                        wt,
-                        xm as ModuleId,
-                        ed.generics,
-                        &mut list,
-                        0,
-                    );
+                let saved = obinds.len();
+                if self.match_conf_args(xm, iid, ed.generics, dt, dn, wm[0..8], wt[0..8], b.module, &mut list, obinds) {
+                    if list.len() as u32 == ed.generics.len {
+                        return DefId { module: xm, node: iid };
+                    }
+                    obinds.truncate(saved);
                 }
-            }
-            if ok && list.len() as u32 == ed.generics.len && self.isub_bounds_hold(xm as ModuleId, iid, &list, b.module) {
+            } else if list.len() as u32 == ed.generics.len && self.isub_bounds_hold(xm, iid, &list, b.module) {
                 for q in 0..list.len() {
                     obinds.push(*list.at(q));
                 }
-                return DefId { module: xm as ModuleId, node: iid };
+                return DefId { module: xm, node: iid };
             }
         }
         return none;
@@ -3609,7 +3441,9 @@ extend Interp {
                 let a = unsafe &*p.module_ast_const(m as ModuleId);
                 for i in p.idx().mod_items[m as usize]..p.idx().mod_items[m as usize + 1] {
                     let it = p.idx().items.at(i as usize);
-                    if it.kind != loader::ItemKind::IK_CONST as u8 || !a.valid(it.node) || a.at_const(it.node).kind != NodeKind::NODE_CONST {
+                    if it.kind != loader::ItemKind::IK_CONST as u8 && it.kind != loader::ItemKind::IK_ASSOC_CONST as u8 || !a.valid(
+                        it.node,
+                    ) || a.at_const(it.node).kind != NodeKind::NODE_CONST {
                         continue;
                     }
                     let cd = unsafe a.at_const(it.node).as_data.const_def;
@@ -3741,11 +3575,7 @@ extend Interp {
             return;
         }
         let mut cont = NODE_NONE;
-        let item9 = if self.container_of(m, fnode, &mut cont) == 0 {
-            fnode
-        } else {
-            cont
-        };
+        let item9 = pick(self.container_of(m, fnode, &mut cont) == 0, fnode, cont);
         self.note_dyn_edge(m, item9);
     }
 
@@ -5450,8 +5280,7 @@ extend Interp {
         }
         for i in 0..self.item_active.len() {
             if self.item_active[i] == key {
-                self.it_trap(IT_TRAP_CYCLE, "cyclic constant dependency");
-                return none();
+                return self.trap_none(IT_TRAP_CYCLE, "cyclic constant dependency");
             }
         }
         if a.at_const(cnode).kind != NodeKind::NODE_CONST {
@@ -5737,8 +5566,7 @@ extend Interp {
         }
         // counted inside the current constant's evaluation, whose own depth it is
         if self.inst_n >= IT_ITEM_MAX_NEST {
-            self.it_trap(IT_TRAP_BUDGET_DEPTH, "constant evaluation nests too deeply");
-            return none();
+            return self.trap_none(IT_TRAP_BUDGET_DEPTH, "constant evaluation nests too deeply");
         }
         let mut lw = self.lowerer(m, cnode);
         for i in 0..binds.len() {
@@ -6063,10 +5891,62 @@ extend Interp {
         return self.str_object(m, v.ty, &mut bytes);
     }
 
+    // Allocate a NUL-terminated byte block and wrap it as a `str` struct (or raw pointer when `as_ptr`).
+    fn make_str_val(
+        self: &mut Self,
+        dm: ModuleId,
+        dn: NodeId,
+        tm: ModuleId,
+        ty: TypeId,
+        ptr: *const u8,
+        nb: u32,
+        is_static: bool,
+        as_ptr: bool,
+    ) IVal {
+        let block = if is_static {
+            self.obj_static(nb + 1)
+        } else {
+            self.obj_new(nb + 1)
+        };
+        if block == 0 {
+            return none();
+        }
+        let bo = self.obj_ptr(block);
+        unsafe (*bo).heap = 1;
+        unsafe (*bo).bytes = nb + 1;
+        unsafe (*bo).em = 0;
+        unsafe (*bo).et = Ast::builtin(BuiltinType::BT_U8);
+        unsafe (*bo).esz = 1;
+        for k in 0..nb {
+            unsafe (*self.obj_ptr(block)).slots.set(
+                k as usize,
+                iv_int(0, Ast::builtin(BuiltinType::BT_U8), unsafe ptr[k as usize]),
+            );
+        }
+        unsafe (*self.obj_ptr(block)).slots.set(nb as usize, iv_int(0, Ast::builtin(BuiltinType::BT_U8), 0));
+        if as_ptr {
+            return iv_ptr(0, ty, block, 0);
+        }
+        let dv = self.decl_view(dm, dn);
+        if dv.fp < 0 || dv.fl < 0 {
+            return if is_static {
+                self.bail()
+            } else {
+                none()
+            };
+        }
+        let so = self.obj_decl(self.field_count(dm, dn), dm, dn);
+        if so == 0 {
+            return none();
+        }
+        unsafe (*self.obj_ptr(so)).slots.set(dv.fp as usize, iv_ptr(0, TYPE_NONE, block, 0));
+        unsafe (*self.obj_ptr(so)).slots.set(dv.fl as usize, iv_int(0, Ast::builtin(BuiltinType::BT_USIZE), nb));
+        return IVal { kind: IV_OBJ, tm: tm, ty: ty, i: so, f: 0.0 };
+    }
+
     // A `str` value of type `ty` (of module `m`) over a static copy of `bytes`; for a pointer type, the
     // copy's address.
     fn str_object(self: &mut Self, m: ModuleId, ty: TypeId, bytes: &mut Vector<u8>) IVal {
-        // the str struct decl comes from the value's own type; a pointer type takes the bytes' address
         let a = unsafe &*self.p().module_ast_const(m);
         let mut dm: ModuleId = 0;
         let mut dn = NODE_NONE;
@@ -6085,42 +5965,7 @@ extend Interp {
         if dn == NODE_NONE && !ptr {
             return self.bail();
         }
-        // The C literal the emitter spells ends in a NUL past `len`, which code that hands a literal's
-        // `ptr()` to a C string API reads: the block holds it too, so compile time agrees.
-        let nb = bytes.len() as u32;
-        bytes.push(0);
-        let block = self.obj_static(nb + 1);
-        if block == 0 {
-            return none();
-        }
-        let bo = self.obj_ptr(block);
-        unsafe (*bo).heap = 1;
-        unsafe (*bo).bytes = nb + 1;
-        unsafe (*bo).em = 0;
-        unsafe (*bo).et = Ast::builtin(BuiltinType::BT_U8);
-        unsafe (*bo).esz = 1;
-        for k in 0..nb + 1 {
-            unsafe (*self.obj_ptr(block)).slots.set(
-                k as usize,
-                iv_int(0, Ast::builtin(BuiltinType::BT_U8), bytes[k as usize]),
-            );
-        }
-        if ptr {
-            return iv_ptr(0, ty, block, 0);
-        }
-        let so = self.obj_decl(self.field_count(dm, dn), dm, dn);
-        if so == 0 {
-            return none();
-        }
-        let dv = self.decl_view(dm, dn);
-        let ptr_i = dv.fp;
-        let len_i = dv.fl;
-        if ptr_i < 0 || len_i < 0 {
-            return self.bail();
-        }
-        unsafe (*self.obj_ptr(so)).slots.set(ptr_i as usize, iv_ptr(0, TYPE_NONE, block, 0));
-        unsafe (*self.obj_ptr(so)).slots.set(len_i as usize, iv_int(0, Ast::builtin(BuiltinType::BT_USIZE), nb));
-        return IVal { kind: IV_OBJ, tm: m, ty: ty, i: so, f: 0.0 };
+        return self.make_str_val(dm, dn, m, ty, bytes.as_slice().ptr, bytes.len() as u32, true, ptr);
     }
 
     // A fixed array flowing into a slice-typed destination wraps into a view over its own
@@ -7021,11 +6866,10 @@ extend Interp {
                     t >= 0.0 - half && t < half
                 };
                 if !fits {
-                    self.it_trap(
+                    return self.trap_none(
                         IT_TRAP_UB_OVERFLOW,
                         "`to_int_unchecked` of NaN or of a value outside the integer type",
                     );
-                    return none();
                 }
                 return self.cast(v, b.module, rv.target);
             }
@@ -7211,8 +7055,7 @@ extend Interp {
                 hi += 1; // inclusive end
             }
             if lo < 0 || hi < lo || hi > total {
-                self.it_trap(IT_TRAP_UB_OOB, "out-of-bounds access");
-                return none();
+                return self.trap_none(IT_TRAP_UB_OOB, "out-of-bounds access");
             }
             let sv = self.slice_view(b.module, rv.target, sobj, soff + lo as u32, hi - lo);
             if sv.kind != IV_OBJ {
@@ -7275,8 +7118,7 @@ extend Interp {
                 );
             }
             if rv.c == ir::IN_RETURN_ADDRESS {
-                self.it_trap(IT_TRAP_UNSUPPORTED, "a return address has no compile-time value");
-                return none();
+                return self.trap_none(IT_TRAP_UNSUPPORTED, "a return address has no compile-time value");
             }
             if rv.c == ir::IN_VOLATILE_LOAD {
                 // At compile time a volatile access is an ordinary one.
@@ -7310,8 +7152,7 @@ extend Interp {
                     return none();
                 }
                 if iv.i as u64 >= lv.i as u64 {
-                    self.it_trap(IT_TRAP_UB_OOB, "index out of bounds");
-                    return none();
+                    return self.trap_none(IT_TRAP_UB_OOB, "index out of bounds");
                 }
                 return iv_int(b.module, rv.target, iv.i);
             }
@@ -7335,8 +7176,7 @@ extend Interp {
                         );
                         return none();
                     }
-                    self.it_trap(IT_TRAP_UB_OOB, "index out of bounds");
-                    return none();
+                    return self.trap_none(IT_TRAP_UB_OOB, "index out of bounds");
                 }
                 return iv_int(b.module, rv.target, iv.i);
             }
@@ -7348,8 +7188,7 @@ extend Interp {
                     return self.bail();
                 }
                 if sv.i as u64 > ev.i as u64 || ev.i as u64 > nv.i as u64 {
-                    self.it_trap(IT_TRAP_UB_OOB, "range out of bounds");
-                    return none();
+                    return self.trap_none(IT_TRAP_UB_OOB, "range out of bounds");
                 }
                 return iv_int(b.module, rv.target, ev.i);
             }
@@ -7363,10 +7202,7 @@ extend Interp {
                 if !l.ok {
                     return self.bail();
                 }
-                let mut v = l.size;
-                if rv.c != ir::IN_SIZEOF {
-                    v = l.align;
-                }
+                let v = pick(rv.c != ir::IN_SIZEOF, l.align, l.size);
                 if rv.c == ir::IN_DANGLING {
                     // `dangling::<T>()` is `alignof(T) as *mut T`: the storage-free sentinel cast_pointer folds
                     return iv_ptr(b.module, rv.target, 0, v as u32);
@@ -8970,29 +8806,61 @@ extend Interp {
             let xc = cval_exact(c, pick(cb != BuiltinType::BT_COUNT, cb, lb));
             let eq = xa == xc;
             let lt = xa < xc;
-            if t == TokenType::EqualEqual {
-                return iv_bool(m, target, eq);
+            let res = switch t {
+                TokenType::EqualEqual => eq,
+                TokenType::BangEqual => !eq,
+                TokenType::LessThan => lt,
+                TokenType::LessThanEqual => lt || eq,
+                TokenType::GreaterThan => !lt && !eq,
+                _ => !lt,
+            };
+            return iv_bool(m, target, res);
+        }
+        if t == TokenType::Ampersand || t == TokenType::Pipe || t == TokenType::Caret {
+            let v = switch t {
+                TokenType::Ampersand => a & c,
+                TokenType::Pipe => a | c,
+                _ => a ^ c,
+            };
+            if uns {
+                return iv_int(m, target, wrap_to(ob, v, self.pw()));
             }
-            if t == TokenType::BangEqual {
-                return iv_bool(m, target, !eq);
+            return self.int_op_finish(v, rb, m, target);
+        }
+        if t == TokenType::LeftShift || t == TokenType::RightShift {
+            if c < 0 || c >= bits as i64 {
+                return self.trap_none(IT_TRAP_UB_SHIFT, "shift out of range");
             }
-            if t == TokenType::LessThan {
-                return iv_bool(m, target, lt);
+            if uns {
+                let u = if t == TokenType::LeftShift {
+                    a as u64 << c as u64
+                } else {
+                    let mask = if bits == 64 {
+                        0xFFFFFFFFFFFFFFFFu64
+                    } else {
+                        (1u64 << bits as u64) - 1u64
+                    };
+                    (a as u64 & mask) >> c as u64
+                };
+                return iv_int(m, target, wrap_to(ob, u as i64, self.pw()));
             }
-            if t == TokenType::LessThanEqual {
-                return iv_bool(m, target, lt || eq);
-            }
-            if t == TokenType::GreaterThan {
-                return iv_bool(m, target, !lt && !eq);
-            }
-            return iv_bool(m, target, !lt);
+            let v = if t == TokenType::LeftShift {
+                let sv = (a as u64 << c as u64) as i64;
+                if ob == BuiltinType::BT_COUNT {
+                    sv
+                } else {
+                    wrap_to(ob, sv, self.pw())
+                }
+            } else {
+                a >> c
+            };
+            return self.int_op_finish(v, rb, m, target);
         }
         if uns {
             let ul = a as u64;
             let ur = c as u64;
             let mut u: u64 = 0;
             if t == TokenType::Plus || t == TokenType::Minus || t == TokenType::Star {
-                // Unsigned `+ - *` past the type's range overflows, as signed ones do.
                 let mut o = false;
                 if t == TokenType::Plus {
                     u = ul.wrapping_add(ur);
@@ -9007,52 +8875,21 @@ extend Interp {
                 }
                 if o || !fits(ob, u as i64, self.pw()) {
                     if bt_unbounded(ob) {
-                        // An `int` or `nat` value past 64 bits: no overflow, only one this engine cannot hold.
                         return self.bail();
                     }
-                    self.it_trap(IT_TRAP_UB_OVERFLOW, "arithmetic overflow");
-                    return none();
+                    return self.trap_none(IT_TRAP_UB_OVERFLOW, "arithmetic overflow");
                 }
             } else if t == TokenType::Slash || t == TokenType::Percent {
                 if ur == 0 {
-                    self.it_trap(IT_TRAP_UB_DIV_ZERO, "division by zero");
-                    return none();
+                    return self.trap_none(IT_TRAP_UB_DIV_ZERO, "division by zero");
                 }
-                if t == TokenType::Slash {
-                    u = ul / ur;
-                } else {
-                    u = ul % ur;
-                }
-            } else if t == TokenType::Ampersand {
-                u = ul & ur;
-            } else if t == TokenType::Pipe {
-                u = ul | ur;
-            } else if t == TokenType::Caret {
-                u = ul ^ ur;
-            } else if t == TokenType::LeftShift || t == TokenType::RightShift {
-                if c < 0 || c >= bits as i64 {
-                    self.it_trap(IT_TRAP_UB_SHIFT, "shift out of range");
-                    return none();
-                }
-                if t == TokenType::LeftShift {
-                    u = ul << c as u64;
-                } else {
-                    let mask = if bits == 64 {
-                        0xFFFFFFFFFFFFFFFFu64
-                    } else {
-                        (1u64 << bits as u64) - 1u64
-                    };
-                    u = (ul & mask) >> c as u64;
-                }
+                u = pick(t == TokenType::Slash, ul / ur, ul % ur);
             } else {
                 return self.bail();
             }
             return iv_int(m, target, wrap_to(ob, u as i64, self.pw()));
         }
-        let mut type_min = I64_MIN;
-        if bits != 64 {
-            type_min = (1u64 << (bits - 1) as u64).wrapping_neg() as i64;
-        }
+        let type_min = pick(bits == 64, I64_MIN, (1u64 << (bits - 1) as u64).wrapping_neg() as i64);
         let mut v: i64 = 0;
         if t == TokenType::Plus || t == TokenType::Minus || t == TokenType::Star {
             let o = if t == TokenType::Plus {
@@ -9066,55 +8903,30 @@ extend Interp {
                 if bt_unbounded(ob) {
                     return self.bail();
                 }
-                self.it_trap(IT_TRAP_UB_OVERFLOW, "arithmetic overflow");
-                return none();
+                return self.trap_none(IT_TRAP_UB_OVERFLOW, "arithmetic overflow");
             }
             v = o.v;
         } else if t == TokenType::Slash || t == TokenType::Percent {
             if c == 0 {
-                self.it_trap(IT_TRAP_UB_DIV_ZERO, "division by zero");
-                return none();
+                return self.trap_none(IT_TRAP_UB_DIV_ZERO, "division by zero");
             }
             if c == -1 && a == type_min {
-                self.it_trap(IT_TRAP_UB_OVERFLOW, "arithmetic overflow");
-                return none();
+                return self.trap_none(IT_TRAP_UB_OVERFLOW, "arithmetic overflow");
             }
-            if t == TokenType::Slash {
-                v = a / c;
-            } else {
-                v = a % c;
-            }
-        } else if t == TokenType::Ampersand {
-            v = a & c;
-        } else if t == TokenType::Pipe {
-            v = a | c;
-        } else if t == TokenType::Caret {
-            v = a ^ c;
-        } else if t == TokenType::LeftShift || t == TokenType::RightShift {
-            if c < 0 || c >= bits as i64 {
-                self.it_trap(IT_TRAP_UB_SHIFT, "shift out of range");
-                return none();
-            }
-            if t == TokenType::LeftShift {
-                if ob == BuiltinType::BT_COUNT {
-                    v = (a as u64 << c as u64) as i64;
-                } else {
-                    v = wrap_to(ob, (a as u64 << c as u64) as i64, self.pw());
-                }
-            } else {
-                v = a >> c;
-            }
+            v = pick(t == TokenType::Slash, a / c, a % c);
         } else {
             return self.bail();
         }
+        return self.int_op_finish(v, rb, m, target);
+    }
+
+    const fn int_op_finish(self: &mut Self, v: i64, rb: BuiltinType, m: ModuleId, target: TypeId) IVal {
         if rb == BuiltinType::BT_NAT && v < 0 {
-            self.it_trap(IT_TRAP_UB_OVERFLOW, "a nat below 0");
-            return none();
+            return self.trap_none(IT_TRAP_UB_OVERFLOW, "a nat below 0");
         }
         if rb != BuiltinType::BT_COUNT && !fits(rb, v, self.pw()) {
             if bt_signed(rb) {
-                self.it_trap(IT_TRAP_UB_OVERFLOW, "arithmetic overflow");
-                return none();
+                return self.trap_none(IT_TRAP_UB_OVERFLOW, "arithmetic overflow");
             }
             return self.bail();
         }
@@ -9146,16 +8958,12 @@ extend Interp {
         if t == TokenType::Minus {
             // signed negation of MIN overflows (the checker rejects unsigned negation)
             if v.i == I64_MIN || tb != BuiltinType::BT_COUNT && !fits(tb, -v.i, self.pw()) {
-                self.it_trap(IT_TRAP_UB_OVERFLOW, "arithmetic overflow");
-                return none();
+                return self.trap_none(IT_TRAP_UB_OVERFLOW, "arithmetic overflow");
             }
             return iv_int(m, target, -v.i);
         }
         if t == TokenType::Tilde {
-            let mut bb = tb;
-            if bb == BuiltinType::BT_COUNT {
-                bb = BT_I64;
-            }
+            let bb = pick(tb == BuiltinType::BT_COUNT, BuiltinType::BT_I64, tb);
             return iv_int(m, target, wrap_to(bb, ~v.i, self.pw()));
         }
         return self.bail();
@@ -9447,8 +9255,7 @@ extend Interp {
                 return self.bail();
             }
             if tb == BuiltinType::BT_NAT && v.i < 0 {
-                self.it_trap(IT_TRAP_UB_OVERFLOW, "a nat below 0");
-                return none();
+                return self.trap_none(IT_TRAP_UB_OVERFLOW, "a nat below 0");
             }
             return iv_int(m, target, v.i);
         }
@@ -9474,65 +9281,36 @@ extend Interp {
         out: &mut DefId,
         obinds: &mut Vector<ISub>,
     ) bool {
-        let ba = unsafe &*self.p().module_ast_const(b.module);
-        let di = *ba.instance(ba.type_at(iface).as_data.inst);
         let mut wm: [ModuleId; 8] = [[0] = 0];
         let mut wt: [TypeId; 8] = [[0] = TYPE_NONE];
-        for k in 0..di.n {
-            if !self.rty(b.module, unsafe di.args[k as usize], unsafe &mut wm[k as usize], unsafe &mut wt[k as usize]) {
-                return false;
-            }
+        let (rok, ifd, dn) = self.resolve_iface_args(b.module, iface, wm[0..8], wt[0..8]);
+        if !rok {
+            return false;
         }
         let mut cands = Vector::<DefId>::new();
-        self.iface_exts(DefId { module: di.module, node: di.decl }, &mut cands);
+        self.iface_exts(ifd, &mut cands);
         for ci0 in 0..cands.len() {
-            let xm = cands.at(ci0).module as usize;
+            let xm = cands.at(ci0).module;
             let iid = cands.at(ci0).node;
-            let xa = unsafe &*self.p().module_syntax(xm as ModuleId);
+            let xa = unsafe &*self.p().module_syntax(xm);
             let ed = unsafe xa.ext(iid).extend_def;
             let tg = xa.resolution_def(ed.target_type);
             if tg.module != rdm || tg.node != rdn {
                 continue;
             }
-            if !self.ext_readable(xm as ModuleId, iid) {
+            if !self.ext_readable(xm, iid) {
                 return false;
             }
             let mut list = Vector::<ISub>::new();
-            if !self.bind_extend(&mut list, xm as ModuleId, iid, rn, ram, rat) {
-                continue; // the extend does not apply to this instance
+            if !self.bind_extend(&mut list, xm, iid, rn, ram, rat) {
+                continue;
             }
-            // The conformance's whole argument list, defaults included, as the checker recorded it
-            // on the interface path (`dyn I<args>`).
             let dt = xa.type_of(ed.interface_type);
             if dt == TYPE_NONE {
                 return false;
             }
-            let ci = *xa.instance(xa.type_at(dt).as_data.inst);
-            if ci.n != di.n {
-                continue;
-            }
-            // The conformance's arguments match the bound's, binding the extend's parameters
-            // its target does not name.
-            let mut same = true;
-            for k in 0..ci.n {
-                if same && !self.iunify(
-                    xm as ModuleId,
-                    unsafe ci.args[k as usize],
-                    unsafe wm[k as usize],
-                    unsafe wt[k as usize],
-                    xm as ModuleId,
-                    ed.generics,
-                    &mut list,
-                    0,
-                ) {
-                    same = false;
-                }
-            }
-            if same && self.isub_bounds_hold(xm as ModuleId, iid, &list, b.module) {
-                *out = DefId { module: xm as ModuleId, node: iid };
-                for q in 0..list.len() {
-                    obinds.push(*list.at(q));
-                }
+            if self.match_conf_args(xm, iid, ed.generics, dt, dn, wm[0..8], wt[0..8], b.module, &mut list, obinds) {
+                *out = DefId { module: xm, node: iid };
                 return true;
             }
         }
@@ -10023,6 +9801,30 @@ extend Interp {
         }
     }
 
+    fn extend_matches_recv(
+        self: &Self,
+        mm: ModuleId,
+        a: &Ast,
+        target: NodeId,
+        rdm: ModuleId,
+        rdn: NodeId,
+        rb: BuiltinType,
+    ) bool {
+        if target == NODE_NONE {
+            return false;
+        }
+        if rdn != NODE_NONE {
+            let tg = a.resolution_def(target);
+            return tg.module == rdm && tg.node == rdn;
+        }
+        let tt = self.tof(mm, a, target);
+        if tt == TYPE_NONE {
+            return false;
+        }
+        let ty = a.type_at(tt);
+        return ty.kind == TypeKind::TYPE_BUILTIN && unsafe ty.as_data.builtin == rb;
+    }
+
     fn ext_own_method(self: &Self, ext: DefId, nm: ModuleId, name: tok::Span) DefId {
         let xa = unsafe &*self.p().module_ast_const(ext.module);
         let ms = xa.ext(ext.node).extend_def.items;
@@ -10057,11 +9859,7 @@ extend Interp {
         let mut kd: u64 = 0;
         if iid != NODE_NONE {
             *out = iid;
-            kd = if a.at_const(iid).kind == NodeKind::NODE_EXTEND {
-                1u64
-            } else {
-                2u64
-            };
+            kd = pick(a.at_const(iid).kind == NodeKind::NODE_EXTEND, 1u64, 2u64);
         }
         self.cont_memo.insert(ckey, kd << 32 | iid as u64);
         return kd as i32;
@@ -10115,10 +9913,7 @@ extend Interp {
     ) DefId {
         let none2 = DefId { module: 0, node: NODE_NONE };
         let nmods = self.p().modules.len();
-        let mut first = scope;
-        if rdn != NODE_NONE {
-            first = rdm;
-        }
+        let first = pick(rdn != NODE_NONE, rdm, scope);
         for s2 in 0..nmods + 2 {
             let mut mm: ModuleId = 0;
             if s2 == 0 {
@@ -10143,22 +9938,7 @@ extend Interp {
                 if a.at_const(iid).kind != NodeKind::NODE_EXTEND {
                     continue;
                 }
-                let target = a.ext(iid).extend_def.target_type;
-                if target == NODE_NONE {
-                    continue;
-                }
-                let mut match_recv = false;
-                if rdn != NODE_NONE {
-                    let tg = a.resolution_def(target);
-                    match_recv = tg.module == rdm && tg.node == rdn;
-                } else {
-                    let tt = self.tof(mm, a, target);
-                    if tt != TYPE_NONE {
-                        let ty = a.type_at(tt);
-                        match_recv = ty.kind == TypeKind::TYPE_BUILTIN && unsafe ty.as_data.builtin == rb;
-                    }
-                }
-                if !match_recv {
+                if !self.extend_matches_recv(mm, a, a.ext(iid).extend_def.target_type, rdm, rdn, rb) {
                     continue;
                 }
                 let ms = a.ext(iid).extend_def.items;
@@ -10256,23 +10036,9 @@ extend Interp {
         if rootv.kind != IV_OBJ || rid == 0 || rid as usize > nobj {
             return bad;
         }
-        // per-object side tables (ids are 1-based)
-        let mut map = Vector::<u32>::new(); // statics index + 1; 0 = unvisited
-        let mut embp = Vector::<u32>::new(); // embedding parent object id
-        let mut embs = Vector::<u32>::new(); // slot in the embedding parent
-        let mut hintm = Vector::<ModuleId>::new(); // value-type hint from the referencing IVal
-        let mut hintt = Vector::<TypeId>::new();
-        let mut alias = Vector::<u32>::new(); // the item cell whose value embeds the object; 0 = none
+        let mut ents = Vector::<CapEntry>::with_capacity(nobj + 1);
+        cap_grow(&mut ents, nobj);
         let mut promo = Map::<u64, u32>::new(); // frame slot -> the object its temporary moved into
-        map.reserve(nobj + 1);
-        for _ in 0..nobj + 1 {
-            map.push(0);
-            embp.push(0);
-            embs.push(0);
-            hintm.push(0);
-            hintt.push(TYPE_NONE);
-            alias.push(0);
-        }
         if items {
             // each object is embedded at most once, so every one enters `walk` at most once
             let mut walk = Vector::<u32>::new();
@@ -10280,23 +10046,23 @@ extend Interp {
                 if unsafe (*self.obj_ptr(cell as u32)).item == 0 {
                     continue;
                 }
-                alias.set(cell, cell as u32);
+                ents[cell].alias = cell as u32;
                 walk.push(cell as u32);
                 while walk.len() != 0 {
                     let o = walk[walk.len() - 1];
                     walk.truncate(walk.len() - 1);
                     for k in 0..unsafe (*self.obj_ptr(o)).slots.len() {
                         let sv = unsafe (*self.obj_ptr(o)).slots[k];
-                        if sv.kind == IV_OBJ && sv.i > 0 && sv.i as usize <= nobj && alias[sv.i as usize] == 0 {
-                            alias.set(sv.i as usize, cell as u32);
+                        if sv.kind == IV_OBJ && sv.i > 0 && sv.i as usize <= nobj && ents[sv.i as usize].alias == 0 {
+                            ents[sv.i as usize].alias = cell as u32;
                             walk.push(sv.i as u32);
                         }
                     }
                 }
             }
         }
-        hintm.set(rid as usize, rootv.tm);
-        hintt.set(rid as usize, rootv.ty);
+        ents[rid as usize].hintm = rootv.tm;
+        ents[rid as usize].hintt = rootv.ty;
         let mut order = Vector::<u32>::new();
         let mut stack = Vector::<u32>::new();
         stack.push(rid);
@@ -10304,7 +10070,7 @@ extend Interp {
         while stack.len() != 0 {
             let oid = stack[stack.len() - 1];
             stack.truncate(stack.len() - 1);
-            if map[oid as usize] != 0 {
+            if ents[oid as usize].map != 0 {
                 continue;
             }
             let op = self.obj_ptr(oid);
@@ -10315,14 +10081,14 @@ extend Interp {
                 return self.cap_fail(base, IT_TRAP_UB_USE_AFTER_FREE, "constant points at freed compile-time memory");
             }
             let sl = (unsafe (*op).slots.len()) as u32;
-            let anchor = alias[oid as usize] != 0;
+            let anchor = ents[oid as usize].alias != 0;
             if !anchor {
                 total += sl;
             }
             if total > IT_STATIC_MAX_SLOTS {
                 return self.cap_fail(base, IT_TRAP_TOO_LARGE, "constant is too large to materialize as static data");
             }
-            map.set(oid as usize, base + order.len() as u32 + 1);
+            ents[oid as usize].map = base + order.len() as u32 + 1;
             order.push(oid);
             let mut k = sl;
             while k > 0 {
@@ -10331,8 +10097,8 @@ extend Interp {
                 if anchor {
                     // an anchor's embedded aggregates name its paths; nothing else is emitted
                     if sv.kind == IV_OBJ {
-                        embp.set(sv.i as usize, oid);
-                        embs.set(sv.i as usize, k);
+                        ents[sv.i as usize].embp = oid;
+                        ents[sv.i as usize].embs = k;
                         stack.push(sv.i as u32);
                     }
                     continue;
@@ -10345,25 +10111,17 @@ extend Interp {
                     }
                     unsafe (*self.obj_ptr(oid)).slots.set(k as usize, sv);
                 }
-                // materialization can grow the store past the side tables
-                while map.len() <= self.objs_live {
-                    map.push(0);
-                    embp.push(0);
-                    embs.push(0);
-                    hintm.push(0);
-                    hintt.push(TYPE_NONE);
-                    alias.push(0);
-                }
+                cap_grow(&mut ents, self.objs_live);
                 if sv.kind == IV_OBJ {
                     let c = sv.i as u32;
                     if c == 0 || c as usize > self.objs_live {
                         return self.cap_unsup(base);
                     }
-                    embp.set(c as usize, oid);
-                    embs.set(c as usize, k);
+                    ents[c as usize].embp = oid;
+                    ents[c as usize].embs = k;
                     if sv.ty != TYPE_NONE {
-                        hintm.set(c as usize, sv.tm);
-                        hintt.set(c as usize, sv.ty);
+                        ents[c as usize].hintm = sv.tm;
+                        ents[c as usize].hintt = sv.ty;
                     }
                     stack.push(c);
                 } else if sv.kind == IV_PTR && pv_obj(sv) != 0 {
@@ -10372,33 +10130,26 @@ extend Interp {
                     if c == 0 || c as usize > self.objs_live || unsafe (*self.obj_ptr(c)).frame != 0 {
                         return self.cap_unsup(base);
                     }
-                    while map.len() <= self.objs_live {
-                        map.push(0);
-                        embp.push(0);
-                        embs.push(0);
-                        hintm.push(0);
-                        hintt.push(TYPE_NONE);
-                        alias.push(0);
-                    }
-                    if sv.ty != TYPE_NONE && hintt[c as usize] == TYPE_NONE {
+                    cap_grow(&mut ents, self.objs_live);
+                    if sv.ty != TYPE_NONE && ents[c as usize].hintt == TYPE_NONE {
                         let a = unsafe &*self.p().module_ast_const(sv.tm);
                         let y = *a.type_at(sv.ty);
                         if y.kind == TypeKind::TYPE_POINTER || y.kind == TypeKind::TYPE_REFERENCE {
-                            hintm.set(c as usize, sv.tm);
-                            hintt.set(c as usize, y.as_data.elem);
+                            ents[c as usize].hintm = sv.tm;
+                            ents[c as usize].hintt = y.as_data.elem;
                         }
-                    } else if sv.ty == TYPE_NONE && hintt[c as usize] == TYPE_NONE {
+                    } else if sv.ty == TYPE_NONE && ents[c as usize].hintt == TYPE_NONE {
                         // A view's untyped `ptr` points at elements of the view's type argument.
                         let vo = self.obj_ptr(oid);
                         if unsafe (*vo).dn != NODE_NONE && unsafe (*vo).nargs != 0 && self.decl_view(
                             unsafe (*vo).dm,
                             unsafe (*vo).dn,
                         ).p == k as i32 {
-                            hintm.set(c as usize, unsafe (*vo).am[0]);
-                            hintt.set(c as usize, unsafe (*vo).at[0]);
+                            ents[c as usize].hintm = unsafe (*vo).am[0];
+                            ents[c as usize].hintt = unsafe (*vo).at[0];
                         }
                     }
-                    stack.push(pick(alias[c as usize] != 0, alias[c as usize], c));
+                    stack.push(pick(ents[c as usize].alias != 0, ents[c as usize].alias, c));
                 }
             }
         }
@@ -10407,22 +10158,15 @@ extend Interp {
         for idx in 0..count {
             let oid = order[idx];
             let sl = (unsafe (*self.obj_ptr(oid)).slots.len()) as u32;
-            let standalone = embp[oid as usize] == 0;
-            let mut g = StaticObj {
-                uactive: -1,
-                shape: SS_CELL,
-                parent: S_NO_PARENT,
-                owner: 0,
-                dn: NODE_NONE,
-                slots: Vector::<SSlot>::new(),
-                rels: Vector::<SRel>::new(),
-            };
+            let e = ents[oid as usize];
+            let standalone = e.embp == 0;
+            let mut g = StaticObj { uactive: -1, shape: SS_CELL, parent: S_NO_PARENT, dn: NODE_NONE };
             if !standalone {
-                g.parent = map[embp[oid as usize] as usize] - 1;
-                g.pslot = embs[oid as usize];
+                g.parent = ents[e.embp as usize].map - 1;
+                g.pslot = e.embs;
             }
             let op = self.obj_ptr(oid);
-            if alias[oid as usize] != 0 {
+            if e.alias != 0 {
                 if unsafe (*op).item != 0 {
                     g.im = unsafe (*op).dm;
                     g.inode = unsafe (*op).dn;
@@ -10430,16 +10174,15 @@ extend Interp {
                     g.shape = pick(unsafe (*op).is_enum != 0, SS_ENUM, SS_STRUCT);
                     g.dm = unsafe (*op).dm;
                     g.dn = unsafe (*op).dn;
-                    g.etm = hintm[oid as usize];
-                    g.ety = hintt[oid as usize];
+                    g.etm = e.hintm;
+                    g.ety = e.hintt;
                 } else {
                     g.shape = SS_ARRAY;
                     g.n = sl;
-                    let ht = hintt[oid as usize];
-                    if ht != TYPE_NONE {
-                        let y = *(unsafe &*self.p().module_ast_const(hintm[oid as usize])).type_at(ht);
+                    if e.hintt != TYPE_NONE {
+                        let y = *(unsafe &*self.p().module_ast_const(e.hintm)).type_at(e.hintt);
                         if y.kind == TypeKind::TYPE_ARRAY {
-                            g.etm = hintm[oid as usize];
+                            g.etm = e.hintm;
                             g.ety = y.as_data.arr.elem;
                         }
                     }
@@ -10463,8 +10206,8 @@ extend Interp {
                 g.dm = unsafe (*op).dm;
                 g.dn = unsafe (*op).dn;
                 // the aggregate's own type when a reference names it: a zero-sized one has no C object
-                g.etm = hintm[oid as usize];
-                g.ety = hintt[oid as usize];
+                g.etm = e.hintm;
+                g.ety = e.hintt;
                 g.nargs = unsafe (*op).nargs;
                 g.am = unsafe (*op).am;
                 g.at = unsafe (*op).at;
@@ -10477,27 +10220,25 @@ extend Interp {
             } else if unsafe (*op).heap == 0 && unsafe (*op).et != TYPE_NONE {
                 self.st_vec(&mut g, op);
             } else if unsafe (*op).clos == 0 {
-                let hm = hintm[oid as usize];
-                let ht = hintt[oid as usize];
                 let mut isarr = false;
-                if ht != TYPE_NONE {
-                    let ha = unsafe &*self.p().module_ast_const(hm);
-                    let y = *ha.type_at(ht);
+                if e.hintt != TYPE_NONE {
+                    let ha = unsafe &*self.p().module_ast_const(e.hintm);
+                    let y = *ha.type_at(e.hintt);
                     if y.kind == TypeKind::TYPE_ARRAY {
                         isarr = true;
                         g.shape = SS_ARRAY;
-                        g.etm = hm;
+                        g.etm = e.hintm;
                         g.ety = y.as_data.arr.elem;
                         g.n = sl;
                     }
                 }
                 if !isarr {
-                    if sl == 0 || ht == TYPE_NONE {
+                    if sl == 0 || e.hintt == TYPE_NONE {
                         return self.cap_unsup(base);
                     }
                     g.shape = SS_CELL;
-                    g.etm = hm;
-                    g.ety = ht;
+                    g.etm = e.hintm;
+                    g.ety = e.hintt;
                     if sl != 1 {
                         // A pointer's pointee type is the hint: the slots are the array a view
                         // (`Slice` data, `&arr[0]`) points into.
@@ -10539,7 +10280,7 @@ extend Interp {
             let mut sslots = Vector::<SSlot>::new();
             let mut srels = Vector::<SRel>::new();
             let uact = self.statics[gi].uactive;
-            if alias[oid as usize] != 0 {
+            if ents[oid as usize].alias != 0 {
                 // an anchor keeps only the tag st_path spells an enum payload's path by
                 for _ in 0..sl {
                     sslots.push(SSlot { kind: SK_ZERO, tm: 0, ty: TYPE_NONE, i: 0 });
@@ -10559,10 +10300,7 @@ extend Interp {
                     continue;
                 }
                 if sv.kind == IV_INT || sv.kind == IV_BOOL {
-                    sk.kind = SK_INT;
-                    if sv.kind == IV_BOOL {
-                        sk.kind = SK_BOOL;
-                    }
+                    sk.kind = pick(sv.kind == IV_BOOL, SK_BOOL, SK_INT);
                     sk.tm = sv.tm;
                     sk.ty = sv.ty;
                     sk.i = sv.i;
@@ -10593,7 +10331,7 @@ extend Interp {
                         sk.kind = SK_NULL;
                     } else {
                         let mut toff: u32 = 0;
-                        let tgt = map[self.cap_target(sv, &mut toff, &mut promo) as usize];
+                        let tgt = ents[self.cap_target(sv, &mut toff, &mut promo) as usize].map;
                         if tgt == 0 {
                             return self.cap_unsup(base);
                         }
@@ -10605,10 +10343,7 @@ extend Interp {
                             return self.cap_unsup(base);
                         }
                         sk.kind = SK_REL;
-                        let mut rk = SREL_INTERIOR;
-                        if toff == 0 {
-                            rk = SREL_STATIC;
-                        }
+                        let rk = pick(toff == 0, SREL_STATIC, SREL_INTERIOR);
                         srels.push(SRel { slot: k, kind: rk, target: ti, toff: toff, fm: 0, fnode: NODE_NONE });
                     }
                 } else if sv.kind == IV_FN {
@@ -10631,7 +10366,7 @@ extend Interp {
                     srels.push(SRel { slot: k, kind: SREL_FN, target: 0, toff: 0, fm: fm2, fnode: fnid });
                 } else if sv.kind == IV_OBJ {
                     sk.kind = SK_AGG;
-                    sk.i = map[sv.i as usize] - 1;
+                    sk.i = ents[sv.i as usize].map - 1;
                 } else {
                     return self.cap_unsup(base);
                 }
@@ -10673,11 +10408,7 @@ extend Interp {
         if fd.params.len == 0 && self.ran0.contains(&(m as u64 << 32 | fn_id as u64)) {
             return zero;
         }
-        self.eval_reset(m);
-        self.subst.truncate(0);
-        self.sub_base = 0;
-        self.top_span = zero;
-        self.trap_span = zero;
+        self.probe_reset(m);
         let binds = Vector::<ISub>::new();
         let bidx = self.body_of(m, fn_id, &binds, false);
         if bidx < 0 {
@@ -10699,6 +10430,15 @@ extend Interp {
             return self.trap_span;
         }
         return zero;
+    }
+
+    fn probe_reset(self: &mut Self, m: ModuleId) {
+        self.eval_reset(m);
+        self.subst.truncate(0);
+        self.sub_base = 0;
+        let zero = tok::Span { start: 0, end: 0 };
+        self.top_span = zero;
+        self.trap_span = zero;
     }
 
     // Record the assertion of block `blk` of `b` that failed, for `prove_run`: the first one, and not
@@ -10744,12 +10484,7 @@ extend Interp {
     /// (`PR_*`); the `pa_*`, `trap*` or `unsup_*` fields describe a failure.
     pub(package) fn prove_run(self: &mut Self, b: &ir::CoreBody, args: &Vector<IVal>, refs: u64, steps: u32) u8 {
         self.eng_enter();
-        self.eval_reset(b.module);
-        self.subst.truncate(0);
-        self.sub_base = 0;
-        let zero = tok::Span { start: 0, end: 0 };
-        self.top_span = zero;
-        self.trap_span = zero;
+        self.probe_reset(b.module);
         self.ffi = false;
         self.pa_set = false;
         self.pa_on = true;
@@ -10806,12 +10541,7 @@ extend Interp {
     /// that trapped. A call the interpreter cannot run ends it with no trap and `failed` set.
     pub(package) fn probe_test(self: &mut Self, m: ModuleId, fn_id: NodeId) u8 {
         self.eng_enter();
-        self.eval_reset(m);
-        self.subst.truncate(0);
-        self.sub_base = 0;
-        let zero = tok::Span { start: 0, end: 0 };
-        self.top_span = zero;
-        self.trap_span = zero;
+        self.probe_reset(m);
         self.ffi = false;
         let binds = Vector::<ISub>::new();
         let bidx = self.body_of(m, fn_id, &binds, false);
@@ -12545,37 +12275,7 @@ extend Interp {
     // A `str` value: a heap byte block plus the two-field view struct, exactly the shape
     // str_materialize builds. (sm, sn) is the `str` decl; (stym, sty) its type.
     fn ti_str(self: &mut Self, sm: ModuleId, sn: NodeId, stym: ModuleId, sty: TypeId, bytes: str) IVal {
-        let nb = bytes.len() as u32;
-        let block = self.obj_new(nb + 1);
-        if block == 0 {
-            return none();
-        }
-        let bo = self.obj_ptr(block);
-        unsafe (*bo).heap = 1;
-        unsafe (*bo).bytes = nb + 1;
-        unsafe (*bo).em = 0;
-        unsafe (*bo).et = Ast::builtin(BuiltinType::BT_U8);
-        unsafe (*bo).esz = 1;
-        for k in 0..nb {
-            unsafe (*self.obj_ptr(block)).slots.set(
-                k as usize,
-                iv_int(0, Ast::builtin(BuiltinType::BT_U8), bytes.byte_at(k as usize)),
-            );
-        }
-        unsafe (*self.obj_ptr(block)).slots.set(nb as usize, iv_int(0, Ast::builtin(BuiltinType::BT_U8), 0));
-        let dv = self.decl_view(sm, sn);
-        let ptr_i = dv.fp;
-        let len_i = dv.fl;
-        if ptr_i < 0 || len_i < 0 {
-            return none();
-        }
-        let so = self.obj_decl(self.field_count(sm, sn), sm, sn);
-        if so == 0 {
-            return none();
-        }
-        unsafe (*self.obj_ptr(so)).slots.set(ptr_i as usize, iv_ptr(0, TYPE_NONE, block, 0));
-        unsafe (*self.obj_ptr(so)).slots.set(len_i as usize, iv_int(0, Ast::builtin(BuiltinType::BT_USIZE), nb));
-        return IVal { kind: IV_OBJ, tm: stym, ty: sty, i: so, f: 0.0 };
+        return self.make_str_val(sm, sn, stym, sty, bytes.ptr(), bytes.len() as u32, false, false);
     }
 
     // A heap block holding `objs` as elements of type (tim, ety); 0 = failed (or empty input).
@@ -13070,18 +12770,11 @@ extend Interp {
                     }
                 }
                 let fv = self.ti_member(&cx, fity, fname, off, fl.size, 0, ftag as u64);
-                if fv.kind != IV_OBJ {
+                if !self.ti_push_entry(&cx, mety, fv, dm2, fid, &mut fobjs) {
                     return none();
                 }
-                if mety != TYPE_NONE && !self.ti_attach_meta(&cx, fv, dm2, fid) {
-                    return none();
-                }
-                fobjs.push(fv);
             }
-            nfields = fobjs.len() as u32;
-            fblock = self.ti_block(tim, fity, fesz.size, &fobjs);
-            let failed2 = fblock == 0 && nfields != 0;
-            if failed2 {
+            if !self.ti_finish_block(tim, fity, fesz.size, &fobjs, &mut nfields, &mut fblock) {
                 return none();
             }
         }
@@ -13112,18 +12805,11 @@ extend Interp {
                     vtag,
                     da2.at_const(vid).as_data.variant.payload.len,
                 );
-                if vv.kind != IV_OBJ {
+                if !self.ti_push_entry(&cx, mety, vv, dm2, vid, &mut vobjs) {
                     return none();
                 }
-                if mety != TYPE_NONE && !self.ti_attach_meta(&cx, vv, dm2, vid) {
-                    return none();
-                }
-                vobjs.push(vv);
             }
-            nvars = vobjs.len() as u32;
-            vblock = self.ti_block(tim, vity, vesz.size, &vobjs);
-            let failed2 = vblock == 0 && nvars != 0;
-            if failed2 {
+            if !self.ti_finish_block(tim, vity, vesz.size, &vobjs, &mut nvars, &mut vblock) {
                 return none();
             }
         }
@@ -13134,18 +12820,16 @@ extend Interp {
         if mhty != TYPE_NONE {
             let dm3 = yd.module;
             let dn3 = yd.node;
-            let mut bb2 = BuiltinType::BT_COUNT;
-            if y.kind == TypeKind::TYPE_BUILTIN {
-                bb2 = unsafe y.as_data.builtin;
-            }
+            let bb2 = if y.kind == TypeKind::TYPE_BUILTIN {
+                unsafe y.as_data.builtin
+            } else {
+                BuiltinType::BT_COUNT
+            };
             if dn3 != NODE_NONE || bb2 != BuiltinType::BT_COUNT {
                 let mut hobjs = Vector::<IVal>::new();
-                let mut fail = false;
                 let nmods = self.p().modules.len();
-                let mut q: usize = 0;
-                while q < nmods && !fail {
+                for q in 0..nmods {
                     let qm = q as ModuleId;
-                    q += 1;
                     let qa = unsafe &*self.p().module_ast_const(qm);
                     if qa.nodes.len() == 0 {
                         continue;
@@ -13153,46 +12837,15 @@ extend Interp {
                     let items = qa.at_const(qa.root).as_data.program.items;
                     for i3 in 0..items.len {
                         let iid = unsafe qa.list(items)[i3 as usize];
-                        if qa.at_const(iid).kind != NodeKind::NODE_EXTEND {
-                            continue;
-                        }
-                        let target = qa.ext(iid).extend_def.target_type;
-                        if target == NODE_NONE {
-                            continue;
-                        }
-                        let mut match_recv = false;
-                        if dn3 != NODE_NONE {
-                            let tg = qa.resolution_def(target);
-                            match_recv = tg.module == dm3 && tg.node == dn3;
-                        } else {
-                            let tt2 = self.tof(qm, qa, target);
-                            if tt2 != TYPE_NONE {
-                                let ty2 = qa.type_at(tt2);
-                                match_recv = ty2.kind == TypeKind::TYPE_BUILTIN && unsafe ty2.as_data.builtin == bb2;
-                            }
-                        }
-                        if !match_recv {
-                            continue;
-                        }
-                        let ms2 = qa.ext(iid).extend_def.items;
-                        for k2 in 0..ms2.len {
-                            let mid = unsafe qa.list(ms2)[k2 as usize];
-                            if qa.at_const(mid).kind != NodeKind::NODE_FUNCTION {
-                                continue;
-                            }
-                            let hv = self.ti_method(&cx, qm, mid, mhty);
-                            if hv.kind != IV_OBJ {
-                                fail = true;
-                                break;
-                            }
-                            if mety != TYPE_NONE && !self.ti_attach_meta(&cx, hv, qm, mid) {
-                                fail = true;
-                                break;
-                            }
-                            hobjs.push(hv);
-                        }
-                        if fail {
-                            break;
+                        if qa.at_const(iid).kind == NodeKind::NODE_EXTEND && self.extend_matches_recv(
+                            qm,
+                            qa,
+                            qa.ext(iid).extend_def.target_type,
+                            dm3,
+                            dn3,
+                            bb2,
+                        ) && !self.ti_collect_methods(&cx, qm, iid, mety, mhty, &mut hobjs) {
+                            return none();
                         }
                     }
                 }
@@ -13201,36 +12854,11 @@ extend Interp {
                 let mut bl = Vector::<DefId>::new();
                 self.rt_blanket_confs(&mut own, tm, tt, DefId { module: 0, node: NODE_NONE }, 0, &mut bl);
                 for bi in 0..bl.len() {
-                    if fail {
-                        break;
-                    }
-                    let ba = unsafe &*self.p().module_ast_const(bl.at(bi).module);
-                    let bms = ba.ext(bl.at(bi).node).extend_def.items;
-                    for k2 in 0..bms.len {
-                        let mid = unsafe ba.list(bms)[k2 as usize];
-                        if ba.at_const(mid).kind != NodeKind::NODE_FUNCTION {
-                            continue;
-                        }
-                        let hv = self.ti_method(&cx, bl.at(bi).module, mid, mhty);
-                        if hv.kind != IV_OBJ || mety != TYPE_NONE && !self.ti_attach_meta(
-                            &cx,
-                            hv,
-                            bl.at(bi).module,
-                            mid,
-                        ) {
-                            fail = true;
-                            break;
-                        }
-                        hobjs.push(hv);
+                    if !self.ti_collect_methods(&cx, bl.at(bi).module, bl.at(bi).node, mety, mhty, &mut hobjs) {
+                        return none();
                     }
                 }
-                if fail {
-                    return none();
-                }
-                nmeths = hobjs.len() as u32;
-                hblock = self.ti_block(tim, mhty, mhsz, &hobjs);
-                let hfailed = hblock == 0 && nmeths != 0;
-                if hfailed {
+                if !self.ti_finish_block(tim, mhty, mhsz, &hobjs, &mut nmeths, &mut hblock) {
                     return none();
                 }
             }
@@ -13323,6 +12951,67 @@ extend Interp {
             unsafe (*self.obj_ptr(to)).slots.set(i_meth as usize, hsl);
         }
         return IVal { kind: IV_OBJ, tm: m, ty: rty, i: to, f: 0.0 };
+    }
+
+    fn ti_push_entry(self: &mut Self, cx: &TiCx, mety: TypeId, v: IVal, m: ModuleId, id: NodeId, out: &mut Vector<IVal>) bool {
+        if v.kind != IV_OBJ || mety != TYPE_NONE && !self.ti_attach_meta(cx, v, m, id) {
+            return false;
+        }
+        out.push(v);
+        return true;
+    }
+
+    fn ti_finish_block(
+        self: &mut Self,
+        tim: ModuleId,
+        ety: TypeId,
+        esz: u64,
+        objs: &Vector<IVal>,
+        n: &mut u32,
+        blk: &mut u32,
+    ) bool {
+        *n = objs.len() as u32;
+        *blk = self.ti_block(tim, ety, esz, objs);
+        return *blk != 0 || *n == 0;
+    }
+
+    fn ti_collect_methods(
+        self: &mut Self,
+        cx: &TiCx,
+        qm: ModuleId,
+        ext: NodeId,
+        mety: TypeId,
+        mhty: TypeId,
+        out: &mut Vector<IVal>,
+    ) bool {
+        let qa = unsafe &*self.p().module_ast_const(qm);
+        let ms = qa.ext(ext).extend_def.items;
+        for k in 0..ms.len {
+            let mid = unsafe qa.list(ms)[k as usize];
+            if qa.at_const(mid).kind != NodeKind::NODE_FUNCTION {
+                continue;
+            }
+            let hv = self.ti_method(cx, qm, mid, mhty);
+            if !self.ti_push_entry(cx, mety, hv, qm, mid, out) {
+                return false;
+            }
+        }
+        return true;
+    }
+}
+
+struct CapEntry {
+    map: u32,
+    embp: u32,
+    embs: u32,
+    hintm: ModuleId,
+    hintt: TypeId,
+    alias: u32,
+}
+
+fn cap_grow(ents: &mut Vector<CapEntry>, n: usize) {
+    while ents.len() <= n {
+        ents.push(CapEntry { map: 0, embp: 0, embs: 0, hintm: 0, hintt: TYPE_NONE, alias: 0 });
     }
 }
 

@@ -124,67 +124,7 @@ pub(package) fn solve(b: &ir::CoreBody, f: &bf::BodyFacts, c: &df::Cfg, lv: &df:
 extend Solver {
     /// A solver with no body attached and no heap storage; `build_into` fills it.
     pub(package) fn empty() Solver {
-        return Solver {
-            b: null,
-            f: null,
-            c: null,
-            lv: null,
-            errs: Vector::<BorrowErr>::new(),
-            flow_pushes: 0,
-            point_block: Vector::<u32>::new(),
-            sub_by_point: Vector::<u32>::new(),
-            sub_pt_start: Vector::<u32>::new(),
-            live_pts: Vector::<u64>::new(),
-            pwords: 0,
-            oreach: Vector::<u64>::new(),
-            owords: 0,
-            cuts: Vector::<u64>::new(),
-            req_cache: Vector::<u64>::new(),
-            req_have: Vector::<bool>::new(),
-            scope: ls::LoanMat::new(0, 0),
-            kill_keys: Vector::<u64>::new(),
-            ret_pts: Vector::<u32>::new(),
-            sparse: false,
-            lv_start: Vector::<u32>::new(),
-            lv_iv: Vector::<u64>::new(),
-            rq_range: Vector::<u64>::new(),
-            rq_pts: Vector::<u32>::new(),
-            tgt_col: Vector::<u32>::new(),
-            vt: Vector::<u64>::new(),
-            vt_used: Vector::<u32>::new(),
-            vt_shift: 64,
-            issues_blk: Vector::<u32>::new(),
-            issue_start: Vector::<u32>::new(),
-            kills_blk: Vector::<u64>::new(),
-            kill_start: Vector::<u32>::new(),
-            visit: Vector::<u64>::new(),
-            visit_dirty: Vector::<u32>::new(),
-            work: Vector::<u64>::new(),
-            succs: Vector::<u32>::new(),
-            s_cur32: Vector::<u32>::new(),
-            s_ic: Vector::<u32>::new(),
-            s_kc: Vector::<u32>::new(),
-            s_uses: Vector::<u64>::new(),
-            s_cur64: Vector::<u64>::new(),
-            s_dset: Vector::<u64>::new(),
-            s_uset: Vector::<u64>::new(),
-            s_flow: Vector::<u64>::new(),
-            s_flow_queued: Vector::<bool>::new(),
-            s_flow_queue: Vector::<u32>::new(),
-            s_lo_start: Vector::<u32>::new(),
-            s_lo_flat: Vector::<u32>::new(),
-            s_lb_start: Vector::<u32>::new(),
-            s_lb_flat: Vector::<u32>::new(),
-            s_omask: Vector::<u64>::new(),
-            s_open: Vector::<u32>::new(),
-            s_opos: Vector::<u32>::new(),
-            s_members: Vector::<u32>::new(),
-            s_flags: Vector::<u8>::new(),
-            s_touched: Vector::<u32>::new(),
-            s_ivloc: Vector::<u32>::new(),
-            s_ivrec: Vector::<u64>::new(),
-            s_rq: Vector::<u32>::new(),
-        };
+        return Solver { scope: ls::LoanMat::new(0, 0), vt_shift: 64 };
     }
 
     /// Heap bytes kept across bodies (capacity, not length).
@@ -534,11 +474,7 @@ extend Solver {
         uset.resize_default(lw);
         let mut ub: usize = 0; // running cursor into `uses` (blocks ascend, so it only moves forward)
         for bi in 0..c.nblocks {
-            let base = f.block_base[bi as usize];
-            let mut end = f.npoints;
-            if (bi + 1) as usize < f.block_base.len() {
-                end = f.block_base[bi as usize + 1];
-            }
+            let (base, end) = block_span(f, bi);
             for k in 0..lw {
                 cur.set(k, lvr.live_out[bi as usize * lw + k]);
             }
@@ -548,15 +484,7 @@ extend Solver {
                     cur.set((r / 64) as usize, cur[(r / 64) as usize] | 1u64 << (r & 63));
                 }
             }
-            // Blocks ascend and pairs descend while `uses` is point-sorted, so two monotone cursors
-            // replace the per-block and per-pair binary searches: each use record is visited once.
-            while ub < uses.len() && (uses[ub] >> 32 & 0x3FFFFFFFu64) < base as u64 {
-                ub += 1;
-            }
-            let first = ub;
-            while ub < uses.len() && (uses[ub] >> 32 & 0x3FFFFFFFu64) < end as u64 {
-                ub += 1;
-            }
+            let first = advance_uses(&uses, &mut ub, base, end);
             let mut wpos = ub;
             let mut p = end;
             // Dset/uset are all-zero at every pair entry: the fill below records the words it
@@ -566,11 +494,7 @@ extend Solver {
                 let hi2 = p - 1;
                 let lo2 = p - 2;
                 p -= 2;
-                // Every use's point falls in exactly one pair; the window walks left as pairs descend.
-                let mut wlo = wpos;
-                while wlo > first && (uses[wlo - 1] >> 32 & 0x3FFFFFFFu64) >= lo2 as u64 {
-                    wlo -= 1;
-                }
+                let wlo = pair_uses(&uses, first, wpos, lo2);
                 dirty.truncate(0);
                 let hi_w = wpos;
                 let mut i = wlo;
@@ -677,11 +601,7 @@ extend Solver {
         ivrec.truncate(0);
         let mut ub: usize = 0;
         for bi in 0..c.nblocks {
-            let base = f.block_base[bi as usize];
-            let mut end = f.npoints;
-            if (bi + 1) as usize < f.block_base.len() {
-                end = f.block_base[bi as usize + 1];
-            }
+            let (base, end) = block_span(f, bi);
             let first_iv = ivrec.len();
             // Live after the block: the live-out locals, plus the return slots a return consumes.
             for k in 0..lw {
@@ -704,23 +624,14 @@ extend Solver {
                     }
                 }
             }
-            while ub < uses.len() && (uses[ub] >> 32 & 0x3FFFFFFFu64) < base as u64 {
-                ub += 1;
-            }
-            let first = ub;
-            while ub < uses.len() && (uses[ub] >> 32 & 0x3FFFFFFFu64) < end as u64 {
-                ub += 1;
-            }
+            let first = advance_uses(&uses, &mut ub, base, end);
             let mut wpos = ub;
             let mut p = end;
             while p > base + 1 {
                 let hi2 = p - 1;
                 let lo2 = p - 2;
                 p -= 2;
-                let mut wlo = wpos;
-                while wlo > first && (uses[wlo - 1] >> 32 & 0x3FFFFFFFu64) >= lo2 as u64 {
-                    wlo -= 1;
-                }
+                let wlo = pair_uses(&uses, first, wpos, lo2);
                 touched.truncate(0);
                 for i in wlo..wpos {
                     let l = (uses[i] & 0xFFFFFFFFu64) as usize;
@@ -1722,4 +1633,33 @@ pub(package) fn solve_reference(b: &ir::CoreBody, f: &bf::BodyFacts, c: &df::Cfg
         }
     }
     return r;
+}
+
+const fn block_span(f: &bf::BodyFacts, bi: u32) (u32, u32) {
+    let base = f.block_base[bi as usize];
+    let end = if (bi + 1) as usize < f.block_base.len() {
+        f.block_base[bi as usize + 1]
+    } else {
+        f.npoints
+    };
+    return (base, end);
+}
+
+const fn advance_uses(uses: &Vector<u64>, ub: &mut usize, base: u32, end: u32) usize {
+    while *ub < uses.len() && (uses[*ub] >> 32 & 0x3FFFFFFFu64) < base as u64 {
+        *ub += 1;
+    }
+    let first = *ub;
+    while *ub < uses.len() && (uses[*ub] >> 32 & 0x3FFFFFFFu64) < end as u64 {
+        *ub += 1;
+    }
+    return first;
+}
+
+const fn pair_uses(uses: &Vector<u64>, first: usize, wpos: usize, lo2: u32) usize {
+    let mut wlo = wpos;
+    while wlo > first && (uses[wlo - 1] >> 32 & 0x3FFFFFFFu64) >= lo2 as u64 {
+        wlo -= 1;
+    }
+    return wlo;
 }

@@ -79,18 +79,8 @@ struct Eval<const B: usize> {
 }
 
 extend<const B: usize> Eval<B> {
-    fn new() Eval<B> {
-        return Eval::<B> {
-            val: Vector::<Num<B>>::new(),
-            stamp: Vector::<u32>::new(),
-            ok: Vector::<bool>::new(),
-            now: 0,
-            stack: Vector::<u32>::new(),
-            leaves: Vector::<u32>::new(),
-            lo: Vector::<Num<B>>::new(),
-            hi: Vector::<Num<B>>::new(),
-            seen: Vector::<u32>::new(),
-        };
+    const fn new() Eval<B> {
+        return Eval::<B> {};
     }
 
     // Size the tables for `n` terms and start a new assignment.
@@ -546,24 +536,8 @@ struct Path {
 
 extend Path {
     // A path that holds nothing: a free slot of the walk's queue.
-    fn empty() Path {
-        return Path {
-            state: Vector::<u32>::new(),
-            pc: Vector::<u32>::new(),
-            esc: Vector::<u32>::new(),
-            aesc: Vector::<u32>::new(),
-            views: Vector::<u64>::new(),
-            lm: Vector::<u64>::new(),
-            pend: Vector::<u64>::new(),
-            ov: 0,
-            mi: Vector::<u32>::new(),
-            fresh: Vector::<u32>::new(),
-            wrote: Vector::<u32>::new(),
-            ens: Vector::<u32>::new(),
-            blk: NONE,
-            from: NONE,
-            m0: NONE,
-        };
+    const fn empty() Path {
+        return Path { blk: NONE, from: NONE, m0: NONE };
     }
 
     fn copy(self: &Self) Path {
@@ -722,6 +696,92 @@ const PRUNE_DEPTH: u32 = 8;
 const SPLIT_STEPS: u32 = 4000;
 // The most parts of one fact `stated` reads.
 const STATED_PARTS: u32 = 256;
+
+fn push_uniq<T: Eq>(v: &mut Vector<T>, x: T) {
+    if !v.contains(&x) {
+        v.push(x);
+    }
+}
+
+struct TermWalk {
+    seen: Map<u32, bool>,
+    stack: Vector<u32>,
+    ops: Vector<u32>,
+    left: usize,
+    cur: u32,
+}
+
+extend TermWalk {
+    fn one(root: u32, limit: usize) TermWalk {
+        let mut stack = Vector::<u32>::with_capacity(8);
+        stack.push(root);
+        return TermWalk {
+            seen: Map::<u32, bool>::new(),
+            stack: stack,
+            ops: Vector::<u32>::new(),
+            left: limit,
+            cur: NONE,
+        };
+    }
+
+    fn from(roots: &Vector<u32>, limit: usize) TermWalk {
+        return TermWalk {
+            seen: Map::<u32, bool>::new(),
+            stack: roots.clone(),
+            ops: Vector::<u32>::new(),
+            left: limit,
+            cur: NONE,
+        };
+    }
+
+    fn step(self: &mut Self) bool {
+        while self.left != 0 && self.stack.len() != 0 {
+            self.left -= 1;
+            let t = self.stack.pop().unwrap();
+            if t != NONE && !self.seen.contains_key(&t) {
+                self.seen.insert(t, true);
+                self.cur = t;
+                return true;
+            }
+        }
+        return false;
+    }
+
+    fn push_ops<const B: usize>(self: &mut Self, tm: &Terms<B>) {
+        tm.operands(self.cur, &mut self.ops);
+        self.stack.extend_copy(&self.ops);
+    }
+}
+
+struct AndWalk {
+    stack: Vector<u32>,
+    left: u32,
+    cur: u32,
+}
+
+extend AndWalk {
+    fn new(root: u32, limit: u32) AndWalk {
+        let mut stack = Vector::<u32>::with_capacity(8);
+        stack.push(root);
+        return AndWalk { stack: stack, left: limit, cur: NONE };
+    }
+
+    fn step<const B: usize>(self: &mut Self, tm: &Terms<B>) bool {
+        while self.left != 0 && self.stack.len() != 0 {
+            self.left -= 1;
+            let t = self.stack.pop().unwrap();
+            let x = tm.at(t);
+            if x.op == T_AND {
+                self.stack.push(x.b);
+                self.stack.push(x.a);
+                continue;
+            }
+            self.cur = t;
+            return true;
+        }
+        return false;
+    }
+}
 // The most distinct subterms of a spec value that stands for its call (`small`).
 const EXACT_TERMS: usize = 256;
 const ETA_DEPTH: u32 = 3;
@@ -1752,191 +1812,28 @@ extend<const B: usize> Prover<B> {
             wunits: p.prelude_lookup("rc_units", false),
             wpre: p.prelude_lookup("pre_of", false),
             wpre_any: p.prelude_lookup("pre_any", false),
-            fn_items: Map::<u32, u32>::new(),
-            fn_defs: Vector::<DefId>::new(),
-            fn_binds: Vector::<Vector<u64>>::new(),
-            sh_p: Map::<u32, u64>::new(),
-            sh_kn: Map::<u32, u64>::new(),
-            ctr_tmp: Map::<u32, u32>::new(),
-            ctr_ty: Map::<u64, bool>::new(),
-            sh_mode: false,
-            ov_take_sh: Vector::<u32>::new(),
-            sh_seen: Vector::<u32>::new(),
-            sh_tk: Map::<u32, Vector<u32>>::new(),
-            ov_had: Vector::<u32>::new(),
-            sh_gv: Map::<u32, Vector<u32>>::new(),
-            nsh_wait: Vector::<u32>::new(),
             line_mod: NONE,
-            line_starts: Vector::<u32>::new(),
             tm: Terms::<B>::new(),
             sv: Solver::<B>::new(),
-            derived: Map::<u32, bool>::new(),
-            splits: Map::<u32, u32>::new(),
-            split_parts: Vector::<u32>::new(),
-            late: Map::<u32, bool>::new(),
-            late_on: false,
-            refuted_goal: false,
-            prods: Map::<u64, Vector<u32>>::new(),
             fx: fx::Facts::new(false),
             pw: lay::target_for(p.arch).ptr as u16 * 8,
             lsv: lay::Svc::new(p),
             errs: errs,
-            failed: Map::<u64, bool>::new(),
-            proved: Map::<u32, Vector<Vector<u32>>>::new(),
-            held_alt: Map::<u32, Vector<u32>>::new(),
-            pwrites: Map::<u64, u64>::new(),
             rd: UnsafeCell::<Vector<u64>>::new(Vector::<u64>::new()),
-            rd_on: false,
-            b: null,
-            m: 0,
-            slot_ty: Vector::<TypeId>::new(),
-            slot_of: Vector::<u32>::new(),
-            pref_tg: Vector::<u32>::new(),
-            pref_tgty: Vector::<TypeId>::new(),
-            pref_m: Vector::<ModuleId>::new(),
-            pref_at: Vector::<u32>::new(),
-            pref_n: Vector::<u32>::new(),
-            pref_key: Vector::<u32>::new(),
-            pref_by: Map::<u64, u32>::new(),
-            pref_ty: Vector::<TypeId>::new(),
-            pref_km: Vector::<ModuleId>::new(),
-            nlocals: 0,
-            scoped: Vector::<bool>::new(),
-            scoped_in: Map::<u32, u32>::new(),
-            lazy: Vector::<bool>::new(),
             dest_tmp: NONE,
-            tracked: Vector::<bool>::new(),
-            is_mem: Vector::<bool>::new(),
-            cell_tmp: Vector::<bool>::new(),
-            conf_memo: Map::<u64, u64>::new(),
-            refine_subst: Vector::<u64>::new(),
-            havoc_idx: false,
-            cohd: Map::<u32, bool>::new(),
-            in_cong: false,
-            vborrow: Map::<u32, bool>::new(),
-            in_vborrow: false,
-            mem_list: Vector::<u32>::new(),
-            esc: Vector::<u32>::new(),
-            aesc: Vector::<u32>::new(),
-            views: Vector::<u64>::new(),
-            pend: Vector::<u64>::new(),
             me: NONE,
             owner: DefId { module: 0, node: NODE_NONE },
-            skip_recv: false,
-            fn_dec: false,
-            ptr_cast: false,
-            mem: null,
-            site_of_chain: Vector::<u32>::new(),
-            site_of_pred: Vector::<u32>::new(),
-            ghost_fn: false,
-            no_panic: false,
-            own_chk: Vector::<u32>::new(),
             allocl: p.prelude_lookup("Allocator", true),
             globall: p.prelude_lookup("Global", true),
             freel: p.prelude_lookup("Free", true),
-            alloc_of: Map::<u32, u32>::new(),
-            alloc_rec: Vector::<u32>::new(),
-            inv_locs: Vector::<u32>::new(),
-            inv_dead: Vector::<u32>::new(),
             inv_end: NONE,
             pan_cond: NONE,
             refine_pan: NONE,
-            own_exp: Vector::<bool>::new(),
-            gblk: Vector::<bool>::new(),
-            in_ghost: false,
-            ghost_blk: false,
-            def_blocks: 0,
-            def_cut: false,
-            def_walk: false,
-            eq_unf: false,
-            byval: Vector::<u32>::new(),
             def_out: NONE,
             out_param: NONE,
-            def_bad: false,
-            call_outs: Vector::<u64>::new(),
-            call_outs_id: 0,
-            call_seq: 0,
-            closed_def: false,
-            defs: Vector::<u32>::new(),
-            def_of: Map::<u32, u32>::new(),
-            res_of: Map::<u32, bool>::new(),
-            defined: Map::<u32, bool>::new(),
-            qclo: Vector::<QClo>::new(),
-            qof: Map::<u32, u32>::new(),
-            qinst: Map::<u64, u32>::new(),
-            qdef: Map::<u32, bool>::new(),
-            seld: Map::<u32, bool>::new(),
-            cell_free: Map::<u64, u64>::new(),
-            ptrd: Map::<u32, bool>::new(),
-            seqeqs: Vector::<u32>::new(),
-            seqwit: Map::<u32, u32>::new(),
-            seq_inst: false,
-            ends_memo: Map::<u64, bool>::new(),
-            sref: Vector::<u32>::new(),
-            inv_goal: false,
-            inv_terms: Map::<u32, bool>::new(),
-            vdef: Map::<u32, u32>::new(),
-            subst: Vector::<u64>::new(),
-            unfolding: Vector::<u64>::new(),
-            exact: Map::<u32, u32>::new(),
-            qvalue: Map::<u32, u32>::new(),
-            eta_src: Map::<u32, u32>::new(),
-            capd: Map::<u32, bool>::new(),
-            specd: Map::<u32, bool>::new(),
-            recd: Map::<u32, bool>::new(),
-            parts: 0,
-            alias: Map::<u32, u64>::new(),
-            alias_pool: Vector::<u32>::new(),
-            spec_leaves: Map::<u32, u64>::new(),
-            spec_pool: Vector::<u64>::new(),
-            seqw: Map::<u32, u32>::new(),
-            deciding: false,
-            fixing: false,
-            pdef: Vector::<u64>::new(),
-            pdef_esc: 0,
-            mi_dirty: Vector::<u32>::new(),
-            mi_fresh: Vector::<u32>::new(),
-            mi_wrote: Vector::<u32>::new(),
-            wpc: null,
             wsp: tok::Span { start: 0, end: 0 },
-            mi_next: Vector::<u32>::new(),
-            ov: 0,
             ov_col: NONE,
-            ov_seen: Vector::<u32>::new(),
-            ov_kind: Vector::<u8>::new(),
-            ov_prev: Vector::<u32>::new(),
-            ov_pst: Vector::<u32>::new(),
-            ov_psn: Vector::<u32>::new(),
-            ov_ps: Vector::<u32>::new(),
-            held_p: Map::<u32, u64>::new(),
-            held_k: Map::<u32, u64>::new(),
-            ov_defd: Map::<u32, bool>::new(),
-            ov_pre: 0,
             recv_pre: NONE,
-            ov_terms: Map::<u64, u32>::new(),
-            ov_fr: Map::<u32, u64>::new(),
-            fr_depth: 0,
-            inv_split: 0,
-            ptr_apart: Map::<u32, Vector<u32>>::new(),
-            held_by_ptr: Map::<u32, Vector<u32>>::new(),
-            claims_of: Map::<u32, Vector<u32>>::new(),
-            ov_take: Vector::<u32>::new(),
-            own_alloc: 0,
-            ov_src: 0,
-            src_tab: Map::<u32, Vector<u32>>::new(),
-            tk_atoms: Vector::<u32>::new(),
-            tk_src: Vector::<u32>::new(),
-            owns_d: Map::<u64, bool>::new(),
-            owns_m: Map::<u64, u8>::new(),
-            mi_seen: Map::<u32, bool>::new(),
-            ent_ref: Vector::<u32>::new(),
-            st_inv: Map::<u32, u64>::new(),
-            st_decl: Map::<u32, NodeId>::new(),
-            st_err: Vector::<u32>::new(),
-            st_list: Vector::<u32>::new(),
-            mi_lds: Vector::<u32>::new(),
-            mi_fwd: Map::<u32, u32>::new(),
-            sdef: Map::<u64, u32>::new(),
             seqm: p.find("std::spec::seq"),
             trigm: p.find("std::spec::quant"),
             trigd: if p.find("std::spec::quant") >= 0 {
@@ -1944,8 +1841,6 @@ extend<const B: usize> Prover<B> {
             } else {
                 NODE_NONE
             },
-            utrig: Vector::<u32>::new(),
-            utrig_on: false,
             seqd: if p.find("std::spec::seq") >= 0 {
                 p.lookup(loader::FROM_ANY, p.find("std::spec::seq") as ModuleId, "Seq", true)
             } else {
@@ -1961,43 +1856,14 @@ extend<const B: usize> Prover<B> {
             strl: p.prelude_lookup("String", true),
             smut: p.prelude_lookup("SliceMut", true),
             strv: p.prelude_lookup("str", true),
-            pvars: Map::<u64, u32>::new(),
-            chk_ok: Map::<u32, bool>::new(),
-            chk_dead: Map::<u32, bool>::new(),
-            facts_on: false,
-            facts_only: false,
-            facts: Vector::<u64>::new(),
-            unfold: 0,
             chain_ovf: OVF_PROVE,
-            chain_depth: 0,
-            exact_body: false,
             ovf: OVF_KEEP,
-            steps: 0,
-            over: false,
-            narrow_try: false,
-            narrow_out: false,
-            work: Vector::<Path>::new(),
             work_q: hp::BinaryHeap::<u64>::new(),
-            work_free: Vector::<u32>::new(),
-            work_at: Map::<u32, u32>::new(),
-            work_n: 0,
-            work_seq: 0,
-            merging: false,
             walk_cap: FACTS_WALK,
             ev: Eval::<B>::new(),
-            vname: Map::<u32, u32>::new(),
             cost_on: p.lint_proofs,
-            costs: Vector::<u32>::new(),
-            spent: 0,
-            hints: Vector::<loader::ProofHint>::new(),
             cap: p.proof_cap,
             budget: STEP_BUDGET,
-            live: 0,
-            spare_frame: false,
-            refining: false,
-            refine_all: false,
-            refine: null,
-            sh: null,
         };
     }
 
@@ -2924,33 +2790,20 @@ extend<const B: usize> Prover<B> {
 
     // Whether fact `f` names a held atom of one of pointers `ps`, or compares two of them.
     fn on_ptrs(self: &Self, f: u32, ps: &Vector<u32>) bool {
-        let mut stack = Vector::<u32>::new();
-        let mut seen = Map::<u32, bool>::new();
-        let mut ops = Vector::<u32>::new();
-        stack.push(f);
-        for _s in 0..LIN_MAX * 16 {
-            if stack.len() == 0 {
-                return false;
-            }
-            let t = stack.pop().unwrap();
-            if seen.contains_key(&t) {
-                continue;
-            }
-            seen.insert(t, true);
-            if let Some(pv) = self.held_p.get(&t) {
+        let mut w = TermWalk::one(f, (LIN_MAX * 16) as usize);
+        while w.step() {
+            if let Some(pv) = self.held_p.get(&w.cur) {
                 if ps.contains(&((*pv >> 32) as u32)) {
                     return true;
                 }
                 continue;
             }
-            let x = self.tm.at(t);
+            let x = self.tm.at(w.cur);
             if (x.op == T_EQ || x.op == T_NE) && ps.contains(&x.a) && ps.contains(&x.b) {
                 return true;
             }
             if x.op == T_AND || x.op == T_OR || x.op == T_NOT {
-                ops.clear();
-                self.tm.operands(t, &mut ops);
-                stack.extend_copy(&ops);
+                w.push_ops(&self.tm);
             }
         }
         return false;
@@ -2969,12 +2822,8 @@ extend<const B: usize> Prover<B> {
         } else if x.op == T_NOT {
             self.compared(x.a, out, depth + 1);
         } else if x.op == T_NE && self.held_by_ptr.contains_key(&x.a) && self.held_by_ptr.contains_key(&x.b) {
-            if !out.contains(&x.a) {
-                out.push(x.a);
-            }
-            if !out.contains(&x.b) {
-                out.push(x.b);
-            }
+            push_uniq(out, x.a);
+            push_uniq(out, x.b);
         }
     }
 
@@ -3156,9 +3005,7 @@ extend<const B: usize> Prover<B> {
             if self.held_p.contains_key(&t) {
                 let f = match_def(&self.def_of, &self.defs, t);
                 if f != NONE {
-                    if !hyps.contains(&f) {
-                        hyps.push(f);
-                    }
+                    push_uniq(&mut hyps, f);
                     stack.push(f);
                 }
                 // Its size's and alignment's definitions: two atoms of one block whose sizes are spelled
@@ -3168,9 +3015,7 @@ extend<const B: usize> Prover<B> {
                 for j in 1..ops.len() {
                     if let Some(d) = self.def_of.get(&ops[j]) {
                         let fd = self.defs[(*d) as usize];
-                        if !hyps.contains(&fd) {
-                            hyps.push(fd);
-                        }
+                        push_uniq(&mut hyps, fd);
                     }
                 }
                 continue;
@@ -3668,6 +3513,22 @@ extend<const B: usize> Prover<B> {
         return !self.autoref(b, b.module, t, j) && oy.kind == TypeKind::TYPE_REFERENCE && oy.qualifier != TypeQualifier::TYPE_QUAL_MUT as u8;
     }
 
+    fn inv_push_src(self: &mut Self, b: &ir::CoreBody, path: &mut Path, ty: TypeId, v: u32, sj: u32, give: bool) {
+        let mut s0: u32 = 0;
+        if give {
+            s0 = replace(&mut self.ov_src, sj);
+        }
+        let f = self.inv_of(b.module, ty, v, &path.state);
+        self.src_mark(f, sj);
+        if give {
+            self.sh_give(f);
+            self.ov_src = s0;
+        }
+        if f != NONE && !path.pc.contains(&f) {
+            path.pc.push(f);
+        }
+    }
+
     // The values call `t` borrowed shared keep their invariants, in the version after the call: it took
     // none of their blocks, and no clause's (`ov_apart`).
     fn inv_lent(self: &mut Self, b: &ir::CoreBody, path: &mut Path, t: &ir::Terminator) {
@@ -3686,11 +3547,7 @@ extend<const B: usize> Prover<B> {
             let lk = OB_TYPE_INV << 56 | 2 << 52 | j as u64 << 32 | t.span.start as u64;
             let (ty, v) = self.arg_target(b, path, t, j);
             if v != NONE && !self.failed.contains_key(&lk) && self.inv_here(b.module, ty) {
-                let f = self.inv_of(b.module, ty, v, &path.state);
-                self.src_mark(f, 1 + j | SRC_REF);
-                if f != NONE && !path.pc.contains(&f) {
-                    path.pc.push(f);
-                }
+                self.inv_push_src(b, path, ty, v, 1 + j | SRC_REF, false);
             }
         }
     }
@@ -3715,23 +3572,12 @@ extend<const B: usize> Prover<B> {
             let op = *b.operands.at(b.oper_pool[(t.args_start + j) as usize] as usize);
             let oy = *self.ast_of(b.module).type_at(op.ty);
             let auto = self.autoref(b, b.module, t, j);
-            if !auto && (op.ty == TYPE_NONE || oy.kind != TypeKind::TYPE_REFERENCE) {
-                continue;
-            }
-            if shared {
+            if shared || !auto && (op.ty == TYPE_NONE || oy.kind != TypeKind::TYPE_REFERENCE) {
                 continue;
             }
             let (ty, v) = self.arg_target(b, path, t, j);
             if v != NONE && !self.failed.contains_key(&lk) && self.inv_here(b.module, ty) {
-                let sj = 1 + j;
-                let s0 = replace(&mut self.ov_src, sj);
-                let f = self.inv_of(b.module, ty, v, &path.state);
-                self.src_mark(f, sj);
-                self.sh_give(f);
-                self.ov_src = s0;
-                if f != NONE && !path.pc.contains(&f) {
-                    path.pc.push(f);
-                }
+                self.inv_push_src(b, path, ty, v, 1 + j, true);
             }
         }
         // The values the call did not reach keep their invariants (`inv_unwind`), with no source of their
@@ -3744,14 +3590,7 @@ extend<const B: usize> Prover<B> {
                 dest = dp.base;
                 let v = path.state[dest as usize];
                 if v != NONE {
-                    let s1 = replace(&mut self.ov_src, SRC_RES);
-                    let f = self.inv_of(b.module, self.loc_ty(b, dest as usize), v, &path.state);
-                    self.src_mark(f, SRC_RES);
-                    self.sh_give(f);
-                    self.ov_src = s1;
-                    if f != NONE && !path.pc.contains(&f) {
-                        path.pc.push(f);
-                    }
+                    self.inv_push_src(b, path, self.loc_ty(b, dest as usize), v, SRC_RES, true);
                 }
             }
         }
@@ -3982,9 +3821,7 @@ extend<const B: usize> Prover<B> {
                 continue;
             }
             self.src_mark(f, src);
-            if !pc.contains(&f) {
-                pc.push(f);
-            }
+            push_uniq(pc, f);
             self.claims_at(f, src, out);
             let v0 = self.ov;
             self.sh_claims(f, v0, sh);
@@ -4698,11 +4535,7 @@ extend<const B: usize> Prover<B> {
             combos = combos.saturating_mul((cands.len() - c0) as u64);
         }
         starts.push(cands.len() as u32);
-        let tries = if combos < SEARCH_MAX {
-            combos
-        } else {
-            SEARCH_MAX
-        };
+        let tries = pick(combos < SEARCH_MAX, combos, SEARCH_MAX);
         for k in 0..tries {
             self.sv.steps += 1;
             if self.sv.steps > self.sv.limit {
@@ -4844,30 +4677,18 @@ extend<const B: usize> Prover<B> {
         if gb == NONE {
             return false;
         }
-        let mut stack = Vector::<u32>::new();
         let mut have = Vector::<u32>::new();
         for j in 0..pc.len() {
-            stack.push(pc[j]);
-            for _s in 0..STATED_PARTS {
-                if stack.len() == 0 {
-                    break;
-                }
-                let t = stack.pop().unwrap();
-                let x = self.tm.at(t);
-                if x.op == T_AND {
-                    stack.push(x.b);
-                    stack.push(x.a);
-                    continue;
-                }
-                if x.op != T_CALL || t == goal || x.k != g.k || x.b != g.b {
-                    continue;
-                }
-                let hb = self.def_body(t);
-                if hb != NONE {
-                    self.conjuncts(hb, &mut have, 0);
+            let mut w = AndWalk::new(pc[j], STATED_PARTS);
+            while w.step(&self.tm) {
+                let x = self.tm.at(w.cur);
+                if x.op == T_CALL && w.cur != goal && x.k == g.k && x.b == g.b {
+                    let hb = self.def_body(w.cur);
+                    if hb != NONE {
+                        self.conjuncts(hb, &mut have, 0);
+                    }
                 }
             }
-            stack.clear();
         }
         if have.len() == 0 {
             return false;
@@ -4894,60 +4715,39 @@ extend<const B: usize> Prover<B> {
         if g.op != T_CALL {
             return;
         }
-        let mut stack = Vector::<u32>::new();
         for j in 0..pc.len() {
-            stack.push(pc[j]);
-            for _s in 0..STATED_PARTS {
-                if stack.len() == 0 {
-                    break;
-                }
-                let t = stack.pop().unwrap();
-                let x = self.tm.at(t);
-                if x.op == T_AND {
-                    stack.push(x.b);
-                    stack.push(x.a);
+            let mut w = AndWalk::new(pc[j], STATED_PARTS);
+            while w.step(&self.tm) {
+                let x = self.tm.at(w.cur);
+                if x.op != T_CALL || w.cur == goal {
                     continue;
                 }
-                if x.op != T_CALL || t == goal {
-                    continue;
-                }
-                let d = switch self.def_of.get(&t) {
-                    Some(d) => self.defs[(*d) as usize],
-                    None => {
-                        continue;
-                    },
-                };
-                let mut shared = false;
-                for a in x.a..x.a + x.b {
-                    for b in g.a..g.a + g.b {
-                        shared = shared || self.tm.args[a as usize] == self.tm.args[b as usize];
+                if let Some(di) = self.def_of.get(&w.cur) {
+                    let d = self.defs[(*di) as usize];
+                    let mut shared = false;
+                    for a in x.a..x.a + x.b {
+                        for b in g.a..g.a + g.b {
+                            shared = shared || self.tm.args[a as usize] == self.tm.args[b as usize];
+                        }
+                    }
+                    if shared && !out.contains(&d) {
+                        out.push(w.cur);
+                        out.push(d);
                     }
                 }
-                if shared && !out.contains(&d) {
-                    out.push(t);
-                    out.push(d);
-                }
             }
-            stack.clear();
         }
     }
 
     // Whether `c` is a part of conjunction `f`, at most STATED_PARTS parts read.
     fn conjunct(self: &Self, f: u32, c: u32) bool {
-        let mut stack = Vector::<u32>::new();
-        stack.push(f);
-        for _s in 0..STATED_PARTS {
-            if stack.len() == 0 {
-                break;
-            }
-            let t = stack.pop().unwrap();
-            if t == c {
+        if f == c {
+            return true;
+        }
+        let mut w = AndWalk::new(f, STATED_PARTS);
+        while w.step(&self.tm) {
+            if w.cur == c {
                 return true;
-            }
-            let x = self.tm.at(t);
-            if x.op == T_AND {
-                stack.push(x.b);
-                stack.push(x.a);
             }
         }
         return false;
@@ -5009,26 +4809,14 @@ extend<const B: usize> Prover<B> {
 
     // Whether `goal` or a fact of `pc` names a product of two terms that are not constants.
     fn has_product(self: &Self, goal: u32, pc: &Vector<u32>) bool {
-        let mut stack = Vector::<u32>::new();
-        let mut seen = Map::<u32, bool>::new();
-        stack.push(goal);
-        stack.extend_copy(pc);
-        let mut ops = Vector::<u32>::new();
-        for _s in 0..PRODUCT_SCAN {
-            if stack.len() == 0 {
-                return false;
-            }
-            let t = stack.pop().unwrap();
-            if seen.contains_key(&t) {
-                continue;
-            }
-            seen.insert(t, true);
-            let x = self.tm.at(t);
+        let mut w = TermWalk::one(goal, PRODUCT_SCAN as usize);
+        w.stack.extend_copy(pc);
+        while w.step() {
+            let x = self.tm.at(w.cur);
             if x.op == T_MUL && self.tm.at(x.a).op != T_INT && self.tm.at(x.b).op != T_INT {
                 return true;
             }
-            self.tm.operands(t, &mut ops);
-            stack.extend_copy(&ops);
+            w.push_ops(&self.tm);
         }
         return false;
     }
@@ -5315,30 +5103,17 @@ extend<const B: usize> Prover<B> {
     // those of other terms (a cast's wrapping, which the stages add last): the facts a value fixed as a
     // constant rewrites.
     fn call_defs(self: &mut Self, goal: u32, hyps: &mut Vector<u32>) {
-        let mut seen = Map::<u32, bool>::new();
-        let mut stack = hyps.clone();
-        let mut ops = Vector::<u32>::new();
-        stack.push(goal);
-        for _s in 0..FIX_TERMS {
-            if stack.len() == 0 {
-                return;
-            }
-            let t = stack.pop().unwrap();
-            if seen.contains_key(&t) {
-                continue;
-            }
-            seen.insert(t, true);
-            if self.tm.at(t).op == T_CALL {
-                if let Some(d) = self.def_of.get(&t) {
+        let mut w = TermWalk::from(hyps, FIX_TERMS as usize);
+        w.stack.push(goal);
+        while w.step() {
+            if self.tm.at(w.cur).op == T_CALL {
+                if let Some(d) = self.def_of.get(&w.cur) {
                     let f = self.defs[(*d) as usize];
-                    if !hyps.contains(&f) {
-                        hyps.push(f);
-                    }
-                    stack.push(f);
+                    push_uniq(hyps, f);
+                    w.stack.push(f);
                 }
             }
-            self.tm.operands(t, &mut ops);
-            stack.extend_copy(&ops);
+            w.push_ops(&self.tm);
         }
     }
 
@@ -5846,25 +5621,13 @@ extend<const B: usize> Prover<B> {
         self.add_defs(goal, &mut roots);
         roots.push(goal);
         let mut calls = Vector::<u32>::new();
-        let mut seen = Map::<u32, bool>::new();
-        let mut stack = roots.clone();
-        let mut ops = Vector::<u32>::new();
-        for _k in 0..CONG_NODES {
-            if stack.len() == 0 {
-                break;
+        let mut w = TermWalk::from(&roots, CONG_NODES as usize);
+        while w.step() {
+            let x = self.tm.at(w.cur);
+            if x.op == T_CALL && x.w == W_BOOL && !self.def_of.contains_key(&w.cur) {
+                calls.push(w.cur);
             }
-            let t = stack.pop().unwrap();
-            if seen.contains_key(&t) {
-                continue;
-            }
-            seen.insert(t, true);
-            let x = self.tm.at(t);
-            if x.op == T_CALL && x.w == W_BOOL && !self.def_of.contains_key(&t) {
-                calls.push(t);
-            }
-            ops.clear();
-            self.tm.operands(t, &mut ops);
-            stack.extend_copy(&ops);
+            w.push_ops(&self.tm);
         }
         let mut tried: u32 = 0;
         for i in 0..calls.len() {
@@ -5921,9 +5684,7 @@ extend<const B: usize> Prover<B> {
                     let t = fstack.pop().unwrap();
                     let x = self.tm.at(t);
                     if x.op == T_CALL && x.w == W_BOOL {
-                        if !stated.contains(&t) {
-                            stated.push(t);
-                        }
+                        push_uniq(&mut stated, t);
                     } else if x.op == T_AND || x.op == T_OR || x.op == T_NOT {
                         self.tm.operands(t, &mut fops);
                         fstack.extend_copy(&fops);
@@ -5936,25 +5697,14 @@ extend<const B: usize> Prover<B> {
             return out;
         }
         let mut calls = Vector::<u32>::new();
-        let mut seen = Map::<u32, bool>::new();
-        let mut stack = Vector::<u32>::new();
         let mut ops = Vector::<u32>::new();
-        stack.push(goal);
-        for _k in 0..OP_TERMS * 4 {
-            if stack.len() == 0 {
-                break;
-            }
-            let t = stack.pop().unwrap();
-            if seen.contains_key(&t) {
-                continue;
-            }
-            seen.insert(t, true);
-            let x = self.tm.at(t);
+        let mut w = TermWalk::one(goal, OP_TERMS * 4);
+        while w.step() {
+            let x = self.tm.at(w.cur);
             if x.op == T_CALL && x.w == W_BOOL {
-                calls.push(t);
+                calls.push(w.cur);
             } else {
-                self.tm.operands(t, &mut ops);
-                stack.extend_copy(&ops);
+                w.push_ops(&self.tm);
             }
         }
         // Each equality of operands once: two calls of one pair of operands share it.
@@ -6469,44 +6219,20 @@ extend<const B: usize> Prover<B> {
     // The facts of `pc` that name a product of two terms that are not constants that `goal` names (at most
     // OP_TERMS * 4 terms of each).
     fn sharing(self: &Self, goal: u32, pc: &Vector<u32>) Vector<u32> {
-        let mut gs = Map::<u32, bool>::new();
-        let mut stack = Vector::<u32>::new();
-        let mut ops = Vector::<u32>::new();
-        stack.push(goal);
-        for _k in 0..OP_TERMS * 4 {
-            if stack.len() == 0 {
-                break;
-            }
-            let u = stack.pop().unwrap();
-            if gs.contains_key(&u) {
-                continue;
-            }
-            gs.insert(u, true);
-            self.tm.operands(u, &mut ops);
-            stack.extend_copy(&ops);
+        let mut w = TermWalk::one(goal, OP_TERMS * 4);
+        while w.step() {
+            w.push_ops(&self.tm);
         }
         let mut out = Vector::<u32>::new();
-        let mut seen = Map::<u32, bool>::new();
         for j in 0..pc.len() {
-            stack.clear();
-            seen.clear();
-            stack.push(pc[j]);
-            for _k in 0..OP_TERMS * 4 {
-                if stack.len() == 0 {
-                    break;
-                }
-                let u = stack.pop().unwrap();
-                if seen.contains_key(&u) {
-                    continue;
-                }
-                seen.insert(u, true);
-                let x = self.tm.at(u);
-                if gs.contains_key(&u) && x.op == T_MUL && self.tm.at(x.a).op != T_INT && self.tm.at(x.b).op != T_INT {
+            let mut w2 = TermWalk::one(pc[j], OP_TERMS * 4);
+            while w2.step() {
+                let x = self.tm.at(w2.cur);
+                if w.seen.contains_key(&w2.cur) && x.op == T_MUL && self.tm.at(x.a).op != T_INT && self.tm.at(x.b).op != T_INT {
                     out.push(pc[j]);
                     break;
                 }
-                self.tm.operands(u, &mut ops);
-                stack.extend_copy(&ops);
+                w2.push_ops(&self.tm);
             }
         }
         return out;
@@ -6544,19 +6270,9 @@ extend<const B: usize> Prover<B> {
                 }
             }
         }
-        let mut seen = Map::<u32, bool>::new();
-        let mut stack = Vector::<u32>::new();
-        let mut ops = Vector::<u32>::new();
-        stack.push(goal);
-        for _k in 0..OP_TERMS * 4 {
-            if stack.len() == 0 {
-                break;
-            }
-            let u = stack.pop().unwrap();
-            if seen.contains_key(&u) {
-                continue;
-            }
-            seen.insert(u, true);
+        let mut w = TermWalk::one(goal, OP_TERMS * 4);
+        while w.step() {
+            let u = w.cur;
             let op = self.tm.at(u).op;
             // An equality of the path that gives this term of the goal another value.
             if let Some(f) = eq_fact.get(&u) {
@@ -6569,8 +6285,6 @@ extend<const B: usize> Prover<B> {
             }
             if op == T_MUL {
                 self.product_facts(full, u);
-                // A factor the path makes equal to another value: the product is that value times the other
-                // factor (`q == h + 1` gives `q * d == h * d + d`).
                 let x = self.tm.at(u);
                 if self.tm.at(x.a).op != T_INT && self.tm.at(x.b).op != T_INT {
                     for side in 0..2u32 {
@@ -6579,9 +6293,7 @@ extend<const B: usize> Prover<B> {
                             let p = self.tm.arith(T_MUL, *e, g, W_INT, true);
                             let eq = self.tm.cmp(T_EQ, u, p);
                             self.derive(full, eq, u);
-                            if !core.contains(&eq) {
-                                core.push(eq);
-                            }
+                            push_uniq(core, eq);
                         }
                     }
                 }
@@ -6598,8 +6310,7 @@ extend<const B: usize> Prover<B> {
             } else if op == T_BAND || op == T_BOR || op == T_BXOR {
                 self.bit_facts(full, u);
             }
-            self.tm.operands(u, &mut ops);
-            stack.extend_copy(&ops);
+            w.push_ops(&self.tm);
         }
         self.late_on = lo;
         self.chain_depth = cd;
@@ -6607,25 +6318,13 @@ extend<const B: usize> Prover<B> {
 
     // Whether term `t` names a bit operation (`&`, `|`, `^`, `!`, a shift) among its first OP_TERMS terms.
     fn names_bit_op(self: &Self, t: u32) bool {
-        let mut seen = Map::<u32, bool>::new();
-        let mut stack = Vector::<u32>::new();
-        let mut ops = Vector::<u32>::new();
-        stack.push(t);
-        for _k in 0..OP_TERMS {
-            if stack.len() == 0 {
-                return false;
-            }
-            let u = stack.pop().unwrap();
-            if seen.contains_key(&u) {
-                continue;
-            }
-            seen.insert(u, true);
-            let op = self.tm.at(u).op;
+        let mut w = TermWalk::one(t, OP_TERMS);
+        while w.step() {
+            let op = self.tm.at(w.cur).op;
             if op == T_BAND || op == T_BOR || op == T_BXOR || op == T_BNOT || op == T_SHL || op == T_SHR {
                 return true;
             }
-            self.tm.operands(u, &mut ops);
-            stack.extend_copy(&ops);
+            w.push_ops(&self.tm);
         }
         return false;
     }
@@ -6730,26 +6429,12 @@ extend<const B: usize> Prover<B> {
 
     // Add the unknowns term `t` names to `out`, within LIN_MAX * 16 terms.
     fn leaves_into(self: &Self, t: u32, out: &mut Map<u32, bool>) {
-        let mut ops = Vector::<u32>::new();
-        let mut seen = Map::<u32, bool>::new();
-        let mut stack = Vector::<u32>::new();
-        stack.push(t);
-        for _s in 0..LIN_MAX * 16 {
-            if stack.len() == 0 {
-                return;
-            }
-            let u = stack.pop().unwrap();
-            if seen.contains_key(&u) {
-                continue;
-            }
-            seen.insert(u, true);
-            if self.tm.at(u).op == T_VAR {
-                out.insert(u, true);
-                continue;
-            }
-            self.tm.operands(u, &mut ops);
-            for j in 0..ops.len() {
-                stack.push(ops[j]);
+        let mut w = TermWalk::one(t, (LIN_MAX * 16) as usize);
+        while w.step() {
+            if self.tm.at(w.cur).op == T_VAR {
+                out.insert(w.cur, true);
+            } else {
+                w.push_ops(&self.tm);
             }
         }
     }
@@ -6757,7 +6442,6 @@ extend<const B: usize> Prover<B> {
     // The facts of `hyps` that share an unknown with `goal`, or with a fact that does, in their order.
     fn cone(self: &Self, goal: u32, hyps: &Vector<u32>) Vector<u32> {
         let mut leaves = Vector::<Vector<u32>>::with_capacity(hyps.len() + 1);
-        let mut ops = Vector::<u32>::new();
         for k in 0..hyps.len() + 1 {
             let root = if k == 0 {
                 goal
@@ -6765,25 +6449,12 @@ extend<const B: usize> Prover<B> {
                 hyps[k - 1]
             };
             let mut ls = Vector::<u32>::new();
-            let mut seen = Map::<u32, bool>::new();
-            let mut stack = Vector::<u32>::new();
-            stack.push(root);
-            for _s in 0..LIN_MAX * 16 {
-                if stack.len() == 0 {
-                    break;
-                }
-                let t = stack.pop().unwrap();
-                if seen.contains_key(&t) {
-                    continue;
-                }
-                seen.insert(t, true);
-                if self.tm.at(t).op == T_VAR {
-                    ls.push(t);
-                    continue;
-                }
-                self.tm.operands(t, &mut ops);
-                for j in 0..ops.len() {
-                    stack.push(ops[j]);
+            let mut w = TermWalk::one(root, (LIN_MAX * 16) as usize);
+            while w.step() {
+                if self.tm.at(w.cur).op == T_VAR {
+                    ls.push(w.cur);
+                } else {
+                    w.push_ops(&self.tm);
                 }
             }
             leaves.push(ls);
@@ -7253,15 +6924,7 @@ extend<const B: usize> Prover<B> {
         let qs = cb.quants[self.qclo[ci as usize].qi as usize];
         let mut st = self.qclo[ci as usize].state.clone();
         st.set(qs.var as usize, t);
-        let site = ir::ContractSite {
-            pred: 0,
-            chain: qs.body,
-            check: qs.check,
-            cont: 0,
-            clause: 0,
-            kind: CT_INVARIANT,
-            value: ir::IR_NONE,
-        };
+        let site = ir::ContractSite { chain: qs.body, check: qs.check, kind: CT_INVARIANT, value: ir::IR_NONE };
         let mem = if self.qclo[ci as usize].has_mem {
             (&self.qclo[ci as usize].mem) as *const Vector<u32>
         } else {
@@ -7365,33 +7028,20 @@ extend<const B: usize> Prover<B> {
     // gives the instance term (`instantiate`, `matched`).
     fn triggers(self: &Self, e: u32, k: u32) Vector<u32> {
         let mut out = Vector::<u32>::new();
-        let mut seen = Map::<u32, bool>::new();
-        let mut stack = Vector::<u32>::new();
-        let mut ops = Vector::<u32>::new();
-        stack.push(e);
-        for _s in 0..LIN_MAX * 16 {
-            if stack.len() == 0 {
-                break;
-            }
-            let t = stack.pop().unwrap();
-            if seen.contains_key(&t) {
-                continue;
-            }
-            seen.insert(t, true);
+        let mut w = TermWalk::one(e, (LIN_MAX * 16) as usize);
+        while w.step() {
+            let t = w.cur;
             if let Some(d) = self.def_of.get(&t) {
                 if self.qof.contains_key(&t) {
-                    stack.push(self.defs[(*d) as usize]);
+                    w.stack.push(self.defs[(*d) as usize]);
                 }
             }
             let x = self.tm.at(t);
-            self.tm.operands(t, &mut ops);
             let formula = x.op >= T_LT && x.op <= T_OR;
             if !formula && t != k && out.len() < TRIGGERS_MAX && self.mentions(t, k) {
                 out.push(t);
             }
-            for j in 0..ops.len() {
-                stack.push(ops[j]);
-            }
+            w.push_ops(&self.tm);
         }
         return out;
     }
@@ -7499,11 +7149,7 @@ extend<const B: usize> Prover<B> {
         let mut no = Vector::<Vector<u32>>::new();
         for j in 0..ps.len() {
             let mut p = ps[j].clone();
-            let k = if p.contains(&c) {
-                c
-            } else {
-                nc
-            };
+            let k = pick(p.contains(&c), c, nc);
             for q in 0..p.len() {
                 if p[q] == k {
                     let _ = p.remove(q);
@@ -7547,23 +7193,12 @@ extend<const B: usize> Prover<B> {
     // and its definition joins only the goals that need it: congruence relates two such calls, where
     // their values would unfold each recursion into every goal.
     fn small(self: &Self, t: u32) bool {
-        let mut seen = Map::<u32, bool>::new();
-        let mut stack = Vector::<u32>::new();
-        let mut ops = Vector::<u32>::new();
-        stack.push(t);
-        while stack.len() != 0 {
-            let u = stack.pop().unwrap();
-            if seen.contains_key(&u) {
-                continue;
-            }
-            if seen.len() >= EXACT_TERMS || self.recd.contains_key(&u) || self.qof.contains_key(&u) {
+        let mut w = TermWalk::one(t, 0xFFFFFFFFusize);
+        while w.step() {
+            if w.seen.len() > EXACT_TERMS || self.recd.contains_key(&w.cur) || self.qof.contains_key(&w.cur) {
                 return false;
             }
-            seen.insert(u, true);
-            self.tm.operands(u, &mut ops);
-            for j in 0..ops.len() {
-                stack.push(ops[j]);
-            }
+            w.push_ops(&self.tm);
         }
         return true;
     }
@@ -7604,51 +7239,29 @@ extend<const B: usize> Prover<B> {
     // function calls (`specd`); DEFS_NEAR, only those of the terms `goal` and `hyps` name, not of the
     // terms the definitions name; DEFS_REC, only those of the recursive calls (`recd`) these name.
     fn add_defs_of(self: &mut Self, goal: u32, hyps: &mut Vector<u32>, mode: u8) {
-        let mut seen = Map::<u32, bool>::new();
-        let mut stack = Vector::<u32>::new();
-        let mut ops = Vector::<u32>::new();
-        stack.push(goal);
-        for j in 0..hyps.len() {
-            stack.push(hyps[j]);
-        }
-        // A definition without the cases these facts refute (`prune_def`).
         let base = hyps.clone();
-        for _s in 0..LIN_MAX * 16 {
-            if stack.len() == 0 {
-                return;
-            }
-            let t = stack.pop().unwrap();
-            if seen.contains_key(&t) {
-                continue;
-            }
-            seen.insert(t, true);
-            if mode == DEFS_QUANTS && self.specd.contains_key(&t) {
-                self.tm.operands(t, &mut ops);
-                for j in 0..ops.len() {
-                    stack.push(ops[j]);
-                }
-                continue;
-            }
-            if let Some(d) = self.def_of.get(&t) {
-                let mut open = true;
-                if mode == DEFS_OPEN {
-                    let mut ls = Map::<u32, bool>::new();
-                    self.leaves_into(t, &mut ls);
-                    open = ls.len() != 0;
-                }
-                let f0 = self.defs[(*d) as usize];
-                let f = self.prune_def(&base, f0, 0);
-                if open && !hyps.contains(&f) && (mode != DEFS_REC || self.recd.contains_key(&t)) {
-                    hyps.push(f);
-                }
-                if mode != DEFS_NEAR && mode != DEFS_REC && mode != DEFS_OPEN {
-                    stack.push(f);
+        let mut w = TermWalk::one(goal, (LIN_MAX * 16) as usize);
+        w.stack.extend_copy(hyps);
+        while w.step() {
+            let t = w.cur;
+            if mode != DEFS_QUANTS || !self.specd.contains_key(&t) {
+                if let Some(d) = self.def_of.get(&t) {
+                    let mut open = true;
+                    if mode == DEFS_OPEN {
+                        let mut ls = Map::<u32, bool>::new();
+                        self.leaves_into(t, &mut ls);
+                        open = ls.len() != 0;
+                    }
+                    let f = self.prune_def(&base, self.defs[(*d) as usize], 0);
+                    if open && !hyps.contains(&f) && (mode != DEFS_REC || self.recd.contains_key(&t)) {
+                        hyps.push(f);
+                    }
+                    if mode != DEFS_NEAR && mode != DEFS_REC && mode != DEFS_OPEN {
+                        w.stack.push(f);
+                    }
                 }
             }
-            self.tm.operands(t, &mut ops);
-            for j in 0..ops.len() {
-                stack.push(ops[j]);
-            }
+            w.push_ops(&self.tm);
         }
     }
 
@@ -8723,7 +8336,18 @@ extend<const B: usize> Prover<B> {
     ) {
         let n = state.len() - 1;
         state.set(n, self.tm.var(W_OTHER, false));
-        let ep = state[n];
+        self.mem_event_esc(cb, cm, state, state[n], keep, vx[0..vx.len()]);
+    }
+
+    fn mem_event_esc(
+        self: &mut Self,
+        cb: &ir::CoreBody,
+        cm: ModuleId,
+        state: &mut Vector<u32>,
+        ep: u32,
+        keep: bool,
+        vx: []u32,
+    ) {
         for j in 0..self.esc.len() {
             let l = self.esc[j];
             if self.spare_frame && l as usize < cb.locals.len() {
@@ -8736,8 +8360,15 @@ extend<const B: usize> Prover<B> {
                     break;
                 }
             }
-            if keep && q0 != NONE && !vx.contains(&(self.views[q0 as usize] as u32)) {
-                continue;
+            if keep && q0 != NONE {
+                let vw = self.views[q0 as usize] as u32;
+                let mut found = false;
+                for vi in 0..vx.len() {
+                    found = found || vx[vi] == vw;
+                }
+                if !found {
+                    continue;
+                }
             }
             if q0 != NONE {
                 self.relink(cb, cm, state, l, self.views[q0 as usize] as u32, ep);
@@ -8823,26 +8454,8 @@ extend<const B: usize> Prover<B> {
         if !locals {
             return;
         }
-        for j in 0..self.esc.len() {
-            let l = self.esc[j];
-            if self.spare_frame && l as usize < cb.locals.len() {
-                continue;
-            }
-            // A vector lent only as `[]mut` views keeps their length, and its elements are theirs in the
-            // new epoch (`relink`).
-            let mut q0 = NONE;
-            for q in 0..self.views.len() {
-                if (self.views[q] >> 32) as u32 == l {
-                    q0 = q as u32;
-                    break;
-                }
-            }
-            if q0 != NONE {
-                self.relink(cb, cm, state, l, self.views[q0 as usize] as u32, ep);
-            } else {
-                self.forget(cb, cm, state, l);
-            }
-        }
+        let empty: [u32; 0] = [];
+        self.mem_event_esc(cb, cm, state, ep, false, empty[0..0]);
     }
 
     // Local `l` may be reached through a reference or pointer from here on: through what it was lent as,
@@ -9243,11 +8856,7 @@ extend<const B: usize> Prover<B> {
 
     // Whether `d` is the prelude's `pre_of` (`want` 0) or `pre_any` (1).
     const fn is_pre(self: &Self, d: DefId, want: u32) bool {
-        let w = if want == 0 {
-            self.wpre
-        } else {
-            self.wpre_any
-        };
+        let w = pick(want == 0, self.wpre, self.wpre_any);
         return w.node != NODE_NONE && d.module == w.mid && d.node == w.node;
     }
 
@@ -9290,11 +8899,7 @@ extend<const B: usize> Prover<B> {
 
     // Whether `d` is the prelude's `rc_share` (`want` 0) or `rc_units` (1).
     const fn is_shares(self: &Self, d: DefId, want: u32) bool {
-        let w = if want == 0 {
-            self.wshare
-        } else {
-            self.wunits
-        };
+        let w = pick(want == 0, self.wshare, self.wunits);
         return w.node != NODE_NONE && d.module == w.mid && d.node == w.node;
     }
 
@@ -10046,9 +9651,7 @@ extend<const B: usize> Prover<B> {
         let mut cs = Vector::<u64>::new();
         for (h, pv) in self.sh_p.iter() {
             let pk = *pv >> 32 << 32 | *self.sh_kn.get(h).unwrap() >> 32;
-            if !cs.contains(&pk) {
-                cs.push(pk);
-            }
+            push_uniq(&mut cs, pk);
         }
         cs.sort();
         let one = self.tm.int(Num::<B>::one(), W_INT, true);
@@ -10368,9 +9971,7 @@ extend<const B: usize> Prover<B> {
         if let Some(pv) = self.atom_pv(t) {
             if v == NONE || (pv & 0xFFFFFFFFu64) as u32 == v {
                 let e = t as u64 << 32 | g as u64;
-                if !out.contains(&e) {
-                    out.push(e);
-                }
+                push_uniq(out, e);
             }
             return;
         }
@@ -10408,9 +10009,7 @@ extend<const B: usize> Prover<B> {
                 NONE
             };
             let e = hs[j] as u64 << 32 | gh as u64;
-            if !out.contains(&e) {
-                out.push(e);
-            }
+            push_uniq(out, e);
         }
     }
 
@@ -10790,22 +10389,12 @@ extend<const B: usize> Prover<B> {
 
     // Whether term `g` names a held atom, not through definitions.
     fn names_held(self: &mut Self, g: u32) bool {
-        let mut stack = Vector::<u32>::new();
-        let mut seen = Map::<u32, bool>::new();
-        let mut ops = Vector::<u32>::new();
-        stack.push(g);
-        while stack.len() != 0 {
-            let t = stack.pop().unwrap();
-            if t == NONE || seen.contains_key(&t) {
-                continue;
-            }
-            seen.insert(t, true);
-            if self.held_p.contains_key(&t) {
+        let mut w = TermWalk::one(g, 0xFFFFFFFFusize);
+        while w.step() {
+            if self.held_p.contains_key(&w.cur) {
                 return true;
             }
-            ops.clear();
-            self.tm.operands(t, &mut ops);
-            stack.extend_copy(&ops);
+            w.push_ops(&self.tm);
         }
         return false;
     }
@@ -11207,24 +10796,11 @@ extend<const B: usize> Prover<B> {
         return false;
     }
 
-    // The first write of the block to the struct at `r` (`old`, its value before, which holds its
-    // invariant: memory's) opens it: its blocks are the body's until `mi_close`.
-    fn mi_open(self: &mut Self, r: u32, m: ModuleId, ty: TypeId, old: u32, state: &Vector<u32>) {
-        if self.st_inv.contains_key(&r) {
-            self.st_open(r, old, state);
-            return;
-        }
+    fn open_inv(self: &mut Self, r: u32, old: u32, m: ModuleId, ty: TypeId, state: &Vector<u32>, is_static: bool) {
         for q in 0..self.mi_dirty.len() / 3 {
             if self.mi_dirty[3 * q] == r {
                 return;
             }
-        }
-        if self.decl_of(m, ty).0 != self.m {
-            return;
-        }
-        // A block's bytes before its first write hold no value, so no blocks.
-        if self.mi_fresh.contains(&r) {
-            return;
         }
         let col = self.ov_col;
         let seen = replace(&mut self.ov_seen, Vector::<u32>::new());
@@ -11232,10 +10808,13 @@ extend<const B: usize> Prover<B> {
         let v1 = self.ov_new(OV_ADD, self.ov);
         self.ov = v1;
         self.ov_col = v1;
-        let f = self.inv_of(m, ty, old, state);
-        if f != NONE {
+        let f = if is_static {
+            self.st_inv_of(r, old, state)
+        } else {
+            self.inv_of(m, ty, old, state)
+        };
+        if is_static || f != NONE {
             self.anchor(old, f);
-            // One value's blocks are distinct.
             self.src_mark(f, SRC_RES);
             self.sh_give(f);
         }
@@ -11243,6 +10822,19 @@ extend<const B: usize> Prover<B> {
         self.ov_close(v1, &e);
         self.sh_seen = shs;
         self.ov_col = col;
+    }
+
+    // The first write of the block to the struct at `r` (`old`, its value before, which holds its
+    // invariant: memory's) opens it: its blocks are the body's until `mi_close`.
+    fn mi_open(self: &mut Self, r: u32, m: ModuleId, ty: TypeId, old: u32, state: &Vector<u32>) {
+        if self.st_inv.contains_key(&r) {
+            self.st_open(r, old, state);
+            return;
+        }
+        if self.decl_of(m, ty).0 != self.m || self.mi_fresh.contains(&r) {
+            return;
+        }
+        self.open_inv(r, old, m, ty, state, false);
     }
 
     // The dirty structs (`mi_dirty`): each one's invariant, of its value in memory now, an obligation at
@@ -11340,25 +10932,7 @@ extend<const B: usize> Prover<B> {
     // The first write of the block to the static at `r` (`old`, its value before) opens it: the blocks
     // its invariant names are the body's until `mi_close`.
     fn st_open(self: &mut Self, r: u32, old: u32, state: &Vector<u32>) {
-        for q in 0..self.mi_dirty.len() / 3 {
-            if self.mi_dirty[3 * q] == r {
-                return;
-            }
-        }
-        let col = self.ov_col;
-        let seen = replace(&mut self.ov_seen, Vector::<u32>::new());
-        let shs = replace(&mut self.sh_seen, Vector::<u32>::new());
-        let v1 = self.ov_new(OV_ADD, self.ov);
-        self.ov = v1;
-        self.ov_col = v1;
-        let f = self.st_inv_of(r, old, state);
-        self.anchor(old, f);
-        self.src_mark(f, SRC_RES);
-        self.sh_give(f);
-        let e = replace(&mut self.ov_seen, seen);
-        self.ov_close(v1, &e);
-        self.sh_seen = shs;
-        self.ov_col = col;
+        self.open_inv(r, old, 0, TYPE_NONE, state, true);
     }
 
     // The writes of statics of other files the last write found (`st_err`): errors at `sp`, as is any
@@ -11518,9 +11092,7 @@ extend<const B: usize> Prover<B> {
                         let old = self.deref(state, r, cm, pty);
                         if self.mi_type(cm, pty) {
                             self.mi_open(r, cm, pty, old, state);
-                            if !self.mi_wrote.contains(&r) {
-                                self.mi_wrote.push(r);
-                            }
+                            push_uniq(&mut self.mi_wrote, r);
                         }
                         if dr + 1 == p.proj_len {
                             self.unfresh(r);
@@ -11562,9 +11134,7 @@ extend<const B: usize> Prover<B> {
                     let old = self.deref(state, addr, cm, p.ty);
                     if self.mi_type(cm, p.ty) {
                         self.mi_open(addr, cm, p.ty, old, state);
-                        if !self.mi_wrote.contains(&addr) {
-                            self.mi_wrote.push(addr);
-                        }
+                        push_uniq(&mut self.mi_wrote, addr);
                     }
                     self.unfresh(addr);
                     self.mi_next.clear();
@@ -12534,18 +12104,26 @@ extend<const B: usize> Prover<B> {
         self.own_exp.set(pick(deref0 && sl != NONE, sl as usize, p.base as usize), true);
     }
 
+    fn struct_decl_of(self: &Self, m: ModuleId, ty: TypeId) (ModuleId, NodeId) {
+        let y = *self.ast_of(m).type_at(ty);
+        if y.kind != TypeKind::TYPE_STRUCT && y.kind != TypeKind::TYPE_INSTANCE {
+            return (0, NODE_NONE);
+        }
+        let (dm, dn) = self.decl_of(m, ty);
+        if dn == NODE_NONE || !self.pkg().modules.at(dm as usize).has_ast || self.ast_of(dm).at_const(dn).kind != NodeKind::NODE_STRUCT {
+            return (0, NODE_NONE);
+        }
+        return (dm, dn);
+    }
+
     // Value `v` of type `ty` with the blocks of its `@owned` fields, and of its members', unknown: a write
     // through another pointer, or code the walk does not see, may have changed them.
     fn own_forget(self: &mut Self, m: ModuleId, ty: TypeId, v: u32, depth: u32) u32 {
         if v == NONE || ty == TYPE_NONE || depth > 2 {
             return v;
         }
-        let y = *self.ast_of(m).type_at(ty);
-        if y.kind != TypeKind::TYPE_STRUCT && y.kind != TypeKind::TYPE_INSTANCE {
-            return v;
-        }
-        let (dm, dn) = self.decl_of(m, ty);
-        if dn == NODE_NONE || !self.pkg().modules.at(dm as usize).has_ast || self.ast_of(dm).at_const(dn).kind != NodeKind::NODE_STRUCT {
+        let (dm, dn) = self.struct_decl_of(m, ty);
+        if dn == NODE_NONE {
             return v;
         }
         let ag = unsafe self.ast_of(dm).ext(dn).aggregate;
@@ -12586,12 +12164,8 @@ extend<const B: usize> Prover<B> {
         if ty == TYPE_NONE || depth > 2 {
             return false;
         }
-        let y = *self.ast_of(m).type_at(ty);
-        if y.kind != TypeKind::TYPE_STRUCT && y.kind != TypeKind::TYPE_INSTANCE {
-            return false;
-        }
-        let (dm, dn) = self.decl_of(m, ty);
-        if dn == NODE_NONE || !self.pkg().modules.at(dm as usize).has_ast || self.ast_of(dm).at_const(dn).kind != NodeKind::NODE_STRUCT {
+        let (dm, dn) = self.struct_decl_of(m, ty);
+        if dn == NODE_NONE {
             return false;
         }
         let ag = unsafe self.ast_of(dm).ext(dn).aggregate;
@@ -12853,9 +12427,7 @@ extend<const B: usize> Prover<B> {
                 self.escape(self.ref_target(v));
             } else if self.is_mem[self.ref_target(v) as usize] {
                 let r = pick(fr, v, ar);
-                if !self.aesc.contains(&r) {
-                    self.aesc.push(r);
-                }
+                push_uniq(&mut self.aesc, r);
             }
         }
         if v != NONE && self.sq_of(v) == SQ_EREF {
@@ -14430,15 +14002,7 @@ extend<const B: usize> Prover<B> {
         } else {
             self.ast_of(d.module).type_at(cb.locals.at((cb.returns + outp) as usize).ty).as_data.elem
         };
-        let site = ir::ContractSite {
-            pred: 0,
-            chain: cb.entry,
-            check: NONE,
-            cont: 0,
-            clause: 0,
-            kind: CT_ENSURES,
-            value: ir::IR_NONE,
-        };
+        let site = ir::ContractSite { chain: cb.entry, check: NONE, kind: CT_ENSURES, value: ir::IR_NONE };
         let mut leaves = Vector::<u64>::new();
         let none = tok::Span { start: 0, end: 0 };
         let pc0 = Vector::<u32>::new();
@@ -14681,11 +14245,7 @@ extend<const B: usize> Prover<B> {
                 if st.kind != ir::ST_ASSIGN {
                     continue;
                 }
-                let sp = if wsp.end > wsp.start {
-                    wsp
-                } else {
-                    st.span
-                };
+                let sp = pick(wsp.end > wsp.start, wsp, st.span);
                 let key = OB_OVERFLOW << 56 | (cm as u64 & 0xFFFF) << 40 | sid as u64;
                 let v = self.rvalue(cb, cm, &mut sb.state, &mut full, st.rvalue, all, self.chain_ovf, key, sp);
                 self.write_place(cb, cm, &mut sb.state, st.place, v, all);
@@ -14769,11 +14329,7 @@ extend<const B: usize> Prover<B> {
                     subs.push(sb);
                 }
             } else if t.kind == ir::TM_CALL {
-                let sp = if wsp.end > wsp.start {
-                    wsp
-                } else {
-                    t.span
-                };
+                let sp = pick(wsp.end > wsp.start, wsp, t.span);
                 let key = OB_OVERFLOW << 56 | (cm as u64 & 0xFFFF) << 40 | 1 << 39 | t.span.start as u64;
                 let n1 = full.len();
                 self.chain_call(cb, cm, &mut sb.state, &mut full, &t, all, key, sp);
@@ -16067,9 +15623,7 @@ extend<const B: usize> Prover<B> {
         self.derived.insert(f, true);
         if self.chain_depth == 0 {
             // A path states a fact once: each copy of a disjunction would split the branches again.
-            if !pc.contains(&f) {
-                pc.push(f);
-            }
+            push_uniq(pc, f);
             return;
         }
         self.anchor(anchor, f);
@@ -16114,35 +15668,21 @@ extend<const B: usize> Prover<B> {
     // products, and the facts of an operand an equality makes a constant (`const_facts`). At most OP_TERMS terms, and PEERS_MAX others for each one's order; with `goal_only`, the terms
     // `goal` names alone (fewer facts: fewer cases to split).
     fn op_facts(self: &mut Self, goal: u32, hyps: &mut Vector<u32>, goal_only: bool, deep: bool) {
-        let mut seen = Map::<u32, bool>::new();
-        let mut stack = Vector::<u32>::new();
-        let mut ops = Vector::<u32>::new();
         let mut found = Vector::<u32>::new();
-        stack.push(goal);
-        for j in 0..pick(goal_only, 0, hyps.len()) {
-            stack.push(hyps[j]);
+        let mut w = TermWalk::one(goal, (LIN_MAX * 16) as usize);
+        if !goal_only {
+            w.stack.extend_copy(hyps);
         }
-        for _s in 0..LIN_MAX * 16 {
-            if stack.len() == 0 || found.len() >= OP_TERMS {
-                break;
-            }
-            let t = stack.pop().unwrap();
-            if seen.contains_key(&t) {
-                continue;
-            }
-            seen.insert(t, true);
+        while found.len() < OP_TERMS && w.step() {
+            let t = w.cur;
             let x = self.tm.at(t);
-            // A product, quotient or remainder of exact integers (`int`, `nat`) too: their facts hold there.
             let exact_ok = x.op == T_MUL || x.op == T_DIV || x.op == T_REM || !exact_w(x.w) && x.w <= 64;
             if self.tm.is_int(t) && exact_ok && (x.op >= T_DIV && x.op <= T_SHR || x.op == T_CAST || x.op == T_MUL && self.tm.at(
                 x.a,
             ).op != T_INT && self.tm.at(x.b).op != T_INT) {
                 found.push(t);
             }
-            self.tm.operands(t, &mut ops);
-            for j in 0..ops.len() {
-                stack.push(ops[j]);
-            }
+            w.push_ops(&self.tm);
         }
         // The comparisons of a term with a constant (`x <= 7`, `3 < x`) anywhere in the facts: each bounds a
         // product the term is a factor of by a linear form, under that comparison as a condition.
@@ -16228,8 +15768,8 @@ extend<const B: usize> Prover<B> {
                 let (_lo, hi) = Terms::<B>::range(t.w, t.sg);
                 let mx = self.tm.int(hi, t.w, t.sg);
                 let l = self.tm.arith(T_SHR, mx, t.b, t.w, t.sg);
-                if !seen.contains_key(&l) {
-                    seen.insert(l, true);
+                if !w.seen.contains_key(&l) {
+                    w.seen.insert(l, true);
                     found.push(l);
                 }
                 l
@@ -16265,9 +15805,7 @@ extend<const B: usize> Prover<B> {
                     }
                     let le = self.tm.cmp(T_LE, u, v);
                     let g = self.imp(cond, le);
-                    if !hyps.contains(&g) {
-                        hyps.push(g);
-                    }
+                    push_uniq(hyps, g);
                     // A product whose first factor is below the other's by at least 1 is below it by the second
                     // factor (`a < a'`, `0 <= b <= b'`: `a * b + b <= a' * b'`), in term order.
                     if deep && t.op == T_MUL {
@@ -16280,9 +15818,7 @@ extend<const B: usize> Prover<B> {
                         let ub = self.tm.arith(T_ADD, u, ut.b, W_INT, true);
                         let f3 = self.tm.cmp(T_LE, ub, v);
                         let g3 = self.imp(c3, f3);
-                        if !hyps.contains(&g3) {
-                            hyps.push(g3);
-                        }
+                        push_uniq(hyps, g3);
                     }
                 }
             }
@@ -17573,9 +17109,7 @@ extend<const B: usize> Prover<B> {
                     let hi = (hg[j] >> 32) as u32;
                     hc = self.tm.or(hi, hc);
                     let alts = self.held_alt.get_mut(&h).unwrap();
-                    if !alts.contains(&hi) {
-                        alts.push(hi);
-                    }
+                    push_uniq(alts, hi);
                 }
                 return self.tm.and(val, hc);
             }
@@ -19141,67 +18675,67 @@ extend<const B: usize> Prover<B> {
     // implicitly and may change: a parameter of reference or pointer type takes a value of another
     // type, unless a shared reference takes a frozen value. A call whose callee the walk cannot see
     // borrows every argument that is not a reference or a pointer.
-    // Argument `j` of call `t` of body `cb` with value `x`: a reference to `x` when the callee's parameter
-    // is a reference and the argument is the place it borrows (an implicit borrow of a frozen value).
-    fn implicit_ref(self: &mut Self, cb: &ir::CoreBody, t: &ir::Terminator, j: u32, x: u32) u32 {
+    // Callee parameter type for non-ref/non-ptr argument `j` of call `t`; returns `(ok, pt)` where
+    // `ok == false` means the callee is unknown/unreadable (`pt == TYPE_NONE` if unknown or out of
+    // range; `arg_ty` filled with `op.ty`).
+    fn call_param_ty(self: &Self, cb: &ir::CoreBody, cm: ModuleId, t: &ir::Terminator, j: u32, arg_ty: &mut TypeId) (
+        bool,
+        TypeId
+    ) {
         let op = *cb.operands.at(cb.oper_pool[(t.args_start + j) as usize] as usize);
         if op.kind == ir::OP_CONST || op.ty == TYPE_NONE {
-            return x;
+            return (true, TYPE_NONE);
         }
-        let ok = self.ast_of(cb.module).type_at(op.ty).kind;
-        let xo = self.tm.at(x).op;
-        if ok == TypeKind::TYPE_REFERENCE || ok == TypeKind::TYPE_POINTER || xo == T_REF || xo == T_MREF || xo == T_PREF {
-            return x;
+        let ok = self.ast_of(cm).type_at(op.ty).kind;
+        if ok == TypeKind::TYPE_REFERENCE || ok == TypeKind::TYPE_POINTER {
+            return (true, TYPE_NONE);
         }
+        *arg_ty = op.ty;
         let d = t.callee;
         if d.node == NODE_NONE || (d.node & NODE_BODY) != 0 || !self.pkg().modules.at(d.module as usize).has_ast {
-            return x;
+            return (false, TYPE_NONE);
         }
         let a = self.ast_of(d.module);
         if a.at_const(d.node).kind != NodeKind::NODE_FUNCTION {
-            return x;
+            return (false, TYPE_NONE);
         }
         let ps = a.ext(d.node).function.params;
         if j >= ps.len {
-            return x;
+            return (true, TYPE_NONE);
         }
         let pt = a.type_of(unsafe a.list(ps)[j as usize]);
-        if pt == TYPE_NONE || a.type_at(pt).kind != TypeKind::TYPE_REFERENCE {
+        return (pt != TYPE_NONE, pt);
+    }
+
+    // Argument `j` of call `t` of body `cb` with value `x`: a reference to `x` when the callee's parameter
+    // is a reference and the argument is the place it borrows (an implicit borrow of a frozen value).
+    fn implicit_ref(self: &mut Self, cb: &ir::CoreBody, t: &ir::Terminator, j: u32, x: u32) u32 {
+        let xo = self.tm.at(x).op;
+        if xo == T_REF || xo == T_MREF || xo == T_PREF {
+            return x;
+        }
+        let mut aty = TYPE_NONE;
+        let (known, pt) = self.call_param_ty(cb, cb.module, t, j, &mut aty);
+        if !known || pt == TYPE_NONE || self.ast_of(t.callee.module).type_at(pt).kind != TypeKind::TYPE_REFERENCE {
             return x;
         }
         return self.tm.unary(T_REF, x, W_OTHER, false);
     }
 
     fn autoref(self: &Self, cb: &ir::CoreBody, cm: ModuleId, t: &ir::Terminator, j: u32) bool {
-        let op = *cb.operands.at(cb.oper_pool[(t.args_start + j) as usize] as usize);
-        if op.kind == ir::OP_CONST || op.ty == TYPE_NONE {
-            return false;
-        }
-        let ok = self.ast_of(cm).type_at(op.ty).kind;
-        if ok == TypeKind::TYPE_REFERENCE || ok == TypeKind::TYPE_POINTER {
-            return false;
-        }
-        let d = t.callee;
-        if d.node == NODE_NONE || (d.node & NODE_BODY) != 0 || !self.pkg().modules.at(d.module as usize).has_ast {
+        let mut aty = TYPE_NONE;
+        let (known, pt) = self.call_param_ty(cb, cm, t, j, &mut aty);
+        if !known {
             return true;
         }
-        let a = self.ast_of(d.module);
-        if a.at_const(d.node).kind != NodeKind::NODE_FUNCTION {
-            return true;
-        }
-        let ps = a.ext(d.node).function.params;
-        if j >= ps.len {
-            return false;
-        }
-        let pt = a.type_of(unsafe a.list(ps)[j as usize]);
         if pt == TYPE_NONE {
-            return true;
+            return false;
         }
-        let py = a.type_at(pt);
+        let py = self.ast_of(t.callee.module).type_at(pt);
         // A shared reference to a frozen value cannot change it: the call reads the value.
         if py.kind == TypeKind::TYPE_REFERENCE && py.qualifier != TypeQualifier::TYPE_QUAL_MUT as u8 && !self.ptr_cast && self.frozen(
             cm,
-            op.ty,
+            aty,
         ) {
             return false;
         }
@@ -20254,16 +19788,10 @@ extend<const B: usize> Prover<B> {
             kind: PD_INT,
             by_ref: by_ref,
             lo: Num::<B>::zero(),
-            n: 0,
             count: Num::<B>::zero(),
-            w: 0,
-            sg: false,
             tm: b.module,
             ty: ty,
-            em: 0,
             decl: NODE_NONE,
-            tags: Vector::<i64>::new(),
-            vars: Vector::<NodeId>::new(),
         };
         let y = *a.type_at(ty);
         if y.kind == TypeKind::TYPE_ENUM {
@@ -20521,11 +20049,7 @@ extend<const B: usize> Prover<B> {
     // (`Package.prove_steps`), else STEP_BUDGET.
     const fn set_budget(self: &mut Self, m: ModuleId) {
         let ps = self.pkg().prove_steps;
-        self.budget = if ps != 0 && !self.pkg().in_std(m as usize) {
-            ps
-        } else {
-            STEP_BUDGET
-        };
+        self.budget = pick(ps != 0 && !self.pkg().in_std(m as usize), ps, STEP_BUDGET);
         self.sv.limit = self.budget;
     }
 
@@ -20576,11 +20100,7 @@ extend<const B: usize> Prover<B> {
         for j in 0..b.contracts.len() {
             clauses = clauses || b.contracts[j].kind != CT_PATTERN && b.contracts[j].kind != CT_GHOST;
         }
-        self.ovf = if clauses || self.ghost_fn {
-            OVF_PROVE
-        } else {
-            OVF_KEEP
-        };
+        self.ovf = pick(clauses || self.ghost_fn, OVF_PROVE, OVF_KEEP);
         self.no_panic = clauses && !self.ghost_fn;
         // Ghost code must end: a spec function or a lemma as a function with a measure does.
         self.fn_dec = self.has_fn_dec(b) || self.ghost_fn;
@@ -20655,23 +20175,7 @@ extend<const B: usize> Prover<B> {
             self.subst = outer;
             self.mem = null;
         }
-        let first = Path {
-            state: st,
-            pc: pc0,
-            esc: Vector::<u32>::new(),
-            aesc: Vector::<u32>::new(),
-            views: Vector::<u64>::new(),
-            lm: Vector::<u64>::new(),
-            pend: Vector::<u64>::new(),
-            ov: 0,
-            mi: Vector::<u32>::new(),
-            fresh: Vector::<u32>::new(),
-            wrote: Vector::<u32>::new(),
-            ens: Vector::<u32>::new(),
-            blk: b.entry,
-            from: NONE,
-            m0: NONE,
-        };
+        let first = Path { state: st, pc: pc0, blk: b.entry, from: NONE, m0: NONE };
         self.push_path(first);
         self.walk_paths(b, own);
     }
@@ -22774,14 +22278,11 @@ extend<const B: usize> Prover<B> {
             } else {
                 self.slot_ty[l - b.locals.len()]
             };
+            let (dm, dn) = self.struct_decl_of(b.module, ty);
+            if dn == NODE_NONE {
+                continue;
+            }
             let y = *self.ast_of(b.module).type_at(ty);
-            if y.kind != TypeKind::TYPE_STRUCT && y.kind != TypeKind::TYPE_INSTANCE {
-                continue;
-            }
-            let (dm, dn) = self.decl_of(b.module, ty);
-            if dn == NODE_NONE || !self.pkg().modules.at(dm as usize).has_ast || self.ast_of(dm).at_const(dn).kind != NodeKind::NODE_STRUCT {
-                continue;
-            }
             let ms = self.ast_of(dm).ext(dn).aggregate.members;
             for j in 0..ms.len {
                 let f = unsafe self.ast_of(dm).list(ms)[j as usize];
@@ -24486,12 +23987,7 @@ fn prove_exhaustive(
                     from: c * n / np,
                     to: (c + 1) * n / np,
                     at: NO_INPUT,
-                    cut: false,
                     sp: tok::Span { start: 0, end: 0 },
-                    msg: String::new(),
-                    note: String::new(),
-                    note2: String::new(),
-                    reads: Vector::<u64>::new(),
                 },
             );
         }

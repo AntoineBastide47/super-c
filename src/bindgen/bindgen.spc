@@ -362,11 +362,7 @@ struct Widths {
 }
 
 fn int_name(bytes: i32, signed: bool, out: &mut String) {
-    let n = if signed {
-        "i"
-    } else {
-        "u"
-    };
+    let n = pick(signed, "i", "u");
     out.push_str(n);
     if bytes == 1 {
         out.push_str("8");
@@ -1414,11 +1410,7 @@ fn c_layout(c: &Collected, ty: str, depth: u32, vec: bool, out: &mut Vector<(u32
 }
 
 const fn ast_max(a: u32, b: u32) u32 {
-    return if a > b {
-        a
-    } else {
-        b
-    };
+    return pick(a > b, a, b);
 }
 
 // The markers `header_facts` writes after the header: the start of the names, and before each name.
@@ -1818,11 +1810,7 @@ extend CExpr {
     // The usual arithmetic conversions of `a` and `b`, then `op` on their values: the result in the common
     // type, which an unsigned result wraps into and a signed one must fit.
     const fn arith(self: &mut Self, a: CV, b: CV, op: u8) CV {
-        let mut bits = if a.bits > b.bits {
-            a.bits
-        } else {
-            b.bits
-        };
+        let mut bits = pick(a.bits > b.bits, a.bits, b.bits);
         let mut uns = a.uns;
         if a.uns != b.uns {
             // The unsigned type when it is at least as wide, else the wider signed one, which holds it.
@@ -1916,19 +1904,17 @@ extend CExpr {
         let mut ok = true;
         while ok && self.lx.kind == TK_IDENT {
             let t = self.lx.text();
-            if t == "long" {
-                longs += 1;
-            } else if t == "short" {
-                shorts += 1;
-            } else if t == "char" {
-                chars += 1;
-            } else if t == "signed" || t == "__signed__" {
-                sign = 1;
-            } else if t == "unsigned" {
-                sign = 2;
-            } else if t != "int" && t != "const" && t != "volatile" {
-                ok = named.len() == 0;
-                named.push_str(t);
+            switch t {
+                "long" => longs += 1,
+                "short" => shorts += 1,
+                "char" => chars += 1,
+                "signed" | "__signed__" => sign = 1,
+                "unsigned" => sign = 2,
+                "int" | "const" | "volatile" => {},
+                _ => {
+                    ok = named.len() == 0;
+                    named.push_str(t);
+                },
             }
             words += 1;
             self.lx.advance();
@@ -3215,38 +3201,37 @@ extend Lexer {
             break;
         }
         if !named {
-            let p = prim.as_str();
-            if p == "void" {
-                ty.base.push_str("void");
-            } else if p == "float" {
-                ty.base.push_str("f32");
-            } else if p == "double" {
-                if longs > 0 {
-                    // Long double has no Super-C counterpart.
-                    ty.ok = false;
-                }
-                ty.base.push_str("f64");
-            } else if p == "char" {
-                // Bare `char` is C's string byte and Super-C's `char`; an explicitly signed one is an integer.
-                if explicit_sign {
-                    int_name(1, signed, &mut ty.base);
-                } else {
-                    ty.base.push_str("char");
-                }
-            } else if p == "_Bool" {
-                ty.base.push_str("bool");
-            } else if p == "int" || longs > 0 || shorts > 0 || explicit_sign {
-                let mut b = c.widths.int_b;
-                if shorts > 0 {
-                    b = c.widths.short_b;
-                } else if longs == 1 {
-                    b = c.widths.long_b;
-                } else if longs > 1 {
-                    b = c.widths.llong_b;
-                }
-                int_name(b, signed, &mut ty.base);
-            } else {
-                ty.ok = false;
+            switch prim.as_str() {
+                "void" => ty.base.push_str("void"),
+                "float" => ty.base.push_str("f32"),
+                "double" => {
+                    if longs > 0 {
+                        // Long double has no Super-C counterpart.
+                        ty.ok = false;
+                    }
+                    ty.base.push_str("f64");
+                },
+                "char" => {
+                    // Bare `char` is C's string byte and Super-C's `char`; an explicitly signed one is an integer.
+                    if explicit_sign {
+                        int_name(1, signed, &mut ty.base);
+                    } else {
+                        ty.base.push_str("char");
+                    }
+                },
+                "_Bool" => ty.base.push_str("bool"),
+                p => {
+                    if p == "int" || longs > 0 || shorts > 0 || explicit_sign {
+                        let b = pick(
+                            shorts > 0,
+                            c.widths.short_b,
+                            pick(longs == 1, c.widths.long_b, pick(longs > 1, c.widths.llong_b, c.widths.int_b)),
+                        );
+                        int_name(b, signed, &mut ty.base);
+                    } else {
+                        ty.ok = false;
+                    }
+                },
             }
         }
         return ty;
@@ -3390,11 +3375,7 @@ extend Lexer {
             } else {
                 ce_eval(self.src.slice(s0, self.start), c, null, dump, 0).unwrap_or(-1)
             };
-            let n = if v < 0 && v != -3 {
-                -2i64
-            } else {
-                v
-            };
+            let n = pick(v < 0 && v != -3, -2i64, v);
             if self.at_punct(b']') {
                 self.advance();
             }
@@ -4070,11 +4051,7 @@ extend Collected {
             if !r.mine || !r.ok || r.tag.len() == 0 {
                 continue;
             }
-            let kw = if r.is_union {
-                "union"
-            } else {
-                "struct"
-            };
+            let kw = pick(r.is_union, "union", "struct");
             if r.tagless {
                 out.format_into("    @import(\"{}\")\n", r.tag.as_str());
             }

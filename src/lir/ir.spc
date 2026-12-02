@@ -1367,6 +1367,17 @@ pub(package) const VMIN_NUM: u8 = 3;
 /// The operation code of a `vop` (an `ir::core::OP_*` code).
 pub(package) const VOP_CODE: u16 = 255;
 
+/// The `O_VOP` flag bits and their text suffixes, in print/parse order.
+pub(package) const VOP_FLAGS: [(u16, str<'static>); 7] = [
+    (VOP_SIGNED, "s"),
+    (VOP_DSIGNED, "ds"),
+    (VOP_UNCHECKED, "unchecked"),
+    (VOP_NUM, "num"),
+    (VOP_NUMBER, "number"),
+    (VOP_FIRST, "first"),
+    (VOP_PRED, "pred"),
+];
+
 // ---- Records ------------------------------------------------------------------------------------------
 
 /// One instruction: 16 bytes.

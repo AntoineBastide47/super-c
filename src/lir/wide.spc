@@ -25,6 +25,7 @@
 // instruction, which keeps every part of an operand to its last reader's last part (and keeps the parts'
 // loads in a row, which arm64 pairs).
 import lir::ir as *;
+import lir::rebuild as rb;
 import lir::verify as lv;
 import ir::core as core;
 import ast::ast as ast;
@@ -38,7 +39,6 @@ pub(package) struct Wide {
     slot: Vector<u32>, // per wide old value, its slot for joins and splits, NONE until made
     mask: Vector<u32>, // per split old lane mask: its part count << 16 | the lanes of a part; else 0
     tmp: Vector<Value>, // one operand's parts (`parts_of`)
-    types: Vector<u8>, // a block's new parameter types
     pj: u32, // the one part the instructions of a run make now (`run_parts`), NONE: every part
     accs: u32, // the vector registers a loop's reductions may hold (`Package.vec_accs`), half the target's
     seen: Vector<Value>, // the split values a run reads or makes (`crowded`)
@@ -49,6 +49,41 @@ pub(package) struct Wide {
     sblk: Vector<u32>,
     sparts: Vector<Value>,
     blk: u32, // the old block the rebuild is in
+}
+
+extend Wide as rb::Rebuilder {
+    fn is_split(self: &Self, t: u8) bool {
+        return wide_type(t, self.rb);
+    }
+
+    fn push_split_types(self: &Self, t: u8, types: &mut Vector<u8>) {
+        let pt = self.part_type(t);
+        for _ in 0..self.count(t) {
+            types.push(pt);
+        }
+    }
+
+    fn bind_param(self: &mut Self, x: usize, t: u8, split: bool, p: u32) u32 {
+        if split {
+            let n = self.count(t);
+            self.at[x] = self.parts.len() as u32;
+            for j in 0..n {
+                self.parts.push(VPARAM | p + j);
+            }
+            return n;
+        }
+        self.val[x] = VPARAM | p;
+        return 1;
+    }
+
+    fn whole_val(self: &mut Self, b: &Body, out: &mut Body, i: u32, v: Value) Value {
+        return self.whole(b, out, i, v);
+    }
+
+    fn push_edge_parts(self: &mut Self, b: &Body, out: &mut Body, i: u32, a: Value, vs: &mut Vector<Value>) {
+        self.parts_of(b, out, i, a);
+        vs.extend_copy(&self.tmp);
+    }
 }
 
 extend Wide {
@@ -62,7 +97,6 @@ extend Wide {
             slot: Vector::<u32>::new(),
             mask: Vector::<u32>::new(),
             tmp: Vector::<Value>::new(),
-            types: Vector::<u8>::new(),
             pj: NONE,
             accs: 0,
             seen: Vector::<Value>::new(),
@@ -79,64 +113,22 @@ extend Wide {
     /// when unreached), into `out`; `accs` the target's `Package.vec_accs`.
     pub(package) fn run(self: &mut Self, b: &Body, rb: u32, accs: u32, order: []u32, rpo: []u32, out: &mut Body) {
         let ni = b.insts.len();
-        let np = b.params.len();
+        let n = ni + b.params.len();
         self.ni = ni;
         self.rb = rb;
         self.accs = accs;
-        fill(&mut self.val, ni + np, VNONE);
-        fill(&mut self.at, ni + np, NONE);
-        fill(&mut self.slot, ni + np, NONE);
-        fill(&mut self.mask, ni + np, 0);
-        fill(&mut self.sat, ni + np, NONE);
-        fill(&mut self.sblk, ni + np, NONE);
+        fill(&mut self.val, n, VNONE);
+        fill(&mut self.at, n, NONE);
+        fill(&mut self.slot, n, NONE);
+        fill(&mut self.mask, n, 0);
+        fill(&mut self.sat, n, NONE);
+        fill(&mut self.sblk, n, NONE);
         self.sparts.truncate(0);
         self.parts.truncate(0);
-        b.copy_meta_into(out);
-        // The blocks, a wide parameter of a block but the entry as its parts.
-        for k in 0..b.blocks.len() {
-            let bk = b.blocks[k];
-            self.types.truncate(0);
-            for q in bk.param_start..bk.param_start + bk.param_len as u32 {
-                let t = b.params[q as usize];
-                if k != 0 && self.splits(t) {
-                    for _ in 0..self.count(t) {
-                        self.types.push(self.part_type(t));
-                    }
-                } else {
-                    self.types.push(t);
-                }
-            }
-            let nk = out.add_block(&self.types) as usize;
-            out.blocks.index_mut(nk).flags = bk.flags;
-            let mut p = out.blocks[nk].param_start;
-            for q in bk.param_start..bk.param_start + bk.param_len as u32 {
-                let x = ni + q as usize;
-                let t = b.params[q as usize];
-                if k != 0 && self.splits(t) {
-                    self.at[x] = self.parts.len() as u32;
-                    for j in 0..self.count(t) {
-                        self.parts.push(VPARAM | p + j);
-                    }
-                    p += self.count(t);
-                } else {
-                    self.val[x] = VPARAM | p;
-                    p += 1;
-                }
-            }
-        }
-        for k in 0..b.blocks.len() {
-            if rpo[k] == NONE {
-                out.begin(k as u32);
-                let _ = self.put(
-                    b,
-                    out,
-                    b.blocks[k].start,
-                    Inst { op: O_UNREACHABLE, ty: T_NONE, aux: 0, a: VNONE, b: VNONE, c: VNONE },
-                );
-            }
-        }
-        for n in 0..order.len() {
-            let k = order[n];
+        let mut sc = rb::Scratch::new();
+        rb::init_blocks(self, &mut sc, b, rpo, out);
+        for k_idx in 0..order.len() {
+            let k = order[k_idx];
             let bk = b.blocks[k as usize];
             out.begin(k);
             self.blk = k;
@@ -149,19 +141,12 @@ extend Wide {
                     self.run_parts(b, out, i, e);
                     i = e;
                 } else {
-                    self.inst(b, out, i);
+                    self.inst(&mut sc, b, out, i);
                     i += 1;
                 }
             }
         }
-        // A scope's root, renumbered; one in no reached block goes.
-        for x in 0..b.scopes.len() {
-            let sc = b.scopes[x];
-            let v = self.val[self.ix(sc.root)];
-            if v != VNONE {
-                out.scopes.push(Scope { site: sc.site, group: sc.group, root: v });
-            }
-        }
+        rb::remap_scopes(b, out, ni, &self.val);
     }
 
     // Whether a value of type `t` splits: a vector of a multiple of `rb` bytes past `rb`, with a lane count
@@ -319,19 +304,14 @@ extend Wide {
 
     // The value index of `v` in `val` and `at`.
     const fn ix(self: &Self, v: Value) usize {
-        if (v & VPARAM) != 0 {
-            return self.ni + (v & ~VPARAM) as usize;
-        }
-        return (v & ~VFLAG) as usize;
+        return rb::val_ix(self.ni, v);
     }
 
-    // Append `t` at old instruction `i`'s location; its value.
-    fn put(self: &Self, b: &Body, out: &mut Body, i: u32, t: Inst) Value {
-        let v = out.emit(t, b.locs[i as usize]);
-        if b.inl.len() != 0 {
-            out.inl.push(b.inl[i as usize]);
-        }
-        return v;
+    // Bitcast `a` and `b2` to `ty` and unzip their even half-lanes into one vector.
+    fn unzip_pair(self: &Self, b: &Body, out: &mut Body, i: u32, ty: u8, a: Value, b2: Value) Value {
+        let p0 = rb::un(b, out, i, O_BITCAST, ty, a);
+        let p1 = rb::un(b, out, i, O_BITCAST, ty, b2);
+        return rb::bin(b, out, i, O_VUNZIP, ty, p0, p1);
     }
 
     // The slot through which wide value `v` (of type `t`) joins or splits: aligned to a part, made once.
@@ -370,25 +350,25 @@ extend Wide {
             for j in 0..self.mk.len() as u32 {
                 let mut pv = self.mk[j as usize];
                 if out.type_of(pv) != t {
-                    pv = self.put(b, out, i, Inst { op: O_ZEXT, ty: t, aux: 0, a: pv, b: VNONE, c: VNONE });
+                    pv = rb::un(b, out, i, O_ZEXT, t, pv);
                 }
                 if j != 0 {
-                    let k = self.put(b, out, i, Inst { op: O_ICONST, ty: t, aux: 0, a: j * l, b: 0, c: VNONE });
-                    pv = self.put(b, out, i, Inst { op: O_SHL, ty: t, aux: 0, a: pv, b: k, c: VNONE });
-                    pv = self.put(b, out, i, Inst { op: O_OR, ty: t, aux: 0, a: acc, b: pv, c: VNONE });
+                    let k = rb::iconst(b, out, i, t, j * l);
+                    pv = rb::bin(b, out, i, O_SHL, t, pv, k);
+                    pv = rb::bin(b, out, i, O_OR, t, acc, pv);
                 }
                 acc = pv;
             }
             return acc;
         }
         let s = self.slot_of(out, v, t);
-        let a = self.put(b, out, i, Inst { op: O_SLOTADDR, ty: T_PTR, aux: 0, a: s, b: VNONE, c: VNONE });
+        let a = rb::un(b, out, i, O_SLOTADDR, T_PTR, s);
         let al = self.rb.trailing_zeros() as u16;
         for j in 0..self.count(t) {
             let pv = self.parts[(self.at[x] + j) as usize];
-            let _ = self.put(b, out, i, Inst { op: O_STORE, ty: T_NONE, aux: al, a: a, b: pv, c: j * self.rb });
+            let _ = rb::put(b, out, i, Inst { op: O_STORE, ty: T_NONE, aux: al, a: a, b: pv, c: j * self.rb });
         }
-        return self.put(b, out, i, Inst { op: O_LOAD, ty: t, aux: al, a: a, b: VNONE, c: 0 });
+        return rb::put(b, out, i, Inst { op: O_LOAD, ty: t, aux: al, a: a, b: VNONE, c: 0 });
     }
 
     // The values of `mk`, the bits of the parts of a lane mask (`l` lanes a part), as fewer values of more
@@ -420,7 +400,7 @@ extend Wide {
         for j in 0..self.mk.len() {
             let (c, x, y) = mask_cmp_of(out, out.insts[self.mk[j] as usize]).unwrap();
             let mt = mask_type(out.type_of(x));
-            self.mk[j] = self.put(b, out, i, Inst { op: O_VCMP, ty: mt, aux: c, a: x, b: y, c: VNONE });
+            self.mk[j] = rb::bin_aux(b, out, i, O_VCMP, mt, c, x, y);
         }
         // Each round halves the lanes' width: at most 3 rounds.
         let mut w = 16 / l;
@@ -429,30 +409,18 @@ extend Wide {
             let nt = vec_type(int_type(w), 16 / w);
             let n = self.mk.len();
             for k in 0..n / 2 {
-                let p0 = self.put(
-                    b,
-                    out,
-                    i,
-                    Inst { op: O_BITCAST, ty: nt, aux: 0, a: self.mk[2 * k], b: VNONE, c: VNONE },
-                );
-                let p1 = self.put(
-                    b,
-                    out,
-                    i,
-                    Inst { op: O_BITCAST, ty: nt, aux: 0, a: self.mk[2 * k + 1], b: VNONE, c: VNONE },
-                );
-                self.mk[k] = self.put(b, out, i, Inst { op: O_VUNZIP, ty: nt, aux: 0, a: p0, b: p1, c: VNONE });
+                self.mk[k] = self.unzip_pair(b, out, i, nt, self.mk[2 * k], self.mk[2 * k + 1]);
             }
             self.mk.truncate(n / 2);
         }
         let nt = vec_type(int_type(w), 16 / w);
         let (zw, nw) = splat_words(out, nt, 0);
-        let z = self.put(b, out, i, Inst { op: O_WCONST, ty: nt, aux: 0, a: zw, b: nw, c: VNONE });
+        let z = rb::bin(b, out, i, O_WCONST, nt, zw, nw);
         let code = (core::OP_SIMD + core::SIMD_CMP_LT as u32) as u16 | VOP_SIGNED;
         for j in 0..self.mk.len() {
             let at = out.pool_list([self.mk[j], z]);
             let bt = ast::pick(16 / w > 8, T_I16, T_I8);
-            self.mk[j] = self.put(b, out, i, Inst { op: O_VOP, ty: bt, aux: code, a: at, b: 2, c: VNONE });
+            self.mk[j] = rb::bin_aux(b, out, i, O_VOP, bt, code, at, 2);
         }
         return 16 / w;
     }
@@ -477,43 +445,17 @@ extend Wide {
             return;
         }
         let s = self.slot_of(out, v, t);
-        let a = self.put(b, out, i, Inst { op: O_SLOTADDR, ty: T_PTR, aux: 0, a: s, b: VNONE, c: VNONE });
+        let a = rb::un(b, out, i, O_SLOTADDR, T_PTR, s);
         let al = self.rb.trailing_zeros() as u16;
-        let _ = self.put(b, out, i, Inst { op: O_STORE, ty: T_NONE, aux: al, a: a, b: self.val[x], c: 0 });
+        let _ = rb::put(b, out, i, Inst { op: O_STORE, ty: T_NONE, aux: al, a: a, b: self.val[x], c: 0 });
         let pt = self.part_type(t);
         self.sat[x] = self.sparts.len() as u32;
         self.sblk[x] = self.blk;
         for j in 0..self.count(t) {
-            let p = self.put(b, out, i, Inst { op: O_LOAD, ty: pt, aux: al, a: a, b: VNONE, c: j * self.rb });
+            let p = rb::put(b, out, i, Inst { op: O_LOAD, ty: pt, aux: al, a: a, b: VNONE, c: j * self.rb });
             self.tmp.push(p);
             self.sparts.push(p);
         }
-    }
-
-    // The new edge of edge `e` of instruction `i`: a wide argument as its parts, but into the entry.
-    fn edge(self: &mut Self, b: &Body, out: &mut Body, i: u32, e: u32) u32 {
-        let tk = b.edge_target(e);
-        let na = b.edge_nargs(e);
-        let mut vs = Vector::<Value>::with_capacity(na as usize + 4);
-        for q in 0..na {
-            let a = b.edge_arg(e, q);
-            if tk != 0 && (a & VFLAG) == 0 && self.splits(b.type_of(a)) {
-                self.parts_of(b, out, i, a);
-                vs.extend_copy(&self.tmp);
-            } else {
-                vs.push(self.whole(b, out, i, a));
-            }
-        }
-        return out.edge(tk, &vs);
-    }
-
-    // The new pool list of the `n` values at `at` of `b`, each whole.
-    fn list(self: &mut Self, b: &Body, out: &mut Body, i: u32, at: u32, n: u32) u32 {
-        let mut vs = Vector::<Value>::with_capacity(n as usize);
-        for q in 0..n {
-            vs.push(self.whole(b, out, i, b.pool[(at + q) as usize]));
-        }
-        return out.pool_list(&vs);
     }
 
     // Conversion `t` by parts: of a vector and a result of one width part by part; an integer of a
@@ -537,9 +479,7 @@ extend Wide {
             let pt = self.part_type(t.ty);
             self.parts_of(b, out, i, t.a);
             for j in 0..n {
-                let pv = self.tmp[j as usize];
-                let p = self.put(b, out, i, Inst { op: op, ty: pt, aux: t.aux, a: pv, b: VNONE, c: VNONE });
-                self.parts.push(p);
+                self.parts.push(rb::un_aux(b, out, i, op, pt, t.aux, self.tmp[j as usize]));
             }
             self.at[i as usize] = first;
             return true;
@@ -556,7 +496,7 @@ extend Wide {
                 let mut s = self.whole(b, out, i, t.a);
                 if fb < self.rb {
                     st = vec_type(T_I8 + (2 * type_bytes(lane_type(ft), 8)).trailing_zeros() as u8, lanes(ft));
-                    s = self.put(b, out, i, Inst { op: op, ty: st, aux: 0, a: s, b: VNONE, c: VNONE });
+                    s = rb::un(b, out, i, op, st, s);
                 }
                 cur.push(s);
             }
@@ -566,23 +506,21 @@ extend Wide {
             while lb < type_bytes(lane_type(t.ty), 8) {
                 let lt = vec_type(T_I8 + lb.trailing_zeros() as u8, self.rb / lb);
                 let wt = vec_type(T_I8 + (2 * lb).trailing_zeros() as u8, self.rb / (2 * lb));
-                let z = self.put(b, out, i, Inst { op: O_ICONST, ty: lane_type(lt), aux: 0, a: 0, b: 0, c: VNONE });
-                let zs = self.put(b, out, i, Inst { op: O_SPLAT, ty: lt, aux: 0, a: z, b: VNONE, c: VNONE });
+                let z = rb::iconst(b, out, i, lane_type(lt), 0);
+                let zs = rb::un(b, out, i, O_SPLAT, lt, z);
                 let mut next = Vector::<Value>::with_capacity(2 * cur.len());
                 for k in 0..cur.len() {
                     let v = cur[k];
                     let hi = if mask {
                         v
                     } else if op == O_SEXT {
-                        self.put(b, out, i, Inst { op: O_VCMP, ty: mask_type(lt), aux: C_SLT, a: v, b: zs, c: 0 })
+                        rb::put(b, out, i, Inst { op: O_VCMP, ty: mask_type(lt), aux: C_SLT, a: v, b: zs, c: 0 })
                     } else {
                         zs
                     };
                     for zop in [O_VZIPLO, O_VZIPHI] {
-                        let zv = self.put(b, out, i, Inst { op: zop, ty: lt, aux: 0, a: v, b: hi, c: VNONE });
-                        next.push(
-                            self.put(b, out, i, Inst { op: O_BITCAST, ty: wt, aux: 0, a: zv, b: VNONE, c: VNONE }),
-                        );
+                        let zv = rb::bin(b, out, i, zop, lt, v, hi);
+                        next.push(rb::un(b, out, i, O_BITCAST, wt, zv));
                     }
                 }
                 cur = next;
@@ -610,8 +548,8 @@ extend Wide {
                 for c in [core::SIMD_LOW_HALF, core::SIMD_HIGH_HALF] {
                     let one = out.pool_list([src[k]]);
                     let code = (core::OP_SIMD + c as u32) as u16;
-                    let h = self.put(b, out, i, Inst { op: O_VOP, ty: ht, aux: code, a: one, b: 1, c: VNONE });
-                    self.parts.push(self.put(b, out, i, Inst { op: O_FPEXT, ty: pt, aux: 0, a: h, b: VNONE, c: VNONE }));
+                    let h = rb::bin_aux(b, out, i, O_VOP, ht, code, one, 1);
+                    self.parts.push(rb::un(b, out, i, O_FPEXT, pt, h));
                 }
             }
             self.at[i as usize] = first;
@@ -621,19 +559,7 @@ extend Wide {
             self.parts_of(b, out, i, t.a);
             let pt = ast::pick(wd, self.part_type(t.ty), t.ty);
             for k in 0..self.tmp.len() / 2 {
-                let p0 = self.put(
-                    b,
-                    out,
-                    i,
-                    Inst { op: O_BITCAST, ty: pt, aux: 0, a: self.tmp[2 * k], b: VNONE, c: VNONE },
-                );
-                let p1 = self.put(
-                    b,
-                    out,
-                    i,
-                    Inst { op: O_BITCAST, ty: pt, aux: 0, a: self.tmp[2 * k + 1], b: VNONE, c: VNONE },
-                );
-                let p = self.put(b, out, i, Inst { op: O_VUNZIP, ty: pt, aux: 0, a: p0, b: p1, c: VNONE });
+                let p = self.unzip_pair(b, out, i, pt, self.tmp[2 * k], self.tmp[2 * k + 1]);
                 if wd {
                     self.parts.push(p);
                 } else {
@@ -649,39 +575,12 @@ extend Wide {
     }
 
     // Instruction `i` of `b` into `out`.
-    fn inst(self: &mut Self, b: &Body, out: &mut Body, i: u32) {
+    fn inst(self: &mut Self, sc: &mut rb::Scratch, b: &Body, out: &mut Body, i: u32) {
         let t = b.insts[i as usize];
         if self.by_parts(b, out, i, t) {
             return;
         }
-        let f = op_info(t.op).form;
-        let mut u = t;
-        if lv::operand_a(f) {
-            u.a = self.whole(b, out, i, t.a);
-        }
-        if lv::operand_b(f) {
-            u.b = self.whole(b, out, i, t.b);
-        }
-        if lv::operand_c(f) {
-            u.c = self.whole(b, out, i, t.c);
-        }
-        if f == F_CALL || f == F_CALLIND {
-            u.c = self.list(b, out, i, t.c, t.aux);
-        } else if f == F_VOP || f == F_ASM {
-            u.a = self.list(b, out, i, t.a, t.b);
-        } else if f == F_JMP {
-            u.a = self.edge(b, out, i, t.a);
-        } else if f == F_BR {
-            u.b = self.edge(b, out, i, t.b);
-            u.c = self.edge(b, out, i, t.c);
-        } else if f == F_SWITCH {
-            let mut es = Vector::<u32>::with_capacity(t.aux as usize + 1);
-            for q in 0..t.aux as u32 + 1 {
-                es.push(self.edge(b, out, i, b.switch_edge(t, q)));
-            }
-            u.c = out.pool_list(&es);
-        }
-        self.val[i as usize] = self.put(b, out, i, u);
+        self.val[i as usize] = rb::rewrite_inst(self, sc, b, out, i, t);
     }
 
     // Widening product `t` by parts: part `p` the products of the low (`p` even) or high half of the lanes of
@@ -701,8 +600,7 @@ extend Wide {
         for p in 0..n {
             let q = (p / 2) as usize;
             let aux = t.aux | ast::pick(p % 2 == 1, MULW_HIGH, 0u16);
-            let v = self.put(b, out, i, Inst { op: O_VMULW, ty: pt, aux: aux, a: xs[q], b: ys[q], c: VNONE });
-            self.parts.push(v);
+            self.parts.push(rb::bin_aux(b, out, i, O_VMULW, pt, aux, xs[q], ys[q]));
         }
         self.at[i as usize] = first;
         return true;
@@ -734,23 +632,18 @@ extend Wide {
         let w = self.whole(b, out, i, v);
         let t = b.type_of(v);
         let pt = mask_int(l);
-        let low = self.put(
-            b,
-            out,
-            i,
-            Inst { op: O_ICONST, ty: pt, aux: 0, a: ((1u64 << l as u64) - 1) as u32, b: 0, c: VNONE },
-        );
+        let low = rb::iconst(b, out, i, pt, (1u64 << l as u64) - 1);
         for j in 0..n {
             let mut pv = w;
             if j != 0 {
-                let k = self.put(b, out, i, Inst { op: O_ICONST, ty: t, aux: 0, a: j * l, b: 0, c: VNONE });
-                pv = self.put(b, out, i, Inst { op: O_LSHR, ty: t, aux: 0, a: pv, b: k, c: VNONE });
+                let k = rb::iconst(b, out, i, t, j * l);
+                pv = rb::bin(b, out, i, O_LSHR, t, pv, k);
             }
             if pt != t {
-                pv = self.put(b, out, i, Inst { op: O_TRUNC, ty: pt, aux: 0, a: pv, b: VNONE, c: VNONE });
+                pv = rb::un(b, out, i, O_TRUNC, pt, pv);
             }
             if l < type_bits(pt, 8) {
-                pv = self.put(b, out, i, Inst { op: O_AND, ty: pt, aux: 0, a: pv, b: low, c: VNONE });
+                pv = rb::bin(b, out, i, O_AND, pt, pv, low);
             }
             ops.push(pv);
         }
@@ -801,7 +694,7 @@ extend Wide {
                     out.pool.push(r + k);
                 }
                 let ops = out.pool_list([xs[(j + q) as usize], xs[(j + q + 1) as usize]]);
-                self.put(b, out, i, Inst { op: O_VOP, ty: pt, aux: t.aux, a: ops, b: 2, c: ix })
+                rb::put(b, out, i, Inst { op: O_VOP, ty: pt, aux: t.aux, a: ops, b: 2, c: ix })
             };
             self.parts.push(part);
         }
@@ -884,7 +777,7 @@ extend Wide {
                 vs.push(ops[(q * n + j) as usize]);
             }
             let list = out.pool_list(&vs);
-            let p = self.put(b, out, i, Inst { op: O_VOP, ty: pt, aux: t.aux, a: list, b: k, c: VNONE });
+            let p = rb::bin_aux(b, out, i, O_VOP, pt, t.aux, list, k);
             self.set_part(first, j, p);
         }
         self.at[i as usize] = first;
@@ -995,28 +888,23 @@ extend Wide {
             let a = if j == 0 {
                 base
             } else {
-                self.put(b, out, i, Inst { op: O_PTRADD, ty: T_PTR, aux: 0, a: base, b: VNONE, c: j * self.rb })
+                rb::put(b, out, i, Inst { op: O_PTRADD, ty: T_PTR, aux: 0, a: base, b: VNONE, c: j * self.rb })
             };
             let mut part = vp[j as usize];
             if km.is_some() && bits == full {
                 if ld {
-                    part = self.put(b, out, i, Inst { op: O_LOAD, ty: pt, aux: 0, a: a, b: VNONE, c: 0 });
+                    part = rb::put(b, out, i, Inst { op: O_LOAD, ty: pt, aux: 0, a: a, b: VNONE, c: 0 });
                 } else {
-                    let _ = self.put(b, out, i, Inst { op: O_STORE, ty: T_NONE, aux: 0, a: a, b: part, c: 0 });
+                    let _ = rb::put(b, out, i, Inst { op: O_STORE, ty: T_NONE, aux: 0, a: a, b: part, c: 0 });
                 }
             } else if km.is_none() || bits != 0 {
                 let mk = if km.is_some() {
-                    self.put(b, out, i, Inst { op: O_ICONST, ty: mask_int(l), aux: 0, a: bits as u32, b: 0, c: VNONE })
+                    rb::iconst(b, out, i, mask_int(l), bits)
                 } else {
                     mp[j as usize]
                 };
                 let list = out.pool_list([a, mk, part]);
-                let r = self.put(
-                    b,
-                    out,
-                    i,
-                    Inst { op: O_VOP, ty: ast::pick(ld, pt, T_NONE), aux: t.aux, a: list, b: 3, c: VNONE },
-                );
+                let r = rb::bin_aux(b, out, i, O_VOP, ast::pick(ld, pt, T_NONE), t.aux, list, 3);
                 if ld {
                     part = r;
                 }
@@ -1050,8 +938,7 @@ extend Wide {
         self.mask_parts(b, out, i, t.b, n, l, &mut ob);
         let first = self.parts.len() as u32;
         for j in 0..n as usize {
-            let p = self.put(b, out, i, Inst { op: t.op, ty: mask_int(l), aux: t.aux, a: oa[j], b: ob[j], c: VNONE });
-            self.parts.push(p);
+            self.parts.push(rb::bin_aux(b, out, i, t.op, mask_int(l), t.aux, oa[j], ob[j]));
         }
         self.at[i as usize] = first;
         self.mask[i as usize] = m;
@@ -1100,17 +987,12 @@ extend Wide {
         let mut h = n / 2;
         while h != 0 {
             for j in 0..h as usize {
-                ops[j] = self.put(
-                    b,
-                    out,
-                    i,
-                    Inst { op: lop, ty: pt, aux: 0, a: ops[j], b: ops[j + h as usize], c: VNONE },
-                );
+                ops[j] = rb::bin(b, out, i, lop, pt, ops[j], ops[j + h as usize]);
             }
             h /= 2;
         }
         let list = out.pool_list(ops[0..1]);
-        self.val[i as usize] = self.put(b, out, i, Inst { op: O_VOP, ty: t.ty, aux: t.aux, a: list, b: 1, c: VNONE });
+        self.val[i as usize] = rb::bin_aux(b, out, i, O_VOP, t.ty, t.aux, list, 1);
         return true;
     }
 
@@ -1133,12 +1015,7 @@ extend Wide {
             let vt = b.type_of(t.a);
             let l = lanes(vt) / self.count(vt);
             let p = self.parts[(self.at[self.ix(t.a)] + t.aux as u32 / l) as usize];
-            self.val[i as usize] = self.put(
-                b,
-                out,
-                i,
-                Inst { op: O_VEXTRACT, ty: t.ty, aux: (t.aux as u32 % l) as u16, a: p, b: VNONE, c: VNONE },
-            );
+            self.val[i as usize] = rb::un_aux(b, out, i, O_VEXTRACT, t.ty, (t.aux as u32 % l) as u16, p);
             return true;
         }
         if op == O_VINSERT && self.splits(t.ty) {
@@ -1148,18 +1025,15 @@ extend Wide {
             let mut ops = Vector::<Value>::with_capacity(n as usize);
             self.operand_parts(b, out, i, t.a, n, &mut ops);
             let j = t.aux as u32 / l;
-            ops[j as usize] = self.put(
+            ops[j as usize] = rb::bin_aux(
                 b,
                 out,
                 i,
-                Inst {
-                    op: O_VINSERT,
-                    ty: self.part_type(t.ty),
-                    aux: (t.aux as u32 % l) as u16,
-                    a: ops[j as usize],
-                    b: s,
-                    c: VNONE,
-                },
+                O_VINSERT,
+                self.part_type(t.ty),
+                (t.aux as u32 % l) as u16,
+                ops[j as usize],
+                s,
             );
             self.at[i as usize] = self.parts.len() as u32;
             self.parts.extend_copy(&ops);
@@ -1175,7 +1049,7 @@ extend Wide {
             self.parts_of(b, out, i, t.b);
             for j in 0..n {
                 let pv = self.tmp[j as usize];
-                let _ = self.put(
+                let _ = rb::put(
                     b,
                     out,
                     i,
@@ -1218,7 +1092,7 @@ extend Wide {
         if load {
             let a = self.whole(b, out, i, t.a);
             for j in lo..hi {
-                let p = self.put(
+                let p = rb::put(
                     b,
                     out,
                     i,
@@ -1236,7 +1110,7 @@ extend Wide {
         } else if op == O_SPLAT {
             // One splat for every part.
             let s = self.whole(b, out, i, t.a);
-            let p = self.put(b, out, i, Inst { op: O_SPLAT, ty: pt, aux: 0, a: s, b: VNONE, c: VNONE });
+            let p = rb::un(b, out, i, O_SPLAT, pt, s);
             for _ in 0..n {
                 self.parts.push(p);
             }
@@ -1244,8 +1118,7 @@ extend Wide {
             // Each part's lanes are consecutive words.
             let w = self.rb / 8;
             for j in 0..n {
-                let p = self.put(b, out, i, Inst { op: O_WCONST, ty: pt, aux: 0, a: t.a + j * w, b: w, c: VNONE });
-                self.parts.push(p);
+                self.parts.push(rb::bin(b, out, i, O_WCONST, pt, t.a + j * w, w));
             }
         } else {
             // A lane-wise operation: per part, of the operands' parts (a select's scalar condition whole).
@@ -1278,7 +1151,7 @@ extend Wide {
                 if oc.len() != 0 {
                     u.c = oc[j as usize];
                 }
-                let p = self.put(b, out, i, u);
+                let p = rb::put(b, out, i, u);
                 self.set_part(first, j, p);
             }
         }

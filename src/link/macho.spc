@@ -17,11 +17,9 @@ import ast::ast as ast;
 import codegen::obj as ob;
 import target::macho as *;
 
-const NONE: u32 = 0xFFFFFFFF;
 const PAGE: u64 = 0x4000;
 const EXE_BASE: u64 = 0x100000000;
 
-const FAT_MAGIC: u32 = 0xBEBAFECA; // 0xCAFEBABE as read little-endian
 const CPU_ARM64: u32 = 0x0100000C;
 const MH_EXECUTE: u32 = 2;
 const MH_DYLIB: u32 = 6;
@@ -160,13 +158,6 @@ struct ISym {
     pub(package) file: u32,
 }
 
-// A global symbol's state.
-const G_UNDEF: u8 = 0;
-const G_DEF: u8 = 1; // an object defines it: `sym`
-const G_DYLIB: u8 = 2; // library `lib` (1-based ordinal) exports it
-const G_COMMON: u8 = 3; // a tentative definition: `size` bytes aligned to `1 << align`, at `at` of `__common`
-const G_HEADER: u8 = 4; // the image's own Mach-O header
-
 struct GSym {
     pub(package) name: u32,
     pub(package) kind: u8,
@@ -180,6 +171,25 @@ struct GSym {
     pub(package) imp: u32,
     pub(package) tlv: bool, // exported as a thread-local variable
     pub(package) weak: bool,
+}
+
+extend GSym as lu::LinkGlobal {
+    fn blank(id: u32) GSym {
+        return GSym {
+            name: id,
+            kind: lu::G_UNDEF,
+            sym: lu::NONE,
+            lib: 0,
+            size: 0,
+            align: 0,
+            at: 0,
+            got: lu::NONE,
+            stub: lu::NONE,
+            imp: lu::NONE,
+            tlv: false,
+            weak: false,
+        };
+    }
 }
 
 // An output section: its segment (`SEG_*` or a later index for another segment), names, flags,
@@ -261,10 +271,8 @@ struct L {
     pub(package) paths: Vector<String>,
     pub(package) secs: Vector<ISec>,
     pub(package) syms: Vector<ISym>,
-    pub(package) names: nm::Names,
+    pub(package) st: lu::SymTab<GSym>,
     pub(package) sn: nm::Names, // segment and section names
-    pub(package) glob: Vector<u32>, // per name id: its `gs` index plus 1 (0: not global)
-    pub(package) gs: Vector<GSym>,
     pub(package) libs: Vector<Lib>,
     pub(package) osecs: Vector<OSec>,
     pub(package) segs: Vector<OSeg>,
@@ -294,10 +302,8 @@ pub(package) fn link(o: &Opts, err: &mut String) bool {
         paths: Vector::<String>::new(),
         secs: Vector::<ISec>::new(),
         syms: Vector::<ISym>::new(),
-        names: nm::Names::with_capacity(1 << 20, 1 << 14),
+        st: lu::SymTab::<GSym>::new(),
         sn: nm::Names::with_capacity(1 << 10, 1 << 6),
-        glob: Vector::<u32>::new(),
-        gs: Vector::<GSym>::new(),
         libs: Vector::<Lib>::new(),
         osecs: Vector::<OSec>::new(),
         segs: Vector::<OSeg>::new(),
@@ -307,10 +313,10 @@ pub(package) fn link(o: &Opts, err: &mut String) bool {
         stubs: Vector::<u32>::new(),
         unw: Vector::<Unw>::new(),
         unw_enc: Vector::<u32>::new(),
-        o_stubs: NONE,
-        o_got: NONE,
-        o_unwind: NONE,
-        o_common: NONE,
+        o_stubs: lu::NONE,
+        o_got: lu::NONE,
+        o_unwind: lu::NONE,
+        o_common: lu::NONE,
         tlv_start: 0,
         tlv: false,
         seq: Vector::<u32>::new(),
@@ -326,17 +332,8 @@ pub(package) fn link(o: &Opts, err: &mut String) bool {
 
 fn run(l: &mut L, o: &Opts, blob: &mut Vector<u8>) bool {
     let mut ars = ar::Archives::new();
-    for i in 0..o.objs.len() {
-        let p = o.objs[i].as_str();
-        let at = blob.len();
-        let held = lu::take_held(o.mem, p, blob);
-        if !held && ar::is_archive(p) {
-            if !ars.add(nat::OBJ_MACHO, p, &mut l.err) {
-                return false;
-            }
-        } else if !held && !lu::read_input(p, blob, &mut l.err) || !parse_object(l, p, at, blob) {
-            return false;
-        }
+    if !ar::load_inputs(l, &mut ars, nat::OBJ_MACHO, &o.objs, o.mem, blob, parse_object) {
+        return false;
     }
     // Each `-l` library's kind and file (`find_lib`), found once.
     let mut kinds = Vector::<u8>::with_capacity(o.libs.len());
@@ -344,7 +341,7 @@ fn run(l: &mut L, o: &Opts, blob: &mut Vector<u8>) bool {
     for i in 0..o.libs.len() {
         let mut path = String::new();
         let kind = find_lib(o, &o.libs[i], &mut path);
-        if kind == LIB_ARCHIVE && !ars.add(nat::OBJ_MACHO, &path, &mut l.err) {
+        if kind == lu::LIB_ARCHIVE && !ars.add(nat::OBJ_MACHO, &path, &mut l.err) {
             return false;
         }
         kinds.push(kind);
@@ -352,7 +349,7 @@ fn run(l: &mut L, o: &Opts, blob: &mut Vector<u8>) bool {
     }
     // An executable exports its header, as ld64 defines it.
     if o.kind == K_EXE {
-        let _ = global(l, l.names.intern("__mh_execute_header"));
+        let _ = l.st.intern("__mh_execute_header");
     }
     if !resolve_objects(l, 0) || !ar::take_members(l, &mut ars, blob) {
         return false;
@@ -365,56 +362,40 @@ fn run(l: &mut L, o: &Opts, blob: &mut Vector<u8>) bool {
         return false;
     }
     if o.dead_strip {
-        // The parts whose address the input takes, for the folding (`fold_code`): marked as the relocations
-        // turn them live.
-        let mut taken = Vector::<u8>::new();
-        if o.fold {
-            taken.resize_default(l.secs.len());
-        }
-        mark_live(l, b, &mut taken);
-        if o.fold {
-            fold_code(l, b, o.jobs, &taken);
-        }
+        mark_live(l, b, o.fold, o.jobs);
     }
-    if !scan_relocations(l, b) {
-        return false;
-    }
-    if !layout(l, b) {
+    if !scan_relocations(l, b) || !layout(l, b) {
         return false;
     }
     let mut img = Vector::<u8>::new();
-    let end = l.segs[l.segs.len() - 1].off;
-    img.resize_default(end as usize);
-    if !apply_relocations(l, b, &mut img, o.jobs) {
-        return false;
-    }
-    if !write_synthetic(l, &mut img) {
+    img.resize_default(l.segs[l.segs.len() - 1].off as usize);
+    if !apply_relocations(l, b, &mut img, o.jobs) || !write_synthetic(l, &mut img) {
         return false;
     }
     finish(l, o, b, &mut img);
-    if !lu::write(&o.out, &img, 0o755) {
-        l.err.format_into("cannot write '{}'", o.out.as_str());
-        return false;
-    }
-    return true;
+    return lu::write_out(&o.out, &img, &mut l.err);
 }
 
 extend L as ar::Members {
     fn globals(self: &Self) usize {
-        return self.gs.len();
+        return self.st.gs.len();
     }
 
     fn wanted(self: &Self, g: usize) bool {
-        return self.gs[g].kind == G_UNDEF;
+        return self.st.gs[g].kind == lu::G_UNDEF;
     }
 
     fn global_name(self: &Self, g: usize) str {
-        return self.names.spell(self.gs[g].name);
+        return self.st.spell(self.st.gs[g].name);
     }
 
     fn enter_member(self: &mut Self, name: str, at: usize, blob: &mut Vector<u8>) bool {
         let s0 = self.syms.len();
         return parse_object(self, name, at, blob) && resolve_objects(self, s0);
+    }
+
+    fn err_mut(self: &mut Self) &mut String {
+        return &mut self.err;
     }
 }
 
@@ -472,12 +453,12 @@ fn parse_object(l: &mut L, path: str, at: usize, blob: &Vector<u8>) bool {
                         off: at + lu::r32(b, s + 48) as usize,
                         reloff: at + lu::r32(b, s + 56) as usize,
                         nreloc: lu::r32(b, s + 60),
-                        out: NONE,
+                        out: lu::NONE,
                         at: 0,
-                        p0: NONE,
+                        p0: lu::NONE,
                         pn: 0,
                         live: true,
-                        fold: NONE,
+                        fold: lu::NONE,
                     },
                 );
                 f.nsec += 1;
@@ -491,7 +472,7 @@ fn parse_object(l: &mut L, path: str, at: usize, blob: &Vector<u8>) bool {
                 let e = symoff + 16 * k;
                 l.syms.push(
                     ISym {
-                        name: l.names.intern(lu::cstr(strs, lu::r32(b, e) as usize)),
+                        name: l.st.names.intern(lu::cstr(strs, lu::r32(b, e) as usize)),
                         ty: b[e + 4],
                         sect: b[e + 5],
                         desc: lu::r16(b, e + 6) as u16,
@@ -508,33 +489,6 @@ fn parse_object(l: &mut L, path: str, at: usize, blob: &Vector<u8>) bool {
     return true;
 }
 
-// The `gs` index of global name `id`, added undefined when new.
-fn global(l: &mut L, id: u32) u32 {
-    while l.glob.len() <= id as usize {
-        l.glob.push(0);
-    }
-    if l.glob[id as usize] == 0 {
-        l.gs.push(
-            GSym {
-                name: id,
-                kind: G_UNDEF,
-                sym: NONE,
-                lib: 0,
-                size: 0,
-                align: 0,
-                at: 0,
-                got: NONE,
-                stub: NONE,
-                imp: NONE,
-                tlv: false,
-                weak: false,
-            },
-        );
-        l.glob[id as usize] = l.gs.len() as u32;
-    }
-    return l.glob[id as usize] - 1;
-}
-
 // Enter the external symbols from `from` on into the global table: a definition, a tentative one (the
 // largest size wins) or a reference. Two strong definitions of a name are an error.
 fn resolve_objects(l: &mut L, from: usize) bool {
@@ -543,41 +497,34 @@ fn resolve_objects(l: &mut L, from: usize) bool {
         if (y.ty & N_STAB) != 0 || (y.ty & N_EXT) == 0 {
             continue;
         }
-        let g = global(l, y.name);
-        let mut gy = l.gs[g as usize];
+        let g = l.st.get(y.name);
+        let mut gy = l.st.gs[g as usize];
         let t = y.ty & N_TYPE;
         if t == N_SECT || t == N_ABS {
             let weak = (y.desc & N_WEAK_DEF) != 0;
-            if gy.kind == G_DEF {
-                if weak {
-                    continue;
-                }
-                if !gy.weak {
-                    l.err.format_into(
-                        "duplicate symbol '{}' in '{}' and '{}'",
-                        l.names.spell(y.name),
-                        l.paths[l.files[l.syms[gy.sym as usize].file as usize].path as usize].as_str(),
-                        l.paths[l.files[y.file as usize].path as usize].as_str(),
-                    );
-                    return false;
-                }
+            let r = lu::check_def(gy.kind, weak, gy.weak);
+            if r == lu::DEF_SKIP {
+                continue;
             }
-            gy.kind = G_DEF;
+            if r == lu::DEF_DUP {
+                let pf = l.syms[gy.sym as usize].file as usize;
+                return lu::dup_err(
+                    &mut l.err,
+                    l.st.spell(y.name),
+                    &l.paths[l.files[pf].path as usize],
+                    &l.paths[l.files[y.file as usize].path as usize],
+                );
+            }
+            gy.kind = lu::G_DEF;
             gy.sym = k as u32;
             gy.weak = weak;
             gy.tlv = t == N_SECT && sec_type(l, y.file, y.sect) == S_THREAD_LOCAL_VARIABLES;
-        } else if y.value != 0 && gy.kind != G_DEF {
-            // A common symbol: its value is its size, its desc bits 8.. its alignment.
-            gy.kind = G_COMMON;
-            if y.value > gy.size {
-                gy.size = y.value;
-            }
-            let al = (y.desc >> 8 & 0xF) as u8;
-            if al > gy.align {
-                gy.align = al;
-            }
+        } else if y.value != 0 && gy.kind != lu::G_DEF {
+            gy.kind = lu::G_COMMON;
+            gy.size = gy.size.max(y.value);
+            gy.align = gy.align.max((y.desc >> 8 & 0xF) as u8);
         }
-        l.gs[g as usize] = gy;
+        l.st.gs[g as usize] = gy;
     }
     return true;
 }
@@ -604,10 +551,10 @@ fn load_libraries(l: &mut L, o: &Opts, kinds: &Vector<u8>, found: &Vector<String
     loaded.push(fs::realpath(&sys).unwrap_or(sys));
     for i in 0..o.libs.len() {
         let name = o.libs[i].as_str();
-        if kinds[i] == LIB_ARCHIVE {
+        if kinds[i] == lu::LIB_ARCHIVE {
             continue; // `take_members` read it
         }
-        if kinds[i] != LIB_SHARED {
+        if kinds[i] != lu::LIB_SHARED {
             l.err.format_into("library not found: -l{}", name);
             return false;
         }
@@ -647,14 +594,10 @@ fn load_libraries(l: &mut L, o: &Opts, kinds: &Vector<u8>, found: &Vector<String
     return true;
 }
 
-/// What `find_lib` finds.
-pub(package) const LIB_NONE: u8 = 0;
-pub(package) const LIB_SHARED: u8 = 1; // a stub or a dylib
-pub(package) const LIB_ARCHIVE: u8 = 2;
-
 /// Library `-l<name>` of link `o`, as ld64 searches: each directory of `dirs`, then the SDK's
 /// `usr/lib`, for `lib<name>.tbd`, `.dylib`, then `.a`; its path into `path`.
 pub(package) fn find_lib(o: &Opts, name: str, path: &mut String) u8 {
+    let exts: [str; 3] = [".tbd", ".dylib", ".a"];
     for d in 0..o.dirs.len() + 1 {
         let dir = if d < o.dirs.len() {
             o.dirs[d].clone()
@@ -662,30 +605,22 @@ pub(package) fn find_lib(o: &Opts, name: str, path: &mut String) u8 {
             format("{}/usr/lib", o.sdk.as_str())
         };
         for k in 0..3usize {
-            let ext = if k == 0 {
-                ".tbd"
-            } else if k == 1 {
-                ".dylib"
-            } else {
-                ".a"
-            };
-            let c = format("{}/lib{}{}", dir.as_str(), name, ext);
+            let c = format("{}/lib{}{}", dir.as_str(), name, unsafe exts[k]);
             if lu::is_file(&c) {
                 path.clear();
                 path.push_string(&c);
-                return ast::pick(k == 2, LIB_ARCHIVE, LIB_SHARED);
+                return ast::pick(k == 2, lu::LIB_ARCHIVE, lu::LIB_SHARED);
             }
         }
     }
-    return LIB_NONE;
+    return lu::LIB_NONE;
 }
 
 // Load the library in file `path` (a stub or a dylib): it gets the next ordinal unless an earlier
 // library has its install name.
 fn load_file(l: &mut L, o: &Opts, path: str) bool {
-    let data = lu::read(path);
+    let data = lu::read_err(path, &mut l.err);
     if data.is_none() {
-        l.err.format_into("cannot read '{}'", path);
         return false;
     }
     let d = data.unwrap();
@@ -698,11 +633,9 @@ fn load_file(l: &mut L, o: &Opts, path: str) bool {
         }
         let install = tbd::span(b, docs[0].install);
         let ord = ordinal(l, install, 0x10000, 0x10000);
-        if ord == NONE {
+        if ord == lu::NONE {
             return true;
         }
-        // Each re-exported library's symbols bind through this one: from a document of the same file,
-        // else from its own stub in the SDK. A stub names each at most once; the depth is the SDK's.
         let mut todo = Vector::<String>::new();
         todo.push(String::from_str(install));
         let mut done = Vector::<String>::new();
@@ -715,10 +648,7 @@ fn load_file(l: &mut L, o: &Opts, path: str) bool {
             for k in 0..docs.len() {
                 if !hit && tbd::span(b, docs[k].install) == name.as_str() {
                     hit = true;
-                    export_doc(l, b, &docs[k], ord);
-                    for r in 0..docs[k].reexports.len() {
-                        todo.push(String::from_str(tbd::span(b, docs[k].reexports[r])));
-                    }
+                    push_doc(l, b, &docs[k], ord, &mut todo);
                 }
             }
             if !hit && !reexport_file(l, o, &name, ord, &mut todo) {
@@ -728,7 +658,7 @@ fn load_file(l: &mut L, o: &Opts, path: str) bool {
         }
         return true;
     }
-    return load_dylib(l, o, b, path, NONE);
+    return load_dylib(l, o, b, path, lu::NONE);
 }
 
 // The ordinal of the library with install name `install`, added when new; NONE when an earlier
@@ -736,15 +666,15 @@ fn load_file(l: &mut L, o: &Opts, path: str) bool {
 fn ordinal(l: &mut L, install: str, cur: u32, compat: u32) u32 {
     for i in 0..l.libs.len() {
         if l.libs[i].install.as_str() == install {
-            return NONE;
+            return lu::NONE;
         }
     }
     l.libs.push(Lib { install: String::from_str(install), cur: cur, compat: compat });
     return l.libs.len() as u32;
 }
 
-// Bind every undefined global document `d` of stub `b` exports to library `ord`.
-fn export_doc(l: &mut L, b: []u8, d: &tbd::Doc, ord: u32) {
+// Bind every undefined global document `d` of stub `b` exports to library `ord` and queue its re-exports.
+fn push_doc(l: &mut L, b: []u8, d: &tbd::Doc, ord: u32, todo: &mut Vector<String>) {
     for i in 0..d.exports.len() {
         let e = d.exports[i];
         let s = tbd::span(b, e);
@@ -759,28 +689,25 @@ fn export_doc(l: &mut L, b: []u8, d: &tbd::Doc, ord: u32) {
             bind_export(l, format("_OBJC_IVAR_$_{}", s).as_str(), ord);
         }
     }
+    for r in 0..d.reexports.len() {
+        todo.push(String::from_str(tbd::span(b, d.reexports[r])));
+    }
 }
 
 fn bind_export(l: &mut L, s: str, ord: u32) {
-    let id = l.names.find(s);
-    if id < 0 || id as usize >= l.glob.len() || l.glob[id as usize] == 0 {
-        return;
-    }
-    let g = (l.glob[id as usize] - 1) as usize;
-    if l.gs[g].kind == G_UNDEF {
-        l.gs.index_mut(g).kind = G_DYLIB;
-        l.gs.index_mut(g).lib = ord;
+    let g = l.st.find(s);
+    if g != lu::NONE && l.st.gs[g as usize].kind == lu::G_UNDEF {
+        let y = l.st.gs.index_mut(g as usize);
+        y.kind = lu::G_IMPORT;
+        y.lib = ord;
     }
 }
 
 // A re-exported library `install` of library `ord` whose stub is its own file in the SDK: its exports,
 // and its own re-exports onto `todo`.
 fn reexport_file(l: &mut L, o: &Opts, install: str, ord: u32, todo: &mut Vector<String>) bool {
-    let mut stem = String::from_str(install);
-    if install.ends_with(".dylib") {
-        stem = String::from_str(install.slice(0, install.len() - 6));
-    }
-    let path = format("{}{}.tbd", o.sdk.as_str(), stem.as_str());
+    let stem = ast::pick(install.ends_with(".dylib"), install.slice(0, install.len().saturating_sub(6)), install);
+    let path = format("{}{}.tbd", o.sdk.as_str(), stem);
     let data = lu::read(&path);
     if data.is_none() {
         l.err.format_into("cannot find the stub of re-exported library '{}'", install);
@@ -793,31 +720,17 @@ fn reexport_file(l: &mut L, o: &Opts, install: str, ord: u32, todo: &mut Vector<
         l.err.format_into("'{}' is not a text-based stub this linker reads", path.as_str());
         return false;
     }
-    export_doc(l, b, &docs[0], ord);
-    for r in 0..docs[0].reexports.len() {
-        todo.push(String::from_str(tbd::span(b, docs[0].reexports[r])));
-    }
+    push_doc(l, b, &docs[0], ord, todo);
     return true;
 }
 
 // A Mach-O dylib (or the arm64 slice of a universal one) at `path`: library `ord` (NONE: a new ordinal
 // from its install name), its exports trie, and the libraries it re-exports.
 fn load_dylib(l: &mut L, o: &Opts, d: []u8, path: str, ord0: u32) bool {
-    let mut at: usize = 0;
-    if d.len() >= 8 && lu::r32(d, 0) == FAT_MAGIC {
-        let n = lu::be32(d, 4) as usize;
-        let mut hit = false;
-        for k in 0..n {
-            let e = 8 + 20 * k;
-            if !hit && e + 20 <= d.len() && lu::be32(d, e) == CPU_ARM64 {
-                at = lu::be32(d, e + 8) as usize;
-                hit = true;
-            }
-        }
-        if !hit {
-            l.err.format_into("'{}' has no arm64 slice", path);
-            return false;
-        }
+    let (ok_fat, at, _) = lu::fat_arm64(d);
+    if !ok_fat {
+        l.err.format_into("'{}' has no arm64 slice", path);
+        return false;
     }
     if d.len() < at + 32 || lu::r32(d, at) != MH_MAGIC_64 || lu::r32(d, at + 12) != MH_DYLIB {
         l.err.format_into("'{}' is not an arm64 dylib", path);
@@ -831,10 +744,10 @@ fn load_dylib(l: &mut L, o: &Opts, d: []u8, path: str, ord0: u32) bool {
     let mut c = at + 32;
     for _ in 0..ncmds {
         let cmd = lu::r32(d, c);
-        if cmd == LC_ID_DYLIB && ord == NONE {
+        if cmd == LC_ID_DYLIB && ord == lu::NONE {
             let name = lu::cstr(d, c + lu::r32(d, c + 8) as usize);
             ord = ordinal(l, name, lu::r32(d, c + 16), lu::r32(d, c + 20));
-            if ord == NONE {
+            if ord == lu::NONE {
                 return true;
             }
         } else if cmd == LC_DYLD_EXPORTS_TRIE {
@@ -848,7 +761,7 @@ fn load_dylib(l: &mut L, o: &Opts, d: []u8, path: str, ord0: u32) bool {
         }
         c += lu::r32(d, c + 4) as usize;
     }
-    if ord == NONE {
+    if ord == lu::NONE {
         l.err.format_into("'{}' has no install name", path);
         return false;
     }
@@ -919,23 +832,23 @@ fn load_dylib(l: &mut L, o: &Opts, d: []u8, path: str, ord0: u32) bool {
 // Any other one is an error.
 fn finish_symbols(l: &mut L) bool {
     let mut miss = lu::Missing::new();
-    for g in 0..l.gs.len() {
-        let gy = l.gs[g];
-        if gy.kind != G_UNDEF {
+    for g in 0..l.st.gs.len() {
+        let gy = l.st.gs[g];
+        if gy.kind != lu::G_UNDEF {
             continue;
         }
-        let s = l.names.spell(gy.name);
+        let s = l.st.spell(gy.name);
         if s == "__mh_execute_header" || s == "__mh_dylib_header" || s == "___dso_handle" {
-            l.gs.index_mut(g).kind = G_HEADER;
+            l.st.gs.index_mut(g).kind = lu::G_SYNTH;
             continue;
         }
         if s.starts_with("___sc_zst_") {
-            let a = parse_u64(s.slice(10, s.len()));
+            let a = s.slice(10, s.len()).parse_u64().unwrap_or(0);
             if a != 0 && (a & a - 1) == 0 {
-                let y = l.gs.index_mut(g);
-                y.kind = G_COMMON;
+                let y = l.st.gs.index_mut(g);
+                y.kind = lu::G_COMMON;
                 y.size = 1;
-                y.align = log2(a);
+                y.align = a.trailing_zeros() as u8;
                 continue;
             }
         }
@@ -944,34 +857,21 @@ fn finish_symbols(l: &mut L) bool {
     return miss.report(&mut l.err);
 }
 
-const fn parse_u64(s: str) u64 {
-    let mut v: u64 = 0;
-    for i in 0..s.len() {
-        let c = s.byte_at(i);
-        if c < b'0' || c > b'9' || v > 0xFFFFFFFF {
-            return 0;
-        }
-        v = v * 10 + (c - b'0') as u64;
-    }
-    return v;
-}
-
-const fn log2(a: u64) u8 {
-    let mut n: u8 = 0;
-    while 1u64 << n as u64 < a {
-        n += 1;
-    }
-    return n;
-}
-
 // ---- relocations: what needs a GOT slot, a stub or an import --------------------------------------------
 
 // The global a relocation's symbol `y` refers to, or NONE for a local symbol.
 const fn gof(l: &L, y: ISym) u32 {
     if (y.ty & N_EXT) == 0 || (y.ty & N_STAB) != 0 {
-        return NONE;
+        return lu::NONE;
     }
-    return l.glob[y.name as usize] - 1;
+    return l.st.of(y.name);
+}
+
+fn need_got(l: &mut L, g: u32) {
+    if l.st.gs[g as usize].got == lu::NONE {
+        l.st.gs.index_mut(g as usize).got = l.got.len() as u32;
+        l.got.push(g);
+    }
 }
 
 fn scan_relocations(l: &mut L, b: []u8) bool {
@@ -988,46 +888,29 @@ fn scan_relocations(l: &mut L, b: []u8) bool {
                 continue;
             }
             let y = l.syms[(f.sym0 + (w1 & 0xFFFFFF)) as usize];
+            let path = l.paths[f.path as usize].as_str();
             let g = gof(l, y);
-            if g == NONE {
+            if g == lu::NONE {
                 if ty == R_GOT_LOAD_PAGE21 || ty == R_GOT_LOAD_PAGEOFF12 || ty == R_POINTER_TO_GOT {
-                    l.err.format_into(
-                        "'{}': a GOT reference to local symbol '{}'",
-                        l.paths[f.path as usize].as_str(),
-                        l.names.spell(y.name),
-                    );
+                    l.err.format_into("'{}': a GOT reference to local symbol '{}'", path, l.st.spell(y.name));
                     return false;
                 }
                 continue;
             }
-            let k = l.gs[g as usize].kind;
+            let k = l.st.gs[g as usize].kind;
             if ty == R_GOT_LOAD_PAGE21 || ty == R_GOT_LOAD_PAGEOFF12 || ty == R_POINTER_TO_GOT {
-                if l.gs[g as usize].got == NONE {
-                    l.gs.index_mut(g as usize).got = l.got.len() as u32;
-                    l.got.push(g);
-                }
-            } else if ty == R_BRANCH26 && k == G_DYLIB {
-                if l.gs[g as usize].stub == NONE {
-                    l.gs.index_mut(g as usize).stub = l.stubs.len() as u32;
+                need_got(l, g);
+            } else if ty == R_BRANCH26 && k == lu::G_IMPORT {
+                if l.st.gs[g as usize].stub == lu::NONE {
+                    l.st.gs.index_mut(g as usize).stub = l.stubs.len() as u32;
                     l.stubs.push(g);
-                    if l.gs[g as usize].got == NONE {
-                        l.gs.index_mut(g as usize).got = l.got.len() as u32;
-                        l.got.push(g);
-                    }
+                    need_got(l, g);
                 }
-            } else if (ty == R_TLVP_LOAD_PAGE21 || ty == R_TLVP_LOAD_PAGEOFF12) && k == G_DYLIB {
-                l.err.format_into(
-                    "'{}': thread-local variable '{}' comes from a library",
-                    l.paths[f.path as usize].as_str(),
-                    l.names.spell(y.name),
-                );
+            } else if (ty == R_TLVP_LOAD_PAGE21 || ty == R_TLVP_LOAD_PAGEOFF12) && k == lu::G_IMPORT {
+                l.err.format_into("'{}': thread-local variable '{}' comes from a library", path, l.st.spell(y.name));
                 return false;
-            } else if (ty == R_PAGE21 || ty == R_PAGEOFF12) && k == G_DYLIB {
-                l.err.format_into(
-                    "'{}': a direct reference to '{}', which a library defines",
-                    l.paths[f.path as usize].as_str(),
-                    l.names.spell(y.name),
-                );
+            } else if (ty == R_PAGE21 || ty == R_PAGEOFF12) && k == lu::G_IMPORT {
+                l.err.format_into("'{}': a direct reference to '{}', which a library defines", path, l.st.spell(y.name));
                 return false;
             }
         }
@@ -1050,17 +933,7 @@ const fn part(l: &L, s: u32, v: u64) u32 {
     if c.pn == 0 {
         return s;
     }
-    let mut lo = c.p0;
-    let mut hi = c.p0 + c.pn;
-    while hi - lo > 1 {
-        let mid = (lo + hi) / 2;
-        if l.secs[mid as usize].addr <= v {
-            lo = mid;
-        } else {
-            hi = mid;
-        }
-    }
-    return lo;
+    return (lu::bsearch(c.p0 as usize + 1, (c.p0 + c.pn) as usize, |m: usize| l.secs[m].addr <= v) - 1) as u32;
 }
 
 // Whether dead stripping splits input section `sc` at its symbols: code and data of the image, not the
@@ -1139,19 +1012,9 @@ fn split_sections(l: &mut L, blob: &mut Vector<u8>) {
             pidx.truncate(0);
             for r in 0..nrel {
                 let a = sc.addr + lu::r32(blob.as_slice(), sc.reloff + 8 * r) as u64;
-                let mut q = NONE;
+                let mut q = lu::NONE;
                 if a >= cuts[0] && a < sc.addr + sc.size {
-                    let mut lo: usize = 0;
-                    let mut hi = np;
-                    // Each step halves the range: at most 64 steps.
-                    while hi - lo > 1 {
-                        let mid = (lo + hi) / 2;
-                        if cuts[mid] <= a {
-                            lo = mid;
-                        } else {
-                            hi = mid;
-                        }
-                    }
+                    let lo = lu::bsearch(1, np, |m: usize| cuts[m] <= a) - 1;
                     q = lo as u32;
                     at[lo + 1] += 1;
                 }
@@ -1168,7 +1031,7 @@ fn split_sections(l: &mut L, blob: &mut Vector<u8>) {
             }
             for r in 0..nrel {
                 let q = pidx[r];
-                if q == NONE {
+                if q == lu::NONE {
                     continue;
                 }
                 let w0 = lu::r32(blob.as_slice(), sc.reloff + 8 * r);
@@ -1202,28 +1065,75 @@ fn split_sections(l: &mut L, blob: &mut Vector<u8>) {
     }
 }
 
-// Keep only what a root reaches through relocations: the entry (`_main`), a dylib's exports, the symbols
-// kept though nothing refers to them (`N_NO_DEAD_STRIP`), the initializer and terminator lists and the
-// sections that keep themselves (`S_ATTR_NO_DEAD_STRIP`, and `S_ATTR_LIVE_SUPPORT`: `__eh_frame` keeps
-// the functions it describes). A tentative definition and the image's header are always kept. Every
-// other input section (a part, or a section not split) that no relocation of a kept one names is left
-// out (not `live`).
-// With `taken` as long as the input sections (folding, `fold_code`), each part whose address a relocation
-// other than a call takes, or a root symbol is, gets TAKEN, and each part with a relocation against a
-// section SECTION_REF.
-fn mark_live(l: &mut L, b: []u8, taken: &mut Vector<u8>) {
-    let fold = taken.len() != 0;
-    let mut work = Vector::<u32>::new();
+const SECTION_REF: u8 = 2;
+
+// The part that defines symbol `k` (or its global's definition), or NONE.
+const fn sym_part(l: &L, k: u32) u32 {
+    let d = defining(l, k);
+    if d == lu::NONE || (l.syms[d as usize].ty & N_TYPE) != N_SECT {
+        return lu::NONE;
+    }
+    let y = l.syms[d as usize];
+    return part(l, l.files[y.file as usize].sec0 + y.sect as u32 - 1, y.value);
+}
+
+fn reach_part(l: &L, s: u32, gc: &mut lu::Gc) {
+    if s != lu::NONE && !dropped(l, l.secs[s as usize]) {
+        gc.mark(s);
+    }
+}
+
+extend L as lu::GcHost {
+    fn gc_visit(self: &mut Self, b: []u8, s: u32, gc: &mut lu::Gc) {
+        let sc = self.secs[s as usize];
+        let f = self.files[sc.file as usize];
+        for r in 0..sc.nreloc as usize {
+            let w0 = lu::r32(b, sc.reloff + 8 * r);
+            let w1 = lu::r32(b, sc.reloff + 8 * r + 4);
+            let ty = w1 >> 28;
+            if ty == R_ADDEND {
+                continue;
+            }
+            let num = w1 & 0xFFFFFF;
+            if (w1 >> 27 & 1) != 0 {
+                let t = sym_part(self, f.sym0 + num);
+                reach_part(self, t, gc);
+                if ty != R_BRANCH26 {
+                    gc.take(t);
+                }
+            } else if num != 0 && num <= f.nsec {
+                let at = sc.off + w0 as usize;
+                let v = if (w1 >> 25 & 3) == 3 {
+                    lu::r64(b, at)
+                } else {
+                    lu::r32(b, at) as u64
+                };
+                let t = part(self, f.sec0 + num - 1, v);
+                reach_part(self, t, gc);
+                gc.take(t);
+                if gc.taken.len() != 0 {
+                    gc.taken[s as usize] |= SECTION_REF;
+                }
+            }
+        }
+    }
+
+    fn gc_extra(self: &mut Self, _b: []u8, _gc: &mut lu::Gc) bool {
+        return false;
+    }
+}
+
+// Keep only what a root reaches through relocations (`lu::run_gc`), then fold identical functions if `fold`.
+fn mark_live(l: &mut L, b: []u8, fold: bool, jobs: u32) {
+    let mut gc = lu::Gc::new(l.secs.len(), ast::pick(fold, l.secs.len(), 0usize));
     for s in 0..l.secs.len() {
         let sc = l.secs[s];
         if dropped(l, sc) || sc.pn != 0 {
             continue;
         }
         let t = sc.flags & S_TYPE;
-        let root = t == S_MOD_INIT_FUNC_POINTERS || t == S_MOD_TERM_FUNC_POINTERS || (sc.flags & (S_ATTR_NO_DEAD_STRIP | S_ATTR_LIVE_SUPPORT)) != 0;
-        l.secs.index_mut(s).live = root;
-        if root {
-            work.push(s as u32);
+        if t == S_MOD_INIT_FUNC_POINTERS || t == S_MOD_TERM_FUNC_POINTERS || (sc.flags & (S_ATTR_NO_DEAD_STRIP | S_ATTR_LIVE_SUPPORT)) != 0 {
+            gc.mark(s as u32);
         }
     }
     for k in 0..l.syms.len() {
@@ -1234,104 +1144,98 @@ fn mark_live(l: &mut L, b: []u8, taken: &mut Vector<u8>) {
         let exported = l.kind != K_EXE && (y.ty & N_EXT) != 0 && (y.ty & N_PEXT) == 0;
         if exported || (y.desc & N_NO_DEAD_STRIP) != 0 {
             let t = part(l, l.files[y.file as usize].sec0 + y.sect as u32 - 1, y.value);
-            reach(l, t, &mut work);
-            if fold {
-                taken[t as usize] |= TAKEN;
-            }
+            reach_part(l, t, &mut gc);
+            gc.take(t);
         }
     }
     if l.kind == K_EXE {
-        let main = l.names.find("_main");
-        if main >= 0 && main as usize < l.glob.len() && l.glob[main as usize] != 0 {
-            let gy = l.gs[(l.glob[main as usize] - 1) as usize];
-            if gy.kind == G_DEF {
-                reach_sym(l, gy.sym, &mut work);
-                if fold {
-                    take_sym(l, gy.sym, taken);
-                }
-            }
+        let g = l.st.find("_main");
+        if g != lu::NONE && l.st.gs[g as usize].kind == lu::G_DEF {
+            let t = sym_part(l, l.st.gs[g as usize].sym);
+            reach_part(l, t, &mut gc);
+            gc.take(t);
         }
     }
-    // Each section enters the work list once, when it turns live.
-    while let Some(s) = work.pop() {
-        let sc = l.secs[s as usize];
-        let f = l.files[sc.file as usize];
-        for r in 0..sc.nreloc as usize {
-            let w0 = lu::r32(b, sc.reloff + 8 * r);
-            let w1 = lu::r32(b, sc.reloff + 8 * r + 4);
-            let ty = w1 >> 28;
-            if ty == R_ADDEND {
-                continue;
-            }
-            let num = w1 & 0xFFFFFF;
-            if (w1 >> 27 & 1) != 0 {
-                reach_sym(l, f.sym0 + num, &mut work);
-                if fold && ty != R_BRANCH26 {
-                    take_sym(l, f.sym0 + num, taken);
-                }
-            } else if num != 0 && num <= f.nsec {
-                // Against a section: the object address the field holds names the part.
-                let c = f.sec0 + num - 1;
-                let at = sc.off + w0 as usize;
-                let v = if (w1 >> 25 & 3) == 3 {
-                    lu::r64(b, at)
-                } else {
-                    lu::r32(b, at) as u64
-                };
-                let t = part(l, c, v);
-                reach(l, t, &mut work);
-                if fold {
-                    taken[t as usize] |= TAKEN;
-                    taken[s as usize] |= SECTION_REF;
-                }
-            }
+    lu::run_gc(l, b, &mut gc);
+    for s in 0..l.secs.len() {
+        let sc = l.secs[s];
+        if !dropped(l, sc) && sc.pn == 0 {
+            l.secs.index_mut(s).live = gc.live[s];
         }
     }
-}
-
-// `mark_live`'s marks: a part whose address the input takes, and one with a relocation against a section.
-const TAKEN: u8 = 1;
-const SECTION_REF: u8 = 2;
-
-// Mark the part that defines symbol `k` (or its global's definition) TAKEN.
-const fn take_sym(l: &L, k: u32, taken: &mut Vector<u8>) {
-    let d = defining(l, k);
-    if d != NONE && (l.syms[d as usize].ty & N_TYPE) == N_SECT {
-        let y = l.syms[d as usize];
-        taken[part(l, l.files[y.file as usize].sec0 + y.sect as u32 - 1, y.value) as usize] |= TAKEN;
+    if fold {
+        fold_code(l, b, jobs, &gc.taken);
     }
 }
 
 // ---- identical code folding -----------------------------------------------------------------------------
 
-// Fold each live code part into the first identical one (`lu::fold`), as LLD's `--icf=safe` does: the parts
-// whose address nothing takes (`taken`, `mark_live`), so no two functions a program can tell apart by address
-// share one (a call, `R_BRANCH26`, takes none; any other relocation, an export, an entry or a kept symbol
-// does). A part's key holds its section, flags, alignment and compact unwind entries (place, length and
-// encoding); a part with a relocation against a section (the target in its bytes) stays.
+struct MachoFold<'a> {
+    l: &'a mut L,
+    rp: &'a mut Vector<u32>,
+    rv: &'a mut Vector<u64>,
+}
+
+extend<'a> MachoFold<'a> as lu::FoldHost {
+    fn fold_rels(self: &mut Self, b: []u8, s: u32, ci: &Vector<u32>, rs: &mut Vector<lu::FoldRel>) {
+        let sc = self.l.secs[s as usize];
+        let f = self.l.files[sc.file as usize];
+        for r in 0..sc.nreloc as usize {
+            let w0 = lu::r32(b, sc.reloff + 8 * r);
+            let w1 = lu::r32(b, sc.reloff + 8 * r + 4);
+            let mut fr = lu::FoldRel { off: w0, kind: w1 & 0xFF000000, part: lu::FOLD_NONE, tgt: 0, val: 0 };
+            if w1 >> 28 == R_ADDEND {
+                fr.kind = w1;
+            } else {
+                let t = fold_target(self.l, f, w1, 0, self.rp, self.rv);
+                if t.0 == lu::NONE {
+                    let y = self.l.syms[(f.sym0 + (w1 & 0xFFFFFF)) as usize];
+                    let g = gof(self.l, y);
+                    if g != lu::NONE {
+                        fr.tgt = lu::FOLD_GLOBAL | g as u64;
+                    } else {
+                        fr.tgt = lu::FOLD_ABS;
+                        fr.val = y.value;
+                    }
+                } else if ci[t.0 as usize] != 0 {
+                    fr.part = ci[t.0 as usize] - 1;
+                    fr.val = t.1 - self.l.secs[t.0 as usize].addr;
+                } else {
+                    fr.tgt = lu::FOLD_SECTION | t.0 as u64;
+                    fr.val = t.1 - self.l.secs[t.0 as usize].addr;
+                }
+            }
+            rs.push(fr);
+        }
+    }
+
+    fn fold_apply(self: &mut Self, from: u32, into: u32) {
+        let ms = self.l.secs.index_mut(from as usize);
+        ms.live = false;
+        ms.fold = into;
+    }
+}
+
+// Fold each live code part into the first identical one (`lu::run_fold`), as LLD's `--icf=safe` does.
 fn fold_code(l: &mut L, b: []u8, jobs: u32, taken: &Vector<u8>) {
     let ns = l.secs.len();
-    // Per input section, whether it is a candidate (1).
-    let mut cand = Vector::<u32>::new();
+    let mut cand = Vector::<bool>::new();
     cand.resize_default(ns);
     let mut nc: u32 = 0;
     for s in 0..ns {
         let sc = l.secs[s];
         if taken[s] == 0 && sc.live && sc.pn == 0 && !dropped(l, sc) && code(sc) && (sc.flags & S_TYPE) == S_REGULAR && sc.size != 0 {
+            cand[s] = true;
             nc += 1;
-            cand[s] = nc;
         }
     }
     if nc < 2 {
         return;
     }
-    // Per input symbol, the part (plus 1, 0: not resolved yet; NONE: no object's) and the object address of its
-    // definition: relocations name few symbols many times.
     let mut rp = Vector::<u32>::new();
     rp.resize_default(l.syms.len());
     let mut rv = Vector::<u64>::new();
     rv.resize_default(l.syms.len());
-    // The compact unwind entries of each candidate: a sum of their places, lengths and encodings.
     let mut unw = Vector::<u64>::new();
     unw.resize_default(ns);
     let ld = l.sn.find("__LD");
@@ -1350,7 +1254,7 @@ fn fold_code(l: &mut L, b: []u8, jobs: u32, taken: &Vector<u8>) {
             }
             let e = sc.off + w0 as usize;
             let t = fold_target(l, f, w1, lu::r64(b, e), &mut rp, &mut rv);
-            if t.0 == NONE || cand[t.0 as usize] == 0 {
+            if t.0 == lu::NONE || !cand[t.0 as usize] {
                 continue;
             }
             let at = t.1 - l.secs[t.0 as usize].addr;
@@ -1358,10 +1262,9 @@ fn fold_code(l: &mut L, b: []u8, jobs: u32, taken: &Vector<u8>) {
             unw[t.0 as usize] = unw[t.0 as usize].wrapping_add(x.wrapping_mul(0xBF58476D1CE4E5B9) ^ x >> 29);
         }
     }
-    // The candidates' keys and bytes hashed; only those that share a hash with another stay candidates.
     let mut all = Vector::<lu::FoldPart>::new();
     for s in 0..ns {
-        if cand[s] == 0 {
+        if !cand[s] {
             continue;
         }
         let sc = l.secs[s];
@@ -1377,124 +1280,34 @@ fn fold_code(l: &mut L, b: []u8, jobs: u32, taken: &Vector<u8>) {
             },
         );
     }
-    lu::fold_hashes(&mut all, b, jobs);
-    let mut hs = Vector::<u128>::with_capacity(all.len());
-    for i in 0..all.len() {
-        hs.push(all[i].hash as u128 << 32 | i as u64);
-    }
-    hs.sort();
-    let mut shared = Vector::<bool>::new();
-    shared.resize_default(all.len());
-    for k in 0..hs.len() {
-        if k > 0 && hs[k] >> 32 == hs[k - 1] >> 32 || k + 1 < hs.len() && hs[k] >> 32 == hs[k + 1] >> 32 {
-            shared[(hs[k] & 0xFFFFFFFF) as usize] = true;
-        }
-    }
-    // The candidates in section order, their relocations' targets as candidates or as places.
-    let mut ps = Vector::<lu::FoldPart>::new();
-    let mut idx = Vector::<u32>::new();
-    for s in 0..ns {
-        cand[s] = 0;
-    }
-    for i in 0..all.len() {
-        if shared[i] {
-            idx.push(all[i].r0);
-            cand[all[i].r0 as usize] = ps.len() as u32 + 1;
-            ps.push(all[i]);
-        }
-    }
-    let mut rs = Vector::<lu::FoldRel>::new();
-    for i in 0..idx.len() {
-        let sc = l.secs[idx[i] as usize];
-        let f = l.files[sc.file as usize];
-        let r0 = rs.len() as u32;
-        for r in 0..sc.nreloc as usize {
-            let w0 = lu::r32(b, sc.reloff + 8 * r);
-            let w1 = lu::r32(b, sc.reloff + 8 * r + 4);
-            let mut fr = lu::FoldRel { off: w0, kind: w1 & 0xFF000000, part: lu::FOLD_NONE, tgt: 0, val: 0 };
-            if w1 >> 28 == R_ADDEND {
-                fr.kind = w1;
-            } else {
-                let t = fold_target(l, f, w1, 0, &mut rp, &mut rv);
-                if t.0 == NONE {
-                    // A library's symbol, an absolute one, or one nothing defines: its global or its value.
-                    let y = l.syms[(f.sym0 + (w1 & 0xFFFFFF)) as usize];
-                    let g = gof(l, y);
-                    if g != NONE {
-                        fr.tgt = lu::FOLD_GLOBAL | g as u64;
-                    } else {
-                        fr.tgt = lu::FOLD_ABS;
-                        fr.val = y.value;
-                    }
-                } else if cand[t.0 as usize] != 0 {
-                    fr.part = cand[t.0 as usize] - 1;
-                    fr.val = t.1 - l.secs[t.0 as usize].addr;
-                } else {
-                    fr.tgt = lu::FOLD_SECTION | t.0 as u64;
-                    fr.val = t.1 - l.secs[t.0 as usize].addr;
-                }
-            }
-            rs.push(fr);
-        }
-        let pi = ps.index_mut(i);
-        pi.r0 = r0;
-        pi.rn = rs.len() as u32 - r0;
-    }
-    let into = lu::fold(&ps, &rs, b);
-    for i in 0..into.len() {
-        if into[i] != lu::FOLD_NONE {
-            let s = idx[i] as usize;
-            l.secs.index_mut(s).live = false;
-            l.secs.index_mut(s).fold = idx[into[i] as usize];
-        }
-    }
+    let mut mf = MachoFold { l: l, rp: &mut rp, rv: &mut rv };
+    lu::run_fold(&mut mf, &mut all, b, ns, jobs);
 }
 
-// The input section (a part when split) and object address relocation word `w1` of file `f` names: its
-// symbol's definition, resolved once per symbol into `rp` and `rv` (NONE when no object defines it, or an
-// absolute symbol), or the place `v` of its section.
+// The input section (a part when split) and object address relocation word `w1` of file `f` names.
 const fn fold_target(l: &L, f: IFile, w1: u32, v: u64, rp: &mut Vector<u32>, rv: &mut Vector<u64>) (u32, u64) {
     let num = w1 & 0xFFFFFF;
     if (w1 >> 27 & 1) == 0 {
         if num == 0 || num > f.nsec {
-            return NONE, 0;
+            return lu::NONE, 0;
         }
         return part(l, f.sec0 + num - 1, v), v;
     }
     let k = (f.sym0 + num) as usize;
     if rp[k] == 0 {
         let d = defining(l, k as u32);
-        if d == NONE || (l.syms[d as usize].ty & N_TYPE) != N_SECT {
-            rp[k] = NONE;
+        if d == lu::NONE || (l.syms[d as usize].ty & N_TYPE) != N_SECT {
+            rp[k] = lu::NONE;
         } else {
             let y = l.syms[d as usize];
             rp[k] = part(l, l.files[y.file as usize].sec0 + y.sect as u32 - 1, y.value) + 1;
             rv[k] = y.value;
         }
     }
-    if rp[k] == NONE {
-        return NONE, 0;
+    if rp[k] == lu::NONE {
+        return lu::NONE, 0;
     }
     return rp[k] - 1, rv[k] + v;
-}
-
-// Mark the input section that defines symbol `k` (or its global's definition) live.
-fn reach_sym(l: &mut L, k: u32, work: &mut Vector<u32>) {
-    let d = defining(l, k);
-    if d == NONE {
-        return;
-    }
-    let y = l.syms[d as usize];
-    if (y.ty & N_TYPE) == N_SECT {
-        reach(l, part(l, l.files[y.file as usize].sec0 + y.sect as u32 - 1, y.value), work);
-    }
-}
-
-fn reach(l: &mut L, s: u32, work: &mut Vector<u32>) {
-    if !l.secs[s as usize].live && !dropped(l, l.secs[s as usize]) {
-        l.secs.index_mut(s as usize).live = true;
-        work.push(s);
-    }
 }
 
 // ---- layout ---------------------------------------------------------------------------------------------
@@ -1569,6 +1382,29 @@ const fn zerofill(fl: u32) bool {
     return t == S_ZEROFILL || t == S_GB_ZEROFILL || t == S_THREAD_LOCAL_ZEROFILL;
 }
 
+fn grow(l: &mut L, o: u32, size: u64, align: u8) u64 {
+    let os = l.osecs.index_mut(o as usize);
+    os.align = os.align.max(align);
+    os.size = lu::align_up(os.size, 1u64 << align as u64);
+    let at = os.size;
+    os.size += size;
+    return at;
+}
+
+fn seg_new(name: str, first: u32, n: u32, vmsize: u64, prot: u32, flags: u32) OSeg {
+    return OSeg {
+        name: String::from_str(name),
+        first: first,
+        n: n,
+        addr: 0,
+        vmsize: vmsize,
+        off: 0,
+        filesize: 0,
+        prot: prot,
+        flags: flags,
+    };
+}
+
 // Assign every kept input section its output section and offset, add the synthetic sections, sort the
 // sections into segments, then give the segments and sections their addresses and file offsets.
 fn layout(l: &mut L, b: []u8) bool {
@@ -1600,58 +1436,34 @@ fn layout(l: &mut L, b: []u8) bool {
             sc.seg,
         );
         let o = out_section_of(l, seg, sc.sect, sc.flags);
-        let os = l.osecs.index_mut(o as usize);
-        if sc.align > os.align {
-            os.align = sc.align;
-        }
-        let a = 1u64 << sc.align as u64;
-        os.size = lu::align_up(os.size, a);
-        let at = os.size;
-        os.size += sc.size;
-        os.flags |= sc.flags & (S_ATTR_PURE_INSTRUCTIONS | S_ATTR_SOME_INSTRUCTIONS);
+        let at = grow(l, o, sc.size, sc.align);
+        l.osecs.index_mut(o as usize).flags |= sc.flags & (S_ATTR_PURE_INSTRUCTIONS | S_ATTR_SOME_INSTRUCTIONS);
         let ms = l.secs.index_mut(s);
         ms.out = o;
         ms.at = at;
     }
-    let mut ncommon: usize = 0;
-    for g in 0..l.gs.len() {
-        if l.gs[g].kind == G_COMMON {
-            ncommon += 1;
+    for g in 0..l.st.gs.len() {
+        let gy = l.st.gs[g];
+        if gy.kind != lu::G_COMMON {
+            continue;
         }
-    }
-    if ncommon != 0 {
-        l.o_common = out_section(l, "__DATA", "__common", S_ZEROFILL);
-        for g in 0..l.gs.len() {
-            let gy = l.gs[g];
-            if gy.kind != G_COMMON {
-                continue;
-            }
-            let os = l.osecs.index_mut(l.o_common as usize);
-            if gy.align > os.align {
-                os.align = gy.align;
-            }
-            os.size = lu::align_up(os.size, 1u64 << gy.align as u64);
-            l.gs.index_mut(g).at = os.size;
-            os.size += gy.size;
+        if l.o_common == lu::NONE {
+            l.o_common = out_section(l, "__DATA", "__common", S_ZEROFILL);
         }
+        let at = grow(l, l.o_common, gy.size, gy.align);
+        l.st.gs.index_mut(g).at = at;
     }
     if l.stubs.len() != 0 {
-        let os = l.osecs.index_mut(l.o_stubs as usize);
-        os.size = 12 * l.stubs.len() as u64;
-        os.align = 2;
+        let _ = grow(l, l.o_stubs, 12 * l.stubs.len() as u64, 2);
     }
     if l.got.len() != 0 {
-        let os = l.osecs.index_mut(l.o_got as usize);
-        os.size = 8 * l.got.len() as u64;
-        os.align = 3;
+        let _ = grow(l, l.o_got, 8 * l.got.len() as u64, 3);
     }
     if !collect_unwind(l, b) {
         return false;
     }
     l.o_unwind = out_section(l, "__TEXT", "__unwind_info", S_REGULAR);
-    let uo = l.o_unwind as usize;
-    l.osecs.index_mut(uo).size = unwind_size(l);
-    l.osecs.index_mut(uo).align = 2;
+    let _ = grow(l, l.o_unwind, unwind_size(l), 2);
     // Sort by segment, then rank, then first appearance; remap the input sections and the synthetic ones.
     let n = l.osecs.len();
     let mut keys = Vector::<u64>::with_capacity(n);
@@ -1659,40 +1471,17 @@ fn layout(l: &mut L, b: []u8) bool {
         let os = &l.osecs[i];
         keys.push(os.seg as u64 << 40 | os.rank as u64 << 32 | i as u64);
     }
-    keys.sort();
-    let mut newix = Vector::<u32>::new();
-    newix.resize_default(n);
-    let mut sorted = Vector::<OSec>::with_capacity(n);
-    for i in 0..n {
-        let old = (keys[i] & 0xFFFFFFFF) as usize;
-        newix[old] = i as u32;
-        sorted.push(l.osecs[old]);
-    }
-    l.osecs = sorted;
+    let newix = lu::sort_reorder(&mut l.osecs, &mut keys);
     for s in 0..l.secs.len() {
-        if l.secs[s].out != NONE {
-            l.secs.index_mut(s).out = newix[l.secs[s].out as usize];
-        }
+        l.secs.index_mut(s).out = lu::remap(l.secs[s].out, &newix);
     }
-    l.o_stubs = remap(l.o_stubs, &newix);
-    l.o_got = remap(l.o_got, &newix);
-    l.o_common = remap(l.o_common, &newix);
-    l.o_unwind = remap(l.o_unwind, &newix);
+    l.o_stubs = lu::remap(l.o_stubs, &newix);
+    l.o_got = lu::remap(l.o_got, &newix);
+    l.o_common = lu::remap(l.o_common, &newix);
+    l.o_unwind = lu::remap(l.o_unwind, &newix);
     // Segments: __PAGEZERO for an executable, then one per segment name in order, then __LINKEDIT.
     if l.kind == K_EXE {
-        l.segs.push(
-            OSeg {
-                name: String::from_str("__PAGEZERO"),
-                first: 0,
-                n: 0,
-                addr: 0,
-                vmsize: EXE_BASE,
-                off: 0,
-                filesize: 0,
-                prot: 0,
-                flags: 0,
-            },
-        );
+        l.segs.push(seg_new("__PAGEZERO", 0, 0, EXE_BASE, 0, 0));
     }
     let mut i: usize = 0;
     while i < n {
@@ -1700,36 +1489,12 @@ fn layout(l: &mut L, b: []u8) bool {
         while i < n && l.osecs[i].seg == l.osecs[first].seg {
             i += 1;
         }
-        let name = String::from_str(l.sn.spell(l.osecs[first].segname));
-        let prot = ast::pick(name.as_str() == "__TEXT", 5u32, 3u32);
-        let flags = ast::pick(name.as_str() == "__DATA_CONST", SG_READ_ONLY, 0u32);
-        l.segs.push(
-            OSeg {
-                name: name,
-                first: first as u32,
-                n: (i - first) as u32,
-                addr: 0,
-                vmsize: 0,
-                off: 0,
-                filesize: 0,
-                prot: prot,
-                flags: flags,
-            },
-        );
+        let name = l.sn.spell(l.osecs[first].segname);
+        let prot = ast::pick(name == "__TEXT", 5u32, 3u32);
+        let flags = ast::pick(name == "__DATA_CONST", SG_READ_ONLY, 0u32);
+        l.segs.push(seg_new(name, first as u32, (i - first) as u32, 0, prot, flags));
     }
-    l.segs.push(
-        OSeg {
-            name: String::from_str("__LINKEDIT"),
-            first: n as u32,
-            n: 0,
-            addr: 0,
-            vmsize: 0,
-            off: 0,
-            filesize: 0,
-            prot: 1,
-            flags: 0,
-        },
-    );
+    l.segs.push(seg_new("__LINKEDIT", n as u32, 0, 0, 1, 0));
     // Addresses: __TEXT holds the header and load commands; each segment starts on a page.
     let hdr = 32 + cmds_size(l);
     let mut va: u64 = 0;
@@ -1752,11 +1517,7 @@ fn layout(l: &mut L, b: []u8) bool {
             let size = keep_code(l, b, q as u32, addr);
             let os = l.osecs.index_mut(q);
             os.addr = addr;
-            os.off = if zf {
-                0u64
-            } else {
-                seg_fo + at
-            };
+            os.off = ast::pick(zf, 0u64, seg_fo + at);
             os.size = size;
             at += size;
             if !zf {
@@ -1766,12 +1527,9 @@ fn layout(l: &mut L, b: []u8) bool {
         let msg = l.segs.index_mut(k);
         msg.addr = l.base + seg_va;
         msg.off = seg_fo;
-        msg.vmsize = lu::align_up(at, PAGE);
-        msg.filesize = lu::align_up(fend, PAGE);
-        if msg.name.as_str() == "__LINKEDIT" {
-            msg.vmsize = 0;
-            msg.filesize = 0;
-        }
+        let le = msg.name.as_str() == "__LINKEDIT";
+        msg.vmsize = ast::pick(le, 0u64, lu::align_up(at, PAGE));
+        msg.filesize = ast::pick(le, 0u64, lu::align_up(fend, PAGE));
         va += msg.vmsize;
         fo += msg.filesize;
     }
@@ -1790,7 +1548,7 @@ fn layout(l: &mut L, b: []u8) bool {
     // A folded part lands where its copy does (`fold_code`).
     for s in 0..l.secs.len() {
         let d = l.secs[s].fold;
-        if d != NONE {
+        if d != lu::NONE {
             let c = l.secs[d as usize];
             let ms = l.secs.index_mut(s);
             ms.out = c.out;
@@ -1824,7 +1582,7 @@ fn code_order(l: &L, b: []u8) Vector<u32> {
             let at = sc.off + 12 * e;
             let from = code_part(l, f.sym0 + lu::r32(b, at));
             let to = code_part(l, f.sym0 + lu::r32(b, at + 4));
-            if from != NONE && to != NONE && text[from as usize] && text[to as usize] {
+            if from != lu::NONE && to != lu::NONE && text[from as usize] && text[to as usize] {
                 g.call(from, l.secs[from as usize].size, to, l.secs[to as usize].size, lu::r32(b, at + 8));
             }
         }
@@ -1838,25 +1596,22 @@ fn code_order(l: &L, b: []u8) Vector<u32> {
     return lu::place_seq(&text, &placed);
 }
 
-// The input section (a part, when split) that defines symbol `k` (NONE: none).
+// The input section (a part, when split) that defines symbol `k` (lu::NONE: none).
 const fn code_part(l: &L, k: u32) u32 {
     let d = defining(l, k);
-    if d == NONE {
-        return NONE;
+    if d == lu::NONE {
+        return lu::NONE;
     }
     let y = l.syms[d as usize];
     if (y.ty & N_TYPE) != N_SECT {
-        return NONE;
+        return lu::NONE;
     }
     return part(l, l.files[y.file as usize].sec0 + y.sect as u32 - 1, y.value);
 }
 
-// The input sections of output section `q`, whose address is `addr`, placed again in their order, each
-// one of code moved forward off a page boundary that would fall inside a short function or loop of it
-// (`lu::keep_pad`): the bytes between two functions never run. The output section's size.
+// Place arm64 code sections of output section `q` off page boundaries (`lu::keep_pad_step`).
 fn keep_code(l: &mut L, b: []u8, q: u32, addr: u64) u64 {
     let mut size = l.osecs[q as usize].size;
-    // The bytes the sections before the one at hand moved by.
     let mut moved: u64 = 0;
     for i in 0..l.seq.len() {
         let s = l.seq[i] as usize;
@@ -1864,23 +1619,12 @@ fn keep_code(l: &mut L, b: []u8, q: u32, addr: u64) u64 {
         if sc.out != q {
             continue;
         }
-        let a = 1u64 << sc.align as u64;
-        let mut at = lu::align_up(sc.at + moved, a);
-        if code(sc) && (sc.flags & S_TYPE) == S_REGULAR {
-            at += lu::keep_pad(b[sc.off..sc.off + sc.size as usize], addr + at, a.max(4), 0);
-        }
-        moved = at - sc.at;
+        let is_code = code(sc) && (sc.flags & S_TYPE) == S_REGULAR;
+        let at = lu::keep_pad_step(b, sc.off, sc.size, addr, 1u64 << sc.align as u64, 0, is_code, sc.at, &mut moved);
         l.secs.index_mut(s).at = at;
         size = at + sc.size;
     }
     return size;
-}
-
-const fn remap(o: u32, newix: &Vector<u32>) u32 {
-    if o == NONE {
-        return NONE;
-    }
-    return newix[o as usize];
 }
 
 // The size of the load commands (header excluded).
@@ -1910,7 +1654,7 @@ const fn sym_addr(l: &L, k: u32) u64 {
         return y.value;
     }
     let s = l.secs[part(l, l.files[y.file as usize].sec0 + y.sect as u32 - 1, y.value) as usize];
-    if s.out == NONE {
+    if s.out == lu::NONE {
         return 0;
     }
     return (l.osecs[s.out as usize].addr + s.at).wrapping_add(y.value.wrapping_sub(s.addr));
@@ -1918,11 +1662,11 @@ const fn sym_addr(l: &L, k: u32) u64 {
 
 // The address of global `g` (not a library's).
 const fn g_addr(l: &L, g: u32) u64 {
-    let gy = l.gs[g as usize];
-    if gy.kind == G_DEF {
+    let gy = l.st.gs[g as usize];
+    if gy.kind == lu::G_DEF {
         return sym_addr(l, gy.sym);
     }
-    if gy.kind == G_COMMON {
+    if gy.kind == lu::G_COMMON {
         return l.osecs[l.o_common as usize].addr + gy.at;
     }
     return l.base;
@@ -1932,8 +1676,8 @@ const fn g_addr(l: &L, g: u32) u64 {
 
 // The import of library symbol `g` plus `addend`, added when new.
 fn import_of(l: &mut L, g: u32, addend: i64) u32 {
-    let gy = l.gs[g as usize];
-    if addend == 0 && gy.imp != NONE {
+    let gy = l.st.gs[g as usize];
+    if addend == 0 && gy.imp != lu::NONE {
         return gy.imp;
     }
     for i in 0..l.imps.len() {
@@ -1944,7 +1688,7 @@ fn import_of(l: &mut L, g: u32, addend: i64) u32 {
     l.imps.push(Imp { name: gy.name, lib: gy.lib, addend: addend, weak: false });
     let i = (l.imps.len() - 1) as u32;
     if addend == 0 {
-        l.gs.index_mut(g as usize).imp = i;
+        l.st.gs.index_mut(g as usize).imp = i;
     }
     return i;
 }
@@ -1952,25 +1696,25 @@ fn import_of(l: &mut L, g: u32, addend: i64) u32 {
 // A pointer at image address `at` to `value`, or to library symbol `g` plus `addend` when `g` is not
 // NONE: a chained fixup.
 fn pointer(l: &mut L, at: u64, value: u64, g: u32, addend: i64) {
-    if g != NONE {
+    if g != lu::NONE {
         let imp = import_of(l, g, addend);
         l.fixes.push(Fix { at: at - l.base, target: 0, imp: imp });
     } else {
-        l.fixes.push(Fix { at: at - l.base, target: value - l.base, imp: NONE });
+        l.fixes.push(Fix { at: at - l.base, target: value - l.base, imp: lu::NONE });
     }
+}
+
+const fn reloc_weight(l: &L, s: usize) u64 {
+    return l.secs[s].nreloc as u64 + 1;
 }
 
 // Copy each input section into the image and apply its relocations: the sections by chunks on worker
 // threads unless `jobs` is 1 (each writes its own bytes), then the pointers they store in section order
 // (`pointer`), which is the image's fixup order. The first error in section order fails the link.
 fn apply_relocations(l: &mut L, b: []u8, img: &mut Vector<u8>, jobs: u32) bool {
-    let mut w = Vector::<u64>::with_capacity(l.secs.len());
-    for s in 0..l.secs.len() {
-        w.push(l.secs[s].nreloc as u64 + 1);
-    }
     let mut ptrs = Vector::<Ptr>::new();
     let mut err = String::new();
-    let ok = lu::run_relocs(l, b, img, &w, jobs, relocate, &mut ptrs, &mut err);
+    let ok = lu::run_relocs(l, b, img, l.secs.len(), reloc_weight, jobs, relocate, &mut ptrs, &mut err);
     for i in 0..ptrs.len() {
         let q = ptrs[i];
         pointer(l, q.at, q.value, q.g, q.addend);
@@ -1995,7 +1739,7 @@ extend Ptr as Copy {}
 // False, with the reason in `err`, when a relocation cannot be applied.
 fn relocate(l: &L, b: []u8, img: lu::Img, s: usize, ptrs: &mut Vector<Ptr>, err: &mut String) bool {
     let sc = l.secs[s];
-    if sc.out == NONE || sc.fold != NONE {
+    if sc.out == lu::NONE || sc.fold != lu::NONE {
         return true;
     }
     if !zerofill(sc.flags) {
@@ -2003,6 +1747,7 @@ fn relocate(l: &L, b: []u8, img: lu::Img, s: usize, ptrs: &mut Vector<Ptr>, err:
     }
     let os = l.osecs[sc.out as usize];
     let f = l.files[sc.file as usize];
+    let path = l.paths[f.path as usize].as_str();
     let writable = l.sn.spell(os.segname) != "__TEXT";
     let tvars = (sc.flags & S_TYPE) == S_THREAD_LOCAL_VARIABLES;
     let mut addend: i64 = 0;
@@ -2023,26 +1768,25 @@ fn relocate(l: &L, b: []u8, img: lu::Img, s: usize, ptrs: &mut Vector<Ptr>, err:
         }
         let p_addr = os.addr + sc.at + off;
         let p = (os.off + sc.at + off) as usize;
-        // The target: a symbol (local, global or a library's), or a section of the object.
-        let mut g = NONE;
+        let mut g = lu::NONE;
         let mut target: u64 = 0;
         if ext {
             let k = f.sym0 + symnum;
             let y = l.syms[k as usize];
             g = gof(l, y);
-            if g == NONE {
+            if g == lu::NONE {
                 target = sym_addr(l, k);
-            } else if l.gs[g as usize].kind != G_DYLIB {
+            } else if l.st.gs[g as usize].kind != lu::G_IMPORT {
                 target = g_addr(l, g);
-                g = NONE;
+                g = lu::NONE;
             }
         } else if ty != R_UNSIGNED && ty != R_SUBTRACTOR {
-            err.format_into("'{}': a section-relative relocation of type {}", l.paths[f.path as usize].as_str(), ty);
+            err.format_into("'{}': a section-relative relocation of type {}", path, ty);
             return false;
         }
         if ty == R_SUBTRACTOR {
-            if g != NONE {
-                err.format_into("'{}': a difference with a library's symbol", l.paths[f.path as usize].as_str());
+            if g != lu::NONE {
+                err.format_into("'{}': a difference with a library's symbol", path);
                 return false;
             }
             sub = target;
@@ -2058,11 +1802,7 @@ fn relocate(l: &L, b: []u8, img: lu::Img, s: usize, ptrs: &mut Vector<Ptr>, err:
             if !ext {
                 target = section_relative(l, f, symnum, stored);
             }
-            let v = if ext {
-                target.wrapping_add(stored)
-            } else {
-                target
-            };
+            let v = ast::pick(ext, target.wrapping_add(stored), target);
             if has_sub {
                 has_sub = false;
                 let d = v.wrapping_sub(sub);
@@ -2074,25 +1814,24 @@ fn relocate(l: &L, b: []u8, img: lu::Img, s: usize, ptrs: &mut Vector<Ptr>, err:
                 continue;
             }
             if len != 3 || pcrel {
-                err.format_into("'{}': a 32-bit absolute address", l.paths[f.path as usize].as_str());
+                err.format_into("'{}': a 32-bit absolute address", path);
                 return false;
             }
             if tvars && off % 24 == 16 {
-                // A descriptor's third word: its variable's offset in the thread-local template.
                 img.p64(p, v - l.tlv_start);
                 continue;
             }
             if !writable {
                 err.format_into(
                     "'{}': an absolute address in read-only section {},{}",
-                    l.paths[f.path as usize].as_str(),
+                    path,
                     l.sn.spell(os.segname),
                     l.sn.spell(os.sect),
                 );
                 return false;
             }
             if (p_addr & 3) != 0 {
-                err.format_into("'{}': a pointer at an address not a multiple of 4", l.paths[f.path as usize].as_str());
+                err.format_into("'{}': a pointer at an address not a multiple of 4", path);
                 return false;
             }
             img.p64(p, 0);
@@ -2101,58 +1840,51 @@ fn relocate(l: &L, b: []u8, img: lu::Img, s: usize, ptrs: &mut Vector<Ptr>, err:
         }
         let insn = img.r32(p);
         if ty == R_BRANCH26 {
-            let t = if g != NONE {
-                l.osecs[l.o_stubs as usize].addr + 12 * l.gs[g as usize].stub as u64
+            let t = if g != lu::NONE {
+                l.osecs[l.o_stubs as usize].addr + 12 * l.st.gs[g as usize].stub as u64
             } else {
                 target
             }.wrapping_add(addend as u64);
             let d = t.wrapping_sub(p_addr) as i64;
-            if d < -(1i64 << 27) || d >= 1i64 << 27 {
-                err.format_into("'{}': a branch beyond 128 MiB", l.paths[f.path as usize].as_str());
+            if !lu::fits(d, 28) {
+                err.format_into("'{}': a branch beyond 128 MiB", path);
                 return false;
             }
-            img.p32(p, insn & 0xFC000000 | (d >> 2) as u32 & 0x3FFFFFF);
+            img.p32(p, lu::a64_branch26(insn, d));
         } else if ty == R_PAGE21 || ty == R_GOT_LOAD_PAGE21 || ty == R_TLVP_LOAD_PAGE21 {
             let t = if ty == R_GOT_LOAD_PAGE21 {
                 got_addr(l, f, symnum)
             } else {
                 target.wrapping_add(addend as u64)
             };
-            let d = (t & ~0xFFFu64).wrapping_sub(p_addr & ~0xFFFu64) as i64 >> 12;
-            if d < -(1i64 << 20) || d >= 1i64 << 20 {
-                err.format_into("'{}': a page reference beyond 4 GiB", l.paths[f.path as usize].as_str());
+            let d = lu::a64_page_delta(t, p_addr);
+            if !lu::fits(d, 21) {
+                err.format_into("'{}': a page reference beyond 4 GiB", path);
                 return false;
             }
-            let imm = d as u32;
-            img.p32(p, insn & 0x9F00001F | (imm & 3) << 29 | (imm >> 2 & 0x7FFFF) << 5);
+            img.p32(p, lu::a64_adrp(insn, d));
         } else if ty == R_PAGEOFF12 || ty == R_GOT_LOAD_PAGEOFF12 {
             let t = if ty == R_GOT_LOAD_PAGEOFF12 {
                 got_addr(l, f, symnum)
             } else {
                 target.wrapping_add(addend as u64)
             };
-            let lo = (t & 0xFFF) as u32;
             let mut sh: u32 = 0;
             if (insn & 0x3B000000) == 0x39000000 {
-                sh = insn >> 30;
-                if (insn & 0x04800000) == 0x04800000 {
-                    sh = 4;
-                }
+                sh = ast::pick((insn & 0x04800000) == 0x04800000, 4u32, insn >> 30);
             }
-            if (lo & (1u32 << sh) - 1) != 0 {
-                err.format_into("'{}': a misaligned page offset", l.paths[f.path as usize].as_str());
+            if ((t & 0xFFF) as u32 & (1u32 << sh) - 1) != 0 {
+                err.format_into("'{}': a misaligned page offset", path);
                 return false;
             }
-            img.p32(p, insn & 0xFFC003FF | lo >> sh << 10);
+            img.p32(p, lu::a64_lo12(insn, t, sh));
         } else if ty == R_TLVP_LOAD_PAGEOFF12 {
-            // The descriptor is the image's own: the load of its address becomes an add.
             let lo = (target.wrapping_add(addend as u64) & 0xFFF) as u32;
             img.p32(p, 0x91000000 | lo << 10 | (insn >> 5 & 31) << 5 | insn & 31);
         } else if ty == R_POINTER_TO_GOT && pcrel && len == 2 {
-            let d = got_addr(l, f, symnum).wrapping_sub(p_addr);
-            img.p32(p, d as u32);
+            img.p32(p, got_addr(l, f, symnum).wrapping_sub(p_addr) as u32);
         } else {
-            err.format_into("'{}': relocation type {} is not supported", l.paths[f.path as usize].as_str(), ty);
+            err.format_into("'{}': relocation type {} is not supported", path, ty);
             return false;
         }
         addend = 0;
@@ -2162,9 +1894,8 @@ fn relocate(l: &L, b: []u8, img: lu::Img, s: usize, ptrs: &mut Vector<Ptr>, err:
 
 // The address of the GOT slot of symbol `symnum` of file `f`.
 const fn got_addr(l: &L, f: IFile, symnum: u32) u64 {
-    let y = l.syms[(f.sym0 + symnum) as usize];
-    let g = gof(l, y);
-    return l.osecs[l.o_got as usize].addr + 8 * l.gs[g as usize].got as u64;
+    let g = gof(l, l.syms[(f.sym0 + symnum) as usize]);
+    return l.osecs[l.o_got as usize].addr + 8 * l.st.gs[g as usize].got as u64;
 }
 
 // The image address of object address `v` in section `sect` (1-based) of file `f`.
@@ -2181,13 +1912,12 @@ fn write_synthetic(l: &mut L, img: &mut Vector<u8>) bool {
         for i in 0..l.stubs.len() {
             let a = os.addr + 12 * i as u64;
             let p = (os.off + 12 * i as u64) as usize;
-            let slot = got + 8 * l.gs[l.stubs[i] as usize].got as u64;
-            let d = (slot & ~0xFFFu64).wrapping_sub(a & ~0xFFFu64) as i64 >> 12;
-            let imm = d as u32;
-            // adrp x16, slot@PAGE; ldr x16, [x16, slot@PAGEOFF]; br x16
-            lu::p32(img, p, 0x90000010 | (imm & 3) << 29 | (imm >> 2 & 0x7FFFF) << 5);
-            lu::p32(img, p + 4, 0xF9400210 | ((slot & 0xFFF) >> 3) as u32 << 10);
-            lu::p32(img, p + 8, 0xD61F0200);
+            let slot = got + 8 * l.st.gs[l.stubs[i] as usize].got as u64;
+            lu::p32s(
+                img,
+                p,
+                [lu::a64_adrp(0x90000010, lu::a64_page_delta(slot, a)), lu::a64_lo12(0xF9400210, slot, 3), 0xD61F0200],
+            );
         }
     }
     if l.got.len() != 0 {
@@ -2195,11 +1925,11 @@ fn write_synthetic(l: &mut L, img: &mut Vector<u8>) bool {
         for i in 0..l.got.len() {
             let g = l.got[i];
             let a = os.addr + 8 * i as u64;
-            if l.gs[g as usize].kind == G_DYLIB {
+            if l.st.gs[g as usize].kind == lu::G_IMPORT {
                 pointer(l, a, 0, g, 0);
             } else {
                 let v = g_addr(l, g);
-                pointer(l, a, v, NONE, 0);
+                pointer(l, a, v, lu::NONE, 0);
             }
         }
     }
@@ -2221,17 +1951,16 @@ const fn defining(l: &L, k: u32) u32 {
         return k;
     }
     let g = gof(l, y);
-    if g == NONE || l.gs[g as usize].kind != G_DEF {
-        return NONE;
+    if g == lu::NONE || l.st.gs[g as usize].kind != lu::G_DEF {
+        return lu::NONE;
     }
-    return l.gs[g as usize].sym;
+    return l.st.gs[g as usize].sym;
 }
 
 // The compact unwind ranges: each object's `__LD,__compact_unwind` entries, plus encoding 0 at each
 // function start no entry covers (assembly without unwind rules) and at the stubs, so no address takes
 // an earlier function's rules. Their distinct encodings into `unw_enc`.
 fn collect_unwind(l: &mut L, b: []u8) bool {
-    // Each entry's function, as (input section << 40 | object address), and its length.
     let mut keys = Vector::<u64>::new();
     let mut lens = Vector::<u64>::new();
     for s in 0..l.secs.len() {
@@ -2253,11 +1982,11 @@ fn collect_unwind(l: &mut L, b: []u8) bool {
             }
             let e = sc.off + off;
             let stored = lu::r64(b, e);
-            let mut sec: u32 = NONE;
+            let mut sec: u32 = lu::NONE;
             let mut v: u64 = stored;
             if (w1 >> 27 & 1) != 0 {
                 let k = defining(l, f.sym0 + (w1 & 0xFFFFFF));
-                if k != NONE {
+                if k != lu::NONE {
                     let y = l.syms[k as usize];
                     let yf = l.files[y.file as usize];
                     sec = part(l, yf.sec0 + y.sect as u32 - 1, y.value);
@@ -2266,17 +1995,14 @@ fn collect_unwind(l: &mut L, b: []u8) bool {
             } else {
                 sec = part(l, f.sec0 + (w1 & 0xFFFFFF) - 1, v);
             }
-            if sec == NONE || l.secs[sec as usize].out == NONE {
+            if sec == lu::NONE || l.secs[sec as usize].out == lu::NONE {
                 continue;
             }
-            let enc = lu::r32(b, e + 12);
-            l.unw.push(Unw { sec: sec, v: v, enc: enc });
+            l.unw.push(Unw { sec: sec, v: v, enc: lu::r32(b, e + 12) });
             keys.push(sec as u64 << 40 | v);
             lens.push(lu::r32(b, e + 8));
         }
     }
-    // Function starts no entry covers: binary search the entries, (key, end) sorted by key; a start
-    // without one gets an entry of its own (`added`), which covers that start alone.
     let mut order = Vector::<(u64, u64)>::with_capacity(keys.len());
     for i in 0..keys.len() {
         order.push((keys[i], keys[i] + lens[i]));
@@ -2290,20 +2016,11 @@ fn collect_unwind(l: &mut L, b: []u8) bool {
         }
         let sec = part(l, l.files[y.file as usize].sec0 + y.sect as u32 - 1, y.value);
         let sc = l.secs[sec as usize];
-        if sc.out == NONE || !code(sc) {
+        if sc.out == lu::NONE || !code(sc) {
             continue;
         }
         let key = sec as u64 << 40 | y.value;
-        let mut lo: usize = 0;
-        let mut hi = order.len();
-        while lo < hi {
-            let mid = (lo + hi) / 2;
-            if order[mid].0 <= key {
-                lo = mid + 1;
-            } else {
-                hi = mid;
-            }
-        }
+        let lo = lu::bsearch(0, order.len(), |m: usize| order[m].0 <= key);
         let covered = lo != 0 && order[lo - 1].0 >> 40 == sec as u64 && key < order[lo - 1].1 || added.contains(&key);
         if !covered {
             l.unw.push(Unw { sec: sec, v: y.value, enc: 0 });
@@ -2311,9 +2028,8 @@ fn collect_unwind(l: &mut L, b: []u8) bool {
         }
     }
     if l.stubs.len() != 0 {
-        l.unw.push(Unw { sec: NONE, v: 0, enc: 0 });
+        l.unw.push(Unw { sec: lu::NONE, v: 0, enc: 0 });
     }
-    // The distinct encodings in order of first use.
     let mut seen = Set::<u32>::new();
     for i in 0..l.unw.len() {
         let e = l.unw[i].enc;
@@ -2325,37 +2041,25 @@ fn collect_unwind(l: &mut L, b: []u8) bool {
     return true;
 }
 
-// Compressed second-level pages when the encodings fit the common table, else regular ones.
-const fn compressed(l: &L) bool {
-    return l.unw_enc.len() <= 127;
-}
-
-const fn per_page(l: &L) usize {
-    return ast::pick(compressed(l), 1021, 511);
-}
-
-// The size of `__unwind_info`: the header, the common encodings, the first-level index (a sentinel
-// after the pages) and the pages.
 const fn unwind_size(l: &L) u64 {
     let n = l.unw.len();
-    let pp = per_page(l);
+    let comp = l.unw_enc.len() <= 127;
+    let pp: usize = ast::pick(comp, 1021, 511);
     let npages = (n + pp - 1) / pp;
-    let mut size = 28 + 12 * (npages as u64 + 1);
-    if compressed(l) {
-        size += 4 * l.unw_enc.len() as u64 + 12 * npages as u64 + 4 * n as u64;
-    } else {
-        size += 8 * npages as u64 + 8 * n as u64;
-    }
-    return size;
+    let body = ast::pick(
+        comp,
+        4 * l.unw_enc.len() as u64 + 12 * npages as u64 + 4 * n as u64,
+        8 * npages as u64 + 8 * n as u64,
+    );
+    return 28 + 12 * (npages as u64 + 1) + body;
 }
 
 fn write_unwind(l: &mut L, img: &mut Vector<u8>) bool {
-    // Image offsets of the ranges, sorted; the stubs' at the stubs.
     let n = l.unw.len();
     let mut keyed = Vector::<u64>::with_capacity(n);
     for i in 0..n {
         let u = l.unw[i];
-        let a = if u.sec == NONE {
+        let a = if u.sec == lu::NONE {
             l.osecs[l.o_stubs as usize].addr
         } else {
             let sc = l.secs[u.sec as usize];
@@ -2367,21 +2071,16 @@ fn write_unwind(l: &mut L, img: &mut Vector<u8>) bool {
     let mut end: u64 = 0;
     for q in 0..l.osecs.len() {
         let os = &l.osecs[q];
-        if (os.flags & (S_ATTR_PURE_INSTRUCTIONS | S_ATTR_SOME_INSTRUCTIONS)) != 0 && os.addr + os.size - l.base > end {
-            end = os.addr + os.size - l.base;
+        if (os.flags & (S_ATTR_PURE_INSTRUCTIONS | S_ATTR_SOME_INSTRUCTIONS)) != 0 {
+            end = end.max(os.addr + os.size - l.base);
         }
     }
     let os = l.osecs[l.o_unwind as usize];
     let at = os.off as usize;
-    let comp = compressed(l);
-    let pp = per_page(l);
+    let comp = l.unw_enc.len() <= 127;
+    let pp: usize = ast::pick(comp, 1021, 511);
     let npages = (n + pp - 1) / pp;
-    let nc = if comp {
-        l.unw_enc.len()
-    } else {
-        0usize
-    };
-    // Each common encoding's index.
+    let nc = ast::pick(comp, l.unw_enc.len(), 0usize);
     let mut enc_ix = Map::<u32, u32>::new();
     for i in 0..nc {
         enc_ix.insert(l.unw_enc[i], i as u32);
@@ -2389,46 +2088,26 @@ fn write_unwind(l: &mut L, img: &mut Vector<u8>) bool {
     let mut o = Vector::<u8>::with_capacity(os.size as usize);
     let idx = 28 + 4 * nc;
     let lsda = idx + 12 * (npages + 1);
-    ob::w32(&mut o, 1);
-    ob::w32(&mut o, 28);
-    ob::w32(&mut o, nc as u32);
-    ob::w32(&mut o, idx as u32);
-    ob::w32(&mut o, 0);
-    ob::w32(&mut o, idx as u32);
-    ob::w32(&mut o, npages as u32 + 1);
+    lu::w32s(&mut o, [1, 28, nc as u32, idx as u32, 0, idx as u32, npages as u32 + 1]);
     for i in 0..nc {
         ob::w32(&mut o, l.unw_enc[i]);
     }
-    // The first-level index, its page offsets filled as the pages go.
     let mut page_at = lsda;
     for pg in 0..npages {
-        let first = keyed[pg * pp] >> 24;
-        ob::w32(&mut o, first as u32);
-        ob::w32(&mut o, page_at as u32);
-        ob::w32(&mut o, lsda as u32);
+        lu::w32s(&mut o, [(keyed[pg * pp] >> 24) as u32, page_at as u32, lsda as u32]);
         let cnt = (n - pg * pp).min(pp);
-        page_at += if comp {
-            12 + 4 * cnt
-        } else {
-            8 + 8 * cnt
-        };
+        page_at += ast::pick(comp, 12 + 4 * cnt, 8 + 8 * cnt);
     }
-    ob::w32(&mut o, end as u32);
-    ob::w32(&mut o, 0);
-    ob::w32(&mut o, lsda as u32);
+    lu::w32s(&mut o, [end as u32, 0, lsda as u32]);
     for pg in 0..npages {
         let cnt = (n - pg * pp).min(pp);
         let base = keyed[pg * pp] >> 24;
         if comp {
             ob::w32(&mut o, 3);
-            ob::w16(&mut o, 12);
-            ob::w16(&mut o, cnt as u32);
-            ob::w16(&mut o, (12 + 4 * cnt) as u32);
-            ob::w16(&mut o, 0);
+            lu::w16s(&mut o, [12, cnt as u32, (12 + 4 * cnt) as u32, 0]);
         } else {
             ob::w32(&mut o, 2);
-            ob::w16(&mut o, 8);
-            ob::w16(&mut o, cnt as u32);
+            lu::w16s(&mut o, [8, cnt as u32]);
         }
         for j in 0..cnt {
             let kv = keyed[pg * pp + j];
@@ -2440,11 +2119,9 @@ fn write_unwind(l: &mut L, img: &mut Vector<u8>) bool {
                     l.err.push_str("unwind information: a page spans more than 16 MiB of code");
                     return false;
                 }
-                let ei = *enc_ix.get(&enc).unwrap();
-                ob::w32(&mut o, d as u32 | ei << 24);
+                ob::w32(&mut o, d as u32 | *enc_ix.get(&enc).unwrap() << 24);
             } else {
-                ob::w32(&mut o, a as u32);
-                ob::w32(&mut o, enc);
+                lu::w32s(&mut o, [a as u32, enc]);
             }
         }
     }
@@ -2453,15 +2130,8 @@ fn write_unwind(l: &mut L, img: &mut Vector<u8>) bool {
     return true;
 }
 
-fn bw64(o: &mut Vector<u8>, v: u64) {
-    ob::w32be(o, (v >> 32) as u32);
-    ob::w32be(o, v as u32);
-}
-
 // ---- chained fixups -------------------------------------------------------------------------------------
 
-// The `LC_DYLD_CHAINED_FIXUPS` payload: the header, each segment's chain starts, the imports and their
-// names. Each fixup's pointer in `img` becomes its chain entry.
 fn chained_fixups(l: &mut L, img: &mut Vector<u8>) Vector<u8> {
     let mut keyed = Vector::<u64>::with_capacity(l.fixes.len());
     for i in 0..l.fixes.len() {
@@ -2469,16 +2139,11 @@ fn chained_fixups(l: &mut L, img: &mut Vector<u8>) Vector<u8> {
     }
     keyed.sort();
     let mut o = Vector::<u8>::new();
-    o.resize_default(o.len() + 28);
-    while o.len() % 8 != 0 {
-        o.push(0);
-    }
+    o.resize_default(32);
     let starts = o.len();
     let nseg = l.segs.len();
     ob::w32(&mut o, nseg as u32);
-    for _ in 0..nseg {
-        ob::w32(&mut o, 0);
-    }
+    o.resize_default(o.len() + 4 * nseg);
     let mut q: usize = 0;
     for k in 0..nseg {
         let sg = &l.segs[k];
@@ -2499,17 +2164,11 @@ fn chained_fixups(l: &mut L, img: &mut Vector<u8>) Vector<u8> {
         if first == last {
             continue;
         }
-        while o.len() % 8 != 0 {
-            o.push(0);
-        }
-        let rel = (o.len() - starts) as u32;
-        lu::p32(&mut o, starts + 4 + 4 * k, rel);
-        // The pages with file bytes: dyld's page-in linking maps that many from the file, so a count that
-        // reached into the zero-filled tail would map the file's next bytes there.
+        lu::pad_align(&mut o, 8);
+        lu::p32(&mut o, starts + 4 + 4 * k, (o.len() - starts) as u32);
         let npages = ((sg.filesize + PAGE - 1) / PAGE) as usize;
         ob::w32(&mut o, (22 + 2 * npages) as u32);
-        ob::w16(&mut o, PAGE as u32);
-        ob::w16(&mut o, DYLD_CHAINED_PTR_64_OFFSET);
+        lu::w16s(&mut o, [PAGE as u32, DYLD_CHAINED_PTR_64_OFFSET]);
         ob::w64(&mut o, so);
         ob::w32(&mut o, 0);
         ob::w16(&mut o, npages as u32);
@@ -2533,41 +2192,27 @@ fn chained_fixups(l: &mut L, img: &mut Vector<u8>) Vector<u8> {
                     next = (na - at) / 4;
                 }
             }
-            let v = if fx.imp != NONE {
-                fx.imp as u64 | next << 51 | 1u64 << 63
-            } else {
-                fx.target | next << 51
-            };
-            let fo = file_off(l, at);
-            lu::p64(img, fo as usize, v);
+            let v = ast::pick(fx.imp != lu::NONE, fx.imp as u64 | next << 51 | 1u64 << 63, fx.target | next << 51);
+            lu::p64(img, file_off(l, at) as usize, v);
         }
     }
-    while o.len() % 4 != 0 {
-        o.push(0);
-    }
+    lu::pad_align(&mut o, 4);
     let imports = o.len();
     let mut syms = Vector::<u8>::new();
     for i in 0..l.imps.len() {
         let im = l.imps[i];
-        let ord = l.gs[(l.glob[im.name as usize] - 1) as usize].lib;
-        ob::w32(&mut o, ord & 0xFF | ast::pick(im.weak, 1u32, 0u32) << 8 | syms.len() as u32 << 9);
-        ob::w32(&mut o, im.addend as u32);
-        let s = l.names.spell(im.name);
-        for j in 0..s.len() {
-            syms.push(s.byte_at(j));
-        }
-        syms.push(0);
+        let ord = l.st.gs[l.st.of(im.name) as usize].lib;
+        let off = ob::put_str(&mut syms, l.st.spell(im.name));
+        lu::w32s(&mut o, [ord & 0xFF | ast::pick(im.weak, 1u32, 0u32) << 8 | off << 9, im.addend as u32]);
     }
     let symbols = o.len();
     o.extend_from_slice(&syms);
-    while o.len() % 8 != 0 {
-        o.push(0);
-    }
-    lu::p32(&mut o, 4, starts as u32);
-    lu::p32(&mut o, 8, imports as u32);
-    lu::p32(&mut o, 12, symbols as u32);
-    lu::p32(&mut o, 16, l.imps.len() as u32);
-    lu::p32(&mut o, 20, DYLD_CHAINED_IMPORT_ADDEND);
+    lu::pad_align(&mut o, 8);
+    lu::p32s(
+        &mut o,
+        4,
+        [starts as u32, imports as u32, symbols as u32, l.imps.len() as u32, DYLD_CHAINED_IMPORT_ADDEND],
+    );
     return o;
 }
 
@@ -2585,8 +2230,6 @@ fn file_off(l: &L, at: u64) u64 {
 
 // ---- exports trie ---------------------------------------------------------------------------------------
 
-// A trie node: whether a name ends here (its flags and image offset), its edges `e0 .. e0 + ne` in
-// `TEdge`s, and its offset in the trie.
 struct TNode {
     pub(package) term: bool,
     pub(package) flags: u64,
@@ -2596,7 +2239,6 @@ struct TNode {
     pub(package) off: u32,
 }
 
-// An edge: bytes `a .. b` of name `name` (index into the sorted names), to node `to`.
 struct TEdge {
     pub(package) name: u32,
     pub(package) a: u32,
@@ -2613,8 +2255,7 @@ fn exports_trie(l: &L, names: &Vector<u32>, flags: &Vector<u64>, addrs: &Vector<
     let mut edges = Vector::<TEdge>::new();
     nodes.push(TNode { term: false, flags: 0, addr: 0, e0: 0, ne: 0, off: 0 });
     if names.len() != 0 {
-        // Build breadth-first: each work item is a node and the names under it sharing `depth` bytes.
-        let mut work = Vector::<(u32, u32, u32, u32)>::new(); // node, lo, hi, depth
+        let mut work = Vector::<(u32, u32, u32, u32)>::new();
         work.push((0u32, 0u32, names.len() as u32, 0u32));
         let mut w: usize = 0;
         while w < work.len() {
@@ -2622,7 +2263,7 @@ fn exports_trie(l: &L, names: &Vector<u32>, flags: &Vector<u64>, addrs: &Vector<
             w += 1;
             let mut lo = lo0;
             let d = depth as usize;
-            if l.names.spell(names[lo as usize]).len() == d {
+            if l.st.spell(names[lo as usize]).len() == d {
                 let nd = nodes.index_mut(node as usize);
                 nd.term = true;
                 nd.flags = flags[lo as usize];
@@ -2632,14 +2273,13 @@ fn exports_trie(l: &L, names: &Vector<u32>, flags: &Vector<u64>, addrs: &Vector<
             let e0 = edges.len() as u32;
             let mut i = lo;
             while i < hi {
-                let si = l.names.spell(names[i as usize]);
+                let si = l.st.spell(names[i as usize]);
                 let c = si.byte_at(d);
                 let mut j = i + 1;
-                while j < hi && l.names.spell(names[j as usize]).byte_at(d) == c {
+                while j < hi && l.st.spell(names[j as usize]).byte_at(d) == c {
                     j += 1;
                 }
-                // The group's common prefix: the first and last name's, as the names are sorted.
-                let sl = l.names.spell(names[(j - 1) as usize]);
+                let sl = l.st.spell(names[(j - 1) as usize]);
                 let mut cp = d + 1;
                 while cp < si.len() && cp < sl.len() && si.byte_at(cp) == sl.byte_at(cp) {
                     cp += 1;
@@ -2655,8 +2295,6 @@ fn exports_trie(l: &L, names: &Vector<u32>, flags: &Vector<u64>, addrs: &Vector<
             nd.ne = edges.len() as u32 - e0;
         }
     }
-    // Offsets: a node's size depends on its children's offsets; iterate to a fixed point. Offsets only
-    // grow, so it ends.
     let mut changed = true;
     while changed {
         changed = false;
@@ -2666,7 +2304,7 @@ fn exports_trie(l: &L, names: &Vector<u32>, flags: &Vector<u64>, addrs: &Vector<
                 nodes.index_mut(i).off = off;
                 changed = true;
             }
-            off += node_size(l, names, &nodes, &edges, i) as u32;
+            off += node_size(&nodes, &edges, i) as u32;
         }
     }
     let mut o = Vector::<u8>::new();
@@ -2683,7 +2321,7 @@ fn exports_trie(l: &L, names: &Vector<u32>, flags: &Vector<u64>, addrs: &Vector<
         o.push(nd.ne as u8);
         for k in nd.e0..nd.e0 + nd.ne {
             let e = edges[k as usize];
-            let s = l.names.spell(names[e.name as usize]);
+            let s = l.st.spell(names[e.name as usize]);
             for c in e.a..e.b {
                 o.push(s.byte_at(c as usize));
             }
@@ -2691,13 +2329,11 @@ fn exports_trie(l: &L, names: &Vector<u32>, flags: &Vector<u64>, addrs: &Vector<
             ob::uleb(&mut o, nodes[e.to as usize].off);
         }
     }
-    while o.len() % 8 != 0 {
-        o.push(0);
-    }
+    lu::pad_align(&mut o, 8);
     return o;
 }
 
-const fn node_size(l: &L, names: &Vector<u32>, nodes: &Vector<TNode>, edges: &Vector<TEdge>, i: usize) usize {
+const fn node_size(nodes: &Vector<TNode>, edges: &Vector<TEdge>, i: usize) usize {
     let nd = nodes[i];
     let mut n: usize = 1;
     if nd.term {
@@ -2709,16 +2345,13 @@ const fn node_size(l: &L, names: &Vector<u32>, nodes: &Vector<TNode>, edges: &Ve
         let e = edges[k as usize];
         n += (e.b - e.a) as usize + 1 + lu::uleb_len(nodes[e.to as usize].off);
     }
-    let _ = names;
-    let _ = l;
     return n;
 }
 
 // ---- __LINKEDIT and the header --------------------------------------------------------------------------
 
-// An output symbol table entry.
 struct OSym {
-    pub(package) name: u32, // offset in the string table
+    pub(package) name: u32,
     pub(package) ty: u8,
     pub(package) sect: u8,
     pub(package) desc: u16,
@@ -2727,28 +2360,23 @@ struct OSym {
 
 extend OSym as Copy {}
 
-// The output section number (1-based) of input symbol `k`'s section.
 const fn out_sect(l: &L, k: u32) u8 {
     let y = l.syms[k as usize];
-    let s = l.secs[part(l, l.files[y.file as usize].sec0 + y.sect as u32 - 1, y.value) as usize];
-    return (s.out + 1) as u8;
+    return (l.secs[part(l, l.files[y.file as usize].sec0 + y.sect as u32 - 1, y.value) as usize].out + 1) as u8;
 }
 
-// Whether input symbol `k` is defined in a section the image keeps.
 const fn kept(l: &L, k: u32) bool {
     let y = l.syms[k as usize];
     if (y.ty & N_TYPE) != N_SECT {
         return (y.ty & N_TYPE) == N_ABS;
     }
-    return l.secs[part(l, l.files[y.file as usize].sec0 + y.sect as u32 - 1, y.value) as usize].out != NONE;
+    return l.secs[part(l, l.files[y.file as usize].sec0 + y.sect as u32 - 1, y.value) as usize].out != lu::NONE;
 }
 
-// The compile unit's directory and name in the DWARF of file `f` (`DW_AT_comp_dir`, `DW_AT_name`, as
-// inline strings or `.debug_str` offsets); empty when not found.
 const fn cu_names<'a>(l: &L, b: Slice<'a, u8>, f: IFile, dir: &mut str<'a>, name: &mut str<'a>) {
-    let mut info = NONE;
-    let mut abbrev = NONE;
-    let mut strs = NONE;
+    let mut info = lu::NONE;
+    let mut abbrev = lu::NONE;
+    let mut strs = lu::NONE;
     for s in f.sec0..f.sec0 + f.nsec {
         let sect = l.sn.spell(l.secs[s as usize].sect);
         if sect == "__debug_info" {
@@ -2759,7 +2387,7 @@ const fn cu_names<'a>(l: &L, b: Slice<'a, u8>, f: IFile, dir: &mut str<'a>, name
             strs = s;
         }
     }
-    if info == NONE || abbrev == NONE {
+    if info == lu::NONE || abbrev == lu::NONE {
         return;
     }
     let si = l.secs[info as usize];
@@ -2771,33 +2399,26 @@ const fn cu_names<'a>(l: &L, b: Slice<'a, u8>, f: IFile, dir: &mut str<'a>, name
     }
     let mut p: usize = 11;
     let code = lu::read_uleb(ib, &mut p);
-    // The abbreviation: its code, tag, children flag, then (attribute, form) pairs.
     let mut q: usize = lu::r32(ib, 6) as usize;
-    let mut found = false;
-    while q < ab.len() && !found {
+    loop {
+        if q >= ab.len() {
+            return;
+        }
         let c = lu::read_uleb(ab, &mut q);
         if c == 0 {
             return;
         }
-        let _tag = lu::read_uleb(ab, &mut q);
+        let _ = lu::read_uleb(ab, &mut q);
         q += 1;
         if c == code {
-            found = true;
-        } else {
-            // Skip its attribute pairs.
-            loop {
-                let at = lu::read_uleb(ab, &mut q);
-                let fo = lu::read_uleb(ab, &mut q);
-                if at == 0 && fo == 0 || q >= ab.len() {
-                    break;
-                }
+            break;
+        }
+        while q < ab.len() {
+            if lu::read_uleb(ab, &mut q) == 0 && lu::read_uleb(ab, &mut q) == 0 {
+                break;
             }
         }
     }
-    if !found {
-        return;
-    }
-    // Each step reads one attribute; the pair (0, 0) ends them.
     while q < ab.len() && p < ib.len() {
         let at = lu::read_uleb(ab, &mut q);
         let fo = lu::read_uleb(ab, &mut q);
@@ -2813,7 +2434,7 @@ const fn cu_names<'a>(l: &L, b: Slice<'a, u8>, f: IFile, dir: &mut str<'a>, name
         } else if fo == 0x0E {
             let o = lu::r32(ib, p) as usize;
             p += 4;
-            if strs != NONE {
+            if strs != lu::NONE {
                 let ss = l.secs[strs as usize];
                 v = lu::cstr(b[ss.off..ss.off + ss.size as usize], o);
                 is_str = true;
@@ -2839,14 +2460,8 @@ const fn cu_names<'a>(l: &L, b: Slice<'a, u8>, f: IFile, dir: &mut str<'a>, name
     }
 }
 
-// Build `__LINKEDIT`, write the header and load commands, then the UUID and the signature.
-// The oldest macOS an image runs on, as a Mach-O version word: 12.0.
 const MIN_OS: u32 = 0x000C0000;
 
-// The version of the SDK whose libraries link `o` reads, for LC_BUILD_VERSION: its `SDKSettings.json`
-// names it; MIN_OS when the SDK has no such file. The system's libraries behave as that version asks
-// (macOS picks its newer allocator for an image linked with a recent SDK), so the image names the SDK
-// it was linked with, as `ld` does, not the oldest system it runs on.
 fn sdk_version(o: &Opts) u32 {
     let data = lu::read(format("{}/SDKSettings.json", o.sdk.as_str()).as_str());
     if data.is_none() {
@@ -2858,7 +2473,6 @@ fn sdk_version(o: &Opts) u32 {
 
 fn finish(l: &mut L, o: &Opts, b: []u8, img: &mut Vector<u8>) {
     let fixups = chained_fixups(l, img);
-    // The symbol table: the debug map and the local symbols, the exported ones, the imports.
     let mut st = Vector::<u8>::new();
     st.push(b' ');
     st.push(0);
@@ -2877,13 +2491,9 @@ fn finish(l: &mut L, o: &Opts, b: []u8, img: &mut Vector<u8>) {
             if (y.ty & N_STAB) != 0 || (y.ty & N_TYPE) != N_SECT || !kept(l, k as u32) {
                 continue;
             }
-            let s = l.names.spell(y.name);
-            // A global the export list leaves out is private to the image, as `N_PEXT` makes one.
+            let s = l.st.spell(y.name);
             let private = (y.ty & N_PEXT) != 0 || !lu::listed(&o.exports, s);
-            if (y.ty & N_EXT) != 0 && !private {
-                continue;
-            }
-            if s.len() == 0 || s.starts_with("L") || s.starts_with("l") {
+            if (y.ty & N_EXT) != 0 && !private || s.len() == 0 || s.starts_with("L") || s.starts_with("l") {
                 continue;
             }
             locs.push(
@@ -2897,64 +2507,57 @@ fn finish(l: &mut L, o: &Opts, b: []u8, img: &mut Vector<u8>) {
             );
         }
     }
-    // Exported names, sorted for the trie: a stripped executable's header alone, as `strip` leaves it.
-    // `___dso_handle` stays private to the image, as ld64 keeps it.
     let mut enames = Vector::<u32>::new();
     let mut eflags = Vector::<u64>::new();
     let mut eaddrs = Vector::<u64>::new();
     let mut keyed = Vector::<u32>::new();
     let all = !o.strip || o.kind != K_EXE;
-    for g in 0..l.gs.len() {
-        let gy = l.gs[g];
-        let exported = all && (gy.kind == G_COMMON || gy.kind == G_DEF && (l.syms[gy.sym as usize].ty & N_PEXT) == 0 && kept(
+    for g in 0..l.st.gs.len() {
+        let gy = l.st.gs[g];
+        let exported = all && (gy.kind == lu::G_COMMON || gy.kind == lu::G_DEF && (l.syms[gy.sym as usize].ty & N_PEXT) == 0 && kept(
             l,
             gy.sym,
-        )) && lu::listed(&o.exports, l.names.spell(gy.name)) || gy.kind == G_HEADER && l.names.spell(gy.name) != "___dso_handle";
+        )) && lu::listed(&o.exports, l.st.spell(gy.name)) || gy.kind == lu::G_SYNTH && l.st.spell(gy.name) != "___dso_handle";
         if exported {
             keyed.push(g as u32);
         }
     }
-    let nm = &l.names;
-    let gs = &l.gs;
+    let st_ref = &l.st;
     keyed.sort_stable_in_place_by(
         |x: &u32, y: &u32| {
-            let ys = nm.spell(gs[(*y) as usize].name);
-            return nm.spell(gs[(*x) as usize].name).cmp(&ys);
+            let ys = st_ref.spell(st_ref.gs[(*y) as usize].name);
+            return st_ref.spell(st_ref.gs[(*x) as usize].name).cmp(&ys);
         },
     );
     for i in 0..keyed.len() {
         let g = keyed[i];
-        let gy = l.gs[g as usize];
+        let gy = l.st.gs[g as usize];
         let a = g_addr(l, g);
-        let abs = gy.kind == G_DEF && (l.syms[gy.sym as usize].ty & N_TYPE) == N_ABS;
-        let (sect, desc) = if gy.kind == G_HEADER {
+        let abs = gy.kind == lu::G_DEF && (l.syms[gy.sym as usize].ty & N_TYPE) == N_ABS;
+        let (sect, desc) = if gy.kind == lu::G_SYNTH {
             (1u8, 0x10u16)
         } else if abs {
             (0u8, 0u16)
-        } else if gy.kind == G_COMMON {
+        } else if gy.kind == lu::G_COMMON {
             ((l.o_common + 1) as u8, 0u16)
         } else {
             (out_sect(l, gy.sym), ast::pick(gy.weak, N_WEAK_DEF, 0u16))
         };
-        let ty = if abs {
-            N_ABS | N_EXT
-        } else {
-            N_SECT | N_EXT
-        };
-        exts.push(OSym { name: ob::put_str(&mut st, l.names.spell(gy.name)), ty: ty, sect: sect, desc: desc, value: a });
+        let ty = ast::pick(abs, N_ABS | N_EXT, N_SECT | N_EXT);
+        exts.push(OSym { name: ob::put_str(&mut st, l.st.spell(gy.name)), ty: ty, sect: sect, desc: desc, value: a });
         enames.push(gy.name);
         eflags.push(ast::pick(gy.tlv, 1u64, 0u64) | ast::pick(gy.weak, 4u64, 0u64));
         eaddrs.push(a - l.base);
     }
-    let mut undix = Vector::<u32>::new(); // per `gs` index: its symbol table index (imports only)
-    undix.resize_default(l.gs.len());
-    for g in 0..l.gs.len() {
-        let gy = l.gs[g];
-        if gy.kind == G_DYLIB {
+    let mut undix = Vector::<u32>::new();
+    undix.resize_default(l.st.gs.len());
+    for g in 0..l.st.gs.len() {
+        let gy = l.st.gs[g];
+        if gy.kind == lu::G_IMPORT {
             undix[g] = (locs.len() + exts.len() + unds.len()) as u32;
             unds.push(
                 OSym {
-                    name: ob::put_str(&mut st, l.names.spell(gy.name)),
+                    name: ob::put_str(&mut st, l.st.spell(gy.name)),
                     ty: N_EXT,
                     sect: 0,
                     desc: (gy.lib << 8) as u16,
@@ -2964,7 +2567,6 @@ fn finish(l: &mut L, o: &Opts, b: []u8, img: &mut Vector<u8>) {
         }
     }
     let trie = exports_trie(l, &enames, &eflags, &eaddrs);
-    // Function starts: every function symbol's address, ascending.
     let mut starts = Vector::<u64>::new();
     for k in 0..l.syms.len() {
         let y = l.syms[k];
@@ -2978,39 +2580,24 @@ fn finish(l: &mut L, o: &Opts, b: []u8, img: &mut Vector<u8>) {
     }
     starts.sort();
     let mut fstarts = Vector::<u8>::new();
-    let text0 = l.segs[ast::pick(l.kind == K_EXE, 1usize, 0usize)].addr;
-    let mut prev = text0;
+    let mut prev = l.segs[ast::pick(l.kind == K_EXE, 1usize, 0usize)].addr;
     for i in 0..starts.len() {
-        if i != 0 && starts[i] == starts[i - 1] {
-            continue;
+        if i == 0 || starts[i] != starts[i - 1] {
+            ob::uleb(&mut fstarts, starts[i] - prev);
+            prev = starts[i];
         }
-        ob::uleb(&mut fstarts, starts[i] - prev);
-        prev = starts[i];
     }
     fstarts.push(0);
-    while fstarts.len() % 8 != 0 {
-        fstarts.push(0);
-    }
-    // The indirect symbols: one per stub, then one per GOT slot.
+    lu::pad_align(&mut fstarts, 8);
     let mut ind = Vector::<u8>::new();
     for i in 0..l.stubs.len() {
         ob::w32(&mut ind, undix[l.stubs[i] as usize]);
     }
     for i in 0..l.got.len() {
         let g = l.got[i];
-        ob::w32(
-            &mut ind,
-            if l.gs[g as usize].kind == G_DYLIB {
-                undix[g as usize]
-            } else {
-                0x80000000u32
-            },
-        );
+        ob::w32(&mut ind, ast::pick(l.st.gs[g as usize].kind == lu::G_IMPORT, undix[g as usize], 0x80000000u32));
     }
-    while st.len() % 8 != 0 {
-        st.push(0);
-    }
-    // __LINKEDIT: fixups, trie, function starts, symbols, indirect symbols, strings, then the signature.
+    lu::pad_align(&mut st, 8);
     let le = l.segs.len() - 1;
     let le_off = l.segs[le].off;
     let fix_off = le_off;
@@ -3029,148 +2616,80 @@ fn finish(l: &mut L, o: &Opts, b: []u8, img: &mut Vector<u8>) {
     img.extend_from_slice(&trie);
     img.extend_from_slice(&fstarts);
     let mut tab = Vector::<u8>::with_capacity(16 * nsyms);
-    for grp in 0..3 {
-        let v = if grp == 0 {
-            &locs
-        } else if grp == 1 {
-            &exts
-        } else {
-            &unds
-        };
-        for i in 0..v.len() {
-            let e = v[i];
-            ob::w32(&mut tab, e.name);
-            tab.push(e.ty);
-            tab.push(e.sect);
-            ob::w16(&mut tab, e.desc);
-            ob::w64(&mut tab, e.value);
-        }
-    }
+    put_osyms(&mut tab, &locs);
+    put_osyms(&mut tab, &exts);
+    put_osyms(&mut tab, &unds);
     img.extend_from_slice(&tab);
     img.extend_from_slice(&ind);
-    while img.len() as u64 < str_off {
-        img.push(0);
-    }
+    ob::pad(img, str_off);
     img.extend_from_slice(&st);
-    while img.len() as u64 < sig_off {
-        img.push(0);
-    }
+    ob::pad(img, sig_off);
     let lsg = l.segs.index_mut(le);
     lsg.filesize = le_size;
     lsg.vmsize = lu::align_up(le_size, PAGE);
     // The header and load commands.
     let mut h = Vector::<u8>::new();
-    let ncmds_at: usize = 16;
-    ob::w32(&mut h, MH_MAGIC_64);
-    ob::w32(&mut h, CPU_ARM64);
-    ob::w32(&mut h, 0);
-    ob::w32(&mut h, ast::pick(l.kind == K_EXE, MH_EXECUTE, MH_DYLIB));
-    ob::w32(&mut h, 0);
-    ob::w32(&mut h, 0);
-    let mut flags = MH_NOUNDEFS | MH_DYLDLINK | MH_TWOLEVEL;
-    if l.kind == K_EXE {
-        flags |= MH_PIE;
-    } else {
-        flags |= MH_NO_REEXPORTED_DYLIBS;
-    }
-    if l.tlv {
-        flags |= MH_HAS_TLV_DESCRIPTORS;
-    }
-    ob::w32(&mut h, flags);
-    ob::w32(&mut h, 0);
+    let flags = MH_NOUNDEFS | MH_DYLDLINK | MH_TWOLEVEL | ast::pick(l.kind == K_EXE, MH_PIE, MH_NO_REEXPORTED_DYLIBS) | ast::pick(
+        l.tlv,
+        MH_HAS_TLV_DESCRIPTORS,
+        0u32,
+    );
+    lu::w32s(&mut h, [MH_MAGIC_64, CPU_ARM64, 0, ast::pick(l.kind == K_EXE, MH_EXECUTE, MH_DYLIB), 0, 0, flags, 0]);
     let mut ncmds: u32 = 0;
     for k in 0..l.segs.len() {
         let sg = &l.segs[k];
-        ob::w32(&mut h, LC_SEGMENT_64);
-        ob::w32(&mut h, 72 + 80 * sg.n);
+        lu::w32s(&mut h, [LC_SEGMENT_64, 72 + 80 * sg.n]);
         ob::put_padded(&mut h, &sg.name, 16);
-        ob::w64(&mut h, sg.addr);
-        ob::w64(&mut h, sg.vmsize);
-        ob::w64(&mut h, sg.off);
-        ob::w64(&mut h, sg.filesize);
-        ob::w32(&mut h, ast::pick(sg.name.as_str() == "__PAGEZERO", 0u32, sg.prot));
-        ob::w32(&mut h, sg.prot);
-        ob::w32(&mut h, sg.n);
-        ob::w32(&mut h, sg.flags);
+        lu::w64s(&mut h, [sg.addr, sg.vmsize, sg.off, sg.filesize]);
+        lu::w32s(&mut h, [ast::pick(sg.name.as_str() == "__PAGEZERO", 0u32, sg.prot), sg.prot, sg.n, sg.flags]);
         for q in sg.first..sg.first + sg.n {
             let os = &l.osecs[q as usize];
             ob::put_padded(&mut h, l.sn.spell(os.sect), 16);
             ob::put_padded(&mut h, l.sn.spell(os.segname), 16);
-            ob::w64(&mut h, os.addr);
-            ob::w64(&mut h, os.size);
-            ob::w32(&mut h, os.off as u32);
-            ob::w32(&mut h, os.align);
-            ob::w32(&mut h, 0);
-            ob::w32(&mut h, 0);
-            ob::w32(&mut h, os.flags);
-            let (r1, r2) = if q == l.o_stubs {
-                (0u32, 12u32)
-            } else if q == l.o_got {
-                (l.stubs.len() as u32, 0u32)
-            } else {
-                (0u32, 0u32)
-            };
-            ob::w32(&mut h, r1);
-            ob::w32(&mut h, r2);
-            ob::w32(&mut h, 0);
+            lu::w64s(&mut h, [os.addr, os.size]);
+            let r1 = ast::pick(q == l.o_got, l.stubs.len() as u32, 0u32);
+            let r2 = ast::pick(q == l.o_stubs, 12u32, 0u32);
+            lu::w32s(&mut h, [os.off as u32, os.align, 0, 0, os.flags, r1, r2, 0]);
         }
         ncmds += 1;
     }
     linkedit_cmd(&mut h, LC_DYLD_CHAINED_FIXUPS, fix_off, fixups.len() as u64);
     linkedit_cmd(&mut h, LC_DYLD_EXPORTS_TRIE, trie_off, trie.len() as u64);
-    ob::w32(&mut h, LC_SYMTAB);
-    ob::w32(&mut h, 24);
-    ob::w32(&mut h, sym_off as u32);
-    ob::w32(&mut h, nsyms as u32);
-    ob::w32(&mut h, str_off as u32);
-    ob::w32(&mut h, st.len() as u32);
-    ob::w32(&mut h, LC_DYSYMTAB);
-    ob::w32(&mut h, 80);
-    ob::w32(&mut h, 0);
-    ob::w32(&mut h, locs.len() as u32);
-    ob::w32(&mut h, locs.len() as u32);
-    ob::w32(&mut h, exts.len() as u32);
-    ob::w32(&mut h, (locs.len() + exts.len()) as u32);
-    ob::w32(&mut h, unds.len() as u32);
-    for _ in 0..6 {
-        ob::w32(&mut h, 0);
-    }
-    ob::w32(&mut h, ind_off as u32);
-    ob::w32(&mut h, (ind.len() / 4) as u32);
-    for _ in 0..4 {
-        ob::w32(&mut h, 0);
-    }
+    lu::w32s(&mut h, [LC_SYMTAB, 24, sym_off as u32, nsyms as u32, str_off as u32, st.len() as u32]);
+    lu::w32s(
+        &mut h,
+        [
+            LC_DYSYMTAB,
+            80,
+            0,
+            locs.len() as u32,
+            locs.len() as u32,
+            exts.len() as u32,
+            (locs.len() + exts.len()) as u32,
+            unds.len() as u32,
+        ],
+    );
+    lu::w32s(&mut h, [0, 0, 0, 0, 0, 0, ind_off as u32, (ind.len() / 4) as u32, 0, 0, 0, 0]);
     ncmds += 4;
     if l.kind == K_EXE {
-        ob::w32(&mut h, LC_LOAD_DYLINKER);
-        ob::w32(&mut h, 32);
-        ob::w32(&mut h, 12);
-        put_padded(&mut h, "/usr/lib/dyld", 20);
+        lu::w32s(&mut h, [LC_LOAD_DYLINKER, 32, 12]);
+        ob::put_padded(&mut h, "/usr/lib/dyld", 20);
     } else {
         dylib_cmd(&mut h, LC_ID_DYLIB, &l.install, 0x10000, 0x10000);
     }
     ncmds += 1;
     let uuid_at = h.len() + 8;
-    ob::w32(&mut h, LC_UUID);
-    ob::w32(&mut h, 24);
-    h.resize_default(h.len() + 16);
-    ob::w32(&mut h, LC_BUILD_VERSION);
-    ob::w32(&mut h, 24);
-    ob::w32(&mut h, 1);
-    ob::w32(&mut h, MIN_OS);
-    ob::w32(&mut h, sdk_version(o));
-    ob::w32(&mut h, 0);
+    lu::w32s(&mut h, [LC_UUID, 24, 0, 0, 0, 0, LC_BUILD_VERSION, 24, 1, MIN_OS, sdk_version(o), 0]);
     ncmds += 2;
     if l.kind == K_EXE {
-        let main = l.names.find("_main");
-        let mut entry: u64 = 0;
-        if main >= 0 && main as usize < l.glob.len() && l.glob[main as usize] != 0 {
-            entry = file_off(l, g_addr(l, l.glob[main as usize] - 1) - l.base);
-        }
-        ob::w32(&mut h, LC_MAIN);
-        ob::w32(&mut h, 24);
-        ob::w64(&mut h, entry);
-        ob::w64(&mut h, 0);
+        let g = l.st.find("_main");
+        let entry = if g != lu::NONE {
+            file_off(l, g_addr(l, g) - l.base)
+        } else {
+            0u64
+        };
+        lu::w32s(&mut h, [LC_MAIN, 24]);
+        lu::w64s(&mut h, [entry, 0]);
         ncmds += 1;
     }
     for i in 0..l.libs.len() {
@@ -3182,45 +2701,35 @@ fn finish(l: &mut L, o: &Opts, b: []u8, img: &mut Vector<u8>) {
     ncmds += 2;
     let sizeofcmds = (h.len() - 32) as u32;
     assert(sizeofcmds as u64 == cmds_size(l), "macho: the load commands' size");
-    lu::p32(&mut h, ncmds_at, ncmds);
-    lu::p32(&mut h, ncmds_at + 4, sizeofcmds);
-    for i in 0..h.len() {
-        img[i] = h[i];
-    }
+    lu::p32(&mut h, 16, ncmds);
+    lu::p32(&mut h, 20, sizeofcmds);
+    img[0..h.len()].copy_from_slice(&h);
     sign(l, img, ident, sig_off, uuid_at, o.jobs);
 }
 
-// The SHA-256 of each 4 KiB page of `img` below `end` into `out`: in this thread for one job, else in
-// parallel.
+fn hash_pages(img: &Vector<u8>, end: usize, pg0: usize, c: []mut u8) {
+    let mut dg = [0u8; 32];
+    for k in 0..c.len() / 32 {
+        let a = 4096 * (pg0 + k);
+        sha::digest(img.index_range(a..(a + 4096).min(end)), &mut dg);
+        for i in 0..32usize {
+            c[32 * k + i] = unsafe dg[i];
+        }
+    }
+}
+
+// The SHA-256 of each 4 KiB page of `img` below `end` into `out`: sequential for 1 job, else parallel.
 fn page_hashes(img: &Vector<u8>, end: usize, jobs: u32, out: &mut Vector<u8>) {
     out.resize_default(32 * ((end + 4095) / 4096));
     if jobs == 1 {
-        let mut dg = [0u8; 32];
-        for pg in 0..out.len() / 32 {
-            let a = 4096 * pg;
-            sha::digest(img.index_range(a..(a + 4096).min(end)), &mut dg);
-            for i in 0..32usize {
-                out[32 * pg + i] = unsafe dg[i];
-            }
-        }
+        hash_pages(img, end, 0, out[0..out.len()]);
         return;
     }
     let base = out.as_ptr() as usize;
-    // 64 pages (256 KiB of input) per task.
     parallel::chunks_mut(
         out[0..out.len()],
         32 * 64,
-        |c: []mut u8| {
-            let pg0 = (c.as_ptr() as usize - base) / 32;
-            let mut dg = [0u8; 32];
-            for k in 0..c.len() / 32 {
-                let a = 4096 * (pg0 + k);
-                sha::digest(img.index_range(a..(a + 4096).min(end)), &mut dg);
-                for i in 0..32usize {
-                    c[32 * k + i] = unsafe dg[i];
-                }
-            }
-        },
+        |c: []mut u8| hash_pages(img, end, (c.as_ptr() as usize - base) / 32, c),
     );
 }
 
@@ -3239,8 +2748,6 @@ fn debug_map(l: &L, b: []u8, f: IFile, st: &mut Vector<u8>, locs: &mut Vector<OS
     locs.push(OSym { name: ob::put_str(st, &d), ty: N_SO, sect: 0, desc: 0, value: 0 });
     locs.push(OSym { name: ob::put_str(st, name), ty: N_SO, sect: 0, desc: 0, value: 0 });
     locs.push(OSym { name: ob::put_str(st, &l.paths[f.path as usize]), ty: N_OSO, sect: 0, desc: 1, value: 0 });
-    // The functions sorted by address; each one's size reaches the next one or its section's end. A folded
-    // function has none: its copy's debug information describes the code (as LLD's default).
     let mut fk = Vector::<u64>::new();
     for k in f.sym0..f.sym0 + f.nsym {
         let y = l.syms[k as usize];
@@ -3248,7 +2755,7 @@ fn debug_map(l: &L, b: []u8, f: IFile, st: &mut Vector<u8>, locs: &mut Vector<OS
             continue;
         }
         let sc = l.secs[part(l, f.sec0 + y.sect as u32 - 1, y.value) as usize];
-        if code(sc) && sc.fold == NONE {
+        if code(sc) && sc.fold == lu::NONE {
             fk.push(sym_addr(l, k) << 24 | (k - f.sym0) as u64);
         }
     }
@@ -3268,84 +2775,64 @@ fn debug_map(l: &L, b: []u8, f: IFile, st: &mut Vector<u8>, locs: &mut Vector<OS
         }
         let sect = out_sect(l, k);
         locs.push(OSym { name: 1, ty: N_BNSYM, sect: sect, desc: 0, value: a });
-        locs.push(OSym { name: ob::put_str(st, l.names.spell(y.name)), ty: N_FUN, sect: sect, desc: 0, value: a });
+        locs.push(OSym { name: ob::put_str(st, l.st.spell(y.name)), ty: N_FUN, sect: sect, desc: 0, value: a });
         locs.push(OSym { name: 1, ty: N_FUN, sect: 0, desc: 0, value: e - a });
         locs.push(OSym { name: 1, ty: N_ENSYM, sect: sect, desc: 0, value: e - a });
     }
     locs.push(OSym { name: 1, ty: N_SO, sect: 1, desc: 0, value: 0 });
 }
 
-fn put_padded(h: &mut Vector<u8>, s: str, n: usize) {
-    for i in 0..n {
-        h.push(
-            if i < s.len() {
-                s.byte_at(i)
-            } else {
-                0u8
-            },
-        );
+fn put_osyms(tab: &mut Vector<u8>, v: &Vector<OSym>) {
+    for i in 0..v.len() {
+        let e = v[i];
+        ob::w32(tab, e.name);
+        tab.push(e.ty);
+        tab.push(e.sect);
+        ob::w16(tab, e.desc);
+        ob::w64(tab, e.value);
     }
 }
 
 fn linkedit_cmd(h: &mut Vector<u8>, cmd: u32, off: u64, size: u64) {
-    ob::w32(h, cmd);
-    ob::w32(h, 16);
-    ob::w32(h, off as u32);
-    ob::w32(h, size as u32);
+    lu::w32s(h, [cmd, 16, off as u32, size as u32]);
 }
 
 fn dylib_cmd(h: &mut Vector<u8>, cmd: u32, name: str, cur: u32, compat: u32) {
     let size = lu::align_up(24 + name.len() as u64 + 1, 8) as u32;
-    ob::w32(h, cmd);
-    ob::w32(h, size);
-    ob::w32(h, 24);
-    ob::w32(h, 2);
-    ob::w32(h, cur);
-    ob::w32(h, compat);
-    put_padded(h, name, (size - 24) as usize);
+    lu::w32s(h, [cmd, size, 24, 2, cur, compat]);
+    ob::put_padded(h, name, (size - 24) as usize);
 }
 
-// The ad-hoc linker signature at `sig_off`: one code directory hashing each 4 KiB page before it.
-// The UUID (at `uuid_at`, zero until now) is a hash of the page hashes, so the image is hashed once:
-// then the page that holds it is hashed again.
 fn sign(l: &L, img: &mut Vector<u8>, ident: str, sig_off: u64, uuid_at: usize, jobs: u32) {
     let npages = (sig_off + 4095) / 4096;
     let id_off: u32 = 88;
     let hash_off = id_off + ident.len() as u32 + 1;
     let cd_len = hash_off + 32 * npages as u32;
     let mut s = Vector::<u8>::new();
-    ob::w32be(&mut s, 0xFADE0CC0);
-    ob::w32be(&mut s, 20 + cd_len);
-    ob::w32be(&mut s, 1);
-    ob::w32be(&mut s, 0);
-    ob::w32be(&mut s, 20);
-    ob::w32be(&mut s, 0xFADE0C02);
-    ob::w32be(&mut s, cd_len);
-    ob::w32be(&mut s, 0x20400);
-    ob::w32be(&mut s, 0x20002); // ad-hoc, linker-signed
-    ob::w32be(&mut s, hash_off);
-    ob::w32be(&mut s, id_off);
-    ob::w32be(&mut s, 0);
-    ob::w32be(&mut s, npages as u32);
-    ob::w32be(&mut s, sig_off as u32);
-    s.push(32);
-    s.push(2); // SHA-256
-    s.push(0);
-    s.push(12); // 4 KiB pages
-    ob::w32be(&mut s, 0);
-    ob::w32be(&mut s, 0);
-    ob::w32be(&mut s, 0);
-    ob::w32be(&mut s, 0);
-    bw64(&mut s, 0);
-    // The executable segment: __TEXT.
+    lu::w32s_be(
+        &mut s,
+        [
+            0xFADE0CC0,
+            20 + cd_len,
+            1,
+            0,
+            20,
+            0xFADE0C02,
+            cd_len,
+            0x20400,
+            0x20002,
+            hash_off,
+            id_off,
+            0,
+            npages as u32,
+            sig_off as u32,
+        ],
+    );
+    s.extend_from_slice([32u8, 2, 0, 12]);
+    lu::w32s_be(&mut s, [0, 0, 0, 0]);
     let text = &l.segs[ast::pick(l.kind == K_EXE, 1usize, 0usize)];
-    bw64(&mut s, text.off);
-    bw64(&mut s, text.filesize);
-    bw64(&mut s, ast::pick(l.kind == K_EXE, 1u64, 0u64));
-    for i in 0..ident.len() {
-        s.push(ident.byte_at(i));
-    }
-    s.push(0);
+    lu::w64s_be(&mut s, [0, text.off, text.filesize, ast::pick(l.kind == K_EXE, 1u64, 0u64)]);
+    let _ = ob::put_str(&mut s, ident);
     let end = sig_off as usize;
     let mut hashes = Vector::<u8>::new();
     page_hashes(img, end, jobs, &mut hashes);

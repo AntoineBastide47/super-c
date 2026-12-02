@@ -460,11 +460,7 @@ fn discharge_obligations(p: &mut loader::Package, n: usize, dup_done: bool, dup_
     // Package-wide duplicate conformances first: a per-module concern, but only decidable once
     // every module is typechecked, like the obligations below. The parallel checking path already
     // ran this as its own level (dup_done); only the serial path sweeps here.
-    let dup_n = if dup_done {
-        0usize
-    } else {
-        n
-    };
+    let dup_n = pick(dup_done, 0usize, n);
     for i in 0..dup_n {
         let pkg = p as *mut loader::Package;
         let m = &mut p.modules[i];
@@ -1697,15 +1693,7 @@ pub(package) struct TuBufs {
 
 extend TuBufs {
     pub(package) fn new(n: usize) TuBufs {
-        let mut t = TuBufs {
-            bufs: Vector::<String>::new(),
-            chunk_mod: Vector::<u64>::new(),
-            chunk_own: Vector::<ModuleId>::new(),
-            chunk_off: Vector::<u64>::new(),
-            chunk_end: Vector::<u64>::new(),
-            n: n,
-            lo: 0,
-        };
+        let mut t = TuBufs { n: n };
         t.bufs.resize_default(n + 1);
         return t;
     }
@@ -1768,25 +1756,8 @@ struct SeedAcc {
 }
 
 extend SeedAcc {
-    fn new(ch: TuBufs) SeedAcc {
-        return SeedAcc {
-            ch: ch,
-            protos: String::new(),
-            env_names: Vector::<u64>::new(),
-            env_bodies: Vector::<String>::new(),
-            env_own: Vector::<ModuleId>::new(),
-            have_main: false,
-            main_mod: 0,
-            main_argv: false,
-            seeds: 0,
-            seed_skip: 0,
-            clos_ok: 0,
-            clos_skip: 0,
-            inst_ok: 0,
-            inst_skip: 0,
-            glue_ok: 0,
-            glue_skip: 0,
-        };
+    const fn new(ch: TuBufs) SeedAcc {
+        return SeedAcc { ch: ch };
     }
 
     /// Move environment structs `a..b` of `o` to the end of this pass's.
@@ -1918,51 +1889,7 @@ pub(package) struct CemitOut {
 extend CemitOut {
     /// Empty output buffers for a package of `n` modules.
     pub(package) fn new(n: usize) CemitOut {
-        let mut o = CemitOut {
-            fwd_h: String::new(),
-            defs_h: Vector::<String>::new(),
-            defs_stem: Vector::<String>::new(),
-            defs_own: Vector::<ModuleId>::new(),
-            protos_h: Vector::<String>::new(),
-            tu_incs: Vector::<String>::new(),
-            tus: Vector::<String>::new(),
-            tu_chunks: Vector::<Vector<u32>>::new(),
-            tu_heads: Vector::<Vector<String>>::new(),
-            unit: Vector::<u8>::new(),
-            tu_tail: Vector::<String>::new(),
-            ck_off: Vector::<u32>::new(),
-            ck_end: Vector::<u32>::new(),
-            ck_shard: Vector::<u8>::new(),
-            inst_c: String::new(),
-            inst_incs: Vector::<String>::new(),
-            tu_x: Vector::<bool>::new(),
-            inst_x: Vector::<bool>::new(),
-            reg_x: false,
-            inst_chunks: Vector::<Vector<u32>>::new(),
-            inst_heads: Vector::<Vector<String>>::new(),
-            registry_c: String::new(),
-            reg_inputs: String::new(),
-            zst: Vector::<u64>::new(),
-            have_main: false,
-            main_mod: 0,
-            main_argv: false,
-            skips: 0,
-            len_faults: false,
-            refused: Vector::<cbe::Refusal>::new(),
-            edges: Vector::<u64>::new(),
-            tuc_ok: false,
-            tuc_path: String::new(),
-            tuc_keys: Vector::<u64>::new(),
-            tuc_hit: Vector::<bool>::new(),
-            nat_rec: Map::<String, u64>::new(),
-            pr: prb::Probe::new(false, false),
-            lir: None,
-            tuc: None,
-            held: Vector::<Option<lhold::Rec>>::new(),
-            asm_has: Vector::<bool>::new(),
-            asm_text: Vector::<String>::new(),
-            ct_obj: Vector::<u8>::new(),
-        };
+        let mut o = CemitOut { pr: prb::Probe::new(false, false), lir: None, tuc: None };
         o.protos_h.resize_default(n);
         o.tu_incs.resize_default(n);
         o.tus.resize_default(n);
@@ -2529,11 +2456,7 @@ fn cemit_layout_asserts(
     for i in 0..decls.len() {
         let nid = decls[i];
         let nk = unsafe (&*p.module_ast_const(m)).at_const(nid).kind;
-        let tkind = if nk == NodeKind::NODE_ENUM {
-            TypeKind::TYPE_ENUM
-        } else {
-            TypeKind::TYPE_STRUCT
-        };
+        let tkind = pick(nk == NodeKind::NODE_ENUM, TypeKind::TYPE_ENUM, TypeKind::TYPE_STRUCT);
         let t = p.modules[m as usize].ast.get_mut().intern_type(
             Ty { kind: tkind, module: m, as_data: TyAs { decl: nid } },
         );
@@ -3408,30 +3331,7 @@ struct CapMark {
 }
 
 const fn cap_zero() CapMark {
-    return CapMark {
-        env: 0,
-        stat: 0,
-        glue: 0,
-        ext: 0,
-        dyd: 0,
-        dyt: 0,
-        blk: 0,
-        sent: 0,
-        ti: 0,
-        aux: 0,
-        dem: 0,
-        agg: 0,
-        dynr: 0,
-        wrap: 0,
-        pack: 0,
-        chunks: 0,
-        bodies: 0,
-        protos: 0,
-        envn: 0,
-        dclo: 0,
-        hedge: 0,
-        fndem: 0,
-    };
+    return CapMark {};
 }
 
 extend SeedShard {
@@ -3446,20 +3346,7 @@ extend SeedShard {
         ctx: i64,
         pred: *const Set<u64>,
     ) SeedShard {
-        let mut sh = SeedShard {
-            cem: cbe::CEmit::new_like(proto),
-            acc: SeedAcc::new(ch),
-            used: used,
-            dmarks: Vector::<CapMark>::new(),
-            douts: Vector::<u8>::new(),
-            derrs: Vector::<str<'static>>::new(),
-            dvix: Vector::<u64>::new(),
-            dvkeys: Vector::<u64>::new(),
-            dvars: Vector::<irl::Lowerer>::new(),
-            dclo_keys: Vector::<u64>::new(),
-            dclo: Vector::<irl::Lowerer>::new(),
-            deps: Vector::<u64>::new(),
-        };
+        let mut sh = SeedShard { cem: cbe::CEmit::new_like(proto), acc: SeedAcc::new(ch), used: used };
         sh.cem.mg.fn_pred = pred;
         if used {
             sh.cem.collect_demand = true;
@@ -4619,14 +4506,8 @@ const fn cap_pe(rows: &Vector<u32>, a: u32) u32 {
     return rows[a as usize - 1];
 }
 
-fn empty_stat_ref() cbe::StatRef {
-    return cbe::StatRef {
-        em: 0,
-        def: DefId { module: 0, node: NODE_NONE },
-        sym: String::new(),
-        ty: TYPE_NONE,
-        args: Vector::<mbe::MSub>::new(),
-    };
+const fn empty_stat_ref() cbe::StatRef {
+    return cbe::StatRef { def: DefId { module: 0, node: NODE_NONE }, ty: TYPE_NONE };
 }
 
 fn merge_str_seg(
@@ -4791,16 +4672,7 @@ fn cemit_seed_merge_range(cem: &mut cbe::CEmit, o: &mut SeedShard, a: &CapMark, 
             }
             cem.demand_seen.insert(dk);
         }
-        let d = replace(
-            sc.demand.index_mut(i),
-            cbe::Demand {
-                def: DefId { module: 0, node: NODE_NONE },
-                sym: String::new(),
-                dk: 0,
-                subs: Vector::<mbe::MSub>::new(),
-                sfx: String::new(),
-            },
-        );
+        let d = replace(sc.demand.index_mut(i), cbe::Demand { def: DefId { module: 0, node: NODE_NONE } });
         cem.demand.push(d);
     }
     cem.mg.sh_merge_range(&mut sc.mg, a.agg as usize, b.agg as usize, a.dynr as usize, b.dynr as usize);
@@ -6305,11 +6177,7 @@ pub(package) fn cemit_package(
                     if a9.ext(nid9).aggregate.generics.len != 0 || !tags9.contains(&nid9) {
                         continue;
                     }
-                    let tk9 = if nk9 == NodeKind::NODE_ENUM {
-                        TypeKind::TYPE_ENUM
-                    } else {
-                        TypeKind::TYPE_STRUCT
-                    };
+                    let tk9 = pick(nk9 == NodeKind::NODE_ENUM, TypeKind::TYPE_ENUM, TypeKind::TYPE_STRUCT);
                     let tt9 = a9.intern_type(Ty { kind: tk9, module: m9 as ModuleId, as_data: TyAs { decl: nid9 } });
                     if rty9 == TYPE_NONE {
                         rty9 = a9.intern_type(
@@ -7903,13 +7771,7 @@ fn cemit_simd_entries(
         cem.stat_seen.insert(k);
         let sr = replace(
             sc.stat_items.index_mut(j),
-            cbe::StatRef {
-                em: 0,
-                def: DefId { module: 0, node: NODE_NONE },
-                sym: String::new(),
-                ty: TYPE_NONE,
-                args: Vector::<mbe::MSub>::new(),
-            },
+            cbe::StatRef { def: DefId { module: 0, node: NODE_NONE }, ty: TYPE_NONE },
         );
         cem.stat_items.push(sr);
         cem.stat_decls.push_str(
@@ -8142,15 +8004,7 @@ fn cemit_extern_includes(
                     }
                 }
                 if x == hdrs.len() {
-                    hdrs.push(
-                        XHdr {
-                            line: gline,
-                            defs: String::new(),
-                            names: Vector::<String>::new(),
-                            checks: String::new(),
-                            pre: Vector::<u32>::new(),
-                        },
-                    );
+                    hdrs.push(XHdr { line: gline });
                 }
                 let h = hdrs.index_mut(x);
                 // First-seen indices; the order below keeps the earlier ones.
@@ -9116,28 +8970,32 @@ fn cemit_assemble(
     // the planner's closure never reached): replay each recorded spelling under its env; the
     // name-keyed state map skips everything already defined. em's own list GROWS while
     // replaying (a replayed body's field types record deeper instances); follow it.
-    for ri9 in 0..cem.mg.agg_reqs.len() {
-        let pm9 = cem.mg.agg_reqs.at(ri9).pm;
-        let it9 = cem.mg.agg_reqs.at(ri9).it;
-        let ns9 = cem.mg.agg_reqs.at(ri9).subs.len();
-        for si9 in 0..ns9 {
-            em.mg.push_msub(*cem.mg.agg_reqs.at(ri9).subs.at(si9));
+    for src_em in [false, true] {
+        let mut ri: usize = 0;
+        while ri < if src_em {
+            em.mg.agg_reqs.len()
+        } else {
+            cem.mg.agg_reqs.len()
+        } {
+            let (pm, it, ns) = if src_em {
+                let r = em.mg.agg_reqs.at(ri);
+                (r.pm, r.it, r.subs.len())
+            } else {
+                let r = cem.mg.agg_reqs.at(ri);
+                (r.pm, r.it, r.subs.len())
+            };
+            for si in 0..ns {
+                let sb = if src_em {
+                    *em.mg.agg_reqs.at(ri).subs.at(si)
+                } else {
+                    *cem.mg.agg_reqs.at(ri).subs.at(si)
+                };
+                em.mg.push_msub(sb);
+            }
+            let _ = em.emit_agg_inst(pm, it);
+            em.mg.pop_subs(ns);
+            ri += 1;
         }
-        let _ = em.emit_agg_inst(pm9, it9);
-        em.mg.pop_subs(ns9);
-    }
-    let mut ri8: usize = 0;
-    while ri8 < em.mg.agg_reqs.len() {
-        let pm8 = em.mg.agg_reqs.at(ri8).pm;
-        let it8 = em.mg.agg_reqs.at(ri8).it;
-        let ns8 = em.mg.agg_reqs.at(ri8).subs.len();
-        for si8 in 0..ns8 {
-            let sb8 = *em.mg.agg_reqs.at(ri8).subs.at(si8);
-            em.mg.push_msub(sb8);
-        }
-        let _ = em.emit_agg_inst(pm8, it8);
-        em.mg.pop_subs(ns8);
-        ri8 += 1;
     }
     o.skips += em.refused;
     // Definition headers: one per aggregate, closure environment and payload-less enum, em's
@@ -9947,20 +9805,10 @@ extend FwdDecls {
     fn new() FwdDecls {
         let mut filt = Vector::<u64>::new();
         filt.resize_default(1024);
-        return FwdDecls {
-            seg: Segs::new(),
-            home: Vector::<u32>::new(),
-            always: Vector::<bool>::new(),
-            keys: Map::<u64, u32>::new(),
-            filt: filt,
-            stamp: Vector::<u32>::new(),
-            hits: Vector::<u32>::new(),
-            serial: 0,
-        };
+        return FwdDecls { seg: Segs::new(), filt: filt };
     }
 
-    /// Record declaration `text` of `name` homed in `home`; false when `name` already has one.
-    fn add(self: &mut Self, name: str, text: str, home: u32) bool {
+    fn add_in(self: &mut Self, name: str, text: str, home: u32, always: bool) bool {
         let h = nkey(fnv(name));
         if self.keys.contains_key(&h) {
             return false;
@@ -9968,30 +9816,28 @@ extend FwdDecls {
         self.keys.insert(h, self.seg.end.len() as u32);
         let w = (h & 0xFFFF) as usize / 64;
         self.filt.set(w, self.filt[w] | 1u64 << (h & 63));
-        self.seg.txt.push_str(text);
-        self.seg.close(0);
+        if always {
+            self.seg.push_empty(0);
+        } else {
+            self.seg.txt.push_str(text);
+            self.seg.close(0);
+        }
         self.home.push(home);
-        self.always.push(false);
+        self.always.push(always);
         self.stamp.push(0);
         return true;
+    }
+
+    /// Record declaration `text` of `name` homed in `home`; false when `name` already has one.
+    fn add(self: &mut Self, name: str, text: str, home: u32) bool {
+        return self.add_in(name, text, home, false);
     }
 
     /// Record alias token `name` of the scoped extern header of definition header `home`
     /// (`mbe::x_alias`): a file that spells it includes that header (`scan`). False when `name`
     /// already has a declaration.
     fn add_header(self: &mut Self, name: str, home: u32) bool {
-        let h = nkey(fnv(name));
-        if self.keys.contains_key(&h) {
-            return false;
-        }
-        self.keys.insert(h, self.seg.end.len() as u32);
-        let w = (h & 0xFFFF) as usize / 64;
-        self.filt.set(w, self.filt[w] | 1u64 << (h & 63));
-        self.seg.push_empty(0);
-        self.home.push(home);
-        self.always.push(true);
-        self.stamp.push(0);
-        return true;
+        return self.add_in(name, "", home, true);
     }
 
     // Whether a file whose included definition headers are marked in `inc` (and that is itself
@@ -10121,16 +9967,8 @@ struct DefSet {
 }
 
 extend DefSet {
-    fn new() DefSet {
-        return DefSet {
-            name: Segs::new(),
-            body: Segs::new(),
-            key: Vector::<u64>::new(),
-            idx: Map::<u64, u32>::new(),
-            stem: Vector::<String>::new(),
-            rank: Vector::<u32>::new(),
-            order: Vector::<u32>::new(),
-        };
+    const fn new() DefSet {
+        return DefSet { name: Segs::new(), body: Segs::new() };
     }
 
     /// Add the definition `body` of C name `nm` owned by `own`; its index.
@@ -10393,13 +10231,7 @@ extend XDecls {
     fn new() XDecls {
         let mut filt = Vector::<u64>::new();
         filt.resize_default(1024);
-        return XDecls {
-            seg: Segs::new(),
-            tdef: Vector::<bool>::new(),
-            hdr: Vector::<u32>::new(),
-            keys: Map::<u64, u32>::new(),
-            filt: filt,
-        };
+        return XDecls { seg: Segs::new(), filt: filt };
     }
 
     // Record alias token `name` of the scoped extern header of definition header `d`: a unit that
@@ -10981,19 +10813,13 @@ struct Segs {
 }
 
 extend Segs {
-    fn new() Segs {
+    const fn new() Segs {
         return Segs::keeping(true);
     }
 
     // `new`, the text kept when `keep`.
-    fn keeping(keep: bool) Segs {
-        return Segs {
-            txt: String::new(),
-            own: Vector::<ModuleId>::new(),
-            end: Vector::<u32>::new(),
-            keep: keep,
-            base: 0,
-        };
+    const fn keeping(keep: bool) Segs {
+        return Segs { keep: keep };
     }
 
     // Close the text appended since the last entry as one entry owned by `own` (none when empty).
@@ -11977,7 +11803,6 @@ fn native_header_facts(p: &mut loader::Package) {
             arch: p.arch,
             sysroot: &sysroot,
             flags: &flags,
-            env: null,
             pre: hincs.at(k),
             names: names.at(k),
             fnames: fnames.at(k),
@@ -11985,20 +11810,6 @@ fn native_header_facts(p: &mut loader::Package) {
             anames: anames.at(k),
             snames: snames.at(k),
             k: k as u32,
-            key: 0,
-            vals: Vector::<i64>::new(),
-            oks: Vector::<bool>::new(),
-            objs: Vector::<String>::new(),
-            sts: Vector::<bool>::new(),
-            cls: Vector::<u8>::new(),
-            lays: Vector::<String>::new(),
-            szs: Vector::<u64>::new(),
-            afacts: Vector::<String>::new(),
-            shapes: Vector::<String>::new(),
-            sigs: Vector::<String>::new(),
-            read: Vector::<String>::new(),
-            ok: false,
-            hit: false,
         };
         t.key = hf_key(&t);
         t.hit = hf_find(old, &mut t);
@@ -12144,11 +11955,7 @@ fn check_type(p: &mut loader::Package, key: u64, exact: bool, want: u64, got: u6
     let name = a.at_const(a.at_const(sid).as_data.type_alias.name).as_data.name.text;
     let src = p.modules[m].source.as_str();
     let tn = src.slice(name.start as usize, name.end as usize);
-    let what = if exact {
-        "@layout"
-    } else {
-        "@value"
-    };
+    let what = pick(exact, "@layout", "@value");
     let mut msg = format(
         "'{}' must have {} bytes aligned to {}{} in C ('{}'), ",
         tn,
@@ -14932,11 +14739,7 @@ fn report_refusals(p: &loader::Package, rs: &mut Vector<cbe::Refusal>, depth: bo
         } else {
             format("internal: the C backend cannot emit this body ({})", r.why)
         };
-        let code = if depth {
-            dc::INSTANCE_DEPTH_LIMIT
-        } else {
-            dc::BACKEND_REFUSAL
-        };
+        let code = pick(depth, dc::INSTANCE_DEPTH_LIMIT, dc::BACKEND_REFUSAL);
         let mut errs = diag::Errors::new();
         errs.emit(code, r.start, r.end - r.start, msg);
         errs.finalize(&p.modules[r.m as usize].source, &p.modules[r.m as usize].file);
@@ -15169,13 +14972,7 @@ fn lint_item_candidate(a: *const Ast, iid: NodeId, in_iface_extend: bool, pub_to
 // any other kind.
 const fn lint_item_name(a: *const Ast, iid: NodeId) NodeId {
     let it = unsafe (*a).at_const(iid);
-    if it.kind == NodeKind::NODE_FUNCTION {
-        return unsafe (*a).ext_name(iid);
-    }
-    if it.kind == NodeKind::NODE_STRUCT || it.kind == NodeKind::NODE_ENUM {
-        return unsafe (*a).ext_name(iid);
-    }
-    if it.kind == NodeKind::NODE_INTERFACE {
+    if it.kind == NodeKind::NODE_FUNCTION || it.kind == NodeKind::NODE_STRUCT || it.kind == NodeKind::NODE_ENUM || it.kind == NodeKind::NODE_INTERFACE {
         return unsafe (*a).ext_name(iid);
     }
     if it.kind == NodeKind::NODE_TYPE_ALIAS {
@@ -16377,28 +16174,12 @@ fn prove_cached(
     }
     let mut held = Vector::<bool>::with_capacity(n);
     held.resize_default(n);
-    // The proofs lower the contracts of interfaces' methods, evaluate named constants (`local_val`) and,
-    // for `@prove_exhaustive` functions, the evaluator lowers their callees: the types they touch are
-    // no use by the program (as the always-panics probes' are), and several workers use the evaluator
-    // under the stage locks.
-    let locks = p.jobs != 1;
-    let mut marks = Vector::<u64>::with_capacity(n);
-    for m in 0..n {
-        marks.push(p.modules[m].ast.get_ref().used_mark());
-    }
-    if locks {
-        set_stage_locks(p, true);
-    }
     let mut fresh = Vector::<u64>::new();
     let mut walked = Vector::<Vector<u64>>::new();
     let mut warned: u32 = 0;
     let mut pl = loader::ProofLint { spent: 0, hints: Vector::<loader::ProofHint>::new() };
-    let ok = prv::check_kept(p, keep, comp, &skip, &mut held, &mut fresh, &mut walked, &mut warned, &mut pl);
-    if locks {
-        set_stage_locks(p, false);
-    }
+    let ok = run_prove_kept(p, keep, comp, &skip, &mut held, &mut fresh, &mut walked, &mut warned, &mut pl);
     for m in 0..n {
-        p.modules[m].ast.get_mut().used_rollback(marks[m]);
         if !skip[m] && m < walked.len() {
             // Its own bodies count by its source (the key).
             let mut own = Vector::<u64>::new();
@@ -16787,6 +16568,37 @@ pub(package) fn check_package(p: &mut loader::Package, target: i32) bool {
     return p.ok;
 }
 
+// Run `prv::check_kept` under stage locks while rolling back AST usage marks afterward.
+fn run_prove_kept(
+    p: &mut loader::Package,
+    keep: &irl::Keep,
+    comp: &Vector<u32>,
+    skip: &Vector<bool>,
+    held: &mut Vector<bool>,
+    facts: &mut Vector<u64>,
+    walked: &mut Vector<Vector<u64>>,
+    warned: &mut u32,
+    pl: &mut loader::ProofLint,
+) bool {
+    let n = p.modules.len();
+    let locks = p.jobs != 1;
+    let mut marks = Vector::<u64>::with_capacity(n);
+    for m in 0..n {
+        marks.push(p.modules[m].ast.get_ref().used_mark());
+    }
+    if locks {
+        set_stage_locks(p, true);
+    }
+    let ok = prv::check_kept(p, keep, comp, skip, held, facts, walked, warned, pl);
+    if locks {
+        set_stage_locks(p, false);
+    }
+    for m in 0..n {
+        p.modules[m].ast.get_mut().used_rollback(marks[m]);
+    }
+    return ok;
+}
+
 // `lint --proofs`: the prover over the kept bodies of the reported modules, its failures errors and its
 // costly proofs warnings (`prv::check_kept`).
 fn lint_proofs(p: &mut loader::Package, keep: &irl::Keep, comp: &Vector<u32>, only_mod: i32) {
@@ -16800,27 +16612,11 @@ fn lint_proofs(p: &mut loader::Package, keep: &irl::Keep, comp: &Vector<u32>, on
     }
     let mut held = Vector::<bool>::with_capacity(n);
     held.resize_default(n);
-    // As in a build (`prove_cached`): the types the proofs touch are no use by the program, and several
-    // workers use the evaluator under the stage locks.
-    let locks = p.jobs != 1;
-    let mut marks = Vector::<u64>::with_capacity(n);
-    for m in 0..n {
-        marks.push(p.modules[m].ast.get_ref().used_mark());
-    }
-    if locks {
-        set_stage_locks(p, true);
-    }
     let mut facts = Vector::<u64>::new();
     let mut walked = Vector::<Vector<u64>>::new();
     let mut warned: u32 = 0;
     let mut pl = loader::ProofLint { spent: 0, hints: Vector::<loader::ProofHint>::new() };
-    let ok = prv::check_kept(p, keep, comp, &skip, &mut held, &mut facts, &mut walked, &mut warned, &mut pl);
-    if locks {
-        set_stage_locks(p, false);
-    }
-    for m in 0..n {
-        p.modules[m].ast.get_mut().used_rollback(marks[m]);
-    }
+    let ok = run_prove_kept(p, keep, comp, &skip, &mut held, &mut facts, &mut walked, &mut warned, &mut pl);
     p.ok = ok && p.ok;
     p.lint_warnings = p.lint_warnings + warned;
     p.proof_lint = pl;
@@ -16843,11 +16639,7 @@ pub(package) fn lint_package(
     let n = p.modules.len();
     for i in 0..n {
         let sel = lint_reported(p, i, lint_mod as i32);
-        let fx = if sel {
-            fixes
-        } else {
-            null
-        };
+        let fx = pick(sel, fixes, null);
         let ok = resolve_module(p, i, sel, fx);
         p.ok = ok && p.ok;
     }
@@ -17754,11 +17546,7 @@ pub(package) fn run_package(
         return pick(err, 1, 0);
     }
     // A failed emission leaves instances out: the C compiler must not see the units that call them.
-    let osink = if !err {
-        sink
-    } else {
-        null
-    };
+    let osink = pick(!err, sink, null);
     // With a sink, the tree is the one a build compiles incrementally: a failed emission leaves its
     // files as the last successful one wrote them, so no unchanged-looking file carries this build's
     // mtime.
@@ -18036,75 +17824,64 @@ pub(package) fn run_package(
         for _k in 0..npk {
             packs.push(String::new());
         }
-        for k in 0..lm.len() {
-            let t = lm[k] as usize;
-            let nsh = co.tu_heads.at(t).len();
-            sg.fill(&co.ck_shard, co.tu_chunks.at(t), nsh);
-            for x in 0..nsh {
-                let mut stem = String::from_str(&p.modules[t].path);
-                if x != 0 {
-                    stem.push_str("__p");
-                    stem.push_u64(x as u64);
-                }
-                let tail = if x == 0 {
-                    co.tu_tail.at(t).as_str()
+        for is_inst in [false, true] {
+            let list = if is_inst {
+                &iq
+            } else {
+                &lm
+            };
+            let kind = pick(is_inst, "i", "c");
+            for k in 0..list.len() {
+                let t = list[k] as usize;
+                let nsh = if is_inst {
+                    co.inst_heads.at(t).len()
                 } else {
-                    ""
+                    co.tu_heads.at(t).len()
                 };
-                if !shard_text(&co, t, x as u8, false, tail, &sg, &mut sbody) {
-                    continue;
-                }
-                let mut cp = build_out_path(root, &stem, ".c");
-                if publish_out(osink, &mut co.pr, &mut cp, &sbody, pick(tu_pk[t] != 0, 0, 1)) {
-                    man_line(
-                        &mut man,
-                        "c",
-                        root,
-                        &cp,
-                        out_hash(&sbody),
-                        t as u32,
-                        x as u32,
-                        co.tu_incs.at(t).as_str(),
-                        "",
-                    );
-                    pack_join(&mut packs, &mut members, root, &cp, tu_pk[t]);
-                    keep.push(cp);
+                sg.fill(
+                    &co.ck_shard,
+                    if is_inst {
+                        co.inst_chunks.at(t)
+                    } else {
+                        co.tu_chunks.at(t)
+                    },
+                    nsh,
+                );
+                let pk = if is_inst {
+                    in_pk[t]
                 } else {
-                    err = true;
-                }
-            }
-        }
-        for qi in 0..iq.len() {
-            let q = iq[qi] as usize;
-            let nsh = co.inst_heads.at(q).len();
-            sg.fill(&co.ck_shard, co.inst_chunks.at(q), nsh);
-            for x in 0..nsh {
-                let mut stem = String::from_str(&p.modules[q].path);
-                stem.push_str("__inst");
-                if x != 0 {
-                    stem.push_str("__p");
-                    stem.push_u64(x as u64);
-                }
-                if !shard_text(&co, q, x as u8, true, "", &sg, &mut sbody) {
-                    continue;
-                }
-                let mut cp = build_out_path(root, &stem, ".c");
-                if publish_out(osink, &mut co.pr, &mut cp, &sbody, pick(in_pk[q] != 0, 0, 1)) {
-                    man_line(
-                        &mut man,
-                        "i",
-                        root,
-                        &cp,
-                        out_hash(&sbody),
-                        q as u32,
-                        x as u32,
-                        co.inst_incs.at(q).as_str(),
-                        "",
-                    );
-                    pack_join(&mut packs, &mut members, root, &cp, in_pk[q]);
-                    keep.push(cp);
+                    tu_pk[t]
+                };
+                let incs = if is_inst {
+                    co.inst_incs.at(t).as_str()
                 } else {
-                    err = true;
+                    co.tu_incs.at(t).as_str()
+                };
+                for x in 0..nsh {
+                    let mut stem = String::from_str(&p.modules[t].path);
+                    if is_inst {
+                        stem.push_str("__inst");
+                    }
+                    if x != 0 {
+                        stem.push_str("__p");
+                        stem.push_u64(x as u64);
+                    }
+                    let tail = if !is_inst && x == 0 {
+                        co.tu_tail.at(t).as_str()
+                    } else {
+                        ""
+                    };
+                    if !shard_text(&co, t, x as u8, is_inst, tail, &sg, &mut sbody) {
+                        continue;
+                    }
+                    let mut cp = build_out_path(root, &stem, ".c");
+                    if publish_out(osink, &mut co.pr, &mut cp, &sbody, pick(pk != 0, 0, 1)) {
+                        man_line(&mut man, kind, root, &cp, out_hash(&sbody), t as u32, x as u32, incs, "");
+                        pack_join(&mut packs, &mut members, root, &cp, pk);
+                        keep.push(cp);
+                    } else {
+                        err = true;
+                    }
                 }
             }
         }
@@ -18416,11 +18193,7 @@ const fn ctor_section(p: &loader::Package) str<'static> {
 // constructor that registers it, as the C registry has them.
 fn native_registry(p: &loader::Package, zst: &Vector<u64>, roots: str, out: &mut Vector<u8>) bool {
     let ptr = lay::target_for(p.arch).ptr as u32;
-    let int = if ptr == 4 {
-        "i32"
-    } else {
-        "i64"
-    };
+    let int = pick(ptr == 4, "i32", "i64");
     let al: u32 = if ptr == 4 {
         2
     } else {

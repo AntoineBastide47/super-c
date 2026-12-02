@@ -7,6 +7,7 @@
 // reducible CFG.
 import ast::ast as ast;
 import lir::ir as *;
+import lir::ir as ir;
 import ir::core as core;
 import lir::print as lprint;
 
@@ -290,238 +291,12 @@ extend Verifier {
         let tb = self.vty(b, t.b);
         let tc = self.vty(b, t.c);
         let op = t.op;
-        if op == O_ICONST {
-            return self.need(
-                name,
-                b,
-                i,
-                (is_int(t.ty) && t.ty != T_I128 || t.ty == T_PTR) && fits(t),
-                "an integer constant of up to 64 bits",
-            );
-        }
-        if op == O_FCONST {
-            return self.need(name, b, i, is_float(t.ty) && (t.ty == T_F64 || t.b == 0), "a float constant");
-        }
-        if op == O_WCONST {
-            let words = (type_bytes(t.ty, p.ptr_bytes) + 7) / 8;
-            return self.need(
-                name,
-                b,
-                i,
-                (t.ty == T_I128 || is_vec(t.ty)) && t.b == words && t.a as u64 + t.b as u64 <= b.words.len() as u64,
-                "a wide constant of its type's words",
-            );
-        }
-        if op == O_SYMADDR {
-            return self.need(name, b, i, t.ty == T_PTR && t.a as usize < b.syms.len(), "the address of a body symbol");
-        }
         if op == O_SLOTADDR {
             if t.ty != T_PTR || t.a as usize >= b.slots.len() {
                 return self.fail_at(name, b, i, "the address of a slot");
             }
             self.slot_base[i as usize] = t.a as u64 + 1 << 32;
             return true;
-        }
-        if op >= O_ADD && op <= O_ASHR {
-            return self.need(
-                name,
-                b,
-                i,
-                int_like(t.ty) && ta == t.ty && tb == t.ty && (t.aux == 0 || op == O_LSHR && t.aux == SH_EXACT),
-                "two integer operands of the result's type (an exact flag on a logical right shift only)",
-            );
-        }
-        if op == O_NEG || op == O_NOT {
-            return self.need(name, b, i, int_like(t.ty) && ta == t.ty, "an integer operand of the result's type");
-        }
-        if op == O_SPLAT {
-            return self.need(
-                name,
-                b,
-                i,
-                is_vec(t.ty) && ta == lane_type(t.ty),
-                "a vector of the operand's type in each lane",
-            );
-        }
-        if op == O_VCMP {
-            return self.need(
-                name,
-                b,
-                i,
-                is_vec(ta) && tb == ta && t.ty == mask_type(ta) && vcmp_ok(t.aux, lane_type(ta)),
-                "two vector operands of one type, a condition of their lanes and a mask result",
-            );
-        }
-        if op == O_VUNZIP || op == O_VZIPLO || op == O_VZIPHI {
-            return self.need(
-                name,
-                b,
-                i,
-                is_vec(t.ty) && ta == t.ty && tb == t.ty && (t.aux == 0 || op == O_VUNZIP && t.aux == 1),
-                "two vectors of the result's type",
-            );
-        }
-        if op == O_VSUMW {
-            return self.need(
-                name,
-                b,
-                i,
-                is_vec(t.ty) && is_int(lane_type(t.ty)) && ta == t.ty && is_vec(tb) && is_int(lane_type(tb)) && type_bytes(
-                    tb,
-                    8,
-                ) == type_bytes(t.ty, 8) && lanes(tb) > lanes(t.ty),
-                "an integer vector of the result's type and one of its bytes in narrower lanes",
-            );
-        }
-        if op == O_VDOT {
-            let tc = b.type_of(t.c);
-            return self.need(
-                name,
-                b,
-                i,
-                is_vec(t.ty) && is_int(lane_type(t.ty)) && ta == t.ty && is_vec(tb) && is_int(lane_type(tb)) && tc == tb && type_bytes(
-                    tb,
-                    8,
-                ) == type_bytes(t.ty, 8) && lanes(tb) > lanes(t.ty) && (t.aux & ~DOT_SIGNED) == 0,
-                "an integer vector of the result's type and two of its bytes in narrower lanes",
-            );
-        }
-        if op == O_VMULW {
-            let h = (t.aux & MULW_HIGH) != 0;
-            return self.need(
-                name,
-                b,
-                i,
-                is_vec(t.ty) && is_int(lane_type(t.ty)) && type_bytes(lane_type(t.ty), 8) >= 2 && is_vec(ta) && is_int(
-                    lane_type(ta),
-                ) && tb == ta && 2 * type_bytes(lane_type(ta), 8) == type_bytes(lane_type(t.ty), 8) && (lanes(ta) == 2 * lanes(
-                    t.ty,
-                ) || lanes(ta) == lanes(t.ty) && !h),
-                "two integer vectors of one type, of lanes half the result's width, as many as its lanes or twice as many (with `.hi`, twice)",
-            );
-        }
-        if op == O_VEXTRACT {
-            return self.need(
-                name,
-                b,
-                i,
-                is_vec(ta) && t.ty == lane_type(ta) && t.aux as u32 < lanes(ta),
-                "a vector operand, a lane of it and its lane type",
-            );
-        }
-        if op == O_VINSERT {
-            return self.need(
-                name,
-                b,
-                i,
-                is_vec(t.ty) && ta == t.ty && tb == lane_type(t.ty) && t.aux as u32 < lanes(t.ty),
-                "a vector of the result's type, a lane of it and a scalar of its lane type",
-            );
-        }
-        if op == O_HTOF {
-            return self.need(name, b, i, t.ty == T_F32 && ta == T_I16, "an i16 operand and an f32 result");
-        }
-        if op == O_FTOH {
-            return self.need(name, b, i, t.ty == T_I16 && ta == T_F32, "an f32 operand and an i16 result");
-        }
-        if op == O_VSEL {
-            return self.need(
-                name,
-                b,
-                i,
-                is_vec(t.ty) && ta == mask_type(t.ty) && tb == t.ty && tc == t.ty,
-                "a mask and two vectors of the result's type",
-            );
-        }
-        if op == O_MULHU || op == O_MULHS {
-            return self.need(
-                name,
-                b,
-                i,
-                (is_int(t.ty) && t.ty != T_I128 || is_vec(t.ty) && is_int(lane_type(t.ty)) && type_bits(
-                    lane_type(t.ty),
-                    8,
-                ) <= 32) && ta == t.ty && tb == t.ty,
-                "two integer operands of the result's type, up to 64 bits, or vectors of lanes up to 32 bits",
-            );
-        }
-        if op == O_BITREV {
-            return self.need(
-                name,
-                b,
-                i,
-                is_int(t.ty) && t.ty != T_I128 && t.ty != T_PTR && ta == t.ty,
-                "an integer operand of the result's type, up to 8 bytes",
-            );
-        }
-        if op == O_BSWAP {
-            return self.need(
-                name,
-                b,
-                i,
-                (t.ty == T_I16 || t.ty == T_I32 || t.ty == T_I64 || t.ty == T_PTR) && ta == t.ty,
-                "an integer operand of the result's type, of 2, 4 or 8 bytes",
-            );
-        }
-        if op == O_CLZ || op == O_CTZ || op == O_POPCNT {
-            return self.need(
-                name,
-                b,
-                i,
-                is_int(t.ty) && t.ty != T_I128 && ta == t.ty && (t.aux == 0 || t.aux == CNT_NONZERO && op != O_POPCNT),
-                "an integer operand of the result's type, up to 64 bits",
-            );
-        }
-        if op == O_ADDO || op == O_SUBO || op == O_MULO {
-            return self.need(
-                name,
-                b,
-                i,
-                is_int(t.ty) && t.ty != T_I128 && ta == t.ty && tb == t.ty && t.aux <= OV_SIGNED,
-                "two integer operands of the result's type, up to 64 bits",
-            );
-        }
-        if op == O_ICMP {
-            return self.need(
-                name,
-                b,
-                i,
-                t.ty == T_I8 && (is_int(ta) || ta == T_PTR) && tb == ta && t.aux <= C_UGE,
-                "two integer or pointer operands of one type, an integer condition and an i8 result",
-            );
-        }
-        if op == O_FCMP {
-            return self.need(
-                name,
-                b,
-                i,
-                t.ty == T_I8 && is_float(ta) && tb == ta && t.aux >= C_OEQ && t.aux < C_COUNT,
-                "two float operands of one type, a float condition and an i8 result",
-            );
-        }
-        if op >= O_FADD && op <= O_FDIV {
-            return self.need(
-                name,
-                b,
-                i,
-                float_like(t.ty) && ta == t.ty && tb == t.ty,
-                "two float operands of the result's type",
-            );
-        }
-        if op == O_FNEG || op == O_FSQRT {
-            return self.need(name, b, i, float_like(t.ty) && ta == t.ty, "a float operand of the result's type");
-        }
-        if op == O_SECRET || op == O_PUBLIC {
-            return self.need(name, b, i, t.ty != T_NONE && ta == t.ty, "an operand of the result's type");
-        }
-        if op >= O_SEXT && op <= O_INTTOPTR {
-            return self.need(
-                name,
-                b,
-                i,
-                conv_ok(op, ta, t.ty, p.ptr_bytes),
-                "an operand its conversion takes to the result's type",
-            );
         }
         if op == O_PTRADD {
             let ix_ok = t.b == VNONE || (tb == T_I64 || tb == T_I32) && type_bytes(tb, p.ptr_bytes) == p.ptr_bytes && scale_of(
@@ -566,7 +341,6 @@ extend Verifier {
             let base = self.base_of(t.a);
             if base != 0 {
                 let off = ((base as u32) as i32) as i64 + (t.c as i32) as i64;
-                // The access claims no more alignment than the slot and the offset give it.
                 let al = (t.aux & 15) as u64;
                 let sal = b.slots[((base >> 32) - 1) as usize].align_log2 as u64;
                 if al > sal || (off as u64 & (1u64 << al) - 1) != 0 {
@@ -576,113 +350,14 @@ extend Verifier {
             }
             return true;
         }
-        if op == O_MEMCPY || op == O_MEMSET {
-            let src_ok = if op == O_MEMCPY {
-                tb == T_PTR
-            } else {
-                tb == T_I8
-            };
-            return self.need(
-                name,
-                b,
-                i,
-                t.ty == T_NONE && ta == T_PTR && src_ok && is_int(tc) && tc != T_I128 && t.aux <= MEM_OVERLAP,
-                "a destination pointer, a source, an integer size",
-            );
-        }
-        if op == O_ALOAD {
-            return self.need(
-                name,
-                b,
-                i,
-                ta == T_PTR && atomic_type(t.ty) && order_ok(t.aux, true, false),
-                "a pointer and a load order",
-            );
-        }
-        if op == O_ASTORE {
-            return self.need(
-                name,
-                b,
-                i,
-                t.ty == T_NONE && ta == T_PTR && atomic_type(tb) && order_ok(t.aux, false, true),
-                "a pointer, a value and a store order",
-            );
-        }
-        if op == O_ARMW {
-            return self.need(
-                name,
-                b,
-                i,
-                ta == T_PTR && atomic_type(tb) && t.ty == tb && order_ok(t.aux & 7, true, true) && t.aux >> 4 <= RMW_XOR,
-                "a pointer, an integer of the result's type, an operation and an order",
-            );
-        }
-        if op == O_ACAS {
-            let ok = (t.aux & 7) <= MO_SEQ_CST && order_ok(t.aux >> 3 & 7, true, false);
-            return self.need(
-                name,
-                b,
-                i,
-                t.ty == T_I8 && ta == T_PTR && atomic_type(tb) && tc == tb && ok,
-                "a pointer, an expected and a desired value of one type, two orders, and an i8 result",
-            );
-        }
-        if op == O_FENCE {
-            return self.need(name, b, i, t.ty == T_NONE && t.aux <= MO_SEQ_CST, "an order");
-        }
-        if op == O_SELECT {
-            return self.need(
-                name,
-                b,
-                i,
-                ta == T_I8 && tb == t.ty && tc == t.ty,
-                "an i8 condition and two values of the result's type",
-            );
-        }
         if op == O_SYS {
             return self.sys_ok(name, b, i, t, ta, tb, tc);
-        }
-        if op == O_FMA {
-            return self.need(
-                name,
-                b,
-                i,
-                is_float(t.ty) && ta == t.ty && tb == t.ty && tc == t.ty,
-                "three floats of the result's type",
-            );
-        }
-        if op == O_RETADDR {
-            return self.need(name, b, i, t.ty == T_PTR, "a pointer result");
         }
         if op == O_CALL || op == O_CALLIND {
             return self.call_ok(name, b, i);
         }
         if op == O_ASM {
             return self.asm_ok(name, b, i);
-        }
-        if op == O_VOP {
-            return self.need(
-                name,
-                b,
-                i,
-                t.a as u64 + t.b as u64 <= b.pool.len() as u64 && (t.c == VNONE || t.c as usize < b.pool.len()) && self.vop_args_ok(
-                    b,
-                    t,
-                ),
-                "operands in the pool, each a value of the body",
-            );
-        }
-        if op == O_VASTART || op == O_VAEND {
-            return self.need(name, b, i, ta == T_PTR && t.ty == T_NONE, "the address of a va_list");
-        }
-        if op == O_VAARG {
-            return self.need(
-                name,
-                b,
-                i,
-                ta == T_PTR && t.ty != T_NONE && !is_vec(t.ty),
-                "the address of a va_list and a scalar result",
-            );
         }
         if op == O_JMP {
             return self.edge_ok(name, b, i, t.a);
@@ -706,26 +381,179 @@ extend Verifier {
             }
             return true;
         }
-        if op == O_RET {
-            let ret = b.pool[b.sig as usize + 2];
-            let want = ast::pick((ret & AGG) != 0, T_NONE, ret as u8);
-            return self.need(name, b, i, ta == want && t.a == VNONE == (want == T_NONE), "the signature's result");
-        }
         if op == O_PANIC {
-            let tb = if t.b == VNONE {
-                T_I64
-            } else {
-                b.type_of(t.b)
-            };
+            let mt = ast::pick(t.b == VNONE, T_I64, tb);
             return self.need(name, b, i, t.a as usize < b.msgs.len(), "a message of the body") && self.need(
                 name,
                 b,
                 i,
-                !is_vec(tb) && !is_float(tb) && type_bits(tb, 8) <= 64 && tb != T_PTR,
+                !is_vec(mt) && !is_float(mt) && type_bits(mt, 8) <= 64 && mt != T_PTR,
                 "an integer lane mask",
             );
         }
-        return self.need(name, b, i, op == O_UNREACHABLE, "a known opcode");
+        if op >= O_ADD && op <= O_ASHR {
+            return self.need(
+                name,
+                b,
+                i,
+                int_like(t.ty) && ta == t.ty && tb == t.ty && (t.aux == 0 || op == O_LSHR && t.aux == SH_EXACT),
+                "two integer operands of the result's type (an exact flag on a logical right shift only)",
+            );
+        }
+        if op >= O_SEXT && op <= O_INTTOPTR {
+            return self.need(
+                name,
+                b,
+                i,
+                conv_ok(op, ta, t.ty, p.ptr_bytes),
+                "an operand its conversion takes to the result's type",
+            );
+        }
+        let (ok, msg): (bool, str) = switch op {
+            ir::O_ICONST => (
+                (is_int(t.ty) && t.ty != T_I128 || t.ty == T_PTR) && fits(t),
+                "an integer constant of up to 64 bits"
+            ),
+            ir::O_FCONST => (is_float(t.ty) && (t.ty == T_F64 || t.b == 0), "a float constant"),
+            ir::O_WCONST => (
+                (t.ty == T_I128 || is_vec(t.ty)) && t.b == (type_bytes(t.ty, p.ptr_bytes) + 7) / 8 && t.a as u64 + t.b as u64 <= b.words.len() as u64,
+                "a wide constant of its type's words"
+            ),
+            ir::O_SYMADDR => (t.ty == T_PTR && t.a as usize < b.syms.len(), "the address of a body symbol"),
+            ir::O_NEG | ir::O_NOT => (int_like(t.ty) && ta == t.ty, "an integer operand of the result's type"),
+            ir::O_SPLAT => (is_vec(t.ty) && ta == lane_type(t.ty), "a vector of the operand's type in each lane"),
+            ir::O_VCMP => (
+                is_vec(ta) && tb == ta && t.ty == mask_type(ta) && vcmp_ok(t.aux, lane_type(ta)),
+                "two vector operands of one type, a condition of their lanes and a mask result"
+            ),
+            ir::O_VUNZIP | ir::O_VZIPLO | ir::O_VZIPHI => (
+                is_vec(t.ty) && ta == t.ty && tb == t.ty && (t.aux == 0 || op == O_VUNZIP && t.aux == 1),
+                "two vectors of the result's type"
+            ),
+            ir::O_VSUMW => (
+                is_vec(t.ty) && is_int(lane_type(t.ty)) && ta == t.ty && is_vec(tb) && is_int(lane_type(tb)) && type_bytes(
+                    tb,
+                    8,
+                ) == type_bytes(t.ty, 8) && lanes(tb) > lanes(t.ty),
+                "an integer vector of the result's type and one of its bytes in narrower lanes"
+            ),
+            ir::O_VDOT => (
+                is_vec(t.ty) && is_int(lane_type(t.ty)) && ta == t.ty && is_vec(tb) && is_int(lane_type(tb)) && tc == tb && type_bytes(
+                    tb,
+                    8,
+                ) == type_bytes(t.ty, 8) && lanes(tb) > lanes(t.ty) && (t.aux & ~DOT_SIGNED) == 0,
+                "an integer vector of the result's type and two of its bytes in narrower lanes"
+            ),
+            ir::O_VMULW => (
+                is_vec(t.ty) && is_int(lane_type(t.ty)) && type_bytes(lane_type(t.ty), 8) >= 2 && is_vec(ta) && is_int(
+                    lane_type(ta),
+                ) && tb == ta && 2 * type_bytes(lane_type(ta), 8) == type_bytes(lane_type(t.ty), 8) && (lanes(ta) == 2 * lanes(
+                    t.ty,
+                ) || lanes(ta) == lanes(t.ty) && (t.aux & MULW_HIGH) == 0),
+                "two integer vectors of one type, of lanes half the result's width, as many as its lanes or twice as many (with `.hi`, twice)"
+            ),
+            ir::O_VEXTRACT => (
+                is_vec(ta) && t.ty == lane_type(ta) && t.aux as u32 < lanes(ta),
+                "a vector operand, a lane of it and its lane type"
+            ),
+            ir::O_VINSERT => (
+                is_vec(t.ty) && ta == t.ty && tb == lane_type(t.ty) && t.aux as u32 < lanes(t.ty),
+                "a vector of the result's type, a lane of it and a scalar of its lane type"
+            ),
+            ir::O_HTOF => (t.ty == T_F32 && ta == T_I16, "an i16 operand and an f32 result"),
+            ir::O_FTOH => (t.ty == T_I16 && ta == T_F32, "an f32 operand and an i16 result"),
+            ir::O_VSEL => (
+                is_vec(t.ty) && ta == mask_type(t.ty) && tb == t.ty && tc == t.ty,
+                "a mask and two vectors of the result's type"
+            ),
+            ir::O_MULHU | ir::O_MULHS => (
+                (is_int(t.ty) && t.ty != T_I128 || is_vec(t.ty) && is_int(lane_type(t.ty)) && type_bits(
+                    lane_type(t.ty),
+                    8,
+                ) <= 32) && ta == t.ty && tb == t.ty,
+                "two integer operands of the result's type, up to 64 bits, or vectors of lanes up to 32 bits"
+            ),
+            ir::O_BITREV => (
+                is_int(t.ty) && t.ty != T_I128 && t.ty != T_PTR && ta == t.ty,
+                "an integer operand of the result's type, up to 8 bytes"
+            ),
+            ir::O_BSWAP => (
+                (t.ty == T_I16 || t.ty == T_I32 || t.ty == T_I64 || t.ty == T_PTR) && ta == t.ty,
+                "an integer operand of the result's type, of 2, 4 or 8 bytes"
+            ),
+            ir::O_CLZ | ir::O_CTZ | ir::O_POPCNT => (
+                is_int(t.ty) && t.ty != T_I128 && ta == t.ty && (t.aux == 0 || t.aux == CNT_NONZERO && op != O_POPCNT),
+                "an integer operand of the result's type, up to 64 bits"
+            ),
+            ir::O_ADDO | ir::O_SUBO | ir::O_MULO => (
+                is_int(t.ty) && t.ty != T_I128 && ta == t.ty && tb == t.ty && t.aux <= OV_SIGNED,
+                "two integer operands of the result's type, up to 64 bits"
+            ),
+            ir::O_ICMP => (
+                t.ty == T_I8 && (is_int(ta) || ta == T_PTR) && tb == ta && t.aux <= C_UGE,
+                "two integer or pointer operands of one type, an integer condition and an i8 result"
+            ),
+            ir::O_FCMP => (
+                t.ty == T_I8 && is_float(ta) && tb == ta && t.aux >= C_OEQ && t.aux < C_COUNT,
+                "two float operands of one type, a float condition and an i8 result"
+            ),
+            ir::O_FADD | ir::O_FSUB | ir::O_FMUL | ir::O_FDIV => (
+                float_like(t.ty) && ta == t.ty && tb == t.ty,
+                "two float operands of the result's type"
+            ),
+            ir::O_FNEG | ir::O_FSQRT => (float_like(t.ty) && ta == t.ty, "a float operand of the result's type"),
+            ir::O_SECRET | ir::O_PUBLIC => (t.ty != T_NONE && ta == t.ty, "an operand of the result's type"),
+            ir::O_MEMCPY | ir::O_MEMSET => (
+                t.ty == T_NONE && ta == T_PTR && tb == ast::pick(op == O_MEMCPY, T_PTR, T_I8) && is_int(tc) && tc != T_I128 && t.aux <= MEM_OVERLAP,
+                "a destination pointer, a source, an integer size"
+            ),
+            ir::O_ALOAD => (
+                ta == T_PTR && atomic_type(t.ty) && order_ok(t.aux, true, false),
+                "a pointer and a load order"
+            ),
+            ir::O_ASTORE => (
+                t.ty == T_NONE && ta == T_PTR && atomic_type(tb) && order_ok(t.aux, false, true),
+                "a pointer, a value and a store order"
+            ),
+            ir::O_ARMW => (
+                ta == T_PTR && atomic_type(tb) && t.ty == tb && order_ok(t.aux & 7, true, true) && t.aux >> 4 <= RMW_XOR,
+                "a pointer, an integer of the result's type, an operation and an order"
+            ),
+            ir::O_ACAS => (
+                t.ty == T_I8 && ta == T_PTR && atomic_type(tb) && tc == tb && (t.aux & 7) <= MO_SEQ_CST && order_ok(
+                    t.aux >> 3 & 7,
+                    true,
+                    false,
+                ),
+                "a pointer, an expected and a desired value of one type, two orders, and an i8 result"
+            ),
+            ir::O_FENCE => (t.ty == T_NONE && t.aux <= MO_SEQ_CST, "an order"),
+            ir::O_SELECT => (
+                ta == T_I8 && tb == t.ty && tc == t.ty,
+                "an i8 condition and two values of the result's type"
+            ),
+            ir::O_FMA => (is_float(t.ty) && ta == t.ty && tb == t.ty && tc == t.ty, "three floats of the result's type"),
+            ir::O_RETADDR => (t.ty == T_PTR, "a pointer result"),
+            ir::O_VOP => (
+                t.a as u64 + t.b as u64 <= b.pool.len() as u64 && (t.c == VNONE || t.c as usize < b.pool.len()) && self.vop_args_ok(
+                    b,
+                    t,
+                ),
+                "operands in the pool, each a value of the body"
+            ),
+            ir::O_VASTART | ir::O_VAEND => (ta == T_PTR && t.ty == T_NONE, "the address of a va_list"),
+            ir::O_VAARG => (
+                ta == T_PTR && t.ty != T_NONE && !is_vec(t.ty),
+                "the address of a va_list and a scalar result"
+            ),
+            ir::O_RET => {
+                let ret = b.pool[b.sig as usize + 2];
+                let want = ast::pick((ret & AGG) != 0, T_NONE, ret as u8);
+                (ta == want && t.a == VNONE == (want == T_NONE), "the signature's result")
+            },
+            _ => (op == O_UNREACHABLE, "a known opcode"),
+        };
+        return self.need(name, b, i, ok, msg);
     }
 
     fn need(self: &mut Self, name: str, b: &Body, i: u32, ok: bool, what: str) bool {

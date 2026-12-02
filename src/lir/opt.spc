@@ -43,6 +43,58 @@ import std::spec::arith as arith;
 
 // `Opt.repl` of an instruction without a value that the rebuild drops.
 const DROPPED: u32 = 0xFFFFFFFE;
+
+// Zero-allocation iterator over every incoming edge `(pb, st, ed)` into block `k`, deduplicating
+// predecessor blocks that appear more than once in `preds`.
+struct PredEdges {
+    start: u32,
+    x: u32,
+    end: u32,
+    q: u32,
+    n: u32,
+    pb: u32,
+    ed: u32,
+    st: Inst,
+}
+
+extend PredEdges {
+    const fn new(opt: &Opt, k: u32) Self {
+        return PredEdges {
+            start: opt.pred_at[k as usize],
+            x: opt.pred_at[k as usize],
+            end: opt.pred_at[k as usize + 1],
+            pb: NONE,
+            st: Inst { op: 0, ty: 0, aux: 0, a: 0, b: 0, c: 0 },
+        };
+    }
+
+    const fn next(self: &mut Self, opt: &Opt, b: &Body, k: u32) bool {
+        // Each step advances `q` within `self.st`'s edges or `x` toward `end`.
+        loop {
+            while self.q < self.n {
+                let ed = edge_of(b, self.st, self.q);
+                self.q += 1;
+                if b.edge_target(ed) == k {
+                    self.ed = ed;
+                    return true;
+                }
+            }
+            if self.x >= self.end {
+                return false;
+            }
+            let src = opt.preds[self.x as usize];
+            let dup = self.x > self.start && opt.preds[self.x as usize - 1] == src;
+            self.x += 1;
+            if dup || b.blocks[src as usize].len == 0 {
+                continue;
+            }
+            self.pb = src;
+            self.st = term(b, src);
+            self.q = 0;
+            self.n = edge_count(self.st);
+        }
+    }
+}
 // `Opt::ret_chunks` joins at most RUN_MAX result stores before a return.
 const RUN_MAX: usize = 16;
 // `same_params` compares the parameters of loop headers of at most SAME_MAX of them.
@@ -627,231 +679,13 @@ extend JoinFact as Copy {}
 extend Opt {
     pub(package) fn new() Opt {
         return Opt {
-            succ_at: Vector::<u32>::new(),
-            succs: Vector::<u32>::new(),
-            pred_at: Vector::<u32>::new(),
-            sl_at: Vector::<u64>::new(),
-            sl_in: Vector::<u64>::new(),
-            sl_bout: Vector::<u64>::new(),
-            sl_bgen: Vector::<u64>::new(),
-            sl_work: Vector::<u32>::new(),
-            sl_queued: Vector::<bool>::new(),
-            preds: Vector::<u32>::new(),
-            edges: Vector::<u32>::new(),
-            rpo: Vector::<u32>::new(),
-            order: Vector::<u32>::new(),
-            idom: Vector::<u32>::new(),
-            kid_at: Vector::<u32>::new(),
-            kids: Vector::<u32>::new(),
-            dpre: Vector::<u32>::new(),
-            dpost: Vector::<u32>::new(),
-            inner: Vector::<u32>::new(),
-            lparent: Vector::<u32>::new(),
-            preh: Vector::<u32>::new(),
-            writes: Vector::<u64>::new(),
-            icls: Vector::<u8>::new(),
-            pcls: Vector::<u8>::new(),
-            csite: Vector::<u32>::new(),
-            croot: Vector::<u32>::new(),
-            sgroup: Vector::<u32>::new(),
-            cgroup: Vector::<u32>::new(),
-            cbase: Vector::<u8>::new(),
-            sroot: Vector::<Value>::new(),
-            smulti: Vector::<bool>::new(),
-            site_cls: Vector::<u64>::new(),
-            imem: Vector::<u64>::new(),
-            sbits: 0,
-            fbits: 0,
-            obits: 0,
-            cnext: 0,
-            fcall: Vector::<u32>::new(),
-            sclass: Vector::<u32>::new(),
-            sloop: Vector::<bool>::new(),
-            oparam: Vector::<u32>::new(),
-            ooff: Vector::<u32>::new(),
-            oload: Vector::<u32>::new(),
-            okeys: Vector::<u64>::new(),
-            sroots: Vector::<u64>::new(),
-            oder: Vector::<u32>::new(),
-            ooffs: Vector::<i64>::new(),
-            ipin: Vector::<bool>::new(),
-            ppin: Vector::<bool>::new(),
-            cf_work: Vector::<u32>::new(),
-            acls: Vector::<u8>::new(),
-            aobj: Vector::<u32>::new(),
-            frz: Vector::<bool>::new(),
-            frz_ptr: Vector::<bool>::new(),
-            mark: Vector::<u32>::new(),
-            hdr: Vector::<bool>::new(),
-            preader: Vector::<u32>::new(),
-            pcount: Vector::<u8>::new(),
-            icount: Vector::<u8>::new(),
-            ireader: Vector::<u32>::new(),
-            in_or: Vector::<bool>::new(),
-            counted: false,
-            fresh: Vector::<u32>::new(),
             pslots: true,
-            defer_div: false,
-            deferred: false,
             unit: NONE,
-            fresh_ok: Vector::<bool>::new(),
-            fresh_free: Vector::<u32>::new(),
-            seen: Vector::<bool>::new(),
-            fstack: Vector::<u32>::new(),
-            fuses: Vector::<Value>::new(),
-            puser: Vector::<u32>::new(),
-            textra: Vector::<u32>::new(),
-            settle: Vector::<u32>::new(),
-            trepl: Vector::<u64>::new(),
-            pblock: Vector::<u32>::new(),
-            blk_of: Vector::<u32>::new(),
-            repl: Vector::<u32>::new(),
-            moved: Vector::<bool>::new(),
-            nofx: Vector::<bool>::new(),
-            hoisted: Vector::<u64>::new(),
-            pnew: Vector::<bool>::new(),
-            ptypes: Vector::<u8>::new(),
-            pargs: Vector::<Value>::new(),
-            touched: Vector::<bool>::new(),
-            gchain: Vector::<u32>::new(),
             gcmp: NONE,
             gout: NONE,
-            gstay: false,
-            rcount: Vector::<u32>::new(),
-            ruser: Vector::<u32>::new(),
-            rnodes: Vector::<u32>::new(),
-            rleaves: Vector::<u32>::new(),
-            rsums: Vector::<u64>::new(),
-            pre: Vector::<u64>::new(),
-            unbiased: Map::<u32, u32>::new(),
-            dfirst: Map::<u64, u32>::new(),
-            dhash: Vector::<u64>::new(),
-            dedge: Vector::<u32>::new(),
-            dslot: Vector::<u32>::new(),
-            dslots_ok: false,
-            dpair: Vector::<u64>::new(),
-            duse: Vector::<Value>::new(),
-            dcopy: Map::<u32, u32>::new(),
-            dxs: Vector::<u32>::new(),
-            dys: Vector::<u32>::new(),
-            merged: false,
-            selected: false,
-            refold: false,
-            exits: false,
-            wait_copies: false,
-            waited: false,
-            rethru: false,
-            unstored: false,
-            rewrote: false,
-            fed_key: Vector::<u64>::new(),
-            fed_ty: Vector::<u8>::new(),
-            fed_v: Vector::<Value>::new(),
-            pre_at: Vector::<u32>::new(),
-            tdirty: Vector::<u32>::new(),
-            pc_uf: Vector::<u32>::new(),
-            pc_ext: Vector::<Value>::new(),
-            pc_bad: Vector::<bool>::new(),
-            pre_list: Vector::<u32>::new(),
-            pure: Map::<u64, u32>::new(),
-            mem: Map::<u64, u32>::new(),
-            cond: Map::<u64, u32>::new(),
-            rel: Map::<u64, u32>::new(),
-            eqs: Map::<u64, u32>::new(),
-            ub: Map::<u64, u32>::new(),
-            nsigned: 0,
-            log: Vector::<(u8, u64, u32)>::new(),
-            places: Vector::<Place>::new(),
-            recent: Vector::<u32>::new(),
-            end_recent: Vector::<u32>::new(),
-            sbase: Vector::<u32>::new(),
-            soff: Vector::<i64>::new(),
-            sesc: Vector::<bool>::new(),
-            wr: Vector::<SlotWrite>::new(),
-            wat: Vector::<u32>::new(),
-            wl: Vector::<SlotWrite>::new(),
-            state: 0,
-            prior: 0,
-            pprior: 0,
-            tprior: 0,
-            tbefore: [0u32; TBAA_TAGS],
-            end_state: Vector::<u32>::new(),
-            pstate: 0,
-            end_pstate: Vector::<u32>::new(),
-            pder: Vector::<u32>::new(),
-            pwrite: Vector::<bool>::new(),
-            lst: Vector::<u32>::new(),
-            lst_at: Vector::<u64>::new(),
-            imprecise: Vector::<u64>::new(),
-            pesc: Vector::<bool>::new(),
-            pleak: Vector::<bool>::new(),
-            bwrites: Vector::<u16>::new(),
-            rmark: Vector::<u32>::new(),
-            jat: Vector::<u32>::new(),
-            jcnt: Vector::<u32>::new(),
-            jfacts: Vector::<JoinFact>::new(),
-            rstack: Vector::<u32>::new(),
-            tstate: [0u32; TBAA_TAGS],
-            tags: Vector::<u16>::new(),
-            stack: Vector::<u64>::new(),
-            pend: Vector::<u32>::new(),
-            zrun: Vector::<(u32, i64, i64, bool)>::new(),
-            zsort: Vector::<u64>::new(),
-            zfill: Vector::<(i64, i64, u32)>::new(),
-            ip_base: Vector::<u32>::new(),
-            ip_off: Vector::<i64>::new(),
-            ip_ok: Vector::<bool>::new(),
-            ip_copy: Vector::<u32>::new(),
-            ip_head: Vector::<u32>::new(),
-            ip_tail: Vector::<u32>::new(),
-            ip_acc: Vector::<(u32, u32)>::new(),
-            ip_seen: Vector::<bool>::new(),
-            ip_todo: Vector::<u32>::new(),
             ip_rp: VNONE,
-            fillc: Vector::<u64>::new(),
-            work: Vector::<u32>::new(),
-            bmap: Vector::<u32>::new(),
-            in_at: Vector::<u32>::new(),
-            ins: Vector::<u32>::new(),
-            insrc: Vector::<u32>::new(),
-            nxt: Vector::<u32>::new(),
-            sread: Vector::<bool>::new(),
-            sskip: Vector::<bool>::new(),
-            strk: Vector::<bool>::new(),
-            suse: Vector::<SlotUse>::new(),
-            sbuf: Vector::<SlotUse>::new(),
-            splaced: false,
-            sat: Vector::<u32>::new(),
-            sbnd: Vector::<u32>::new(),
-            sgen: Vector::<u64>::new(),
-            skill: Vector::<u64>::new(),
-            sout: Vector::<u64>::new(),
-            sliv: Vector::<u64>::new(),
-            sused: Vector::<u32>::new(),
-            done_pool: Vector::<bool>::new(),
-            prepl: Vector::<u32>::new(),
-            frepl: Vector::<u32>::new(),
-            extra: Vector::<u32>::new(),
-            aggp: 0,
-            aggint: 0,
-            aggregs: 0,
             aggload: [NONE; 64],
-            aggal: Vector::<u32>::new(),
             cmap: StaticVector::<(u32, Value), COALESCE_PARAMS>::new(),
-            rslot: Vector::<u32>::new(),
-            rcall: false,
-            rload: Vector::<Value>::new(),
-            made: Map::<u64, u32>::new(),
-            pmap: Vector::<u32>::new(),
-            params: Vector::<u8>::new(),
-            live: Vector::<bool>::new(),
-            uses: Vector::<Value>::new(),
-            pok: Vector::<bool>::new(),
-            sn: Vector::<u32>::new(),
-            uargs: Vector::<Value>::new(),
-            sb: Vector::<u32>::new(),
-            newidx: Vector::<u32>::new(),
-            into: Vector::<u32>::new(),
-            done: Vector::<bool>::new(),
             prom: pr::Promoter::new(),
             pbody: Body::new(),
             cps: PoolScratch::new(),
@@ -860,37 +694,8 @@ extend Opt {
             slp: sl::Slp::new(),
             pairs: pa::Pairs::new(),
             wide: wd::Wide::new(),
-            wgt: Vector::<u64>::new(),
             kept: K_NONE,
-            ops_at: Vector::<u32>::new(),
-            ops_arg: Vector::<u32>::new(),
-            ops: Vector::<Value>::new(),
-            ops_dst: Vector::<u32>::new(),
-            lb_at: Vector::<u64>::new(),
-            lbs: Vector::<u32>::new(),
-            lsort: Vector::<u32>::new(),
-            bw: Vector::<u64>::new(),
-            bt: Vector::<u16>::new(),
-            bpw: Vector::<bool>::new(),
-            bimp: Vector::<u64>::new(),
-            bst_at: Vector::<u32>::new(),
-            bst: Vector::<u32>::new(),
-            pundo: Vector::<(u32, Inst)>::new(),
-            plen: [0u32; 6],
-            phd: Vector::<u32>::new(),
-            xat: Vector::<u32>::new(),
-            xarg: Vector::<u32>::new(),
-            xops: Vector::<Value>::new(),
-            xdst: Vector::<u32>::new(),
-            saved: Vector::<Vector<u32>>::new(),
-            saved_lb: Vector::<u64>::new(),
-            splices: 0,
-            saved_ni: 0,
-            saved_np: 0,
-            saved_splice: 0,
-            saved_on: false,
             promote: !stdlib::env_is("SC_LIR_PROMOTE", "0"),
-            shared: null,
         };
     }
 
@@ -5538,18 +5343,35 @@ extend Opt {
                 true,
             );
         }
-        let w = self.aggload[slot];
+        return self.extract_chunk(b, blk, i, self.aggload[slot], ct, cs, o, u.ty, s);
+    }
+
+    // Shift, truncate, and reinterpret chunk value `w` (type `ct`, `cs` bytes) at byte offset `o` as `ty`
+    // (`sz` bytes) to replace load `i` of block `blk`.
+    fn extract_chunk(
+        self: &mut Self,
+        b: &mut Body,
+        blk: u32,
+        i: u32,
+        w: Value,
+        ct: u8,
+        cs: u32,
+        o: u32,
+        ty: u8,
+        sz: u32,
+    ) bool {
         let mut x = w;
         if o != 0 {
             let sh = self.constant(b, ct, 8 * o as u64);
             x = self.before(b, blk, i, Inst { op: O_LSHR, ty: ct, aux: 0, a: x, b: sh, c: VNONE });
         }
-        let it = int_type(s);
-        if s < cs {
-            x = self.before(b, blk, i, Inst { op: O_TRUNC, ty: it, aux: 0, a: x, b: VNONE, c: VNONE });
+        if sz < cs {
+            x = self.before(b, blk, i, Inst { op: O_TRUNC, ty: int_type(sz), aux: 0, a: x, b: VNONE, c: VNONE });
         }
-        if is_float(u.ty) {
-            x = self.before(b, blk, i, Inst { op: O_BITCAST, ty: u.ty, aux: 0, a: x, b: VNONE, c: VNONE });
+        if is_float(ty) {
+            x = self.before(b, blk, i, Inst { op: O_BITCAST, ty: ty, aux: 0, a: x, b: VNONE, c: VNONE });
+        } else if ty == T_PTR {
+            x = self.before(b, blk, i, Inst { op: O_INTTOPTR, ty: T_PTR, aux: 0, a: x, b: VNONE, c: VNONE });
         }
         self.repl[i as usize] = x;
         return true;
@@ -5667,21 +5489,7 @@ extend Opt {
                 self.before(b, cb, ci + 1, ld)
             };
         }
-        let mut x = self.rload[at];
-        if o != 0 {
-            let sh = self.constant(b, ct, 8 * o as u64);
-            x = self.before(b, blk, i, Inst { op: O_LSHR, ty: ct, aux: 0, a: x, b: sh, c: VNONE });
-        }
-        if sz < cs {
-            x = self.before(b, blk, i, Inst { op: O_TRUNC, ty: int_type(sz), aux: 0, a: x, b: VNONE, c: VNONE });
-        }
-        if is_float(u.ty) {
-            x = self.before(b, blk, i, Inst { op: O_BITCAST, ty: u.ty, aux: 0, a: x, b: VNONE, c: VNONE });
-        } else if u.ty == T_PTR {
-            x = self.before(b, blk, i, Inst { op: O_INTTOPTR, ty: T_PTR, aux: 0, a: x, b: VNONE, c: VNONE });
-        }
-        self.repl[i as usize] = x;
-        return true;
+        return self.extract_chunk(b, blk, i, self.rload[at], ct, cs, o, u.ty, sz);
     }
 
     fn walk(self: &mut Self, pk: &Package, b: &mut Body) bool {
@@ -7135,6 +6943,21 @@ extend Opt {
         return d != NONE && (d == k || self.dominates(d, k));
     }
 
+    const fn remap_inst_ops(self: &Self, t0: Inst) Inst {
+        let mut t = t0;
+        let f = op_info(t.op).form;
+        if lv::operand_a(f) {
+            t.a = self.val(t.a);
+        }
+        if lv::operand_b(f) {
+            t.b = self.val(t.b);
+        }
+        if lv::operand_c(f) {
+            t.c = self.val(t.c);
+        }
+        return t;
+    }
+
     // Move the instructions of side `a` of block `k`'s branch (`speculated`) to the end of `k`.
     fn speculate(self: &mut Self, b: &mut Body, k: u32, a: u32) {
         if a == k {
@@ -7142,18 +6965,7 @@ extend Opt {
         }
         let ab = b.blocks[a as usize];
         for x in ab.start..ab.start + ab.len - 1 {
-            let mut t = b.insts[x as usize];
-            let f = op_info(t.op).form;
-            if lv::operand_a(f) {
-                t.a = self.val(t.a);
-            }
-            if lv::operand_b(f) {
-                t.b = self.val(t.b);
-            }
-            if lv::operand_c(f) {
-                t.c = self.val(t.c);
-            }
-            b.insts[x as usize] = unguarded(t);
+            b.insts[x as usize] = unguarded(self.remap_inst_ops(b.insts[x as usize]));
             self.moved[x as usize] = true;
             self.blk_of[x as usize] = k;
             self.hoisted.push(k as u64 << 32 | x as u64);
@@ -8279,49 +8091,44 @@ extend Opt {
             // The least value each edge in passes (`edge_floor`): a step down by at most it wraps nowhere.
             let (lbp, lbf) = self.edge_floor(pk, b, h, q, p);
             let mut eo = true;
-            for j in self.pred_at[h as usize]..self.pred_at[h as usize + 1] {
-                let pb = self.preds[j as usize];
-                b.succ_edges(term(b, pb), &mut self.edges);
-                for d in 0..self.edges.len() {
-                    let ed = self.edges[d];
-                    if b.edge_target(ed) != h {
-                        continue;
-                    }
-                    let a = b.edge_arg(ed, q);
-                    let tp = term(b, pb);
-                    nz = nz && (a == p || tp.op == O_BR && b.edge_target(tp.b) != b.edge_target(tp.c) && self.nonzero_on(
-                        pk,
+            let mut pe = PredEdges::new(self, h);
+            while pe.next(self, b, h) {
+                let pb = pe.pb;
+                let ed = pe.ed;
+                let a = b.edge_arg(ed, q);
+                let tp = pe.st;
+                nz = nz && (a == p || tp.op == O_BR && b.edge_target(tp.b) != b.edge_target(tp.c) && self.nonzero_on(
+                    pk,
+                    b,
+                    tp,
+                    ed == tp.b,
+                    a,
+                    !self.in_loop(h, pb),
+                ) || tp.op != O_BR && !self.in_loop(h, pb) && self.nonzero_on(pk, b, tp, true, a, true));
+                if !self.in_loop(h, pb) {
+                    eo = eo && (e == VNONE || e == a) && self.outside(a, h);
+                    ok = ok && (e == VNONE || e == a) && self.outside(a, h);
+                    up = up && (e == VNONE || e == a) && int_bits(b, a).is_some() && self.nonneg(pk, b, a);
+                    e = a;
+                } else {
+                    let lo = ast::pick(lt && y == p, x, VNONE);
+                    let (h0, h1) = half_sum(b, a);
+                    let half = lo != VNONE && (h0 == lo && h1 == p || h0 == p && h1 == lo);
+                    halves = halves || half;
+                    ok = ok && (self.below_param(b, a, p, lo, MIN_DEPTH) || minus_one(b, a, p) || half || lbp != 0 && step_of(
                         b,
-                        tp,
-                        ed == tp.b,
                         a,
-                        !self.in_loop(h, pb),
-                    ) || tp.op != O_BR && !self.in_loop(h, pb) && self.nonzero_on(pk, b, tp, true, a, true));
-                    if !self.in_loop(h, pb) {
-                        eo = eo && (e == VNONE || e == a) && self.outside(a, h);
-                        ok = ok && (e == VNONE || e == a) && self.outside(a, h);
-                        up = up && (e == VNONE || e == a) && int_bits(b, a).is_some() && self.nonneg(pk, b, a);
-                        e = a;
+                        p,
+                    ) < 0 && (-step_of(b, a, p)) as u64 <= lbp);
+                    let k = step_of(b, a, p);
+                    up = up && k == 1;
+                    let (c, holds) = self.edge_cond(b, pb, ed);
+                    let eroom = if c != VNONE {
+                        self.step_room(pk, b, c, holds, p)
                     } else {
-                        let lo = ast::pick(lt && y == p, x, VNONE);
-                        let (h0, h1) = half_sum(b, a);
-                        let half = lo != VNONE && (h0 == lo && h1 == p || h0 == p && h1 == lo);
-                        halves = halves || half;
-                        ok = ok && (self.below_param(b, a, p, lo, MIN_DEPTH) || minus_one(b, a, p) || half || lbp != 0 && step_of(
-                            b,
-                            a,
-                            p,
-                        ) < 0 && (-step_of(b, a, p)) as u64 <= lbp);
-                        let k = step_of(b, a, p);
-                        up = up && k == 1;
-                        let (c, holds) = self.edge_cond(b, pb, ed);
-                        let eroom = if c != VNONE {
-                            self.step_room(pk, b, c, holds, p)
-                        } else {
-                            0u64
-                        };
-                        rise = rise && k > 0 && hroom.max(eroom) >= k as u64;
-                    }
+                        0u64
+                    };
+                    rise = rise && k > 0 && hroom.max(eroom) >= k as u64;
                 }
             }
             // A step down by 1 counts only where `p` is nonzero.
@@ -8421,48 +8228,42 @@ extend Opt {
     fn edge_ub(self: &mut Self, pk: &Package, b: &Body, h: u32, q: u32, p: Value, hc: Value, tin: bool) Option<u64> {
         let m = width_mask(b.type_of(p), pk.ptr_bytes);
         let mut best: u64 = 0;
-        for j in self.pred_at[h as usize]..self.pred_at[h as usize + 1] {
-            let pb = self.preds[j as usize];
+        let mut pe = PredEdges::new(self, h);
+        while pe.next(self, b, h) {
+            let (pb, ed) = (pe.pb, pe.ed);
             let inl = self.in_loop(h, pb);
-            b.succ_edges(term(b, pb), &mut self.edges);
-            for d in 0..self.edges.len() {
-                let ed = self.edges[d];
-                if b.edge_target(ed) != h {
-                    continue;
-                }
-                let a0 = self.val(b.edge_arg(ed, q));
-                let a = self.edge_value(b, a0);
-                if a == p {
-                    continue;
-                }
-                let k = ast::pick(step_of(b, a, p) != 0, step_of(b, a, p), step_of(b, a0, p));
-                let mut u = Option::<u64>::None;
-                if inl && k > 0 {
-                    let (c, holds) = self.edge_cond(b, pb, ed);
-                    for side in 0..2u32 {
-                        let (cc, hh) = ast::pick(side == 0, (c, holds), (hc, tin));
-                        let (x, y, neg) = Opt::as_ult(b, cc);
-                        let lt = x != VNONE && hh != neg;
-                        let lim = if lt && x == p && int_bits(b, y).is_some() && (int_bits(b, y).unwrap() & m) != 0 {
-                            Some((int_bits(b, y).unwrap() & m) - 1)
-                        } else if x != VNONE && !lt && y == p && int_bits(b, x).is_some() {
-                            Some(int_bits(b, x).unwrap() & m)
-                        } else {
-                            Option::<u64>::None
-                        };
-                        if lim.is_some() && lim.unwrap() <= m - k as u64 && (u.is_none() || lim.unwrap() + k as u64 < u.unwrap()) {
-                            u = Some(lim.unwrap() + k as u64);
-                        }
+            let a0 = self.val(b.edge_arg(ed, q));
+            let a = self.edge_value(b, a0);
+            if a == p {
+                continue;
+            }
+            let k = ast::pick(step_of(b, a, p) != 0, step_of(b, a, p), step_of(b, a0, p));
+            let mut u = Option::<u64>::None;
+            if inl && k > 0 {
+                let (c, holds) = self.edge_cond(b, pb, ed);
+                for side in 0..2u32 {
+                    let (cc, hh) = ast::pick(side == 0, (c, holds), (hc, tin));
+                    let (x, y, neg) = Opt::as_ult(b, cc);
+                    let lt = x != VNONE && hh != neg;
+                    let lim = if lt && x == p && int_bits(b, y).is_some() && (int_bits(b, y).unwrap() & m) != 0 {
+                        Some((int_bits(b, y).unwrap() & m) - 1)
+                    } else if x != VNONE && !lt && y == p && int_bits(b, x).is_some() {
+                        Some(int_bits(b, x).unwrap() & m)
+                    } else {
+                        Option::<u64>::None
+                    };
+                    if lim.is_some() && lim.unwrap() <= m - k as u64 && (u.is_none() || lim.unwrap() + k as u64 < u.unwrap()) {
+                        u = Some(lim.unwrap() + k as u64);
                     }
                 }
-                if u.is_none() {
-                    u = self.ubound(pk, b, a, UB_DEPTH);
-                }
-                if u.is_none() {
-                    return None;
-                }
-                best = best.max(u.unwrap());
             }
+            if u.is_none() {
+                u = self.ubound(pk, b, a, UB_DEPTH);
+            }
+            if u.is_none() {
+                return None;
+            }
+            best = best.max(u.unwrap());
         }
         return Some(best);
     }
@@ -8487,43 +8288,36 @@ extend Opt {
         let mut ek = VNONE;
         let mut ea: i32 = 0;
         let mut edges_ok = true;
-        for j in self.pred_at[h as usize]..self.pred_at[h as usize + 1] {
-            let pb = self.preds[j as usize];
-            let tp = term(b, pb);
-            b.succ_edges(tp, &mut self.edges);
-            for d in 0..self.edges.len() {
-                let ed = self.edges[d];
-                if b.edge_target(ed) != h {
-                    continue;
-                }
-                let a = b.edge_arg(ed, q);
-                if !self.in_loop(h, pb) {
-                    if (a & VFLAG) != 0 || !self.outside(a, h) || e != VNONE && e != a {
-                        return;
-                    }
-                    e = a;
-                    continue;
-                }
-                let st = step_of(b, a, p);
-                if st == 0 || k != 0 && k != st {
+        let mut pe = PredEdges::new(self, h);
+        while pe.next(self, b, h) {
+            let (pb, ed) = (pe.pb, pe.ed);
+            let a = b.edge_arg(ed, q);
+            if !self.in_loop(h, pb) {
+                if (a & VFLAG) != 0 || !self.outside(a, h) || e != VNONE && e != a {
                     return;
                 }
-                k = st;
-                let (ec, eh) = self.edge_cond(b, pb, ed);
-                let (bk, adj) = if ec != VNONE {
-                    Opt::limit_of(b, ec, eh, a, st > 0)
-                } else {
-                    (VNONE, 0)
-                };
-                if bk == VNONE || ek != VNONE && (ek != bk || ea != adj) || int_bits(b, bk).is_none() && !self.outside(
-                    bk,
-                    h,
-                ) {
-                    edges_ok = false;
-                } else {
-                    ek = bk;
-                    ea = adj;
-                }
+                e = a;
+                continue;
+            }
+            let st = step_of(b, a, p);
+            if st == 0 || k != 0 && k != st {
+                return;
+            }
+            k = st;
+            let (ec, eh) = self.edge_cond(b, pb, ed);
+            let (bk, adj) = if ec != VNONE {
+                Opt::limit_of(b, ec, eh, a, st > 0)
+            } else {
+                (VNONE, 0)
+            };
+            if bk == VNONE || ek != VNONE && (ek != bk || ea != adj) || int_bits(b, bk).is_none() && !self.outside(
+                bk,
+                h,
+            ) {
+                edges_ok = false;
+            } else {
+                ek = bk;
+                ea = adj;
             }
         }
         if e == VNONE || k == 0 {
@@ -8643,30 +8437,22 @@ extend Opt {
     fn entry_limit(self: &mut Self, b: &Body, h: u32, e: Value, up: bool) (Value, i32) {
         let mut r = (VNONE, 0i32);
         let mut first = true;
-        for j in self.pred_at[h as usize]..self.pred_at[h as usize + 1] {
-            let pb = self.preds[j as usize];
-            if self.in_loop(h, pb) {
+        let mut pe = PredEdges::new(self, h);
+        while pe.next(self, b, h) {
+            if self.in_loop(h, pe.pb) {
                 continue;
             }
-            let tp = term(b, pb);
-            b.succ_edges(tp, &mut self.edges);
-            for d in 0..self.edges.len() {
-                let ed = self.edges[d];
-                if b.edge_target(ed) != h {
-                    continue;
-                }
-                let (ec, eh) = self.edge_cond(b, pb, ed);
-                let l = if ec != VNONE {
-                    Opt::limit_of(b, ec, eh, e, up)
-                } else {
-                    (VNONE, 0)
-                };
-                if l.0 == VNONE || !first && l != r {
-                    return (VNONE, 0);
-                }
-                r = l;
-                first = false;
+            let (ec, eh) = self.edge_cond(b, pe.pb, pe.ed);
+            let l = if ec != VNONE {
+                Opt::limit_of(b, ec, eh, e, up)
+            } else {
+                (VNONE, 0)
+            };
+            if l.0 == VNONE || !first && l != r {
+                return (VNONE, 0);
             }
+            r = l;
+            first = false;
         }
         return r;
     }
@@ -8973,11 +8759,7 @@ extend Opt {
         if holds && (c & (VPARAM | VFLAG)) == 0 && c != VNONE && is_op(b, c, O_AND) && !is_vec(b.insts[c as usize].ty) {
             let l = Opt::limit_of(b, b.insts[c as usize].a, true, v, up);
             let r = Opt::limit_of(b, b.insts[c as usize].b, true, v, up);
-            return if l.0 != VNONE && (int_bits(b, l.0).is_some() || r.0 == VNONE) {
-                l
-            } else {
-                r
-            };
+            return ast::pick(l.0 != VNONE && (int_bits(b, l.0).is_some() || r.0 == VNONE), l, r);
         }
         let (x, y, neg) = Opt::as_slt(b, c);
         if x == VNONE || (x & VFLAG) != 0 || (y & VFLAG) != 0 {
@@ -9040,41 +8822,34 @@ extend Opt {
         let hlt = hc != VNONE && hx != VNONE && tin != hn;
         let mut y = VNONE;
         for pass in 0..2u32 {
-            for j in self.pred_at[h as usize]..self.pred_at[h as usize + 1] {
-                let pb = self.preds[j as usize];
-                let tp = term(b, pb);
-                b.succ_edges(tp, &mut self.edges);
-                for d in 0..self.edges.len() {
-                    let ed = self.edges[d];
-                    if b.edge_target(ed) != h {
-                        continue;
+            let mut pe = PredEdges::new(self, h);
+            while pe.next(self, b, h) {
+                let (pb, tp, ed) = (pe.pb, pe.st, pe.ed);
+                let a = self.edge_value(b, self.val(b.edge_arg(ed, q)));
+                let split = tp.op == O_BR && b.edge_target(tp.b) != b.edge_target(tp.c);
+                if pass == 0 {
+                    if y == VNONE && split && self.in_loop(h, pb) {
+                        let (x, w, neg) = Opt::as_ult(b, tp.a);
+                        if x == a && x != VNONE && ed == tp.b != neg && self.outside(w, h) {
+                            y = w;
+                        }
                     }
-                    let a = self.edge_value(b, self.val(b.edge_arg(ed, q)));
-                    let split = tp.op == O_BR && b.edge_target(tp.b) != b.edge_target(tp.c);
-                    if pass == 0 {
-                        if y == VNONE && split && self.in_loop(h, pb) {
-                            let (x, w, neg) = Opt::as_ult(b, tp.a);
-                            if x == a && x != VNONE && ed == tp.b != neg && self.outside(w, h) {
-                                y = w;
+                    if y == VNONE && hlt && hx == a && self.in_loop(h, pb) && self.outside(hw, h) {
+                        y = hw;
+                    }
+                    // A parameter the facts keep below a value it is at most (`note_le`).
+                    for key in [UP_KEY, UP2_KEY] {
+                        if let Some(f) = self.ub.get(&(key | a as u64)) {
+                            if y == VNONE && self.in_loop(h, pb) && self.below(a, *f) && self.outside(*f, h) {
+                                y = *f;
                             }
                         }
-                        if y == VNONE && hlt && hx == a && self.in_loop(h, pb) && self.outside(hw, h) {
-                            y = hw;
-                        }
-                        // A parameter the facts keep below a value it is at most (`note_le`).
-                        for key in [UP_KEY, UP2_KEY] {
-                            if let Some(f) = self.ub.get(&(key | a as u64)) {
-                                if y == VNONE && self.in_loop(h, pb) && self.below(a, *f) && self.outside(*f, h) {
-                                    y = *f;
-                                }
-                            }
-                        }
-                    } else if !self.edge_below(pk, b, tp, split && ed == tp.b, split, a, y, !self.in_loop(h, pb)) && a != p && !(hlt && hx == a && hw == y && self.in_loop(
-                        h,
-                        pb,
-                    )) {
-                        return VNONE;
                     }
+                } else if !self.edge_below(pk, b, tp, split && ed == tp.b, split, a, y, !self.in_loop(h, pb)) && a != p && !(hlt && hx == a && hw == y && self.in_loop(
+                    h,
+                    pb,
+                )) {
+                    return VNONE;
                 }
             }
             if y == VNONE {
@@ -9150,40 +8925,33 @@ extend Opt {
     fn edge_le(self: &mut Self, b: &Body, h: u32, q: u32, p: Value) Value {
         let mut w = VNONE;
         for pass in 0..2u32 {
-            for j in self.pred_at[h as usize]..self.pred_at[h as usize + 1] {
-                let pb = self.preds[j as usize];
-                let tp = term(b, pb);
+            let mut pe = PredEdges::new(self, h);
+            while pe.next(self, b, h) {
+                let (pb, ed) = (pe.pb, pe.ed);
                 let inl = self.in_loop(h, pb);
-                b.succ_edges(tp, &mut self.edges);
-                for d in 0..self.edges.len() {
-                    let ed = self.edges[d];
-                    if b.edge_target(ed) != h {
-                        continue;
+                let a0 = self.val(b.edge_arg(ed, q));
+                let a = self.edge_value(b, a0);
+                let (c, holds) = self.edge_cond(b, pb, ed);
+                let (x, y, neg) = Opt::as_ult(b, c);
+                let lt = x != VNONE && holds != neg;
+                // The value the edge's test keeps `a` (or the argument it forwards) at most: `a <u y` holding, `x <u a`
+                // failing.
+                let tw = if lt && (x == a || x == a0) {
+                    y
+                } else if x != VNONE && !lt && (y == a || y == a0) {
+                    x
+                } else {
+                    VNONE
+                };
+                if pass == 0 {
+                    if w == VNONE && inl && tw != VNONE && self.outside(tw, h) {
+                        w = tw;
                     }
-                    let a0 = self.val(b.edge_arg(ed, q));
-                    let a = self.edge_value(b, a0);
-                    let (c, holds) = self.edge_cond(b, pb, ed);
-                    let (x, y, neg) = Opt::as_ult(b, c);
-                    let lt = x != VNONE && holds != neg;
-                    // The value the edge's test keeps `a` (or the argument it forwards) at most: `a <u y` holding, `x <u a`
-                    // failing.
-                    let tw = if lt && (x == a || x == a0) {
-                        y
-                    } else if x != VNONE && !lt && (y == a || y == a0) {
-                        x
-                    } else {
-                        VNONE
-                    };
-                    if pass == 0 {
-                        if w == VNONE && inl && tw != VNONE && self.outside(tw, h) {
-                            w = tw;
-                        }
-                    } else if !(a == p || inl && tw == w || !inl && (int_bits(b, a) == Some(0u64) || a == w || tw == w || self.known_le(
-                        a,
-                        w,
-                    ))) {
-                        return VNONE;
-                    }
+                } else if !(a == p || inl && tw == w || !inl && (int_bits(b, a) == Some(0u64) || a == w || tw == w || self.known_le(
+                    a,
+                    w,
+                ))) {
+                    return VNONE;
                 }
             }
             if w == VNONE {
@@ -9199,49 +8967,42 @@ extend Opt {
     // by 2 while `i >= 2`).
     fn edge_floor(self: &mut Self, pk: &Package, b: &Body, h: u32, q: u32, p: Value) (u64, u32) {
         let mut best: (u64, u32) = (u64::MAX, 0);
-        for j in self.pred_at[h as usize]..self.pred_at[h as usize + 1] {
-            let pb = self.preds[j as usize];
-            let tp = term(b, pb);
+        let mut pe = PredEdges::new(self, h);
+        while pe.next(self, b, h) {
+            let (pb, ed) = (pe.pb, pe.ed);
             let inl = self.in_loop(h, pb);
-            b.succ_edges(tp, &mut self.edges);
-            for d in 0..self.edges.len() {
-                let ed = self.edges[d];
-                if b.edge_target(ed) != h {
-                    continue;
-                }
-                let a0 = self.val(b.edge_arg(ed, q));
-                let a = self.edge_value(b, a0);
-                if a == p {
-                    continue;
-                }
-                if a == VNONE || (a & VFLAG) != 0 || !is_int(b.type_of(a)) || b.type_of(a) == T_I128 {
-                    return (0, 0);
-                }
-                let m = width_mask(b.type_of(a), pk.ptr_bytes);
-                let (c, holds) = self.edge_cond(b, pb, ed);
-                let (x, y, neg) = Opt::as_ult(b, c);
-                let lt = x != VNONE && holds != neg;
-                let mut f: (u64, u32) = (0, 0);
-                if lt && (y == a || y == a0) && int_bits(b, x).is_some() && (int_bits(b, x).unwrap() & m) < m {
-                    f = ((int_bits(b, x).unwrap() & m) + 1, x << 1 | 1);
-                } else if x != VNONE && !lt && (x == a || x == a0) && int_bits(b, y).is_some() {
-                    f = (int_bits(b, y).unwrap() & m, y << 1);
-                } else if !inl && int_bits(b, a).is_some() {
-                    f = (int_bits(b, a).unwrap() & m, a << 1);
-                } else if !inl {
-                    if let Some(e) = self.ub.get(&(LB_KEY | a as u64)) {
-                        let c = int_bits(b, *e >> 1).unwrap() & m;
-                        if (*e & 1) == 0 || c < m {
-                            f = (c + (*e & 1) as u64, *e);
-                        }
+            let a0 = self.val(b.edge_arg(ed, q));
+            let a = self.edge_value(b, a0);
+            if a == p {
+                continue;
+            }
+            if a == VNONE || (a & VFLAG) != 0 || !is_int(b.type_of(a)) || b.type_of(a) == T_I128 {
+                return (0, 0);
+            }
+            let m = width_mask(b.type_of(a), pk.ptr_bytes);
+            let (c, holds) = self.edge_cond(b, pb, ed);
+            let (x, y, neg) = Opt::as_ult(b, c);
+            let lt = x != VNONE && holds != neg;
+            let mut f: (u64, u32) = (0, 0);
+            if lt && (y == a || y == a0) && int_bits(b, x).is_some() && (int_bits(b, x).unwrap() & m) < m {
+                f = ((int_bits(b, x).unwrap() & m) + 1, x << 1 | 1);
+            } else if x != VNONE && !lt && (x == a || x == a0) && int_bits(b, y).is_some() {
+                f = (int_bits(b, y).unwrap() & m, y << 1);
+            } else if !inl && int_bits(b, a).is_some() {
+                f = (int_bits(b, a).unwrap() & m, a << 1);
+            } else if !inl {
+                if let Some(e) = self.ub.get(&(LB_KEY | a as u64)) {
+                    let c = int_bits(b, *e >> 1).unwrap() & m;
+                    if (*e & 1) == 0 || c < m {
+                        f = (c + (*e & 1) as u64, *e);
                     }
                 }
-                if f.0 == 0 {
-                    return (0, 0);
-                }
-                if f.0 < best.0 {
-                    best = f;
-                }
+            }
+            if f.0 == 0 {
+                return (0, 0);
+            }
+            if f.0 < best.0 {
+                best = f;
             }
         }
         return ast::pick(best.0 == u64::MAX, (0u64, 0u32), best);
@@ -9281,17 +9042,11 @@ extend Opt {
     }
 
     // Whether a back edge of loop `h` passes `p - 1` as header parameter `q`.
-    fn steps_down_from(self: &mut Self, b: &Body, h: u32, q: u32, p: Value) bool {
-        for j in self.pred_at[h as usize]..self.pred_at[h as usize + 1] {
-            let pb = self.preds[j as usize];
-            if !self.in_loop(h, pb) {
-                continue;
-            }
-            b.succ_edges(term(b, pb), &mut self.edges);
-            for d in 0..self.edges.len() {
-                if b.edge_target(self.edges[d]) == h && minus_one(b, b.edge_arg(self.edges[d], q), p) {
-                    return true;
-                }
+    const fn steps_down_from(self: &Self, b: &Body, h: u32, q: u32, p: Value) bool {
+        let mut pe = PredEdges::new(self, h);
+        while pe.next(self, b, h) {
+            if self.in_loop(h, pe.pb) && minus_one(b, b.edge_arg(pe.ed, q), p) {
+                return true;
             }
         }
         return false;
@@ -9371,20 +9126,26 @@ extend Opt {
         return 0;
     }
 
-    // The low bits of block parameter `a` known to be 0: the fewest of the values the edges into its block
-    // pass, by induction over the iterations (the values that pass `a` itself, its own count assumed, keep
-    // at least that count).
-    fn param_zeros(self: &Self, b: &Body, a: Value, depth: u32) u32 {
+    // The non-entry reachable block of parameter `a` when it has 1..=IMPLY_FAN predecessors, else NONE.
+    const fn param_fan_block(self: &Self, a: Value) u32 {
         let k = if (a & ~VPARAM) as usize < self.pblock.len() {
             self.def_blk(a)
         } else {
             NONE
         };
         if k == NONE || k == 0 || k as usize >= self.rpo.len() || k as usize + 1 >= self.pred_at.len() || self.rpo[k as usize] == NONE {
-            return 0;
+            return NONE;
         }
         let np = self.pred_at[k as usize + 1] - self.pred_at[k as usize];
-        if np == 0 || np > IMPLY_FAN {
+        return ast::pick(np != 0 && np <= IMPLY_FAN, k, NONE);
+    }
+
+    // The low bits of block parameter `a` known to be 0: the fewest of the values the edges into its block
+    // pass, by induction over the iterations (the values that pass `a` itself, its own count assumed, keep
+    // at least that count).
+    fn param_zeros(self: &Self, b: &Body, a: Value, depth: u32) u32 {
+        let k = self.param_fan_block(a);
+        if k == NONE {
             return 0;
         }
         let q = (a & ~VPARAM) - b.blocks[k as usize].param_start;
@@ -9392,14 +9153,9 @@ extend Opt {
         for pass in 0..2u32 {
             let assume = s;
             let mut m: u32 = 64;
-            for x in self.pred_at[k as usize]..self.pred_at[k as usize + 1] {
-                let st = term(b, self.preds[x as usize]);
-                for e in 0..edge_count(st) {
-                    let ed = edge_of(b, st, e);
-                    if b.edge_target(ed) == k {
-                        m = m.min(self.low_zeros(b, self.val_known(b.edge_arg(ed, q)), a, assume, depth));
-                    }
-                }
+            let mut pe = PredEdges::new(self, k);
+            while pe.next(self, b, k) {
+                m = m.min(self.low_zeros(b, self.val_known(b.edge_arg(pe.ed, q)), a, assume, depth));
             }
             if pass == 1 && m < s {
                 return 0;
@@ -9495,35 +9251,22 @@ extend Opt {
     // block pass, by induction over the iterations (the values computed from `a` itself, its own class
     // assumed, keep that class). Within another parameter's induction (`p`), under that one's assumption.
     fn param_fclass(self: &Self, pk: &Package, b: &Body, a: Value, p: Value, assume: u8, depth: u32) u8 {
-        let k = if (a & ~VPARAM) as usize < self.pblock.len() {
-            self.def_blk(a)
-        } else {
-            NONE
-        };
-        if k == NONE || k == 0 || k as usize >= self.rpo.len() || k as usize + 1 >= self.pred_at.len() || self.rpo[k as usize] == NONE {
-            return 0;
-        }
-        let np = self.pred_at[k as usize + 1] - self.pred_at[k as usize];
-        if np == 0 || np > IMPLY_FAN {
+        let k = self.param_fan_block(a);
+        if k == NONE {
             return 0;
         }
         let q = (a & ~VPARAM) - b.blocks[k as usize].param_start;
         let mut s = FC_NUMBER;
         for pass in 0..2u32 {
             let mut m = FC_NUMBER;
-            for x in self.pred_at[k as usize]..self.pred_at[k as usize + 1] {
-                let st = term(b, self.preds[x as usize]);
-                for e in 0..edge_count(st) {
-                    let ed = edge_of(b, st, e);
-                    if b.edge_target(ed) == k {
-                        let v = self.val_known(b.edge_arg(ed, q));
-                        m &= if p == VNONE {
-                            self.fclass(pk, b, v, a, s, depth)
-                        } else {
-                            self.fclass(pk, b, v, p, assume, depth)
-                        };
-                    }
-                }
+            let mut pe = PredEdges::new(self, k);
+            while pe.next(self, b, k) {
+                let v = self.val_known(b.edge_arg(pe.ed, q));
+                m &= if p == VNONE {
+                    self.fclass(pk, b, v, a, s, depth)
+                } else {
+                    self.fclass(pk, b, v, p, assume, depth)
+                };
             }
             if p != VNONE || m == 0 {
                 return m;
@@ -10186,38 +9929,32 @@ extend Opt {
                 if self.rpo[k] == NONE || kb.param_len == 0 {
                     continue;
                 }
-                for x in self.pred_at[k]..self.pred_at[k + 1] {
-                    let src = self.preds[x as usize];
-                    if self.rpo[src as usize] == NONE || x > self.pred_at[k] && self.preds[x as usize - 1] == src {
+                let mut pe = PredEdges::new(self, k as u32);
+                while pe.next(self, b, k as u32) {
+                    if self.rpo[pe.pb as usize] == NONE {
                         continue;
                     }
-                    b.succ_edges(term(b, src), &mut self.edges);
-                    for e in 0..self.edges.len() {
-                        let ed = self.edges[e];
-                        if b.edge_target(ed) != k as u32 {
+                    let ed = pe.ed;
+                    for q in 0..kb.param_len as u32 {
+                        let pq = kb.param_start + q;
+                        let a = b.edge_arg(ed, q);
+                        let ap = a & ~VPARAM;
+                        let member = (a & VPARAM) != 0 && a != VNONE && ap as usize < np;
+                        if pass == 0 {
+                            if member {
+                                let (ra, rq) = (set_of(&mut self.pc_uf, ap), set_of(&mut self.pc_uf, pq));
+                                self.pc_uf[ra as usize] = rq;
+                            }
                             continue;
                         }
-                        for q in 0..kb.param_len as u32 {
-                            let pq = kb.param_start + q;
-                            let a = b.edge_arg(ed, q);
-                            let ap = a & ~VPARAM;
-                            let member = (a & VPARAM) != 0 && a != VNONE && ap as usize < np;
-                            if pass == 0 {
-                                if member {
-                                    let (ra, rq) = (set_of(&mut self.pc_uf, ap), set_of(&mut self.pc_uf, pq));
-                                    self.pc_uf[ra as usize] = rq;
-                                }
-                                continue;
-                            }
-                            let r = set_of(&mut self.pc_uf, pq) as usize;
-                            if member && set_of(&mut self.pc_uf, ap) as usize == r {
-                                continue;
-                            }
-                            if self.pc_ext[r] == VNONE {
-                                self.pc_ext[r] = a;
-                            } else if self.pc_ext[r] != a && !same_iconst(b, self.pc_ext[r], a) {
-                                self.pc_bad[r] = true;
-                            }
+                        let r = set_of(&mut self.pc_uf, pq) as usize;
+                        if member && set_of(&mut self.pc_uf, ap) as usize == r {
+                            continue;
+                        }
+                        if self.pc_ext[r] == VNONE {
+                            self.pc_ext[r] = a;
+                        } else if self.pc_ext[r] != a && !same_iconst(b, self.pc_ext[r], a) {
+                            self.pc_bad[r] = true;
                         }
                     }
                 }
@@ -10248,7 +9985,7 @@ extend Opt {
     // Each parameter of block `k` that every edge in passes one value (`prepl`), the edges of its
     // predecessors at the walk's start. A block a rewrite of this walk gave an edge from another block
     // (`common_true`'s merged branch, JOIN_BAD) has an edge that list misses: none.
-    fn same_args(self: &mut Self, b: &Body, k: u32) bool {
+    const fn same_args(self: &mut Self, b: &Body, k: u32) bool {
         if self.jat[k as usize] == JOIN_BAD {
             return false;
         }
@@ -10258,16 +9995,12 @@ extend Opt {
             let p = VPARAM | bk.param_start + q;
             let mut v = VNONE;
             let mut one = true;
-            for x in self.pred_at[k as usize]..self.pred_at[k as usize + 1] {
-                b.succ_edges(term(b, self.preds[x as usize]), &mut self.edges);
-                for e in 0..self.edges.len() {
-                    if b.edge_target(self.edges[e]) == k {
-                        let a = self.val(b.edge_arg(self.edges[e], q));
-                        if a != p && a != v {
-                            one = one && v == VNONE;
-                            v = a;
-                        }
-                    }
+            let mut pe = PredEdges::new(self, k);
+            while pe.next(self, b, k) {
+                let a = self.val(b.edge_arg(pe.ed, q));
+                if a != p && a != v {
+                    one = one && v == VNONE;
+                    v = a;
                 }
             }
             // The value must dominate the block: the walk visits its definition first, so it is final. An
@@ -10495,41 +10228,35 @@ extend Opt {
         // edge (`done`). The predecessors come in block order, a block once per edge.
         let mut done = Vector::<u32>::new();
         for pass in 0..2u32 {
-            for x in self.pred_at[j as usize]..self.pred_at[j as usize + 1] {
-                let src = self.preds[x as usize];
-                if x > self.pred_at[j as usize] && self.preds[x as usize - 1] == src {
+            let mut pe = PredEdges::new(self, j);
+            while pe.next(self, b, j) {
+                let ed = pe.ed;
+                if pass == 1 && done.contains(&ed) {
                     continue;
                 }
-                b.succ_edges(term(b, src), &mut self.edges);
-                for e in 0..self.edges.len() {
-                    let ed = self.edges[e];
-                    if b.edge_target(ed) != j || pass == 1 && done.contains(&ed) {
-                        continue;
-                    }
-                    if pass == 1 {
-                        done.push(ed);
-                    }
-                    let a = b.edge_arg(ed, q);
-                    let c = int_bits(b, a);
-                    let sel = c.is_none() && (a & (VPARAM | VFLAG)) == 0 && b.insts[a as usize].op == O_SELECT && self.icount[a as usize] == 1 && int_bits(
-                        b,
-                        b.insts[a as usize].b,
-                    ).is_some() && int_bits(b, b.insts[a as usize].c).is_some();
-                    if c.is_none() && !sel {
-                        return false;
-                    }
-                    if pass == 1 && sel {
-                        let st = b.insts[a as usize];
-                        let r0 = le::icmp(t.aux, ty, pk.ptr_bytes, int_bits(b, st.b).unwrap(), k.unwrap()) as u64;
-                        let r1 = le::icmp(t.aux, ty, pk.ptr_bytes, int_bits(b, st.c).unwrap(), k.unwrap()) as u64;
-                        let x0 = self.tconst(b, t.ty, r0);
-                        let x1 = self.tconst(b, t.ty, r1);
-                        b.insts[a as usize] = Inst { op: O_SELECT, ty: t.ty, aux: 0, a: st.a, b: x0, c: x1 };
-                        self.tdirty.push(a);
-                    } else if pass == 1 {
-                        let r = le::icmp(t.aux, ty, pk.ptr_bytes, c.unwrap(), k.unwrap()) as u64;
-                        b.pool[(ed + 2 + q) as usize] = self.tconst(b, t.ty, r);
-                    }
+                if pass == 1 {
+                    done.push(ed);
+                }
+                let a = b.edge_arg(ed, q);
+                let c = int_bits(b, a);
+                let sel = c.is_none() && (a & (VPARAM | VFLAG)) == 0 && b.insts[a as usize].op == O_SELECT && self.icount[a as usize] == 1 && int_bits(
+                    b,
+                    b.insts[a as usize].b,
+                ).is_some() && int_bits(b, b.insts[a as usize].c).is_some();
+                if c.is_none() && !sel {
+                    return false;
+                }
+                if pass == 1 && sel {
+                    let st = b.insts[a as usize];
+                    let r0 = le::icmp(t.aux, ty, pk.ptr_bytes, int_bits(b, st.b).unwrap(), k.unwrap()) as u64;
+                    let r1 = le::icmp(t.aux, ty, pk.ptr_bytes, int_bits(b, st.c).unwrap(), k.unwrap()) as u64;
+                    let x0 = self.tconst(b, t.ty, r0);
+                    let x1 = self.tconst(b, t.ty, r1);
+                    b.insts[a as usize] = Inst { op: O_SELECT, ty: t.ty, aux: 0, a: st.a, b: x0, c: x1 };
+                    self.tdirty.push(a);
+                } else if pass == 1 {
+                    let r = le::icmp(t.aux, ty, pk.ptr_bytes, c.unwrap(), k.unwrap()) as u64;
+                    b.pool[(ed + 2 + q) as usize] = self.tconst(b, t.ty, r);
                 }
             }
         }
@@ -10686,21 +10413,9 @@ extend Opt {
             if f > F_STORE && f != F_PANIC && s.op != O_UNREACHABLE {
                 return false;
             }
-            let a = if lv::operand_a(f) {
-                self.dead_val(b, x, y, s.a, u.a)
-            } else {
-                s.a == u.a
-            };
-            let bb = if lv::operand_b(f) {
-                self.dead_val(b, x, y, s.b, u.b)
-            } else {
-                s.b == u.b
-            };
-            let c = if lv::operand_c(f) {
-                self.dead_val(b, x, y, s.c, u.c)
-            } else {
-                s.c == u.c
-            };
+            let a = !lv::operand_a(f) && s.a == u.a || lv::operand_a(f) && self.dead_val(b, x, y, s.a, u.a);
+            let bb = !lv::operand_b(f) && s.b == u.b || lv::operand_b(f) && self.dead_val(b, x, y, s.b, u.b);
+            let c = !lv::operand_c(f) && s.c == u.c || lv::operand_c(f) && self.dead_val(b, x, y, s.c, u.c);
             if !a || !bb || !c {
                 return false;
             }
@@ -11115,23 +10830,13 @@ extend Opt {
             return NONE;
         }
         let mut r = Option::<u64>::None;
-        for x in self.pred_at[j as usize]..self.pred_at[j as usize + 1] {
-            let src = self.preds[x as usize];
-            if x > self.pred_at[j as usize] && self.preds[x as usize - 1] == src {
-                continue;
+        let mut pe = PredEdges::new(self, j);
+        while pe.next(self, b, j) {
+            let c = self.decide(pk, b, pe.pb, j, pe.ed, jt.a, VNONE, 0, THREAD_DEPTH);
+            if c.is_none() || r.is_some() && r.unwrap() != c.unwrap() {
+                return NONE;
             }
-            let st = term(b, src);
-            for q in 0..edge_count(st) {
-                let ed = edge_of(b, st, q);
-                if b.edge_target(ed) != j {
-                    continue;
-                }
-                let c = self.decide(pk, b, src, j, ed, jt.a, VNONE, 0, THREAD_DEPTH);
-                if c.is_none() || r.is_some() && r.unwrap() != c.unwrap() {
-                    return NONE;
-                }
-                r = c;
-            }
+            r = c;
         }
         if r.is_none() {
             return NONE;
@@ -11407,7 +11112,7 @@ extend Opt {
     // into `k` passes the two one value, or the same operation of each with one other operand (`i + 1` and
     // `j + 1`, two counters a `zip` steps together), so by induction they are equal; the later one is the
     // earlier (`prepl`). Whether any is.
-    fn same_params(self: &mut Self, b: &Body, k: u32) bool {
+    const fn same_params(self: &mut Self, b: &Body, k: u32) bool {
         let kb = b.blocks[k as usize];
         let np = kb.param_len as u32;
         if np < 2 || np > SAME_MAX || self.rpo[k as usize] == NONE {
@@ -11522,82 +11227,72 @@ extend Opt {
     // when the edges pass no one such address. The first edge whose pointer has an index that is no
     // constant gives the three; then every edge agrees. An index that is the integer plus or minus a
     // constant moves that constant, scaled, into the offset (modulo the pointer's width, as the address).
-    fn args_address(self: &mut Self, b: &Body, k: u32, p: u32, q: u32) (Value, u32, i32) {
+    const fn args_address(self: &mut Self, b: &Body, k: u32, p: u32, q: u32) (Value, u32, i32) {
         let none = (VNONE, 0u32, 0i32);
         let mut base = VNONE;
         let mut scale: u32 = 0;
         let mut off: i128 = 0;
         for round in 0..2u32 {
-            for x in self.pred_at[k as usize]..self.pred_at[k as usize + 1] {
-                let src = self.preds[x as usize];
-                if x > self.pred_at[k as usize] && self.preds[x as usize - 1] == src {
-                    continue;
+            let mut pe = PredEdges::new(self, k);
+            while pe.next(self, b, k) {
+                let a = self.one_arg(b, self.val(b.edge_arg(pe.ed, p)));
+                let c = self.one_arg(b, self.val(b.edge_arg(pe.ed, q)));
+                if a == VNONE || c == VNONE || (a & VFLAG) != 0 || (c & VFLAG) != 0 {
+                    return none;
                 }
-                b.succ_edges(term(b, src), &mut self.edges);
-                for e in 0..self.edges.len() {
-                    let ed = self.edges[e];
-                    if b.edge_target(ed) != k {
-                        continue;
-                    }
-                    let a = self.one_arg(b, self.val(b.edge_arg(ed, p)));
-                    let c = self.one_arg(b, self.val(b.edge_arg(ed, q)));
-                    if a == VNONE || c == VNONE || (a & VFLAG) != 0 || (c & VFLAG) != 0 {
-                        return none;
-                    }
-                    // The pointer as base, index, scale and offset; a constant index joins the offset.
-                    let mut cb = c;
-                    let mut cx = VNONE;
-                    let mut cs: u32 = 0;
-                    let mut co: i128 = 0;
-                    if (c & VPARAM) == 0 && b.insts[c as usize].op == O_PTRADD {
-                        let t = b.insts[c as usize];
-                        cb = self.val(t.a);
-                        co = t.c as i32;
-                        if t.b != VNONE {
-                            cx = self.val(t.b);
-                            cs = scale_of(t);
-                            // An index as wide as the integer: a narrower one is no sum with it.
-                            if type_bits(b.type_of(cx), 8) != type_bits(b.type_of(a), 8) {
-                                return none;
-                            }
-                            if let Some(kx) = int_bits(b, cx) {
-                                co += sign_extend(kx, type_bits(b.type_of(cx), 8)) as i128 * cs;
-                                cx = VNONE;
-                            }
-                        }
-                    }
-                    // The integer as that index plus a constant.
-                    let mut d: i128 = 0;
-                    let mut ax = a;
-                    if cx != VNONE && a != cx && (a & VPARAM) == 0 {
-                        let t = b.insts[a as usize];
-                        let kc = int_bits(b, t.b);
-                        if (t.op == O_ADD || t.op == O_SUB) && kc.is_some() && self.val(t.a) == cx {
-                            let kv = sign_extend(kc.unwrap(), type_bits(t.ty, 8)) as i128;
-                            d = ast::pick(t.op == O_ADD, kv, 0i128 - kv);
-                            ax = cx;
-                        }
-                    }
-                    if round == 0 {
-                        if base == VNONE && cx != VNONE && ax == cx {
-                            base = cb;
-                            scale = cs;
-                            off = co - d * cs;
-                        }
-                        continue;
-                    }
-                    if cb != base {
-                        return none;
-                    }
-                    if cx == VNONE {
-                        // No index: the integer is a constant, whose address this is.
-                        let ka = int_bits(b, a);
-                        if ka.is_none() || off + sign_extend(ka.unwrap(), type_bits(b.type_of(a), 8)) as i128 * scale != co {
+                // The pointer as base, index, scale and offset; a constant index joins the offset.
+                let mut cb = c;
+                let mut cx = VNONE;
+                let mut cs: u32 = 0;
+                let mut co: i128 = 0;
+                if (c & VPARAM) == 0 && b.insts[c as usize].op == O_PTRADD {
+                    let t = b.insts[c as usize];
+                    cb = self.val(t.a);
+                    co = t.c as i32;
+                    if t.b != VNONE {
+                        cx = self.val(t.b);
+                        cs = scale_of(t);
+                        // An index as wide as the integer: a narrower one is no sum with it.
+                        if type_bits(b.type_of(cx), 8) != type_bits(b.type_of(a), 8) {
                             return none;
                         }
-                    } else if ax != cx || cs != scale || co - d * cs != off {
+                        if let Some(kx) = int_bits(b, cx) {
+                            co += sign_extend(kx, type_bits(b.type_of(cx), 8)) as i128 * cs;
+                            cx = VNONE;
+                        }
+                    }
+                }
+                // The integer as that index plus a constant.
+                let mut d: i128 = 0;
+                let mut ax = a;
+                if cx != VNONE && a != cx && (a & VPARAM) == 0 {
+                    let t = b.insts[a as usize];
+                    let kc = int_bits(b, t.b);
+                    if (t.op == O_ADD || t.op == O_SUB) && kc.is_some() && self.val(t.a) == cx {
+                        let kv = sign_extend(kc.unwrap(), type_bits(t.ty, 8)) as i128;
+                        d = ast::pick(t.op == O_ADD, kv, 0i128 - kv);
+                        ax = cx;
+                    }
+                }
+                if round == 0 {
+                    if base == VNONE && cx != VNONE && ax == cx {
+                        base = cb;
+                        scale = cs;
+                        off = co - d * cs;
+                    }
+                    continue;
+                }
+                if cb != base {
+                    return none;
+                }
+                if cx == VNONE {
+                    // No index: the integer is a constant, whose address this is.
+                    let ka = int_bits(b, a);
+                    if ka.is_none() || off + sign_extend(ka.unwrap(), type_bits(b.type_of(a), 8)) as i128 * scale != co {
                         return none;
                     }
+                } else if ax != cx || cs != scale || co - d * cs != off {
+                    return none;
                 }
             }
             if base == VNONE || off < -0x80000000 || off > 0x7FFFFFFF {
@@ -11609,45 +11304,35 @@ extend Opt {
 
     // `offset_params` of block `k`'s parameters `p` and `q` (values `vp`, `vq`, of type `ty`): the
     // constant `q - p` modulo the bits of `ty`, 0 when they are not that apart (or equal).
-    fn args_apart(self: &mut Self, b: &Body, k: u32, p: u32, q: u32, vp: Value, vq: Value, ty: u8) u64 {
+    const fn args_apart(self: &mut Self, b: &Body, k: u32, p: u32, q: u32, vp: Value, vq: Value, ty: u8) u64 {
         let m = mask_of(type_bits(ty, 8));
         let mut d: u64 = 0;
         let mut seen = false;
-        for x in self.pred_at[k as usize]..self.pred_at[k as usize + 1] {
-            let src = self.preds[x as usize];
-            if x > self.pred_at[k as usize] && self.preds[x as usize - 1] == src {
+        let mut pe = PredEdges::new(self, k);
+        while pe.next(self, b, k) {
+            let a = self.one_arg(b, self.val(b.edge_arg(pe.ed, p)));
+            let c = self.one_arg(b, self.val(b.edge_arg(pe.ed, q)));
+            let (ka, kc) = (int_bits(b, a), int_bits(b, c));
+            if ka.is_some() && kc.is_some() {
+                let dd = kc.unwrap().wrapping_sub(ka.unwrap()) & m;
+                if seen && dd != d {
+                    return 0;
+                }
+                d = dd;
+                seen = true;
                 continue;
             }
-            b.succ_edges(term(b, src), &mut self.edges);
-            for e in 0..self.edges.len() {
-                let ed = self.edges[e];
-                if b.edge_target(ed) != k {
-                    continue;
-                }
-                let a = self.one_arg(b, self.val(b.edge_arg(ed, p)));
-                let c = self.one_arg(b, self.val(b.edge_arg(ed, q)));
-                let (ka, kc) = (int_bits(b, a), int_bits(b, c));
-                if ka.is_some() && kc.is_some() {
-                    let dd = kc.unwrap().wrapping_sub(ka.unwrap()) & m;
-                    if seen && dd != d {
-                        return 0;
-                    }
-                    d = dd;
-                    seen = true;
-                    continue;
-                }
-                if (a & (VPARAM | VFLAG)) != 0 || (c & (VPARAM | VFLAG)) != 0 || a == VNONE || c == VNONE {
-                    return 0;
-                }
-                let ta = b.insts[a as usize];
-                let tc = b.insts[c as usize];
-                let same_op = ta.op == tc.op && ta.ty == tc.ty && ta.aux == tc.aux && (ta.op == O_ADD || ta.op == O_SUB);
-                let steps = same_op && (self.val(ta.a) == vp && self.val(tc.a) == vq && self.val(ta.b) == self.val(tc.b) || ta.op == O_ADD && self.val(
-                    ta.b,
-                ) == vp && self.val(tc.b) == vq && self.val(ta.a) == self.val(tc.a));
-                if !steps {
-                    return 0;
-                }
+            if (a & (VPARAM | VFLAG)) != 0 || (c & (VPARAM | VFLAG)) != 0 || a == VNONE || c == VNONE {
+                return 0;
+            }
+            let ta = b.insts[a as usize];
+            let tc = b.insts[c as usize];
+            let same_op = ta.op == tc.op && ta.ty == tc.ty && ta.aux == tc.aux && (ta.op == O_ADD || ta.op == O_SUB);
+            let steps = same_op && (self.val(ta.a) == vp && self.val(tc.a) == vq && self.val(ta.b) == self.val(tc.b) || ta.op == O_ADD && self.val(
+                ta.b,
+            ) == vp && self.val(tc.b) == vq && self.val(ta.a) == self.val(tc.a));
+            if !steps {
+                return 0;
             }
         }
         return ast::pick(seen, d, 0u64);
@@ -11689,35 +11374,25 @@ extend Opt {
 
     // Whether every edge into block `k` passes as its parameters `p` and `q` (values `vp`, `vq`) one value,
     // or the same operation of `vp` and of `vq` with one other operand.
-    fn args_agree(self: &mut Self, b: &Body, k: u32, p: u32, q: u32, vp: Value, vq: Value) bool {
-        for x in self.pred_at[k as usize]..self.pred_at[k as usize + 1] {
-            let src = self.preds[x as usize];
-            if x > self.pred_at[k as usize] && self.preds[x as usize - 1] == src {
+    const fn args_agree(self: &Self, b: &Body, k: u32, p: u32, q: u32, vp: Value, vq: Value) bool {
+        let mut pe = PredEdges::new(self, k);
+        while pe.next(self, b, k) {
+            let a = self.val(b.edge_arg(pe.ed, p));
+            let c = self.val(b.edge_arg(pe.ed, q));
+            if a == c || a == vp && c == vq {
                 continue;
             }
-            b.succ_edges(term(b, src), &mut self.edges);
-            for e in 0..self.edges.len() {
-                let ed = self.edges[e];
-                if b.edge_target(ed) != k {
-                    continue;
-                }
-                let a = self.val(b.edge_arg(ed, p));
-                let c = self.val(b.edge_arg(ed, q));
-                if a == c || a == vp && c == vq {
-                    continue;
-                }
-                if (a & (VPARAM | VFLAG)) != 0 || (c & (VPARAM | VFLAG)) != 0 || a == VNONE || c == VNONE {
-                    return false;
-                }
-                let ta = b.insts[a as usize];
-                let tc = b.insts[c as usize];
-                let same_op = ta.op == tc.op && ta.ty == tc.ty && ta.aux == tc.aux && ta.c == tc.c && (ta.op >= O_ADD && ta.op <= O_ASHR || ta.op == O_PTRADD);
-                let steps = same_op && (self.val(ta.a) == vp && self.val(tc.a) == vq && self.val(ta.b) == self.val(tc.b) || self.val(
-                    ta.b,
-                ) == vp && self.val(tc.b) == vq && self.val(ta.a) == self.val(tc.a));
-                if !steps {
-                    return false;
-                }
+            if (a & (VPARAM | VFLAG)) != 0 || (c & (VPARAM | VFLAG)) != 0 || a == VNONE || c == VNONE {
+                return false;
+            }
+            let ta = b.insts[a as usize];
+            let tc = b.insts[c as usize];
+            let same_op = ta.op == tc.op && ta.ty == tc.ty && ta.aux == tc.aux && ta.c == tc.c && (ta.op >= O_ADD && ta.op <= O_ASHR || ta.op == O_PTRADD);
+            let steps = same_op && (self.val(ta.a) == vp && self.val(tc.a) == vq && self.val(ta.b) == self.val(tc.b) || self.val(
+                ta.b,
+            ) == vp && self.val(tc.b) == vq && self.val(ta.a) == self.val(tc.a));
+            if !steps {
+                return false;
             }
         }
         return true;
@@ -11873,23 +11548,13 @@ extend Opt {
                 return None;
             }
             let mut r = Option::<bool>::None;
-            for x in self.pred_at[k as usize]..self.pred_at[k as usize + 1] {
-                let src = self.preds[x as usize];
-                if x > self.pred_at[k as usize] && self.preds[x as usize - 1] == src {
-                    continue;
+            let mut pe = PredEdges::new(self, k);
+            while pe.next(self, b, k) {
+                let ri = self.implied(pk, b, pe.pb, pe.ed, b.edge_arg(pe.ed, p - kb.param_start), c, depth - 1);
+                if ri.is_none() || r.is_some() && r.unwrap() != ri.unwrap() {
+                    return None;
                 }
-                let st = term(b, src);
-                for n in 0..edge_count(st) {
-                    let ed = edge_of(b, st, n);
-                    if b.edge_target(ed) != k {
-                        continue;
-                    }
-                    let ri = self.implied(pk, b, src, ed, b.edge_arg(ed, p - kb.param_start), c, depth - 1);
-                    if ri.is_none() || r.is_some() && r.unwrap() != ri.unwrap() {
-                        return None;
-                    }
-                    r = ri;
-                }
+                r = ri;
             }
             return r;
         }
@@ -12245,17 +11910,8 @@ extend Opt {
         if t0.op == O_CALL && i as usize < self.nofx.len() {
             self.nofx[i as usize] = (pk.syms[b.syms[t0.a as usize] as usize].fx & (FX_WRITE | FX_ARG | FX_STALL)) == 0;
         }
-        let mut t = t0;
+        let mut t = self.remap_inst_ops(t0);
         let f = op_info(t.op).form;
-        if lv::operand_a(f) {
-            t.a = self.val(t.a);
-        }
-        if lv::operand_b(f) {
-            t.b = self.val(t.b);
-        }
-        if lv::operand_c(f) {
-            t.c = self.val(t.c);
-        }
         if !is_terminator(t.op) {
             if lv::operand_a(f) {
                 t.a = self.select_arm(pk, b, k, t.a);
@@ -14948,16 +14604,7 @@ extend Opt {
                 if t.op == O_PANIC || t.op == O_CALLIND || t.op == O_CALL && (pk.syms[b.syms[t.a as usize] as usize].fx & FX_STALL) != 0 {
                     return false;
                 }
-                self.fuses.truncate(0);
-                lv::uses_into(b, t, &mut self.fuses);
-                if is_terminator(t.op) {
-                    b.succ_edges(t, &mut self.edges);
-                    for g in 0..self.edges.len() {
-                        for q in 0..b.edge_nargs(self.edges[g]) {
-                            self.fuses.push(b.edge_arg(self.edges[g], q));
-                        }
-                    }
-                }
+                self.fuses_all_uses(b, t);
                 for u in 0..self.fuses.len() {
                     if self.fuses[u] != rp {
                         continue;
@@ -14985,16 +14632,7 @@ extend Opt {
             let bk = b.blocks[k];
             for i in bk.start..bk.start + bk.len {
                 let t = b.insts[i as usize];
-                self.fuses.truncate(0);
-                lv::uses_into(b, t, &mut self.fuses);
-                if is_terminator(t.op) {
-                    b.succ_edges(t, &mut self.edges);
-                    for g in 0..self.edges.len() {
-                        for q in 0..b.edge_nargs(self.edges[g]) {
-                            self.fuses.push(b.edge_arg(self.edges[g], q));
-                        }
-                    }
-                }
+                self.fuses_all_uses(b, t);
                 for u in 0..self.fuses.len() {
                     let v = self.fuses[u];
                     if slot_of(b, v) != s {
@@ -15487,13 +15125,10 @@ extend Opt {
             return false;
         }
         let q = (a & ~VPARAM) - b.blocks[k as usize].param_start;
-        for x in self.pred_at[k as usize]..self.pred_at[k as usize + 1] {
-            let st = term(b, self.preds[x as usize]);
-            for e in 0..edge_count(st) {
-                let ed = edge_of(b, st, e);
-                if b.edge_target(ed) == k && !self.at_most(b, self.val(b.edge_arg(ed, q)), n, depth - 1) {
-                    return false;
-                }
+        let mut pe = PredEdges::new(self, k);
+        while pe.next(self, b, k) {
+            if !self.at_most(b, self.val(b.edge_arg(pe.ed, q)), n, depth - 1) {
+                return false;
             }
         }
         return true;
@@ -15506,6 +15141,19 @@ extend Opt {
         }
         let x = b.insts[v as usize];
         return (x.op == O_ADD || x.op == O_SUB) && (int_bits(b, x.b).is_some() || x.op == O_ADD && int_bits(b, x.a).is_some());
+    }
+
+    fn fuses_all_uses(self: &mut Self, b: &Body, t: Inst) {
+        self.fuses.truncate(0);
+        lv::uses_into(b, t, &mut self.fuses);
+        if is_terminator(t.op) {
+            for g in 0..edge_count(t) {
+                let ed = edge_of(b, t, g);
+                for q in 0..b.edge_nargs(ed) {
+                    self.fuses.push(b.edge_arg(ed, q));
+                }
+            }
+        }
     }
 
     // Whether instruction `j` reads value `s` or its flag (operands as the walk replaced them).
@@ -15665,11 +15313,7 @@ extend Opt {
         }
         let s = pk.syms[b.syms[t.a as usize] as usize];
         let n = pk.spell(s.name);
-        let want = if t.ty == T_F64 {
-            "copysign"
-        } else {
-            "copysignf"
-        };
+        let want = ast::pick(t.ty == T_F64, "copysign", "copysignf");
         if s.kind != SK_FUNC || s.def != NONE || n != want {
             return false;
         }
@@ -15943,11 +15587,11 @@ extend Opt {
             if st.op == O_BR && !same_edge(b, st.b, st.c) {
                 let c = eq_const(b, st.a, b.edge_target(st.b) == q, n, CCMP_DEPTH);
                 if c.is_some() {
-                    return if self.entry_fact(pk, b, k, n, c.unwrap(), THREAD_DEPTH) == Some(true) {
-                        c
-                    } else {
-                        None
-                    };
+                    return ast::pick(
+                        self.entry_fact(pk, b, k, n, c.unwrap(), THREAD_DEPTH) == Some(true),
+                        c,
+                        Option::<u64>::None,
+                    );
                 }
             }
             q = src;
@@ -18947,24 +18591,8 @@ struct ConstSlot {
 }
 
 extend ConstSlot {
-    fn new() ConstSlot {
-        return ConstSlot {
-            slot: Vector::<u32>::new(),
-            off: Vector::<u64>::new(),
-            bad: Vector::<bool>::new(),
-            has: Vector::<bool>::new(),
-            adds: Vector::<u32>::new(),
-            us: Vector::<Value>::new(),
-            es: Vector::<u32>::new(),
-            stores: Vector::<u32>::new(),
-            bytes: Vector::<u8>::new(),
-            set: Vector::<bool>::new(),
-            relocs: Vector::<Reloc>::new(),
-            cnt: Vector::<u32>::new(),
-            work: Vector::<u32>::new(),
-            hold_bad: Vector::<bool>::new(),
-            held: Vector::<(u32, u32)>::new(),
-        };
+    const fn new() ConstSlot {
+        return ConstSlot {};
     }
 
     // The slots of `b` and the addresses they give, each instruction read a few times: whether a slot is
@@ -19424,14 +19052,7 @@ extend CallChunk {
         return CallChunk {
             lo: lo,
             hi: hi,
-            c: Calls {
-                at: Vector::<u32>::with_capacity(hi - lo + 1),
-                callee: Vector::<u32>::new(),
-                live: Vector::<bool>::new(),
-                arg_at: Vector::<u32>::new(),
-                arg: Vector::<u32>::new(),
-                bits: Vector::<u64>::new(),
-            },
+            c: Calls { at: Vector::<u32>::with_capacity(hi - lo + 1) },
             aat: Vector::<u32>::with_capacity(hi - lo + 1),
         };
     }
@@ -19935,10 +19556,7 @@ extend FxChunk {
             fx: Vector::<u8>::with_capacity(hi - lo),
             w: Vector::<u64>::with_capacity(hi - lo),
             esc: Vector::<u64>::with_capacity(hi - lo),
-            pass: Vector::<u64>::new(),
-            poff: Vector::<i64>::new(),
             at: Vector::<u32>::with_capacity(hi - lo + 1),
-            sp: Vector::<u64>::new(),
             sp_at: Vector::<u32>::with_capacity(hi - lo + 1),
         };
     }
@@ -20013,16 +19631,8 @@ struct FxScratch {
 }
 
 extend FxScratch {
-    fn new() FxScratch {
-        return FxScratch {
-            state: Vector::<u8>::new(),
-            path: Vector::<u64>::new(),
-            es: Vector::<u32>::new(),
-            der: Vector::<u32>::new(),
-            doff: Vector::<i64>::new(),
-            uses: Vector::<Value>::new(),
-            edges: Vector::<u32>::new(),
-        };
+    const fn new() FxScratch {
+        return FxScratch {};
     }
 }
 
@@ -22913,22 +22523,8 @@ const fn slot_place(b: &Body, v: Value, off: &mut i64) u32 {
 
 // Whether address `v` of `b` is a slot's address plus constant offsets.
 const fn slot_based(b: &Body, v: Value) bool {
-    let mut x = v;
-    // Each step goes to an earlier address of the chain: at most the instruction count.
-    for _ in 0..b.insts.len() {
-        if (x & (VPARAM | VFLAG)) != 0 {
-            return false;
-        }
-        let t = b.insts[x as usize];
-        if t.op == O_SLOTADDR {
-            return true;
-        }
-        if t.op != O_PTRADD || t.b != VNONE {
-            return false;
-        }
-        x = t.a;
-    }
-    return false;
+    let mut off: i64 = 0;
+    return slot_place(b, v, &mut off) != NONE;
 }
 
 // Pointer load `i` of `b`, of read-only data of the package at the place of a relocation (a method in a
@@ -25000,21 +24596,9 @@ const fn twins(b: &Body, x: u32, y: u32) bool {
         if f > F_STORE && f != F_OVF && f != F_RET {
             return false;
         }
-        let a = if lv::operand_a(f) {
-            twin_val(bx, by, s.a, u.a)
-        } else {
-            s.a == u.a
-        };
-        let bb = if lv::operand_b(f) {
-            twin_val(bx, by, s.b, u.b)
-        } else {
-            s.b == u.b
-        };
-        let c = if lv::operand_c(f) {
-            twin_val(bx, by, s.c, u.c)
-        } else {
-            s.c == u.c
-        };
+        let a = !lv::operand_a(f) && s.a == u.a || lv::operand_a(f) && twin_val(bx, by, s.a, u.a);
+        let bb = !lv::operand_b(f) && s.b == u.b || lv::operand_b(f) && twin_val(bx, by, s.b, u.b);
+        let c = !lv::operand_c(f) && s.c == u.c || lv::operand_c(f) && twin_val(bx, by, s.c, u.c);
         if !a || !bb || !c {
             return false;
         }
@@ -25486,28 +25070,8 @@ struct ColdRegion {
 }
 
 extend ColdRegion {
-    fn new() ColdRegion {
-        return ColdRegion {
-            entry: NONE,
-            nentry: 0,
-            ends: true,
-            rets: false,
-            exit: NONE,
-            rty: T_NONE,
-            blocks: Vector::<u32>::new(),
-            ins: Vector::<Value>::new(),
-            tys: Vector::<u32>::new(),
-            in_r: Vector::<bool>::new(),
-            noret: Vector::<bool>::new(),
-            npred: Vector::<u32>::new(),
-            inner: Vector::<u32>::new(),
-            iblk: Vector::<u32>::new(),
-            pblk: Vector::<u32>::new(),
-            uout: Vector::<bool>::new(),
-            sout: Vector::<bool>::new(),
-            loc: Vector::<Value>::new(),
-            vals: Vector::<Value>::new(),
-        };
+    const fn new() ColdRegion {
+        return ColdRegion { entry: NONE, ends: true, exit: NONE, rty: T_NONE };
     }
 }
 
@@ -26707,6 +26271,17 @@ const fn outside(b: &Body, v: Value, k: u32) bool {
     return !in_block(b, v, k);
 }
 
+// If `t` compares `a` with a constant via `C_EQ`/`C_NE`, return that constant.
+const fn cmp_const_rhs(b: &Body, t: Inst, a: Value) Option<u64> {
+    if t.a == a {
+        return int_bits(b, t.b);
+    }
+    if t.b == a {
+        return int_bits(b, t.a);
+    }
+    return None;
+}
+
 // Whether value `a` equals constant `c` (`m` its type's mask) where condition `v` is `want` (true: not 0):
 // an equality or inequality of `a` with a constant settles it, as each operand of an `and` that holds and
 // of an `or` that does not, `depth` levels down. None when they do not.
@@ -26716,13 +26291,7 @@ fn cond_fact(b: &Body, v: Value, want: bool, a: Value, c: u64, m: u64, depth: u3
     }
     let t = b.insts[v as usize];
     if t.op == O_ICMP && (t.aux == C_EQ || t.aux == C_NE) {
-        let k2: Option<u64> = if t.a == a {
-            int_bits(b, t.b)
-        } else if t.b == a {
-            int_bits(b, t.a)
-        } else {
-            None
-        };
+        let k2 = cmp_const_rhs(b, t, a);
         if k2.is_none() {
             return None;
         }
@@ -26755,13 +26324,7 @@ fn eq_const(b: &Body, v: Value, want: bool, n: Value, depth: u32) Option<u64> {
     }
     let t = b.insts[v as usize];
     if t.op == O_ICMP && t.aux == C_EQ == want && (t.aux == C_EQ || t.aux == C_NE) {
-        return if t.a == n {
-            int_bits(b, t.b)
-        } else if t.b == n {
-            int_bits(b, t.a)
-        } else {
-            None
-        };
+        return cmp_const_rhs(b, t, n);
     }
     if t.ty == T_I8 && (t.op == O_AND && want || t.op == O_OR && !want) {
         let r = eq_const(b, t.a, want, n, depth - 1);
@@ -28136,35 +27699,19 @@ lemma ashr_ashr_64(x: u64, a: u64, b: u64)
 
 // The lesser and the greater of `a` and `b`, unsigned and signed.
 spec fn umin(ty: u8, a: u64, b: u64) u64 {
-    return if le::icmp(C_ULT, ty, 8, a, b) {
-        a
-    } else {
-        b
-    };
+    return ast::pick(le::icmp(C_ULT, ty, 8, a, b), a, b);
 }
 
 spec fn umax(ty: u8, a: u64, b: u64) u64 {
-    return if le::icmp(C_ULT, ty, 8, a, b) {
-        b
-    } else {
-        a
-    };
+    return ast::pick(le::icmp(C_ULT, ty, 8, a, b), b, a);
 }
 
 spec fn smin(ty: u8, a: u64, b: u64) u64 {
-    return if le::icmp(C_SLT, ty, 8, a, b) {
-        a
-    } else {
-        b
-    };
+    return ast::pick(le::icmp(C_SLT, ty, 8, a, b), a, b);
 }
 
 spec fn smax(ty: u8, a: u64, b: u64) u64 {
-    return if le::icmp(C_SLT, ty, 8, a, b) {
-        b
-    } else {
-        a
-    };
+    return ast::pick(le::icmp(C_SLT, ty, 8, a, b), b, a);
 }
 
 // Two comparisons of one value with two bounds: one with the lesser or the greater (`x <u a && x <u b` is

@@ -4942,12 +4942,7 @@ extend Lower {
         };
         let z = self.zero(self.vty(f));
         let fail = self.icmp(C_NE, f, z);
-        let pb = self.cold_block();
-        let next = self.block();
-        let ep = self.edge(pb, NONE, NONE);
-        let en = self.edge(next, NONE, NONE);
-        let _ = self.inst(O_BR, T_NONE, 0, fail, ep, en);
-        self.b.begin(pb);
+        let next = self.br_cold(fail);
         if m1 == VNONE {
             self.lane_panic(msg0, f);
         } else {
@@ -4958,9 +4953,7 @@ extend Lower {
             let s = self.icmp(C_NE, in0, z);
             let p0 = self.cold_block();
             let p1 = self.cold_block();
-            let e0 = self.edge(p0, NONE, NONE);
-            let e1 = self.edge(p1, NONE, NONE);
-            let _ = self.inst(O_BR, T_NONE, 0, s, e0, e1);
+            self.br(s, p0, p1);
             self.b.begin(p0);
             self.lane_panic(msg0, f);
             self.b.begin(p1);
@@ -4972,12 +4965,7 @@ extend Lower {
     // When `fail` is not 0, the call of the runtime's trap `name` with `args` (of types `tys`), which does
     // not return.
     fn trap_call(self: &mut Self, fail: Value, name: str, args: []Value, tys: []u32) {
-        let pb = self.cold_block();
-        let next = self.block();
-        let ep = self.edge(pb, NONE, NONE);
-        let en = self.edge(next, NONE, NONE);
-        let _ = self.inst(O_BR, T_NONE, 0, fail, ep, en);
-        self.b.begin(pb);
+        let next = self.br_cold(fail);
         let _ = self.call_sym(name, args, tys, T_NONE);
         let _ = self.inst(O_UNREACHABLE, T_NONE, 0, VNONE, VNONE, VNONE);
         self.b.begin(next);
@@ -5002,6 +4990,28 @@ extend Lower {
         let k = self.block();
         self.b.blocks.index_mut(k as usize).flags = BLOCK_COLD;
         return k;
+    }
+
+    // Unconditional jump to block `dst` with no edge arguments.
+    fn jmp(self: &mut Self, dst: u32) {
+        let e = self.edge(dst, NONE, NONE);
+        let _ = self.inst(O_JMP, T_NONE, 0, e, VNONE, VNONE);
+    }
+
+    // Conditional branch on `cond` to `yes` / `no` with no edge arguments.
+    fn br(self: &mut Self, cond: Value, yes: u32, no: u32) {
+        let ey = self.edge(yes, NONE, NONE);
+        let en = self.edge(no, NONE, NONE);
+        let _ = self.inst(O_BR, T_NONE, 0, cond, ey, en);
+    }
+
+    // Branch on `fail` to a fresh cold block (begun here) vs a fresh continuation block (returned).
+    fn br_cold(self: &mut Self, fail: Value) u32 {
+        let pb = self.cold_block();
+        let next = self.block();
+        self.br(fail, pb, next);
+        self.b.begin(pb);
+        return next;
     }
 
     // A panic with `msg` at the lowest lane set in mask `m`.
@@ -5233,9 +5243,7 @@ extend Lower {
         let sb = self.block();
         self.b.blocks.index_mut(sb as usize).flags = BLOCK_UNLIKELY;
         let join = self.block();
-        let ef = self.edge(fb, NONE, NONE);
-        let et = self.edge(nb, NONE, NONE);
-        let _ = self.inst(O_BR, T_NONE, 0, fast, ef, et);
+        self.br(fast, fb, nb);
         self.b.begin(nb);
         let all = self.inst(O_POPCNT, T_I64, 0, m, VNONE, VNONE);
         let cnt = self.int_to(all, it, false);
@@ -5248,22 +5256,18 @@ extend Lower {
         let room = self.inst(O_SELECT, it, 0, inside, more, self.iconst(it, 0));
         let need = self.arith(O_ADD, cnt, self.iconst(it, tl));
         let tight = self.icmp(C_ULT, need, room);
-        let eh = self.edge(hb, NONE, NONE);
-        let es = self.edge(sb, NONE, NONE);
-        let _ = self.inst(O_BR, T_NONE, 0, tight, eh, es);
+        self.br(tight, hb, sb);
         self.b.begin(fb);
         let p = self.ptradd(ptr, st, lb, 0);
         let fc = self.compress_steps(&swz, args[3], p, m, steps, cl, ub, cb, pop, tbl, tcnt);
         self.store(fc, cs, 0, false);
-        let ej = self.edge(join, NONE, NONE);
-        let _ = self.inst(O_JMP, T_NONE, 0, ej, VNONE, VNONE);
+        self.jmp(join);
         if ub == 0 {
             self.b.begin(hb);
             let hp = self.ptradd(ptr, st, lb, 0);
             let _ = self.compress_steps(&swz, args[3], hp, m, steps, cl, ub, cb, pop, tbl, tcnt);
             self.store(cnt, cs, 0, false);
-            let eh2 = self.edge(join, NONE, NONE);
-            let _ = self.inst(O_JMP, T_NONE, 0, eh2, VNONE, VNONE);
+            self.jmp(join);
         }
         if ub == 4 {
             // Half h of step h / 2: the row of its mask bits at the half's place moves its active lanes
@@ -5297,8 +5301,7 @@ extend Lower {
                 hk = self.arith(O_ADD, hk, self.int_to(pc, it, false));
             }
             self.store(cnt, cs, 0, false);
-            let eh2 = self.edge(join, NONE, NONE);
-            let _ = self.inst(O_JMP, T_NONE, 0, eh2, VNONE, VNONE);
+            self.jmp(join);
         }
         self.b.begin(sb);
         // `start > len` or `count > len - start`: the trap names the count, the start and the length.
@@ -5309,8 +5312,7 @@ extend Lower {
         self.b.blocks.index_mut(last).flags = BLOCK_UNLIKELY;
         let _ = self.vop(code | VOP_UNCHECKED, rt, args, VNONE);
         self.store(cnt, cs, 0, false);
-        let ej2 = self.edge(join, NONE, NONE);
-        let _ = self.inst(O_JMP, T_NONE, 0, ej2, VNONE, VNONE);
+        self.jmp(join);
         self.b.begin(pb);
         let tys: [u32; 3] = [T_I64 as u32, T_I64 as u32, T_I64 as u32];
         let targs: [Value; 3] = [
@@ -5351,12 +5353,7 @@ extend Lower {
         let past = self.vop((irc::OP_SIMD + irc::SIMD_CMP_GE as u32) as u16, mt, [args[1], lanes_lim], VNONE);
         let active = self.arith(O_AND, past, m);
         let fail = self.icmp(C_NE, active, self.zero(mt));
-        let pb = self.cold_block();
-        let next = self.block();
-        let ep = self.edge(pb, NONE, NONE);
-        let en = self.edge(next, NONE, NONE);
-        let _ = self.inst(O_BR, T_NONE, 0, fail, ep, en);
-        self.b.begin(pb);
+        let next = self.br_cold(fail);
         // The lowest failing lane and its index, read from the indices in a slot.
         let lane = self.inst(O_CTZ, T_I64, 0, self.int_to(active, T_I64, false), VNONE, VNONE);
         let s = self.b.slot(type_bytes(xt, self.pkg.ptr_bytes), log2(type_align(xt, self.pkg.ptr_bytes)) as u8);
@@ -6233,9 +6230,7 @@ extend Lower {
                 ];
                 let pb = self.cold_block();
                 let b2 = self.block();
-                let e1 = self.edge(pb, NONE, NONE);
-                let e2 = self.edge(b2, NONE, NONE);
-                let _ = self.inst(O_BR, T_NONE, 0, f1, e1, e2);
+                self.br(f1, pb, b2);
                 self.b.begin(pb);
                 let _ = self.call_sym("__sc_vec_bounds", args[0..3], tys[0..3], T_NONE);
                 let _ = self.inst(O_UNREACHABLE, T_NONE, 0, VNONE, VNONE, VNONE);
@@ -6243,9 +6238,7 @@ extend Lower {
                 let room = self.arith(O_SUB, v[1], v[0]);
                 let f2 = self.icmp(C_UGT, v[2], room);
                 let next = self.block();
-                let e3 = self.edge(pb, NONE, NONE);
-                let e4 = self.edge(next, NONE, NONE);
-                let _ = self.inst(O_BR, T_NONE, 0, f2, e3, e4);
+                self.br(f2, pb, next);
                 self.b.begin(next);
             } else {
                 self.check(f1, "index out of bounds");
@@ -6907,15 +6900,12 @@ extend Lower {
         let head = self.block();
         let body = self.block();
         let done = self.block();
-        let eh = self.edge(head, NONE, NONE);
-        let _ = self.inst(O_JMP, T_NONE, 0, eh, VNONE, VNONE);
+        self.jmp(head);
         self.b.begin(head);
         let i = self.load(pi, cnt, 0, false);
         let lim = self.iconst(pi, n as u64);
         let more = self.icmp(C_ULT, i, lim);
-        let eb = self.edge(body, NONE, NONE);
-        let ed = self.edge(done, NONE, NONE);
-        let _ = self.inst(O_BR, T_NONE, 0, more, eb, ed);
+        self.br(more, body, done);
         self.b.begin(body);
         let i2 = self.load(pi, cnt, 0, false);
         let ea = self.ptradd(dst, i2, ei.size, 0);
@@ -6927,8 +6917,7 @@ extend Lower {
         let one = self.iconst(pi, 1);
         let nx = self.arith(O_ADD, i2, one);
         self.store(nx, cnt, 0, false);
-        let eh2 = self.edge(head, NONE, NONE);
-        let _ = self.inst(O_JMP, T_NONE, 0, eh2, VNONE, VNONE);
+        self.jmp(head);
         self.b.begin(done);
         return true;
     }
@@ -7563,9 +7552,7 @@ extend Lower {
         let bd = self.block();
         let bt = self.block();
         let bj = self.block();
-        let ed = self.edge(bd, NONE, NONE);
-        let et = self.edge(bt, NONE, NONE);
-        let _ = self.inst(O_BR, T_NONE, 0, same, ed, et);
+        self.br(same, bd, bt);
         for k in 0..2 {
             self.b.begin(ast::pick(k == 0, bd, bt));
             let f = if k == 0 {
@@ -7577,8 +7564,7 @@ extend Lower {
             if slot != VNONE {
                 self.store(r, slot, 0, false);
             }
-            let ej = self.edge(bj, NONE, NONE);
-            let _ = self.inst(O_JMP, T_NONE, 0, ej, VNONE, VNONE);
+            self.jmp(bj);
         }
         self.b.begin(bj);
         return if slot != VNONE {
@@ -7823,9 +7809,7 @@ extend Lower {
         let cold = self.block();
         self.b.blocks.index_mut(cold as usize).flags = BLOCK_UNLIKELY;
         let join = self.block();
-        let ec = self.edge(cold, NONE, NONE);
-        let ej = self.edge(join, NONE, NONE);
-        let _ = self.inst(O_BR, T_NONE, 0, hit, ec, ej);
+        self.br(hit, cold, join);
         self.b.begin(cold);
         let none: []Value = [];
         let nt: []u32 = [];
@@ -7834,8 +7818,7 @@ extend Lower {
             let cr = self.call_sym("__sc_cancel_tick", none, nt, T_I32);
             self.store(cr, r, 0, false);
         }
-        let ej2 = self.edge(join, NONE, NONE);
-        let _ = self.inst(O_JMP, T_NONE, 0, ej2, VNONE, VNONE);
+        self.jmp(join);
         self.b.begin(join);
         if !cancel {
             return z;
@@ -8203,9 +8186,7 @@ extend Lower {
             };
             let body = self.block();
             join = self.block();
-            let eb = self.edge(body, NONE, NONE);
-            let ej = self.edge(join, NONE, NONE);
-            let _ = self.inst(O_BR, T_NONE, 0, f, eb, ej);
+            self.br(f, body, join);
             self.b.begin(body);
         }
         let mut ok = true;
@@ -8220,8 +8201,7 @@ extend Lower {
             return false;
         }
         if join != NONE {
-            let ej = self.edge(join, NONE, NONE);
-            let _ = self.inst(O_JMP, T_NONE, 0, ej, VNONE, VNONE);
+            self.jmp(join);
             self.b.begin(join);
         }
         return true;
@@ -8273,15 +8253,12 @@ extend Lower {
             let head = self.block();
             let body = self.block();
             let done = self.block();
-            let eh = self.edge(head, NONE, NONE);
-            let _ = self.inst(O_JMP, T_NONE, 0, eh, VNONE, VNONE);
+            self.jmp(head);
             self.b.begin(head);
             let i = self.load(pi, cnt, 0, false);
             let lim = self.iconst(pi, n as u64);
             let more = self.icmp(C_ULT, i, lim);
-            let eb = self.edge(body, NONE, NONE);
-            let ed = self.edge(done, NONE, NONE);
-            let _ = self.inst(O_BR, T_NONE, 0, more, eb, ed);
+            self.br(more, body, done);
             self.b.begin(body);
             let i2 = self.load(pi, cnt, 0, false);
             let ea = self.ptradd(addr, i2, ei.size, 0);
@@ -8292,8 +8269,7 @@ extend Lower {
             let one = self.iconst(pi, 1);
             let nx = self.arith(O_ADD, i3, one);
             self.store(nx, cnt, 0, false);
-            let eh2 = self.edge(head, NONE, NONE);
-            let _ = self.inst(O_JMP, T_NONE, 0, eh2, VNONE, VNONE);
+            self.jmp(head);
             self.b.begin(done);
             return true;
         }
@@ -8911,33 +8887,20 @@ extend Lower {
     // A processor or runtime primitive `sc_sys_<name>` (`O_SYS`): its operation over arguments `a`, the
     // value in `out` (VNONE for none). False when `name` names none.
     fn sys_prim(self: &mut Self, name: str, a: &Vector<Value>, out: &mut Value) bool {
-        let s = name.slice(7, name.len());
-        let code = if s == "spin" {
-            SYS_SPIN
-        } else if s == "barrier" {
-            SYS_BARRIER
-        } else if s == "keep" {
-            SYS_KEEP
-        } else if s == "cycles" {
-            SYS_CYCLES
-        } else if s == "fp_save" {
-            SYS_FPSAVE
-        } else if s == "gs_load" {
-            SYS_GSLOAD
-        } else if s == "gs_store" {
-            SYS_GSSTORE
-        } else if s == "cpuid" {
-            SYS_CPUID
-        } else if s == "xgetbv" {
-            SYS_XGETBV
-        } else if s == "svl" {
-            SYS_SVL
-        } else if s == "ctx_swap" {
-            SYS_CTXSWAP
-        } else if s == "ctx_entry" {
-            SYS_CTXENTRY
-        } else {
-            SYS_COUNT
+        let code = switch name.slice(7, name.len()) {
+            "spin" => SYS_SPIN,
+            "barrier" => SYS_BARRIER,
+            "keep" => SYS_KEEP,
+            "cycles" => SYS_CYCLES,
+            "fp_save" => SYS_FPSAVE,
+            "gs_load" => SYS_GSLOAD,
+            "gs_store" => SYS_GSSTORE,
+            "cpuid" => SYS_CPUID,
+            "xgetbv" => SYS_XGETBV,
+            "svl" => SYS_SVL,
+            "ctx_swap" => SYS_CTXSWAP,
+            "ctx_entry" => SYS_CTXENTRY,
+            _ => SYS_COUNT,
         };
         if code == SYS_COUNT || a.len() != sys_arity(code) as usize {
             return false;
@@ -8993,10 +8956,7 @@ extend Lower {
         if n == 1 && (name == "sc_int_overflow" || name == "sc_int_div_zero" || name == "sc_int_div_overflow") {
             // A trap with the operator's message; overflow wraps instead in a build without overflow checks.
             if !self.wrap || name != "sc_int_overflow" {
-                let sg = self.b.signature([T_PTR as u32][0..1], 1, false, T_NONE);
-                let at = self.b.pool_list(a[0..1]);
-                let k = self.sym("__sc_panic", SK_FUNC);
-                let _ = self.inst(O_CALL, T_NONE, 1, k, sg, at);
+                let _ = self.call_sym("__sc_panic", a[0..1], [T_PTR as u32][0..1], T_NONE);
             }
             return true;
         }
@@ -9081,10 +9041,7 @@ extend Lower {
             if self.pkg.cpu_of(&self.b).half == HALF_NONE {
                 // Unreachable behind `sc_has_f16` (0): an abort, as the C stubs, then a zero of the result's
                 // type for the code after it.
-                let sg = self.b.signature([T_PTR as u32][0..0], 0, false, T_NONE);
-                let at = self.b.pool_list(a[0..0]);
-                let k = self.sym("abort", SK_FUNC);
-                let _ = self.inst(O_CALL, T_NONE, 0, k, sg, at);
+                let _ = self.call_sym("abort", a[0..0], [T_PTR as u32][0..0], T_NONE);
                 *out = if to_f {
                     self.fconst(T_F32, 0)
                 } else {
@@ -9092,19 +9049,12 @@ extend Lower {
                 };
                 return true;
             }
-            *out = if to_f {
-                self.inst(O_HTOF, T_F32, 0, a[0], VNONE, VNONE)
-            } else {
-                self.inst(O_FTOH, T_I16, 0, a[0], VNONE, VNONE)
-            };
+            *out = self.inst(ast::pick(to_f, O_HTOF, O_FTOH), ast::pick(to_f, T_F32, T_I16), 0, a[0], VNONE, VNONE);
             return true;
         }
         if name.starts_with("sc_f128_") {
             // Unreachable behind `sc_has_f128` (0): the C stubs abort.
-            let sg = self.b.signature([T_PTR as u32][0..0], 0, false, T_NONE);
-            let at = self.b.pool_list(a[0..0]);
-            let k = self.sym("abort", SK_FUNC);
-            let _ = self.inst(O_CALL, T_NONE, 0, k, sg, at);
+            let _ = self.call_sym("abort", a[0..0], [T_PTR as u32][0..0], T_NONE);
             return true;
         }
         return false;
@@ -9259,8 +9209,7 @@ extend Lower {
             let mut fbl = Vector::<u32>::new();
             if fk {
                 let k = self.block();
-                let ek = self.edge(k, NONE, NONE);
-                let _ = self.inst(O_JMP, T_NONE, 0, ek, VNONE, VNONE);
+                self.jmp(k);
                 fbl.push(k);
             } else {
                 self.order_switch(v[fi as usize], fcodes, &mut fbl);
@@ -9282,8 +9231,7 @@ extend Lower {
                     if !self.atomic(c, b, t, v, ast::pick(sk, so, i as i64), f, rslot, dti.mty) {
                         return false;
                     }
-                    let ed = self.edge(done, NONE, NONE);
-                    let _ = self.inst(O_JMP, T_NONE, 0, ed, VNONE, VNONE);
+                    self.jmp(done);
                 }
             }
             self.b.begin(done);
@@ -12859,8 +12807,7 @@ extend Lower {
             let islot = self.new_slot(TyI { cls: VC_SCALAR, mty: pi, size: pb, align: pb });
             self.store(zero, islot, 0, false);
             let lp = self.block();
-            let el = self.edge(lp, NONE, NONE);
-            let _ = self.inst(O_JMP, T_NONE, 0, el, VNONE, VNONE);
+            self.jmp(lp);
             self.b.begin(lp);
             let i = self.load(pi, islot, 0, false);
             let pa = self.ptradd(argv, i, pb, 0);
@@ -12877,9 +12824,7 @@ extend Lower {
             let i1 = self.arith(O_ADD, i, self.iconst(pi, 1));
             self.store(i1, islot, 0, false);
             let more = self.icmp(C_ULT, i1, n);
-            let eb = self.edge(lp, NONE, NONE);
-            let ed = self.edge(done, NONE, NONE);
-            let _ = self.inst(O_BR, T_NONE, 0, more, eb, ed);
+            self.br(more, lp, done);
             self.b.begin(done);
             args.push(vec);
             atys.push(AGG | lt);
@@ -12979,9 +12924,7 @@ extend Lower {
                     }
                     let body = self.block();
                     skip = self.block();
-                    let eb = self.edge(body, NONE, NONE);
-                    let es = self.edge(skip, NONE, NONE);
-                    let _ = self.inst(O_BR, T_NONE, 0, hit, eb, es);
+                    self.br(hit, body, skip);
                     self.b.begin(body);
                 }
                 for j in k..end {
@@ -12995,8 +12938,7 @@ extend Lower {
                     }
                 }
                 if skip != NONE {
-                    let es = self.edge(skip, NONE, NONE);
-                    let _ = self.inst(O_JMP, T_NONE, 0, es, VNONE, VNONE);
+                    self.jmp(skip);
                     self.b.begin(skip);
                 }
             }

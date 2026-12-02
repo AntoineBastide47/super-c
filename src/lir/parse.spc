@@ -928,41 +928,28 @@ extend<'a> Parser<'a> {
         return true;
     }
 
-    // A value operand in field `field` of the instruction about to be added.
-    fn inst_value(self: &mut Self, field: u64, out: &mut u32) bool {
+    // Record a value operand (at instruction `field`, or in the pool when `pool` is true).
+    fn fixed_value(self: &mut Self, at: u64, pool: bool, out: &mut u32) bool {
         let mut fx = false;
         if !self.value(out, &mut fx) {
             return false;
         }
         if fx {
-            self.fixes.push(
-                Fix {
-                    at: self.body.insts.len() as u64 << 2 | field,
-                    pool: false,
-                    line: self.line_no,
-                    col: self.at - self.line_start + 1,
-                },
-            );
+            self.fixes.push(Fix { at: at, pool: pool, line: self.line_no, col: self.at - self.line_start + 1 });
         }
         return true;
+    }
+
+    // A value operand in field `field` of the instruction about to be added.
+    fn inst_value(self: &mut Self, field: u64, out: &mut u32) bool {
+        return self.fixed_value(self.body.insts.len() as u64 << 2 | field, false, out);
     }
 
     // A value appended to the pool.
     fn pool_value(self: &mut Self) bool {
         let mut v: u32 = 0;
-        let mut fx = false;
-        if !self.value(&mut v, &mut fx) {
+        if !self.fixed_value(self.body.pool.len() as u64, true, &mut v) {
             return false;
-        }
-        if fx {
-            self.fixes.push(
-                Fix {
-                    at: self.body.pool.len() as u64,
-                    pool: true,
-                    line: self.line_no,
-                    col: self.at - self.line_start + 1,
-                },
-            );
         }
         self.body.pool.push(v);
         return true;
@@ -1191,33 +1178,12 @@ extend<'a> Parser<'a> {
                 return self.fail("unknown vector operation");
             }
             pi += 1;
-            if pi < self.parts.len() && self.parts[pi] == "s" {
-                t.aux |= VOP_SIGNED;
-                pi += 1;
-            }
-            if pi < self.parts.len() && self.parts[pi] == "ds" {
-                t.aux |= VOP_DSIGNED;
-                pi += 1;
-            }
-            if pi < self.parts.len() && self.parts[pi] == "unchecked" {
-                t.aux |= VOP_UNCHECKED;
-                pi += 1;
-            }
-            if pi < self.parts.len() && self.parts[pi] == "num" {
-                t.aux |= VOP_NUM;
-                pi += 1;
-            }
-            if pi < self.parts.len() && self.parts[pi] == "number" {
-                t.aux |= VOP_NUMBER;
-                pi += 1;
-            }
-            if pi < self.parts.len() && self.parts[pi] == "first" {
-                t.aux |= VOP_FIRST;
-                pi += 1;
-            }
-            if pi < self.parts.len() && self.parts[pi] == "pred" {
-                t.aux |= VOP_PRED;
-                pi += 1;
+            let vf: [](u16, str<'static>) = VOP_FLAGS;
+            for k in 0..vf.len() {
+                if pi < self.parts.len() && self.parts[pi] == vf[k].1 {
+                    t.aux |= vf[k].0;
+                    pi += 1;
+                }
             }
         }
         if op == O_ACAS {

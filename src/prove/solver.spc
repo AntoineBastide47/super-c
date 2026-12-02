@@ -310,29 +310,8 @@ struct Cell<const B: usize> {
 }
 
 extend<const B: usize> Lp<B> {
-    fn new() Lp<B> {
-        return Lp::<B> {
-            na: 0,
-            nv: 0,
-            nr: 0,
-            atom: Vector::<u32>::new(),
-            ix: Map::<u32, u32>::new(),
-            lo: Vector::<Num<B>>::new(),
-            hi: Vector::<Num<B>>::new(),
-            has_lo: Vector::<bool>::new(),
-            has_hi: Vector::<bool>::new(),
-            lo_r: Vector::<RowRef>::new(),
-            hi_r: Vector::<RowRef>::new(),
-            val: Vector::<Q<B>>::new(),
-            row_of: Vector::<u32>::new(),
-            var_of: Vector::<u32>::new(),
-            rows: Vector::<Vector<Cell<B>>>::new(),
-            scratch: Vector::<Cell<B>>::new(),
-            expl: Vector::<QMult<B>>::new(),
-            ovf: false,
-            ovf_seen: false,
-            pivots: 0,
-        };
+    const fn new() Lp<B> {
+        return Lp::<B> {};
     }
 
     // Set up the rows `rows` (terms in `pool`), each atom as near 0 as its bounds allow, or with
@@ -965,72 +944,14 @@ extend<const B: usize> Solver<B> {
         let mut fstart = Vector::<u32>::new();
         fstart.push(0);
         return Solver::<B> {
-            cc_roots: Vector::<u32>::new(),
-            cc_valid: false,
-            fails: Map::<u64, u32>::new(),
-            fatom: Vector::<u32>::new(),
-            fval: Vector::<Num<B>>::new(),
             fstart: fstart,
-            sat_cut: false,
-            warm: Map::<u32, Num<B>>::new(),
-            steps: 0,
             limit: STEP_BUDGET,
-            gave_up: false,
             poll: no_poll,
-            pctx: null,
-            polling: false,
-            poll_left: 0,
-            halted: false,
-            model: Vector::<u32>::new(),
-            mval: Vector::<Num<B>>::new(),
-            lin: Vector::<LinTerm<B>>::new(),
-            stack: Vector::<LinTerm<B>>::new(),
-            lrows: Vector::<LRow<B>>::new(),
-            lpool: Vector::<LinTerm<B>>::new(),
             lp: Lp::<B>::new(),
-            frames: Vector::<Frame<B>>::new(),
-            fixes: Vector::<Fix<B>>::new(),
-            tangents: 0,
-            nla_on: false,
-            nla_allowed: false,
-            gden: Vector::<Num<B>>::new(),
             pf: Proof::<B>::new(),
             kn: Kernel::<B>::new(),
             sat: Sat::new(),
-            bvisit: Map::<u32, bool>::new(),
-            uf: Map::<u32, u32>::new(),
-            ufirst: Vector::<u32>::new(),
-            cc_on: false,
-            cc_term: Vector::<u32>::new(),
-            cc_ix: Map::<u32, u32>::new(),
-            rep: Vector::<u32>::new(),
-            next: Vector::<u32>::new(),
-            size: Vector::<u32>::new(),
-            ostart: Vector::<u32>::new(),
-            olist: Vector::<u32>::new(),
-            ustart: Vector::<u32>::new(),
-            ulist: Vector::<u32>::new(),
-            sig: Map::<u64, u32>::new(),
-            pend: Vector::<Edge>::new(),
-            edges: Vector::<Edge>::new(),
-            ehead: Vector::<u32>::new(),
-            enext: Vector::<u32>::new(),
-            memo: Map::<u64, u32>::new(),
-            eqf: Vector::<u32>::new(),
-            eqk: Map::<u64, bool>::new(),
-            tested: Map::<u64, bool>::new(),
-            ops: Vector::<u32>::new(),
-            seen: Vector::<u32>::new(),
-            sedge: Vector::<u32>::new(),
-            now: 0,
-            queue: Vector::<u32>::new(),
-            members: Vector::<u32>::new(),
-            ratoms: Map::<u32, bool>::new(),
-            erows: Vector::<ERow<B>>::new(),
-            epool: Vector::<LinTerm<B>>::new(),
             cut_for: NONE,
-            crows: Vector::<LRow<B>>::new(),
-            cpool: Vector::<LinTerm<B>>::new(),
         };
     }
 
@@ -3181,30 +3102,7 @@ extend<const B: usize> Solver<B> {
         if !lin_form(tm, t, Num::<B>::one(), &mut k, &mut lin, &mut self.stack) {
             return None;
         }
-        let mut s = k;
-        for j in 0..lin.len() {
-            let e = lin[j];
-            let v = switch self.lp.ix.get(&e.atom) {
-                Some(v) => self.lp.val[(*v) as usize].n,
-                None => {
-                    return None;
-                },
-            };
-            switch ck(e.c.checked_mul(&v)) {
-                Some(m) => {
-                    switch ck(s.checked_add(&m)) {
-                        Some(r) => s = r,
-                        None => {
-                            return None;
-                        },
-                    }
-                },
-                None => {
-                    return None;
-                },
-            }
-        }
-        return Some(s);
+        return self.eval_lin_model(&lin, k, false);
     }
 
     fn new_node(self: &mut Self) u32 {
@@ -3267,6 +3165,35 @@ extend<const B: usize> Solver<B> {
         }
     }
 
+    fn eval_lin_model(self: &Self, lin: &Vector<LinTerm<B>>, k: Num<B>, require_int: bool) Option<Num<B>> {
+        let mut s = k;
+        for j in 0..lin.len() {
+            let e = lin[j];
+            let v = switch self.lp.ix.get(&e.atom) {
+                Some(x) => self.lp.val[(*x) as usize],
+                None => {
+                    return None;
+                },
+            };
+            if require_int && v.d != Num::<B>::one() {
+                return None;
+            }
+            let m = switch ck(e.c.checked_mul(&v.n)) {
+                Some(p) => p,
+                None => {
+                    return None;
+                },
+            };
+            s = (switch ck(s.checked_add(&m)) {
+                Some(q) => q,
+                None => {
+                    return None;
+                },
+            });
+        }
+        return Some(s);
+    }
+
     // The value of integer term `t` in the simplex's model, None when an atom of it has none.
     fn model_value(self: &mut Self, tm: &Terms<B>, t: u32) Option<Num<B>> {
         self.lin.clear();
@@ -3274,33 +3201,7 @@ extend<const B: usize> Solver<B> {
         if !lin_form(tm, t, Num::<B>::one(), &mut k, &mut self.lin, &mut self.stack) {
             return None;
         }
-        let mut s = k;
-        for j in 0..self.lin.len() {
-            let e = self.lin[j];
-            let v = switch self.lp.ix.get(&e.atom) {
-                Some(x) => self.lp.val[(*x) as usize],
-                None => {
-                    return None;
-                },
-            };
-            if v.d != Num::<B>::one() {
-                return None;
-            }
-            switch ck(e.c.checked_mul(&v.n)) {
-                Some(p) => {
-                    switch ck(s.checked_add(&p)) {
-                        Some(q) => s = q,
-                        None => {
-                            return None;
-                        },
-                    }
-                },
-                None => {
-                    return None;
-                },
-            }
-        }
-        return Some(s);
+        return self.eval_lin_model(&self.lin, k, true);
     }
 
     // ---- the closure ---------------------------------------------------------------------------
@@ -3735,11 +3636,7 @@ extend<const B: usize> Solver<B> {
                     break;
                 }
                 let ed = self.edges[(h / 2) as usize];
-                let y = if (h & 1) == 0 {
-                    ed.v
-                } else {
-                    ed.u
-                };
+                let y = pick((h & 1) == 0, ed.v, ed.u);
                 if self.seen[y as usize] != self.now {
                     self.seen.set(y as usize, self.now);
                     self.sedge.set(y as usize, h);
@@ -3760,11 +3657,7 @@ extend<const B: usize> Solver<B> {
             let h = self.sedge[x as usize];
             path.push(h);
             let ed = self.edges[(h / 2) as usize];
-            x = if (h & 1) == 0 {
-                ed.u
-            } else {
-                ed.v
-            };
+            x = pick((h & 1) == 0, ed.u, ed.v);
         }
         // Walk it from `u`: each edge's fact, chained by transitivity.
         let mut cur = NONE;
@@ -3781,11 +3674,7 @@ extend<const B: usize> Solver<B> {
                 continue;
             }
             let ed = self.edges[(h / 2) as usize];
-            let far = if (h & 1) == 0 {
-                ed.v
-            } else {
-                ed.u
-            };
+            let far = pick((h & 1) == 0, ed.v, ed.u);
             cur = self.add_fact(
                 Fact { a: self.cc_term[u as usize], b: self.cc_term[far as usize], p: cur, q: g, kind: F_TRANS },
             );

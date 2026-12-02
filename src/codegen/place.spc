@@ -145,6 +145,15 @@ pub(package) struct Mv {
 
 extend Mv as Copy {}
 
+// A pending condition: the flags hold the result of the instruction before, which a branch or select
+// right after reads instead of a value.
+pub(package) struct Cond {
+    pub(package) inst: u32,
+    pub(package) cc: u32,
+}
+
+extend Cond as Copy {}
+
 // A location: a register, memory at base + off, or a value to rematerialize.
 pub(package) struct Lc {
     pub(package) kind: u8, // LC_REG, LC_MEM, LC_VAL
@@ -214,10 +223,24 @@ pub(package) const fn loc_of(va: &Vector<Va>, x: u32, sp: u8, fp: u8) Lc {
     return Lc { kind: LC_VAL, reg: 0, off: 0, val: x };
 }
 
+pub(package) const fn lc_reg(reg: u8) Lc {
+    return Lc { kind: LC_REG, reg: reg, off: 0, val: NONE };
+}
+
+pub(package) const fn lc_mem(reg: u8, off: i32) Lc {
+    return Lc { kind: LC_MEM, reg: reg, off: off, val: NONE };
+}
+
+pub(package) const fn mv(src: Lc, dst: Lc, v: bool, bytes: u32) Mv {
+    return Mv { src: src, dst: dst, v: v, bytes: bytes, done: false };
+}
+
+pub(package) const fn mv_reg(src: Lc, reg: u8, v: bool, bytes: u32) Mv {
+    return Mv { src: src, dst: lc_reg(reg), v: v, bytes: bytes, done: false };
+}
+
 /// A generator the parallel-move resolver (`resolve_moves`) drives.
 pub(package) interface Mover {
-    /// The pending moves.
-    fn moves(self: &mut Self) &mut Vector<Mv>;
     /// One move of `bytes` bytes (`v`: a float or memory value) from `src` to `dst`.
     fn do_move(self: &mut Self, src: Lc, dst: Lc, v: bool, bytes: u32);
     /// A location that breaks a cycle by holding move `m`'s source: a free register of its file, else a free
@@ -245,8 +268,8 @@ pub(package) const fn move_regs(mv: &Vector<Mv>) u64 {
 
 /// Perform the pending moves of `g` as one parallel move: a move waits while its destination is a pending
 /// move's source; a cycle breaks through a scratch register or slot (`Mover::scratch`).
-pub(package) fn resolve_moves<G: Mover>(g: &mut G) {
-    let n = g.moves().len();
+pub(package) fn resolve_moves<G: RegGen + Mover>(g: &mut G) {
+    let n = g.cr_ref().mv.len();
     let mut left = n;
     // Each round performs a move or breaks a cycle (which frees one): at most 2n rounds.
     for _ in 0..2 * n + 1 {
@@ -255,22 +278,22 @@ pub(package) fn resolve_moves<G: Mover>(g: &mut G) {
         }
         let mut progress = false;
         for i in 0..n {
-            if g.moves()[i].done || blocked(g.moves(), i) {
+            if g.cr_ref().mv[i].done || blocked(&g.cr_ref().mv, i) {
                 continue;
             }
-            let m = g.moves()[i];
+            let m = g.cr_ref().mv[i];
             g.do_move(m.src, m.dst, m.v, m.bytes);
-            g.moves().index_mut(i).done = true;
+            g.cr_mut().mv.index_mut(i).done = true;
             left -= 1;
             progress = true;
         }
         if !progress {
             for i in 0..n {
-                if !g.moves()[i].done {
-                    let m = g.moves()[i];
+                if !g.cr_ref().mv[i].done {
+                    let m = g.cr_ref().mv[i];
                     let tmp = g.scratch(m);
                     g.do_move(m.src, tmp, m.v, m.bytes);
-                    g.moves().index_mut(i).src = tmp;
+                    g.cr_mut().mv.index_mut(i).src = tmp;
                     break;
                 }
             }
@@ -528,36 +551,19 @@ pub(package) fn tick_calls(b: &Body, lv: &lv::Live, pre: u32, can: u32, out: &mu
     }
 }
 
-/// A generator whose call arguments the stores before a call may relay (`arg_relays`).
-pub(package) interface Relays {
-    /// The body compiling.
-    fn body(self: &Self) &'static Body;
-    /// Its liveness facts.
-    fn live(self: &mut Self) &mut lv::Live;
-    /// The argument and result locations of call `t` (`layout`), false for an intrinsic's call.
-    fn lay_call(self: &mut Self, t: Inst) bool;
-    /// The locations `lay_call` gave.
-    fn layout(self: &Self) &ab::CallLayout;
-    /// The pointer size in bytes.
-    fn ptr(self: &Self) u32;
-    /// The location value index `x` is read from now (`loc_of`).
-    fn source(self: &Self, x: u32) Lc;
-    /// The number of the first vector register.
-    fn vreg0(self: &Self) u8;
-}
-
 /// `lv.relay`: the stores whose value a call takes in place of a register-passed aggregate argument's
 /// memory. The argument is a slot's address; the stores into the slot before the call in its block (back
 /// to another use of the slot's addresses) each write a whole part (its offset, size and register file),
 /// and every part has one. When every use of the slot's addresses is such a store or such an argument,
 /// no other access reads the bytes: the stores write nothing, and each call moves the last store's value
 /// of each part into the part's register.
-pub(package) fn arg_relays<G: Relays>(g: &mut G) {
-    let b = g.body();
+pub(package) fn arg_relays<G: RegGen>(g: &mut G) {
+    let b = g.cr_ref().b();
     let ni = b.insts.len();
-    g.live().relay.truncate(0);
-    g.live().relayed.truncate(0);
-    g.live().relay_lo.truncate(0);
+    let l0 = &mut g.cr_mut().lv;
+    l0.relay.truncate(0);
+    l0.relayed.truncate(0);
+    l0.relay_lo.truncate(0);
     let mut us = Vector::<Value>::new();
     let mut stores = Vector::<u32>::new();
     // The groups: per argument, its slot << 32 | its call; per store, its group << 32 | the store
@@ -576,7 +582,7 @@ pub(package) fn arg_relays<G: Relays>(g: &mut G) {
             let np = b.pool[t.b as usize];
             for q in 0..np {
                 let v = b.pool[(t.c + q) as usize];
-                let loc = g.layout().locs[q as usize];
+                let loc = g.cr_ref().lay.locs[q as usize];
                 if loc.kind != ab::L_REG || (b.pool[(t.b + 3 + q) as usize] & AGG) == 0 || (v & (VPARAM | VFLAG)) != 0 || b.insts[v as usize].op != O_SLOTADDR {
                     continue;
                 }
@@ -596,7 +602,7 @@ pub(package) fn arg_relays<G: Relays>(g: &mut G) {
                         }
                         continue;
                     }
-                    let pq = arg_part(b, g.layout(), g.ptr(), loc, u);
+                    let pq = arg_part(b, &g.cr_ref().lay, g.cr_ref().ptr, loc, u);
                     if pq == NONE {
                         whole = false;
                         break;
@@ -644,7 +650,7 @@ pub(package) fn arg_relays<G: Relays>(g: &mut G) {
         }
     }
     // A slot whose every address use its groups account for: their stores relay.
-    let l = g.live();
+    let l = &mut g.cr_mut().lv;
     for z in 0..gst.len() {
         let gr = groups[(gst[z] >> 32) as usize];
         let s = (gr >> 32) as usize;
@@ -689,38 +695,36 @@ const fn slot_agg_arg(b: &Body, t: Inst) bool {
 }
 
 /// Aggregate argument `v` (`loc`) of call `i` taken from its relayed stores' values (`arg_relays`): into
-/// the parallel move (`Mover::moves`) for those in a register or a home, else into `vals` (part register
-/// << 32 | value) for after it; whether it is.
-pub(package) fn relay_parts<G: Relays + Mover>(g: &mut G, i: u32, v: Value, loc: ab::ALoc, vals: &mut Vector<u64>) bool {
-    let b = g.body();
-    if g.live().relay.len() == 0 || (v & (VPARAM | VFLAG)) != 0 || b.insts[v as usize].op != O_SLOTADDR {
+/// `cr.mv` for those in a register or a home, else into `vals` (part register << 32 | value) for after it;
+/// whether it is.
+pub(package) fn relay_parts<G: RegGen>(g: &mut G, i: u32, v: Value, loc: ab::ALoc, vals: &mut Vector<u64>) bool {
+    let b = g.cr_ref().b();
+    if g.cr_ref().lv.relay.len() == 0 || (v & (VPARAM | VFLAG)) != 0 || b.insts[v as usize].op != O_SLOTADDR {
         return false;
     }
     let s = b.insts[v as usize].a;
+    let sp = g.sp_reg();
+    let fp = g.fp_reg();
+    let v0 = g.vreg0();
     let mut any = false;
-    let (lo, hi) = g.live().relayed_of(i);
+    let (lo, hi) = g.cr_ref().lv.relayed_of(i);
     for q in lo..hi {
-        let rq = g.live().relayed[q as usize];
+        let rq = g.cr_ref().lv.relayed[q as usize];
         let st = b.insts[(rq & 0xFFFFFFFF) as usize];
         if b.insts[st.a as usize].a != s {
             continue;
         }
         any = true;
-        let pa = g.layout().parts[(loc.p0 + arg_part(b, g.layout(), g.ptr(), loc, st)) as usize];
-        let r = pa.reg + if pa.v {
-            g.vreg0()
-        } else {
-            0
-        };
-        let x = g.live().vix(b, st.b);
-        let src = g.source(x);
+        let cr = g.cr_ref();
+        let pa = cr.lay.parts[(loc.p0 + arg_part(b, &cr.lay, cr.ptr, loc, st)) as usize];
+        let r = pa.reg + ast::pick(pa.v, v0, 0);
+        let x = cr.lv.vix(b, st.b);
+        let src = loc_of(&cr.va, x, sp, fp);
         if src.kind == LC_VAL {
             vals.push(r as u64 << 32 | st.b as u64);
             continue;
         }
-        g.moves().push(
-            Mv { src: src, dst: Lc { kind: LC_REG, reg: r, off: 0, val: NONE }, v: pa.v, bytes: pa.size, done: false },
-        );
+        g.cr_mut().push_mv_reg(src, r, pa.v, pa.size);
     }
     return any;
 }
@@ -990,6 +994,9 @@ pub(package) const fn arg_part(b: &Body, lay: &ab::CallLayout, ptr: u32, loc: ab
     return NONE;
 }
 
+/// Sentinel in `Core.salias`: the slot's bytes live in the caller's sret memory.
+pub(package) const SLOT_RET: u32 = NONE - 1;
+
 /// The register and slot state both register code generators keep per body, and the methods they share
 /// over it.
 pub(package) struct Core {
@@ -1042,6 +1049,89 @@ pub(package) struct Core {
     pub(package) lay: ab::CallLayout,
     pub(package) self_lay: ab::CallLayout,
     pub(package) uses: Vector<Value>,
+    // Shared generator state.
+    pub(package) pkg: *const Package,
+    pub(package) vregs: u32,
+    pub(package) stepping: bool,
+    pub(package) nuse: Vector<Value>,
+    pub(package) nuse2: Vector<Value>,
+    pub(package) clob: u64,
+    pub(package) arrm: Vector<u64>,
+    pub(package) pin: u64,
+    pub(package) csr: u64,
+    pub(package) rows: Vector<u64>,
+    pub(package) rload: Vector<u32>,
+    pub(package) rslot: Vector<bool>,
+    pub(package) suse: Vector<u32>,
+    pub(package) cur: u32,
+    pub(package) btest_x: u32,
+    pub(package) btest_cc: u32,
+    pub(package) taken: Vector<u64>,
+    pub(package) rarec: Vector<bool>,
+    pub(package) cret: Vector<bool>,
+    pub(package) tick: Vector<u8>,
+    pub(package) tks: (u32, u32),
+    pub(package) wparams: Vector<u32>,
+    pub(package) want: Vector<u8>,
+    pub(package) lconst: Vector<bool>,
+    pub(package) vmem: Vector<bool>,
+    pub(package) cpre: Vector<u32>,
+    pub(package) cpos: Vector<u32>,
+    pub(package) cond: Cond,
+    pub(package) pend: Cond,
+    pub(package) slot_off: Vector<u32>,
+    pub(package) salias: Vector<u32>,
+    pub(package) sahome: Vector<u64>,
+    pub(package) into_store: u32,
+    pub(package) ret_load: u32,
+    pub(package) ist: u32,
+    pub(package) ctmp: Vector<u64>,
+    pub(package) max_align: u32,
+    pub(package) sret_off: i64,
+    pub(package) arrived: Vector<u32>,
+    pub(package) arr_at: u32,
+    pub(package) arr_blk: u32,
+    pub(package) left: Vector<(u32, u8, u32)>,
+    pub(package) canary: i64,
+    pub(package) late_va: Vector<(u32, Va)>,
+    pub(package) stubs_out: bool,
+    pub(package) blk_at: Vector<u32>,
+    pub(package) fix: Vector<u64>,
+    pub(package) shrink: bool,
+    pub(package) shrink_bad: bool,
+    pub(package) no_shrink: bool,
+    pub(package) eat: Vector<u32>,
+    pub(package) efix: Vector<u64>,
+    pub(package) erels: Vector<CRel>,
+    pub(package) framing: bool,
+    pub(package) fat: u32,
+    pub(package) again: bool,
+    pub(package) prot: bool,
+    pub(package) opf: u8,
+    pub(package) epi: Vector<u32>,
+    pub(package) tails: Vector<u64>,
+    pub(package) cimm: Vector<i64>,
+    pub(package) cknown: Vector<bool>,
+    pub(package) cren: Vector<bool>,
+    pub(package) cmoved: Vector<bool>,
+    pub(package) cclean: Vector<bool>,
+    pub(package) tail_ret: u32,
+    pub(package) rels: Vector<CRel>,
+    pub(package) osym: Osyms,
+    pub(package) itpl: Vector<str<'static>>,
+    pub(package) lays: Vector<ab::CallLayout>,
+    pub(package) lay_at: Vector<u32>,
+    pub(package) nlay: usize,
+    pub(package) mv: Vector<Mv>,
+    pub(package) local: bool,
+    pub(package) copy_k: u32,
+    pub(package) cs: ob::CStrs,
+    pub(package) csave: Vector<u8>,
+    pub(package) csown: Vector<u32>,
+    pub(package) crelay: Vector<bool>,
+    pub(package) remat: Vector<u64>,
+    pub(package) kcon: Vector<(u32, u32, u32)>,
+    pub(package) kwords: Vector<u64>,
 }
 
 extend Core {
@@ -1087,7 +1177,93 @@ extend Core {
             lay: ab::CallLayout::new(),
             self_lay: ab::CallLayout::new(),
             uses: Vector::<Value>::new(),
+            pkg: pkg,
+            vregs: pkg.vec_regs,
+            stepping: false,
+            nuse: Vector::<Value>::new(),
+            nuse2: Vector::<Value>::new(),
+            clob: ~0u64,
+            arrm: Vector::<u64>::new(),
+            pin: 0,
+            csr: 0,
+            rows: Vector::<u64>::new(),
+            rload: Vector::<u32>::new(),
+            rslot: Vector::<bool>::new(),
+            suse: Vector::<u32>::new(),
+            cur: 0,
+            btest_x: NONE,
+            btest_cc: 0,
+            taken: Vector::<u64>::new(),
+            rarec: Vector::<bool>::new(),
+            cret: Vector::<bool>::new(),
+            tick: Vector::<u8>::new(),
+            tks: tick_syms(pkg),
+            wparams: Vector::<u32>::new(),
+            want: Vector::<u8>::new(),
+            lconst: Vector::<bool>::new(),
+            vmem: Vector::<bool>::new(),
+            cpre: Vector::<u32>::new(),
+            cpos: Vector::<u32>::new(),
+            cond: Cond { inst: NONE, cc: 0 },
+            pend: Cond { inst: NONE, cc: 0 },
+            slot_off: Vector::<u32>::new(),
+            salias: Vector::<u32>::new(),
+            sahome: Vector::<u64>::new(),
+            into_store: NONE,
+            ret_load: NONE,
+            ist: 0,
+            ctmp: Vector::<u64>::new(),
+            max_align: 16,
+            sret_off: -1,
+            arrived: Vector::<u32>::new(),
+            arr_at: NONE,
+            arr_blk: 0,
+            left: Vector::<(u32, u8, u32)>::new(),
+            canary: -1,
+            late_va: Vector::<(u32, Va)>::new(),
+            stubs_out: false,
+            blk_at: Vector::<u32>::new(),
+            fix: Vector::<u64>::new(),
+            shrink: false,
+            shrink_bad: false,
+            no_shrink: false,
+            eat: Vector::<u32>::new(),
+            efix: Vector::<u64>::new(),
+            erels: Vector::<CRel>::new(),
+            framing: false,
+            fat: NONE,
+            again: false,
+            prot: false,
+            opf: 0,
+            epi: Vector::<u32>::new(),
+            tails: Vector::<u64>::new(),
+            cimm: Vector::<i64>::new(),
+            cknown: Vector::<bool>::new(),
+            cren: Vector::<bool>::new(),
+            cmoved: Vector::<bool>::new(),
+            cclean: Vector::<bool>::new(),
+            tail_ret: NONE,
+            rels: Vector::<CRel>::new(),
+            osym: Osyms::new(),
+            itpl: Vector::<str<'static>>::new(),
+            lays: Vector::<ab::CallLayout>::new(),
+            lay_at: Vector::<u32>::new(),
+            nlay: 0,
+            mv: Vector::<Mv>::new(),
+            local: false,
+            copy_k: 0,
+            cs: ob::CStrs::new(),
+            csave: Vector::<u8>::new(),
+            csown: Vector::<u32>::new(),
+            crelay: Vector::<bool>::new(),
+            remat: Vector::<u64>::new(),
+            kcon: Vector::<(u32, u32, u32)>::new(),
+            kwords: Vector::<u64>::new(),
         };
+    }
+
+    pub(package) const fn p(self: &Self) &'static Package {
+        return pref(self.pkg);
     }
 
     // The home register of the parameter jump `t` passes `v` to (once), when the jump is no back edge, so
@@ -1669,6 +1845,54 @@ extend Core {
         return false;
     }
 
+    pub(package) fn clear_non_fixed(self: &mut Self, q: u32, k: u32) {
+        let mut m = self.held;
+        while m != 0 {
+            let r = m.trailing_zeros() as u8;
+            m &= m - 1;
+            let x = self.owner[r as usize];
+            if self.va[x as usize].home != H_FIXED {
+                self.va.index_mut(x as usize).reg = NOREG;
+                self.va.index_mut(x as usize).dirty = false;
+                self.set_owner(r, NONE);
+            }
+        }
+        self.join_in(q, k);
+    }
+
+    pub(package) fn save_late_va(self: &mut Self, k: u32) {
+        let b = self.b();
+        for j in 0..self.lv.late.len() {
+            if b.edge_target(self.lv.late[j] as u32) == k {
+                let bk = b.blocks[k as usize];
+                for p in bk.param_start..bk.param_start + bk.param_len as u32 {
+                    let x = b.insts.len() as u32 + p;
+                    self.late_va.push((x, self.va[x as usize]));
+                }
+                break;
+            }
+        }
+    }
+
+    pub(package) fn release_ends(self: &mut Self, q: u32) {
+        for j in self.ends_at[q as usize]..self.ends_at[q as usize + 1] {
+            let x = self.ends[j as usize];
+            let va = self.va[x as usize];
+            if va.reg != NOREG || va.home == H_SLOT || va.home == H_FIXED {
+                self.release(x);
+            }
+        }
+    }
+
+    pub(package) fn release_dying(self: &mut Self) {
+        self.lock = 0;
+        self.tmps = 0;
+        for k in 0..self.dying.len() {
+            self.release(self.dying[k]);
+        }
+        self.dying.truncate(0);
+    }
+
     // The type of value index `x`.
     pub(package) const fn xty(self: &Self, x: u32) u8 {
         // A value a zero extension is a view of is stored with the zeros above its bits (`lv::Live::wide`).
@@ -1998,20 +2222,318 @@ extend Core {
         }
         return NOREG;
     }
+
+    pub(package) fn osym_of(self: &mut Self, s: u32) u32 {
+        return osym_of(self.p(), self.b(), self.obj(), &mut self.osym, s);
+    }
+
+    pub(package) fn cstr(self: &mut Self, text: str) u32 {
+        return self.cs.sym(self.obj(), text);
+    }
+
+    pub(package) const fn rare(self: &Self, i: u32) bool {
+        return self.lv.rare[self.lv.def_blk[i as usize] as usize];
+    }
+
+    pub(package) const fn crosses(self: &Self, k: u32) bool {
+        return self.shrink && self.lv.after[k as usize] != self.lv.after[self.lv.order[self.pos as usize] as usize];
+    }
+
+    pub(package) const fn frame_edge(self: &Self, e: u32) bool {
+        let k = self.b().edge_target(e);
+        return self.crosses(k) && self.lv.after[k as usize];
+    }
+
+    pub(package) const fn same_moves(self: &Self, e: u32, o: u32) bool {
+        return self.moves_within(e, o) && self.moves_within(o, e);
+    }
+
+    pub(package) const fn intrinsic(self: &Self, s: u32) str<'static> {
+        return self.itpl[s as usize];
+    }
+
+    pub(package) const fn ret_in_vreg(self: &Self, v: Value) bool {
+        return self.va[self.vx(v) as usize].reg != NOREG && self.self_lay.whole_vreg(self.self_lay.ret, self.vt(v));
+    }
+
+    pub(package) const fn plan_reg(self: &Self, x: u32) u8 {
+        if !self.lv.seg_val(x) {
+            return NOREG;
+        }
+        let s = self.lv.seg_of(x, self.pos);
+        if s == NONE {
+            return NOREG;
+        }
+        return self.seg_reg[s as usize];
+    }
+
+    pub(package) const fn crosses_in(self: &Self, x: u32, pre: []u32, pos: []u32) bool {
+        let b = self.b();
+        let ni = b.insts.len() as u32;
+        let d = self.lv.def_blk[x as usize];
+        let dp = self.lv.pos[d as usize];
+        let e = self.lv.end[x as usize];
+        let bk = b.blocks[d as usize];
+        let from = ast::pick(x < ni, x + 1, bk.start);
+        if e <= dp {
+            return pre[self.lv.last[x as usize] as usize] > pre[from as usize];
+        }
+        let l = self.lv.last_read(b, x);
+        let tail = if l != NONE {
+            pre[l as usize] > pre[b.blocks[self.lv.order[e as usize] as usize].start as usize]
+        } else {
+            pos[e as usize + 1] > pos[e as usize]
+        };
+        return pre[(bk.start + bk.len) as usize] > pre[from as usize] || pos[e as usize] > pos[dp as usize + 1] || tail;
+    }
+
+    pub(package) const fn crosses_c(self: &Self, x: u32) bool {
+        return self.crosses_in(x, &self.cpre, &self.cpos);
+    }
+
+    pub(package) fn home_dead_on(self: &Self, o: u32, px: u32) bool {
+        let b = self.b();
+        let k = b.edge_target(o);
+        let pk = self.lv.pos[k as usize];
+        if self.pva(px).home != H_FIXED {
+            return false;
+        }
+        let r = self.pva(px).reg;
+        let y = ast::pick((self.held & bit(r)) != 0, self.owner[r as usize], NONE);
+        for z in 0..self.va.len() as u32 {
+            let vz = self.va[z as usize];
+            if z != px && z != y && !(vz.home == H_FIXED && vz.reg == r) {
+                continue;
+            }
+            let d = self.lv.def_blk[z as usize];
+            if d == NONE || self.lv.pos[d as usize] == NONE || self.lv.pos[d as usize] > self.pos || self.lv.end[z as usize] < self.pos {
+                continue;
+            }
+            for j in 0..b.edge_nargs(o) {
+                if self.vx(b.edge_arg(o, j)) == z {
+                    return false;
+                }
+            }
+            if pk != NONE && self.lv.end[z as usize] >= pk && self.lv.live_in(b, z, k) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    pub(package) const fn args_apart(self: &Self, e: u32, o: u32, sp: u8, fp: u8) bool {
+        let b = self.b();
+        let tb = b.blocks[b.edge_target(e) as usize];
+        let ni = b.insts.len() as u32;
+        for q in 0..b.edge_nargs(e) {
+            let px = ni + tb.param_start + q;
+            let ax = self.vx(b.edge_arg(e, q));
+            let pva = self.pva(px);
+            if ax == px && !self.seg_moved(px) || pva.home != H_FIXED || self.va[ax as usize].reg == pva.reg {
+                continue;
+            }
+            for j in 0..b.edge_nargs(o) {
+                let l = loc_of(&self.va, self.vx(b.edge_arg(o, j)), sp, fp);
+                if l.kind == LC_REG && l.reg == pva.reg {
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
+
+    pub(package) fn reset_body(self: &mut Self, nregs: usize) {
+        let b = self.b();
+        let n = self.lv.end.len();
+        self.va.truncate(0);
+        self.va.reserve(n);
+        for _ in 0..n {
+            self.va.push(Va { reg: NOREG, home: H_NONE, dirty: false, clean: false, off: 0 });
+        }
+        fill(&mut self.owner, nregs, NONE);
+        self.held = 0;
+        fill(&mut self.blk_at, b.blocks.len() + self.lv.late.len(), NONE);
+        self.join_tables();
+        self.late_va.truncate(0);
+        self.stubs_out = self.lv.late.len() == 0;
+        self.fix.truncate(0);
+        self.epi.truncate(0);
+        self.tails.truncate(0);
+        self.tail_ret = NONE;
+        self.arr_at = NONE;
+        self.arr_blk = 0;
+        self.left.truncate(0);
+        self.rels.truncate(0);
+        self.free_slots.truncate(0);
+        self.taken.truncate(0);
+        self.shared.truncate(0);
+        self.dying.truncate(0);
+        self.lock = 0;
+        self.tmps = 0;
+        self.fixed_busy = 0;
+        self.csr = 0;
+        self.rows.truncate(0);
+        self.cond = Cond { inst: NONE, cc: 0 };
+        self.remat.truncate(0);
+        self.kcon.truncate(0);
+        self.kwords.truncate(0);
+    }
+
+    pub(package) fn call_prefix(self: &mut Self, pre2: &mut Vector<u32>, pos2: &mut Vector<u32>) {
+        let b = self.b();
+        let ni = b.insts.len();
+        let nq = self.lv.order.len();
+        fill(&mut self.cpos, nq + 1, 0);
+        fill(pos2, nq + 1, 0);
+        for q in 0..nq {
+            let bk = b.blocks[self.lv.order[q] as usize];
+            let mut c: u32 = 0;
+            let mut h: u32 = 0;
+            for i in bk.start..bk.start + bk.len {
+                c |= self.cpre[i as usize + 1];
+                h |= pre2[i as usize + 1];
+            }
+            self.cpos[q + 1] = self.cpos[q] + c;
+            pos2[q + 1] = pos2[q] + h;
+        }
+        for i in 0..ni {
+            self.cpre[i + 1] += self.cpre[i];
+            pre2[i + 1] += pre2[i];
+        }
+    }
+
+    pub(package) const fn plan_want_edges(self: &mut Self, allow_v: bool, late: []bool) {
+        let b = self.b();
+        let ni = b.insts.len();
+        for p in 0..self.lv.order.len() {
+            let k = self.lv.order[p];
+            let bk = b.blocks[k as usize];
+            let t = b.insts[(bk.start + bk.len - 1) as usize];
+            for e in 0..edge_count(t) {
+                let ed = edge_of(b, t, e);
+                for j in 0..b.edge_nargs(ed) {
+                    let av = b.edge_arg(ed, j);
+                    if av == VNONE || (av & VFLAG) != 0 {
+                        continue;
+                    }
+                    let a = self.vx(av);
+                    if self.want[a as usize] != 0 || self.lv.def_blk[a as usize] != k || late.len() != 0 && late[a as usize] {
+                        continue;
+                    }
+                    let ty = self.xty(a);
+                    if in_mem(ty) || !allow_v && is_v(ty) || a as usize < ni && (self.lv.pfold[a as usize] || self.va[a as usize].home == H_REMAT) {
+                        continue;
+                    }
+                    let mut w = lv::WANT_CALLEE | lv::WANT_SCRATCH;
+                    if is_v(ty) {
+                        w |= lv::WANT_V;
+                    }
+                    self.want[a as usize] = w;
+                }
+            }
+        }
+    }
+
+    pub(package) const fn plan_agg_params(self: &mut Self) {
+        let b = self.b();
+        let ni = b.insts.len();
+        let e0 = b.blocks[0].param_start as usize;
+        let sn = b.pool[b.sig as usize] as usize;
+        for k in 0..sn {
+            let kd = self.self_lay.locs[k].kind;
+            if (b.pool[b.sig as usize + 3 + k] & AGG) != 0 && kd != ab::L_REF_REG && kd != ab::L_REF_STACK {
+                self.want[ni + e0 + k] = 0;
+            }
+        }
+        if (b.pool[b.sig as usize + 2] & AGG) != 0 && self.self_lay.ret.kind != ab::L_SRET {
+            self.want[ni + e0 + sn] = 0;
+        }
+    }
+
+    pub(package) fn plan_entry_partners(self: &mut Self, vlow: []bool, vpre: []u32, vpos: []u32) {
+        let b = self.b();
+        let ni = b.insts.len();
+        let nv = ni + b.params.len();
+        for x in ni..nv {
+            if (self.want[x] & (lv::WANT_CALLEE | lv::WANT_SCRATCH)) == 0 {
+                continue;
+            }
+            let y = self.lv.entry_partner(b, x as u32);
+            if y == NONE || y as usize >= ni || self.lv.count[y as usize] != 1 || lv::free_conv(b.insts[y as usize].op) || self.want[y as usize] != 0 || self.vmem[y as usize] || self.va[y as usize].home == H_REMAT && !self.lconst[y as usize] {
+                continue;
+            }
+            let cross = if vpre.len() != 0 && (self.want[x] & lv::WANT_V) != 0 {
+                self.crosses_in(y, vpre, vpos)
+            } else {
+                self.crosses_c(y)
+            };
+            if cross {
+                continue;
+            }
+            if vlow.len() != 0 {
+                let up = ast::pick(vlow[y as usize], 0u8, self.want[x] & lv::WANT_UPPER);
+                self.want[y as usize] = self.want[x] & ~lv::WANT_UPPER | up;
+            } else {
+                self.want[y as usize] = self.want[x];
+            }
+        }
+    }
+
+    pub(package) fn plan_rhint(self: &mut Self, v0: u8) {
+        let b = self.b();
+        let n = self.lv.end.len();
+        fill(&mut self.lv.rhint, n, lv::REG_NONE);
+        let rl = self.self_lay.ret;
+        if rl.kind != ab::L_REG || rl.n != 1 {
+            return;
+        }
+        let pa = self.self_lay.parts[rl.p0 as usize];
+        for k in 0..b.blocks.len() {
+            let t = term(b, k as u32);
+            if self.lv.pos[k] == NONE || t.op != O_RET || t.a == VNONE || (t.a & VFLAG) != 0 {
+                continue;
+            }
+            let ty = self.vt(t.a);
+            if !in_mem(ty) && is_v(ty) == pa.v {
+                self.lv.rhint[self.vx(t.a) as usize] = pa.reg + ast::pick(pa.v, v0, 0);
+            }
+        }
+    }
+
+    pub(package) fn plan_finish_assign(self: &mut Self, cs_mask: u64, msg: str) {
+        let ni = self.b().insts.len();
+        for s in 0..self.lv.seg_r.len() {
+            let m = bit(self.lv.seg_r[s]) & cs_mask;
+            self.csr |= m;
+            assert(!self.shrink || m == 0 || self.lv.seg_framed(s as u32), msg);
+        }
+        for x in 0..ni {
+            if self.lconst[x] && self.lv.seg_val(x as u32) {
+                self.va.index_mut(x).home = H_NONE;
+            }
+        }
+    }
+
+    pub(package) fn entry_flush_meta(self: &mut Self, base: u32) {
+        self.fat = base;
+        let nb = self.blk_at.len() - self.eat.len();
+        for j in 0..self.eat.len() {
+            self.blk_at[nb + j] = base + self.eat[j];
+        }
+        for j in 0..self.efix.len() {
+            self.fix.push(self.efix[j] + (base as u64 << 32));
+        }
+        for j in 0..self.erels.len() {
+            let r = self.erels[j];
+            self.rels.push(CRel { at: r.at + base, kind: r.kind, sym: r.sym, addend: r.addend });
+        }
+    }
 }
 
 /// Build the thunk symbol name for rare void call `i` (`t`) when all arguments are integer/pointer
 /// constants or direct symbol addresses, and at most `max_regs` arguments are passed.
-pub(package) fn const_call_key(
-    p: &Package,
-    cr: &mut Core,
-    osym: &mut Osyms,
-    i: u32,
-    t: Inst,
-    max_regs: u32,
-    got_pic: bool,
-    out: &mut String,
-) bool {
+pub(package) fn const_call_key(cr: &mut Core, i: u32, t: Inst, max_regs: u32, got_pic: bool, out: &mut String) bool {
+    let p = cr.p();
     let b = cr.b();
     let bk = b.blocks[cr.lv.def_blk[i as usize] as usize];
     let np = b.pool[t.b as usize];
@@ -2020,7 +2542,7 @@ pub(package) fn const_call_key(
     }
     let o = cr.obj();
     out.truncate(0);
-    out.format_into("__sc_ct.{}", osym_of(p, b, o, osym, t.a));
+    out.format_into("__sc_ct.{}", osym_of(p, b, o, &mut cr.osym, t.a));
     for k in 0..np {
         let pt = b.pool[(t.b + 3 + k) as usize];
         let v = b.pool[(t.c + k) as usize];
@@ -2040,7 +2562,7 @@ pub(package) fn const_call_key(
         if ps.kind == SK_TLS || ps.ext || got_pic && ps.linkage == SL_GLOBAL {
             return false;
         }
-        out.format_into(".s{}+{}", osym_of(p, b, o, osym, st.a), (st.b as i32) as i64);
+        out.format_into(".s{}+{}", osym_of(p, b, o, &mut cr.osym, st.a), (st.b as i32) as i64);
     }
     return true;
 }
@@ -2048,6 +2570,10 @@ pub(package) fn const_call_key(
 /// The mask of register `r`.
 pub(package) const fn bit(r: u8) u64 {
     return 1u64 << r as u64;
+}
+
+const fn pref(p: *const Package) &'static Package {
+    return unsafe &*p;
 }
 
 const fn bref(p: *const Body) &'static Body {
@@ -2317,14 +2843,9 @@ extend Core {
             let r = self.seg_reg[s as usize];
             let src = loc_of(&self.va, x, sp, fp);
             assert(r != NOREG && src.kind != LC_VAL, "place: an edge enters a segment with no register or no value");
+            let t = self.xty(x);
             out.push(
-                Mv {
-                    src: src,
-                    dst: Lc { kind: LC_REG, reg: r, off: 0, val: x },
-                    v: is_v(self.xty(x)) || in_mem(self.xty(x)),
-                    bytes: type_bytes(self.xty(x), self.ptr),
-                    done: false,
-                },
+                mv(src, Lc { kind: LC_REG, reg: r, off: 0, val: x }, is_v(t) || in_mem(t), type_bytes(t, self.ptr)),
             );
         }
     }
@@ -2623,19 +3144,23 @@ pub(package) fn loops_of(b: &Body, blocks: &mut Vector<u32>, ends: &mut Vector<u
     }
 }
 
+pub(package) const OVER_ALL: u32 = NONE - 1;
+
 /// Target primitives shared by `a64gen` and `x64gen` register-home and edge-move helpers.
 pub(package) interface RegGen {
     fn cr_ref(self: &Self) &Core;
     fn cr_mut(self: &mut Self) &mut Core;
-    fn move_reg_x(self: &mut Self, ty: u8, dst: u8, src: u8);
-    fn materialize_x(self: &mut Self, x: u32, r: u8);
+    fn move_reg(self: &mut Self, ty: u8, dst: u8, src: u8);
+    fn materialize(self: &mut Self, x: u32, r: u8);
     fn ld_frame_x(self: &mut Self, ty: u8, r: u8, is_arg: bool, off: i32);
     fn st_sp_x(self: &mut Self, ty: u8, r: u8, off: i32);
     fn sp_reg(self: &Self) u8;
     fn fp_reg(self: &Self) u8;
+    fn vreg0(self: &Self) u8;
     fn code_pos(self: &Self) u32;
-    fn edge_moves_x(self: &mut Self, e: u32);
-    fn goto_x(self: &mut Self, k: u32, force: bool);
+    fn lay_call(self: &mut Self, t: Inst) bool;
+    fn edge_moves(self: &mut Self, e: u32);
+    fn goto(self: &mut Self, k: u32, force: bool);
 }
 
 pub(package) fn spill<G: RegGen>(g: &mut G, x: u32) {
@@ -2680,12 +3205,12 @@ pub(package) fn evict<G: RegGen>(g: &mut G, r: u8) {
     cr.set_owner(r, NONE);
 }
 
-pub(package) fn vacate_temp<G: RegGen>(g: &mut G, r: u8, stepping: bool) {
+pub(package) fn vacate_temp<G: RegGen>(g: &mut G, r: u8) {
     let o = g.cr_ref().owner[r as usize];
     if o == NONE || g.cr_ref().va[o as usize].home == H_FIXED {
         return;
     }
-    if !g.cr_ref().live_on(o) && (stepping || !g.cr_ref().read_now(o)) {
+    if !g.cr_ref().live_on(o) && (g.cr_ref().stepping || !g.cr_ref().read_now(o)) {
         let cr = g.cr_mut();
         cr.va.index_mut(o as usize).reg = NOREG;
         cr.va.index_mut(o as usize).dirty = false;
@@ -2702,13 +3227,13 @@ pub(package) fn vacate_live<G: RegGen>(g: &mut G, r: u8) {
     }
 }
 
-pub(package) fn seg_bind<G: RegGen>(g: &mut G, s: u32, stepping: bool) {
+pub(package) fn seg_bind<G: RegGen>(g: &mut G, s: u32) {
     let r = g.cr_ref().seg_reg[s as usize];
-    vacate_temp(g, r, stepping);
+    vacate_temp(g, r);
     g.cr_mut().seg_in(s);
 }
 
-pub(package) fn seg_take<G: RegGen>(g: &mut G, x: u32, cur: u32, stepping: bool) u8 {
+pub(package) fn seg_take<G: RegGen>(g: &mut G, x: u32, entering: bool, over_x: u32, check_over: bool) u8 {
     if !g.cr_ref().lv.seg_val(x) {
         return NOREG;
     }
@@ -2717,26 +3242,39 @@ pub(package) fn seg_take<G: RegGen>(g: &mut G, x: u32, cur: u32, stepping: bool)
         return NOREG;
     }
     let r = g.cr_ref().seg_reg[s as usize];
-    let ni = g.cr_ref().b().insts.len();
-    if x as usize >= ni && x as usize < ni + g.cr_ref().b().params.len() {
+    let b = g.cr_ref().b();
+    let ni = b.insts.len();
+    if x as usize >= ni && x as usize < ni + b.params.len() {
+        if entering {
+            seg_bind(g, s);
+        }
         return r;
     }
     if x as usize >= ni {
-        seg_bind(g, s, stepping);
+        seg_bind(g, s);
         return r;
     }
     let o = g.cr_ref().owner[r as usize];
-    if o != NONE && o != x && !stepping && g.cr_ref().read_now(o) {
-        return NOREG;
+    if o != NONE && o != x && g.cr_ref().read_now(o) {
+        if check_over {
+            let it = b.insts[x as usize];
+            if o != over_x && over_x != OVER_ALL && !(lv::over_inst(b, it) && it.a != VNONE && g.cr_ref().vx(it.a) == o) {
+                return NOREG;
+            }
+            g.cr_mut().stepping = true;
+        } else if !g.cr_ref().stepping {
+            return NOREG;
+        }
     }
+    let cur = g.cr_ref().cur;
     if x > cur && !g.cr_ref().early(cur, x, r) {
         return NOREG;
     }
-    seg_bind(g, s, stepping);
+    seg_bind(g, s);
     return r;
 }
 
-pub(package) fn settle<G: RegGen>(g: &mut G, i: u32, stepping: &mut bool) {
+pub(package) fn settle<G: RegGen>(g: &mut G, i: u32) {
     if !g.cr_ref().lv.seg_val(i) || g.cr_ref().lv.uses[i as usize] == 0 {
         return;
     }
@@ -2747,19 +3285,19 @@ pub(package) fn settle<G: RegGen>(g: &mut G, i: u32, stepping: &mut bool) {
     let r = g.cr_ref().seg_reg[s as usize];
     let va = g.cr_ref().va[i as usize];
     if va.reg != r || g.cr_ref().owner[r as usize] != i {
-        *stepping = true;
-        vacate_temp(g, r, true);
+        g.cr_mut().stepping = true;
+        vacate_temp(g, r);
         if va.reg != NOREG {
             let ty = g.cr_ref().xty(i);
-            g.move_reg_x(ty, r, va.reg);
+            g.move_reg(ty, r, va.reg);
         } else {
-            g.materialize_x(i, r);
+            g.materialize(i, r);
         }
     }
     g.cr_mut().seg_in(s);
 }
 
-pub(package) fn seg_block<G: RegGen>(g: &mut G, q: u32, k: u32, stepping: bool) {
+pub(package) fn seg_block<G: RegGen>(g: &mut G, q: u32, k: u32) {
     g.cr_mut().seg_leave(q);
     let ni = g.cr_ref().b().insts.len() as u32;
     let a = g.cr_ref().lv.sin_at[q as usize];
@@ -2772,7 +3310,7 @@ pub(package) fn seg_block<G: RegGen>(g: &mut G, q: u32, k: u32, stepping: bool) 
         let own = x >= ni && g.cr_ref().lv.def_blk[x as usize] == k;
         let t = g.cr_ref().xty(x);
         if !g.cr_ref().seg_holds(s) && (x >= ni || g.cr_ref().lv.def_blk[x as usize] != k) {
-            seg_bind(g, s, stepping);
+            seg_bind(g, s);
             if own && was.home == H_ARG && was.reg == NOREG {
                 g.ld_frame_x(t, r, true, was.off);
             }
@@ -2788,7 +3326,8 @@ pub(package) fn seg_block<G: RegGen>(g: &mut G, q: u32, k: u32, stepping: bool) 
     }
 }
 
-pub(package) fn seg_store<G: RegGen>(g: &mut G, i: u32) {
+pub(package) fn seg_store<G: RegGen>(g: &mut G) {
+    let i = g.cr_ref().cur;
     if !g.cr_ref().lv.seg_val(i) || !g.cr_ref().lv.seg_mem[i as usize] {
         return;
     }
@@ -2902,7 +3441,7 @@ pub(package) fn edge_homes<G: RegGen>(g: &mut G, t: Inst) {
     }
 }
 
-pub(package) fn edge_list<G: RegGen + Mover>(g: &mut G, e: u32) bool {
+pub(package) fn edge_list<G: RegGen>(g: &mut G, e: u32) bool {
     let b = g.cr_ref().b();
     let n = b.edge_nargs(e);
     if n == 0 && !g.cr_ref().seg_enters(e) {
@@ -2912,7 +3451,7 @@ pub(package) fn edge_list<G: RegGen + Mover>(g: &mut G, e: u32) bool {
     let ni = b.insts.len() as u32;
     let sp = g.sp_reg();
     let fp = g.fp_reg();
-    g.moves().truncate(0);
+    g.cr_mut().mv.truncate(0);
     for q in 0..n {
         let px = ni + tb.param_start + q;
         param_home(g, px);
@@ -2934,11 +3473,12 @@ pub(package) fn edge_list<G: RegGen + Mover>(g: &mut G, e: u32) bool {
             continue;
         }
         let bytes = type_bytes(t, g.cr_ref().ptr);
-        g.moves().push(Mv { src: src, dst: dst, v: is_v(t) || in_mem(t), bytes: bytes, done: false });
+        g.cr_mut().mv.push(mv(src, dst, is_v(t) || in_mem(t), bytes));
     }
-    let mut mv = replace(g.moves(), Vector::<Mv>::new());
-    g.cr_ref().seg_moves(e, sp, fp, &mut mv);
-    *g.moves() = mv;
+    let cr = g.cr_mut();
+    let mut mv = replace(&mut cr.mv, Vector::<Mv>::new());
+    cr.seg_moves(e, sp, fp, &mut mv);
+    cr.mv = mv;
     return true;
 }
 
@@ -2969,14 +3509,17 @@ pub(package) fn spill_around_call<G: RegGen>(g: &mut G, mut m: u64, keep: &Vecto
     cr.tmps = 0;
 }
 
-pub(package) fn late_stubs<G: RegGen>(g: &mut G, late_va: &Vector<(u32, Va)>, blk_at: &mut Vector<u32>) {
-    g.cr_mut().stubbing = true;
-    let nb = g.cr_ref().b().blocks.len();
-    let mut cur = Vector::<Va>::with_capacity(late_va.len());
-    for j in 0..late_va.len() {
-        let (x, va) = late_va[j];
-        cur.push(g.cr_ref().va[x as usize]);
-        let w = g.cr_mut().va.index_mut(x as usize);
+pub(package) fn late_stubs<G: RegGen>(g: &mut G) {
+    let cr = g.cr_mut();
+    cr.stubs_out = true;
+    cr.stubbing = true;
+    let nb = cr.b().blocks.len();
+    let nlv = cr.late_va.len();
+    let mut cur = Vector::<Va>::with_capacity(nlv);
+    for j in 0..nlv {
+        let (x, va) = cr.late_va[j];
+        cur.push(cr.va[x as usize]);
+        let w = cr.va.index_mut(x as usize);
         *w = va;
         w.dirty = false;
         if va.home != H_FIXED {
@@ -2993,16 +3536,569 @@ pub(package) fn late_stubs<G: RegGen>(g: &mut G, late_va: &Vector<(u32, Va)>, bl
             }
         }
         if same != NONE {
-            blk_at[nb + q] = blk_at[nb + same as usize];
+            let v = g.cr_ref().blk_at[nb + same as usize];
+            g.cr_mut().blk_at[nb + q] = v;
             continue;
         }
-        blk_at[nb + q] = g.code_pos();
-        g.edge_moves_x(e);
+        let at = g.code_pos();
+        g.cr_mut().blk_at[nb + q] = at;
+        g.edge_moves(e);
         let tg = g.cr_ref().b().edge_target(e);
-        g.goto_x(tg, true);
+        g.goto(tg, true);
     }
-    for j in 0..late_va.len() {
-        g.cr_mut().va.set(late_va[j].0 as usize, cur[j]);
+    let cr2 = g.cr_mut();
+    for j in 0..nlv {
+        cr2.va.set(cr2.late_va[j].0 as usize, cur[j]);
     }
-    g.cr_mut().stubbing = false;
+    cr2.stubbing = false;
+}
+
+/// Compiler-rt helper name for an i128 float conversion (`O_SITOFP`, `O_UITOFP`, `O_FPTOSI`, `O_FPTOUI`).
+pub(package) const fn rt128_conv(op: u8, from: u8, to: u8) str<'static> {
+    let d = to == T_F64;
+    let fd = from == T_F64;
+    if op == O_SITOFP {
+        return ast::pick(d, "__floattidf", "__floattisf");
+    }
+    if op == O_UITOFP {
+        return ast::pick(d, "__floatuntidf", "__floatuntisf");
+    }
+    if op == O_FPTOSI {
+        return ast::pick(fd, "__fixdfti", "__fixsfti");
+    }
+    return ast::pick(fd, "__fixunsdfti", "__fixunssfti");
+}
+
+/// Compiler-rt helper name for i128 multiply/divide/remainder (`O_MUL`, `O_SDIV`..`O_UREM`).
+pub(package) const fn rt128_arith(op: u8) str<'static> {
+    if op == O_MUL {
+        return "__multi3";
+    }
+    if op == O_SDIV {
+        return "__divti3";
+    }
+    if op == O_UDIV {
+        return "__udivti3";
+    }
+    return ast::pick(op == O_SREM, "__modti3", "__umodti3");
+}
+
+/// Sign- or zero-extend the low `bits` bits of constant `k` to 32 bits.
+pub(package) const fn extend_const(k: u64, signed: bool, bits: u32) u64 {
+    let lo = k & (1u64 << bits as u64) - 1;
+    let neg = signed && (lo >> (bits - 1) as u64 & 1) != 0;
+    return ast::pick(neg, lo | 0xFFFFFFFF << bits as u64 & 0xFFFFFFFF, lo);
+}
+
+/// Whether call `t` (whose layout is in `cr.lay`) passes entry parameter `k` (`e0` = entry `param_start`)
+/// by value in registers with the exact same aggregate parts as `pl` in `cr.self_lay`.
+pub(package) const fn same_agg_parts(cr: &Core, t: Inst, k: u32, e0: u32, pl: ab::ALoc) bool {
+    let b = cr.b();
+    let mut same = false;
+    for j in 0..b.pool[t.b as usize] {
+        let cl = cr.lay.locs[j as usize];
+        if b.pool[(t.c + j) as usize] != (VPARAM | e0 + k) || (b.pool[(t.b + 3 + j) as usize] & AGG) == 0 || cl.kind != ab::L_REG || cl.n != pl.n {
+            continue;
+        }
+        same = true;
+        for p in 0..pl.n as u32 {
+            let pa = cr.lay.parts[(cl.p0 + p) as usize];
+            let ps = cr.self_lay.parts[(pl.p0 + p) as usize];
+            same = same && pa.off == ps.off && pa.size == ps.size && pa.v == ps.v;
+        }
+    }
+    return same;
+}
+
+/// The argument index of intrinsic call `t` (whose layout is in `cr.lay`) that arrives in the same whole
+/// vector register `pr` as its result, or `(NONE, 0)`.
+pub(package) const fn call_over_arg(cr: &Core, t: Inst) (u32, u32) {
+    let b = cr.b();
+    let rl = cr.lay.ret;
+    if !cr.lay.whole_vreg(rl, t.ty) {
+        return (NONE, 0);
+    }
+    let pr = cr.lay.parts[rl.p0 as usize].reg as u32;
+    let np = b.pool[t.b as usize];
+    for k in 0..np {
+        let loc = cr.lay.locs[k as usize];
+        let v = b.pool[(t.c + k) as usize];
+        if cr.lay.whole_vreg(loc, cr.vt(v)) && cr.lay.parts[loc.p0 as usize].reg as u32 == pr {
+            return (k, pr);
+        }
+    }
+    return (NONE, pr);
+}
+
+/// Mark relay-eliminated slots, compute per-slot alignment (`a16` optional extra 16-byte alignment),
+/// update `cr.max_align`, and place all live slots starting at `out`.
+pub(package) fn slot_layout(cr: &mut Core, out: u32, a16: []bool) u32 {
+    let b = cr.b();
+    let pkg = cr.p();
+    fill(&mut cr.rslot, b.slots.len(), false);
+    for i in 0..b.insts.len() {
+        if cr.rload[i] != 0 {
+            let t = b.insts[i];
+            cr.rslot[b.insts[b.pool[(t.c + b.pool[t.b as usize]) as usize] as usize].a as usize] = true;
+        }
+    }
+    fill(&mut cr.lv.slot_al, b.slots.len(), 0);
+    for k in 0..b.slots.len() {
+        if cr.rslot[k] || cr.lv.relays_slot(b, k as u32) {
+            continue;
+        }
+        let mut al = 1u32 << b.slots[k].align_log2 as u32;
+        if k < a16.len() && a16[k] && al < 16 {
+            al = 16;
+        }
+        if al > cr.max_align {
+            cr.max_align = al;
+        }
+        cr.lv.slot_al.set(k, al);
+    }
+    return cr.lv.place_slots(pkg, b, out, &mut cr.slot_off);
+}
+
+/// Record uses of instruction `i` and (for terminators) its edge parameters on `cr`.
+pub(package) fn begin_uses(cr: &mut Core, i: u32) {
+    cr.uses.truncate(0);
+    cr.uses.extend_from_slice(cr.lv.uses_of(i));
+    for k in 0..cr.uses.len() {
+        let x = cr.vx(cr.uses[k]);
+        cr.use_once(x);
+    }
+    let t = cr.b().insts[i as usize];
+    if is_terminator(t.op) {
+        lv::each_edge_param(cr.b(), t, &mut cr.wparams);
+        for k in 0..cr.wparams.len() {
+            let x = cr.wparams[k];
+            cr.use_once(x);
+        }
+    }
+}
+
+/// Expand `%`-substitutions in inline assembly template `tpl` into `text` using `fmt_op`.
+/// Returns an empty string on success, or the refusal reason on failure.
+pub(package) fn format_asm_tpl(
+    i: u32,
+    tpl: str,
+    no: u32,
+    n: u32,
+    allow_p: bool,
+    cls: &Vector<u8>,
+    reg: &Vector<u8>,
+    tys: &Vector<u8>,
+    imm: &Vector<i64>,
+    fmt_op: fn(&mut String, u8, u8, u8, i64, u8, bool) bool,
+    text: &mut String,
+) str<'static> {
+    let mut j: usize = 0;
+    while j < tpl.len() {
+        let ch = tpl.byte_at(j);
+        j += 1;
+        if ch != b'%' || j >= tpl.len() {
+            text.push_byte(ch);
+            continue;
+        }
+        let c2 = tpl.byte_at(j);
+        if c2 == b'%' {
+            text.push_byte(b'%');
+            j += 1;
+            continue;
+        }
+        if c2 == b'=' {
+            text.push_u64(i);
+            j += 1;
+            continue;
+        }
+        let mut md: u8 = 0;
+        if c2 >= b'a' && c2 <= b'z' || allow_p && c2 == b'P' {
+            md = c2;
+            j += 1;
+        }
+        let st = j;
+        let mut k: u32 = 0;
+        while j < tpl.len() && tpl.byte_at(j) >= b'0' && tpl.byte_at(j) <= b'9' {
+            k = k * 10 + (tpl.byte_at(j) - b'0') as u32;
+            j += 1;
+        }
+        if j == st || k >= n {
+            return "an asm template names an operand it does not have";
+        }
+        if !fmt_op(text, cls[k as usize], reg[k as usize], tys[k as usize], imm[k as usize], md, k < no) {
+            return "an asm operand modifier this generator does not take";
+        }
+    }
+    return "";
+}
+
+pub(package) fn seed_left(cr: &mut Core, k: u32, at: u32, n_arr: usize) {
+    if at != cr.blk_at[k as usize] {
+        return;
+    }
+    let mut any = false;
+    for j in 0..cr.left.len() {
+        let (lk, r, x) = cr.left[j];
+        if lk != k {
+            continue;
+        }
+        if !any {
+            fill(&mut cr.arrived, n_arr, NONE);
+            any = true;
+        }
+        cr.arrived[r as usize] = x;
+    }
+    if any {
+        cr.arr_at = at;
+        cr.arr_blk = k;
+    }
+}
+
+pub(package) fn record_left(cr: &mut Core, k: u32, max_reg: u8) {
+    if cr.lv.npred[k as usize] != 1 {
+        return;
+    }
+    for i in 0..cr.mv.len() {
+        let m = cr.mv[i];
+        let mut kept = m.src.kind == LC_REG && m.src.reg <= max_reg && m.dst.kind == LC_REG && m.dst.val != NONE;
+        for j in 0..cr.mv.len() {
+            kept = kept && !(cr.mv[j].dst.kind == LC_REG && cr.mv[j].dst.reg == m.src.reg);
+        }
+        if kept {
+            cr.left.push((k, m.src.reg, m.dst.val));
+        }
+    }
+}
+
+pub(package) const fn frame_moves(mv: &Vector<Mv>, cs: u64) bool {
+    for i in 0..mv.len() {
+        let m = mv[i];
+        if m.src.kind == LC_MEM || m.dst.kind == LC_MEM || m.dst.kind == LC_REG && (bit(m.dst.reg) & cs) != 0 {
+            return true;
+        }
+    }
+    return false;
+}
+
+pub(package) fn shrink_eval(
+    cr: &mut Core,
+    framed: &Vector<bool>,
+    warm: &Vector<u32>,
+    more: bool,
+    width: u32,
+    relayout: bool,
+) (bool, bool) {
+    let b = cr.b();
+    let pkg = cr.p();
+    cr.lv.set_after(b, framed);
+    if warm.len() == 0 {
+        return (true, false);
+    }
+    let into = cr.lv.after_into(b);
+    if !cr.lv.frame_pays(into, 0) {
+        cr.lv.after.truncate(0);
+        return (false, false);
+    }
+    let out = cr.lv.after_out(b);
+    if cr.lv.frame_half(into, out) {
+        return (true, false);
+    }
+    if more {
+        cr.lv.after.truncate(0);
+        return (false, false);
+    }
+    if relayout {
+        cr.lv.after.truncate(0);
+        cr.lv.relayout(b);
+    }
+    let mut around: u64 = 0;
+    let mut most: u32 = 0;
+    for q in 0..warm.len() {
+        let d = cr.lv.def_blk[warm[q] as usize];
+        let n = cr.lv.lives_across(pkg, b, d, warm[q]);
+        around += cr.lv.around_cost(d, n, width);
+        most = most.max(n);
+    }
+    if !cr.lv.frame_pays(into, around) && !cr.lv.frame_keeps(into, out, most, width) {
+        if !relayout {
+            cr.lv.after.truncate(0);
+        }
+        return (false, relayout);
+    }
+    if relayout {
+        cr.lv.set_after(b, framed);
+    }
+    return (true, false);
+}
+
+pub(package) const fn next_ret_reg(cr: &Core, v: Value, fv: bool, vv: bool, v0: u8) u8 {
+    let rl = cr.self_lay.ret;
+    if rl.kind == ab::L_REG && rl.n == 1 && cr.self_lay.parts[rl.p0 as usize].v == fv && (!vv || cr.self_lay.whole_vreg(
+        rl,
+        cr.vt(v),
+    )) {
+        return cr.self_lay.parts[rl.p0 as usize].reg + ast::pick(fv, v0, 0);
+    }
+    return NOREG;
+}
+
+pub(package) const fn next_call_reg(cr: &Core, lay: &ab::CallLayout, t: Inst, v: Value, fv: bool, vv: bool, v0: u8) u8 {
+    let b = cr.b();
+    let np = b.pool[t.b as usize];
+    let nops = np + ((b.pool[t.b as usize + 2] & AGG) != 0) as u32;
+    let mut r = NOREG;
+    for k in 0..nops {
+        if b.pool[(t.c + k) as usize] != v {
+            continue;
+        }
+        if r != NOREG || k == np || lay.locs[k as usize].kind != ab::L_REG || lay.locs[k as usize].n != 1 || (b.pool[(t.b + 3 + k) as usize] & AGG) != 0 {
+            return NOREG;
+        }
+        let pa = lay.parts[lay.locs[k as usize].p0 as usize];
+        if pa.v != fv || vv && !lay.whole_vreg(lay.locs[k as usize], cr.vt(v)) {
+            return NOREG;
+        }
+        r = pa.reg + ast::pick(fv, v0, 0);
+    }
+    return r;
+}
+
+pub(package) fn vec_use_mem(cr: &mut Core, t: Inst, call: bool) bool {
+    lv::each_use(cr.b(), t, &mut cr.uses);
+    let mut whole = true;
+    for k in 0..cr.uses.len() {
+        let u = cr.uses[k];
+        if t.op == O_STORE && u == t.b || call && cr.whole_arg(t, u) {
+            continue;
+        }
+        let x = cr.vx(u);
+        if x != NONE && is_vec(cr.xty(x)) {
+            cr.vmem[x as usize] = true;
+            whole = false;
+        }
+    }
+    return whole;
+}
+
+/// Reset per-body call-table arrays and compute `cr.tick` for `(pre, can)`.
+pub(package) fn call_tables_init(cr: &mut Core, aux: &mut Vector<u32>, pre: u32, can: u32) {
+    let b = cr.b();
+    let ni = b.insts.len();
+    fill(&mut cr.cpre, ni + 1, 0);
+    fill(aux, ni + 1, 0);
+    cr.rarec.truncate(0);
+    cr.rarec.resize_default(ni);
+    fill(&mut cr.cret, ni, false);
+    tick_calls(b, &cr.lv, pre, can, &mut cr.tick);
+}
+
+/// Reserve stack canary (if protected) and return updated stack offset `at`.
+pub(package) const fn frame_canary(cr: &mut Core, at0: u32) u32 {
+    let mut at = at0;
+    cr.canary = -1;
+    if cr.prot {
+        at = at + 7 & ~7u32;
+        cr.canary = at;
+        at += 8;
+    }
+    return at;
+}
+
+extend Core {
+    /// Whether `v` is an entry parameter of 8 or 16 bits in a register that the caller extended to 32 bits
+    /// as `signed` asks (`lv.ext_args`: Apple arm64).
+    pub(package) const fn arrived_ext(self: &Self, v: Value, signed: bool) bool {
+        if !self.lv.ext_args || (v & (VPARAM | VFLAG)) != VPARAM {
+            return false;
+        }
+        let b = self.b();
+        let k = (v & ~VPARAM) as usize;
+        let np = b.pool[b.sig as usize] as usize;
+        if k >= np || b.blocks[0].param_start != 0 || k >= b.blocks[0].param_len as usize || self.self_lay.locs[k].kind != ab::L_REG {
+            return false;
+        }
+        let f = b.pool[b.sig as usize + 3 + k];
+        let ty = self.vt(v);
+        return (ty == T_I8 || ty == T_I16) && (f & AGG) == 0 && (f & SIG_SEXT) != 0 == signed;
+    }
+
+    /// Whether address `v` is a slot or frame address no register holds, with its base register and offset.
+    pub(package) const fn frame_addr(self: &Self, v: Value, sp: u8, fp: u8, fallback: u8) (bool, u8, i64) {
+        let va = self.va[self.vx(v) as usize];
+        if va.home == H_SPADDR {
+            return (true, sp, va.off);
+        }
+        if va.home == H_FPADDR {
+            return (true, fp, va.off);
+        }
+        if va.home == H_REMAT && va.reg == NOREG && (v & (VPARAM | VFLAG)) == 0 {
+            let it = self.b().insts[v as usize];
+            if it.op == O_SLOTADDR && self.salias[it.a as usize] == NONE {
+                return (true, sp, self.slot_off[it.a as usize]);
+            }
+        }
+        return (false, fallback, 0);
+    }
+
+    /// Populate `salias`, `sahome`, `into_store`, and `ret_load` once entry parameters have homes.
+    pub(package) fn init_slot_aliases(self: &mut Self, sret: bool, vreg_max: u32) {
+        let b = self.b();
+        let ni = b.insts.len() as u32;
+        fill(&mut self.salias, b.slots.len(), NONE);
+        fill(&mut self.sahome, b.slots.len(), 0);
+        self.into_store = NONE;
+        self.ret_load = NONE;
+        let e0 = b.blocks[0];
+        for q in e0.param_start..e0.param_start + e0.param_len as u32 {
+            let x = ni + q;
+            let h = self.va[x as usize].home;
+            let ty = self.xty(x);
+            if in_mem(ty) && !(is_vec(ty) && type_bytes(ty, self.ptr) <= vreg_max) && (h == H_REF || h == H_ARG) {
+                let s = self.slot_alias(x);
+                if s != NONE && self.salias[s as usize] == NONE {
+                    self.salias.set(s as usize, x);
+                    self.sahome.set(s as usize, h as u64 << 32 | (self.va[x as usize].off as u32) as u64);
+                }
+            }
+        }
+        if sret {
+            let (s, l) = self.result_slot();
+            if s != NONE && self.salias[s as usize] == NONE {
+                let lty = b.insts[l as usize].ty;
+                if !(is_vec(lty) && type_bytes(lty, self.ptr) <= vreg_max) {
+                    self.salias.set(s as usize, SLOT_RET);
+                    self.ret_load = l;
+                }
+            }
+        }
+    }
+
+    /// Whether store `t` at instruction `i` writes into a slot already holding the value (`into_store` or `salias`).
+    pub(package) const fn is_alias_store(self: &Self, i: u32, t: Inst) bool {
+        if i == self.into_store {
+            return true;
+        }
+        if (t.a & (VPARAM | VFLAG)) == 0 && self.b().insts[t.a as usize].op == O_SLOTADDR {
+            let x = self.salias[self.b().insts[t.a as usize].a as usize];
+            if x != NONE && x != SLOT_RET && x == self.vx(t.b) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /// Stack offset for a non-aggregate `L_SRET` call result, targeting the following store's slot when possible.
+    pub(package) fn call_result_into(self: &mut Self, i: u32) i64 {
+        let (j, s) = self.result_into(i);
+        if s != NONE {
+            self.into_store = j;
+            let x = self.vx(i);
+            self.va.index_mut(x as usize).home = H_SLOT;
+            self.va.index_mut(x as usize).off = self.slot_off[s as usize] as i32;
+            self.shared.push(x);
+            return self.slot_off[s as usize];
+        }
+        return self.mdef(i);
+    }
+
+    pub(package) const fn next_is(self: &Self, k: u32) bool {
+        let q = self.pos as usize + 1;
+        return q < self.lv.order.len() && self.lv.order[q] == k && !self.crosses(k);
+    }
+
+    pub(package) const fn continues(self: &Self, q: u32) bool {
+        return self.lv.continues(self.b(), q);
+    }
+
+    pub(package) const fn rare_at(self: &Self, len: u32) u32 {
+        return ast::pick(self.fat != NONE, self.fat, len);
+    }
+
+    pub(package) const fn tls_sym(self: &Self, s: u32) bool {
+        return lv::tls_sym(unsafe &*self.pkg, self.b(), s);
+    }
+
+    pub(package) const fn drop_reg(self: &mut Self, x: u32) {
+        let va = self.va.index_mut(x as usize);
+        va.reg = NOREG;
+        va.dirty = false;
+    }
+
+    pub(package) fn cold_sec(self: &mut Self, cold: str) u8 {
+        let named = self.obj().named(cold, true);
+        return ast::pick(named == ob::NOSEC, ob::S_TEXT, named);
+    }
+
+    pub(package) fn push_call_flags(self: &mut Self, moved: bool, clean: bool, relay: bool) {
+        self.cmoved.push(moved);
+        self.cclean.push(clean);
+        self.crelay.push(relay);
+    }
+
+    pub(package) fn push_mv_reg(self: &mut Self, src: Lc, reg: u8, v: bool, bytes: u32) {
+        self.mv.push(mv_reg(src, reg, v, bytes));
+    }
+
+    /// Define a local read-only symbol in `self.obj()` holding `bytes`, aligned to `1 << align_log2`.
+    pub(package) fn rodata_sym(self: &mut Self, prefix: str, bytes: []u8, align_log2: u8) u32 {
+        let o = self.obj();
+        let nm = format("{}{}", prefix, o.syms.len());
+        let k = o.sym(&nm);
+        let n = bytes.len() as u64;
+        let at = o.define(k, ob::S_RODATA, align_log2, n, 0);
+        o.put(ob::S_RODATA, bytes);
+        o.pad_to(ob::S_RODATA, at + n);
+        return k;
+    }
+
+    /// Deduplicated read-only symbol holding little-endian words `ws`, aligned to their size up to 64 bytes.
+    pub(package) fn const_sym(self: &mut Self, prefix: str, ws: []u64) u32 {
+        for q in 0..self.kcon.len() {
+            let (at, n, ks) = self.kcon[q];
+            if n as usize == ws.len() && self.kwords[at as usize..(at + n) as usize] == ws {
+                return ks;
+            }
+        }
+        let mut bs = Vector::<u8>::with_capacity(8 * ws.len());
+        for q in 0..ws.len() {
+            for k in 0..8u64 {
+                bs.push((ws[q] >> 8 * k) as u8);
+            }
+        }
+        let k = self.rodata_sym(prefix, &bs, (8 * ws.len() as u32).min(64).trailing_zeros() as u8);
+        self.kcon.push((self.kwords.len() as u32, ws.len() as u32, k));
+        self.kwords.extend_from_slice(ws);
+        return k;
+    }
+
+    /// Whether the next instruction of the block reads value `v` (its only use) as a condition (`br` or `select`).
+    pub(package) const fn fusable(self: &Self, i: u32, v: Value) bool {
+        return self.lv.uses[self.vx(v) as usize] == 1 && self.next_reads(i, v);
+    }
+
+    /// Whether `v` is the callee of an indirect call right after it in its block (optionally non-variadic).
+    pub(package) const fn callee_next(self: &Self, v: Value, no_variadic: bool) bool {
+        if (v & (VPARAM | VFLAG)) != 0 || self.lv.uses[v as usize] != 1 {
+            return false;
+        }
+        let b = self.b();
+        let bk = b.blocks[self.lv.def_blk[v as usize] as usize];
+        if v + 1 >= bk.start + bk.len {
+            return false;
+        }
+        let t = b.insts[v as usize + 1];
+        return t.op == O_CALLIND && t.a == v && (!no_variadic || (b.pool[t.b as usize + 1] & SIG_VARIADIC) == 0);
+    }
+
+    /// Whether `ptradd` `t` folds its constant offset directly into a non-TLS local `O_SYMADDR` base.
+    pub(package) const fn ptradd_sym(self: &Self, t: Inst) (bool, u32, i64) {
+        if t.b == VNONE && (t.a & (VPARAM | VFLAG)) == 0 && self.va[t.a as usize].home == H_REMAT && self.va[t.a as usize].reg == NOREG {
+            let it = self.b().insts[t.a as usize];
+            let p = unsafe &*self.pkg;
+            if it.op == O_SYMADDR && !self.tls_sym(it.a) && !p.syms[self.b().syms[it.a as usize] as usize].ext {
+                return (true, it.a, (it.b as i32) as i64 + (t.c as i32) as i64);
+            }
+        }
+        return (false, 0, 0);
+    }
 }

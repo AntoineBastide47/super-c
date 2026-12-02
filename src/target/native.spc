@@ -19,6 +19,7 @@ import target::assembler as asmr;
 import target::ctxswitch as ctxs;
 import target::win64 as w64;
 import codegen::place as pl;
+import codegen::vscalar as vsc;
 import ast::ast as ast;
 
 /// Whether a native backend compiles for operating system `os` on instruction set `isa`.
@@ -106,10 +107,31 @@ const fn ctx_op(p: &Package, s: u32) u16 {
     return NONE16;
 }
 
-/// Package `p` made ready for `object` for `(os, isa)`: under Microsoft x64, the C entries of the
-/// functions of Super-C's own convention whose address it takes (`w64::thunks`). False, with the reason
-/// in `err`, when it cannot be.
+/// Whether package `p` needs `prepare` before `object` for `(os, isa)`.
+pub(package) fn needs_prepare(p: &Package, os: i32, isa: i32) bool {
+    if wasm32(os, isa) {
+        return vsc::needs_lower(p, wgen::keeps_vop);
+    }
+    if apple_arm64(os, isa) || linux_arm64(os, isa) {
+        return vsc::needs_lower(p, gen::keeps_vop);
+    }
+    if linux_x64(os, isa) {
+        return vsc::needs_lower(p, xgen::keeps_vop);
+    }
+    return windows_x64(os, isa);
+}
+
+/// Package `p` made ready for `object` for `(os, isa)`: target-independent scalar lowering of unkept
+/// vector operations, and under Microsoft x64, the C entries of the functions of Super-C's own convention
+/// whose address it takes (`w64::thunks`). False, with the reason in `err`, when it cannot be.
 pub(package) fn prepare(p: &mut Package, os: i32, isa: i32, err: &mut String) bool {
+    if wasm32(os, isa) {
+        vsc::lower_package(p, true, wgen::keeps_vop);
+    } else if apple_arm64(os, isa) || linux_arm64(os, isa) {
+        vsc::lower_package(p, true, gen::keeps_vop);
+    } else if linux_x64(os, isa) || windows_x64(os, isa) {
+        vsc::lower_package(p, false, xgen::keeps_vop);
+    }
     if windows_x64(os, isa) {
         return w64::thunks(p, err);
     }

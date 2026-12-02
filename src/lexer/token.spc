@@ -13,19 +13,7 @@ pub(package) struct Span {
     pub(package) end: u32,
 }
 
-extend Span as Persist {
-    fn plain() bool {
-        return true;
-    }
-
-    fn save(self: &Span, w: &mut Writer) {
-        save_bytes(self, w);
-    }
-
-    fn load(self: &mut Span, r: &mut Reader) {
-        load_bytes(self, r);
-    }
-}
+extend Span as PlainPersist {}
 
 extend Span {
     /// The range [start, end); no ordering check.

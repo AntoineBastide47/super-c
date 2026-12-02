@@ -760,11 +760,7 @@ extend Parser {
     // The variant pattern of a pattern type at `start`: path `path` (`name` when it has one segment),
     // then `(..)` or `(_, ..)`, `{ .. }`, or nothing.
     fn type_pattern_variant(self: &mut Self, start: u32, name: NodeId, path: NodeId) NodeId {
-        let qual = if path != name {
-            path
-        } else {
-            NODE_NONE
-        };
+        let qual = pick(path != name, path, NODE_NONE);
         let last = if path != name {
             self.ast.at_const(path).as_data.member.member
         } else {
@@ -883,11 +879,11 @@ extend Parser {
                 if self.check(TokenType::Label) {
                     life = self.parse_lifetime();
                 }
-                let qualifier = if self.match(TokenType::Mut) {
-                    TypeQualifier::TYPE_QUAL_MUT
-                } else {
-                    TypeQualifier::TYPE_QUAL_NONE
-                };
+                let qualifier = pick(
+                    self.match(TokenType::Mut),
+                    TypeQualifier::TYPE_QUAL_MUT,
+                    TypeQualifier::TYPE_QUAL_NONE,
+                );
                 let element = self.parse_type();
                 return self.mk(
                     NodeKind::NODE_SLICE_TYPE,
@@ -1137,11 +1133,7 @@ extend Parser {
     // `forall i in a..b { E }` or `exists i in a..b { E }` (`at_quantifier`).
     fn parse_quantifier(self: &mut Self) NodeId {
         let start = self.raw_peek().start();
-        let kind = if self.text_is(self.raw_peek(), "forall") {
-            NodeKind::NODE_FORALL
-        } else {
-            NodeKind::NODE_EXISTS
-        };
+        let kind = pick(self.text_is(self.raw_peek(), "forall"), NodeKind::NODE_FORALL, NodeKind::NODE_EXISTS);
         self.advance();
         let binding = self.identifier();
         self.expect(TokenType::In, "'in'");
@@ -1316,11 +1308,7 @@ extend Parser {
     // A loop's `invariant` and `decreases` clauses, after its header.
     fn parse_loop_invariants(self: &mut Self, out: &mut Vector<Contract>) {
         while (self.at_word("invariant") || self.at_word("decreases")) && out.len() < PARSE_MAX_CONTRACTS {
-            let kind = if self.at_word("invariant") {
-                CT_INVARIANT
-            } else {
-                CT_DECREASES
-            };
+            let kind = pick(self.at_word("invariant"), CT_INVARIANT, CT_DECREASES);
             self.parse_contract_clause(kind, out);
         }
     }
@@ -2526,40 +2514,16 @@ extend Parser {
         self.current = self.static_val;
         let v2 = self.parse_expression();
         self.current = save;
-        let param = self.mk(
-            NodeKind::NODE_PARAMETER,
-            nsp,
-            NodeAs { parameter: ParameterData { name: self.make_name(nsp), ty: pty } },
-        );
-        let pmark = self.ast.mark();
-        self.ast.push(param);
-        let params = self.ast.commit(pmark);
-        let kw = Span::new(at, at + 9);
-        let rmark = self.ast.mark();
-        self.ast.push(self.mk(NodeKind::NODE_BOOL_TYPE, kw, NodeAs { name: NameData { text: kw } }));
-        let returns = self.ast.commit(rmark);
-        let mut cond = self.ast.contracts.at(cs as usize).expr;
-        for i in cs + 1..ce {
-            let e = self.ast.contracts.at(i as usize).expr;
-            cond = self.add_binary(cond, TokenType::AmpersandAmpersand, e);
-        }
-        let sp = Span::new(at, end);
-        let f = self.ghost_item(isp, sp, params, returns, cond, FN_SPEC, cd.vis);
-        let mut c0 = *self.ast.contracts.at(cs as usize);
-        c0.binder = f;
-        self.ast.contracts.set(cs as usize, c0);
+        let f = self.make_inv_spec(nsp, pty, isp, Span::new(at, at + 9), Span::new(at, end), cs, ce, cd.vis);
         // The lemma: no parameter, no result, an empty body, `ensures I(V)`.
-        let amark = self.ast.mark();
-        self.ast.push(v2);
-        let args = self.ast.commit(amark);
+        let sp = Span::new(at, end);
         let call = self.mk(
             NodeKind::NODE_CALL,
             sp,
-            NodeAs { call: CallData { callee: self.make_name(isp), args: args } },
+            NodeAs { call: CallData { callee: self.make_name(isp), args: self.one_list(v2) } },
         );
-        let none = self.ast.commit(self.ast.mark());
-        let none2 = self.ast.commit(self.ast.mark());
-        let l = self.ghost_item(lsp, sp, none, none2, NODE_NONE, FN_LEMMA, VIS_PRIVATE);
+        let empty = NodeList { start: 0, len: 0 };
+        let l = self.ghost_item(lsp, sp, empty, empty, NODE_NONE, FN_LEMMA, VIS_PRIVATE);
         let mut lc = Vector::<Contract>::new();
         lc.push(Contract { owner: NODE_NONE, binder: NODE_NONE, expr: call, kind: CT_ENSURES, at: at });
         self.ast.set_contracts(l, &lc);
@@ -2727,32 +2691,57 @@ extend Parser {
             nsp,
             NodeAs { indirect_type: IndirectTypeData { ty: t1, qualifier: TYPE_QUAL_NONE, lifetime: NODE_NONE } },
         );
-        let sname = self.make_name(self.inv_self);
+        let f = self.make_inv_spec(self.inv_self, sty, kw, kw, sp, cs, ce, agg.vis);
+        let items = self.one_list(f);
+        self.push_agg_extend(sp, t0, NODE_NONE, items, &lid_copy, &gid_copy, attrs);
+    }
+
+    // Build a one-parameter `bool` spec function conjoining contracts `cs..ce` and bind it to `cs`.
+    fn make_inv_spec(
+        self: &mut Self,
+        pspan: Span,
+        pty: NodeId,
+        fname: Span,
+        kw: Span,
+        sp: Span,
+        cs: u32,
+        ce: u32,
+        vis: u8,
+    ) NodeId {
         let param = self.mk(
             NodeKind::NODE_PARAMETER,
-            self.inv_self,
-            NodeAs { parameter: ParameterData { name: sname, ty: sty } },
+            pspan,
+            NodeAs { parameter: ParameterData { name: self.make_name(pspan), ty: pty } },
         );
-        let pmark = self.ast.mark();
-        self.ast.push(param);
-        let params = self.ast.commit(pmark);
-        let rmark = self.ast.mark();
-        self.ast.push(self.mk(NodeKind::NODE_BOOL_TYPE, kw, NodeAs { name: NameData { text: kw } }));
-        let returns = self.ast.commit(rmark);
+        let params = self.one_list(param);
+        let returns = self.one_list(self.mk(NodeKind::NODE_BOOL_TYPE, kw, NodeAs { name: NameData { text: kw } }));
         let mut cond = self.ast.contracts.at(cs as usize).expr;
         for i in cs + 1..ce {
-            let e = self.ast.contracts.at(i as usize).expr;
-            cond = self.add_binary(cond, TokenType::AmpersandAmpersand, e);
+            cond = self.add_binary(cond, TokenType::AmpersandAmpersand, self.ast.contracts.at(i as usize).expr);
         }
-        let f = self.ghost_item(kw, sp, params, returns, cond, FN_SPEC, agg.vis);
-        // The struct's first record names its method (`binder`): the checker and the proofs find it there.
+        let f = self.ghost_item(fname, sp, params, returns, cond, FN_SPEC, vis);
         let mut c0 = *self.ast.contracts.at(cs as usize);
         c0.binder = f;
         self.ast.contracts.set(cs as usize, c0);
-        let imark = self.ast.mark();
-        self.ast.push(f);
-        let items = self.ast.commit(imark);
-        self.push_agg_extend(sp, t0, NODE_NONE, items, &lid_copy, &gid_copy, attrs);
+        return f;
+    }
+
+    fn one_list(self: &mut Self, id: NodeId) NodeList {
+        let m = self.ast.mark();
+        self.ast.push(id);
+        return self.ast.commit(m);
+    }
+
+    fn one_block(self: &mut Self, stmt: NodeId, sp: Span) NodeId {
+        return self.mk(NodeKind::NODE_BLOCK, sp, NodeAs { block: BlockData { statements: self.one_list(stmt) } });
+    }
+
+    fn expr_stmt(self: &mut Self, val: NodeId) NodeId {
+        return self.mk(
+            NodeKind::NODE_EXPRESSION_STATEMENT,
+            self.node_span(val),
+            NodeAs { single: SingleData { value: val } },
+        );
     }
 
     // A pending `@derive` reached a position that cannot take it: report and drop it.
@@ -3645,11 +3634,11 @@ extend Parser {
         let result = if self.check(TokenType::AmpersandAmpersand) {
             // `&&x` lexes as one token: it is `&(&x)`, and the inner `&` takes any `mut`.
             let op = self.advance();
-            let qualifier = if self.match(TokenType::Mut) {
-                TypeQualifier::TYPE_QUAL_MUT
-            } else {
-                TypeQualifier::TYPE_QUAL_NONE
-            };
+            let qualifier = pick(
+                self.match(TokenType::Mut),
+                TypeQualifier::TYPE_QUAL_MUT,
+                TypeQualifier::TYPE_QUAL_NONE,
+            );
             let operand = self.parse_unary_mode(grammar);
             let end = self.outer(operand).end;
             let inner = self.mk(
@@ -3666,11 +3655,11 @@ extend Parser {
             self.parse_postfix_after_mode(self.parse_primary_mode(grammar), grammar)
         } else {
             let op = self.advance();
-            let qualifier = if op.kind() == TokenType::Ampersand && self.match(TokenType::Mut) {
-                TypeQualifier::TYPE_QUAL_MUT
-            } else {
-                TypeQualifier::TYPE_QUAL_NONE
-            };
+            let qualifier = pick(
+                op.kind() == TokenType::Ampersand && self.match(TokenType::Mut),
+                TypeQualifier::TYPE_QUAL_MUT,
+                TypeQualifier::TYPE_QUAL_NONE,
+            );
             let operand = if op.kind() == TokenType::Unsafe && self.check(TokenType::LeftBrace) {
                 self.parse_block()
             } else {
@@ -4073,26 +4062,9 @@ extend Parser {
                     let body = self.parse_block();
                     let end = self.previous_end();
                     let brk = self.ast.add(Node { kind: NODE_BREAK, span: Span::new(end, end) });
-                    let bmark = self.ast.mark();
-                    self.ast.push(brk);
-                    let brk_block = self.mk(
-                        NodeKind::NODE_BLOCK,
-                        Span::new(end, end),
-                        NodeAs { block: BlockData { statements: self.ast.commit(bmark) } },
-                    );
+                    let brk_block = self.one_block(brk, Span::new(end, end));
                     let m = self.desugar_let_match(start, pattern, value, body, brk_block);
-                    let ms = self.mk(
-                        NodeKind::NODE_EXPRESSION_STATEMENT,
-                        self.node_span(m),
-                        NodeAs { single: SingleData { value: m } },
-                    );
-                    let lmark = self.ast.mark();
-                    self.ast.push(ms);
-                    let lbody = self.mk(
-                        NodeKind::NODE_BLOCK,
-                        Span::new(start, end),
-                        NodeAs { block: BlockData { statements: self.ast.commit(lmark) } },
-                    );
+                    let lbody = self.one_block(self.expr_stmt(m), Span::new(start, end));
                     result = self.mk(
                         NodeKind::NODE_WHILE,
                         Span::new(start, end),
@@ -4253,19 +4225,13 @@ extend Parser {
                         ),
                         NodeAs { array_literal: ArrayLiteralData { elements: values } },
                     );
-                    let tm = self.ast.mark();
-                    self.ast.push(tuple);
-                    values = self.ast.commit(tm);
+                    values = self.one_list(tuple);
                 }
                 self.expect(TokenType::Semicolon, "';'");
                 result = self.fin(NodeKind::NODE_RETURN, start, NodeAs { return_stmt: ReturnData { values: values } });
             },
             Break | Continue => {
-                let kind = if self.check(TokenType::Break) {
-                    NodeKind::NODE_BREAK
-                } else {
-                    NodeKind::NODE_CONTINUE
-                };
+                let kind = pick(self.check(TokenType::Break), NodeKind::NODE_BREAK, NodeKind::NODE_CONTINUE);
                 self.advance();
                 let mut label = Span::empty();
                 if self.check(TokenType::Label) {
@@ -4306,9 +4272,7 @@ extend Parser {
                 let operand = self.parse_expression();
                 self.expect(TokenType::Semicolon, "';'");
                 let callee = self.make_name(kwspan);
-                let mark = self.ast.mark();
-                self.ast.push(operand);
-                let args = self.ast.commit(mark);
+                let args = self.one_list(operand);
                 let inner = self.fin(
                     NodeKind::NODE_CALL,
                     start,
@@ -4345,41 +4309,25 @@ extend Parser {
                     if k == NodeKind::NODE_IF {
                         let e = self.ast.at_const(c).as_data.if_stmt.else_branch;
                         if e != NODE_NONE && self.ast.at_const(e).kind == NodeKind::NODE_MATCH {
-                            let w = self.mk(
-                                NodeKind::NODE_EXPRESSION_STATEMENT,
-                                self.node_span(e),
-                                NodeAs { single: SingleData { value: e } },
-                            );
-                            self.ast.at(c).as_data.if_stmt.else_branch = w;
+                            self.ast.at(c).as_data.if_stmt.else_branch = self.expr_stmt(e);
                         }
                         c = e;
                     } else if k == NodeKind::NODE_MATCH {
                         let arm = unsafe self.ast.list(self.ast.at_const(c).as_data.match_expr.arms)[1];
                         let b = self.ast.at_const(arm).as_data.match_arm.body;
                         if self.ast.at_const(b).kind == NodeKind::NODE_IF {
-                            let mark = self.ast.mark();
-                            self.ast.push(b);
-                            let blk = self.mk(
-                                NodeKind::NODE_BLOCK,
-                                self.node_span(b),
-                                NodeAs { block: BlockData { statements: self.ast.commit(mark) } },
-                            );
-                            self.ast.at(arm).as_data.match_arm.body = blk;
+                            self.ast.at(arm).as_data.match_arm.body = self.one_block(b, self.node_span(b));
                         }
                         c = b;
                     } else {
                         c = NODE_NONE;
                     }
                 }
-                if f != NODE_NONE && self.ast.at_const(f).kind == NodeKind::NODE_MATCH {
-                    result = self.mk(
-                        NodeKind::NODE_EXPRESSION_STATEMENT,
-                        self.node_span(f),
-                        NodeAs { single: SingleData { value: f } },
-                    );
+                result = if f != NODE_NONE && self.ast.at_const(f).kind == NodeKind::NODE_MATCH {
+                    self.expr_stmt(f)
                 } else {
-                    result = f;
-                }
+                    f
+                };
             },
             Label => {
                 let label = self.raw_peek().span();
@@ -4626,12 +4574,12 @@ extend Parser {
     }
 
     pub(package) const fn attr_kind_of(self: &Self, name: Token, wants_str: &mut bool, wants_int: &mut bool) i32 {
-        let t: []str = C_ATTR_NAMES;
+        let t: [](str<'static>, AttrKind) = C_ATTRS;
         for i in 0..t.len() {
-            if self.text_is(name, t[i]) {
+            if self.text_is(name, t[i].0) {
                 *wants_str = i > C_ATTR_ALIGN && i < C_ATTR_STR_END;
                 *wants_int = i == C_ATTR_ALIGN;
-                return (unsafe C_ATTR_KINDS[i]) as i32;
+                return t[i].1 as i32;
             }
         }
         *wants_str = false;
@@ -4863,16 +4811,17 @@ extend Parser {
     // grammar is identical, only the axis's names differ.
     fn parse_axis_attr(self: &mut Self, syntax: &AttrSyntax, out: &mut Attr, is_arch: bool) {
         if !syntax.has_args {
-            let msg = if is_arch {
+            self.errors.emit_span(
+                dc::INVALID_PLATFORM_ATTRIBUTE,
+                syntax.namespace.span(),
                 String::from_str(
-                    "attribute '@arch' requires an architecture list, e.g. '@arch(x86_64)' or '@arch(x86_64 | aarch64)'",
-                )
-            } else {
-                String::from_str(
-                    "attribute '@platform' requires a platform list, e.g. '@platform(windows)' or '@platform(linux | macos)'",
-                )
-            };
-            self.errors.emit_span(dc::INVALID_PLATFORM_ATTRIBUTE, syntax.namespace.span(), msg);
+                    pick(
+                        is_arch,
+                        "attribute '@arch' requires an architecture list, e.g. '@arch(x86_64)' or '@arch(x86_64 | aarch64)'",
+                        "attribute '@platform' requires a platform list, e.g. '@platform(windows)' or '@platform(linux | macos)'",
+                    ),
+                ),
+            );
             return;
         }
         let names = tgt::axis_names(is_arch);
@@ -4900,11 +4849,7 @@ extend Parser {
             }
             // `!x` is every OTHER platform: the complement over the whole set, which grows with it.
             let all = (1u32 << names.len() as u32) - 1;
-            mask = mask | if neg {
-                bit ^ all
-            } else {
-                bit
-            };
+            mask = mask | pick(neg, bit ^ all, bit);
             i = i + 1;
             if i < count {
                 if self.attr_arg(syntax, i).kind() != TokenType::Pipe {
@@ -4920,19 +4865,11 @@ extend Parser {
             } else {
                 syntax.name
             };
-            if is_arch {
-                self.errors.emit_span(
-                    dc::EXPECTED_ARCHITECTURE_NAME,
-                    t.span(),
-                    format("expected an architecture name: {}", tgt::axis_list(true)),
-                );
-            } else {
-                self.errors.emit_span(
-                    dc::EXPECTED_PLATFORM_NAME,
-                    t.span(),
-                    format("expected a platform name: {}", tgt::axis_list(false)),
-                );
-            }
+            self.errors.emit_span(
+                pick(is_arch, dc::EXPECTED_ARCHITECTURE_NAME, dc::EXPECTED_PLATFORM_NAME),
+                t.span(),
+                format("expected {} name: {}", pick(is_arch, "an architecture", "a platform"), tgt::axis_list(is_arch)),
+            );
             return;
         }
         out.arg = mask;
@@ -5141,32 +5078,30 @@ extend Parser {
             }
             return true;
         }
-        if syntax.parts == 1 && self.text_is(ns, "counter") {
-            // `@counter("guard")`: the field counts its block's units; `guard` names what the counter holds.
-            *out = Attr { kind: AttrKind::ATTR_COUNTER as u8, str_span: Span::empty() };
+        if syntax.parts == 1 && (self.text_is(ns, "counter") || self.text_is(ns, "intrinsic")) {
+            let is_ctr = self.text_is(ns, "counter");
+            *out = Attr {
+                kind: pick(is_ctr, AttrKind::ATTR_COUNTER, AttrKind::ATTR_INTRINSIC) as u8,
+                str_span: Span::empty(),
+            };
             if argc == 1 && self.attr_arg(&syntax, 0).kind() == TokenType::StringLiteral {
                 let arg = self.attr_arg(&syntax, 0);
                 out.str_span = Span::new(arg.start() + 1, arg.end() - 1);
             } else {
                 self.errors.emit_span(
-                    dc::ATTRIBUTE_COUNTER_TAKES_ONE_STRING_ARGUMENT,
+                    pick(
+                        is_ctr,
+                        dc::ATTRIBUTE_COUNTER_TAKES_ONE_STRING_ARGUMENT,
+                        dc::ATTRIBUTE_INTRINSIC_TAKES_ONE_STRING_ARGUMENT,
+                    ),
                     ns.span(),
-                    format("attribute '@counter' takes one string argument: the guard's spec function"),
-                );
-            }
-            return true;
-        }
-        if syntax.parts == 1 && self.text_is(ns, "intrinsic") {
-            // `@intrinsic("name")`: the operation the compiler substitutes for a call (std only).
-            *out = Attr { kind: AttrKind::ATTR_INTRINSIC as u8, str_span: Span::empty() };
-            if argc == 1 && self.attr_arg(&syntax, 0).kind() == TokenType::StringLiteral {
-                let arg = self.attr_arg(&syntax, 0);
-                out.str_span = Span::new(arg.start() + 1, arg.end() - 1);
-            } else {
-                self.errors.emit_span(
-                    dc::ATTRIBUTE_INTRINSIC_TAKES_ONE_STRING_ARGUMENT,
-                    ns.span(),
-                    format("attribute '@intrinsic' takes one string argument"),
+                    String::from_str(
+                        pick(
+                            is_ctr,
+                            "attribute '@counter' takes one string argument: the guard's spec function",
+                            "attribute '@intrinsic' takes one string argument",
+                        ),
+                    ),
                 );
             }
             return true;
@@ -5417,14 +5352,13 @@ extend Parser {
             }
             return false;
         }
-        if syntax.parts == 1 && self.text_is(ns, "platform") {
-            *out = Attr { kind: AttrKind::ATTR_PLATFORM as u8, str_span: Span::empty() };
-            self.parse_axis_attr(&syntax, out, false);
-            return true;
-        }
-        if syntax.parts == 1 && self.text_is(ns, "arch") {
-            *out = Attr { kind: AttrKind::ATTR_ARCH as u8, str_span: Span::empty() };
-            self.parse_axis_attr(&syntax, out, true);
+        if syntax.parts == 1 && (self.text_is(ns, "platform") || self.text_is(ns, "arch")) {
+            let is_arch = self.text_is(ns, "arch");
+            *out = Attr {
+                kind: pick(is_arch, AttrKind::ATTR_ARCH, AttrKind::ATTR_PLATFORM) as u8,
+                str_span: Span::empty(),
+            };
+            self.parse_axis_attr(&syntax, out, is_arch);
             return true;
         }
         if syntax.parts == 1 && self.text_is(ns, "when") {
@@ -5451,13 +5385,16 @@ extend Parser {
             );
             return false;
         }
-        if syntax.parts == 1 && (self.text_is(ns, "target_feature") || self.text_is(ns, "simd_impl")) {
-            let k = pick(self.text_is(ns, "simd_impl"), AttrKind::ATTR_SIMD_IMPL, AttrKind::ATTR_TARGET_FEATURE);
+        if syntax.parts == 1 && (self.text_is(ns, "target_feature") || self.text_is(ns, "simd_impl") || self.text_is(
+            ns,
+            "layout",
+        )) {
+            let k = pick(
+                self.text_is(ns, "simd_impl"),
+                AttrKind::ATTR_SIMD_IMPL,
+                pick(self.text_is(ns, "layout"), AttrKind::ATTR_LAYOUT, AttrKind::ATTR_TARGET_FEATURE),
+            );
             *out = Attr { kind: k as u8, str_span: Span::empty() };
-            return self.expr_args(&syntax, out);
-        }
-        if syntax.parts == 1 && self.text_is(ns, "layout") {
-            *out = Attr { kind: AttrKind::ATTR_LAYOUT as u8, str_span: Span::empty() };
             return self.expr_args(&syntax, out);
         }
         let mut wants_str = false;
@@ -5654,155 +5591,125 @@ extend Parser {
     }
 
     pub(package) fn add_attrs_to(self: &mut Self, attrs: &mut Vector<Attr>, owner: NodeId) {
+        let has_owner = owner != NODE_NONE;
+        let okind = if has_owner {
+            self.ast.at_const(owner).kind
+        } else {
+            NodeKind::NODE_NONE_KIND
+        };
+        let fnk = okind == NodeKind::NODE_FUNCTION;
+        let in_extern = fnk && self.ast.ext(owner).function.is_extern();
+        let has_body = fnk && self.ast.ext(owner).function.body != NODE_NONE;
+        let is_stat = okind == NodeKind::NODE_CONST && unsafe self.ast.at_const(owner).as_data.const_def.is_static_mut;
+        let is_nonext_stat = is_stat && !unsafe self.ast.at_const(owner).as_data.const_def.is_extern;
+        let is_opaque = self.in_extern && okind == NodeKind::NODE_TYPE_ALIAS && self.ast.at_const(owner).as_data.type_alias.ty == NODE_NONE;
+        let err_sp = if has_owner {
+            self.node_span(owner)
+        } else {
+            self.raw_peek().span()
+        };
         for i in 0..attrs.len() {
             let mut attr = attrs[i];
             if attr.kind == AttrKind::ATTR_UNSAFE as u8 {
-                let ok = owner != NODE_NONE;
-                let isfn = ok && self.ast.at_const(owner).kind == NodeKind::NODE_FUNCTION;
-                // FN_EXTERN is set only on a function declared in an extern block.
-                let in_extern = isfn && self.ast.ext(owner).function.is_extern();
-                let def = isfn && !in_extern && self.ast.ext(owner).function.body != NODE_NONE;
-                let stat = ok && self.ast.at_const(owner).kind == NodeKind::NODE_CONST && unsafe self.ast.at_const(
-                    owner,
-                ).as_data.const_def.is_static_mut && !unsafe self.ast.at_const(owner).as_data.const_def.is_extern;
+                let def = fnk && !in_extern && has_body;
                 let why = if (attr.arg & (UNSAFE_SAFE | UNSAFE_CONST)) != 0 && !in_extern {
                     "'@unsafe(safe)' and '@unsafe(const)' may only be applied to a function in an 'extern \"C\"' block"
                 } else if (attr.arg & UNSAFE_NAKED) != 0 && !def {
                     "'@unsafe(naked)' may only be applied to a function with a body outside an 'extern \"C\"' block"
-                } else if (attr.arg & UNSAFE_LINK_SECTION) != 0 && !def && !stat {
+                } else if (attr.arg & UNSAFE_LINK_SECTION) != 0 && !def && !is_nonext_stat {
                     "'@unsafe(link_section = ...)' may only be applied to a function with a body outside an 'extern \"C\"' block, or to a 'static mut' outside one"
                 } else {
                     ""
                 };
                 if why.len() != 0 {
-                    let sp = if ok {
-                        self.node_span(owner)
-                    } else {
-                        self.raw_peek().span()
-                    };
-                    self.errors.emit_span(dc::MISPLACED_UNSAFE_ATTRIBUTE, sp, format("{}", why));
+                    self.errors.emit_span(dc::MISPLACED_UNSAFE_ATTRIBUTE, err_sp, String::from_str(why));
                     continue;
                 }
             }
-            let fnk = owner != NODE_NONE && self.ast.at_const(owner).kind == NodeKind::NODE_FUNCTION;
             if attr.kind == AttrKind::ATTR_NO_CONST as u8 && fnk && self.ast.ext(owner).function.is_const() {
                 self.errors.emit_span(
                     dc::NO_CONST_FUNCTION_CANNOT_CONST_FN,
-                    self.node_span(owner),
-                    format("a '@no_const' function cannot be a 'const fn'"),
+                    err_sp,
+                    String::from_str("a '@no_const' function cannot be a 'const fn'"),
                 );
             }
-            let place = if attr.kind == AttrKind::ATTR_TARGET_FEATURE as u8 || attr.kind == AttrKind::ATTR_SIMD_IMPL as u8 || attr.kind == AttrKind::ATTR_TRUSTED as u8 {
-                pick(fnk, "", "may only be applied to a function")
-            } else if attr.kind == AttrKind::ATTR_TAIL_RECURSE as u8 || attr.kind == AttrKind::ATTR_ASSOCIATIVE_MATH as u8 || attr.kind == AttrKind::ATTR_PROVE_EXHAUSTIVE as u8 {
-                pick(
-                    fnk && self.ast.ext(owner).function.body != NODE_NONE,
+            if attr.kind == AttrKind::ATTR_C_VALUE as u8 {
+                self.ast.has_c_value = true;
+            }
+            let place = switch attr.kind as AttrKind {
+                AttrKind::ATTR_TARGET_FEATURE | AttrKind::ATTR_SIMD_IMPL | AttrKind::ATTR_TRUSTED => pick(
+                    fnk,
+                    "",
+                    "may only be applied to a function",
+                ),
+                AttrKind::ATTR_TAIL_RECURSE | AttrKind::ATTR_ASSOCIATIVE_MATH | AttrKind::ATTR_PROVE_EXHAUSTIVE => pick(
+                    has_body,
                     "",
                     "may only be applied to a function with a body",
-                )
-            } else if attr.kind == AttrKind::ATTR_CONSTANT_TIME as u8 {
-                pick(
-                    fnk && self.ast.ext(owner).function.body != NODE_NONE && !self.ast.ext(owner).function.is_ghost(),
+                ),
+                AttrKind::ATTR_CONSTANT_TIME => pick(
+                    has_body && !self.ast.ext(owner).function.is_ghost(),
                     "",
                     "may only be applied to a function with a body, not a spec function or a lemma",
-                )
-            } else if attr.kind == AttrKind::ATTR_THREAD_LOCAL as u8 {
-                pick(
-                    owner != NODE_NONE && self.ast.at_const(owner).kind == NodeKind::NODE_CONST && unsafe self.ast.at_const(
-                        owner,
-                    ).as_data.const_def.is_static_mut,
-                    "",
-                    "may only be applied to a 'static mut'",
-                )
-            } else if attr.kind == AttrKind::ATTR_ORDERED as u8 {
-                pick(
-                    owner != NODE_NONE && (self.ast.at_const(owner).kind == NodeKind::NODE_STRUCT || self.ast.at_const(
-                        owner,
-                    ).kind == NodeKind::NODE_FIELD),
+                ),
+                AttrKind::ATTR_THREAD_LOCAL => pick(is_stat, "", "may only be applied to a 'static mut'"),
+                AttrKind::ATTR_ORDERED => pick(
+                    okind == NodeKind::NODE_STRUCT || okind == NodeKind::NODE_FIELD,
                     "",
                     "may only be applied to a struct or a field",
-                )
-            } else if attr.kind == AttrKind::ATTR_OWNED as u8 || attr.kind == AttrKind::ATTR_COUNTER as u8 || attr.kind == AttrKind::ATTR_COUNTER_LOCK as u8 {
-                pick(
-                    owner != NODE_NONE && self.ast.at_const(owner).kind == NodeKind::NODE_FIELD,
+                ),
+                AttrKind::ATTR_OWNED | AttrKind::ATTR_COUNTER | AttrKind::ATTR_COUNTER_LOCK => pick(
+                    okind == NodeKind::NODE_FIELD,
                     "",
                     "may only be applied to a field",
-                )
-            } else if attr.kind == AttrKind::ATTR_LAYOUT as u8 {
-                pick(
-                    self.in_extern && owner != NODE_NONE && self.ast.at_const(owner).kind == NodeKind::NODE_TYPE_ALIAS && self.ast.at_const(
-                        owner,
-                    ).as_data.type_alias.ty == NODE_NONE,
+                ),
+                AttrKind::ATTR_LAYOUT | AttrKind::ATTR_C_VALUE => pick(
+                    is_opaque,
                     "",
                     "may only be applied to an opaque type ('type T;') in an 'extern \"C\"' block",
-                )
-            } else if attr.kind == AttrKind::ATTR_C_VALUE as u8 {
-                self.ast.has_c_value = true;
-                pick(
-                    self.in_extern && owner != NODE_NONE && self.ast.at_const(owner).kind == NodeKind::NODE_TYPE_ALIAS && self.ast.at_const(
-                        owner,
-                    ).as_data.type_alias.ty == NODE_NONE,
-                    "",
-                    "may only be applied to an opaque type ('type T;') in an 'extern \"C\"' block",
-                )
-            } else if attr.kind == AttrKind::ATTR_C_READS as u8 || attr.kind == AttrKind::ATTR_C_WRITES as u8 || attr.kind == AttrKind::ATTR_C_LANE_ACCESS as u8 {
-                pick(
-                    fnk && (self.ast.ext(owner).function.is_extern() || self.ast.ext(owner).function.is_intrinsic()),
+                ),
+                AttrKind::ATTR_C_READS | AttrKind::ATTR_C_WRITES | AttrKind::ATTR_C_LANE_ACCESS => pick(
+                    fnk && (in_extern || self.ast.ext(owner).function.is_intrinsic()),
                     "",
                     "may only be applied to a function in an 'extern \"C\"' block or an '@intrinsic' function",
-                )
-            } else if attr.kind == AttrKind::ATTR_ALIGN as u8 {
-                // The layout of a struct and the C object of a static read it; on any other owner it
-                // would change nothing. An extern static's object is its C header's.
-                let ok = owner != NODE_NONE && (self.ast.at_const(owner).kind == NodeKind::NODE_STRUCT || self.ast.at_const(
-                    owner,
-                ).kind == NodeKind::NODE_CONST && unsafe self.ast.at_const(owner).as_data.const_def.is_static_mut && !unsafe self.ast.at_const(
-                    owner,
-                ).as_data.const_def.is_extern);
-                pick(
-                    ok,
+                ),
+                AttrKind::ATTR_ALIGN => pick(
+                    okind == NodeKind::NODE_STRUCT || is_nonext_stat,
                     "",
                     "may only be applied to a struct, a union, or a 'static mut' outside an 'extern \"C\"' block",
-                )
-            } else if attr.kind == AttrKind::ATTR_PACKED as u8 {
-                pick(
-                    owner != NODE_NONE && self.ast.at_const(owner).kind == NodeKind::NODE_STRUCT,
+                ),
+                AttrKind::ATTR_PACKED => pick(
+                    okind == NodeKind::NODE_STRUCT,
                     "",
                     "may only be applied to a struct or a union",
-                )
-            } else {
-                ""
+                ),
+                _ => "",
             };
             if place.len() != 0 {
-                let sp = if owner != NODE_NONE {
-                    self.node_span(owner)
-                } else {
-                    self.raw_peek().span()
-                };
                 let mut c = String::new();
                 known_attr_name(attr.kind, &mut c);
-                self.errors.emit_span(dc::MISPLACED_ATTRIBUTE, sp, format("'@{}' {}", c.as_str(), place));
+                self.errors.emit_span(dc::MISPLACED_ATTRIBUTE, err_sp, format("'@{}' {}", c.as_str(), place));
                 continue;
             }
             if fnk && (attr.kind == AttrKind::ATTR_TARGET_FEATURE as u8 || attr.kind == AttrKind::ATTR_SIMD_IMPL as u8) {
                 self.ast.ext_mut(owner).function.set(FN_FEATURES, true);
             }
-            if attr.kind == AttrKind::ATTR_INTRINSIC as u8 && (owner == NODE_NONE || self.ast.at_const(owner).kind != NodeKind::NODE_FUNCTION || !self.ast.ext(
-                owner,
-            ).function.is_intrinsic()) {
+            if attr.kind == AttrKind::ATTR_INTRINSIC as u8 && (!fnk || !self.ast.ext(owner).function.is_intrinsic()) {
                 self.errors.emit_span(
                     dc::INTRINSIC_MAY_ONLY_APPLIED_FUNCTION_OUTSIDE,
-                    self.node_span(owner),
-                    format("'@intrinsic' may only be applied to a function outside an extern block or interface"),
+                    err_sp,
+                    String::from_str(
+                        "'@intrinsic' may only be applied to a function outside an extern block or interface",
+                    ),
                 );
                 continue;
             }
             attr.owner = owner;
             self.ast.add_attr(attr);
         }
-        if owner != NODE_NONE && self.ast.at_const(owner).kind == NodeKind::NODE_FUNCTION {
+        if fnk {
             self.check_feature_gate(owner, ~0u32);
-        } else if owner != NODE_NONE && self.ast.at_const(owner).kind == NodeKind::NODE_EXTEND {
+        } else if okind == NodeKind::NODE_EXTEND {
             let g = self.ast.attr_of(owner, AttrKind::ATTR_ARCH);
             let its = self.ast.ext(owner).extend_def.items;
             for i in 0..pick(g != null, its.len, 0) {
@@ -6163,25 +6070,25 @@ pub(package) fn known_attributes(out: &mut Vector<String>) {
     for i in 0..names.len() {
         out.push(String::from_str(names[i]));
     }
-    let t: []str = C_ATTR_NAMES;
+    let t: [](str<'static>, AttrKind) = C_ATTRS;
     for i in 0..t.len() {
-        out.push(String::from_str(t[i]));
+        out.push(String::from_str(t[i].0));
     }
 }
 
 // The spelling of attribute `kind` after '@', for the expression-argument and placement kinds.
 fn known_attr_name(kind: u8, out: &mut String) {
-    for i in 0..16 {
-        let (nm, k) = NAMED_ATTRS[i];
-        if k as u8 == kind {
-            out.push_str(nm);
+    let n: [](str<'static>, AttrKind) = NAMED_ATTRS;
+    let c: [](str<'static>, AttrKind) = C_ATTRS;
+    for i in 0..n.len() {
+        if n[i].1 as u8 == kind {
+            out.push_str(n[i].0);
             return;
         }
     }
-    let t: []str = C_ATTR_NAMES;
-    for i in 0..t.len() {
-        if (unsafe C_ATTR_KINDS[i]) as u8 == kind {
-            out.push_str(t[i]);
+    for i in 0..c.len() {
+        if c[i].1 as u8 == kind {
+            out.push_str(c[i].0);
             return;
         }
     }
@@ -6244,23 +6151,23 @@ const ATTR_NAMES: [str<'static>; 30] = [
 // The C-facing attributes (`@inline`) and their kinds. The first eight take no argument,
 // `align` takes an integer or a constant expression, `export` to `link` take a string, `value`,
 // `reads` and `writes` take constant expressions (`attr_expr_args`), and `lane_access` none.
-const C_ATTR_NAMES: [str<'static>; 16] = [
-    "inline",
-    "always_inline",
-    "noinline",
-    "cold",
-    "noreturn",
-    "packed",
-    "used",
-    "unused",
-    "align",
-    "export",
-    "import",
-    "link",
-    "value",
-    "reads",
-    "writes",
-    "lane_access",
+const C_ATTRS: [(str<'static>, AttrKind); 16] = [
+    ("inline", AttrKind::ATTR_INLINE),
+    ("always_inline", AttrKind::ATTR_ALWAYS_INLINE),
+    ("noinline", AttrKind::ATTR_NOINLINE),
+    ("cold", AttrKind::ATTR_COLD),
+    ("noreturn", AttrKind::ATTR_NORETURN),
+    ("packed", AttrKind::ATTR_PACKED),
+    ("used", AttrKind::ATTR_USED),
+    ("unused", AttrKind::ATTR_UNUSED),
+    ("align", AttrKind::ATTR_ALIGN),
+    ("export", AttrKind::ATTR_EXPORT),
+    ("import", AttrKind::ATTR_IMPORT),
+    ("link", AttrKind::ATTR_C_LINK),
+    ("value", AttrKind::ATTR_C_VALUE),
+    ("reads", AttrKind::ATTR_C_READS),
+    ("writes", AttrKind::ATTR_C_WRITES),
+    ("lane_access", AttrKind::ATTR_C_LANE_ACCESS),
 ];
 const C_ATTR_ALIGN: usize = 8;
 const C_ATTR_STR_END: usize = 12;
@@ -6270,21 +6177,3 @@ const C_ATTR_STR_END: usize = 12;
 const ATTR_SEEN_DERIVE: u8 = 62;
 const ATTR_SEEN_REFLECT: u8 = 63;
 const ATTR_SEEN_NONE: u8 = 255;
-const C_ATTR_KINDS: [AttrKind; 16] = [
-    AttrKind::ATTR_INLINE,
-    AttrKind::ATTR_ALWAYS_INLINE,
-    AttrKind::ATTR_NOINLINE,
-    AttrKind::ATTR_COLD,
-    AttrKind::ATTR_NORETURN,
-    AttrKind::ATTR_PACKED,
-    AttrKind::ATTR_USED,
-    AttrKind::ATTR_UNUSED,
-    AttrKind::ATTR_ALIGN,
-    AttrKind::ATTR_EXPORT,
-    AttrKind::ATTR_IMPORT,
-    AttrKind::ATTR_C_LINK,
-    AttrKind::ATTR_C_VALUE,
-    AttrKind::ATTR_C_READS,
-    AttrKind::ATTR_C_WRITES,
-    AttrKind::ATTR_C_LANE_ACCESS,
-];

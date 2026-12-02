@@ -651,11 +651,7 @@ const fn ijoin(a: &IFact, b: &IFact) IFact {
     if iexact(a) && iexact(b) {
         let mut ok = true;
         let d = zadd(flo(a), zneg(flo(b)), &mut ok);
-        m = if ok {
-            d.m
-        } else {
-            1
-        };
+        m = pick(ok, d.m, 1);
     } else {
         let g = gcd(istride(a), istride(b));
         if g == 0 {
@@ -1312,11 +1308,7 @@ extend Facts {
                     continue;
                 }
                 let p = *b.places.at(s.place as usize);
-                let d = if p.proj_len == 0 {
-                    p.base
-                } else {
-                    ir::IR_NONE
-                };
+                let d = pick(p.proj_len == 0, p.base, ir::IR_NONE);
                 if d != ir::IR_NONE {
                     let n = self.ndef[d as usize];
                     if n == 0 {
@@ -1631,30 +1623,16 @@ extend Facts {
     /// Exact structural place equality (base + full projection content). PJ_INDEX_OP compares its
     /// OperandId, so distinct dynamic indexes never merge.
     pub(package) const fn places_eq(self: &Self, b: &ir::CoreBody, p1: u32, p2: u32) bool {
-        if p1 == p2 {
-            return true;
-        }
-        if (p1 & SYNTH_PL) != 0 || (p2 & SYNTH_PL) != 0 {
-            return false;
-        }
-        let a = *b.places.at(p1 as usize);
-        let c = *b.places.at(p2 as usize);
-        if a.base != c.base || a.proj_len != c.proj_len {
-            return false;
-        }
-        for i in 0..a.proj_len {
-            let x = *b.projections.at((a.proj_start + i) as usize);
-            let y = *b.projections.at((c.proj_start + i) as usize);
-            if x.kind != y.kind || x.data != y.data || x.sub != y.sub {
-                return false;
-            }
-        }
-        return true;
+        return p1 == p2 || self.places_eq_mode(b, p1, p2, false);
     }
 
     /// `places_eq`, with a dynamic index taken by its local: two operands that copy one whole local
     /// match. The caller knows that local kept its version between the two reads (`index_ver`).
     pub(package) const fn places_eq_index(self: &Self, b: &ir::CoreBody, p1: u32, p2: u32) bool {
+        return self.places_eq_mode(b, p1, p2, true);
+    }
+
+    const fn places_eq_mode(self: &Self, b: &ir::CoreBody, p1: u32, p2: u32, by_index: bool) bool {
         if (p1 & SYNTH_PL) != 0 || (p2 & SYNTH_PL) != 0 {
             return false;
         }
@@ -1669,11 +1647,14 @@ extend Facts {
             if x.kind != y.kind || x.sub != y.sub {
                 return false;
             }
-            if x.data != y.data && (x.kind != ir::PJ_INDEX_OP || self.index_local(b, x.data) == ir::IR_NONE || self.index_local(
-                b,
-                x.data,
-            ) != self.index_local(b, y.data)) {
-                return false;
+            if x.data != y.data {
+                if !by_index || x.kind != ir::PJ_INDEX_OP {
+                    return false;
+                }
+                let il = self.index_local(b, x.data);
+                if il == ir::IR_NONE || il != self.index_local(b, y.data) {
+                    return false;
+                }
             }
         }
         return true;
@@ -2517,18 +2498,25 @@ extend Facts {
         }
     }
 
-    // Does reference local `l0` borrow a view buffer's element, by its single definitions?
-    fn sbuf_ref(self: &Self, b: &ir::CoreBody, l0: u32) bool {
+    // The single-definition rvalue behind `l0`'s copy chain, or false.
+    fn def1_rv(self: &Self, b: &ir::CoreBody, l0: u32, out: &mut ir::Rvalue) bool {
         let l = self.def_src(b, l0);
         if l == ir::IR_NONE || self.def1[l as usize] == ir::IR_NONE {
             return false;
         }
-        let rv = *b.rvalues.at(b.statements.at(self.def1[l as usize] as usize).rvalue as usize);
-        return (rv.kind == ir::RV_REF || rv.kind == ir::RV_ADDR) && self.sbuf(b, rv.a);
+        *out = *b.rvalues.at(b.statements.at(self.def1[l as usize] as usize).rvalue as usize);
+        return true;
     }
 
-    // in_buffer from single definitions.
-    fn sbuf(self: &Self, b: &ir::CoreBody, pl0: u32) bool {
+    // Does reference local `l0` borrow a view buffer's element, by its single definitions?
+    fn sbuf_ref(self: &Self, b: &ir::CoreBody, l0: u32) bool {
+        let mut rv = ir::rv(0, 0, 0, 0, TYPE_NONE);
+        return self.def1_rv(b, l0, &mut rv) && (rv.kind == ir::RV_REF || rv.kind == ir::RV_ADDR) && self.sbuf(b, rv.a);
+    }
+
+    // Walk leading derefs to check whether `pl0` lies in a view's element buffer, using either
+    // single definitions (`from_def1`) or current reference bindings.
+    fn in_buf_walk(self: &Self, b: &ir::CoreBody, pl0: u32, from_def1: bool) bool {
         let mut pl = pl0;
         let mut guard = 0;
         while guard < 4 {
@@ -2540,17 +2528,27 @@ extend Facts {
             if p.proj_len == 0 || b.projections.at(p.proj_start as usize).kind != ir::PJ_DEREF {
                 return false;
             }
-            let l = self.def_src(b, p.base);
-            if l == ir::IR_NONE || self.def1[l as usize] == ir::IR_NONE {
-                return false;
+            if from_def1 {
+                let mut rv = ir::rv(0, 0, 0, 0, TYPE_NONE);
+                if !self.def1_rv(b, p.base, &mut rv) || rv.kind != ir::RV_REF && rv.kind != ir::RV_ADDR {
+                    return false;
+                }
+                pl = rv.a;
+            } else {
+                let r = self.copy_root(p.base);
+                let rb = *self.refof.at(r as usize);
+                if !(rb.ok && rb.my_v == self.ver(r) && (rb.pl & SYNTH_PL) == 0) {
+                    return false;
+                }
+                pl = rb.pl;
             }
-            let rv = *b.rvalues.at(b.statements.at(self.def1[l as usize] as usize).rvalue as usize);
-            if rv.kind != ir::RV_REF && rv.kind != ir::RV_ADDR {
-                return false;
-            }
-            pl = rv.a;
         }
         return false;
+    }
+
+    // in_buffer from single definitions.
+    fn sbuf(self: &Self, b: &ir::CoreBody, pl0: u32) bool {
+        return self.in_buf_walk(b, pl0, true);
     }
 
     // One loop-scan write into the subtree `pl` of base `base`.
@@ -2587,12 +2585,8 @@ extend Facts {
 
     // ref_path from single definitions: the subtree a reference local's borrow reaches.
     fn def_path(self: &Self, b: &ir::CoreBody, l0: u32, base: &mut u32, path: &mut u32) bool {
-        let l = self.def_src(b, l0);
-        if l == ir::IR_NONE || self.def1[l as usize] == ir::IR_NONE {
-            return false;
-        }
-        let rv = *b.rvalues.at(b.statements.at(self.def1[l as usize] as usize).rvalue as usize);
-        if rv.kind != ir::RV_REF {
+        let mut rv = ir::rv(0, 0, 0, 0, TYPE_NONE);
+        if !self.def1_rv(b, l0, &mut rv) || rv.kind != ir::RV_REF {
             return false;
         }
         if !b.place_has_deref(rv.a) {
@@ -2686,25 +2680,7 @@ extend Facts {
     /// Does place `pl` lie in a view's element buffer, directly or through current reference
     /// bindings?
     pub(package) fn in_buffer(self: &Self, b: &ir::CoreBody, pl0: u32) bool {
-        let mut pl = pl0;
-        let mut guard = 0;
-        while guard < 4 {
-            guard += 1;
-            if self.buf_place(b, pl) {
-                return true;
-            }
-            let p = *b.places.at(pl as usize);
-            if p.proj_len == 0 || b.projections.at(p.proj_start as usize).kind != ir::PJ_DEREF {
-                return false;
-            }
-            let r = self.copy_root(p.base);
-            let rb = *self.refof.at(r as usize);
-            if !(rb.ok && rb.my_v == self.ver(r) && (rb.pl & SYNTH_PL) == 0) {
-                return false;
-            }
-            pl = rb.pl;
-        }
-        return false;
+        return self.in_buf_walk(b, pl0, false);
     }
 
     // Does call `t` return nothing a reference could hide in (no destination, or scalar ones)?
@@ -3111,11 +3087,7 @@ extend Facts {
                 }
                 self.write_place(b, s.place);
                 // the source's version as read before the write (in place, `x = x + c`, the old one)
-                let srcv = if ka.is_local && kb.is_const {
-                    ka.v
-                } else {
-                    kb.v
-                };
+                let srcv = pick(ka.is_local && kb.is_const, ka.v, kb.v);
                 if srcl != ir::IR_NONE && c0 > 0 - 1048576 && c0 < 1048576 {
                     self.affof.set(
                         dest as usize,
@@ -3333,11 +3305,7 @@ extend Facts {
             if c.kind != ir::CK_INT {
                 return itop(*w, *sg);
             }
-            let m = if c.item.node != NODE_NONE {
-                c.item.module
-            } else {
-                b.module
-            };
+            let m = pick(c.item.node != NODE_NONE, c.item.module, b.module);
             let mut v: i64 = 0;
             if !c.int_value(unsafe (&*self.pkg).modules.at(m as usize).source.as_str(), &mut v) {
                 return itop(*w, *sg);
@@ -3760,11 +3728,7 @@ extend Facts {
         if c.kind != ir::CK_INT {
             return false;
         }
-        let m = if c.item.node != NODE_NONE {
-            c.item.module
-        } else {
-            b.module
-        };
+        let m = pick(c.item.node != NODE_NONE, c.item.module, b.module);
         let mut v: i64 = 0;
         return c.int_value(unsafe (&*self.pkg).modules.at(m as usize).source.as_str(), &mut v) && v >= 2;
     }
@@ -3772,15 +3736,8 @@ extend Facts {
     // Is operand `opid` a whole local whose single definition is the length of a fixed array?
     pub(package) fn fixed_len(self: &Self, b: &ir::CoreBody, opid: u32) bool {
         let l0 = self.op_local(b, opid);
-        if l0 == ir::IR_NONE {
-            return false;
-        }
-        let l = self.def_src(b, l0);
-        if l == ir::IR_NONE || self.def1[l as usize] == ir::IR_NONE {
-            return false;
-        }
-        let rv = *b.rvalues.at(b.statements.at(self.def1[l as usize] as usize).rvalue as usize);
-        if rv.kind != ir::RV_LEN {
+        let mut rv = ir::rv(0, 0, 0, 0, TYPE_NONE);
+        if l0 == ir::IR_NONE || !self.def1_rv(b, l0, &mut rv) || rv.kind != ir::RV_LEN {
             return false;
         }
         let ty = b.places.at(rv.a as usize).ty;
@@ -3795,18 +3752,11 @@ extend Facts {
     // read?
     pub(package) fn len_read(self: &Self, b: &ir::CoreBody, opid: u32) bool {
         let l0 = self.op_local(b, opid);
-        if l0 == ir::IR_NONE {
+        let mut rv = ir::rv(0, 0, 0, 0, TYPE_NONE);
+        if l0 == ir::IR_NONE || !self.def1_rv(b, l0, &mut rv) {
             return false;
         }
-        let l = self.def_src(b, l0);
-        if l == ir::IR_NONE || self.def1[l as usize] == ir::IR_NONE {
-            return false;
-        }
-        let rv = *b.rvalues.at(b.statements.at(self.def1[l as usize] as usize).rvalue as usize);
-        if rv.kind == ir::RV_LEN {
-            return true;
-        }
-        return rv.kind == ir::RV_USE && field_read(b, rv.a);
+        return rv.kind == ir::RV_LEN || rv.kind == ir::RV_USE && field_read(b, rv.a);
     }
 
     // Mark the whole-local integer operand `opid` tracked; true when newly marked.

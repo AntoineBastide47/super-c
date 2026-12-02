@@ -591,6 +591,17 @@ extend Builder {
         return self.b_trivia_list(open, elems, ids, open_end, close_pos, close, trailing_comma);
     }
 
+    // Close an indented list body `ic` inside `open`..`close` with separator `tail` before `close`.
+    fn b_wrap_list(self: &mut Self, open: str<'static>, elems: usize, ic: d::DocId, tail: d::DocId, close: str<'static>) d::DocId {
+        self.st.truncate(elems);
+        self.st.push(self.p.txt(open));
+        self.st.push(self.p.indent(ic));
+        self.st.push(tail);
+        self.st.push(self.p.txt(close));
+        let body = self.cat(elems);
+        return self.p.group(body);
+    }
+
     // The broken, comment-carrying shape of `b_comma_list_tr`, for a list whose gaps hold trivia.
     fn b_trivia_list(
         self: &mut Self,
@@ -631,13 +642,7 @@ extend Builder {
             self.push_seg(&sg);
         }
         let ic = self.cat(inner);
-        self.st.truncate(elems);
-        self.st.push(self.p.txt(open));
-        self.st.push(self.p.indent(ic));
-        self.st.push(self.p.hardline());
-        self.st.push(self.p.txt(close));
-        let body = self.cat(elems);
-        return self.p.group(body);
+        return self.b_wrap_list(open, elems, ic, self.p.hardline(), close);
     }
 
     // `::<types>`, pushed as two entries: a turbofish after a function path or a method name.
@@ -680,13 +685,7 @@ extend Builder {
             self.st.push(self.p.ifbreak(","));
         }
         let ic = self.cat(inner);
-        self.st.truncate(elems);
-        self.st.push(self.p.txt(open));
-        self.st.push(self.p.indent(ic));
-        self.st.push(self.p.softline());
-        self.st.push(self.p.txt(close));
-        let body = self.cat(elems);
-        return self.p.group(body);
+        return self.b_wrap_list(open, elems, ic, self.p.softline(), close);
     }
 
     // Lower each node of `l` with `what`: 0 = expr, 1 = type, 2 = pattern, 3 = parameter, 4 = generic param.
@@ -697,15 +696,13 @@ extend Builder {
         }
         for i in 0..l.len {
             let id = self.list_at(l, i);
-            if what == 0 {
-                self.st.push(self.b_expr(id));
-            } else if what == 1 {
-                self.st.push(self.b_type(id));
-            } else if what == 2 {
-                self.st.push(self.b_pattern(id));
-            } else {
-                self.st.push(self.b_generic_param(id));
-            }
+            let doc = switch what {
+                0 => self.b_expr(id),
+                1 => self.b_type(id),
+                2 => self.b_pattern(id),
+                _ => self.b_generic_param(id),
+            };
+            self.st.push(doc);
         }
     }
 
@@ -749,6 +746,18 @@ extend Builder {
         }
     }
 
+    // Emit `<prefix>['lt ][mut ]` for `&`, `[]`, and borrowed `dyn` types.
+    fn b_borrow_prefix(self: &mut Self, prefix: str<'static>, lt: NodeId, qual: TypeQualifier) {
+        self.st.push(self.p.txt(prefix));
+        if lt != NODE_NONE {
+            self.st.push(self.node_text(lt));
+            self.st.push(self.p.txt(" "));
+        }
+        if qual == TypeQualifier::TYPE_QUAL_MUT {
+            self.st.push(self.p.txt("mut "));
+        }
+    }
+
     fn b_type(self: &mut Self, id: NodeId) d::DocId {
         if id == NODE_NONE {
             return self.p.nil();
@@ -760,35 +769,23 @@ extend Builder {
                 self.b_type_path(self.nd(id).as_data.type_path, unsafe (*self.ast).type_bindings(id), false);
             },
             NODE_POINTER_TYPE => {
-                if unsafe n.as_data.indirect_type.qualifier == TypeQualifier::TYPE_QUAL_MUT {
-                    self.st.push(self.p.txt("*mut "));
-                } else {
-                    self.st.push(self.p.txt("*const "));
-                }
+                self.st.push(
+                    self.p.txt(
+                        pick(
+                            unsafe n.as_data.indirect_type.qualifier == TypeQualifier::TYPE_QUAL_MUT,
+                            "*mut ",
+                            "*const ",
+                        ),
+                    ),
+                );
                 self.st.push(self.b_type(n.as_data.indirect_type.ty));
             },
-            NODE_REFERENCE_TYPE => {
-                // `&T` / `&mut T`, with an optional lifetime binding first: `&'a T` / `&'a mut T`.
-                self.st.push(self.p.txt("&"));
-                if n.as_data.indirect_type.lifetime != NODE_NONE {
-                    self.st.push(self.node_text(n.as_data.indirect_type.lifetime));
-                    self.st.push(self.p.txt(" "));
-                }
-                if unsafe n.as_data.indirect_type.qualifier == TypeQualifier::TYPE_QUAL_MUT {
-                    self.st.push(self.p.txt("mut "));
-                }
-                self.st.push(self.b_type(n.as_data.indirect_type.ty));
-            },
-            NODE_SLICE_TYPE => {
-                // `[]T` / `[]mut T`, with an optional lifetime binding first: `[]'a T` / `[]'a mut T`.
-                self.st.push(self.p.txt("[]"));
-                if n.as_data.indirect_type.lifetime != NODE_NONE {
-                    self.st.push(self.node_text(n.as_data.indirect_type.lifetime));
-                    self.st.push(self.p.txt(" "));
-                }
-                if unsafe n.as_data.indirect_type.qualifier == TypeQualifier::TYPE_QUAL_MUT {
-                    self.st.push(self.p.txt("mut "));
-                }
+            NODE_REFERENCE_TYPE | NODE_SLICE_TYPE => {
+                self.b_borrow_prefix(
+                    pick(n.kind == NodeKind::NODE_SLICE_TYPE, "[]", "&"),
+                    n.as_data.indirect_type.lifetime,
+                    unsafe n.as_data.indirect_type.qualifier,
+                );
                 self.st.push(self.b_type(n.as_data.indirect_type.ty));
             },
             NODE_PATTERN_TYPE => {
@@ -799,11 +796,13 @@ extend Builder {
                 let pn = self.nd(pt.pattern);
                 if pt.pattern != NODE_NONE && pn.kind == NodeKind::NODE_PATTERN_STRUCT {
                     let pd = pn.as_data.pattern;
-                    if pd.qual != NODE_NONE {
-                        self.st.push(self.node_text(pd.qual));
-                    } else {
-                        self.st.push(self.b_pattern_path(pd.name));
-                    }
+                    self.st.push(
+                        if pd.qual != NODE_NONE {
+                            self.node_text(pd.qual)
+                        } else {
+                            self.b_pattern_path(pd.name)
+                        },
+                    );
                     self.st.push(self.p.txt(" { .. }"));
                 } else {
                     self.st.push(self.b_pattern(pt.pattern));
@@ -818,11 +817,7 @@ extend Builder {
             },
             NODE_FUNCTION_TYPE => {
                 self.b_hrtb(id);
-                if unsafe n.as_data.function_type.is_move {
-                    self.st.push(self.p.txt("fn move"));
-                } else {
-                    self.st.push(self.p.txt("fn"));
-                }
+                self.st.push(self.p.txt(pick(unsafe n.as_data.function_type.is_move, "fn move", "fn")));
                 let ps = self.st.len();
                 self.b_each(n.as_data.function_type.params, 1);
                 self.st.push(self.b_comma_list("(", ps, ")", false));
@@ -835,15 +830,9 @@ extend Builder {
             NODE_DYN_TYPE => {
                 // `&dyn T` / `&mut dyn T` fold the borrow into the dyn node as its qualifier; bare `dyn T`
                 // (as in `Box<dyn T>`) carries TYPE_QUAL_NONE.
-                if unsafe n.as_data.indirect_type.qualifier != TypeQualifier::TYPE_QUAL_NONE {
-                    self.st.push(self.p.txt("&"));
-                    if n.as_data.indirect_type.lifetime != NODE_NONE {
-                        self.st.push(self.node_text(n.as_data.indirect_type.lifetime));
-                        self.st.push(self.p.txt(" "));
-                    }
-                    if unsafe n.as_data.indirect_type.qualifier == TypeQualifier::TYPE_QUAL_MUT {
-                        self.st.push(self.p.txt("mut "));
-                    }
+                let qual = unsafe n.as_data.indirect_type.qualifier;
+                if qual != TypeQualifier::TYPE_QUAL_NONE {
+                    self.b_borrow_prefix("&", n.as_data.indirect_type.lifetime, qual);
                 }
                 self.st.push(self.p.txt("dyn "));
                 self.st.push(self.b_type(n.as_data.indirect_type.ty));
@@ -852,9 +841,6 @@ extend Builder {
                 let ts = self.st.len();
                 self.b_each(n.as_data.array_literal.elements, 1);
                 self.st.push(self.b_comma_list("(", ts, ")", false));
-            },
-            NODE_IDENTIFIER => {
-                self.st.push(self.node_text(id));
             },
             _ => {
                 self.st.push(self.node_text(id));
@@ -1077,31 +1063,23 @@ extend Builder {
                     self.st.push(self.b_expr_prec(u.operand, PREC_POSTFIX));
                     self.st.push(self.p.txt("?"));
                 } else if u.op == tt::TokenType::Unsafe || u.op == tt::TokenType::Move {
-                    if u.op == tt::TokenType::Unsafe {
-                        self.st.push(self.p.txt("unsafe "));
-                    } else {
-                        self.st.push(self.p.txt("move "));
-                    }
+                    self.st.push(self.p.txt(pick(u.op == tt::TokenType::Unsafe, "unsafe ", "move ")));
                     if self.is_block_node(u.operand) {
                         self.st.push(self.b_block(u.operand));
                     } else {
                         self.st.push(self.b_expr_prec(u.operand, PREC_UNARY));
                     }
                 } else {
-                    if u.op == tt::TokenType::Ampersand {
-                        if u.qualifier == TypeQualifier::TYPE_QUAL_MUT {
-                            self.st.push(self.p.txt("&mut "));
-                        } else {
-                            self.st.push(self.p.txt("&"));
-                        }
-                    } else if u.op == tt::TokenType::Minus {
-                        self.st.push(self.p.txt("-"));
-                    } else if u.op == tt::TokenType::Bang {
-                        self.st.push(self.p.txt("!"));
-                    } else if u.op == tt::TokenType::Tilde {
-                        self.st.push(self.p.txt("~"));
-                    } else if u.op == tt::TokenType::Star {
-                        self.st.push(self.p.txt("*"));
+                    let op = switch u.op {
+                        tt::TokenType::Ampersand => pick(u.qualifier == TypeQualifier::TYPE_QUAL_MUT, "&mut ", "&"),
+                        tt::TokenType::Minus => "-",
+                        tt::TokenType::Bang => "!",
+                        tt::TokenType::Tilde => "~",
+                        tt::TokenType::Star => "*",
+                        _ => "",
+                    };
+                    if op.len() != 0 {
+                        self.st.push(self.p.txt(op));
                     }
                     self.st.push(self.b_expr_prec(u.operand, PREC_UNARY));
                 }

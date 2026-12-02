@@ -937,12 +937,6 @@ extend Code {
         self.rr(0, ast::pick(rev, 0x0FBDu32, 0x0FBCu32), sz == 8, dst, src, false);
     }
 
-    /// CF = bit `k` (below 64) of `r`.
-    pub(package) fn bt_ri(self: &mut Self, r: u8, k: u32) {
-        self.rr(0, 0x0FBA, true, 4, r, false);
-        self.byte(k);
-    }
-
     /// BTC: flip bit `k` of 64-bit `r`.
     pub(package) fn btc_ri(self: &mut Self, r: u8, k: u32) {
         self.rr(0, 0x0FBA, true, 7, r, false);

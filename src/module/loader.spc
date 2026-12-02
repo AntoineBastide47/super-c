@@ -597,47 +597,9 @@ pub(package) struct PreludeCarry {
     pub(package) dyn_edges: Set<u64>,
 }
 
-extend ItemMeta as Persist {
-    fn plain() bool {
-        return true;
-    }
-
-    fn save(self: &ItemMeta, w: &mut Writer) {
-        save_bytes(self, w);
-    }
-
-    fn load(self: &mut ItemMeta, r: &mut Reader) {
-        load_bytes(self, r);
-    }
-}
-
-extend ItemSig as Persist {
-    fn plain() bool {
-        return true;
-    }
-
-    fn save(self: &ItemSig, w: &mut Writer) {
-        save_bytes(self, w);
-    }
-
-    fn load(self: &mut ItemSig, r: &mut Reader) {
-        load_bytes(self, r);
-    }
-}
-
-extend LookupHit as Persist {
-    fn plain() bool {
-        return true;
-    }
-
-    fn save(self: &LookupHit, w: &mut Writer) {
-        save_bytes(self, w);
-    }
-
-    fn load(self: &mut LookupHit, r: &mut Reader) {
-        load_bytes(self, r);
-    }
-}
+extend ItemMeta as PlainPersist {}
+extend ItemSig as PlainPersist {}
+extend LookupHit as PlainPersist {}
 
 /// One recorded reference (`Package.def_refs`): the declaration named (`module << 32 | node`)
 /// and the declaration node of the item whose nodes name it (`REF_MODULE_WIDE` for a node no
@@ -2633,89 +2595,75 @@ const fn pub_key_cmp(a: &PubKey, b: &PubKey) i32 {
         let x = unsafe a.w[i];
         let y = unsafe b.w[i];
         if x != y {
-            return if x < y {
-                -1
-            } else {
-                1
-            };
+            return pick(x < y, -1, 1);
         }
     }
     return 0;
 }
 
-// The depth of batch record `b`: 1 + the deepest batch child, 0 for a record whose children are all
-// final (`depth` holds the answers for the smaller batch ids).
-const fn pub_depth(batch: &TypePool, depth: &Vector<u32>, b: usize) u32 {
+// Collect the provisional child batch indices of batch record `b` into `out`, returning the count.
+const fn pub_child_ids(batch: &TypePool, b: usize, out: &mut [u32; 10]) usize {
     let y = batch.at(b);
     let k = y.kind;
-    let mut d: u32 = 0;
+    let mut n: usize = 0;
+    let mut raw: [TypeId; 10] = [[0] = 0];
+    let mut nr: usize = 0;
     if k == TypeKind::TYPE_POINTER || k == TypeKind::TYPE_REFERENCE || k == TypeKind::TYPE_SLICE {
-        d = pub_child_depth(depth, y.as_data.elem);
+        unsafe raw[nr] = y.as_data.elem;
+        nr += 1;
     } else if y.arr_like() {
-        d = pub_child_depth(depth, y.as_data.arr.elem);
+        unsafe raw[nr] = y.as_data.arr.elem;
+        nr += 1;
         if y.arr_sym() {
-            d = d.max(pub_child_depth(depth, y.as_data.arr.len));
+            unsafe raw[nr] = y.as_data.arr.len;
+            nr += 1;
         }
     } else if k == TypeKind::TYPE_FIELD_PROJECTION {
-        d = pub_child_depth(depth, y.as_data.proj.owner);
+        unsafe raw[nr] = y.as_data.proj.owner;
+        nr += 1;
     } else if k == TypeKind::TYPE_PATTERN {
-        d = pub_child_depth(depth, y.as_data.arr.elem).max(pub_child_depth(depth, y.as_data.arr.len));
-    } else if y.rec() != NO_REC {
-        if (y.rec() & TYPE_PROV) != 0 {
-            let it = batch.instance((y.rec() & TYPE_PROV_MASK) as usize);
-            for q in 0..it.n {
-                let cd = pub_child_depth(depth, unsafe it.args[q as usize]);
-                if cd > d {
-                    d = cd;
-                }
-            }
+        unsafe raw[nr] = y.as_data.arr.elem;
+        unsafe raw[nr + 1] = y.as_data.arr.len;
+        nr += 2;
+    } else if y.rec() != NO_REC && (y.rec() & TYPE_PROV) != 0 {
+        let it = batch.instance((y.rec() & TYPE_PROV_MASK) as usize);
+        for q in 0..it.n {
+            unsafe raw[nr] = unsafe it.args[q as usize];
+            nr += 1;
         }
     }
     if y.has_pat() {
-        d = d.max(pub_child_depth(depth, y.pat()));
+        unsafe raw[nr] = y.pat();
+        nr += 1;
+    }
+    for i in 0..nr {
+        let t = unsafe raw[i];
+        if (t & TYPE_PROV) != 0 {
+            unsafe out[n] = t & TYPE_PROV_MASK;
+            n += 1;
+        }
+    }
+    return n;
+}
+
+// The depth of batch record `b`: 1 + the deepest batch child, 0 for a record whose children are all
+// final (`depth` holds the answers for the smaller batch ids).
+const fn pub_depth(batch: &TypePool, depth: &Vector<u32>, b: usize) u32 {
+    let mut kids: [u32; 10] = [[0] = 0];
+    let n = pub_child_ids(batch, b, &mut kids);
+    let mut d: u32 = 0;
+    for i in 0..n {
+        d = d.max(depth[(unsafe kids[i]) as usize] + 1);
     }
     return d;
 }
 
-const fn pub_child_depth(depth: &Vector<u32>, t: TypeId) u32 {
-    if (t & TYPE_PROV) == 0 {
-        return 0;
-    }
-    return depth[(t & TYPE_PROV_MASK) as usize] + 1;
-}
-
 // Push the batch children of batch record `b`.
 fn pub_children(batch: &TypePool, b: usize, out: &mut Vector<u32>) {
-    let y = batch.at(b);
-    let k = y.kind;
-    if k == TypeKind::TYPE_POINTER || k == TypeKind::TYPE_REFERENCE || k == TypeKind::TYPE_SLICE {
-        pub_push_child(y.as_data.elem, out);
-    } else if y.arr_like() {
-        pub_push_child(y.as_data.arr.elem, out);
-        if y.arr_sym() {
-            pub_push_child(y.as_data.arr.len, out);
-        }
-    } else if k == TypeKind::TYPE_FIELD_PROJECTION {
-        pub_push_child(y.as_data.proj.owner, out);
-    } else if k == TypeKind::TYPE_PATTERN {
-        pub_push_child(y.as_data.arr.elem, out);
-        pub_push_child(y.as_data.arr.len, out);
-    } else if y.rec() != NO_REC {
-        if (y.rec() & TYPE_PROV) != 0 {
-            let it = batch.instance((y.rec() & TYPE_PROV_MASK) as usize);
-            for q in 0..it.n {
-                pub_push_child(unsafe it.args[q as usize], out);
-            }
-        }
-    }
-    if y.has_pat() {
-        pub_push_child(y.pat(), out);
-    }
-}
-
-const fn pub_push_child(t: TypeId, out: &mut Vector<u32>) {
-    if (t & TYPE_PROV) != 0 {
-        out.push(t & TYPE_PROV_MASK);
+    let mut kids: [u32; 10] = [[0] = 0];
+    let n = pub_child_ids(batch, b, &mut kids);
+    for i in 0..n {
+        out.push(unsafe kids[i]);
     }
 }
 
@@ -2995,11 +2943,7 @@ extend Package {
             while out.len() <= g {
                 out.push(V_BIVARIANT);
             }
-            let mut d = if k as u32 < nres {
-                V_COVARIANT
-            } else {
-                V_CONTRAVARIANT
-            };
+            let mut d = pick(k as u32 < nres, V_COVARIANT, V_CONTRAVARIANT);
             if (fl[k] & LTF_INV) != 0 {
                 d = V_INVARIANT;
             } else if (fl[k] & LTF_CONTRA) != 0 {
@@ -4057,11 +4001,7 @@ extend Package {
         let mut groups = Vector::<Vector<u32>>::new();
         groups.resize_default(ngroups);
         for b in 0..nb {
-            let cls: usize = if sig[b] {
-                0
-            } else {
-                1
-            };
+            let cls: usize = pick(sig[b], 0, 1);
             groups.index_mut(cls * (maxd as usize + 1) + depth[b] as usize).push(b as u32);
         }
         let mut keys = Vector::<PubKey>::new();
@@ -6609,49 +6549,70 @@ extend Package {
             for x in lo..hi {
                 let em = (rows[x] >> 32) as ModuleId;
                 let ext = rows[x] as NodeId;
-                let ea = self.module_ast_const(em);
-                let ed = unsafe (*ea).ext(ext).extend_def;
-                if ed.generics.len > 8 {
-                    continue;
-                }
-                let bp = ext_blanket(unsafe &*ea, unsafe (*ea).type_of(ed.target_type), unsafe &*ea, em, ext);
-                if bp >= 0 != (pass == 1) {
-                    continue;
-                }
-                let tg = unsafe (*ea).resolution_def(ed.target_type);
-                let dt = unsafe (*ea).type_of(ed.interface_type);
-                if bp < 0 && (tg.module != it.module || tg.node != it.decl) || dt == TYPE_NONE {
-                    continue;
-                }
                 let mut lp: [DefId; 8] = [[0] = DefId { module: 0, node: NODE_NONE }];
                 let mut la: [TypeId; 8] = [[0] = TYPE_NONE];
                 let mut ln: u32 = 0;
-                if bp >= 0 {
-                    ln = ed.generics.len;
-                    for g in 0..ln {
-                        unsafe lp[g as usize] = DefId { module: em, node: unsafe (*ea).list(ed.generics)[g as usize] };
-                    }
-                    unsafe la[bp as usize] = t;
-                } else if !self.ext_solve(em, ext, dm, &it, &mut lp[0], &mut la[0], &mut ln) {
-                    continue;
-                }
-                let mut open = false;
-                for g in 0..ln {
-                    open = open || unsafe la[g as usize] == TYPE_NONE;
-                }
-                if open && !self.lunify(em, dt, dm, want, ed.generics, &mut la[0], 0) {
-                    continue;
-                }
-                let mut g = TYPE_NONE;
-                if !self.ground_local(em, dt, dm, &lp[0], &la[0], ln, &mut g, depth + 1) || g != want {
-                    continue;
-                }
-                if self.ext_bounds_concrete(em, ext, &lp[0], &la[0], ln, dm, depth + 1) {
+                if self.ext_match_concrete(em, ext, pass, dm, t, &it, want, depth, &mut lp[0], &mut la[0], &mut ln) {
                     return true;
                 }
             }
         }
         return false;
+    }
+
+    // Does extend `ext` (module `em`) match concrete type `t` (instance `it`), pass (`pass == 1`
+    // for blanket, `0` for targeted), interface `want` (pool `dm`), and satisfy its bounds? On
+    // success fills `lp[0..*ln]` -> `la[0..*ln]`.
+    fn ext_match_concrete(
+        self: &Self,
+        em: ModuleId,
+        ext: NodeId,
+        pass: i32,
+        dm: ModuleId,
+        t: TypeId,
+        it: &TyInstance,
+        want: TypeId,
+        depth: u32,
+        lp: *mut DefId,
+        la: *mut TypeId,
+        ln: &mut u32,
+    ) bool {
+        let ea = self.module_ast_const(em);
+        let ed = unsafe (*ea).ext(ext).extend_def;
+        if ed.generics.len > 8 {
+            return false;
+        }
+        let bp = ext_blanket(unsafe &*ea, unsafe (*ea).type_of(ed.target_type), unsafe &*ea, em, ext);
+        if bp >= 0 != (pass == 1) {
+            return false;
+        }
+        let tg = unsafe (*ea).resolution_def(ed.target_type);
+        let dt = unsafe (*ea).type_of(ed.interface_type);
+        if bp < 0 && (tg.module != it.module || tg.node != it.decl) || dt == TYPE_NONE {
+            return false;
+        }
+        if bp >= 0 {
+            *ln = ed.generics.len;
+            for g in 0..*ln {
+                unsafe lp[g as usize] = DefId { module: em, node: unsafe (*ea).list(ed.generics)[g as usize] };
+                unsafe la[g as usize] = TYPE_NONE;
+            }
+            unsafe la[bp as usize] = t;
+        } else if !self.ext_solve(em, ext, dm, it, lp, la, ln) {
+            return false;
+        }
+        let mut open = false;
+        for g in 0..*ln {
+            open = open || unsafe la[g as usize] == TYPE_NONE;
+        }
+        if open && !self.lunify(em, dt, dm, want, ed.generics, la, 0) {
+            return false;
+        }
+        let mut g = TYPE_NONE;
+        if !self.ground_local(em, dt, dm, lp, la, *ln, &mut g, depth + 1) || g != want {
+            return false;
+        }
+        return self.ext_bounds_concrete(em, ext, lp, la, *ln, dm, depth + 1);
     }
 
     /// Whether the bounds of extend `ext`'s parameters (module `em`) hold for their values `la[0..ln]`
@@ -6757,45 +6718,25 @@ extend Package {
                         continue;
                     }
                     let ir = unsafe (*ea).resolution_def(ed.interface_type);
-                    let tg = unsafe (*ea).resolution_def(ed.target_type);
-                    let dt = unsafe (*ea).type_of(ed.interface_type);
-                    let bp = ext_blanket(unsafe &*ea, unsafe (*ea).type_of(ed.target_type), unsafe &*ea, em, ext);
-                    if bp >= 0 != (pass == 1) {
-                        continue;
-                    }
-                    if ir.module != ai.module || ir.node != iface || bp < 0 && (tg.module != it.module || tg.node != it.decl) || dt == TYPE_NONE || ed.generics.len > 8 {
+                    if ir.module != ai.module || ir.node != iface {
                         continue;
                     }
                     let mut lp: [DefId; 8] = [[0] = DefId { module: 0, node: NODE_NONE }];
                     let mut la: [TypeId; 8] = [[0] = TYPE_NONE];
                     let mut ln: u32 = 0;
-                    if bp >= 0 {
-                        // A generic extend: its target parameter is the type itself.
-                        ln = ed.generics.len;
-                        for g in 0..ln {
-                            unsafe lp[g as usize] = DefId {
-                                module: em,
-                                node: unsafe (*ea).list(ed.generics)[g as usize],
-                            };
-                        }
-                        unsafe la[bp as usize] = ai.args[0];
-                    } else if !self.ext_solve(em, ext, dm, &it, &mut lp[0], &mut la[0], &mut ln) {
-                        continue;
-                    }
-                    // The parameters the target does not name: the bound's interface arguments solve them.
-                    let mut open = false;
-                    for g in 0..ln {
-                        open = open || unsafe la[g as usize] == TYPE_NONE;
-                    }
-                    if open && !self.lunify(em, dt, dm, want, ed.generics, &mut la[0], 0) {
-                        continue;
-                    }
-                    let mut g = TYPE_NONE;
-                    if !self.ground_local(em, dt, dm, &lp[0], &la[0], ln, &mut g, depth + 1) || g != want {
-                        continue;
-                    }
-                    // Of conformances whose arguments fit, the one whose bounds hold.
-                    if !self.ext_bounds_concrete(em, ext, &lp[0], &la[0], ln, dm, depth + 1) {
+                    if !self.ext_match_concrete(
+                        em,
+                        ext,
+                        pass,
+                        dm,
+                        ai.args[0],
+                        &it,
+                        want,
+                        depth,
+                        &mut lp[0],
+                        &mut la[0],
+                        &mut ln,
+                    ) {
                         continue;
                     }
                     for j in 0..ed.items.len {
@@ -7502,21 +7443,13 @@ extend Package {
                 name_node = ast.ext_name(node);
                 vis = ast.ext(node).function.vis;
                 is_type = false;
-                kind = if owner == ITEM_NONE {
-                    IK_FUNCTION
-                } else {
-                    IK_METHOD
-                };
+                kind = pick(owner == ITEM_NONE, ItemKind::IK_FUNCTION, ItemKind::IK_METHOD);
             },
             NODE_CONST => {
                 name_node = n.as_data.const_def.name;
                 vis = n.as_data.const_def.vis;
                 is_type = false;
-                kind = if owner == ITEM_NONE {
-                    IK_CONST
-                } else {
-                    IK_ASSOC_CONST
-                };
+                kind = pick(owner == ITEM_NONE, ItemKind::IK_CONST, ItemKind::IK_ASSOC_CONST);
             },
             _ => {},
         }

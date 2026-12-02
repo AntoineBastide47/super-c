@@ -1531,72 +1531,77 @@ extend Lowerer {
         let k = self.f.node(id).kind;
         // Inside a ghost site, a nested one's code is the site's (one count of its blocks).
         let site = !self.ghost_fn && !self.in_site;
-        if k == NodeKind::NODE_BLOCK {
-            let (cs, ce) = unsafe (&*self.f.ast).contracts_of(id);
-            if ce > cs && !self.in_site {
-                self.lower_ghost_site(id, CT_ASSERT, cs);
-            } else {
-                self.lower_block(id);
-            }
-        } else if k == NodeKind::NODE_LET {
-            if site && self.ghost_stmt(id) {
-                self.lower_ghost_site(id, CT_GHOST, u32::MAX);
-            } else {
-                self.lower_let(id);
-            }
-        } else if k == NodeKind::NODE_EXPRESSION_STATEMENT && site && (self.lemma_call(
-            self.f.node(id).as_data.single.value,
-        ) || self.ghost_stmt(id)) {
-            self.lower_ghost_site(id, CT_GHOST, u32::MAX);
-        } else if k == NodeKind::NODE_EXPRESSION_STATEMENT {
-            let v = self.f.node(id).as_data.single.value;
-            self.tp(ir::TP_MARK_PUSH, 0, id);
-            let cb = self.chk_open(v, true);
-            // A statement `switch` is a statement: its arms write no value.
-            let mut op = ir::IR_NONE;
-            if self.f.node(v).kind == NodeKind::NODE_MATCH {
-                let _ = self.lower_match(v, ir::IR_NONE);
-            } else {
-                op = self.lower_expr(v);
-            }
-            self.chk_close(cb);
-            self.tp(ir::TP_MARK_POP, 0, id);
-            // A fully discarded result still OWNS its value (`foo();`).
-            if op != ir::IR_NONE {
-                let _ = self.own_temp(op, id);
-            }
-        } else if k == NodeKind::NODE_RETURN {
-            self.lower_return(id);
-        } else if k == NodeKind::NODE_IF {
-            self.lower_if_stmt(id);
-        } else if k == NodeKind::NODE_WHILE {
-            self.lower_while(id);
-        } else if k == NodeKind::NODE_FOR {
-            self.lower_for(id);
-        } else if k == NodeKind::NODE_INLINE_FOR {
-            // Numeric unroll is an emission concern (the bounds fold at const evaluation); the loop lowers
-            // structurally like `for` so its body is verified Core IR.
-            self.lower_for(id);
-        } else if k == NodeKind::NODE_BREAK {
-            self.lower_break(id);
-        } else if k == NodeKind::NODE_CONTINUE {
-            self.lower_continue(id);
-        } else if k == NodeKind::NODE_DEFER {
-            self.defers.push(id);
-        } else if k == NodeKind::NODE_MATCH {
-            let cb = self.chk_open(id, false);
-            let _ = self.lower_match(id, ir::IR_NONE);
-            self.chk_close(cb);
-        } else if k == NodeKind::NODE_ASM {
-            self.lower_asm(id);
-        } else if k == NodeKind::NODE_CONST || k == NodeKind::NODE_STATIC_ASSERT || k == NodeKind::NODE_FUNCTION || k == NodeKind::NODE_STRUCT || k == NodeKind::NODE_ENUM || k == NodeKind::NODE_TYPE_ALIAS {
-            // Item statements: a local const is static data evaluated at compile time, like an item
-            // const; nested items own their own bodies.
-        } else {
-            // Everything else is an expression in statement position.
-            let cb = self.chk_open(id, false);
-            let _ = self.lower_expr(id);
-            self.chk_close(cb);
+        switch k {
+            NodeKind::NODE_BLOCK => {
+                let (cs, ce) = unsafe (&*self.f.ast).contracts_of(id);
+                if ce > cs && !self.in_site {
+                    self.lower_ghost_site(id, CT_ASSERT, cs);
+                } else {
+                    self.lower_block(id);
+                }
+            },
+            NodeKind::NODE_LET => {
+                if site && self.ghost_stmt(id) {
+                    self.lower_ghost_site(id, CT_GHOST, u32::MAX);
+                } else {
+                    self.lower_let(id);
+                }
+            },
+            NodeKind::NODE_EXPRESSION_STATEMENT => {
+                let v = self.f.node(id).as_data.single.value;
+                if site && (self.lemma_call(v) || self.ghost_stmt(id)) {
+                    self.lower_ghost_site(id, CT_GHOST, u32::MAX);
+                    return;
+                }
+                self.tp(ir::TP_MARK_PUSH, 0, id);
+                let cb = self.chk_open(v, true);
+                let mut op = ir::IR_NONE;
+                if self.f.node(v).kind == NodeKind::NODE_MATCH {
+                    let _ = self.lower_match(v, ir::IR_NONE);
+                } else {
+                    op = self.lower_expr(v);
+                }
+                self.chk_close(cb);
+                self.tp(ir::TP_MARK_POP, 0, id);
+                if op != ir::IR_NONE {
+                    let _ = self.own_temp(op, id);
+                }
+            },
+            NodeKind::NODE_RETURN => {
+                self.lower_return(id);
+            },
+            NodeKind::NODE_IF => {
+                self.lower_if_stmt(id);
+            },
+            NodeKind::NODE_WHILE => {
+                self.lower_while(id);
+            },
+            NodeKind::NODE_FOR | NodeKind::NODE_INLINE_FOR => {
+                self.lower_for(id);
+            },
+            NodeKind::NODE_BREAK => {
+                self.lower_break(id);
+            },
+            NodeKind::NODE_CONTINUE => {
+                self.lower_continue(id);
+            },
+            NodeKind::NODE_DEFER => {
+                self.defers.push(id);
+            },
+            NodeKind::NODE_MATCH => {
+                let cb = self.chk_open(id, false);
+                let _ = self.lower_match(id, ir::IR_NONE);
+                self.chk_close(cb);
+            },
+            NodeKind::NODE_ASM => {
+                self.lower_asm(id);
+            },
+            NodeKind::NODE_CONST | NodeKind::NODE_STATIC_ASSERT | NodeKind::NODE_FUNCTION | NodeKind::NODE_STRUCT | NodeKind::NODE_ENUM | NodeKind::NODE_TYPE_ALIAS => {},
+            _ => {
+                let cb = self.chk_open(id, false);
+                let _ = self.lower_expr(id);
+                self.chk_close(cb);
+            },
         }
     }
 
@@ -1704,11 +1709,7 @@ extend Lowerer {
                 // `let mut (a, b) = ..`: the bindings take other values later.
                 self.forget_known(km);
             }
-            let tk: u8 = if nk == NodeKind::NODE_PATTERN_TUPLE {
-                ir::TP_LET_TUPLE
-            } else {
-                ir::TP_LET
-            };
+            let tk: u8 = pick(nk == NodeKind::NODE_PATTERN_TUPLE, ir::TP_LET_TUPLE, ir::TP_LET);
             self.tp(tk, 0, id);
             return;
         }
@@ -2012,11 +2013,7 @@ extend Lowerer {
         let p = *self.f.ty(y.pat());
         let base = self.pat_base_ty(t);
         let pl = self.op_place(op, sp);
-        let n: u32 = if (p.qualifier & PK_VARIANT) != 0 {
-            1
-        } else {
-            2
-        };
+        let n: u32 = ast::pick((p.qualifier & PK_VARIANT) != 0, 1, 2);
         for k in 0..n {
             let bound = pick(k == 0, p.as_data.arr.elem, p.as_data.arr.len);
             if (p.qualifier & PK_VARIANT) == 0 && bound == TYPE_NONE {
@@ -2500,11 +2497,7 @@ extend Lowerer {
                 self.seal(ir::goto_term(body_b, sp), body_b);
             }
         }
-        let ar9: u32 = if d.is_do || d.condition == NODE_NONE {
-            1
-        } else {
-            0
-        };
+        let ar9: u32 = ast::pick(d.is_do || d.condition == NODE_NONE, 1, 0);
         self.loop_body(d.label, exit, head, ar9, d.body, id, sp, self.scope_locals.len(), self.defers.len(), true);
         if d.is_do {
             // tail: condition decides back-edge vs exit; `head` is the continue target
@@ -3116,24 +3109,12 @@ extend Lowerer {
                 } else {
                     NODE_NONE // tuple member: positional `_k`
                 };
-                let fdata2 = if fsub == NODE_NONE {
-                    fr.idx as u32
-                } else {
-                    fdata
-                };
+                let fdata2 = pick(fsub == NODE_NONE, fr.idx as u32, fdata);
                 return self.place_project(base, ir::Projection { kind: ir::PJ_FIELD, data: fdata2, sub: fsub, ty: fty });
             }
             // variants .value (single payload) / payloads .value: downcast then the payload member
-            let vk = if fr.mode == 1 {
-                fr.idx
-            } else {
-                fr.vidx
-            };
-            let pk = if fr.mode == 1 {
-                0 as i64
-            } else {
-                fr.idx
-            };
+            let vk = pick(fr.mode == 1, fr.idx, fr.vidx);
+            let pk = pick(fr.mode == 1, 0i64, fr.idx);
             let mut dmv: ModuleId = 0;
             let vid = self.proj_variant_node(fr.owner_st, vk, &mut dmv);
             let pty = self.proj_payload_ty(fr.owner_st, vk, pk);
@@ -3148,11 +3129,7 @@ extend Lowerer {
             let dav = unsafe &*(&*self.pkg).module_ast_const(dmv);
             let pls = dav.at_const(vid).as_data.variant.payload;
             let pe = unsafe dav.list(pls)[pk as usize];
-            let psub = if dav.at_const(pe).kind == NodeKind::NODE_FIELD {
-                pe
-            } else {
-                NODE_NONE
-            };
+            let psub = pick(dav.at_const(pe).kind == NodeKind::NODE_FIELD, pe, NODE_NONE);
             return self.place_project(dcast, ir::Projection { kind: ir::PJ_FIELD, data: pk as u32, sub: psub, ty: pty });
         }
         self.fail_at("binder-member", id);
@@ -3306,11 +3283,7 @@ extend Lowerer {
             let mut mdm: ModuleId = 0;
             let mut mnode = NODE_NONE;
             if self.meta_call_val(cond, &mut mv, &mut mdm, &mut mnode) == 0 {
-                return if mv != 0 {
-                    1
-                } else {
-                    0
-                };
+                return ast::pick(mv != 0, 1, 0);
             }
             return -1;
         }
@@ -3336,19 +3309,11 @@ extend Lowerer {
                 mk2 = self.meta_call_val(mside, &mut mmv, &mut mdm2, &mut mn2);
             }
             if mk2 == 0 || mk2 == 1 {
-                let mlit = if mside == b.left {
-                    b.right
-                } else {
-                    b.left
-                };
+                let mlit = pick(mside == b.left, b.right, b.left);
                 return self.binder_cond_cmp(cond, mmv, mlit, mside == b.left);
             }
             if mk2 == 2 && (b.op == tt::TokenType::EqualEqual || b.op == tt::TokenType::BangEqual) {
-                let mlit2 = if mside == b.left {
-                    b.right
-                } else {
-                    b.left
-                };
+                let mlit2 = pick(mside == b.left, b.right, b.left);
                 let ln = *self.f.node(mlit2);
                 if ln.kind == NodeKind::NODE_LITERAL && unsafe ln.as_data.literal.token_type == tt::TokenType::StringLiteral {
                     let want = self.src.slice((ln.span.start + 1) as usize, (ln.span.end - 1) as usize);
@@ -3366,11 +3331,7 @@ extend Lowerer {
                     if b.op == tt::TokenType::BangEqual {
                         eqv = !eqv;
                     }
-                    return if eqv {
-                        1
-                    } else {
-                        0
-                    };
+                    return ast::pick(eqv, 1, 0);
                 }
                 return -1;
             }
@@ -3484,11 +3445,7 @@ extend Lowerer {
         if dn.kind != NodeKind::NODE_CONST || unsafe dn.as_data.const_def.is_static_mut || unsafe dn.as_data.const_def.is_extern {
             return 0;
         }
-        return if d.module as i32 == bm {
-            2
-        } else {
-            1
-        };
+        return ast::pick(d.module as i32 == bm, 2, 1);
     }
 
     // The body of the arm a `switch PROFILE` takes, when every arm is a string literal, an
@@ -3569,16 +3526,8 @@ extend Lowerer {
         if !lm && !rm9 {
             return -1;
         }
-        let mn = if lm {
-            bd.left
-        } else {
-            bd.right
-        };
-        let ln = if lm {
-            bd.right
-        } else {
-            bd.left
-        };
+        let mn = pick(lm, bd.left, bd.right);
+        let ln = pick(lm, bd.right, bd.left);
         let measured = self.nty(self.f.node(mn).as_data.single.value);
         if measured == TYPE_NONE {
             return -1;
@@ -3666,16 +3615,8 @@ extend Lowerer {
             return -1;
         }
         // (a, b) in source operand order
-        let a = if mem_left {
-            mv
-        } else {
-            cv.i
-        };
-        let b = if mem_left {
-            cv.i
-        } else {
-            mv
-        };
+        let a = pick(mem_left, mv, cv.i);
+        let b = pick(mem_left, cv.i, mv);
         let op = unsafe self.f.node(cond).as_data.binary.op;
         let mut r = false;
         if op == tt::TokenType::EqualEqual {
@@ -4050,19 +3991,11 @@ extend Lowerer {
         let ipl = self.place_of_local(l);
         let rv0 = self.rv_use(sop, ity);
         self.assign(ipl, rv0, sp);
-        let head = self.open_block();
-        let body_b = self.open_block();
-        let step = self.open_block();
-        let exit = self.open_block();
-        self.seal(ir::goto_term(head, sp), head);
+        let (head, body_b, step, exit) = self.open_loop_blocks(sp);
         self.lower_contracts(id, CT_INVARIANT, sp);
         self.lower_contracts(id, CT_DECREASES, sp);
         if !self.binding_mut(d.binding) {
-            let end_k = if rd.end != NODE_NONE && epl == ir::IR_NONE {
-                ecst
-            } else {
-                ir::IR_NONE
-            };
+            let end_k = pick(rd.end != NODE_NONE && epl == ir::IR_NONE, ecst, ir::IR_NONE);
             self.body.ranges.push(ir::RangeLoop { head: head, ind: l, end_pl: epl, end_k: end_k });
         }
         // An exclusive range over a builtin integer whose binding the body cannot assign is a
@@ -4075,11 +4008,7 @@ extend Lowerer {
         } else {
             let iop = self.copy_op(ipl);
             let eop2 = self.range_end(ecst, epl);
-            let cmp_op = if rd.inclusive {
-                tt::TokenType::LessThanEqual
-            } else {
-                tt::TokenType::LessThan
-            };
+            let cmp_op = pick(rd.inclusive, tt::TokenType::LessThanEqual, tt::TokenType::LessThan);
             let cop = self.bool_bin(iop, eop2, cmp_op, sp);
             self.branch_bool(cop, body_b, exit, sp);
             if counted {
@@ -4173,11 +4102,7 @@ extend Lowerer {
         let ipl = self.place_of_local(l);
         let rv0 = self.rv_use(eop, ity);
         self.assign(ipl, rv0, sp);
-        let head = self.open_block();
-        let body_b = self.open_block();
-        let step = self.open_block();
-        let exit = self.open_block();
-        self.seal(ir::goto_term(head, sp), head);
+        let (head, body_b, step, exit) = self.open_loop_blocks(sp);
         let s1 = self.range_end(scst, spl);
         let more = self.cmp_test(ipl, s1, tt::TokenType::GreaterThan, sp);
         self.branch_bool(more, body_b, exit, sp);
@@ -4187,6 +4112,16 @@ extend Lowerer {
         self.loop_body(d.label, exit, step, 0, d.body, id, sp, self.scope_locals.len(), self.defers.len(), true);
         self.seal(ir::goto_term(step, sp), step);
         self.seal(ir::goto_term(head, sp), exit);
+    }
+
+    // Open (head, body, step, exit) blocks for a `for` loop and seal the current block to `head`.
+    fn open_loop_blocks(self: &mut Self, sp: tok::Span) (ir::BlockId, ir::BlockId, ir::BlockId, ir::BlockId) {
+        let head = self.open_block();
+        let body_b = self.open_block();
+        let step = self.open_block();
+        let exit = self.open_block();
+        self.seal(ir::goto_term(head, sp), head);
+        return (head, body_b, step, exit);
     }
 
     // A fresh operand for a range loop's end: the constant `ecst`, else a copy of `epl`.
@@ -4356,11 +4291,7 @@ extend Lowerer {
         let sop = self.copy_op(spl);
         let rv0 = self.rv_use(sop, elem);
         self.assign(xpl, rv0, sp);
-        let head = self.open_block();
-        let body_b = self.open_block();
-        let step = self.open_block();
-        let exit = self.open_block();
-        self.seal(ir::goto_term(head, sp), head);
+        let (head, body_b, step, exit) = self.open_loop_blocks(sp);
         // cond = (inclusive && x <= end) || (!inclusive && x < end)
         let epl = self.place_project(
             rpl,
@@ -4514,11 +4445,7 @@ extend Lowerer {
             self.tail_drops.push(TailDrop { arr: ipl, idx: idx_pl, len: lpl, elem: elem_ty, span: sp });
         }
         let el = self.for_binding_decl(id, d.binding, elem_ty, true, sp);
-        let head = self.open_block();
-        let body_b = self.open_block();
-        let step = self.open_block();
-        let exit = self.open_block();
-        self.seal(ir::goto_term(head, sp), head);
+        let (head, body_b, step, exit) = self.open_loop_blocks(sp);
         // The index counts from zero to the length the loop read once: the loop ends.
         self.body.ranges.push(ir::RangeLoop { head: head, ind: il, end_pl: lpl, end_k: ir::IR_NONE });
         let iop = self.copy_op(idx_pl);
@@ -4957,11 +4884,7 @@ extend Lowerer {
         if co != null {
             let target = unsafe (*co).target;
             let method = unsafe (*co).method;
-            let ck: u8 = if method.node != NODE_NONE {
-                ir::CAST_COERCE_FROM
-            } else {
-                ir::CAST_NUMERIC
-            };
+            let ck: u8 = pick(method.node != NODE_NONE, ir::CAST_COERCE_FROM, ir::CAST_NUMERIC);
             op = self.rv_out(
                 pick(dy == null, dest, ir::IR_NONE),
                 ir::Rvalue { kind: ir::RV_CAST, a: op, b: ck, c: 0, target: target, item: method },
@@ -5013,11 +4936,11 @@ extend Lowerer {
             return op;
         }
         let y = *self.f.ty(ot);
-        let q = if y.qualifier == TypeQualifier::TYPE_QUAL_MUT as u8 {
-            TypeQualifier::TYPE_QUAL_MUT as u8
-        } else {
-            TypeQualifier::TYPE_QUAL_CONST as u8
-        };
+        let q = pick(
+            y.qualifier == TypeQualifier::TYPE_QUAL_MUT as u8,
+            TypeQualifier::TYPE_QUAL_MUT as u8,
+            TypeQualifier::TYPE_QUAL_CONST as u8,
+        );
         let sa = unsafe &mut *(&*self.pkg).module_ast_ptr(self.module);
         let pt = sa.intern_type(Ty { kind: TYPE_POINTER, qualifier: q, as_data: TyAs { elem: y.as_data.elem } });
         let r = self.copy_op(self.rv_temp(ir::rv(ir::RV_CAST, op, self.cast_kind(ot, pt), 0, pt), sp));
@@ -5255,11 +5178,7 @@ extend Lowerer {
             return self.out_op(dest, pl);
         }
         if k == NodeKind::NODE_SIZEOF || k == NodeKind::NODE_ALIGNOF {
-            let ik: u8 = if k == NodeKind::NODE_SIZEOF {
-                ir::IN_SIZEOF
-            } else {
-                ir::IN_ALIGNOF
-            };
+            let ik: u8 = pick(k == NodeKind::NODE_SIZEOF, ir::IN_SIZEOF, ir::IN_ALIGNOF);
             return self.intrinsic_value(ik, self.nty(self.f.node(id).as_data.single.value), ty, sp, dest);
         }
         if k == NodeKind::NODE_VA_EXPR {
@@ -5325,11 +5244,7 @@ extend Lowerer {
             // val = the literal token kind (low byte) plus the format-SEGMENT flag (bit 8):
             // quoted spellings copy verbatim into C, raw (matchertext) spellings re-escape
             // byte-wise, and segments collapse their doubled braces
-            let segf: i64 = if d.seg {
-                256
-            } else {
-                0
-            };
+            let segf: i64 = ast::pick(d.seg, 256, 0);
             return self.kop(ir::CK_STR, ty, t as i64 | segf, d.raw);
         }
         if t == tt::TokenType::FloatLiteral {
@@ -5408,11 +5323,7 @@ extend Lowerer {
             if d.op == tt::TokenType::Ampersand {
                 self.tp(ir::TP_REF, 0, id);
             }
-            let mutable: u32 = if d.qualifier == TypeQualifier::TYPE_QUAL_MUT {
-                1
-            } else {
-                0
-            };
+            let mutable: u32 = ast::pick(d.qualifier == TypeQualifier::TYPE_QUAL_MUT, 1, 0);
             // `&x` typed as a raw pointer (pointer-position typing) is an address, not a borrow.
             let mut rk = ir::RV_REF;
             if ty != TYPE_NONE && self.f.ty(ty).kind == TypeKind::TYPE_POINTER {
@@ -6095,11 +6006,7 @@ extend Lowerer {
                     self.mark_user_move(op);
                     argv.push(op);
                 }
-                let agg: u8 = if is_tuple_ctor {
-                    ir::AGG_TUPLE
-                } else {
-                    ir::AGG_VARIANT
-                };
+                let agg: u8 = pick(is_tuple_ctor, ir::AGG_TUPLE, ir::AGG_VARIANT);
                 let r9 = self.finish_aggregate(agg, vd, &argv, ty, sp, dest);
                 self.avput(argv);
                 return r9;
@@ -7175,11 +7082,7 @@ extend Lowerer {
             lsave = l;
             rsave = r;
             tsp = self.f.node(id).span;
-            let tokv = if ak == 2 {
-                tt::TokenType::EqualEqual
-            } else {
-                tt::TokenType::BangEqual
-            };
+            let tokv = pick(ak == 2, tt::TokenType::EqualEqual, tt::TokenType::BangEqual);
             cond = self.bool_bin(l, r, tokv, sp);
         }
         if cond == ir::IR_NONE {
@@ -7618,11 +7521,7 @@ extend Lowerer {
             argv.set(cur as usize, op);
             cur += 1;
         }
-        let agg: u8 = if k == NodeKind::NODE_TUPLE {
-            ir::AGG_TUPLE
-        } else {
-            ir::AGG_ARRAY
-        };
+        let agg: u8 = pick(k == NodeKind::NODE_TUPLE, ir::AGG_TUPLE, ir::AGG_ARRAY);
         if designated && k == NodeKind::NODE_ARRAY_LITERAL && ty != TYPE_NONE {
             // The checker types a designated literal with at least its extent (the expected
             // length when it underfills one): the omitted tail zero-fills.
@@ -7701,11 +7600,11 @@ extend Lowerer {
     // The address of place `apl` as raw pointer type `pty`, stored into `dest` (`rv_out`); `rt` is
     // the written borrow's type (a `&mut` borrow gives a mutable address).
     fn addr_op(self: &mut Self, apl: ir::PlaceId, rt: TypeId, pty: TypeId, sp: tok::Span, dest: ir::PlaceId) ir::OperandId {
-        let mu: u32 = if rt != TYPE_NONE && self.f.ty(rt).kind == TypeKind::TYPE_REFERENCE && self.f.ty(rt).qualifier == TypeQualifier::TYPE_QUAL_MUT as u8 {
-            1
-        } else {
-            0
-        };
+        let mu: u32 = ast::pick(
+            rt != TYPE_NONE && self.f.ty(rt).kind == TypeKind::TYPE_REFERENCE && self.f.ty(rt).qualifier == TypeQualifier::TYPE_QUAL_MUT as u8,
+            1,
+            0,
+        );
         return self.rv_out(dest, ir::rv(ir::RV_ADDR, apl, mu, 0, pty), sp);
     }
 
@@ -8009,11 +7908,7 @@ extend Lowerer {
             let start = self.pool_ops(&argv);
             let n = argv.len() as u32;
             self.avput(argv);
-            let ik: u8 = if d.op == VA_START {
-                ir::IN_VA_START
-            } else {
-                ir::IN_VA_END
-            };
+            let ik: u8 = pick(d.op == VA_START, ir::IN_VA_START, ir::IN_VA_END);
             self.assign(apl, ir::rv(ir::RV_INTRINSIC, start, n, ik, TYPE_NONE), sp);
             return self.unit_op(ty, sp);
         }
@@ -9469,11 +9364,7 @@ extend Lowerer {
             ld.decl = id;
             self.body.locals.set(own as usize, ld);
         }
-        let ax9: u32 = if dest != ir::IR_NONE {
-            1
-        } else {
-            0
-        };
+        let ax9: u32 = ast::pick(dest != ir::IR_NONE, 1, 0);
         self.tp(ir::TP_MATCH_PRE, ax9, id);
         // Guard-free matches lower through the shared decision tree, so no place is
         // retested once its constructor is known. Guarded matches (and or-patterns that bind, or a
@@ -9722,11 +9613,7 @@ extend Lowerer {
                 if hop == ir::IR_NONE {
                     return;
                 }
-                let rel: tt::TokenType = if rd.inclusive {
-                    tt::TokenType::LessThanEqual
-                } else {
-                    tt::TokenType::LessThan
-                };
+                let rel: tt::TokenType = pick(rd.inclusive, tt::TokenType::LessThanEqual, tt::TokenType::LessThan);
                 let cond = self.cmp_test(rv, hop, rel, sp);
                 self.require(cond, on_fail, sp);
             }
@@ -9814,11 +9701,7 @@ extend Lowerer {
                     return;
                 }
                 // success falls into ok_b; the failing edge continues with the next alternative
-                let cont: ir::BlockId = if last {
-                    ok_b
-                } else {
-                    next_alt
-                };
+                let cont: ir::BlockId = pick(last, ok_b, next_alt);
                 self.seal(ir::goto_term(ok_b, sp), cont);
             }
             return;
@@ -10137,11 +10020,7 @@ extend Lowerer {
                     first = blocks[e as usize];
                 }
                 let ep = cx.pats.at(t.edges.at((n.edge_start + e) as usize).pat as usize);
-                let hi = if ep.kind == pat::PC_INT {
-                    ep.val
-                } else {
-                    ep.hi
-                };
+                let hi = pick(ep.kind == pat::PC_INT, ep.val, ep.hi);
                 // A piece holds at most SW_PIECE_MAX values.
                 let mut v = ep.val;
                 while v <= hi {
@@ -10226,11 +10105,7 @@ extend Lowerer {
                     if hop == ir::IR_NONE {
                         return;
                     }
-                    let rel: tt::TokenType = if rd.inclusive {
-                        tt::TokenType::LessThanEqual
-                    } else {
-                        tt::TokenType::LessThan
-                    };
+                    let rel: tt::TokenType = pick(rd.inclusive, tt::TokenType::LessThanEqual, tt::TokenType::LessThan);
                     let c2 = self.cmp_test(pl, hop, rel, sp);
                     if cond == ir::IR_NONE {
                         cond = c2;
@@ -10367,11 +10242,7 @@ extend Lowerer {
             } else {
                 hits[0]
             };
-            let miss = if g + 1 < nl {
-                next
-            } else {
-                dflt
-            };
+            let miss = pick(g + 1 < nl, next, dflt);
             self.branch_on(c, group, miss, group, sp);
             self.str_group(&lits, &nodes, &order, starts[g], starts[g + 1], pl, &hits, dflt, next, sp);
         }
@@ -10751,21 +10622,13 @@ extend Lowerer {
         let ty = self.body.places.at(v as usize).ty;
         let bty = self.nty(p);
         let by_ref = bty != TYPE_NONE && self.ref_depth(bty) == self.ref_depth(ty) + 1;
-        let lty = if by_ref {
-            bty
-        } else {
-            ty
-        };
+        let lty = pick(by_ref, bty, ty);
         let l = self.body.add_local(self.local_decl(lty, ir::LS_USER, true, sp, p));
         self.bind(p, l);
         self.user_local_live(l, sp);
         let pl = self.place_of_local(l);
         if by_ref {
-            let mb: u32 = if self.f.ty(bty).qualifier == TypeQualifier::TYPE_QUAL_MUT as u8 {
-                1
-            } else {
-                0
-            };
+            let mb: u32 = ast::pick(self.f.ty(bty).qualifier == TypeQualifier::TYPE_QUAL_MUT as u8, 1, 0);
             self.assign(pl, ir::rv(ir::RV_REF, v, mb, 0, bty), sp);
             return;
         }
@@ -10898,11 +10761,7 @@ const fn lit_int_value(src: str, sp: tok::Span, out: &mut u64) bool {
     if hex {
         i += 2;
     }
-    let base: u64 = if hex {
-        16
-    } else {
-        10
-    };
+    let base: u64 = ast::pick(hex, 16, 10);
     let mut v: u64 = 0;
     let mut any = false;
     while i < e {

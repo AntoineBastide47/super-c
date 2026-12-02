@@ -577,102 +577,88 @@ fn serve(std_dir: str, target: i32, log: &mut String) i32 {
                 continue;
             }
         }
-        if method == "initialize" {
-            if sv.initialized {
-                send_error(fout, req.at_key("id"), -32600, "initialize was already accepted");
-            } else {
-                sv.on_initialize(&req, fout);
-            }
-        } else if method == "initialized" {
-            // Dynamic watched-file registration first, so a client without static watcher support
-            // starts delivering **/*.spc and **/build.toml changes.
-            if sv.cap_watch_dynreg {
-                register_watchers(fout);
-            }
-            // First full round: the manifest build and workspace sweep publish diagnostics for the
-            // whole build.toml folder before any document opens.
-            sv.rebuild_all(fout, false, true);
-        } else if method == "shutdown" {
-            sv.shutdown_seen = true;
-            respond_null(fout, &req);
-        } else if method == "textDocument/didOpen" {
-            sv.revision += 1;
-            sv.on_did_open(&req, fout);
-        } else if method == "textDocument/didChange" {
-            sv.revision += 1;
-            sv.on_did_change(&req, fout, &mut rd);
-        } else if method == "textDocument/didSave" {
-            // Overlays are already current.
-        } else if method == "textDocument/didClose" {
-            sv.revision += 1;
-            sv.on_did_close(&req, fout);
-        } else if method == "workspace/didChangeWatchedFiles" {
-            sv.revision += 1;
-            sv.on_watched_files(&req, fout);
-        } else if method == "workspace/didChangeWorkspaceFolders" {
-            sv.revision += 1;
-            sv.on_folders_changed(&req, fout);
-        } else if method == "workspace/didChangeConfiguration" {
-            sv.revision += 1;
-            sv.rebuild_all(fout, false, true);
-        } else if method == "textDocument/hover" && is_req {
-            sv.on_hover(&req, fout);
-        } else if method == "textDocument/definition" && is_req {
-            sv.on_definition(&req, fout, false);
-        } else if method == "textDocument/typeDefinition" && is_req {
-            sv.on_definition(&req, fout, true);
-        } else if method == "textDocument/implementation" && is_req {
-            sv.on_implementation(&req, fout);
-        } else if method == "textDocument/references" && is_req {
-            sv.on_references(&req, fout);
-        } else if method == "textDocument/documentHighlight" && is_req {
-            sv.on_document_highlight(&req, fout);
-        } else if method == "textDocument/prepareRename" && is_req {
-            sv.on_prepare_rename(&req, fout);
-        } else if method == "textDocument/rename" && is_req {
-            sv.on_rename(&req, fout);
-        } else if method == "textDocument/formatting" && is_req {
-            sv.on_formatting(&req, fout);
-        } else if method == "textDocument/semanticTokens/full" && is_req {
-            sv.on_semantic_tokens(&req, fout, false);
-        } else if method == "textDocument/semanticTokens/range" && is_req {
-            sv.on_semantic_tokens(&req, fout, true);
-        } else if method == "textDocument/semanticTokens/full/delta" && is_req {
-            sv.on_semantic_tokens_delta(&req, fout);
-        } else if method == "textDocument/diagnostic" && is_req {
-            sv.on_pull_diagnostic(&req, fout);
-        } else if method == "textDocument/prepareCallHierarchy" && is_req {
-            sv.on_prepare_call_hierarchy(&req, fout);
-        } else if method == "callHierarchy/incomingCalls" && is_req {
-            sv.on_incoming_calls(&req, fout);
-        } else if method == "callHierarchy/outgoingCalls" && is_req {
-            sv.on_outgoing_calls(&req, fout);
-        } else if method == "textDocument/prepareTypeHierarchy" && is_req {
-            sv.on_prepare_type_hierarchy(&req, fout);
-        } else if method == "typeHierarchy/supertypes" && is_req {
-            sv.on_type_hierarchy_related(&req, fout, true);
-        } else if method == "typeHierarchy/subtypes" && is_req {
-            sv.on_type_hierarchy_related(&req, fout, false);
-        } else if method == "codeAction/resolve" && is_req {
-            sv.on_code_action_resolve(&req, fout);
-        } else if method == "textDocument/completion" && is_req {
-            sv.on_completion(&req, fout);
-        } else if method == "textDocument/signatureHelp" && is_req {
-            sv.on_signature_help(&req, fout);
-        } else if method == "textDocument/documentSymbol" && is_req {
-            sv.on_document_symbol(&req, fout);
-        } else if method == "workspace/symbol" && is_req {
-            sv.on_workspace_symbol(&req, fout);
-        } else if method == "textDocument/foldingRange" && is_req {
-            sv.on_folding_range(&req, fout);
-        } else if method == "textDocument/selectionRange" && is_req {
-            sv.on_selection_range(&req, fout);
-        } else if method == "textDocument/inlayHint" && is_req {
-            sv.on_inlay_hint(&req, fout);
-        } else if method == "textDocument/codeAction" && is_req {
-            sv.on_code_action(&req, fout);
-        } else if is_req {
-            send_error(fout, req.at_key("id"), -32601, "method not found");
+        switch method {
+            "initialize" => {
+                if sv.initialized {
+                    send_error(fout, req.at_key("id"), -32600, "initialize was already accepted");
+                } else {
+                    sv.on_initialize(&req, fout);
+                }
+            },
+            "initialized" => {
+                // Dynamic watched-file registration first, so a client without static watcher support
+                // starts delivering **/*.spc and **/build.toml changes.
+                if sv.cap_watch_dynreg {
+                    register_watchers(fout);
+                }
+                // First full round: the manifest build and workspace sweep publish diagnostics for the
+                // whole build.toml folder before any document opens.
+                sv.rebuild_all(fout, false, true);
+            },
+            "shutdown" => {
+                sv.shutdown_seen = true;
+                respond_null(fout, &req);
+            },
+            "textDocument/didOpen" => {
+                sv.revision += 1;
+                sv.on_did_open(&req, fout);
+            },
+            "textDocument/didChange" => {
+                sv.revision += 1;
+                sv.on_did_change(&req, fout, &mut rd);
+            },
+            "textDocument/didSave" => {}, // Overlays are already current.
+            "textDocument/didClose" => {
+                sv.revision += 1;
+                sv.on_did_close(&req, fout);
+            },
+            "workspace/didChangeWatchedFiles" => {
+                sv.revision += 1;
+                sv.on_watched_files(&req, fout);
+            },
+            "workspace/didChangeWorkspaceFolders" => {
+                sv.revision += 1;
+                sv.on_folders_changed(&req, fout);
+            },
+            "workspace/didChangeConfiguration" => {
+                sv.revision += 1;
+                sv.rebuild_all(fout, false, true);
+            },
+            _ => {
+                if is_req {
+                    switch method {
+                        "textDocument/hover" => sv.on_hover(&req, fout),
+                        "textDocument/definition" => sv.on_definition(&req, fout, false),
+                        "textDocument/typeDefinition" => sv.on_definition(&req, fout, true),
+                        "textDocument/implementation" => sv.on_implementation(&req, fout),
+                        "textDocument/references" => sv.on_references(&req, fout),
+                        "textDocument/documentHighlight" => sv.on_document_highlight(&req, fout),
+                        "textDocument/prepareRename" => sv.on_prepare_rename(&req, fout),
+                        "textDocument/rename" => sv.on_rename(&req, fout),
+                        "textDocument/formatting" => sv.on_formatting(&req, fout),
+                        "textDocument/semanticTokens/full" => sv.on_semantic_tokens(&req, fout, false),
+                        "textDocument/semanticTokens/range" => sv.on_semantic_tokens(&req, fout, true),
+                        "textDocument/semanticTokens/full/delta" => sv.on_semantic_tokens_delta(&req, fout),
+                        "textDocument/diagnostic" => sv.on_pull_diagnostic(&req, fout),
+                        "textDocument/prepareCallHierarchy" => sv.on_prepare_call_hierarchy(&req, fout),
+                        "callHierarchy/incomingCalls" => sv.on_incoming_calls(&req, fout),
+                        "callHierarchy/outgoingCalls" => sv.on_outgoing_calls(&req, fout),
+                        "textDocument/prepareTypeHierarchy" => sv.on_prepare_type_hierarchy(&req, fout),
+                        "typeHierarchy/supertypes" => sv.on_type_hierarchy_related(&req, fout, true),
+                        "typeHierarchy/subtypes" => sv.on_type_hierarchy_related(&req, fout, false),
+                        "codeAction/resolve" => sv.on_code_action_resolve(&req, fout),
+                        "textDocument/completion" => sv.on_completion(&req, fout),
+                        "textDocument/signatureHelp" => sv.on_signature_help(&req, fout),
+                        "textDocument/documentSymbol" => sv.on_document_symbol(&req, fout),
+                        "workspace/symbol" => sv.on_workspace_symbol(&req, fout),
+                        "textDocument/foldingRange" => sv.on_folding_range(&req, fout),
+                        "textDocument/selectionRange" => sv.on_selection_range(&req, fout),
+                        "textDocument/inlayHint" => sv.on_inlay_hint(&req, fout),
+                        "textDocument/codeAction" => sv.on_code_action(&req, fout),
+                        _ => send_error(fout, req.at_key("id"), -32601, "method not found"),
+                    }
+                }
+            },
         }
         // Remaining unknown notifications ($/setTrace, ...) are ignored.
         if sv.initialized && !sv.shutdown_seen {
@@ -2115,17 +2101,12 @@ extend Server {
     }
 
     fn on_prepare_rename(self: &mut Self, req: &json::JSON, f: *mut stdio::FILE) {
-        let h = self.locate(req);
-        if !h.ok {
-            respond_null(f, req);
+        let mut h = Hit { ok: false, r: 0, m: 0, off: 0, end: 0 };
+        let mut d = astn::DefId { module: 0, node: astn::NODE_NONE };
+        if !self.resolve_def(req, f, false, &mut h, &mut d) {
             return;
         }
         let pkg = &self.roots.at(h.r).pkg;
-        let d = feat::def_at(pkg, h.m, h.off);
-        if d.node == astn::NODE_NONE {
-            respond_null(f, req);
-            return;
-        }
         // Reject targets whose definition is outside the workspace (std/ffi of an installed compiler).
         let def_file = self.self_def_file(h.r, d.module as usize);
         if !self.in_workspace(def_file) {
@@ -2381,30 +2362,17 @@ extend Server {
         }
     }
 
-    fn on_semantic_tokens(self: &mut Self, req: &json::JSON, f: *mut stdio::FILE, ranged: bool) {
-        let uri = doc_uri(req);
-        let h = self.doc_hit(uri);
-        if !h.ok {
-            respond_null(f, req);
-            return;
-        }
-        let r = h.r;
-        let m = h.m;
-        // Range request: keep only tokens intersecting the requested window.
-        let src_len = self.roots.at(r).pkg.modules.at(m).source.len();
-        let mut w_start: u32 = 0;
-        let mut w_end = src_len as u32;
-        if ranged {
-            let h = self.locate_range(req);
-            if h.ok {
-                w_start = h.off;
-                w_end = h.end;
-            }
-        }
-        let data = self.token_data(r, m, w_start, w_end);
+    fn respond_tokens_full(
+        self: &mut Self,
+        req: &json::JSON,
+        f: *mut stdio::FILE,
+        uri: str,
+        data: Vector<u32>,
+        cache: bool,
+    ) {
         let dj = Server::data_json(&data);
         let mut res = json::JSON::object();
-        if !ranged && self.cap_delta_tokens {
+        if cache {
             let id = self.token_cache_put(uri, data);
             let mut ids = String::new();
             ids.push_u64(id);
@@ -2412,6 +2380,28 @@ extend Server {
         }
         res.emplace("data", dj);
         respond(f, req.at_key("id"), &res);
+    }
+
+    fn on_semantic_tokens(self: &mut Self, req: &json::JSON, f: *mut stdio::FILE, ranged: bool) {
+        let uri = doc_uri(req);
+        let h = self.doc_hit(uri);
+        if !h.ok {
+            respond_null(f, req);
+            return;
+        }
+        // Range request: keep only tokens intersecting the requested window.
+        let src_len = self.roots.at(h.r).pkg.modules.at(h.m).source.len();
+        let mut w_start: u32 = 0;
+        let mut w_end = src_len as u32;
+        if ranged {
+            let rh = self.locate_range(req);
+            if rh.ok {
+                w_start = rh.off;
+                w_end = rh.end;
+            }
+        }
+        let data = self.token_data(h.r, h.m, w_start, w_end);
+        self.respond_tokens_full(req, f, uri, data, !ranged && self.cap_delta_tokens);
     }
 
     // SemanticTokens/full/delta: one splice edit (common prefix/suffix diff) against the cached
@@ -2427,10 +2417,8 @@ extend Server {
             respond_null(f, req);
             return;
         }
-        let r = h.r;
-        let m = h.m;
-        let src_len = self.roots.at(r).pkg.modules.at(m).source.len();
-        let data = self.token_data(r, m, 0, src_len as u32);
+        let src_len = self.roots.at(h.r).pkg.modules.at(h.m).source.len();
+        let data = self.token_data(h.r, h.m, 0, src_len as u32);
         // The cached previous result for this URI, when its id matches the request: taken out of
         // the cache, which this response's result replaces.
         let mut have_prev = false;
@@ -2445,14 +2433,7 @@ extend Server {
             }
         }
         if !have_prev {
-            let dj = Server::data_json(&data);
-            let id = self.token_cache_put(uri, data);
-            let mut ids = String::new();
-            ids.push_u64(id);
-            let mut res = json::JSON::object();
-            res.emplace("resultId", json::JSON::string(ids));
-            res.emplace("data", dj);
-            respond(f, req.at_key("id"), &res);
+            self.respond_tokens_full(req, f, uri, data, true);
             return;
         }
         let mut p: usize = 0;
@@ -2941,11 +2922,7 @@ extend Server {
         let mut low: i64 = -1; // lowest start already emitted (descending walk): overlap guard
         for i in 0..ks.len() {
             let d = diags.at((*ks.at(i)) as usize);
-            let fe = if d.fix_kind == 1 || d.fix_kind == 2 {
-                d.fix_start
-            } else {
-                d.fix_end
-            };
+            let fe = astn::pick(d.fix_kind == 1 || d.fix_kind == 2, d.fix_start, d.fix_end);
             if low >= 0 && fe as i64 > low {
                 // Overlaps the fix kept before it: drop it.
                 continue;
@@ -3426,27 +3403,12 @@ extend Server {
                 if syms.at(i).parent >= 0 {
                     continue;
                 }
-                let s = syms.at(i);
-                let mut o = json::JSON::object();
-                o.emplace("name", json::JSON::str(&s.name));
-                if s.detail.len() != 0 {
-                    o.emplace("detail", json::JSON::str(&s.detail));
-                }
-                o.emplace("kind", json::JSON::integer(s.kind));
-                o.emplace("range", range_json(src, &ls, s.start, s.end - s.start));
-                o.emplace("selectionRange", range_json(src, &ls, s.sel_start, s.sel_end - s.sel_start));
+                let mut o = doc_sym_json(syms.at(i), src, &ls, true);
                 let mut kids = json::JSON::array();
                 for k in 0..syms.len() {
-                    if syms.at(k).parent != i as i32 {
-                        continue;
+                    if syms.at(k).parent == i as i32 {
+                        kids.push_back(doc_sym_json(syms.at(k), src, &ls, false));
                     }
-                    let c = syms.at(k);
-                    let mut co = json::JSON::object();
-                    co.emplace("name", json::JSON::str(&c.name));
-                    co.emplace("kind", json::JSON::integer(c.kind));
-                    co.emplace("range", range_json(src, &ls, c.start, c.end - c.start));
-                    co.emplace("selectionRange", range_json(src, &ls, c.sel_start, c.sel_end - c.sel_start));
-                    kids.push_back(co);
                 }
                 o.emplace("children", kids);
                 arr.push_back(o);
@@ -3758,16 +3720,30 @@ extend Server {
         respond(f, req.at_key("id"), &arr);
     }
 
-    fn on_incoming_calls(self: &mut Self, req: &json::JSON, f: *mut stdio::FILE) {
-        let h = self.hier_locate(req);
+    // Resolve `locate` (when `!hier`) or `hier_locate` (when `hier`) plus `def_at`, responding
+    // null and returning false if either fails.
+    fn resolve_def(self: &mut Self, req: &json::JSON, f: *mut stdio::FILE, hier: bool, h: &mut Hit, d: &mut astn::DefId) bool {
+        *h = if hier {
+            self.hier_locate(req)
+        } else {
+            self.locate(req)
+        };
         if !h.ok {
             respond_null(f, req);
-            return;
+            return false;
         }
-        let pkg = &self.roots.at(h.r).pkg;
-        let d = feat::def_at(pkg, h.m, h.off);
+        *d = feat::def_at(&self.roots.at(h.r).pkg, h.m, h.off);
         if d.node == astn::NODE_NONE {
             respond_null(f, req);
+            return false;
+        }
+        return true;
+    }
+
+    fn on_incoming_calls(self: &mut Self, req: &json::JSON, f: *mut stdio::FILE) {
+        let mut h = Hit { ok: false, r: 0, m: 0, off: 0, end: 0 };
+        let mut d = astn::DefId { module: 0, node: astn::NODE_NONE };
+        if !self.resolve_def(req, f, true, &mut h, &mut d) {
             return;
         }
         let mut hits = Vector::<RefHit>::new();
@@ -3816,14 +3792,9 @@ extend Server {
     }
 
     fn on_outgoing_calls(self: &mut Self, req: &json::JSON, f: *mut stdio::FILE) {
-        let h = self.hier_locate(req);
-        if !h.ok {
-            respond_null(f, req);
-            return;
-        }
-        let d = feat::def_at(&self.roots.at(h.r).pkg, h.m, h.off);
-        if d.node == astn::NODE_NONE {
-            respond_null(f, req);
+        let mut h = Hit { ok: false, r: 0, m: 0, off: 0, end: 0 };
+        let mut d = astn::DefId { module: 0, node: astn::NODE_NONE };
+        if !self.resolve_def(req, f, true, &mut h, &mut d) {
             return;
         }
         // The callee's own body may belong to a closed document.
@@ -3860,29 +3831,14 @@ extend Server {
     }
 
     fn on_prepare_type_hierarchy(self: &mut Self, req: &json::JSON, f: *mut stdio::FILE) {
-        let h = self.locate(req);
-        if !h.ok {
-            respond_null(f, req);
+        let mut h = Hit { ok: false, r: 0, m: 0, off: 0, end: 0 };
+        let mut d = astn::DefId { module: 0, node: astn::NODE_NONE };
+        if !self.resolve_def(req, f, false, &mut h, &mut d) {
             return;
         }
-        let pkg = &self.roots.at(h.r).pkg;
-        let d = feat::def_at(pkg, h.m, h.off);
-        if d.node == astn::NODE_NONE {
-            respond_null(f, req);
-            return;
-        }
-        let k = unsafe (&*pkg.module_ast_const(d.module)).at_const(d.node).kind;
-        let mut kind: i64 = 0;
-        if k == astn::NodeKind::NODE_STRUCT {
-            // Struct.
-            kind = 23;
-        } else if k == astn::NodeKind::NODE_ENUM {
-            // Enum.
-            kind = 10;
-        } else if k == astn::NodeKind::NODE_INTERFACE {
-            // Interface.
-            kind = 11;
-        } else {
+        let k = unsafe (&*self.roots.at(h.r).pkg.module_ast_const(d.module)).at_const(d.node).kind;
+        let kind = type_sym_kind(k);
+        if kind == 0 {
             respond_null(f, req);
             return;
         }
@@ -3894,17 +3850,12 @@ extend Server {
     // typeHierarchy/supertypes (`up` = true): the interfaces a type conforms to.
     // typeHierarchy/subtypes: an interface's conforming types.
     fn on_type_hierarchy_related(self: &mut Self, req: &json::JSON, f: *mut stdio::FILE, up: bool) {
-        let h = self.hier_locate(req);
-        if !h.ok {
-            respond_null(f, req);
+        let mut h = Hit { ok: false, r: 0, m: 0, off: 0, end: 0 };
+        let mut d = astn::DefId { module: 0, node: astn::NODE_NONE };
+        if !self.resolve_def(req, f, true, &mut h, &mut d) {
             return;
         }
         let pkg = &self.roots.at(h.r).pkg;
-        let d = feat::def_at(pkg, h.m, h.off);
-        if d.node == astn::NODE_NONE {
-            respond_null(f, req);
-            return;
-        }
         let locs = feat::extend_relations(pkg, d, up);
         let mut arr = json::JSON::array();
         for i in 0..locs.len() {
@@ -3915,14 +3866,33 @@ extend Server {
                 continue;
             }
             let k = unsafe (&*pkg.module_ast_const(rd.module)).at_const(rd.node).kind;
-            let mut kind: i64 = 23;
-            if k == astn::NodeKind::NODE_INTERFACE {
-                kind = 11;
-            } else if k == astn::NodeKind::NODE_ENUM {
-                kind = 10;
+            let mut kind = type_sym_kind(k);
+            if kind == 0 {
+                kind = 23;
             }
             arr.push_back(self.hier_item(h.r, rd, kind));
         }
         respond(f, req.at_key("id"), &arr);
     }
+}
+
+const fn type_sym_kind(k: astn::NodeKind) i64 {
+    return switch k {
+        astn::NodeKind::NODE_STRUCT => 23,
+        astn::NodeKind::NODE_ENUM => 10,
+        astn::NodeKind::NODE_INTERFACE => 11,
+        _ => 0,
+    };
+}
+
+fn doc_sym_json(s: &feat::Sym, src: str, ls: &Vector<u32>, with_detail: bool) json::JSON {
+    let mut o = json::JSON::object();
+    o.emplace("name", json::JSON::str(&s.name));
+    if with_detail && s.detail.len() != 0 {
+        o.emplace("detail", json::JSON::str(&s.detail));
+    }
+    o.emplace("kind", json::JSON::integer(s.kind));
+    o.emplace("range", range_json(src, ls, s.start, s.end - s.start));
+    o.emplace("selectionRange", range_json(src, ls, s.sel_start, s.sel_end - s.sel_start));
+    return o;
 }

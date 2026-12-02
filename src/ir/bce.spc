@@ -300,42 +300,27 @@ pub(package) struct Bce {
 // `side` (1: the right operand) and the staying value `stay`.
 
 const fn stay_rel(op: u8, side: u32, stay: bool) u8 {
-    let lt = tt::TokenType::LessThan as u8;
-    let le = tt::TokenType::LessThanEqual as u8;
-    let gt = tt::TokenType::GreaterThan as u8;
-    let ge = tt::TokenType::GreaterThanEqual as u8;
-    let eq = tt::TokenType::EqualEqual as u8;
-    let ne = tt::TokenType::BangEqual as u8;
-    let mut o = op;
+    let mut o = op as tt::TokenType;
     if side == 1 {
-        o = if o == lt {
-            gt
-        } else if o == gt {
-            lt
-        } else if o == le {
-            ge
-        } else if o == ge {
-            le
-        } else {
-            o
-        };
+        o = (switch o {
+            tt::TokenType::LessThan => tt::TokenType::GreaterThan,
+            tt::TokenType::GreaterThan => tt::TokenType::LessThan,
+            tt::TokenType::LessThanEqual => tt::TokenType::GreaterThanEqual,
+            tt::TokenType::GreaterThanEqual => tt::TokenType::LessThanEqual,
+            _ => o,
+        });
     }
     if !stay {
-        o = if o == lt {
-            ge
-        } else if o == ge {
-            lt
-        } else if o == le {
-            gt
-        } else if o == gt {
-            le
-        } else if o == eq {
-            ne
-        } else {
-            eq
-        };
+        o = (switch o {
+            tt::TokenType::LessThan => tt::TokenType::GreaterThanEqual,
+            tt::TokenType::GreaterThanEqual => tt::TokenType::LessThan,
+            tt::TokenType::LessThanEqual => tt::TokenType::GreaterThan,
+            tt::TokenType::GreaterThan => tt::TokenType::LessThanEqual,
+            tt::TokenType::EqualEqual => tt::TokenType::BangEqual,
+            _ => tt::TokenType::EqualEqual,
+        });
     }
-    return o;
+    return o as u8;
 }
 
 // Do keys `a` and `b` name one value?
@@ -346,8 +331,8 @@ const fn same_key(a: &fx::VKey, b: &fx::VKey) bool {
     return a.is_local && b.is_local && a.l == b.l && a.v == b.v && a.off == b.off;
 }
 
-// The fact `ik < lk` (kind 0) or `ik <= lk` (kind 1) over two keys, with no length place.
-const fn key_fact(kind: u8, ik: &fx::VKey, lk: &fx::VKey) Fact {
+// The fact `ik < lk` (kind 0) or `ik <= lk` (kind 1) over two keys and an optional length place.
+const fn key_fact_lp(kind: u8, ik: &fx::VKey, lk: &fx::VKey, lp: &LenBind) Fact {
     return Fact {
         kind: kind,
         iconst: ik.is_const,
@@ -360,16 +345,41 @@ const fn key_fact(kind: u8, ik: &fx::VKey, lk: &fx::VKey) Fact {
         ln_v: lk.v,
         ln_off: lk.off,
         lc: lk.c,
-        lp_ok: false,
-        lp: 0,
-        lp_hg: 0,
-        lp_bg: 0,
-        lp_pg: 0,
-        lp_fg: 0,
-        lp_xv: ir::IR_NONE,
+        lp_ok: lp.ok,
+        lp: lp.pl,
+        lp_hg: lp.hg,
+        lp_bg: lp.bg,
+        lp_pg: lp.pg,
+        lp_fg: lp.fg,
+        lp_xv: lp.xv,
         lconst: lk.is_const && lk.c >= CMIN && lk.c <= CMAX,
         ip: ir::IR_NONE,
     };
+}
+
+const fn key_fact(kind: u8, ik: &fx::VKey, lk: &fx::VKey) Fact {
+    let lp = lenbind_none();
+    return key_fact_lp(kind, ik, lk, &lp);
+}
+
+// Push `(iop, lop, const(w))` to `b.oper_pool` and return the starting pool index.
+fn push_group_ops(b: &mut ir::CoreBody, iop: u32, lop: u32, w: i64, ut: TypeId) u32 {
+    b.constants.push(
+        ir::Constant {
+            kind: ir::CK_INT,
+            ty: ut,
+            val: w,
+            raw: tok::Span::empty(),
+            item: DefId { module: 0, node: NODE_NONE },
+        },
+    );
+    b.operands.push(ir::Operand { kind: ir::OP_CONST, data: b.constants.len() as u32 - 1, ty: ut });
+    let wop = b.operands.len() as u32 - 1;
+    let start = b.oper_pool.len() as u32;
+    b.oper_pool.push(iop);
+    b.oper_pool.push(lop);
+    b.oper_pool.push(wop);
+    return start;
 }
 
 const fn bool_target(b: &ir::CoreBody, t: &ir::Terminator, v: bool) u32 {
@@ -689,11 +699,7 @@ extend Bce {
             if f.iconst || f.il != l || f.iv != v {
                 continue;
             }
-            let strict: i64 = if f.kind == 0 {
-                1
-            } else {
-                0
-            };
+            let strict: i64 = pick(f.kind == 0, 1, 0);
             let mut c = CMAX + 1;
             if f.lconst {
                 c = f.lc - strict;
@@ -739,11 +745,7 @@ extend Bce {
         if hi > CMAX || !self.uns_ty(b, b.locals.at(ik.l as usize).ty) && self.lower_of(b, ik.l, ik.v) + ik.off < 0 {
             return false;
         }
-        let need: i64 = if le {
-            0
-        } else {
-            1
-        };
+        let need: i64 = pick(le, 0, 1);
         if lk.is_const {
             return hi + need <= lk.c;
         }
@@ -812,11 +814,7 @@ extend Bce {
                 continue;
             }
             // x + fo + fneed <= L + lo gives x + io + need <= L + lk.off when io - fo + need - fneed <= gap
-            let fneed: i64 = if f.kind == 0 {
-                1
-            } else {
-                0
-            };
+            let fneed: i64 = pick(f.kind == 0, 1, 0);
             if ik.off - f.ioff + need - fneed <= gap && self.sum_ok(b, f.il, f.iv, f.ioff) && (!f.ln_ok || self.sum_ok(
                 b,
                 f.ln_l,
@@ -949,11 +947,7 @@ extend Bce {
     /// `c < x`, `y < x` (an unsigned `y`) and the solved interval; CMIN when unknown.
     fn lower_of(self: &Self, b: &ir::CoreBody, l: u32, v: u32) i64 {
         let uns = self.uns_ty(b, b.locals.at(l as usize).ty);
-        let mut lo = if uns {
-            0i64
-        } else {
-            CMIN
-        };
+        let mut lo = pick(uns, 0i64, CMIN);
         // the length a read of it holds, which a fact can name by place
         let lpl = if self.fx.ver(l) == v {
             self.len_place_of(l)
@@ -970,11 +964,7 @@ extend Bce {
             )) {
                 continue;
             }
-            let strict: i64 = if f.kind == 0 {
-                1
-            } else {
-                0
-            };
+            let strict: i64 = pick(f.kind == 0, 1, 0);
             if f.iconst && f.ic >= 0 && f.ic <= CMAX {
                 lo = lo.max(f.ic + strict);
             } else if !f.iconst && f.ip == ir::IR_NONE && strict == 1 && f.ioff == 0 && self.uns_ty(
@@ -1066,16 +1056,8 @@ extend Bce {
     /// re-proof can prove it again.
     const fn fold_to(self: &Self, b: &mut ir::CoreBody, blk: u32, t: &mut ir::Terminator, dir: u32, st: &mut BceStats) {
         let tt9 = (b.switch_pool[t.sw_start as usize] & 0xFFFFFFFFu64) as u32;
-        let doomed = if dir == 1 {
-            t.t0
-        } else {
-            tt9
-        };
-        let survivor = if dir == 1 {
-            tt9
-        } else {
-            t.t0
-        };
+        let doomed = pick(dir == 1, t.t0, tt9);
+        let survivor = pick(dir == 1, tt9, t.t0);
         if !self.doomed_panic(doomed) {
             return;
         }
@@ -1123,11 +1105,7 @@ extend Bce {
             self.pvals.push(*p);
         }
         let none = fx::VKey { is_const: false, c: 0, is_local: false, l: ir::IR_NONE, v: 0, off: 0 };
-        let kind: u8 = if le {
-            1
-        } else {
-            0
-        };
+        let kind: u8 = pick(le, 1, 0);
         let mut f = key_fact(kind, &none, rk);
         f.ip = k;
         if rlp.ok && rk.off == 0 {
@@ -1241,30 +1219,7 @@ extend Bce {
             return;
         }
         // constant lengths become (const idx-vs-const len) proofs only; keep the value identity
-        self.push_fact(
-            Fact {
-                kind: kind,
-                iconst: ik.is_const,
-                ic: ik.c,
-                il: ik.l,
-                iv: ik.v,
-                ioff: ik.off,
-                ln_ok: lk.is_local,
-                ln_l: lk.l,
-                ln_v: lk.v,
-                ln_off: lk.off,
-                lc: lk.c,
-                lp_ok: lp.ok,
-                lp: lp.pl,
-                lp_hg: lp.hg,
-                lp_bg: lp.bg,
-                lp_pg: lp.pg,
-                lp_fg: lp.fg,
-                lp_xv: lp.xv,
-                lconst: lk.is_const && lk.c >= CMIN && lk.c <= CMAX,
-                ip: ir::IR_NONE,
-            },
-        );
+        self.push_fact(key_fact_lp(kind, &ik, &lk, &lp));
     }
 
     // ---- proofs --------------------------------------------------------------------------------
@@ -1993,11 +1948,7 @@ extend Bce {
                     ck = ka.c;
                 }
                 if basex != ir::IR_NONE {
-                    let side = if aside {
-                        rv2.a
-                    } else {
-                        rv2.b
-                    };
+                    let side = pick(aside, rv2.a, rv2.b);
                     let mut baseoff: i64 = 0;
                     if self.root_off(b, basex, side, &ik, &mut baseoff) {
                         bind_aff = true;
@@ -2056,21 +2007,7 @@ extend Bce {
         // rewrite this check to the group form: (index, len, width)
         let w = maxoff - ik.off + 1;
         let ut = b.rvalues.at(rid).target;
-        b.constants.push(
-            ir::Constant {
-                kind: ir::CK_INT,
-                ty: ut,
-                val: w,
-                raw: tok::Span::empty(),
-                item: DefId { module: 0, node: NODE_NONE },
-            },
-        );
-        b.operands.push(ir::Operand { kind: ir::OP_CONST, data: b.constants.len() as u32 - 1, ty: ut });
-        let wop = b.operands.len() as u32 - 1;
-        let start = b.oper_pool.len() as u32;
-        b.oper_pool.push(iop);
-        b.oper_pool.push(lop);
-        b.oper_pool.push(wop);
+        let start = push_group_ops(b, iop, lop, w, ut);
         b.rvalues[rid].a = start;
         b.rvalues[rid].b = 3;
         b.rvalues[rid].c = ir::IN_BOUNDS_GROUP;
@@ -2191,11 +2128,7 @@ extend Bce {
 
     // The source text of constant `c`: an inlined one spans the module its `item` names.
     const fn const_text(self: &Self, b: &ir::CoreBody, c: &ir::Constant) str {
-        let m = if c.item.node != NODE_NONE {
-            c.item.module
-        } else {
-            b.module
-        };
+        let m = pick(c.item.node != NODE_NONE, c.item.module, b.module);
         let src = unsafe (*self.fx.pkg).modules.at(m as usize).source.as_str();
         if c.raw.end < c.raw.start || c.raw.end as usize > src.len() {
             return "";
@@ -2731,22 +2664,7 @@ extend Bce {
         }
         // the comparison becomes IN_GROUP_FITS(index, len, width); true is the survivor
         let w = maxoff - ik.off + 1;
-        let ut = Ast::builtin(BuiltinType::BT_USIZE);
-        b.constants.push(
-            ir::Constant {
-                kind: ir::CK_INT,
-                ty: ut,
-                val: w,
-                raw: tok::Span::empty(),
-                item: DefId { module: 0, node: NODE_NONE },
-            },
-        );
-        b.operands.push(ir::Operand { kind: ir::OP_CONST, data: b.constants.len() as u32 - 1, ty: ut });
-        let wop = b.operands.len() as u32 - 1;
-        let start = b.oper_pool.len() as u32;
-        b.oper_pool.push(iop);
-        b.oper_pool.push(lop);
-        b.oper_pool.push(wop);
+        let start = push_group_ops(b, iop, lop, w, Ast::builtin(BuiltinType::BT_USIZE));
         let rid = b.statements.at(sid as usize).rvalue as usize;
         let tgt = b.rvalues.at(rid).target;
         b.rvalues[rid] = ir::rv(ir::RV_INTRINSIC, start, 3, ir::IN_GROUP_FITS, tgt);
@@ -2793,16 +2711,8 @@ extend Bce {
         // each predecessor's chain of one-predecessor blocks back to its side's first block
         let p0 = self.fx.plist[self.fx.pstart[j as usize] as usize];
         let p1 = self.fx.plist[self.fx.pstart[j as usize] as usize + 1];
-        let pt = if self.side_of(p0, tt9) {
-            p0
-        } else {
-            p1
-        };
-        let pf = if pt == p0 {
-            p1
-        } else {
-            p0
-        };
+        let pt = pick(self.side_of(p0, tt9), p0, p1);
+        let pf = pick(pt == p0, p1, p0);
         if !self.side_of(pt, tt9) || !self.side_of(pf, ft9) {
             return;
         }
@@ -3212,11 +3122,7 @@ extend Bce {
             if in_t == (self.fx.lmark[t.t0 as usize] == self.fx.lstamp) {
                 continue; // no edge leaves the loop, or none stays
             }
-            let stay = if in_t {
-                tt9
-            } else {
-                t.t0
-            };
+            let stay = pick(in_t, tt9, t.t0);
             let c = self.op_local(b, t.a);
             if c == ir::IR_NONE || self.fx.npred[stay as usize] != 1 || c as usize >= self.fx.def1.len() || self.fx.def1[c as usize] == ir::IR_NONE {
                 continue;
@@ -3226,16 +3132,8 @@ extend Bce {
                 continue;
             }
             for side in 0..2u32 {
-                let io = if side == 0 {
-                    rv.a
-                } else {
-                    rv.b
-                };
-                let yo = if side == 0 {
-                    rv.b
-                } else {
-                    rv.a
-                };
+                let io = pick(side == 0, rv.a, rv.b);
+                let yo = pick(side == 0, rv.b, rv.a);
                 self.iv_try(b, h, e, stay, stay_rel(rv.c, side, in_t), io, yo);
                 self.mid_try(b, e, stay, stay_rel(rv.c, side, in_t), self.fx.def1[c as usize], io, yo);
             }
@@ -3475,11 +3373,7 @@ extend Bce {
             let c = self.ivb[i];
             let lh = fx::VKey { is_const: false, c: 0, is_local: true, l: c.l, v: self.fx.ver(c.l), off: 0 };
             let nlp = self.len_place_of(c.nk.l);
-            let kind: u8 = if c.strict {
-                0
-            } else {
-                1
-            };
+            let kind: u8 = pick(c.strict, 0, 1);
             self.stmt_fact(kind, &lh, &c.nk, &nlp);
         }
         for i in 0..self.ivs.len() {
@@ -3489,11 +3383,7 @@ extend Bce {
                 if c.ek.is_local || c.ek.is_const && c.ek.c > 0 && c.ek.c <= CMAX {
                     self.push_fact(key_fact(1, &c.ek, &lh));
                 }
-                let kind: u8 = if c.after {
-                    0
-                } else {
-                    1
-                };
+                let kind: u8 = pick(c.after, 0, 1);
                 if c.up && c.yk.is_local {
                     self.push_fact(key_fact(kind, &lh, &c.yk));
                 } else if c.up && c.ylp.ok {
@@ -3619,34 +3509,7 @@ extend Bce {
         if self.in_facts.len() - st0 >= MAX_EDGE_FACTS || ik.is_const && rk.is_const {
             return;
         }
-        self.in_facts.push(
-            Fact {
-                kind: if le {
-                    1
-                } else {
-                    0
-                },
-                iconst: ik.is_const,
-                ic: ik.c,
-                il: ik.l,
-                iv: ik.v,
-                ioff: ik.off,
-                ln_ok: rk.is_local,
-                ln_l: rk.l,
-                ln_v: rk.v,
-                ln_off: rk.off,
-                lc: rk.c,
-                lp_ok: lp.ok,
-                lp: lp.pl,
-                lp_hg: lp.hg,
-                lp_bg: lp.bg,
-                lp_pg: lp.pg,
-                lp_fg: lp.fg,
-                lp_xv: lp.xv,
-                lconst: rk.is_const && rk.c >= CMIN && rk.c <= CMAX,
-                ip: ir::IR_NONE,
-            },
-        );
+        self.in_facts.push(key_fact_lp(le as u8, &ik, &rk, &lp));
     }
 
     /// The short-circuit join `j` of `a && b` (`pol` true; `a || b` with `pol` false) entered from
@@ -4199,16 +4062,8 @@ extend Bce {
             } else if is_cmp {
                 // canonical form: > and >= swap operands (a > b == b < a; a >= b == b <= a)
                 let swap = rv.c == tt::TokenType::GreaterThan as u8 || rv.c == tt::TokenType::GreaterThanEqual as u8;
-                let aop = if swap {
-                    rv.b
-                } else {
-                    rv.a
-                };
-                let bop = if swap {
-                    rv.a
-                } else {
-                    rv.b
-                };
+                let aop = pick(swap, rv.b, rv.a);
+                let bop = pick(swap, rv.a, rv.b);
                 ck = self.vkey(b, aop);
                 ck2 = self.vkey(b, bop);
                 cao = aop;
@@ -4306,11 +4161,7 @@ extend Bce {
                     bk1.l,
                     bk1.v,
                 ) >= 1);
-                let kind: u8 = if shrink {
-                    0
-                } else {
-                    1
-                };
+                let kind: u8 = pick(shrink, 0, 1);
                 self.stmt_fact(kind, &dk, &bk1, &blp1);
                 if rop == tt::TokenType::Ampersand as u8 {
                     self.stmt_fact(1, &dk, &bk2, &blp2);
@@ -4357,30 +4208,8 @@ extend Bce {
                     if ck.off == 0 {
                         lp = lp1;
                     }
-                    self.push_fact(
-                        Fact {
-                            kind: 1,
-                            iconst: false,
-                            ic: 0,
-                            il: dest,
-                            iv: dv,
-                            ioff: 0,
-                            ln_ok: true,
-                            ln_l: ck.l,
-                            ln_v: ck.v,
-                            ln_off: ck.off,
-                            lc: 0,
-                            lp_ok: lp.ok,
-                            lp: lp.pl,
-                            lp_hg: lp.hg,
-                            lp_bg: lp.bg,
-                            lp_pg: lp.pg,
-                            lp_fg: lp.fg,
-                            lp_xv: lp.xv,
-                            lconst: false,
-                            ip: ir::IR_NONE,
-                        },
-                    );
+                    let dk = fx::VKey { is_const: false, c: 0, is_local: true, l: dest, v: dv, off: 0 };
+                    self.push_fact(key_fact_lp(1, &dk, &ck, &lp));
                 }
             }
         } else if rv.kind == ir::RV_USE {
@@ -4553,11 +4382,7 @@ pub(package) fn run(b: &mut ir::CoreBody, pkg: *const loader::Package, z: &mut B
                         // A strict comparison an element check's proof shows (the aligned strides, the
                         // solved intervals): `a < b`, or for `a <= b` its negation `b < a`.
                         let mut why: u8 = 0;
-                        z.glp = if cb.le {
-                            cb.a_lp
-                        } else {
-                            cb.b_lp
-                        };
+                        z.glp = pick(cb.le, cb.a_lp, cb.b_lp);
                         if !cb.le && z.prove_elem(b, cb.ao, cb.bo, &mut why) {
                             dir = 1;
                         } else if cb.le && z.prove_elem(b, cb.bo, cb.ao, &mut why) {
@@ -4608,11 +4433,7 @@ pub(package) fn run(b: &mut ir::CoreBody, pkg: *const loader::Package, z: &mut B
                     };
                     let mut why: u8 = 0;
                     if !ok9 && cb.ao != ir::IR_NONE {
-                        z.glp = if cb.le {
-                            cb.a_lp
-                        } else {
-                            cb.b_lp
-                        };
+                        z.glp = pick(cb.le, cb.a_lp, cb.b_lp);
                         ok9 = if t.args_len == 1 {
                             !cb.le && z.prove_elem(b, cb.ao, cb.bo, &mut why)
                         } else {

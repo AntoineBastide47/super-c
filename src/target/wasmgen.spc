@@ -952,9 +952,6 @@ extend Gen {
                 need = self.call_bytes(t);
             } else if t.op == O_MULO && t.ty == T_I64 {
                 need = 16;
-            } else if t.op == O_VOP && !(self.simd && self.vop_form(t)) {
-                // A 64-bit lane product's high word (compiler-rt) or a halving reduction's copy.
-                need = 64;
             } else if t.op == O_JMP || t.op == O_BR || t.op == O_SWITCH {
                 // An edge passing several memory values goes through the area.
                 b.succ_edges(t, &mut self.succ);
@@ -1104,12 +1101,6 @@ const fn fcmp_op(c: u16) u8 {
     } else {
         w::F32_GE
     };
-}
-
-// The i64 comparison of SIMD comparison `c` (`SIMD_CMP_EQ` .. `SIMD_CMP_GE`), signed when `sg`.
-const fn int_cmp64(c: u8, sg: bool) u8 {
-    let k = (c - core::SIMD_CMP_EQ) as usize;
-    return CMP_OPS[ast::pick(k >= 2 && !sg, k + 4, k)] + (w::I64_EQ - w::I32_EQ);
 }
 
 // A walk over the cuts of `Gen::stack_values` in code order: the next cut, the bytes the ones before it cut.
@@ -3372,34 +3363,15 @@ extend Gen {
             self.put(i);
             return true;
         }
-        let d = to == T_F64;
-        let fd = from == T_F64;
+        let name = pl::rt128_conv(op, from, to);
         if op == O_SITOFP || op == O_UITOFP {
-            let name = if op == O_SITOFP && d {
-                "__floattidf"
-            } else if op == O_SITOFP {
-                "__floattisf"
-            } else if d {
-                "__floatuntidf"
-            } else {
-                "__floatuntisf"
-            };
             self.mword(t.a, 0);
             self.mword(t.a, 1);
-            let rt = ast::pick(d, w::F64, w::F32);
+            let rt = ast::pick(to == T_F64, w::F64, w::F32);
             self.call_rt(name, [w::I64, w::I64], [rt]);
             self.put(i);
             return true;
         }
-        let name = if op == O_FPTOSI && fd {
-            "__fixdfti"
-        } else if op == O_FPTOSI {
-            "__fixsfti"
-        } else if fd {
-            "__fixunsdfti"
-        } else {
-            "__fixunssfti"
-        };
         let h = self.home[i as usize];
         self.c.local(w::LOCAL_GET, self.fp);
         if h != NONE && h != 0 {
@@ -3407,7 +3379,7 @@ extend Gen {
             self.c.op(w::I32_ADD);
         }
         self.get(t.a);
-        let ft = ast::pick(fd, w::F64, w::F32);
+        let ft = ast::pick(from == T_F64, w::F64, w::F32);
         self.call_rt(name, [w::I32, ft], []);
         return true;
     }
@@ -3420,17 +3392,7 @@ extend Gen {
             return true;
         }
         if op == O_MUL || op >= O_SDIV && op <= O_UREM {
-            let name = if op == O_MUL {
-                "__multi3"
-            } else if op == O_SDIV {
-                "__divti3"
-            } else if op == O_UDIV {
-                "__udivti3"
-            } else if op == O_SREM {
-                "__modti3"
-            } else {
-                "__umodti3"
-            };
+            let name = pl::rt128_arith(op);
             self.c.local(w::LOCAL_GET, self.fp);
             self.c.i32_const(h as i32);
             self.c.op(w::I32_ADD);
@@ -5254,61 +5216,6 @@ extend Gen {
         }
     }
 
-    // `mk` |= the i32 condition on the stack << `k`.
-    fn mask_bit(self: &mut Self, mk: u32, k: u32) {
-        self.c.op(w::I64_EXTEND_I32_U);
-        if k != 0 {
-            self.c.i64_const(k);
-            self.c.op(w::I64_SHL);
-        }
-        self.c.local(w::LOCAL_GET, mk);
-        self.c.op(w::I64_OR);
-        self.c.local(w::LOCAL_SET, mk);
-    }
-
-    // Instruction `i`'s mask result from i64 local `mk`.
-    fn put_mask(self: &mut Self, i: u32, mk: u32) {
-        self.c.local(w::LOCAL_GET, mk);
-        if wa::wtype(self.b().insts[i as usize].ty) == w::I32 {
-            self.c.op(w::I32_WRAP_I64);
-        }
-        self.put(i);
-    }
-
-    // `l` = (i32 condition on the stack) ? `a` : `b`, i64 locals.
-    fn sel64(self: &mut Self, l: u32, a: u32, b: u32) {
-        let c = self.tmp(w::I32);
-        self.c.local(w::LOCAL_SET, c);
-        self.c.local(w::LOCAL_GET, a);
-        self.c.local(w::LOCAL_GET, b);
-        self.c.local(w::LOCAL_GET, c);
-        self.c.op(w::SELECT);
-        self.c.local(w::LOCAL_SET, l);
-    }
-
-    // Push `x` << (64 - `lb`) >> (64 - `lb`), arithmetic: the low `lb` bits sign-extended.
-    fn sext_bits(self: &mut Self, x: u32, lb: u32) {
-        self.c.local(w::LOCAL_GET, x);
-        if lb < 64 {
-            self.c.i64_const(64 - lb);
-            self.c.op(w::I64_SHL);
-            self.c.i64_const(64 - lb);
-            self.c.op(w::I64_SHR_S);
-        }
-    }
-
-    // The panic of lane `k` with the message of vector rule `c` when the i32 condition on the stack holds.
-    fn lane_trap_if(self: &mut Self, k: u32, msg: str) {
-        self.open_if();
-        self.c.op(w::BLOCK_EMPTY);
-        self.c.i64_const(k);
-        let m = self.cstr(msg);
-        self.data_addr(m, 0);
-        self.call_rt("__sc_lane_panic", [w::I64, w::I32], []);
-        self.c.op(w::UNREACHABLE);
-        self.c.op(w::END);
-    }
-
     fn vector(self: &mut Self, i: u32, t: Inst) bool {
         let op = t.op;
         if self.simd && op != O_VOP && self.vform(t) {
@@ -5318,7 +5225,7 @@ extend Gen {
             if self.simd && self.vop_form(t) {
                 return self.vop_reg(i, t);
             }
-            return self.vop(i, t);
+            return self.refuse("an unlowered vector operation");
         }
         if op == O_SPLAT {
             // The scalar in a local, stored to each lane.
@@ -5491,13 +5398,6 @@ extend Gen {
             }
             return true;
         }
-        if op >= O_SEXT && op <= O_UITOFP {
-            let fl = lane_type(self.vt(t.a));
-            let tl = lane_type(t.ty);
-            let fs = op == O_SEXT || op == O_SITOFP;
-            self.vec_conv(i, t.a, fl, fs, tl, op == O_FPTOSI, t.aux == CV_UNCHECKED);
-            return true;
-        }
         return self.refuse("a vector instruction the verifier rejects");
     }
 
@@ -5574,1861 +5474,6 @@ extend Gen {
             }
             self.c.local(w::LOCAL_SET, x);
             self.st_lane(x, d, k, lt, false);
-        }
-    }
-
-    // A lane-wise conversion of vector `v` (lanes of `fl`, signed `fs`) to the lanes of `tl` (signed `ts`)
-    // into instruction `i`'s home; a float to an integer saturates unless `unchecked`.
-    fn vec_conv(self: &mut Self, i: u32, v: Value, fl: u8, fs: bool, tl: u8, ts: bool, unchecked: bool) {
-        let n = lanes(self.vt(v));
-        let d = self.vdef(i);
-        let x = self.tmp(w::I64);
-        let fa = if is_float(fl) {
-            self.tmp(ast::pick(fl == T_F64, w::F64, w::F32))
-        } else {
-            NONE
-        };
-        let fr = if is_float(tl) {
-            self.tmp(ast::pick(tl == T_F64, w::F64, w::F32))
-        } else {
-            NONE
-        };
-        for k in 0..n {
-            if is_float(fl) && is_float(tl) {
-                self.ld_lane(v, k, fl, false, false);
-                if fl != tl {
-                    self.c.op(ast::pick(tl == T_F64, w::F64_PROMOTE_F32, w::F32_DEMOTE_F64));
-                }
-                self.c.local(w::LOCAL_SET, fr);
-                self.st_lane(fr, d, k, tl, false);
-            } else if is_float(tl) {
-                self.ld_lane(v, k, fl, fs, false);
-                let base = ast::pick(tl == T_F64, w::F64_CONVERT_I64_S, w::F32_CONVERT_I64_S);
-                self.c.op(base + ast::pick(fs, 0u8, 1));
-                self.c.local(w::LOCAL_SET, fr);
-                self.st_lane(fr, d, k, tl, false);
-            } else if is_float(fl) {
-                self.ld_lane_to(fa, v, k, fl, false, false);
-                self.trunc_sat(fa, fl == T_F64, tl, ts, unchecked);
-                if tl != T_I64 {
-                    self.c.op(w::I64_EXTEND_I32_U);
-                }
-                self.c.local(w::LOCAL_SET, x);
-                self.st_lane(x, d, k, tl, false);
-            } else {
-                self.ld_lane_to(x, v, k, fl, fs, false);
-                self.st_lane(x, d, k, tl, false);
-            }
-        }
-    }
-
-    // A portable vector operation (`O_VOP`).
-    fn vop(self: &mut Self, i: u32, t: Inst) bool {
-        let code = (t.aux & VOP_CODE) as u32;
-        let sg = (t.aux & VOP_SIGNED) != 0;
-        let dsg = (t.aux & VOP_DSIGNED) != 0;
-        let mut ops: [Value; 4] = [VNONE, VNONE, VNONE, VNONE];
-        let mut tys: [u8; 4] = [T_NONE, T_NONE, T_NONE, T_NONE];
-        let na = ast::pick(t.b < 4, t.b, 4u32);
-        for k in 0..na {
-            let v = self.b().pool[(t.a + k) as usize];
-            unsafe ops[k as usize] = v;
-            unsafe tys[k as usize] = self.vt(v);
-        }
-        if code == core::OP_CAST {
-            let fl = lane_type(tys[0]);
-            let tl = lane_type(t.ty);
-            // An integer widens by its source's sign; every other integer change keeps the low bits.
-            let ext = is_float(fl) || is_float(tl) || type_bits(fl, 4) < type_bits(tl, 4) && sg;
-            self.vec_conv(i, ops[0], fl, sg && ext, tl, dsg, (t.aux & VOP_UNCHECKED) != 0);
-            return true;
-        }
-        if code == core::OP_REM {
-            self.vec_fmod(i, ops[0], ops[1]);
-            return true;
-        }
-        if code == core::OP_SHL_SCALAR || code == core::OP_SHR_SCALAR {
-            let lt = lane_type(tys[0]);
-            let lb = type_bits(lt, 4);
-            let d = self.vdef(i);
-            let cnt = self.tmp(w::I64);
-            let x = self.tmp(w::I64);
-            self.get64(ops[1]);
-            self.c.i64_const(lb - 1);
-            self.c.op(w::I64_AND);
-            self.c.local(w::LOCAL_SET, cnt);
-            let sop = if code == core::OP_SHL_SCALAR {
-                w::I64_SHL
-            } else {
-                ast::pick(sg, w::I64_SHR_S, w::I64_SHR_U)
-            };
-            for k in 0..lanes(tys[0]) {
-                self.ld_lane(ops[0], k, lt, sg, false);
-                self.c.local(w::LOCAL_GET, cnt);
-                self.c.op(sop);
-                self.c.local(w::LOCAL_SET, x);
-                self.st_lane(x, d, k, lt, false);
-            }
-            return true;
-        }
-        if code < core::OP_SIMD || code >= core::OP_CMP_LANES {
-            return self.refuse("a vector operation the verifier rejects");
-        }
-        let c = (code - core::OP_SIMD) as u8;
-        let rule = core::simd_op(c).rule;
-        if rule == core::SR_LOAD || rule == core::SR_STORE {
-            self.vmem(i, t, c, &ops, &tys);
-            return true;
-        }
-        if rule == core::SR_MLOAD || rule == core::SR_MSTORE {
-            self.vmem_masked(i, t, c, &ops, &tys);
-            return true;
-        }
-        if rule == core::SR_REDUCE || rule == core::SR_DOT {
-            self.vreduce(i, t, c, sg, &ops, &tys);
-            return true;
-        }
-        if rule == core::SR_INDEX || rule == core::SR_RT_INDEX || rule == core::SR_MASKED {
-            self.vrearrange(i, t, c, &ops, &tys);
-            return true;
-        }
-        self.vlanes(i, t, c, sg, dsg, &ops, &tys);
-        return true;
-    }
-
-    // Float vectors `x` % `y` lane by lane through C's `fmod` (`fmodf`).
-    fn vec_fmod(self: &mut Self, i: u32, x: Value, y: Value) {
-        let lt = lane_type(self.vt(x));
-        let ft = ast::pick(lt == T_F64, w::F64, w::F32);
-        let d = self.vdef(i);
-        let fa = self.tmp(ft);
-        for k in 0..lanes(self.vt(x)) {
-            self.ld_lane(x, k, lt, false, false);
-            self.ld_lane(y, k, lt, false, false);
-            if lt == T_F64 {
-                self.call_rt("fmod", [w::F64, w::F64], [w::F64]);
-            } else {
-                self.call_rt("fmodf", [w::F32, w::F32], [w::F32]);
-            }
-            self.c.local(w::LOCAL_SET, fa);
-            self.st_lane(fa, d, k, lt, false);
-        }
-    }
-
-    // The lane rules (`core::SR_VEC`, masks, `choose`, lane changes, casts of bits, halves).
-    fn vlanes(self: &mut Self, i: u32, t: Inst, c: u8, sg: bool, dsg: bool, ops: &[Value; 4], tys: &[u8; 4]) {
-        let rule = core::simd_op(c).rule;
-        let vt = if rule == core::SR_CHOOSE {
-            tys[1]
-        } else if rule == core::SR_ANY {
-            t.ty
-        } else {
-            tys[0]
-        };
-        let lt = lane_type(vt);
-        let eb = type_bytes(lt, 4);
-        let lb = eb * 8;
-        let n = lanes(vt);
-        let nb = n * eb;
-        let fl = is_float(lt);
-        if rule == core::SR_BITCAST || rule == core::SR_HALF || rule == core::SR_CONCAT {
-            let d = self.vdef(i);
-            let rb = type_bytes(t.ty, 4);
-            let h0 = self.mhome(ops[0]);
-            if rule == core::SR_CONCAT {
-                let h1 = self.mhome(ops[1]);
-                self.copy_mem(self.fp, d, self.fp, h0, nb);
-                self.copy_mem(self.fp, d + nb, self.fp, h1, nb);
-            } else if c == core::SIMD_HIGH_HALF {
-                self.copy_mem(self.fp, d, self.fp, h0 + rb, rb);
-            } else {
-                self.copy_mem(self.fp, d, self.fp, h0, rb);
-            }
-            return;
-        }
-        let mask = rule == core::SR_MASK || rule == core::SR_CHANGED;
-        if !mask && rule == core::SR_VEC && !fl && !sg && (c == core::SIMD_ABS || c == core::SIMD_WRAP_ABS) {
-            // The absolute value of an unsigned lane is the lane.
-            let d = self.vdef(i);
-            let h0 = self.mhome(ops[0]);
-            self.copy_mem(self.fp, d, self.fp, h0, nb);
-            return;
-        }
-        let rlt = if mask || !is_vec(t.ty) {
-            lt
-        } else {
-            lane_type(t.ty)
-        };
-        let mut mk = NONE;
-        let mut d: u32 = 0;
-        if mask {
-            mk = self.tmp(w::I64);
-            self.c.i64_const(0);
-            self.c.local(w::LOCAL_SET, mk);
-        } else {
-            d = self.vdef(i);
-        }
-        // Operand 1 as one scalar for every lane.
-        let scalar1 = rule != core::SR_CHOOSE && tys[1] != T_NONE && !is_vec(tys[1]);
-        let x = self.tmp(w::I64);
-        let y = self.tmp(w::I64);
-        let z = self.tmp(w::I64);
-        let fr = self.tmp(w::I32);
-        if scalar1 {
-            self.get64(ops[1]);
-            self.c.local(w::LOCAL_SET, y);
-            if sg && type_bits(tys[1], 4) < 64 {
-                self.sext_bits(y, type_bits(tys[1], 4));
-                self.c.local(w::LOCAL_SET, y);
-            }
-        }
-        let cm = if rule == core::SR_CHOOSE {
-            self.tmp(w::I64)
-        } else {
-            NONE
-        };
-        if cm != NONE {
-            self.get64(ops[0]);
-            self.c.local(w::LOCAL_SET, cm);
-        }
-        let trap_msg = core::lane_trap_msg(core::RV_SIMD, c, false);
-        let traps = !fl && sg && c == core::SIMD_ABS || c == core::SIMD_NARROW_CHECKED;
-        // Bit operations read the lane's bits.
-        let bitop = c >= core::SIMD_CLZ && c <= core::SIMD_BSWAP;
-        let ft = ast::pick(lt == T_F64, w::F64, w::F32);
-        let (fa, fb, fc) = if fl {
-            (self.tmp(ft), self.tmp(ft), self.tmp(ft))
-        } else {
-            (NONE, NONE, NONE)
-        };
-        for k in 0..n {
-            if c == core::SIMD_IOTA {
-                if fl {
-                    if lt == T_F64 {
-                        self.c.f64_const(fl::f64_bits(k as f64));
-                    } else {
-                        self.c.f32_const(fl::f32_bits(k as f32));
-                    }
-                    self.c.local(w::LOCAL_SET, fa);
-                    self.st_lane(fa, d, k, lt, false);
-                } else {
-                    self.c.i64_const(k);
-                    self.c.local(w::LOCAL_SET, x);
-                    self.st_lane(x, d, k, lt, false);
-                }
-                continue;
-            }
-            if rule == core::SR_CHOOSE {
-                self.ld_lane_to(x, ops[1], k, lt, false, true);
-                self.ld_lane_to(y, ops[2], k, lt, false, true);
-                self.c.local(w::LOCAL_GET, cm);
-                self.c.i64_const((1u64 << k as u64) as i64);
-                self.c.op(w::I64_AND);
-                self.c.i64_const(0);
-                self.c.op(w::I64_NE);
-                self.sel64(x, x, y);
-                self.st_lane(x, d, k, lt, true);
-                continue;
-            }
-            if c == core::SIMD_CAST_CHANGED {
-                self.lane_changed(mk, k, ops, tys, sg, dsg, x, z, fr);
-                continue;
-            }
-            if fl {
-                self.float_rule(c, k, ops, lt, mk, d, x, y, fa, fb, fc);
-                continue;
-            }
-            self.ld_lane_to(x, ops[0], k, lt, sg && !bitop, false);
-            if !scalar1 && tys[1] != T_NONE {
-                self.ld_lane_to(y, ops[1], k, lane_type(tys[1]), sg && !bitop, false);
-            }
-            if c >= core::SIMD_CMP_EQ && c <= core::SIMD_CMP_GE {
-                self.c.local(w::LOCAL_GET, x);
-                self.c.local(w::LOCAL_GET, y);
-                self.c.op(int_cmp64(c, sg));
-                self.mask_bit(mk, k);
-                continue;
-            }
-            if c >= core::SIMD_OVF_ADD && c <= core::SIMD_OVF_MUL {
-                self.ovf_lane(c, lb, sg, x, y, z);
-                self.mask_bit(mk, k);
-                continue;
-            }
-            if traps {
-                self.c.i32_const(0);
-                self.c.local(w::LOCAL_SET, fr);
-            }
-            self.int_rule(c, lb, sg, rlt, dsg, x, y, z, fr);
-            if traps {
-                self.c.local(w::LOCAL_GET, fr);
-                self.lane_trap_if(k, trap_msg);
-            }
-            self.st_lane(x, d, k, rlt, false);
-        }
-        if mask {
-            self.put_mask(i, mk);
-        }
-    }
-
-    // The overflow test of lane rule `c` (OVF_ADD .. OVF_MUL, and the SAT forms) of `lb`-bit lanes
-    // (signed `sg`, extended to 64 bits in `x` and `y`): pushes 1 when the exact result does not fit the
-    // lane; `x` keeps the wrapped result.
-    fn ovf_lane(self: &mut Self, c: u8, lb: u32, sg: bool, x: u32, y: u32, z: u32) {
-        let add = c == core::SIMD_OVF_ADD || c == core::SIMD_SAT_ADD;
-        let sub = c == core::SIMD_OVF_SUB || c == core::SIMD_SAT_SUB;
-        if lb == 64 && !add && !sub {
-            self.mul_hi(x, y, sg);
-            return;
-        }
-        self.c.local(w::LOCAL_GET, x);
-        self.c.local(w::LOCAL_GET, y);
-        self.c.op(
-            if add {
-                w::I64_ADD
-            } else if sub {
-                w::I64_SUB
-            } else {
-                w::I64_MUL
-            },
-        );
-        self.c.local(w::LOCAL_SET, z);
-        if lb == 64 {
-            if sg {
-                // add: (x ^ r) & (y ^ r) < 0; sub: (x ^ y) & (x ^ r) < 0.
-                self.c.local(w::LOCAL_GET, x);
-                self.c.local(w::LOCAL_GET, ast::pick(add, z, y));
-                self.c.op(w::I64_XOR);
-                self.c.local(w::LOCAL_GET, ast::pick(add, y, x));
-                self.c.local(w::LOCAL_GET, z);
-                self.c.op(w::I64_XOR);
-                self.c.op(w::I64_AND);
-                self.c.i64_const(0);
-                self.c.op(w::I64_LT_S);
-            } else if add {
-                self.c.local(w::LOCAL_GET, z);
-                self.c.local(w::LOCAL_GET, x);
-                self.c.op(w::I64_LT_U);
-            } else {
-                self.c.local(w::LOCAL_GET, x);
-                self.c.local(w::LOCAL_GET, y);
-                self.c.op(w::I64_LT_U);
-            }
-        } else if sg {
-            // The exact result against its lane's extension.
-            self.sext_bits(z, lb);
-            self.c.local(w::LOCAL_GET, z);
-            self.c.op(w::I64_NE);
-        } else {
-            self.c.local(w::LOCAL_GET, z);
-            self.c.i64_const(lb);
-            self.c.op(w::I64_SHR_U);
-            self.c.i64_const(0);
-            self.c.op(w::I64_NE);
-        }
-        self.c.local(w::LOCAL_GET, z);
-        self.c.local(w::LOCAL_SET, x);
-    }
-
-    // The 64-bit product `x` * `y` (signed `sg`) into `x`, and 1 pushed when it does not fit 64 bits:
-    // compiler-rt's `__mulodi4`, or the high word of `__multi3` (the call area's first 16 bytes).
-    fn mul_hi(self: &mut Self, x: u32, y: u32, sg: bool) {
-        if sg {
-            self.c.local(w::LOCAL_GET, x);
-            self.c.local(w::LOCAL_GET, y);
-            self.c.local(w::LOCAL_GET, self.fp);
-            self.call_rt("__mulodi4", [w::I64, w::I64, w::I32], [w::I64]);
-            self.c.local(w::LOCAL_SET, x);
-            self.c.local(w::LOCAL_GET, self.fp);
-            self.load_op(T_I32, 0);
-            self.c.i32_const(0);
-            self.c.op(w::I32_NE);
-            return;
-        }
-        self.c.local(w::LOCAL_GET, self.fp);
-        self.c.local(w::LOCAL_GET, x);
-        self.c.i64_const(0);
-        self.c.local(w::LOCAL_GET, y);
-        self.c.i64_const(0);
-        self.call_rt("__multi3", [w::I32, w::I64, w::I64, w::I64, w::I64], []);
-        self.c.local(w::LOCAL_GET, self.fp);
-        self.load_op(T_I64, 0);
-        self.c.local(w::LOCAL_SET, x);
-        self.c.local(w::LOCAL_GET, self.fp);
-        self.load_op(T_I64, 8);
-        self.c.i64_const(0);
-        self.c.op(w::I64_NE);
-    }
-
-    // Integer lane rule `c` on `x` (and `y`) of `lb`-bit lanes (signed `sg`, extended to 64 bits; a bit
-    // operation's zero-extended): the result lane (of `rlt`, signed `rsg`) in `x`; a lane that traps sets
-    // `fr`.
-    fn int_rule(self: &mut Self, c: u8, lb: u32, sg: bool, rlt: u8, rsg: bool, x: u32, y: u32, z: u32, fr: u32) {
-        let lt_op = ast::pick(sg, w::I64_LT_S, w::I64_LT_U);
-        if c == core::SIMD_WRAP_ADD || c == core::SIMD_WRAP_SUB || c == core::SIMD_WRAP_MUL {
-            self.c.local(w::LOCAL_GET, x);
-            self.c.local(w::LOCAL_GET, y);
-            self.c.op(
-                if c == core::SIMD_WRAP_ADD {
-                    w::I64_ADD
-                } else if c == core::SIMD_WRAP_SUB {
-                    w::I64_SUB
-                } else {
-                    w::I64_MUL
-                },
-            );
-            self.c.local(w::LOCAL_SET, x);
-        } else if c == core::SIMD_WRAP_NEG {
-            self.c.i64_const(0);
-            self.c.local(w::LOCAL_GET, x);
-            self.c.op(w::I64_SUB);
-            self.c.local(w::LOCAL_SET, x);
-        } else if c == core::SIMD_WRAP_SHL || c == core::SIMD_WRAP_SHR {
-            self.c.local(w::LOCAL_GET, x);
-            self.c.local(w::LOCAL_GET, y);
-            self.c.i64_const(lb - 1);
-            self.c.op(w::I64_AND);
-            self.c.op(
-                if c == core::SIMD_WRAP_SHL {
-                    w::I64_SHL
-                } else {
-                    ast::pick(sg, w::I64_SHR_S, w::I64_SHR_U)
-                },
-            );
-            self.c.local(w::LOCAL_SET, x);
-        } else if c == core::SIMD_SAT_ADD || c == core::SIMD_SAT_SUB {
-            let add = c == core::SIMD_SAT_ADD;
-            // The limit: a signed overflow goes the way of the operand's sign, an unsigned one up for a sum.
-            let max = if sg {
-                (1u64 << (lb - 1) as u64) - 1
-            } else {
-                trunc_to(~0u64, lb)
-            };
-            let min = if sg {
-                (1u64 << (lb - 1) as u64).wrapping_neg()
-            } else {
-                0u64
-            };
-            let ov = self.tmp(w::I32);
-            self.ovf_lane(c, lb, sg, x, y, z);
-            self.c.local(w::LOCAL_SET, ov);
-            if sg {
-                self.c.i64_const(ast::pick(add, min, max) as i64);
-                self.c.i64_const(ast::pick(add, max, min) as i64);
-                self.c.local(w::LOCAL_GET, y);
-                self.c.i64_const(0);
-                self.c.op(w::I64_LT_S);
-                self.c.op(w::SELECT);
-            } else {
-                self.c.i64_const(ast::pick(add, max, min) as i64);
-            }
-            self.c.local(w::LOCAL_SET, z);
-            self.c.local(w::LOCAL_GET, ov);
-            self.sel64(x, z, x);
-        } else if c == core::SIMD_MIN || c == core::SIMD_MAX {
-            self.c.local(w::LOCAL_GET, x);
-            self.c.local(w::LOCAL_GET, y);
-            self.c.op(lt_op);
-            if c == core::SIMD_MIN {
-                self.sel64(x, x, y);
-            } else {
-                self.sel64(x, y, x);
-            }
-        } else if c == core::SIMD_ABS || c == core::SIMD_WRAP_ABS {
-            if c == core::SIMD_ABS {
-                // The lowest value has no absolute value in its lane.
-                self.c.local(w::LOCAL_GET, x);
-                self.c.i64_const((1u64 << (lb - 1) as u64).wrapping_neg() as i64);
-                self.c.op(w::I64_EQ);
-                self.c.local(w::LOCAL_GET, fr);
-                self.c.op(w::I32_OR);
-                self.c.local(w::LOCAL_SET, fr);
-            }
-            self.c.i64_const(0);
-            self.c.local(w::LOCAL_GET, x);
-            self.c.op(w::I64_SUB);
-            self.c.local(w::LOCAL_SET, z);
-            self.c.local(w::LOCAL_GET, x);
-            self.c.i64_const(0);
-            self.c.op(w::I64_LT_S);
-            self.sel64(x, z, x);
-        } else if c == core::SIMD_ABS_DIFF {
-            self.c.local(w::LOCAL_GET, x);
-            self.c.local(w::LOCAL_GET, y);
-            self.c.op(w::I64_SUB);
-            self.c.local(w::LOCAL_GET, y);
-            self.c.local(w::LOCAL_GET, x);
-            self.c.op(w::I64_SUB);
-            self.c.local(w::LOCAL_GET, y);
-            self.c.local(w::LOCAL_GET, x);
-            self.c.op(lt_op);
-            self.c.op(w::SELECT);
-            self.c.local(w::LOCAL_SET, x);
-        } else if c == core::SIMD_CLZ {
-            self.c.local(w::LOCAL_GET, x);
-            self.c.op(w::I64_CLZ);
-            if lb < 64 {
-                self.c.i64_const(64 - lb);
-                self.c.op(w::I64_SUB);
-            }
-            self.c.local(w::LOCAL_SET, x);
-        } else if c == core::SIMD_CTZ {
-            self.c.local(w::LOCAL_GET, x);
-            if lb < 64 {
-                self.c.i64_const((1u64 << lb as u64) as i64);
-                self.c.op(w::I64_OR);
-            }
-            self.c.op(w::I64_CTZ);
-            self.c.local(w::LOCAL_SET, x);
-        } else if c == core::SIMD_POPCNT {
-            self.c.local(w::LOCAL_GET, x);
-            self.c.op(w::I64_POPCNT);
-            self.c.local(w::LOCAL_SET, x);
-        } else if c == core::SIMD_ROTL || c == core::SIMD_ROTR {
-            // (u << k | u >> (lb - k) % lb), or the reverse: the store keeps the lane's bits.
-            self.c.local(w::LOCAL_GET, y);
-            self.c.i64_const(lb - 1);
-            self.c.op(w::I64_AND);
-            self.c.local(w::LOCAL_SET, y);
-            self.c.i64_const(0);
-            self.c.local(w::LOCAL_GET, y);
-            self.c.op(w::I64_SUB);
-            self.c.i64_const(lb - 1);
-            self.c.op(w::I64_AND);
-            self.c.local(w::LOCAL_SET, z);
-            let (s0, s1) = if c == core::SIMD_ROTL {
-                (w::I64_SHL, w::I64_SHR_U)
-            } else {
-                (w::I64_SHR_U, w::I64_SHL)
-            };
-            self.c.local(w::LOCAL_GET, x);
-            self.c.local(w::LOCAL_GET, y);
-            self.c.op(s0);
-            self.c.local(w::LOCAL_GET, x);
-            self.c.local(w::LOCAL_GET, z);
-            self.c.op(s1);
-            self.c.op(w::I64_OR);
-            self.c.local(w::LOCAL_SET, x);
-        } else if c == core::SIMD_BITREV {
-            self.bit_reverse(x, z);
-            if lb < 64 {
-                self.c.local(w::LOCAL_GET, x);
-                self.c.i64_const(64 - lb);
-                self.c.op(w::I64_SHR_U);
-                self.c.local(w::LOCAL_SET, x);
-            }
-        } else if c == core::SIMD_BSWAP {
-            if lb > 8 {
-                // Byte j of the lane to byte lb / 8 - 1 - j.
-                let nbytes = lb / 8;
-                self.c.i64_const(0);
-                for j in 0..nbytes {
-                    self.c.local(w::LOCAL_GET, x);
-                    if j != 0 {
-                        self.c.i64_const(8 * j);
-                        self.c.op(w::I64_SHR_U);
-                    }
-                    self.c.i64_const(0xFF);
-                    self.c.op(w::I64_AND);
-                    let to = 8 * (nbytes - 1 - j);
-                    if to != 0 {
-                        self.c.i64_const(to);
-                        self.c.op(w::I64_SHL);
-                    }
-                    self.c.op(w::I64_OR);
-                }
-                self.c.local(w::LOCAL_SET, x);
-            }
-        } else if c == core::SIMD_NARROW_CHECKED || c == core::SIMD_NARROW_SAT {
-            self.narrow_lane(c == core::SIMD_NARROW_SAT, lb, sg, type_bits(rlt, 4), rsg, x, z, fr);
-        }
-    }
-
-    // `x` = its 64 bits reversed (`z` a temporary): adjacent bits, pairs, nibbles, bytes, halves and words
-    // swap.
-    fn bit_reverse(self: &mut Self, x: u32, z: u32) {
-        let masks: []u64 = [
-            0x5555555555555555,
-            0x3333333333333333,
-            0x0F0F0F0F0F0F0F0F,
-            0x00FF00FF00FF00FF,
-            0x0000FFFF0000FFFF,
-        ];
-        for q in 0..5usize {
-            let sh = 1i64 << q as i64;
-            let m = masks[q] as i64;
-            // x = (x >> sh) & m | (x & m) << sh
-            self.c.local(w::LOCAL_GET, x);
-            self.c.i64_const(sh);
-            self.c.op(w::I64_SHR_U);
-            self.c.i64_const(m);
-            self.c.op(w::I64_AND);
-            self.c.local(w::LOCAL_SET, z);
-            self.c.local(w::LOCAL_GET, x);
-            self.c.i64_const(m);
-            self.c.op(w::I64_AND);
-            self.c.i64_const(sh);
-            self.c.op(w::I64_SHL);
-            self.c.local(w::LOCAL_GET, z);
-            self.c.op(w::I64_OR);
-            self.c.local(w::LOCAL_SET, x);
-        }
-        self.c.local(w::LOCAL_GET, x);
-        self.c.i64_const(32);
-        self.c.op(w::I64_ROTL);
-        self.c.local(w::LOCAL_SET, x);
-    }
-
-    // A lane `x` of `lb` bits (signed `sg`, extended) to `rw` bits (signed `rsg`): saturated (`sat`), else
-    // kept when it fits and failing `fr` when not.
-    fn narrow_lane(self: &mut Self, sat: bool, lb: u32, sg: bool, rw: u32, rsg: bool, x: u32, z: u32, fr: u32) {
-        let rmax = if rsg {
-            (1u64 << (rw - 1) as u64) - 1
-        } else {
-            trunc_to(~0u64, rw)
-        };
-        let rmin = if rsg {
-            (1u64 << (rw - 1) as u64).wrapping_neg()
-        } else {
-            0u64
-        };
-        // `x` above 2^63 only for an unsigned 64-bit lane: its top bit, taken as a value, is positive.
-        let huge_u = !sg && lb == 64;
-        if !sat {
-            let mut checks: u32 = 0;
-            if rsg {
-                if rw < 64 {
-                    self.sext_bits(x, rw);
-                    self.c.local(w::LOCAL_GET, x);
-                    self.c.op(w::I64_NE);
-                    checks += 1;
-                }
-                if huge_u {
-                    self.c.local(w::LOCAL_GET, x);
-                    self.c.i64_const(0);
-                    self.c.op(w::I64_LT_S);
-                    checks += 1;
-                }
-            } else {
-                if sg {
-                    self.c.local(w::LOCAL_GET, x);
-                    self.c.i64_const(0);
-                    self.c.op(w::I64_LT_S);
-                    checks += 1;
-                }
-                if rw < 64 {
-                    self.c.local(w::LOCAL_GET, x);
-                    self.c.i64_const(rw);
-                    self.c.op(w::I64_SHR_U);
-                    self.c.i64_const(0);
-                    self.c.op(w::I64_NE);
-                    checks += 1;
-                }
-            }
-            for _ in 0..checks {
-                self.c.local(w::LOCAL_GET, fr);
-                self.c.op(w::I32_OR);
-                self.c.local(w::LOCAL_SET, fr);
-            }
-            return;
-        }
-        // Saturate: a negative signed value into an unsigned lane is 0, then the range clamps.
-        if sg && !rsg {
-            self.c.i64_const(0);
-            self.c.local(w::LOCAL_SET, z);
-            self.c.local(w::LOCAL_GET, x);
-            self.c.i64_const(0);
-            self.c.op(w::I64_LT_S);
-            self.sel64(x, z, x);
-        }
-        self.c.i64_const(rmax as i64);
-        self.c.local(w::LOCAL_SET, z);
-        self.c.local(w::LOCAL_GET, z);
-        self.c.local(w::LOCAL_GET, x);
-        self.c.op(ast::pick(sg, w::I64_LT_S, w::I64_LT_U));
-        self.sel64(x, z, x);
-        if sg && rsg {
-            self.c.i64_const(rmin as i64);
-            self.c.local(w::LOCAL_SET, z);
-            self.c.local(w::LOCAL_GET, x);
-            self.c.local(w::LOCAL_GET, z);
-            self.c.op(w::I64_LT_S);
-            self.sel64(x, z, x);
-        }
-    }
-
-    // Float lane rule `c` on lane `k` (lanes of `lt`): the result lane stored at frame offset `d`, or a
-    // mask bit into `mk`.
-    fn float_rule(
-        self: &mut Self,
-        c: u8,
-        k: u32,
-        ops: &[Value; 4],
-        lt: u8,
-        mk: u32,
-        d: u32,
-        x: u32,
-        y: u32,
-        fa: u32,
-        fb: u32,
-        fc: u32,
-    ) {
-        let dd = lt == T_F64;
-        let lb = type_bits(lt, 4);
-        let sb = 1u64 << (lb - 1) as u64;
-        let cd = ast::pick(dd, w::F64_EQ - w::F32_EQ, 0);
-        let ud = ast::pick(dd, w::F64_ABS - w::F32_ABS, 0);
-        if c == core::SIMD_COPYSIGN || c == core::SIMD_IS_SIGN_NEG {
-            self.ld_lane_to(x, ops[0], k, lt, false, true);
-            if c == core::SIMD_IS_SIGN_NEG {
-                self.c.local(w::LOCAL_GET, x);
-                self.c.i64_const(sb as i64);
-                self.c.op(w::I64_AND);
-                self.c.i64_const(0);
-                self.c.op(w::I64_NE);
-                self.mask_bit(mk, k);
-                return;
-            }
-            self.ld_lane_to(y, ops[1], k, lt, false, true);
-            self.c.local(w::LOCAL_GET, x);
-            self.c.i64_const((sb - 1) as i64);
-            self.c.op(w::I64_AND);
-            self.c.local(w::LOCAL_GET, y);
-            self.c.i64_const(sb as i64);
-            self.c.op(w::I64_AND);
-            self.c.op(w::I64_OR);
-            self.c.local(w::LOCAL_SET, x);
-            self.st_lane(x, d, k, lt, true);
-            return;
-        }
-        self.ld_lane_to(fa, ops[0], k, lt, false, false);
-        if c >= core::SIMD_CMP_EQ && c <= core::SIMD_CMP_GE {
-            self.ld_lane_to(fb, ops[1], k, lt, false, false);
-            self.c.local(w::LOCAL_GET, fa);
-            self.c.local(w::LOCAL_GET, fb);
-            let o = if c == core::SIMD_CMP_EQ {
-                w::F32_EQ
-            } else if c == core::SIMD_CMP_NE {
-                w::F32_NE
-            } else if c == core::SIMD_CMP_LT {
-                w::F32_LT
-            } else if c == core::SIMD_CMP_LE {
-                w::F32_LE
-            } else if c == core::SIMD_CMP_GT {
-                w::F32_GT
-            } else {
-                w::F32_GE
-            };
-            self.c.op(o + cd);
-            self.mask_bit(mk, k);
-            return;
-        }
-        if c >= core::SIMD_IS_NAN && c <= core::SIMD_IS_SUBNORMAL {
-            if c == core::SIMD_IS_NAN {
-                self.c.local(w::LOCAL_GET, fa);
-                self.c.local(w::LOCAL_GET, fa);
-                self.c.op(w::F32_NE + cd);
-                self.mask_bit(mk, k);
-                return;
-            }
-            let minn = ast::pick(dd, 0x0010000000000000u64, 0x00800000);
-            let maxf = ast::pick(dd, 0x7FEFFFFFFFFFFFFFu64, 0x7F7FFFFF);
-            self.c.local(w::LOCAL_GET, fa);
-            self.c.op(w::F32_ABS + ud);
-            self.c.local(w::LOCAL_SET, fa);
-            if c == core::SIMD_IS_SUBNORMAL {
-                // Not 0 and below the least normal (a NaN compares false).
-                self.c.local(w::LOCAL_GET, fa);
-                self.fconst(dd, minn);
-                self.c.op(w::F32_LT + cd);
-                self.c.local(w::LOCAL_GET, fa);
-                self.fconst(dd, 0);
-                self.c.op(w::F32_NE + cd);
-                self.c.op(w::I32_AND);
-            } else if c == core::SIMD_IS_INF {
-                self.c.local(w::LOCAL_GET, fa);
-                self.fconst(dd, maxf);
-                self.c.op(w::F32_GT + cd);
-            } else if c == core::SIMD_IS_FINITE {
-                self.c.local(w::LOCAL_GET, fa);
-                self.fconst(dd, maxf);
-                self.c.op(w::F32_LE + cd);
-            } else {
-                // Normal: at most the greatest finite and at least the least normal.
-                self.c.local(w::LOCAL_GET, fa);
-                self.fconst(dd, maxf);
-                self.c.op(w::F32_LE + cd);
-                self.c.local(w::LOCAL_GET, fa);
-                self.fconst(dd, minn);
-                self.c.op(w::F32_GE + cd);
-                self.c.op(w::I32_AND);
-            }
-            self.mask_bit(mk, k);
-            return;
-        }
-        if c == core::SIMD_FMA {
-            self.c.local(w::LOCAL_GET, fa);
-            self.ld_lane(ops[1], k, lt, false, false);
-            self.ld_lane(ops[2], k, lt, false, false);
-            if dd {
-                self.call_rt("fma", [w::F64, w::F64, w::F64], [w::F64]);
-            } else {
-                self.call_rt("fmaf", [w::F32, w::F32, w::F32], [w::F32]);
-            }
-            self.c.local(w::LOCAL_SET, fa);
-        } else if c == core::SIMD_MIN || c == core::SIMD_MAX || c == core::SIMD_MINIMUM || c == core::SIMD_MAXIMUM {
-            self.ld_lane_to(fb, ops[1], k, lt, false, false);
-            let lo = c == core::SIMD_MIN || c == core::SIMD_MINIMUM;
-            self.fminmax(dd, lo, c >= core::SIMD_MINIMUM, true, fa, fa, fb, fc);
-        } else {
-            let o = if c == core::SIMD_ABS {
-                w::F32_ABS
-            } else if c == core::SIMD_SQRT {
-                w::F32_SQRT
-            } else if c == core::SIMD_CEIL {
-                w::F32_CEIL
-            } else if c == core::SIMD_FLOOR {
-                w::F32_FLOOR
-            } else if c == core::SIMD_TRUNC {
-                w::F32_TRUNC
-            } else if c == core::SIMD_ROUND_EVEN {
-                w::F32_NEAREST
-            } else {
-                w::F32_NEG
-            };
-            self.c.local(w::LOCAL_GET, fa);
-            self.c.op(o + ud);
-            self.c.local(w::LOCAL_SET, fa);
-        }
-        self.st_lane(fa, d, k, lt, false);
-    }
-
-    // Push float constant `bits` (f64 when `dd`).
-    fn fconst(self: &mut Self, dd: bool, bits: u64) {
-        if dd {
-            self.c.f64_const(bits);
-        } else {
-            self.c.f32_const(bits as u32);
-        }
-    }
-
-    // The float min (`lo`) or max of locals `a` and `b` into `d` by the evaluator's `fminmax`, one operand's
-    // bits kept: with `nan` a NaN operand is the result (`a` first); else a NaN gives the other operand,
-    // and two give `a`, its quiet bit set when `quiet` (the lane rule; a reduction keeps `a`). `t` is a
-    // scratch local of the type.
-    fn fminmax(self: &mut Self, dd: bool, lo: bool, nan: bool, quiet: bool, d: u32, a: u32, b: u32, t: u32) {
-        let cd = ast::pick(dd, w::F64_EQ - w::F32_EQ, 0);
-        let na = self.tmp(w::I32);
-        let nb = self.tmp(w::I32);
-        self.c.local(w::LOCAL_GET, a);
-        self.c.local(w::LOCAL_GET, a);
-        self.c.op(w::F32_NE + cd);
-        self.c.local(w::LOCAL_SET, na);
-        self.c.local(w::LOCAL_GET, b);
-        self.c.local(w::LOCAL_GET, b);
-        self.c.op(w::F32_NE + cd);
-        self.c.local(w::LOCAL_SET, nb);
-        // Whether `a` is taken: past the NaNs, the strict order, or with equal values the sign.
-        self.c.i32_const(1);
-        self.c.i32_const(0);
-        self.c.local(w::LOCAL_GET, a);
-        self.c.local(w::LOCAL_GET, b);
-        self.c.op(ast::pick(lo, w::F32_LT, w::F32_GT) + cd);
-        // Equal: `a` when its sign is the min side's.
-        self.float_sign(a, dd);
-        if !lo {
-            self.c.op(w::I32_EQZ);
-        }
-        self.c.local(w::LOCAL_GET, a);
-        self.c.local(w::LOCAL_GET, b);
-        self.c.op(w::F32_NE + cd);
-        self.c.op(w::SELECT);
-        // nan: a NaN `a` first, then a NaN `b`; else a NaN `b` keeps `a`, a NaN `a` takes `b`.
-        self.c.local(w::LOCAL_GET, ast::pick(nan, nb, na));
-        self.c.op(w::SELECT);
-        self.c.local(w::LOCAL_GET, ast::pick(nan, na, nb));
-        self.c.op(w::SELECT);
-        let pa = self.tmp(w::I32);
-        self.c.local(w::LOCAL_SET, pa);
-        self.c.local(w::LOCAL_GET, a);
-        self.c.local(w::LOCAL_GET, b);
-        self.c.local(w::LOCAL_GET, pa);
-        self.c.op(w::SELECT);
-        self.c.local(w::LOCAL_SET, t);
-        if !nan && quiet {
-            // Two NaNs: `a` with its quiet bit set.
-            self.c.local(w::LOCAL_GET, a);
-            if dd {
-                self.c.op(w::I64_REINTERPRET_F64);
-                self.c.i64_const(1i64 << 51);
-                self.c.op(w::I64_OR);
-                self.c.op(w::F64_REINTERPRET_I64);
-            } else {
-                self.c.op(w::I32_REINTERPRET_F32);
-                self.c.i32_const(1i32 << 22);
-                self.c.op(w::I32_OR);
-                self.c.op(w::F32_REINTERPRET_I32);
-            }
-            self.c.local(w::LOCAL_GET, t);
-            self.c.local(w::LOCAL_GET, na);
-            self.c.local(w::LOCAL_GET, nb);
-            self.c.op(w::I32_AND);
-            self.c.op(w::SELECT);
-            self.c.local(w::LOCAL_SET, t);
-        }
-        self.c.local(w::LOCAL_GET, t);
-        self.c.local(w::LOCAL_SET, d);
-    }
-
-    // `cast_changed` lane `k`: whether casting lane `a` of operand 0 (signed `bs`) to lane `d` of operand 1
-    // (signed `rs`) changed its value, or `a` is a NaN, as a bit of `mk` (the evaluator's `lane_changed`).
-    fn lane_changed(
-        self: &mut Self,
-        mk: u32,
-        k: u32,
-        ops: &[Value; 4],
-        tys: &[u8; 4],
-        bs: bool,
-        rs: bool,
-        x: u32,
-        z: u32,
-        fr: u32,
-    ) {
-        let bt = lane_type(tys[0]);
-        let rt = lane_type(tys[1]);
-        let ff = is_float(bt);
-        let tf = is_float(rt);
-        if ff && tf {
-            // Both in f64: unordered or not equal.
-            self.ld_lane(ops[0], k, bt, false, false);
-            if bt == T_F32 {
-                self.c.op(w::F64_PROMOTE_F32);
-            }
-            self.ld_lane(ops[1], k, rt, false, false);
-            if rt == T_F32 {
-                self.c.op(w::F64_PROMOTE_F32);
-            }
-            self.c.op(w::F64_NE);
-            self.mask_bit(mk, k);
-            return;
-        }
-        if !ff && !tf {
-            // Integers: the source value does not fit the result lane.
-            self.ld_lane_to(x, ops[0], k, bt, bs, false);
-            self.c.i32_const(0);
-            self.c.local(w::LOCAL_SET, fr);
-            self.narrow_lane(false, type_bits(bt, 4), bs, type_bits(rt, 4), rs, x, z, fr);
-            self.c.local(w::LOCAL_GET, fr);
-            self.mask_bit(mk, k);
-            return;
-        }
-        // A float and an integer: the integer side's range [lo, hi) as f64 bounds.
-        let ib = ast::pick(ff, rt, bt);
-        let isg = ast::pick(ff, rs, bs);
-        let iw = type_bits(ib, 4) - isg as u32;
-        let hi = 1023u64 + iw as u64 << 52;
-        let lo = if isg {
-            hi | 1u64 << 63
-        } else {
-            0u64
-        };
-        let va = self.tmp(w::F64);
-        if ff {
-            self.ld_lane(ops[0], k, bt, false, false);
-            if bt == T_F32 {
-                self.c.op(w::F64_PROMOTE_F32);
-            }
-        } else {
-            self.ld_lane(ops[1], k, rt, false, false);
-            if rt == T_F32 {
-                self.c.op(w::F64_PROMOTE_F32);
-            }
-        }
-        self.c.local(w::LOCAL_SET, va);
-        // In range: va >= lo && va < hi (false for a NaN).
-        self.c.local(w::LOCAL_GET, va);
-        self.c.f64_const(lo);
-        self.c.op(w::F64_GE);
-        self.c.local(w::LOCAL_GET, va);
-        self.c.f64_const(hi);
-        self.c.op(w::F64_LT);
-        self.c.op(w::I32_AND);
-        if ff {
-            // And integral: trunc(x) == x.
-            self.c.local(w::LOCAL_GET, va);
-            self.c.op(w::F64_TRUNC);
-            self.c.local(w::LOCAL_GET, va);
-            self.c.op(w::F64_EQ);
-            self.c.op(w::I32_AND);
-        } else {
-            // And the integer back equals the source: only in range is the conversion defined.
-            self.c.local(w::LOCAL_SET, fr);
-            self.c.local(w::LOCAL_GET, fr);
-            self.open_if();
-            self.c.op(w::BLOCK_EMPTY);
-            self.ld_lane_to(x, ops[0], k, bt, bs, false);
-            self.c.local(w::LOCAL_GET, va);
-            self.c.op(ast::pick(bs, w::I64_TRUNC_F64_S, w::I64_TRUNC_F64_U));
-            self.c.local(w::LOCAL_GET, x);
-            self.c.op(w::I64_EQ);
-            self.c.local(w::LOCAL_SET, fr);
-            self.c.op(w::END);
-            self.c.local(w::LOCAL_GET, fr);
-        }
-        // Changed when not (in range and exact).
-        self.c.op(w::I32_EQZ);
-        self.mask_bit(mk, k);
-    }
-}
-
-extend Gen {
-    // The pointer and the length of slice operand `v` (a pointer to `{ptr, len}`) into locals `p` and
-    // `len` (the length zero-extended to i64).
-    fn slice_parts(self: &mut Self, v: Value, p: u32, len: u32) {
-        self.get(v);
-        self.load_op(T_PTR, 0);
-        self.c.local(w::LOCAL_SET, p);
-        self.get(v);
-        self.load_op(T_I32, 4);
-        self.c.op(w::I64_EXTEND_I32_U);
-        self.c.local(w::LOCAL_SET, len);
-    }
-
-    // `load`, `store` and their raw forms: the vector's bytes from or to the slice's pointer at the checked
-    // start, or the pointer.
-    fn vmem(self: &mut Self, i: u32, t: Inst, c: u8, ops: &[Value; 4], tys: &[u8; 4]) {
-        let raw = c == core::SIMD_LOAD_RAW || c == core::SIMD_STORE_RAW;
-        let load = c == core::SIMD_LOAD || c == core::SIMD_LOAD_RAW;
-        let vt = if load {
-            t.ty
-        } else if raw {
-            tys[1]
-        } else {
-            tys[2]
-        };
-        let eb = type_bytes(lane_type(vt), 4);
-        let nb = type_bytes(vt, 4);
-        let p = self.tmp(w::I32);
-        self.get(ops[0]);
-        if !raw {
-            self.load_op(T_PTR, 0);
-            self.get(ops[1]);
-            if eb != 1 {
-                self.c.i32_const(eb as i32);
-                self.c.op(w::I32_MUL);
-            }
-            self.c.op(w::I32_ADD);
-        }
-        self.c.local(w::LOCAL_SET, p);
-        if load {
-            let d = self.vdef(i);
-            self.copy_mem(self.fp, d, p, 0, nb);
-        } else {
-            let h = self.mhome(
-                if raw {
-                    ops[1]
-                } else {
-                    ops[2]
-                },
-            );
-            self.copy_mem(p, 0, self.fp, h, nb);
-        }
-    }
-
-    // The masked, partial and gather forms (the evaluator's `vmem_masked`): every active lane is checked
-    // before the first access, the lowest failing one traps; an inactive lane never touches its element.
-    fn vmem_masked(self: &mut Self, i: u32, t: Inst, c: u8, ops: &[Value; 4], tys: &[u8; 4]) {
-        let op = core::simd_op(c);
-        let ar = op.arity as usize;
-        let store = op.rule == core::SR_MSTORE;
-        let vt = unsafe tys[ar - 1];
-        let vv = unsafe ops[ar - 1];
-        let lt = lane_type(vt);
-        let eb = type_bytes(lt, 4);
-        let n = lanes(vt);
-        let ptrs = c == core::SIMD_GATHER_PTR || c == core::SIMD_SCATTER_PTR;
-        let gat = c == core::SIMD_GATHER || c == core::SIMD_SCATTER || c == core::SIMD_GATHER_UNCHECKED;
-        let sl = c < core::SIMD_GATHER_PTR;
-        let cs = c == core::SIMD_COMPRESS_STORE;
-        let p = self.tmp(w::I32);
-        let len = self.tmp(w::I64);
-        let act = self.tmp(w::I64);
-        let x = self.tmp(w::I64);
-        let ix = self.tmp(w::I64);
-        let st = self.tmp(w::I64);
-        let a = self.tmp(w::I32);
-        // A constant mask through a pointer (a vector `vmask_reg` does not take): the bytes of each run of
-        // active lanes copy whole, a load's onto the fallback lanes in the result's home; no lane is
-        // tested.
-        let mut km: u64 = 0;
-        if (c == core::SIMD_LOAD_MASKED_PTR || c == core::SIMD_STORE_MASKED_PTR) && self.const_of(
-            unsafe ops[ar - 2],
-            &mut km,
-        ) {
-            km = trunc_to(km, n);
-            self.get(ops[0]);
-            self.c.local(w::LOCAL_SET, p);
-            let every = km == trunc_to(~0u64, n);
-            let mut d: u32 = 0;
-            if !store {
-                d = self.vdef(i);
-            }
-            let hv = self.mhome(vv);
-            if !store && !every {
-                self.copy_mem(self.fp, d, self.fp, hv, type_bytes(vt, 4));
-            }
-            let mut k: u32 = 0;
-            // Each step takes one lane or one run: at most `n` steps.
-            while k < n {
-                if (km >> k as u64 & 1) == 0 {
-                    k += 1;
-                    continue;
-                }
-                let k0 = k;
-                while k < n && (km >> k as u64 & 1) != 0 {
-                    k += 1;
-                }
-                if store {
-                    self.copy_mem(p, k0 * eb, self.fp, hv + k0 * eb, (k - k0) * eb);
-                } else {
-                    self.copy_mem(self.fp, d + k0 * eb, p, k0 * eb, (k - k0) * eb);
-                }
-            }
-            return;
-        }
-        if sl {
-            self.slice_parts(ops[0], p, len);
-        } else {
-            self.get(ops[0]);
-            self.c.local(w::LOCAL_SET, p);
-        }
-        if sl && !gat {
-            self.get64(ops[1]);
-            self.c.local(w::LOCAL_SET, st);
-        }
-        let all = trunc_to(~0u64, n);
-        if c == core::SIMD_LOAD_OR {
-            // The lanes below len - start, all of them past n, none when start is past len.
-            self.c.local(w::LOCAL_GET, len);
-            self.c.local(w::LOCAL_GET, st);
-            self.c.op(w::I64_SUB);
-            self.c.local(w::LOCAL_SET, x);
-            self.c.i64_const(all as i64);
-            self.c.i64_const(1);
-            self.c.local(w::LOCAL_GET, x);
-            self.c.op(w::I64_SHL);
-            self.c.i64_const(1);
-            self.c.op(w::I64_SUB);
-            self.c.local(w::LOCAL_GET, x);
-            self.c.i64_const(n);
-            self.c.op(w::I64_GE_U);
-            self.c.op(w::SELECT);
-            self.c.i64_const(0);
-            self.c.local(w::LOCAL_GET, len);
-            self.c.local(w::LOCAL_GET, st);
-            self.c.op(w::I64_GE_U);
-            self.c.op(w::SELECT);
-            self.c.local(w::LOCAL_SET, act);
-        } else {
-            self.get64(unsafe ops[ar - 2]);
-            if n < 64 {
-                self.c.i64_const(all as i64);
-                self.c.op(w::I64_AND);
-            }
-            self.c.local(w::LOCAL_SET, act);
-        }
-        if cs && (t.aux & VOP_UNCHECKED) == 0 {
-            // The packed lanes must fit from start: start <= len and the count <= len - start.
-            self.c.local(w::LOCAL_GET, act);
-            self.c.op(w::I64_POPCNT);
-            self.c.local(w::LOCAL_SET, x);
-            self.c.local(w::LOCAL_GET, len);
-            self.c.local(w::LOCAL_GET, st);
-            self.c.op(w::I64_LT_U);
-            self.c.local(w::LOCAL_GET, len);
-            self.c.local(w::LOCAL_GET, st);
-            self.c.op(w::I64_SUB);
-            self.c.local(w::LOCAL_GET, x);
-            self.c.op(w::I64_LT_U);
-            self.c.op(w::I32_OR);
-            self.open_if();
-            self.c.op(w::BLOCK_EMPTY);
-            self.c.local(w::LOCAL_GET, x);
-            self.c.local(w::LOCAL_GET, st);
-            self.c.local(w::LOCAL_GET, len);
-            self.call_rt("__sc_vec_bounds", [w::I64, w::I64, w::I64], []);
-            self.c.op(w::UNREACHABLE);
-            self.c.op(w::END);
-        }
-        let unchecked = c == core::SIMD_GATHER_UNCHECKED;
-        if sl && !cs && !unchecked {
-            for k in 0..n {
-                self.lane_active(act, k);
-                self.open_if();
-                self.c.op(w::BLOCK_EMPTY);
-                if gat {
-                    self.ld_lane_to(ix, ops[1], k, lane_type(tys[1]), false, false);
-                    self.c.local(w::LOCAL_GET, ix);
-                    self.c.local(w::LOCAL_GET, len);
-                    self.c.op(w::I64_GE_U);
-                    self.lane_oob_if(k, ix, len, false);
-                } else {
-                    // start + k < len, without overflow: start <= len and k < len - start.
-                    self.c.local(w::LOCAL_GET, len);
-                    self.c.local(w::LOCAL_GET, st);
-                    self.c.op(w::I64_LT_U);
-                    self.c.local(w::LOCAL_GET, len);
-                    self.c.local(w::LOCAL_GET, st);
-                    self.c.op(w::I64_SUB);
-                    self.c.i64_const(k);
-                    self.c.op(w::I64_LE_U);
-                    self.c.op(w::I32_OR);
-                    self.lane_oob_if(k, st, len, true);
-                }
-                self.c.op(w::END);
-            }
-        }
-        // A load starts from the fallback lanes.
-        let mut d: u32 = 0;
-        if !store {
-            d = self.vdef(i);
-            let hf = self.mhome(vv);
-            self.copy_mem(self.fp, d, self.fp, hf, type_bytes(vt, 4));
-        }
-        if cs {
-            self.c.local(w::LOCAL_GET, st);
-            self.c.local(w::LOCAL_SET, ix);
-        }
-        for k in 0..n {
-            self.lane_active(act, k);
-            self.open_if();
-            self.c.op(w::BLOCK_EMPTY);
-            // The element's address into `a`: lane k's pointer, or the base plus the element's index.
-            if ptrs {
-                self.c.local(w::LOCAL_GET, p);
-                self.load_op(T_PTR, k * 4);
-            } else {
-                if gat {
-                    self.ld_lane_to(ix, ops[1], k, lane_type(tys[1]), false, false);
-                } else if !cs {
-                    if sl {
-                        self.c.local(w::LOCAL_GET, st);
-                        self.c.i64_const(k);
-                        self.c.op(w::I64_ADD);
-                    } else {
-                        self.c.i64_const(k);
-                    }
-                    self.c.local(w::LOCAL_SET, ix);
-                }
-                self.c.local(w::LOCAL_GET, p);
-                self.c.local(w::LOCAL_GET, ix);
-                self.c.op(w::I32_WRAP_I64);
-                if eb != 1 {
-                    self.c.i32_const(eb as i32);
-                    self.c.op(w::I32_MUL);
-                }
-                self.c.op(w::I32_ADD);
-            }
-            self.c.local(w::LOCAL_SET, a);
-            if store {
-                self.ld_lane_to(x, vv, k, lt, false, true);
-                self.c.local(w::LOCAL_GET, a);
-                self.c.local(w::LOCAL_GET, x);
-                self.lane_store(lt, true, 0);
-            } else {
-                self.c.local(w::LOCAL_GET, a);
-                self.lane_load(lt, false, true, 0);
-                self.c.local(w::LOCAL_SET, x);
-                self.st_lane(x, d, k, lt, true);
-            }
-            if cs {
-                self.c.local(w::LOCAL_GET, ix);
-                self.c.i64_const(1);
-                self.c.op(w::I64_ADD);
-                self.c.local(w::LOCAL_SET, ix);
-            }
-            self.c.op(w::END);
-        }
-        if cs && t.ty != T_NONE {
-            // The active lane count.
-            self.c.local(w::LOCAL_GET, ix);
-            self.c.local(w::LOCAL_GET, st);
-            self.c.op(w::I64_SUB);
-            if wa::wtype(t.ty) == w::I32 {
-                self.c.op(w::I32_WRAP_I64);
-            }
-            self.put(i);
-        }
-    }
-
-    // Push whether bit `k` of i64 local `m` is set (i32).
-    fn lane_active(self: &mut Self, m: u32, k: u32) {
-        self.c.local(w::LOCAL_GET, m);
-        if k != 0 {
-            self.c.i64_const(k);
-            self.c.op(w::I64_SHR_U);
-        }
-        self.c.i64_const(1);
-        self.c.op(w::I64_AND);
-        self.c.op(w::I32_WRAP_I64);
-    }
-
-    // The bounds trap of lane `k` when the i32 condition on the stack holds: element `x` (+ k from start
-    // when `start`) of `len`.
-    fn lane_oob_if(self: &mut Self, k: u32, x: u32, len: u32, start: bool) {
-        self.open_if();
-        self.c.op(w::BLOCK_EMPTY);
-        self.c.i64_const(k);
-        self.c.local(w::LOCAL_GET, x);
-        self.c.local(w::LOCAL_GET, len);
-        self.c.i32_const(start as i32);
-        self.call_rt("__sc_lane_bounds", [w::I64, w::I64, w::I64, w::I32], []);
-        self.c.op(w::UNREACHABLE);
-        self.c.op(w::END);
-    }
-
-    // The reductions and `dot` (the evaluator's `vreduce`): a left-to-right fold, the halving tree, the
-    // lowest extreme lane, or the exact-result test; the result into instruction `i`.
-    fn vreduce(self: &mut Self, i: u32, t: Inst, c: u8, sg: bool, ops: &[Value; 4], tys: &[u8; 4]) {
-        let vt = tys[0];
-        let lt = lane_type(vt);
-        let n = lanes(vt);
-        if c == core::SIMD_REDUCE_ADD_OVF || c == core::SIMD_REDUCE_MUL_OVF {
-            self.reduce_ovf(i, c == core::SIMD_REDUCE_ADD_OVF, ops[0], lt, sg);
-            return;
-        }
-        if c >= core::SIMD_ARG_MIN && c <= core::SIMD_ARG_MAX_NUM {
-            self.reduce_arg(i, c == core::SIMD_ARG_MIN || c == core::SIMD_ARG_MIN_NUM, ops[0], lt, sg);
-            return;
-        }
-        // The accumulator's type: the result's (`dot` widens each product to it).
-        let at = t.ty;
-        let add = c == core::SIMD_REDUCE_ADD || c == core::SIMD_REDUCE_ADD_ORD || c == core::SIMD_REDUCE_ADD_TREE || c == core::SIMD_DOT;
-        let mul = c == core::SIMD_REDUCE_MUL || c == core::SIMD_REDUCE_MUL_ORD || c == core::SIMD_REDUCE_MUL_TREE;
-        let dot = c == core::SIMD_DOT;
-        if is_float(lt) {
-            self.reduce_float(i, c, add, mul, dot, at, ops, lt, n);
-            return;
-        }
-        let acc = self.tmp(w::I64);
-        let x = self.tmp(w::I64);
-        if dot {
-            self.c.i64_const(0);
-            self.c.local(w::LOCAL_SET, acc);
-        } else {
-            self.ld_lane_to(acc, ops[0], 0, lt, sg, false);
-        }
-        let from: u32 = ast::pick(dot, 0, 1);
-        for k in from..n {
-            self.ld_lane_to(x, ops[0], k, lt, sg, false);
-            if dot {
-                self.c.local(w::LOCAL_GET, acc);
-                self.c.local(w::LOCAL_GET, x);
-                self.ld_lane(ops[1], k, lt, sg, false);
-                self.c.op(w::I64_MUL);
-                self.c.op(w::I64_ADD);
-                self.c.local(w::LOCAL_SET, acc);
-            } else if c == core::SIMD_REDUCE_AND || c == core::SIMD_REDUCE_OR || c == core::SIMD_REDUCE_XOR {
-                self.c.local(w::LOCAL_GET, acc);
-                self.c.local(w::LOCAL_GET, x);
-                self.c.op(w::I64_AND + (c - core::SIMD_REDUCE_AND));
-                self.c.local(w::LOCAL_SET, acc);
-            } else if add || mul {
-                self.c.local(w::LOCAL_GET, acc);
-                self.c.local(w::LOCAL_GET, x);
-                self.c.op(ast::pick(add, w::I64_ADD, w::I64_MUL));
-                self.c.local(w::LOCAL_SET, acc);
-            } else {
-                // min takes a lane below the accumulator, max one not below: both stay extended.
-                self.c.local(w::LOCAL_GET, x);
-                self.c.local(w::LOCAL_GET, acc);
-                self.c.op(ast::pick(sg, w::I64_LT_S, w::I64_LT_U));
-                if c == core::SIMD_REDUCE_MIN {
-                    self.sel64(acc, x, acc);
-                } else {
-                    self.sel64(acc, acc, x);
-                }
-            }
-        }
-        self.c.local(w::LOCAL_GET, acc);
-        if wa::wtype(at) == w::I32 {
-            self.c.op(w::I32_WRAP_I64);
-            self.canon(at);
-        }
-        self.put(i);
-    }
-
-    // A float reduction (`vreduce`) of rule `c` into an `at` result over the `n` lanes (of `lt`) of operand 0
-    // (and 1 for `dot`).
-    fn reduce_float(
-        self: &mut Self,
-        i: u32,
-        c: u8,
-        add: bool,
-        mul: bool,
-        dot: bool,
-        at: u8,
-        ops: &[Value; 4],
-        lt: u8,
-        n: u32,
-    ) {
-        let dd = at == T_F64;
-        let aty = ast::pick(dd, w::F64, w::F32);
-        let fop = ast::pick(add, w::F32_ADD, w::F32_MUL) + ast::pick(dd, w::F64_ADD - w::F32_ADD, 0);
-        let acc = self.tmp(aty);
-        if c == core::SIMD_REDUCE_ADD_TREE || c == core::SIMD_REDUCE_MUL_TREE {
-            // Halves in a copy in the call area: lane j of the lower half with lane j of the upper, to one
-            // lane.
-            let eb = type_bytes(lt, 4);
-            let h0 = self.mhome(ops[0]);
-            self.copy_mem(self.fp, 0, self.fp, h0, n * eb);
-            let mut h = n / 2;
-            while h != 0 {
-                for j in 0..h {
-                    self.c.local(w::LOCAL_GET, self.fp);
-                    self.c.local(w::LOCAL_GET, self.fp);
-                    self.lane_load(lt, false, false, j * eb);
-                    self.c.local(w::LOCAL_GET, self.fp);
-                    self.lane_load(lt, false, false, (j + h) * eb);
-                    self.c.op(fop);
-                    self.lane_store(lt, false, j * eb);
-                }
-                h = h / 2;
-            }
-            self.c.local(w::LOCAL_GET, self.fp);
-            self.lane_load(lt, false, false, 0);
-            self.put(i);
-            return;
-        }
-        // A sum folds from -0.0, a product from 1.0; the extremes from lane 0.
-        let fold = add || mul;
-        if fold {
-            if add {
-                self.fconst(dd, ast::pick(dd, 0x8000000000000000u64, 0x80000000));
-            } else {
-                self.fconst(dd, ast::pick(dd, fl::f64_bits(1.0), fl::f32_bits(1.0)));
-            }
-            self.c.local(w::LOCAL_SET, acc);
-        } else {
-            self.ld_lane_to(acc, ops[0], 0, lt, false, false);
-        }
-        let from: u32 = ast::pick(fold, 0, 1);
-        let fa = self.tmp(aty);
-        let fb = self.tmp(aty);
-        let lo = c == core::SIMD_REDUCE_MIN_NUM || c == core::SIMD_REDUCE_MINIMUM;
-        for k in from..n {
-            self.ld_lane(ops[0], k, lt, false, false);
-            if dot {
-                // The product in the result's type.
-                if at != lt {
-                    self.c.op(w::F64_PROMOTE_F32);
-                }
-                self.ld_lane(ops[1], k, lt, false, false);
-                if at != lt {
-                    self.c.op(w::F64_PROMOTE_F32);
-                }
-                self.c.op(ast::pick(dd, w::F64_MUL, w::F32_MUL));
-            }
-            self.c.local(w::LOCAL_SET, fa);
-            if fold {
-                self.c.local(w::LOCAL_GET, acc);
-                self.c.local(w::LOCAL_GET, fa);
-                self.c.op(fop);
-                self.c.local(w::LOCAL_SET, acc);
-            } else {
-                // The kept operand itself, as the lane rule's.
-                self.fminmax(dd, lo, c >= core::SIMD_REDUCE_MINIMUM, false, acc, acc, fa, fb);
-            }
-        }
-        self.c.local(w::LOCAL_GET, acc);
-        self.put(i);
-    }
-
-    // `reduce_add_ovf` (`add`) or `reduce_mul_ovf` of vector `v` (lanes of `lt`, signed `sg`): 1 when the
-    // exact sum or product does not fit the lane type (the evaluator's `exact_fits`).
-    fn reduce_ovf(self: &mut Self, i: u32, add: bool, v: Value, lt: u8, sg: bool) {
-        let lb = type_bits(lt, 4);
-        let n = lanes(self.vt(v));
-        let x = self.tmp(w::I64);
-        let y = self.tmp(w::I64);
-        let z = self.tmp(w::I64);
-        let lo = self.tmp(w::I64);
-        let hi = self.tmp(w::I64);
-        let r = self.tmp(w::I32);
-        self.c.i64_const(ast::pick(add, 0u64, 1) as i64);
-        self.c.local(w::LOCAL_SET, lo);
-        self.c.i64_const(0);
-        self.c.local(w::LOCAL_SET, hi);
-        if add {
-            // The sum in 128 bits: lo, and hi taking each lane's sign and carry.
-            for k in 0..n {
-                self.ld_lane_to(x, v, k, lt, sg, false);
-                self.c.local(w::LOCAL_GET, lo);
-                self.c.local(w::LOCAL_GET, x);
-                self.c.op(w::I64_ADD);
-                self.c.local(w::LOCAL_SET, z);
-                self.c.local(w::LOCAL_GET, hi);
-                if sg {
-                    self.c.local(w::LOCAL_GET, x);
-                    self.c.i64_const(63);
-                    self.c.op(w::I64_SHR_S);
-                    self.c.op(w::I64_ADD);
-                }
-                self.c.local(w::LOCAL_GET, z);
-                self.c.local(w::LOCAL_GET, lo);
-                self.c.op(w::I64_LT_U);
-                self.c.op(w::I64_EXTEND_I32_U);
-                self.c.op(w::I64_ADD);
-                self.c.local(w::LOCAL_SET, hi);
-                self.c.local(w::LOCAL_GET, z);
-                self.c.local(w::LOCAL_SET, lo);
-            }
-            // Not fitting: signed, hi is not lo's sign or lo leaves the lane; unsigned, hi is not 0 or lo
-            // leaves the lane.
-            self.c.local(w::LOCAL_GET, hi);
-            if sg {
-                self.c.local(w::LOCAL_GET, lo);
-                self.c.i64_const(63);
-                self.c.op(w::I64_SHR_S);
-                self.c.op(w::I64_NE);
-                if lb < 64 {
-                    self.sext_bits(lo, lb);
-                    self.c.local(w::LOCAL_GET, lo);
-                    self.c.op(w::I64_NE);
-                    self.c.op(w::I32_OR);
-                }
-            } else {
-                self.c.i64_const(0);
-                self.c.op(w::I64_NE);
-                if lb < 64 {
-                    self.c.local(w::LOCAL_GET, lo);
-                    self.c.i64_const(lb);
-                    self.c.op(w::I64_SHR_U);
-                    self.c.i64_const(0);
-                    self.c.op(w::I64_NE);
-                    self.c.op(w::I32_OR);
-                }
-            }
-            self.put(i);
-            return;
-        }
-        // The product of the magnitudes: `hi` gathers the bits past 64, `y` the sign, `z` the zero lanes.
-        self.c.i64_const(0);
-        self.c.local(w::LOCAL_SET, y);
-        self.c.i64_const(0);
-        self.c.local(w::LOCAL_SET, z);
-        for k in 0..n {
-            self.ld_lane_to(x, v, k, lt, sg, false);
-            if sg {
-                self.c.local(w::LOCAL_GET, y);
-                self.c.local(w::LOCAL_GET, x);
-                self.c.i64_const(63);
-                self.c.op(w::I64_SHR_U);
-                self.c.op(w::I64_XOR);
-                self.c.local(w::LOCAL_SET, y);
-                // |x| (the lowest value's magnitude is its unsigned bits).
-                self.c.i64_const(0);
-                self.c.local(w::LOCAL_GET, x);
-                self.c.op(w::I64_SUB);
-                self.c.local(w::LOCAL_GET, x);
-                self.c.local(w::LOCAL_GET, x);
-                self.c.i64_const(0);
-                self.c.op(w::I64_LT_S);
-                self.c.op(w::SELECT);
-                self.c.local(w::LOCAL_SET, x);
-            }
-            self.c.local(w::LOCAL_GET, z);
-            self.c.local(w::LOCAL_GET, x);
-            self.c.op(w::I64_EQZ);
-            self.c.op(w::I64_EXTEND_I32_U);
-            self.c.op(w::I64_OR);
-            self.c.local(w::LOCAL_SET, z);
-            // hi |= the high word of lo * x; lo = lo * x.
-            self.c.local(w::LOCAL_GET, self.fp);
-            self.c.local(w::LOCAL_GET, lo);
-            self.c.i64_const(0);
-            self.c.local(w::LOCAL_GET, x);
-            self.c.i64_const(0);
-            self.call_rt("__multi3", [w::I32, w::I64, w::I64, w::I64, w::I64], []);
-            self.c.local(w::LOCAL_GET, hi);
-            self.c.local(w::LOCAL_GET, self.fp);
-            self.load_op(T_I64, 8);
-            self.c.op(w::I64_OR);
-            self.c.local(w::LOCAL_SET, hi);
-            self.c.local(w::LOCAL_GET, self.fp);
-            self.load_op(T_I64, 0);
-            self.c.local(w::LOCAL_SET, lo);
-        }
-        // Not fitting: past 64 bits, or the magnitude past the limit (the negative limit one more).
-        let lim = if sg {
-            1u64 << (lb - 1) as u64
-        } else {
-            trunc_to(~0u64, lb)
-        };
-        self.c.local(w::LOCAL_GET, lo);
-        self.c.i64_const(lim as i64);
-        self.c.op(w::I64_GT_U);
-        if sg {
-            // lo == lim fits only negative.
-            self.c.local(w::LOCAL_GET, lo);
-            self.c.i64_const(lim as i64);
-            self.c.op(w::I64_EQ);
-            self.c.local(w::LOCAL_GET, y);
-            self.c.op(w::I64_EQZ);
-            self.c.op(w::I32_AND);
-            self.c.op(w::I32_OR);
-        }
-        self.c.local(w::LOCAL_GET, hi);
-        self.c.i64_const(0);
-        self.c.op(w::I64_NE);
-        self.c.op(w::I32_OR);
-        self.c.local(w::LOCAL_SET, r);
-        // A zero lane: the product is 0, which fits.
-        self.c.i32_const(0);
-        self.c.local(w::LOCAL_GET, r);
-        self.c.local(w::LOCAL_GET, z);
-        self.c.op(w::I32_WRAP_I64);
-        self.c.op(w::SELECT);
-        self.put(i);
-    }
-
-    // `arg_min` (`min`) or `arg_max` and their `_num` forms of vector `v`: the lowest lane whose value beats
-    // every lane before it; a NaN lane never does, -0.0 is below +0.0; the lane count when none.
-    fn reduce_arg(self: &mut Self, i: u32, min: bool, v: Value, lt: u8, sg: bool) {
-        let n = lanes(self.vt(v));
-        let rd = self.tmp(w::I64);
-        if !is_float(lt) {
-            // The best value in `y`; a strictly better lane takes over.
-            let x = self.tmp(w::I64);
-            let y = self.tmp(w::I64);
-            let c = if min {
-                ast::pick(sg, w::I64_LT_S, w::I64_LT_U)
-            } else {
-                ast::pick(sg, w::I64_GT_S, w::I64_GT_U)
-            };
-            let take = self.tmp(w::I32);
-            self.c.i64_const(0);
-            self.c.local(w::LOCAL_SET, rd);
-            self.ld_lane_to(y, v, 0, lt, sg, false);
-            for k in 1..n {
-                self.ld_lane_to(x, v, k, lt, sg, false);
-                self.c.local(w::LOCAL_GET, x);
-                self.c.local(w::LOCAL_GET, y);
-                self.c.op(c);
-                self.c.local(w::LOCAL_SET, take);
-                self.c.local(w::LOCAL_GET, take);
-                self.sel64(y, x, y);
-                self.c.i64_const(k);
-                self.c.local(w::LOCAL_GET, rd);
-                self.c.local(w::LOCAL_GET, take);
-                self.c.op(w::SELECT);
-                self.c.local(w::LOCAL_SET, rd);
-            }
-        } else {
-            let dd = lt == T_F64;
-            let ft = ast::pick(dd, w::F64, w::F32);
-            let cd = ast::pick(dd, w::F64_EQ - w::F32_EQ, 0);
-            let fa = self.tmp(ft);
-            let fb = self.tmp(ft);
-            let take = self.tmp(w::I32);
-            self.c.i64_const(n);
-            self.c.local(w::LOCAL_SET, rd);
-            for k in 0..n {
-                self.ld_lane_to(fa, v, k, lt, false, false);
-                // A NaN lane never takes.
-                self.c.local(w::LOCAL_GET, fa);
-                self.c.local(w::LOCAL_GET, fa);
-                self.c.op(w::F32_EQ + cd);
-                self.open_if();
-                self.c.op(w::BLOCK_EMPTY);
-                if k == 0 {
-                    self.c.i32_const(1);
-                } else {
-                    // No best yet, strictly beyond the best, or equal with differing signs and the lane's
-                    // sign on the min side.
-                    self.c.local(w::LOCAL_GET, rd);
-                    self.c.i64_const(n);
-                    self.c.op(w::I64_EQ);
-                    self.c.local(w::LOCAL_GET, fa);
-                    self.c.local(w::LOCAL_GET, fb);
-                    self.c.op(ast::pick(min, w::F32_LT, w::F32_GT) + cd);
-                    self.c.op(w::I32_OR);
-                    self.c.local(w::LOCAL_GET, fa);
-                    self.c.local(w::LOCAL_GET, fb);
-                    self.c.op(w::F32_EQ + cd);
-                    self.float_sign(fa, dd);
-                    self.float_sign(fb, dd);
-                    self.c.op(w::I32_NE);
-                    self.c.op(w::I32_AND);
-                    self.float_sign(fa, dd);
-                    if !min {
-                        self.c.op(w::I32_EQZ);
-                    }
-                    self.c.op(w::I32_AND);
-                    self.c.op(w::I32_OR);
-                }
-                self.c.local(w::LOCAL_SET, take);
-                self.c.local(w::LOCAL_GET, take);
-                self.open_if();
-                self.c.op(w::BLOCK_EMPTY);
-                self.c.local(w::LOCAL_GET, fa);
-                self.c.local(w::LOCAL_SET, fb);
-                self.c.i64_const(k);
-                self.c.local(w::LOCAL_SET, rd);
-                self.c.op(w::END);
-                self.c.op(w::END);
-            }
-        }
-        self.c.local(w::LOCAL_GET, rd);
-        if wa::wtype(self.b().insts[i as usize].ty) == w::I32 {
-            self.c.op(w::I32_WRAP_I64);
-        }
-        self.put(i);
-    }
-
-    // Push float local `x`'s sign bit (i32; f64 when `dd`).
-    fn float_sign(self: &mut Self, x: u32, dd: bool) {
-        self.c.local(w::LOCAL_GET, x);
-        if dd {
-            self.c.op(w::I64_REINTERPRET_F64);
-            self.c.i64_const(63);
-            self.c.op(w::I64_SHR_U);
-            self.c.op(w::I32_WRAP_I64);
-        } else {
-            self.c.op(w::I32_REINTERPRET_F32);
-            self.c.i32_const(31);
-            self.c.op(w::I32_SHR_U);
-        }
-    }
-
-    // The index forms (`swizzle`, `shuffle`, `swizzle_or_zero`, `swizzle_oob`) and `compress`, `expand`
-    // (the evaluator's `vrearrange`): lane bits move as they are.
-    fn vrearrange(self: &mut Self, i: u32, t: Inst, c: u8, ops: &[Value; 4], tys: &[u8; 4]) {
-        let rule = core::simd_op(c).rule;
-        let vt = if rule == core::SR_MASKED {
-            tys[1]
-        } else {
-            tys[0]
-        };
-        let lt = lane_type(vt);
-        let eb = type_bytes(lt, 4);
-        let n = lanes(vt);
-        let x = self.tmp(w::I64);
-        let ix = self.tmp(w::I64);
-        let ad = self.tmp(w::I32);
-        if rule == core::SR_MASKED {
-            // From `fill`, then compress: the active lanes of v from position 0; expand: active lane j takes
-            // the next packed lane.
-            let d = self.vdef(i);
-            let hf = self.mhome(ops[2]);
-            self.copy_mem(self.fp, d, self.fp, hf, n * eb);
-            let m = self.tmp(w::I64);
-            self.get64(ops[0]);
-            self.c.local(w::LOCAL_SET, m);
-            self.c.i64_const(0);
-            self.c.local(w::LOCAL_SET, ix);
-            // The packed side's frame offset: the result for compress, v for expand.
-            let base = if c == core::SIMD_COMPRESS {
-                d
-            } else {
-                self.mhome(ops[1])
-            };
-            for k in 0..n {
-                self.lane_active(m, k);
-                self.open_if();
-                self.c.op(w::BLOCK_EMPTY);
-                self.c.local(w::LOCAL_GET, self.fp);
-                self.c.local(w::LOCAL_GET, ix);
-                self.c.op(w::I32_WRAP_I64);
-                if eb != 1 {
-                    self.c.i32_const(eb as i32);
-                    self.c.op(w::I32_MUL);
-                }
-                self.c.op(w::I32_ADD);
-                self.c.local(w::LOCAL_SET, ad);
-                if c == core::SIMD_COMPRESS {
-                    self.ld_lane_to(x, ops[1], k, lt, false, true);
-                    self.c.local(w::LOCAL_GET, ad);
-                    self.c.local(w::LOCAL_GET, x);
-                    self.lane_store(lt, true, base);
-                } else {
-                    self.c.local(w::LOCAL_GET, ad);
-                    self.lane_load(lt, false, true, base);
-                    self.c.local(w::LOCAL_SET, x);
-                    self.st_lane(x, d, k, lt, true);
-                }
-                self.c.local(w::LOCAL_GET, ix);
-                self.c.i64_const(1);
-                self.c.op(w::I64_ADD);
-                self.c.local(w::LOCAL_SET, ix);
-                self.c.op(w::END);
-            }
-            return;
-        }
-        let cnt = if rule == core::SR_INDEX {
-            self.b().pool[t.c as usize]
-        } else {
-            lanes(tys[1])
-        };
-        if c == core::SIMD_SWIZZLE_OOB {
-            // The mask of the lanes whose index is past the lanes.
-            let mk = self.tmp(w::I64);
-            self.c.i64_const(0);
-            self.c.local(w::LOCAL_SET, mk);
-            let ilt = lane_type(tys[1]);
-            for k in 0..cnt {
-                self.ld_lane(ops[1], k, ilt, false, false);
-                self.c.i64_const(n);
-                self.c.op(w::I64_GE_U);
-                self.mask_bit(mk, k);
-            }
-            self.put_mask(i, mk);
-            return;
-        }
-        let d = self.vdef(i);
-        if rule == core::SR_INDEX {
-            for k in 0..cnt {
-                let j = self.b().pool[(t.c + 1 + k) as usize];
-                if j < n {
-                    self.ld_lane_to(x, ops[0], j, lt, false, true);
-                } else if c == core::SIMD_SHUFFLE {
-                    // Of the operand `j / n` (a shuffle of two or three vectors).
-                    self.ld_lane_to(x, ops[(j / n) as usize], j % n, lt, false, true);
-                } else {
-                    self.c.i64_const(0);
-                    self.c.local(w::LOCAL_SET, x);
-                }
-                self.st_lane(x, d, k, lt, true);
-            }
-            return;
-        }
-        // `swizzle_or_zero`: lane k is v[idx[k]], or 0 past the lanes (the index clamped before the load).
-        let ilt = lane_type(tys[1]);
-        let hv = self.mhome(ops[0]);
-        let inr = self.tmp(w::I32);
-        for k in 0..cnt {
-            self.ld_lane_to(ix, ops[1], k, ilt, false, false);
-            self.c.local(w::LOCAL_GET, ix);
-            self.c.i64_const(n);
-            self.c.op(w::I64_LT_U);
-            self.c.local(w::LOCAL_SET, inr);
-            // The element at v + (in range ? idx : 0) * eb.
-            self.c.local(w::LOCAL_GET, self.fp);
-            self.c.local(w::LOCAL_GET, ix);
-            self.c.op(w::I32_WRAP_I64);
-            self.c.i32_const(0);
-            self.c.local(w::LOCAL_GET, inr);
-            self.c.op(w::SELECT);
-            if eb != 1 {
-                self.c.i32_const(eb as i32);
-                self.c.op(w::I32_MUL);
-            }
-            self.c.op(w::I32_ADD);
-            self.lane_load(lt, false, true, hv);
-            self.c.i64_const(0);
-            self.c.local(w::LOCAL_GET, inr);
-            self.c.op(w::SELECT);
-            self.c.local(w::LOCAL_SET, x);
-            self.st_lane(x, d, k, lt, true);
         }
     }
 }
@@ -7977,35 +6022,8 @@ extend Gen {
         return is_vec(other) || other == T_I128 || is_float(other) || other == T_I32 || other == T_I64;
     }
 
-    // Whether conversion `t` has a SIMD128 form (`vconv`): between vectors that fit a v128 (`vfit`, or of
-    // 2 bytes), or between a 16-byte vector and a 32-byte one.
     const fn conv_form(self: &Self, t: Inst) bool {
-        let op = t.op;
-        let st = self.vt(t.a);
-        if !is_vec(st) || !is_vec(t.ty) {
-            return false;
-        }
-        let fb = type_bytes(st, 4);
-        let tb = type_bytes(t.ty, 4);
-        let fe = type_bytes(lane_type(st), 4);
-        let te = type_bytes(lane_type(t.ty), 4);
-        if fb == 32 || tb == 32 {
-            // Halves: an integer to twice its width and back, f32 to f64 and back, i32 to f64, f64 to i32.
-            let wide = op == O_SEXT || op == O_ZEXT || op == O_FPEXT || (op == O_SITOFP || op == O_UITOFP) && fe == 4;
-            let narrow = op == O_TRUNC || op == O_FPTRUNC || (op == O_FPTOSI || op == O_FPTOUI) && te == 4;
-            return fb == 16 && tb == 32 && wide && te == 2 * fe || fb == 32 && tb == 16 && narrow && fe == 2 * te;
-        }
-        if fb > 16 || tb > 16 {
-            return false;
-        }
-        if op == O_SITOFP || op == O_UITOFP {
-            return te == 4 && fe <= 4 || te == 8 && fe == 4;
-        }
-        if op == O_FPTOSI || op == O_FPTOUI {
-            return te == 4 && (fe == 4 || fe == 8);
-        }
-        // O_SEXT, O_ZEXT, O_TRUNC, O_FPEXT, O_FPTRUNC.
-        return true;
+        return conv_form_of(self.b(), t);
     }
 
     // Push vector `v` (lanes of `fl`, at most 16 bytes) as a v128 of its low lanes extended to `te` bytes
@@ -8142,117 +6160,12 @@ extend Gen {
         return l;
     }
 
-    // The conversion instruction `vop` cast `t` (`core::OP_CAST`) computes; an O_NOP one when it keeps the
-    // lanes' kind and width.
     const fn cast_inst(self: &Self, t: Inst) Inst {
-        let a = self.b().pool[t.a as usize];
-        let fl = lane_type(self.vt(a));
-        let tl = lane_type(t.ty);
-        let fe = type_bytes(fl, 4);
-        let te = type_bytes(tl, 4);
-        let sg = (t.aux & VOP_SIGNED) != 0;
-        let op = if is_float(fl) && is_float(tl) {
-            ast::pick(fe < te, O_FPEXT, ast::pick(fe > te, O_FPTRUNC, 0))
-        } else if is_float(tl) {
-            ast::pick(sg, O_SITOFP, O_UITOFP)
-        } else if is_float(fl) {
-            ast::pick((t.aux & VOP_DSIGNED) != 0, O_FPTOSI, O_FPTOUI)
-        } else {
-            ast::pick(fe < te, ast::pick(sg, O_SEXT, O_ZEXT), ast::pick(fe > te, O_TRUNC, 0))
-        };
-        return Inst { op: op, ty: t.ty, aux: 0, a: a, b: 0, c: 0 };
+        return cast_inst_of(self.b(), t);
     }
 
-    // Whether `vop` `t` has a SIMD128 form (`vop_reg`): its 16-byte vector operands and result may live in
-    // v128 locals or in memory.
     const fn vop_form(self: &Self, t: Inst) bool {
-        let b = self.b();
-        let code = (t.aux & VOP_CODE) as u32;
-        if t.b == 0 {
-            return false;
-        }
-        let t0 = self.vt(b.pool[t.a as usize]);
-        if code == core::OP_CAST {
-            let ct = self.cast_inst(t);
-            return ct.op != 0 && self.conv_form(ct);
-        }
-        if code == core::OP_SHL_SCALAR || code == core::OP_SHR_SCALAR {
-            return vfit(t0) && t0 == t.ty;
-        }
-        if code < core::OP_SIMD || code >= core::OP_CMP_LANES {
-            return false;
-        }
-        let c = (code - core::OP_SIMD) as u8;
-        let rule = core::simd_op(c).rule;
-        if c == core::SIMD_LOAD_MASKED_PTR || c == core::SIMD_STORE_MASKED_PTR {
-            return self.mask_v128(t);
-        }
-        if c == core::SIMD_SWIZZLE_ZERO && t.c == VNONE {
-            // Bytes by run-time byte indices: `i8x16.swizzle` (an index past 15 gives 0).
-            return t.b == 2 && t.ty == t0 && lane_type(t0) == T_I8 && type_bytes(t0, 4) == 16 && self.vt(
-                b.pool[t.a as usize + 1],
-            ) == t0;
-        }
-        if rule == core::SR_INDEX {
-            // A shuffle of two or three vectors of one type (the third through a second `i8x16.shuffle`).
-            let two = c == core::SIMD_SHUFFLE && (t.b == 2 || t.b == 3) && self.vt(b.pool[t.a as usize + 1]) == t0 && (t.b == 2 || self.vt(
-                b.pool[t.a as usize + 2],
-            ) == t0);
-            return (c == core::SIMD_SWIZZLE && t.b == 1 || two) && t.c != VNONE && vfit(t0) && vfit(t.ty) && lane_type(
-                t0,
-            ) == lane_type(t.ty);
-        }
-        if t.c != VNONE || !vfit(t0) {
-            return false;
-        }
-        if c >= core::SIMD_CMP_EQ && c <= core::SIMD_CMP_GE && !is_vec(t.ty) {
-            // The bits of a comparison of 16-byte vectors (`mask_cmp`): its mask, then `bitmask`.
-            return type_bytes(t0, 4) == 16 && is_int(t.ty) && mask_cmp_of(b, t).is_some();
-        }
-        if rule == core::SR_BITCAST {
-            return vfit(t.ty) && type_bytes(t.ty, 4) == type_bytes(t0, 4);
-        }
-        let lt = lane_type(t0);
-        let fl = is_float(lt);
-        if rule == core::SR_REDUCE {
-            let tree = c == core::SIMD_REDUCE_ADD_TREE || c == core::SIMD_REDUCE_MUL_TREE;
-            let mul = c == core::SIMD_REDUCE_MUL || c == core::SIMD_REDUCE_MUL_ORD || c == core::SIMD_REDUCE_MUL_TREE;
-            let any = c == core::SIMD_REDUCE_ADD || c == core::SIMD_REDUCE_ADD_ORD || c >= core::SIMD_REDUCE_AND && c <= core::SIMD_REDUCE_XOR || c == core::SIMD_REDUCE_MIN || c == core::SIMD_REDUCE_MAX;
-            return t.ty == lt && t.b == 1 && (tree || !fl && (any || mul && lt != T_I8));
-        }
-        if rule != core::SR_VEC && c != core::SIMD_ABS_DIFF || t.ty != t0 || t.b == 2 && self.vt(
-            b.pool[t.a as usize + 1],
-        ) != t0 || t.b > 2 {
-            return false;
-        }
-        if fl {
-            return c == core::SIMD_MIN || c == core::SIMD_MAX || c == core::SIMD_MINIMUM || c == core::SIMD_MAXIMUM || c == core::SIMD_ABS || c >= core::SIMD_SQRT && c <= core::SIMD_ROUND_EVEN;
-        }
-        let eb = type_bytes(lt, 4);
-        // The set bits of lanes up to 4 bytes (`i8x16.popcnt`, then pairwise sums), the bytes of lanes past one
-        // swapped (`i8x16.shuffle`): `vector_bits`.
-        if t.b == 1 && (c == core::SIMD_POPCNT && eb <= 4 || c == core::SIMD_BSWAP && eb > 1) {
-            return true;
-        }
-        return c == core::SIMD_WRAP_ADD || c == core::SIMD_WRAP_SUB || c == core::SIMD_WRAP_NEG || c == core::SIMD_WRAP_MUL && eb > 1 || c == core::SIMD_MIN || c == core::SIMD_MAX || c == core::SIMD_WRAP_ABS || c == core::SIMD_ABS && (t.aux & VOP_SIGNED) == 0 || (c == core::SIMD_SAT_ADD || c == core::SIMD_SAT_SUB) && eb <= 2 || c == core::SIMD_ABS_DIFF && eb <= 4;
-    }
-
-    // `vop` `t` (`vop_form`) into instruction `i`.
-    // Whether masked pointer access `t` (`load_masked_ptr`, `store_masked_ptr`: pointer, mask, vector) is
-    // of a 16-byte vector under a constant mask of all or at most 4 active lanes: v128 instructions
-    // compute it (`vmask_reg`).
-    const fn mask_v128(self: &Self, t: Inst) bool {
-        let b = self.b();
-        let mut km: u64 = 0;
-        if t.b != 3 || t.c != VNONE || !self.const_of(b.pool[t.a as usize + 1], &mut km) {
-            return false;
-        }
-        let vt = self.vt(b.pool[t.a as usize + 2]);
-        if !vfit(vt) || type_bytes(vt, 4) != 16 {
-            return false;
-        }
-        km = trunc_to(km, lanes(vt));
-        return km == trunc_to(~0u64, lanes(vt)) || km.count_ones() <= 4;
+        return vop_form_of(self.b(), t);
     }
 
     // Masked pointer access `t` of `mask_v128` into instruction `i`, no lane tested: every lane by
@@ -8771,4 +6684,138 @@ extend Gen {
         self.c.op(w::END);
         return self.finish(s);
     }
+}
+
+/// Whether the wasm generator keeps `O_VOP` or vector conversion `t` for SIMD128 lowering.
+pub(package) const fn keeps_vop(cpu: Cpu, b: &Body, _i: u32, t: Inst) bool {
+    if cpu.vector < 16 {
+        return false;
+    }
+    if t.op == O_VOP {
+        return vop_form_of(b, t);
+    }
+    return conv_form_of(b, t);
+}
+
+const fn conv_form_of(b: &Body, t: Inst) bool {
+    let op = t.op;
+    let st = b.type_of(t.a);
+    if !is_vec(st) || !is_vec(t.ty) {
+        return false;
+    }
+    let fb = type_bytes(st, 4);
+    let tb = type_bytes(t.ty, 4);
+    let fe = type_bytes(lane_type(st), 4);
+    let te = type_bytes(lane_type(t.ty), 4);
+    if fb == 32 || tb == 32 {
+        let wide = op == O_SEXT || op == O_ZEXT || op == O_FPEXT || (op == O_SITOFP || op == O_UITOFP) && fe == 4;
+        let narrow = op == O_TRUNC || op == O_FPTRUNC || (op == O_FPTOSI || op == O_FPTOUI) && te == 4;
+        return fb == 16 && tb == 32 && wide && te == 2 * fe || fb == 32 && tb == 16 && narrow && fe == 2 * te;
+    }
+    if fb > 16 || tb > 16 {
+        return false;
+    }
+    if op == O_SITOFP || op == O_UITOFP {
+        return te == 4 && fe <= 4 || te == 8 && fe == 4;
+    }
+    if op == O_FPTOSI || op == O_FPTOUI {
+        return te == 4 && (fe == 4 || fe == 8);
+    }
+    return true;
+}
+
+const fn cast_inst_of(b: &Body, t: Inst) Inst {
+    let a = b.pool[t.a as usize];
+    let fl = lane_type(b.type_of(a));
+    let tl = lane_type(t.ty);
+    let fe = type_bytes(fl, 4);
+    let te = type_bytes(tl, 4);
+    let sg = (t.aux & VOP_SIGNED) != 0;
+    let op = if is_float(fl) && is_float(tl) {
+        ast::pick(fe < te, O_FPEXT, ast::pick(fe > te, O_FPTRUNC, 0))
+    } else if is_float(tl) {
+        ast::pick(sg, O_SITOFP, O_UITOFP)
+    } else if is_float(fl) {
+        ast::pick((t.aux & VOP_DSIGNED) != 0, O_FPTOSI, O_FPTOUI)
+    } else {
+        ast::pick(fe < te, ast::pick(sg, O_SEXT, O_ZEXT), ast::pick(fe > te, O_TRUNC, 0))
+    };
+    return Inst { op: op, ty: t.ty, aux: 0, a: a, b: 0, c: 0 };
+}
+
+const fn mask_v128_of(b: &Body, t: Inst) bool {
+    let mut km: u64 = 0;
+    if t.b != 3 || t.c != VNONE || !lv::const_of(b, b.pool[t.a as usize + 1], &mut km) {
+        return false;
+    }
+    let vt = b.type_of(b.pool[t.a as usize + 2]);
+    if !vfit(vt) || type_bytes(vt, 4) != 16 {
+        return false;
+    }
+    km = trunc_to(km, lanes(vt));
+    return km == trunc_to(~0u64, lanes(vt)) || km.count_ones() <= 4;
+}
+
+const fn vop_form_of(b: &Body, t: Inst) bool {
+    let code = (t.aux & VOP_CODE) as u32;
+    if t.b == 0 {
+        return false;
+    }
+    let t0 = b.type_of(b.pool[t.a as usize]);
+    if code == core::OP_CAST {
+        let ct = cast_inst_of(b, t);
+        return ct.op != 0 && conv_form_of(b, ct);
+    }
+    if code == core::OP_SHL_SCALAR || code == core::OP_SHR_SCALAR {
+        return vfit(t0) && t0 == t.ty;
+    }
+    if code < core::OP_SIMD || code >= core::OP_CMP_LANES {
+        return false;
+    }
+    let c = (code - core::OP_SIMD) as u8;
+    let rule = core::simd_op(c).rule;
+    if c == core::SIMD_LOAD_MASKED_PTR || c == core::SIMD_STORE_MASKED_PTR {
+        return mask_v128_of(b, t);
+    }
+    if c == core::SIMD_SWIZZLE_ZERO && t.c == VNONE {
+        return t.b == 2 && t.ty == t0 && lane_type(t0) == T_I8 && type_bytes(t0, 4) == 16 && b.type_of(
+            b.pool[t.a as usize + 1],
+        ) == t0;
+    }
+    if rule == core::SR_INDEX {
+        let two = c == core::SIMD_SHUFFLE && (t.b == 2 || t.b == 3) && b.type_of(b.pool[t.a as usize + 1]) == t0 && (t.b == 2 || b.type_of(
+            b.pool[t.a as usize + 2],
+        ) == t0);
+        return (c == core::SIMD_SWIZZLE && t.b == 1 || two) && t.c != VNONE && vfit(t0) && vfit(t.ty) && lane_type(t0) == lane_type(
+            t.ty,
+        );
+    }
+    if t.c != VNONE || !vfit(t0) {
+        return false;
+    }
+    if c >= core::SIMD_CMP_EQ && c <= core::SIMD_CMP_GE && !is_vec(t.ty) {
+        return type_bytes(t0, 4) == 16 && is_int(t.ty) && mask_cmp_of(b, t).is_some();
+    }
+    if rule == core::SR_BITCAST {
+        return vfit(t.ty) && type_bytes(t.ty, 4) == type_bytes(t0, 4);
+    }
+    let lt = lane_type(t0);
+    let fl = is_float(lt);
+    if rule == core::SR_REDUCE {
+        let tree = c == core::SIMD_REDUCE_ADD_TREE || c == core::SIMD_REDUCE_MUL_TREE;
+        let mul = c == core::SIMD_REDUCE_MUL || c == core::SIMD_REDUCE_MUL_ORD || c == core::SIMD_REDUCE_MUL_TREE;
+        let any = c == core::SIMD_REDUCE_ADD || c == core::SIMD_REDUCE_ADD_ORD || c >= core::SIMD_REDUCE_AND && c <= core::SIMD_REDUCE_XOR || c == core::SIMD_REDUCE_MIN || c == core::SIMD_REDUCE_MAX;
+        return t.ty == lt && t.b == 1 && (tree || !fl && (any || mul && lt != T_I8));
+    }
+    if rule != core::SR_VEC && c != core::SIMD_ABS_DIFF || t.ty != t0 || t.b == 2 && b.type_of(b.pool[t.a as usize + 1]) != t0 || t.b > 2 {
+        return false;
+    }
+    if fl {
+        return c == core::SIMD_MIN || c == core::SIMD_MAX || c == core::SIMD_MINIMUM || c == core::SIMD_MAXIMUM || c == core::SIMD_ABS || c >= core::SIMD_SQRT && c <= core::SIMD_ROUND_EVEN;
+    }
+    let eb = type_bytes(lt, 4);
+    if t.b == 1 && (c == core::SIMD_POPCNT && eb <= 4 || c == core::SIMD_BSWAP && eb > 1) {
+        return true;
+    }
+    return c == core::SIMD_WRAP_ADD || c == core::SIMD_WRAP_SUB || c == core::SIMD_WRAP_NEG || c == core::SIMD_WRAP_MUL && eb > 1 || c == core::SIMD_MIN || c == core::SIMD_MAX || c == core::SIMD_WRAP_ABS || c == core::SIMD_ABS && (t.aux & VOP_SIGNED) == 0 || (c == core::SIMD_SAT_ADD || c == core::SIMD_SAT_SUB) && eb <= 2 || c == core::SIMD_ABS_DIFF && eb <= 4;
 }

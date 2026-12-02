@@ -1173,11 +1173,7 @@ pub(package) const fn is64(qk: u8, q: u32) bool {
 /// The log2 of the bytes of the float register variant `q` of kind `qk` names: 0 b, 1 h, 2 s, 3 d,
 /// 4 q.
 pub(package) const fn fsize(qk: u8, q: u32) u32 {
-    let ft = if qk == Q::CVT {
-        q >> 1
-    } else {
-        q
-    };
+    let ft = ast::pick(qk == Q::CVT, q >> 1, q);
     return switch qk {
         Q::FT | Q::CVT => switch ft {
             0 => 2u32,
@@ -1244,10 +1240,69 @@ const fn lane_bits(i: u32, sz: u32) u32 {
     return (sb >> 3 & 1) << 30 | (sb >> 2 & 1) << 12 | (sb & 3) << 10;
 }
 
+// Single-field operand descriptor: bit position `sh`, bit width `w` (0 = not a simple field), mode
+// (`FM_U` unsigned with minimum `lo`, `FM_BIAS` unsigned biased by `lo`, `FM_S` signed shifted left
+// by `lo`, `FM_US` unsigned shifted left by `lo`).
+const FM_U: u8 = 0;
+const FM_BIAS: u8 = 1;
+const FM_S: u8 = 2;
+const FM_US: u8 = 3;
+
+struct FieldSpec {
+    sh: u8,
+    w: u8,
+    mode: u8,
+    lo: i32,
+}
+
+const fn fs(sh: u8, w: u8, mode: u8, lo: i32) FieldSpec {
+    return FieldSpec { sh: sh, w: w, mode: mode, lo: lo };
+}
+
+const fn field_spec(k: u8) FieldSpec {
+    return switch k {
+        K::RMX | K::IMM5 | K::SHL32 => fs(16, 5, FM_U, 0),
+        K::COND => fs(12, 4, FM_U, 0),
+        K::CONDM | K::NZCV | K::PD => fs(0, 4, FM_U, 0),
+        K::IMM16 => fs(5, 16, FM_U, 0),
+        K::UDF16 => fs(0, 16, FM_U, 0),
+        K::FPIMM => fs(13, 8, FM_U, 0),
+        K::RTB | K::FELEM | K::ZL1 | K::V1QD | K::L2B | K::L3B | K::L4B => fs(0, 5, FM_U, 0),
+        K::M0 | K::MZA | K::XLR | K::PAT | K::T1B | K::T2B | K::T3B | K::T4B => fs(5, 5, FM_U, 0),
+        K::BARRIER | K::ISB => fs(8, 4, FM_U, 0),
+        K::PG | K::PGZ | K::PGM => fs(10, 3, FM_U, 0),
+        K::PMM => fs(13, 3, FM_U, 0),
+        K::UIMM8 => fs(10, 8, FM_U, 0),
+        K::VLX => fs(13, 1, FM_U, 0),
+        K::IMM4X => fs(11, 4, FM_U, 0),
+        K::IMM6X => fs(10, 6, FM_U, 0),
+        K::SHL8 => fs(16, 3, FM_U, 0),
+        K::SHL16 => fs(16, 4, FM_U, 0),
+        K::SYSREG => fs(5, 15, FM_U, 0x4000),
+        K::ZAMASK => fs(0, 8, FM_U, 1),
+        K::PND => fs(0, 3, FM_BIAS, 8),
+        K::PNGZ | K::PNG => fs(10, 3, FM_BIAS, 8),
+        K::MULVL => fs(16, 4, FM_BIAS, 1),
+        K::SIMM6 => fs(5, 6, FM_S, 0),
+        K::SIMM5 => fs(16, 5, FM_S, 0),
+        K::SIMM8 => fs(10, 8, FM_S, 0),
+        K::L26 => fs(0, 26, FM_S, 2),
+        K::L19 => fs(5, 19, FM_S, 2),
+        K::L14 => fs(5, 14, FM_S, 2),
+        K::ZL2 => fs(1, 4, FM_US, 1),
+        K::ZL4 => fs(2, 3, FM_US, 2),
+        _ => fs(0, 0, FM_U, 0),
+    };
+}
+
 // The bits kind `k` takes in a row of variant `q`.
 const fn kmask(k: u8, q: u32) u32 {
     if is_reg(k) {
         return 31u32 << reg_pos(k);
+    }
+    let f = field_spec(k);
+    if f.w != 0 {
+        return (1u32 << f.w as u32) - 1 << f.sh as u32;
     }
     return switch k {
         K::AIMM => 0xFFFu32 << 10 | 1u32 << 22,
@@ -1258,59 +1313,25 @@ const fn kmask(k: u8, q: u32) u32 {
         K::SHL | K::SHR | K::BFX | K::BFIZ => 0x3Fu32 << 16 | 0x3Fu32 << 10,
         K::LSH | K::ASH => 3u32 << 22 | 0x3Fu32 << 10,
         K::EXT => 7u32 << 13 | 7u32 << 10,
-        K::RMX | K::IMM5 => 31u32 << 16,
-        K::COND | K::CONDI => 15u32 << 12,
-        K::CONDM | K::NZCV | K::PD => 15u32,
-        K::IMM16 => 0xFFFFu32 << 5,
-        K::UDF16 => 0xFFFFu32,
-        K::FPIMM => 0xFFu32 << 13,
+        K::CONDI => 15u32 << 12,
         K::BMASK => 7u32 << 16 | 31u32 << 5,
-        K::L26 => 0x3FFFFFFu32,
-        K::L19 => 0x7FFFFu32 << 5,
-        K::L14 => 0x3FFFu32 << 5,
         K::ADR | K::ADRP => 3u32 << 29 | 0x7FFFFu32 << 5,
         K::TBIT => 1u32 << 31 | 31u32 << 19,
-        K::RTB | K::FELEM | K::ZL1 => 31u32,
         K::MU12 => 31u32 << 5 | 0xFFFu32 << 10,
         K::MS9 | K::MPRE9 | K::MPOST9 => 31u32 << 5 | 0x1FFu32 << 12,
         K::MREG => 31u32 << 5 | 31u32 << 16 | 7u32 << 13 | 1u32 << 12,
         K::MP7 | K::MPRE7 | K::MPOST7 => 31u32 << 5 | 0x7Fu32 << 15,
-        K::M0 | K::MZA | K::XLR => 31u32 << 5,
-        K::SYSREG => 0x7FFFu32 << 5,
-        K::BARRIER | K::ISB => 15u32 << 8,
-        K::RNM | K::VNM => 31u32 << 5 | 31u32 << 16,
-        K::PG | K::PGZ | K::PGM | K::PNGZ | K::PNG => 7u32 << 10,
-        K::PMM => 7u32 << 13,
-        K::PND => 7u32,
-        K::ZL2 => 15u32 << 1,
-        K::ZL4 => 7u32 << 2,
+        K::RNM | K::VNM | K::MSVR | K::ELB | K::ELH | K::ELS | K::ELD => 31u32 << 5 | 31u32 << 16,
         K::ZAT => (1u32 << q) - 1,
         K::ZASL => 15u32 | 1u32 << 15 | 3u32 << 13,
         K::ZAARR => 3u32 << 13 | 15u32,
-        K::ZAMASK => 0xFFu32,
-        K::PAT => 31u32 << 5,
-        K::MULVL => 15u32 << 16,
-        K::SIMM6 => 0x3Fu32 << 5,
-        K::SIMM5 => 31u32 << 16,
-        K::SIMM8 | K::UIMM8 => 0xFFu32 << 10,
-        K::V1QD => 31u32,
         K::MSV => 31u32 << 5 | 15u32 << 16,
-        K::MSVR => 31u32 << 5 | 31u32 << 16,
-        K::VLX => 1u32 << 13,
-        K::ELB | K::ELH | K::ELS | K::ELD => 31u32 << 5 | 31u32 << 16,
         K::EDD => 31u32 | 31u32 << 16,
         K::EN4D => 31u32 << 5 | 15u32 << 11,
         K::LNB => 31u32 | 1u32 << 30 | 1u32 << 12 | 3u32 << 10,
         K::LNH => 31u32 | 1u32 << 30 | 1u32 << 12 | 1u32 << 11,
         K::LNS => 31u32 | 1u32 << 30 | 1u32 << 12,
         K::LND => 31u32 | 1u32 << 30,
-        K::L2B | K::L3B | K::L4B => 31u32,
-        K::T1B | K::T2B | K::T3B | K::T4B => 31u32 << 5,
-        K::IMM4X => 15u32 << 11,
-        K::SHL8 => 7u32 << 16,
-        K::SHL16 => 15u32 << 16,
-        K::SHL32 => 31u32 << 16,
-        K::IMM6X => 0x3Fu32 << 10,
         _ => 0,
     };
 }
@@ -1391,11 +1412,7 @@ pub(package) const fn bitmask_value(nrs: u32, x: bool) Option<u64> {
         return None;
     }
     let ones = (1u64 << (s + 1) as u64) - 1;
-    let emask = if esize == 64 {
-        0xFFFFFFFFFFFFFFFFu64
-    } else {
-        (1u64 << esize as u64) - 1
-    };
+    let emask = ast::pick(esize == 64, ~0u64, (1u64 << (esize & 63) as u64) - 1);
     let mut e = ones;
     if rr != 0 {
         e = (ones >> rr as u64 | ones << (esize - rr) as u64) & emask;
@@ -1469,6 +1486,33 @@ pub(package) const fn encode(r: Row, q0: u32, v: &Vals, out: &mut u32) bool {
             at += 1;
             continue;
         }
+        let f = field_spec(k);
+        if f.w != 0 {
+            let m = (1u32 << f.w as u32) - 1;
+            let maxu = m as i64;
+            let fok = if f.mode == FM_U {
+                w |= (a as u32 & m) << f.sh as u32;
+                within(a, f.lo, maxu)
+            } else if f.mode == FM_BIAS {
+                let bias = f.lo as i64;
+                w |= ((a - bias) as u32 & m) << f.sh as u32;
+                within(a, bias, bias + maxu)
+            } else {
+                let sc = f.lo as i64;
+                let half = 1i64 << f.w as i64 - 1;
+                w |= ((a >> sc) as u32 & m) << f.sh as u32;
+                (a & (1i64 << sc) - 1) == 0 && within(
+                    a >> sc,
+                    ast::pick(f.mode == FM_S, -half, 0),
+                    ast::pick(f.mode == FM_S, half - 1, maxu),
+                )
+            };
+            if !fok {
+                return false;
+            }
+            at += 1;
+            continue;
+        }
         let mut ok = true;
         switch k {
             K::AIMM => {
@@ -1497,12 +1541,8 @@ pub(package) const fn encode(r: Row, q0: u32, v: &Vals, out: &mut u32) bool {
                 w |= imm << 5 | (hw & 3) << 21;
                 ok = ok && hw < 4 && (k == K::MOVZV || x || imm != 0xFFFF);
             },
-            K::IMMR => {
-                w |= (a as u32 & 0x3F) << 16;
-                ok = within(a, 0, wbits - 1);
-            },
-            K::IMMS => {
-                w |= (a as u32 & 0x3F) << 10;
+            K::IMMR | K::IMMS => {
+                w |= (a as u32 & 0x3F) << ast::pick(k == K::IMMR, 16u32, 10u32);
                 ok = within(a, 0, wbits - 1);
             },
             K::SHL => {
@@ -1529,37 +1569,12 @@ pub(package) const fn encode(r: Row, q0: u32, v: &Vals, out: &mut u32) bool {
                 w |= (a as u32 & 7) << 13 | (b as u32 & 7) << 10;
                 ok = within(a, 0, 7) && within(b, 0, 4);
             },
-            K::RMX | K::IMM5 => {
-                w |= (a as u32 & 31) << 16;
-                ok = within(a, 0, 31);
-            },
-            K::COND => {
-                w |= (a as u32 & 15) << 12;
-                ok = within(a, 0, 15);
-            },
             K::CONDI => {
                 w |= ((a as u32 ^ 1) & 15) << 12;
                 ok = within(a, 0, 13);
             },
-            K::CONDM | K::NZCV | K::PD => {
-                w |= a as u32 & 15;
-                ok = within(a, 0, 15);
-            },
-            K::IMM16 => {
-                w |= (a as u32 & 0xFFFF) << 5;
-                ok = within(a, 0, 0xFFFF);
-            },
-            K::UDF16 => {
-                w |= a as u32 & 0xFFFF;
-                ok = within(a, 0, 0xFFFF);
-            },
-            K::FPIMM => {
-                w |= (a as u32 & 0xFF) << 13;
-                ok = within(a, 0, 0xFF);
-            },
             K::BMASK => {
                 let mut m: u32 = 0;
-                ok = true;
                 for q in 0..8u32 {
                     let y = a as u64 >> (8 * q) as u64 & 0xFF;
                     ok = ok && (y == 0 || y == 0xFF);
@@ -1570,35 +1585,16 @@ pub(package) const fn encode(r: Row, q0: u32, v: &Vals, out: &mut u32) bool {
             K::FZERO | K::SMSM | K::SMZA => {
                 ok = a == 0;
             },
-            K::L26 => {
-                w |= (a >> 2) as u32 & 0x3FFFFFF;
-                ok = (a & 3) == 0 && within(a, -(1i64 << 27), (1i64 << 27) - 4);
-            },
-            K::L19 => {
-                w |= ((a >> 2) as u32 & 0x7FFFF) << 5;
-                ok = (a & 3) == 0 && within(a, -(1i64 << 20), (1i64 << 20) - 4);
-            },
-            K::L14 => {
-                w |= ((a >> 2) as u32 & 0x3FFF) << 5;
-                ok = (a & 3) == 0 && within(a, -(1i64 << 15), (1i64 << 15) - 4);
-            },
-            K::ADR => {
-                let u = a as u32;
+            K::ADR | K::ADRP => {
+                let sh = ast::pick(k == K::ADRP, 12i64, 0i64);
+                let s = a >> sh;
+                let u = s as u32;
                 w |= (u & 3) << 29 | (u >> 2 & 0x7FFFF) << 5;
-                ok = within(a, -(1i64 << 20), (1i64 << 20) - 1);
-            },
-            K::ADRP => {
-                let u = (a >> 12) as u32;
-                w |= (u & 3) << 29 | (u >> 2 & 0x7FFFF) << 5;
-                ok = (a & 0xFFF) == 0 && within(a >> 12, -(1i64 << 20), (1i64 << 20) - 1);
+                ok = (a & (1i64 << sh) - 1) == 0 && within(s, -(1i64 << 20), (1i64 << 20) - 1);
             },
             K::TBIT => {
                 w |= (a as u32 >> 5 & 1) << 31 | (a as u32 & 31) << 19;
                 ok = within(a, 0, 63);
-            },
-            K::RTB | K::FELEM | K::ZL1 => {
-                w |= a as u32 & 31;
-                ok = within(a, 0, 31);
             },
             K::MU12 => {
                 let s = ldst_scale(w) as i64;
@@ -1624,45 +1620,9 @@ pub(package) const fn encode(r: Row, q0: u32, v: &Vals, out: &mut u32) bool {
                 w |= (a as u32 & 31) << 5 | ((b >> s) as u32 & 0x7F) << 15;
                 ok = within(a, 0, 31) && (b & (1i64 << s) - 1) == 0 && within(b >> s, -64, 63);
             },
-            K::M0 | K::MZA | K::XLR => {
-                w |= (a as u32 & 31) << 5;
-                ok = within(a, 0, 31);
-            },
-            K::SYSREG => {
-                w |= (a as u32 & 0x7FFF) << 5;
-                ok = within(a, 0x4000, 0x7FFF);
-            },
-            K::BARRIER | K::ISB => {
-                w |= (a as u32 & 15) << 8;
-                ok = within(a, 0, 15);
-            },
             K::RNM | K::VNM => {
                 w |= (a as u32 & 31) << 5 | (a as u32 & 31) << 16;
                 ok = within(a, 0, 31);
-            },
-            K::PG | K::PGZ | K::PGM => {
-                w |= (a as u32 & 7) << 10;
-                ok = within(a, 0, 7);
-            },
-            K::PMM => {
-                w |= (a as u32 & 7) << 13;
-                ok = within(a, 0, 7);
-            },
-            K::PND => {
-                w |= (a - 8) as u32 & 7;
-                ok = within(a, 8, 15);
-            },
-            K::PNGZ | K::PNG => {
-                w |= ((a - 8) as u32 & 7) << 10;
-                ok = within(a, 8, 15);
-            },
-            K::ZL2 => {
-                w |= (a as u32 >> 1 & 15) << 1;
-                ok = within(a, 0, 30) && (a & 1) == 0;
-            },
-            K::ZL4 => {
-                w |= (a as u32 >> 2 & 7) << 2;
-                ok = within(a, 0, 28) && (a & 3) == 0;
             },
             K::ZAT => {
                 w |= a as u32 & (1u32 << q) - 1;
@@ -1683,38 +1643,6 @@ pub(package) const fn encode(r: Row, q0: u32, v: &Vals, out: &mut u32) bool {
                 w |= (a as u32 & 3) << 13 | b as u32 & 15;
                 ok = within(a, 0, 3) && within(b, 0, 15);
             },
-            K::ZAMASK => {
-                w |= a as u32 & 0xFF;
-                ok = within(a, 1, 0xFF);
-            },
-            K::PAT => {
-                w |= (a as u32 & 31) << 5;
-                ok = within(a, 0, 31);
-            },
-            K::MULVL => {
-                w |= ((a - 1) as u32 & 15) << 16;
-                ok = within(a, 1, 16);
-            },
-            K::SIMM6 => {
-                w |= (a as u32 & 0x3F) << 5;
-                ok = within(a, -32, 31);
-            },
-            K::SIMM5 => {
-                w |= (a as u32 & 31) << 16;
-                ok = within(a, -16, 15);
-            },
-            K::SIMM8 => {
-                w |= (a as u32 & 0xFF) << 10;
-                ok = within(a, -128, 127);
-            },
-            K::UIMM8 => {
-                w |= (a as u32 & 0xFF) << 10;
-                ok = within(a, 0, 255);
-            },
-            K::V1QD => {
-                w |= a as u32 & 31;
-                ok = within(a, 0, 31);
-            },
             K::MSV => {
                 let g = group(r);
                 w |= (a as u32 & 31) << 5 | ((b / g) as u32 & 15) << 16;
@@ -1723,10 +1651,6 @@ pub(package) const fn encode(r: Row, q0: u32, v: &Vals, out: &mut u32) bool {
             K::MSVR => {
                 w |= (a as u32 & 31) << 5 | (b as u32 & 31) << 16;
                 ok = within(a, 0, 31) && within(b, 0, 31);
-            },
-            K::VLX => {
-                w |= (a as u32 & 1) << 13;
-                ok = within(a, 0, 1);
             },
             K::ELB | K::ELH | K::ELS | K::ELD => {
                 let sz = el_size(k);
@@ -1745,26 +1669,6 @@ pub(package) const fn encode(r: Row, q0: u32, v: &Vals, out: &mut u32) bool {
                 let sz = el_size(k);
                 w |= a as u32 & 31 | lane_bits(b as u32, sz);
                 ok = within(a, 0, 31) && within(b, 0, (16i64 >> sz as i64) - 1);
-            },
-            K::L2B | K::L3B | K::L4B => {
-                w |= a as u32 & 31;
-                ok = within(a, 0, 31);
-            },
-            K::T1B | K::T2B | K::T3B | K::T4B => {
-                w |= (a as u32 & 31) << 5;
-                ok = within(a, 0, 31);
-            },
-            K::IMM4X => {
-                w |= (a as u32 & 15) << 11;
-                ok = within(a, 0, 15);
-            },
-            K::SHL8 | K::SHL16 | K::SHL32 => {
-                w |= a as u32 << 16;
-                ok = within(a, 0, (8i64 << (k - K::SHL8) as i64) - 1);
-            },
-            K::IMM6X => {
-                w |= (a as u32 & 0x3F) << 10;
-                ok = within(a, 0, 63);
             },
             _ => {
                 ok = false;
@@ -1806,6 +1710,24 @@ pub(package) const fn decode_row(r: Row, w: u32, qo: &mut u32, v: &mut Vals) boo
             at += 1;
             continue;
         }
+        let f = field_spec(k);
+        if f.w != 0 {
+            let raw = w >> f.sh as u32 & (1u32 << f.w as u32) - 1;
+            if f.mode == FM_U && raw as i32 < f.lo {
+                return false;
+            }
+            v[at] = if f.mode == FM_U {
+                raw
+            } else if f.mode == FM_BIAS {
+                raw as i64 + f.lo as i64
+            } else if f.mode == FM_S {
+                sext(raw, f.w) << f.lo as i64
+            } else {
+                raw as i64 << f.lo as i64
+            };
+            at += 1;
+            continue;
+        }
         let mut ok = true;
         switch k {
             K::AIMM => {
@@ -1832,20 +1754,13 @@ pub(package) const fn decode_row(r: Row, w: u32, qo: &mut u32, v: &mut Vals) boo
                 if k == K::MOVNV {
                     u = ~u & wmask(x);
                 }
-                v[at] = if x {
-                    u as i64
-                } else {
-                    (u as u32) as i32
-                };
+                v[at] = ast::pick(x, u as i64, (u as u32) as i32);
                 ok = (imm != 0 || hw == 0) && (x || hw < 2) && (k == K::MOVZV || x || imm != 0xFFFF);
             },
-            K::IMMR => {
-                v[at] = immr;
-                ok = immr < wbits;
-            },
-            K::IMMS => {
-                v[at] = imms;
-                ok = imms < wbits;
+            K::IMMR | K::IMMS => {
+                let iv = ast::pick(k == K::IMMR, immr, imms);
+                v[at] = iv;
+                ok = iv < wbits;
             },
             K::SHL => {
                 v[at] = wbits - immr;
@@ -1875,28 +1790,10 @@ pub(package) const fn decode_row(r: Row, w: u32, qo: &mut u32, v: &mut Vals) boo
                 v[at + 1] = w >> 10 & 7;
                 ok = v[at + 1] <= 4;
             },
-            K::RMX | K::IMM5 => {
-                v[at] = w >> 16 & 31;
-            },
-            K::COND => {
-                v[at] = w >> 12 & 15;
-            },
             K::CONDI => {
                 let c = w >> 12 & 15;
                 v[at] = c ^ 1;
                 ok = c < 14;
-            },
-            K::CONDM | K::NZCV | K::PD => {
-                v[at] = w & 15;
-            },
-            K::IMM16 => {
-                v[at] = w >> 5 & 0xFFFF;
-            },
-            K::UDF16 => {
-                v[at] = w & 0xFFFF;
-            },
-            K::FPIMM => {
-                v[at] = w >> 13 & 0xFF;
             },
             K::BMASK => {
                 let m = (w >> 16 & 7) << 5 | w >> 5 & 31;
@@ -1911,26 +1808,11 @@ pub(package) const fn decode_row(r: Row, w: u32, qo: &mut u32, v: &mut Vals) boo
             K::FZERO | K::SMSM | K::SMZA => {
                 v[at] = 0;
             },
-            K::L26 => {
-                v[at] = sext(w & 0x3FFFFFF, 26) << 2;
-            },
-            K::L19 => {
-                v[at] = sext(w >> 5 & 0x7FFFF, 19) << 2;
-            },
-            K::L14 => {
-                v[at] = sext(w >> 5 & 0x3FFF, 14) << 2;
-            },
-            K::ADR => {
-                v[at] = sext((w >> 5 & 0x7FFFF) << 2 | w >> 29 & 3, 21);
-            },
-            K::ADRP => {
-                v[at] = sext((w >> 5 & 0x7FFFF) << 2 | w >> 29 & 3, 21) << 12;
+            K::ADR | K::ADRP => {
+                v[at] = sext((w >> 5 & 0x7FFFF) << 2 | w >> 29 & 3, 21) << ast::pick(k == K::ADRP, 12i64, 0i64);
             },
             K::TBIT => {
                 v[at] = w >> 31 << 5 | w >> 19 & 31;
-            },
-            K::RTB | K::FELEM | K::ZL1 => {
-                v[at] = w & 31;
             },
             K::MU12 => {
                 v[at] = w >> 5 & 31;
@@ -1952,37 +1834,9 @@ pub(package) const fn decode_row(r: Row, w: u32, qo: &mut u32, v: &mut Vals) boo
                 v[at] = w >> 5 & 31;
                 v[at + 1] = sext(w >> 15 & 0x7F, 7) << pair_scale(w) as i64;
             },
-            K::M0 | K::MZA | K::XLR => {
-                v[at] = w >> 5 & 31;
-            },
-            K::SYSREG => {
-                v[at] = w >> 5 & 0x7FFF;
-                ok = v[at] >= 0x4000;
-            },
-            K::BARRIER | K::ISB => {
-                v[at] = w >> 8 & 15;
-            },
             K::RNM | K::VNM => {
                 v[at] = w >> 5 & 31;
                 ok = (w >> 5 & 31) == (w >> 16 & 31);
-            },
-            K::PG | K::PGZ | K::PGM => {
-                v[at] = w >> 10 & 7;
-            },
-            K::PMM => {
-                v[at] = w >> 13 & 7;
-            },
-            K::PND => {
-                v[at] = (w & 7) as i64 + 8;
-            },
-            K::PNGZ | K::PNG => {
-                v[at] = (w >> 10 & 7) as i64 + 8;
-            },
-            K::ZL2 => {
-                v[at] = (w >> 1 & 15) as i64 * 2;
-            },
-            K::ZL4 => {
-                v[at] = (w >> 2 & 7) as i64 * 4;
             },
             K::ZAT => {
                 v[at] = w & (1u32 << q) - 1;
@@ -1998,31 +1852,6 @@ pub(package) const fn decode_row(r: Row, w: u32, qo: &mut u32, v: &mut Vals) boo
                 v[at] = w >> 13 & 3;
                 v[at + 1] = w & 15;
             },
-            K::ZAMASK => {
-                v[at] = w & 0xFF;
-                ok = v[at] != 0;
-            },
-            K::PAT => {
-                v[at] = w >> 5 & 31;
-            },
-            K::MULVL => {
-                v[at] = (w >> 16 & 15) as i64 + 1;
-            },
-            K::SIMM6 => {
-                v[at] = sext(w >> 5 & 0x3F, 6);
-            },
-            K::SIMM5 => {
-                v[at] = sext(w >> 16 & 31, 5);
-            },
-            K::SIMM8 => {
-                v[at] = sext(w >> 10 & 0xFF, 8);
-            },
-            K::UIMM8 => {
-                v[at] = w >> 10 & 0xFF;
-            },
-            K::V1QD => {
-                v[at] = w & 31;
-            },
             K::MSV => {
                 v[at] = w >> 5 & 31;
                 v[at + 1] = sext(w >> 16 & 15, 4) * group(r);
@@ -2030,9 +1859,6 @@ pub(package) const fn decode_row(r: Row, w: u32, qo: &mut u32, v: &mut Vals) boo
             K::MSVR => {
                 v[at] = w >> 5 & 31;
                 v[at + 1] = w >> 16 & 31;
-            },
-            K::VLX => {
-                v[at] = w >> 13 & 1;
             },
             K::ELB | K::ELH | K::ELS | K::ELD => {
                 let sz = el_size(k);
@@ -2058,21 +1884,6 @@ pub(package) const fn decode_row(r: Row, w: u32, qo: &mut u32, v: &mut Vals) boo
                 let sb = (w >> 30 & 1) << 3 | (w >> 12 & 1) << 2 | w >> 10 & 3;
                 v[at] = w & 31;
                 v[at + 1] = sb >> sz;
-            },
-            K::L2B | K::L3B | K::L4B => {
-                v[at] = w & 31;
-            },
-            K::T1B | K::T2B | K::T3B | K::T4B => {
-                v[at] = w >> 5 & 31;
-            },
-            K::IMM4X => {
-                v[at] = w >> 11 & 15;
-            },
-            K::SHL8 | K::SHL16 | K::SHL32 => {
-                v[at] = (w >> 16) as i64 & (8i64 << (k - K::SHL8) as i64) - 1;
-            },
-            K::IMM6X => {
-                v[at] = w >> 10 & 0x3F;
             },
             _ => {
                 ok = false;

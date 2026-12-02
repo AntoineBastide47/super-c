@@ -699,11 +699,7 @@ extend CEmit {
     /// constants taken from `proto`.
     pub(package) fn new_like(proto: &CEmit) CEmit {
         let mut c = CEmit::make(proto.pkg, mbe::Mangler::new_like(&proto.mg), proto.backends.clone(), proto.vec_prog);
-        c.base = if proto.shared {
-            proto
-        } else {
-            proto.base
-        };
+        c.base = pick::<*const CEmit>(proto.shared, proto, proto.base);
         return c;
     }
 
@@ -866,163 +862,18 @@ extend CEmit {
             pkg: pkg,
             lir: lir,
             backends: backends,
-            snap_out: null,
-            snap_took: false,
             simd_on: simd_on,
             vec_prog: vec_prog,
             no_split: pk.native,
-            render_all: false,
-            disp: Vector::<String>::new(),
-            disp_k: Vector::<u32>::new(),
-            fwd_spelled: 0,
             simd_trace: stdlib::env_is("SC_SIMD_TRACE", "1"),
             fs: pk.features,
-            out: String::new(),
-            err: "",
-            refused: Vector::<Refusal>::new(),
             mg: mg,
-            collect_demand: false,
-            arr_ret: false,
-            noret: false,
-            demand: Vector::<Demand>::new(),
-            glue_envs: Vector::<GlueEnv>::new(),
-            cap_base: 0,
-            cap_on: false,
-            cap_mut: 0,
-            cap_pool: String::new(),
-            cap_off: Vector::<u32>::new(),
-            cap_len: Vector::<u32>::new(),
-            aux: String::new(),
-            env_fwd: String::new(),
-            env_skip: Map::<u64, u64>::new(),
-            env_hashes: Vector::<u64>::new(),
-            mret: String::new(),
-            stat_decls: String::new(),
-            fn_attrs: String::new(),
-            blk_defs: String::new(),
-            blk_seen: Set::<u64>::new(),
-            blk_due: Vector::<DefId>::new(),
-            dyn_due: Vector::<DynDue>::new(),
-            dyn_flushing: false,
-            blk_protos: String::new(),
-            uses_tasks: 0,
-            stat_seen: Set::<u64>::new(),
-            stat_items: Vector::<StatRef>::new(),
-            glue: Vector::<StatRef>::new(),
-            glue_seen: Set::<u64>::new(),
-            extern_protos: String::new(),
-            extern_seen: Set::<u64>::new(),
-            dyn_defs: String::new(),
-            dyn_def_seen: Set::<u64>::new(),
-            dyn_tabs: String::new(),
-            dyn_tab_seen: Set::<u64>::new(),
-            dyn_decls: String::new(),
-            ti_reqs: Vector::<StatRef>::new(),
-            ti_seen: Set::<u64>::new(),
-            ext_backed: Set::<u64>::new(),
-            sent_decls: String::new(),
-            sent_defs: String::new(),
-            sent_seen: Set::<u64>::new(),
-            sx_emitted: Vector::<bool>::new(),
-            sx_lbl: Vector::<bool>::new(),
-            sx_fell: false,
-            sx_nest: 0,
-            sx_goto: false,
             sx_sw_brk: cfl::NONE,
-            sx_coal: Vector::<u32>::new(),
-            sx_nm_pool: String::new(),
-            sx_nm_off: Vector::<u32>::new(),
-            sx_nm_len: Vector::<u32>::new(),
-            sx_used: Vector::<bool>::new(),
-            sx_rw: Vector::<bool>::new(),
-            sx_addr: Vector::<bool>::new(),
-            sx_drop: Vector::<bool>::new(),
-            sx_uses: Vector::<u32>::new(),
-            sx_bare: Vector::<u32>::new(),
-            sx_deref: Vector::<u32>::new(),
-            sx_gload: Vector::<u32>::new(),
-            sx_inline: Vector::<u32>::new(),
-            sx_rtrap: Vector::<u8>::new(),
-            sx_call_fwd: Vector::<bool>::new(),
-            sx_cs_pool: String::new(),
-            sx_cs_off: Vector::<u32>::new(),
-            sx_cs_len: Vector::<u32>::new(),
-            assert_helpers: 0,
-            lit_on: false,
-            lit_ids: Vector::<u32>::new(),
-            lit_decls: String::new(),
-            sx_fuse: Vector::<bool>::new(),
-            sx_declared: Vector::<bool>::new(),
             sx_skip_place: ir::IR_NONE,
             sx_skip_rvalue: ir::IR_NONE,
-            line_pool: Vector::<u32>::new(),
-            line_off: Vector::<u64>::new(),
-            sym_memo: Map::<u64, u64>::new(),
             sym_memo_ctx: -2,
-            conf_ix: Map::<u64, Vector<u64>>::new(),
-            conf_mods: 0,
-            base: null,
-            shared: false,
             build_fs: cf::close(pk.features),
-            sym_pool: String::new(),
-            sym_off: Vector::<u32>::new(),
-            sym_len: Vector::<u32>::new(),
-            sym_hash: Vector::<u64>::new(),
-            scratch: Vector::<String>::new(),
-            cf_pool: Vector::<cfl::CFlow>::new(),
-            u32_pool: Vector::<Vector<u32>>::new(),
-            bool_pool: Vector::<Vector<bool>>::new(),
-            decl_memo: Map::<u64, u64>::new(),
-            decl_txt: Vector::<String>::new(),
-            destr_memo: Map::<u64, u64>::new(),
-            wx_on: false,
-            wx_woff: Vector::<u32>::new(),
-            wx_wst: Vector::<u32>::new(),
-            wx_coff: Vector::<u32>::new(),
-            wx_cblk: Vector::<u32>::new(),
-            wx_sblk: Vector::<u32>::new(),
-            pv_on: false,
-            pv_void: Vector::<bool>::new(),
-            decl_mode: Vector::<u8>::new(),
-            cf_ext: null,
-            sx_reserved: Map::<u64, u64>::new(),
-            sx_assigned: Map::<u64, u64>::new(),
-            sx_seen_ty: Map::<u64, u64>::new(),
-            demand_seen: Set::<u64>::new(),
-            ti_memo2: Map::<u64, u64>::new(),
-            sh_on: false,
-            sh_env_k: Vector::<u64>::new(),
-            sh_env_e: Vector::<u32>::new(),
-            sh_stat_k: Vector::<u64>::new(),
-            sh_stat_v: Vector::<u32>::new(),
-            sh_glue_k: Vector::<u64>::new(),
-            sh_glue_v: Vector::<u32>::new(),
-            sh_ext_k: Vector::<u64>::new(),
-            sh_ext_e: Vector::<u32>::new(),
-            sh_dyd_k: Vector::<u64>::new(),
-            sh_dyd_e: Vector::<u32>::new(),
-            sh_dyt_k: Vector::<u64>::new(),
-            sh_dyt_e: Vector::<u32>::new(),
-            sh_dyt_e2: Vector::<u32>::new(),
-            sh_blk_k: Vector::<u64>::new(),
-            sh_blk_e: Vector::<u32>::new(),
-            sh_blk_e2: Vector::<u32>::new(),
-            sh_sent_k: Vector::<u64>::new(),
-            sh_sent_e: Vector::<u32>::new(),
-            sh_sent_e2: Vector::<u32>::new(),
-            sh_ti_k: Vector::<u64>::new(),
-            sh_ti_v: Vector::<u32>::new(),
-            sh_aux_k: Vector::<u64>::new(),
-            sh_aux_e: Vector::<u32>::new(),
-            aux_own: Vector::<ModuleId>::new(),
-            stat_end: Vector::<u32>::new(),
-            dyt_own: Vector::<ModuleId>::new(),
-            dyt_sym: Vector::<String>::new(),
             dyl: DynLir::new(0, false),
-            hdr_k: Vector::<ModuleId>::new(),
-            hdr_h: Vector::<u64>::new(),
-            tid_start: Vector::<u32>::new(),
-            tid_pool: Vector::<u64>::new(),
             pr: prb::Probe::new(stdlib::getenv("SC_CEMIT_STATS") != null, stdlib::getenv("SC_BUILD_MEM") != null),
         };
     }
@@ -2372,6 +2223,23 @@ extend CEmit {
 
     // Close the `<name>_ret` typedef in `aux` (owned by module `m`) and open the signature
     // `<name>_ret <fname>(`.
+    fn emit_ret_pack_typedef(self: &mut Self, m: ModuleId, tys: &Vector<TypeId>, name: str, fname: str) bool {
+        let mut pk = self.sget();
+        if !self.mg.ret_pack(m, tys, &mut pk) {
+            self.sput(pk);
+            return self.fail("ctype");
+        }
+        self.aux.push_str("typedef struct ");
+        self.aux.push_string(&pk);
+        self.hdr_dep(m, &pk);
+        self.sput(pk);
+        self.close_ret_typedef(m, name, fname);
+        self.mret.truncate(0);
+        self.mret.push_str(name);
+        self.mret.push_str("_ret");
+        return true;
+    }
+
     fn close_ret_typedef(self: &mut Self, m: ModuleId, name: str, fname: str) {
         self.aux.push_str(" ");
         self.aux.push_str(name);
@@ -2430,19 +2298,9 @@ extend CEmit {
                 for r in 0..b.returns {
                     tys.push(b.locals.at(r as usize).ty);
                 }
-                let mut pk = self.sget();
-                if !self.mg.ret_pack(b.module, &tys, &mut pk) {
-                    self.sput(pk);
-                    return self.fail("ctype");
+                if !self.emit_ret_pack_typedef(b.module, &tys, name, &fname) {
+                    return false;
                 }
-                self.aux.push_str("typedef struct ");
-                self.aux.push_string(&pk);
-                self.hdr_dep(b.module, &pk);
-                self.sput(pk);
-                self.close_ret_typedef(b.module, name, &fname);
-                self.mret.truncate(0);
-                self.mret.push_str(name);
-                self.mret.push_str("_ret");
             }
         } else {
             let mut rty = TYPE_NONE;
@@ -2457,19 +2315,9 @@ extend CEmit {
             if self.arr_ret {
                 let mut tys = Vector::<TypeId>::new();
                 tys.push(rty);
-                let mut pk = self.sget();
-                if !self.mg.ret_pack(b.module, &tys, &mut pk) {
-                    self.sput(pk);
-                    return self.fail("ctype");
+                if !self.emit_ret_pack_typedef(b.module, &tys, name, &fname) {
+                    return false;
                 }
-                self.aux.push_str("typedef struct ");
-                self.aux.push_string(&pk);
-                self.hdr_dep(b.module, &pk);
-                self.sput(pk);
-                self.close_ret_typedef(b.module, name, &fname);
-                self.mret.truncate(0);
-                self.mret.push_str(name);
-                self.mret.push_str("_ret");
             } else {
                 if self.noret {
                     self.out.push_str("_Noreturn ");
@@ -3141,7 +2989,10 @@ extend CEmit {
         return aem == cem && aet == cet;
     }
 
-    fn same_local_type(self: &Self, b: &ir::CoreBody, a: TypeId, c: TypeId) bool {
+    fn same_type_as(self: &Self, b: &ir::CoreBody, a: TypeId, c: TypeId, ptr_mode: bool) bool {
+        if ptr_mode && (a == TYPE_NONE || c == TYPE_NONE) {
+            return false;
+        }
         let mut am = b.module;
         let mut at = a;
         self.rty(b, a, &mut am, &mut at);
@@ -3153,7 +3004,14 @@ extend CEmit {
         }
         let ay = *unsafe (*self.p().module_ast_const(am)).type_at(at);
         let cy = *unsafe (*self.p().module_ast_const(cm)).type_at(ct);
-        if ay.kind != TypeKind::TYPE_ARRAY || cy.kind != TypeKind::TYPE_ARRAY || self.mg.arr_len(am, &ay) != self.mg.arr_len(
+        if ptr_mode {
+            let aptr = ay.kind == TypeKind::TYPE_POINTER || ay.kind == TypeKind::TYPE_REFERENCE;
+            let cptr = cy.kind == TypeKind::TYPE_POINTER || cy.kind == TypeKind::TYPE_REFERENCE;
+            let mutq = TypeQualifier::TYPE_QUAL_MUT as u8;
+            if !aptr || !cptr || ay.qualifier == mutq != (cy.qualifier == mutq) {
+                return false;
+            }
+        } else if ay.kind != TypeKind::TYPE_ARRAY || cy.kind != TypeKind::TYPE_ARRAY || self.mg.arr_len(am, &ay) != self.mg.arr_len(
             cm,
             &cy,
         ) {
@@ -3162,30 +3020,14 @@ extend CEmit {
         return self.same_resolved_elem(am, ay.as_data.elem, cm, cy.as_data.elem);
     }
 
+    fn same_local_type(self: &Self, b: &ir::CoreBody, a: TypeId, c: TypeId) bool {
+        return self.same_type_as(b, a, c, false);
+    }
+
     // Whether types `a` and `c` spell one C type: the same type, or pointers or references to one type
     // with one mutability (`&mut T` and `*mut T` are both `T *`, `&T` and `*const T` both `const T *`).
     fn same_c_type(self: &Self, b: &ir::CoreBody, a: TypeId, c: TypeId) bool {
-        if a == TYPE_NONE || c == TYPE_NONE {
-            return false;
-        }
-        let mut am = b.module;
-        let mut at = a;
-        self.rty(b, a, &mut am, &mut at);
-        let mut cm = b.module;
-        let mut ct = c;
-        self.rty(b, c, &mut cm, &mut ct);
-        if am == cm && at == ct {
-            return true;
-        }
-        let ay = *unsafe (*self.p().module_ast_const(am)).type_at(at);
-        let cy = *unsafe (*self.p().module_ast_const(cm)).type_at(ct);
-        let aptr = ay.kind == TypeKind::TYPE_POINTER || ay.kind == TypeKind::TYPE_REFERENCE;
-        let cptr = cy.kind == TypeKind::TYPE_POINTER || cy.kind == TypeKind::TYPE_REFERENCE;
-        let mutq = TypeQualifier::TYPE_QUAL_MUT as u8;
-        if !aptr || !cptr || ay.qualifier == mutq != (cy.qualifier == mutq) {
-            return false;
-        }
-        return self.same_resolved_elem(am, ay.as_data.elem, cm, cy.as_data.elem);
+        return self.same_type_as(b, a, c, true);
     }
 
     // Whether `rv` is a cast that changes nothing in C (`same_c_type`): it spells as its operand and
@@ -3939,11 +3781,7 @@ extend CEmit {
         }
         let st = b.locals.at(pl.base as usize).storage;
         let r = (*self.sx_coal.at(pl.base as usize)) as usize;
-        let most = if st == ir::LS_ARG {
-            0u32
-        } else {
-            1u32
-        };
+        let most = pick(st == ir::LS_ARG, 0u32, 1u32);
         return (st == ir::LS_TEMP || st == ir::LS_INL || st == ir::LS_ARG) && writes[r] <= most && !bad[r];
     }
 
@@ -4193,6 +4031,23 @@ extend CEmit {
     // still be chosen, so it counts when it has one foldable definition (`ndef`, `blocked`, `def_rvs`
     // as `compute_inline` builds them). False when the walk passes FOLD_READS_MAX definitions: the
     // set is then incomplete.
+    fn ensure_fold_reads(
+        self: &mut Self,
+        b: &ir::CoreBody,
+        drv: u32,
+        cand: u32,
+        ndef: &Vector<u32>,
+        blocked: &Vector<bool>,
+        def_rv: &Vector<u32>,
+        rset: &mut Vector<u32>,
+        traps: &mut bool,
+        rall: &mut bool,
+        rs_on: &mut bool,
+    ) {
+        *rall = !self.fold_reads(b, drv, cand, ndef, blocked, def_rv, rset, cand + 1, traps);
+        *rs_on = true;
+    }
+
     fn fold_reads(
         self: &mut Self,
         b: &ir::CoreBody,
@@ -4739,7 +4594,7 @@ extend CEmit {
                     break;
                 }
                 if !rs_on && s2.kind == ir::ST_ASSIGN {
-                    rall = !self.fold_reads(
+                    self.ensure_fold_reads(
                         b,
                         drv,
                         l as u32,
@@ -4747,10 +4602,10 @@ extend CEmit {
                         &blocked,
                         &def_rv,
                         &mut rset,
-                        l as u32 + 1,
                         &mut traps,
+                        &mut rall,
+                        &mut rs_on,
                     );
-                    rs_on = true;
                 }
                 if !self.inline_safe_between(b, &s2, reads_mem, &rset, l as u32 + 1, rall, traps) {
                     ok = false;
@@ -4770,7 +4625,7 @@ extend CEmit {
                 // A folded argument that cannot panic is safe in any argument order: only the ones
                 // that can are limited to one per call. The chain is walked for a second fold only.
                 if !rs_on && rd[rt] != 0 {
-                    rall = !self.fold_reads(
+                    self.ensure_fold_reads(
                         b,
                         drv,
                         l as u32,
@@ -4778,10 +4633,10 @@ extend CEmit {
                         &blocked,
                         &def_rv,
                         &mut rset,
-                        l as u32 + 1,
                         &mut traps,
+                        &mut rall,
+                        &mut rs_on,
                     );
-                    rs_on = true;
                 }
                 let calm = CEmit::is_size_query(b.rvalues.at(drv as usize)) || rs_on && !rall && !traps;
                 if calm || rd[rt] == 0 {
@@ -4818,7 +4673,7 @@ extend CEmit {
                 while sk < blk.stmt_len {
                     let s = *b.statements.at((blk.stmt_start + sk) as usize);
                     if !rs_on && s.kind == ir::ST_ASSIGN {
-                        rall = !self.fold_reads(
+                        self.ensure_fold_reads(
                             b,
                             drv,
                             l as u32,
@@ -4826,10 +4681,10 @@ extend CEmit {
                             &blocked,
                             &def_rv,
                             &mut rset,
-                            l as u32 + 1,
                             &mut traps,
+                            &mut rall,
+                            &mut rs_on,
                         );
-                        rs_on = true;
                     }
                     if !self.inline_safe_between(b, &s, reads_mem, &rset, l as u32 + 1, rall, traps) {
                         ok = false;
@@ -5014,20 +4869,7 @@ extend CEmit {
                 }
                 let mut quiet = true;
                 for m in k + 1..e as usize {
-                    let sm = *b.statements.at(m);
-                    if sm.kind != ir::ST_ASSIGN {
-                        continue;
-                    }
-                    let pm = *b.places.at(sm.place as usize);
-                    let rm = *b.rvalues.at(sm.rvalue as usize);
-                    let stores = rm.kind == ir::RV_SIMD && (ir::simd_op(rm.c).rule == ir::SR_STORE || ir::simd_op(rm.c).rule == ir::SR_MSTORE);
-                    // A check only traps: it writes no memory.
-                    let writes = rm.kind == ir::RV_INTRINSIC && !ir::is_check(rm.c);
-                    if pm.proj_len != 0 || stores || writes || *self.sx_addr.at(pm.base as usize) || CEmit::rv_reads(
-                        b,
-                        &rv,
-                        pm.base,
-                    ) {
+                    if self.assign_clobbers_rv(b, *b.statements.at(m), &rv) {
                         quiet = false;
                     }
                 }
@@ -5041,6 +4883,21 @@ extend CEmit {
         }
         self.uput(at);
         self.uput(defs);
+    }
+
+    const fn assign_clobbers_rv(self: &Self, b: &ir::CoreBody, sm: ir::Statement, rv: &ir::Rvalue) bool {
+        if sm.kind != ir::ST_ASSIGN {
+            return false;
+        }
+        let pm = *b.places.at(sm.place as usize);
+        let rm = *b.rvalues.at(sm.rvalue as usize);
+        let stores = rm.kind == ir::RV_SIMD && (ir::simd_op(rm.c).rule == ir::SR_STORE || ir::simd_op(rm.c).rule == ir::SR_MSTORE);
+        let writes = rm.kind == ir::RV_INTRINSIC && !ir::is_check(rm.c);
+        return pm.proj_len != 0 || stores || writes || *self.sx_addr.at(pm.base as usize) || CEmit::rv_reads(
+            b,
+            rv,
+            pm.base,
+        );
     }
 
     // For each gather (`simd.gather`, `simd.gather_unchecked`), the slice load that defined its index vector, through
@@ -5127,20 +4984,10 @@ extend CEmit {
                 for q in 0..path.len() {
                     let sm = *b.statements.at(path[q] as usize);
                     // Only an address-taken local can hold the elements a slice views.
-                    if sm.kind == ir::ST_STORAGE_DEAD && *self.sx_addr.at(sm.a as usize) {
-                        quiet = false;
-                    }
-                    if sm.kind != ir::ST_ASSIGN {
-                        continue;
-                    }
-                    let pm = *b.places.at(sm.place as usize);
-                    let rm = *b.rvalues.at(sm.rvalue as usize);
-                    let stores = rm.kind == ir::RV_SIMD && (ir::simd_op(rm.c).rule == ir::SR_STORE || ir::simd_op(rm.c).rule == ir::SR_MSTORE);
-                    let writes = rm.kind == ir::RV_INTRINSIC && !ir::is_check(rm.c);
-                    if pm.proj_len != 0 || stores || writes || *self.sx_addr.at(pm.base as usize) || CEmit::rv_reads(
+                    if sm.kind == ir::ST_STORAGE_DEAD && *self.sx_addr.at(sm.a as usize) || self.assign_clobbers_rv(
                         b,
+                        sm,
                         &lr,
-                        pm.base,
                     ) {
                         quiet = false;
                     }
@@ -6257,11 +6104,7 @@ extend CEmit {
     fn fwd_keeps(self: &Self, b: &ir::CoreBody, s: &ir::Statement, root: u32, esc: &Vector<bool>) bool {
         let rv = *b.rvalues.at(s.rvalue as usize);
         if rv.kind == ir::RV_BINARY {
-            let other = if self.op_is_call_use(b, rv.a, root) {
-                rv.b
-            } else {
-                rv.a
-            };
+            let other = pick(self.op_is_call_use(b, rv.a, root), rv.b, rv.a);
             if !self.fwd_value_kept(b, other, esc) {
                 return false;
             }
@@ -7456,11 +7299,7 @@ extend CEmit {
         d: &mut String,
         tail: &mut u32,
     ) bool {
-        let arm_stop = if f != cfl::NONE {
-            f
-        } else {
-            rstop
-        };
+        let arm_stop = pick(f != cfl::NONE, f, rstop);
         let t = b.blocks.at(x as usize).term;
         if !dry && !self.emit_operand(b, t.a, d) {
             return false;
@@ -11895,75 +11734,61 @@ extend CEmit {
     }
 
     // Whether comparison result `l` (`n` lanes) reaches only one test, `x != 0` or `x == 0` (`any`,
-    // `none`) or, with `all`, `x == ` or `x != ` the `n` low bits (`all`, `!all`), of its cast to u64,
-    // through whole copies: each local of the chain defined once and read once. The comparison may
-    // then write any value the test reads the same: 1 or 0 for `any`, the `n` bits or 0 for `all`.
-    fn mask_red(self: &mut Self, b: &ir::CoreBody, l: u32, n: i64, all: &mut bool) bool {
+    // Follow whole copies and at most one cast to u64 from mask local `l` (`stop_pop` stops at
+    // `ML_POP`, else stops at `RV_BINARY`). Returns `(local, use_stmt, saw_cast)`, or `IR_NONE`.
+    fn mask_walk(self: &mut Self, b: &ir::CoreBody, l: u32, stop_pop: bool) (u32, u32, bool) {
         let _ = self.lane_only(b, l);
         let mut x = l;
         let mut cast = false;
-        // Eight copies at most, then the cast and the test.
         for _ in 0..10 {
             let u = self.ml_use[x as usize];
-            if self.ml_cnt[x as usize] != 1 || u >= ML_POP || self.ml_def[x as usize] >= ir::IR_NONE - 1 {
-                return false;
+            if self.ml_cnt[x as usize] != 1 || self.ml_def[x as usize] >= ir::IR_NONE - 1 || u > ML_POP || u == ML_POP && (!stop_pop || !cast) {
+                return (ir::IR_NONE, ir::IR_NONE, false);
+            }
+            if stop_pop && u == ML_POP {
+                return (x, u, cast);
             }
             let st = *b.statements.at(u as usize);
             let rv = *b.rvalues.at(st.rvalue as usize);
-            if rv.kind == ir::RV_BINARY {
-                let t = rv.c as tt::TokenType;
-                let ka = *b.operands.at(rv.a as usize);
-                let k = pick(ka.kind != ir::OP_CONST && b.places.at(ka.data as usize).base == x, rv.b, rv.a);
-                let mut v: u64 = 0;
-                if !cast || t != tt::TokenType::EqualEqual && t != tt::TokenType::BangEqual || !self.const_u64(
-                    b,
-                    k,
-                    &mut v,
-                    0,
-                ) {
-                    return false;
-                }
-                *all = v != 0;
-                return v == 0 || v == ~0u64 >> (64 - n) as u64;
+            if !stop_pop && rv.kind == ir::RV_BINARY {
+                return (x, u, cast);
             }
             let y = b.places.at(st.place as usize).base;
             let to_u64 = rv.kind == ir::RV_CAST && !cast && unsafe self.rty_y(b, rv.target).as_data.builtin == BuiltinType::BT_U64;
             if b.places.at(st.place as usize).proj_len != 0 || self.ml_def[y as usize] != u || rv.kind != ir::RV_USE && !to_u64 {
-                return false;
+                return (ir::IR_NONE, ir::IR_NONE, false);
             }
             cast = cast || to_u64;
             x = y;
         }
-        return false;
+        return (ir::IR_NONE, ir::IR_NONE, false);
+    }
+
+    // `none`) or, with `all`, `x == ` or `x != ` the `n` low bits (`all`, `!all`), of its cast to u64,
+    // through whole copies: each local of the chain defined once and read once. The comparison may
+    // then write any value the test reads the same: 1 or 0 for `any`, the `n` bits or 0 for `all`.
+    fn mask_red(self: &mut Self, b: &ir::CoreBody, l: u32, n: i64, all: &mut bool) bool {
+        let (x, u, cast) = self.mask_walk(b, l, false);
+        if x == ir::IR_NONE || !cast {
+            return false;
+        }
+        let rv = *b.rvalues.at(b.statements.at(u as usize).rvalue as usize);
+        let t = rv.c as tt::TokenType;
+        let ka = *b.operands.at(rv.a as usize);
+        let k = pick(ka.kind != ir::OP_CONST && b.places.at(ka.data as usize).base == x, rv.b, rv.a);
+        let mut v: u64 = 0;
+        if t != tt::TokenType::EqualEqual && t != tt::TokenType::BangEqual || !self.const_u64(b, k, &mut v, 0) {
+            return false;
+        }
+        *all = v != 0;
+        return v == 0 || v == ~0u64 >> (64 - n) as u64;
     }
 
     // The argument local of the one `sc_popcount64` call (`count`) that comparison result `l` reaches,
     // through whole copies and one cast to u64, each local of the chain defined once and read once;
     // IR_NONE otherwise. The comparison may then write its lane count, and the call pass it through.
     fn mask_count(self: &mut Self, b: &ir::CoreBody, l: u32) u32 {
-        let _ = self.lane_only(b, l);
-        let mut x = l;
-        let mut cast = false;
-        // Eight copies at most, then the cast and the call.
-        for _ in 0..10 {
-            let u = self.ml_use[x as usize];
-            if self.ml_cnt[x as usize] != 1 || self.ml_def[x as usize] >= ir::IR_NONE - 1 || u > ML_POP || u == ML_POP && !cast {
-                return ir::IR_NONE;
-            }
-            if u == ML_POP {
-                return x;
-            }
-            let st = *b.statements.at(u as usize);
-            let rv = *b.rvalues.at(st.rvalue as usize);
-            let y = b.places.at(st.place as usize).base;
-            let to_u64 = rv.kind == ir::RV_CAST && !cast && unsafe self.rty_y(b, rv.target).as_data.builtin == BuiltinType::BT_U64;
-            if b.places.at(st.place as usize).proj_len != 0 || self.ml_def[y as usize] != u || rv.kind != ir::RV_USE && !to_u64 {
-                return ir::IR_NONE;
-            }
-            cast = cast || to_u64;
-            x = y;
-        }
-        return ir::IR_NONE;
+        return self.mask_walk(b, l, true).0;
     }
 
     // The count plan of comparison result `l` (`mask_count`): its lane-mask plan, the wrapping `+`
@@ -12358,32 +12183,8 @@ extend CEmit {
     }
 
     // Step `(rm, rt)` through up to 4 pointer/reference levels while the pointee resolves; returns the
-    // levels peeled.
-    fn peel_refs(self: &Self, rm: &mut ModuleId, rt: &mut TypeId) u32 {
+    fn peel_refs_in(self: &Self, rm: &mut ModuleId, rt: &mut TypeId, fallback: bool) u32 {
         let mut levels: u32 = 0;
-        while levels < 4 {
-            let y = *unsafe (*self.p().module_ast_const(*rm)).type_at(*rt);
-            if y.kind != TypeKind::TYPE_POINTER && y.kind != TypeKind::TYPE_REFERENCE {
-                break;
-            }
-            let mut nm = *rm;
-            let mut nt = y.as_data.elem;
-            if !self.mg.resolve(*rm, y.as_data.elem, &mut nm, &mut nt) {
-                break;
-            }
-            *rm = nm;
-            *rt = nt;
-            levels += 1;
-        }
-        return levels;
-    }
-
-    // Peel pointer/reference indirection of the resolved type `(rm, rt)` ahead of a member access,
-    // leaving it at the aggregate. Returns true when at least one level was peeled, so the caller
-    // spells the final access with `->` (which folds in that last dereference); the outer levels
-    // wrap as `(*..)`. False -> a direct value member spelled with `.`.
-    fn place_field_arrow(self: &Self, rm: &mut ModuleId, rt: &mut TypeId, dst: &mut String, mk: usize) bool {
-        let mut levels = 0;
         while levels < 4 {
             let y = *unsafe (*self.p().module_ast_const(*rm)).type_at(*rt);
             if y.kind != TypeKind::TYPE_POINTER && y.kind != TypeKind::TYPE_REFERENCE {
@@ -12394,11 +12195,27 @@ extend CEmit {
             if self.mg.resolve(*rm, y.as_data.elem, &mut nm, &mut nt) {
                 *rm = nm;
                 *rt = nt;
-            } else {
+            } else if fallback {
                 *rt = y.as_data.elem;
+            } else {
+                break;
             }
             levels += 1;
         }
+        return levels;
+    }
+
+    // levels peeled.
+    fn peel_refs(self: &Self, rm: &mut ModuleId, rt: &mut TypeId) u32 {
+        return self.peel_refs_in(rm, rt, false);
+    }
+
+    // Peel pointer/reference indirection of the resolved type `(rm, rt)` ahead of a member access,
+    // leaving it at the aggregate. Returns true when at least one level was peeled, so the caller
+    // spells the final access with `->` (which folds in that last dereference); the outer levels
+    // wrap as `(*..)`. False -> a direct value member spelled with `.`.
+    fn place_field_arrow(self: &Self, rm: &mut ModuleId, rt: &mut TypeId, dst: &mut String, mk: usize) bool {
+        let levels = self.peel_refs_in(rm, rt, true);
         if levels == 0 {
             return false;
         }
@@ -12935,11 +12752,7 @@ extend CEmit {
             s.hi = v;
             s.uns = uns;
             s.c_uns = sfx != "LL";
-            s.c_w = if sfx == "U" || bt == BuiltinType::BT_CHAR && v > 127 {
-                32u32
-            } else {
-                64u32
-            };
+            s.c_w = pick(sfx == "U" || bt == BuiltinType::BT_CHAR && v > 127, 32u32, 64u32);
             return true;
         }
         let pl = *b.places.at(op.data as usize);
@@ -14975,6 +14788,29 @@ extend CEmit {
         return true;
     }
 
+    // Walk method slots of `sup` starting at 2; if `callee.node != NODE_NONE` returns `(slot, true)` on
+    // match, else returns `(total_slots, false)`.
+    fn vt_scan_slots(self: &Self, pm: ModuleId, sup: &Vector<TypeId>, callee: DefId, iface: NodeId) (u32, bool) {
+        let a = self.p().module_ast_const(pm);
+        let mut k: u32 = 2;
+        for si in 0..sup.len() {
+            let it = *unsafe (*a).instance(unsafe (*a).type_at(sup[si]).as_data.inst);
+            let da = self.p().module_ast_const(it.module);
+            let ms = unsafe (*da).ext(it.decl).interface_def.items;
+            for i in 0..ms.len {
+                let mid = unsafe (*da).list(ms)[i as usize];
+                if unsafe (*da).at_const(mid).kind != NodeKind::NODE_FUNCTION || unsafe (*da).ext(mid).function.params.len == 0 {
+                    continue;
+                }
+                if callee.node != NODE_NONE && it.module == callee.module && it.decl == iface && mid == callee.node {
+                    return (k, true);
+                }
+                k += 1;
+            }
+        }
+        return (k, false);
+    }
+
     /// The vtable slot (in pointers) of interface method `callee` in the table of dyn type `(pm, t)`:
     /// `__free`, `tid`, then each interface's methods that take a receiver in the hierarchy's order.
     /// NONE when it has none; `Free::free` is slot 0.
@@ -14989,25 +14825,8 @@ extend CEmit {
         if !self.dyn_supers(pm, t, &mut sup) {
             return 0xFFFFFFFF;
         }
-        let a = self.p().module_ast_const(pm);
-        let mut k: u32 = 2;
-        for si in 0..sup.len() {
-            let it = *unsafe (*a).instance(unsafe (*a).type_at(sup[si]).as_data.inst);
-            let da = self.p().module_ast_const(it.module);
-            let ms = unsafe (*da).ext(it.decl).interface_def.items;
-            for i in 0..ms.len {
-                let mid = unsafe (*da).list(ms)[i as usize];
-                let mnd = unsafe (*da).at_const(mid);
-                if mnd.kind != NodeKind::NODE_FUNCTION || unsafe (*da).ext(mid).function.params.len == 0 {
-                    continue;
-                }
-                if it.module == callee.module && it.decl == iface && mid == callee.node {
-                    return k;
-                }
-                k += 1;
-            }
-        }
-        return 0xFFFFFFFF;
+        let (k, found) = self.vt_scan_slots(pm, &sup, callee, iface);
+        return pick(found, k, 0xFFFFFFFF);
     }
 
     /// The vtable slot (in pointers) of the table pointer of superinterface dyn type `(dm, dt)` in the
@@ -15017,19 +14836,8 @@ extend CEmit {
         if !self.dyn_supers(pm, t, &mut sup) {
             return 0xFFFFFFFF;
         }
+        let (mut k, _) = self.vt_scan_slots(pm, &sup, DefId { module: 0, node: NODE_NONE }, NODE_NONE);
         let a = self.p().module_ast_const(pm);
-        let mut k: u32 = 2;
-        for si in 0..sup.len() {
-            let it = *unsafe (*a).instance(unsafe (*a).type_at(sup[si]).as_data.inst);
-            let da = self.p().module_ast_const(it.module);
-            let ms = unsafe (*da).ext(it.decl).interface_def.items;
-            for i in 0..ms.len {
-                let mnd = unsafe (*da).at_const(unsafe (*da).list(ms)[i as usize]);
-                if mnd.kind == NodeKind::NODE_FUNCTION && unsafe (*da).ext(unsafe (*da).list(ms)[i as usize]).function.params.len != 0 {
-                    k += 1;
-                }
-            }
-        }
         let dy = *unsafe (*self.p().module_ast_const(dm)).type_at(dt);
         let dit = *unsafe (*self.p().module_ast_const(dm)).instance(dy.as_data.inst);
         for si in 1..sup.len() {
@@ -16691,17 +16499,7 @@ extend CEmit {
             if !self.emit_blk_call_args(d, f.params, np, true) {
                 return false;
             }
-            let bm = self.blk_defs.len();
-            self.blk_defs.push_string(&rty);
-            self.blk_defs.push_str(" __sc_blk_");
-            self.blk_defs.push_string(&wn);
-            self.blk_defs.push_str("(");
-            self.blk_defs.push_string(&wrap_params);
-            self.blk_defs.push_str(")");
-            let mut bd = replace(&mut self.blk_defs, String::new());
-            let okb = self.fn_decl(d.module, rt, bm, bm + rty.len() + 1, &mut bd);
-            self.blk_defs = bd;
-            if !okb {
+            if !self.emit_blk_decl(d, &wn, &rty, &wrap_params, rt, false) {
                 return false;
             }
             self.blk_defs.push_str(" { __sc_blk_");
@@ -16744,17 +16542,7 @@ extend CEmit {
             self.blk_due.push(d);
         }
         // Cross-TU call sites see the wrapper through the shared protos.
-        let pm = self.blk_protos.len();
-        self.blk_protos.push_string(&rty);
-        self.blk_protos.push_str(" __sc_blk_");
-        self.blk_protos.push_string(&wn);
-        self.blk_protos.push_str("(");
-        self.blk_protos.push_string(&wrap_params);
-        self.blk_protos.push_str(")");
-        let mut ep = replace(&mut self.blk_protos, String::new());
-        let okp = self.fn_decl(d.module, rt, pm, pm + rty.len() + 1, &mut ep);
-        self.blk_protos = ep;
-        if !okp {
+        if !self.emit_blk_decl(d, &wn, &rty, &wrap_params, rt, true) {
             return false;
         }
         self.blk_protos.push_str(";\n");
@@ -16762,6 +16550,36 @@ extend CEmit {
         self.sh_blk_e.push(self.blk_defs.len() as u32);
         self.sh_blk_e2.push(self.blk_protos.len() as u32);
         return true;
+    }
+
+    fn emit_blk_decl(
+        self: &mut Self,
+        d: DefId,
+        wn: &String,
+        rty: &String,
+        wrap_params: &String,
+        rt: TypeId,
+        proto: bool,
+    ) bool {
+        let mut buf = if proto {
+            replace(&mut self.blk_protos, String::new())
+        } else {
+            replace(&mut self.blk_defs, String::new())
+        };
+        let bm = buf.len();
+        buf.push_string(rty);
+        buf.push_str(" __sc_blk_");
+        buf.push_string(wn);
+        buf.push_str("(");
+        buf.push_string(wrap_params);
+        buf.push_str(")");
+        let ok = self.fn_decl(d.module, rt, bm, bm + rty.len() + 1, &mut buf);
+        if proto {
+            self.blk_protos = buf;
+        } else {
+            self.blk_defs = buf;
+        }
+        return ok;
     }
 
     // For a parameter of type `pt` of extern fn `d` that the emitted prototype spells `T const (*)[M]`
@@ -16796,17 +16614,7 @@ extend CEmit {
     ) bool {
         let a = self.p().module_ast_const(d.module);
         let f = unsafe (*a).ext(d.node).function;
-        let bm = self.blk_defs.len();
-        self.blk_defs.push_string(rty);
-        self.blk_defs.push_str(" __sc_blk_");
-        self.blk_defs.push_string(wn);
-        self.blk_defs.push_str("(");
-        self.blk_defs.push_string(wrap_params);
-        self.blk_defs.push_str(")");
-        let mut bd = replace(&mut self.blk_defs, String::new());
-        let okb = self.fn_decl(d.module, rt, bm, bm + rty.len() + 1, &mut bd);
-        self.blk_defs = bd;
-        if !okb {
+        if !self.emit_blk_decl(d, wn, rty, wrap_params, rt, false) {
             return false;
         }
         self.blk_defs.push_str(" { ");
@@ -19029,48 +18837,10 @@ extend CEmit {
                 if vmat9 != 0 {
                     dst.push_str(", .payload.");
                     let ea = self.p().module_ast_const(am);
-                    self.mg.ident(
-                        am,
-                        unsafe (*ea).at_const(unsafe (*ea).at_const(rv.item.node).as_data.variant.name).as_data.name.text,
-                        dst,
-                    );
-                    dst.push_str(" = { ");
-                    let mut ne9: u32 = 0;
-                    for i in 0..rv.b {
-                        if !ok {
-                            break;
-                        }
-                        let opid9 = b.oper_pool[(rv.a + i) as usize];
-                        let aty9 = b.operands.at(opid9 as usize).ty;
-                        if aty9 != TYPE_NONE && self.erased(b, aty9) {
-                            // Zero-sized payload member: no C storage.
-                            continue;
-                        }
-                        if ne9 != 0 {
-                            dst.push_str(", ");
-                        }
-                        ne9 += 1;
-                        // Designated: the payload's members are in layout order.
-                        let vd9 = unsafe (*ea).at_const(rv.item.node).as_data.variant;
-                        if vd9.struct_payload {
-                            let pfid = unsafe (*ea).list(vd9.payload)[i as usize];
-                            dst.push_str(".");
-                            self.mg.ident(
-                                am,
-                                unsafe (*ea).at_const(unsafe (*ea).at_const(pfid).as_data.field.name).as_data.name.text,
-                                dst,
-                            );
-                        } else {
-                            dst.push_str("._");
-                            dst.push_u64(i);
-                        }
-                        dst.push_str(" = ");
-                        ok = self.emit_operand(b, opid9, dst);
-                    }
-                    if ne9 == 0 {
-                        dst.push_str("0");
-                    }
-                    dst.push_str(" }");
+                    let vd9 = unsafe (*ea).at_const(rv.item.node).as_data.variant;
+                    self.mg.ident(am, unsafe (*ea).at_const(vd9.name).as_data.name.text, dst);
+                    dst.push_str(" = ");
+                    ok = self.emit_agg_fields(b, rv, am, vd9.payload, pick(vd9.struct_payload, 2u8, 0u8), dst);
                 }
                 dst.push_str(" }");
             }
@@ -19079,45 +18849,17 @@ extend CEmit {
         }
         if rv.c == ir::AGG_STRUCT || rv.c == ir::AGG_TUPLE {
             dst.push_str("(");
-            let mut ok = self.ty_c(b.module, rv.target, "", dst);
-            if !ok {
+            if !self.ty_c(b.module, rv.target, "", dst) {
                 return false;
             }
             dst.push_str(")");
             if rv.b == 0 {
                 // A stored member always exists (ZST targets are suppressed upstream).
-                dst.push_str("{");
-                dst.push_str("0");
-                dst.push_str("}");
+                dst.push_str("{0}");
                 return true;
             }
-            dst.push_str("{ ");
             if rv.c == ir::AGG_TUPLE {
-                let mut ne9: u32 = 0;
-                for i in 0..rv.b {
-                    if !ok {
-                        break;
-                    }
-                    let opid9 = b.oper_pool[(rv.a + i) as usize];
-                    let aty9 = b.operands.at(opid9 as usize).ty;
-                    if aty9 != TYPE_NONE && self.erased(b, aty9) {
-                        // Zero-sized tuple member: no C storage.
-                        continue;
-                    }
-                    if ne9 != 0 {
-                        dst.push_str(", ");
-                    }
-                    ne9 += 1;
-                    dst.push_str("._");
-                    dst.push_u64(i);
-                    dst.push_str(" = ");
-                    ok = self.emit_operand(b, opid9, dst);
-                }
-                if ne9 == 0 {
-                    dst.push_str("0");
-                }
-                dst.push_str(" }");
-                return ok;
+                return self.emit_agg_fields(b, rv, 0, NodeList { start: 0, len: 0 }, 0, dst);
             }
             let sdecl = self.agg_decl(b, rv.target);
             if sdecl == NODE_NONE {
@@ -19129,40 +18871,70 @@ extend CEmit {
             if ms.len != rv.b {
                 return self.fail("agg-arity");
             }
-            // Decl-order operands with IR_NONE holes: omitted members zero-fill in C.
-            let mut emitted: u32 = 0;
-            for i in 0..rv.b {
-                if !ok {
-                    break;
-                }
-                let opid = b.oper_pool[(rv.a + i) as usize];
-                if opid == ir::IR_NONE {
-                    continue;
-                }
-                {
-                    let aty9 = b.operands.at(opid as usize).ty;
-                    if aty9 != TYPE_NONE && self.erased(b, aty9) {
-                        // Zero-sized field: no C member to initialize.
-                        continue;
-                    }
-                }
-                if emitted != 0 {
-                    dst.push_str(", ");
-                }
-                dst.push_str(".");
-                let fid = unsafe (*sa).list(ms)[i as usize];
-                self.mg.field_ident(am, fid, dst);
-                dst.push_str(" = ");
-                ok = self.emit_operand(b, opid, dst);
-                emitted += 1;
-            }
-            if emitted == 0 {
-                dst.push_str("0");
-            }
-            dst.push_str(" }");
-            return ok;
+            return self.emit_agg_fields(b, rv, am, ms, 1, dst);
         }
         return self.fail("agg-kind");
+    }
+
+    // Emit `{ .field = op, ... }` for tuple (`mode == 0`), struct (`mode == 1`, `field_ident`), or
+    // struct-variant payload (`mode == 2`, `ident`).
+    fn emit_agg_fields(
+        self: &mut Self,
+        b: &ir::CoreBody,
+        rv: &ir::Rvalue,
+        am: ModuleId,
+        ms: NodeList,
+        mode: u8,
+        dst: &mut String,
+    ) bool {
+        let sa = if mode != 0 {
+            self.p().module_ast_const(am)
+        } else {
+            null
+        };
+        dst.push_str("{ ");
+        let mut ok = true;
+        let mut ne: u32 = 0;
+        for i in 0..rv.b {
+            if !ok {
+                break;
+            }
+            let opid = b.oper_pool[(rv.a + i) as usize];
+            if opid == ir::IR_NONE {
+                continue;
+            }
+            let aty = b.operands.at(opid as usize).ty;
+            if aty != TYPE_NONE && self.erased(b, aty) {
+                continue;
+            }
+            if ne != 0 {
+                dst.push_str(", ");
+            }
+            ne += 1;
+            if mode == 0 {
+                dst.push_str("._");
+                dst.push_u64(i);
+            } else {
+                dst.push_str(".");
+                let fid = unsafe (*sa).list(ms)[i as usize];
+                if mode == 1 {
+                    self.mg.field_ident(am, fid, dst);
+                } else {
+                    self.mg.ident(
+                        am,
+                        unsafe (*sa).at_const(unsafe (*sa).at_const(fid).as_data.field.name).as_data.name.text,
+                        dst,
+                    );
+                }
+            }
+            dst.push_str(" = ");
+            ok = self.emit_operand(b, opid, dst);
+        }
+        if ne == 0 {
+            dst.push_str("0");
+        }
+        dst.push_str(" }");
+        return ok;
     }
 
     // The prototype of an extern function of a block without a header (a runtime primitive, or a C
@@ -20711,11 +20483,7 @@ pub(package) fn push_c_float_bits(v: u64, single: bool, dst: &mut String) {
     } else {
         11
     };
-    let sfx = if single {
-        "f"
-    } else {
-        ""
-    };
+    let sfx = pick(single, "f", "");
     let neg = (v >> mb + eb & 1) != 0;
     let ef = (v >> mb & (1u64 << eb) - 1) as i64;
     let m = v & (1u64 << mb) - 1;
@@ -20797,11 +20565,7 @@ pub(package) fn push_c_number(txt: str, dst: &mut String) {
     // C11 has no `0o` or `0b` prefix: an octal or binary integer is spelled in hex, same value (the
     // checker guarantees it fits u64).
     if n > 2 && txt.byte_at(0) == 48 && (txt.byte_at(1) == 111 || txt.byte_at(1) == 98) {
-        let shift: u64 = if txt.byte_at(1) == 111 {
-            3u64
-        } else {
-            1u64
-        };
+        let shift: u64 = pick(txt.byte_at(1) == 111, 3u64, 1u64);
         let mut v: u64 = 0;
         let mut i: usize = 2;
         while i < n {
@@ -21288,11 +21052,7 @@ const fn c_const_op(t: tt::TokenType, l: &CmpSide, r: &CmpSide, s: &mut CmpSide)
     } else {
         r.c_w >= l.c_w
     };
-    let w = if shift || l.c_w >= r.c_w {
-        l.c_w
-    } else {
-        r.c_w
-    };
+    let w = pick(shift || l.c_w >= r.c_w, l.c_w, r.c_w);
     // Each operand's value in the operation type: a bit pattern of width `w` when it is unsigned.
     let a = wrap_to(l.lo, w, uns);
     let bv = wrap_to(r.lo, w, uns);
@@ -21375,11 +21135,7 @@ extend CmpSide {
         self.hi = v;
         self.uns = uns;
         self.c_uns = uns && v < 0;
-        self.c_w = if v >= 0 - 2147483648i64 && v <= 2147483647 && !self.c_uns {
-            32u32
-        } else {
-            64u32
-        };
+        self.c_w = pick(v >= 0 - 2147483648i64 && v <= 2147483647 && !self.c_uns, 32u32, 64u32);
     }
 }
 
@@ -21461,10 +21217,6 @@ const fn vplan_none() VPlan {
         cadd: -1,
         cred: -1,
         narrow: [-1, -1, -1],
-        nsteps: 0,
-        npairs: 0,
-        raw: false,
-        top: false,
     };
 }
 

@@ -1920,22 +1920,14 @@ pub(package) fn encode(n: &Ins, out: &mut Vector<u8>, e: &mut Enc) bool {
         if (r.dig & D_FIX) != 0 {
             out.push(fixed_modrm(r.dig));
         } else {
-            let rg: u32 = if r.dig == D_REG {
-                regf as u32 & 7
-            } else {
-                r.dig
-            };
+            let rg: u32 = ast::pick(r.dig == D_REG, regf as u32 & 7, r.dig);
             if mem {
                 if !modrm_mem(out, rg, n.m, n8, n.disp, vsib, st, e) {
                     return false;
                 }
             } else {
                 // No ModRM.rm operand (`tilezero`): rm 0.
-                let rmb: u32 = if rmr == NOREG {
-                    0
-                } else {
-                    rmr as u32 & 7
-                };
+                let rmb: u32 = ast::pick(rmr == NOREG, 0u32, rmr as u32 & 7);
                 out.push((0xC0 | rg << 3 | rmb) as u8);
             }
         }
@@ -2005,11 +1997,7 @@ const fn get(b: []u8, at: usize, n: u32, signed: bool) i64 {
 /// Decode the instruction at `b[at..]` into `n`: its length, 0 when no row encodes those bytes in the
 /// form the assembler gives them.
 pub(package) fn decode(b: []u8, at: usize, n: &mut Ins) u32 {
-    let end = if b.len() < at + 15 {
-        b.len()
-    } else {
-        at + 15
-    };
+    let end = b.len().min(at + 15);
     let mut p = at;
     let mut lock = false;
     let mut seg: u8 = 0;
@@ -2275,17 +2263,9 @@ pub(package) fn decode(b: []u8, at: usize, n: &mut Ins) u32 {
                 let sib = b[q] as u32;
                 q += 1;
                 let ix = sib >> 3 & 7 | (rex >> 1 & 1) << 3;
-                m.index = if ix == 4 && !vsib {
-                    NOREG
-                } else {
-                    ix as u8
-                };
+                m.index = ast::pick(ix == 4 && !vsib, NOREG, ix as u8);
                 m.scale = (sib >> 6) as u8;
-                m.base = if (sib & 7) == 5 && md == 0 {
-                    NOREG
-                } else {
-                    (sib & 7 | (rex & 1) << 3) as u8
-                };
+                m.base = ast::pick((sib & 7) == 5 && md == 0, NOREG, (sib & 7 | (rex & 1) << 3) as u8);
             } else if rm == 5 && md == 0 {
                 m.base = x::RIP;
             } else {
@@ -2315,21 +2295,11 @@ pub(package) fn decode(b: []u8, at: usize, n: &mut Ins) u32 {
         }
         let isz: usize = switch immk {
             K::I8 | K::IS8 => 1usize,
-            K::IZ => if sz == 2 {
-                2usize
-            } else {
-                4usize
-            },
+            K::IZ => ast::pick(sz == 2, 2usize, 4usize),
             K::I64 => 8usize,
             _ => 0usize,
         };
-        let rsz: usize = if relk == K::REL8 {
-            1
-        } else if relk == K::REL32 {
-            4
-        } else {
-            0
-        };
+        let rsz: usize = ast::pick(relk == K::REL8, 1usize, ast::pick(relk == K::REL32, 4usize, 0usize));
         let i4: usize = ast::pick(is4 >= 0, 1, 0);
         if q + isz + i4 + rsz > end {
             continue;

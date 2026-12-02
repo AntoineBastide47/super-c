@@ -239,201 +239,38 @@ pub(package) fn load_new<V: Persist>(r: &mut Reader) V {
     return v;
 }
 
-extend u8 as Persist {
+/// Marker interface for plain-data types (no pointer and no owning field) whose raw bytes are
+/// their serialized value. Conforming to `PlainPersist` gives `Persist` via raw byte copy.
+pub(package) interface PlainPersist {}
+
+extend<T: PlainPersist> T as Persist {
     fn plain() bool {
         return true;
     }
 
-    fn save(self: &u8, w: &mut Writer) {
+    fn save(self: &T, w: &mut Writer) {
         save_bytes(self, w);
     }
 
-    fn load(self: &mut u8, r: &mut Reader) {
+    fn load(self: &mut T, r: &mut Reader) {
         load_bytes(self, r);
     }
 }
 
-extend u16 as Persist {
-    fn plain() bool {
-        return true;
-    }
-
-    fn save(self: &u16, w: &mut Writer) {
-        save_bytes(self, w);
-    }
-
-    fn load(self: &mut u16, r: &mut Reader) {
-        load_bytes(self, r);
-    }
-}
-
-extend u32 as Persist {
-    fn plain() bool {
-        return true;
-    }
-
-    fn save(self: &u32, w: &mut Writer) {
-        save_bytes(self, w);
-    }
-
-    fn load(self: &mut u32, r: &mut Reader) {
-        load_bytes(self, r);
-    }
-}
-
-extend u64 as Persist {
-    fn plain() bool {
-        return true;
-    }
-
-    fn save(self: &u64, w: &mut Writer) {
-        save_bytes(self, w);
-    }
-
-    fn load(self: &mut u64, r: &mut Reader) {
-        load_bytes(self, r);
-    }
-}
-
-extend usize as Persist {
-    fn plain() bool {
-        return true;
-    }
-
-    fn save(self: &usize, w: &mut Writer) {
-        save_bytes(self, w);
-    }
-
-    fn load(self: &mut usize, r: &mut Reader) {
-        load_bytes(self, r);
-    }
-}
-
-extend i8 as Persist {
-    fn plain() bool {
-        return true;
-    }
-
-    fn save(self: &i8, w: &mut Writer) {
-        save_bytes(self, w);
-    }
-
-    fn load(self: &mut i8, r: &mut Reader) {
-        load_bytes(self, r);
-    }
-}
-
-extend i16 as Persist {
-    fn plain() bool {
-        return true;
-    }
-
-    fn save(self: &i16, w: &mut Writer) {
-        save_bytes(self, w);
-    }
-
-    fn load(self: &mut i16, r: &mut Reader) {
-        load_bytes(self, r);
-    }
-}
-
-extend i32 as Persist {
-    fn plain() bool {
-        return true;
-    }
-
-    fn save(self: &i32, w: &mut Writer) {
-        save_bytes(self, w);
-    }
-
-    fn load(self: &mut i32, r: &mut Reader) {
-        load_bytes(self, r);
-    }
-}
-
-extend i64 as Persist {
-    fn plain() bool {
-        return true;
-    }
-
-    fn save(self: &i64, w: &mut Writer) {
-        save_bytes(self, w);
-    }
-
-    fn load(self: &mut i64, r: &mut Reader) {
-        load_bytes(self, r);
-    }
-}
-
-extend isize as Persist {
-    fn plain() bool {
-        return true;
-    }
-
-    fn save(self: &isize, w: &mut Writer) {
-        save_bytes(self, w);
-    }
-
-    fn load(self: &mut isize, r: &mut Reader) {
-        load_bytes(self, r);
-    }
-}
-
-extend bool as Persist {
-    fn plain() bool {
-        return true;
-    }
-
-    fn save(self: &bool, w: &mut Writer) {
-        save_bytes(self, w);
-    }
-
-    fn load(self: &mut bool, r: &mut Reader) {
-        load_bytes(self, r);
-    }
-}
-
-extend f32 as Persist {
-    fn plain() bool {
-        return true;
-    }
-
-    fn save(self: &f32, w: &mut Writer) {
-        save_bytes(self, w);
-    }
-
-    fn load(self: &mut f32, r: &mut Reader) {
-        load_bytes(self, r);
-    }
-}
-
-extend f64 as Persist {
-    fn plain() bool {
-        return true;
-    }
-
-    fn save(self: &f64, w: &mut Writer) {
-        save_bytes(self, w);
-    }
-
-    fn load(self: &mut f64, r: &mut Reader) {
-        load_bytes(self, r);
-    }
-}
-
-extend char as Persist {
-    fn plain() bool {
-        return true;
-    }
-
-    fn save(self: &char, w: &mut Writer) {
-        save_bytes(self, w);
-    }
-
-    fn load(self: &mut char, r: &mut Reader) {
-        load_bytes(self, r);
-    }
-}
+extend u8 as PlainPersist {}
+extend u16 as PlainPersist {}
+extend u32 as PlainPersist {}
+extend u64 as PlainPersist {}
+extend usize as PlainPersist {}
+extend i8 as PlainPersist {}
+extend i16 as PlainPersist {}
+extend i32 as PlainPersist {}
+extend i64 as PlainPersist {}
+extend isize as PlainPersist {}
+extend bool as PlainPersist {}
+extend f32 as PlainPersist {}
+extend f64 as PlainPersist {}
+extend char as PlainPersist {}
 
 extend<T: Persist> Vector<T> as Persist {
     fn save(self: &Vector<T>, w: &mut Writer) {

@@ -887,25 +887,23 @@ fn autoref_returned(ow: &mut bfx::Owner, t: &ir::Terminator, k: u32) bool {
     let rets = ca.ext(t.callee.node).function.returns;
     for r in 0..rets.len {
         let rn = ca.slot_type_node(unsafe ca.list(rets)[r as usize]);
-        if tk != 0 && node_names_lt(ow, cm, rn, tk, 0) {
-            return true;
-        }
-        if tk == 0 && (k == 0 || !self_ref) && node_elides(ow, cm, rn, 0) {
+        if (tk != 0 || k == 0 || !self_ref) && node_has_lt(ow, cm, rn, tk, 0) {
             return true;
         }
     }
     return false;
 }
 
-// Does type node `tn` of module `m` name lifetime token `tk`? `Self` may name any.
-fn node_names_lt(ow: &bfx::Owner, m: ModuleId, tn: NodeId, tk: u64, depth: i32) bool {
+// Does type node `tn` of module `m` name lifetime token `tk` (when `tk != 0`) or hold an elided
+// lifetime position (when `tk == 0`)? `Self` may match either.
+fn node_has_lt(ow: &bfx::Owner, m: ModuleId, tn: NodeId, tk: u64, depth: i32) bool {
     if tn == NODE_NONE || depth > 6 {
         return false;
     }
     let a = ow.ast_of(m);
     let n = a.at_const(tn);
     if n.has_lt_slot() {
-        return ow.lt_tok(m, n.as_data.indirect_type.lifetime) == tk || node_names_lt(
+        return ow.lt_tok(m, n.as_data.indirect_type.lifetime) == tk || node_has_lt(
             ow,
             m,
             n.as_data.indirect_type.ty,
@@ -914,7 +912,7 @@ fn node_names_lt(ow: &bfx::Owner, m: ModuleId, tn: NodeId, tk: u64, depth: i32) 
         );
     }
     if n.kind == NodeKind::NODE_ARRAY_TYPE {
-        return node_names_lt(ow, m, n.as_data.array_type.element, tk, depth + 1);
+        return node_has_lt(ow, m, n.as_data.array_type.element, tk, depth + 1);
     }
     let args = if n.kind == NodeKind::NODE_TYPE_PATH {
         a.at_const(tn).as_data.type_path.args
@@ -930,68 +928,20 @@ fn node_names_lt(ow: &bfx::Owner, m: ModuleId, tn: NodeId, tk: u64, depth: i32) 
     ) {
         return true;
     }
+    let mut named: u32 = 0;
     for i in 0..args.len {
         let aid = unsafe a.list(args)[i as usize];
         if a.at_const(aid).kind == NodeKind::NODE_LIFETIME {
             if ow.lt_tok(m, aid) == tk {
                 return true;
             }
-        } else if node_names_lt(ow, m, aid, tk, depth + 1) {
-            return true;
-        }
-    }
-    return false;
-}
-
-// Does type node `tn` of module `m` hold an elided lifetime position? `Self` may hold one.
-fn node_elides(ow: &bfx::Owner, m: ModuleId, tn: NodeId, depth: i32) bool {
-    if tn == NODE_NONE || depth > 6 {
-        return false;
-    }
-    let a = ow.ast_of(m);
-    let n = a.at_const(tn);
-    if n.has_lt_slot() {
-        return ow.lt_tok(m, n.as_data.indirect_type.lifetime) == 0 || node_elides(
-            ow,
-            m,
-            n.as_data.indirect_type.ty,
-            depth + 1,
-        );
-    }
-    if n.kind == NodeKind::NODE_ARRAY_TYPE {
-        return node_elides(ow, m, n.as_data.array_type.element, depth + 1);
-    }
-    if n.kind == NodeKind::NODE_TUPLE_TYPE {
-        let es = n.as_data.array_literal.elements;
-        for i in 0..es.len {
-            if node_elides(ow, m, unsafe a.list(es)[i as usize], depth + 1) {
-                return true;
-            }
-        }
-        return false;
-    }
-    if n.kind != NodeKind::NODE_TYPE_PATH {
-        return n.kind != NodeKind::NODE_POINTER_TYPE;
-    }
-    if a.at_const(tn).as_data.type_path.parts.len == 1 && ow.span_text_is(
-        m,
-        a.at_const(unsafe a.list(a.at_const(tn).as_data.type_path.parts)[0]).as_data.name.text,
-        "Self",
-    ) {
-        return true;
-    }
-    let args = a.at_const(tn).as_data.type_path.args;
-    let mut named: u32 = 0;
-    for i in 0..args.len {
-        let aid = unsafe a.list(args)[i as usize];
-        if a.at_const(aid).kind == NodeKind::NODE_LIFETIME {
-            if ow.lt_tok(m, aid) == 0 {
-                return true;
-            }
             named += 1;
-        } else if node_elides(ow, m, aid, depth + 1) {
+        } else if node_has_lt(ow, m, aid, tk, depth + 1) {
             return true;
         }
+    }
+    if tk != 0 || n.kind != NodeKind::NODE_TYPE_PATH {
+        return false;
     }
     let d = a.path_def(tn);
     return d.node != NODE_NONE && ow.ast_of(d.module).lifetimes_of(d.node).len > named;

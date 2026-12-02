@@ -7,7 +7,6 @@
 // stripped.
 import link::ar;
 import link::util as lu;
-import utils::names as nm;
 import target::native as nat;
 import target::wasm as w;
 import ast::ast as ast;
@@ -99,11 +98,6 @@ struct ISym {
     pub(package) file: u32,
 }
 
-const G_UNDEF: u8 = 0;
-const G_DEF: u8 = 1; // `sym` defines it
-const G_IMPORT: u8 = 2; // a function import: `imp`
-const G_SYNTH: u8 = 3; // the linker's: data address `addr`, or function `index`
-
 struct GSym {
     pub(package) name: u32,
     pub(package) kind: u8,
@@ -122,6 +116,20 @@ extend IFunc as Copy {}
 extend ISeg as Copy {}
 extend ISym as Copy {}
 extend GSym as Copy {}
+extend GSym as lu::LinkGlobal {
+    fn blank(id: u32) GSym {
+        return GSym {
+            name: id,
+            kind: lu::G_UNDEF,
+            sym: lu::NONE,
+            imp: lu::NONE,
+            addr: 0,
+            index: lu::NONE,
+            weak_ref: true,
+            strong: false,
+        };
+    }
+}
 
 struct L {
     pub(package) files: Vector<IFile>,
@@ -135,9 +143,7 @@ struct L {
     pub(package) funcs: Vector<IFunc>,
     pub(package) segs: Vector<ISeg>,
     pub(package) syms: Vector<ISym>,
-    pub(package) names: nm::Names,
-    pub(package) glob: Vector<u32>,
-    pub(package) gs: Vector<GSym>,
+    pub(package) st: lu::SymTab<GSym>,
     pub(package) oimps: Vector<IImp>,
     pub(package) table: Vector<u32>, // the table's functions (output indices) from slot 1
     pub(package) slot_of: Map<u32, u32>, // output function index -> its table slot
@@ -166,23 +172,21 @@ pub(package) fn link(o: &Opts, err: &mut String) bool {
         funcs: Vector::<IFunc>::new(),
         segs: Vector::<ISeg>::new(),
         syms: Vector::<ISym>::new(),
-        names: nm::Names::with_capacity(1 << 20, 1 << 14),
-        glob: Vector::<u32>::new(),
-        gs: Vector::<GSym>::new(),
+        st: lu::SymTab::<GSym>::new(),
         oimps: Vector::<IImp>::new(),
         table: Vector::<u32>::new(),
         slot_of: Map::<u32, u32>::new(),
         ctors: Vector::<u32>::new(),
         inits: Vector::<(u32, u32)>::new(),
-        ctor_fn: NONE,
-        ctor_ty: NONE,
+        ctor_fn: lu::NONE,
+        ctor_ty: lu::NONE,
         sp: 0,
         heap_base: 0,
         data_end: 0,
         data_lo: 0,
         err: String::new(),
     };
-    let _ = l.names.intern("");
+    let _ = l.st.names.intern("");
     let mut blob = Vector::<u8>::new();
     let ok = run(&mut l, o, &mut blob);
     if !ok {
@@ -194,17 +198,8 @@ pub(package) fn link(o: &Opts, err: &mut String) bool {
 fn run(l: &mut L, o: &Opts, blob: &mut Vector<u8>) bool {
     // The archives, positional and the `-l` ones, give the members the objects need.
     let mut ars = ar::Archives::new();
-    for i in 0..o.objs.len() {
-        let p = o.objs[i].as_str();
-        let at = blob.len();
-        let held = lu::take_held(o.mem, p, blob);
-        if !held && ar::is_archive(p) {
-            if !ars.add(nat::OBJ_WASM, p, &mut l.err) {
-                return false;
-            }
-        } else if !held && !lu::read_input(p, blob, &mut l.err) || !parse_object(l, p, at, blob) {
-            return false;
-        }
+    if !ar::load_inputs(l, &mut ars, nat::OBJ_WASM, &o.objs, o.mem, blob, parse_object) {
+        return false;
     }
     for i in 0..o.libs.len() {
         if !ars.add(nat::OBJ_WASM, &o.libs[i], &mut l.err) {
@@ -226,29 +221,29 @@ fn run(l: &mut L, o: &Opts, blob: &mut Vector<u8>) bool {
     if !write_module(l, o, b, &mut m) {
         return false;
     }
-    if !lu::write(&o.out, &m, 0o755) {
-        l.err.format_into("cannot write '{}'", o.out.as_str());
-        return false;
-    }
-    return true;
+    return lu::write_out(&o.out, &m, &mut l.err);
 }
 
 extend L as ar::Members {
     fn globals(self: &Self) usize {
-        return self.gs.len();
+        return self.st.gs.len();
     }
 
     fn wanted(self: &Self, g: usize) bool {
-        return self.gs[g].kind == G_UNDEF && self.gs[g].strong;
+        return self.st.gs[g].kind == lu::G_UNDEF && self.st.gs[g].strong;
     }
 
     fn global_name(self: &Self, g: usize) str {
-        return self.names.spell(self.gs[g].name);
+        return self.st.spell(self.st.gs[g].name);
     }
 
     fn enter_member(self: &mut Self, name: str, at: usize, blob: &mut Vector<u8>) bool {
         let f0 = self.files.len();
         return parse_object(self, name, at, blob) && enter(self, f0);
+    }
+
+    fn err_mut(self: &mut Self) &mut String {
+        return &mut self.err;
     }
 }
 
@@ -259,6 +254,19 @@ const fn rd_name<'a>(b: Slice<'a, u8>, p: &mut usize) str<'a> {
     let s = unsafe str::from_raw(b.as_ptr() + *p, n);
     *p += n;
     return s;
+}
+
+const fn rd_rel(b: []u8, q: &mut usize) (u8, usize, u32, i64) {
+    let ty = b[*q];
+    *q += 1;
+    let off = lu::read_uleb(b, q) as usize;
+    let k = lu::read_uleb(b, q) as u32;
+    let addend = if w::has_addend(ty) {
+        sleb(b, q)
+    } else {
+        0i64
+    };
+    return (ty, off, k, addend);
 }
 
 const fn sleb(b: []u8, p: &mut usize) i64 {
@@ -330,7 +338,7 @@ fn parse_object(l: &mut L, path: str, at: usize, blob: &Vector<u8>) bool {
         let mut name: u32 = 0;
         if id == 0 {
             let n = String::from_str(rd_name(b, &mut q));
-            name = l.names.intern(&n);
+            name = l.st.names.intern(&n);
             if n.as_str() == "linking" {
                 linking = q;
                 linking_end = p + len;
@@ -361,28 +369,24 @@ fn parse_object(l: &mut L, path: str, at: usize, blob: &Vector<u8>) bool {
                     let ty = lu::read_uleb(b, &mut q) as u32;
                     l.fimps.push(
                         IImp {
-                            module: l.names.intern(&module),
-                            field: l.names.intern(&field),
+                            module: l.st.names.intern(&module),
+                            field: l.st.names.intern(&field),
                             ty: l.ftypes[(f.type0 + ty) as usize],
                         },
                     );
                     f.nimp += 1;
-                } else if kind == 1 {
-                    l.timps.push(l.names.intern(&field));
-                    q += 1;
-                    let fl = lu::read_uleb(b, &mut q);
-                    let _ = lu::read_uleb(b, &mut q);
-                    if (fl & 1) != 0 {
-                        let _ = lu::read_uleb(b, &mut q);
+                } else if kind == 1 || kind == 2 {
+                    if kind == 1 {
+                        l.timps.push(l.st.names.intern(&field));
+                        q += 1;
                     }
-                } else if kind == 2 {
                     let fl = lu::read_uleb(b, &mut q);
                     let _ = lu::read_uleb(b, &mut q);
                     if (fl & 1) != 0 {
                         let _ = lu::read_uleb(b, &mut q);
                     }
                 } else {
-                    l.gimps.push(l.names.intern(&field));
+                    l.gimps.push(l.st.names.intern(&field));
                     q += 2;
                 }
             }
@@ -395,10 +399,10 @@ fn parse_object(l: &mut L, path: str, at: usize, blob: &Vector<u8>) bool {
                         ty: l.ftypes[(f.type0 + ty) as usize],
                         at: 0,
                         len: 0,
-                        index: NONE,
+                        index: lu::NONE,
                         out: 0,
                         live: true,
-                        fold: NONE,
+                        fold: lu::NONE,
                     },
                 );
             }
@@ -455,7 +459,7 @@ fn parse_object(l: &mut L, path: str, at: usize, blob: &Vector<u8>) bool {
                 let flags = lu::read_uleb(b, &mut q) as u32;
                 let mut y = ISym { kind: kind, flags: flags, name: 0, index: 0, off: 0, size: 0, file: fi };
                 if kind == K_DATA {
-                    y.name = l.names.intern(rd_name(b, &mut q));
+                    y.name = l.st.names.intern(rd_name(b, &mut q));
                     if (flags & F_UNDEFINED) == 0 {
                         y.index = lu::read_uleb(b, &mut q) as u32;
                         y.off = lu::read_uleb(b, &mut q) as u32;
@@ -466,7 +470,7 @@ fn parse_object(l: &mut L, path: str, at: usize, blob: &Vector<u8>) bool {
                 } else {
                     y.index = lu::read_uleb(b, &mut q) as u32;
                     if (flags & F_UNDEFINED) == 0 || (flags & F_EXPLICIT_NAME) != 0 {
-                        y.name = l.names.intern(rd_name(b, &mut q));
+                        y.name = l.st.names.intern(rd_name(b, &mut q));
                     } else if kind == K_FUNC {
                         // An import's symbol takes the import's field as its name.
                         y.name = l.fimps[(f.imp0 + y.index) as usize].field;
@@ -482,7 +486,7 @@ fn parse_object(l: &mut L, path: str, at: usize, blob: &Vector<u8>) bool {
         } else if sub == 5 {
             let n = lu::read_uleb(b, &mut q);
             for k in 0..n as u32 {
-                let nmv = l.names.intern(rd_name(b, &mut q));
+                let nmv = l.st.names.intern(rd_name(b, &mut q));
                 let al = lu::read_uleb(b, &mut q) as u32;
                 let _ = lu::read_uleb(b, &mut q);
                 let sg = l.segs.index_mut((f.seg0 + k) as usize);
@@ -506,26 +510,13 @@ fn parse_object(l: &mut L, path: str, at: usize, blob: &Vector<u8>) bool {
 
 // ---- symbols --------------------------------------------------------------------------------------------
 
-fn global(l: &mut L, id: u32) u32 {
-    while l.glob.len() <= id as usize {
-        l.glob.push(0);
-    }
-    if l.glob[id as usize] == 0 {
-        l.gs.push(
-            GSym { name: id, kind: G_UNDEF, sym: NONE, imp: NONE, addr: 0, index: NONE, weak_ref: true, strong: false },
-        );
-        l.glob[id as usize] = l.gs.len() as u32;
-    }
-    return l.glob[id as usize] - 1;
-}
-
-// The global symbol an input symbol names (NONE: a local one or a section).
+// The global symbol an input symbol names (lu::NONE: a local one or a section).
 const fn gof(l: &L, k: u32) u32 {
     let y = l.syms[k as usize];
     if (y.flags & F_LOCAL) != 0 || y.kind == K_SECTION {
-        return NONE;
+        return lu::NONE;
     }
-    return l.glob[y.name as usize] - 1;
+    return l.st.of(y.name);
 }
 
 // Enter the symbols of the objects from file `from` on: a strong definition beats a weak one, two strong
@@ -539,41 +530,38 @@ fn enter(l: &mut L, from: usize) bool {
             if (y.flags & F_LOCAL) != 0 || y.kind == K_SECTION {
                 continue;
             }
-            let g = global(l, y.name);
-            let mut gy = l.gs[g as usize];
+            let g = l.st.get(y.name);
+            let mut gy = l.st.gs[g as usize];
             if (y.flags & F_UNDEFINED) != 0 {
-                if (y.flags & F_WEAK) == 0 {
-                    gy.weak_ref = false;
-                }
-                gy.strong = gy.strong || (y.flags & F_WEAK) == 0;
-                if y.kind == K_FUNC && gy.kind == G_UNDEF {
+                let strong = (y.flags & F_WEAK) == 0;
+                gy.weak_ref = gy.weak_ref && !strong;
+                gy.strong = gy.strong || strong;
+                if y.kind == K_FUNC && gy.kind == lu::G_UNDEF {
                     let im = l.fimps[(f.imp0 + y.index) as usize];
-                    if l.names.spell(im.module) != "env" {
-                        gy.kind = G_IMPORT;
+                    if l.st.spell(im.module) != "env" {
+                        gy.kind = lu::G_IMPORT;
                         gy.imp = add_import(l, im);
                     }
                 }
-                l.gs[g as usize] = gy;
+                l.st.gs[g as usize] = gy;
                 continue;
             }
-            if gy.kind == G_DEF {
-                if (y.flags & F_WEAK) != 0 {
-                    continue;
-                }
-                let prev = l.syms[gy.sym as usize];
-                if (prev.flags & F_WEAK) == 0 {
-                    l.err.format_into(
-                        "duplicate symbol '{}' in '{}' and '{}'",
-                        l.names.spell(y.name),
-                        l.paths[prev.file as usize].as_str(),
-                        l.paths[fi].as_str(),
-                    );
-                    return false;
-                }
+            let prev_weak = gy.kind == lu::G_DEF && (l.syms[gy.sym as usize].flags & F_WEAK) != 0;
+            let d = lu::check_def(gy.kind, (y.flags & F_WEAK) != 0, prev_weak);
+            if d == lu::DEF_SKIP {
+                continue;
             }
-            gy.kind = G_DEF;
+            if d == lu::DEF_DUP {
+                return lu::dup_err(
+                    &mut l.err,
+                    l.st.spell(y.name),
+                    &l.paths[l.syms[gy.sym as usize].file as usize],
+                    &l.paths[fi],
+                );
+            }
+            gy.kind = lu::G_DEF;
             gy.sym = k;
-            l.gs[g as usize] = gy;
+            l.st.gs[g as usize] = gy;
         }
     }
     return true;
@@ -584,20 +572,19 @@ fn resolve(l: &mut L) bool {
     // The linker's own: the start of the heap, the end of the data, the constructors' caller; the stack
     // pointer and the table are the module's.
     let mut miss = lu::Missing::new();
-    for g in 0..l.gs.len() {
-        let gy = l.gs[g];
-        if gy.kind != G_UNDEF {
+    for g in 0..l.st.gs.len() {
+        let gy = l.st.gs[g];
+        if gy.kind != lu::G_UNDEF {
             continue;
         }
-        let s = l.names.spell(gy.name);
+        let s = l.st.spell(gy.name);
         if s == "__heap_base" || s == "__data_end" || s == "__wasm_call_ctors" || s == "__stack_pointer" || s == "__indirect_function_table" || s == "__dso_handle" || s == "__tls_base" {
-            l.gs.index_mut(g).kind = G_SYNTH;
+            l.st.gs.index_mut(g).kind = lu::G_SYNTH;
             continue;
         }
-        if gy.weak_ref {
-            continue;
+        if !gy.weak_ref {
+            miss.add(s);
         }
-        miss.add(s);
     }
     return miss.report(&mut l.err);
 }
@@ -624,23 +611,22 @@ fn assign_functions(l: &mut L, b: []u8) bool {
     }
     for i in 0..l.funcs.len() {
         let d = l.funcs[i].fold;
-        if d != NONE {
+        if d != lu::NONE {
             l.funcs.index_mut(i).index = l.funcs[d as usize].index;
         }
     }
     l.ctor_fn = nx;
-    let empty: [u8; 2] = [0, 0];
-    l.ctor_ty = type_index(l, empty);
-    for g in 0..l.gs.len() {
-        let gy = l.gs[g];
-        if gy.kind == G_IMPORT {
-            l.gs.index_mut(g).index = gy.imp;
-        } else if gy.kind == G_DEF && l.syms[gy.sym as usize].kind == K_FUNC {
+    l.ctor_ty = type_index(l, [0u8, 0]);
+    for g in 0..l.st.gs.len() {
+        let gy = l.st.gs[g];
+        if gy.kind == lu::G_IMPORT {
+            l.st.gs.index_mut(g).index = gy.imp;
+        } else if gy.kind == lu::G_DEF && l.syms[gy.sym as usize].kind == K_FUNC {
             let y = l.syms[gy.sym as usize];
             let f = l.files[y.file as usize];
-            l.gs.index_mut(g).index = l.funcs[(f.fn0 + y.index - f.nimp) as usize].index;
-        } else if gy.kind == G_SYNTH && l.names.spell(gy.name) == "__wasm_call_ctors" {
-            l.gs.index_mut(g).index = l.ctor_fn;
+            l.st.gs.index_mut(g).index = l.funcs[(f.fn0 + y.index - f.nimp) as usize].index;
+        } else if gy.kind == lu::G_SYNTH && l.st.spell(gy.name) == "__wasm_call_ctors" {
+            l.st.gs.index_mut(g).index = l.ctor_fn;
         }
     }
     // The constructor tables, in input order.
@@ -648,29 +634,21 @@ fn assign_functions(l: &mut L, b: []u8) bool {
         let f = l.files[fi];
         for s in f.sec0..f.sec0 + f.nsec {
             let sc = l.secs[s as usize];
-            if sc.id != 0 || !l.names.spell(sc.name).starts_with("reloc.") {
+            if sc.id != 0 || !l.st.spell(sc.name).starts_with("reloc.") {
                 continue;
             }
             let mut q = sc.at;
-            let target = lu::read_uleb(b, &mut q) as u32;
-            if l.secs[(f.sec0 + target) as usize].id != 11 {
+            let data = l.secs[(f.sec0 + lu::read_uleb(b, &mut q) as u32) as usize];
+            if data.id != 11 {
                 continue;
             }
-            let data = l.secs[(f.sec0 + target) as usize];
             let n = lu::read_uleb(b, &mut q);
             for _ in 0..n {
-                let ty = b[q];
-                q += 1;
-                let off = lu::read_uleb(b, &mut q) as usize;
-                let k = lu::read_uleb(b, &mut q) as u32;
-                if w::has_addend(ty) {
-                    let _ = sleb(b, &mut q);
-                }
+                let (ty, off, k, _) = rd_rel(b, &mut q);
                 let sg = seg_at(l, f, data.at + off);
-                if sg != NONE && l.names.spell(l.segs[sg as usize].name).starts_with(".init_array") && ty == w::R_TABLE_INDEX_I32 {
-                    let fx = func_index(l, f.sym0 + k);
-                    l.ctors.push(fx);
-                    l.segs.index_mut(sg as usize).addr = NONE;
+                if sg != lu::NONE && l.st.spell(l.segs[sg as usize].name).starts_with(".init_array") && ty == w::R_TABLE_INDEX_I32 {
+                    l.ctors.push(func_index(l, f.sym0 + k));
+                    l.segs.index_mut(sg as usize).addr = lu::NONE;
                 }
             }
         }
@@ -682,13 +660,12 @@ fn assign_functions(l: &mut L, b: []u8) bool {
     }
     inits.sort();
     for i in 0..inits.len() {
-        let fx = func_index(l, inits[i].2);
-        l.ctors.push(fx);
+        l.ctors.push(func_index(l, inits[i].2));
     }
     return true;
 }
 
-// The segment of file `f` that holds blob offset `at` (NONE: none).
+// The segment of file `f` that holds blob offset `at` (lu::NONE: none).
 const fn seg_at(l: &L, f: IFile, at: usize) u32 {
     for s in f.seg0..f.seg0 + f.nseg {
         let sg = l.segs[s as usize];
@@ -696,14 +673,14 @@ const fn seg_at(l: &L, f: IFile, at: usize) u32 {
             return s;
         }
     }
-    return NONE;
+    return lu::NONE;
 }
 
 // The output function index input symbol `k` (a function) stands for.
 const fn func_index(l: &L, k: u32) u32 {
     let g = gof(l, k);
-    if g != NONE {
-        return l.gs[g as usize].index;
+    if g != lu::NONE {
+        return l.st.gs[g as usize].index;
     }
     let y = l.syms[k as usize];
     let f = l.files[y.file as usize];
@@ -723,14 +700,14 @@ const fn sym_type(l: &L, k: u32) u32 {
 // The output type of the function input symbol `k` stands for (`func_index`).
 const fn target_type(l: &L, k: u32) u32 {
     let g = gof(l, k);
-    if g == NONE {
+    if g == lu::NONE {
         return sym_type(l, k);
     }
-    let gy = l.gs[g as usize];
-    if gy.kind == G_DEF {
+    let gy = l.st.gs[g as usize];
+    if gy.kind == lu::G_DEF {
         return sym_type(l, gy.sym);
     }
-    if gy.kind == G_IMPORT {
+    if gy.kind == lu::G_IMPORT {
         return l.oimps[gy.imp as usize].ty;
     }
     return l.ctor_ty;
@@ -748,17 +725,14 @@ fn collect(l: &mut L, b: []u8, fold: bool) {
     let n = nf as usize + l.segs.len();
     // Each relocation of a body or segment as an edge (its item << 32 | its target's), by source.
     let mut edges = Vector::<u64>::new();
-    let mut taken = Vector::<bool>::new();
+    let mut gc = lu::Gc::new(n, ast::pick(fold, nf as usize, 0usize));
     // With `fold`, the relocations of the bodies, in blob order.
     let mut crel = Vector::<WRel>::new();
-    if fold {
-        taken.resize_default(nf as usize);
-    }
     for fi in 0..l.files.len() {
         let f = l.files[fi];
         for s in f.sec0..f.sec0 + f.nsec {
             let sc = l.secs[s as usize];
-            if sc.id != 0 || !l.names.spell(sc.name).starts_with("reloc.") {
+            if sc.id != 0 || !l.st.spell(sc.name).starts_with("reloc.") {
                 continue;
             }
             let mut q = sc.at;
@@ -768,17 +742,10 @@ fn collect(l: &mut L, b: []u8, fold: bool) {
             }
             let cnt = lu::read_uleb(b, &mut q);
             for _ in 0..cnt {
-                let ty = b[q];
-                q += 1;
-                let src = ts.at + lu::read_uleb(b, &mut q) as usize;
-                let k = lu::read_uleb(b, &mut q) as u32;
-                let addend = if w::has_addend(ty) {
-                    sleb(b, &mut q)
-                } else {
-                    0i64
-                };
+                let (ty, off, k, addend) = rd_rel(b, &mut q);
+                let src = ts.at + off;
                 let to = if ty == w::R_TYPE_INDEX_LEB {
-                    NONE
+                    lu::NONE
                 } else {
                     item_of(l, f.sym0 + k)
                 };
@@ -786,9 +753,9 @@ fn collect(l: &mut L, b: []u8, fold: bool) {
                     crel.push(WRel { src: src, file: fi as u32, k: k, ty: ty, addend: addend });
                 }
                 if fold && to < nf && ty != w::R_FUNCTION_INDEX_LEB {
-                    taken[to as usize] = true;
+                    gc.take(to);
                 }
-                if to == NONE {
+                if to == lu::NONE {
                     continue;
                 }
                 let from = if ts.id == 10 {
@@ -809,49 +776,40 @@ fn collect(l: &mut L, b: []u8, fold: bool) {
     for i in 0..n {
         first[i + 1] += first[i];
     }
-    let mut live = Vector::<bool>::new();
-    live.resize_default(n);
-    let mut work = Vector::<u32>::new();
-    let sid = l.names.find("_start");
-    if sid >= 0 && sid as usize < l.glob.len() && l.glob[sid as usize] != 0 {
-        let g = l.glob[sid as usize] - 1;
-        if l.gs[g as usize].kind == G_DEF {
-            mark(item_of(l, l.gs[g as usize].sym), &mut live, &mut work);
-            take(item_of(l, l.gs[g as usize].sym), &mut taken);
-        }
+    let sg = l.st.find("_start");
+    if sg != lu::NONE && l.st.gs[sg as usize].kind == lu::G_DEF {
+        gc.root(item_of(l, l.st.gs[sg as usize].sym));
     }
     for k in 0..l.syms.len() {
         if (l.syms[k].flags & (F_NO_STRIP | F_UNDEFINED)) == F_NO_STRIP {
-            mark(item_of(l, k as u32), &mut live, &mut work);
-            take(item_of(l, k as u32), &mut taken);
+            gc.root(item_of(l, k as u32));
         }
     }
     for i in 0..l.inits.len() {
-        mark(item_of(l, l.inits[i].1), &mut live, &mut work);
-        take(item_of(l, l.inits[i].1), &mut taken);
+        gc.root(item_of(l, l.inits[i].1));
     }
     for i in 0..l.segs.len() {
-        if l.names.spell(l.segs[i].name).starts_with(".init_array") {
-            mark(nf + i as u32, &mut live, &mut work);
+        if l.st.spell(l.segs[i].name).starts_with(".init_array") {
+            gc.mark(nf + i as u32);
         }
     }
-    while let Some(x) = work.pop() {
+    while let Some(x) = gc.work.pop() {
         for e in first[x as usize]..first[x as usize + 1] {
-            mark((edges[e as usize] & 0xFFFFFFFF) as u32, &mut live, &mut work);
+            gc.mark((edges[e as usize] & 0xFFFFFFFF) as u32);
         }
     }
     for i in 0..nf as usize {
-        l.funcs.index_mut(i).live = live[i];
+        l.funcs.index_mut(i).live = gc.live[i];
     }
     for i in 0..l.segs.len() {
-        if !live[nf as usize + i] {
-            let sg = l.segs.index_mut(i);
-            sg.live = false;
-            sg.addr = NONE;
+        if !gc.live[nf as usize + i] {
+            let s = l.segs.index_mut(i);
+            s.live = false;
+            s.addr = lu::NONE;
         }
     }
     if fold {
-        fold_code(l, b, &taken, &crel);
+        fold_code(l, b, &gc.taken, &crel);
     }
 }
 
@@ -867,37 +825,90 @@ struct WRel {
 
 extend WRel as Copy {}
 
-// Mark item `x` (`item_of`) taken, when `taken` is in use and `x` is a body.
-const fn take(x: u32, taken: &mut Vector<bool>) {
-    if x as usize < taken.len() {
-        taken[x as usize] = true;
+// ---- identical code folding -----------------------------------------------------------------------------
+
+struct WasmFold<'a> {
+    l: &'a mut L,
+    relocs: &'a Vector<WRel>,
+    cur: usize,
+}
+
+extend<'a> WasmFold<'a> as lu::FoldHost {
+    fn fold_rels(self: &mut Self, _b: []u8, s: u32, ci: &Vector<u32>, rs: &mut Vector<lu::FoldRel>) {
+        let nf = self.l.funcs.len();
+        let fx = self.l.funcs[s as usize];
+        while self.cur < self.relocs.len() && self.relocs[self.cur].src < fx.at {
+            self.cur += 1;
+        }
+        while self.cur < self.relocs.len() && self.relocs[self.cur].src < fx.at + fx.len {
+            let r = self.relocs[self.cur];
+            self.cur += 1;
+            let f = self.l.files[r.file as usize];
+            let mut fr = lu::FoldRel {
+                off: (r.src - fx.at) as u32,
+                kind: r.ty,
+                part: lu::FOLD_NONE,
+                tgt: lu::FOLD_ABS,
+                val: r.addend as u64,
+            };
+            if r.ty == w::R_TYPE_INDEX_LEB {
+                fr.val = self.l.ftypes[(f.type0 + r.k) as usize];
+            } else if r.ty == w::R_GLOBAL_INDEX_LEB || r.ty == w::R_GLOBAL_INDEX_I32 || r.ty == w::R_TABLE_NUMBER_LEB {
+                fr.val = self.l.syms[(f.sym0 + r.k) as usize].name;
+            } else {
+                let k = f.sym0 + r.k;
+                let x = item_of(self.l, k);
+                let g = gof(self.l, k);
+                if x != lu::NONE && x as usize < nf && ci[x as usize] != 0 {
+                    fr.part = ci[x as usize] - 1;
+                } else if x != lu::NONE {
+                    let d = if g != lu::NONE {
+                        self.l.st.gs[g as usize].sym
+                    } else {
+                        k
+                    };
+                    fr.tgt = lu::FOLD_SECTION | x as u64;
+                    fr.val = (self.l.syms[d as usize].off as i64 + r.addend) as u64;
+                } else if g != lu::NONE {
+                    fr.tgt = lu::FOLD_GLOBAL | g as u64;
+                } else {
+                    // A local symbol that names no body nor segment: itself.
+                    fr.tgt = lu::FOLD_SECTION | 1u64 << 31 | k as u64;
+                }
+            }
+            rs.push(fr);
+        }
+    }
+
+    fn fold_apply(self: &mut Self, from: u32, into: u32) {
+        let fx = self.l.funcs.index_mut(from as usize);
+        fx.live = false;
+        fx.fold = into;
     }
 }
 
-// ---- identical code folding -----------------------------------------------------------------------------
-
-// Fold each live body into the first identical one (`lu::fold`), as LLD's `--icf=safe` does with the
+// Fold each live body into the first identical one (`lu::run_fold`), as LLD's `--icf=safe` does with the
 // sections of other formats: the bodies whose address (table slot) nothing takes (`taken`), so no two
 // functions a program can tell apart by address share one. A body's key is its type. The bodies compare
 // with their relocation fields cleared (`relocs`, in blob order): a field holds its object's own index of
 // the target, which the relocation names. A folded body's debug information gets the tombstones of a
 // dropped one.
-fn fold_code(l: &mut L, b: []u8, taken: &Vector<bool>, relocs: &Vector<WRel>) {
+fn fold_code(l: &mut L, b: []u8, taken: &Vector<u8>, relocs: &Vector<WRel>) {
     let nf = l.funcs.len();
     // Per body, its place in `nb` plus 1 (0: no candidate); `nb` the candidates' bytes.
     let mut at = Vector::<usize>::new();
     at.resize_default(nf);
     let mut nb = Vector::<u8>::new();
-    let mut nc: u32 = 0;
+    let mut all = Vector::<lu::FoldPart>::new();
     for i in 0..nf {
         let fx = l.funcs[i];
-        if fx.live && !taken[i] && fx.len != 0 {
+        if fx.live && taken[i] == 0 && fx.len != 0 {
             at[i] = nb.len() + 1;
+            all.push(lu::FoldPart { at: nb.len(), len: fx.len, key: fx.ty, hash: 0, r0: i as u32, rn: 0 });
             nb.extend_from_slice(b[fx.at..fx.at + fx.len]);
-            nc += 1;
         }
     }
-    if nc < 2 {
+    if all.len() < 2 {
         return;
     }
     for r in relocs.iter() {
@@ -909,143 +920,27 @@ fn fold_code(l: &mut L, b: []u8, taken: &Vector<bool>, relocs: &Vector<WRel>) {
                 4,
                 5,
             );
-            for q in p..p + width {
-                nb[q] = 0;
-            }
+            lu::fill(&mut nb, p, width, 0);
         }
     }
-    // The candidates' types and bytes hashed; only those that share a hash with another stay candidates.
-    let mut all = Vector::<lu::FoldPart>::new();
-    for i in 0..nf {
-        if at[i] != 0 {
-            let fx = l.funcs[i];
-            all.push(lu::FoldPart { at: at[i] - 1, len: fx.len, key: fx.ty, hash: 0, r0: i as u32, rn: 0 });
-        }
-    }
-    lu::fold_hashes(&mut all, &nb, 1);
-    let mut hs = Vector::<u128>::with_capacity(all.len());
-    for i in 0..all.len() {
-        hs.push(all[i].hash as u128 << 32 | i as u64);
-    }
-    hs.sort();
-    let mut shared = Vector::<bool>::new();
-    shared.resize_default(all.len());
-    for k in 0..hs.len() {
-        if k > 0 && hs[k] >> 32 == hs[k - 1] >> 32 || k + 1 < hs.len() && hs[k] >> 32 == hs[k + 1] >> 32 {
-            shared[(hs[k] & 0xFFFFFFFF) as usize] = true;
-        }
-    }
-    // Per body, its index among the candidates plus 1 (0: none), and its relocations' count.
-    let mut ci = Vector::<u32>::new();
-    ci.resize_default(nf);
-    let mut ps = Vector::<lu::FoldPart>::new();
-    for i in 0..all.len() {
-        if shared[i] {
-            ci[all[i].r0 as usize] = ps.len() as u32 + 1;
-            ps.push(all[i]);
-        }
-    }
-    let mut cnt = Vector::<u32>::new();
-    cnt.resize_default(ps.len() + 1);
-    for r in relocs.iter() {
-        let i = func_at(l, r.src);
-        if ci[i] != 0 {
-            cnt[ci[i] as usize] += 1;
-        }
-    }
-    for c in 0..ps.len() {
-        cnt[c + 1] += cnt[c];
-        let pi = ps.index_mut(c);
-        pi.r0 = cnt[c];
-        pi.rn = cnt[c + 1] - cnt[c];
-    }
-    // The relocations by candidate, in place order; their targets as candidates, items, globals or values.
-    let mut rs = Vector::<lu::FoldRel>::with_capacity(cnt[ps.len()] as usize);
-    for _ in 0..cnt[ps.len()] {
-        rs.push(lu::FoldRel { off: 0, kind: 0, part: lu::FOLD_NONE, tgt: 0, val: 0 });
-    }
-    for r in relocs.iter() {
-        let i = func_at(l, r.src);
-        if ci[i] == 0 {
-            continue;
-        }
-        let c = ci[i] as usize - 1;
-        let f = l.files[r.file as usize];
-        let mut fr = lu::FoldRel {
-            off: (r.src - l.funcs[i].at) as u32,
-            kind: r.ty,
-            part: lu::FOLD_NONE,
-            tgt: lu::FOLD_ABS,
-            val: r.addend as u64,
-        };
-        if r.ty == w::R_TYPE_INDEX_LEB {
-            fr.val = l.ftypes[(f.type0 + r.k) as usize];
-        } else if r.ty == w::R_GLOBAL_INDEX_LEB || r.ty == w::R_GLOBAL_INDEX_I32 || r.ty == w::R_TABLE_NUMBER_LEB {
-            fr.val = l.syms[(f.sym0 + r.k) as usize].name;
-        } else {
-            let k = f.sym0 + r.k;
-            let x = item_of(l, k);
-            let g = gof(l, k);
-            if x != NONE && x as usize < nf && ci[x as usize] != 0 {
-                fr.part = ci[x as usize] - 1;
-            } else if x != NONE {
-                let d = if g != NONE {
-                    l.gs[g as usize].sym
-                } else {
-                    k
-                };
-                fr.tgt = lu::FOLD_SECTION | x as u64;
-                fr.val = (l.syms[d as usize].off as i64 + r.addend) as u64;
-            } else if g != NONE {
-                fr.tgt = lu::FOLD_GLOBAL | g as u64;
-            } else {
-                // A local symbol that names no body nor segment: itself.
-                fr.tgt = lu::FOLD_SECTION | 1u64 << 31 | k as u64;
-            }
-        }
-        rs[ps[c].r0 as usize] = fr;
-        ps.index_mut(c).r0 += 1;
-    }
-    for c in 0..ps.len() {
-        ps.index_mut(c).r0 -= ps[c].rn;
-    }
-    let into = lu::fold(&ps, &rs, &nb);
-    let mut idx = Vector::<u32>::with_capacity(ps.len());
-    for i in 0..nf {
-        if ci[i] != 0 {
-            idx.push(i as u32);
-        }
-    }
-    for c in 0..into.len() {
-        if into[c] != lu::FOLD_NONE {
-            let fx = l.funcs.index_mut(idx[c] as usize);
-            fx.live = false;
-            fx.fold = idx[into[c] as usize];
-        }
-    }
-}
-
-fn mark(x: u32, live: &mut Vector<bool>, work: &mut Vector<u32>) {
-    if x != NONE && !live[x as usize] {
-        live[x as usize] = true;
-        work.push(x);
-    }
+    let mut wf = WasmFold { l: l, relocs: relocs, cur: 0 };
+    lu::run_fold(&mut wf, &mut all, &nb, nf, 1);
 }
 
 // The item (`collect`) that defines the target of input symbol `k`: a body, `funcs.len()` plus a segment,
-// or NONE (an import, the linker's, a global).
+// or lu::NONE (an import, the linker's, a global).
 const fn item_of(l: &L, k: u32) u32 {
     let mut d = k;
     let g = gof(l, k);
-    if g != NONE {
-        if l.gs[g as usize].kind != G_DEF {
-            return NONE;
+    if g != lu::NONE {
+        if l.st.gs[g as usize].kind != lu::G_DEF {
+            return lu::NONE;
         }
-        d = l.gs[g as usize].sym;
+        d = l.st.gs[g as usize].sym;
     }
     let y = l.syms[d as usize];
     if (y.flags & F_UNDEFINED) != 0 {
-        return NONE;
+        return lu::NONE;
     }
     let f = l.files[y.file as usize];
     if y.kind == K_FUNC {
@@ -1054,13 +949,13 @@ const fn item_of(l: &L, k: u32) u32 {
     if y.kind == K_DATA {
         return l.funcs.len() as u32 + f.seg0 + y.index;
     }
-    return NONE;
+    return lu::NONE;
 }
 
 // Whether garbage collection dropped the target of input symbol `k`.
 const fn dropped(l: &L, k: u32) bool {
     let x = item_of(l, k);
-    if x == NONE {
+    if x == lu::NONE {
         return false;
     }
     if x < l.funcs.len() as u32 {
@@ -1082,11 +977,7 @@ const fn seg_rank(n: str) u32 {
 // Place the stack and the segments: the stack first (`stack_first`) or after the data at wasm-ld's
 // global base 1024, each segment on its alignment; the heap after both, on 16 bytes.
 fn layout_memory(l: &mut L, o: &Opts) {
-    let stack = if o.stack != 0 {
-        o.stack as u32
-    } else {
-        65536u32
-    };
+    let stack = ast::pick(o.stack != 0, o.stack as u32, 65536u32);
     let mut at: u32 = 1024;
     if o.stack_first {
         at = stack;
@@ -1096,7 +987,7 @@ fn layout_memory(l: &mut L, o: &Opts) {
     for rank in 0..3u32 {
         for s in 0..l.segs.len() {
             let sg = l.segs[s];
-            if sg.addr == NONE || seg_rank(l.names.spell(sg.name)) != rank {
+            if sg.addr == lu::NONE || seg_rank(l.st.spell(sg.name)) != rank {
                 continue;
             }
             let al = 1u32 << sg.align;
@@ -1107,8 +998,7 @@ fn layout_memory(l: &mut L, o: &Opts) {
     }
     l.data_end = at;
     if !o.stack_first {
-        at = at + 15 & ~15u32;
-        at += stack;
+        at = (at + 15 & ~15u32) + stack;
         l.sp = at;
     }
     l.heap_base = at + 15 & ~15u32;
@@ -1118,16 +1008,16 @@ fn layout_memory(l: &mut L, o: &Opts) {
 const fn data_addr(l: &L, k: u32) u32 {
     let g = gof(l, k);
     let mut kk = k;
-    if g != NONE {
-        let gy = l.gs[g as usize];
-        if gy.kind == G_SYNTH {
-            let s = l.names.spell(gy.name);
+    if g != lu::NONE {
+        let gy = l.st.gs[g as usize];
+        if gy.kind == lu::G_SYNTH {
+            let s = l.st.spell(gy.name);
             if s == "__heap_base" {
                 return l.heap_base;
             }
             return ast::pick(s == "__data_end", l.data_end, 0);
         }
-        if gy.kind != G_DEF {
+        if gy.kind != lu::G_DEF {
             return 0;
         }
         kk = gy.sym;
@@ -1175,15 +1065,7 @@ fn apply_rels(l: &mut L, f: IFile, b: []u8, sc: ISec, out: &mut Vector<u8>, mode
     let tsec = l.secs[(f.sec0 + target) as usize];
     let n = lu::read_uleb(b, &mut q);
     for _ in 0..n {
-        let ty = b[q];
-        q += 1;
-        let off = lu::read_uleb(b, &mut q) as usize;
-        let k = lu::read_uleb(b, &mut q) as u32;
-        let addend = if w::has_addend(ty) {
-            sleb(b, &mut q)
-        } else {
-            0i64
-        };
+        let (ty, off, k, addend) = rd_rel(b, &mut q);
         let src = tsec.at + off;
         let p = rel_pos(l, mode, base, tsec.at, src);
         if p == usize::MAX {
@@ -1192,27 +1074,21 @@ fn apply_rels(l: &mut L, f: IFile, b: []u8, sc: ISec, out: &mut Vector<u8>, mode
         if mode == P_DEBUG && dropped(l, f.sym0 + k) {
             // Debug information on a dropped body or segment: wasm-ld's tombstones, -2 where -1 would end
             // a list.
-            let dn = l.names.spell(tsec.name);
+            let dn = l.st.spell(tsec.name);
             lu::p32(out, p, ast::pick(dn == ".debug_ranges" || dn == ".debug_loc", 0xFFFFFFFEu32, 0xFFFFFFFFu32));
             continue;
         }
         if ty == w::R_FUNCTION_INDEX_LEB {
+            let path = l.paths[f.path as usize].as_str();
+            let sname = l.st.spell(l.syms[(f.sym0 + k) as usize].name);
             let fx = func_index(l, f.sym0 + k);
-            if fx == NONE {
-                l.err.format_into(
-                    "'{}': a call of undefined weak function '{}'",
-                    l.paths[f.path as usize].as_str(),
-                    l.names.spell(l.syms[(f.sym0 + k) as usize].name),
-                );
+            if fx == lu::NONE {
+                l.err.format_into("'{}': a call of undefined weak function '{}'", path, sname);
                 return false;
             }
             if sym_type(l, f.sym0 + k) != target_type(l, f.sym0 + k) {
                 // A call through a declaration of another type than the definition's: invalid code.
-                l.err.format_into(
-                    "'{}': function '{}' is declared with another type than its definition",
-                    l.paths[f.path as usize].as_str(),
-                    l.names.spell(l.syms[(f.sym0 + k) as usize].name),
-                );
+                l.err.format_into("'{}': function '{}' is declared with another type than its definition", path, sname);
                 return false;
             }
             w::patch_uleb5(out, p, fx);
@@ -1220,7 +1096,7 @@ fn apply_rels(l: &mut L, f: IFile, b: []u8, sc: ISec, out: &mut Vector<u8>, mode
             w::patch_uleb5(out, p, l.ftypes[(f.type0 + k) as usize]);
         } else if ty == w::R_GLOBAL_INDEX_LEB || ty == w::R_GLOBAL_INDEX_I32 {
             // The module's globals: the stack pointer, then the thread-local block's base (`tls_base`).
-            let gn = l.names.spell(l.syms[(f.sym0 + k) as usize].name);
+            let gn = l.st.spell(l.syms[(f.sym0 + k) as usize].name);
             if gn != "__stack_pointer" && gn != "__tls_base" {
                 l.err.format_into("'{}': global '{}'", l.paths[f.path as usize].as_str(), gn);
                 return false;
@@ -1280,26 +1156,14 @@ const fn code_pos(l: &L, src: usize) usize {
 
 // The body that holds blob offset `src`.
 const fn func_at(l: &L, src: usize) usize {
-    // The bodies of one input are in order: a binary search over all of them would need them sorted by
-    // blob offset, which input order gives.
-    let mut lo: usize = 0;
-    let mut hi = l.funcs.len();
-    while lo < hi {
-        let mid = (lo + hi) / 2;
-        if l.funcs[mid].at + l.funcs[mid].len <= src {
-            lo = mid + 1;
-        } else {
-            hi = mid;
-        }
-    }
-    return lo;
+    return lu::bsearch(0, l.funcs.len(), |m: usize| l.funcs[m].at + l.funcs[m].len <= src);
 }
 
 // Where blob offset `src` (in some segment) lands in the memory image (`usize::MAX`: a constructor table
 // or a dropped segment).
 const fn data_pos(l: &L, src: usize) usize {
     let sg = l.segs[seg_of(l, src)];
-    if sg.addr == NONE {
+    if sg.addr == lu::NONE {
         return usize::MAX;
     }
     return (sg.addr - l.data_lo) as usize + (src - sg.at);
@@ -1307,17 +1171,12 @@ const fn data_pos(l: &L, src: usize) usize {
 
 // The segment that holds blob offset `src`.
 const fn seg_of(l: &L, src: usize) usize {
-    let mut lo: usize = 0;
-    let mut hi = l.segs.len();
-    while lo < hi {
-        let mid = (lo + hi) / 2;
-        if l.segs[mid].at + l.segs[mid].len <= src {
-            lo = mid + 1;
-        } else {
-            hi = mid;
-        }
-    }
-    return lo;
+    return lu::bsearch(0, l.segs.len(), |m: usize| l.segs[m].at + l.segs[m].len <= src);
+}
+
+fn emit_sec(m: &mut Vector<u8>, id: u8, s: &mut Vector<u8>) {
+    w::section(m, id, s);
+    s.truncate(0);
 }
 
 fn write_module(l: &mut L, o: &Opts, b: []u8, m: &mut Vector<u8>) bool {
@@ -1348,60 +1207,46 @@ fn write_module(l: &mut L, o: &Opts, b: []u8, m: &mut Vector<u8>) bool {
     mem.resize_default((l.data_end - l.data_lo) as usize);
     for s in 0..l.segs.len() {
         let sg = l.segs[s];
-        if sg.addr == NONE {
+        if sg.addr == lu::NONE {
             continue;
         }
         let at = (sg.addr - l.data_lo) as usize;
-        for q in 0..sg.len {
-            mem[at + q] = b[sg.at + q];
-        }
+        mem[at..at + sg.len].copy_from_slice(b[sg.at..sg.at + sg.len]);
     }
-    // The debug sections' output offsets, per name in input order.
+    // The debug sections: merged per name in input order in a single pass.
     let mut dnames = Vector::<u32>::new();
-    let mut dsize = Vector::<u64>::new();
+    let mut dbg = Vector::<Vector<u8>>::new();
     if !o.strip {
         for s in 0..l.secs.len() {
             let sc = l.secs[s];
-            if sc.id != 0 || !l.names.spell(sc.name).starts_with(".debug_") {
+            if sc.id != 0 || !l.st.spell(sc.name).starts_with(".debug_") {
                 continue;
             }
-            let mut d = NONE;
+            let mut d = lu::NONE;
             for i in 0..dnames.len() {
                 if dnames[i] == sc.name {
                     d = i as u32;
                 }
             }
-            if d == NONE {
+            if d == lu::NONE {
                 d = dnames.len() as u32;
                 dnames.push(sc.name);
-                dsize.push(0);
+                dbg.push(Vector::<u8>::new());
             }
-            l.secs.index_mut(s).out = dsize[d as usize];
-            dsize[d as usize] += sc.len as u64;
+            l.secs.index_mut(s).out = dbg[d as usize].len() as u64;
+            dbg.index_mut(d as usize).extend_from_slice(b[sc.at..sc.at + sc.len]);
         }
-    }
-    let mut dbg = Vector::<Vector<u8>>::new();
-    for i in 0..dnames.len() {
-        let mut v = Vector::<u8>::with_capacity(dsize[i] as usize);
-        for s in 0..l.secs.len() {
-            let sc = l.secs[s];
-            if sc.id == 0 && sc.name == dnames[i] {
-                v.extend_from_slice(b[sc.at..sc.at + sc.len]);
-            }
-        }
-        dbg.push(v);
     }
     // The relocations.
     for fi in 0..l.files.len() {
         let f = l.files[fi];
         for s in f.sec0..f.sec0 + f.nsec {
             let sc = l.secs[s as usize];
-            if sc.id != 0 || !l.names.spell(sc.name).starts_with("reloc.") {
+            if sc.id != 0 || !l.st.spell(sc.name).starts_with("reloc.") {
                 continue;
             }
             let mut q = sc.at;
-            let target = lu::read_uleb(b, &mut q) as u32;
-            let ts = l.secs[(f.sec0 + target) as usize];
+            let ts = l.secs[(f.sec0 + lu::read_uleb(b, &mut q) as u32) as usize];
             let mut ok = true;
             if ts.id == 10 {
                 ok = apply_rels(l, f, b, sc, &mut code, P_CODE, 0);
@@ -1419,12 +1264,11 @@ fn write_module(l: &mut L, o: &Opts, b: []u8, m: &mut Vector<u8>) bool {
             }
         }
     }
-    let sid = l.names.find("_start");
-    if sid < 0 || sid as usize >= l.glob.len() || l.glob[sid as usize] == 0 || l.gs[(l.glob[sid as usize] - 1) as usize].kind != G_DEF {
+    let start = l.st.find("_start");
+    if start == lu::NONE || l.st.gs[start as usize].kind != lu::G_DEF {
         l.err.push_str("undefined symbol: _start");
         return false;
     }
-    let start = l.glob[sid as usize] - 1;
     // The module.
     m.extend_from_slice([0x00u8, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00]);
     let mut s = Vector::<u8>::new();
@@ -1433,18 +1277,16 @@ fn write_module(l: &mut L, o: &Opts, b: []u8, m: &mut Vector<u8>) bool {
         s.push(0x60);
         s.extend_from_slice(l.types.at(i).as_slice());
     }
-    w::section(m, 1, &s);
-    s.truncate(0);
+    emit_sec(m, 1, &mut s);
     ob::uleb(&mut s, l.oimps.len() as u64);
     for i in 0..l.oimps.len() {
         let im = l.oimps[i];
-        w::name(&mut s, l.names.spell(im.module));
-        w::name(&mut s, l.names.spell(im.field));
+        w::name(&mut s, l.st.spell(im.module));
+        w::name(&mut s, l.st.spell(im.field));
         s.push(0);
         ob::uleb(&mut s, im.ty);
     }
-    w::section(m, 2, &s);
-    s.truncate(0);
+    emit_sec(m, 2, &mut s);
     ob::uleb(&mut s, nlive + 1);
     for i in 0..l.funcs.len() {
         if l.funcs[i].live {
@@ -1452,69 +1294,50 @@ fn write_module(l: &mut L, o: &Opts, b: []u8, m: &mut Vector<u8>) bool {
         }
     }
     ob::uleb(&mut s, l.ctor_ty);
-    w::section(m, 3, &s);
+    emit_sec(m, 3, &mut s);
     // The table: the null slot and every function a pointer names.
     let nslots = l.table.len() as u64 + 1;
-    s.truncate(0);
-    ob::uleb(&mut s, 1);
-    s.push(w::FUNCREF);
-    s.push(1);
+    s.extend_from_slice([1u8, w::FUNCREF, 1]);
     ob::uleb(&mut s, nslots);
     ob::uleb(&mut s, nslots);
-    w::section(m, 4, &s);
+    emit_sec(m, 4, &mut s);
     // The memory: enough pages for the stack, the data and the heap's start.
-    s.truncate(0);
-    ob::uleb(&mut s, 1);
-    s.push(0);
+    s.extend_from_slice([1u8, 0]);
     ob::uleb(&mut s, (l.heap_base as u64 + 65535) / 65536);
-    w::section(m, 5, &s);
+    emit_sec(m, 5, &mut s);
     // The stack pointer; then, when an object names it, `__tls_base`: the thread-local data's start (the
     // first `.tdata` segment's, as wasm-ld defines it without shared memory), immutable.
-    let tb = l.names.find("__tls_base");
-    let tls = tb >= 0 && tb as usize < l.glob.len() && l.glob[tb as usize] != 0;
-    s.truncate(0);
-    ob::uleb(&mut s, ast::pick(tls, 2u64, 1u64));
-    s.push(w::I32);
-    s.push(1);
-    s.push(w::I32_CONST);
+    let tls = l.st.find("__tls_base") != lu::NONE;
+    s.extend_from_slice([ast::pick(tls, 2u8, 1u8), w::I32, 1, w::I32_CONST]);
     ob::sleb(&mut s, l.sp);
     s.push(w::END);
     if tls {
         let mut at: u32 = 0;
         for i in 0..l.segs.len() {
             let sg = l.segs[i];
-            if sg.addr != NONE && l.names.spell(sg.name).starts_with(".tdata") && (at == 0 || sg.addr < at) {
+            if sg.addr != lu::NONE && l.st.spell(sg.name).starts_with(".tdata") && (at == 0 || sg.addr < at) {
                 at = sg.addr;
             }
         }
-        s.push(w::I32);
-        s.push(0);
-        s.push(w::I32_CONST);
+        s.extend_from_slice([w::I32, 0, w::I32_CONST]);
         ob::sleb(&mut s, at);
         s.push(w::END);
     }
-    w::section(m, 6, &s);
-    s.truncate(0);
-    ob::uleb(&mut s, 2);
-    w::name(&mut s, "memory");
+    emit_sec(m, 6, &mut s);
     s.push(2);
-    ob::uleb(&mut s, 0);
+    w::name(&mut s, "memory");
+    s.extend_from_slice([2u8, 0]);
     w::name(&mut s, "_start");
     s.push(0);
-    ob::uleb(&mut s, l.gs[start as usize].index);
-    w::section(m, 7, &s);
+    ob::uleb(&mut s, l.st.gs[start as usize].index);
+    emit_sec(m, 7, &mut s);
     if l.table.len() != 0 {
-        s.truncate(0);
-        ob::uleb(&mut s, 1);
-        s.push(0);
-        s.push(w::I32_CONST);
-        ob::sleb(&mut s, 1);
-        s.push(w::END);
+        s.extend_from_slice([1u8, 0, w::I32_CONST, 1, w::END]);
         ob::uleb(&mut s, l.table.len() as u64);
         for i in 0..l.table.len() {
             ob::uleb(&mut s, l.table[i]);
         }
-        w::section(m, 9, &s);
+        emit_sec(m, 9, &mut s);
     }
     w::section(m, 10, &code);
     // The data: the image's runs, split at 32 zero bytes or more, the trailing zeros left out.
@@ -1532,33 +1355,27 @@ fn write_module(l: &mut L, o: &Opts, b: []u8, m: &mut Vector<u8>) bool {
         let st = i;
         let mut z: usize = 0;
         while i < n && z < 32 {
-            if mem[i] == 0 {
-                z += 1;
-            } else {
-                z = 0;
-            }
+            z = ast::pick(mem[i] == 0, z + 1, 0);
             i += 1;
         }
         runs.push((st as u32, (i - z) as u32));
     }
-    s.truncate(0);
     ob::uleb(&mut s, runs.len() as u64);
     for r in 0..runs.len() {
         let (a, e) = runs[r];
-        s.push(0);
-        s.push(w::I32_CONST);
+        s.extend_from_slice([0u8, w::I32_CONST]);
         ob::sleb(&mut s, l.data_lo + a);
         s.push(w::END);
         ob::uleb(&mut s, e - a);
         s.extend_from_slice(mem[a as usize..e as usize]);
     }
-    w::section(m, 11, &s);
+    emit_sec(m, 11, &mut s);
     if !o.strip {
         // The names of the functions.
         let mut fnames = Vector::<(u32, u32)>::new();
-        for g in 0..l.gs.len() {
-            let gy = l.gs[g];
-            if gy.index != NONE {
+        for g in 0..l.st.gs.len() {
+            let gy = l.st.gs[g];
+            if gy.index != lu::NONE {
                 fnames.push((gy.index, gy.name));
             }
         }
@@ -1566,13 +1383,15 @@ fn write_module(l: &mut L, o: &Opts, b: []u8, m: &mut Vector<u8>) bool {
             let f = l.files[fi];
             for k in f.sym0..f.sym0 + f.nsym {
                 let y = l.syms[k as usize];
-                if y.kind == K_FUNC && (y.flags & F_LOCAL) != 0 && (y.flags & F_UNDEFINED) == 0 && l.funcs[(f.fn0 + y.index - f.nimp) as usize].live {
-                    fnames.push((l.funcs[(f.fn0 + y.index - f.nimp) as usize].index, y.name));
+                if y.kind == K_FUNC && (y.flags & F_LOCAL) != 0 && (y.flags & F_UNDEFINED) == 0 {
+                    let fx = l.funcs[(f.fn0 + y.index - f.nimp) as usize];
+                    if fx.live {
+                        fnames.push((fx.index, y.name));
+                    }
                 }
             }
         }
         fnames.sort();
-        let mut sub = Vector::<u8>::new();
         let mut cnt: u64 = 0;
         let mut body = Vector::<u8>::new();
         for q in 0..fnames.len() {
@@ -1580,18 +1399,17 @@ fn write_module(l: &mut L, o: &Opts, b: []u8, m: &mut Vector<u8>) bool {
                 continue;
             }
             ob::uleb(&mut body, fnames[q].0);
-            w::name(&mut body, l.names.spell(fnames[q].1));
+            w::name(&mut body, l.st.spell(fnames[q].1));
             cnt += 1;
         }
-        ob::uleb(&mut sub, cnt);
-        sub.extend_from_slice(&body);
         let mut nsec = Vector::<u8>::new();
         nsec.push(1);
-        ob::uleb(&mut nsec, sub.len() as u64);
-        nsec.extend_from_slice(&sub);
+        ob::uleb(&mut nsec, (lu::uleb_len(cnt) + body.len()) as u64);
+        ob::uleb(&mut nsec, cnt);
+        nsec.extend_from_slice(&body);
         w::custom(m, "name", &nsec);
         for d in 0..dnames.len() {
-            w::custom(m, l.names.spell(dnames[d]), dbg.at(d));
+            w::custom(m, l.st.spell(dnames[d]), dbg.at(d));
         }
     }
     return true;

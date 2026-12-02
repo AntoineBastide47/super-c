@@ -28,7 +28,7 @@ extend Fix {
     }
 }
 
-const R64: [str<'static>; 16] = [
+pub(package) const R64: [str<'static>; 16] = [
     "rax",
     "rcx",
     "rdx",

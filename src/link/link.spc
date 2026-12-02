@@ -1,8 +1,6 @@
 // The project's own linker: it links the native backend's objects with the system's shared libraries,
 // taking a link command in the C driver's syntax as its input (the build's, and `-Wl,` options of
 // build.toml). A command with a flag it does not know fails the link.
-import std::platform::fs;
-import std::platform::process;
 import link::macho as lm;
 import link::elf as le;
 import link::pe;
@@ -166,25 +164,17 @@ fn parse(args: &Vector<String>, c: &mut Cmd, why: &mut String) i32 {
             c.install = String::from_str(a.slice(18, a.len()));
         } else if a.starts_with("-Wl,-soname,") {
             c.install = String::from_str(a.slice(12, a.len()));
-        } else if a.starts_with("-Wl,--stack,") {
-            let v = a.slice(12, a.len());
-            for k in 0..v.len() {
-                let d = v.byte_at(k);
-                if d < b'0' || d > b'9' {
-                    why.format_into("flag '{}'", a);
-                    return NOT_SERVED;
-                }
-                c.stack = c.stack * 10 + (d - b'0') as u64;
+        } else if a.starts_with("-Wl,--stack,") || a.starts_with("-Wl,-z,stack-size=") {
+            let is_wasm = a.starts_with("-Wl,-z,");
+            let v = lu::parse_dec(a.slice(ast::pick(is_wasm, 18usize, 12usize), a.len()));
+            if v.is_none() {
+                why.format_into("flag '{}'", a);
+                return NOT_SERVED;
             }
-        } else if a.starts_with("-Wl,-z,stack-size=") {
-            let v = a.slice(18, a.len());
-            for k in 0..v.len() {
-                let d = v.byte_at(k);
-                if d < b'0' || d > b'9' {
-                    why.format_into("flag '{}'", a);
-                    return NOT_SERVED;
-                }
-                c.wasm_stack = c.wasm_stack * 10 + (d - b'0') as u64;
+            if is_wasm {
+                c.wasm_stack = v.unwrap();
+            } else {
+                c.stack = v.unwrap();
             }
         } else if a == "-Wl,--stack-first" {
             c.stack_first = true;
@@ -351,7 +341,7 @@ fn wasm(c: &mut Cmd, why: &mut String) i32 {
         let mut found = false;
         for d in 0..c.dirs.len() {
             let p = format("{}/lib{}.a", c.dirs[d].as_str(), c.libs[i].as_str());
-            if !found && fs::stat(&p).is_ok() {
+            if !found && lu::is_file(&p) {
                 libs.push(p);
                 found = true;
             }

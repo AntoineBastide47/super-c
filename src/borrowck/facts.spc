@@ -198,6 +198,36 @@ pub(package) struct StoreVia {
     pub(package) caps: u64,
 }
 
+extend StoreVia {
+    const fn plain(from: u32, via: u32, point: u32, e: u8, te: u8, inner: bool, more: u8) StoreVia {
+        return StoreVia {
+            from: from,
+            via: via,
+            point: point,
+            e: e,
+            te: te,
+            inner: inner,
+            more: more,
+            cnode: NODE_NONE,
+            caps: 0,
+        };
+    }
+
+    const fn with_cap(from: u32, via: u32, point: u32, e: u8, te: u8, inner: bool, more: u8, cnode: NodeId, caps: u64) StoreVia {
+        return StoreVia {
+            from: from,
+            via: via,
+            point: point,
+            e: e,
+            te: te,
+            inner: inner,
+            more: more,
+            cnode: cnode,
+            caps: caps,
+        };
+    }
+}
+
 /// A loan (`loan`) or a copy edge (`from` into `to`, `loan` BF_NONE) that capture `k` of closure
 /// `node` puts into the closure value: a store through the value reaches the capture through it.
 pub(package) struct CapTag {
@@ -646,46 +676,8 @@ pub(package) struct KillSite {
 
 extend BodyFacts {
     /// Facts with no body and no heap storage; `generate_into` fills them.
-    pub(package) fn empty() BodyFacts {
-        return BodyFacts {
-            npoints: 0,
-            nmoves: 0,
-            block_base: Vector::<u32>::new(),
-            norigins: 0,
-            nuniversal: 0,
-            local_origin: Vector::<u32>::new(),
-            origin_local: Vector::<u32>::new(),
-            uni_name: Vector::<tok::Span>::new(),
-            named: Vector::<u64>::new(),
-            arg_universal: Vector::<u32>::new(),
-            ret_origin: Vector::<u32>::new(),
-            loans: Vector::<Loan>::new(),
-            origin_loans: Vector::<u32>::new(),
-            loan_next: Vector::<u32>::new(),
-            subsets: Vector::<SubsetAt>::new(),
-            accesses: Vector::<Access>::new(),
-            kills: Vector::<KillAt>::new(),
-            clashes: Vector::<ArgClash>::new(),
-            events: Vector::<Event>::new(),
-            ev_start: Vector::<u32>::new(),
-            mev: Vector::<Event>::new(),
-            mev_start: Vector::<u32>::new(),
-            rep_blk: Vector::<bool>::new(),
-            easy_blk: Vector::<bool>::new(),
-            easy_use: Vector::<u64>::new(),
-            freed: Vector::<u32>::new(),
-            observed: Vector::<bool>::new(),
-            cuts: Vector::<u64>::new(),
-            ewords: 0,
-            nlive: 0,
-            drop_slot: Vector::<u32>::new(),
-            drop_origin: Vector::<u32>::new(),
-            lwords: 0,
-            luse: Vector::<u64>::new(),
-            ldef: Vector::<u64>::new(),
-            drop_uses: Vector::<DropUse>::new(),
-            dead_free: Vector::<u32>::new(),
-        };
+    pub(package) const fn empty() BodyFacts {
+        return BodyFacts {};
     }
 
     /// Heap bytes kept across bodies (capacity, not length).
@@ -1372,51 +1364,15 @@ extend Gen {
             self.subset_d(from, via, point, sd_then(e, te));
             self.interior_store(from, via, point, e, te);
             if through {
-                self.stores.push(
-                    StoreVia {
-                        from: from,
-                        via: via,
-                        point: point,
-                        e: e,
-                        te: te,
-                        inner: false,
-                        more: 0,
-                        cnode: NODE_NONE,
-                        caps: 0,
-                    },
-                );
+                self.stores.push(StoreVia::plain(from, via, point, e, te, false, 0));
             }
             if more != 0 {
                 // The frame's container is the first level: what its references reach takes the rest.
                 let te2 = sd_lift(more - 1);
-                self.stores.push(
-                    StoreVia {
-                        from: from,
-                        via: via,
-                        point: point,
-                        e: e,
-                        te: te2,
-                        inner: false,
-                        more: more - 1,
-                        cnode: NODE_NONE,
-                        caps: 0,
-                    },
-                );
+                self.stores.push(StoreVia::plain(from, via, point, e, te2, false, more - 1));
             }
         } else {
-            self.stores.push(
-                StoreVia {
-                    from: from,
-                    via: via,
-                    point: point,
-                    e: e,
-                    te: te,
-                    inner: through,
-                    more: more,
-                    cnode: NODE_NONE,
-                    caps: 0,
-                },
-            );
+            self.stores.push(StoreVia::plain(from, via, point, e, te, through, more));
         }
     }
 
@@ -1518,19 +1474,7 @@ extend Gen {
                         e = (self.pre_v[j] & 0xFFu64) as u8;
                     }
                 }
-                self.stores.push(
-                    StoreVia {
-                        from: sb.from,
-                        via: dor,
-                        point: entry,
-                        e: e,
-                        te: te,
-                        inner: inner,
-                        more: more,
-                        cnode: NODE_NONE,
-                        caps: 0,
-                    },
-                );
+                self.stores.push(StoreVia::plain(sb.from, dor, entry, e, te, inner, more));
             }
         }
         let rv = *self.body().rvalues.at(s.rvalue as usize);
@@ -1555,19 +1499,7 @@ extend Gen {
                 self.body().module,
                 self.place_of(op.data).ty,
             ) {
-                self.stores.push(
-                    StoreVia {
-                        from: dor,
-                        via: dor,
-                        point: entry,
-                        e: self.place_edge(op.data),
-                        te: te,
-                        inner: inner,
-                        more: more,
-                        cnode: NODE_NONE,
-                        caps: 0,
-                    },
-                );
+                self.stores.push(StoreVia::plain(dor, dor, entry, self.place_edge(op.data), te, inner, more));
             }
         }
     }
@@ -1719,19 +1651,7 @@ extend Gen {
             self.subset_d(aor, 0, entry, e);
         }
         if (mb & MB_THROUGH) != 0 {
-            self.stores.push(
-                StoreVia {
-                    from: aor,
-                    via: dor,
-                    point: entry,
-                    e: e,
-                    te: SD_KEEP,
-                    inner: self.behind(dst),
-                    more: 0,
-                    cnode: NODE_NONE,
-                    caps: 0,
-                },
-            );
+            self.stores.push(StoreVia::plain(aor, dor, entry, e, SD_KEEP, self.behind(dst), 0));
         }
     }
 
@@ -1758,19 +1678,7 @@ extend Gen {
                 self.subset_d(sb.from, 0, sb.point, sb.delta);
             }
             if (pb & MB_THROUGH) != 0 && owned {
-                self.stores.push(
-                    StoreVia {
-                        from: sb.from,
-                        via: dor,
-                        point: sb.point,
-                        e: sb.delta,
-                        te: SD_KEEP,
-                        inner: false,
-                        more: 0,
-                        cnode: NODE_NONE,
-                        caps: 0,
-                    },
-                );
+                self.stores.push(StoreVia::plain(sb.from, dor, sb.point, sb.delta, SD_KEEP, false, 0));
             }
         }
     }
@@ -1834,19 +1742,7 @@ extend Gen {
     // A store into origin `via` of a value with an interior type also lands in the values tied to it.
     fn interior_store(self: &mut Self, from: u32, via: u32, point: u32, e: u8, te: u8) {
         if self.interior_origin(via) {
-            self.istores.push(
-                StoreVia {
-                    from: from,
-                    via: via,
-                    point: point,
-                    e: e,
-                    te: te,
-                    inner: false,
-                    more: 0,
-                    cnode: NODE_NONE,
-                    caps: 0,
-                },
-            );
+            self.istores.push(StoreVia::plain(from, via, point, e, te, false, 0));
         }
     }
 
@@ -1959,17 +1855,7 @@ extend Gen {
                             }
                             if si <= ns && (st.inner || (pb & MB_THROUGH) != 0) {
                                 self.stores.push(
-                                    StoreVia {
-                                        from: st.from,
-                                        via: ob,
-                                        point: st.point,
-                                        e: st.e,
-                                        te: st.te,
-                                        inner: false,
-                                        more: 0,
-                                        cnode: st.cnode,
-                                        caps: st.caps,
-                                    },
+                                    StoreVia::with_cap(st.from, ob, st.point, st.e, st.te, false, 0, st.cnode, st.caps),
                                 );
                             }
                             // A store through more reference levels goes on from what this container
@@ -1979,17 +1865,17 @@ extend Gen {
                                 if self.stores.len() < ns * 4 + self.f.loans.len() + 64 {
                                     let te2 = sd_lift(st.more - 1);
                                     self.stores.push(
-                                        StoreVia {
-                                            from: st.from,
-                                            via: ob,
-                                            point: st.point,
-                                            e: st.e,
-                                            te: te2,
-                                            inner: false,
-                                            more: st.more - 1,
-                                            cnode: st.cnode,
-                                            caps: st.caps,
-                                        },
+                                        StoreVia::with_cap(
+                                            st.from,
+                                            ob,
+                                            st.point,
+                                            st.e,
+                                            te2,
+                                            false,
+                                            st.more - 1,
+                                            st.cnode,
+                                            st.caps,
+                                        ),
                                     );
                                 } else {
                                     self.subset_d(st.from, 0, st.point, st.e);
@@ -2063,10 +1949,7 @@ extend Gen {
                 mpath = self.forest().place_cut[op.data as usize];
             }
             if mpath != mp::MP_NONE {
-                let mut ak = ACC_MOVE;
-                if self.in_caps {
-                    ak = ACC_CAP;
-                }
+                let ak = ast::pick(self.in_caps, ACC_CAP, ACC_MOVE);
                 let ek = if mpath == path {
                     EV_MOVE
                 } else {
@@ -2303,11 +2186,7 @@ extend Gen {
                 }
             }
             if st {
-                let e = if whole {
-                    SD_KEEP
-                } else {
-                    SD_DEREF
-                };
+                let e = ast::pick(whole, SD_KEEP, SD_DEREF);
                 self.subset_d(self.origin_of_place(oi.data), 0, entry, sd_then(self.place_edge(oi.data), e));
             }
         }
@@ -2365,37 +2244,13 @@ extend Gen {
                 if caps == 0 {
                     continue;
                 }
-                self.stores.push(
-                    StoreVia {
-                        from: aor,
-                        via: tor,
-                        point: entry,
-                        e: e,
-                        te: SD_SAT,
-                        inner: true,
-                        more: 0,
-                        cnode: cnode,
-                        caps: caps,
-                    },
-                );
+                self.stores.push(StoreVia::with_cap(aor, tor, entry, e, SD_SAT, true, 0, cnode, caps));
                 // A capture the closure owns holds the argument in the closure value itself.
                 if (caps & self.owned_caps(ckey)) == 0 {
                     continue;
                 }
                 if self.behind(cop.data) {
-                    self.stores.push(
-                        StoreVia {
-                            from: aor,
-                            via: tor,
-                            point: entry,
-                            e: e,
-                            te: SD_KEEP,
-                            inner: false,
-                            more: 0,
-                            cnode: cnode,
-                            caps: 0,
-                        },
-                    );
+                    self.stores.push(StoreVia::with_cap(aor, tor, entry, e, SD_KEEP, false, 0, cnode, 0));
                 } else {
                     self.subset_d(aor, tor, entry, e);
                 }
@@ -2588,10 +2443,7 @@ extend Gen {
         if hit {
             let kst = (range >> 16) as usize;
             let kl = (range & 0xFFFF) as u32;
-            let mut lim2 = n;
-            if kl < lim2 {
-                lim2 = kl;
-            }
+            let lim2 = n.min(kl);
             for i in 0..lim2 {
                 out.set(i as usize, self.owner().kinds_pool[kst + i as usize]);
             }
@@ -2866,10 +2718,10 @@ extend Gen {
             for r in 0..rets.len {
                 let a = self.owner().ast_of(m);
                 let rn = a.slot_type_node(unsafe a.list(rets)[r as usize]);
-                self.behind_walk(m, rn, false, &mut pool, 0);
+                self.tok_walk(m, rn, false, 0, &mut pool, 0);
             }
         } else {
-            self.behind_walk(m, tyn, false, &mut pool, 0);
+            self.tok_walk(m, tyn, false, 0, &mut pool, 0);
         }
         let r = start as u64 << 16 | (pool.len() - start) as u64;
         self.owner().tok_pool = pool;
@@ -2899,69 +2751,99 @@ extend Gen {
         return false;
     }
 
-    fn behind_walk(self: &mut Self, m: ModuleId, tyn0: NodeId, behind: bool, out: &mut Vector<u64>, depth: i32) {
-        if tyn0 == NODE_NONE || depth > 6 {
+    const fn is_self_path(self: &Self, m: ModuleId, tyn: NodeId) bool {
+        let a = self.owner().ast_of(m);
+        let parts = a.at_const(tyn).as_data.type_path.parts;
+        return parts.len == 1 && self.owner().span_text_is(
+            m,
+            a.at_const(unsafe a.list(parts)[0]).as_data.name.text,
+            "Self",
+        );
+    }
+
+    // Shared lifetime-token walk for `behind_range` (`own == false`: `param != 0` is `behind`) and
+    // `own_range` (`own == true`: `param` is `refs` remaining to cross).
+    fn tok_walk(self: &mut Self, m: ModuleId, tyn0: NodeId, own: bool, param: u32, out: &mut Vector<u64>, depth: i32) {
+        if tyn0 == NODE_NONE {
+            return;
+        }
+        if depth > 6 {
+            if own {
+                self.lt_tokens(m, tyn0, out, 0);
+            }
             return;
         }
         let tyn = self.unself(m, tyn0);
         let n = *self.owner().ast_of(m).at_const(tyn);
         if n.has_lt_slot() {
-            if behind {
-                let mut tk = self.lt_token(m, n.as_data.indirect_type.lifetime);
-                if tk == 0 {
-                    tk = ELIDED_TOK;
-                }
-                out.push(tk);
+            if own || param != 0 {
+                let tk = self.lt_token(m, n.as_data.indirect_type.lifetime);
+                out.push(ast::pick(tk == 0, ELIDED_TOK, tk));
             }
-            self.behind_walk(m, n.as_data.indirect_type.ty, true, out, depth + 1);
+            if !own || param != 0 {
+                let next = if own {
+                    param - 1
+                } else {
+                    1u32
+                };
+                self.tok_walk(m, n.as_data.indirect_type.ty, own, next, out, depth + 1);
+            }
             return;
         }
         if n.kind == NodeKind::NODE_ARRAY_TYPE {
-            self.behind_walk(m, n.as_data.array_type.element, behind, out, depth + 1);
+            self.tok_walk(m, n.as_data.array_type.element, own, param, out, depth + 1);
             return;
         }
         if n.kind == NodeKind::NODE_TUPLE_TYPE {
             let es = n.as_data.array_literal.elements;
             for i in 0..es.len {
-                let e = unsafe self.owner().ast_of(m).list(es)[i as usize];
-                self.behind_walk(m, e, behind, out, depth + 1);
+                self.tok_walk(m, unsafe self.owner().ast_of(m).list(es)[i as usize], own, param, out, depth + 1);
             }
             return;
         }
         if n.kind != NodeKind::NODE_TYPE_PATH {
+            if own {
+                self.lt_tokens(m, tyn, out, depth);
+            }
             return;
         }
         let d = self.owner().ast_of(m).path_def(tyn);
         if d.node == NODE_NONE {
             return;
         }
-        if self.owner().ast_of(d.module).at_const(d.node).kind == NodeKind::NODE_GENERIC_PARAM {
-            if behind {
+        let dk = self.owner().ast_of(d.module).at_const(d.node).kind;
+        if dk == NodeKind::NODE_GENERIC_PARAM || own && dk == NodeKind::NODE_INTERFACE {
+            if own {
+                self.lt_tokens(m, tyn, out, depth);
+            } else if param != 0 {
                 out.push(d.module as u64 << 32 | d.node as u64);
             }
             return;
         }
-        let tp = self.owner().ast_of(m).at_const(tyn).as_data.type_path;
+        let args = self.owner().ast_of(m).at_const(tyn).as_data.type_path.args;
         let nlt = self.owner().ast_of(d.module).lifetimes_of(d.node).len;
-        let inner = behind || nlt != 0;
+        let sl = self.owner().slice;
+        let sm = self.owner().slice_mut;
+        let view = d.module == sl.module && d.node == sl.node || d.module == sm.module && d.node == sm.node;
+        let inner = ast::pick(param != 0 || nlt != 0, 1u32, 0u32);
         let mut named: u32 = 0;
-        for i in 0..tp.args.len {
-            let aid = unsafe self.owner().ast_of(m).list(tp.args)[i as usize];
+        for i in 0..args.len {
+            let aid = unsafe self.owner().ast_of(m).list(args)[i as usize];
             if self.owner().ast_of(m).at_const(aid).kind == NodeKind::NODE_LIFETIME {
                 let tk = self.lt_token(m, aid);
                 if tk != 0 {
                     named += 1;
                     out.push(tk);
                 }
-            } else {
-                self.behind_walk(m, aid, inner, out, depth + 1);
+            } else if !own {
+                self.tok_walk(m, aid, false, inner, out, depth + 1);
+            } else if !view {
+                self.tok_walk(m, aid, true, param, out, depth + 1);
+            } else if param != 0 {
+                self.tok_walk(m, aid, true, param - 1, out, depth + 1);
             }
         }
-        if named < nlt && !(tp.parts.len == 1 && self.owner().span_text_is(
-            m,
-            self.owner().ast_of(m).at_const(unsafe self.owner().ast_of(m).list(tp.parts)[0]).as_data.name.text,
-            "Self",
-        )) {
+        if named < nlt && !self.is_self_path(m, tyn) {
             out.push(ELIDED_TOK);
         }
     }
@@ -2980,7 +2862,7 @@ extend Gen {
         }
         // The walk reads `lt_tokens`, which appends to tok_pool: collect apart, then copy.
         let mut own = Vector::<u64>::new();
-        self.own_walk(m, tyn, &mut own, 0, refs);
+        self.tok_walk(m, tyn, true, refs, &mut own, 0);
         let start = self.owner().tok_pool.len();
         for i in 0..own.len() {
             self.owner().tok_pool.push(own[i]);
@@ -2988,88 +2870,6 @@ extend Gen {
         let r = start as u64 << 16 | own.len() as u64;
         self.owner().beh_memo.insert(key, r);
         return r;
-    }
-
-    // `own_range`'s walk, `refs` references still to cross. Past the depth bound a node gives all
-    // its tokens.
-    fn own_walk(self: &mut Self, m: ModuleId, tyn0: NodeId, out: &mut Vector<u64>, depth: i32, refs: u32) {
-        if tyn0 == NODE_NONE {
-            return;
-        }
-        if depth > 6 {
-            self.lt_tokens(m, tyn0, out, 0);
-            return;
-        }
-        let tyn = self.unself(m, tyn0);
-        let n = *self.owner().ast_of(m).at_const(tyn);
-        if n.has_lt_slot() {
-            let tk = self.lt_token(m, n.as_data.indirect_type.lifetime);
-            out.push(
-                if tk == 0 {
-                    ELIDED_TOK
-                } else {
-                    tk
-                },
-            );
-            if refs != 0 {
-                self.own_walk(m, n.as_data.indirect_type.ty, out, depth + 1, refs - 1);
-            }
-            return;
-        }
-        if n.kind == NodeKind::NODE_ARRAY_TYPE {
-            self.own_walk(m, n.as_data.array_type.element, out, depth + 1, refs);
-            return;
-        }
-        if n.kind == NodeKind::NODE_TUPLE_TYPE {
-            let es = n.as_data.array_literal.elements;
-            for i in 0..es.len {
-                self.own_walk(m, unsafe self.owner().ast_of(m).list(es)[i as usize], out, depth + 1, refs);
-            }
-            return;
-        }
-        if n.kind != NodeKind::NODE_TYPE_PATH {
-            self.lt_tokens(m, tyn, out, depth);
-            return;
-        }
-        let d = self.owner().ast_of(m).path_def(tyn);
-        if d.node == NODE_NONE {
-            return;
-        }
-        let dk = self.owner().ast_of(d.module).at_const(d.node).kind;
-        if dk == NodeKind::NODE_GENERIC_PARAM || dk == NodeKind::NODE_INTERFACE {
-            self.lt_tokens(m, tyn, out, depth);
-            return;
-        }
-        let args = self.owner().ast_of(m).at_const(tyn).as_data.type_path.args;
-        // A view's type argument is its elements' type: they lie behind it, as `ref_steps` counts an
-        // index into one.
-        let sl = self.owner().slice;
-        let sm = self.owner().slice_mut;
-        let view = d.module == sl.module && d.node == sl.node || d.module == sm.module && d.node == sm.node;
-        let mut named: u32 = 0;
-        for i in 0..args.len {
-            let aid = unsafe self.owner().ast_of(m).list(args)[i as usize];
-            if self.owner().ast_of(m).at_const(aid).kind == NodeKind::NODE_LIFETIME {
-                let tk = self.lt_token(m, aid);
-                if tk != 0 {
-                    named += 1;
-                    out.push(tk);
-                }
-            } else if !view {
-                self.own_walk(m, aid, out, depth + 1, refs);
-            } else if refs != 0 {
-                self.own_walk(m, aid, out, depth + 1, refs - 1);
-            }
-        }
-        if named < self.owner().ast_of(d.module).lifetimes_of(d.node).len && !(self.owner().ast_of(m).at_const(tyn).as_data.type_path.parts.len == 1 && self.owner().span_text_is(
-            m,
-            self.owner().ast_of(m).at_const(
-                unsafe self.owner().ast_of(m).list(self.owner().ast_of(m).at_const(tyn).as_data.type_path.parts)[0],
-            ).as_data.name.text,
-            "Self",
-        )) {
-            out.push(ELIDED_TOK);
-        }
     }
 
     // Can a token of `toks`, or an elided position when `elided`, sit within `refs` references of
@@ -3165,11 +2965,7 @@ extend Gen {
         if k != 0 && yk != TypeKind::TYPE_POINTER && (pn.is_ref_type() || yk == TypeKind::TYPE_REFERENCE) {
             // A reference parameter: the edge of the reference the callee receives (an alias spells
             // no pointee to read depths from).
-            let mut r = if self.ref_deep(cm, ptyn, rbeh, i) {
-                SD_SAT
-            } else {
-                SD_KEEP
-            };
+            let mut r = ast::pick(self.ref_deep(cm, ptyn, rbeh, i), SD_SAT, SD_KEEP);
             if !lvl && !pn.is_ref_type() {
                 r = sd_then(SD_DEREF, self.tie_lift(cm, ptn, rbeh, picked, 1));
             } else if !lvl {
@@ -3355,11 +3151,7 @@ extend Gen {
         let mut r = SD_KEEP;
         for j in 0..d + 2 {
             if self.own_ties(cm, ptn, &toks, elided, j) {
-                r = if j <= d {
-                    SD_SAT
-                } else {
-                    SD_KEEP_SAT
-                };
+                r = ast::pick(j <= d, SD_SAT, SD_KEEP_SAT);
                 break;
             }
         }
@@ -3510,11 +3302,7 @@ extend Gen {
             return false;
         }
         let tp = a.at_const(tyn).as_data.type_path;
-        if tp.parts.len == 1 && self.owner().span_text_is(
-            m,
-            a.at_const(unsafe a.list(tp.parts)[0]).as_data.name.text,
-            "Self",
-        ) {
+        if self.is_self_path(m, tyn) {
             return false;
         }
         let mut nlt: u32 = 0;
@@ -3555,11 +3343,7 @@ extend Gen {
         }
         let a = self.owner().ast_of(m);
         let n = a.at_const(tyn);
-        if n.kind != NodeKind::NODE_TYPE_PATH || a.at_const(tyn).as_data.type_path.parts.len != 1 || !self.owner().span_text_is(
-            m,
-            a.at_const(unsafe a.list(a.at_const(tyn).as_data.type_path.parts)[0]).as_data.name.text,
-            "Self",
-        ) {
+        if n.kind != NodeKind::NODE_TYPE_PATH || !self.is_self_path(m, tyn) {
             return tyn;
         }
         let tt = a.ext(self.ext).extend_def.target_type;
@@ -3844,10 +3628,7 @@ extend Gen {
         if upath != mp::MP_NONE {
             self.push_ev(EV_USE, upath, entry, sp);
         }
-        let mut ak = ACC_READ;
-        if k == 2 {
-            ak = ACC_WRITE;
-        }
+        let ak = ast::pick(k == 2, ACC_WRITE, ACC_READ);
         self.access(pid, BF_NONE, ak, entry, sp);
         if dorigin != BF_NONE && !self.behind_raw(pid) {
             // The pin a carrying RESULT holds is SHARED unless the result can write (`mutres`: a
@@ -3871,11 +3652,7 @@ extend Gen {
                 self.subset_d(self.origin_of_place(pid), dorigin, entry, sd_then(e, dsd));
             }
             if tie {
-                let lk = if k == 2 && mutres {
-                    LK_MUT
-                } else {
-                    LK_SHARED
-                };
+                let lk = ast::pick(k == 2 && mutres, LK_MUT, LK_SHARED);
                 self.push_loan(
                     true,
                     false,
@@ -4113,11 +3890,7 @@ extend Gen {
                 let cs = self.call_sig(t.callee);
                 // A signature relating two lifetimes (`'b: 'a`) ties them as one name would; so do
                 // the function values the call passes (`Ast::call_lts`).
-                self.rel = if self.loans {
-                    cs.rel
-                } else {
-                    0u64
-                };
+                self.rel = ast::pick(self.loans, cs.rel, 0u64);
                 let mut cext = Vector::<u64>::new();
                 if self.loans && t.callee.node != NODE_NONE {
                     self.call_lt_pairs(t.span, &mut cext);
@@ -4334,11 +4107,7 @@ extend Gen {
                         let oi = *self.body().operands.at(self.body().oper_pool[(t.args_start + i) as usize] as usize);
                         if sk != 0 && (oi.kind == ir::OP_COPY || oi.kind == ir::OP_MOVE) {
                             let auto = (autoref >> i as u64 & 1u64) != 0;
-                            let e = if sk == 1 || auto {
-                                SD_KEEP
-                            } else {
-                                SD_DEREF
-                            };
+                            let e = ast::pick(sk == 1 || auto, SD_KEEP, SD_DEREF);
                             self.subset_d(self.origin_of_place(oi.data), 0, entry, sd_then(self.place_edge(oi.data), e));
                             if auto && sk == 1 && !self.behind_raw(oi.data) {
                                 // The implicit reference gets an origin of its own, held by `'static`.
@@ -4645,11 +4414,7 @@ extend Gen {
                                 } else {
                                     self.store_level(dp)
                                 };
-                                let lk = if kd != 1 && self.grants_write(dty, 0) {
-                                    LK_MUT
-                                } else {
-                                    LK_SHARED
-                                };
+                                let lk = ast::pick(kd != 1 && self.grants_write(dty, 0), LK_MUT, LK_SHARED);
                                 self.push_loan(false, true, level, op.data, lk, dor, exit, t.span);
                             }
                         }
@@ -4977,11 +4742,7 @@ extend Gen {
             // A sub-view of a `[]mut T` reborrows its elements: shared for a `[]T`, exclusive for a
             // `[]mut T`, for as long as the sub-view lives.
             if dor != BF_NONE && self.loans && self.mut_view_place(rv.a) && !self.behind_raw(rv.a) {
-                let lk = if sub_mut {
-                    LK_MUT
-                } else {
-                    LK_SHARED
-                };
+                let lk = ast::pick(sub_mut, LK_MUT, LK_SHARED);
                 self.push_loan(false, true, self.store_level(s.place), rv.a, lk, dor, exit, s.span);
             }
         } else if rv.kind == ir::RV_BINARY {
@@ -5172,10 +4933,7 @@ pub(package) const fn places_conflict(b: &ir::CoreBody, a: ir::PlaceId, c: ir::P
     if pa.base != pc.base {
         return false;
     }
-    let mut n = pa.proj_len;
-    if pc.proj_len < n {
-        n = pc.proj_len;
-    }
+    let n = pa.proj_len.min(pc.proj_len);
     for i in 0..n {
         let ea = *b.projections.at((pa.proj_start + i) as usize);
         let ec = *b.projections.at((pc.proj_start + i) as usize);
@@ -5216,51 +4974,8 @@ extend Owner {
             slice: DefId { module: sl.mid, node: sl.node },
             str_def: DefId { module: ss.mid, node: ss.node },
             unsafe_cell: DefId { module: uc.mid, node: uc.node },
-            interior_memo: Map::<u64, u64>::new(),
-            cell_memo: Map::<u64, bool>::new(),
-            shared: null,
-            free_ext: Map::<u64, u64>::new(),
-            ext_built: false,
-            owns_arr: Vector::<Vector<u64>>::new(),
-            carry_arr: Vector::<Vector<u64>>::new(),
-            obs_arr: Vector::<Vector<u64>>::new(),
-            busy: Vector::<u64>::new(),
             low: BUSY_NONE,
             at: DefId { module: 0, node: NODE_NONE },
-            subst: Vector::<OwnSubst>::new(),
-            tys: Vector::<TypeId>::new(),
-            call_sigs: Map::<u64, CallSig>::new(),
-            gen_sigs: Map::<u64, TypeId>::new(),
-            gen_cls: Map::<u64, u64>::new(),
-            gen_cls_pool: Vector::<u8>::new(),
-            cap_reach: Map::<u64, u64>::new(),
-            cap_reach_pool: Vector::<u64>::new(),
-            cap_keep: Map::<u64, u64>::new(),
-            res_deep: Map::<u64, bool>::new(),
-            kinds_memo: Map::<u64, u64>::new(),
-            kinds_pool: Vector::<u8>::new(),
-            tok_memo: Map::<u64, u64>::new(),
-            beh_memo: Map::<u64, u64>::new(),
-            tok_pool: Vector::<u64>::new(),
-            rel_memo: Map::<u64, u64>::new(),
-            rel_pool: Vector::<u64>::new(),
-            sc_assign_sites: Vector::<KillSite>::new(),
-            sc_seen: Vector::<u64>::new(),
-            sc_kinds: Vector::<u8>::new(),
-            sc_ptyn: Vector::<NodeId>::new(),
-            sc_tys: Vector::<TypeId>::new(),
-            sc_lb_start: Vector::<u32>::new(),
-            sc_lb_flat: Vector::<u32>::new(),
-            sc_curp: Vector::<u32>::new(),
-            sc_tok_a: Vector::<u64>::new(),
-            sc_tok_b: Vector::<u64>::new(),
-            sc_tok_c: Vector::<u64>::new(),
-            sc_tok_r: Vector::<u64>::new(),
-            sc_stat: Vector::<u64>::new(),
-            sc_stores: Vector::<StoreVia>::new(),
-            sc_visit: Vector::<u64>::new(),
-            sc_ties: Vector::<u64>::new(),
-            sc_istores: Vector::<StoreVia>::new(),
         };
     }
 
@@ -6570,29 +6285,17 @@ extend Owner {
             mf: mf,
             f: replace(dst, BodyFacts::empty()),
             assign_sites: sites,
-            cur_block: 0,
             ghost: ir::ghost_blocks(
                 b,
                 unsafe (&*self.pkg).contract_checks_run(b.module),
                 unsafe (&*self.pkg).ghost_fn(b.owner),
             ),
-            in_ghost: false,
-            in_caps: false,
-            plain_copy: false,
-            no_drop: false,
-            copy_out: false,
-            calling: false,
             loans: loans,
             seen: seen,
             stores: stores,
             ties: ties,
             istores: istores,
-            cap_ph: Vector::<u32>::new(),
-            cap_tags: Vector::<CapTag>::new(),
             ext: NODE_NONE,
-            ext_mod: 0,
-            rel: 0,
-            pre_v: Vector::<u64>::new(),
         };
         g.number_points();
         g.build_origins();

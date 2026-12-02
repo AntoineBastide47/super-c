@@ -195,21 +195,11 @@ pub(package) const CT_PANICS: u32 = 10;
 
 /// The keyword of a contract clause of kind `k` (`CT_*`).
 pub(package) const fn contract_word(k: u32) str<'static> {
-    if k == CT_REQUIRES {
-        return "requires";
+    if k == CT_PANICS {
+        return "panics if";
     }
-    if k == CT_ENSURES {
-        return "ensures";
-    }
-    return if k == CT_DECREASES {
-        "decreases"
-    } else if k == CT_ASSERT {
-        "assert"
-    } else if k == CT_PANICS {
-        "panics if"
-    } else {
-        "invariant"
-    };
+    let words: []str<'static> = ["requires", "ensures", "decreases", "invariant", "assert"];
+    return words[pick(k as usize < words.len(), k as usize, 3usize)];
 }
 
 /// How a `where` predicate bounds a type parameter for a code point: `Ast::where_scope` answers.
@@ -317,16 +307,7 @@ pub(package) const fn bc_type_name(s: str) bool {
 
 /// The std enum build constant `k` holds (`Platform`, `Arch`, `Endian`), "" for the others.
 pub(package) const fn bc_enum(k: i32) str<'static> {
-    if k == BC_PLATFORM {
-        return "Platform";
-    }
-    if k == BC_ARCH {
-        return "Arch";
-    }
-    if k == BC_ENDIAN {
-        return "Endian";
-    }
-    return "";
+    return pick(k == BC_PLATFORM, "Platform", pick(k == BC_ARCH, "Arch", pick(k == BC_ENDIAN, "Endian", "")));
 }
 
 /// The variants of the enum build constant `k` (PLATFORM, ARCH or ENDIAN) holds.
@@ -2586,11 +2567,7 @@ extend Ty {
 
     /// A pattern type's TYPE_PATTERN, TYPE_NONE for any other type.
     pub(package) const fn pat(self: &Self) TypeId {
-        return if self.has_pat() {
-            self.as_data.pat.slot
-        } else {
-            TYPE_NONE
-        };
+        return pick(self.has_pat(), self.as_data.pat.slot, TYPE_NONE);
     }
 
     /// A TYPE_DYN that owns its payload (`Box<dyn I>`): drops free it. `&dyn I` and `&mut dyn I`
@@ -4667,11 +4644,7 @@ extend Ast {
     /// (`move fn(..)` with `is_move`) and lifetime classes `lts`, whose class slots follow
     /// (`lts_encode`). Safety: `slots` must point at `nret + np + lts_slots(lts)` readable TypeIds.
     pub(package) fn intern_fn_sig(self: &mut Self, slots: *const TypeId, nret: u32, np: u32, is_move: bool, lts: u64) TypeId {
-        let q = if is_move {
-            FN_SIG | FN_MOVE
-        } else {
-            FN_SIG
-        };
+        let q = pick(is_move, FN_SIG | FN_MOVE, FN_SIG);
         self.ilock_enter();
         let r = self.intern_sig_i(slots, nret, np, q, lts);
         self.ilock_leave();
@@ -5576,21 +5549,16 @@ extend Ast {
     /// test the kind before reading the payload.
     @always_inline
     pub(package) const fn ext(self: &Self, id: NodeId) &NodeExt {
-        // One arena choice for the node and its payload; the payload index was written with the node
-        // (`add_ext`), so it is in bounds.
-        let i = (id & NODE_BODY_MASK) as usize;
-        if (id & NODE_BODY) != 0 {
-            let nb = self.b.nodes.at(i);
-            if !ext_kind(nb.kind) {
-                panic("Ast::ext: a node of this kind keeps its payload inline");
-            }
-            return unsafe &*self.b.ext.ptr_at(nb.as_data.ext.at as usize);
-        }
-        let n = self.nodes.at(i);
+        let n = self.at_const(id);
         if !ext_kind(n.kind) {
             panic("Ast::ext: a node of this kind keeps its payload inline");
         }
-        return unsafe &*self.ext.ptr_at(n.as_data.ext.at as usize);
+        let sv = if (id & NODE_BODY) != 0 {
+            &self.b.ext
+        } else {
+            &self.ext
+        };
+        return unsafe &*sv.ptr_at(n.as_data.ext.at as usize);
     }
     /// The associated type bindings of type path `id` (`Add<i32, Output = T>`): NODE_TYPE_ALIAS nodes,
     /// empty for most paths; only a generic bound's interface may carry them.
@@ -6017,11 +5985,7 @@ extend Ast {
         if n.kind == NodeKind::NODE_FIELD {
             return n.as_data.field.ty;
         }
-        return if is_tuple {
-            mid
-        } else {
-            NODE_NONE
-        };
+        return pick(is_tuple, mid, NODE_NONE);
     }
 
     /// The type of aggregate member `mid`: its recorded type, else a named member's declared type.
@@ -6206,11 +6170,7 @@ pub(package) struct SyntaxStats {
 // The per-node index slot of `node` in the module (`v`) or body (`vb`) table, 0 when unrecorded.
 @always_inline
 const fn slot_of(v: &Vector<u32>, vb: &Vector<u32>, node: NodeId) u32 {
-    let tv = if (node & NODE_BODY) != 0 {
-        vb
-    } else {
-        v
-    };
+    let tv = pick((node & NODE_BODY) != 0, vb, v);
     let k = (node & NODE_BODY_MASK) as usize;
     if k >= tv.len() {
         return 0;
@@ -6496,436 +6456,34 @@ extend<T: Copy + Persist> SplitVec<T> as Persist {
     }
 }
 
-extend NodeList as Persist {
-    fn plain() bool {
-        return true;
-    }
-
-    fn save(self: &NodeList, w: &mut Writer) {
-        save_bytes(self, w);
-    }
-
-    fn load(self: &mut NodeList, r: &mut Reader) {
-        load_bytes(self, r);
-    }
-}
-
-extend NodeExt as Persist {
-    fn plain() bool {
-        return true;
-    }
-
-    fn save(self: &NodeExt, w: &mut Writer) {
-        save_bytes(self, w);
-    }
-
-    fn load(self: &mut NodeExt, r: &mut Reader) {
-        load_bytes(self, r);
-    }
-}
-
-extend Node as Persist {
-    fn plain() bool {
-        return true;
-    }
-
-    fn save(self: &Node, w: &mut Writer) {
-        save_bytes(self, w);
-    }
-
-    fn load(self: &mut Node, r: &mut Reader) {
-        load_bytes(self, r);
-    }
-}
-
-extend DefId as Persist {
-    fn plain() bool {
-        return true;
-    }
-
-    fn save(self: &DefId, w: &mut Writer) {
-        save_bytes(self, w);
-    }
-
-    fn load(self: &mut DefId, r: &mut Reader) {
-        load_bytes(self, r);
-    }
-}
-
-extend MonoUse as Persist {
-    fn plain() bool {
-        return true;
-    }
-
-    fn save(self: &MonoUse, w: &mut Writer) {
-        save_bytes(self, w);
-    }
-
-    fn load(self: &mut MonoUse, r: &mut Reader) {
-        load_bytes(self, r);
-    }
-}
-
-extend GuardEnt as Persist {
-    fn plain() bool {
-        return true;
-    }
-
-    fn save(self: &GuardEnt, w: &mut Writer) {
-        save_bytes(self, w);
-    }
-
-    fn load(self: &mut GuardEnt, r: &mut Reader) {
-        load_bytes(self, r);
-    }
-}
-
-extend FrameUse as Persist {
-    fn plain() bool {
-        return true;
-    }
-
-    fn save(self: &FrameUse, w: &mut Writer) {
-        save_bytes(self, w);
-    }
-
-    fn load(self: &mut FrameUse, r: &mut Reader) {
-        load_bytes(self, r);
-    }
-}
-
-extend ProjOb as Persist {
-    fn plain() bool {
-        return true;
-    }
-
-    fn save(self: &ProjOb, w: &mut Writer) {
-        save_bytes(self, w);
-    }
-
-    fn load(self: &mut ProjOb, r: &mut Reader) {
-        load_bytes(self, r);
-    }
-}
-
-extend MethodRef as Persist {
-    fn plain() bool {
-        return true;
-    }
-
-    fn save(self: &MethodRef, w: &mut Writer) {
-        save_bytes(self, w);
-    }
-
-    fn load(self: &mut MethodRef, r: &mut Reader) {
-        load_bytes(self, r);
-    }
-}
-
-extend WideLit as Persist {
-    fn plain() bool {
-        return true;
-    }
-
-    fn save(self: &WideLit, w: &mut Writer) {
-        save_bytes(self, w);
-    }
-
-    fn load(self: &mut WideLit, r: &mut Reader) {
-        load_bytes(self, r);
-    }
-}
-
-extend CoerceUse as Persist {
-    fn plain() bool {
-        return true;
-    }
-
-    fn save(self: &CoerceUse, w: &mut Writer) {
-        save_bytes(self, w);
-    }
-
-    fn load(self: &mut CoerceUse, r: &mut Reader) {
-        load_bytes(self, r);
-    }
-}
-
-extend BoundCall as Persist {
-    fn plain() bool {
-        return true;
-    }
-
-    fn save(self: &BoundCall, w: &mut Writer) {
-        save_bytes(self, w);
-    }
-
-    fn load(self: &mut BoundCall, r: &mut Reader) {
-        load_bytes(self, r);
-    }
-}
-
-extend DynUse as Persist {
-    fn plain() bool {
-        return true;
-    }
-
-    fn save(self: &DynUse, w: &mut Writer) {
-        save_bytes(self, w);
-    }
-
-    fn load(self: &mut DynUse, r: &mut Reader) {
-        load_bytes(self, r);
-    }
-}
-
-extend DerefUse as Persist {
-    fn plain() bool {
-        return true;
-    }
-
-    fn save(self: &DerefUse, w: &mut Writer) {
-        save_bytes(self, w);
-    }
-
-    fn load(self: &mut DerefUse, r: &mut Reader) {
-        load_bytes(self, r);
-    }
-}
-
-extend Attr as Persist {
-    fn plain() bool {
-        return true;
-    }
-
-    fn save(self: &Attr, w: &mut Writer) {
-        save_bytes(self, w);
-    }
-
-    fn load(self: &mut Attr, r: &mut Reader) {
-        load_bytes(self, r);
-    }
-}
-
-extend AttrVal as Persist {
-    fn plain() bool {
-        return true;
-    }
-
-    fn save(self: &AttrVal, w: &mut Writer) {
-        save_bytes(self, w);
-    }
-
-    fn load(self: &mut AttrVal, r: &mut Reader) {
-        load_bytes(self, r);
-    }
-}
-
-extend MetaAttr as Persist {
-    fn plain() bool {
-        return true;
-    }
-
-    fn save(self: &MetaAttr, w: &mut Writer) {
-        save_bytes(self, w);
-    }
-
-    fn load(self: &mut MetaAttr, r: &mut Reader) {
-        load_bytes(self, r);
-    }
-}
-
-extend LifetimeDecl as Persist {
-    fn plain() bool {
-        return true;
-    }
-
-    fn save(self: &LifetimeDecl, w: &mut Writer) {
-        save_bytes(self, w);
-    }
-
-    fn load(self: &mut LifetimeDecl, r: &mut Reader) {
-        load_bytes(self, r);
-    }
-}
-
-extend Contract as Persist {
-    fn plain() bool {
-        return true;
-    }
-
-    fn save(self: &Contract, w: &mut Writer) {
-        save_bytes(self, w);
-    }
-
-    fn load(self: &mut Contract, r: &mut Reader) {
-        load_bytes(self, r);
-    }
-}
-
-extend WhereBound as Persist {
-    fn plain() bool {
-        return true;
-    }
-
-    fn save(self: &WhereBound, w: &mut Writer) {
-        save_bytes(self, w);
-    }
-
-    fn load(self: &mut WhereBound, r: &mut Reader) {
-        load_bytes(self, r);
-    }
-}
-
-extend FeatureCall as Persist {
-    fn plain() bool {
-        return true;
-    }
-
-    fn save(self: &FeatureCall, w: &mut Writer) {
-        save_bytes(self, w);
-    }
-
-    fn load(self: &mut FeatureCall, r: &mut Reader) {
-        load_bytes(self, r);
-    }
-}
-
-extend FeatureRow as Persist {
-    fn plain() bool {
-        return true;
-    }
-
-    fn save(self: &FeatureRow, w: &mut Writer) {
-        save_bytes(self, w);
-    }
-
-    fn load(self: &mut FeatureRow, r: &mut Reader) {
-        load_bytes(self, r);
-    }
-}
-
-extend UnsafeLint as Persist {
-    fn plain() bool {
-        return true;
-    }
-
-    fn save(self: &UnsafeLint, w: &mut Writer) {
-        save_bytes(self, w);
-    }
-
-    fn load(self: &mut UnsafeLint, r: &mut Reader) {
-        load_bytes(self, r);
-    }
-}
-
-extend Seed as Persist {
-    fn plain() bool {
-        return true;
-    }
-
-    fn save(self: &Seed, w: &mut Writer) {
-        save_bytes(self, w);
-    }
-
-    fn load(self: &mut Seed, r: &mut Reader) {
-        load_bytes(self, r);
-    }
-}
-
-extend ClosureFact as Persist {
-    fn plain() bool {
-        return true;
-    }
-
-    fn save(self: &ClosureFact, w: &mut Writer) {
-        save_bytes(self, w);
-    }
-
-    fn load(self: &mut ClosureFact, r: &mut Reader) {
-        load_bytes(self, r);
-    }
-}
-
-extend CapFact as Persist {
-    fn plain() bool {
-        return true;
-    }
-
-    fn save(self: &CapFact, w: &mut Writer) {
-        save_bytes(self, w);
-    }
-
-    fn load(self: &mut CapFact, r: &mut Reader) {
-        load_bytes(self, r);
-    }
-}
-
-extend BcCut as Persist {
-    fn plain() bool {
-        return true;
-    }
-
-    fn save(self: &BcCut, w: &mut Writer) {
-        save_bytes(self, w);
-    }
-
-    fn load(self: &mut BcCut, r: &mut Reader) {
-        load_bytes(self, r);
-    }
-}
-
-extend ConstStep as Persist {
-    fn plain() bool {
-        return true;
-    }
-
-    fn save(self: &ConstStep, w: &mut Writer) {
-        save_bytes(self, w);
-    }
-
-    fn load(self: &mut ConstStep, r: &mut Reader) {
-        load_bytes(self, r);
-    }
-}
-
-extend Ty as Persist {
-    fn plain() bool {
-        return true;
-    }
-
-    fn save(self: &Ty, w: &mut Writer) {
-        save_bytes(self, w);
-    }
-
-    fn load(self: &mut Ty, r: &mut Reader) {
-        load_bytes(self, r);
-    }
-}
-
-extend TyInstance as Persist {
-    fn plain() bool {
-        return true;
-    }
-
-    fn save(self: &TyInstance, w: &mut Writer) {
-        save_bytes(self, w);
-    }
-
-    fn load(self: &mut TyInstance, r: &mut Reader) {
-        load_bytes(self, r);
-    }
-}
-
-extend ConstLin as Persist {
-    fn plain() bool {
-        return true;
-    }
-
-    fn save(self: &ConstLin, w: &mut Writer) {
-        save_bytes(self, w);
-    }
-
-    fn load(self: &mut ConstLin, r: &mut Reader) {
-        load_bytes(self, r);
-    }
-}
+extend NodeList as PlainPersist {}
+extend NodeExt as PlainPersist {}
+extend Node as PlainPersist {}
+extend DefId as PlainPersist {}
+extend MonoUse as PlainPersist {}
+extend GuardEnt as PlainPersist {}
+extend FrameUse as PlainPersist {}
+extend ProjOb as PlainPersist {}
+extend MethodRef as PlainPersist {}
+extend WideLit as PlainPersist {}
+extend CoerceUse as PlainPersist {}
+extend BoundCall as PlainPersist {}
+extend DynUse as PlainPersist {}
+extend DerefUse as PlainPersist {}
+extend Attr as PlainPersist {}
+extend AttrVal as PlainPersist {}
+extend MetaAttr as PlainPersist {}
+extend LifetimeDecl as PlainPersist {}
+extend Contract as PlainPersist {}
+extend WhereBound as PlainPersist {}
+extend FeatureCall as PlainPersist {}
+extend FeatureRow as PlainPersist {}
+extend UnsafeLint as PlainPersist {}
+extend Seed as PlainPersist {}
+extend ClosureFact as PlainPersist {}
+extend CapFact as PlainPersist {}
+extend BcCut as PlainPersist {}
+extend ConstStep as PlainPersist {}
+extend Ty as PlainPersist {}
+extend TyInstance as PlainPersist {}
+extend ConstLin as PlainPersist {}

@@ -178,6 +178,32 @@ extend Program {
         }
         let mut out = Vector::<u8>::new();
         let mut err = String::new();
+        if native::needs_prepare(&self.p, os, isa) {
+            let mut tmp = lir::Package::new(self.p.ptr_bytes);
+            let _ = tmp.absorb(&self.p);
+            tmp.cpu = self.p.cpu;
+            tmp.debug = self.p.debug;
+            if !native::prepare(&mut tmp, os, isa, &mut err) {
+                return Err(ApiError::new(Code::VerificationFailed, &err));
+            }
+            let mut fs2 = Vector::<u32>::new();
+            let mut ds2 = Vector::<u32>::new();
+            for k in 0..tmp.syms.len() {
+                let y = tmp.syms[k];
+                if y.def == lir::NONE {
+                    continue;
+                }
+                if y.kind == lir::SK_FUNC {
+                    fs2.push(k as u32);
+                } else {
+                    ds2.push(k as u32);
+                }
+            }
+            if !native::object(&tmp, os, isa, &fs2, &ds2, "", &mut out, &mut err) {
+                return Err(ApiError::new(Code::VerificationFailed, &err));
+            }
+            return Ok(out);
+        }
         if !native::object(&self.p, os, isa, &funcs, &datas, "", &mut out, &mut err) {
             return Err(ApiError::new(Code::VerificationFailed, &err));
         }

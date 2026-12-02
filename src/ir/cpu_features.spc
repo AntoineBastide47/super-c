@@ -11,19 +11,7 @@ pub(package) struct CpuFeatureSet {
     pub(package) w: [u64; 2],
 }
 
-extend CpuFeatureSet as Persist {
-    fn plain() bool {
-        return true;
-    }
-
-    fn save(self: &CpuFeatureSet, w: &mut Writer) {
-        save_bytes(self, w);
-    }
-
-    fn load(self: &mut CpuFeatureSet, r: &mut Reader) {
-        load_bytes(self, r);
-    }
-}
+extend CpuFeatureSet as PlainPersist {}
 
 /// One feature: the spelling of `--target-feature` and `target-features`, the `cpu::Feature`
 /// variant, its instruction set (a `target::table::ISAS` index), the features it implies (direct;

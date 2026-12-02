@@ -632,33 +632,24 @@ pub(package) fn encode(n: &Ins, out: &mut Vector<u8>, f: &mut Field, f2: &mut Fi
         K::I64 => {
             ob::sleb(out, n.a);
         },
-        K::F32 => {
-            if n.a < 0 || n.a > 0xFFFFFFFF {
+        K::F32 | K::F64 => {
+            let nb: u32 = ast::pick(r.imm == K::F32, 4u32, 8u32);
+            if r.imm == K::F32 && (n.a < 0 || n.a > 0xFFFFFFFF) {
                 return false;
             }
-            for k in 0..4u32 {
+            for k in 0..nb {
                 out.push((n.a as u64 >> 8 * k & 0xFF) as u8);
             }
         },
-        K::F64 => {
-            for k in 0..8u32 {
-                out.push((n.a as u64 >> 8 * k & 0xFF) as u8);
+        K::MEMIDX | K::MEMIDX2 => {
+            out.push(0);
+            if r.imm == K::MEMIDX2 {
+                out.push(0);
             }
-        },
-        K::MEMIDX => {
-            out.push(0);
-        },
-        K::MEMIDX2 => {
-            out.push(0);
-            out.push(0);
         },
         K::V128 | K::SHUF => {
             for k in 0..16u32 {
-                let v = if k < 8 {
-                    n.lo >> 8 * k
-                } else {
-                    n.hi >> 8 * (k - 8)
-                };
+                let v = ast::pick(k < 8, n.lo >> 8 * (k & 7), n.hi >> 8 * (k & 7));
                 if r.imm == K::SHUF && (v & 0xFF) >= 32 {
                     return false;
                 }
@@ -695,9 +686,9 @@ pub(package) const fn lanes(mn: str) u32 {
     return ast::pick(mn.starts_with("i32x4") || mn.starts_with("f32x4"), 4, 2);
 }
 
-// An unsigned LEB at `b[*p..end]`: its value, and whether it took 5 bytes where fewer would do;
-// false past `end` or past 10 bytes.
-fn get_uleb(b: []u8, p: &mut usize, end: usize, v: &mut u64, padded: &mut bool) bool {
+// An unsigned (`!signed`) or signed LEB at `b[*p..end]`: its bits in `*v`, and whether it used more
+// bytes than the minimal encoding; false past `end` or past 10 bytes.
+const fn get_leb(b: []u8, p: &mut usize, end: usize, signed: bool, v: &mut u64, padded: &mut bool) bool {
     let st = *p;
     let mut x: u64 = 0;
     for k in 0..10u32 {
@@ -706,39 +697,28 @@ fn get_uleb(b: []u8, p: &mut usize, end: usize, v: &mut u64, padded: &mut bool) 
         }
         let c = b[*p];
         *p += 1;
-        x |= (c & 0x7F) as u64 << 7 * k;
+        let sh = 7 * k;
+        x |= (c & 0x7F) as u64 << sh;
         if (c & 0x80) == 0 {
-            *v = x;
-            let mut tmp = Vector::<u8>::new();
-            ob::uleb(&mut tmp, x);
-            *padded = *p - st != tmp.len();
-            return true;
-        }
-    }
-    return false;
-}
-
-// A signed LEB at `b[*p..end]`, as `get_uleb`.
-fn get_sleb(b: []u8, p: &mut usize, end: usize, v: &mut i64, padded: &mut bool) bool {
-    let st = *p;
-    let mut x: i64 = 0;
-    let mut shift: u32 = 0;
-    for _ in 0..10u32 {
-        if *p >= end {
-            return false;
-        }
-        let c = b[*p];
-        *p += 1;
-        x |= (c & 0x7F) as i64 << shift;
-        shift += 7;
-        if (c & 0x80) == 0 {
-            if shift < 64 && (c & 0x40) != 0 {
-                x |= -1i64 << shift;
+            if signed && sh + 7 < 64 && (c & 0x40) != 0 {
+                x |= ~0u64 << sh + 7;
             }
             *v = x;
-            let mut tmp = Vector::<u8>::new();
-            ob::sleb(&mut tmp, x);
-            *padded = *p - st != tmp.len();
+            let mut min_len: usize = 1;
+            if signed {
+                let mut sx = x as i64;
+                while sx < -64 || sx >= 64 {
+                    sx >>= 7;
+                    min_len += 1;
+                }
+            } else {
+                let mut ux = x;
+                while ux >= 0x80 {
+                    ux >>= 7;
+                    min_len += 1;
+                }
+            }
+            *padded = *p - st != min_len;
             return true;
         }
     }
@@ -758,7 +738,7 @@ pub(package) fn decode(b: []u8, at: usize, end: usize, n: &mut Ins) u32 {
     let mut code: u64 = pfx;
     let mut pad = false;
     if pfx == 0xFC || pfx == 0xFD {
-        if !get_uleb(b, &mut p, end, &mut code, &mut pad) || pad {
+        if !get_leb(b, &mut p, end, false, &mut code, &mut pad) || pad {
             return 0;
         }
     }
@@ -775,54 +755,39 @@ pub(package) fn decode(b: []u8, at: usize, end: usize, n: &mut Ins) u32 {
         let mut ok = true;
         switch r.imm {
             K::NONE => {},
-            K::BT => {
-                ok = q < end && block_type(b[q]);
+            K::BT | K::LANE => {
+                ok = q < end && (r.imm == K::LANE || block_type(b[q]));
                 if ok {
                     v.a = b[q];
                     q += 1;
                 }
             },
             K::LABEL | K::FUNC | K::LOCAL | K::GLOBAL | K::SEG | K::SEGMEM => {
-                ok = get_uleb(b, &mut q, end, &mut u, &mut pad);
+                ok = get_leb(b, &mut q, end, false, &mut u, &mut pad);
                 v.a = u as i64;
-                if pad {
-                    v.wide |= 1;
-                }
+                v.wide |= ast::pick(pad, 1u8, 0u8);
                 if ok && r.imm == K::SEGMEM {
                     ok = q < end && b[q] == 0;
                     q += 1;
                 }
             },
             K::BRTABLE => {
-                ok = get_uleb(b, &mut q, end, &mut u, &mut pad) && !pad && u < 0xFFFF;
+                ok = get_leb(b, &mut q, end, false, &mut u, &mut pad) && !pad && u < 0xFFFF;
                 let cnt = u + 1;
                 let mut k: u64 = 0;
                 while ok && k < cnt {
-                    ok = get_uleb(b, &mut q, end, &mut u, &mut pad) && !pad;
+                    ok = get_leb(b, &mut q, end, false, &mut u, &mut pad) && !pad;
                     v.targets.push(u as u32);
                     k += 1;
                 }
             },
-            K::CALLI => {
-                ok = get_uleb(b, &mut q, end, &mut u, &mut pad);
+            K::CALLI | K::MEM | K::MEMLANE => {
+                ok = get_leb(b, &mut q, end, false, &mut u, &mut pad) && (r.imm == K::CALLI || !pad);
                 v.a = u as i64;
-                if pad {
-                    v.wide |= 1;
-                }
-                ok = ok && get_uleb(b, &mut q, end, &mut u, &mut pad);
+                v.wide |= ast::pick(pad, 1u8, 0u8);
+                ok = ok && get_leb(b, &mut q, end, false, &mut u, &mut pad);
                 v.b = u as i64;
-                if pad {
-                    v.wide |= 2;
-                }
-            },
-            K::MEM | K::MEMLANE => {
-                ok = get_uleb(b, &mut q, end, &mut u, &mut pad) && !pad;
-                v.a = u as i64;
-                ok = ok && get_uleb(b, &mut q, end, &mut u, &mut pad);
-                v.b = u as i64;
-                if pad {
-                    v.wide |= 2;
-                }
+                v.wide |= ast::pick(pad, 2u8, 0u8);
                 if ok && r.imm == K::MEMLANE {
                     ok = q < end;
                     if ok {
@@ -832,12 +797,9 @@ pub(package) fn decode(b: []u8, at: usize, end: usize, n: &mut Ins) u32 {
                 }
             },
             K::I32 | K::I64 => {
-                let mut s: i64 = 0;
-                ok = get_sleb(b, &mut q, end, &mut s, &mut pad);
-                v.a = s;
-                if pad {
-                    v.wide |= 1;
-                }
+                ok = get_leb(b, &mut q, end, true, &mut u, &mut pad);
+                v.a = u as i64;
+                v.wide |= ast::pick(pad, 1u8, 0u8);
             },
             K::F32 | K::F64 => {
                 let nb: usize = ast::pick(r.imm == K::F32, 4, 8);
@@ -850,13 +812,10 @@ pub(package) fn decode(b: []u8, at: usize, end: usize, n: &mut Ins) u32 {
                     q += nb;
                 }
             },
-            K::MEMIDX => {
-                ok = q < end && b[q] == 0;
-                q += 1;
-            },
-            K::MEMIDX2 => {
-                ok = q + 1 < end && b[q] == 0 && b[q + 1] == 0;
-                q += 2;
+            K::MEMIDX | K::MEMIDX2 => {
+                let nb: usize = ast::pick(r.imm == K::MEMIDX, 1, 2);
+                ok = q + nb <= end && b[q] == 0 && (nb == 1 || b[q + 1] == 0);
+                q += nb;
             },
             K::V128 | K::SHUF => {
                 ok = q + 16 <= end;
@@ -866,13 +825,6 @@ pub(package) fn decode(b: []u8, at: usize, end: usize, n: &mut Ins) u32 {
                         v.hi |= b[q + 8 + k] as u64 << 8 * k as u64;
                     }
                     q += 16;
-                }
-            },
-            K::LANE => {
-                ok = q < end;
-                if ok {
-                    v.a = b[q];
-                    q += 1;
                 }
             },
             _ => {
