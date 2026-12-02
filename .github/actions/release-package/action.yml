@@ -1,0 +1,80 @@
+name: Release package
+description: >
+  Build the release binary for one target, run the concurrency smoke test with it, archive and upload the
+  release asset, and record its cache delta.
+inputs:
+  target:
+    description: "macos, linux, linux_arm64 or windows"
+    required: true
+  sha:
+    description: "commit SHA under test"
+    required: true
+  platform:
+    description: "archive platform name when different from target (linux for linux_arm64)"
+    required: false
+    default: ""
+runs:
+  using: composite
+  steps:
+    - uses: ./.github/actions/toolchain
+      with:
+        target: ${{ inputs.target }}
+        save: true
+        sha: ${{ inputs.sha }}
+
+    - uses: actions/download-artifact@v8
+      with:
+        name: compiler-${{ inputs.target }}
+
+    - name: Build the release binary
+      shell: bash
+      run: |
+        set -eu
+        bin="super-c${BINEXT:-}"
+        chmod +x "./$bin"
+        SC_LEAK_CHECK=fatal "./$bin" release
+        test -x "./$bin"
+        if [ "${{ runner.os }}" != Windows ]; then file "./$bin"; fi
+
+    # The concurrency runtime end to end -- OS threads, an Arc'd mutex and atomics across them, coroutines
+    # on the worker pool, channels, `select`, the data-parallel API and the timer list -- built and run by
+    # the release binary, so the artifact that ships is the one that was exercised.
+    - name: Run the concurrency smoke test
+      shell: bash
+      run: |
+        set -eu
+        bin="super-c${BINEXT:-}"
+        smoke="smoke${BINEXT:-}"
+        "./$bin" build ci/parallel_smoke.spc -o "$smoke"
+        SC_LEAK_CHECK=fatal "./$smoke"
+
+    - name: Package
+      shell: bash
+      run: |
+        set -eu
+        name="super-c-${{ inputs.platform || inputs.target }}-$(uname -m)"
+        bin="super-c${BINEXT:-}"
+        mkdir -p "dist/${name}"
+        if [ "${{ inputs.target }}" = windows ]; then
+          cp "$bin" "dist/${name}/super-c.exe"
+          cp -R std ffi "dist/${name}/"
+          ( cd dist && 7z a -bso0 "../${name}.zip" "${name}" )
+          echo "ASSET=${name}.zip" >> "$GITHUB_ENV"
+        else
+          cp "$bin" "dist/${name}/super-c"
+          cp -R std ffi "dist/${name}/"
+          tar -C dist -czf "${name}.tar.gz" "${name}"
+          echo "ASSET=${name}.tar.gz" >> "$GITHUB_ENV"
+        fi
+
+    - uses: actions/upload-artifact@v7
+      with:
+        name: asset-${{ inputs.target }}
+        path: ${{ env.ASSET }}
+        if-no-files-found: error
+
+    - uses: ./.github/actions/cache-save
+      with:
+        target: ${{ inputs.target }}
+        part: 3-release
+        sha: ${{ inputs.sha }}

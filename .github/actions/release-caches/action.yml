@@ -1,0 +1,51 @@
+name: Release caches
+description: >
+  Merge one platform's uploaded object-cache deltas (compile, test shards, package) onto its newest cache
+  and save the updated platform cache.
+inputs:
+  target:
+    description: "macos, linux, linux_arm64, windows or wasm"
+    required: true
+  sha:
+    description: "commit SHA under test"
+    required: true
+runs:
+  using: composite
+  steps:
+    - uses: actions/download-artifact@v8
+      with:
+        pattern: objcache-part-${{ inputs.target }}-*
+        path: parts
+
+    - name: Find the deltas
+      id: parts
+      shell: bash
+      run: |
+        if ls parts/*/sc-cache-delta.tar >/dev/null 2>&1; then echo "any=true" >> "$GITHUB_OUTPUT"; fi
+
+    - name: Restore the platform cache
+      if: steps.parts.outputs.any == 'true'
+      uses: actions/cache/restore@v6
+      with:
+        path: ${{ runner.os == 'Windows' && format('{0}/sc-cache', runner.temp) || '~/.super-c/cache' }}
+        key: objcache-${{ inputs.target }}-${{ inputs.sha }}
+        restore-keys: objcache-${{ inputs.target }}-
+
+    - name: Merge the deltas
+      if: steps.parts.outputs.any == 'true'
+      shell: bash
+      env:
+        SC_CACHE_DIR: ${{ runner.os == 'Windows' && format('{0}/sc-cache', runner.temp) || '' }}
+      run: |
+        set -eu
+        py=$(command -v python3 || command -v python)
+        for d in $(ls -d parts/*/ | sort); do
+          "$py" -I .github/actions/cache-save/delta.py apply "${d}sc-cache-delta.tar"
+        done
+
+    - name: Save the platform cache
+      if: steps.parts.outputs.any == 'true'
+      uses: actions/cache/save@v6
+      with:
+        path: ${{ runner.os == 'Windows' && format('{0}/sc-cache', runner.temp) || '~/.super-c/cache' }}
+        key: objcache-${{ inputs.target }}-${{ inputs.sha }}

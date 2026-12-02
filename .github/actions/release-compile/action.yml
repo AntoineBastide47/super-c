@@ -1,0 +1,63 @@
+name: Release compile
+description: >
+  Build the compiler for one release target from the latest release's bootstrap binary, cross-building
+  linux_arm64 when requested, upload the compiler artifact, and record its cache delta.
+inputs:
+  target:
+    description: "macos, linux, linux_arm64 or windows"
+    required: true
+  sha:
+    description: "commit SHA under test"
+    required: true
+  platform:
+    description: "bootstrap archive platform when different from target (linux for linux_arm64)"
+    required: false
+    default: ""
+runs:
+  using: composite
+  steps:
+    - uses: ./.github/actions/toolchain
+      with:
+        target: ${{ inputs.target }}
+        save: true
+        sha: ${{ inputs.sha }}
+
+    - name: Clean release outputs
+      shell: bash
+      run: rm -rf build src/build ci/build super-c super-c.exe* super-c-boot* smoke*
+
+    - uses: ./.github/actions/bootstrap
+      with:
+        target: ${{ inputs.platform || inputs.target }}
+
+    - name: Build the compiler
+      shell: bash
+      run: |
+        set -eu
+        bin="super-c${BINEXT:-}"
+        SC_LEAK_CHECK=fatal "./super-c-boot${BINEXT:-}" build --bootstrap-tags -fno-prove
+        test -x "./$bin"
+
+    # Against the arm64 C library (headers and libraries, no compiler); the test shards rebuild it on arm64.
+    - name: Cross-build the arm64 compiler
+      if: inputs.target == 'linux_arm64'
+      shell: bash
+      run: |
+        set -eu
+        sudo apt-get update
+        sudo apt-get install -y libc6-dev-arm64-cross
+        SC_LEAK_CHECK=fatal ./super-c build --target=linux --arch=aarch64 --sysroot=/usr/aarch64-linux-gnu --out-dir=build-a64 -o super-c-a64
+        mv super-c-a64 super-c
+
+    - uses: actions/upload-artifact@v7
+      with:
+        name: compiler-${{ inputs.target }}
+        path: super-c${{ env.BINEXT }}
+        if-no-files-found: error
+        retention-days: 1
+
+    - uses: ./.github/actions/cache-save
+      with:
+        target: ${{ inputs.target }}
+        part: 1-build
+        sha: ${{ inputs.sha }}

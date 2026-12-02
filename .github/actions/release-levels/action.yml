@@ -1,0 +1,35 @@
+name: Release SIMD levels
+description: >
+  Run the vector test suite at one x86-64 feature level (x86-64-v2 or x86-64-v3) against a release
+  target's compiler artifact.
+inputs:
+  target:
+    description: "linux or windows"
+    required: true
+  sha:
+    description: "commit SHA under test"
+    required: true
+  level:
+    description: "SC_SIMD_FEATURES level (x86-64-v2 or x86-64-v3)"
+    required: true
+runs:
+  using: composite
+  steps:
+    - uses: ./.github/actions/toolchain
+      with:
+        target: ${{ inputs.target }}
+        sha: ${{ inputs.sha }}
+
+    - uses: actions/download-artifact@v8
+      with:
+        name: compiler-${{ inputs.target }}
+
+    - name: Vector tests at ${{ inputs.level }}
+      shell: bash
+      env:
+        SC_SIMD_FEATURES: ${{ inputs.level }}
+      run: |
+        set -eu
+        bin="super-c${BINEXT:-}"
+        chmod +x "./$bin"
+        SC_LEAK_CHECK=fatal "./$bin" test --quiet --test-timeout=900 --filter=simd_

@@ -2,11 +2,12 @@ name: Save build counts
 description: >
   For a run whose `counts` jobs uploaded `counts-part-<target>` artifacts (.github/actions/build-counts).
   Without `store`: writes every platform's table (this commit against the last release) to the job
-  summary, and sets `approval` to true when a platform reached the limit (verdict `over`) or has no
-  verdict (its count failed). With `store`, once the release is published: uploads every platform's
-  counts as the repository's one `build-counts` artifact (a platform whose job measured nothing keeps its
-  last counts), the base of the next release's comparison, and deletes every other counts artifact (this
-  run's parts, the earlier `build-counts`). The job needs `actions: write` with `store`.
+  summary, sets `approval` to true when a platform reached the limit (verdict `over`), and fails when any
+  target's verdict is missing or invalid. With `store`, once the release is published: uploads every
+  platform's counts as the repository's one `build-counts` artifact (a platform whose job measured
+  nothing keeps its last counts), the base of the next release's comparison, and deletes every other
+  counts artifact (this run's parts, the earlier `build-counts`). The job needs `actions: write` with
+  `store`.
 inputs:
   targets:
     description: "the platforms the counts jobs measure, as words"
@@ -43,17 +44,22 @@ runs:
       run: |
         set -eu
         approval=false
+        missing=0
         for t in $TARGETS; do
           v=$(cat "counts/new/$t.verdict" 2>/dev/null || echo missing)
           case "$v" in
+            ok|warn) ;;
             over) approval=true ;;
-            missing) approval=true
-              echo "::error::$t: no build count (its counts job failed): the release waits for an approval"
-              printf '> [!CAUTION]\n> %s: no build count (its counts job failed). The release waits for an approval.\n\n' "$t" >> "$GITHUB_STEP_SUMMARY" ;;
+            *) missing=1
+              echo "::error::$t: missing or invalid build count verdict ($v)"
+              printf '> [!CAUTION]\n> %s: missing or invalid build count verdict (`%s`).\n\n' "$t" "$v" >> "$GITHUB_STEP_SUMMARY" ;;
           esac
         done
-        echo "approval=$approval" >> "$GITHUB_OUTPUT"
         cat counts/new/*.md 2>/dev/null >> "$GITHUB_STEP_SUMMARY" || true
+        if [ "$missing" -ne 0 ]; then
+          exit 1
+        fi
+        echo "approval=$approval" >> "$GITHUB_OUTPUT"
 
     - name: Merge the platforms
       if: inputs.store == 'true'

@@ -1,0 +1,38 @@
+name: Release correctness gate
+description: >
+  Run ci/gate.sh --core for one release target against its compiler artifact and save the gate cache delta.
+inputs:
+  target:
+    description: "macos, linux, linux_arm64 or windows"
+    required: true
+  sha:
+    description: "commit SHA under test"
+    required: true
+runs:
+  using: composite
+  steps:
+    - uses: ./.github/actions/toolchain
+      with:
+        target: ${{ inputs.target }}
+        role: gate
+        save: true
+        sha: ${{ inputs.sha }}
+
+    - uses: actions/download-artifact@v8
+      with:
+        name: compiler-${{ inputs.target }}
+
+    # ci/gate.sh without its check.sh step, which `compile` and `test` replace: the two-generation
+    # fixpoint, the worker-count identity under each task-delay seed, and the readability of the emitted
+    # C (its strict C warnings run in the comparison job).
+    - name: Run the correctness gate
+      shell: bash
+      run: |
+        chmod +x "./super-c${BINEXT:-}"
+        sh ci/gate.sh --core
+
+    - uses: ./.github/actions/cache-save
+      with:
+        target: ${{ inputs.target }}
+        role: gate
+        sha: ${{ inputs.sha }}
