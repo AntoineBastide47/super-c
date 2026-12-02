@@ -48,8 +48,8 @@ pub(package) fn needs_lower(p: &Package, keeps: fn(Cpu, &Body, u32, Inst) bool) 
 
 /// Lower every `O_VOP` (and vector conversion) in `p` for which `keeps(cpu, b, i, t)` is false into
 /// scalar LIR instructions. Bodies without any unkept vector instruction are skipped without copying.
-pub(package) fn lower_package(p: &mut Package, has_fma: bool, keeps: fn(Cpu, &Body, u32, Inst) bool) {
-    let mut ls = Lowerer::new(has_fma);
+pub(package) fn lower_package(p: &mut Package, has_fma: bool, has_bitrev: bool, keeps: fn(Cpu, &Body, u32, Inst) bool) {
+    let mut ls = Lowerer::new(has_fma, has_bitrev);
     for bi in 0..p.bodies.len() {
         let cpu = p.cpu_of(&p.bodies[bi]);
         if !body_needs_lower(cpu, &p.bodies[bi], keeps) {
@@ -72,6 +72,7 @@ struct Lowerer {
     inl: u32,
     has_inl: bool,
     has_fma: bool,
+    has_bitrev: bool,
     ptr: u32,
     pt: u8,
 }
@@ -96,20 +97,8 @@ extend Lowerer as rb::Rebuilder {
 }
 
 extend Lowerer {
-    fn new(has_fma: bool) Lowerer {
-        return Lowerer {
-            ni: 0,
-            vals: Vector::<Value>::new(),
-            order: Vector::<u32>::new(),
-            rpo: Vector::<u32>::new(),
-            sc: rb::Scratch::new(),
-            loc: 0,
-            inl: 0,
-            has_inl: false,
-            has_fma: has_fma,
-            ptr: 8,
-            pt: T_I64,
-        };
+    const fn new(has_fma: bool, has_bitrev: bool) Lowerer {
+        return Lowerer { sc: rb::Scratch::new(), has_fma: has_fma, has_bitrev: has_bitrev, ptr: 8, pt: T_I64 };
     }
 
     fn compute_rpo(self: &mut Self, b: &Body) {
@@ -640,6 +629,22 @@ extend Lowerer {
             };
             return (self.bin(o, op, lt, 0, x, y), z0);
         }
+        if c == core::SIMD_BITREV && !self.has_bitrev {
+            let mut v = x;
+            let steps: [(u64, u64); 3] = [(1, 0x5555555555555555), (2, 0x3333333333333333), (4, 0x0F0F0F0F0F0F0F0F)];
+            for s in 0..3usize {
+                let (sh, mk) = steps[s];
+                let m = self.iconst(o, lt, trunc_bits(mk, lb));
+                let sv = self.iconst(o, lt, sh);
+                let hi = self.bin(o, O_AND, lt, 0, self.bin(o, O_LSHR, lt, 0, v, sv), m);
+                let lo = self.bin(o, O_SHL, lt, 0, self.bin(o, O_AND, lt, 0, v, m), sv);
+                v = self.bin(o, O_OR, lt, 0, hi, lo);
+            }
+            if lb > 8 {
+                v = self.un(o, O_BSWAP, lt, 0, v);
+            }
+            return (v, z0);
+        }
         if c == core::SIMD_WRAP_NEG || c == core::SIMD_CLZ || c == core::SIMD_CTZ || c == core::SIMD_POPCNT || c == core::SIMD_BITREV || c == core::SIMD_BSWAP {
             if c == core::SIMD_BSWAP && lb == 8 {
                 return (x, z0);
@@ -796,19 +801,15 @@ extend Lowerer {
         };
         let tie = self.sel(o, lt, a_neg, p0, p1);
         let ord = self.sel(o, lt, a_lt, p0, self.sel(o, lt, eq, tie, p1));
+        if nan {
+            return self.sel(o, lt, a_nan, a, self.sel(o, lt, b_nan, b, ord));
+        }
         let qa = if quiet {
-            self.bin(o, O_FADD, lt, 0, a, a)
+            let qb = ast::pick(lt == T_F64, 0x0008000000000000u64, 0x00400000u64);
+            self.un(o, O_BITCAST, lt, 0, self.bin(o, O_OR, it, 0, ab, self.iconst(o, it, qb)))
         } else {
             a
         };
-        if nan {
-            let qb = if quiet {
-                self.bin(o, O_FADD, lt, 0, b, b)
-            } else {
-                b
-            };
-            return self.sel(o, lt, a_nan, qa, self.sel(o, lt, b_nan, qb, ord));
-        }
         let r2 = self.sel(o, lt, a_nan, b, self.sel(o, lt, b_nan, a, ord));
         return self.sel(o, lt, self.and8(o, a_nan, b_nan), qa, r2);
     }

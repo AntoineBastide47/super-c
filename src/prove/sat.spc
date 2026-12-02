@@ -70,40 +70,8 @@ pub(package) struct Sat {
 }
 
 extend Sat {
-    pub(package) fn new() Sat {
-        return Sat {
-            cstart: Vector::<u32>::new(),
-            clen: Vector::<u32>::new(),
-            cid: Vector::<u32>::new(),
-            pool: Vector::<u32>::new(),
-            whead: Vector::<u32>::new(),
-            wlink: Vector::<u64>::new(),
-            val: Vector::<u8>::new(),
-            level: Vector::<u32>::new(),
-            reason: Vector::<u32>::new(),
-            tpos: Vector::<u32>::new(),
-            unit: Vector::<u32>::new(),
-            phase: Vector::<bool>::new(),
-            act: Vector::<u64>::new(),
-            inc: 1,
-            heap: Vector::<u32>::new(),
-            hpos: Vector::<u32>::new(),
-            cursor: 0,
-            lmark: Vector::<u32>::new(),
-            lstamp: 0,
-            trail: Vector::<u32>::new(),
-            lims: Vector::<u32>::new(),
-            qhead: 0,
-            seen: Vector::<bool>::new(),
-            learnt: Vector::<u32>::new(),
-            hints: Vector::<u64>::new(),
-            units: Vector::<u32>::new(),
-            touched: Vector::<u32>::new(),
-            mstack: Vector::<u32>::new(),
-            next_id: 1,
-            steps: 0,
-            proof: Vector::<u32>::new(),
-        };
+    pub(package) const fn new() Sat {
+        return Sat { inc: 1, next_id: 1 };
     }
 
     // Whether variable `v` is true in the model `solve` found.

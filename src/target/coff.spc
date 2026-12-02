@@ -490,12 +490,7 @@ pub(package) fn write(o: &ob::Obj, split: u8, out: &mut Vector<u8>) {
                 put_rel(out, (rl.off as u64 - pt.lo) as u32, symix[rl.sym as usize], ty);
             }
         } else if s.kind == CS_CALLS {
-            for c in 0..o.calls.len() {
-                let x = o.calls[c];
-                ob::w32(out, symix[x.from as usize]);
-                ob::w32(out, symix[x.to as usize]);
-                ob::w32(out, x.w);
-            }
+            ob::put_calls(out, &o.calls, &symix);
         } else if s.kind == CS_XDATA {
             let (f0, f1) = if s.q == ob::NONE32 {
                 (0usize, o.frames.len())

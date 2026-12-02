@@ -218,16 +218,7 @@ extend Obj {
     pub(package) fn new() Obj {
         let mut o = Obj {
             secs: Vector::<Section>::with_capacity(S_COUNT as usize),
-            syms: Vector::<OSym>::new(),
-            rels: Vector::<ORel>::new(),
-            frames: Vector::<OFrame>::new(),
-            cfi: Vector::<u8>::new(),
-            lines: Vector::<OLine>::new(),
-            funcs: Vector::<OFunc>::new(),
-            calls: Vector::<OCall>::new(),
             names: nm::Names::with_capacity(1 << 12, 1 << 8),
-            sym_of: Vector::<u32>::new(),
-            code_fill: 0,
         };
         for _ in 0..S_COUNT {
             o.secs.push(
@@ -547,4 +538,14 @@ pub(package) fn w32be(o: &mut Vector<u8>, v: u32) {
     o.push((v >> 16 & 0xFF) as u8);
     o.push((v >> 8 & 0xFF) as u8);
     o.push((v & 0xFF) as u8);
+}
+
+/// Append `calls` as 12-byte little-endian `(from, to, weight)` records mapped through `symix`.
+pub(package) fn put_calls(out: &mut Vector<u8>, calls: &Vector<OCall>, symix: &Vector<u32>) {
+    for c in 0..calls.len() {
+        let x = calls[c];
+        w32(out, symix[x.from as usize]);
+        w32(out, symix[x.to as usize]);
+        w32(out, x.w);
+    }
 }

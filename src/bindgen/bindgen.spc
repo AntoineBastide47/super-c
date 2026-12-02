@@ -3589,31 +3589,8 @@ extend Lexer {
 }
 
 extend Collected {
-    fn new() Collected {
-        return Collected {
-            aliases: Vector::<Alias>::new(),
-            fns: Vector::<FnDecl>::new(),
-            opaques: Vector::<String>::new(),
-            records: Vector::<Record>::new(),
-            enums: Vector::<EnumDef>::new(),
-            consts: Vector::<ConstDef>::new(),
-            globals: Vector::<ConstDef>::new(),
-            widths: Widths { short_b: 2, int_b: 4, long_b: 8, llong_b: 8, ptr_b: 8 },
-            cur_mine: false,
-            pending_agg: -1,
-            pending_is_enum: false,
-            saw_extern: false,
-            skipped: 0,
-            macros: Map::<String, u64>::new(),
-            statics: Set::<String>::new(),
-            alias_ix: Map::<String, u32>::new(),
-            opaque_set: Set::<String>::new(),
-            ms_bitfields: false,
-            all_protos: false,
-            protos: Vector::<FnDecl>::new(),
-            proto_ix: Map::<String, u32>::new(),
-            objs: Map::<String, String>::new(),
-        };
+    const fn new() Collected {
+        return Collected { widths: Widths { short_b: 2, int_b: 4, long_b: 8, llong_b: 8, ptr_b: 8 }, pending_agg: -1 };
     }
 
     const fn alias_of(self: &Collected, name: str) i32 {

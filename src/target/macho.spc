@@ -379,17 +379,9 @@ pub(package) fn write(o: &mut ob::Obj, out: &mut Vector<u8>) {
         symix[order[i] as usize] = i as u32;
     }
     if cg != ob::NOSEC {
-        let mut z = Vector::<u8>::with_capacity(12 * o.calls.len());
-        for c in 0..o.calls.len() {
-            let x = o.calls[c];
-            ob::w32(&mut z, symix[x.from as usize]);
-            ob::w32(&mut z, symix[x.to as usize]);
-            ob::w32(&mut z, x.w);
-        }
         let cb = o.secs.index_mut(cg as usize);
-        for j in 0..z.len() {
-            cb.bytes[j] = z[j];
-        }
+        cb.bytes.truncate(0);
+        ob::put_calls(&mut cb.bytes, &o.calls, &symix);
     }
     let reloc_start = data_start + filesz + 7 & ~7u64;
     relbytes.reserve_exact(8 * (o.rels.len() + tv_rel.len()));

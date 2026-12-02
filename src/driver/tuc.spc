@@ -261,20 +261,7 @@ fn cacheable(p: &loader::Package, gen_root: str) bool {
 /// The shapes of `p`'s modules (`Shapes`) for a cache in `gen_root`, none when the build keeps no cache
 /// there. `shapes_finish` gives the hashes.
 pub(package) fn shapes(p: &loader::Package, gen_root: str) Shapes {
-    let mut s = Shapes {
-        mh: Vector::<u64>::new(),
-        kh: Vector::<u64>::new(),
-        raw: Vector::<u64>::new(),
-        tok: Vector::<u64>::new(),
-        fns: Vector::<u64>::new(),
-        blk: Vector::<u64>::new(),
-        fo: Vector::<u32>::new(),
-        ceh: Vector::<u64>::new(),
-        beh: Map::<u64, u64>::new(),
-        itok: Vector::<u64>::new(),
-        htok: Vector::<u64>::new(),
-        cv: Map::<u32, u64>::new(),
-    };
+    let mut s = Shapes {};
     if !cacheable(p, gen_root) || stdlib::getenv("SC_NO_TU_CACHE") != null {
         return s;
     }
@@ -1351,29 +1338,7 @@ pub(package) fn tuc_setup(
     g: &ig::InstGraph,
     roots: &Vector<DefId>,
 ) Tuc {
-    let mut t = Tuc {
-        on: false,
-        hdr: 0,
-        keys: Vector::<u64>::new(),
-        raw: String::new(),
-        hit: Vector::<bool>::new(),
-        soff: Vector::<u64>::new(),
-        slen: Vector::<u64>::new(),
-        doff: Vector::<u64>::new(),
-        sh: sh,
-        hraw: String::new(),
-        hoff: Vector::<u64>::new(),
-        hlen: Vector::<u64>::new(),
-        hnat: Vector::<u64>::new(),
-        out: String::new(),
-        path: String::new(),
-        opt: String::new(),
-        tt: tt_new(),
-        xs: Vector::<u32>::new(),
-        sat: Vector::<u32>::new(),
-        items: Map::<u64, u32>::new(),
-        msurf: Map::<u64, u64>::new(),
-    };
+    let mut t = Tuc { sh: sh, tt: tt_new() };
     let n = p.modules.len();
     t.hit.resize_default(n);
     t.soff.resize_default(n);
@@ -1685,18 +1650,8 @@ const fn decl_kind(k: TypeKind) bool {
 }
 
 /// An empty type table.
-pub(package) fn tt_new() TtRec {
-    return TtRec {
-        memo: Map::<u64, u64>::new(),
-        tab: String::new(),
-        count: 0,
-        m: 0,
-        dmemo: Map::<u64, u32>::new(),
-        dt: String::new(),
-        dcount: 0,
-        lite: Vector::<u64>::new(),
-        kh: Vector::<u64>::new(),
-    };
+pub(package) const fn tt_new() TtRec {
+    return TtRec {};
 }
 
 /// Table index for `(am, at)`, appending the entry (children first) on first sight.

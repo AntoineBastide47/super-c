@@ -298,29 +298,12 @@ pub(package) fn link(o: &Opts, err: &mut String) bool {
         kind: o.kind,
         install: o.install.clone(),
         base: ast::pick(o.kind == K_EXE, EXE_BASE, 0u64),
-        files: Vector::<IFile>::new(),
-        paths: Vector::<String>::new(),
-        secs: Vector::<ISec>::new(),
-        syms: Vector::<ISym>::new(),
         st: lu::SymTab::<GSym>::new(),
         sn: nm::Names::with_capacity(1 << 10, 1 << 6),
-        libs: Vector::<Lib>::new(),
-        osecs: Vector::<OSec>::new(),
-        segs: Vector::<OSeg>::new(),
-        fixes: Vector::<Fix>::new(),
-        imps: Vector::<Imp>::new(),
-        got: Vector::<u32>::new(),
-        stubs: Vector::<u32>::new(),
-        unw: Vector::<Unw>::new(),
-        unw_enc: Vector::<u32>::new(),
         o_stubs: lu::NONE,
         o_got: lu::NONE,
         o_unwind: lu::NONE,
         o_common: lu::NONE,
-        tlv_start: 0,
-        tlv: false,
-        seq: Vector::<u32>::new(),
-        err: String::new(),
     };
     let mut blob = Vector::<u8>::new();
     let ok = run(&mut l, o, &mut blob);
@@ -1574,17 +1557,25 @@ fn code_order(l: &L, b: []u8) Vector<u32> {
     let mut g = lu::CallGraph::new(ns);
     for s in 0..ns {
         let sc = l.secs[s];
-        if sc.seg as i64 != dwarf || sc.sect as i64 != calls {
-            continue;
-        }
-        let f = l.files[sc.file as usize];
-        for e in 0..(sc.size / 12) as usize {
-            let at = sc.off + 12 * e;
-            let from = code_part(l, f.sym0 + lu::r32(b, at));
-            let to = code_part(l, f.sym0 + lu::r32(b, at + 4));
-            if from != lu::NONE && to != lu::NONE && text[from as usize] && text[to as usize] {
-                g.call(from, l.secs[from as usize].size, to, l.secs[to as usize].size, lu::r32(b, at + 8));
-            }
+        if sc.seg as i64 == dwarf && sc.sect as i64 == calls {
+            g.read_records(
+                b,
+                sc.off,
+                sc.size,
+                l.files[sc.file as usize].sym0,
+                &text,
+                |k: u32| {
+                    let sec = code_part(l, k);
+                    return (
+                        sec,
+                        if sec == lu::NONE {
+                            0u64
+                        } else {
+                            l.secs[sec as usize].size
+                        }
+                    );
+                },
+            );
         }
     }
     let mut placed = g.sections();

@@ -1848,31 +1848,8 @@ extend Body {
 
     /// A body without even the "no location" entry `new` makes: it allocates nothing, a placeholder until
     /// a body is moved in or built into it (`clear` then the tables).
-    pub(package) fn empty() Body {
-        return Body {
-            insts: Vector::<Inst>::new(),
-            locs: Vector::<u32>::new(),
-            blocks: Vector::<Block>::new(),
-            params: Vector::<u8>::new(),
-            pool: Vector::<u32>::new(),
-            words: Vector::<u64>::new(),
-            slots: Vector::<Slot>::new(),
-            syms: Vector::<u32>::new(),
-            msgs: Vector::<u32>::new(),
-            lines: Vector::<Loc>::new(),
-            inl: Vector::<u32>::new(),
-            sig: NONE,
-            refs: Vector::<u32>::new(),
-            owned: Vector::<u64>::new(),
-            bools: 0,
-            ranges: Vector::<u64>::new(),
-            fmath: 0,
-            scopes: Vector::<Scope>::new(),
-            ct: false,
-            cpu: Cpu::none(),
-            naked: false,
-            cur: 0,
-        };
+    pub(package) const fn empty() Body {
+        return Body { sig: NONE };
     }
 
     /// Empty the body for the next one, keeping every table's capacity.
@@ -2487,30 +2464,7 @@ extend Cpu as Copy {}
 extend Cpu {
     /// The facts of a body that compiles for the build's features.
     pub(package) const fn none() Cpu {
-        return Cpu {
-            own: false,
-            vector: 0,
-            vec_bits: 0,
-            vec_perm3: 0,
-            vec_mulw: 0,
-            vec_dot: 0,
-            vround: false,
-            popcnt: false,
-            sse41: false,
-            vtbl: false,
-            addsub: false,
-            lzcnt: false,
-            lse: false,
-            rcpc: false,
-            half: HALF_NONE,
-            fma: false,
-            cssc: false,
-            bmi1: false,
-            bmi2: false,
-            movbe: false,
-            relaxed: false,
-            vpred: false,
-        };
+        return Cpu { half: HALF_NONE };
     }
 
     /// The facts with a flag each as one word (`CPU_*`), for the text form.
@@ -2840,28 +2794,8 @@ pub(package) const HELD_NOINLINE: u8 = 64;
 pub(package) const HELD_INTERNAL: u8 = 128;
 
 extend Held {
-    pub(package) fn new() Held {
-        return Held {
-            body: NONE,
-            data: NONE,
-            bytes: 0,
-            relocs: 0,
-            data_end: 0,
-            bytes_end: 0,
-            relocs_end: 0,
-            syms: Vector::<u32>::new(),
-            flags: Vector::<u8>::new(),
-            fx: Vector::<u8>::new(),
-            wargs: Vector::<u64>::new(),
-            esc: Vector::<u64>::new(),
-            span_at: Vector::<u32>::new(),
-            spans: Vector::<u64>::new(),
-            at: Vector::<u32>::new(),
-            calls: Vector::<u32>::new(),
-            keys: Vector::<u128>::new(),
-            dsyms: Vector::<u32>::new(),
-            dalign: Map::<u32, u8>::new(),
-        };
+    pub(package) const fn new() Held {
+        return Held { body: NONE, data: NONE };
     }
 }
 
@@ -2894,99 +2828,30 @@ extend Package {
         return Package {
             ptr_bytes: ptr_bytes,
             vec_regs: 16,
-            vops: 0,
             vec_mulh: 7,
-            vec_accs: 0,
-            vec_homes: 0,
-            vec_homes_call: 0,
-            vec_temps: 0,
             vec_sat: 7,
             vec_absd: 7,
             vec_sumw: 0x8CE,
-            vec_ld3: 0,
             vfloat: true,
-            vround_away: false,
             mul_high: true,
             bswap: true,
             bitrev: true,
             vucmp: true,
             ccmp: true,
-            postinc: false,
-            store_pairs: false,
             fill_inline: true,
-            wide_ivs: false,
-            arg_copy: 0,
             ret_regs: 16,
             c_ret_regs: 16,
-            hfa_regs: false,
             apairs: true,
             sum_trees: true,
-            vec_reduce: 0,
-            pairs: false,
-            align_loops: false,
-            fit_lines: false,
-            mask_bits: false,
-            cmp_bits: false,
             lane_insert: true,
-            lane_mem: false,
             vminnum: VMIN_EXACT,
-            isa: "",
-            switch_tree: false,
             switch_tables: true,
-            pic: false,
-            no_plt: false,
-            debug: false,
-            comp_dir: String::new(),
-            omit_fp: false,
-            tail: false,
-            copy_flags: Vector::<u32>::new(),
-            dit: 0,
-            sve_byte: false,
             protect: PROTECT_NONE,
-            fmath: 0,
             vec_max: 16,
-            cpu: Cpu {
-                own: false,
-                vector: 16,
-                vec_bits: 0x0E0F07,
-                vec_perm3: 9,
-                vec_mulw: 0x0707,
-                vec_dot: 0,
-                vround: true,
-                popcnt: false,
-                sse41: false,
-                vtbl: false,
-                addsub: false,
-                lzcnt: false,
-                lse: false,
-                rcpc: false,
-                half: HALF_NONE,
-                fma: false,
-                cssc: false,
-                bmi1: false,
-                bmi2: false,
-                movbe: false,
-                relaxed: false,
-                vpred: false,
-            },
+            cpu: Cpu { vector: 16, vec_bits: 0x0E0F07, vec_perm3: 9, vec_mulw: 0x0707, vround: true },
             // Small: a parallel lowering makes a package per shard, and the tables grow geometrically.
             names: nm::Names::with_capacity(1 << 8, 1 << 4),
-            files: Vector::<u32>::new(),
-            syms: Vector::<Sym>::new(),
-            msgs: Vector::<u32>::new(),
-            data: Vector::<DataDef>::new(),
-            bytes: Vector::<u8>::new(),
-            relocs: Vector::<Reloc>::new(),
-            bodies: Vector::<Body>::new(),
-            decls: Vector::<Body>::new(),
             held: Held::new(),
-            dyn_used: Set::<u64>::new(),
-            dyn_own: Vector::<Vector<u64>>::new(),
-            dyn_tabs: Vector::<(u32, u64)>::new(),
-            spans: Vector::<u64>::new(),
-            file_of: Vector::<u32>::new(),
-            sym_of: Vector::<u32>::new(),
-            msg_of: Vector::<u32>::new(),
         };
     }
 

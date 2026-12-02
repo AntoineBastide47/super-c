@@ -92,19 +92,8 @@ extend CallLayout {
         return loc.kind == L_REG && loc.n == 1 && !self.parts[loc.p0 as usize].v && (clob >> self.parts[loc.p0 as usize].reg as u64 & 1) == 0;
     }
 
-    pub(package) fn new() CallLayout {
-        return CallLayout {
-            locs: Vector::<ALoc>::new(),
-            parts: Vector::<Part>::new(),
-            ret: none(),
-            stack_bytes: 0,
-            named_bytes: 0,
-            named_gp: 0,
-            named_vr: 0,
-            vr_used: 0,
-            unknown: false,
-            wide: 16,
-        };
+    pub(package) const fn new() CallLayout {
+        return CallLayout { ret: none(), wide: 16 };
     }
 }
 

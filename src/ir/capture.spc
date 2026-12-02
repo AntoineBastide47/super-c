@@ -61,18 +61,8 @@ struct Scan {
 }
 
 extend CaptureStore {
-    pub(package) fn new() CaptureStore {
-        return CaptureStore {
-            ix: Map::<u64, u64>::new(),
-            gix: Map::<u64, u64>::new(),
-            esc: Vector::<u64>::new(),
-            ret: Vector::<u64>::new(),
-            rlen: Vector::<u32>::new(),
-            grp: Vector::<u32>::new(),
-            src: Vector::<u32>::new(),
-            blk: Vector::<u32>::new(),
-            tgt: Vector::<u32>::new(),
-        };
+    pub(package) const fn new() CaptureStore {
+        return CaptureStore {};
     }
 
     // The entry call target `to` (`target`) runs, or IR_NONE: no kept body, or none known.

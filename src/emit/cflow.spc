@@ -117,40 +117,8 @@ extend CFlow {
     }
 
     /// A value with no blocks and no heap storage; `analyze` fills it.
-    pub(package) fn new_empty() CFlow {
-        return CFlow {
-            n: 0,
-            entry: 0,
-            thread: Vector::<u32>::new(),
-            reach: Vector::<bool>::new(),
-            rpo: Vector::<u32>::new(),
-            order: Vector::<u32>::new(),
-            preds: Vector::<u32>::new(),
-            pred_start: Vector::<u32>::new(),
-            pred_list: Vector::<u32>::new(),
-            idom: Vector::<u32>::new(),
-            tin: Vector::<u32>::new(),
-            tout: Vector::<u32>::new(),
-            ipdom: Vector::<u32>::new(),
-            is_header: Vector::<bool>::new(),
-            loop_follow: Vector::<u32>::new(),
-            loop_of: Vector::<u32>::new(),
-            loop_parent: Vector::<u32>::new(),
-            follow: Vector::<u32>::new(),
-            reducible: true,
-            s_sstart: Vector::<u32>::new(),
-            s_succ: Vector::<u32>::new(),
-            s_state: Vector::<u8>::new(),
-            s_stack: Vector::<u32>::new(),
-            s_kidx: Vector::<u32>::new(),
-            s_post: Vector::<u32>::new(),
-            s_cstart: Vector::<u32>::new(),
-            s_clist: Vector::<u32>::new(),
-            s_rrpo: Vector::<u32>::new(),
-            s_inloop: Vector::<bool>::new(),
-            s_members: Vector::<u32>::new(),
-            s_work: Vector::<u32>::new(),
-        };
+    pub(package) const fn new_empty() CFlow {
+        return CFlow { reducible: true };
     }
 
     /// Rebuild in place: every vector clears and refills, so a pooled CFlow analyzes function

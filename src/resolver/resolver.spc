@@ -177,31 +177,14 @@ const fn symbol_key(hash: u32, ns: u8) u64 {
 
 extend Resolver {
     /// A resolver over `ast` (mutated in place) with `package` (may be null) supplying imports.
-    pub(package) fn new<'a>(ast: &'a mut Ast, source: str<'a>, package: *const loader::Package) Resolver<'a> {
+    pub(package) const fn new<'a>(ast: &'a mut Ast, source: str<'a>, package: *const loader::Package) Resolver<'a> {
         return Resolver {
             ast: ast,
             source: source,
-            symbols: Vector::<Symbol>::new(),
-            symbol_previous: Vector::<u32>::new(),
-            scope_starts: Vector::<u32>::new(),
-            symbol_index: Map::<u64, u32>::new(),
             current_self: DefId { module: 0, node: NODE_NONE },
             cur_fn: NODE_NONE,
-            ghost: 0,
-            self_aliases: Vector::<NodeId>::new(),
-            self_aliases_start: 0,
-            closures: Vector::<ClosureScope>::new(),
-            cap_seen: Set::<u64>::new(),
-            ghost_decls: Set::<NodeId>::new(),
             package: package,
-            mod_names: Vector::<ModEntry>::new(),
-            mod_index: Map::<u32, u32>::new(),
-            glob_mids: Vector::<ModuleId>::new(),
             errors: diag::Errors::new(),
-            lint: false,
-            lint_decls: Vector::<NodeId>::new(),
-            bin_spine: Vector::<NodeId>::new(),
-            lt_owners: Vector::<NodeId>::new(),
         };
     }
 

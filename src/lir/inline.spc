@@ -491,29 +491,8 @@ struct Bases {
 extend Bases as Copy {}
 
 extend Inliner {
-    pub(package) fn new() Inliner {
-        return Inliner {
-            sites: Vector::<Site>::new(),
-            disp: Vector::<u64>::new(),
-            cmap: Vector::<u32>::new(),
-            cbmap: Vector::<u32>::new(),
-            done: Vector::<bool>::new(),
-            smap: Map::<u32, u32>::new(),
-            mmap: Map::<u32, u32>::new(),
-            csym: Vector::<u32>::new(),
-            cmsg: Vector::<u32>::new(),
-            seen: Vector::<bool>::new(),
-            der: Vector::<u32>::new(),
-            us: Vector::<Value>::new(),
-            work: Vector::<u32>::new(),
-            edges: Vector::<u32>::new(),
-            only: Vector::<bool>::new(),
-            spare: Body::empty(),
-            args: Vector::<Value>::new(),
-            ni: 0,
-            nb: 0,
-            np: 0,
-        };
+    pub(package) const fn new() Inliner {
+        return Inliner { spare: Body::empty() };
     }
 
     /// Inline into `c`, body `ci`, the calls of the bodies of a lower `level` whose inliner facts allow it

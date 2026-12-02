@@ -45,20 +45,8 @@ pub(package) fn build_cfg(b: &ir::CoreBody) Cfg {
 
 extend Cfg {
     /// A graph with no blocks and no heap storage; `build_into` fills it.
-    pub(package) fn empty() Cfg {
-        return Cfg {
-            nblocks: 0,
-            succ: Vector::<u32>::new(),
-            succ_start: Vector::<u32>::new(),
-            pred: Vector::<u32>::new(),
-            pred_start: Vector::<u32>::new(),
-            rpo: Vector::<u32>::new(),
-            rpo_pos: Vector::<u32>::new(),
-            acyclic: true,
-            s_cnt: Vector::<u32>::new(),
-            s_color: Vector::<u8>::new(),
-            s_stack: Vector::<u64>::new(),
-        };
+    pub(package) const fn empty() Cfg {
+        return Cfg { acyclic: true };
     }
 
     /// Heap bytes kept across bodies (capacity, not length).
@@ -485,22 +473,8 @@ pub(package) fn solve_moves(b: &ir::CoreBody, forest: &mp::MoveForest, f: &bf::B
 
 extend MoveFlow {
     /// A solution with no paths; `build_into` fills it.
-    pub(package) fn empty() MoveFlow {
-        return MoveFlow {
-            npaths: 0,
-            words: 0,
-            mi: Vector::<u64>::new(),
-            di: Vector::<u64>::new(),
-            mm: Vector::<u64>::new(),
-            errs: Vector::<MoveErr>::new(),
-            pushes: 0,
-            s_reached: Vector::<bool>::new(),
-            s_queue: Vector::<u32>::new(),
-            s_queued: Vector::<bool>::new(),
-            s_ctx: FlowCtx { mi: Vector::<u64>::new(), di: Vector::<u64>::new(), mm: Vector::<u64>::new() },
-            s_scratch: Vector::<u32>::new(),
-            s_sub: Vector::<u32>::new(),
-        };
+    pub(package) const fn empty() MoveFlow {
+        return MoveFlow {};
     }
 
     /// Heap bytes kept across bodies (capacity, not length).

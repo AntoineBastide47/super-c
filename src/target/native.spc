@@ -126,11 +126,11 @@ pub(package) fn needs_prepare(p: &Package, os: i32, isa: i32) bool {
 /// whose address it takes (`w64::thunks`). False, with the reason in `err`, when it cannot be.
 pub(package) fn prepare(p: &mut Package, os: i32, isa: i32, err: &mut String) bool {
     if wasm32(os, isa) {
-        vsc::lower_package(p, true, wgen::keeps_vop);
+        vsc::lower_package(p, true, false, wgen::keeps_vop);
     } else if apple_arm64(os, isa) || linux_arm64(os, isa) {
-        vsc::lower_package(p, true, gen::keeps_vop);
+        vsc::lower_package(p, true, true, gen::keeps_vop);
     } else if linux_x64(os, isa) || windows_x64(os, isa) {
-        vsc::lower_package(p, false, xgen::keeps_vop);
+        vsc::lower_package(p, false, false, xgen::keeps_vop);
     }
     if windows_x64(os, isa) {
         return w64::thunks(p, err);

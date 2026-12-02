@@ -689,40 +689,10 @@ extend InlineCtx {
     }
 
     pub(package) fn new(store: *const InlineStore) InlineCtx {
-        let off = stdlib::env_is("SC_INLINE", "0");
         return InlineCtx {
-            off: off,
-            deps_on: false,
-            deps: Vector::<u64>::new(),
-            only_fixed: false,
+            off: stdlib::env_is("SC_INLINE", "0"),
             stats_on: stdlib::getenv("SC_INLINE_STATS") != null,
             store: store,
-            xm_ix: Map::<u64, u64>::new(),
-            xm_keys: Vector::<u64>::new(),
-            xm_ko: Vector::<u32>::new(),
-            xm_tys: Vector::<u64>::new(),
-            xm_to: Vector::<u32>::new(),
-            xm_pfo: Vector::<u32>::new(),
-            xm_wf: Vector::<u8>::new(),
-            xm_pfs: Vector::<u8>::new(),
-            rl_ix: Map::<u64, u64>::new(),
-            rl: Vector::<CalleeInfo>::new(),
-            sc_blk_origin: Vector::<u32>::new(),
-            sc_origins: Vector::<Origin>::new(),
-            sc_binds: Vector::<GBind>::new(),
-            sc_tymap: Map::<u64, u64>::new(),
-            sc_pairs: Vector::<u64>::new(),
-            sc_tys: Vector::<u64>::new(),
-            sc_wire: Vector::<u8>::new(),
-            sc_probe: Vector::<TypeId>::new(),
-            sc_shape: Vector::<u64>::new(),
-            sc_live: Vector::<bool>::new(),
-            sc_stack: Vector::<u32>::new(),
-            sc_expo: Vector::<u32>::new(),
-            sc_writes: Writes { cnt: Vector::<u32>::new(), rv: Vector::<u32>::new() },
-            sc_oref: Vector::<u32>::new(),
-            sc_orph: Vector::<u32>::new(),
-            sc_pf: Vector::<u8>::new(),
         };
     }
 

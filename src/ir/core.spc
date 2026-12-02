@@ -1659,51 +1659,8 @@ extend CoreBody {
         }
     }
 
-    pub(package) fn new(owner: DefId, module: ModuleId) CoreBody {
-        return CoreBody {
-            owner: owner,
-            module: module,
-            args: 0,
-            returns: 0,
-            is_generic: false,
-            has_reflect: false,
-            has_lists: false,
-            has_unchecked: false,
-            has_zst_cond: false,
-            inst_ticks: false,
-            count_blocks: 0,
-            chunks: 0,
-            contract_blocks: 0,
-            contract_stmts: 0,
-            contract_locals: 0,
-            has_uninit_decl: false,
-            elaborated: false,
-            inline_size_ok: false,
-            locals: Vector::<LocalDecl>::new(),
-            blocks: Vector::<BasicBlock>::new(),
-            statements: Vector::<Statement>::new(),
-            places: Vector::<Place>::new(),
-            projections: Vector::<Projection>::new(),
-            operands: Vector::<Operand>::new(),
-            rvalues: Vector::<Rvalue>::new(),
-            constants: Vector::<Constant>::new(),
-            oper_pool: Vector::<OperandId>::new(),
-            dest_pool: Vector::<PlaceId>::new(),
-            switch_pool: Vector::<u64>::new(),
-            targ_pool: Vector::<TypeId>::new(),
-            user_moves: Vector::<u64>::new(),
-            asms: Vector::<AsmRec>::new(),
-            asm_spans: Vector::<tok::Span>::new(),
-            bytes: Vector::<u8>::new(),
-            simd_aux: Vector::<u32>::new(),
-            demands: Vector::<Terminator>::new(),
-            tail_jumps: Vector::<BlockId>::new(),
-            contracts: Vector::<ContractSite>::new(),
-            ranges: Vector::<RangeLoop>::new(),
-            quants: Vector::<QuantSite>::new(),
-            entry_ranges: Vector::<u64>::new(),
-            entry: 0,
-        };
+    pub(package) const fn new(owner: DefId, module: ModuleId) CoreBody {
+        return CoreBody { owner: owner, module: module };
     }
 
     /// Re-seed for a fresh body, keeping every pool's heap capacity so the next lowering refills

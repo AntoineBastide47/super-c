@@ -43,16 +43,8 @@ const fn elem_key(kind: u8, data: u32, sub: u32) u64 {
 
 extend MoveForest {
     /// A forest with no paths and no heap storage; `build_into` fills it.
-    pub(package) fn empty() MoveForest {
-        return MoveForest {
-            paths: Vector::<MovePath>::new(),
-            local_root: Vector::<u32>::new(),
-            place_path: Vector::<u32>::new(),
-            place_cut: Vector::<u32>::new(),
-            leaf: Vector::<u64>::new(),
-            parent: Vector::<u32>::new(),
-            covered: Vector::<u64>::new(),
-        };
+    pub(package) const fn empty() MoveForest {
+        return MoveForest {};
     }
 
     /// Forest for body `b`; every local gets a root even when no place mentions it.

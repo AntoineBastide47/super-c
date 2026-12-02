@@ -135,19 +135,8 @@ pub(package) struct Check {
 }
 
 extend Check {
-    pub(package) fn new() Check {
-        return Check {
-            taint: Vector::<bool>::new(),
-            own: Vector::<bool>::new(),
-            sp: Vector::<u64>::new(),
-            us: Vector::<Value>::new(),
-            rep: Vector::<Value>::new(),
-            fmod: Map::<u32, u32>::new(),
-            seen: Set::<u64>::new(),
-            errs: Vector::<diag::Errors>::new(),
-            errs_mod: Vector::<u32>::new(),
-            found: Vector::<u64>::new(),
-        };
+    pub(package) const fn new() Check {
+        return Check {};
     }
 
     const fn secret(self: &Self, n: usize, v: Value) bool {

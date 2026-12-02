@@ -631,12 +631,7 @@ pub(package) fn write(o: &ob::Obj, a64: bool, split: u8, out: &mut Vector<u8>) {
     }
     if cg {
         ob::pad(out, 64 + hdrs[cg_sec as usize].off);
-        for c in 0..o.calls.len() {
-            let x = o.calls[c];
-            ob::w32(out, symix[x.from as usize]);
-            ob::w32(out, symix[x.to as usize]);
-            ob::w32(out, x.w);
-        }
+        ob::put_calls(out, &o.calls, &symix);
     }
     let mut ri = rela0;
     for q in 0..np {

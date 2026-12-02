@@ -356,37 +356,10 @@ pub(package) fn link(o: &Opts, err: &mut String) bool {
     let mut l = L {
         a64: o.a64,
         page: ast::pick(o.a64, 0x10000u64, 0x1000u64),
-        files: Vector::<IFile>::new(),
-        paths: Vector::<String>::new(),
-        secs: Vector::<ISec>::new(),
-        syms: Vector::<ISym>::new(),
         st: lu::SymTab::<GSym>::new(),
         sn: nm::Names::with_capacity(1 << 10, 1 << 6),
-        libs: Vector::<Lib>::new(),
-        vers: Vector::<Ver>::new(),
-        osecs: Vector::<OSec>::new(),
-        got: Vector::<u32>::new(),
-        plt: Vector::<u32>::new(),
-        drels: Vector::<DRel>::new(),
-        dyns: Vector::<u32>::new(),
-        skip: Vector::<u64>::new(),
-        eh: Vector::<EhRec>::new(),
-        nfde: 0,
-        tls_start: 0,
-        tls_off: 0,
-        tls_file: 0,
-        tls_size: 0,
         tls_align: 1,
-        o: Vector::<u32>::new(),
-        start_at: 0,
-        nph: 0,
         shared: o.kind == K_SHARED,
-        lgot: Vector::<u32>::new(),
-        lgot_slot: Map::<u32, u32>::new(),
-        tls_keys: Vector::<u64>::new(),
-        tls_slot: Map::<u64, u32>::new(),
-        seq: Vector::<u32>::new(),
-        err: String::new(),
     };
     let mut blob = Vector::<u8>::new();
     let ok = run(&mut l, o, &mut blob);
@@ -1865,17 +1838,25 @@ fn code_order(l: &L, b: []u8) Vector<u32> {
     let mut g = lu::CallGraph::new(ns);
     for s in 0..ns {
         let sc = l.secs[s];
-        if sc.ty != SHT_PROGBITS || l.sn.spell(sc.name) != ob::CALLS_ELF {
-            continue;
-        }
-        let f = l.files[sc.file as usize];
-        for e in 0..(sc.size / 12) as usize {
-            let at = sc.off + 12 * e;
-            let from = def_section(l, f.sym0 + lu::r32(b, at));
-            let to = def_section(l, f.sym0 + lu::r32(b, at + 4));
-            if from != lu::NONE && to != lu::NONE && text[from as usize] && text[to as usize] {
-                g.call(from, l.secs[from as usize].size, to, l.secs[to as usize].size, lu::r32(b, at + 8));
-            }
+        if sc.ty == SHT_PROGBITS && l.sn.spell(sc.name) == ob::CALLS_ELF {
+            g.read_records(
+                b,
+                sc.off,
+                sc.size,
+                l.files[sc.file as usize].sym0,
+                &text,
+                |k: u32| {
+                    let sec = def_section(l, k);
+                    return (
+                        sec,
+                        if sec == lu::NONE {
+                            0u64
+                        } else {
+                            l.secs[sec as usize].size
+                        }
+                    );
+                },
+            );
         }
     }
     let ord = g.sections();

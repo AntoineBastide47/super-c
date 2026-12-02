@@ -242,16 +242,8 @@ const ENTRY_SIZE: u64 = 128;
 /// Link `o`. False with the reason in `err` when it fails.
 pub(package) fn link(o: &Opts, err: &mut String) bool {
     let mut l = L {
-        files: Vector::<IFile>::new(),
-        paths: Vector::<String>::new(),
-        secs: Vector::<ISec>::new(),
-        syms: Vector::<ISym>::new(),
         st: lu::SymTab::<GSym>::new(),
         sn: nm::Names::with_capacity(1 << 10, 1 << 6),
-        libs: Vector::<Lib>::new(),
-        osecs: Vector::<OSec>::new(),
-        imports: Vector::<u32>::new(),
-        relocs: Vector::<u32>::new(),
         o_text: lu::NONE,
         o_rdata: lu::NONE,
         o_data: lu::NONE,
@@ -259,25 +251,8 @@ pub(package) fn link(o: &Opts, err: &mut String) bool {
         o_idata: lu::NONE,
         o_tls: lu::NONE,
         o_pdata: lu::NONE,
-        entry_at: 0,
-        thunks_at: 0,
-        xdata_at: 0,
-        tlsdir_at: 0,
-        tls_index_at: 0,
-        xc_lo: 0,
-        xc_hi: 0,
-        xl_lo: 0,
-        xl_hi: 0,
-        tls_used: false,
-        tlsdir: false,
-        entry_pdata_at: 0,
         shared: o.shared,
         base: ast::pick(o.shared, DLL_BASE, EXE_BASE),
-        onexit_at: 0,
-        exports: Vector::<u32>::new(),
-        edata_at: 0,
-        edata_size: 0,
-        err: String::new(),
     };
     let mut blob = Vector::<u8>::new();
     let ok = run(&mut l, o, &mut blob);
@@ -1372,19 +1347,25 @@ fn code_rank(l: &L, b: []u8) Vector<u64> {
     let mut g = lu::CallGraph::new(ns);
     for s in 0..ns {
         let sc = l.secs[s];
-        if (sc.flags & SCN_LNK_REMOVE) == 0 || l.sn.spell(sc.name) != ob::CALLS_COFF {
-            continue;
-        }
-        let f = l.files[sc.file as usize];
-        for e in 0..(sc.size / 12) as usize {
-            let at = sc.off + 12 * e;
-            let kf = f.sym0 + lu::r32(b, at);
-            let kt = f.sym0 + lu::r32(b, at + 4);
-            let from = def_sec(l, kf, gof(l, kf));
-            let to = def_sec(l, kt, gof(l, kt));
-            if from != lu::NONE && to != lu::NONE && text[from as usize] && text[to as usize] {
-                g.call(from, l.secs[from as usize].size, to, l.secs[to as usize].size, lu::r32(b, at + 8));
-            }
+        if (sc.flags & SCN_LNK_REMOVE) != 0 && l.sn.spell(sc.name) == ob::CALLS_COFF {
+            g.read_records(
+                b,
+                sc.off,
+                sc.size,
+                l.files[sc.file as usize].sym0,
+                &text,
+                |k: u32| {
+                    let sec = def_sec(l, k, gof(l, k));
+                    return (
+                        sec,
+                        if sec == lu::NONE {
+                            0u64
+                        } else {
+                            l.secs[sec as usize].size
+                        }
+                    );
+                },
+            );
         }
     }
     let ord = g.sections();

@@ -1263,30 +1263,8 @@ pub(package) struct ReachScan {
 }
 
 extend ReachScan {
-    pub(package) fn new() ReachScan {
-        return ReachScan {
-            nb: 0,
-            nn: 0,
-            d_span: Vector::<u64>::new(),
-            d_node: Vector::<u32>::new(),
-            d_parent: Vector::<u32>::new(),
-            d_clo: Vector::<u8>::new(),
-            d_need: Vector::<u64>::new(),
-            r_decl: Vector::<u32>::new(),
-            r_tgt: Vector::<u64>::new(),
-            r_site: Vector::<u32>::new(),
-            r_chk: Vector::<u8>::new(),
-            s_bad: Vector::<u64>::new(),
-            s_par: Vector::<u8>::new(),
-            s_prop: Vector::<u32>::new(),
-            prop: Vector::<u16>::new(),
-            seeds: Vector::<u64>::new(),
-            esc: Vector::<u64>::new(),
-            c_row: Vector::<u64>::new(),
-            c_span: Vector::<u64>::new(),
-            c_tgt: Vector::<u64>::new(),
-            c_used: false,
-        };
+    pub(package) const fn new() ReachScan {
+        return ReachScan {};
     }
 
     /// Heap bytes held (capacity).
@@ -4710,29 +4688,7 @@ extend Package {
             // No coroutine runtime loaded: nothing can launch or accept a cancellation.
             return;
         }
-        let mut g = CoGraph {
-            start: Vector::<u32>::new(),
-            span: Vector::<u64>::new(),
-            parent: Vector::<u32>::new(),
-            lim: Vector::<u32>::new(),
-            dmod: Vector::<u32>::new(),
-            node: Vector::<u32>::new(),
-            closure: Vector::<u8>::new(),
-            need: Vector::<u64>::new(),
-            ix: Vector::<u32>::new(),
-            ix_start: Vector::<usize>::new(),
-            nb: Vector::<usize>::new(),
-            on: Vector::<u8>::new(),
-            marked: Vector::<u8>::new(),
-            queue: Vector::<u32>::new(),
-            spans: Vector::<Vector<u64>>::new(),
-            esc: Vector::<u32>::new(),
-            in_esc: Vector::<u8>::new(),
-            escaped: false,
-            stdm: Vector::<u8>::new(),
-            ureach: Vector::<u8>::new(),
-            inst: Vector::<Vector<u64>>::new(),
-        };
+        let mut g = CoGraph {};
         for m in 0..nm {
             let pth = self.modules.at(m).path.as_str();
             let mut sm: u8 = 0;

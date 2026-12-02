@@ -19,17 +19,8 @@ pub(package) struct Shape {
 }
 
 extend Shape {
-    pub(package) fn new() Shape {
-        return Shape {
-            rpo: Vector::<u32>::new(),
-            order: Vector::<u32>::new(),
-            idom: Vector::<u32>::new(),
-            fwd: Vector::<u32>::new(),
-            header: Vector::<bool>::new(),
-            kids_at: Vector::<u32>::new(),
-            kids: Vector::<u32>::new(),
-            succ: Vector::<u32>::new(),
-        };
+    pub(package) const fn new() Shape {
+        return Shape {};
     }
 
     /// Whether block `k` is a merge node: two or more forward in-edges.

@@ -160,32 +160,7 @@ struct L {
 
 /// Link `o`. False with the reason in `err` when it fails.
 pub(package) fn link(o: &Opts, err: &mut String) bool {
-    let mut l = L {
-        files: Vector::<IFile>::new(),
-        paths: Vector::<String>::new(),
-        secs: Vector::<ISec>::new(),
-        types: Vector::<Vector<u8>>::new(),
-        ftypes: Vector::<u32>::new(),
-        fimps: Vector::<IImp>::new(),
-        gimps: Vector::<u32>::new(),
-        timps: Vector::<u32>::new(),
-        funcs: Vector::<IFunc>::new(),
-        segs: Vector::<ISeg>::new(),
-        syms: Vector::<ISym>::new(),
-        st: lu::SymTab::<GSym>::new(),
-        oimps: Vector::<IImp>::new(),
-        table: Vector::<u32>::new(),
-        slot_of: Map::<u32, u32>::new(),
-        ctors: Vector::<u32>::new(),
-        inits: Vector::<(u32, u32)>::new(),
-        ctor_fn: lu::NONE,
-        ctor_ty: lu::NONE,
-        sp: 0,
-        heap_base: 0,
-        data_end: 0,
-        data_lo: 0,
-        err: String::new(),
-    };
+    let mut l = L { st: lu::SymTab::<GSym>::new(), ctor_fn: lu::NONE, ctor_ty: lu::NONE };
     let _ = l.st.names.intern("");
     let mut blob = Vector::<u8>::new();
     let ok = run(&mut l, o, &mut blob);

@@ -1138,38 +1138,8 @@ pub(package) fn parse_check<'a>(src: str, file: str, bootstrap: bool) (Option<Ma
 }
 
 extend Manifest {
-    fn new<'a>() Manifest<'a> {
-        return Manifest {
-            arch: unsafe shim::sc_host_arch(),
-            target: unsafe shim::sc_host_platform(),
-            toml: Vector::<toml::TomlItem>::new(),
-            bin: String::new(),
-            root: String::new(),
-            out_dir: String::new(),
-            test_dir: String::new(),
-            bench_dir: String::new(),
-            ldflags: Vector::<String>::new(),
-            ldlibs: Vector::<String>::new(),
-            jobs: 0,
-            ce_steps: 0,
-            ce_mem: 0,
-            prove_steps: 0,
-            default_profile: String::new(),
-            profiles: Vector::<Profile>::new(),
-            commands: Vector::<Command>::new(),
-            bins: Vector::<BinTarget>::new(),
-            lib_name: String::new(),
-            lib_root: String::new(),
-            lib_static: false,
-            lib_shared: false,
-            shards: Vector::<loader::ShardRule>::new(),
-            target_features: Vector::<String>::new(),
-            target_cpu: String::new(),
-            simd_width: 0,
-            simd_dispatch: String::new(),
-            src_id: 0,
-            mtime: 0,
-        };
+    const fn new<'a>() Manifest<'a> {
+        return Manifest { arch: unsafe shim::sc_host_arch(), target: unsafe shim::sc_host_platform() };
     }
 
     /// Index of the profile named `name`, or -1 when absent.

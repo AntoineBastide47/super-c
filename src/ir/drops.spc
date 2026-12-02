@@ -122,25 +122,8 @@ pub(package) struct ElabCtx {
 }
 
 extend ElabCtx {
-    pub(package) fn empty() ElabCtx {
-        return ElabCtx {
-            sched: Schedule { drops: Vector::<DropAt>::new(), moves: Vector::<MoveAt>::new() },
-            mi: Vector::<u64>::new(),
-            di: Vector::<u64>::new(),
-            mm: Vector::<u64>::new(),
-            scratch: Vector::<u32>::new(),
-            sub: Vector::<u32>::new(),
-            ins_cond_l: Vector::<u32>::new(),
-            ins_cond_f: Vector::<u32>::new(),
-            ins_clr_at: Vector::<u32>::new(),
-            ins_clr_fl: Vector::<u32>::new(),
-            ins_flag: Vector::<u32>::new(),
-            ins_off: Vector::<u32>::new(),
-            ins_idx: Vector::<u32>::new(),
-            ins_fill: Vector::<u32>::new(),
-            fdecls: Vector::<NodeId>::new(),
-            ftys: Vector::<TypeId>::new(),
-        };
+    pub(package) const fn empty() ElabCtx {
+        return ElabCtx {};
     }
 
     /// Heap bytes the context keeps across bodies (capacity, not length).

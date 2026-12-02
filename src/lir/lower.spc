@@ -294,96 +294,19 @@ extend Lower {
     pub(package) fn new(ptr_bytes: u32, wrap: bool) Lower {
         return Lower {
             pkg: Package::new(ptr_bytes),
-            fails: Vector::<LFail>::new(),
-            tests: Vector::<LTest>::new(),
-            pend: Vector::<u32>::new(),
-            pend_c: "",
-            pend_dyn: Vector::<u64>::new(),
-            pend_name: String::new(),
-            fails_seen: 0,
-            conly: Vector::<u32>::new(),
-            conly_why: Vector::<String>::new(),
-            ctfe: Vector::<CtfeRes>::new(),
             wrap: wrap,
-            strict: false,
-            counts: false,
-            prof: Map::<u64, Vector<u64>>::new(),
-            prof_bad: false,
             ctr: NONE,
-            nbodies: 0,
-            err: "",
             dump: stdlib::get_env("SC_LIR_DUMP").unwrap_or(String::new()),
-            dbg: false,
-            m: 0,
-            file: 0,
-            fids: Vector::<u32>::new(),
             b: Body::new(),
-            li: Vector::<LInfo>::new(),
             cc: LCaches::new(),
-            tg: Vector::<Map<u64, TyI>>::new(),
-            tg_ids: Map::<u64, Vector<u32>>::new(),
-            tg_envs: Vector::<Vector<mbe::MSub>>::new(),
-            tg_mac: Vector::<bool>::new(),
-            tg_gen: 0,
-            tg_mg: 0,
             tg_env: NONE,
-            attr_seen: Set::<u32>::new(),
-            fenum: EnumL { ok: false },
-            dropped: Vector::<bool>::new(),
-            lms: Vector::<lay::MemberAt>::new(),
-            bm: 0,
-            fl_depth: 0,
-            pmty: T_NONE,
-            psgn: false,
-            ind_m: 0,
             ind_t: TYPE_NONE,
-            binds: Vector::<mbe::MSub>::new(),
-            td: Tidy::new(),
-            lays: Map::<u64, u32>::new(),
-            var_ty: Vector::<u8>::new(),
             spc: NONE,
-            defs: Map::<u64, Value>::new(),
-            cv: Vector::<u64>::new(),
-            view: 0,
-            rpo: Vector::<u32>::new(),
-            idom: Vector::<u32>::new(),
-            hdr_before: Vector::<u32>::new(),
-            wpos: Vector::<Vector<u32>>::new(),
-            phis: Vector::<Phi>::new(),
-            phi_ops: Vector::<Value>::new(),
-            lblk: Vector::<u32>::new(),
-            npred: Vector::<u32>::new(),
-            preds: Vector::<u32>::new(),
-            sat: Vector::<u32>::new(),
-            sl: Vector::<u32>::new(),
-            hints: Vector::<u64>::new(),
-            edges: Vector::<DEdge>::new(),
-            cur: 0,
-            virt: 0,
-            panics: Map::<u64, u32>::new(),
-            pan_list: Vector::<u64>::new(),
-            pan_loc: Vector::<u32>::new(),
-            sym_map: Map::<u32, u32>::new(),
-            zeros: Map::<u32, Value>::new(),
-            loc: 0,
-            loc_m: 0,
             loc_line: NONE,
             ret_ptr: VNONE,
             env: VNONE,
-            noret: false,
-            scratch: Vector::<u32>::new(),
-            sbuf: String::new(),
-            escaped: Vector::<bool>::new(),
             fresh: NONE,
-            order: Vector::<u32>::new(),
-            opt: false,
-            ret_off: Vector::<u32>::new(),
-            str_len: 0,
             hint: TyI { cls: VC_ZST, mty: T_NONE, size: 0, align: 1 },
-            upack: Map::<u32, u64>::new(),
-            uoffs: Vector::<u32>::new(),
-            ls: LScratch::new(),
-            lent: false,
         };
     }
 
@@ -1623,33 +1546,8 @@ struct Parked {
 }
 
 extend LCaches {
-    pub(package) fn new() LCaches {
-        return LCaches {
-            tcache: Map::<u64, TyI>::new(),
-            fcache: Map::<u64, u64>::new(),
-            fpool: Vector::<FieldAt>::new(),
-            ecache: Map::<u64, EnumL>::new(),
-            lcache: Map::<u64, u64>::new(),
-            lpool: Vector::<(u32, u8)>::new(),
-            ocache: Map::<u64, u64>::new(),
-            opool: Vector::<u32>::new(),
-            zcache: Map::<u64, bool>::new(),
-            bcache: Map::<u64, u32>::new(),
-            parked: Parked {
-                b: Body::empty(),
-                td: Tidy::new(),
-                li: Vector::<LInfo>::new(),
-                phis: Vector::<Phi>::new(),
-                phi_ops: Vector::<Value>::new(),
-                defs: Map::<u64, Value>::new(),
-                panics: Map::<u64, u32>::new(),
-                sym_map: Map::<u32, u32>::new(),
-                lays: Map::<u64, u32>::new(),
-                zeros: Map::<u32, Value>::new(),
-                upack: Map::<u32, u64>::new(),
-                ls: LScratch::new(),
-            },
-        };
+    pub(package) const fn new() LCaches {
+        return LCaches { parked: Parked { b: Body::empty() } };
     }
 }
 
@@ -1723,33 +1621,8 @@ struct LScratch {
 }
 
 extend LScratch {
-    fn new() LScratch {
-        return LScratch {
-            lmap: Vector::<u32>::new(),
-            ct_args: Vector::<Value>::new(),
-            ct_tys: Vector::<u32>::new(),
-            ct_name: String::new(),
-            ct_all: Vector::<Value>::new(),
-            cf_post: Vector::<u32>::new(),
-            cf_stack: Vector::<u64>::new(),
-            cf_seen: Vector::<bool>::new(),
-            cf_pairs: Vector::<u64>::new(),
-            rp_work: Vector::<u32>::new(),
-            rp_seen: Vector::<bool>::new(),
-            sh_out: Vector::<u32>::new(),
-            sh_scratch: ShareScratch::new(),
-            en_ptys: Vector::<u32>::new(),
-            en_etys: Vector::<u8>::new(),
-            en_pl: Vector::<u32>::new(),
-            en_tys: Vector::<TypeId>::new(),
-            fi_pidx: Vector::<u32>::new(),
-            fi_byblk: Vector::<u64>::new(),
-            fi_args: Vector::<Value>::new(),
-            bi_mem: Vector::<bool>::new(),
-            lo_leaves: Vector::<(u32, u8)>::new(),
-            fls: Vector::<Vector<FieldAt>>::new(),
-            ag_ord: Vector::<u64>::new(),
-        };
+    const fn new() LScratch {
+        return LScratch {};
     }
 }
 
@@ -1769,18 +1642,8 @@ struct ShareScratch {
 }
 
 extend ShareScratch {
-    fn new() ShareScratch {
-        return ShareScratch {
-            ci: Vector::<u32>::new(),
-            seen: Vector::<u8>::new(),
-            cands: Vector::<u32>::new(),
-            live_in: Vector::<u64>::new(),
-            keep: Vector::<u64>::new(),
-            born: Vector::<u64>::new(),
-            conf: Vector::<u64>::new(),
-            heads: Vector::<u32>::new(),
-            members: Vector::<u64>::new(),
-        };
+    const fn new() ShareScratch {
+        return ShareScratch {};
     }
 }
 
@@ -11181,38 +11044,8 @@ struct Tidy {
 }
 
 extend Tidy {
-    fn new() Tidy {
-        return Tidy {
-            bmap: Vector::<u32>::new(),
-            fwd: Vector::<u32>::new(),
-            jp: Vector::<u32>::new(),
-            psub: Vector::<Value>::new(),
-            puse: Vector::<u32>::new(),
-            hoisted: Vector::<bool>::new(),
-            consts: Vector::<u32>::new(),
-            ckey: Map::<u64, u32>::new(),
-            imap: Vector::<u32>::new(),
-            pmap: Vector::<u32>::new(),
-            work: Vector::<u32>::new(),
-            uses: Vector::<Value>::new(),
-            done: Vector::<bool>::new(),
-            insts: Vector::<Inst>::new(),
-            locs: Vector::<u32>::new(),
-            params: Vector::<u8>::new(),
-            blocks: Vector::<Block>::new(),
-            kill: Vector::<bool>::new(),
-            smap: Vector::<u32>::new(),
-            srep: Vector::<u32>::new(),
-            snuse: Vector::<u32>::new(),
-            uat: Vector::<u32>::new(),
-            ul: Vector::<Value>::new(),
-            sseen: Vector::<u32>::new(),
-            sblk: Vector::<u32>::new(),
-            sfirst: Vector::<u32>::new(),
-            slast: Vector::<u32>::new(),
-            slastb: Vector::<u32>::new(),
-            sesc: Vector::<bool>::new(),
-        };
+    const fn new() Tidy {
+        return Tidy {};
     }
 }
 

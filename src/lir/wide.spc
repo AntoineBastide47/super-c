@@ -87,25 +87,8 @@ extend Wide as rb::Rebuilder {
 }
 
 extend Wide {
-    pub(package) fn new() Wide {
-        return Wide {
-            ni: 0,
-            rb: 0,
-            val: Vector::<Value>::new(),
-            at: Vector::<u32>::new(),
-            parts: Vector::<Value>::new(),
-            slot: Vector::<u32>::new(),
-            mask: Vector::<u32>::new(),
-            tmp: Vector::<Value>::new(),
-            pj: NONE,
-            accs: 0,
-            seen: Vector::<Value>::new(),
-            mk: Vector::<Value>::new(),
-            sat: Vector::<u32>::new(),
-            sblk: Vector::<u32>::new(),
-            sparts: Vector::<Value>::new(),
-            blk: 0,
-        };
+    pub(package) const fn new() Wide {
+        return Wide { pj: NONE };
     }
 
     /// Split the vectors of `b` wider than `rb` bytes, which holds one (`has_wide`) and is not naked,

@@ -44,23 +44,9 @@ extend<'a> Parser<'a> {
     fn new(text: str<'a>) Parser<'a> {
         return Parser {
             text: text,
-            at: 0,
-            line_start: 0,
-            line_end: 0,
-            line_no: 0,
-            why: "",
             pkg: Package::new(8),
             body: Body::new(),
             sym: NONE,
-            file: 0,
-            vmap: Vector::<u32>::new(),
-            fixes: Vector::<Fix>::new(),
-            sfixes: Vector::<u32>::new(),
-            smap: Vector::<Scope>::new(),
-            ord: 0,
-            lays: Vector::<u32>::new(),
-            words: Vector::<u32>::new(),
-            parts: Vector::<str<'a>>::new(),
             ops: op_names(),
             vops: vop_names(),
         };

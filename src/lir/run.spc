@@ -872,7 +872,7 @@ extend Run {
     }
 
     // Body `j`'s result `c` from the earlier build's entry (`cached`), in place of its job's.
-    fn install(self: &Self, j: u32, c: Cached) {
+    const fn install(self: &Self, j: u32, c: Cached) {
         let mut x = c;
         // Through references: the body before the passes and the empty final form go.
         *unsafe &mut *((*self.bodies.get()).as_mut_ptr() + j as usize) = replace(&mut x.main, Body::empty());

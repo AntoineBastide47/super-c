@@ -96,19 +96,7 @@ pub(package) struct WObj {
 
 extend WObj {
     pub(package) fn new() WObj {
-        return WObj {
-            names: nm::Names::with_capacity(1 << 10, 1 << 6),
-            syms: Vector::<WSym>::new(),
-            types: Vector::<Vector<u8>>::new(),
-            funcs: Vector::<WFunc>::new(),
-            segs: Vector::<WSeg>::new(),
-            simd: false,
-            bulk: false,
-            debug: false,
-            files: Vector::<String>::new(),
-            comp_dir: String::new(),
-            sym_of: Vector::<u32>::new(),
-        };
+        return WObj { names: nm::Names::with_capacity(1 << 10, 1 << 6) };
     }
 
     /// The symbol named `s` of kind `kind`, added undefined on first use.

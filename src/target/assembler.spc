@@ -202,31 +202,8 @@ struct Seh {
 }
 
 extend Asm {
-    pub(package) fn new(isa: u8, fmt: u8) Asm {
-        return Asm {
-            isa: isa,
-            fmt: fmt,
-            err: String::new(),
-            sec: ob::S_TEXT,
-            labels: Vector::<Label>::new(),
-            refs: Vector::<Ref>::new(),
-            globals: Vector::<String>::new(),
-            hidden: Vector::<String>::new(),
-            alts: Vector::<String>::new(),
-            funcs: Vector::<String>::new(),
-            cfi: Cfi { open: false, sec: 0, start: 0, last: 0, cfa: 0, at: 0, stack: Vector::<i64>::new() },
-            seh: Seh {
-                open: false,
-                sec: 0,
-                start: 0,
-                prolog: 0,
-                frame: 0,
-                codes: Vector::<u8>::new(),
-                groups: Vector::<u32>::new(),
-            },
-            stmt: 0,
-            line: 0,
-        };
+    pub(package) const fn new(isa: u8, fmt: u8) Asm {
+        return Asm { isa: isa, fmt: fmt, sec: ob::S_TEXT };
     }
 
     fn fail(self: &mut Self, what: str) bool {

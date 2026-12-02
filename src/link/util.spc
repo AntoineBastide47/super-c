@@ -954,6 +954,27 @@ extend CallGraph {
         self.cs.push(OrderCall { from: self.node[from as usize], to: self.node[to as usize], w: w });
     }
 
+    /// Decode 12-byte `OCall` records at `b[off..off+size]` (symbol base `sym0`), resolving each symbol to
+    /// `(section, size)` with `resolve` (`NONE` for none) and recording calls between `text` sections.
+    pub(package) fn read_records<F: fn(u32) (u32, u64)>(
+        self: &mut Self,
+        b: []u8,
+        off: usize,
+        size: u64,
+        sym0: u32,
+        text: &Vector<bool>,
+        resolve: F,
+    ) {
+        for e in 0..(size / 12) as usize {
+            let at = off + 12 * e;
+            let (from, fs) = resolve(sym0 + r32(b, at));
+            let (to, ts) = resolve(sym0 + r32(b, at + 4));
+            if from != NONE && to != NONE && text[from as usize] && text[to as usize] {
+                self.call(from, fs, to, ts, r32(b, at + 8));
+            }
+        }
+    }
+
     /// Whether a record names input section `s`.
     pub(package) const fn named(self: &Self, s: usize) bool {
         return self.node[s] != ob::NONE32;

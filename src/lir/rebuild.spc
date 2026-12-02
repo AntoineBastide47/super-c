@@ -11,8 +11,8 @@ pub(package) struct Scratch {
 }
 
 extend Scratch {
-    pub(package) fn new() Scratch {
-        return Scratch { types: Vector::<u8>::new(), args: Vector::<Value>::new(), edges: Vector::<u32>::new() };
+    pub(package) const fn new() Scratch {
+        return Scratch {};
     }
 }
 

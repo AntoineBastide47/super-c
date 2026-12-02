@@ -130,56 +130,8 @@ pub(package) struct Slp {
 }
 
 extend Slp {
-    pub(package) fn new() Slp {
-        return Slp {
-            ptr: 8,
-            vb: VBYTES,
-            late_terms: false,
-            pairs: false,
-            red_step: 0,
-            packs: Vector::<Pack>::new(),
-            lv: Vector::<Value>::new(),
-            tmp: Vector::<Value>::new(),
-            opened: Vector::<bool>::new(),
-            open: Vector::<Value>::new(),
-            iown: Vector::<u32>::new(),
-            pown: Vector::<u32>::new(),
-            iblk: Vector::<u32>::new(),
-            pblk: Vector::<u32>::new(),
-            acls: Vector::<u8>::new(),
-            aobj: Vector::<u32>::new(),
-            scoped: 0,
-            wants: false,
-            paid: 0,
-            in_at: Vector::<u32>::new(),
-            ins: Vector::<u32>::new(),
-            insrc: Vector::<u32>::new(),
-            cur: Vector::<u32>::new(),
-            eargs: Vector::<(u32, u32, u32)>::new(),
-            esrc: Vector::<u32>::new(),
-            eown: Vector::<(u32, u32, u32)>::new(),
-            stores: Vector::<u32>::new(),
-            groups: Vector::<(u32, u32)>::new(),
-            reds: Vector::<(u32, u32, u32)>::new(),
-            bvs: Vector::<(u32, u32)>::new(),
-            ins_a: Vector::<u32>::new(),
-            rpk: Vector::<u32>::new(),
-            rrest: Vector::<(u32, u32)>::new(),
-            rterm: Vector::<Value>::new(),
-            uses: Vector::<u32>::new(),
-            inuse: Vector::<u32>::new(),
-            kept: Vector::<bool>::new(),
-            wgt: Vector::<u64>::new(),
-            assoc: false,
-            hfa: false,
-            sclaim: Vector::<bool>::new(),
-            extr: Vector::<Value>::new(),
-            edges: Vector::<u32>::new(),
-            fixed: Vector::<bool>::new(),
-            pre: Vector::<u64>::new(),
-            tail: Vector::<u64>::new(),
-            blk: Vector::<u32>::new(),
-        };
+    pub(package) const fn new() Slp {
+        return Slp { ptr: 8, vb: VBYTES };
     }
 
     /// The packs of body `b` (`ptr` its pointer size, `vb` the bytes of the widest vector, `w` per block the

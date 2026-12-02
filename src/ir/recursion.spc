@@ -458,17 +458,8 @@ const fn earlier(a: Point, b: Point) bool {
 }
 
 extend Recur {
-    fn new() Recur {
-        return Recur {
-            members: Vector::<Member>::new(),
-            ix: Map::<u64, u32>::new(),
-            edges: Vector::<u32>::new(),
-            comp_members: Vector::<u32>::new(),
-            comp_start: Vector::<u32>::new(),
-            seen: Vector::<bool>::new(),
-            work: Vector::<u64>::new(),
-            waits: Vector::<Wait>::new(),
-        };
+    const fn new() Recur {
+        return Recur {};
     }
 
     // Every function and method with a summary in a reported module, in module and summary order.

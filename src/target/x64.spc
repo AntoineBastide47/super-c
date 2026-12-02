@@ -161,21 +161,8 @@ struct Relax {
 }
 
 extend Relax {
-    fn new() Relax {
-        return Relax {
-            hs: Vector::<u32>::new(),
-            al: Vector::<bool>::new(),
-            bound: Vector::<u32>::new(),
-            op: Vector::<u32>::new(),
-            to: Vector::<u32>::new(),
-            jcc: Vector::<bool>::new(),
-            pre: Vector::<bool>::new(),
-            save: Vector::<u32>::new(),
-            cut: Vector::<u32>::new(),
-            pad_at: Vector::<u32>::new(),
-            nb: Vector::<u8>::new(),
-            tos: Vector::<u32>::new(),
-        };
+    const fn new() Relax {
+        return Relax {};
     }
 
     fn clear(self: &mut Self) {

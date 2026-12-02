@@ -1,6 +1,7 @@
 // The native backend: LIR text compiles to an object, which links with a C driver and runs, on the host
 // and for wasm32 (with a wasi-sdk in WASI_SDK_PATH and wasmtime on the PATH, as the wasm lane has).
 import lir::ir as *;
+import lir::eval as leval;
 import lir::parse as lparse;
 import lir::verify as verify;
 import target::native as nat;
@@ -28949,4 +28950,100 @@ int main(void) {
 }
 )";
     assert_eq(run_native(&lir, drv), 0);
+}
+
+// Scalar vector lowering (`vscalar`): `reverse_bits` compiles and matches the LIR model across targets
+// without `O_BITREV` (x86-64, wasm32), and `minimum`/`maximum` keep signaling NaN bits unquieted while
+// `min.num` quiets two NaNs.
+@test
+fn scalar_lowered_bitrev_and_fminmax_match_on_every_target() {
+    let lir = M"(lir ptr 8
+sym @check fn global
+fn @check
+  sig () -> i64
+  slot s0 size 16 align 4
+  slot s1 size 16 align 4
+  slot s2 size 16 align 4
+b0:
+  v0 = slotaddr s0
+  v1 = slotaddr s1
+  v2 = slotaddr s2
+  v3 = wconst.v2i64 0x0123456789abcdef, 0x80ff7f0100000001
+  store v3, v0 align 4
+  v4 = load.v8i8 v0 align 4
+  v5 = vop.reverse_bits.v8i8 (v4)
+  store v5, v2 align 4
+  v6 = load.i64 v2 align 3
+  v7 = load.v4i16 v0 align 4
+  v8 = vop.reverse_bits.v4i16 (v7)
+  store v8, v2 align 4
+  v9 = load.i64 v2 align 3
+  v10 = load.v2i32 v0 align 4
+  v11 = vop.reverse_bits.v2i32 (v10)
+  store v11, v2 align 4
+  v12 = load.i64 v2 align 3
+  v13 = vop.reverse_bits.v2i64 (v3)
+  store v13, v2 align 4
+  v14 = load.i64 v2 align 3
+  v15 = load.i64 v2+8 align 3
+  v16 = wconst.v4f32 0xffa0000080000000, 0x3f8000007fc00001
+  v17 = wconst.v4f32 0x0000000000000000, 0xffa00000ffa00000
+  v18 = vop.minimum.v4f32 (v16, v17)
+  store v18, v0 align 4
+  v19 = vop.maximum.v4f32 (v16, v17)
+  store v19, v1 align 4
+  v20 = vop.min.num.v4f32 (v16, v17)
+  store v20, v2 align 4
+  v21 = load.i64 v0 align 3
+  v22 = load.i64 v0+8 align 3
+  v23 = load.i64 v1 align 3
+  v24 = load.i64 v1+8 align 3
+  v25 = load.i64 v2 align 3
+  v26 = load.i64 v2+8 align 3
+  v27 = xor.i64 v6, v9
+  v28 = xor.i64 v27, v12
+  v29 = xor.i64 v28, v14
+  v30 = xor.i64 v29, v15
+  v31 = xor.i64 v30, v21
+  v32 = xor.i64 v31, v22
+  v33 = xor.i64 v32, v23
+  v34 = xor.i64 v33, v24
+  v35 = xor.i64 v34, v25
+  v36 = xor.i64 v35, v26
+  ret v36
+)";
+    let mut err = String::new();
+    let parsed = lparse::parse(lir, &mut err);
+    assert(parsed.is_some(), err.as_str());
+    let base = parsed.unwrap();
+    let mut e0 = leval::Eval::new(&base);
+    let o0 = e0.run(base.find_symbol("check"), []);
+    assert_eq(o0.kind, leval::EV_OK);
+    let targets: [(str, str, u32); 4] = [
+        ("linux", "x86_64", 8),
+        ("windows", "x86_64", 8),
+        ("macos", "aarch64", 8),
+        ("wasm", "wasm32", 4),
+    ];
+    for t in targets {
+        let (os_s, isa_s, ptr_b) = t;
+        let os = tgt::axis_index(os_s, false);
+        let isa = tgt::axis_index(isa_s, true);
+        let text = if ptr_b == 4 {
+            format("lir ptr 4\n{}", lir.slice(10, lir.len()))
+        } else {
+            String::from_str(lir)
+        };
+        let mut perr = String::new();
+        let mut p = lparse::parse(&text, &mut perr).unwrap();
+        assert(nat::prepare(&mut p, os, isa, &mut perr), perr.as_str());
+        let mut v = verify::Verifier::new();
+        assert(v.check(&p, "check", &p.bodies[0]), v.err.as_str());
+        let mut e = leval::Eval::new(&p);
+        let o = e.run(p.find_symbol("check"), []);
+        assert_eq(o.kind, leval::EV_OK);
+        assert_eq(o.value, o0.value);
+        let mut obj = Vector::<u8>::new();
+        assert(object_of(&text, os, isa, 0, &mut obj), os_s);
+    }
 }
