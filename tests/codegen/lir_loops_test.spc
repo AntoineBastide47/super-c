@@ -1573,7 +1573,7 @@ b6:
 )";
     let (b, a) = optimized(src, VERSION);
     let t = text_of(&a, "sum");
-    assert(count(&t, "sub.i8") == 1 && count(&t, "panic") == 1 && t.contains("iconst.i8 -5"), t.as_str());
+    assert(count(&t, "sub.i8 v2,") == 1 && count(&t, "panic") == 1 && t.contains("iconst.i8 -5"), t.as_str());
     let fits: [[u64; 3]; 4] = [[40, 60, 50], [100, 30, 30], [0, 9, 0], [251, 251, 251]];
     for k in 0..4usize {
         let args: []u64 = [unsafe fits[k][0], unsafe fits[k][1], unsafe fits[k][2]];
@@ -18597,8 +18597,24 @@ b3:
         // What the guard takes off `len` (`v2`): nothing (`st`), the test's offset (`near`: not the
         // check's, `v5`), the check's offset (`far`), the check's less the test's (`ahead`: 4, `v4`).
         let t = text_of(&a, names[k]);
-        assert(t.contains("sub.i64 v2, v5") == (k == 2), t.as_str());
-        assert(t.contains("sub.i64 v2, v4") == (k == 3), t.as_str());
+        let cs: [str; 2] = ["7", "4"];
+        let ks: [usize; 2] = [2, 3];
+        for j in 0..2usize {
+            let pat = format(" = iconst.i64 {}\n", cs[j]);
+            let ts = t.as_str();
+            let pos = ts.find(&pat);
+            let mut found = false;
+            if pos >= 0 {
+                let e = pos as usize;
+                let mut s = e;
+                while s > 0 && ts[s - 1] != b'\n' && ts[s - 1] != b' ' {
+                    s -= 1;
+                }
+                let sub = format("sub.i64 v2, {}", ts.slice(s, e));
+                found = t.contains(&sub);
+            }
+            assert(found == (k == ks[j]), t.as_str());
+        }
         for n in [0u64, 3, 4, 7, 8, 13, 16, 40] {
             for len in [0u64, 3, 4, 7, 8, 11, 12, 16, 40, 43, 44, 64] {
                 let args: []u64 = [n, len];

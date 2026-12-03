@@ -371,6 +371,7 @@ pub(package) struct Live {
     wpos: Vector<u32>, // per block parameter, the last layout position of a block whose edge writes it, NONE: none
     wn: Vector<u32>, // per block parameter, how many edges write it
     pub(package) flag_of: Vector<u32>, // per instruction, the value index of its flag, NONE when none is used
+    pub(package) flag_inst: Vector<u32>, // per used flag (index - nv), the instruction that defines it
     /// The edges whose moves the generator places in a stub past the last block (`late_edges`): source
     /// block << 32 | edge.
     pub(package) late: Vector<u64>,
@@ -389,7 +390,7 @@ pub(package) struct Live {
     /// Per instruction, the value it is a view of (`FOLD_VIEW`; no view itself), else VNONE; empty when no
     /// instruction is one. A view has the value index of that value (`vix`).
     pub(package) view: Vector<Value>,
-    /// Per instruction, whether a zero extension is a view of it; empty when of none.
+    /// Per value index, whether a zero extension is a view of it; empty when of none.
     pub(package) wide: Vector<bool>,
     pub(package) sunk: Vector<bool>, // per instruction, a store computes it after its address (`FOLD_SINK`)
     pub(package) carry: Vector<u8>, // per instruction, its CARRY_* part of a `FOLD_ADC` sum
@@ -545,6 +546,7 @@ pub(package) struct Live {
     lbest: Vector<bool>,
     sul: Vector<u32>,
     hq: Vector<u64>,
+    cs_defer: Vector<u32>, // `assign`: unplaced candidates that a fresh callee-saved pair may hold together
     // `assign`: per value, the weight that orders it: its own (`wt`); a block parameter's is no less than
     // that of the step that replaces it after a call. Per layout position, the blocks with a call before.
     kw: Vector<u64>,
@@ -630,6 +632,9 @@ extend Live {
         }
         if v as usize < self.view.len() && self.view[v as usize] != VNONE {
             let r = self.view[v as usize];
+            if (r & VFLAG) != 0 {
+                return self.flag_of[(r & ~VFLAG) as usize];
+            }
             return ast::pick((r & VPARAM) != 0, b.insts.len() as u32 + (r & ~VPARAM), r);
         }
         return v;
@@ -1902,19 +1907,32 @@ extend Live {
                 }
             }
         }
-        // `FOLD_TRUNC`: a narrow truncation of a value that folds nothing, read by comparisons alone.
+        // `FOLD_TRUNC`: a narrow truncation of a value that folds nothing, read by comparisons alone; under
+        // `FOLD_TRUNC_ONCE`, also one whose readers zero-extend it (eliminating duplicate `uxtb`/`uxth`, and
+        // folding a single-use right shift into `ubfx` when `FOLD_UBFX` is set).
         if (self.fold_ops & FOLD_TRUNC) != 0 {
             fill(&mut self.cnd, ni, 0);
-            self.scan_ops([O_ICMP]);
+            fill(&mut self.andu, ni, 0);
+            self.scan_ops([O_ICMP, O_ZEXT]);
             for q in 0..self.scan.len() {
                 let i = self.scan[q] as usize;
                 let t = b.insts[i];
+                if t.op == O_ZEXT {
+                    if !is_vec(t.ty) && t.ty != T_I128 && is_inst(t.a) && b.insts[t.a as usize].op == O_TRUNC {
+                        self.andu[t.a as usize] += 1;
+                    }
+                    continue;
+                }
                 if t.op != O_ICMP {
                     continue;
                 }
+                let ucmp = t.aux <= C_NE || t.aux >= C_ULT && t.aux <= C_UGE;
                 for s in [t.a, t.b] {
                     if is_inst(s) && b.insts[s as usize].op == O_TRUNC {
                         self.cnd[s as usize] += 1;
+                        if ucmp {
+                            self.andu[s as usize] += 1;
+                        }
                     }
                 }
             }
@@ -1923,14 +1941,35 @@ extend Live {
                 let i = self.scan[q] as usize;
                 let t = b.insts[i];
                 let bits = type_bits(t.ty, 8);
-                if t.op == O_TRUNC && (bits == 8 || bits == 16) && (t.a & VFLAG) == 0 && is_int(b.type_of(t.a)) && b.type_of(
+                if t.op != O_TRUNC || bits != 8 && bits != 16 || (t.a & VFLAG) != 0 || !is_int(b.type_of(t.a)) || b.type_of(
                     t.a,
-                ) != T_I128 && self.count[i] != 0 && self.cnd[i] == self.count[i] && !self.pfold[i] && !(is_inst(t.a) && self.pfold[t.a as usize]) {
+                ) == T_I128 || self.count[i] == 0 || self.pfold[i] || is_inst(t.a) && self.pfold[t.a as usize] {
+                    continue;
+                }
+                let mut ubfx = false;
+                if (self.fold_ops & (FOLD_UBFX | FOLD_TRUNC_ONCE)) == (FOLD_UBFX | FOLD_TRUNC_ONCE) && self.andu[i] != 0 && is_inst(
+                    t.a,
+                ) && self.count[t.a as usize] == 1 {
+                    let s = b.insts[t.a as usize];
+                    let sbits = type_bits(s.ty, 8);
+                    let k = if s.op == O_LSHR && (sbits == 16 || sbits == 32 || sbits == 64) && !(is_inst(s.a) && self.pfold[s.a as usize]) {
+                        int_const(b, s.b)
+                    } else {
+                        u64::MAX
+                    };
+                    ubfx = k != u64::MAX && k > 0 && k + bits as u64 <= sbits as u64;
+                }
+                if ubfx {
+                    self.xtrunc[i] = true;
+                    self.pfold[t.a as usize] = true;
+                } else if self.cnd[i] == self.count[i] {
                     if self.count[i] == 1 || (self.fold_ops & FOLD_TRUNC_ONCE) == 0 {
                         self.pfold[i] = true;
                     } else {
                         self.xtrunc[i] = true;
                     }
+                } else if (self.fold_ops & FOLD_TRUNC_ONCE) != 0 && self.andu[i] >= 2 {
+                    self.xtrunc[i] = true;
                 }
             }
         }
@@ -2277,7 +2316,7 @@ extend Live {
             let t = b.insts[i];
             let copy = t.op == O_PTRADD && t.b == VNONE && t.c == 0;
             let zx = t.op == O_ZEXT;
-            if t.op != O_TRUNC && !free_conv(t.op) && !copy && !zx || t.a == VNONE || (t.a & VFLAG) != 0 || self.pfold[i] || self.xtrunc[i] || self.sunk[i] || self.carry[i] != CARRY_NONE {
+            if t.op != O_TRUNC && !free_conv(t.op) && !copy && !zx || t.a == VNONE || (t.a & VFLAG) != 0 && !zx || self.pfold[i] || self.xtrunc[i] || self.sunk[i] || self.carry[i] != CARRY_NONE {
                 continue;
             }
             let (fb, tb) = (word_bits(b.type_of(t.a)), word_bits(t.ty));
@@ -2324,7 +2363,7 @@ extend Live {
                 r = self.seen(r);
             }
             self.view[i] = r;
-            if r != VNONE && b.insts[i].op == O_ZEXT {
+            if r != VNONE && b.insts[i].op == O_ZEXT && (r & (VPARAM | VFLAG)) == 0 {
                 if self.wide.len() == 0 {
                     fill(&mut self.wide, ni, false);
                 }
@@ -2339,11 +2378,14 @@ extend Live {
     // and the count fit the type. A generator computes each over 32 bits or more from operands with zeros
     // there. `d`: the levels of operands left to follow.
     const fn zero_above(self: &Self, b: &Body, v: Value, d: u32) bool {
+        if (v & VFLAG) != 0 {
+            return true;
+        }
         if !is_inst(v) || self.sunk[v as usize] || self.carry[v as usize] != CARRY_NONE {
             return false;
         }
         let t = b.insts[v as usize];
-        if t.op == O_LOAD || t.op == O_ZEXT || t.op == O_ICMP || t.op == O_FCMP {
+        if t.op == O_LOAD || t.op == O_ZEXT || t.op == O_ICMP || t.op == O_FCMP || self.xtrunc[v as usize] {
             return true;
         }
         let bits = word_bits(t.ty);
@@ -2383,6 +2425,60 @@ extend Live {
             return self.zero_above(b, t.a, d - 1);
         }
         return shl_fits(b, t, k) && !self.sunk[t.a as usize] && self.carry[t.a as usize] == CARRY_NONE;
+    }
+
+    /// Whether every reachable incoming edge to non-entry block parameter `px` passes a value already
+    /// zero-extended above `px`'s bit width (`bits < 32`), or `px` itself.
+    pub(package) const fn param_zero_above(self: &Self, b: &Body, px: u32) bool {
+        let ni = b.insts.len() as u32;
+        if px < ni || px >= ni + b.params.len() as u32 {
+            return false;
+        }
+        let k = self.def_blk[px as usize];
+        if k == 0 || k == NONE {
+            return false;
+        }
+        let bits = word_bits(b.params[(px - ni) as usize]);
+        if bits == 0 || bits >= 32 {
+            return false;
+        }
+        let j = px - ni - b.blocks[k as usize].param_start;
+        let pv = VPARAM | px - ni;
+        let mut any = false;
+        for i in self.pat[k as usize]..self.pat[k as usize + 1] {
+            let p = self.preds[i as usize];
+            if self.pos[p as usize] == NONE {
+                continue;
+            }
+            let t = term(b, p);
+            for e in 0..edge_count(t) {
+                let ed = edge_of(b, t, e);
+                if b.edge_target(ed) != k || j >= b.edge_nargs(ed) {
+                    continue;
+                }
+                any = true;
+                let raw = b.edge_arg(ed, j);
+                let av = self.seen(raw);
+                if raw == pv || av == pv || (av & VFLAG) != 0 {
+                    continue;
+                }
+                let mut kv: u64 = 0;
+                if const_of(b, av, &mut kv) && kv >> bits as u64 == 0 {
+                    continue;
+                }
+                // Check `raw` directly; if `seen` looked through a `FOLD_VIEW` (`trunc` to narrow), only trust
+                // `zero_above(av)` when `av` is no wider than `bits` (otherwise `zero_above(av)` only proves
+                // zeros above `av`'s wider width, not above `bits`).
+                if self.zero_above(b, raw, ZERO_DEPTH) {
+                    continue;
+                }
+                let abits = word_bits(b.type_of(av));
+                if av == raw || abits == 0 || abits > bits || !self.zero_above(b, av, ZERO_DEPTH) {
+                    return false;
+                }
+            }
+        }
+        return any;
     }
 
     // `FOLD_XUSE`, after the other folds: `xuse` per extension, 1 while every use seen takes it extended,
@@ -2813,6 +2909,7 @@ extend Live {
     /// it is read (`remat_inst`), nor the result's address, whose stores the return's registers take.
     pub(package) fn lives_across(self: &mut Self, p: &Package, b: &Body, d: u32, i: u32) u32 {
         let ni = b.insts.len() as u32;
+        let nv = ni + b.params.len() as u32;
         let pd = self.pos[d as usize];
         let res = if (b.pool[b.sig as usize + 2] & AGG) != 0 {
             ni + b.blocks[0].param_start + b.pool[b.sig as usize]
@@ -2826,16 +2923,17 @@ extend Live {
                 continue;
             }
             let before = if k == d {
-                x >= ni || x < i
+                x >= ni && x < nv || x < i || x >= nv && (x - nv) as usize < self.flag_inst.len() && self.flag_inst[(x - nv) as usize] < i
             } else {
                 self.pos[k as usize] < pd
             };
-            let v = if x < ni {
-                x
-            } else {
-                VPARAM | x - ni
-            };
-            if before && (self.end[x as usize] > pd || self.end[x as usize] == pd && self.reads_after(b, d, i, v)) {
+            let v = self.val_of(b, x);
+            if v != VNONE && before && (self.end[x as usize] > pd || self.end[x as usize] == pd && self.reads_after(
+                b,
+                d,
+                i,
+                v,
+            )) {
                 n += 1;
             }
         }
@@ -3027,12 +3125,10 @@ extend Live {
         if p < lo || p > hi {
             return false;
         }
-        let ni = b.insts.len() as u32;
-        let v = if x < ni {
-            x
-        } else {
-            VPARAM | x - ni
-        };
+        let v = self.val_of(b, x);
+        if v == VNONE {
+            return false;
+        }
         let mut out = Vector::<bool>::new();
         self.live_into(b, v, d, lo, hi, &mut out);
         return out[(p - lo) as usize];
@@ -4178,8 +4274,29 @@ extend Live {
         self.past_ok = false;
         fill(&mut self.wpos, n, NONE);
         fill(&mut self.wn, n, 0);
+        self.flag_inst.truncate(0);
         for f in 0..nf as usize {
+            self.flag_inst.push(self.work[f]);
             self.def_blk[nv + f] = self.def_blk[self.work[f] as usize];
+        }
+        // A zero extension that is a view of an overflow flag requires the flag's stack home to store its
+        // full zero-extended 64-bit word (`Core::xty`), just as `views` marks instruction targets in `wide`.
+        if nf != 0 && self.view.len() == ni {
+            if self.wide.len() > ni {
+                self.wide.truncate(ni);
+            }
+            for k in 0..ni {
+                let r = self.view[k];
+                if r != VNONE && b.insts[k].op == O_ZEXT && (r & VFLAG) != 0 {
+                    let fx = self.flag_of[(r & ~VFLAG) as usize];
+                    if fx != NONE {
+                        if self.wide.len() < n {
+                            self.wide.resize_default(n);
+                        }
+                        self.wide[fx as usize] = true;
+                    }
+                }
+            }
         }
         for v in 0..n {
             if self.def_blk[v] != NONE && self.pos[self.def_blk[v] as usize] != NONE {
@@ -4327,18 +4444,25 @@ extend Live {
             self.freq[k as usize] = m;
             let tm = b.insts[(bk.start + bk.len - 1) as usize];
             b.succ_edges(tm, &mut self.fedges);
+            let (ns, ne) = self.loop_exit_counts(b, k, tm);
+            let h0 = self.inner[k as usize];
             let mut total: u64 = 0;
             for e in 0..self.fedges.len() {
-                total += self.edge_weight(tm, e, b.edge_target(self.fedges[e]));
+                total += self.loop_edge_weight(tm, e, b.edge_target(self.fedges[e]), h0, ns, ne);
             }
             for e in 0..self.fedges.len() {
                 let t = b.edge_target(self.fedges[e]);
                 if self.rpo[t as usize] == NONE || self.rpo[t as usize] <= r as u32 {
                     continue;
                 }
-                let mut share = m * self.edge_weight(tm, e, t) / total;
-                // Each loop the edge leaves: at most the nesting depth.
-                let mut h = self.inner[k as usize];
+                let mut share = m * self.loop_edge_weight(tm, e, t, h0, ns, ne) / total;
+                // Each loop the edge leaves: at most the nesting depth. When `ns != 0`, a non-rare edge
+                // leaving `h0` already carries the 1/FREQ_LOOP exit probability in its weight.
+                let mut h = if ns != 0 && !self.rare[t as usize] && !self.in_loop(h0, t) {
+                    self.parent[h0 as usize]
+                } else {
+                    h0
+                };
                 while h != NONE && !self.in_loop(h, t) {
                     share /= FREQ_LOOP;
                     h = self.parent[h as usize];
@@ -4348,6 +4472,48 @@ extend Live {
                 self.fmass[t as usize] += share.max((m != 0) as u64);
             }
         }
+    }
+
+    // For a loop block `k` without profile odds and with at most 32 outgoing edges, count non-rare edges
+    // staying in `k`'s innermost loop (`ns`) and leaving it (`ne`); `(0, 0)` unless both are non-zero.
+    const fn loop_exit_counts(self: &Self, b: &Body, k: u32, tm: Inst) (u64, u64) {
+        let h = self.inner[k as usize];
+        if h == NONE || tm.op == O_BR && tm.aux != 0 || self.fedges.len() > 32 {
+            return (0, 0);
+        }
+        let mut ns: u64 = 0;
+        let mut ne: u64 = 0;
+        for e in 0..self.fedges.len() {
+            let t = b.edge_target(self.fedges[e]);
+            if self.rare[t as usize] {
+                continue;
+            }
+            if self.in_loop(h, t) {
+                ns += 1;
+            } else {
+                ne += 1;
+            }
+        }
+        return if ns != 0 && ne != 0 {
+            (ns, ne)
+        } else {
+            (0, 0)
+        };
+    }
+
+    // Edge weight adjusted so a loop-exiting branch conserves loop-entry mass (`1/FREQ_LOOP` total exit
+    // probability across all non-rare exits, `(FREQ_LOOP - 1)/FREQ_LOOP` staying in the loop).
+    const fn loop_edge_weight(self: &Self, tm: Inst, e: usize, t: u32, h: u32, ns: u64, ne: u64) u64 {
+        if ns == 0 {
+            return self.edge_weight(tm, e, t);
+        }
+        if self.rare[t as usize] {
+            return ns * ne;
+        }
+        if self.in_loop(h, t) {
+            return FREQ_SPLIT * ne * (FREQ_LOOP - 1);
+        }
+        return FREQ_SPLIT * ns;
     }
 
     // The weight of successor `t` in its predecessor's split (`frequencies`, `after_edges`, `edge_freq`).
@@ -5291,11 +5457,13 @@ extend Live {
     fn edge_freq(self: &mut Self, b: &Body, p: u32, k: u32) u64 {
         let tm = term(b, p);
         b.succ_edges(tm, &mut self.fedges);
+        let (ns, ne) = self.loop_exit_counts(b, p, tm);
+        let h0 = self.inner[p as usize];
         let mut total: u64 = 0;
         let mut mine: u64 = 0;
         for e in 0..self.fedges.len() {
             let t = b.edge_target(self.fedges[e]);
-            let w = self.edge_weight(tm, e, t);
+            let w = self.loop_edge_weight(tm, e, t, h0, ns, ne);
             total += w;
             if t == k {
                 mine += w;
@@ -5303,7 +5471,11 @@ extend Live {
         }
         let mut f = self.freq[p as usize] * mine / total.max(1);
         // Each loop the edge leaves: at most the nesting depth.
-        let mut h = self.inner[p as usize];
+        let mut h = if ns != 0 && !self.rare[k as usize] && !self.in_loop(h0, k) {
+            self.parent[h0 as usize]
+        } else {
+            h0
+        };
         while h != NONE && !self.in_loop(h, k) {
             f /= FREQ_LOOP;
             h = self.parent[h as usize];
@@ -5541,6 +5713,7 @@ extend Live {
             }
         }
         let mut cused: u64 = 0;
+        self.cs_defer.truncate(0);
         // Whether a rare block's call saves the caller-saved homes around itself (`rare_cost`).
         let rares = self.rcall.len() != 0 && self.rat.len() == np + 1;
         for c in 0..self.cand.len() {
@@ -5668,6 +5841,8 @@ extend Live {
                     self.seg_put(b, caps, sets, x, dp, r);
                 } else if bound {
                     let _ = self.frame_put(b, w, caps, sets, x as u32, dp, st, own, pinm, keep, stay, whole, &mut cused);
+                } else if (all & cs & ~cused) != 0 {
+                    self.cs_defer.push(x as u32);
                 } else if !whole {
                     self.past_put(b, w, caps, sets, x as u32, dp, st, own, pinm, keep, stored, cused);
                 }
@@ -5734,7 +5909,242 @@ extend Live {
                 cused |= sets.saved(br);
                 self.seg_put(b, caps, sets, x, dp, br);
                 self.seg_mem[x] = true;
+            } else if (any & cs & ~cused) != 0 {
+                self.cs_defer.push(x as u32);
             } else {
+                self.past_put(b, w, caps, sets, x as u32, dp, st, own, pinm, keep, stored, cused);
+            }
+        }
+        // Collective callee-saved pair pass: open a fresh callee-saved register (or saved pair) when the
+        // deferred candidates that fit in it together save at least `save`; roll back and stop the file
+        // otherwise. Any candidate still unplaced falls back to `past_put`.
+        if self.cs_defer.len() != 0 {
+            // Order deferred candidates heaviest spill cost first (using non-rare loop/block floors so
+            // deep non-rare branches and loop spills are not starved by static branch-probability decay).
+            self.cand.truncate(0);
+            for di in 0..self.cs_defer.len() {
+                let dx = self.cs_defer[di] as usize;
+                let mut wgt = self.spill_wt(b, self.def_blk[dx]);
+                for u in self.su_at[dx]..self.su_at[dx + 1] {
+                    wgt += self.spill_wt(b, self.order[self.su[u as usize] as usize]);
+                }
+                self.cand.push(SEG_WT - wgt.min(SEG_WT) << 24 | (n - 1 - dx) as u64);
+            }
+            self.cand.sort();
+            for di in 0..self.cand.len() {
+                self.cs_defer[di] = (n - 1 - (self.cand[di] & 0xFFFFFF) as usize) as u32;
+            }
+            let files: [u64; 2] = [sets.xc, sets.vc];
+            for fi in 0..2usize {
+                let is_fp = fi == 1;
+                let mut avail = files[fi] & ~cused;
+                while avail != 0 {
+                    let mut any_left = false;
+                    for di in 0..self.cs_defer.len() {
+                        let dx = self.cs_defer[di] as usize;
+                        if !self.segd[dx] && (want[dx] & WANT_V) != 0 == is_fp {
+                            any_left = true;
+                            break;
+                        }
+                    }
+                    if !any_left {
+                        break;
+                    }
+                    let r0 = ast::pick(
+                        (avail & sets.first) != 0,
+                        (avail & sets.first).trailing_zeros() as u8,
+                        avail.trailing_zeros() as u8,
+                    );
+                    let pair = sets.saved(r0) & ~cused;
+                    avail &= ~pair;
+                    if pair == 0 {
+                        continue;
+                    }
+                    let seg0 = self.seg_x.len();
+                    let gpool0 = self.gpool.len();
+                    let mut pair_gain: u64 = 0;
+                    for di in 0..self.cs_defer.len() {
+                        let x = self.cs_defer[di] as usize;
+                        if self.segd[x] || (want[x] & WANT_V) != 0 != is_fp {
+                            continue;
+                        }
+                        let w = want[x];
+                        st += 1;
+                        let dp = self.pos[self.def_blk[x] as usize];
+                        self.spread(x, dp, st);
+                        let entry = x >= ni && x < nv && self.def_blk[x] == 0 && x - ni - e0 < arr.len();
+                        let part = x < self.part_in.len() && self.part_in[x] != REG_NONE;
+                        let own = if entry {
+                            arr[x - ni - e0]
+                        } else if part {
+                            1u64 << self.part_in[x] as u64
+                        } else {
+                            0
+                        };
+                        let nl = self.lblk.len();
+                        let mut all: u64 = pair;
+                        let mut any: u64 = 0;
+                        let bare = self.wt[x] + ast::pick(x >= ni, self.freq[self.def_blk[x] as usize], 0u64);
+                        let whole = (w & WANT_WHOLE) != 0 || x >= nv || x >= ni && agg_param(
+                            b,
+                            VPARAM | (x - ni) as u32,
+                        );
+                        let stored = !(entry && own == 0);
+                        let mut mem = ast::pick(stored, self.spill_wt(b, self.def_blk[x]), 0u64);
+                        for i in 0..nl {
+                            let q = self.lblk[i];
+                            self.lix[q as usize] = i as u32;
+                            let (lo, hi) = self.ends(b, x as u32, q, dp, st);
+                            self.llo[i] = lo;
+                            self.lhi[i] = hi;
+                            let a = self.room(b, w, sets, x as u32, q, dp, lo, hi, st, own, pinm, 0, false) & pair;
+                            self.lav[i] = a;
+                            all &= a;
+                            any |= a;
+                            self.lnow[i] = 0;
+                            if self.lrd[q as usize] == st {
+                                let loads = if q == dp {
+                                    x >= ni
+                                } else {
+                                    !(self.continues(b, q) && (self.lrd[q as usize - 1] == st || q - 1 == dp && x < ni))
+                                };
+                                if loads {
+                                    let bk = self.order[q as usize];
+                                    self.lnow[i] = self.freq[bk as usize];
+                                    mem += self.spill_wt(b, bk);
+                                }
+                            }
+                        }
+                        if all != 0 {
+                            self.hints(b, x as u32, dp, st, own);
+                            let r = self.pick(all, sets, cused | pair, true, pinm);
+                            let g = ast::pick(whole, bare.max(mem), mem);
+                            fill(&mut self.lbest, nl, true);
+                            self.seg_put(b, caps, sets, x, dp, r);
+                            pair_gain += g;
+                        } else if !whole && any != 0 {
+                            let mut bg: u64 = 0;
+                            let mut br = REG_NONE;
+                            let mut left = any;
+                            while left != 0 {
+                                let r = left.trailing_zeros() as u8;
+                                left &= ~(1u64 << r as u64);
+                                let g = self.spans(b, dp, st, r, false);
+                                if g > bg {
+                                    bg = g;
+                                    br = r;
+                                    let k = replace(&mut self.lkeep, Vector::<bool>::new());
+                                    self.lkeep = replace(&mut self.lbest, k);
+                                }
+                            }
+                            if br != REG_NONE {
+                                self.seg_put(b, caps, sets, x, dp, br);
+                                self.seg_mem[x] = true;
+                                pair_gain += bg;
+                            }
+                        }
+                    }
+                    if pair_gain >= self.save {
+                        cused |= pair;
+                    } else {
+                        for s in seg0..self.seg_x.len() {
+                            let sx = self.seg_x[s] as usize;
+                            for q in self.seg_a[s]..self.seg_b[s] + 1 {
+                                if !self.holds_at(s as u32, q) {
+                                    continue;
+                                }
+                                self.thru[q as usize] &= ~pair;
+                                self.bmask[q as usize] &= ~pair;
+                                self.part_any[q as usize] &= ~pair;
+                                for hp in 2 * self.base[q as usize]..2 * self.base[q as usize + 1] {
+                                    self.part[hp as usize] &= ~pair;
+                                }
+                                self.add_ok[q as usize] = self.addable(q, caps, sets);
+                            }
+                            if sx >= ni && sx < nv {
+                                let dps = self.pos[self.def_blk[sx] as usize];
+                                if self.holds_at(s as u32, dps) {
+                                    let kk = self.order[dps as usize];
+                                    for pi in self.pat[kk as usize]..self.pat[kk as usize + 1] {
+                                        let pp = self.pos[self.preds[pi as usize] as usize];
+                                        if pp != NONE {
+                                            self.part[2 * self.base[pp as usize + 1] as usize - 1] &= ~pair;
+                                            self.bmask[pp as usize] &= ~pair;
+                                            self.add_ok[pp as usize] = self.addable(pp, caps, sets);
+                                        }
+                                    }
+                                }
+                            }
+                            self.segd[sx] = false;
+                            self.seg_mem[sx] = false;
+                            self.vseg[sx] = NONE;
+                        }
+                        let mut pm = pair;
+                        while pm != 0 {
+                            let r = pm.trailing_zeros();
+                            pm &= pm - 1;
+                            self.rhead[r] = NONE;
+                        }
+                        self.seg_x.truncate(seg0);
+                        self.seg_a.truncate(seg0);
+                        self.seg_b.truncate(seg0);
+                        self.seg_r.truncate(seg0);
+                        self.seg_at.truncate(seg0);
+                        self.rnext.truncate(seg0);
+                        self.vnext.truncate(seg0);
+                        self.gpool.truncate(gpool0);
+                        break;
+                    }
+                }
+            }
+            for di in 0..self.cs_defer.len() {
+                let x = self.cs_defer[di] as usize;
+                if self.segd[x] {
+                    continue;
+                }
+                let w = want[x];
+                let whole = (w & WANT_WHOLE) != 0 || x >= nv || x >= ni && agg_param(b, VPARAM | (x - ni) as u32);
+                if whole {
+                    continue;
+                }
+                st += 1;
+                let dp = self.pos[self.def_blk[x] as usize];
+                self.spread(x, dp, st);
+                let entry = x >= ni && x < nv && self.def_blk[x] == 0 && x - ni - e0 < arr.len();
+                let part = x < self.part_in.len() && self.part_in[x] != REG_NONE;
+                let own = if entry {
+                    arr[x - ni - e0]
+                } else if part {
+                    1u64 << self.part_in[x] as u64
+                } else {
+                    0
+                };
+                let keep = if entry && x - ni - e0 < 64 && (quiet >> (x - ni - e0) as u64 & 1) != 0 && (own & own - 1) == 0 || part && (self.part_quiet & own) != 0 {
+                    own & sets.xa
+                } else {
+                    0
+                };
+                let stored = !(entry && own == 0);
+                let nl = self.lblk.len();
+                for i in 0..nl {
+                    let q = self.lblk[i];
+                    self.lix[q as usize] = i as u32;
+                    let (lo, hi) = self.ends(b, x as u32, q, dp, st);
+                    self.llo[i] = lo;
+                    self.lhi[i] = hi;
+                    self.lnow[i] = 0;
+                    if self.lrd[q as usize] == st {
+                        let loads = if q == dp {
+                            x >= ni
+                        } else {
+                            !(self.continues(b, q) && (self.lrd[q as usize - 1] == st || q - 1 == dp && x < ni))
+                        };
+                        if loads {
+                            self.lnow[i] = self.freq[self.order[q as usize] as usize];
+                        }
+                    }
+                }
+                self.hints(b, x as u32, dp, st, own);
                 self.past_put(b, w, caps, sets, x as u32, dp, st, own, pinm, keep, stored, cused);
             }
         }
@@ -5745,6 +6155,19 @@ extend Live {
             return;
         }
         self.seg_lists(b);
+    }
+
+    // Spill weight of one memory access in block `k` for collective callee-saved pair opening: rare and
+    // cold blocks keep their raw frequency; non-rare blocks have a floor (`FREQ_ENTRY / 8`, or
+    // `FREQ_ENTRY / 2` inside a loop) so deep non-rare branch chains in large functions do not lock out
+    // unused callee-saved pairs while 16+ spill ops or 4+ loop spills pile up.
+    const fn spill_wt(self: &Self, b: &Body, k: u32) u64 {
+        let f = self.freq[k as usize];
+        if self.rare[k as usize] || (b.blocks[k as usize].flags & BLOCK_COLD) != 0 {
+            return f;
+        }
+        let floor = ast::pick(self.inner[k as usize] != NONE, FREQ_ENTRY / 2, FREQ_ENTRY / 8);
+        return f.max(floor);
     }
 
     // The caller-saved registers candidate `x` may hold over all of its blocks (`lblk`, `llo`, `lhi`) when
@@ -6113,13 +6536,16 @@ extend Live {
         return NONE;
     }
 
-    // The value of value index `x` of `b`; VNONE for a flag.
-    const fn val_of(b: &Body, x: u32) Value {
+    /// The value of value index `x` of `b`; VNONE when out of range.
+    pub(package) const fn val_of(self: &Self, b: &Body, x: u32) Value {
         let ni = b.insts.len() as u32;
+        let nv = ni + b.params.len() as u32;
         return if x < ni {
             x
-        } else if x < ni + b.params.len() as u32 {
+        } else if x < nv {
             VPARAM | x - ni
+        } else if (x - nv) as usize < self.flag_inst.len() {
+            VFLAG | self.flag_inst[(x - nv) as usize]
         } else {
             VNONE
         };
@@ -6133,7 +6559,7 @@ extend Live {
     // writes over an operand (`two`), an operand a `two_op` may be written over; a call's argument the
     // generator writes its result over (`cover`), any of a call the generator makes.
     const fn over(self: &Self, b: &Body, x: u32, l: u32) bool {
-        let v = Live::val_of(b, x);
+        let v = self.val_of(b, x);
         if v == VNONE {
             return false;
         }
@@ -6216,10 +6642,13 @@ extend Live {
     // when it is live out of it, else to its last read: that read's result too, but one `over` permits.
     const fn ends(self: &Self, b: &Body, x: u32, q: u32, dp: u32, st: u32) (u32, u32) {
         let ni = b.insts.len() as u32;
+        let nv = ni + b.params.len() as u32;
         let bk = b.blocks[self.order[q as usize] as usize];
         let p0 = self.base[q as usize];
         let lo = if q == dp && x < ni {
             2 * (p0 + x - bk.start) + 1
+        } else if q == dp && x >= nv && (x - nv) as usize < self.flag_inst.len() {
+            2 * (p0 + self.flag_inst[(x - nv) as usize] - bk.start) + 1
         } else {
             2 * p0
         };
@@ -6417,7 +6846,7 @@ extend Live {
         // they hold `x`'s own value.
         let mut recv: u64 = 0;
         if hi >= p1 - 1 && (full_blk && (m & self.bmask[q as usize]) != 0 || (m & self.part[p1 as usize]) != 0) && self.lrd[q as usize] == st {
-            let v = Live::val_of(b, x);
+            let v = self.val_of(b, x);
             if v != VNONE && self.read_last(x, q) == b.blocks[k as usize].start + b.blocks[k as usize].len - 1 {
                 let t = term(b, k);
                 for e in 0..edge_count(t) {
@@ -6610,26 +7039,30 @@ extend Live {
     fn hints(self: &mut Self, b: &Body, x: u32, dp: u32, st: u32, own: u64) {
         self.hq.truncate(0);
         let ni = b.insts.len() as u32;
+        let nv = ni + b.params.len() as u32;
         let n = self.end.len() as u32;
-        let v = Live::val_of(b, x);
+        let v = self.val_of(b, x);
         if v == VNONE {
             return;
         }
+        // On a three-address target (`!two`), reusing an operand register (`over`) saves no move: give
+        // real move-saving hints a strict floor above `over`'s weight of 1.
+        let floor: u64 = ast::pick(self.two, 0u64, 4u64);
         if own != 0 && (own & own - 1) == 0 {
-            self.hint(own.trailing_zeros() as u8, FREQ_ENTRY);
+            self.hint(own.trailing_zeros() as u8, FREQ_ENTRY + floor);
         }
         // The register the generator reads it in (the result's).
         if self.rhint.len() == n as usize && self.rhint[x as usize] != REG_NONE {
-            self.hint(self.rhint[x as usize], self.freq[self.order[dp as usize] as usize] + 1);
+            self.hint(self.rhint[x as usize], self.freq[self.order[dp as usize] as usize] + 1 + floor);
         }
-        if x >= ni {
+        if x >= ni && x < nv {
             let k = self.order[dp as usize];
             let j = x - ni - b.blocks[k as usize].param_start;
             let ep = self.exit_partner(b, x);
             if ep != NONE {
                 let s = self.held(ep, self.pos[self.def_blk[ep as usize] as usize]);
                 if s != NONE {
-                    self.hint(self.seg_r[s as usize], self.freq[k as usize]);
+                    self.hint(self.seg_r[s as usize], self.freq[k as usize] + floor);
                 }
             }
             for i in self.pat[k as usize]..self.pat[k as usize + 1] {
@@ -6650,7 +7083,7 @@ extend Live {
                     }
                     // No edge runs more often than its target (an edge out of a loop runs less than
                     // `edge_freq` gives it).
-                    let f = self.edge_freq(b, p, k).min(self.freq[k as usize]);
+                    let f = self.edge_freq(b, p, k).min(self.freq[k as usize]) + floor;
                     let s = self.held(ax, pp);
                     if s != NONE {
                         self.hint(self.seg_r[s as usize], f);
@@ -6666,7 +7099,7 @@ extend Live {
                     }
                 }
             }
-        } else {
+        } else if x < ni {
             // Each operand it may write over: the instruction's own reads bound the walk.
             for u in self.ua[x as usize]..self.ua[x as usize] + self.un[x as usize] {
                 let ax = self.vix(b, self.uv[u as usize]);
@@ -6675,7 +7108,10 @@ extend Live {
                 }
                 let s = self.held(ax, dp);
                 if s != NONE && self.over(b, ax, x) {
-                    self.hint(self.seg_r[s as usize], self.freq[self.order[dp as usize] as usize]);
+                    self.hint(
+                        self.seg_r[s as usize],
+                        ast::pick(self.two, self.freq[self.order[dp as usize] as usize], 1u64),
+                    );
                 }
             }
         }
@@ -6696,7 +7132,7 @@ extend Live {
                         }
                         let s = self.held(y, self.pos[tk as usize]);
                         if s != NONE {
-                            let f = self.edge_freq(b, k, tk).min(self.freq[tk as usize]);
+                            let f = self.edge_freq(b, k, tk).min(self.freq[tk as usize]) + floor;
                             self.hint(self.seg_r[s as usize], f);
                         } else if self.vseg[y as usize] == NONE {
                             // That parameter has no register yet: the one a parameter of the signature that
@@ -6711,7 +7147,7 @@ extend Live {
             } else if self.lout[q as usize] != st {
                 let s = self.held(l, q);
                 if s != NONE && self.over(b, x, l) {
-                    self.hint(self.seg_r[s as usize], self.freq[k as usize]);
+                    self.hint(self.seg_r[s as usize], ast::pick(self.two, self.freq[k as usize], 1u64));
                 }
             }
         }
@@ -7949,7 +8385,7 @@ pub(package) const fn over_inst(b: &Body, t: Inst) bool {
 /// fused product and sum, a square root, a widening sum, a dot product.
 pub(package) const fn three_op(t: Inst) bool {
     let o = t.op;
-    let scalar = o >= O_ADD && o <= O_FNEG || o >= O_SEXT && o <= O_INTTOPTR || o == O_PTRADD || o == O_LOAD || o == O_SELECT;
+    let scalar = o >= O_ADD && o <= O_FNEG || o >= O_SEXT && o <= O_INTTOPTR || o >= O_ADDO && o <= O_MULO || o == O_PTRADD || o == O_LOAD || o == O_SELECT;
     let bits = o >= O_CLZ && o <= O_POPCNT || o == O_BSWAP || o == O_BITREV || o == O_MULHU || o == O_MULHS;
     return scalar || bits || o == O_VOP || o == O_FMA || o == O_FSQRT || o == O_SPLAT || o == O_VCMP || o == O_VSEL || o == O_VSUMW || o == O_VDOT;
 }

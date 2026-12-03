@@ -17,7 +17,7 @@ Inspect individual `.spc` files for pass-level details and constants.
 | `print.spc`, `parse.spc` | Round-trip LIR text printer and parser (print, parse, print is byte-identical) |
 | `eval.spc` | Byte-addressed LIR interpreter (`int_fold`, `int128_fold`, `float_op`, C heap/libm/crypto models); shared folding oracle with `opt.spc` |
 | `run.spc` | Parallel optimizer job graph (`Run`), dependency levels, `trim_tables` (dead dyn table words), `outline_cold`, `const_slots`, `zero_fill_bodies`, `profile_use` |
-| `opt.spc` | Single-body dominator-tree GVN, load/store forwarding, private-slot/TBAA/`@owned` alias classes, range/order/bounds-check coalescing, constant division, if-conversion, jump threading, dead store/alloc elimination |
+| `opt.spc` | Single-body dominator-tree GVN, load/store forwarding, join-block load carrying, cold-diamond load PRE, private-slot/TBAA/`@owned` alias classes, range/order/bounds-check coalescing, constant division, if-conversion, jump threading, dead store/alloc elimination |
 | `inline.spc` | LIR inliner (replaces Core IR inliner in optimizing native builds), level budgets (`SHRINK`/`SIZE`/`SPEED`/`FAST`), `slot_params`, dispatch-check stripping |
 | `promote.spc` | Scalar replacement and mem2reg of private slots (`Promoter`), slot copy merging |
 | `loops.spc` | Loop transforms: `final_values`, full/partial unrolling, loop vectorization (`vectorize`, masked SVE/predicated tails, lane-count reductions), bounds-check versioning, unswitching, rotation, `pointer_ivs`, `down_counts`, `wide_ivs` |
@@ -45,7 +45,7 @@ Inspect individual `.spc` files for pass-level details and constants.
 1. `estimate` (mark `BLOCK_COLD` / `BLOCK_UNLIKELY` rare paths).
 2. Inlining, `Opt::run`, `warm_copies` (second inlining of calls exposed in non-rare blocks), `direct_known` (devirtualized/constant-table calls).
 3. `return_slot`, `results_in_place` (call-slot copy elision), `tail_self`, `split_pairs`, `split_wide`.
-4. Loop rounds (`loops.spc`), rotation, second `split_wide` if needed, `slp`, `promote_places`, `dead_allocs`, `split_exits`, final `estimate`.
+4. Loop rounds (`loops.spc`), rotation, second `split_wide` if needed, `slp`, `promote_places`, `dead_allocs`, fallback `return_slot`, `split_exits`, final `estimate`.
 
 Bodies in modules with module-level assembly are `sealed` and inline only within their own
 module. Jobs read other jobs' outputs exclusively through `ocache::Reads` so the optimizer

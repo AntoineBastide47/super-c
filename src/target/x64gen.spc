@@ -1235,7 +1235,7 @@ extend Gen {
         let b = self.cr.b();
         let ni = b.insts.len() as u32;
         let va = self.cr.va[xa as usize];
-        if xa < ni || va.home != H_FIXED || va.reg != ra || self.cr.lv.uses[xa as usize] != 1 || self.cr.lv.end[xa as usize] != self.cr.pos {
+        if xa < ni || xa >= ni + b.params.len() as u32 || va.home != H_FIXED || va.reg != ra || self.cr.lv.uses[xa as usize] != 1 || self.cr.lv.end[xa as usize] != self.cr.pos {
             return false;
         }
         let k = self.cr.lv.def_blk[x as usize];
@@ -1496,7 +1496,7 @@ extend Gen {
         let r = va.reg;
         let ov = self.cr.owner[r as usize];
         if ov != x {
-            if ov == NONE || ov < ni {
+            if ov == NONE || ov < ni || ov >= ni + b.params.len() as u32 {
                 return NOREG;
             }
             let pv = VPARAM | ov - ni;
@@ -4283,6 +4283,7 @@ extend Gen {
         // address of a slot or of an aggregate parameter that arrives in registers that may outlive it.
         place::held_params(b, &self.cr.self_lay, &mut self.cr.pheld);
         self.cr.tail_ok = p.tail && self.cr.canary < 0 && !va && place::tail_candidate(b) && !lver::frame_escapes(
+            p,
             b,
             &self.cr.pheld,
         );
@@ -6100,6 +6101,7 @@ extend Gen {
                 // The plan's register for it, else a temporary.
                 let mut r = NOREG;
                 if self.cr.lv.seg_val(f) {
+                    self.cr.stepping = true;
                     r = self.seg_take(f);
                 }
                 if r == NOREG {

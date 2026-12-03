@@ -1934,11 +1934,7 @@ extend Core {
     }
 
     pub(package) const fn xval(self: &Self, x: u32) Value {
-        let ni = self.b().insts.len() as u32;
-        if x < ni {
-            return x;
-        }
-        return VPARAM | x - ni;
+        return self.lv.val_of(self.b(), x);
     }
 
     pub(package) const fn early(self: &Self, cur: u32, x: u32, r: u8) bool {
@@ -2190,11 +2186,18 @@ extend Core {
     pub(package) const fn crosses_in(self: &Self, x: u32, pre: []u32, pos: []u32) bool {
         let b = self.b();
         let ni = b.insts.len() as u32;
+        let nv = ni + b.params.len() as u32;
         let d = self.lv.def_blk[x as usize];
         let dp = self.lv.pos[d as usize];
         let e = self.lv.end[x as usize];
         let bk = b.blocks[d as usize];
-        let from = ast::pick(x < ni, x + 1, bk.start);
+        let from = if x < ni {
+            x + 1
+        } else if x >= nv && (x - nv) as usize < self.lv.flag_inst.len() {
+            self.lv.flag_inst[(x - nv) as usize] + 1
+        } else {
+            bk.start
+        };
         if e <= dp {
             return pre[self.lv.last[x as usize] as usize] > pre[from as usize];
         }
@@ -2349,12 +2352,16 @@ extend Core {
             for e in 0..edge_count(t) {
                 let ed = edge_of(b, t, e);
                 for j in 0..b.edge_nargs(ed) {
-                    let av = b.edge_arg(ed, j);
-                    if av == VNONE || (av & VFLAG) != 0 {
+                    let av = self.lv.arg(b, ed, j);
+                    if av == VNONE {
                         continue;
                     }
                     let a = self.vx(av);
-                    if self.want[a as usize] != 0 || self.lv.def_blk[a as usize] != k || late.len() != 0 && late[a as usize] {
+                    if a == NONE || self.want[a as usize] != 0 || self.lv.def_blk[a as usize] != k || late.len() != 0 && late[a as usize] {
+                        continue;
+                    }
+                    if (av & VFLAG) != 0 {
+                        self.want[a as usize] = lv::WANT_CALLEE | lv::WANT_SCRATCH | lv::WANT_WHOLE;
                         continue;
                     }
                     let ty = self.xty(a);
@@ -2540,13 +2547,32 @@ pub(package) const fn float_bits(lt: u8, k: u32) u64 {
     return fl::f64_bits(k as f64);
 }
 
+/// Whether function symbol `y` named `nm` uses the internal preserve-most calling convention: either
+/// marked `@cold`, or an internal std collection growth/rehash slow path (`__grow_for`, `__rehash_to`)
+/// which cannot be marked `@cold` without `estimate` marking warm `Vector::new(); v.push()` blocks rare.
+pub(package) const fn cold_abi(y: Sym, nm: str) bool {
+    return y.cold || nm.ends_with("__grow_for") || nm.ends_with("__rehash_to");
+}
+
+/// Whether package function symbol `s` with signature flags `sig_flags` uses the internal preserve-most
+/// calling convention: a `@cold` or growth slow-path function defined by the program, not C-reachable
+/// (`used`, `ext`, named section), not variadic, and not `main`. Standard C-ABI callers remain valid
+/// because preserve-most preserves a strict superset of the C ABI callee-saved registers.
+pub(package) const fn preserve_most(p: &Package, s: u32, sig_flags: u32) bool {
+    let y = p.syms[s as usize];
+    let nm = p.spell(y.name);
+    return y.kind == SK_FUNC && cold_abi(y, nm) && !y.ext && !y.used && y.sect == NONE && (sig_flags & SIG_VARIADIC) == 0 && p.defines(
+        s,
+    ) && nm != "main";
+}
+
 /// The text section of function symbol `ps` of `p`: its own section, `cold` for a cold function, else
 /// `S_TEXT`.
 pub(package) fn text_section(o: &mut ob::Obj, p: &Package, ps: Sym, cold: str) u8 {
     if ps.sect != NONE {
         return o.named(p.spell(ps.sect), true);
     }
-    if ps.cold {
+    if cold_abi(ps, p.spell(ps.name)) {
         return o.named(cold, true);
     }
     return ob::S_TEXT;
@@ -3266,6 +3292,7 @@ pub(package) fn settle<G: RegGen>(g: &mut G, i: u32) {
 pub(package) fn seg_block<G: RegGen>(g: &mut G, q: u32, k: u32) {
     g.cr_mut().seg_leave(q);
     let ni = g.cr_ref().b().insts.len() as u32;
+    let nv = ni + g.cr_ref().b().params.len() as u32;
     let a = g.cr_ref().lv.sin_at[q as usize];
     let e = g.cr_ref().lv.sin_at[q as usize + 1];
     for j in a..e {
@@ -3273,9 +3300,10 @@ pub(package) fn seg_block<G: RegGen>(g: &mut G, q: u32, k: u32) {
         let x = g.cr_ref().lv.seg_x[s as usize];
         let r = g.cr_ref().seg_reg[s as usize];
         let was = g.cr_ref().va[x as usize];
-        let own = x >= ni && g.cr_ref().lv.def_blk[x as usize] == k;
+        let is_param = x >= ni && x < nv;
+        let own = is_param && g.cr_ref().lv.def_blk[x as usize] == k;
         let t = g.cr_ref().xty(x);
-        if !g.cr_ref().seg_holds(s) && (x >= ni || g.cr_ref().lv.def_blk[x as usize] != k) {
+        if !g.cr_ref().seg_holds(s) && (is_param || g.cr_ref().lv.def_blk[x as usize] != k) {
             seg_bind(g, s);
             if own && was.home == H_ARG && was.reg == NOREG {
                 g.ld_frame_x(t, r, true, was.off);

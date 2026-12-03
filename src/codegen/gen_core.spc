@@ -1187,6 +1187,15 @@ pub(package) fn terminator<G: RegGen + Mover + NativeGen>(g: &mut G, i: u32, t: 
         return true;
     }
     if op == O_UNREACHABLE {
+        // A non-intrinsic call right before `unreachable` never returns: omit the dead trap instruction
+        // (`brk #1` / `ud2`); unwinders look up `LR - 1` / `RIP - 1`, which stays inside the call.
+        let bk = b.blocks[g.cr_ref().lv.def_blk[i as usize] as usize];
+        if i > bk.start {
+            let prev = b.insts[i as usize - 1];
+            if prev.op == O_CALL && g.cr_ref().intrinsic(prev.a).len() == 0 || prev.op == O_CALLIND {
+                return true;
+            }
+        }
         g.trap_x();
         return true;
     }
@@ -1616,6 +1625,21 @@ pub(package) fn call_collect_keep<G: RegGen + NativeGen>(
             crefmv.push(tpl_len == 0 && by_ref && cr.va[x as usize].reg != NOREG && n == 1);
         }
         resmv = nops > np && crefmv[np as usize];
+        // A by-reference argument handled in `call_reg_moves` (`crefmv[k]`, `n == 1`) is never read in
+        // `call_post_args`, so `late_away` need not relocate it out of argument registers.
+        for k in 0..np {
+            if crefmv[k as usize] {
+                let x = cr.vx(b.pool[(t.c + k) as usize]);
+                let mut w: usize = 0;
+                for q in 0..late.len() {
+                    if late[q] != x {
+                        late[w] = late[q];
+                        w += 1;
+                    }
+                }
+                late.truncate(w);
+            }
+        }
     } else if tpl_len == 0 && nops > np && cr.lay.ret.kind == ab::L_SRET {
         let x = cr.vx(b.pool[(t.c + np) as usize]);
         let mut n = (t.op == O_CALLIND && cr.vx(t.a) == x) as u32;
