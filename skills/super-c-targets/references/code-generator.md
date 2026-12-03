@@ -55,8 +55,9 @@ function. Never emit wrong machine code.
 - Disabled for bodies with stack canaries, slots aligned past 16 bytes, inline asm, return
   addresses, variadics, entry frame use, or arm64 PSTATE.DIT constant-time bodies.
 - Microsoft x64 forbids edges from framed blocks back to warm code (unwinder epilogue rule).
-- `@cold` functions emit into cold text sections; rare zero-result constant-argument calls
-  (such as panics) share object-local cold thunks (`const_call`).
+- `@cold` and growth slow-path (`place::cold_abi`: `__grow_for`, `__rehash_to`) functions emit
+  into cold text sections; rare zero-result constant-argument calls (such as panics) share
+  object-local cold thunks (`const_call`).
 
 ## Values, Views, and Target Folds
 
@@ -70,8 +71,11 @@ function. Never emit wrong machine code.
   the full value; `Core::narrow` disables `clean` shortcuts on narrower views; `Live::wide`
   values extend at definition and store 8 bytes wide.
 - **Inline block copies/fills (`mem_block`):** constant `memcpy`/`memset` up to 128 bytes
-  (`place::MEM_INLINE`) emit inline; overlapping copies (`memcpy.overlap`) load all chunks
-  before storing (never copy overlapping enum fields chunk by chunk).
+  (`place::MEM_INLINE`; 256 bytes on arm64 for `memset` and non-overlapping `memcpy`,
+  `A64_MEM_INLINE`) emit inline; overlapping copies (`memcpy.overlap`) load all chunks before
+  storing (never copy overlapping enum fields chunk by chunk). On arm64, warm variable-size
+  `memset`/`memcpy` emit inline NEON fast paths up to 512 bytes (64 bytes overlap-safe for
+  `memcpy.overlap`) before falling back to libc.
 - **Memory values without copies:** a slot's load keeps the slot's bytes, a last-use argument
   passes its own bytes, and a parameter or result can stay in the caller's memory.
 
@@ -105,6 +109,9 @@ Convention modules (`src/target/sysv.spc`, `win64.spc`, `aapcs64.spc`, `wasmabi.
 - Under Microsoft x64, internal Super-C functions not C-reachable (`@export`, `@used`, named
   section) use Super-C's 2-register convention for 9 to 16 byte integer/slice aggregates
   (`w64::classify`'s `sc`), with local C-ABI thunks (`w64::thunks`) when their address is taken.
+- On arm64, non-C-reachable `place::cold_abi` functions use an internal `preserve_most`
+  convention (`place::preserve_most`): the callee saves `x2..x15` and `q8..q29` (a superset of
+  AAPCS64, safe under indirect calls), avoiding caller spill stubs around cold calls.
 - `i128`/`u128` pass as C `__int128` (`abi::int128`, 16-byte aligned).
 - Never read a late call operand (indirect target, post-setup address) from an argument
   register written by argument moves (x86-64 excludes them via `late`; arm64 moves them via

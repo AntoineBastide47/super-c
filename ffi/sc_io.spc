@@ -736,6 +736,10 @@ pub unsafe fn sc_io_set(ptr: *mut void, fd: i32, want: i32, _known: i32) i32 {
     };
 }
 
+/// Drop any remembered backend state for `fd` after close(2): kqueue removes knotes on close itself.
+@platform(macos | ios)
+pub unsafe fn sc_io_forget(_ptr: *mut void, _fd: i32) {}
+
 /// Add the ONE-SHOT `want` bits to the interest in `fd`; `known` says the backend still holds a
 /// registration for `fd` (epoll keeps a fired one, disabled). 0 on success, 1 when the descriptor cannot
 /// be polled and is always ready, -1 with errno on failure. Callable from any thread.
@@ -794,6 +798,17 @@ pub unsafe fn sc_io_set(ptr: *mut void, fd: i32, want: i32, known: i32) i32 {
         m = m | now;
         kn = true;
     }
+}
+
+/// Clear the remembered interest mask for `fd` after close(2), so a new descriptor reusing the number
+/// does not inherit stale bits. Caller must exclude concurrent `sc_io_set` calls.
+@platform(linux | android)
+pub unsafe fn sc_io_forget(ptr: *mut void, fd: i32) {
+    if ptr == null || fd < 0 || fd as usize >= FD_CAP {
+        return;
+    }
+    let p = unsafe *(ptr as *const Poller);
+    unsafe atomic::store_u8(unsafe (p.want + fd as usize), 0, 4);
 }
 
 // The answer to a failed epoll_ctl: 1 for a descriptor epoll cannot watch (always ready), else -1.
@@ -989,6 +1004,10 @@ pub unsafe fn sc_io_free(_ptr: *mut void) {}
 pub unsafe fn sc_io_set(_ptr: *mut void, _fd: i32, _want: i32, _known: i32) i32 {
     return unsupported();
 }
+
+/// Nothing to forget on WASI.
+@platform(wasm)
+pub unsafe fn sc_io_forget(_ptr: *mut void, _fd: i32) {}
 
 /// Nothing to wake on WASI.
 @platform(wasm)
@@ -1275,6 +1294,30 @@ pub unsafe fn sc_io_set(ptr: *mut void, fd: i32, want: i32, _known: i32) i32 {
         }
     }
     return rc;
+}
+
+/// Drop any queued select() registrations for `fd` after close, so a new socket reusing the handle does
+/// not inherit stale interest.
+@platform(windows)
+pub unsafe fn sc_io_forget(ptr: *mut void, fd: i32) {
+    if ptr == null {
+        return;
+    }
+    let p = ptr as *mut WinPoller;
+    let s = sock_of(fd);
+    unsafe {
+        EnterCriticalSection(&mut (*p).lock);
+        let mut i: usize = 0;
+        while i < (*p).n {
+            if (*p).regs[i].s == s {
+                (*p).n = (*p).n - 1;
+                (*p).regs[i] = (*p).regs[(*p).n];
+            } else {
+                i = i + 1;
+            }
+        }
+        LeaveCriticalSection(&mut (*p).lock);
+    }
 }
 
 // select() fails the WHOLE call if any member of a set is not a socket, which happens when a socket is

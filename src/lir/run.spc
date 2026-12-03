@@ -478,7 +478,8 @@ extend Run {
             sc.o.forget();
             let _ = sc.o.run(p, b, true);
         }
-        if sc.o.return_slot(p, b) {
+        let returned = sc.o.return_slot(p, b);
+        if returned {
             let _ = sc.o.run(p, b, true);
         }
         // No walk follows: the rebuilt body is complete, and a walk after it made larger code.
@@ -634,6 +635,9 @@ extend Run {
         // pass; the run then folds the copy.
         let cloned = sc.o.clone_checks(p, b);
         if sc.o.dead_allocs(p, b) || placed || minmax || cloned {
+            let _ = sc.o.run(p, b, true);
+        }
+        if !returned && sc.o.return_slot(p, b) {
             let _ = sc.o.run(p, b, true);
         }
         // The loops' counted addresses as pointers their accesses step, on the loops' final shape.

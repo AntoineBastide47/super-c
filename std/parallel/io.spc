@@ -142,6 +142,12 @@ struct EvBuf {
     pub e: [i32; 3 * sc_io::EV_MAX as usize],
 }
 
+// Per-event pre-drain descriptor generations, parallel to `EvBuf`.
+@no_const
+struct GenBuf {
+    pub g: [u32; sc_io::EV_MAX as usize],
+}
+
 // Line-aligned (see `reactor_bytes`), with the fields workers write and the fields the reactor reads on
 // every event on separate lines: the command head takes a compare-and-swap from every worker that arms,
 // and must not invalidate the line the reactor finds its poller and table on.
@@ -586,7 +592,7 @@ fn drain_commands(r: *mut Reactor, b: &mut Batch) {
 
 // Deliver one event batch: wake the waiters of every ready direction, then re-arm what the backend let go
 // of while waiters remain (epoll disables a whole descriptor when either direction fires).
-fn process_events(r: *mut Reactor, evs: &mut EvBuf, n: i32, b: &mut Batch) {
+fn process_events(r: *mut Reactor, evs: &mut EvBuf, gens: &GenBuf, n: i32, b: &mut Batch) {
     if io_stats_on() {
         stat_add(&mut unsafe (*r).st.events, n as u64);
     }
@@ -604,6 +610,7 @@ fn process_events(r: *mut Reactor, evs: &mut EvBuf, n: i32, b: &mut Batch) {
         // registration predates this event learns from the count that its one-shot may be gone (see
         // `commit_arm`), and `do_arm` learns it from the stamp.
         unsafe (*rec).evt = unsafe atomic::add_u64(&mut unsafe (*r).events, 1, 4) + 1;
+        let closed = unsafe (*rec).gen != unsafe gens.g[i];
         // A direction is stale only when the backend dropped an interest there that no waiter had:
         // an end-of-file sets both ready bits, but consumes only the filter that fired.
         let unowned = dropped & ~(if unsafe (*rec).rd != null {
@@ -621,11 +628,17 @@ fn process_events(r: *mut Reactor, evs: &mut EvBuf, n: i32, b: &mut Batch) {
                 stat_add(&mut unsafe (*r).st.stale, 1);
             }
         }
-        if (ready & RD) != 0 {
-            fire_list(r, &mut unsafe (*rec).rd, runtime::WR_IO, b);
-        }
-        if (ready & WR) != 0 {
-            fire_list(r, &mut unsafe (*rec).wr, runtime::WR_IO, b);
+        // If `drain_commands` processed a `CLOSE` for `fd`, this event may belong to the closed file
+        // rather than to a post-close waiter on the reused number: do not wake post-close waiters from
+        // it. Re-arming below causes a genuinely ready new descriptor to fire on the next poll while an
+        // unready one stays parked.
+        if !closed {
+            if (ready & RD) != 0 {
+                fire_list(r, &mut unsafe (*rec).rd, runtime::WR_IO, b);
+            }
+            if (ready & WR) != 0 {
+                fire_list(r, &mut unsafe (*rec).wr, runtime::WR_IO, b);
+            }
         }
         let mut want: i32 = 0;
         if unsafe (*rec).rd != null {
@@ -665,6 +678,7 @@ fn reactor_main(arg: *mut void) *mut void {
     unsafe sc_runtime::sc_rt_stack_guard_install(); // report an overflow rather than dying on a bare fault
     let r = arg as *mut Reactor;
     let mut evs = EvBuf {};
+    let mut gens = GenBuf {};
     let mut b = Batch { head: null, tail: null, n: 0 };
     let mut settled = false;
     let sp = (&mut unsafe G_STATE) as *mut i32;
@@ -721,10 +735,18 @@ fn reactor_main(arg: *mut void) *mut void {
         if n < 0 {
             panic("reactor: the poller failed");
         }
+        // Snapshot each returned descriptor's generation before draining commands so `process_events`
+        // detects a `CLOSE` that raced this batch (ensuring the record exists so `do_close` bumps it).
+        for i in 0..n as usize {
+            let fd = unsafe evs.e[3 * i];
+            if fd >= 0 {
+                unsafe gens.g[i] = unsafe (*rec_for(r, fd)).gen;
+            }
+        }
         // Commands before events: a worker registers its interest right after publishing its arm, so
         // the event that woke this poll may belong to a node still on the command list.
         drain_commands(r, &mut b);
-        process_events(r, &mut evs, n, &mut b);
+        process_events(r, &mut evs, &gens, n, &mut b);
     }
     return null;
 }
@@ -1197,6 +1219,7 @@ pub fn close(fd: i32) i32 {
         }
     }
     let rc = unsafe sc_io::sc_io_close(fd);
+    unsafe sc_io::sc_io_forget((*r).poller, fd);
     if n != null {
         // Counted before the report is published, so an arm that saw the old count and then finds the new
         // one knows its registration may have died with the descriptor.

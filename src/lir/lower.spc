@@ -9493,7 +9493,7 @@ extend Lower {
         if a.attr_of(n, AttrKind::ATTR_ALWAYS_INLINE) != null {
             self.pkg.syms.index_mut(s as usize).always = true;
         }
-        if a.attr_of(n, AttrKind::ATTR_COLD) != null {
+        if a.attr_of(n, AttrKind::ATTR_COLD) != null && (a.unsafe_claims(n) & UNSAFE_NAKED) == 0 {
             self.pkg.syms.index_mut(s as usize).cold = true;
         }
         let y = self.pkg.syms[s as usize];

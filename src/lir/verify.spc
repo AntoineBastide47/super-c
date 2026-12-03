@@ -1157,7 +1157,7 @@ pub(package) fn protected(p: u8, b: &Body) bool {
 /// parameters, is used but as an access's or a copy's address or a comparison's operand: a call, a store
 /// of it, a return; not in a block that ends the program (`panic`, `unreachable`). True also when the
 /// derivation does not settle in FRAME_ROUNDS rounds.
-pub(package) fn frame_escapes(b: &Body, held: []bool) bool {
+pub(package) fn frame_escapes(pk: &Package, b: &Body, held: []bool) bool {
     let mut any = b.slots.len() != 0;
     for p in 0..held.len() {
         any = any || held[p];
@@ -1227,6 +1227,16 @@ pub(package) fn frame_escapes(b: &Body, held: []bool) bool {
                 return true;
             }
             if t.op == O_STORE || t.op == O_MEMCPY || t.op == O_MEMSET {
+                continue;
+            }
+            if t.op == O_CALL && (i + 2 != bk.start + bk.len || b.insts[i as usize + 1].op != O_RET) {
+                let esc = pk.syms[b.syms[t.a as usize] as usize].esc;
+                for q in 0..t.aux as u32 {
+                    let v = b.pool[(t.c + q) as usize];
+                    if derived(&d, ni, v) && !by_value(b, held, t, v) && (q >= 64 || (esc & 1u64 << q as u64) != 0) {
+                        return true;
+                    }
+                }
                 continue;
             }
             uses(b, t, &mut uses_);

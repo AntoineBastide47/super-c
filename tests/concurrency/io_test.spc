@@ -184,6 +184,53 @@ fn a_write_wait_arming_under_a_read_event_is_still_served() {
     finish();
 }
 
+// Closing a ready descriptor while an event for it may already be in flight and immediately reusing its
+// descriptor number must not wake a reader on the new, unready socket from the closed socket's event.
+@test
+fn close_of_ready_descriptor_does_not_wake_reused_waiter() {
+    rt::set_worker_count(2);
+    let _ = io::ensure_reactor();
+    let l = net::TcpListener::bind("127.0.0.1", 0).unwrap();
+    let rounds: i64 = 40;
+    let hits = counter();
+    for _r in 0..rounds {
+        let mut p = pair(&l);
+        let fd = p.b.fd;
+        let wg1 = sync::WaitGroup::new();
+        wg1.add(1);
+        let w1 = wg1.clone();
+        let h1 = hits.clone();
+        launch || {
+            defer w1.done();
+            wait_ready(fd, false, &h1);
+        };
+        assert(wait_pending(1), "first reader arms");
+        // Write and close without reading the byte, leaving the old socket readable as it closes.
+        write_one(&p.a);
+        assert(wg1.wait_timeout(time::Duration::from_secs(10)), "first reader wakes");
+        // Re-arm on the still-ready old socket and close immediately so its event races the reuse.
+        let r = io::ensure_reactor();
+        let _ = unsafe sc_io::sc_io_set((*r).poller, fd, sc_io::RD | sc_io::WR, 1);
+        p.b.close();
+        p.a.close();
+        let q = pair(&l);
+        let fd2 = q.b.fd;
+        let wg2 = sync::WaitGroup::new();
+        wg2.add(1);
+        let w2 = wg2.clone();
+        let h2 = hits.clone();
+        launch || {
+            defer w2.done();
+            wait_ready(fd2, false, &h2);
+        };
+        assert(wait_pending(1), "reused descriptor stays parked until written");
+        write_one(&q.a);
+        assert(wg2.wait_timeout(time::Duration::from_secs(10)), "second reader wakes on new byte");
+    }
+    assert_eq(count(&hits), 2 * rounds);
+    finish();
+}
+
 // A timed wait on socket X; X is closed under it and its number handed to a new socket, on which a second
 // task waits: the first wait's expiry must not remove the second's registration.
 @test

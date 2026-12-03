@@ -107,7 +107,11 @@ pub(package) const fn sym_ref(h: &mut Hash128, pk: &Package, s: u32) {
     let undef = !pk.defines(s);
     let named = y.kind != SK_FUNC || y.ext || y.used || nm.starts_with("__sc_x_");
     let kept = y.used && !y.ext && y.kind == SK_FUNC;
-    h.w(y.kind as u64 | y.linkage as u64 << 8 | y.ext as u64 << 16 | kept as u64 << 17 | (named && undef) as u64 << 18);
+    let cold_abi = y.cold || nm.ends_with("__grow_for") || nm.ends_with("__rehash_to");
+    let pm = cold_abi && !y.ext && !y.used && y.sect == NONE && !undef && y.kind == SK_FUNC;
+    h.w(
+        y.kind as u64 | y.linkage as u64 << 8 | y.ext as u64 << 16 | kept as u64 << 17 | (named && undef) as u64 << 18 | pm as u64 << 19,
+    );
     if y.sect == NONE {
         h.w(0xFFFFFFFFFFFFFFFFu64);
     } else {

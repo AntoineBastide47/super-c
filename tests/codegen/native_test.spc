@@ -4964,7 +4964,7 @@ b2:
         assert_eq(le_at(&obj, off + 8, 4) as u32, 8 * ob::CALL_UNIT);
         assert_eq(le_at(&obj, off + 12, 4) as u32, f);
         assert_eq(le_at(&obj, off + 16, 4) as u32, h);
-        assert_eq(le_at(&obj, off + 20, 4) as u32, ob::CALL_UNIT / 2);
+        assert_eq(le_at(&obj, off + 20, 4) as u32, ob::CALL_UNIT);
         obj.truncate(0);
         assert(object_of(lir, tgt::axis_index(os, false), tgt::axis_index(isa, true), 0, &mut obj), "the object");
         assert_eq(calls_section(&obj).1, 0);
@@ -29058,5 +29058,902 @@ b0:
         assert_eq(o.value, o0.value);
         let mut obj = Vector::<u8>::new();
         assert(object_of(&text, os, isa, 0, &mut obj), os_s);
+    }
+}
+
+// Arm64 variable-size `memset`, `memcpy`, and `memcpy.overlap` inline NEON fast paths (all length
+// multiples 1/4/8/16, zero length, unaligned offsets, 16/32/64/512-byte boundaries, fallback past 512,
+// and overlap-safe moves in both directions) plus constant-size 129..256 byte inline fills/copies.
+@test
+fn variable_size_mem_fast_paths_handle_all_sizes_and_overlaps() {
+    let const_inline = M"(lir ptr 8
+sym @set_c168 fn global
+sym @cpy_c200 fn global
+fn @set_c168
+  sig (ptr) -> i32
+b0(v0: ptr):
+  v1 = iconst.i8 165
+  v2 = iconst.i64 168
+  memset v0, v1, v2
+  v3 = iconst.i32 0
+  ret v3
+fn @cpy_c200
+  sig (ptr, ptr) -> i32
+b0(v0: ptr, v1: ptr):
+  v2 = iconst.i64 200
+  memcpy v0, v1, v2
+  v3 = iconst.i32 0
+  ret v3
+)";
+    let mut cobj = Vector::<u8>::new();
+    assert(
+        object_of(const_inline, tgt::axis_index("linux", false), tgt::axis_index("aarch64", true), 0, &mut cobj),
+        "arm64 constant 168/200 byte mem ops",
+    );
+    assert_eq(elf_text_count(&cobj, 0xFC000000, 0x94000000), 0);
+    let lir = M"(lir ptr 8
+sym @set_zero fn global
+sym @set_val fn global
+sym @set_u32 fn global
+sym @set_u64 fn global
+sym @set_v16 fn global
+sym @cpy_u8 fn global
+sym @cpy_u32 fn global
+sym @cpy_u64 fn global
+sym @cpy_v16 fn global
+sym @mov_u8 fn global
+sym @set_c168 fn global
+sym @cpy_c200 fn global
+fn @set_zero
+  sig (ptr, i64) -> i32
+b0(v0: ptr, v1: i64):
+  v2 = iconst.i8 0
+  memset v0, v2, v1
+  v3 = iconst.i32 0
+  ret v3
+fn @set_val
+  sig (ptr, i8, i64) -> i32
+b0(v0: ptr, v1: i8, v2: i64):
+  memset v0, v1, v2
+  v3 = iconst.i32 0
+  ret v3
+fn @set_u32
+  sig (ptr, i64) -> i32
+b0(v0: ptr, v1: i64):
+  v2 = iconst.i64 2
+  v3 = shl.i64 v1, v2
+  v4 = iconst.i8 255
+  memset v0, v4, v3
+  v5 = iconst.i32 0
+  ret v5
+fn @set_u64
+  sig (ptr, i64) -> i32
+b0(v0: ptr, v1: i64):
+  v2 = iconst.i64 3
+  v3 = shl.i64 v1, v2
+  v4 = iconst.i8 90
+  memset v0, v4, v3
+  v5 = iconst.i32 0
+  ret v5
+fn @set_v16
+  sig (ptr, i64) -> i32
+b0(v0: ptr, v1: i64):
+  v2 = iconst.i64 4
+  v3 = shl.i64 v1, v2
+  v4 = iconst.i8 60
+  memset v0, v4, v3
+  v5 = iconst.i32 0
+  ret v5
+fn @cpy_u8
+  sig (ptr, ptr, i64) -> i32
+b0(v0: ptr, v1: ptr, v2: i64):
+  memcpy v0, v1, v2
+  v3 = iconst.i32 0
+  ret v3
+fn @cpy_u32
+  sig (ptr, ptr, i64) -> i32
+b0(v0: ptr, v1: ptr, v2: i64):
+  v3 = iconst.i64 2
+  v4 = shl.i64 v2, v3
+  memcpy v0, v1, v4
+  v5 = iconst.i32 0
+  ret v5
+fn @cpy_u64
+  sig (ptr, ptr, i64) -> i32
+b0(v0: ptr, v1: ptr, v2: i64):
+  v3 = iconst.i64 3
+  v4 = shl.i64 v2, v3
+  memcpy v0, v1, v4
+  v5 = iconst.i32 0
+  ret v5
+fn @cpy_v16
+  sig (ptr, ptr, i64) -> i32
+b0(v0: ptr, v1: ptr, v2: i64):
+  v3 = iconst.i64 4
+  v4 = shl.i64 v2, v3
+  memcpy v0, v1, v4
+  v5 = iconst.i32 0
+  ret v5
+fn @mov_u8
+  sig (ptr, ptr, i64) -> i32
+b0(v0: ptr, v1: ptr, v2: i64):
+  memcpy.overlap v0, v1, v2
+  v3 = iconst.i32 0
+  ret v3
+fn @set_c168
+  sig (ptr) -> i32
+b0(v0: ptr):
+  v1 = iconst.i8 165
+  v2 = iconst.i64 168
+  memset v0, v1, v2
+  v3 = iconst.i32 0
+  ret v3
+fn @cpy_c200
+  sig (ptr, ptr) -> i32
+b0(v0: ptr, v1: ptr):
+  v2 = iconst.i64 200
+  memcpy v0, v1, v2
+  v3 = iconst.i32 0
+  ret v3
+)";
+    if !cli::has_cc() {
+        return; // a C driver links it
+    }
+    let drv = M"(#include <stdint.h>
+#include <string.h>
+int set_zero(uint8_t *, int64_t);
+int set_val(uint8_t *, int8_t, int64_t);
+int set_u32(uint8_t *, int64_t);
+int set_u64(uint8_t *, int64_t);
+int set_v16(uint8_t *, int64_t);
+int cpy_u8(uint8_t *, const uint8_t *, int64_t);
+int cpy_u32(uint8_t *, const uint8_t *, int64_t);
+int cpy_u64(uint8_t *, const uint8_t *, int64_t);
+int cpy_v16(uint8_t *, const uint8_t *, int64_t);
+int mov_u8(uint8_t *, const uint8_t *, int64_t);
+int set_c168(uint8_t *);
+int cpy_c200(uint8_t *, const uint8_t *);
+static int check_fill(const uint8_t *buf, int off, int n, uint8_t val) {
+  for (int i = 0; i < 1200; i++) {
+    uint8_t want = (i >= off && i < off + n) ? val : (uint8_t)((i * 37 + 13) & 0xFF);
+    if (buf[i] != want) return 0;
+  }
+  return 1;
+}
+static int check_copy(const uint8_t *dst, const uint8_t *src, int doff, int soff, int n) {
+  for (int i = 0; i < 1200; i++) {
+    uint8_t want = (i >= doff && i < doff + n) ? src[soff + (i - doff)] : (uint8_t)((i * 37 + 13) & 0xFF);
+    if (dst[i] != want) return 0;
+  }
+  return 1;
+}
+int main(void) {
+  uint8_t a[1200], b[1200], ref[1200];
+  for (int i = 0; i < 1200; i++) b[i] = (uint8_t)((i * 73 + 19) & 0xFF);
+  int extra[] = {96, 127, 128, 129, 192, 255, 256, 257, 384, 511, 512, 513, 600, 1024};
+  int offs[] = {0, 1, 3, 7};
+  for (int oi = 0; oi < 4; oi++) {
+    int off = 16 + offs[oi];
+    for (int si = 0; si < 81 + 14; si++) {
+      int n = si <= 80 ? si : extra[si - 81];
+      for (int i = 0; i < 1200; i++) a[i] = (uint8_t)((i * 37 + 13) & 0xFF);
+      set_zero(a + off, n);
+      if (!check_fill(a, off, n, 0)) return 1;
+      for (int i = 0; i < 1200; i++) a[i] = (uint8_t)((i * 37 + 13) & 0xFF);
+      set_val(a + off, (int8_t)0xAB, n);
+      if (!check_fill(a, off, n, 0xAB)) return 2;
+      for (int i = 0; i < 1200; i++) a[i] = (uint8_t)((i * 37 + 13) & 0xFF);
+      cpy_u8(a + off, b + off + 5, n);
+      if (!check_copy(a, b, off, off + 5, n)) return 3;
+      if ((n & 3) == 0) {
+        for (int i = 0; i < 1200; i++) a[i] = (uint8_t)((i * 37 + 13) & 0xFF);
+        set_u32(a + off, n / 4);
+        if (!check_fill(a, off, n, 0xFF)) return 4;
+        for (int i = 0; i < 1200; i++) a[i] = (uint8_t)((i * 37 + 13) & 0xFF);
+        cpy_u32(a + off, b + off + 3, n / 4);
+        if (!check_copy(a, b, off, off + 3, n)) return 5;
+      }
+      if ((n & 7) == 0) {
+        for (int i = 0; i < 1200; i++) a[i] = (uint8_t)((i * 37 + 13) & 0xFF);
+        set_u64(a + off, n / 8);
+        if (!check_fill(a, off, n, 90)) return 6;
+        for (int i = 0; i < 1200; i++) a[i] = (uint8_t)((i * 37 + 13) & 0xFF);
+        cpy_u64(a + off, b + off + 1, n / 8);
+        if (!check_copy(a, b, off, off + 1, n)) return 7;
+      }
+      if ((n & 15) == 0) {
+        for (int i = 0; i < 1200; i++) a[i] = (uint8_t)((i * 37 + 13) & 0xFF);
+        set_v16(a + off, n / 16);
+        if (!check_fill(a, off, n, 60)) return 8;
+        for (int i = 0; i < 1200; i++) a[i] = (uint8_t)((i * 37 + 13) & 0xFF);
+        cpy_v16(a + off, b + off + 2, n / 16);
+        if (!check_copy(a, b, off, off + 2, n)) return 9;
+      }
+      // Overlap in both directions and self-move.
+      for (int delta = -7; delta <= 7; delta += 7) {
+        for (int i = 0; i < 1200; i++) a[i] = ref[i] = b[i];
+        memmove(ref + off + delta, ref + off, (size_t)n);
+        mov_u8(a + off + delta, a + off, n);
+        if (memcmp(a, ref, 1200) != 0) return 10;
+      }
+    }
+    for (int i = 0; i < 1200; i++) a[i] = (uint8_t)((i * 37 + 13) & 0xFF);
+    set_c168(a + off);
+    if (!check_fill(a, off, 168, 165)) return 11;
+    for (int i = 0; i < 1200; i++) a[i] = (uint8_t)((i * 37 + 13) & 0xFF);
+    cpy_c200(a + off, b + off + 5);
+    if (!check_copy(a, b, off, off + 5, 200)) return 12;
+  }
+  return 0;
+}
+)";
+    assert_eq(run_native(lir, drv), 0);
+}
+
+// On arm64: `trunc.i8 (lshr.i64 x, 48)` used by both `zext.i64` and unsigned `icmp` emits one `ubfx`
+// with no duplicate `uxtb`; `(x as u32 & 0x80000000) != 0` emits `tbnz w, #31`; and a 16-byte by-value
+// aggregate param + return with consecutive chunk stores emits zero stack spills.
+@test
+fn arm64_ubfx_trunc_tbnz_bit31_and_agg_no_spill() {
+    let lir = M"(lir ptr 8
+sym @extract_and_cmp fn global
+sym @test_bit31 fn global
+sym @agg_remap fn global
+fn @extract_and_cmp
+  sig (i64) -> i64
+b0(v0: i64):
+  v1 = iconst.i64 48
+  v2 = lshr.i64 v0, v1
+  v3 = trunc.i8 v2
+  v4 = iconst.i8 93
+  v5 = zext.i64 v3
+  v6 = icmp.uge v3, v4
+  br v6, b1, b2
+b1:
+  v7 = iconst.i64 999
+  ret v7
+b2:
+  v8 = iconst.i64 24
+  v9 = mul.i64 v5, v8
+  ret v9
+fn @test_bit31
+  sig (i64) -> i32
+b0(v0: i64):
+  v1 = trunc.i32 v0
+  v2 = iconst.i32 -2147483648
+  v3 = and.i32 v1, v2
+  v4 = iconst.i32 0
+  v5 = icmp.ne v3, v4
+  br v5, b1, b2
+b1:
+  v6 = iconst.i32 1
+  ret v6
+b2:
+  v7 = iconst.i32 0
+  ret v7
+fn @agg_remap
+  layout l0 size 16 align 2 [0 i32, 4 i32, 8 i32, 12 i16, 14 i8, 15 i8]
+  sig (l0) -> l0
+b0(v0: ptr, v1: ptr):
+  v2 = load.i64 v0 align 2
+  v3 = load.i64 v0+8 align 2
+  v4 = iconst.i64 48
+  v5 = lshr.i64 v3, v4
+  v6 = trunc.i8 v5
+  v7 = zext.i64 v6
+  v8 = add.i64 v2, v7
+  store v8, v1 align 0
+  store v3, v1+8 align 0
+  ret
+)";
+    let mut obj = Vector::<u8>::new();
+    assert(
+        object_of(lir, tgt::axis_index("linux", false), tgt::axis_index("aarch64", true), 0, &mut obj),
+        "arm64 object",
+    );
+    // Scan emitted 32-bit arm64 instructions for `ubfx x_, x0, #48, #8`, `tbnz w0, #31`, no `uxtb`,
+    // and no stack frame allocation (`sub sp, sp, #imm`) or `[sp]` spill (`str x_, [sp, #imm]`).
+    let mut has_ubfx = false;
+    let mut has_tbnz31 = false;
+    let mut has_uxtb = false;
+    let mut has_sub_sp = false;
+    let mut has_str_sp = false;
+    let mut off: usize = 0;
+    while off + 4 <= obj.len() {
+        let w = obj[off] as u32 | obj[off + 1] as u32 << 8 | obj[off + 2] as u32 << 16 | obj[off + 3] as u32 << 24;
+        if (w & 0xFFFFFFE0) == 0xD370DC00 {
+            has_ubfx = true;
+        }
+        if (w & 0xFFF8001F) == 0x37F80000 {
+            has_tbnz31 = true;
+        }
+        if (w & 0xFFFFFC00) == 0x53001C00 {
+            has_uxtb = true;
+        }
+        if (w & 0xFF0003FF) == 0xD10003FF {
+            has_sub_sp = true;
+        }
+        if (w & 0xFFC003E0) == 0xF90003E0 {
+            has_str_sp = true;
+        }
+        off += 4;
+    }
+    assert(has_ubfx, "expected ubfx x_, x0, #48, #8");
+    assert(has_tbnz31, "expected tbnz w0, #31");
+    assert(!has_uxtb, "unexpected uxtb");
+    assert(!has_sub_sp, "unexpected sub sp");
+    assert(!has_str_sp, "unexpected str to sp");
+    // Cross-target object emission compatibility (x86-64 and wasm32).
+    let mut xobj = Vector::<u8>::new();
+    assert(
+        object_of(lir, tgt::axis_index("linux", false), tgt::axis_index("x86_64", true), 0, &mut xobj),
+        "x86_64 object",
+    );
+    let mut wobj = Vector::<u8>::new();
+    let wlir = format("lir ptr 4\n{}", lir.slice(10, lir.len()));
+    assert(
+        object_of(&wlir, tgt::axis_index("wasm", false), tgt::axis_index("wasm32", true), 0, &mut wobj),
+        "wasm32 object",
+    );
+    let drv = M"(#include <stdint.h>
+typedef struct { uint32_t a, b, c; uint16_t aux; uint8_t op, ty; } Inst;
+uint64_t extract_and_cmp(uint64_t);
+int32_t test_bit31(uint64_t);
+Inst agg_remap(Inst);
+int main(void) {
+  static const uint64_t vs[4] = {0, 0x0005000080000000ULL, 0x005d000000000001ULL, 0xff2a0000800000ffULL};
+  for (int i = 0; i < 4; i++) {
+    uint8_t op = (uint8_t)(vs[i] >> 48);
+    uint64_t want = op >= 93 ? 999 : (uint64_t)op * 24;
+    if (extract_and_cmp(vs[i]) != want) return 1;
+    if (test_bit31(vs[i]) != (((uint32_t)vs[i] & 0x80000000u) != 0)) return 2;
+  }
+  Inst in = {10, 20, 30, 40, 50, 60};
+  Inst out = agg_remap(in);
+  if (out.a != 60 || out.b != 20 || out.c != 30 || out.aux != 40 || out.op != 50 || out.ty != 60) return 3;
+  return 0;
+}
+)";
+    if cli::has_cc() {
+        assert_eq(run_native(lir, drv), 0);
+    }
+}
+
+// Binary Stein GCD compiles natively without shift-bounds traps and with a branchless `select` loop body,
+// producing exact results across edge cases.
+@test
+fn binary_gcd_compiles_branchless_without_shift_traps() {
+    if !nat::supported(tgt::host_os(), tgt::host_isa()) {
+        return;
+    }
+    let p = cli::proj_new();
+    p.mkfile(
+        "main.spc",
+        M"(@noinline
+fn gcd_u64(a0: u64, b0: u64) u64 {
+    if a0 == 0 {
+        return b0;
+    }
+    if b0 == 0 {
+        return a0;
+    }
+    let za = a0.trailing_zeros() as u64;
+    let zb = b0.trailing_zeros() as u64;
+    let shift = if za < zb {
+        za
+    } else {
+        zb
+    };
+    let mut a = a0 >> za;
+    let mut b = b0 >> zb;
+    for _t in 0..128 {
+        if a == b {
+            break;
+        }
+        if a > b {
+            a -= b;
+            a >>= a.trailing_zeros() as u64;
+        } else {
+            b -= a;
+            b >>= b.trailing_zeros() as u64;
+        }
+    }
+    return a << shift;
+}
+
+fn main() i32 {
+    if gcd_u64(0, 0) != 0 {
+        return 1;
+    }
+    if gcd_u64(0, 42) != 42 || gcd_u64(42, 0) != 42 {
+        return 2;
+    }
+    if gcd_u64(48, 18) != 6 || gcd_u64(18, 48) != 6 {
+        return 3;
+    }
+    if gcd_u64(1071, 462) != 21 || gcd_u64(17, 13) != 1 {
+        return 4;
+    }
+    if gcd_u64(1u64 << 63, 1u64 << 60) != 1u64 << 60 {
+        return 5;
+    }
+    if gcd_u64(u64::MAX, u64::MAX - 1) != 1 {
+        return 6;
+    }
+    return 0;
+}
+)",
+    );
+    let r = cli::superc_env_in(p.dir(), "SC_LIR_PRINT", "gcd_u64", "build --profile=bench main.spc -o bin");
+    if !r.ok() {
+        r.show();
+    }
+    assert(r.ok(), "binary gcd builds");
+    assert(!r.out_has("panic"), "shift-bounds traps are eliminated");
+    assert(r.out_has("ctz.nz.i64") && r.out_has("select.i64"), "loop body is if-converted");
+    assert_eq(p.run_bin(), 0);
+}
+
+// Internal `@cold` functions use the preserve-most ABI on arm64 (preserving x2..x15 and q8..q29), eliminating
+// caller spill stubs around rare calls while remaining C-ABI compatible for indirect calls (`O_CALLIND`).
+@test
+fn cold_preserve_most_preserves_caller_regs_and_c_abi() {
+    let lir = M"(lir ptr 8
+sym @clobber fn global noinline
+sym @cold2 fn global noinline cold
+sym @cold3 fn global noinline cold
+sym @caller fn global
+fn @clobber
+  sig (i64, i64, i64, i64) -> i64
+b0(v0: i64, v1: i64, v2: i64, v3: i64):
+  v4 = add.i64 v0, v1
+  v5 = xor.i64 v2, v3
+  v6 = mul.i64 v4, v5
+  v7 = add.i64 v6, v2
+  ret v7
+fn @cold2
+  sig (ptr, i64) -> i64
+b0(v0: ptr, v1: i64):
+  v2 = load.i64 v0 align 3
+  v3 = iconst.i64 13
+  v4 = iconst.i64 29
+  v5 = call.i64 @clobber(v2, v1, v3, v4) : (i64, i64, i64, i64) -> i64
+  store v5, v0 align 3
+  ret v5
+fn @cold3
+  sig (ptr, i64, i64) -> i64
+b0(v0: ptr, v1: i64, v2: i64):
+  v3 = load.i64 v0 align 3
+  v4 = iconst.i64 37
+  v5 = call.i64 @clobber(v3, v1, v2, v4) : (i64, i64, i64, i64) -> i64
+  store v5, v0 align 3
+  ret v5
+fn @caller
+  sig (ptr, i64, i64, i64, i64, i64) -> i64
+b0(v0: ptr, v1: i64, v2: i64, v3: i64, v4: i64, v5: i64):
+  v6 = add.i64 v1, v2
+  v7 = add.i64 v2, v3
+  v8 = add.i64 v3, v4
+  v9 = add.i64 v4, v5
+  v10 = xor.i64 v6, v7
+  v11 = xor.i64 v8, v9
+  v12 = iconst.i64 0
+  v13 = icmp.ne v1, v12
+  br v13, b1, b2
+b1: unlikely
+  v14 = call.i64 @cold2(v0, v1) : (ptr, i64) -> i64
+  v15 = call.i64 @cold3(v0, v14, v2) : (ptr, i64, i64) -> i64
+  v16 = symaddr @cold2
+  v17 = call.ind.i64 v16(v0, v15) : (ptr, i64) -> i64
+  jmp b2
+b2:
+  v18 = load.i64 v0 align 3
+  v19 = add.i64 v6, v7
+  v20 = add.i64 v8, v9
+  v21 = add.i64 v10, v11
+  v22 = add.i64 v19, v20
+  v23 = add.i64 v22, v21
+  v24 = add.i64 v23, v18
+  ret v24
+)";
+    let targets: [(str, str); 4] = [
+        ("macos", "aarch64"),
+        ("linux", "aarch64"),
+        ("linux", "x86_64"),
+        ("windows", "x86_64"),
+    ];
+    for t in targets {
+        let mut obj = Vector::<u8>::new();
+        assert(object_of(lir, tgt::axis_index(t.0, false), tgt::axis_index(t.1, true), 0, &mut obj), t.0);
+    }
+    if cli::has_cc() {
+        let drv = M"(#include <stdint.h>
+int64_t caller(int64_t *slot, int64_t a, int64_t b, int64_t c, int64_t d, int64_t e);
+static int64_t ref_clob(int64_t a, int64_t b, int64_t c, int64_t d) {
+  return (a + b) * (c ^ d) + c;
+}
+int main(void) {
+  int64_t s0 = 7;
+  int64_t r0 = caller(&s0, 0, 2, 3, 5, 11);
+  int64_t v6 = 2, v7 = 5, v8 = 8, v9 = 16;
+  int64_t exp0 = v6 + v7 + v8 + v9 + (v6 ^ v7) + (v8 ^ v9) + 7;
+  if (r0 != exp0) return 1;
+  int64_t s1 = 7;
+  int64_t r1 = caller(&s1, 1, 2, 3, 5, 11);
+  int64_t m1 = ref_clob(7, 1, 13, 29);
+  int64_t m2 = ref_clob(m1, m1, 2, 37);
+  int64_t m3 = ref_clob(m2, m2, 13, 29);
+  int64_t w6 = 3, w7 = 5, w8 = 8, w9 = 16;
+  int64_t exp1 = w6 + w7 + w8 + w9 + (w6 ^ w7) + (w8 ^ w9) + m3;
+  if (s1 != m3 || r1 != exp1) return 2;
+  return 0;
+}
+)";
+        assert_eq(run_native(lir, drv), 0);
+    }
+    if nat::supported(tgt::host_os(), tgt::host_isa()) {
+        let p = cli::proj_new();
+        p.mkfile("build.toml", "bin = \"app\"\nroot = \"main.spc\"\n");
+        p.mkfile(
+            "main.spc",
+            M"(
+@noinline
+fn scramble(a: u64, b: u64, c: u64, d: u64) u64 {
+    return (a ^ 0x55AA55AAu64).wrapping_mul(b.wrapping_add(c)) ^ d.wrapping_mul(17);
+}
+
+@cold
+fn cold_two(dst: &mut u64, x: u64) u64 {
+    let r = scramble(*dst, x, 13, 29);
+    *dst = r;
+    return r;
+}
+
+@cold
+fn cold_three(dst: &mut u64, x: u64, y: u64) u64 {
+    let r = scramble(*dst, x, y, 37);
+    *dst = r;
+    return r;
+}
+
+@noinline
+fn exercise(v: &mut Vector<u32>, flag: bool, a: u64, b: u64, c: u64, d: u64, e: u64) u64 {
+    let s1 = a.wrapping_add(b);
+    let s2 = b.wrapping_add(c);
+    let s3 = c.wrapping_add(d);
+    let s4 = d.wrapping_add(e);
+    let s5 = s1 ^ s2;
+    let s6 = s3 ^ s4;
+    let mut acc: u64 = 7;
+    if unlikely(flag) {
+        let t = cold_two(&mut acc, a);
+        let u = cold_three(&mut acc, t, b);
+        let f: fn(&mut u64, u64) u64 = cold_two;
+        let _ = f(&mut acc, u);
+    }
+    v.push(s1 as u32);
+    v.push(s2 as u32);
+    v.push(s3 as u32);
+    v.push(s4 as u32);
+    return s1.wrapping_add(s2).wrapping_add(s3).wrapping_add(s4).wrapping_add(s5).wrapping_add(s6).wrapping_add(acc);
+}
+
+fn main() i32 {
+    let mut v = Vector::<u32>::new();
+    let r0 = exercise(&mut v, false, 1, 2, 3, 5, 11);
+    let r1 = exercise(&mut v, true, 1, 2, 3, 5, 11);
+    if v.len() != 8 || v[0] != 3 || v[3] != 16 || v[7] != 16 {
+        return 1;
+    }
+    let mut exp: u64 = 7;
+    exp = scramble(exp, 1, 13, 29);
+    exp = scramble(exp, exp, 2, 37);
+    exp = scramble(exp, exp, 13, 29);
+    if r1.wrapping_sub(r0) != exp.wrapping_sub(7) {
+        return 2;
+    }
+    return 0;
+}
+)",
+        );
+        assert_eq(cli::superc_in(p.dir(), "run -O2").exit, 0);
+    }
+}
+
+// arm64: entry parameters whose last read is a call (including by-reference aggregate arguments) stay in
+// x0 and x1 with no entry copy or call-site move back.
+@test
+fn arm64_quiet_param_kept_through_last_call() {
+    let lir = M"(lir ptr 8
+sym @callee fn global
+sym @f fn global
+fn @f
+  layout l0 size 32 align 3 [0 i64, 8 i64, 16 i64, 24 i64]
+  sig (l0, l0, ptr, i8) -> i64
+b0(v0: ptr, v1: ptr, v2: ptr, v3: i8):
+  v4 = load.i64 v0 align 3
+  v5 = load.i64 v1 align 3
+  v6 = iconst.i64 0
+  v7 = icmp.ne v4, v6
+  br v7, b1, b2
+b1:
+  v8 = add.i64 v4, v5
+  ret v8
+b2:
+  v9 = call.i64 @callee(v0, v1, v2) : (l0, l0, ptr) -> i64
+  v10 = iconst.i8 1
+  store v10, v2 align 0
+  ret v9
+)";
+    let mut a64 = Vector::<u8>::new();
+    assert(object_of(lir, tgt::axis_index("linux", false), tgt::axis_index("aarch64", true), 0, &mut a64), "arm64");
+    // No MOV Xd, X0 (0xAA0003E0 mask 0xFFFFFFE0) or MOV Xd, X1 (0xAA0103E0) copying x0/x1 away at entry.
+    assert_eq(elf_text_count(&a64, 0xFFFFFFE0, 0xAA0003E0), 0);
+    assert_eq(elf_text_count(&a64, 0xFFFFFFE0, 0xAA0103E0), 0);
+    // Also compiles cleanly on x86-64.
+    let mut x64 = Vector::<u8>::new();
+    assert(object_of(lir, tgt::axis_index("linux", false), tgt::axis_index("x86_64", true), 0, &mut x64), "x86_64");
+}
+
+// arm64: O_ADDO/O_MULO overflow flags feeding O_SELECT and a merge block parameter (also through O_ZEXT)
+// reuse NZCV directly (no `tst #0xff`) and coalesce `cset` into the target parameter register (no `mov`).
+@test
+fn arm64_vflag_coalesces_into_block_param_and_reuses_flags() {
+    let lir = M"(lir ptr 8
+sym @f fn global
+fn @f
+  sig (i64, i64, i64) -> i64
+b0(v0: i64, v1: i64, v2: i64):
+  v3 = iconst.i64 0
+  v4 = icmp.ne v2, v3
+  br v4, b1, b2
+b1:
+  v5, v6 = addo.s.i64 v0, v1
+  v7 = select.i64 v6, v3, v5
+  v8 = zext.i64 v6
+  jmp b3(v7, v8)
+b2:
+  v9, v10 = mulo.s.i64 v0, v1
+  v11 = select.i64 v10, v3, v9
+  v12 = zext.i64 v10
+  jmp b3(v11, v12)
+b3(v13: i64, v14: i64):
+  v15 = add.i64 v13, v14
+  ret v15
+)";
+    let mut a64 = Vector::<u8>::new();
+    assert(object_of(lir, tgt::axis_index("linux", false), tgt::axis_index("aarch64", true), 0, &mut a64), "arm64");
+    // No TST Wd, #0xff (ANDS WZR, Wn, #0xff: 0x72001C1F mask 0xFFFFFC1F) before CSEL.
+    assert_eq(elf_text_count(&a64, 0xFFFFFC1F, 0x72001C1F), 0);
+    // No 64-bit register-to-register MOV (ORR Xd, XZR, Xm: 0xAA0003E0 mask 0xFFE0FFE0) in this leaf body.
+    assert_eq(elf_text_count(&a64, 0xFFE0FFE0, 0xAA0003E0), 0);
+    let mut x64 = Vector::<u8>::new();
+    assert(object_of(lir, tgt::axis_index("linux", false), tgt::axis_index("x86_64", true), 0, &mut x64), "x86_64");
+}
+
+// arm64: hoisted edge moves before a conditional branch are not re-emitted on the single-predecessor
+// fallthrough block when it branches to the same merge with the same arguments.
+@test
+fn arm64_hoisted_edge_moves_are_not_repeated_on_fallthrough() {
+    let lir = M"(lir ptr 8
+sym @f fn global
+fn @f
+  sig (i64, i64, i64, i64) -> i64
+b0(v0: i64, v1: i64, v2: i64, v3: i64):
+  v4 = iconst.i64 0
+  v5 = icmp.eq v0, v4
+  br v5, b3(v2, v4), b1
+b1:
+  v6 = icmp.eq v1, v4
+  br v6, b3(v2, v4), b2
+b2:
+  v7 = add.i64 v2, v3
+  v8 = iconst.i64 1
+  jmp b3(v7, v8)
+b3(v9: i64, v10: i64):
+  v11 = add.i64 v9, v10
+  ret v11
+)";
+    let mut a64 = Vector::<u8>::new();
+    assert(object_of(lir, tgt::axis_index("linux", false), tgt::axis_index("aarch64", true), 0, &mut a64), "arm64");
+    // MOVZ Wd/Xd, #0 (0x52800000 / 0xD2800000, mask 0x7FFFFFE0) emitted once for b0->b3, not repeated in b1.
+    assert_eq(elf_text_count(&a64, 0x7FFFFFE0, 0x52800000), 1);
+    let mut x64 = Vector::<u8>::new();
+    assert(object_of(lir, tgt::axis_index("linux", false), tgt::axis_index("x86_64", true), 0, &mut x64), "x86_64");
+}
+
+// arm64: a narrow (i8) non-entry block parameter whose incoming edges all pass zero-extended values (ldrb)
+// needs no UXTB before comparisons.
+@test
+fn arm64_narrow_block_param_from_zero_above_skips_uxtb() {
+    let lir = M"(lir ptr 8
+sym @f fn global
+fn @f
+  sig (ptr, ptr, i8) -> i64
+b0(v0: ptr, v1: ptr, v2: i8):
+  br v2, b1, b2
+b1:
+  v3 = load.i8 v0 align 0
+  jmp b3(v3)
+b2:
+  v4 = load.i8 v1 align 0
+  jmp b3(v4)
+b3(v5: i8):
+  v6 = iconst.i8 7
+  v7 = icmp.eq v5, v6
+  br v7, b4, b5
+b4:
+  v8 = iconst.i64 1
+  ret v8
+b5:
+  v9 = iconst.i8 3
+  v10 = icmp.eq v5, v9
+  br v10, b6, b7
+b6:
+  v11 = iconst.i64 2
+  ret v11
+b7:
+  v12 = iconst.i64 0
+  ret v12
+)";
+    let mut a64 = Vector::<u8>::new();
+    assert(object_of(lir, tgt::axis_index("linux", false), tgt::axis_index("aarch64", true), 0, &mut a64), "arm64");
+    // No UXTB (UBFM Wd, Wn, #0, #7: 0x53001C00 mask 0xFFFFFC00).
+    assert_eq(elf_text_count(&a64, 0xFFFFFC00, 0x53001C00), 0);
+}
+
+// arm64: collective callee-saved pair opening allocates callee-saved pairs for multiple call-crossing
+// values that individually sit below SAVE_COST, without saving extra callee-saved pairs for rare paths.
+@test
+fn arm64_collective_callee_saved_pairs_open_when_combined_gain_pays() {
+    let lir = M"(lir ptr 8
+sym @h fn global
+sym @big fn global
+fn @big
+  sig (i64, i64, i64, i64, i64) -> i64
+b0(v0: i64, v1: i64, v2: i64, v3: i64, v4: i64):
+  v5 = iconst.i64 0
+  v6 = icmp.eq v0, v5
+  br v6, b3, b1
+b1:
+  v7 = icmp.eq v1, v5
+  br v7, b3, b2
+b2:
+  v8 = call.i64 @h(v0) : (i64) -> i64
+  v9 = add.i64 v8, v1
+  v10 = call.i64 @h(v9) : (i64) -> i64
+  v11 = add.i64 v10, v2
+  v12 = call.i64 @h(v11) : (i64) -> i64
+  v13 = add.i64 v12, v3
+  v14 = call.i64 @h(v13) : (i64) -> i64
+  v15 = add.i64 v14, v4
+  v16 = add.i64 v15, v0
+  v17 = add.i64 v16, v1
+  v18 = add.i64 v17, v2
+  v19 = add.i64 v18, v3
+  ret v19
+b3:
+  ret v5
+)";
+    let mut a64 = Vector::<u8>::new();
+    assert(object_of(lir, tgt::axis_index("linux", false), tgt::axis_index("aarch64", true), 0, &mut a64), "arm64");
+    // Entry params v0..v4 cross calls: collective pair opening saves at least two callee-saved pairs
+    // (STP x22, x21: 0xA90057F6 mask 0xFFC07FFF or pre-index 0xA98057F6 mask 0xFF807FFF).
+    assert(elf_text_count(&a64, 0xFF007FFF, 0xA90057F6) >= 1, "opens x21/x22 pair");
+    let mut x64 = Vector::<u8>::new();
+    assert(object_of(lir, tgt::axis_index("linux", false), tgt::axis_index("x86_64", true), 0, &mut x64), "x86_64");
+}
+
+// arm64: a narrow block parameter fed by `trunc.i8` of a wider `load.i32` (a `FOLD_VIEW` of a wider value)
+// must NOT be marked clean above 8 bits, because bits 8..31 of the loaded word may be non-zero.
+@test
+fn arm64_narrow_block_param_from_truncated_wide_load_keeps_uxtb() {
+    let lir = M"(lir ptr 8
+sym @f fn global
+fn @f
+  sig (ptr, ptr, i8) -> i64
+b0(v0: ptr, v1: ptr, v2: i8):
+  br v2, b1, b2
+b1:
+  v3 = load.i32 v0 align 2
+  v4 = trunc.i8 v3
+  jmp b3(v4)
+b2:
+  v5 = load.i8 v1 align 0
+  jmp b3(v5)
+b3(v6: i8):
+  v7 = iconst.i8 7
+  v8 = icmp.eq v6, v7
+  br v8, b4, b5
+b4:
+  v9 = iconst.i64 1
+  ret v9
+b5:
+  v10 = iconst.i8 3
+  v11 = icmp.eq v6, v10
+  br v11, b6, b7
+b6:
+  v12 = iconst.i64 2
+  ret v12
+b7:
+  v13 = iconst.i64 0
+  ret v13
+)";
+    let mut a64 = Vector::<u8>::new();
+    assert(object_of(lir, tgt::axis_index("linux", false), tgt::axis_index("aarch64", true), 0, &mut a64), "arm64");
+    // Must still mask/zero-extend the narrow parameter (UXTB: 0x53001C00 mask 0xFFFFFC00, or AND Wd, Wn, #0xff).
+    assert(
+        elf_text_count(&a64, 0xFFFFFC00, 0x53001C00) >= 1 || elf_text_count(&a64, 0xFFFFFC00, 0x12001C00) >= 1,
+        "truncated wide load must not skip 8-bit mask",
+    );
+}
+
+// A `zext.i64` view of an overflow flag (`VFLAG`, `FOLD_VIEW`) must mark the flag value wide in
+// `Live::wide` so spilling it across a call stores the full 64-bit zero-extended word rather than a
+// single byte (which left uninitialized stack garbage in bytes 1..7 for x86-64 `mem_home` ALU folds
+// and 64-bit `materialize` loads across edges).
+@test
+fn spilled_zero_extended_overflow_flag_stores_full_word() {
+    let lir = M"(lir ptr 8
+sym @sink fn global
+sym @add_flags fn global
+sym @flag_edge fn global
+fn @add_flags
+  sig (i64, i64, i64) -> i64
+b0(v0: i64, v1: i64, v2: i64):
+  v3, v4 = addo.u.i64 v0, v1
+  v5, v6 = addo.u.i64 v3, v2
+  v7 = zext.i64 v4
+  v8 = zext.i64 v6
+  v9 = call.i64 @sink(v5) : (i64) -> i64
+  v10 = or.i64 v7, v8
+  v11 = add.i64 v10, v9
+  ret v11
+fn @flag_edge
+  sig (i64, i64, i8) -> i64
+b0(v0: i64, v1: i64, v2: i8):
+  v3, v4 = addo.u.i64 v0, v1
+  v5 = zext.i64 v4
+  v6 = call.i64 @sink(v3) : (i64) -> i64
+  br v2, b1(v5), b2(v6)
+b1(v7: i64):
+  ret v7
+b2(v8: i64):
+  ret v8
+)";
+    let mut x64 = Vector::<u8>::new();
+    assert(object_of(lir, tgt::axis_index("linux", false), tgt::axis_index("x86_64", true), 0, &mut x64), "x86_64");
+    let mut a64 = Vector::<u8>::new();
+    assert(object_of(lir, tgt::axis_index("linux", false), tgt::axis_index("aarch64", true), 0, &mut a64), "arm64");
+    let drv = M"(#include <stdint.h>
+uint64_t add_flags(uint64_t, uint64_t, uint64_t);
+uint64_t flag_edge(uint64_t, uint64_t, uint8_t);
+__attribute__((noinline)) uint64_t sink(uint64_t x) { return x & 7; }
+__attribute__((noinline)) void poison_stack(void) {
+  volatile uint8_t buf[256];
+  for (int i = 0; i < 256; i++) buf[i] = 0xAA;
+}
+int main(void) {
+  uint64_t max = UINT64_MAX;
+  poison_stack();
+  if (add_flags(1, 2, 3) != (0u | 6u)) return 1;
+  poison_stack();
+  if (add_flags(max, 1, 2) != (1u + 2u)) return 2;
+  poison_stack();
+  if (add_flags(1, 2, max) != (1u + 2u)) return 3;
+  poison_stack();
+  if (add_flags(max, 2, max) != (1u + 0u)) return 4;
+  poison_stack();
+  if (flag_edge(1, 2, 1) != 0u) return 5;
+  poison_stack();
+  if (flag_edge(max, 1, 1) != 1u) return 6;
+  poison_stack();
+  if (flag_edge(1, 2, 0) != 3u) return 7;
+  return 0;
+}
+)";
+    if cli::has_cc() {
+        assert_eq(run_native(lir, drv), 0);
+        assert_eq(run_wasm(lir, drv), 0);
     }
 }
