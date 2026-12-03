@@ -34,6 +34,11 @@ extern "C" "windows.h" {
 /// a file that does not open.
 @export("__sc_bc_dump")
 pub fn dump() {
+    let want_totals = stdlib::getenv("SC_BLOCK_COUNTS") != null;
+    let want_blocks = stdlib::getenv("SC_BLOCK_PROFILE") != null;
+    if !want_totals && !want_blocks {
+        return;
+    }
     let t = unsafe __sc_bc_table();
     let n = unsafe __sc_bc_len();
     let mut totals = String::new();
@@ -46,25 +51,33 @@ pub fn dump() {
         }
         if c != 0 {
             let name = unsafe str::from_raw(e.name, e.len);
-            totals.push_str(name);
-            totals.format_into("\t{}\n", c);
-            blocks.push_str(name);
-            for b in 0..e.blocks {
-                blocks.format_into(
-                    "{}{}",
-                    if b == 0 {
-                        "\t"
-                    } else {
-                        " "
-                    },
-                    unsafe *(e.count + b),
-                );
+            if want_totals {
+                totals.push_str(name);
+                totals.format_into("\t{}\n", c);
             }
-            blocks.push_byte(b'\n');
+            if want_blocks {
+                blocks.push_str(name);
+                for b in 0..e.blocks {
+                    blocks.format_into(
+                        "{}{}",
+                        if b == 0 {
+                            "\t"
+                        } else {
+                            " "
+                        },
+                        unsafe *(e.count + b),
+                    );
+                }
+                blocks.push_byte(b'\n');
+            }
         }
     }
-    append("SC_BLOCK_COUNTS", &totals);
-    append("SC_BLOCK_PROFILE", &blocks);
+    if want_totals {
+        append("SC_BLOCK_COUNTS", &totals);
+    }
+    if want_blocks {
+        append("SC_BLOCK_PROFILE", &blocks);
+    }
 }
 
 // Append `text` to the file the variable `var` names, each `%p` in the name this process's id (`dump`).

@@ -335,7 +335,7 @@ extend Verifier {
             if (t.aux & MEM_RANGE) != 0 && (op != O_LOAD || !is_int(vt) || vt == T_PTR || vt == T_I128) {
                 return self.fail_at(name, b, i, "a bounded load of an integer");
             }
-            if tbaa(t) != 0 && tbaa(t) != tbaa_of(vt) as usize {
+            if tbaa(t) != 0 && tbaa(t) != tbaa_of(vt) as usize && !(tbaa(t) == TBAA_COUNT as usize && vt == T_I64) {
                 return self.fail_at(name, b, i, "a type tag of the accessed type");
             }
             let base = self.base_of(t.a);

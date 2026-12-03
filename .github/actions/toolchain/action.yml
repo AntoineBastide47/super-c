@@ -1,28 +1,17 @@
 name: Toolchain
 description: >
-  The C toolchain and object cache of one CI job: the platform's cache base (`~/.super-c/cache`, on
-  Windows `SC_CACHE_DIR` in the runner's temporary directory: each project's cache root, the script
-  builds' `.scripts` and the tests' `.tests`, `SC_TEST_CACHE_DIR`), the newest `objcache-<target>-<sha>`, with the job's own delta (`objdelta-<target>-<role>-<sha>`) over it
-  when it has a `role`; the platform's C compiler (the preinstalled cc on Linux and macOS, mingw-w64 gcc
-  on Windows), for `target: wasm` or `wasi: true` the wasi-sdk and wasmtime. On Windows every cache,
-  download and temporary file (`TMP`, `TEMP`) is on the runner's work drive (D:), which writes files
-  several times faster than the system drive (C:) of the home directory. Only a release run on main
-  saves (`save: true`): the installation caches here after installing, the object cache in the job's last
-  step (`./.github/actions/cache-save`), so no other workflow or branch adds to the repository's cache
-  and evicts the release's entries.
+  The C toolchain and fast temp/cache paths of one CI job: the platform's C compiler (the preinstalled cc
+  on Linux and macOS, mingw-w64 gcc on Windows), and for `target: wasm` or `wasi: true` the wasi-sdk and
+  wasmtime. On Windows every cache, download and temporary file (`SC_CACHE_DIR`, `TMP`, `TEMP`) is placed
+  on the runner's work drive (D:), which writes files several times faster than the system drive (C:). Only
+  a release run on main saves (`save: true`) the installation caches (mingw-w64, wasi) so no other workflow
+  or branch evicts them.
 inputs:
   target:
     description: "linux, linux_arm64, macos, windows or wasm"
     required: true
-  sha:
-    description: "the commit under test, the last part of the object cache key"
-    required: true
-  role:
-    description: "a job outside the platform cache (gate, counts, checks): its own delta is restored too"
-    required: false
-    default: ""
   save:
-    description: "true in the release workflow: the job saves the installation caches and its cache delta on main"
+    description: "true in the release workflow: save the installation caches on main"
     required: false
     default: "false"
   wasi:
@@ -32,66 +21,16 @@ inputs:
 runs:
   using: composite
   steps:
-    # `super-c test` gives the compilers its tests start this cache base, inside the restored and saved
-    # cache, so the fixtures' objects carry over between runs (unset, a run deletes its own at its end).
-    - name: Set the cache base and the temporary directory
+    - name: Set the cache base and temporary directory (Windows)
+      if: runner.os == 'Windows'
       shell: bash
       run: |
-        b=$HOME/.super-c/cache
-        if [ "$RUNNER_OS" = Windows ]; then
-          b=$(cygpath -m "$RUNNER_TEMP/sc-cache")
-          echo "SC_CACHE_DIR=$b" >> "$GITHUB_ENV"
-          mkdir -p "$RUNNER_TEMP/tmp"
-          t=$(cygpath -w "$RUNNER_TEMP/tmp")
-          echo "TMP=$t" >> "$GITHUB_ENV"
-          echo "TEMP=$t" >> "$GITHUB_ENV"
-        fi
-        echo "SC_TEST_CACHE_DIR=$b/.tests" >> "$GITHUB_ENV"
-
-    # One cache per platform, which the release's `caches` job merges from its jobs' deltas.
-    - name: Restore object cache
-      uses: actions/cache/restore@v6
-      with:
-        path: ${{ runner.os == 'Windows' && format('{0}/sc-cache', runner.temp) || '~/.super-c/cache' }}
-        key: objcache-${{ inputs.target }}-${{ inputs.sha }}
-        restore-keys: objcache-${{ inputs.target }}-
-
-    # What the job's cache delta is measured against (.github/actions/cache-save/delta.py): the platform
-    # cache, before the job's own delta goes over it.
-    - name: Snapshot the object cache
-      if: inputs.save == 'true' && github.ref == 'refs/heads/main'
-      shell: bash
-      run: |
-        py=$(command -v python3 || command -v python)
-        "$py" -I "$GITHUB_ACTION_PATH/../cache-save/delta.py" snapshot "$RUNNER_TEMP/sc-cache.lst"
-
-    - name: Restore the job's cache delta
-      id: delta
-      if: inputs.role != ''
-      uses: actions/cache/restore@v6
-      with:
-        path: ${{ runner.temp }}/sc-cache-delta.tar
-        key: objdelta-${{ inputs.target }}-${{ inputs.role }}-${{ inputs.sha }}
-        restore-keys: objdelta-${{ inputs.target }}-${{ inputs.role }}-
-
-    # Its files over the platform cache; the files it lists as deleted stay, the platform cache rules them.
-    - name: Apply the job's cache delta
-      if: inputs.role != '' && steps.delta.outputs.cache-matched-key != ''
-      shell: bash
-      run: |
-        py=$(command -v python3 || command -v python)
-        "$py" -I "$GITHUB_ACTION_PATH/../cache-save/delta.py" apply "$RUNNER_TEMP/sc-cache-delta.tar" --keep
-
-    - name: Restore Homebrew downloads (macOS)
-      id: brew
-      if: runner.os == 'macOS'
-      uses: actions/cache/restore@v6
-      with:
-        path: |
-          ~/Library/Caches/Homebrew
-          ~/Library/Caches/Homebrew/downloads
-        key: cc-brew-${{ runner.os }}-${{ hashFiles('build.toml') }}
-        restore-keys: cc-brew-${{ runner.os }}-
+        b=$(cygpath -m "$RUNNER_TEMP/sc-cache")
+        echo "SC_CACHE_DIR=$b" >> "$GITHUB_ENV"
+        mkdir -p "$RUNNER_TEMP/tmp"
+        t=$(cygpath -w "$RUNNER_TEMP/tmp")
+        echo "TMP=$t" >> "$GITHUB_ENV"
+        echo "TEMP=$t" >> "$GITHUB_ENV"
 
     - name: Set up C compiler (macOS)
       if: runner.os == 'macOS'
@@ -102,15 +41,6 @@ runs:
           echo "$(brew --prefix llvm)/bin" >> "$GITHUB_PATH"
           echo "CC=clang" >> "$GITHUB_ENV"
         fi
-
-    - name: Save Homebrew downloads (macOS, release on main)
-      if: runner.os == 'macOS' && inputs.save == 'true' && github.ref == 'refs/heads/main' && steps.brew.outputs.cache-hit != 'true'
-      uses: actions/cache/save@v6
-      with:
-        path: |
-          ~/Library/Caches/Homebrew
-          ~/Library/Caches/Homebrew/downloads
-        key: cc-brew-${{ runner.os }}-${{ hashFiles('build.toml') }}
 
     # The hosted Linux images ship a C compiler. No apt cache: the archive directory is root-owned, so the
     # cache action can neither read it to save nor write it to restore.

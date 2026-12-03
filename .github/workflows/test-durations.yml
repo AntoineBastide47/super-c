@@ -55,7 +55,6 @@ jobs:
       - uses: ./.github/actions/toolchain
         with:
           target: ${{ matrix.target }}
-          sha: ${{ github.sha }}
 
       - uses: ./.github/actions/bootstrap
         with:
@@ -85,7 +84,6 @@ jobs:
       - uses: ./.github/actions/toolchain
         with:
           target: wasm
-          sha: ${{ github.sha }}
 
       - uses: ./.github/actions/bootstrap
         with:
@@ -135,7 +133,6 @@ jobs:
       - uses: ./.github/actions/toolchain
         with:
           target: ${{ matrix.target }}
-          sha: ${{ github.sha }}
 
       - uses: actions/download-artifact@v8
         with:

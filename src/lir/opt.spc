@@ -2848,9 +2848,9 @@ extend Opt {
                 let c = self.loop_acc(i, h);
                 let qlo = (t.c as i32) as i64;
                 let o = self.aobj[i as usize];
-                let apart = c < CL_MANY && c != cls || c == cls && t.a == s.a && (qlo + type_bytes(tt, pk.ptr_bytes) as i64 <= lo || lo + n <= qlo) || (c >= CL_MANY || c == CL_OTHER) && tbaa(
+                let apart = c < CL_MANY && c != cls || c == cls && t.a == s.a && (qlo + type_bytes(tt, pk.ptr_bytes) as i64 <= lo || lo + n <= qlo) || (c >= CL_MANY || c == CL_OTHER) && (tbaa(
                     t,
-                ) != 0 && tbaa(s) != 0 && tbaa(t) != tbaa(s) || o != NONE && self.aobj[cand as usize] != NONE && o != self.aobj[cand as usize] || tt == ty && self.below_place(
+                ) != 0 && tbaa(s) != 0 && tbaa(t) != tbaa(s) || tbaa(t) == TBAA_COUNT as usize != (tbaa(s) == TBAA_COUNT as usize)) || o != NONE && self.aobj[cand as usize] != NONE && o != self.aobj[cand as usize] || tt == ty && self.below_place(
                     b,
                     h,
                     s,
@@ -5812,7 +5812,7 @@ extend Opt {
                 self.pstate = states;
                 let d = (dep - 1) * TBAA_TAGS;
                 for g in 0..TBAA_TAGS {
-                    let kept = w != WRITES_ALL && (w & 1) == 0 && (g == 0 && w == 0 || g != 0 && (w >> g as u32 & 1) == 0);
+                    let kept = w != WRITES_ALL && (w & 1) == 0 && (g == 0 && (w & ~(1u32 << TBAA_COUNT as u32)) == 0 || g != 0 && (w >> g as u32 & 1) == 0);
                     unsafe self.tstate[g] = if kept {
                         self.end_state[d + g]
                     } else {
@@ -5877,7 +5877,9 @@ extend Opt {
                     } else {
                         self.tbefore = self.tstate;
                         unsafe self.tstate[g] = states;
-                        self.tstate[0] = states;
+                        if g != TBAA_COUNT as usize {
+                            self.tstate[0] = states;
+                        }
                     }
                 }
                 self.state = if private {
@@ -17366,13 +17368,9 @@ extend Opt {
             let cls = class_bit(self.loop_acc(i, h)) | self.sbits & ~self.member(i);
             if h == NONE || self.preh[h as usize] == NONE || tls && self.moves_task(pk, b, h) || load && !kept && private && self.pwrite[h as usize] || load && !kept && !private && (self.writes[h as usize] & cls) != 0 && (tbaa(
                 t,
-            ) == 0 || (self.tags[h as usize] & (1u16 << tbaa(t) as u16 | 1)) != 0) && !self.fields_apart(
-                pk,
-                b,
-                h,
+            ) == 0 && (self.tags[h as usize] & ~(1u16 << TBAA_COUNT)) != 0 || tbaa(t) != 0 && (self.tags[h as usize] & (1u16 << tbaa(
                 t,
-                cls,
-            ) || !self.invariant(t, h) {
+            ) as u16 | 1)) != 0) && !self.fields_apart(pk, b, h, t, cls) || !self.invariant(t, h) {
                 break;
             }
             target = self.preh[h as usize];

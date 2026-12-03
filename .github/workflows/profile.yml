@@ -63,7 +63,6 @@ jobs:
       - uses: ./.github/actions/toolchain
         with:
           target: ${{ matrix.target }}
-          sha: ${{ github.sha }}
 
       - uses: ./.github/actions/bootstrap
         with:

@@ -1,12 +1,9 @@
 name: Release correctness gate
 description: >
-  Run ci/gate.sh --core for one release target against its compiler artifact and save the gate cache delta.
+  Run ci/gate.sh --core for one release target against its compiler artifact.
 inputs:
   target:
     description: "macos, linux, linux_arm64 or windows"
-    required: true
-  sha:
-    description: "commit SHA under test"
     required: true
 runs:
   using: composite
@@ -14,9 +11,6 @@ runs:
     - uses: ./.github/actions/toolchain
       with:
         target: ${{ inputs.target }}
-        role: gate
-        save: true
-        sha: ${{ inputs.sha }}
 
     - uses: actions/download-artifact@v8
       with:
@@ -30,9 +24,3 @@ runs:
       run: |
         chmod +x "./super-c${BINEXT:-}"
         sh ci/gate.sh --core
-
-    - uses: ./.github/actions/cache-save
-      with:
-        target: ${{ inputs.target }}
-        role: gate
-        sha: ${{ inputs.sha }}

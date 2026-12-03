@@ -1,19 +1,16 @@
 name: Release test shard
 description: >
-  Run one leak-gated test shard for a release target with the compiler artifact, upload its recorded test
-  durations (even on failure), and record its cache delta.
+  Run one leak-gated test shard for a release target with the compiler artifact and upload its recorded test
+  durations (even on failure).
 inputs:
   target:
     description: "macos, linux, linux_arm64 or windows"
     required: true
-  sha:
-    description: "commit SHA under test"
-    required: true
   test-shard:
     description: "shard spec passed to --test-shard (e.g. 1/2)"
     required: true
-  cache-shard:
-    description: "1-based shard number for artifact and cache part naming"
+  shard-index:
+    description: "1-based shard number for duration artifact naming and SC_LIR check"
     required: true
 runs:
   using: composite
@@ -21,8 +18,6 @@ runs:
     - uses: ./.github/actions/toolchain
       with:
         target: ${{ inputs.target }}
-        save: true
-        sha: ${{ inputs.sha }}
 
     - uses: actions/download-artifact@v8
       with:
@@ -43,21 +38,15 @@ runs:
         chmod +x "./$bin"
         dur=tests/durations/${{ inputs.target }}.tsv; [ -f "$dur" ] || dur=tests/durations.tsv # shard balance (test-durations.yml)
         # The first shard of each target also checks both builds with LIR (check.sh's SC_LIR); the C is the same.
-        if [ "${{ inputs.cache-shard }}" = 1 ]; then export SC_LIR=1; fi
+        if [ "${{ inputs.shard-index }}" = 1 ]; then export SC_LIR=1; fi
         SC_LEAK_CHECK=fatal "./$bin" test --quiet --test-shard=${{ inputs.test-shard }} --test-durations="$dur" \
-          --test-record-durations="durations-${{ inputs.target }}-${{ inputs.cache-shard }}.tsv"
+          --test-record-durations="durations-${{ inputs.target }}-${{ inputs.shard-index }}.tsv"
 
     # The times this shard measured, for the `durations` job (kept even when the suite fails).
     - uses: actions/upload-artifact@v7
       if: always()
       with:
-        name: durations-shard-${{ inputs.target }}-${{ inputs.cache-shard }}
-        path: durations-${{ inputs.target }}-${{ inputs.cache-shard }}.tsv
+        name: durations-shard-${{ inputs.target }}-${{ inputs.shard-index }}
+        path: durations-${{ inputs.target }}-${{ inputs.shard-index }}.tsv
         if-no-files-found: ignore
         retention-days: 1
-
-    - uses: ./.github/actions/cache-save
-      with:
-        target: ${{ inputs.target }}
-        part: 2-test-${{ inputs.cache-shard }}
-        sha: ${{ inputs.sha }}

@@ -35,7 +35,6 @@ jobs:
       - uses: ./.github/actions/toolchain
         with:
           target: ${{ matrix.target }}
-          sha: ${{ github.sha }}
 
       - uses: ./.github/actions/bootstrap
         with:
@@ -91,7 +90,6 @@ jobs:
       - uses: ./.github/actions/toolchain
         with:
           target: ${{ matrix.target }}
-          sha: ${{ github.sha }}
 
       - uses: actions/download-artifact@v8
         with:
@@ -127,7 +125,6 @@ jobs:
       - uses: ./.github/actions/toolchain
         with:
           target: ${{ matrix.target }}
-          sha: ${{ github.sha }}
 
       - uses: actions/download-artifact@v8
         with:
@@ -156,7 +153,6 @@ jobs:
       - uses: ./.github/actions/toolchain
         with:
           target: linux
-          sha: ${{ github.sha }}
 
       - uses: actions/download-artifact@v8
         with:
@@ -271,7 +267,6 @@ jobs:
       - uses: ./.github/actions/toolchain
         with:
           target: windows
-          sha: ${{ github.sha }}
 
       - uses: actions/download-artifact@v8
         with:
@@ -380,7 +375,6 @@ jobs:
       - uses: ./.github/actions/toolchain
         with:
           target: linux
-          sha: ${{ github.sha }}
 
       - uses: actions/download-artifact@v8
         with:
@@ -609,7 +603,6 @@ jobs:
       - uses: ./.github/actions/toolchain
         with:
           target: linux_arm64
-          sha: ${{ github.sha }}
 
       - uses: actions/download-artifact@v8
         with:
@@ -840,7 +833,6 @@ jobs:
       - uses: ./.github/actions/toolchain
         with:
           target: wasm
-          sha: ${{ github.sha }}
 
       - uses: ./.github/actions/bootstrap
         with:
@@ -871,8 +863,6 @@ jobs:
       - uses: ./.github/actions/toolchain
         with:
           target: wasm
-          role: checks
-          sha: ${{ github.sha }}
 
       - uses: actions/download-artifact@v8
         with:
@@ -920,7 +910,6 @@ jobs:
       - uses: ./.github/actions/toolchain
         with:
           target: wasm
-          sha: ${{ github.sha }}
 
       - uses: actions/download-artifact@v8
         with:
@@ -945,7 +934,6 @@ jobs:
       - uses: ./.github/actions/toolchain
         with:
           target: wasm
-          sha: ${{ github.sha }}
 
       - uses: actions/download-artifact@v8
         with:

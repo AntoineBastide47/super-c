@@ -2612,10 +2612,12 @@ extend Lower {
     // (`counts`).
     fn count_block(self: &mut Self, blk: u32) {
         let k = self.sym_of(self.ctr);
-        let a = self.inst(O_SYMADDR, T_PTR, 0, k, blk * 8, VNONE);
-        let v = self.load(T_I64, a, 0, false);
+        let a = self.inst(O_SYMADDR, T_PTR, 0, k, 0, VNONE);
+        let tag = TBAA_COUNT << MEM_TBAA_SHIFT;
+        let off = blk * 8;
+        let v = self.load_tagged(T_I64, a, off, false, tag);
         let w = self.arith(O_ADD, v, self.iconst(T_I64, 1));
-        self.store(w, a, 0, false);
+        self.store_tagged(w, a, off, false, tag);
     }
 
     // Drop the `jmp` that ends the LIR block lowered last when it is the one edge (of those made since

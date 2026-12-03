@@ -1,13 +1,10 @@
 name: Release compile
 description: >
   Build the compiler for one release target from the latest release's bootstrap binary, cross-building
-  linux_arm64 when requested, upload the compiler artifact, and record its cache delta.
+  linux_arm64 when requested, and upload the compiler artifact.
 inputs:
   target:
     description: "macos, linux, linux_arm64 or windows"
-    required: true
-  sha:
-    description: "commit SHA under test"
     required: true
   platform:
     description: "bootstrap archive platform when different from target (linux for linux_arm64)"
@@ -20,7 +17,6 @@ runs:
       with:
         target: ${{ inputs.target }}
         save: true
-        sha: ${{ inputs.sha }}
 
     - name: Clean release outputs
       shell: bash
@@ -55,9 +51,3 @@ runs:
         path: super-c${{ env.BINEXT }}
         if-no-files-found: error
         retention-days: 1
-
-    - uses: ./.github/actions/cache-save
-      with:
-        target: ${{ inputs.target }}
-        part: 1-build
-        sha: ${{ inputs.sha }}

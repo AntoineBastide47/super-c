@@ -41,7 +41,7 @@ def summarize(folder, out, label, counter, workload):
         m = re.match(r"(.+?)__", fn)
         key = m.group(1) if m else fn
         modules[key] = modules.get(key, 0) + n
-    with open(out, "w") as f:
+    with open(out, "w", newline="\n") as f:
         f.write(f"label\t{label}\ncounter\t{counter}\nworkload\t{workload}\nsource\tmeasured\n")
         f.write(f"total\t{sum(modules.values())}\nfunctions\t{len(counts)}\n")
         for k, v in sorted(modules.items(), key=lambda kv: -kv[1]):
@@ -64,7 +64,7 @@ def saved(prev, out, sha, counter, workload, label):
     if meta.get("label") != f"({sha})" or meta.get("counter") != counter or meta.get("workload") != workload:
         sys.exit(1)
     lines = open(prev).read().splitlines()
-    with open(out, "w") as f:
+    with open(out, "w", newline="\n") as f:
         for line in lines:
             key = line.split("\t")[0]
             if key == "label":
@@ -95,7 +95,7 @@ def check(target, base, head, md, warn, limit, verdict):
     else:
         v, note, alert = "ok", "ok", ""
         print(msg)
-    with open(verdict, "w") as f:
+    with open(verdict, "w", newline="\n") as f:
         f.write(v + "\n")
     out = [
         f"### {target}: build work\n",
@@ -118,7 +118,7 @@ def check(target, base, head, md, warn, limit, verdict):
         for k in rows:
             a, b = bmod.get(k, 0), hmod.get(k, 0)
             out.append(f"| `{k}` | {a:,} | {b:,} | {b - a:+,} ({pct(a, b)}) |")
-    with open(md, "w") as f:
+    with open(md, "w", newline="\n") as f:
         f.write("\n".join(filter(None, out)) + "\n\n")
 
 

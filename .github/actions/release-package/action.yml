@@ -1,26 +1,29 @@
 name: Release package
 description: >
   Build the release binary for one target, run the concurrency smoke test with it, archive and upload the
-  release asset, and record its cache delta.
+  release asset, and optionally measure native self-build block counts against the previous release.
 inputs:
   target:
     description: "macos, linux, linux_arm64 or windows"
     required: true
   sha:
-    description: "commit SHA under test"
-    required: true
+    description: "commit SHA under test (required when counts is true)"
+    required: false
+    default: ""
   platform:
     description: "archive platform name when different from target (linux for linux_arm64)"
     required: false
     default: ""
+  counts:
+    description: "true to also measure native build work counts in the same job"
+    required: false
+    default: "false"
 runs:
   using: composite
   steps:
     - uses: ./.github/actions/toolchain
       with:
         target: ${{ inputs.target }}
-        save: true
-        sha: ${{ inputs.sha }}
 
     - uses: actions/download-artifact@v8
       with:
@@ -73,8 +76,20 @@ runs:
         path: ${{ env.ASSET }}
         if-no-files-found: error
 
-    - uses: ./.github/actions/cache-save
+    - name: Resolve latest release tag for build counts
+      id: base
+      if: inputs.counts == 'true'
+      shell: bash
+      env:
+        GH_TOKEN: ${{ github.token }}
+      run: |
+        set -eu
+        tag=$(gh release view --repo "$GITHUB_REPOSITORY" --json tagName --jq .tagName)
+        echo "tag=$tag" >> "$GITHUB_OUTPUT"
+
+    - uses: ./.github/actions/build-counts
+      if: inputs.counts == 'true'
       with:
         target: ${{ inputs.target }}
-        part: 3-release
         sha: ${{ inputs.sha }}
+        base-tag: ${{ steps.base.outputs.tag }}

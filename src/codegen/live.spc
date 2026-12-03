@@ -417,6 +417,8 @@ pub(package) struct Live {
     /// instruction from its operands, which live to it (`uses_at`), and the instruction emits nothing
     /// (`pfold`).
     pub(package) fold_ops: u64,
+    /// Under `FOLD_RMW`, restrict folding to `O_SYMADDR` 64-bit `+= imm12` increments (arm64's `IP0`/`IP1` sequence).
+    pub(package) rmw_sym_inc: bool,
     /// Whether the result of a `three_op` may take the register of any operand that ends there (`over`):
     /// the target's instructions name their result apart from their operands and its generator reads
     /// every operand before it writes the result (arm64), or its generator writes the result over the
@@ -2014,6 +2016,15 @@ extend Live {
                 let l = rmw_load(b, &self.pfold, t);
                 if l == VNONE || v < bk.start || self.count[v as usize] != 1 || self.count[l as usize] != 1 || l < bk.start {
                     continue;
+                }
+                if self.rmw_sym_inc {
+                    let o = b.insts[v as usize];
+                    let other = ast::pick(o.a == l, o.b, o.a);
+                    if o.op != O_ADD || o.ty != T_I64 || !is_const_val(b, other) || const_val(b, other) >= 4096 || !is_inst(
+                        t.a,
+                    ) || b.insts[t.a as usize].op != O_SYMADDR {
+                        continue;
+                    }
                 }
                 let mut clear = true;
                 for j in l + 1..i {

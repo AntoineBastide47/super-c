@@ -2473,7 +2473,8 @@ extend Gen {
         let b = self.cr.b();
         self.cr.lv.fold_max = 16;
         self.cr.lv.three = true;
-        self.cr.lv.fold_ops = lv::FOLD_CMP | lv::FOLD_TST | lv::FOLD_MADD | lv::FOLD_UBFX | lv::FOLD_ROT | lv::FOLD_ROT_NARROW | lv::FOLD_CCMP | lv::FOLD_SHAMT | lv::FOLD_SHAMT_EXT | lv::FOLD_CSEL | lv::FOLD_MULL | lv::FOLD_SHOP | lv::FOLD_FCMP | lv::FOLD_NOT | lv::FOLD_XBFX | lv::FOLD_BFI | lv::FOLD_XIDX | lv::FOLD_VMLA | lv::FOLD_VWADD | lv::FOLD_VSHIMM_ALL | lv::FOLD_TRUNC | lv::FOLD_TRUNC_ONCE | lv::FOLD_ADC | lv::FOLD_PAIR | lv::FOLD_LANE | lv::FOLD_LANE0 | lv::FOLD_LANE_MUL | lv::FOLD_ZSHL | lv::FOLD_LANE_PAIR | lv::FOLD_XUSE | lv::FOLD_VIEW | lv::FOLD_FJOIN | lv::FOLD_LD3 | lv::FOLD_PRED;
+        self.cr.lv.fold_ops = lv::FOLD_CMP | lv::FOLD_TST | lv::FOLD_MADD | lv::FOLD_UBFX | lv::FOLD_ROT | lv::FOLD_ROT_NARROW | lv::FOLD_CCMP | lv::FOLD_SHAMT | lv::FOLD_SHAMT_EXT | lv::FOLD_CSEL | lv::FOLD_MULL | lv::FOLD_SHOP | lv::FOLD_FCMP | lv::FOLD_NOT | lv::FOLD_XBFX | lv::FOLD_BFI | lv::FOLD_XIDX | lv::FOLD_VMLA | lv::FOLD_VWADD | lv::FOLD_VSHIMM_ALL | lv::FOLD_TRUNC | lv::FOLD_TRUNC_ONCE | lv::FOLD_ADC | lv::FOLD_PAIR | lv::FOLD_LANE | lv::FOLD_LANE0 | lv::FOLD_LANE_MUL | lv::FOLD_ZSHL | lv::FOLD_LANE_PAIR | lv::FOLD_XUSE | lv::FOLD_VIEW | lv::FOLD_FJOIN | lv::FOLD_LD3 | lv::FOLD_PRED | lv::FOLD_RMW;
+        self.cr.lv.rmw_sym_inc = true;
         self.cr.lv.pred_all = self.cpu().vpred;
         self.cr.lv.ext_args = self.apple;
         // A compilation again (`again`: without shrink-wrapping, or with far branches) keeps the relays, the
@@ -4828,6 +4829,37 @@ extend Gen {
             let base = self.save_ip1(b0);
             let (sb, so) = self.mloc(t.b);
             self.copy_mem(base, off, sb, so, type_bytes(ty, self.cr.ptr));
+            return true;
+        }
+        // A folded symbol-relative 64-bit increment (`lv::FOLD_RMW` with `rmw_sym_inc`): load, add imm12,
+        // and store back through `IP0` and one `adrp` in `IP1` without allocating a general-purpose register.
+        if (t.b & (VPARAM | VFLAG)) == 0 && t.b != VNONE && self.cr.lv.pfold[t.b as usize] && lv::rmw_load(
+            self.cr.b(),
+            &self.cr.lv.pfold,
+            t,
+        ) != VNONE {
+            let o = self.cr.b().insts[t.b as usize];
+            let l = lv::rmw_load(self.cr.b(), &self.cr.lv.pfold, t);
+            let other = ast::pick(o.a == l, o.b, o.a);
+            let mut imm: u64 = 0;
+            let _ = self.cr.const_of(other, &mut imm);
+            let mut s: u32 = 0;
+            let mut add: i64 = 0;
+            if self.sym_mem(t.a, t.c as i32, 8, &mut s, &mut add) {
+                let os = self.cr.osym_of(s);
+                self.reloc(a::R_PAGE21, os, add);
+                self.emit(a::adr(true, a::IP1, 0));
+                self.reloc(a::R_PAGEOFF12, os, add);
+                self.emit(a::ldst_uimm(a::M_X, true, a::IP0, a::IP1, 0));
+                self.emit(a::add_imm(true, a::IP0, a::IP0, imm as u32));
+                self.reloc(a::R_PAGEOFF12, os, add);
+                self.emit(a::ldst_uimm(a::M_X, false, a::IP0, a::IP1, 0));
+            } else {
+                let (base, off) = self.addr(t.a, t.c as i32);
+                self.mem(a::M_X, true, a::IP0 as u8, base, off);
+                self.emit(a::add_imm(true, a::IP0, a::IP0, imm as u32));
+                self.mem(a::M_X, false, a::IP0 as u8, base, off);
+            }
             return true;
         }
         let mut s: u32 = 0;

@@ -61,7 +61,7 @@ runs:
         # earlier release's sources, and every counted compiler is built alike.
         counts_build() {
           mkdir -p build/counts
-          "./super-c$x" build --profile=release -fno-prove -fblock-counts -o "build/counts/super-c-counts$x"
+          "./super-c$x" build --profile=release -fno-prove -fblock-counts --out-dir=build/counts-obj -o "build/counts/super-c-counts$x"
         }
         counts_build
 

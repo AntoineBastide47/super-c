@@ -1135,8 +1135,11 @@ pub(package) const PTR_NONNULL: u16 = 0x8000;
 /// accesses with different tags, neither 0, touch different objects.
 pub(package) const MEM_TBAA_SHIFT: u16 = 8;
 pub(package) const MEM_TBAA: u16 = 0xF00;
-/// The values of the tag field (in use: 0 and the scalar types T_I16 to T_PTR).
+/// The values of the tag field (in use: 0, the scalar types T_I16 to T_PTR, and TBAA_COUNT).
 pub(package) const TBAA_TAGS: usize = 16;
+/// The type tag of a `-fblock-counts` counter access (`lir::lower::Lower::count_block`): its static counter
+/// array is never addressed by user code, so it aliases no other access (even an untagged one).
+pub(package) const TBAA_COUNT: u16 = 15;
 
 /// The type tag of an access of type `ty`: its lane's scalar type, 0 for bytes (which may view any object).
 pub(package) const fn tbaa_of(ty: u8) u16 {
