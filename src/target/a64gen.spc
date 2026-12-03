@@ -50,7 +50,7 @@ const V0: u8 = 32; // register number of v0: x registers are 0..31
 // scratch registers alone (overlapping copies stay at `MEM_INLINE`). Variable-size ops emit an inline
 // NEON fast path up to MEM_FAST_* bytes and fall back to libc above that threshold.
 const A64_MEM_INLINE: u64 = 256;
-const MEM_FAST_SET: u32 = 512;
+const MEM_FAST_SET: u32 = 2048;
 const MEM_FAST_CPY: u32 = 512;
 const MEM_FAST_MOVE: u32 = 64;
 
@@ -1221,6 +1221,12 @@ extend Gen {
             }
             vec = vec || is_vec(vt);
             if (v & (VPARAM | VFLAG)) == 0 && v != VNONE && self.cr.lv.pfold[v as usize] && self.cr.nuse.len() < 64 {
+                // `conj_flags` unlocks each leaf comparison's temporaries before the next `ccmp`, so a
+                // `FOLD_CCMP` chain needs at most two live registers at once regardless of chain length.
+                if self.cr.lv.conj[v as usize] != 0 {
+                    n += 2;
+                    continue;
+                }
                 lver::uses(b, b.insts[v as usize], &mut self.cr.nuse2);
                 for j in 0..self.cr.nuse2.len() {
                     self.cr.nuse.push(self.cr.nuse2[j]);
@@ -3190,29 +3196,62 @@ extend Gen {
     }
 
     // Copy `n` bytes from `sb` + `so` to `db` + `do` (registers or sp) through x16 and v30.
-    fn copy_mem(self: &mut Self, db: u32, do0: i64, sb: u32, so0: i64, n: u32) {
+    fn copy_mem(self: &mut Self, db0: u32, do0: i64, sb0: u32, so0: i64, n: u32) {
+        let mut db = db0;
+        let mut do_ = do0;
+        let mut sb = sb0;
+        let mut so = so0;
+        // Materialize base pointers into x16/x17 when a 32-byte copy's offset does not fit `ldp/stp q`
+        // (e.g. > 1008 or 8-byte aligned), avoiding single-Q fallback and per-chunk `mov x17, #off`.
+        if n >= 32 && n <= 1040 {
+            let need_s = !qpair_fits(so) || !qpair_fits(so + (n - 32) as i64);
+            let need_d = !qpair_fits(do_) || !qpair_fits(do_ + (n - 32) as i64);
+            let s_small = so > -4096 && so < 4096;
+            let d_small = do_ > -4096 && do_ < 4096;
+            if need_s && need_d && sb != a::IP1 && db != a::IP0 && (db != a::IP1 || s_small && d_small) {
+                self.add_off(a::IP0 as u8, sb, so);
+                self.add_off(a::IP1 as u8, db, do_);
+                sb = a::IP0;
+                so = 0;
+                db = a::IP1;
+                do_ = 0;
+            } else if need_s && db != a::IP0 && (sb != a::IP1 || s_small) && (db != a::IP1 || s_small) {
+                self.add_off(a::IP0 as u8, sb, so);
+                sb = a::IP0;
+                so = 0;
+            } else if need_d && sb != a::IP1 && (db != a::IP1 || d_small) {
+                self.add_off(a::IP1 as u8, db, do_);
+                db = a::IP1;
+                do_ = 0;
+            }
+        }
         let mut at: u32 = 0;
         // Chunks of 32 (one LDP and one STP of q30 and q31, as clang's, where the pair forms reach both
         // offsets), 16, 8, 4, 2 and 1 bytes: at most n / 16 + 4 steps.
         while at < n {
             let left = n - at;
-            if left >= 32 && qpair_fits(so0 + at as i64) && qpair_fits(do0 + at as i64) {
+            if left >= 32 && qpair_fits(so + at as i64) && qpair_fits(do_ + at as i64) {
                 self.frame_use(sb);
                 self.frame_use(db);
-                self.emit(a::ldstp(a::M_VQ, true, 2, 30, 31, sb, (so0 + at as i64) as i32));
-                self.emit(a::ldstp(a::M_VQ, false, 2, 30, 31, db, (do0 + at as i64) as i32));
+                self.emit(a::ldstp(a::M_VQ, true, 2, 30, 31, sb, (so + at as i64) as i32));
+                self.emit(a::ldstp(a::M_VQ, false, 2, 30, 31, db, (do_ + at as i64) as i32));
                 at += 32;
                 continue;
             }
             let step = chunk(left, 16);
-            let m = ast::pick(step == 16, a::M_VQ, size_kind(step));
-            let r = if m == a::M_VQ {
-                V0 + 30
+            let m = if step == 16 {
+                a::M_VQ
+            } else if step == 8 {
+                a::M_VD
+            } else if step == 4 {
+                a::M_VS
+            } else if step == 2 {
+                a::M_VH
             } else {
-                a::IP0 as u8
+                a::M_VB
             };
-            self.mem(m, true, r, sb, so0 + at as i64);
-            self.mem(m, false, r, db, do0 + at as i64);
+            self.mem(m, true, V0 + 30, sb, so + at as i64);
+            self.mem(m, false, V0 + 30, db, do_ + at as i64);
             at += step;
         }
     }
@@ -3444,6 +3483,28 @@ extend Gen {
         }
         if self.cr.btest_x == self.cr.vx(v) && self.flags_kept(self.btest_at, self.btest_w) {
             return self.cr.btest_cc;
+        }
+        // Reuse hardware NZCV when an earlier `O_ICMP` already emitted `cmp` (SUBS XZR/WZR) on the
+        // same SSA operands and nothing since wrote flags.
+        let b = self.cr.b();
+        if self.cr.btest_x < b.insts.len() as u32 && self.cr.lv.conj[v as usize] == 0 && self.cr.lv.conj[self.cr.btest_x as usize] == 0 && self.flags_kept(
+            self.btest_at,
+            self.btest_w,
+        ) {
+            let is_cmp = (self.btest_w & 0x7F00001F) == 0x7100001F || (self.btest_w & 0x7FE0FC1F) == 0x6B00001F;
+            let prev = b.insts[self.cr.btest_x as usize];
+            let cur = b.insts[v as usize];
+            if is_cmp && prev.op == O_ICMP && cur.op == O_ICMP && self.ext_use(prev.a) == 0 && self.ext_use(prev.b) == 0 {
+                let bits = type_bits(self.cr.vt(cur.a), self.cr.ptr);
+                if bits >= 32 || signed_cond(cur.aux) == signed_cond(prev.aux) {
+                    if cur.a == prev.a && cur.b == prev.b {
+                        return icond(cur.aux);
+                    }
+                    if cur.a == prev.b && cur.b == prev.a {
+                        return icond(mirror(cur.aux));
+                    }
+                }
+            }
         }
         let cc = if self.cr.lv.conj[v as usize] != 0 {
             self.conj_flags(v)
@@ -5770,7 +5831,11 @@ extend Gen {
             let addr = (x & 0x1F000000) == 0x0B000000 && (x >> 29 & 1) == 0;
             let csel = (x & 0x1FE00000) == 0x1A800000 && (x >> 29 & 1) == 0;
             let ldst = (x & 0x0A000000) == 0x08000000;
-            if !(movw || logi || logr || addi || addr || csel || ldst) {
+            let bfm = (x & 0x1F800000) == 0x13000000 || (x & 0x1F800000) == 0x13800000;
+            let dp12 = (x & 0x5FE00000) == 0x5AC00000 || (x & 0x5FE00000) == 0x1AC00000;
+            let dp3 = (x & 0x1F000000) == 0x1B000000;
+            let adr = (x & 0x1F000000) == 0x10000000;
+            if !(movw || logi || logr || addi || addr || csel || ldst || bfm || dp12 || dp3 || adr) {
                 return false;
             }
         }
@@ -5828,7 +5893,11 @@ extend Gen {
         if is_v(ty) {
             self.emit(a::fcsel(ty == T_F64, rd - V0, rb - V0, rc - V0, cc));
         } else {
-            self.emit(a::csel(true, 0, 0, rd, rb, rc, cc));
+            let bits = type_bits(ty, self.cr.ptr);
+            self.emit(a::csel(bits == 64, 0, 0, rd, rb, rc, cc));
+            if bits == 32 {
+                self.cr.va.index_mut(i as usize).clean = true;
+            }
         }
         return true;
     }
@@ -5876,6 +5945,9 @@ extend Gen {
                 (1u32, 1u32)
             };
             self.emit(a::csel(sf, op, o2, rd, rx, rm, cond));
+            if bits == 32 {
+                self.cr.va.index_mut(i as usize).clean = true;
+            }
             return true;
         }
         let mut kb: u64 = 0;
@@ -5897,6 +5969,9 @@ extend Gen {
         let rd = self.def_step(i) as u32;
         // `csinc rd, x, zr` gives 1 where the condition fails, `csinv rd, x, zr` all ones.
         self.emit(a::csel(sf, (k != 1) as u32, (k == 1) as u32, rd, rx, a::ZR, cond));
+        if bits == 32 {
+            self.cr.va.index_mut(i as usize).clean = true;
+        }
         return true;
     }
 

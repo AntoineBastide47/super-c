@@ -6158,15 +6158,15 @@ extend Live {
     }
 
     // Spill weight of one memory access in block `k` for collective callee-saved pair opening: rare and
-    // cold blocks keep their raw frequency; non-rare blocks have a floor (`FREQ_ENTRY / 8`, or
-    // `FREQ_ENTRY / 2` inside a loop) so deep non-rare branch chains in large functions do not lock out
-    // unused callee-saved pairs while 16+ spill ops or 4+ loop spills pile up.
+    // cold blocks keep their raw frequency; non-rare blocks have a floor (`FREQ_ENTRY / 4`, or
+    // `FREQ_ENTRY / 2` inside a loop) so deep non-rare branch chains in large functions open an unused
+    // callee-saved pair once it saves at least 8 non-rare spill ops (or 4 loop spills).
     const fn spill_wt(self: &Self, b: &Body, k: u32) u64 {
         let f = self.freq[k as usize];
         if self.rare[k as usize] || (b.blocks[k as usize].flags & BLOCK_COLD) != 0 {
             return f;
         }
-        let floor = ast::pick(self.inner[k as usize] != NONE, FREQ_ENTRY / 2, FREQ_ENTRY / 8);
+        let floor = ast::pick(self.inner[k as usize] != NONE, FREQ_ENTRY / 2, FREQ_ENTRY / 3);
         return f.max(floor);
     }
 

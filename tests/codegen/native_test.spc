@@ -8932,8 +8932,8 @@ b0(v0: i32, v1: i32):
         object_of(lir, tgt::axis_index("linux", false), tgt::axis_index("aarch64", true), 0, &mut obj),
         "the arm64 object",
     );
-    // subs w2, w0, w1; csel x0, xzr, x2, lo (6B010002 9A8233E0).
-    let ss: [u8; 8] = [0x02, 0x00, 0x01, 0x6B, 0xE0, 0x33, 0x82, 0x9A];
+    // subs w2, w0, w1; csel w0, wzr, w2, lo (6B010002 1A8233E0).
+    let ss: [u8; 8] = [0x02, 0x00, 0x01, 0x6B, 0xE0, 0x33, 0x82, 0x1A];
     assert(holds(&obj, ss[0..8]), "satsub");
     let drv = M"(#include <stdint.h>
 uint32_t satsub(uint32_t, uint32_t);
@@ -29956,4 +29956,95 @@ int main(void) {
         assert_eq(run_native(lir, drv), 0);
         assert_eq(run_wasm(lir, drv), 0);
     }
+}
+
+// arm64: inline 72-byte memcpy at a large (>1008) or 8-byte aligned offset materializes base pointers
+// into x16/x17 and emits 32-byte `ldp/stp q30, q31` pairs instead of falling back to single-Q copies.
+@test
+fn arm64_copy_mem_large_and_unaligned_offset_uses_qpair() {
+    let lir = M"(lir ptr 8
+sym @f fn global
+fn @f
+  sig (ptr) -> void
+  slot s0 size 1120 align 3
+  slot s1 size 80 align 3
+b0(v0: ptr):
+  v1 = slotaddr s0
+  v2 = slotaddr s1
+  v3 = ptradd v1+1032
+  v4 = ptradd v2+8
+  v5 = iconst.i64 72
+  memcpy v4, v3, v5
+  memcpy v0, v4, v5
+  ret
+)";
+    let mut a64 = Vector::<u8>::new();
+    assert(object_of(lir, tgt::axis_index("linux", false), tgt::axis_index("aarch64", true), 0, &mut a64), "arm64");
+    // LDP q30, q31, [Xn, #imm]: 0xAD407C1E (mask 0xFFC07C1F) and STP q30, q31, [Xn, #imm]: 0xAD007C1E.
+    assert(elf_text_count(&a64, 0xFFC07C1F, 0xAD407C1E) >= 2, "emits at least two ldp q30, q31");
+    assert(elf_text_count(&a64, 0xFFC07C1F, 0xAD007C1E) >= 2, "emits at least two stp q30, q31");
+}
+
+// arm64: two selects on different conditions of the same `cmp wA, wB` separated by non-flag ALU
+// (`lsl`, `orr`) reuse NZCV without re-emitting `cmp`, and 32-bit `csel wD` marks the result clean
+// so `zext.i64` emits no redundant `mov wD, wS`.
+@test
+fn arm64_same_operand_cmp_reuses_nzcv_and_32bit_csel_is_clean() {
+    let lir = M"(lir ptr 8
+sym @f fn global
+fn @f
+  sig (i32, i32) -> i64
+b0(v0: i32, v1: i32):
+  v2 = icmp.ult v0, v1
+  v3 = select.i32 v2, v0, v1
+  v4 = zext.i64 v3
+  v5 = iconst.i64 31
+  v6 = shl.i64 v4, v5
+  v7 = iconst.i64 -9223372036854775808
+  v8 = or.i64 v6, v7
+  v9 = icmp.ugt v0, v1
+  v10 = select.i32 v9, v0, v1
+  v11 = zext.i64 v10
+  v12 = or.i64 v8, v11
+  ret v12
+)";
+    let mut a64 = Vector::<u8>::new();
+    assert(object_of(lir, tgt::axis_index("linux", false), tgt::axis_index("aarch64", true), 0, &mut a64), "arm64");
+    // Only one 32-bit CMP reg (SUBS WZR, Wn, Wm: 0x6B00001F mask 0xFFE0FC1F).
+    assert_eq(elf_text_count(&a64, 0xFFE0FC1F, 0x6B00001F), 1);
+    // Two 32-bit CSEL (0x1A800000 mask 0xFFE00C00) and zero 32-bit MOV reg (ORR Wd, WZR, Wm: 0x2A0003E0 mask 0xFFE0FFE0).
+    assert_eq(elf_text_count(&a64, 0xFFE00C00, 0x1A800000), 2);
+    assert_eq(elf_text_count(&a64, 0xFFE0FFE0, 0x2A0003E0), 0);
+}
+
+// arm64: a `FOLD_CCMP` chain of 4 comparisons feeding a select must NOT multiply `own_need` by all
+// leaf operands (since `conj_flags` unlocks each comparison before the next `ccmp`), so 8 live
+// values across the chain stay in scratch registers with zero stack spills.
+@test
+fn arm64_conj_chain_own_need_does_not_starve_scratch_regs() {
+    let lir = M"(lir ptr 8
+sym @f fn global
+fn @f
+  sig (i64, i64, i64, i64, i64, i64, i64, i64) -> i64
+b0(v0: i64, v1: i64, v2: i64, v3: i64, v4: i64, v5: i64, v6: i64, v7: i64):
+  v8 = icmp.ult v0, v1
+  v9 = icmp.ult v2, v3
+  v10 = and.i8 v8, v9
+  v11 = icmp.ult v4, v5
+  v12 = and.i8 v10, v11
+  v13 = icmp.ult v6, v7
+  v14 = and.i8 v12, v13
+  v15 = select.i64 v14, v0, v1
+  v16 = add.i64 v15, v2
+  v17 = add.i64 v16, v3
+  v18 = add.i64 v17, v4
+  v19 = add.i64 v18, v5
+  v20 = add.i64 v19, v6
+  v21 = add.i64 v20, v7
+  ret v21
+)";
+    let mut a64 = Vector::<u8>::new();
+    assert(object_of(lir, tgt::axis_index("linux", false), tgt::axis_index("aarch64", true), 0, &mut a64), "arm64");
+    // Leaf function with 8 live values and 4-compare ccmp chain: zero stack frame (`sub sp, sp, #imm`: 0xD10003FF mask 0xFF8003FF).
+    assert_eq(elf_text_count(&a64, 0xFF8003FF, 0xD10003FF), 0);
 }

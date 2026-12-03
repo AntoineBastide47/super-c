@@ -9497,9 +9497,13 @@ extend Lower {
             self.pkg.syms.index_mut(s as usize).cold = true;
         }
         let y = self.pkg.syms[s as usize];
-        if a.at_const(n).kind == NodeKind::NODE_FUNCTION && !vis_exported(a.ext(n).function.vis) && a.ext(n).function.generics.len == 0 && a.member_of.get(
-            &n,
-        ).is_none() && !y.used && y.sect == NONE && self.pkg.spell(y.name) != "main" {
+        let ct = a.container_of(n);
+        let inherent = ct == NODE_NONE || a.at_const(ct).kind == NodeKind::NODE_EXTEND && a.ext(ct).extend_def.interface_type == NODE_NONE && a.ext(
+            ct,
+        ).extend_def.generics.len == 0;
+        if a.at_const(n).kind == NodeKind::NODE_FUNCTION && !vis_exported(a.ext(n).function.vis) && a.ext(n).function.generics.len == 0 && inherent && !y.used && y.sect == NONE && self.pkg.spell(
+            y.name,
+        ) != "main" {
             self.pkg.syms.index_mut(s as usize).internal = true;
         }
     }

@@ -6076,22 +6076,8 @@ extend Opt {
                     changed = true;
                 }
             }
-            if self.pre_d_args.len() != 0 {
-                let td_i = b.blocks[self.pre_dom as usize].start + b.blocks[self.pre_dom as usize].len - 1;
-                let mut td = b.insts[td_i as usize];
-                let ed = b.edge(k as u32, &self.pre_d_args);
-                if b.edge_target(td.b) == k as u32 {
-                    td.b = ed;
-                } else {
-                    td.c = ed;
-                }
-                b.insts[td_i as usize] = td;
-                let tc_i = b.blocks[self.pre_cold as usize].start + b.blocks[self.pre_cold as usize].len - 1;
-                let ec = b.edge(k as u32, &self.pre_c_args);
-                b.insts[tc_i as usize] = jump(ec);
-                self.pre_d_args.truncate(0);
-                self.pre_c_args.truncate(0);
-            }
+            self.pre_d_args.truncate(0);
+            self.pre_c_args.truncate(0);
             self.pre_dom = NONE;
             self.pre_cold = NONE;
             if self.end_pstate.len() == dep {
@@ -6858,7 +6844,8 @@ extend Opt {
         let p1 = self.preds[self.pred_at[j as usize] as usize + 1];
         let only = self.pred_at[j as usize + 1] - self.pred_at[j as usize] == 2 && (p0 == s0 && p1 == s1 || p0 == s1 && p1 == s0);
         let jb = b.blocks[j as usize];
-        if !self.selectable(b, e0, e1, true) {
+        let in_loop = k as usize < self.inner.len() && self.inner[k as usize] != NONE;
+        if !self.selectable(b, e0, e1, true, in_loop) {
             return NONE;
         }
         self.selected = true;
@@ -6866,12 +6853,35 @@ extend Opt {
         self.speculate(b, k, s0);
         self.speculate(b, k, s1);
         let mut args = Vector::<Value>::with_capacity(jb.param_len as usize);
+        let mut seen_t: [u8; 8] = [0; 8];
+        let mut seen_x: [Value; 8] = [VNONE; 8];
+        let mut seen_y: [Value; 8] = [VNONE; 8];
+        let mut seen_v: [Value; 8] = [VNONE; 8];
+        let mut nseen: u32 = 0;
         for q in 0..jb.param_len as u32 {
             let x = self.val(b.edge_arg(e0, q));
             let y = self.val(b.edge_arg(e1, q));
             let mut v = x;
             if x != y {
-                v = self.side_select(pk, b, k, i, b.params[(jb.param_start + q) as usize], t.a, x, y);
+                let ty = b.params[(jb.param_start + q) as usize];
+                let mut found = false;
+                for s in 0..nseen {
+                    if seen_t[s as usize] == ty && seen_x[s as usize] == x && seen_y[s as usize] == y {
+                        v = seen_v[s as usize];
+                        found = true;
+                        break;
+                    }
+                }
+                if !found {
+                    v = self.side_select(pk, b, k, i, ty, t.a, x, y);
+                    if nseen < 8 {
+                        seen_t[nseen as usize] = ty;
+                        seen_x[nseen as usize] = x;
+                        seen_y[nseen as usize] = y;
+                        seen_v[nseen as usize] = v;
+                        nseen += 1;
+                    }
+                }
             }
             if only {
                 self.prepl[(jb.param_start + q) as usize] = v;
@@ -6900,12 +6910,18 @@ extend Opt {
                 break;
             }
             let u = term(b, x);
-            if u.op != O_BR || b.edge_target(u.b) != b.edge_target(t.b) || b.edge_target(u.c) == b.edge_target(t.b) || self.speculated(
-                pk,
-                b,
-                k,
-                x,
-            ) > 1 {
+            let sc = self.speculated(pk, b, k, x);
+            let mut flag_chain = sc > 1 && sc <= 3;
+            if flag_chain {
+                for ix in xb.start..xb.start + xb.len - 1 {
+                    let op = b.insts[ix as usize].op;
+                    if op != O_ICONST && op != O_FCONST && op != O_ICMP && !(b.insts[ix as usize].ty == T_I8 && (op == O_AND || op == O_OR)) {
+                        flag_chain = false;
+                        break;
+                    }
+                }
+            }
+            if u.op != O_BR || b.edge_target(u.b) != b.edge_target(t.b) || b.edge_target(u.c) == b.edge_target(t.b) || sc > 1 && !flag_chain {
                 break;
             }
             let mut same = true;
@@ -6945,8 +6961,13 @@ extend Opt {
     // Whether edges `e0` and `e1` into one block differ in 1 to MAX_SELECTS arguments, each an integer of up
     // to 64 bits, a pointer or a scalar float: the selects of an if-conversion (`diamond`). The walk's
     // replacements apply when `walk`.
-    const fn selectable(self: &Self, b: &Body, e0: u32, e1: u32, walk: bool) bool {
-        let jb = b.blocks[b.edge_target(e0) as usize];
+    const fn selectable(self: &Self, b: &Body, e0: u32, e1: u32, walk: bool, in_loop: bool) bool {
+        let jt = b.edge_target(e0);
+        let jb = b.blocks[jt as usize];
+        let limit = ast::pick(in_loop && term(b, jt).op != O_JMP, MAX_SELECTS + 1, MAX_SELECTS);
+        let mut seen_t: [u8; 8] = [0; 8];
+        let mut seen_x: [Value; 8] = [VNONE; 8];
+        let mut seen_y: [Value; 8] = [VNONE; 8];
         let mut nsel: u32 = 0;
         for q in 0..jb.param_len as u32 {
             let (x, y) = if walk {
@@ -6959,10 +6980,25 @@ extend Opt {
                 if !(is_int(ty) && ty != T_I128 || ty == T_PTR || ty == T_F32 || ty == T_F64) {
                     return false;
                 }
-                nsel += 1;
+                let mut dup = false;
+                for s in 0..nsel {
+                    if seen_t[s as usize] == ty && seen_x[s as usize] == x && seen_y[s as usize] == y {
+                        dup = true;
+                        break;
+                    }
+                }
+                if !dup {
+                    if nsel >= limit {
+                        return false;
+                    }
+                    seen_t[nsel as usize] = ty;
+                    seen_x[nsel as usize] = x;
+                    seen_y[nsel as usize] = y;
+                    nsel += 1;
+                }
             }
         }
-        return nsel != 0 && nsel <= MAX_SELECTS;
+        return nsel != 0;
     }
 
     // Branch `t`, instruction `i` ending block `k`, whose sides each enter a block that `k` alone enters,
@@ -10748,6 +10784,13 @@ extend Opt {
             b.insts[(bk.start + bk.len - 1) as usize] = jump(self.settle[2 * x + 1]);
             any = true;
         }
+        if !any {
+            for j in 1..nb {
+                if self.rpo[j] != NONE && self.push_thread_params(b, j as u32) {
+                    any = true;
+                }
+            }
+        }
         for k in 0..nb {
             if self.rpo[k] == NONE {
                 continue;
@@ -10768,18 +10811,37 @@ extend Opt {
                     self.rethru = true;
                     continue;
                 }
-                let q = self.threadable(b, k as u32, j);
+                let (q, tty, inv) = self.threadable(b, k as u32, j);
                 if q != NONE && !self.diamond_side(pk, b, k as u32, t.a, j) {
                     let jt = term(b, j);
-                    let a = b.edge_arg(t.a, q);
-                    t = Inst {
-                        op: O_BR,
-                        ty: T_NONE,
-                        aux: jt.aux,
-                        a: a,
-                        b: self.thread_edge(b, t.a, j, jt.b),
-                        c: self.thread_edge(b, t.a, j, jt.c),
+                    let mut a = b.edge_arg(t.a, q);
+                    let ok = if tty == T_NONE {
+                        true
+                    } else if (a & (VPARAM | VFLAG)) == 0 && a != VNONE && b.insts[a as usize].op == O_ZEXT && b.type_of(
+                        b.insts[a as usize].a,
+                    ) == tty {
+                        a = b.insts[a as usize].a;
+                        true
+                    } else {
+                        false
                     };
+                    if ok {
+                        let eb = self.thread_edge(b, t.a, j, jt.b);
+                        let ec = self.thread_edge(b, t.a, j, jt.c);
+                        let aux = if inv && jt.aux != 0 {
+                            (BR_ODDS + 2 - jt.aux as u32) as u16
+                        } else {
+                            jt.aux
+                        };
+                        t = Inst {
+                            op: O_BR,
+                            ty: T_NONE,
+                            aux: aux,
+                            a: a,
+                            b: ast::pick(inv, ec, eb),
+                            c: ast::pick(inv, eb, ec),
+                        };
+                    }
                 }
             } else if t.op == O_BR {
                 t.b = self.follow(pk, b, k as u32, t.b, t.a, 1);
@@ -11447,7 +11509,7 @@ extend Opt {
                 n += 1;
             }
         }
-        return n <= SPEC_MAX && self.selectable(b, direct, oe, false);
+        return n <= SPEC_MAX && self.selectable(b, direct, oe, false, false);
     }
 
     // The edge of block `j`'s branch or switch that every edge into `j` decides alike (`decide`): `j` is
@@ -12311,27 +12373,364 @@ extend Opt {
         return Some(r);
     }
 
-    // The index of the parameter of block `j` that its branch tests, when `j` holds that branch alone,
-    // heads no loop and is not block `k`, and neither side heads a loop; NONE when not.
-    const fn threadable(self: &Self, b: &Body, k: u32, j: u32) u32 {
+    // When block `j` is a branch on one of its parameters (directly, through a lone `O_TRUNC`, or
+    // through `O_TRUNC` + `icmp.eq/ne(..., 0)` read only by that branch), return
+    // `(param_index, trunc_ty, invert)`; `(NONE, T_NONE, false)` otherwise.
+    const fn branch_param(self: &Self, b: &Body, j: u32) (u32, u8, bool) {
+        let jb = b.blocks[j as usize];
+        let jt = term(b, j);
+        if jt.op != O_BR || self.hdr[j as usize] {
+            return (NONE, T_NONE, false);
+        }
+        let mut pv = VNONE;
+        let mut tty = T_NONE;
+        let mut inv = false;
+        let mut excl0 = NONE;
+        let mut excl1 = NONE;
+        if jb.len == 1 && (jt.a & VPARAM) != 0 {
+            pv = jt.a;
+        } else if jb.len == 2 && jt.a == jb.start {
+            let x = b.insts[jb.start as usize];
+            if x.op == O_TRUNC && (x.a & VPARAM) != 0 && self.ireader[jb.start as usize] == NONE {
+                pv = x.a;
+                tty = x.ty;
+                excl0 = jb.start;
+            } else if x.op == O_ICMP && (x.aux == C_EQ || x.aux == C_NE) && (x.a & VPARAM) != 0 && int_bits(b, x.b) == Some(
+                0u64,
+            ) && b.type_of(x.a) == T_I8 && self.ireader[jb.start as usize] == NONE {
+                pv = x.a;
+                inv = x.aux == C_EQ;
+                excl0 = jb.start;
+            }
+        } else if jb.len == 3 && jt.a == jb.start + 1 {
+            let x = b.insts[jb.start as usize];
+            let c = b.insts[(jb.start + 1) as usize];
+            if x.op == O_TRUNC && x.ty == T_I8 && (x.a & VPARAM) != 0 && c.op == O_ICMP && (c.aux == C_EQ || c.aux == C_NE) && c.a == jb.start && int_bits(
+                b,
+                c.b,
+            ) == Some(0u64) && self.ireader[jb.start as usize] == NONE && self.ireader[(jb.start + 1) as usize] == NONE {
+                pv = x.a;
+                tty = x.ty;
+                inv = c.aux == C_EQ;
+                excl0 = jb.start;
+                excl1 = jb.start + 1;
+            }
+        }
+        if pv == VNONE {
+            return (NONE, T_NONE, false);
+        }
+        if excl0 != NONE {
+            for q in 0..b.edge_nargs(jt.b) {
+                let a = b.edge_arg(jt.b, q);
+                if a == excl0 || a == excl1 {
+                    return (NONE, T_NONE, false);
+                }
+            }
+            for q in 0..b.edge_nargs(jt.c) {
+                let a = b.edge_arg(jt.c, q);
+                if a == excl0 || a == excl1 {
+                    return (NONE, T_NONE, false);
+                }
+            }
+        }
+        let p = pv & ~VPARAM;
+        if p < jb.param_start || p >= jb.param_start + jb.param_len as u32 {
+            return (NONE, T_NONE, false);
+        }
+        return (p - jb.param_start, tty, inv);
+    }
+
+    // When block `j` is a branch on one of its parameters (directly or through a lone `O_TRUNC`),
+    // push any other parameter read solely under a single-predecessor branch target down into that
+    // target's parameters so `threadable` can thread predecessors past `j`.
+    fn push_thread_params(self: &mut Self, b: &mut Body, j: u32) bool {
+        let (bp, tty, _) = self.branch_param(b, j);
+        if bp == NONE {
+            return false;
+        }
+        let jb = b.blocks[j as usize];
+        let jt = term(b, j);
+        let b0 = b.edge_target(jt.b);
+        let b1 = b.edge_target(jt.c);
+        if b0 == j || b1 == j || b0 == b1 || self.hdr[b0 as usize] || self.hdr[b1 as usize] {
+            return false;
+        }
+        if self.preader[(jb.param_start + bp) as usize] != NONE {
+            return false;
+        }
+        // Require at least one `O_JMP` predecessor that can actually thread through `j`.
+        let mut has_jmp = false;
+        for px in self.pred_at[j as usize]..self.pred_at[j as usize + 1] {
+            let pr = self.preds[px as usize];
+            let pt = term(b, pr);
+            if pr != j && pt.op == O_JMP && b.edge_target(pt.a) == j {
+                if tty == T_NONE {
+                    has_jmp = true;
+                    break;
+                }
+                let a = b.edge_arg(pt.a, bp);
+                if (a & (VPARAM | VFLAG)) == 0 && a != VNONE && b.insts[a as usize].op == O_ZEXT && b.type_of(
+                    b.insts[a as usize].a,
+                ) == tty {
+                    has_jmp = true;
+                    break;
+                }
+            }
+        }
+        if !has_jmp {
+            return false;
+        }
+        let b0_only = self.pred_at[b0 as usize + 1] - self.pred_at[b0 as usize] == 1 && self.preds[self.pred_at[b0 as usize] as usize] == j && b.blocks[b0 as usize].param_len == 0;
+        let b1_only = self.pred_at[b1 as usize + 1] - self.pred_at[b1 as usize] == 1 && self.preds[self.pred_at[b1 as usize] as usize] == j && b.blocks[b1 as usize].param_len == 0;
+        let mut p0 = StaticVector::<u32, 8>::new();
+        let mut p1 = StaticVector::<u32, 8>::new();
+        for q in jb.param_start..jb.param_start + jb.param_len as u32 {
+            let rd = self.preader[q as usize];
+            if rd == NONE {
+                continue;
+            }
+            if rd == MULTI {
+                return false;
+            }
+            if b0_only && (rd == b0 || self.dominates(b0, rd)) && p0.len() < 8 {
+                p0.push(q);
+            } else if b1_only && (rd == b1 || self.dominates(b1, rd)) && p1.len() < 8 {
+                p1.push(q);
+            } else {
+                return false;
+            }
+        }
+        if p0.len() == 0 && p1.len() == 0 {
+            return false;
+        }
+        let mut new_t = jt;
+        let sides: [(u32, bool); 2] = [(b0, true), (b1, false)];
+        for si in 0..2 {
+            let dst = sides[si].0;
+            let is_b = sides[si].1;
+            let n = if is_b {
+                p0.len()
+            } else {
+                p1.len()
+            };
+            if n == 0 {
+                continue;
+            }
+            let ps = b.params.len() as u32;
+            self.uses.truncate(0);
+            for k in 0..n {
+                let q = if is_b {
+                    p0[k]
+                } else {
+                    p1[k]
+                };
+                let qrd = self.preader[q as usize];
+                b.params.push(b.params[q as usize]);
+                self.pblock.push(dst);
+                self.pcount.push(2);
+                self.puser.push(NONE);
+                self.preader.push(ast::pick(qrd == dst, NONE, qrd));
+                self.preader[q as usize] = NONE;
+                self.uses.push(VPARAM | q);
+            }
+            b.blocks.index_mut(dst as usize).param_start = ps;
+            b.blocks.index_mut(dst as usize).param_len = n as u16;
+            let ne = b.edge(dst, &self.uses);
+            if is_b {
+                new_t.b = ne;
+            } else {
+                new_t.c = ne;
+            }
+            // Rewrite every use of pushed parameters in blocks dominated by `dst`.
+            for k in 0..b.blocks.len() {
+                if self.rpo[k] == NONE || k as u32 != dst && !self.dominates(dst, k as u32) {
+                    continue;
+                }
+                let bk = b.blocks[k];
+                for ix in bk.start..bk.start + bk.len {
+                    let mut u = b.insts[ix as usize];
+                    let fm = op_info(u.op).form;
+                    let mut ch = false;
+                    if lv::operand_a(fm) && (u.a & VPARAM) != 0 {
+                        let q = u.a & ~VPARAM;
+                        for r in 0..n {
+                            let pq = if is_b {
+                                p0[r]
+                            } else {
+                                p1[r]
+                            };
+                            if q == pq {
+                                u.a = VPARAM | ps + r as u32;
+                                ch = true;
+                                break;
+                            }
+                        }
+                    }
+                    if lv::operand_b(fm) && (u.b & VPARAM) != 0 {
+                        let q = u.b & ~VPARAM;
+                        for r in 0..n {
+                            let pq = if is_b {
+                                p0[r]
+                            } else {
+                                p1[r]
+                            };
+                            if q == pq {
+                                u.b = VPARAM | ps + r as u32;
+                                ch = true;
+                                break;
+                            }
+                        }
+                    }
+                    if lv::operand_c(fm) && (u.c & VPARAM) != 0 {
+                        let q = u.c & ~VPARAM;
+                        for r in 0..n {
+                            let pq = if is_b {
+                                p0[r]
+                            } else {
+                                p1[r]
+                            };
+                            if q == pq {
+                                u.c = VPARAM | ps + r as u32;
+                                ch = true;
+                                break;
+                            }
+                        }
+                    }
+                    if fm == F_CALL || fm == F_CALLIND {
+                        for m in 0..u.aux as u32 {
+                            let v = b.pool[(u.c + m) as usize];
+                            if (v & VPARAM) != 0 {
+                                let q = v & ~VPARAM;
+                                for r in 0..n {
+                                    let pq = if is_b {
+                                        p0[r]
+                                    } else {
+                                        p1[r]
+                                    };
+                                    if q == pq {
+                                        b.pool[(u.c + m) as usize] = VPARAM | ps + r as u32;
+                                        ch = true;
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    } else if fm == F_VOP || fm == F_ASM {
+                        for m in 0..u.b {
+                            let v = b.pool[(u.a + m) as usize];
+                            if (v & VPARAM) != 0 {
+                                let q = v & ~VPARAM;
+                                for r in 0..n {
+                                    let pq = if is_b {
+                                        p0[r]
+                                    } else {
+                                        p1[r]
+                                    };
+                                    if q == pq {
+                                        b.pool[(u.a + m) as usize] = VPARAM | ps + r as u32;
+                                        ch = true;
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if u.op == O_JMP || u.op == O_BR || u.op == O_SWITCH {
+                        b.succ_edges(u, &mut self.edges);
+                        for ei in 0..self.edges.len() {
+                            let e = self.edges[ei];
+                            let na = b.edge_nargs(e);
+                            let mut ech = false;
+                            for m in 0..na {
+                                let v = b.edge_arg(e, m);
+                                if (v & VPARAM) != 0 {
+                                    let q = v & ~VPARAM;
+                                    for r in 0..n {
+                                        let pq = if is_b {
+                                            p0[r]
+                                        } else {
+                                            p1[r]
+                                        };
+                                        if q == pq {
+                                            ech = true;
+                                            break;
+                                        }
+                                    }
+                                    if ech {
+                                        break;
+                                    }
+                                }
+                            }
+                            if ech {
+                                self.uses.truncate(0);
+                                for m in 0..na {
+                                    let mut v = b.edge_arg(e, m);
+                                    if (v & VPARAM) != 0 {
+                                        let q = v & ~VPARAM;
+                                        for r in 0..n {
+                                            let pq = if is_b {
+                                                p0[r]
+                                            } else {
+                                                p1[r]
+                                            };
+                                            if q == pq {
+                                                v = VPARAM | ps + r as u32;
+                                                break;
+                                            }
+                                        }
+                                    }
+                                    self.uses.push(v);
+                                }
+                                let ne = b.edge(b.edge_target(e), &self.uses);
+                                if u.op == O_JMP {
+                                    u.a = ne;
+                                } else if u.op == O_BR {
+                                    if ei == 0 {
+                                        u.b = ne;
+                                    } else {
+                                        u.c = ne;
+                                    }
+                                } else {
+                                    b.pool[(u.c + ei as u32) as usize] = ne;
+                                }
+                                ch = true;
+                            }
+                        }
+                    }
+                    if ch {
+                        b.insts[ix as usize] = u;
+                        self.tdirty.push(ix);
+                    }
+                }
+            }
+        }
+        b.insts[(jb.start + jb.len - 1) as usize] = new_t;
+        return true;
+    }
+
+    // The index of the parameter of block `j` that its branch tests (and `trunc_ty` when through a
+    // lone `O_TRUNC`), when `j` heads no loop and is not block `k`, and neither side heads a loop;
+    // `(NONE, T_NONE)` when not.
+    const fn threadable(self: &Self, b: &Body, k: u32, j: u32) (u32, u8, bool) {
+        if j == k || j == 0 {
+            return (NONE, T_NONE, false);
+        }
+        let (bp, tty, inv) = self.branch_param(b, j);
+        if bp == NONE {
+            return (NONE, T_NONE, false);
+        }
         let jb = b.blocks[j as usize];
         let t = term(b, j);
-        if j == k || j == 0 || jb.len != 1 || t.op != O_BR || (t.a & VPARAM) == 0 || self.hdr[j as usize] || self.hdr[b.edge_target(
-            t.b,
-        ) as usize] || self.hdr[b.edge_target(t.c) as usize] {
-            return NONE;
-        }
-        let p = t.a & ~VPARAM;
-        if p < jb.param_start || p >= jb.param_start + jb.param_len as u32 {
-            return NONE;
+        if self.hdr[b.edge_target(t.b) as usize] || self.hdr[b.edge_target(t.c) as usize] {
+            return (NONE, T_NONE, false);
         }
         // The blocks `j` dominates may read its parameters; then `j` stays on every path into them.
         for q in jb.param_start..jb.param_start + jb.param_len as u32 {
             if self.preader[q as usize] != NONE {
-                return NONE;
+                return (NONE, T_NONE, false);
             }
         }
-        return p - jb.param_start;
+        return (bp, tty, inv);
     }
 
     // A new edge for edge `e` into block `j` that continues along `j`'s side `s`: `s`'s target, its
@@ -12704,6 +13103,41 @@ extend Opt {
                 }
             }
             if t.op == O_BR {
+                // Fold `select(t.a, x, y)` arguments along `t`'s edges: `t.a` is 1 on `t.b` and 0 on `t.c`.
+                for side in 0..2 {
+                    let e = ast::pick(side == 0, t.b, t.c);
+                    let na = b.edge_nargs(e);
+                    let mut ch = false;
+                    for q in 0..na {
+                        let a = self.val(b.edge_arg(e, q));
+                        if (a & (VPARAM | VFLAG)) == 0 && a != VNONE && b.insts[a as usize].op == O_SELECT && self.val(
+                            b.insts[a as usize].a,
+                        ) == t.a {
+                            ch = true;
+                            break;
+                        }
+                    }
+                    if ch {
+                        self.uses.truncate(0);
+                        for q in 0..na {
+                            let a = self.val(b.edge_arg(e, q));
+                            if (a & (VPARAM | VFLAG)) == 0 && a != VNONE && b.insts[a as usize].op == O_SELECT && self.val(
+                                b.insts[a as usize].a,
+                            ) == t.a {
+                                let s = b.insts[a as usize];
+                                self.uses.push(self.val(ast::pick(side == 0, s.b, s.c)));
+                            } else {
+                                self.uses.push(a);
+                            }
+                        }
+                        let ne = b.edge(b.edge_target(e), &self.uses);
+                        if side == 0 {
+                            t.b = ne;
+                        } else {
+                            t.c = ne;
+                        }
+                    }
+                }
                 self.step_next(b, k, t);
             }
             self.join_out(pk, b, k, t0, t);
@@ -13271,6 +13705,24 @@ extend Opt {
                 let lo = self.lbound(pk, b, t.a, UB_DEPTH);
                 if lo.is_some() && lo.unwrap() != 0 {
                     b.insts.index_mut(i as usize).aux = CNT_NONZERO;
+                }
+            }
+            // Two's complement negation preserves trailing zeros: `ctz(-x) == ctz(x)` and
+            // `ctz(b - a) == ctz(a - b)` when `a - b` is already in scope (e.g. binary GCD).
+            if lop == O_CTZ && (t.a & (VPARAM | VFLAG)) == 0 && t.a != VNONE && is_int(b.insts[i as usize].ty) {
+                let x = b.insts[t.a as usize];
+                if x.op == O_NEG {
+                    b.insts.index_mut(i as usize).a = x.a;
+                } else if x.op == O_SUB || x.op == O_SUBO {
+                    let probe = Inst { op: O_SUB, ty: x.ty, aux: 0, a: x.b, b: x.a, c: VNONE };
+                    let h = value_hash(b, probe);
+                    let found = switch self.pure.get(&h) {
+                        Some(v) => *v,
+                        None => NONE,
+                    };
+                    if found != NONE && same_value(b, as_plain(b.insts[found as usize]), probe) {
+                        b.insts.index_mut(i as usize).a = found;
+                    }
                 }
             }
             if lop >= O_CLZ && lop <= O_POPCNT && self.narrow_count(pk, b, k, i) || lop == O_TRUNC && self.narrow_const(
@@ -16699,7 +17151,62 @@ extend Opt {
             if big && (t.op != O_CALL || k >= 64 || ((pk.syms[b.syms[t.a as usize] as usize].wargs | pk.syms[b.syms[t.a as usize] as usize].esc) >> k as u64 & 1) != 0) {
                 continue;
             }
-            let m = self.recall(v, self.pprior, T_NONE, self.tprior);
+            let mut m = self.recall(v, self.pprior, T_NONE, self.tprior);
+            if m == VNONE || (m & (VPARAM | VFLAG)) != 0 || b.insts[m as usize].op != O_MEMCPY {
+                // Step back over disjoint non-leaking slot writes (e.g. a sibling argument's copy) in the
+                // same block to find the `O_MEMCPY` into private slot `v`.
+                let vs = if (v & (VPARAM | VFLAG)) == 0 && v as usize < self.pder.len() {
+                    self.pder[v as usize]
+                } else {
+                    NONE
+                };
+                if vs != NONE && !self.pleak[vs as usize] {
+                    let bk = b.blocks[self.blk_of[i as usize] as usize];
+                    let mut wslots = StaticVector::<u32, 16>::new();
+                    let mut j = i;
+                    let mut steps: u32 = 0;
+                    while j > bk.start && steps < 16 {
+                        j -= 1;
+                        let w = b.insts[j as usize];
+                        if self.moved[j as usize] || self.blk_of[j as usize] != self.blk_of[i as usize] {
+                            break;
+                        }
+                        if self.repl[j as usize] != VNONE {
+                            continue;
+                        }
+                        steps += 1;
+                        if w.op == O_MEMCPY && w.a == v {
+                            let bs = if (w.b & (VPARAM | VFLAG)) == 0 && w.b as usize < self.pder.len() {
+                                self.pder[w.b as usize]
+                            } else {
+                                NONE
+                            };
+                            let mut clash = false;
+                            for q in 0..wslots.len() {
+                                if bs == wslots[q] {
+                                    clash = true;
+                                    break;
+                                }
+                            }
+                            if !clash {
+                                m = j;
+                            }
+                            break;
+                        }
+                        if !writes(pk, b, w) {
+                            continue;
+                        }
+                        if (w.op == O_STORE || w.op == O_MEMCPY || w.op == O_MEMSET) && (w.aux & MEM_VOLATILE) == 0 && (w.a & (VPARAM | VFLAG)) == 0 && w.a as usize < self.pder.len() {
+                            let ws = self.pder[w.a as usize];
+                            if ws != NONE && ws != vs && !self.pleak[ws as usize] && wslots.len() < 16 {
+                                wslots.push(ws);
+                                continue;
+                            }
+                        }
+                        break;
+                    }
+                }
+            }
             if m == VNONE || (m & (VPARAM | VFLAG)) != 0 || b.insts[m as usize].op != O_MEMCPY {
                 // A private copy no write touched since, of a source no write touches, passes its source.
                 let size = b.pool[(pt & ~AGG) as usize] as i64;
@@ -16843,6 +17350,38 @@ extend Opt {
         }
         let q = entry_param(b, x);
         if q != NONE && q as usize < b.refs.len() && (b.refs[q as usize] & (REF_READONLY | REF_INNER)) == REF_READONLY {
+            return true;
+        }
+        // A by-value aggregate entry parameter that this body never writes or leaks (`slot_writes`).
+        if q != NONE && b.sig != NONE && q < b.pool[b.sig as usize] && (b.pool[(b.sig + 3 + q) as usize] & AGG) != 0 {
+            let ab = self.base(b, a);
+            if ab != NONE && !self.sesc[ab as usize] {
+                return true;
+            }
+        }
+        // A stack slot whose address never leaks to memory or an escaping call (`pleak`) is untouched by
+        // `t` unless another writable/escaping argument of `t` itself derives from the same slot.
+        let sl = if (a & (VPARAM | VFLAG)) == 0 && a as usize < self.pder.len() {
+            self.pder[a as usize]
+        } else {
+            NONE
+        };
+        if sl != NONE && !self.pleak[sl as usize] {
+            let sy_mask = if t.op == O_CALL {
+                let sy = pk.syms[b.syms[t.a as usize] as usize];
+                sy.wargs | sy.esc
+            } else {
+                ~0u64
+            };
+            for q2 in 0..t.aux as u32 {
+                if q2 == k {
+                    continue;
+                }
+                let av = b.pool[(t.c + q2) as usize];
+                if b.type_of(av) == T_PTR && (av & (VPARAM | VFLAG)) == 0 && av as usize < self.pder.len() && self.pder[av as usize] == sl && (q2 >= 64 || (sy_mask >> q2 as u64 & 1) != 0) {
+                    return false;
+                }
+            }
             return true;
         }
         let c = self.class(a);
@@ -17445,8 +17984,9 @@ extend Opt {
                 let addr = t.op == O_LOAD && t.a == v && u == 0 || t.op == O_STORE && t.a == v && t.b != v || t.op == O_MEMCPY && (t.a == v || t.b == v) && t.c != v || t.op == O_MEMSET && t.a == v && t.b != v && t.c != v || t.op == O_PTRADD && t.a == v && t.b != v;
                 if !addr || (t.op == O_LOAD || t.op == O_STORE) && (t.aux & MEM_VOLATILE) != 0 {
                     self.pesc[self.pder[v as usize] as usize] = true;
-                    // A vector operation accesses memory through its operands and stores none of them.
-                    if !arg_copied(pk, b, t, v) && t.op != O_VOP {
+                    // A vector operation accesses memory through its operands and stores none of them; a direct
+                    // call whose parameter does not escape (`Sym.esc`) keeps no copy of the address past the call.
+                    if !arg_copied(pk, b, t, v) && !call_no_escape(pk, b, t, v) && t.op != O_VOP {
                         self.pleak[self.pder[v as usize] as usize] = true;
                     }
                 }
@@ -17565,6 +18105,56 @@ extend Opt {
                     x = self.before(b, k, i, Inst { op: O_LSHR, ty: w, aux: 0, a: v, b: sh, c: VNONE });
                 }
                 return self.before(b, k, i, Inst { op: O_TRUNC, ty: t.ty, aux: 0, a: x, b: VNONE, c: VNONE });
+            }
+        }
+        // Look ahead in the same block for a wider non-volatile load from the same base that covers
+        // this narrow load (e.g. reading `t.op`/`t.aux` before a struct copy's `load.i32` in
+        // `Opt::emit`), hoisting the wider load here so both this load and the later one share it.
+        if (t.aux & MEM_VOLATILE) == 0 && t.a != VNONE && (t.a & VFLAG) == 0 && !view_word(b, t) {
+            let bk = b.blocks[k as usize];
+            let end = bk.start + bk.len - 1;
+            let mut j = i + 1;
+            let mut steps: u32 = 0;
+            while j < end && steps < 16 {
+                if self.moved[j as usize] || self.repl[j as usize] != VNONE {
+                    j += 1;
+                    continue;
+                }
+                steps += 1;
+                let u = b.insts[j as usize];
+                if u.op == O_LOAD && (u.aux & MEM_VOLATILE) == 0 && self.val(u.a) == t.a {
+                    if is_int(u.ty) && u.ty != T_I128 && u.ty != T_PTR && tbaa(u) == tbaa(t) {
+                        let m = type_bytes(u.ty, pk.ptr_bytes) as i64;
+                        let uoff = (u.c as i32) as i64;
+                        if m > n && uoff <= off && off + n <= uoff + m {
+                            let w = self.before(
+                                b,
+                                k,
+                                i,
+                                Inst { op: O_LOAD, ty: u.ty, aux: u.aux, a: t.a, b: VNONE, c: u.c },
+                            );
+                            self.remember(t.a, u.c, u.ty, w, st, self.member(i));
+                            let mut x = w;
+                            if off != uoff {
+                                let sh = self.constant(b, u.ty, ((off - uoff) * 8) as u64);
+                                x = self.before(b, k, i, Inst { op: O_LSHR, ty: u.ty, aux: 0, a: w, b: sh, c: VNONE });
+                            }
+                            return self.before(
+                                b,
+                                k,
+                                i,
+                                Inst { op: O_TRUNC, ty: t.ty, aux: 0, a: x, b: VNONE, c: VNONE },
+                            );
+                        }
+                    }
+                    j += 1;
+                    continue;
+                }
+                if pure_op(u.op) && speculable(pk, b, u) {
+                    j += 1;
+                    continue;
+                }
+                break;
             }
         }
         return VNONE;
@@ -17850,9 +18440,9 @@ extend Opt {
     // writes in `k` (`pre_j_writes`) is replaced by a new block parameter of `k`, passing `val_d` on the warm
     // edge and inserting a reload at the end of `pre_cold`.
     fn pre_cold_load(self: &mut Self, pk: &Package, b: &mut Body, k: u32, i: u32, t: Inst, st: u32) bool {
-        // Outside loops, restrict cold-side load PRE to pointers (e.g. `Vector.ptr`), which feed indexed
-        // accesses right after the growth check without inflating scalar register pressure (`cap` spills).
-        if self.inner[k as usize] == NONE && t.ty != T_PTR {
+        // Outside loops, restrict cold-side load PRE to pointers and 64-bit scalars (e.g. `Vector.ptr`
+        // and `Vector.cap`, capped at 2 values per diamond), avoiding hot reloads after growth checks.
+        if self.inner[k as usize] == NONE && t.ty != T_PTR && t.ty != T_I64 {
             return false;
         }
         if self.pre_d_args.len() >= 2 || self.pre_j_writes.len() > 16 || !(is_int(t.ty) && t.ty != T_I128 || t.ty == T_PTR || t.ty == T_F32 || t.ty == T_F64) || !self.safe_load(
@@ -17905,6 +18495,20 @@ extend Opt {
         let pv = VPARAM | pid;
         self.pre_d_args.push(val_d);
         self.pre_c_args.push(new_ld);
+        // Update both incoming edges immediately so `b.edge_nargs(e) == b.blocks[k].param_len` holds
+        // for any subsequent instruction in `k` that inspects `pv` through predecessor edges.
+        let td_i = b.blocks[self.pre_dom as usize].start + b.blocks[self.pre_dom as usize].len - 1;
+        let mut td = b.insts[td_i as usize];
+        let ed = b.edge(k, &self.pre_d_args);
+        if b.edge_target(td.b) == k {
+            td.b = ed;
+        } else {
+            td.c = ed;
+        }
+        b.insts[td_i as usize] = td;
+        let tc_i = b.blocks[self.pre_cold as usize].start + b.blocks[self.pre_cold as usize].len - 1;
+        let ec = b.edge(k, &self.pre_c_args);
+        b.insts[tc_i as usize] = jump(ec);
         self.repl[i as usize] = pv;
         self.remember(t.a, t.c, t.ty, pv, st, mem);
         return true;
@@ -18118,7 +18722,7 @@ extend Opt {
         let (base, off) = address_of(b, a);
         for q in 0..t.aux as u32 {
             let v = b.pool[(t.c + q) as usize];
-            if (class_bit(self.acc(b, i, v)) & class_bit(c)) != 0 && !Opt::arg_span_apart(
+            if (self.under_bits(self.acc(b, i, v)) & class_bit(c)) != 0 && !Opt::arg_span_apart(
                 pk,
                 b,
                 sy,
@@ -24162,6 +24766,21 @@ const fn arg_copied(pk: &Package, b: &Body, t: Inst, v: Value) bool {
             0
         };
         if (pt & AGG) == 0 || b.pool[(pt & ~AGG) as usize] > pk.arg_copy {
+            return false;
+        }
+    }
+    return true;
+}
+
+// Whether value `v` is an operand of call `t` of `b` only in parameter positions that do not escape
+// (`Sym.esc`): no copy of `v` survives the call.
+const fn call_no_escape(pk: &Package, b: &Body, t: Inst, v: Value) bool {
+    if t.op != O_CALL {
+        return false;
+    }
+    let esc = pk.syms[b.syms[t.a as usize] as usize].esc;
+    for k in 0..t.aux as u32 {
+        if b.pool[(t.c + k) as usize] == v && (k >= 64 || (esc >> k as u64 & 1) != 0) {
             return false;
         }
     }
