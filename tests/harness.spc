@@ -132,9 +132,10 @@ fn compile_in(src: str, stop: i32, as_std: bool, arch: i32, bootstrap: bool) Com
     }
 
     // Semantic stages need the prelude: load the snippet as module 0 alongside std, exactly like the CLI.
+    let sd = std_dir();
     let mut p = loader::package_from_source_arch(
         src,
-        "std",
+        &sd,
         unsafe shim::sc_host_platform(),
         if arch >= 0 {
             arch
@@ -148,6 +149,11 @@ fn compile_in(src: str, stop: i32, as_std: bool, arch: i32, bootstrap: bool) Com
     p.cir = &mut cirv;
     check_from(&mut p, 0, stop, as_std, &mut r);
     return r;
+}
+
+// The standard library directory (`SC_STD_DIR`, or `"std"` when unset).
+fn std_dir() String {
+    return stdlib::get_env("SC_STD_DIR").unwrap_or(String::from_str("std"));
 }
 
 // The semantic stages of `compile` over a package whose last module is the snippet. The modules
@@ -269,7 +275,8 @@ pub(package) struct CompiledAst {
 }
 
 pub(package) fn compile_ast(src: str, stop: i32) CompiledAst {
-    let mut p = loader::package_from_source(src, "std", unsafe shim::sc_host_platform());
+    let sd = std_dir();
+    let mut p = loader::package_from_source(src, &sd, unsafe shim::sc_host_platform());
     if !p.ok {
         return CompiledAst { errors: 1, stage: STAGE_PARSE, ast: Ast::new(0), pkg: p };
     }
@@ -410,7 +417,8 @@ fn compile_c_of(src: str, user_only: bool, arch: i32) CompiledC {
         unsafe cstring::memcpy((&mut out.errors) as *mut usize, s.ptr(), sizeof(usize));
         code.push_str(s.slice(sizeof(usize), s.len()));
     } else {
-        let mut p = loader::package_from_source_arch(src, "std", unsafe shim::sc_host_platform(), arch);
+        let sd = std_dir();
+        let mut p = loader::package_from_source_arch(src, &sd, unsafe shim::sc_host_platform(), arch);
         let pkg = (&mut p) as *mut loader::Package;
         let mut cirv = iri::interp_new(pkg);
         p.cir = &mut cirv;
@@ -1046,10 +1054,15 @@ pub(package) fn diff_build_in(p: cli::Proj, opts: []str) DiffBuild {
     }
     let mut outp = String::new();
     outp.format_into("{}/.build", p.dir());
-    // The engine reads build.toml from its working directory.
+    // The engine reads build.toml from its working directory; restore the caller's cwd after.
+    let prev = process::current_dir();
     let mut rc = -1;
     if process::set_current_dir(p.dir()).is_ok() {
         rc = cli::run_with(cmd.cstr(), null, outp.cstr(), null, &env);
+        if prev.is_ok() {
+            let old = prev.unwrap();
+            let _ = process::set_current_dir(&old);
+        }
     }
     return DiffBuild { proj: p, built: rc == 0, diag: cli::read_text(&outp), wasm: wasm };
 }
@@ -1801,11 +1814,12 @@ fn harness_env() HarnessEnv {
     if PLATFORM == Platform::Windows {
         return env;
     }
+    let sd = std_dir();
     for k in 0..2 {
         let mut b = Box::<Snap>::new(
             Snap {
                 p: loader::prelude_package_arch(
-                    "std",
+                    &sd,
                     unsafe shim::sc_host_platform(),
                     unsafe shim::sc_host_arch(),
                     k == 1,

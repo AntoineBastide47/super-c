@@ -11433,7 +11433,11 @@ extend Gen {
         let fb = type_bytes(lane_type(self.cr.vt(t.a)), 8);
         let tb = type_bytes(lane_type(t.ty), 8);
         let rx = self.vec_use(t.a, self.vs0) - V0;
-        let rd = self.def_over(i, t.a, rx + V0) - V0;
+        let rd = if op == O_FPTOSI && t.aux != CV_UNCHECKED {
+            self.vec_def(i) - V0
+        } else {
+            self.def_over(i, t.a, rx + V0) - V0
+        };
         let lg = fb.trailing_zeros() as u32;
         if type_bytes(t.ty, 8) == 32 || type_bytes(self.cr.vt(t.a), 8) == 32 {
             self.vconv_ymm(t, fb, tb, rd, rx);

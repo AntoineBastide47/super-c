@@ -1952,7 +1952,17 @@ extend Core {
                 return false;
             }
         }
+        if self.lv.wcount.len() > x as usize && self.lv.wcount[x as usize] != self.lv.wcount[cur as usize + 1] {
+            return false;
+        }
+        let b = self.b();
         for j in cur..x {
+            if j > cur {
+                let op = b.insts[j as usize].op;
+                if self.cret[j as usize] || op == O_CALL || op == O_CALLIND || op == O_ASM || op == O_MEMCPY || op == O_MEMSET {
+                    return false;
+                }
+            }
             if !self.lv.seg_val(j) {
                 continue;
             }
