@@ -585,11 +585,11 @@ extend Inliner {
                 // An `@always_inline` callee passes the size, cold and rare-path gates (the Core IR's
                 // inliner, which a native build skips, did as much: `ir::inline::always_native`).
                 let always = pk.syms[c.syms[t.a as usize] as usize].always;
-                // The only reference to a callee its unit alone names (`IL_SOLE`) that reads or writes an
-                // aggregate through a slot of the caller (`slot_params`: one passed by value, a result): the
-                // copy replaces the callee and the slot's promotion removes the aggregate's copies, so it
-                // passes the size gate.
-                let sole = (f & IL_SOLE) != 0 && slot_params(e, c, t, &mut self.der, &mut self.us) != 0;
+                // The only reference to a callee its unit alone names (`IL_SOLE`): either it reads or
+                // writes an aggregate through a slot of the caller (`slot_params`: any size, so SROA
+                // removes copies), or at `-O2`/`-O3` on a warm call site into a modest caller
+                // (`size + e <= 2000`, avoiding bloating huge dispatch switches) up to `2 * bu.all` insts.
+                let sole = (f & IL_SOLE) != 0 && (slot_params(e, c, t, &mut self.der, &mut self.us) != 0 || (bk.flags & BLOCK_RARE) == 0 && bu.all >= SPEED.all && e.insts.len() as u32 <= bu.all * 2 && size + e.insts.len() as u32 <= 2000);
                 // A `@cold` callee stays a call unless it is no bigger than one: its callers' code stays small.
                 let cold = pk.syms[c.syms[t.a as usize] as usize].cold && (f & IL_SHRINK) == 0 && !always;
                 // A call in a rare block (`BLOCK_RARE`) takes the callees no bigger than it: a copy there grows the
