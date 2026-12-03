@@ -5235,7 +5235,7 @@ extend Live {
                 if lo > hi {
                     break;
                 }
-                let j = 63 - (hi - lo + 1).leading_zeros();
+                let j = 8 * sizeof(usize) - 1 - (hi - lo + 1).leading_zeros();
                 let a = sp[j * np + lo];
                 let c = sp[j * np + hi + 1 - (1usize << j)];
                 let e = ast::pick(a > c, a, c);

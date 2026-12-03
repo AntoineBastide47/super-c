@@ -1916,10 +1916,30 @@ extend CemitOut {
     }
 }
 
+fn body_uses_tls(p: &loader::Package, b: &irc::CoreBody) bool {
+    for i in 0..b.locals.len() {
+        let l = b.locals.at(i);
+        if l.storage == irc::LS_STATIC_REF && l.item.node != NODE_NONE && unsafe (*p.module_ast_const(l.item.module)).attr_of(
+            l.item.node,
+            AttrKind::ATTR_THREAD_LOCAL,
+        ) != null {
+            return true;
+        }
+    }
+    return false;
+}
+
 // The C attribute prefix of fn `nid` (`inline __attribute__((always_inline)) ` etc.), mirroring
 // the established emitter: naked (+noinline), inline/always_inline/noinline, cold (+noinline unless
 // spelled), used/unused, section("name").
-fn cemit_fn_attrs(p: &loader::Package, m: ModuleId, nid: NodeId, fs: cf::CpuFeatureSet, out: &mut String) {
+fn cemit_fn_attrs(
+    p: &loader::Package,
+    m: ModuleId,
+    nid: NodeId,
+    b: &irc::CoreBody,
+    fs: cf::CpuFeatureSet,
+    out: &mut String,
+) {
     let a = unsafe &*p.module_ast_const(m);
     let naked = (a.unsafe_claims(nid) & UNSAFE_NAKED) != 0;
     let mut always = false;
@@ -1951,6 +1971,13 @@ fn cemit_fn_attrs(p: &loader::Package, m: ModuleId, nid: NodeId, fs: cf::CpuFeat
             sec = a.attrs.at(k).str_span;
             used = true;
         }
+    }
+    // C11 forbids an external-linkage `inline` definition from referencing a `static` identifier
+    // (such as a thread-local's `static __tls()` accessor); GCC also rejects `always_inline` without
+    // `inline`. Drop both in C when the body touches a `@thread_local` static (LIR still honors them).
+    if (inl || always) && body_uses_tls(p, b) {
+        inl = false;
+        always = false;
     }
     if inl || always {
         out.push_str("inline ");
@@ -3094,7 +3121,7 @@ fn cemit_seed_fn(
     cem.fn_attrs.truncate(0);
     cem.fs = p.fn_set(m as ModuleId, nid);
     if cem.spells(m as ModuleId) {
-        cemit_fn_attrs(p, m as ModuleId, nid, cem.fs, &mut cem.fn_attrs);
+        cemit_fn_attrs(p, m as ModuleId, nid, &lw.body, cem.fs, &mut cem.fn_attrs);
     }
     if cem.emit_fn(&lw.body, &sym) {
         acc.seeds += 1;
@@ -3780,7 +3807,7 @@ fn cemit_drain_demand(
     cem.fn_attrs.truncate(0);
     cem.fs = demand_set(p, cem.demand.at(di));
     if cem.spells(d_def.module) {
-        cemit_fn_attrs(p, d_def.module, d_def.node, cem.fs, &mut cem.fn_attrs);
+        cemit_fn_attrs(p, d_def.module, d_def.node, &lws.at(li2 as usize).body, cem.fs, &mut cem.fn_attrs);
     }
     // The instance lands in its generic's module instance shard: spell under that context.
     cem.mg.mark_ctx = mbe::CTX_INST | d_def.module as i64;
@@ -4034,7 +4061,7 @@ fn cemit_drain_slice_one(
     sh.fn_attrs.truncate(0);
     sh.fs = demand_set(p, dem.at(di));
     if sh.spells(d_def.module) {
-        cemit_fn_attrs(p, d_def.module, d_def.node, sh.fs, &mut sh.fn_attrs);
+        cemit_fn_attrs(p, d_def.module, d_def.node, &blw.body, sh.fs, &mut sh.fn_attrs);
     }
     let em_ok9 = sh.emit_fn(&blw.body, d_sym);
     sh.cf_ext = null;
@@ -5702,7 +5729,7 @@ pub(package) fn cemit_package(
                         cem.out.clear();
                         cem.fn_attrs.truncate(0);
                         cem.fs = p.fn_set(m9 as ModuleId, mid9);
-                        cemit_fn_attrs(p, m9 as ModuleId, mid9, cem.fs, &mut cem.fn_attrs);
+                        cemit_fn_attrs(p, m9 as ModuleId, mid9, &mlw.body, cem.fs, &mut cem.fn_attrs);
                         if cem.emit_fn(&mlw.body, &msym) {
                             cbe::proto_of(&cem.out, &mut mb_dec);
                             mb_def.push_string(&cem.out);
