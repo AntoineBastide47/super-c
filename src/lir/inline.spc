@@ -295,13 +295,129 @@ const fn floats(b: &Body) bool {
 
 /// Whether body `b` fits budget `bu`.
 pub(package) const fn small(b: &Body, bu: Budget) bool {
+    let ni = b.insts.len() as u32;
+    if ni > bu.all {
+        return false;
+    }
+    if ni <= bu.warm {
+        return true;
+    }
+    if ni <= bu.warm + bu.warm / 2 {
+        return warm_count(b, bu.warm) <= bu.warm;
+    }
     let mut warm: u32 = 0;
     for k in 0..b.blocks.len() {
         if (b.blocks[k].flags & BLOCK_RARE) == 0 {
             warm += b.blocks[k].len;
         }
     }
-    return warm <= bu.warm && b.insts.len() as u32 <= bu.all;
+    return warm <= bu.warm;
+}
+
+// Warm non-constant, non-`ret` operation count of a compact leaf body `b`: constants (`O_ICONST`,
+// `O_FCONST`, `O_SYMADDR`, `O_SLOTADDR`) fold into immediates or cold messages and `O_RET` becomes
+// a branch to the continuation once inlined.
+const fn warm_ops(b: &Body) u32 {
+    let mut ops: u32 = 0;
+    for k in 0..b.blocks.len() {
+        let bk = b.blocks[k];
+        if (bk.flags & BLOCK_RARE) != 0 {
+            continue;
+        }
+        for i in bk.start..bk.start + bk.len {
+            let op = b.insts[i as usize].op;
+            ops += (op != O_ICONST && op != O_FCONST && op != O_SYMADDR && op != O_SLOTADDR && op != O_RET) as u32;
+        }
+    }
+    return ops;
+}
+
+// Whether `b` makes no call (`O_CALL`, `O_CALLIND`) in any non-`BLOCK_RARE` block: inlining a
+// warm-leaf callee into a loop removes a call boundary and its caller-saved register clobbers.
+const fn warm_leaf(b: &Body) bool {
+    let nb = b.blocks.len();
+    if nb == 0 || (b.blocks[0].flags & BLOCK_RARE) != 0 {
+        return false;
+    }
+    for k in 0..nb {
+        let bk = b.blocks[k];
+        if (bk.flags & BLOCK_RARE) != 0 {
+            continue;
+        }
+        for i in bk.start..bk.start + bk.len {
+            let op = b.insts[i as usize].op;
+            if op == O_CALL || op == O_CALLIND {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+// Warm instruction count of `b`, ignoring blocks only reachable through `BLOCK_RARE` blocks (a body
+// snapshotted before the final `estimate` pass can leave blocks dominated by an unlikely branch unmarked).
+// Skips the walk when the plain count already fits `limit` or when `b` has no `BLOCK_RARE` block.
+const fn warm_count(b: &Body, limit: u32) u32 {
+    let nb = b.blocks.len();
+    let mut has_rare = false;
+    let mut naive: u32 = 0;
+    for k in 0..nb {
+        if (b.blocks[k].flags & BLOCK_RARE) != 0 {
+            has_rare = true;
+        } else {
+            naive += b.blocks[k].len;
+        }
+    }
+    if naive <= limit || !has_rare || nb == 0 || nb > 256 || (b.blocks[0].flags & BLOCK_RARE) != 0 {
+        return naive;
+    }
+    let mut seen: [bool; 256] = [false; 256];
+    let mut stk: [u32; 256] = [0; 256];
+    seen[0] = true;
+    stk[0] = 0;
+    let mut sp: usize = 1;
+    let mut warm: u32 = 0;
+    for _ in 0..nb {
+        if sp == 0 {
+            break;
+        }
+        sp -= 1;
+        let k = stk[sp];
+        let bk = b.blocks[k as usize];
+        warm += bk.len;
+        let end = b.insts[(bk.start + bk.len - 1) as usize];
+        if end.op == O_JMP {
+            let s = b.edge_target(end.a);
+            if s < nb as u32 && !seen[s as usize] && (b.blocks[s as usize].flags & BLOCK_RARE) == 0 {
+                seen[s as usize] = true;
+                stk[sp] = s;
+                sp += 1;
+            }
+        } else if end.op == O_BR {
+            let s0 = b.edge_target(end.b);
+            if s0 < nb as u32 && !seen[s0 as usize] && (b.blocks[s0 as usize].flags & BLOCK_RARE) == 0 {
+                seen[s0 as usize] = true;
+                stk[sp] = s0;
+                sp += 1;
+            }
+            let s1 = b.edge_target(end.c);
+            if s1 < nb as u32 && !seen[s1 as usize] && (b.blocks[s1 as usize].flags & BLOCK_RARE) == 0 {
+                seen[s1 as usize] = true;
+                stk[sp] = s1;
+                sp += 1;
+            }
+        } else if end.op == O_SWITCH {
+            for q in 0..end.aux as u32 + 1 {
+                let s = b.edge_target(b.switch_edge(end, q));
+                if s < nb as u32 && !seen[s as usize] && (b.blocks[s as usize].flags & BLOCK_RARE) == 0 {
+                    seen[s as usize] = true;
+                    stk[sp] = s;
+                    sp += 1;
+                }
+            }
+        }
+    }
+    return warm;
 }
 
 /// Whether body `b`'s warm path is within SHRINK's but for its constants and addresses (a rare path's
@@ -470,6 +586,15 @@ pub(package) struct Inliner {
     work: Vector<u32>,
     der: Vector<u32>,
     us: Vector<Value>,
+    in_loop: Vector<bool>, // per caller block, whether it lies inside a warm loop (`mark_loops`)
+    scc_idx: Vector<u32>,
+    scc_low: Vector<u32>,
+    scc_on: Vector<bool>,
+    scc_stk: Vector<u32>,
+    dfs_blk: Vector<u32>,
+    dfs_ei: Vector<u32>,
+    succ_at: Vector<u32>,
+    succ_to: Vector<u32>,
     /// Per caller instruction, whether `run` may inline its call; empty: every call.
     pub(package) only: Vector<bool>,
     pub(package) spare: Body, // the body `run` builds into (`build`)
@@ -533,6 +658,105 @@ extend Inliner {
         return true;
     }
 
+    // Mark every warm block of `c` reachable from block 0 that lies on a warm cycle (a self-loop or an
+    // SCC of size >= 2 in the subgraph of non-`BLOCK_RARE` blocks), in O(V + E) via iterative Tarjan.
+    fn mark_loops(self: &mut Self, c: &Body) {
+        let nb = c.blocks.len();
+        fill(&mut self.in_loop, nb, false);
+        if nb == 0 || (c.blocks[0].flags & BLOCK_RARE) != 0 {
+            return;
+        }
+        self.succ_at.truncate(0);
+        self.succ_to.truncate(0);
+        self.succ_at.push(0);
+        let mut has_back = false;
+        for k in 0..nb {
+            let bk = c.blocks[k];
+            if (bk.flags & BLOCK_RARE) == 0 {
+                let end = c.insts[(bk.start + bk.len - 1) as usize];
+                c.succ_edges(end, &mut self.edges);
+                for q in 0..self.edges.len() {
+                    let s = c.edge_target(self.edges[q]);
+                    if s < nb as u32 && (c.blocks[s as usize].flags & BLOCK_RARE) == 0 {
+                        self.succ_to.push(s);
+                        if s <= k as u32 {
+                            has_back = true;
+                        }
+                    }
+                }
+            }
+            self.succ_at.push(self.succ_to.len() as u32);
+        }
+        if !has_back {
+            return;
+        }
+        fill(&mut self.scc_idx, nb, NONE);
+        fill(&mut self.scc_low, nb, 0u32);
+        fill(&mut self.scc_on, nb, false);
+        self.scc_stk.truncate(0);
+        self.dfs_blk.truncate(0);
+        self.dfs_ei.truncate(0);
+        self.scc_idx[0] = 0;
+        self.scc_low[0] = 0;
+        let mut next_idx: u32 = 1;
+        self.scc_stk.push(0);
+        self.scc_on[0] = true;
+        self.dfs_blk.push(0);
+        self.dfs_ei.push(self.succ_at[0]);
+        let bound = 2 * nb + self.succ_to.len() + 1;
+        for _ in 0..bound {
+            if self.dfs_blk.len() == 0 {
+                break;
+            }
+            let top = self.dfs_blk.len() - 1;
+            let v = self.dfs_blk[top];
+            let ei = self.dfs_ei[top];
+            if ei < self.succ_at[v as usize + 1] {
+                self.dfs_ei[top] = ei + 1;
+                let w = self.succ_to[ei as usize];
+                if w == v {
+                    self.in_loop[v as usize] = true;
+                }
+                if self.scc_idx[w as usize] == NONE {
+                    self.scc_idx[w as usize] = next_idx;
+                    self.scc_low[w as usize] = next_idx;
+                    next_idx += 1;
+                    self.scc_stk.push(w);
+                    self.scc_on[w as usize] = true;
+                    self.dfs_blk.push(w);
+                    self.dfs_ei.push(self.succ_at[w as usize]);
+                } else if self.scc_on[w as usize] && self.scc_idx[w as usize] < self.scc_low[v as usize] {
+                    self.scc_low[v as usize] = self.scc_idx[w as usize];
+                }
+            } else {
+                let _ = self.dfs_blk.pop();
+                let _ = self.dfs_ei.pop();
+                if self.dfs_blk.len() != 0 {
+                    let p = self.dfs_blk[self.dfs_blk.len() - 1];
+                    if self.scc_low[v as usize] < self.scc_low[p as usize] {
+                        self.scc_low[p as usize] = self.scc_low[v as usize];
+                    }
+                }
+                if self.scc_low[v as usize] == self.scc_idx[v as usize] {
+                    let top_s = self.scc_stk[self.scc_stk.len() - 1];
+                    if top_s == v {
+                        let _ = self.scc_stk.pop();
+                        self.scc_on[v as usize] = false;
+                    } else {
+                        for _ in 0..nb {
+                            let w = self.scc_stk.pop().unwrap();
+                            self.scc_on[w as usize] = false;
+                            self.in_loop[w as usize] = true;
+                            if w == v {
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     // The sites, and the numbering of the new body: per caller block its first part, a call's part ending
     // in a jump to the copy, the copy's blocks, then the continuation that holds the rest.
     fn plan(
@@ -547,6 +771,13 @@ extend Inliner {
     ) bool {
         self.sites.truncate(0);
         let mut size = c.insts.len() as u32;
+        let c_small = small(c, bu);
+        let c_fwd = c_small && forwarder(c);
+        if bu.all >= SPEED.all {
+            self.mark_loops(c);
+        } else {
+            fill(&mut self.in_loop, c.blocks.len(), false);
+        }
         let mut nb: u32 = 0;
         let mut ni: u32 = 0;
         let mut np = c.params.len() as u32;
@@ -585,20 +816,45 @@ extend Inliner {
                 // An `@always_inline` callee passes the size, cold and rare-path gates (the Core IR's
                 // inliner, which a native build skips, did as much: `ir::inline::always_native`).
                 let always = pk.syms[c.syms[t.a as usize] as usize].always;
-                // The only reference to a callee its unit alone names (`IL_SOLE`): either it reads or
-                // writes an aggregate through a slot of the caller (`slot_params`: any size, so SROA
-                // removes copies), or at `-O2`/`-O3` on a warm call site into a modest caller
-                // (`size + e <= 2000`, avoiding bloating huge dispatch switches) up to `2 * bu.all` insts.
-                let sole = (f & IL_SOLE) != 0 && (slot_params(e, c, t, &mut self.der, &mut self.us) != 0 || (bk.flags & BLOCK_RARE) == 0 && bu.all >= SPEED.all && e.insts.len() as u32 <= bu.all * 2 && size + e.insts.len() as u32 <= 2000);
+                // The only reference to a callee its unit alone names (`IL_SOLE`): only at the original
+                // call site (`site_of == 0`, not a copy duplicated by inlining its wrapper); either it reads
+                // or writes an aggregate through a slot of the caller (`slot_params`: any size into a large
+                // caller or pure forwarder, within `bu.all` into a small wrapper so a huge callee does not
+                // destroy the wrapper's inlinability), or at `-O2`/`-O3` on an entry or loop warm call site
+                // into a caller already past `bu` (or a pure forwarder) up to `2 * bu.all` insts (`size + e <= 2000`).
+                let sole = (f & IL_SOLE) != 0 && site_of(c, i, false) == 0 && (slot_params(
+                    e,
+                    c,
+                    t,
+                    &mut self.der,
+                    &mut self.us,
+                ) != 0 && (!c_small || c_fwd || e.insts.len() as u32 <= bu.all) || (bk.flags & BLOCK_RARE) == 0 && bu.all >= SPEED.all && (!c_small && (k == 0 || self.in_loop[k]) || c_fwd) && e.insts.len() as u32 <= bu.all * 2 && size + e.insts.len() as u32 <= 2000);
                 // A `@cold` callee stays a call unless it is no bigger than one: its callers' code stays small.
                 let cold = pk.syms[c.syms[t.a as usize] as usize].cold && (f & IL_SHRINK) == 0 && !always;
                 // A call in a rare block (`BLOCK_RARE`) takes the callees no bigger than it: a copy there grows the
                 // code for a path that seldom runs (a caller's second round takes it once that path is the
-                // caller's warm one, `Run::warm_copies`).
-                let (cb, cf) = if (bk.flags & BLOCK_RARE) != 0 {
-                    (SHRINK, IL_SHRINK)
+                // caller's warm one, `Run::warm_copies`). On non-entry, non-loop blocks of larger callers
+                // (`size > 200`), step a `-O3` (`FAST`) site down to `SPEED` so large dispatch switches do not bloat
+                // with medium callees. Inside warm loops, give a bounded bonus to compact warm-leaf helpers, and
+                // at `-O3` allow compact warm-leaf helpers whose non-constant/non-ret ops fit `bu.warm`.
+                let (cb, cf, cap_large) = if (bk.flags & BLOCK_RARE) != 0 {
+                    (SHRINK, IL_SHRINK, false)
+                } else if k != 0 && !self.in_loop[k] && size > 200 && bu.warm > SPEED.warm {
+                    (SPEED, 0u8, true)
                 } else {
-                    (bu, IL_SMALL)
+                    (bu, IL_SMALL, false)
+                };
+                let lwarm = bu.warm + bu.warm / 3;
+                let lall = bu.warm + bu.warm / 2;
+                let leaf_ok = (bk.flags & BLOCK_RARE) == 0 && bu.all >= SPEED.all && e.insts.len() as u32 <= lall && warm_leaf(
+                    e,
+                ) && (self.in_loop[k] && warm_count(e, lwarm) <= lwarm || bu.warm >= FAST.warm && (k == 0 || size <= 700) && e.insts.len() as u32 <= 80 && warm_ops(
+                    e,
+                ) <= bu.warm);
+                let fits_base = if cap_large {
+                    (f & IL_SHRINK) != 0 || small(e, cb)
+                } else {
+                    (f & cf) != 0
                 };
                 // A float rewrite the caller allows and the callee does not would apply to the copy (of a
                 // callee that computes with floats). A constant-time callee's copy runs unchecked in a caller
@@ -606,7 +862,7 @@ extend Inliner {
                 // registers and instructions.
                 if (c.fmath & ~e.fmath) != 0 && (f & IL_FLOAT) != 0 || e.ct && !c.ct || !pk.cpu_of(e).within(
                     pk.cpu_of(c),
-                ) || !warm && (f & IL_FWD) == 0 && !always || cold || size + e.insts.len() as u32 > CALLER_MAX && !tiny || e.blocks[0].param_len as u32 != t.aux as u32 || (f & cf) == 0 && !always && !sole && !folds_small(
+                ) || !warm && (f & IL_FWD) == 0 && !always || cold || size + e.insts.len() as u32 > CALLER_MAX && !tiny || e.blocks[0].param_len as u32 != t.aux as u32 || !fits_base && !always && !sole && !leaf_ok && !folds_small(
                     e,
                     c,
                     t,

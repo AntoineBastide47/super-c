@@ -692,10 +692,13 @@ extend Gen {
         let nv = ni + b.params.len();
         self.cr.lv.loop_consts(b, &mut self.cr.lconst);
         // A loop's product, division or multiply-add, which takes no immediate, keeps its constant in a
-        // register (`regc`) instead of building it at each use.
+        // register (`regc`) instead of building it at each use; a loop-invariant `slotaddr` feeding an
+        // indexed `ptradd` inside a loop keeps its base address in a register (`lconst`) instead of
+        // re-adding its stack offset on every iteration.
         fill(&mut self.regc, ni, false);
         for k in 0..b.blocks.len() {
-            if self.cr.lv.inner[k] == NONE || self.cr.lv.pos[k] == NONE {
+            let h = self.cr.lv.inner[k];
+            if h == NONE || self.cr.lv.pos[k] == NONE {
                 continue;
             }
             let bk = b.blocks[k];
@@ -707,6 +710,14 @@ extend Gen {
                     }
                     if (t.b & (VPARAM | VFLAG)) == 0 && t.b != VNONE {
                         self.regc[t.b as usize] = true;
+                    }
+                } else if t.op == O_PTRADD && t.b != VNONE && (t.a & (VPARAM | VFLAG)) == 0 && t.a != VNONE {
+                    let ba = b.insts[t.a as usize];
+                    if ba.op == O_SLOTADDR {
+                        let d = self.cr.lv.def_blk[t.a as usize];
+                        if d != NONE && self.cr.lv.pos[d as usize] != NONE && !self.cr.lv.in_loop(h, d) && !(self.cr.shrink && !self.cr.lv.after[d as usize]) && (self.cr.slot_off[ba.a as usize] != 0 || !self.cr.lv.pfold[i as usize]) {
+                            self.cr.lconst[t.a as usize] = true;
+                        }
                     }
                 }
             }
@@ -1816,7 +1827,9 @@ extend Gen as gc::NativeGen {
             t,
         ) || t.op == O_VEXTRACT || self.conv_reg(t) || t.op == O_BITCAST && in_vreg(self.cr.vt(t.a)) && (in_vreg(t.ty) || is_int(
             t.ty,
-        ) && type_bytes(t.ty, 8) == 8) || self.lane_pair(t) || lv::lane0_op(self.cr.b(), &self.cr.lv.pfold, t);
+        ) && type_bytes(t.ty, 8) == 8) || self.lane_pair(t) || lv::lane0_op(self.cr.b(), &self.cr.lv.pfold, t) || (t.op == O_ICMP || t.op == O_SELECT) && self.any_test(
+            t.a,
+        );
         if !reg_form && !is_terminator(t.op) {
             let a = self.cr.lv.ua[i as usize];
             let end = a + self.cr.lv.un[i as usize];
@@ -1885,6 +1898,20 @@ extend Gen as gc::NativeGen {
                     self.mov_imm(r, w, true);
                 }
                 self.mem(a::M_X, false, r, a::SP, off + 8 * k as i64);
+            }
+            return true;
+        }
+        if op == O_SLOTADDR {
+            let rd = self.def(i);
+            if self.cr.salias[t.a as usize] != NONE {
+                let (b, o) = self.slot_mem(t.a, 0);
+                if o == 0 && b != a::SP && b != a::FP {
+                    self.emit(a::mov_reg(true, rd, b));
+                } else {
+                    self.add_off(rd, b, o);
+                }
+            } else {
+                self.add_off(rd, a::SP, self.cr.slot_off[t.a as usize]);
             }
             return true;
         }
@@ -2822,7 +2849,7 @@ extend Gen {
         let b = self.cr.b();
         self.cr.lv.fold_max = 16;
         self.cr.lv.three = true;
-        self.cr.lv.fold_ops = lv::FOLD_CMP | lv::FOLD_TST | lv::FOLD_MADD | lv::FOLD_UBFX | lv::FOLD_ROT | lv::FOLD_ROT_NARROW | lv::FOLD_CCMP | lv::FOLD_SHAMT | lv::FOLD_SHAMT_EXT | lv::FOLD_CSEL | lv::FOLD_MULL | lv::FOLD_SHOP | lv::FOLD_FCMP | lv::FOLD_NOT | lv::FOLD_XBFX | lv::FOLD_BFI | lv::FOLD_XIDX | lv::FOLD_VMLA | lv::FOLD_VWADD | lv::FOLD_VSHIMM_ALL | lv::FOLD_TRUNC | lv::FOLD_TRUNC_ONCE | lv::FOLD_ADC | lv::FOLD_PAIR | lv::FOLD_LANE | lv::FOLD_LANE0 | lv::FOLD_LANE_MUL | lv::FOLD_ZSHL | lv::FOLD_LANE_PAIR | lv::FOLD_XUSE | lv::FOLD_VIEW | lv::FOLD_FJOIN | lv::FOLD_LD3 | lv::FOLD_PRED | lv::FOLD_RMW;
+        self.cr.lv.fold_ops = lv::FOLD_CMP | lv::FOLD_TST | lv::FOLD_MADD | lv::FOLD_UBFX | lv::FOLD_ROT | lv::FOLD_ROT_NARROW | lv::FOLD_CCMP | lv::FOLD_SHAMT | lv::FOLD_SHAMT_EXT | lv::FOLD_CSEL | lv::FOLD_MULL | lv::FOLD_SHOP | lv::FOLD_FCMP | lv::FOLD_NOT | lv::FOLD_XBFX | lv::FOLD_BFI | lv::FOLD_XIDX | lv::FOLD_VMLA | lv::FOLD_VWADD | lv::FOLD_VSHIMM_ALL | lv::FOLD_TRUNC | lv::FOLD_TRUNC_ONCE | lv::FOLD_ADC | lv::FOLD_PAIR | lv::FOLD_LANE | lv::FOLD_LANE0 | lv::FOLD_LANE_MUL | lv::FOLD_ZSHL | lv::FOLD_LANE_PAIR | lv::FOLD_XUSE | lv::FOLD_VIEW | lv::FOLD_FJOIN | lv::FOLD_LD3 | lv::FOLD_PRED | lv::FOLD_RMW | lv::FOLD_ANY_BITS;
         self.cr.lv.rmw_sym_inc = true;
         self.cr.lv.pred_all = self.cpu().vpred;
         self.cr.lv.ext_args = self.apple;
@@ -2996,7 +3023,43 @@ extend Gen {
         if laid {
             self.laid = true;
         }
-        return ok;
+        if !ok {
+            return false;
+        }
+        // For large bodies above the small-body retry cap, reject early when warm code already needs
+        // the stack frame (stacked args, sret, or warm-block slot/memory values) to avoid a wasted retry.
+        let b = self.cr.b();
+        if b.insts.len() > 256 {
+            if self.cr.self_lay.ret.kind == ab::L_SRET {
+                self.cr.lv.after.truncate(0);
+                return false;
+            }
+            for k in 0..self.cr.self_lay.locs.len() {
+                let kd = self.cr.self_lay.locs[k].kind;
+                if kd == ab::L_STACK || kd == ab::L_REF_STACK {
+                    self.cr.lv.after.truncate(0);
+                    return false;
+                }
+            }
+            for k in 0..b.blocks.len() {
+                if self.cr.lv.rpo[k] == NONE || self.cr.lv.after[k] {
+                    continue;
+                }
+                let bk = b.blocks[k];
+                for i in bk.start..bk.start + bk.len {
+                    let t = b.insts[i as usize];
+                    if t.ty != T_NONE && in_mem(t.ty) && !in_vreg(t.ty) {
+                        self.cr.lv.after.truncate(0);
+                        return false;
+                    }
+                    if t.op != O_SLOTADDR && t.op != O_ICONST && t.op != O_FCONST && t.op != O_SYMADDR && t.op != O_WCONST && t.op != O_CALL && t.op != O_CALLIND && t.op != O_JMP && t.op != O_BR && t.op != O_SWITCH && t.op != O_PANIC && t.op != O_UNREACHABLE && ((t.a & (VPARAM | VFLAG)) == 0 && t.a != VNONE && t.a as usize < b.insts.len() && b.insts[t.a as usize].op == O_SLOTADDR || (t.b & (VPARAM | VFLAG)) == 0 && t.b != VNONE && t.b as usize < b.insts.len() && b.insts[t.b as usize].op == O_SLOTADDR) {
+                        self.cr.lv.after.truncate(0);
+                        return false;
+                    }
+                }
+            }
+        }
+        return true;
     }
 
     // Under `shrink`, a stack or frame address `base` (sp, x29) in a warm block, but in the moves that
@@ -3616,9 +3679,30 @@ extend Gen {
         return ast::pick(x.op == O_ZEXT, 2u32, 6u32);
     }
 
+    // Whether `v` is a folded `or` of a vector's lanes that equalities with 0 test (`lv::FOLD_ANY_BITS`), or a
+    // folded comparison of one: its reader takes the vector in its register (`compare`), no copy in memory.
+    const fn any_test(self: &Self, v: Value) bool {
+        if (v & (VPARAM | VFLAG)) != 0 || v == VNONE || !self.cr.lv.pfold[v as usize] {
+            return false;
+        }
+        let t = self.cr.b().insts[v as usize];
+        return t.op == O_VOP || t.op == O_ICMP && (t.a & (VPARAM | VFLAG)) == 0 && self.cr.lv.pfold[t.a as usize] && self.cr.b().insts[t.a as usize].op == O_VOP;
+    }
+
     // Comparison `t` of integers of at most 64 bits, or of scalar floats, into the flags: its condition. A folded `and` compared
-    // with 0 is a test (`lv::FOLD_TST`).
+    // with 0 is a test (`lv::FOLD_TST`). A folded `or` of a 16-byte vector's lanes is 0 when no bit is
+    // (`lv::FOLD_ANY_BITS`): UMAXP of its 32-bit pairs into v31 (v30), FMOV of those 8 bytes, `cmp` with 0.
     fn compare(self: &mut Self, t: Inst) u32 {
+        if (t.a & (VPARAM | VFLAG)) == 0 && self.cr.lv.pfold[t.a as usize] && self.cr.b().insts[t.a as usize].op == O_VOP {
+            let n = self.cr.b().insts[t.a as usize];
+            let v = self.cr.b().pool[n.a as usize];
+            let s = (self.vec_use(v, V0 + 31) - V0) as u32;
+            let tv: u32 = ast::pick(s == 31, 30, 31);
+            self.emit(0x6EA0A400 | s << 16 | s << 5 | tv);
+            self.emit(a::fmov_gv(true, false, a::IP0, tv));
+            self.emit(a::cmp_imm(true, a::IP0, 0));
+            return icond(t.aux);
+        }
         // A float comparison of one condition (`lv::FOLD_FCMP`).
         if t.op == O_FCMP {
             let d = self.cr.vt(t.a) == T_F64;
@@ -9468,7 +9552,9 @@ extend Gen {
     // A portable vector operation (`O_VOP`), kept by `keeps_vop` for NEON/SVE emission.
     fn vop(self: &mut Self, i: u32, t: Inst) bool {
         if self.cr.lv.pfold[i as usize] {
-            return true; // the sum of a lane mask's bits its masked accesses read (`lv::FOLD_PRED`)
+            // The sum of a lane mask's bits its masked accesses read (`lv::FOLD_PRED`), or the `or` of the
+            // lanes each equality with 0 tests (`lv::FOLD_ANY_BITS`, `compare`).
+            return true;
         }
         let mut ops: [Value; 4] = [VNONE, VNONE, VNONE, VNONE];
         let mut tys: [u8; 4] = [T_NONE, T_NONE, T_NONE, T_NONE];

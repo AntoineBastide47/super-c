@@ -18538,6 +18538,7 @@ sym @s data global
 sym @w data global
 sym @eq40 fn global
 sym @chain fn global
+sym @eqrt fn global
 fn @eq40
   sig (i64) -> i8
 b0(v0: i64):
@@ -18572,13 +18573,22 @@ b3:
   ret v13
 b4:
   ret v7
+fn @eqrt
+  sig (ptr, ptr) -> i8
+b0(v0: ptr, v1: ptr):
+  v2 = iconst.i64 40
+  v3 = iconst.i32 0
+  v4 = call.i32 @memcmp(v0, v1, v2) : (ptr, ptr, i64) -> i32
+  v5 = icmp.eq v4, v3
+  ret v5
 data @s size 64 align 0 ro bytes 68656c6c6f68656c6c6f68656c6c6f68656c6c6f68656c6c6f68656c6c6f68656c6c6f68656c6c6f000000000000000000000000000000000000000000000000
 data @w size 80 align 0 bytes 68656c6c6f68656c6c6f68656c6c6f68656c6c6f68656c6c6f68656c6c6f68656c6c6f68656c6c6f00000000000000000000000000000000000000000000000000000000000000000000000000000000
 )";
 
 // An equality `memcmp` of up to 64 bytes expands: in 8-byte pairs, or where the target computes 16-byte
-// vectors and chains no conditional comparisons, in 16-byte pairs (the last overlapping), its read-only
-// side constants; a count the branches up the chain of blocks into the call settle (each length tested
+// vectors, in 16-byte pairs (the last overlapping), its read-only side constants; with conditional
+// comparisons (`Package.ccmp`) only a `memcmp` with a read-only side takes vectors, two loaded sides stay
+// in 8-byte pairs. A count the branches up the chain of blocks into the call settle (each length tested
 // against 40, then against each other, which folds) counts too. A `memcmp` the package defines (wasm32's C
 // library) expands as the C library's does.
 @test
@@ -18596,6 +18606,13 @@ fn equalities_of_up_to_64_bytes_expand() {
         ),
         v.as_str(),
     );
+    let vr = text_of(&va, "eqrt");
+    assert(!vr.contains("call") && count_of(&vr, "load.v16i8") == 6, vr.as_str());
+    let (_cb, ca) = optimized_target(WIDE_EQ, 16, true);
+    let cv = text_of(&ca, "eq40");
+    assert(!cv.contains("call") && count_of(&cv, "load.v16i8") == 3 && count_of(&cv, "wconst.v16i8") == 3, cv.as_str());
+    let cr = text_of(&ca, "eqrt");
+    assert(!cr.contains("call") && !cr.contains("v16i8") && count_of(&cr, "load.i64") == 10, cr.as_str());
     let (_db, da) = optimized_target(
         M"(lir ptr 8
 sym @memcmp fn global
@@ -18623,6 +18640,7 @@ b0(v0: ptr, v1: ptr):
         let o: []u64 = [q];
         same_result(&b, &a, "eq40", o, 1 - q);
         same_result(&b, &va, "eq40", o, 1 - q);
+        same_result(&b, &ca, "eq40", o, 1 - q);
         let ch: []u64 = [40, 40, q];
         same_result(&b, &a, "chain", ch, 1 - q);
     }
@@ -23168,4 +23186,664 @@ b0(v0: i64):
     // `cap == 4`: neither grow runs.
     let a4: []u64 = [4];
     same_result(&before, &after, "drive", a4, 4);
+}
+
+// A large sole-caller local helper called conditionally from a small multi-caller wrapper must not
+// inline into the wrapper (which would destroy the wrapper's own inlinability) and must not duplicate
+// into the wrapper's callers during the second inline pass (`site_of != 0`).
+@test
+fn r3_1_sole_cold_helper_does_not_bloat_small_wrapper_or_duplicate() {
+    let lir = M"(lir ptr 8
+sym @slow_path fn local
+sym @get_fast fn global
+sym @caller1 fn global
+sym @caller2 fn global
+sym @drive fn global
+fn @slow_path
+  sig (ptr, i64) -> i64
+b0(v0: ptr, v1: i64):
+  v2 = load.i64 v0 align 3
+  v3 = load.i64 v0+8 align 3
+  v4 = load.i64 v0+16 align 3
+  v5 = load.i64 v0+24 align 3
+  v6 = add.i64 v2, v1
+  v7 = xor.i64 v6, v3
+  v8 = add.i64 v7, v4
+  v9 = xor.i64 v8, v5
+  v10 = add.i64 v9, v2
+  v11 = xor.i64 v10, v3
+  v12 = add.i64 v11, v4
+  v13 = xor.i64 v12, v5
+  v14 = add.i64 v13, v1
+  v15 = xor.i64 v14, v2
+  v16 = add.i64 v15, v3
+  v17 = xor.i64 v16, v4
+  v18 = add.i64 v17, v5
+  v19 = xor.i64 v18, v1
+  v20 = add.i64 v19, v2
+  v21 = xor.i64 v20, v3
+  v22 = add.i64 v21, v4
+  v23 = xor.i64 v22, v5
+  v24 = add.i64 v23, v1
+  v25 = xor.i64 v24, v2
+  v26 = add.i64 v25, v3
+  v27 = xor.i64 v26, v4
+  v28 = add.i64 v27, v5
+  v29 = add.i64 v28, v1
+  v30 = xor.i64 v29, v2
+  v31 = add.i64 v30, v3
+  v32 = xor.i64 v31, v4
+  v33 = add.i64 v32, v5
+  v34 = add.i64 v33, v1
+  v35 = xor.i64 v34, v2
+  v36 = add.i64 v35, v3
+  v37 = xor.i64 v36, v4
+  v38 = add.i64 v37, v5
+  v39 = add.i64 v38, v1
+  v40 = xor.i64 v39, v2
+  v41 = add.i64 v40, v3
+  v42 = xor.i64 v41, v4
+  v43 = add.i64 v42, v5
+  store v43, v0 align 3
+  ret v43
+fn @get_fast
+  sig (ptr, i64, i64) -> i64
+b0(v0: ptr, v1: i64, v2: i64):
+  v3 = iconst.i64 0
+  v4 = icmp.ne v1, v3
+  br v4, b1, b2
+b1:
+  v5 = call.i64 @slow_path(v0, v2) : (ptr, i64) -> i64
+  jmp b2
+b2:
+  v6 = load.i64 v0 align 3
+  v7 = add.i64 v6, v2
+  ret v7
+fn @caller1
+  sig (ptr, i64, i64) -> i64
+b0(v0: ptr, v1: i64, v2: i64):
+  v3 = call.i64 @get_fast(v0, v1, v2) : (ptr, i64, i64) -> i64
+  v4 = iconst.i64 1
+  v5 = add.i64 v3, v4
+  ret v5
+fn @caller2
+  sig (ptr, i64, i64) -> i64
+b0(v0: ptr, v1: i64, v2: i64):
+  v3 = call.i64 @get_fast(v0, v1, v2) : (ptr, i64, i64) -> i64
+  v4 = iconst.i64 2
+  v5 = add.i64 v3, v4
+  ret v5
+fn @drive
+  sig (i64, i64) -> i64
+  slot s0 size 32 align 3
+b0(v0: i64, v1: i64):
+  v2 = slotaddr s0
+  v3 = iconst.i64 10
+  v4 = iconst.i64 20
+  v5 = iconst.i64 30
+  v6 = iconst.i64 40
+  store v3, v2 align 3
+  store v4, v2+8 align 3
+  store v5, v2+16 align 3
+  store v6, v2+24 align 3
+  v7 = call.i64 @caller1(v2, v0, v1) : (ptr, i64, i64) -> i64
+  v8 = call.i64 @caller2(v2, v0, v1) : (ptr, i64, i64) -> i64
+  v9 = add.i64 v7, v8
+  ret v9
+)";
+    let (before, after) = optimized(lir);
+    let gf = text_of(&after, "get_fast");
+    let c1 = text_of(&after, "caller1");
+    let c2 = text_of(&after, "caller2");
+    assert(gf.contains("call.i64 @slow_path"), gf.as_str());
+    assert(!c1.contains("call.i64 @get_fast") && c1.contains("call.i64 @slow_path"), c1.as_str());
+    assert(!c2.contains("call.i64 @get_fast") && c2.contains("call.i64 @slow_path"), c2.as_str());
+    let mut e0 = leval::Eval::new(&before);
+    let mut e1 = leval::Eval::new(&after);
+    let fast_args: [u64; 2] = [0, 7];
+    let r0 = e0.run(before.find_symbol("drive"), fast_args[0..2]);
+    let r1 = e1.run(after.find_symbol("drive"), fast_args[0..2]);
+    assert_eq(r0.kind, leval::EV_OK);
+    assert_eq(r1.kind, leval::EV_OK);
+    assert_eq(r1.value, r0.value);
+    let slow_args: [u64; 2] = [1, 7];
+    let s0 = e0.run(before.find_symbol("drive"), slow_args[0..2]);
+    let s1 = e1.run(after.find_symbol("drive"), slow_args[0..2]);
+    assert_eq(s0.kind, leval::EV_OK);
+    assert_eq(s1.kind, leval::EV_OK);
+    assert_eq(s1.value, s0.value);
+}
+
+// A large sole-caller local helper called inside a warm loop of an already-large caller (`!c_small`)
+// still inlines via `IL_SOLE` (preserving the `Sat::solve` -> `propagate`/`pick_var` win).
+@test
+fn r3_1_sole_loop_helper_still_inlines_into_large_caller() {
+    let lir = M"(lir ptr 8
+sym @loop_helper fn local
+sym @driver fn global noinline
+sym @drive fn global
+fn @loop_helper
+  sig (ptr, i64) -> i64
+b0(v0: ptr, v1: i64):
+  v2 = load.i64 v0 align 3
+  v3 = load.i64 v0+8 align 3
+  v4 = load.i64 v0+16 align 3
+  v5 = load.i64 v0+24 align 3
+  v6 = add.i64 v2, v1
+  v7 = xor.i64 v6, v3
+  v8 = add.i64 v7, v4
+  v9 = xor.i64 v8, v5
+  v10 = add.i64 v9, v2
+  v11 = xor.i64 v10, v3
+  v12 = add.i64 v11, v4
+  v13 = xor.i64 v12, v5
+  v14 = add.i64 v13, v1
+  v15 = xor.i64 v14, v2
+  v16 = add.i64 v15, v3
+  v17 = xor.i64 v16, v4
+  v18 = add.i64 v17, v5
+  v19 = xor.i64 v18, v1
+  v20 = add.i64 v19, v2
+  v21 = xor.i64 v20, v3
+  v22 = add.i64 v21, v4
+  v23 = xor.i64 v22, v5
+  v24 = add.i64 v23, v1
+  v25 = xor.i64 v24, v2
+  v26 = add.i64 v25, v3
+  v27 = xor.i64 v26, v4
+  v28 = add.i64 v27, v5
+  v29 = add.i64 v28, v1
+  v30 = xor.i64 v29, v2
+  v31 = add.i64 v30, v3
+  v32 = xor.i64 v31, v4
+  v33 = add.i64 v32, v5
+  v34 = add.i64 v33, v1
+  v35 = xor.i64 v34, v2
+  v36 = add.i64 v35, v3
+  v37 = xor.i64 v36, v4
+  v38 = add.i64 v37, v5
+  v39 = add.i64 v38, v1
+  v40 = xor.i64 v39, v2
+  v41 = add.i64 v40, v3
+  v42 = xor.i64 v41, v4
+  v43 = add.i64 v42, v5
+  store v43, v0 align 3
+  ret v43
+fn @driver
+  sig (ptr, i64) -> i64
+b0(v0: ptr, v1: i64):
+  v2 = iconst.i64 0
+  v3 = iconst.i64 1
+  v4 = load.i64 v0 align 3
+  v5 = load.i64 v0+8 align 3
+  v6 = add.i64 v4, v5
+  v7 = xor.i64 v6, v1
+  v8 = add.i64 v7, v4
+  v9 = xor.i64 v8, v5
+  v10 = add.i64 v9, v1
+  v11 = xor.i64 v10, v4
+  v12 = add.i64 v11, v5
+  v13 = xor.i64 v12, v1
+  v14 = add.i64 v13, v4
+  v15 = xor.i64 v14, v5
+  v16 = add.i64 v15, v1
+  v17 = xor.i64 v16, v4
+  v18 = add.i64 v17, v5
+  v19 = xor.i64 v18, v1
+  v20 = add.i64 v19, v4
+  v21 = xor.i64 v20, v5
+  v22 = add.i64 v21, v1
+  v23 = xor.i64 v22, v4
+  v24 = add.i64 v23, v5
+  v25 = xor.i64 v24, v1
+  v26 = add.i64 v25, v4
+  v27 = xor.i64 v26, v5
+  v28 = add.i64 v27, v1
+  v29 = xor.i64 v28, v4
+  v30 = add.i64 v29, v5
+  v31 = xor.i64 v30, v1
+  v32 = add.i64 v31, v4
+  v33 = xor.i64 v32, v5
+  v34 = xor.i64 v33, v1
+  v35 = add.i64 v34, v4
+  v36 = xor.i64 v35, v5
+  v37 = add.i64 v36, v1
+  v38 = xor.i64 v37, v4
+  v39 = add.i64 v38, v5
+  jmp b1(v2, v39)
+b1(v40: i64, v41: i64):
+  v42 = icmp.ult v40, v1
+  br v42, b2, b3
+b2:
+  v43 = call.i64 @loop_helper(v0, v41) : (ptr, i64) -> i64
+  v44 = add.i64 v40, v3
+  jmp b1(v44, v43)
+b3:
+  ret v41
+fn @drive
+  sig (i64) -> i64
+  slot s0 size 32 align 3
+b0(v0: i64):
+  v1 = slotaddr s0
+  v2 = iconst.i64 3
+  v3 = iconst.i64 5
+  v4 = iconst.i64 7
+  v5 = iconst.i64 11
+  store v2, v1 align 3
+  store v3, v1+8 align 3
+  store v4, v1+16 align 3
+  store v5, v1+24 align 3
+  v6 = call.i64 @driver(v1, v0) : (ptr, i64) -> i64
+  ret v6
+)";
+    let (before, after) = optimized(lir);
+    let dr = text_of(&after, "driver");
+    assert(!dr.contains("call.i64 @loop_helper"), dr.as_str());
+    let mut e0 = leval::Eval::new(&before);
+    let mut e1 = leval::Eval::new(&after);
+    let args: [u64; 1] = [4];
+    let r0 = e0.run(before.find_symbol("drive"), args[0..1]);
+    let r1 = e1.run(after.find_symbol("drive"), args[0..1]);
+    assert_eq(r0.kind, leval::EV_OK);
+    assert_eq(r1.kind, leval::EV_OK);
+    assert_eq(r1.value, r0.value);
+}
+
+// A compact multi-caller warm-leaf helper just past `SPEED.warm` inlines inside a warm loop via the
+// hot-loop bonus while staying out-of-line at a non-loop call site.
+@test
+fn r3_6a_warm_leaf_helper_inlines_in_loop_not_outside() {
+    let lir = M"(lir ptr 8
+sym @leaf_helper fn global
+sym @in_loop fn global noinline
+sym @out_loop fn global noinline
+sym @drive fn global
+fn @leaf_helper
+  sig (ptr, i64) -> i64
+b0(v0: ptr, v1: i64):
+  v2 = load.i64 v0 align 3
+  v3 = load.i64 v0+8 align 3
+  v4 = load.i64 v0+16 align 3
+  v5 = load.i64 v0+24 align 3
+  v6 = add.i64 v2, v1
+  v7 = xor.i64 v6, v3
+  v8 = add.i64 v7, v4
+  v9 = xor.i64 v8, v5
+  v10 = add.i64 v9, v2
+  v11 = xor.i64 v10, v3
+  v12 = add.i64 v11, v4
+  v13 = xor.i64 v12, v5
+  v14 = add.i64 v13, v1
+  v15 = xor.i64 v14, v2
+  v16 = add.i64 v15, v3
+  v17 = xor.i64 v16, v4
+  v18 = add.i64 v17, v5
+  v19 = xor.i64 v18, v1
+  v20 = add.i64 v19, v2
+  v21 = xor.i64 v20, v3
+  v22 = add.i64 v21, v4
+  v23 = xor.i64 v22, v5
+  v24 = add.i64 v23, v1
+  v25 = xor.i64 v24, v2
+  v26 = add.i64 v25, v3
+  v27 = xor.i64 v26, v4
+  v28 = add.i64 v27, v5
+  v29 = add.i64 v28, v1
+  v30 = xor.i64 v29, v2
+  v31 = add.i64 v30, v3
+  v32 = xor.i64 v31, v4
+  v33 = add.i64 v32, v5
+  v34 = add.i64 v33, v1
+  v35 = xor.i64 v34, v2
+  v36 = add.i64 v35, v3
+  v37 = xor.i64 v36, v4
+  v38 = add.i64 v37, v5
+  v39 = add.i64 v38, v1
+  v40 = xor.i64 v39, v2
+  v41 = add.i64 v40, v3
+  v42 = xor.i64 v41, v4
+  v43 = add.i64 v42, v5
+  store v43, v0 align 3
+  ret v43
+fn @in_loop
+  sig (ptr, i64) -> i64
+b0(v0: ptr, v1: i64):
+  v2 = iconst.i64 0
+  v3 = iconst.i64 1
+  jmp b1(v2, v1)
+b1(v4: i64, v5: i64):
+  v6 = icmp.ult v4, v1
+  br v6, b2, b3
+b2:
+  v7 = call.i64 @leaf_helper(v0, v5) : (ptr, i64) -> i64
+  v8 = add.i64 v4, v3
+  jmp b1(v8, v7)
+b3:
+  ret v5
+fn @out_loop
+  sig (ptr, i64) -> i64
+b0(v0: ptr, v1: i64):
+  v2 = call.i64 @leaf_helper(v0, v1) : (ptr, i64) -> i64
+  ret v2
+fn @drive
+  sig (i64) -> i64
+  slot s0 size 32 align 3
+b0(v0: i64):
+  v1 = slotaddr s0
+  v2 = iconst.i64 2
+  v3 = iconst.i64 4
+  v4 = iconst.i64 6
+  v5 = iconst.i64 8
+  store v2, v1 align 3
+  store v3, v1+8 align 3
+  store v4, v1+16 align 3
+  store v5, v1+24 align 3
+  v6 = call.i64 @in_loop(v1, v0) : (ptr, i64) -> i64
+  v7 = call.i64 @out_loop(v1, v6) : (ptr, i64) -> i64
+  ret v7
+)";
+    let (before, after) = optimized(lir);
+    let ilp = text_of(&after, "in_loop");
+    let olp = text_of(&after, "out_loop");
+    assert(!ilp.contains("call.i64 @leaf_helper"), ilp.as_str());
+    assert(olp.contains("call.i64 @leaf_helper"), olp.as_str());
+    let mut e0 = leval::Eval::new(&before);
+    let mut e1 = leval::Eval::new(&after);
+    let args: [u64; 1] = [5];
+    let r0 = e0.run(before.find_symbol("drive"), args[0..1]);
+    let r1 = e1.run(after.find_symbol("drive"), args[0..1]);
+    assert_eq(r0.kind, leval::EV_OK);
+    assert_eq(r1.kind, leval::EV_OK);
+    assert_eq(r1.value, r0.value);
+}
+
+// A compact callee whose unmarked cold blocks are only reachable through a `BLOCK_UNLIKELY` block
+// (as in a pre-rotation snapshot before the final `estimate` pass, e.g. `terms__gcd_u64`) still counts
+// only its warm-reachable instructions in `il::small`.
+@test
+fn r3_6a_unpropagated_rare_blocks_do_not_block_small_inlining() {
+    let lir = M"(lir ptr 8
+sym @helper_with_rare fn global
+fn @helper_with_rare
+  sig (i64, i64) -> i64
+b0(v0: i64, v1: i64):
+  v2 = iconst.i64 0
+  v3 = icmp.eq v0, v2
+  br v3, b1, b3
+b1: unlikely
+  v4 = add.i64 v0, v1
+  jmp b2(v4)
+b2(v5: i64):
+  v6 = add.i64 v5, v1
+  v7 = xor.i64 v6, v1
+  v8 = add.i64 v7, v1
+  v9 = xor.i64 v8, v1
+  v10 = add.i64 v9, v1
+  v11 = xor.i64 v10, v1
+  v12 = add.i64 v11, v1
+  v13 = xor.i64 v12, v1
+  v14 = add.i64 v13, v1
+  v15 = xor.i64 v14, v1
+  v16 = add.i64 v15, v1
+  v17 = xor.i64 v16, v1
+  v18 = add.i64 v17, v1
+  v19 = xor.i64 v18, v1
+  v20 = add.i64 v19, v1
+  v21 = xor.i64 v20, v1
+  v22 = add.i64 v21, v1
+  v23 = xor.i64 v22, v1
+  v24 = add.i64 v23, v1
+  v25 = xor.i64 v24, v1
+  v26 = add.i64 v25, v1
+  v27 = xor.i64 v26, v1
+  v28 = add.i64 v27, v1
+  v29 = xor.i64 v28, v1
+  v30 = add.i64 v29, v1
+  v31 = xor.i64 v30, v1
+  v32 = add.i64 v31, v1
+  v33 = xor.i64 v32, v1
+  v34 = add.i64 v33, v1
+  v35 = xor.i64 v34, v1
+  v36 = add.i64 v35, v1
+  v37 = xor.i64 v36, v1
+  v38 = add.i64 v37, v1
+  v39 = xor.i64 v38, v1
+  v40 = add.i64 v39, v1
+  ret v40
+b3:
+  v41 = add.i64 v0, v1
+  ret v41
+)";
+    let mut err = String::new();
+    let pk = lparse::parse(lir, &mut err).unwrap();
+    let b = &pk.bodies[pk.syms[pk.find_symbol("helper_with_rare") as usize].def as usize];
+    assert(il::small(b, il::SPEED));
+}
+
+// A 4-byte partial overwrite of a non-constant 8-byte store keeps the surviving 4-byte half
+// (`value_rest`), so a narrow load of the untouched half forwards from registers with no reload.
+@test
+fn r3_2_value_rest_forwards_surviving_half_after_partial_store() {
+    let lir = M"(lir ptr 8
+sym @touch fn global noinline
+sym @f fn global noinline
+sym @drive fn global
+fn @touch
+  sig (ptr) -> void
+b0(v0: ptr):
+  ret
+fn @f
+  sig (i64, i32) -> i64
+  slot s0 size 8 align 3
+b0(v0: i64, v1: i32):
+  v2 = slotaddr s0
+  store v0, v2 align 3
+  store v1, v2 align 2
+  v3 = load.i8 v2+6 align 0
+  call @touch(v2) : (ptr) -> void
+  v4 = zext.i64 v3
+  ret v4
+fn @drive
+  sig (i64, i32) -> i64
+b0(v0: i64, v1: i32):
+  v2 = call.i64 @f(v0, v1) : (i64, i32) -> i64
+  ret v2
+)";
+    let (before, after) = optimized(lir);
+    let tf = text_of(&after, "f");
+    assert(!tf.contains("load.i8"), tf.as_str());
+    let args: []u64 = [0x1122334455667788u64, 0xAABBCCDDu64];
+    same_result(&before, &after, "drive", args, 0x22u64);
+}
+
+// A single-write 32-byte `memcpy` into a private non-escaping slot whose only remaining use is
+// inside a dominated branch sinks out of the entry block into the guarded block (`sink_copies`).
+@test
+fn r3_2_sink_copies_sinks_aggregate_copy_past_early_exit_guard() {
+    let lir = M"(lir ptr 8
+sym @consume fn global noinline
+sym @f fn global noinline
+sym @drive fn global
+fn @consume
+  layout l0 size 32 align 3 [0 i64, 8 i64, 16 i64, 24 i64]
+  sig (l0) -> i64
+b0(v0: ptr):
+  v1 = load.i64 v0 align 3
+  v2 = load.i64 v0+24 align 3
+  v3 = add.i64 v1, v2
+  ret v3
+fn @f
+  layout l0 size 32 align 3 [0 i64, 8 i64, 16 i64, 24 i64]
+  sig (ptr, i64) -> i64
+  slot s0 size 32 align 3
+  slot s1 size 8 align 3
+b0(v0: ptr, v1: i64):
+  v2 = slotaddr s0
+  v3 = slotaddr s1
+  v4 = iconst.i64 32
+  memcpy v2, v0, v4
+  v5 = iconst.i64 0
+  v6 = icmp.eq v1, v5
+  br v6, b1, b2
+b1:
+  store v5, v3 align 3
+  jmp b3
+b2:
+  v7 = call.i64 @consume(v2) : (l0) -> i64
+  store v7, v3 align 3
+  jmp b3
+b3:
+  v8 = load.i64 v3 align 3
+  ret v8
+fn @drive
+  sig (i64) -> i64
+  slot s0 size 32 align 3
+b0(v0: i64):
+  v1 = slotaddr s0
+  v2 = iconst.i64 11
+  v3 = iconst.i64 22
+  v4 = iconst.i64 33
+  v5 = iconst.i64 44
+  store v2, v1 align 3
+  store v3, v1+8 align 3
+  store v4, v1+16 align 3
+  store v5, v1+24 align 3
+  v6 = call.i64 @f(v1, v0) : (ptr, i64) -> i64
+  ret v6
+)";
+    let (before, after) = optimized(lir);
+    let tf = text_of(&after, "f");
+    let b1_pos = tf.as_str().find("\nb1:");
+    let mc_pos = tf.as_str().find("memcpy");
+    assert(b1_pos >= 0 && mc_pos > b1_pos, tf.as_str());
+    let a0: []u64 = [0];
+    same_result(&before, &after, "drive", a0, 0);
+    let a1: []u64 = [1];
+    same_result(&before, &after, "drive", a1, 55);
+}
+
+// Identical cold/rare error tail blocks across multiple branches merge into one shared tail block
+// (`dedup_tails`), eliminating duplicate cold call sequences.
+@test
+fn r3_6b_dedup_tails_merges_identical_cold_error_blocks() {
+    let lir = M"(lir ptr 8
+sym @fail fn global noinline
+sym @f fn global noinline
+sym @drive fn global
+fn @fail
+  sig (i64, i64) -> void
+b0(v0: i64, v1: i64):
+  panic "fail"
+fn @f
+  sig (i64, i64, i64) -> i64
+b0(v0: i64, v1: i64, v2: i64):
+  v3 = iconst.i64 10
+  v4 = icmp.ugt v0, v3
+  br v4, b1, b2
+b1: unlikely
+  v5 = iconst.i64 1
+  v6 = iconst.i64 2
+  call @fail(v5, v6) : (i64, i64) -> void
+  unreachable
+b2:
+  v7 = icmp.ugt v1, v3
+  br v7, b3, b4
+b3: unlikely
+  v8 = iconst.i64 1
+  v9 = iconst.i64 2
+  call @fail(v8, v9) : (i64, i64) -> void
+  unreachable
+b4:
+  v10 = icmp.ugt v2, v3
+  br v10, b5, b6
+b5: unlikely
+  v11 = iconst.i64 1
+  v12 = iconst.i64 2
+  call @fail(v11, v12) : (i64, i64) -> void
+  unreachable
+b6:
+  v13 = add.i64 v0, v1
+  v14 = add.i64 v13, v2
+  ret v14
+fn @drive
+  sig (i64, i64, i64) -> i64
+b0(v0: i64, v1: i64, v2: i64):
+  v3 = call.i64 @f(v0, v1, v2) : (i64, i64, i64) -> i64
+  ret v3
+)";
+    let (before, after) = optimized(lir);
+    let tf = text_of(&after, "f");
+    assert_eq(count_of(&tf, "call @fail"), 1);
+    let ok: []u64 = [2, 3, 4];
+    same_result(&before, &after, "drive", ok, 9);
+}
+
+// When `sink_copies` discovers a dominated use in a lower-numbered block (`b1`) before a use in
+// its dominating block (`b2`), the new LCA (`b2`) must keep `first_in` at `b2`'s first use so the
+// sunk `memcpy` is placed before that use rather than at the end of `b2`.
+@test
+fn r3_2_sink_copies_preserves_first_use_when_dominator_visited_after_child() {
+    let lir = M"(lir ptr 8
+sym @consume fn global noinline
+sym @f fn global noinline
+sym @drive fn global
+fn @consume
+  layout l0 size 32 align 3 [0 i64, 8 i64, 16 i64, 24 i64]
+  sig (l0) -> i64
+b0(v0: ptr):
+  v1 = load.i64 v0 align 3
+  v2 = load.i64 v0+24 align 3
+  v3 = add.i64 v1, v2
+  ret v3
+fn @f
+  layout l0 size 32 align 3 [0 i64, 8 i64, 16 i64, 24 i64]
+  sig (ptr, i64) -> i64
+  slot s0 size 32 align 3
+  slot s1 size 8 align 3
+b0(v0: ptr, v1: i64):
+  v2 = slotaddr s0
+  v3 = slotaddr s1
+  v4 = iconst.i64 32
+  memcpy v2, v0, v4
+  v5 = iconst.i64 0
+  v6 = icmp.eq v1, v5
+  br v6, b3, b2
+b1:
+  v7 = call.i64 @consume(v2) : (l0) -> i64
+  store v7, v3 align 3
+  jmp b4
+b2:
+  v8 = call.i64 @consume(v2) : (l0) -> i64
+  v9 = iconst.i64 1
+  v10 = icmp.eq v1, v9
+  br v10, b1, b3
+b3:
+  store v5, v3 align 3
+  jmp b4
+b4:
+  v11 = load.i64 v3 align 3
+  ret v11
+fn @drive
+  sig (i64) -> i64
+  slot s0 size 32 align 3
+b0(v0: i64):
+  v1 = slotaddr s0
+  v2 = iconst.i64 11
+  v3 = iconst.i64 22
+  v4 = iconst.i64 33
+  v5 = iconst.i64 44
+  store v2, v1 align 3
+  store v3, v1+8 align 3
+  store v4, v1+16 align 3
+  store v5, v1+24 align 3
+  v6 = call.i64 @f(v1, v0) : (ptr, i64) -> i64
+  ret v6
+)";
+    let (before, after) = optimized(lir);
+    let a0: []u64 = [0];
+    same_result(&before, &after, "drive", a0, 0);
+    let a1: []u64 = [1];
+    same_result(&before, &after, "drive", a1, 55);
+    let a2: []u64 = [2];
+    same_result(&before, &after, "drive", a2, 0);
 }

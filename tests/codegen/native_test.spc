@@ -30048,3 +30048,354 @@ b0(v0: i64, v1: i64, v2: i64, v3: i64, v4: i64, v5: i64, v6: i64, v7: i64):
     // Leaf function with 8 live values and 4-compare ccmp chain: zero stack frame (`sub sp, sp, #imm`: 0xD10003FF mask 0xFF8003FF).
     assert_eq(elf_text_count(&a64, 0xFF8003FF, 0xD10003FF), 0);
 }
+
+// arm64: loop-invariant `slotaddr` feeding indexed `ptradd` inside a loop is hoisted out of the loop
+// (no `add xD, sp, #imm` inside the loop body), while a loop using only direct `[sp, #imm]` loads/stores
+// keeps `slotaddr` rematerialized with zero `add xD, sp, #imm` instructions.
+@test
+fn arm64_loop_invariant_slotaddr_hoisted_for_indexed_access() {
+    let indexed = M"(lir ptr 8
+sym @indexed fn global
+fn @indexed
+  sig (i64, i64) -> i64
+  slot s0 size 64 align 3
+  slot s1 size 64 align 3
+b0(v0: i64, v1: i64):
+  v2 = slotaddr s0
+  v3 = slotaddr s1
+  v4 = iconst.i64 0
+  v5 = iconst.i64 8
+  v6 = iconst.i64 1
+  jmp b1(v4)
+b1(v7: i64):
+  v8 = icmp.ult v7, v5
+  br v8, b2, b3
+b2:
+  v9 = add.i64 v7, v0
+  v10 = ptradd v2, v7 * 8
+  store v9, v10 align 3
+  v11 = add.i64 v9, v1
+  v12 = ptradd v3, v7 * 8
+  store v11, v12 align 3
+  v13 = add.i64 v7, v6
+  jmp b1(v13)
+b3:
+  jmp b4(v4, v4)
+b4(v14: i64, v15: i64):
+  v16 = icmp.ult v14, v5
+  br v16, b5, b6
+b5:
+  v17 = ptradd v2, v14 * 8
+  v18 = load.i64 v17 align 3
+  v19 = ptradd v3, v14 * 8
+  v20 = load.i64 v19 align 3
+  v21 = add.i64 v18, v20
+  v22 = add.i64 v15, v21
+  v23 = add.i64 v14, v6
+  jmp b4(v23, v22)
+b6:
+  v24 = load.i64 v3+16 align 3
+  v25 = add.i64 v15, v24
+  ret v25
+)";
+    let mut a64 = Vector::<u8>::new();
+    assert(object_of(indexed, tgt::axis_index("linux", false), tgt::axis_index("aarch64", true), 0, &mut a64), "arm64");
+    // Check `add xD, sp, #imm` (0x910003E0 mask 0xFF8003E0), ignoring `add x29, sp, #imm` (rd=29).
+    let (off, sz) = elf_text(&a64);
+    let mut sp_adds: u32 = 0;
+    let mut back_from: usize = 0;
+    let mut back_to: usize = 0;
+    for w in 0..sz / 4 {
+        let ins = le_at(&a64, off + w * 4, 4) as u32;
+        if (ins & 0xFF8003E0) == 0x910003E0 && (ins & 31) != 29 {
+            sp_adds += 1;
+        }
+        // Backward unconditional `b` (0x14000000 mask 0xFC000000 with negative imm26) or backward `b.cond`.
+        if (ins & 0xFC000000) == 0x14000000 && (ins & 0x02000000) != 0 {
+            let rel = (ins & 0x03FFFFFF | 0xFC000000) as i32;
+            back_from = w;
+            back_to = (w as i32 + rel) as usize;
+            for lw in back_to..back_from + 1 {
+                let lins = le_at(&a64, off + lw * 4, 4) as u32;
+                assert(
+                    !((lins & 0xFF8003E0) == 0x910003E0 && (lins & 31) != 29),
+                    "no `add xD, sp, #imm` inside indexed loop",
+                );
+            }
+        }
+    }
+    assert(back_from > back_to, "found backward loop branch");
+    // Only the hoisted slot base(s) in b0 (at most 2, not 4+ repeated in the two loops).
+    assert(sp_adds <= 2, "slotaddr hoisted once before loops");
+
+    // Direct `[sp, #imm]` accesses inside a loop still fold with zero `add xD, sp, #imm`.
+    let direct = M"(lir ptr 8
+sym @direct fn global
+fn @direct
+  sig (i64) -> i64
+  slot s0 size 16 align 3
+  slot s1 size 16 align 3
+b0(v0: i64):
+  v1 = slotaddr s0
+  v2 = slotaddr s1
+  store v0, v1 align 3
+  store v0, v2 align 3
+  v3 = iconst.i64 0
+  v4 = iconst.i64 1
+  jmp b1(v3, v3)
+b1(v5: i64, v6: i64):
+  v7 = icmp.ult v5, v0
+  br v7, b2, b3
+b2:
+  v8 = load.i64 v1 align 3
+  v9 = load.i64 v2 align 3
+  v10 = add.i64 v8, v9
+  v11 = add.i64 v6, v10
+  store v11, v2 align 3
+  v12 = add.i64 v5, v4
+  jmp b1(v12, v11)
+b3:
+  ret v6
+)";
+    let mut da64 = Vector::<u8>::new();
+    assert(object_of(direct, tgt::axis_index("linux", false), tgt::axis_index("aarch64", true), 0, &mut da64), "direct");
+    let (doff, dsz) = elf_text(&da64);
+    for w in 0..dsz / 4 {
+        let ins = le_at(&da64, doff + w * 4, 4) as u32;
+        assert(
+            !((ins & 0xFF8003E0) == 0x910003E0 && (ins & 31) != 29),
+            "direct [sp, #imm] loop emits zero add xD, sp, #imm",
+        );
+    }
+
+    let drv = M"(#include <stdint.h>
+int64_t indexed(int64_t, int64_t);
+__attribute__((noinline)) void poison_stack(void) {
+  volatile uint8_t buf[256];
+  for (int i = 0; i < 256; i++) buf[i] = 0xCC;
+}
+int main(void) {
+  poison_stack();
+  // s0[i] = i + 3, s1[i] = i + 10; sum_{i=0..7}(2*i + 13) + s1[2] = (56 + 104) + 12 = 172
+  if (indexed(3, 7) != 172) return 1;
+  poison_stack();
+  // s0[i] = i + 10, s1[i] = i + 15; sum(2*i + 25) + 17 = (56 + 200) + 17 = 273
+  if (indexed(10, 5) != 273) return 2;
+  return 0;
+}
+)";
+    if cli::has_cc() {
+        assert_eq(run_native(indexed, drv), 0);
+        assert_eq(run_wasm(indexed, drv), 0);
+    }
+}
+
+// Regalloc: an inner-loop invariant value evicts an idle outer CSR holder inside the hot inner loop
+// instead of reloading from `[sp, #off]` on every iteration, and both outer and inner values stay exact.
+@test
+fn arm64_inner_loop_invariant_evicts_idle_outer_holder() {
+    let lir = M"(lir ptr 8
+sym @evict_inner fn global
+sym @touch fn global ext
+fn @evict_inner
+  sig (i64, i64, i64, i64, i64, i64) -> i64
+b0(v0: i64, v1: i64, v2: i64, v3: i64, v4: i64, v5: i64):
+  v6 = add.i64 v0, v1
+  v7 = add.i64 v1, v2
+  v8 = add.i64 v2, v3
+  v9 = add.i64 v3, v4
+  v10 = add.i64 v4, v5
+  v11 = add.i64 v5, v0
+  v12 = xor.i64 v6, v7
+  v13 = xor.i64 v8, v9
+  v14 = xor.i64 v10, v11
+  v15 = iconst.i64 0
+  v16 = iconst.i64 1
+  jmp b1(v15, v15)
+b1(v17: i64, v18: i64):
+  v19 = icmp.ult v17, v0
+  br v19, b2, b6
+b2:
+  v20 = call.i64 @touch(v18) : (i64) -> i64
+  v21 = add.i64 v20, v6
+  v22 = add.i64 v21, v7
+  v23 = add.i64 v22, v8
+  v24 = add.i64 v23, v9
+  v25 = add.i64 v24, v10
+  v26 = add.i64 v25, v11
+  v27 = add.i64 v26, v12
+  v28 = add.i64 v27, v13
+  jmp b3(v15, v28)
+b3(v29: i64, v30: i64):
+  v31 = icmp.ult v29, v1
+  br v31, b4, b5
+b4:
+  v32 = call.i64 @touch(v30) : (i64) -> i64
+  v33 = add.i64 v32, v14
+  v34 = add.i64 v33, v14
+  v35 = add.i64 v29, v16
+  jmp b3(v35, v34)
+b5:
+  v36 = add.i64 v30, v6
+  v37 = add.i64 v36, v7
+  v38 = add.i64 v37, v8
+  v39 = add.i64 v38, v9
+  v40 = add.i64 v39, v10
+  v41 = add.i64 v40, v11
+  v42 = add.i64 v41, v12
+  v43 = add.i64 v42, v13
+  v44 = add.i64 v17, v16
+  jmp b1(v44, v43)
+b6:
+  v45 = add.i64 v18, v14
+  ret v45
+)";
+    let mut a64 = Vector::<u8>::new();
+    assert(object_of(lir, tgt::axis_index("linux", false), tgt::axis_index("aarch64", true), 0, &mut a64), "arm64");
+    let mut x64 = Vector::<u8>::new();
+    assert(object_of(lir, tgt::axis_index("linux", false), tgt::axis_index("x86_64", true), 0, &mut x64), "x86_64");
+    // Locate the inner loop (contains `bl` followed closely by a backward `b`) and verify zero `[sp, #imm]`
+    // 64-bit loads (`ldr xT, [sp, #imm]`: 0xF94003E0 mask 0xFFC003E0) inside the inner loop body.
+    let (off, sz) = elf_text(&a64);
+    let mut checked = false;
+    for w in 0..sz / 4 {
+        let ins = le_at(&a64, off + w * 4, 4) as u32;
+        if (ins & 0xFC000000) == 0x14000000 && (ins & 0x02000000) != 0 {
+            let rel = (ins & 0x03FFFFFF | 0xFC000000) as i32;
+            let to = (w as i32 + rel) as usize;
+            if w - to < 12 {
+                let mut sp_loads: u32 = 0;
+                for lw in to..w + 1 {
+                    let lins = le_at(&a64, off + lw * 4, 4) as u32;
+                    if (lins & 0xFFC003E0) == 0xF94003E0 {
+                        sp_loads += 1;
+                    }
+                }
+                assert_eq(sp_loads, 0);
+                checked = true;
+            }
+        }
+    }
+    assert(checked, "checked inner loop body");
+
+    let drv = M"(#include <stdint.h>
+int64_t evict_inner(int64_t, int64_t, int64_t, int64_t, int64_t, int64_t);
+__attribute__((noinline)) int64_t touch(int64_t x) { return x + 1; }
+__attribute__((noinline)) void poison_stack(void) {
+  volatile uint8_t buf[256];
+  for (int i = 0; i < 256; i++) buf[i] = 0xAA;
+}
+static int64_t ref(int64_t a, int64_t b, int64_t c, int64_t d, int64_t e, int64_t f) {
+  int64_t v6 = a + b, v7 = b + c, v8 = c + d, v9 = d + e, v10 = e + f, v11 = f + a;
+  int64_t v12 = v6 ^ v7, v13 = v8 ^ v9, v14 = v10 ^ v11;
+  int64_t sum = v6 + v7 + v8 + v9 + v10 + v11 + v12 + v13;
+  int64_t acc = 0;
+  for (int64_t i = 0; i < a; i++) {
+    acc = touch(acc) + sum;
+    for (int64_t j = 0; j < b; j++) {
+      acc = touch(acc) + v14 + v14;
+    }
+    acc += sum;
+  }
+  return acc + v14;
+}
+int main(void) {
+  poison_stack();
+  if (evict_inner(4, 5, 7, 11, 13, 17) != ref(4, 5, 7, 11, 13, 17)) return 1;
+  poison_stack();
+  if (evict_inner(0, 5, 1, 2, 3, 4) != ref(0, 5, 1, 2, 3, 4)) return 2;
+  poison_stack();
+  if (evict_inner(3, 0, 9, 8, 7, 6) != ref(3, 0, 9, 8, 7, 6)) return 3;
+  return 0;
+}
+)";
+    if cli::has_cc() {
+        assert_eq(run_native(lir, drv), 0);
+        assert_eq(run_wasm(lir, drv), 0);
+    }
+}
+
+// Shrink-wrapping: a large body (>256 instructions, >4 warm calls in its slow path) with a call-free,
+// slot-free early-return fast path returns (`ret`) BEFORE any CSR-save prologue (`stp ..., [sp, #-off]!`),
+// and executes both fast and slow paths cleanly on arm64, x86-64, Windows, and Wasm.
+@test
+fn arm64_large_early_return_function_shrink_wraps_before_csr_saves() {
+    let mut lir = String::from_str(
+        "lir ptr 8\nsym @big_early fn global\nsym @work fn global ext\nfn @big_early\n  sig (i64, i64, i64, i64) -> i64\nb0(v0: i64, v1: i64, v2: i64, v3: i64):\n  v4 = iconst.i64 0\n  v5 = icmp.eq v0, v4\n  br v5, b1, b2\nb1:\n  v6 = iconst.i64 7\n  v7 = add.i64 v1, v6\n  ret v7\nb2:\n",
+    );
+    let mut cur: u32 = 0;
+    let mut nxt: u32 = 8;
+    // Emit 6 warm calls and ~280 ALU instructions in the slow path so `b.insts.len() > 256` and `warm > 4`.
+    for c in 0..6u32 {
+        let call_v = nxt;
+        nxt += 1;
+        lir.format_into("  v{} = call.i64 @work(v{}) : (i64) -> i64\n", call_v, cur);
+        let mut acc = call_v;
+        for s in 0..45u32 {
+            let rhs = (c + s) % 4;
+            let dst = nxt;
+            nxt += 1;
+            lir.format_into("  v{} = add.i64 v{}, v{}\n", dst, acc, rhs);
+            acc = dst;
+        }
+        cur = acc;
+    }
+    lir.format_into("  ret v{}\n", cur);
+
+    let mut a64 = Vector::<u8>::new();
+    assert(object_of(&lir, tgt::axis_index("linux", false), tgt::axis_index("aarch64", true), 0, &mut a64), "arm64");
+    let mut x64 = Vector::<u8>::new();
+    assert(object_of(&lir, tgt::axis_index("linux", false), tgt::axis_index("x86_64", true), 0, &mut x64), "x86_64");
+    let mut win = Vector::<u8>::new();
+    assert(object_of(&lir, tgt::axis_index("windows", false), tgt::axis_index("x86_64", true), 0, &mut win), "win64");
+    // On arm64: the early-return `ret` (0xD65F03C0) must precede the first pre-indexed `stp ..., [sp, #-off]!`
+    // (0xA98003E0 mask 0xFFE003E0 -> pre-index 64-bit stp with base SP=31).
+    let (off, sz) = elf_text(&a64);
+    let mut first_ret: usize = sz;
+    let mut first_stp: usize = sz;
+    for w in 0..sz / 4 {
+        let ins = le_at(&a64, off + w * 4, 4) as u32;
+        if ins == 0xD65F03C0 && first_ret == sz {
+            first_ret = w;
+        }
+        if (ins & 0xFFC003E0) == 0xA98003E0 && first_stp == sz {
+            first_stp = w;
+        }
+    }
+    assert(first_ret < sz && first_stp < sz, "found both ret and stp prologue");
+    assert(first_ret < first_stp, "early-return ret precedes CSR-save prologue");
+
+    let drv = M"(#include <stdint.h>
+int64_t big_early(int64_t, int64_t, int64_t, int64_t);
+__attribute__((noinline)) int64_t work(int64_t x) { return x * 3 + 1; }
+__attribute__((noinline)) void poison_stack(void) {
+  volatile uint8_t buf[256];
+  for (int i = 0; i < 256; i++) buf[i] = 0x5A;
+}
+static int64_t ref(int64_t a, int64_t b, int64_t c, int64_t d) {
+  if (a == 0) return b + 7;
+  int64_t args[4] = {a, b, c, d};
+  int64_t cur = a;
+  for (int k = 0; k < 6; k++) {
+    cur = work(cur);
+    for (int s = 0; s < 45; s++) cur += args[(k + s) % 4];
+  }
+  return cur;
+}
+int main(void) {
+  poison_stack();
+  if (big_early(0, 41, 99, 100) != 48) return 1;
+  poison_stack();
+  if (big_early(0, -7, 1, 2) != 0) return 2;
+  poison_stack();
+  if (big_early(2, 3, 5, 7) != ref(2, 3, 5, 7)) return 3;
+  poison_stack();
+  if (big_early(11, -4, 9, 13) != ref(11, -4, 9, 13)) return 4;
+  return 0;
+}
+)";
+    if cli::has_cc() {
+        assert_eq(run_native(&lir, drv), 0);
+        assert_eq(run_wasm(&lir, drv), 0);
+    }
+}
