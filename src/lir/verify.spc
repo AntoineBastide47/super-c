@@ -335,7 +335,11 @@ extend Verifier {
             if (t.aux & MEM_RANGE) != 0 && (op != O_LOAD || !is_int(vt) || vt == T_PTR || vt == T_I128) {
                 return self.fail_at(name, b, i, "a bounded load of an integer");
             }
-            if tbaa(t) != 0 && tbaa(t) != tbaa_of(vt) as usize && !(tbaa(t) == TBAA_COUNT as usize && vt == T_I64) {
+            let count_ok = tbaa(t) == TBAA_COUNT as usize && vt == T_I64 || tbaa(t) == TBAA_COUNT_DELTA as usize && (vt == T_I64 || vt == T_I32) && type_bytes(
+                vt,
+                p.ptr_bytes,
+            ) == p.ptr_bytes;
+            if tbaa(t) != 0 && tbaa(t) != tbaa_of(vt) as usize && !count_ok {
                 return self.fail_at(name, b, i, "a type tag of the accessed type");
             }
             let base = self.base_of(t.a);

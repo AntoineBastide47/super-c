@@ -518,10 +518,12 @@ fn leading_f64(s: str) f64 {
     return s.slice(0, e).parse_f64().unwrap_or(0.0);
 }
 
-// The tests of shard `o.shard` of `o.shards` among those the filter matches, in table order. Without
-// durations the matches are dealt round-robin; with them (`o.weights`) each match, the longest first, goes
-// to the shard with the least time so far (ties: the lowest shard), and a test the file does not name
-// counts as the median known duration. Every shard computes the same assignment.
+// The tests of shard `o.shard` of `o.shards` among those the filter matches. Without durations the
+// matches are dealt round-robin in table order; with them (`o.weights`), each match (the longest first)
+// goes to the shard with the least time so far (ties: the lowest shard), and a test the file does not
+// name counts as the median known duration. Every shard computes the same assignment. In forked runs
+// (`!o.no_fork`), the selected tests run longest-first so slow tests start immediately and do not straggle
+// at the tail; `--no-fork` keeps table order.
 fn choose(t: &Table, o: &Opts, d: &mut Durations) Vector<usize> {
     let mut m = Vector::<usize>::new();
     for i in 0..t.n {
@@ -530,9 +532,10 @@ fn choose(t: &Table, o: &Opts, d: &mut Durations) Vector<usize> {
         }
     }
     let mut sel = Vector::<usize>::new();
-    if o.shards <= 1 || !d.read(t, o.weights) {
+    let have_w = d.read(t, o.weights);
+    if !have_w {
         for k in 0..m.len() {
-            if k % o.shards as usize == (o.shard - 1) as usize {
+            if o.shards <= 1 || k % o.shards as usize == (o.shard - 1) as usize {
                 sel.push(m[k]);
             }
         }
@@ -557,6 +560,15 @@ fn choose(t: &Table, o: &Opts, d: &mut Durations) Vector<usize> {
         w.push(Weighted { i: m[k], secs: d.known[m[k]] });
     }
     w.sort_by(weighted_cmp);
+    if o.shards <= 1 {
+        if o.no_fork {
+            return m;
+        }
+        for k in 0..w.len() {
+            sel.push(w[k].i);
+        }
+        return sel;
+    }
     let mut load = Vector::<f64>::new();
     for _ in 0..o.shards {
         load.push(0.0);
@@ -573,11 +585,17 @@ fn choose(t: &Table, o: &Opts, d: &mut Durations) Vector<usize> {
             }
         }
         load.set(best, load[best] + w[k].secs);
-        mine.set(w[k].i, best == (o.shard - 1) as usize);
+        let take = best == (o.shard - 1) as usize;
+        mine.set(w[k].i, take);
+        if take && !o.no_fork {
+            sel.push(w[k].i);
+        }
     }
-    for k in 0..m.len() {
-        if mine[m[k]] {
-            sel.push(m[k]);
+    if o.no_fork {
+        for k in 0..m.len() {
+            if mine[m[k]] {
+                sel.push(m[k]);
+            }
         }
     }
     return sel;

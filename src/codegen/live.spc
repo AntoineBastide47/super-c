@@ -2020,9 +2020,9 @@ extend Live {
                 if self.rmw_sym_inc {
                     let o = b.insts[v as usize];
                     let other = ast::pick(o.a == l, o.b, o.a);
-                    if o.op != O_ADD || o.ty != T_I64 || !is_const_val(b, other) || const_val(b, other) >= 4096 || !is_inst(
-                        t.a,
-                    ) || b.insts[t.a as usize].op != O_SYMADDR {
+                    if o.op != O_ADD || o.ty != T_I64 || !is_const_val(b, other) || const_val(b, other) >= 4096 || tbaa(
+                        t,
+                    ) != TBAA_COUNT as usize && (!is_inst(t.a) || b.insts[t.a as usize].op != O_SYMADDR) {
                         continue;
                     }
                 }

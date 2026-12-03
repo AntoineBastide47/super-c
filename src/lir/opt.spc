@@ -2850,7 +2850,7 @@ extend Opt {
                 let o = self.aobj[i as usize];
                 let apart = c < CL_MANY && c != cls || c == cls && t.a == s.a && (qlo + type_bytes(tt, pk.ptr_bytes) as i64 <= lo || lo + n <= qlo) || (c >= CL_MANY || c == CL_OTHER) && (tbaa(
                     t,
-                ) != 0 && tbaa(s) != 0 && tbaa(t) != tbaa(s) || tbaa(t) == TBAA_COUNT as usize != (tbaa(s) == TBAA_COUNT as usize)) || o != NONE && self.aobj[cand as usize] != NONE && o != self.aobj[cand as usize] || tt == ty && self.below_place(
+                ) != 0 && tbaa(s) != 0 && tbaa(t) != tbaa(s) || tbaa(t) >= TBAA_COUNT_DELTA as usize != tbaa(s) >= TBAA_COUNT_DELTA as usize) || o != NONE && self.aobj[cand as usize] != NONE && o != self.aobj[cand as usize] || tt == ty && self.below_place(
                     b,
                     h,
                     s,
@@ -5873,7 +5873,12 @@ extend Opt {
                         self.pstate = states;
                     } else if g == 0 || (t.aux & MEM_VOLATILE) != 0 {
                         self.tbefore = self.tstate;
+                        let ds = self.tstate[TBAA_COUNT_DELTA as usize];
                         self.tstate = [states; TBAA_TAGS];
+                        // A plain untagged store cannot migrate a coroutine or change `__sc_bc_delta`.
+                        if t.op == O_STORE && (t.aux & MEM_VOLATILE) == 0 {
+                            self.tstate[TBAA_COUNT_DELTA as usize] = ds;
+                        }
                     } else {
                         self.tbefore = self.tstate;
                         unsafe self.tstate[g] = states;
@@ -12652,9 +12657,9 @@ extend Opt {
             }
         } else if tls_addr(pk, b, t) {
             // The running thread's copy: a task moves to another thread only in a call that writes memory,
-            // so one address serves until the untagged accesses' state changes, and it leaves the loops
+            // so one address serves until `tstate[TBAA_COUNT_DELTA]` changes, and it leaves the loops
             // without such a call.
-            let h = mix(value_hash(b, t), self.tstate[0] as u64 + 1);
+            let h = mix(value_hash(b, t), self.tstate[TBAA_COUNT_DELTA as usize] as u64 + 1);
             let found = switch self.pure.get(&h) {
                 Some(v) => *v,
                 None => NONE,
@@ -17366,7 +17371,8 @@ extend Opt {
             // type tag (or untagged); one of a private slot's memory, when the loop writes that memory.
             let private = self.private(t);
             let cls = class_bit(self.loop_acc(i, h)) | self.sbits & ~self.member(i);
-            if h == NONE || self.preh[h as usize] == NONE || tls && self.moves_task(pk, b, h) || load && !kept && private && self.pwrite[h as usize] || load && !kept && !private && (self.writes[h as usize] & cls) != 0 && (tbaa(
+            let delta_load = load && tbaa(t) == TBAA_COUNT_DELTA as usize;
+            if h == NONE || self.preh[h as usize] == NONE || (tls || delta_load) && self.moves_task(pk, b, h) || load && !kept && !delta_load && private && self.pwrite[h as usize] || load && !kept && !delta_load && !private && (self.writes[h as usize] & cls) != 0 && (tbaa(
                 t,
             ) == 0 && (self.tags[h as usize] & ~(1u16 << TBAA_COUNT)) != 0 || tbaa(t) != 0 && (self.tags[h as usize] & (1u16 << tbaa(
                 t,

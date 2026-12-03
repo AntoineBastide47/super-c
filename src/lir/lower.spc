@@ -198,6 +198,8 @@ pub(package) struct Lower {
     /// Each body counts the executions of each of its Core IR blocks (`-fblock-counts`): `ctr`,
     /// `count_block`.
     pub(package) counts: bool,
+    /// Module id of `std::rt::counts` (-1 when absent): skipped by `count_block` so the runtime never counts itself.
+    pub(package) rt_counts_mod: i32,
     /// The training runs' block counts by function (`SC_PROFILE_USE`, `profile_parse`): a block they never
     /// entered, of a function that ran, is unlikely (`profile_blocks`).
     pub(package) prof: Map<u64, Vector<u64>>,
@@ -295,6 +297,7 @@ extend Lower {
         return Lower {
             pkg: Package::new(ptr_bytes),
             wrap: wrap,
+            rt_counts_mod: -1,
             ctr: NONE,
             dump: stdlib::get_env("SC_LIR_DUMP").unwrap_or(String::new()),
             b: Body::new(),
@@ -2497,7 +2500,10 @@ extend Lower {
         if !self.entry(c, b, ncaps, nparams, cap_base, cnode == NODE_NONE && self.variadic(c, b)) {
             return false;
         }
-        self.ctr = if self.counts {
+        let skip_ctr = self.m as i32 == self.rt_counts_mod || name.starts_with("__sc_bc_") || name.starts_with(
+            "__sc_rt_bc_",
+        ) || name == "sc_runtime__posix_thread_tramp" || name == "sc_runtime__thread_tramp";
+        self.ctr = if self.counts && !skip_ctr {
             self.pkg.symbol(format("{}{}", COUNTER_PREFIX, name).as_str(), SK_DATA)
         } else {
             NONE
@@ -2608,16 +2614,19 @@ extend Lower {
         return k != NONE && self.npred[k as usize + 1] - self.npred[k as usize] == 1;
     }
 
-    // One more execution of Core IR block `blk`, which begins here, in its word of the body's counter
-    // (`counts`).
+    // One more execution of Core IR block `blk`, which begins here, in its word of the thread's counter
+    // buffer (`__sc_bcr.main + __sc_bc_delta`, rewritten to `__sc_bcr.main` + offset in `count_registry`).
     fn count_block(self: &mut Self, blk: u32) {
+        let td = self.symaddr("__sc_bc_delta", SK_TLS);
+        let delta = self.load_tagged(self.ptr_int(), td, 0, false, TBAA_COUNT_DELTA << MEM_TBAA_SHIFT);
         let k = self.sym_of(self.ctr);
-        let a = self.inst(O_SYMADDR, T_PTR, 0, k, 0, VNONE);
+        let base = self.inst(O_SYMADDR, T_PTR, 0, k, 0, VNONE);
+        let p = self.inst(O_PTRADD, T_PTR, 1, base, delta, 0);
         let tag = TBAA_COUNT << MEM_TBAA_SHIFT;
         let off = blk * 8;
-        let v = self.load_tagged(T_I64, a, off, false, tag);
+        let v = self.load_tagged(T_I64, p, off, false, tag);
         let w = self.arith(O_ADD, v, self.iconst(T_I64, 1));
-        self.store_tagged(w, a, off, false, tag);
+        self.store_tagged(w, p, off, false, tag);
     }
 
     // Drop the `jmp` that ends the LIR block lowered last when it is the one edge (of those made since
@@ -12505,10 +12514,10 @@ extend Lower {
     }
 
     /// The registry of a `-fblock-counts` build's counters (`counts`), in the object of unit `unit` (the
-    /// writer `std::rt::counts`, whose source is `file`): one entry per counter, sorted by its function's
-    /// name, of the name's address and length, the counter's address and its words, one per Core IR block
-    /// (`__sc_bcr.entries`, the names in `__sc_bcr.names`), and the functions `__sc_bc_table` and
-    /// `__sc_bc_len` that give them. Called once every body of the build is lowered.
+    /// writer `std::rt::counts`, whose source is `file`): packs every body's counters into one contiguous
+    /// zero-filled buffer (`__sc_bcr.main`), rewrites every body's counter address to its byte offset inside
+    /// `__sc_bcr.main`, defines the thread-local buffer delta (`__sc_bc_delta`), emits the sorted registry
+    /// (`__sc_bcr.entries`, `__sc_bcr.names`), and defines the runtime accessors.
     pub(package) fn count_registry(self: &mut Self, unit: u32, file: str) {
         let mut ctrs = Vector::<(String, u32)>::new();
         for s in 0..self.pkg.syms.len() {
@@ -12525,22 +12534,78 @@ extend Lower {
         let mut relocs = Vector::<Reloc>::new();
         init.resize_default(ctrs.len() * 4 * pb as usize);
         let ns = self.pkg.symbol("__sc_bcr.names", SK_DATA);
+        let mut sym_off = Vector::<u32>::new();
+        sym_off.assign_fill(self.pkg.syms.len(), NONE);
+        let mut total_words: u64 = 0;
         for k in 0..ctrs.len() {
             let e = k as u32 * 4 * pb;
             let n = ctrs[k].0.as_str();
-            let words = self.pkg.data[self.pkg.syms[ctrs[k].1 as usize].def as usize].size as u64 / 8;
+            let cs = ctrs[k].1;
+            let words = self.pkg.data[self.pkg.syms[cs as usize].def as usize].size as u64 / 8;
+            sym_off.set(cs as usize, (total_words * 8) as u32);
             relocs.push(Reloc { offset: e, sym: ns, addend: names.len() as i64 });
-            relocs.push(Reloc { offset: e + 2 * pb, sym: ctrs[k].1, addend: 0 });
             for j in 0..pb {
                 init.set((e + pb + j) as usize, (n.len() as u64 >> (8 * j) as u64) as u8);
+                init.set((e + 2 * pb + j) as usize, (total_words >> (8 * j) as u64) as u8);
                 init.set((e + 3 * pb + j) as usize, (words >> (8 * j) as u64) as u8);
             }
+            total_words += words;
             for j in 0..n.len() {
                 names.push(n.byte_at(j));
             }
         }
-        // A section holds at least one byte.
+        let main_sym = self.pkg.symbol("__sc_bcr.main", SK_DATA);
+        let empty_b: []u8 = [];
         let nr: []Reloc = [];
+        let _ = self.pkg.add_data(main_sym, ((total_words * 8) as u32).max(8), 3, false, empty_b, nr);
+        let delta_sym = self.pkg.symbol("__sc_bc_delta", SK_TLS);
+        let z8: [u8; 8] = [0; 8];
+        let _ = self.pkg.add_data(delta_sym, pb, log2(pb) as u8, false, z8[0..pb as usize], nr);
+        // Rewrite every per-function counter `O_SYMADDR` to `__sc_bcr.main` + its assigned byte offset and
+        // drop the individual per-function `.bss` symbols.
+        let mut q_off = Vector::<u32>::new();
+        for bi in 0..self.pkg.bodies.len() {
+            let b = self.pkg.bodies.index_mut(bi);
+            let mut has = false;
+            for q in 0..b.syms.len() {
+                let sy = b.syms[q] as usize;
+                if sy < sym_off.len() && sym_off[sy] != NONE {
+                    has = true;
+                    break;
+                }
+            }
+            if !has {
+                continue;
+            }
+            q_off.truncate(0);
+            for q in 0..b.syms.len() {
+                let sy = b.syms[q] as usize;
+                let off = if sy < sym_off.len() {
+                    sym_off[sy]
+                } else {
+                    NONE
+                };
+                q_off.push(off);
+                if off != NONE {
+                    b.syms.set(q, main_sym);
+                }
+            }
+            for i in 0..b.insts.len() {
+                let t = b.insts[i];
+                if t.op == O_SYMADDR && q_off[t.a as usize] != NONE {
+                    b.insts.set(
+                        i,
+                        Inst { op: O_SYMADDR, ty: T_PTR, aux: 0, a: t.a, b: q_off[t.a as usize] + t.b, c: VNONE },
+                    );
+                }
+            }
+        }
+        for k in 0..ctrs.len() {
+            let cs = ctrs[k].1 as usize;
+            self.pkg.syms.index_mut(cs).def = NONE;
+            self.pkg.syms.index_mut(cs).own = false;
+        }
+        // A section holds at least one byte.
         let _ = self.pkg.add_data(ns, (names.len() as u32).max(1), 0, true, names[0..names.len()], nr);
         let ts = self.pkg.symbol("__sc_bcr.entries", SK_DATA);
         let _ = self.pkg.add_data(
@@ -12551,17 +12616,25 @@ extend Lower {
             init[0..init.len()],
             relocs[0..relocs.len()],
         );
-        for s in [ns, ts] {
+        for s in [ns, ts, main_sym, delta_sym] {
             self.pkg.syms.index_mut(s as usize).unit = unit;
             self.pkg.syms.index_mut(s as usize).own = true;
         }
         let fid = self.pkg.add_file(file);
-        self.reg_fn(unit, fid, "__sc_bc_table", true, 0);
-        self.reg_fn(unit, fid, "__sc_bc_len", false, ctrs.len() as u64);
+        self.reg_fn(unit, fid, "__sc_bc_table", "__sc_bcr.entries", 0);
+        self.reg_fn(unit, fid, "__sc_bc_len", "", ctrs.len() as u64);
+        self.reg_fn(unit, fid, "__sc_bc_main", "__sc_bcr.main", 0);
+        self.reg_fn(unit, fid, "__sc_bc_words", "", total_words);
+        self.reg_set_delta(unit, fid);
+        // Older releases compiled during the `build-counts` fallback lack `__sc_rt_bc_hooks` in `std::rt::base`.
+        let hooks = self.pkg.symbol("__sc_rt_bc_hooks", SK_FUNC);
+        if self.pkg.syms[hooks as usize].def == NONE {
+            self.reg_noop_hooks(unit, fid);
+        }
     }
 
-    // A function of `count_registry` in unit `unit`: `name()` returns the entries' address (`addr`) or `n`.
-    fn reg_fn(self: &mut Self, unit: u32, fid: u32, name: str, addr: bool, n: u64) {
+    // A function of `count_registry` in unit `unit`: `name()` returns the address of `sym` (when non-empty) or `n`.
+    fn reg_fn(self: &mut Self, unit: u32, fid: u32, name: str, sym: str, n: u64) {
         self.nbodies += 1;
         self.err = "";
         self.reset(unit as ModuleId);
@@ -12570,12 +12643,13 @@ extend Lower {
         self.file = fid;
         let pi = self.ptr_int();
         let none: []u32 = [];
+        let addr = sym.len() != 0;
         self.b.sig = self.b.signature(none, 0, false, ast::pick(addr, T_PTR, pi));
         let pb0: []u8 = [];
         let b0 = self.b.add_block(pb0);
         self.b.begin(b0);
         let v = if addr {
-            self.symaddr("__sc_bcr.entries", SK_DATA)
+            self.symaddr(sym, SK_DATA)
         } else {
             self.iconst(pi, n)
         };
@@ -12583,6 +12657,54 @@ extend Lower {
         let _ = self.finish(name);
         self.tidy();
         let s = self.pkg.symbol(name, SK_FUNC);
+        let _ = self.pkg.define(s, &self.b);
+        self.pkg.syms.index_mut(s as usize).unit = unit;
+        self.pkg.syms.index_mut(s as usize).own = true;
+    }
+
+    // `__sc_bc_set_delta(delta: isize)`: store this thread's counter-buffer byte offset into `__sc_bc_delta`.
+    fn reg_set_delta(self: &mut Self, unit: u32, fid: u32) {
+        self.nbodies += 1;
+        self.err = "";
+        self.reset(unit as ModuleId);
+        self.bm = unit as ModuleId;
+        self.noret = false;
+        self.file = fid;
+        let pi = self.ptr_int();
+        let tys: []u32 = [pi as u32];
+        self.b.sig = self.b.signature(tys, 1, false, T_NONE);
+        let pt: []u8 = [pi];
+        let b0 = self.b.add_block(pt);
+        self.b.begin(b0);
+        let d = self.b.param(b0, 0);
+        let td = self.symaddr("__sc_bc_delta", SK_TLS);
+        self.store(d, td, 0, false);
+        let _ = self.inst(O_RET, T_NONE, 0, VNONE, VNONE, VNONE);
+        let _ = self.finish("__sc_bc_set_delta");
+        self.tidy();
+        let s = self.pkg.symbol("__sc_bc_set_delta", SK_FUNC);
+        let _ = self.pkg.define(s, &self.b);
+        self.pkg.syms.index_mut(s as usize).unit = unit;
+        self.pkg.syms.index_mut(s as usize).own = true;
+    }
+
+    // Fallback no-op `__sc_rt_bc_hooks(enter, exit)` when linking against an older `std::rt::base`.
+    fn reg_noop_hooks(self: &mut Self, unit: u32, fid: u32) {
+        self.nbodies += 1;
+        self.err = "";
+        self.reset(unit as ModuleId);
+        self.bm = unit as ModuleId;
+        self.noret = false;
+        self.file = fid;
+        let tys: []u32 = [T_PTR as u32, T_PTR as u32];
+        self.b.sig = self.b.signature(tys, 2, false, T_NONE);
+        let pt: []u8 = [T_PTR, T_PTR];
+        let b0 = self.b.add_block(pt);
+        self.b.begin(b0);
+        let _ = self.inst(O_RET, T_NONE, 0, VNONE, VNONE, VNONE);
+        let _ = self.finish("__sc_rt_bc_hooks");
+        self.tidy();
+        let s = self.pkg.symbol("__sc_rt_bc_hooks", SK_FUNC);
         let _ = self.pkg.define(s, &self.b);
         self.pkg.syms.index_mut(s as usize).unit = unit;
         self.pkg.syms.index_mut(s as usize).own = true;
@@ -12601,8 +12723,11 @@ extend Lower {
         self.b.begin(b0);
         let argc = self.b.param(b0, 0);
         let argv = self.b.param(b0, 1);
-        // A `-fblock-counts` program writes its counts at exit (`std::rt::counts`).
+        // A `-fblock-counts` program installs its per-thread buffer hooks and writes its counts at exit.
         if self.counts {
+            let noa: []Value = [];
+            let not: []u32 = [];
+            let _ = self.call_sym("__sc_bc_init", noa, not, T_NONE);
             let f = self.symaddr("__sc_bc_dump", SK_FUNC);
             let fa: []Value = [f];
             let ft: []u32 = [T_PTR as u32];

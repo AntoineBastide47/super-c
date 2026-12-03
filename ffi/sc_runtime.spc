@@ -1218,7 +1218,30 @@ fn own_stack_bounds() (usize, usize) {
     return (lo, hi);
 }
 
+// Block-count per-thread buffer hooks (defined in `std::rt::base`, no-ops outside `-fblock-counts`).
+extern "C" {
+    fn __sc_bc_has_hooks() i32;
+    fn __sc_bc_on_thread_enter();
+    fn __sc_bc_on_thread_exit();
+}
+
+@platform(!wasm)
+struct ThreadStart {
+    pub entry: fn(*mut void) *mut void,
+    pub arg: *mut void,
+}
+
 // ---- POSIX threads and locks ----------------------------------------------------------------------
+
+@platform(macos | ios | linux | android)
+fn posix_thread_tramp(p: *mut void) *mut void {
+    let t = unsafe *(p as *mut ThreadStart);
+    unsafe stdlib::free(p);
+    unsafe __sc_bc_on_thread_enter();
+    let r = t.entry(t.arg);
+    unsafe __sc_bc_on_thread_exit();
+    return r;
+}
 
 /// Start an OS thread running `entry(arg)`: 0 on success with `*out` the handle `sc_rt_thread_join`
 /// consumes (a handle never joined or detached leaks the thread's bookkeeping), else an errno value.
@@ -1235,7 +1258,20 @@ pub unsafe fn sc_rt_thread_create(out: *mut *mut void, entry: fn(*mut void) *mut
     }
     let mut rc = EAGAIN;
     if !fail_hit(FAIL_THREAD_CREATE) {
-        rc = unsafe pthread_create(h as *mut pthread_t, null, entry, arg);
+        if unsafe __sc_bc_has_hooks() != 0 {
+            let t = rt_alloc(sizeof(ThreadStart), false) as *mut ThreadStart;
+            if t == null {
+                unsafe stdlib::free(h);
+                return ENOMEM;
+            }
+            unsafe *t = ThreadStart { entry: entry, arg: arg };
+            rc = unsafe pthread_create(h as *mut pthread_t, null, posix_thread_tramp, t);
+            if rc != 0 {
+                unsafe stdlib::free(t);
+            }
+        } else {
+            rc = unsafe pthread_create(h as *mut pthread_t, null, entry, arg);
+        }
     }
     if rc != 0 {
         unsafe stdlib::free(h);
@@ -1968,16 +2004,12 @@ fn stk_release_at_exit(r: *mut void) {
 // `_beginthreadex` rather than CreateThread: it sets up and tears down the C runtime's per-thread state.
 // The pthread-shaped entry is adapted here; the pair is heap allocated because the OS passes one argument.
 @platform(windows)
-struct ThreadStart {
-    pub entry: fn(*mut void) *mut void,
-    pub arg: *mut void,
-}
-
-@platform(windows)
 fn thread_tramp(p: *mut void) u32 {
     let t = unsafe *(p as *mut ThreadStart);
     unsafe stdlib::free(p);
+    unsafe __sc_bc_on_thread_enter();
     t.entry(t.arg);
+    unsafe __sc_bc_on_thread_exit();
     return 0;
 }
 

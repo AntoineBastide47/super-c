@@ -45,7 +45,7 @@ runs:
         WARN_PCT: "0.1"
         LIMIT_PCT: "1"
         COUNTER: "Core IR block executions (-fblock-counts) of a native release build without the prover"
-        WORKLOAD: "native debug build of its commit's sources with --bootstrap-tags, one worker, every cache off"
+        WORKLOAD: "native debug build of its commit's sources with --bootstrap-tags, 4 workers, every cache off"
       run: |
         set -eu
         x=${BINEXT:-}
@@ -66,12 +66,12 @@ runs:
         counts_build
 
         # One counted native build of this commit's sources: $1 the output name, $2 the compiler, $3 its
-        # label, $4 the workload, $5 its extra flags.
+        # label, $4 the workload, $5 worker count, $6 extra flags.
         count() {
           mkdir -p "$w/raw-$1"
           set +e
           env SC_NO_CACHE=1 SC_NO_EMIT_CACHE=1 SC_NO_TU_CACHE=1 SC_BLOCK_COUNTS="$w/raw-$1/%p.txt" \
-            "$2" build --profile=debug --jobs=1 --bootstrap-tags ${5:-} --out-dir="$w/tree-$1" -o "$w/tree-$1/bin$x" >/dev/null 2>"$w/$1.err"
+            "$2" build --profile=debug --jobs="$5" --bootstrap-tags ${6:-} --out-dir="$w/tree-$1" -o "$w/tree-$1/bin$x" >/dev/null 2>"$w/$1.err"
           status=$?
           set -e
           if [ "$status" -ne 0 ]; then
@@ -83,7 +83,7 @@ runs:
           "$py" -I "$counts" summarize "$w/raw-$1" "$w/out/$1.tsv" "$3" "$COUNTER" "$4"
         }
         head="(${SHA:0:7})"
-        count "$TARGET" "./build/counts/super-c-counts$x" "$head" "$WORKLOAD"
+        count "$TARGET" "./build/counts/super-c-counts$x" "$head" "$WORKLOAD" 4
 
         git fetch -q --depth=1 origin "refs/tags/$BASE_TAG:refs/tags/$BASE_TAG"
         bsha=$(git rev-parse "$BASE_TAG^{commit}" | cut -c1-7)
@@ -98,14 +98,20 @@ runs:
           # No `tar -C "$base"`: Windows GNU tar reads `D:\...` as a remote `host:path`.
           git archive "$BASE_TAG" | (cd "$base" && tar -x)
           cp "super-c$x" "$base/"
-          # A release before the counts writer: this commit's.
-          [ -f "$base/std/rt/counts.spc" ] || cp std/rt/counts.spc "$base/std/rt/"
+          # Always pair the instrumented binary with this commit's matching counts writer.
+          cp std/rt/counts.spc "$base/std/rt/"
           ( cd "$base" && counts_build )
           mkdir -p build/counts-base
           cp "$base/build/counts/super-c-counts$x" "build/counts-base/super-c-counts$x"
-          nw="native debug build of this commit's sources with --bootstrap-tags -fno-prove, one worker, every cache off"
-          count "$TARGET-base" "./build/counts-base/super-c-counts$x" "$BASE_TAG ($bsha)" "$nw" -fno-prove
-          count "$TARGET-noprove" "./build/counts/super-c-counts$x" "$head" "$nw" -fno-prove
+          if grep -q __sc_rt_bc_hooks "$base/std/rt/base.spc"; then
+            fb_jobs=4
+            nw="native debug build of this commit's sources with --bootstrap-tags -fno-prove, 4 workers, every cache off"
+          else
+            fb_jobs=1
+            nw="native debug build of this commit's sources with --bootstrap-tags -fno-prove, one worker, every cache off"
+          fi
+          count "$TARGET-base" "./build/counts-base/super-c-counts$x" "$BASE_TAG ($bsha)" "$nw" "$fb_jobs" -fno-prove
+          count "$TARGET-noprove" "./build/counts/super-c-counts$x" "$head" "$nw" "$fb_jobs" -fno-prove
           cmp="$TARGET-noprove"
         fi
 

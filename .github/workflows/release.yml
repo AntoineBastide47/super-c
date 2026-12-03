@@ -142,8 +142,10 @@ jobs:
       matrix:
         include:
           - simd_shard: "1/2"
+            shard_index: 1
             run_native: true
           - simd_shard: "2/2"
+            shard_index: 2
             run_native: false
     runs-on: ubuntu-latest
     defaults:
@@ -161,6 +163,8 @@ jobs:
       - uses: actions/download-artifact@v8
         with:
           name: compiler-linux
+
+      - uses: ./.github/actions/test-durations
 
       - name: Install Intel SDE
         run: |
@@ -186,7 +190,18 @@ jobs:
         run: |
           set -eu
           chmod +x ./super-c
-          SC_SDE="$PWD/sde/sde64 -spr --" SC_LEAK_CHECK=fatal ./super-c test --quiet --test-timeout=1800 --filter=simd_ --test-shard=${{ matrix.simd_shard }}
+          dur=tests/durations/linux_avx512.tsv; [ -f "$dur" ] || dur=tests/durations.tsv
+          SC_SDE="$PWD/sde/sde64 -spr --" SC_LEAK_CHECK=fatal ./super-c test --quiet --test-timeout=1800 --filter=simd_ \
+            --test-shard=${{ matrix.simd_shard }} --test-durations="$dur" \
+            --test-record-durations="durations-linux_avx512-${{ matrix.shard_index }}.tsv"
+
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: durations-shard-linux_avx512-${{ matrix.shard_index }}
+          path: durations-linux_avx512-${{ matrix.shard_index }}.tsv
+          if-no-files-found: ignore
+          retention-days: 1
 
   linux-gate:
     needs: [resolve, linux-compile]
@@ -213,7 +228,11 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        test_shard: ["1/2", "2/2"]
+        include:
+          - test_shard: "1/2"
+            shard_index: 1
+          - test_shard: "2/2"
+            shard_index: 2
     runs-on: ubuntu-latest
     defaults:
       run:
@@ -233,6 +252,8 @@ jobs:
         with:
           name: compiler-linux
 
+      - uses: ./.github/actions/test-durations
+
       # clang-22 from apt.llvm.org: the repository key is checked against its published fingerprint
       # (key id AF4F7421) before apt trusts it, and only the compiler package is installed.
       - name: Install clang 22
@@ -251,7 +272,18 @@ jobs:
         run: |
           set -eu
           chmod +x ./super-c
-          SC_TEST_CC=clang-22 SC_CTARGET_CLANG=clang-22 SC_CTARGET_REQUIRE=1 SC_LEAK_CHECK=fatal ./super-c test --quiet --test-shard=${{ matrix.test_shard }}
+          dur=tests/durations/linux_compare.tsv; [ -f "$dur" ] || dur=tests/durations.tsv
+          SC_TEST_CC=clang-22 SC_CTARGET_CLANG=clang-22 SC_CTARGET_REQUIRE=1 SC_LEAK_CHECK=fatal ./super-c test --quiet \
+            --test-shard=${{ matrix.test_shard }} --test-durations="$dur" \
+            --test-record-durations="durations-linux_compare-${{ matrix.shard_index }}.tsv"
+
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: durations-shard-linux_compare-${{ matrix.shard_index }}
+          path: durations-linux_compare-${{ matrix.shard_index }}.tsv
+          if-no-files-found: ignore
+          retention-days: 1
 
       - name: Run the correctness gate with the strict C warnings
         if: matrix.test_shard == '1/2'
@@ -596,7 +628,11 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        test_shard: ["1/2", "2/2"]
+        include:
+          - test_shard: "1/2"
+            shard_index: 1
+          - test_shard: "2/2"
+            shard_index: 2
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -611,10 +647,23 @@ jobs:
         with:
           name: compiler-wasm
 
+      - uses: ./.github/actions/test-durations
+
       - name: Run the test suite with wasm32 programs
         run: |
           chmod +x ./super-c
-          SC_TEST_TARGET=wasm SC_LEAK_CHECK=fatal ./super-c test --quiet --test-timeout=900 --test-shard=${{ matrix.test_shard }}
+          dur=tests/durations/wasm_target.tsv; [ -f "$dur" ] || dur=tests/durations.tsv
+          SC_TEST_TARGET=wasm SC_LEAK_CHECK=fatal ./super-c test --quiet --test-timeout=900 \
+            --test-shard=${{ matrix.test_shard }} --test-durations="$dur" \
+            --test-record-durations="durations-wasm_target-${{ matrix.shard_index }}.tsv"
+
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: durations-shard-wasm_target-${{ matrix.shard_index }}
+          path: durations-wasm_target-${{ matrix.shard_index }}.tsv
+          if-no-files-found: ignore
+          retention-days: 1
 
   wasm-test:
     needs: [resolve, wasm-compile]
@@ -692,7 +741,7 @@ jobs:
   # The test times every shard above recorded replace the repository's `test-durations` artifact, which
   # the next run's shards split by (.github/actions/test-durations-plan), even when a shard failed.
   durations:
-    needs: [resolve, macos-test, linux-test, linux-arm64-test, windows-test, wasm-test]
+    needs: [resolve, macos-test, linux-test, linux-compare, linux-avx512, linux-arm64-test, windows-test, wasm-target, wasm-test]
     if: always() && github.actor == github.repository_owner && needs.resolve.result == 'success'
     name: test durations
     runs-on: ubuntu-latest
@@ -703,7 +752,7 @@ jobs:
 
       - uses: ./.github/actions/test-durations-save
         with:
-          shards: macos=2 linux=2 linux_arm64=2 windows=3 wasm=2
+          shards: macos=2 linux=2 linux_compare=2 linux_avx512=2 linux_arm64=2 windows=3 wasm_target=2 wasm=2
 
   # Every platform's table in one summary, and whether the release waits for an approval. Runs only after
   # all package+counts jobs succeed; the `release` job stores the counts once the release is published.

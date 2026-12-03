@@ -752,6 +752,7 @@ extend CEmit {
             l.pkg.tail = (pk.cg & bman::CG_SIBLING_CALLS) != 0;
             l.strict = (pk.cg & bman::CG_STRICT_ALIASING) != 0;
             l.counts = (pk.cg & bman::CG_BLOCK_COUNTS) != 0;
+            l.rt_counts_mod = pk.rt_counts;
             // A training run's counts guide the build (`lir::ir::profile_parse`).
             if let Some(path) = stdlib::get_env("SC_PROFILE_USE") {
                 switch loader::read_file(&path) {

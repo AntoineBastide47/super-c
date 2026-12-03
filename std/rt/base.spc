@@ -190,6 +190,40 @@ fn set_task_id(id: u64) {
     unsafe TASK_ID = id;
 }
 
+// Per-thread hooks installed by `std::rt::counts` in `-fblock-counts` builds (unused otherwise).
+const fn bc_noop() {}
+static mut BC_HOOKS_ON: i32 = 0;
+static mut BC_ENTER: fn() = bc_noop;
+static mut BC_EXIT: fn() = bc_noop;
+
+@export("__sc_rt_bc_hooks")
+fn rt_bc_hooks(enter: fn(), exit: fn()) {
+    unsafe BC_ENTER = enter;
+    unsafe BC_EXIT = exit;
+    unsafe atomic_store_i32(&mut BC_HOOKS_ON, 1, RELEASE);
+}
+
+@export("__sc_bc_has_hooks")
+fn bc_has_hooks() i32 {
+    return unsafe atomic_load_i32(&BC_HOOKS_ON, ACQUIRE);
+}
+
+@export("__sc_bc_on_thread_enter")
+fn bc_on_thread_enter() {
+    if unsafe atomic_load_i32(&BC_HOOKS_ON, ACQUIRE) != 0 {
+        let f = unsafe BC_ENTER;
+        f();
+    }
+}
+
+@export("__sc_bc_on_thread_exit")
+fn bc_on_thread_exit() {
+    if unsafe atomic_load_i32(&BC_HOOKS_ON, ACQUIRE) != 0 {
+        let f = unsafe BC_EXIT;
+        f();
+    }
+}
+
 // `<prefix>[task <id>] ` on stderr, the task part only on a coroutine.
 fn trap_head(prefix: *const char) {
     put(prefix);

@@ -14095,3 +14095,80 @@ fn main() i32 {
     assert(named, "the file is named by the process id");
     p.free();
 }
+
+// Per-thread `-fblock-counts` buffers produce exact totals across both joined OS threads (`thread_exit`
+// merge) and coroutine scheduler workers (both shut down under `SC_LEAK_CHECK=fatal` and still alive at
+// `atexit` `dump`) with zero lost increments.
+@test
+fn block_counts_are_exact_across_parallel_threads() {
+    let p = cli::proj_new();
+    p.mkfile(
+        "main.spc",
+        M"(import std::platform::env;
+import std::parallel::runtime as rt;
+import std::parallel::sync as sync;
+import std::parallel::thread as thread;
+
+@noinline
+fn step(x: u64) u64 {
+    return x ^ 0x5A;
+}
+
+@noinline
+fn spin(n: u64) u64 {
+    let mut s: u64 = 0;
+    for i in 0..n {
+        s ^= step(i);
+    }
+    return s;
+}
+
+fn main() i32 {
+    let mut handles = Vector::<thread::JoinHandle<u64>>::new();
+    for _ in 0..4 {
+        handles.push(thread::spawn(fn() u64 {
+            return spin(25000);
+        }));
+    }
+    let mut acc: u64 = 0;
+    while handles.len() > 0 {
+        acc ^= handles.pop().unwrap().join();
+    }
+    rt::set_worker_count(4);
+    let wg = sync::WaitGroup::new();
+    wg.add(4);
+    for _ in 0..4 {
+        let wgc = wg.clone();
+        launch || {
+            let _ = spin(25000);
+            wgc.done();
+        };
+    }
+    wg.wait();
+    if env::get("SHUTDOWN").unwrap().unwrap().as_str() == "1" {
+        rt::shutdown();
+    }
+    return (acc == 12345) as i32;
+}
+)",
+    );
+    let r = p.native_build("--profile=release -fblock-counts", "main.spc");
+    if !r.ok() {
+        r.show();
+    }
+    assert(r.ok(), "the parallel counted program builds");
+    let path1 = format("{}/par1.txt", p.dir());
+    let run1 = p.run_bin_env(format("SHUTDOWN=1 SC_LEAK_CHECK=fatal SC_BLOCK_COUNTS={} ", path1.as_str()).as_str());
+    assert_eq(run1.exit, 0);
+    let text1 = cli::read_text(&path1);
+    let (steps1, _) = block_count(&text1, "main__step");
+    // 4 OS threads * 25,000 + 4 launched tasks * 25,000 = 200,000 exact calls of 1-block `step`.
+    assert_eq(steps1, 200000);
+    let path2 = format("{}/par2.txt", p.dir());
+    let run2 = p.run_bin_env(format("SHUTDOWN=0 SC_LEAK_CHECK=0 SC_BLOCK_COUNTS={} ", path2.as_str()).as_str());
+    assert_eq(run2.exit, 0);
+    let text2 = cli::read_text(&path2);
+    let (steps2, _) = block_count(&text2, "main__step");
+    assert_eq(steps2, 200000);
+    p.free();
+}
