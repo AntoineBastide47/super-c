@@ -879,6 +879,34 @@ extend<const B: usize> Kernel<B> {
         return self.bl.assert_tlits(tm, lits);
     }
 
+    // Encode all hypotheses `hyps` and negated `goal` directly into one bit-blasted CNF.
+    pub(package) fn blast_all(self: &mut Self, tm: &Terms<B>, hyps: &Vector<u32>, goal: u32) bool {
+        self.bl.reset(true);
+        for j in 0..hyps.len() {
+            if !self.bl.assert(tm, hyps[j], true) {
+                return false;
+            }
+        }
+        return self.bl.assert(tm, goal, false);
+    }
+
+    // Push a unit assumption literal `lit` onto the `blast_all` CNF (paired with `blast_pop`).
+    pub(package) fn blast_push(self: &mut Self, lit: u32) {
+        self.bl.cnf.lits.push(lit);
+        self.bl.cnf.end();
+    }
+
+    // Pop the last unit assumption pushed by `blast_push`.
+    pub(package) fn blast_pop(self: &mut Self) {
+        let _ = self.bl.cnf.lits.pop();
+        let _ = self.bl.cnf.ends.pop();
+    }
+
+    // Whether `proof` refutes the clauses of `blast_all` (LRAT-checked).
+    pub(package) fn blast_covered(self: &mut Self, proof: &Vector<u32>) bool {
+        return self.lr.check(&self.bl.cnf, proof);
+    }
+
     // Whether `proof` refutes the clauses of `blast`; then their literals are a lemma.
     pub(package) fn blast_lemma(self: &mut Self, proof: &Vector<u32>) bool {
         if !self.lr.check(&self.bl.cnf, proof) {

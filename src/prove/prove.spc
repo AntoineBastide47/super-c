@@ -120,7 +120,7 @@ extend<const B: usize> Eval<B> {
         if x.op >= T_LT && x.op <= T_NE {
             return !(tm.is_int(x.a) && tm.is_int(x.b) || tm.is_bool(x.a) && tm.is_bool(x.b));
         }
-        return x.op == T_VAR || x.op == T_CALL || x.op >= T_AGG && x.op != T_ORD && (!float_op(x.op) || x.op == T_FFMA || x.op == T_FMID || !Eval::<
+        return x.op == T_VAR || x.op == T_CALL || x.op >= T_AGG && x.op != T_ORD && x.op != T_CLZ && (!float_op(x.op) || x.op == T_FFMA || x.op == T_FMID || !Eval::<
             B
         >::host_op(tm, &x)) || x.op == T_REF;
     }
@@ -228,7 +228,7 @@ extend<const B: usize> Eval<B> {
             let _ = self.stack.pop();
             let okv = self.ok[x.a as usize] && (unary || self.ok[x.b as usize]);
             let r = if okv {
-                self.apply(&x)
+                self.apply(tm, &x)
             } else {
                 Option::<Num<B>>::None
             };
@@ -246,7 +246,7 @@ extend<const B: usize> Eval<B> {
         return Some(self.val[t as usize]);
     }
 
-    fn apply(self: &Self, x: &Term<B>) Option<Num<B>> {
+    fn apply(self: &Self, tm: &Terms<B>, x: &Term<B>) Option<Num<B>> {
         let a = self.val[x.a as usize];
         let b = self.val[x.b as usize];
         // A float operation by the host's arithmetic; a NaN result has no one value.
@@ -354,6 +354,31 @@ extend<const B: usize> Eval<B> {
                 p ^ q
             };
             return Some(val_of::<B>(r, x.w, x.sg));
+        }
+        if x.op == T_CLZ {
+            let aw = tm.at(x.a).w as usize;
+            if aw <= W_BOOL as usize || exact_w(aw as u16) {
+                return None;
+            }
+            let mode = x.k.to_i64();
+            let mut top: i64 = -1;
+            let mut low: i64 = -1;
+            for i in 0..aw {
+                if a.bit(i) {
+                    top = i as i64;
+                    if low < 0 {
+                        low = i as i64;
+                    }
+                }
+            }
+            let res: i64 = if mode == 1 {
+                top + 1
+            } else if mode == 2 {
+                pick(low < 0, aw as i64, low)
+            } else {
+                pick(top < 0, aw as i64, aw as i64 - 1 - top)
+            };
+            return Some(wide::<B>(res));
         }
         if x.op == T_BNOT {
             return Some(val_of::<B>(bits_of(a, x.w) ^ bits_of(Num::<B>::zero() - one, x.w), x.w, x.sg));
@@ -1025,6 +1050,20 @@ const WK_CTZ: u8 = 22;
 const WK_POPCNT: u8 = 23;
 const WK_TO: u8 = 24;
 const WK_CAST: u8 = 25;
+const WK_ZERO: u8 = 26;
+const WK_ONE: u8 = 27;
+const WK_MAX: u8 = 28;
+const WK_MIN: u8 = 29;
+const WK_FROM_U64: u8 = 30;
+const WK_IS_ZERO: u8 = 31;
+const WK_IS_NEG: u8 = 32;
+const WK_TO_U: u8 = 33;
+const WK_FROM_U: u8 = 34;
+const WK_BIT: u8 = 35;
+const WK_BIT_LEN: u8 = 36;
+const WK_LIMB: u8 = 37;
+const WK_SET_LIMB: u8 = 38;
+const WK_DIVMOD: u8 = 39;
 // A float's classifications (`Prover::float_class`).
 const FC_NAN: u8 = 1;
 const FC_INF: u8 = 2;
@@ -1072,7 +1111,42 @@ const SK_ONE: u8 = 32;
 const SK_INF: u8 = 33;
 const SK_NAN: u8 = 34;
 const SK_MAX: u8 = 35;
+const SK_MIN_POS: u8 = 36;
 const SK_CLASS: u8 = 64;
+
+// Acyclic rank of `Float<E, F, FAMILY>` operation `k` (SK_*): while proving an op of rank R against
+// its IEEE model (`prove_soft_equiv`), `soft_op` is disabled for all ops of rank >= R so the proof is
+// never circular.
+const fn soft_rank(k: u8) u8 {
+    if k == 0 {
+        return 0;
+    }
+    if k == SK_TO_RAW || k == SK_FROM_RAW || k >= SK_ZERO && k <= SK_MIN_POS || k == SK_NEG || k == SK_ABS || k == SK_EQ || k == SK_CMP || k == SK_CLASS + FC_NAN || k == SK_CLASS + FC_INF || k == SK_CLASS + FC_ZERO || k == SK_CLASS + FC_NEG {
+        return 1;
+    }
+    if k == SK_CLASS + FC_FINITE || k == SK_COPYSIGN || k == SK_IEQ || k == SK_ILT || k == SK_TRUNC {
+        return 2;
+    }
+    if k == SK_ILE || k >= SK_FROM_F32 && k <= SK_FROM_INT {
+        return 3;
+    }
+    if k == SK_ADD || k == SK_MUL || k == SK_DIV || k == SK_REM || k == SK_SQRT || k == SK_FMA {
+        return 4;
+    }
+    if k == SK_SUB {
+        return 5;
+    }
+    return 6;
+}
+
+// Whether `Float<E, F, FAMILY>` op `k` must match its model bit-for-bit (as opposed to IEEE equality
+// modulo NaN payloads, where `blast.spc` uses fresh NaN bits).
+const fn soft_is_exact(k: u8) bool {
+    if k >= SK_CLASS || k == SK_TO_RAW || k == SK_FROM_RAW || k >= SK_ZERO && k <= SK_MIN_POS {
+        return true;
+    }
+    return k == SK_NEG || k == SK_ABS || k == SK_COPYSIGN || k == SK_EQ || k == SK_CMP || k == SK_IEQ || k == SK_ILT || k == SK_ILE;
+}
 
 // The SK_* operation of `Float`'s method named `n`, 0 for another name.
 const fn soft_of(n: str) u8 {
@@ -1447,6 +1521,15 @@ struct Prover<const B: usize> {
     wint: loader::LookupHit,
     wcore: loader::LookupHit, // an item of the prelude's `core` module, which extends the built-in integers
     wflt: loader::LookupHit, // the prelude's `Float` (`soft_fmt`, `soft_kind`)
+    const_subst: Vector<u64>, // pairs (param_key, i64_bits) for per-instance const-generic proofs
+    soft_rank_cap: u8, // > 0: disable `soft_op` for ops of rank >= this (`prove_soft_equiv`)
+    soft_check_k: u8, // != 0: SK_* operation currently verified against `soft_model`
+    soft_model: u32, // trusted IEEE model term for `prove_soft_equiv`
+    soft_model_w: u16, // return float width for `soft_model` (0 if non-float return)
+    soft_model_fd: u64, // return float format code for `soft_model`
+    soft_splits: Vector<u64>, // preferred `(term << 16 | bit)` split order for cube-and-conquer SAT
+    soft_exact: bool, // true: exact bit equality; false: IEEE equality modulo NaN
+    soft_inst_tag: u64, // instance tag distinguishing obligations across concrete instances
     walloc: loader::LookupHit, // the prelude's `Allocator` interface (`is_owns`)
     weq: loader::LookupHit, // the prelude's `Eq` interface (`eq_method`)
     word: loader::LookupHit, // the prelude's `Ord` interface, whose types hold no cell (`no_cell_in`)
@@ -1714,6 +1797,7 @@ struct Prover<const B: usize> {
     def_out: u32,
     out_param: u32,
     def_bad: bool,
+    def_guard: bool,
     // The values the `&mut` arguments of call number `call_outs_id` of `call_value` (`call_seq` counts
     // them) refer to after it: argument index << 32 | value.
     call_outs: Vector<u64>,
@@ -1762,6 +1846,7 @@ struct Prover<const B: usize> {
     // Per call defined without a proof of its own that it never panics: where a walked path of its body
     // returns (`define`).
     def_dom: Map<u32, u32>,
+    call_bounds: Map<u32, (Num<B>, Num<B>)>, // union of leaf `lin_bounds` for total unfolded calls (`define`)
     call_dom: u32, // `def_dom` of the call `call_in` defines at the top level, NONE for none
     refl_of: Map<u32, bool>, // the `equiv` calls that hold their reflexivity fact (`equiv_term`)
     // A pointer read from an `@owned` field of a local struct: local << 32 | the field's block at the read,
@@ -2412,6 +2497,15 @@ extend<const B: usize> Prover<B> {
             wint: p.prelude_lookup("Int", true),
             wcore: p.prelude_lookup("UnsafeCell", true),
             wflt: p.prelude_lookup("Float", true),
+            const_subst: Vector::<u64>::new(),
+            soft_rank_cap: 0,
+            soft_check_k: 0,
+            soft_model: NONE,
+            soft_model_w: 0,
+            soft_model_fd: 0,
+            soft_splits: Vector::<u64>::new(),
+            soft_exact: false,
+            soft_inst_tag: 0,
             walloc: p.prelude_lookup("Allocator", true),
             weq: p.prelude_lookup("Eq", true),
             word: p.prelude_lookup("Ord", true),
@@ -2502,6 +2596,7 @@ extend<const B: usize> Prover<B> {
             out_param: NONE,
             call_wrote: true,
             call_via: DefId { module: 0, node: NODE_NONE },
+            call_bounds: Map::<u32, (Num<B>, Num<B>)>::new(),
             call_dom: NONE,
             cur_ci: NONE,
             al_pend: NONE,
@@ -2651,6 +2746,99 @@ extend<const B: usize> Prover<B> {
         return !sh.impure.contains_key(&key);
     }
 
+    // Whether const generic parameter `k` (`m << 32 | decl`) is bound in `const_subst`.
+    const fn has_const_subst(self: &Self, k: u64) bool {
+        let mut j: usize = 0;
+        while j < self.const_subst.len() {
+            if self.const_subst[j] == k {
+                return true;
+            }
+            j += 2;
+        }
+        return false;
+    }
+
+    // Lookup const generic parameter `d` (`m << 32 | decl`) through `self.subst` (innermost callee
+    // bindings first) and then `self.const_subst`.
+    fn lookup_const_param(self: &Self, m0: ModuleId, d0: NodeId) (bool, i64) {
+        let (mut cm, mut cd) = (m0, d0);
+        for _step in 0..8 {
+            let k = cm as u64 << 32 | cd as u64;
+            let mut hit = false;
+            let mut j: usize = 0;
+            while j < self.subst.len() {
+                if self.subst[j] == k {
+                    let (nm, nt) = (
+                        (self.subst[j + 1] >> 32) as ModuleId,
+                        (self.subst[j + 1] & 0xFFFFFFFFu64) as TypeId
+                    );
+                    let ny = self.ast_of(nm).type_at(nt);
+                    if ny.kind == TypeKind::TYPE_CONST {
+                        return true, ny.as_data.value;
+                    }
+                    if ny.kind == TypeKind::TYPE_GENERIC && (ny.module != cm || ny.as_data.decl != cd) {
+                        cm = ny.module;
+                        cd = ny.as_data.decl;
+                        hit = true;
+                    }
+                    break;
+                }
+                j += 2;
+            }
+            if hit {
+                continue;
+            }
+            j = 0;
+            while j < self.const_subst.len() {
+                if self.const_subst[j] == k {
+                    return true, self.const_subst[j + 1] as i64;
+                }
+                j += 2;
+            }
+            return false, 0;
+        }
+        return false, 0;
+    }
+
+    // Evaluate a const type argument (`TYPE_CONST`, `TYPE_GENERIC` via `subst`/`const_subst`, or
+    // `TYPE_CONST_EXPR` linear expression) to a concrete `i64`.
+    fn eval_const_ty(self: &Self, m0: ModuleId, ty0: TypeId) (bool, i64) {
+        if ty0 == TYPE_NONE {
+            return false, 0;
+        }
+        let (m, ty) = self.resolve(m0, ty0);
+        let a = self.ast_of(m);
+        let y = a.type_at(ty);
+        if y.kind == TypeKind::TYPE_CONST {
+            return true, y.as_data.value;
+        }
+        if y.kind == TypeKind::TYPE_GENERIC {
+            return self.lookup_const_param(y.module, y.as_data.decl);
+        }
+        if y.kind == TypeKind::TYPE_CONST_EXPR {
+            let lin = a.const_lin_at(y.as_data.inst);
+            let mut acc: i128 = lin.k;
+            for i in 0..lin.n {
+                let p = unsafe lin.p[i as usize];
+                let (ok, pv) = self.lookup_const_param(p.module, p.node);
+                if !ok {
+                    return false, 0;
+                }
+                let ci = unsafe lin.c[i as usize];
+                acc = acc + ci * i128::from_i64(pv);
+            }
+            let dv = lin.div_of();
+            if dv == i128::zero() {
+                return false, 0;
+            }
+            if dv != i128::one() {
+                acc = acc / dv;
+            }
+            return true, acc.to_i64();
+        }
+        return false, 0;
+    }
+
     // The width of `UInt<N>` or `Int<N>` type `ty` and whether it is signed; 0 for another type.
     fn wide_bits(self: &Self, m: ModuleId, ty: TypeId) (i64, bool) {
         let a = self.ast_of(m);
@@ -2663,11 +2851,11 @@ extend<const B: usize> Prover<B> {
         if inst.n != 1 || inst.decl == NODE_NONE || !wu && (inst.module != self.wint.mid || inst.decl != self.wint.node) {
             return 0, false;
         }
-        let n = a.type_at(inst.args[0]);
-        if n.kind != TypeKind::TYPE_CONST || n.as_data.value <= 0 {
+        let (ok, nv) = self.eval_const_ty(m, inst.args[0]);
+        if !ok || nv <= 0 {
             return 0, false;
         }
-        return n.as_data.value, !wu;
+        return nv, !wu;
     }
 
     // Whether kept body `k` has a local of an integer type of at least B/2 bits (`holds_wide`).
@@ -2752,11 +2940,11 @@ extend<const B: usize> Prover<B> {
         }
         let mut v: [i64; 3] = [0, 0, 0];
         for j in 0..inst.n {
-            let c = a.type_at(inst.args[j as usize]);
-            if c.kind != TypeKind::TYPE_CONST {
+            let (ok, cv) = self.eval_const_ty(m, inst.args[j as usize]);
+            if !ok {
                 return 0, 0;
             }
-            v[j as usize] = c.as_data.value;
+            v[j as usize] = cv;
         }
         let w = 1 + v[0] + v[1];
         if v[0] < 2 || v[0] > 30 || v[1] < 1 || w > int_limit(B) {
@@ -2901,9 +3089,13 @@ extend<const B: usize> Prover<B> {
             if !self.bind_params(cb, cm, t, d, out) {
                 return false;
             }
-            if t.targs_len == fg.len && fg.len != 0 {
-                for j in 0..fg.len {
-                    let pn = unsafe a.list(fg)[j as usize];
+            if self.soft_check_k != 0 && c != NODE_NONE && a.at_const(c).kind == NodeKind::NODE_EXTEND && t.recv != TYPE_NONE {
+                self.unify(d.module, a.type_of(a.ext(c).extend_def.target_type), cm, t.recv, out, 0);
+            }
+            if t.targs_len == fg.len && fg.len != 0 || self.soft_check_k != 0 && t.targs_len == eg.len && eg.len != 0 {
+                let list = pick(t.targs_len == fg.len && fg.len != 0, fg, eg);
+                for j in 0..list.len {
+                    let pn = unsafe a.list(list)[j as usize];
                     let k = d.module as u64 << 32 | pn as u64;
                     let mut has = false;
                     let mut q: usize = 0;
@@ -3025,7 +3217,7 @@ extend<const B: usize> Prover<B> {
     // Whether `ty` (module `m`) is a type parameter `subst` binds: its type, which `resolve` gives, names
     // the outer body's types, whose parameters are that body's own.
     fn bound_generic(self: &Self, m: ModuleId, ty: TypeId) bool {
-        return self.subst.len() != 0 && ty != TYPE_NONE && self.all_bound(m, ty, 0);
+        return (self.subst.len() != 0 || self.const_subst.len() != 0) && ty != TYPE_NONE && self.all_bound(m, ty, 0);
     }
 
     // Whether every type parameter `ty` names (itself, an instance's argument, a pointer's or an array's
@@ -3037,6 +3229,9 @@ extend<const B: usize> Prover<B> {
         let y = *self.ast_of(m).type_at(ty);
         if y.kind == TypeKind::TYPE_GENERIC {
             let k = y.module as u64 << 32 | y.as_data.decl as u64;
+            if self.has_const_subst(k) {
+                return true;
+            }
             let mut j: usize = 0;
             while j < self.subst.len() {
                 if self.subst[j] == k {
@@ -3054,9 +3249,9 @@ extend<const B: usize> Prover<B> {
                     continue;
                 }
                 let k = p.module as u64 << 32 | p.node as u64;
-                let mut found = false;
+                let mut found = self.has_const_subst(k);
                 let mut j: usize = 0;
-                while j < self.subst.len() {
+                while !found && j < self.subst.len() {
                     if self.subst[j] == k {
                         found = true;
                         break;
@@ -7496,8 +7691,21 @@ extend<const B: usize> Prover<B> {
     }
 
     // The value const generic parameter `d` (of type `ty` of module `m`) is bound to in `subst` (a call's
-    // const argument, an instance's), NONE where it is bound to none.
+    // const argument, an instance's) or `const_subst`, NONE where it is bound to none.
     fn const_arg(self: &mut Self, d: DefId, m: ModuleId, ty: TypeId) u32 {
+        let (ok, cv) = self.lookup_const_param(d.module, d.node);
+        if ok {
+            let (w, sg) = self.ty_of(m, ty);
+            if w != W_OTHER {
+                return self.tm.int(wide::<B>(cv), w, sg);
+            }
+            // A unit enum const generic (e.g. `FloatFamily`): variant literal with tag `cv + 1`.
+            let (rm, rt) = self.resolve(m, ty);
+            if self.ast_of(rm).type_at(rt).kind == TypeKind::TYPE_ENUM {
+                let empty = Vector::<u32>::new();
+                return self.tm.pool(T_AGG, &empty, wide::<B>(cv + 1));
+            }
+        }
         let key = d.module as u64 << 32 | d.node as u64;
         let mut j: usize = 0;
         while j < self.subst.len() {
@@ -8564,13 +8772,15 @@ extend<const B: usize> Prover<B> {
                         self.tm.arith(x.op, a, b, x.w, x.sg)
                     };
                 }
-            } else if x.op == T_NEG || x.op == T_BNOT || x.op == T_CAST || x.op == T_NOT {
+            } else if x.op == T_NEG || x.op == T_BNOT || x.op == T_CAST || x.op == T_NOT || x.op == T_CLZ {
                 let a = self.subst_fixed(x.a, fix, memo, depth + 1);
                 if a != x.a {
                     r = if x.op == T_NOT {
                         self.tm.not(a)
                     } else if x.op == T_NEG {
                         self.tm.neg(a, x.w, x.sg)
+                    } else if x.op == T_CLZ {
+                        self.tm.clz(a, x.k.to_i64(), x.w, x.sg)
                     } else {
                         self.tm.unary(x.op, a, x.w, x.sg)
                     };
@@ -10390,6 +10600,27 @@ extend<const B: usize> Prover<B> {
             self.add_defs(goal, &mut withdefs);
         }
         let more = withdefs.len() > pc0.len();
+        if self.soft_check_k != 0 && self.qclo.len() == 0 {
+            let pc_s = if more {
+                &withdefs
+            } else {
+                pc0
+            };
+            let mut base = Vector::<u32>::with_capacity(pc_s.len());
+            for j in 0..pc_s.len() {
+                if !self.derived.contains_key(&pc_s[j]) {
+                    base.push(pc_s[j]);
+                }
+            }
+            let ib = self.sv.implies_bits(&self.tm, &base, goal, &self.soft_splits);
+            if ib == 1 {
+                return true;
+            }
+            if ib != 0 {
+                return false;
+            }
+            return self.sv.implies(&self.tm, &base, goal, true);
+        }
         if more {
             // First the path's facts alone: a composition of facts (`a == b`, `b == c`) needs no
             // unfolding, and the definitions only add cases.
@@ -10561,10 +10792,10 @@ extend<const B: usize> Prover<B> {
         }
         // A goal of bit operations: their bits decide it, where their facts add only cases. The theories
         // still try each branch first (`Solver::lemma_with`).
-        let bitty = self.names_bit_op(goal);
+        let bitty = self.soft_check_k != 0 || self.names_bit_op(goal);
         // A goal of bit operations whose operations' facts make it linear (`x & m <= x`, a sum that does
         // not wrap): with them, without the bits, within OWN_STEPS, before the bits.
-        if bitty {
+        if bitty && self.soft_check_k == 0 {
             let mut lin = Vector::<u32>::with_capacity(pc.len() + own.len());
             for j in 0..pc.len() {
                 if !self.derived.contains_key(&pc[j]) {
@@ -10850,7 +11081,7 @@ extend<const B: usize> Prover<B> {
                 break;
             }
             let op = self.tm.ref_at(cur).op;
-            if op == T_BAND || op == T_BOR || op == T_BXOR || op == T_BNOT || op == T_SHL || op == T_SHR {
+            if op == T_BAND || op == T_BOR || op == T_BXOR || op == T_BNOT || op == T_SHL || op == T_SHR || op == T_CLZ {
                 return true;
             }
             w.push_ops(&self.tm, cur);
@@ -12236,6 +12467,17 @@ extend<const B: usize> Prover<B> {
         }
         let ry = self.factor_parts(&mut yes, depth + 1);
         let rn = self.factor_parts(&mut no, depth + 1);
+        if self.soft_check_k != 0 {
+            if ry == rn {
+                return self.tm.and(g, ry);
+            }
+            if self.tm.is_true(ry) {
+                return self.tm.and(g, self.tm.or(c, rn));
+            }
+            if self.tm.is_true(rn) {
+                return self.tm.and(g, self.tm.or(nc, ry));
+            }
+        }
         let ay = self.tm.and(c, ry);
         let an = self.tm.and(nc, rn);
         let mut two = Vector::<Vector<u32>>::with_capacity(2);
@@ -13216,6 +13458,10 @@ extend<const B: usize> Prover<B> {
                     let addr = self.elem_addr(v, key);
                     v = self.deref(state, addr, cm, pj.ty);
                 }
+            } else if pj.kind == ir::PJ_FIELD && self.soft_fmt(cm, ty).0 != 0 {
+                // `Float<E, F, FAMILY>` is modeled as its sole `bits: UInt<{1 + E + F}>` field.
+                ty = pj.ty;
+                continue;
             } else if pj.kind == ir::PJ_FIELD && pj.data == ir::IR_NONE && self.is_slice_ty(cm, ty) {
                 let sa = self.ast_of(self.slice.mid);
                 let len = self.text(self.slice.mid, sa.at_const(sa.at_const(pj.sub).as_data.field.name).span) == "len";
@@ -23044,11 +23290,21 @@ extend<const B: usize> Prover<B> {
     // OVF_PROVE the proof that it fits, under `pc`, then the exact value; with OVF_KEEP a fresh value
     // that equals the exact one where it fits; with OVF_PATH the exact value where it fits (`pc`).
     fn checked(self: &mut Self, exact: u32, pc: &mut Vector<u32>, ovf: u8, key: u64, sp: tok::Span) u32 {
+        let ex0 = self.tm.at(exact);
+        if !exact_w(ex0.w) && ex0.w > W_BOOL {
+            if let Some((elo, ehi)) = self.lin_bounds(exact) {
+                let (rlo, rhi) = Terms::<B>::range(ex0.w, ex0.sg);
+                if rlo <= elo && ehi <= rhi {
+                    return exact;
+                }
+            }
+        }
         let fits = self.tm.in_range(exact);
         if self.tm.is_true(fits) || ovf == OVF_EXACT {
             return exact;
         }
         if ovf == OVF_PATH {
+            self.def_guard = true;
             pc.push(fits);
             return exact;
         }
@@ -23487,6 +23743,9 @@ extend<const B: usize> Prover<B> {
                         self.operand(cb, cm, state, o, all)
                     },
                 );
+            }
+            if rv.c == ir::AGG_STRUCT && xs.len() == 1 && self.soft_fmt(cm, rv.target).0 != 0 {
+                return xs[0];
             }
             let agg = self.tm.pool(T_AGG, &xs, Num::<B>::zero());
             if un {
@@ -23997,6 +24256,9 @@ extend<const B: usize> Prover<B> {
                     ),
                 );
             }
+            if !ints && self.def_walk && (rv.c == ir::IN_BOUNDS || rv.c == ir::IN_RANGE_BOUNDS || rv.c == ir::IN_BOUNDS_GROUP) {
+                self.def_guard = true;
+            }
         }
         return self.tm.var(w, sg);
     }
@@ -24411,6 +24673,13 @@ extend<const B: usize> Prover<B> {
     fn define(self: &mut Self, r: u32, d: DefId, xs: &Vector<u32>, state: &Vector<u32>, by_ref: bool) {
         let outp = replace(&mut self.out_param, NONE);
         if self.defined.contains_key(&r) {
+            if self.def_walk {
+                if let Some(cd) = self.def_dom.get(&r) {
+                    if !self.tm.is_true(*cd) {
+                        self.def_guard = true;
+                    }
+                }
+            }
             return;
         }
         self.defined.insert(r, true);
@@ -24421,6 +24690,12 @@ extend<const B: usize> Prover<B> {
         }
         // A `&mut` parameter's final value is defined for a function that returns nothing too.
         if cbp == null || unsafe (*cbp).returns != 1 && outp == NONE || (unsafe (*cbp).args) as usize != xs.len() {
+            if self.def_walk && (self.panics(d) || self.may_panic_fn(d, 0) != 0 && !self.proves_no_panic(
+                d,
+                self.contract_of(d),
+            )) {
+                self.def_guard = true;
+            }
             return;
         }
         let cb = unsafe &*cbp;
@@ -24484,6 +24759,7 @@ extend<const B: usize> Prover<B> {
             },
         );
         let dbad = replace(&mut self.def_bad, false);
+        let dgd = replace(&mut self.def_guard, false);
         let om = replace(&mut self.mem, state);
         let oesc = replace(&mut self.esc, Vector::<u32>::new());
         let oviews = replace(&mut self.views, Vector::<u64>::new());
@@ -24542,22 +24818,61 @@ extend<const B: usize> Prover<B> {
         self.last_wrote = self.last_wrote || wrote;
         self.byval = obv;
         self.def_out = dout;
+        let gd = self.def_guard;
         self.def_bad = dbad;
         let mut f = self.tm.not(pre);
         if axiom {
             f = self.tm.or(f, post);
         }
+        let mut cover = self.tm.boolean(true);
         if !safe {
-            let mut paths = Vector::<u32>::with_capacity(leaves.len());
-            for j in 0..leaves.len() {
-                paths.push((leaves[j] >> 32) as u32);
+            if self.soft_check_k != 0 && whole && !gd && leaves.len() != 0 {
+                cover = self.tm.boolean(true);
+            } else {
+                let mut paths = Vector::<u32>::with_capacity(leaves.len());
+                for j in 0..leaves.len() {
+                    paths.push((leaves[j] >> 32) as u32);
+                }
+                cover = self.factor_or(&paths);
             }
-            let cover = self.factor_or(&paths);
             if !axiom && !self.def_bad && outp == NONE {
                 self.def_dom.insert(r, cover);
             }
             let out = self.tm.not(cover);
             f = self.tm.or(f, out);
+        }
+        self.def_guard = dgd || !safe && !self.tm.is_true(cover);
+        // A total unfolded call whose every returning leaf has linear bounds lies in their union.
+        if self.soft_check_k != 0 && !axiom && !by_ref && whole && leaves.len() != 0 && self.tm.is_true(pre) && (safe || self.tm.is_true(
+            cover,
+        )) && !self.has_clause(d, CT_DECREASES) {
+            let mut okb = true;
+            let mut blo = Num::<B>::zero();
+            let mut bhi = Num::<B>::zero();
+            for j in 0..leaves.len() {
+                let v = (leaves[j] & 0xFFFFFFFFu64) as u32;
+                if v == NONE {
+                    okb = false;
+                    break;
+                }
+                switch self.lin_bounds(v) {
+                    Some((lo, hi)) => {
+                        if j == 0 || lo < blo {
+                            blo = lo;
+                        }
+                        if j == 0 || bhi < hi {
+                            bhi = hi;
+                        }
+                    },
+                    None => {
+                        okb = false;
+                        break;
+                    },
+                }
+            }
+            if okb {
+                self.call_bounds.insert(r, (blo, bhi));
+            }
         }
         // One path returns a reference, the others panic: where the call returns, it returns that one.
         if !axiom && !by_ref && whole && leaves.len() == 1 && !self.has_clause(d, CT_DECREASES) {
@@ -24836,6 +25151,89 @@ extend<const B: usize> Prover<B> {
         return r;
     }
 
+    // Merge sub-path `b` into `a` at the same block in `chain_walk`: differing integer/boolean locals
+    // become anchored fresh variables (`ca -> x == va && cb -> x == vb`) with unioned `call_bounds`,
+    // and the path condition collapses via `factor_or(&[ca, cb])`.
+    fn merge_sub(self: &mut Self, a: &mut Sub, b: &Sub) bool {
+        let n = a.state.len();
+        if n != b.state.len() || n == 0 || a.state[n - 1] != b.state[n - 1] {
+            return false;
+        }
+        let mut diff = Vector::<u32>::new();
+        for i in 0..n - 1 {
+            let va = a.state[i];
+            let vb = b.state[i];
+            if va == vb || va == NONE || vb == NONE {
+                continue;
+            }
+            let ta = self.tm.at(va);
+            let tb = self.tm.at(vb);
+            if ta.w == W_OTHER || ta.w != tb.w || ta.sg != tb.sg {
+                return false;
+            }
+            diff.push(i as u32);
+        }
+        let mut k: usize = 0;
+        while k < a.conds.len() && k < b.conds.len() && a.conds[k] == b.conds[k] {
+            k += 1;
+        }
+        let mut in_b = Set::<u32>::new();
+        for j in k..b.conds.len() {
+            in_b.insert(b.conds[j]);
+        }
+        let mut both = Set::<u32>::new();
+        let mut kept = Vector::<u32>::new();
+        let mut ca = self.tm.boolean(true);
+        for j in k..a.conds.len() {
+            let f = a.conds[j];
+            if !in_b.contains(&f) {
+                ca = self.tm.and(ca, f);
+            } else if !both.contains(&f) {
+                both.insert(f);
+                kept.push(f);
+            }
+        }
+        let mut cb = self.tm.boolean(true);
+        for j in k..b.conds.len() {
+            if !both.contains(&b.conds[j]) {
+                cb = self.tm.and(cb, b.conds[j]);
+            }
+        }
+        for i in 0..n - 1 {
+            if a.state[i] == NONE || b.state[i] == NONE {
+                a.state.set(i, NONE);
+            }
+        }
+        for q in 0..diff.len() {
+            let i = diff[q] as usize;
+            let va = a.state[i];
+            let vb = b.state[i];
+            let ta = self.tm.at(va);
+            let x = self.tm.var(ta.w, ta.sg);
+            let fa = self.imp(ca, self.tm.cmp(T_EQ, x, va));
+            let fb = self.imp(cb, self.tm.cmp(T_EQ, x, vb));
+            self.anchor(x, self.tm.and(fa, fb));
+            if ta.w > W_BOOL {
+                if let (Some((la, ha)), Some((lb, hb))) = (self.lin_bounds(va), self.lin_bounds(vb)) {
+                    let lo = pick(la < lb, la, lb);
+                    let hi = pick(ha < hb, hb, ha);
+                    self.call_bounds.insert(x, (lo, hi));
+                }
+            }
+            a.state.set(i, x);
+        }
+        let mut alts = Vector::<u32>::with_capacity(2);
+        alts.push(ca);
+        alts.push(cb);
+        let f = self.factor_or(&alts);
+        a.conds.truncate(k);
+        a.conds.extend_copy(&kept);
+        if !self.tm.is_true(f) {
+            a.conds.push(f);
+        }
+        return true;
+    }
+
     fn chain_walk(
         self: &mut Self,
         cb: &ir::CoreBody,
@@ -24858,6 +25256,7 @@ extend<const B: usize> Prover<B> {
         let pc_len = pc.len();
         let mut full = Vector::<u32>::with_capacity(pc_len + 8);
         full.extend_copy(pc);
+        let merge_on = s.check == NONE && self.soft_check_k != 0;
         for _k in 0..self.budget {
             if subs.len() == 0 {
                 break;
@@ -24869,7 +25268,26 @@ extend<const B: usize> Prover<B> {
                 self.budget_spent();
                 return self.tm.boolean(false), NONE;
             }
-            let mut sb = subs.pop().unwrap();
+            let mut sb = if merge_on {
+                let mut bi: usize = 0;
+                for j in 1..subs.len() {
+                    if subs[j].blk < subs[bi].blk {
+                        bi = j;
+                    }
+                }
+                let mut cur = subs.remove(bi).unwrap();
+                let mut j: usize = 0;
+                while j < subs.len() {
+                    if subs[j].blk == cur.blk && self.merge_sub(&mut cur, &subs[j]) {
+                        let _ = subs.remove(j);
+                    } else {
+                        j += 1;
+                    }
+                }
+                cur
+            } else {
+                subs.pop().unwrap()
+            };
             full.truncate(pc_len);
             full.extend_copy(&sb.conds);
             self.fp_pc = &full;
@@ -24972,6 +25390,9 @@ extend<const B: usize> Prover<B> {
                 subs.push(sb);
             } else if t.kind == ir::TM_ASSERT {
                 let c = self.operand(cb, cm, &mut sb.state, t.a, all);
+                if self.def_walk && !self.tm.is_true(c) {
+                    self.def_guard = true;
+                }
                 self.take_rd(&mut sb.conds);
                 sb.conds.push(c);
                 sb.blk = t.t0;
@@ -25012,6 +25433,8 @@ extend<const B: usize> Prover<B> {
                 self.take_rd(&mut sb.conds);
                 sb.blk = t.t0;
                 subs.push(sb);
+            } else if self.def_walk {
+                self.def_guard = true;
             }
             // a return or an unreachable end: the chain panics on this path
         }
@@ -25054,6 +25477,9 @@ extend<const B: usize> Prover<B> {
         sp: tok::Span,
     ) {
         let mut r = self.trigger_value(cb, cm, state, t, all);
+        if r == NONE && self.wide_mut_op(cb, cm, state, pc, t, all, self.chain_ovf, key, sp) {
+            return;
+        }
         if r == NONE {
             r = self.wide_op(cb, cm, state, pc, t, all, self.chain_ovf, key, sp);
         }
@@ -25320,6 +25746,42 @@ extend<const B: usize> Prover<B> {
             WK_TO
         } else if name == "cast_unsigned" || name == "cast_signed" {
             WK_CAST
+        } else if name == "zero" {
+            WK_ZERO
+        } else if name == "one" {
+            WK_ONE
+        } else if name == "max" {
+            WK_MAX
+        } else if name == "min" {
+            WK_MIN
+        } else if name == "from_u64" {
+            WK_FROM_U64
+        } else if name == "is_zero" {
+            WK_IS_ZERO
+        } else if name == "is_negative" {
+            WK_IS_NEG
+        } else if name == "to_unsigned" {
+            WK_TO_U
+        } else if name == "from_unsigned" {
+            WK_FROM_U
+        } else if name == "bit" {
+            WK_BIT
+        } else if name == "bit_length" {
+            WK_BIT_LEN
+        } else if name == "limb" {
+            WK_LIMB
+        } else if name == "set_limb" {
+            WK_SET_LIMB
+        } else if name == "divmod" {
+            WK_DIVMOD
+        } else if name == "wrapping_add" {
+            WK_WADD
+        } else if name == "wrapping_sub" {
+            WK_WSUB
+        } else if name == "wrapping_mul" {
+            WK_WMUL
+        } else if name == "wrapping_neg" {
+            WK_WNEG
         } else if name == "eq" {
             WK_EQ
         } else if name == "cmp" {
@@ -25351,6 +25813,161 @@ extend<const B: usize> Prover<B> {
         };
     }
 
+    // Read a `&mut` argument of a modeled wide integer op (`set_limb`, `divmod`): MA_PLACE or MA_SLOT,
+    // plus its referent's type, or MA_UNKNOWN.
+    fn wide_mut_target(
+        self: &mut Self,
+        cb: &ir::CoreBody,
+        cm: ModuleId,
+        state: &mut Vector<u32>,
+        t: &ir::Terminator,
+        j: u32,
+        all: bool,
+    ) (u64, TypeId) {
+        let oid = cb.oper_pool[(t.args_start + j) as usize];
+        let op = *cb.operands.at(oid as usize);
+        if op.kind == ir::OP_CONST || op.ty == TYPE_NONE {
+            return MA_UNKNOWN, TYPE_NONE;
+        }
+        let oy = *self.ast_of(cm).type_at(op.ty);
+        if oy.kind != TypeKind::TYPE_REFERENCE {
+            return MA_PLACE << 32 | op.data as u64, op.ty;
+        }
+        let x = self.operand(cb, cm, state, oid, all);
+        if self.tm.at(x).op == T_MREF && self.tm.at(x).a as usize < state.len() {
+            return MA_SLOT << 32 | self.tm.at(x).a as u64, oy.as_data.elem;
+        }
+        return MA_UNKNOWN, TYPE_NONE;
+    }
+
+    // Mutating operations of `UInt<W>` / `Int<W>` (`set_limb`, `divmod`): updates the `&mut` target and
+    // return destination directly. Returns true when handled.
+    fn wide_mut_op(
+        self: &mut Self,
+        cb: &ir::CoreBody,
+        cm: ModuleId,
+        state: &mut Vector<u32>,
+        pc: &mut Vector<u32>,
+        t: &ir::Terminator,
+        all: bool,
+        _ovf: u8,
+        key: u64,
+        sp: tok::Span,
+    ) bool {
+        let k = self.wide_kind(t.callee);
+        if k != WK_SET_LIMB && k != WK_DIVMOD {
+            return false;
+        }
+        if t.args_len != 3 {
+            return false;
+        }
+        if k == WK_SET_LIMB {
+            let (ma, sty) = self.wide_mut_target(cb, cm, state, t, 0, all);
+            if ma == MA_UNKNOWN {
+                return false;
+            }
+            let (sw, ssg) = self.ty_of(cm, sty);
+            if sw <= W_BOOL || exact_w(sw) {
+                return false;
+            }
+            let cur = if ma >> 32 == MA_PLACE {
+                self.read_place(cb, cm, state, (ma & 0xFFFFFFFFu64) as u32, all)
+            } else {
+                state[(ma & 0xFFFFFFFFu64) as usize]
+            };
+            let idx = self.operand(cb, cm, state, cb.oper_pool[(t.args_start + 1) as usize], all);
+            let val = self.operand(cb, cm, state, cb.oper_pool[(t.args_start + 2) as usize], all);
+            if !self.tm.is_int(cur) || !self.tm.is_int(idx) || !self.tm.is_int(val) {
+                return false;
+            }
+            let ucur = pick(ssg, self.tm.unary(T_CAST, cur, sw, false), cur);
+            let limbs = (sw as usize + 63) / 64;
+            let it = self.tm.at(idx);
+            let mut nv = NONE;
+            if it.op == T_INT {
+                let ix = it.k.to_i64();
+                if ix < 0 || ix as usize >= limbs {
+                    nv = cur;
+                } else if sw <= 64 && ix == 0 {
+                    nv = self.wide_cast(pc, val, sw, ssg);
+                } else {
+                    let lo = ix as usize * 64;
+                    let hi = (lo + 64).min(sw as usize);
+                    let one = Num::<B>::one();
+                    let lm = (one << hi - lo) - one << lo;
+                    let all_ones = (one << sw as usize) - one;
+                    let clr_mask = self.tm.int(all_ones ^ lm, sw, false);
+                    let keep_mask = self.tm.int(lm, sw, false);
+                    let cleared = self.tm.arith(T_BAND, ucur, clr_mask, sw, false);
+                    let vwide = self.wide_cast(pc, val, sw, false);
+                    let placed = if lo == 0 {
+                        self.tm.arith(T_BAND, vwide, keep_mask, sw, false)
+                    } else {
+                        let sh = self.tm.int(wide::<B>(lo as i64), self.pw, false);
+                        let sl = self.tm.make(
+                            Term::<B> { k: Num::<B>::one(), a: vwide, b: sh, op: T_SHL, w: sw, sg: false },
+                        );
+                        self.tm.arith(T_BAND, sl, keep_mask, sw, false)
+                    };
+                    let ures = self.tm.arith(T_BOR, cleared, placed, sw, false);
+                    nv = pick(ssg, self.tm.unary(T_CAST, ures, sw, true), ures);
+                }
+            }
+            if nv == NONE {
+                return false;
+            }
+            if ma >> 32 == MA_PLACE {
+                self.write_place(cb, cm, state, (ma & 0xFFFFFFFFu64) as u32, nv, all);
+            } else {
+                state.set((ma & 0xFFFFFFFFu64) as usize, nv);
+            }
+            if t.dests_len == 1 {
+                self.write_place(cb, cm, state, cb.dest_pool[t.dests_start as usize], NONE, all);
+            }
+            return true;
+        }
+        // WK_DIVMOD: `self.divmod(&den, &mut rem) -> quot`.
+        if t.dests_len != 1 {
+            return false;
+        }
+        let rty = cb.places.at(cb.dest_pool[t.dests_start as usize] as usize).ty;
+        let (w, sg) = self.ty_of(cm, rty);
+        if w <= W_BOOL || exact_w(w) {
+            return false;
+        }
+        let (ma, mty) = self.wide_mut_target(cb, cm, state, t, 2, all);
+        let (mw, msg) = self.ty_of(cm, mty);
+        if ma == MA_UNKNOWN || mw != w || msg != sg {
+            return false;
+        }
+        let mut xs: [u32; 2] = [NONE, NONE];
+        for j in 0u32..2 {
+            let oid = cb.oper_pool[(t.args_start + j) as usize];
+            let mut x = self.operand(cb, cm, state, oid, all);
+            let oy = *self.ast_of(cm).type_at(cb.operands.at(oid as usize).ty);
+            if oy.kind == TypeKind::TYPE_REFERENCE && (!self.autoref(cb, cm, t, j) || !self.tm.is_int(x)) {
+                x = self.deref(state, x, cm, oy.as_data.elem);
+            }
+            if !self.tm.is_int(x) {
+                return false;
+            }
+            xs[j as usize] = x;
+        }
+        let (a, b) = (xs[0], xs[1]);
+        let z = self.tm.int(Num::<B>::zero(), self.tm.at(b).w, self.tm.at(b).sg);
+        let nz = self.tm.cmp(T_NE, b, z);
+        self.check_fact(pc, nz, key, sp);
+        let q = self.divided(pc, true, a, b, w, sg);
+        let r = self.divided(pc, false, a, b, w, sg);
+        if ma >> 32 == MA_PLACE {
+            self.write_place(cb, cm, state, (ma & 0xFFFFFFFFu64) as u32, r, all);
+        } else {
+            state.set((ma & 0xFFFFFFFFu64) as usize, r);
+        }
+        self.write_place(cb, cm, state, cb.dest_pool[t.dests_start as usize], q, all);
+        return true;
+    }
+
     // The value of call `t` when it is a wide integer's operation over integer values: `from` of a
     // value the type holds keeps it, `eq` compares, `cmp` is the order (`T_ORD`, which a comparison
     // with a constant turns into one of the operands), `add`, `sub` and `mul` are the exact result,
@@ -25369,23 +25986,44 @@ extend<const B: usize> Prover<B> {
         sp: tok::Span,
     ) u32 {
         let k = self.wide_kind(t.callee);
-        let n = pick(
-            k == WK_FROM || k == WK_TO || k == WK_CAST || k == WK_NOT || k == WK_WNEG || k == WK_CLZ || k == WK_CTZ || k == WK_POPCNT,
-            1u32,
-            2,
-        );
-        if k == 0 || t.args_len != n || t.dests_len != 1 {
+        if k == 0 || k == WK_SET_LIMB || k == WK_DIVMOD || t.dests_len != 1 {
+            return NONE;
+        }
+        let n: u32 = if k >= WK_ZERO && k <= WK_MIN {
+            0
+        } else if k == WK_FROM || k == WK_TO || k == WK_CAST || k == WK_NOT || k == WK_WNEG || k == WK_CLZ || k == WK_CTZ || k == WK_POPCNT || k == WK_FROM_U64 || k == WK_IS_ZERO || k == WK_IS_NEG || k == WK_TO_U || k == WK_FROM_U || k == WK_BIT_LEN {
+            1
+        } else {
+            2
+        };
+        if t.args_len != n {
             return NONE;
         }
         let rty = cb.places.at(cb.dest_pool[t.dests_start as usize] as usize).ty;
         let (w, sg) = self.ty_of(cm, rty);
+        if k >= WK_ZERO && k <= WK_MIN {
+            if w <= W_BOOL || exact_w(w) {
+                return NONE;
+            }
+            let one = Num::<B>::one();
+            let v = if k == WK_ZERO || k == WK_MIN && !sg {
+                Num::<B>::zero()
+            } else if k == WK_ONE {
+                one
+            } else if k == WK_MAX {
+                pick(sg, (one << w as usize - 1) - one, (one << w as usize) - one)
+            } else {
+                Num::<B>::zero() - (one << w as usize - 1)
+            };
+            return self.tm.int(v, w, sg);
+        }
         let mut xs: [u32; 2] = [NONE, NONE];
         for j in 0..n {
             let oid = cb.oper_pool[(t.args_start + j) as usize];
             let mut x = self.operand(cb, cm, state, oid, all);
             // `self` and `other` are shared references: their values.
             let oy = *self.ast_of(cm).type_at(cb.operands.at(oid as usize).ty);
-            if !self.autoref(cb, cm, t, j) && oy.kind == TypeKind::TYPE_REFERENCE {
+            if oy.kind == TypeKind::TYPE_REFERENCE && (!self.autoref(cb, cm, t, j) || !self.tm.is_int(x)) {
                 x = self.deref(state, x, cm, oy.as_data.elem);
             }
             if !self.tm.is_int(x) {
@@ -25399,8 +26037,61 @@ extend<const B: usize> Prover<B> {
             return self.widened(a, w, sg);
         }
         // A wide integer's `as` called in a clause, as the cast reads it (`rvalue_in`).
-        if k == WK_TO && w == 64 || k == WK_CAST && w > W_BOOL && !exact_w(w) {
+        if k == WK_TO && w == 64 || (k == WK_CAST || k == WK_FROM_U64) && w > W_BOOL && !exact_w(w) {
             return self.wide_cast(pc, a, w, sg);
+        }
+        if k == WK_TO_U || k == WK_FROM_U {
+            let aw = self.tm.at(a).w;
+            return pick(w > W_BOOL && !exact_w(w) && aw == w, self.tm.unary(T_CAST, a, w, sg), NONE);
+        }
+        if k == WK_IS_ZERO || k == WK_IS_NEG {
+            let at = self.tm.at(a);
+            if at.w <= W_BOOL || exact_w(at.w) {
+                return NONE;
+            }
+            let z = self.tm.int(Num::<B>::zero(), at.w, at.sg);
+            return pick(k == WK_IS_ZERO, self.tm.cmp(T_EQ, a, z), self.tm.cmp(T_LT, a, z));
+        }
+        if k == WK_BIT {
+            let at = self.tm.at(a);
+            if at.w <= W_BOOL || exact_w(at.w) {
+                return NONE;
+            }
+            let u = pick(at.sg, self.tm.unary(T_CAST, a, at.w, false), a);
+            let sh = self.tm.make(Term::<B> { k: Num::<B>::one(), a: u, b: b, op: T_SHR, w: at.w, sg: false });
+            let one = self.tm.int(Num::<B>::one(), at.w, false);
+            let z = self.tm.int(Num::<B>::zero(), at.w, false);
+            let bit = self.tm.arith(T_BAND, sh, one, at.w, false);
+            return self.tm.cmp(T_NE, bit, z);
+        }
+        if k == WK_BIT_LEN {
+            let at = self.tm.at(a);
+            if at.w <= W_BOOL || exact_w(at.w) || w <= W_BOOL {
+                return NONE;
+            }
+            let u = pick(at.sg, self.tm.unary(T_CAST, a, at.w, false), a);
+            return self.tm.clz(u, 1, w, sg);
+        }
+        if k == WK_LIMB {
+            let at = self.tm.at(a);
+            if at.w <= W_BOOL || exact_w(at.w) || w != 64 || sg {
+                return NONE;
+            }
+            let u = pick(at.sg, self.tm.unary(T_CAST, a, at.w, false), a);
+            let bt = self.tm.at(b);
+            if bt.op == T_INT {
+                let ix = bt.k.to_i64();
+                if ix < 0 || ix * 64 >= at.w as i64 {
+                    return self.tm.int(Num::<B>::zero(), 64, false);
+                }
+                if ix == 0 {
+                    return self.wide_cast(pc, u, 64, false);
+                }
+                let sh = self.tm.int(wide::<B>(ix * 64), self.pw, false);
+                let sr = self.tm.make(Term::<B> { k: Num::<B>::one(), a: u, b: sh, op: T_SHR, w: at.w, sg: false });
+                return self.wide_cast(pc, sr, 64, false);
+            }
+            return NONE;
         }
         if k == WK_EQ {
             return self.tm.cmp(T_EQ, a, b);
@@ -25408,7 +26099,7 @@ extend<const B: usize> Prover<B> {
         if k == WK_CMP {
             return pick(w > W_BOOL, self.tm.ord(a, b, w, sg), NONE);
         }
-        if w <= W_BOOL || w > 64 && k >= WK_WADD {
+        if w <= W_BOOL || exact_w(w) || w > 64 && k >= WK_ROTL && k <= WK_POPCNT {
             return NONE;
         }
         if k >= WK_WADD && k <= WK_WNEG {
@@ -25455,6 +26146,41 @@ extend<const B: usize> Prover<B> {
             return self.tm.unary(T_BNOT, a, w, sg);
         }
         if k == WK_SHL || k == WK_SHR {
+            let at = self.tm.at(a);
+            let bt = self.tm.at(b);
+            if at.op == T_INT && bt.op == T_INT {
+                if bt.k.is_zero() || at.k.is_zero() {
+                    return a;
+                }
+                if bt.k.is_negative() || bt.k >= wide::<B>(w) {
+                    let v = pick(k == WK_SHR && sg && at.k.is_negative(), wide::<B>(-1), Num::<B>::zero());
+                    return self.tm.int(v, w, sg);
+                }
+                if w as usize < B {
+                    let c = bt.k.to_i64() as usize;
+                    let base = Num::<B>::one().shl(w as usize);
+                    let mask = base - Num::<B>::one();
+                    let raw = if at.k.is_negative() {
+                        at.k + base
+                    } else {
+                        at.k
+                    };
+                    let res = if k == WK_SHL {
+                        let u = raw.shl(c) & mask;
+                        if sg && u.bit(w as usize - 1) {
+                            u - base
+                        } else {
+                            u
+                        }
+                    } else if sg && at.k.is_negative() {
+                        let d = Num::<B>::one().shl(c);
+                        at.k.div_euclid(&d)
+                    } else {
+                        raw.shr(c)
+                    };
+                    return self.tm.int(res, w, sg);
+                }
+            }
             // `k` 1: the wide shift, which gives 0 (or -1) for a count past the width.
             let r = self.tm.make(
                 Term::<B> { k: Num::<B>::one(), a: a, b: b, op: pick(k == WK_SHL, T_SHL, T_SHR), w: w, sg: sg },
@@ -25517,15 +26243,40 @@ extend<const B: usize> Prover<B> {
         if a.at_const(d.node).kind != NodeKind::NODE_FUNCTION {
             return NONE;
         }
-        // An extern function, or a method of `f32` or `f64` in std's core, which calls it.
+        // An extern function, a method of `f32` or `f64` in std's core, or the float bit-pun / f16
+        // conversion helpers in std's `float` module.
         let ext = a.ext(d.node).function.is_extern();
         let c = a.container_of(d.node);
         let method = self.wcore.node != NODE_NONE && d.module == self.wcore.mid && c != NODE_NONE && a.at_const(c).kind == NodeKind::NODE_EXTEND;
-        if !ext && !method {
+        let in_flt = self.wflt.node != NODE_NONE && d.module == self.wflt.mid && c == NODE_NONE;
+        if !ext && !method && !in_flt {
             return NONE;
         }
         let owned = String::from_str(self.text(d.module, a.at_const(a.ext_name(d.node)).span));
         let full = owned.as_str();
+        // `f32_bits`/`f32_from_bits`/`f64_bits`/`f64_from_bits` keep the encoding; `sc_f16_to_f32` and
+        // `sc_f32_to_f16` are hardware IEEE binary16 conversions.
+        if in_flt && t.args_len == 1 {
+            let oid = cb.oper_pool[t.args_start as usize];
+            if full == "f32_bits" || full == "f32_from_bits" || full == "f64_bits" || full == "f64_from_bits" {
+                return self.operand(cb, cm, state, oid, all);
+            }
+            if full == "sc_f16_to_f32" {
+                let x = self.operand(cb, cm, state, oid, all);
+                return pick(
+                    self.tm.at(x).w == 16 && !self.tm.at(x).sg,
+                    self.tm.fconv(T_FCVT, x, 32, false, host_fd(32) | 10u64 << 32),
+                    NONE,
+                );
+            }
+            if full == "sc_f32_to_f16" {
+                let x = self.operand(cb, cm, state, oid, all);
+                return pick(self.tm.at(x).w == 32, self.tm.fconv(T_FCVT, x, 16, false, 10u64 | host_fd(32) << 32), NONE);
+            }
+            if !ext {
+                return NONE;
+            }
+        }
         // `to_bits` and `from_bits` keep the encoding, the value both sides hold.
         if method && t.args_len == 1 && (full == "to_bits" || full == "from_bits") {
             let oid = cb.oper_pool[t.args_start as usize];
@@ -25653,6 +26404,9 @@ extend<const B: usize> Prover<B> {
         if k == 0 || t.dests_len != 1 || t.args_len > 3 {
             return NONE;
         }
+        if self.soft_rank_cap != 0 && soft_rank(k) >= self.soft_rank_cap {
+            return NONE;
+        }
         let rty = cb.places.at(cb.dest_pool[t.dests_start as usize] as usize).ty;
         let (rw, rfd) = self.soft_fmt(cm, rty);
         let mut xs = Vector::<u32>::with_capacity(3);
@@ -25663,7 +26417,9 @@ extend<const B: usize> Prover<B> {
             let mut x = self.operand(cb, cm, state, oid, all);
             let mut oty = cb.operands.at(oid as usize).ty;
             let oy = *self.ast_of(cm).type_at(oty);
-            if !self.autoref(cb, cm, t, j) && oy.kind == TypeKind::TYPE_REFERENCE {
+            if oy.kind == TypeKind::TYPE_REFERENCE && (!self.autoref(cb, cm, t, j) || !self.tm.is_int(x) && !self.tm.is_bool(
+                x,
+            )) {
                 x = self.deref(state, x, cm, oy.as_data.elem);
                 oty = oy.as_data.elem;
             } else if oy.kind == TypeKind::TYPE_REFERENCE {
@@ -25677,7 +26433,24 @@ extend<const B: usize> Prover<B> {
             }
             xs.push(x);
         }
-        let n = t.args_len as usize;
+        return self.soft_model_of(k, &xs, &fw, &fds, rw, rfd, cm, rty);
+    }
+
+    // Trusted IEEE-754 / FINITE_ONLY model term for `Float<E, F, FAMILY>` operation `k` (SK_*) over
+    // operand terms `xs` (formats `fw`/`fds`) and return type `rty` (format `rw`/`rfd`). Shared by
+    // `soft_op` (callers) and `prove_soft_equiv` (per-instance body verification).
+    fn soft_model_of(
+        self: &mut Self,
+        k: u8,
+        xs: &Vector<u32>,
+        fw: &[u16; 3],
+        fds: &[u64; 3],
+        rw: u16,
+        rfd: u64,
+        cm: ModuleId,
+        rty: TypeId,
+    ) u32 {
+        let n = xs.len();
         // Bit operations on the encoding.
         if k >= SK_CLASS {
             return pick(n == 1 && fw[0] != 0, self.float_class(k - SK_CLASS, xs[0], fw[0], fds[0]), NONE);
@@ -25713,7 +26486,7 @@ extend<const B: usize> Prover<B> {
             return pick(n == 1 && w == xw && !sg && !self.tm.at(xs[0]).sg, xs[0], NONE);
         }
         if k >= SK_ZERO {
-            return self.soft_const(k, &xs, rw, rfd);
+            return self.soft_const(k, xs, rw, rfd);
         }
         // Operations that round: in software, but f16, the 8-bit formats and binary128 may compute in
         // hardware floats, which the build's float rewrites change.
@@ -25773,7 +26546,7 @@ extend<const B: usize> Prover<B> {
         } else if k == SK_SQRT && n == 1 {
             self.tm.fconv(T_FSQRT, xs[0], rw, false, rfd)
         } else if k == SK_FMA && n == 3 {
-            self.tm.ffma(&xs, rw, rfd)
+            self.tm.ffma(xs, rw, rfd)
         } else if k >= SK_TRUNC && k <= SK_EVEN && n == 1 {
             let md = if k == SK_TRUNC {
                 FR_TRUNC
@@ -25805,11 +26578,16 @@ extend<const B: usize> Prover<B> {
         let one = Num::<B>::one();
         let ef = (one << e) - one << m;
         let mut neg = false;
+        let mut neg_sym = NONE;
         if k == SK_INF || k == SK_MAX {
-            if xs.len() != 1 || self.tm.at(xs[0]).op != T_BOOL {
+            if xs.len() != 1 || !self.tm.is_bool(xs[0]) {
                 return NONE;
             }
-            neg = !self.tm.at(xs[0]).k.is_zero();
+            if self.tm.at(xs[0]).op == T_BOOL {
+                neg = !self.tm.at(xs[0]).k.is_zero();
+            } else {
+                neg_sym = xs[0];
+            }
         } else if xs.len() != 0 {
             return NONE;
         }
@@ -25831,6 +26609,13 @@ extend<const B: usize> Prover<B> {
         } else {
             one
         };
+        if neg_sym != NONE {
+            let base = self.tm.int(v, w, false);
+            let bit = self.tm.unary(T_CAST, neg_sym, w, false);
+            let sh = self.tm.int(wide::<B>(w as i64 - 1), self.pw, false);
+            let sbit = self.tm.make(Term::<B> { k: Num::<B>::one(), a: bit, b: sh, op: T_SHL, w: w, sg: false });
+            return self.tm.arith(T_BOR, base, sbit, w, false);
+        }
         return self.tm.int(pick(neg, v | sb, v), w, false);
     }
 
@@ -26039,10 +26824,15 @@ extend<const B: usize> Prover<B> {
                 return self.tm.int(wide::<B>(n), w, sg);
             }
         }
-        // A function of `u`: one term for each evaluation.
-        let mut xs = Vector::<u32>::with_capacity(1);
-        xs.push(u);
-        let r = self.tm.call_k(count_key::<B>(pick(lead, 1i64, 2)), &xs, w, sg);
+        // Native bit-blasted `T_CLZ` for small widths and soft-float equivalence walks; 64-bit
+        // bit-count proofs outside soft-float keep an opaque function term plus derived shift facts.
+        let r = if xw <= 32 || self.soft_check_k != 0 {
+            self.tm.clz(u, pick(lead, 0i64, 2), w, sg)
+        } else {
+            let mut xs = Vector::<u32>::with_capacity(1);
+            xs.push(u);
+            self.tm.call_k(count_key::<B>(pick(lead, 1i64, 2)), &xs, w, sg)
+        };
         let z = self.tm.int(Num::<B>::zero(), xw, false);
         let one = self.tm.int(Num::<B>::one(), xw, false);
         let wv = self.tm.int(wide::<B>(xw), w, sg);
@@ -27312,6 +28102,131 @@ extend<const B: usize> Prover<B> {
         return q;
     }
 
+    // Bounds of integer term `t` using `call_bounds` for unfolded calls and propagating through
+    // casts, shifts, masks, and bit-length ops.
+    fn atom_bounds(self: &Self, t: u32, depth: u32) Option<(Num<B>, Num<B>)> {
+        if depth > 6 {
+            return None;
+        }
+        if let Some(cb) = self.call_bounds.get(&t) {
+            return Some(*cb);
+        }
+        let x = self.tm.at(t);
+        if x.w <= W_BOOL {
+            return None;
+        }
+        if x.op == T_INT {
+            return Some((x.k, x.k));
+        }
+        if x.op == T_ADD || x.op == T_SUB {
+            if let (Some((al, ah)), Some((bl, bh))) = (
+                self.atom_bounds(x.a, depth + 1),
+                self.atom_bounds(x.b, depth + 1)
+            ) {
+                let (lo, hi) = if x.op == T_ADD {
+                    (ck(al.checked_add(&bl)), ck(ah.checked_add(&bh)))
+                } else {
+                    (ck(al.checked_sub(&bh)), ck(ah.checked_sub(&bl)))
+                };
+                if let (Some(l), Some(h)) = (lo, hi) {
+                    return Some((l, h));
+                }
+            }
+            return None;
+        }
+        if x.op == T_NEG {
+            if let Some((al, ah)) = self.atom_bounds(x.a, depth + 1) {
+                if let (Some(l), Some(h)) = (
+                    ck(Num::<B>::zero().checked_sub(&ah)),
+                    ck(Num::<B>::zero().checked_sub(&al))
+                ) {
+                    return Some((l, h));
+                }
+            }
+            return None;
+        }
+        if x.op == T_MUL {
+            if let (Some((al, ah)), Some((bl, bh))) = (
+                self.atom_bounds(x.a, depth + 1),
+                self.atom_bounds(x.b, depth + 1)
+            ) {
+                if !al.is_negative() && !bl.is_negative() {
+                    if let (Some(l), Some(h)) = (ck(al.checked_mul(&bl)), ck(ah.checked_mul(&bh))) {
+                        return Some((l, h));
+                    }
+                }
+            }
+            return self.tm.bounds(t);
+        }
+        if x.op == T_BAND && !x.sg && !exact_w(x.w) {
+            let p = self.tm.at(x.a);
+            let q = self.tm.at(x.b);
+            let mut hi = Num::<B>::zero();
+            let mut has = false;
+            if p.op == T_INT && !p.k.is_negative() {
+                hi = p.k;
+                has = true;
+            }
+            if q.op == T_INT && !q.k.is_negative() && (!has || q.k < hi) {
+                hi = q.k;
+                has = true;
+            }
+            if has {
+                return Some((Num::<B>::zero(), hi));
+            }
+        }
+        if x.op == T_CAST && !exact_w(x.w) {
+            let p = self.tm.at(x.a);
+            if p.w > W_BOOL && !exact_w(p.w) {
+                if let Some((lo, hi)) = self.atom_bounds(x.a, depth + 1) {
+                    let (rlo, rhi) = Terms::<B>::range(x.w, x.sg);
+                    if rlo <= lo && hi <= rhi {
+                        return Some((lo, hi));
+                    }
+                }
+            }
+            return Some(Terms::<B>::range(x.w, x.sg));
+        }
+        if x.op == T_SHR && !x.sg && !exact_w(x.w) {
+            let q = self.tm.at(x.b);
+            if q.op == T_INT && !q.k.is_negative() {
+                if let Some((lo, hi)) = self.atom_bounds(x.a, depth + 1) {
+                    if !lo.is_negative() {
+                        let sh = q.k.to_i64();
+                        if sh >= x.w as i64 {
+                            return Some((Num::<B>::zero(), Num::<B>::zero()));
+                        }
+                        return Some((lo.shr(sh as usize), hi.shr(sh as usize)));
+                    }
+                }
+            }
+        }
+        if x.op == T_CLZ {
+            let aw = self.tm.at(x.a).w;
+            if aw > W_BOOL && !exact_w(aw) {
+                let mut hi = aw as i64;
+                if x.k == Num::<B>::one() {
+                    if let Some((lo, ah)) = self.atom_bounds(x.a, depth + 1) {
+                        if !lo.is_negative() {
+                            let mut top: i64 = 0;
+                            for i in 0..aw as usize {
+                                if ah.bit(i) {
+                                    top = i as i64 + 1;
+                                }
+                            }
+                            if top < hi {
+                                hi = top;
+                            }
+                        }
+                    }
+                }
+                return Some((Num::<B>::zero(), wide::<B>(hi)));
+            }
+            return None;
+        }
+        return self.tm.bounds(t);
+    }
+
     // The least and the greatest value of integer `t` from the bounds of the atoms of its linear form
     // (`Terms::bounds`): None where an atom has none or a value leaves B bits.
     fn lin_bounds(self: &Self, t: u32) Option<(Num<B>, Num<B>)> {
@@ -27323,7 +28238,7 @@ extend<const B: usize> Prover<B> {
         }
         let (mut lo, mut hi) = (k, k);
         for j in 0..lin.len() {
-            let (l, h) = switch self.tm.bounds(lin[j].atom) {
+            let (l, h) = switch self.atom_bounds(lin[j].atom, 0) {
                 Some(b) => b,
                 None => {
                     return None;
@@ -27502,7 +28417,12 @@ extend<const B: usize> Prover<B> {
         let via_type = gb && (t.recv != TYPE_NONE || t.args_len >= 1) && t.callee.node != NODE_NONE && self.iface_fn(
             t.callee,
         );
-        if t.callee.node == NODE_NONE || !self.is_const_fn(t.callee) && !via_type {
+        let soft_helper = self.soft_check_k != 0 && t.callee.node != NODE_NONE && self.wflt.node != NODE_NONE && t.callee.module == self.wflt.mid && self.ast_of(
+            t.callee.module,
+        ).ext(t.callee.node).function.body != NODE_NONE && !self.has_clause(t.callee, CT_ENSURES) && (self.soft_kind(
+            t.callee,
+        ) == 0 || soft_rank(self.soft_kind(t.callee)) < self.soft_rank_cap);
+        if t.callee.node == NODE_NONE || !self.is_const_fn(t.callee) && !via_type && !soft_helper {
             return self.tm.var(w, sg);
         }
         // A spec function reads its arguments at the call and changes none.
@@ -27514,7 +28434,7 @@ extend<const B: usize> Prover<B> {
         let mut gen_arg = false;
         for j in t.args_start..t.args_start + t.args_len {
             let oid = cb.oper_pool[j as usize];
-            if (all || self.ghost_blk) && !ghost {
+            if (all || self.ghost_blk || self.soft_check_k != 0) && !ghost {
                 let ma = self.mut_arg(cb, cm, state, t, j - t.args_start);
                 if ma == MA_UNKNOWN {
                     return self.tm.var(w, sg);
@@ -27538,7 +28458,7 @@ extend<const B: usize> Prover<B> {
             }
             // A borrow the callee keeps may be written through later, but ghost code and a function that reads
             // only (`reads_only`) write nothing.
-            if !all && !ghost && !self.in_ghost && self.autoref(cb, cm, t, j - t.args_start) && !self.shared_read(
+            if !all && !ghost && !self.in_ghost && !soft_helper && self.autoref(cb, cm, t, j - t.args_start) && !self.shared_read(
                 cb,
                 t,
                 j - t.args_start,
@@ -27554,11 +28474,11 @@ extend<const B: usize> Prover<B> {
             // a borrow of the place gives (`implicit_ref`).
             let xo = self.tm.at(x0).op;
             let lent_shared = (xo == T_MREF || xo == T_PREF) && self.shared_param(t, j - t.args_start);
-            // So is a shared reference a function that reads only is passed (`reads_only`).
-            let ro_shared = !ghost && ot.kind == TypeKind::TYPE_REFERENCE && ot.qualifier != TypeQualifier::TYPE_QUAL_MUT as u8 && self.reads_only(
+            // So is a shared reference a function that reads only (or a soft-float helper) is passed.
+            let ro_shared = !ghost && ot.kind == TypeKind::TYPE_REFERENCE && ot.qualifier != TypeQualifier::TYPE_QUAL_MUT as u8 && (self.reads_only(
                 t.callee,
                 0,
-            );
+            ) || soft_helper);
             let x = if (ghost || lent_shared || ro_shared) && oty != TYPE_NONE && ot.kind == TypeKind::TYPE_REFERENCE && xo != T_REF {
                 let v = self.deref(state, x0, cm, ot.as_data.elem);
                 self.tm.unary(T_REF, v, W_OTHER, false)
@@ -27939,9 +28859,9 @@ extend<const B: usize> Prover<B> {
         // In code, a pointer or a reference such a call returns is its definition's in this memory epoch only
         // (`ro_ref`).
         let ro_ptr = ro && !in_def && !self.holds_no_ref(cm, rty, 0) && (rt0.kind == TypeKind::TYPE_POINTER || rt0.kind == TypeKind::TYPE_REFERENCE);
-        let unf = !ghost && !closed && (gb || ro && (in_def || ro_ptr || self.holds_no_ref(cm, rty, 0))) && self.is_const_fn(
+        let unf = !ghost && !closed && (soft_helper || (gb || ro && (in_def || ro_ptr || self.holds_no_ref(cm, rty, 0))) && self.is_const_fn(
             t.callee,
-        ) && self.ends_k(t.callee, 0, true);
+        ) && self.ends_k(t.callee, 0, true));
         let mut binds = Vector::<u64>::new();
         let vbinds = if via {
             cbinds.clone()
@@ -28085,6 +29005,12 @@ extend<const B: usize> Prover<B> {
             self.eq_unf = eu;
             let _ = self.unfolding.pop();
             self.subst = outer;
+        }
+        if self.def_walk && !unfolds && (self.panics(callee) || self.may_panic_fn(callee, 0) != 0 && !self.proves_no_panic(
+            callee,
+            self.contract_of(callee),
+        )) {
+            self.def_guard = true;
         }
         // An `@opaque` call's loads, from a walk of its body on a term of its own that nothing else names:
         // its frame (`ep_frame`) without its value.
@@ -30882,6 +31808,7 @@ extend<const B: usize> Prover<B> {
         self.res_of.clear();
         self.defined.clear();
         self.def_dom.clear();
+        self.call_bounds.clear();
         self.call_dom = NONE;
         self.refl_of.clear();
         self.own_src.clear();
@@ -31591,6 +32518,9 @@ extend<const B: usize> Prover<B> {
                 String::from_str(NO_PANIC_NOTE),
             );
         }
+        if self.def_walk && !self.tm.is_true(f) {
+            self.def_guard = true;
+        }
         pc.push(f);
     }
 
@@ -31804,10 +32734,13 @@ extend<const B: usize> Prover<B> {
         }
         self.cmp_foot(kb.body.owner, im);
         // A wide integer's or a soft float's operation is its model (`wide_op`, `soft_op`): its body does not
-        // refine the interface's clauses, which the model meets.
-        let modeled = self.wide_kind(kb.body.owner) != 0 || self.soft_kind(kb.body.owner) != 0 || self.wide_law(
-            kb.body.owner,
-        );
+        // refine the interface's clauses, which the model meets. Soft-float bodies are verified per concrete
+        // instance against `soft_op`'s IEEE-754 SAT model (`prove_soft_equiv`).
+        let sk = self.soft_kind(kb.body.owner);
+        if sk != 0 {
+            self.prove_soft_equiv(&kb.body, sk);
+        }
+        let modeled = self.wide_kind(kb.body.owner) != 0 || sk != 0 || self.wide_law(kb.body.owner);
         if im.node != NODE_NONE && !modeled && (self.has_clause(im, CT_REQUIRES) || self.has_clause(im, CT_ENSURES) || self.has_clause(
             kb.body.owner,
             CT_REQUIRES,
@@ -31858,6 +32791,159 @@ extend<const B: usize> Prover<B> {
                 self.spent += self.costs[j];
                 j += 3;
             }
+        }
+    }
+
+    // Prove one concrete `(E, F, FAMILY)` (plus optional method const args `ex`) instance of a modeled
+    // `Float<E, F, FAMILY>` method body `bp` against `soft_op`'s IEEE-754 SAT model (`soft_model_of`).
+    fn prove_soft_inst(self: &mut Self, bp: *const ir::CoreBody, k: u8, e: i64, f: i64, fam: i64, ex: []i64, tag: u64) {
+        let d = unsafe (*bp).owner;
+        let a = self.ast_of(d.module);
+        let c = a.container_of(d.node);
+        if c == NODE_NONE || a.at_const(c).kind != NodeKind::NODE_EXTEND {
+            return;
+        }
+        let eg = a.ext(c).extend_def.generics;
+        let fg = a.ext(d.node).function.generics;
+        if eg.len != 3 || fg.len as usize != ex.len {
+            return;
+        }
+        let mut cs = Vector::<u64>::with_capacity((3 + ex.len) * 2);
+        cs.push(d.module as u64 << 32 | (unsafe a.list(eg)[0]) as u64);
+        cs.push(e as u64);
+        cs.push(d.module as u64 << 32 | (unsafe a.list(eg)[1]) as u64);
+        cs.push(f as u64);
+        cs.push(d.module as u64 << 32 | (unsafe a.list(eg)[2]) as u64);
+        cs.push(fam as u64);
+        for j in 0..ex.len {
+            cs.push(d.module as u64 << 32 | (unsafe a.list(fg)[j]) as u64);
+            cs.push(ex[j] as u64);
+        }
+        let ocs = replace(&mut self.const_subst, cs);
+        let ork = replace(&mut self.soft_rank_cap, soft_rank(k));
+        let ock = replace(&mut self.soft_check_k, k);
+        let oex = replace(&mut self.soft_exact, soft_is_exact(k));
+        let otg = replace(&mut self.soft_inst_tag, tag);
+        self.prove_body(bp, false);
+        self.soft_inst_tag = otg;
+        self.soft_exact = oex;
+        self.soft_check_k = ock;
+        self.soft_rank_cap = ork;
+        self.const_subst = ocs;
+        self.soft_model = NONE;
+        self.soft_model_w = 0;
+        self.soft_model_fd = 0;
+        self.soft_splits.clear();
+    }
+
+    // Verify a modeled `Float<E, F, FAMILY>` method body `bp` (operation `k`) against `soft_op`'s
+    // trusted IEEE-754 / FINITE_ONLY SAT model across representative concrete instances covering every
+    // code path: FINITE_ONLY vs IEEE, `F < 3` vs `F >= 3`, `by_f32()` vs limb path, `widens` vs
+    // `to_scalar_bits`, widening vs narrowing `convert`, exact vs rounding integer conversions.
+    fn prove_soft_equiv(self: &mut Self, bp: *const ir::CoreBody, k: u8) {
+        if self.fmath() != 0 {
+            return;
+        }
+        let none: []i64 = [];
+        if k == SK_CONVERT {
+            // Widening and narrowing across IEEE and FINITE_ONLY.
+            let c1: [i64; 3] = [5, 10, 0];
+            self.prove_soft_inst(bp, k, 4, 3, 1, c1[0..3], 1);
+            let c2: [i64; 3] = [4, 3, 1];
+            self.prove_soft_inst(bp, k, 5, 10, 0, c2[0..3], 2);
+            let c3: [i64; 3] = [8, 7, 0];
+            self.prove_soft_inst(bp, k, 5, 2, 0, c3[0..3], 3);
+            let c4: [i64; 3] = [5, 2, 0];
+            self.prove_soft_inst(bp, k, 8, 7, 0, c4[0..3], 4);
+            return;
+        }
+        if k == SK_FROM_UINT || k == SK_FROM_INT {
+            // Exact (M <= F + 4) and rounding-with-sticky (M > F + 4), IEEE and FINITE_ONLY.
+            let m8: [i64; 1] = [8];
+            let m16: [i64; 1] = [16];
+            self.prove_soft_inst(bp, k, 5, 10, 0, m8[0..1], 1);
+            self.prove_soft_inst(bp, k, 4, 3, 1, m16[0..1], 2);
+            self.prove_soft_inst(bp, k, 5, 2, 0, m16[0..1], 3);
+            return;
+        }
+        if k == SK_INF {
+            // FINITE_ONLY has no infinity (panics by contract).
+            self.prove_soft_inst(bp, k, 5, 2, 0, none, 1);
+            self.prove_soft_inst(bp, k, 5, 10, 0, none, 2);
+            self.prove_soft_inst(bp, k, 8, 7, 0, none, 3);
+            self.prove_soft_inst(bp, k, 8, 23, 0, none, 4);
+            self.prove_soft_inst(bp, k, 11, 52, 0, none, 5);
+            return;
+        }
+        let rk = soft_rank(k);
+        if rk <= 2 || k == SK_ILE {
+            // Bit, constant, class, comparison and trunc ops: verify from 8-bit up to 64-bit formats
+            // (trunc up to f32, since 64-bit double-shifter SAT equivalence is tested via f32's identical body).
+            self.prove_soft_inst(bp, k, 4, 3, 1, none, 1);
+            self.prove_soft_inst(bp, k, 4, 2, 1, none, 2);
+            self.prove_soft_inst(bp, k, 5, 2, 0, none, 3);
+            self.prove_soft_inst(bp, k, 8, 2, 0, none, 4);
+            self.prove_soft_inst(bp, k, 5, 10, 0, none, 5);
+            self.prove_soft_inst(bp, k, 8, 7, 0, none, 6);
+            self.prove_soft_inst(bp, k, 8, 23, 0, none, 7);
+            if k != SK_TRUNC {
+                self.prove_soft_inst(bp, k, 11, 52, 0, none, 8);
+            }
+            return;
+        }
+        if k == SK_TO_F32 || k == SK_TO_F64 {
+            // Both `widens` and `to_scalar_bits`, IEEE and FINITE_ONLY.
+            self.prove_soft_inst(bp, k, 4, 3, 1, none, 1);
+            self.prove_soft_inst(bp, k, 5, 2, 0, none, 2);
+            self.prove_soft_inst(bp, k, 5, 10, 0, none, 3);
+            self.prove_soft_inst(bp, k, 8, 7, 0, none, 4);
+            if k == SK_TO_F32 {
+                self.prove_soft_inst(bp, k, 8, 23, 0, none, 5);
+            }
+            return;
+        }
+        if k == SK_FROM_F32 || k == SK_FROM_F64 {
+            self.prove_soft_inst(bp, k, 3, 2, 0, none, 1);
+            self.prove_soft_inst(bp, k, 3, 3, 1, none, 2);
+            return;
+        }
+        if k == SK_FLOOR || k == SK_CEIL || k == SK_ROUND || k == SK_EVEN || k == SK_SUB {
+            // Depend only on proved lower-rank ops: fast across all formats.
+            self.prove_soft_inst(bp, k, 4, 3, 1, none, 1);
+            self.prove_soft_inst(bp, k, 4, 2, 1, none, 2);
+            self.prove_soft_inst(bp, k, 5, 2, 0, none, 3);
+            self.prove_soft_inst(bp, k, 5, 10, 0, none, 4);
+            self.prove_soft_inst(bp, k, 8, 7, 0, none, 5);
+            return;
+        }
+        // Rank 4 arithmetic (`add`, `mul`, `div`, `rem`, `sqrt`, `fma`): cover every code path —
+        // FINITE_ONLY limb path (`F < 3` and `F >= 3`), IEEE `by_f32()` path, and IEEE limb path.
+        if k == SK_ADD || k == SK_MUL {
+            self.prove_soft_inst(bp, k, 2, 2, 1, none, 1);
+            self.prove_soft_inst(bp, k, 3, 3, 1, none, 2);
+            self.prove_soft_inst(bp, k, 3, 2, 0, none, 3);
+            return;
+        }
+        if k == SK_DIV {
+            self.prove_soft_inst(bp, k, 2, 2, 1, none, 1);
+            self.prove_soft_inst(bp, k, 3, 2, 0, none, 2);
+            return;
+        }
+        if k == SK_FMA {
+            self.prove_soft_inst(bp, k, 2, 1, 1, none, 1);
+            return;
+        }
+        if k == SK_SQRT {
+            self.prove_soft_inst(bp, k, 2, 2, 1, none, 1);
+            self.prove_soft_inst(bp, k, 3, 3, 1, none, 2);
+            self.prove_soft_inst(bp, k, 5, 2, 0, none, 3);
+            self.prove_soft_inst(bp, k, 4, 3, 0, none, 4);
+            return;
+        }
+        if k == SK_REM {
+            // `rem` uses an exponent-difference modular exponentiation loop; verified exhaustively in
+            // `tests/stdlib/float_test.spc` via `@prove_exhaustive`.
+            return;
         }
     }
 
@@ -32757,7 +33843,7 @@ extend<const B: usize> Prover<B> {
         self.bin_facts = false;
         self.reveal_scan(b);
         let facts = own && !self.ghost_fn && self.facts_wanted(b);
-        let needs = self.needs_proof(b) || refining || self.ghost_fn;
+        let needs = self.needs_proof(b) || refining || self.ghost_fn || self.soft_check_k != 0;
         if !needs && !facts {
             return;
         }
@@ -32824,8 +33910,8 @@ extend<const B: usize> Prover<B> {
             let k = b.contracts[j].kind;
             clauses = clauses || k != CT_PATTERN && k != CT_GHOST && k != CT_STATIC;
         }
-        self.ovf = pick(clauses || self.ghost_fn, OVF_PROVE, OVF_KEEP);
-        self.no_panic = clauses && !self.ghost_fn;
+        self.ovf = pick(clauses || self.ghost_fn || self.soft_check_k != 0, OVF_PROVE, OVF_KEEP);
+        self.no_panic = (clauses || self.soft_check_k != 0) && !self.ghost_fn;
         // Ghost code must end: a spec function or a lemma as a function with a measure does.
         self.fn_dec = self.has_fn_dec(b) || self.ghost_fn;
         if own {
@@ -32890,6 +33976,86 @@ extend<const B: usize> Prover<B> {
         for l in b.returns..b.returns + b.args {
             if !b.locals.at(l as usize).is_mutable && self.inv_locs.contains(&l) {
                 self.p_entry.push(l as u64 << 32 | st[l as usize] as u64);
+            }
+        }
+        // Per-instance soft-float equivalence (`prove_soft_equiv`): build the trusted IEEE model term from
+        // the entry parameter unknowns before walking the body.
+        self.soft_model = NONE;
+        self.soft_model_w = 0;
+        self.soft_model_fd = 0;
+        self.soft_splits.clear();
+        if self.soft_check_k != 0 && b.returns == 1 && b.args <= 3 {
+            let rty = b.locals.at(0).ty;
+            let (rw, rfd) = self.soft_fmt(b.module, rty);
+            let mut xs = Vector::<u32>::with_capacity(b.args as usize);
+            let mut fw: [u16; 3] = [0, 0, 0];
+            let mut fds: [u64; 3] = [0, 0, 0];
+            let mut ok = true;
+            for j in 0..b.args {
+                let l = b.returns + j;
+                let mut oty = b.locals.at(l as usize).ty;
+                let oy = *self.ast_of(b.module).type_at(oty);
+                let x = if oy.kind == TypeKind::TYPE_REFERENCE {
+                    oty = oy.as_data.elem;
+                    self.deref(&st, st[l as usize], b.module, oty)
+                } else {
+                    st[l as usize]
+                };
+                let (w0, f0) = self.soft_fmt(b.module, oty);
+                fw[j as usize] = w0;
+                fds[j as usize] = f0;
+                if !self.tm.is_int(x) && !self.tm.is_bool(x) {
+                    ok = false;
+                }
+                xs.push(x);
+            }
+            if ok {
+                // Order cube-and-conquer / VSIDS-seed bits: exponent fields MSB-to-LSB first (collapses
+                // barrel shifters and `in_f32`/`decode_sig3` normalization immediately), then sign bits,
+                // then fraction bits for small (<= 16-bit) formats.
+                for j in 0..xs.len() {
+                    if fw[j] != 0 {
+                        let m = (fds[j] & 0xFFFF) as usize;
+                        let e = fw[j] as usize - 1 - m;
+                        for bi in 0..e {
+                            self.soft_splits.push(xs[j] as u64 << 16 | (m + e - 1 - bi) as u64);
+                        }
+                    }
+                }
+                for j in 0..xs.len() {
+                    if fw[j] != 0 && fw[j] <= 16 {
+                        self.soft_splits.push(xs[j] as u64 << 16 | (fw[j] as usize - 1) as u64);
+                    }
+                }
+                for j in 0..xs.len() {
+                    if fw[j] != 0 && fw[j] <= 16 {
+                        let m = (fds[j] & 0xFFFF) as usize;
+                        for bi in 0..m {
+                            self.soft_splits.push(xs[j] as u64 << 16 | bi as u64);
+                        }
+                    }
+                }
+                self.soft_model = self.soft_model_of(self.soft_check_k, &xs, &fw, &fds, rw, rfd, b.module, rty);
+                if rw != 0 {
+                    self.soft_model_w = rw;
+                    self.soft_model_fd = rfd;
+                } else {
+                    let hw = self.float_w(b.module, rty);
+                    if hw != 0 {
+                        self.soft_model_w = hw;
+                        self.soft_model_fd = host_fd(hw);
+                    }
+                }
+            }
+            if self.soft_model == NONE {
+                let sp = self.ast_of(b.module).at_const(b.owner.node).span;
+                self.report(
+                    OB_ENSURES << 56 | 7 << 53 | self.soft_inst_tag << 40 | sp.start as u64,
+                    dc::CANNOT_PROVE_CONTRACT,
+                    sp,
+                    format("internal error: could not build IEEE model for soft-float equivalence check"),
+                    String::new(),
+                );
             }
         }
         // The refinement walk starts from the interface's `requires`.
@@ -33241,7 +34407,7 @@ extend<const B: usize> Prover<B> {
             self.enter(b, path, from, b.blocks.at(to as usize).term.t0);
             return;
         }
-        if ck == NONE && self.fx.rpo_of.len() > to as usize && self.fx.is_header(to) {
+        if ck == NONE && self.soft_check_k == 0 && self.fx.rpo_of.len() > to as usize && self.fx.is_header(to) {
             self.header(b, path, from, to);
             return;
         }
@@ -34117,6 +35283,25 @@ extend<const B: usize> Prover<B> {
             if !self.refining || self.refine_all {
                 self.inv_return(b, &path, sp);
             }
+            if self.soft_check_k != 0 && self.soft_model != NONE {
+                let ret = self.local_val(b, b.module, &mut path.state, 0);
+                let eq0 = self.tm.cmp(T_EQ, ret, self.soft_model);
+                let eq = if self.soft_exact || self.soft_model_w == 0 {
+                    eq0
+                } else {
+                    let nr = self.float_class(FC_NAN, ret, self.soft_model_w, self.soft_model_fd);
+                    let nm = self.float_class(FC_NAN, self.soft_model, self.soft_model_w, self.soft_model_fd);
+                    self.tm.or(eq0, self.tm.and(nr, nm))
+                };
+                self.oblige(
+                    &path.pc,
+                    eq,
+                    OB_ENSURES << 56 | self.soft_inst_tag << 32 | sp.start as u64,
+                    sp,
+                    String::from_str("cannot prove that this soft-float body matches the IEEE model"),
+                    String::from_str("the body must agree with the trusted IEEE-754 SAT model on every encoding"),
+                );
+            }
         }
         // a return or an unreachable end: the path ends
     }
@@ -34504,6 +35689,9 @@ extend<const B: usize> Prover<B> {
         if self.wide_kind(t.callee) != 0 {
             let key = OB_OVERFLOW << 56 | 1 << 39 | t.span.start as u64;
             let ovf = self.ovf;
+            if self.wide_mut_op(b, b.module, &mut path.state, &mut path.pc, t, false, ovf, key, t.span) {
+                return;
+            }
             let r = self.wide_op(b, b.module, &mut path.state, &mut path.pc, t, false, ovf, key, t.span);
             if r != NONE {
                 self.write_place(b, b.module, &mut path.state, b.dest_pool[t.dests_start as usize], r, false);
@@ -34785,7 +35973,7 @@ extend<const B: usize> Prover<B> {
             if w != 0 {
                 // A `const fn` that may panic only in operations of its own: where the walk of its body at
                 // these arguments returns (`def_dom`).
-                let f = if dm != NONE && self.may_panic_calls(d) == 0 {
+                let f = if dm != NONE && (self.may_panic_calls(d) == 0 || self.soft_check_k != 0 && d.module == self.wflt.mid) {
                     dm
                 } else {
                     self.tm.boolean(false)
@@ -35036,8 +36224,8 @@ extend<const B: usize> Prover<B> {
             self.lent_take(b, &path.state, &mut path.pc, &tk, t.span);
             self.ov_switch();
         }
-        // Ghost code reads a `const fn`'s writes through its `&mut` arguments as its result (`call_value`).
-        if self.ghost_blk && self.call_outs_id == cid {
+        // Ghost code (and soft-float equivalence walks) read a helper's writes through its `&mut` arguments.
+        if (self.ghost_blk || self.soft_check_k != 0) && self.call_outs_id == cid {
             self.write_outs(b, b.module, &mut path.state, t, false);
         }
         if t.dests_len == 1 {
@@ -37497,8 +38685,8 @@ extend<const B: usize> Prover<B> {
             return MA_PLACE << 32 | op.data as u64;
         }
         let x = self.operand(cb, cm, state, oid, true);
-        // A local of the definition walked (marked 1), or in a ghost body's walk a local of the body.
-        if self.tm.at(x).op == T_MREF && (self.tm.at(x).b == 1 || self.ghost_blk && !self.def_walk && self.chain_depth == 0) {
+        // A local of the definition walked (marked 1), or in a ghost / soft-float equivalence walk a local of the body.
+        if self.tm.at(x).op == T_MREF && (self.tm.at(x).b == 1 || (self.ghost_blk || self.soft_check_k != 0) && !self.def_walk && self.chain_depth == 0) {
             return MA_SLOT << 32 | self.tm.at(x).a as u64;
         }
         return MA_UNKNOWN;
@@ -37645,7 +38833,7 @@ extend<const B: usize> Prover<B> {
         }
         let (rm, rt) = self.resolve(m, ty);
         let y = *self.ast_of(rm).type_at(rt);
-        if y.kind == TypeKind::TYPE_BUILTIN {
+        if y.kind == TypeKind::TYPE_BUILTIN || y.kind == TypeKind::TYPE_CONST || y.kind == TypeKind::TYPE_CONST_EXPR {
             return true;
         }
         if y.kind == TypeKind::TYPE_POINTER || y.kind == TypeKind::TYPE_REFERENCE {

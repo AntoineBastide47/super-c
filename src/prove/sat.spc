@@ -116,6 +116,16 @@ extend Sat {
         return self.level[v as usize];
     }
 
+    // Whether variable `v` was forced at decision level 0.
+    pub(package) const fn root_fixed(self: &Self, v: u32) bool {
+        return self.val[(v << 1) as usize] != V_UNSET && self.level[v as usize] == 0;
+    }
+
+    // Current VSIDS activity of variable `v`.
+    pub(package) const fn activity(self: &Self, v: u32) u64 {
+        return self.act[v as usize];
+    }
+
     // Decide `cnf` within `budget` steps: SAT_MODEL (a model, `holds`), SAT_REFUTED (`proof` derives the
     // empty clause) or SAT_ABORT.
     pub(package) fn solve(self: &mut Self, cnf: &Cnf, budget: u32) u8 {
@@ -124,6 +134,13 @@ extend Sat {
 
     // Decide `cnf` within `budget` steps with root-level failed-literal probing controlled by `do_probe`.
     pub(package) fn solve_in(self: &mut Self, cnf: &Cnf, budget: u32, do_probe: bool) u8 {
+        let empty = Vector::<u32>::new();
+        return self.solve_prior(cnf, budget, do_probe, &empty);
+    }
+
+    // Decide `cnf` within `budget` steps, seeding initial VSIDS activity on `prior` variables in order
+    // so circuit equivalence checks branch on primary input/control bits before internal Tseitin gates.
+    pub(package) fn solve_prior(self: &mut Self, cnf: &Cnf, budget: u32, do_probe: bool, prior: &Vector<u32>) u8 {
         self.reset(cnf.nv);
         let nc = cnf.ends.len();
         self.cstart.reserve(nc);
@@ -159,6 +176,30 @@ extend Sat {
             let pr = self.probe(budget);
             if pr != PROBE_CONT {
                 return pr;
+            }
+        }
+        if prior.len() != 0 {
+            let np = prior.len();
+            for j in 0..np {
+                let v = prior[j];
+                if v == 0 || v >= cnf.nv {
+                    continue;
+                }
+                let vi = v as usize;
+                let w = (np - j) as u64 << 2;
+                if self.act[vi] == 0 {
+                    self.bumped.push(v);
+                }
+                if w > self.act[vi] {
+                    self.act.set(vi, w);
+                }
+                if self.val[(v << 1) as usize] == V_UNSET {
+                    if self.hpos[vi] == NONE {
+                        self.heap_push(v);
+                    } else {
+                        self.heap_up(self.hpos[vi]);
+                    }
+                }
             }
         }
         let mut luby_u: u32 = 1;

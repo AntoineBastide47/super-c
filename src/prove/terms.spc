@@ -103,6 +103,9 @@ pub(package) const T_FKEY: u8 = 48;
 // `b` plus the greatest (`k >> 32` is 1) or least real that rounds to float `a`, rounded once; where that
 // bound does not round to `a` (an odd `a`'s), a tie rounds toward `a` (`Terms::fmid`).
 pub(package) const T_FMID: u8 = 49;
+// Bit-position count of unsigned integer `a` of width `aw`: `k == 0` leading zeros, `k == 1` bit length,
+// `k == 2` trailing zeros. Value in `0..=aw`.
+pub(package) const T_CLZ: u8 = 50;
 pub(package) const FR_ROUND: u16 = 0;
 pub(package) const FR_FLOOR: u16 = 1;
 pub(package) const FR_CEIL: u16 = 2;
@@ -120,7 +123,7 @@ pub(package) const fn float_op(op: u8) bool {
 
 // Whether operation `op` takes one operand.
 pub(package) const fn unary_op(op: u8) bool {
-    return op == T_NEG || op == T_BNOT || op == T_CAST || op == T_REF || op == T_NOT || op == T_VIEW || op == T_DOWN || op == T_TAG || op == T_FSQRT || op == T_ITOF || op == T_FTOI || op == T_FCVT || op == T_FRINT || op == T_FKEY;
+    return op == T_NEG || op == T_BNOT || op == T_CAST || op == T_REF || op == T_NOT || op == T_VIEW || op == T_DOWN || op == T_TAG || op == T_FSQRT || op == T_ITOF || op == T_FTOI || op == T_FCVT || op == T_FRINT || op == T_FKEY || op == T_CLZ;
 }
 
 // The sign bit of a float of width `w`.
@@ -567,7 +570,7 @@ extend<const B: usize> Terms<B> {
             return hit;
         }
         let n = self.ts.len() as u32;
-        let own = t.op >= T_DIV && t.op <= T_CAST || t.op == T_ORD || float_op(t.op) || t.op == T_MUL && self.ts.at(
+        let own = t.op >= T_DIV && t.op <= T_CAST || t.op == T_ORD || t.op == T_CLZ || float_op(t.op) || t.op == T_MUL && self.ts.at(
             t.a as usize,
         ).op != T_INT && self.ts.at(t.b as usize).op != T_INT;
         let under = t.op >= T_ADD && t.op <= T_NEG || t.op >= T_LT && t.op <= T_OR;
@@ -1765,9 +1768,44 @@ extend<const B: usize> Terms<B> {
     // which may lie outside its type (an overflow obligation asks whether it does), an `int` or `nat`
     // one too: its bounds are the products of its operands' ranges, None when one leaves B bits or an
     // operand is such a product or an `int` or `nat`.
+    // Bit-position count of integer `a` (`mode`: 0 leading_zeros, 1 bit_length, 2 trailing_zeros) in
+    // type (`w`, `sg`), constant-folded when `a` is a constant.
+    pub(package) fn clz(self: &mut Self, a: u32, mode: i64, w: u16, sg: bool) u32 {
+        let x = self.ts[a as usize];
+        let aw = x.w as usize;
+        if x.op == T_INT && aw > W_BOOL as usize && !exact_w(x.w) {
+            let mut top: i64 = -1;
+            let mut low: i64 = -1;
+            for i in 0..aw {
+                if x.k.bit(i) {
+                    top = i as i64;
+                    if low < 0 {
+                        low = i as i64;
+                    }
+                }
+            }
+            let res: i64 = if mode == 1 {
+                top + 1
+            } else if mode == 2 {
+                pick(low < 0, aw as i64, low)
+            } else {
+                pick(top < 0, aw as i64, aw as i64 - 1 - top)
+            };
+            return self.int(wide::<B>(res), w, sg);
+        }
+        return self.make(Term::<B> { k: wide::<B>(mode), a: a, b: 0, op: T_CLZ, w: w, sg: sg });
+    }
+
     pub(package) fn bounds(self: &Self, t: u32) Option<(Num<B>, Num<B>)> {
         let x = self.ts[t as usize];
         if x.w <= W_BOOL {
+            return None;
+        }
+        if x.op == T_CLZ {
+            let aw = self.ts[x.a as usize].w;
+            if aw > W_BOOL && !exact_w(aw) {
+                return Some((Num::<B>::zero(), wide::<B>(aw)));
+            }
             return None;
         }
         if x.op == T_ORD {

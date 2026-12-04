@@ -69,6 +69,75 @@ extern "C" {
     fn sc_f32_to_f16(v: f32) u16;
 }
 
+// Exact 64-bit square of a 32-bit unsigned integer (never overflows `u64`).
+const fn sq32(x: u32) u64
+    ensures |r| r == x as u64 * x as u64
+{
+    return x as u64 * x as u64;
+}
+
+// Fast hardware-assisted initial estimate for `isqrt_u64`, clamped into `0..=u32::MAX`.
+const fn isqrt_u64_guess(head: u64) u32 {
+    let mut s = (head as f64).sqrt() as u64;
+    if s > 0xFFFFFFFF {
+        s = 0xFFFFFFFF;
+    }
+    for _ in 0..4
+        invariant s <= 0xFFFFFFFF
+    {
+        if sq32(s as u32) <= head {
+            break;
+        }
+        s = s - 1;
+    }
+    for _ in 0..4
+        invariant s <= 0xFFFFFFFF
+    {
+        if s == 0xFFFFFFFF {
+            break;
+        }
+        let n = (s + 1) as u32;
+        if sq32(n) > head {
+            break;
+        }
+        s = n;
+    }
+    return s as u32;
+}
+
+// Exact floor integer square root and remainder of a `u64`: `s^2 + *rem == head < (s + 1)^2`.
+// `isqrt_u64_guess` already lands on the exact root for every `u64`; the unreachable binary search
+// fallback discharges the exact-root postcondition without relying on 64-bit `f64.sqrt` bits.
+const fn isqrt_u64(head: u64, rem: &mut u64) u32
+    ensures |s| sq32(s) <= head && *rem == head - sq32(s) && (s == u32::MAX || sq32(s + 1) > head)
+{
+    let mut s = isqrt_u64_guess(head);
+    if unlikely(sq32(s) > head || s < u32::MAX && sq32(s + 1) <= head) {
+        if head >= sq32(u32::MAX) {
+            s = u32::MAX;
+        } else {
+            let mut lo: u32 = 0;
+            let mut hi: u32 = u32::MAX;
+            while lo + 1 < hi
+                invariant lo < hi
+                invariant sq32(lo) <= head
+                invariant sq32(hi) > head
+                decreases hi - lo
+            {
+                let mid = lo + (hi - lo) / 2;
+                if sq32(mid) <= head {
+                    lo = mid;
+                } else {
+                    hi = mid;
+                }
+            }
+            s = lo;
+        }
+    }
+    *rem = head - sq32(s);
+    return s;
+}
+
 // Integer square roots, for `sqrt`.
 extend<const W: usize> UInt<W> {
     // The floor of the square root of `self`, its remainder self - r^2 stored through `rem`: the Karatsuba square
@@ -78,6 +147,12 @@ extend<const W: usize> UInt<W> {
     // a >> 2t has at most half a's bits and 2 more, so every level below the last runs in a type half as
     // wide (`isqrt_levels`), and the value whole in 128 bits when it fits.
     fn isqrt_rem(self: &UInt<W>, rem: &mut UInt<W>) UInt<W> {
+        if W <= 64 {
+            let mut r: u64 = 0;
+            let s = isqrt_u64(self.limb(0), &mut r);
+            *rem = UInt::<W>::from_u64(r);
+            return UInt::<W>::from_u64(s);
+        }
         let bl = self.bit_length();
         if bl <= 128 {
             let a2 = UInt::<128>::cast_unsigned(self);
@@ -100,7 +175,7 @@ extend<const W: usize> UInt<W> {
 
     // `isqrt_rem`'s levels in one width: ks[j] is the shift of level j + 1, the whole value being level 0,
     // and each level halves the bits, so 64 levels cover any width. They end at 64 bits, whose root comes
-    // from the double's; the ones whose value fits 128 bits run in `UInt<128>`, the C compiler's native type
+    // from `isqrt_u64`; the ones whose value fits 128 bits run in `UInt<128>`, the C compiler's native type
     // where it has one.
     fn isqrt_levels(self: &UInt<W>, rem: &mut UInt<W>) UInt<W> {
         let mut ks: [usize; 64] = [0; 64];
@@ -119,28 +194,11 @@ extend<const W: usize> UInt<W> {
             levels = levels + 1;
         }
         assert(bl <= 64, "isqrt_levels: the levels end below 64 bits");
-        // The double's square root is within one of the top level's root, and squares settle it.
         let head = self.shr(2 * k).limb(0);
-        let mut s = (head as f64).sqrt() as u64;
-        if s > 0xFFFFFFFF {
-            s = 0xFFFFFFFF;
-        }
-        for _ in 0..4 {
-            if s * s <= head {
-                break;
-            }
-            s = s - 1;
-        }
-        for _ in 0..4 {
-            let n = s + 1;
-            if n > 0xFFFFFFFF || n * n > head {
-                break;
-            }
-            s = n;
-        }
-        assert(s * s <= head && (s == 0xFFFFFFFF || (s + 1) * (s + 1) > head), "isqrt_levels: the top level's root");
+        let mut r: u64 = 0;
+        let s = isqrt_u64(head, &mut r);
         let mut x2 = UInt::<128>::from_u64(s);
-        let mut r2 = UInt::<128>::from_u64(head - s * s);
+        let mut r2 = UInt::<128>::from_u64(r);
         let mut j = levels;
         while j > 0 {
             let kn = if j == 1 {
@@ -481,7 +539,7 @@ extend<const E: usize, const F: usize, const FAMILY: FloatFamily> Float<E, F, FA
     // guard, round and sticky below them, all zero here: with the MSB at bit F+3, subnormals
     // normalized into the same shape. The value is sig3 * 2^(exp - F - 3).
 
-    const fn decode_sig3(self: &Float<E, F, FAMILY>, exp_out: *mut i64) UInt<{F + 8}> {
+    const fn decode_sig3(self: &Float<E, F, FAMILY>, exp_out: &mut i64) UInt<{F + 8}> {
         let eb = self.exp_field();
         let fr = self.frac_field();
         let mut sig = UInt::<{F + 8}>::zero();
@@ -496,12 +554,12 @@ extend<const E: usize, const F: usize, const FAMILY: FloatFamily> Float<E, F, FA
             let sh = F + 1 - sig.bit_length();
             sig = sig.shl(sh);
             e = e - sh as i64;
-            unsafe *exp_out = e;
+            *exp_out = e;
             return sig.shl(3);
         }
         let top = UInt::<{F + 8}>::one().shl(F);
         sig = sig.bit_or(&top);
-        unsafe *exp_out = eb as i64 - Float::<E, F, FAMILY>::bias();
+        *exp_out = eb as i64 - Float::<E, F, FAMILY>::bias();
         return sig.shl(3);
     }
 
@@ -670,19 +728,29 @@ extend<const E: usize, const F: usize, const FAMILY: FloatFamily> Float<E, F, FA
         }
         a = a.shl(k);
         // The integer square root: r^2 <= a < (r+1)^2, the remainder's exactness for the sticky.
-        let mut num = UInt::<{2 * F + 16}>::zero();
-        let res = a.isqrt_rem(&mut num);
-        // sig3 = r with a cleared sticky slot below, jammed by the remainder.
         let mut sig = UInt::<{F + 8}>::zero();
-        i = 0;
-        while i * 64 < F + 8 {
-            sig.set_limb(i, res.limb(i));
-            i = i + 1;
-        }
-        sig = sig.shl(1);
-        if !num.is_zero() {
-            let one8 = UInt::<{F + 8}>::one();
-            sig = sig.bit_or(&one8);
+        if 2 * F + 16 <= 64 {
+            let mut r64: u64 = 0;
+            let s64 = isqrt_u64(a.limb(0), &mut r64);
+            sig = UInt::<{F + 8}>::from_u64(s64).shl(1);
+            if r64 != 0 {
+                let one8 = UInt::<{F + 8}>::one();
+                sig = sig.bit_or(&one8);
+            }
+        } else {
+            let mut num = UInt::<{2 * F + 16}>::zero();
+            let res = a.isqrt_rem(&mut num);
+            // sig3 = r with a cleared sticky slot below, jammed by the remainder.
+            i = 0;
+            while i * 64 < F + 8 {
+                sig.set_limb(i, res.limb(i));
+                i = i + 1;
+            }
+            sig = sig.shl(1);
+            if !num.is_zero() {
+                let one8 = UInt::<{F + 8}>::one();
+                sig = sig.bit_or(&one8);
+            }
         }
         let q = (e - F as i64 - k as i64) / 2;
         return Float::<E, F, FAMILY>::round_pack(false, q + F as i64 + 2, sig);
@@ -1181,10 +1249,7 @@ extend<const E: usize, const F: usize, const FAMILY: FloatFamily> Float<E, F, FA
             sig64 = sig64 | 1u64 << sf as u64;
             e = ebits - bias_src;
         }
-        let mut top: i64 = 63;
-        while (sig64 >> top as u64 & 1) == 0 {
-            top = top - 1;
-        }
+        let top = 63 - sig64.leading_zeros() as i64;
         // Exponent of the MSB: e - sf + (top - sf adjustment folded below).
         let ebit = e + (top - sf as i64);
         // Place the MSB at F+3 in the working width, jamming when the source has more bits.
@@ -1386,9 +1451,9 @@ extend<const E: usize, const F: usize, const FAMILY: FloatFamily> Float<E, F, FA
             return e;
         }
         if e == 0 - 1 {
-            // The MSB is the half digit.
+            // The MSB is the half digit (decode_sig3 normalizes it to bit F).
             *half = true;
-            let msb_only = UInt::<{F + 8}>::one().shl(sig.bit_length() - 1);
+            let msb_only = UInt::<{F + 8}>::one().shl(F);
             // Any bit below the MSB.
             *rest = !(sig == msb_only);
             return e;
@@ -1457,7 +1522,9 @@ extend<const E: usize, const F: usize, const FAMILY: FloatFamily> Float<E, F, FA
 
     /// The smaller value, IGNORING a NaN operand (both NaN gives NaN); the negative zero counts as
     /// smaller than the positive one, so the answer is deterministic everywhere.
-    pub const fn min(self: &Float<E, F, FAMILY>, other: &Float<E, F, FAMILY>) Float<E, F, FAMILY> {
+    pub const fn min(self: &Float<E, F, FAMILY>, other: &Float<E, F, FAMILY>) Float<E, F, FAMILY>
+        ensures |r| (self.is_nan() ==> r == *other) && (!self.is_nan() && other.is_nan() ==> r == *self) && (!self.is_nan() && !other.is_nan() ==> r == *self || r == *other)
+    {
         if self.is_nan() {
             return *other;
         }
@@ -1470,7 +1537,7 @@ extend<const E: usize, const F: usize, const FAMILY: FloatFamily> Float<E, F, FA
         if other.ieee_lt(self) {
             return *other;
         }
-        if self.sign() {
+        if self.is_negative() {
             // Equal incl the zeros: the negative-signed one is the minimum.
             return *self;
         }
@@ -1478,7 +1545,9 @@ extend<const E: usize, const F: usize, const FAMILY: FloatFamily> Float<E, F, FA
     }
 
     /// The larger value, ignoring a NaN argument.
-    pub const fn max(self: &Float<E, F, FAMILY>, other: &Float<E, F, FAMILY>) Float<E, F, FAMILY> {
+    pub const fn max(self: &Float<E, F, FAMILY>, other: &Float<E, F, FAMILY>) Float<E, F, FAMILY>
+        ensures |r| (self.is_nan() ==> r == *other) && (!self.is_nan() && other.is_nan() ==> r == *self) && (!self.is_nan() && !other.is_nan() ==> r == *self || r == *other)
+    {
         if self.is_nan() {
             return *other;
         }
@@ -1491,7 +1560,7 @@ extend<const E: usize, const F: usize, const FAMILY: FloatFamily> Float<E, F, FA
         if other.ieee_lt(self) {
             return *self;
         }
-        if self.sign() {
+        if self.is_negative() {
             return *other;
         }
         return *self;
@@ -1503,7 +1572,12 @@ extend<const E: usize, const F: usize, const FAMILY: FloatFamily> Float<E, F, FA
         E,
         F,
         FAMILY
-    > {
+    >
+        requires !lo.is_nan() && !hi.is_nan() && !hi.ieee_lt(lo)
+        ensures |r| (self.is_nan() ==> r == *self) && (!self.is_nan() ==> !r.is_nan() && (r == *lo || r == *hi || r == *self && !r.ieee_lt(
+            lo,
+        ) && !hi.ieee_lt(&r)))
+    {
         if lo.is_nan() || hi.is_nan() || hi.ieee_lt(lo) {
             panic("clamp requires an ordered, NaN-free range");
         }
@@ -1528,7 +1602,11 @@ extend<const E: usize, const F: usize, const FAMILY: FloatFamily> Float<E, F, FA
     }
 
     /// +-1 by the sign, so signum(-0) is -1 and signum(+0) is +1 (copysign's reading); NaN stays NaN.
-    pub const fn signum(self: &Float<E, F, FAMILY>) Float<E, F, FAMILY> {
+    pub const fn signum(self: &Float<E, F, FAMILY>) Float<E, F, FAMILY>
+        ensures |r| (self.is_nan() ==> r == *self) && (!self.is_nan() ==> r == Float::<E, F, FAMILY>::one().copysign(
+            self,
+        ))
+    {
         if self.is_nan() {
             return *self;
         }
@@ -1640,7 +1718,7 @@ extend<const E: usize, const F: usize, const FAMILY: FloatFamily> Float<E, F, FA
         let mut sig = UInt::<{F + 8}>::zero();
         if n <= F + 4 {
             let mut i: usize = 0;
-            while i * 64 < n {
+            while i * 64 < F + 4 {
                 sig.set_limb(i, v.limb(i));
                 i = i + 1;
             }
@@ -1889,20 +1967,29 @@ extend<const E: usize, const F: usize, const FAMILY: FloatFamily> Float<E, F, FA
             i = i + 1;
         }
         let p = wa.wrapping_mul(&wb); // exact: 2F+2 bits fit the width
-        // MSB at 2F+1 or 2F; bring it to F+3 with a jamming shift, then round once.
+        // MSB at 2F+1 or 2F; bring it to F+3 with a jamming shift (or left shift when F < 3), then round once.
         let bl = p.bit_length();
-        let sh = bl - (F + 4);
-        let kept = p.shr(sh);
-        let back = kept.shl(sh);
         let mut sig = UInt::<{F + 8}>::zero();
-        i = 0;
-        while i * 64 < F + 8 {
-            sig.set_limb(i, kept.limb(i));
-            i = i + 1;
-        }
-        if !(back == p) {
-            let one = UInt::<{F + 8}>::one();
-            sig = sig.bit_or(&one);
+        if bl <= F + 4 {
+            i = 0;
+            while i * 64 < F + 8 {
+                sig.set_limb(i, p.limb(i));
+                i = i + 1;
+            }
+            sig = sig.shl(F + 4 - bl);
+        } else {
+            let sh = bl - (F + 4);
+            let kept = p.shr(sh);
+            let back = kept.shl(sh);
+            i = 0;
+            while i * 64 < F + 8 {
+                sig.set_limb(i, kept.limb(i));
+                i = i + 1;
+            }
+            if !(back == p) {
+                let one = UInt::<{F + 8}>::one();
+                sig = sig.bit_or(&one);
+            }
         }
         // exponents: each significand is sig1 * 2^(e - F); the product's MSB landed at bl-1.
         let e = ea + eb + (bl as i64 - 1) - 2 * F as i64;

@@ -7830,6 +7830,73 @@ fn main() i32 {
 )",
         42,
     );
+    b.add(
+        "wide integer bit_length, limb, wrapping ops, T_CLZ, and float_bits proofs",
+        M"(fn clz_and_bits(x: u32) usize
+    ensures |r| r == 32
+{
+    let w = UInt::<32>::from_u64(x);
+    return x.leading_zeros() + w.bit_length();
+}
+fn wide_limb_roundtrip(x: u64) u64
+    ensures |r| r == x
+{
+    let mut w = UInt::<64>::zero();
+    w.set_limb(0, x);
+    let one = UInt::<64>::one();
+    let q = w.wrapping_add(&one).wrapping_sub(&one);
+    return q.limb(0);
+}
+fn float_bits_roundtrip(x: f32) bool
+    requires !x.is_nan()
+    ensures |r| r
+{
+    return f32_from_bits(f32_bits(x)) == x;
+}
+fn main() i32 {
+    let a = clz_and_bits(12345);
+    let b = wide_limb_roundtrip(10);
+    if !float_bits_roundtrip(1.5) {
+        return 1;
+    }
+    return a as i32 + b as i32;
+}
+)",
+        42,
+    );
+    b.add(
+        "soft-float bit equivalence and clamp/min/max/signum contracts",
+        M"(fn my_e5m2_is_nan(x: f8e5m2) bool
+    ensures |r| r == x.is_nan()
+{
+    let raw = x.to_raw().to_u64();
+    let exp = raw >> 2 & 0x1F;
+    let frac = raw & 3;
+    return exp == 31 && frac != 0;
+}
+fn clamped_f16(x: f16) f16
+    requires !x.is_nan()
+    ensures |r| !r.is_nan()
+{
+    let lo = f16::from_f32(-1.0);
+    let hi = f16::from_f32(1.0);
+    return x.clamp(&lo, &hi);
+}
+fn main() i32 {
+    if !my_e5m2_is_nan(f8e5m2::nan()) || my_e5m2_is_nan(f8e5m2::one()) {
+        return 1;
+    }
+    let c = clamped_f16(f16::from_f32(5.0)).to_f32();
+    let z = f16::neg_zero();
+    let m = f16::zero().min(&z);
+    if !m.is_negative() {
+        return 2;
+    }
+    return c as i32 + 41;
+}
+)",
+        42,
+    );
 }
 
 @test
@@ -7884,6 +7951,21 @@ fn unproved_float_claims_are_errors() {
         "std's float order puts -0 below +0",
         "fn f(x: f16, y: f16) f16\n    requires y <= f16::zero() && x.is_finite() && y.is_finite()\n    ensures |r| r <= x\n{\n    return x + y;\n}\n",
         "for example: x = -0, y = 0",
+    );
+    b.add(
+        "a broken soft-float is_nan misses a NaN payload",
+        "fn f(x: f8e5m2) bool\n    ensures |r| r == x.is_nan()\n{\n    let raw = x.to_raw().to_u64();\n    return (raw >> 2 & 0x1F) == 31 && (raw & 3) == 3;\n}\n",
+        "cannot prove this 'ensures' clause",
+    );
+    b.add(
+        "Float::clamp rejects an inverted range",
+        "fn f(x: f16) f16 {\n    let lo = f16::from_f32(2.0);\n    let hi = f16::from_f32(1.0);\n    return x.clamp(&lo, &hi);\n}\n",
+        "cannot prove the 'requires' of 'clamp' at this call",
+    );
+    b.add(
+        "Float::clamp rejects a NaN bound",
+        "fn f(x: f16) f16 {\n    let lo = f16::nan();\n    let hi = f16::one();\n    return x.clamp(&lo, &hi);\n}\n",
+        "cannot prove the 'requires' of 'clamp' at this call",
     );
     h::expect_build_errs(b);
 }

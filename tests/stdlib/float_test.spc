@@ -372,16 +372,6 @@ fn finite_only_family_is_e4m3fn() {
     // The family is part of the TYPE: same bit budget, different meaning of the top encodings
     // The IEEE sibling overflows to infinity.
     assert(f8e5m2::from_f64(1.0e9).is_infinite());
-    // Round-trip of every representable value through f64 is exact.
-    let mut i: u64 = 0;
-    while i < 256 {
-        let v = f8e4m3fn::from_raw(UInt::<8>::from_u64(i));
-        if !v.is_nan() {
-            let back = f8e4m3fn::from_f64(v.to_f64());
-            assert_eq(back.to_raw().to_u64(), i);
-        }
-        i = i + 1;
-    }
 }
 
 // Classification, IEEE comparison semantics, and the total order behind `<`.
@@ -933,4 +923,130 @@ fn binary16_code_lowers_without_the_conversions() {
     );
     let r = p.compile_flags_env("--target=linux --arch=x86_64", "main.spc", "SC_LIR=1");
     assert(r.ok() && !r.out_has("refused"), "the f16 and f128 bodies lower");
+}
+
+// Regression test for limb-path multiplication when `F < 3` and `!by_f32()`: the raw product's bit
+// length can be <= F + 4 (e.g. `1.0 * 1.0` for `F = 2` has `bl = 5 <= 6`), so it must shift left
+// into GRS position instead of underflowing `bl - (F + 4)`.
+@test
+fn narrow_mantissa_limb_mul_is_correctly_rounded() {
+    for a in 0u64..128 {
+        let fa = Float::<4, 2, {FloatFamily::FF_FINITE_ONLY}>::from_raw(UInt::<7>::from_u64(a));
+        for b in 0u64..128 {
+            let fb = Float::<4, 2, {FloatFamily::FF_FINITE_ONLY}>::from_raw(UInt::<7>::from_u64(b));
+            let got = fa * fb;
+            let want = Float::<4, 2, {FloatFamily::FF_FINITE_ONLY}>::from_f64(fa.to_f64() * fb.to_f64());
+            if got.is_nan() {
+                assert(want.is_nan());
+            } else {
+                assert_eq(got.to_raw().to_u64(), want.to_raw().to_u64());
+            }
+        }
+    }
+    for a in 0u64..64 {
+        let fa = Float::<4, 1, {FloatFamily::FF_FINITE_ONLY}>::from_raw(UInt::<6>::from_u64(a));
+        for b in 0u64..64 {
+            let fb = Float::<4, 1, {FloatFamily::FF_FINITE_ONLY}>::from_raw(UInt::<6>::from_u64(b));
+            let got = fa * fb;
+            let want = Float::<4, 1, {FloatFamily::FF_FINITE_ONLY}>::from_f64(fa.to_f64() * fb.to_f64());
+            if got.is_nan() {
+                assert(want.is_nan());
+            } else {
+                assert_eq(got.to_raw().to_u64(), want.to_raw().to_u64());
+            }
+        }
+    }
+    // IEEE limb path (`E > 7` skips `by_f32()`), with `F = 2` and `F = 1`.
+    let vals: [f64; 9] = [0.0, -0.0, 1.0, -1.0, 1.5, 0.25, 1.0e-38, 1.0e38, 1.0 / 0.0];
+    for i in 0..9 {
+        let xa = unsafe vals[i];
+        let a2 = Float::<8, 2>::from_f64(xa);
+        let a1 = Float::<8, 1>::from_f64(xa);
+        for j in 0..9 {
+            let xb = unsafe vals[j];
+            let b2 = Float::<8, 2>::from_f64(xb);
+            let got2 = a2 * b2;
+            let want2 = Float::<8, 2>::from_f64(a2.to_f64() * b2.to_f64());
+            assert(got2.is_nan() && want2.is_nan() || got2 == want2);
+            let b1 = Float::<8, 1>::from_f64(xb);
+            let got1 = a1 * b1;
+            let want1 = Float::<8, 1>::from_f64(a1.to_f64() * b1.to_f64());
+            assert(got1.is_nan() && want1.is_nan() || got1 == want1);
+        }
+    }
+}
+
+// Machine-checked soft-float laws (proved by SAT over all encodings, zero runtime cost).
+lemma f8e4m3fn_laws(x: f8e4m3fn, y: f8e4m3fn)
+    ensures !x.is_infinite()
+    ensures !x.is_nan() ==> f8e4m3fn::from_f64(x.to_f64()) == x
+    ensures x.is_finite() && y.is_finite() ==> (x + y).is_finite() && (x * y).is_finite()
+    ensures x.is_finite() && !x.is_zero() ==> (x / f8e4m3fn::zero()).is_nan()
+{}
+
+lemma narrow_roundtrip_laws(a: f8e5m2, b: f16, c: bf16)
+    ensures !a.is_nan() ==> f8e5m2::from_f32(a.to_f32()) == a
+    ensures !b.is_nan() ==> f16::from_f32(b.to_f32()) == b
+    ensures !c.is_nan() ==> bf16::from_f32(c.to_f32()) == c
+{}
+
+lemma f16_order_and_nan_laws(x: f16, y: f16)
+    ensures f16::neg_zero() < f16::zero()
+    ensures (f16::nan() + x).is_nan()
+    ensures x.is_finite() ==> !(x - x).is_negative()
+    ensures x.is_finite() && y.is_finite() && x.ieee_lt(&y) ==> x < y
+{
+    let nz = f16::neg_zero();
+    assert(f16::zero().ieee_eq(&nz) && !f16::zero().ieee_lt(&nz));
+}
+
+lemma clamp_min_max_signum_laws(x: f16, lo: f16, hi: f16)
+    requires !lo.is_nan() && !hi.is_nan() && !hi.ieee_lt(&lo)
+    ensures x.is_nan() ==> x.clamp(&lo, &hi) == x
+    ensures !x.is_nan() ==> !x.clamp(&lo, &hi).is_nan()
+    ensures x.is_nan() ==> x.min(&lo) == lo && x.max(&hi) == hi
+    ensures x.is_nan() ==> x.signum() == x
+{}
+
+// Exhaustive compile-time checks of unmodeled `const fn` surface (`to_parts`/`from_parts`, `classify`, `ulp`)
+// across all 256 encodings of `f8e4m3fn` and `f8e5m2`.
+@prove_exhaustive
+const fn f8e4m3fn_parts_classify_ulp(raw: u8) bool
+    ensures |ok| ok
+{
+    let x = f8e4m3fn::from_raw(UInt::<8>::from_u64(raw));
+    let (sg, eb, fr) = x.to_parts();
+    let back = f8e4m3fn::from_parts(sg, eb, &fr);
+    let c = x.classify();
+    let u = x.ulp();
+    let mut ok = back == x && c == FpClass::FP_NAN == x.is_nan() && c == FpClass::FP_ZERO == x.is_zero() && c != FpClass::FP_INFINITE;
+    if x.is_nan() {
+        ok = ok && u.is_nan();
+    }
+    if x.is_zero() {
+        ok = ok && u == f8e4m3fn::min_positive();
+    }
+    return ok;
+}
+
+@prove_exhaustive
+const fn f8e5m2_parts_classify_ulp(raw: u8) bool
+    ensures |ok| ok
+{
+    let x = f8e5m2::from_raw(UInt::<8>::from_u64(raw));
+    let (sg, eb, fr) = x.to_parts();
+    let back = f8e5m2::from_parts(sg, eb, &fr);
+    let c = x.classify();
+    let u = x.ulp();
+    let mut ok = back == x && c == FpClass::FP_NAN == x.is_nan() && c == FpClass::FP_INFINITE == x.is_infinite() && c == FpClass::FP_ZERO == x.is_zero();
+    if x.is_nan() {
+        ok = ok && u.is_nan();
+    }
+    if x.is_infinite() {
+        ok = ok && u == f8e5m2::infinity(false);
+    }
+    if x.is_zero() {
+        ok = ok && u == f8e5m2::min_positive();
+    }
+    return ok;
 }

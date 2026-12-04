@@ -384,7 +384,7 @@ extend<const B: usize> Blaster<B> {
         if op == T_DIV || op == T_REM || op == T_BAND || op == T_BOR || op == T_BXOR {
             return false;
         }
-        if op == T_SHL || op == T_SHR || op == T_BNOT || op == T_CAST || op == T_ORD || float_op(op) {
+        if op == T_SHL || op == T_SHR || op == T_BNOT || op == T_CAST || op == T_ORD || op == T_CLZ || float_op(op) {
             return false;
         }
         return true;
@@ -1074,6 +1074,9 @@ extend<const B: usize> Blaster<B> {
         } else if x.op == T_ITOF {
             let n = self.nat_of(tm, x.a);
             self.need(x.a, n);
+        } else if x.op == T_CLZ {
+            let wa = tm.at(x.a).w as u32;
+            self.need(x.a, wa);
         } else if float_op(x.op) {
             let wa = tm.at(x.a).w as u32;
             self.need(x.a, wa);
@@ -1156,6 +1159,13 @@ extend<const B: usize> Blaster<B> {
                 2
             } else if x.op == T_SHR && x.sg {
                 a.max(w)
+            } else if x.op == T_CLZ {
+                let aw = tm.at(x.a).w as u32;
+                let mut bw: u32 = 1;
+                while bw < 16 && 1u32 << bw <= aw {
+                    bw += 1;
+                }
+                bw + 1
             } else if x.op == T_ORD {
                 2
             } else {
@@ -1274,6 +1284,40 @@ extend<const B: usize> Blaster<B> {
             self.shift(tm, &x, &mut r);
         } else if x.op == T_DIV || x.op == T_REM {
             self.divide(tm, &x, &mut r);
+        } else if x.op == T_CLZ {
+            let aw = tm.at(x.a).w as usize;
+            let mode = x.k.to_i64();
+            self.get(tm, x.a, aw as u32, &mut p);
+            let mut bw: usize = 1;
+            while bw < 16 && 1usize << bw <= aw {
+                bw += 1;
+            }
+            let mut acc = Vector::<u32>::new();
+            Blaster::<B>::kbits(pick(mode == 1, 0i64, aw as i64), bw as u32, &mut acc);
+            let mut kv = Vector::<u32>::new();
+            let mut nxt = Vector::<u32>::new();
+            if mode == 2 {
+                let mut i = aw;
+                while i > 0 {
+                    i -= 1;
+                    Blaster::<B>::kbits(i as i64, bw as u32, &mut kv);
+                    self.mux_vec(p[i], &kv, &acc, &mut nxt);
+                    acc.clear();
+                    acc.extend_copy(&nxt);
+                }
+            } else {
+                for i in 0..aw {
+                    let v = pick(mode == 1, i as i64 + 1, aw as i64 - 1 - i as i64);
+                    Blaster::<B>::kbits(v, bw as u32, &mut kv);
+                    self.mux_vec(p[i], &kv, &acc, &mut nxt);
+                    acc.clear();
+                    acc.extend_copy(&nxt);
+                }
+            }
+            for i in 0..bw {
+                r.push(acc[i]);
+            }
+            r.push(L_FALSE);
         } else if float_op(x.op) {
             self.float_value(tm, &x, &mut r);
             self.keep(t, &r);

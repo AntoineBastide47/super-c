@@ -1257,6 +1257,183 @@ extend<const B: usize> Solver<B> {
     // (`lemma_with`): the theory solvers refute them (`refute`), or, with `bits`, a SAT refutation of
     // their bits does when they hold a bit operation. The refutation gives a lemma, its literals the
     // core of the proof, which the next skeleton excludes. No model: the kernel checks that the skeleton
+    // Prove `hyps => goal` in one monolithic bit-blasted CDCL SAT call, LRAT-verified by the kernel.
+    // On `SAT_ABORT`, splits recursively on preferred bit hints `splits` (`term << 16 | bit`, skipping
+    // bits already fixed at root level) or the highest-activity unassigned bit of a fixed-width leaf,
+    // pushing unit assumptions directly onto the blasted CNF (zero re-blasting, each leaf LRAT-verified).
+    // Returns 1 if proved, 2 if SAT found a counterexample model, 3 if SAT/step budget ran out,
+    // or 0 if `blast_all` declined to encode the formula.
+    pub(package) fn implies_bits(self: &mut Self, tm: &Terms<B>, hyps: &Vector<u32>, goal: u32, splits: &Vector<u64>) u8 {
+        self.model.clear();
+        self.mval.clear();
+        if tm.is_true(goal) {
+            return 1;
+        }
+        for j in 0..hyps.len() {
+            if hyps[j] == goal || tm.is_false(hyps[j]) {
+                return 1;
+            }
+        }
+        if self.steps > self.limit {
+            return 3;
+        }
+        if !self.kn.blast_all(tm, hyps, goal) {
+            return 0;
+        }
+        // Resolve preferred split hints and fixed-width leaf variables once from the blasted CNF.
+        let mut svars = Vector::<u32>::new();
+        let mut lvars = Vector::<u32>::new();
+        let mut bv = Vector::<u32>::new();
+        {
+            let bl = self.kn.bits();
+            for s in 0..splits.len() {
+                let u = (splits[s] >> 16) as u32;
+                let bi = (splits[s] & 0xFFFF) as usize;
+                let xu = tm.at(u);
+                if xu.w == 0 || xu.w == W_INT || xu.w == W_BOOL || bi >= xu.w as usize {
+                    continue;
+                }
+                let mut is_lf = false;
+                for li in 0..bl.leaves.len() {
+                    if bl.leaves[li] == u {
+                        is_lf = true;
+                        break;
+                    }
+                }
+                if !is_lf {
+                    continue;
+                }
+                bl.leaf_bits(u, &mut bv);
+                if bi < bv.len() && bv[bi] != L_TRUE && bv[bi] != L_FALSE {
+                    svars.push(bv[bi] >> 1);
+                }
+            }
+            for j in 0..bl.leaves.len() {
+                let u = bl.leaves[j];
+                let xu = tm.at(u);
+                if xu.w == 0 || xu.w == W_INT || xu.w == W_BOOL || xu.w > 64 {
+                    continue;
+                }
+                bl.leaf_bits(u, &mut bv);
+                let n = bv.len().min(xu.w as usize);
+                for bi in 0..n {
+                    if bv[bi] != L_TRUE && bv[bi] != L_FALSE {
+                        lvars.push(bv[bi] >> 1);
+                    }
+                }
+            }
+        }
+        // Fast path: plain CDCL first so easy obligations pay zero seeding/splitting overhead.
+        let b0 = self.sat_budget(SAT_STEPS);
+        let r0 = self.sat.solve_in(&self.kn.bits().cnf, b0, true);
+        let _ = self.spend(self.sat.steps / SAT_STEP_COST);
+        if r0 == SAT_REFUTED {
+            return pick(self.kn.blast_covered(&self.sat.proof), 1u8, 3u8);
+        }
+        if r0 == SAT_MODEL {
+            self.sat_model();
+            return 2;
+        }
+        if self.steps > self.limit {
+            return 3;
+        }
+        // Second pass: seed primary input / control bit activity so CDCL branches forward from inputs.
+        if svars.len() != 0 {
+            let b1 = self.sat_budget(SAT_STEPS);
+            let r1 = self.sat.solve_prior(&self.kn.bits().cnf, b1, true, &svars);
+            let _ = self.spend(self.sat.steps / SAT_STEP_COST);
+            if r1 == SAT_REFUTED {
+                return pick(self.kn.blast_covered(&self.sat.proof), 1u8, 3u8);
+            }
+            if r1 == SAT_MODEL {
+                self.sat_model();
+                return 2;
+            }
+            if self.steps > self.limit {
+                return 3;
+            }
+        }
+        return self.implies_bits_rec(&svars, &lvars, 0);
+    }
+
+    fn implies_bits_rec(self: &mut Self, svars: &Vector<u32>, lvars: &Vector<u32>, depth: u32) u8 {
+        if self.steps > self.limit {
+            return 3;
+        }
+        let max_depth: u32 = if svars.len() == 0 {
+            4u32
+        } else if svars.len() <= 11 {
+            svars.len() as u32
+        } else {
+            6u32
+        };
+        if depth > 0 {
+            let step_cap = pick(depth >= max_depth, SAT_STEPS, 150000u32);
+            let budget = self.sat_budget(step_cap);
+            let r = self.sat.solve_in(&self.kn.bits().cnf, budget, false);
+            let _ = self.spend(self.sat.steps / SAT_STEP_COST);
+            if r == SAT_REFUTED {
+                return pick(self.kn.blast_covered(&self.sat.proof), 1u8, 3u8);
+            }
+            if r == SAT_MODEL {
+                self.sat_model();
+                return 2;
+            }
+            if depth >= max_depth || self.steps > self.limit {
+                return 3;
+            }
+        }
+        // Pick the first unassigned preferred split variable, else the highest-activity unassigned leaf var.
+        let mut best_v: u32 = 0;
+        for s in 0..svars.len() {
+            let v = svars[s];
+            if !self.sat.root_fixed(v) {
+                best_v = v;
+                break;
+            }
+        }
+        if best_v == 0 {
+            let mut best_act: u64 = 0;
+            for j in 0..lvars.len() {
+                let v = lvars[j];
+                if self.sat.root_fixed(v) {
+                    continue;
+                }
+                let a = self.sat.activity(v);
+                if best_v == 0 || a > best_act {
+                    best_v = v;
+                    best_act = a;
+                }
+            }
+        }
+        if best_v == 0 {
+            // Every candidate bit is already fixed: give this leaf the full step cap before giving up.
+            if depth > 0 && depth < max_depth {
+                let fb = self.sat_budget(SAT_STEPS);
+                let fr = self.sat.solve_in(&self.kn.bits().cnf, fb, false);
+                let _ = self.spend(self.sat.steps / SAT_STEP_COST);
+                if fr == SAT_REFUTED && self.kn.blast_covered(&self.sat.proof) {
+                    return 1;
+                }
+                if fr == SAT_MODEL {
+                    self.sat_model();
+                    return 2;
+                }
+            }
+            return 3;
+        }
+        self.kn.blast_push(best_v << 1 | 1);
+        let r0 = self.implies_bits_rec(svars, lvars, depth + 1);
+        self.kn.blast_pop();
+        if r0 != 1 {
+            return r0;
+        }
+        self.kn.blast_push(best_v << 1);
+        let r1 = self.implies_bits_rec(svars, lvars, depth + 1);
+        self.kn.blast_pop();
+        return r1;
+    }
+
     // and the lemmas have none (LRAT, `Kernel::covered`).
     pub(package) fn implies(self: &mut Self, tm: &Terms<B>, hyps: &Vector<u32>, goal: u32, bits: bool) bool {
         self.model.clear();
@@ -2081,7 +2258,7 @@ extend<const B: usize> Solver<B> {
             if x.op == T_INT || x.op == T_BOOL {
                 continue;
             }
-            let arith = x.op >= T_ADD && x.op <= T_CAST || x.op >= T_LT && x.op <= T_OR || x.op == T_ORD || float_op(
+            let arith = x.op >= T_ADD && x.op <= T_CAST || x.op >= T_LT && x.op <= T_OR || x.op == T_ORD || x.op == T_CLZ || float_op(
                 x.op,
             );
             if !arith {
@@ -2116,8 +2293,8 @@ extend<const B: usize> Solver<B> {
             if x.op == T_INT || x.op == T_BOOL {
                 continue;
             }
-            let unary = x.op == T_NEG || x.op == T_BNOT || x.op == T_CAST || x.op == T_NOT;
-            if x.op >= T_ADD && x.op <= T_CAST || x.op >= T_LT && x.op <= T_OR || x.op == T_ORD {
+            let unary = x.op == T_NEG || x.op == T_BNOT || x.op == T_CAST || x.op == T_NOT || x.op == T_CLZ;
+            if x.op >= T_ADD && x.op <= T_CAST || x.op >= T_LT && x.op <= T_OR || x.op == T_ORD || x.op == T_CLZ {
                 self.queue.push(x.a);
                 if !unary {
                     self.queue.push(x.b);
