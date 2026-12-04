@@ -6444,6 +6444,26 @@ fn ct_object(p: &loader::Package, pk: &mut lir_ir::Package, out: &mut Vector<u8>
 }
 
 /// The render after the lowering (`cemit_package`): the optimization of the finished LIR, each module's
+// Mark every defined Super-C function in a whole-package executable build that is not externally
+// visible (`@export`/`@used`, named section, `extern`, `main`, `_start`, test runner hooks, or in a
+// module with module-level assembly) as `Sym.pkg_internal`.
+fn mark_pkg_internal(pk: &mut lir_ir::Package, sealed: &Vector<bool>) {
+    for s in 0..pk.syms.len() {
+        let y = pk.syms[s];
+        if y.kind != lir_ir::SK_FUNC || y.def == lir_ir::NONE || y.used || y.sect != lir_ir::NONE || y.ext {
+            continue;
+        }
+        if y.unit < sealed.len() as u32 && sealed[y.unit as usize] {
+            continue;
+        }
+        let nm = pk.spell(y.name);
+        if nm == "main" || nm == "_start" || nm.starts_with("__sc_test_") {
+            continue;
+        }
+        pk.syms.index_mut(s).pkg_internal = true;
+    }
+}
+
 /// held record into the next per-TU cache image, the LIR check and dumps, then the render boundary.
 fn lir_stage(p: &mut loader::Package, o: &mut CemitOut) {
     let mut tuc = replace(&mut o.tuc, Option::<tuc::Tuc>::None).unwrap();
@@ -6507,6 +6527,10 @@ fn lir_stage(p: &mut loader::Package, o: &mut CemitOut) {
             if let Some(h) = held.at(m) {
                 lhold::add(pkg, m as u32, h);
             }
+        }
+        let whole_exe = !p.lib_build && p.native && o.refused.len() == 0 && o.skips == 0;
+        if whole_exe {
+            mark_pkg_internal(pkg, &sealed);
         }
         // The training runs' counts (`SC_PROFILE_USE`, `-fblock-counts`): the functions they never ran
         // are cold, the others hot.
@@ -6582,6 +6606,26 @@ fn lir_stage(p: &mut loader::Package, o: &mut CemitOut) {
                 img_ok = w.finish();
             }
         }
+        // Record exact post-optimization function references emitted by replayed units' objects and
+        // held data before `drop_held` removes them, matching a clean build byte-for-byte.
+        let mut held_ref = Vector::<bool>::new();
+        if whole_exe {
+            held_ref.resize_default(pkg.syms.len());
+            for q in 0..pkg.held.emit_refs.len() {
+                held_ref[pkg.held.emit_refs[q] as usize] = true;
+            }
+            for q in 0..pkg.held.pm_calls.len() {
+                held_ref[pkg.held.pm_calls[q] as usize] = true;
+            }
+            if pkg.held.data != lir_ir::NONE {
+                for d in pkg.held.data as usize..pkg.held.data_end as usize {
+                    let dd = pkg.data[d];
+                    for q in dd.relocs..dd.relocs + dd.nrelocs {
+                        held_ref[pkg.relocs[q as usize].sym as usize] = true;
+                    }
+                }
+            }
+        }
         pkg.drop_held();
         // The dyn tables' methods no dyn call of the program reads, unless code built apart may read them:
         // a library's callers, module-level assembly, or a `dyn` value that crosses a C boundary or loses
@@ -6597,6 +6641,9 @@ fn lir_stage(p: &mut loader::Package, o: &mut CemitOut) {
         };
         if stdlib::getenv("SC_NATIVE_STATS") != null {
             eprint("dyn tables: {} method words cleared\n", cut);
+        }
+        if whole_exe {
+            lopt::internalize_and_prune(pkg, &held_ref, cbe::lir_requested(p));
         }
         // Each body's cold regions to functions of their own, in the cold text (`outline_cold`).
         lopt::outline_cold(pkg);
@@ -6618,6 +6665,9 @@ fn lir_stage(p: &mut loader::Package, o: &mut CemitOut) {
                     lhold::add_defs(pkg, m as u32, tuc::held_of(&tuc, m, nks[m]));
                 }
             }
+            if !p.lib_build && p.native && o.refused.len() == 0 && o.skips == 0 {
+                mark_pkg_internal(pkg, &o.asm_has);
+            }
             lhold::defs(pkg, &want, &mut recs);
             o.lir = Some(l);
         }
@@ -6638,6 +6688,11 @@ fn lir_stage(p: &mut loader::Package, o: &mut CemitOut) {
         o.tuc_path = replace(&mut tuc.path, String::new());
         o.tuc_keys = replace(&mut tuc.keys, Vector::<u64>::new());
         o.tuc_hit = replace(&mut tuc.hit, Vector::<bool>::new());
+    }
+    if !p.lir_opt && !tuc.on && p.ok && o.lir.is_some() && !p.lib_build && p.native && o.refused.len() == 0 && o.skips == 0 {
+        let mut l = replace(&mut o.lir, Option::<Box<lw::Lower>>::None).unwrap();
+        mark_pkg_internal(&mut l.deref_mut().pkg, &o.asm_has);
+        o.lir = Some(l);
     }
     // The constant-time check of the `@constant_time` bodies on the LIR the generators receive, which then
     // holds no secret mark (`lir::ct`).
@@ -13581,7 +13636,7 @@ const fn loop_budgets(p: &loader::Package, opt: i32, cg: u64) lu::Budgets {
 // names are relative to.
 fn nat_base(p: &loader::Package) u64 {
     let mut h = p.build_cfg as u64 << 40 ^ p.features.w[0].wrapping_mul(0x9E3779B97F4A7C15) ^ p.features.w[1];
-    h = h ^ p.build_target as u64 << 8 ^ p.arch as u64 ^ p.pic as u64 << 7;
+    h = h ^ p.build_target as u64 << 8 ^ p.arch as u64 ^ p.pic as u64 << 7 ^ p.lib_build as u64 << 6;
     // The run-time copy levels: the copies of a body the code generator adds (`lir::ir::Package.copy_flags`).
     for k in 0..p.simd_levels.len() {
         let l = p.simd_levels[k];
@@ -17637,6 +17692,8 @@ pub(package) fn run_package(
             );
             if rv.kind == irc::RV_INTRINSIC && irc::is_check(rv.c) {
                 rv.c = irc::proven_twin(rv.c);
+                rv.item.module = irc::CHECK_PROVER;
+            } else if rv.kind == irc::RV_BINARY {
                 rv.item.module = irc::CHECK_PROVER;
             }
         }

@@ -12,6 +12,8 @@ import lir::loops as lu;
 import tests::harness as h;
 import tests::cli_harness as cli;
 import target::table as tgt;
+import target::native as nat;
+import codegen::place as place;
 import std::cpu;
 import std::cpu::detect as detect;
 
@@ -4005,7 +4007,7 @@ b0(v0: ptr):
   v1 = load.i64 v0 align 3
   v2 = load.i64 v0+8 align 3
   v3 = add.i64 v1, v2
-  store v3, v0 align 3
+  store v3, v0 align 3 volatile
   ret v3
 fn @merged
   layout l0 size 16 align 3 [0 i64, 8 i64]
@@ -15439,7 +15441,7 @@ b0(v0: ptr):
   v1 = load.i64 v0 align 3
   v2 = iconst.i64 1
   v3 = add.i64 v1, v2
-  store v3, v0 align 3
+  store v3, v0 align 3 volatile
   v4 = load.i64 v0+16 align 3
   v5 = sub.i64 v3, v4
   ret v5
@@ -18338,7 +18340,7 @@ fn @poke
   sig (l0) -> i32
 b0(v0: ptr):
   v1 = iconst.i32 9
-  store v1, v0+4 align 2
+  store v1, v0+4 align 2 volatile
   v2 = load.i32 v0+4 align 2
   ret v2
 fn @site
@@ -18538,6 +18540,7 @@ sym @s data global
 sym @w data global
 sym @eq40 fn global
 sym @chain fn global
+sym @eqrt fn global
 fn @eq40
   sig (i64) -> i8
 b0(v0: i64):
@@ -18572,13 +18575,22 @@ b3:
   ret v13
 b4:
   ret v7
+fn @eqrt
+  sig (ptr, ptr) -> i8
+b0(v0: ptr, v1: ptr):
+  v2 = iconst.i64 40
+  v3 = iconst.i32 0
+  v4 = call.i32 @memcmp(v0, v1, v2) : (ptr, ptr, i64) -> i32
+  v5 = icmp.eq v4, v3
+  ret v5
 data @s size 64 align 0 ro bytes 68656c6c6f68656c6c6f68656c6c6f68656c6c6f68656c6c6f68656c6c6f68656c6c6f68656c6c6f000000000000000000000000000000000000000000000000
 data @w size 80 align 0 bytes 68656c6c6f68656c6c6f68656c6c6f68656c6c6f68656c6c6f68656c6c6f68656c6c6f68656c6c6f00000000000000000000000000000000000000000000000000000000000000000000000000000000
 )";
 
 // An equality `memcmp` of up to 64 bytes expands: in 8-byte pairs, or where the target computes 16-byte
-// vectors and chains no conditional comparisons, in 16-byte pairs (the last overlapping), its read-only
-// side constants; a count the branches up the chain of blocks into the call settle (each length tested
+// vectors, in 16-byte pairs (the last overlapping), its read-only side constants; with conditional
+// comparisons (`Package.ccmp`) only a `memcmp` with a read-only side takes vectors, two loaded sides stay
+// in 8-byte pairs. A count the branches up the chain of blocks into the call settle (each length tested
 // against 40, then against each other, which folds) counts too. A `memcmp` the package defines (wasm32's C
 // library) expands as the C library's does.
 @test
@@ -18596,6 +18608,13 @@ fn equalities_of_up_to_64_bytes_expand() {
         ),
         v.as_str(),
     );
+    let vr = text_of(&va, "eqrt");
+    assert(!vr.contains("call") && count_of(&vr, "load.v16i8") == 6, vr.as_str());
+    let (_cb, ca) = optimized_target(WIDE_EQ, 16, true);
+    let cv = text_of(&ca, "eq40");
+    assert(!cv.contains("call") && count_of(&cv, "load.v16i8") == 3 && count_of(&cv, "wconst.v16i8") == 3, cv.as_str());
+    let cr = text_of(&ca, "eqrt");
+    assert(!cr.contains("call") && !cr.contains("v16i8") && count_of(&cr, "load.i64") == 10, cr.as_str());
     let (_db, da) = optimized_target(
         M"(lir ptr 8
 sym @memcmp fn global
@@ -18623,6 +18642,7 @@ b0(v0: ptr, v1: ptr):
         let o: []u64 = [q];
         same_result(&b, &a, "eq40", o, 1 - q);
         same_result(&b, &va, "eq40", o, 1 - q);
+        same_result(&b, &ca, "eq40", o, 1 - q);
         let ch: []u64 = [40, 40, q];
         same_result(&b, &a, "chain", ch, 1 - q);
     }
@@ -22695,4 +22715,2944 @@ b0:
     assert_eq(r1.kind, leval::EV_OK);
     assert_eq(r0.value, 60040u64);
     assert_eq(r1.value, r0.value);
+}
+
+// Non-leaking stack slots passed as two consecutive by-value aggregate arguments drop both copies
+// (even when the second copy's store bumps the memory state), while a call that also receives a
+// writable pointer to the same slot keeps its copy.
+@test
+fn private_slot_multi_arg_by_value_copies_drop_both_copies() {
+    let lir = M"(lir ptr 8
+sym @fill fn global noinline
+sym @sum2 fn global noinline
+sym @mut_and_read fn global noinline
+sym @both_drop fn global
+sym @alias_keeps fn global
+fn @fill
+  sig (ptr, i64) -> void
+b0(v0: ptr, v1: i64):
+  store v1, v0 align 3
+  v2 = iconst.i64 1
+  v3 = add.i64 v1, v2
+  store v3, v0+64 align 3
+  ret
+fn @sum2
+  layout l0 size 72 align 3 [0 i64, 64 i64]
+  sig (l0, l0) -> i64
+b0(v0: ptr, v1: ptr):
+  v2 = load.i64 v0 align 3
+  v3 = load.i64 v0+64 align 3
+  v4 = load.i64 v1 align 3
+  v5 = load.i64 v1+64 align 3
+  v6 = add.i64 v2, v3
+  v7 = add.i64 v4, v5
+  v8 = add.i64 v6, v7
+  ret v8
+fn @mut_and_read
+  layout l0 size 72 align 3 [0 i64, 64 i64]
+  sig (ptr, l0) -> i64
+b0(v0: ptr, v1: ptr):
+  v2 = iconst.i64 999
+  store v2, v0 align 3
+  v3 = load.i64 v1 align 3
+  ret v3
+fn @both_drop
+  layout l0 size 72 align 3 [0 i64, 64 i64]
+  sig (i64, i64) -> i64
+  slot s0 size 72 align 3
+  slot s1 size 72 align 3
+  slot s2 size 72 align 3
+  slot s3 size 72 align 3
+b0(v0: i64, v1: i64):
+  v2 = slotaddr s0
+  v3 = slotaddr s1
+  v4 = slotaddr s2
+  v5 = slotaddr s3
+  call @fill(v2, v0) : (ptr, i64) -> void
+  call @fill(v3, v1) : (ptr, i64) -> void
+  v6 = iconst.i64 72
+  memcpy v4, v2, v6
+  memcpy v5, v3, v6
+  v7 = call.i64 @sum2(v4, v5) : (l0, l0) -> i64
+  ret v7
+fn @alias_keeps
+  layout l0 size 72 align 3 [0 i64, 64 i64]
+  sig (i64) -> i64
+  slot s0 size 72 align 3
+  slot s1 size 72 align 3
+b0(v0: i64):
+  v1 = slotaddr s0
+  v2 = slotaddr s1
+  call @fill(v1, v0) : (ptr, i64) -> void
+  v3 = iconst.i64 72
+  memcpy v2, v1, v3
+  v4 = call.i64 @mut_and_read(v1, v2) : (ptr, l0) -> i64
+  ret v4
+)";
+    let (before, after) = optimized_copy(lir, 16, 16);
+    let bd = text_of(&after, "both_drop");
+    assert(!bd.contains("memcpy"), bd.as_str());
+    let ak = text_of(&after, "alias_keeps");
+    assert(ak.contains("memcpy"), ak.as_str());
+    let a2: []u64 = [10, 30];
+    same_result(&before, &after, "both_drop", a2, 82);
+    let a1: []u64 = [42];
+    same_result(&before, &after, "alias_keeps", a1, 42);
+}
+
+// Identical differing parameter pairs in a diamond deduplicate into one select (folding 3+
+// sign-extension words into one `ashr`), `trunc+icmp.eq 0` join blocks thread `addo`/`mulo`
+// overflow flags directly and fold edge-arg selects, and `ctz(b - a)` reuses `ctz(a - b)`.
+@test
+fn r2_2_dedup_diamond_sign_select_trunc_thread_and_ctz_sub() {
+    let lir = M"(lir ptr 8
+sym @slow fn global noinline
+sym @sign3 fn global
+sym @checked_join fn global
+sym @gcd_step fn global
+fn @slow
+  sig (i64) -> i64
+b0(v0: i64):
+  v1 = iconst.i64 99
+  v2 = xor.i64 v0, v1
+  ret v2
+fn @sign3
+  sig (i64) -> i64
+b0(v0: i64):
+  v1 = iconst.i64 0
+  v2 = iconst.i64 -1
+  v3 = icmp.slt v0, v1
+  br v3, b1, b2
+b1:
+  jmp b3(v2, v2, v2)
+b2:
+  jmp b3(v1, v1, v1)
+b3(v4: i64, v5: i64, v6: i64):
+  v7 = add.i64 v4, v5
+  v8 = add.i64 v7, v6
+  ret v8
+fn @checked_join
+  sig (i64, i64, i8) -> i64
+b0(v0: i64, v1: i64, v2: i8):
+  v3 = iconst.i8 0
+  v4 = iconst.i64 0
+  br v2, b2, b1
+b1:
+  v5, v6 = addo.s.i64 v0, v1
+  v7 = select.i64 v6, v4, v5
+  v8 = zext.i64 v6
+  jmp b3(v8, v7)
+b2:
+  v9, v10 = mulo.s.i64 v0, v1
+  v11 = select.i64 v10, v4, v9
+  v12 = zext.i64 v10
+  jmp b3(v12, v11)
+b3(v13: i64, v14: i64):
+  v15 = trunc.i8 v13
+  v16 = icmp.eq v15, v3
+  br v16, b5, b4
+b4:
+  v17 = call.i64 @slow(v0) : (i64) -> i64
+  ret v17
+b5:
+  v18 = iconst.i64 1
+  v19 = add.i64 v14, v18
+  ret v19
+fn @gcd_step
+  sig (i64, i64) -> i64
+b0(v0: i64, v1: i64):
+  v2 = sub.i64 v0, v1
+  v3 = ctz.i64 v2
+  v4 = lshr.i64 v2, v3
+  v5, v6 = subo.u.i64 v1, v0
+  v7 = ctz.i64 v5
+  v8 = lshr.i64 v5, v7
+  v9 = select.i64 v6, v4, v8
+  ret v9
+)";
+    let (before, after) = optimized(lir);
+    let s3 = text_of(&after, "sign3");
+    assert(s3.contains("ashr.i64") && !s3.contains("br "), s3.as_str());
+    let cj = text_of(&after, "checked_join");
+    assert(!cj.contains("trunc.i8") && !cj.contains("select.i64"), cj.as_str());
+    let gs = text_of(&after, "gcd_step");
+    assert(count_of(&gs, "ctz.i64") == 1, gs.as_str());
+    let neg: []u64 = [(-5i64) as u64];
+    same_result(&before, &after, "sign3", neg, (-3i64) as u64);
+    let pos: []u64 = [5];
+    same_result(&before, &after, "sign3", pos, 0);
+    let cj1: []u64 = [10, 20, 0];
+    same_result(&before, &after, "checked_join", cj1, 31);
+    let cj2: []u64 = [10, 20, 1];
+    same_result(&before, &after, "checked_join", cj2, 201);
+    let cj3: []u64 = [0x7FFFFFFFFFFFFFFFu64, 2, 0];
+    same_result(&before, &after, "checked_join", cj3, 0x7FFFFFFFFFFFFFFFu64 ^ 99);
+    let g1: []u64 = [48, 16];
+    same_result(&before, &after, "gcd_step", g1, 1);
+    let g2: []u64 = [16, 48];
+    same_result(&before, &after, "gcd_step", g2, 1);
+}
+
+// Inside a loop, a compound comparison (`ar > au || (ar == au && r < u)`) selecting 3 values into a
+// non-jump join merges via `common_true` and if-converts via `diamond` into 3 selects with no inner
+// branch.
+@test
+fn r2_3_loop_compound_three_select_diamond() {
+    let lir = M"(lir ptr 8
+sym @sift fn global
+fn @sift
+  sig (i64, i32, i32, i64, i32, i32) -> i64
+b0(v0: i64, v1: i32, v2: i32, v3: i64, v4: i32, v5: i32):
+  v6 = iconst.i32 0
+  v7 = iconst.i32 1
+  jmp b1(v6, v0, v1, v2)
+b1(v8: i32, v9: i64, v10: i32, v11: i32):
+  v12 = icmp.ult v8, v5
+  br v12, b2, b7
+b2:
+  v13 = icmp.ugt v3, v9
+  br v13, b4, b3
+b3:
+  v14 = icmp.eq v3, v9
+  v15 = icmp.ult v4, v10
+  v16 = and.i8 v14, v15
+  br v16, b4, b5(v9, v10, v11)
+b4:
+  v17 = add.i32 v11, v7
+  jmp b5(v3, v4, v17)
+b5(v18: i64, v19: i32, v20: i32):
+  v21 = add.i32 v8, v7
+  v22 = icmp.ult v21, v5
+  br v22, b1(v21, v18, v19, v20), b6
+b6:
+  v23 = zext.i64 v19
+  v24 = zext.i64 v20
+  v25 = xor.i64 v18, v23
+  v26 = xor.i64 v25, v24
+  ret v26
+b7:
+  ret v9
+)";
+    let (before, after) = optimized(lir);
+    let s = text_of(&after, "sift");
+    assert(count_of(&s, "select.") == 3 && s.contains("or.i8"), s.as_str());
+    let a1: []u64 = [10, 5, 1, 20, 3, 2];
+    same_result(&before, &after, "sift", a1, 20 ^ 3 ^ 2);
+    let a2: []u64 = [20, 5, 1, 20, 3, 2];
+    same_result(&before, &after, "sift", a2, 20 ^ 3 ^ 2);
+    let a3: []u64 = [20, 2, 1, 20, 3, 2];
+    same_result(&before, &after, "sift", a3, 20 ^ 2 ^ 1);
+}
+
+// A single-caller local helper taking a pointer parameter (not a caller stack slot) that exceeds
+// `SPEED.warm` still inlines at `-O2`/`-O3` via `IL_SOLE` on a warm call site, while a multi-caller
+// copy of the same size stays out-of-line.
+@test
+fn r2_5_sole_caller_local_pointer_helper_inlines_on_warm_site() {
+    let lir = M"(lir ptr 8
+sym @once fn local
+sym @twice fn local
+sym @call_once fn global
+sym @call_twice fn global
+fn @once
+  sig (ptr, i64) -> i64
+b0(v0: ptr, v1: i64):
+  v2 = load.i64 v0 align 3
+  v3 = load.i64 v0+8 align 3
+  v4 = load.i64 v0+16 align 3
+  v5 = load.i64 v0+24 align 3
+  v6 = add.i64 v2, v1
+  v7 = xor.i64 v6, v3
+  v8 = add.i64 v7, v4
+  v9 = xor.i64 v8, v5
+  v10 = add.i64 v9, v2
+  v11 = xor.i64 v10, v3
+  v12 = add.i64 v11, v4
+  v13 = xor.i64 v12, v5
+  v14 = add.i64 v13, v1
+  v15 = xor.i64 v14, v2
+  v16 = add.i64 v15, v3
+  v17 = xor.i64 v16, v4
+  v18 = add.i64 v17, v5
+  v19 = xor.i64 v18, v1
+  v20 = add.i64 v19, v2
+  v21 = xor.i64 v20, v3
+  v22 = add.i64 v21, v4
+  v23 = xor.i64 v22, v5
+  v24 = add.i64 v23, v1
+  v25 = xor.i64 v24, v2
+  v26 = add.i64 v25, v3
+  v27 = xor.i64 v26, v4
+  v28 = add.i64 v27, v5
+  v29 = xor.i64 v28, v1
+  v30 = add.i64 v29, v2
+  v31 = xor.i64 v30, v3
+  v32 = add.i64 v31, v4
+  v33 = xor.i64 v32, v5
+  v34 = add.i64 v33, v1
+  v35 = xor.i64 v34, v2
+  v36 = add.i64 v35, v3
+  v37 = xor.i64 v36, v4
+  v38 = add.i64 v37, v5
+  v39 = xor.i64 v38, v1
+  v40 = add.i64 v39, v2
+  v41 = xor.i64 v40, v3
+  v42 = add.i64 v41, v4
+  v43 = xor.i64 v42, v5
+  store v43, v0 align 3
+  ret v43
+fn @twice
+  sig (ptr, i64) -> i64
+b0(v0: ptr, v1: i64):
+  v2 = load.i64 v0 align 3
+  v3 = load.i64 v0+8 align 3
+  v4 = load.i64 v0+16 align 3
+  v5 = load.i64 v0+24 align 3
+  v6 = add.i64 v2, v1
+  v7 = xor.i64 v6, v3
+  v8 = add.i64 v7, v4
+  v9 = xor.i64 v8, v5
+  v10 = add.i64 v9, v2
+  v11 = xor.i64 v10, v3
+  v12 = add.i64 v11, v4
+  v13 = xor.i64 v12, v5
+  v14 = add.i64 v13, v1
+  v15 = xor.i64 v14, v2
+  v16 = add.i64 v15, v3
+  v17 = xor.i64 v16, v4
+  v18 = add.i64 v17, v5
+  v19 = xor.i64 v18, v1
+  v20 = add.i64 v19, v2
+  v21 = xor.i64 v20, v3
+  v22 = add.i64 v21, v4
+  v23 = xor.i64 v22, v5
+  v24 = add.i64 v23, v1
+  v25 = xor.i64 v24, v2
+  v26 = add.i64 v25, v3
+  v27 = xor.i64 v26, v4
+  v28 = add.i64 v27, v5
+  v29 = xor.i64 v28, v1
+  v30 = add.i64 v29, v2
+  v31 = xor.i64 v30, v3
+  v32 = add.i64 v31, v4
+  v33 = xor.i64 v32, v5
+  v34 = add.i64 v33, v1
+  v35 = xor.i64 v34, v2
+  v36 = add.i64 v35, v3
+  v37 = xor.i64 v36, v4
+  v38 = add.i64 v37, v5
+  v39 = xor.i64 v38, v1
+  v40 = add.i64 v39, v2
+  v41 = xor.i64 v40, v3
+  v42 = add.i64 v41, v4
+  v43 = xor.i64 v42, v5
+  store v43, v0 align 3
+  ret v43
+fn @call_once
+  sig (ptr, i64) -> i64
+b0(v0: ptr, v1: i64):
+  v2 = call.i64 @once(v0, v1) : (ptr, i64) -> i64
+  ret v2
+fn @call_twice
+  sig (ptr, i64) -> i64
+b0(v0: ptr, v1: i64):
+  v2 = call.i64 @twice(v0, v1) : (ptr, i64) -> i64
+  v3 = call.i64 @twice(v0, v2) : (ptr, i64) -> i64
+  ret v3
+)";
+    let (_, after) = optimized(lir);
+    assert(!text_of(&after, "call_once").contains("call.i64 @once"), text_of(&after, "call_once").as_str());
+    assert(text_of(&after, "call_twice").contains("call.i64 @twice"), text_of(&after, "call_twice").as_str());
+}
+
+// Narrow loads (`load.i8`, `load.i16`) followed in the same block by a covering wider load
+// (`load.i32`) from the same base hoist the wider load and extract via shift/trunc, leaving one load.
+@test
+fn r2_6_forward_wide_load_coalesces_preceding_narrow_loads() {
+    let lir = M"(lir ptr 8
+sym @read_inst fn global noinline
+sym @drive fn global
+fn @read_inst
+  sig (ptr) -> i64
+b0(v0: ptr):
+  v1 = load.i8 v0+14 align 0
+  v2 = load.i16 v0+12 align 1
+  v3 = load.i32 v0 align 2
+  v4 = load.i32 v0+12 align 2
+  v5 = zext.i64 v1
+  v6 = zext.i64 v2
+  v7 = zext.i64 v3
+  v8 = zext.i64 v4
+  v9 = add.i64 v5, v6
+  v10 = add.i64 v9, v7
+  v11 = add.i64 v10, v8
+  ret v11
+fn @drive
+  sig () -> i64
+  slot s0 size 16 align 2
+b0:
+  v0 = slotaddr s0
+  v1 = iconst.i32 7
+  v2 = iconst.i32 287454020
+  store v1, v0 align 2
+  store v2, v0+12 align 2
+  v3 = call.i64 @read_inst(v0) : (ptr) -> i64
+  ret v3
+)";
+    let (before, after) = optimized(lir);
+    let ri = text_of(&after, "read_inst");
+    assert(!ri.contains("load.i8") && !ri.contains("load.i16") && count_of(&ri, "load.i32") == 2, ri.as_str());
+    let mut e0 = leval::Eval::new(&before);
+    let mut e1 = leval::Eval::new(&after);
+    let r0 = e0.run(before.find_symbol("drive"), []);
+    let r1 = e1.run(after.find_symbol("drive"), []);
+    assert_eq(r0.kind, leval::EV_OK);
+    assert_eq(r1.kind, leval::EV_OK);
+    assert_eq(r0.value, 0x22u64 + 0x3344u64 + 7u64 + 0x11223344u64);
+    assert_eq(r1.value, r0.value);
+}
+
+// Cold-side diamond load PRE (`pre_cold_load`) updates incoming edges immediately when adding a
+// parameter to the join block so subsequent `icmp` checks in the same block never read stale edge
+// pool entries and fold away a required growth check.
+@test
+fn pre_cold_load_updates_edges_before_subsequent_icmp_checks() {
+    let lir = M"(lir ptr 8
+sym @grow fn global noinline
+sym @push2 fn global noinline
+sym @drive fn global
+fn @grow
+  sig (ptr) -> void
+b0(v0: ptr):
+  v1 = load.i64 v0+16 align 3
+  v2 = iconst.i64 2
+  v3 = mul.i64 v1, v2
+  store v3, v0+16 align 3
+  v4 = load.i64 v0+8 align 3
+  v5 = iconst.i64 100
+  v6 = add.i64 v4, v5
+  store v6, v0+8 align 3
+  ret
+fn @push2
+  sig (ptr, i64) -> i64
+  slot s0 size 24 align 3
+b0(v0: ptr, v1: i64):
+  v2 = slotaddr s0
+  v3 = iconst.i64 0
+  v4 = iconst.i64 1
+  v5 = iconst.i64 2
+  v6 = iconst.i32 7
+  store v0, v2 align 3 tbaa 8
+  store v3, v2+8 align 3 tbaa 4
+  store v1, v2+16 align 3 tbaa 4
+  v7 = load.ptr v2 align 3 tbaa 8
+  v8 = load.i64 v2+16 align 3 tbaa 4
+  v9 = icmp.eq v8, v4
+  br v9, b1, b2
+b1: unlikely
+  call @grow(v2) : (ptr) -> void
+  jmp b2
+b2:
+  v10 = load.ptr v2 align 3 tbaa 8
+  store v6, v10 align 2 tbaa 3
+  v11 = load.i64 v2+16 align 3 tbaa 4
+  v12 = icmp.eq v11, v5
+  br v12, b3, b4
+b3: unlikely
+  call @grow(v2) : (ptr) -> void
+  jmp b4
+b4:
+  v13 = load.ptr v2 align 3 tbaa 8
+  store v6, v13+4 align 2 tbaa 3
+  v14 = load.i64 v2+8 align 3 tbaa 4
+  v15 = load.i64 v2+16 align 3 tbaa 4
+  v16 = add.i64 v14, v15
+  ret v16
+fn @drive
+  sig (i64) -> i64
+  slot s0 size 16 align 3
+b0(v0: i64):
+  v1 = slotaddr s0
+  v2 = call.i64 @push2(v1, v0) : (ptr, i64) -> i64
+  ret v2
+)";
+    let (before, after) = optimized(lir);
+    let p2 = text_of(&after, "push2");
+    assert(count_of(&p2, "call @grow") == 2 && p2.contains(": ptr, ") && p2.contains(": i64)"), p2.as_str());
+    // `cap == 1`: first grow doubles cap to 2, second grow doubles cap to 4 (+200).
+    let a1: []u64 = [1];
+    same_result(&before, &after, "drive", a1, 204);
+    // `cap == 2`: first grow skipped, second grow doubles cap to 4 (+100).
+    let a2: []u64 = [2];
+    same_result(&before, &after, "drive", a2, 104);
+    // `cap == 4`: neither grow runs.
+    let a4: []u64 = [4];
+    same_result(&before, &after, "drive", a4, 4);
+}
+
+// A large sole-caller local helper called conditionally from a small multi-caller wrapper must not
+// inline into the wrapper (which would destroy the wrapper's own inlinability) and must not duplicate
+// into the wrapper's callers during the second inline pass (`site_of != 0`).
+@test
+fn r3_1_sole_cold_helper_does_not_bloat_small_wrapper_or_duplicate() {
+    let lir = M"(lir ptr 8
+sym @slow_path fn local
+sym @get_fast fn global
+sym @caller1 fn global
+sym @caller2 fn global
+sym @drive fn global
+fn @slow_path
+  sig (ptr, i64) -> i64
+b0(v0: ptr, v1: i64):
+  v2 = load.i64 v0 align 3
+  v3 = load.i64 v0+8 align 3
+  v4 = load.i64 v0+16 align 3
+  v5 = load.i64 v0+24 align 3
+  v6 = add.i64 v2, v1
+  v7 = xor.i64 v6, v3
+  v8 = add.i64 v7, v4
+  v9 = xor.i64 v8, v5
+  v10 = add.i64 v9, v2
+  v11 = xor.i64 v10, v3
+  v12 = add.i64 v11, v4
+  v13 = xor.i64 v12, v5
+  v14 = add.i64 v13, v1
+  v15 = xor.i64 v14, v2
+  v16 = add.i64 v15, v3
+  v17 = xor.i64 v16, v4
+  v18 = add.i64 v17, v5
+  v19 = xor.i64 v18, v1
+  v20 = add.i64 v19, v2
+  v21 = xor.i64 v20, v3
+  v22 = add.i64 v21, v4
+  v23 = xor.i64 v22, v5
+  v24 = add.i64 v23, v1
+  v25 = xor.i64 v24, v2
+  v26 = add.i64 v25, v3
+  v27 = xor.i64 v26, v4
+  v28 = add.i64 v27, v5
+  v29 = add.i64 v28, v1
+  v30 = xor.i64 v29, v2
+  v31 = add.i64 v30, v3
+  v32 = xor.i64 v31, v4
+  v33 = add.i64 v32, v5
+  v34 = add.i64 v33, v1
+  v35 = xor.i64 v34, v2
+  v36 = add.i64 v35, v3
+  v37 = xor.i64 v36, v4
+  v38 = add.i64 v37, v5
+  v39 = add.i64 v38, v1
+  v40 = xor.i64 v39, v2
+  v41 = add.i64 v40, v3
+  v42 = xor.i64 v41, v4
+  v43 = add.i64 v42, v5
+  store v43, v0 align 3
+  ret v43
+fn @get_fast
+  sig (ptr, i64, i64) -> i64
+b0(v0: ptr, v1: i64, v2: i64):
+  v3 = iconst.i64 0
+  v4 = icmp.ne v1, v3
+  br v4, b1, b2
+b1:
+  v5 = call.i64 @slow_path(v0, v2) : (ptr, i64) -> i64
+  jmp b2
+b2:
+  v6 = load.i64 v0 align 3
+  v7 = add.i64 v6, v2
+  ret v7
+fn @caller1
+  sig (ptr, i64, i64) -> i64
+b0(v0: ptr, v1: i64, v2: i64):
+  v3 = call.i64 @get_fast(v0, v1, v2) : (ptr, i64, i64) -> i64
+  v4 = iconst.i64 1
+  v5 = add.i64 v3, v4
+  ret v5
+fn @caller2
+  sig (ptr, i64, i64) -> i64
+b0(v0: ptr, v1: i64, v2: i64):
+  v3 = call.i64 @get_fast(v0, v1, v2) : (ptr, i64, i64) -> i64
+  v4 = iconst.i64 2
+  v5 = add.i64 v3, v4
+  ret v5
+fn @drive
+  sig (i64, i64) -> i64
+  slot s0 size 32 align 3
+b0(v0: i64, v1: i64):
+  v2 = slotaddr s0
+  v3 = iconst.i64 10
+  v4 = iconst.i64 20
+  v5 = iconst.i64 30
+  v6 = iconst.i64 40
+  store v3, v2 align 3
+  store v4, v2+8 align 3
+  store v5, v2+16 align 3
+  store v6, v2+24 align 3
+  v7 = call.i64 @caller1(v2, v0, v1) : (ptr, i64, i64) -> i64
+  v8 = call.i64 @caller2(v2, v0, v1) : (ptr, i64, i64) -> i64
+  v9 = add.i64 v7, v8
+  ret v9
+)";
+    let (before, after) = optimized(lir);
+    let gf = text_of(&after, "get_fast");
+    let c1 = text_of(&after, "caller1");
+    let c2 = text_of(&after, "caller2");
+    assert(gf.contains("call.i64 @slow_path"), gf.as_str());
+    assert(!c1.contains("call.i64 @get_fast") && c1.contains("call.i64 @slow_path"), c1.as_str());
+    assert(!c2.contains("call.i64 @get_fast") && c2.contains("call.i64 @slow_path"), c2.as_str());
+    let mut e0 = leval::Eval::new(&before);
+    let mut e1 = leval::Eval::new(&after);
+    let fast_args: [u64; 2] = [0, 7];
+    let r0 = e0.run(before.find_symbol("drive"), fast_args[0..2]);
+    let r1 = e1.run(after.find_symbol("drive"), fast_args[0..2]);
+    assert_eq(r0.kind, leval::EV_OK);
+    assert_eq(r1.kind, leval::EV_OK);
+    assert_eq(r1.value, r0.value);
+    let slow_args: [u64; 2] = [1, 7];
+    let s0 = e0.run(before.find_symbol("drive"), slow_args[0..2]);
+    let s1 = e1.run(after.find_symbol("drive"), slow_args[0..2]);
+    assert_eq(s0.kind, leval::EV_OK);
+    assert_eq(s1.kind, leval::EV_OK);
+    assert_eq(s1.value, s0.value);
+}
+
+// A large sole-caller local helper called inside a warm loop of an already-large caller (`!c_small`)
+// still inlines via `IL_SOLE` (preserving the `Sat::solve` -> `propagate`/`pick_var` win).
+@test
+fn r3_1_sole_loop_helper_still_inlines_into_large_caller() {
+    let lir = M"(lir ptr 8
+sym @loop_helper fn local
+sym @driver fn global noinline
+sym @drive fn global
+fn @loop_helper
+  sig (ptr, i64) -> i64
+b0(v0: ptr, v1: i64):
+  v2 = load.i64 v0 align 3
+  v3 = load.i64 v0+8 align 3
+  v4 = load.i64 v0+16 align 3
+  v5 = load.i64 v0+24 align 3
+  v6 = add.i64 v2, v1
+  v7 = xor.i64 v6, v3
+  v8 = add.i64 v7, v4
+  v9 = xor.i64 v8, v5
+  v10 = add.i64 v9, v2
+  v11 = xor.i64 v10, v3
+  v12 = add.i64 v11, v4
+  v13 = xor.i64 v12, v5
+  v14 = add.i64 v13, v1
+  v15 = xor.i64 v14, v2
+  v16 = add.i64 v15, v3
+  v17 = xor.i64 v16, v4
+  v18 = add.i64 v17, v5
+  v19 = xor.i64 v18, v1
+  v20 = add.i64 v19, v2
+  v21 = xor.i64 v20, v3
+  v22 = add.i64 v21, v4
+  v23 = xor.i64 v22, v5
+  v24 = add.i64 v23, v1
+  v25 = xor.i64 v24, v2
+  v26 = add.i64 v25, v3
+  v27 = xor.i64 v26, v4
+  v28 = add.i64 v27, v5
+  v29 = add.i64 v28, v1
+  v30 = xor.i64 v29, v2
+  v31 = add.i64 v30, v3
+  v32 = xor.i64 v31, v4
+  v33 = add.i64 v32, v5
+  v34 = add.i64 v33, v1
+  v35 = xor.i64 v34, v2
+  v36 = add.i64 v35, v3
+  v37 = xor.i64 v36, v4
+  v38 = add.i64 v37, v5
+  v39 = add.i64 v38, v1
+  v40 = xor.i64 v39, v2
+  v41 = add.i64 v40, v3
+  v42 = xor.i64 v41, v4
+  v43 = add.i64 v42, v5
+  store v43, v0 align 3
+  ret v43
+fn @driver
+  sig (ptr, i64) -> i64
+b0(v0: ptr, v1: i64):
+  v2 = iconst.i64 0
+  v3 = iconst.i64 1
+  v4 = load.i64 v0 align 3
+  v5 = load.i64 v0+8 align 3
+  v6 = add.i64 v4, v5
+  v7 = xor.i64 v6, v1
+  v8 = add.i64 v7, v4
+  v9 = xor.i64 v8, v5
+  v10 = add.i64 v9, v1
+  v11 = xor.i64 v10, v4
+  v12 = add.i64 v11, v5
+  v13 = xor.i64 v12, v1
+  v14 = add.i64 v13, v4
+  v15 = xor.i64 v14, v5
+  v16 = add.i64 v15, v1
+  v17 = xor.i64 v16, v4
+  v18 = add.i64 v17, v5
+  v19 = xor.i64 v18, v1
+  v20 = add.i64 v19, v4
+  v21 = xor.i64 v20, v5
+  v22 = add.i64 v21, v1
+  v23 = xor.i64 v22, v4
+  v24 = add.i64 v23, v5
+  v25 = xor.i64 v24, v1
+  v26 = add.i64 v25, v4
+  v27 = xor.i64 v26, v5
+  v28 = add.i64 v27, v1
+  v29 = xor.i64 v28, v4
+  v30 = add.i64 v29, v5
+  v31 = xor.i64 v30, v1
+  v32 = add.i64 v31, v4
+  v33 = xor.i64 v32, v5
+  v34 = xor.i64 v33, v1
+  v35 = add.i64 v34, v4
+  v36 = xor.i64 v35, v5
+  v37 = add.i64 v36, v1
+  v38 = xor.i64 v37, v4
+  v39 = add.i64 v38, v5
+  jmp b1(v2, v39)
+b1(v40: i64, v41: i64):
+  v42 = icmp.ult v40, v1
+  br v42, b2, b3
+b2:
+  v43 = call.i64 @loop_helper(v0, v41) : (ptr, i64) -> i64
+  v44 = add.i64 v40, v3
+  jmp b1(v44, v43)
+b3:
+  ret v41
+fn @drive
+  sig (i64) -> i64
+  slot s0 size 32 align 3
+b0(v0: i64):
+  v1 = slotaddr s0
+  v2 = iconst.i64 3
+  v3 = iconst.i64 5
+  v4 = iconst.i64 7
+  v5 = iconst.i64 11
+  store v2, v1 align 3
+  store v3, v1+8 align 3
+  store v4, v1+16 align 3
+  store v5, v1+24 align 3
+  v6 = call.i64 @driver(v1, v0) : (ptr, i64) -> i64
+  ret v6
+)";
+    let (before, after) = optimized(lir);
+    let dr = text_of(&after, "driver");
+    assert(!dr.contains("call.i64 @loop_helper"), dr.as_str());
+    let mut e0 = leval::Eval::new(&before);
+    let mut e1 = leval::Eval::new(&after);
+    let args: [u64; 1] = [4];
+    let r0 = e0.run(before.find_symbol("drive"), args[0..1]);
+    let r1 = e1.run(after.find_symbol("drive"), args[0..1]);
+    assert_eq(r0.kind, leval::EV_OK);
+    assert_eq(r1.kind, leval::EV_OK);
+    assert_eq(r1.value, r0.value);
+}
+
+// A compact multi-caller warm-leaf helper just past `SPEED.warm` inlines inside a warm loop via the
+// hot-loop bonus while staying out-of-line at a non-loop call site.
+@test
+fn r3_6a_warm_leaf_helper_inlines_in_loop_not_outside() {
+    let lir = M"(lir ptr 8
+sym @leaf_helper fn global
+sym @in_loop fn global noinline
+sym @out_loop fn global noinline
+sym @drive fn global
+fn @leaf_helper
+  sig (ptr, i64) -> i64
+b0(v0: ptr, v1: i64):
+  v2 = load.i64 v0 align 3
+  v3 = load.i64 v0+8 align 3
+  v4 = load.i64 v0+16 align 3
+  v5 = load.i64 v0+24 align 3
+  v6 = add.i64 v2, v1
+  v7 = xor.i64 v6, v3
+  v8 = add.i64 v7, v4
+  v9 = xor.i64 v8, v5
+  v10 = add.i64 v9, v2
+  v11 = xor.i64 v10, v3
+  v12 = add.i64 v11, v4
+  v13 = xor.i64 v12, v5
+  v14 = add.i64 v13, v1
+  v15 = xor.i64 v14, v2
+  v16 = add.i64 v15, v3
+  v17 = xor.i64 v16, v4
+  v18 = add.i64 v17, v5
+  v19 = xor.i64 v18, v1
+  v20 = add.i64 v19, v2
+  v21 = xor.i64 v20, v3
+  v22 = add.i64 v21, v4
+  v23 = xor.i64 v22, v5
+  v24 = add.i64 v23, v1
+  v25 = xor.i64 v24, v2
+  v26 = add.i64 v25, v3
+  v27 = xor.i64 v26, v4
+  v28 = add.i64 v27, v5
+  v29 = add.i64 v28, v1
+  v30 = xor.i64 v29, v2
+  v31 = add.i64 v30, v3
+  v32 = xor.i64 v31, v4
+  v33 = add.i64 v32, v5
+  v34 = add.i64 v33, v1
+  v35 = xor.i64 v34, v2
+  v36 = add.i64 v35, v3
+  v37 = xor.i64 v36, v4
+  v38 = add.i64 v37, v5
+  v39 = add.i64 v38, v1
+  v40 = xor.i64 v39, v2
+  v41 = add.i64 v40, v3
+  v42 = xor.i64 v41, v4
+  v43 = add.i64 v42, v5
+  store v43, v0 align 3
+  ret v43
+fn @in_loop
+  sig (ptr, i64) -> i64
+b0(v0: ptr, v1: i64):
+  v2 = iconst.i64 0
+  v3 = iconst.i64 1
+  jmp b1(v2, v1)
+b1(v4: i64, v5: i64):
+  v6 = icmp.ult v4, v1
+  br v6, b2, b3
+b2:
+  v7 = call.i64 @leaf_helper(v0, v5) : (ptr, i64) -> i64
+  v8 = add.i64 v4, v3
+  jmp b1(v8, v7)
+b3:
+  ret v5
+fn @out_loop
+  sig (ptr, i64) -> i64
+b0(v0: ptr, v1: i64):
+  v2 = call.i64 @leaf_helper(v0, v1) : (ptr, i64) -> i64
+  ret v2
+fn @drive
+  sig (i64) -> i64
+  slot s0 size 32 align 3
+b0(v0: i64):
+  v1 = slotaddr s0
+  v2 = iconst.i64 2
+  v3 = iconst.i64 4
+  v4 = iconst.i64 6
+  v5 = iconst.i64 8
+  store v2, v1 align 3
+  store v3, v1+8 align 3
+  store v4, v1+16 align 3
+  store v5, v1+24 align 3
+  v6 = call.i64 @in_loop(v1, v0) : (ptr, i64) -> i64
+  v7 = call.i64 @out_loop(v1, v6) : (ptr, i64) -> i64
+  ret v7
+)";
+    let (before, after) = optimized(lir);
+    let ilp = text_of(&after, "in_loop");
+    let olp = text_of(&after, "out_loop");
+    assert(!ilp.contains("call.i64 @leaf_helper"), ilp.as_str());
+    assert(olp.contains("call.i64 @leaf_helper"), olp.as_str());
+    let mut e0 = leval::Eval::new(&before);
+    let mut e1 = leval::Eval::new(&after);
+    let args: [u64; 1] = [5];
+    let r0 = e0.run(before.find_symbol("drive"), args[0..1]);
+    let r1 = e1.run(after.find_symbol("drive"), args[0..1]);
+    assert_eq(r0.kind, leval::EV_OK);
+    assert_eq(r1.kind, leval::EV_OK);
+    assert_eq(r1.value, r0.value);
+}
+
+// A compact callee whose unmarked cold blocks are only reachable through a `BLOCK_UNLIKELY` block
+// (as in a pre-rotation snapshot before the final `estimate` pass, e.g. `terms__gcd_u64`) still counts
+// only its warm-reachable instructions in `il::small`.
+@test
+fn r3_6a_unpropagated_rare_blocks_do_not_block_small_inlining() {
+    let lir = M"(lir ptr 8
+sym @helper_with_rare fn global
+fn @helper_with_rare
+  sig (i64, i64) -> i64
+b0(v0: i64, v1: i64):
+  v2 = iconst.i64 0
+  v3 = icmp.eq v0, v2
+  br v3, b1, b3
+b1: unlikely
+  v4 = add.i64 v0, v1
+  jmp b2(v4)
+b2(v5: i64):
+  v6 = add.i64 v5, v1
+  v7 = xor.i64 v6, v1
+  v8 = add.i64 v7, v1
+  v9 = xor.i64 v8, v1
+  v10 = add.i64 v9, v1
+  v11 = xor.i64 v10, v1
+  v12 = add.i64 v11, v1
+  v13 = xor.i64 v12, v1
+  v14 = add.i64 v13, v1
+  v15 = xor.i64 v14, v1
+  v16 = add.i64 v15, v1
+  v17 = xor.i64 v16, v1
+  v18 = add.i64 v17, v1
+  v19 = xor.i64 v18, v1
+  v20 = add.i64 v19, v1
+  v21 = xor.i64 v20, v1
+  v22 = add.i64 v21, v1
+  v23 = xor.i64 v22, v1
+  v24 = add.i64 v23, v1
+  v25 = xor.i64 v24, v1
+  v26 = add.i64 v25, v1
+  v27 = xor.i64 v26, v1
+  v28 = add.i64 v27, v1
+  v29 = xor.i64 v28, v1
+  v30 = add.i64 v29, v1
+  v31 = xor.i64 v30, v1
+  v32 = add.i64 v31, v1
+  v33 = xor.i64 v32, v1
+  v34 = add.i64 v33, v1
+  v35 = xor.i64 v34, v1
+  v36 = add.i64 v35, v1
+  v37 = xor.i64 v36, v1
+  v38 = add.i64 v37, v1
+  v39 = xor.i64 v38, v1
+  v40 = add.i64 v39, v1
+  ret v40
+b3:
+  v41 = add.i64 v0, v1
+  ret v41
+)";
+    let mut err = String::new();
+    let pk = lparse::parse(lir, &mut err).unwrap();
+    let b = &pk.bodies[pk.syms[pk.find_symbol("helper_with_rare") as usize].def as usize];
+    assert(il::small(b, il::SPEED));
+}
+
+// A 4-byte partial overwrite of a non-constant 8-byte store keeps the surviving 4-byte half
+// (`value_rest`), so a narrow load of the untouched half forwards from registers with no reload.
+@test
+fn r3_2_value_rest_forwards_surviving_half_after_partial_store() {
+    let lir = M"(lir ptr 8
+sym @touch fn global noinline
+sym @f fn global noinline
+sym @drive fn global
+fn @touch
+  sig (ptr) -> void
+b0(v0: ptr):
+  ret
+fn @f
+  sig (i64, i32) -> i64
+  slot s0 size 8 align 3
+b0(v0: i64, v1: i32):
+  v2 = slotaddr s0
+  store v0, v2 align 3
+  store v1, v2 align 2
+  v3 = load.i8 v2+6 align 0
+  call @touch(v2) : (ptr) -> void
+  v4 = zext.i64 v3
+  ret v4
+fn @drive
+  sig (i64, i32) -> i64
+b0(v0: i64, v1: i32):
+  v2 = call.i64 @f(v0, v1) : (i64, i32) -> i64
+  ret v2
+)";
+    let (before, after) = optimized(lir);
+    let tf = text_of(&after, "f");
+    assert(!tf.contains("load.i8"), tf.as_str());
+    let args: []u64 = [0x1122334455667788u64, 0xAABBCCDDu64];
+    same_result(&before, &after, "drive", args, 0x22u64);
+}
+
+// A single-write 32-byte `memcpy` into a private non-escaping slot whose only remaining use is
+// inside a dominated branch sinks out of the entry block into the guarded block (`sink_copies`).
+@test
+fn r3_2_sink_copies_sinks_aggregate_copy_past_early_exit_guard() {
+    let lir = M"(lir ptr 8
+sym @consume fn global noinline
+sym @f fn global noinline
+sym @drive fn global
+fn @consume
+  layout l0 size 32 align 3 [0 i64, 8 i64, 16 i64, 24 i64]
+  sig (l0) -> i64
+b0(v0: ptr):
+  v1 = load.i64 v0 align 3
+  v2 = load.i64 v0+24 align 3
+  v3 = add.i64 v1, v2
+  ret v3
+fn @f
+  layout l0 size 32 align 3 [0 i64, 8 i64, 16 i64, 24 i64]
+  sig (ptr, i64) -> i64
+  slot s0 size 32 align 3
+  slot s1 size 8 align 3
+b0(v0: ptr, v1: i64):
+  v2 = slotaddr s0
+  v3 = slotaddr s1
+  v4 = iconst.i64 32
+  memcpy v2, v0, v4
+  v5 = iconst.i64 0
+  v6 = icmp.eq v1, v5
+  br v6, b1, b2
+b1:
+  store v5, v3 align 3
+  jmp b3
+b2:
+  v7 = call.i64 @consume(v2) : (l0) -> i64
+  store v7, v3 align 3
+  jmp b3
+b3:
+  v8 = load.i64 v3 align 3
+  ret v8
+fn @drive
+  sig (i64) -> i64
+  slot s0 size 32 align 3
+b0(v0: i64):
+  v1 = slotaddr s0
+  v2 = iconst.i64 11
+  v3 = iconst.i64 22
+  v4 = iconst.i64 33
+  v5 = iconst.i64 44
+  store v2, v1 align 3
+  store v3, v1+8 align 3
+  store v4, v1+16 align 3
+  store v5, v1+24 align 3
+  v6 = call.i64 @f(v1, v0) : (ptr, i64) -> i64
+  ret v6
+)";
+    let (before, after) = optimized(lir);
+    let tf = text_of(&after, "f");
+    let b1_pos = tf.as_str().find("\nb1:");
+    let mc_pos = tf.as_str().find("memcpy");
+    assert(b1_pos >= 0 && mc_pos > b1_pos, tf.as_str());
+    let a0: []u64 = [0];
+    same_result(&before, &after, "drive", a0, 0);
+    let a1: []u64 = [1];
+    same_result(&before, &after, "drive", a1, 55);
+}
+
+// Identical cold/rare error tail blocks across multiple branches merge into one shared tail block
+// (`dedup_tails`), eliminating duplicate cold call sequences.
+@test
+fn r3_6b_dedup_tails_merges_identical_cold_error_blocks() {
+    let lir = M"(lir ptr 8
+sym @fail fn global noinline
+sym @f fn global noinline
+sym @drive fn global
+fn @fail
+  sig (i64, i64) -> void
+b0(v0: i64, v1: i64):
+  panic "fail"
+fn @f
+  sig (i64, i64, i64) -> i64
+b0(v0: i64, v1: i64, v2: i64):
+  v3 = iconst.i64 10
+  v4 = icmp.ugt v0, v3
+  br v4, b1, b2
+b1: unlikely
+  v5 = iconst.i64 1
+  v6 = iconst.i64 2
+  call @fail(v5, v6) : (i64, i64) -> void
+  unreachable
+b2:
+  v7 = icmp.ugt v1, v3
+  br v7, b3, b4
+b3: unlikely
+  v8 = iconst.i64 1
+  v9 = iconst.i64 2
+  call @fail(v8, v9) : (i64, i64) -> void
+  unreachable
+b4:
+  v10 = icmp.ugt v2, v3
+  br v10, b5, b6
+b5: unlikely
+  v11 = iconst.i64 1
+  v12 = iconst.i64 2
+  call @fail(v11, v12) : (i64, i64) -> void
+  unreachable
+b6:
+  v13 = add.i64 v0, v1
+  v14 = add.i64 v13, v2
+  ret v14
+fn @drive
+  sig (i64, i64, i64) -> i64
+b0(v0: i64, v1: i64, v2: i64):
+  v3 = call.i64 @f(v0, v1, v2) : (i64, i64, i64) -> i64
+  ret v3
+)";
+    let (before, after) = optimized(lir);
+    let tf = text_of(&after, "f");
+    assert_eq(count_of(&tf, "call @fail"), 1);
+    let ok: []u64 = [2, 3, 4];
+    same_result(&before, &after, "drive", ok, 9);
+}
+
+// When `sink_copies` discovers a dominated use in a lower-numbered block (`b1`) before a use in
+// its dominating block (`b2`), the new LCA (`b2`) must keep `first_in` at `b2`'s first use so the
+// sunk `memcpy` is placed before that use rather than at the end of `b2`.
+@test
+fn r3_2_sink_copies_preserves_first_use_when_dominator_visited_after_child() {
+    let lir = M"(lir ptr 8
+sym @consume fn global noinline
+sym @f fn global noinline
+sym @drive fn global
+fn @consume
+  layout l0 size 32 align 3 [0 i64, 8 i64, 16 i64, 24 i64]
+  sig (l0) -> i64
+b0(v0: ptr):
+  v1 = load.i64 v0 align 3
+  v2 = load.i64 v0+24 align 3
+  v3 = add.i64 v1, v2
+  ret v3
+fn @f
+  layout l0 size 32 align 3 [0 i64, 8 i64, 16 i64, 24 i64]
+  sig (ptr, i64) -> i64
+  slot s0 size 32 align 3
+  slot s1 size 8 align 3
+b0(v0: ptr, v1: i64):
+  v2 = slotaddr s0
+  v3 = slotaddr s1
+  v4 = iconst.i64 32
+  memcpy v2, v0, v4
+  v5 = iconst.i64 0
+  v6 = icmp.eq v1, v5
+  br v6, b3, b2
+b1:
+  v7 = call.i64 @consume(v2) : (l0) -> i64
+  store v7, v3 align 3
+  jmp b4
+b2:
+  v8 = call.i64 @consume(v2) : (l0) -> i64
+  v9 = iconst.i64 1
+  v10 = icmp.eq v1, v9
+  br v10, b1, b3
+b3:
+  store v5, v3 align 3
+  jmp b4
+b4:
+  v11 = load.i64 v3 align 3
+  ret v11
+fn @drive
+  sig (i64) -> i64
+  slot s0 size 32 align 3
+b0(v0: i64):
+  v1 = slotaddr s0
+  v2 = iconst.i64 11
+  v3 = iconst.i64 22
+  v4 = iconst.i64 33
+  v5 = iconst.i64 44
+  store v2, v1 align 3
+  store v3, v1+8 align 3
+  store v4, v1+16 align 3
+  store v5, v1+24 align 3
+  v6 = call.i64 @f(v1, v0) : (ptr, i64) -> i64
+  ret v6
+)";
+    let (before, after) = optimized(lir);
+    let a0: []u64 = [0];
+    same_result(&before, &after, "drive", a0, 0);
+    let a1: []u64 = [1];
+    same_result(&before, &after, "drive", a1, 55);
+    let a2: []u64 = [2];
+    same_result(&before, &after, "drive", a2, 0);
+}
+
+// An untagged wide `T_I64` store overwritten by tagged `T_I32` stores leaves `tstate[TBAA_I64]` at the
+// old state. A later untagged call must not resurrect the overwritten untagged `T_I64` place via
+// `tstate[TBAA_I64]` in `Opt::carry`.
+@test
+fn untagged_wide_store_not_resurrected_after_tagged_partial_overwrite() {
+    let lir = M"(lir ptr 8
+sym @touch fn global noinline
+sym @side fn global noinline
+sym @f fn global noinline
+sym @drive fn global
+fn @touch
+  sig (ptr) -> void
+b0(v0: ptr):
+  v1 = iconst.i32 7
+  store v1, v0 align 2 tbaa 3
+  ret
+fn @side
+  sig (ptr) -> void
+b0(v0: ptr):
+  v1 = iconst.i32 99
+  store v1, v0 align 2
+  ret
+fn @f
+  sig (ptr) -> i64
+  slot s0 size 16 align 3
+b0(v0: ptr):
+  v1 = slotaddr s0
+  call @touch(v1) : (ptr) -> void
+  v2 = iconst.i64 0
+  store v2, v1+4 align 2
+  v3 = iconst.i32 8
+  store v3, v1+8 align 2 tbaa 3
+  v4 = iconst.i32 1
+  store v4, v1+4 align 2 tbaa 3
+  call @side(v0) : (ptr) -> void
+  v5 = load.i32 v1+4 align 2 tbaa 3
+  v6 = load.i32 v1+8 align 2 tbaa 3
+  v7 = add.i32 v5, v6
+  v8 = zext.i64 v7
+  ret v8
+fn @drive
+  sig (i64) -> i64
+  slot s0 size 8 align 3
+b0(v0: i64):
+  v1 = slotaddr s0
+  v2 = call.i64 @f(v1) : (ptr) -> i64
+  ret v2
+)";
+    let (before, after) = optimized(lir);
+    let a0: []u64 = [0];
+    same_result(&before, &after, "drive", a0, 9);
+}
+
+// `Opt::thread` must not assume a non-boolean `O_BR` condition equals `1` on the true edge.
+@test
+fn thread_branch_non_boolean_i8_does_not_fold_eq_one() {
+    let lir = M"(lir ptr 8
+sym @f fn global noinline
+sym @drive fn global
+fn @f
+  sig (i8) -> i64
+b0(v0: i8):
+  br v0, b1, b2
+b1:
+  v1 = iconst.i8 1
+  v2 = icmp.eq v0, v1
+  br v2, b3, b4
+b2:
+  v3 = iconst.i64 30
+  ret v3
+b3:
+  v4 = iconst.i64 10
+  ret v4
+b4:
+  v5 = iconst.i64 20
+  ret v5
+fn @drive
+  sig (i64) -> i64
+b0(v0: i64):
+  v1 = trunc.i8 v0
+  v2 = call.i64 @f(v1) : (i8) -> i64
+  ret v2
+)";
+    let (before, after) = optimized(lir);
+    let a0: []u64 = [0];
+    same_result(&before, &after, "drive", a0, 30);
+    let a1: []u64 = [1];
+    same_result(&before, &after, "drive", a1, 10);
+    let a2: []u64 = [2];
+    same_result(&before, &after, "drive", a2, 20);
+}
+
+// A side-effect-free counted loop with non-volatile loads and an early break to the same exit
+// (`Map::clear` after no-op `drop` inlining) is eliminated completely.
+@test
+fn dead_finite_loop_with_early_break_and_loads_is_eliminated() {
+    let lir = M"(lir ptr 8
+sym @f fn global noinline
+sym @drive fn global
+fn @f
+  sig (ptr, i64, i64) -> i64
+b0(v0: ptr, v1: i64, v2: i64):
+  v3 = iconst.i64 0
+  jmp b1(v3, v2)
+b1(v4: i64, v5: i64):
+  v6 = icmp.ult v4, v1
+  br v6, b2, b5
+b2:
+  v7 = ptradd v0, v4 * 1
+  v8 = load.i8 v7 align 0
+  v9 = iconst.i8 0
+  v10 = icmp.ne v8, v9
+  br v10, b3, b4(v5)
+b3:
+  v11 = iconst.i64 1
+  v12 = sub.i64 v5, v11
+  v13 = icmp.eq v12, v3
+  br v13, b5, b4(v12)
+b4(v14: i64):
+  v15 = iconst.i64 1
+  v16 = add.i64 v4, v15
+  jmp b1(v16, v14)
+b5:
+  v17 = iconst.i64 42
+  ret v17
+fn @drive
+  sig (i64) -> i64
+  slot s0 size 8 align 3
+b0(v0: i64):
+  v1 = slotaddr s0
+  v2 = iconst.i64 72058693549555968
+  store v2, v1 align 3
+  v3 = iconst.i64 8
+  v4 = call.i64 @f(v1, v3, v0) : (ptr, i64, i64) -> i64
+  ret v4
+)";
+    let (before, after) = optimized_loops(
+        lir,
+        0,
+        false,
+        lu::Budgets {
+            peel: 0,
+            partial: 0,
+            version: 0,
+            version_checks: u32::MAX,
+            unswitch: 0,
+            rotate: 0,
+            vector: 0,
+            interleave: 0,
+            fin: 64,
+        },
+    );
+    let tf = text_of(&after, "f");
+    assert_eq(count_of(&tf, "load.i8"), 0);
+    let a1: []u64 = [2];
+    same_result(&before, &after, "drive", a1, 42);
+    let a2: []u64 = [9];
+    same_result(&before, &after, "drive", a2, 42);
+}
+
+// Narrow loads immediately after a non-overlapping `O_MEMCPY` into an escaping stack slot read
+// directly from the copy's source to avoid store-to-load forwarding stalls.
+@test
+fn slot_16_byte_memcpy_forwards_narrow_loads_to_source() {
+    let lir = M"(lir ptr 8
+sym @use_ptr fn global noinline
+sym @f fn global noinline
+sym @drive fn global
+fn @use_ptr
+  sig (ptr) -> i64
+b0(v0: ptr):
+  v1 = load.i32 v0+12 align 2
+  v2 = iconst.i32 1
+  v3 = add.i32 v1, v2
+  store v3, v0+12 align 2
+  v4 = zext.i64 v1
+  ret v4
+fn @f
+  sig (ptr) -> i64
+  slot s0 size 16 align 3
+b0(v0: ptr):
+  v1 = slotaddr s0
+  v2 = iconst.i64 16
+  memcpy v1, v0, v2
+  v3 = load.i16 v1+2 align 1
+  v4 = load.i32 v1+4 align 2
+  v5 = call.i64 @use_ptr(v1) : (ptr) -> i64
+  v6 = zext.i64 v3
+  v7 = zext.i64 v4
+  v8 = add.i64 v6, v7
+  v9 = add.i64 v8, v5
+  ret v9
+fn @drive
+  sig (i64) -> i64
+  slot s0 size 16 align 3
+b0(v0: i64):
+  v1 = slotaddr s0
+  v2 = iconst.i64 30065098752
+  v3 = iconst.i64 38654705664
+  store v2, v1 align 3
+  store v3, v1+8 align 3
+  v4 = call.i64 @f(v1) : (ptr) -> i64
+  ret v4
+)";
+    let (before, after) = optimized(lir);
+    let tf = text_of(&after, "f");
+    assert(tf.contains("load.i16 v0+2") && tf.contains("load.i32 v0+4"), "narrow loads read copy source directly");
+    let a0: []u64 = [0];
+    same_result(&before, &after, "drive", a0, 21);
+}
+
+// `sink_copies` sinks a 32-byte struct copy past an early-exit branch into two downstream cold use
+// blocks so the early-exit fast path skips the copy.
+@test
+fn sink_copies_splits_into_two_cold_use_blocks() {
+    let lir = M"(lir ptr 8
+sym @consume fn global noinline
+sym @f fn global noinline
+sym @drive fn global
+fn @consume
+  sig (ptr) -> i64
+b0(v0: ptr):
+  v1 = load.i64 v0 align 3
+  v2 = load.i64 v0+24 align 3
+  v3 = add.i64 v1, v2
+  ret v3
+fn @f
+  sig (ptr, i64) -> i64
+  slot s0 size 32 align 3
+b0(v0: ptr, v1: i64):
+  v2 = slotaddr s0
+  v3 = iconst.i64 32
+  memcpy v2, v0, v3
+  v4 = iconst.i64 0
+  v5 = icmp.eq v1, v4
+  br v5, b1, b2
+b1:
+  v6 = iconst.i64 99
+  ret v6
+b2:
+  v7 = iconst.i64 1
+  v8 = icmp.eq v1, v7
+  br v8, b3, b4
+b3:
+  v9 = call.i64 @consume(v2) : (ptr) -> i64
+  ret v9
+b4:
+  v10 = call.i64 @consume(v2) : (ptr) -> i64
+  v11 = iconst.i64 10
+  v12 = add.i64 v10, v11
+  ret v12
+fn @drive
+  sig (i64) -> i64
+  slot s0 size 32 align 3
+b0(v0: i64):
+  v1 = slotaddr s0
+  v2 = iconst.i64 11
+  v3 = iconst.i64 22
+  v4 = iconst.i64 33
+  v5 = iconst.i64 44
+  store v2, v1 align 3
+  store v3, v1+8 align 3
+  store v4, v1+16 align 3
+  store v5, v1+24 align 3
+  v6 = call.i64 @f(v1, v0) : (ptr, i64) -> i64
+  ret v6
+)";
+    let (before, after) = optimized(lir);
+    let tf = text_of(&after, "f");
+    // Entry block `b0` must not contain `memcpy` (both copies were sunk into `b3` and `b4`).
+    let b1_pos = tf.as_str().find("\nb1:");
+    assert(b1_pos >= 0, "b1 present");
+    let b0_text = String::from_str(tf.as_str().slice(0, b1_pos as usize));
+    assert_eq(count_of(&b0_text, "memcpy"), 0);
+    let a0: []u64 = [0];
+    same_result(&before, &after, "drive", a0, 99);
+    let a1: []u64 = [1];
+    same_result(&before, &after, "drive", a1, 55);
+    let a2: []u64 = [2];
+    same_result(&before, &after, "drive", a2, 65);
+}
+
+// `bit_set` folds >= 3 `icmp.eq` leaves inside an `O_OR` tree that also contains a range test
+// (`icmp.uge`) or shares equality leaves with another `O_OR` chain.
+@test
+fn bit_set_folds_mixed_or_chain_and_shared_leaves() {
+    let lir = M"(lir ptr 8
+sym @f fn global noinline
+sym @drive fn global
+fn @f
+  sig (i8) -> i64
+b0(v0: i8):
+  v1 = iconst.i8 16
+  v2 = iconst.i8 25
+  v3 = iconst.i8 26
+  v4 = iconst.i8 39
+  v5 = iconst.i8 0
+  v6 = iconst.i8 32
+  v7 = icmp.eq v0, v1
+  v8 = icmp.eq v0, v2
+  v9 = icmp.eq v0, v3
+  v10 = icmp.eq v0, v4
+  v11 = or.i8 v7, v8
+  v12 = or.i8 v11, v9
+  v13 = or.i8 v12, v10
+  v14 = icmp.eq v0, v5
+  v15 = icmp.uge v0, v6
+  v16 = or.i8 v14, v7
+  v17 = or.i8 v16, v8
+  v18 = or.i8 v17, v15
+  v19 = zext.i64 v13
+  v20 = zext.i64 v18
+  v21 = iconst.i64 1
+  v22 = shl.i64 v20, v21
+  v23 = or.i64 v19, v22
+  ret v23
+fn @drive
+  sig (i64) -> i64
+b0(v0: i64):
+  v1 = trunc.i8 v0
+  v2 = call.i64 @f(v1) : (i8) -> i64
+  ret v2
+)";
+    let (before, after) = optimized(lir);
+    let tf = text_of(&after, "f");
+    assert(count_of(&tf, "lshr.i64") >= 2, "both OR chains fold to bitmask tests");
+    let cases: [u64; 8] = [0, 5, 16, 25, 26, 31, 32, 39];
+    for x in cases {
+        let a: []u64 = [x];
+        let want1 = (x == 16 || x == 25 || x == 26 || x == 39) as u64;
+        let want2 = (x == 0 || x == 16 || x == 25 || x >= 32) as u64;
+        same_result(&before, &after, "drive", a, want1 | want2 << 1);
+    }
+}
+
+// `TBAA_BOOL` (9) and `TBAA_ENUM` (10) keep 1-byte bool and enum loads alive across stores of wider
+// scalars (`i64`, `tbaa 4`) and distinct tags, while an untagged store (`tbaa 0`) still kills them.
+@test
+fn tbaa_bool_and_enum_survive_distinct_stores() {
+    let lir = M"(lir ptr 8
+sym @f fn global noinline
+sym @drive fn global
+fn @f
+  sig (ptr, ptr, ptr, i64) -> i64
+b0(v0: ptr, v1: ptr, v2: ptr, v3: i64):
+  v4 = load.i8 v0 align 0 tbaa 9 bool
+  v5 = load.i8 v1 align 0 tbaa 10 range 3
+  store v3, v2 align 3 tbaa 4
+  v6 = load.i8 v0 align 0 tbaa 9 bool
+  v7 = load.i8 v1 align 0 tbaa 10 range 3
+  v8 = add.i8 v4, v6
+  v9 = add.i8 v5, v7
+  v10 = add.i8 v8, v9
+  v11 = zext.i64 v10
+  ret v11
+fn @drive
+  sig (i64) -> i64
+  slot s0 size 24 align 3
+b0(v0: i64):
+  v1 = slotaddr s0
+  v2 = iconst.i8 1
+  v3 = iconst.i8 2
+  store v2, v1 align 0 tbaa 9
+  store v3, v1+1 align 0 tbaa 10
+  v4 = ptradd v1+1
+  v5 = ptradd v1+8
+  v6 = call.i64 @f(v1, v4, v5, v0) : (ptr, ptr, ptr, i64) -> i64
+  ret v6
+)";
+    let (before, after) = optimized(lir);
+    let tf = text_of(&after, "f");
+    assert_eq(count_of(&tf, "load.i8"), 2);
+    let a: []u64 = [99];
+    same_result(&before, &after, "drive", a, 6);
+}
+
+// Nested `@owned` loads under `&T` stay frozen across intervening stores, and storing a fresh
+// allocation or null into an `@owned` field does not kill `@owned` aliasing for the whole body.
+@test
+fn owned_nested_frozen_and_fresh_store_keep_classes() {
+    let lir = M"(lir ptr 8
+sym @malloc fn global ext
+sym @nested fn global noinline
+sym @grow_keep fn global noinline
+sym @drive_nested fn global
+fn @nested
+  sig (ptr, ptr, i64) -> i64
+  ref p0 32 readonly
+  owned p0 16
+b0(v0: ptr, v1: ptr, v2: i64):
+  v3 = ptradd v0+16
+  v4 = load.ptr v3 align 3 tbaa 8
+  v5 = load.i64 v4 align 3 tbaa 4
+  store v2, v1 align 3 tbaa 4
+  v6 = load.i64 v4 align 3 tbaa 4
+  v7 = add.i64 v5, v6
+  ret v7
+fn @grow_keep
+  sig (ptr, ptr, i64, i8) -> i64
+  ref p0 24 noalias
+  owned p0 0
+b0(v0: ptr, v1: ptr, v2: i64, v3: i8):
+  v4 = load.ptr v0 align 3 tbaa 8
+  v5 = load.i64 v4 align 3 tbaa 4
+  store v2, v1 align 3 tbaa 4
+  v6 = load.i64 v4 align 3 tbaa 4
+  br v3, b1, b2
+b1: unlikely
+  v7 = iconst.i64 64
+  v8 = call.ptr @malloc(v7) : (i64) -> ptr
+  store v8, v0 align 3 tbaa 8
+  jmp b2
+b2:
+  v9 = add.i64 v5, v6
+  ret v9
+fn @drive_nested
+  sig (i64) -> i64
+  slot s0 size 32 align 3
+  slot s1 size 8 align 3
+  slot s2 size 8 align 3
+b0(v0: i64):
+  v1 = slotaddr s0
+  v2 = slotaddr s1
+  v3 = slotaddr s2
+  v4 = iconst.i64 7
+  store v4, v2 align 3 tbaa 4
+  store v2, v1+16 align 3 tbaa 8
+  v5 = call.i64 @nested(v1, v3, v0) : (ptr, ptr, i64) -> i64
+  ret v5
+)";
+    let (before, after) = optimized(lir);
+    let tn = text_of(&after, "nested");
+    assert_eq(count_of(&tn, "load.i64"), 1);
+    let tg = text_of(&after, "grow_keep");
+    assert_eq(count_of(&tg, "load.i64"), 1);
+    let a: []u64 = [99];
+    same_result(&before, &after, "drive_nested", a, 14);
+}
+
+// `__sc_preempt_check` carries only `FX_PREEMPT`: it is never eliminated or hoisted, still clobbers
+// shared (`CL_OTHER`) loads, and preserves exclusive (`noalias`), `@owned`, and local-slot loads across
+// a preemption tick.
+@test
+fn preempt_check_preserves_exclusive_and_owned_loads() {
+    let lir = M"(lir ptr 8
+sym @__sc_preempt_check fn global ext
+sym @f fn global noinline
+fn @f
+  sig (ptr, ptr) -> i64
+  ref p0 24 noalias
+  owned p0 0
+b0(v0: ptr, v1: ptr):
+  v2 = load.ptr v0 align 3 tbaa 8
+  v3 = load.i64 v2 align 3 tbaa 4
+  v4 = load.i64 v1 align 3 tbaa 4
+  v5 = call.i32 @__sc_preempt_check() : () -> i32
+  v6 = load.i64 v2 align 3 tbaa 4
+  v7 = load.i64 v1 align 3 tbaa 4
+  v8 = add.i64 v3, v6
+  v9 = add.i64 v4, v7
+  v10 = add.i64 v8, v9
+  ret v10
+)";
+    let (_, after) = optimized(lir);
+    let tf = text_of(&after, "f");
+    // The preemption call itself stays, the shared `v1` load reloads (2 loads from v1), while the
+    // `@owned` `v2` load forwards across `__sc_preempt_check` (1 load from v2 -> 3 total i64 loads).
+    assert(tf.contains("__sc_preempt_check"), tf.as_str());
+    assert_eq(count_of(&tf, "load.i64"), 3);
+}
+
+// `nonnull` folds null checks on `symaddr`, `inbounds` `ptradd` of a nonnull base, `ptr.n`
+// (`SIG_NONNULL`) call results, and `select` of two nonnull arms; `umax_of` consumes `Body.ranges`.
+@test
+fn nonnull_and_param_range_fold_checks() {
+    let lir = M"(lir ptr 8
+sym @g data global
+sym @ref_ret fn global ext
+sym @f fn global noinline
+sym @rng fn global noinline
+data @g size 8 align 3
+fn @f
+  sig (i8, i64) -> i8
+b0(v0: i8, v1: i64):
+  v2 = symaddr @g
+  v3 = ptradd v2, v1 * 1 inbounds
+  v4 = call.ptr @ref_ret() : () -> ptr.n
+  v5 = select.ptr v0, v3, v4
+  v6 = iconst.ptr 0
+  v7 = icmp.ne v5, v6
+  ret v7
+fn @rng
+  sig (i8) -> i8
+  range p0 u 0 3
+b0(v0: i8):
+  v1 = iconst.i8 10
+  v2 = icmp.ult v0, v1
+  ret v2
+)";
+    let (_, after) = optimized(lir);
+    let tf = text_of(&after, "f");
+    assert(!tf.contains("icmp.ne"), tf.as_str());
+    let tr = text_of(&after, "rng");
+    assert(!tr.contains("icmp.ult"), tr.as_str());
+}
+
+// Inlining a callee unconditionally in block 0 transfers its `Body.ranges` and `Body.bools` to matching
+// caller entry parameters so subsequent checks in the caller fold too.
+@test
+fn inliner_preserves_callee_entry_ranges_and_bools() {
+    let lir = M"(lir ptr 8
+sym @leaf fn local
+sym @caller fn global noinline
+fn @leaf
+  sig (i64, i8) -> i64
+  bool p1
+  range p0 u 0 7
+b0(v0: i64, v1: i8):
+  v2 = zext.i64 v1
+  v3 = add.i64 v0, v2
+  ret v3
+fn @caller
+  sig (i64, i8) -> i64
+b0(v0: i64, v1: i8):
+  v2 = call.i64 @leaf(v0, v1) : (i64, i8) -> i64
+  v3 = iconst.i64 10
+  v4 = icmp.ult v0, v3
+  v5 = iconst.i8 2
+  v6 = icmp.ult v1, v5
+  v7 = and.i8 v4, v6
+  v8 = zext.i64 v7
+  v9 = add.i64 v2, v8
+  ret v9
+)";
+    let (before, after) = optimized(lir);
+    let tc = text_of(&after, "caller");
+    assert(!tc.contains("icmp.ult"), tc.as_str());
+    let a: []u64 = [5, 1];
+    same_result(&before, &after, "caller", a, 7);
+}
+
+// `merge_exits` must not bitwise-AND a non-0/1 byte branch condition with a 0/1 comparison: an even
+// non-zero byte such as 0x76 ('v') has bit 0 == 0, so `0x76 & 1` would wrongly branch as false.
+@test
+fn merge_exits_keeps_non_bool_branch_condition() {
+    let lir = M"(lir ptr 8
+sym @f fn global noinline
+fn @f
+  sig (i8) -> i64
+b0(v0: i8):
+  v1 = iconst.i8 59
+  v2 = iconst.i8 0
+  v3 = icmp.eq v0, v1
+  v4 = select.i8 v3, v2, v0
+  br v4, b1, b3
+b1:
+  v5 = iconst.i8 33
+  v6 = icmp.ne v4, v5
+  br v6, b2, b3
+b2:
+  v7 = iconst.i64 1
+  ret v7
+b3:
+  v8 = iconst.i64 0
+  ret v8
+)";
+    let (before, after) = optimized(lir);
+    let tv: []u64 = [0x76];
+    let tw: []u64 = [0x77];
+    let tb: []u64 = [0x21];
+    let tz: []u64 = [0x00];
+    let ts: []u64 = [0x3b];
+    same_result(&before, &after, "f", tv, 1);
+    same_result(&before, &after, "f", tw, 1);
+    same_result(&before, &after, "f", tb, 0);
+    same_result(&before, &after, "f", tz, 0);
+    same_result(&before, &after, "f", ts, 0);
+}
+
+// `Sym.pkg_internal` enables `IL_SOLE` on a global-linkage helper (like `pub(package)` or a generic
+// instance in an executable build) and `internalize_and_prune` prunes unreachable `pkg_internal`
+// functions and localizes live single-part `pkg_internal` functions while preserving `@used` and
+// non-`pkg_internal` symbols.
+@test
+fn pkg_internal_sole_and_pruning() {
+    let lir = M"(lir ptr 8
+sym @helper fn global
+sym @dead_helper fn global
+sym @live_other fn global noinline
+sym @kept_export fn global
+sym @main fn global
+fn @helper
+  sig (ptr, i64) -> i64
+b0(v0: ptr, v1: i64):
+  v2 = load.i64 v0 align 3
+  v3 = load.i64 v0+8 align 3
+  v4 = load.i64 v0+16 align 3
+  v5 = load.i64 v0+24 align 3
+  v6 = add.i64 v2, v1
+  v7 = xor.i64 v6, v3
+  v8 = add.i64 v7, v4
+  v9 = xor.i64 v8, v5
+  v10 = add.i64 v9, v2
+  v11 = xor.i64 v10, v3
+  v12 = add.i64 v11, v4
+  v13 = xor.i64 v12, v5
+  v14 = add.i64 v13, v1
+  v15 = xor.i64 v14, v2
+  v16 = add.i64 v15, v3
+  v17 = xor.i64 v16, v4
+  v18 = add.i64 v17, v5
+  v19 = xor.i64 v18, v1
+  v20 = add.i64 v19, v2
+  v21 = xor.i64 v20, v3
+  v22 = add.i64 v21, v4
+  v23 = xor.i64 v22, v5
+  v24 = add.i64 v23, v1
+  v25 = xor.i64 v24, v2
+  v26 = add.i64 v25, v3
+  v27 = xor.i64 v26, v4
+  v28 = add.i64 v27, v5
+  v29 = add.i64 v28, v1
+  v30 = xor.i64 v29, v2
+  v31 = add.i64 v30, v3
+  v32 = xor.i64 v31, v4
+  v33 = add.i64 v32, v5
+  v34 = add.i64 v33, v1
+  v35 = xor.i64 v34, v2
+  v36 = add.i64 v35, v3
+  v37 = xor.i64 v36, v4
+  v38 = add.i64 v37, v5
+  v39 = add.i64 v38, v1
+  v40 = xor.i64 v39, v2
+  v41 = add.i64 v40, v3
+  v42 = xor.i64 v41, v4
+  v43 = add.i64 v42, v5
+  store v43, v0 align 3
+  ret v43
+fn @dead_helper
+  sig (i64) -> i64
+b0(v0: i64):
+  v1 = iconst.i64 1
+  v2 = add.i64 v0, v1
+  ret v2
+fn @live_other
+  sig (i64) -> i64
+b0(v0: i64):
+  v1 = iconst.i64 3
+  v2 = add.i64 v0, v1
+  ret v2
+fn @main
+  sig (ptr, i64) -> i64
+b0(v0: ptr, v1: i64):
+  v2 = call.i64 @helper(v0, v1) : (ptr, i64) -> i64
+  ret v2
+fn @kept_export
+  sig (i64) -> i64
+b0(v0: i64):
+  v1 = call.i64 @live_other(v0) : (i64) -> i64
+  ret v1
+)";
+    let mut err = String::new();
+    let mut pk = lparse::parse(lir, &mut err).unwrap();
+    for s in 0..pk.syms.len() {
+        pk.syms.index_mut(s).unit = 0;
+    }
+    let sh = pk.find_symbol("helper");
+    let sd = pk.find_symbol("dead_helper");
+    let sl = pk.find_symbol("live_other");
+    let sk = pk.find_symbol("kept_export");
+    pk.syms.index_mut(sh as usize).pkg_internal = true;
+    pk.syms.index_mut(sd as usize).pkg_internal = true;
+    pk.syms.index_mut(sl as usize).pkg_internal = true;
+    pk.syms.index_mut(sk as usize).used = true;
+    let none = Vector::<bool>::new();
+    let bu = lu::Budgets { version_checks: u32::MAX };
+    lrun::optimize(&mut pk, &none, lopt::Config { inline: il::SPEED, loops: bu });
+    verified(&pk);
+    let tm = text_of(&pk, "main");
+    assert(!tm.contains("call.i64 @helper"), tm.as_str());
+    let held_ref = Vector::<bool>::new();
+    lopt::internalize_and_prune(&mut pk, &held_ref, false);
+    // `helper` (now inlined into `main`) and `dead_helper` are dead: detached and localized.
+    assert_eq(pk.syms[sh as usize].linkage, SL_LOCAL);
+    assert_eq(pk.syms[sh as usize].unit, NONE);
+    assert_eq(pk.syms[sd as usize].linkage, SL_LOCAL);
+    assert_eq(pk.syms[sd as usize].unit, NONE);
+    // `live_other` is live single-part `pkg_internal`: localized, unit kept.
+    assert_eq(pk.syms[sl as usize].linkage, SL_LOCAL);
+    assert_eq(pk.syms[sl as usize].unit, 0u32);
+    // `kept_export` (`@used`) and `main` (not `pkg_internal`) stay global and live.
+    assert_eq(pk.syms[sk as usize].linkage, SL_GLOBAL);
+    assert_eq(pk.syms[sk as usize].unit, 0u32);
+    let sm = pk.find_symbol("main");
+    assert_eq(pk.syms[sm as usize].linkage, SL_GLOBAL);
+    assert_eq(pk.syms[sm as usize].unit, 0u32);
+}
+
+// Post-opt `BodySum` summaries propagate refined callee purity, nonnull pointer returns (`RET_NONNULL`),
+// and integer return ranges (`RET_RANGE`) bottom-up to callers so dead checks and redundant loads fold.
+@test
+fn post_opt_summaries_propagate_purity_nonnull_and_return_range() {
+    let lir = M"(lir ptr 8
+sym @gdata data global
+sym @pure_after_opt fn global noinline
+sym @ret_nonnull_fn fn global noinline
+sym @ret_bounded_fn fn global noinline
+sym @caller fn global noinline
+sym @drive fn global
+data @gdata size 8 align 3 bytes 0000000000000000
+fn @pure_after_opt
+  sig (ptr, i64) -> i64
+b0(v0: ptr, v1: i64):
+  v2 = iconst.i64 0
+  v3 = icmp.ne v2, v2
+  br v3, b1, b2
+b1:
+  store v1, v0 align 3
+  jmp b2
+b2:
+  v4 = iconst.i64 5
+  v5 = add.i64 v1, v4
+  ret v5
+fn @ret_nonnull_fn
+  sig () -> ptr
+b0:
+  v0 = symaddr @gdata
+  ret v0
+fn @ret_bounded_fn
+  sig (i64) -> i64
+b0(v0: i64):
+  v1 = iconst.i64 7
+  v2 = and.i64 v0, v1
+  v3 = iconst.i64 1
+  v4 = add.i64 v2, v3
+  ret v4
+fn @caller
+  sig (ptr, i64) -> i64
+b0(v0: ptr, v1: i64):
+  v2 = iconst.i64 42
+  store v2, v0 align 3
+  v3 = call.i64 @pure_after_opt(v0, v1) : (ptr, i64) -> i64
+  v4 = load.i64 v0 align 3
+  v5 = call.ptr @ret_nonnull_fn() : () -> ptr
+  v6 = iconst.ptr 0
+  v7 = icmp.eq v5, v6
+  v8 = zext.i64 v7
+  v9 = call.i64 @ret_bounded_fn(v1) : (i64) -> i64
+  v10 = iconst.i64 10
+  v11 = icmp.slt v9, v10
+  v12 = zext.i64 v11
+  v13 = add.i64 v3, v4
+  v14 = add.i64 v13, v8
+  v15 = add.i64 v14, v12
+  ret v15
+fn @drive
+  sig (i64) -> i64
+  slot s0 size 8 align 3
+b0(v0: i64):
+  v1 = slotaddr s0
+  v2 = call.i64 @caller(v1, v0) : (ptr, i64) -> i64
+  ret v2
+)";
+    let (before, after) = optimized(lir);
+    let tc = text_of(&after, "caller");
+    // Dead store in `pure_after_opt` vanished -> `load.i64 v0` forwards 42 across the call.
+    assert(!tc.contains("load.i64"), tc.as_str());
+    // `ret_nonnull_fn` returns `symaddr @gdata` -> `icmp.eq v5, 0` folds to 0.
+    assert(!tc.contains("icmp.eq"), tc.as_str());
+    // `ret_bounded_fn` returns `[1, 8]` -> `icmp.slt v9, 10` folds to 1.
+    assert(!tc.contains("icmp.slt"), tc.as_str());
+    // Post-opt `Sym.fx` of `pure_after_opt` has no write/arg bits.
+    let sp = after.find_symbol("pure_after_opt");
+    assert((after.syms[sp as usize].fx & (FX_WRITE | FX_ARG)) == 0, "refined fx clears write/arg");
+    let a: []u64 = [12];
+    same_result(&before, &after, "drive", a, 60);
+}
+
+// Dead-Argument Elimination (DAE) drops parameters that have zero uses (including parameters whose
+// only use vanishes during optimization) from `pkg_internal` functions whose address is never taken,
+// while preserving parameters of address-taken (`symaddr`) and non-`pkg_internal` global functions.
+@test
+fn dead_argument_elimination_drops_unused_params_safely() {
+    let lir = M"(lir ptr 8
+sym @dae_pre fn global noinline
+sym @dae_post fn global noinline
+sym @addr_taken fn global noinline
+sym @public_fn fn global noinline
+sym @drive fn global
+fn @dae_pre
+  sig (i64, i64, i64) -> i64
+b0(v0: i64, v1: i64, v2: i64):
+  v3 = add.i64 v0, v2
+  ret v3
+fn @dae_post
+  sig (i64, i64) -> i64
+b0(v0: i64, v1: i64):
+  v2 = iconst.i64 0
+  v3 = mul.i64 v1, v2
+  v4 = add.i64 v0, v3
+  ret v4
+fn @addr_taken
+  sig (i64, i64) -> i64
+b0(v0: i64, v1: i64):
+  ret v0
+fn @public_fn
+  sig (i64, i64) -> i64
+b0(v0: i64, v1: i64):
+  ret v0
+fn @drive
+  sig (i64, i64, i64) -> i64
+b0(v0: i64, v1: i64, v2: i64):
+  v3 = call.i64 @dae_pre(v0, v1, v2) : (i64, i64, i64) -> i64
+  v4 = call.i64 @dae_post(v3, v1) : (i64, i64) -> i64
+  v5 = symaddr @addr_taken
+  v6 = call.ind.i64 v5(v4, v1) : (i64, i64) -> i64
+  v7 = call.i64 @public_fn(v6, v2) : (i64, i64) -> i64
+  ret v7
+)";
+    let mut err = String::new();
+    let before = lparse::parse(lir, &mut err).unwrap();
+    let mut after = lparse::parse(lir, &mut err).unwrap();
+    after.syms.index_mut(after.find_symbol("dae_pre") as usize).pkg_internal = true;
+    after.syms.index_mut(after.find_symbol("dae_post") as usize).pkg_internal = true;
+    after.syms.index_mut(after.find_symbol("addr_taken") as usize).pkg_internal = true;
+    let none = Vector::<bool>::new();
+    let bu = lu::Budgets { version_checks: u32::MAX };
+    lrun::optimize(&mut after, &none, lopt::Config { inline: il::SPEED, loops: bu });
+    verified(&after);
+    assert(text_of(&after, "dae_pre").contains("sig (i64, i64) -> i64"), text_of(&after, "dae_pre").as_str());
+    assert(text_of(&after, "dae_post").contains("sig (i64) -> i64"), text_of(&after, "dae_post").as_str());
+    assert(text_of(&after, "addr_taken").contains("sig (i64, i64) -> i64"), text_of(&after, "addr_taken").as_str());
+    assert(text_of(&after, "public_fn").contains("sig (i64, i64) -> i64"), text_of(&after, "public_fn").as_str());
+    let args: []u64 = [10, 99, 7];
+    same_result(&before, &after, "drive", args, 17);
+}
+
+// Relaxed `IL_SOLE` inlines a sole-caller `pkg_internal` helper called in a warm non-entry block of a
+// large caller (`!c_small`, e.g. after a guard branch in `b0`, matching `sort_pdq` -> `sort_partition_by`).
+@test
+fn relaxed_sole_inlines_warm_non_entry_into_large_caller() {
+    let lir = M"(lir ptr 8
+sym @partition fn global
+sym @pdq fn global noinline
+fn @partition
+  sig (ptr, i64) -> i64
+b0(v0: ptr, v1: i64):
+  v2 = load.i64 v0 align 3
+  v3 = load.i64 v0+8 align 3
+  v4 = load.i64 v0+16 align 3
+  v5 = load.i64 v0+24 align 3
+  v6 = add.i64 v2, v1
+  v7 = xor.i64 v6, v3
+  v8 = add.i64 v7, v4
+  v9 = xor.i64 v8, v5
+  v10 = add.i64 v9, v2
+  v11 = xor.i64 v10, v3
+  v12 = add.i64 v11, v4
+  v13 = xor.i64 v12, v5
+  v14 = add.i64 v13, v1
+  v15 = xor.i64 v14, v2
+  v16 = add.i64 v15, v3
+  v17 = xor.i64 v16, v4
+  v18 = add.i64 v17, v5
+  v19 = xor.i64 v18, v1
+  v20 = add.i64 v19, v2
+  v21 = xor.i64 v20, v3
+  v22 = add.i64 v21, v4
+  v23 = xor.i64 v22, v5
+  v24 = add.i64 v23, v1
+  v25 = xor.i64 v24, v2
+  v26 = add.i64 v25, v3
+  v27 = xor.i64 v26, v4
+  v28 = add.i64 v27, v5
+  v29 = add.i64 v28, v1
+  v30 = xor.i64 v29, v2
+  v31 = add.i64 v30, v3
+  v32 = xor.i64 v31, v4
+  v33 = add.i64 v32, v5
+  v34 = add.i64 v33, v1
+  v35 = xor.i64 v34, v2
+  v36 = add.i64 v35, v3
+  v37 = xor.i64 v36, v4
+  v38 = add.i64 v37, v5
+  v39 = add.i64 v38, v1
+  v40 = xor.i64 v39, v2
+  v41 = add.i64 v40, v3
+  v42 = xor.i64 v41, v4
+  v43 = add.i64 v42, v5
+  store v43, v0 align 3
+  ret v43
+fn @pdq
+  sig (ptr, i64) -> i64
+b0(v0: ptr, v1: i64):
+  v2 = iconst.i64 0
+  v3 = load.i64 v0 align 3
+  v4 = load.i64 v0+8 align 3
+  v5 = add.i64 v3, v4
+  v6 = xor.i64 v5, v1
+  v7 = add.i64 v6, v3
+  v8 = xor.i64 v7, v4
+  v9 = add.i64 v8, v1
+  v10 = xor.i64 v9, v3
+  v11 = add.i64 v10, v4
+  v12 = xor.i64 v11, v1
+  v13 = add.i64 v12, v3
+  v14 = xor.i64 v13, v4
+  v15 = add.i64 v14, v1
+  v16 = xor.i64 v15, v3
+  v17 = add.i64 v16, v4
+  v18 = add.i64 v17, v1
+  v19 = xor.i64 v18, v3
+  v20 = add.i64 v19, v4
+  v21 = add.i64 v20, v1
+  v22 = xor.i64 v21, v3
+  v23 = add.i64 v22, v4
+  v24 = add.i64 v23, v1
+  v25 = xor.i64 v24, v3
+  v26 = add.i64 v25, v4
+  v27 = add.i64 v26, v1
+  v28 = xor.i64 v27, v3
+  v29 = add.i64 v28, v4
+  v30 = add.i64 v29, v1
+  v31 = xor.i64 v30, v3
+  v32 = add.i64 v31, v4
+  v33 = add.i64 v32, v1
+  v34 = xor.i64 v33, v3
+  v35 = add.i64 v34, v4
+  v36 = add.i64 v35, v1
+  v37 = xor.i64 v36, v3
+  v38 = add.i64 v37, v4
+  v39 = add.i64 v38, v1
+  v40 = xor.i64 v39, v3
+  v41 = add.i64 v40, v4
+  v42 = add.i64 v41, v1
+  v43 = xor.i64 v42, v3
+  v44 = add.i64 v43, v4
+  v45 = add.i64 v44, v1
+  v46 = xor.i64 v45, v3
+  v47 = add.i64 v46, v4
+  v48 = add.i64 v47, v1
+  v49 = icmp.eq v1, v2
+  br v49, b2, b1
+b1:
+  v50 = call.i64 @partition(v0, v48) : (ptr, i64) -> i64
+  ret v50
+b2:
+  ret v48
+)";
+    let mut err = String::new();
+    let mut pk = lparse::parse(lir, &mut err).unwrap();
+    pk.syms.index_mut(pk.find_symbol("partition") as usize).pkg_internal = true;
+    let none = Vector::<bool>::new();
+    let bu = lu::Budgets { version_checks: u32::MAX };
+    lrun::optimize(&mut pk, &none, lopt::Config { inline: il::SPEED, loops: bu });
+    verified(&pk);
+    let tp = text_of(&pk, "pdq");
+    assert(!tp.contains("call.i64 @partition"), tp.as_str());
+}
+
+// Tarjan SCC + size-guided `levels()` orders smaller inlinable bodies below larger callers inside a
+// mutual-recursion SCC regardless of alphabetical symbol order: `z_large` inlines `a_small` even though
+// `"a_small" < "z_large"`.
+@test
+fn mutual_recursion_scc_inlines_smaller_callee_into_larger_caller() {
+    let lir = M"(lir ptr 8
+sym @a_small fn local
+sym @z_large fn global
+fn @a_small
+  sig (i64, i64) -> i64
+b0(v0: i64, v1: i64):
+  v2 = iconst.i64 1
+  v3 = sub.i64 v0, v2
+  v4 = add.i64 v1, v2
+  v5 = call.i64 @z_large(v3, v4) : (i64, i64) -> i64
+  ret v5
+fn @z_large
+  sig (i64, i64) -> i64
+b0(v0: i64, v1: i64):
+  v2 = iconst.i64 0
+  v3 = iconst.i64 3
+  v4 = iconst.i64 5
+  v5 = iconst.i64 7
+  v6 = icmp.sle v0, v2
+  br v6, b1, b2
+b1:
+  ret v1
+b2:
+  v7 = xor.i64 v1, v3
+  v8 = add.i64 v7, v4
+  v9 = xor.i64 v8, v5
+  v10 = add.i64 v9, v0
+  v11 = xor.i64 v10, v3
+  v12 = add.i64 v11, v4
+  v13 = xor.i64 v12, v5
+  v14 = add.i64 v13, v0
+  v15 = xor.i64 v14, v3
+  v16 = add.i64 v15, v4
+  v17 = xor.i64 v16, v5
+  v18 = add.i64 v17, v0
+  v19 = xor.i64 v18, v3
+  v20 = add.i64 v19, v4
+  v21 = xor.i64 v20, v5
+  v22 = add.i64 v21, v0
+  v23 = xor.i64 v22, v3
+  v24 = add.i64 v23, v4
+  v25 = xor.i64 v24, v5
+  v26 = add.i64 v25, v0
+  v27 = xor.i64 v26, v3
+  v28 = add.i64 v27, v4
+  v29 = xor.i64 v28, v5
+  v30 = add.i64 v29, v0
+  v31 = xor.i64 v30, v3
+  v32 = add.i64 v31, v4
+  v33 = xor.i64 v32, v5
+  v34 = add.i64 v33, v0
+  v35 = xor.i64 v34, v3
+  v36 = add.i64 v35, v4
+  v37 = xor.i64 v36, v5
+  v38 = add.i64 v37, v0
+  v39 = call.i64 @a_small(v0, v38) : (i64, i64) -> i64
+  ret v39
+)";
+    let (before, after) = optimized(lir);
+    let tz = text_of(&after, "z_large");
+    assert(!tz.contains("call.i64 @a_small"), tz.as_str());
+    let mut e0 = leval::Eval::new(&before);
+    let mut e1 = leval::Eval::new(&after);
+    let args: [u64; 2] = [4, 11];
+    let r0 = e0.run(before.find_symbol("z_large"), args[0..2]);
+    let r1 = e1.run(after.find_symbol("z_large"), args[0..2]);
+    assert_eq(r0.kind, leval::EV_OK);
+    assert_eq(r1.kind, leval::EV_OK);
+    assert_eq(r1.value, r0.value);
+}
+
+// Post-unroll full cleanup runs `Promoter` after loop peeling once variable slot indices fold to
+// constant offsets, and runs jump threading on newly exposed constant block-parameter branches.
+@test
+fn post_unroll_promotes_scalarizable_slot_and_threads_branch() {
+    let lir = M"(lir ptr 8
+sym @f fn global noinline
+sym @thread_peel fn global noinline
+fn @f
+  sig (i64, i64) -> i64
+  slot s0 size 32 align 3
+b0(v0: i64, v1: i64):
+  v2 = slotaddr s0
+  v3 = iconst.i64 0
+  jmp b1(v3)
+b1(v4: i64):
+  v5 = iconst.i64 4
+  v6 = icmp.ult v4, v5
+  br v6, b2, b3
+b2:
+  v7 = add.i64 v0, v4
+  v8 = ptradd v2, v4 * 8
+  store v7, v8 align 3
+  v9 = iconst.i64 1
+  v10 = add.i64 v4, v9
+  jmp b1(v10)
+b3:
+  v11 = load.i64 v2 align 3
+  v12 = load.i64 v2+24 align 3
+  v13 = add.i64 v11, v12
+  v14 = add.i64 v13, v1
+  ret v14
+fn @thread_peel
+  sig (i64) -> i64
+b0(v0: i64):
+  v1 = iconst.i64 0
+  jmp b1(v1, v1)
+b1(v2: i64, v3: i64):
+  v4 = iconst.i64 2
+  v5 = icmp.ult v2, v4
+  br v5, b2, b5(v3)
+b2:
+  v6 = icmp.eq v0, v2
+  br v6, b3, b4
+b3:
+  v7 = iconst.i64 1
+  jmp b5(v7)
+b4:
+  v8 = iconst.i64 1
+  v9 = add.i64 v2, v8
+  jmp b1(v9, v3)
+b5(v10: i64):
+  v11 = iconst.i64 0
+  v12 = icmp.ne v10, v11
+  br v12, b6, b7
+b6:
+  v13 = iconst.i64 100
+  ret v13
+b7:
+  v14 = iconst.i64 200
+  ret v14
+)";
+    let (before, after) = optimized_loops(
+        lir,
+        0,
+        false,
+        lu::Budgets {
+            peel: 64,
+            partial: 0,
+            version: 0,
+            version_checks: u32::MAX,
+            unswitch: 0,
+            rotate: 0,
+            vector: 0,
+            interleave: 0,
+            fin: 0,
+        },
+    );
+    let tf = text_of(&after, "f");
+    assert_eq(count_of(&tf, "slotaddr"), 0);
+    assert_eq(count_of(&tf, "store"), 0);
+    assert_eq(count_of(&tf, "load"), 0);
+    let a1: []u64 = [10, 5];
+    same_result(&before, &after, "f", a1, 28);
+    let tt = text_of(&after, "thread_peel");
+    assert_eq(count_of(&tt, "icmp.ne"), 0);
+    let t0: []u64 = [0];
+    let t1: []u64 = [1];
+    let t2: []u64 = [5];
+    same_result(&before, &after, "thread_peel", t0, 100);
+    same_result(&before, &after, "thread_peel", t1, 100);
+    same_result(&before, &after, "thread_peel", t2, 200);
+}
+
+// `dead_loop` eliminates finite side-effect-free loops whose exit arguments are unused outside the
+// loop, as well as pointer-IV (`inbounds ptradd`) and shrinking-IV (`lshr` by `>= 1`) finite loops.
+@test
+fn dead_finite_loop_eliminates_dead_exit_param_ptr_iv_and_shr_iv() {
+    let lir = M"(lir ptr 8
+sym @dead_out fn global noinline
+sym @dead_ptr fn global noinline
+sym @dead_shr fn global noinline
+sym @drive_ptr fn global
+fn @dead_out
+  sig (i64, i64) -> i64
+b0(v0: i64, v1: i64):
+  v2 = iconst.i64 0
+  v3 = icmp.eq v1, v2
+  br v3, b4(v0), b1
+b1:
+  jmp b2(v2, v2)
+b2(v4: i64, v5: i64):
+  v6 = icmp.ult v4, v0
+  br v6, b3, b4(v5)
+b3:
+  v7 = add.i64 v5, v4
+  v8 = iconst.i64 1
+  v9 = add.i64 v4, v8
+  jmp b2(v9, v7)
+b4(v10: i64):
+  ret v1
+fn @dead_ptr
+  sig (ptr, ptr) -> i64
+b0(v0: ptr, v1: ptr):
+  jmp b1(v0)
+b1(v2: ptr):
+  v3 = icmp.ult v2, v1
+  br v3, b2, b3
+b2:
+  v4 = load.i64 v2 align 3
+  v5 = iconst.i64 1
+  v6 = ptradd v2, v5 * 8 inbounds
+  jmp b1(v6)
+b3:
+  v7 = iconst.i64 77
+  ret v7
+fn @dead_shr
+  sig (i64) -> i64
+b0(v0: i64):
+  jmp b1(v0)
+b1(v1: i64):
+  v2 = iconst.i64 0
+  v3 = icmp.ne v1, v2
+  br v3, b2, b3
+b2:
+  v4 = iconst.i64 4
+  v5 = lshr.i64 v1, v4
+  jmp b1(v5)
+b3:
+  v6 = iconst.i64 55
+  ret v6
+fn @drive_ptr
+  sig (i64) -> i64
+  slot s0 size 32 align 3
+b0(v0: i64):
+  v1 = slotaddr s0
+  v2 = ptradd v1+32 inbounds
+  v3 = call.i64 @dead_ptr(v1, v2) : (ptr, ptr) -> i64
+  ret v3
+)";
+    let (before, after) = optimized_loops(
+        lir,
+        0,
+        false,
+        lu::Budgets {
+            peel: 0,
+            partial: 0,
+            version: 0,
+            version_checks: u32::MAX,
+            unswitch: 0,
+            rotate: 0,
+            vector: 0,
+            interleave: 0,
+            fin: 64,
+        },
+    );
+    let to = text_of(&after, "dead_out");
+    assert_eq(count_of(&to, "icmp.ult"), 0);
+    let ao: []u64 = [10, 42];
+    same_result(&before, &after, "dead_out", ao, 42);
+    let tp = text_of(&after, "dead_ptr");
+    assert_eq(count_of(&tp, "load.i64"), 0);
+    let ap: []u64 = [0];
+    same_result(&before, &after, "drive_ptr", ap, 77);
+    let ts = text_of(&after, "dead_shr");
+    assert_eq(count_of(&ts, "lshr.i64"), 0);
+    let ash: []u64 = [0x12345];
+    same_result(&before, &after, "dead_shr", ash, 55);
+}
+
+// `param_slots` promotes non-looped by-value aggregate parameters mutated conditionally through
+// constant-offset `O_PTRADD` (including sub-struct `O_MEMCPY` into `ptradd`) into SSA values.
+@test
+fn param_slots_promotes_non_looped_agg_with_ptradd() {
+    let lir = M"(lir ptr 8
+sym @f fn global noinline
+sym @f_subcopy fn global noinline
+sym @drive fn global
+sym @drive_subcopy fn global
+fn @f
+  layout l0 size 24 align 3 [0 i64, 8 i64, 16 i64]
+  sig (l0, i64) -> i64
+b0(v0: ptr, v1: i64):
+  v2 = iconst.i64 0
+  v3 = icmp.ne v1, v2
+  br v3, b1, b2
+b1:
+  v4 = ptradd v0+8
+  store v1, v4 align 3
+  v5 = ptradd v4+8
+  v6 = add.i64 v1, v1
+  store v6, v5 align 3
+  jmp b2
+b2:
+  v7 = load.i64 v0 align 3
+  v8 = ptradd v0+8
+  v9 = load.i64 v8 align 3
+  v10 = load.i64 v0+16 align 3
+  v11 = add.i64 v7, v9
+  v12 = add.i64 v11, v10
+  ret v12
+fn @f_subcopy
+  layout l0 size 24 align 3 [0 i64, 8 i64, 16 i64]
+  sig (l0, ptr, i64) -> i64
+b0(v0: ptr, v1: ptr, v2: i64):
+  v3 = iconst.i64 0
+  v4 = icmp.ne v2, v3
+  br v4, b1, b2
+b1:
+  v5 = ptradd v0+8
+  v6 = iconst.i64 16
+  memcpy v5, v1, v6
+  jmp b2
+b2:
+  v7 = load.i64 v0 align 3
+  v8 = load.i64 v0+8 align 3
+  v9 = load.i64 v0+16 align 3
+  v10 = add.i64 v7, v8
+  v11 = add.i64 v10, v9
+  ret v11
+fn @drive
+  layout l0 size 24 align 3 [0 i64, 8 i64, 16 i64]
+  sig (i64) -> i64
+  slot s0 size 24 align 3
+b0(v0: i64):
+  v1 = slotaddr s0
+  v2 = iconst.i64 10
+  v3 = iconst.i64 20
+  v4 = iconst.i64 30
+  store v2, v1 align 3
+  store v3, v1+8 align 3
+  store v4, v1+16 align 3
+  v5 = call.i64 @f(v1, v0) : (l0, i64) -> i64
+  ret v5
+fn @drive_subcopy
+  layout l0 size 24 align 3 [0 i64, 8 i64, 16 i64]
+  sig (i64) -> i64
+  slot s0 size 24 align 3
+  slot s1 size 16 align 3
+b0(v0: i64):
+  v1 = slotaddr s0
+  v2 = iconst.i64 10
+  v3 = iconst.i64 20
+  v4 = iconst.i64 30
+  store v2, v1 align 3
+  store v3, v1+8 align 3
+  store v4, v1+16 align 3
+  v5 = slotaddr s1
+  v6 = iconst.i64 100
+  v7 = iconst.i64 200
+  store v6, v5 align 3
+  store v7, v5+8 align 3
+  v8 = call.i64 @f_subcopy(v1, v5, v0) : (l0, ptr, i64) -> i64
+  ret v8
+)";
+    let (before, after) = optimized(lir);
+    let tf = text_of(&after, "f");
+    assert_eq(count_of(&tf, "slotaddr"), 0);
+    assert_eq(count_of(&tf, "store"), 0);
+    let ts = text_of(&after, "f_subcopy");
+    assert_eq(count_of(&ts, "slotaddr"), 0);
+    assert_eq(count_of(&ts, "memcpy"), 0);
+    assert_eq(count_of(&ts, "store"), 0);
+    let a0: []u64 = [0];
+    let a1: []u64 = [7];
+    same_result(&before, &after, "drive", a0, 60);
+    same_result(&before, &after, "drive", a1, 31);
+    same_result(&before, &after, "drive_subcopy", a0, 60);
+    same_result(&before, &after, "drive_subcopy", a1, 310);
+}
+
+// `sink_copies` sinks a copy past both an outer skip branch and an inner skip branch into 2 disjoint
+// multi-block subtrees, and refuses 2-sink duplication when one sink block can reach the other.
+@test
+fn sink_copies_splits_two_subtrees_and_rejects_reaching_pair() {
+    let lir = M"(lir ptr 8
+sym @consume fn global noinline
+sym @f_subtrees fn global noinline
+sym @f_reach fn global noinline
+sym @drive_sub fn global
+sym @drive_reach fn global
+fn @consume
+  sig (ptr) -> i64
+b0(v0: ptr):
+  v1 = load.i64 v0 align 3
+  v2 = load.i64 v0+24 align 3
+  v3 = add.i64 v1, v2
+  ret v3
+fn @f_subtrees
+  sig (ptr, i64, i64) -> i64
+  slot s0 size 32 align 3
+b0(v0: ptr, v1: i64, v2: i64):
+  v3 = slotaddr s0
+  v4 = iconst.i64 32
+  memcpy v3, v0, v4
+  v5 = iconst.i64 0
+  v6 = icmp.eq v1, v5
+  br v6, b1, b2
+b1:
+  v7 = iconst.i64 99
+  ret v7
+b2:
+  v8 = iconst.i64 1
+  v9 = icmp.eq v1, v8
+  br v9, b3, b6
+b3:
+  v10 = call.i64 @consume(v3) : (ptr) -> i64
+  v11 = icmp.ne v2, v5
+  br v11, b4, b5
+b4:
+  v12 = call.i64 @consume(v3) : (ptr) -> i64
+  v13 = add.i64 v10, v12
+  ret v13
+b5:
+  ret v10
+b6:
+  v14 = icmp.eq v2, v5
+  br v14, b7, b8
+b7:
+  v15 = iconst.i64 88
+  ret v15
+b8:
+  v16 = call.i64 @consume(v3) : (ptr) -> i64
+  v17 = iconst.i64 5
+  v18 = add.i64 v16, v17
+  ret v18
+fn @f_reach
+  sig (ptr, i64) -> i64
+  slot s0 size 32 align 3
+b0(v0: ptr, v1: i64):
+  v2 = slotaddr s0
+  v3 = iconst.i64 32
+  memcpy v2, v0, v3
+  v4 = iconst.i64 0
+  v5 = icmp.eq v1, v4
+  br v5, b1, b2
+b1:
+  v6 = call.i64 @consume(v2) : (ptr) -> i64
+  jmp b4(v6)
+b2:
+  v7 = iconst.i64 1
+  v8 = icmp.eq v1, v7
+  br v8, b3, b4(v4)
+b3:
+  v9 = iconst.i64 7
+  ret v9
+b4(v10: i64):
+  v11 = call.i64 @consume(v2) : (ptr) -> i64
+  v12 = add.i64 v10, v11
+  ret v12
+fn @drive_sub
+  sig (i64, i64) -> i64
+  slot s0 size 32 align 3
+b0(v0: i64, v1: i64):
+  v2 = slotaddr s0
+  v3 = iconst.i64 11
+  v4 = iconst.i64 22
+  v5 = iconst.i64 33
+  v6 = iconst.i64 44
+  store v3, v2 align 3
+  store v4, v2+8 align 3
+  store v5, v2+16 align 3
+  store v6, v2+24 align 3
+  v7 = call.i64 @f_subtrees(v2, v0, v1) : (ptr, i64, i64) -> i64
+  ret v7
+fn @drive_reach
+  sig (i64) -> i64
+  slot s0 size 32 align 3
+b0(v0: i64):
+  v1 = slotaddr s0
+  v2 = iconst.i64 11
+  v3 = iconst.i64 22
+  v4 = iconst.i64 33
+  v5 = iconst.i64 44
+  store v2, v1 align 3
+  store v3, v1+8 align 3
+  store v4, v1+16 align 3
+  store v5, v1+24 align 3
+  v6 = call.i64 @f_reach(v1, v0) : (ptr, i64) -> i64
+  ret v6
+)";
+    let (before, after) = optimized(lir);
+    let ts = text_of(&after, "f_subtrees");
+    let b3_pos = ts.as_str().find("\nb3:");
+    assert(b3_pos >= 0, ts.as_str());
+    let head_text = String::from_str(ts.as_str().slice(0, b3_pos as usize));
+    assert_eq(count_of(&head_text, "memcpy"), 0);
+    assert_eq(count_of(&ts, "memcpy"), 2);
+    let tr = text_of(&after, "f_reach");
+    assert_eq(count_of(&tr, "memcpy"), 1);
+    let s0: []u64 = [0, 0];
+    let s1: []u64 = [1, 0];
+    let s2: []u64 = [1, 1];
+    let s3: []u64 = [2, 0];
+    let s4: []u64 = [2, 1];
+    same_result(&before, &after, "drive_sub", s0, 99);
+    same_result(&before, &after, "drive_sub", s1, 55);
+    same_result(&before, &after, "drive_sub", s2, 110);
+    same_result(&before, &after, "drive_sub", s3, 88);
+    same_result(&before, &after, "drive_sub", s4, 60);
+    let r0: []u64 = [0];
+    let r1: []u64 = [1];
+    let r2: []u64 = [2];
+    same_result(&before, &after, "drive_reach", r0, 110);
+    same_result(&before, &after, "drive_reach", r1, 7);
+    same_result(&before, &after, "drive_reach", r2, 55);
+}
+
+// `Run::finish` marks defined internal/pkg_internal functions whose every direct call site is in a
+// `BLOCK_RARE` block and whose address is never taken as `Sym.rare_callee`, enabling `cold_abi` and
+// `preserve_most` on both arm64 and x86-64 while excluding warm-called and address-taken functions.
+@test
+fn rare_only_internal_callee_gets_cold_abi_and_preserve_most() {
+    let lir = M"(lir ptr 8
+sym @ext_work fn global ext
+sym @rare_only fn local noinline
+sym @pkg_rare fn global noinline
+sym @warm_used fn local noinline
+sym @addr_used fn local noinline
+sym @caller fn global
+fn @rare_only
+  sig (i64) -> i64
+b0(v0: i64):
+  v1 = call.i64 @ext_work(v0) : (i64) -> i64
+  ret v1
+fn @pkg_rare
+  sig (i64) -> i64
+b0(v0: i64):
+  v1 = call.i64 @ext_work(v0) : (i64) -> i64
+  ret v1
+fn @warm_used
+  sig (i64) -> i64
+b0(v0: i64):
+  v1 = call.i64 @ext_work(v0) : (i64) -> i64
+  ret v1
+fn @addr_used
+  sig (i64) -> i64
+b0(v0: i64):
+  v1 = call.i64 @ext_work(v0) : (i64) -> i64
+  ret v1
+fn @caller
+  sig (i64, i64) -> i64
+b0(v0: i64, v1: i64):
+  v2 = call.i64 @warm_used(v0) : (i64) -> i64
+  v3 = symaddr @addr_used
+  v4 = iconst.i64 0
+  v5 = icmp.ne v1, v4
+  br v5, b1, b2
+b1: unlikely
+  v6 = call.i64 @rare_only(v2) : (i64) -> i64
+  v7 = call.i64 @pkg_rare(v6) : (i64) -> i64
+  v8 = call.i64 @addr_used(v7) : (i64) -> i64
+  ret v8
+b2:
+  v9 = ptrtoint.i64 v3
+  v10 = add.i64 v2, v9
+  ret v10
+)";
+    let mut err = String::new();
+    let mut pk = lparse::parse(lir, &mut err).unwrap();
+    let s_rare = pk.find_symbol("rare_only");
+    let s_pkg = pk.find_symbol("pkg_rare");
+    let s_warm = pk.find_symbol("warm_used");
+    let s_addr = pk.find_symbol("addr_used");
+    pk.syms.index_mut(s_rare as usize).internal = true;
+    pk.syms.index_mut(s_pkg as usize).pkg_internal = true;
+    pk.syms.index_mut(s_warm as usize).internal = true;
+    pk.syms.index_mut(s_addr as usize).internal = true;
+    let sealed = Vector::<bool>::new();
+    lrun::optimize(
+        &mut pk,
+        &sealed,
+        lopt::Config {
+            inline: il::SPEED,
+            loops: lu::Budgets {
+                peel: 0,
+                partial: 0,
+                version: 0,
+                version_checks: u32::MAX,
+                unswitch: 0,
+                rotate: 0,
+                vector: 0,
+                interleave: 0,
+                fin: 0,
+            },
+            jobs: 1,
+        },
+    );
+    assert(pk.syms[s_rare as usize].rare_callee, "rare_only marked rare_callee");
+    assert(pk.syms[s_pkg as usize].rare_callee, "pkg_rare marked rare_callee");
+    assert(!pk.syms[s_warm as usize].rare_callee, "warm_used not marked rare_callee");
+    assert(!pk.syms[s_addr as usize].rare_callee, "addr_used not marked rare_callee");
+    assert(place::cold_abi(pk.syms[s_rare as usize], "rare_only"), "rare_only gets cold_abi");
+    assert(place::preserve_most(&pk, s_rare, 0), "rare_only gets preserve_most");
+    assert(place::preserve_most(&pk, s_pkg, 0), "pkg_rare gets preserve_most");
+    assert(!place::preserve_most(&pk, s_warm, 0), "warm_used stays standard ABI");
+    assert(!place::preserve_most(&pk, s_addr, 0), "addr_used stays standard ABI");
+    // Compiles cleanly on both arm64 and x86-64 (Linux + Windows).
+    let mut fs = Vector::<u32>::new();
+    for s in 0..pk.syms.len() as u32 {
+        if pk.syms[s as usize].kind == SK_FUNC && pk.syms[s as usize].def != NONE {
+            fs.push(s);
+        }
+    }
+    let ds = Vector::<u32>::new();
+    let targets: [(str, str); 3] = [("linux", "aarch64"), ("linux", "x86_64"), ("windows", "x86_64")];
+    for t in targets {
+        let mut obj = Vector::<u8>::new();
+        let mut why = String::new();
+        assert(
+            nat::object(&pk, tgt::axis_index(t.0, false), tgt::axis_index(t.1, true), &fs, &ds, "", &mut obj, &mut why),
+            why.as_str(),
+        );
+    }
+}
+
+// A SIMD-dispatched function (`il::dispatch_of` non-empty) tail-jumps directly to separate `__fs*` copy
+// symbols, so `mark_rare_callees` must keep it on the standard ABI even when only called from a rare block.
+@test
+fn simd_dispatched_rare_callee_keeps_standard_abi() {
+    let lir = M"(lir ptr 8
+sym @__sc_simd_lv data global
+sym @ext_work fn global ext
+sym @vec_rare__fs01 fn local noinline
+sym @vec_rare fn local noinline
+sym @caller fn global
+fn @vec_rare__fs01
+  sig (i64) -> i64
+b0(v0: i64):
+  v1 = call.i64 @ext_work(v0) : (i64) -> i64
+  ret v1
+fn @vec_rare
+  sig (i64) -> i64
+b0(v0: i64):
+  v1 = symaddr @__sc_simd_lv
+  v2 = aload.i8 v1 relaxed
+  v3 = iconst.i8 1
+  v4 = icmp.uge v2, v3
+  br v4, b1, b2
+b1:
+  v5 = call.i64 @vec_rare__fs01(v0) : (i64) -> i64
+  ret v5
+b2:
+  v6 = call.i64 @ext_work(v0) : (i64) -> i64
+  ret v6
+fn @caller
+  sig (i64, i64) -> i64
+b0(v0: i64, v1: i64):
+  v2 = iconst.i64 0
+  v3 = icmp.ne v1, v2
+  br v3, b1, b2
+b1: unlikely
+  v4 = call.i64 @vec_rare(v0) : (i64) -> i64
+  ret v4
+b2:
+  ret v0
+)";
+    let mut err = String::new();
+    let mut pk = lparse::parse(lir, &mut err).unwrap();
+    let s_disp = pk.find_symbol("vec_rare");
+    let s_copy = pk.find_symbol("vec_rare__fs01");
+    pk.syms.index_mut(s_disp as usize).internal = true;
+    pk.syms.index_mut(s_copy as usize).internal = true;
+    let sealed = Vector::<bool>::new();
+    lrun::optimize(
+        &mut pk,
+        &sealed,
+        lopt::Config {
+            inline: il::SPEED,
+            loops: lu::Budgets {
+                peel: 0,
+                partial: 0,
+                version: 0,
+                version_checks: u32::MAX,
+                unswitch: 0,
+                rotate: 0,
+                vector: 0,
+                interleave: 0,
+                fin: 0,
+            },
+            jobs: 1,
+        },
+    );
+    assert(!pk.syms[s_disp as usize].rare_callee, "SIMD-dispatched callee must not be marked rare_callee");
+    assert(!place::preserve_most(&pk, s_disp, 0), "SIMD-dispatched callee stays standard ABI");
+    assert(!place::preserve_most(&pk, s_copy, 0), "SIMD copy stays standard ABI");
+}
+
+// `LoopOpt::close` must only land the values read under each exit target: passing a loop-body value
+// (used only by a body-exited panic block) on the loop header's normal exit edge breaks SSA dominance
+// and crashes x86-64 codegen when the versioned/rotated preheader emits that edge before the loop body.
+@test
+fn loop_close_per_target_exit_values() {
+    let lir = M"(lir ptr 8
+sym @__sc_bc_delta tls global
+sym @step fn global ext
+sym @sink fn global ext
+sym @loop_two_exits fn global
+fn @loop_two_exits
+  sig (ptr, i64, i64) -> i64
+b0(v0: ptr, v1: i64, v2: i64):
+  v3 = iconst.i64 0
+  v4 = iconst.i64 1
+  jmp b1(v3, v3)
+b1(v5: i64, v6: i64):
+  v7 = symaddr @__sc_bc_delta
+  v8 = load.i64 v7 align 3 tbaa 14
+  v9 = icmp.ult v5, v1
+  br v9, b2, b4
+b2:
+  v10 = call.i64 @step(v5) : (i64) -> i64
+  v11 = icmp.ult v5, v2
+  br v11, b3, b5
+b3:
+  v12 = ptradd v0, v5 * 8 inbounds
+  v13 = load.i64 v12 align 3 tbaa 4
+  v14 = add.i64 v6, v13
+  v15 = add.i64 v5, v4
+  jmp b1(v15, v14)
+b4:
+  v16 = add.i64 v6, v8
+  ret v16
+b5: unlikely
+  call @sink(v10) : (i64) -> void
+  panic "index out of bounds"
+)";
+    let bu = lu::Budgets {
+        peel: 0,
+        partial: 0,
+        version: 256,
+        version_checks: u32::MAX,
+        unswitch: 0,
+        rotate: 64,
+        vector: 0,
+        interleave: 0,
+        fin: 0,
+    };
+    let (before, after) = optimized_loops(lir, 0, false, bu);
+    let s = after.find_symbol("loop_two_exits");
+    assert(
+        after.bodies[after.syms[s as usize].def as usize].blocks.len() > before.bodies[before.syms[before.find_symbol(
+            "loop_two_exits",
+        ) as usize].def as usize].blocks.len(),
+        "loop must actually be versioned so close runs on both exit targets",
+    );
+    let mut fs = Vector::<u32>::new();
+    fs.push(s);
+    let ds = Vector::<u32>::new();
+    let targets: [(str, str); 3] = [("windows", "x86_64"), ("linux", "x86_64"), ("linux", "aarch64")];
+    for t in targets {
+        let mut obj = Vector::<u8>::new();
+        let mut why = String::new();
+        assert(
+            nat::object(
+                &after,
+                tgt::axis_index(t.0, false),
+                tgt::axis_index(t.1, true),
+                &fs,
+                &ds,
+                "",
+                &mut obj,
+                &mut why,
+            ),
+            why.as_str(),
+        );
+    }
+}
+
+// `Opt::agg_chunk` and the `aggp` entry hoist must skip loads already moved by `sink_load` (or `hoist`),
+// otherwise the same load is emitted in both `extra` (entry) and `pre` (a later block), leaving earlier
+// sibling blocks referencing a value whose final definition lives in a non-dominating block.
+@test
+fn agg_chunk_ignores_sunk_aggregate_load() {
+    let lir = M"(lir ptr 8
+sym @make_tmp fn local noinline
+sym @use_span fn global ext
+sym @f fn global
+fn @make_tmp
+  sig (ptr) -> void
+b0(v0: ptr):
+  v1 = iconst.i64 42
+  store v1, v0 align 3
+  ret
+fn @f
+  layout l0 size 8 align 2 [0 i32, 4 i32]
+  sig (i64, l0) -> i64
+  ref p1 8 noalias
+  slot s0 size 8 align 3
+b0(v0: i64, v1: ptr):
+  v2 = slotaddr s0
+  v3 = iconst.i64 0
+  v4 = icmp.ne v0, v3
+  br v4, b2, b1
+b1:
+  v5 = load.i32 v1 align 2
+  v6 = load.i32 v1+4 align 2
+  v7 = add.i32 v5, v6
+  v8 = zext.i64 v7
+  jmp b3(v8)
+b2:
+  jmp b3(v0)
+b3(v9: i64):
+  v10 = load.i64 v1 align 2
+  call @make_tmp(v2) : (ptr) -> void
+  call @use_span(v10) : (i64) -> void
+  ret v9
+)";
+    let (_, after) = optimized_copying(lir, 8);
+    let mut fs = Vector::<u32>::new();
+    fs.push(after.find_symbol("f"));
+    fs.push(after.find_symbol("make_tmp"));
+    let ds = Vector::<u32>::new();
+    let targets: [(str, str); 2] = [("windows", "x86_64"), ("linux", "aarch64")];
+    for t in targets {
+        let mut obj = Vector::<u8>::new();
+        let mut why = String::new();
+        assert(
+            nat::object(
+                &after,
+                tgt::axis_index(t.0, false),
+                tgt::axis_index(t.1, true),
+                &fs,
+                &ds,
+                "",
+                &mut obj,
+                &mut why,
+            ),
+            why.as_str(),
+        );
+    }
+}
+
+// SLP vectorizes adjacent `-fblock-counts` i64 counter increments (`TBAA_COUNT = 15`) into `v2i64`;
+// the LIR verifier must accept `TBAA_COUNT` on integer vectors whose lane type is `i64`.
+@test
+fn verify_vectorized_tbaa_count_load_store() {
+    let lir = M"(lir ptr 8
+sym @f fn global
+fn @f
+  sig (ptr) -> void
+b0(v0: ptr):
+  v1 = wconst.v2i64 0x1, 0x1
+  v2 = load.v2i64 v0 align 3 tbaa 15
+  v3 = add.v2i64 v2, v1
+  store v3, v0 align 3 tbaa 15
+  ret
+)";
+    let mut err = String::new();
+    let pk = lparse::parse(lir, &mut err).unwrap();
+    verified(&pk);
 }

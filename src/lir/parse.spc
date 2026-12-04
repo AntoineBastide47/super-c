@@ -749,17 +749,18 @@ extend<'a> Parser<'a> {
         let w = self.word();
         let s = w.ends_with(".s");
         let bo = w.ends_with(".b");
+        let nn = w.ends_with(".n");
         let t = type_of_text(
-            if s || bo {
+            if s || bo || nn {
                 w.slice(0, w.len() - 2)
             } else {
                 w
             },
         );
-        if t == T_NONE || s && t != T_I8 && t != T_I16 || bo && t != T_I8 {
+        if t == T_NONE || s && t != T_I8 && t != T_I16 || bo && t != T_I8 || nn && t != T_PTR {
             return self.fail("expected a machine type");
         }
-        *out = t as u32 | ast::pick(s, SIG_SEXT, 0) | ast::pick(bo, SIG_BOOL, 0);
+        *out = t as u32 | ast::pick(s, SIG_SEXT, 0) | ast::pick(bo, SIG_BOOL, 0) | ast::pick(nn, SIG_NONNULL, 0);
         return true;
     }
 

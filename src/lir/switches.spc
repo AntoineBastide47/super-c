@@ -595,10 +595,40 @@ struct Sw {
 // and truncations when `trunc`; `all`, its type's mask, when unknown. Without `trunc` the value's register
 // holds no bits past it.
 fn top_of(b: &Body, v: Value, all: u64, ptr: u32, depth: u32, trunc: bool) u64 {
-    if (v & (VPARAM | VFLAG)) != 0 || v == VNONE {
+    if v == VNONE {
+        return all;
+    }
+    if (v & VFLAG) != 0 {
+        return ast::pick(1u64 < all, 1u64, all);
+    }
+    if (v & VPARAM) != 0 {
+        let e = b.blocks[0];
+        let p = v & ~VPARAM;
+        if p >= e.param_start && p < e.param_start + e.param_len as u32 {
+            let k = p - e.param_start;
+            if k < 64 && (b.bools >> k as u64 & 1) != 0 {
+                return ast::pick(1u64 < all, 1u64, all);
+            }
+            for x in 0..b.ranges.len() / 3 {
+                let head = b.ranges[3 * x];
+                if head >> 1 == k as u64 {
+                    let sg = (head & 1) != 0;
+                    let lo = b.ranges[3 * x + 1];
+                    let hi = b.ranges[3 * x + 2];
+                    if !sg || lo as i64 >= 0 {
+                        let u = hi & all;
+                        return ast::pick(u < all, u, all);
+                    }
+                    break;
+                }
+            }
+        }
         return all;
     }
     let t = b.insts[v as usize];
+    if (t.op == O_CALL || t.op == O_CALLIND) && (b.pool[t.b as usize + 2] & (AGG | SIG_BOOL)) == SIG_BOOL {
+        return ast::pick(1u64 < all, 1u64, all);
+    }
     let lb = load_bound(t, all);
     if lb.is_some() {
         return lb.unwrap();

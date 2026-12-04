@@ -3985,9 +3985,31 @@ extend Lowerer {
             let end_k = pick(rd.end != NODE_NONE && epl == ir::IR_NONE, ecst, ir::IR_NONE);
             self.body.ranges.push(ir::RangeLoop { head: head, ind: l, end_pl: epl, end_k: end_k });
         }
+        // A small constant-bound range (<= 64 iterations) over a builtin integer with an immutable binding
+        // needs no safepoint or chunking when its body has no calls, drops, or inner loops (`chunk_free`),
+        // unless cancellation checks are enabled.
+        let mut tiny = false;
+        if rd.end != NODE_NONE && ecst != ir::IR_NONE && self.counted_ty(ity) && !self.binding_mut(d.binding) && self.loop_ticks() {
+            let cancel_on = self.in_defer == 0 && self.chk_mask == 0 && unsafe (&*self.pkg).cancel_used && self.chk_enabled();
+            let so = *self.body.operands.at(sop as usize);
+            let ec = *self.body.constants.at(ecst as usize);
+            if !cancel_on && so.kind == ir::OP_CONST && self.body.constants.at(so.data as usize).kind == ir::CK_INT && ec.kind == ir::CK_INT {
+                let lo = self.body.constants.at(so.data as usize).val;
+                let hi = ec.val;
+                let lim: u64 = pick(rd.inclusive, 63u64, 64u64);
+                let sg = !bt_is_unsigned(unsafe self.f.ty(ity).as_data.builtin);
+                tiny = if sg {
+                    lo <= hi && (hi as u64).wrapping_sub(lo as u64) <= lim
+                } else {
+                    lo as u64 <= hi as u64 && hi as u64 - lo as u64 <= lim
+                };
+            }
+        }
         // An exclusive range over a builtin integer whose binding the body cannot assign is a
         // counted loop: its tick moves to the chunk top (`chunk_open`, `chunk_close`).
-        let counted = rd.end != NODE_NONE && !rd.inclusive && self.counted_ty(ity) && !self.binding_mut(d.binding) && self.loop_ticks();
+        let counted = !tiny && rd.end != NODE_NONE && !rd.inclusive && self.counted_ty(ity) && !self.binding_mut(
+            d.binding,
+        ) && self.loop_ticks();
         let mut pre = ir::IR_NONE;
         let mut inner = ir::IR_NONE;
         if rd.end == NODE_NONE {
@@ -4002,8 +4024,22 @@ extend Lowerer {
                 inner = self.chunk_open(sp, &mut pre);
             }
         }
-        self.loop_body(d.label, exit, step, 0, d.body, id, sp, self.scope_locals.len(), self.defers.len(), !counted);
+        self.loop_body(
+            d.label,
+            exit,
+            step,
+            0,
+            d.body,
+            id,
+            sp,
+            self.scope_locals.len(),
+            self.defers.len(),
+            !counted && !tiny,
+        );
         self.seal(ir::goto_term(step, sp), step);
+        if tiny && !self.chunk_free(body_b) {
+            self.safepoint(sp);
+        }
         if rd.inclusive {
             // The body ran with `i <= end`: step only while `i < end`, so an end at the type's
             // maximum ends the loop instead of wrapping or trapping the increment.

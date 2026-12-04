@@ -335,11 +335,11 @@ extend Verifier {
             if (t.aux & MEM_RANGE) != 0 && (op != O_LOAD || !is_int(vt) || vt == T_PTR || vt == T_I128) {
                 return self.fail_at(name, b, i, "a bounded load of an integer");
             }
-            let count_ok = tbaa(t) == TBAA_COUNT as usize && vt == T_I64 || tbaa(t) == TBAA_COUNT_DELTA as usize && (vt == T_I64 || vt == T_I32) && type_bytes(
-                vt,
-                p.ptr_bytes,
-            ) == p.ptr_bytes;
-            if tbaa(t) != 0 && tbaa(t) != tbaa_of(vt) as usize && !count_ok {
+            let st = ast::pick(is_vec(vt), lane_type(vt), vt);
+            let extra_ok = (tbaa(t) == TBAA_BOOL as usize || tbaa(t) == TBAA_ENUM as usize) && st == T_I8 || tbaa(t) == TBAA_COUNT as usize && st == T_I64 || tbaa(
+                t,
+            ) == TBAA_COUNT_DELTA as usize && (vt == T_I64 || vt == T_I32) && type_bytes(vt, p.ptr_bytes) == p.ptr_bytes;
+            if tbaa(t) != 0 && tbaa(t) != tbaa_of(vt) as usize && !extra_ok {
                 return self.fail_at(name, b, i, "a type tag of the accessed type");
             }
             let base = self.base_of(t.a);
@@ -1344,7 +1344,7 @@ const fn sig_valid(b: &Body, s: u32, ptr: u32) bool {
             }
         } else if k == np && pt == T_NONE as u32 {
             continue;
-        } else if (pt & SIG_SEXT) != 0 && pt != (SIG_SEXT | T_I8 as u32) && pt != (SIG_SEXT | T_I16 as u32) || (pt & SIG_BOOL) != 0 && (k != np || pt != (SIG_BOOL | T_I8 as u32)) || (pt & ~(SIG_SEXT | SIG_BOOL)) > 255 || !type_ok(
+        } else if (pt & SIG_SEXT) != 0 && pt != (SIG_SEXT | T_I8 as u32) && pt != (SIG_SEXT | T_I16 as u32) || (pt & SIG_BOOL) != 0 && (k != np || pt != (SIG_BOOL | T_I8 as u32)) || (pt & SIG_NONNULL) != 0 && (k != np || pt != (SIG_NONNULL | T_PTR as u32)) || (pt & ~(SIG_SEXT | SIG_BOOL | SIG_NONNULL)) > 255 || !type_ok(
             pt as u8,
         ) {
             return false;
@@ -1436,7 +1436,13 @@ pub(package) const fn call_fits(cb: &Body, b: &Body, ks: u32) bool {
     let cn = cb.pool[cs];
     let kn = b.pool[k];
     let kfixed = b.pool[k + 1] & ~SIG_VARIADIC;
-    let mut ok = same_type(cb, cb.pool[cs + 2], b, b.pool[k + 2]);
+    let rx = cb.pool[cs + 2];
+    let ry = b.pool[k + 2];
+    let mut ok = if (rx & AGG) == 0 && (ry & AGG) == 0 {
+        (rx & ~SIG_NONNULL) == (ry & ~SIG_NONNULL) && ((ry & SIG_NONNULL) == 0 || (rx & SIG_NONNULL) != 0)
+    } else {
+        same_type(cb, rx, b, ry)
+    };
     ok = ok && if (cb.pool[cs + 1] & SIG_VARIADIC) != 0 {
         kfixed == cn
     } else {
@@ -1493,6 +1499,12 @@ fn push_sig_type(b: &Body, t: u32, out: &mut String) {
         out.push_str("]");
     } else {
         lprint::push_type(t as u8, out);
-        out.push_str(ast::pick((t & SIG_SEXT) != 0, ".s", ast::pick((t & SIG_BOOL) != 0, ".b", "")));
+        out.push_str(
+            ast::pick(
+                (t & SIG_SEXT) != 0,
+                ".s",
+                ast::pick((t & SIG_BOOL) != 0, ".b", ast::pick((t & SIG_NONNULL) != 0, ".n", "")),
+            ),
+        );
     }
 }

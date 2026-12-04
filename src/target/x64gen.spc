@@ -163,6 +163,12 @@ const VSCR_SYSV: u64 = 0x3F000000; // xmm8..xmm13
 const VSCR_SYSV_BARE: u64 = 0x3FF00000; // xmm4..xmm13
 
 const XFIX_WIN: u64 = 0xF0C8; // rbx rsi rdi r12 r13 r14 r15
+// Extra caller-saved registers saved by an internal `preserve_most` callee (`place::preserve_most`):
+// every GP/XMM scratch register except return registers (rax, rdx, xmm0, xmm1) and ABI callee-saved ones.
+const PM_X_SYSV: u64 = 0x0FC2; // rcx rsi rdi r8 r9 r10 r11
+const PM_X_WIN: u64 = 0x0F02; // rcx r8 r9 r10 r11
+const PM_V_SYSV: u64 = 0xFFFC0000; // xmm2..xmm15
+const PM_V_WIN: u64 = 0x003C0000; // xmm2..xmm5
 // A sibling call's jump (`tails`) through the register in its low byte rather than to a symbol or r11.
 const TAIL_REG: u32 = 0xFFFFFF00;
 
@@ -800,6 +806,8 @@ pub(package) struct Gen {
     clate: Vector<u32>,
     ckeep: Vector<u32>,
     crefmv: Vector<bool>,
+    // Whether the current body uses the internal preserve-most convention (`place::preserve_most`).
+    pm: bool,
 }
 
 extend Gen {
@@ -1975,6 +1983,17 @@ extend Gen {
         if t.op == O_SELECT && (t.a & (VPARAM | VFLAG)) == 0 && t.a != VNONE && self.cr.lv.pfold[t.a as usize] {
             return 6;
         }
+        // An inline overlapping `memcpy` loads every <16-byte tail chunk (8, 4, 2, 1) into its own GP
+        // temporary while holding both base pointers: up to 2 + popcount(n & 15) <= 6 GP registers.
+        if t.op == O_MEMCPY && t.aux == MEM_OVERLAP {
+            let mut n: u64 = 0;
+            if self.cr.const_of(t.c, &mut n) && n <= MEM_INLINE && !(n <= 16 && (n & n - 1) == 0) {
+                let tail = (n & 15).count_ones() as u32;
+                if tail >= 3 {
+                    return 2 + tail;
+                }
+            }
+        }
         if t.op >= O_SHL && t.op <= O_ASHR || t.op == O_SELECT || self.folds_both(t) {
             return 5;
         }
@@ -2173,6 +2192,44 @@ extend Gen {
         }
     }
 
+    // Whether call instruction `t` calls an internal preserve-most callee.
+    const fn is_pm_call(self: &Self, t: Inst) bool {
+        if t.op != O_CALL {
+            return false;
+        }
+        let b = self.cr.b();
+        return place::preserve_most(unsafe &*self.cr.pkg, b.syms[t.a as usize], b.pool[t.b as usize + 1]);
+    }
+
+    // Registers clobbered by a preserve-most call whose layout is in `self.cr.lay`: return registers
+    // (rax, rdx, xmm0, xmm1), AVX-512 upper xmm16..xmm31 (and all xmm/ymm when `self.ymm` runs
+    // `vzeroupper`), plus any GP/XMM argument or sret register written by this call.
+    const fn pm_clob(self: &Self) u64 {
+        let mut m: u64 = bit(x::RAX) | bit(x::RDX) | bit(V0) | bit(V0 + 1) | VUPPER;
+        if self.ymm {
+            m |= 0xFFFF0000u64;
+        }
+        if self.cr.lay.ret.kind == ab::L_SRET {
+            m |= bit(self.arg(0));
+        }
+        for k in 0..self.cr.lay.locs.len() {
+            let loc = self.cr.lay.locs[k];
+            if loc.kind == ab::L_REG || loc.kind == ab::L_REF_REG {
+                for q in 0..loc.n as u32 {
+                    m |= bit(preg(self.cr.lay.parts[(loc.p0 + q) as usize]));
+                }
+            }
+        }
+        return m;
+    }
+
+    // Whether preserve-most call `t` clobbers no scratch home register (or Windows ymm home).
+    fn pm_preserves_homes(self: &mut Self, t: Inst) bool {
+        self.call_layout(t);
+        let homes = ast::pick(self.win, XSCR_WIN | ast::pick(self.ymm, VSAVE_WIN, 0u64), XSCR_SYSV | VSCR_SYSV);
+        return !self.cr.lay.unknown && (self.pm_clob() & homes) == 0;
+    }
+
     // `cpre` and `cpos`: the calls that return to a use (`clobbers`, not `dead_end`)
     // before each instruction index, and the blocks holding one before each layout position; `vpre` and
     // `vpos` the same for the ones that write the vector homes (`vclob`).
@@ -2194,6 +2251,7 @@ extend Gen {
             // A sibling call does not come back: the body around it may be a leaf. A block out of the layout
             // (the run-time copies' dispatch, which `dispatch` emits) has no code here.
             let d = self.cr.lv.def_blk[i];
+            let intr = t.op == O_CALL && self.cr.intrinsic(t.a).len() != 0;
             let c = self.cr.lv.pos[d as usize] != NONE && self.calls(t) && !lv::dead_end(
                 unsafe &*self.cr.pkg,
                 b,
@@ -2202,7 +2260,7 @@ extend Gen {
                 &mut self.cr.uses,
             ) && !(t.op == O_CALL && gc::sib_shape(self, i as u32, t, true)) && !self.cr.mem_tail(i as u32, t);
             self.cr.cret[i] = c;
-            if c && self.cr.rare(i as u32) {
+            if c && (self.cr.rare(i as u32) || !intr && self.is_pm_call(t) && self.pm_preserves_homes(t)) {
                 self.cr.rarec[i] = true;
             } else if c {
                 self.cr.cpre[i + 1] = 1;
@@ -3388,8 +3446,14 @@ extend Gen as gc::NativeGen {
     }
 
     fn keeps_saved(self: &mut Self, i: u32) bool {
-        let wide = ast::pick(self.vclob(self.cr.b().insts[i as usize]), self.vsave(), 0u64);
-        let m = self.cr.held & self.cr.fixed_busy & ~self.xfix & (~self.vsave() | wide);
+        let t = self.cr.b().insts[i as usize];
+        let mut clob: u64 = ~0u64;
+        if self.is_pm_call(t) {
+            self.call_layout(t);
+            clob = self.pm_clob();
+        }
+        let wide = ast::pick(self.vclob(t), self.vsave(), 0u64) & clob;
+        let m = self.cr.held & self.cr.fixed_busy & ~self.xfix & (~self.vsave() | wide) & clob;
         return gc::keeps_saved(&mut self.cr, i, m, wide, 16);
     }
 
@@ -3398,8 +3462,14 @@ extend Gen as gc::NativeGen {
         if !all && (self.cr.cpre[i as usize + 1] == self.cr.cpre[i as usize] || self.cr.lv.seg_past.len() == 0) {
             return 0;
         }
-        let wide = ast::pick(all && self.vclob(self.cr.b().insts[i as usize]), self.vsave(), 0u64);
-        let m = self.cr.held & self.cr.fixed_busy & ~self.xfix & (~self.vsave() | wide);
+        let t = self.cr.b().insts[i as usize];
+        let mut clob: u64 = ~0u64;
+        if self.is_pm_call(t) {
+            self.call_layout(t);
+            clob = self.pm_clob();
+        }
+        let wide = ast::pick(all && self.vclob(t), self.vsave(), 0u64) & clob;
+        let m = self.cr.held & self.cr.fixed_busy & ~self.xfix & (~self.vsave() | wide) & clob;
         let _ = gc::save_scratch_collect(self, i, m, wide, all);
         for k in 0..self.cr.csave.len() {
             let r = self.cr.csave[k];
@@ -4055,7 +4125,9 @@ extend Gen {
             return ok && self.dispatcher(s, local, lo, !ly.ext && !(p.pic && ly.linkage == SL_GLOBAL));
         }
         let mut lv = replace(&mut self.copies, Vector::<u32>::new());
-        place::copy_levels(p, b, copy_differs, &mut lv);
+        if b.naked || b.sig == NONE || !place::preserve_most(p, s, b.pool[b.sig as usize + 1]) {
+            place::copy_levels(p, b, copy_differs, &mut lv);
+        }
         if lv.len() == 0 {
             self.copies = lv;
             return self.func_body(s, local);
@@ -4219,7 +4291,8 @@ extend Gen {
             self.cr.lv.after.truncate(0);
             self.cr.lv.run(b);
         }
-        self.cr.shrink = !self.cr.no_shrink && self.shrinkable();
+        self.pm = !b.naked && b.sig != NONE && place::preserve_most(unsafe &*self.cr.pkg, s, b.pool[b.sig as usize + 1]);
+        self.cr.shrink = !self.pm && !self.cr.no_shrink && self.shrinkable();
         self.ec.clear();
         if self.cr.shrink {
             self.cr.lv.relayout(b);
@@ -4258,12 +4331,15 @@ extend Gen {
             }
         }
         if b.naked {
+            if b.sig != NONE && place::preserve_most(unsafe &*self.cr.pkg, s, b.pool[b.sig as usize + 1]) {
+                return self.cr.refuse("a naked function cannot be cold preserve-most");
+            }
             return gc::naked(self, s);
         }
         self.frame_layout();
-        // Without a frame pointer rbp holds values; a frame aligned past 16 bytes or inline assembly, which
-        // may name rbp, keeps it.
-        let omit = p.omit_fp && self.cr.max_align <= 16 && (self.cr.opf & lv::OP_ASM) == 0;
+        // Without a frame pointer rbp holds values; a frame aligned past 16 bytes, preserve-most, or inline
+        // assembly, which may name rbp, keeps it.
+        let omit = !self.pm && p.omit_fp && self.cr.max_align <= 16 && (self.cr.opf & lv::OP_ASM) == 0;
         let va = (self.cr.opf & lv::OP_VASTART) != 0;
         self.fb = ast::pick(omit, x::IN, x::RBP);
         self.xfix = ast::pick(self.win, XFIX_WIN, XFIX_SYSV) | if omit {
@@ -4282,7 +4358,7 @@ extend Gen {
         // Sibling calls leave the frame first: none with a canary to check, variadic arguments in it, or the
         // address of a slot or of an aggregate parameter that arrives in registers that may outlive it.
         place::held_params(b, &self.cr.self_lay, &mut self.cr.pheld);
-        self.cr.tail_ok = p.tail && self.cr.canary < 0 && !va && place::tail_candidate(b) && !lver::frame_escapes(
+        self.cr.tail_ok = !self.pm && p.tail && self.cr.canary < 0 && !va && place::tail_candidate(b) && !lver::frame_escapes(
             p,
             b,
             &self.cr.pheld,
@@ -7591,6 +7667,8 @@ extend Gen {
         }
         if tpl.len() != 0 {
             self.cr.clob = self.intrin_clob(t, &text);
+        } else if self.is_pm_call(t) {
+            self.cr.clob = self.pm_clob();
         }
         let addr = if tpl.len() != 0 {
             self.gp_renamed(t, &text, &self.cr.lay)
@@ -8405,7 +8483,15 @@ extend Gen {
             return false;
         }
         let th = self.const_thunk(t, &key);
-        gc::spill_for_call(self);
+        if self.is_pm_call(t) {
+            self.call_layout(t);
+            self.cr.clob = self.pm_clob();
+        } else {
+            self.cr.clob = ~0u64;
+        }
+        let none = Vector::<u32>::new();
+        self.spill_around_call(&none, true);
+        self.forget_caller_saved();
         self.upper_clear();
         let at = self.c.call32();
         self.called = true;
@@ -8675,16 +8761,22 @@ extend Gen {
             }
             self.cr.csr |= bit(fp);
         }
+        let pm_csr = if self.pm {
+            ast::pick(self.win, PM_X_WIN | PM_V_WIN, PM_X_SYSV | PM_V_SYSV)
+        } else {
+            0u64
+        };
+        let csr = self.cr.csr | pm_csr;
         let mut regs = Vector::<u8>::new();
         for r in 0..16u32 {
-            if (self.cr.csr & bit(r as u8)) != 0 {
+            if (csr & bit(r as u8)) != 0 {
                 regs.push(r as u8);
             }
         }
-        // The vector registers to save (Microsoft x64), as xmm numbers.
+        // The vector registers to save (Microsoft x64, and preserve-most on both ABIs), as xmm numbers.
         let mut xregs = Vector::<u8>::new();
         for r in V0 as u32..32u32 {
-            if (self.cr.csr & bit(r as u8)) != 0 {
+            if (csr & bit(r as u8)) != 0 {
                 xregs.push(r as u8 - V0);
             }
         }
@@ -8696,9 +8788,9 @@ extend Gen {
         // other code (no slot aligned past 8, no inline assembly) leaves rsp where it falls.
         // A Microsoft x64 body that calls nothing and keeps nothing on the stack but saved registers (no slot,
         // spill or frame register) needs neither the callees' home area nor an aligned frame.
-        let bare = self.win && !self.called && self.cr.canary < 0 && (self.cr.opf & lv::OP_ASM) == 0 && omit && fp == NOREG && self.cr.spill_base == self.out_size && self.cr.spill_top == 0 && self.cr.max_align <= 16;
+        let bare = !self.pm && self.win && !self.called && self.cr.canary < 0 && (self.cr.opf & lv::OP_ASM) == 0 && omit && fp == NOREG && self.cr.spill_base == self.out_size && self.cr.spill_top == 0 && self.cr.max_align <= 16;
         let b = self.cr.b();
-        let mut leaf = !self.win && !self.called && self.cr.canary < 0 && (self.cr.opf & lv::OP_ASM) == 0 || bare;
+        let mut leaf = !self.pm && (!self.win && !self.called && self.cr.canary < 0 && (self.cr.opf & lv::OP_ASM) == 0 || bare);
         for k in 0..b.slots.len() {
             leaf = leaf && b.slots[k].align_log2 <= 3;
         }
@@ -8816,6 +8908,14 @@ extend Gen {
                 self.c.pop(regs[k]);
             }
         } else if npush != 0 {
+            if xregs.len() != 0 {
+                if self.cr.max_align > 16 || (self.cr.opf & lv::OP_ASM) != 0 {
+                    self.c.lea(x::RSP, x::at(x::RBP, -((8 * npush + local) as i32)));
+                }
+                for j in 0..xregs.len() {
+                    self.c.vload(16, xregs[j], x::at(x::RSP, (xsave + 16 * j as u32) as i32));
+                }
+            }
             self.c.lea(x::RSP, x::at(x::RBP, -8 * npush as i32));
             let mut k = regs.len();
             while k > 0 {
@@ -9358,9 +9458,10 @@ extend Gen {
         o.cfi.push(0x0D);
         o.cfi.push(6);
         if npush != 0 {
-            o.cfi.push(0x40 | (push_end - 4) as u8);
+            let dr: []u8 = DWARF_REG;
+            cfa_advance(&mut o.cfi, push_end - 4);
             for k in 0..regs.len() {
-                o.cfi.push(0x80 | regs[k]);
+                o.cfi.push(0x80 | dr[regs[k] as usize]);
                 o.cfi.push((3 + k) as u8);
             }
         }
