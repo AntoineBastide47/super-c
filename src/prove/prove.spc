@@ -46,6 +46,17 @@ import typechecker::render as rnd;
 
 // The paths waiting in one body's walk.
 const PATHS_MAX: usize = 4096;
+// How many calls deep `unwind_free` follows a callee's calls. Each answer is kept (`uw_memo`), so a deep
+// chain of helpers costs one walk of each.
+const UNWIND_DEPTH: u32 = 32;
+// How many kinds of held block (`apart_goal`) a goal's pointer is compared as.
+const APART_KINDS: usize = 8;
+
+// The bit of `inv_locs[j]` in the sets of values a local is made from (`drv`): the last ones share one,
+// which keeps each set a superset; bit 63 is `free`'s receiver.
+const fn drv_bit(j: usize) u64 {
+    return 1u64 << pick(j < 62, j, 62usize) as u64;
+}
 
 // `v` as `n` entries of NONE.
 fn fill(v: &mut Vector<u32>, n: usize) {
@@ -368,8 +379,11 @@ extend<const B: usize> Eval<B> {
             return Some(val_of::<B>(p >> c, x.w, x.sg));
         }
         if x.op == T_CAST {
-            // Past 64 bits (a wide integer's `as`), the value modulo 2^w in the type's signedness.
-            if x.w > 64 && !exact_w(x.w) {
+            // Into an exact integer every value is itself; into a type wider than 64 bits, its bits there.
+            if exact_w(x.w) {
+                return Some(a);
+            }
+            if x.w > 64 {
                 return Some(Terms::<B>::wrap(a, x.w, x.sg));
             }
             return Some(val_of::<B>(bits_of(a, x.w), x.w, x.sg));
@@ -522,6 +536,10 @@ struct Path {
     esc: Vector<u32>, // the locals a reference or pointer made on the path may reach
     aesc: Vector<u32>, // references to the inline arrays such a pointer may reach, those alone (`leak`)
     views: Vector<u64>, // escaped vectors lent only as `[]mut` views: local << 32 | the view
+    // The borrows of `chain_only` locals whose references live on the path: local << 32 | the block of
+    // the call they end with (`chain_end`).
+    copen: Vector<u64>,
+    links: Vector<u64>, // arrays and vectors lent as `[]mut` views no call took yet: place << 32 | the view
     lm: Vector<u64>, // per loop the path is in: header << 32 | its measure at the iteration's start
     pend: Vector<u64>, // the blocks of allocators' results no field holds yet: pointer << 32 | block
     ov: u32, // the path's ownership version (`held_atom`)
@@ -547,6 +565,8 @@ extend Path {
             esc: self.esc.clone(),
             aesc: self.aesc.clone(),
             views: self.views.clone(),
+            copen: self.copen.clone(),
+            links: self.links.clone(),
             lm: self.lm.clone(),
             pend: self.pend.clone(),
             ov: self.ov,
@@ -563,6 +583,14 @@ extend Path {
 
 // A quantifier the walk reached (`Prover::quantifier`): its atom `q` stands for its truth, and its
 // instances walk `E` again over the state it was reached in, with the binding set to a term.
+// The facts of a path as `stated` and `bool_stated` read them, for many queries on one path (`prune_def`):
+// the parts `stated` reaches, and per boolean term the other sides of the equalities of booleans among the
+// facts' conjuncts that name it.
+struct StatedIx {
+    parts: Map<u32, bool>,
+    eqs: Map<u32, Vector<u32>>,
+}
+
 struct QClo {
     cb: *const ir::CoreBody,
     cm: ModuleId,
@@ -577,19 +605,24 @@ struct QClo {
     trig: Vector<u32>, // the terms of `E(k)` that take `k` as an operand (`triggers`)
     w: u16,
     sg: bool,
+    subst: Vector<u64>, // the type arguments of the generic spec function it was reached in (`subst`)
+    ov: u32, // the ownership version it was reached at: its instances' block atoms are of that version
+    // The ADD version of the call whose clauses made it, or NONE: its instances' blocks are the call's
+    // gifts, no block held before the call (`claim_pair`).
+    gift: u32,
 }
 
 // The prover's own functions over sequences (`Prover::sqk`) and the modeled container methods.
 const SQ_EMPTY: u64 = 1;
-const SQ_LEN: u64 = 2; // a sequence's length, a `nat`
-const SQ_AT: u64 = 3; // a sequence's element
+const SQ_LEN: u64 = SEQ_LEN; // a sequence's length, a `nat`
+const SQ_AT: u64 = SEQ_AT; // a sequence's element (the kernel checks its folds: `seq_fold`)
 const SQ_PUSH: u64 = 4;
 const SQ_UPD: u64 = 5;
 const SQ_SUB: u64 = 6;
 const SQ_CAT: u64 = 7;
 const SQ_VIEWV: u64 = 8; // the view of a vector's, a string's or a `str`'s value
 const SQ_VIEWS: u64 = 9; // the view of a slice's value in a memory epoch
-const SQ_VIEWA: u64 = 10; // the view of an array (its value, its length)
+const SQ_VIEWA: u64 = SEQ_VIEWA; // the view of an array (its value, its length)
 const SQ_VLEN: u64 = 11; // the length of a vector's or a string's value, a `usize`
 const SQ_SLEN: u64 = 12; // the length of a slice, a `usize`
 const SQ_EREF: u64 = 14; // a reference to an element of a vector (`T_MREF` of its local or slot, the index)
@@ -600,6 +633,17 @@ const SQ_BLOCK: u64 = 18; // `block(p)`: the block of an `@owned` field (`sq_kin
 const SQ_TAKE: u64 = 19; // `s.take(n)`: `s.subrange(0, n)` (SQ_SUB)
 const SQ_SKIP: u64 = 20; // `s.skip(n)`: `s.subrange(n, s.len())` (SQ_SUB)
 const SQ_FILL: u64 = 21; // `n` bytes of value `c` (a `memset`'s): (c, n)
+// The key of the terms of `CAST_MASK_BITS` (`rvalue`).
+const MASK_BITS_KEY: u64 = 0x4D41534B42495453;
+const SQ_DEMPTY: u64 = 22; // `Dict::empty()`
+const SQ_DHAS: u64 = 23; // `d.has(k)`: (d, k)
+const SQ_DGET: u64 = 24; // `d.get(k)`, the value: (d, k)
+const SQ_DINS: u64 = 25; // `d.insert(k, v)`: (d, k, v)
+const SQ_DREM: u64 = 26; // `d.remove(k)`: (d, k)
+const SQ_DLEN: u64 = 27;
+// The address of member `key` of the value of type key `tk` that pointer `base` points to: (base, key, tk)
+// (`maddr`). Its reads and writes are those of the value at the path's root pointer (`ma_path`).
+const SQ_MADDR: u64 = 28; // `d.len()`, the number of keys, an `int`: (d)
 const VK_LEN: u64 = 32;
 const VK_INDEX: u64 = 34;
 const VK_INDEX_MUT: u64 = 40;
@@ -610,7 +654,7 @@ const VK_SINDEX: u64 = 45; // a view's element read (`index`, `get`, `at`)
 const VK_SHARE: u64 = 46; // `[]mut`'s `as_slice`
 const VK_RANGE: u64 = 47; // a vector's or a view's `index_range` (`v[lo..hi]`), a shared view
 const VK_RANGE_MUT: u64 = 48; // its `index_range_mut`, a `[]mut` view
-const VK_SPTR: u64 = 57; // a `str`'s `ptr`: its pointer member
+const VK_SPTR: u64 = 57; // a `str`'s `ptr`, a slice's `as_ptr` and `as_mut_ptr`: its pointer member
 
 // The rounds of quantifier instances a goal gets (an instance may name a nested quantifier), and the
 // terms each round instantiates a quantifier with.
@@ -618,6 +662,8 @@ const QUANT_ROUNDS: u32 = 3;
 // The terms `op_facts` states facts of, and the terms of one operation and second operand it orders each
 // one against.
 const OP_TERMS: usize = 48;
+// The calls a borrow's reference passes through to a call whose results hold none (`chain_end`).
+const CHAIN_CALLS: u32 = 4;
 // Why a check of a body with contracts is an obligation.
 const NO_PANIC_NOTE: str = "a function with contracts proves that no operation of its body panics";
 // The structs within structs `frozen` reads.
@@ -643,8 +689,51 @@ const PROOF_WALK: u32 = 262144;
 // The walk steps per block of the merged walk (`merge_paths`): it visits each block about once (the
 // compiler's build: at most 2.3 per block where it gives facts).
 const MERGED_PER_BLOCK: u32 = 4;
+// A footprint step that follows the pointer the place holds (`foot_of`).
+const FP_DEREF: u32 = 0xFFFFFFFE;
+// A footprint step of a pointer cast to another pointee layout: the steps after it name members of
+// that other type, so a region through it is the whole object before it (`fp_region`).
+const FP_VIEW: u32 = 0xFFFFFFFD;
+// A footprint mark: the pointer points into the array the steps before it name (`&mut a[0]`), so an
+// index through it stays in that array (`fp_place`).
+const FP_ELEMS: u32 = 0xFFFFFFFC;
+// A footprint step to a ghost field (`Ast::is_ghost_field`): no bytes, so every member of the object
+// keeps its value (`frame_facts`); nothing follows it.
+const FP_GHOST: u32 = 0xFFFFFFFB;
+// The pairs of a pointer at a computed address and an address one goal takes (`ptr_pairs`).
+const PTR_PAIRS: usize = 16;
+// The rounds of element reads through classes (`Solver::want`) one goal makes.
+const WANT_ROUNDS: u32 = 3;
+// The footprint of a function that may write memory no region names (`foot_of`).
+const FP_ALL: u64 = 0xFFFFFFFFFFFFFFFF;
+// Bit 31 of a footprint: may write static storage directly (no heap or parameter memory).
+const FP_STATIC: u64 = 1 << 31;
+// Lower 31 bits of a footprint: count of parameter regions written (`foot_of`).
+const FP_LEN: u64 = 0x7FFFFFFF;
+// A place no parameter's path names, one of the function's own frame, and a static (`fp_place`).
+const PD_UNKNOWN: u32 = 0xFFFFFFFF;
+const PD_LOCAL: u32 = 0xFFFFFFFE;
+const PD_STATIC: u32 = 0xFFFFFFFD;
+// The callees a footprint is open for at once, and the frames a load's facts reach back (`frame_facts`).
+const FP_DEPTH: usize = 8;
+const FRAME_DEPTH: u32 = 16;
 // The most steps a stage of `holds_in` that most goals pass at once takes (`capped`).
 const STAGE_STEPS: u32 = 200000;
+// The frame conditions a goal's attempts take first (`frame_first`), the steps of one part of one alone with
+// its definitions and on the path, and of all of them.
+const FRAME_CONDS: usize = 16;
+const FRAME_STEPS: u32 = 50000;
+const FRAME_HOLD_STEPS: u32 = 200000;
+const FRAME_TOTAL: u32 = 400000;
+// The steps of a goal's attempt before the frames' conditions (`oblige`).
+const FRAME_TRY_STEPS: u32 = 100000;
+// The stated closures of a `forall` goal's range whose body `quant_stated` tries as implying the goal's,
+// the steps of each first try, and of each second.
+const QIMP_MAX: usize = 2;
+const QIMP_FIRST: u32 = 32768;
+// The steps of the check that one closure's claims are another's (`claims_cover`).
+const COVER_STEPS: u32 = 32768;
+const QIMP_STEPS: u32 = 200000;
 // The steps of the early attempt with the facts of a goal's own bit splits and products (`late_first`), and
 // the mark of a hard goal, which the facts may prove false: in the compiler build 313 of those attempts
 // fail, within 600 steps on average, and 4 spend them all.
@@ -677,6 +766,8 @@ const SEQ_NEAR_STEPS: u32 = 30000;
 // The steps of an equality of sequences without the path's struct invariants (`holds_at`): one that holds
 // takes at most 15k in the compiler build, where the ones that fail at STAGE_STEPS took 350k.
 const NOINV_STEPS: u32 = 30000;
+// The held atoms a read of an invariant may lie inside (`held_cover`), the latest first.
+const OMI_ATOMS: usize = 16;
 // The steps of a struct's invariant without the path's equalities of sequences (`holds_at`): one that holds
 // takes at most 58k in the compiler build.
 const NOSEQ_STEPS: u32 = 100000;
@@ -1094,6 +1185,40 @@ const fn host_fd(fw: u16) u64 {
 // depth-first walk meets a block still on its stack, other than the head of a loop over a range with an
 // end (`ir::RangeLoop`), which runs once per value of the range: its binding is not written and its end
 // is read once. Block numbers follow no order.
+// The local operand `y` of `cb` reads whole (a copy or a move of a local), else NONE.
+const fn op_local(cb: &ir::CoreBody, y: &ir::Operand) u32 {
+    if y.kind != ir::OP_COPY && y.kind != ir::OP_MOVE || cb.places.at(y.data as usize).proj_len != 0 {
+        return NONE;
+    }
+    return cb.places.at(y.data as usize).base;
+}
+
+// The one rvalue `cb` assigns to local `l`, where it assigns it once, whole, and never lends it (no `&`
+// or address of it), else NONE.
+const fn set_once(cb: &ir::CoreBody, l: u32) u32 {
+    if l == NONE {
+        return NONE;
+    }
+    let mut src = NONE;
+    for sid in 0..cb.statements.len() {
+        let st = cb.statements.at(sid);
+        if st.kind != ir::ST_ASSIGN {
+            continue;
+        }
+        let r = cb.rvalues.at(st.rvalue as usize);
+        if (r.kind == ir::RV_REF || r.kind == ir::RV_ADDR) && cb.places.at(r.a as usize).base == l {
+            return NONE;
+        }
+        if cb.places.at(st.place as usize).base == l {
+            if src != NONE || cb.places.at(st.place as usize).proj_len != 0 {
+                return NONE;
+            }
+            src = st.rvalue;
+        }
+    }
+    return src;
+}
+
 fn has_cycle(cb: &ir::CoreBody) bool {
     let n = cb.blocks.len();
     // 0 unseen, 1 on the stack, 2 done.
@@ -1205,6 +1330,17 @@ const SHARE_KEY: u64 = 0x5348415200000000;
 const NSH_KEY: u64 = 0x4E53480000000000;
 const DSH_KEY: u64 = 0x4453480000000000;
 const OV_KEY: u64 = 0x4F56000000000000;
+// A call key's memory epoch (`reads_raw`).
+const EP_KEY: u64 = 0x4550000000000000;
+
+// The key of a call of key `key` over `xs` (`ep_seen`).
+const fn ep_key(key: u64, xs: &Vector<u32>) u64 {
+    let mut k = key;
+    for j in 0..xs.len() {
+        k = skey_mix(k, xs[j]);
+    }
+    return k;
+}
 const SRC_REF: u32 = 0x80000000;
 const SRC_REQ: u32 = 0x40000000;
 const SRC_RES: u32 = 0x20000000;
@@ -1287,6 +1423,21 @@ const fn share<const B: usize>(job: &PJob<B>) u64 {
     return PE_STEPS / job.inputs;
 }
 
+// Lazily indexed conformances (`extend ... as I`) grouped by `(I.module << 32 | I.node)`.
+struct IfaceExtends {
+    built: bool,
+    by_iface: Map<u64, Vector<u64>>,
+}
+
+// A pending raw-pointer write forwarded by `mi_forward`.
+struct MiWrite {
+    ptr: u32,
+    val: u32,
+    m: ModuleId,
+    ty: TypeId,
+    set: bool,
+}
+
 // The body under proof (`b`, its module `m`) and what its walk reads.
 struct Prover<const B: usize> {
     p: *const loader::Package,
@@ -1298,6 +1449,83 @@ struct Prover<const B: usize> {
     wflt: loader::LookupHit, // the prelude's `Float` (`soft_fmt`, `soft_kind`)
     walloc: loader::LookupHit, // the prelude's `Allocator` interface (`is_owns`)
     weq: loader::LookupHit, // the prelude's `Eq` interface (`eq_method`)
+    word: loader::LookupHit, // the prelude's `Ord` interface, whose types hold no cell (`no_cell_in`)
+    whash: loader::LookupHit, // `Hash`: a parameter it bounds holds no `UnsafeCell` (`no_cell_in`)
+    reveal: Vector<u64>, // the `@opaque` spec functions the walked lemma's clauses call (`reveal_scan`)
+    wbhash: loader::LookupHit, // `BuildHasher`: as `whash`
+    wmask: loader::LookupHit, // the prelude's `Mask` and `Simd`, whose types are TYPE_MASK and TYPE_SIMD (`decl_of`)
+    wsimd: loader::LookupHit,
+    wrequiv: loader::LookupHit, // `reflect_equiv`, the derived equivalence: of a built-in value its identity
+    wrless: loader::LookupHit, // `reflect_less`, the derived order: of a built-in integer, `bool` or `char` its own
+    wbless: loader::LookupHit, // `bytes_less`, the order of byte sequences: a `memcmp`'s sign (`mem_compare`)
+    wckeep: loader::LookupHit, // `clone_keeps`, the law of `Clone`: a clone is equivalent where `Eq` applies
+    wclone: loader::LookupHit, // the prelude's `Clone` interface
+    wdefault: loader::LookupHit, // the prelude's `Default` interface
+    wrclone: loader::LookupHit, // `reflect_clone`, the derived `clone`: its `ensures` is the model of the reflection
+    // The type parameters this walk takes to have `Eq` (`is_eq`), and to hold no cell (`no_cell_in`): a `Clone`
+    // conformance's law, proved for the instances it covers (`prove_kept`).
+    eq_assumed: Vector<u64>,
+    cf_assumed: Vector<u64>,
+    clone_self: u64, // the type key of the `Clone` conformance's type whose first walk this is; 0 outside one
+    // The memory epoch before a call of `Clone::clone` while its clauses are read, else NONE: its law reads
+    // `self`'s referent there (`call_value`).
+    clone_pre: u32,
+    site_kind: u32, // the kind (CT_*) of the clause `chain` reads; u32::MAX outside one
+    // Footprints (`foot_of`): per function, the regions of its parameters' referents it may write (from
+    // index `>> 32`, `& 0xFFFFFFFF` of them), or FP_ALL. A region is a parameter (`fp_par`) and steps
+    // (`fp_steps` from `fp_at`, `fp_n` of them): a member's index, or FP_DEREF to follow the pointer the
+    // place holds; it names the place `(*param).steps`, and every byte in it.
+    fp_memo: Map<u64, u64>,
+    // Per function and type arguments, the parameter of the allocator it calls where it writes no memory but
+    // the blocks that allocator gives it (`alloc_only`), NONE for none.
+    ao_memo: Map<u64, u32>,
+    fp_busy: Vector<u64>,
+    // Per `fp_busy` entry: whether a call of it under way was taken to write nothing (`foot_of`), and whether
+    // its footprint rests on such a guess of an entry below it.
+    fp_guess: Vector<bool>,
+    fp_rests: Vector<bool>,
+    fp_par: Vector<u32>,
+    fp_at: Vector<u32>,
+    fp_n: Vector<u32>,
+    fp_steps: Vector<u32>,
+    fp_vty: Vector<u64>, // the pointee types of casts to another layout (`FP_VIEW`): `m << 32 | ty`
+    fp_vbind: Vector<Vector<u64>>, // per `fp_vty` entry: the substitution its type is named under
+    // Per frame region (`fp_eval`): its view's first member key (`first_key`), and whether no other
+    // member holds a value of that key (`holds_key`).
+    fr_fk: Vector<u64>,
+    fr_ok: Vector<bool>,
+    rp_memo: Map<u64, u32>, // per function, the region its result points to (`res_place`), NONE unknown
+    dp_memo: Map<u64, u64>, // per type key, the footprint of a drop (`drop_foot`)
+    // Frames (`frame_facts`): an epoch a call or a drop with a footprint made -> its entry: the epoch before
+    // (`fr_old`) and the regions it wrote (from `fr_at`, `fr_n` of them): a pointer to the object
+    // (`fr_base`), the member written (`fr_key`, NONE: the whole object) and the object's type (`fr_ty`).
+    fr_of: Map<u32, u32>,
+    fr_old: Vector<u32>,
+    fr_ov: Vector<u32>, // the ownership version before the frame's event (`ep_frame`)
+    fr_at: Vector<u32>,
+    fr_n: Vector<u32>,
+    fr_static: Vector<bool>,
+    fr_base: Vector<u32>,
+    fr_key: Vector<u32>,
+    fr_ty: Vector<u64>,
+    fr_done: Map<u32, bool>,
+    // Read footprints (`ep_frame`): while a definition of an epoch-keyed call is made (`fp_col`, at epoch
+    // `fp_ep`), each load it reads as five (pointer, its type's `layout_key`, its first member's
+    // `first_key`, its size, the path condition it is read under) onto `fp_buf`; `fp_bad` where it reads
+    // memory another way or a path is left out. Per such call term, the footprint its definition read
+    // (`fp_of`). The path condition is the walk's (`fp_pc`, of `chain_walk`), and the call's in an outer
+    // definition's footprint.
+    fp_col: bool,
+    fp_bad: bool,
+    fp_ep: u32,
+    fp_pc: *const Vector<u32>,
+    fp_buf: Vector<u64>,
+    fp_of: Map<u32, Vector<u64>>,
+    ep_seen: Map<u64, u32>, // per epoch-keyed call's key and arguments' key (`ep_key`), its term
+    ep_fn: Map<u64, bool>, // the keys of the epoch-keyed calls made, without their arguments (`ep_frame`)
+    wreq: loader::LookupHit, // `reflect_any_eq`, the derived `eq`: its `ensures` is the model of the reflection
+    wrcmp: loader::LookupHit, // `reflect_any_cmp`, the derived `cmp`: the same
+    wrhash: loader::LookupHit, // `reflect_any_hash_into`, the derived `hash_into`: so is its `ensures`
     wshare: loader::LookupHit, // the prelude's `rc_share` and `rc_units` (`share_atom`, `nsh`)
     wunits: loader::LookupHit,
     wpre: loader::LookupHit, // the prelude's `pre_of` and `pre_any` (`pre_value`)
@@ -1344,11 +1572,20 @@ struct Prover<const B: usize> {
     prods: Map<u64, Vector<u32>>,
     fx: fx::Facts,
     pw: u16, // the width of `usize`, which lengths have
+    big: bool, // the target stores the most significant byte first
     // The sizes of element types (`len_cap`).
     lsv: lay::Svc,
     errs: Vector<diag::Errors>, // per module
     failed: Map<u64, bool>, // the obligations already reported, per body
     proved: Map<u32, Vector<Vector<u32>>>, // per goal, the facts (sorted) of each path that proved it
+    // Per load or call framed across an allocator's call (`alloc_read`, `ep_frame`): the condition of each
+    // of its frames and the fact the frame gives where it holds (`cond << 32 | fact`); per part of a
+    // condition, the facts (sorted) of each path that did not prove it (nor refute it); the conditions the
+    // current obligation's path proved (`frame_first`).
+    fcond: Map<u32, Vector<u64>>,
+    fc_fail: Map<u32, Vector<Vector<u32>>>,
+    fc_false: Map<u32, Vector<Vector<u32>>>, // per part, the facts (sorted) of each path that refuted it
+    fc_ok: Map<u32, bool>,
     held_alt: Map<u32, Vector<u32>>, // an allocator's held atom: the inner allocators' atoms it falls back from
     pwrites: Map<u64, u64>, // callee -> `param_writes`
     // The functions whose kept bodies the current job read (`kept`, `param_writes`, `mutual`), as `module
@@ -1361,6 +1598,7 @@ struct Prover<const B: usize> {
     // body's locals (a slot), of type `slot_ty[j]` for slot `nlocals + j`; the parameter holds its
     // `T_MREF`. The reference is exclusive: only it reaches the place, until it leaks (`leak`).
     slot_ty: Vector<TypeId>,
+    fld_slots: Vector<u32>, // per `&mut T` field of a parameter given a slot: holder, field key, slot
     slot_of: Vector<u32>, // per local of the body: its slot when it is such a parameter, else NONE
     // The references to members (`T_PREF`, `place_ref`), per entry: the local or slot, its type and that
     // type's module, and the members' keys, types and the types' modules in `pref_key`, `pref_ty` and
@@ -1374,7 +1612,6 @@ struct Prover<const B: usize> {
     pref_ty: Vector<TypeId>,
     pref_km: Vector<ModuleId>,
     pref_by: Map<u64, u32>, // an entry per hash of its local or slot and keys (`pref_new`)
-    nlocals: u32,
     // Per local: a temporary read once, as an argument of a call that cannot keep a reference (its
     // results and its other arguments hold none that could): a `&mut` of a local it holds lends the
     // local for the call only (`scan_tracked`). `dest_tmp`: the whole local the statement under walk
@@ -1385,9 +1622,21 @@ struct Prover<const B: usize> {
     dest_tmp: u32,
     tracked: Vector<bool>, // the locals the walk models by value
     is_mem: Vector<bool>, // the modeled locals a reference or pointer may change (`scan_tracked`)
+    cblocks: Vector<u64>, // the blocks of the body's contract chains, a bit each (`scan_tracked`)
     cell_tmp: Vector<bool>, // the shared borrows of a struct that one call reads alone (`cell_read`)
+    ghost_tmp: Vector<bool>, // the shared borrows one ghost call reads alone: it writes nothing
+    // The borrows whose references end with a call (`scan_tracked`): statement -> that call's block; and
+    // the locals each borrow of which is one: such a local escapes from the borrow to that call alone.
+    chain_end: Map<u32, u32>,
+    chain_only: Vector<bool>,
+    copen: Vector<u64>, // the walked path's `Path.copen`
     conf_memo: Map<u64, u64>,
+    conf_one: Map<u64, bool>, // (interface << 32 | declaration) key -> whether one conformance applies (`conf_unique`)
+    iface_extends: UnsafeCell<IfaceExtends>,
     refine_subst: Vector<u64>, // `Self` of the interface `refine` holds, as the conformance's type
+    // The `old(e)` values of the interface's clauses at the conformance's entry: local of `refine` << 32 |
+    // value (`refine_return`).
+    refine_olds: Vector<u64>,
     havoc_idx: bool, // `update` writes any element where a place indexes (`havoc_write`)
     cohd: Map<u32, bool>, // the union values whose facts `union_coherence` made
     in_cong: bool, // `call_congruence` runs: its operand proofs try no congruence // (interface spec function, type declaration) -> its conformance's definition (`spec_conf`)
@@ -1406,12 +1655,27 @@ struct Prover<const B: usize> {
     // The state a callee frame's references to the caller's locals read, null outside a frame.
     mem: *const Vector<u32>,
     site_of_chain: Vector<u32>, // block -> the contract site whose chain starts there
+    // Block -> for the test block of a strip-mined loop (`i < lim`), the chunk block that computes `lim`
+    // (`IN_CHUNK`) and enters it; NONE for another block (`enter`).
+    chunk_of: Vector<u32>,
+    // The keys of the calls of `T::equiv` at a type parameter, and each one's `uenc` term (`ueq_fact`).
+    ueq_k: Vector<Num<B>>,
+    ueq_u: Vector<u32>,
+    // Each address of an array's element behind a shared reference (`shared_elem_addr`): the array's value,
+    // the element's index key, and the array's type (`module << 32 | type`).
+    vptr_v: Map<u32, u32>,
+    vptr_k: Map<u32, u32>,
+    vptr_t: Map<u32, u64>,
     site_of_pred: Vector<u32>, // block -> the contract site it enters
     // Ghost code: the body is a spec function's or a lemma's (`ghost_fn`), a block lies in a ghost site
     // (`gblk`, `ir::is_ghost_site`), the walk is in either (`in_ghost`). Ghost code never runs: each
     // of its checks is an obligation, and nothing follows from one passing.
     ghost_fn: bool,
     gblk: Vector<bool>,
+    // The blocks of a body's `static_assert` sites (CT_STATIC), and whether the walk is in one (`in_static`):
+    // their conditions hold in every instance that builds, so their checks are assumed, not proved.
+    sblk: Vector<bool>,
+    in_static: bool,
     in_ghost: bool,
     // The block walked is ghost code (`in_ghost` at `run_block`), also while a clause's chain or a
     // definition in it is walked: a `const fn` is its body there (`call_value`).
@@ -1427,6 +1691,19 @@ struct Prover<const B: usize> {
     // instead of the result (`out_param` asks for it, NONE: the result); whether a call wrote through a
     // `&mut` whose referent the walk cannot name (the definition then states nothing).
     def_walk: bool,
+    // The conditions reads of a definition's walk put on its path (`view_read`), which the walk adds to it.
+    rd_conds: Vector<u32>,
+    // Whether the walk of a definition wrote memory (`write_place`), and whether call number
+    // `call_outs_id` may have: not unfolded, or its body wrote.
+    def_wrote: bool,
+    call_wrote: bool,
+    last_wrote: bool, // a definition `call_value` asked for wrote memory
+    last_walked: bool, // `call_value` walked a body for the call (`define`)
+    // The `ptr` member term of a slice value the walk read: the slice << 8 | its kind (RK_SLICE,
+    // RK_SLICE_MUT) and its type << 40, for a raw read through it (`view_read`).
+    ptr_slice: Map<u32, u64>,
+    // The arrays lent as mutable views and not given back yet: place << 32 | the view (`array_view`).
+    links: Vector<u64>,
     // Inside the unfolding of an `Eq` method a clause compares with (`eq_method`): its calls unfold as
     // ghost code's do.
     eq_unf: bool,
@@ -1438,15 +1715,17 @@ struct Prover<const B: usize> {
     // them) refer to after it: argument index << 32 | value.
     call_outs: Vector<u64>,
     call_outs_id: u32,
+    // The conformance call number `call_outs_id` dispatched to (NONE: none), and its type bindings.
+    call_via: DefId,
+    call_via_binds: Vector<u64>,
     call_seq: u32,
     // The body has contract clauses: each check of its own walk is an obligation (no operation panics).
     no_panic: bool,
     // The accesses to `@owned` blocks the walk read since the last check (`own_check`): the index's term,
     // the block's and the element size's, three entries each.
     own_chk: Vector<u32>,
-    // The prelude's `Allocator`; the allocations of the body's walk: per result term (`alloc_of`), its
-    // record in `alloc_rec` (the kind AK_*, the size's term, the block it moves for a `realloc`).
-    allocl: loader::LookupHit,
+    // The allocations of the body's walk: per result term (`alloc_of`), its record in `alloc_rec`
+    // (the kind AK_*, the size's term, the block it moves for a `realloc`).
     globall: loader::LookupHit, // the prelude's `Global` (`global_alloc`)
     // The prelude's `Free` interface: its `free` ends its receiver's life (`inv_scan`).
     freel: loader::LookupHit,
@@ -1457,6 +1736,10 @@ struct Prover<const B: usize> {
     // The locals and slots of the body under proof whose type has an invariant its file proves (`inv_scan`).
     inv_locs: Vector<u32>,
     inv_dead: Vector<u32>, // the locals whose storage starts in the loop: at its back edge they hold no value
+    // The immutable by-value parameters `inv_locs` holds: local << 32 | the value at the entry, which a
+    // move (no value left, `inv_need`) keeps for the `ensures`.
+    p_entry: Vector<u64>,
+    hdr_none: Map<u32, Vector<u32>>, // per loop header, the `inv_locs` that hold no value there
     // The slot of the receiver of the `Free::free` body under proof, else NONE (`inv_scan`).
     inv_end: u32,
     // The body's `panics if` conditions at its entry, or'ed (`own_site`), NONE without one: its no-panic
@@ -1473,6 +1756,15 @@ struct Prover<const B: usize> {
     def_of: Map<u32, u32>, // a defined call -> its index in `defs`
     res_of: Map<u32, bool>, // the calls' results: a member of one left a body, so it satisfies its invariant
     defined: Map<u32, bool>,
+    // Per call defined without a proof of its own that it never panics: where a walked path of its body
+    // returns (`define`).
+    def_dom: Map<u32, u32>,
+    call_dom: u32, // `def_dom` of the call `call_in` defines at the top level, NONE for none
+    refl_of: Map<u32, bool>, // the `equiv` calls that hold their reflexivity fact (`equiv_term`)
+    // A pointer read from an `@owned` field of a local struct: local << 32 | the field's block at the read,
+    // and the block's member key (`own_src_block`).
+    own_src: Map<u32, u64>,
+    own_srck: Map<u32, u32>,
     unfold: u32,
     // The quantifiers the body's walk reached: per atom its closure (`qclo`, by `qof`); the instances
     // made, (atom << 32 | term) -> the fact.
@@ -1501,12 +1793,32 @@ struct Prover<const B: usize> {
     seqwit: Map<u32, u32>, // each equality of sequences no goal named yet: its witness (`goal_witnesses`)
     seq_inst: bool, // `instantiate` adds the elements' equalities of the equalities of sequences (`holds_in`)
     ends_memo: Map<u64, bool>, // `ends` of each function asked since `take_reads`
+    // The `ends_k` queries under way, and whether the answer of the one asked read one of them or stopped at
+    // the depth bound: such an answer is not kept, so the memo does not depend on the order of the queries.
+    ends_busy: Vector<u64>,
+    ends_open: bool,
+    // `reads_only` of each function asked since `take_reads`, and the queries under way (as `ends_busy`, `ends_open`).
+    ro_memo: Map<u64, bool>,
+    ro_busy: Vector<u64>,
+    ro_open: bool,
+    // `may_panic_fn` of each function asked since `take_reads`, and the queries under way (as `ends_busy`, `ends_open`).
+    // Each answer is 0 (no panic) or 1 + the index in `mp_why` of where the function may panic.
+    mp_memo: Map<u64, u32>,
+    mp_busy: Vector<u64>,
+    mp_open: bool,
+    mp_why: Vector<(ModuleId, tok::Span)>,
+    // `unwind_free` of each function asked since `take_reads`, and the queries under way.
+    uw_memo: Map<u64, bool>,
+    uw_busy: Vector<u64>,
+    uw_open: bool,
     sref: Vector<u32>, // the values of the body's shared reference parameters (`deref`)
     inv_goal: bool, // the goal under proof is a struct's invariant (`inv_need`, `holds`)
+    noinv: bool, // `holds_at` tries the goal without the path's invariants now
     inv_terms: Map<u32, bool>, // the terms of struct invariants (`inv_of`)
     // The views of the containers' values the modeled methods made (`view_v`), and of slices per
     // memory epoch (`view_s`, key slice << 32 | epoch).
     vdef: Map<u32, u32>,
+    eqv: Map<u32, bool>, // the calls of `Eq::equiv` (`equiv_term`, `call_value`): symmetric (`equiv_sym`, `holds_in`)
     // The type arguments of the generic spec function being unfolded (`define`): pairs (parameter's
     // module << 32 | its declaration, the argument's module << 32 | its type).
     subst: Vector<u64>,
@@ -1514,9 +1826,16 @@ struct Prover<const B: usize> {
     // no `requires`, its value (`exact`): the call is that value.
     unfolding: Vector<u64>,
     exact: Map<u32, u32>,
+    // A call whose definition's walk took every path and found one that returns a reference (the others
+    // panic): call -> that reference, the call's value where it returns (`ro_ref`).
+    ret_ref: Map<u32, u32>,
     // Per such call whose value names a quantifier (which stays the call: each call has its own atom),
     // that value: the quantifier stages read it where the call stands (`instantiate`).
     qvalue: Map<u32, u32>,
+    qvalue_big: Map<u32, u32>,
+    // Per call key mixed with a memory epoch or an ownership version (`call_value`), the key without them:
+    // a trigger at one epoch matches the call at another (`match_at`).
+    key_base: Map<u64, u64>,
     // Per aggregate `eta` spelled, the unknown value it spells: a member at an unknown place is that
     // value's.
     eta_src: Map<u32, u32>,
@@ -1535,7 +1854,39 @@ struct Prover<const B: usize> {
     // `spec_pool`, each path << 32 | the value it returns (`decide`).
     spec_leaves: Map<u32, u64>,
     spec_pool: Vector<u64>,
+    // The variants of a definition's enum value `r` (`define`): r -> start << 32 | count in `vleaf_pool`,
+    // each path << 32 | the variant literal it returns. A discriminant of `r` (`T_TAG`) and a downcast
+    // (`T_DOWN`) read them (`variant_facts`).
+    vleaf: Map<u32, u64>,
+    vleaf_pool: Vector<u64>,
     seqw: Map<u32, u32>, // each equality of sequences `seq_ext` made: its elements' width << 1 | signed
+    seqt: Map<u32, u64>, // per such equality of struct elements: their module << 32 | type (`eta`)
+    // A shared reference the walk could not name (a fresh variable of `rvalue`'s `RV_REF`) -> its place of the
+    // body walked << 32 | the index in `ref_locals` of the values of the locals the place reads then (its base
+    // and its indexes, local << 32 | value, a count first): a read through it reads the place from those
+    // values (`deref`); the borrow keeps the referent in place, but not the locals (`cur = &(*cur).next`).
+    ref_place: Map<u32, u64>,
+    ref_locals: Vector<u64>,
+    // A pointer or a reference a function that reads only returned in code (`reads_only`) -> the value its
+    // definition gives << 32 | the memory epoch then: a read through it in that epoch reads that value
+    // (`deref`), a read after a memory event reads memory.
+    ro_ref: Map<u32, u64>,
+    ref_reading: Vector<u32>, // the references `deref` reads through `ref_place` now: one reads its place once
+    // The body whose clause a chain walks (`chain_in`), null in a definition's walk: its `==` is the proofs'
+    // equality, as in ghost code; a body's own `==` of values calls `eq` (`rvalue`).
+    clause_cb: *const ir::CoreBody,
+    // A dict's length was asked in this body (`dict_len`): each `d.has(k)` then states `d.len() >= 1`; before,
+    // each one made waits (the term, its dict, `km << 32 | kt`).
+    dlen_on: bool,
+    dhas_wait: Vector<u32>,
+    dhas_wty: Vector<u64>,
+    // So each equality of dicts (`dict_ext`) made before: the equality, its two dicts, `km << 32 | kt`.
+    deq_wait: Vector<u32>,
+    deq_wty: Vector<u64>,
+    dictw: Map<u32, u64>, // each equality of dicts `dict_ext` made: key width << 18 | signed << 17 | the value's width << 1 | signed
+    dictk: Map<u32, u64>, // and its key type: module << 32 | type
+    dictm: i32,
+    dictd: NodeId, // `std::spec::dict::Dict`
     deciding: bool, // `decide` runs: the checks of its paths decide no goal of their own
     fixing: bool, // `holds_fixed` runs: its goal does not fix values again
     // The pointer a call returns, by its `ensures` (`ptr_defs`): guard << 32 | pointer per case; the
@@ -1551,11 +1902,58 @@ struct Prover<const B: usize> {
     // The walked path's `Path.wrote`: a write through one of them opened its struct and gave its blocks,
     // so its `dealloc` opens it no more (`AK_DEALLOC`).
     mi_wrote: Vector<u32>,
-    // The path condition and span of the assignment `write_place` writes (`mi_close_at`), null for another
-    // write.
+    // The path condition and span of the assignment or call whose reads and writes the walk values
+    // (`mi_close_at`, a slice's `ptr` element in `read_prefix`), null elsewhere.
     wpc: *mut Vector<u32>,
+    // The spec functions an invariant reaches that read memory through a raw pointer, the invariant
+    // methods among them (`omi_set`), computed once; and whether the body walked is one (`read_place`
+    // proves each such read inside a block the path holds).
+    omi: Map<u64, bool>,
+    omi_done: bool,
+    omi_on: bool,
+    // The body has a shared parameter whose invariant reads memory (`omi`): each raw write lies inside a
+    // block a callee gave (`gift`) or a source other than a shared parameter named at entry (`own_cover`).
+    omi_lend: bool,
+    // The quantifier of an invariant method whose instance the walk is in (`quant_body`), NONE outside,
+    // and per held atom made in one, that quantifier (`held_atom`): two atoms of one such quantifier from
+    // one source need no apartness check (`apart_all`), as the invariant proves it once (`qclaims_apart`).
+    cur_q: u64,
+    atom_q: Map<u32, u64>,
+    // The quantifier closure whose body the walk is in (`quant_body`), NONE outside, and per held atom made
+    // in one, that closure: two atoms of one closure from one source are its instances, apart where one
+    // check (`qapart`) proves two instances at distinct indexes apart (`apart_all`, `ov_apart`).
+    cur_ci: u32,
+    atom_ci: Map<u32, u32>,
+    atom_in: Map<u64, bool>, // (atom << 32 | closure) for each closure whose body reached the atom
+    qap_of: Map<u32, u32>, // per closure, its `qapart` formula
+    asm_ci: Vector<u32>, // the closures whose claims the entry assumes distinct (`src_mark`)
+    // Per such closure, version << 32 | its source: its instances' claims are apart from the blocks a
+    // call took from another source of that version (`inst_taken`).
+    asm_src: Map<u32, u64>,
+    qinst_e: Map<u64, u32>, // the body of each instance `instance` made, by its key
+    qrem_done: Map<u64, u64>, // per instance, its fact of `inst_taken` << 32 | the versions it covers
+    qsame: Map<u64, bool>, // per pair of `forall` closures, whether they state one formula (`quant_same`)
+    qcover: Map<u64, bool>, // per pair of `forall` closures, whether the first claims the second's blocks (`claims_cover`)
+    // Building a formula from a quantifier's body (`body_at`): its own checks are the clause's, which its
+    // walk proves; none is obliged again.
+    quiet: bool,
+    qap_done: Map<u64, bool>,
+    gift: Map<u32, bool>,
+    no_inst: bool, // `instantiate` adds no instance (`quant_stated`'s first tries)
+    uw_pre: Vector<u32>, // local, invariant term before a call `inv_call` checked no unwind of (`inv_resume_at`)
+    uw_reach: u64, // the values of `inv_locs` whose memory the call may write through what it is given (`gives_mem`)
+    uw_far: u64, // the values of `inv_locs` an argument of the call is made from (`gives_mem`), all for a drop
+    uw_took: bool, // the call took blocks a value it is given held (`ov_remove`)
+    ev_spare: u64, // the values of `inv_locs` (bits of `drv`) a memory event cannot reach (`mem_event_of`)
+    drv: Vector<u64>, // per local of the body: the values of `inv_locs` it may be made from (`drv_scan`)
+    hg_qs: Vector<u32>, // the `forall` closures `held_g_at` claimed through (`inv_return`)
+    owns_call: Map<u32, bool>, // the spec calls whose function may name blocks (`mentions_owns`)
+    hg_cut: bool, // the last `held_g` missed claims
+    // The path facts of the distinctness check `claim_pair` serves (`ov_apart`, a return's): a call's
+    // quantified gift among them names blocks no block held before the call is (`gift_fresh`).
+    gift_pc: Vector<u32>,
     wsp: tok::Span,
-    mi_next: Vector<u32>,
+    mi_next: MiWrite,
     // Linear ownership: an `Allocator::owns` atom also holds `held` in the walked path's ownership version
     // `ov` (`held_atom`). A version is BASE (unknown), REMOVE (`ov_prev` without the blocks of the pointers
     // `ov_ps[ov_pst..+ov_psn]`) or ADD (`ov_prev` with those blocks, `ov_psn` NONE until a call's clauses
@@ -1573,19 +1971,25 @@ struct Prover<const B: usize> {
     ov_defd: Map<u32, bool>,
     ov_pre: u32, // the version before the walked call's or drop's (`inv_resume`)
     recv_pre: u32, // `free`'s receiver before the walked call or drop (`inv_resume`), else NONE
+    recv_pre_inv: u32, // `free`'s receiver invariant before the walked call or drop (`inv_resume`), else NONE
     ov_terms: Map<u64, u32>,
+    ov_later: Map<u64, Vector<u64>>, // per key of `ov_terms`, its terms (`version << 32 | term`, `ov_frame`)
     ov_fr: Map<u32, u64>, // a framed term: the term of its earlier version << 32 | the side (`ov_frame`)
     fr_depth: u32,
+    held_depth: u32, // `held_goal` under way: its parts go to `holds` without it
     inv_split: u32, // the depth of the invariant goals proved by conjuncts (`holds_at`)
     ptr_apart: Map<u32, Vector<u32>>, // a pointer: the distinctness facts of its blocks (`src_mark`)
     held_by_ptr: Map<u32, Vector<u32>>, // a pointer: its held atoms (`held_atom`)
+    held_all: Vector<u32>, // every held atom, in the order made (`sep_read`)
     claims_of: Map<u32, Vector<u32>>, // a stated fact: `guard ==> atom` of each atom it claims (`claims`) // a version-keyed term by its key without the version, and the version (`ov_frame`)
     ov_take: Vector<u32>, // the held atoms a call's `requires` and arguments' invariants name (`held_in`)
+    ov_take_ex: Vector<u32>, // the exact claim guard of each atom of `ov_take` (`hg_exact`), for `lent_take`
     own_alloc: u64, // the type key of the allocator whose conformance's method is under proof, else 0
     // The source of the held atoms the entry assumes (`ov_src`: a parameter, SRC_REF set for a shared one,
     // or SRC_REQ and a `requires` clause): atoms of two sources hold distinct blocks (`held_atom`).
     ov_src: u32,
     src_tab: Map<u32, Vector<u32>>, // per version, its sourced claimed atoms: atom, guard, source
+    src_lent: Map<u32, Vector<u32>>, // `src_tab` with exact guards (`hg_exact`)
     // A call's taken atoms with their sources (`ov_name`): a `requires` clause's must be distinct from
     // the others' (`ov_apart`).
     tk_atoms: Vector<u32>,
@@ -1594,6 +1998,7 @@ struct Prover<const B: usize> {
     // (SRC_RES), or an argument's value.
     owns_d: Map<u64, bool>, // memo of `is_owns`
     owns_m: Map<u64, u8>, // memo of `mentions_owns` since `take_reads`: 1 no, 2 yes, 3 being computed
+    raw_m: Map<u64, u8>, // memo of `reads_raw` since `take_reads`: 1 no, 2 yes, 3 being computed
     mi_seen: Map<u32, bool>, // the loads `read_prefix` gave their struct's invariant
     // The statics with an invariant the walk read or wrote: address term (`static_addr`) -> module << 32 |
     // its invariant's function; the writes of another file's ones (`st_err`), to report at the statement.
@@ -1604,8 +2009,60 @@ struct Prover<const B: usize> {
     st_decl: Map<u32, NodeId>, // address -> the static's declaration
     st_err: Vector<u32>,
     st_list: Vector<u32>, // the statics of this file the body read or wrote: address, the local's type
+    has_st_inv: bool, // whether the body walked references any static with an invariant
     mi_lds: Vector<u32>, // the block's loads of such structs: pointer, module, type, value
     mi_fwd: Map<u32, u32>, // a load a write through its pointer forwards: the written value (`deref`)
+    // Per epoch, the loads `mi_fwd` forwards in it with their types' keys (`fwd_put`): a load through
+    // another pointer of the type is the value where the pointers are equal.
+    fw_ep: Map<u32, Vector<u64>>,
+    fw_done: Map<u32, bool>, // the loads `fwd_alias` gave facts
+    // Per pointer and epoch (`r << 32 | ep`), its loads with their types' keys and first members' keys
+    // (`pun_link`): a load of a struct and a load of its first member there are one value.
+    ld_at: Map<u64, Vector<u64>>,
+    fw_ty: Map<u32, u64>, // per load `fwd_put` forwards: its type and module (`m << 32 | ty`)
+    fw_prev: Map<u32, u32>, // per load a raw write forwards (`mi_forward`): the epoch before the write
+    // Per epoch a raw write made (`mi_forward`): the epoch before, the root pointer written, the written
+    // type's size (under the substitution its type was named in), the ownership version at the write, and
+    // whether it wrote only a ghost field, no byte (`sep_read`).
+    wr_ep: Map<u32, u32>,
+    wr_prev: Vector<u32>,
+    wr_ptr: Vector<u32>,
+    wr_size: Vector<u32>,
+    wr_ov: Vector<u32>,
+    wr_ghost: Vector<bool>,
+    wr_tk: Vector<u64>, // the written type's `layout_key` (`ep_frame`)
+    wr_loc: Vector<bool>, // whether the write is of a local of the body, whole (`write_at`)
+    sep_done: Map<u32, u32>, // the loads `sep_read` gave facts: the held atoms known then (`held_all`)
+    sep_depth: u32,
+    // Per epoch an allocator's call made (`alloc_frame`): the epoch before, the ownership version then, the
+    // allocator's key (`alloc_key`), the pointer of the block the call takes, NONE for none, and for a
+    // function that frees (`alloc_only`), the REMOVE version of the blocks it takes, NONE until
+    // `ov_switch` makes it (`alloc_read`).
+    al_ep: Map<u32, u32>,
+    al_prev: Vector<u32>,
+    al_ov: Vector<u32>,
+    al_kind: Vector<u64>,
+    al_take: Vector<u32>,
+    al_free: Vector<bool>,
+    al_rm: Vector<u32>,
+    al_pend: u32, // the entry of a call that frees, waiting for its REMOVE version (`ov_switch`), NONE for none
+    live_q: Map<u32, bool>, // the pointers `live_inst` saw
+    ci_cl: Map<u32, bool>, // the closures an atom was made in (`ci_claims`)
+    al_pend_ov: u32, // the version before that call
+    al_done: Map<u32, u32>, // the loads `alloc_read` gave facts
+    // Per member address (`maddr`): its base's pointee type and module (`m << 32 | ty`), and its own
+    // pointee type in that module.
+    ma_base: Map<u32, u64>,
+    ma_ty: Map<u32, u32>,
+    ma_res: Map<u32, u32>, // a call's result its `ensures` equates with a member address (`ma_defs`)
+    ma_sub: Map<u32, Vector<u64>>, // per member address: the substitution its types were named under
+    // The substitution the root type of `mi_next` is named under (`next_write`), where `mi_sub_on`.
+    mi_sub: Vector<u64>,
+    mi_sub_on: bool,
+    mi_ghost: bool, // whether `mi_next` writes only a ghost field
+    hg_exact: bool, // whether `subst_false` reads closures and calls of functions with `requires`: claims an obligation names (`claims_at`, `inv_unwind`, `ov_take_ex`)
+    pb_memo: Map<u64, u8>, // `param_bytes`: 1 no, 2 yes, 3 being computed
+    lk_memo: Map<u64, u64>, // `layout_key` of a type under a substitution, in the body walked
     sdef: Map<u64, u32>,
     // `std::spec::seq` (-1 when the build has not loaded it) and its `Seq`; the prelude's containers.
     seqm: i32,
@@ -1615,6 +2072,9 @@ struct Prover<const B: usize> {
     trigd: NodeId,
     utrig: Vector<u32>,
     utrig_on: bool,
+    // Walking a quantifier's instance (`instance`): the spec function calls it defined.
+    inst_on: bool,
+    inst_specd: Vector<u32>,
     seqd: NodeId,
     // `std::crypto::secret` (-1 when the build has not loaded it) and its `Secret`.
     secm: i32,
@@ -1633,6 +2093,9 @@ struct Prover<const B: usize> {
     // (`narrow_out`), and the wide numbers prove the body.
     narrow_try: bool,
     narrow_out: bool,
+    ob_sp: tok::Span, // the span of the obligation the solver is on, for the budget report; empty for none
+    ob_msg: String, // its message
+    over_at: String, // the obligation the prover was on when it spent the budget, for the report
     // The paths to walk (`push_path`, `pop_path`): the exact walk's stack (depth first); while `merging`,
     // the slots of a max-heap of keys, the inverted reverse postorder of the path's block << 32 | the
     // push count's low 20 bits << 12 | the slot, so the walk takes the earliest block first and every
@@ -1675,6 +2138,10 @@ struct Prover<const B: usize> {
     // `refine` holds the interface's contracts (null: the interface's method has none).
     refining: bool,
     refine_all: bool, // the refinement walk is the method's only one: every obligation is its (`prove_kept`)
+    // The interface whose default body the walk proves (module << 32 | node), `u64::MAX` for another body: its
+    // `Self`'s spec functions are their default bodies there (a conformance that defines one defines
+    // what relies on it, `typechecker::check_extend_iface`).
+    own_iface: u64,
     refine: *const ir::CoreBody,
     sh: *const Shared, // the package's, which `check_kept` holds
 }
@@ -1686,17 +2153,18 @@ struct Shared {
     shells: Vector<ir::CoreBody>,
     shell_ix: Map<u64, u32>,
     scc: Vector<u32>,
-    // The `const fn`s whose result is not a function of their arguments (`impure_consts`): module << 32 | node.
+    // The `const fn`s whose result is not a function of their arguments and memory (`impure_consts`): module
+    // << 32 | node.
     impure: Map<u64, bool>,
     // Of each `const fn` that calls one, the `const fn`s it reaches through calls: their bodies decide
     // whether it is in `impure`.
     deps: Map<u64, Vector<u64>>,
 }
 
-// The kept `const fn` and spec function bodies that read memory their arguments do not hold: through a raw
-// pointer (`*p`, `unsafe` code) or a `static mut`, and the ones that call such a function. A call of one
-// is no value of its arguments: another call over the same values may read other memory, and the call
-// may write it.
+// The kept `const fn` and spec function bodies that read a `static mut`, and the ones that call such a
+// function. A call of one is no value of its arguments: another call over the same values may read another
+// value of the static. A read through a raw pointer (`*p`) is a value of the memory epoch the call keys on
+// (`reads_raw`).
 // `deps` receives each function's reached `const fn`s.
 fn impure_consts(p: &loader::Package, keep: &irl::Keep, deps: &mut Map<u64, Vector<u64>>) Map<u64, bool> {
     let mut out = Map::<u64, bool>::new();
@@ -1713,7 +2181,7 @@ fn impure_consts(p: &loader::Package, keep: &irl::Keep, deps: &mut Map<u64, Vect
             continue;
         }
         fns.push(k);
-        if touches_memory(p, b) {
+        if reads_static_mut(p, b) {
             out.insert(d.module as u64 << 32 | d.node as u64, true);
         }
     }
@@ -1796,7 +2264,7 @@ fn impure_consts(p: &loader::Package, keep: &irl::Keep, deps: &mut Map<u64, Vect
 }
 
 // Whether body `b` dereferences a raw pointer or names a `static mut`.
-fn touches_memory(p: &loader::Package, b: &ir::CoreBody) bool {
+fn reads_static_mut(p: &loader::Package, b: &ir::CoreBody) bool {
     for l in 0..b.locals.len() {
         let d = b.locals.at(l).item;
         if b.locals.at(l).storage != ir::LS_STATIC_REF || d.node == NODE_NONE || (d.node & NODE_BODY) != 0 || !p.modules.at(
@@ -1809,18 +2277,6 @@ fn touches_memory(p: &loader::Package, b: &ir::CoreBody) bool {
             return true;
         }
     }
-    let a = unsafe &*p.module_ast_const(b.module);
-    for pi in 0..b.places.len() {
-        let pl = b.places.at(pi);
-        let mut ty = b.locals.at(pl.base as usize).ty;
-        for j in 0..pl.proj_len {
-            let pj = b.projections.at((pl.proj_start + j) as usize);
-            if pj.kind == ir::PJ_DEREF && ty != TYPE_NONE && a.type_at(ty).kind == TypeKind::TYPE_POINTER {
-                return true;
-            }
-            ty = pj.ty;
-        }
-    }
     return false;
 }
 
@@ -1831,6 +2287,11 @@ const OB_INV_STEP: u64 = 3;
 const OB_REQUIRES: u64 = 4;
 const OB_DECREASES: u64 = 5;
 const OB_OVERFLOW: u64 = 6;
+// The modes of `frozen_d`.
+const FZ_FROZEN: u8 = 0;
+const FZ_NO_BORROW: u8 = 1;
+const FZ_SPEC_ARG: u8 = 2;
+const FZ_GHOST_ARG: u8 = 3; // `frozen`, ghost fields counted: a spec call's argument by value (`ghost_arg`)
 const OB_BUDGET: u64 = 7;
 const OB_REFINE: u64 = 8; // a conformance's method against its interface's contracts
 const OB_EVAL: u64 = 9; // a `@prove_exhaustive` function: its setup and its runs
@@ -1840,6 +2301,45 @@ const OB_PANIC: u64 = 12; // a check of a body with contracts, which proves that
 const OB_TYPE_INV: u64 = 13; // a struct's invariant where its value leaves a body of the struct's file
 const OB_BLOCK: u64 = 14; // an index into an `@owned` field's block
 const OB_COUNTER: u64 = 15; // a step of an `@counter` field (`count_step`)
+
+// Sub-tags for `OB_TYPE_INV` obligation keys (bits 50..56; bits 56..64 hold `OB_TYPE_INV`, bits 0..50 hold
+// span/local/index payloads). Every distinct obligation site has a unique tag so `failed` never collides.
+const INV_SUB_SHIFT: u64 = 50;
+const INV_SUB_RET_LOCAL: u64 = 1;
+const INV_SUB_CALL_ARG: u64 = 2;
+const INV_SUB_CALL_UNWIND: u64 = 3;
+const INV_SUB_RET_SLOT: u64 = 4;
+const INV_SUB_DROP_VAL: u64 = 5;
+const INV_SUB_ASSERT_UNWIND: u64 = 6;
+const INV_SUB_STMT_UNWIND: u64 = 7;
+const INV_SUB_DROP_UNWIND: u64 = 8;
+const INV_SUB_LOOP_BACK: u64 = 9;
+const INV_SUB_RET_APART: u64 = 10;
+const INV_SUB_LAUNDER_STATIC: u64 = 11;
+const INV_SUB_LAUNDER_MEM: u64 = 12;
+const INV_SUB_LAUNDER_RET: u64 = 13;
+const INV_SUB_LAUNDER_CALL: u64 = 14;
+const INV_SUB_QCLAIMS_APART: u64 = 15;
+const INV_SUB_LENT_TAKE: u64 = 16;
+const INV_SUB_OMI_READ: u64 = 17;
+const INV_SUB_MI_STATIC: u64 = 18;
+const INV_SUB_MI_STRUCT: u64 = 19;
+const INV_SUB_STATIC_WRITE: u64 = 20;
+const INV_SUB_STATIC_REF: u64 = 21;
+const INV_SUB_OMI_WRITE: u64 = 22;
+const INV_SUB_OMI_BORROW: u64 = 23;
+const INV_SUB_SAFEPOINT_UNWIND: u64 = 24;
+const INV_SUB_FOREIGN_WRITE: u64 = 25;
+const INV_SUB_CMP_PURE: u64 = 26;
+const INV_SUB_LOOP_RECV_BACK: u64 = 27;
+const INV_SUB_LOOP_RECV_START: u64 = 28;
+const INV_SUB_LOOP_HDR_NONE: u64 = 29;
+const INV_SUB_OMI_CALL_ARG: u64 = 30;
+
+// Bit shifts for synthetic term keys: sequence ops (`sq_of`), ghost member keys, and `@owned` block keys.
+const SEQ_TAG_SHIFT: usize = 72;
+const GHOST_KEY_SHIFT: usize = 40;
+const OWN_KEY_SHIFT: usize = 41;
 
 // The operations of a counter step (`count_step`): a plain store, an atomic add, sub, compare-and-swap
 // or store, and the write of a whole struct.
@@ -1856,6 +2356,13 @@ const LOCK_UNIT: u32 = 64;
 const PI_NONE: u8 = 0;
 const PI_OWNED: u8 = 1;
 const PI_MEM: u8 = 2;
+// The key of `Prover::arr_of`'s term: an array made of a sequence's elements.
+const ARR_OF_KEY: u64 = 0x6172726F66000000;
+// What the `ptr` member a place reads before a raw index belongs to (`Prover::read_prefix`).
+const RK_NONE: u8 = 0;
+const RK_SLICE: u8 = 1;
+const RK_SLICE_MUT: u8 = 2;
+const RK_STR: u8 = 3;
 // A call of an allocator's method (`alloc_call`): none, `alloc`, `realloc`, `dealloc`.
 const AK_NONE: u32 = 0;
 const AK_ALLOC: u32 = 1;
@@ -1870,6 +2377,8 @@ const MA_SLOT: u64 = 2;
 const MA_UNKNOWN: u64 = 3 << 32;
 // The key of the value a `&mut` argument refers to after a call (`call_value`): the call's key mixed with
 // this tag and the argument's index.
+// The key of the term an `@opaque` call's footprint walk defines (`call_value`).
+const FP_KEY: u64 = 0x5F50_0000_0000_0001;
 const OUT_KEY: u64 = 0x6F75740000000000;
 
 // The blocks the walk of one definition takes (`define`): a loop runs as often as its constant trip count
@@ -1887,6 +2396,10 @@ extend<const B: usize> Prover<B> {
         for _m in 0..p.modules.len() {
             errs.push(diag::Errors::new());
         }
+        let dictm = p.find("std::spec::dict");
+        let seqm = p.find("std::spec::seq");
+        let trigm = p.find("std::spec::quant");
+        let secm = p.find("std::crypto::secret");
         return Prover::<B> {
             p: p,
             keep: keep,
@@ -1897,6 +2410,60 @@ extend<const B: usize> Prover<B> {
             wflt: p.prelude_lookup("Float", true),
             walloc: p.prelude_lookup("Allocator", true),
             weq: p.prelude_lookup("Eq", true),
+            word: p.prelude_lookup("Ord", true),
+            whash: p.prelude_lookup("Hash", true),
+            reveal: Vector::<u64>::new(),
+            wbhash: p.prelude_lookup("BuildHasher", true),
+            wmask: p.prelude_lookup("Mask", true),
+            wsimd: p.prelude_lookup("Simd", true),
+            wrequiv: p.prelude_lookup("reflect_equiv", false),
+            wrless: p.prelude_lookup("reflect_less", false),
+            wbless: p.prelude_lookup("bytes_less", false),
+            wckeep: p.prelude_lookup("clone_keeps", false),
+            wclone: p.prelude_lookup("Clone", true),
+            wdefault: p.prelude_lookup("Default", true),
+            wrclone: p.prelude_lookup("reflect_clone", false),
+            eq_assumed: Vector::<u64>::new(),
+            cf_assumed: Vector::<u64>::new(),
+            clone_self: 0,
+            clone_pre: NONE,
+            site_kind: u32::MAX,
+            fp_memo: Map::<u64, u64>::new(),
+            ao_memo: Map::<u64, u32>::new(),
+            fp_busy: Vector::<u64>::new(),
+            fp_guess: Vector::<bool>::new(),
+            fp_rests: Vector::<bool>::new(),
+            fp_par: Vector::<u32>::new(),
+            fp_at: Vector::<u32>::new(),
+            fp_n: Vector::<u32>::new(),
+            fp_steps: Vector::<u32>::new(),
+            fp_vty: Vector::<u64>::new(),
+            fp_vbind: Vector::<Vector<u64>>::new(),
+            fr_fk: Vector::<u64>::new(),
+            fr_ok: Vector::<bool>::new(),
+            rp_memo: Map::<u64, u32>::new(),
+            dp_memo: Map::<u64, u64>::new(),
+            fr_of: Map::<u32, u32>::new(),
+            fr_old: Vector::<u32>::new(),
+            fr_ov: Vector::<u32>::new(),
+            fr_at: Vector::<u32>::new(),
+            fr_n: Vector::<u32>::new(),
+            fr_static: Vector::<bool>::new(),
+            fr_base: Vector::<u32>::new(),
+            fr_key: Vector::<u32>::new(),
+            fr_ty: Vector::<u64>::new(),
+            fr_done: Map::<u32, bool>::new(),
+            fp_col: false,
+            fp_bad: false,
+            fp_ep: NONE,
+            fp_pc: null,
+            fp_buf: Vector::<u64>::new(),
+            fp_of: Map::<u32, Vector<u64>>::new(),
+            ep_seen: Map::<u64, u32>::new(),
+            ep_fn: Map::<u64, bool>::new(),
+            wreq: p.prelude_lookup("reflect_any_eq", false),
+            wrcmp: p.prelude_lookup("reflect_any_cmp", false),
+            wrhash: p.prelude_lookup("reflect_any_hash_into", false),
             wshare: p.prelude_lookup("rc_share", false),
             wunits: p.prelude_lookup("rc_units", false),
             wpre: p.prelude_lookup("pre_of", false),
@@ -1906,16 +2473,19 @@ extend<const B: usize> Prover<B> {
             sv: Solver::<B>::new(),
             fx: fx::Facts::new(false),
             pw: lay::target_for(p.arch).ptr as u16 * 8,
+            big: p.bc_value(BC_ENDIAN) == 1,
             lsv: lay::Svc::new(p),
             errs: errs,
             rd: UnsafeCell::<Vector<u64>>::new(Vector::<u64>::new()),
             cell_shallow: UnsafeCell::<Map<u64, bool>>::new(Map::<u64, bool>::new()),
+            iface_extends: UnsafeCell::<IfaceExtends>::new(
+                IfaceExtends { built: false, by_iface: Map::<u64, Vector<u64>>::new() },
+            ),
             tw1: UnsafeCell::<TermMark>::new(TermMark::new()),
             tw2: UnsafeCell::<TermMark>::new(TermMark::new()),
             dest_tmp: NONE,
             me: NONE,
             owner: DefId { module: 0, node: NODE_NONE },
-            allocl: p.prelude_lookup("Allocator", true),
             globall: p.prelude_lookup("Global", true),
             freel: p.prelude_lookup("Free", true),
             inv_end: NONE,
@@ -1923,24 +2493,39 @@ extend<const B: usize> Prover<B> {
             refine_pan: NONE,
             def_out: NONE,
             out_param: NONE,
+            call_wrote: true,
+            call_via: DefId { module: 0, node: NODE_NONE },
+            call_dom: NONE,
+            cur_ci: NONE,
+            al_pend: NONE,
+            al_pend_ov: NONE,
+            dictm: dictm,
+            dictd: if dictm >= 0 {
+                p.lookup(loader::FROM_ANY, dictm as ModuleId, "Dict", true)
+            } else {
+                NODE_NONE
+            },
+            uw_far: u64::MAX,
+            own_iface: u64::MAX,
             wsp: tok::Span { start: 0, end: 0 },
             ov_col: NONE,
             recv_pre: NONE,
-            seqm: p.find("std::spec::seq"),
-            trigm: p.find("std::spec::quant"),
-            trigd: if p.find("std::spec::quant") >= 0 {
-                p.lookup(loader::FROM_ANY, p.find("std::spec::quant") as ModuleId, "trigger", false)
+            recv_pre_inv: NONE,
+            seqm: seqm,
+            trigm: trigm,
+            trigd: if trigm >= 0 {
+                p.lookup(loader::FROM_ANY, trigm as ModuleId, "trigger", false)
             } else {
                 NODE_NONE
             },
-            seqd: if p.find("std::spec::seq") >= 0 {
-                p.lookup(loader::FROM_ANY, p.find("std::spec::seq") as ModuleId, "Seq", true)
+            seqd: if seqm >= 0 {
+                p.lookup(loader::FROM_ANY, seqm as ModuleId, "Seq", true)
             } else {
                 NODE_NONE
             },
-            secm: p.find("std::crypto::secret"),
-            secd: if p.find("std::crypto::secret") >= 0 {
-                p.lookup(loader::FROM_ANY, p.find("std::crypto::secret") as ModuleId, "Secret", true)
+            secm: secm,
+            secd: if secm >= 0 {
+                p.lookup(loader::FROM_ANY, secm as ModuleId, "Secret", true)
             } else {
                 NODE_NONE
             },
@@ -2013,19 +2598,25 @@ extend<const B: usize> Prover<B> {
     }
 
     /// The functions whose bodies the jobs since the last call read (`rd`), each once, sorted. The answers
-    /// of `ends` and `mentions_owns` end with them: a later job's memo hit would read their bodies again
-    /// without a note, and a memo of a recursion's callee does not hold what its caller read.
+    /// of `ends`, `mentions_owns`, `reads_only`, `may_panic_fn`, `unwind_free` and `reads_raw` end with
+    /// them: a later job's memo hit would read their bodies again without a note, and a memo of a
+    /// recursion's callee does not hold what its caller read.
     pub(package) fn take_reads(self: &mut Self) Vector<u64> {
         self.ends_memo.clear();
         self.owns_m.clear();
+        self.ro_memo.clear();
+        self.mp_memo.clear();
+        self.mp_why.clear();
+        self.uw_memo.clear();
+        self.raw_m.clear();
         let mut v = replace(self.rd.get_mut(), Vector::<u64>::new());
         v.sort();
         v.dedup();
         return v;
     }
 
-    // Whether `d` is a `const fn` or a spec function whose result depends on its arguments alone: not one
-    // that reads memory through a raw pointer or a `static mut` (`Shared.impure`).
+    // Whether `d` is a `const fn` or a spec function whose result depends on its arguments and the memory a
+    // call keys on (`reads_raw`) alone: not one that reads a `static mut` (`Shared.impure`).
     fn is_const_fn(self: &Self, d: DefId) bool {
         if d.node == NODE_NONE || (d.node & NODE_BODY) != 0 || !self.pkg().modules.at(d.module as usize).has_ast {
             return false;
@@ -2049,7 +2640,6 @@ extend<const B: usize> Prover<B> {
         return !sh.impure.contains_key(&key);
     }
 
-    // The (width, signed) of type `ty` in module `m`: W_BOOL, an integer's width, or W_OTHER.
     // The width of `UInt<N>` or `Int<N>` type `ty` and whether it is signed; 0 for another type.
     fn wide_bits(self: &Self, m: ModuleId, ty: TypeId) (i64, bool) {
         let a = self.ast_of(m);
@@ -2086,6 +2676,7 @@ extend<const B: usize> Prover<B> {
         return false;
     }
 
+    // The (width, signed) of type `ty0` in module `m0`: W_BOOL, an integer's width, or W_OTHER.
     fn ty_of(self: &Self, m0: ModuleId, ty0: TypeId) (u16, bool) {
         if ty0 == TYPE_NONE {
             return W_OTHER, false;
@@ -2195,23 +2786,39 @@ extend<const B: usize> Prover<B> {
 
     // Type `ty` of module `m` with the type arguments of the unfolding under way (`subst`) in place of
     // its type parameter: (module, type).
+    // A parameter bound to another parameter the substitution binds (a struct's parameter to the
+    // callee's, the callee's to the caller's) resolves on, a few levels deep.
     fn resolve(self: &Self, m: ModuleId, ty: TypeId) (ModuleId, TypeId) {
         if self.subst.len() == 0 || ty == TYPE_NONE {
             return m, ty;
         }
-        let y = self.ast_of(m).type_at(ty);
-        if y.kind != TypeKind::TYPE_GENERIC {
-            return m, ty;
-        }
-        let k = y.module as u64 << 32 | y.as_data.decl as u64;
-        let mut j: usize = 0;
-        while j < self.subst.len() {
-            if self.subst[j] == k {
-                return (self.subst[j + 1] >> 32) as ModuleId, (self.subst[j + 1] & 0xFFFFFFFFu64) as TypeId;
+        let (mut cm, mut ct) = (m, ty);
+        for _d in 0..8 {
+            let y = self.ast_of(cm).type_at(ct);
+            if y.kind != TypeKind::TYPE_GENERIC {
+                return cm, ct;
             }
-            j += 2;
+            let k = y.module as u64 << 32 | y.as_data.decl as u64;
+            let mut j: usize = 0;
+            let mut hit = false;
+            while j < self.subst.len() {
+                if self.subst[j] == k {
+                    let (nm, nt) = (
+                        (self.subst[j + 1] >> 32) as ModuleId,
+                        (self.subst[j + 1] & 0xFFFFFFFFu64) as TypeId
+                    );
+                    hit = nm != cm || nt != ct;
+                    cm = nm;
+                    ct = nt;
+                    break;
+                }
+                j += 2;
+            }
+            if !hit {
+                return cm, ct;
+            }
         }
-        return m, ty;
+        return cm, ct;
     }
 
     // The types of call `t`'s arguments unified with the parameters' of function `d`'s contracts (`d`: the
@@ -2266,16 +2873,38 @@ extend<const B: usize> Prover<B> {
             NodeList { start: 0, len: 0 }
         };
         let fg = a.ext(d.node).function.generics;
-        // An interface's member: its arguments' types bind `Self` (the receiver's type) for its clauses.
-        if c != NODE_NONE && a.at_const(c).kind == NodeKind::NODE_INTERFACE && eg.len + fg.len == 0 {
+        // An interface's member: its arguments' types bind `Self` (the receiver's type) for its clauses, and
+        // those of its own type parameters (`hash_into<H>`) as below. Type arguments of a call through a
+        // type path (`Quat::<T>::equiv_sym`) are that type's.
+        if c != NODE_NONE && a.at_const(c).kind == NodeKind::NODE_INTERFACE {
             let _ = self.bind_params(cb, cm, t, d, out);
-            return t.targs_len == 0;
+            if eg.len + fg.len == 0 {
+                return t.targs_len == 0 || t.recv != TYPE_NONE;
+            }
         }
-        // A method call names no type arguments, and a call of an `extend` of a partly concrete instance
-        // (`Vec::<i16, 3>::new` of `extend<T> Vec<T, 3>`) names the instance's: its arguments' types bind the
-        // parameters' types.
+        // A method call names no type arguments or only the method's own (`n.copy::<A>(..)`), and a call of
+        // an `extend` of a partly concrete instance (`Vec::<i16, 3>::new` of `extend<T> Vec<T, 3>`) names
+        // the instance's: its arguments' types bind the parameters' types, and the method's own that no
+        // argument's type names are the type arguments.
         if (t.targs_len == 0 || t.targs_len != eg.len + fg.len) && eg.len + fg.len != 0 {
             if !self.bind_params(cb, cm, t, d, out) {
+                return false;
+            }
+            let mut ps = Vector::<u32>::with_capacity(fg.len as usize);
+            for j in 0..fg.len {
+                let pn = unsafe a.list(fg)[j as usize];
+                if !out.contains(&(d.module as u64 << 32 | pn as u64)) {
+                    ps.push(pn);
+                }
+            }
+            if ps.len() == fg.len as usize && t.targs_len == fg.len && fg.len != 0 && !self.push_targ_list(
+                cb,
+                cm,
+                t,
+                d.module,
+                &ps,
+                out,
+            ) {
                 return false;
             }
             for j in 0..eg.len + fg.len {
@@ -2293,18 +2922,33 @@ extend<const B: usize> Prover<B> {
         if t.targs_len != eg.len + fg.len {
             return false;
         }
+        let mut ps = Vector::<u32>::with_capacity((eg.len + fg.len) as usize);
+        for j in 0..eg.len {
+            ps.push(unsafe a.list(eg)[j as usize]);
+        }
+        for j in 0..fg.len {
+            ps.push(unsafe a.list(fg)[j as usize]);
+        }
+        return self.push_targ_list(cb, cm, t, d.module, &ps, out);
+    }
+
+    // The binds of the type parameters `ps` of module `m` to call `t`'s type arguments, in order.
+    fn push_targ_list(
+        self: &Self,
+        cb: &ir::CoreBody,
+        cm: ModuleId,
+        t: &ir::Terminator,
+        m: ModuleId,
+        ps: &Vector<u32>,
+        out: &mut Vector<u64>,
+    ) bool {
         for j in 0..t.targs_len {
             let t0 = cb.targ_pool[(t.targs_start + j) as usize];
             let (m2, t2) = self.resolve(cm, t0);
             if self.subst.len() != 0 && !self.bound_generic(cm, t0) && self.mentions_generic(m2, t2, 0) {
                 return false;
             }
-            let pn = if j < eg.len {
-                unsafe a.list(eg)[j as usize]
-            } else {
-                unsafe a.list(fg)[(j - eg.len) as usize]
-            };
-            out.push(d.module as u64 << 32 | pn as u64);
+            out.push(m as u64 << 32 | ps[j as usize] as u64);
             out.push(m2 as u64 << 32 | t2 as u64);
         }
         return true;
@@ -2344,6 +2988,10 @@ extend<const B: usize> Prover<B> {
             self.unify(pm, p.as_data.elem, xm, x.as_data.elem, out, depth + 1);
         } else if p.kind == TypeKind::TYPE_ARRAY && !p.arr_sym() && !x.arr_sym() {
             self.unify(pm, p.as_data.arr.elem, xm, x.as_data.arr.elem, out, depth + 1);
+        } else if (p.kind == TypeKind::TYPE_ARRAY || p.kind == TypeKind::TYPE_SIMD || p.kind == TypeKind::TYPE_MASK) && p.arr_sym() && x.arr_sym() {
+            // An element and a length's type (`[T; N]`, `Simd<T, N>`, `Mask<N>`).
+            self.unify(pm, p.as_data.arr.elem, xm, x.as_data.arr.elem, out, depth + 1);
+            self.unify(pm, p.as_data.arr.len as TypeId, xm, x.as_data.arr.len as TypeId, out, depth + 1);
         } else if p.kind == TypeKind::TYPE_INSTANCE {
             let pi = *self.ast_of(pm).instance(p.as_data.inst);
             let xi = *self.ast_of(xm).instance(x.as_data.inst);
@@ -2359,22 +3007,74 @@ extend<const B: usize> Prover<B> {
     // Whether `ty` (module `m`) is a type parameter `subst` binds: its type, which `resolve` gives, names
     // the outer body's types, whose parameters are that body's own.
     fn bound_generic(self: &Self, m: ModuleId, ty: TypeId) bool {
-        if self.subst.len() == 0 || ty == TYPE_NONE {
+        return self.subst.len() != 0 && ty != TYPE_NONE && self.all_bound(m, ty, 0);
+    }
+
+    // Whether every type parameter `ty` names (itself, an instance's argument, a pointer's or an array's
+    // element) is bound by `subst`: `Quat<T>` with `T` bound is a type of the caller's.
+    fn all_bound(self: &Self, m: ModuleId, ty: TypeId, depth: u32) bool {
+        if ty == TYPE_NONE || depth > 6 {
             return false;
         }
-        let y = self.ast_of(m).type_at(ty);
-        if y.kind != TypeKind::TYPE_GENERIC {
-            return false;
-        }
-        let k = y.module as u64 << 32 | y.as_data.decl as u64;
-        let mut j: usize = 0;
-        while j < self.subst.len() {
-            if self.subst[j] == k {
-                return true;
+        let y = *self.ast_of(m).type_at(ty);
+        if y.kind == TypeKind::TYPE_GENERIC {
+            let k = y.module as u64 << 32 | y.as_data.decl as u64;
+            let mut j: usize = 0;
+            while j < self.subst.len() {
+                if self.subst[j] == k {
+                    return true;
+                }
+                j += 2;
             }
-            j += 2;
+            return false;
         }
-        return false;
+        if y.kind == TypeKind::TYPE_CONST_EXPR {
+            let l = self.ast_of(m).const_lin_at(y.as_data.inst);
+            for i in 0..l.n {
+                let p = unsafe l.p[i as usize];
+                if self.rigid(p.module, p.node) {
+                    continue;
+                }
+                let k = p.module as u64 << 32 | p.node as u64;
+                let mut found = false;
+                let mut j: usize = 0;
+                while j < self.subst.len() {
+                    if self.subst[j] == k {
+                        found = true;
+                        break;
+                    }
+                    j += 2;
+                }
+                if !found {
+                    return false;
+                }
+            }
+            return true;
+        }
+        if y.kind == TypeKind::TYPE_INSTANCE {
+            let it = *self.ast_of(m).instance(y.as_data.inst);
+            for i in 0..it.n {
+                if self.mentions_generic(m, it.args[i as usize], 0) && !self.all_bound(
+                    m,
+                    it.args[i as usize],
+                    depth + 1,
+                ) {
+                    return false;
+                }
+            }
+            return true;
+        }
+        let e = if y.kind == TypeKind::TYPE_ARRAY {
+            y.as_data.arr.elem
+        } else if y.kind == TypeKind::TYPE_POINTER || y.kind == TypeKind::TYPE_REFERENCE || y.kind == TypeKind::TYPE_SLICE {
+            y.as_data.elem
+        } else {
+            TYPE_NONE
+        };
+        if e != TYPE_NONE {
+            return !self.mentions_generic(m, e, 0) || self.all_bound(m, e, depth + 1);
+        }
+        return !self.mentions_generic(m, ty, 0);
     }
 
     fn mentions_generic(self: &Self, m: ModuleId, ty: TypeId, depth: u32) bool {
@@ -2391,6 +3091,24 @@ extend<const B: usize> Prover<B> {
         }
         if y.kind == TypeKind::TYPE_ARRAY && !y.arr_sym() {
             return self.mentions_generic(m, y.as_data.arr.elem, depth + 1);
+        }
+        // A vector, a mask or an array of a symbolic length: its element and its length's type.
+        if y.kind == TypeKind::TYPE_ARRAY || y.kind == TypeKind::TYPE_SIMD || y.kind == TypeKind::TYPE_MASK {
+            return self.mentions_generic(m, y.as_data.arr.elem, depth + 1) || self.mentions_generic(
+                m,
+                y.as_data.arr.len as TypeId,
+                depth + 1,
+            );
+        }
+        if y.kind == TypeKind::TYPE_CONST_EXPR {
+            let l = a.const_lin_at(y.as_data.inst);
+            for i in 0..l.n {
+                let p = unsafe l.p[i as usize];
+                if !self.rigid(p.module, p.node) {
+                    return true;
+                }
+            }
+            return false;
         }
         if y.kind == TypeKind::TYPE_INSTANCE {
             let inst = a.instance(y.as_data.inst);
@@ -2434,21 +3152,67 @@ extend<const B: usize> Prover<B> {
         return false;
     }
 
+    // Whether function `d` and the `extend` it is in have type parameters with no bounds only (outside an
+    // interface): its body calls no method of a value of a type parameter.
+    fn bounds_free(self: &Self, d: DefId) bool {
+        if d.node == NODE_NONE || (d.node & NODE_BODY) != 0 || !self.pkg().modules.at(d.module as usize).has_ast {
+            return false;
+        }
+        let a = self.ast_of(d.module);
+        if a.at_const(d.node).kind != NodeKind::NODE_FUNCTION {
+            return false;
+        }
+        let fg = a.ext(d.node).function.generics;
+        for j in 0..fg.len {
+            if a.ext(unsafe a.list(fg)[j as usize]).generic_param.bounds.len != 0 {
+                return false;
+            }
+        }
+        let c = a.container_of(d.node);
+        if c == NODE_NONE {
+            return true;
+        }
+        if a.at_const(c).kind != NodeKind::NODE_EXTEND {
+            return false;
+        }
+        let eg = a.ext(c).extend_def.generics;
+        for j in 0..eg.len {
+            if a.ext(unsafe a.list(eg)[j as usize]).generic_param.bounds.len != 0 {
+                return false;
+            }
+        }
+        return true;
+    }
+
     // Whether a value of type `ty` is frozen: a scalar or a shared view (`[]T`), which no shared
     // reference can change and whose elements no write can reach while it lives.
     fn frozen(self: &Self, m: ModuleId, ty: TypeId) bool {
-        return self.frozen_d(m, ty, 0, false);
+        return self.frozen_d(m, ty, 0, FZ_FROZEN);
     }
 
     // Whether a value of type `ty`, a call's result, can hold no borrow the call takes: `frozen`, where a
     // type parameter of the body counts as frozen. Its lifetimes outlive the body's parameters, so none is
     // a borrow the body makes of a parameter's target.
     fn holds_no_borrow(self: &Self, m: ModuleId, ty: TypeId) bool {
-        return self.frozen_d(m, ty, 0, true);
+        return self.frozen_d(m, ty, 0, FZ_NO_BORROW);
     }
 
-    // `frozen`, `depth` structs deep; with `gen`, `holds_no_borrow`.
-    fn frozen_d(self: &Self, m0: ModuleId, ty0: TypeId, depth: u32, gen: bool) bool {
+    // Whether a spec function's argument of type `ty` that the walk read (a load, a member of one) is a
+    // value only memory changes: `holds_no_borrow`, where a raw pointer counts too (its address is no
+    // borrow; what it reaches is memory, which the call's epoch key names).
+    fn spec_arg_value(self: &Self, m: ModuleId, ty: TypeId) bool {
+        return self.frozen_d(m, ty, 0, FZ_SPEC_ARG);
+    }
+
+    // Whether a spec call's argument of type `ty` passed by value is its value: `frozen`, where a struct's
+    // ghost fields count as members (a struct of ghost fields alone, a model, is a value too).
+    fn ghost_arg(self: &Self, m: ModuleId, ty: TypeId) bool {
+        return self.frozen_d(m, ty, 0, FZ_GHOST_ARG);
+    }
+
+    // `frozen`, `depth` structs deep; with `gen` FZ_NO_BORROW `holds_no_borrow`, FZ_SPEC_ARG `spec_arg_value`,
+    // FZ_GHOST_ARG `ghost_arg`.
+    fn frozen_d(self: &Self, m0: ModuleId, ty0: TypeId, depth: u32, gen: u8) bool {
         if ty0 == TYPE_NONE {
             return false;
         }
@@ -2456,12 +3220,12 @@ extend<const B: usize> Prover<B> {
         let (m, ty) = self.resolve(m0, ty0);
         let a = self.ast_of(m);
         let y = a.type_at(ty);
-        if gen && y.kind == TypeKind::TYPE_GENERIC {
+        if (gen == FZ_NO_BORROW || gen == FZ_SPEC_ARG) && y.kind == TypeKind::TYPE_GENERIC {
             return true;
         }
         // A raw pointer is its address, which no shared reference changes; its target is memory (an
         // `@owned` field's block only its struct's `&mut` writes).
-        if y.kind == TypeKind::TYPE_BUILTIN {
+        if y.kind == TypeKind::TYPE_BUILTIN || gen == FZ_SPEC_ARG && y.kind == TypeKind::TYPE_POINTER {
             return true;
         }
         // A struct whose members are all frozen (a member of a type parameter's type: the argument's), or an
@@ -2474,7 +3238,9 @@ extend<const B: usize> Prover<B> {
         ) {
             return true;
         }
-        if y.kind == TypeKind::TYPE_ARRAY && !y.arr_sym() && depth < FROZEN_DEPTH {
+        // An array of a length its type parameters give (`[u64; (N + 63) / 64]`) too: a value its reads select
+        // from and its writes update, never its members (`eta`).
+        if y.kind == TypeKind::TYPE_ARRAY && depth < FROZEN_DEPTH {
             return self.frozen_d(m, y.as_data.arr.elem, depth + 1, gen);
         }
         // An enum whose payloads are all frozen is its discriminant and their values.
@@ -2496,6 +3262,9 @@ extend<const B: usize> Prover<B> {
         }
         let inst = a.instance(y.as_data.inst);
         if self.seqd != NODE_NONE && inst.module == self.seqm as ModuleId && inst.decl == self.seqd {
+            return true;
+        }
+        if self.dictd != NODE_NONE && inst.module == self.dictm as ModuleId && inst.decl == self.dictd {
             return true;
         }
         if self.slice.node == NODE_NONE {
@@ -2531,7 +3300,7 @@ extend<const B: usize> Prover<B> {
     }
 
     // Whether enum type `ty` (module `m`) holds frozen payloads only (`frozen_d`, `depth` levels deep).
-    fn frozen_enum(self: &Self, m: ModuleId, ty: TypeId, depth: u32, gen: bool) bool {
+    fn frozen_enum(self: &Self, m: ModuleId, ty: TypeId, depth: u32, gen: u8) bool {
         let mut dm: ModuleId = 0;
         let mut dn = NODE_NONE;
         let mut inst = TyInstance {};
@@ -2557,7 +3326,7 @@ extend<const B: usize> Prover<B> {
     }
 
     // Whether struct type `ty` (module `m`, a struct or an instance of one) has only frozen members.
-    fn frozen_struct(self: &Self, m: ModuleId, ty: TypeId, depth: u32, gen: bool) bool {
+    fn frozen_struct(self: &Self, m: ModuleId, ty: TypeId, depth: u32, gen: u8) bool {
         let mut dm: ModuleId = 0;
         let mut dn = NODE_NONE;
         let mut inst = TyInstance {};
@@ -2566,11 +3335,23 @@ extend<const B: usize> Prover<B> {
         }
         let da = self.ast_of(dm);
         let ag = unsafe da.ext(dn).aggregate;
-        if ag.is_union || ag.is_extern || ag.members.len == 0 {
+        // For a spec call's argument its ghost fields are members too: values only a write to the struct
+        // changes.
+        let gs = if gen == FZ_GHOST_ARG {
+            da.ghosts_of(dn)
+        } else {
+            NodeList { start: 0, len: 0 }
+        };
+        if ag.is_union || ag.is_extern || ag.members.len == 0 && gs.len == 0 {
             return false;
         }
-        for j in 0..ag.members.len {
-            let mt = da.member_ty(unsafe da.list(ag.members)[j as usize]);
+        for j in 0..ag.members.len + gs.len {
+            let f = if j < ag.members.len {
+                unsafe da.list(ag.members)[j as usize]
+            } else {
+                unsafe da.list(gs)[(j - ag.members.len) as usize]
+            };
+            let mt = da.member_ty(f);
             if mt == TYPE_NONE || !self.frozen_member(m, dm, mt, ag.generics, &inst, depth + 1, gen) {
                 return false;
             }
@@ -2589,11 +3370,11 @@ extend<const B: usize> Prover<B> {
         gs: NodeList,
         inst: &TyInstance,
         depth: u32,
-        gen: bool,
+        gen: u8,
     ) bool {
         let da = self.ast_of(dm);
         let my = *da.type_at(mt);
-        if my.kind == TypeKind::TYPE_ARRAY && (inst.n != 0 || !my.arr_sym()) && depth < FROZEN_DEPTH {
+        if my.kind == TypeKind::TYPE_ARRAY && depth < FROZEN_DEPTH {
             return self.frozen_member(m, dm, my.as_data.arr.elem, gs, inst, depth + 1, gen);
         }
         if my.kind != TypeKind::TYPE_GENERIC {
@@ -2657,6 +3438,9 @@ extend<const B: usize> Prover<B> {
     fn inv_of(self: &mut Self, m: ModuleId, ty: TypeId, v: u32, state: &Vector<u32>) u32 {
         let mut binds = Vector::<u64>::new();
         let d = self.inv_method(m, ty, &mut binds);
+        if d.node == NODE_NONE && v != NONE {
+            return self.enum_inv(m, ty, v, state);
+        }
         if d.node == NODE_NONE || v == NONE {
             return NONE;
         }
@@ -2671,7 +3455,36 @@ extend<const B: usize> Prover<B> {
         xs.push(arg);
         let ik0 = skey_mix(0, d.module as u64 << 32 | d.node as u64);
         let vk = self.mentions_owns(d);
-        let ik = pick(vk, skey_mix(ik0, OV_KEY | self.ov as u64), ik0);
+        let ik1 = pick(vk, skey_mix(ik0, OV_KEY | self.ov as u64), ik0);
+        // An invariant that reads memory (`omi`) holds of the memory of one epoch.
+        let ep_inv = state.len() != 0 && self.omi.contains_key(&(d.module as u64 << 32 | d.node as u64));
+        let ik = if ep_inv {
+            skey_mix(ik1, EP_KEY | state[state.len() - 1] as u64)
+        } else {
+            ik1
+        };
+        // A write of a local of the body (`wr_loc`) wrote no memory such an invariant reads, of a struct
+        // that holds no reference (`inv_no_ref`): only through raw pointers, inside blocks the value holds,
+        // which an allocator gave. Its term in the epoch before, back over such writes, where one was made.
+        if ep_inv && self.inv_no_ref(d) {
+            let mut e = state[state.len() - 1];
+            for _d in 0..FRAME_DEPTH {
+                let wi = switch self.wr_ep.get(&e) {
+                    Some(x) => (*x) as usize,
+                    None => {
+                        break;
+                    },
+                };
+                if !self.wr_loc[wi] {
+                    break;
+                }
+                e = self.wr_prev[wi];
+                let r0 = self.tm.call(skey_mix(ik1, EP_KEY | e as u64), &xs, W_BOOL, false);
+                if self.inv_terms.contains_key(&r0) {
+                    return r0;
+                }
+            }
+        }
         let r = self.tm.call(ik, &xs, W_BOOL, false);
         self.inv_terms.insert(r, true);
         let ck = d.module as u64 << 32 | d.node as u64;
@@ -2682,8 +3495,10 @@ extend<const B: usize> Prover<B> {
             let _ = self.unfolding.pop();
             self.subst = outer;
         }
+        // One that reads memory: its earlier versions in the same epoch.
         if vk {
-            self.ov_frame(ik0, v, r);
+            let x = pick(ep_inv, skey_mix(v, EP_KEY | state[state.len() - 1] as u64), v);
+            self.ov_frame(ik0, x, r);
         }
         return r;
     }
@@ -2797,14 +3612,44 @@ extend<const B: usize> Prover<B> {
     // earlier version `u` of its chain implies it where no block it holds there was taken since
     // (`inv_u && (!h || !c || p != q).. ==> r`, each held atom `h` of `inv_u` at pointer `p`, each atom `c`
     // a REMOVE took at pointer `q`). An owns atom stands positively in an invariant: holding more blocks
-    // keeps it.
+    // keeps it. The terms of later versions made before `r` (a quantifier's instance at the version it was
+    // stated is made when the solver needs it) and linked to none get `r` as their earlier version.
     fn ov_frame(self: &mut Self, ik0: u64, x: u64, r: u32) {
         let v = self.ov;
         if v as usize >= self.ov_kind.len() {
             return;
         }
         let k = skey_mix(skey_mix(ik0, x), 0x5645);
-        // The terms of this key by version: the latest made first.
+        let (found, w, taken) = self.ov_back(k, v);
+        self.ov_terms.insert(skey_mix(k, v), r);
+        let later = switch self.ov_later.get(&k) {
+            Some(l) => l.clone(),
+            None => Vector::<u64>::new(),
+        };
+        for e in later.iter() {
+            let (w2, t2) = ((*e >> 32) as u32, (*e & 0xFFFFFFFFu64) as u32);
+            if t2 != r && !self.ov_fr.contains_key(&t2) {
+                let (f2, u2, tk2) = self.ov_back(k, w2);
+                if f2 == r {
+                    self.ov_link(t2, f2, u2, &tk2);
+                }
+            }
+        }
+        if later.len() < 64 {
+            if !self.ov_later.contains_key(&k) {
+                self.ov_later.insert(k, Vector::<u64>::new());
+            }
+            self.ov_later.get_mut(&k).unwrap().push(v as u64 << 32 | r as u64);
+        }
+        if found != NONE {
+            self.ov_link(r, found, w, &taken);
+        }
+    }
+
+    // The nearest earlier version of key `k` (`ov_frame`) than version `v` that has a term along `v`'s
+    // chain: the term (NONE for none), its version and the atoms the REMOVEs since took (pairs: the atom,
+    // its claim guard).
+    fn ov_back(self: &Self, k: u64, v: u32) (u32, u32, Vector<u32>) {
         let mut w = v;
         let mut taken = Vector::<u32>::new();
         let mut found = NONE;
@@ -2827,12 +3672,17 @@ extend<const B: usize> Prover<B> {
                 break;
             }
         }
-        self.ov_terms.insert(skey_mix(k, v), r);
-        if found == NONE {
-            return;
-        }
+        return found, w, taken;
+    }
+
+    // `found` (of version `w`) implies `r` where no block it holds was taken since (`taken`, `ov_back`); no
+    // fact where the blocks it holds are not all known (`hg_cut`).
+    fn ov_link(self: &mut Self, r: u32, found: u32, w: u32, taken: &Vector<u32>) {
         let mut hg = Vector::<u64>::new();
         self.held_g(found, w, &mut hg);
+        if self.hg_cut {
+            return;
+        }
         let mut side = self.tm.boolean(true);
         for i in 0..hg.len() {
             let h = (hg[i] >> 32) as u32;
@@ -2899,6 +3749,116 @@ extend<const B: usize> Prover<B> {
             }
         }
         return false;
+    }
+
+    // Onto `few`, for the compared pointers `ps` that are sequence elements (`s[i]`, or a local defined as
+    // one): the definitions, and the instances at `i` of the closures path `pc` states, under their atoms
+    // (`imp`), or with `bodies` their bodies there, the definitions of the calls those name (`inst_defs`)
+    // and the path's comparisons of `i`, and also those of the closures of the definitions of the path's
+    // calls.
+    // A spare's distinctness from the others (`forall j in k + 1..n { s[j] != s[k] }`) then needs no other
+    // closure of the path.
+    fn elem_facts(self: &mut Self, pc: &Vector<u32>, ps: &Vector<u32>, few: &mut Vector<u32>, bodies: bool) {
+        let mut idx = Vector::<u32>::new();
+        for j in 0..ps.len() {
+            let mut e = ps[j];
+            if self.sq_of(e) != SQ_AT {
+                let d = match_def(&self.def_of, &self.defs, e);
+                if d == NONE {
+                    continue;
+                }
+                if !few.contains(&d) {
+                    few.push(d);
+                }
+                let x = self.tm.at(d);
+                if x.op != T_EQ {
+                    continue;
+                }
+                e = if x.a == e {
+                    x.b
+                } else {
+                    x.a
+                };
+                if self.sq_of(e) != SQ_AT {
+                    continue;
+                }
+            }
+            let i = self.tm.args[(self.tm.at(e).a + 1) as usize];
+            if !idx.contains(&i) {
+                idx.push(i);
+            }
+        }
+        if idx.len() == 0 {
+            return;
+        }
+        // With `bodies`, the path's comparisons of the indices too (`i != w.cy`, `i < s.len()`): an
+        // instance's body names the index, its range bounds it.
+        let mut parts = Vector::<u32>::new();
+        if bodies {
+            for j in 0..pc.len() {
+                parts.clear();
+                self.conjuncts(pc[j], &mut parts, 0);
+                for t in 0..parts.len() {
+                    let mut x = self.tm.at(parts[t]);
+                    if x.op == T_NOT {
+                        x = self.tm.at(x.a);
+                    }
+                    let cmp = x.op == T_EQ || x.op == T_NE || x.op == T_LT || x.op == T_LE;
+                    if cmp && (idx.contains(&x.a) || idx.contains(&x.b)) && !few.contains(&parts[t]) {
+                        few.push(parts[t]);
+                    }
+                }
+            }
+        }
+        for j in 0..pc.len() {
+            parts.clear();
+            self.conjuncts(pc[j], &mut parts, 0);
+            // With `bodies`, the conjuncts of the definitions of the fact's calls too (`rm_ok(w)` states
+            // its closures), one level.
+            let n = parts.len();
+            for t in 0..n {
+                let b = pick(
+                    bodies && self.tm.at(parts[t]).op == T_CALL && !self.qof.contains_key(&parts[t]),
+                    self.def_body(parts[t]),
+                    NONE,
+                );
+                if b != NONE && b != parts[t] && parts.len() < 64 {
+                    let d = match_def(&self.def_of, &self.defs, parts[t]);
+                    if d != NONE && !few.contains(&d) {
+                        few.push(d);
+                    }
+                    self.conjuncts(b, &mut parts, 0);
+                }
+            }
+            for t in 0..parts.len() {
+                let c = switch self.qof.get(&parts[t]) {
+                    Some(c) => *c,
+                    None => {
+                        continue;
+                    },
+                };
+                // With `bodies`, the closure holds (a conjunct of a path fact): its instance's body where the
+                // binding is in range, beside the instance (`instance`: the definitions it made).
+                for r in 0..idx.len() {
+                    let f0 = self.instance(parts[t], c, idx[r]);
+                    let f = pick(bodies, f0, self.imp(parts[t], f0));
+                    if self.tm.is_true(f) || few.contains(&f) {
+                        continue;
+                    }
+                    few.push(f);
+                    if !bodies {
+                        continue;
+                    }
+                    let e = *self.qinst_e.get(&(parts[t] as u64 << 32 | idx[r] as u64)).unwrap();
+                    let out = self.tm.not(self.quant_range(c, idx[r]));
+                    let b = self.tm.or(out, e);
+                    if !few.contains(&b) {
+                        few.push(b);
+                    }
+                    self.inst_defs(b, few, 0);
+                }
+            }
+        }
     }
 
     // The operands of the distinctness conclusions of formula `f` (`p != q` under connectives, of pointers
@@ -3081,31 +4041,25 @@ extend<const B: usize> Prover<B> {
                 q += 2;
             }
         }
-        let mut stack = Vector::<u32>::new();
-        let mut seen = Map::<u32, bool>::new();
-        let mut ops = Vector::<u32>::new();
-        stack.push(goal);
+        let w = unsafe &mut *self.tw1.get();
+        w.begin_one(self.tm.ts.len(), goal);
+        let mut left = (LIN_MAX * 16) as usize;
         for _s in 0..LIN_MAX * 16 {
-            if stack.len() == 0 {
+            let t = w.step(&mut left);
+            if t == NONE {
                 break;
             }
-            let t = stack.pop().unwrap();
-            if seen.contains_key(&t) {
-                continue;
-            }
-            seen.insert(t, true);
             if self.held_p.contains_key(&t) {
                 let f = match_def(&self.def_of, &self.defs, t);
                 if f != NONE {
                     push_uniq(&mut hyps, f);
-                    stack.push(f);
+                    w.stack.push(f);
                 }
                 // Its size's and alignment's definitions: two atoms of one block whose sizes are spelled
                 // apart (`array_bytes::<T>(4)` and `32`) are one atom where their values are equal.
-                ops.clear();
-                self.tm.operands(t, &mut ops);
-                for j in 1..ops.len() {
-                    if let Some(d) = self.def_of.get(&ops[j]) {
+                self.tm.operands(t, &mut w.ops);
+                for j in 1..w.ops.len() {
+                    if let Some(d) = self.def_of.get(&w.ops[j]) {
                         let fd = self.defs[(*d) as usize];
                         push_uniq(&mut hyps, fd);
                     }
@@ -3114,23 +4068,19 @@ extend<const B: usize> Prover<B> {
             }
             let op = self.tm.at(t).op;
             if op == T_AND || op == T_OR || op == T_NOT || op == T_EQ || op == T_NE {
-                ops.clear();
-                self.tm.operands(t, &mut ops);
-                stack.extend_copy(&ops);
+                w.push_ops(&self.tm, t);
             }
             if let Some(ds) = self.ptr_apart.get(&t) {
-                let dl = ds.clone();
-                for j in 0..dl.len() {
-                    if !hyps.contains(&dl[j]) {
-                        hyps.push(dl[j]);
-                        stack.push(dl[j]);
+                for j in 0..ds.len() {
+                    if !hyps.contains(&ds[j]) {
+                        hyps.push(ds[j]);
+                        w.stack.push(ds[j]);
                     }
                 }
             }
             // A pointer's held atoms: their versions' definitions relate its blocks.
             if let Some(hs) = self.held_by_ptr.get(&t) {
-                let hl = hs.clone();
-                stack.extend_copy(&hl);
+                w.stack.extend_copy(hs);
             }
         }
         // First each part alone, with the facts on its compared pointers and their distinctness facts
@@ -3160,6 +4110,7 @@ extend<const B: usize> Prover<B> {
                     }
                 }
             }
+            self.elem_facts(pc, &pq, &mut few, false);
             all = self.capped(&few, parts[q]);
         }
         if all {
@@ -3167,6 +4118,273 @@ extend<const B: usize> Prover<B> {
         }
         let ok = self.sv.implies(&self.tm, &hyps, goal, false);
         return ok;
+    }
+
+    // Whether path `pc` proves `goal` where it compares a block an `ADD` version gave (`gift`) with other
+    // pointers: a block the body held at the version before is apart from it (`held_def`). Each other
+    // pointer's held atoms are made at the gift's version, one per kind of block the body holds, so that
+    // `apart_holds` reaches that definition. A `forall` goal is proved at its witness, in its range.
+    fn apart_goal(self: &mut Self, pc: &Vector<u32>, goal: u32, depth: u32) bool {
+        if depth > 4 {
+            return false;
+        }
+        if let Some(c) = self.qof.get(&goal) {
+            let ci = *c;
+            let k = self.qclo[ci as usize].k;
+            let ex = ((unsafe &*self.qclo[ci as usize].cb).quants[self.qclo[ci as usize].qi as usize].flags & ir::QF_EXISTS) != 0;
+            if ex || k == NONE {
+                return false;
+            }
+            let inr = self.quant_range(ci, k);
+            let mut pc1 = pc.clone();
+            pc1.push(inr);
+            let e = self.body_at(ci, k, &pc1);
+            return e != NONE && self.apart_goal(&pc1, e, depth + 1);
+        }
+        let mut pairs = Vector::<u32>::new();
+        self.ne_pairs(goal, &mut pairs, 0);
+        // Only a comparison with a block a call gave.
+        let mut gifted = false;
+        for r in 0..pairs.len() {
+            if let Some(l) = self.held_by_ptr.get(&pairs[r]) {
+                for i in 0..l.len() {
+                    gifted = gifted || self.gift.contains_key(&l[i]);
+                }
+            }
+        }
+        if !gifted {
+            return false;
+        }
+        // A compared element of a sequence (`s[i]`): the path's `forall` facts at `i`, which may claim its
+        // block (their atoms are made here, so their kinds count below).
+        let mut hyps = pc.clone();
+        let mut qs = Vector::<u32>::new();
+        for j in 0..pc.len() {
+            self.closures_of(pc[j], &mut qs, 0);
+        }
+        // And the definitions of the compared pointers' parts (a load's: the invariant memory holds).
+        for r in 0..pairs.len() {
+            self.defs_near(pairs[r], &mut hyps, &mut qs, 0);
+        }
+        for r in 0..pairs.len() {
+            if self.sq_of(pairs[r]) != SQ_AT {
+                continue;
+            }
+            let i = self.tm.args[(self.tm.at(pairs[r]).a + 1) as usize];
+            for j in 0..qs.len() {
+                // A closure may stand under a `||`: its instance where it holds.
+                let c = *self.qof.get(&qs[j]).unwrap();
+                let f0 = self.instance(qs[j], c, i);
+                let f = self.imp(qs[j], f0);
+                if !self.tm.is_true(f) && !hyps.contains(&f) {
+                    hyps.push(f);
+                }
+            }
+        }
+        // The kinds of block the body holds: (implementor, size, alignment) of the atoms the instances name
+        // through their definitions (a node of a size its height gives), then of its latest atoms.
+        let mut kinds = Vector::<u32>::new();
+        let mut kk = Vector::<u64>::new();
+        let mut cand = Vector::<u32>::new();
+        let n_inst = hyps.len();
+        for r in pc.len()..n_inst {
+            self.held_named(hyps[r], &mut cand, 0);
+            self.wrap_defs(hyps[r], &mut hyps, 0);
+        }
+        let mut j = self.held_all.len();
+        while j > 0 && cand.len() < 2 * APART_KINDS {
+            j -= 1;
+            cand.push(self.held_all[j]);
+        }
+        for c in 0..cand.len() {
+            if kk.len() >= APART_KINDS {
+                break;
+            }
+            let h = cand[c];
+            let x = self.tm.at(h);
+            let (n, a) = (self.tm.args[(x.a + 1) as usize], self.tm.args[(x.a + 2) as usize]);
+            let k = *self.held_k.get(&h).unwrap();
+            let mut seen = false;
+            for q in 0..kk.len() {
+                seen = seen || kk[q] == k && kinds[2 * q] == n && kinds[2 * q + 1] == a;
+            }
+            if !seen {
+                kk.push(k);
+                kinds.push(n);
+                kinds.push(a);
+            }
+        }
+        let mut q: usize = 0;
+        while q < pairs.len() {
+            for side in 0..2usize {
+                let (g, x) = if side == 0 {
+                    (pairs[q], pairs[q + 1])
+                } else {
+                    (pairs[q + 1], pairs[q])
+                };
+                let gl = switch self.held_by_ptr.get(&g) {
+                    Some(l) => l.clone(),
+                    None => Vector::<u32>::new(),
+                };
+                for i in 0..gl.len() {
+                    if !self.gift.contains_key(&gl[i]) {
+                        continue;
+                    }
+                    let va = (*self.held_p.get(&gl[i]).unwrap() & 0xFFFFFFFFu64) as u32;
+                    let ov0 = self.ov;
+                    self.ov = va;
+                    for r in 0..kk.len() {
+                        let _ = self.held_atom(kk[r], x, kinds[2 * r], kinds[2 * r + 1]);
+                    }
+                    self.ov = ov0;
+                }
+            }
+            q += 2;
+        }
+        return self.apart_holds(&hyps, goal);
+    }
+
+    // Onto `hyps`, the definitions of the calls formula `f` names under connectives (a wrapper of a held
+    // atom, `0 <= i && owns(s[i])`), and of the calls those name, `depth` levels deep.
+    fn wrap_defs(self: &mut Self, f: u32, hyps: &mut Vector<u32>, depth: u32) {
+        if depth > 8 {
+            return;
+        }
+        let x = self.tm.at(f);
+        if x.op == T_AND || x.op == T_OR {
+            self.wrap_defs(x.a, hyps, depth + 1);
+            self.wrap_defs(x.b, hyps, depth + 1);
+        } else if x.op == T_NOT {
+            self.wrap_defs(x.a, hyps, depth + 1);
+        } else if x.op == T_CALL && self.sq_of(f) == 0 && !self.held_p.contains_key(&f) {
+            let d = match_def(&self.def_of, &self.defs, f);
+            if d != NONE && !hyps.contains(&d) {
+                hyps.push(d);
+                self.wrap_defs(d, hyps, depth + 1);
+            }
+        }
+    }
+
+    // `wrap_defs` for an instance's body (`elem_facts`): its connectives at any depth (the paths of a
+    // disjunction nest them), the definitions `depth` deep, 8 at most.
+    fn inst_defs(self: &mut Self, f: u32, hyps: &mut Vector<u32>, depth: u32) {
+        let mut stack = Vector::<u32>::new();
+        let mut seen = Map::<u32, bool>::new();
+        stack.push(f);
+        for _s in 0..LIN_MAX * 16 {
+            if stack.len() == 0 {
+                return;
+            }
+            let t = stack.pop().unwrap();
+            if seen.contains_key(&t) {
+                continue;
+            }
+            seen.insert(t, true);
+            let x = self.tm.at(t);
+            if x.op == T_AND || x.op == T_OR {
+                stack.push(x.a);
+                stack.push(x.b);
+            } else if x.op == T_NOT {
+                stack.push(x.a);
+            } else if x.op == T_CALL && self.sq_of(t) == 0 && !self.held_p.contains_key(&t) {
+                let d = match_def(&self.def_of, &self.defs, t);
+                if d != NONE && !hyps.contains(&d) {
+                    hyps.push(d);
+                    if depth < 8 {
+                        self.inst_defs(d, hyps, depth + 1);
+                    }
+                }
+            }
+        }
+    }
+
+    // Onto `out`, the held atoms formula `f` names under connectives and through the definitions of the calls
+    // it names, `depth` levels deep.
+    fn held_named(self: &mut Self, f: u32, out: &mut Vector<u32>, depth: u32) {
+        if depth > 12 || out.len() >= APART_KINDS {
+            return;
+        }
+        if self.held_p.contains_key(&f) {
+            if !out.contains(&f) {
+                out.push(f);
+            }
+            return;
+        }
+        let x = self.tm.at(f);
+        if x.op == T_AND || x.op == T_OR {
+            self.held_named(x.a, out, depth + 1);
+            self.held_named(x.b, out, depth + 1);
+        } else if x.op == T_NOT {
+            self.held_named(x.a, out, depth + 1);
+        } else if x.op == T_CALL && self.sq_of(f) == 0 {
+            let d = self.def_body(f);
+            if d != NONE && d != f {
+                self.held_named(d, out, depth + 1);
+            }
+        }
+    }
+
+    // The `forall` closures fact `f` names under `&&` and `||`, through the definitions of the calls it
+    // names (an invariant's parts), `depth` levels deep.
+    fn closures_of(self: &mut Self, f: u32, out: &mut Vector<u32>, depth: u32) {
+        if depth > 16 {
+            return;
+        }
+        if self.qof.contains_key(&f) {
+            if !out.contains(&f) {
+                out.push(f);
+            }
+            return;
+        }
+        let x = self.tm.at(f);
+        if x.op == T_AND || x.op == T_OR {
+            self.closures_of(x.a, out, depth + 1);
+            self.closures_of(x.b, out, depth + 1);
+        } else if x.op == T_CALL && depth < 4 {
+            let body = self.def_body(f);
+            if body != NONE && body != f {
+                self.closures_of(body, out, depth + 1);
+            }
+        }
+    }
+
+    // The definitions of term `t` and its operands, `depth` levels down, onto `hyps`, and their `forall`
+    // closures onto `qs` (`closures_of`).
+    fn defs_near(self: &mut Self, t: u32, hyps: &mut Vector<u32>, qs: &mut Vector<u32>, depth: u32) {
+        if depth > 4 {
+            return;
+        }
+        if let Some(d) = self.def_of.get(&t) {
+            let f = self.defs[(*d) as usize];
+            if !hyps.contains(&f) {
+                hyps.push(f);
+                self.closures_of(f, qs, 0);
+            }
+        }
+        let mut ops = Vector::<u32>::new();
+        self.tm.operands(t, &mut ops);
+        for j in 0..ops.len() {
+            self.defs_near(ops[j], hyps, qs, depth + 1);
+        }
+    }
+
+    // The pointer pairs formula `f` compares unequal (`!=`, `!(a == b)`), under `&&`, `||` and `!`.
+    fn ne_pairs(self: &Self, f: u32, out: &mut Vector<u32>, depth: u32) {
+        if depth > 48 {
+            return;
+        }
+        let x = self.tm.at(f);
+        if x.op == T_AND || x.op == T_OR {
+            self.ne_pairs(x.a, out, depth + 1);
+            self.ne_pairs(x.b, out, depth + 1);
+        } else if x.op == T_NE {
+            out.push(x.a);
+            out.push(x.b);
+        } else if x.op == T_NOT && self.tm.at(x.a).op == T_EQ {
+            let e = self.tm.at(x.a);
+            out.push(e.a);
+            out.push(e.b);
+        }
     }
 
     // Whether `t` is a conjunct of a fact the path states, or of the definition of a call it states (an
@@ -3198,9 +4416,182 @@ extend<const B: usize> Prover<B> {
     // Whether struct type `ty` (module `m`) has an invariant its own file's bodies prove (`inv_method`):
     // the module of the body under proof declares it.
     fn inv_here(self: &Self, m: ModuleId, ty: TypeId) bool {
+        if self.struct_inv_here(m, ty) {
+            return true;
+        }
+        let mut es = Vector::<u64>::new();
+        self.enum_invs(m, ty, &mut es);
+        let mut q: usize = 2;
+        while q < es.len() {
+            if es[q] != 0 {
+                return true;
+            }
+            q += 3;
+        }
+        return false;
+    }
+
+    // Whether struct type `ty` (module `m`) has an invariant this file proves.
+    fn struct_inv_here(self: &Self, m: ModuleId, ty: TypeId) bool {
         let mut binds = Vector::<u64>::new();
         let d = self.inv_method(m, ty, &mut binds);
         return d.node != NODE_NONE && d.module == self.m;
+    }
+
+    // After statement `sid` of body `b`: an enum local whose payload it moved out (`Some(x)` of a `switch`)
+    // holds no value, as a local a call took (`call`): its blocks are the payload's holder's now.
+    fn payload_moved(self: &mut Self, b: &ir::CoreBody, state: &mut Vector<u32>, sid: u32) {
+        if self.inv_locs.len() == 0 {
+            return;
+        }
+        let st = *b.statements.at(sid as usize);
+        if st.kind != ir::ST_ASSIGN {
+            return;
+        }
+        let rv = *b.rvalues.at(st.rvalue as usize);
+        if rv.kind != ir::RV_USE {
+            return;
+        }
+        let op = *b.operands.at(rv.a as usize);
+        if op.kind == ir::OP_CONST {
+            return;
+        }
+        let p = *b.places.at(op.data as usize);
+        if p.proj_len == 0 || b.projections.at(p.proj_start as usize).kind != ir::PJ_DOWNCAST || !self.inv_locs.contains(
+            &p.base,
+        ) {
+            return;
+        }
+        // A move of a payload leaves the enum partly moved: no code reads it after. A payload whose
+        // invariant names `owns` holds a block, so its type is no `Copy` type: its copy is a move too.
+        if op.kind == ir::OP_MOVE || self.inv_owns(b.module, b.locals.at(p.base as usize).ty) {
+            state.set(p.base as usize, NONE);
+        }
+    }
+
+    // The invariant of enum value `v` of type `ty` (module `m`, `enum_invs`): where its tag is a variant's,
+    // the invariant of that variant's payload, read as the walk reads it (a downcast, then member 0).
+    fn enum_inv(self: &mut Self, m: ModuleId, ty: TypeId, v: u32, state: &Vector<u32>) u32 {
+        if !self.inv_here(m, ty) {
+            return NONE;
+        }
+        let mut es = Vector::<u64>::new();
+        self.enum_invs(m, ty, &mut es);
+        // A variant literal: its variant's alone. Another value: the tag is one of the variants'.
+        let vx0 = self.tm.at(v);
+        let lit = vx0.op == T_AGG && !vx0.k.is_zero();
+        let t = self.tm.make(Term::<B> { k: Num::<B>::zero(), a: v, b: 0, op: T_TAG, w: 32, sg: false });
+        let mut f = self.tm.boolean(true);
+        let mut some = self.tm.boolean(false);
+        let mut q: usize = 0;
+        while q < es.len() {
+            let ord = es[q];
+            let tag = es[q + 1];
+            let (pm, pt) = ((es[q + 2] >> 32) as ModuleId, (es[q + 2] & 0xFFFFFFFFu64) as TypeId);
+            q += 3;
+            let kt0 = self.tm.int(wide::<B>(tag as i64), 32, false);
+            let is0 = self.tm.cmp(T_EQ, t, kt0);
+            some = self.tm.or(some, is0);
+            if es[q - 1] == 0 || lit && vx0.k != wide::<B>(ord as i64 + 1) {
+                continue;
+            }
+            let vx = self.tm.at(v);
+            let dv = if vx.op == T_AGG && vx.k == wide::<B>(ord as i64 + 1) {
+                let mut ms = Vector::<u32>::new();
+                self.tm.operands(v, &mut ms);
+                self.tm.pool(T_AGG, &ms, Num::<B>::zero())
+            } else {
+                self.tm.make(Term::<B> { k: wide::<B>(ord as i64), a: v, b: 0, op: T_DOWN, w: W_OTHER, sg: false })
+            };
+            let key = self.tm.int(Num::<B>::zero(), 64, false);
+            let (w, sg) = self.ty_of(pm, pt);
+            let x0 = self.sel(dv, key, w, sg);
+            let x = if w == W_OTHER {
+                self.eta(pm, pt, x0, 0)
+            } else {
+                x0
+            };
+            let fi = self.payload_inv(m, ty, pm, pt, x, state);
+            if fi == NONE {
+                continue;
+            }
+            if lit {
+                f = self.tm.and(f, fi);
+            } else {
+                let ni = self.tm.not(is0);
+                let c = self.tm.or(ni, fi);
+                f = self.tm.and(f, c);
+            }
+        }
+        return if lit {
+            f
+        } else {
+            self.tm.and(f, some)
+        };
+    }
+
+    // The invariant of payload `x` of type `pt` (module `pm`, written in the declaration of enum type `ty`
+    // of module `m`): the declaration's parameters it names bound to the instance's arguments.
+    fn payload_inv(self: &mut Self, m: ModuleId, ty: TypeId, pm: ModuleId, pt: TypeId, x: u32, state: &Vector<u32>) u32 {
+        let mut binds = Vector::<u64>::new();
+        let d = self.inv_method(pm, pt, &mut binds);
+        if d.node == NODE_NONE {
+            return NONE;
+        }
+        let mut q: usize = 1;
+        while q < binds.len() {
+            let (am, at) = ((binds[q] >> 32) as ModuleId, (binds[q] & 0xFFFFFFFFu64) as TypeId);
+            let (sm, st) = self.arg_of(m, ty, am, at);
+            binds.set(q, sm as u64 << 32 | st as u64);
+            q += 2;
+        }
+        let arg = self.tm.unary(T_REF, x, W_OTHER, false);
+        return self.inv_term(d, binds, arg, x, state);
+    }
+
+    // The variants of enum type `ty` (module `m`): per variant its index, its tag (`lay::variant_tag`) and,
+    // when its payload is one value of a struct type with an invariant this file proves, the payload's
+    // module and type (else 0), onto `out`. A value of the enum holds the invariant of its variant's.
+    fn enum_invs(self: &Self, m: ModuleId, ty: TypeId, out: &mut Vector<u64>) {
+        if ty == TYPE_NONE {
+            return;
+        }
+        let (rm, rt) = self.resolve(m, ty);
+        let y = *self.ast_of(rm).type_at(rt);
+        if y.kind != TypeKind::TYPE_ENUM && y.kind != TypeKind::TYPE_INSTANCE {
+            return;
+        }
+        let (dm, dn) = self.decl_of(rm, rt);
+        if dn == NODE_NONE || !self.pkg().modules.at(dm as usize).has_ast || self.ast_of(dm).at_const(dn).kind != NodeKind::NODE_ENUM {
+            return;
+        }
+        let ms = self.ast_of(dm).ext(dn).aggregate.members;
+        let mut ord: i64 = 0;
+        for j in 0..ms.len {
+            let mn = *self.ast_of(dm).at_const(unsafe self.ast_of(dm).list(ms)[j as usize]);
+            if mn.kind != NodeKind::NODE_VARIANT {
+                continue;
+            }
+            let mut tag = ord;
+            let mut neg = false;
+            if self.ast_of(dm).enum_explicit(dn) && !lay::variant_tag(self.pkg(), dm, dn, ord, &mut tag, &mut neg) {
+                out.clear();
+                return;
+            }
+            let ps = mn.as_data.variant.payload;
+            let mut pay: u64 = 0;
+            if ps.len == 1 {
+                let pt = self.ast_of(dm).member_ty(unsafe self.ast_of(dm).list(ps)[0]);
+                let (pm, ptt) = self.arg_of(rm, rt, dm, pt);
+                if self.struct_inv_here(pm, ptt) {
+                    pay = pm as u64 << 32 | ptt as u64;
+                }
+            }
+            out.push(ord as u64);
+            out.push(tag as u64 & 0xFFFFFFFFu64);
+            out.push(pay);
+            ord += 1;
+        }
     }
 
     // A value of a struct type with an invariant satisfies it, a fact anchored on the value, except in
@@ -3285,14 +4676,30 @@ extend<const B: usize> Prover<B> {
         what: str,
         skip: u32,
     ) Vector<u32> {
+        return self.inv_unwind_at(b, state, pc, key, sp, what, skip, 0, state);
+    }
+
+    fn inv_unwind_at(
+        self: &mut Self,
+        b: &ir::CoreBody,
+        state: &Vector<u32>,
+        pc: &Vector<u32>,
+        key: u64,
+        sp: tok::Span,
+        what: str,
+        skip: u32,
+        uw_post: u64,
+        uw_st: &Vector<u32>,
+    ) Vector<u32> {
         let mut out = Vector::<u32>::new();
         if self.ghost_fn {
             return out;
         }
-        // An operation or a check of a body with contracts panics only where its `panics if` holds (keys 7
-        // and 6); a call or a drop runs code that may panic anywhere.
+        // An operation or a check of a body with contracts panics only where its `panics if` holds;
+        // a call or a drop runs code that may panic anywhere.
         let mut pcp = Vector::<u32>::new();
-        let own = key >> 52 == 6 || key >> 52 == 7;
+        let sub = key >> INV_SUB_SHIFT;
+        let own = sub == INV_SUB_ASSERT_UNWIND || sub == INV_SUB_STMT_UNWIND || sub == INV_SUB_SAFEPOINT_UNWIND;
         let cond = own && self.no_panic && self.pan_cond != NONE;
         if cond {
             pcp = pc.clone();
@@ -3301,7 +4708,7 @@ extend<const B: usize> Prover<B> {
         let pu = pick(cond, &pcp, pc);
         // At a call or a drop: the blocks of the values left to unwind, by local, which must be distinct
         // (the unwinding frees each value's), and are after it (`inv_resume`).
-        let sep = key >> 52 == 3 || key >> 52 == 8 || key >> 52 == 9;
+        let sep = sub == INV_SUB_CALL_UNWIND || sub == INV_SUB_DROP_UNWIND || sub == INV_SUB_LOOP_BACK;
         let mut ats = Vector::<u32>::new(); // atom, claim guard, local
         for j in 0..self.inv_locs.len() {
             let l = self.inv_locs[j] as usize;
@@ -3310,15 +4717,23 @@ extend<const B: usize> Prover<B> {
             }
             let v = state[l];
             let ty = self.loc_ty(b, l);
-            let f = self.inv_need(b, state, pu, ty, v, key | l as u64 << 32, sp, what);
+            let post = (uw_post & drv_bit(j)) != 0;
+            let f = if post {
+                let _ = self.inv_need(b, uw_st, pu, ty, uw_st[l], key | l as u64 << 32, sp, what);
+                self.inv_of(b.module, ty, v, state)
+            } else {
+                self.inv_need(b, state, pu, ty, v, key | l as u64 << 32, sp, what)
+            };
             // Proved under the path's facts alone (no `panics if`): a fact of the path from here.
-            if f != NONE && !cond {
+            if f != NONE && !cond && !post {
                 out.push(f);
             }
             if sep && f != NONE {
                 let ov = self.ov;
                 let mut hg = Vector::<u64>::new();
+                let ex0 = replace(&mut self.hg_exact, true);
                 self.held_g(f, ov, &mut hg);
+                self.hg_exact = ex0;
                 for q in 0..hg.len() {
                     let h = (hg[q] >> 32) as u32;
                     let g = self.guard_or(h, (hg[q] & 0xFFFFFFFFu64) as u32);
@@ -3333,28 +4748,17 @@ extend<const B: usize> Prover<B> {
         if sep && ats.len() != 0 {
             self.lent_claims(b, state, &mut pl, &mut ats);
         }
+        // Each pair as a return's check reads it (`apart_all`): instances of one value's quantifier, of two
+        // closures of distinct sources, of a call's gift.
         if sep && ats.len() > 3 {
-            let mut g = self.tm.boolean(true);
-            let mut i: usize = 0;
-            while i < ats.len() {
-                let mut j = i + 3;
-                while j < ats.len() {
-                    let refs = (ats[i + 2] & SRC_REF) != 0 && (ats[j + 2] & SRC_REF) != 0;
-                    if (ats[i] != ats[j] || ats[i + 2] != ats[j + 2]) && !refs {
-                        let p = (*self.held_p.get(&ats[i]).unwrap() >> 32) as u32;
-                        let p2 = (*self.held_p.get(&ats[j]).unwrap() >> 32) as u32;
-                        let d = self.apart_need(ats[i + 1], p, ats[j + 1], p2);
-                        g = self.tm.and(g, d);
-                    }
-                    j += 3;
-                }
-                i += 3;
-            }
+            self.gift_pc = pl.clone();
+            let g = self.apart_all(&ats);
+            self.gift_pc.clear();
             if !self.tm.is_true(g) && !self.apart_holds(&pl, g) {
                 self.oblige(
                     &pl,
                     g,
-                    OB_TYPE_INV << 56 | key | 0xFFFFFu64 << 32,
+                    OB_TYPE_INV << 56 | key | 0x3FFFFu64 << 32,
                     sp,
                     format("cannot prove that the values left {} hold distinct blocks", what),
                     String::from_str("each block has one holder: two values that hold one block free it twice"),
@@ -3362,6 +4766,72 @@ extend<const B: usize> Prover<B> {
             }
         }
         return out;
+    }
+
+    // The values a panic of drop `t` leaves (`state`, local `dead` skipped). Of an overwrite `p = v` (drop
+    // elaboration drops `p`'s old value first, and its successor's first statement assigns the drop's own
+    // place): the unwinding writes `v` to `p` as the normal path does, so `p` holds `v`, and the local `v`
+    // moved from is skipped. Where the place is a local, or a `&mut` parameter's target, and its members.
+    fn overwrite_state(self: &mut Self, b: &ir::CoreBody, state: &Vector<u32>, t: &ir::Terminator, dead: u32) (
+        Vector<u32>,
+        u32
+    ) {
+        let mut st = state.clone();
+        let nb = *b.blocks.at(t.t0 as usize);
+        if nb.stmt_len == 0 {
+            return st, dead;
+        }
+        let s = *b.statements.at(nb.stmt_start as usize);
+        if s.kind != ir::ST_ASSIGN || s.place != t.a {
+            return st, dead;
+        }
+        let rv = b.rvalues[s.rvalue as usize];
+        if rv.kind != ir::RV_USE || rv.b != 0 {
+            return st, dead;
+        }
+        // A whole local of a type that holds a block, moved there (`statement_in`'s rule).
+        let op = *b.operands.at(rv.a as usize);
+        if op.kind == ir::OP_CONST || b.places.at(op.data as usize).proj_len != 0 {
+            return st, dead;
+        }
+        let src = b.places.at(op.data as usize).base;
+        let lt = b.locals.at(src as usize).ty;
+        if src == b.places.at(t.a as usize).base || !self.inv_locs.contains(&src) || self.ast_of(b.module).type_at(lt).kind == TypeKind::TYPE_REFERENCE || !self.inv_owns(
+            b.module,
+            lt,
+        ) {
+            return st, dead;
+        }
+        let v = state[src as usize];
+        let p = *b.places.at(t.a as usize);
+        // The local or slot that holds the place, and the projection its members start at.
+        let (holder, from) = if p.proj_len != 0 && b.projections.at(p.proj_start as usize).kind == ir::PJ_DEREF {
+            (self.slot_of[p.base as usize], 1u32)
+        } else {
+            (p.base, 0u32)
+        };
+        if v == NONE || holder == NONE {
+            return st, dead;
+        }
+        for j in from..p.proj_len {
+            let pj = *b.projections.at((p.proj_start + j) as usize);
+            if pj.kind != ir::PJ_FIELD || pj.data == ir::PJ_UNION_FIELD {
+                return st, dead;
+            }
+        }
+        let old = st[holder as usize];
+        let nv = if from == p.proj_len {
+            v
+        } else if old == NONE {
+            NONE
+        } else {
+            self.update(b, b.module, &mut st, &p, from, old, v, false)
+        };
+        if nv == NONE {
+            return st, dead;
+        }
+        st.set(holder as usize, nv);
+        return st, src;
     }
 
     // The invariants a check proved, facts of path `pc` from here: a later check of the same value is stated.
@@ -3567,7 +5037,7 @@ extend<const B: usize> Prover<B> {
                 &path.pc,
                 ty,
                 v,
-                2 << 52 | j as u64 << 32 | t.span.start as u64,
+                INV_SUB_CALL_ARG << INV_SUB_SHIFT | j as u64 << 32 | t.span.start as u64,
                 t.span,
                 "at this call",
             );
@@ -3576,16 +5046,363 @@ extend<const B: usize> Prover<B> {
                 path.pc.push(f);
             }
         }
-        let fs = self.inv_unwind(
+        // A callee that cannot panic, nor any call it makes through a function value, an interface's
+        // method or a drop (`unwind_free`), unwinds past nothing: each local's invariant before it, which
+        // holds after it where it held (`inv_resume_at`). So does one given a pointer into memory it may
+        // write, but where the invariant reads memory through a raw pointer (`inv_raw`) and an argument is
+        // made from the value (`gives_mem`).
+        let (rw, far) = if self.inv_locs.len() != 0 || self.inv_end != NONE {
+            self.gives_mem(b, path, t)
+        } else {
+            (0u64, 0u64)
+        };
+        self.uw_far = far;
+        self.uw_took = false;
+        self.uw_reach = if rw != 0 && self.may_write(b, t) {
+            rw
+        } else {
+            0
+        };
+        self.uw_pre.clear();
+        if t.intr != ir::CI_NONE || self.unwind_free(t.callee, 0) {
+            for j in 0..self.inv_locs.len() {
+                let l = self.inv_locs[j];
+                let v = path.state[l as usize];
+                if v != NONE {
+                    let s0 = replace(&mut self.ov_src, SRC_LOC | l);
+                    let f = self.inv_of(b.module, self.loc_ty(b, l as usize), v, &path.state);
+                    self.src_mark(f, SRC_LOC | l);
+                    self.ov_src = s0;
+                    self.uw_pre.push(l);
+                    self.uw_pre.push(f);
+                }
+            }
+            return;
+        }
+        if self.uw_reach != 0 {
+            for j in 0..self.inv_locs.len() {
+                let l = self.inv_locs[j];
+                let v = path.state[l as usize];
+                if v != NONE && (self.uw_reach & drv_bit(j)) != 0 && self.inv_raw(b.module, self.loc_ty(b, l as usize)) {
+                    let f = self.inv_of(b.module, self.loc_ty(b, l as usize), v, &path.state);
+                    self.uw_pre.push(l);
+                    self.uw_pre.push(f);
+                }
+            }
+        }
+        // Whether every path from call `t` executes only ghost code (never reading `t`'s result except
+        // to return it) to `TM_RETURN`, and `t` states no postcondition: the return's invariant proof
+        // then already proves that a ghost-field update restores the invariant for every value written
+        // through the single `&mut` argument, whether `t` returns or panics.
+        let mut uw_post: u64 = 0;
+        if self.uw_reach != 0 {
+            // A local passed whole (`&mut l` or `l`) to the callee has its invariant checked by the
+            // callee's own unwind checks; only a local whose held memory is passed without the local
+            // itself (`&mut *t.p`, `t.p`) needs a post-write unwind check in the caller.
+            let mut passed_whole: u64 = 0;
+            for aj in 0..t.args_len {
+                if self.arg_shared(b, t, aj) || self.arg_foreign(b, path, t, aj) {
+                    continue;
+                }
+                let oid = b.oper_pool[(t.args_start + aj) as usize];
+                let op = *b.operands.at(oid as usize);
+                if op.kind == ir::OP_CONST || op.ty == TYPE_NONE {
+                    continue;
+                }
+                let p = *b.places.at(op.data as usize);
+                let target = if self.autoref(b, b.module, t, aj) {
+                    if p.proj_len == 0 {
+                        let sl = self.slot_of[p.base as usize];
+                        pick(sl != NONE, sl, p.base)
+                    } else {
+                        NONE
+                    }
+                } else if self.ast_of(b.module).type_at(op.ty).kind == TypeKind::TYPE_REFERENCE {
+                    let x = self.operand(b, b.module, &mut path.state, oid, false);
+                    let rt = self.ref_target(x);
+                    if rt != NONE {
+                        rt
+                    } else if p.proj_len == 0 {
+                        self.slot_of[p.base as usize]
+                    } else {
+                        NONE
+                    }
+                } else if p.proj_len == 0 {
+                    p.base
+                } else {
+                    NONE
+                };
+                if target != NONE {
+                    for j in 0..self.inv_locs.len() {
+                        if self.inv_locs[j] == target {
+                            passed_whole |= drv_bit(j);
+                        }
+                    }
+                }
+            }
+            for j in 0..self.inv_locs.len() {
+                let l = self.inv_locs[j] as usize;
+                if (self.uw_reach & ~passed_whole & drv_bit(j)) != 0 && self.inv_raw(b.module, self.loc_ty(b, l)) {
+                    uw_post |= drv_bit(j);
+                }
+            }
+        }
+        let mut uw_st = Vector::<u32>::new();
+        if uw_post != 0 {
+            let wrote = self.one_mut_write(b, path, t);
+            if wrote && self.ghost_unwind_tail(b, t) {
+                self.mi_next.set = false;
+                uw_post = 0;
+            } else {
+                let ep0 = path.state[path.state.len() - 1];
+                uw_st = path.state.clone();
+                uw_st.set(uw_st.len() - 1, self.tm.var(W_OTHER, false));
+                if wrote {
+                    self.mi_forward(&uw_st, ep0);
+                }
+            }
+        }
+        let fs = self.inv_unwind_at(
             b,
             &path.state,
             &path.pc,
-            3 << 52 | t.span.start as u64,
+            INV_SUB_CALL_UNWIND << INV_SUB_SHIFT | t.span.start as u64,
             t.span,
             "where this call may panic",
             NONE,
+            uw_post,
+            pick(uw_post != 0, &uw_st, &path.state),
         );
         Self::inv_proved(&mut path.pc, &fs);
+    }
+
+    // Whether call `t` states no postcondition and every path from `t.t0` runs only ghost code
+    // (never reading `t`'s return value except to return it) and ends at `TM_RETURN`.
+    fn ghost_unwind_tail(self: &mut Self, b: &ir::CoreBody, t: &ir::Terminator) bool {
+        if t.dests_len > 1 || t.t0 as usize >= b.blocks.len() {
+            return false;
+        }
+        if t.callee.node != NODE_NONE {
+            let c = self.contract_of(t.callee);
+            if c.node != NODE_NONE && self.has_clause(c, CT_ENSURES) {
+                return false;
+            }
+            if self.cmp_member(t.callee) || self.alloc_call(t.callee) != AK_NONE || self.sq_kind(b, b.module, t) != 0 {
+                return false;
+            }
+            let a = self.ast_of(t.callee.module);
+            if a.at_const(t.callee.node).kind == NodeKind::NODE_FUNCTION && a.ext(t.callee.node).function.is_extern() {
+                return false;
+            }
+            if self.iface_method(t.callee, &self.wclone) == "clone" || self.iface_method(t.callee, &self.weq) == "eq" || self.iface_method(
+                t.callee,
+                &self.wdefault,
+            ) == "default" {
+                return false;
+            }
+        }
+        let mut dest = NONE;
+        if t.dests_len == 1 {
+            let dp = *b.places.at(b.dest_pool[t.dests_start as usize] as usize);
+            if dp.proj_len != 0 {
+                return false;
+            }
+            dest = dp.base;
+        }
+        let nb = b.blocks.len();
+        let mut seen = Vector::<bool>::new();
+        seen.resize_default(nb);
+        let mut res_locs = Vector::<u32>::new();
+        if dest != NONE {
+            res_locs.push(dest);
+        }
+        let mut stack = Vector::<u32>::new();
+        let mut ops = Vector::<u32>::new();
+        let mut reached_ret = false;
+        if t.t0 as usize < nb {
+            seen.set(t.t0 as usize, true);
+            stack.push(t.t0);
+        }
+        for _step in 0..nb + 1 {
+            if stack.len() == 0 {
+                return reached_ret;
+            }
+            let blk = stack.pop().unwrap();
+            // Skip `ensures` contract-check sites: they check normal return postconditions, not unwind.
+            let mut ens_cont = NONE;
+            for ci in 0..b.contracts.len() {
+                let cs = b.contracts[ci];
+                if cs.chain == blk && cs.kind == ir::CT_ENSURES {
+                    ens_cont = cs.cont;
+                    break;
+                }
+            }
+            if ens_cont != NONE {
+                if ens_cont as usize < nb && !seen[ens_cont as usize] {
+                    seen.set(ens_cont as usize, true);
+                    stack.push(ens_cont);
+                }
+                continue;
+            }
+            let bb = *b.blocks.at(blk as usize);
+            let is_gb = self.gblk[blk as usize];
+            for j in bb.stmt_start..bb.stmt_start + bb.stmt_len {
+                let st = *b.statements.at(j as usize);
+                if st.kind == ir::ST_STORAGE_LIVE || st.kind == ir::ST_STORAGE_DEAD {
+                    continue;
+                }
+                if st.kind != ir::ST_ASSIGN {
+                    if !is_gb {
+                        return false;
+                    }
+                    continue;
+                }
+                let p = b.places.at(st.place as usize);
+                let rv = b.rvalues[st.rvalue as usize];
+                let to_ret = p.base < b.returns && p.proj_len == 0;
+                // A pure copy/move of `t`'s return value into a local (`let keep = rule.apply(...)`):
+                // track it in `res_locs` so no ghost statement may read it except `return keep`.
+                let copy_res = !is_gb && p.proj_len == 0 && rv.kind == ir::RV_USE && b.operands.at(rv.a as usize).kind != ir::OP_CONST && b.places.at(
+                    b.operands.at(rv.a as usize).data as usize,
+                ).proj_len == 0 && res_locs.contains(&b.places.at(b.operands.at(rv.a as usize).data as usize).base);
+                if copy_res {
+                    if !to_ret && !res_locs.contains(&p.base) {
+                        res_locs.push(p.base);
+                    }
+                    continue;
+                }
+                if !is_gb && !to_ret && b.locals.at(p.base as usize).dkind != ir::LK_GHOST && !self.ghost_field_place(
+                    b,
+                    p,
+                ) {
+                    return false;
+                }
+                if !to_ret && res_locs.len() != 0 {
+                    if tcl::rv_place(&rv) && res_locs.contains(&b.places.at(rv.a as usize).base) {
+                        return false;
+                    }
+                    tcl::rv_operands(b, &rv, &mut ops);
+                    for q in 0..ops.len() {
+                        let op = *b.operands.at(ops[q] as usize);
+                        if op.kind != ir::OP_CONST && res_locs.contains(&b.places.at(op.data as usize).base) {
+                            return false;
+                        }
+                    }
+                }
+            }
+            let term = bb.term;
+            if term.kind == ir::TM_RETURN {
+                reached_ret = true;
+            } else if term.kind == ir::TM_GOTO {
+                if term.t0 as usize < nb && !seen[term.t0 as usize] {
+                    seen.set(term.t0 as usize, true);
+                    stack.push(term.t0);
+                }
+            } else if term.kind == ir::TM_CALL {
+                if term.callee.node == NODE_NONE || !self.is_ghost(term.callee) {
+                    return false;
+                }
+                if res_locs.len() != 0 {
+                    for j in 0..term.args_len {
+                        let op = *b.operands.at(b.oper_pool[(term.args_start + j) as usize] as usize);
+                        if op.kind != ir::OP_CONST && res_locs.contains(&b.places.at(op.data as usize).base) {
+                            return false;
+                        }
+                    }
+                }
+                if term.t0 as usize < nb && !seen[term.t0 as usize] {
+                    seen.set(term.t0 as usize, true);
+                    stack.push(term.t0);
+                }
+            } else if is_gb && (term.kind == ir::TM_ASSERT || term.kind == ir::TM_SWITCH) {
+                if term.t0 as usize < nb && !seen[term.t0 as usize] {
+                    seen.set(term.t0 as usize, true);
+                    stack.push(term.t0);
+                }
+                if term.kind == ir::TM_SWITCH {
+                    for j in term.sw_start..term.sw_start + term.sw_len {
+                        let nxt = (b.switch_pool[j as usize] & 0xFFFFFFFFu64) as u32;
+                        if nxt as usize < nb && !seen[nxt as usize] {
+                            seen.set(nxt as usize, true);
+                            stack.push(nxt);
+                        }
+                    }
+                }
+            } else {
+                return false;
+            }
+        }
+        return false;
+    }
+
+    // Whether no call of `d` panics: a ghost or `extern` function, an intrinsic, a function whose proof
+    // shows it does not panic (no `panics if` but `false`, `proves_no_panic`) or whose body cannot
+    // (`may_panic_fn`), and whose kept body calls only such functions: no function value, no interface's
+    // method, no drop (their panics are their arguments', outside the callee's proof), `UNWIND_DEPTH`
+    // calls deep. A call of a function under way adds no panic of its own.
+    fn unwind_free(self: &mut Self, d: DefId, depth: u32) bool {
+        if d.node == NODE_NONE || (d.node & NODE_BODY) != 0 || !self.pkg().modules.at(d.module as usize).has_ast {
+            return false;
+        }
+        if self.panics(d) {
+            return self.exits(d);
+        }
+        let a = self.ast_of(d.module);
+        if self.is_ghost(d) || a.at_const(d.node).kind == NodeKind::NODE_FUNCTION && a.ext(d.node).function.is_extern() {
+            return true;
+        }
+        if self.iface_fn(d) {
+            return false;
+        }
+        if self.total(d) || self.unal_kind(d) != 0 || self.wide_kind(d) != 0 || self.soft_kind(d) != 0 {
+            return true;
+        }
+        let c = self.contract_of(d);
+        if self.may_panic_clause(c) {
+            return false;
+        }
+        if depth > UNWIND_DEPTH {
+            self.uw_open = true;
+            return false;
+        }
+        let key = d.module as u64 << 32 | d.node as u64;
+        if let Some(v) = self.uw_memo.get(&key) {
+            return *v;
+        }
+        // A call back to a function being asked: its answer is that function's, so no answer that read
+        // one, or that stopped at the depth bound, is kept (`uw_open`): the memo does not depend on the
+        // order of the queries.
+        if self.uw_busy.contains(&key) {
+            self.uw_open = true;
+            return true;
+        }
+        let cbp = self.kept(d);
+        if cbp == null || !self.proves_no_panic(d, c) && self.may_panic_fn(d, 0) != 0 {
+            self.uw_memo.insert(key, false);
+            return false;
+        }
+        let open0 = replace(&mut self.uw_open, false);
+        self.uw_busy.push(key);
+        let cb = unsafe &*cbp;
+        let mut r = true;
+        for blk in 0..cb.blocks.len() {
+            if !r || self.site_block(cb, blk) {
+                continue;
+            }
+            let t = cb.blocks.at(blk).term;
+            if t.kind == ir::TM_DROP || t.kind == ir::TM_CALL && t.intr == ir::CI_NONE && !self.unwind_free(
+                t.callee,
+                depth + 1,
+            ) {
+                r = false;
+            }
+        }
+        let _ = self.uw_busy.pop();
+        if !self.uw_open {
+            self.uw_memo.insert(key, r);
+        }
+        self.uw_open = self.uw_open || open0;
+        return r;
     }
 
     // After call `t` of body `b`: each local and `&mut` parameter of a struct type with an invariant
@@ -3593,6 +5410,666 @@ extend<const B: usize> Prover<B> {
     // and the callee proves it again there, or returns a value it proved it of.
     // Whether argument `j` of call `t` is a shared borrow: the callee's parameter is a `&` reference (a
     // `&mut` the caller holds is lent as `&`), or the argument is one.
+    // Whether the invariant of type `ty` may read memory through a raw pointer (`reads_raw`): an enum's,
+    // of its payloads, counts.
+    fn inv_raw(self: &mut Self, m: ModuleId, ty: TypeId) bool {
+        let mut binds = Vector::<u64>::new();
+        let d = self.inv_method(m, ty, &mut binds);
+        return d.node == NODE_NONE || self.reads_raw(d);
+    }
+
+    // The values of `inv_locs` (bits of `drv`) whose blocks call `t` may write through what it is given (an
+    // argument made from the value that is a reference into memory, `arg_foreign`, or a value, or the
+    // target of a reference, that holds a pointer or a reference; or the function value it calls), and
+    // those any argument or the function value is made from.
+    fn gives_mem(self: &mut Self, b: &ir::CoreBody, path: &mut Path, t: &ir::Terminator) (u64, u64) {
+        let mut r: u64 = 0;
+        if t.callee.node == NODE_NONE && t.a != NONE {
+            r = self.op_drv(b, t.a);
+        }
+        let mut all = r;
+        for j in 0..t.args_len {
+            let op = *b.operands.at(b.oper_pool[(t.args_start + j) as usize] as usize);
+            if op.kind == ir::OP_CONST || op.ty == TYPE_NONE {
+                continue;
+            }
+            let from = self.drv[b.places.at(op.data as usize).base as usize];
+            all |= from;
+            if self.arg_shared(b, t, j) || self.shared_read(b, t, j) {
+                continue;
+            }
+            if self.arg_foreign(b, path, t, j) {
+                r |= from;
+                continue;
+            }
+            let (rm, rt) = self.resolve(b.module, op.ty);
+            let y = *self.ast_of(rm).type_at(rt);
+            let vt = if !self.autoref(b, b.module, t, j) && y.kind == TypeKind::TYPE_REFERENCE {
+                y.as_data.elem
+            } else {
+                rt
+            };
+            if !self.holds_no_ref(rm, vt, 0) {
+                r |= from;
+            }
+        }
+        return r, all;
+    }
+
+    // Per local of body `b`, the values of `inv_locs` it may be made from (`drv`): a reference to or into
+    // one, a value read from one or through such a value, a call's result or a value a call may set where it
+    // is given one, a value written through a reference or a pointer, also to its target. A local whose type
+    // holds no reference or pointer but through type parameters (`no_borrow`) is made from none, and so is
+    // a call's result of a type with an invariant and no lifetime (`holder_ty`): by the rule of held
+    // blocks, a block a value holds is reached only through the value, the references and pointers made
+    // from it and the values that borrow it, never through a static, memory the value does not reach, an
+    // integer, or another value with an invariant. So a call given no value made from a local writes none
+    // of its blocks (`gives_mem`).
+    fn drv_scan(self: &mut Self, b: &ir::CoreBody) {
+        let n = b.locals.len();
+        self.drv.clear();
+        let mut flows = Vector::<bool>::with_capacity(n);
+        let mut holds = Vector::<bool>::with_capacity(n);
+        for l in 0..n {
+            self.drv.push(0);
+            flows.push(!self.no_borrow(b.module, b.locals.at(l).ty, 0));
+            holds.push(self.holder_ty(b.module, b.locals.at(l).ty));
+        }
+        for j in 0..self.inv_locs.len() {
+            self.drv_seed(b, self.inv_locs[j], drv_bit(j), 0);
+        }
+        if self.inv_end != NONE {
+            self.drv_seed(b, self.inv_end, 1u64 << 63, 0);
+        }
+        let mut ops = Vector::<u32>::new();
+        // Each round but the last adds a bit to the set of a local: at most 64 per local.
+        let mut changed = true;
+        let mut rounds: usize = 0;
+        while changed {
+            assert(rounds <= 64 * n, "each round of drv_scan grows a set");
+            rounds += 1;
+            changed = false;
+            for k in 0..b.statements.len() {
+                let st = *b.statements.at(k);
+                if st.kind != ir::ST_ASSIGN {
+                    continue;
+                }
+                let rv = b.rvalues[st.rvalue as usize];
+                let d = b.places.at(st.place as usize).base;
+                let mut m: u64 = 0;
+                let mut back = Vector::<u32>::new();
+                if rv.kind == ir::RV_REF || rv.kind == ir::RV_ADDR {
+                    let pb = b.places.at(rv.a as usize).base;
+                    m = self.drv[pb as usize];
+                    back.push(pb);
+                } else if tcl::rv_place(&rv) {
+                    m = self.drv[b.places.at(rv.a as usize).base as usize];
+                }
+                tcl::rv_operands(b, &rv, &mut ops);
+                for i in 0..ops.len() {
+                    m |= self.op_drv(b, ops[i]);
+                    let op = *b.operands.at(ops[i] as usize);
+                    if op.kind != ir::OP_CONST && self.ptr_like(b.module, op.ty) {
+                        back.push(b.places.at(op.data as usize).base);
+                    }
+                }
+                changed = self.drv_add(&flows, d, m) || changed;
+                // A reference or a pointer it copies: a write through `d` reaches its target.
+                let md = self.drv[d as usize];
+                for i in 0..back.len() {
+                    changed = self.drv_add(&flows, back[i], md) || changed;
+                }
+            }
+            for k in 0..b.blocks.len() {
+                let t = b.blocks.at(k).term;
+                if t.kind != ir::TM_CALL {
+                    continue;
+                }
+                let mut m: u64 = 0;
+                if t.callee.node == NODE_NONE && t.a != NONE {
+                    m = self.op_drv(b, t.a);
+                }
+                // A value with an invariant moved whole into the call gives the callee its blocks: no other
+                // argument nor the result is made from it, and the call sets none of it (it is no longer live).
+                let mut moved = Vector::<bool>::with_capacity(t.args_len as usize);
+                for j in 0..t.args_len {
+                    let o = b.oper_pool[(t.args_start + j) as usize];
+                    let op = *b.operands.at(o as usize);
+                    let mv = op.kind != ir::OP_CONST && b.places.at(op.data as usize).proj_len == 0 && holds[b.places.at(
+                        op.data as usize,
+                    ).base as usize] && !self.autoref(b, b.module, &t, j);
+                    moved.push(mv);
+                    if !mv {
+                        m |= self.op_drv(b, o);
+                    }
+                }
+                for j in 0..t.dests_len {
+                    let dp = *b.places.at(b.dest_pool[(t.dests_start + j) as usize] as usize);
+                    if dp.proj_len != 0 || !holds[dp.base as usize] {
+                        changed = self.drv_add(&flows, dp.base, m) || changed;
+                    }
+                }
+                // A value with an invariant the call is lent (`&mut v`, `v.f()`) keeps pointers into its own
+                // blocks alone: what it holds after the call is its own, so it is made from no other argument.
+                for j in 0..t.args_len {
+                    let op = *b.operands.at(b.oper_pool[(t.args_start + j) as usize] as usize);
+                    if op.kind == ir::OP_CONST || moved[j as usize] {
+                        continue;
+                    }
+                    let base = b.places.at(op.data as usize).base;
+                    let oy = *self.ast_of(b.module).type_at(op.ty);
+                    let lent = if self.autoref(b, b.module, &t, j) {
+                        b.places.at(op.data as usize).proj_len == 0 && holds[base as usize]
+                    } else {
+                        oy.kind == TypeKind::TYPE_REFERENCE && self.holder_ty(b.module, oy.as_data.elem)
+                    };
+                    if !lent {
+                        changed = self.drv_add(&flows, base, m) || changed;
+                    }
+                }
+            }
+        }
+    }
+
+    const fn seed_holder_taint(
+        self: &Self,
+        b: &ir::CoreBody,
+        l: u32,
+        bit: u64,
+        ltaint: &mut Vector<u64>,
+        seeded: &mut Vector<bool>,
+    ) bool {
+        let n = b.locals.len();
+        if l as usize < n {
+            ltaint.set(l as usize, ltaint[l as usize] | bit);
+            seeded.set(l as usize, true);
+            return true;
+        }
+        let mut any = false;
+        for p in b.returns..b.returns + b.args {
+            if self.slot_of[p as usize] == l {
+                ltaint.set(p as usize, ltaint[p as usize] | bit);
+                seeded.set(p as usize, true);
+                any = true;
+            }
+        }
+        return any;
+    }
+
+    fn place_has_deref(self: &Self, b: &ir::CoreBody, dp: &ir::Place) bool {
+        let d_ptr = self.ptr_like(b.module, b.locals.at(dp.base as usize).ty);
+        for j in dp.proj_start..dp.proj_start + dp.proj_len {
+            let pk = b.projections.at(j as usize).kind;
+            if pk == ir::PJ_DEREF || d_ptr && (pk == ir::PJ_INDEX_CONST || pk == ir::PJ_INDEX_OP) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    fn rvalue_taint(
+        self: &Self,
+        b: &ir::CoreBody,
+        rv: &ir::Rvalue,
+        ltaint: &Vector<u64>,
+        from_int: &Vector<bool>,
+        seeded: &Vector<bool>,
+        holds: &Vector<bool>,
+        ops: &mut Vector<u32>,
+    ) (u64, bool) {
+        let mut m: u64 = 0;
+        let mut fi = false;
+        if rv.kind == ir::RV_REF || rv.kind == ir::RV_ADDR {
+            let sp = b.places.at(rv.a as usize);
+            let pb = sp.base as usize;
+            if ltaint[pb] != 0 && (!seeded[pb] || sp.proj_len != 0) {
+                m |= ltaint[pb];
+                fi = fi || from_int[pb];
+            }
+        } else if tcl::rv_place(rv) {
+            let sp = b.places.at(rv.a as usize);
+            let pb = sp.base as usize;
+            if ltaint[pb] != 0 && (!seeded[pb] || !self.no_borrow(b.module, sp.ty, 0)) {
+                m |= ltaint[pb];
+                fi = fi || from_int[pb];
+            }
+        }
+        tcl::rv_operands(b, rv, ops);
+        let mut ptr_to_int = false;
+        if rv.kind == ir::RV_CAST && ops.len() != 0 {
+            let src_ty = b.operands.at(ops[0] as usize).ty;
+            let (rm, rt) = self.resolve(b.module, rv.target);
+            if self.ptr_like(b.module, src_ty) && self.ast_of(rm).type_at(rt).kind == TypeKind::TYPE_BUILTIN {
+                ptr_to_int = true;
+            }
+        }
+        let mut ptr_diff = false;
+        if rv.kind == ir::RV_BINARY && rv.c == tt::TokenType::Minus as u8 && ops.len() == 2 {
+            let o0 = *b.operands.at(ops[0] as usize);
+            let o1 = *b.operands.at(ops[1] as usize);
+            if o0.kind != ir::OP_CONST && o1.kind != ir::OP_CONST {
+                let b0 = b.places.at(o0.data as usize).base as usize;
+                let b1 = b.places.at(o1.data as usize).base as usize;
+                if from_int[b0] && from_int[b1] && ltaint[b0] != 0 && ltaint[b0] == ltaint[b1] {
+                    ptr_diff = true;
+                }
+            }
+        }
+        for i in 0..ops.len() {
+            if ptr_diff {
+                break;
+            }
+            let op = *b.operands.at(ops[i] as usize);
+            if op.kind == ir::OP_CONST {
+                continue;
+            }
+            let sp = b.places.at(op.data as usize);
+            let pb = sp.base as usize;
+            // Moving a whole holder value transfers ownership rather than extracting a pointer.
+            if sp.proj_len == 0 && holds[pb] && (rv.kind == ir::RV_USE || rv.kind == ir::RV_AGGREGATE) {
+                continue;
+            }
+            // Reading a non-pointer value (scalar/generic field) through a pointer is not laundering.
+            if ltaint[pb] == 0 || !from_int[pb] && !ptr_to_int && self.no_borrow(b.module, op.ty, 0) {
+                continue;
+            }
+            m |= ltaint[pb];
+            fi = fi || from_int[pb] || ptr_to_int;
+        }
+        return m, fi;
+    }
+
+    // Rejects laundering a pointer derived from a value whose invariant holds blocks through a
+    // `static`, through memory not derived from that value, or through a pointer-to-integer cast
+    // passed to a writing callee or returned from the body (D27).
+    fn launder_check(self: &mut Self, b: &ir::CoreBody) {
+        const LAUNDER_HINT: str<'static> = "blocks an invariant holds must be reached only through their holding value";
+        if self.ghost_fn {
+            return;
+        }
+        let n = b.locals.len();
+        let mut ltaint = Vector::<u64>::new();
+        ltaint.resize_default(n);
+        let mut own_dst = Vector::<u64>::new();
+        own_dst.resize_default(n);
+        let mut seeded = Vector::<bool>::new();
+        seeded.resize_default(n);
+        let mut holds = Vector::<bool>::with_capacity(n);
+        let mut stat = Vector::<bool>::with_capacity(n);
+        let mut from_int = Vector::<bool>::new();
+        from_int.resize_default(n);
+        let mut any_seed = false;
+        for l in 0..n {
+            holds.push(self.holder_ty(b.module, b.locals.at(l).ty));
+            stat.push(b.locals.at(l).storage == ir::LS_STATIC_REF);
+        }
+        let mut next_bit: u32 = 0;
+        for j in 0..self.inv_locs.len() {
+            let l = self.inv_locs[j];
+            let ty = self.loc_ty(b, l as usize);
+            if !self.inv_raw(b.module, ty) && self.no_borrow(b.module, ty, 0) {
+                continue;
+            }
+            if next_bit >= 62 {
+                break;
+            }
+            let bit = 1u64 << next_bit;
+            next_bit += 1;
+            if self.seed_holder_taint(b, l, bit, &mut ltaint, &mut seeded) {
+                any_seed = true;
+            }
+        }
+        if self.inv_end != NONE {
+            let ty = self.loc_ty(b, self.inv_end as usize);
+            if self.inv_raw(b.module, ty) || !self.no_borrow(b.module, ty, 0) {
+                if self.seed_holder_taint(b, self.inv_end, 1u64 << 63, &mut ltaint, &mut seeded) {
+                    any_seed = true;
+                }
+            }
+        }
+        for l in b.returns..b.returns + b.args {
+            if next_bit >= 62 {
+                break;
+            }
+            let y = *self.ast_of(b.module).type_at(b.locals.at(l as usize).ty);
+            if y.kind == TypeKind::TYPE_REFERENCE && y.qualifier != TypeQualifier::TYPE_QUAL_MUT as u8 && self.inv_here(
+                b.module,
+                y.as_data.elem,
+            ) && (self.inv_raw(b.module, y.as_data.elem) || !self.no_borrow(b.module, y.as_data.elem, 0)) {
+                let bit = 1u64 << next_bit;
+                next_bit += 1;
+                if self.seed_holder_taint(b, l, bit, &mut ltaint, &mut seeded) {
+                    any_seed = true;
+                }
+            }
+        }
+        if !any_seed {
+            return;
+        }
+        let mut ops = Vector::<u32>::new();
+        let mut changed = true;
+        let mut rounds: usize = 0;
+        while changed {
+            assert(rounds <= 64 * n + 8, "each round of launder_check grows a set");
+            rounds += 1;
+            changed = false;
+            for blk in 0..b.blocks.len() {
+                if self.gblk[blk] {
+                    continue;
+                }
+                let bb = *b.blocks.at(blk);
+                for k in bb.stmt_start..bb.stmt_start + bb.stmt_len {
+                    let st = *b.statements.at(k as usize);
+                    if st.kind != ir::ST_ASSIGN {
+                        continue;
+                    }
+                    let dp = b.places.at(st.place as usize);
+                    let d = dp.base as usize;
+                    let rv = b.rvalues[st.rvalue as usize];
+                    // Propagate static-derived pointer/reference marker.
+                    if rv.kind == ir::RV_REF || rv.kind == ir::RV_ADDR {
+                        let pb = b.places.at(rv.a as usize).base as usize;
+                        if stat[pb] && !stat[d] && self.ptr_like(b.module, b.locals.at(d).ty) {
+                            stat.set(d, true);
+                            changed = true;
+                        }
+                    } else if rv.kind == ir::RV_USE {
+                        let op = *b.operands.at(rv.a as usize);
+                        if op.kind != ir::OP_CONST && stat[b.places.at(op.data as usize).base as usize] && !stat[d] && self.ptr_like(
+                            b.module,
+                            b.locals.at(d).ty,
+                        ) {
+                            stat.set(d, true);
+                            changed = true;
+                        }
+                    }
+                    if dp.proj_len == 0 && holds[d] {
+                        continue;
+                    }
+                    // Writing through a dereference (`*dst = v` or `ptr[i] = v`) does not make `dst` derived from `v`.
+                    let dst_deref = self.place_has_deref(b, dp);
+                    // A pointer stored into a field of a seeded holder is a destination block of that holder
+                    // (without treating it as a tainted source read out of the holder).
+                    if seeded[d] && dp.proj_len != 0 && rv.kind == ir::RV_USE {
+                        let op = *b.operands.at(rv.a as usize);
+                        if op.kind != ir::OP_CONST {
+                            let sp = b.places.at(op.data as usize);
+                            if sp.proj_len == 0 && !seeded[sp.base as usize] && self.ptr_like(b.module, op.ty) {
+                                let pb = sp.base as usize;
+                                let nm = own_dst[pb] | ltaint[d];
+                                if nm != own_dst[pb] {
+                                    own_dst.set(pb, nm);
+                                    changed = true;
+                                }
+                            }
+                        }
+                    }
+                    if dst_deref {
+                        continue;
+                    }
+                    let (m, fi) = self.rvalue_taint(b, &rv, &ltaint, &from_int, &seeded, &holds, &mut ops);
+                    if m != 0 && !stat[d] {
+                        let nm = ltaint[d] | m;
+                        if nm != ltaint[d] {
+                            ltaint.set(d, nm);
+                            changed = true;
+                        }
+                        if fi && !from_int[d] && !seeded[d] {
+                            from_int.set(d, true);
+                            changed = true;
+                        }
+                    }
+                }
+                let t = bb.term;
+                if t.kind == ir::TM_CALL && t.dests_len != 0 {
+                    let mut m: u64 = 0;
+                    for j in 0..t.args_len {
+                        let op = *b.operands.at(b.oper_pool[(t.args_start + j) as usize] as usize);
+                        if op.kind == ir::OP_CONST {
+                            continue;
+                        }
+                        let sp = b.places.at(op.data as usize);
+                        let pb = sp.base as usize;
+                        if sp.proj_len == 0 && holds[pb] && !self.autoref(b, b.module, &t, j) {
+                            continue;
+                        }
+                        if ltaint[pb] != 0 && (!seeded[pb] || !self.no_borrow(b.module, op.ty, 0)) {
+                            m |= ltaint[pb];
+                        }
+                    }
+                    if m != 0 {
+                        for j in 0..t.dests_len {
+                            let dp = b.places.at(b.dest_pool[(t.dests_start + j) as usize] as usize);
+                            let d = dp.base as usize;
+                            if dp.proj_len == 0 && holds[d] {
+                                continue;
+                            }
+                            if !self.no_borrow(b.module, dp.ty, 0) {
+                                let nm = ltaint[d] | m;
+                                if nm != ltaint[d] {
+                                    ltaint.set(d, nm);
+                                    changed = true;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // Check laundering sinks in non-ghost blocks.
+        for blk in 0..b.blocks.len() {
+            if self.gblk[blk] {
+                continue;
+            }
+            let bb = *b.blocks.at(blk);
+            for k in bb.stmt_start..bb.stmt_start + bb.stmt_len {
+                let st = *b.statements.at(k as usize);
+                if st.kind != ir::ST_ASSIGN {
+                    continue;
+                }
+                let dp = b.places.at(st.place as usize);
+                let d = dp.base as usize;
+                let rv = b.rvalues[st.rvalue as usize];
+                // Moving a whole holder value transfers ownership rather than laundering a pointer.
+                if rv.kind == ir::RV_USE {
+                    let op = *b.operands.at(rv.a as usize);
+                    if op.kind != ir::OP_CONST && b.places.at(op.data as usize).proj_len == 0 && holds[b.places.at(
+                        op.data as usize,
+                    ).base as usize] {
+                        continue;
+                    }
+                }
+                let (m, fi) = self.rvalue_taint(b, &rv, &ltaint, &from_int, &seeded, &holds, &mut ops);
+                if m == 0 {
+                    continue;
+                }
+                // Sink 1: write into a `static`.
+                if stat[d] {
+                    self.report(
+                        OB_TYPE_INV << 56 | INV_SUB_LAUNDER_STATIC << INV_SUB_SHIFT | st.span.start as u64,
+                        dc::CANNOT_PROVE_CONTRACT,
+                        st.span,
+                        String::from_str("cannot store a pointer derived from an invariant-holding value in a static"),
+                        String::from_str(LAUNDER_HINT),
+                    );
+                    continue;
+                }
+                // Sink 2: write through a raw pointer or `&mut` not derived from that holder.
+                if self.place_has_deref(b, dp) && (m & ~(ltaint[d] | own_dst[d])) != 0 {
+                    self.report(
+                        OB_TYPE_INV << 56 | INV_SUB_LAUNDER_MEM << INV_SUB_SHIFT | st.span.start as u64,
+                        dc::CANNOT_PROVE_CONTRACT,
+                        st.span,
+                        String::from_str(
+                            "cannot store a pointer derived from an invariant-holding value in unrelated memory",
+                        ),
+                        String::from_str(LAUNDER_HINT),
+                    );
+                    continue;
+                }
+                // Sink 3a: returning a pointer-cast integer.
+                if dp.base < b.returns && dp.proj_len == 0 && fi {
+                    self.report(
+                        OB_TYPE_INV << 56 | INV_SUB_LAUNDER_RET << INV_SUB_SHIFT | st.span.start as u64,
+                        dc::CANNOT_PROVE_CONTRACT,
+                        st.span,
+                        String::from_str("cannot return an integer cast from a pointer of an invariant-holding value"),
+                        String::from_str(LAUNDER_HINT),
+                    );
+                }
+            }
+            // Sink 3b: passing a pointer-cast integer to a call that may write memory.
+            let t = bb.term;
+            if t.kind == ir::TM_CALL && !self.is_ghost(t.callee) && (self.may_write(b, &t) || self.may_write_static(
+                b,
+                &t,
+            )) {
+                for j in 0..t.args_len {
+                    let op = *b.operands.at(b.oper_pool[(t.args_start + j) as usize] as usize);
+                    if op.kind == ir::OP_CONST {
+                        continue;
+                    }
+                    let pb = b.places.at(op.data as usize).base as usize;
+                    if ltaint[pb] != 0 && from_int[pb] && self.no_borrow(b.module, op.ty, 0) {
+                        self.report(
+                            OB_TYPE_INV << 56 | INV_SUB_LAUNDER_CALL << INV_SUB_SHIFT | t.span.start as u64,
+                            dc::CANNOT_PROVE_CONTRACT,
+                            t.span,
+                            String::from_str(
+                                "cannot pass an integer cast from a pointer of an invariant-holding value to a writing call",
+                            ),
+                            String::from_str(LAUNDER_HINT),
+                        );
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    // The set of local or slot `l`, `bit`, on the locals that name it: a slot's parameter, a field slot's
+    // holder.
+    fn drv_seed(self: &mut Self, b: &ir::CoreBody, l: u32, bit: u64, depth: u32) {
+        if l as usize < b.locals.len() {
+            let x = self.drv[l as usize];
+            self.drv.set(l as usize, x | bit);
+            return;
+        }
+        for p in b.returns..b.returns + b.args {
+            if self.slot_of[p as usize] == l {
+                let x = self.drv[p as usize];
+                self.drv.set(p as usize, x | bit);
+            }
+        }
+        let mut q: usize = 0;
+        while q < self.fld_slots.len() {
+            if self.fld_slots[q + 2] == l && depth < 2 {
+                self.drv_seed(b, self.fld_slots[q], bit, depth + 1);
+            }
+            q += 3;
+        }
+    }
+
+    // The set of operand `o`'s value (`drv`): its place's local's, none for a constant or a value of a type
+    // that holds no reference or pointer but through type parameters.
+    fn op_drv(self: &Self, b: &ir::CoreBody, o: u32) u64 {
+        let op = *b.operands.at(o as usize);
+        if op.kind == ir::OP_CONST || self.no_borrow(b.module, op.ty, 0) {
+            return 0;
+        }
+        return self.drv[b.places.at(op.data as usize).base as usize];
+    }
+
+    // Add `m` to the set of local `l` where its type lets it hold a value made from another (`flows`):
+    // whether the set grew.
+    const fn drv_add(self: &mut Self, flows: &Vector<bool>, l: u32, m: u64) bool {
+        let x = self.drv[l as usize];
+        if !flows[l as usize] || (m | x) == x {
+            return false;
+        }
+        self.drv.set(l as usize, x | m);
+        return true;
+    }
+
+    // Whether values of type `ty` hold their own blocks: its struct has an invariant and names no lifetime.
+    fn holder_ty(self: &Self, m: ModuleId, ty: TypeId) bool {
+        let mut binds = Vector::<u64>::new();
+        let d = self.inv_method(m, ty, &mut binds);
+        if d.node == NODE_NONE {
+            return false;
+        }
+        let (rm, rt) = self.resolve(m, ty);
+        let (dm, dn) = self.decl_of(rm, rt);
+        return dn != NODE_NONE && self.pkg().modules.at(dm as usize).has_ast && self.ast_of(dm).lifetimes_of(dn).len == 0;
+    }
+
+    // Whether type `ty` is a reference or a raw pointer.
+    fn ptr_like(self: &Self, m: ModuleId, ty: TypeId) bool {
+        if ty == TYPE_NONE {
+            return false;
+        }
+        let (rm, rt) = self.resolve(m, ty);
+        let k = self.ast_of(rm).type_at(rt).kind;
+        return k == TypeKind::TYPE_REFERENCE || k == TypeKind::TYPE_POINTER;
+    }
+
+    // Whether values of type `ty` hold no reference or pointer but through type parameters: a struct's or
+    // an enum's whose members and payloads, and type arguments, are such types.
+    fn no_borrow(self: &Self, m: ModuleId, ty: TypeId, depth: u32) bool {
+        if ty == TYPE_NONE || depth > 4 {
+            return false;
+        }
+        let (rm, rt) = self.resolve(m, ty);
+        let y = *self.ast_of(rm).type_at(rt);
+        if y.kind == TypeKind::TYPE_BUILTIN || y.kind == TypeKind::TYPE_GENERIC || y.kind == TypeKind::TYPE_CONST {
+            return true;
+        }
+        if y.kind == TypeKind::TYPE_ARRAY {
+            return self.no_borrow(rm, y.as_data.arr.elem, depth + 1);
+        }
+        if y.kind != TypeKind::TYPE_STRUCT && y.kind != TypeKind::TYPE_ENUM && y.kind != TypeKind::TYPE_INSTANCE {
+            return false;
+        }
+        let (dm, dn) = self.decl_of(rm, rt);
+        if dn == NODE_NONE || !self.pkg().modules.at(dm as usize).has_ast {
+            return false;
+        }
+        let dk = self.ast_of(dm).at_const(dn).kind;
+        if dk != NodeKind::NODE_STRUCT && dk != NodeKind::NODE_ENUM {
+            return false;
+        }
+        let ag = unsafe self.ast_of(dm).ext(dn).aggregate;
+        for j in 0..ag.members.len {
+            let mid = unsafe self.ast_of(dm).list(ag.members)[j as usize];
+            let mn = *self.ast_of(dm).at_const(mid);
+            if dk == NodeKind::NODE_STRUCT {
+                if !self.no_borrow(dm, self.ast_of(dm).member_ty(mid), depth + 1) {
+                    return false;
+                }
+            } else if mn.kind == NodeKind::NODE_VARIANT {
+                let ps = mn.as_data.variant.payload;
+                for p in 0..ps.len {
+                    if !self.no_borrow(
+                        dm,
+                        self.ast_of(dm).member_ty(unsafe self.ast_of(dm).list(ps)[p as usize]),
+                        depth + 1,
+                    ) {
+                        return false;
+                    }
+                }
+            }
+        }
+        if y.kind == TypeKind::TYPE_INSTANCE {
+            let it = *self.ast_of(rm).instance(y.as_data.inst);
+            for j in 0..it.n as usize {
+                if !self.no_borrow(rm, it.args[j], depth + 1) {
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
+
     fn arg_shared(self: &Self, b: &ir::CoreBody, t: &ir::Terminator, j: u32) bool {
         let op = *b.operands.at(b.oper_pool[(t.args_start + j) as usize] as usize);
         if op.kind == ir::OP_CONST || op.ty == TYPE_NONE {
@@ -3636,7 +6113,7 @@ extend<const B: usize> Prover<B> {
                 self.src_mark(f, 1 + j | SRC_REF);
                 continue;
             }
-            let lk = OB_TYPE_INV << 56 | 2 << 52 | j as u64 << 32 | t.span.start as u64;
+            let lk = OB_TYPE_INV << 56 | INV_SUB_CALL_ARG << INV_SUB_SHIFT | j as u64 << 32 | t.span.start as u64;
             let (ty, v) = self.arg_target(b, path, t, j);
             if v != NONE && !self.failed.contains_key(&lk) && self.inv_here(b.module, ty) {
                 self.inv_push_src(b, path, ty, v, 1 + j | SRC_REF, false);
@@ -3660,7 +6137,7 @@ extend<const B: usize> Prover<B> {
             // A value the call borrowed: it needed the invariant (`inv_call`), and the callee proves it
             // again at its return (`free`'s receiver too, which `inv_locs` leaves out). A value the call
             // took is the callee's, its blocks too.
-            let lk = OB_TYPE_INV << 56 | 2 << 52 | j as u64 << 32 | t.span.start as u64;
+            let lk = OB_TYPE_INV << 56 | INV_SUB_CALL_ARG << INV_SUB_SHIFT | j as u64 << 32 | t.span.start as u64;
             let op = *b.operands.at(b.oper_pool[(t.args_start + j) as usize] as usize);
             let oy = *self.ast_of(b.module).type_at(op.ty);
             let auto = self.autoref(b, b.module, t, j);
@@ -3686,18 +6163,26 @@ extend<const B: usize> Prover<B> {
                 }
             }
         }
+        // A call `inv_call` checked no unwind of (it cannot panic) proved no local's invariant.
+        let checked = t.intr == ir::CI_NONE && !self.unwind_free(t.callee, 0);
         let s0 = replace(&mut self.ov_src, 0);
-        self.inv_resume(b, path, 3 << 52 | t.span.start as u64, dest);
+        self.inv_resume(b, path, INV_SUB_CALL_UNWIND << INV_SUB_SHIFT | t.span.start as u64, dest, checked);
         self.ov_src = s0;
+        self.uw_pre.clear();
+        self.uw_reach = 0;
+        self.uw_far = u64::MAX;
+        self.uw_took = false;
     }
 
-    // After the code a call or a drop runs (unwind check `key`): each local but `dead`, and each target of a
-    // shared reference parameter, satisfies its invariant again.
-    fn inv_resume(self: &mut Self, b: &ir::CoreBody, path: &mut Path, key: u64, dead: u32) {
+    // After the code a call or a drop runs (unwind check `key`): each local but `dead`, where the check ran
+    // (`locs`), and each target of a shared reference parameter, satisfies its invariant again.
+    fn inv_resume(self: &mut Self, b: &ir::CoreBody, path: &mut Path, key: u64, dead: u32, locs: bool) {
         // In the version the check proved them in: a block the call or the drop took may be one a local
-        // holds, and the later versions' facts follow from these where it is not (`ov_frame`).
+        // holds, and the later versions' facts follow from these where it is not (`ov_frame`). Where the
+        // call took blocks (`uw_took`), a value no argument is made from (`uw_far`) in the version after the
+        // call too: the call reaches none of its blocks, so it took none.
         let ov0 = replace(&mut self.ov, self.ov_pre);
-        self.inv_resume_at(b, path, key, dead);
+        self.inv_resume_at(b, path, key, dead, locs, ov0);
         self.ov = ov0;
     }
 
@@ -3710,7 +6195,7 @@ extend<const B: usize> Prover<B> {
         };
     }
 
-    fn inv_resume_at(self: &mut Self, b: &ir::CoreBody, path: &mut Path, key: u64, dead: u32) {
+    fn inv_resume_at(self: &mut Self, b: &ir::CoreBody, path: &mut Path, key: u64, dead: u32, locs: bool, ov_now: u32) {
         // `free`'s receiver, which `inv_locs` leaves out: memory holds the invariant of a value (code of the
         // struct's file writes it, and proves it), so it holds after the call or the drop where it held
         // before.
@@ -3723,30 +6208,70 @@ extend<const B: usize> Prover<B> {
         for j in 0..self.aesc.len() {
             reached = reached || self.ref_target(self.aesc[j]) == rs;
         }
-        if r1 != NONE && self.recv_pre != NONE && r1 != self.recv_pre && !reached {
+        if r1 != NONE && self.recv_pre != NONE && !reached && !(self.uw_reach >> 63 != 0 && self.inv_raw(
+            b.module,
+            self.loc_ty(b, rs as usize),
+        )) {
             let rty = self.loc_ty(b, rs as usize);
-            let f0 = self.inv_of(b.module, rty, self.recv_pre, &path.state);
+            let f0 = if self.recv_pre_inv != NONE {
+                self.recv_pre_inv
+            } else {
+                self.inv_of(b.module, rty, self.recv_pre, &path.state)
+            };
             let f1 = self.inv_of(b.module, rty, r1, &path.state);
-            if f0 != NONE && f1 != NONE {
+            if f0 != NONE && f1 != NONE && f1 != f0 {
                 let nf0 = self.tm.not(f0);
-                path.pc.push(self.tm.or(nf0, f1));
+                let g = self.tm.or(nf0, f1);
+                if !path.pc.contains(&g) {
+                    path.pc.push(g);
+                }
             }
         }
         for j in 0..self.inv_locs.len() {
             let l = self.inv_locs[j] as usize;
             let v = path.state[l];
             // A local whose invariant the check could not prove keeps its facts: assuming it would hide the
-            // errors after it.
+            // errors after it. With no check, it holds where it held before the call (`uw_pre`).
             let lk = OB_TYPE_INV << 56 | key | l as u64 << 32;
-            if v != NONE && l as u32 != dead && !self.failed.contains_key(&lk) {
+            if v == NONE || l as u32 == dead || self.failed.contains_key(&lk) {
+                continue;
+            }
+            let mut f0 = NONE;
+            let mut k: usize = 0;
+            while k < self.uw_pre.len() {
+                if self.uw_pre[k] == l as u32 {
+                    f0 = self.uw_pre[k + 1];
+                }
+                k += 2;
+            }
+            let ov1 = self.ov;
+            let vs = pick((self.uw_far & drv_bit(j)) == 0 && self.uw_took && ov_now != ov1, 2u32, 1u32);
+            for q in 0..vs {
+                self.ov = pick(q == 0, ov1, ov_now);
                 let s0 = replace(&mut self.ov_src, SRC_LOC | l as u32);
                 let f = self.inv_of(b.module, self.loc_ty(b, l), v, &path.state);
+                // A call given a pointer into memory made from the value may have written the memory the
+                // invariant reads: the body proves it again where it needs it.
+                if (self.uw_reach & drv_bit(j)) != 0 && f != f0 && self.inv_raw(b.module, self.loc_ty(b, l)) {
+                    self.ov_src = s0;
+                    break;
+                }
                 self.src_mark(f, SRC_LOC | l as u32);
                 self.ov_src = s0;
-                if f != NONE && !path.pc.contains(&f) {
-                    path.pc.push(f);
+                let mut g = f;
+                if !locs {
+                    g = if f0 == NONE || f == NONE {
+                        NONE
+                    } else {
+                        let nf0 = self.tm.not(f0);
+                        self.tm.or(nf0, f)
+                    };
+                }
+                if g != NONE && !path.pc.contains(&g) {
+                    path.pc.push(g);
                 }
             }
+            self.ov = ov1;
         }
         // A shared reference parameter's target: nothing changes the fields its invariant reads while the
         // body runs (they hold no cell), and it held at the entry.
@@ -3805,6 +6330,80 @@ extend<const B: usize> Prover<B> {
                 }
             }
         }
+        // The targets of the `&mut` fields given slots (`field_slots`), as of `&mut` parameters.
+        let mut q: usize = 0;
+        while q < self.fld_slots.len() {
+            let sl = self.fld_slots[q + 2];
+            let v = state[sl as usize];
+            let ty = self.slot_ty[sl as usize - b.locals.len()];
+            if v != NONE {
+                self.ov_src = sl + 1;
+                let f = self.inv_of(b.module, ty, v, state);
+                let s1 = self.ov_src;
+                self.src_mark(f, s1);
+                self.ov_src = 0;
+                if f != NONE {
+                    pc.push(f);
+                }
+            }
+            q += 3;
+        }
+    }
+
+    // A slot per `&mut T` field of a parameter (by value, or the target of a `&mut` parameter) whose `T`
+    // has an invariant, as for a `&mut T` parameter: the caller lent the target, which holds the invariant
+    // at the entry and at every exit (`fld_slots`). The fields are those the places of body `b` name, on a
+    // value of the parameter's type (the parameter, or a copy of it a `switch` makes).
+    fn field_slots(self: &mut Self, b: &ir::CoreBody) {
+        self.fld_slots.clear();
+        let mut none = Vector::<u32>::new();
+        for l in b.returns..b.returns + b.args {
+            let py = *self.ast_of(b.module).type_at(b.locals.at(l as usize).ty);
+            let mref = py.kind == TypeKind::TYPE_REFERENCE && py.qualifier == TypeQualifier::TYPE_QUAL_MUT as u8;
+            if py.kind == TypeKind::TYPE_REFERENCE && !mref {
+                continue;
+            }
+            let (h, ht) = if mref {
+                (self.slot_of[l as usize], py.as_data.elem)
+            } else {
+                (l, b.locals.at(l as usize).ty)
+            };
+            for pid in 0..b.places.len() {
+                let p = *b.places.at(pid);
+                for at in 0..p.proj_len {
+                    let pj = *b.projections.at((p.proj_start + at) as usize);
+                    if pj.kind != ir::PJ_FIELD || pj.ty == TYPE_NONE {
+                        continue;
+                    }
+                    let fy = *self.ast_of(b.module).type_at(pj.ty);
+                    if fy.kind != TypeKind::TYPE_REFERENCE || fy.qualifier != TypeQualifier::TYPE_QUAL_MUT as u8 {
+                        continue;
+                    }
+                    let bt = self.proj_base_ty(b, &p, at);
+                    if bt != ht || !self.inv_here(b.module, fy.as_data.elem) {
+                        continue;
+                    }
+                    let k = self.proj_key(b, b.module, &mut none, &pj, bt, false);
+                    let mut seen = false;
+                    let mut q: usize = 0;
+                    while q < self.fld_slots.len() {
+                        seen = seen || self.fld_slots[q] == h && self.fld_slots[q + 1] == k;
+                        q += 3;
+                    }
+                    if seen {
+                        continue;
+                    }
+                    let sl = b.locals.len() as u32 + self.slot_ty.len() as u32;
+                    self.slot_ty.push(fy.as_data.elem);
+                    self.tracked.push(true);
+                    self.is_mem.push(true);
+                    self.mem_list.push(sl);
+                    self.fld_slots.push(h);
+                    self.fld_slots.push(k);
+                    self.fld_slots.push(sl);
+                }
+            }
+        }
     }
 
     // At a return of body `b`: its results and its `&mut` parameters' values satisfy their invariants, and
@@ -3814,9 +6413,12 @@ extend<const B: usize> Prover<B> {
         let mut facts = path.ens.clone(); // the facts that give the caller blocks or units
         let v0 = self.ov;
         self.ov = path.ov;
+        // A `forall` clause claims, at its witness, a block for every instance: they too are distinct.
+        self.hg_qs.clear();
         for j in 0..path.ens.len() {
             self.claims_at(path.ens[j], SRC_RES, &mut ats);
         }
+        let qs = replace(&mut self.hg_qs, Vector::<u32>::new());
         for l in 0..b.returns {
             let v = path.state[l as usize];
             let f = self.inv_need(
@@ -3825,7 +6427,7 @@ extend<const B: usize> Prover<B> {
                 &path.pc,
                 b.locals.at(l as usize).ty,
                 v,
-                1 << 52 | l as u64 << 32 | sp.start as u64,
+                INV_SUB_RET_LOCAL << INV_SUB_SHIFT | l as u64 << 32 | sp.start as u64,
                 sp,
                 "at this return",
             );
@@ -3844,7 +6446,7 @@ extend<const B: usize> Prover<B> {
                 &path.pc,
                 ty,
                 v,
-                4 << 52 | k as u64 << 32 | sp.start as u64,
+                INV_SUB_RET_SLOT << INV_SUB_SHIFT | k as u64 << 32 | sp.start as u64,
                 sp,
                 "at this return",
             );
@@ -3860,7 +6462,13 @@ extend<const B: usize> Prover<B> {
         }
         let mut lsh = Vector::<u32>::new();
         self.lent_claims_sh(b, &path.state, &mut pc, &mut ats, &mut lsh);
-        let g0 = self.apart_all(&ats);
+        self.gift_pc = pc.clone();
+        let mut g0 = self.apart_all(&ats);
+        for q in qs.iter() {
+            let e = self.qapart(*q);
+            g0 = self.tm.and(g0, e);
+        }
+        self.gift_pc.clear();
         let g = if sh.len() != 0 {
             let f = self.sh_fit(&sh, &lsh);
             self.tm.and(g0, f)
@@ -3871,7 +6479,7 @@ extend<const B: usize> Prover<B> {
             self.oblige(
                 &pc,
                 g,
-                OB_TYPE_INV << 56 | 10 << 52 | sp.start as u64,
+                OB_TYPE_INV << 56 | INV_SUB_RET_APART << INV_SUB_SHIFT | sp.start as u64,
                 sp,
                 String::from_str("cannot prove that the blocks this return gives are distinct"),
                 String::from_str(
@@ -3943,13 +6551,20 @@ extend<const B: usize> Prover<B> {
         } else {
             self.tm.boolean(true)
         };
+        // The exact guards of the atoms taken (`ov_take_ex`), where `tk` is the call's `ov_take`.
+        let ex = self.ov_take_ex.len() * 2 == tk.len();
         let mut i: usize = 0;
         while i < tk.len() {
             let p = (*self.held_p.get(&tk[i]).unwrap() >> 32) as u32;
+            let gi = if ex {
+                self.ov_take_ex[i / 2]
+            } else {
+                tk[i + 1]
+            };
             let mut j: usize = 0;
             while j < ats.len() {
                 let p2 = (*self.held_p.get(&ats[j]).unwrap() >> 32) as u32;
-                let d = self.apart_need(tk[i + 1], p, ats[j + 1], p2);
+                let d = self.apart_need(gi, p, ats[j + 1], p2);
                 g = self.tm.and(g, d);
                 j += 3;
             }
@@ -3959,7 +6574,7 @@ extend<const B: usize> Prover<B> {
             self.oblige(
                 pc,
                 g,
-                OB_TYPE_INV << 56 | 13 << 52 | sp.start as u64,
+                OB_TYPE_INV << 56 | INV_SUB_LENT_TAKE << INV_SUB_SHIFT | sp.start as u64,
                 sp,
                 String::from_str("cannot prove that this takes no block a shared parameter lends"),
                 String::from_str("a shared borrow's blocks are the caller's: the body frees or moves none of them"),
@@ -3975,7 +6590,9 @@ extend<const B: usize> Prover<B> {
         }
         let v = self.ov;
         let mut hg = Vector::<u64>::new();
+        let ex0 = replace(&mut self.hg_exact, true);
         self.held_g(f, v, &mut hg);
+        self.hg_exact = ex0;
         for q in 0..hg.len() {
             let h = (hg[q] >> 32) as u32;
             out.push(h);
@@ -3984,21 +6601,422 @@ extend<const B: usize> Prover<B> {
         }
     }
 
+    // Whether held atoms `a` and `b` are made in instances of one quantifier of an invariant (`atom_q`).
+    fn same_q(self: &Self, a: u32, b: u32) bool {
+        return switch (self.atom_q.get(&a), self.atom_q.get(&b)) {
+            (Some(x), Some(y)) => *x == *y,
+            _ => false,
+        };
+    }
+
     // That the claims `ats` lists (atom, guard, source) are pairwise distinct blocks: one atom claimed
-    // twice by one source is one claim, and two shared borrows may be one value.
+    // twice by one source is one claim, and two blocks shared borrows lend need nothing (two borrows may
+    // be one value, and the body gives neither block).
     fn apart_all(self: &mut Self, ats: &Vector<u32>) u32 {
         let mut g = self.tm.boolean(true);
+        let mut done = Vector::<u64>::new();
         let mut i: usize = 0;
         while i < ats.len() {
             let mut j = i + 3;
             while j < ats.len() {
-                let refs = ats[i + 2] != ats[j + 2] && (ats[i + 2] & SRC_REF) != 0 && (ats[j + 2] & SRC_REF) != 0;
+                let refs = (ats[i + 2] & SRC_REF) != 0 && (ats[j + 2] & SRC_REF) != 0 || ats[i + 2] == ats[j + 2] && self.same_q(
+                    ats[i],
+                    ats[j],
+                );
                 if (ats[i] != ats[j] || ats[i + 2] != ats[j + 2]) && !refs {
-                    let p = (*self.held_p.get(&ats[i]).unwrap() >> 32) as u32;
-                    let p2 = (*self.held_p.get(&ats[j]).unwrap() >> 32) as u32;
-                    let d = self.apart_need(ats[i + 1], p, ats[j + 1], p2);
-                    let e = self.held_apart(ats[i], ats[j], d);
+                    let e = self.claim_pair(ats[i], ats[i + 1], ats[j], ats[j + 1], ats[i + 2] == ats[j + 2], &mut done);
                     g = self.tm.and(g, e);
+                }
+                j += 3;
+            }
+            i += 3;
+        }
+        return g;
+    }
+
+    // Whether closures `ca` and `cb` claim blocks of two closures the entry assumes (`asm_src`) in one
+    // version, or one a call's result and the other assumed before it (`gift_after`), of sources whose
+    // blocks are distinct (`inst_taken`'s rule), `claims_cover`: then theirs are too (a callee's `requires`
+    // that restate the caller's).
+    // Whether version `g` gives a call's result (`OV_ADD`, the result's claims of source `sg` = `SRC_RES`)
+    // after version `u` with no version between that takes a block: the claims held at `u` are still held
+    // before the call, and the call gives none of them (it gives the blocks it took or allocated).
+    const fn gift_after(self: &Self, u: u32, g: u32, sg: u32) bool {
+        if sg != SRC_RES || g as usize >= self.ov_kind.len() || self.ov_kind[g as usize] != OV_ADD {
+            return false;
+        }
+        let mut w = self.ov_prev[g as usize];
+        for _s in 0..64 {
+            if w == u {
+                return true;
+            }
+            if w as usize >= self.ov_kind.len() || self.ov_kind[w as usize] != OV_ADD {
+                return false;
+            }
+            w = self.ov_prev[w as usize];
+        }
+        return false;
+    }
+
+    fn asm_covers(self: &mut Self, ca: u32, cb: u32) bool {
+        let n = self.asm_ci.len();
+        for i in 0..n {
+            let e1 = self.asm_ci[i];
+            if !self.claims_cover(e1, ca) {
+                continue;
+            }
+            let (v1, s1) = (
+                (*self.asm_src.get(&e1).unwrap() >> 32) as u32,
+                (*self.asm_src.get(&e1).unwrap() & 0xFFFFFFFFu64) as u32
+            );
+            for j in 0..n {
+                let e2 = self.asm_ci[j];
+                if e2 == e1 {
+                    continue;
+                }
+                let (v2, s2) = (
+                    (*self.asm_src.get(&e2).unwrap() >> 32) as u32,
+                    (*self.asm_src.get(&e2).unwrap() & 0xFFFFFFFFu64) as u32
+                );
+                let one = v2 == v1 || (s1 & SRC_MEM) == 0 && self.gift_after(v1, v2, s2) || (s2 & SRC_MEM) == 0 && self.gift_after(
+                    v2,
+                    v1,
+                    s1,
+                );
+                if !one || s2 != s1 && ((s2 & SRC_REF) != 0 && (s1 & SRC_REF) != 0 || ((s2 | s1) & SRC_MEM) != 0) {
+                    continue;
+                }
+                if self.claims_cover(e2, cb) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    // That claims `h` (guard `g1`) and `h2` (guard `g2`) hold apart blocks. Two point claims: their pair.
+    // A claim an instance of a quantifier closure made stands for all of that closure's claims: one
+    // check over new unknowns per pair of closures, or of a closure and a point, for all their claims
+    // (`qapart` for two instances of one closure from one source). NONE-free `done` keys skip repeats.
+    fn claim_pair(self: &mut Self, h: u32, g1: u32, h2: u32, g2: u32, same_src: bool, done: &mut Vector<u64>) u32 {
+        let mut ca = switch self.atom_ci.get(&h) {
+            Some(c) => *c,
+            None => NONE,
+        };
+        let mut cb = switch self.atom_ci.get(&h2) {
+            Some(c) => *c,
+            None => NONE,
+        };
+        // An atom both closures' bodies reached, or two closures of one formula (a clause and an `assert`
+        // of it, whose instances at one index are one term): one closure's check covers both.
+        if ca != NONE && cb != NONE && ca != cb && (self.atom_in.contains_key(&(h2 as u64 << 32 | ca as u64)) || self.quant_same(
+            ca,
+            cb,
+        )) {
+            cb = ca;
+        } else if ca != NONE && cb != NONE && ca != cb && self.atom_in.contains_key(&(h as u64 << 32 | cb as u64)) {
+            ca = cb;
+        }
+        if ca == NONE && cb == NONE {
+            let p = (*self.held_p.get(&h).unwrap() >> 32) as u32;
+            let p2 = (*self.held_p.get(&h2).unwrap() >> 32) as u32;
+            let d = self.apart_need(g1, p, g2, p2);
+            return self.held_apart(h, h2, d);
+        }
+        // One key per pair of sides: a closure by its index, a point by its atom (bit 31 set).
+        let ka = pick(ca == NONE, h | 0x80000000, ca) as u64;
+        let kb = pick(cb == NONE, h2 | 0x80000000, cb) as u64;
+        let key = pick(ka < kb, ka << 32 | kb, kb << 32 | ka) | pick(same_src && ca == cb, 1u64 << 63, 0);
+        if done.contains(&key) {
+            return self.tm.boolean(true);
+        }
+        done.push(key);
+        if ca == cb && same_src {
+            return self.qapart(ca);
+        }
+        if ca != NONE && cb != NONE && ca != cb && self.asm_covers(ca, cb) {
+            return self.tm.boolean(true);
+        }
+        let mut c1 = Vector::<u32>::new();
+        let mut c2 = Vector::<u32>::new();
+        let hy1 = self.claim_side(ca, h, g1, &mut c1);
+        let hy2 = self.claim_side(cb, h2, g2, &mut c2);
+        // A call's quantified gift names no block held before the call (`held_def` for one block).
+        let ga = if ca == NONE {
+            NONE
+        } else {
+            self.qclo[ca as usize].gift
+        };
+        let gb = if cb == NONE {
+            NONE
+        } else {
+            self.qclo[cb as usize].gift
+        };
+        let mut fresh = self.tm.boolean(true);
+        let mut d = self.tm.boolean(true);
+        let mut x: usize = 0;
+        while x < c1.len() {
+            let mut y: usize = 0;
+            while y < c2.len() {
+                if *self.held_k.get(&c1[x]).unwrap() == *self.held_k.get(&c2[y]).unwrap() {
+                    let p1 = (*self.held_p.get(&c1[x]).unwrap() >> 32) as u32;
+                    let p2 = (*self.held_p.get(&c2[y]).unwrap() >> 32) as u32;
+                    let e = self.apart(c1[x + 1], p1, c2[y + 1], p2);
+                    d = self.tm.and(d, e);
+                    let ne = self.tm.not(self.tm.cmp(T_EQ, p1, p2));
+                    let f1 = self.gift_fresh(c1[x], p1, p2);
+                    let f2 = self.gift_fresh(c2[y], p2, p1);
+                    fresh = self.tm.and(fresh, self.tm.and(f1, f2));
+                    if ga != NONE && ga != gb && ga as usize < self.ov_prev.len() {
+                        let before = self.block_live(c2[y], self.ov_prev[ga as usize]);
+                        fresh = self.tm.and(fresh, self.imp(before, ne));
+                    }
+                    if gb != NONE && ga != gb && gb as usize < self.ov_prev.len() {
+                        let before = self.block_live(c1[x], self.ov_prev[gb as usize]);
+                        fresh = self.tm.and(fresh, self.imp(before, ne));
+                    }
+                }
+                y += 3;
+            }
+            x += 3;
+        }
+        // The call's gifts alone, with the sides' ranges, often decide it: the bodies' other facts are
+        // then not walked.
+        if !self.tm.is_true(fresh) {
+            let rs = self.tm.and(self.side_range(ca, hy1), self.side_range(cb, hy2));
+            let g = self.imp(self.tm.and(rs, fresh), d);
+            let none = Vector::<u32>::new();
+            if self.apart_holds(&none, g) {
+                return self.tm.boolean(true);
+            }
+        }
+        return self.imp(self.tm.and(self.tm.and(hy1, hy2), fresh), d);
+    }
+
+    // The claims (atom, guard, 0) of one side of `claim_pair` onto `out`, and where they hold: claim `h`
+    // (guard `g`) itself for a point (`ci` NONE), else those of closure `ci`'s instance at a new unknown,
+    // where it lies in the range and the body holds.
+    // The facts that `p`, where a call's quantified gift of `gift_pc` names it (a trigger of the gift's body
+    // that is `p` but at the witness, as `s[k]` names `s[x]`), is not the block of atom `h` (pointer `q`)
+    // where that block was held before the call: the gift's claimed blocks are the call's (`held_def` for
+    // one block).
+    fn gift_fresh(self: &mut Self, h: u32, q: u32, p: u32) u32 {
+        let mut f = self.tm.boolean(true);
+        if self.gift_pc.len() == 0 || q == p {
+            return f;
+        }
+        let pcs = self.gift_pc.clone();
+        let mut parts = Vector::<u32>::new();
+        let mut ops = Vector::<u32>::new();
+        let mut cl = Vector::<u32>::new();
+        for j in 0..pcs.len() {
+            parts.clear();
+            self.quant_parts(pcs[j], &mut parts);
+            for i in 0..parts.len() {
+                let ci = switch self.qof.get(&parts[i]) {
+                    Some(c) => *c,
+                    None => {
+                        continue;
+                    },
+                };
+                let v = self.qclo[ci as usize].gift;
+                if v == NONE || !self.qclo[ci as usize].all || v as usize >= self.ov_prev.len() {
+                    continue;
+                }
+                // The pointers the gift's body claims at its witness: a pointer that is `p` but at the
+                // witness names `p`'s index.
+                let k = self.qclo[ci as usize].k;
+                let rk = self.quant_range(ci, k);
+                let mut pck = Vector::<u32>::new();
+                pck.push(rk);
+                let ovk = replace(&mut self.ov, self.qclo[ci as usize].ov);
+                let ek = self.body_at(ci, k, &pck);
+                self.ov = ovk;
+                cl.clear();
+                self.claims_at(ek, 0, &mut cl);
+                let mut trig = Vector::<u32>::new();
+                let mut c0: usize = 0;
+                while c0 < cl.len() {
+                    let hp = (*self.held_p.get(&cl[c0]).unwrap() >> 32) as u32;
+                    if !trig.contains(&hp) {
+                        trig.push(hp);
+                    }
+                    c0 += 3;
+                }
+                for a in 0..trig.len() {
+                    let t = self.trig_match(trig[a], k, p, &mut ops);
+                    if t == NONE {
+                        continue;
+                    }
+                    let r = self.quant_range(ci, t);
+                    let mut pc1 = Vector::<u32>::new();
+                    pc1.push(r);
+                    let ov0 = replace(&mut self.ov, self.qclo[ci as usize].ov);
+                    let e = self.body_at(ci, t, &pc1);
+                    self.ov = ov0;
+                    cl.clear();
+                    self.claims_at(e, 0, &mut cl);
+                    let before = self.block_live(h, self.ov_prev[v as usize]);
+                    let ne = self.tm.not(self.tm.cmp(T_EQ, q, p));
+                    let mut c: usize = 0;
+                    while c < cl.len() {
+                        let hp = (*self.held_p.get(&cl[c]).unwrap() >> 32) as u32;
+                        if hp == p && *self.held_k.get(&cl[c]).unwrap() == *self.held_k.get(&h).unwrap() {
+                            let g = self.tm.and(r, self.tm.and(cl[c + 1], before));
+                            f = self.tm.and(f, self.imp(g, ne));
+                        }
+                        c += 3;
+                    }
+                }
+            }
+        }
+        return f;
+    }
+
+    // The quantifiers among the conjuncts and disjuncts of `f` (`qof`), at most LIN_MAX.
+    fn quant_parts(self: &Self, f: u32, out: &mut Vector<u32>) {
+        let mut stack = Vector::<u32>::new();
+        let mut ops = Vector::<u32>::new();
+        stack.push(f);
+        let mut n: u32 = 0;
+        while stack.len() != 0 && n < LIN_MAX {
+            n += 1;
+            let t = stack.pop().unwrap();
+            if self.qof.contains_key(&t) {
+                if !out.contains(&t) {
+                    out.push(t);
+                }
+                continue;
+            }
+            let op = self.tm.at(t).op;
+            if op == T_AND || op == T_OR || op == T_NOT {
+                self.tm.operands(t, &mut ops);
+                stack.extend_copy(&ops);
+            }
+        }
+    }
+
+    // The term trigger `tr` (witness `k`) names at term `p`: `p`'s operand where `tr`'s is `k`, every other
+    // operand one term, or NONE.
+    fn trig_match(self: &Self, tr: u32, k: u32, p: u32, ops: &mut Vector<u32>) u32 {
+        let (x, y) = (self.tm.at(tr), self.tm.at(p));
+        if x.op != y.op || x.k != y.k || x.w != y.w {
+            return NONE;
+        }
+        let mut po = Vector::<u32>::new();
+        self.tm.operands(p, &mut po);
+        self.tm.operands(tr, ops);
+        if ops.len() != po.len() {
+            return NONE;
+        }
+        let mut t = NONE;
+        for j in 0..ops.len() {
+            if ops[j] == k {
+                if t != NONE && t != po[j] {
+                    return NONE;
+                }
+                t = po[j];
+            } else if ops[j] != po[j] {
+                return NONE;
+            }
+        }
+        return t;
+    }
+
+    // The range conjunct of side `hy` of closure `ci` (`claim_side`: range and body), or true for a point.
+    const fn side_range(self: &Self, ci: u32, hy: u32) u32 {
+        if ci == NONE {
+            return hy;
+        }
+        let x = self.tm.at(hy);
+        return if x.op == T_AND {
+            x.a
+        } else {
+            hy
+        };
+    }
+
+    fn claim_side(self: &mut Self, ci: u32, h: u32, g: u32, out: &mut Vector<u32>) u32 {
+        if ci == NONE {
+            out.push(h);
+            out.push(g);
+            out.push(0);
+            return self.tm.boolean(true);
+        }
+        let (w, sg) = (self.qclo[ci as usize].w, self.qclo[ci as usize].sg);
+        let k = self.tm.var(w, sg);
+        let r = self.quant_range(ci, k);
+        let mut pc1 = Vector::<u32>::new();
+        pc1.push(r);
+        let e = self.body_at(ci, k, &pc1);
+        self.claims_at(e, 0, out);
+        return self.tm.and(r, e);
+    }
+
+    // That two instances of quantifier closure `ci` at distinct indexes in its range hold apart blocks: one
+    // formula over two new unknowns for every pair of its instances.
+    fn qapart(self: &mut Self, ci: u32) u32 {
+        if let Some(f) = self.qap_of.get(&ci) {
+            return *f;
+        }
+        let (w, sg) = (self.qclo[ci as usize].w, self.qclo[ci as usize].sg);
+        let k1 = self.tm.var(w, sg);
+        let k2 = self.tm.var(w, sg);
+        let r1 = self.quant_range(ci, k1);
+        let r2 = self.quant_range(ci, k2);
+        let ne = self.tm.not(self.tm.cmp(T_EQ, k1, k2));
+        // The bodies' own checks under the ranges.
+        let mut pc1 = Vector::<u32>::new();
+        pc1.push(r1);
+        pc1.push(r2);
+        pc1.push(ne);
+        let e1 = self.body_at(ci, k1, &pc1);
+        pc1.push(e1);
+        let e2 = self.body_at(ci, k2, &pc1);
+        let g = self.inst_apart(e1, e2);
+        let mut hyp = self.tm.and(self.tm.and(r1, r2), self.tm.and(ne, self.tm.and(e1, e2)));
+        // The closures the entry assumes distinct, at the same two indexes: a claim restated over the
+        // same blocks is apart where they are.
+        for q in 0..self.asm_ci.len() {
+            let cj = self.asm_ci[q];
+            if cj == ci || self.qclo[cj as usize].w != w || self.qclo[cj as usize].sg != sg {
+                continue;
+            }
+            let s1 = self.quant_range(cj, k1);
+            let s2 = self.quant_range(cj, k2);
+            let mut pc2 = Vector::<u32>::new();
+            pc2.push(s1);
+            pc2.push(s2);
+            pc2.push(ne);
+            let d1 = self.body_at(cj, k1, &pc2);
+            pc2.push(d1);
+            let d2 = self.body_at(cj, k2, &pc2);
+            let a = self.inst_apart(d1, d2);
+            let h = self.tm.and(self.tm.and(s1, s2), self.tm.and(d1, d2));
+            hyp = self.tm.and(hyp, self.imp(h, a));
+        }
+        let f = self.imp(hyp, g);
+        self.qap_of.insert(ci, f);
+        return f;
+    }
+
+    // That the claims of two instances `e1`, `e2` of one closure (`claims_at`) hold apart blocks.
+    fn inst_apart(self: &mut Self, e1: u32, e2: u32) u32 {
+        let mut c1 = Vector::<u32>::new();
+        let mut c2 = Vector::<u32>::new();
+        self.claims_at(e1, 0, &mut c1);
+        self.claims_at(e2, 0, &mut c2);
+        let mut g = self.tm.boolean(true);
+        let mut i: usize = 0;
+        while i < c1.len() {
+            let mut j: usize = 0;
+            while j < c2.len() {
+                let (h1, h2) = (c1[i], c2[j]);
+                if *self.held_k.get(&h1).unwrap() == *self.held_k.get(&h2).unwrap() {
+                    let p1 = (*self.held_p.get(&h1).unwrap() >> 32) as u32;
+                    let p2 = (*self.held_p.get(&h2).unwrap() >> 32) as u32;
+                    let d = self.apart(c1[i + 1], p1, c2[j + 1], p2);
+                    g = self.tm.and(g, d);
                 }
                 j += 3;
             }
@@ -4035,6 +7053,19 @@ extend<const B: usize> Prover<B> {
             let ty = pick(y.kind == TypeKind::TYPE_REFERENCE, y.as_data.elem, lt);
             if self.inv_here(b.module, ty) {
                 return true;
+            }
+        }
+        // A `&mut` field to such a value (`field_slots`).
+        for j in 0..b.projections.len() {
+            let pj = b.projections.at(j);
+            if pj.kind == ir::PJ_FIELD && pj.ty != TYPE_NONE {
+                let fy = *self.ast_of(b.module).type_at(pj.ty);
+                if fy.kind == TypeKind::TYPE_REFERENCE && fy.qualifier == TypeQualifier::TYPE_QUAL_MUT as u8 && self.inv_here(
+                    b.module,
+                    fy.as_data.elem,
+                ) {
+                    return true;
+                }
             }
         }
         return false;
@@ -4137,7 +7168,13 @@ extend<const B: usize> Prover<B> {
             let zs = self.tm.cmp(T_EQ, sz, z);
             let cap = self.tm.arith(T_DIV, imax, sz, self.pw, false);
             let le = self.tm.cmp(T_LE, n, cap);
-            self.tm.or(zs, le)
+            // And its bytes: `n * sizeof(T)` is at least 0 and at most `isize::MAX`.
+            let bytes = self.tm.arith(T_MUL, n, sz, self.pw, false);
+            let lb = self.tm.cmp(T_LE, bytes, imax);
+            let z0 = self.tm.cmp(T_LE, z, bytes);
+            let lb2 = self.tm.and(z0, lb);
+            let both = self.tm.and(le, lb2);
+            self.tm.or(zs, both)
         };
         self.anchor(n, f);
     }
@@ -4148,6 +7185,32 @@ extend<const B: usize> Prover<B> {
     // (`Terms::cmp`).
     // The types of the members of struct type `ty` (module `m`), in order, as `module << 32 | type` (a
     // type parameter's argument in `m`'s instance); none for another type.
+    // Type `et` (module `em`) of a member of struct or enum type `ty` (module `m`): a parameter of the
+    // declaration, the instance's argument.
+    fn arg_of(self: &Self, m: ModuleId, ty: TypeId, em: ModuleId, et: TypeId) (ModuleId, TypeId) {
+        let ey = *self.ast_of(em).type_at(et);
+        if ey.kind != TypeKind::TYPE_GENERIC {
+            return em, et;
+        }
+        let (m1, t1) = self.resolve(m, ty);
+        let y = *self.ast_of(m1).type_at(t1);
+        if y.kind != TypeKind::TYPE_INSTANCE {
+            return em, et;
+        }
+        let it = *self.ast_of(m1).instance(y.as_data.inst);
+        let da = self.ast_of(it.module);
+        if da.at_const(it.decl).kind != NodeKind::NODE_STRUCT && da.at_const(it.decl).kind != NodeKind::NODE_ENUM {
+            return em, et;
+        }
+        let gs = da.ext(it.decl).aggregate.generics;
+        for i in 0..gs.len {
+            if unsafe da.list(gs)[i as usize] == ey.as_data.decl && i as u8 < it.n {
+                return m1, it.args[i as usize];
+            }
+        }
+        return em, et;
+    }
+
     fn member_types(self: &Self, m: ModuleId, ty: TypeId, out: &mut Vector<u64>) {
         if ty == TYPE_NONE {
             return;
@@ -4230,13 +7293,58 @@ extend<const B: usize> Prover<B> {
         return self.tm.pool(T_AGG, &xs, Num::<B>::zero());
     }
 
+    // `zeroed::<T>()` of type `ty` (module `m`): its zero value (`zero_value`), or a struct of the zero values
+    // of its members where it has at most ETA_MAX, a member with none an unknown value; NONE for another type.
+    fn zeroed_value(self: &mut Self, m: ModuleId, ty: TypeId) u32 {
+        let z = self.zero_value(m, ty, 0);
+        if z != NONE {
+            return z;
+        }
+        let (m1, t1) = self.resolve(m, ty);
+        let mut mtys = Vector::<u64>::new();
+        self.member_types(m1, t1, &mut mtys);
+        if mtys.len() == 0 || mtys.len() as u64 > ETA_MAX {
+            return NONE;
+        }
+        let mut xs = Vector::<u32>::new();
+        for j in 0..mtys.len() {
+            let (mm, mt) = ((mtys[j] >> 32) as ModuleId, (mtys[j] & 0xFFFFFFFFu64) as TypeId);
+            let zj = self.zero_value(mm, mt, 1);
+            xs.push(
+                if zj != NONE {
+                    zj
+                } else {
+                    let (w, sg) = self.ty_of(mm, mt);
+                    self.tm.var(w, sg)
+                },
+            );
+        }
+        return self.tm.pool(T_AGG, &xs, Num::<B>::zero());
+    }
+
+    // Whether type `ty` (module `m`) is a tuple (`TupleN` of the compiler's tuple module).
+    fn is_tuple_ty(self: &Self, m: ModuleId, ty: TypeId) bool {
+        let (m1, t1) = self.resolve(m, ty);
+        let y = *self.ast_of(m1).type_at(t1);
+        if y.kind != TypeKind::TYPE_INSTANCE {
+            return false;
+        }
+        let it = *self.ast_of(m1).instance(y.as_data.inst);
+        return self.pkg().modules.at(it.module as usize).path.as_str() == "__std::tuple";
+    }
+
     fn eta(self: &mut Self, m: ModuleId, ty: TypeId, v: u32, depth: u32) u32 {
         // A value the walk reads as a number (a wide integer's struct) stays one term, and so does an array
         // a byte copy wrote (`mem_copy`): its elements are read where a formula names them.
         let vx = self.tm.at(v);
         if depth >= ETA_DEPTH || ty == TYPE_NONE || vx.op == T_AGG || vx.w != W_OTHER || vx.op == T_CALL && vx.k == u64_val::<
             B
-        >(skey_mix(19, 0)) || !self.frozen(m, ty) {
+        >(skey_mix(19, 0)) || vx.op == T_CALL && vx.k == u64_val::<B>(ARR_OF_KEY) {
+            return v;
+        }
+        // A tuple of type parameters' values (`(K, V)`) is its members too: it holds no borrow of its own.
+        let tup = self.is_tuple_ty(m, ty);
+        if !self.frozen(m, ty) && !(tup && self.holds_no_borrow(m, ty)) {
             return v;
         }
         let (m1, t1) = self.resolve(m, ty);
@@ -4264,8 +7372,10 @@ extend<const B: usize> Prover<B> {
                 return v;
             }
             let ag = unsafe da.ext(dn).aggregate;
-            // A union's value is its bytes (`union_coherence`): its members stay terms of their own.
-            if ag.is_tuple || ag.is_union || ag.members.len as u64 > ETA_MAX {
+            // A union's value is its bytes (`union_coherence`): its members stay terms of their own. A struct
+            // with ghost fields stays one term: its members alone would drop them, and two values with equal
+            // members but other ghost fields would be one.
+            if ag.is_tuple || ag.is_union || ag.members.len as u64 > ETA_MAX || da.ghosts_of(dn).len != 0 {
                 return v;
             }
             for _j in 0..ag.members.len {
@@ -4869,11 +7979,101 @@ extend<const B: usize> Prover<B> {
     // spec function call `pc` states (`times19(g, h)` states `h[9] == 19 * g[9]`): at most STATED_PARTS
     // parts read for each fact. Each entry pairs a part with the call known to hold whose definition it
     // is a part of, the equality of the call and its body.
+    // Whether `target` is a top-level conjunct of `t` (splitting `T_AND` only), or `target` is an
+    // exclusive `forall` whose `lo == hi` is a top-level conjunct of `t` (vacuously true).
+    fn has_conj(self: &Self, t: u32, target: u32) bool {
+        if t == target {
+            return true;
+        }
+        let mut qlo = NONE;
+        let mut qhi = NONE;
+        if let Some(ci) = self.qof.get(&target) {
+            let c = &self.qclo[(*ci) as usize];
+            let flags = unsafe (&*c.cb).quants[c.qi as usize].flags;
+            if (flags & (ir::QF_EXISTS | ir::QF_INCLUSIVE)) == 0 {
+                qlo = c.lo;
+                qhi = c.hi;
+            }
+        }
+        let mut w = AndWalk::new(t, STATED_PARTS);
+        while w.step(&self.tm) {
+            if w.cur == target {
+                return true;
+            }
+            if qlo != NONE {
+                let x = self.tm.ref_at(w.cur);
+                if x.op == T_EQ && (x.a == qlo && x.b == qhi || x.a == qhi && x.b == qlo) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    // Whether disjunction `t` implies disjunction `gs` (each disjunct of `t` has some `g` in `gs`
+    // as a conjunct). Bounded to at most 8 disjuncts.
+    fn or_subsumed(self: &Self, t: u32, gs: &Vector<u32>) bool {
+        let mut stack: [u32; 16] = [0; 16];
+        stack[0] = t;
+        let mut sp: usize = 1;
+        let mut leaves: u32 = 0;
+        for _k in 0..16 {
+            if sp == 0 {
+                return leaves > 0;
+            }
+            sp -= 1;
+            let cur = stack[sp];
+            let x = self.tm.ref_at(cur);
+            if x.op == T_OR {
+                if sp + 2 > 16 || leaves >= 8 {
+                    return false;
+                }
+                stack[sp] = x.b;
+                stack[sp + 1] = x.a;
+                sp += 2;
+                continue;
+            }
+            leaves += 1;
+            let mut hit = false;
+            for j in 0..gs.len() {
+                if self.has_conj(cur, gs[j]) {
+                    hit = true;
+                    break;
+                }
+            }
+            if !hit {
+                return false;
+            }
+        }
+        return false;
+    }
+
     fn stated(self: &Self, pc: &Vector<u32>, goal: u32) bool {
         let n = pc.len();
         for j in 0..n {
             if pc[j] == goal {
                 return true;
+            }
+        }
+        let mut gs = Vector::<u32>::new();
+        if self.tm.ref_at(goal).op == T_OR {
+            let mut st: [u32; 16] = [0; 16];
+            st[0] = goal;
+            let mut gsp: usize = 1;
+            for _k in 0..16 {
+                if gsp == 0 {
+                    break;
+                }
+                gsp -= 1;
+                let cur = st[gsp];
+                let gx = self.tm.ref_at(cur);
+                if gx.op == T_OR && gsp + 2 <= 16 {
+                    st[gsp] = gx.b;
+                    st[gsp + 1] = gx.a;
+                    gsp += 2;
+                } else {
+                    gs.push(cur);
+                }
             }
         }
         let has_defs = self.defs.len() != 0;
@@ -4898,6 +8098,8 @@ extend<const B: usize> Prover<B> {
                         stack[sp + 1] = call as u64 << 32 | x.a as u64;
                         sp += 2;
                     }
+                } else if x.op == T_OR && gs.len() != 0 && self.or_subsumed(t, &gs) {
+                    return true;
                 } else if x.op == T_EQ && call != NONE && (x.a == call || x.b == call) {
                     stack[sp] = NONE as u64 << 32 | pick(x.a == call, x.b, x.a) as u64;
                     sp += 1;
@@ -4933,6 +8135,29 @@ extend<const B: usize> Prover<B> {
     }
 
     fn holds(self: &mut Self, pc0: &Vector<u32>, goal: u32) bool {
+        // A `forall` goal the path states in another closure of one formula (a callee's `ensures` that is
+        // the next callee's `requires`).
+        if self.quant_stated(pc0, goal) {
+            return true;
+        }
+        // A conjunction of such closures and other formulas: the other formulas alone (`a && b` holds where
+        // each part does), which the closures would only slow.
+        if self.tm.at(goal).op == T_AND {
+            let mut parts = Vector::<u32>::new();
+            self.conjuncts(goal, &mut parts, 0);
+            let mut rest = self.tm.boolean(true);
+            let mut cut = false;
+            for j in 0..parts.len() {
+                if self.qof.contains_key(&parts[j]) && self.quant_stated(pc0, parts[j]) {
+                    cut = true;
+                } else {
+                    rest = self.tm.and(rest, parts[j]);
+                }
+            }
+            if cut {
+                return self.tm.is_true(rest) || self.holds(pc0, rest);
+            }
+        }
         // A version-keyed term the facts state in an earlier version (`ov_frame`): its frames and the held
         // atoms' definitions alone, no invariant's body.
         if self.ov_fr.contains_key(&goal) && self.frame_holds(pc0, goal) {
@@ -4973,6 +8198,11 @@ extend<const B: usize> Prover<B> {
                 return true;
             }
         }
+        // A held atom after calls (a block kept): first from its versions' definitions and the facts on the
+        // pointers they compare, without the path's other closures.
+        if self.held_goal(pc0, goal) {
+            return true;
+        }
         // A disjunction with disequalities and equalities with a constant: the rest where each fails, their
         // opposites path facts (`ty != 4 || f(ty) == f(4)`: `f(ty) == f(4)` where `ty == 4`). As facts, the
         // equalities reach the congruence closure, a goal's disjunct does not; the merged paths' tests of a
@@ -5010,16 +8240,17 @@ extend<const B: usize> Prover<B> {
                     }
                 }
                 if pc2.len() != 0 && self.tm.ref_at(r).op != T_BOOL {
-                    if self.holds_fixed(&pc2, r, false) || self.holds_fixed(&pc2, r, true) || self.holds_at(pc0, goal) {
+                    if self.holds_at(pc0, goal) || self.holds_fixed(&pc2, r, false) || self.holds_fixed(&pc2, r, true) {
                         return true;
                     }
                     return r != goal && self.holds_at(&pc2, r);
                 }
             }
         }
-        // In a lemma or a spec function, first with the values the path fixes as constants where a call takes
-        // one, then in cases (`holds_fixed`): the constants fold, a cheaper attempt.
-        return self.holds_fixed(pc0, goal, false) || self.holds_fixed(pc0, goal, true) || self.holds_at(pc0, goal);
+        // Then, in a lemma or a spec function, with the values the path fixes as constants where a call takes
+        // one, then in cases (`holds_fixed`): the constants fold. Not first: the rewritten facts lose the terms
+        // the heap's atoms and footprints name, and a failed attempt costs as much as the path's own.
+        return self.holds_at(pc0, goal) || self.holds_fixed(pc0, goal, false) || self.holds_fixed(pc0, goal, true);
     }
 
     // Goal `t` on path `pc` with each value the path fixes to a constant (a fact `v == k`) that a call
@@ -5034,7 +8265,7 @@ extend<const B: usize> Prover<B> {
             return false;
         }
         self.fixing = true;
-        // The cases within FIX_CAP steps: they come before the path's own attempt.
+        // The cases within FIX_CAP steps: the attempt with the facts the cases leave comes after them.
         let lim = self.sv.limit;
         if cases {
             self.sv.limit = lim.min(self.sv.steps.saturating_add(FIX_CAP));
@@ -5047,45 +8278,42 @@ extend<const B: usize> Prover<B> {
 
     // `holds_fixed`, under its guard.
     fn fixed_in(self: &mut Self, pc: &Vector<u32>, goal: u32, cases: bool) bool {
-        // The values a call of the goal or of the facts takes, FIX_TERMS terms looked at; those of the goal's
-        // calls in order.
+        // The values a defined call of the goal or of the facts takes, FIX_TERMS terms looked at; those of the
+        // goal's calls in order. A constant folds only in a function's body (`call_defs`): a value only other
+        // calls and sequence operations take (`s.len()` of `s.skip(1)`) is no case, and the congruences hold
+        // it already.
         let mut args = Map::<u32, bool>::new();
         let mut gargs = Vector::<u32>::new();
         let mut direct = Map::<u32, bool>::new();
         direct.insert(goal, true);
-        let mut seen = Map::<u32, bool>::new();
-        let mut stack = Vector::<u32>::new();
-        let mut ops = Vector::<u32>::new();
-        stack.push(goal);
+        let w = unsafe &mut *self.tw1.get();
+        w.begin_one(self.tm.ts.len(), goal);
         for side in 0..2 {
+            let mut left = FIX_TERMS as usize;
             for _k in 0..FIX_TERMS {
-                if stack.len() == 0 {
+                let t = w.step(&mut left);
+                if t == NONE {
                     break;
                 }
-                let t = stack.pop().unwrap();
-                if seen.contains_key(&t) {
-                    continue;
-                }
-                seen.insert(t, true);
-                self.tm.operands(t, &mut ops);
-                if self.tm.at(t).op == T_CALL {
-                    for j in 0..ops.len() {
-                        args.insert(ops[j], true);
-                        if side == 0 && !gargs.contains(&ops[j]) {
-                            gargs.push(ops[j]);
+                self.tm.operands(t, &mut w.ops);
+                if self.tm.at(t).op == T_CALL && self.def_of.contains_key(&t) && self.sq_of(t) == 0 {
+                    for j in 0..w.ops.len() {
+                        args.insert(w.ops[j], true);
+                        if side == 0 && !gargs.contains(&w.ops[j]) {
+                            gargs.push(w.ops[j]);
                         }
                     }
                 } else if side == 0 {
-                    for j in 0..ops.len() {
-                        direct.insert(ops[j], true);
+                    for j in 0..w.ops.len() {
+                        direct.insert(w.ops[j], true);
                     }
                 }
-                stack.extend_copy(&ops);
+                w.stack.extend_copy(&w.ops);
             }
             // The goal's terms first (side 0), then the facts'.
             if side == 0 {
-                stack.clear();
-                stack.extend_copy(pc);
+                w.stack.clear();
+                w.stack.extend_copy(pc);
             }
         }
         // The path's equalities of such a value with a constant.
@@ -5130,21 +8358,21 @@ extend<const B: usize> Prover<B> {
             }
             // The constants it is compared with, FIX_BOUNDS at most, ascending.
             let mut ks = Vector::<Num<B>>::new();
-            seen.clear();
-            stack.clear();
-            stack.extend_copy(&hyps);
+            let w = unsafe &mut *self.tw1.get();
+            w.reset_epoch(self.tm.ts.len());
+            w.stack.extend_copy(&hyps);
             // Breadth first, the path's facts before the definitions.
             let mut head: usize = 0;
             for _k in 0..FIX_TERMS {
-                if head == stack.len() || ks.len() >= FIX_BOUNDS {
+                if head == w.stack.len() || ks.len() >= FIX_BOUNDS {
                     break;
                 }
-                let t = stack[head];
+                let t = w.stack[head];
                 head += 1;
-                if seen.contains_key(&t) {
+                if w.has(t) {
                     continue;
                 }
-                seen.insert(t, true);
+                w.mark(t);
                 let x = self.tm.at(t);
                 if x.op >= T_LT && x.op <= T_NE && (x.a == v || x.b == v) {
                     let c = self.tm.at(pick(x.a == v, x.b, x.a));
@@ -5157,8 +8385,7 @@ extend<const B: usize> Prover<B> {
                         }
                     }
                 }
-                self.tm.operands(t, &mut ops);
-                stack.extend_copy(&ops);
+                w.push_ops(&self.tm, t);
             }
             if ks.len() == 0 {
                 continue;
@@ -5354,6 +8581,660 @@ extend<const B: usize> Prover<B> {
         return r;
     }
 
+    // Whether `goal`'s held atoms, or calls whose definition is one (`nheld(p, h)`), follow from the
+    // definitions of their versions (`held_def`), the claims of path `pc` on the pointers those compare, and
+    // the instances of the path's closures at their elements (`elem_facts`): a block kept across calls
+    // that took others, which the path's other closures only slow. The goal's other parts follow from the
+    // whole path. Its parts: its conjuncts, through the definitions of the calls that name held atoms
+    // (`held_parts`: `mem_held(m, i)`, the node's block and fields), of the one part of a disjunction that
+    // names held atoms where the others fail (`i == w.cx || .. || mem_held(m, i)`). A `forall` goal, in a
+    // body that calls a function that frees blocks (`al_free`: the whole path's closures do not reach the
+    // blocks kept across it): its body at a fresh binding within the range, with the definitions its
+    // instance made (`instance`). The instance's terms stay: only such a body makes them.
+    fn held_goal(self: &mut Self, pc: &Vector<u32>, goal: u32) bool {
+        let none = Vector::<u32>::new();
+        return self.held_goal_in(pc, goal, &none);
+    }
+
+    // `held_goal` with the facts `known` of the goal's own bindings (a `forall`'s range and instance), which
+    // the held atoms' proofs take too.
+    fn held_goal_in(self: &mut Self, pc: &Vector<u32>, goal: u32, known: &Vector<u32>) bool {
+        if self.held_depth > 0 {
+            return false;
+        }
+        if let Some(c) = self.qof.get(&goal) {
+            let ci = *c;
+            let qc = &self.qclo[ci as usize];
+            if ((unsafe &*qc.cb).quants[qc.qi as usize].flags & ir::QF_EXISTS) != 0 || !self.al_free.contains(&true) {
+                return false;
+            }
+            let lx = self.tm.at(qc.lo);
+            let t = self.tm.var(lx.w, lx.sg);
+            let f = self.instance(goal, ci, t);
+            let e = *self.qinst_e.get(&(goal as u64 << 32 | t as u64)).unwrap();
+            let mut k2 = known.clone();
+            k2.push(self.quant_range(ci, t));
+            k2.push(f);
+            return self.held_goal_in(pc, e, &k2);
+        }
+        let mut extra = known.clone();
+        let mut g = goal;
+        let mut parts = Vector::<u32>::new();
+        if self.tm.at(goal).op == T_OR {
+            let mut ors = Vector::<u32>::new();
+            if !self.held_ors(goal, &mut ors) {
+                return false;
+            }
+            g = NONE;
+            for j in 0..ors.len() {
+                parts.clear();
+                self.held_parts(ors[j], &mut parts, 0);
+                if self.any_held(&parts) {
+                    if g != NONE {
+                        return false;
+                    }
+                    g = ors[j];
+                } else {
+                    extra.push(self.tm.not(ors[j]));
+                }
+            }
+            if g == NONE {
+                return false;
+            }
+        }
+        parts.clear();
+        self.held_parts(g, &mut parts, 0);
+        let mut atoms = Vector::<u32>::new();
+        for j in 0..parts.len() {
+            atoms.push(self.held_of(parts[j]));
+        }
+        let mut any = false;
+        for j in 0..atoms.len() {
+            any = any || atoms[j] != NONE;
+        }
+        if !any {
+            return false;
+        }
+        let mut pc2 = pc.clone();
+        pc2.extend_copy(&extra);
+        // The held atoms first: each a capped attempt, which a failure ends early.
+        self.held_depth += 1;
+        let mut ok = true;
+        for pass in 0..2u32 {
+            for j in 0..parts.len() {
+                if ok && atoms[j] != NONE == (pass == 0) {
+                    ok = if pass == 0 {
+                        self.held_kept(pc, parts[j], &extra)
+                    } else {
+                        self.holds(&pc2, parts[j])
+                    };
+                }
+            }
+        }
+        self.held_depth -= 1;
+        return ok;
+    }
+
+    // The parts of disjunction `goal` into `ors`, left to right, a part `!a && b` after part `a` as `b` (the
+    // paths of `a || b`). False past 64 parts.
+    fn held_ors(self: &mut Self, goal: u32, ors: &mut Vector<u32>) bool {
+        let mut stack = Vector::<u32>::new();
+        stack.push(goal);
+        for _k in 0..64 {
+            if stack.len() == 0 {
+                return true;
+            }
+            let t = stack.pop().unwrap();
+            let x = self.tm.at(t);
+            if x.op == T_OR {
+                stack.push(x.b);
+                stack.push(x.a);
+            } else if x.op == T_AND && ors.contains(&self.tm.not(x.a)) {
+                stack.push(x.b);
+            } else {
+                ors.push(t);
+            }
+        }
+        return false;
+    }
+
+    // The conjuncts of `f` into `out`, through the definitions of the calls that are no held atom but whose
+    // definition's conjuncts name one, `depth` 4 calls deep: `f` holds where they all do (`def_body`).
+    fn held_parts(self: &mut Self, f: u32, out: &mut Vector<u32>, depth: u32) {
+        let mut cs = Vector::<u32>::new();
+        self.conjuncts(f, &mut cs, 0);
+        let mut sub = Vector::<u32>::new();
+        for j in 0..cs.len() {
+            let c = cs[j];
+            if depth < 4 && self.tm.at(c).op == T_CALL && self.held_of(c) == NONE {
+                let b = self.def_body(c);
+                if b != NONE && b != c && self.tm.at(b).op == T_AND {
+                    sub.clear();
+                    self.held_parts(b, &mut sub, depth + 1);
+                    if self.any_held(&sub) {
+                        for q in 0..sub.len() {
+                            if !out.contains(&sub[q]) {
+                                out.push(sub[q]);
+                            }
+                        }
+                        continue;
+                    }
+                }
+            }
+            if !out.contains(&c) {
+                out.push(c);
+            }
+        }
+    }
+
+    // Whether a formula of `fs` is a held atom or a call whose definition is one (`held_of`).
+    fn any_held(self: &mut Self, fs: &Vector<u32>) bool {
+        for j in 0..fs.len() {
+            if self.held_of(fs[j]) != NONE {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    // The held atom formula `f` is, or names as the body of its definitions, `depth` 4 (`nheld(p, h)`); NONE
+    // for another formula.
+    fn held_of(self: &mut Self, f: u32) u32 {
+        let mut g = f;
+        for _k in 0..4 {
+            if self.held_p.contains_key(&g) {
+                return g;
+            }
+            if self.tm.at(g).op != T_CALL {
+                return NONE;
+            }
+            let b = self.def_body(g);
+            if b == NONE || b == g {
+                return NONE;
+            }
+            g = b;
+        }
+        return pick(self.held_p.contains_key(&g), g, NONE);
+    }
+
+    // `held_goal` for part `goal`, a held atom or a call whose definition is one (`held_of`), with the
+    // facts `extra` too.
+    fn held_kept(self: &mut Self, pc: &Vector<u32>, goal: u32, extra: &Vector<u32>) bool {
+        let mut hyps = extra.clone();
+        let mut g = goal;
+        for _k in 0..4 {
+            if self.held_p.contains_key(&g) {
+                break;
+            }
+            if self.tm.at(g).op != T_CALL {
+                return false;
+            }
+            let d = match_def(&self.def_of, &self.defs, g);
+            let b = self.def_body(g);
+            if d == NONE || b == NONE || b == g {
+                return false;
+            }
+            hyps.push(d);
+            g = b;
+        }
+        if !self.held_p.contains_key(&g) {
+            return false;
+        }
+        let mut ptrs = Vector::<u32>::new();
+        let w = unsafe &mut *self.tw1.get();
+        w.begin_one(self.tm.ts.len(), g);
+        let mut left = (LIN_MAX * 16) as usize;
+        for _s in 0..LIN_MAX * 16 {
+            let t = w.step(&mut left);
+            if t == NONE {
+                break;
+            }
+            if let Some(hp) = self.held_p.get(&t) {
+                let p = (*hp >> 32) as u32;
+                if !ptrs.contains(&p) {
+                    ptrs.push(p);
+                }
+                let f = match_def(&self.def_of, &self.defs, t);
+                if f != NONE && !hyps.contains(&f) {
+                    hyps.push(f);
+                    w.stack.push(f);
+                }
+                continue;
+            }
+            let x = self.tm.at(t);
+            if x.op == T_AND || x.op == T_OR || x.op == T_NOT {
+                w.push_ops(&self.tm, t);
+            } else if (x.op == T_EQ || x.op == T_NE) && (self.held_by_ptr.contains_key(&x.a) || self.held_by_ptr.contains_key(
+                &x.b,
+            )) {
+                if !ptrs.contains(&x.a) {
+                    ptrs.push(x.a);
+                }
+                if !ptrs.contains(&x.b) {
+                    ptrs.push(x.b);
+                }
+            }
+        }
+        self.kept_sizes(pc, g, &mut ptrs, &mut hyps);
+        self.ptr_facts(pc, &ptrs, &mut hyps);
+        // The sizes' and alignments' definitions of the atoms these name: an atom of a fact whose size is
+        // spelled apart from the goal's (`height_bytes(h + 1)`, `height_bytes(m.hs[i])`) is the goal's
+        // where their values are equal.
+        w.reset_epoch(self.tm.ts.len());
+        w.stack.extend_copy(&hyps);
+        left = (LIN_MAX * 16) as usize;
+        for _s in 0..LIN_MAX * 16 {
+            let t = w.step(&mut left);
+            if t == NONE {
+                break;
+            }
+            let x = self.tm.at(t);
+            if self.held_p.contains_key(&t) {
+                self.tm.operands(t, &mut w.ops);
+                for j in 1..w.ops.len() {
+                    if let Some(d) = self.def_of.get(&w.ops[j]) {
+                        let fd = self.defs[(*d) as usize];
+                        if !hyps.contains(&fd) {
+                            hyps.push(fd);
+                        }
+                    }
+                }
+            } else if x.op == T_AND || x.op == T_OR || x.op == T_NOT {
+                w.push_ops(&self.tm, t);
+            }
+        }
+        return self.capped(&hyps, goal);
+    }
+
+    // For held atom `g` (`held_kept`), into `hyps`: the path's equalities on its pointer (`m.nodes[i] == p`:
+    // a fact on `p` names it), whose other sides join `ptrs`, and the path's comparisons on the sequence
+    // elements its size names, and on those these name, two steps (`m.hs[i] == h + 1`: an atom of `p` of
+    // that size states it).
+    fn kept_sizes(self: &mut Self, pc: &Vector<u32>, g: u32, ptrs: &mut Vector<u32>, hyps: &mut Vector<u32>) {
+        let gp = (*self.held_p.get(&g).unwrap() >> 32) as u32;
+        let gx = self.tm.at(g);
+        let mut el = Vector::<u32>::new();
+        self.elems_in(self.tm.args[(gx.a + 1) as usize], &mut el, 3);
+        let mut parts = Vector::<u32>::new();
+        for j in 0..pc.len() {
+            self.conjuncts(pc[j], &mut parts, 0);
+        }
+        let mut got = Vector::<bool>::with_capacity(parts.len());
+        for q in 0..parts.len() {
+            let x = self.tm.at(parts[q]);
+            let alias = x.op == T_EQ && (x.a == gp || x.b == gp);
+            got.push(alias);
+            if alias {
+                let o = pick(x.a == gp, x.b, x.a);
+                if !ptrs.contains(&o) {
+                    ptrs.push(o);
+                }
+                if !hyps.contains(&parts[q]) {
+                    hyps.push(parts[q]);
+                }
+            }
+        }
+        let mut near = Vector::<u32>::new();
+        for _r in 0..2 {
+            if el.len() == 0 {
+                return;
+            }
+            let mut next = Vector::<u32>::new();
+            for q in 0..parts.len() {
+                let x = self.tm.at(parts[q]);
+                if got[q] || x.op != T_EQ && x.op != T_NE && x.op != T_LT && x.op != T_LE {
+                    continue;
+                }
+                near.clear();
+                self.elems_in(parts[q], &mut near, 2);
+                let mut hit = false;
+                for i in 0..near.len() {
+                    hit = hit || el.contains(&near[i]);
+                }
+                if hit {
+                    got.set(q, true);
+                    if !hyps.contains(&parts[q]) {
+                        hyps.push(parts[q]);
+                    }
+                    for i in 0..near.len() {
+                        if !el.contains(&near[i]) && !next.contains(&near[i]) {
+                            next.push(near[i]);
+                        }
+                    }
+                }
+            }
+            el = next;
+        }
+    }
+
+    // The sequence elements (`s[i]`) term `t` names, `depth` operand levels deep, into `out`.
+    fn elems_in(self: &Self, t: u32, out: &mut Vector<u32>, depth: u32) {
+        if self.sq_of(t) == SQ_AT {
+            if !out.contains(&t) {
+                out.push(t);
+            }
+            return;
+        }
+        if depth == 0 {
+            return;
+        }
+        let mut ops = Vector::<u32>::new();
+        self.tm.operands(t, &mut ops);
+        for j in 0..ops.len() {
+            self.elems_in(ops[j], out, depth - 1);
+        }
+    }
+
+    // The facts of path `pc` on pointers `ptrs` into `hyps` (`held_kept`): the claims on them, the facts that
+    // compare them or name their held atoms (`on_ptrs`), the blocks known apart from them (`ptr_apart`),
+    // and the instances of the path's closures at their elements (`elem_facts`).
+    fn ptr_facts(self: &mut Self, pc: &Vector<u32>, ptrs: &Vector<u32>, hyps: &mut Vector<u32>) {
+        for j in 0..pc.len() {
+            let cs = self.claims(pc[j]);
+            let mut q: usize = 0;
+            while q < cs.len() {
+                if ptrs.contains(&cs[q + 1]) && !hyps.contains(&cs[q]) {
+                    hyps.push(cs[q]);
+                }
+                q += 2;
+            }
+            if self.on_ptrs(pc[j], ptrs) && !hyps.contains(&pc[j]) {
+                hyps.push(pc[j]);
+            }
+        }
+        for j in 0..ptrs.len() {
+            if let Some(ds) = self.ptr_apart.get(&ptrs[j]) {
+                let dl = ds.clone();
+                for i in 0..dl.len() {
+                    if !hyps.contains(&dl[i]) {
+                        hyps.push(dl[i]);
+                    }
+                }
+            }
+        }
+        // After a call that frees blocks, the blocks it kept need the closures' instances (`elem_facts`).
+        let freed = self.al_free.contains(&true);
+        self.elem_facts(pc, ptrs, hyps, freed);
+    }
+
+    // Whether `goal` is a `forall` quantifier (or a conjunction of them) that a conjunct of `pc` states as
+    // another closure over the same range and body (`quant_same`).
+    fn quant_stated(self: &mut Self, pc: &Vector<u32>, goal: u32) bool {
+        let gx = self.tm.at(goal);
+        if gx.op == T_AND {
+            return self.quant_stated(pc, gx.a) && self.quant_stated(pc, gx.b);
+        }
+        let cg = switch self.qof.get(&goal) {
+            Some(c) => *c,
+            None => {
+                return false;
+            },
+        };
+        let mut parts = Vector::<u32>::new();
+        for j in 0..pc.len() {
+            self.conjuncts(pc[j], &mut parts, 0);
+        }
+        // The latest stated closures first: a fact stated for the goal (before a call whose frame it
+        // crosses) is among them.
+        let mut near = Vector::<u32>::new();
+        let mut nearq = Vector::<u32>::new();
+        let mut ext = Vector::<u32>::new();
+        for jr in 0..parts.len() {
+            let j = parts.len() - 1 - jr;
+            if parts[j] == goal {
+                return true;
+            }
+            if let Some(ch) = self.qof.get(&parts[j]) {
+                let ch = *ch;
+                if self.quant_same(cg, ch) {
+                    return true;
+                }
+                if near.len() < QIMP_MAX && self.quant_shape(cg, ch) {
+                    near.push(ch);
+                    nearq.push(parts[j]);
+                }
+                if ext.len() < QIMP_MAX && self.quant_top(cg, ch) {
+                    ext.push(ch);
+                }
+            }
+        }
+        // A stated closure of the goal's body over its range but the top element (a loop's invariant after
+        // the step, `0..i + 1` where the path states `0..i` and `i + 1` as the goal's top): the goal holds
+        // where the body does at the stated closure's top `hi` (within QIMP_STEPS), or `hi` is below the
+        // bottom (both ranges empty). An upper bound that wraps makes the goal's range empty.
+        let (w, sg) = (self.qclo[cg as usize].w, self.qclo[cg as usize].sg);
+        for j in 0..ext.len() {
+            let (lo, hg, hs) = (self.qclo[cg as usize].lo, self.qclo[cg as usize].hi, self.qclo[ext[j] as usize].hi);
+            let one = self.tm.int(Num::<B>::one(), w, sg);
+            let top = self.tm.arith(T_ADD, hs, one, w, sg);
+            let eq = self.tm.cmp(T_EQ, hg, top);
+            if hg == top || self.bool_stated(pc, eq, 0) {
+                let f = self.instance(goal, cg, hs);
+                let e = *self.qinst_e.get(&(goal as u64 << 32 | hs as u64)).unwrap();
+                let mut pc1 = pc.clone();
+                pc1.push(f);
+                if self.holds_within(&pc1, self.tm.or(self.tm.cmp(T_LT, hs, lo), e), QIMP_STEPS) {
+                    return true;
+                }
+            }
+        }
+        // A stated closure of the goal's range whose body implies the goal's at a new unknown, under the
+        // path (`hi` for `n + 2` where the path states it): one instance, within QIMP_STEPS. The bodies are
+        // formulas at the new unknown under its range alone, as `quant_same` evaluates them. Each closure
+        // first with no quantifier instances (`no_inst`), within QIMP_FIRST: one that implies the goal's
+        // body at once does not wait for another's full attempt, whose instances may walk many definitions.
+        if near.len() == 0 {
+            return false;
+        }
+        let k = self.tm.var(w, sg);
+        let mut pr = Vector::<u32>::new();
+        pr.push(self.quant_range(cg, k));
+        let eg = self.body_at(cg, k, &pr);
+        for pass in 0..2 {
+            for j in 0..near.len() {
+                // Its instance (`instance`): with the claims a call took apart from its own (`inst_taken`).
+                let eh = self.instance(nearq[j], near[j], k);
+                let mut pc1 = pc.clone();
+                pc1.push(pr[0]);
+                pc1.push(eh);
+                let ni = replace(&mut self.no_inst, pass == 0);
+                let ok = self.holds_within(&pc1, eg, pick(pass == 0, QIMP_FIRST, QIMP_STEPS));
+                self.no_inst = ni;
+                if ok {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    // Whether `forall` closures `a` and `b` range over one range: one bound terms, both universal.
+    const fn quant_shape(self: &Self, a: u32, b: u32) bool {
+        let (ca, cb) = (&self.qclo[a as usize], &self.qclo[b as usize]);
+        let qa = (unsafe &*ca.cb).quants[ca.qi as usize];
+        let qb = (unsafe &*cb.cb).quants[cb.qi as usize];
+        return ca.lo == cb.lo && ca.hi == cb.hi && ca.w == cb.w && ca.sg == cb.sg && (qa.flags & ir::QF_EXISTS) == 0 && (qb.flags & ir::QF_EXISTS) == 0 && (qa.flags & ir::QF_INCLUSIVE) == (qb.flags & ir::QF_INCLUSIVE);
+    }
+
+    // Whether `forall` closure `b` is closure `a` over a range of another top: one bottom, both universal and
+    // exclusive, one body at a new unknown.
+    fn quant_top(self: &mut Self, a: u32, b: u32) bool {
+        let (ca, cb) = (&self.qclo[a as usize], &self.qclo[b as usize]);
+        let qa = (unsafe &*ca.cb).quants[ca.qi as usize];
+        let qb = (unsafe &*cb.cb).quants[cb.qi as usize];
+        if ca.lo != cb.lo || ca.hi == cb.hi || ca.w != cb.w || ca.sg != cb.sg || ((qa.flags | qb.flags) & (ir::QF_EXISTS | ir::QF_INCLUSIVE)) != 0 {
+            return false;
+        }
+        let (w, sg) = (ca.w, ca.sg);
+        let k = self.tm.var(w, sg);
+        let none = Vector::<u32>::new();
+        return self.body_at(a, k, &none) == self.body_at(b, k, &none);
+    }
+
+    // Closure `ci`'s body at `k` under `pc`, as a formula only (`quiet`).
+    fn body_at(self: &mut Self, ci: u32, k: u32, pc: &Vector<u32>) u32 {
+        let q = replace(&mut self.quiet, true);
+        let e = self.quant_body(ci, k, pc);
+        self.quiet = q;
+        return e;
+    }
+
+    // Whether every block `forall` closure `b` claims is one closure `a` claims: one range, and at a new
+    // unknown each claim of `b`'s body (`claims_at`) a claim of `a`'s on one pointer, of one kind, whose
+    // guard holds where the bodies and `b`'s guard do (one formula, `quant_same`, for one).
+    fn claims_cover(self: &mut Self, a: u32, b: u32) bool {
+        let key = a as u64 << 32 | b as u64;
+        if let Some(v) = self.qcover.get(&key) {
+            return *v;
+        }
+        let mut ok = self.quant_same(a, b);
+        if !ok && self.quant_shape(a, b) {
+            let (w, sg) = (self.qclo[a as usize].w, self.qclo[a as usize].sg);
+            let k = self.tm.var(w, sg);
+            let mut pr = Vector::<u32>::new();
+            pr.push(self.quant_range(a, k));
+            let ea = self.body_at(a, k, &pr);
+            let eb = self.body_at(b, k, &pr);
+            // Each closure's atoms are of the version it was reached at.
+            let mut ca = Vector::<u32>::new();
+            let mut cb = Vector::<u32>::new();
+            let ov0 = replace(&mut self.ov, self.qclo[a as usize].ov);
+            self.claims_at(ea, 0, &mut ca);
+            self.ov = self.qclo[b as usize].ov;
+            self.claims_at(eb, 0, &mut cb);
+            self.ov = ov0;
+            // Where `b` claims a block (its guard), `a` claims it too: its guard follows from the bodies.
+            ok = cb.len() != 0;
+            let mut need = self.tm.boolean(true);
+            let mut j: usize = 0;
+            while ok && j < cb.len() {
+                let (pb, kb) = (*self.held_p.get(&cb[j]).unwrap() >> 32, *self.held_k.get(&cb[j]).unwrap());
+                let mut found = false;
+                let mut i: usize = 0;
+                while !found && i < ca.len() {
+                    found = *self.held_p.get(&ca[i]).unwrap() >> 32 == pb && *self.held_k.get(&ca[i]).unwrap() == kb;
+                    if found {
+                        let g = self.tm.or(self.tm.not(cb[j + 1]), ca[i + 1]);
+                        need = self.tm.and(need, g);
+                    }
+                    i += 3;
+                }
+                ok = found;
+                j += 3;
+            }
+            if ok && !self.tm.is_true(need) {
+                let mut hyps = pr.clone();
+                hyps.push(ea);
+                hyps.push(eb);
+                self.add_defs(need, &mut hyps);
+                ok = self.capped_at(&hyps, need, COVER_STEPS);
+            }
+        }
+        self.qcover.insert(key, ok);
+        return ok;
+    }
+
+    // Whether `forall` closures `a` and `b` are one formula: one range, and one body at a new unknown.
+    fn quant_same(self: &mut Self, a: u32, b: u32) bool {
+        let key = a as u64 << 32 | b as u64;
+        if let Some(v) = self.qsame.get(&key) {
+            return *v;
+        }
+        let (ca, cb) = (&self.qclo[a as usize], &self.qclo[b as usize]);
+        let qa = (unsafe &*ca.cb).quants[ca.qi as usize];
+        let qb = (unsafe &*cb.cb).quants[cb.qi as usize];
+        let same_shape = ca.lo == cb.lo && ca.hi == cb.hi && ca.w == cb.w && ca.sg == cb.sg && (qa.flags & ir::QF_EXISTS) == 0 && (qb.flags & ir::QF_EXISTS) == 0 && (qa.flags & ir::QF_INCLUSIVE) == (qb.flags & ir::QF_INCLUSIVE);
+        let mut same = false;
+        if same_shape {
+            let (w, sg) = (ca.w, ca.sg);
+            let k = self.tm.var(w, sg);
+            let mut pc1 = Vector::<u32>::new();
+            pc1.push(self.quant_range(a, k));
+            let ea = self.body_at(a, k, &pc1);
+            let eb = self.body_at(b, k, &pc1);
+            same = ea == eb;
+        }
+        self.qsame.insert(key, same);
+        return same;
+    }
+
+    // Path `pc` indexed for `stated_in` and `bool_stated_in`: the parts `stated` reads, in its order and
+    // within its bounds, and the equalities of booleans among the facts' conjuncts.
+    fn stated_ix(self: &Self, pc: &Vector<u32>) StatedIx {
+        let mut ix = StatedIx { parts: Map::<u32, bool>::new(), eqs: Map::<u32, Vector<u32>>::new() };
+        let mut stack = Vector::<u64>::new();
+        let mut cs = Vector::<u32>::new();
+        for j in 0..pc.len() {
+            stack.push(NONE as u64 << 32 | pc[j] as u64);
+            for _s in 0..STATED_PARTS {
+                if stack.len() == 0 {
+                    break;
+                }
+                let e = stack.pop().unwrap();
+                let (call, t) = ((e >> 32) as u32, e as u32);
+                ix.parts.insert(t, true);
+                let x = self.tm.at(t);
+                if x.op == T_AND {
+                    stack.push(call as u64 << 32 | x.b as u64);
+                    stack.push(call as u64 << 32 | x.a as u64);
+                } else if x.op == T_EQ && call != NONE && (x.a == call || x.b == call) {
+                    stack.push(NONE as u64 << 32 | pick(x.a == call, x.b, x.a) as u64);
+                } else if call == NONE {
+                    if let Some(d) = self.def_of.get(&t) {
+                        stack.push(t as u64 << 32 | self.defs[(*d) as usize] as u64);
+                    }
+                }
+            }
+            cs.clear();
+            self.conjuncts(pc[j], &mut cs, 0);
+            for q in 0..cs.len() {
+                let e = self.tm.at(cs[q]);
+                if e.op != T_EQ || !self.tm.is_bool(e.a) {
+                    continue;
+                }
+                for w in 0usize..2 {
+                    let (side, other) = pick(w == 0, (e.a, e.b), (e.b, e.a));
+                    if !ix.eqs.contains_key(&side) {
+                        ix.eqs.insert(side, Vector::<u32>::new());
+                    }
+                    ix.eqs.get_mut(&side).unwrap().push(other);
+                }
+            }
+        }
+        return ix;
+    }
+
+    // `bool_stated` on path index `ix` (`stated_ix`).
+    fn bool_stated_in(self: &mut Self, ix: &StatedIx, c: u32, depth: u32) bool {
+        if ix.parts.contains_key(&c) {
+            return true;
+        }
+        if depth >= BOOL_STATED {
+            return false;
+        }
+        let cx = self.tm.at(c);
+        if cx.op == T_AND {
+            return self.bool_stated_in(ix, cx.a, depth) && self.bool_stated_in(ix, cx.b, depth);
+        }
+        // `o == c` with `o` stated, or `o == !c` with `!o` stated.
+        let nc = self.tm.not(c);
+        let mut alts = Vector::<u32>::new();
+        if let Some(os) = ix.eqs.get(&c) {
+            alts.extend_copy(os);
+        }
+        if let Some(os) = ix.eqs.get(&nc) {
+            for q in 0..os.len() {
+                alts.push(self.tm.not(os[q]));
+            }
+        }
+        for j in 0..alts.len() {
+            if alts[j] != c && self.bool_stated_in(ix, alts[j], depth + 1) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     // Whether path `pc` states `c`: as a fact or a part of one, or as the equal of a value it states
     // (`r == c` and `r`, a call's result its `ensures` defines), BOOL_STATED equalities down.
     fn bool_stated(self: &mut Self, pc: &Vector<u32>, c: u32, depth: u32) bool {
@@ -5399,34 +9280,41 @@ extend<const B: usize> Prover<B> {
 
     fn names_in_term(self: &Self, t: u32, spec_only: bool) bool {
         let mut eqs = Map::<u32, bool>::new();
+        // The arrays whose views the equalities compare: a read of their member reads an element.
+        let mut arrs = Map::<u32, bool>::new();
         if !spec_only {
             for q in 0..self.seqeqs.len() / 3 {
                 eqs.insert(self.seqeqs[3 * q], true);
+                for j in 1usize..3 {
+                    let a = self.view_arr(self.seqeqs[3 * q + j]);
+                    if a != NONE {
+                        arrs.insert(a, true);
+                    }
+                }
             }
         }
-        let mut seen = Map::<u32, bool>::new();
-        let mut stack = Vector::<u32>::new();
-        let mut ops = Vector::<u32>::new();
-        stack.push(t);
+        let w = unsafe &mut *self.tw1.get();
+        w.begin_one(self.tm.ts.len(), t);
+        let mut left = (LIN_MAX * 16) as usize;
         for _s in 0..LIN_MAX * 16 {
-            if stack.len() == 0 {
+            let x = w.step(&mut left);
+            if x == NONE {
                 return false;
             }
-            let x = stack.pop().unwrap();
-            if seen.contains_key(&x) {
-                continue;
-            }
-            seen.insert(x, true);
             if spec_only && self.tm.at(x).w == W_OTHER && self.spec_leaves.contains_key(&x) {
                 return true;
             }
-            if !spec_only && (eqs.contains_key(&x) || self.sq_of(x) == SQ_AT) {
-                return true;
+            if !spec_only {
+                let xk = self.sq_of(x);
+                if eqs.contains_key(&x) || xk == SQ_AT || xk == SQ_DHAS || xk == SQ_DGET {
+                    return true;
+                }
+                let xt = self.tm.at(x);
+                if xt.op == T_SEL && arrs.contains_key(&xt.a) {
+                    return true;
+                }
             }
-            self.tm.operands(x, &mut ops);
-            for j in 0..ops.len() {
-                stack.push(ops[j]);
-            }
+            w.push_ops(&self.tm, x);
         }
         return false;
     }
@@ -5477,7 +9365,34 @@ extend<const B: usize> Prover<B> {
                 r = self.tm.cmp(T_EQ, a, b);
                 if let Some(ws) = self.seqw.get(&t) {
                     let ws0 = *ws;
-                    self.seq_ext(r, a, b, (ws0 >> 1) as u16, (ws0 & 1) != 0);
+                    let et = switch self.seqt.get(&t) {
+                        Some(v) => *v,
+                        None => TYPE_NONE as u64,
+                    };
+                    self.seq_ext(
+                        r,
+                        a,
+                        b,
+                        (ws0 >> 1) as u16,
+                        (ws0 & 1) != 0,
+                        (et >> 32) as ModuleId,
+                        (et & 0xFFFFFFFFu64) as TypeId,
+                    );
+                }
+                if let Some(ws) = self.dictw.get(&t) {
+                    let d = *ws;
+                    let kk = *self.dictk.get(&t).unwrap();
+                    self.dict_ext(
+                        (kk >> 32) as ModuleId,
+                        (kk & 0xFFFFFFFFu64) as TypeId,
+                        r,
+                        a,
+                        b,
+                        (d >> 18) as u16,
+                        (d & 0x20000) != 0,
+                        (d >> 1 & 0xFFFF) as u16,
+                        (d & 1) != 0,
+                    );
                 }
             }
         } else if x.op == T_AND || x.op == T_OR {
@@ -5531,10 +9446,163 @@ extend<const B: usize> Prover<B> {
         return r;
     }
 
-    fn holds_at(self: &mut Self, pc0: &Vector<u32>, goal: u32) bool {
+    // Seed direct sequence length/element/field facts for reads in `goal` on sequences that `pc`
+    // directly equates to constructed sequence terms (`push`, `upd`, `sub`, `cat`, `fill`, `empty`).
+    fn goal_seq_facts(self: &mut Self, pc: &Vector<u32>, goal: u32, out: &mut Vector<u32>) {
+        let mut seq_eq = Map::<u32, u32>::new();
+        let mut parts = Vector::<u32>::new();
+        for j in 0..pc.len() {
+            parts.clear();
+            self.conjuncts(pc[j], &mut parts, 0);
+            for q in 0..parts.len() {
+                let e = self.tm.at(parts[q]);
+                if e.op != T_EQ {
+                    continue;
+                }
+                let ka = self.sq_of(e.a);
+                let kb = self.sq_of(e.b);
+                let ca = ka == SQ_PUSH || ka == SQ_UPD || ka == SQ_SUB || ka == SQ_CAT || ka == SQ_VIEWA || ka == SQ_FILL || ka == SQ_EMPTY;
+                let cb = kb == SQ_PUSH || kb == SQ_UPD || kb == SQ_SUB || kb == SQ_CAT || kb == SQ_VIEWA || kb == SQ_FILL || kb == SQ_EMPTY;
+                if cb && !ca {
+                    seq_eq.insert(e.a, e.b);
+                } else if ca && !cb {
+                    seq_eq.insert(e.b, e.a);
+                }
+            }
+        }
+        if seq_eq.len() == 0 {
+            return;
+        }
+        let mut seen = Set::<u32>::new();
+        let mut stack = Vector::<u32>::new();
+        let mut ops = Vector::<u32>::new();
+        stack.push(goal);
+        for _s in 0..LIN_MAX * 16 {
+            if stack.len() == 0 || out.len() >= 32 {
+                break;
+            }
+            let t = stack.pop().unwrap();
+            if seen.contains(&t) {
+                continue;
+            }
+            seen.insert(t);
+            let x = self.tm.at(t);
+            let k = self.sq_of(t);
+            if k == SQ_LEN {
+                let s = self.tm.args[x.a as usize];
+                if let Some(s2p) = seq_eq.get(&s) {
+                    let s2 = *s2p;
+                    let raw = self.sq1(SQ_LEN, s2, W_NAT, false);
+                    let v = self.seq_len(s2);
+                    if v != raw {
+                        let eq = self.tm.cmp(T_EQ, t, v);
+                        if !out.contains(&eq) {
+                            out.push(eq);
+                        }
+                        if let Some(d) = self.def_of.get(&v) {
+                            let df = self.defs[(*d) as usize];
+                            if !out.contains(&df) {
+                                out.push(df);
+                            }
+                        }
+                    }
+                }
+            } else if k == SQ_AT {
+                let s = self.tm.args[x.a as usize];
+                if let Some(s2p) = seq_eq.get(&s) {
+                    let s2 = *s2p;
+                    let i = self.tm.args[(x.a + 1) as usize];
+                    let raw = self.sq2(SQ_AT, s2, i, x.w, x.sg);
+                    let v = self.seq_at(s2, i, x.w, x.sg);
+                    if v != raw {
+                        let eq = self.tm.cmp(T_EQ, t, v);
+                        if !out.contains(&eq) {
+                            out.push(eq);
+                        }
+                        if let Some(d) = self.def_of.get(&v) {
+                            let df = self.defs[(*d) as usize];
+                            if !out.contains(&df) {
+                                out.push(df);
+                            }
+                        }
+                    }
+                }
+            } else if x.op == T_SEL && self.sq_of(x.a) == SQ_AT {
+                let ax = self.tm.at(x.a);
+                let s = self.tm.args[ax.a as usize];
+                if let Some(s2p) = seq_eq.get(&s) {
+                    let s2 = *s2p;
+                    let k2 = self.sq_of(s2);
+                    let elem = if k2 == SQ_PUSH {
+                        self.tm.args[(self.tm.at(s2).a + 1) as usize]
+                    } else if k2 == SQ_UPD {
+                        self.tm.args[(self.tm.at(s2).a + 2) as usize]
+                    } else {
+                        NONE
+                    };
+                    if elem != NONE {
+                        let raw = self.tm.make(
+                            Term::<B> { k: Num::<B>::zero(), a: elem, b: x.b, op: T_SEL, w: x.w, sg: x.sg },
+                        );
+                        let v = self.sel(elem, x.b, x.w, x.sg);
+                        if v != raw {
+                            let eq = self.tm.cmp(T_EQ, raw, v);
+                            if !out.contains(&eq) {
+                                out.push(eq);
+                            }
+                        }
+                    }
+                }
+            }
+            self.tm.operands(t, &mut ops);
+            for j in 0..ops.len() {
+                stack.push(ops[j]);
+            }
+        }
+    }
+
+    fn holds_at(self: &mut Self, pc_in: &Vector<u32>, goal: u32) bool {
         self.parts = 0;
+        self.sv.want.clear();
+        self.sv.want_via.clear();
+        let mut pc_ext = Vector::<u32>::new();
+        let pc0 = if !self.inv_goal && pc_in.len() != 0 {
+            self.goal_seq_facts(pc_in, goal, &mut pc_ext);
+            if pc_ext.len() != 0 {
+                let mut full = pc_in.clone();
+                full.extend_copy(&pc_ext);
+                pc_ext = full;
+                &pc_ext
+            } else {
+                pc_in
+            }
+        } else {
+            pc_in
+        };
         if self.seqwit.len() != 0 {
             self.goal_witnesses(goal);
+        }
+        let mut all_parts = Vector::<u32>::new();
+        let mut have_parts = false;
+        // A goal that names no struct invariant: first without the path's invariants, whose quantifiers
+        // and definitions only add cases to it, within NOINV_STEPS.
+        if !self.inv_goal && !self.noinv && self.inv_terms.len() != 0 && !self.names_inv(goal) {
+            self.pc_conjuncts(pc0, &mut all_parts, &mut have_parts);
+            let mut few = Vector::<u32>::with_capacity(all_parts.len());
+            for q in 0..all_parts.len() {
+                if !self.names_inv(all_parts[q]) {
+                    few.push(all_parts[q]);
+                }
+            }
+            if few.len() < all_parts.len() {
+                self.noinv = true;
+                let ok = self.holds_in_at(&few, goal, NOINV_STEPS);
+                self.noinv = false;
+                self.parts = 0;
+                if ok {
+                    return true;
+                }
+            }
         }
         // A struct's invariant (`inv_need`): each conjunct of its definition alone, as a bound needs none
         // of the cases the others add (a block's claim beside the fields' ranges).
@@ -5567,21 +9635,14 @@ extend<const B: usize> Prover<B> {
         // A struct's invariant (`inv_need`): first without the path's equalities of sequences, whose
         // extensionality only adds cases to it (a view's facts beside the struct's fields).
         if (self.inv_goal || self.names_inv(goal)) && self.seqeqs.len() != 0 && !self.names_seq_eq(goal, 0) {
-            let mut few = Vector::<u32>::with_capacity(pc0.len());
-            let mut parts = Vector::<u32>::new();
-            let mut dropped = false;
-            for j in 0..pc0.len() {
-                parts.clear();
-                self.conjuncts(pc0[j], &mut parts, 0);
-                for q in 0..parts.len() {
-                    if self.names_seq_eq(parts[q], 0) {
-                        dropped = true;
-                    } else {
-                        few.push(parts[q]);
-                    }
+            self.pc_conjuncts(pc0, &mut all_parts, &mut have_parts);
+            let mut few = Vector::<u32>::with_capacity(all_parts.len());
+            for q in 0..all_parts.len() {
+                if !self.names_seq_eq(all_parts[q], 0) {
+                    few.push(all_parts[q]);
                 }
             }
-            if dropped && self.holds_in_at(&few, goal, NOSEQ_STEPS) {
+            if few.len() < all_parts.len() && self.holds_in_at(&few, goal, NOSEQ_STEPS) {
                 return true;
             }
             self.parts = 0;
@@ -5590,15 +9651,12 @@ extend<const B: usize> Prover<B> {
         // `e == u` give `s == t ++ u`): with those alone, within SEQ_CONG_STEPS, before the stages that
         // read the elements.
         if self.names_seq_eq(goal, 0) && pc0.len() != 0 {
+            self.pc_conjuncts(pc0, &mut all_parts, &mut have_parts);
             let mut eqs = Vector::<u32>::new();
-            let mut parts = Vector::<u32>::new();
-            for j in 0..pc0.len() {
-                parts.clear();
-                self.conjuncts(pc0[j], &mut parts, 0);
-                for q in 0..parts.len() {
-                    if self.tm.at(parts[q]).op == T_EQ && self.names_seq_eq(parts[q], 0) && !eqs.contains(&parts[q]) {
-                        eqs.push(parts[q]);
-                    }
+            for q in 0..all_parts.len() {
+                let p = all_parts[q];
+                if self.tm.at(p).op == T_EQ && self.names_seq_eq(p, 0) && !eqs.contains(&p) {
+                    eqs.push(p);
                 }
             }
             if eqs.len() != 0 && self.capped_at(&eqs, goal, SEQ_CONG_STEPS) {
@@ -5616,7 +9674,7 @@ extend<const B: usize> Prover<B> {
             // Then with the path's bounds on its unknowns (an index range).
             if !ok {
                 self.parts = 0;
-                let near = self.near_atoms(goal, pc0);
+                let near = self.near_atoms(goal, pc0, false);
                 if near.len() != 0 && !within(pc0, &near) {
                     self.sv.limit = lim.min(self.sv.steps.saturating_add(SEQ_NEAR_STEPS));
                     ok = self.holds_in(&near, goal);
@@ -5627,28 +9685,6 @@ extend<const B: usize> Prover<B> {
             if ok {
                 return true;
             }
-        }
-        // An equality of sequences: first without the path's struct invariants, whose bounds and bytes
-        // only add cases to it.
-        if !self.inv_goal && self.names_seq_eq(goal, 0) && !self.names_inv(goal) {
-            let mut few = Vector::<u32>::with_capacity(pc0.len());
-            let mut parts = Vector::<u32>::new();
-            let mut dropped = false;
-            for j in 0..pc0.len() {
-                parts.clear();
-                self.conjuncts(pc0[j], &mut parts, 0);
-                for q in 0..parts.len() {
-                    if self.names_inv(parts[q]) {
-                        dropped = true;
-                    } else {
-                        few.push(parts[q]);
-                    }
-                }
-            }
-            if dropped && self.holds_in_at(&few, goal, NOINV_STEPS) {
-                return true;
-            }
-            self.parts = 0;
         }
         // A goal of several parts that name a predicate the path states of other operands
         // (`owns(p, n, 8)` beside `owns(p, m * 72, 8)`): the equality of the two, proved once, for every
@@ -5668,8 +9704,57 @@ extend<const B: usize> Prover<B> {
                 self.parts = 0;
             }
         }
+        // A goal that reads an element of a side of an equality of sequences: that equality's elements
+        // first (`seq_stage`), before the stages that only add cases to it.
+        let seq_first = self.seqeqs.len() != 0 && self.steps + self.sv.steps <= self.budget && self.reads_seq_side(goal);
+        if seq_first {
+            if self.seq_stage(pc0, goal) {
+                return true;
+            }
+            self.parts = 0;
+        }
+        self.sv.want.clear();
+        self.sv.want_via.clear();
         if self.holds_in(pc0, goal) {
             return true;
+        }
+        // A pointer at an address equal to the address of `q` is `q` (`ptr_addr`), for the pointers at
+        // computed addresses and the addresses the goal names.
+        let inj = self.ptr_pairs(pc0, goal);
+        if inj.len() != 0 {
+            let mut pc2 = pc0.clone();
+            for j in 0..inj.len() / 2 {
+                if self.steps + self.sv.steps > self.budget {
+                    break;
+                }
+                if self.holds_in(pc0, inj[2 * j]) {
+                    pc2.push(inj[2 * j + 1]);
+                }
+            }
+            if pc2.len() != pc0.len() && self.holds_in(&pc2, goal) {
+                return true;
+            }
+        }
+        // Element reads of sequences the checks equated with terms of sequence functions: the reads of
+        // those terms, with their facts (`seq_at`), which congruence gives the first reads.
+        if self.sv.want.len() != 0 && self.steps + self.sv.steps <= self.budget {
+            let mut pc1 = pc0.clone();
+            for _r in 0..WANT_ROUNDS {
+                if self.sv.want.len() == 0 || self.steps + self.sv.steps > self.budget {
+                    break;
+                }
+                let w = replace(&mut self.sv.want, Vector::<u64>::new());
+                let via = replace(&mut self.sv.want_via, Vector::<u32>::new());
+                let n0 = pc1.len();
+                self.expand_want(&w, &via, &mut pc1);
+                self.parts = 0;
+                if pc1.len() == n0 {
+                    break;
+                }
+                if self.holds_staged(&pc1, goal) {
+                    return true;
+                }
+            }
         }
         // A block a removal took was held before it: the facts of the versions before, where two blocks
         // the body held apart are distinct.
@@ -5697,28 +9782,160 @@ extend<const B: usize> Prover<B> {
                 }
             }
         }
-        // A goal over sequences the stages did not prove: the path's bounds on its unknowns, the
-        // definitions of its terms and the elements' equalities of the equalities of sequences that share
-        // an unknown with it (`instantiate`).
-        if self.seqeqs.len() != 0 && self.steps + self.sv.steps <= self.budget && self.names_seq(goal) {
-            let mut seqf = Vector::<u32>::new();
-            for j in 0..pc0.len() {
-                if self.names_seq(pc0[j]) {
-                    seqf.push(pc0[j]);
+        // A goal over sequences the stages did not prove (`seq_stage`), where it was not tried first.
+        if !seq_first && self.seqeqs.len() != 0 && self.steps + self.sv.steps <= self.budget && self.names_seq(goal) && self.seq_stage(
+            pc0,
+            goal,
+        ) {
+            return true;
+        }
+        // Unconditional conjuncts of large multi-path boolean definitions (`qvalue_big`, e.g. a struct
+        // invariant with >8 paths) stated in `pc0`: surface them for quantifier instantiation as a last resort.
+        if !self.inv_goal && self.inv_split == 0 && !self.in_cong && !self.qvalue_big.is_empty() && self.steps + self.sv.steps <= self.budget {
+            self.pc_conjuncts(pc0, &mut all_parts, &mut have_parts);
+            let mut extra = Vector::<u32>::new();
+            for q in 0..all_parts.len() {
+                if let Some(qv) = self.qvalue_big.get(&all_parts[q]) {
+                    if !pc0.contains(qv) && !extra.contains(qv) {
+                        extra.push(*qv);
+                    }
                 }
             }
-            let mut few = self.near_atoms(goal, pc0);
-            let near = self.cone(goal, &seqf);
-            for j in 0..near.len() {
-                if !few.contains(&near[j]) {
-                    few.push(near[j]);
+            if extra.len() != 0 {
+                let mut pc1 = pc0.clone();
+                pc1.extend_copy(&extra);
+                self.parts = 0;
+                if self.holds_in(&pc1, goal) {
+                    return true;
                 }
             }
-            self.add_defs(goal, &mut few);
-            self.seq_inst = true;
-            let _ = self.instantiate(goal, &mut few, QI_TRIG);
-            self.seq_inst = false;
-            return self.capped_at(&few, goal, SEQ_STEPS);
+        }
+        return false;
+    }
+
+    // Every top-level conjunct of `pc`, populated once into `out`.
+    fn pc_conjuncts(self: &Self, pc: &Vector<u32>, out: &mut Vector<u32>, done: &mut bool) {
+        if *done {
+            return;
+        }
+        *done = true;
+        let mut parts = Vector::<u32>::new();
+        for j in 0..pc.len() {
+            parts.clear();
+            self.conjuncts(pc[j], &mut parts, 0);
+            out.extend_copy(&parts);
+        }
+    }
+
+    // Expand `Solver::want` congruence reads into `out`.
+    fn expand_want(self: &mut Self, w: &Vector<u64>, via: &Vector<u32>, out: &mut Vector<u32>) {
+        for j in 0..w.len() {
+            let (t, s2) = ((w[j] >> 32) as u32, (w[j] & 0xFFFFFFFFu64) as u32);
+            let x = self.tm.at(t);
+            if x.op == T_SEL && via[j] != NONE {
+                // A member of an array whose view the class equates with sequence `s2`: that one's
+                // element, inside the view.
+                let vx = self.tm.at(via[j]);
+                let n = self.tm.args[(vx.a + 1) as usize];
+                let k = self.key_int(x.b);
+                if k == NONE {
+                    continue;
+                }
+                let e = self.seq_at(s2, k, x.w, x.sg);
+                let z = self.tm.int(Num::<B>::zero(), W_INT, true);
+                let inr = self.tm.and(self.tm.cmp(T_LE, z, k), self.tm.cmp(T_LT, k, n));
+                let g = self.tm.and(self.tm.cmp(T_EQ, via[j], s2), inr);
+                out.push(self.imp(g, self.tm.cmp(T_EQ, t, e)));
+                if let Some(d) = self.def_of.get(&e) {
+                    out.push(self.defs[(*d) as usize]);
+                }
+                continue;
+            }
+            if x.op == T_SEL {
+                // A member of an aggregate or an update the class holds.
+                let raw = self.tm.make(Term::<B> { k: Num::<B>::zero(), a: s2, b: x.b, op: T_SEL, w: x.w, sg: x.sg });
+                let v = self.sel(s2, x.b, x.w, x.sg);
+                if v != raw {
+                    out.push(self.tm.cmp(T_EQ, raw, v));
+                }
+                if let Some(d) = self.def_of.get(&v) {
+                    out.push(self.defs[(*d) as usize]);
+                }
+                continue;
+            }
+            let op = self.sq_of(s2);
+            if op != SQ_PUSH && op != SQ_UPD && op != SQ_SUB && op != SQ_CAT && op != SQ_VIEWA && op != SQ_FILL && op != SQ_EMPTY {
+                continue;
+            }
+            if self.sq_of(t) == SQ_LEN {
+                // The length of that term.
+                let raw = self.sq1(SQ_LEN, s2, W_NAT, false);
+                let v = self.seq_len(s2);
+                if v != raw {
+                    out.push(self.tm.cmp(T_EQ, raw, v));
+                }
+                if let Some(d) = self.def_of.get(&v) {
+                    out.push(self.defs[(*d) as usize]);
+                }
+                continue;
+            }
+            let i = self.tm.args[(x.a + 1) as usize];
+            let raw = self.sq2(SQ_AT, s2, i, x.w, x.sg);
+            let v = self.seq_at(s2, i, x.w, x.sg);
+            if v != raw {
+                out.push(self.tm.cmp(T_EQ, raw, v));
+            }
+            if let Some(d) = self.def_of.get(&v) {
+                out.push(self.defs[(*d) as usize]);
+            }
+        }
+    }
+
+    // Goal `goal` under the path's bounds on its unknowns, the definitions of its terms and the elements'
+    // equalities of the equalities of sequences that share an unknown with it (`instantiate`), within
+    // SEQ_STEPS.
+    fn seq_stage(self: &mut Self, pc0: &Vector<u32>, goal: u32) bool {
+        let mut seqf = Vector::<u32>::new();
+        for j in 0..pc0.len() {
+            if self.names_seq(pc0[j]) {
+                seqf.push(pc0[j]);
+            }
+        }
+        let mut few = self.near_atoms(goal, pc0, false);
+        let near = self.cone(goal, &seqf);
+        for j in 0..near.len() {
+            if !few.contains(&near[j]) {
+                few.push(near[j]);
+            }
+        }
+        self.add_defs(goal, &mut few);
+        self.seq_inst = true;
+        let _ = self.instantiate(goal, &mut few, QI_TRIG);
+        self.seq_inst = false;
+        return self.capped_at(&few, goal, SEQ_STEPS);
+    }
+
+    // Whether term `t` reads an element of a side of an equality of sequences: its proof needs that
+    // equality's element at the index (`seq_stage`).
+    fn reads_seq_side(self: &Self, t: u32) bool {
+        let mut sides = Map::<u32, bool>::new();
+        for q in 0..self.seqeqs.len() / 3 {
+            sides.insert(self.seqeqs[3 * q + 1], true);
+            sides.insert(self.seqeqs[3 * q + 2], true);
+        }
+        let w = unsafe &mut *self.tw1.get();
+        w.begin_one(self.tm.ts.len(), t);
+        let mut left = (LIN_MAX * 16) as usize;
+        for _s in 0..LIN_MAX * 16 {
+            let x = w.step(&mut left);
+            if x == NONE {
+                return false;
+            }
+            let xk = self.sq_of(x);
+            if xk == SQ_AT && sides.contains_key(&self.tm.args[self.tm.at(x).a as usize]) {
+                return true;
+            }
+            w.push_ops(&self.tm, x);
         }
         return false;
     }
@@ -5778,27 +9995,41 @@ extend<const B: usize> Prover<B> {
         let mut stated = Vector::<u32>::new();
         let mut all_parts = Vector::<u32>::new();
         let mut parts = Vector::<u32>::new();
-        // The applications a fact states, also inside its disjunctions (`r == null || owns(r, 4096, 16)`):
-        // the formulas' operands, OP_TERMS * 4 terms at most per fact.
-        let mut fstack = Vector::<u32>::new();
+        // The applications a fact states, also inside its disjunctions (`r == null || owns(r, 4096, 16)`),
+        // marked (`stated_in`): the formulas' operands, OP_TERMS * 4 terms at most per fact, each with
+        // whether a disjunction or a negation holds it.
+        let mut stated_in = Vector::<bool>::new();
+        let mut fseen = Map::<u64, bool>::new();
+        let mut fstack = Vector::<u64>::new();
         let mut fops = Vector::<u32>::new();
         for j in 0..pc.len() {
             parts.clear();
             self.conjuncts(pc[j], &mut parts, 0);
             for q in 0..parts.len() {
                 fstack.clear();
-                fstack.push(parts[q]);
+                fstack.push(parts[q] as u64 << 1);
                 for _k in 0..OP_TERMS * 4 {
                     if fstack.len() == 0 {
                         break;
                     }
-                    let t = fstack.pop().unwrap();
+                    let e = fstack.pop().unwrap();
+                    if fseen.contains_key(&e) {
+                        continue;
+                    }
+                    fseen.insert(e, true);
+                    let t = (e >> 1) as u32;
                     let x = self.tm.at(t);
                     if x.op == T_CALL && x.w == W_BOOL {
-                        push_uniq(&mut stated, t);
+                        if !stated.contains(&t) {
+                            stated.push(t);
+                            stated_in.push((e & 1) != 0);
+                        }
                     } else if x.op == T_AND || x.op == T_OR || x.op == T_NOT {
+                        let inner = e & 1 | pick(x.op == T_AND, 0u64, 1u64);
                         self.tm.operands(t, &mut fops);
-                        fstack.extend_copy(&fops);
+                        for o in 0..fops.len() {
+                            fstack.push(fops[o] as u64 << 1 | inner);
+                        }
                     }
                 }
             }
@@ -5807,15 +10038,34 @@ extend<const B: usize> Prover<B> {
         if stated.len() == 0 {
             return out;
         }
+        // The goal's applications, each with whether a disjunction or a negation of the goal holds it: only
+        // such an application meets one a fact's disjunction states (the goal's case against the fact's).
         let mut calls = Vector::<u32>::new();
+        let mut calls_in = Vector::<bool>::new();
+        let mut seen = Map::<u64, bool>::new();
+        let mut stack = Vector::<u64>::new();
         let mut ops = Vector::<u32>::new();
-        let mut w = TermWalk::one(goal, OP_TERMS * 4);
-        while w.step() {
-            let x = self.tm.at(w.cur);
+        stack.push(goal as u64 << 1);
+        for _k in 0..OP_TERMS * 4 {
+            if stack.len() == 0 {
+                break;
+            }
+            let e = stack.pop().unwrap();
+            if seen.contains_key(&e) {
+                continue;
+            }
+            seen.insert(e, true);
+            let t = (e >> 1) as u32;
+            let x = self.tm.at(t);
             if x.op == T_CALL && x.w == W_BOOL {
-                calls.push(w.cur);
+                calls.push(t);
+                calls_in.push((e & 1) != 0);
             } else {
-                w.push_ops(&self.tm);
+                let inner = e & 1 | pick(x.op == T_OR || x.op == T_NOT, 1u64, 0u64);
+                self.tm.operands(t, &mut ops);
+                for o in 0..ops.len() {
+                    stack.push(ops[o] as u64 << 1 | inner);
+                }
             }
         }
         // Each equality of operands once: two calls of one pair of operands share it.
@@ -5823,13 +10073,15 @@ extend<const B: usize> Prover<B> {
         let mut tried: u32 = 0;
         let mut xa = Vector::<u32>::new();
         let mut xb = Vector::<u32>::new();
+        let mut keys = Vector::<u32>::new();
+        let mut sel = Vector::<u32>::new();
         for i in 0..calls.len() {
             if stated.contains(&calls[i]) {
                 continue;
             }
             for j in 0..stated.len() {
                 let (a, b) = (self.tm.at(calls[i]), self.tm.at(stated[j]));
-                if a.k != b.k || tried >= CONG_PAIRS {
+                if a.k != b.k || tried >= CONG_PAIRS || stated_in[j] && !calls_in[i] {
                     continue;
                 }
                 self.tm.operands(calls[i], &mut xa);
@@ -5854,7 +10106,7 @@ extend<const B: usize> Prover<B> {
                 if !proved.contains_key(&e) {
                     // First the facts that name either operand or one of their operands that is no constant
                     // (`c` of `64 << c` against `4096`): the path's others only add cases.
-                    let mut keys = Vector::<u32>::new();
+                    keys.clear();
                     for side in 0..2 {
                         let o = pick(side == 0, xa[diff as usize], xb[diff as usize]);
                         keys.push(o);
@@ -5866,11 +10118,14 @@ extend<const B: usize> Prover<B> {
                             }
                         }
                     }
-                    let mut sel = Vector::<u32>::new();
+                    sel.clear();
                     for q in 0..all_parts.len() {
                         let mut named = false;
                         for k in 0..keys.len() {
-                            named = named || self.mentions(all_parts[q], keys[k]);
+                            if self.mentions(all_parts[q], keys[k]) {
+                                named = true;
+                                break;
+                            }
                         }
                         if named {
                             sel.push(all_parts[q]);
@@ -5897,28 +10152,20 @@ extend<const B: usize> Prover<B> {
     // The witness of each equality of sequences goal `goal` names joins the equality's definition
     // (`seq_ext`): only an equality to prove needs one.
     fn goal_witnesses(self: &mut Self, goal: u32) {
-        let mut seen = Map::<u32, bool>::new();
-        let mut stack = Vector::<u32>::new();
-        let mut ops = Vector::<u32>::new();
-        stack.push(goal);
+        let w = unsafe &mut *self.tw1.get();
+        w.begin_one(self.tm.ts.len(), goal);
+        let mut left = (LIN_MAX * 16) as usize;
         for _s in 0..LIN_MAX * 16 {
-            if stack.len() == 0 {
+            let x = w.step(&mut left);
+            if x == NONE {
                 return;
             }
-            let x = stack.pop().unwrap();
-            if seen.contains_key(&x) {
-                continue;
-            }
-            seen.insert(x, true);
             if let Some(f) = self.seqwit.get(&x) {
-                let w = *f;
+                let wf = *f;
                 let _ = self.seqwit.remove(&x);
-                self.anchor(x, w);
+                self.anchor(x, wf);
             }
-            self.tm.operands(x, &mut ops);
-            for j in 0..ops.len() {
-                stack.push(ops[j]);
-            }
+            w.push_ops(&self.tm, x);
         }
     }
 
@@ -5936,6 +10183,15 @@ extend<const B: usize> Prover<B> {
         return ok;
     }
 
+    // Whether `a` and `b` are one `Eq::equiv` call (`eqv`) with its two arguments swapped.
+    fn eqv_pair(self: &Self, a: u32, b: u32) bool {
+        if !self.eqv.contains_key(&a) || !self.eqv.contains_key(&b) {
+            return false;
+        }
+        let (x, y) = (self.tm.at(a), self.tm.at(b));
+        return x.op == T_CALL && y.op == T_CALL && x.k == y.k && x.b == 2 && y.b == 2 && self.tm.args[x.a as usize] == self.tm.args[(y.a + 1) as usize] && self.tm.args[(x.a + 1) as usize] == self.tm.args[y.a as usize];
+    }
+
     fn holds_in(self: &mut Self, pc0: &Vector<u32>, goal: u32) bool {
         // A goal the path states, whole or as a part of a conjunction it states, holds; so does a
         // `forall` over a range its constant bounds leave empty, and the negation of such an `exists`.
@@ -5945,9 +10201,13 @@ extend<const B: usize> Prover<B> {
         ) {
             return true;
         }
-        // A conjunction holds where each part does: each is proved alone, with the facts it names.
+        // A conjunction holds where each part does: each is proved alone, with the facts it names. Of
+        // `equiv(a, b) && equiv(b, a)` one part: each `Eq` conformance proves `equiv_sym`.
         let g = self.tm.at(goal);
         if g.op == T_AND {
+            if self.eqv_pair(g.a, g.b) {
+                return self.holds_in(pc0, g.a) || self.holds_in(pc0, g.b);
+            }
             return self.holds_in(pc0, g.a) && self.holds_in(pc0, g.b);
         }
         // `x || (y && z)` holds where `x || y` and `x || z` do: a conjunction a path merge put under a
@@ -6078,14 +10338,29 @@ extend<const B: usize> Prover<B> {
         // The path's bounds that name an unknown of the goal, with the definitions of the terms with
         // unknowns they name: a bound (`i < 10`, a length's) proves most range goals, and the large
         // facts beside it only add cases. Not for an equality, which bounds rarely decide.
+        let mut n_near: usize = 0;
         if g.op != T_EQ && pc0.len() > 2 {
-            let mut near = self.near_atoms(goal, pc0);
+            let mut near = self.near_atoms(goal, pc0, false);
+            n_near = near.len();
             if near.len() != 0 && !within(pc0, &near) {
                 if self.defs.len() != 0 {
                     let t = self.tm.boolean(true);
                     self.add_defs_of(t, &mut near, DEFS_OPEN);
                 }
                 if self.capped(&near, goal) {
+                    return true;
+                }
+            }
+        }
+        // Then with the bounds by cases of which the path decides a case, within OWN_STEPS.
+        if g.op != T_EQ && pc0.len() > 2 {
+            let mut cases = self.near_atoms(goal, pc0, true);
+            if cases.len() > n_near && !within(pc0, &cases) {
+                if self.defs.len() != 0 {
+                    let t = self.tm.boolean(true);
+                    self.add_defs_of(t, &mut cases, DEFS_OPEN);
+                }
+                if self.capped_at(&cases, goal, OWN_STEPS) {
                     return true;
                 }
             }
@@ -6097,14 +10372,31 @@ extend<const B: usize> Prover<B> {
             self.add_defs(goal, &mut withdefs);
         }
         let more = withdefs.len() > pc0.len();
-        // An equality of scalars a chain of equalities proves (`a == b`, `b + 1 == c`): the path's
-        // equalities of scalars, with the definitions of the terms they and the goal name, alone; the
-        // path's other facts only add cases.
         if more {
             // First the path's facts alone: a composition of facts (`a == b`, `b == c`) needs no
             // unfolding, and the definitions only add cases.
             if self.capped(pc0, goal) {
                 return true;
+            }
+            // During the invariant-free stage (`noinv`, already capped at NOINV_STEPS), expand
+            // congruence reads (`sv.want`) before falling through to quantifiers or full `pc0`.
+            if self.noinv && self.sv.want.len() != 0 {
+                let mut pc1 = pc0.clone();
+                for _r in 0..WANT_ROUNDS {
+                    if self.sv.want.len() == 0 || self.steps + self.sv.steps > self.budget {
+                        break;
+                    }
+                    let w = replace(&mut self.sv.want, Vector::<u64>::new());
+                    let via = replace(&mut self.sv.want_via, Vector::<u32>::new());
+                    let n0 = pc1.len();
+                    self.expand_want(&w, &via, &mut pc1);
+                    if pc1.len() == n0 {
+                        break;
+                    }
+                    if self.capped(&pc1, goal) {
+                        return true;
+                    }
+                }
             }
             // Then the definitions of the calls the formulas name, without those of the calls the
             // definitions name: a step of a recursion needs the one level, and the levels below only
@@ -6166,6 +10458,9 @@ extend<const B: usize> Prover<B> {
                 let mut first = Vector::<u32>::new();
                 first.extend_copy(pc0);
                 if self.instantiate(goal, &mut first, QI_TRIG) {
+                    if self.capped_at(&first, goal, STAGE_STEPS / 4) {
+                        return true;
+                    }
                     let mut near = first.clone();
                     self.add_defs_of(goal, &mut near, DEFS_NEAR);
                     if self.sv.implies(&self.tm, &near, goal, false) {
@@ -6181,10 +10476,8 @@ extend<const B: usize> Prover<B> {
             }
             // The facts that share an unknown with the goal, with the instances at its terms, first: the
             // others only add case splits.
-            let mut inst0 = Vector::<u32>::new();
-            inst0.extend_copy(pc0);
-            self.add_defs(goal, &mut inst0);
-            let _ = self.instantiate(goal, &mut inst0, QI_TRIG);
+            let mut inst0 = pc.clone();
+            let more0 = self.instantiate(goal, &mut inst0, QI_TRIG);
             let c0 = self.cone(goal, &inst0);
             if c0.len() < inst0.len() && self.sv.implies(&self.tm, &c0, goal, false) {
                 return true;
@@ -6192,25 +10485,49 @@ extend<const B: usize> Prover<B> {
             if self.sv.implies(&self.tm, pc, goal, false) {
                 return true;
             }
+            let mut inst0_done = false;
+            if more0 {
+                let sm = self.sv.model.clone();
+                let sv = self.sv.mval.clone();
+                let s0 = self.sv.steps;
+                if self.capped_at(&inst0, goal, STAGE_STEPS * 2) {
+                    return true;
+                }
+                inst0_done = self.sv.steps - s0 < STAGE_STEPS * 2;
+                self.sv.model = sm;
+                self.sv.mval = sv;
+            }
             // The terms the model of that check puts in range, before every integer term.
             if self.model_instances(goal, pc0) {
                 return true;
             }
+            let mut inst1 = Vector::<u32>::new();
+            let mut more1 = false;
+            let mut has1 = false;
             for bits in 0..2 {
                 for wide in 0..2 {
-                    let mut inst = Vector::<u32>::new();
-                    inst.extend_copy(pc0);
-                    self.add_defs(goal, &mut inst);
-                    let more = self.instantiate(goal, &mut inst, pick(wide == 1, QI_WIDE, QI_TRIG));
+                    if bits == 0 && wide == 0 && inst0_done {
+                        continue;
+                    }
+                    let (inst, more_w) = if wide == 0 {
+                        (&inst0, more0)
+                    } else {
+                        if !has1 {
+                            inst1 = pc.clone();
+                            more1 = self.instantiate(goal, &mut inst1, QI_WIDE);
+                            has1 = true;
+                        }
+                        (&inst1, more1)
+                    };
                     // The facts that share an unknown with the goal first: fewer case splits (the first
                     // set's were tried before).
-                    if (more || wide == 0) && (bits == 1 || wide == 1) {
-                        let c = self.cone(goal, &inst);
+                    if (more_w || wide == 0) && (bits == 1 || wide == 1) {
+                        let c = self.cone(goal, inst);
                         if c.len() < inst.len() && self.sv.implies(&self.tm, &c, goal, bits == 1) {
                             return true;
                         }
                     }
-                    if more && self.sv.implies(&self.tm, &inst, goal, bits == 1) {
+                    if more_w && self.sv.implies(&self.tm, inst, goal, bits == 1) {
                         return true;
                     }
                 }
@@ -6560,8 +10877,13 @@ extend<const B: usize> Prover<B> {
         return false;
     }
 
-    fn near_atoms(self: &Self, goal: u32, hyps: &Vector<u32>) Vector<u32> {
+    // The bounds and the equalities of integers among the facts `hyps` (also in the definitions of the
+    // predicates they state) that name an unknown of `goal`; with `cases`, also such a bound by cases
+    // (`n + (if p { 1 } else { 0 }) <= m`, spelled as a disjunction) of which the facts decide a case, with
+    // the literals that decide it.
+    fn near_atoms(self: &Self, goal: u32, hyps: &Vector<u32>, cases: bool) Vector<u32> {
         let mut out = Vector::<u32>::new();
+        let mut ors = Vector::<u32>::new();
         let nt = self.tm.ts.len();
         let w1 = unsafe &mut *self.tw1.get();
         w1.begin_one(nt, goal);
@@ -6618,7 +10940,7 @@ extend<const B: usize> Prover<B> {
                 let int_eq = y.op == T_EQ && x.op != T_NOT && (exact_w(self.tm.ref_at(y.a).w) || self.member_of(y.a) && self.member_of(
                     y.b,
                 ));
-                if y.op != T_LT && y.op != T_LE && !int_eq || out.contains(&t) {
+                if y.op != T_LT && y.op != T_LE && !int_eq && (!cases || x.op != T_OR) || out.contains(&t) {
                     continue;
                 }
                 w2.begin_one(nt, t);
@@ -6639,10 +10961,119 @@ extend<const B: usize> Prover<B> {
                     }
                 }
                 if hit {
-                    out.push(t);
+                    if x.op == T_OR {
+                        ors.push(t);
+                    } else {
+                        out.push(t);
+                    }
                 }
             }
             stack.clear();
+        }
+        if ors.len() == 0 {
+            return out;
+        }
+        // A bound by cases where the facts state or deny an atom of it, with those literals.
+        let mut lits = Map::<u32, u32>::new();
+        for j in 0..hyps.len() {
+            stack.push(hyps[j]);
+            for _s in 0..LIN_MAX * 16 {
+                if stack.len() == 0 {
+                    break;
+                }
+                let t = stack.pop().unwrap();
+                let x = self.tm.at(t);
+                if x.op == T_AND {
+                    stack.push(x.b);
+                    stack.push(x.a);
+                } else if x.op == T_NOT {
+                    lits.insert(x.a, t);
+                } else if x.op != T_OR {
+                    lits.insert(t, t);
+                }
+            }
+            stack.clear();
+        }
+        let mut atoms = Map::<u32, bool>::new();
+        for j in 0..ors.len() {
+            atoms.clear();
+            stack.push(ors[j]);
+            for _s in 0..LIN_MAX * 16 {
+                if stack.len() == 0 {
+                    break;
+                }
+                let t = stack.pop().unwrap();
+                let x = self.tm.at(t);
+                if x.op == T_OR || x.op == T_AND {
+                    stack.push(x.b);
+                    stack.push(x.a);
+                } else if x.op == T_NOT {
+                    stack.push(x.a);
+                } else {
+                    atoms.insert(t, true);
+                }
+            }
+            stack.clear();
+            let mut decided = false;
+            for (a, _v) in atoms.iter() {
+                if let Some(l) = lits.get(a) {
+                    decided = true;
+                    if !out.contains(l) {
+                        out.push(*l);
+                    }
+                }
+            }
+            if decided {
+                out.push(ors[j]);
+            }
+        }
+        return out;
+    }
+
+    // Per pointer `ptr_at(a)` in goal `t` and address `addr(q)` in `t` or facts `pc` (the latest first): the
+    // pair `a == addr(q)` and `ptr_at(a) == q`, the second of which congruence gives from the first and
+    // `ptr_at(addr(q)) == q`. At most PTR_PAIRS pairs.
+    fn ptr_pairs(self: &mut Self, pc: &Vector<u32>, t: u32) Vector<u32> {
+        let mut ats = Vector::<u32>::new();
+        let mut adrs = Vector::<u32>::new();
+        let w = unsafe &mut *self.tw1.get();
+        w.begin_one(self.tm.ts.len(), t);
+        let (k17, k18) = (u64_val::<B>(skey_mix(17, 0)), u64_val::<B>(skey_mix(18, 0)));
+        let mut next = pc.len();
+        let mut left = (LIN_MAX * 16) as usize;
+        for _s in 0..LIN_MAX * 16 {
+            let u = w.step(&mut left);
+            if u == NONE {
+                if left == 0 || next == 0 || ats.len() == 0 {
+                    break;
+                }
+                next -= 1;
+                w.stack.push(pc[next]);
+                continue;
+            }
+            let x = self.tm.at(u);
+            if x.op == T_CALL && x.b == 1 && x.k == k17 && next == pc.len() {
+                // A pointer at a computed address in the goal: `ptr_at(addr(q))` is `q` already (`ptr_addr`).
+                let ax = self.tm.at(self.tm.args[x.a as usize]);
+                if ax.op != T_CALL || ax.b != 1 || ax.k != k18 {
+                    ats.push(u);
+                }
+            } else if x.op == T_CALL && x.b == 1 && x.k == k18 {
+                adrs.push(u);
+            }
+            w.push_ops(&self.tm, u);
+        }
+        let mut out = Vector::<u32>::new();
+        for i in 0..ats.len() {
+            let a = self.tm.args[self.tm.at(ats[i]).a as usize];
+            for j in 0..adrs.len() {
+                let q = self.tm.args[self.tm.at(adrs[j]).a as usize];
+                if out.len() >= 2 * PTR_PAIRS || q == ats[i] || a == adrs[j] || self.tm.at(a).w != self.tm.at(adrs[j]).w {
+                    continue;
+                }
+                out.push(self.tm.cmp(T_EQ, a, adrs[j]));
+                out.push(self.tm.cmp(T_EQ, ats[i], q));
+            }
         }
         return out;
     }
@@ -6731,13 +11162,17 @@ extend<const B: usize> Prover<B> {
 
     // Append to `hyps` the instances of the quantifiers under `goal` and `hyps` (design rule 2: no
     // matching, one bounded round over the ground terms): a `forall` the facts state, or an `exists` the
-    // goal states, over the terms of its binding's type: the witnesses of the other quantifiers, and with
+    // goal states, over the terms of its binding's type: the terms its triggers match and the witnesses
+    // that name a value (of a `forall` denied, an `exists` stated), and with
     // `mode` QI_WIDE the integer terms under the goal, then under the facts, and with QI_MODEL those the
     // model of the last failed check (`Solver::model`) puts in the quantifier's range, one term per
     // value: an instance outside the range, or at a value another instance has, holds in that model too;
     // at most QUANT_TERMS each. Rounds for the quantifiers the instances name, at most QUANT_ROUNDS.
     // Whether any instance was added.
     fn instantiate(self: &mut Self, goal: u32, hyps: &mut Vector<u32>, mode: u8) bool {
+        if self.no_inst {
+            return false;
+        }
         let wide = mode != QI_TRIG;
         let mut mv = Map::<u32, Num<B>>::new();
         if mode == QI_MODEL {
@@ -6750,6 +11185,8 @@ extend<const B: usize> Prover<B> {
         let mut ops = Vector::<u32>::new();
         let mut extra = Vector::<u32>::new();
         for _r in 0..QUANT_ROUNDS {
+            let sure = self.sure_atoms(goal, hyps);
+            let idle = self.idle_witnesses(&sure);
             // The quantifiers by polarity (1: stated, 2: denied), and the integer terms, the goal's first.
             let mut pol = Map::<u32, u8>::new();
             let mut seen = Map::<u32, bool>::new();
@@ -6770,32 +11207,41 @@ extend<const B: usize> Prover<B> {
                     let e = stack.pop().unwrap();
                     let t = (e >> 2) as u32;
                     let p = (e & 3) as u8;
+                    let was_seen = seen.contains_key(&t);
                     if p != 0 {
                         let old = switch pol.get(&t) {
                             Some(x) => *x,
                             None => 0u8,
                         };
-                        if (old | p) == old && seen.contains_key(&t) {
+                        if (old | p) == old && was_seen {
                             continue;
                         }
                         pol.insert(t, old | p);
-                    } else if seen.contains_key(&t) {
+                    } else if was_seen {
                         continue;
                     }
-                    let first = !seen.contains_key(&t);
-                    seen.insert(t, true);
+                    let first = !was_seen;
                     if first {
+                        seen.insert(t, true);
                         reach.push(t);
                     }
                     if first && wide && self.tm.is_int(t) && ints.len() < QUANT_TERMS * 8 {
                         ints.push(t);
                     }
-                    // A call whose value names a quantifier states it with the call's polarity, and its
-                    // definition joins the facts.
-                    if first {
-                        if let Some(v) = self.qvalue.get(&t) {
+                    // A call whose value names a quantifier states it with the call's polarity (each time
+                    // the walk reaches it with more), and its definition joins the facts; so does one
+                    // whose value is another call (`exact`).
+                    if p != 0 || first {
+                        let qv = if let Some(v) = self.qvalue.get(&t) {
+                            *v
+                        } else if let Some(v) = self.exact.get(&t) {
+                            pick(self.tm.is_bool(*v), *v, NONE)
+                        } else {
+                            NONE
+                        };
+                        if qv != NONE {
                             if let Some(i) = self.def_of.get(&t) {
-                                stack.push((*v) as u64 << 2 | p as u64);
+                                stack.push(qv as u64 << 2 | p as u64);
                                 let d = self.defs[(*i) as usize];
                                 if !hyps.contains(&d) && !extra.contains(&d) {
                                     extra.push(d);
@@ -6804,8 +11250,12 @@ extend<const B: usize> Prover<B> {
                         }
                     }
                     let x = self.tm.at(t);
-                    // A witness's fact names its quantifier: no statement of it.
+                    // A witness's fact names its quantifier: no statement of it. The witness of a `forall`
+                    // every model states, or of an `exists` none does, is any value: no instance at it.
                     let sk = self.qdef.contains_key(&t);
+                    if sk && self.idle_witness(t, &sure) {
+                        continue;
+                    }
                     self.tm.operands(t, &mut ops);
                     for j in 0..ops.len() {
                         let cp = if sk || p == 0 {
@@ -6837,19 +11287,47 @@ extend<const B: usize> Prover<B> {
                 if !stated {
                     continue;
                 }
+                // An array view's element is read as the array's member (`seq_at`): its index.
+                let xa = self.view_arr(x);
+                let ya = self.view_arr(y);
                 for r in 0..reach.len() {
                     let t = reach[r];
-                    if self.sq_of(t) != SQ_AT {
+                    let tx = self.tm.at(t);
+                    if tx.op == T_SEL && tx.a != NONE && (tx.a == xa || tx.a == ya) {
+                        let kx = self.tm.at(tx.b);
+                        let i = pick(kx.op == T_CAST, kx.a, tx.b);
+                        let ax = self.seq_at(x, i, tx.w, tx.sg);
+                        let ay = self.seq_at(y, i, tx.w, tx.sg);
+                        let eq = self.tm.cmp(T_EQ, ax, ay);
+                        let f = self.imp(e, eq);
+                        if !self.tm.is_true(f) && !hyps.contains(&f) && !sfacts.contains(&f) {
+                            sfacts.push(f);
+                            seqadd = true;
+                        }
                         continue;
                     }
-                    let tx = self.tm.at(t);
+                    let tk = self.sq_of(t);
+                    if tk != SQ_AT && tk != SQ_DHAS && tk != SQ_DGET {
+                        continue;
+                    }
                     let sq = self.tm.args[tx.a as usize];
                     if sq != x && sq != y {
                         continue;
                     }
                     let i = self.tm.args[(tx.a + 1) as usize];
-                    let ax = self.seq_at(x, i, tx.w, tx.sg);
-                    let ay = self.seq_at(y, i, tx.w, tx.sg);
+                    let kk = if let Some(v) = self.dictk.get(&e) {
+                        *v
+                    } else {
+                        TYPE_NONE as u64
+                    };
+                    let (km, kt) = ((kk >> 32) as ModuleId, (kk & 0xFFFFFFFFu64) as TypeId);
+                    let (ax, ay) = if tk == SQ_DHAS {
+                        (self.dict_has(km, kt, x, i), self.dict_has(km, kt, y, i))
+                    } else if tk == SQ_DGET {
+                        (self.dict_get(km, kt, x, i, tx.w, tx.sg), self.dict_get(km, kt, y, i, tx.w, tx.sg))
+                    } else {
+                        (self.seq_at(x, i, tx.w, tx.sg), self.seq_at(y, i, tx.w, tx.sg))
+                    };
                     let eq = self.tm.cmp(T_EQ, ax, ay);
                     let f = self.imp(e, eq);
                     if !self.tm.is_true(f) && !hyps.contains(&f) && !sfacts.contains(&f) {
@@ -6889,15 +11367,16 @@ extend<const B: usize> Prover<B> {
             }
             for j in 0..qs.len() {
                 let q = qs[j];
-                done.insert(q, true);
                 let ci = *self.qof.get(&q).unwrap();
                 let c = &self.qclo[ci as usize];
                 let (w, sg, own) = (c.w, c.sg, c.k);
                 let ex = ((unsafe &*c.cb).quants[c.qi as usize].flags & ir::QF_EXISTS) != 0;
                 let p = *pol.get(&q).unwrap();
+                // A quantifier only denied so far: a later round may state it.
                 if (p & pick(ex, 2u8, 1u8)) == 0 {
                     continue;
                 }
+                done.insert(q, true);
                 // The terms a trigger matches in the formulas, or with `wide` every integer term.
                 let mut cands = Vector::<u32>::new();
                 if wide {
@@ -6918,8 +11397,16 @@ extend<const B: usize> Prover<B> {
                 }
                 let mut n: usize = 0;
                 let mut vals = Vector::<Num<B>>::new();
-                let lo_v = self.model_value(&mv, self.qclo[ci as usize].lo);
-                let hi_v = self.model_value(&mv, self.qclo[ci as usize].hi);
+                let lo_v: Option<Num<B>> = if mode == QI_MODEL {
+                    self.model_value(&mv, self.qclo[ci as usize].lo)
+                } else {
+                    None
+                };
+                let hi_v: Option<Num<B>> = if mode == QI_MODEL {
+                    self.model_value(&mv, self.qclo[ci as usize].hi)
+                } else {
+                    None
+                };
                 let incl = ((unsafe &*self.qclo[ci as usize].cb).quants[self.qclo[ci as usize].qi as usize].flags & ir::QF_INCLUSIVE) != 0;
                 for x in 0..cands.len() {
                     let mut t = cands[x];
@@ -6946,11 +11433,31 @@ extend<const B: usize> Prover<B> {
                         }
                         t = self.tm.int(tt.k, w, sg);
                     }
+                    // An `int` sum of a term of the binding's type and a constant (an index, `sq_index`) is
+                    // that type's sum: `p + 1` for `p as int + 1`.
+                    if tt.op != T_INT && exact_w(tt.w) && !exact_w(w) && w > W_BOOL {
+                        let (base, c) = self.tm.off_split(t, tt.w, tt.sg);
+                        if base != t && base != NONE && self.tm.at(base).w == w && self.tm.at(base).sg == sg {
+                            let neg = c.is_negative();
+                            let k = self.tm.int(pick(neg, Num::<B>::zero() - c, c), w, sg);
+                            t = self.tm.arith(pick(neg, T_SUB, T_ADD), base, k, w, sg);
+                        }
+                    }
                     // Any integer term stands for an `int` binding, and for a `nat` one where it is at least 0
                     // (`k as int` is `k`'s own term).
                     let tt2 = self.tm.at(t);
                     let other = tt2.w != w || tt2.sg != sg;
                     if other && (!exact_w(w) || tt2.w <= W_BOOL) || t == own || n >= QUANT_TERMS {
+                        continue;
+                    }
+                    let mut at_idle = false;
+                    for j in 0..idle.len() {
+                        if self.mentions(t, idle[j]) {
+                            at_idle = true;
+                            break;
+                        }
+                    }
+                    if at_idle {
                         continue;
                     }
                     n += 1;
@@ -6961,6 +11468,7 @@ extend<const B: usize> Prover<B> {
                     }
                     if !self.tm.is_true(f) && !hyps.contains(&f) {
                         hyps.push(f);
+                        self.ueq_into(f, hyps);
                         added = true;
                     }
                 }
@@ -6970,6 +11478,86 @@ extend<const B: usize> Prover<B> {
             }
         }
         return added;
+    }
+
+    // The formulas every model of `hyps` and the negation of `goal` decides: through conjunctions of the
+    // facts, disjunctions of the goal and the values of spec calls, true (1) or false (2).
+    fn sure_atoms(self: &Self, goal: u32, hyps: &Vector<u32>) Map<u32, u8> {
+        let mut out = Map::<u32, u8>::new();
+        let mut stack = Vector::<u64>::new();
+        stack.push(goal as u64 << 1);
+        for j in 0..hyps.len() {
+            stack.push(hyps[j] as u64 << 1 | 1);
+        }
+        for _s in 0..LIN_MAX * 16 {
+            if stack.len() == 0 {
+                break;
+            }
+            let e = stack.pop().unwrap();
+            let (t, v) = ((e >> 1) as u32, (e & 1) != 0);
+            if out.contains_key(&t) {
+                continue;
+            }
+            out.insert(t, pick(v, 1u8, 2u8));
+            let qv = if let Some(q) = self.qvalue.get(&t) {
+                *q
+            } else if let Some(q) = self.exact.get(&t) {
+                pick(self.tm.is_bool(*q), *q, NONE)
+            } else {
+                NONE
+            };
+            if qv != NONE {
+                stack.push(qv as u64 << 1 | v as u64);
+            }
+            let x = self.tm.at(t);
+            if x.op == T_NOT {
+                stack.push(x.a as u64 << 1 | pick(v, 0u64, 1u64));
+            } else if x.op == pick(v, T_AND, T_OR) {
+                stack.push(x.a as u64 << 1 | v as u64);
+                stack.push(x.b as u64 << 1 | v as u64);
+            }
+        }
+        return out;
+    }
+
+    // The witnesses of the quantifiers `sure` (`sure_atoms`) decides as a `forall` that holds or an
+    // `exists` that fails: any value, no term an instance needs.
+    fn idle_witnesses(self: &Self, sure: &Map<u32, u8>) Vector<u32> {
+        let mut out = Vector::<u32>::new();
+        for (q, v) in sure.iter() {
+            if let Some(ci) = self.qof.get(q) {
+                let c = &self.qclo[(*ci) as usize];
+                let ex = ((unsafe &*c.cb).quants[c.qi as usize].flags & ir::QF_EXISTS) != 0;
+                if *v == pick(ex, 2u8, 1u8) && c.k != NONE {
+                    out.push(c.k);
+                }
+            }
+        }
+        return out;
+    }
+
+    // Whether witness fact `f` (`quantifier`) is of a `forall` every model states, or an `exists` none
+    // does (`sure_atoms`): its witness is then any value.
+    fn idle_witness(self: &Self, f: u32, sure: &Map<u32, u8>) bool {
+        let x = self.tm.at(f);
+        if x.op != T_OR {
+            return false;
+        }
+        for q in [x.a, x.b] {
+            let y = self.tm.at(q);
+            let (atom, want) = if y.op == T_NOT {
+                (y.a, 2u8)
+            } else {
+                (q, 1u8)
+            };
+            if self.qof.contains_key(&atom) {
+                return switch sure.get(&atom) {
+                    Some(v) => *v == want,
+                    None => false,
+                };
+            }
+        }
+        return false;
     }
 
     // The instances at the terms the model of each failed check puts in range (QI_MODEL), first that of
@@ -7056,10 +11644,10 @@ extend<const B: usize> Prover<B> {
         }
         let gx = self.tm.at(g);
         let ux = self.tm.at(u);
-        if *work > MATCH_WORK || gx.op != ux.op || gx.w != ux.w || gx.sg != ux.sg || gx.k != ux.k || !self.mentions(
-            g,
-            k,
-        ) {
+        if *work > MATCH_WORK || gx.op != ux.op || gx.w != ux.w || gx.sg != ux.sg || gx.k != ux.k && !self.same_base(
+            gx,
+            ux,
+        ) || !self.mentions(g, k) {
             return false;
         }
         let mut go = Vector::<u32>::new();
@@ -7077,6 +11665,16 @@ extend<const B: usize> Prover<B> {
         return true;
     }
 
+    // Whether calls `gx` and `ux` are one function's at two memory epochs or ownership versions (`key_base`).
+    fn same_base(self: &Self, gx: Term<B>, ux: Term<B>) bool {
+        if gx.op != T_CALL {
+            return false;
+        }
+        let gb = self.key_base.get(&gx.k.limb(0));
+        let ub = self.key_base.get(&ux.k.limb(0));
+        return gb.is_some() && ub.is_some() && *gb.unwrap() == *ub.unwrap();
+    }
+
     // Whether term `t` holds `k` (operands are older terms than the terms they make, so a term older
     // than `k` holds none), within MATCH_WORK subterms; past them, true.
     fn mentions(self: &Self, t: u32, k: u32) bool {
@@ -7086,45 +11684,196 @@ extend<const B: usize> Prover<B> {
         if t < k {
             return false;
         }
-        let mut stack = Vector::<u32>::new();
-        let mut seen = Map::<u32, bool>::new();
-        let mut ops = Vector::<u32>::new();
-        stack.push(t);
+        let w = unsafe &mut *self.tw2.get();
+        w.begin_one(self.tm.ts.len(), t);
+        let mut left = MATCH_WORK as usize;
         for _s in 0..MATCH_WORK {
-            if stack.len() == 0 {
-                return false;
+            let u = w.step(&mut left);
+            if u == NONE {
+                return w.stack.len() != 0;
             }
-            let u = stack.pop().unwrap();
             if u == k {
                 return true;
             }
-            if u < k || seen.contains_key(&u) {
+            if u < k {
                 continue;
             }
-            seen.insert(u, true);
-            self.tm.operands(u, &mut ops);
-            stack.extend_copy(&ops);
+            w.push_ops(&self.tm, u);
         }
-        return true;
+        return w.stack.len() != 0;
     }
 
     // The instance of quantifier `q` (closure `ci`) at term `t`: `!q || !(lo <= t < hi) || E(t)` for
     // `forall`, `q || !(lo <= t < hi) || !E(t)` for `exists`.
     fn instance(self: &mut Self, q: u32, ci: u32, t: u32) u32 {
         let key = q as u64 << 32 | t as u64;
+        let f = self.instance_x(q, ci, t, key);
+        if !self.asm_src.contains_key(&ci) {
+            return f;
+        }
+        let r = self.inst_taken(q, ci, t, key);
+        return self.tm.and(f, r);
+    }
+
+    // The claims of the instance of `forall` `q` (closure `ci`, which the entry assumes) at `t` apart from
+    // the atoms the REMOVE versions took that another closure the entry assumes in the same version
+    // claimed (`atom_in`, or a closure of one formula with it, `quant_same`) or a plain fact of it did
+    // (`src_tab`), of another source (`src_mark`'s rule): a call that takes a value's claims leaves the
+    // instance's block held (`held_def`).
+    fn inst_taken(self: &mut Self, q: u32, ci: u32, t: u32, key: u64) u32 {
+        let tr = self.tm.boolean(true);
+        let nv = self.ov_kind.len();
+        let mut d = tr;
+        let mut from: usize = 0;
+        if let Some(x) = self.qrem_done.get(&key) {
+            d = (*x >> 32) as u32;
+            from = (*x & 0xFFFFFFFFu64) as usize;
+        }
+        if from >= nv {
+            return d;
+        }
+        let vs = *self.asm_src.get(&ci).unwrap();
+        let (v, src) = ((vs >> 32) as u32, (vs & 0xFFFFFFFFu64) as u32);
+        let ex = ((unsafe &*self.qclo[ci as usize].cb).quants[self.qclo[ci as usize].qi as usize].flags & ir::QF_EXISTS) != 0;
+        // The other assumed closures of the version, of a source the instance's claims are apart from.
+        let mut cs2 = Vector::<u32>::new();
+        for j in 0..self.asm_ci.len() {
+            let c2 = self.asm_ci[j];
+            let vs2 = *self.asm_src.get(&c2).unwrap();
+            let (v2, s2) = ((vs2 >> 32) as u32, (vs2 & 0xFFFFFFFFu64) as u32);
+            if c2 != ci && v2 == v && !(s2 != src && ((s2 & SRC_REF) != 0 && (src & SRC_REF) != 0 || ((s2 | src) & SRC_MEM) != 0)) {
+                cs2.push(c2);
+            }
+        }
+        // The plain claims of the version (`src_tab`): each of a source the instance's claims are apart from
+        // is apart from every instance too (the caller proved it, a `forall` clause's witness among them).
+        let tab = switch self.src_tab.get(&v) {
+            Some(x) => x.clone(),
+            None => Vector::<u32>::new(),
+        };
+        if !ex && (cs2.len() != 0 || tab.len() != 0) {
+            let e = *self.qinst_e.get(&key).unwrap();
+            let ov0 = replace(&mut self.ov, v);
+            let mut cs = Vector::<u32>::new();
+            self.claims_at(e, 0, &mut cs);
+            self.ov = ov0;
+            let at = self.tm.and(q, self.quant_range(ci, t));
+            for w in from..nv {
+                if self.ov_kind[w] != OV_REMOVE || self.ov_psn[w] == NONE {
+                    continue;
+                }
+                let st = self.ov_pst[w] as usize;
+                let mut j = st;
+                while j < st + self.ov_psn[w] as usize {
+                    let (x, gx) = (self.ov_ps[j], self.ov_ps[j + 1]);
+                    j += 2;
+                    // An atom of a closure whose claims are those of one of them (a callee's `requires` that
+                    // names the blocks the caller's fact claims) claims one of its blocks too.
+                    let cx = switch self.atom_ci.get(&x) {
+                        Some(c) => *c,
+                        None => NONE,
+                    };
+                    let mut other = false;
+                    for c in 0..cs2.len() {
+                        other = other || self.atom_in.contains_key(&(x as u64 << 32 | cs2[c] as u64)) || cx != NONE && cx != ci && self.claims_cover(
+                            cs2[c],
+                            cx,
+                        );
+                    }
+                    // A point claim on an element of a sequence (`s[t]`): one of them at `t` (in its range)
+                    // claims it where its body there claims that pointer as that kind (`claims_at`).
+                    let px = (*self.held_p.get(&x).unwrap() >> 32) as u32;
+                    let mut gx2 = gx;
+                    if !other && cx == NONE {
+                        let mut pe = px;
+                        while self.tm.at(pe).op == T_CAST {
+                            pe = self.tm.at(pe).a;
+                        }
+                        if self.sq_of(pe) == SQ_AT {
+                            let t2 = self.tm.args[(self.tm.at(pe).a + 1) as usize];
+                            for c in 0..cs2.len() {
+                                if other || self.tm.at(t2).w != self.qclo[cs2[c] as usize].w || !self.ci_claims(cs2[c]) {
+                                    continue;
+                                }
+                                let ov1 = replace(&mut self.ov, self.qclo[cs2[c] as usize].ov);
+                                let mut pr = Vector::<u32>::new();
+                                pr.push(self.quant_range(cs2[c], t2));
+                                let e2 = self.body_at(cs2[c], t2, &pr);
+                                let mut c2s = Vector::<u32>::new();
+                                self.claims_at(e2, 0, &mut c2s);
+                                self.ov = ov1;
+                                let kx = *self.held_k.get(&x).unwrap();
+                                let mut i: usize = 0;
+                                while !other && i < c2s.len() {
+                                    if *self.held_p.get(&c2s[i]).unwrap() >> 32 == px as u64 && *self.held_k.get(
+                                        &c2s[i],
+                                    ).unwrap() == kx {
+                                        other = true;
+                                        gx2 = self.tm.and(gx, self.tm.and(pr[0], c2s[i + 1]));
+                                    }
+                                    i += 3;
+                                }
+                            }
+                        }
+                    }
+                    let mut j2: usize = 0;
+                    while !other && cx == NONE && j2 < tab.len() {
+                        let s2 = tab[j2 + 2];
+                        if tab[j2] == x && !(s2 != src && ((s2 & SRC_REF) != 0 && (src & SRC_REF) != 0 || ((s2 | src) & SRC_MEM) != 0)) {
+                            other = true;
+                            gx2 = self.tm.and(gx, tab[j2 + 1]);
+                        }
+                        j2 += 3;
+                    }
+                    if !other {
+                        continue;
+                    }
+                    let mut i: usize = 0;
+                    while i < cs.len() {
+                        if cs[i] != x {
+                            let p = (*self.held_p.get(&cs[i]).unwrap() >> 32) as u32;
+                            let g = self.tm.and(at, cs[i + 1]);
+                            d = self.tm.and(d, self.apart(g, p, gx2, px));
+                        }
+                        i += 3;
+                    }
+                }
+            }
+        }
+        self.qrem_done.insert(key, d as u64 << 32 | nv as u64);
+        return d;
+    }
+
+    fn instance_x(self: &mut Self, q: u32, ci: u32, t: u32, key: u64) u32 {
         if let Some(f) = self.qinst.get(&key) {
             return *f;
         }
         let none = Vector::<u32>::new();
         let co = replace(&mut self.chain_ovf, OVF_EXACT);
         let oo = replace(&mut self.utrig_on, false);
+        let io = replace(&mut self.inst_on, true);
+        let outer = replace(&mut self.inst_specd, Vector::<u32>::new());
         let e = self.quant_body(ci, t, &none);
+        // The definitions of the spec function calls the instance made (a call of several paths is
+        // defined by a fact on it, which no fact the solver already gathered names) that name no
+        // quantifier: one that does joins the facts as `instantiate` states that quantifier.
+        let made = replace(&mut self.inst_specd, outer);
+        self.inst_on = io;
+        let mut defs = self.tm.boolean(true);
+        for j in 0..made.len() {
+            if self.qvalue.contains_key(&made[j]) {
+                continue;
+            }
+            if let Some(d) = self.def_of.get(&made[j]) {
+                defs = self.tm.and(defs, self.defs[(*d) as usize]);
+            }
+        }
         self.utrig_on = oo;
         self.chain_ovf = co;
         let ex = ((unsafe &*self.qclo[ci as usize].cb).quants[self.qclo[ci as usize].qi as usize].flags & ir::QF_EXISTS) != 0;
         let inr = self.quant_range(ci, t);
         let out = self.tm.not(inr);
-        let f = if ex {
+        let f0 = if ex {
             let ne = self.tm.not(e);
             let a = self.tm.or(out, ne);
             self.tm.or(q, a)
@@ -7133,7 +11882,9 @@ extend<const B: usize> Prover<B> {
             let a = self.tm.or(out, e);
             self.tm.or(nq, a)
         };
+        let f = self.tm.and(f0, defs);
         self.qinst.insert(key, f);
+        self.qinst_e.insert(key, e);
         return f;
     }
 
@@ -7165,11 +11916,21 @@ extend<const B: usize> Prover<B> {
         };
         let om = replace(&mut self.mem, mem);
         let ig = replace(&mut self.in_ghost, false);
+        let os = replace(&mut self.subst, self.qclo[ci as usize].subst.clone());
+        let ov0 = replace(&mut self.ov, self.qclo[ci as usize].ov);
         self.chain_depth += 1;
         let none = tok::Span { start: 0, end: 0 };
         let mut no = Vector::<u64>::new();
+        let ow = cb.owner;
+        let qk = pick(self.is_inv_method(ow), Prover::<B>::q_key(ow, self.qclo[ci as usize].qi), 0u64);
+        let oq = replace(&mut self.cur_q, qk);
+        let oci = replace(&mut self.cur_ci, ci);
         let (f, _v) = self.chain_in(cb, cm, site, &st, pc, all, none, &mut no);
+        self.cur_ci = oci;
+        self.cur_q = oq;
         self.chain_depth -= 1;
+        self.ov = ov0;
+        self.subst = os;
         self.in_ghost = ig;
         self.mem = om;
         return f;
@@ -7218,6 +11979,9 @@ extend<const B: usize> Prover<B> {
                 trig: Vector::<u32>::new(),
                 w: w,
                 sg: sg,
+                subst: self.subst.clone(),
+                ov: self.ov,
+                gift: pick(self.ov_col != NONE && self.ov == self.ov_col, self.ov_col, NONE),
             },
         );
         self.qof.insert(q, ci);
@@ -7253,7 +12017,64 @@ extend<const B: usize> Prover<B> {
             tr = self.triggers(e, k);
         }
         self.qclo.index_mut(ci as usize).trig = tr;
+        self.qclaims_apart(cb, ci, pc);
         return q;
+    }
+
+    // The key of quantifier `qi` of body `d` (`atom_q`), never 0.
+    const fn q_key(d: DefId, qi: u32) u64 {
+        return skey_mix(d.module as u64 << 32 | d.node as u64, qi) | 1;
+    }
+
+    // In the own walk of an invariant method, quantifier `ci` (reached under `pc`): two instances at two
+    // indexes in its range hold apart blocks, so no apartness check pairs its atoms (`same_q`).
+    fn qclaims_apart(self: &mut Self, cb: &ir::CoreBody, ci: u32, pc: &Vector<u32>) {
+        let qk = Prover::<B>::q_key(cb.owner, self.qclo[ci as usize].qi);
+        if !self.ghost_fn || self.owner.module != cb.owner.module || self.owner.node != cb.owner.node || !self.is_inv_method(
+            cb.owner,
+        ) || self.qap_done.contains_key(&qk) || self.facts_only {
+            return;
+        }
+        self.qap_done.insert(qk, true);
+        let (w, sg) = (self.qclo[ci as usize].w, self.qclo[ci as usize].sg);
+        let k1 = self.tm.var(w, sg);
+        let k2 = self.tm.var(w, sg);
+        let mut pc1 = pc.clone();
+        pc1.push(self.quant_range(ci, k1));
+        pc1.push(self.quant_range(ci, k2));
+        pc1.push(self.tm.not(self.tm.cmp(T_EQ, k1, k2)));
+        let n0 = self.held_all.len();
+        let e1 = self.quant_body(ci, k1, &pc1);
+        let n1 = self.held_all.len();
+        pc1.push(e1);
+        let e2 = self.quant_body(ci, k2, &pc1);
+        let n2 = self.held_all.len();
+        pc1.push(e2);
+        let mut g = self.tm.boolean(true);
+        for i in n0..n1 {
+            for j in n1..n2 {
+                let (h1, h2) = (self.held_all[i], self.held_all[j]);
+                if *self.held_k.get(&h1).unwrap() != *self.held_k.get(&h2).unwrap() {
+                    continue;
+                }
+                let p1 = (*self.held_p.get(&h1).unwrap() >> 32) as u32;
+                let p2 = (*self.held_p.get(&h2).unwrap() >> 32) as u32;
+                let d = self.apart(h1, p1, h2, p2);
+                g = self.tm.and(g, d);
+            }
+        }
+        if self.tm.is_true(g) {
+            return;
+        }
+        let sp = self.ast_of(cb.module).at_const(cb.owner.node).span;
+        self.oblige(
+            &pc1,
+            g,
+            OB_TYPE_INV << 56 | INV_SUB_QCLAIMS_APART << INV_SUB_SHIFT | qk & 0x3FFFFFFFFFFFFu64,
+            tok::Span::new(sp.start, sp.start + 9),
+            String::from_str("cannot prove that two instances of this invariant's quantifier hold distinct blocks"),
+            String::from_str("each block has one holder: a quantified claim names a different block at each index"),
+        );
     }
 
     // The terms under `e` (through the witnesses' facts of the quantifiers it names) that hold `k` and
@@ -7447,7 +12268,7 @@ extend<const B: usize> Prover<B> {
     // Definition `f` where facts `base` hold: a disjunct one of them refutes (`refuted`) dropped, in the
     // disjunctions and conjunctions `depth` levels deep at most (a callee's `ensures` by its cases: the
     // path's case alone).
-    fn prune_def(self: &mut Self, base: &Vector<u32>, f: u32, depth: u32) u32 {
+    fn prune_def(self: &mut Self, base: &StatedIx, f: u32, depth: u32) u32 {
         let x = self.tm.at(f);
         if depth >= PRUNE_DEPTH || x.op != T_OR && x.op != T_AND {
             return f;
@@ -7466,14 +12287,15 @@ extend<const B: usize> Prover<B> {
         return pick(a == x.a && b == x.b, f, self.tm.or(a, b));
     }
 
-    // Whether facts `base` state the negation of `c`, or of a part of conjunction `c` (`bool_stated`).
-    fn refuted(self: &mut Self, base: &Vector<u32>, c: u32, depth: u32) bool {
+    // Whether facts `base` (indexed, `stated_ix`) state the negation of `c`, or of a part of conjunction `c`
+    // (`bool_stated`).
+    fn refuted(self: &mut Self, base: &StatedIx, c: u32, depth: u32) bool {
         let x = self.tm.at(c);
         if x.op == T_AND && depth < PRUNE_DEPTH {
             return self.refuted(base, x.a, depth + 1) || self.refuted(base, x.b, depth + 1);
         }
         let nc = self.tm.not(c);
-        return self.tm.is_false(c) || self.bool_stated(base, nc, 0);
+        return self.tm.is_false(c) || self.bool_stated_in(base, nc, 0);
     }
 
     // `add_defs` of the kind `mode` names: DEFS_ALL; DEFS_QUANTS, without the definitions of spec
@@ -7483,7 +12305,8 @@ extend<const B: usize> Prover<B> {
         if self.defs.len() == 0 {
             return;
         }
-        let base = hyps.clone();
+        // A definition without the cases these facts refute (`prune_def`).
+        let base = self.stated_ix(hyps);
         let w = unsafe &mut *self.tw1.get();
         w.begin_one(self.tm.ts.len(), goal);
         w.stack.extend_copy(hyps);
@@ -7493,12 +12316,26 @@ extend<const B: usize> Prover<B> {
             if t == NONE {
                 break;
             }
+            // A call of `T::equiv` an instantiation made: its fact (`ueq_fact`).
+            if self.ueq_k.len() != 0 && !self.def_of.contains_key(&t) {
+                self.ueq_of(t);
+            }
             if mode != DEFS_QUANTS || !self.specd.contains_key(&t) {
                 if let Some(d) = self.def_of.get(&t) {
                     let open = mode != DEFS_OPEN || self.has_any_var(t);
                     let f = self.prune_def(&base, self.defs[(*d) as usize], 0);
                     if open && !hyps.contains(&f) && (mode != DEFS_REC || self.recd.contains_key(&t)) {
                         hyps.push(f);
+                        // A frame whose condition the obligation's path proved: its fact (`frame_first`).
+                        if self.fc_ok.len() != 0 && self.fcond.contains_key(&t) {
+                            let cs = self.fcond.get(&t).unwrap();
+                            for j in 0..cs.len() {
+                                let (c, e) = ((cs[j] >> 32) as u32, cs[j] as u32);
+                                if self.fc_ok.contains_key(&c) && !hyps.contains(&e) {
+                                    hyps.push(e);
+                                }
+                            }
+                        }
                     }
                     if mode != DEFS_NEAR && mode != DEFS_REC && mode != DEFS_OPEN {
                         if w.stamp.len() < self.tm.ts.len() {
@@ -7549,9 +12386,273 @@ extend<const B: usize> Prover<B> {
         return self.pan_cond != NONE && !self.in_ghost && self.chain_depth == 0;
     }
 
+    // A `forall` goal's body at a fresh binding, its range and the definitions its instance made, with path
+    // `pc`, into `pc2`. Of a disjunction (`held_ors`: the body, or the goal itself), the parts but the last
+    // are denied as facts and the last is the goal: it holds where one of them does, else where the last
+    // does (`h > 0 ==> ..`: a frame's condition may need `h > 0`). NONE where neither applies.
+    fn frame_inst(self: &mut Self, pc: &Vector<u32>, goal: u32, pc2: &mut Vector<u32>) u32 {
+        pc2.extend_copy(pc);
+        let mut e = goal;
+        if let Some(c) = self.qof.get(&goal) {
+            let ci = *c;
+            let qc = &self.qclo[ci as usize];
+            if ((unsafe &*qc.cb).quants[qc.qi as usize].flags & ir::QF_EXISTS) != 0 {
+                return NONE;
+            }
+            let lx = self.tm.at(qc.lo);
+            let t = self.tm.var(lx.w, lx.sg);
+            let f = self.instance(goal, ci, t);
+            e = *self.qinst_e.get(&(goal as u64 << 32 | t as u64)).unwrap();
+            pc2.push(self.quant_range(ci, t));
+            pc2.push(f);
+        }
+        let mut ds = Vector::<u32>::new();
+        if self.tm.at(e).op != T_OR || !self.held_ors(e, &mut ds) || ds.len() < 2 {
+            return pick(e != goal, e, NONE);
+        }
+        for j in 0..ds.len() - 1 {
+            pc2.push(self.tm.not(ds[j]));
+        }
+        return ds[ds.len() - 1];
+    }
+
+    // The conditions of the frames (`fcond`) the definitions `goal` reaches read, at most FRAME_CONDS.
+    fn frame_conds(self: &mut Self, goal: u32) Vector<u32> {
+        let mut conds = Vector::<u32>::new();
+        if self.fcond.len() == 0 {
+            return conds;
+        }
+        let w = unsafe &mut *self.tw1.get();
+        w.begin_one(self.tm.ts.len(), goal);
+        let mut left = (LIN_MAX * 16) as usize;
+        for _s in 0..LIN_MAX * 16 {
+            if conds.len() >= FRAME_CONDS {
+                break;
+            }
+            let t = w.step(&mut left);
+            if t == NONE {
+                break;
+            }
+            if let Some(cs) = self.fcond.get(&t) {
+                for j in 0..cs.len() {
+                    let c = (cs[j] >> 32) as u32;
+                    if !conds.contains(&c) {
+                        conds.push(c);
+                    }
+                }
+            }
+            if let Some(d) = self.def_of.get(&t) {
+                w.stack.push(self.defs[(*d) as usize]);
+            }
+            w.push_ops(&self.tm, t);
+        }
+        return conds;
+    }
+
+    // Frame conditions `conds` (`frame_conds`) proved on path `pc` (`sorted` its facts in order) before its
+    // goal: each part alone, with the definitions it reaches within FRAME_STEPS, then as a goal of the path
+    // (`holds`) within FRAME_HOLD_STEPS where neither the path's facts nor its definitions (within
+    // FRAME_STEPS) refute it. A frame's condition (a block apart from the freed one, held, of a size) names
+    // terms the goal's attempts reach only through definitions; those attempts then take the frame's fact
+    // itself (`add_defs_of`). A refuted part is a frame back across a write to the block, or the guard of a
+    // load; a disjunction is tried by its disjuncts' parts, as parts; two pointers apart, first with the
+    // facts on them (`ptr_facts`), and a held block as a held goal (`held_goal`). A part that names a
+    // variable no fact of the path names (a quantifier's witness), or a negation (a load's guard denied: a
+    // path that reads the load holds it), is not tried as a goal. All within FRAME_TOTAL. The parts proved and refuted on a path are kept for the
+    // paths with more facts, those that failed for the paths with fewer.
+    fn frame_first(self: &mut Self, pc: &Vector<u32>, sorted: &Vector<u32>, conds: &Vector<u32>) {
+        // The variables the path's facts name: a part on another (a quantifier's witness, a frame in its
+        // body) holds per instance, not on the path.
+        let mut vars = Map::<u32, bool>::new();
+        let w = unsafe &mut *self.tw1.get();
+        w.reset_epoch(self.tm.ts.len());
+        w.stack.extend_copy(pc);
+        let mut left = (LIN_MAX * 64) as usize;
+        for _s in 0..LIN_MAX * 64 {
+            let t = w.step(&mut left);
+            if t == NONE {
+                break;
+            }
+            if self.tm.at(t).op == T_VAR {
+                vars.insert(t, true);
+                continue;
+            }
+            w.push_ops(&self.tm, t);
+        }
+        let limit = self.sv.limit;
+        self.sv.limit = limit.min(self.sv.steps.saturating_add(FRAME_TOTAL));
+        let mut parts = Vector::<u32>::new();
+        for i in 0..conds.len() {
+            parts.clear();
+            self.conjuncts(conds[i], &mut parts, 0);
+            let mut ok = true;
+            for j in 0..parts.len() {
+                if ok && !self.frame_part(pc, sorted, &vars, parts[j], 0) {
+                    ok = false;
+                }
+            }
+            if ok {
+                self.fc_ok.insert(conds[i], true);
+            }
+        }
+        self.sv.limit = limit;
+    }
+
+    // Whether term `t` names a variable not in `vs`, within LIN_MAX * 16 terms (uses `tw2`).
+    fn names_other(self: &Self, t: u32, vs: &Map<u32, bool>) bool {
+        let w = unsafe &mut *self.tw2.get();
+        w.begin_one(self.tm.ts.len(), t);
+        let mut left = (LIN_MAX * 16) as usize;
+        for _k in 0..LIN_MAX * 16 {
+            let cur = w.step(&mut left);
+            if cur == NONE {
+                break;
+            }
+            if self.tm.ref_at(cur).op == T_VAR {
+                if !vs.contains_key(&cur) {
+                    return true;
+                }
+            } else {
+                w.push_ops(&self.tm, cur);
+            }
+        }
+        return false;
+    }
+
+    // Whether part `c` of a frame's condition holds on path `pc` (`frame_first`), `depth` disjunctions deep;
+    // `vars` the variables the path's facts name.
+    fn frame_part(self: &mut Self, pc: &Vector<u32>, sorted: &Vector<u32>, vars: &Map<u32, bool>, c: u32, depth: u32) bool {
+        if self.tm.is_true(c) || self.bool_stated(pc, c, 0) {
+            return true;
+        }
+        if let Some(ps) = self.proved.get(&c) {
+            for j in 0..ps.len() {
+                if sorted_within(ps.at(j), sorted) {
+                    return true;
+                }
+            }
+        }
+        if let Some(ps) = self.fc_fail.get(&c) {
+            for j in 0..ps.len() {
+                if sorted_within(sorted, ps.at(j)) {
+                    return false;
+                }
+            }
+        }
+        if let Some(ps) = self.fc_false.get(&c) {
+            for j in 0..ps.len() {
+                if sorted_within(ps.at(j), sorted) {
+                    return false;
+                }
+            }
+        }
+        let mut hyps = Vector::<u32>::new();
+        self.add_defs_of(c, &mut hyps, DEFS_ALL);
+        let mut ok = self.capped_at(&hyps, c, FRAME_STEPS);
+        // A part its definitions or the path's facts refute (a guard of the load, a block the frame's write
+        // wrote): not tried as a goal.
+        let nc = self.tm.not(c);
+        let no = !ok && (self.bool_stated(pc, nc, 0) || self.capped_at(&hyps, nc, FRAME_STEPS));
+        let limit = self.sv.limit;
+        // A disjunction: one disjunct whose parts all hold where the others fail (a load's frame: apart from
+        // the written block, or outside the guard of the load).
+        if !ok && !no && self.tm.at(c).op == T_OR && depth < 2 {
+            let mut ds = Vector::<u32>::new();
+            let mut stack = Vector::<u32>::new();
+            stack.push(c);
+            for _k in 0..64 {
+                if stack.len() == 0 {
+                    break;
+                }
+                let t = stack.pop().unwrap();
+                let x = self.tm.at(t);
+                if x.op == T_OR {
+                    stack.push(x.b);
+                    stack.push(x.a);
+                } else {
+                    ds.push(t);
+                }
+            }
+            let mut parts = Vector::<u32>::new();
+            for j in 0..ds.len() {
+                if !ok {
+                    // The other disjuncts denied: `A || !G` is `A` where `G` holds.
+                    let mut pcj = pc.clone();
+                    for k in 0..ds.len() {
+                        if k != j {
+                            pcj.push(self.tm.not(ds[k]));
+                        }
+                    }
+                    let mut sj = pcj.clone();
+                    sj.sort();
+                    parts.clear();
+                    self.conjuncts(ds[j], &mut parts, 0);
+                    ok = true;
+                    for q in 0..parts.len() {
+                        ok = ok && self.frame_part(&pcj, &sj, vars, parts[q], depth + 1);
+                    }
+                }
+            }
+        } else if !ok && !no && self.tm.at(c).op != T_NOT && !self.names_other(c, vars) {
+            // Two pointers apart: from the facts on them, as a held block's (`ptr_facts`).
+            let x = self.tm.at(c);
+            if x.op == T_NE && (self.held_by_ptr.contains_key(&x.a) || self.held_by_ptr.contains_key(&x.b)) {
+                let mut ps = Vector::<u32>::new();
+                ps.push(x.a);
+                ps.push(x.b);
+                hyps.clear();
+                // The terms the path equates with them (`m.nodes[i] == p`): their elements' instances.
+                let mut parts = Vector::<u32>::new();
+                for j in 0..pc.len() {
+                    parts.clear();
+                    self.conjuncts(pc[j], &mut parts, 0);
+                    for q in 0..parts.len() {
+                        let e = self.tm.at(parts[q]);
+                        if e.op == T_EQ && (e.a == x.a || e.a == x.b || e.b == x.a || e.b == x.b) {
+                            let o = pick(e.a == x.a || e.a == x.b, e.b, e.a);
+                            if !ps.contains(&o) && ps.len() < 8 {
+                                ps.push(o);
+                                hyps.push(parts[q]);
+                            }
+                        }
+                    }
+                }
+                self.ptr_facts(pc, &ps, &mut hyps);
+                ok = self.capped_at(&hyps, c, FRAME_HOLD_STEPS);
+            }
+            // A held block: from its versions' definitions and the facts on its pointer (`held_goal`).
+            if !ok && self.held_of(c) != NONE {
+                ok = self.held_goal(pc, c);
+            }
+            if !ok {
+                self.sv.limit = limit.min(self.sv.steps.saturating_add(FRAME_HOLD_STEPS));
+                ok = self.holds(pc, c);
+                self.sv.limit = limit;
+            }
+        }
+        let m = if ok {
+            &mut self.proved
+        } else if no {
+            &mut self.fc_false
+        } else {
+            &mut self.fc_fail
+        };
+        if !m.contains_key(&c) {
+            m.insert(c, Vector::<Vector<u32>>::new());
+        }
+        let ps = m.get_mut(&c).unwrap();
+        if ps.len() < PROVED_SETS {
+            ps.push(sorted.clone());
+        }
+        return ok;
+    }
+
     // Core obligation check: returns `Some(example)` only when the obligation fails and needs reporting.
-    fn oblige_core(self: &mut Self, pc: &Vector<u32>, goal0: u32, key: u64, sp: tok::Span) Option<String> {
-        if self.over || self.failed.contains_key(&key) || self.refining && !self.refine_all && key >> 56 != OB_REFINE {
+    // `msg` names the obligation where the proof spends its budget on it (`note_over`).
+    fn oblige_core(self: &mut Self, pc: &Vector<u32>, goal0: u32, key: u64, sp: tok::Span, msg: &mut String) Option<
+        String
+    > {
+        if self.in_static && self.chain_depth == 0 || self.over || self.quiet || self.failed.contains_key(&key) || self.refining && !self.refine_all && key >> 56 != OB_REFINE {
             return None;
         }
         // A body with a `panics if` may panic where it holds: a check, a panic or an overflow of its own
@@ -7587,7 +12688,59 @@ extend<const B: usize> Prover<B> {
         self.sv.gave_up = false;
         self.refuted_goal = false;
         let s0 = self.sv.steps;
-        let mut ok = self.holds(pc, goal);
+        self.ob_sp = sp;
+        self.ob_msg = replace(msg, String::new());
+        // A goal on blocks a call just gave: the blocks the body held before are apart from them. After an
+        // allocator's call, first within FRAME_TRY_STEPS; where that fails, again after the conditions of the
+        // frames the goal reads are proved alone (`frame_first`), with their facts, or where the first
+        // attempt ran out of steps.
+        let mut ok = false;
+        let conds = self.frame_conds(goal);
+        if conds.len() != 0 {
+            let limit = self.sv.limit;
+            let cap = limit.min(self.sv.steps.saturating_add(FRAME_TRY_STEPS));
+            self.sv.limit = cap;
+            ok = self.apart_goal(pc, goal, 0) || self.holds(pc, goal);
+            self.sv.limit = limit;
+            let spent = self.sv.steps >= cap;
+            // A `forall` goal: its body at a fresh binding first (`frame_inst`), whose frames name that
+            // binding where the goal's name its witness; a disjunction, with its comparisons denied.
+            if !ok && !self.sv.halted {
+                let mut pc2 = Vector::<u32>::new();
+                let g2 = self.frame_inst(pc, goal, &mut pc2);
+                if g2 != NONE {
+                    let c2 = self.frame_conds(g2);
+                    if c2.len() != 0 {
+                        let mut s2 = pc2.clone();
+                        s2.sort();
+                        self.frame_first(&pc2, &s2, &c2);
+                        if self.fc_ok.len() != 0 {
+                            self.sv.gave_up = false;
+                            ok = self.holds(&pc2, g2);
+                        }
+                        self.fc_ok.clear();
+                    }
+                }
+            }
+            if !ok && !self.sv.halted {
+                if !have_sorted {
+                    self.sorted_pc.clear();
+                    self.sorted_pc.extend_copy(pc);
+                    self.sorted_pc.sort();
+                    have_sorted = true;
+                }
+                let sorted = replace(&mut self.sorted_pc, Vector::<u32>::new());
+                self.frame_first(pc, &sorted, &conds);
+                self.sorted_pc = sorted;
+                if self.fc_ok.len() != 0 || spent {
+                    self.sv.gave_up = false;
+                    self.refuted_goal = false;
+                    ok = self.apart_goal(pc, goal, 0) || self.holds(pc, goal);
+                }
+            }
+        } else {
+            ok = self.apart_goal(pc, goal, 0) || self.holds(pc, goal);
+        }
         // A goal over products of unknowns: once more with the products of rows (`Solver::nla_attempt`).
         if !ok && !self.sv.gave_up && !self.refuted_goal && self.steps + self.sv.steps <= self.budget && self.has_product(
             goal,
@@ -7597,6 +12750,9 @@ extend<const B: usize> Prover<B> {
             ok = self.holds(pc, goal);
             self.sv.nla_allowed = false;
         }
+        self.fc_ok.clear();
+        self.ob_sp = tok::Span { start: 0, end: 0 };
+        *msg = replace(&mut self.ob_msg, String::new());
         if self.cost_on {
             self.costs.push(sp.start);
             self.costs.push(sp.end);
@@ -7608,26 +12764,39 @@ extend<const B: usize> Prover<B> {
         }
         self.sv.gave_up = false;
         if self.sv.halted {
+            if self.steps + self.sv.steps > self.budget {
+                self.note_over(sp, msg.as_str());
+            }
             return None;
         }
         if ok {
-            if !self.proved.contains_key(&goal) {
-                self.proved.insert(goal, Vector::<Vector<u32>>::new());
+            if let Some(ps) = self.proved.get_mut(&goal) {
+                if ps.len() < PROVED_SETS {
+                    let saved = if have_sorted {
+                        self.sorted_pc.clone()
+                    } else {
+                        let mut s = pc.clone();
+                        s.sort();
+                        s
+                    };
+                    ps.push(saved);
+                }
+                return None;
             }
-            let can_add = self.proved.get(&goal).unwrap().len() < PROVED_SETS;
-            if can_add {
-                let saved = if have_sorted {
-                    self.sorted_pc.clone()
-                } else {
-                    let mut s = pc.clone();
-                    s.sort();
-                    s
-                };
-                self.proved.get_mut(&goal).unwrap().push(saved);
-            }
+            let saved = if have_sorted {
+                self.sorted_pc.clone()
+            } else {
+                let mut s = pc.clone();
+                s.sort();
+                s
+            };
+            let mut v = Vector::<Vector<u32>>::new();
+            v.push(saved);
+            self.proved.insert(goal, v);
             return None;
         }
         if self.steps + self.sv.steps > self.budget {
+            self.note_over(sp, msg.as_str());
             self.budget_spent();
             return None;
         }
@@ -7639,10 +12808,40 @@ extend<const B: usize> Prover<B> {
     }
 
     // Prove that the conditions `pc` imply `goal`; report obligation `key` when they do not.
-    fn oblige(self: &mut Self, pc: &Vector<u32>, goal0: u32, key: u64, sp: tok::Span, msg: String, note: String) {
-        if let Some(example) = self.oblige_core(pc, goal0, key, sp) {
+    fn oblige(self: &mut Self, pc: &Vector<u32>, goal0: u32, key: u64, sp: tok::Span, msg0: String, note: String) {
+        let mut msg = msg0;
+        if let Some(example) = self.oblige_core(pc, goal0, key, sp, &mut msg) {
             self.report2(key, dc::CANNOT_PROVE_CONTRACT, sp, msg, note, example);
         }
+    }
+
+    // The obligation at `sp` (message `msg`) as the one the prover was on when it spent its budget, unless
+    // an earlier one is.
+    fn note_over(self: &mut Self, sp: tok::Span, msg: str) {
+        if self.over_at.len() != 0 {
+            return;
+        }
+        let at = self.text(self.m, sp);
+        self.over_at = format(
+            "{} at line {} ('{}')",
+            msg,
+            self.line_at(sp.start),
+            if at.len() > 60 {
+                at.slice(0, 60)
+            } else {
+                at
+            },
+        );
+    }
+
+    // The line of byte offset `at` of the module the prover is in.
+    const fn line_at(self: &Self, at: u32) u32 {
+        let src = self.pkg().modules.at(self.m as usize).source.as_str();
+        let mut line: u32 = 1;
+        for q in 0..(at as usize).min(src.len()) {
+            line += (src.byte_at(q) == 10u8) as u32;
+        }
+        return line;
     }
 
     fn budget_spent(self: &mut Self) {
@@ -7660,14 +12859,45 @@ extend<const B: usize> Prover<B> {
         } else {
             a.at_const(b.owner.node).span
         };
+        // The obligation it was on: a goal that does not hold also spends the budget.
+        if self.ob_sp.end > self.ob_sp.start {
+            self.over_at.clear();
+            let m = replace(&mut self.ob_msg, String::new());
+            self.note_over(self.ob_sp, &m);
+            self.ob_msg = m;
+        }
+        let mut on = if self.over_at.len() != 0 {
+            format("; it was on: {}", self.over_at.as_str())
+        } else {
+            String::new()
+        };
+        self.over_at.clear();
+        // With `lint --proofs`, the costliest obligation it proved.
+        let mut top: usize = self.costs.len();
+        let mut j: usize = 2;
+        while j < self.costs.len() {
+            if top == self.costs.len() || self.costs[j] > self.costs[top] {
+                top = j;
+            }
+            j += 3;
+        }
+        if top < self.costs.len() {
+            let t = format(
+                "; its costliest proved obligation: line {}, {} steps",
+                self.line_at(self.costs[top - 2]),
+                self.costs[top],
+            );
+            on.push_string(&t);
+        }
         self.report(
             OB_BUDGET << 56,
             dc::CANNOT_PROVE_CONTRACT,
             sp,
             format("the proof of this function exceeds its step budget"),
             format(
-                "split the function, state more facts as contracts, or raise build.toml's 'prove-steps' (now {})",
+                "split the function, state more facts as contracts, or raise build.toml's 'prove-steps' (now {}){}",
                 self.budget,
+                on.as_str(),
             ),
         );
     }
@@ -7680,6 +12910,15 @@ extend<const B: usize> Prover<B> {
         let sr = self.static_here(cb, l);
         if sr != NONE {
             return self.static_val(cb, cm, state, l, sr);
+        }
+        // Ghost code reads an immutable parameter the body moved at its value (`p_entry`), which the
+        // local does not hold again.
+        if state[l as usize] == NONE && self.in_ghost {
+            for j in 0..self.p_entry.len() {
+                if (self.p_entry[j] >> 32) as u32 == l {
+                    return (self.p_entry[j] & 0xFFFFFFFFu64) as u32;
+                }
+            }
         }
         if state[l as usize] == NONE {
             let ld = cb.locals.at(l as usize);
@@ -7746,7 +12985,36 @@ extend<const B: usize> Prover<B> {
         ) == NONE {
             return self.fresh(cm, p.ty);
         }
-        return self.read_prefix(cb, cm, state, &p, p.proj_len, all);
+        let v = self.read_prefix(cb, cm, state, &p, p.proj_len, all);
+        // The pointer of an `@owned` field of a local struct (`let t = new_slots(..); self.keys = t.keys;`):
+        // its block, while the local keeps it (`own_src_block`).
+        if p.proj_len == 1 && p.base as usize < cb.locals.len() {
+            let pj = *cb.projections.at(p.proj_start as usize);
+            let bty = cb.locals.at(p.base as usize).ty;
+            if pj.kind == ir::PJ_FIELD && self.owned_field(cm, bty, &pj) {
+                let ok = self.own_key(cm, bty, &pj);
+                let blk = self.sel(self.local_val(cb, cm, state, p.base), ok, W_OTHER, false);
+                self.own_src.insert(v, p.base as u64 << 32 | blk as u64);
+                self.own_srck.insert(v, ok);
+            }
+        }
+        return v;
+    }
+
+    // The block of pointer `v` read from an `@owned` field of a local struct (`read_place`), where the local
+    // holds the same block now: a write through that field, or one that made its elements unknown, gave it
+    // a new one. NONE otherwise.
+    fn own_src_block(self: &mut Self, cb: &ir::CoreBody, cm: ModuleId, state: &mut Vector<u32>, v: u32) u32 {
+        let src = if let Some(s) = self.own_src.get(&v) {
+            *s
+        } else {
+            return NONE;
+        };
+        let ok = *self.own_srck.get(&v).unwrap();
+        let l = (src >> 32) as u32;
+        let blk = src as u32;
+        let cur = self.sel(self.local_val(cb, cm, state, l), ok, W_OTHER, false);
+        return pick(cur == blk, blk, NONE);
     }
 
     // Whether local `l` names a const generic parameter: one term per body (`param_var`), or the
@@ -7771,8 +13039,14 @@ extend<const B: usize> Prover<B> {
         let mut v = self.local_val(cb, cm, state, p.base);
         let mut ty = cb.locals.at(p.base as usize).ty;
         let mut in_union = false;
+        // The slice (RK_SLICE, `[]mut`: RK_SLICE_MUT) or `str` (RK_STR) whose `ptr` member the walk just
+        // read, and its value.
+        let mut rk = RK_NONE;
+        let mut rsx = NONE;
+        let mut rty = TYPE_NONE;
         for j in p.proj_start..p.proj_start + n {
             let pj = *cb.projections.at(j as usize);
+            let rk0 = replace(&mut rk, RK_NONE);
             // A member of a call's result (`Some(b)` of `v.pop()`) left a body with it: in the struct's own
             // file too, it satisfies its invariant, as the result itself does (`inv_called`).
             let res = (pj.kind == ir::PJ_FIELD || pj.kind == ir::PJ_DOWNCAST) && self.res_of.contains_key(&v);
@@ -7784,7 +13058,8 @@ extend<const B: usize> Prover<B> {
             }
             if pj.kind == ir::PJ_DEREF {
                 let vo = self.tm.at(v).op;
-                let pr = if !all && vo != T_MREF && vo != T_PREF && vo != T_REF && self.raw_ptr_ty(cm, ty) {
+                let raw = vo != T_MREF && vo != T_PREF && vo != T_REF && self.raw_ptr_ty(cm, ty);
+                let pr = if !all && raw {
                     self.ptr_read(cb, cm, state, v, NONE, pj.ty)
                 } else {
                     NONE
@@ -7792,27 +13067,39 @@ extend<const B: usize> Prover<B> {
                 v = if pr != NONE {
                     pr
                 } else {
-                    let raw = vo != T_MREF && vo != T_PREF && vo != T_REF && self.raw_ptr_ty(cm, ty);
+                    // A read of an invariant, or of a spec function one reaches: inside a block it holds.
+                    if raw && self.omi_on && !all && self.wpc != null {
+                        let g = self.held_cover(v, cm, pj.ty);
+                        let sp = self.wsp;
+                        self.oblige(
+                            unsafe &*self.wpc,
+                            g,
+                            OB_TYPE_INV << 56 | INV_SUB_OMI_READ << INV_SUB_SHIFT | sp.start as u64,
+                            sp,
+                            String::from_str("cannot prove that this read of an invariant lies inside a block it holds"),
+                            String::from_str(
+                                "an invariant reads memory through a raw pointer only inside the blocks it names with 'owns': no other write can change them",
+                            ),
+                        );
+                    }
                     let x = self.deref(state, v, cm, pj.ty);
                     // A struct behind a pointer keeps its invariant, where no write of this block is unproved:
                     // a read in an assignment proves those at other pointers first (`mi_close_at`).
                     if raw && self.tm.at(x).op == T_LOAD && self.mi_type(cm, pj.ty) {
+                        let fresh = self.mi_fresh.contains(&v);
                         self.mi_ld(v, cm, pj.ty, x);
-                        if !self.mi_fresh.contains(&v) {
+                        if !fresh {
                             self.mi_close_at(cb, state, v);
-                        }
-                    }
-                    if raw && self.mi_dirty.len() == 0 && self.tm.at(x).op == T_LOAD && !self.mi_seen.contains_key(&x) && self.mi_type(
-                        cm,
-                        pj.ty,
-                    ) && !self.mi_fresh.contains(&v) {
-                        self.mi_seen.insert(x, true);
-                        // Memory holds its blocks until a write opens it.
-                        let ov0 = replace(&mut self.ov, OV_MEM);
-                        let f = self.inv_of(cm, pj.ty, x, state);
-                        self.ov = ov0;
-                        if f != NONE {
-                            self.anchor(x, f);
+                            if self.mi_dirty.len() == 0 && !self.mi_seen.contains_key(&x) {
+                                self.mi_seen.insert(x, true);
+                                // Memory holds its blocks until a write opens it.
+                                let ov0 = replace(&mut self.ov, OV_MEM);
+                                let f = self.inv_of(cm, pj.ty, x, state);
+                                self.ov = ov0;
+                                if f != NONE {
+                                    self.anchor(x, f);
+                                }
+                            }
                         }
                     }
                     x
@@ -7825,7 +13112,13 @@ extend<const B: usize> Prover<B> {
                     self.tm.operands(v, &mut ms);
                     self.tm.pool(T_AGG, &ms, Num::<B>::zero())
                 } else {
-                    self.tm.make(Term::<B> { k: wide::<B>(pj.data), a: v, b: 0, op: T_DOWN, w: W_OTHER, sg: false })
+                    let dv = self.tm.make(
+                        Term::<B> { k: wide::<B>(pj.data), a: v, b: 0, op: T_DOWN, w: W_OTHER, sg: false },
+                    );
+                    if self.vleaf.contains_key(&v) {
+                        self.variant_facts(v, dv, dv, pj.data, 0, NODE_NONE);
+                    }
+                    dv
                 };
             } else if j + 1 < p.proj_start + n && self.ptr_index(cb, cm, p, j + 1 - p.proj_start) == PI_OWNED {
                 // An `@owned` field an index follows: the block, which holds the elements.
@@ -7848,15 +13141,59 @@ extend<const B: usize> Prover<B> {
                 }
             } else if pk == PI_MEM {
                 // An element of memory a raw pointer reaches: of the block or the inline array it points
-                // into (`ptr_read`), else a load in this epoch.
+                // into (`ptr_read`), else a load in this epoch. In a definition's walk, element `k` of the
+                // `ptr` of a slice or a `str` is element `k` of its view, on the paths where `k` is below
+                // its length (`rd_conds`).
                 let key = self.proj_key(cb, cm, state, &pj, ty, all);
-                let pr = if all {
+                let pr = if all && self.def_walk && rk0 != RK_NONE {
+                    self.view_read(cm, state, rk0, rsx, rty, key, pj.ty)
+                } else if all && self.def_walk {
+                    let e = switch self.ptr_slice.get(&v) {
+                        Some(ep) => *ep,
+                        None => 0u64,
+                    };
+                    if e != 0 {
+                        self.view_read(
+                            cm,
+                            state,
+                            (e & 0xFF) as u8,
+                            (e >> 8 & 0xFFFFFFFFu64) as u32,
+                            (e >> 40) as TypeId,
+                            key,
+                            pj.ty,
+                        )
+                    } else {
+                        NONE
+                    }
+                } else if all {
                     NONE
                 } else {
                     self.ptr_read(cb, cm, state, v, key, pj.ty)
                 };
-                if pr != NONE {
-                    v = pr;
+                // In a body, element `k` of a slice's `ptr` where the path shows `k` below its length.
+                let pr1 = if pr == NONE && !all && self.wpc != null {
+                    let e = switch self.ptr_slice.get(&v) {
+                        Some(ep) => *ep,
+                        None => 0u64,
+                    };
+                    if e != 0 {
+                        self.view_read_in(
+                            cm,
+                            state,
+                            (e & 0xFF) as u8,
+                            (e >> 8 & 0xFFFFFFFFu64) as u32,
+                            (e >> 40) as TypeId,
+                            key,
+                            pj.ty,
+                        )
+                    } else {
+                        NONE
+                    }
+                } else {
+                    pr
+                };
+                if pr1 != NONE {
+                    v = pr1;
                 } else {
                     let addr = self.elem_addr(v, key);
                     v = self.deref(state, addr, cm, pj.ty);
@@ -7864,14 +13201,41 @@ extend<const B: usize> Prover<B> {
             } else if pj.kind == ir::PJ_FIELD && pj.data == ir::IR_NONE && self.is_slice_ty(cm, ty) {
                 let sa = self.ast_of(self.slice.mid);
                 let len = self.text(self.slice.mid, sa.at_const(sa.at_const(pj.sub).as_data.field.name).span) == "len";
+                let sx = v;
                 v = self.slice_field(v, len);
+                if !len {
+                    let (dm, dd) = self.decl_of(cm, ty);
+                    rk = pick(dd != NODE_NONE && dm == self.smut.mid && dd == self.smut.node, RK_SLICE_MUT, RK_SLICE);
+                    rsx = sx;
+                    rty = ty;
+                    if (!all || self.def_walk) && !self.ptr_slice.contains_key(&v) {
+                        self.ptr_slice.insert(v, ty as u64 << 40 | sx as u64 << 8 | rk as u64);
+                    }
+                }
+                ty = pj.ty;
+                continue;
             } else {
+                let sd = self.decl_of(cm, ty);
+                let on_str = pj.kind == ir::PJ_FIELD && pj.data == ir::IR_NONE && sd.1 != NODE_NONE && sd.0 == self.strv.mid && sd.1 == self.strv.node;
+                let sx = v;
+                if on_str && self.str_ptr_field(&pj) {
+                    rk = RK_STR;
+                    rsx = v;
+                    rty = ty;
+                }
                 if pj.kind == ir::PJ_FIELD && pj.data == ir::PJ_UNION_FIELD {
                     self.union_coherence(cm, ty, v);
                 }
                 let key = self.proj_key(cb, cm, state, &pj, ty, all);
                 let (w, sg) = self.ty_of(cm, pj.ty);
                 v = self.sel(v, key, w, sg);
+                // A `str`'s `ptr` reaches its view as a slice's does (`ptr_slice`); its `len` is its view's
+                // length (`vlen`, what `s.len()` gives).
+                if on_str && rk == RK_STR && (!all || self.def_walk) && !self.ptr_slice.contains_key(&v) {
+                    self.ptr_slice.insert(v, ty as u64 << 40 | sx as u64 << 8 | RK_STR as u64);
+                } else if on_str && rk != RK_STR && self.tm.at(sx).op != T_AGG {
+                    v = self.vlen(sx, w, sg);
+                }
                 // A small aggregate member is the aggregate of its own members (`eta`), as a call's result
                 // is: `g[c]` of a long array of secrets and `Secret::new(x)` are one term where their
                 // values are. Not below a union's member, whose bytes its value is.
@@ -7900,7 +13264,6 @@ extend<const B: usize> Prover<B> {
         return v;
     }
 
-    // Whether type `ty` of module `m` is a slice (`[]T`, `[]mut T`).
     // Whether `ty` (module `m`) is a raw pointer type.
     fn raw_ptr_ty(self: &Self, m: ModuleId, ty: TypeId) bool {
         if ty == TYPE_NONE {
@@ -7910,6 +13273,23 @@ extend<const B: usize> Prover<B> {
         return self.ast_of(rm).type_at(rt).kind == TypeKind::TYPE_POINTER;
     }
 
+    // The element type of slice type `ty` (module `m`), with its module.
+    fn slice_elem(self: &Self, m: ModuleId, ty: TypeId) (ModuleId, TypeId) {
+        let (rm, rt) = self.resolve(m, ty);
+        let sy = *self.ast_of(rm).type_at(rt);
+        if sy.kind != TypeKind::TYPE_INSTANCE {
+            return rm, TYPE_NONE;
+        }
+        return rm, self.ast_of(rm).instance(sy.as_data.inst).args[0];
+    }
+
+    // Whether type `ty` of module `m` is `str`.
+    fn is_str_ty(self: &Self, m: ModuleId, ty: TypeId) bool {
+        let (dm, dd) = self.decl_of(m, ty);
+        return dd != NODE_NONE && dm == self.strv.mid && dd == self.strv.node;
+    }
+
+    // Whether type `ty` of module `m` is a slice (`[]T`, `[]mut T`).
     fn is_slice_ty(self: &Self, m: ModuleId, ty: TypeId) bool {
         if ty == TYPE_NONE {
             return false;
@@ -7920,6 +13300,285 @@ extend<const B: usize> Prover<B> {
         }
         let (dm, dd) = self.decl_of(m, ty);
         return dd != NODE_NONE && (dm == self.slice.mid && dd == self.slice.node || dm == self.smut.mid && dd == self.smut.node);
+    }
+
+    // Element `k` (of type `ety`) of the view of slice or `str` value `sx` (of type `sty`, kind `rk`), for a
+    // raw read through its `ptr`: its path holds `k` below the length (`rd_conds`); NONE where `k` is no
+    // integer.
+    fn view_read(self: &mut Self, cm: ModuleId, state: &Vector<u32>, rk: u8, sx: u32, sty: TypeId, k: u32, ety: TypeId) u32 {
+        if !self.tm.is_int(k) {
+            return NONE;
+        }
+        let (w, sg) = self.ty_of(cm, ety);
+        // A `str` made of a slice's `ptr` (`str::from_raw(s.ptr, n)`): the slice's elements, below both lengths.
+        let x = self.tm.at(sx);
+        if rk == RK_STR && x.op == T_AGG && x.b == 2 && self.ptr_slice.contains_key(&self.tm.args[x.a as usize]) {
+            let e = *self.ptr_slice.get(&self.tm.args[x.a as usize]).unwrap();
+            let n2 = self.tm.args[(x.a + 1) as usize];
+            let ki = self.index_key(k);
+            self.rd_conds.push(self.tm.cmp(T_LT, ki, n2));
+            return self.view_read(
+                cm,
+                state,
+                (e & 0xFF) as u8,
+                (e >> 8 & 0xFFFFFFFFu64) as u32,
+                (e >> 40) as TypeId,
+                k,
+                ety,
+            );
+        }
+        let (view, n) = if rk == RK_STR {
+            (self.view_v(sx), self.vlen(sx, self.pw, false))
+        } else {
+            let ep = if rk == RK_SLICE_MUT {
+                state[state.len() - 1]
+            } else {
+                self.slice_ep(cm, sty, state)
+            };
+            (self.view_s(sx, ep), self.slice_field(sx, true))
+        };
+        let ki = self.index_key(k);
+        let z = self.tm.int(Num::<B>::zero(), 64, false);
+        let lo = self.tm.cmp(T_LE, z, ki);
+        let hi = self.tm.cmp(T_LT, ki, n);
+        self.rd_conds.push(self.tm.and(lo, hi));
+        let e = self.seq_at(view, k, w, sg);
+        return pick(w == W_OTHER, self.eta(cm, ety, e, 0), e);
+    }
+
+    // The path conditions of the reads since the last call (`rd_conds`) onto `conds`: the definition then
+    // holds only on the paths they keep (`def_cut`).
+    fn take_rd(self: &mut Self, conds: &mut Vector<u32>) {
+        if self.rd_conds.len() == 0 {
+            return;
+        }
+        for q in 0..self.rd_conds.len() {
+            conds.push(self.rd_conds[q]);
+        }
+        self.rd_conds.clear();
+        self.def_cut = true;
+    }
+
+    // Whether a value of type `ty` writes through what it points at: 1 for a `[]mut T`, 2 for a `*mut T`,
+    // else 0.
+    fn mut_view_ty(self: &Self, m: ModuleId, ty: TypeId) u8 {
+        let (rm, rt) = self.resolve(m, ty);
+        let y = self.ast_of(rm).type_at(rt);
+        if y.kind == TypeKind::TYPE_POINTER {
+            return pick(y.qualifier == TypeQualifier::TYPE_QUAL_MUT as u8, 2u8, 0u8);
+        }
+        let (dm, dd) = self.decl_of(m, ty);
+        return pick(dd != NODE_NONE && dm == self.smut.mid && dd == self.smut.node, 1u8, 0u8);
+    }
+
+    // `view_read` in a body: the element where the path of the assignment (`wpc`) shows the index within the
+    // slice, else NONE.
+    fn view_read_in(
+        self: &mut Self,
+        cm: ModuleId,
+        state: &Vector<u32>,
+        rk: u8,
+        sx: u32,
+        sty: TypeId,
+        k: u32,
+        ety: TypeId,
+    ) u32 {
+        if !self.tm.is_int(k) || rk == RK_STR {
+            return NONE;
+        }
+        let n = self.slice_field(sx, true);
+        let ki = self.index_key(k);
+        let hi = self.tm.cmp(T_LT, ki, n);
+        if !self.holds_within(unsafe &*self.wpc, hi, FACT_STEPS) {
+            return NONE;
+        }
+        let r0 = self.rd_conds.len();
+        let e = self.view_read(cm, state, rk, sx, sty, k, ety);
+        self.rd_conds.truncate(r0);
+        return e;
+    }
+
+    // A slice over array value `x` of length `l` (a term): its length is `l` and its view in this memory
+    // epoch (`mutable`), or in every one, is the array's.
+    fn array_view(self: &mut Self, state: &Vector<u32>, pc: &mut Vector<u32>, x: u32, l: u32, mutable: bool) u32 {
+        let sv = self.tm.var(W_OTHER, false);
+        let n = self.slice_field(sv, true);
+        let ln = pick(self.tm.at(l).w == self.pw && !self.tm.at(l).sg, l, self.tm.unary(T_CAST, l, self.pw, false));
+        let e = self.tm.cmp(T_EQ, n, ln);
+        // A symbolic length is the cast of an exact expression (`arr_len_term`): the length is its value too.
+        let lx = self.tm.at(ln);
+        let e2 = if lx.op == T_CAST && exact_w(self.tm.at(lx.a).w) {
+            self.tm.and(e, self.tm.cmp(T_EQ, n, lx.a))
+        } else {
+            e
+        };
+        // A length `num / d` (`(N + 63) / 64`): `d * n <= num < d * n + d`, linear facts the solver uses.
+        let mut e3 = e2;
+        if lx.op == T_CAST && exact_w(self.tm.at(lx.a).w) && self.tm.at(lx.a).op == T_DIV && self.tm.at(
+            self.tm.at(lx.a).b,
+        ).op == T_INT {
+            let num = self.tm.at(lx.a).a;
+            let d = self.tm.at(lx.a).b;
+            let wn = self.widened(n, W_INT, true);
+            let ni = pick(wn != NONE, wn, n);
+            let dn = self.tm.arith(T_MUL, d, ni, W_INT, true);
+            let lo = self.tm.cmp(T_LE, dn, num);
+            let hi = self.tm.cmp(T_LT, num, self.tm.arith(T_ADD, dn, d, W_INT, true));
+            // `num` is at least 0: the length of a type that exists. And `num - (d - 1) <= d * n` (`N <= 64 * n`
+            // of `(N + 63) / 64`), the bound an index below `N` needs.
+            let d1 = self.tm.arith(T_SUB, d, self.tm.int(Num::<B>::one(), W_INT, true), W_INT, true);
+            let top = self.tm.cmp(T_LE, self.tm.arith(T_SUB, num, d1, W_INT, true), dn);
+            e3 = self.tm.and(e3, self.tm.and(lo, self.tm.and(hi, top)));
+        }
+        self.anchor(n, e3);
+        pc.push(e3);
+        let mut xs = Vector::<u32>::new();
+        xs.push(x);
+        xs.push(ln);
+        let va = self.seq_make(SQ_VIEWA, &xs);
+        // A clause's `old(..)` reads a mutable view in no epoch: the view the borrow starts with too.
+        let ep0 = self.tm.boolean(false);
+        self.sdef.insert(sv as u64 << 32 | ep0 as u64, va);
+        if mutable {
+            self.sdef.insert(sv as u64 << 32 | state[state.len() - 1] as u64, va);
+        }
+        return sv;
+    }
+
+    // The array whose elements are those of sequence `s` (`sel` reads them back).
+    fn arr_of(self: &mut Self, s: u32) u32 {
+        let mut xs = Vector::<u32>::new();
+        xs.push(s);
+        return self.tm.call(ARR_OF_KEY, &xs, W_OTHER, false);
+    }
+
+    // `arr_len_term` of the type of place `pl` of body `cb`: a member of an instance (`self.words` of a
+    // `BitSet<N>`) reads its declaration's parameters as the instance's arguments.
+    fn arr_len_place(self: &mut Self, cb: &ir::CoreBody, cm: ModuleId, pl: u32) u32 {
+        let p = *cb.places.at(pl as usize);
+        let mut binds = Vector::<u64>::new();
+        if p.proj_len != 0 && cb.projections.at((p.proj_start + p.proj_len - 1) as usize).kind == ir::PJ_FIELD {
+            let bty = self.proj_base_ty(cb, &p, p.proj_len - 1);
+            let (bm, bt) = self.resolve(cm, bty);
+            let y = *self.ast_of(bm).type_at(bt);
+            if y.kind == TypeKind::TYPE_INSTANCE {
+                let it = *self.ast_of(bm).instance(y.as_data.inst);
+                if it.decl != NODE_NONE && self.pkg().modules.at(it.module as usize).has_ast {
+                    let da = self.ast_of(it.module);
+                    let k = da.at_const(it.decl).kind;
+                    if k == NodeKind::NODE_STRUCT || k == NodeKind::NODE_ENUM {
+                        let gs = da.ext(it.decl).aggregate.generics;
+                        for i in 0..gs.len.min(it.n) {
+                            let g = unsafe da.list(gs)[i as usize];
+                            let (am, at) = self.resolve(bm, it.args[i as usize]);
+                            binds.push(it.module as u64 << 32 | g as u64);
+                            binds.push(am as u64 << 32 | at as u64);
+                        }
+                    }
+                }
+            }
+        }
+        let n0 = self.subst.len();
+        for j in 0..binds.len() {
+            self.subst.push(binds[j]);
+        }
+        let l = self.arr_len_term(cm, p.ty);
+        self.subst.truncate(n0);
+        return l;
+    }
+
+    // The length of array type `ty` (module `m`) as a term: its count, or the value of its symbolic length
+    // (a const parameter, `(N + 63) / 64`) in the walk's bindings; NONE for another type.
+    fn arr_len_term(self: &mut Self, m: ModuleId, ty: TypeId) u32 {
+        if ty == TYPE_NONE {
+            return NONE;
+        }
+        let (rm, rt) = self.resolve(m, ty);
+        let y = *self.ast_of(rm).type_at(rt);
+        if y.kind != TypeKind::TYPE_ARRAY {
+            return NONE;
+        }
+        if !y.arr_sym() {
+            return self.tm.int(wide::<B>(y.as_data.arr.len), self.pw, false);
+        }
+        let us = Ast::builtin(BuiltinType::BT_USIZE);
+        let (lm, lt) = self.resolve(rm, y.as_data.arr.len as TypeId);
+        let ly = *self.ast_of(lm).type_at(lt);
+        if ly.kind == TypeKind::TYPE_CONST {
+            let c = ly.cval();
+            let mut k = Num::<B>::zero();
+            k.set_limb(0, c.limb(0));
+            k.set_limb(1, c.limb(1));
+            return self.tm.int(Terms::<B>::wrap(k, 128, true), self.pw, false);
+        }
+        if ly.kind == TypeKind::TYPE_GENERIC {
+            let d = DefId { module: ly.module, node: ly.as_data.decl };
+            let c = self.const_arg(d, lm, us);
+            return pick(c != NONE, c, self.param_var(d, lm, us));
+        }
+        if ly.kind != TypeKind::TYPE_CONST_EXPR {
+            return NONE;
+        }
+        let lin = *self.ast_of(lm).const_lin_at(ly.as_data.inst);
+        // The form as the source spells it (`N + 63`): the parameters' terms, then the constant, so a clause's
+        // `(N as int + 63) / 64` is the same term.
+        let mut sum = NONE;
+        for i in 0..lin.n {
+            let d = unsafe lin.p[i as usize];
+            let c0 = self.const_arg(d, lm, us);
+            let pv = pick(c0 != NONE, c0, self.param_var(d, lm, us));
+            let wv = self.widened(pv, W_INT, true);
+            let pi = if wv != NONE {
+                wv
+            } else {
+                self.tm.unary(T_CAST, pv, W_INT, true)
+            };
+            let ci = unsafe lin.c[i as usize];
+            let t = if ci == i128::one() {
+                pi
+            } else {
+                let mut cn = Num::<B>::zero();
+                cn.set_limb(0, ci.limb(0));
+                cn.set_limb(1, ci.limb(1));
+                let ct = self.tm.int(Terms::<B>::wrap(cn, 128, true), W_INT, true);
+                self.tm.arith(T_MUL, ct, pi, W_INT, true)
+            };
+            sum = if sum == NONE {
+                t
+            } else {
+                self.tm.arith(T_ADD, sum, t, W_INT, true)
+            };
+        }
+        let mut kk = Num::<B>::zero();
+        kk.set_limb(0, lin.k.limb(0));
+        kk.set_limb(1, lin.k.limb(1));
+        let kt = self.tm.int(Terms::<B>::wrap(kk, 128, true), W_INT, true);
+        if sum == NONE {
+            sum = kt;
+        } else if !lin.k.is_zero() {
+            sum = self.tm.arith(T_ADD, sum, kt, W_INT, true);
+        }
+        let dv = lin.div_of();
+        if dv != i128::one() {
+            let mut dn = Num::<B>::zero();
+            dn.set_limb(0, dv.limb(0));
+            dn.set_limb(1, dv.limb(1));
+            sum = self.tm.arith(T_DIV, sum, self.tm.int(Terms::<B>::wrap(dn, 128, true), W_INT, true), W_INT, true);
+        }
+        // The length of a type that exists fits `usize`: the cast keeps the value.
+        let c = self.tm.unary(T_CAST, sum, self.pw, false);
+        if !self.seld.contains_key(&c) {
+            self.seld.insert(c, true);
+            let e = self.tm.cmp(T_EQ, c, sum);
+            self.anchor(c, e);
+        }
+        return c;
+    }
+
+    // Whether field projection `pj` of a `str` names its `ptr` member.
+    fn str_ptr_field(self: &Self, pj: &ir::Projection) bool {
+        let sa = self.ast_of(self.strv.mid);
+        return pj.sub != NODE_NONE && self.text(self.strv.mid, sa.at_const(sa.at_const(pj.sub).as_data.field.name).span) == "ptr";
     }
 
     // A field of slice `v`: its length (`len`) is the sequence's, and its pointer is not null where the
@@ -7955,6 +13614,11 @@ extend<const B: usize> Prover<B> {
     // (key != k && r == v'[key])`; of an aggregate of at most 64 members `!(0 <= key < n) ||
     // (key == 0 && r == m0) || ..`.
     fn sel(self: &mut Self, v: u32, key: u32, w: u16, sg: bool) u32 {
+        // An array made of a sequence (`arr_of`): the sequence's element.
+        let ao = self.tm.at(v);
+        if ao.op == T_CALL && ao.b == 1 && ao.k == u64_val::<B>(ARR_OF_KEY) {
+            return self.seq_at(self.tm.args[ao.a as usize], key, w, sg);
+        }
         if self.tm.at(key).op != T_INT {
             if let Some(src) = self.eta_src.get(&v) {
                 return self.sel(*src, key, w, sg);
@@ -8130,7 +13794,7 @@ extend<const B: usize> Prover<B> {
             if ix >= 0 {
                 return self.tm.int(wide::<B>(ix), 64, false);
             }
-            return self.tm.int(wide::<B>(pj.sub) + Num::<B>::one().shl(40), 64, false);
+            return self.tm.int(wide::<B>(pj.sub) + Num::<B>::one().shl(GHOST_KEY_SHIFT), 64, false);
         }
         return self.tm.int(wide::<B>(pj.data), 64, false);
     }
@@ -8152,10 +13816,15 @@ extend<const B: usize> Prover<B> {
         let c = self.tm.unary(T_CAST, x, 64, false);
         if !self.seld.contains_key(&c) {
             self.seld.insert(c, true);
+            // A value a `u64` holds keeps its value: one at least 0, and below 2^64 for a wider source.
             let nn = self.nonneg(x);
-            let neg = self.tm.not(nn);
+            let mut out = self.tm.not(nn);
+            if t.w > 64 {
+                let top = self.tm.int(Num::<B>::one().shl(64), t.w, t.sg);
+                out = self.tm.or(out, self.tm.cmp(T_LE, top, x));
+            }
             let eq = self.tm.cmp(T_EQ, c, x);
-            let f = self.tm.or(neg, eq);
+            let f = self.tm.or(out, eq);
             self.anchor(c, f);
         }
         return c;
@@ -8420,7 +14089,8 @@ extend<const B: usize> Prover<B> {
 
     // Reference `r` (`T_MREF`, `T_PREF`) of body `cb` now refers to value `nv`: its local or slot changes
     // in that member only. A local a load may read (`is_mem`, and a pointer or reference of the path reaches
-    // it) makes a new epoch, as `write_place` does: no other load reads a `&mut` parameter's referent.
+    // the member, `reached_path`) makes a new epoch, as `write_place` does: no other load reads a `&mut`
+    // parameter's referent.
     fn ref_set(self: &mut Self, cb: &ir::CoreBody, state: &mut Vector<u32>, r: u32, nv: u32) {
         let x = self.tm.at(r);
         let tg = self.ref_target(r);
@@ -8448,7 +14118,7 @@ extend<const B: usize> Prover<B> {
                 let q = n - 1 - q0;
                 let (cm, cty) = self.pref_cty(e, q);
                 let kx = self.tm.at(self.pref_key[(a0 + q) as usize]);
-                blk = blk || kx.op == T_INT && kx.k.shr(41) == Num::<B>::one();
+                blk = blk || kx.op == T_INT && kx.k.shr(OWN_KEY_SHIFT) == Num::<B>::one();
                 if self.is_union_ty(cm, cty) && !blk {
                     let fr = self.tm.var(W_OTHER, false);
                     cur = self.tm.upd(fr, self.pref_key[(a0 + q) as usize], cur);
@@ -8461,7 +14131,14 @@ extend<const B: usize> Prover<B> {
         } else {
             state.set(tg as usize, nv);
         }
-        if tg as usize < self.is_mem.len() && self.is_mem[tg as usize] && self.reached(tg) {
+        let mut keys = Vector::<u32>::new();
+        if x.op == T_PREF {
+            let e = x.a as usize;
+            for q in self.pref_at[e]..self.pref_at[e] + self.pref_n[e] {
+                keys.push(self.pref_key[q as usize]);
+            }
+        }
+        if tg as usize < self.is_mem.len() && self.is_mem[tg as usize] && self.reached_path(tg, &keys) {
             let k = state.len() - 1;
             let ep0 = state[k];
             state.set(k, self.tm.var(W_OTHER, false));
@@ -8473,6 +14150,40 @@ extend<const B: usize> Prover<B> {
         let x = self.tm.at(r);
         if x.op == T_REF {
             return x.a;
+        }
+        if let Some(e) = self.ro_ref.get(&r) {
+            let (dv, ep) = ((*e >> 32) as u32, (*e & 0xFFFFFFFFu64) as u32);
+            if ep == state[state.len() - 1] && self.tm.at(dv).op == T_REF {
+                self.fp_bad = self.fp_bad || self.fp_col;
+                return self.tm.at(dv).a;
+            }
+        }
+        // A shared reference to a place of the body walked: the place's value in the state now (the caller's,
+        // in a callee's clauses).
+        if let Some(pl) = self.ref_place.get(&r) {
+            let pl0 = (*pl >> 32) as u32;
+            let at = (*pl & 0xFFFFFFFFu64) as usize;
+            let mut st = if self.mem != null {
+                (unsafe &*self.mem).clone()
+            } else {
+                state.clone()
+            };
+            let bp = self.b;
+            let n = self.ref_locals[at] as usize;
+            let mut ok = true;
+            for q in at + 1..at + 1 + n {
+                let l = (self.ref_locals[q] >> 32) as usize;
+                ok = ok && l < st.len();
+                if ok {
+                    st.set(l, (self.ref_locals[q] & 0xFFFFFFFFu64) as u32);
+                }
+            }
+            if ok && !self.ref_reading.contains(&r) {
+                self.ref_reading.push(r);
+                let v = self.read_place(unsafe &*bp, (unsafe &*bp).module, &mut st, pl0, false);
+                let _ = self.ref_reading.pop();
+                return v;
+            }
         }
         // A reference to an element of a container: the element of its view.
         let sk = self.sq_of(r);
@@ -8508,21 +14219,1532 @@ extend<const B: usize> Prover<B> {
                 return v;
             }
         }
+        // A member of the value at a root pointer (`ma_path`).
+        if x.op == T_CALL && !self.ma_base.is_empty() {
+            let mut keys = Vector::<u32>::new();
+            let mut tys = Vector::<TypeId>::new();
+            let mut sub = Vector::<u64>::new();
+            let (root, rt) = self.ma_path(r, cm, ty, &mut keys, &mut tys, &mut sub);
+            if root != NONE {
+                let rm = (rt >> 32) as ModuleId;
+                let outer = replace(&mut self.subst, sub);
+                let mut v = self.deref(state, root, rm, (rt & 0xFFFFFFFFu64) as TypeId);
+                for q in 0..keys.len() {
+                    let (w, sg) = self.ty_of(rm, tys[q]);
+                    v = self.sel(v, keys[q], w, sg);
+                }
+                self.subst = outer;
+                return v;
+            }
+        }
         let (w, sg) = self.ty_of(cm, ty);
         let ep = state[state.len() - 1];
-        let now = self.tm.make(Term::<B> { k: Num::<B>::zero(), a: r, b: ep, op: T_LOAD, w: w, sg: sg });
+        let now = self.load_of(r, ep, cm, ty);
+        if self.fp_col {
+            if ep == self.fp_ep {
+                self.fp_buf.push(r);
+                self.fp_buf.push(self.layout_key(cm, ty, 0));
+                self.fp_buf.push(self.first_key(cm, ty));
+                self.fp_buf.push(self.size_term(cm, ty));
+                let g = self.fp_guard();
+                self.fp_buf.push(g);
+            } else {
+                self.fp_bad = true;
+            }
+        }
         // A struct a write through this pointer gave its value in this epoch (`mi_forward`).
         if let Some(fv) = self.mi_fwd.get(&now) {
             return *fv;
         }
+        // The facts of the load read other epochs and other types of these bytes: not the definition's
+        // reads (`ep_frame` takes a region of another type as one that may overlap).
+        let col = replace(&mut self.fp_col, false);
+        let pv = self.pun_read(state, r, ep, cm, ty);
+        if pv != NONE {
+            self.fp_col = col;
+            return pv;
+        }
+        self.pun_link(now, r, ep, cm, ty);
+        if !self.wr_ep.is_empty() {
+            self.sep_read(state, now, r, ep, cm, ty);
+        }
+        if !self.al_ep.is_empty() {
+            self.alloc_read(state, now, r, ep, cm, ty);
+        }
+        if self.fr_of.len() != 0 {
+            self.frame_facts(state, now, r, ep, cm, ty);
+        }
+        self.fwd_alias(now, r, ep, cm, ty);
+        self.fp_col = col;
         // A shared reference the body was passed: no write changes its referent while the call runs (a
-        // write needs `&mut` or an `UnsafeCell`), but in the members that may hold a cell, read now.
+        // write needs `&mut` or an `UnsafeCell`), but in the members that may hold a cell, read now. A
+        // slice or vector read so has its length's bound (`len_cap`).
         if !self.sref.contains(&r) {
+            self.len_cap(cm, ty, now);
             return now;
         }
         let f = self.tm.boolean(false);
-        let fixed = self.tm.make(Term::<B> { k: Num::<B>::zero(), a: r, b: f, op: T_LOAD, w: w, sg: sg });
-        return self.cell_members(cm, ty, fixed, now);
+        let fixed = self.load_of(r, f, cm, ty);
+        let v = self.cell_members(cm, ty, fixed, now);
+        self.len_cap(cm, ty, v);
+        return v;
+    }
+
+    // ---- Footprints: the memory a call or a drop writes ----
+
+    // The footprint of a call of `d` with type arguments `binds` (`subst` pairs, `call_binds`): the regions
+    // of its parameters' referents it may write (`fp_par` from the index `>> 32`, `& 0xFFFFFFFF` of them),
+    // or FP_ALL where it may write memory none names: through a pointer no parameter's path gives, a
+    // static, a callee of no known footprint, or code a type argument picks. A callee that never returns
+    // (`panics`) writes nothing on the paths after the call.
+    fn foot_of(self: &mut Self, d: DefId, binds: &Vector<u64>) u64 {
+        if d.node == NODE_NONE || (d.node & NODE_BODY) != 0 || !self.pkg().modules.at(d.module as usize).has_ast {
+            return FP_ALL;
+        }
+        // An interface's member: the conformance the call dispatches to runs, not the default body. An
+        // order's comparison writes no heap or parameter memory (it may write statics): each conformance's
+        // proof shows its own does not (`cmp_foot`).
+        let ic = self.ast_of(d.module).container_of(d.node);
+        if ic != NODE_NONE && self.ast_of(d.module).at_const(ic).kind == NodeKind::NODE_INTERFACE {
+            return pick(self.cmp_member(d), FP_STATIC, FP_ALL);
+        }
+        // A modeled integer or float operation reads its operands only (`wide_op`, `soft_op`).
+        if self.wide_kind(d) != 0 || self.soft_kind(d) != 0 {
+            return 0;
+        }
+        let mut key = skey_mix(1, d.module as u64 << 32 | d.node as u64);
+        for j in 0..binds.len() / 2 {
+            let b = binds[2 * j + 1];
+            key = skey_mix(
+                skey_mix(key, binds[2 * j]),
+                self.type_key((b >> 32) as ModuleId, (b & 0xFFFFFFFFu64) as TypeId, 0),
+            );
+        }
+        if let Some(v) = self.fp_memo.get(&key) {
+            return *v;
+        }
+        // A call of a function whose footprint is under way (recursion): taken to write nothing, which holds
+        // where the footprint comes out empty; the footprints computed on that guess are kept only then.
+        for j in 0..self.fp_busy.len() {
+            if self.fp_busy[j] == key {
+                self.fp_guess.set(j, true);
+                for q in j + 1..self.fp_busy.len() {
+                    self.fp_rests.set(q, true);
+                }
+                return 0;
+            }
+        }
+        if self.fp_busy.len() >= FP_DEPTH {
+            return FP_ALL;
+        }
+        let cbp = self.kept(d);
+        if cbp == null {
+            self.fp_memo.insert(key, FP_ALL);
+            return FP_ALL;
+        }
+        self.fp_busy.push(key);
+        self.fp_guess.push(false);
+        self.fp_rests.push(false);
+        let n0 = self.subst.len();
+        self.subst.extend_copy(binds);
+        let (f0, rr) = self.foot_body(unsafe &*cbp);
+        self.subst.truncate(n0);
+        let _ = self.fp_busy.pop();
+        let guessed = self.fp_guess.pop().unwrap();
+        let rests = self.fp_rests.pop().unwrap();
+        let f = pick(guessed && (f0 == FP_ALL || (f0 & FP_LEN) != 0), FP_ALL, f0);
+        if rests {
+            return f;
+        }
+        self.fp_memo.insert(key, f);
+        self.rp_memo.insert(key, rr);
+        return f;
+    }
+
+    // The region the result of a call of `d` (`binds` as `foot_of`) points to, NONE where unknown.
+    fn res_place(self: &mut Self, d: DefId, binds: &Vector<u64>) u32 {
+        if self.foot_of(d, binds) == FP_ALL {
+            return NONE;
+        }
+        let mut key = skey_mix(1, d.module as u64 << 32 | d.node as u64);
+        for j in 0..binds.len() / 2 {
+            let b = binds[2 * j + 1];
+            key = skey_mix(
+                skey_mix(key, binds[2 * j]),
+                self.type_key((b >> 32) as ModuleId, (b & 0xFFFFFFFFu64) as TypeId, 0),
+            );
+        }
+        return switch self.rp_memo.get(&key) {
+            Some(r) => *r,
+            None => NONE,
+        };
+    }
+
+    // The place `p` of body `cb` names as a region: the parameter, its steps in `steps`; PD_LOCAL for a
+    // place of the body's own frame, PD_UNKNOWN for one no parameter's path names. `pdp` and `pds`
+    // describe the place each local pointer points to (`foot_body`). An element or a variant stands for
+    // the whole member it is in.
+    fn fp_place(
+        self: &Self,
+        cb: &ir::CoreBody,
+        p: &ir::Place,
+        pdp: &Vector<u32>,
+        pds: &Vector<Vector<u32>>,
+        steps: &mut Vector<u32>,
+    ) u32 {
+        steps.clear();
+        let base = p.base as usize;
+        if cb.locals.at(base).storage == ir::LS_STATIC_REF {
+            for q in 0..p.proj_len {
+                let pj = *cb.projections.at((p.proj_start + q) as usize);
+                if pj.kind == ir::PJ_DEREF {
+                    return PD_UNKNOWN;
+                }
+                if pj.kind == ir::PJ_INDEX_CONST || pj.kind == ir::PJ_INDEX_OP {
+                    let (bm, bt) = self.resolve(cb.module, self.proj_base_ty(cb, p, q));
+                    let bk = self.ast_of(bm).type_at(bt).kind;
+                    if bk == TypeKind::TYPE_SLICE || bk == TypeKind::TYPE_POINTER {
+                        return PD_UNKNOWN;
+                    }
+                }
+            }
+            return PD_STATIC;
+        }
+        let mut par = PD_LOCAL;
+        let mut j: u32 = 0;
+        if p.proj_len != 0 && cb.projections.at(p.proj_start as usize).kind == ir::PJ_DEREF {
+            par = pdp[base];
+            if par == PD_UNKNOWN {
+                return PD_UNKNOWN;
+            }
+            steps.extend_copy(&pds[base]);
+            j = 1;
+        }
+        for q in j..p.proj_len {
+            let pj = *cb.projections.at((p.proj_start + q) as usize);
+            if pj.kind == ir::PJ_DEREF {
+                if par == PD_LOCAL || par == PD_STATIC {
+                    return PD_UNKNOWN;
+                }
+                steps.push(FP_DEREF);
+            } else if pj.kind == ir::PJ_FIELD && pj.data != ir::PJ_UNION_FIELD {
+                let ix = if pj.data == ir::IR_NONE {
+                    self.field_index(cb.module, self.proj_base_ty(cb, p, q), pj.sub)
+                } else {
+                    pj.data as i64
+                };
+                if ix < 0 && pj.data == ir::IR_NONE && q + 1 == p.proj_len {
+                    let (dm, dn) = self.decl_of(cb.module, self.proj_base_ty(cb, p, q));
+                    if dn != NODE_NONE && self.pkg().modules.at(dm as usize).has_ast && self.ast_of(dm).is_ghost_field(
+                        pj.sub,
+                    ) {
+                        steps.push(FP_GHOST);
+                        return par;
+                    }
+                }
+                if ix < 0 {
+                    return PD_UNKNOWN;
+                }
+                steps.push(ix as u32);
+            } else {
+                // An element of a slice or through a raw pointer: memory the value points to, not its
+                // storage; through a pointer into an array (`FP_ELEMS`), an element of that array.
+                let (bm, bt) = self.resolve(cb.module, self.proj_base_ty(cb, p, q));
+                let bk = self.ast_of(bm).type_at(bt).kind;
+                let elems = q == 0 && bk == TypeKind::TYPE_POINTER && pds[base].len() != 0 && pds[base][pds[base].len() - 1] == FP_ELEMS && pdp[base] != PD_UNKNOWN && pdp[base] != PD_LOCAL && pdp[base] != PD_STATIC;
+                if (bk == TypeKind::TYPE_SLICE || bk == TypeKind::TYPE_POINTER) && !elems {
+                    return PD_UNKNOWN;
+                }
+                for q2 in q + 1..p.proj_len {
+                    if cb.projections.at((p.proj_start + q2) as usize).kind == ir::PJ_DEREF {
+                        return PD_UNKNOWN;
+                    }
+                }
+                if elems {
+                    steps.extend_copy(&pds[base]);
+                    return pdp[base];
+                }
+                if pj.kind == ir::PJ_INDEX_CONST || pj.kind == ir::PJ_INDEX_OP {
+                    steps.push(FP_ELEMS);
+                }
+                return par;
+            }
+        }
+        return par;
+    }
+
+    // The place pointer operand `o` of `cb` points to (`fp_place`).
+    fn fp_operand(
+        self: &Self,
+        cb: &ir::CoreBody,
+        o: u32,
+        pdp: &Vector<u32>,
+        pds: &Vector<Vector<u32>>,
+        steps: &mut Vector<u32>,
+    ) u32 {
+        steps.clear();
+        let op = *cb.operands.at(o as usize);
+        if op.kind != ir::OP_COPY && op.kind != ir::OP_MOVE {
+            return PD_UNKNOWN;
+        }
+        let p = *cb.places.at(op.data as usize);
+        // A place of no pointer type passed for a reference (an implicit borrow): the place itself.
+        let pty = if p.proj_len == 0 {
+            cb.locals.at(p.base as usize).ty
+        } else {
+            cb.projections.at((p.proj_start + p.proj_len - 1) as usize).ty
+        };
+        let pk = self.ast_of(cb.module).type_at(pty).kind;
+        if pty != TYPE_NONE && pk != TypeKind::TYPE_REFERENCE && pk != TypeKind::TYPE_POINTER {
+            return self.fp_place(cb, &p, pdp, pds, steps);
+        }
+        if p.proj_len == 0 {
+            steps.extend_copy(&pds[p.base as usize]);
+            return pdp[p.base as usize];
+        }
+        // The pointer a place holds: what it points to, past one more step.
+        let par = self.fp_place(cb, &p, pdp, pds, steps);
+        if par == PD_LOCAL || par == PD_STATIC || par == PD_UNKNOWN {
+            return PD_UNKNOWN;
+        }
+        steps.push(FP_DEREF);
+        return par;
+    }
+
+    // Body `cb`'s footprint (`foot_of`) and the region its result points to (NONE: unknown), with the
+    // callee's type arguments in `subst`. Each pointer local defined once points to the place its
+    // definition names: a borrow, a copy or cast of a pointer, a pointer into an array moved by elements,
+    // a call's result.
+    // Number of whole-local assignments and call destinations for each local in `cb`.
+    fn local_def_counts(cb: &ir::CoreBody) Vector<u32> {
+        let n = cb.locals.len();
+        let mut defs = Vector::<u32>::with_capacity(n);
+        defs.resize_default(n);
+        for bi in 0..cb.blocks.len() {
+            let bk = *cb.blocks.at(bi);
+            for si in bk.stmt_start..bk.stmt_start + bk.stmt_len {
+                let st = *cb.statements.at(si as usize);
+                if st.kind == ir::ST_ASSIGN && cb.places.at(st.place as usize).proj_len == 0 {
+                    let l = cb.places.at(st.place as usize).base as usize;
+                    defs.set(l, defs[l] + 1);
+                }
+            }
+            if bk.term.kind == ir::TM_CALL {
+                for j in bk.term.dests_start..bk.term.dests_start + bk.term.dests_len {
+                    let dp = cb.dest_pool[j as usize];
+                    if dp != ir::IR_NONE && cb.places.at(dp as usize).proj_len == 0 {
+                        let l = cb.places.at(dp as usize).base as usize;
+                        defs.set(l, defs[l] + 1);
+                    }
+                }
+            }
+        }
+        return defs;
+    }
+
+    fn foot_body(self: &mut Self, cb: &ir::CoreBody) (u64, u32) {
+        let n = cb.locals.len();
+        let a = self.ast_of(cb.module);
+        let mut pdp = Vector::<u32>::with_capacity(n);
+        let mut pds = Vector::<Vector<u32>>::with_capacity(n);
+        for l in 0..n {
+            let par = l >= cb.returns as usize && l < (cb.returns + cb.args) as usize;
+            let k = a.type_at(cb.locals.at(l).ty).kind;
+            let ptr = k == TypeKind::TYPE_REFERENCE || k == TypeKind::TYPE_POINTER;
+            pdp.push(pick(par && ptr, (l as u32).wrapping_sub(cb.returns), pick(par, PD_LOCAL, PD_UNKNOWN)));
+            pds.push(Vector::<u32>::new());
+        }
+        let first = cb.returns as usize;
+        let past = (cb.returns + cb.args) as usize;
+        let mut steps = Vector::<u32>::new();
+        let mut binds = Vector::<u64>::new();
+        let defs = Prover::<B>::local_def_counts(cb);
+        for l in first..past {
+            if defs[l] != 0 {
+                pdp.set(l, PD_UNKNOWN);
+            }
+        }
+        // Two rounds: a definition may come after a use in the block order.
+        for _round in 0..2 {
+            for bi in 0..cb.blocks.len() {
+                let bk = *cb.blocks.at(bi);
+                for si in bk.stmt_start..bk.stmt_start + bk.stmt_len {
+                    let st = *cb.statements.at(si as usize);
+                    if st.kind != ir::ST_ASSIGN {
+                        continue;
+                    }
+                    let pl = *cb.places.at(st.place as usize);
+                    if pl.proj_len != 0 || defs[pl.base as usize] != 1 || pl.base as usize >= first && pl.base as usize < past {
+                        continue;
+                    }
+                    let rv = *cb.rvalues.at(st.rvalue as usize);
+                    let par = if rv.kind == ir::RV_REF || rv.kind == ir::RV_ADDR {
+                        self.fp_place(cb, cb.places.at(rv.a as usize), &pdp, &pds, &mut steps)
+                    } else if rv.kind == ir::RV_BINARY && (rv.c == tt::TokenType::Plus as u8 || rv.c == tt::TokenType::Minus as u8) {
+                        // A pointer into an array (`FP_ELEMS`) moved by elements: an element of that
+                        // array, as an index through it is.
+                        let par = self.fp_operand(cb, rv.a, &pdp, &pds, &mut steps);
+                        if par != PD_UNKNOWN && par != PD_LOCAL && par != PD_STATIC && steps.len() != 0 && steps[steps.len() - 1] == FP_ELEMS {
+                            par
+                        } else {
+                            PD_UNKNOWN
+                        }
+                    } else if rv.kind == ir::RV_USE || rv.kind == ir::RV_CAST {
+                        let par = self.fp_operand(cb, rv.a, &pdp, &pds, &mut steps);
+                        if rv.kind == ir::RV_CAST && self.casts_view(cb, &rv) {
+                            steps.push(FP_VIEW);
+                            steps.push(self.view_ix(cb, &rv));
+                        }
+                        par
+                    } else {
+                        PD_UNKNOWN
+                    };
+                    pdp.set(pl.base as usize, par);
+                    pds.index_mut(pl.base as usize).clear();
+                    pds.index_mut(pl.base as usize).extend_copy(&steps);
+                }
+                let t = bk.term;
+                if t.kind != ir::TM_CALL || t.dests_len != 1 || t.callee.node == NODE_NONE {
+                    continue;
+                }
+                let dp = cb.dest_pool[t.dests_start as usize];
+                if dp == ir::IR_NONE || cb.places.at(dp as usize).proj_len != 0 || defs[cb.places.at(dp as usize).base as usize] != 1 {
+                    continue;
+                }
+                let l = cb.places.at(dp as usize).base as usize;
+                if l >= first && l < past {
+                    continue;
+                }
+                binds.clear();
+                let _ = self.call_binds(cb, cb.module, &t, &mut binds);
+                let rr = self.res_place(t.callee, &binds);
+                if rr == NONE || self.fp_par[rr as usize] >= t.args_len {
+                    continue;
+                }
+                let par = self.fp_operand(
+                    cb,
+                    cb.oper_pool[(t.args_start + self.fp_par[rr as usize]) as usize],
+                    &pdp,
+                    &pds,
+                    &mut steps,
+                );
+                if par == PD_UNKNOWN || par == PD_LOCAL || par == PD_STATIC {
+                    pdp.set(l, par);
+                    continue;
+                }
+                self.fp_append(rr, &binds, &mut steps);
+                pdp.set(l, par);
+                pds.index_mut(l).clear();
+                pds.index_mut(l).extend_copy(&steps);
+            }
+        }
+        // The writes: through a pointer, a callee's, a drop's, or a static.
+        let mut rpar = Vector::<u32>::new();
+        let mut rst = Vector::<Vector<u32>>::new();
+        let mut stat = false;
+        for bi in 0..cb.blocks.len() {
+            let bk = *cb.blocks.at(bi);
+            for si in bk.stmt_start..bk.stmt_start + bk.stmt_len {
+                let st = *cb.statements.at(si as usize);
+                if st.kind != ir::ST_ASSIGN {
+                    continue;
+                }
+                let rv = *cb.rvalues.at(st.rvalue as usize);
+                if rv.kind == ir::RV_INTRINSIC && (rv.c == ir::IN_ASM || rv.c == ir::IN_VOLATILE_STORE) {
+                    return FP_ALL, NONE;
+                }
+                let pl = *cb.places.at(st.place as usize);
+                let par = self.fp_place(cb, &pl, &pdp, &pds, &mut steps);
+                if par == PD_UNKNOWN {
+                    return FP_ALL, NONE;
+                }
+                if par == PD_STATIC {
+                    stat = true;
+                } else if par != PD_LOCAL {
+                    rpar.push(par);
+                    rst.push(steps.clone());
+                }
+            }
+            let t = bk.term;
+            if t.kind == ir::TM_CALL {
+                let c = t.callee;
+                if c.node == NODE_NONE || (c.node & NODE_BODY) != 0 {
+                    return FP_ALL, NONE;
+                }
+                if !self.is_ghost(c) && !self.panics(c) {
+                    if t.intr == ir::CI_MEMCPY || t.intr == ir::CI_MEMMOVE || t.intr == ir::CI_MEMSET {
+                        let par = self.fp_operand(cb, cb.oper_pool[t.args_start as usize], &pdp, &pds, &mut steps);
+                        if par == PD_UNKNOWN {
+                            return FP_ALL, NONE;
+                        }
+                        if par == PD_STATIC {
+                            stat = true;
+                        } else if par != PD_LOCAL {
+                            rpar.push(par);
+                            rst.push(steps.clone());
+                        }
+                    } else if t.intr != ir::CI_NONE {
+                        return FP_ALL, NONE;
+                    } else if self.is_memcmp(c) {
+                        // `memcmp` reads its operands only (`mem_compare`): it writes its result.
+                    } else if self.cancel_item(c) {
+                        // A compiled cancellation edge writes the running task's record only, which no
+                        // program names.
+                    } else if self.alloc_call(c) != AK_NONE {
+                        // An allocator's call writes the allocator and, for `dealloc` and `realloc`, the block
+                        // it takes: no other block its caller holds (`alloc_read`).
+                        let n = pick(self.alloc_call(c) == AK_ALLOC, 1u32, 2u32);
+                        if t.args_len < n {
+                            return FP_ALL, NONE;
+                        }
+                        for q in 0..n {
+                            let par = self.fp_operand(
+                                cb,
+                                cb.oper_pool[(t.args_start + q) as usize],
+                                &pdp,
+                                &pds,
+                                &mut steps,
+                            );
+                            if par == PD_UNKNOWN || par == PD_STATIC {
+                                return FP_ALL, NONE;
+                            }
+                            if par != PD_LOCAL {
+                                rpar.push(par);
+                                rst.push(steps.clone());
+                            }
+                        }
+                    } else if !self.reads_only(c, 0) {
+                        binds.clear();
+                        let _ = self.call_binds(cb, cb.module, &t, &mut binds);
+                        let f = self.foot_of(c, &binds);
+                        if f == FP_ALL {
+                            return FP_ALL, NONE;
+                        }
+                        if (f & FP_STATIC) != 0 {
+                            stat = true;
+                        }
+                        for i in (f >> 32) as u32..(f >> 32) as u32 + (f & FP_LEN) as u32 {
+                            let q = self.fp_par[i as usize];
+                            if q >= t.args_len {
+                                return FP_ALL, NONE;
+                            }
+                            let par = self.fp_operand(
+                                cb,
+                                cb.oper_pool[(t.args_start + q) as usize],
+                                &pdp,
+                                &pds,
+                                &mut steps,
+                            );
+                            if par == PD_UNKNOWN {
+                                return FP_ALL, NONE;
+                            }
+                            if par == PD_LOCAL {
+                                continue;
+                            }
+                            if par == PD_STATIC {
+                                for s in self.fp_at[i as usize]..self.fp_at[i as usize] + self.fp_n[i as usize] {
+                                    if self.fp_steps[s as usize] == FP_DEREF {
+                                        return FP_ALL, NONE;
+                                    }
+                                }
+                                stat = true;
+                                continue;
+                            }
+                            self.fp_append(i, &binds, &mut steps);
+                            rpar.push(par);
+                            rst.push(steps.clone());
+                        }
+                    }
+                }
+                for j in t.dests_start..t.dests_start + t.dests_len {
+                    let dp = cb.dest_pool[j as usize];
+                    if dp == ir::IR_NONE {
+                        continue;
+                    }
+                    let par = self.fp_place(cb, cb.places.at(dp as usize), &pdp, &pds, &mut steps);
+                    if par == PD_UNKNOWN {
+                        return FP_ALL, NONE;
+                    }
+                    if par == PD_STATIC {
+                        stat = true;
+                    } else if par != PD_LOCAL {
+                        rpar.push(par);
+                        rst.push(steps.clone());
+                    }
+                }
+            } else if t.kind == ir::TM_DROP {
+                let pl = *cb.places.at(t.a as usize);
+                let f = self.drop_foot(cb.module, pl.ty);
+                if f == FP_ALL {
+                    return FP_ALL, NONE;
+                }
+                if (f & FP_STATIC) != 0 {
+                    stat = true;
+                }
+                if (f & FP_LEN) == 0 {
+                    continue;
+                }
+                let par = self.fp_place(cb, &pl, &pdp, &pds, &mut steps);
+                if par == PD_UNKNOWN {
+                    return FP_ALL, NONE;
+                }
+                let base = steps.clone();
+                for i in (f >> 32) as u32..(f >> 32) as u32 + (f & FP_LEN) as u32 {
+                    let mut out = base.clone();
+                    let mut far = false;
+                    for s in self.fp_at[i as usize]..self.fp_at[i as usize] + self.fp_n[i as usize] {
+                        far = far || self.fp_steps[s as usize] == FP_DEREF;
+                        out.push(self.fp_steps[s as usize]);
+                    }
+                    // A destructor that follows a pointer the frame's or static's value holds: memory no parameter names.
+                    if par == PD_LOCAL || par == PD_STATIC {
+                        if far {
+                            return FP_ALL, NONE;
+                        }
+                        if par == PD_STATIC {
+                            stat = true;
+                        }
+                        continue;
+                    }
+                    rpar.push(par);
+                    rst.push(out);
+                }
+            }
+        }
+        let rr = if cb.returns == 1 && defs[0] == 1 && pdp[0] != PD_UNKNOWN && pdp[0] != PD_LOCAL && pdp[0] != PD_STATIC {
+            self.fp_push(pdp[0], &pds[0])
+        } else {
+            NONE
+        };
+        let at = self.fp_par.len() as u64;
+        for j in 0..rpar.len() {
+            let _ = self.fp_region(rpar[j], &rst[j]);
+        }
+        return at << 32 | rpar.len() as u64 | pick(stat, FP_STATIC, 0u64), rr;
+    }
+
+    // Whether cast `rv` of body `cb` turns a pointer into one of another pointee layout (`layout_key`).
+    fn casts_view(self: &mut Self, cb: &ir::CoreBody, rv: &ir::Rvalue) bool {
+        let ot = cb.operands.at(rv.a as usize).ty;
+        if ot == TYPE_NONE || rv.target == TYPE_NONE {
+            return true;
+        }
+        let a = self.ast_of(cb.module);
+        let (y, z) = (*a.type_at(ot), *a.type_at(rv.target));
+        let ptr = |k: TypeKind| k == TypeKind::TYPE_POINTER || k == TypeKind::TYPE_REFERENCE;
+        if !ptr(y.kind) || !ptr(z.kind) {
+            return true;
+        }
+        return self.layout_key(cb.module, y.as_data.elem, 0) != self.layout_key(cb.module, z.as_data.elem, 0);
+    }
+
+    // The `fp_vty` index of the pointee type a pointer cast `rv` of body `cb` gives; NONE for another
+    // cast.
+    fn view_ix(self: &mut Self, cb: &ir::CoreBody, rv: &ir::Rvalue) u32 {
+        let z = *self.ast_of(cb.module).type_at(rv.target);
+        if rv.target == TYPE_NONE || z.kind != TypeKind::TYPE_POINTER && z.kind != TypeKind::TYPE_REFERENCE {
+            return NONE;
+        }
+        self.fp_vty.push(cb.module as u64 << 32 | z.as_data.elem as u64);
+        self.fp_vbind.push(Vector::<u64>::new());
+        return (self.fp_vty.len() - 1) as u32;
+    }
+
+    // Append the steps of region `i` of a callee, of type arguments `binds` (`subst` pairs), to `steps`:
+    // each view's type then names the caller's types (`bind_compose`).
+    fn fp_append(self: &mut Self, i: u32, binds: &Vector<u64>, steps: &mut Vector<u32>) {
+        let mut s = self.fp_at[i as usize];
+        while s < self.fp_at[i as usize] + self.fp_n[i as usize] {
+            let st = self.fp_steps[s as usize];
+            steps.push(st);
+            s += 1;
+            if st == FP_VIEW && s < self.fp_at[i as usize] + self.fp_n[i as usize] {
+                let ix = self.fp_steps[s as usize];
+                s += 1;
+                if ix == NONE {
+                    steps.push(NONE);
+                    continue;
+                }
+                let b = self.bind_compose(&self.fp_vbind[ix as usize], binds);
+                self.fp_vty.push(self.fp_vty[ix as usize]);
+                self.fp_vbind.push(b);
+                steps.push((self.fp_vty.len() - 1) as u32);
+            }
+        }
+    }
+
+    // Substitution `b1` followed by `b2`: each type `b1` binds that is a parameter `b2` binds becomes
+    // `b2`'s type, then `b2` itself.
+    fn bind_compose(self: &Self, b1: &Vector<u64>, b2: &Vector<u64>) Vector<u64> {
+        let mut out = Vector::<u64>::with_capacity(b1.len() + b2.len());
+        let mut j: usize = 0;
+        while j + 1 < b1.len() {
+            let mut v = b1[j + 1];
+            let y = self.ast_of((v >> 32) as ModuleId).type_at((v & 0xFFFFFFFFu64) as TypeId);
+            if y.kind == TypeKind::TYPE_GENERIC {
+                let k = y.module as u64 << 32 | y.as_data.decl as u64;
+                let mut q: usize = 0;
+                while q + 1 < b2.len() {
+                    if b2[q] == k {
+                        v = b2[q + 1];
+                    }
+                    q += 2;
+                }
+            }
+            out.push(b1[j]);
+            out.push(v);
+            j += 2;
+        }
+        out.extend_copy(b2);
+        return out;
+    }
+
+    // A new region a body writes: `fp_push`, without the array marks (`FP_ELEMS`), cut at a cast to
+    // another layout (`FP_VIEW`) but the one of the parameter's whole object.
+    fn fp_region(self: &mut Self, par: u32, steps: &Vector<u32>) u32 {
+        let mut s = Vector::<u32>::with_capacity(steps.len());
+        let mut j: usize = 0;
+        while j < steps.len() {
+            if steps[j] == FP_VIEW {
+                if j != 0 || j + 1 >= steps.len() || steps[j + 1] == NONE {
+                    break;
+                }
+                s.push(FP_VIEW);
+                s.push(steps[j + 1]);
+                j += 2;
+                continue;
+            }
+            if steps[j] != FP_ELEMS {
+                s.push(steps[j]);
+            }
+            j += 1;
+        }
+        return self.fp_push(par, &s);
+    }
+
+    // A new region: parameter `par`, `steps` (`foot_of`); its index.
+    fn fp_push(self: &mut Self, par: u32, steps: &Vector<u32>) u32 {
+        let i = self.fp_par.len() as u32;
+        self.fp_par.push(par);
+        self.fp_at.push(self.fp_steps.len() as u32);
+        self.fp_n.push(steps.len() as u32);
+        self.fp_steps.extend_copy(steps);
+        return i;
+    }
+
+    // The footprint of dropping a value of type `ty` (module `m`, `subst` applied) as a function of one
+    // `&mut` parameter (`foot_of`): none for a type no destructor runs for; a struct's `free` and its
+    // members' drops; FP_ALL for another type.
+    fn drop_foot(self: &mut Self, m: ModuleId, ty: TypeId) u64 {
+        let (rm, rt) = self.resolve(m, ty);
+        if rt == TYPE_NONE {
+            return FP_ALL;
+        }
+        let y = *self.ast_of(rm).type_at(rt);
+        if y.kind == TypeKind::TYPE_BUILTIN || y.kind == TypeKind::TYPE_POINTER || y.kind == TypeKind::TYPE_REFERENCE || y.kind == TypeKind::TYPE_FUNCTION || y.kind == TypeKind::TYPE_NEVER || y.kind == TypeKind::TYPE_SIMD || y.kind == TypeKind::TYPE_MASK {
+            return 0;
+        }
+        if y.kind != TypeKind::TYPE_STRUCT && y.kind != TypeKind::TYPE_INSTANCE {
+            return FP_ALL;
+        }
+        let key = self.type_key(rm, rt, 0);
+        if let Some(v) = self.dp_memo.get(&key) {
+            return *v;
+        }
+        let (dm, dn) = self.decl_of(rm, rt);
+        if dn == NODE_NONE || !self.pkg().modules.at(dm as usize).has_ast || self.ast_of(dm).at_const(dn).kind != NodeKind::NODE_STRUCT || (unsafe self.ast_of(
+            dm,
+        ).ext(dn).aggregate).is_union {
+            return FP_ALL;
+        }
+        self.dp_memo.insert(key, FP_ALL);
+        let mut rpar = Vector::<u32>::new();
+        let mut rst = Vector::<Vector<u32>>::new();
+        let mut stat = false;
+        // The struct's `free`, its type arguments bound.
+        let mut binds = Vector::<u64>::new();
+        let ag = unsafe self.ast_of(dm).ext(dn).aggregate;
+        if y.kind == TypeKind::TYPE_INSTANCE {
+            let it = *self.ast_of(rm).instance(y.as_data.inst);
+            for i in 0..ag.generics.len {
+                if i as u8 < it.n {
+                    binds.push(dm as u64 << 32 | (unsafe self.ast_of(dm).list(ag.generics)[i as usize]) as u64);
+                    binds.push(rm as u64 << 32 | it.args[i as usize] as u64);
+                }
+            }
+        }
+        let fd = self.free_impl(rm, rt);
+        if fd.node != NODE_NONE {
+            let mut fb = Vector::<u64>::new();
+            let fa = self.ast_of(fd.module);
+            let fc = fa.container_of(fd.node);
+            if fc != NODE_NONE && fa.at_const(fc).kind == NodeKind::NODE_EXTEND {
+                let pm = fd.module;
+                let pt = fa.type_of(fa.ext(fc).extend_def.target_type);
+                self.unify(pm, pt, rm, rt, &mut fb, 0);
+            }
+            let f = self.foot_of(fd, &fb);
+            if f == FP_ALL {
+                return FP_ALL;
+            }
+            if (f & FP_STATIC) != 0 {
+                stat = true;
+            }
+            for i in (f >> 32) as u32..(f >> 32) as u32 + (f & FP_LEN) as u32 {
+                if self.fp_par[i as usize] != 0 {
+                    return FP_ALL;
+                }
+                let mut s = Vector::<u32>::new();
+                for q in self.fp_at[i as usize]..self.fp_at[i as usize] + self.fp_n[i as usize] {
+                    s.push(self.fp_steps[q as usize]);
+                }
+                rpar.push(0);
+                rst.push(s);
+            }
+        }
+        let n0 = self.subst.len();
+        self.subst.extend_copy(&binds);
+        for k in 0..ag.members.len {
+            let mt = self.ast_of(dm).member_ty(unsafe self.ast_of(dm).list(ag.members)[k as usize]);
+            let f = self.drop_foot(dm, mt);
+            if f == FP_ALL {
+                self.subst.truncate(n0);
+                return FP_ALL;
+            }
+            if (f & FP_STATIC) != 0 {
+                stat = true;
+            }
+            for i in (f >> 32) as u32..(f >> 32) as u32 + (f & FP_LEN) as u32 {
+                let mut s = Vector::<u32>::new();
+                s.push(k);
+                for q in self.fp_at[i as usize]..self.fp_at[i as usize] + self.fp_n[i as usize] {
+                    s.push(self.fp_steps[q as usize]);
+                }
+                rpar.push(0);
+                rst.push(s);
+            }
+        }
+        self.subst.truncate(n0);
+        let at = self.fp_par.len() as u64;
+        for j in 0..rpar.len() {
+            let _ = self.fp_region(rpar[j], &rst[j]);
+        }
+        let r = at << 32 | rpar.len() as u64 | pick(stat, FP_STATIC, 0u64);
+        self.dp_memo.insert(key, r);
+        return r;
+    }
+
+    // The `free` method of type `ty`'s `Free` conformance (module `m`), node NONE where it has none.
+    fn free_impl(self: &mut Self, m: ModuleId, ty: TypeId) DefId {
+        let none = DefId { module: 0, node: NODE_NONE };
+        let fi = DefId { module: self.freel.mid, node: self.freel.node };
+        if fi.node == NODE_NONE {
+            return none;
+        }
+        let ia = self.ast_of(fi.module);
+        let items = ia.ext(fi.node).interface_def.items;
+        let mut fm = NODE_NONE;
+        for j in 0..items.len {
+            let it = unsafe ia.list(items)[j as usize];
+            if ia.at_const(it).kind == NodeKind::NODE_FUNCTION && self.text(
+                fi.module,
+                ia.at_const(ia.ext_name(it)).span,
+            ) == "free" {
+                fm = it;
+            }
+        }
+        if fm == NODE_NONE {
+            return none;
+        }
+        let (rm, rt) = self.resolve(m, ty);
+        let (dm, dn) = self.decl_of(rm, rt);
+        if dn == NODE_NONE {
+            return none;
+        }
+        let d = self.find_conf(DefId { module: fi.module, node: fm }, fi.node, dm, dn, rm, rt);
+        return pick(d.node == fm && d.module == fi.module, none, d);
+    }
+
+    // The regions footprint `f` writes at a call whose pointer arguments are `args`, to objects of types
+    // `tys` (module `>> 32`, type id), read in `state` before the call, into `fr_base`, `fr_key` and
+    // `fr_ty` (`frame_facts`). Whether every region was named; a region in a local of the body walked
+    // needs no frame.
+    fn fp_eval(
+        self: &mut Self,
+        state: &Vector<u32>,
+        f: u64,
+        args: &Vector<u32>,
+        tys: &Vector<u64>,
+        cbinds: &Vector<u64>,
+    ) bool {
+        for i in (f >> 32) as u32..(f >> 32) as u32 + (f & FP_LEN) as u32 {
+            let q = self.fp_par[i as usize] as usize;
+            if q >= args.len() || args[q] == NONE {
+                return false;
+            }
+            let mut base = args[q];
+            let mut bind = Vector::<u64>::new();
+            let (mut om, mut ot) = ((tys[q] >> 32) as ModuleId, (tys[q] & 0xFFFFFFFFu64) as TypeId);
+            let mut keys = Vector::<u32>::new();
+            let (mut cm, mut ct) = (om, ot);
+            let mut viewed = false;
+            let mut s = self.fp_at[i as usize];
+            while s < self.fp_at[i as usize] + self.fp_n[i as usize] {
+                let st = self.fp_steps[s as usize];
+                s += 1;
+                if st == FP_VIEW {
+                    // The parameter's object read as the cast's pointee type, of the callee's type
+                    // arguments (`fp_region` keeps a view only there).
+                    let vi = self.fp_steps[s as usize] as usize;
+                    let vt = self.fp_vty[vi];
+                    s += 1;
+                    let vb = self.bind_compose(&self.fp_vbind[vi], cbinds);
+                    bind.extend_copy(&vb);
+                    om = (vt >> 32) as ModuleId;
+                    ot = (vt & 0xFFFFFFFFu64) as TypeId;
+                    cm = om;
+                    ct = ot;
+                    viewed = true;
+                    continue;
+                }
+                if st == FP_GHOST {
+                    keys.push(st);
+                    break;
+                }
+                if st == FP_DEREF {
+                    // The pointer the place holds, read before the call.
+                    let n0 = self.subst.len();
+                    self.subst.extend_copy(&bind);
+                    let mut v = self.deref(state, base, om, ot);
+                    let (mut vm, mut vt) = (om, ot);
+                    for k in 0..keys.len() {
+                        let (nm, nt) = self.fp_member(vm, vt, keys[k], &mut bind);
+                        if nt == TYPE_NONE {
+                            self.subst.truncate(n0);
+                            return false;
+                        }
+                        let (ew, esg) = self.ty_of(nm, nt);
+                        v = self.tm.sel(v, self.tm.int(wide::<B>(keys[k]), 64, false), ew, esg);
+                        vm = nm;
+                        vt = nt;
+                    }
+                    let (rm, rt) = self.resolve(vm, vt);
+                    self.subst.truncate(n0);
+                    let ry = *self.ast_of(rm).type_at(rt);
+                    if ry.kind != TypeKind::TYPE_REFERENCE && ry.kind != TypeKind::TYPE_POINTER {
+                        return false;
+                    }
+                    base = v;
+                    om = rm;
+                    ot = ry.as_data.elem;
+                    cm = om;
+                    ct = ot;
+                    keys.clear();
+                } else {
+                    let n0 = self.subst.len();
+                    self.subst.extend_copy(&bind);
+                    let (nm, nt) = self.fp_member(cm, ct, st, &mut bind);
+                    self.subst.truncate(n0);
+                    if nt == TYPE_NONE {
+                        return false;
+                    }
+                    keys.push(st);
+                    cm = nm;
+                    ct = nt;
+                }
+            }
+            // A local's or a frozen value's memory: no load reads it.
+            let bx = self.tm.at(base).op;
+            if bx == T_MREF || bx == T_PREF || bx == T_REF {
+                continue;
+            }
+            let n0 = self.subst.len();
+            self.subst.extend_copy(&bind);
+            let tk = self.layout_key(om, ot, 0);
+            let fk = if viewed {
+                self.first_key(om, ot)
+            } else {
+                0
+            };
+            let ok = fk != 0 && !self.holds_key(om, ot, fk, 1, 0);
+            self.subst.truncate(n0);
+            self.fr_fk.push(fk);
+            self.fr_ok.push(ok);
+            self.fr_base.push(base);
+            self.fr_key.push(
+                if keys.len() == 0 {
+                    NONE
+                } else {
+                    keys[0]
+                },
+            );
+            self.fr_ty.push(tk);
+        }
+        return true;
+    }
+
+    // Member `k` of struct type `ty` (module `m`, `subst` applied): its declared type, the struct's
+    // parameters bound to an instance's arguments onto `bind`; TYPE_NONE for another type.
+    fn fp_member(self: &mut Self, m: ModuleId, ty: TypeId, k: u32, bind: &mut Vector<u64>) (ModuleId, TypeId) {
+        let (rm, rt) = self.resolve(m, ty);
+        let y = *self.ast_of(rm).type_at(rt);
+        let (dm, dn) = self.decl_of(rm, rt);
+        if y.kind != TypeKind::TYPE_STRUCT && y.kind != TypeKind::TYPE_INSTANCE || dn == NODE_NONE || !self.pkg().modules.at(
+            dm as usize,
+        ).has_ast || self.ast_of(dm).at_const(dn).kind != NodeKind::NODE_STRUCT {
+            return 0, TYPE_NONE;
+        }
+        let ag = unsafe self.ast_of(dm).ext(dn).aggregate;
+        if ag.is_union || k >= ag.members.len {
+            return 0, TYPE_NONE;
+        }
+        if y.kind == TypeKind::TYPE_INSTANCE {
+            let it = *self.ast_of(rm).instance(y.as_data.inst);
+            for i in 0..ag.generics.len {
+                if i as u8 < it.n {
+                    bind.push(dm as u64 << 32 | (unsafe self.ast_of(dm).list(ag.generics)[i as usize]) as u64);
+                    bind.push(rm as u64 << 32 | it.args[i as usize] as u64);
+                }
+            }
+        }
+        return dm, self.ast_of(dm).member_ty(unsafe self.ast_of(dm).list(ag.members)[k as usize]);
+    }
+
+    // Record the frame of epoch `ep` that a call or a drop made from epoch `old`: the regions `fp_eval`
+    // pushed from `at`.
+    fn frame_rec(self: &mut Self, ep: u32, old: u32, ov: u32, at: usize, stat: bool) {
+        if ep == old || self.fr_of.contains_key(&ep) {
+            self.fr_base.truncate(at);
+            self.fr_key.truncate(at);
+            self.fr_ty.truncate(at);
+            self.fr_fk.truncate(at);
+            self.fr_ok.truncate(at);
+            return;
+        }
+        self.fr_of.insert(ep, self.fr_old.len() as u32);
+        self.fr_old.push(old);
+        self.fr_ov.push(ov);
+        self.fr_at.push(at as u32);
+        self.fr_n.push((self.fr_base.len() - at) as u32);
+        self.fr_static.push(stat);
+    }
+
+    // Whether call `t` of body `b` may write heap or parameter memory (`foot_of`).
+    fn may_write(self: &mut Self, b: &ir::CoreBody, t: &ir::Terminator) bool {
+        if t.callee.node == NODE_NONE {
+            return true;
+        }
+        let mut binds = Vector::<u64>::new();
+        let _ = self.call_binds(b, b.module, t, &mut binds);
+        let f = self.foot_of(t.callee, &binds);
+        return f == FP_ALL || (f & FP_LEN) != 0;
+    }
+
+    // Whether call `t` of body `b` may write static storage (`foot_of`).
+    fn may_write_static(self: &mut Self, b: &ir::CoreBody, t: &ir::Terminator) bool {
+        if t.callee.node == NODE_NONE {
+            return true;
+        }
+        let mut binds = Vector::<u64>::new();
+        let _ = self.call_binds(b, b.module, t, &mut binds);
+        let f = self.foot_of(t.callee, &binds);
+        return f == FP_ALL || (f & FP_STATIC) != 0;
+    }
+
+    // The regions call `t` of body `b` writes (`fp_eval`), read in `state` before the call: whether its
+    // callee has a footprint and every region was named, and whether it may write static storage.
+    fn frame_call(self: &mut Self, b: &ir::CoreBody, state: &mut Vector<u32>, t: &ir::Terminator) (bool, bool) {
+        if t.callee.node == NODE_NONE || self.is_ghost(t.callee) {
+            return false, false;
+        }
+        let mut binds = Vector::<u64>::new();
+        let _ = self.call_binds(b, b.module, t, &mut binds);
+        let f = self.foot_of(t.callee, &binds);
+        if f == FP_ALL {
+            return false, false;
+        }
+        let mut args = Vector::<u32>::with_capacity(t.args_len as usize);
+        let mut tys = Vector::<u64>::with_capacity(t.args_len as usize);
+        for q in 0..t.args_len {
+            let oid = b.oper_pool[(t.args_start + q) as usize];
+            let op = *b.operands.at(oid as usize);
+            let copy = op.kind == ir::OP_COPY || op.kind == ir::OP_MOVE;
+            let (rm, rt) = self.resolve(b.module, op.ty);
+            let y = *self.ast_of(rm).type_at(rt);
+            let ptr = op.ty != TYPE_NONE && (y.kind == TypeKind::TYPE_REFERENCE || y.kind == TypeKind::TYPE_POINTER);
+            if copy && ptr {
+                // A pointer a place holds (`ps[g]`, `n.parent`): its value before the call.
+                let v = if b.places.at(op.data as usize).proj_len == 0 {
+                    self.local_val(b, b.module, state, b.places.at(op.data as usize).base)
+                } else {
+                    self.operand(b, b.module, state, oid, false)
+                };
+                args.push(v);
+                tys.push(rm as u64 << 32 | y.as_data.elem as u64);
+            } else if copy && op.ty != TYPE_NONE && self.autoref(b, b.module, t, q) {
+                // An automatic borrow of a place (`a.bump()`): the place's reference, as a drop's.
+                let pl = *b.places.at(op.data as usize);
+                let r = if pl.proj_len == 0 {
+                    self.tm.make(Term::<B> { k: Num::<B>::zero(), a: pl.base, b: 0, op: T_MREF, w: W_OTHER, sg: false })
+                } else {
+                    self.place_ref(b, b.module, state, &pl)
+                };
+                args.push(r);
+                tys.push(pick(r == NONE, 0u64, b.module as u64 << 32 | op.ty as u64));
+            } else {
+                args.push(NONE);
+                tys.push(0);
+            }
+        }
+        let at = self.fr_base.len();
+        if !self.fp_eval(state, f, &args, &tys, &binds) {
+            self.fr_base.truncate(at);
+            self.fr_key.truncate(at);
+            self.fr_ty.truncate(at);
+            self.fr_fk.truncate(at);
+            self.fr_ok.truncate(at);
+            return false, false;
+        }
+        return true, (f & FP_STATIC) != 0;
+    }
+
+    // The regions the drop of place `p` (type `ty`) of body `b` writes (`fp_eval`), read in `state`
+    // before the drop: whether its type has a drop footprint and every region was named, and whether
+    // it may write static storage.
+    fn frame_drop(self: &mut Self, b: &ir::CoreBody, state: &mut Vector<u32>, p: &ir::Place, ty: TypeId) (bool, bool) {
+        let f = self.drop_foot(b.module, ty);
+        if f == FP_ALL {
+            return false, false;
+        }
+        let r = if p.proj_len == 0 {
+            self.tm.make(Term::<B> { k: Num::<B>::zero(), a: p.base, b: 0, op: T_MREF, w: W_OTHER, sg: false })
+        } else {
+            self.place_ref(b, b.module, state, p)
+        };
+        if r == NONE {
+            return false, false;
+        }
+        let mut args = Vector::<u32>::new();
+        args.push(r);
+        let mut tys = Vector::<u64>::new();
+        tys.push(b.module as u64 << 32 | ty as u64);
+        let at = self.fr_base.len();
+        let none = Vector::<u64>::new();
+        if !self.fp_eval(state, f, &args, &tys, &none) {
+            self.fr_base.truncate(at);
+            self.fr_key.truncate(at);
+            self.fr_ty.truncate(at);
+            self.fr_fk.truncate(at);
+            self.fr_ok.truncate(at);
+            return false, false;
+        }
+        return true, (f & FP_STATIC) != 0;
+    }
+
+    // The path condition of the walk that reads memory now (`fp_pc`): true outside a walk.
+    fn fp_guard(self: &mut Self) u32 {
+        let mut g = self.tm.boolean(true);
+        if self.fp_pc != null {
+            let pc = unsafe &*self.fp_pc;
+            for j in 0..pc.len() {
+                g = self.tm.and(g, pc[j]);
+            }
+        }
+        return g;
+    }
+
+    // The value of epoch-keyed call `r` (`key0` its key without the ownership version and the epoch,
+    // `vkey` whether it has a version; arguments `xs`, type (`w`, `sg`)) in epoch `ep` is its value in an
+    // earlier epoch a chain of frames (`fr_of`) and raw writes (`wr_ep`) made, FRAME_DEPTH back, where no
+    // region those wrote holds a load its definition read (`fp_of`) on the path it takes (a load's path
+    // condition false: the call does not read it): it reads the same values there. A
+    // region is apart from a load as `frame_facts` decides; one of a type that may overlap the load in
+    // another way ends the chain. Each frame's condition is in terms of the pointers in `ep`: the loads
+    // that give a pointer keep their values where the frames after it hold. The term linked is the
+    // nearest earlier one made (whose own links reach further back), else the call in the earliest epoch,
+    // in that epoch's ownership version: where that differs from the walk's, the earlier value implies
+    // this one where no block this one holds was taken since (an `owns` stands positively, `ov_link`).
+    // On the way, also the call in each epoch where the same function was called on other arguments, in
+    // the walk's version: facts there name it where the arguments are equal (`node_kvs(p)` a callee's
+    // `ensures` states, where a frame further back crosses that callee's write to `p`).
+    fn ep_frame(self: &mut Self, r: u32, key0: u64, vkey: bool, xs: &Vector<u32>, w: u16, sg: bool, ep: u32) {
+        let fp = self.fp_of.get(&r).unwrap().clone();
+        let key = pick(vkey, skey_mix(key0, OV_KEY | self.ov as u64), key0);
+        let mut e = ep;
+        let mut ov_e = self.ov;
+        let mut cond = self.tm.boolean(true);
+        let mut moved = false;
+        // Whether the chain crossed an allocator's call (`frame_cond`).
+        let mut al = false;
+        for _d in 0..FRAME_DEPTH {
+            if moved {
+                if let Some(t) = self.ep_seen.get(&ep_key(skey_mix(key, EP_KEY | e as u64), xs)) {
+                    let t = *t;
+                    let fx = self.tm.cmp(T_EQ, r, t);
+                    let f = self.imp(cond, fx);
+                    self.anchor(r, f);
+                    self.frame_cond(r, cond, fx, al);
+                    return;
+                }
+            }
+            al = al || self.al_ep.contains_key(&e);
+            let (e0, ov0) = self.ep_step(&fp, e, &mut cond);
+            if e0 == NONE {
+                break;
+            }
+            e = e0;
+            ov_e = ov0;
+            moved = true;
+            let ke = skey_mix(key, EP_KEY | e as u64);
+            if (!vkey || ov_e == self.ov) && self.ep_fn.contains_key(&ke) && !self.ep_seen.contains_key(&ep_key(ke, xs)) {
+                let re = self.tm.call(ke, xs, w, sg);
+                let fx = self.tm.cmp(T_EQ, r, re);
+                let f = self.imp(cond, fx);
+                self.anchor(r, f);
+                self.frame_cond(r, cond, fx, al);
+            }
+        }
+        if !moved {
+            return;
+        }
+        let same = !vkey || ov_e == self.ov;
+        let side = if same {
+            self.tm.boolean(true)
+        } else {
+            self.ov_side(r, ov_e)
+        };
+        if side == NONE {
+            return;
+        }
+        let k = skey_mix(pick(same, key, skey_mix(key0, OV_KEY | ov_e as u64)), EP_KEY | e as u64);
+        let r0 = self.tm.call(k, xs, w, sg);
+        // A trigger of the call in another version matches it (`match_at`).
+        if !self.key_base.contains_key(&k) {
+            self.key_base.insert(k, key0);
+        }
+        let (c, fx) = if same {
+            self.ep_seen.insert(ep_key(k, xs), r0);
+            (cond, self.tm.cmp(T_EQ, r, r0))
+        } else {
+            (self.tm.and(cond, side), self.imp(r0, r))
+        };
+        let f = self.imp(c, fx);
+        self.anchor(r, f);
+        self.frame_cond(r, c, fx, al);
+    }
+
+    // Whether invariant method `d`'s struct names no lifetime: it holds no reference.
+    fn inv_no_ref(self: &Self, d: DefId) bool {
+        let cbp = self.kept(d);
+        if cbp == null {
+            return false;
+        }
+        let cb = unsafe &*cbp;
+        if cb.args == 0 {
+            return false;
+        }
+        let pt = cb.locals.at(cb.returns as usize).ty;
+        let y = *self.ast_of(cb.module).type_at(pt);
+        let st = if y.kind == TypeKind::TYPE_REFERENCE {
+            y.as_data.elem
+        } else {
+            pt
+        };
+        let (rm, rt) = self.resolve(cb.module, st);
+        let (dm, dn) = self.decl_of(rm, rt);
+        return dn != NODE_NONE && self.pkg().modules.at(dm as usize).has_ast && self.ast_of(dm).lifetimes_of(dn).len == 0;
+    }
+
+    // Record that term `r` has fact `fx` where condition `c` holds (`fcond`), for a frame across an
+    // allocator's call (`al`): one that frees blocks has conditions of liveness and size the goal's
+    // attempts reach only through definitions.
+    fn frame_cond(self: &mut Self, r: u32, c: u32, fx: u32, al: bool) {
+        if !al || self.tm.is_true(c) {
+            return;
+        }
+        if !self.fcond.contains_key(&r) {
+            self.fcond.insert(r, Vector::<u64>::new());
+        }
+        self.fcond.get_mut(&r).unwrap().push(c as u64 << 32 | fx as u64);
+    }
+
+    // That no block the same call as term `r` in version `v` holds there was taken since (the REMOVE
+    // versions from the walk's version back to `v`: `ov_back`), NONE where the chain from the walk's
+    // version does not reach `v` or the blocks `r` holds are not all known (`hg_cut`). The blocks are those
+    // `r`'s definition claims, each guarded by its held atom in `v`: the earlier call needs a block only
+    // where it held it then. (A claim's own guard may be its atom in the walk's version, true of no
+    // block where that atom is false.)
+    fn ov_side(self: &mut Self, r: u32, v: u32) u32 {
+        let d = self.def_body(r);
+        if d == NONE {
+            return NONE;
+        }
+        let mut taken = Vector::<u32>::new();
+        let mut x = self.ov;
+        for _s in 0..64 {
+            if x == v {
+                let mut hg = Vector::<u64>::new();
+                self.held_g(d, self.ov, &mut hg);
+                if self.hg_cut {
+                    return NONE;
+                }
+                let mut side = self.tm.boolean(true);
+                for i in 0..hg.len() {
+                    let h = (hg[i] >> 32) as u32;
+                    let ph = (*self.held_p.get(&h).unwrap() >> 32) as u32;
+                    let hx = self.tm.at(h);
+                    let (hn, ha) = (self.tm.args[(hx.a + 1) as usize], self.tm.args[(hx.a + 2) as usize]);
+                    let hk = *self.held_k.get(&h).unwrap();
+                    let ov1 = replace(&mut self.ov, v);
+                    let gh = self.held_atom(hk, ph, hn, ha);
+                    self.ov = ov1;
+                    let mut j: usize = 0;
+                    while j < taken.len() {
+                        let pc = (*self.held_p.get(&taken[j]).unwrap() >> 32) as u32;
+                        side = self.tm.and(side, self.apart(gh, ph, taken[j + 1], pc));
+                        j += 2;
+                    }
+                }
+                return side;
+            }
+            if x as usize >= self.ov_kind.len() || self.ov_kind[x as usize] == OV_BASE {
+                return NONE;
+            }
+            if self.ov_kind[x as usize] == OV_REMOVE {
+                let st = self.ov_pst[x as usize] as usize;
+                for j in st..st + self.ov_psn[x as usize] as usize {
+                    taken.push(self.ov_ps[j]);
+                }
+            } else if self.ov_psn[x as usize] == NONE {
+                return NONE;
+            }
+            x = self.ov_prev[x as usize];
+        }
+        return NONE;
+    }
+
+    // One step of `ep_frame` back from epoch `e`: the epoch before its raw write (`wr_ep`) or its frame
+    // (`fr_of`) and the ownership version then, with the conditions that the regions written are apart
+    // from the loads `fp` onto `cond`; NONE where `e` has neither or a region may overlap a load in another
+    // way.
+    fn ep_step(self: &mut Self, fp: &Vector<u64>, e: u32, cond: &mut u32) (u32, u32) {
+        // An allocator's call (`alloc_frame`): each load starts a live block of that allocator before the call
+        // and is not the block the call takes (`alloc_read`).
+        if let Some(ai) = self.al_ep.get(&e) {
+            let ai = (*ai) as usize;
+            let (k, v, q) = (self.al_kind[ai], self.al_ov[ai], self.al_take[ai]);
+            if self.al_free[ai] && self.al_rm[ai] == NONE {
+                return NONE, NONE;
+            }
+            let mut c = *cond;
+            let mut j: usize = 0;
+            while j < fp.len() {
+                let p = fp[j] as u32;
+                let g = self.live_at(p, k, v, fp[j + 3] as u32);
+                let mut a = self.freed_apart(ai, p, g);
+                if q != NONE {
+                    let one = self.tm.int(Num::<B>::one(), self.pw, false);
+                    let lq = self.live_at(q, k, v, one);
+                    a = self.tm.and(a, self.tm.and(self.tm.cmp(T_NE, p, q), lq));
+                }
+                c = self.tm.and(c, self.tm.or(self.tm.not(fp[j + 4] as u32), a));
+                if self.tm.is_false(c) {
+                    return NONE, NONE;
+                }
+                j += 5;
+            }
+            *cond = c;
+            return self.al_prev[ai], v;
+        }
+        // A raw write of the body: the object of its type at its pointer.
+        if let Some(wi) = self.wr_ep.get(&e) {
+            let wi = (*wi) as usize;
+            let (q, wk) = (self.wr_ptr[wi], self.wr_tk[wi]);
+            let mut c = *cond;
+            let mut j: usize = 0;
+            while j < fp.len() {
+                let a = if fp[j + 1] != wk && fp[j + 2] != wk {
+                    self.tm.boolean(false)
+                } else {
+                    self.tm.cmp(T_NE, fp[j] as u32, q)
+                };
+                c = self.tm.and(c, self.tm.or(self.tm.not(fp[j + 4] as u32), a));
+                if self.tm.is_false(c) {
+                    return NONE, NONE;
+                }
+                j += 5;
+            }
+            *cond = c;
+            return self.wr_prev[wi], self.wr_ov[wi];
+        }
+        let fi = switch self.fr_of.get(&e) {
+            Some(v) => (*v) as usize,
+            None => {
+                return NONE, NONE;
+            },
+        };
+        let (at, n) = (self.fr_at[fi] as usize, self.fr_n[fi] as usize);
+        let mut c = *cond;
+        let mut j: usize = 0;
+        while j < fp.len() {
+            let (p, tk, ofk) = (fp[j] as u32, fp[j + 1], fp[j + 2]);
+            let mut a = pick(
+                self.fr_static[fi] && self.st_inv.contains_key(&p),
+                self.tm.boolean(false),
+                self.tm.boolean(true),
+            );
+            if !self.tm.is_false(a) {
+                for q in at..at + n {
+                    let apart = if self.fr_ty[q] == tk || ofk != 0 && self.fr_ty[q] == ofk {
+                        true
+                    } else if self.fr_ok[q] && self.fr_fk[q] == tk {
+                        self.fr_key[q] == NONE || self.fr_key[q] == 0
+                    } else {
+                        a = self.tm.boolean(false);
+                        break;
+                    };
+                    if apart {
+                        a = self.tm.and(a, self.tm.cmp(T_NE, p, self.fr_base[q]));
+                    }
+                }
+            }
+            c = self.tm.and(c, self.tm.or(self.tm.not(fp[j + 4] as u32), a));
+            if self.tm.is_false(c) {
+                return NONE, NONE;
+            }
+            j += 5;
+        }
+        *cond = c;
+        return self.fr_old[fi], self.fr_ov[fi];
+    }
+
+    // The facts of load `now` of pointer `r` (type `ty` of module `cm`) in an epoch a frame made: the
+    // load in the epoch before (its own facts too, FRAME_DEPTH frames back) where no region the frame
+    // wrote is in it. A region in an object of `r`'s type is in `r`'s object only where its pointer is
+    // `r`: two objects of one type that are not one object do not overlap, since no struct holds a value
+    // of its own type. Then each member but the one written keeps its value. A region of another type may
+    // be in `r`'s object or hold it: no fact.
+    fn frame_facts(self: &mut Self, state: &Vector<u32>, now: u32, r: u32, ep: u32, cm: ModuleId, ty: TypeId) {
+        if self.sep_depth >= FRAME_DEPTH || self.fr_done.contains_key(&now) {
+            return;
+        }
+        let fi = switch self.fr_of.get(&ep) {
+            Some(v) => (*v) as usize,
+            None => {
+                return;
+            },
+        };
+        self.fr_done.insert(now, true);
+        if self.fr_static[fi] && self.st_inv.contains_key(&r) {
+            return;
+        }
+        let tk = self.layout_key(cm, ty, 0);
+        let (at, n) = (self.fr_at[fi] as usize, self.fr_n[fi] as usize);
+        // The regions that may write this object: those of its type; of a view whose first member is it
+        // (and no other member holds one), the whole object at the base where the region names that
+        // first member or the whole view, none where it names another member; of this object's first
+        // member's type (a header), that member at the base. A region of another type: no fact.
+        let ofk = self.first_key(cm, ty);
+        let mut rb = Vector::<u32>::with_capacity(n);
+        let mut rk = Vector::<u32>::with_capacity(n);
+        for j in at..at + n {
+            if self.fr_ty[j] == tk {
+                rb.push(self.fr_base[j]);
+                rk.push(self.fr_key[j]);
+            } else if self.fr_ok[j] && self.fr_fk[j] == tk {
+                if self.fr_key[j] == NONE || self.fr_key[j] == 0 {
+                    rb.push(self.fr_base[j]);
+                    rk.push(NONE);
+                }
+            } else if ofk != 0 && self.fr_ty[j] == ofk {
+                rb.push(self.fr_base[j]);
+                rk.push(0);
+            } else {
+                return;
+            }
+        }
+        // The value before the call, as a read then gives it (a write's forward, an earlier frame).
+        let mut st = state.clone();
+        st.set(st.len() - 1, self.fr_old[fi]);
+        self.sep_depth += 1;
+        let old = self.deref(&st, r, cm, ty);
+        self.sep_depth -= 1;
+        // Where `r` is no region's pointer the object keeps its value; else each member no region names.
+        let mut apart = self.tm.boolean(true);
+        let mut whole = false;
+        for j in 0..rb.len() {
+            let ne = self.tm.cmp(T_NE, r, rb[j]);
+            apart = self.tm.and(apart, ne);
+            whole = whole || rk[j] == NONE;
+        }
+        let same = self.tm.cmp(T_EQ, now, old);
+        let mut f = self.imp(apart, same);
+        let (rm, rt) = self.resolve(cm, ty);
+        let y = *self.ast_of(rm).type_at(rt);
+        let (dm, dn) = self.decl_of(rm, rt);
+        if !whole && (y.kind == TypeKind::TYPE_STRUCT || y.kind == TypeKind::TYPE_INSTANCE) && dn != NODE_NONE && self.pkg().modules.at(
+            dm as usize,
+        ).has_ast && self.ast_of(dm).at_const(dn).kind == NodeKind::NODE_STRUCT && !(unsafe self.ast_of(dm).ext(dn).aggregate).is_union {
+            let ag = unsafe self.ast_of(dm).ext(dn).aggregate;
+            for k in 0..ag.members.len {
+                let mut free = self.tm.boolean(true);
+                for j in 0..rb.len() {
+                    if rk[j] == k {
+                        free = self.tm.and(free, self.tm.cmp(T_NE, r, rb[j]));
+                    }
+                }
+                let (am, mty) = self.field_ty_in(dm, dn, rm, y, unsafe self.ast_of(dm).list(ag.members)[k as usize]);
+                if mty == TYPE_NONE {
+                    continue;
+                }
+                let key = self.tm.int(wide::<B>(k), 64, false);
+                let (ew, esg) = self.ty_of(am, mty);
+                let e = self.tm.cmp(T_EQ, self.tm.sel(now, key, ew, esg), self.tm.sel(old, key, ew, esg));
+                f = self.tm.and(f, self.imp(free, e));
+            }
+            // Each ghost field (keyed by its node, `proj_key`) where no region writes a ghost field of
+            // this object.
+            let gs = self.ast_of(dm).ghosts_of(dn);
+            if gs.len != 0 {
+                let mut free = self.tm.boolean(true);
+                for j in 0..rb.len() {
+                    if rk[j] == FP_GHOST {
+                        free = self.tm.and(free, self.tm.cmp(T_NE, r, rb[j]));
+                    }
+                }
+                for q in 0..gs.len {
+                    let gf = unsafe self.ast_of(dm).list(gs)[q as usize];
+                    let (am, mty) = self.field_ty_in(dm, dn, rm, y, gf);
+                    if mty == TYPE_NONE {
+                        continue;
+                    }
+                    let key = self.tm.int(wide::<B>(gf) + Num::<B>::one().shl(GHOST_KEY_SHIFT), 64, false);
+                    let (ew, esg) = self.ty_of(am, mty);
+                    let e = self.tm.cmp(T_EQ, self.tm.sel(now, key, ew, esg), self.tm.sel(old, key, ew, esg));
+                    f = self.tm.and(f, self.imp(free, e));
+                }
+            }
+        }
+        self.anchor(now, f);
+    }
+
+    // The type of field `f` of struct `dn` (module `dm`) in value type `y` (module `rm`): a field of a type
+    // parameter's type is the instance's argument (TYPE_NONE when it has none).
+    fn field_ty_in(self: &Self, dm: ModuleId, dn: NodeId, rm: ModuleId, y: Ty, f: NodeId) (ModuleId, TypeId) {
+        let mt = self.ast_of(dm).member_ty(f);
+        let my = *self.ast_of(dm).type_at(mt);
+        if my.kind != TypeKind::TYPE_GENERIC || y.kind != TypeKind::TYPE_INSTANCE {
+            return dm, mt;
+        }
+        let ag = unsafe self.ast_of(dm).ext(dn).aggregate;
+        let it = *self.ast_of(rm).instance(y.as_data.inst);
+        let mut a = TYPE_NONE;
+        for i in 0..ag.generics.len {
+            if unsafe self.ast_of(dm).list(ag.generics)[i as usize] == my.as_data.decl && i as u8 < it.n {
+                a = it.args[i as usize];
+            }
+        }
+        return rm, a;
     }
 
     // Value `fixed` of type `ty` (module `m`) with each member that may hold an `UnsafeCell` (`no_cell`)
@@ -8587,6 +15809,23 @@ extend<const B: usize> Prover<B> {
         self.mem_event_of(cb, cm, state, true);
     }
 
+    // Whether local or slot `l` is a value of `inv_locs` whose bit `ev_spare` has: the memory event cannot
+    // reach it.
+    const fn ev_spares(self: &Self, l: u32) bool {
+        if self.ev_spare == 0 {
+            return false;
+        }
+        if self.inv_end != NONE && self.inv_end == l {
+            return self.ev_spare >> 63 != 0;
+        }
+        for j in 0..self.inv_locs.len() {
+            if self.inv_locs[j] == l {
+                return (self.ev_spare & drv_bit(j)) != 0;
+            }
+        }
+        return false;
+    }
+
     // `mem_event`; with `keep`, a vector lent as a view (`views`) not in `vx` keeps its value.
     fn mem_event_keep(
         self: &mut Self,
@@ -8612,9 +15851,11 @@ extend<const B: usize> Prover<B> {
     ) {
         for j in 0..self.esc.len() {
             let l = self.esc[j];
-            if self.spare_frame && l as usize < cb.locals.len() {
+            if self.spare_frame && l as usize < cb.locals.len() || self.ev_spares(l) {
                 continue;
             }
+            // A vector lent only as `[]mut` views keeps their length, and its elements are theirs in the
+            // new epoch (`relink`).
             let mut q0 = NONE;
             for q in 0..self.views.len() {
                 if (self.views[q] >> 32) as u32 == l {
@@ -8655,7 +15896,7 @@ extend<const B: usize> Prover<B> {
             self.link_view(state, l, xs, ep);
             return;
         }
-        let nv = self.own_forget(cm, ty, state[l as usize], 0);
+        let nv = self.own_forget(cm, ty, state[l as usize], 0, false);
         state.set(l as usize, nv);
         self.vec_fields(nv);
         if let Some(fv) = self.vdef.get(&nv) {
@@ -8709,7 +15950,7 @@ extend<const B: usize> Prover<B> {
                 } else {
                     self.slot_ty[l - cb.locals.len()]
                 };
-                let nv = self.own_forget(cm, ty, state[l], 0);
+                let nv = self.own_forget(cm, ty, state[l], 0, false);
                 state.set(l, nv);
             }
         }
@@ -8724,6 +15965,53 @@ extend<const B: usize> Prover<B> {
     // which may change its length (`views` keeps none of it).
     fn escape(self: &mut Self, l: u32) {
         self.escape_as(l, NONE);
+    }
+
+    // Whether parameter `j` of call `t`'s callee is a reference of an elided lifetime: a region of its own,
+    // which the callee stores in no other parameter.
+    fn elided_ref_param(self: &Self, t: &ir::Terminator, j: u32) bool {
+        let d = t.callee;
+        if d.node == NODE_NONE || (d.node & NODE_BODY) != 0 || !self.pkg().modules.at(d.module as usize).has_ast {
+            return false;
+        }
+        let a = self.ast_of(d.module);
+        if a.at_const(d.node).kind != NodeKind::NODE_FUNCTION {
+            return false;
+        }
+        let ps = a.ext(d.node).function.params;
+        if j >= ps.len {
+            return false;
+        }
+        let tyn = a.at_const(unsafe a.list(ps)[j as usize]).as_data.parameter.ty;
+        if tyn == NODE_NONE {
+            return false;
+        }
+        let n = a.at_const(tyn);
+        return n.kind == NodeKind::NODE_REFERENCE_TYPE && n.as_data.indirect_type.lifetime == NODE_NONE;
+    }
+
+    // The call of block `blk` returned: the borrows that end with it (`copen`) end, and a local no other
+    // open one reaches no longer escapes.
+    fn chain_close(self: &mut Self, blk: u32) {
+        let mut done = Vector::<u32>::new();
+        let mut q: usize = 0;
+        while q < self.copen.len() {
+            if self.copen[q] as u32 == blk {
+                done.push((self.copen[q] >> 32) as u32);
+                let _ = self.copen.swap_remove(q);
+            } else {
+                q += 1;
+            }
+        }
+        for j in 0..done.len() {
+            let mut open = false;
+            for q2 in 0..self.copen.len() {
+                open = open || (self.copen[q2] >> 32) as u32 == done[j];
+            }
+            if !open {
+                self.unescape(done[j]);
+            }
+        }
     }
 
     // `escape`, through `[]mut` view `xs` of vector `l` when `xs` is not NONE (`views`).
@@ -8755,14 +16043,41 @@ extend<const B: usize> Prover<B> {
         }
     }
 
-    // Whether a reference or pointer made on the path may reach local `l`'s storage (`esc`, `aesc`): a
-    // load may read it.
-    const fn reached(self: &Self, l: u32) bool {
+    // Whether a reference or pointer made on the path may reach the member of local `l` that member keys
+    // `keys` name (`proj_key`; none for the whole local), so that a load may read it: the local escapes
+    // (`esc`), or a reference to a member of it does (`aesc`) on another path than a field of a struct
+    // (`pref_fields`) beside that member, as a field's reference reaches that field alone.
+    fn reached_path(self: &Self, l: u32, keys: &Vector<u32>) bool {
         if self.esc.contains(&l) {
             return true;
         }
         for j in 0..self.aesc.len() {
-            if self.ref_target(self.aesc[j]) == l {
+            let r = self.aesc[j];
+            if self.ref_target(r) != l {
+                continue;
+            }
+            if !self.pref_fields(r) {
+                return true;
+            }
+            let e = self.tm.at(r).a as usize;
+            let (a0, n) = (self.pref_at[e], self.pref_n[e] as usize);
+            let mut apart = false;
+            for q in 0..n.min(keys.len()) {
+                let (x, y) = (self.tm.at(self.pref_key[a0 as usize + q]), self.tm.at(keys[q]));
+                // A field's index, or its declaration (bit 40, `proj_key`) for one that is no member of the
+                // layout (a ghost field): on one struct type the two name distinct fields. An `@owned`
+                // block's key sets bit 41.
+                if x.op != T_INT || y.op != T_INT || x.k.shr(OWN_KEY_SHIFT) != Num::<B>::zero() || y.k.shr(
+                    OWN_KEY_SHIFT,
+                ) != Num::<B>::zero() {
+                    break;
+                }
+                if x.k != y.k {
+                    apart = true;
+                    break;
+                }
+            }
+            if !apart {
                 return true;
             }
         }
@@ -8973,15 +16288,18 @@ extend<const B: usize> Prover<B> {
         v: u32,
         all: bool,
     ) {
-        self.mi_next.clear();
+        self.mi_next.set = false;
+        self.mi_ghost = false;
         // A write reaches no static of this file but its own (`static_write`, forwarded after).
         let sv = self.st_save(state, all);
         if self.write_at(cb, cm, state, pl, v, all) {
+            self.def_wrote = self.def_wrote || all && self.def_walk;
+            let ep0 = state[state.len() - 1];
             self.mem_event(cb, cm, state);
             self.spare_frame = false;
             self.st_carry(cm, state, &sv);
-            if self.mi_next.len() == 4 {
-                self.mi_forward(state);
+            if self.mi_next.set {
+                self.mi_forward(state, ep0);
             }
         } else {
             self.st_carry(cm, state, &sv);
@@ -9006,12 +16324,9 @@ extend<const B: usize> Prover<B> {
     fn st_carry(self: &mut Self, cm: ModuleId, state: &Vector<u32>, sv: &Vector<u32>) {
         let ep = state[state.len() - 1];
         for q in 0..sv.len() {
-            let (w, sg) = self.ty_of(cm, self.st_list[2 * q + 1]);
-            let now = self.tm.make(
-                Term::<B> { k: Num::<B>::zero(), a: self.st_list[2 * q], b: ep, op: T_LOAD, w: w, sg: sg },
-            );
+            let now = self.load_of(self.st_list[2 * q], ep, cm, self.st_list[2 * q + 1]);
             if now != sv[q] {
-                self.mi_fwd.insert(now, sv[q]);
+                self.fwd_put(now, sv[q], cm, self.st_list[2 * q + 1]);
             }
         }
     }
@@ -9058,9 +16373,21 @@ extend<const B: usize> Prover<B> {
             };
             l.push(h);
             self.held_by_ptr.insert(p, l);
+            self.held_all.push(h);
+            if self.cur_q != 0 {
+                self.atom_q.insert(h, self.cur_q);
+            }
+            if self.cur_ci != NONE {
+                self.atom_ci.insert(h, self.cur_ci);
+                self.ci_cl.insert(self.cur_ci, true);
+            }
+        }
+        if self.cur_ci != NONE {
+            self.atom_in.insert(h as u64 << 32 | self.cur_ci as u64, true);
         }
         if v == self.ov_col && self.ov_kind[v as usize] == OV_ADD && self.ov_psn[v as usize] == NONE {
             self.ov_seen.push(p);
+            self.gift.insert(h, true);
         }
         self.held_def(h, k, p, n, a, v);
         return h;
@@ -9724,12 +17051,7 @@ extend<const B: usize> Prover<B> {
         // its write faults, so past the step the block is not null.
         let nl = self.null_ptr();
         let isn = self.tm.cmp(T_EQ, p, nl);
-        self.ov_take.clear();
-        self.ov_take_sh.clear();
-        self.tk_atoms.clear();
-        self.tk_src.clear();
-        self.ov_pre = self.ov;
-        self.recv_pre = self.recv_val(state);
+        self.begin_ov_step(cb, state);
         let ob = if req == NONE {
             self.tm.or(isn, pre)
         } else {
@@ -10128,12 +17450,47 @@ extend<const B: usize> Prover<B> {
         if f == NONE || src == 0 {
             return;
         }
+        // A `forall` it asserts, through the definitions of the calls it names: its instances' claims are
+        // distinct too (`qapart`), and from the blocks a call takes from another source (`inst_taken`).
+        let mut cs = Vector::<u32>::new();
+        self.closures_in(f, &mut cs, 0);
+        for j in 0..cs.len() {
+            if !self.asm_ci.contains(&cs[j]) {
+                self.asm_ci.push(cs[j]);
+                self.asm_src.insert(cs[j], self.ov as u64 << 32 | src as u64);
+            }
+        }
+        self.mark_src_table(f, src, false);
+        // The same distinctness with the exact guards the checks of distinct blocks prove (`inv_unwind`,
+        // `lent_take`): a guard the walk above could not state, as of a claim family, is stated there.
+        self.mark_src_table(f, src, true);
+    }
+
+    // Register the claimed held atoms of version `ov` in `src_tab` (`exact == false`) or `src_lent`
+    // (`exact == true`) with distinctness facts against other sources without cloning the version vector.
+    fn mark_src_table(self: &mut Self, f: u32, src: u32, exact: bool) {
         let v = self.ov;
         let mut hg = Vector::<u64>::new();
-        self.held_g(f, v, &mut hg);
-        let mut tab = switch self.src_tab.get(&v) {
-            Some(x) => x.clone(),
-            None => Vector::<u32>::new(),
+        if exact {
+            let ex0 = replace(&mut self.hg_exact, true);
+            self.held_g(f, v, &mut hg);
+            self.hg_exact = ex0;
+        } else {
+            self.held_g(f, v, &mut hg);
+        }
+        if hg.len() == 0 {
+            return;
+        }
+        let mut tab = if exact {
+            switch self.src_lent.remove(&v) {
+                Some(x) => x,
+                None => Vector::<u32>::new(),
+            }
+        } else {
+            switch self.src_tab.remove(&v) {
+                Some(x) => x,
+                None => Vector::<u32>::new(),
+            }
         };
         for q in 0..hg.len() {
             let h = (hg[q] >> 32) as u32;
@@ -10145,7 +17502,10 @@ extend<const B: usize> Prover<B> {
             let mut known = false;
             let mut j: usize = 0;
             while j < tab.len() {
-                known = known || tab[j] == h && tab[j + 1] == g && tab[j + 2] == src;
+                if tab[j] == h && tab[j + 1] == g && tab[j + 2] == src {
+                    known = true;
+                    break;
+                }
                 j += 3;
             }
             if known {
@@ -10163,7 +17523,9 @@ extend<const B: usize> Prover<B> {
                 }
                 let p2 = (*self.held_p.get(&h2).unwrap() >> 32) as u32;
                 let d = self.apart(g, p, g2, p2);
-                self.anchor(h, d);
+                if !exact {
+                    self.anchor(h, d);
+                }
                 self.ptr_apart_add(p, d);
                 self.ptr_apart_add(p2, d);
             }
@@ -10171,7 +17533,44 @@ extend<const B: usize> Prover<B> {
             tab.push(g);
             tab.push(src);
         }
-        self.src_tab.insert(v, tab);
+        if exact {
+            self.src_lent.insert(v, tab);
+        } else {
+            self.src_tab.insert(v, tab);
+        }
+    }
+
+    // The quantifier closures of the walk's version `f` asserts: under its connectives (`||` too: each instance's facts hold
+    // where its atom does) and through the definitions of the calls it names, whatever their paths (a
+    // definition `r == value` gives `value`), as `held_g_at` walks claims.
+    fn closures_in(self: &mut Self, f: u32, out: &mut Vector<u32>, depth: u32) {
+        let w = unsafe &mut *self.tw1.get();
+        w.begin_one(self.tm.ts.len(), f);
+        let mut left: usize = 4096;
+        for _k in 0..4096 {
+            let t = w.step(&mut left);
+            if t == NONE {
+                return;
+            }
+            // Of the walk's version alone: a block another version's claim names may have another holder now.
+            if let Some(c) = self.qof.get(&t) {
+                if !out.contains(c) && self.qclo[(*c) as usize].ov == self.ov {
+                    out.push(*c);
+                }
+                continue;
+            }
+            let x = self.tm.at(t);
+            if x.op == T_AND || x.op == T_OR {
+                w.stack.push(x.a);
+                w.stack.push(x.b);
+            } else if x.op == T_EQ && self.tm.at(x.a).w == W_BOOL {
+                w.stack.push(pick(w.has(x.a), x.b, x.a));
+            } else if x.op == T_CALL && x.w == W_BOOL && depth < 8 {
+                if let Some(d) = self.def_of.get(&t) {
+                    w.stack.push(self.defs[(*d) as usize]);
+                }
+            }
+        }
     }
 
     fn ptr_apart_add(self: &mut Self, p: u32, d: u32) {
@@ -10188,7 +17587,10 @@ extend<const B: usize> Prover<B> {
     // The held atoms of version `v` fact `f` claims, each with its guard: the condition under which `f`
     // needs it (the other cases of each `||` on the way false), through the definitions of the calls it
     // names; NONE for an atom at another place (under a `!`, in an equality), which may hold anywhere.
+    // `hg_cut` after: some claims are unknown (a call that may name blocks has no definition, or the walk
+    // was cut), so the atoms are not all of them.
     fn held_g(self: &mut Self, f: u32, v: u32, out: &mut Vector<u64>) {
+        self.hg_cut = false;
         let mut budget: u32 = 4096;
         let t = self.tm.boolean(true);
         let mut raw = Vector::<u64>::new();
@@ -10234,7 +17636,11 @@ extend<const B: usize> Prover<B> {
     }
 
     fn held_g_at(self: &mut Self, t: u32, g: u32, v: u32, out: &mut Vector<u64>, budget: &mut u32, depth: u32) {
-        if t == NONE || *budget == 0 {
+        if t == NONE {
+            return;
+        }
+        if *budget == 0 || depth >= 32 {
+            self.hg_cut = true;
             return;
         }
         *budget -= 1;
@@ -10251,8 +17657,27 @@ extend<const B: usize> Prover<B> {
             self.held_g_at(x.b, g, v, out, budget, depth + 1);
             return;
         }
+        // A `forall` closure: the claims of its body at its witness `k`, where `k` is in its range (the
+        // witness is any value: a claim of every instance).
+        if let Some(c) = self.qof.get(&t) {
+            let ci = *c;
+            let k = self.qclo[ci as usize].k;
+            let ex = ((unsafe &*self.qclo[ci as usize].cb).quants[self.qclo[ci as usize].qi as usize].flags & ir::QF_EXISTS) != 0;
+            if !ex && k != NONE && g != NONE {
+                let inr = self.quant_range(ci, k);
+                let mut pc1 = Vector::<u32>::new();
+                pc1.push(inr);
+                let e = self.body_at(ci, k, &pc1);
+                let g1 = self.tm.and(g, inr);
+                if !self.hg_qs.contains(&ci) {
+                    self.hg_qs.push(ci);
+                }
+                self.held_g_at(e, g1, v, out, budget, depth + 1);
+                return;
+            }
+        }
         // A call's or an invariant's definition (`t == body`, beside the frames anchored with it).
-        if x.op == T_CALL && depth < 32 {
+        if x.op == T_CALL {
             let d = match_def(&self.def_of, &self.defs, t);
             let body = if d == NONE {
                 NONE
@@ -10261,6 +17686,9 @@ extend<const B: usize> Prover<B> {
             };
             if body != NONE {
                 self.held_g_at(body, g, v, out, budget, depth + 1);
+            } else if self.owns_call.contains_key(&t) {
+                // A call that may name blocks, with no definition: its claims are unknown.
+                self.hg_cut = true;
             }
             return;
         }
@@ -10308,21 +17736,45 @@ extend<const B: usize> Prover<B> {
             let a = self.subst_false(x.a, h, memo, exact, depth + 1);
             self.tm.not(a)
         } else if x.op == T_CALL && self.reaches_h(t, h) {
+            // A call of a function with `requires` (`def_req_body`) as its body also where they fail: there
+            // its value is any, and an atom its body needs is claimed all the same.
             let d = match_def(&self.def_of, &self.defs, t);
-            let body = if d == NONE {
-                NONE
+            let (body, req) = if d == NONE {
+                (NONE, NONE)
             } else {
-                self.def_body_of(d, t)
+                self.def_req_body(d, t)
             };
-            if body == NONE {
+            if body == NONE || req != NONE && !self.hg_exact {
                 *exact = false;
                 t
             } else {
                 self.subst_false(body, h, memo, exact, depth + 1)
             }
         } else if x.op != T_CALL && self.reaches_h(t, h) {
-            *exact = false;
-            t
+            // A `forall` closure, whose claims are its body's at its witness `k` (`held_g_at`): false where
+            // `k` is in its range and the body is false there.
+            let c = switch self.qof.get(&t) {
+                Some(v) => *v,
+                None => NONE,
+            };
+            let k = if c == NONE {
+                NONE
+            } else {
+                self.qclo[c as usize].k
+            };
+            if self.hg_exact && k != NONE && ((unsafe &*self.qclo[c as usize].cb).quants[self.qclo[c as usize].qi as usize].flags & ir::QF_EXISTS) == 0 {
+                let inr = self.quant_range(c, k);
+                let mut pc1 = Vector::<u32>::new();
+                pc1.push(inr);
+                let e = self.body_at(c, k, &pc1);
+                let e0 = self.subst_false(e, h, memo, exact, depth + 1);
+                let out = self.tm.not(inr);
+                let o = self.tm.or(out, e0);
+                self.tm.and(t, o)
+            } else {
+                *exact = false;
+                t
+            }
         } else {
             t
         };
@@ -10337,6 +17789,39 @@ extend<const B: usize> Prover<B> {
         let pv = self.atom_pv(h).unwrap();
         self.held_in(t, (pv & 0xFFFFFFFFu64) as u32, &mut hs, &mut seen);
         return hs.contains(&h);
+    }
+
+    // The body of definition `d` of term `t` and the condition it holds under: `t == body` (NONE), or
+    // `!req || t == body`, the definition of a call of a function with `requires` (`req`); a conjunct of `d`.
+    // NONE for none.
+    fn def_req_body(self: &Self, d: u32, t: u32) (u32, u32) {
+        let mut stack = Vector::<u32>::new();
+        stack.push(d);
+        for _k in 0..64 {
+            if stack.len() == 0 {
+                break;
+            }
+            let f = stack.pop().unwrap();
+            let x = self.tm.at(f);
+            if x.op == T_EQ && (x.a == t || x.b == t) {
+                return (pick(x.a == t, x.b, x.a), NONE);
+            }
+            if x.op == T_AND {
+                stack.push(x.a);
+                stack.push(x.b);
+            }
+            if x.op == T_OR {
+                for side in 0usize..2 {
+                    let (n, e) = pick(side == 0, (x.a, x.b), (x.b, x.a));
+                    let nx = self.tm.at(n);
+                    let ex = self.tm.at(e);
+                    if nx.op == T_NOT && ex.op == T_EQ && (ex.a == t || ex.b == t) {
+                        return (pick(ex.a == t, ex.b, ex.a), nx.a);
+                    }
+                }
+            }
+        }
+        return (NONE, NONE);
     }
 
     // The body of definition `d` of term `t` (`t == body`, a conjunct of `d`), NONE for none.
@@ -10483,6 +17968,12 @@ extend<const B: usize> Prover<B> {
         }
         let mut hg = Vector::<u64>::new();
         self.held_g(f, v, &mut hg);
+        let mut hx = Vector::<u64>::new();
+        if take {
+            let ex0 = replace(&mut self.hg_exact, true);
+            self.held_g(f, v, &mut hx);
+            self.hg_exact = ex0;
+        }
         for j in 0..hg.len() {
             let h = (hg[j] >> 32) as u32;
             let g = self.guard_or(h, (hg[j] & 0xFFFFFFFFu64) as u32);
@@ -10493,8 +17984,15 @@ extend<const B: usize> Prover<B> {
                 q += 2;
             }
             if !known {
+                let mut gx = g;
+                for q2 in 0..hx.len() {
+                    if (hx[q2] >> 32) as u32 == h {
+                        gx = self.guard_or(h, (hx[q2] & 0xFFFFFFFFu64) as u32);
+                    }
+                }
                 self.ov_take.push(h);
                 self.ov_take.push(g);
+                self.ov_take_ex.push(gx);
             }
             if src != 0 {
                 self.tk_atoms.push(h);
@@ -10508,6 +18006,8 @@ extend<const B: usize> Prover<B> {
     // arguments' (`tk_atoms`): the callee assumes them distinct (`held_atom`).
     fn ov_apart(self: &mut Self, pc: &Vector<u32>, sp: tok::Span) {
         let mut g = self.tm.boolean(true);
+        let mut done = Vector::<u64>::new();
+        self.gift_pc = pc.clone();
         for i in 0..self.tk_src.len() {
             for j in i + 1..self.tk_src.len() {
                 let (si, sj) = (self.tk_src[i], self.tk_src[j]);
@@ -10523,7 +18023,17 @@ extend<const B: usize> Prover<B> {
                     self.tk_atoms[2 * j],
                     self.tk_atoms[2 * j + 1]
                 );
-                if h == h2 && si == sj || self.held_alt_of(h, h2) || self.held_alt_of(h2, h) {
+                // Two instances of one value's quantified claim: its invariant proved them apart (`same_q`).
+                if h == h2 && si == sj || self.held_alt_of(h, h2) || self.held_alt_of(h2, h) || si == sj && self.same_q(
+                    h,
+                    h2,
+                ) {
+                    continue;
+                }
+                // A claim a quantified clause's instance made: all of that closure's (`claim_pair`).
+                if self.atom_ci.contains_key(&h) || self.atom_ci.contains_key(&h2) {
+                    let e = self.claim_pair(h, g1, h2, g2, si == sj, &mut done);
+                    g = self.tm.and(g, e);
                     continue;
                 }
                 let p = (*self.held_p.get(&h).unwrap() >> 32) as u32;
@@ -10534,6 +18044,7 @@ extend<const B: usize> Prover<B> {
         }
         self.tk_atoms.clear();
         self.tk_src.clear();
+        self.gift_pc.clear();
         if self.tm.is_true(g) || self.apart_holds(pc, g) {
             return;
         }
@@ -10594,6 +18105,8 @@ extend<const B: usize> Prover<B> {
         }
         let x = self.ov_new(OV_REMOVE, self.ov);
         let tk = replace(&mut self.ov_take, Vector::<u32>::new());
+        self.uw_took = self.uw_took || tk.len() != 0;
+        self.ov_take_ex.clear();
         let mut j: usize = 0;
         while j + 1 < tk.len() {
             let ng = self.tm.not(tk[j + 1]);
@@ -10604,6 +18117,7 @@ extend<const B: usize> Prover<B> {
             j += 2;
         }
         self.ov_fin(x, &tk);
+        self.taken_points(&tk);
         let ts = replace(&mut self.ov_take_sh, Vector::<u32>::new());
         if ts.len() != 0 {
             self.sh_tk.insert(x, ts);
@@ -10611,11 +18125,67 @@ extend<const B: usize> Prover<B> {
         self.ov = x;
     }
 
+    // The atoms `tk` (atom, guard) a REMOVE takes that a closure the entry assumes claimed (`atom_in`,
+    // `asm_src`) are apart from the point claims of another source of its version (`src_tab`, by
+    // `src_mark`'s rule), on their pointers: a point claim's block stays held across the call.
+    fn taken_points(self: &mut Self, tk: &Vector<u32>) {
+        if self.asm_ci.is_empty() {
+            return;
+        }
+        let mut j: usize = 0;
+        while j + 1 < tk.len() {
+            let (x, gx) = (tk[j], tk[j + 1]);
+            j += 2;
+            // The assumed closure that claimed it, or one of the same formula as the closure that did (a
+            // call's clause restating it in the same version).
+            let c0 = switch self.atom_ci.get(&x) {
+                Some(c) => *c,
+                None => NONE,
+            };
+            let mut c2 = NONE;
+            for q in 0..self.asm_ci.len() {
+                let a = self.asm_ci[q];
+                if self.atom_in.contains_key(&(x as u64 << 32 | a as u64)) || c0 != NONE && c0 != a && self.qclo[c0 as usize].ov == self.qclo[a as usize].ov && self.quant_same(
+                    c0,
+                    a,
+                ) {
+                    c2 = a;
+                }
+            }
+            if c2 == NONE {
+                continue;
+            }
+            let vs = *self.asm_src.get(&c2).unwrap();
+            let (v2, s2) = ((vs >> 32) as u32, (vs & 0xFFFFFFFFu64) as u32);
+            if !self.src_tab.contains_key(&v2) {
+                continue;
+            }
+            let tab = self.src_tab.get(&v2).unwrap().clone();
+            let px = (*self.held_p.get(&x).unwrap() >> 32) as u32;
+            let mut i: usize = 0;
+            while i < tab.len() {
+                let (h1, g1, s1) = (tab[i], tab[i + 1], tab[i + 2]);
+                i += 3;
+                // A point claim of the same closure's source may be one of its instances.
+                if h1 == x || s1 == s2 || (s1 & SRC_REF) != 0 && (s2 & SRC_REF) != 0 || ((s1 | s2) & SRC_MEM) != 0 {
+                    continue;
+                }
+                let p1 = (*self.held_p.get(&h1).unwrap() >> 32) as u32;
+                let d = self.apart(g1, p1, gx, px);
+                self.anchor(px, d);
+            }
+        }
+    }
+
     // The callee takes the blocks its clauses named (`ov_take`), and the version after gives it the blocks
     // the clauses and invariants made from here name (`ov_end`).
     fn ov_switch(self: &mut Self) {
         self.ov_pre = self.ov;
         self.ov_remove();
+        if self.al_pend != NONE && self.al_pend_ov == self.ov_pre {
+            self.al_rm.set(self.al_pend as usize, self.ov);
+        }
+        self.al_pend = NONE;
         let v2 = self.ov_new(OV_ADD, self.ov);
         self.sh_seen.clear();
         self.ov = v2;
@@ -10655,6 +18225,18 @@ extend<const B: usize> Prover<B> {
             Some(x) => Some(*x),
             None => None,
         };
+    }
+
+    // Whether formula `t` may claim blocks or units (`held_g`): a held or share atom, a call whose function
+    // may name blocks (`owns_call`), or a quantifier, under `&&` and `||`, `depth` levels deep.
+    fn may_claim(self: &Self, t: u32, depth: u32) bool {
+        if depth > 8 || self.held_p.contains_key(&t) || self.sh_p.contains_key(&t) || self.owns_call.contains_key(&t) || self.qof.contains_key(
+            &t,
+        ) {
+            return true;
+        }
+        let x = self.tm.at(t);
+        return (x.op == T_AND || x.op == T_OR) && (self.may_claim(x.a, depth + 1) || self.may_claim(x.b, depth + 1));
     }
 
     // Whether term `g` names a held atom, not through definitions.
@@ -10701,6 +18283,18 @@ extend<const B: usize> Prover<B> {
     }
 
     // Whether `d` is the prelude's `forget`.
+    // Whether `d` is the C library's `memcmp`, bound by an `extern` block.
+    fn is_memcmp(self: &Self, d: DefId) bool {
+        if d.node == NODE_NONE || (d.node & NODE_BODY) != 0 || !self.pkg().modules.at(d.module as usize).has_ast {
+            return false;
+        }
+        let a = self.ast_of(d.module);
+        return a.at_const(d.node).kind == NodeKind::NODE_FUNCTION && a.ext(d.node).function.is_extern() && self.text(
+            d.module,
+            a.at_const(a.ext_name(d.node)).span,
+        ) == "memcmp";
+    }
+
     fn is_forget(self: &Self, d: DefId) bool {
         if d.node == NODE_NONE || (d.node & NODE_BODY) != 0 || d.module != self.wcore.mid {
             return false;
@@ -10779,6 +18373,67 @@ extend<const B: usize> Prover<B> {
 
     // Whether spec function or invariant method `d` reaches an `owns` atom through its body's calls: its
     // value depends on the ownership version (a call of it is keyed on the version).
+    // Whether a call of `d` may read memory through a raw pointer: its body dereferences one, or calls a
+    // function that may (one being computed counts). Its value is then the memory's in the call's epoch,
+    // which a raw pointer argument does not name (`call_value`).
+    fn reads_raw(self: &mut Self, d: DefId) bool {
+        if d.node == NODE_NONE || (d.node & NODE_BODY) != 0 {
+            return false;
+        }
+        let key = d.module as u64 << 32 | d.node as u64;
+        if let Some(r) = self.raw_m.get(&key) {
+            return *r != 1;
+        }
+        let cbp = self.kept(d);
+        if cbp == null {
+            return false;
+        }
+        self.raw_m.insert(key, 3);
+        let cb = unsafe &*cbp;
+        let mut r = false;
+        for k in 0..cb.places.len() {
+            let p = *cb.places.at(k);
+            for j in 0..p.proj_len {
+                if cb.projections.at((p.proj_start + j) as usize).kind == ir::PJ_DEREF && self.raw_ptr_ty(
+                    cb.module,
+                    self.proj_base_ty(cb, &p, j),
+                ) {
+                    r = true;
+                }
+            }
+        }
+        for k in 0..cb.blocks.len() {
+            let t = cb.blocks.at(k).term;
+            r = r || t.kind == ir::TM_CALL && t.callee.node != NODE_NONE && (t.callee.module != d.module || t.callee.node != d.node) && self.reads_raw(
+                t.callee,
+            );
+        }
+        self.raw_m.insert(key, pick(r, 2u8, 1u8));
+        return r;
+    }
+
+    // Whether spec function `d`'s value names blocks: its body (not its `requires`, a precondition)
+    // calls `owns` or `shares`, or a spec function whose value does, `depth` calls deep.
+    fn body_owns(self: &mut Self, d: DefId, depth: u32) bool {
+        let cbp = self.kept(d);
+        if cbp == null || depth > 8 {
+            return cbp == null && self.mentions_owns(d) || depth > 8;
+        }
+        let cb = unsafe &*cbp;
+        for k in 0..cb.blocks.len() {
+            let t = cb.blocks.at(k).term;
+            if self.site_block(cb, k) || t.kind != ir::TM_CALL || t.callee.node == NODE_NONE {
+                continue;
+            }
+            if self.is_owns(t.callee) || self.is_shares(t.callee, 0) || self.is_shares(t.callee, 1) || self.is_ghost(
+                t.callee,
+            ) && !(t.callee.module == d.module && t.callee.node == d.node) && self.body_owns(t.callee, depth + 1) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     fn mentions_owns(self: &mut Self, d: DefId) bool {
         if d.node == NODE_NONE {
             return false;
@@ -10870,7 +18525,20 @@ extend<const B: usize> Prover<B> {
     fn inv_owns(self: &mut Self, m: ModuleId, ty: TypeId) bool {
         let mut binds = Vector::<u64>::new();
         let d = self.inv_method(m, ty, &mut binds);
-        return d.node != NODE_NONE && d.module == self.m && self.mentions_owns(d);
+        if d.node == NODE_NONE {
+            // An enum: a variant's payload's (`enum_invs`).
+            let mut es = Vector::<u64>::new();
+            self.enum_invs(m, ty, &mut es);
+            let mut q: usize = 2;
+            while q < es.len() {
+                if es[q] != 0 && self.inv_owns((es[q] >> 32) as ModuleId, (es[q] & 0xFFFFFFFFu64) as TypeId) {
+                    return true;
+                }
+                q += 3;
+            }
+            return false;
+        }
+        return d.module == self.m && self.mentions_owns(d);
     }
 
     // Whether the clauses of function `d` (its interface's for a conformance's method without its own)
@@ -10935,16 +18603,920 @@ extend<const B: usize> Prover<B> {
         return ty != TYPE_NONE && self.inv_method(m, ty, &mut binds).node != NODE_NONE;
     }
 
+    // Load `now` (of a value of type `ty`, module `m`) is `v`: a write forwards it (`mi_fwd`), which a load
+    // of its epoch through an equal pointer of the type finds (`fw_ep`, `deref`).
+    fn fwd_put(self: &mut Self, now: u32, v: u32, m: ModuleId, ty: TypeId) {
+        self.mi_fwd.insert(now, v);
+        self.fw_ty.insert(now, m as u64 << 32 | ty as u64);
+        let ep = self.tm.at(now).b;
+        let e = self.layout_key(m, ty, 0) << 24 >> 24 | now as u64 << 40;
+        if let Some(l) = self.fw_ep.get_mut(&ep) {
+            l.push(e);
+            return;
+        }
+        let mut l = Vector::<u64>::new();
+        l.push(e);
+        self.fw_ep.insert(ep, l);
+    }
+
+    // The facts of load `now` of pointer `r` (type `ty`, module `cm`) in epoch `ep` that a write of the
+    // epoch forwards no value to: where `r` is the pointer of a load of the type a write forwards (`fwd_put`),
+    // its value.
+    fn fwd_alias(self: &mut Self, now: u32, r: u32, ep: u32, cm: ModuleId, ty: TypeId) {
+        let l = switch self.fw_ep.get(&ep) {
+            Some(v) => v.clone(),
+            None => {
+                return;
+            },
+        };
+        if self.fw_done.contains_key(&now) {
+            return;
+        }
+        self.fw_done.insert(now, true);
+        let tk = self.layout_key(cm, ty, 0) << 24 >> 24;
+        let mut f = self.tm.boolean(true);
+        for j in 0..l.len() {
+            let ld = (l[j] >> 40) as u32;
+            if l[j] << 24 >> 24 != tk || ld == now || self.tm.at(ld).w != self.tm.at(now).w {
+                continue;
+            }
+            let v = switch self.mi_fwd.get(&ld) {
+                Some(x) => *x,
+                None => {
+                    continue;
+                },
+            };
+            let e = self.tm.cmp(T_EQ, r, self.tm.at(ld).a);
+            f = self.tm.and(f, self.imp(e, self.tm.cmp(T_EQ, now, v)));
+        }
+        if !self.tm.is_true(f) {
+            self.anchor(now, f);
+        }
+    }
+
+    // Whether a value of type `ty` (module `m`) holds a value of layout key `key` in place (not behind a
+    // pointer, a reference or a slice), in its members from `from` on: true for an enum, a union and
+    // past `depth` 6.
+    fn holds_key(self: &mut Self, m: ModuleId, ty: TypeId, key: u64, from: u32, depth: u32) bool {
+        if depth > 6 {
+            return true;
+        }
+        let (rm, rt) = self.resolve(m, ty);
+        let y = *self.ast_of(rm).type_at(rt);
+        if y.kind == TypeKind::TYPE_ARRAY {
+            return self.layout_key(rm, y.as_data.arr.elem, 0) == key || self.holds_key(
+                rm,
+                y.as_data.arr.elem,
+                key,
+                0,
+                depth + 1,
+            );
+        }
+        if y.kind == TypeKind::TYPE_POINTER || y.kind == TypeKind::TYPE_REFERENCE || y.kind == TypeKind::TYPE_SLICE || y.kind == TypeKind::TYPE_BUILTIN {
+            return false;
+        }
+        if y.kind != TypeKind::TYPE_STRUCT && y.kind != TypeKind::TYPE_INSTANCE {
+            return true;
+        }
+        let cnt = self.member_count(rm, rt);
+        let (dm, dn) = self.decl_of(rm, rt);
+        if dn == NODE_NONE || cnt == 0 && self.ast_of(dm).at_const(dn).kind != NodeKind::NODE_STRUCT {
+            return true;
+        }
+        for k in from..cnt {
+            let mut bind = Vector::<u64>::new();
+            let (mm, mt) = self.fp_member(rm, rt, k, &mut bind);
+            if mt == TYPE_NONE {
+                return true;
+            }
+            let n0 = self.subst.len();
+            self.subst.extend_copy(&bind);
+            let h = self.layout_key(mm, mt, 0) == key || self.holds_key(mm, mt, key, 0, depth + 1);
+            self.subst.truncate(n0);
+            if h {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    // The number of members of struct type `ty` (module `m`): 0 for another type.
+    fn member_count(self: &Self, m: ModuleId, ty: TypeId) u32 {
+        let (m1, t1) = self.resolve(m, ty);
+        let y = *self.ast_of(m1).type_at(t1);
+        let (dm, dn) = if y.kind == TypeKind::TYPE_STRUCT {
+            (y.module, y.as_data.decl)
+        } else if y.kind == TypeKind::TYPE_INSTANCE {
+            let it = *self.ast_of(m1).instance(y.as_data.inst);
+            (it.module, it.decl)
+        } else {
+            return 0;
+        };
+        let da = self.ast_of(dm);
+        if da.at_const(dn).kind != NodeKind::NODE_STRUCT {
+            return 0;
+        }
+        return (unsafe da.ext(dn).aggregate).members.len;
+    }
+
+    // The layout key of the first member of struct type `ty` (module `m`) where that member is `@ordered`
+    // or the only one: its bytes are the struct's first, and no other member lies in them. 0 for another
+    // type.
+    fn first_key(self: &mut Self, m: ModuleId, ty: TypeId) u64 {
+        let (m1, t1) = self.resolve(m, ty);
+        let y = *self.ast_of(m1).type_at(t1);
+        let (dm, dn, n, args) = if y.kind == TypeKind::TYPE_STRUCT {
+            (y.module, y.as_data.decl, 0u8, [TYPE_NONE; 8])
+        } else if y.kind == TypeKind::TYPE_INSTANCE {
+            let it = *self.ast_of(m1).instance(y.as_data.inst);
+            (it.module, it.decl, it.n, it.args)
+        } else {
+            return 0;
+        };
+        let da = self.ast_of(dm);
+        if da.at_const(dn).kind != NodeKind::NODE_STRUCT {
+            return 0;
+        }
+        let ag = unsafe da.ext(dn).aggregate;
+        if ag.members.len == 0 || ag.members.len > 1 && da.attr_of(
+            unsafe da.list(ag.members)[0],
+            AttrKind::ATTR_ORDERED,
+        ) == null {
+            return 0;
+        }
+        let mt = da.member_ty(unsafe da.list(ag.members)[0]);
+        let mut bind = Vector::<u64>::new();
+        for i in 0..ag.generics.len {
+            if i as u8 < n {
+                bind.push(dm as u64 << 32 | (unsafe da.list(ag.generics)[i as usize]) as u64);
+                bind.push(m1 as u64 << 32 | args[i as usize] as u64);
+            }
+        }
+        let n0 = self.subst.len();
+        self.subst.extend_copy(&bind);
+        let k = self.layout_key(dm, mt, 0);
+        self.subst.truncate(n0);
+        return k;
+    }
+
+    // The value of type `ty` (module `cm`) at pointer `r` in epoch `ep` that a write of the epoch through
+    // `r` of another type gives by layout: a value whose first member (`first_key`) is this one has it as
+    // that member; and a write of this one's first member, as the event from the epoch before
+    // (`fw_prev`), left the rest of it. NONE where no write gives it.
+    fn pun_read(self: &mut Self, state: &Vector<u32>, r: u32, ep: u32, cm: ModuleId, ty: TypeId) u32 {
+        let l = switch self.fw_ep.get(&ep) {
+            Some(v) => v.clone(),
+            None => {
+                return NONE;
+            },
+        };
+        let tk = self.layout_key(cm, ty, 0);
+        let mut own: u64 = 0;
+        let mut own_done = false;
+        for j in 0..l.len() {
+            let ld = (l[j] >> 40) as u32;
+            if self.tm.at(ld).a != r || l[j] << 24 >> 24 == tk << 24 >> 24 {
+                continue;
+            }
+            let (v, t) = switch self.mi_fwd.get(&ld) {
+                Some(x) => (*x, *self.fw_ty.get(&ld).unwrap()),
+                None => {
+                    continue;
+                },
+            };
+            let (wm, wt) = ((t >> 32) as ModuleId, (t & 0xFFFFFFFFu64) as TypeId);
+            let k0 = self.tm.int(Num::<B>::zero(), 64, false);
+            if self.first_key(wm, wt) == tk {
+                let (w, sg) = self.ty_of(cm, ty);
+                return self.sel(v, k0, w, sg);
+            }
+            if !own_done {
+                own = self.first_key(cm, ty);
+                own_done = true;
+            }
+            if own != 0 && own == self.layout_key(wm, wt, 0) {
+                if let Some(e0) = self.fw_prev.get(&ld) {
+                    let mut st = state.clone();
+                    st.set(st.len() - 1, *e0);
+                    let old = self.deref(&st, r, cm, ty);
+                    return self.tm.upd(old, k0, v);
+                }
+            }
+        }
+        return NONE;
+    }
+
+    // Load `now` of pointer `r` (type `ty`, module `cm`) in epoch `ep` and the epoch's other loads of `r`
+    // (`ld_at`): where one's type is the first member of the other's at offset 0 (`first_key`), it is that
+    // member of the other.
+    fn pun_link(self: &mut Self, now: u32, r: u32, ep: u32, cm: ModuleId, ty: TypeId) {
+        let key = r as u64 << 32 | ep as u64;
+        let tk = self.layout_key(cm, ty, 0);
+        let fk = self.first_key(cm, ty);
+        let mut l = switch self.ld_at.remove(&key) {
+            Some(v) => v,
+            None => Vector::<u64>::new(),
+        };
+        let k0 = self.tm.int(Num::<B>::zero(), 64, false);
+        let mut seen = false;
+        for q in 0..l.len() / 3 {
+            let ld = l[3 * q] as u32;
+            if ld == now {
+                seen = true;
+                break;
+            }
+            let (tk2, fk2) = (l[3 * q + 1], l[3 * q + 2]);
+            let x = self.tm.at(ld);
+            if fk2 != 0 && fk2 == tk {
+                let (w, sg) = self.ty_of(cm, ty);
+                let m = self.sel(ld, k0, w, sg);
+                let e = self.tm.cmp(T_EQ, now, m);
+                self.anchor(now, e);
+            } else if fk != 0 && fk == tk2 {
+                let m = self.sel(now, k0, x.w, x.sg);
+                let e = self.tm.cmp(T_EQ, ld, m);
+                self.anchor(now, e);
+            }
+        }
+        if !seen {
+            l.push(now);
+            l.push(tk);
+            l.push(fk);
+        }
+        self.ld_at.insert(key, l);
+    }
+
+    // Pointer `p` an element `s[t]` of a sequence (`sq_of`, through casts): the atoms the instances at `t` of
+    // the assumed closures claim (`body_at`, as `inst_taken` finds them), once per pointer. A block whose
+    // size a closure states per element (`s[t]`'s height) is then one of `p`'s atoms (`live_at`).
+    fn live_inst(self: &mut Self, p: u32) {
+        if self.live_q.contains_key(&p) {
+            return;
+        }
+        self.live_q.insert(p, true);
+        let mut pe = p;
+        while self.tm.at(pe).op == T_CAST {
+            pe = self.tm.at(pe).a;
+        }
+        if self.sq_of(pe) != SQ_AT {
+            return;
+        }
+        let t = self.tm.args[(self.tm.at(pe).a + 1) as usize];
+        for c in 0..self.asm_ci.len() {
+            let ci = self.asm_ci[c];
+            if self.tm.at(t).w != self.qclo[ci as usize].w || self.tm.at(t).sg != self.qclo[ci as usize].sg || !self.ci_claims(
+                ci,
+            ) {
+                continue;
+            }
+            let ov0 = replace(&mut self.ov, self.qclo[ci as usize].ov);
+            let mut pr = Vector::<u32>::new();
+            pr.push(self.quant_range(ci, t));
+            let e = self.body_at(ci, t, &pr);
+            let mut cs = Vector::<u32>::new();
+            self.claims_at(e, 0, &mut cs);
+            self.ov = ov0;
+        }
+    }
+
+    // Whether closure `ci`'s body claims a block: an atom was made in it (`held_atom`).
+    fn ci_claims(self: &Self, ci: u32) bool {
+        return self.ci_cl.contains_key(&ci);
+    }
+
+    // The held atoms that may be the block of pointer `r` (`sep_read`): its own, then the latest of any
+    // pointer (which the facts may equate with `r`), at most four.
+    fn block_cands(self: &Self, r: u32) Vector<u32> {
+        let mut out = Vector::<u32>::new();
+        if let Some(l) = self.held_by_ptr.get(&r) {
+            for j in 0..l.len().min(4) {
+                out.push(l[j]);
+            }
+        }
+        let mut j = self.held_all.len();
+        while j > 0 && out.len() < 4 {
+            j -= 1;
+            let h = self.held_all[j];
+            if !out.contains(&h) {
+                out.push(h);
+            }
+        }
+        return out;
+    }
+
+    // Whether the block of `held` atom `h` (rebuilt at ownership version `v`) is live at `v`: the body holds
+    // it then, or memory holds it (`OV_MEM`) and no version since the walk's start took it.
+    fn block_live(self: &mut Self, h: u32, v: u32) u32 {
+        let x = self.tm.at(h);
+        let (p, n, a) = (self.tm.args[x.a as usize], self.tm.args[(x.a + 1) as usize], self.tm.args[(x.a + 2) as usize]);
+        let k = *self.held_k.get(&h).unwrap();
+        let ov0 = self.ov;
+        self.ov = v;
+        let hv = self.held_atom(k, p, n, a);
+        self.ov = OV_MEM;
+        let hm = self.held_atom(k, p, n, a);
+        self.ov = ov0;
+        let mut kept = hm;
+        let mut w = v;
+        for _s in 0..self.ov_kind.len() {
+            if w as usize >= self.ov_kind.len() || self.ov_kind[w as usize] == OV_BASE {
+                break;
+            }
+            if self.ov_kind[w as usize] == OV_REMOVE && self.ov_psn[w as usize] != NONE {
+                let st = self.ov_pst[w as usize] as usize;
+                let mut j = st;
+                while j < st + self.ov_psn[w as usize] as usize {
+                    let px = (*self.held_p.get(&self.ov_ps[j]).unwrap() >> 32) as u32;
+                    let ng = self.tm.not(self.ov_ps[j + 1]);
+                    let ne = self.tm.cmp(T_NE, p, px);
+                    kept = self.tm.and(kept, self.tm.or(ng, ne));
+                    j += 2;
+                }
+            }
+            w = self.ov_prev[w as usize];
+        }
+        return self.tm.or(hv, kept);
+    }
+
+    // The facts of load `now` (pointer `r`, type `ty` of module `cm`) in epoch `ep` that a raw write made
+    // (`wr_ep`) at another root pointer: where both lie in live blocks of one allocator (`block_live`) at
+    // distinct pointers, the blocks do not overlap and the load keeps its value from the epoch before.
+    fn sep_read(self: &mut Self, state: &Vector<u32>, now: u32, r: u32, ep: u32, cm: ModuleId, ty: TypeId) {
+        let wi = switch self.wr_ep.get(&ep) {
+            Some(v) => (*v) as usize,
+            None => {
+                return;
+            },
+        };
+        let q = self.wr_ptr[wi];
+        // A write of a local's storage (`write_at`): a load through a pointer the facts equate with its
+        // address reads it as the walk does, not here.
+        if self.wr_loc[wi] {
+            return;
+        }
+        // A write of a ghost field alone wrote no byte: a load of the written type through another pointer, whose
+        // object does not hold the written one, reads the epoch before.
+        if self.wr_ghost[wi] && q != r && !self.sep_done.contains_key(&now) && self.layout_key(cm, ty, 0) == self.wr_tk[wi] {
+            self.sep_done.insert(now, self.held_all.len() as u32);
+            let mut st = state.clone();
+            st.set(st.len() - 1, self.wr_prev[wi]);
+            self.sep_depth += 1;
+            let old = self.deref(&st, r, cm, ty);
+            self.sep_depth -= 1;
+            let f = self.imp(self.tm.cmp(T_NE, r, q), self.tm.cmp(T_EQ, now, old));
+            self.anchor(now, f);
+            return;
+        }
+        // Again only once more blocks are known (a quantified fact's instance names one later).
+        let known = self.held_all.len() as u32;
+        let seen = switch self.sep_done.get(&now) {
+            Some(x) => *x,
+            None => NONE,
+        };
+        if q == r || seen == known || self.sep_depth >= FRAME_DEPTH {
+            return;
+        }
+        self.sep_done.insert(now, known);
+        // A pointer the facts may equate with the written one reads what the write left there.
+        if seen == NONE {
+            self.sep_depth += 1;
+            let at_q = self.deref(state, q, cm, ty);
+            self.sep_depth -= 1;
+            let f = self.imp(self.tm.cmp(T_EQ, r, q), self.tm.cmp(T_EQ, now, at_q));
+            self.anchor(now, f);
+        }
+        let mut hq = self.block_cands(q);
+        if hq.len() == 0 {
+            return;
+        }
+        // A pointer no evaluated `owns` names yet (a quantified fact's instance names it later): its block
+        // as each kind of the latest ones (`block_live` makes the term at OV_MEM such an instance makes),
+        // for the written pointer and the read one.
+        let kinds = hq.clone();
+        for w in 0usize..2 {
+            let p = pick(w == 0, q, r);
+            if self.held_by_ptr.contains_key(&p) {
+                continue;
+            }
+            for j in 0..kinds.len() {
+                let x = self.tm.at(kinds[j]);
+                let (n, a) = (self.tm.args[(x.a + 1) as usize], self.tm.args[(x.a + 2) as usize]);
+                let k = *self.held_k.get(&kinds[j]).unwrap();
+                let ov0 = self.ov;
+                self.ov = OV_MEM;
+                self.held_atom(k, p, n, a);
+                self.ov = ov0;
+            }
+        }
+        hq = self.block_cands(q);
+        let hr = self.block_cands(r);
+        let v = self.wr_ov[wi];
+        let su = self.size_term(cm, ty);
+        let sw = self.wr_size[wi];
+        let mut c = self.tm.boolean(false);
+        for i in 0..hr.len().min(4) {
+            for j in 0..hq.len().min(4) {
+                if *self.held_k.get(&hr[i]).unwrap() != *self.held_k.get(&hq[j]).unwrap() {
+                    continue;
+                }
+                let pr = self.tm.args[self.tm.at(hr[i]).a as usize];
+                let pq = self.tm.args[self.tm.at(hq[j]).a as usize];
+                let lr = self.tm.and(self.block_live(hr[i], v), self.tm.cmp(T_EQ, pr, r));
+                let lq = self.tm.and(self.block_live(hq[j], v), self.tm.cmp(T_EQ, pq, q));
+                let nr = self.tm.args[(self.tm.at(hr[i]).a + 1) as usize];
+                let nq = self.tm.args[(self.tm.at(hq[j]).a + 1) as usize];
+                let fr = self.tm.cmp(T_LE, su, nr);
+                let fq = self.tm.cmp(T_LE, sw, nq);
+                let both = self.tm.and(self.tm.and(lr, lq), self.tm.and(fr, fq));
+                c = self.tm.or(c, both);
+            }
+        }
+        if self.tm.is_false(c) {
+            return;
+        }
+        let mut st = state.clone();
+        st.set(st.len() - 1, self.wr_prev[wi]);
+        self.sep_depth += 1;
+        let old = self.deref(&st, r, cm, ty);
+        self.sep_depth -= 1;
+        let ne = self.tm.cmp(T_NE, r, q);
+        let g = self.tm.and(ne, c);
+        let f = self.imp(g, self.tm.cmp(T_EQ, now, old));
+        self.anchor(now, f);
+    }
+
+    // Record the frame of the epoch allocator call `t` (`ak`) of body `b` made from epoch `ep0` at ownership
+    // version `ov0`: an allocator writes no block it gave that its caller holds (`alloc_read`).
+    fn alloc_frame(self: &mut Self, b: &ir::CoreBody, path: &mut Path, t: &ir::Terminator, ak: u32, ep0: u32, ov0: u32) {
+        let ep = path.state[path.state.len() - 1];
+        if ep == ep0 || t.args_len == 0 || self.al_ep.contains_key(&ep) {
+            return;
+        }
+        // A function that writes only the blocks its allocator parameter gives it (`alloc_only`) frames as
+        // that allocator's `alloc` does; one that writes no memory but frees blocks, as its `dealloc` does,
+        // for the blocks its caller holds after it.
+        let mut pi: u32 = 0;
+        let mut free = false;
+        if ak == AK_NONE {
+            let mut binds = Vector::<u64>::new();
+            let _ = self.call_binds(b, b.module, t, &mut binds);
+            pi = self.alloc_only(t.callee, &binds, false);
+            if pi == NONE {
+                pi = self.alloc_only(t.callee, &binds, true);
+                free = true;
+            }
+            if pi == NONE || pi >= t.args_len {
+                return;
+            }
+        }
+        let op = *b.operands.at(b.oper_pool[(t.args_start + pi) as usize] as usize);
+        if op.ty == TYPE_NONE {
+            return;
+        }
+        let (rm, rt) = self.resolve(b.module, op.ty);
+        let y = *self.ast_of(rm).type_at(rt);
+        if y.kind != TypeKind::TYPE_REFERENCE && y.kind != TypeKind::TYPE_POINTER {
+            return;
+        }
+        let k = self.alloc_key(rm, y.as_data.elem);
+        if k == 0 {
+            return;
+        }
+        // The block `dealloc` and `realloc` take: their pointer argument, before the call.
+        let take = if (ak == AK_DEALLOC || ak == AK_REALLOC) && t.args_len >= 2 {
+            let mut st = path.state.clone();
+            st.set(st.len() - 1, ep0);
+            self.operand(b, b.module, &mut st, b.oper_pool[(t.args_start + 1) as usize], false)
+        } else {
+            NONE
+        };
+        self.al_ep.insert(ep, self.al_prev.len() as u32);
+        if free {
+            self.al_pend = self.al_prev.len() as u32;
+            self.al_pend_ov = ov0;
+        }
+        self.al_prev.push(ep0);
+        self.al_ov.push(ov0);
+        self.al_free.push(free);
+        self.al_rm.push(NONE);
+        self.al_kind.push(k);
+        self.al_take.push(take);
+    }
+
+    // The parameter of the allocator `d` (type arguments `binds`) calls `alloc` of, where it writes no memory
+    // but the blocks that call gives (`alloc_frame`): each write's place is a local's or lies in such a
+    // block through a pointer local defined once from the call's result (a cast of it, a member's address),
+    // and each callee writes none, only such a block (its footprint, `foot_of`), or never returns. With
+    // `free`, the parameter of the allocator it calls `dealloc` of, where it writes no memory but locals and
+    // gives no block: each callee frees, writes none, or never returns. NONE for none. A function that
+    // moves a block, or frees one and gives one, is none.
+    fn alloc_only(self: &mut Self, d: DefId, binds: &Vector<u64>, free: bool) u32 {
+        if d.node == NODE_NONE || (d.node & NODE_BODY) != 0 || !self.pkg().modules.at(d.module as usize).has_ast {
+            return NONE;
+        }
+        let mut key = skey_mix(pick(free, 4u64, 3u64), d.module as u64 << 32 | d.node as u64);
+        for j in 0..binds.len() / 2 {
+            let b = binds[2 * j + 1];
+            key = skey_mix(
+                skey_mix(key, binds[2 * j]),
+                self.type_key((b >> 32) as ModuleId, (b & 0xFFFFFFFFu64) as TypeId, 0),
+            );
+        }
+        if let Some(v) = self.ao_memo.get(&key) {
+            return *v;
+        }
+        // A cycle or a deep chain: none, and not memoized.
+        if self.fp_busy.contains(&key) || self.fp_busy.len() >= FP_DEPTH {
+            return NONE;
+        }
+        let cbp = self.kept(d);
+        if cbp == null {
+            self.ao_memo.insert(key, NONE);
+            return NONE;
+        }
+        self.fp_busy.push(key);
+        let n0 = self.subst.len();
+        self.subst.extend_copy(binds);
+        let r = self.alloc_only_body(unsafe &*cbp, free);
+        self.subst.truncate(n0);
+        let _ = self.fp_busy.pop();
+        self.ao_memo.insert(key, r);
+        return r;
+    }
+
+    // `alloc_only` of body `cb`, its callee's type arguments in `subst`.
+    fn alloc_only_body(self: &mut Self, cb: &ir::CoreBody, free: bool) u32 {
+        let n = cb.locals.len();
+        let first = cb.returns as usize;
+        let past = (cb.returns + cb.args) as usize;
+        let defs = Prover::<B>::local_def_counts(cb);
+        // The allocator parameter: a parameter, or a local defined once as its reborrow (`&mut *a`).
+        let mut apar = Vector::<u32>::with_capacity(n);
+        let mut fresh = Vector::<bool>::with_capacity(n);
+        for l in 0..n {
+            apar.push(
+                if l >= first && l < past && defs[l] == 0 {
+                    (l - first) as u32
+                } else {
+                    NONE
+                },
+            );
+            fresh.push(false);
+        }
+        let mut pa = NONE;
+        for _round in 0..3 {
+            for bi in 0..cb.blocks.len() {
+                let bk = *cb.blocks.at(bi);
+                for si in bk.stmt_start..bk.stmt_start + bk.stmt_len {
+                    let st = *cb.statements.at(si as usize);
+                    if st.kind != ir::ST_ASSIGN {
+                        continue;
+                    }
+                    let pl = *cb.places.at(st.place as usize);
+                    if pl.proj_len != 0 || defs[pl.base as usize] != 1 || pl.base as usize >= first && pl.base as usize < past {
+                        continue;
+                    }
+                    let rv = *cb.rvalues.at(st.rvalue as usize);
+                    if rv.kind == ir::RV_REF || rv.kind == ir::RV_ADDR {
+                        let src = *cb.places.at(rv.a as usize);
+                        let deref = src.proj_len != 0 && cb.projections.at(src.proj_start as usize).kind == ir::PJ_DEREF;
+                        let mut inner = false;
+                        for q in 1..src.proj_len {
+                            inner = inner || cb.projections.at((src.proj_start + q) as usize).kind == ir::PJ_DEREF;
+                        }
+                        if deref && !inner && fresh[src.base as usize] {
+                            fresh.set(pl.base as usize, true);
+                        }
+                        if deref && src.proj_len == 1 && apar[src.base as usize] != NONE {
+                            apar.set(pl.base as usize, apar[src.base as usize]);
+                        }
+                    } else if rv.kind == ir::RV_USE || rv.kind == ir::RV_CAST {
+                        let op = *cb.operands.at(rv.a as usize);
+                        if op.kind == ir::OP_COPY || op.kind == ir::OP_MOVE {
+                            let src = *cb.places.at(op.data as usize);
+                            if src.proj_len == 0 && fresh[src.base as usize] {
+                                fresh.set(pl.base as usize, true);
+                            }
+                        }
+                    }
+                }
+                let t = bk.term;
+                // A callee that writes only the blocks its allocator parameter gives (`alloc_only`), passed
+                // this allocator: the same allocator.
+                if t.kind == ir::TM_CALL && t.args_len != 0 && self.alloc_call(t.callee) == AK_NONE {
+                    let ap = self.ao_callee(cb, &t, &apar, free);
+                    if ap != NONE {
+                        if pa != NONE && pa != ap {
+                            return NONE;
+                        }
+                        pa = ap;
+                    }
+                }
+                // A `dealloc` of a parameter allocator: that allocator.
+                if free && t.kind == ir::TM_CALL && t.args_len != 0 && self.alloc_call(t.callee) == AK_DEALLOC {
+                    let op = *cb.operands.at(cb.oper_pool[t.args_start as usize] as usize);
+                    if (op.kind == ir::OP_COPY || op.kind == ir::OP_MOVE) && cb.places.at(op.data as usize).proj_len == 0 {
+                        let ap = apar[cb.places.at(op.data as usize).base as usize];
+                        if ap != NONE {
+                            if pa != NONE && pa != ap {
+                                return NONE;
+                            }
+                            pa = ap;
+                        }
+                    }
+                }
+                if free || t.kind != ir::TM_CALL || t.dests_len != 1 || t.args_len == 0 || self.alloc_call(t.callee) != AK_ALLOC {
+                    continue;
+                }
+                let dp = cb.dest_pool[t.dests_start as usize];
+                let op = *cb.operands.at(cb.oper_pool[t.args_start as usize] as usize);
+                if dp == ir::IR_NONE || cb.places.at(dp as usize).proj_len != 0 || defs[cb.places.at(dp as usize).base as usize] != 1 || op.kind != ir::OP_COPY && op.kind != ir::OP_MOVE || cb.places.at(
+                    op.data as usize,
+                ).proj_len != 0 {
+                    continue;
+                }
+                let ap = apar[cb.places.at(op.data as usize).base as usize];
+                if ap == NONE || pa != NONE && pa != ap {
+                    return NONE;
+                }
+                pa = ap;
+                fresh.set(cb.places.at(dp as usize).base as usize, true);
+            }
+        }
+        if pa == NONE {
+            return NONE;
+        }
+        // The writes: a local's place, or through a fresh pointer.
+        let mut binds = Vector::<u64>::new();
+        for bi in 0..cb.blocks.len() {
+            let bk = *cb.blocks.at(bi);
+            for si in bk.stmt_start..bk.stmt_start + bk.stmt_len {
+                let st = *cb.statements.at(si as usize);
+                if st.kind != ir::ST_ASSIGN {
+                    continue;
+                }
+                let rv = *cb.rvalues.at(st.rvalue as usize);
+                if rv.kind == ir::RV_INTRINSIC && (rv.c == ir::IN_ASM || rv.c == ir::IN_VOLATILE_STORE) {
+                    return NONE;
+                }
+                let pl = *cb.places.at(st.place as usize);
+                if !self.ao_place(cb, &pl, &fresh) {
+                    return NONE;
+                }
+            }
+            let t = bk.term;
+            if t.kind == ir::TM_DROP {
+                let f = self.drop_foot(cb.module, cb.places.at(t.a as usize).ty);
+                if f == FP_ALL || (f & (FP_LEN | FP_STATIC)) != 0 {
+                    return NONE;
+                }
+                continue;
+            }
+            if t.kind != ir::TM_CALL {
+                continue;
+            }
+            let c = t.callee;
+            if c.node == NODE_NONE || (c.node & NODE_BODY) != 0 {
+                return NONE;
+            }
+            for j in t.dests_start..t.dests_start + t.dests_len {
+                let dp = cb.dest_pool[j as usize];
+                if dp != ir::IR_NONE && !self.ao_place(cb, cb.places.at(dp as usize), &fresh) {
+                    return NONE;
+                }
+            }
+            let ak = self.alloc_call(c);
+            if ak == pick(free, AK_DEALLOC, AK_ALLOC) || self.is_ghost(c) || self.panics(c) {
+                continue;
+            }
+            if ak != AK_NONE {
+                return NONE;
+            }
+            if self.ao_callee(cb, &t, &apar, free) == pa {
+                continue;
+            }
+            if t.intr == ir::CI_MEMCPY || t.intr == ir::CI_MEMMOVE || t.intr == ir::CI_MEMSET {
+                if !self.ao_arg(cb, &t, 0, &fresh) {
+                    return NONE;
+                }
+                continue;
+            }
+            if t.intr != ir::CI_NONE {
+                return NONE;
+            }
+            if self.reads_only(c, 0) {
+                continue;
+            }
+            binds.clear();
+            let _ = self.call_binds(cb, cb.module, &t, &mut binds);
+            let f = self.foot_of(c, &binds);
+            if f == FP_ALL || (f & FP_STATIC) != 0 {
+                return NONE;
+            }
+            for i in (f >> 32) as u32..(f >> 32) as u32 + (f & FP_LEN) as u32 {
+                let q = self.fp_par[i as usize];
+                if q >= t.args_len || !self.ao_arg(cb, &t, q, &fresh) {
+                    return NONE;
+                }
+            }
+        }
+        return pa;
+    }
+
+    // The allocator parameter of body `cb` (`apar` per local) that call `t` passes to an `alloc_only` callee
+    // as its allocator, NONE for another call.
+    fn ao_callee(self: &mut Self, cb: &ir::CoreBody, t: &ir::Terminator, apar: &Vector<u32>, free: bool) u32 {
+        let c = t.callee;
+        if c.node == NODE_NONE || (c.node & NODE_BODY) != 0 {
+            return NONE;
+        }
+        let mut binds = Vector::<u64>::new();
+        let _ = self.call_binds(cb, cb.module, t, &mut binds);
+        let ci = self.alloc_only(c, &binds, free);
+        if ci == NONE || ci >= t.args_len {
+            return NONE;
+        }
+        let op = *cb.operands.at(cb.oper_pool[(t.args_start + ci) as usize] as usize);
+        if op.kind != ir::OP_COPY && op.kind != ir::OP_MOVE || cb.places.at(op.data as usize).proj_len != 0 {
+            return NONE;
+        }
+        return apar[cb.places.at(op.data as usize).base as usize];
+    }
+
+    // Whether place `p` of body `cb` is a local's storage or lies in a block through a fresh pointer local
+    // (`alloc_only_body`).
+    const fn ao_place(self: &Self, cb: &ir::CoreBody, p: &ir::Place, fresh: &Vector<bool>) bool {
+        if cb.locals.at(p.base as usize).storage == ir::LS_STATIC_REF {
+            return false;
+        }
+        for q in 0..p.proj_len {
+            if cb.projections.at((p.proj_start + q) as usize).kind == ir::PJ_DEREF {
+                if q != 0 || !fresh[p.base as usize] {
+                    return false;
+                }
+            }
+        }
+        // A local of the frame, or through a fresh pointer: a pointer parameter's own storage is a local.
+        return true;
+    }
+
+    // Whether argument `j` of call `t` is a fresh pointer local of body `cb` (`alloc_only_body`).
+    const fn ao_arg(self: &Self, cb: &ir::CoreBody, t: &ir::Terminator, j: u32, fresh: &Vector<bool>) bool {
+        let op = *cb.operands.at(cb.oper_pool[(t.args_start + j) as usize] as usize);
+        if op.kind != ir::OP_COPY && op.kind != ir::OP_MOVE {
+            return false;
+        }
+        let pl = cb.places.at(op.data as usize);
+        return pl.proj_len == 0 && fresh[pl.base as usize];
+    }
+
+    // The live blocks of allocator `k` that start at pointer `p` in version `v` and hold `sz` bytes, as
+    // one condition: `p`'s candidates (`block_cands`), each kind `k` atom known for another pointer named at
+    // `p` too (a quantified fact's instance names it later, `sep_read`).
+    fn live_at(self: &mut Self, p: u32, k: u64, v: u32, sz: u32) u32 {
+        self.live_inst(p);
+        if !self.held_by_ptr.contains_key(&p) {
+            let mut ks = Vector::<u32>::new();
+            let mut j = self.held_all.len();
+            while j > 0 && ks.len() < 4 {
+                j -= 1;
+                let h = self.held_all[j];
+                if *self.held_k.get(&h).unwrap() == k {
+                    ks.push(h);
+                }
+            }
+            for i in 0..ks.len() {
+                let x = self.tm.at(ks[i]);
+                let (n, a) = (self.tm.args[(x.a + 1) as usize], self.tm.args[(x.a + 2) as usize]);
+                let ov0 = self.ov;
+                self.ov = OV_MEM;
+                self.held_atom(k, p, n, a);
+                self.ov = ov0;
+            }
+        }
+        // The atoms of `p`, else the latest others of kind `k` (a pointer the facts equate with `p`).
+        let mut hs = Vector::<u32>::new();
+        if let Some(l) = self.held_by_ptr.get(&p) {
+            for j in 0..l.len() {
+                if *self.held_k.get(&l[j]).unwrap() == k && hs.len() < 4 {
+                    hs.push(l[j]);
+                }
+            }
+        }
+        let mut j = self.held_all.len();
+        let mut others: usize = pick(hs.is_empty(), 0usize, 2usize);
+        while j > 0 && others < 2 {
+            j -= 1;
+            let h = self.held_all[j];
+            if *self.held_k.get(&h).unwrap() == k && !hs.contains(&h) {
+                hs.push(h);
+                others += 1;
+            }
+        }
+        let mut c = self.tm.boolean(false);
+        for i in 0..hs.len() {
+            let x = self.tm.at(hs[i]);
+            let (hp, n) = (self.tm.args[x.a as usize], self.tm.args[(x.a + 1) as usize]);
+            let at = self.tm.and(self.block_live(hs[i], v), self.tm.cmp(T_EQ, hp, p));
+            c = self.tm.or(c, self.tm.and(at, self.tm.cmp(T_LE, sz, n)));
+        }
+        return c;
+    }
+
+    // `g`, and where the allocator epoch `ai` is a function's that frees (`alloc_only`), the block at `r` is
+    // none it took (`ov_remove`), each a block held before: those blocks are not live after it.
+    fn freed_apart(self: &mut Self, ai: usize, r: u32, g: u32) u32 {
+        let (v, rm) = (self.al_ov[ai], self.al_rm[ai]);
+        if !self.al_free[ai] || rm == v || self.ov_kind[rm as usize] != OV_REMOVE {
+            return g;
+        }
+        let mut c = g;
+        let st = self.ov_pst[rm as usize] as usize;
+        let mut j = st;
+        while j < st + self.ov_psn[rm as usize] as usize {
+            let px = (*self.held_p.get(&self.ov_ps[j]).unwrap() >> 32) as u32;
+            let ng = self.tm.not(self.ov_ps[j + 1]);
+            c = self.tm.and(c, self.tm.or(ng, self.tm.cmp(T_NE, r, px)));
+            j += 2;
+        }
+        return c;
+    }
+
+    // The facts of load `now` (pointer `r`, type `ty` of module `cm`) in epoch `ep` that an allocator's call
+    // made (`alloc_frame`): where `r` starts a live block of that allocator before the call, and the call
+    // takes another block (two live blocks of one allocator at distinct pointers do not overlap) or none,
+    // the load keeps its value from the epoch before. An allocator owns nothing: the blocks it gave are
+    // their holders'.
+    fn alloc_read(self: &mut Self, state: &Vector<u32>, now: u32, r: u32, ep: u32, cm: ModuleId, ty: TypeId) {
+        let ai = switch self.al_ep.get(&ep) {
+            Some(v) => (*v) as usize,
+            None => {
+                return;
+            },
+        };
+        // Once per load: the atoms of its pointer are made at the first (`live_at`).
+        if self.al_done.contains_key(&now) || self.sep_depth >= FRAME_DEPTH {
+            return;
+        }
+        self.al_done.insert(now, 1);
+        let (k, v, q, rm) = (self.al_kind[ai], self.al_ov[ai], self.al_take[ai], self.al_rm[ai]);
+        if self.al_free[ai] && rm == NONE {
+            return;
+        }
+        let su = self.size_term(cm, ty);
+        let mut g = self.live_at(r, k, v, su);
+        if self.tm.is_false(g) {
+            return;
+        }
+        g = self.freed_apart(ai, r, g);
+        if q != NONE {
+            let one = self.tm.int(Num::<B>::one(), self.pw, false);
+            let lq = self.live_at(q, k, v, one);
+            g = self.tm.and(g, self.tm.and(self.tm.cmp(T_NE, r, q), lq));
+        }
+        let mut st = state.clone();
+        st.set(st.len() - 1, self.al_prev[ai]);
+        self.sep_depth += 1;
+        let old = self.deref(&st, r, cm, ty);
+        self.sep_depth -= 1;
+        let e = self.tm.cmp(T_EQ, now, old);
+        let f = self.imp(g, e);
+        self.anchor(now, f);
+        self.frame_cond(now, g, e, true);
+    }
+
     // After the memory event of write `mi_next`: the struct the pointer points to is the written value now
     // (`T_LOAD` of the new epoch), and dirty until its invariant is proved (`mi_close`).
-    fn mi_forward(self: &mut Self, state: &Vector<u32>) {
-        let (r, nv, m, ty) = (self.mi_next[0], self.mi_next[1], self.mi_next[2], self.mi_next[3]);
-        self.mi_next.clear();
+    fn mi_forward(self: &mut Self, state: &Vector<u32>, ep0: u32) {
+        let (r, nv, m, ty) = (self.mi_next.ptr, self.mi_next.val, self.mi_next.m, self.mi_next.ty);
+        self.mi_next.set = false;
+        let ghost = replace(&mut self.mi_ghost, false);
         if nv != NONE {
-            let (w, sg) = self.ty_of(m as ModuleId, ty);
             let ep = state[state.len() - 1];
-            let now = self.tm.make(Term::<B> { k: Num::<B>::zero(), a: r, b: ep, op: T_LOAD, w: w, sg: sg });
-            self.mi_fwd.insert(now, nv);
+            let sub = replace(&mut self.mi_sub, Vector::<u64>::new());
+            let on = replace(&mut self.mi_sub_on, false);
+            let outer = if on {
+                replace(&mut self.subst, sub)
+            } else {
+                Vector::<u64>::new()
+            };
+            let now = self.load_of(r, ep, m as ModuleId, ty);
+            self.fwd_put(now, nv, m as ModuleId, ty);
+            let size = self.size_term(m as ModuleId, ty);
+            let wtk = self.layout_key(m as ModuleId, ty, 0);
+            if on {
+                self.subst = outer;
+            }
+            // The write is the event from epoch `ep0`: it wrote only these bytes (`pun_read`, `sep_read`).
+            self.fw_prev.insert(now, ep0);
+            self.wr_ep.insert(ep, self.wr_prev.len() as u32);
+            self.wr_prev.push(ep0);
+            self.wr_ptr.push(r);
+            self.wr_size.push(size);
+            self.wr_ghost.push(ghost);
+            self.wr_ov.push(self.ov);
+            self.wr_tk.push(wtk);
+            self.wr_loc.push(false);
         }
         // A struct of another file was proved at the write (`statement`); a type without an invariant
         // has none to prove.
@@ -11140,7 +19712,7 @@ extend<const B: usize> Prover<B> {
             let (r, m, ty) = (ds[3 * q], ds[3 * q + 1] as ModuleId, ds[3 * q + 2]);
             let v = self.deref(state, r, m, ty);
             let f = if self.st_inv.contains_key(&r) {
-                self.st_need(pc, r, v, state, 7 << 52 | sp.start as u64 << 8 | q as u64, sp)
+                self.st_need(pc, r, v, state, INV_SUB_MI_STATIC << INV_SUB_SHIFT | sp.start as u64 << 8 | q as u64, sp)
             } else {
                 self.inv_need(
                     b,
@@ -11148,13 +19720,14 @@ extend<const B: usize> Prover<B> {
                     pc,
                     ty,
                     v,
-                    6 << 52 | sp.start as u64 << 8 | q as u64,
+                    INV_SUB_MI_STRUCT << INV_SUB_SHIFT | sp.start as u64 << 8 | q as u64,
                     sp,
                     "after the writes through a pointer",
                 )
             };
             // Memory holds the new value's blocks again.
             self.ov_take.clear();
+            self.ov_take_ex.clear();
             self.ov_take_sh.clear();
             self.ov_name(f, 0);
             let tk0 = self.ov_take.clone();
@@ -11191,11 +19764,7 @@ extend<const B: usize> Prover<B> {
         } else {
             self.update(cb, cm, state, p, 0, old, pick(v == NONE, self.fresh(cm, p.ty), v), false)
         };
-        self.mi_next.clear();
-        self.mi_next.push(r);
-        self.mi_next.push(nv);
-        self.mi_next.push(cm);
-        self.mi_next.push(ty);
+        self.mi_next = MiWrite { ptr: r, val: nv, m: cm, ty: ty, set: true };
         return true;
     }
 
@@ -11216,7 +19785,7 @@ extend<const B: usize> Prover<B> {
         self.oblige(
             pc,
             f,
-            OB_TYPE_INV << 56 | 11 << 52 | sp.start as u64,
+            OB_TYPE_INV << 56 | INV_SUB_STATIC_WRITE << INV_SUB_SHIFT | sp.start as u64,
             sp,
             String::from_str("a static with an invariant is written in its own file"),
             String::from_str("its file proves the invariant after each write, and each read there assumes it"),
@@ -11238,7 +19807,7 @@ extend<const B: usize> Prover<B> {
         self.oblige(
             pc,
             f,
-            OB_TYPE_INV << 56 | 12 << 52 | sp.start as u64,
+            OB_TYPE_INV << 56 | INV_SUB_STATIC_REF << INV_SUB_SHIFT | sp.start as u64,
             sp,
             String::from_str("a static with an invariant, or of a type with one, is read and written by name"),
             String::from_str(
@@ -11280,6 +19849,55 @@ extend<const B: usize> Prover<B> {
 
     // `write_place` but for the memory event: whether the write is one. A loop's header forgets what an
     // iteration may write with it (`havoc_write`).
+    // Write `v` through raw pointer `r` at deref index `di` if it targets a tracked block or inline array.
+    fn try_raw_ptr_write(
+        self: &mut Self,
+        cb: &ir::CoreBody,
+        cm: ModuleId,
+        state: &mut Vector<u32>,
+        p: &ir::Place,
+        di: u32,
+        r: u32,
+        v: u32,
+    ) bool {
+        if r == NONE || di + 1 != p.proj_len {
+            return false;
+        }
+        let op = self.tm.at(r).op;
+        return op != T_MREF && op != T_REF && self.raw_ptr_ty(cm, self.proj_base_ty(cb, p, di)) && self.ptr_write(
+            cb,
+            cm,
+            state,
+            r,
+            NONE,
+            v,
+            p.ty,
+        );
+    }
+
+    // Prepare a raw-memory write to `addr` of type `pty` (whole-value when `whole` is true) and open its
+    // invariant if `pty` has one; returns the prior value at `addr`.
+    fn raw_write_open(
+        self: &mut Self,
+        cb: &ir::CoreBody,
+        state: &mut Vector<u32>,
+        addr: u32,
+        cm: ModuleId,
+        pty: TypeId,
+        whole: bool,
+    ) u32 {
+        self.mi_close_at(cb, state, addr);
+        let old = self.deref(state, addr, cm, pty);
+        if self.mi_type(cm, pty) {
+            self.mi_open(addr, cm, pty, old, state);
+            push_uniq(&mut self.mi_wrote, addr);
+        }
+        if whole {
+            self.unfresh(addr);
+        }
+        return old;
+    }
+
     fn write_at(self: &mut Self, cb: &ir::CoreBody, cm: ModuleId, state: &mut Vector<u32>, pl: u32, v: u32, all: bool) bool {
         let p = *cb.places.at(pl as usize);
         if !all && !self.tracked[p.base as usize] {
@@ -11336,55 +19954,77 @@ extend<const B: usize> Prover<B> {
                 return false;
             }
             // Through a raw pointer into a block or an inline array: its element (`ptr_write`).
-            if !all && dr + 1 == p.proj_len && x.op != T_MREF && x.op != T_REF && self.raw_ptr_ty(
-                cm,
-                self.proj_base_ty(cb, &p, dr),
-            ) && self.ptr_write(cb, cm, state, r, NONE, v, p.ty) {
+            if !all && self.try_raw_ptr_write(cb, cm, state, &p, dr, r, v) {
                 return false;
             }
-            if all || x.op != T_MREF || self.has_deref(cb, &p, dr + 1) {
+            // Through a `&mut` or raw pointer behind another dereference (`(*s).b`, a `&mut` field of a
+            // `&mut` parameter's target `field_slots`): find the last dereference.
+            let mut chased = false;
+            let mut wd = dr;
+            let mut wr = r;
+            if !all && self.has_deref(cb, &p, dr + 1) {
+                let mut dl = dr;
+                for j in dr + 1..p.proj_len {
+                    if cb.projections.at((p.proj_start + j) as usize).kind == ir::PJ_DEREF {
+                        dl = j;
+                    }
+                }
+                let rl = self.read_prefix(cb, cm, state, &p, dl, all);
+                if rl != NONE && x.op == T_MREF && self.tm.at(rl).op == T_MREF {
+                    base = self.tm.at(rl).a;
+                    from = dl + 1;
+                    chased = true;
+                } else {
+                    wd = dl;
+                    wr = rl;
+                }
+            }
+            if !chased && (all || x.op != T_MREF || self.has_deref(cb, &p, dr + 1)) {
                 if !all {
+                    if wd > dr && self.try_raw_ptr_write(cb, cm, state, &p, wd, wr, v) {
+                        return false;
+                    }
                     self.leak(v);
                     // A value written through a raw pointer: its value after the write, which the memory
                     // event forwards (`write_place`); for a struct with an invariant, an invariant to prove.
-                    let pty = cb.projections.at((p.proj_start + dr) as usize).ty;
-                    let rty = if dr == 0 {
-                        cb.locals.at(p.base as usize).ty
-                    } else {
-                        cb.projections.at((p.proj_start + dr - 1) as usize).ty
-                    };
-                    if self.raw_ptr_ty(cm, rty) && x.op != T_MREF && x.op != T_PREF && x.op != T_REF && !self.has_deref(
-                        cb,
-                        &p,
-                        dr + 1,
-                    ) && !self.mem_from(cb, &p, dr + 1) {
-                        self.mi_close_at(cb, state, r);
-                        let old = self.deref(state, r, cm, pty);
-                        if self.mi_type(cm, pty) {
-                            self.mi_open(r, cm, pty, old, state);
-                            push_uniq(&mut self.mi_wrote, r);
+                    if wr != NONE {
+                        let wx = self.tm.at(wr);
+                        let pty = cb.projections.at((p.proj_start + wd) as usize).ty;
+                        let rty = self.proj_base_ty(cb, &p, wd);
+                        if self.raw_ptr_ty(cm, rty) && wx.op != T_MREF && wx.op != T_PREF && wx.op != T_REF && !self.has_deref(
+                            cb,
+                            &p,
+                            wd + 1,
+                        ) && !self.mem_from(cb, &p, wd + 1) {
+                            let whole = wd + 1 == p.proj_len;
+                            let old = self.raw_write_open(cb, state, wr, cm, pty, whole);
+                            let nv = if whole {
+                                v
+                            } else {
+                                self.update(
+                                    cb,
+                                    cm,
+                                    state,
+                                    &p,
+                                    wd + 1,
+                                    old,
+                                    pick(v == NONE, self.fresh(cm, p.ty), v),
+                                    all,
+                                )
+                            };
+                            self.next_write(state, wr, nv, cm, pty);
+                            self.mi_ghost = self.ghost_field_place(cb, &p);
                         }
-                        if dr + 1 == p.proj_len {
-                            self.unfresh(r);
-                        }
-                        let nv = if dr + 1 == p.proj_len {
-                            v
-                        } else {
-                            self.update(cb, cm, state, &p, dr + 1, old, pick(v == NONE, self.fresh(cm, p.ty), v), all)
-                        };
-                        self.mi_next.clear();
-                        self.mi_next.push(r);
-                        self.mi_next.push(nv);
-                        self.mi_next.push(cm);
-                        self.mi_next.push(pty);
                     }
                     // A parameter's pointer points into the caller's memory: no local of this body.
                     self.spare_frame = self.vname.contains_key(&r);
                 }
                 return true;
             }
-            base = x.a;
-            from = dr + 1;
+            if !chased {
+                base = x.a;
+                from = dr + 1;
+            }
         }
         // A write through a raw pointer that is no `@owned` field's: memory, but for an element of a block
         // or an inline array the pointer points into (`ptr_write`).
@@ -11398,20 +20038,13 @@ extend<const B: usize> Prover<B> {
                     if self.ptr_write(cb, cm, state, pv, i, v, p.ty) {
                         return false;
                     }
+                    if self.slice_ptr_write(cb, cm, state, pv, i, v, p.ty) {
+                        return false;
+                    }
                     // The element's value after the write, as for a write through a dereference.
                     let addr = self.elem_addr(pv, i);
-                    self.mi_close_at(cb, state, addr);
-                    let old = self.deref(state, addr, cm, p.ty);
-                    if self.mi_type(cm, p.ty) {
-                        self.mi_open(addr, cm, p.ty, old, state);
-                        push_uniq(&mut self.mi_wrote, addr);
-                    }
-                    self.unfresh(addr);
-                    self.mi_next.clear();
-                    self.mi_next.push(addr);
-                    self.mi_next.push(v);
-                    self.mi_next.push(cm);
-                    self.mi_next.push(p.ty);
+                    let _ = self.raw_write_open(cb, state, addr, cm, p.ty, true);
+                    self.next_write(state, addr, v, cm, p.ty);
                 }
                 if !all {
                     self.leak(v);
@@ -11419,11 +20052,35 @@ extend<const B: usize> Prover<B> {
                 return true;
             }
         }
-        if !all && self.is_mem[base as usize] && self.reached(base) {
-            // A load may read this local's storage: it reads a new epoch.
+        // The member written: its field keys, to the first projection of another kind.
+        let mut keys = Vector::<u32>::new();
+        for j in from..p.proj_len {
+            let pj = *cb.projections.at((p.proj_start + j) as usize);
+            if pj.kind != ir::PJ_FIELD || pj.data == ir::PJ_UNION_FIELD {
+                break;
+            }
+            keys.push(self.proj_key(cb, cm, state, &pj, self.proj_base_ty(cb, &p, j), all));
+        }
+        if !all && self.is_mem[base as usize] && self.reached_path(base, &keys) {
+            // A load may read this local's storage: it reads a new epoch, a raw write of the local's type at
+            // its address (`ep_step`) for a local of the body (a slot's referent may lie in a block).
             let n = state.len() - 1;
             let ep0 = state[n];
             state.set(n, self.tm.var(W_OTHER, false));
+            if base as usize < cb.locals.len() {
+                let lt = cb.locals.at(base as usize).ty;
+                let q = self.tm.make(
+                    Term::<B> { k: Num::<B>::zero(), a: base, b: 0, op: T_MREF, w: W_OTHER, sg: false },
+                );
+                self.wr_ep.insert(state[n], self.wr_prev.len() as u32);
+                self.wr_prev.push(ep0);
+                self.wr_ptr.push(q);
+                self.wr_size.push(self.size_term(cm, lt));
+                self.wr_ghost.push(false);
+                self.wr_ov.push(self.ov);
+                self.wr_tk.push(self.layout_key(cm, lt, 0));
+                self.wr_loc.push(true);
+            }
             self.keep_param_views(cb, cm, state, ep0, 0);
         }
         if from == p.proj_len {
@@ -11509,6 +20166,56 @@ extend<const B: usize> Prover<B> {
         self.sdef.insert(a0 as u64 << 32 | ep1 as u64, nview);
     }
 
+    // A write of `v` (NONE: unknown) to element `i` of the `ptr` of a `[]mut` (`ptr_slice`) where the path of
+    // the assignment (`wpc`) shows `i` below its length: memory changes, and the slice's view in the new
+    // epoch is the update, as `elem_write` makes it. False otherwise.
+    fn slice_ptr_write(
+        self: &mut Self,
+        cb: &ir::CoreBody,
+        cm: ModuleId,
+        state: &mut Vector<u32>,
+        pv: u32,
+        i: u32,
+        v: u32,
+        ty: TypeId,
+    ) bool {
+        if self.wpc == null || !self.tm.is_int(i) || !self.ptr_slice.contains_key(&pv) {
+            return false;
+        }
+        let e = *self.ptr_slice.get(&pv).unwrap();
+        if (e & 0xFF) as u8 != RK_SLICE_MUT {
+            return false;
+        }
+        let sx = (e >> 8 & 0xFFFFFFFFu64) as u32;
+        let n = self.slice_field(sx, true);
+        let ki = self.index_key(i);
+        let hi = self.tm.cmp(T_LT, ki, n);
+        if !self.holds_within(unsafe &*self.wpc, hi, FACT_STEPS) {
+            return false;
+        }
+        let x = pick(v == NONE, self.fresh(cm, ty), v);
+        self.leak(x);
+        let ep0 = state[state.len() - 1];
+        let mut xs = Vector::<u32>::new();
+        xs.push(self.view_s(sx, ep0));
+        xs.push(i);
+        xs.push(x);
+        let nview = self.seq_make(SQ_UPD, &xs);
+        self.mem_event(cb, cm, state);
+        let mut own: u64 = 0;
+        for l in cb.returns..cb.returns + cb.args {
+            if state[l as usize] == sx {
+                own |= param_bit(cb, l);
+            }
+        }
+        if own != 0 {
+            self.keep_param_views(cb, cm, state, ep0, own);
+        }
+        let ep1 = state[state.len() - 1];
+        self.sdef.insert(sx as u64 << 32 | ep1 as u64, nview);
+        return true;
+    }
+
     // Whether projection `pj` of a value of type `bty` (module `m`) is an `@owned` raw pointer field.
     fn owned_field(self: &Self, m: ModuleId, bty: TypeId, pj: &ir::Projection) bool {
         if pj.kind != ir::PJ_FIELD || pj.data == ir::PJ_UNION_FIELD || pj.sub == NODE_NONE || bty == TYPE_NONE {
@@ -11523,6 +20230,57 @@ extend<const B: usize> Prover<B> {
             pj.sub,
             AttrKind::ATTR_OWNED,
         ) != null;
+    }
+
+    // `&(*r).m[k]` of a shared reference parameter `r` (borrowed while the body runs) to a value no write
+    // changes (no cell in it): an address, of no identity the walk knows, whose elements are the array's from
+    // `k` (`src_bytes`). NONE for another place.
+    fn shared_elem_addr(
+        self: &mut Self,
+        cb: &ir::CoreBody,
+        cm: ModuleId,
+        state: &mut Vector<u32>,
+        p: &ir::Place,
+        all: bool,
+    ) u32 {
+        if all || p.proj_len < 2 || cb.projections.at(p.proj_start as usize).kind != ir::PJ_DEREF || self.has_deref(
+            cb,
+            p,
+            1,
+        ) || cb.locals.at(p.base as usize).storage != ir::LS_ARG {
+            return NONE;
+        }
+        let ly = *self.ast_of(cm).type_at(cb.locals.at(p.base as usize).ty);
+        if ly.kind != TypeKind::TYPE_REFERENCE || ly.qualifier == TypeQualifier::TYPE_QUAL_MUT as u8 {
+            return NONE;
+        }
+        let last = *cb.projections.at((p.proj_start + p.proj_len - 1) as usize);
+        let aty = self.proj_base_ty(cb, p, p.proj_len - 1);
+        let (am, at) = self.resolve(cm, aty);
+        if last.kind != ir::PJ_INDEX_CONST && last.kind != ir::PJ_INDEX_OP || self.ast_of(am).type_at(at).kind != TypeKind::TYPE_ARRAY || !self.cell_free_of(
+            am,
+            at,
+            NODE_NONE,
+        ) {
+            return NONE;
+        }
+        // No member on the way is a cell, whose contents a shared reference lets change.
+        for j in 1..p.proj_len - 1 {
+            let (dm, dn) = self.decl_of(cm, self.proj_base_ty(cb, p, j));
+            if dn != NODE_NONE && dm == self.wcore.mid && dn == self.wcore.node {
+                return NONE;
+            }
+        }
+        let av = self.read_prefix(cb, cm, state, p, p.proj_len - 1, all);
+        if av == NONE {
+            return NONE;
+        }
+        let k = self.proj_key(cb, cm, state, &last, aty, all);
+        let r = self.tm.var(W_OTHER, false);
+        self.vptr_v.insert(r, av);
+        self.vptr_k.insert(r, k);
+        self.vptr_t.insert(r, am as u64 << 32 | at as u64);
+        return r;
     }
 
     // The type place `p` of body `cb` has before its projection `j`.
@@ -11596,7 +20354,7 @@ extend<const B: usize> Prover<B> {
     // member that holds the elements the field points to, apart from the pointer's own value.
     fn own_key(self: &mut Self, cm: ModuleId, bty: TypeId, pj: &ir::Projection) u32 {
         let ix = self.field_index(cm, bty, pj.sub);
-        return self.tm.int(wide::<B>(pick(ix >= 0, ix, pj.sub)) + Num::<B>::one().shl(41), 64, false);
+        return self.tm.int(wide::<B>(pick(ix >= 0, ix, pj.sub)) + Num::<B>::one().shl(OWN_KEY_SHIFT), 64, false);
     }
 
     // The name of method `d` when it is a method of interface `hit` or of a conformance to it, else "".
@@ -11685,40 +20443,121 @@ extend<const B: usize> Prover<B> {
         return found;
     }
 
+    // Whether the declaration of type `t` (module `m`), which may name parameters, has one conformance to the
+    // interface of member `d`: then it applies at every instance (`spec_conf` binds its parameters), where
+    // with two a more specific one may apply at some.
+    fn conf_unique(self: &mut Self, d: DefId, m: ModuleId, t: TypeId) bool {
+        if d.node == NODE_NONE || (d.node & NODE_BODY) != 0 || !self.pkg().modules.at(d.module as usize).has_ast {
+            return false;
+        }
+        let ic = self.ast_of(d.module).container_of(d.node);
+        let (dm, dn) = self.decl_of(m, t);
+        if ic == NODE_NONE || dn == NODE_NONE {
+            return false;
+        }
+        let mk = skey_mix(d.module as u64 << 32 | ic as u64, dm as u64 << 32 | dn as u64);
+        if let Some(v) = self.conf_one.get(&mk) {
+            return *v;
+        }
+        let (rm, rt) = self.resolve(m, t);
+        let mut n: u32 = 0;
+        {
+            let map = self.ensure_iface_extends();
+            let ikey = d.module as u64 << 32 | ic as u64;
+            if let Some(es) = map.get(&ikey) {
+                for j in 0..es.len() {
+                    let em = (es[j] >> 32) as ModuleId;
+                    let e = es[j] as NodeId;
+                    if self.extend_targets(em, e, dm, dn, rm, rt, 0) {
+                        n += 1;
+                        if n > 1 {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        self.conf_one.insert(mk, n == 1);
+        return n == 1;
+    }
+
+    // Lazily index all `extend ... as I` blocks by `(I.module << 32 | I.node)`.
+    fn ensure_iface_extends(self: &Self) &Map<u64, Vector<u64>> {
+        let ie = unsafe &mut *self.iface_extends.get();
+        if !ie.built {
+            let p = self.pkg();
+            for mi in 0..p.modules.len() {
+                if !p.modules.at(mi).has_ast {
+                    continue;
+                }
+                let a = self.ast_of(mi as ModuleId);
+                for k in p.idx().mod_items[mi]..p.idx().mod_items[mi + 1] {
+                    let it = *p.idx().items.at(k as usize);
+                    if it.owner != loader::ITEM_NONE || a.at_const(it.node).kind != NodeKind::NODE_EXTEND || a.ext(
+                        it.node,
+                    ).extend_def.interface_type == NODE_NONE {
+                        continue;
+                    }
+                    let idef = a.resolution_def(a.ext(it.node).extend_def.interface_type);
+                    let ikey = idef.module as u64 << 32 | idef.node as u64;
+                    let entry = mi as u64 << 32 | it.node as u64;
+                    if let Some(v) = ie.by_iface.get_mut(&ikey) {
+                        v.push(entry);
+                    } else {
+                        let mut v = Vector::<u64>::new();
+                        v.push(entry);
+                        ie.by_iface.insert(ikey, v);
+                    }
+                }
+            }
+            ie.built = true;
+        }
+        return unsafe &(*self.iface_extends.get()).by_iface;
+    }
+
+    // The first `extend` of interface `iface` that targets `(dm, dn)` / `(rm, rt)`, or `(0, NODE_NONE)`.
+    fn find_extend(self: &Self, iface: DefId, dm: ModuleId, dn: NodeId, rm: ModuleId, rt: TypeId, depth: u32) (
+        ModuleId,
+        NodeId
+    ) {
+        let map = self.ensure_iface_extends();
+        let ikey = iface.module as u64 << 32 | iface.node as u64;
+        if let Some(es) = map.get(&ikey) {
+            for j in 0..es.len() {
+                let em = (es[j] >> 32) as ModuleId;
+                let e = es[j] as NodeId;
+                if self.extend_targets(em, e, dm, dn, rm, rt, depth) {
+                    return em, e;
+                }
+            }
+        }
+        return 0, NODE_NONE;
+    }
+
     // The function named as interface member `d` (of interface `ic`) in an `extend` of declaration
     // `(dm, dn)` as that interface, in any module; `d` itself, its default body, where such an `extend`
-    // names no such function.
+    // names no such function (an `extend` of no member at all too).
     fn find_conf(self: &Self, d: DefId, ic: NodeId, dm: ModuleId, dn: NodeId, rm: ModuleId, rt: TypeId) DefId {
         let mut conforms = false;
         let ia = self.ast_of(d.module);
         let name = self.text(d.module, ia.at_const(ia.ext_name(d.node)).span);
-        let p = self.pkg();
-        for mi in 0..p.modules.len() {
-            if !p.modules.at(mi).has_ast {
-                continue;
-            }
-            let a = self.ast_of(mi as ModuleId);
-            for k in p.idx().mod_items[mi]..p.idx().mod_items[mi + 1] {
-                let it = *p.idx().items.at(k as usize);
-                if it.owner == loader::ITEM_NONE {
-                    continue;
-                }
-                let e = p.idx().items.at(it.owner as usize).node;
-                if a.at_const(e).kind != NodeKind::NODE_EXTEND || a.ext(e).extend_def.interface_type == NODE_NONE || a.at_const(
-                    it.node,
-                ).kind != NodeKind::NODE_FUNCTION {
-                    continue;
-                }
-                let idef = a.resolution_def(a.ext(e).extend_def.interface_type);
-                if idef.module != d.module || idef.node != ic {
-                    continue;
-                }
-                if !self.extend_targets(mi as ModuleId, e, dm, dn, rm, rt, 0) {
+        let map = self.ensure_iface_extends();
+        let ikey = d.module as u64 << 32 | ic as u64;
+        if let Some(es) = map.get(&ikey) {
+            for j in 0..es.len() {
+                let em = (es[j] >> 32) as ModuleId;
+                let e = es[j] as NodeId;
+                if !self.extend_targets(em, e, dm, dn, rm, rt, 0) {
                     continue;
                 }
                 conforms = true;
-                if self.text(mi as ModuleId, a.at_const(a.ext_name(it.node)).span) == name {
-                    return DefId { module: mi as ModuleId, node: it.node };
+                let a = self.ast_of(em);
+                let items = a.ext(e).extend_def.items;
+                for q in 0..items.len {
+                    let f = unsafe a.list(items)[q as usize];
+                    if a.at_const(f).kind == NodeKind::NODE_FUNCTION && self.text(em, a.at_const(a.ext_name(f)).span) == name {
+                        return DefId { module: em, node: f };
+                    }
                 }
             }
         }
@@ -11726,6 +20565,567 @@ extend<const B: usize> Prover<B> {
             return d;
         }
         return DefId { module: 0, node: NODE_NONE };
+    }
+
+    // The derived equivalence of values `x` and `y` of struct type `ty` (module `m`) whose members are each a
+    // built-in value, compared by identity, or a struct of no `eq` of its own or of the derived one, compared
+    // member by member, `depth` levels deep; NONE for another type.
+    fn fields_equiv(self: &mut Self, m: ModuleId, ty: TypeId, x: u32, y: u32, depth: u32) u32 {
+        let (m2, t2) = self.resolve(m, ty);
+        let y2 = *self.ast_of(m2).type_at(t2);
+        if depth > 3 || y2.kind != TypeKind::TYPE_STRUCT || !self.pkg().modules.at(y2.module as usize).has_ast || self.ast_of(
+            y2.module,
+        ).at_const(y2.as_data.decl).kind != NodeKind::NODE_STRUCT {
+            return NONE;
+        }
+        let sm = y2.module;
+        let ag = unsafe self.ast_of(sm).ext(y2.as_data.decl).aggregate;
+        if ag.is_union {
+            return NONE;
+        }
+        let mut f = self.tm.boolean(true);
+        for k in 0..ag.members.len {
+            let mt = self.ast_of(sm).member_ty(unsafe self.ast_of(sm).list(ag.members)[k as usize]);
+            let (mw, msg) = self.ty_of(sm, mt);
+            let mk = self.ast_of(sm).type_at(mt).kind;
+            let key = self.tm.int(wide::<B>(k), 64, false);
+            let a = self.sel(x, key, mw, msg);
+            let b = self.sel(y, key, mw, msg);
+            let e = if mw != W_OTHER && (mk == TypeKind::TYPE_BUILTIN || mk == TypeKind::TYPE_INSTANCE) {
+                self.tm.cmp(T_EQ, a, b)
+            } else if mk == TypeKind::TYPE_STRUCT && self.own_eq(sm, mt) == 0 {
+                self.fields_equiv(sm, mt, a, b, depth + 1)
+            } else if !self.mentions_generic(sm, mt, 0) && self.own_eq(sm, mt) == 1 {
+                // A member of a type with an `Eq` of its own: that conformance's `equiv`.
+                self.equiv_term(sm, mt, a, b)
+            } else {
+                NONE
+            };
+            if e == NONE {
+                return NONE;
+            }
+            f = self.tm.and(f, e);
+        }
+        return f;
+    }
+
+    // The derived order of values `x` and `y` of struct type `ty` (module `m`) whose members are each a
+    // built-in integer, `bool` or `char` or a wide integer: lexicographic, the first member that differs
+    // deciding by its order; NONE for another type.
+    fn fields_less(self: &mut Self, m: ModuleId, ty: TypeId, x: u32, y: u32) u32 {
+        let (m2, t2) = self.resolve(m, ty);
+        let y2 = *self.ast_of(m2).type_at(t2);
+        if y2.kind != TypeKind::TYPE_STRUCT || !self.pkg().modules.at(y2.module as usize).has_ast || self.ast_of(
+            y2.module,
+        ).at_const(y2.as_data.decl).kind != NodeKind::NODE_STRUCT {
+            return NONE;
+        }
+        let sm = y2.module;
+        let ag = unsafe self.ast_of(sm).ext(y2.as_data.decl).aggregate;
+        if ag.is_union {
+            return NONE;
+        }
+        let mut f = self.tm.boolean(false);
+        let mut k = ag.members.len;
+        while k > 0 {
+            k -= 1;
+            let mt = self.ast_of(sm).member_ty(unsafe self.ast_of(sm).list(ag.members)[k as usize]);
+            let (mw, msg) = self.ty_of(sm, mt);
+            let my = *self.ast_of(sm).type_at(mt);
+            let bt = if my.kind == TypeKind::TYPE_BUILTIN && !my.has_pat() {
+                unsafe my.as_data.builtin
+            } else {
+                BuiltinType::BT_VOID
+            };
+            let int_like = bt == BuiltinType::BT_BOOL || bt == BuiltinType::BT_CHAR || bt as u32 >= BuiltinType::BT_I8 as u32 && bt as u32 <= BuiltinType::BT_USIZE as u32;
+            if mw == W_OTHER || !int_like && self.wide_bits(sm, mt).0 == 0 {
+                return NONE;
+            }
+            let key = self.tm.int(wide::<B>(k), 64, false);
+            let a = self.sel(x, key, mw, msg);
+            let b = self.sel(y, key, mw, msg);
+            let lt = if bt == BuiltinType::BT_BOOL {
+                let na = self.tm.not(a);
+                self.tm.and(na, b)
+            } else {
+                self.tm.cmp(T_LT, a, b)
+            };
+            let eq = self.tm.cmp(T_EQ, a, b);
+            let rest = self.tm.and(eq, f);
+            f = self.tm.or(lt, rest);
+        }
+        return f;
+    }
+
+    // Of type `ty` (module `m`): 0 where it has no `eq` but the derived one (or no `Eq` at all), 1 where a
+    // conformance writes its own.
+    fn own_eq(self: &mut Self, m: ModuleId, ty: TypeId) u32 {
+        let a = self.ast_of(self.weq.mid);
+        let items = a.ext(self.weq.node).interface_def.items;
+        let mut d = NODE_NONE;
+        for j in 0..items.len {
+            let f = unsafe a.list(items)[j as usize];
+            if a.at_const(f).kind == NodeKind::NODE_FUNCTION && self.text(self.weq.mid, a.at_const(a.ext_name(f)).span) == "eq" {
+                d = f;
+            }
+        }
+        let ed = DefId { module: self.weq.mid, node: d };
+        let mut binds = Vector::<u64>::new();
+        let c = self.spec_conf(ed, m, ty, &mut binds);
+        return pick(c.node == NODE_NONE || c.module == ed.module && c.node == ed.node, 0u32, 1u32);
+    }
+
+    // `T::equiv(&x, &y)` of values `x` and `y` of type parameter `T` (module `m`): the term a clause's call
+    // makes (`call_value`, at a type parameter).
+    fn equiv_term(self: &mut Self, m: ModuleId, ty: TypeId, x: u32, y: u32) u32 {
+        // A value is equivalent to itself: every conformance proves `equiv_refl`.
+        if x == y {
+            return self.tm.boolean(true);
+        }
+        let a = self.ast_of(self.weq.mid);
+        let items = a.ext(self.weq.node).interface_def.items;
+        let mut d = NODE_NONE;
+        for j in 0..items.len {
+            let f = unsafe a.list(items)[j as usize];
+            if a.at_const(f).kind == NodeKind::NODE_FUNCTION && self.text(self.weq.mid, a.at_const(a.ext_name(f)).span) == "equiv" {
+                d = f;
+            }
+        }
+        if d == NODE_NONE {
+            return self.tm.var(W_BOOL, false);
+        }
+        let key = skey_mix(skey_mix(0, self.weq.mid as u64 << 32 | d as u64), self.type_key(m, ty, 0));
+        let mut xs = Vector::<u32>::new();
+        xs.push(self.tm.unary(T_REF, x, W_OTHER, false));
+        xs.push(self.tm.unary(T_REF, y, W_OTHER, false));
+        let r = self.tm.call(key, &xs, W_BOOL, false);
+        self.eqv.insert(r, true);
+        // At a type that names no parameter, or whose declaration has one conformance: the definition of
+        // its conformance's `equiv`, over the values (they read no memory).
+        let ed0 = DefId { module: self.weq.mid, node: d };
+        if self.param_ty(m, ty) {
+            if !self.defined.contains_key(&r) {
+                // A type parameter whose values have one encoding each (`uenc`) is a built-in integer or
+                // `bool`, whose equivalence is equality.
+                self.defined.insert(r, true);
+                let u = self.uenc(m, ty);
+                self.ueq_fact(r, u, x, y);
+            }
+        } else if !self.defined.contains_key(&r) && (!self.mentions_generic(m, ty, 0) || self.conf_unique(ed0, m, ty)) {
+            let ed = ed0;
+            let mut binds = Vector::<u64>::new();
+            let d2 = self.spec_conf(ed, m, ty, &mut binds);
+            let ck = d2.module as u64 << 32 | d2.node as u64;
+            // The default `equiv` (`reflect_equiv`) of a built-in integer, `bool` or `char`: equality.
+            let (rm, rt) = self.resolve(m, ty);
+            let ry = *self.ast_of(rm).type_at(rt);
+            let bt = if ry.kind == TypeKind::TYPE_BUILTIN && !ry.has_pat() {
+                unsafe ry.as_data.builtin
+            } else {
+                BuiltinType::BT_VOID
+            };
+            let scalar = bt == BuiltinType::BT_BOOL || bt == BuiltinType::BT_CHAR || bt as u32 >= BuiltinType::BT_I8 as u32 && bt as u32 <= BuiltinType::BT_USIZE as u32;
+            if d2.node != NODE_NONE && d2.module == ed.module && d2.node == ed.node && scalar {
+                self.defined.insert(r, true);
+                let e = self.tm.cmp(T_EQ, x, y);
+                let f = self.tm.cmp(T_EQ, r, e);
+                self.anchor(r, f);
+            } else if d2.node != NODE_NONE && (d2.module != ed.module || d2.node != ed.node) && self.unfold < NEST_MAX && !self.unfolding.contains(
+                &ck,
+            ) {
+                let mut st = Vector::<u32>::new();
+                st.push(self.tm.var(W_OTHER, false));
+                // The outer unfolding's type arguments after the conformance's own (`seq_equiv`'s `T`).
+                binds.extend_copy(&self.subst);
+                let outer = replace(&mut self.subst, binds);
+                self.unfolding.push(ck);
+                self.define(r, d2, &xs, &st, false);
+                let _ = self.unfolding.pop();
+                self.subst = outer;
+            }
+        }
+        return r;
+    }
+
+    // Call `r` of `T::equiv` at a type parameter, over values `a` and `b`: `a == b` where `T`'s values have
+    // one encoding each (`u`, `uenc`). Every call of its key gets the fact (`add_defs_of`), also one an
+    // instantiation makes (`ueq_k`).
+    fn ueq_fact(self: &mut Self, r: u32, u: u32, a: u32, b: u32) {
+        let e = self.tm.cmp(T_EQ, a, b);
+        let f = self.tm.cmp(T_EQ, r, e);
+        let g = self.imp(u, f);
+        self.anchor(r, g);
+        let k = self.tm.at(r).k;
+        for q in 0..self.ueq_k.len() {
+            if self.ueq_k[q] == k {
+                return;
+            }
+        }
+        self.ueq_k.push(k);
+        self.ueq_u.push(u);
+    }
+
+    // The fact of term `t` where it is a call of a key `ueq_fact` met, made now.
+    fn ueq_of(self: &mut Self, t: u32) {
+        let x = self.tm.at(t);
+        if x.op != T_CALL || x.b != 2 {
+            return;
+        }
+        let (ra, rb) = (self.tm.args[x.a as usize], self.tm.args[(x.a + 1) as usize]);
+        if self.tm.at(ra).op != T_REF || self.tm.at(rb).op != T_REF {
+            return;
+        }
+        for q in 0..self.ueq_k.len() {
+            if self.ueq_k[q] == x.k {
+                let (va, vb) = (self.tm.at(ra).a, self.tm.at(rb).a);
+                self.ueq_fact(t, self.ueq_u[q], va, vb);
+                return;
+            }
+        }
+    }
+
+    // The facts of the calls of `T::equiv` that instance `f` names (`ueq_of`), into `hyps`.
+    fn ueq_into(self: &mut Self, f: u32, hyps: &mut Vector<u32>) {
+        if self.ueq_k.len() == 0 {
+            return;
+        }
+        let w = unsafe &mut *self.tw1.get();
+        w.begin_one(self.tm.ts.len(), f);
+        let mut left = (LIN_MAX * 4) as usize;
+        for _s in 0..LIN_MAX * 4 {
+            let t = w.step(&mut left);
+            if t == NONE {
+                return;
+            }
+            let x = self.tm.at(t);
+            if x.op == T_CALL && x.b == 2 && self.ueq_k.contains(&x.k) {
+                if !self.def_of.contains_key(&t) {
+                    self.ueq_of(t);
+                }
+                if let Some(d) = self.def_of.get(&t) {
+                    let g = self.defs[(*d) as usize];
+                    if !hyps.contains(&g) {
+                        hyps.push(g);
+                    }
+                }
+                continue;
+            }
+            w.push_ops(&self.tm, t);
+        }
+    }
+
+    // Whether type `ty` (module `m`) has `Eq` here: a type parameter with a bound within `Eq` (or one this walk
+    // takes to have it, `eq_assumed`); a built-in type that conforms; another whose declaration's `Eq`
+    // conformance applies, each of its parameters with a bound within `Eq` bound to a type that has it.
+    fn is_eq(self: &mut Self, m: ModuleId, ty: TypeId, depth: u32) bool {
+        if depth > 6 || ty == TYPE_NONE || self.weq.node == NODE_NONE {
+            return false;
+        }
+        let eqk = self.weq.mid as u64 << 32 | self.weq.node as u64;
+        let (rm, rt) = self.resolve(m, ty);
+        let y = *self.ast_of(rm).type_at(rt);
+        if y.kind == TypeKind::TYPE_GENERIC {
+            let k = y.module as u64 << 32 | y.as_data.decl as u64;
+            if self.eq_assumed.contains(&k) {
+                return true;
+            }
+            let ga = self.ast_of(y.module);
+            if ga.at_const(y.as_data.decl).kind != NodeKind::NODE_GENERIC_PARAM {
+                return false;
+            }
+            let bs = ga.ext(y.as_data.decl).generic_param.bounds;
+            for j in 0..bs.len {
+                let bd = ga.resolution_def(unsafe ga.list(bs)[j as usize]);
+                if bd.node != NODE_NONE && self.iface_within(bd.module as u64 << 32 | bd.node as u64, eqk, 0) {
+                    return true;
+                }
+            }
+            return false;
+        }
+        if y.kind != TypeKind::TYPE_BUILTIN && y.kind != TypeKind::TYPE_STRUCT && y.kind != TypeKind::TYPE_ENUM && y.kind != TypeKind::TYPE_INSTANCE {
+            return false;
+        }
+        let (dm, dn) = self.decl_of(rm, rt);
+        let eqd = DefId { module: self.weq.mid, node: self.weq.node };
+        if dn == NODE_NONE {
+            return y.kind == TypeKind::TYPE_BUILTIN && self.conforms(eqd, dm, dn, rm, rt, 0);
+        }
+        let (em, e) = self.eq_extend(dm, dn, rm, rt);
+        if e == NODE_NONE {
+            return false;
+        }
+        let needs = self.eq_needs(em, e, rm, rt);
+        for q in 0..needs.len() {
+            if !self.is_eq((needs[q] >> 32) as ModuleId, (needs[q] & 0xFFFFFFFFu64) as TypeId, depth + 1) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    // The `Eq` extend of declaration `(dm, dn)` that type `rt` (module `rm`) has, or NODE_NONE.
+    fn eq_extend(self: &Self, dm: ModuleId, dn: NodeId, rm: ModuleId, rt: TypeId) (ModuleId, NodeId) {
+        return self.find_extend(DefId { module: self.weq.mid, node: self.weq.node }, dm, dn, rm, rt, 0);
+    }
+
+    // The types (`module << 32 | type`) that type `rt` (module `rm`) binds to the parameters of `Eq` extend `e`
+    // (module `em`) with a bound within `Eq`: each must have `Eq` for the extend to apply (u64::MAX for one the
+    // type does not bind).
+    fn eq_needs(self: &Self, em: ModuleId, e: NodeId, rm: ModuleId, rt: TypeId) Vector<u64> {
+        let eqk = self.weq.mid as u64 << 32 | self.weq.node as u64;
+        let mut binds = Vector::<u64>::new();
+        let a = self.ast_of(em);
+        let tt = a.type_of(a.ext(e).extend_def.target_type);
+        self.unify(em, tt, rm, rt, &mut binds, 0);
+        let mut out = Vector::<u64>::new();
+        let gs = a.ext(e).extend_def.generics;
+        for j in 0..gs.len {
+            let g = unsafe a.list(gs)[j as usize];
+            if a.at_const(g).kind != NodeKind::NODE_GENERIC_PARAM {
+                continue;
+            }
+            let mut needs = false;
+            let bs = a.ext(g).generic_param.bounds;
+            for q in 0..bs.len {
+                let bd = a.resolution_def(unsafe a.list(bs)[q as usize]);
+                needs = needs || bd.node != NODE_NONE && self.iface_within(
+                    bd.module as u64 << 32 | bd.node as u64,
+                    eqk,
+                    0,
+                );
+            }
+            if !needs {
+                continue;
+            }
+            let gk = em as u64 << 32 | g as u64;
+            let mut arg: u64 = u64::MAX;
+            let mut q: usize = 0;
+            while q < binds.len() {
+                if binds[q] == gk {
+                    arg = binds[q + 1];
+                }
+                q += 2;
+            }
+            out.push(arg);
+        }
+        return out;
+    }
+
+    // The type parameters of the `Clone` conformance whose method is `d` that its type's `Eq` conformance needs
+    // to have `Eq` (`eq_needs`), where the type does not already have it here: those a walk of the law takes to
+    // have it (`eq_assumed`); none for another method.
+    fn clone_eq_params(self: &mut Self, d: DefId) Vector<u64> {
+        let mut out = Vector::<u64>::new();
+        let st = self.clone_target(d);
+        if st == TYPE_NONE || self.is_eq(d.module, st, 0) && self.cell_free_of(d.module, st, NODE_NONE) {
+            return out;
+        }
+        let (rm, rt) = self.resolve(d.module, st);
+        let (dm, dn) = self.decl_of(rm, rt);
+        if dn == NODE_NONE {
+            return out;
+        }
+        let (xm, x) = self.eq_extend(dm, dn, rm, rt);
+        if x == NODE_NONE {
+            return out;
+        }
+        let needs = self.eq_needs(xm, x, rm, rt);
+        for q in 0..needs.len() {
+            if needs[q] == u64::MAX {
+                return Vector::<u64>::new();
+            }
+            let (nm, nt) = ((needs[q] >> 32) as ModuleId, (needs[q] & 0xFFFFFFFFu64) as TypeId);
+            let ny = *self.ast_of(nm).type_at(nt);
+            if ny.kind == TypeKind::TYPE_GENERIC {
+                out.push(ny.module as u64 << 32 | ny.as_data.decl as u64);
+            } else if !self.is_eq(nm, nt, 0) {
+                return Vector::<u64>::new();
+            }
+        }
+        return out;
+    }
+
+    // Whether type `ty` (module `m`) names a type parameter, the body's own ones too (`mentions_generic` takes
+    // those as fixed types): one an instance may bind to any type.
+    fn names_param(self: &Self, m: ModuleId, ty: TypeId, depth: u32) bool {
+        let y = *self.ast_of(m).type_at(ty);
+        if depth > 8 || y.kind == TypeKind::TYPE_GENERIC || y.kind == TypeKind::TYPE_ASSOC {
+            return true;
+        }
+        if y.kind == TypeKind::TYPE_REFERENCE || y.kind == TypeKind::TYPE_POINTER {
+            return self.names_param(m, y.as_data.elem, depth + 1);
+        }
+        if y.kind == TypeKind::TYPE_ARRAY || y.kind == TypeKind::TYPE_SIMD || y.kind == TypeKind::TYPE_MASK {
+            return self.names_param(m, y.as_data.arr.elem, depth + 1) || y.arr_sym() && self.names_param(
+                m,
+                y.as_data.arr.len as TypeId,
+                depth + 1,
+            );
+        }
+        if y.kind == TypeKind::TYPE_INSTANCE {
+            let inst = *self.ast_of(m).instance(y.as_data.inst);
+            for j in 0..inst.n {
+                if self.names_param(m, inst.args[j as usize], depth + 1) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    // The type a `Clone` conformance whose method is `d` is for (module `d.module`); TYPE_NONE for another method.
+    fn clone_target(self: &Self, d: DefId) TypeId {
+        if d.node == NODE_NONE || (d.node & NODE_BODY) != 0 || !self.pkg().modules.at(d.module as usize).has_ast {
+            return TYPE_NONE;
+        }
+        let a = self.ast_of(d.module);
+        let e = a.container_of(d.node);
+        if e == NODE_NONE || a.at_const(e).kind != NodeKind::NODE_EXTEND || a.ext(e).extend_def.interface_type == NODE_NONE {
+            return TYPE_NONE;
+        }
+        let idef = a.resolution_def(a.ext(e).extend_def.interface_type);
+        if idef.module != self.wclone.mid || idef.node != self.wclone.node {
+            return TYPE_NONE;
+        }
+        return a.type_of(a.ext(e).extend_def.target_type);
+    }
+
+    // The type parameters of the extend that holds method `d`: those a walk of `Clone`'s law takes to hold no
+    // cell (`cf_assumed`).
+    fn clone_params(self: &Self, d: DefId) Vector<u64> {
+        let mut out = Vector::<u64>::new();
+        let a = self.ast_of(d.module);
+        let e = a.container_of(d.node);
+        let gs = a.ext(e).extend_def.generics;
+        for j in 0..gs.len {
+            let g = unsafe a.list(gs)[j as usize];
+            if a.at_const(g).kind == NodeKind::NODE_GENERIC_PARAM {
+                out.push(d.module as u64 << 32 | g as u64);
+            }
+        }
+        return out;
+    }
+
+    // The addresses of values `x` and `y` where both are one member path of loads in one memory epoch
+    // (`(*p).value`, `(*q).value`): equal addresses give equal values. NONE, NONE otherwise.
+    const fn load_pair(self: &Self, x: u32, y: u32) (u32, u32) {
+        let (mut a, mut b) = (x, y);
+        for _ in 0..8 {
+            let (ta, tb) = (self.tm.at(a), self.tm.at(b));
+            if ta.op == T_LOAD && tb.op == T_LOAD {
+                let one = ta.b == tb.b && ta.a != tb.a && ta.k == tb.k;
+                return pick(one, ta.a, NONE), pick(one, tb.a, NONE);
+            }
+            if ta.op != T_SEL || tb.op != T_SEL || ta.b != tb.b {
+                return NONE, NONE;
+            }
+            a = ta.a;
+            b = tb.a;
+        }
+        return NONE, NONE;
+    }
+
+    // Whether `d` is the prelude `Eq` interface's `equiv`.
+    fn is_eq_equiv(self: &Self, d: DefId) bool {
+        if d.module != self.weq.mid || d.node == NODE_NONE || (d.node & NODE_BODY) != 0 {
+            return false;
+        }
+        let a = self.ast_of(d.module);
+        return a.container_of(d.node) == self.weq.node && a.at_const(d.node).kind == NodeKind::NODE_FUNCTION && self.text(
+            d.module,
+            a.at_const(a.ext_name(d.node)).span,
+        ) == "equiv";
+    }
+
+    // Whether type `ty` (module `m`) is a type parameter or an associated type, after the unfolding's
+    // substitution.
+    fn param_ty(self: &Self, m: ModuleId, ty: TypeId) bool {
+        let (rm, rt) = self.resolve(m, ty);
+        let k = self.ast_of(rm).type_at(rt).kind;
+        return k == TypeKind::TYPE_GENERIC || k == TypeKind::TYPE_ASSOC;
+    }
+
+    // Whether the values of type `ty` (module `m`) have one encoding each, so that equal bytes are equal
+    // values and back: true for a built-in integer, `bool` or `char`; at a type parameter, a term per
+    // type that `type_info`'s kind implies (`type_info_term`).
+    fn uenc(self: &mut Self, m: ModuleId, ty: TypeId) u32 {
+        let (rm, rt) = self.resolve(m, ty);
+        let ry = *self.ast_of(rm).type_at(rt);
+        if ry.kind == TypeKind::TYPE_BUILTIN && !ry.has_pat() {
+            let bt = unsafe ry.as_data.builtin;
+            return self.tm.boolean(
+                bt == BuiltinType::BT_BOOL || bt == BuiltinType::BT_CHAR || bt as u32 >= BuiltinType::BT_I8 as u32 && bt as u32 <= BuiltinType::BT_USIZE as u32,
+            );
+        }
+        if !self.param_ty(rm, rt) {
+            return self.tm.boolean(false);
+        }
+        let none = Vector::<u32>::new();
+        return self.tm.call(skey_mix(14, self.type_key(rm, rt, 0)), &none, W_BOOL, false);
+    }
+
+    // `type_info::<T>()` of type `ty` (module `m`), of descriptor type `dty`: one term per type. Where `T`
+    // names a type parameter, a kind of `Bool`, `Int` or `Uint` implies that its values have one
+    // encoding each (`uenc`).
+    fn type_info_term(self: &mut Self, m: ModuleId, ty: TypeId, dm: ModuleId, dty: TypeId) u32 {
+        let (rm, rt) = self.resolve(m, ty);
+        let none = Vector::<u32>::new();
+        let t = self.tm.call(skey_mix(13, self.type_key(rm, rt, 0)), &none, W_OTHER, false);
+        if self.seld.contains_key(&t) || !self.param_ty(rm, rt) {
+            return t;
+        }
+        self.seld.insert(t, true);
+        let (ddm, ddt) = self.resolve(dm, dty);
+        let dy = *self.ast_of(ddm).type_at(ddt);
+        let tag = self.pkg().prelude_lookup("TypeTag", true);
+        if dy.kind != TypeKind::TYPE_STRUCT || tag.node == NODE_NONE {
+            return t;
+        }
+        // The index and type of the descriptor's `kind`, and the ordinals of the three kinds.
+        let mut ki: i64 = -1;
+        let mut kty = TYPE_NONE;
+        {
+            let da = self.ast_of(dy.module);
+            let ag = unsafe da.ext(dy.as_data.decl).aggregate;
+            for j in 0..ag.members.len {
+                let mb = unsafe da.list(ag.members)[j as usize];
+                if self.text(dy.module, da.at_const(da.at_const(mb).as_data.field.name).span) == "kind" {
+                    ki = j;
+                    kty = da.member_ty(mb);
+                }
+            }
+        }
+        let mut ords = Vector::<i64>::new();
+        {
+            let ta = self.ast_of(tag.mid);
+            let vs = ta.ext(tag.node).aggregate.members;
+            let mut ord: i64 = 0;
+            for v in 0..vs.len {
+                let vn = unsafe ta.list(vs)[v as usize];
+                if ta.at_const(vn).kind != NodeKind::NODE_VARIANT {
+                    continue;
+                }
+                ord += 1;
+                let nm = self.text(tag.mid, ta.at_const(ta.at_const(vn).as_data.variant.name).span);
+                if nm == "Bool" || nm == "Int" || nm == "Uint" {
+                    ords.push(ord);
+                }
+            }
+        }
+        if ki < 0 || kty == TYPE_NONE {
+            return t;
+        }
+        let (w, sg) = self.ty_of(dy.module, kty);
+        let key = self.tm.int(wide::<B>(ki), 64, false);
+        let k = self.tm.sel(t, key, w, sg);
+        let u = self.uenc(rm, rt);
+        for q in 0..ords.len() {
+            let c = self.tm.pool(T_AGG, &none, wide::<B>(ords[q]));
+            let e = self.tm.cmp(T_EQ, k, c);
+            let f = self.imp(e, u);
+            self.anchor(t, f);
+        }
+        return t;
     }
 
     // Whether `d` is the `eq` method of the prelude's `Eq` interface, or of a conformance to it.
@@ -11812,41 +21212,35 @@ extend<const B: usize> Prover<B> {
         return false;
     }
 
-    // Whether the type of declaration `(dm, dn)`, or built-in type `rt` (module `rm`), conforms to interface
-    // `i`: an `extend` of it applies (`extend_targets`).
-    fn conforms(self: &Self, i: DefId, dm: ModuleId, dn: NodeId, rm: ModuleId, rt: TypeId, depth: u32) bool {
-        let p = self.pkg();
-        for mi in 0..p.modules.len() {
-            if !p.modules.at(mi).has_ast {
-                continue;
-            }
-            let a = self.ast_of(mi as ModuleId);
-            for k in p.idx().mod_items[mi]..p.idx().mod_items[mi + 1] {
-                let e = p.idx().items.at(k as usize).node;
-                if p.idx().items.at(k as usize).owner != loader::ITEM_NONE || a.at_const(e).kind != NodeKind::NODE_EXTEND || a.ext(
-                    e,
-                ).extend_def.interface_type == NODE_NONE {
-                    continue;
-                }
-                let idef = a.resolution_def(a.ext(e).extend_def.interface_type);
-                if idef.module == i.module && idef.node == i.node && self.extend_targets(
-                    mi as ModuleId,
-                    e,
-                    dm,
-                    dn,
-                    rm,
-                    rt,
-                    depth,
-                ) {
-                    return true;
-                }
+    // Whether interface `sup` (module << 32 | node) is interface `sub` or one of its superinterfaces.
+    fn iface_within(self: &Self, sub: u64, sup: u64, depth: u32) bool {
+        if sub == sup {
+            return true;
+        }
+        let (m, n) = ((sub >> 32) as ModuleId, (sub & 0xFFFFFFFFu64) as NodeId);
+        if depth >= CONF_DEPTH || n == NODE_NONE || !self.pkg().modules.at(m as usize).has_ast {
+            return false;
+        }
+        let a = self.ast_of(m);
+        if a.at_const(n).kind != NodeKind::NODE_INTERFACE {
+            return false;
+        }
+        let bs = a.ext(n).interface_def.bounds;
+        for k in 0..bs.len {
+            let bd = a.resolution_def(unsafe a.list(bs)[k as usize]);
+            if bd.node != NODE_NONE && self.iface_within(bd.module as u64 << 32 | bd.node as u64, sup, depth + 1) {
+                return true;
             }
         }
         return false;
     }
 
-    // The kind of an allocator method `d` is (AK_*): `alloc`, `realloc` or `dealloc` of the `Allocator`
-    // interface, or of a conformance to it.
+    // Whether the type of declaration `(dm, dn)`, or built-in type `rt` (module `rm`), conforms to interface
+    // `i`: an `extend` of it applies (`extend_targets`).
+    fn conforms(self: &Self, i: DefId, dm: ModuleId, dn: NodeId, rm: ModuleId, rt: TypeId, depth: u32) bool {
+        return self.find_extend(i, dm, dn, rm, rt, depth).1 != NODE_NONE;
+    }
+
     // Whether allocator call `t` of body `b` is a method of the prelude's `Global`: through its own
     // conformance or the interface at that receiver.
     fn global_alloc(self: &Self, b: &ir::CoreBody, t: &ir::Terminator) bool {
@@ -11874,8 +21268,10 @@ extend<const B: usize> Prover<B> {
         return dm == g.mid && dd == g.node;
     }
 
+    // The kind of an allocator method `d` is (AK_*): `alloc`, `realloc` or `dealloc` of the `Allocator`
+    // interface, or of a conformance to it.
     fn alloc_call(self: &Self, d: DefId) u32 {
-        let nm = self.iface_method(d, &self.allocl);
+        let nm = self.iface_method(d, &self.walloc);
         return if nm == "alloc" {
             AK_ALLOC
         } else if nm == "realloc" {
@@ -11899,21 +21295,76 @@ extend<const B: usize> Prover<B> {
     }
 
     // `sizeof(ty)`, a `usize`: its value where the layout knows it, else one unknown per type.
+    // Facts of size term `t` of struct type `ty` (module `m`): each member's size, its types named with
+    // the instance's arguments, is at most `t`.
+    fn member_sizes(self: &mut Self, m: ModuleId, ty: TypeId, t: u32) {
+        let y = *self.ast_of(m).type_at(ty);
+        if y.kind != TypeKind::TYPE_STRUCT && y.kind != TypeKind::TYPE_INSTANCE {
+            return;
+        }
+        let (dm, dn) = self.decl_of(m, ty);
+        if dn == NODE_NONE || !self.pkg().modules.at(dm as usize).has_ast {
+            return;
+        }
+        let da = self.ast_of(dm);
+        if da.at_const(dn).kind != NodeKind::NODE_STRUCT {
+            return;
+        }
+        let ag = unsafe da.ext(dn).aggregate;
+        if ag.is_union || ag.is_tuple || ag.members.len as u64 > ETA_MAX {
+            return;
+        }
+        let mut mts = Vector::<TypeId>::with_capacity(ag.members.len as usize);
+        for j in 0..ag.members.len {
+            mts.push(da.member_ty(unsafe da.list(ag.members)[j as usize]));
+        }
+        let mut gens = Vector::<NodeId>::with_capacity(ag.generics.len as usize);
+        for j in 0..ag.generics.len {
+            gens.push(unsafe da.list(ag.generics)[j as usize]);
+        }
+        let mut binds = self.subst.clone();
+        if y.kind == TypeKind::TYPE_INSTANCE {
+            let it = *self.ast_of(m).instance(y.as_data.inst);
+            if it.n as usize != gens.len() {
+                return;
+            }
+            for j in 0..gens.len() {
+                binds.push(dm as u64 << 32 | gens[j] as u64);
+                binds.push(m as u64 << 32 | it.args[j] as u64);
+            }
+        }
+        let mut f = self.tm.boolean(true);
+        for j in 0..mts.len() {
+            let outer = replace(&mut self.subst, binds.clone());
+            let s = self.size_term(dm, mts[j]);
+            self.subst = outer;
+            if self.tm.at(s).op != T_INT {
+                f = self.tm.and(f, self.tm.cmp(T_LE, s, t));
+            }
+        }
+        if !self.tm.is_true(f) {
+            self.anchor(t, f);
+        }
+    }
+
     fn size_term(self: &mut Self, m: ModuleId, ty: TypeId) u32 {
         let (rm, rt) = self.resolve(m, ty);
         let l = self.lsv.layout(rm, rt);
         if l.ok {
             return self.tm.int(wide::<B>(l.size as i64), self.pw, false);
         }
+        // One term per layout (`layout_key`): two instances that differ only in type arguments no byte
+        // depends on (`Internal<K, V, A>`, `Internal<K, V, Global>`) have one size.
         let none = Vector::<u32>::new();
-        let key = skey_mix(9, self.type_key(rm, rt, 0));
+        let key = skey_mix(9, self.layout_key(rm, rt, 0));
         let t = self.tm.call(key, &none, self.pw, false);
-        // No type is larger than `isize::MAX` bytes.
+        // No type is larger than `isize::MAX` bytes, and a struct is no smaller than any of its members.
         if !self.seld.contains_key(&t) {
             self.seld.insert(t, true);
             let imax = self.tm.int(wide::<B>(((1u64 << self.pw - 1) - 1) as i64), self.pw, false);
             let f = self.tm.cmp(T_LE, t, imax);
             self.anchor(t, f);
+            self.member_sizes(rm, rt, t);
         }
         return t;
     }
@@ -11927,7 +21378,7 @@ extend<const B: usize> Prover<B> {
             return self.tm.int(wide::<B>(l.align as i64), self.pw, false);
         }
         let none = Vector::<u32>::new();
-        let key = skey_mix(15, self.type_key(rm, rt, 0));
+        let key = skey_mix(15, self.layout_key(rm, rt, 0));
         let t = self.tm.call(key, &none, self.pw, false);
         if !self.seld.contains_key(&t) {
             self.seld.insert(t, true);
@@ -12087,7 +21538,373 @@ extend<const B: usize> Prover<B> {
         if !y.has_pat() && (y.kind == TypeKind::TYPE_STRUCT || y.kind == TypeKind::TYPE_ENUM) {
             return skey_mix(skey_mix(15, 0), y.module as u64 << 32 | y.as_data.decl as u64);
         }
+        if y.kind == TypeKind::TYPE_CONST_EXPR {
+            let l = self.ast_of(rm).const_lin_at(y.as_data.inst);
+            let mut k = skey_mix(16, l.n as u64);
+            k = skey_mix(k, l.k.to_i64() as u64);
+            k = skey_mix(k, l.k.shr(64).to_i64() as u64);
+            let dv = l.div_of();
+            k = skey_mix(k, dv.to_i64() as u64);
+            k = skey_mix(k, dv.shr(64).to_i64() as u64);
+            for i in 0..l.n {
+                let p = unsafe l.p[i as usize];
+                let c = unsafe l.c[i as usize];
+                k = skey_mix(k, p.module as u64 << 32 | p.node as u64);
+                k = skey_mix(k, c.to_i64() as u64);
+                k = skey_mix(k, c.shr(64).to_i64() as u64);
+            }
+            return k;
+        }
         return skey_mix(rm, rt);
+    }
+
+    // The write of `v` (of type `ty`, module `cm`) through pointer `addr` that the next memory event
+    // forwards (`mi_forward`): for a member address (`ma_path`), the value at its root with that member
+    // replaced.
+    fn next_write(self: &mut Self, state: &Vector<u32>, addr: u32, v: u32, cm: ModuleId, ty: TypeId) {
+        self.mi_next.set = false;
+        self.mi_sub_on = false;
+        // A shared parameter lends blocks its invariant reads: this write lies outside them.
+        if self.omi_lend && self.wpc != null {
+            let g = self.own_cover(addr, cm, ty);
+            let sp = self.wsp;
+            self.oblige(
+                unsafe &*self.wpc,
+                g,
+                OB_TYPE_INV << 56 | INV_SUB_OMI_WRITE << INV_SUB_SHIFT | sp.start as u64,
+                sp,
+                String::from_str("cannot prove that this write lies outside the blocks a shared parameter lends"),
+                String::from_str(
+                    "a shared parameter's invariant reads the memory of its blocks: a write lies inside a block a callee gave or a '&mut' parameter or 'requires' named",
+                ),
+            );
+        }
+        let mut keys = Vector::<u32>::new();
+        let mut tys = Vector::<TypeId>::new();
+        let mut sub = Vector::<u64>::new();
+        let (root, rt) = if v != NONE && !self.ma_base.is_empty() {
+            self.ma_path(addr, cm, ty, &mut keys, &mut tys, &mut sub)
+        } else {
+            (NONE, 0u64)
+        };
+        if root == NONE {
+            self.mi_next = MiWrite { ptr: addr, val: v, m: cm, ty: ty, set: true };
+            return;
+        }
+        let rm = (rt >> 32) as ModuleId;
+        let rty = (rt & 0xFFFFFFFFu64) as TypeId;
+        let mut vals = Vector::<u32>::with_capacity(keys.len());
+        let outer = replace(&mut self.subst, sub);
+        let mut cur = self.deref(state, root, rm, rty);
+        for q in 0..keys.len() {
+            vals.push(cur);
+            let (w, sg) = self.ty_of(rm, tys[q]);
+            cur = self.sel(cur, keys[q], w, sg);
+        }
+        let mut nv = v;
+        for q in 0..keys.len() {
+            let j = keys.len() - 1 - q;
+            nv = self.tm.upd(vals[j], keys[j], nv);
+        }
+        // The root's type is named under that substitution (`mi_forward`).
+        self.mi_sub = replace(&mut self.subst, outer);
+        self.mi_sub_on = true;
+        self.mi_next = MiWrite { ptr: root, val: nv, m: rm, ty: rty, set: true };
+    }
+
+    // The address of member `key` (of type `mty`) of the value of type `bty` (module `m`) that pointer
+    // `base` points to (`SQ_MADDR`).
+    fn maddr(self: &mut Self, base: u32, key: u32, m: ModuleId, bty: TypeId, mty: TypeId) u32 {
+        let tk = self.tm.int(u64_val::<B>(self.layout_key(m, bty, 0)), 64, false);
+        let mut xs = Vector::<u32>::with_capacity(3);
+        xs.push(base);
+        xs.push(key);
+        xs.push(tk);
+        let r = self.sq(SQ_MADDR, &xs, W_OTHER, false);
+        if !self.ma_base.contains_key(&r) {
+            self.ma_base.insert(r, m as u64 << 32 | bty as u64);
+            self.ma_ty.insert(r, mty);
+            self.ma_sub.insert(r, self.subst.clone());
+            // An array member of a value in memory: its type exists, so its `N` elements fit in
+            // `isize::MAX` bytes.
+            let (rm, rt) = self.resolve(m, mty);
+            let y = *self.ast_of(rm).type_at(rt);
+            let n = pick(y.kind == TypeKind::TYPE_ARRAY, self.array_len(rm, rt), -1);
+            if n > 0 {
+                let s = self.size_term(rm, y.as_data.arr.elem);
+                if self.tm.at(s).op != T_INT {
+                    let imax = self.tm.int(wide::<B>(((1u64 << self.pw - 1) - 1) as i64), W_INT, true);
+                    let ws = self.widened(s, W_INT, true);
+                    if ws != NONE {
+                        let c = self.tm.int(wide::<B>(n), W_INT, true);
+                        let f = self.tm.cmp(T_LE, self.tm.arith(T_MUL, c, ws, W_INT, true), imax);
+                        self.anchor(s, f);
+                    }
+                }
+            }
+        }
+        return r;
+    }
+
+    // The address of place `p` of body `cb` that dereferences a raw pointer first and then names only
+    // struct members and array elements (`&mut (*n).keys[0]`): member addresses over the pointer
+    // (`maddr`). NONE for another place.
+    fn maddr_of(self: &mut Self, cb: &ir::CoreBody, cm: ModuleId, state: &mut Vector<u32>, p: &ir::Place, all: bool) u32 {
+        if p.proj_len < 2 || cb.projections.at(p.proj_start as usize).kind != ir::PJ_DEREF || !self.raw_ptr_ty(
+            cm,
+            cb.locals.at(p.base as usize).ty,
+        ) {
+            return NONE;
+        }
+        let mut cur = self.local_val(cb, cm, state, p.base);
+        let op = self.tm.at(cur).op;
+        if op == T_MREF || op == T_PREF || op == T_REF {
+            return NONE;
+        }
+        let mut ty = cb.projections.at(p.proj_start as usize).ty;
+        for j in 1..p.proj_len {
+            let pj = *cb.projections.at((p.proj_start + j) as usize);
+            let (rm, rt) = self.resolve(cm, ty);
+            let yk = self.ast_of(rm).type_at(rt).kind;
+            let field = pj.kind == ir::PJ_FIELD && pj.data == ir::IR_NONE && (yk == TypeKind::TYPE_STRUCT || yk == TypeKind::TYPE_INSTANCE && self.field_index(
+                cm,
+                ty,
+                pj.sub,
+            ) >= 0);
+            let elem = (pj.kind == ir::PJ_INDEX_CONST || pj.kind == ir::PJ_INDEX_OP) && yk == TypeKind::TYPE_ARRAY && self.ptr_index(
+                cb,
+                cm,
+                p,
+                j,
+            ) != PI_MEM;
+            if !field && !elem {
+                return NONE;
+            }
+            let k = self.proj_key(cb, cm, state, &pj, ty, all);
+            cur = self.maddr(cur, k, cm, ty, pj.ty);
+            ty = pj.ty;
+        }
+        return cur;
+    }
+
+    // The root of address `a0`, read or written as a value of type `ty` (module `cm`): the pointer, the
+    // type and module of its value (`m << 32 | ty`), and the member keys and their types (`keys`, `tys`, in
+    // that module) from it, where `a0` is a member address (`maddr`) moved by elements of its array. NONE
+    // for another address, or an access of another type than the member's.
+    fn ma_path(
+        self: &mut Self,
+        a0: u32,
+        cm: ModuleId,
+        ty: TypeId,
+        keys: &mut Vector<u32>,
+        tys: &mut Vector<TypeId>,
+        sub: &mut Vector<u64>,
+    ) (u32, u64) {
+        let ek = u64_val::<B>(skey_mix(7, 0));
+        let ak = u64_val::<B>(skey_mix(16, T_ADD));
+        let mut a = a0;
+        let mut extra = self.tm.int(Num::<B>::zero(), 64, false);
+        let mut es = NONE;
+        let mut elem = false;
+        for _d in 0..PTR_DEPTH {
+            if let Some(e) = self.ma_res.get(&a) {
+                a = *e;
+            }
+            let x = self.tm.at(a);
+            if x.op == T_CALL && x.k == ek && x.b == 2 {
+                extra = self.tm.arith(T_ADD, extra, self.tm.args[(x.a + 1) as usize], 64, false);
+                elem = true;
+            } else if x.op == T_CALL && x.k == ak && x.b == 3 && (es == NONE || es == self.tm.args[(x.a + 2) as usize]) {
+                extra = self.tm.arith(T_ADD, extra, self.tm.args[(x.a + 1) as usize], 64, false);
+                es = self.tm.args[(x.a + 2) as usize];
+            } else {
+                break;
+            }
+            a = self.tm.args[x.a as usize];
+        }
+        let (bm, mty) = switch self.ma_base.get(&a) {
+            Some(v) => ((*v >> 32) as ModuleId, *self.ma_ty.get(&a).unwrap()),
+            None => {
+                return NONE, 0;
+            },
+        };
+        // The access reads the member's type, or its first member's (`first_key`) at its stride; an offset
+        // moves by the member's size.
+        // The member's types under the substitution they were named in (`ma_sub`), the access's under
+        // the walk's.
+        let lk = self.layout_key(cm, ty, 0);
+        let outer = replace(&mut self.subst, self.ma_sub.get(&a).unwrap().clone());
+        let mk = self.layout_key(bm, mty, 0);
+        let inner = lk != mk;
+        // A struct of one member has that member's size, so its array's stride is the access's.
+        let bad = inner && (cm != bm || self.first_key(bm, mty) != lk || elem && self.member_count(bm, mty) != 1) || es != NONE && es != self.size_term(
+            bm,
+            mty,
+        );
+        sub.clear();
+        sub.extend_copy(&self.subst);
+        self.subst = outer;
+        if bad {
+            return NONE, 0;
+        }
+        let moved = !self.tm.at(extra).k.is_zero() || self.tm.at(extra).op != T_INT;
+        // Back to the root: each member address's base, its key innermost last.
+        let mut ks = Vector::<u32>::new();
+        let mut ts = Vector::<TypeId>::new();
+        let mut cur = a;
+        let mut first = true;
+        for _d in 0..PTR_DEPTH * 4 {
+            let e = switch self.ma_base.get(&cur) {
+                Some(v) => *v,
+                None => {
+                    break;
+                },
+            };
+            let x = self.tm.at(cur);
+            let mut k = self.tm.args[(x.a + 1) as usize];
+            if first && (moved || elem) {
+                // An offset moves along the array the innermost member is an element of.
+                let (rm, rt) = self.resolve(bm, (e & 0xFFFFFFFFu64) as TypeId);
+                if self.ast_of(rm).type_at(rt).kind != TypeKind::TYPE_ARRAY {
+                    return NONE, 0;
+                }
+                k = self.index_key(self.tm.arith(T_ADD, k, extra, 64, false));
+            }
+            if first && inner {
+                // The first member of the member: key 0, of the access's type.
+                ks.push(self.tm.int(Num::<B>::zero(), 64, false));
+                ts.push(ty);
+            }
+            first = false;
+            ks.push(k);
+            ts.push(*self.ma_ty.get(&cur).unwrap());
+            cur = self.tm.args[x.a as usize];
+            if !self.ma_base.contains_key(&cur) {
+                keys.clear();
+                tys.clear();
+                for q in 0..ks.len() {
+                    keys.push(ks[ks.len() - 1 - q]);
+                    tys.push(ts[ts.len() - 1 - q]);
+                }
+                return cur, e;
+            }
+        }
+        return NONE, 0;
+    }
+
+    // The value of type `ty` (module `m`) that pointer `r` points to in memory epoch `ep`: its type's key
+    // (`type_key`) in the term, so that one address read as two types is two values.
+    fn load_of(self: &mut Self, r: u32, ep: u32, m: ModuleId, ty: TypeId) u32 {
+        let (w, sg) = self.ty_of(m, ty);
+        let k = u64_val::<B>(self.layout_key(m, ty, 0));
+        return self.tm.make(Term::<B> { k: k, a: r, b: ep, op: T_LOAD, w: w, sg: sg });
+    }
+
+    // The identity of the bytes of type `ty` of module `m` (`subst` applied): its `type_key`, but an
+    // instance names only the type arguments some member's bytes depend on (`param_bytes`), so that one
+    // address read as two instances that differ in the others (`Edge<K, V, A>`, `Edge<K, V, Global>`) is one
+    // value. `depth` levels deep.
+    fn layout_key(self: &mut Self, m: ModuleId, ty: TypeId, depth: u32) u64 {
+        // A type's key under one substitution is fixed (`lk_memo`).
+        if depth == 0 {
+            let mut mk = skey_mix(m, ty);
+            for j in 0..self.subst.len() {
+                mk = skey_mix(mk, self.subst[j]);
+            }
+            if let Some(k) = self.lk_memo.get(&mk) {
+                return *k;
+            }
+            let k = self.layout_key(m, ty, 1);
+            self.lk_memo.insert(mk, k);
+            return k;
+        }
+        let (rm, rt) = self.resolve(m, ty);
+        if rt == TYPE_NONE || depth > 7 {
+            return self.type_key(m, ty, 0);
+        }
+        let y = *self.ast_of(rm).type_at(rt);
+        if y.kind == TypeKind::TYPE_INSTANCE {
+            let it = *self.ast_of(rm).instance(y.as_data.inst);
+            let mut k = skey_mix(11, it.module as u64 << 32 | it.decl as u64);
+            for i in 0..it.n {
+                k = skey_mix(
+                    k,
+                    if self.param_bytes(it.module, it.decl, i) {
+                        self.layout_key(rm, it.args[i as usize], depth + 1)
+                    } else {
+                        0
+                    },
+                );
+            }
+            return k;
+        }
+        if y.kind == TypeKind::TYPE_ARRAY && !y.arr_sym() {
+            return skey_mix(skey_mix(13, y.as_data.arr.len), self.layout_key(rm, y.as_data.arr.elem, depth + 1));
+        }
+        return self.type_key(m, ty, 0);
+    }
+
+    // Whether the bytes of a value of struct `dn` (module `dm`) depend on its type parameter `i`: a member
+    // holds it other than behind a pointer, a reference or a slice. True for an enum, a union and a
+    // parameter of an array length; memoized (`pb_memo`).
+    fn param_bytes(self: &mut Self, dm: ModuleId, dn: NodeId, i: u32) bool {
+        let key = (dm as u64 << 32 | dn as u64) << 8 | i as u64;
+        if let Some(v) = self.pb_memo.get(&key) {
+            return *v != 1;
+        }
+        let da = self.ast_of(dm);
+        if da.at_const(dn).kind != NodeKind::NODE_STRUCT {
+            return true;
+        }
+        let ag = unsafe da.ext(dn).aggregate;
+        if i >= ag.generics.len {
+            return true;
+        }
+        let g = unsafe da.list(ag.generics)[i as usize];
+        // A cycle through a member's type counts as a use.
+        self.pb_memo.insert(key, 3);
+        let mut r = false;
+        for j in 0..ag.members.len {
+            let mt = self.ast_of(dm).member_ty(unsafe self.ast_of(dm).list(ag.members)[j as usize]);
+            r = r || self.ty_bytes_use(dm, mt, dm, g, 0);
+        }
+        self.pb_memo.insert(key, pick(r, 2u8, 1u8));
+        return r;
+    }
+
+    // Whether the bytes of type `ty` (module `m`, no substitution) depend on type parameter `g` of module
+    // `gm` (`param_bytes`).
+    fn ty_bytes_use(self: &mut Self, m: ModuleId, ty: TypeId, gm: ModuleId, g: NodeId, depth: u32) bool {
+        if ty == TYPE_NONE || depth > 6 {
+            return true;
+        }
+        let y = *self.ast_of(m).type_at(ty);
+        if y.kind == TypeKind::TYPE_GENERIC {
+            return y.module == gm && y.as_data.decl == g;
+        }
+        if y.kind == TypeKind::TYPE_POINTER || y.kind == TypeKind::TYPE_REFERENCE || y.kind == TypeKind::TYPE_SLICE {
+            return false;
+        }
+        if y.kind == TypeKind::TYPE_ARRAY {
+            return y.arr_sym() || self.ty_bytes_use(m, y.as_data.arr.elem, gm, g, depth + 1);
+        }
+        if y.kind == TypeKind::TYPE_INSTANCE {
+            let it = *self.ast_of(m).instance(y.as_data.inst);
+            for j in 0..it.n {
+                if self.ty_bytes_use(m, it.args[j as usize], gm, g, depth + 1) && self.param_bytes(
+                    it.module,
+                    it.decl,
+                    j,
+                ) {
+                    return true;
+                }
+            }
+            return false;
+        }
+        if y.kind == TypeKind::TYPE_BUILTIN || y.kind == TypeKind::TYPE_STRUCT || y.kind == TypeKind::TYPE_ENUM {
+            return false;
+        }
+        return true;
     }
 
     // The null pointer: one term, whatever its pointee type.
@@ -12387,8 +22204,9 @@ extend<const B: usize> Prover<B> {
     }
 
     // Value `v` of type `ty` with the blocks of its `@owned` fields, and of its members', unknown: a write
-    // through another pointer, or code the walk does not see, may have changed them.
-    fn own_forget(self: &mut Self, m: ModuleId, ty: TypeId, v: u32, depth: u32) u32 {
+    // through another pointer, or code the walk does not see, may have changed them. `cells`: only the
+    // blocks whose elements may hold a cell (a call given a shared borrow of the value, `cell_refresh`).
+    fn own_forget(self: &mut Self, m: ModuleId, ty: TypeId, v: u32, depth: u32, cells: bool) u32 {
         if v == NONE || ty == TYPE_NONE || depth > 2 {
             return v;
         }
@@ -12406,9 +22224,19 @@ extend<const B: usize> Prover<B> {
         for j in 0..ag.members.len {
             let f = unsafe self.ast_of(dm).list(ag.members)[j as usize];
             if self.ast_of(dm).attr_of(f, AttrKind::ATTR_OWNED) != null {
+                if cells && j as usize < mts.len() {
+                    let (pm, pt) = ((mts[j as usize] >> 32) as ModuleId, (mts[j as usize] & 0xFFFFFFFFu64) as TypeId);
+                    let py = *self.ast_of(pm).type_at(pt);
+                    if py.kind == TypeKind::TYPE_POINTER {
+                        let (em, et) = self.arg_of(m, ty, pm, py.as_data.elem);
+                        if self.no_cell_in(em, et, 0, 0, NODE_NONE, true) {
+                            continue;
+                        }
+                    }
+                }
                 // A write through a copy of the field changes the elements; only an allocator, whose calls
                 // keep the blocks, changes the length.
-                let k = self.tm.int(wide::<B>(j) + Num::<B>::one().shl(41), 64, false);
+                let k = self.tm.int(wide::<B>(j) + Num::<B>::one().shl(OWN_KEY_SHIFT), 64, false);
                 let old = self.sel(out, k, W_OTHER, false);
                 out = self.tm.upd(out, k, self.same_len(old));
             } else if j as usize < mts.len() && self.holds_owned(
@@ -12421,7 +22249,7 @@ extend<const B: usize> Prover<B> {
                 let (fm, ft) = ((mts[j as usize] >> 32) as ModuleId, (mts[j as usize] & 0xFFFFFFFFu64) as TypeId);
                 let fk = self.tm.int(wide::<B>(j), 64, false);
                 let sub = self.sel(out, fk, W_OTHER, false);
-                let ns = self.own_forget(fm, ft, sub, depth + 1);
+                let ns = self.own_forget(fm, ft, sub, depth + 1, cells);
                 out = self.tm.upd(out, fk, ns);
             }
         }
@@ -12541,7 +22369,12 @@ extend<const B: usize> Prover<B> {
             let fk = self.proj_key(cb, cm, state, &pj, bty, all);
             let ok = self.own_key(cm, bty, &pj);
             let et = self.ast_of(cm).type_at(pj.ty).as_data.elem;
-            let no = self.own_after(cm, et, v);
+            let sb = self.own_src_block(cb, cm, state, v);
+            let no = if sb != NONE {
+                sb
+            } else {
+                self.own_after(cm, et, v)
+            };
             let nv = self.tm.upd(old, fk, v);
             return self.tm.upd(nv, ok, no);
         }
@@ -12582,6 +22415,70 @@ extend<const B: usize> Prover<B> {
         }
     }
 
+    // Argument `j` of call `t`, of value `v`: where the callee takes it as a shared reference to the target
+    // of a `&mut` parameter, that target and its value now go to `shg` (`ghosts_back`).
+    fn shared_target(
+        self: &Self,
+        b: &ir::CoreBody,
+        state: &Vector<u32>,
+        t: &ir::Terminator,
+        j: u32,
+        v: u32,
+        shg: &mut Vector<u32>,
+    ) {
+        if v == NONE || self.tm.at(v).op != T_MREF || self.ref_target(v) as usize < b.locals.len() || !self.shared_param(
+            t,
+            j,
+        ) {
+            return;
+        }
+        let l = self.ref_target(v);
+        if state[l as usize] != NONE {
+            shg.push(l);
+            shg.push(state[l as usize]);
+        }
+    }
+
+    // After a call, the targets the callee took as shared references (`shared_target`: target, value
+    // before) keep their ghost fields: a write through a shared reference, or a pointer made from one,
+    // reaches no ghost field of the struct it refers to, which only ghost code through a `&mut` writes.
+    fn ghosts_back(self: &mut Self, cb: &ir::CoreBody, state: &mut Vector<u32>, shg: &Vector<u32>) {
+        let mut q: usize = 0;
+        while q < shg.len() {
+            let l = shg[q];
+            let ty = self.slot_ty[l as usize - cb.locals.len()];
+            let nv = self.keep_ghosts(cb.module, ty, shg[q + 1], state[l as usize]);
+            state.set(l as usize, nv);
+            q += 2;
+        }
+    }
+
+    // Value `nv` of struct type `ty` (module `cm`) with the ghost fields of value `old`, keyed by their node
+    // (`proj_key`).
+    fn keep_ghosts(self: &mut Self, cm: ModuleId, ty: TypeId, old: u32, nv: u32) u32 {
+        let (rm, rt) = self.resolve(cm, ty);
+        let y = *self.ast_of(rm).type_at(rt);
+        let (dm, dn) = self.decl_of(rm, rt);
+        if y.kind != TypeKind::TYPE_STRUCT && y.kind != TypeKind::TYPE_INSTANCE || dn == NODE_NONE || !self.pkg().modules.at(
+            dm as usize,
+        ).has_ast || self.ast_of(dm).at_const(dn).kind != NodeKind::NODE_STRUCT {
+            return nv;
+        }
+        let gs = self.ast_of(dm).ghosts_of(dn);
+        let mut v = nv;
+        for q in 0..gs.len {
+            let gf = unsafe self.ast_of(dm).list(gs)[q as usize];
+            let (am, mty) = self.field_ty_in(dm, dn, rm, y, gf);
+            if mty == TYPE_NONE {
+                continue;
+            }
+            let key = self.tm.int(wide::<B>(gf) + Num::<B>::one().shl(GHOST_KEY_SHIFT), 64, false);
+            let (ew, esg) = self.ty_of(am, mty);
+            v = self.tm.upd(v, key, self.tm.sel(old, key, ew, esg));
+        }
+        return v;
+    }
+
     // Local `l` of body `cb` holds an unknown value from here on. The value is made now, not at the
     // next read: a chain reads a copy of the state, and the body must read the same value after it.
     fn forget(self: &mut Self, cb: &ir::CoreBody, cm: ModuleId, state: &mut Vector<u32>, l: u32) {
@@ -12602,7 +22499,7 @@ extend<const B: usize> Prover<B> {
         }
         let e = x.a as usize;
         let (a0, n) = (self.pref_at[e], self.pref_n[e]);
-        let ob = Num::<B>::one().shl(41);
+        let ob = Num::<B>::one().shl(OWN_KEY_SHIFT);
         for q in a0..a0 + n {
             let k = self.tm.at(self.pref_key[q as usize]);
             if k.op == T_INT && !(k.k < ob) {
@@ -13135,19 +23032,23 @@ extend<const B: usize> Prover<B> {
             // Where a `panics if` excuses the overflow, a build that traps panics, but one that wraps
             // (`release`) goes on with the wrapped value: unless the value fits, the path goes on with an
             // unknown value of the type that is the exact one where it fits.
-            let ex = self.excused();
-            if ex && self.holds(pc, fits) {
+            let mut ex = self.excused();
+            if ex && !self.tm.is_true(self.pan_cond) && self.holds_within(pc, self.tm.not(self.pan_cond), SPLIT_STEPS) {
+                ex = false;
+            }
+            let ok = if !ex {
+                false
+            } else if self.tm.is_true(self.pan_cond) {
+                self.holds_within(pc, fits, FACT_STEPS)
+            } else {
+                self.holds(pc, fits)
+            };
+            if ok {
                 return exact;
             }
-            if let Some(example) = self.oblige_core(pc, fits, key, sp) {
-                self.report2(
-                    key,
-                    dc::CANNOT_PROVE_CONTRACT,
-                    sp,
-                    String::from_str("cannot prove that this operation does not overflow"),
-                    String::new(),
-                    example,
-                );
+            let mut msg = String::from_str("cannot prove that this operation does not overflow");
+            if let Some(example) = self.oblige_core(pc, fits, key, sp, &mut msg) {
+                self.report2(key, dc::CANNOT_PROVE_CONTRACT, sp, msg, String::new(), example);
             }
             if !ex {
                 return exact;
@@ -13222,27 +23123,103 @@ extend<const B: usize> Prover<B> {
                     return self.tm.int(wide::<B>(tag), w, sg);
                 }
             }
-            return self.tm.make(Term::<B> { k: Num::<B>::zero(), a: x, b: 0, op: T_TAG, w: w, sg: sg });
+            // The variant of a value a shared reference the body was passed refers to: no write changes it
+            // while the call runs (a cell holds a payload, never a tag), so the tag is the fixed value's.
+            let xl = self.tm.at(x);
+            let tx = if xl.op == T_LOAD && self.sref.contains(&xl.a) {
+                let f = self.tm.boolean(false);
+                self.tm.make(Term::<B> { k: xl.k, a: xl.a, b: f, op: T_LOAD, w: xl.w, sg: xl.sg })
+            } else {
+                x
+            };
+            let t = self.tm.make(Term::<B> { k: Num::<B>::zero(), a: tx, b: 0, op: T_TAG, w: w, sg: sg });
+            let (dm, dn) = self.decl_of(cm, cb.places.at(rv.a as usize).ty);
+            if self.vleaf.contains_key(&x) {
+                self.variant_facts(x, t, NONE, 0, dm, dn);
+            }
+            // Of an enum whose variants' tags are their indexes: one of them.
+            if dn != NODE_NONE && self.pkg().modules.at(dm as usize).has_ast && self.ast_of(dm).at_const(dn).kind == NodeKind::NODE_ENUM && !self.ast_of(
+                dm,
+            ).enum_explicit(dn) {
+                let n = self.ast_of(dm).ext(dn).aggregate.members.len;
+                let z = self.tm.int(Num::<B>::zero(), w, sg);
+                let hi = self.tm.int(wide::<B>(n), w, sg);
+                let lo = self.tm.cmp(T_LE, z, t);
+                let up = self.tm.cmp(T_LT, t, hi);
+                let f = self.tm.and(lo, up);
+                self.anchor(t, f);
+            }
+            return t;
         }
         if rv.kind == ir::RV_USE {
             let x = self.operand(cb, cm, state, rv.a, all);
+            // A mutable view (`b` 2) borrows the array: what the borrower writes, the array holds after it,
+            // so the array's value is unknown from here on (the view keeps the one it had).
+            let op = *cb.operands.at(rv.a as usize);
+            if rv.b == 2 && op.kind != ir::OP_CONST {
+                self.write_place(cb, cm, state, op.data, NONE, all);
+            }
             // An array's view (`b` 1 or 2) has the array's length.
-            let n = self.array_len(cm, cb.operands.at(rv.a as usize).ty);
-            if rv.b != 0 && n >= 0 {
+            let n = self.array_len(cm, op.ty);
+            if rv.b == 1 && n >= 0 {
                 return self.tm.make(Term::<B> { k: wide::<B>(n), a: x, b: 0, op: T_VIEW, w: W_OTHER, sg: false });
+            }
+            if rv.b != 0 {
+                let l = if op.kind == ir::OP_CONST {
+                    self.arr_len_term(cm, op.ty)
+                } else {
+                    self.arr_len_place(cb, cm, op.data)
+                };
+                if l != NONE {
+                    let sv = self.array_view(state, pc, x, l, rv.b == 2);
+                    // The array the borrower gives back is the view's sequence after the call (`call`).
+                    if rv.b == 2 && op.kind != ir::OP_CONST {
+                        self.links.push(op.data as u64 << 32 | sv as u64);
+                    }
+                    return sv;
+                }
             }
             return x;
         }
         if !all && (rv.kind == ir::RV_REF || rv.kind == ir::RV_ADDR || rv.kind == ir::RV_SLICE) {
             let p = *cb.places.at(rv.a as usize);
             self.static_ref(cb, pc, &p, sp);
+            // A `&mut` through a raw pointer writes where the pointer points: outside the blocks a shared
+            // parameter lends (`next_write`).
+            let mut rd = NONE;
+            if self.omi_lend && rv.kind == ir::RV_REF && rv.b != 0 {
+                for j in 0..p.proj_len {
+                    if cb.projections.at((p.proj_start + j) as usize).kind == ir::PJ_DEREF && self.raw_ptr_ty(
+                        cm,
+                        self.proj_base_ty(cb, &p, j),
+                    ) {
+                        rd = j;
+                    }
+                }
+            }
+            if rd != NONE {
+                let q = self.read_prefix(cb, cm, state, &p, rd, false);
+                let g = self.own_cover(q, cm, cb.projections.at((p.proj_start + rd) as usize).ty);
+                self.oblige(
+                    pc,
+                    g,
+                    OB_TYPE_INV << 56 | INV_SUB_OMI_BORROW << INV_SUB_SHIFT | sp.start as u64,
+                    sp,
+                    String::from_str(
+                        "cannot prove that this mutable borrow lies outside the blocks a shared parameter lends",
+                    ),
+                    String::from_str("a shared parameter's invariant reads the memory of its blocks"),
+                );
+            }
         }
         // A `&mut` of a local or of a member lent to one call escapes at the call (`call`), for the call.
         let lent = !all && rv.kind == ir::RV_REF && (rv.b != 0 && member_place(cb, cb.places.at(rv.a as usize)) && self.dest_tmp != NONE && self.scoped[self.dest_tmp as usize] || self.in_vborrow);
         let lazy = rv.kind == ir::RV_REF && self.dest_tmp != NONE && self.lazy[self.dest_tmp as usize];
         // A shared borrow of a cell-free place (`no_cell`) lets nothing write it, where the body makes no
-        // pointer from a reference (`ptr_cast`).
-        let ro = !all && rv.kind == ir::RV_REF && rv.b == 0 && !self.ptr_cast && (self.cell_free_of(
+        // pointer from a reference (`ptr_cast`); a shared borrow only a ghost call reads (`ghost_tmp`)
+        // never runs and leaks no pointer even when the body casts other pointers.
+        let ghost_ro = !all && rv.kind == ir::RV_REF && rv.b == 0 && self.dest_tmp != NONE && self.ghost_tmp[self.dest_tmp as usize];
+        let ro = ghost_ro || !all && rv.kind == ir::RV_REF && rv.b == 0 && !self.ptr_cast && (self.cell_free_of(
             cm,
             cb.places.at(rv.a as usize).ty,
             NODE_NONE,
@@ -13277,9 +23254,36 @@ extend<const B: usize> Prover<B> {
             if pr != NONE {
                 return pr;
             }
+            let vp = self.shared_elem_addr(cb, cm, state, &p, all);
+            if vp != NONE {
+                return vp;
+            }
+            let ma = self.maddr_of(cb, cm, state, &p, all);
+            if ma != NONE {
+                return ma;
+            }
+            // In ghost code and clauses, as a shared reference (`RV_REF`): the place's value, so that
+            // `UnsafeCell::get` reads one term in a lemma's body and in the spec function it calls.
+            if rv.b == 0 && (self.in_ghost || self.ghost_blk || self.chain_depth > 0) {
+                let v = self.read_place(cb, cm, state, rv.a, all);
+                return self.tm.unary(T_REF, v, W_OTHER, false);
+            }
+        }
+        // Ghost code and clauses write nothing while they are read: a shared reference refers to the
+        // place's value (`&a.x` of an `a: &G<T>` is one term in a lemma's body and in the spec function it
+        // calls), and a ghost one keeps that value (`ghost let h0 = &old(*h)`, `&*h` before a write).
+        if rv.kind == ir::RV_REF && rv.b == 0 && (self.in_ghost || self.ghost_blk || self.chain_depth > 0) {
+            let v = self.read_place(cb, cm, state, rv.a, all);
+            return self.tm.unary(T_REF, v, W_OTHER, false);
         }
         if rv.kind == ir::RV_REF {
             let p = *cb.places.at(rv.a as usize);
+            if rv.b != 0 {
+                let ma = self.maddr_of(cb, cm, state, &p, all);
+                if ma != NONE {
+                    return ma;
+                }
+            }
             // In a definition's walk a `&mut` of a local, or a reborrow of a `&mut` parameter (`byval`), is
             // one of its own frame: marked 1.
             let own = all && self.def_walk && rv.b != 0;
@@ -13353,7 +23357,39 @@ extend<const B: usize> Prover<B> {
             if pr != NONE {
                 return pr;
             }
-            return self.tm.var(W_OTHER, false);
+            // One a body that makes pointers of references takes of an array's element behind a shared
+            // reference parameter: the address `shared_elem_addr` makes.
+            if rv.b == 0 && self.ptr_cast {
+                let vp = self.shared_elem_addr(cb, cm, state, &p, all);
+                if vp != NONE {
+                    return vp;
+                }
+            }
+            let r = self.tm.var(W_OTHER, false);
+            let mut plain = rv.b == 0 && !all && self.b == cb as *const ir::CoreBody && p.base as usize < state.len() && state[p.base as usize] != NONE;
+            let at = self.ref_locals.len();
+            self.ref_locals.push(0);
+            self.ref_locals.push(p.base as u64 << 32 | state[p.base as usize] as u64);
+            for j in 0..p.proj_len {
+                let pj = *cb.projections.at((p.proj_start + j) as usize);
+                if pj.kind == ir::PJ_INDEX_OP {
+                    let op = *cb.operands.at(pj.data as usize);
+                    let l = cb.places.at(op.data as usize).base as usize;
+                    plain = plain && (op.kind == ir::OP_CONST || cb.places.at(op.data as usize).proj_len == 0 && l < state.len() && state[l] != NONE);
+                    if plain && op.kind != ir::OP_CONST {
+                        self.ref_locals.push(l as u64 << 32 | state[l] as u64);
+                    }
+                } else {
+                    plain = plain && (pj.kind == ir::PJ_DEREF || pj.kind == ir::PJ_FIELD || pj.kind == ir::PJ_DOWNCAST || pj.kind == ir::PJ_INDEX_CONST);
+                }
+            }
+            if plain {
+                self.ref_locals.set(at, (self.ref_locals.len() - at - 1) as u64);
+                self.ref_place.insert(r, rv.a as u64 << 32 | at as u64);
+            } else {
+                self.ref_locals.truncate(at);
+            }
+            return r;
         }
         if rv.kind == ir::RV_AGGREGATE && !all {
             for j in rv.a..rv.a + rv.b {
@@ -13432,12 +23468,37 @@ extend<const B: usize> Prover<B> {
             if un {
                 self.union_coherence(cm, rv.target, agg);
             }
+            // A slice of a `str`'s `ptr` and `len` (`Slice { ptr: s.ptr, len: s.len }`): the `str`'s view.
+            let sl = !all && rv.c == ir::AGG_STRUCT && xs.len() == 2 && mtys.len() == 2 && self.is_slice_ty(
+                cm,
+                rv.target,
+            );
+            let mut e: u64 = 0;
+            if sl && self.ptr_slice.contains_key(&xs[0]) {
+                e = *self.ptr_slice.get(&xs[0]).unwrap();
+            }
+            if (e & 0xFF) as u8 == RK_STR {
+                let sx = (e >> 8 & 0xFFFFFFFFu64) as u32;
+                let one = self.tm.int(Num::<B>::one(), 64, false);
+                if xs[1] == self.sel(sx, one, self.pw, false) {
+                    let ep = self.slice_ep(cm, rv.target, state);
+                    let vv = self.view_v(sx);
+                    self.sdef.insert(agg as u64 << 32 | ep as u64, vv);
+                    return self.literal_blocks(cb, cm, state, &rv, &xs, agg);
+                }
+            }
             // A slice made of a pointer to known elements (`src_bytes`): those are its view.
-            if !all && rv.c == ir::AGG_STRUCT && xs.len() == 2 && mtys.len() == 2 && self.is_slice_ty(cm, rv.target) {
+            if sl {
                 let (pm, pt) = self.resolve((mtys[0] >> 32) as ModuleId, (mtys[0] & 0xFFFFFFFFu64) as TypeId);
                 let py = *self.ast_of(pm).type_at(pt);
                 if py.kind == TypeKind::TYPE_POINTER {
-                    let es = self.size_term(pm, py.as_data.elem);
+                    // The size of the instance's element (`Slice<u8>`'s, not its declaration's `T`).
+                    let (em, et) = self.slice_elem(cm, rv.target);
+                    let es = if et != TYPE_NONE {
+                        self.size_term(em, et)
+                    } else {
+                        self.size_term(pm, py.as_data.elem)
+                    };
                     let (ss, si) = self.src_bytes(cb, state, xs[0], es);
                     let wi = if ss != NONE {
                         self.key_int(si)
@@ -13453,8 +23514,12 @@ extend<const B: usize> Prover<B> {
                     }
                 }
             }
+            // A `str` made of a pointer to known bytes (`src_bytes` or a `[]u8`'s `ptr`/`len`): its view.
+            if !all && rv.c == ir::AGG_STRUCT && xs.len() == 2 && mtys.len() == 2 && self.is_str_ty(cm, rv.target) {
+                self.str_view_from_parts(cb, cm, state, agg, xs[0], xs[1]);
+            }
             return if rv.c == ir::AGG_STRUCT {
-                self.literal_blocks(cb, cm, &rv, &xs, agg)
+                self.literal_blocks(cb, cm, state, &rv, &xs, agg)
             } else {
                 agg
             };
@@ -13465,13 +23530,13 @@ extend<const B: usize> Prover<B> {
             if n >= 0 && w > W_BOOL {
                 return self.tm.int(wide::<B>(n), w, sg);
             }
-            // `[T; N]`: the length is const parameter N, the one unknown each read of N is.
-            let ay = *self.ast_of(cm).type_at(at);
-            if w > W_BOOL && ay.kind == TypeKind::TYPE_ARRAY && ay.arr_sym() && self.ast_of(cm).type_at(
-                ay.as_data.arr.len,
-            ).kind == TypeKind::TYPE_GENERIC {
-                let ly = *self.ast_of(cm).type_at(ay.as_data.arr.len);
-                return self.param_var(DefId { module: ly.module, node: ly.as_data.decl }, cm, rv.target);
+            // `[T; N]`: the length is const parameter N, the one unknown each read of N is; `[T; (N + 63) / 64]`
+            // that expression of it (`arr_len_term`).
+            if w > W_BOOL {
+                let l = self.arr_len_place(cb, cm, rv.a);
+                if l != NONE {
+                    return pick(self.tm.at(l).w == w && self.tm.at(l).sg == sg, l, self.tm.unary(T_CAST, l, w, sg));
+                }
             }
         }
         if rv.kind == ir::RV_UNARY {
@@ -13601,15 +23666,38 @@ extend<const B: usize> Prover<B> {
                     return self.tm.cmp(T_NE, x, y);
                 }
             }
+            // `==` of values of a type parameter in code (not ghost code or a clause) calls its `eq`: the call's
+            // `ensures`, `T::equiv` of the two.
+            let ghost_eq = self.clause_cb == cb as *const ir::CoreBody || self.is_ghost(cb.owner) || self.in_ghost && self.b == cb as *const ir::CoreBody;
+            if !ghost_eq && !ints && !bools && (op == tt::TokenType::EqualEqual as u8 || op == tt::TokenType::BangEqual as u8) {
+                let (m2, t2) = self.resolve(cm, cb.operands.at(rv.a as usize).ty);
+                if t2 != TYPE_NONE && self.ast_of(m2).type_at(t2).kind == TypeKind::TYPE_GENERIC {
+                    let e = self.equiv_term(m2, t2, x, y);
+                    return pick(op == tt::TokenType::EqualEqual as u8, e, self.tm.not(e));
+                }
+            }
             // Equality of other values (ghost code's): a sequence's is extensional.
             if !ints && !bools && (op == tt::TokenType::EqualEqual as u8 || op == tt::TokenType::BangEqual as u8) && self.tm.at(
                 x,
             ).w == W_OTHER && self.tm.at(y).w == W_OTHER {
-                let e = self.tm.cmp(T_EQ, x, y);
-                let et = self.seq_elem(cm, cb.operands.at(rv.a as usize).ty);
+                let ot = cb.operands.at(rv.a as usize).ty;
+                let et = self.seq_elem(cm, ot);
+                let (kt, vt) = self.dict_types(cm, ot);
+                // A struct's equality holds where its members' does (`struct_ext`); a sequence's and a dict's
+                // are extensional.
+                let e = if et == TYPE_NONE && kt == TYPE_NONE {
+                    self.struct_ext(cm, ot, x, y)
+                } else {
+                    self.tm.cmp(T_EQ, x, y)
+                };
                 if et != TYPE_NONE {
                     let (ew, esg) = self.ty_of(cm, et);
-                    self.seq_ext(e, x, y, ew, esg);
+                    self.seq_ext(e, x, y, ew, esg, cm, et);
+                }
+                if kt != TYPE_NONE {
+                    let (kw, ksg) = self.ty_of(cm, kt);
+                    let (vw, vsg) = self.ty_of(cm, vt);
+                    self.dict_ext(cm, kt, e, x, y, kw, ksg, vw, vsg);
                 }
                 return pick(op == tt::TokenType::EqualEqual as u8, e, self.tm.not(e));
             }
@@ -13673,6 +23761,13 @@ extend<const B: usize> Prover<B> {
             let x = self.operand(cb, cm, state, rv.a, all);
             return self.float_cast(cb, cm, pc, &rv, x, w, sg, ovf, key, sp);
         }
+        // A mask's bits and the mask of bits (`CAST_MASK_BITS`): a function of the value each way.
+        if rv.kind == ir::RV_CAST && rv.b == ir::CAST_MASK_BITS as u32 {
+            let x = self.operand(cb, cm, state, rv.a, all);
+            let mut xs = Vector::<u32>::new();
+            xs.push(x);
+            return self.tm.call(skey_mix(MASK_BITS_KEY, pick(w == W_OTHER, 1u64, 0u64)), &xs, w, sg);
+        }
         // A pointer's address (`p as usize`).
         if rv.kind == ir::RV_CAST && rv.b == ir::CAST_NUMERIC as u32 && w == self.pw && !sg && cb.operands.at(
             rv.a as usize,
@@ -13732,8 +23827,15 @@ extend<const B: usize> Prover<B> {
                 let out = self.tm.or(below, above);
                 // Not a condition of the path of a definition without a proof of its own (OVF_PATH), whose
                 // paths must cover every value: the operation's facts (`op_facts`) give it there.
+                let f = self.tm.or(out, eq);
                 if ovf != OVF_PATH {
-                    pc.push(self.tm.or(out, eq));
+                    pc.push(f);
+                    // The cast's own fact, on the term too: a quantifier's instance names it apart from this
+                    // path.
+                    if !self.seld.contains_key(&c) {
+                        self.seld.insert(c, true);
+                        self.anchor(c, f);
+                    }
                 }
                 return c;
             }
@@ -13743,10 +23845,19 @@ extend<const B: usize> Prover<B> {
         if rv.kind == ir::RV_INTRINSIC && rv.c == ir::IN_SIZEOF {
             return self.size_term(cm, rv.b as TypeId);
         }
+        if rv.kind == ir::RV_INTRINSIC && rv.c == ir::IN_TYPE_INFO && rv.b as TypeId != TYPE_NONE {
+            return self.type_info_term(cm, rv.b as TypeId, cm, rv.target);
+        }
         if rv.kind == ir::RV_INTRINSIC && rv.c == ir::IN_ALIGNOF {
             return self.align_term(cm, rv.b as TypeId);
         }
         // `dangling::<T>()`: the address `alignof(T)`, which is not null.
+        if rv.kind == ir::RV_INTRINSIC && rv.c == ir::IN_ZEROED {
+            let z = self.zeroed_value(cm, rv.target);
+            if z != NONE {
+                return z;
+            }
+        }
         if rv.kind == ir::RV_INTRINSIC && rv.c == ir::IN_DANGLING {
             let r = self.tm.var(W_OTHER, false);
             let nl = self.null_ptr();
@@ -13977,6 +24088,15 @@ extend<const B: usize> Prover<B> {
         if !all && rv.kind == ir::RV_INTRINSIC && (rv.c == ir::IN_ASM || rv.c == ir::IN_VOLATILE_STORE) {
             self.mem_event(cb, cm, state);
         }
+        // A borrow whose references end with a call: open until that call returns (`chain_close`).
+        if !all && rv.kind == ir::RV_REF {
+            if let Some(e) = self.chain_end.get(&sid) {
+                let l = cb.places.at(rv.a as usize).base;
+                if self.chain_only[l as usize] {
+                    self.copen.push(l as u64 << 32 | (*e) as u64);
+                }
+            }
+        }
         // An operation that may panic (an overflow, a division by zero, a shift count, a conversion, a
         // check) unwinds past the body's values; in a body with contracts none does. Of a body without:
         // where the path decides its panic condition (`op_panics`), only where it holds.
@@ -13991,7 +24111,7 @@ extend<const B: usize> Prover<B> {
                     cb,
                     state,
                     pc,
-                    7 << 52 | sid as u64,
+                    INV_SUB_STMT_UNWIND << INV_SUB_SHIFT | sid as u64,
                     s.span,
                     "where this operation may panic",
                     NONE,
@@ -14004,7 +24124,7 @@ extend<const B: usize> Prover<B> {
                     cb,
                     state,
                     &pc2,
-                    7 << 52 | sid as u64,
+                    INV_SUB_STMT_UNWIND << INV_SUB_SHIFT | sid as u64,
                     s.span,
                     "where this operation may panic",
                     NONE,
@@ -14017,7 +24137,7 @@ extend<const B: usize> Prover<B> {
                 cb,
                 state,
                 pc,
-                7 << 52 | sid as u64,
+                INV_SUB_SAFEPOINT_UNWIND << INV_SUB_SHIFT | sid as u64,
                 s.span,
                 "where this loop may be cancelled",
                 NONE,
@@ -14146,7 +24266,16 @@ extend<const B: usize> Prover<B> {
                 if fx0 != NONE {
                     pc1.push(fx0);
                 }
-                let _ = self.inv_need(cb, state, &pc1, fty, x, 8 << 52 | sid as u64, s.span, "after this write");
+                let _ = self.inv_need(
+                    cb,
+                    state,
+                    &pc1,
+                    fty,
+                    x,
+                    INV_SUB_FOREIGN_WRITE << INV_SUB_SHIFT | sid as u64,
+                    s.span,
+                    "after this write",
+                );
             }
         }
     }
@@ -14216,10 +24345,12 @@ extend<const B: usize> Prover<B> {
     ) (u32, u32) {
         // A clause's own checks are part of its condition, not obligations.
         let ig = replace(&mut self.in_ghost, false);
+        let sk = replace(&mut self.site_kind, s.kind);
         let mut none = Vector::<u64>::new();
         self.chain_depth += 1;
         let r = self.chain_in(cb, cm, s, state, pc, all, wsp, &mut none);
         self.chain_depth -= 1;
+        self.site_kind = sk;
         self.in_ghost = ig;
         return r;
     }
@@ -14289,12 +24420,15 @@ extend<const B: usize> Prover<B> {
         // is defined only where one of its paths returns, and an operation's value only where it fits.
         let mut clauses = false;
         for j in 0..cb.contracts.len() {
-            clauses = clauses || cb.contracts[j].kind != CT_PATTERN && cb.contracts[j].kind != CT_GHOST;
+            clauses = clauses || cb.contracts[j].kind != CT_PATTERN && cb.contracts[j].kind != CT_GHOST && cb.contracts[j].kind != CT_STATIC;
         }
-        let safe0 = axiom || self.closed_def || self.is_ghost(d) || clauses && !self.has_clause(d, CT_PANICS);
+        let safe0 = axiom || self.is_ghost(d) || clauses && !self.has_clause(d, CT_PANICS);
         let db = replace(&mut self.def_blocks, 0);
         let dc = replace(&mut self.def_cut, false);
         let dw = replace(&mut self.def_walk, true);
+        let ord = replace(&mut self.rd_conds, Vector::<u32>::new());
+        let olk = replace(&mut self.links, Vector::<u64>::new());
+        let dwr = replace(&mut self.def_wrote, false);
         let obv = replace(&mut self.byval, bv);
         let dout = replace(
             &mut self.def_out,
@@ -14339,12 +24473,20 @@ extend<const B: usize> Prover<B> {
         // A path left out (`DEF_BLOCKS`): the call is defined only where the walked paths return. A write
         // through a `&mut` the walk cannot name: no value of the walk is known.
         let safe = safe0 && !self.def_cut && !self.def_bad;
+        let whole = !self.def_cut && !self.def_bad;
         if self.def_bad {
             leaves.clear();
         }
         self.def_blocks = db;
         self.def_cut = dc;
         self.def_walk = dw;
+        self.rd_conds = ord;
+        self.links = olk;
+        // A write of the body is a write of the walk that reached the call.
+        self.last_walked = true;
+        let wrote = self.def_wrote;
+        self.def_wrote = dwr || wrote;
+        self.last_wrote = self.last_wrote || wrote;
         self.byval = obv;
         self.def_out = dout;
         self.def_bad = dbad;
@@ -14358,8 +24500,18 @@ extend<const B: usize> Prover<B> {
                 paths.push((leaves[j] >> 32) as u32);
             }
             let cover = self.factor_or(&paths);
+            if !axiom && !self.def_bad && outp == NONE {
+                self.def_dom.insert(r, cover);
+            }
             let out = self.tm.not(cover);
             f = self.tm.or(f, out);
+        }
+        // One path returns a reference, the others panic: where the call returns, it returns that one.
+        if !axiom && !by_ref && whole && leaves.len() == 1 && !self.has_clause(d, CT_DECREASES) {
+            let v = (leaves[0] & 0xFFFFFFFFu64) as u32;
+            if v != NONE && self.tm.at(v).op == T_REF {
+                self.ret_ref.insert(r, v);
+            }
         }
         // One path and no `requires`: the call is the value it returns. A recursive function's call stays a
         // term: its value would name every level below.
@@ -14370,6 +24522,29 @@ extend<const B: usize> Prover<B> {
                 self.exact.insert(r, v);
             } else if v != NONE && self.tm.is_true(path) && self.tm.is_bool(v) {
                 self.qvalue.insert(r, v);
+            }
+        } else if !axiom && !by_ref && leaves.len() > 1 && leaves.len() <= 8 && self.tm.is_true(pre) && !self.has_clause(
+            d,
+            CT_DECREASES,
+        ) {
+            // Several paths of boolean values (`a && forall ..`): each value under its path names the
+            // quantifiers the call states (`instantiate`, whose instances are implications of their quantifier).
+            let mut q = self.tm.boolean(true);
+            let mut any = false;
+            for j in 0..leaves.len() {
+                let path = (leaves[j] >> 32) as u32;
+                let v = (leaves[j] & 0xFFFFFFFFu64) as u32;
+                if v == NONE || !self.tm.is_bool(v) {
+                    any = false;
+                    break;
+                }
+                any = any || !self.tm.is_true(v) && !self.tm.is_false(v);
+                let np = self.tm.not(path);
+                let c = self.tm.or(np, v);
+                q = self.tm.and(q, c);
+            }
+            if any {
+                self.qvalue.insert(r, q);
             }
         }
         if self.closed_def {
@@ -14417,6 +24592,19 @@ extend<const B: usize> Prover<B> {
                 }
             }
             let g = self.factor_or(&alts);
+            if !axiom && self.tm.is_true(pre) && !self.has_clause(d, CT_DECREASES) && !self.qvalue.contains_key(&r) {
+                let mut cs = Vector::<u32>::new();
+                self.conjuncts(g, &mut cs, 0);
+                let mut q = self.tm.boolean(true);
+                for j in 0..cs.len() {
+                    if self.tm.at(cs[j]).op != T_OR {
+                        q = self.tm.and(q, cs[j]);
+                    }
+                }
+                if !self.tm.is_true(q) {
+                    self.qvalue_big.insert(r, q);
+                }
+            }
             let eq = self.tm.cmp(T_EQ, r, g);
             f = self.tm.or(f, eq);
             leaves.clear();
@@ -14462,13 +24650,140 @@ extend<const B: usize> Prover<B> {
         if !self.tm.is_true(f) && !self.tm.is_false(f) {
             self.anchor(r, f);
             self.specd.insert(r, true);
+            // A definition that names no quantifier (`instance`).
+            if self.inst_on {
+                self.inst_specd.push(r);
+            }
         }
         if self.has_clause(d, CT_DECREASES) {
             self.recd.insert(r, true);
         }
+        // An enum's paths that return variant literals: their tags and members (`variant_facts`).
+        let vp = self.vleaf_pool.len() as u64;
+        for j in 0..leaves.len() {
+            let v = (leaves[j] & 0xFFFFFFFFu64) as u32;
+            if !by_ref && v != NONE && self.tm.at(v).op == T_AGG && !self.tm.at(v).k.is_zero() {
+                self.vleaf_pool.push(leaves[j]);
+            }
+        }
+        if self.vleaf_pool.len() as u64 != vp {
+            self.vleaf.insert(r, vp << 32 | self.vleaf_pool.len() as u64 - vp);
+        }
+    }
+
+    // The equalities of a value with a variant literal (`x == None`) that fact `f` states where `path` holds
+    // (under a disjunction `a || ..`, where `a` fails), `depth` levels deep: variant leaves of `x` (`vleaf`).
+    fn ens_variants(self: &mut Self, f: u32, path: u32, depth: u32) {
+        let x = self.tm.at(f);
+        if depth >= 6 {
+            return;
+        }
+        if x.op == T_AND {
+            self.ens_variants(x.a, path, depth + 1);
+            self.ens_variants(x.b, path, depth + 1);
+        } else if x.op == T_OR {
+            let na = self.tm.and(path, self.tm.not(x.a));
+            self.ens_variants(x.b, na, depth + 1);
+            let nb = self.tm.and(path, self.tm.not(x.b));
+            self.ens_variants(x.a, nb, depth + 1);
+        } else if x.op == T_EQ {
+            for side in 0..2 {
+                let (v, l) = pick(side == 0, (x.a, x.b), (x.b, x.a));
+                let lx = self.tm.at(l);
+                if lx.op == T_AGG && !lx.k.is_zero() && self.tm.at(v).op != T_AGG && self.tm.at(v).w == W_OTHER {
+                    // The value's leaves so far, then this one, one range at the pool's end.
+                    let st = self.vleaf_pool.len() as u64;
+                    if let Some(e) = self.vleaf.get(&v) {
+                        let e0 = *e;
+                        for q in (e0 >> 32) as u32..((e0 >> 32) + (e0 & 0xFFFFFFFFu64)) as u32 {
+                            self.vleaf_pool.push(self.vleaf_pool[q as usize]);
+                        }
+                    }
+                    self.vleaf_pool.push(path as u64 << 32 | l as u64);
+                    self.vleaf.insert(v, st << 32 | self.vleaf_pool.len() as u64 - st);
+                    return;
+                }
+            }
+        }
+    }
+
+    // The tag (`d` NONE) or the downcast `d` (`T_DOWN` of variant `vi`) of a definition's enum value `x`
+    // (`vleaf`): on each path that returns a variant literal, its tag, or its members where the variant is
+    // `vi`, as facts anchored on `t` (the tag of type `w`, `sg`, of enum `dm`, `dn`). Once per term.
+    fn variant_facts(self: &mut Self, x: u32, t: u32, d: u32, vi: i64, dm: ModuleId, dn: NodeId) {
+        if !self.vleaf.contains_key(&x) || self.seld.contains_key(&t) {
+            return;
+        }
+        self.seld.insert(t, true);
+        let e = *self.vleaf.get(&x).unwrap();
+        let mut f = self.tm.boolean(true);
+        for q in (e >> 32) as u32..((e >> 32) + (e & 0xFFFFFFFFu64)) as u32 {
+            let path = (self.vleaf_pool[q as usize] >> 32) as u32;
+            let v = (self.vleaf_pool[q as usize] & 0xFFFFFFFFu64) as u32;
+            let k = (self.tm.at(v).k - Num::<B>::one()).to_i64();
+            let mut one = NONE;
+            if d == NONE {
+                let mut tag = k;
+                let mut neg = false;
+                if dn == NODE_NONE || self.ast_of(dm).enum_explicit(dn) && !lay::variant_tag(
+                    self.pkg(),
+                    dm,
+                    dn,
+                    k,
+                    &mut tag,
+                    &mut neg,
+                ) {
+                    return;
+                }
+                let tt = self.tm.at(t);
+                one = self.tm.cmp(T_EQ, t, self.tm.int(wide::<B>(tag), tt.w, tt.sg));
+            } else if k == vi {
+                let mut ms = Vector::<u32>::new();
+                self.tm.operands(v, &mut ms);
+                one = self.tm.boolean(true);
+                for j in 0..ms.len() {
+                    let mx = self.tm.at(ms[j]);
+                    let key = self.tm.int(wide::<B>(j as i64), 64, false);
+                    let mj = self.sel(d, key, mx.w, mx.sg);
+                    one = self.tm.and(one, self.tm.cmp(T_EQ, mj, ms[j]));
+                }
+            }
+            if one != NONE {
+                f = self.tm.and(f, self.imp(path, one));
+            }
+        }
+        if !self.tm.is_true(f) {
+            self.anchor(t, f);
+        }
     }
 
     fn chain_in(
+        self: &mut Self,
+        cb: &ir::CoreBody,
+        cm: ModuleId,
+        s: ir::ContractSite,
+        state: &Vector<u32>,
+        pc: &Vector<u32>,
+        all: bool,
+        wsp: tok::Span,
+        leaves_out: &mut Vector<u64>,
+    ) (u32, u32) {
+        let oc = replace(
+            &mut self.clause_cb,
+            if s.check != NONE {
+                cb as *const ir::CoreBody
+            } else {
+                null
+            },
+        );
+        let fpc = self.fp_pc;
+        let r = self.chain_walk(cb, cm, s, state, pc, all, wsp, leaves_out);
+        self.fp_pc = fpc;
+        self.clause_cb = oc;
+        return r;
+    }
+
+    fn chain_walk(
         self: &mut Self,
         cb: &ir::CoreBody,
         cm: ModuleId,
@@ -14495,12 +24810,16 @@ extend<const B: usize> Prover<B> {
                 break;
             }
             if !self.spend() {
+                if self.over_at.len() == 0 {
+                    self.over_at = String::from_str("the walk of a contract clause");
+                }
                 self.budget_spent();
                 return self.tm.boolean(false), NONE;
             }
             let mut sb = subs.pop().unwrap();
             full.truncate(pc_len);
             full.extend_copy(&sb.conds);
+            self.fp_pc = &full;
             // A quantifier: its atom, past its loop.
             let qi = Prover::<B>::quant_at(cb, sb.blk);
             if qi != NONE {
@@ -14514,7 +24833,9 @@ extend<const B: usize> Prover<B> {
             if s.check == NONE {
                 self.def_blocks += 1;
                 if self.def_blocks > DEF_BLOCKS {
+                    // The loads of the path left out are not in the footprint.
                     self.def_cut = true;
+                    self.fp_bad = true;
                     continue;
                 }
             }
@@ -14527,12 +24848,21 @@ extend<const B: usize> Prover<B> {
                 }
                 let sp = pick(wsp.end > wsp.start, wsp, st.span);
                 let key = OB_OVERFLOW << 56 | (cm as u64 & 0xFFFF) << 40 | sid as u64;
+                // The reads of an invariant's clause prove their blocks on this path (`read_place`).
+                let (w0, s0) = (self.wpc, self.wsp);
+                if self.omi_on && !all {
+                    self.wpc = &mut full;
+                    self.wsp = sp;
+                }
                 let v = self.rvalue(cb, cm, &mut sb.state, &mut full, st.rvalue, all, self.chain_ovf, key, sp);
+                self.wpc = w0;
+                self.wsp = s0;
                 self.write_place(cb, cm, &mut sb.state, st.place, v, all);
             }
             for j in n0..full.len() {
                 sb.conds.push(full[j]);
             }
+            self.take_rd(&mut sb.conds);
             let t = bb.term;
             // A body walked to its returns (`define`): each return's path and result.
             if s.check == NONE && t.kind == ir::TM_RETURN {
@@ -14551,11 +24881,13 @@ extend<const B: usize> Prover<B> {
             if sb.blk == s.check {
                 let mut c = self.operand(cb, cm, &mut sb.state, t.a, all);
 
-                // A value the path decides (a short-circuit's result): a refuted one adds no leaf.
+                // A value the path decides (a short-circuit's result): a refuted one adds no leaf. One that may
+                // claim blocks or units stays: a call takes what its `requires` claims (`ov_name`), however
+                // the path knows it held.
                 let nc = self.tm.not(c);
                 if sb.conds.contains(&nc) || pc.contains(&nc) {
                     c = self.tm.boolean(false);
-                } else if sb.conds.contains(&c) || pc.contains(&c) {
+                } else if (sb.conds.contains(&c) || pc.contains(&c)) && !self.may_claim(c, 0) {
                     c = self.tm.boolean(true);
                 }
                 let mut path = self.tm.boolean(true);
@@ -14568,7 +24900,13 @@ extend<const B: usize> Prover<B> {
                 }
                 leaves += 1;
                 if s.value != ir::IR_NONE {
-                    value = if leaves == 1 && sb.conds.len() == 0 {
+                    // One path whose checks the caller's path shows hold (`a[i / 64]` within its bounds): its
+                    // value.
+                    let mut conds = self.tm.boolean(true);
+                    for q in 0..sb.conds.len() {
+                        conds = self.tm.and(conds, sb.conds[q]);
+                    }
+                    value = if leaves == 1 && (sb.conds.len() == 0 || self.holds(pc, conds)) {
                         self.operand(cb, cm, &mut sb.state, s.value, all)
                     } else {
                         NONE
@@ -14581,12 +24919,14 @@ extend<const B: usize> Prover<B> {
                 subs.push(sb);
             } else if t.kind == ir::TM_ASSERT {
                 let c = self.operand(cb, cm, &mut sb.state, t.a, all);
+                self.take_rd(&mut sb.conds);
                 sb.conds.push(c);
                 sb.blk = t.t0;
                 subs.push(sb);
             } else if t.kind == ir::TM_SWITCH {
                 edges.clear();
                 self.switch_edges(cb, cm, &mut sb.state, &t, all, &mut edges);
+                self.take_rd(&mut sb.conds);
                 // An edge whose condition the path refutes is never taken (a short-circuit's repeated
                 // test of one value): no leaf. Each edge but the last takes a copy of the sub-path.
                 let mut live: usize = 0;
@@ -14616,6 +24956,7 @@ extend<const B: usize> Prover<B> {
                 for j in n1..full.len() {
                     sb.conds.push(full[j]);
                 }
+                self.take_rd(&mut sb.conds);
                 sb.blk = t.t0;
                 subs.push(sb);
             }
@@ -14672,15 +25013,42 @@ extend<const B: usize> Prover<B> {
         if r == NONE && t.dests_len == 1 {
             r = self.soft_op(cb, cm, state, t, all);
         }
+        if r == NONE && t.dests_len == 1 {
+            r = self.unal_read(cb, cm, state, pc, t, all);
+        }
+        let back = self.links_of(cb, state, t, all);
         if r == NONE {
             let id = self.call_seq + 1;
             r = self.call_value(cb, cm, state, t, all);
             if self.call_outs_id != id {
                 self.call_outs.clear();
+                self.call_wrote = true;
+                self.call_via = DefId { module: 0, node: NODE_NONE };
             }
-            self.chain_ensures(cb, cm, state, t, r, all, sp);
+            let vb = self.call_via_binds.clone();
+            self.chain_ensures(cb, cm, state, t, r, all, sp, self.call_via, &vb);
             self.write_outs(cb, cm, state, t, all);
+            // In a definition's walk a `[]mut` argument of a call that may write lets it write elements the
+            // walk cannot name (the definition states nothing), and a `*mut` one memory (a new epoch). A
+            // callee whose footprint is empty (`foot_of`) writes none.
+            if self.def_walk && self.call_wrote && self.may_write(cb, t) {
+                for j in 0..t.args_len {
+                    let op = *cb.operands.at(cb.oper_pool[(t.args_start + j) as usize] as usize);
+                    let mv = if op.kind == ir::OP_CONST || op.ty == TYPE_NONE {
+                        0u8
+                    } else {
+                        self.mut_view_ty(cm, op.ty)
+                    };
+                    if mv == 1 {
+                        self.def_bad = true;
+                    } else if mv == 2 {
+                        let n = state.len() - 1;
+                        state.set(n, self.tm.var(W_OTHER, false));
+                    }
+                }
+            }
         }
+        self.give_back(cb, state, &back, all);
         if t.dests_len == 1 {
             self.write_place(cb, cm, state, cb.dest_pool[t.dests_start as usize], r, all);
         } else {
@@ -14738,10 +25106,14 @@ extend<const B: usize> Prover<B> {
         r: u32,
         all: bool,
         sp: tok::Span,
+        via: DefId,
+        via_binds: &Vector<u64>,
     ) {
-        let d = self.contract_of(t.callee);
-        if r == NONE || d.node == NODE_NONE || self.is_ghost(t.callee) || !self.has_clause(d, CT_ENSURES) || self.chain_depth > 4 || !self.ends(
-            t.callee,
+        // A call `call_value` dispatched to a conformance (`via`): that conformance's clauses.
+        let callee = pick(via.node != NODE_NONE, via, t.callee);
+        let d = self.contract_of(callee);
+        if r == NONE || d.node == NODE_NONE || self.is_ghost(callee) || !self.has_clause(d, CT_ENSURES) || self.chain_depth > 4 || !self.ends(
+            callee,
             0,
         ) {
             return;
@@ -14771,7 +25143,14 @@ extend<const B: usize> Prover<B> {
             frame.set(0, r);
         }
         let mut binds = Vector::<u64>::new();
-        self.contract_binds(cb, cm, t, d, &mut binds);
+        if via.node != NODE_NONE {
+            binds.extend_copy(via_binds);
+        } else {
+            self.contract_binds(cb, cm, t, d, &mut binds);
+        }
+        // The outer unfolding's type arguments after the call's own: a type argument that names one of its
+        // parameters (`seq_equiv::<(K, V)>` in a generic `equiv`) reads that parameter's argument.
+        binds.extend_copy(&self.subst);
         let outer = replace(&mut self.subst, binds);
         // The references the arguments hold read the memory the chain reads: the caller's at a call's
         // clauses (`self.mem`), else the chain's own state.
@@ -14803,6 +25182,31 @@ extend<const B: usize> Prover<B> {
         self.chain_ovf = co;
         self.mem = om;
         self.subst = outer;
+    }
+
+    // Whether `d` is a law its model meets, as it meets the operations (`wide_op`, `soft_op`): of the order
+    // of a wide integer (`UInt<N>`, `Int<N>`: a lemma `less_*` of an `extend` in std's `int` module), the
+    // integers of its width; of the equivalence, order or hash of a soft float (`Float<E, F, FAMILY>`: a
+    // lemma `equiv_*`, `less_*` or `hash_equiv` of an `extend` in std's `float` module), its encodings'
+    // total order.
+    fn wide_law(self: &Self, d: DefId) bool {
+        let wide = self.wuint.node != NODE_NONE && (d.module == self.wuint.mid || d.module == self.wint.mid);
+        let soft = self.wflt.node != NODE_NONE && d.module == self.wflt.mid;
+        if d.node == NODE_NONE || (d.node & NODE_BODY) != 0 || !wide && !soft || !self.pkg().modules.at(
+            d.module as usize,
+        ).has_ast {
+            return false;
+        }
+        let a = self.ast_of(d.module);
+        if a.at_const(d.node).kind != NodeKind::NODE_FUNCTION || !a.ext(d.node).function.is_lemma() {
+            return false;
+        }
+        let c = a.container_of(d.node);
+        if c == NODE_NONE || a.at_const(c).kind != NodeKind::NODE_EXTEND {
+            return false;
+        }
+        let name = self.text(d.module, a.at_const(a.ext_name(d.node)).span);
+        return name.starts_with("less_") || soft && (name.starts_with("equiv_") || name == "hash_equiv");
     }
 
     // Callee `d` as an operation of a wide integer (`UInt<N>`, `Int<N>`; std's conformances in its
@@ -17054,6 +27458,7 @@ extend<const B: usize> Prover<B> {
         // In a contract chain and in ghost code a `&mut` argument is the value it refers to: the call defines
         // that value after it too (`call_outs`). Index << 32 | the referent's type.
         let mut muts = Vector::<u64>::new();
+        let mut gen_arg = false;
         for j in t.args_start..t.args_start + t.args_len {
             let oid = cb.oper_pool[j as usize];
             if (all || self.ghost_blk) && !ghost {
@@ -17078,7 +27483,13 @@ extend<const B: usize> Prover<B> {
                     continue;
                 }
             }
-            if !all && !ghost && self.autoref(cb, cm, t, j - t.args_start) && !self.shared_read(cb, t, j - t.args_start) {
+            // A borrow the callee keeps may be written through later, but ghost code and a function that reads
+            // only (`reads_only`) write nothing.
+            if !all && !ghost && !self.in_ghost && self.autoref(cb, cm, t, j - t.args_start) && !self.shared_read(
+                cb,
+                t,
+                j - t.args_start,
+            ) && !self.reads_only(t.callee, 0) {
                 return self.tm.var(w, sg);
             }
             let x0 = self.operand(cb, cm, state, oid, all);
@@ -17090,7 +27501,12 @@ extend<const B: usize> Prover<B> {
             // a borrow of the place gives (`implicit_ref`).
             let xo = self.tm.at(x0).op;
             let lent_shared = (xo == T_MREF || xo == T_PREF) && self.shared_param(t, j - t.args_start);
-            let x = if (ghost || lent_shared) && oty != TYPE_NONE && ot.kind == TypeKind::TYPE_REFERENCE && xo != T_REF {
+            // So is a shared reference a function that reads only is passed (`reads_only`).
+            let ro_shared = !ghost && ot.kind == TypeKind::TYPE_REFERENCE && ot.qualifier != TypeQualifier::TYPE_QUAL_MUT as u8 && self.reads_only(
+                t.callee,
+                0,
+            );
+            let x = if (ghost || lent_shared || ro_shared) && oty != TYPE_NONE && ot.kind == TypeKind::TYPE_REFERENCE && xo != T_REF {
                 let v = self.deref(state, x0, cm, ot.as_data.elem);
                 self.tm.unary(T_REF, v, W_OTHER, false)
             } else {
@@ -17118,13 +27534,114 @@ extend<const B: usize> Prover<B> {
             let raw = ot.kind == TypeKind::TYPE_POINTER || ot.kind == TypeKind::TYPE_FUNCTION || xr == self.null_ptr() || self.fn_items.contains_key(
                 &xr,
             );
-            if xt.w == W_OTHER && xt.op != T_REF && xt.op != T_VIEW && !self.frozen(cm, oty) && !(ghost && raw) {
+            // A spec function's argument of a type parameter's type (`holds_no_borrow`) holds no borrow of
+            // this body: only memory changes what it reaches, so the call is keyed on the epoch (`gen_arg`).
+            let gen_ok = ghost && xt.w == W_OTHER && xt.op != T_REF && xt.op != T_VIEW && self.holds_no_borrow(cm, oty);
+            // A value the walk read from memory whose members are raw pointers or `holds_no_borrow` values:
+            // the read's value (a callee that reads memory is keyed on the epoch: `reads_raw`).
+            let read_ok = ghost && !gen_ok && (xt.op == T_LOAD || xt.op == T_SEL) && self.spec_arg_value(cm, oty);
+            if xt.w == W_OTHER && xt.op != T_REF && xt.op != T_VIEW && !self.frozen(cm, oty) && !(raw && (ghost || self.ghost_blk || self.def_walk)) && !gen_ok && !read_ok && !(ghost && self.ghost_arg(
+                cm,
+                oty,
+            )) {
                 return self.tm.var(w, sg);
             }
+            // A spec function whose type parameters have no bounds calls no method of them: what it reaches of
+            // such a value is the value itself, which no memory changes.
+            gen_arg = gen_arg || gen_ok && !self.frozen(cm, oty) && !self.bounds_free(t.callee);
             xs.push(xr);
         }
         if xs.len() == 1 && self.tm.is_int(xs[0]) && self.is_from_addr(t.callee) {
             return self.ptr_at(xs[0]);
+        }
+        // `clone_keeps(a, b)`: `T::equiv(b, a)` and `T::equiv(a, b)` (the laws make them one) where `T` has `Eq`
+        // (`is_eq`) and holds no cell; true where `T` names no parameter (it has neither at any instance), and
+        // for the type of the `Clone` conformance whose first walk this is (`clone_self`: its second walk proves
+        // the instances with both, `clone_eq_params`). Elsewhere the call stays a term: an instance may have
+        // both. A clone that writes a cell another member shares could change that member after its own clone.
+        let keeps = xs.len() == 2 && t.targs_len == 1 && t.callee.module == self.wckeep.mid && t.callee.node == self.wckeep.node;
+        if keeps {
+            let (m2, t2) = self.resolve(cm, cb.targ_pool[t.targs_start as usize]);
+            let law = self.is_eq(m2, t2, 0) && self.cell_free_of(m2, t2, NODE_NONE);
+            if !law {
+                // In the walks of a `Clone` conformance's law (`clone_self`): its type's law where no instance has
+                // `Eq` and no cell (the second walk proves the others). In its body's loop invariants, but in that
+                // second walk: the law at its parameters (an instance where they have neither covers them). A
+                // callee's clauses, and the body's other clauses, keep the term: no fact for a caller rests on it.
+                let own = self.clone_self != 0 && self.type_key(m2, t2, 0) == self.clone_self || self.eq_assumed.len() == 0 && self.site_kind == CT_INVARIANT && cb as *const ir::CoreBody == self.b && self.clone_target(
+                    unsafe (*self.b).owner,
+                ) != TYPE_NONE;
+                if !self.names_param(m2, t2, 0) || own {
+                    return self.tm.boolean(true);
+                }
+                // A term of the values the references reach, whatever a reference's form: `self` of a call of
+                // `clone` before the call (`clone_pre`). A call that writes `*self` writes a cell, and where `T`
+                // holds one the law holds of any values.
+                let mut rs = Vector::<u32>::new();
+                let mut pre = state.clone();
+                if self.clone_pre != NONE {
+                    pre.set(pre.len() - 1, self.clone_pre);
+                }
+                for j in 0usize..2 {
+                    let x = self.tm.at(xs[j]);
+                    let v = if x.op == T_REF {
+                        x.a
+                    } else {
+                        self.deref(pick(j == 0, &pre, state), xs[j], m2, t2)
+                    };
+                    rs.push(self.tm.unary(T_REF, v, W_OTHER, false));
+                }
+                let k = skey_mix(
+                    skey_mix(0, self.wckeep.mid as u64 << 32 | self.wckeep.node as u64),
+                    self.type_key(m2, t2, 0),
+                );
+                return self.tm.call(k, &rs, W_BOOL, false);
+            }
+            let (v0, v1) = self.deref_pair(state, xs[0], xs[1], m2, t2);
+            let ba = self.equiv_term(m2, t2, v1, v0);
+            let ab = self.equiv_term(m2, t2, v0, v1);
+            return self.tm.and(ba, ab);
+        }
+        // The derived equivalence of two built-in values (`reflect_equiv`): their identity (a float's is
+        // its encoding's).
+        if xs.len() == 2 && t.targs_len == 1 && t.callee.module == self.wrequiv.mid && t.callee.node == self.wrequiv.node {
+            let (m2, t2) = self.resolve(cm, cb.targ_pool[t.targs_start as usize]);
+            let (ew, _esg) = self.ty_of(m2, t2);
+            let (v0, v1) = self.deref_pair(state, xs[0], xs[1], m2, t2);
+            // So of a wide integer and a soft float, integers of the model (`ty_of`).
+            if (self.ast_of(m2).type_at(t2).kind == TypeKind::TYPE_BUILTIN || self.ast_of(m2).type_at(t2).kind == TypeKind::TYPE_INSTANCE) && ew != W_OTHER {
+                return self.tm.cmp(T_EQ, v0, v1);
+            }
+            // Of a struct of such members: each member's identity (`fields_equiv`).
+            let f = self.fields_equiv(m2, t2, v0, v1, 0);
+            if f != NONE {
+                return f;
+            }
+        }
+        // The derived order of two built-in integers, `bool`s or `char`s (`reflect_less`): their own; so of
+        // two wide integers, integers of the model (`wide_bits`).
+        if xs.len() == 2 && t.targs_len == 1 && t.callee.module == self.wrless.mid && t.callee.node == self.wrless.node {
+            let (m2, t2) = self.resolve(cm, cb.targ_pool[t.targs_start as usize]);
+            let ry = *self.ast_of(m2).type_at(t2);
+            let bt = if ry.kind == TypeKind::TYPE_BUILTIN && !ry.has_pat() {
+                unsafe ry.as_data.builtin
+            } else {
+                BuiltinType::BT_VOID
+            };
+            let wide = self.wide_bits(m2, t2).0 != 0;
+            let (v0, v1) = self.deref_pair(state, xs[0], xs[1], m2, t2);
+            if wide || bt == BuiltinType::BT_BOOL || bt == BuiltinType::BT_CHAR || bt as u32 >= BuiltinType::BT_I8 as u32 && bt as u32 <= BuiltinType::BT_USIZE as u32 {
+                if bt == BuiltinType::BT_BOOL {
+                    let na = self.tm.not(v0);
+                    return self.tm.and(na, v1);
+                }
+                return self.tm.cmp(T_LT, v0, v1);
+            }
+            // Of a struct of such members: lexicographic (`fields_less`).
+            let f = self.fields_less(m2, t2, v0, v1);
+            if f != NONE {
+                return f;
+            }
         }
         // An entry's precondition of its argument (`pre_of`), or of any (`pre_any`: of an unknown one).
         if xs.len() == 2 && self.is_pre(t.callee, 0) {
@@ -17208,7 +27725,15 @@ extend<const B: usize> Prover<B> {
         // Inside a generic spec function's unfolding a type argument is the caller's type (`subst`);
         // one that still names a type parameter has no meaning of its own: the call is unknown.
         let mut key = skey_mix(0, t.callee.module as u64 << 32 | t.callee.node as u64);
-        for j in 0..t.targs_len {
+        // An interface's member with no parameters of its own, through a type (`Vec::<T, R>::equiv`): its type
+        // arguments are that type's, which keys the call below (`t.recv`), so it is one value with `Self::equiv`
+        // at that type.
+        let ka = self.ast_of(t.callee.module);
+        let kc = ka.container_of(t.callee.node);
+        let iface_member = kc != NODE_NONE && ka.at_const(kc).kind == NodeKind::NODE_INTERFACE;
+        let has_body = ka.ext(t.callee.node).function.body != NODE_NONE;
+        let recv_keyed = t.recv != TYPE_NONE && iface_member && ka.ext(t.callee.node).function.generics.len == 0;
+        for j in 0..pick(recv_keyed, 0u32, t.targs_len) {
             let t0 = cb.targ_pool[(t.targs_start + j) as usize];
             let (m2, t2) = self.resolve(cm, t0);
             if self.subst.len() != 0 && !self.bound_generic(cm, t0) && self.mentions_generic(m2, t2, 0) {
@@ -17221,9 +27746,60 @@ extend<const B: usize> Prover<B> {
         let mut callee = t.callee;
         let mut cbinds = Vector::<u64>::new();
         let mut via = false;
-        let ca = self.ast_of(t.callee.module);
-        let cc = ca.container_of(t.callee.node);
-        let iface_member = cc != NODE_NONE && ca.at_const(cc).kind == NodeKind::NODE_INTERFACE;
+        // A spec function of the interface at a type parameter (`T::rel(a, b)`, `a.rel(b)` of an `a: &T`), also
+        // the walked function's own: a
+        // conformance may define it, so its default body is not its meaning, but in the interface's own
+        // default bodies, at their `Self` (`own_iface`). Keyed on the parameter.
+        let mut own_default = false;
+        let mut at_param = false;
+        if iface_member && ghost {
+            let (m2, t2) = if t.recv != TYPE_NONE {
+                self.resolve(cm, t.recv)
+            } else if t.args_len >= 1 {
+                let oty = cb.operands.at(cb.oper_pool[t.args_start as usize] as usize).ty;
+                let (m1, t1) = self.resolve(cm, oty);
+                let y1 = *self.ast_of(m1).type_at(t1);
+                if y1.kind == TypeKind::TYPE_REFERENCE {
+                    self.resolve(m1, y1.as_data.elem)
+                } else {
+                    (m1, t1)
+                }
+            } else {
+                (0 as ModuleId, TYPE_NONE)
+            };
+            if t2 != TYPE_NONE && self.ast_of(m2).type_at(t2).kind == TypeKind::TYPE_GENERIC {
+                let y2 = *self.ast_of(m2).type_at(t2);
+                // A default body of an interface reads `Self`'s members as their defaults, its
+                // superinterfaces' too (`Hash::hash_equiv` reads `Eq::equiv`): a conformance that inherits
+                // the body proves it again with its own (`refine_all`).
+                own_default = y2.kind == TypeKind::TYPE_GENERIC && self.own_iface == (y2.module as u64 << 32 | y2.as_data.decl as u64) && self.iface_within(
+                    self.own_iface,
+                    t.callee.module as u64 << 32 | kc as u64,
+                    0,
+                ) && has_body;
+                at_param = !own_default;
+                if t.recv == TYPE_NONE {
+                    key = skey_mix(key, self.type_key(m2, t2, 0));
+                }
+                if own_default {
+                    cbinds.push(t.callee.module as u64 << 32 | kc as u64);
+                    cbinds.push(m2 as u64 << 32 | t2 as u64);
+                }
+            } else if t.recv == TYPE_NONE && t2 != TYPE_NONE && (!self.mentions_generic(m2, t2, 0) || self.conf_unique(
+                t.callee,
+                m2,
+                t2,
+            )) {
+                // A method call on a value of a type that names no parameter (`old(*self).after(b)` where
+                // `Self` is bound): that type's conformance defines it, as through the type (`t.recv`).
+                key = skey_mix(key, self.type_key(m2, t2, 0));
+                let d2 = self.try_spec_conf(t.callee, m2, t2, true, &mut cbinds);
+                if d2.node != NODE_NONE {
+                    callee = d2;
+                    via = true;
+                }
+            }
+        }
         // A method of the interface on a value (`a - b` of a `T: Scalar`): its conformance at the receiver's
         // type, in ghost code.
         if t.recv == TYPE_NONE && iface_member && gb && !ghost && t.args_len >= 1 {
@@ -17236,13 +27812,11 @@ extend<const B: usize> Prover<B> {
                 (m1, t1)
             };
             if !self.mentions_generic(m2, t2, 0) {
-                let d2 = self.spec_conf(t.callee, m2, t2, &mut cbinds);
-                if d2.node != NODE_NONE && self.is_const_fn(d2) && self.ends_k(d2, 0, true) {
+                let d2 = self.try_spec_conf(t.callee, m2, t2, false, &mut cbinds);
+                if d2.node != NODE_NONE {
                     key = skey_mix(key, self.type_key(m2, t2, 0));
                     callee = d2;
                     via = true;
-                } else {
-                    cbinds.clear();
                 }
             }
             if !via && !self.is_const_fn(t.callee) {
@@ -17255,13 +27829,11 @@ extend<const B: usize> Prover<B> {
                 return self.tm.var(w, sg);
             }
             key = skey_mix(key, self.type_key(m2, t2, 0));
-            if (ghost || gb) && !self.mentions_generic(m2, t2, 0) {
-                let d2 = self.spec_conf(t.callee, m2, t2, &mut cbinds);
-                if d2.node != NODE_NONE && (ghost || self.is_const_fn(d2) && self.ends_k(d2, 0, true)) {
+            if (ghost || gb) && (!self.mentions_generic(m2, t2, 0) || self.conf_unique(t.callee, m2, t2)) {
+                let d2 = self.try_spec_conf(t.callee, m2, t2, ghost, &mut cbinds);
+                if d2.node != NODE_NONE {
                     callee = d2;
                     via = true;
-                } else {
-                    cbinds.clear();
                 }
             }
             if !ghost && !via && !self.is_const_fn(t.callee) {
@@ -17270,12 +27842,12 @@ extend<const B: usize> Prover<B> {
         }
         // A `const fn` that ends, over constants and types that name no parameter, is the value its body
         // computes, as a spec function's call over constants is (`S::<u32>::cap_max()`).
-        let mut lit0 = true;
+        let mut lit = true;
         for j in 0..xs.len() {
             let op = self.tm.at(xs[j]).op;
-            lit0 = lit0 && (op == T_INT || op == T_BOOL);
+            lit = lit && (op == T_INT || op == T_BOOL);
         }
-        let mut closed = lit0 && !ghost && self.is_const_fn(t.callee);
+        let mut closed = lit && !ghost && self.is_const_fn(t.callee);
         for j in 0..t.targs_len {
             let (m2, t2) = self.resolve(cm, cb.targ_pool[(t.targs_start + j) as usize]);
             closed = closed && !self.mentions_generic(m2, t2, 0);
@@ -17283,19 +27855,42 @@ extend<const B: usize> Prover<B> {
         closed = closed && self.ends(t.callee, 0);
         // In ghost code (a spec function's or a lemma's body and clauses, a ghost block) a `const fn` that
         // ends is its body over any arguments, as a spec function is.
-        let unf = !ghost && !closed && gb && self.is_const_fn(t.callee) && self.ends_k(t.callee, 0, true);
+        // A function that reads only and has no `ensures` (which states it) is its body in this state: in a
+        // definition or a clause, as in ghost code, and in code where its result holds no reference or pointer
+        // (a definition reads a reference it makes as the value then, `rvalue`).
+        let in_def = all || self.chain_depth > 0;
+        let rt0 = *self.ast_of(cm).type_at(rty);
+        let ro = !gb && !ghost && t.dests_len == 1 && !self.has_clause(t.callee, CT_ENSURES) && self.reads_only(
+            t.callee,
+            0,
+        );
+        // In code, a pointer or a reference such a call returns is its definition's in this memory epoch only
+        // (`ro_ref`).
+        let ro_ptr = ro && !in_def && !self.holds_no_ref(cm, rty, 0) && (rt0.kind == TypeKind::TYPE_POINTER || rt0.kind == TypeKind::TYPE_REFERENCE);
+        let unf = !ghost && !closed && (gb || ro && (in_def || ro_ptr || self.holds_no_ref(cm, rty, 0))) && self.is_const_fn(
+            t.callee,
+        ) && self.ends_k(t.callee, 0, true);
         let mut binds = Vector::<u64>::new();
-        let bound = if via {
+        let vbinds = if via {
+            cbinds.clone()
+        } else {
+            Vector::<u64>::new()
+        };
+        let bound = if via || own_default {
             binds = cbinds;
             true
         } else {
-            (ghost || closed || unf) && !(iface_member && t.recv != TYPE_NONE) && self.call_binds(cb, cm, t, &mut binds)
+            (ghost || closed || unf) && !(iface_member && t.recv != TYPE_NONE) && !at_param && self.call_binds(
+                cb,
+                cm,
+                t,
+                &mut binds,
+            )
         };
         // A spec function's reference result refers to a value that is a function of the arguments.
-        let rt = *self.ast_of(cm).type_at(rty);
-        let by_ref = ghost && rty != TYPE_NONE && rt.kind == TypeKind::TYPE_REFERENCE;
+        let by_ref = ghost && rty != TYPE_NONE && rt0.kind == TypeKind::TYPE_REFERENCE;
         let (vw, vsg) = if by_ref {
-            self.ty_of(cm, rt.as_data.elem)
+            self.ty_of(cm, rt0.as_data.elem)
         } else {
             (w, sg)
         };
@@ -17309,27 +27904,58 @@ extend<const B: usize> Prover<B> {
             let (m2, t2) = self.resolve(cm, t.recv);
             self.alloc_key(m2, t2)
         } else {
-            let ca2 = self.ast_of(t.callee.module);
-            let e = ca2.container_of(t.callee.node);
-            self.alloc_key(t.callee.module, ca2.type_of(ca2.ext(e).extend_def.target_type))
+            let ka2 = self.ast_of(t.callee.module);
+            self.alloc_key(t.callee.module, ka2.type_of(ka2.ext(kc).extend_def.target_type))
         };
         let vkey = self.mentions_owns(callee);
         let key0 = key;
         if vkey {
             key = skey_mix(key, OV_KEY | self.ov as u64);
         }
+        let ep_keyed = self.reads_raw(callee) || gen_arg;
+        if ep_keyed {
+            key = skey_mix(key, EP_KEY | state[state.len() - 1] as u64);
+        }
+        if key != key0 && !self.key_base.contains_key(&key) {
+            self.key_base.insert(key, key0);
+        }
+        if ep_keyed {
+            self.ep_fn.insert(key, true);
+        }
         let r = self.tm.call(key, &xs, vw, vsg);
-
-        // A call over constants unfolds again, to UNFOLD_MAX deep: `pow2(3) == 8` is computed.
-        let mut lit = true;
-        for j in 0..xs.len() {
-            let op = self.tm.at(xs[j]).op;
-            lit = lit && (op == T_INT || op == T_BOOL);
+        if vkey {
+            self.owns_call.insert(r, true);
+        }
+        if xs.len() == 2 && self.iface_method(t.callee, &self.weq) == "equiv" {
+            self.eqv.insert(r, true);
+        }
+        // `T::equiv(&a, &b)`: true where `a == b` (`equiv_refl`); at a type parameter whose values have one
+        // encoding each (`uenc`), `a == b`.
+        if xs.len() == 2 && t.recv != TYPE_NONE && !self.refl_of.contains_key(&r) && self.is_eq_equiv(t.callee) {
+            self.refl_of.insert(r, true);
+            let (m2, t2) = self.resolve(cm, t.recv);
+            let (v0, v1) = self.deref_pair(state, xs[0], xs[1], m2, t2);
+            let (pa, pb) = self.load_pair(v0, v1);
+            if pa != NONE {
+                let e = self.tm.cmp(T_EQ, pa, pb);
+                let f = self.imp(e, r);
+                self.anchor(r, f);
+            }
+            if self.param_ty(m2, t2) && !self.seld.contains_key(&r) {
+                self.seld.insert(r, true);
+                let u = self.uenc(m2, t2);
+                self.ueq_fact(r, u, v0, v1);
+            }
         }
 
+        // A call over constants unfolds again, to UNFOLD_MAX deep: `pow2(3) == 8` is computed.
         let ck = callee.module as u64 << 32 | callee.node as u64;
         let nested = self.unfold < NEST_MAX && !self.unfolding.contains(&ck);
-        let unfolds = (self.unfold == 0 || lit && self.unfold < UNFOLD_MAX || nested) && bound;
+        // An `@opaque` spec function is its body only in the proof of a lemma whose clauses call it.
+        let hidden = self.ast_of(callee.module).attr_of(callee.node, AttrKind::ATTR_OPAQUE) != null && !self.reveal.contains(
+            &(callee.module as u64 << 32 | callee.node as u64),
+        );
+        let unfolds = (self.unfold == 0 || lit && self.unfold < UNFOLD_MAX || nested) && bound && !hidden;
         // The value each `&mut` argument refers to after the call: a function of the arguments, which the
         // body defines as it defines the result.
         let mut outs = Vector::<u64>::with_capacity(muts.len());
@@ -17339,12 +27965,46 @@ extend<const B: usize> Prover<B> {
             let (ow, osg) = self.ty_of(cm, (muts[q] & 0xFFFFFFFFu64) as TypeId);
             ovals.push(self.tm.call(skey_mix(key, OUT_KEY | j as u64), &xs, ow, osg));
         }
+        let lw = replace(&mut self.last_wrote, false);
+        let lk = replace(&mut self.last_walked, false);
+        // An epoch-keyed call's definition collects the loads it reads (`ep_frame`), each under the path
+        // condition of this call too in an outer definition's footprint.
+        let fp0 = self.fp_buf.len();
+        let col0 = self.fp_col;
+        let gout = if col0 {
+            self.fp_guard()
+        } else {
+            NONE
+        };
+        let bad0 = replace(&mut self.fp_bad, false);
+        let fep0 = self.fp_ep;
+        let fresh = ep_keyed && !self.defined.contains_key(&r);
+        let q0 = self.qclo.len();
+        if ep_keyed {
+            self.fp_col = true;
+            self.fp_ep = state[state.len() - 1];
+        }
+        let binds_fp = if hidden {
+            binds.clone()
+        } else {
+            Vector::<u64>::new()
+        };
         if unfolds {
-            let outer = replace(&mut self.subst, binds);
+            // The outer unfolding's type arguments after the call's own: a type argument that names one of
+            // its parameters (`seq_equiv::<(K, V)>` in a generic `equiv`) reads that parameter's argument.
+            let mut nb = binds;
+            nb.extend_copy(&self.subst);
+            let outer = replace(&mut self.subst, nb);
             self.unfolding.push(ck);
             let eu = replace(&mut self.eq_unf, self.eq_unf || eq_op);
             let cd = replace(&mut self.closed_def, closed && !ghost);
             self.define(r, callee, &xs, state, by_ref);
+            if self.unfold == 0 {
+                self.call_dom = (switch self.def_dom.get(&r) {
+                    Some(x) => *x,
+                    None => NONE,
+                });
+            }
             for q in 0..muts.len() {
                 self.out_param = (muts[q] >> 32) as u32;
                 self.define(ovals[q], callee, &xs, state, false);
@@ -17353,6 +28013,59 @@ extend<const B: usize> Prover<B> {
             self.eq_unf = eu;
             let _ = self.unfolding.pop();
             self.subst = outer;
+        }
+        // An `@opaque` call's loads, from a walk of its body on a term of its own that nothing else names:
+        // its frame (`ep_frame`) without its value.
+        let mut fpd = false;
+        if hidden && ep_keyed && fresh && bound && !gen_arg && muts.len() == 0 && (self.unfold == 0 || nested) && self.kept(
+            callee,
+        ) != null {
+            let dummy = self.tm.call(skey_mix(key, FP_KEY), &xs, w, sg);
+            let outer = replace(&mut self.subst, binds_fp);
+            self.unfolding.push(ck);
+            let qt = replace(&mut self.quiet, true);
+            self.define(dummy, callee, &xs, state, by_ref);
+            self.quiet = qt;
+            let _ = self.unfolding.pop();
+            self.subst = outer;
+            fpd = self.defined.contains_key(&dummy);
+        }
+        if ep_keyed {
+            if fresh && (unfolds && self.defined.contains_key(&r) || fpd) && !gen_arg && !self.fp_bad && self.qclo.len() == q0 && self.kept(
+                callee,
+            ) != null {
+                let mut fp = Vector::<u64>::with_capacity(self.fp_buf.len() - fp0);
+                for j in fp0..self.fp_buf.len() {
+                    fp.push(self.fp_buf[j]);
+                }
+                self.fp_of.insert(r, fp);
+            } else if !fresh && self.fp_of.contains_key(&r) {
+                let fp = self.fp_of.get(&r).unwrap().clone();
+                self.fp_buf.extend_copy(&fp);
+            } else {
+                self.fp_bad = true;
+            }
+        }
+        let bad_in = self.fp_bad;
+        self.fp_col = col0;
+        self.fp_ep = fep0;
+        self.fp_bad = bad0 || col0 && bad_in;
+        if !col0 {
+            self.fp_buf.truncate(fp0);
+        } else if !self.tm.is_true(gout) {
+            let mut j = fp0;
+            while j < self.fp_buf.len() {
+                let g = self.tm.and(gout, self.fp_buf[j + 4] as u32);
+                self.fp_buf.set(j + 4, g);
+                j += 5;
+            }
+        }
+        if ep_keyed && !gen_arg && !by_ref && muts.len() == 0 && self.fp_of.contains_key(&r) {
+            let k = ep_key(key, &xs);
+            if !self.ep_seen.contains_key(&k) {
+                self.ep_seen.insert(k, r);
+                self.ep_frame(r, key0, vkey, &xs, vw, vsg, state[state.len() - 1]);
+            }
         }
         for q in 0..muts.len() {
             let o = ovals[q];
@@ -17365,22 +28078,44 @@ extend<const B: usize> Prover<B> {
         }
         self.call_outs = outs;
         self.call_outs_id = id;
+        self.call_via = pick(via, callee, DefId { module: 0, node: NODE_NONE });
+        self.call_via_binds = vbinds;
+        // A definition walked before (`defined`) wrote nothing it could name again: only a call unfolded
+        // here that wrote counts, and a call that is not unfolded may write, but a spec function's or a
+        // lemma's, which writes nothing.
+        self.call_wrote = !ghost && (!unfolds || self.last_wrote || !self.last_walked);
+        self.last_wrote = lw;
+        self.last_walked = lk;
         // The same call in an earlier version implies it where no block it holds was taken (`ov_frame`).
         if vkey && vw == W_BOOL && !by_ref {
             let mut ak: u64 = 0;
             for j in 0..xs.len() {
                 ak = skey_mix(ak, xs[j]);
             }
+            // A call that reads memory: its earlier versions in the same epoch (`ep_frame` links epochs).
+            if ep_keyed {
+                ak = skey_mix(ak, EP_KEY | state[state.len() - 1] as u64);
+            }
             self.ov_frame(key0, ak, r);
         }
         if !by_ref {
             let val = if let Some(v) = self.exact.get(&r) {
                 *v
+            } else if ro_ptr && self.ret_ref.contains_key(&r) {
+                // In code the call returned: the reference its one returning path gives.
+                *self.ret_ref.get(&r).unwrap()
             } else {
                 // A small aggregate result is the aggregate of its members (`eta`): two equal ones are one
                 // term to the closure.
                 self.eta(cm, rty, r, 0)
             };
+            if ro_ptr {
+                let v = self.tm.var(w, sg);
+                if self.tm.at(val).op == T_REF {
+                    self.ro_ref.insert(v, val as u64 << 32 | state[state.len() - 1] as u64);
+                }
+                return v;
+            }
             if owns_atom {
                 let h = self.held_atom(hk, xs[0], xs[1], xs[2]);
                 // A block the definition gives another allocator (a pool's pass-through `A::owns`) has that
@@ -17391,20 +28126,61 @@ extend<const B: usize> Prover<B> {
                 if d != NONE {
                     self.held_g(d, self.ov, &mut hg);
                 }
-                if hg.len() != 0 && !self.held_alt.contains_key(&h) {
-                    self.held_alt.insert(h, Vector::<u32>::new());
-                }
-                for j in 0..hg.len() {
-                    let hi = (hg[j] >> 32) as u32;
-                    hc = self.tm.or(hi, hc);
+                if hg.len() != 0 {
+                    if !self.held_alt.contains_key(&h) {
+                        self.held_alt.insert(h, Vector::<u32>::new());
+                    }
+                    for j in 0..hg.len() {
+                        hc = self.tm.or((hg[j] >> 32) as u32, hc);
+                    }
                     let alts = self.held_alt.get_mut(&h).unwrap();
-                    push_uniq(alts, hi);
+                    for j in 0..hg.len() {
+                        push_uniq(alts, (hg[j] >> 32) as u32);
+                    }
                 }
                 return self.tm.and(val, hc);
             }
             return val;
         }
         return self.tm.unary(T_REF, r, W_OTHER, false);
+    }
+
+    fn deref_pair(self: &mut Self, state: &Vector<u32>, a: u32, b: u32, m: ModuleId, ty: TypeId) (u32, u32) {
+        let xa = self.tm.at(a);
+        let va = if xa.op == T_REF {
+            xa.a
+        } else {
+            self.deref(state, a, m, ty)
+        };
+        let xb = self.tm.at(b);
+        let vb = if xb.op == T_REF {
+            xb.a
+        } else {
+            self.deref(state, b, m, ty)
+        };
+        return va, vb;
+    }
+
+    fn try_spec_conf(self: &mut Self, d: DefId, m2: ModuleId, t2: TypeId, ghost: bool, cbinds: &mut Vector<u64>) DefId {
+        let d2 = self.spec_conf(d, m2, t2, cbinds);
+        if d2.node != NODE_NONE && (ghost || self.is_const_fn(d2) && self.ends_k(d2, 0, true)) {
+            return d2;
+        }
+        cbinds.clear();
+        return DefId { module: 0, node: NODE_NONE };
+    }
+
+    // Whether place `p` of body `cb` ends in a ghost field (`Ast::is_ghost_field`).
+    fn ghost_field_place(self: &Self, cb: &ir::CoreBody, p: &ir::Place) bool {
+        if p.proj_len == 0 {
+            return false;
+        }
+        let pj = *cb.projections.at((p.proj_start + p.proj_len - 1) as usize);
+        if pj.kind != ir::PJ_FIELD || pj.sub == NODE_NONE {
+            return false;
+        }
+        let (dm, dn) = self.decl_of(cb.module, self.proj_base_ty(cb, p, p.proj_len - 1));
+        return dn != NODE_NONE && self.pkg().modules.at(dm as usize).has_ast && self.ast_of(dm).is_ghost_field(pj.sub);
     }
 
     // Whether chain `s` of body `cb` only computes its condition: no drop, no call of a function that
@@ -17431,8 +28207,8 @@ extend<const B: usize> Prover<B> {
                 }
                 let p = *cb.places.at(st.place as usize);
                 let ld = cb.locals.at(p.base as usize);
-                // Ghost code writes its own locals and the ghost variables.
-                let gv = ld.dkind == ir::LK_GHOST && ir::is_ghost_site(s.kind);
+                // Ghost code writes its own locals, the ghost variables and the ghost fields.
+                let gv = ir::is_ghost_site(s.kind) && (ld.dkind == ir::LK_GHOST || self.ghost_field_place(cb, &p));
                 let own = ld.storage == ir::LS_TEMP || ld.storage == ir::LS_USER && ld.span.start >= expr.start && ld.span.end <= expr.end;
                 if p.proj_len != 0 && !gv || !own && !gv {
                     return false;
@@ -17525,16 +28301,16 @@ extend<const B: usize> Prover<B> {
 
     // The key of the prover's own function `op` (SQ_*): past every callee's `u64` key.
     const fn sqk(op: u64) Num<B> {
-        return Num::<B>::one().shl(72) + u64_val::<B>(op);
+        return Num::<B>::one().shl(SEQ_TAG_SHIFT) + u64_val::<B>(op);
     }
 
     // The SQ_* function term `t` applies, 0 for another term.
     const fn sq_of(self: &Self, t: u32) u64 {
         let x = self.tm.at(t);
-        if x.op != T_CALL || x.k < Num::<B>::one().shl(72) {
+        if x.op != T_CALL || x.k < Num::<B>::one().shl(SEQ_TAG_SHIFT) {
             return 0;
         }
-        return (x.k - Num::<B>::one().shl(72)).to_i64() as u64;
+        return (x.k - Num::<B>::one().shl(SEQ_TAG_SHIFT)).to_i64() as u64;
     }
 
     fn sq(self: &mut Self, op: u64, xs: &Vector<u32>, w: u16, sg: bool) u32 {
@@ -17554,15 +28330,36 @@ extend<const B: usize> Prover<B> {
         return self.sq(op, &xs, w, sg);
     }
 
-    // An index of a sequence: a constant as an `int`, another integer as it is (its value is the index).
-    fn sq_index(self: &mut Self, i: u32) u32 {
+    // An index of a sequence: its integer value, one term for one value. A constant as an `int`; a cast
+    // that keeps the value (`x as int`, an unsigned `x` widened: a key, `index_key`, where `usize` is
+    // narrower than 64 bits) as `x`; a sum with a constant as the `int` sum (`widened`: `p + 1` and a key's
+    // `p as u64 + 1` are `p + 1`, which no checked sum and no key in bounds wraps); another integer as it is.
+    fn sq_index(self: &mut Self, i0: u32) u32 {
+        let i = self.sq_strip(i0);
+        let t = self.tm.at(i);
+        if t.op == T_INT || t.w <= W_BOOL || t.w == W_OTHER {
+            return i;
+        }
+        let (base, c) = self.tm.off_split(i, t.w, t.sg);
+        if base == i || base == NONE {
+            return i;
+        }
+        let b = self.sq_index(base);
+        let neg = c.is_negative();
+        let k = self.tm.int(pick(neg, Num::<B>::zero() - c, c), W_INT, true);
+        return self.tm.arith(pick(neg, T_SUB, T_ADD), b, k, W_INT, true);
+    }
+
+    // An index with the casts that keep its value dropped (`sq_index`): the form of an array's key.
+    fn sq_strip(self: &mut Self, i: u32) u32 {
         let t = self.tm.at(i);
         if t.op == T_INT {
             return self.tm.int(t.k, W_INT, true);
         }
-        // `x as int` has `x`'s value: one index term for both.
-        if t.op == T_CAST && exact_w(t.w) && self.tm.at(t.a).w > W_BOOL && self.tm.at(t.a).w != W_OTHER {
-            return self.sq_index(t.a);
+        if t.op == T_CAST && self.tm.at(t.a).w > W_BOOL && self.tm.at(t.a).w != W_OTHER && (exact_w(t.w) || !t.sg && !self.tm.at(
+            t.a,
+        ).sg && t.w > self.tm.at(t.a).w) {
+            return self.sq_strip(t.a);
         }
         return i;
     }
@@ -17633,7 +28430,29 @@ extend<const B: usize> Prover<B> {
     // Element `i` of sequence `s`, of type (`w`, `sg`): its fact through the function that made `s`,
     // anchored on the read, for `i` in the range that function defines.
     fn seq_at(self: &mut Self, s: u32, i0: u32, w: u16, sg: bool) u32 {
+        // An element of an array's view is the array's member, one term (an index outside the array names
+        // no element of either).
+        if self.sq_of(s) == SQ_VIEWA {
+            let sx = self.tm.at(s);
+            let a0 = self.tm.args[sx.a as usize];
+            let arr = if let Some(src) = self.eta_src.get(&a0) {
+                *src
+            } else {
+                a0
+            };
+            let key = self.index_key(self.sq_strip(i0));
+            return self.sel(arr, key, w, sg);
+        }
         let i = self.sq_index(i0);
+        // `s.update(i, x)[i]` is `x`: the update's value at its own index (outside the sequence an element
+        // is any value, so this one).
+        if self.sq_of(s) == SQ_UPD {
+            let sa = self.tm.at(s).a;
+            let x = self.tm.args[(sa + 2) as usize];
+            if self.tm.args[(sa + 1) as usize] == i && self.tm.at(x).w == w && self.tm.at(x).sg == sg {
+                return x;
+            }
+        }
         let r = self.sq2(SQ_AT, s, i, w, sg);
         if self.seld.contains_key(&r) {
             return r;
@@ -17752,6 +28571,19 @@ extend<const B: usize> Prover<B> {
             }
         }
         return r;
+    }
+
+    // The array whose members array view `s` reads (`seq_at`): NONE for another sequence.
+    fn view_arr(self: &Self, s: u32) u32 {
+        if self.sq_of(s) != SQ_VIEWA {
+            return NONE;
+        }
+        let a0 = self.tm.args[self.tm.at(s).a as usize];
+        return if let Some(src) = self.eta_src.get(&a0) {
+            *src
+        } else {
+            a0
+        };
     }
 
     fn implied(self: &mut Self, g: u32, b: u32) u32 {
@@ -17895,10 +28727,11 @@ extend<const B: usize> Prover<B> {
         return self.names_in_term(t, false);
     }
 
-    // Equality `e` of sequences `x` and `y` of elements (`w`, `sg`): extensional, by the fact of a
-    // witness `k` of a difference: `e || len(x) != len(y) || (0 <= k < len(x) && x[k] != y[k])`, which a
-    // goal that names `e` takes (`seqwit`).
-    fn seq_ext(self: &mut Self, e: u32, x: u32, y: u32, w: u16, sg: bool) {
+    // Equality `e` of sequences `x` and `y` of elements (`w`, `sg`; of type `et` of module `em`, or
+    // TYPE_NONE): extensional, by the fact of a witness `k` of a difference: `e || len(x) != len(y) ||
+    // (0 <= k < len(x) && x[k] != y[k])`, which a goal that names `e` takes (`seqwit`). Struct elements
+    // differ in a member (`eta`).
+    fn seq_ext(self: &mut Self, e: u32, x: u32, y: u32, w: u16, sg: bool, em: ModuleId, et: TypeId) {
         if self.seld.contains_key(&e) || self.tm.is_true(e) || self.tm.is_false(e) {
             return;
         }
@@ -17912,7 +28745,13 @@ extend<const B: usize> Prover<B> {
         let b = self.tm.cmp(T_LT, k, nx);
         let ax = self.seq_at(x, k, w, sg);
         let ay = self.seq_at(y, k, w, sg);
-        let d = self.tm.cmp(T_NE, ax, ay);
+        let d = if et != TYPE_NONE && w == W_OTHER {
+            self.seqt.insert(e, em as u64 << 32 | et as u64);
+            let ee = self.struct_ext(em, et, ax, ay);
+            self.tm.not(ee)
+        } else {
+            self.tm.cmp(T_NE, ax, ay)
+        };
         let ab = self.tm.and(a, b);
         let wit = self.tm.and(ab, d);
         let o = self.tm.or(ne, wit);
@@ -17929,6 +28768,381 @@ extend<const B: usize> Prover<B> {
         self.seqeqs.push(e);
         self.seqeqs.push(x);
         self.seqeqs.push(y);
+    }
+
+    // Equality of values `x` and `y` of type `ty` (module `m`): of the whole values, or of their members
+    // (`eta`), which a goal proves from facts of either. Each implies the other: the whole values' gives
+    // their members' (congruence), and the members' the whole values' (the fact anchored on it).
+    fn struct_ext(self: &mut Self, m: ModuleId, ty: TypeId, x: u32, y: u32) u32 {
+        let e = self.tm.cmp(T_EQ, x, y);
+        if self.tm.is_true(e) || self.tm.is_false(e) {
+            return e;
+        }
+        // A value equal to a variant literal (an atom, `Terms::cmp`) has the variant's tag, which a `match` of
+        // the value reads: a definition of the atom, so a goal of it does not need the tag.
+        let lit = pick(self.tm.at(y).op == T_AGG, y, x);
+        let tg = self.tag_is(m, ty, pick(lit == y, x, y), lit);
+        if tg != NONE {
+            if !self.seld.contains_key(&e) {
+                self.seld.insert(e, true);
+                let f = self.imp(e, tg);
+                self.anchor(e, f);
+            }
+            return e;
+        }
+        let ex = self.eta(m, ty, x, 0);
+        let ey = self.eta(m, ty, y, 0);
+        if ex == x && ey == y {
+            return e;
+        }
+        let me = self.tm.cmp(T_EQ, ex, ey);
+        if !self.seld.contains_key(&e) {
+            self.seld.insert(e, true);
+            let f = self.imp(me, e);
+            self.anchor(e, f);
+        }
+        return self.tm.or(e, me);
+    }
+
+    // Whether keys `a` (a dict's) and `b` (the one asked for) of type `kt` (module `km`) are one key of a dict:
+    // `K::equiv(&a, &b)`, as a table compares its stored key with the one asked for
+    // (`equiv_term`: equality for a built-in scalar, a type's own `equiv` where it defines one, else the
+    // relation the clauses name). Every conformance proves Eq's laws, so a key is its own (`dict_has`,
+    // `dict_get`).
+    fn key_same(self: &mut Self, km: ModuleId, kt: TypeId, a: u32, b: u32) u32 {
+        if kt == TYPE_NONE {
+            return self.tm.cmp(T_EQ, a, b);
+        }
+        return self.equiv_term(km, kt, a, b);
+    }
+
+    // `d.has(k)` of keys of type `kt` (module `km`): false of the empty dict; of an insert, the inserted key
+    // or a key of the dict before; of a remove, a key of the dict before other than the removed one (each
+    // `key_same`). Its fact anchored on the term.
+    fn dict_has(self: &mut Self, km: ModuleId, kt: TypeId, d: u32, k: u32) u32 {
+        let r = self.dict_has0(km, kt, d, k);
+        if self.dlen_on {
+            self.has_len(km, kt, r, d);
+        } else {
+            self.dhas_wait.push(r);
+            self.dhas_wait.push(d);
+            self.dhas_wty.push(km as u64 << 32 | kt as u64);
+        }
+        return r;
+    }
+
+    // Equality `e` of dicts `x` and `y` states their lengths equal.
+    fn eq_len(self: &mut Self, km: ModuleId, kt: TypeId, e: u32, x: u32, y: u32) {
+        let nx = self.dict_len(km, kt, x);
+        let ny = self.dict_len(km, kt, y);
+        let same = self.tm.cmp(T_EQ, nx, ny);
+        let f = self.imp(e, same);
+        self.anchor(e, f);
+    }
+
+    // `d.has(k)` (term `r`) states `d.len() >= 1`: a dict with a key has at least one (`dict_len`).
+    fn has_len(self: &mut Self, km: ModuleId, kt: TypeId, r: u32, d: u32) {
+        if self.capd.contains_key(&r) {
+            return;
+        }
+        self.capd.insert(r, true);
+        let n = self.dict_len(km, kt, d);
+        let one = self.tm.int(Num::<B>::one(), W_INT, true);
+        let ge = self.tm.cmp(T_LE, one, n);
+        let f = self.imp(r, ge);
+        self.anchor(r, f);
+    }
+
+    // `d.len()` of keys of type `kt` (module `km`): at least 0; 0 of the empty dict; of an insert, one more than
+    // before where the key is new, else the same; of a remove, one less where the key was there, else the same.
+    // Its fact anchored on the term.
+    fn dict_len(self: &mut Self, km: ModuleId, kt: TypeId, d: u32) u32 {
+        if !self.dlen_on {
+            self.dlen_on = true;
+            let ws = replace(&mut self.dhas_wait, Vector::<u32>::new());
+            let wt = replace(&mut self.dhas_wty, Vector::<u64>::new());
+            for q in 0..wt.len() {
+                self.has_len((wt[q] >> 32) as ModuleId, (wt[q] & 0xFFFFFFFFu64) as TypeId, ws[2 * q], ws[2 * q + 1]);
+            }
+            let es = replace(&mut self.deq_wait, Vector::<u32>::new());
+            let et = replace(&mut self.deq_wty, Vector::<u64>::new());
+            for q in 0..et.len() {
+                self.eq_len(
+                    (et[q] >> 32) as ModuleId,
+                    (et[q] & 0xFFFFFFFFu64) as TypeId,
+                    es[3 * q],
+                    es[3 * q + 1],
+                    es[3 * q + 2],
+                );
+            }
+        }
+        let r = self.sq1(SQ_DLEN, d, W_INT, true);
+        if self.seld.contains_key(&r) {
+            return r;
+        }
+        self.seld.insert(r, true);
+        let op = self.sq_of(d);
+        let dx = self.tm.at(d);
+        let z = self.tm.int(Num::<B>::zero(), W_INT, true);
+        let mut f = self.tm.cmp(T_LE, z, r);
+        if op == SQ_DEMPTY {
+            f = self.tm.cmp(T_EQ, r, z);
+        } else if op == SQ_DINS || op == SQ_DREM {
+            let d0 = self.tm.args[dx.a as usize];
+            let k0 = self.tm.args[(dx.a + 1) as usize];
+            let n0 = self.dict_len(km, kt, d0);
+            let h0 = self.dict_has0(km, kt, d0, k0);
+            let one = self.tm.int(Num::<B>::one(), W_INT, true);
+            let moved = if op == SQ_DINS {
+                self.tm.arith(T_ADD, n0, one, W_INT, true)
+            } else {
+                self.tm.arith(T_SUB, n0, one, W_INT, true)
+            };
+            let e_same = self.tm.cmp(T_EQ, r, n0);
+            let e_moved = self.tm.cmp(T_EQ, r, moved);
+            // Insert: the key there keeps the length; remove: the key there takes one away.
+            let (if_has, if_not) = if op == SQ_DINS {
+                (e_same, e_moved)
+            } else {
+                (e_moved, e_same)
+            };
+            let a = self.tm.and(h0, if_has);
+            let nh = self.tm.not(h0);
+            let b2 = self.tm.and(nh, if_not);
+            let g = self.tm.or(a, b2);
+            f = self.tm.and(f, g);
+        }
+        self.anchor(r, f);
+        return r;
+    }
+
+    fn dict_has0(self: &mut Self, km: ModuleId, kt: TypeId, d: u32, k: u32) u32 {
+        let op = self.sq_of(d);
+        let dx = self.tm.at(d);
+        // The read of the empty dict, or of the key an insert or a remove names: a constant, as the term's
+        // fact, so a dict equal to this one reads it too.
+        let known = op == SQ_DEMPTY || (op == SQ_DINS || op == SQ_DREM) && self.tm.args[(dx.a + 1) as usize] == k;
+        let r = self.sq2(SQ_DHAS, d, k, W_BOOL, false);
+        if known {
+            if !self.seld.contains_key(&r) {
+                self.seld.insert(r, true);
+                let c = self.tm.boolean(op == SQ_DINS);
+                let e = self.tm.cmp(T_EQ, r, c);
+                self.anchor(r, e);
+            }
+            return r;
+        }
+        if op != SQ_DINS && op != SQ_DREM || self.seld.contains_key(&r) {
+            return r;
+        }
+        self.seld.insert(r, true);
+        let d0 = self.tm.args[dx.a as usize];
+        let k0 = self.tm.args[(dx.a + 1) as usize];
+        let same = self.key_same(km, kt, k0, k);
+        let h0 = self.dict_has(km, kt, d0, k);
+        let f = if op == SQ_DINS {
+            self.tm.or(same, h0)
+        } else {
+            let ns = self.tm.not(same);
+            self.tm.and(ns, h0)
+        };
+        let e = self.tm.cmp(T_EQ, r, f);
+        self.anchor(r, e);
+        return r;
+    }
+
+    // `d.get(k)` of keys of type `kt` (module `km`), a value of (`w`, `sg`): of an insert, the inserted value at
+    // its key, else the value before; of a remove, the value before at another key. Its fact anchored on the
+    // term.
+    fn dict_get(self: &mut Self, km: ModuleId, kt: TypeId, d: u32, k: u32, w: u16, sg: bool) u32 {
+        let op = self.sq_of(d);
+        let dx = self.tm.at(d);
+        let r = self.sq2(SQ_DGET, d, k, w, sg);
+        if op == SQ_DINS && self.tm.args[(dx.a + 1) as usize] == k {
+            if !self.seld.contains_key(&r) {
+                self.seld.insert(r, true);
+                let e = self.tm.cmp(T_EQ, r, self.tm.args[(dx.a + 2) as usize]);
+                self.anchor(r, e);
+            }
+            return r;
+        }
+        if op != SQ_DINS && op != SQ_DREM || self.seld.contains_key(&r) {
+            return r;
+        }
+        self.seld.insert(r, true);
+        let d0 = self.tm.args[dx.a as usize];
+        let k0 = self.tm.args[(dx.a + 1) as usize];
+        let same = self.key_same(km, kt, k0, k);
+        let g0 = self.dict_get(km, kt, d0, k, w, sg);
+        let e0 = self.tm.cmp(T_EQ, r, g0);
+        let f = if op == SQ_DINS {
+            let v = self.tm.args[(dx.a + 2) as usize];
+            let ev = self.tm.cmp(T_EQ, r, v);
+            let a = self.tm.and(same, ev);
+            let ns = self.tm.not(same);
+            let b = self.tm.and(ns, e0);
+            self.tm.or(a, b)
+        } else {
+            self.tm.or(same, e0)
+        };
+        self.anchor(r, f);
+        return r;
+    }
+
+    // The dict under the first 8 inserts or removes of dict `d` (`dict_keys`).
+    const fn dict_base(self: &Self, d: u32) u32 {
+        let mut x = d;
+        for _ in 0..8 {
+            let op = self.sq_of(x);
+            if op != SQ_DINS && op != SQ_DREM {
+                return x;
+            }
+            x = self.tm.args[self.tm.at(x).a as usize];
+        }
+        return x;
+    }
+
+    // The keys dict `d` inserts or removes over its base, up to 8, pushed onto `out` once each.
+    fn dict_keys(self: &Self, d: u32, out: &mut Vector<u32>) {
+        let mut x = d;
+        for _ in 0..8 {
+            let op = self.sq_of(x);
+            if op != SQ_DINS && op != SQ_DREM {
+                return;
+            }
+            let t = self.tm.at(x);
+            let key = self.tm.args[(t.a + 1) as usize];
+            if !out.contains(&key) {
+                out.push(key);
+            }
+            x = self.tm.args[t.a as usize];
+        }
+    }
+
+    // Equality `e` of dicts `x` and `y` (keys `kw`, `ksg`, values `vw`, `vsg`): extensional, by the fact of
+    // a witness key `k` of a difference: `e || x.has(k) != y.has(k) || x.has(k) && x.get(k) != y.get(k)`,
+    // which a goal that names `e` takes (`seqwit`). Where `e` holds, the reads of either side agree
+    // (`instantiate`).
+    fn dict_ext(
+        self: &mut Self,
+        km: ModuleId,
+        kt: TypeId,
+        e: u32,
+        x: u32,
+        y: u32,
+        kw: u16,
+        ksg: bool,
+        vw: u16,
+        vsg: bool,
+    ) {
+        if self.seld.contains_key(&e) || self.tm.is_true(e) || self.tm.is_false(e) {
+            return;
+        }
+        self.seld.insert(e, true);
+        // Equal dicts have one length (`dict_len`).
+        if self.dlen_on {
+            self.eq_len(km, kt, e, x, y);
+        } else {
+            self.deq_wait.push(e);
+            self.deq_wait.push(x);
+            self.deq_wait.push(y);
+            self.deq_wty.push(km as u64 << 32 | kt as u64);
+        }
+        let k = self.tm.var(kw, ksg);
+        let hx = self.dict_has(km, kt, x, k);
+        let hy = self.dict_has(km, kt, y, k);
+        let dh = self.tm.cmp(T_NE, hx, hy);
+        let gx = self.dict_get(km, kt, x, k, vw, vsg);
+        let gy = self.dict_get(km, kt, y, k, vw, vsg);
+        let dg = self.tm.cmp(T_NE, gx, gy);
+        let dv = self.tm.and(hx, dg);
+        let o = self.tm.or(dh, dv);
+        let mut f0 = self.tm.or(e, o);
+        // Eq's laws at the witness, for the keys the two dicts insert or remove (at most 8 of each): two keys
+        // equivalent to it are equivalent to each other, and of two equivalent keys, one is equivalent to it
+        // where the other is (`equiv_sym`, `equiv_trans`, which every conformance proves).
+        let mut ks = Vector::<u32>::new();
+        self.dict_keys(x, &mut ks);
+        self.dict_keys(y, &mut ks);
+        for i in 0..ks.len() {
+            for j in i + 1..ks.len() {
+                let ai = self.key_same(km, kt, ks[i], k);
+                let aj = self.key_same(km, kt, ks[j], k);
+                let both = self.tm.and(ai, aj);
+                let cij = self.key_same(km, kt, ks[i], ks[j]);
+                let cji = self.key_same(km, kt, ks[j], ks[i]);
+                let c = self.tm.and(cij, cji);
+                let nb = self.tm.not(both);
+                let law = self.tm.or(nb, c);
+                f0 = self.tm.and(f0, law);
+                let same = self.tm.cmp(T_EQ, ai, aj);
+                let ncij = self.tm.not(cij);
+                let ncji = self.tm.not(cji);
+                let l2 = self.tm.or(ncij, same);
+                let l3 = self.tm.or(ncji, same);
+                f0 = self.tm.and(f0, l2);
+                f0 = self.tm.and(f0, l3);
+            }
+        }
+        // A base dict reads alike at the witness and at a key equivalent to it: its keys are classes of
+        // equivalent keys.
+        let bx = self.dict_base(x);
+        let by = self.dict_base(y);
+        for q in 0..2 {
+            let b = if q == 0 {
+                bx
+            } else {
+                by
+            };
+            if q == 1 && by == bx {
+                break;
+            }
+            let hw = self.dict_has(km, kt, b, k);
+            let gw = self.dict_get(km, kt, b, k, vw, vsg);
+            for i in 0..ks.len() {
+                let sa = self.key_same(km, kt, ks[i], k);
+                let nsa = self.tm.not(sa);
+                let ha = self.dict_has(km, kt, b, ks[i]);
+                let eh = self.tm.cmp(T_EQ, ha, hw);
+                let ga = self.dict_get(km, kt, b, ks[i], vw, vsg);
+                let eg = self.tm.cmp(T_EQ, ga, gw);
+                let nha = self.tm.not(ha);
+                let lg = self.tm.or(nha, eg);
+                let both = self.tm.and(eh, lg);
+                let law = self.tm.or(nsa, both);
+                f0 = self.tm.and(f0, law);
+            }
+        }
+        self.seqwit.insert(e, f0);
+        self.dictw.insert(e, kw as u64 << 18 | pick(ksg, 1u64 << 17, 0u64) | vw as u64 << 1 | pick(vsg, 1u64, 0u64));
+        self.dictk.insert(e, km as u64 << 32 | kt as u64);
+        self.seqeqs.push(e);
+        self.seqeqs.push(x);
+        self.seqeqs.push(y);
+    }
+
+    // The key and value types of `Dict<K, V>` type `ty` (of module `m`); TYPE_NONE when `ty` is no dict.
+    fn dict_types(self: &Self, m: ModuleId, ty: TypeId) (TypeId, TypeId) {
+        if ty == TYPE_NONE || self.dictd == NODE_NONE {
+            return TYPE_NONE, TYPE_NONE;
+        }
+        let mut t = ty;
+        let a = self.ast_of(m);
+        for _k in 0..4 {
+            if a.type_at(t).kind != TypeKind::TYPE_REFERENCE {
+                break;
+            }
+            t = a.type_at(t).as_data.elem;
+        }
+        let y = a.type_at(t);
+        if y.kind != TypeKind::TYPE_INSTANCE {
+            return TYPE_NONE, TYPE_NONE;
+        }
+        let inst = a.instance(y.as_data.inst);
+        if inst.module != self.dictm as ModuleId || inst.decl != self.dictd || inst.n < 2 {
+            return TYPE_NONE, TYPE_NONE;
+        }
+        return inst.args[0], inst.args[1];
     }
 
     // The element type of `Seq<T>` type `ty` (of module `m`), TYPE_NONE when `ty` is no sequence.
@@ -17955,11 +29169,9 @@ extend<const B: usize> Prover<B> {
         return inst.args[0];
     }
 
-    // The declaration `ty` (of module `m`) is an instance of, through references: (module, node).
     // That value `r` of enum type `ty` (of module `m`) is variant literal `v`: its tag is the variant's, as a
-    // discriminant read gives it (`rvalue_in`), and each member of its downcast is the literal's. NONE where
-    // `v` is no variant literal.
-    fn variant_parts(self: &mut Self, m: ModuleId, ty: TypeId, r: u32, v: u32) u32 {
+    // discriminant read gives it (`rvalue_in`). NONE where `v` is no variant literal.
+    fn tag_is(self: &mut Self, m: ModuleId, ty: TypeId, r: u32, v: u32) u32 {
         let vx = self.tm.at(v);
         if vx.op != T_AGG || vx.k.is_zero() {
             return NONE;
@@ -17976,7 +29188,18 @@ extend<const B: usize> Prover<B> {
         }
         let t = self.tm.make(Term::<B> { k: Num::<B>::zero(), a: r, b: 0, op: T_TAG, w: 32, sg: neg });
         let kt = self.tm.int(wide::<B>(tag), 32, neg);
-        let mut f = self.tm.cmp(T_EQ, t, kt);
+        return self.tm.cmp(T_EQ, t, kt);
+    }
+
+    // That value `r` of enum type `ty` (of module `m`) is variant literal `v`: its tag (`tag_is`), and each
+    // member of its downcast is the literal's. NONE where `v` is no variant literal.
+    fn variant_parts(self: &mut Self, m: ModuleId, ty: TypeId, r: u32, v: u32) u32 {
+        let mut f = self.tag_is(m, ty, r, v);
+        if f == NONE {
+            return NONE;
+        }
+        let vx = self.tm.at(v);
+        let vi = (vx.k - Num::<B>::one()).to_i64();
         let down = self.tm.make(Term::<B> { k: wide::<B>(vi), a: r, b: 0, op: T_DOWN, w: W_OTHER, sg: false });
         for j in 0..vx.b {
             let mv = self.tm.args[(vx.a + j) as usize];
@@ -17989,6 +29212,7 @@ extend<const B: usize> Prover<B> {
         return f;
     }
 
+    // The declaration `ty` (of module `m`) is an instance of, through references: (module, node).
     fn decl_of(self: &Self, m: ModuleId, ty: TypeId) (ModuleId, NodeId) {
         if ty == TYPE_NONE || ty <= BuiltinType::BT_COUNT as u32 {
             return 0, NODE_NONE;
@@ -18012,6 +29236,12 @@ extend<const B: usize> Prover<B> {
         }
         if y.kind == TypeKind::TYPE_STRUCT || y.kind == TypeKind::TYPE_ENUM {
             return y.module, y.as_data.decl;
+        }
+        if y.kind == TypeKind::TYPE_MASK {
+            return self.wmask.mid, self.wmask.node;
+        }
+        if y.kind == TypeKind::TYPE_SIMD {
+            return self.wsimd.mid, self.wsimd.node;
         }
         return 0, NODE_NONE;
     }
@@ -18054,6 +29284,27 @@ extend<const B: usize> Prover<B> {
         // String's view alike (`storage().take(length())` in its own module).
         if nm == "view" && d.module == self.strl.mid && self.strl.node != NODE_NONE {
             return pick(self.m == self.strl.mid, 0u64, SQ_VIEW);
+        }
+        if self.dictm >= 0 && d.module == self.dictm as ModuleId {
+            if nm == "empty" && om == self.dictm as ModuleId && od == self.dictd {
+                return SQ_DEMPTY;
+            }
+            if rm != self.dictm as ModuleId || rd != self.dictd {
+                return 0;
+            }
+            return if nm == "has" {
+                SQ_DHAS
+            } else if nm == "get" {
+                SQ_DGET
+            } else if nm == "insert" {
+                SQ_DINS
+            } else if nm == "remove" {
+                SQ_DREM
+            } else if nm == "len" {
+                SQ_DLEN
+            } else {
+                0
+            };
         }
         if self.seqm >= 0 && d.module == self.seqm as ModuleId {
             if nm == "view" {
@@ -18133,6 +29384,9 @@ extend<const B: usize> Prover<B> {
         }
         if view && nm == "len" {
             return VK_SLEN;
+        }
+        if view && (nm == "as_ptr" || nm == "as_mut_ptr") {
+            return VK_SPTR;
         }
         if view && nm == "as_slice" && rm == self.smut.mid && rd == self.smut.node {
             return VK_SHARE;
@@ -18254,7 +29508,7 @@ extend<const B: usize> Prover<B> {
         if ip < 0 || il < 0 {
             return;
         }
-        let ok = self.tm.int(wide::<B>(ip) + Num::<B>::one().shl(41), 64, false);
+        let ok = self.tm.int(wide::<B>(ip) + Num::<B>::one().shl(OWN_KEY_SHIFT), 64, false);
         let blk = self.tm.sel(v, ok, W_OTHER, false);
         let lk = self.tm.int(wide::<B>(il), 64, false);
         let n = self.tm.sel(v, lk, self.pw, false);
@@ -18404,6 +29658,32 @@ extend<const B: usize> Prover<B> {
         if k == SQ_EMPTY {
             return self.seq_make(SQ_EMPTY, &xs);
         }
+        if k == SQ_DEMPTY {
+            return self.sq(SQ_DEMPTY, &xs, W_OTHER, false);
+        }
+        if k == SQ_DLEN {
+            let d = self.recv_value(cb, cm, state, t, all);
+            let (kt, _vt) = self.dict_types(cm, cb.operands.at(cb.oper_pool[t.args_start as usize] as usize).ty);
+            return self.dict_len(cm, kt, d);
+        }
+        if k >= SQ_DHAS && k <= SQ_DREM {
+            let d = self.recv_value(cb, cm, state, t, all);
+            let key = self.operand(cb, cm, state, cb.oper_pool[(t.args_start + 1) as usize], all);
+            let (kt, _vt) = self.dict_types(cm, cb.operands.at(cb.oper_pool[t.args_start as usize] as usize).ty);
+            if k == SQ_DHAS {
+                return self.dict_has(cm, kt, d, key);
+            }
+            if k == SQ_DGET {
+                let (w, sg) = self.ty_of(cm, rty);
+                return self.dict_get(cm, kt, d, key, w, sg);
+            }
+            xs.push(d);
+            xs.push(key);
+            if k == SQ_DINS {
+                xs.push(self.operand(cb, cm, state, cb.oper_pool[(t.args_start + 2) as usize], all));
+            }
+            return self.sq(k, &xs, W_OTHER, false);
+        }
         if k == SQ_BLOCK {
             // The struct's block member, where the argument reads an `@owned` field; else unknown.
             let op = *cb.operands.at(cb.oper_pool[t.args_start as usize] as usize);
@@ -18431,7 +29711,11 @@ extend<const B: usize> Prover<B> {
             let i = self.operand(cb, cm, state, cb.oper_pool[(t.args_start + 1) as usize], all);
             let (w, sg) = self.pointee_w(cm, rty);
             let e = self.seq_at(s, i, w, sg);
-            return self.tm.unary(T_REF, e, W_OTHER, false);
+            // A small aggregate element is the aggregate of its members (`eta`), as a call's result is:
+            // `(s[i].0, s[i].1)` is `s[i]` to the closure.
+            let y = *self.ast_of(cm).type_at(rty);
+            let ev = pick(w == W_OTHER && y.kind == TypeKind::TYPE_REFERENCE, self.eta(cm, y.as_data.elem, e, 0), e);
+            return self.tm.unary(T_REF, ev, W_OTHER, false);
         }
         if (k == SQ_TAKE || k == SQ_SKIP) && t.args_len == 2 {
             let sv = self.recv_value(cb, cm, state, t, all);
@@ -18492,14 +29776,18 @@ extend<const B: usize> Prover<B> {
                 let view = self.view_s(v, ep);
                 self.seq_at(view, i, ew, esg)
             };
-            return self.tm.unary(T_REF, e, W_OTHER, false);
+            let y = *self.ast_of(cm).type_at(rty);
+            let ev = pick(ew == W_OTHER && y.kind == TypeKind::TYPE_REFERENCE, self.eta(cm, y.as_data.elem, e, 0), e);
+            return self.tm.unary(T_REF, ev, W_OTHER, false);
         }
         if k == VK_INDEX {
             let i = self.operand(cb, cm, state, cb.oper_pool[(t.args_start + 1) as usize], all);
             let view = self.view_v(v);
             let (ew, esg) = self.pointee_w(cm, rty);
             let e = self.seq_at(view, i, ew, esg);
-            return self.tm.unary(T_REF, e, W_OTHER, false);
+            let y = *self.ast_of(cm).type_at(rty);
+            let ev = pick(ew == W_OTHER && y.kind == TypeKind::TYPE_REFERENCE, self.eta(cm, y.as_data.elem, e, 0), e);
+            return self.tm.unary(T_REF, ev, W_OTHER, false);
         }
         return NONE;
     }
@@ -18534,6 +29822,15 @@ extend<const B: usize> Prover<B> {
                 }
                 return;
             }
+            // A slice's view in a memory epoch (`view_s`), as a call's `d.view() == old(d.view()).update(..)`.
+            if self.sq_of(v) == SQ_VIEWS {
+                let a = self.tm.at(v).a;
+                let key = self.tm.args[a as usize] as u64 << 32 | self.tm.args[(a + 1) as usize] as u64;
+                if !self.sdef.contains_key(&key) && self.sq_of(e) != SQ_VIEWS {
+                    self.sdef.insert(key, e);
+                }
+                return;
+            }
         }
     }
 
@@ -18559,6 +29856,8 @@ extend<const B: usize> Prover<B> {
     // The view of slice value `xs` in memory epoch `ep`: the sequence a modeled call made it (`sdef`),
     // else its own term.
     fn view_s(self: &mut Self, xs: u32, ep: u32) u32 {
+        // A slice's elements in memory: a read `ep_frame` cannot frame.
+        self.fp_bad = self.fp_bad || self.fp_col;
         if let Some(d) = self.sdef.get(&(xs as u64 << 32 | ep as u64)) {
             return *d;
         }
@@ -18716,7 +30015,16 @@ extend<const B: usize> Prover<B> {
             path.pc.push(self.tm.cmp(T_EQ, sl, ol));
             self.write_place(b, cm, &mut path.state, dest, xs, false);
             let (dm, dd) = self.decl_of(cm, b.places.at(dest as usize).ty);
-            if tg != NONE && dd != NODE_NONE && dm == self.smut.mid && dd == self.smut.node {
+            let rpl = b.operands.at(b.oper_pool[t.args_start as usize] as usize).data;
+            let member = self.autoref(b, cm, t, 0) && member_of_ref(b, rpl);
+            if member && dd != NODE_NONE && dm == self.smut.mid && dd == self.smut.node && rdd != NODE_NONE && rdm == self.vecl.mid && rdd == self.vecl.node {
+                // A vector member of a referent (`self.data`): each call after is the view's elements
+                // (`links`, `give_back`); the referent is memory.
+                self.links.push(rpl as u64 << 32 | xs as u64);
+                if tg != NONE {
+                    self.escape_as(tg, NONE);
+                }
+            } else if tg != NONE && dd != NODE_NONE && dm == self.smut.mid && dd == self.smut.node {
                 self.escape_as(tg, xs);
             }
             return true;
@@ -18781,7 +30089,7 @@ extend<const B: usize> Prover<B> {
     }
 
     fn needs_proof(self: &mut Self, b: &ir::CoreBody) bool {
-        let mut need = b.contracts.len() != 0 || self.inv_body(b);
+        let mut need = has_sites(b) || self.inv_body(b);
         // A body that reaches a counter field, or a member its guard reads (`count_step`).
         for pi in 0..b.places.len() {
             if need {
@@ -18867,7 +30175,7 @@ extend<const B: usize> Prover<B> {
         )) {
             return false;
         }
-        if b.contracts.len() != 0 {
+        if has_sites(b) {
             return true;
         }
         for l in 0..b.locals.len() {
@@ -19062,9 +30370,13 @@ extend<const B: usize> Prover<B> {
         self.tracked.clear();
         self.is_mem.clear();
         self.mem_list.clear();
+        self.has_st_inv = false;
         for l in 0..nl {
             self.tracked.push(b.locals.at(l).storage != ir::LS_STATIC_REF);
             self.is_mem.push(false);
+            if self.static_inv_fn(b, l as u32) != NODE_NONE {
+                self.has_st_inv = true;
+            }
         }
         self.ptr_cast = self.has_ptr_cast(b.module, b);
         self.scan_lazy(b);
@@ -19176,8 +30488,25 @@ extend<const B: usize> Prover<B> {
         // shared reference there and whose results hold no reference (`cell_read`).
         self.cell_tmp.clear();
         self.cell_tmp.resize_default(nl);
+        self.ghost_tmp.clear();
+        self.ghost_tmp.resize_default(nl);
         for bi in 0..b.blocks.len() {
             let t = b.blocks.at(bi).term;
+            // A ghost call (a lemma that names no block or unit) reads its shared references and writes nothing.
+            if t.kind == ir::TM_CALL && self.is_ghost(t.callee) && !(self.is_lemma(t.callee) && self.mentions_owns(
+                t.callee,
+            )) {
+                for j in 0..t.args_len {
+                    let op = *b.operands.at(b.oper_pool[(t.args_start + j) as usize] as usize);
+                    if op.kind == ir::OP_CONST || b.places.at(op.data as usize).proj_len != 0 {
+                        continue;
+                    }
+                    let l = b.places.at(op.data as usize).base as usize;
+                    if uses[l] == 1 && b.locals.at(l).storage == ir::LS_TEMP && self.shared_param(&t, j) {
+                        self.ghost_tmp.set(l, true);
+                    }
+                }
+            }
             if t.kind != ir::TM_CALL || self.is_ghost(t.callee) || !self.ref_free_results(b, &t) {
                 continue;
             }
@@ -19195,30 +30524,136 @@ extend<const B: usize> Prover<B> {
                 }
             }
         }
-        for sid in 0..b.statements.len() {
-            let s = *b.statements.at(sid);
-            if s.kind != ir::ST_ASSIGN {
+        // The borrows whose references end with a call (`chain_end`): the borrow's temporary, read once, is
+        // an argument, at a parameter of an elided lifetime (`elided_ref_param`), of a call whose results
+        // hold no reference (`ref_free_results`, `result_frees`), or whose one result, a temporary read once, is in turn such an argument, at
+        // most CHAIN_CALLS calls on. A parameter of its own region is kept by no other parameter; the
+        // locals each borrow of which is one (`chain_only`) escape only while one is open.
+        self.chain_end.clear();
+        self.chain_only.clear();
+        self.chain_only.resize_default(nl);
+        let mut arg_of = Map::<u32, u64>::new();
+        let mut bad = Vector::<bool>::with_capacity(nl);
+        bad.resize_default(nl);
+        for bi in 0..b.blocks.len() {
+            let t = b.blocks.at(bi).term;
+            if t.kind != ir::TM_CALL {
                 continue;
             }
-            let rv = *b.rvalues.at(s.rvalue as usize);
-            if rv.kind == ir::RV_ADDR || rv.kind == ir::RV_REF || rv.kind == ir::RV_SLICE {
-                let p = *b.places.at(rv.a as usize);
-                // A `&mut` of a whole local or of a member into a temporary lent to one call (`scoped`): the
-                // call's effect on it is `lent`'s, and no other memory event reaches it.
-                let dp = *b.places.at(s.place as usize);
-                let lent = rv.kind == ir::RV_REF && (rv.b != 0 && member_place(b, &p) && dp.proj_len == 0 && self.scoped[dp.base as usize] || rv.b == 0 && dp.proj_len == 0 && self.cell_tmp[dp.base as usize]) && !self.ptr_cast;
-                let lty = b.locals.at(p.base as usize).ty;
-                if !lent && !self.owned_elem(b, &p) && (rv.kind != ir::RV_REF || rv.b != 0 || self.ptr_cast || !self.frozen(
-                    b.module,
-                    lty,
-                ) && !self.container(b.module, lty)) {
-                    self.is_mem.set(p.base as usize, true);
+            let plain = !self.is_ghost(t.callee) && self.sq_kind(b, b.module, &t) == 0;
+            for j in 0..t.args_len {
+                let op = *b.operands.at(b.oper_pool[(t.args_start + j) as usize] as usize);
+                if op.kind == ir::OP_CONST {
+                    continue;
                 }
-            } else if rv.kind == ir::RV_CLOSURE {
+                let pl = *b.places.at(op.data as usize);
+                if self.autoref(b, b.module, &t, j) {
+                    // An automatic borrow ends with its call where that call's results hold no reference.
+                    let frees = self.ref_free_results(b, &t) || self.result_frees(&t);
+                    if !self.shared_read(b, &t, j) && !self.cell_read(b, &t, j) && !(plain && frees && self.elided_ref_param(
+                        &t,
+                        j,
+                    )) {
+                        bad.set(pl.base as usize, true);
+                    }
+                } else if plain && pl.proj_len == 0 && self.elided_ref_param(&t, j) {
+                    arg_of.insert(pl.base, bi as u64);
+                }
+            }
+        }
+        for si in 0..b.statements.len() {
+            let st = *b.statements.at(si);
+            if st.kind != ir::ST_ASSIGN {
+                continue;
+            }
+            let rv = *b.rvalues.at(st.rvalue as usize);
+            if rv.kind == ir::RV_CLOSURE {
                 for j in rv.a..rv.a + rv.b {
                     let op = *b.operands.at(b.oper_pool[j as usize] as usize);
                     if op.kind != ir::OP_CONST {
-                        self.is_mem.set(b.places.at(op.data as usize).base as usize, true);
+                        bad.set(b.places.at(op.data as usize).base as usize, true);
+                    }
+                }
+                continue;
+            }
+            if rv.kind != ir::RV_REF && rv.kind != ir::RV_ADDR && rv.kind != ir::RV_SLICE {
+                continue;
+            }
+            let p = *b.places.at(rv.a as usize);
+            let dp = *b.places.at(st.place as usize);
+            let mut end = NONE;
+            if rv.kind == ir::RV_REF && !self.ptr_cast && !self.has_deref(b, &p, 0) && dp.proj_len == 0 && b.locals.at(
+                dp.base as usize,
+            ).storage == ir::LS_TEMP && uses[dp.base as usize] == 1 {
+                let mut cur = dp.base;
+                for _k in 0..CHAIN_CALLS {
+                    let bi = switch arg_of.get(&cur) {
+                        Some(x) => (*x) as u32,
+                        None => {
+                            break;
+                        },
+                    };
+                    let t = b.blocks.at(bi as usize).term;
+                    if self.ref_free_results(b, &t) || self.result_frees(&t) {
+                        end = bi;
+                        break;
+                    }
+                    if t.dests_len != 1 {
+                        break;
+                    }
+                    let np = *b.places.at(b.dest_pool[t.dests_start as usize] as usize);
+                    if np.proj_len != 0 || b.locals.at(np.base as usize).storage != ir::LS_TEMP || uses[np.base as usize] != 1 {
+                        break;
+                    }
+                    cur = np.base;
+                }
+            }
+            if end != NONE {
+                self.chain_end.insert(si as u32, end);
+            } else {
+                bad.set(p.base as usize, true);
+            }
+        }
+        for l in 0..nl {
+            self.chain_only.set(l, !bad[l]);
+        }
+        // The blocks of the contract chains: ghost code, which writes nothing, so a borrow there of a local the
+        // source names lets nothing reach it.
+        self.cblocks.clear();
+        self.cblocks.resize_default((b.blocks.len() + 63) / 64);
+        for j in 0..b.contracts.len() {
+            ir::site_mark(b, b.contracts[j], &mut self.cblocks);
+        }
+        for bi in 0..b.blocks.len() {
+            let bk = *b.blocks.at(bi);
+            let ghost = ir::in_blocks(&self.cblocks, bi as u32);
+            for sid in bk.stmt_start..bk.stmt_start + bk.stmt_len {
+                let s = *b.statements.at(sid as usize);
+                if s.kind != ir::ST_ASSIGN {
+                    continue;
+                }
+                let rv = *b.rvalues.at(s.rvalue as usize);
+                if rv.kind == ir::RV_ADDR || rv.kind == ir::RV_REF || rv.kind == ir::RV_SLICE {
+                    let p = *b.places.at(rv.a as usize);
+                    // A `&mut` of a whole local or of a member into a temporary lent to one call (`scoped`): the
+                    // call's effect on it is `lent`'s, and no other memory event reaches it.
+                    let dp = *b.places.at(s.place as usize);
+                    let ghost_borrow = rv.kind == ir::RV_REF && rv.b == 0 && dp.proj_len == 0 && self.ghost_tmp[dp.base as usize];
+                    let lent = ghost_borrow || rv.kind == ir::RV_REF && (rv.b != 0 && member_place(b, &p) && dp.proj_len == 0 && self.scoped[dp.base as usize] || rv.b == 0 && dp.proj_len == 0 && self.cell_tmp[dp.base as usize]) && !self.ptr_cast;
+                    let lty = b.locals.at(p.base as usize).ty;
+                    let named = ghost && b.locals.at(p.base as usize).storage != ir::LS_TEMP;
+                    if !lent && !named && !self.owned_elem(b, &p) && (rv.kind != ir::RV_REF || rv.b != 0 || self.ptr_cast || !self.frozen(
+                        b.module,
+                        lty,
+                    ) && !self.container(b.module, lty)) {
+                        self.is_mem.set(p.base as usize, true);
+                    }
+                } else if rv.kind == ir::RV_CLOSURE {
+                    for j in rv.a..rv.a + rv.b {
+                        let op = *b.operands.at(b.oper_pool[j as usize] as usize);
+                        if op.kind != ir::OP_CONST {
+                            self.is_mem.set(b.places.at(op.data as usize).base as usize, true);
+                        }
                     }
                 }
             }
@@ -19268,7 +30703,7 @@ extend<const B: usize> Prover<B> {
 
     // The span of contract site `s` of body `cb` in module `cm`: its condition.
     fn site_span(self: &Self, cm: ModuleId, s: ir::ContractSite) tok::Span {
-        if s.kind == CT_PATTERN {
+        if s.kind == CT_PATTERN || s.kind == CT_STATIC {
             return unsafe (*self.b).blocks.at(s.check as usize).term.span;
         }
         let a = self.ast_of(cm);
@@ -19278,7 +30713,7 @@ extend<const B: usize> Prover<B> {
     // The source site `s` of body `b` covers, which its own locals lie in: the clause's condition; an
     // `assert .. by` from `assert` to its block's end; a lemma call statement.
     fn site_extent(self: &Self, b: &ir::CoreBody, s: ir::ContractSite) tok::Span {
-        if s.kind == CT_GHOST {
+        if s.kind == CT_GHOST || s.kind == CT_STATIC {
             return b.blocks.at(s.check as usize).term.span;
         }
         let sp = self.site_span(b.module, s);
@@ -19290,11 +30725,55 @@ extend<const B: usize> Prover<B> {
         return tok::Span { start: c.at, end: a.at_const(c.owner).span.end.max(sp.end) };
     }
 
+    fn clear_ov_take(self: &mut Self) {
+        self.ov_take.clear();
+        self.ov_take_ex.clear();
+        self.ov_take_sh.clear();
+        self.tk_atoms.clear();
+        self.tk_src.clear();
+    }
+
+    fn begin_ov_step(self: &mut Self, b: &ir::CoreBody, state: &Vector<u32>) {
+        self.clear_ov_take();
+        self.ov_pre = self.ov;
+        self.recv_pre = self.recv_val(state);
+        self.recv_pre_inv = if self.inv_end != NONE && self.recv_pre != NONE {
+            self.inv_of(b.module, self.loc_ty(b, self.inv_end as usize), self.recv_pre, state)
+        } else {
+            NONE
+        };
+    }
+
     // A new term table, and no fact over the old one's terms.
     fn clear_terms(self: &mut Self) {
         self.tm.clear();
+        self.fr_of.clear();
+        self.fp_of.clear();
+        self.fp_buf.clear();
+        self.fp_col = false;
+        self.fp_bad = false;
+        self.fp_ep = NONE;
+        self.ep_seen.clear();
+        self.ep_fn.clear();
+        self.fr_old.clear();
+        self.fr_ov.clear();
+        self.fr_at.clear();
+        self.fr_n.clear();
+        self.fr_static.clear();
+        self.fr_base.clear();
+        self.fr_key.clear();
+        self.fr_ty.clear();
+        self.fr_fk.clear();
+        self.fr_ok.clear();
+        self.fr_done.clear();
+        // Checks of a walk that ended before its statement's `own_check` name terms of that body.
+        self.own_chk.clear();
         self.sv.forget();
         self.proved.clear();
+        self.fcond.clear();
+        self.fc_fail.clear();
+        self.fc_false.clear();
+        self.fc_ok.clear();
         self.held_alt.clear();
         self.derived.clear();
         self.splits.clear();
@@ -19303,11 +30782,18 @@ extend<const B: usize> Prover<B> {
         self.prods.clear();
         self.defs.clear();
         self.def_of.clear();
+        self.owns_call.clear();
         self.res_of.clear();
         self.defined.clear();
+        self.def_dom.clear();
+        self.call_dom = NONE;
+        self.refl_of.clear();
+        self.own_src.clear();
+        self.own_srck.clear();
         self.qclo.clear();
         self.qof.clear();
         self.qinst.clear();
+        self.qinst_e.clear();
         self.qdef.clear();
         self.seld.clear();
         self.cohd.clear();
@@ -19316,31 +30802,112 @@ extend<const B: usize> Prover<B> {
         self.seqwit.clear();
         self.inv_terms.clear();
         self.vdef.clear();
+        self.eqv.clear();
         self.sdef.clear();
         self.alias.clear();
         self.alias_pool.clear();
         self.spec_leaves.clear();
         self.spec_pool.clear();
+        self.vleaf.clear();
+        self.vleaf_pool.clear();
         self.seqw.clear();
+        self.seqt.clear();
+        self.dictw.clear();
+        self.dictk.clear();
+        self.ptr_slice.clear();
+        self.ueq_k.clear();
+        self.ueq_u.clear();
+        self.dlen_on = false;
+        self.dhas_wait.clear();
+        self.dhas_wty.clear();
+        self.deq_wait.clear();
+        self.deq_wty.clear();
+        self.vptr_v.clear();
+        self.vptr_k.clear();
+        self.vptr_t.clear();
+        self.ref_place.clear();
+        self.ref_locals.clear();
+        self.ref_reading.clear();
+        self.ro_ref.clear();
         self.exact.clear();
+        self.ret_ref.clear();
         self.qvalue.clear();
+        self.qvalue_big.clear();
+        self.key_base.clear();
         self.unfolding.clear();
         self.eta_src.clear();
         self.capd.clear();
         self.mi_seen.clear();
+        self.mi_dirty.clear();
+        self.mi_fresh.clear();
+        self.mi_wrote.clear();
+        self.mi_lds.clear();
+        self.mi_next.set = false;
+        self.mi_sub.clear();
+        self.mi_sub_on = false;
+        self.mi_ghost = false;
         self.mi_fwd.clear();
+        self.fw_ep.clear();
+        self.ld_at.clear();
+        self.fw_done.clear();
+        self.fw_ty.clear();
+        self.fw_prev.clear();
+        self.ma_base.clear();
+        self.ma_ty.clear();
+        self.ma_res.clear();
+        self.ma_sub.clear();
+        self.lk_memo.clear();
+        self.wr_ep.clear();
+        self.wr_prev.clear();
+        self.wr_ptr.clear();
+        self.wr_size.clear();
+        self.wr_ghost.clear();
+        self.wr_ov.clear();
+        self.wr_tk.clear();
+        self.wr_loc.clear();
+        self.sep_done.clear();
+        self.al_ep.clear();
+        self.al_prev.clear();
+        self.al_ov.clear();
+        self.al_kind.clear();
+        self.al_take.clear();
+        self.al_free.clear();
+        self.al_rm.clear();
+        self.al_pend = NONE;
+        self.al_pend_ov = NONE;
+        self.live_q.clear();
+        self.ci_cl.clear();
+        self.al_done.clear();
         self.st_inv.clear();
         self.st_decl.clear();
         self.st_err.clear();
         self.st_list.clear();
         self.held_p.clear();
+        self.held_all.clear();
+        self.gift.clear();
+        self.cur_q = 0;
+        self.cur_ci = NONE;
+        self.atom_q.clear();
+        self.atom_ci.clear();
+        self.atom_in.clear();
+        self.qap_of.clear();
+        self.asm_ci.clear();
+        self.asm_src.clear();
+        self.qrem_done.clear();
+        self.qsame.clear();
+        self.qcover.clear();
+        self.qap_done.clear();
         self.held_k.clear();
         self.sh_p.clear();
         self.sh_kn.clear();
         self.fn_items.clear();
         self.fn_defs.clear();
         self.fn_binds.clear();
-        self.ov_take_sh.clear();
+        self.clear_ov_take();
+        self.ov_pre = NONE;
+        self.recv_pre = NONE;
+        self.recv_pre_inv = NONE;
+        self.clone_pre = NONE;
         self.sh_seen.clear();
         self.sh_tk.clear();
         self.ov_had.clear();
@@ -19355,8 +30922,30 @@ extend<const B: usize> Prover<B> {
         self.ov_seen.clear();
         self.ov_col = NONE;
         self.src_tab.clear();
+        self.src_lent.clear();
         self.ov_terms.clear();
+        self.ov_later.clear();
         self.ov_fr.clear();
+        self.uw_pre.clear();
+        self.hg_qs.clear();
+        self.gift_pc.clear();
+        self.pdef.clear();
+        self.rd_conds.clear();
+        self.call_outs.clear();
+        self.utrig.clear();
+        self.utrig_on = false;
+        self.inst_specd.clear();
+        self.inst_on = false;
+        self.vname.clear();
+        self.sref.clear();
+        self.p_entry.clear();
+        self.ent_ref.clear();
+        self.refine_olds.clear();
+        self.links.clear();
+        self.views.clear();
+        self.pend.clear();
+        self.pan_cond = NONE;
+        self.refine_pan = NONE;
 
         self.ptr_apart.clear();
         self.held_by_ptr.clear();
@@ -19372,7 +30961,37 @@ extend<const B: usize> Prover<B> {
         self.exact_body = false;
     }
 
-    // Whether `d` is a spec function or a lemma.
+    // The `@opaque` spec functions whose bodies the walk of `b` reads (`reveal`): those the `requires` and
+    // `ensures` clauses of a lemma call; none for another body.
+    fn reveal_scan(self: &mut Self, b: &ir::CoreBody) {
+        self.reveal.clear();
+        if !self.is_lemma(b.owner) {
+            return;
+        }
+        let mut bits = Vector::<u64>::new();
+        bits.resize_default((b.blocks.len() + 63) / 64);
+        for j in 0..b.contracts.len() {
+            if b.contracts[j].kind == CT_REQUIRES || b.contracts[j].kind == CT_ENSURES {
+                ir::site_mark(b, b.contracts[j], &mut bits);
+            }
+        }
+        for bi in 0..b.blocks.len() {
+            let t = b.blocks.at(bi).term;
+            if !ir::in_blocks(&bits, bi as u32) || t.kind != ir::TM_CALL || t.callee.node == NODE_NONE || (t.callee.node & NODE_BODY) != 0 {
+                continue;
+            }
+            if self.pkg().modules.at(t.callee.module as usize).has_ast && self.ast_of(t.callee.module).attr_of(
+                t.callee.node,
+                AttrKind::ATTR_OPAQUE,
+            ) != null {
+                let k = t.callee.module as u64 << 32 | t.callee.node as u64;
+                if !self.reveal.contains(&k) {
+                    self.reveal.push(k);
+                }
+            }
+        }
+    }
+
     // Whether `d` is a lemma.
     fn is_lemma(self: &Self, d: DefId) bool {
         if !self.is_ghost(d) {
@@ -19400,7 +31019,8 @@ extend<const B: usize> Prover<B> {
 
     // Whether every call of function `d` ends: its kept body has no loop and calls no function that may
     // not end (itself included, `depth` calls deep, except under its `decreases`); a call that panics
-    // ends, as does an integer or float method the walk models (`wide_kind`, `soft_kind`). Ghost code
+    // ends, as does an integer or float method or an unaligned load or store the walk models (`wide_kind`,
+    // `soft_kind`, `unal_kind`). Ghost code
     // assumes the `ensures` of such a callee (`v.len()` in an `invariant`), and reads the body of such a
     // `const fn` as its definition (`call_value`).
     fn ends(self: &mut Self, d: DefId, depth: u32) bool {
@@ -19411,13 +31031,17 @@ extend<const B: usize> Prover<B> {
     // only into a conformance that ends (`call_value`), and keeps it an unknown value otherwise, so a
     // definition that makes such calls is still one value per argument. Not for assuming `ensures`.
     fn ends_k(self: &mut Self, d: DefId, depth: u32, dispatch: bool) bool {
-        if self.total(d) || self.panics(d) || self.wide_kind(d) != 0 || self.soft_kind(d) != 0 {
+        if self.total(d) || self.panics(d) || self.wide_kind(d) != 0 || self.soft_kind(d) != 0 || self.unal_kind(d) != 0 {
             return true;
         }
         if dispatch && d.node != NODE_NONE && self.iface_fn(d) && self.ast_of(d.module).ext(d.node).function.body == NODE_NONE {
             return true;
         }
-        if d.node == NODE_NONE || (d.node & NODE_BODY) != 0 || depth > 8 {
+        if d.node == NODE_NONE || (d.node & NODE_BODY) != 0 {
+            return false;
+        }
+        if depth > 8 {
+            self.ends_open = true;
             return false;
         }
         let key = d.module as u64 << 32 | d.node as u64 | pick(dispatch, 1u64 << 31, 0u64);
@@ -19426,17 +31050,401 @@ extend<const B: usize> Prover<B> {
         }
         // A call back to a function being asked is a recursion: it may not end, unless it calls itself
         // under its proved measure (`decreases`).
-        self.ends_memo.insert(key, false);
+        if self.ends_busy.contains(&key) {
+            self.ends_open = true;
+            return false;
+        }
+        let open0 = replace(&mut self.ends_open, false);
+        self.ends_busy.push(key);
+        let r = self.ends_body(d, depth, dispatch);
+        let _ = self.ends_busy.pop();
+        if r || !self.ends_open {
+            self.ends_memo.insert(key, r);
+        }
+        self.ends_open = self.ends_open || open0;
+        return r;
+    }
+
+    // Whether every call of `const fn` `d` that ends writes no memory: its kept body writes and borrows
+    // mutably only its own locals, drops nothing, and calls only functions that read only, `depth` calls
+    // deep. Such a call is no memory event, and its value is its body's in this state (`call_value`).
+    fn reads_only(self: &mut Self, d: DefId, depth: u32) bool {
+        if d.node == NODE_NONE || (d.node & NODE_BODY) != 0 || !self.is_const_fn(d) {
+            return false;
+        }
+        if self.total(d) || self.wide_kind(d) != 0 || self.soft_kind(d) != 0 {
+            return true;
+        }
+        if depth > 8 {
+            self.ro_open = true;
+            return false;
+        }
+        let key = d.module as u64 << 32 | d.node as u64;
+        if let Some(v) = self.ro_memo.get(&key) {
+            return *v;
+        }
+        if self.ro_busy.contains(&key) {
+            self.ro_open = true;
+            return false;
+        }
+        let open0 = replace(&mut self.ro_open, false);
+        self.ro_busy.push(key);
+        let r = self.ends(d, 0) && self.reads_only_body(d, depth);
+        let _ = self.ro_busy.pop();
+        if r || !self.ro_open {
+            self.ro_memo.insert(key, r);
+        }
+        self.ro_open = self.ro_open || open0;
+        return r;
+    }
+
+    // Whether call `t` of body `b` is a modeled element or range access, whose bounds `bounds_check`
+    // proves.
+    fn index_call(self: &mut Self, b: &ir::CoreBody, t: &ir::Terminator) bool {
+        let k = self.sq_kind(b, b.module, t);
+        return k == VK_INDEX || k == VK_SINDEX || k == VK_INDEX_MUT || k == VK_SINDEX_MUT || k == VK_RANGE || k == VK_RANGE_MUT;
+    }
+
+    // The name function `d` declares, `?` for a function value.
+    fn fn_name(self: &Self, d: DefId) String {
+        if d.node == NODE_NONE || (d.node & NODE_BODY) != 0 || !self.pkg().modules.at(d.module as usize).has_ast {
+            return String::from_str("?");
+        }
+        let a = self.ast_of(d.module);
+        return String::from_str(self.text(d.module, a.at_const(a.ext_name(d.node)).span));
+    }
+
+    // Whether a call of `d`, a function without a contract, may panic: a panic, a callee with a
+    // `panics if`, or in its kept body an operation that may overflow (not of a float), a check, or a call
+    // of a callee that may, `depth` calls deep. An `extern` function, an intrinsic and a callee with a
+    // contract and no `panics if` do not (their own proofs). A call of a function value or of a type
+    // parameter's interface method panics as the argument does, outside the promise. A call of a function
+    // under way does not: a cycle panics only through its other calls.
+    fn may_panic_fn(self: &mut Self, d: DefId, depth: u32) u32 {
+        if d.node == NODE_NONE || (d.node & NODE_BODY) != 0 || !self.pkg().modules.at(d.module as usize).has_ast {
+            return 0;
+        }
+        let a = self.ast_of(d.module);
+        let sp = a.at_const(a.ext_name(d.node)).span;
+        if self.panics(d) {
+            return pick(self.exits(d), 0u32, self.mp_site(d.module, sp));
+        }
+        if a.at_const(d.node).kind == NodeKind::NODE_FUNCTION && a.ext(d.node).function.is_extern() {
+            return 0;
+        }
+        if self.iface_fn(d) || self.total(d) || self.unal_kind(d) != 0 {
+            return 0;
+        }
+        let c = self.contract_of(d);
+        if self.proves_no_panic(d, c) {
+            return pick(self.may_panic_clause(c), self.mp_site(d.module, sp), 0u32);
+        }
+        if self.is_ghost(d) || self.wide_kind(d) != 0 || self.soft_kind(d) != 0 {
+            return 0;
+        }
+        if depth > 8 {
+            self.mp_open = true;
+            return self.mp_site(d.module, sp);
+        }
+        let key = d.module as u64 << 32 | d.node as u64;
+        if let Some(v) = self.mp_memo.get(&key) {
+            return *v;
+        }
+        if self.mp_busy.contains(&key) {
+            self.mp_open = true;
+            return 0;
+        }
+        let open0 = replace(&mut self.mp_open, false);
+        self.mp_busy.push(key);
+        let r = self.may_panic_body(d, depth);
+        let _ = self.mp_busy.pop();
+        if r != 0 || !self.mp_open {
+            self.mp_memo.insert(key, r);
+        }
+        self.mp_open = self.mp_open || open0;
+        return r;
+    }
+
+    // Whether kept body `d` may panic other than in operations of its own: a check or a call
+    // (`may_panic_body`), 0 for no.
+    fn may_panic_calls(self: &mut Self, d: DefId) u32 {
+        let cbp = self.kept(d);
+        if cbp == null {
+            return 1;
+        }
+        let cb = unsafe &*cbp;
+        for blk in 0..cb.blocks.len() {
+            if self.site_block(cb, blk) {
+                continue;
+            }
+            let t = cb.blocks.at(blk).term;
+            if t.kind == ir::TM_ASSERT {
+                return 1;
+            }
+            if t.kind == ir::TM_CALL && t.intr == ir::CI_NONE {
+                let w = self.may_panic_fn(t.callee, 1);
+                if w != 0 {
+                    return w;
+                }
+            }
+        }
+        return 0;
+    }
+
+    // Whether block `blk` of body `cb` lies in a contract site's chain, which does not run.
+    const fn site_block(self: &Self, cb: &ir::CoreBody, blk: usize) bool {
+        for q in 0..cb.contracts.len() {
+            let cs = &cb.contracts[q];
+            if cs.chain as usize <= blk && blk < cs.cont as usize {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    // Whether the proof of function `d`, whose contract is `c`'s (`contract_of`), shows where it may
+    // panic: `c` states a clause, or `d`'s kept body holds one (a loop's `invariant`) that is not a
+    // pattern, a ghost site or a static assert (`no_panic`).
+    fn proves_no_panic(self: &Self, d: DefId, c: DefId) bool {
+        if self.contracted(c) || self.has_clause(c, CT_DECREASES) {
+            return true;
+        }
         let cbp = self.kept(d);
         if cbp == null {
             return false;
         }
         let cb = unsafe &*cbp;
-        // A loop of a definition runs in its walk, bounded by `DEF_BLOCKS`.
-        if !dispatch && has_cycle(cb) {
+        for j in 0..cb.contracts.len() {
+            let k = cb.contracts[j].kind;
+            if k != CT_PATTERN && k != CT_GHOST && k != CT_STATIC {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    // Whether function `d` states a `panics if` other than `false`.
+    fn may_panic_clause(self: &Self, d: DefId) bool {
+        if !self.has_clause(d, CT_PANICS) {
             return false;
         }
+        let a = self.ast_of(d.module);
+        let (cs, ce) = a.contracts_of(d.node);
+        for j in cs..ce {
+            let k = a.contracts.at(j as usize);
+            if k.kind == CT_PANICS && !(a.at_const(k.expr).kind == NodeKind::NODE_LITERAL && self.text(
+                d.module,
+                a.at_const(k.expr).span,
+            ) == "false") {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    // 1 + the index of site `sp` of module `m` in `mp_why`.
+    fn mp_site(self: &mut Self, m: ModuleId, sp: tok::Span) u32 {
+        self.mp_why.push((m, sp));
+        return self.mp_why.len() as u32;
+    }
+
+    // Where kept body `d` may panic (`may_panic_fn`); its contract sites' blocks do not run.
+    fn may_panic_body(self: &mut Self, d: DefId, depth: u32) u32 {
+        let cbp = self.kept(d);
+        if cbp == null {
+            let a = self.ast_of(d.module);
+            return self.mp_site(d.module, a.at_const(a.ext_name(d.node)).span);
+        }
+        let cb = unsafe &*cbp;
+        for blk in 0..cb.blocks.len() {
+            if self.site_block(cb, blk) {
+                continue;
+            }
+            let bb = cb.blocks.at(blk);
+            for sid in bb.stmt_start..bb.stmt_start + bb.stmt_len {
+                let st = *cb.statements.at(sid as usize);
+                if st.kind == ir::ST_ASSIGN && self.op_may_panic(d.module, cb, &st) && !self.loop_safe(cb, &st) {
+                    return self.mp_site(d.module, st.span);
+                }
+            }
+            let t = bb.term;
+            if t.kind == ir::TM_ASSERT {
+                return self.mp_site(d.module, t.span);
+            }
+            if t.kind == ir::TM_CALL && t.intr == ir::CI_NONE {
+                let w = self.may_panic_fn(t.callee, depth + 1);
+                if w != 0 {
+                    return w;
+                }
+            }
+        }
+        return 0;
+    }
+
+    // Whether assignment `st` of kept body `cb` of module `m` may panic (`may_panic`): not an operation of
+    // floats or of an address, a shift by a constant below the width or by an enum's tag (`tag_count`), a
+    // division or a remainder by a constant other than 0 and -1, or a check proved already.
+    fn op_may_panic(self: &Self, m: ModuleId, cb: &ir::CoreBody, st: &ir::Statement) bool {
+        let rv = cb.rvalues.at(st.rvalue as usize);
+        if !Self::may_panic(rv) {
+            return false;
+        }
+        if rv.kind == ir::RV_INTRINSIC {
+            return rv.c != ir::IN_BOUNDS_PROVEN && rv.c != ir::IN_RANGE_BOUNDS_PROVEN && rv.c != ir::IN_BOUNDS_GROUP_PROVEN;
+        }
+        let ty = cb.places.at(st.place as usize).ty;
+        // An address past its object is undefined, not a panic.
+        let (pm, pt) = self.resolve(m, ty);
+        if self.float_w(m, ty) != 0 || ty != TYPE_NONE && self.ast_of(pm).type_at(pt).kind == TypeKind::TYPE_POINTER {
+            return false;
+        }
+        if rv.kind != ir::RV_BINARY {
+            return true;
+        }
+        let y = cb.operands.at(rv.b as usize);
+        let op = rv.c;
+        let shift = op == tt::TokenType::LeftShift as u8 || op == tt::TokenType::RightShift as u8;
+        if y.kind != ir::OP_CONST || cb.constants.at(y.data as usize).kind != ir::CK_INT {
+            return !shift || !self.tag_count(m, cb, y, ty);
+        }
+        let c = cb.constants.at(y.data as usize);
+        let sm = pick(c.item.node != NODE_NONE, c.item.module, cb.module);
+        let mut k: i64 = 0;
+        if !c.int_value(&self.pkg().modules.at(sm as usize).source, &mut k) {
+            return true;
+        }
+        let (w, sg) = self.ty_of(m, ty);
+        if shift {
+            return w == W_OTHER || k < 0 || k >= w as i64;
+        }
+        if op == tt::TokenType::Slash as u8 || op == tt::TokenType::Percent as u8 {
+            return k == 0 || sg && k == -1;
+        }
+        return true;
+    }
+
+    // Whether shift count `y` of kept body `cb` (module `m`) is a local the body sets once (`set_once`), to a
+    // cast of a value of an enum whose every tag is below the width of type `ty` (`1u64 << f as u64`).
+    fn tag_count(self: &Self, m: ModuleId, cb: &ir::CoreBody, y: &ir::Operand, ty: TypeId) bool {
+        let src = set_once(cb, op_local(cb, y));
+        if src == NONE || cb.rvalues.at(src as usize).kind != ir::RV_CAST {
+            return false;
+        }
+        let x = cb.operands.at(cb.rvalues.at(src as usize).a as usize);
+        let (w, _) = self.ty_of(m, ty);
+        if x.ty == TYPE_NONE || w == W_OTHER {
+            return false;
+        }
+        let mut es = Vector::<u64>::new();
+        self.enum_invs(m, x.ty, &mut es);
+        if es.len() == 0 {
+            return false;
+        }
+        let mut q: usize = 0;
+        while q < es.len() {
+            if es[q + 1] >= w as u64 {
+                return false;
+            }
+            q += 3;
+        }
+        return true;
+    }
+
+    // Whether assignment `st` of kept body `cb` is a counted loop's own step or element check (`ir::RangeLoop`):
+    // its head compares the index with an end below it (`ind < end`) before the body, so in the body neither
+    // `ind + 1` nor the check of `ind` against an end the body sets once fails.
+    const fn loop_safe(self: &Self, cb: &ir::CoreBody, st: &ir::Statement) bool {
+        let rv = cb.rvalues.at(st.rvalue as usize);
+        let step = rv.kind == ir::RV_BINARY && rv.c == tt::TokenType::Plus as u8;
+        let check = rv.kind == ir::RV_INTRINSIC && rv.c == ir::IN_BOUNDS && rv.b == 2;
+        if !step && !check {
+            return false;
+        }
+        for q in 0..cb.ranges.len() {
+            let r = cb.ranges[q];
+            // The head's guard: `ind < end`, with `end` a constant or a local set once.
+            let hb = cb.blocks.at(r.head as usize);
+            let mut guard = false;
+            let mut end = NONE;
+            for sid in hb.stmt_start..hb.stmt_start + hb.stmt_len {
+                let g = cb.statements.at(sid as usize);
+                let gr = cb.rvalues.at(g.rvalue as usize);
+                let lt = g.kind == ir::ST_ASSIGN && gr.kind == ir::RV_BINARY && gr.c == tt::TokenType::LessThan as u8;
+                if lt && op_local(cb, cb.operands.at(gr.a as usize)) == r.ind {
+                    let eo = cb.operands.at(gr.b as usize);
+                    end = op_local(cb, eo);
+                    guard = eo.kind == ir::OP_CONST || end != NONE && set_once(cb, end) != NONE;
+                }
+            }
+            if !guard {
+                continue;
+            }
+            if step {
+                let one = cb.operands.at(rv.b as usize);
+                let mut by_one = false;
+                if one.kind == ir::OP_CONST {
+                    let k = cb.constants.at(one.data as usize);
+                    by_one = k.kind == ir::CK_INT && k.val == 1;
+                }
+                let pl = cb.places.at(st.place as usize);
+                if pl.base == r.ind && pl.proj_len == 0 && op_local(cb, cb.operands.at(rv.a as usize)) == r.ind && by_one {
+                    return true;
+                }
+            } else {
+                let io = cb.operands.at(cb.oper_pool[rv.a as usize] as usize);
+                let lo = cb.operands.at(cb.oper_pool[rv.a as usize + 1] as usize);
+                if end != NONE && op_local(cb, io) == r.ind && op_local(cb, lo) == end {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    fn reads_only_body(self: &mut Self, d: DefId, depth: u32) bool {
+        let cbp = self.kept(d);
+        if cbp == null {
+            return false;
+        }
+        let cb = unsafe &*cbp;
+        for sid in 0..cb.statements.len() {
+            let st = *cb.statements.at(sid);
+            if st.kind != ir::ST_ASSIGN {
+                continue;
+            }
+            if self.through_ptr(d.module, cb, st.place) {
+                return false;
+            }
+            let rv = *cb.rvalues.at(st.rvalue as usize);
+            if (rv.kind == ir::RV_REF || rv.kind == ir::RV_ADDR) && rv.b != 0 && self.through_ptr(d.module, cb, rv.a) {
+                return false;
+            }
+        }
+        // A call that does not return (`panic`) ends the path: it writes nothing a return reads.
+        for blk in 0..cb.blocks.len() {
+            let t = cb.blocks.at(blk).term;
+            if t.kind == ir::TM_DROP || t.kind == ir::TM_CALL && (t.intr != ir::CI_NONE || !self.panics(t.callee) && !self.reads_only(
+                t.callee,
+                depth + 1,
+            )) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    fn ends_body(self: &mut Self, d: DefId, depth: u32, dispatch: bool) bool {
+        let cbp = self.kept(d);
+        if cbp == null {
+            return false;
+        }
+        let cb = unsafe &*cbp;
+        // A loop of a definition runs in its walk, bounded by `DEF_BLOCKS`; a loop of a function with a
+        // `decreases` measure has its own, proved.
         let dec = self.has_clause(d, CT_DECREASES);
+        if !dispatch && !dec && has_cycle(cb) {
+            return false;
+        }
         for blk in 0..cb.blocks.len() {
             let t = cb.blocks.at(blk).term;
             if t.kind == ir::TM_CALL && !(dec && t.callee.node == d.node && t.callee.module == d.module) && !self.ends_k(
@@ -19447,7 +31455,6 @@ extend<const B: usize> Prover<B> {
                 return false;
             }
         }
-        self.ends_memo.insert(key, true);
         return true;
     }
 
@@ -19678,11 +31685,32 @@ extend<const B: usize> Prover<B> {
         // proves them too, `call`): its one walk starts from them and has every obligation.
         let im = self.iface_member(kb.body.owner);
         let inherits = im.node != NODE_NONE && !self.contracted(kb.body.owner) && self.contracted(im);
-        // A `@prove_exhaustive` function's own obligations are its runs' (`exhaustive_job`).
-        if !self.exhaustive(kb.body.owner) && !inherits {
+        let oa = self.ast_of(kb.body.owner.module);
+        let oc = oa.container_of(kb.body.owner.node);
+        self.own_iface = if (kb.body.owner.node & NODE_BODY) == 0 && oc != NODE_NONE && oa.at_const(oc).kind == NodeKind::NODE_INTERFACE {
+            kb.body.owner.module as u64 << 32 | oc as u64
+        } else {
+            u64::MAX
+        };
+        // The derived `eq`, `cmp`, `hash_into` and `clone` are the models the prover gives the reflection (the
+        // `ensures` of `reflect_any_eq`, `reflect_any_cmp`, `reflect_any_hash_into` and `reflect_clone`): their
+        // field loops unroll per type only in the emission.
+        let ow = kb.body.owner;
+        if ow.module == self.wreq.mid && ow.node == self.wreq.node || ow.module == self.wrcmp.mid && ow.node == self.wrcmp.node || ow.module == self.wrhash.mid && ow.node == self.wrhash.node || ow.module == self.wrclone.mid && ow.node == self.wrclone.node {
+            return;
+        }
+        // A `@prove_exhaustive` function's own obligations are its runs' (`exhaustive_job`). A wide integer's
+        // laws of its order are its model's, as its operations are (`wide_law`).
+        if !self.exhaustive(kb.body.owner) && !inherits && !self.wide_law(kb.body.owner) {
             self.prove_body(&kb.body, false);
         }
-        if im.node != NODE_NONE && (self.has_clause(im, CT_REQUIRES) || self.has_clause(im, CT_ENSURES) || self.has_clause(
+        self.cmp_foot(kb.body.owner, im);
+        // A wide integer's or a soft float's operation is its model (`wide_op`, `soft_op`): its body does not
+        // refine the interface's clauses, which the model meets.
+        let modeled = self.wide_kind(kb.body.owner) != 0 || self.soft_kind(kb.body.owner) != 0 || self.wide_law(
+            kb.body.owner,
+        );
+        if im.node != NODE_NONE && !modeled && (self.has_clause(im, CT_REQUIRES) || self.has_clause(im, CT_ENSURES) || self.has_clause(
             kb.body.owner,
             CT_REQUIRES,
         ) || self.has_clause(kb.body.owner, CT_PANICS)) {
@@ -19705,8 +31733,24 @@ extend<const B: usize> Prover<B> {
                 }
             }
             self.refine_all = inherits && !self.exhaustive(kb.body.owner);
+            let ct = self.clone_target(kb.body.owner);
+            if ct != TYPE_NONE {
+                self.clone_self = self.type_key(kb.body.owner.module, ct, 0);
+            }
             self.prove_body(&kb.body, true);
             self.refine_all = false;
+            // A `Clone` conformance whose type has `Eq` only under more bounds: its law (`clone_keeps`) once
+            // more, the parameters those bounds name taken to have `Eq` (`clone_eq_params`), for the instances
+            // the law covers; the interface's clauses alone.
+            let ps = self.clone_eq_params(kb.body.owner);
+            if ps.len() != 0 && self.refine != null {
+                self.cf_assumed = self.clone_params(kb.body.owner);
+                self.eq_assumed = ps;
+                self.prove_body(&kb.body, true);
+                self.eq_assumed.clear();
+                self.cf_assumed.clear();
+            }
+            self.clone_self = 0;
             self.refine = null;
         }
         if self.cost_on {
@@ -20226,6 +32270,63 @@ extend<const B: usize> Prover<B> {
 
     // The interface's method that method `d` of a conformance (`extend T as I`) implements, a
     // NODE_NONE def for another function.
+    // Whether `d` is a runtime function the lowering calls on a cancellation edge (`SI_CANCEL_*`).
+    const fn cancel_item(self: &Self, d: DefId) bool {
+        let p = self.pkg();
+        let ks: [loader::SugarItem; 5] = [
+            loader::SugarItem::SI_CANCEL_PROBE,
+            loader::SugarItem::SI_CANCEL_LBEGIN,
+            loader::SugarItem::SI_CANCEL_LEND,
+            loader::SugarItem::SI_CANCEL_MENTER,
+            loader::SugarItem::SI_CANCEL_MEXIT,
+        ];
+        for i in 0..5 {
+            let s = p.sugar_item(ks[i]);
+            if s.node == d.node && s.module == d.module {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    // Whether `d` is std's `Ord::cmp`, which writes no memory: an `Ord` type holds no cell, so its
+    // comparison reads its operands only (`Eq::eq` of a `RefCell` writes its borrow count).
+    fn cmp_member(self: &Self, d: DefId) bool {
+        let a = self.ast_of(d.module);
+        if d.module != self.word.mid || a.container_of(d.node) != self.word.node {
+            return false;
+        }
+        return self.text(d.module, a.at_const(a.ext_name(d.node)).span) == "cmp";
+    }
+
+    // Conformance method `d` of a comparison `im` (`cmp_member`): its footprint is empty, as a generic
+    // call of the comparison takes it (`foot_of`). Reported at the method's name.
+    fn cmp_foot(self: &mut Self, d: DefId, im: DefId) {
+        if im.node == NODE_NONE || !self.cmp_member(im) {
+            return;
+        }
+        let binds = Vector::<u64>::new();
+        let f = self.foot_of(d, &binds);
+        if f != FP_ALL && (f & FP_LEN) == 0 {
+            return;
+        }
+        let a = self.ast_of(d.module);
+        let sp = a.at_const(a.ext_name(d.node)).span;
+        let msg = format("cannot prove that this '{}' writes no memory", self.text(d.module, sp));
+        // In the method's own module, which a kept instance's body need not be.
+        let m0 = replace(&mut self.m, d.module);
+        self.report(
+            OB_TYPE_INV << 56 | INV_SUB_CMP_PURE << INV_SUB_SHIFT | sp.start as u64,
+            dc::CANNOT_PROVE_CONTRACT,
+            sp,
+            msg,
+            String::from_str(
+                "an order's comparison writes only locals or statics: a generic call keeps heap and parameter memory across it; call only functions that do the same",
+            ),
+        );
+        self.m = m0;
+    }
+
     fn iface_member(self: &Self, d: DefId) DefId {
         let none = DefId { module: 0, node: NODE_NONE };
         if d.node == NODE_NONE || (d.node & NODE_BODY) != 0 || !self.pkg().modules.at(d.module as usize).has_ast {
@@ -20293,7 +32394,10 @@ extend<const B: usize> Prover<B> {
         } else {
             NONE
         };
-        let frame = self.shell_frame(ib, b, &path.state, r);
+        let mut frame = self.shell_frame(ib, b, &path.state, r);
+        for q in 0..self.refine_olds.len() {
+            frame.set((self.refine_olds[q] >> 32) as usize, (self.refine_olds[q] & 0xFFFFFFFFu64) as u32);
+        }
         let none = tok::Span { start: 0, end: 0 };
         self.mem = &path.state;
         for j in 0..ib.contracts.len() {
@@ -20354,6 +32458,134 @@ extend<const B: usize> Prover<B> {
         self.sv.limit = self.budget;
     }
 
+    // Whether body `d` is a struct's invariant (the method `Parser::expand_invariants` makes, whose span
+    // starts at its first `invariant`).
+    fn is_inv_method(self: &Self, d: DefId) bool {
+        if d.node == NODE_NONE || (d.node & NODE_BODY) != 0 {
+            return false;
+        }
+        let sp = self.ast_of(d.module).at_const(d.node).span;
+        return sp.end >= sp.start + 9 && self.text(d.module, tok::Span::new(sp.start, sp.start + 9)) == "invariant";
+    }
+
+    // The invariants that read memory through a raw pointer (`reads_raw`) and the spec functions they
+    // reach that do: their reads must lie inside blocks they hold (`read_place`), so only a write the
+    // holder's proof sees changes that memory.
+    fn omi_set(self: &mut Self) {
+        if self.omi_done {
+            return;
+        }
+        self.omi_done = true;
+        let k = unsafe &*self.keep;
+        let mut stack = Vector::<DefId>::new();
+        for j in 0..k.kept.len() {
+            let d = k.kept.at(j).body.owner;
+            if self.is_inv_method(d) && self.reads_raw(d) {
+                stack.push(d);
+            }
+        }
+        for _s in 0..k.kept.len() * 4 + 4 {
+            if stack.len() == 0 {
+                break;
+            }
+            let d = stack.pop().unwrap();
+            let key = d.module as u64 << 32 | d.node as u64;
+            if self.omi.contains_key(&key) {
+                continue;
+            }
+            self.omi.insert(key, true);
+            let cbp = self.kept(d);
+            if cbp == null {
+                continue;
+            }
+            let cb = unsafe &*cbp;
+            for q in 0..cb.blocks.len() {
+                let t = cb.blocks.at(q).term;
+                if t.kind == ir::TM_CALL && t.callee.node != NODE_NONE && (t.callee.node & NODE_BODY) == 0 && self.reads_raw(
+                    t.callee,
+                ) {
+                    stack.push(t.callee);
+                }
+            }
+        }
+    }
+
+    // That the `ty` value pointer `r` points to lies inside a block no shared parameter lends: one a callee
+    // gave (`gift`), or one a source other than a shared parameter named at entry (`tk_atoms`), live at
+    // the current version. One holder per block makes each apart from the lent ones.
+    fn own_cover(self: &mut Self, r: u32, m: ModuleId, ty: TypeId) u32 {
+        let sz = self.size_term(m, ty);
+        return self.own_cover_sz(r, sz);
+    }
+
+    // Whether held atom `h` is live at `self.ov` and covers `[ra, ra + sz)` (`ra = ptr_addr(r)`).
+    fn atom_covers(self: &mut Self, h: u32, r: u32, ra: u32, sz: u32) u32 {
+        let x = self.tm.at(h);
+        let (p, bn) = (self.tm.args[x.a as usize], self.tm.args[(x.a + 1) as usize]);
+        let live = self.block_live(h, self.ov);
+        let fits = if p == r {
+            self.tm.cmp(T_LE, sz, bn)
+        } else {
+            let pa = self.ptr_addr(p);
+            let lo = self.tm.cmp(T_LE, pa, ra);
+            let end = self.tm.arith(T_ADD, ra, sz, W_INT, true);
+            let top = self.tm.arith(T_ADD, pa, bn, W_INT, true);
+            self.tm.and(lo, self.tm.cmp(T_LE, end, top))
+        };
+        return self.tm.and(live, fits);
+    }
+
+    // `own_cover` of `sz` bytes.
+    fn own_cover_sz(self: &mut Self, r: u32, sz: u32) u32 {
+        let mut hs = Vector::<u32>::new();
+        for j in 0..self.tk_src.len() {
+            if (self.tk_src[j] & SRC_REF) == 0 && !hs.contains(&self.tk_atoms[2 * j]) {
+                hs.push(self.tk_atoms[2 * j]);
+            }
+        }
+        for j in 0..self.held_all.len() {
+            let h = self.held_all[j];
+            if self.gift.contains_key(&h) && !hs.contains(&h) {
+                hs.push(h);
+            }
+        }
+        let ra = self.ptr_addr(r);
+        let mut g = self.tm.boolean(false);
+        for j in 0..hs.len() {
+            let c = self.atom_covers(hs[j], r, ra, sz);
+            g = self.tm.or(g, c);
+        }
+        return g;
+    }
+
+    // Whether the target type of shared reference type `ty` has an invariant that reads memory (`omi`).
+    fn omi_ty(self: &mut Self, m: ModuleId, ty: TypeId) bool {
+        let (rm, rt) = self.resolve(m, ty);
+        let y = *self.ast_of(rm).type_at(rt);
+        if y.kind != TypeKind::TYPE_REFERENCE || y.qualifier == TypeQualifier::TYPE_QUAL_MUT as u8 {
+            return false;
+        }
+        let mut binds = Vector::<u64>::new();
+        let d = self.inv_method(rm, y.as_data.elem, &mut binds);
+        return d.node != NODE_NONE && self.omi.contains_key(&(d.module as u64 << 32 | d.node as u64));
+    }
+
+    // That the `ty` value pointer `r` points to lies inside a block the path holds at the current version:
+    // at the block's start, or between its bytes (`held_all`, at most OMI_ATOMS).
+    fn held_cover(self: &mut Self, r: u32, m: ModuleId, ty: TypeId) u32 {
+        let sz = self.size_term(m, ty);
+        let ra = self.ptr_addr(r);
+        let mut g = self.tm.boolean(false);
+        let n = self.held_all.len();
+        let mut j = n;
+        while j > 0 && n - j < OMI_ATOMS {
+            j -= 1;
+            let c = self.atom_covers(self.held_all[j], r, ra, sz);
+            g = self.tm.or(g, c);
+        }
+        return g;
+    }
+
     fn walk_body(self: &mut Self, bp: *const ir::CoreBody, refining: bool, cap: u32) {
         let b = unsafe &*bp;
         self.m = b.module;
@@ -20364,6 +32596,7 @@ extend<const B: usize> Prover<B> {
         let own = !refining || self.refine_all;
         self.ghost_fn = self.is_ghost(b.owner);
         self.ghost_blk = self.ghost_fn;
+        self.reveal_scan(b);
         let facts = own && !self.ghost_fn && self.facts_wanted(b);
         let needs = self.needs_proof(b) || refining || self.ghost_fn;
         if !needs && !facts {
@@ -20395,11 +32628,42 @@ extend<const B: usize> Prover<B> {
         self.over = false;
         self.failed.clear();
         self.begin_sites(b, !own);
+        // A caller counts the blocks a clause names from its terms: an `@opaque` call shows none.
+        if self.ghost_fn && self.ast_of(b.owner.module).attr_of(b.owner.node, AttrKind::ATTR_OPAQUE) != null && self.body_owns(
+            b.owner,
+            0,
+        ) {
+            let a = self.ast_of(b.owner.module);
+            let sp = a.at_const(a.ext_name(b.owner.node)).span;
+            self.report(
+                OB_GHOST << 56 | 6 << 53 | sp.start as u64,
+                dc::CANNOT_PROVE_CONTRACT,
+                sp,
+                format("an '@opaque' spec function cannot name blocks ('owns', 'shares')"),
+                String::from_str(
+                    "its callers count the blocks a clause names from its terms, and an opaque call shows none",
+                ),
+            );
+        }
+        self.omi_on = false;
+        self.omi_lend = false;
+        if own {
+            self.omi_set();
+        }
+        if own && self.ghost_fn {
+            self.omi_on = self.omi.contains_key(&(b.owner.module as u64 << 32 | b.owner.node as u64));
+        }
+        if own && !self.ghost_fn && self.omi.len() != 0 {
+            for l in b.returns..b.returns + b.args {
+                self.omi_lend = self.omi_lend || self.omi_ty(b.module, b.locals.at(l as usize).ty);
+            }
+        }
         // A conversion into a pattern type is no contract of the function: it proves no overflow. Nor is a
-        // ghost statement (a lemma's call, a `ghost let`).
+        // ghost statement (a lemma's call, a `ghost let`), nor a `static_assert`.
         let mut clauses = false;
         for j in 0..b.contracts.len() {
-            clauses = clauses || b.contracts[j].kind != CT_PATTERN && b.contracts[j].kind != CT_GHOST;
+            let k = b.contracts[j].kind;
+            clauses = clauses || k != CT_PATTERN && k != CT_GHOST && k != CT_STATIC;
         }
         self.ovf = pick(clauses || self.ghost_fn, OVF_PROVE, OVF_KEEP);
         self.no_panic = clauses && !self.ghost_fn;
@@ -20413,7 +32677,6 @@ extend<const B: usize> Prover<B> {
         self.slot_ty.clear();
         self.slot_of.clear();
         fill(&mut self.slot_of, b.locals.len());
-        self.nlocals = b.locals.len() as u32;
         for l in b.returns..b.returns + b.args {
             let py = *self.ast_of(b.module).type_at(b.locals.at(l as usize).ty);
             // A pointer made from it reaches it as `leak` records (an escape, or an inline array alone).
@@ -20425,7 +32688,10 @@ extend<const B: usize> Prover<B> {
                 self.mem_list.push(self.slot_of[l as usize]);
             }
         }
+        self.field_slots(b);
         self.inv_scan(b);
+        self.drv_scan(b);
+        self.launder_check(b);
         self.own_scan(b);
         self.ctr_scan(b);
         let mut st = Vector::<u32>::new();
@@ -20451,6 +32717,22 @@ extend<const B: usize> Prover<B> {
                 self.sref.push(st[l as usize]);
             }
         }
+        // The `&mut` fields given slots: references to them.
+        let mut q: usize = 0;
+        while q < self.fld_slots.len() {
+            let (h, k, sl) = (self.fld_slots[q], self.fld_slots[q + 1], self.fld_slots[q + 2]);
+            self.forget(b, b.module, &mut st, sl);
+            let r = self.tm.make(Term::<B> { k: Num::<B>::zero(), a: sl, b: 0, op: T_MREF, w: W_OTHER, sg: false });
+            st.set(h as usize, self.tm.upd(st[h as usize], k, r));
+            q += 3;
+        }
+        self.p_entry.clear();
+        self.hdr_none.clear();
+        for l in b.returns..b.returns + b.args {
+            if !b.locals.at(l as usize).is_mutable && self.inv_locs.contains(&l) {
+                self.p_entry.push(l as u64 << 32 | st[l as usize] as u64);
+            }
+        }
         // The refinement walk starts from the interface's `requires`.
         let mut pc0 = Vector::<u32>::new();
         self.inv_enter(b, &st, &mut pc0);
@@ -20460,6 +32742,18 @@ extend<const B: usize> Prover<B> {
             let none = tok::Span { start: 0, end: 0 };
             self.mem = &st;
             let outer = replace(&mut self.subst, self.refine_subst.clone());
+            // The interface's `old(e)` values: `e` at the entry.
+            self.refine_olds.clear();
+            for j in 0..ib.contracts.len() {
+                let s = ib.contracts[j];
+                if (s.kind == CT_OLD || s.kind == CT_OLD_RUN) && s.value != ir::IR_NONE {
+                    let (_f, v) = self.chain(ib, ib.module, s, &frame, &pc0, true, none);
+                    let o = ib.places.at(ib.operands.at(s.value as usize).data as usize).base;
+                    if v != NONE {
+                        self.refine_olds.push(o as u64 << 32 | v as u64);
+                    }
+                }
+            }
             for j in 0..ib.contracts.len() {
                 if ib.contracts[j].kind == CT_REQUIRES {
                     let (f, _v) = self.chain(ib, ib.module, ib.contracts[j], &frame, &pc0, true, none);
@@ -20503,11 +32797,17 @@ extend<const B: usize> Prover<B> {
                 return;
             }
             if !self.spend() {
+                if self.over_at.len() == 0 {
+                    self.over_at = String::from_str("the walk of the body's paths");
+                }
                 self.budget_spent();
                 return;
             }
             let path = self.pop_path();
             self.run_block(b, path);
+        }
+        if self.over_at.len() == 0 {
+            self.over_at = String::from_str("the walk of the body's paths");
         }
         self.budget_spent();
     }
@@ -20521,10 +32821,25 @@ extend<const B: usize> Prover<B> {
         let nb = b.blocks.len();
         fill(&mut self.site_of_chain, nb);
         fill(&mut self.site_of_pred, nb);
+        fill(&mut self.chunk_of, nb);
+        for c in 0..nb {
+            let bb = b.blocks.at(c);
+            if bb.term.kind != ir::TM_GOTO || bb.stmt_len == 0 {
+                continue;
+            }
+            let s = b.statements.at((bb.stmt_start + bb.stmt_len - 1) as usize);
+            if s.kind == ir::ST_ASSIGN && b.rvalues.at(s.rvalue as usize).kind == ir::RV_INTRINSIC && b.rvalues.at(
+                s.rvalue as usize,
+            ).c == ir::IN_CHUNK && b.blocks.at(bb.term.t0 as usize).term.kind == ir::TM_SWITCH {
+                self.chunk_of.set(bb.term.t0 as usize, c as u32);
+            }
+        }
         self.gblk.clear();
         self.gblk.resize_default(nb);
         let mut gbits = Vector::<u64>::new();
         gbits.resize_default((nb + 63) / 64);
+        let mut sbits = Vector::<u64>::new();
+        sbits.resize_default((nb + 63) / 64);
         for j in 0..b.contracts.len() {
             let s = b.contracts[j];
             self.site_of_chain.set(s.chain as usize, j as u32);
@@ -20548,8 +32863,15 @@ extend<const B: usize> Prover<B> {
                 );
             }
         }
+        self.sblk.clear();
+        for j in 0..b.contracts.len() {
+            if b.contracts[j].kind == CT_STATIC {
+                ir::site_mark(b, b.contracts[j], &mut sbits);
+            }
+        }
         for x in 0..nb {
             self.gblk.set(x, ir::in_blocks(&gbits, x as u32));
+            self.sblk.push(ir::in_blocks(&sbits, x as u32));
         }
     }
 
@@ -20557,6 +32879,9 @@ extend<const B: usize> Prover<B> {
         // The exact walk: a stack, depth first.
         if !self.merging {
             if self.work.len() >= PATHS_MAX {
+                if self.over_at.len() == 0 {
+                    self.over_at = String::from_str("more paths than the walk keeps");
+                }
                 self.budget_spent();
                 return;
             }
@@ -20578,6 +32903,9 @@ extend<const B: usize> Prover<B> {
             }
         }
         if self.work_n as usize >= PATHS_MAX {
+            if self.over_at.len() == 0 {
+                self.over_at = String::from_str("more paths than the walk keeps");
+            }
             self.budget_spent();
             return;
         }
@@ -20669,6 +32997,16 @@ extend<const B: usize> Prover<B> {
                 a.aesc.push(b.aesc[j]);
             }
         }
+        for j in 0..b.copen.len() {
+            if !a.copen.contains(&b.copen[j]) {
+                a.copen.push(b.copen[j]);
+            }
+        }
+        for j in 0..b.links.len() {
+            if !a.links.contains(&b.links[j]) {
+                a.links.push(b.links[j]);
+            }
+        }
         for j in 0..b.views.len() {
             if !a.views.contains(&b.views[j]) {
                 a.views.push(b.views[j]);
@@ -20735,7 +33073,16 @@ extend<const B: usize> Prover<B> {
             self.own_site(b, path, s);
             return;
         }
-        if self.fx.rpo_of.len() > to as usize && self.fx.is_header(to) {
+        // A strip-mined loop is the source loop: its chunk enters the test block as a plain block, and its
+        // step starts the next iteration at the loop's head (`i < end`, then a new chunk) rather than at the
+        // test (`i < lim`, with `lim <= end`). That path reaches the body in every state the test's does, and
+        // the head's invariants cut the loop.
+        let ck = self.chunk_of[to as usize];
+        if ck != NONE && from != ck {
+            self.enter(b, path, from, b.blocks.at(to as usize).term.t0);
+            return;
+        }
+        if ck == NONE && self.fx.rpo_of.len() > to as usize && self.fx.is_header(to) {
             self.header(b, path, from, to);
             return;
         }
@@ -20750,7 +33097,21 @@ extend<const B: usize> Prover<B> {
         let sp = self.site_span(b.module, s);
         let none = tok::Span { start: 0, end: 0 };
         self.ov = path.ov;
-        let (f, v) = self.chain(b, b.module, s, &path.state, &path.pc, false, none);
+        // An `ensures` reads a parameter the body moved at its value: nothing writes an immutable one.
+        let mut es = Vector::<u32>::new();
+        if s.kind == CT_ENSURES {
+            for j in 0..self.p_entry.len() {
+                let l = (self.p_entry[j] >> 32) as usize;
+                if path.state[l] == NONE {
+                    if es.is_empty() {
+                        es = path.state.clone();
+                    }
+                    es.set(l, (self.p_entry[j] & 0xFFFFFFFFu64) as u32);
+                }
+            }
+        }
+        let est = pick(es.is_empty(), &path.state, &es);
+        let (f, v) = self.chain(b, b.module, s, est, &path.pc, false, none);
         // The blocks the clauses give the body are distinct (the caller proved it, `ov_apart`).
         if s.kind == CT_REQUIRES && !self.refining {
             self.src_mark(f, SRC_REQ | si);
@@ -20794,12 +33155,13 @@ extend<const B: usize> Prover<B> {
                 self.tm.or(self.pan_cond, f)
             };
         } else if s.kind == CT_PATTERN {
-            if let Some(example) = self.oblige_core(&path.pc, f, OB_PATTERN << 56 | si as u64, sp) {
+            let mut msg = String::from_str("cannot prove that this value matches its pattern type");
+            if let Some(example) = self.oblige_core(&path.pc, f, OB_PATTERN << 56 | si as u64, sp, &mut msg) {
                 self.report2(
                     OB_PATTERN << 56 | si as u64,
                     dc::CANNOT_PROVE_CONTRACT,
                     sp,
-                    String::from_str("cannot prove that this value matches its pattern type"),
+                    msg,
                     String::from_str(
                         "a value of a pattern type is a constant that matches, an 'as?' conversion, or a value the path shows matches",
                     ),
@@ -20813,9 +33175,16 @@ extend<const B: usize> Prover<B> {
             let trusted = self.ast_of(b.owner.module).attr_of(b.owner.node, AttrKind::ATTR_TRUSTED) != null;
             let goal = pick(trusted, self.tm.boolean(true), f);
             let key = OB_ENSURES << 56 | si as u64;
-            if let Some(example) = self.oblige_core(&path.pc, goal, key, sp) {
-                // Materialize diagnostic text and `source_line` only on actual failure.
-                let first = sp.end >= sp.start + 9 && self.text(b.module, tok::Span::new(sp.start, sp.start + 9)) == "invariant";
+            let first = sp.end >= sp.start + 9 && self.text(b.module, tok::Span::new(sp.start, sp.start + 9)) == "invariant";
+            let mut msg = String::from_str(
+                if first {
+                    "cannot prove the invariant of this static's first value"
+                } else {
+                    "cannot prove this 'ensures' clause"
+                },
+            );
+            if let Some(example) = self.oblige_core(&path.pc, goal, key, sp, &mut msg) {
+                // Materialize the note and `source_line` only on actual failure.
                 let rs = self.return_span(b, s.cont);
                 let note = if first {
                     String::from_str("a static's first value satisfies its invariant: each read assumes it")
@@ -20824,31 +33193,14 @@ extend<const B: usize> Prover<B> {
                 } else {
                     String::new()
                 };
-                self.report2(
-                    key,
-                    dc::CANNOT_PROVE_CONTRACT,
-                    sp,
-                    if first {
-                        String::from_str("cannot prove the invariant of this static's first value")
-                    } else {
-                        String::from_str("cannot prove this 'ensures' clause")
-                    },
-                    note,
-                    example,
-                );
+                self.report2(key, dc::CANNOT_PROVE_CONTRACT, sp, msg, note, example);
             }
         } else {
             // An invariant of a loop that never repeats: it holds when the loop starts, and after.
             let key = OB_INV_START << 56 | si as u64;
-            if let Some(example) = self.oblige_core(&path.pc, f, key, sp) {
-                self.report2(
-                    key,
-                    dc::CANNOT_PROVE_CONTRACT,
-                    sp,
-                    String::from_str("cannot prove that this 'invariant' holds when the loop starts"),
-                    String::new(),
-                    example,
-                );
+            let mut msg = String::from_str("cannot prove that this 'invariant' holds when the loop starts");
+            if let Some(example) = self.oblige_core(&path.pc, f, key, sp, &mut msg) {
+                self.report2(key, dc::CANNOT_PROVE_CONTRACT, sp, msg, String::new(), example);
             }
             path.pc.push(f);
         }
@@ -20956,9 +33308,13 @@ extend<const B: usize> Prover<B> {
         let rs = self.inv_end;
         if rs != NONE && path.state[rs as usize] != NONE {
             let (rk, rsp, what) = if back {
-                (9u64 << 52, b.blocks.at(from as usize).term.span, "at the end of this iteration")
+                (
+                    INV_SUB_LOOP_RECV_BACK << INV_SUB_SHIFT,
+                    b.blocks.at(from as usize).term.span,
+                    "at the end of this iteration"
+                )
             } else {
-                (14u64 << 52, b.blocks.at(h as usize).term.span, "where this loop starts")
+                (INV_SUB_LOOP_RECV_START << INV_SUB_SHIFT, b.blocks.at(h as usize).term.span, "where this loop starts")
             };
             let rty = self.loc_ty(b, rs as usize);
             let _ = self.inv_need(
@@ -20993,11 +33349,30 @@ extend<const B: usize> Prover<B> {
                 b,
                 &path.state,
                 &path.pc,
-                9 << 52 | h as u64,
+                INV_SUB_LOOP_BACK << INV_SUB_SHIFT | h as u64,
                 sp,
                 "at the end of this iteration",
                 NONE,
             );
+            // The locals the header holds no value in (`hdr_none`) hold none at the back edge either.
+            if let Some(hn) = self.hdr_none.get(&h) {
+                let hn = hn.clone();
+                for j in 0..hn.len() {
+                    if path.state[hn[j] as usize] != NONE && !self.inv_dead.contains(&hn[j]) {
+                        let f = self.tm.boolean(false);
+                        self.oblige(
+                            &path.pc,
+                            f,
+                            OB_TYPE_INV << 56 | INV_SUB_LOOP_HDR_NONE << INV_SUB_SHIFT | hn[j] as u64 << 32 | h as u64,
+                            sp,
+                            String::from_str(
+                                "cannot prove that a value the loop holds no value in at its start is moved or dropped at the end of this iteration",
+                            ),
+                            String::new(),
+                        );
+                    }
+                }
+            }
             self.inv_dead.clear();
             return;
         }
@@ -21064,7 +33439,12 @@ extend<const B: usize> Prover<B> {
                     continue;
                 }
                 let rv = *b.rvalues.at(st.rvalue as usize);
-                if (rv.kind == ir::RV_ADDR || rv.kind == ir::RV_REF || rv.kind == ir::RV_SLICE) && !self.owned_elem(
+                // A borrow that ends with a call of the loop reaches nothing past the iteration.
+                let ends_in = switch self.chain_end.get(&sid) {
+                    Some(e) => self.chain_only[b.places.at(rv.a as usize).base as usize] && self.fx.lblocks.contains(e),
+                    None => false,
+                };
+                if (rv.kind == ir::RV_ADDR || rv.kind == ir::RV_REF || rv.kind == ir::RV_SLICE) && !ends_in && !self.owned_elem(
                     b,
                     b.places.at(rv.a as usize),
                 ) && !self.has_deref(b, b.places.at(rv.a as usize), 0) && !self.mem_from(
@@ -21102,6 +33482,12 @@ extend<const B: usize> Prover<B> {
         let mut pevent = false;
         // The `[]mut` parameters the loop's memory events may reach (`reached_params`; all bits: unknown).
         let mut lreach: u64 = 0;
+        let mut none0 = Vector::<u32>::new();
+        for j in 0..self.inv_locs.len() {
+            if path.state[self.inv_locs[j] as usize] == NONE {
+                none0.push(self.inv_locs[j]);
+            }
+        }
         // An iteration's writes change what the walk's writes do (`havoc_write`). They run twice: the
         // second time each reads as unknown the references and members the loop writes (a reference one
         // iteration changes is the place another writes through).
@@ -21121,9 +33507,11 @@ extend<const B: usize> Prover<B> {
         }
         for j in 0..self.fx.lblocks.len() {
             let bb = *b.blocks.at(self.fx.lblocks[j] as usize);
+            // A contract chain's statements write only its own temporaries, which no later iteration reads.
+            let chain = ir::in_blocks(&self.cblocks, self.fx.lblocks[j]);
             for sid in bb.stmt_start..bb.stmt_start + bb.stmt_len {
                 let st = *b.statements.at(sid as usize);
-                if st.kind != ir::ST_ASSIGN {
+                if st.kind != ir::ST_ASSIGN || chain {
                     continue;
                 }
                 // A place the loop borrows mutably or takes the address of: whatever the borrow reaches may
@@ -21207,8 +33595,12 @@ extend<const B: usize> Prover<B> {
                     &bb.term,
                 );
                 eevent = eevent || elem;
-                event = event || !(quiet || ghost || param_write || elem);
-                if !(quiet || ghost || param_write || elem) {
+                // A call that writes no heap or parameter memory (an order's comparison, `foot_of`) changes
+                // only its result (and statics, when this body uses an invariant static).
+                let st_w = (self.has_st_inv || self.st_list.len() != 0) && self.may_write_static(b, &bb.term);
+                let pure = bb.term.kind == ir::TM_CALL && !ghost && !self.may_write(b, &bb.term) && !st_w;
+                event = event || !(quiet || ghost || param_write || elem || pure);
+                if !(quiet || ghost || param_write || elem || pure) {
                     lreach |= self.loop_reach(b, &ldef, &bb.term);
                 }
                 if k == VK_INDEX_MUT {
@@ -21234,12 +33626,17 @@ extend<const B: usize> Prover<B> {
                 let l = self.mem_list[j];
                 if lmem.contains(&l) || l as usize >= b.locals.len() && self.slot_lent(b, l, &lmem) {
                     self.escape(l);
+                    // A borrow of an earlier iteration may still reach it: no call of this one ends it.
+                    if l as usize < self.chain_only.len() && self.chain_only[l as usize] {
+                        path.copen.push(l as u64 << 32 | NONE as u64);
+                    }
                 }
             }
             self.mem_event(b, b.module, &mut path.state);
             path.esc = replace(&mut self.esc, Vector::<u32>::new());
             path.aesc = replace(&mut self.aesc, Vector::<u32>::new());
             path.views = replace(&mut self.views, Vector::<u64>::new());
+            path.links.clear();
             path.pend.clear();
             self.keep_param_views(b, b.module, &path.state, ep0, lreach | pskip);
         }
@@ -21259,6 +33656,23 @@ extend<const B: usize> Prover<B> {
                 path.pc.push(self.tm.or(first, below));
             }
         }
+        // A value of `inv_locs` with no value where the loop starts holds none at its header: an iteration
+        // moves or drops what it writes there before the back edge (`hdr_none`, checked there), as no
+        // iteration reads a value an earlier one left in a local that held none before the loop.
+        // Another path into the loop: the locals both hold no value in.
+        if let Some(hn) = self.hdr_none.get(&h) {
+            let mut both = Vector::<u32>::new();
+            for j in 0..none0.len() {
+                if hn.contains(&none0[j]) {
+                    both.push(none0[j]);
+                }
+            }
+            none0 = both;
+        }
+        for j in 0..none0.len() {
+            path.state.set(none0[j] as usize, NONE);
+        }
+        self.hdr_none.insert(h, none0);
         let mut ils = self.inv_locs.clone();
         if rs != NONE {
             ils.push(rs);
@@ -21302,12 +33716,15 @@ extend<const B: usize> Prover<B> {
 
     // Walk block `path.blk`: its statements, then its terminator.
     fn run_block(self: &mut Self, b: &ir::CoreBody, mut path: Path) {
+        self.links = replace(&mut path.links, Vector::<u64>::new());
         self.esc = replace(&mut path.esc, Vector::<u32>::new());
         self.aesc = replace(&mut path.aesc, Vector::<u32>::new());
         self.pend = replace(&mut path.pend, Vector::<u64>::new());
         self.views = replace(&mut path.views, Vector::<u64>::new());
+        self.copen = replace(&mut path.copen, Vector::<u64>::new());
         self.ov = path.ov;
         self.in_ghost = self.ghost_fn || self.gblk[path.blk as usize];
+        self.in_static = path.blk as usize < self.sblk.len() && self.sblk[path.blk as usize];
         self.ghost_blk = self.in_ghost;
         let bb = *b.blocks.at(path.blk as usize);
         let ovf = self.ovf;
@@ -21316,7 +33733,27 @@ extend<const B: usize> Prover<B> {
         self.mi_wrote = replace(&mut path.wrote, Vector::<u32>::new());
         self.mi_lds.clear();
         for sid in bb.stmt_start..bb.stmt_start + bb.stmt_len {
+            if self.links.len() != 0 {
+                let st = *b.statements.at(sid as usize);
+                if st.kind == ir::ST_ASSIGN {
+                    self.end_links(b, st.place);
+                    let rv = *b.rvalues.at(st.rvalue as usize);
+                    if tcl::rv_place(&rv) {
+                        self.end_links(b, rv.a);
+                    }
+                    let mut ops = Vector::<u32>::new();
+                    tcl::rv_operands(b, &rv, &mut ops);
+                    for k in 0..ops.len() {
+                        let op = *b.operands.at(ops[k] as usize);
+                        if op.kind != ir::OP_CONST {
+                            self.end_links(b, op.data);
+                        }
+                    }
+                    self.copied_links(b, &mut path.state, &ops);
+                }
+            }
             self.statement(b, b.module, &mut path.state, &mut path.pc, sid, false, ovf);
+            self.payload_moved(b, &mut path.state, sid);
         }
         let t = bb.term;
         let me = path.blk;
@@ -21338,10 +33775,12 @@ extend<const B: usize> Prover<B> {
         }
         if t.kind == ir::TM_CALL {
             self.call(b, &mut path, &t);
+            if self.copen.len() != 0 {
+                self.chain_close(path.blk);
+            }
         } else if t.kind == ir::TM_DROP {
             // The destructor assumes the value's invariant, and may panic past the other values.
-            self.ov_pre = self.ov;
-            self.recv_pre = self.recv_val(&path.state);
+            self.begin_ov_step(b, &path.state);
             let dty = b.places.at(t.a as usize).ty;
             let pl = *b.places.at(t.a as usize);
             let dead = pick(pl.proj_len == 0, pl.base, NONE);
@@ -21354,27 +33793,27 @@ extend<const B: usize> Prover<B> {
                     &path.pc,
                     dty,
                     dv,
-                    5 << 52 | t.span.start as u64,
+                    INV_SUB_DROP_VAL << INV_SUB_SHIFT | t.span.start as u64,
                     t.span,
                     "at this drop",
                 );
                 // The destructor takes the value's blocks.
-                self.ov_take.clear();
-                self.ov_take_sh.clear();
+                self.clear_ov_take();
                 self.ov_name(f, 0);
                 let tk0 = self.ov_take.clone();
                 self.lent_take(b, &path.state, &mut path.pc, &tk0, t.span);
                 self.ov_remove();
             }
             if self.inv_locs.len() != 0 {
+                let (ust, uskip) = self.overwrite_state(b, &path.state, &t, dead);
                 let fs = self.inv_unwind(
                     b,
-                    &path.state,
+                    &ust,
                     &path.pc,
-                    8 << 52 | t.span.start as u64,
+                    INV_SUB_DROP_UNWIND << INV_SUB_SHIFT | t.span.start as u64,
                     t.span,
                     "where this drop may panic",
-                    dead,
+                    uskip,
                 );
                 Self::inv_proved(&mut path.pc, &fs);
             }
@@ -21389,16 +33828,28 @@ extend<const B: usize> Prover<B> {
                 0u64,
                 ~0u64,
             );
+            let fr0 = self.fr_base.len();
+            let ovd = self.ov;
+            let (framed, fr_st) = self.frame_drop(b, &mut path.state, &pl, dty);
             self.keep_own = elem;
+            // The destructor reaches the values the dropped one is made from alone (`drv`): another value
+            // with an invariant it reaches none of keeps its state (`ev_spare`).
+            self.ev_spare = ~self.drv[pl.base as usize];
             self.mem_event(b, b.module, &mut path.state);
+            self.ev_spare = 0;
             self.keep_own = false;
+            if framed {
+                self.frame_rec(path.state[path.state.len() - 1], ep0, ovd, fr0, fr_st);
+            }
             self.keep_param_views(b, b.module, &path.state, ep0, skip);
             if elem {
                 let ev = self.fresh(b.module, pl.ty);
                 self.write_place(b, b.module, &mut path.state, t.a, ev, false);
             }
             if !self.ghost_fn {
-                self.inv_resume(b, &mut path, 8 << 52 | t.span.start as u64, dead);
+                self.uw_reach = self.drv[pl.base as usize];
+                self.inv_resume(b, &mut path, INV_SUB_DROP_UNWIND << INV_SUB_SHIFT | t.span.start as u64, dead, true);
+                self.uw_reach = 0;
             }
             // A dropped local holds no value: no later check reads it, and a write gives it a new one.
             if dead != NONE && self.inv_locs.contains(&dead) {
@@ -21406,9 +33857,11 @@ extend<const B: usize> Prover<B> {
             }
         }
         path.views = replace(&mut self.views, Vector::<u64>::new());
+        path.links = replace(&mut self.links, Vector::<u64>::new());
         path.esc = replace(&mut self.esc, Vector::<u32>::new());
         path.aesc = replace(&mut self.aesc, Vector::<u32>::new());
         path.pend = replace(&mut self.pend, Vector::<u64>::new());
+        path.copen = replace(&mut self.copen, Vector::<u64>::new());
         path.ov = self.ov;
         path.mi = replace(&mut self.mi_dirty, Vector::<u32>::new());
         path.fresh = replace(&mut self.mi_fresh, Vector::<u32>::new());
@@ -21425,7 +33878,7 @@ extend<const B: usize> Prover<B> {
                     b,
                     &path.state,
                     &path.pc,
-                    6 << 52 | t.span.start as u64,
+                    INV_SUB_ASSERT_UNWIND << INV_SUB_SHIFT | t.span.start as u64,
                     t.span,
                     "where this check may panic",
                     NONE,
@@ -21474,13 +33927,7 @@ extend<const B: usize> Prover<B> {
             self.own_check(&mut path.pc, t.span);
             // An edge whose condition the path refutes is never taken (`chain`).
             let mut live = Vector::<u64>::with_capacity(edges.len());
-            for j in 0..edges.len() {
-                let c = (edges[j] & 0xFFFFFFFFu64) as u32;
-                let nc = self.tm.not(c);
-                if !self.tm.is_false(c) && !path.pc.contains(&nc) {
-                    live.push(edges[j]);
-                }
-            }
+            self.prop_prune(&path.pc, &edges, &mut live);
             if live.len() == 0 {
                 return;
             }
@@ -21513,6 +33960,155 @@ extend<const B: usize> Prover<B> {
             }
         }
         // a return or an unreachable end: the path ends
+    }
+
+    // Normalize a boolean equality/disequality against `true`/`false` to its boolean literal, or NONE.
+    fn bool_norm(self: &mut Self, t: u32) u32 {
+        let x = self.tm.at(t);
+        if x.op == T_EQ {
+            if self.tm.is_true(x.a) {
+                return x.b;
+            }
+            if self.tm.is_true(x.b) {
+                return x.a;
+            }
+            if self.tm.is_false(x.a) {
+                return self.tm.not(x.b);
+            }
+            if self.tm.is_false(x.b) {
+                return self.tm.not(x.a);
+            }
+        } else if x.op == T_NE {
+            if self.tm.is_true(x.a) {
+                return self.tm.not(x.b);
+            }
+            if self.tm.is_true(x.b) {
+                return self.tm.not(x.a);
+            }
+            if self.tm.is_false(x.a) {
+                return x.b;
+            }
+            if self.tm.is_false(x.b) {
+                return x.a;
+            }
+        }
+        return NONE;
+    }
+
+    // Add conjuncts of `t` into `known` and `list`, normalizing `x == true/false`.
+    fn prop_add(self: &mut Self, known: &mut Set<u32>, list: &mut Vector<u32>, t: u32, depth: u32) {
+        if depth > 8 || list.len() >= 512 || self.tm.is_true(t) {
+            return;
+        }
+        let x = self.tm.at(t);
+        if x.op == T_AND {
+            self.prop_add(known, list, x.a, depth + 1);
+            self.prop_add(known, list, x.b, depth + 1);
+            return;
+        }
+        if !known.contains(&t) {
+            known.insert(t);
+            list.push(t);
+        }
+        let n = self.bool_norm(t);
+        if n != NONE && !known.contains(&n) {
+            known.insert(n);
+            list.push(n);
+        }
+    }
+
+    // Whether `t` is falsified by `known` (pure propositional check, bounded depth).
+    fn prop_false(self: &mut Self, known: &Set<u32>, t: u32, depth: u32) bool {
+        if depth > 6 {
+            return false;
+        }
+        if self.tm.is_false(t) {
+            return true;
+        }
+        let nt = self.tm.not(t);
+        if known.contains(&nt) {
+            return true;
+        }
+        let n = self.bool_norm(t);
+        if n != NONE {
+            return self.prop_false(known, n, depth + 1);
+        }
+        let x = self.tm.at(t);
+        if x.op == T_AND {
+            return self.prop_false(known, x.a, depth + 1) || self.prop_false(known, x.b, depth + 1);
+        }
+        if x.op == T_OR {
+            return self.prop_false(known, x.a, depth + 1) && self.prop_false(known, x.b, depth + 1);
+        }
+        return false;
+    }
+
+    // Keep only edges of `edges` not refuted by `pc` and non-invariant call definitions via unit propagation.
+    fn prop_prune(self: &mut Self, pc: &Vector<u32>, edges: &Vector<u64>, live: &mut Vector<u64>) {
+        let mut known = Set::<u32>::new();
+        let mut list = Vector::<u32>::new();
+        let mut def_seen = Set::<u32>::new();
+        for j in 0..pc.len() {
+            self.prop_add(&mut known, &mut list, pc[j], 0);
+        }
+        // Pull definitions of non-invariant boolean calls appearing in edge conditions.
+        for j in 0..edges.len() {
+            let mut c = (edges[j] & 0xFFFFFFFFu64) as u32;
+            if self.tm.at(c).op == T_NOT {
+                c = self.tm.at(c).a;
+            }
+            if !self.inv_terms.contains_key(&c) && !def_seen.contains(&c) {
+                def_seen.insert(c);
+                if let Some(d) = self.def_of.get(&c) {
+                    let df = self.defs[(*d) as usize];
+                    self.prop_add(&mut known, &mut list, df, 0);
+                }
+            }
+        }
+        for _r in 0..6 {
+            let n0 = list.len();
+            for j in 0..n0 {
+                let f = list[j];
+                let fx = self.tm.at(f);
+                if fx.op == T_CALL || fx.op == T_NOT && self.tm.at(fx.a).op == T_CALL {
+                    let call = pick(fx.op == T_CALL, f, fx.a);
+                    if !self.inv_terms.contains_key(&call) && !def_seen.contains(&call) {
+                        def_seen.insert(call);
+                        if let Some(d) = self.def_of.get(&call) {
+                            let df = self.defs[(*d) as usize];
+                            self.prop_add(&mut known, &mut list, df, 0);
+                        }
+                    }
+                } else if fx.op == T_OR {
+                    if self.prop_false(&known, fx.a, 0) {
+                        self.prop_add(&mut known, &mut list, fx.b, 0);
+                    } else if self.prop_false(&known, fx.b, 0) {
+                        self.prop_add(&mut known, &mut list, fx.a, 0);
+                    }
+                } else if fx.op == T_EQ && self.tm.is_bool(fx.a) {
+                    if known.contains(&fx.a) {
+                        self.prop_add(&mut known, &mut list, fx.b, 0);
+                    } else if known.contains(&fx.b) {
+                        self.prop_add(&mut known, &mut list, fx.a, 0);
+                    } else if self.prop_false(&known, fx.a, 0) {
+                        let nb = self.tm.not(fx.b);
+                        self.prop_add(&mut known, &mut list, nb, 0);
+                    } else if self.prop_false(&known, fx.b, 0) {
+                        let na = self.tm.not(fx.a);
+                        self.prop_add(&mut known, &mut list, na, 0);
+                    }
+                }
+            }
+            if list.len() == n0 {
+                break;
+            }
+        }
+        for j in 0..edges.len() {
+            let c = (edges[j] & 0xFFFFFFFFu64) as u32;
+            if !self.prop_false(&known, c, 0) {
+                live.push(edges[j]);
+            }
+        }
     }
 
     // Call `t` of a function in the caller's component (kept body `ci`): the callee's measure, over
@@ -21567,10 +34163,169 @@ extend<const B: usize> Prover<B> {
 
     // Call `t` on `path`: the callee's `requires` hold, its `decreases` measure decreases at a call of
     // the body's own function, and its `ensures` hold after it.
+    // A call of the walk; then each array or vector lent as a view that is still lent (`links`) is the
+    // view's elements after it, also where the call wrote through a copy of the view.
     fn call(self: &mut Self, b: &ir::CoreBody, path: &mut Path, t: &ir::Terminator) {
+        for k in 0..t.args_len {
+            let op = *b.operands.at(b.oper_pool[(t.args_start + k) as usize] as usize);
+            if op.kind != ir::OP_CONST {
+                self.end_links(b, op.data);
+            }
+        }
+        // A view the call does not take keeps its elements: no one else reaches the borrowed storage.
+        let taken = self.links_of(b, &mut path.state, t, false);
+        let ep0 = path.state[path.state.len() - 1];
+        // The links name places of this body: the callee's clauses walk other bodies. A view the call
+        // makes (`as_mut_slice`) joins them.
+        let lk = replace(&mut self.links, Vector::<u64>::new());
+        // The regions a callee with a footprint writes, named before the call (`frame_facts`).
+        let fr0 = self.fr_base.len();
+        let ovc = self.ov;
+        let (framed, fr_st) = self.frame_call(b, &mut path.state, t);
+        // A shared parameter lends blocks its invariant reads: a callee that may write memory gets no raw
+        // pointer into them.
+        if self.omi_lend && t.args_len != 0 && self.may_write(b, t) {
+            for j in 0..t.args_len {
+                let oid = b.oper_pool[(t.args_start + j) as usize];
+                let op = *b.operands.at(oid as usize);
+                if op.kind == ir::OP_CONST || op.ty == TYPE_NONE || !self.raw_ptr_ty(b.module, op.ty) {
+                    continue;
+                }
+                let pv = self.operand(b, b.module, &mut path.state, oid, false);
+                let (rm, rt) = self.resolve(b.module, op.ty);
+                let et = self.ast_of(rm).type_at(rt).as_data.elem;
+                let ey = *self.ast_of(rm).type_at(et);
+                // A `*void` names its first byte.
+                let void = ey.kind == TypeKind::TYPE_BUILTIN && !ey.has_pat() && unsafe ey.as_data.builtin == BuiltinType::BT_VOID;
+                let sz = pick(void, self.tm.int(Num::<B>::one(), self.pw, false), self.size_term(rm, et));
+                let g = self.own_cover_sz(pv, sz);
+                self.oblige(
+                    &path.pc,
+                    g,
+                    OB_TYPE_INV << 56 | INV_SUB_OMI_CALL_ARG << INV_SUB_SHIFT | j as u64 << 40 | t.span.start as u64,
+                    t.span,
+                    String::from_str(
+                        "cannot prove that this call gets no pointer into the blocks a shared parameter lends",
+                    ),
+                    String::from_str(
+                        "a shared parameter's invariant reads the memory of its blocks, and the callee may write memory through this pointer",
+                    ),
+                );
+            }
+        }
+        // A call reads its arguments and writes its result as an assignment does.
+        let w0 = self.wpc;
+        let s0 = self.wsp;
+        self.wpc = &mut path.pc;
+        self.wsp = t.span;
+        self.call_in(b, path, t);
+        self.wpc = w0;
+        self.wsp = s0;
+        let made = replace(&mut self.links, lk);
+        self.links.extend_copy(&made);
+        let ep1 = path.state[path.state.len() - 1];
+        if framed {
+            self.frame_rec(ep1, ep0, ovc, fr0, fr_st);
+        }
+        for q in 0..self.links.len() {
+            let sv = (self.links[q] & 0xFFFFFFFFu64) as u32;
+            if ep1 != ep0 && !taken.contains(&self.links[q]) && !self.sdef.contains_key(&(sv as u64 << 32 | ep1 as u64)) {
+                let v0 = self.view_s(sv, ep0);
+                self.sdef.insert(sv as u64 << 32 | ep1 as u64, v0);
+            }
+        }
+        let back = self.links.clone();
+        self.give_back(b, &mut path.state, &back, false);
+    }
+
+    // A statement that copies a view of `links` elsewhere (`let u = s;`): a call through the copy may write
+    // the storage, so the array or vector it views is unknown from here on, and its link ends.
+    fn copied_links(self: &mut Self, b: &ir::CoreBody, state: &mut Vector<u32>, ops: &Vector<u32>) {
+        for k in 0..ops.len() {
+            let op = *b.operands.at(ops[k] as usize);
+            if op.kind == ir::OP_CONST || b.places.at(op.data as usize).proj_len != 0 {
+                continue;
+            }
+            let v = state[b.places.at(op.data as usize).base as usize];
+            let mut q: usize = 0;
+            while q < self.links.len() {
+                if (self.links[q] & 0xFFFFFFFFu64) as u32 == v {
+                    let pl = (self.links[q] >> 32) as u32;
+                    let _ = self.links.swap_remove(q);
+                    self.write_place(b, b.module, state, pl, NONE, false);
+                } else {
+                    q += 1;
+                }
+            }
+        }
+    }
+
+    // The views lent from a place that overlaps place `pl` (one's projections a prefix of the other's, an
+    // index any index): an access of `pl` ends their borrow (the borrow checker's rule), so no later call
+    // writes through them.
+    fn end_links(self: &mut Self, b: &ir::CoreBody, pl: u32) {
+        let mut q: usize = 0;
+        while q < self.links.len() {
+            if overlaps(b, (self.links[q] >> 32) as u32, pl) {
+                let _ = self.links.swap_remove(q);
+            } else {
+                q += 1;
+            }
+        }
+    }
+
+    // The arrays lent as mutable views (`links`) call `t` of a definition's walk borrows: those an argument of
+    // it is the view of (a write through another copy leaves the definition unknown, `def_bad`).
+    fn links_of(self: &mut Self, b: &ir::CoreBody, state: &mut Vector<u32>, t: &ir::Terminator, all: bool) Vector<u64> {
+        let mut back = Vector::<u64>::new();
+        if self.links.len() == 0 {
+            return back;
+        }
+        for j in 0..t.args_len {
+            let oid = b.oper_pool[(t.args_start + j) as usize];
+            if b.operands.at(oid as usize).kind == ir::OP_CONST {
+                continue;
+            }
+            let x = self.operand(b, b.module, state, oid, all);
+            let mut q: usize = 0;
+            while q < self.links.len() {
+                if (self.links[q] & 0xFFFFFFFFu64) as u32 == x {
+                    back.push(self.links[q]);
+                }
+                q += 1;
+            }
+        }
+        return back;
+    }
+
+    // The arrays and vectors `back` (`links_of`) after the call: an array is its view's sequence in the
+    // memory epoch now, a vector a value whose view that sequence is (`vdef`).
+    fn give_back(self: &mut Self, b: &ir::CoreBody, state: &mut Vector<u32>, back: &Vector<u64>, all: bool) {
+        for q in 0..back.len() {
+            let sv = (back[q] & 0xFFFFFFFFu64) as u32;
+            let pl = (back[q] >> 32) as u32;
+            let view = self.view_s(sv, state[state.len() - 1]);
+            let (dm, dd) = self.decl_of(b.module, b.places.at(pl as usize).ty);
+            let a = if dd != NODE_NONE && dm == self.vecl.mid && dd == self.vecl.node {
+                let nv = self.tm.var(W_OTHER, false);
+                self.vdef.insert(nv, view);
+                nv
+            } else {
+                self.arr_of(view)
+            };
+            self.write_place(b, b.module, state, pl, a, all);
+        }
+    }
+
+    fn call_in(self: &mut Self, b: &ir::CoreBody, path: &mut Path, t: &ir::Terminator) {
         self.pdef.clear();
+
         // A byte copy into a block or an inline array: those bytes (`mem_copy`).
         if t.intr != ir::CI_NONE && self.mem_copy(b, path, t) {
+            return;
+        }
+        // A byte comparison of two sequences of bytes (`mem_compare`).
+        if self.mem_compare(b, path, t) {
             return;
         }
         // A wide integer's operation borrows its operands only to read them: no escape, no memory event.
@@ -21591,27 +34346,32 @@ extend<const B: usize> Prover<B> {
                 return;
             }
         }
-        self.ov_take.clear();
-        self.ov_take_sh.clear();
-        self.tk_atoms.clear();
-        self.tk_src.clear();
-        self.ov_pre = self.ov;
-        self.recv_pre = self.recv_val(&path.state);
+        // An unaligned load or store of the bytes of a view (`unal_read`, `unal_write`).
+        if self.unal_kind(t.callee) != 0 {
+            let r = self.unal_read(b, b.module, &mut path.state, &path.pc, t, false);
+            if r != NONE {
+                self.write_place(b, b.module, &mut path.state, b.dest_pool[t.dests_start as usize], r, false);
+                return;
+            }
+            if self.unal_write(b, path, t) {
+                return;
+            }
+        }
+        self.begin_ov_step(b, &path.state);
         // A lemma whose clauses name blocks or units takes and gives them as a call does; other ghost code
         // reads only.
         let ghost_callee = self.is_ghost(t.callee) && !(self.is_lemma(t.callee) && self.mentions_owns(t.callee));
         self.inv_call(b, path, t);
         // `forget` ends its value without its destructor: the value's blocks stay with the body.
         if self.is_forget(t.callee) {
-            self.ov_take.clear();
-            self.ov_take_sh.clear();
-            self.tk_atoms.clear();
-            self.tk_src.clear();
+            self.clear_ov_take();
         }
         let esc0 = self.esc.len();
         let aesc0 = self.aesc.len();
         // The `&mut` parameters' targets the call borrows (`param_reborrow`).
         let mut prb = Vector::<u32>::new();
+        // Those it borrows as shared references, with their values before the call (`keep_ghosts`).
+        let mut shg = Vector::<u32>::new();
         // An allocator's call: its size, and the block it moves (`own_after`).
         let ak = self.alloc_call(t.callee);
         let mut asize = NONE;
@@ -21769,10 +34529,15 @@ extend<const B: usize> Prover<B> {
                 let pl = *b.places.at(op.data as usize);
                 if !self.raw_reach(b, b.module, &mut path.state, &pl) {
                     let pr = self.place_ref(b, b.module, &mut path.state, &pl);
+                    self.shared_target(b, &path.state, t, j, pr, &mut shg);
                     if pr != NONE && self.tm.at(pr).op == T_MREF && self.param_reborrow(b, t, pr) {
                         prb.push(self.ref_target(pr));
                     } else {
                         self.borrow_reach(b, b.module, &mut path.state, &pl);
+                        // It ends with this call (`chain_close`).
+                        if self.chain_only[pl.base as usize] {
+                            self.copen.push(pl.base as u64 << 32 | path.blk as u64);
+                        }
                     }
                 }
             } else if !reads && op.kind != ir::OP_CONST && !self.shared_read(b, t, j) && !(b.places.at(op.data as usize).proj_len == 0 && self.scoped[b.places.at(
@@ -21782,6 +34547,7 @@ extend<const B: usize> Prover<B> {
                 let v = self.operand(b, b.module, &mut path.state, oid, false);
                 // A `&mut` parameter's whole target the call reborrows: the call's event gives it a new
                 // value, and no pointer reaches it after the call.
+                self.shared_target(b, &path.state, t, j, v, &mut shg);
                 if v != NONE && self.tm.at(v).op == T_MREF && self.param_reborrow(b, t, v) {
                     prb.push(self.ref_target(v));
                 } else {
@@ -21790,7 +34556,9 @@ extend<const B: usize> Prover<B> {
             }
         }
         let cid = self.call_seq + 1;
+        self.call_dom = NONE;
         let r0 = self.call_value(b, b.module, &mut path.state, t, false);
+        let dm = self.call_dom;
         self.own_check(&mut path.pc, t.span);
         // An unknown result of a small frozen aggregate type is the aggregate of its members (`eta`).
         let r = if t.dests_len == 1 && self.tm.at(r0).op == T_VAR {
@@ -21798,13 +34566,29 @@ extend<const B: usize> Prover<B> {
         } else {
             r0
         };
+        // A `str` aggregate returned by a helper such as `str::from_raw(ptr, len)`: record its view in the
+        // caller's state (`src_bytes` / `ptr_slice`).
+        if t.dests_len == 1 && r != NONE && self.tm.at(r).op == T_AGG && self.tm.at(r).b == 2 {
+            let dty = b.places.at(b.dest_pool[t.dests_start as usize] as usize).ty;
+            if self.is_str_ty(b.module, dty) {
+                let rx = self.tm.at(r);
+                let (ptr, len) = (self.tm.args[rx.a as usize], self.tm.args[(rx.a + 1) as usize]);
+                self.str_view_from_parts(b, b.module, &path.state, r, ptr, len);
+            }
+        }
         // A raw pointer result of a call that takes one mutable borrow: its `ensures` may say where it
         // points (`ptr_defs`).
         let borrow_one = t.dests_len == 1 && self.ast_of(b.module).type_at(
             b.places.at(b.dest_pool[t.dests_start as usize] as usize).ty,
         ).kind == TypeKind::TYPE_POINTER && self.one_borrow(b, t);
-        // A `const fn` whose value the walk computed (no fresh unknown) writes no memory.
-        let pure = self.tm.at(r).op == T_CALL || self.is_const_fn(d) && self.tm.at(r).op != T_VAR;
+        // No memory event: a function that reads only, one whose footprint writes no heap/parameter memory
+        // (and no statics when this body tracks an invariant static), and in ghost code also a call of such
+        // a footprint whose value the walk computed (no fresh unknown). A `const fn` runs at run time too,
+        // and may write memory there.
+        let st_w = (self.has_st_inv || self.st_list.len() != 0) && self.may_write_static(b, t);
+        let pure = self.reads_only(d, 0) || !self.may_write(b, t) && !st_w && (!ghost || self.tm.at(r).op == T_CALL || self.is_const_fn(
+            d,
+        ) && self.tm.at(r).op != T_VAR);
         let own = d.module == b.owner.module && d.node == b.owner.node;
         // A conformance's method with no contract of its own has the interface's (`contract_of`).
         let c = if own {
@@ -21820,6 +34604,37 @@ extend<const B: usize> Prover<B> {
             self.contract_body(c)
         };
         let cdm = c.module;
+        // A body with contracts proves that a callee without one does not panic, unless its kept body
+        // cannot (`may_panic_fn`): where the call may, the body's own `panics if` holds.
+        if self.no_panic && !self.in_ghost && self.chain_depth == 0 && !ghost && !self.proves_no_panic(d, c) && !self.panics(
+            d,
+        ) && !self.index_call(b, t) {
+            let w = self.may_panic_fn(d, 0);
+            if w != 0 {
+                // A `const fn` that may panic only in operations of its own: where the walk of its body at
+                // these arguments returns (`def_dom`).
+                let f = if dm != NONE && self.may_panic_calls(d) == 0 {
+                    dm
+                } else {
+                    self.tm.boolean(false)
+                };
+                let nm = self.fn_name(d);
+                let (wm, wsp) = self.mp_why[(w - 1) as usize];
+                let at = String::from_str(self.text(wm, wsp));
+                self.oblige(
+                    &path.pc,
+                    f,
+                    OB_PANIC << 56 | 5 << 53 | t.span.start as u64,
+                    t.span,
+                    format("cannot prove that '{}' does not panic at this call", nm.as_str()),
+                    format(
+                        "'{}' states no contract and may panic at '{}': give it a contract, or state a 'panics if' that holds here",
+                        nm.as_str(),
+                        at.as_str(),
+                    ),
+                );
+            }
+        }
         // A call back into the function's own component must decrease the measure too.
         let ci = self.kept_index(d);
         let scc = &self.shared().scc;
@@ -21859,6 +34674,8 @@ extend<const B: usize> Prover<B> {
             fill(&mut frame, cb.locals.len() + 1);
             let ne = cb.locals.len();
             frame.set(ne, path.state[path.state.len() - 1]);
+            // The automatic borrows of places no reference names (`place_ref`): parameter << 32 | place.
+            let mut unnamed = Vector::<u64>::new();
             for j in 0..t.args_len {
                 if cb.returns + j < cb.locals.len() as u32 {
                     let oid = b.oper_pool[(t.args_start + j) as usize];
@@ -21874,7 +34691,12 @@ extend<const B: usize> Prover<B> {
                             if pr != NONE {
                                 pr
                             } else {
-                                self.tm.var(W_OTHER, false)
+                                // A reference to the place's value: before the call for the `requires` and
+                                // the `old` values, after it for the `ensures` (below).
+                                let pd = b.operands.at(oid as usize).data;
+                                unnamed.push((cb.returns + j) as u64 << 32 | pd as u64);
+                                let v = self.read_place(b, b.module, &mut path.state, pd, false);
+                                self.tm.unary(T_REF, v, W_OTHER, false)
                             }
                         }
                     } else {
@@ -21953,7 +34775,7 @@ extend<const B: usize> Prover<B> {
                         format("cannot prove that '{}' does not panic at this call", name.as_str()),
                         format("the clause: {}", self.text(cm, csp)),
                     );
-                } else if s.kind == CT_DECREASES && own {
+                } else if s.kind == CT_DECREASES && own && !self.loop_site(cb, j as u32) {
                     let (_f, v) = self.chain(cb, cm, s, &frame, &path.pc, true, t.span);
                     let goal = self.decrease(v, path.m0);
                     self.oblige(
@@ -21967,14 +34789,25 @@ extend<const B: usize> Prover<B> {
                 }
             }
             self.mem = null;
+            let ep_pre = path.state[path.state.len() - 1];
             if !pure && !ghost {
                 self.alloc_event(b, path, t, ak, arecv);
                 self.forget_all(b, &mut path.state, &prb);
+                self.ghosts_back(b, &mut path.state, &shg);
             }
             let ne2 = cb.locals.len();
             frame.set(ne2, path.state[path.state.len() - 1]);
-            // At the callee's returns, a parameter it writes may hold another value than the argument.
-            let wm = self.param_writes(d, cb);
+            for q in 0..unnamed.len() {
+                let v = self.read_place(b, b.module, &mut path.state, (unnamed[q] & 0xFFFFFFFFu64) as u32, false);
+                frame.set((unnamed[q] >> 32) as usize, self.tm.unary(T_REF, v, W_OTHER, false));
+            }
+            // At the callee's returns, a parameter it writes may hold another value than the argument. Ghost
+            // code writes none.
+            let wm = if self.is_ghost(d) {
+                0u64
+            } else {
+                self.param_writes(d, cb)
+            };
             for l in cb.returns..cb.returns + cb.args {
                 if l - cb.returns >= 64 || (wm >> (l - cb.returns) as u64 & 1) != 0 {
                     self.forget(cb, cm, &mut frame, l);
@@ -21990,13 +34823,17 @@ extend<const B: usize> Prover<B> {
             // The callee proves that its `ensures` clauses do not overflow under its `requires`, which
             // the call proved: here their arithmetic is exact.
             let co = replace(&mut self.chain_ovf, OVF_EXACT);
+            let cp0 = replace(&mut self.clone_pre, pick(self.iface_method(d, &self.wclone) == "clone", ep_pre, NONE));
             for j in 0..cb.contracts.len() {
                 let s = cb.contracts[j];
                 if s.kind == CT_ENSURES && (!self.in_ghost || self.total(d) || self.ends(d, 0)) {
                     let (f, _v) = self.chain(cb, cm, s, &frame, &path.pc, true, t.span);
+                    // A variant literal it equates a value with: the value's tag and members (`ens_variants`).
+                    self.ens_variants(f, self.tm.boolean(true), 0);
                     // A view's equality becomes its definition as well (`view_defs`), as a modeled
                     // method's effect is; the fact stays for the terms made before it.
                     self.view_defs(f, 0);
+                    self.ma_defs(f, r, 0);
                     path.pc.push(f);
                     // The blocks the clauses give are distinct (the callee proved it at its return).
                     if !ghost_callee {
@@ -22012,12 +34849,14 @@ extend<const B: usize> Prover<B> {
                 self.pdef_esc = esc0 as u64 << 32 | aesc0 as u64;
             }
             self.chain_ovf = co;
+            self.clone_pre = cp0;
             self.mem = null;
             self.subst = outer;
         } else if !pure && !ghost {
             // A call that may write memory: a const fn call of frozen values writes none.
             self.alloc_event(b, path, t, ak, arecv);
             self.forget_all(b, &mut path.state, &prb);
+            self.ghosts_back(b, &mut path.state, &shg);
         }
         if self.ov_col == NONE && !ghost_callee {
             self.ov_apart(&path.pc, t.span);
@@ -22179,6 +35018,24 @@ extend<const B: usize> Prover<B> {
         }
     }
 
+    // The member address (`maddr`), or an element of its array (`member_elem`), that `ensures` fact `f`
+    // (parts of a conjunction `depth` deep) equates the call's result `r` with: `r` is that address
+    // (`ma_res`, `ma_path`).
+    fn ma_defs(self: &mut Self, f: u32, r: u32, depth: u32) {
+        let x = self.tm.at(f);
+        if x.op == T_AND && depth < 4 {
+            self.ma_defs(x.a, r, depth + 1);
+            self.ma_defs(x.b, r, depth + 1);
+            return;
+        }
+        if x.op == T_EQ && (x.a == r || x.b == r) {
+            let p = pick(x.a == r, x.b, x.a);
+            if self.ma_base.contains_key(&p) || self.member_elem(p).0 != NONE {
+                self.ma_res.insert(r, p);
+            }
+        }
+    }
+
     // Equality `f`, or the equality part of conjunction `f`; NONE for another.
     const fn eq_part(self: &Self, f: u32) u32 {
         let x = self.tm.at(f);
@@ -22264,11 +35121,35 @@ extend<const B: usize> Prover<B> {
     // borrow nowhere: its effect on the borrowed local is the call's own (`call_event`, `param_writes`).
     fn borrow_ends(self: &Self, b: &ir::CoreBody, t: &ir::Terminator) bool {
         for j in t.dests_start..t.dests_start + t.dests_len {
-            if !self.frozen(b.module, b.places.at(b.dest_pool[j as usize] as usize).ty) {
+            if !self.frozen(b.module, b.places.at(b.dest_pool[j as usize] as usize).ty) && !self.result_frees(t) {
                 return false;
             }
         }
         return self.one_borrow(b, t);
+    }
+
+    // Whether call `t`'s result holds no borrow the call takes: its callee names no lifetime, and its
+    // declared result type holds no reference or pointer but through the callee's type parameters, whose
+    // values the caller gave or the callee moved, as an argument's (`generic_value_param`).
+    fn result_frees(self: &Self, t: &ir::Terminator) bool {
+        let d = t.callee;
+        if d.node == NODE_NONE || (d.node & NODE_BODY) != 0 || !self.pkg().modules.at(d.module as usize).has_ast {
+            return false;
+        }
+        let a = self.ast_of(d.module);
+        if a.at_const(d.node).kind != NodeKind::NODE_FUNCTION || a.lifetimes_of(d.node).len != 0 {
+            return false;
+        }
+        let c = a.container_of(d.node);
+        if c != NODE_NONE && a.lifetimes_of(c).len != 0 {
+            return false;
+        }
+        let cbp = self.kept(d);
+        if cbp == null {
+            return false;
+        }
+        let cb = unsafe &*cbp;
+        return cb.returns == 1 && cb.locals.len() != 0 && self.frozen_d(cb.module, cb.locals.at(0).ty, 0, FZ_NO_BORROW);
     }
 
     // Whether `v`, an argument of call `t`, refers to the referent of a `&mut` parameter of body `b` and
@@ -22546,7 +35427,15 @@ extend<const B: usize> Prover<B> {
         }
     }
 
-    fn literal_blocks(self: &mut Self, cb: &ir::CoreBody, cm: ModuleId, rv: &ir::Rvalue, xs: &Vector<u32>, agg: u32) u32 {
+    fn literal_blocks(
+        self: &mut Self,
+        cb: &ir::CoreBody,
+        cm: ModuleId,
+        state: &mut Vector<u32>,
+        rv: &ir::Rvalue,
+        xs: &Vector<u32>,
+        agg: u32,
+    ) u32 {
         let y = *self.ast_of(cm).type_at(rv.target);
         if y.kind != TypeKind::TYPE_STRUCT && y.kind != TypeKind::TYPE_INSTANCE {
             return agg;
@@ -22568,8 +35457,25 @@ extend<const B: usize> Prover<B> {
             }
             let pt = *self.ast_of(cm).type_at(cb.operands.at(o as usize).ty);
             let et = pick(pt.kind == TypeKind::TYPE_POINTER, pt.as_data.elem, TYPE_NONE);
-            let k = self.tm.int(wide::<B>(j) + Num::<B>::one().shl(41), 64, false);
-            let no = self.own_after(cm, et, xs[j as usize]);
+            let k = self.tm.int(wide::<B>(j) + Num::<B>::one().shl(OWN_KEY_SHIFT), 64, false);
+            // A pointer read from an `@owned` field of a local struct that keeps it: that field's block.
+            let sb = self.own_src_block(cb, cm, state, xs[j as usize]);
+            let no = if sb != NONE {
+                sb
+            } else {
+                self.own_after(cm, et, xs[j as usize])
+            };
+            // The block's first element is the memory the pointer reaches now: a write through it before
+            // the field held it (`p[0] = value`).
+            if sb == NONE && et != TYPE_NONE && xs[j as usize] != self.null_ptr() {
+                let z = self.tm.int(Num::<B>::zero(), W_INT, true);
+                let (w, sg) = self.ty_of(cm, et);
+                let e0 = self.seq_at(no, z, w, sg);
+                let addr = self.elem_addr(xs[j as usize], z);
+                let ld = self.deref(state, addr, cm, et);
+                let f = self.tm.cmp(T_EQ, e0, ld);
+                self.anchor(no, f);
+            }
             out = self.tm.upd(out, k, no);
         }
         return out;
@@ -22621,12 +35527,15 @@ extend<const B: usize> Prover<B> {
                             *et = e;
                         }
                     }
-                    let ok = self.tm.int(wide::<B>(j) + Num::<B>::one().shl(41), 64, false);
+                    let ok = self.tm.int(wide::<B>(j) + Num::<B>::one().shl(OWN_KEY_SHIFT), 64, false);
                     return self.sel(v, ok, W_OTHER, false);
                 }
             }
         }
         // A field of a member (a union's too: `owned_path`), of the body's own module.
+        let mut keys = Vector::<u32>::new();
+        let mut tys = Vector::<TypeId>::new();
+        let mut kms = Vector::<ModuleId>::new();
         for l in 0..state.len() - 1 {
             let v = state[l];
             if v == NONE {
@@ -22637,9 +35546,9 @@ extend<const B: usize> Prover<B> {
             } else {
                 self.slot_ty[l - b.locals.len()]
             };
-            let mut keys = Vector::<u32>::new();
-            let mut tys = Vector::<TypeId>::new();
-            let mut kms = Vector::<ModuleId>::new();
+            keys.clear();
+            tys.clear();
+            kms.clear();
             if self.owned_path(b.module, ty, v, pv, NONE, 0, &mut keys, &mut tys, &mut kms) {
                 let n = tys.len() - 1;
                 let (rm, rt) = self.resolve(kms[n], tys[n]);
@@ -22705,7 +35614,7 @@ extend<const B: usize> Prover<B> {
                 let (rm, rt) = self.resolve(fm, ft);
                 let fy = *self.ast_of(rm).type_at(rt);
                 if mv == pv && fy.kind == TypeKind::TYPE_POINTER && (es == NONE || self.size_term(rm, fy.as_data.elem) == es) {
-                    keys.push(self.tm.int(wide::<B>(j) + Num::<B>::one().shl(41), 64, false));
+                    keys.push(self.tm.int(wide::<B>(j) + Num::<B>::one().shl(OWN_KEY_SHIFT), 64, false));
                     tys.push(ft);
                     kms.push(fm);
                     return true;
@@ -22746,15 +35655,15 @@ extend<const B: usize> Prover<B> {
                 let (am, aty) = self.pref_cty(e, n - 1);
                 let (m1, t1) = self.resolve(am, aty);
                 let ay = *self.ast_of(m1).type_at(t1);
-                if ay.kind == TypeKind::TYPE_ARRAY && !ay.arr_sym() && (es == NONE || self.size_term(
-                    m1,
-                    ay.as_data.arr.elem,
-                ) == es) {
+                if ay.kind == TypeKind::TYPE_ARRAY && (es == NONE || self.size_term(m1, ay.as_data.arr.elem) == es) {
                     idx = self.pref_key[(self.pref_at[e] + n - 1) as usize];
                     r = self.pref_array(p);
                 }
             }
         } else if x.op != T_MREF && x.op != T_REF {
+            let mut keys = Vector::<u32>::new();
+            let mut tys = Vector::<TypeId>::new();
+            let mut kms = Vector::<ModuleId>::new();
             for l in 0..state.len() - 1 {
                 let v = state[l];
                 if v == NONE {
@@ -22765,9 +35674,9 @@ extend<const B: usize> Prover<B> {
                 } else {
                     self.slot_ty[l - b.locals.len()]
                 };
-                let mut keys = Vector::<u32>::new();
-                let mut tys = Vector::<TypeId>::new();
-                let mut kms = Vector::<ModuleId>::new();
+                keys.clear();
+                tys.clear();
+                kms.clear();
                 // A shared reference's value: its block is read only.
                 let vx = self.tm.at(v);
                 let yt = *self.ast_of(b.module).type_at(ty);
@@ -22887,40 +35796,295 @@ extend<const B: usize> Prover<B> {
         return k;
     }
 
+    // A `str` made of a pointer to known bytes (`src_bytes` or a `[]u8`'s `ptr`/`len`): record its view (`vdef`).
+    fn str_view_from_parts(
+        self: &mut Self,
+        b: &ir::CoreBody,
+        cm: ModuleId,
+        state: &Vector<u32>,
+        agg: u32,
+        ptr: u32,
+        len: u32,
+    ) {
+        let es = self.tm.int(Num::<B>::one(), self.pw, false);
+        let e = switch self.ptr_slice.get(&ptr) {
+            Some(ep0) => *ep0,
+            None => 0u64,
+        };
+        let rk = (e & 0xFF) as u8;
+        if rk == RK_SLICE || rk == RK_SLICE_MUT {
+            let sx = (e >> 8 & 0xFFFFFFFFu64) as u32;
+            let sty = (e >> 40) as TypeId;
+            let (em, et) = self.slice_elem(cm, sty);
+            if et != TYPE_NONE && self.size_term(em, et) == es && len == self.slice_field(sx, true) {
+                let ep = self.slice_ep(cm, sty, state);
+                let vv = self.view_s(sx, ep);
+                self.vdef.insert(agg, vv);
+                return;
+            }
+        }
+        let (ss, si) = self.src_bytes(b, state, ptr, es);
+        let wi = if ss != NONE {
+            self.key_int(si)
+        } else {
+            NONE
+        };
+        let wn = self.widened(len, W_INT, true);
+        if wi != NONE && wn != NONE {
+            let hi = self.tm.arith(T_ADD, wi, wn, W_INT, true);
+            let sub = self.sub_seq(ss, wi, hi);
+            self.vdef.insert(agg, sub);
+        }
+    }
+
     // The bytes raw pointer `pv` points at, for elements of `es` bytes, as a sequence and the index of
     // the first: a block's or an inline array's (`ptr_target`), or the view of the slice or `str` whose
     // pointer member it is (after offsets); NONE, NONE for another pointer.
     fn src_bytes(self: &mut Self, b: &ir::CoreBody, state: &Vector<u32>, pv: u32, es: u32) (u32, u32) {
+        // An address of an array's element behind a shared reference (`shared_elem_addr`): the array's view.
+        {
+            let mut offs = Vector::<u32>::new();
+            let pb = self.ptr_base(pv, es, &mut offs);
+            if let Some(av) = self.vptr_v.get(&pb) {
+                let av = *av;
+                let k = *self.vptr_k.get(&pb).unwrap();
+                let e = *self.vptr_t.get(&pb).unwrap();
+                let (am, at) = ((e >> 32) as ModuleId, (e & 0xFFFFFFFFu64) as TypeId);
+                let y = *self.ast_of(am).type_at(at);
+                if es == NONE || self.size_term(am, y.as_data.arr.elem) == es {
+                    let ln = if y.arr_sym() {
+                        self.arr_len_term(am, at)
+                    } else {
+                        self.tm.int(wide::<B>(self.array_len(am, at)), W_NAT, false)
+                    };
+                    let mut xs = Vector::<u32>::new();
+                    xs.push(av);
+                    xs.push(ln);
+                    return self.seq_make(SQ_VIEWA, &xs), self.add_offs(k, &offs);
+                }
+            }
+        }
         let (r, idx, blk, old) = self.ptr_target(b, state, pv, es);
         if old != NONE {
             return self.target_seq(b, r, old, blk), idx;
         }
+        let (sx, ty, k) = self.ptr_member(b, state, pv, es);
+        if sx == NONE {
+            return NONE, NONE;
+        }
+        if self.is_slice_ty(b.module, ty) {
+            let ep = self.slice_ep(b.module, ty, state);
+            return self.view_s(sx, ep), k;
+        }
+        return self.view_v(sx), k;
+    }
+
+    // The slice or `str` value of a slot of `state` whose pointer member raw pointer `pv` is, after offsets
+    // in elements of `es` bytes: the value, its type, and the index key of the element `pv` points at;
+    // NONE, TYPE_NONE, NONE for another pointer.
+    fn ptr_member(self: &mut Self, b: &ir::CoreBody, state: &Vector<u32>, pv: u32, es: u32) (u32, TypeId, u32) {
         let mut offs = Vector::<u32>::new();
         let p = self.ptr_base(pv, es, &mut offs);
         let x = self.tm.at(p);
         if x.op != T_SEL || !self.tm.is_int(x.b) || self.tm.at(x.b).op != T_INT || !self.tm.at(x.b).k.is_zero() {
-            return NONE, NONE;
+            return NONE, TYPE_NONE, NONE;
         }
         for l in 0..state.len() - 1 {
-            if state[l] != x.a {
+            if state[l] == NONE {
                 continue;
             }
-            let ty = if l < b.locals.len() {
+            let lt = if l < b.locals.len() {
                 b.locals.at(l).ty
             } else {
                 self.slot_ty[l - b.locals.len()]
             };
+            // A view the local holds, or one a shared reference local refers to (`self: &str`).
+            let ly = *self.ast_of(b.module).type_at(lt);
+            let by_ref = ly.kind == TypeKind::TYPE_REFERENCE && ly.qualifier != TypeQualifier::TYPE_QUAL_MUT as u8;
+            let ty = pick(by_ref, ly.as_data.elem, lt);
             let (dm, dd) = self.decl_of(b.module, ty);
-            let z = self.tm.int(Num::<B>::zero(), 64, false);
-            if self.is_slice_ty(b.module, ty) {
-                let ep = self.slice_ep(b.module, ty, state);
-                return self.view_s(x.a, ep), self.add_offs(z, &offs);
+            let is_str = dd != NODE_NONE && dm == self.strv.mid && dd == self.strv.node;
+            if !self.is_slice_ty(b.module, ty) && !is_str {
+                continue;
             }
-            if dd != NODE_NONE && dm == self.strv.mid && dd == self.strv.node {
-                return self.view_v(x.a), self.add_offs(z, &offs);
+            // The view's elements are the units `es` counts: a `str`'s bytes, or a slice's of that size.
+            if es != NONE && !is_str {
+                let (rm, rt) = self.resolve(b.module, ty);
+                let sy = *self.ast_of(rm).type_at(rt);
+                let et = if sy.kind == TypeKind::TYPE_INSTANCE {
+                    self.ast_of(rm).instance(sy.as_data.inst).args[0]
+                } else {
+                    TYPE_NONE
+                };
+                if et == TYPE_NONE || self.size_term(rm, et) != es {
+                    continue;
+                }
+            }
+            let v = if by_ref {
+                self.deref(state, state[l], b.module, ty)
+            } else {
+                state[l]
+            };
+            if v == x.a {
+                let z = self.tm.int(Num::<B>::zero(), 64, false);
+                return x.a, ty, self.add_offs(z, &offs);
             }
         }
-        return NONE, NONE;
+        return NONE, TYPE_NONE, NONE;
+    }
+
+    // `ptr::read_unaligned` (1) or `ptr::write_unaligned` (2), else 0.
+    fn unal_kind(self: &Self, d: DefId) u8 {
+        if d.node == NODE_NONE || (d.node & NODE_BODY) != 0 || self.pkg().modules.at(d.module as usize).path.as_str() != "std::mem::ptr" {
+            return 0;
+        }
+        let a = self.ast_of(d.module);
+        if a.at_const(d.node).kind != NodeKind::NODE_FUNCTION {
+            return 0;
+        }
+        let n = self.text(d.module, a.at_const(a.ext_name(d.node)).span);
+        return if n == "read_unaligned" {
+            1
+        } else if n == "write_unaligned" {
+            2
+        } else {
+            0
+        };
+    }
+
+    // The index key of byte `k` of a value of `n` bytes stored from index key `at`, in the target's byte
+    // order (`big`).
+    fn byte_at(self: &mut Self, at: u32, k: u32, n: u32) u32 {
+        let j = pick(self.big, n - 1 - k, k);
+        if j == 0 {
+            return at;
+        }
+        let jt = self.tm.int(wide::<B>(j), 64, false);
+        return self.tm.arith(T_ADD, at, jt, 64, false);
+    }
+
+    // Call `t` of `ptr::read_unaligned::<T>` (`unal_kind`) of an integer or float `T` from the bytes of a
+    // block, an inline array, or a slice's or a `str`'s view (`src_bytes`): those bytes in the target's byte
+    // order, where the bytes lie inside (on `pc`; in a definition's walk a condition of the definition,
+    // `rd_conds`). NONE for another call.
+    fn unal_read(
+        self: &mut Self,
+        cb: &ir::CoreBody,
+        cm: ModuleId,
+        state: &mut Vector<u32>,
+        pc: &Vector<u32>,
+        t: &ir::Terminator,
+        all: bool,
+    ) u32 {
+        if t.dests_len != 1 || t.args_len != 1 || self.unal_kind(t.callee) != 1 {
+            return NONE;
+        }
+        let (w, sg) = self.ty_of(cm, cb.places.at(cb.dest_pool[t.dests_start as usize] as usize).ty);
+        if w != 8 && w != 16 && w != 32 && w != 64 {
+            return NONE;
+        }
+        let one = self.tm.int(Num::<B>::one(), self.pw, false);
+        let pv = self.operand(cb, cm, state, cb.oper_pool[t.args_start as usize], all);
+        let (ss, si) = self.src_bytes(cb, state, pv, one);
+        let wi = if ss == NONE {
+            NONE
+        } else {
+            self.key_int(si)
+        };
+        if wi == NONE {
+            return NONE;
+        }
+        let n = w as u32 / 8;
+        let nt = self.tm.int(wide::<B>(n), W_INT, true);
+        let hi = self.tm.arith(T_ADD, wi, nt, W_INT, true);
+        let inside = self.tm.cmp(T_LE, hi, self.seq_len(ss));
+        if self.def_walk {
+            self.rd_conds.push(inside);
+        } else if !self.holds_within(pc, inside, FACT_STEPS) {
+            return NONE;
+        }
+        let mut v = NONE;
+        for k in 0..n {
+            let byte = self.seq_at(ss, self.byte_at(si, k, n), 8, false);
+            let c = self.tm.unary(T_CAST, byte, w, false);
+            let part = if k == 0 {
+                c
+            } else {
+                self.tm.arith(T_SHL, c, self.tm.int(wide::<B>(8 * k), w, false), w, false)
+            };
+            v = if v == NONE {
+                part
+            } else {
+                self.tm.arith(T_BOR, v, part, w, false)
+            };
+        }
+        return if sg {
+            self.tm.unary(T_CAST, v, w, true)
+        } else {
+            v
+        };
+    }
+
+    // Call `t` of `ptr::write_unaligned::<T>` (`unal_kind`) of an integer or float `T` into the view of a
+    // `[]mut u8` (`ptr_member`) where the path shows the bytes inside: the view after a memory event is the
+    // old one with those bytes, in the target's byte order. False for another call.
+    fn unal_write(self: &mut Self, b: &ir::CoreBody, path: &mut Path, t: &ir::Terminator) bool {
+        if t.args_len != 2 || self.unal_kind(t.callee) != 2 {
+            return false;
+        }
+        let cm = b.module;
+        let vid = b.oper_pool[(t.args_start + 1) as usize];
+        let (w, _sg) = self.ty_of(cm, b.operands.at(vid as usize).ty);
+        if w != 8 && w != 16 && w != 32 && w != 64 {
+            return false;
+        }
+        let one = self.tm.int(Num::<B>::one(), self.pw, false);
+        let pv = self.operand(b, cm, &mut path.state, b.oper_pool[t.args_start as usize], false);
+        let (sx, sty, si) = self.ptr_member(b, &path.state, pv, one);
+        if sx == NONE || self.mut_view_ty(cm, sty) != 1 {
+            return false;
+        }
+        let wi = self.key_int(si);
+        if wi == NONE {
+            return false;
+        }
+        let n = w as u32 / 8;
+        let ep0 = path.state[path.state.len() - 1];
+        let view0 = self.view_s(sx, ep0);
+        let nt = self.tm.int(wide::<B>(n), W_INT, true);
+        let hi = self.tm.arith(T_ADD, wi, nt, W_INT, true);
+        let inside = self.tm.cmp(T_LE, hi, self.seq_len(view0));
+        if !self.holds_within(&path.pc, inside, FACT_STEPS) {
+            return false;
+        }
+        let x0 = self.operand(b, cm, &mut path.state, vid, false);
+        let x = self.tm.unary(T_CAST, x0, w, false);
+        let mut nview = view0;
+        for k in 0..n {
+            let sh = if k == 0 {
+                x
+            } else {
+                self.tm.arith(T_SHR, x, self.tm.int(wide::<B>(8 * k), w, false), w, false)
+            };
+            let mut xs = Vector::<u32>::new();
+            xs.push(nview);
+            xs.push(self.byte_at(si, k, n));
+            xs.push(self.tm.unary(T_CAST, sh, 8, false));
+            nview = self.seq_make(SQ_UPD, &xs);
+        }
+        self.mem_event(b, cm, &mut path.state);
+        let mut own: u64 = 0;
+        for l in b.returns..b.returns + b.args {
+            if path.state[l as usize] == sx {
+                own |= param_bit(b, l);
+            }
+        }
+        if own != 0 {
+            self.keep_param_views(b, cm, &path.state, ep0, own);
+        }
+        let ep1 = path.state[path.state.len() - 1];
+        self.sdef.insert(sx as u64 << 32 | ep1 as u64, nview);
+        return true;
     }
 
     // The block of allocator result `v` no field holds yet (`pend`), NONE for none.
@@ -22959,6 +36123,331 @@ extend<const B: usize> Prover<B> {
         return p, self.own_after(m, et, p);
     }
 
+    // Call `t` of `memcmp` whose operands point into sequences of bytes (`src_bytes`): its result is zero
+    // exactly where its `n` bytes of the one are those of the other, with no memory event; the ranges are
+    // checked inside their sequences. False for other operands.
+    fn mem_compare(self: &mut Self, b: &ir::CoreBody, path: &mut Path, t: &ir::Terminator) bool {
+        if t.args_len != 3 || t.dests_len != 1 || !self.is_memcmp(t.callee) {
+            return false;
+        }
+        let cm = b.module;
+        let one = self.tm.int(Num::<B>::one(), self.pw, false);
+        let pa = self.operand(b, cm, &mut path.state, b.oper_pool[t.args_start as usize], false);
+        let pb = self.operand(b, cm, &mut path.state, b.oper_pool[(t.args_start + 1) as usize], false);
+        let n0 = self.operand(b, cm, &mut path.state, b.oper_pool[(t.args_start + 2) as usize], false);
+        let (sa0, ia0) = self.src_bytes(b, &path.state, pa, one);
+        let (sb0, ib0) = self.src_bytes(b, &path.state, pb, one);
+        // Else two slices' elements of a type `T`, `n` the bytes of `cnt` of them (`cnt * sizeof(T)`): equal
+        // bytes are equal elements, and equal elements equal bytes where `T`'s values have one encoding
+        // each (`uenc`).
+        let mut uz = self.tm.boolean(true);
+        let mut ews: (u16, bool) = (W_OTHER, false);
+        let (sa, ia, sb, ib, n) = if sa0 != NONE && sb0 != NONE {
+            (sa0, ia0, sb0, ib0, self.index_key(n0))
+        } else {
+            let (xa, ta, ka) = self.ptr_member(b, &path.state, pa, NONE);
+            let (xb, tb, kb) = self.ptr_member(b, &path.state, pb, NONE);
+            if xa == NONE || xb == NONE || !self.is_slice_ty(cm, ta) || !self.is_slice_ty(cm, tb) {
+                return false;
+            }
+            let (ma, ea) = self.slice_elem(cm, ta);
+            let (mb, eb) = self.slice_elem(cm, tb);
+            if ea == TYPE_NONE || eb == TYPE_NONE || self.type_key(ma, ea, 0) != self.type_key(mb, eb, 0) {
+                return false;
+            }
+            let es = self.size_term(ma, ea);
+            let nx = self.tm.at(n0);
+            let cnt = if nx.op == T_MUL && nx.b == es {
+                nx.a
+            } else if nx.op == T_MUL && nx.a == es {
+                nx.b
+            } else {
+                NONE
+            };
+            if cnt == NONE {
+                return false;
+            }
+            uz = self.uenc(ma, ea);
+            ews = self.ty_of(ma, ea);
+            let epa = self.slice_ep(cm, ta, &path.state);
+            let epb = self.slice_ep(cm, tb, &path.state);
+            (self.view_s(xa, epa), ka, self.view_s(xb, epb), kb, self.index_key(cnt))
+        };
+        let wa = self.key_int(ia);
+        let wb = self.key_int(ib);
+        let wn = self.key_int(n);
+        if wa == NONE || wb == NONE || wn == NONE {
+            return false;
+        }
+        // From the start: the end is the count itself, as a range `0..n` spells it.
+        let ha = if self.tm.at(wa).op == T_INT && self.tm.at(wa).k.is_zero() {
+            wn
+        } else {
+            self.tm.arith(T_ADD, wa, wn, W_INT, true)
+        };
+        let hb = if self.tm.at(wb).op == T_INT && self.tm.at(wb).k.is_zero() {
+            wn
+        } else {
+            self.tm.arith(T_ADD, wb, wn, W_INT, true)
+        };
+        let la = self.seq_len(sa);
+        let lb = self.seq_len(sb);
+        let ga = self.tm.cmp(T_LE, ha, la);
+        let gb = self.tm.cmp(T_LE, hb, lb);
+        let g = self.tm.and(ga, gb);
+        self.oblige(
+            &path.pc,
+            g,
+            OB_BLOCK << 56 | 2 << 40 | t.span.start as u64,
+            t.span,
+            format("cannot prove that the bytes of this comparison are inside the sequences they are in"),
+            String::from_str("both operands must hold the bytes it names"),
+        );
+        path.pc.push(g);
+        let dp = b.dest_pool[t.dests_start as usize];
+        let (w, sg) = self.ty_of(cm, b.places.at(dp as usize).ty);
+        let r = self.tm.var(w, sg);
+        let z = self.tm.int(Num::<B>::zero(), w, sg);
+        let rz = self.tm.cmp(T_EQ, r, z);
+        // A comparison of whole sequences compares them, not their subranges.
+        let za = self.tm.int(Num::<B>::zero(), W_INT, true);
+        let fa = self.tm.cmp(T_EQ, wa, za);
+        let fla = self.tm.cmp(T_EQ, ha, la);
+        let fb = self.tm.cmp(T_EQ, wb, za);
+        let flb = self.tm.cmp(T_EQ, hb, lb);
+        let whole_a = self.tm.and(fa, fla);
+        let whole_b = self.tm.and(fb, flb);
+        let xa = if self.holds_within(&path.pc, whole_a, STAGE_STEPS) {
+            sa
+        } else {
+            self.sub_seq(sa, wa, ha)
+        };
+        let xb = if self.holds_within(&path.pc, whole_b, STAGE_STEPS) {
+            sb
+        } else {
+            self.sub_seq(sb, wb, hb)
+        };
+        let same = self.tm.cmp(T_EQ, xa, xb);
+        path.pc.push(self.imp(rz, same));
+        let back = self.imp(same, rz);
+        path.pc.push(self.imp(uz, back));
+        // Of bytes (elements of `u8` too), its sign: the order of the bytes compared (`bytes_less`), one way
+        // and the other.
+        let bytes = sa0 != NONE && sb0 != NONE || ews.0 == 8 && !ews.1;
+        if bytes && self.wbless.node != NODE_NONE {
+            // Of the ranges as such (`a.subrange(i, i + n)`), whether or not one is a whole sequence.
+            let ra = self.sub_seq(sa, wa, ha);
+            let rb = self.sub_seq(sb, wb, hb);
+            let key = skey_mix(0, self.wbless.mid as u64 << 32 | self.wbless.node as u64);
+            let mut xs = Vector::<u32>::new();
+            xs.push(ra);
+            xs.push(rb);
+            let lab = self.tm.call(key, &xs, W_BOOL, false);
+            xs[0] = rb;
+            xs[1] = ra;
+            let lba = self.tm.call(key, &xs, W_BOOL, false);
+            let neg = self.tm.cmp(T_LT, r, z);
+            let pos = self.tm.cmp(T_LT, z, r);
+            path.pc.push(self.tm.cmp(T_EQ, neg, lab));
+            path.pc.push(self.tm.cmp(T_EQ, pos, lba));
+        }
+        // Of elements: the equality takes its witness now (`goal_witnesses`), so that elements equivalent
+        // at each index (`ueq_fact`) make it.
+        if sa0 == NONE || sb0 == NONE {
+            self.seq_ext(same, xa, xb, ews.0, ews.1, 0, TYPE_NONE);
+            if let Some(f) = self.seqwit.get(&same) {
+                let wf = *f;
+                let _ = self.seqwit.remove(&same);
+                self.anchor(same, wf);
+            }
+        }
+        self.write_place(b, cm, &mut path.state, dp, r, false);
+        return true;
+    }
+
+    // The array member and element index that pointer `p` addresses (a member address, `maddr`, moved by
+    // element offsets): (the array's member address, the index, the array's type, its module), NONE when
+    // `p` is no such pointer.
+    fn member_elem(self: &mut Self, p: u32) (u32, u32, TypeId, ModuleId) {
+        let ek = u64_val::<B>(skey_mix(7, 0));
+        let ak = u64_val::<B>(skey_mix(16, T_ADD));
+        let mut a = p;
+        let mut extra = self.tm.int(Num::<B>::zero(), 64, false);
+        let mut es = NONE;
+        for _d in 0..PTR_DEPTH {
+            if let Some(e) = self.ma_res.get(&a) {
+                a = *e;
+            }
+            let x = self.tm.at(a);
+            if x.op == T_CALL && x.k == ek && x.b == 2 {
+                extra = self.tm.arith(T_ADD, extra, self.tm.args[(x.a + 1) as usize], 64, false);
+            } else if x.op == T_CALL && x.k == ak && x.b == 3 && (es == NONE || es == self.tm.args[(x.a + 2) as usize]) {
+                extra = self.tm.arith(T_ADD, extra, self.tm.args[(x.a + 1) as usize], 64, false);
+                es = self.tm.args[(x.a + 2) as usize];
+            } else {
+                break;
+            }
+            a = self.tm.args[x.a as usize];
+        }
+        // An element's address: a member address whose base is an array member's.
+        let e = switch self.ma_base.get(&a) {
+            Some(v) => *v,
+            None => {
+                return NONE, NONE, 0, 0;
+            },
+        };
+        let (bm, aty) = ((e >> 32) as ModuleId, (e & 0xFFFFFFFFu64) as TypeId);
+        let base = self.tm.args[self.tm.at(a).a as usize];
+        if !self.ma_base.contains_key(&base) || *self.ma_ty.get(&base).unwrap() != aty {
+            return NONE, NONE, 0, 0;
+        }
+        let (rm, rt) = self.resolve(bm, aty);
+        let ay = *self.ast_of(rm).type_at(rt);
+        if ay.kind != TypeKind::TYPE_ARRAY {
+            return NONE, NONE, 0, 0;
+        }
+        let outer = replace(&mut self.subst, self.ma_sub.get(&a).unwrap().clone());
+        let ok = es == NONE || es == self.size_term(rm, ay.as_data.arr.elem);
+        self.subst = outer;
+        if !ok {
+            return NONE, NONE, 0, 0;
+        }
+        let k = self.tm.args[(self.tm.at(a).a + 1) as usize];
+        return base, self.index_key(self.tm.arith(T_ADD, k, extra, 64, false)), aty, bm;
+    }
+
+    // Term `t`, a linear form of products by size `es` (`n * size_of(E)` after `Terms::arith` spreads it),
+    // over `es`: NONE for another term.
+    fn div_size(self: &mut Self, t: u32, es: u32, depth: u32) u32 {
+        let x = self.tm.at(t);
+        let ex = self.tm.at(es);
+        if depth > PTR_DEPTH {
+            return NONE;
+        }
+        if x.op == T_MUL && (x.a == es || x.b == es) {
+            return pick(x.a == es, x.b, x.a);
+        }
+        if x.op == T_INT && x.k.is_zero() {
+            return t;
+        }
+        if x.op == T_INT && ex.op == T_INT && !ex.k.is_zero() && (x.k % ex.k).is_zero() {
+            return self.tm.int(x.k / ex.k, x.w, x.sg);
+        }
+        if x.op == T_MUL && ex.op == T_INT && !ex.k.is_zero() && self.tm.at(x.a).op == T_INT && (self.tm.at(x.a).k % ex.k).is_zero() {
+            let c = self.tm.int(self.tm.at(x.a).k / ex.k, x.w, x.sg);
+            return self.tm.arith(T_MUL, c, x.b, x.w, x.sg);
+        }
+        if x.op == T_NEG {
+            let a = self.div_size(x.a, es, depth + 1);
+            return pick(a == NONE, NONE, self.tm.unary(T_NEG, a, x.w, x.sg));
+        }
+        if x.op == T_ADD || x.op == T_SUB {
+            let a = self.div_size(x.a, es, depth + 1);
+            let b = self.div_size(x.b, es, depth + 1);
+            if a == NONE || b == NONE {
+                return NONE;
+            }
+            return self.tm.arith(x.op, a, b, x.w, x.sg);
+        }
+        return NONE;
+    }
+
+    // Call `t` of `memcpy` or `memmove` from and to elements of arrays that are members of values behind
+    // raw pointers (`member_elem`), of `n * size_of(E)` bytes for the arrays' element type `E`: the
+    // destination array's `n` elements from the index become the source's, read before the copy, and the
+    // others stay, a write of that array (`next_write`). False for other operands.
+    fn mem_copy_member(self: &mut Self, b: &ir::CoreBody, path: &mut Path, t: &ir::Terminator, dst: u32) bool {
+        if t.intr == ir::CI_MEMSET || self.ma_base.is_empty() {
+            return false;
+        }
+        let cm = b.module;
+        let src = self.operand(b, cm, &mut path.state, b.oper_pool[(t.args_start + 1) as usize], false);
+        let (da, di, dty, dm) = self.member_elem(dst);
+        let (sa, si, sty, sm) = self.member_elem(src);
+        if da == NONE || sa == NONE {
+            return false;
+        }
+        // Each array's type, read and write under the substitution its address was named in (`ma_sub`).
+        let dsub = self.ma_sub.get(&da).unwrap().clone();
+        let ssub = self.ma_sub.get(&sa).unwrap().clone();
+        let walk = replace(&mut self.subst, dsub.clone());
+        let (r1, t1) = self.resolve(dm, dty);
+        self.subst = ssub.clone();
+        let (r2, t2) = self.resolve(sm, sty);
+        self.subst = walk.clone();
+        let (dy, sy) = (*self.ast_of(r1).type_at(t1), *self.ast_of(r2).type_at(t2));
+        let dn = self.array_len(r1, t1);
+        let sn = self.array_len(r2, t2);
+        if dn < 0 || sn < 0 || self.layout_key(r1, dy.as_data.arr.elem, 0) != self.layout_key(
+            r2,
+            sy.as_data.arr.elem,
+            0,
+        ) {
+            return false;
+        }
+        // The count: the bytes over the element's size.
+        self.subst = dsub.clone();
+        let es = self.size_term(r1, dy.as_data.arr.elem);
+        self.subst = walk.clone();
+        let n0 = self.operand(b, cm, &mut path.state, b.oper_pool[(t.args_start + 2) as usize], false);
+        let cnt = self.div_size(n0, es, 0);
+        if cnt == NONE {
+            return false;
+        }
+        let n = self.index_key(cnt);
+        let wdi = self.key_int(di);
+        let wsi = self.key_int(si);
+        let wn = self.key_int(n);
+        if wdi == NONE || wsi == NONE || wn == NONE {
+            return false;
+        }
+        let dhi = self.tm.arith(T_ADD, wdi, wn, W_INT, true);
+        let shi = self.tm.arith(T_ADD, wsi, wn, W_INT, true);
+        let dl = self.tm.int(wide::<B>(dn), W_INT, true);
+        let sl = self.tm.int(wide::<B>(sn), W_INT, true);
+        let z = self.tm.int(Num::<B>::zero(), W_INT, true);
+        let g = self.tm.and(
+            self.tm.and(self.tm.cmp(T_LE, z, wdi), self.tm.cmp(T_LE, dhi, dl)),
+            self.tm.and(self.tm.cmp(T_LE, z, wsi), self.tm.cmp(T_LE, shi, sl)),
+        );
+        self.oblige(
+            &path.pc,
+            g,
+            OB_BLOCK << 56 | 1 << 40 | t.span.start as u64,
+            t.span,
+            format("cannot prove that the bytes of this copy are inside the block or the array they are in"),
+            String::from_str("its destination and its source must hold the bytes it names"),
+        );
+        path.pc.push(g);
+        self.subst = dsub.clone();
+        let old = self.deref(&path.state, da, r1, t1);
+        self.subst = ssub;
+        let sv = self.deref(&path.state, sa, r2, t2);
+        self.subst = dsub;
+        let mut xs = Vector::<u32>::new();
+        xs.push(sv);
+        xs.push(self.tm.int(wide::<B>(sn), W_NAT, false));
+        let sview = self.seq_make(SQ_VIEWA, &xs);
+        let part = self.sub_seq(sview, wsi, shi);
+        let mut ys = Vector::<u32>::new();
+        ys.push(old);
+        ys.push(di);
+        ys.push(part);
+        ys.push(n);
+        let nv = self.tm.call(skey_mix(19, 0), &ys, W_OTHER, false);
+        self.next_write(&path.state, da, nv, r1, t1);
+        self.subst = walk;
+        let ep0 = path.state[path.state.len() - 1];
+        self.mem_event(b, cm, &mut path.state);
+        if self.mi_next.set {
+            self.mi_forward(&path.state, ep0);
+        }
+        if t.dests_len == 1 {
+            self.write_place(b, cm, &mut path.state, b.dest_pool[t.dests_start as usize], dst, false);
+        }
+        return true;
+    }
+
     // Call `t` of `memcpy`, `memmove` or `memset` (`Terminator.intr`) whose destination points into a
     // block or an inline array (`ptr_target`): its `n` bytes there become the source's (`src_bytes`;
     // unknown ones for another source), or the value's for `memset` (SQ_FILL), and the others stay, with no
@@ -22983,7 +36472,7 @@ extend<const B: usize> Prover<B> {
             let mut offs = Vector::<u32>::new();
             let (p, pb) = self.pend_target(rm, et, dst, &mut offs);
             if pb == NONE {
-                return false;
+                return self.mem_copy_member(b, path, t, dst);
             }
             pp = p;
             let z = self.tm.int(Num::<B>::zero(), 64, false);
@@ -23077,7 +36566,14 @@ extend<const B: usize> Prover<B> {
         let (m1, t1) = self.resolve(rm, rt);
         let mut xs = Vector::<u32>::new();
         xs.push(old);
-        xs.push(self.tm.int(wide::<B>(self.array_len(m1, t1)), W_NAT, false));
+        // A symbolic length (`[T; N]`) is its value in the walk's bindings (`arr_len_term`), as `array_view` has.
+        let y = *self.ast_of(m1).type_at(t1);
+        let ln = if y.kind == TypeKind::TYPE_ARRAY && y.arr_sym() {
+            self.arr_len_term(m1, t1)
+        } else {
+            NONE
+        };
+        xs.push(pick(ln != NONE, ln, self.tm.int(wide::<B>(self.array_len(m1, t1)), W_NAT, false)));
         return self.seq_make(SQ_VIEWA, &xs);
     }
 
@@ -23200,15 +36696,17 @@ extend<const B: usize> Prover<B> {
                 dv.push(self.deref(&path.state, r, m, ty));
             }
         }
+        let ep_pre = path.state[path.state.len() - 1];
+        let ov_pre = self.ov;
         self.call_event(b, path, t);
+        self.alloc_frame(b, path, t, ak, ep_pre, ov_pre);
         if dv.len() != 0 {
             let ep = path.state[path.state.len() - 1];
             for q in 0..dv.len() {
                 let (r, m, ty) = (self.mi_dirty[3 * q], self.mi_dirty[3 * q + 1] as ModuleId, self.mi_dirty[3 * q + 2]);
-                let (w, sg) = self.ty_of(m, ty);
-                let now = self.tm.make(Term::<B> { k: Num::<B>::zero(), a: r, b: ep, op: T_LOAD, w: w, sg: sg });
+                let now = self.load_of(r, ep, m, ty);
                 if now != dv[q] {
-                    self.mi_fwd.insert(now, dv[q]);
+                    self.fwd_put(now, dv[q], m, ty);
                 }
             }
         }
@@ -23277,15 +36775,107 @@ extend<const B: usize> Prover<B> {
         } else {
             pl.base
         };
-        let sty = self.proj_base_ty(b, pl, pick(deref, 1u32, 0u32));
-        // Only a field of the struct itself (`self.ptr[i]`): a deeper path forgets the struct.
-        if pl.proj_len != pick(deref, 3u32, 2u32) {
+        // An element of a block of the struct's own fields or of its members' (`self.tab.keys[i]`, fields
+        // all the way): that block's elements, its length kept; another path forgets the struct.
+        if !self.owned_elem(b, pl) {
             self.forget(b, b.module, state, l);
             return;
         }
+        let p = *pl;
         let v = state[l as usize];
-        let nv = self.own_forget(b.module, sty, v, 0);
+        let nv = self.forget_block(b, state, &p, pick(deref, 1u32, 0u32), v);
         state.set(l as usize, nv);
+    }
+
+    // Value `v` at projection `j` of owned element place `p` (`owned_elem`: fields down to an `@owned`
+    // field, then an index) with that element of the field's block unknown: the call receives it alone, and
+    // under the field's promise no other pointer reaches the block.
+    fn forget_block(self: &mut Self, b: &ir::CoreBody, state: &mut Vector<u32>, p: &ir::Place, j: u32, v: u32) u32 {
+        let pj = *b.projections.at((p.proj_start + j) as usize);
+        let bty = self.proj_base_ty(b, p, j);
+        if j + 2 == p.proj_len {
+            let k = self.own_key(b.module, bty, &pj);
+            let old = self.sel(v, k, W_OTHER, false);
+            let ix = *b.projections.at((p.proj_start + j + 1) as usize);
+            let i = if ix.kind == ir::PJ_INDEX_OP {
+                self.operand(b, b.module, state, ix.data, false)
+            } else {
+                self.tm.int(wide::<B>(ix.data), W_INT, true)
+            };
+            let et = self.ast_of(b.module).type_at(pj.ty).as_data.elem;
+            let fx = self.fresh(b.module, et);
+            let mut xs = Vector::<u32>::new();
+            xs.push(old);
+            xs.push(self.sq_index(i));
+            xs.push(fx);
+            return self.tm.upd(v, k, self.seq_make(SQ_UPD, &xs));
+        }
+        let k = self.proj_key(b, b.module, state, &pj, bty, false);
+        let sub = self.sel(v, k, W_OTHER, false);
+        let ns = self.forget_block(b, state, p, j + 1, sub);
+        return self.tm.upd(v, k, ns);
+    }
+
+    // Whether call `t` of an unknown callee (`FP_ALL`) is given one `&mut` into memory (`arg_foreign`) of a
+    // value that holds no pointer, and no other pointer: it writes that referent alone of the blocks a value
+    // holds, as the lent blocks' rule takes no block to be reached but through what the body gives. The write
+    // of a fresh value there is the call's memory event, a raw write's (`next_write`, `mi_forward`).
+    fn one_mut_write(self: &mut Self, b: &ir::CoreBody, path: &mut Path, t: &ir::Terminator) bool {
+        self.mi_next.set = false;
+        if t.callee.node != NODE_NONE && (self.is_ghost(t.callee) || self.alloc_call(t.callee) != AK_NONE) {
+            return false;
+        }
+        let mut binds = Vector::<u64>::new();
+        let _ = self.call_binds(b, b.module, t, &mut binds);
+        if t.callee.node != NODE_NONE && self.foot_of(t.callee, &binds) != FP_ALL {
+            return false;
+        }
+        let mut at = NONE;
+        for j in 0..t.args_len {
+            let op = *b.operands.at(b.oper_pool[(t.args_start + j) as usize] as usize);
+            if op.kind == ir::OP_CONST || op.ty == TYPE_NONE || self.arg_shared(b, t, j) || self.shared_read(b, t, j) {
+                continue;
+            }
+            if self.arg_foreign(b, path, t, j) {
+                if at != NONE {
+                    return false;
+                }
+                at = j;
+                continue;
+            }
+            let (rm, rt) = self.resolve(b.module, op.ty);
+            let y = *self.ast_of(rm).type_at(rt);
+            let vt = if !self.autoref(b, b.module, t, j) && y.kind == TypeKind::TYPE_REFERENCE {
+                y.as_data.elem
+            } else {
+                rt
+            };
+            if !self.holds_no_ref(rm, vt, 0) {
+                return false;
+            }
+        }
+        if at == NONE {
+            return false;
+        }
+        let oid = b.oper_pool[(t.args_start + at) as usize];
+        let op = *b.operands.at(oid as usize);
+        let (rm, rt) = self.resolve(b.module, op.ty);
+        let y = *self.ast_of(rm).type_at(rt);
+        let (addr, ty) = if self.autoref(b, b.module, t, at) {
+            let p = *b.places.at(op.data as usize);
+            (self.place_ref(b, b.module, &mut path.state, &p), op.ty)
+        } else if y.kind == TypeKind::TYPE_REFERENCE && y.qualifier == TypeQualifier::TYPE_QUAL_MUT as u8 {
+            (self.operand(b, b.module, &mut path.state, oid, false), y.as_data.elem)
+        } else {
+            (NONE, TYPE_NONE)
+        };
+        if addr == NONE || !self.holds_no_ref(b.module, ty, 0) {
+            return false;
+        }
+        let fx = self.fresh(b.module, ty);
+        self.mi_ghost = false;
+        self.next_write(&path.state, addr, fx, b.module, ty);
+        return self.mi_next.set;
     }
 
     // Call `t` may write memory: a new epoch, and the locals it was lent. It reaches no `[]mut` parameter
@@ -23317,7 +36907,11 @@ extend<const B: usize> Prover<B> {
         // The vectors lent as views the call is not given keep their values (their views' borrows have
         // ended or are not the call's).
         let keep = passed != ~0u64;
+        let wrote = self.one_mut_write(b, path, t);
         self.mem_event_keep(b, b.module, &mut path.state, keep, &vx);
+        if wrote {
+            self.mi_forward(&path.state, ep0);
+        }
         self.lent(b, &mut path.state, t);
         self.keep_param_views(b, b.module, &path.state, ep0, passed);
         for j in 0..t.args_len {
@@ -23674,7 +37268,7 @@ extend<const B: usize> Prover<B> {
     // argument) are new, the blocks' lengths and the other members keep theirs. A pointer member keeps its
     // value: a cell it reaches is memory.
     fn cell_refresh(self: &mut Self, m: ModuleId, ty: TypeId, v: u32) u32 {
-        let out0 = self.own_forget(m, ty, v, 0);
+        let out0 = self.own_forget(m, ty, v, 0, true);
         let (rm, rt) = self.resolve(m, ty);
         let y = *self.ast_of(rm).type_at(rt);
         let (dm, dn) = self.decl_of(rm, rt);
@@ -23690,7 +37284,8 @@ extend<const B: usize> Prover<B> {
             if mt == TYPE_NONE || my.kind == TypeKind::TYPE_POINTER || self.ast_of(dm).attr_of(f, AttrKind::ATTR_OWNED) != null {
                 continue;
             }
-            // A member of a type parameter: the instance's argument.
+            // A member of a type parameter: the instance's argument. A member whose own bytes hold no cell
+            // keeps its value: what its pointers reach is memory, and its blocks are `own_forget`'s.
             let (mut fm, mut ft) = (dm, mt);
             let mut free = false;
             if my.kind == TypeKind::TYPE_GENERIC {
@@ -23701,12 +37296,12 @@ extend<const B: usize> Prover<B> {
                         if unsafe self.ast_of(dm).list(ag.generics)[i as usize] == my.as_data.decl && i as u8 < it.n {
                             fm = rm;
                             ft = it.args[i as usize];
-                            free = self.cell_free_of(rm, ft, NODE_NONE);
+                            free = self.no_cell_in(rm, ft, 0, 0, NODE_NONE, false);
                         }
                     }
                 }
             } else {
-                free = self.cell_free_of(dm, mt, NODE_NONE);
+                free = self.no_cell_in(dm, mt, 0, 0, NODE_NONE, false);
             }
             if !free {
                 let k = self.tm.int(wide::<B>(j), 64, false);
@@ -23726,7 +37321,13 @@ extend<const B: usize> Prover<B> {
     // argument was checked. `depth` levels deep.
     // `no_cell` of type `ty` of module `m`, a member of struct `gd` of `m` (NODE_NONE outside one), once
     // per type and struct (`cell_free`).
-    fn cell_free_of(self: &mut Self, m: ModuleId, ty: TypeId, gd: NodeId) bool {
+    fn cell_free_of(self: &mut Self, m0: ModuleId, ty0: TypeId, gd: NodeId) bool {
+        // Keyed by the type the substitution gives (`Self` of an interface's clauses is the caller's type);
+        // one that names a parameter inside depends on the substitution: not kept.
+        let (m, ty) = self.resolve(m0, ty0);
+        if self.subst.len() != 0 && self.mentions_generic(m, ty, 0) || self.cf_assumed.len() != 0 {
+            return self.no_cell(m, ty, 0, pick(gd == NODE_NONE, 0, m), gd);
+        }
         let k = m as u64 << 32 | ty as u64;
         if let Some(e) = self.cell_free.get(&k) {
             if *e >> 1 == gd as u64 {
@@ -23757,10 +37358,30 @@ extend<const B: usize> Prover<B> {
         if y.kind == TypeKind::TYPE_POINTER || y.kind == TypeKind::TYPE_REFERENCE {
             return !through || self.no_cell_in(rm, y.as_data.elem, depth + 1, gm, gd, through);
         }
-        if y.kind == TypeKind::TYPE_ARRAY && !y.arr_sym() {
+        // An array's length, symbolic or not, holds no cell.
+        if y.kind == TypeKind::TYPE_ARRAY {
             return self.no_cell_in(rm, y.as_data.arr.elem, depth + 1, gm, gd, through);
         }
         if y.kind == TypeKind::TYPE_GENERIC {
+            // A parameter a walk of `Clone`'s law takes to hold none (`cf_assumed`).
+            if self.cf_assumed.contains(&(y.module as u64 << 32 | y.as_data.decl as u64)) {
+                return true;
+            }
+            // A const parameter, a value; a parameter bounded by `Hash` or `Ord`, whose types hold none (the
+            // type checker's `check_hash_conformance`).
+            let ga = self.ast_of(y.module);
+            if ga.at_const(y.as_data.decl).kind == NodeKind::NODE_GENERIC_PARAM {
+                if unsafe ga.ext(y.as_data.decl).generic_param.is_const {
+                    return true;
+                }
+                let bs = ga.ext(y.as_data.decl).generic_param.bounds;
+                for k in 0..bs.len {
+                    let bd = ga.resolution_def(unsafe ga.list(bs)[k as usize]);
+                    if bd.node != NODE_NONE && (bd.module == self.whash.mid && bd.node == self.whash.node || bd.module == self.wbhash.mid && bd.node == self.wbhash.node || bd.module == self.word.mid && bd.node == self.word.node) {
+                        return true;
+                    }
+                }
+            }
             // A parameter of the struct whose arguments were checked.
             if gd == NODE_NONE || y.module != gm || !self.pkg().modules.at(gm as usize).has_ast {
                 return false;
@@ -23773,11 +37394,15 @@ extend<const B: usize> Prover<B> {
             }
             return false;
         }
-        if y.kind != TypeKind::TYPE_STRUCT && y.kind != TypeKind::TYPE_INSTANCE {
+        if y.kind != TypeKind::TYPE_STRUCT && y.kind != TypeKind::TYPE_ENUM && y.kind != TypeKind::TYPE_INSTANCE {
             return false;
         }
         let (dm, dn) = self.decl_of(rm, rt);
-        if dn == NODE_NONE || !self.pkg().modules.at(dm as usize).has_ast || self.ast_of(dm).at_const(dn).kind != NodeKind::NODE_STRUCT {
+        if dn == NODE_NONE || !self.pkg().modules.at(dm as usize).has_ast {
+            return false;
+        }
+        let dk = self.ast_of(dm).at_const(dn).kind;
+        if dk != NodeKind::NODE_STRUCT && dk != NodeKind::NODE_ENUM {
             return false;
         }
         if dm == self.wcore.mid && dn == self.wcore.node {
@@ -23796,32 +37421,58 @@ extend<const B: usize> Prover<B> {
                 }
             }
         }
-        // A struct's or a union's members: a union holds a cell where one of its members does.
+        // A struct's or a union's members, an enum's variant payloads: a union holds a cell where one of
+        // its members does.
         let ag = unsafe self.ast_of(dm).ext(dn).aggregate;
         for j in 0..ag.members.len {
-            let mt = self.ast_of(dm).member_ty(unsafe self.ast_of(dm).list(ag.members)[j as usize]);
-            let my = *self.ast_of(dm).type_at(mt);
-            let ok = if through {
-                self.no_cell_in(dm, mt, depth + 1, dm, dn, through)
-            } else if my.kind == TypeKind::TYPE_GENERIC {
-                // A member of a parameter's type: the argument's own storage.
-                let gs = ag.generics;
-                let mut a = TYPE_NONE;
-                for i in 0..gs.len {
-                    if my.module == dm && unsafe self.ast_of(dm).list(gs)[i as usize] == my.as_data.decl && i as u8 < it.n {
-                        a = it.args[i as usize];
+            let mid = unsafe self.ast_of(dm).list(ag.members)[j as usize];
+            let mn = *self.ast_of(dm).at_const(mid);
+            if dk == NodeKind::NODE_STRUCT {
+                if !self.member_no_cell(dm, dn, self.ast_of(dm).member_ty(mid), rm, &it, depth, through) {
+                    return false;
+                }
+            } else if mn.kind == NodeKind::NODE_VARIANT {
+                let ps = mn.as_data.variant.payload;
+                for p in 0..ps.len {
+                    let mt = self.ast_of(dm).member_ty(unsafe self.ast_of(dm).list(ps)[p as usize]);
+                    if !self.member_no_cell(dm, dn, mt, rm, &it, depth, through) {
+                        return false;
                     }
                 }
-                self.no_cell_in(rm, a, depth + 1, 0, NODE_NONE, false)
-            } else {
-                // Another type naming a parameter is not read: unknown.
-                self.no_cell_in(dm, mt, depth + 1, 0, NODE_NONE, false)
-            };
-            if !ok {
-                return false;
             }
         }
         return true;
+    }
+
+    // Whether member type `mt` of aggregate `dn` (module `dm`) at instance `it` (module `rm`) holds no
+    // cell (`no_cell_in`).
+    fn member_no_cell(
+        self: &Self,
+        dm: ModuleId,
+        dn: NodeId,
+        mt: TypeId,
+        rm: ModuleId,
+        it: &TyInstance,
+        depth: u32,
+        through: bool,
+    ) bool {
+        if through {
+            return self.no_cell_in(dm, mt, depth + 1, dm, dn, through);
+        }
+        let my = *self.ast_of(dm).type_at(mt);
+        if my.kind == TypeKind::TYPE_GENERIC {
+            // A member of a parameter's type: the argument's own storage.
+            let gs = self.ast_of(dm).ext(dn).aggregate.generics;
+            let mut a = TYPE_NONE;
+            for i in 0..gs.len {
+                if my.module == dm && unsafe self.ast_of(dm).list(gs)[i as usize] == my.as_data.decl && i as u8 < it.n {
+                    a = it.args[i as usize];
+                }
+            }
+            return self.no_cell_in(rm, a, depth + 1, 0, NODE_NONE, false);
+        }
+        // Another type naming a parameter is not read: unknown.
+        return self.no_cell_in(dm, mt, depth + 1, 0, NODE_NONE, false);
     }
 
     // Whether a value of type `ty` (module `m`) holds memory of its own only: a value (`frozen`), or a
@@ -23859,8 +37510,13 @@ extend<const B: usize> Prover<B> {
             }
             let p = *b.places.at(op.data as usize);
             // An automatic borrow of a local or of its member that the callee may change, where the local
-            // is no memory (the borrow ends with the call, `is_mem`): the local takes a new value.
-            if self.autoref(b, b.module, t, j) && !(j == 0 && self.skip_recv) && !self.has_deref(b, &p, 0) && !self.is_mem[p.base as usize] {
+            // is no memory (the borrow ends with the call, `is_mem`): the local takes a new value. A
+            // raw-pointer index (`mem_from`) borrows memory through the pointer, not the pointer local.
+            if self.autoref(b, b.module, t, j) && !(j == 0 && self.skip_recv) && !self.has_deref(b, &p, 0) && !self.mem_from(
+                b,
+                &p,
+                0,
+            ) && !self.is_mem[p.base as usize] {
                 self.forget(b, b.module, state, p.base);
                 continue;
             }
@@ -23906,6 +37562,21 @@ extend<const B: usize> Prover<B> {
         }
     }
 
+    // Whether place `pl` of `cb` (module `m`) is memory a reference or a pointer of its local reaches:
+    // a dereference, or an index of a raw pointer (`d.ptr[i]`).
+    fn through_ptr(self: &Self, m: ModuleId, cb: &ir::CoreBody, pl: u32) bool {
+        let p = *cb.places.at(pl as usize);
+        for j in 0..p.proj_len {
+            let k = cb.projections.at((p.proj_start + j) as usize).kind;
+            if k == ir::PJ_DEREF || (k == ir::PJ_INDEX_OP || k == ir::PJ_INDEX_CONST) && self.ast_of(m).type_at(
+                self.proj_base_ty(cb, &p, j),
+            ).kind == TypeKind::TYPE_POINTER {
+                return true;
+            }
+        }
+        return false;
+    }
+
     // The parameters callee `d` (body `cb`) may change, one bit each (the first 64): a write, a call's
     // result, or a borrow or address of the parameter's storage. Scanned once per callee.
     fn param_writes(self: &mut Self, d: DefId, cb: &ir::CoreBody) u64 {
@@ -23921,12 +37592,13 @@ extend<const B: usize> Prover<B> {
             if s.kind != ir::ST_ASSIGN {
                 continue;
             }
-            // A write or a borrow through the parameter's reference leaves the parameter as it is.
-            if !through_ref(cb, s.place) {
+            // A write or a borrow through the parameter's reference or pointer leaves the parameter as it is.
+            if !self.through_ptr(d.module, cb, s.place) {
                 m |= param_bit(cb, cb.places.at(s.place as usize).base);
             }
             let rv = *cb.rvalues.at(s.rvalue as usize);
-            if (rv.kind == ir::RV_ADDR || rv.kind == ir::RV_REF && (rv.b != 0 || ptr_cast) || rv.kind == ir::RV_SLICE) && !through_ref(
+            if (rv.kind == ir::RV_ADDR || rv.kind == ir::RV_REF && (rv.b != 0 || ptr_cast) || rv.kind == ir::RV_SLICE) && !self.through_ptr(
+                d.module,
                 cb,
                 rv.a,
             ) {
@@ -23946,10 +37618,45 @@ extend<const B: usize> Prover<B> {
     }
 }
 
-// Whether place `pl` of `cb` starts with a dereference of its local.
-const fn through_ref(cb: &ir::CoreBody, pl: u32) bool {
-    let p = cb.places.at(pl as usize);
-    return p.proj_len != 0 && cb.projections.at(p.proj_start as usize).kind == ir::PJ_DEREF;
+// Whether body `b` has a contract site other than a `static_assert`'s (CT_STATIC, a fact, no contract).
+const fn has_sites(b: &ir::CoreBody) bool {
+    for j in 0..b.contracts.len() {
+        if b.contracts[j].kind != CT_STATIC {
+            return true;
+        }
+    }
+    return false;
+}
+
+// Whether places `p` and `q` of `b` may share storage: one base, and the projections of one a prefix of the
+// other's, a field the same field, an index any index.
+const fn overlaps(b: &ir::CoreBody, p: u32, q: u32) bool {
+    let x = b.places.at(p as usize);
+    let y = b.places.at(q as usize);
+    if x.base != y.base {
+        return false;
+    }
+    for j in 0..x.proj_len.min(y.proj_len) {
+        let a = b.projections.at((x.proj_start + j) as usize);
+        let c = b.projections.at((y.proj_start + j) as usize);
+        let ai = a.kind == ir::PJ_INDEX_OP || a.kind == ir::PJ_INDEX_CONST;
+        let ci = c.kind == ir::PJ_INDEX_OP || c.kind == ir::PJ_INDEX_CONST;
+        if ai && ci {
+            continue;
+        }
+        if a.kind != c.kind || a.kind == ir::PJ_FIELD && (a.data != c.data || a.sub != c.sub) || a.kind == ir::PJ_DOWNCAST && a.data != c.data {
+            return false;
+        }
+    }
+    return true;
+}
+
+// Whether place `pl` of `b` is a member of a referent (`(*self).data`): a dereference, then a field.
+const fn member_of_ref(b: &ir::CoreBody, pl: u32) bool {
+    let p = b.places.at(pl as usize);
+    return p.proj_len >= 2 && b.projections.at(p.proj_start as usize).kind == ir::PJ_DEREF && b.projections.at(
+        (p.proj_start + 1) as usize,
+    ).kind == ir::PJ_FIELD;
 }
 
 // Whether place `p` of `cb` is a local or a member a `T_MREF` or `T_PREF` can name (`place_ref`): no
@@ -24436,6 +38143,16 @@ pub(package) fn check_module(
     return true;
 }
 
+const fn cmp_diag_start(x: &diag::Diagnostic, y: &diag::Diagnostic) i32 {
+    return if x.start < y.start {
+        -1
+    } else if x.start > y.start {
+        1
+    } else {
+        0
+    };
+}
+
 // Move the rewrites of `src` to `dst` (in the reverse order: `check_kept` sorts them).
 fn move_hints(dst: &mut Vector<loader::ProofHint>, src: &mut Vector<loader::ProofHint>) {
     while let Some(h) = src.pop() {
@@ -24639,7 +38356,7 @@ pub(package) fn check_kept(
         );
         for k in 0..n {
             let m = keep.kept.at(k).body.module as usize;
-            if outs.at(k).errors.len() != 0 {
+            if outs.at(k).errors.len() != 0 || outs.at(k).warns.len() != 0 {
                 pv.errs.index_mut(m).append(outs.index_mut(k));
             }
             pv.facts.extend_copy(fouts.at(k));
@@ -24651,30 +38368,10 @@ pub(package) fn check_kept(
         }
         for m in 0..p.modules.len() {
             if pv.errs.at(m).errors.len() > 1 {
-                pv.errs.index_mut(m).errors.sort_stable_in_place_by(
-                    |x: &diag::Diagnostic, y: &diag::Diagnostic| {
-                        return if x.start < y.start {
-                            -1
-                        } else if x.start > y.start {
-                            1
-                        } else {
-                            0
-                        };
-                    },
-                );
+                pv.errs.index_mut(m).errors.sort_stable_in_place_by(cmp_diag_start);
             }
             if pv.errs.at(m).warns.len() > 1 {
-                pv.errs.index_mut(m).warns.sort_stable_in_place_by(
-                    |x: &diag::Diagnostic, y: &diag::Diagnostic| {
-                        return if x.start < y.start {
-                            -1
-                        } else if x.start > y.start {
-                            1
-                        } else {
-                            0
-                        };
-                    },
-                );
+                pv.errs.index_mut(m).warns.sort_stable_in_place_by(cmp_diag_start);
             }
         }
     }

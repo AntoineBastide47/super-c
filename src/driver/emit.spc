@@ -14200,6 +14200,22 @@ fn bc_std_closure(p: &mut loader::Package, st: &BcStage, testing: bool) {
     // The lazy modules' conformance methods by the hash of their name (`fn_name_key`).
     let mut conf_ix = Map::<u64, u64>::new();
     let mut confs = Vector::<Vector<u32>>::new();
+    // Per-module lazy items queued once a kept body reaches that module or names one of its types
+    // (transitively through aggregate fields): `mod_frees` (Free::free conformances, once any body
+    // drops a value) and, when proofs run, `mod_specs` (type invariants and conformance spec
+    // functions); `iface_specs` queues a called interface's conformance spec functions.
+    let prove_on = (p.cg & bman::CG_NO_PROVE) == 0;
+    let free_key = fnv_cont(FNV_BASIS, "free");
+    let mut mod_touched = Vector::<bool>::new();
+    mod_touched.resize_default(n);
+    let mut mod_frees = Vector::<Vector<u32>>::with_capacity(n);
+    let mut mod_specs = Vector::<Vector<u32>>::with_capacity(n);
+    for _m in 0..n {
+        mod_frees.push(Vector::<u32>::new());
+        mod_specs.push(Vector::<u32>::new());
+    }
+    let mut iface_ix = Map::<u64, u64>::new();
+    let mut iface_specs = Vector::<Vector<u32>>::new();
     for m in 0..n {
         if !p.modules.at(m).has_ast || !p.bc_lazy(m) {
             continue;
@@ -14222,18 +14238,41 @@ fn bc_std_closure(p: &mut loader::Package, st: &BcStage, testing: bool) {
                     confs.push(Vector::<u32>::new());
                 }
                 confs.index_mut((*conf_ix.get(&key).unwrap()) as usize).push(k);
+                let ext_node = p.idx().items.at(it.owner as usize).node;
+                if key == free_key {
+                    mod_frees.index_mut(m).push(k);
+                    let tdef = a.resolution_def(a.ext(ext_node).extend_def.target_type);
+                    if tdef.node != NODE_NONE && tdef.module as usize < n && tdef.module as usize != m {
+                        mod_frees.index_mut(tdef.module as usize).push(k);
+                    }
+                }
+                // A conformance's spec function: the interface's clauses name it, which no body scanned calls.
+                if prove_on && a.at_const(it.node).kind == NodeKind::NODE_FUNCTION && a.ext(it.node).function.is_spec() {
+                    mod_specs.index_mut(m).push(k);
+                    let idef = a.resolution_def(a.ext(ext_node).extend_def.interface_type);
+                    if idef.node != NODE_NONE {
+                        let ik = idef.module as u64 << 32 | idef.node as u64;
+                        if !iface_ix.contains_key(&ik) {
+                            iface_ix.insert(ik, iface_specs.len() as u64);
+                            iface_specs.push(Vector::<u32>::new());
+                        }
+                        iface_specs.index_mut((*iface_ix.get(&ik).unwrap()) as usize).push(k);
+                    }
+                }
             }
         }
         // A struct's invariant method: no body calls it, and the proofs unfold it wherever a value of the
         // type is (`prove::Prover::inv_of`).
-        for c in 0..a.contracts.len() {
-            let r = *a.contracts.at(c);
-            if r.kind != CT_TYPE_INVARIANT || r.binder == NODE_NONE {
-                continue;
-            }
-            let it = p.item_of(m as ModuleId, r.binder);
-            if it != loader::ITEM_NONE && bc_body_item(p, p.idx().items.at(it as usize)) {
-                bc_queue(&mut queued, &mut round, it);
+        if prove_on {
+            for c in 0..a.contracts.len() {
+                let r = *a.contracts.at(c);
+                if r.kind != CT_TYPE_INVARIANT || r.binder == NODE_NONE {
+                    continue;
+                }
+                let it = p.item_of(m as ModuleId, r.binder);
+                if it != loader::ITEM_NONE && bc_body_item(p, p.idx().items.at(it as usize)) {
+                    mod_specs.index_mut(m).push(it);
+                }
             }
         }
     }
@@ -14244,22 +14283,39 @@ fn bc_std_closure(p: &mut loader::Package, st: &BcStage, testing: bool) {
     slot.ow.shared = st.memos;
     let mut bodies = Vector::<irl::Lowerer>::new();
     let mut scanned: usize = 0;
-    let free_key = fnv_cont(FNV_BASIS, "free");
-    let mut dropped = false;
+    let mut bt = BcTouch {
+        p: st.p,
+        dropped: false,
+        seen_ty: Set::<u64>::new(),
+        seen_decl: Set::<u64>::new(),
+        mod_touched: mod_touched,
+        mod_frees: mod_frees,
+        mod_specs: mod_specs,
+        queued: queued,
+        round: round,
+    };
     loop {
         // The calls of the bodies kept since the last scan: a lazy module's function or method, or an
         // interface's member (no item of its own), which reaches the conformance methods of its name. A
-        // drop reaches every `free` conformance method: the destructions the emitter renders call them.
+        // drop reaches the `free` conformance methods of every touched module.
         for i in scanned..kp.kept.len() {
             let b = &kp.kept.at(i).body;
+            if b.module as usize < n && p.bc_lazy(b.module as usize) {
+                bt.touch_mod(b.module as usize);
+            }
+            for l in 0..b.locals.len() {
+                bt.touch_ty(b.module, b.locals.at(l).ty, 0);
+            }
             for k in 0..b.blocks.len() {
                 let t = &b.blocks.at(k).term;
-                if t.kind == irc::TM_DROP && !dropped {
-                    dropped = true;
-                    if let Some(x) = conf_ix.get(&free_key) {
-                        let v = confs.at((*x) as usize);
-                        for j in 0..v.len() {
-                            bc_queue(&mut queued, &mut round, v[j]);
+                if t.kind == irc::TM_DROP && !bt.dropped {
+                    bt.dropped = true;
+                    for tm in 0..n {
+                        if bt.mod_touched[tm] {
+                            let v = bt.mod_frees.at(tm);
+                            for j in 0..v.len() {
+                                bc_queue(&mut bt.queued, &mut bt.round, v[j]);
+                            }
                         }
                     }
                 }
@@ -14269,10 +14325,10 @@ fn bc_std_closure(p: &mut loader::Package, st: &BcStage, testing: bool) {
                 let it = p.item_of(t.callee.module, t.callee.node);
                 if it != loader::ITEM_NONE {
                     if p.bc_lazy(t.callee.module as usize) && bc_body_item(p, p.idx().items.at(it as usize)) {
-                        bc_queue(&mut queued, &mut round, it);
+                        bc_queue(&mut bt.queued, &mut bt.round, it);
                     }
                 } else if (unsafe &*p.module_ast_const(t.callee.module)).at_const(t.callee.node).kind == NodeKind::NODE_FUNCTION {
-                    // An interface's spec function: its default body.
+                    // An interface's member: its default body.
                     let ic = (unsafe &*p.module_ast_const(t.callee.module)).container_of(t.callee.node);
                     let ii = if ic == NODE_NONE {
                         loader::ITEM_NONE
@@ -14283,12 +14339,21 @@ fn bc_std_closure(p: &mut loader::Package, st: &BcStage, testing: bool) {
                         p,
                         p.idx().items.at(ii as usize),
                     ) {
-                        bc_queue(&mut queued, &mut round, ii);
+                        bc_queue(&mut bt.queued, &mut bt.round, ii);
                     }
                     if let Some(x) = conf_ix.get(&fn_name_key(p, t.callee.module, t.callee.node)) {
                         let v = confs.at((*x) as usize);
                         for j in 0..v.len() {
-                            bc_queue(&mut queued, &mut round, v[j]);
+                            bc_queue(&mut bt.queued, &mut bt.round, v[j]);
+                        }
+                    }
+                    if prove_on && ic != NODE_NONE {
+                        let ik = t.callee.module as u64 << 32 | ic as u64;
+                        if let Some(x) = iface_ix.get(&ik) {
+                            let v = iface_specs.at((*x) as usize);
+                            for j in 0..v.len() {
+                                bc_queue(&mut bt.queued, &mut bt.round, v[j]);
+                            }
                         }
                     }
                 }
@@ -14303,31 +14368,31 @@ fn bc_std_closure(p: &mut loader::Package, st: &BcStage, testing: bool) {
                 }
                 let it = p.item_of(c.item.module, c.item.node);
                 if it != loader::ITEM_NONE && bc_body_item(p, p.idx().items.at(it as usize)) {
-                    bc_queue(&mut queued, &mut round, it);
+                    bc_queue(&mut bt.queued, &mut bt.round, it);
                 }
             }
         }
         scanned = kp.kept.len();
-        if round.len() == 0 {
+        if bt.round.len() == 0 {
             break;
         }
         // A module's items are contiguous in the index: the sort groups them, one checker each.
-        round.sort();
+        bt.round.sort();
         let mut i: usize = 0;
-        while i < round.len() {
-            let m = p.idx().items.at(round[i] as usize).module as usize;
+        while i < bt.round.len() {
+            let m = p.idx().items.at(bt.round[i] as usize).module as usize;
             let mm = &mut p.modules[m];
             let src = mm.source.as_str().ptr() as *const char;
             let len = mm.source.len();
             let mut tck = tc::TypeChecker::new(mm.ast.get_mut(), unsafe str::from_raw(src as *const u8, len), st.p);
-            while i < round.len() && p.idx().items.at(round[i] as usize).module as usize == m {
-                let it = round[i] as usize;
+            while i < bt.round.len() && p.idx().items.at(bt.round[i] as usize).module as usize == m {
+                let it = bt.round[i] as usize;
                 tck.bc_item(p.idx().items.at(it).node, &mut slot.ow, &mut slot.ctx, &mut bodies);
                 *unsafe &mut *(st.outs + it) = take_errs(&mut tck.errors);
                 i += 1;
             }
         }
-        round.truncate(0);
+        bt.round.truncate(0);
     }
     slot.ctx.keep = null;
     bc_slot_give(unsafe &*st.slots, unsafe &*st.freed, slot);
@@ -14348,6 +14413,134 @@ fn bc_queue(queued: &mut Vector<bool>, round: &mut Vector<u32>, it: u32) {
     }
 }
 
+// Shared state of `bc_std_closure`'s module and type reachability walk (`touch_mod`, `touch_ty`,
+// `touch_decl`): walks each `(module, type)` pair and aggregate declaration once.
+struct BcTouch {
+    p: *const loader::Package,
+    dropped: bool,
+    seen_ty: Set<u64>,
+    seen_decl: Set<u64>,
+    mod_touched: Vector<bool>,
+    mod_frees: Vector<Vector<u32>>,
+    mod_specs: Vector<Vector<u32>>,
+    queued: Vector<bool>,
+    round: Vector<u32>,
+}
+
+extend BcTouch {
+    // Mark lazy module `m` touched, queueing its proof-only items and (when any drop was seen) its
+    // `free` conformances, once.
+    fn touch_mod(self: &mut Self, m: usize) {
+        if m < self.mod_touched.len() && !self.mod_touched[m] {
+            self.mod_touched.set(m, true);
+            let v = self.mod_specs.at(m);
+            for j in 0..v.len() {
+                bc_queue(&mut self.queued, &mut self.round, v[j]);
+            }
+            if self.dropped {
+                let f = self.mod_frees.at(m);
+                for j in 0..f.len() {
+                    bc_queue(&mut self.queued, &mut self.round, f[j]);
+                }
+            }
+        }
+    }
+
+    // Touch every lazy module that owns a struct or enum named by type `(m, ty)`, walking each
+    // aggregate's fields once (`seen_decl`) so nested `Free` fields and invariants are reached too.
+    fn touch_ty(self: &mut Self, m: ModuleId, ty: TypeId, depth: u32) {
+        let p = unsafe &*self.p;
+        if depth >= 16 || ty == TYPE_NONE || m as usize >= p.modules.len() || !p.modules.at(m as usize).has_ast {
+            return;
+        }
+        let tk = m as u64 << 32 | ty as u64;
+        if self.seen_ty.contains(&tk) {
+            return;
+        }
+        let a = unsafe &*p.module_ast_const(m);
+        if !a.type_valid(ty) {
+            return;
+        }
+        if depth + 1 < 16 {
+            self.seen_ty.insert(tk);
+        }
+        let y = *a.type_at(ty);
+        if y.kind == TypeKind::TYPE_STRUCT || y.kind == TypeKind::TYPE_ENUM {
+            self.touch_decl(y.module, y.as_data.decl, depth);
+            return;
+        }
+        if y.kind == TypeKind::TYPE_INSTANCE || y.kind == TypeKind::TYPE_FUNCTION || y.kind == TypeKind::TYPE_DYN || y.kind == TypeKind::TYPE_ASSOC {
+            let r = y.rec();
+            if r != NO_REC {
+                let ins = *a.instance(r);
+                if y.kind == TypeKind::TYPE_INSTANCE {
+                    self.touch_decl(ins.module, ins.decl, depth);
+                } else if y.kind == TypeKind::TYPE_ASSOC && ins.module as usize < p.modules.len() && p.bc_lazy(
+                    ins.module as usize,
+                ) {
+                    self.touch_mod(ins.module as usize);
+                }
+                for i in 0..ins.n as usize {
+                    self.touch_ty(m, unsafe ins.args[i], depth + 1);
+                }
+            }
+            return;
+        }
+        if y.kind == TypeKind::TYPE_FIELD_PROJECTION {
+            self.touch_ty(m, y.as_data.proj.owner, depth + 1);
+            return;
+        }
+        if y.kind == TypeKind::TYPE_REFERENCE || y.kind == TypeKind::TYPE_POINTER || y.kind == TypeKind::TYPE_SLICE {
+            self.touch_ty(m, y.as_data.elem, depth + 1);
+        } else if y.kind == TypeKind::TYPE_ARRAY {
+            self.touch_ty(m, y.as_data.arr.elem, depth + 1);
+        }
+    }
+
+    // Touch the owning module of aggregate declaration `(dm, dn)` and recurse into its field,
+    // payload and ghost-field types once.
+    fn touch_decl(self: &mut Self, dm: ModuleId, dn: NodeId, depth: u32) {
+        let p = unsafe &*self.p;
+        if dm as usize >= p.modules.len() || !p.modules.at(dm as usize).has_ast {
+            return;
+        }
+        if p.bc_lazy(dm as usize) {
+            self.touch_mod(dm as usize);
+        }
+        if dn == NODE_NONE || depth + 1 >= 16 {
+            return;
+        }
+        let dk = dm as u64 << 32 | dn as u64;
+        if self.seen_decl.contains(&dk) {
+            return;
+        }
+        self.seen_decl.insert(dk);
+        let da = unsafe &*p.module_ast_const(dm);
+        let nk = da.at_const(dn).kind;
+        if nk != NodeKind::NODE_STRUCT && nk != NodeKind::NODE_ENUM {
+            return;
+        }
+        let ag = unsafe da.ext(dn).aggregate;
+        let ms = ag.members;
+        for i in 0..ms.len {
+            let mid = unsafe da.list(ms)[i as usize];
+            let mk = da.at_const(mid).kind;
+            if mk == NodeKind::NODE_FIELD || ag.is_tuple {
+                self.touch_ty(dm, da.member_ty(mid), depth + 1);
+            } else if mk == NodeKind::NODE_VARIANT {
+                let pl = da.at_const(mid).as_data.variant.payload;
+                for j in 0..pl.len {
+                    self.touch_ty(dm, da.member_ty(unsafe da.list(pl)[j as usize]), depth + 1);
+                }
+            }
+        }
+        let gs = da.ghosts_of(dn);
+        for i in 0..gs.len {
+            self.touch_ty(dm, da.member_ty(unsafe da.list(gs)[i as usize]), depth + 1);
+        }
+    }
+}
+
 // Whether item `it` has a body the borrow pass checks: a function or a method of an extend (an
 // interface's members have none of their own).
 pub(package) const fn bc_body_item(p: &loader::Package, it: &loader::ItemMeta) bool {
@@ -14357,8 +14550,8 @@ pub(package) const fn bc_body_item(p: &loader::Package, it: &loader::ItemMeta) b
     return it.owner == loader::ITEM_NONE || p.idx().items.at(it.owner as usize).kind == loader::ItemKind::IK_EXTEND as u8;
 }
 
-// Whether item `it` is an interface with a spec function's default body: the borrow pass lowers those
-// bodies (`bc_item`), which the proofs read at each conformance that takes the default.
+// Whether item `it` is an interface with a default body: the borrow pass lowers those bodies (`bc_item`),
+// which the proofs prove once and read at each conformance that takes the default.
 const fn bc_iface_item(p: &loader::Package, it: &loader::ItemMeta) bool {
     if it.kind != loader::ItemKind::IK_INTERFACE as u8 {
         return false;
@@ -14367,7 +14560,7 @@ const fn bc_iface_item(p: &loader::Package, it: &loader::ItemMeta) bool {
     let ms = a.ext(it.node).interface_def.items;
     for j in 0..ms.len {
         let f = unsafe a.list(ms)[j as usize];
-        if a.at_const(f).kind == NodeKind::NODE_FUNCTION && a.ext(f).function.is_spec() && a.ext(f).function.body != NODE_NONE {
+        if a.at_const(f).kind == NodeKind::NODE_FUNCTION && a.ext(f).function.body != NODE_NONE {
             return true;
         }
     }
@@ -17390,6 +17583,25 @@ pub(package) fn run_package(
     let mut comp = Vector::<u32>::new();
     p.ok = check_recursion(p, &irkeep, -1, &mut comp) && p.ok;
     stage_ms(tstat, &mut tp0, "phase recursion");
+    // The static_asserts and constants undecidable in module order re-evaluate now that every module is
+    // fully typed, before the proofs: their evaluations complete the records the proof keys read
+    // (`tuc::ce_sites`), so a value counts there whether the parallel type check folded it or deferred it.
+    let cirf = p.cir as *mut iri::Interp;
+    // The deferred flush and the always-panics probes are the last readers of the callees they lower and
+    // the objects they build: `release_pass` frees them after the probes, and the constant pass before
+    // emission lowers again the few it needs.
+    let bm = if cirf != null {
+        unsafe (*cirf).body_mark()
+    } else {
+        iri::BodyMark {}
+    };
+    if cirf != null {
+        let pv = p as *mut loader::Package;
+        unsafe (*cirf).all_typed = true;
+        unsafe (*cirf).flush_asserts(flush_assert_err, pv);
+        flush_inst_asserts(p);
+        unsafe (*cirf).flush_consts(flush_const_err, pv);
+    }
     // An ERROR on every build, over every module: a contract the prover cannot prove (`-fno-prove` skips it).
     if (p.cg & bman::CG_NO_PROVE) == 0 {
         let mut facts = Vector::<u64>::new();
@@ -17423,15 +17635,7 @@ pub(package) fn run_package(
         stage_ms(tstat, &mut tp0, "phase prove");
     }
     skip_kept_contracts(p, &mut irkeep, p.pat_checks_run());
-    // The static_asserts undecidable in module order re-evaluate now that every module is fully typed.
-    let cirf = p.cir as *mut iri::Interp;
     if cirf != null {
-        let pv = p as *mut loader::Package;
-        unsafe (*cirf).all_typed = true;
-        // The always-panics probes and the deferred flush below are the last readers of the callees
-        // they lower and the objects they build: `release_pass` frees them after the flush, and
-        // the constant pass before emission lowers again the few it needs.
-        let bm = unsafe (*cirf).body_mark();
         // An ERROR, not a lint: it runs on every build (user modules; std is gated by check.sh's
         // explicit std lint invocations). Its runs reach no code: the functions they read are no
         // dependency of the code (`Interp.reads`); a constant they compute keeps its own (`rdeps`).
@@ -17450,9 +17654,6 @@ pub(package) fn run_package(
                 unsafe (*cirf).bodies.len(),
             );
         }
-        unsafe (*cirf).flush_asserts(flush_assert_err, pv);
-        flush_inst_asserts(p);
-        unsafe (*cirf).flush_consts(flush_const_err, pv);
         unsafe (*cirf).release_pass(bm);
     }
     if !p.ok {

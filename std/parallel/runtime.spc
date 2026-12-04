@@ -730,7 +730,9 @@ fn reg_load() *mut Registry {
     return ptr::from_addr_mut::<Registry>(unsafe atomic::load_ptr(&unsafe G_REG_PUB, 1));
 }
 
-fn reg_slot(r: *mut Registry, idx: usize) *mut TaskSlot {
+fn reg_slot(r: *mut Registry, idx: usize) *mut TaskSlot
+    panics if false
+{
     let seg = unsafe (*((*r).segs.as_mut_ptr() + idx / REG_SEG_SIZE)).as_mut_ptr();
     return unsafe (seg + idx % REG_SEG_SIZE);
 }
@@ -745,9 +747,12 @@ fn reg_grow(r: *mut Registry) {
 }
 
 // Give a freshly-built block its slot, which holds the block from here on; false when the registry is
-// full. Called once per block, before the task is published to any queue.
+// full, and the caller keeps the block. Called once per block, before the task is published to any queue.
 fn reg_assign(co: *mut Coroutine) bool
     requires Global::owns(co, co_bytes(), CO_ALIGN)
+    ensures |ok| ok || Global::owns(co, co_bytes(), CO_ALIGN)
+    // A new segment (`reg_grow`) grows `segs`, a vector in memory whose length nothing here bounds.
+    panics if true
 {
     let r = unsafe G_REG;
     unsafe sc_runtime::sc_rt_spin_lock(&mut (*r).spin);
@@ -2386,6 +2391,8 @@ fn worker_main(arg: *mut void) *mut void {
 // buffer and array in reverse order of construction. `built` is how many parkers hold a lock and condvar.
 fn release_unstarted(s: *mut Scheduler, built: usize)
     requires Global::owns(s, sched_bytes(), CO_ALIGN)
+    // `release_arrays` computes the arrays' sizes again, which only the record's invariant bounds.
+    panics if true
 {
     for i in 0..unsafe (*s).nw {
         unsafe (*((*s).deques + i)).buf.free();
@@ -3202,7 +3209,8 @@ pub fn cancel_ladder_begin() {
         return;
     }
     unsafe (*co).unwound = 0;
-    unsafe (*co).cmask = unsafe (*co).cmask + 1;
+    // The depth of nested ladders and masks, bounded by the stack: it never wraps.
+    unsafe (*co).cmask = unsafe (*co).cmask.wrapping_add(1);
 }
 
 /// Close a compiled cancellation ladder: lift the cleanup mask and hand the edge to the caller (its
@@ -3212,7 +3220,7 @@ pub fn cancel_ladder_end() {
     if co == null {
         return;
     }
-    unsafe (*co).cmask = unsafe (*co).cmask - 1;
+    unsafe (*co).cmask = unsafe (*co).cmask.wrapping_sub(1);
     unsafe (*co).unwound = 1;
 }
 
@@ -3249,7 +3257,7 @@ pub fn cancel_mask_enter() {
     if co == null {
         return;
     }
-    unsafe (*co).cmask = unsafe (*co).cmask + 1;
+    unsafe (*co).cmask = unsafe (*co).cmask.wrapping_add(1);
 }
 
 /// Leave a cancellation-masked region. A pending request is then observed at the next cancellation point.
@@ -3263,7 +3271,7 @@ pub fn cancel_mask_exit() {
     if unsafe (*co).cmask <= 0 {
         panic("cancel_mask_exit without a matching cancel_mask_enter");
     }
-    unsafe (*co).cmask = unsafe (*co).cmask - 1;
+    unsafe (*co).cmask = unsafe (*co).cmask.wrapping_sub(1);
 }
 
 /// Enter a preemption-masked region: the loop safepoints inside it never yield the worker, while the

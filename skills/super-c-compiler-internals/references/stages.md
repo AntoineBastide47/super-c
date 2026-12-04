@@ -72,12 +72,14 @@ by emission. Per function (`bc_fn`):
 | `SC_CORE_IR` | `apply_drops_of` | Inlined bodies re-verify; every `PROVEN` bounds check re-proves |
 | `SC_BC_VALIDATE` | `bc_elaborate`, `apply_drops_of` | Skipped borrowck stages find nothing; loans/init/liveness/drops verify |
 
-## 7. Lint, Recursion, Prover, Always-Panics, Const Flush
+## 7. Lint, Recursion, Const Flush, Prover, Always-Panics
 
 - `lint_unused_items`: dense reachability over items and extend headers; attach fixes right after
   `Errors::last_warn`.
 - `check_recursion` (`src/ir/recursion.spc`): hard error on unconditional direct-call cycles
   (including tail-call loops) in user modules via Tarjan SCCs on kept-body summaries.
+- `cir.flush_asserts` / `flush_inst_asserts` / `flush_consts`: evaluates deferred non-generic
+  and call-queued generic `static_assert`s and constants before proofs ([ctfe.md](ctfe.md)).
 - `prove_cached` / `prv::check_kept` (`src/prove/`): hard error on builds with contracts or
   pattern types unless `-fno-prove`. Runs parallel per-body proof checking (deterministic merge)
   using hash-consed terms (`terms.spc`), lazy DPLL(T) with congruence closure + exact rational
@@ -87,8 +89,6 @@ by emission. Per function (`bc_fn`):
   via CTFE. Proved bounds checks become `CHECK_PROVER` twins; module proof results cache across
   builds. Then `skip_kept_contracts` empties non-checked contract chains.
 - `check_always_panics`: hard error on user modules (parallel per module).
-- `cir.flush_asserts` / `flush_inst_asserts` / `flush_consts`: evaluates deferred non-generic
-  and call-queued generic `static_assert`s and constants ([ctfe.md](ctfe.md)).
 - Builds test plan on `--test`.
 
 ## 8. Runtime + External C (`write_super_rt`, `ext_c_collect`)

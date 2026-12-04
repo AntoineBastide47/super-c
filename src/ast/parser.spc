@@ -90,6 +90,9 @@ pub(package) struct Parser<'a> {
     pub(package) in_extern: bool,
     // The first `self` of the invariants of the struct just parsed (`parse_struct`), empty without one.
     pub(package) inv_self: Span,
+    // The ghost fields of the struct whose fields `parse_fields` reads (`ghost_ok`), else none allowed.
+    ghost_ok: bool,
+    ghosts: Vector<NodeId>,
     // The first tokens of the type and the value of the static just parsed (`parse_static`), which its
     // invariant's expansion parses again (`expand_static_invariants`).
     pub(package) static_ty: usize,
@@ -1071,12 +1074,19 @@ extend Parser {
             } else if self.match(TokenType::Colon) {
                 bounds = self.parse_bounds();
             }
-            // A const parameter's default is written as a value, but every value that can default one --
-            // a literal, a named constant -- parses as a type, so one parse serves both kinds.
-            let default_type = if self.match(TokenType::Equal) {
-                self.parse_type()
-            } else {
+            // A const parameter's default is a value in the forms of a const argument (`parse_type_args`):
+            // an integer literal, a braced expression, or a named constant, which parses as a type.
+            let default_type = if !self.match(TokenType::Equal) {
                 NODE_NONE
+            } else if is_const && self.check(TokenType::IntegerLiteral) {
+                self.literal()
+            } else if is_const && self.check(TokenType::LeftBrace) {
+                self.advance();
+                let e = self.parse_expression();
+                self.expect(TokenType::RightBrace, "'}'");
+                e
+            } else {
+                self.parse_type()
             };
             self.ast.push(
                 self.fin_ext(
@@ -1204,14 +1214,18 @@ extend Parser {
         return blk;
     }
 
-    // Whether the next tokens start a ghost statement: the word `ghost` before `let` or before the
-    // name an assignment writes (two names in a row start no other statement).
+    // Whether the next tokens start a ghost statement: the word `ghost` before `let`, before the name an
+    // assignment writes (two names in a row start no other statement), before `unsafe` (a ghost
+    // field written through a raw pointer: `ghost unsafe (*n).g = e;`), or before `(*` (`ghost (*p).g = e;`).
     const fn at_ghost_stmt(self: &Self) bool {
         if !self.at_word("ghost") || self.current + 1 >= self.tokens.len() {
             return false;
         }
         let nk = self.tokens[self.current + 1].kind();
-        return nk == TokenType::Let || nk == TokenType::Identifier;
+        if nk == TokenType::LeftParen {
+            return self.current + 2 < self.tokens.len() && self.tokens[self.current + 2].kind() == TokenType::Star;
+        }
+        return nk == TokenType::Let || nk == TokenType::Identifier || nk == TokenType::Unsafe || nk == TokenType::SelfLower;
     }
 
     // `ghost let ..;` or `ghost x = e;`: the statement, the owner of a CT_GHOST record, its span from
@@ -1643,13 +1657,26 @@ extend Parser {
         self.ast.at(body).as_data.block.statements = ns;
     }
 
-    pub(package) fn parse_field(self: &mut Self) NodeId {
+    fn parse_field_i(self: &mut Self, is_ghost: &mut bool) NodeId {
         let mut fattrs = self.parse_attributes(4);
         self.reject_derive_here();
         // span starts AFTER the attributes: the formatter prints them as leading trivia from the
         // inter-field gap, so the field's own span must not swallow them
         let start = self.raw_peek().start();
         let vis = self.parse_vis();
+        // `[pub] ghost name: T`: a field only ghost code reads, which a struct holds (`ghosts`).
+        if self.at_word("ghost") && self.current + 2 < self.tokens.len() && self.tokens[self.current + 1].kind() == TokenType::Identifier && self.tokens[self.current + 2].kind() == TokenType::Colon {
+            let at = self.raw_peek().start();
+            self.advance();
+            *is_ghost = true;
+            if !self.ghost_ok {
+                self.errors.emit_span(
+                    dc::SYNTAX_ERROR,
+                    Span::new(at, at + 5),
+                    String::from_str("a ghost field belongs to a struct"),
+                );
+            }
+        }
         let name = self.identifier();
         self.expect(TokenType::Colon, "':'");
         let ty = self.parse_type();
@@ -1686,12 +1713,30 @@ extend Parser {
     pub(package) fn parse_fields(self: &mut Self) NodeList {
         let mark = self.ast.mark();
         while !self.check(TokenType::RightBrace) && !self.at_end() {
-            self.ast.push(self.parse_field());
+            let mut is_ghost = false;
+            let f = self.parse_field_i(&mut is_ghost);
+            if is_ghost {
+                if self.ghost_ok {
+                    self.ghosts.push(f);
+                }
+            } else {
+                self.ast.push(f);
+            }
             if !self.match(TokenType::Comma) {
                 break;
             }
         }
         return self.ast.commit(mark);
+    }
+
+    // A struct's fields between its braces, its ghost fields apart (`ghosts`).
+    fn parse_struct_fields(self: &mut Self, ghosts: &mut Vector<NodeId>) NodeList {
+        let ok = replace(&mut self.ghost_ok, true);
+        let held = replace(&mut self.ghosts, Vector::<NodeId>::new());
+        let members = self.parse_fields();
+        *ghosts = replace(&mut self.ghosts, held);
+        self.ghost_ok = ok;
+        return members;
     }
 
     pub(package) fn parse_struct(self: &mut Self) NodeId {
@@ -1721,10 +1766,11 @@ extend Parser {
             );
         }
         let mut members = NodeList { start: 0, len: 0 };
+        let mut ghosts = Vector::<NodeId>::new();
         let mut is_tuple = false;
         if invariants.len() != 0 {
             self.expect(TokenType::LeftBrace, "'{' (a struct with invariants names its fields)");
-            members = self.parse_fields();
+            members = self.parse_struct_fields(&mut ghosts);
             self.expect(TokenType::RightBrace, "'}'");
         } else if self.match(TokenType::LeftParen) {
             members = self.parse_comma_types(TokenType::RightParen);
@@ -1733,9 +1779,14 @@ extend Parser {
             self.expect(TokenType::Semicolon, "';'");
         } else if !self.match(TokenType::Semicolon) {
             self.expect(TokenType::LeftBrace, "'{'");
-            members = self.parse_fields();
+            members = self.parse_struct_fields(&mut ghosts);
             self.expect(TokenType::RightBrace, "'}'");
         }
+        let gm = self.ast.mark();
+        for j in 0..ghosts.len() {
+            self.ast.push(ghosts[j]);
+        }
+        let glist = self.ast.commit(gm);
         let decl = self.fin_ext(
             NodeKind::NODE_STRUCT,
             start,
@@ -1745,6 +1796,7 @@ extend Parser {
         );
         self.ast.set_lifetimes(decl, lifetimes);
         self.ast.set_contracts(decl, &invariants);
+        self.ast.set_ghosts(decl, glist);
         return decl;
     }
 
@@ -2050,16 +2102,18 @@ extend Parser {
             } else if self.check(TokenType::Type) {
                 let ta = self.parse_type_alias(true);
                 self.ast.push(ta);
-            } else if self.at_ghost_fn() && self.text_is(self.raw_peek(), "spec") {
-                // A spec function the interface's clauses state facts with (`Allocator::owns`): each
-                // conformance defines it, or takes its default body.
+            } else if self.at_ghost_fn() {
+                // A spec function the interface's clauses state facts with (`Allocator::owns`), or a lemma, a
+                // law of them (`Eq::equiv_trans`): each conformance defines it, or takes its default body.
                 let sstart = self.raw_peek().start();
+                let lemma = self.text_is(self.raw_peek(), "lemma");
                 self.advance();
+                self.lemma_next = lemma;
                 self.ghost_next = true;
                 self.spec += 1;
                 let f = self.parse_function(false, true);
                 self.spec -= 1;
-                self.ast.ext_mut(f).function.set(FN_SPEC, true);
+                self.ast.ext_mut(f).function.set(pick(lemma, FN_LEMMA, FN_SPEC), true);
                 self.ast.at(f).span.start = sstart;
                 self.ast.push(f);
             } else {
@@ -5640,6 +5694,11 @@ extend Parser {
                     "",
                     "may only be applied to a function with a body",
                 ),
+                AttrKind::ATTR_OPAQUE => pick(
+                    has_body && self.ast.ext(owner).function.is_spec(),
+                    "",
+                    "may only be applied to a spec function with a body",
+                ),
                 AttrKind::ATTR_CONSTANT_TIME => pick(
                     has_body && !self.ast.ext(owner).function.is_ghost(),
                     "",
@@ -6087,8 +6146,8 @@ fn known_attr_name(kind: u8, out: &mut String) {
     }
 }
 
-const FLAG_ATTR_COUNT: usize = 12;
-const NAMED_ATTRS: [(str<'static>, AttrKind); 16] = [
+const FLAG_ATTR_COUNT: usize = 13;
+const NAMED_ATTRS: [(str<'static>, AttrKind); 17] = [
     ("emit_macro", AttrKind::ATTR_EMIT_MACRO),
     ("blocking", AttrKind::ATTR_BLOCKING),
     ("no_const", AttrKind::ATTR_NO_CONST),
@@ -6101,6 +6160,7 @@ const NAMED_ATTRS: [(str<'static>, AttrKind); 16] = [
     ("trusted", AttrKind::ATTR_TRUSTED),
     ("constant_time", AttrKind::ATTR_CONSTANT_TIME),
     ("counter_lock", AttrKind::ATTR_COUNTER_LOCK),
+    ("opaque", AttrKind::ATTR_OPAQUE),
     ("target_feature", AttrKind::ATTR_TARGET_FEATURE),
     ("simd_impl", AttrKind::ATTR_SIMD_IMPL),
     ("counter", AttrKind::ATTR_COUNTER),
@@ -6108,7 +6168,7 @@ const NAMED_ATTRS: [(str<'static>, AttrKind); 16] = [
 ];
 
 // The attributes that are not C-facing, as `known_attributes` gives them.
-const ATTR_NAMES: [str<'static>; 30] = [
+const ATTR_NAMES: [str<'static>; 31] = [
     "emit_macro",
     "bench",
     "test",
@@ -6139,6 +6199,7 @@ const ATTR_NAMES: [str<'static>; 30] = [
     "prove_exhaustive",
     "trusted",
     "constant_time",
+    "opaque",
 ];
 
 // The C-facing attributes (`@inline`) and their kinds. The first eight take no argument,

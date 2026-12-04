@@ -1,5 +1,6 @@
 // Type rendering: a type as Super-C surface syntax, for diagnostics, hover and `TypeInfo.qualified_name`.
 import lexer::token as tok;
+import lexer::token_type as tt;
 import ast::ast as *;
 import module::loader as loader;
 
@@ -509,6 +510,73 @@ fn default_arg(ma: *const Ast, decl: NodeId, i: u32, a: *const Ast, arg: TypeId)
     return d.node != NODE_NONE && (y.kind == TypeKind::TYPE_STRUCT || y.kind == TypeKind::TYPE_ENUM) && y.module == d.module && y.as_data.decl == d.node;
 }
 
+// Argument `arg` of enum-typed const parameter `i` of aggregate `decl` (module Ast `ma`) as its variant
+// (`FloatFamily::FF_IEEE`), where a variant has its discriminant: each written value an integer literal, an
+// unwritten one the previous plus one, as `tc_const_arg_i` computes them. False for another argument.
+fn enum_arg(
+    pkg: *const loader::Package,
+    ma: *const Ast,
+    pm: ModuleId,
+    decl: NodeId,
+    i: u32,
+    a: *const Ast,
+    arg: TypeId,
+    out: &mut String,
+) bool {
+    let y = *unsafe (*a).type_at(arg);
+    let gens = unsafe (*ma).ext(decl).aggregate.generics;
+    if y.kind != TypeKind::TYPE_CONST || i >= gens.len {
+        return false;
+    }
+    let gp = unsafe (*ma).ext(unsafe (*ma).list(gens)[i as usize]).generic_param;
+    let ed = unsafe (*pkg).type_enum(pm, gp.const_type);
+    if ed.node == NODE_NONE {
+        return false;
+    }
+    let ea = rt_ast(pkg, a, ed.module);
+    let src = unsafe (*pkg).modules[ed.module as usize].source.as_str();
+    let ms = unsafe (*ea).ext(ed.node).aggregate.members;
+    let mut next: i64 = 0;
+    for j in 0..ms.len {
+        let vid = unsafe (*ea).list(ms)[j as usize];
+        let vv = unsafe (*ea).at_const(vid).as_data.variant.value;
+        if vv != NODE_NONE {
+            let mut n = unsafe (*ea).at_const(vv);
+            let neg = n.kind == NodeKind::NODE_UNARY && unsafe n.as_data.unary.op == tt::TokenType::Minus;
+            if neg {
+                n = unsafe (*ea).at_const(n.as_data.unary.operand);
+            }
+            let mut mag: u64 = 0;
+            if n.kind != NodeKind::NODE_LITERAL || !lit_int_value(src, n.as_data.literal.raw, &mut mag) || !neg && mag > i64::MAX as u64 {
+                return false;
+            }
+            next = if neg {
+                (mag as i64).wrapping_neg()
+            } else {
+                mag as i64
+            };
+        }
+        if i128::from_i64(next) == y.cval() {
+            let en = unsafe (*ea).at_const(unsafe (*ea).ext_name(ed.node)).as_data.name.text;
+            let vn = unsafe (*ea).at_const(unsafe (*ea).at_const(vid).as_data.variant.name).as_data.name.text;
+            out.push_str(src.slice(en.start as usize, en.end as usize));
+            out.push_str("::");
+            out.push_str(src.slice(vn.start as usize, vn.end as usize));
+            return true;
+        }
+        if j + 1 < ms.len {
+            if next == i64::MAX {
+                if unsafe (*ea).at_const(unsafe (*ea).list(ms)[(j + 1) as usize]).as_data.variant.value == NODE_NONE {
+                    return false;
+                }
+            } else {
+                next += 1;
+            }
+        }
+    }
+    return false;
+}
+
 fn render_ty(pkg: *const loader::Package, a: *const Ast, cur_src: str, elide: bool, tid: TypeId, out: &mut String) {
     render_ty_base(pkg, a, cur_src, elide, tid, out);
     if tid == TYPE_NONE || !unsafe (*a).type_at(tid).has_pat() {
@@ -646,7 +714,7 @@ fn render_ty_base(pkg: *const loader::Package, a: *const Ast, cur_src: str, elid
                     } else {
                         out.push_str("?");
                     }
-                } else {
+                } else if !enum_arg(pkg, ma, it.module, it.decl, i, a, ai, out) {
                     render_ty(pkg, a, cur_src, elide, ai, out);
                 }
             }

@@ -1557,7 +1557,11 @@ extend Lowerer {
             NodeKind::NODE_ASM => {
                 self.lower_asm(id);
             },
-            NodeKind::NODE_CONST | NodeKind::NODE_STATIC_ASSERT | NodeKind::NODE_FUNCTION | NodeKind::NODE_STRUCT | NodeKind::NODE_ENUM | NodeKind::NODE_TYPE_ALIAS => {},
+            // Its condition, for the prover (CT_STATIC); the build evaluates it per instance.
+            NodeKind::NODE_STATIC_ASSERT => {
+                self.lower_ghost_site(id, CT_STATIC, u32::MAX);
+            },
+            NodeKind::NODE_CONST | NodeKind::NODE_FUNCTION | NodeKind::NODE_STRUCT | NodeKind::NODE_ENUM | NodeKind::NODE_TYPE_ALIAS => {},
             _ => {
                 let cb = self.chk_open(id, false);
                 let _ = self.lower_expr(id);
@@ -1753,6 +1757,7 @@ extend Lowerer {
                 continue;
             }
             let (b0, s0, l0) = (self.body.blocks.len(), self.body.statements.len(), self.body.locals.len());
+            let outer = replace(&mut self.in_site, true);
             let osp = self.f.node(c.expr).span;
             let e = self.f.node(c.expr).as_data.single.value;
             let pred = self.cur;
@@ -1764,6 +1769,7 @@ extend Lowerer {
             self.chk_close(cb);
             self.tp(ir::TP_MARK_POP, 0, e);
             if op == ir::IR_NONE {
+                self.in_site = outer;
                 return;
             }
             let ty = self.nty(c.expr);
@@ -1784,6 +1790,7 @@ extend Lowerer {
             let mut tm = ir::term0(ir::TM_ASSERT, osp);
             tm.a = self.kop(ir::CK_BOOL, Ast::builtin(BuiltinType::BT_BOOL), 1, osp);
             let value = self.copy_op(self.place_of_local(o));
+            self.in_site = outer;
             self.finish_contract_site(b0, s0, l0, pred, chain, tm, i, c.kind, value);
         }
     }
@@ -1880,11 +1887,11 @@ extend Lowerer {
     // which every build skips.
     fn lower_ghost_site(self: &mut Self, id: NodeId, kind: u32, clause: u32) {
         let outer = replace(&mut self.in_site, true);
-        self.lower_site_in(id, kind, clause);
+        self.lower_site_in(id, kind, clause, outer);
         self.in_site = outer;
     }
 
-    fn lower_site_in(self: &mut Self, id: NodeId, kind: u32, clause: u32) {
+    fn lower_site_in(self: &mut Self, id: NodeId, kind: u32, clause: u32, outer: bool) {
         let (b0, s0, l0) = (self.body.blocks.len(), self.body.statements.len(), self.body.locals.len());
         let sp = self.f.node(id).span;
         let pred = self.cur;
@@ -1904,6 +1911,12 @@ extend Lowerer {
             tm.a = self.lower_loop_cond(c.expr, csp);
             self.chk_close(cb);
             self.tp(ir::TP_MARK_POP, 0, c.expr);
+        } else if kind == CT_STATIC {
+            let c = self.f.node(id).as_data.binary.left;
+            let csp = self.f.node(c).span;
+            let cb = self.chk_open(c, false);
+            tm.a = self.lower_loop_cond(c, csp);
+            self.chk_close(cb);
         } else if self.f.node(id).kind == NodeKind::NODE_LET {
             // `ghost let`: its bindings stay in scope; no storage end, as the site never runs.
             let sl = self.scope_locals.len();
@@ -1931,6 +1944,7 @@ extend Lowerer {
         if self.err.len() != 0 || tm.a == ir::IR_NONE {
             return;
         }
+        self.in_site = outer;
         self.finish_contract_site(b0, s0, l0, pred, chain, tm, clause, kind, ir::IR_NONE);
     }
 
@@ -1950,9 +1964,11 @@ extend Lowerer {
         let cont = self.open_block();
         tm.t0 = cont;
         self.seal(tm, cont);
-        self.body.contract_blocks += (self.body.blocks.len() - b0) as u32;
-        self.body.contract_stmts += (self.body.statements.len() - s0) as u32;
-        self.body.contract_locals += (self.body.locals.len() - l0) as u32;
+        if !self.in_site {
+            self.body.contract_blocks += (self.body.blocks.len() - b0) as u32;
+            self.body.contract_stmts += (self.body.statements.len() - s0) as u32;
+            self.body.contract_locals += (self.body.locals.len() - l0) as u32;
+        }
         self.body.contracts.push(
             ir::ContractSite {
                 pred: pred,
@@ -2110,6 +2126,7 @@ extend Lowerer {
                 continue;
             }
             let (b0, s0, l0) = (self.body.blocks.len(), self.body.statements.len(), self.body.locals.len());
+            let outer = replace(&mut self.in_site, true);
             let pred = self.cur;
             let chain = self.open_block();
             self.seal(ir::goto_term(chain, sp), chain);
@@ -2122,6 +2139,7 @@ extend Lowerer {
             self.chk_close(cb);
             self.tp(ir::TP_MARK_POP, 0, c.expr);
             if cop == ir::IR_NONE {
+                self.in_site = outer;
                 return;
             }
             // A `decreases` measure is a value, not a condition: its check asserts `true` and records
@@ -2133,6 +2151,7 @@ extend Lowerer {
                 value = cop;
                 tm.a = self.kop(ir::CK_BOOL, Ast::builtin(BuiltinType::BT_BOOL), 1, csp);
             }
+            self.in_site = outer;
             self.finish_contract_site(b0, s0, l0, pred, chain, tm, i, kind, value);
         }
     }
@@ -4121,7 +4140,9 @@ extend Lowerer {
     fn chunk_open(self: &mut Self, sp: tok::Span, pre: &mut ir::BlockId) ir::BlockId {
         self.safepoint(sp);
         *pre = self.cur;
-        self.body.count_blocks += 1;
+        if !self.in_site {
+            self.body.count_blocks += 1;
+        }
         let inner = self.open_block();
         self.seal(ir::goto_term(inner, sp), inner);
         return inner;
@@ -4149,8 +4170,10 @@ extend Lowerer {
         if !self.chunk_free(inner) {
             return;
         }
-        self.body.count_blocks += 2;
-        self.body.chunks += 1;
+        if !self.in_site {
+            self.body.count_blocks += 2;
+            self.body.chunks += 1;
+        }
         let ity = self.body.places.at(ipl as usize).ty;
         let chunk = self.open_block();
         self.cur = chunk;
@@ -10687,69 +10710,6 @@ const fn compound_base_op(op: tt::TokenType) u32 {
         return tt::TokenType::RightShift as u32;
     }
     return op as u32;
-}
-
-// An integer literal's exact magnitude (dec/hex, `_` separators, [iu]NN suffix stripped);
-// false when the spelling is not a plain integer or passes 2^63 (the magnitude of i64's minimum).
-const fn lit_int_value(src: str, sp: tok::Span, out: &mut u64) bool {
-    let mut i = sp.start as usize;
-    let mut e = sp.end as usize;
-    if e > src.len() || e <= i {
-        return false;
-    }
-    // strip a type suffix: trailing [iu] digits
-    let mut k = i;
-    while k < e {
-        let b = src[k];
-        if b == b'i' || b == b'u' {
-            let mut j = k + 1;
-            let mut dig = true;
-            while j < e {
-                if src[j] < b'0' || src[j] > b'9' {
-                    dig = false;
-                    break;
-                }
-                j += 1;
-            }
-            if dig && j == e && k > i {
-                e = k;
-                break;
-            }
-        }
-        k += 1;
-    }
-    let hex = e - i > 2 && src[i] == b'0' && (src[i + 1] | 32) == b'x';
-    if hex {
-        i += 2;
-    }
-    let base: u64 = ast::pick(hex, 16, 10);
-    let mut v: u64 = 0;
-    let mut any = false;
-    while i < e {
-        let b = src[i];
-        if b == b'_' {
-            i += 1;
-            continue;
-        }
-        let mut dv: i64 = -1;
-        if b >= b'0' && b <= b'9' {
-            dv = b - b'0';
-        } else if hex && (b | 32) >= b'a' && (b | 32) <= b'f' {
-            dv = (b | 32) - b'a' + 10;
-        }
-        // At most 2^63: the magnitude of i64's minimum.
-        if dv < 0 || v > ((1u64 << 63) - dv as u64) / base {
-            return false;
-        }
-        v = v * base + dv as u64;
-        any = true;
-        i += 1;
-    }
-    if !any {
-        return false;
-    }
-    *out = v;
-    return true;
 }
 
 // Whether a type of kind `k` is concrete: no substitution can still change it.

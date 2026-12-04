@@ -55,6 +55,9 @@ pub(package) struct Resolver<'a> {
     ghost: u32,
     // The bindings of `ghost let` statements (their decl nodes).
     ghost_decls: Set<NodeId>,
+    // The calls whose arguments are under resolution and whose callee only the type check names (a
+    // method, a path): a lemma's arguments are ghost code (`Ast::ghost_refs`), innermost last.
+    later_calls: Vector<NodeId>,
     // The type aliases of the open interface/extend blocks, innermost from `self_aliases_start`, for the
     // `Self::Assoc` projection.
     pub(package) self_aliases: Vector<NodeId>,
@@ -796,7 +799,9 @@ extend Resolver {
                 }
             }
         }
-        if ns == Namespace::NS_VALUE && self.ghost == 0 && self.ghost_decls.contains(&decl) {
+        if ns == Namespace::NS_VALUE && self.ghost == 0 && self.ghost_decls.contains(&decl) && self.later_calls.len() != 0 {
+            self.ast.ghost_refs.push(self.later_calls[self.later_calls.len() - 1] as u64 << 32 | refn as u64);
+        } else if ns == Namespace::NS_VALUE && self.ghost == 0 && self.ghost_decls.contains(&decl) {
             let sp = self.ast.at_const(refn).span;
             self.errors.emit_span(
                 dc::GHOST_VAR_OUTSIDE_GHOST,
@@ -810,8 +815,13 @@ extend Resolver {
         self.ast.set_resolution(refn, decl);
     }
 
-    // Whether resolved callee `c` names a lemma.
-    fn is_lemma(self: &Self, c: NodeId) bool {
+    // Whether resolved callee `c` names a lemma, also with type arguments (`l::<T>`).
+    fn is_lemma(self: &Self, c0: NodeId) bool {
+        let c = if self.ast.at_const(c0).kind == NodeKind::NODE_GENERIC_SPECIALIZATION {
+            self.ast.at_const(c0).as_data.specialization.expression
+        } else {
+            c0
+        };
         let d = self.ast.resolution_def(c);
         if d.node == NODE_NONE {
             let n = self.ast.resolution(c);
@@ -829,7 +839,10 @@ extend Resolver {
     // A name that missed the scope stack: builtin types, then the prelude/glob fallback, else an error.
     fn resolve_ref_miss(self: &mut Self, refn: NodeId, name: tok::Span, ns: Namespace, kind: str) {
         if ns == Namespace::NS_TYPE && is_builtin_type(self.source, name) {
-            if self.ghost == 0 && (span_is(self.source, name, "int") || span_is(self.source, name, "nat")) {
+            let spec_ty = self.ghost == 0 && (span_is(self.source, name, "int") || span_is(self.source, name, "nat"));
+            if spec_ty && self.later_calls.len() != 0 {
+                self.ast.ghost_types.push(self.later_calls[self.later_calls.len() - 1] as u64 << 32 | refn as u64);
+            } else if spec_ty {
                 self.errors.emit_span(
                     dc::SPEC_TYPE_OUTSIDE_GHOST,
                     name,
@@ -1458,6 +1471,10 @@ extend Resolver {
                     }
                 } else {
                     self.resolve_members(ag.members);
+                    // A ghost field's type is ghost code: it may name `int` and `nat`.
+                    self.ghost += 1;
+                    self.resolve_members(self.ast.ghosts_of(id));
+                    self.ghost -= 1;
                 }
                 self.lt_owners.truncate(lt_mark as usize);
                 self.scope_exit();
@@ -1819,6 +1836,7 @@ extend Resolver {
                 // `Pair(1, 2)`: a callee identifier that is not a value may name a TYPE (tuple-struct
                 // construction). One lookup per namespace; the hit commits directly (no re-lookup).
                 let callee_kind = self.ast.at_const(cd.callee).kind;
+                let mut later = false;
                 if callee_kind == NodeKind::NODE_IDENTIFIER && self.ast.resolution_def(cd.callee).node == NODE_NONE {
                     let cname = self.name_span(cd.callee);
                     let v = self.sym_lookup(cname, Namespace::NS_VALUE);
@@ -1833,6 +1851,15 @@ extend Resolver {
                         }
                     }
                 } else {
+                    // A method or a path the type check names may be a lemma: its receiver and arguments
+                    // are then ghost code.
+                    let ck = self.ast.at_const(cd.callee).kind;
+                    later = self.ghost == 0 && (ck == NodeKind::NODE_MEMBER || ck == NodeKind::NODE_GENERIC_SPECIALIZATION && self.ast.at_const(
+                        self.ast.at_const(cd.callee).as_data.specialization.expression,
+                    ).kind == NodeKind::NODE_MEMBER);
+                    if later {
+                        self.later_calls.push(id);
+                    }
                     self.resolve_expr(cd.callee);
                 }
                 // A lemma's arguments are ghost code.
@@ -1843,6 +1870,9 @@ extend Resolver {
                     self.resolve_expr(a);
                 }
                 self.ghost -= g;
+                if later {
+                    let _ = self.later_calls.pop();
+                }
             },
             NODE_INDEX => {
                 let ix = self.ast.at_const(id).as_data.index;
@@ -1887,9 +1917,13 @@ extend Resolver {
                 } else {
                     self.resolve_expr(sp.expression);
                 }
+                // A lemma's type arguments are ghost code (`l::<int>(x)`).
+                let g = self.is_lemma(sp.expression) as u32;
+                self.ghost += g;
                 for i in 0..sp.types.len {
                     self.resolve_generic_arg(self.child(sp.types, i));
                 }
+                self.ghost -= g;
             },
             NODE_MATCH => {
                 let md = self.ast.at_const(id).as_data.match_expr;
@@ -2241,6 +2275,12 @@ extend Resolver {
             }
         }
         self.scope_exit();
+        if self.ast.ghost_refs.len() > 1 {
+            self.ast.ghost_refs.sort();
+        }
+        if self.ast.ghost_types.len() > 1 {
+            self.ast.ghost_types.sort();
+        }
         if self.package != null {
             self.check_leaks(items);
         }

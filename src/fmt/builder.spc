@@ -130,12 +130,25 @@ extend Builder {
         let (cs, ce) = unsafe (*self.ast).contracts_of(owner);
         let m = self.st.len();
         let mut any = false;
+        // The end of the clause before: the comments between two clauses keep their lines.
+        let mut prev: u32 = 0;
+        let mut segs = Vector::<TriviaSeg>::new();
         for i in cs..ce {
             let c = *unsafe (*self.ast).contracts.at(i as usize);
             if c.kind == CT_OLD || c.kind == CT_OLD_RUN {
                 continue;
             }
             any = true;
+            if prev != 0 {
+                segs.clear();
+                self.scan_gap(prev, c.at, &mut segs);
+                let i0 = self.push_trailing(&segs);
+                for k in i0..segs.len() {
+                    self.st.push(self.p.hardline());
+                    self.push_seg(segs.at(k));
+                }
+            }
+            prev = self.nd(c.expr).span.end;
             self.st.push(self.p.hardline());
             self.st.push(self.p.txt(contract_word(c.kind)));
             self.st.push(self.p.txt(" "));
@@ -900,7 +913,14 @@ extend Builder {
         }
         if g.default_type != NODE_NONE {
             self.st.push(self.p.txt(" = "));
-            self.st.push(self.b_type(g.default_type));
+            let dt = g.default_type;
+            if self.nd(dt).kind == NodeKind::NODE_LITERAL {
+                self.st.push(self.node_text(dt));
+            } else if self.fmt_const_arg(dt) {
+                self.st.push(self.b_const_arg(dt));
+            } else {
+                self.st.push(self.b_type(dt));
+            }
         }
         return self.cat(v);
     }
@@ -2122,7 +2142,7 @@ extend Builder {
                     }
                     self.st.push(self.b_comma_list("(", fz, ")", false));
                     self.st.push(self.p.txt(";"));
-                } else if a.members.len == 0 && ics == ice {
+                } else if a.members.len == 0 && unsafe (*self.ast).ghosts_of(id).len == 0 && ics == ice {
                     if n.span.end > n.span.start && self.src.byte_at((n.span.end - 1) as usize) == b';' {
                         self.st.push(self.p.txt(";"));
                     } else {
@@ -2133,15 +2153,32 @@ extend Builder {
                         self.st.push(self.p.txt(" "));
                     }
                     self.st.push(self.p.txt("{"));
-                    self.b_vertical(
-                        a.members,
-                        n.span,
-                        if n.kind == NodeKind::NODE_ENUM {
-                            2
-                        } else {
-                            3
-                        },
-                    );
+                    // The fields and the ghost fields (`Ast::ghosts_of`), in source order.
+                    let gs = unsafe (*self.ast).ghosts_of(id);
+                    let what = if n.kind == NodeKind::NODE_ENUM {
+                        2
+                    } else {
+                        3
+                    };
+                    if gs.len == 0 {
+                        self.b_vertical(a.members, n.span, what);
+                    } else {
+                        let mut ids = Vector::<NodeId>::with_capacity((a.members.len + gs.len) as usize);
+                        let (mut i, mut j) = (0u32, 0u32);
+                        while i < a.members.len || j < gs.len {
+                            let take_g = j < gs.len && (i >= a.members.len || self.nd(self.list_at(gs, j)).span.start < self.nd(
+                                self.list_at(a.members, i),
+                            ).span.start);
+                            if take_g {
+                                ids.push(self.list_at(gs, j));
+                                j += 1;
+                            } else {
+                                ids.push(self.list_at(a.members, i));
+                                i += 1;
+                            }
+                        }
+                        self.b_vertical_ids(&ids, n.span, what);
+                    }
                     self.st.push(self.p.txt("}"));
                 }
             },
@@ -2265,6 +2302,9 @@ extend Builder {
         if f.vis != VIS_PRIVATE {
             self.st.push(self.p.txt(vis_text(f.vis)));
         }
+        if unsafe (*self.ast).is_ghost_field(id) {
+            self.st.push(self.p.txt("ghost "));
+        }
         self.st.push(self.node_text(f.name));
         self.st.push(self.p.txt(": "));
         self.st.push(self.b_type(f.ty));
@@ -2319,10 +2359,18 @@ extend Builder {
         if l.len == 0 {
             return;
         }
+        self.b_vertical_ids(unsafe Slice::<NodeId> { ptr: (*self.ast).list(l), len: l.len as usize }, outer, what);
+    }
+
+    // `b_vertical` over nodes `ids`, in source order.
+    fn b_vertical_ids(self: &mut Self, ids: []NodeId, outer: tok::Span, what: i32) {
+        if ids.len() == 0 {
+            return;
+        }
         let body = self.st.len();
         let mut prev_end = 0u32;
-        for i in 0..l.len {
-            let id = self.list_at(l, i);
+        for i in 0..ids.len() {
+            let id = ids[i];
             let sp = self.nd(id).span;
             if i == 0 {
                 self.st.push(self.p.hardline());

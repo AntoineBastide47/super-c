@@ -2,7 +2,8 @@
 
 ## Contracts
 
-Clauses follow a signature before the body (`requires C`, `ensures C` / `ensures |r| C`,
+Clauses follow a signature before the body (`requires C`, `ensures C` / `ensures |r| C`, `r.0` for
+several results,
 `decreases E`, `panics if C`) or a `while`/`loop`/inline-range `for` header (`invariant C`,
 `decreases E`). Clauses must be pure (only `const fn`, no writes, no drops; error 537).
 
@@ -11,8 +12,10 @@ Clauses follow a signature before the body (`requires C`, `ensures C` / `ensures
   `decreases` (>= 0 and strictly decreasing across recursive cycles/loops), and absence of traps/
   panics/overflows outside `panics if`. Without `-fcontract-checks`, contracts emit zero code.
 - **Interfaces and `@trusted`:** interface methods may declare `requires`/`ensures` (conformances
-  weaken `requires`, strengthen `ensures`, and imply interface `panics if`). Functions with
-  `requires` cannot be used as function values. `@trusted` allows unchecked `ensures` on externs,
+  weaken `requires`, strengthen `ensures`, and imply interface `panics if`; a call at a concrete type
+  assumes its conformance's `ensures`). `Ord::cmp` may write statics (not heap/parameter memory);
+  a generic `cmp` call preserves heap/parameter memory and drops invariant-bearing statics. Functions
+  with `requires` cannot be used as function values. `@trusted` allows unchecked `ensures` on externs,
   bodiless spec/lemma axioms, or intrinsic wrappers (body obligations still check).
 - **`@prove_exhaustive`:** proves a non-generic body (<= 65,536 inputs of `bool`/int/unit-enum/
   ref, max call depth 48, 2^26 steps total) by CTFE over all inputs satisfying `requires`. Rejects
@@ -24,20 +27,30 @@ Clauses follow a signature before the body (`requires C`, `ensures C` / `ensures
   SAT refutation for bitops/shifts/wrapping/rotates, IEEE-754 circuits for `f32`/`f64`/`Float<E,F>`
   (honoring `-fassociative-math`/`-freciprocal-math`/`-ffp-contract=fast`/`-fno-signed-zeros`/
   `-ffinite-math-only`; `to_int_unchecked` generates a proof obligation), struct fields, constant
-  arrays/views, non-null pointer arithmetic, and congruence closure.
+  arrays/views, non-null pointer arithmetic, and congruence closure. Raw memory where the path shows
+  the access inside: reads/writes through a slice's `ptr` are its elements, `ptr::read_unaligned`/
+  `write_unaligned` are the bytes in target order, a `[]mut`-lent array holds the view's elements
+  after the call, `[T; (N + 63) / 64]` has that length, and `ensures |r| r == None` fixes the variant.
 
 ## Ghost Code
 
-Ghost code (`spec fn`, `lemma`, clauses, `assert P by { B };`, lemma call statements, `ghost`
-statements) is proved and never emitted (even under `-fcontract-checks`).
+Ghost code (`spec fn`, `lemma`, clauses, `assert P by { B };`, lemma call statements `l(x)`,
+`v.l(x)`, `T::l(v, x)`, `ghost` statements) is proved and never emitted (even under `-fcontract-checks`).
 
 - `int` and `nat` (`>= 0`) are arbitrary-precision ghost-only integers (`+ - * / %`, comparisons,
   truncating `/` and `%`; `nat < 0` is an overflow obligation).
 - `spec fn` is a terminating mathematical function (no loops, unfolds once per call). `lemma` has
   no return type; recursion with `decreases` is induction, `if`/`switch` is case split.
 - In ghost code, every check/index/div/panic is an obligation; calls to terminating `const fn`s
-  unfold their bodies (loops up to 2048 blocks), and `==`/`!=` work structurally on any type
-  without `Eq`. Interfaces may declare bodiless `spec fn`s implemented per conformance.
+  unfold their bodies (loops up to 2048 blocks; a function terminates when its loops are bounded
+  `for` ranges or under its own `decreases`), and `==`/`!=` work structurally on any type
+  without `Eq`. Interfaces may declare bodiless `spec fn`s implemented per conformance, and lemmas
+  (`Eq::equiv_trans`) each conformance proves or takes by default.
+- `@opaque spec fn` hides its body: other proofs see an unknown function; a lemma whose clauses call
+  it unfolds it (state facts about it once, as lemmas).
+- `[pub | pub(package)] ghost name: T` in a struct (not an enum variant) is a field only ghost code
+  reads and writes (`ghost c.k = 1;`, `ghost unsafe (*n).g = e;`, `unsafe { ghost (*n).g = e; }`);
+  it has no storage.
 
 ## Specifications
 
@@ -51,6 +64,8 @@ Valid only in ghost code (error 551):
 - `std::spec::seq::Seq<T>`: functional finite sequence (`empty`, `len`, `s[i]`, `push`, `update`,
   `subrange`, `concat`, `take`, `skip`, `utf8`). `view()` maps `Vector`, `String`, `str`, `[]T`,
   and `[]mut T` to `Seq`; core mutating methods and `xs[i] = x` update the model automatically.
+- `std::spec::dict::Dict<K, V>`: functional finite map (`empty`, `has`, `get` with `requires d.has(k)`,
+  `insert`, `remove`), equal to another with the same keys and the same value at each.
 - `std::spec::arith`: proved nonlinear lemmas (`mul_*`, `pow2*`, `div_mod`, `mod_*`).
 
 ## Struct Invariants and `@owned` Blocks

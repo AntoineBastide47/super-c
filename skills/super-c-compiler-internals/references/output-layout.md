@@ -48,7 +48,9 @@ Each profile owns its tree, manifest, per-TU cache, and orphan pruning.
   scoped headers.
 - **Externs & TLS:** headerless externs outside libc/runtime get prototypes in `__sc_fwd.h`;
   `malloc`/`calloc`/`realloc`/`free` outside runtime map to `sc_lk_*`. `@thread_local` statics
-  use `_Thread_local` with per-unit `static noinline` accessors (`(*sym__tls())`). Module-level
+  use `_Thread_local` with per-unit `static noinline` accessors (`(*sym__tls())`); C emission drops
+  `inline`/`always_inline` on functions that access a `@thread_local` static (`body_uses_tls`, C11
+  6.7.4p3; LIR still honors them). Module-level
   `asm` emits `__asm__(...)` in the module's first unit and keeps the module live.
 - **Carriers, vectors, dyn:** multi-return uses tuple structs; array returns use shared
   `__sc_ret*` carriers. Vectors define `__sc_v<N>_<lane>` in their own header with `__sc_lane`

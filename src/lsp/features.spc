@@ -426,7 +426,7 @@ const SPEC_WORD_DOCS: [AttrDoc; 14] = [
     },
 ];
 
-const ATTR_DOCS: [AttrDoc; 42] = [
+const ATTR_DOCS: [AttrDoc; 43] = [
     AttrDoc {
         name: "emit_macro",
         sig: "@emit_macro",
@@ -514,6 +514,11 @@ const ATTR_DOCS: [AttrDoc; 42] = [
         name: "trusted",
         sig: "@trusted",
         doc: "On a spec function or a lemma without a body: its contracts are axioms that no proof checks.",
+    },
+    AttrDoc {
+        name: "opaque",
+        sig: "@opaque",
+        doc: "On a spec function with a body: only the proof of a lemma whose requires or ensures call it reads the body; other proofs know a call only through lemmas.",
     },
     AttrDoc {
         name: "constant_time",

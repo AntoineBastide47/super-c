@@ -27,6 +27,13 @@ fn clause2(c: &mut Cnf, a: u32, b: u32) {
     c.end();
 }
 
+fn clause3(c: &mut Cnf, a: u32, b: u32, d: u32) {
+    c.lits.push(a);
+    c.lits.push(b);
+    c.lits.push(d);
+    c.end();
+}
+
 // Variables 1 (x) and 2 (y), every clause over both: clauses 2 to 5 after the true unit (clause 1).
 fn all_four() Cnf {
     let mut c = Cnf::new();
@@ -1546,5 +1553,554 @@ fn midpoint_sums_bound_every_rounding() {
                 assert(bits_answer(&tm, &ls) == 1 && bits_answer(&tm, &ls_sat) == 0, msg.as_str());
             }
         }
+    }
+}
+
+const fn check_sat_model(cnf: &Cnf, sat: &Sat) bool {
+    let mut s: usize = 0;
+    for j in 0..cnf.ends.len() {
+        let e = cnf.ends[j] as usize;
+        let mut ok = false;
+        for i in s..e {
+            let l = cnf.lits[i];
+            let v = sat.holds(l >> 1);
+            if (l & 1) == 0 && v || (l & 1) != 0 && !v {
+                ok = true;
+                break;
+            }
+        }
+        if !ok {
+            return false;
+        }
+        s = e;
+    }
+    return true;
+}
+
+fn rand_k_sat(seed: u64, nv: u32, nc: u32, k: u32) Cnf {
+    let mut rng = Rng { s: seed };
+    let mut c = Cnf::new();
+    c.nv = nv + 1;
+    let mut ls = Vector::<u32>::new();
+    for _ci in 0..nc {
+        ls.clear();
+        for _j in 0..k {
+            let mut v = (rng.next() % nv as u64) as u32 + 1;
+            let mut tries: u32 = 0;
+            while tries < 16 {
+                let mut dup = false;
+                for m in 0..ls.len() {
+                    if ls[m] >> 1 == v {
+                        dup = true;
+                        break;
+                    }
+                }
+                if !dup {
+                    break;
+                }
+                v = (rng.next() % nv as u64) as u32 + 1;
+                tries += 1;
+            }
+            let neg = (rng.next() & 1) != 0;
+            ls.push(lit(v, neg));
+        }
+        clause(&mut c, &ls);
+    }
+    return c;
+}
+
+fn long_watch_cnf(seed: u64, nv: u32, nc: u32, min_k: u32, max_k: u32) Cnf {
+    let mut rng = Rng { s: seed };
+    let mut c = Cnf::new();
+    c.nv = nv + 1;
+    let mut ls = Vector::<u32>::new();
+    let span = (max_k - min_k + 1) as u64;
+    for _ci in 0..nc {
+        ls.clear();
+        let k = min_k + (rng.next() % span) as u32;
+        for _j in 0..k {
+            let v = (rng.next() % nv as u64) as u32 + 1;
+            let neg = (rng.next() & 1) != 0;
+            ls.push(lit(v, neg));
+        }
+        clause(&mut c, &ls);
+    }
+    return c;
+}
+
+// Crafted CNF where literal `not x1` has > 40 watched clauses (lengths 2..16), some satisfied,
+// some moving, and a conflict mid-list, forcing conflict compaction + backtrack + re-propagation.
+fn mid_list_conflict_cnf() Cnf {
+    let mut c = Cnf::new();
+    c.nv = 40;
+    let mut ls = Vector::<u32>::new();
+    // Satisfied clauses watching `not x1` (blocker `x2` which is unit true) and moving clauses.
+    c.lits.push(lit(2, false));
+    c.end();
+    for k in 0u32..24 {
+        ls.clear();
+        ls.push(lit(1, true));
+        ls.push(lit(2, false));
+        for j in 0u32..6 {
+            ls.push(lit(3 + (k + j) % 20, (j & 1) != 0));
+        }
+        clause(&mut c, &ls);
+    }
+    // Moving long clauses (length 12) watching `not x1` and `not x2`.
+    for k in 0u32..10 {
+        ls.clear();
+        ls.push(lit(1, true));
+        ls.push(lit(2, true));
+        for j in 0u32..10 {
+            ls.push(lit(10 + (k + j) % 25, (k + j & 1) != 0));
+        }
+        clause(&mut c, &ls);
+    }
+    // Binary conflict when `x1` is true and `x2` is true: `not x1 or not x2`.
+    clause2(&mut c, lit(1, true), lit(2, true));
+    // Trailing clauses after the conflict in `not x1`'s watch list that must not be dropped.
+    for k in 0u32..16 {
+        ls.clear();
+        ls.push(lit(1, true));
+        ls.push(lit(3 + k % 8, false));
+        for j in 0u32..8 {
+            ls.push(lit(12 + (k + j) % 20, false));
+        }
+        clause(&mut c, &ls);
+    }
+    // Force x1 = true via a chain of clauses, making the whole formula UNSAT.
+    clause2(&mut c, lit(1, false), lit(3, false));
+    clause2(&mut c, lit(1, false), lit(3, true));
+    return c;
+}
+
+@test
+fn sat_watch_compaction_and_long_clauses() {
+    let mut s = Sat::new();
+    let mut lr = Lrat::new();
+
+    // 1. Mid-list conflict compaction on long watch lists (> 40 entries, lengths 2..12).
+    let ml = mid_list_conflict_cnf();
+    assert_eq(s.solve(&ml, 1000000), SAT_REFUTED);
+    assert(lr.check(&ml, &s.proof), "mid-list conflict CNF proof");
+
+    // 2. PHP(6, 5) verified with LRAT.
+    let php6 = pigeons(6, 5);
+    assert_eq(s.solve(&php6, 4000000), SAT_REFUTED);
+    assert(lr.check(&php6, &s.proof), "PHP(6, 5) proof");
+
+    // 3. Reuse Sat across shrinking and growing variable counts + random 3-SAT & long clauses.
+    let sizes: [u32; 4] = [60, 12, 80, 20];
+    for idx in 0usize..4 {
+        let nv = sizes[idx];
+        let c = rand_k_sat(1001 + idx as u64 * 97, nv, nv * 4 + nv / 4, 3);
+        let r = s.solve(&c, 2000000);
+        assert(r != SAT_ABORT, "random 3-SAT finishes");
+        if r == SAT_MODEL {
+            assert(check_sat_model(&c, &s), "random 3-SAT model");
+        } else {
+            assert(lr.check(&c, &s.proof), "random 3-SAT proof");
+        }
+    }
+
+    // 4. Long clauses (length 8..16) with high watch degree, reusing the same Sat.
+    for seed in 0u64..6 {
+        let c = long_watch_cnf(777 + seed * 31, 24, 360, 8, 16);
+        let r = s.solve(&c, 2000000);
+        assert(r != SAT_ABORT, "long-clause CNF finishes");
+        if r == SAT_MODEL {
+            assert(check_sat_model(&c, &s), "long-clause model");
+        } else {
+            assert(lr.check(&c, &s.proof), "long-clause proof");
+        }
+    }
+}
+
+@test
+fn top_level_eq_and_ne_encoding() {
+    // Leaf fixed to constant folds downstream arithmetic with zero fresh variables.
+    {
+        let mut tm = Terms::<B>::new();
+        let x = tm.var(32, false);
+        let k5 = tm.int(wide::<B>(5), 32, false);
+        let k7 = tm.int(wide::<B>(7), 32, false);
+        let k35 = tm.int(wide::<B>(35), 32, false);
+        let eq_x = tm.cmp(T_EQ, x, k5);
+        let prod = tm.arith(T_MUL, x, k7, 32, false);
+        let eq_p = tm.cmp(T_EQ, prod, k35);
+        let mut ls = Vector::<u64>::new();
+        ls.push(tlit(eq_x, SEL_ATOM, true));
+        ls.push(tlit(eq_p, SEL_ATOM, true));
+        let mut kn = Kernel::<B>::new();
+        assert(kn.blast(&tm, &ls), "blast x == 5 && x * 7 == 35");
+        assert_eq(kn.bits().cnf.nv, 1u32);
+        let mut s = Sat::new();
+        assert_eq(s.solve(&kn.bits().cnf, 10000), SAT_MODEL);
+        // Negated `x != 5` also fixes `x` to 5; `x * 7 != 35` then refutes in 0 steps with LRAT.
+        let ne_x = tm.cmp(T_NE, k5, x);
+        let mut ls2 = Vector::<u64>::new();
+        ls2.push(tlit(ne_x, SEL_ATOM, false));
+        ls2.push(tlit(eq_p, SEL_ATOM, false));
+        assert(kn.blast(&tm, &ls2), "blast !(5 != x) && x * 7 != 35");
+        assert_eq(kn.bits().cnf.nv, 1u32);
+        assert_eq(s.solve(&kn.bits().cnf, 10000), SAT_REFUTED);
+        assert_eq(s.steps, 0u32);
+        assert(kn.blast_lemma(&s.proof), "LRAT accepts folded refutation");
+    }
+    // Boundary values fit; out-of-range constants and conflicting equalities refute in 0 steps.
+    {
+        let mut tm = Terms::<B>::new();
+        let u = tm.var(8, false);
+        let i = tm.var(8, true);
+        let u255 = tm.int(wide::<B>(255), 32, false);
+        let u300 = tm.int(wide::<B>(300), 32, false);
+        let m1 = tm.int(wide::<B>(-1), 32, true);
+        let m128 = tm.int(wide::<B>(-128), 32, true);
+        let m129 = tm.int(wide::<B>(-129), 32, true);
+        let p128 = tm.int(wide::<B>(128), 32, true);
+        let k1 = tm.int(wide::<B>(1), 8, false);
+        let k2 = tm.int(wide::<B>(2), 8, false);
+        // Valid boundaries: u8 == 255 and i8 == -128.
+        for eq_ok in [tm.cmp(T_EQ, u, u255), tm.cmp(T_EQ, i, m128)] {
+            let mut ls = Vector::<u64>::new();
+            ls.push(tlit(eq_ok, SEL_ATOM, true));
+            let mut kn = Kernel::<B>::new();
+            assert(kn.blast(&tm, &ls), "in-range constant equality");
+            assert_eq(kn.bits().cnf.nv, 1u32);
+            let mut s = Sat::new();
+            assert_eq(s.solve(&kn.bits().cnf, 1000), SAT_MODEL);
+        }
+        // Out-of-range: u8 == 300, u8 == -1, i8 == 128, i8 == -129.
+        for eq_bad in [tm.cmp(T_EQ, u, u300), tm.cmp(T_EQ, u, m1), tm.cmp(T_EQ, i, p128), tm.cmp(T_EQ, i, m129)] {
+            let mut ls = Vector::<u64>::new();
+            ls.push(tlit(eq_bad, SEL_ATOM, true));
+            let mut kn = Kernel::<B>::new();
+            assert(kn.blast(&tm, &ls), "out-of-range constant equality");
+            let mut s = Sat::new();
+            assert_eq(s.solve(&kn.bits().cnf, 1000), SAT_REFUTED);
+            assert_eq(s.steps, 0u32);
+            assert(kn.blast_lemma(&s.proof), "LRAT accepts out-of-range refutation");
+        }
+        // Conflicting equalities: u == 1 && u == 2, and chained u == v && u == 1 && v == 2.
+        let v = tm.var(8, false);
+        let mut conf = Vector::<u64>::new();
+        conf.push(tlit(tm.cmp(T_EQ, u, k1), SEL_ATOM, true));
+        conf.push(tlit(tm.cmp(T_EQ, u, k2), SEL_ATOM, true));
+        let mut kn = Kernel::<B>::new();
+        assert(kn.blast(&tm, &conf), "conflicting equalities");
+        let mut s = Sat::new();
+        assert_eq(s.solve(&kn.bits().cnf, 1000), SAT_REFUTED);
+        assert_eq(s.steps, 0u32);
+        assert(kn.blast_lemma(&s.proof), "LRAT accepts conflicting equalities");
+        let mut chain = Vector::<u64>::new();
+        chain.push(tlit(tm.cmp(T_EQ, u, v), SEL_ATOM, true));
+        chain.push(tlit(tm.cmp(T_EQ, u, k1), SEL_ATOM, true));
+        chain.push(tlit(tm.cmp(T_EQ, v, k2), SEL_ATOM, true));
+        assert(kn.blast(&tm, &chain), "chained conflicting equalities");
+        assert_eq(s.solve(&kn.bits().cnf, 1000), SAT_REFUTED);
+        assert_eq(s.steps, 0u32);
+        assert(kn.blast_lemma(&s.proof), "LRAT accepts chained conflict");
+        // u8 != 300 is a tautology (SAT), u != u is UNSAT in 0 steps.
+        let mut taut = Vector::<u64>::new();
+        taut.push(tlit(tm.cmp(T_NE, u, u300), SEL_ATOM, true));
+        assert(kn.blast(&tm, &taut), "u8 != 300 tautology");
+        assert_eq(kn.bits().cnf.ends.len(), 1usize);
+        assert_eq(s.solve(&kn.bits().cnf, 1000), SAT_MODEL);
+        let mut self_ne = Vector::<u64>::new();
+        self_ne.push(tlit(tm.cmp(T_NE, u, u), SEL_ATOM, true));
+        assert(kn.blast(&tm, &self_ne), "u != u");
+        assert_eq(s.solve(&kn.bits().cnf, 1000), SAT_REFUTED);
+        assert_eq(s.steps, 0u32);
+        assert(kn.blast_lemma(&s.proof), "LRAT accepts u != u");
+    }
+    // Direct single-clause inequality `x != c` on 64-bit unsigned: 0 auxiliary vars, 1 clause.
+    {
+        let mut tm = Terms::<B>::new();
+        let x = tm.var(64, false);
+        let y = tm.var(64, false);
+        let kc = tm.int(u64_val::<B>(0x0123456789ABCDEF), 64, false);
+        let mut ls = Vector::<u64>::new();
+        ls.push(tlit(tm.cmp(T_NE, x, kc), SEL_ATOM, true));
+        let mut kn = Kernel::<B>::new();
+        assert(kn.blast(&tm, &ls), "64-bit x != c");
+        // 1 constant var + 64 leaf vars, 2 clauses: [L_TRUE] and the single 64-lit inequality clause.
+        assert_eq(kn.bits().cnf.nv, 65u32);
+        assert_eq(kn.bits().cnf.ends.len(), 2usize);
+        let mut s = Sat::new();
+        assert_eq(s.solve(&kn.bits().cnf, 1000), SAT_MODEL);
+        // `x == y && x != y` aliases same-type leaves and refutes in 0 steps with LRAT.
+        let mut both = Vector::<u64>::new();
+        both.push(tlit(tm.cmp(T_EQ, x, y), SEL_ATOM, true));
+        both.push(tlit(tm.cmp(T_NE, x, y), SEL_ATOM, true));
+        assert(kn.blast(&tm, &both), "x == y && x != y");
+        assert_eq(kn.bits().cnf.nv, 65u32);
+        assert_eq(kn.bits().cnf.ends.len(), 2usize);
+        assert_eq(s.solve(&kn.bits().cnf, 100000), SAT_REFUTED);
+        assert_eq(s.steps, 0u32);
+        assert(kn.blast_lemma(&s.proof), "LRAT accepts x == y && x != y");
+    }
+    // Non-leaf equality `(x ^ y) == c` emits direct unit clauses instead of an `eqv` chain.
+    {
+        let mut tm = Terms::<B>::new();
+        let x = tm.var(16, false);
+        let y = tm.var(16, false);
+        let xy = tm.arith(T_BXOR, x, y, 16, false);
+        let k1 = tm.int(wide::<B>(0x5A5A), 16, false);
+        let k2 = tm.int(wide::<B>(0x5A5B), 16, false);
+        let mut ls = Vector::<u64>::new();
+        ls.push(tlit(tm.cmp(T_EQ, xy, k1), SEL_ATOM, true));
+        assert_eq(bits_answer(&tm, &ls), 0u32);
+        ls.push(tlit(tm.cmp(T_EQ, xy, k2), SEL_ATOM, true));
+        assert_eq(bits_answer(&tm, &ls), 1u32);
+    }
+}
+
+@test
+fn simd_simulation_finds_models_in_zero_steps() {
+    // Direct Blaster::simulate finds SAT models for bitwise/arithmetic circuits and rejects UNSAT.
+    {
+        let mut tm = Terms::<B>::new();
+        let x = tm.var(32, false);
+        let y = tm.var(32, false);
+        let p = tm.arith(T_MUL, x, y, 32, false);
+        let k1000 = tm.int(wide::<B>(1000), 32, false);
+        let gt = tm.cmp(T_LT, k1000, p);
+        let mut ls = Vector::<u64>::new();
+        ls.push(tlit(gt, SEL_ATOM, true));
+        let mut kn = Kernel::<B>::new();
+        assert(kn.blast(&tm, &ls), "blast x * y > 1000");
+        let mut val = Vector::<u64x2>::new();
+        let mut model = Vector::<bool>::new();
+        assert(kn.bits().simulate(&mut val, &mut model), "SIMD simulation finds model for x * y > 1000");
+        // Verify the decoded leaf values really satisfy `x * y > 1000`.
+        let mut bits = Vector::<u32>::new();
+        let mut vals: [u64; 2] = [0, 0];
+        for j in 0..2usize {
+            kn.bits().leaf_bits(kn.bits().leaves[j], &mut bits);
+            let mut acc: u64 = 0;
+            for i in 0..32usize {
+                let l = bits[i];
+                let b = l == L_TRUE || l != L_FALSE && model[(l >> 1) as usize] == ((l & 1) == 0);
+                if b {
+                    acc |= 1u64 << i as u64;
+                }
+            }
+            vals[j] = acc;
+        }
+        assert(vals[0] * vals[1] > 1000, "simulated model satisfies x * y > 1000");
+        // UNSAT query: `x ^ y ^ y != x` must return false from simulate and refute via CDCL + LRAT.
+        let xy = tm.arith(T_BXOR, x, y, 32, false);
+        let back = tm.arith(T_BXOR, xy, y, 32, false);
+        let mut unsat_ls = Vector::<u64>::new();
+        unsat_ls.push(tlit(tm.cmp(T_NE, back, x), SEL_ATOM, true));
+        assert(kn.blast(&tm, &unsat_ls), "blast x ^ y ^ y != x");
+        assert(!kn.bits().simulate(&mut val, &mut model), "simulation rejects UNSAT query");
+        let mut s = Sat::new();
+        assert_eq(s.solve(&kn.bits().cnf, 4000000), SAT_REFUTED);
+        assert(kn.blast_lemma(&s.proof), "LRAT accepts UNSAT refutation");
+    }
+    // End-to-end Solver::implies: counterexample found with 0 CDCL steps and exact model extracted.
+    {
+        let mut tm = Terms::<B>::new();
+        let x = tm.var(32, false);
+        let y = tm.var(32, false);
+        let k42 = tm.int(wide::<B>(42), 32, false);
+        let k1000 = tm.int(wide::<B>(1000), 32, false);
+        let p = tm.arith(T_MUL, x, y, 32, false);
+        let mut hy = Vector::<u32>::new();
+        hy.push(tm.cmp(T_EQ, x, k42));
+        let goal = tm.cmp(T_LE, p, k1000);
+        let mut sv = sv0::Solver::<B>::new();
+        assert(!sv.implies(&tm, &hy, goal, true), "42 * y <= 1000 is falsifiable");
+        let mut got_x = false;
+        let mut xv = Num::<B>::zero();
+        let mut yv = Num::<B>::zero();
+        let mut got_y = false;
+        for j in 0..sv.model.len() {
+            if sv.model[j] == x {
+                got_x = true;
+                xv = sv.mval[j];
+            }
+            if sv.model[j] == y {
+                got_y = true;
+                yv = sv.mval[j];
+            }
+        }
+        assert(got_x && xv == wide::<B>(42), "fixed leaf x = 42 preserved in model");
+        assert(got_y && xv * yv > wide::<B>(1000), "counterexample y satisfies 42 * y > 1000");
+    }
+    // Float simulation: `y >= 0 && finite(x) && finite(y) && !(x + y > x)` finds a model in 0 steps.
+    {
+        let mut tm = Terms::<B>::new();
+        let fd = hfd(32);
+        let x = tm.var(32, false);
+        let y = tm.var(32, false);
+        let zero = tm.int(u64_val::<B>(0), 32, false);
+        let inf = tm.int(u64_val::<B>(0x7F800000), 32, false);
+        let sum = tm.farith(T_FADD, x, y, 32, fd);
+        let mut ls = Vector::<u64>::new();
+        ls.push(tlit(tm.fcmp(T_FLE, zero, y, fd), SEL_ATOM, true));
+        ls.push(tlit(tm.fcmp(T_FLT, tm.fabs(x, 32), inf, fd), SEL_ATOM, true));
+        ls.push(tlit(tm.fcmp(T_FLT, tm.fabs(y, 32), inf, fd), SEL_ATOM, true));
+        ls.push(tlit(tm.fcmp(T_FLT, x, sum, fd), SEL_ATOM, false));
+        let mut kn = Kernel::<B>::new();
+        assert(kn.blast(&tm, &ls), "blast f32 add counterexample");
+        let mut val = Vector::<u64x2>::new();
+        let mut model = Vector::<bool>::new();
+        assert(kn.bits().simulate(&mut val, &mut model), "SIMD simulation finds f32 counterexample");
+    }
+}
+
+fn add_xor3(c: &mut Cnf, edges: [u32; 3], chg: u32) {
+    for mask in 0..8u32 {
+        let par = mask & 1 ^ mask >> 1 & 1 ^ mask >> 2 & 1;
+        if par != chg {
+            clause3(
+                c,
+                lit(edges[0], (mask & 1) != 0),
+                lit(edges[1], (mask >> 1 & 1) != 0),
+                lit(edges[2], (mask >> 2 & 1) != 0),
+            );
+        }
+    }
+}
+
+// 3-regular Tseitin formula on a prism of `2 * k` vertices (`3 * k` edge vars), odd charge when `unsat`.
+fn tseitin_prism(k: u32, unsat: bool) Cnf {
+    let mut c = Cnf::new();
+    // Edge variables: 1..=k top ring, k+1..=2k bottom ring, 2k+1..=3k rungs.
+    c.nv = 1 + 3 * k;
+    for i in 0..k {
+        let prev = if i == 0 {
+            k - 1
+        } else {
+            i - 1
+        };
+        add_xor3(&mut c, [1 + prev, 1 + i, 1 + 2 * k + i], pick(unsat && i == 0, 1u32, 0u32));
+        add_xor3(&mut c, [1 + k + prev, 1 + k + i, 1 + 2 * k + i], 0);
+    }
+    return c;
+}
+
+// Failed-literal gadget over variables `x..x+4`: `x -> a`, `a -> b`, `(x & b) -> d`, `(a & d) -> false`.
+fn add_failed_lit_gadget(c: &mut Cnf, x: u32) {
+    let a = x + 1;
+    let b = x + 2;
+    let d = x + 3;
+    clause2(c, lit(x, true), lit(a, false));
+    clause2(c, lit(a, true), lit(b, false));
+    clause3(c, lit(x, true), lit(b, true), lit(d, false));
+    clause2(c, lit(a, true), lit(d, true));
+}
+
+// A formula with `nc >= 200` clauses where a hard PHP(holes+1, holes) sits on low variable indices
+// (so `cursor` searches PHP first), while failed-literal gadgets on higher variable indices prove
+// every literal of a killer clause false at level 0.
+fn failed_lit_cnf(chain: u32, holes: u32) Cnf {
+    let mut c = pigeons(holes + 1, holes);
+    let base_fl = c.nv;
+    c.nv = base_fl + 4 * chain;
+    for i in 0..chain {
+        add_failed_lit_gadget(&mut c, base_fl + 4 * i);
+    }
+    let mut kill = Vector::<u32>::new();
+    for i in 0..chain {
+        kill.push(lit(base_fl + 4 * i, false));
+    }
+    clause(&mut c, &kill);
+    return c;
+}
+
+// A satisfiable CNF (`nc >= 200`) with failed-literal chains whose forced negations propagate
+// level-0 units `y_i` without refuting the formula.
+fn failed_lit_sat_cnf(chain: u32) Cnf {
+    let mut c = Cnf::new();
+    // Each gadget uses 5 variables: x (failed literal -> false), a, b, d, y (forced true by `x | y`).
+    c.nv = 1 + 5 * chain;
+    for i in 0..chain {
+        let x = 1 + 5 * i;
+        add_failed_lit_gadget(&mut c, x);
+        clause2(&mut c, lit(x, false), lit(x + 4, false));
+    }
+    return c;
+}
+
+@test
+fn sat_lbd_reduce_db_preserves_lrat_and_models() {
+    let mut s = Sat::new();
+    let mut lr = Lrat::new();
+
+    // Pigeonhole instances: PHP(8,7) exceeds the reduce_db conflict threshold multiple times.
+    for (n, h) in [(6u32, 5u32), (7u32, 6u32), (8u32, 7u32)] {
+        let php = pigeons(n, h);
+        assert_eq(s.solve(&php, 10000000), SAT_REFUTED);
+        assert(lr.check(&php, &s.proof), "pigeonhole LRAT proof after clause reduction");
+    }
+
+    // Tseitin prism UNSAT and SAT.
+    let ts_u = tseitin_prism(20, true);
+    assert_eq(s.solve(&ts_u, 4000000), SAT_REFUTED);
+    assert(lr.check(&ts_u, &s.proof), "tseitin UNSAT LRAT proof");
+    let ts_s = tseitin_prism(30, false);
+    assert_eq(s.solve(&ts_s, 4000000), SAT_MODEL);
+    assert(check_sat_model(&ts_s, &s), "tseitin SAT model");
+
+    // Bit-blasted identity `(x & y) + (x | y) == x + y` at 32 and 64 bits (triggers reduce_db).
+    for w in [32u16, 64u16] {
+        let mut tm = Terms::<B>::new();
+        let x = tm.var(w, false);
+        let y = tm.var(w, false);
+        let a = tm.arith(T_BAND, x, y, w, false);
+        let o = tm.arith(T_BOR, x, y, w, false);
+        let lhs = tm.arith(T_ADD, a, o, w, false);
+        let rhs = tm.arith(T_ADD, x, y, w, false);
+        let eq = tm.cmp(T_EQ, lhs, rhs);
+        let mut ls = Vector::<u64>::new();
+        ls.push(tlit(eq, SEL_ATOM, false));
+        let mut kn = Kernel::<B>::new();
+        assert(kn.blast(&tm, &ls), "blast (x & y) + (x | y) != x + y");
+        assert_eq(s.solve(&kn.bits().cnf, 10000000), SAT_REFUTED);
+        assert(kn.blast_lemma(&s.proof), "kernel accepts LRAT proof after clause reduction");
+    }
+
+    // Random 3-SAT near threshold: check both UNSAT proofs and SAT models.
+    let mut got_unsat = false;
+    let mut got_sat = false;
+    for seed in 1..9u64 {
+        let f = rand_k_sat(seed * 1009 + 17, 75, 322, 3);
+        let r = s.solve(&f, 4000000);
+        if r == SAT_REFUTED {
+            assert(lr.check(&f, &s.proof), "random 3-SAT UNSAT LRAT proof");
+            got_unsat = true;
+        } else {
+            assert_eq(r, SAT_MODEL);
+            assert(check_sat_model(&f, &s), "random 3-SAT SAT model");
+            got_sat = true;
+        }
+    }
+    assert(got_unsat && got_sat, "random 3-SAT batch covers both UNSAT and SAT");
+}
+
+@test
+fn sat_root_probing_derives_checked_proofs() {
+    let mut s = Sat::new();
+    let mut lr = Lrat::new();
+
+    // Failed-literal gadgets refute at level 0 without searching the embedded PHP(7,6).
+    let fl = failed_lit_cnf(20, 6);
+    assert_eq(s.solve(&fl, 1000000), SAT_REFUTED);
+    assert(lr.check(&fl, &s.proof), "failed-literal probing produces a valid LRAT proof");
+    assert(s.steps < 1000, "root probing refutes without searching PHP");
+
+    // Satisfiable formula where root probing derives level-0 units and preserves `level_of`/`holds`.
+    let fl_sat = failed_lit_sat_cnf(45);
+    assert(fl_sat.ends.len() >= 200, "meets probing clause threshold");
+    assert_eq(s.solve(&fl_sat, 1000000), SAT_MODEL);
+    assert(check_sat_model(&fl_sat, &s), "failed-literal probing preserves SAT model validity");
+    for i in 0..45u32 {
+        let x = 1 + 5 * i;
+        let y = x + 4;
+        assert(!s.holds(x) && s.level_of(x) == 0, "failed literal is false at level 0");
+        assert(s.holds(y) && s.level_of(y) == 0, "consequence of failed literal is true at level 0");
     }
 }

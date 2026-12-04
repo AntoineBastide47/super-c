@@ -140,7 +140,7 @@ fn unlink_locked(sh: &CancelShared, m: *mut Member) {
 // recycled: every record leaves its source list (under that source's lock), gives its reference back, and
 // heap records are freed. Runs on the worker, outside any task, holding no lock across records.
 fn membership_release(mb: *mut runtime::Membership) {
-    let inl = ((&mut unsafe (*mb).inline_mem[0]) as *mut u64) as *mut Member;
+    let inl = ((&mut unsafe (*mb).inline_mem) as *mut Array<u64, 6>) as *mut Member; // the elements start the record
     if unsafe (*mb).head == null {
         return;
     }
@@ -215,6 +215,8 @@ const fn child_inline<F>() bool {
 /// reports. `pub` for linkage.
 pub unsafe fn child_entry<F: fn move() + Send + 'static>(env: *mut void)
     requires child_inline::<F>() || Global::owns(env, sizeof(ChildEnv<F>), alignof(ChildEnv<F>))
+    // The finish's `WaitGroup::done` panics on a count that more `done` calls than `add`s broke.
+    panics if true
 {
     let pp = env as *mut ChildEnv<F>;
     let refs = unsafe (*pp).refs;
@@ -331,7 +333,7 @@ extend CancelToken {
         }
         let sh = self.shared.get();
         let want = sh as *const CancelShared;
-        let inl = ((&mut unsafe (*mb).inline_mem[0]) as *mut u64) as *mut Member;
+        let inl = ((&mut unsafe (*mb).inline_mem) as *mut Array<u64, 6>) as *mut Member; // the elements start the record
         let mut m = (unsafe (*mb).head) as *mut Member;
         while m != null {
             if (unsafe (*m).src.get()) as *const CancelShared == want {

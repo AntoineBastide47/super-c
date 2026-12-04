@@ -256,6 +256,13 @@ pub(package) fn record(pk: &mut Package, r: &mut lrun::Run, us: &Units, u: usize
         if ok {
             let (b, of_pk) = r.take_inlined(pk, k);
             f.body = b;
+            let mut addr = Vector::<bool>::new();
+            fill(&mut addr, f.body.syms.len(), false);
+            for i in 0..f.body.insts.len() {
+                if f.body.insts[i].op == O_SYMADDR {
+                    addr[f.body.insts[i].a as usize] = true;
+                }
+            }
             f.refs.reserve_exact(f.body.syms.len());
             for i in 0..f.body.syms.len() {
                 let ry = pk.syms[f.body.syms[i] as usize];
@@ -272,6 +279,22 @@ pub(package) fn record(pk: &mut Package, r: &mut lrun::Run, us: &Units, u: usize
                             sv.rec.decls.push(pk.decls[ry.sig as usize].compact());
                             sigs.insert(ry.sig, x);
                             x
+                        },
+                    });
+                } else if ry.kind == SK_FUNC && addr[i] && ry.def != NONE {
+                    let bk = ry.def | 0x80000000u32;
+                    sig = (switch sigs.get(&bk) {
+                        Some(x) => *x,
+                        None => {
+                            let d = pk.bodies[ry.def as usize].signature_only();
+                            if d.sig != NONE {
+                                let x = sv.rec.decls.len() as u32;
+                                sv.rec.decls.push(d);
+                                sigs.insert(bk, x);
+                                x
+                            } else {
+                                NONE
+                            }
                         },
                     });
                 }

@@ -2782,7 +2782,7 @@ extend Package {
     /// reached by a call. A lazy module's other bodies keep their syntax, and the stage that needs one
     /// lowers it.
     pub(package) const fn bc_lazy(self: &Self, m: usize) bool {
-        return self.lazy_std && self.modules.at(m).prelude && !self.is_rt(m as i32) && m as i32 != self.rt_lanes;
+        return self.lazy_std && (self.modules.at(m).prelude || self.prelude_dep(m)) && !self.is_rt(m as i32) && m as i32 != self.rt_lanes;
     }
 
     /// Whether `d` is a spec function or a lemma: ghost code, whose body no build runs.

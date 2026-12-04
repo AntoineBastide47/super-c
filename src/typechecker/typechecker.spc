@@ -698,6 +698,9 @@ pub(package) struct TypeChecker<'a> {
     pub(package) ph_str: loader::LookupHit,
     pub(package) ph_string: loader::LookupHit,
     pub(package) ph_unsafecell: loader::LookupHit,
+    pub(package) ph_hash: loader::LookupHit,
+    pub(package) ph_bhash: loader::LookupHit,
+    pub(package) ph_ord: loader::LookupHit,
     pub(package) ph_send: loader::LookupHit,
     pub(package) ph_sync: loader::LookupHit,
     pub(package) ph_copy: loader::LookupHit,
@@ -1543,6 +1546,9 @@ extend<'a> TypeChecker<'a> {
             ph_str: ph_lookup(package, "str"),
             ph_string: ph_lookup(package, "String"),
             ph_unsafecell: ph_lookup(package, "UnsafeCell"),
+            ph_hash: ph_lookup(package, "Hash"),
+            ph_bhash: ph_lookup(package, "BuildHasher"),
+            ph_ord: ph_lookup(package, "Ord"),
             ph_send: ph_lookup(package, "Send"),
             ph_sync: ph_lookup(package, "Sync"),
             ph_copy: ph_lookup(package, "Copy"),
@@ -12533,6 +12539,22 @@ extend<'a> TypeChecker<'a> {
         self.member_memo.insert(mq, r);
         return r;
     }
+    // The ghost field of struct `decl` (in module `m`) spelled `name`; NODE_NONE when none.
+    fn find_ghost_field(self: &Self, m: ModuleId, decl: NodeId, name: tok::Span) NodeId {
+        let a = self.mod_ast(m);
+        let src = self.mod_src(m);
+        let want = self.source.slice(name.start as usize, name.end as usize);
+        let gs = unsafe (*a).ghosts_of(decl);
+        for i in 0..gs.len {
+            let mid = unsafe (*a).list(gs)[i as usize];
+            let sp = unsafe (*a).at_const(unsafe (*a).at_const(mid).as_data.field.name).as_data.name.text;
+            if src.slice(sp.start as usize, sp.end as usize) == want {
+                return mid;
+            }
+        }
+        return NODE_NONE;
+    }
+
     // The field or variant of aggregate `decl` (in module `m`) spelled `name`; NODE_NONE when none.
     fn find_member_cstr(self: &Self, m: ModuleId, decl: NodeId, name: str) NodeId {
         let a = self.mod_ast(m);
@@ -16772,6 +16794,14 @@ extend<'a> TypeChecker<'a> {
         if self.is_copy_iface(iface) {
             return self.tc_copy_marker(ty, depth);
         }
+        // A `Hash`, `BuildHasher` or `Ord` type holds no `UnsafeCell` (`check_hash_conformance`): an
+        // instance's arguments too.
+        if (is_ph(iface, self.ph_hash) || is_ph(iface, self.ph_bhash) || is_ph(iface, self.ph_ord)) && !self.tc_cell_free(
+            ty,
+            depth,
+        ) {
+            return false;
+        }
         let y = *self.type_at(ty);
         if y.kind == TypeKind::TYPE_GENERIC {
             let gk = unsafe (*self.mod_ast(y.module)).at_const(y.as_data.decl);
@@ -20429,6 +20459,423 @@ extend<'a> TypeChecker<'a> {
         }
     }
 
+    // Whether AST node `id` (or its contracts/children) in `(im, ia)` contains an identifier or
+    // member name spelled `name`. Comments and literals are ignored.
+    fn ast_mentions_name(self: &Self, ia: *const Ast, im: ModuleId, id: NodeId, name: str, depth: u32) bool {
+        if id == NODE_NONE || depth > 64 {
+            return false;
+        }
+        let n = *unsafe (*ia).at_const(id);
+        switch n.kind {
+            NODE_IDENTIFIER => {
+                let sp = n.as_data.name.text;
+                return diag::span_str(self.mod_src(im), sp.start, sp.end) == name;
+            },
+            NODE_MEMBER => {
+                let md = unsafe n.as_data.member;
+                if self.ast_mentions_name(ia, im, md.member, name, depth + 1) || self.ast_mentions_name(
+                    ia,
+                    im,
+                    md.object,
+                    name,
+                    depth + 1,
+                ) {
+                    return true;
+                }
+                return self.ast_list_mentions_name(ia, im, md.targs, name, depth + 1);
+            },
+            NODE_CALL => {
+                let cd = n.as_data.call;
+                return self.ast_mentions_name(ia, im, cd.callee, name, depth + 1) || self.ast_list_mentions_name(
+                    ia,
+                    im,
+                    cd.args,
+                    name,
+                    depth + 1,
+                );
+            },
+            NODE_UNARY => {
+                return self.ast_mentions_name(ia, im, n.as_data.unary.operand, name, depth + 1);
+            },
+            NODE_BINARY | NODE_ASSIGNMENT => {
+                let bd = unsafe n.as_data.binary;
+                return self.ast_mentions_name(ia, im, bd.left, name, depth + 1) || self.ast_mentions_name(
+                    ia,
+                    im,
+                    bd.right,
+                    name,
+                    depth + 1,
+                );
+            },
+            NODE_RANGE => {
+                let pr = unsafe n.as_data.pattern_range;
+                return self.ast_mentions_name(ia, im, pr.start, name, depth + 1) || self.ast_mentions_name(
+                    ia,
+                    im,
+                    pr.end,
+                    name,
+                    depth + 1,
+                );
+            },
+            NODE_BLOCK | NODE_INTERP | NODE_SELECT => {
+                if self.ast_contracts_mention_name(ia, im, id, name, depth + 1) {
+                    return true;
+                }
+                return self.ast_list_mentions_name(ia, im, n.as_data.block.statements, name, depth + 1);
+            },
+            NODE_EXPRESSION_STATEMENT | NODE_DEFER | NODE_OLD | NODE_LAUNCH => {
+                return self.ast_mentions_name(ia, im, n.as_data.single.value, name, depth + 1);
+            },
+            NODE_LET => {
+                return self.ast_mentions_name(ia, im, n.as_data.let_stmt.value, name, depth + 1);
+            },
+            NODE_RETURN => {
+                return self.ast_list_mentions_name(ia, im, n.as_data.return_stmt.values, name, depth + 1);
+            },
+            NODE_BREAK | NODE_CONTINUE => {
+                return self.ast_mentions_name(ia, im, n.as_data.flow.value, name, depth + 1);
+            },
+            NODE_IF => {
+                let fi = n.as_data.if_stmt;
+                return self.ast_mentions_name(ia, im, fi.condition, name, depth + 1) || self.ast_mentions_name(
+                    ia,
+                    im,
+                    fi.then_branch,
+                    name,
+                    depth + 1,
+                ) || self.ast_mentions_name(ia, im, fi.else_branch, name, depth + 1);
+            },
+            NODE_WHILE => {
+                let w = unsafe n.as_data.while_stmt;
+                return self.ast_contracts_mention_name(ia, im, id, name, depth + 1) || self.ast_mentions_name(
+                    ia,
+                    im,
+                    w.condition,
+                    name,
+                    depth + 1,
+                ) || self.ast_mentions_name(ia, im, w.body, name, depth + 1);
+            },
+            NODE_FOR | NODE_INLINE_FOR | NODE_PARALLEL_FOR | NODE_FORALL | NODE_EXISTS => {
+                let fd = unsafe (*ia).ext(id).for_stmt;
+                return self.ast_contracts_mention_name(ia, im, id, name, depth + 1) || self.ast_mentions_name(
+                    ia,
+                    im,
+                    fd.iterable,
+                    name,
+                    depth + 1,
+                ) || self.ast_mentions_name(ia, im, fd.body, name, depth + 1);
+            },
+            NODE_INDEX => {
+                let ix = n.as_data.index;
+                return self.ast_mentions_name(ia, im, ix.object, name, depth + 1) || self.ast_mentions_name(
+                    ia,
+                    im,
+                    ix.index,
+                    name,
+                    depth + 1,
+                );
+            },
+            NODE_CAST => {
+                return self.ast_mentions_name(ia, im, n.as_data.cast.expression, name, depth + 1);
+            },
+            NODE_GENERIC_SPECIALIZATION => {
+                return self.ast_mentions_name(ia, im, n.as_data.specialization.expression, name, depth + 1);
+            },
+            NODE_MATCH => {
+                let mx = n.as_data.match_expr;
+                return self.ast_mentions_name(ia, im, mx.value, name, depth + 1) || self.ast_list_mentions_name(
+                    ia,
+                    im,
+                    mx.arms,
+                    name,
+                    depth + 1,
+                );
+            },
+            NODE_MATCH_ARM => {
+                let ma = n.as_data.match_arm;
+                return self.ast_mentions_name(ia, im, ma.guard, name, depth + 1) || self.ast_mentions_name(
+                    ia,
+                    im,
+                    ma.body,
+                    name,
+                    depth + 1,
+                );
+            },
+            NODE_SELECT_ARM => {
+                let sa = unsafe n.as_data.select_arm;
+                return self.ast_mentions_name(ia, im, sa.op, name, depth + 1) || self.ast_mentions_name(
+                    ia,
+                    im,
+                    sa.value,
+                    name,
+                    depth + 1,
+                ) || self.ast_mentions_name(ia, im, sa.body, name, depth + 1);
+            },
+            NODE_ARRAY_LITERAL | NODE_TUPLE => {
+                return self.ast_list_mentions_name(ia, im, n.as_data.array_literal.elements, name, depth + 1);
+            },
+            NODE_STRUCT_INITIALIZER => {
+                return self.ast_list_mentions_name(ia, im, n.as_data.struct_initializer.fields, name, depth + 1);
+            },
+            NODE_FIELD_INITIALIZER => {
+                return self.ast_mentions_name(ia, im, n.as_data.field_initializer.value, name, depth + 1);
+            },
+            NODE_CLOSURE => {
+                return self.ast_mentions_name(ia, im, unsafe (*ia).ext(id).closure.body, name, depth + 1);
+            },
+            NODE_STATIC_ASSERT => {
+                return self.ast_mentions_name(ia, im, n.as_data.binary.left, name, depth + 1);
+            },
+            NODE_VA_EXPR => {
+                let vo = n.as_data.va_op;
+                return self.ast_mentions_name(ia, im, vo.ap, name, depth + 1) || vo.op == VA_START && self.ast_mentions_name(
+                    ia,
+                    im,
+                    vo.extra,
+                    name,
+                    depth + 1,
+                );
+            },
+            NODE_CONST => {
+                return self.ast_mentions_name(ia, im, n.as_data.const_def.value, name, depth + 1);
+            },
+            _ => {
+                return false;
+            },
+        }
+    }
+
+    fn ast_list_mentions_name(self: &Self, ia: *const Ast, im: ModuleId, l: NodeList, name: str, depth: u32) bool {
+        for i in 0..l.len {
+            if self.ast_mentions_name(ia, im, unsafe (*ia).list(l)[i as usize], name, depth) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    fn ast_contracts_mention_name(self: &Self, ia: *const Ast, im: ModuleId, owner: NodeId, name: str, depth: u32) bool {
+        let (cs, ce) = unsafe (*ia).contracts_of(owner);
+        for i in cs..ce {
+            let c = unsafe (*ia).contracts.at(i as usize);
+            if self.ast_mentions_name(ia, im, c.expr, name, depth) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    // Whether non-ghost default method `f` of `(im, ia)` is a thin forwarding wrapper (`return !self.eq(other);`)
+    // around another non-ghost method of `req` whose own contracts mention `sn`: its proof depends only on
+    // that method's contract, not on `sn`'s default body.
+    fn default_delegates_only(self: &Self, ia: *const Ast, im: ModuleId, req: NodeList, f: NodeId, sn: str) bool {
+        let fd = unsafe (*ia).ext(f).function;
+        if fd.is_ghost() || fd.body == NODE_NONE {
+            return false;
+        }
+        let body = *unsafe (*ia).at_const(fd.body);
+        if body.kind != NodeKind::NODE_BLOCK || body.as_data.block.statements.len != 1 {
+            return false;
+        }
+        let st = *unsafe (*ia).at_const(unsafe (*ia).list(body.as_data.block.statements)[0]);
+        let mut expr = NODE_NONE;
+        if st.kind == NodeKind::NODE_RETURN {
+            if st.as_data.return_stmt.values.len != 1 {
+                return false;
+            }
+            expr = unsafe (*ia).list(st.as_data.return_stmt.values)[0];
+        } else if st.kind == NodeKind::NODE_EXPRESSION_STATEMENT && !unsafe st.as_data.single.semi {
+            expr = st.as_data.single.value;
+        } else {
+            return false;
+        }
+        let mut en = *unsafe (*ia).at_const(expr);
+        if en.kind == NodeKind::NODE_UNARY && unsafe en.as_data.unary.op == TokenType::Bang {
+            expr = en.as_data.unary.operand;
+            en = *unsafe (*ia).at_const(expr);
+        }
+        if en.kind != NodeKind::NODE_CALL {
+            return false;
+        }
+        let cd = en.as_data.call;
+        let cn = *unsafe (*ia).at_const(cd.callee);
+        if cn.kind != NodeKind::NODE_MEMBER {
+            return false;
+        }
+        let md = unsafe cn.as_data.member;
+        let ob = *unsafe (*ia).at_const(md.object);
+        if ob.kind != NodeKind::NODE_IDENTIFIER {
+            return false;
+        }
+        for i in 0..cd.args.len {
+            let mut an = *unsafe (*ia).at_const(unsafe (*ia).list(cd.args)[i as usize]);
+            if an.kind == NodeKind::NODE_UNARY && (unsafe an.as_data.unary.op == TokenType::Ampersand || unsafe an.as_data.unary.op == TokenType::Star) {
+                an = *unsafe (*ia).at_const(an.as_data.unary.operand);
+            }
+            if an.kind != NodeKind::NODE_IDENTIFIER {
+                return false;
+            }
+        }
+        let mn = *unsafe (*ia).at_const(md.member);
+        if mn.kind != NodeKind::NODE_IDENTIFIER {
+            return false;
+        }
+        let src = self.mod_src(im);
+        let mname = diag::span_str(src, mn.as_data.name.text.start, mn.as_data.name.text.end);
+        for k in 0..req.len {
+            let t = unsafe (*ia).list(req)[k as usize];
+            if t == f || unsafe (*ia).at_const(t).kind != NodeKind::NODE_FUNCTION || unsafe (*ia).ext(t).function.is_ghost() {
+                continue;
+            }
+            let tn = unsafe (*ia).at_const(unsafe (*ia).ext_name(t)).as_data.name.text;
+            if diag::span_str(src, tn.start, tn.end) == mname {
+                return self.ast_contracts_mention_name(ia, im, t, sn, 0);
+            }
+        }
+        return false;
+    }
+
+    // Whether member `f` of interface `ia` (module `im`, members `req`) relies on spec function `sn`
+    // in its body or contracts, or transitively through a default spec function of `req` (tracked in
+    // `vis[0..*nvis]` to bound mutual recursion).
+    fn default_relies_on_i(
+        self: &Self,
+        ia: *const Ast,
+        im: ModuleId,
+        req: NodeList,
+        f: NodeId,
+        sn: str,
+        depth: u32,
+        vis: &mut Array<NodeId, 16>,
+        nvis: &mut usize,
+    ) bool {
+        for i in 0..*nvis {
+            if vis[i] == f {
+                return false;
+            }
+        }
+        if *nvis < 16 {
+            vis[*nvis] = f;
+            *nvis += 1;
+        }
+        let fd = unsafe (*ia).ext(f).function;
+        let in_body = self.ast_mentions_name(ia, im, fd.body, sn, 0);
+        if in_body {
+            return true;
+        }
+        let in_ct = self.ast_contracts_mention_name(ia, im, f, sn, 0);
+        if in_ct && !self.default_delegates_only(ia, im, req, f, sn) {
+            return true;
+        }
+        if depth >= 4 {
+            return false;
+        }
+        let src = self.mod_src(im);
+        for k in 0..req.len {
+            let t = unsafe (*ia).list(req)[k as usize];
+            if t == f || unsafe (*ia).at_const(t).kind != NodeKind::NODE_FUNCTION || !unsafe (*ia).ext(t).function.is_spec() || unsafe (*ia).ext(
+                t,
+            ).function.body == NODE_NONE {
+                continue;
+            }
+            let tn = unsafe (*ia).at_const(unsafe (*ia).ext_name(t)).as_data.name.text;
+            let tname = diag::span_str(src, tn.start, tn.end);
+            let tb = self.ast_mentions_name(ia, im, fd.body, tname, 0);
+            let tc = !tb && self.ast_contracts_mention_name(ia, im, f, tname, 0) && !self.default_delegates_only(
+                ia,
+                im,
+                req,
+                f,
+                tname,
+            );
+            if (tb || tc) && self.default_relies_on_i(ia, im, req, t, sn, depth + 1, vis, nvis) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    // Whether member `f` of interface `ia` (module `im`, members `req`) relies on spec function `sn`
+    // (its AST body/contracts, or a default spec function of `req` that does), `depth` levels deep.
+    fn default_relies_on(self: &Self, ia: *const Ast, im: ModuleId, req: NodeList, f: NodeId, sn: str, depth: u32) bool {
+        let mut vis = Array::<NodeId, 16> {};
+        let mut nvis: usize = 0;
+        return self.default_relies_on_i(ia, im, req, f, sn, depth, &mut vis, &mut nvis);
+    }
+
+    // The superinterface of `iface` (transitively, and the name of its spec function) whose spec
+    // function the default body `rid` of `iface` relies on and the type's conformance to that
+    // superinterface defines; NODE_NONE when none does.
+    fn super_relied(self: &mut Self, iface: DefId, ia: *const Ast, req: NodeList, rid: NodeId, self_ty: TypeId) (
+        DefId,
+        tok::Span
+    ) {
+        let none = (DefId { module: 0, node: NODE_NONE }, tok::Span { start: 0, end: 0 });
+        if self_ty == TYPE_NONE || self_ty == TYPE_ERROR {
+            return none;
+        }
+        let y = *self.type_at(self_ty);
+        let mut tm: ModuleId = 0;
+        let mut td = NODE_NONE;
+        if y.kind == TypeKind::TYPE_STRUCT || y.kind == TypeKind::TYPE_ENUM {
+            tm = y.module;
+            td = y.as_data.decl;
+        } else if y.kind == TypeKind::TYPE_INSTANCE || y.is_vec() {
+            let mut inst = TyInstance {};
+            let _ = unsafe (*self.cur_ast()).targs_of(self_ty, &mut inst);
+            tm = inst.module;
+            td = inst.decl;
+        } else if y.kind == TypeKind::TYPE_BUILTIN {
+            tm = unsafe (*self.package).core_module;
+            td = unsafe (*self.package).builtin_decl(y.as_data.builtin);
+        }
+        if td == NODE_NONE {
+            return none;
+        }
+        let mut clo = Array::<DefId, 32> {};
+        let nclo = self.dyn_super_closure(iface, &mut clo[0], 32);
+        let lim = pick(nclo < 0, 32, nclo);
+        for i in 1..lim {
+            let sb = clo[i as usize];
+            if sb.node == NODE_NONE || unsafe (*self.mod_ast(sb.module)).at_const(sb.node).kind != NodeKind::NODE_INTERFACE {
+                continue;
+            }
+            let mut em: ModuleId = 0;
+            let e = self.find_extend_as(tm, td, sb, &mut em);
+            if e == NODE_NONE {
+                continue;
+            }
+            let sa = self.mod_ast(sb.module);
+            let sreq = unsafe (*sa).ext(sb.node).interface_def.items;
+            for k in 0..sreq.len {
+                let sid = unsafe (*sa).list(sreq)[k as usize];
+                if unsafe (*sa).at_const(sid).kind != NodeKind::NODE_FUNCTION || !unsafe (*sa).ext(sid).function.is_spec() || unsafe (*sa).ext(
+                    sid,
+                ).function.body == NODE_NONE {
+                    continue;
+                }
+                let sn = unsafe (*sa).at_const(unsafe (*sa).ext_name(sid)).as_data.name.text;
+                let name = diag::span_str(self.mod_src(sb.module), sn.start, sn.end);
+                if !self.default_relies_on(ia, iface.module, req, rid, name, 0) {
+                    continue;
+                }
+                let ea = self.mod_ast(em);
+                let items = unsafe (*ea).ext(e).extend_def.items;
+                for j in 0..items.len {
+                    let hid = unsafe (*ea).list(items)[j as usize];
+                    let hn = unsafe (*ea).at_const(unsafe (*ea).ext_name(hid)).as_data.name.text;
+                    if unsafe (*ea).at_const(hid).kind == NodeKind::NODE_FUNCTION && diag::span_str(
+                        self.mod_src(em),
+                        hn.start,
+                        hn.end,
+                    ) == name {
+                        return (sb, sn);
+                    }
+                }
+            }
+        }
+        return none;
+    }
     fn find_extend_member(self: &Self, extnode: NodeId, kind: NodeKind, name: tok::Span, nmod: ModuleId) NodeId {
         let a = self.cur_ast();
         let have = unsafe (*a).ext(extnode).extend_def.items;
@@ -20936,6 +21383,63 @@ extend<'a> TypeChecker<'a> {
                 let hm = self.find_extend_item_named(extnode, rn, iface.module);
                 let reqdef = DefId { module: iface.module, node: rid };
                 if hm == NODE_NONE && unsafe (*ia).ext(rid).function.body != NODE_NONE {
+                    // A default body's proof reads the interface's spec functions as their default bodies: a
+                    // conformance that defines one defines what relies on it.
+                    for k in 0..req.len {
+                        let sid = unsafe (*ia).list(req)[k as usize];
+                        if sid == rid || unsafe (*ia).at_const(sid).kind != NodeKind::NODE_FUNCTION || !unsafe (*ia).ext(
+                            sid,
+                        ).function.is_spec() || unsafe (*ia).ext(sid).function.body == NODE_NONE {
+                            continue;
+                        }
+                        let sn = unsafe (*ia).at_const(unsafe (*ia).ext_name(sid)).as_data.name.text;
+                        if self.find_extend_item_named(extnode, sn, iface.module) == NODE_NONE || !self.default_relies_on(
+                            ia,
+                            iface.module,
+                            req,
+                            rid,
+                            diag::span_str(self.mod_src(iface.module), sn.start, sn.end),
+                            0,
+                        ) {
+                            continue;
+                        }
+                        let at = unsafe (*self.cur_ast()).at_const(
+                            unsafe (*self.cur_ast()).ext(extnode).extend_def.interface_type,
+                        ).span;
+                        self.errors.emit_span(
+                            dc::MISSING_METHOD_REQUIRED_INTERFACE,
+                            at,
+                            format(
+                                "missing '{}': this conformance defines '{}', which the interface's default body of '{}' relies on",
+                                diag::span_str(self.mod_src(iface.module), rn.start, rn.end),
+                                diag::span_str(self.mod_src(iface.module), sn.start, sn.end),
+                                diag::span_str(self.mod_src(iface.module), rn.start, rn.end),
+                            ),
+                        );
+                        break;
+                    }
+                    // So does the type's conformance to a superinterface (`Hash::hash_equiv` reads
+                    // `Eq::equiv`).
+                    let (sb, ssn) = self.super_relied(iface, ia, req, rid, self_ty);
+                    if sb.node != NODE_NONE {
+                        let at = unsafe (*self.cur_ast()).at_const(
+                            unsafe (*self.cur_ast()).ext(extnode).extend_def.interface_type,
+                        ).span;
+                        let sbn = unsafe (*self.mod_ast(sb.module)).at_const(
+                            unsafe (*self.mod_ast(sb.module)).ext_name(sb.node),
+                        ).as_data.name.text;
+                        self.errors.emit_span(
+                            dc::MISSING_METHOD_REQUIRED_INTERFACE,
+                            at,
+                            format(
+                                "missing '{}': the conformance to '{}' defines '{}', which the interface's default body of '{}' relies on",
+                                diag::span_str(self.mod_src(iface.module), rn.start, rn.end),
+                                diag::span_str(self.mod_src(sb.module), sbn.start, sbn.end),
+                                diag::span_str(self.mod_src(sb.module), ssn.start, ssn.end),
+                                diag::span_str(self.mod_src(iface.module), rn.start, rn.end),
+                            ),
+                        );
+                    }
                     continue;
                 }
                 if hm == NODE_NONE {
@@ -21006,6 +21510,132 @@ extend<'a> TypeChecker<'a> {
             sp,
             format("'Copy' cannot be declared for '{}': {}", ty.as_str(), why),
         );
+    }
+    // A `Hash` or `Ord` type holds no `UnsafeCell`, so no write through a shared reference changes the
+    // chunks it feeds or its order (the proofs read a `T: Hash` or `T: Ord` behind a shared reference as
+    // fixed): a key that changed in place would lose its slot.
+    fn check_hash_conformance(self: &mut Self, id: NodeId, iface: DefId, self_ty: TypeId) {
+        let bh = is_ph(iface, self.ph_bhash);
+        let ord = is_ph(iface, self.ph_ord);
+        if !is_ph(iface, self.ph_hash) && !bh && !ord || self_ty == TYPE_NONE || self.tc_cell_free(self_ty, 0) {
+            return;
+        }
+        let itype = unsafe (*self.cur_ast()).ext(id).extend_def.interface_type;
+        let sp = unsafe (*self.cur_ast()).at_const(itype).span;
+        let ty = self.type_str(self_ty);
+        self.errors.emit_span(
+            dc::HASH_HOLDS_CELL,
+            sp,
+            format(
+                "'{}' cannot conform to '{}': it may hold an 'UnsafeCell', so its value may change in place",
+                ty.as_str(),
+                pick(bh, "BuildHasher", pick(ord, "Ord", "Hash")),
+            ),
+        );
+    }
+
+    // Whether type parameter `pdecl` of module `pmod` holds no `UnsafeCell`: a `Hash`, `BuildHasher` or
+    // `Ord` bound (direct or transitive superinterface) says so (`check_hash_conformance`).
+    fn tc_param_cell_free(self: &mut Self, pmod: ModuleId, pdecl: NodeId) bool {
+        let mut bs = BoundArr8 {};
+        let nb = self.collect_param_bounds_full(pmod, pdecl, &mut bs[0], 8);
+        for i in 0..nb {
+            let d = bs[i as usize].iface;
+            if is_ph(d, self.ph_hash) || is_ph(d, self.ph_bhash) || is_ph(d, self.ph_ord) {
+                return true;
+            }
+            if d.node == NODE_NONE || unsafe (*self.mod_ast(d.module)).at_const(d.node).kind != NodeKind::NODE_INTERFACE {
+                continue;
+            }
+            let mut clo = Array::<DefId, 32> {};
+            let n = self.dyn_super_closure(d, &mut clo[0], 32);
+            let lim = pick(n < 0, 32, n);
+            for k in 1..lim {
+                let s = clo[k as usize];
+                if is_ph(s, self.ph_hash) || is_ph(s, self.ph_bhash) || is_ph(s, self.ph_ord) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+    // Whether no `UnsafeCell` is in `ty` or behind its pointers and references. A type parameter answers
+    // where it is given a type (`type_satisfies_in`): one bounded by `Hash` or `Ord` holds none by this
+    // rule, and they read no other one's values.
+    fn tc_cell_free(self: &mut Self, ty: TypeId, depth: i32) bool {
+        if ty == TYPE_NONE || ty == TYPE_ERROR {
+            return true;
+        }
+        if depth > BOUND_MAX_DEPTH {
+            return false;
+        }
+        let y = *self.type_at(ty);
+        let k = y.kind;
+        if k == TypeKind::TYPE_GENERIC || k == TypeKind::TYPE_ASSOC || k == TypeKind::TYPE_BUILTIN || k == TypeKind::TYPE_NEVER || k == TypeKind::TYPE_FUNCTION || k == TypeKind::TYPE_OPAQUE || y.is_vec() {
+            return true;
+        }
+        if k == TypeKind::TYPE_POINTER || k == TypeKind::TYPE_REFERENCE || k == TypeKind::TYPE_SLICE {
+            return self.tc_cell_free(y.as_data.elem, depth + 1);
+        }
+        if k == TypeKind::TYPE_ARRAY {
+            return self.tc_cell_free(y.as_data.arr.elem, depth + 1);
+        }
+        if k == TypeKind::TYPE_DYN {
+            return false;
+        }
+        let key = SatKey { ty: ty, depth: depth, kind: 9, iface: DefId { module: 0, node: NODE_NONE }, args: TYPE_NONE };
+        let mut f = SatFrame { fx: 0, mark_n: 0, on: false };
+        let hit = self.sat_open(&key, &mut f);
+        if hit >= 0 {
+            return hit != 0;
+        }
+        let r = self.tc_cell_free_aggregate(ty, depth);
+        self.sat_close(key, &f, r);
+        return r;
+    }
+    // `tc_cell_free` of an aggregate: not `UnsafeCell`, every member cell-free.
+    fn tc_cell_free_aggregate(self: &mut Self, ty: TypeId, depth: i32) bool {
+        let mut om: ModuleId = 0;
+        let mut od = NODE_NONE;
+        let mut gp = Defs8 {};
+        let mut ga = Tys8 {};
+        let mut gn: i32 = 0;
+        if !self.aggregate_of(ty, &mut om, &mut od, &mut gp, &mut ga, &mut gn) {
+            return true;
+        }
+        if self.is_unsafe_cell_decl(om, od) {
+            return false;
+        }
+        let dn = *unsafe (*self.mod_ast(om)).at_const(od);
+        let is_enum = dn.kind == NodeKind::NODE_ENUM;
+        if dn.kind != NodeKind::NODE_STRUCT && !is_enum {
+            return true;
+        }
+        let a = self.mod_ast(om);
+        let is_tuple = unsafe (*self.mod_ast(om)).ext(od).aggregate.is_tuple;
+        let ms = unsafe (*self.mod_ast(om)).ext(od).aggregate.members;
+        for i in 0..ms.len {
+            let mid = unsafe (*a).list(ms)[i as usize];
+            let mn = *unsafe (*a).at_const(mid);
+            if !is_enum && (mn.kind == NodeKind::NODE_FIELD || is_tuple) {
+                let tn = pick(mn.kind == NodeKind::NODE_FIELD, mn.as_data.field.ty, mid);
+                let ft = self.tc_member_type(self.lower_type_in(om, tn), &gp[0], &ga[0], gn);
+                if !self.tc_cell_free(ft, depth + 1) {
+                    return false;
+                }
+            } else if is_enum && mn.kind == NodeKind::NODE_VARIANT {
+                for p in 0..mn.as_data.variant.payload.len {
+                    let pid = unsafe (*a).list(mn.as_data.variant.payload)[p as usize];
+                    let pe = *unsafe (*a).at_const(pid);
+                    let tn = pick(pe.kind == NodeKind::NODE_FIELD, pe.as_data.field.ty, pid);
+                    let ft = self.tc_member_type(self.lower_type_in(om, tn), &gp[0], &ga[0], gn);
+                    if !self.tc_cell_free(ft, depth + 1) {
+                        return false;
+                    }
+                }
+            }
+        }
+        return true;
     }
     // `Send`, `Sync` and `Zeroable` are the conformances the compiler cannot verify. Every other interface is
     // checked against its requirements; `Send` and `Sync` are DERIVED structurally, and writing one by hand
@@ -21522,6 +22152,7 @@ extend<'a> TypeChecker<'a> {
             unsafe (*self.cur_ast()).set_type(itn, dt);
         }
         self.check_copy_conformance(id, iface, suba[0]);
+        self.check_hash_conformance(id, iface, suba[0]);
         if self.is_free_iface(iface) && self.tc_extern_type(suba[0]) {
             let sp = unsafe (*self.cur_ast()).at_const(itn).span;
             let tb = self.type_str(suba[0]);
@@ -25148,7 +25779,8 @@ extend TypeChecker {
 
     // In the `invariant` method of a struct (`Parser::expand_invariants`), a field of that struct is one
     // only its own file writes (private) and that no shared reference changes (no `UnsafeCell`): no other
-    // code can break the invariant.
+    // code can break the invariant. A field that is a reference to a struct of the file is a pointer that
+    // no shared reference changes: each field the invariant reads through it holds no cell.
     fn check_invariant_field(self: &mut Self, m: ModuleId, field: NodeId, at: tok::Span) {
         if m != self.cur_module() || self.current_self == NODE_NONE {
             return;
@@ -25158,15 +25790,29 @@ extend TypeChecker {
         if cs == ce || unsafe (*a).contracts.at(cs as usize).binder != self.icx.current_fn {
             return;
         }
+        if unsafe (*a).at_const(field).kind != NodeKind::NODE_FIELD {
+            return;
+        }
         let ms = unsafe (*a).ext(self.current_self).aggregate.members;
         let mut own = false;
         for i in 0..ms.len {
             own = own || unsafe (*a).list(ms)[i as usize] == field;
         }
+        let fd = unsafe (*a).at_const(field).as_data.field;
+        let ft = self.resolve_type(fd.ty);
         if !own {
+            if self.tc_holds_cell(ft, 0) {
+                self.errors.emit_span(
+                    dc::INVARIANT_FIELD,
+                    at,
+                    format(
+                        "an invariant cannot read '{}': a shared reference can change it (it may hold an 'UnsafeCell')",
+                        diag::span_str(self.source, at.start, at.end),
+                    ),
+                );
+            }
             return;
         }
-        let fd = unsafe (*a).at_const(field).as_data.field;
         if fd.vis != VIS_PRIVATE {
             self.errors.emit_span(
                 dc::INVARIANT_FIELD,
@@ -25176,7 +25822,7 @@ extend TypeChecker {
                     diag::span_str(self.source, at.start, at.end),
                 ),
             );
-        } else if self.tc_holds_cell(self.resolve_type(fd.ty), 0) {
+        } else if !self.tc_file_ref(ft) && self.tc_holds_cell(ft, 0) {
             self.errors.emit_span(
                 dc::INVARIANT_FIELD,
                 at,
@@ -25188,6 +25834,33 @@ extend TypeChecker {
         }
     }
 
+    // Whether `ty` is a reference to a struct (not a union, enum or `UnsafeCell`) of the file being
+    // checked (`check_invariant_field`).
+    fn tc_file_ref(self: &mut Self, ty: TypeId) bool {
+        let y = *self.type_at(ty);
+        if y.kind != TypeKind::TYPE_REFERENCE {
+            return false;
+        }
+        let e = *self.type_at(y.as_data.elem);
+        let mut dm: ModuleId = 0;
+        let mut dn = NODE_NONE;
+        if e.kind == TypeKind::TYPE_STRUCT {
+            dm = e.module;
+            dn = e.as_data.decl;
+        } else if e.kind == TypeKind::TYPE_INSTANCE {
+            let ins = *unsafe (*self.cur_ast()).instance(e.as_data.inst);
+            dm = ins.module;
+            dn = ins.decl;
+        } else {
+            return false;
+        }
+        if dm != self.cur_module() || dn == NODE_NONE || self.is_unsafe_cell_decl(dm, dn) {
+            return false;
+        }
+        let a = self.cur_ast();
+        return unsafe (*a).at_const(dn).kind == NodeKind::NODE_STRUCT && !unsafe (*a).ext(dn).aggregate.is_union;
+    }
+
     // Whether a value of `ty` may hold an `UnsafeCell`, which a shared reference can change: in its
     // members, elements or the targets of its references. A type parameter, an associated type and a `dyn`
     // may; a raw pointer's target is no part of the value.
@@ -25196,6 +25869,9 @@ extend TypeChecker {
             return true;
         }
         let y = *self.type_at(ty);
+        if y.kind == TypeKind::TYPE_GENERIC {
+            return !self.tc_param_cell_free(y.module, y.as_data.decl);
+        }
         if y.kind == TypeKind::TYPE_BUILTIN || y.kind == TypeKind::TYPE_POINTER || y.kind == TypeKind::TYPE_FUNCTION || y.kind == TypeKind::TYPE_NEVER || y.kind == TypeKind::TYPE_SIMD || y.kind == TypeKind::TYPE_MASK {
             return false;
         }
@@ -25266,11 +25942,9 @@ extend TypeChecker {
             return TYPE_ERROR;
         }
         let fm = self.lt_env.len();
-        // A lemma's arguments are ghost code (in a normal function, `old` may stand there).
-        let d = self.tc_call_callee(id);
-        let lem = (d.node != NODE_NONE && !Ast::in_body(d.node) && unsafe (*self.mod_ast(d.module)).at_const(d.node).kind == NodeKind::NODE_FUNCTION && unsafe (*self.mod_ast(
-            d.module,
-        )).ext(d.node).function.is_lemma()) as u32;
+        // A lemma's arguments are ghost code (in a normal function, `old` may stand there). A method or a
+        // path names its callee in `check_call_i`, which raises it there.
+        let lem = self.tc_lemma_callee(id) as u32;
         let ok = lem & (!self.tc_in_ghost_fn()) as u32;
         self.ghost += lem;
         self.old_ok += ok;
@@ -25308,8 +25982,14 @@ extend TypeChecker {
         if md.node != NODE_NONE {
             return self.method_extend_bounds_hold(t, md);
         }
+        // A default body comes through a conformance, maybe a blanket one (`extend<T: Scalar> T as Abs`):
+        // the type must satisfy the interface that declares it.
         let dm = self.find_default_method_cstr(om, od, "eq");
-        return dm.node != NODE_NONE && self.method_extend_bounds_hold(t, dm);
+        if dm.node == NODE_NONE || !self.method_extend_bounds_hold(t, dm) {
+            return false;
+        }
+        let ic = unsafe (*self.mod_ast(dm.module)).container_of(dm.node);
+        return ic == NODE_NONE || self.type_satisfies(t, DefId { module: dm.module, node: ic }, 0);
     }
 
     // Whether the function under check is a spec function or a lemma.
@@ -25469,9 +26149,78 @@ extend TypeChecker {
         return t;
     }
 
+    // A lemma method's receiver is ghost code, which only its check shows: drop the errors from `ew` on of
+    // ghost-only names and calls inside span `sp` (the call's callee).
+    fn tc_drop_ghost_errors(self: &mut Self, ew: usize, sp: tok::Span) {
+        let mut j = ew;
+        for _ in ew..self.errors.errors.len() {
+            let e = self.errors.errors.at(j);
+            let ghostly = e.code == dc::GHOST_VAR_OUTSIDE_GHOST || e.code == dc::SPEC_CALL_OUTSIDE_GHOST || e.code == dc::SPEC_TYPE_OUTSIDE_GHOST;
+            if ghostly && sp.start <= e.start && e.start + e.len <= sp.end {
+                let _ = self.errors.errors.remove(j);
+            } else {
+                j += 1;
+            }
+        }
+    }
+
+    // Whether call `id` names a lemma.
+    fn tc_lemma_callee(self: &mut Self, id: NodeId) bool {
+        let d = self.tc_call_callee(id);
+        return d.node != NODE_NONE && !Ast::in_body(d.node) && unsafe (*self.mod_ast(d.module)).at_const(d.node).kind == NodeKind::NODE_FUNCTION && unsafe (*self.mod_ast(
+            d.module,
+        )).ext(d.node).function.is_lemma();
+    }
+
     // Call `id` of a spec function only in ghost code, of a lemma only as an expression statement. A call
-    // the checker rewrote (`print`'s format) is no call any more.
+    // the checker rewrote (`print`'s format) is no call any more. The ghost variables and specification
+    // types its arguments name, where the resolver could not name the callee, are errors unless it is a
+    // lemma or inside ghost code (`Ast::ghost_refs`).
     fn tc_ghost_call(self: &mut Self, id: NodeId) {
+        let a = self.cur_ast();
+        if self.ghost == 0 && unsafe (*a).ghost_refs.len() + unsafe (*a).ghost_types.len() != 0 {
+            let mut j = ghost_call_start(unsafe &(*a).ghost_refs, id);
+            let mut k = ghost_call_start(unsafe &(*a).ghost_types, id);
+            let has_r = j < unsafe (*a).ghost_refs.len() && (unsafe (*a).ghost_refs[j] >> 32) as NodeId == id;
+            let has_t = k < unsafe (*a).ghost_types.len() && (unsafe (*a).ghost_types[k] >> 32) as NodeId == id;
+            if (has_r || has_t) && !self.tc_lemma_callee(id) {
+                while j < unsafe (*a).ghost_refs.len() {
+                    let e = unsafe (*a).ghost_refs[j];
+                    if (e >> 32) as NodeId != id {
+                        break;
+                    }
+                    let sp = unsafe (*a).at_const((e & 0xFFFFFFFFu64) as NodeId).span;
+                    self.errors.emit_span(
+                        dc::GHOST_VAR_OUTSIDE_GHOST,
+                        sp,
+                        format(
+                            "'{}' is a ghost variable: only ghost code can read or write it",
+                            diag::span_str(self.source, sp.start, sp.end),
+                        ),
+                    );
+                    j += 1;
+                }
+                while k < unsafe (*a).ghost_types.len() {
+                    let e = unsafe (*a).ghost_types[k];
+                    if (e >> 32) as NodeId != id {
+                        break;
+                    }
+                    let sp = unsafe (*a).at_const((e & 0xFFFFFFFFu64) as NodeId).span;
+                    self.errors.emit_span(
+                        dc::SPEC_TYPE_OUTSIDE_GHOST,
+                        sp,
+                        format(
+                            "'{}' is a specification type: only ghost code can name it",
+                            diag::span_str(self.source, sp.start, sp.end),
+                        ),
+                    );
+                    self.errors.note(
+                        format("ghost code: a 'spec fn', a 'lemma', a contract clause, an 'assert .. by' block"),
+                    );
+                    k += 1;
+                }
+            }
+        }
         if unsafe (*self.cur_ast()).at_const(id).kind != NodeKind::NODE_CALL {
             return;
         }
@@ -25638,7 +26387,11 @@ extend TypeChecker {
             self.icx.call_args = unsafe (*a).at_const(id).as_data.call.args;
             self.icx.call_targs = mtargs;
             self.icx.args_pre = 0;
+            let ew = self.errors.errors.len();
             callee = self.check_member(callee_id, true, want);
+            if self.ghost == 0 && self.tc_lemma_callee(id) {
+                self.tc_drop_ghost_errors(ew, unsafe (*a).at_const(callee_id).span);
+            }
             pre = self.icx.args_pre;
             self.icx.args_pre = 0;
             self.icx.call_args = NodeList { start: 0, len: 0 };
@@ -25884,8 +26637,13 @@ extend TypeChecker {
             }
         }
         let args = unsafe (*a).at_const(id).as_data.call.args;
-        // An argument is checked against the written type the call's context gives its parameter.
+        // An argument is checked against the written type the call's context gives its parameter. A
+        // lemma's are ghost code (`check_call` raises it for a callee the resolver named).
         self.tc_frame_call(id, callee, callee_id, args);
+        let lm = (pck == NodeKind::NODE_MEMBER && self.tc_lemma_callee(id)) as u32;
+        let lok = lm & (!self.tc_in_ghost_fn()) as u32;
+        self.ghost += lm;
+        self.old_ok += lok;
         for i in 0..args.len {
             if i < 8 && (pre >> i as u8 & 1) != 0 {
                 continue;
@@ -25922,6 +26680,8 @@ extend TypeChecker {
             }
             self.check_expr_w(aid, awant);
         }
+        self.ghost -= lm;
+        self.old_ok -= lok;
         if untyped(callee) {
             return TYPE_NONE;
         }
@@ -28919,6 +29679,19 @@ extend TypeChecker {
                     mhit = self.tc_applicable_method(bmod, bdecl, name, base);
                 }
             }
+            // A ghost field (`Ast::ghosts_of`): only ghost code reads it.
+            if fhit == NODE_NONE && mhit.node == NODE_NONE {
+                fhit = self.find_ghost_field(bmod, bdecl, name);
+                if fhit != NODE_NONE && self.run_clause != 0 {
+                    self.tc_not_checkable(name, "reads a ghost field");
+                } else if fhit != NODE_NONE && self.ghost == 0 {
+                    self.errors.emit_span(
+                        dc::GHOST_VAR_OUTSIDE_GHOST,
+                        name,
+                        format("a ghost field can only be read or written by ghost code"),
+                    );
+                }
+            }
             if mhit.node != NODE_NONE {
                 unsafe (*self.cur_ast()).set_resolution_def(mname, mhit);
                 if dconf == TYPE_ERROR {
@@ -31262,6 +32035,11 @@ extend TypeChecker {
                         // this literal arm took the earlier arms' type
                     } else if blit == NODE_NONE && self.tc_value_adopt(arm.body, result) {
                         // so did this arm of literals
+                    } else if self.tc_tuple_adopt(arm.body, result, false) {
+                        // so did the literals of this tuple arm
+                    } else if self.tc_tuple_arms(arms, i, body) {
+                        // and those of the earlier tuple arms took this arm's type
+                        result = body;
                     } else if lits && self.tc_arms_adopt(arms, i, body) {
                         result = body;
                     } else {
@@ -31332,6 +32110,42 @@ extend TypeChecker {
             return false;
         }
         if !probe {
+            unsafe (*self.cur_ast()).set_type(br, ty);
+        }
+        return true;
+    }
+
+    // Branch `br` whose value is a tuple literal: give the elements that are unpinned literals the
+    // element types of tuple type `ty`, where its other elements have them already, and the tuple `ty`;
+    // or change nothing when it cannot. A probe changes nothing.
+    fn tc_tuple_adopt(self: &mut Self, br: NodeId, ty: TypeId, probe: bool) bool {
+        let v = self.tc_branch_tail(br);
+        if v == NODE_NONE || unsafe (*self.cur_ast()).at_const(v).kind != NodeKind::NODE_TUPLE {
+            return false;
+        }
+        let mut want = Tys8 {};
+        let n = self.tuple_args_of(self.strip(ty), &mut want[0], TUPLE_MAX as i32);
+        let elems = unsafe (*self.cur_ast()).at_const(v).as_data.array_literal.elements;
+        if n < 0 || n as u32 != elems.len {
+            return false;
+        }
+        for pass in 0..2 {
+            for i in 0..elems.len {
+                let e = unsafe (*self.cur_ast()).list(elems)[i as usize];
+                if unsafe (*self.cur_ast()).type_of(e) == want[i as usize] {
+                    continue;
+                }
+                let lit = self.tc_branch_lit(e);
+                if lit == NODE_NONE || !self.tc_branch_adopt(e, lit, want[i as usize], pass == 0) {
+                    return false;
+                }
+            }
+            if probe {
+                return true;
+            }
+        }
+        unsafe (*self.cur_ast()).set_type(v, ty);
+        if br != v {
             unsafe (*self.cur_ast()).set_type(br, ty);
         }
         return true;
@@ -31408,6 +32222,24 @@ extend TypeChecker {
             unsafe (*a).set_type(br, ty);
         }
         return ok;
+    }
+
+    // Arms [0, n), each of tuple type `ty` already, a tuple literal whose unpinned literals take it
+    // (`tc_tuple_adopt`), or diverging: give them all `ty`, or change nothing when one cannot.
+    fn tc_tuple_arms(self: &mut Self, arms: NodeList, n: u32, ty: TypeId) bool {
+        for pass in 0..2 {
+            for j in 0..n {
+                let body = unsafe (*self.cur_ast()).at_const(unsafe (*self.cur_ast()).list(arms)[j as usize]).as_data.match_arm.body;
+                let bt = unsafe (*self.cur_ast()).type_of(body);
+                if bt == ty || bt != TYPE_NONE && self.type_at(bt).kind == TypeKind::TYPE_NEVER {
+                    continue;
+                }
+                if !self.tc_tuple_adopt(body, ty, pass == 0) {
+                    return false;
+                }
+            }
+        }
+        return true;
     }
 
     fn tc_arms_adopt(self: &mut Self, arms: NodeList, n: u32, ty: TypeId) bool {
@@ -32926,7 +33758,14 @@ extend TypeChecker {
             }
             return;
         }
-        let _ = self.compatible(expected, lv); // the literal path adapts + range-checks in place
+        // The literal path adapts + range-checks in place; a literal the rules accepted by widening (`-1`
+        // for `int`) takes the type too: it is the branch's value.
+        if self.compatible(expected, lv) && unsafe (*a).type_of(lv) != expected {
+            let lk = self.tc_lit_kind(lv);
+            if lk != 0 {
+                let _ = self.lit_adopt(lv, lk, expected);
+            }
+        }
     }
 
     fn check_block_value(self: &mut Self, id: NodeId, expected: TypeId) TypeId {
@@ -33093,6 +33932,13 @@ extend TypeChecker {
                 return then_ty;
             }
             if tlit == NODE_NONE && self.tc_value_adopt(ifd.then_branch, else_ty) {
+                return else_ty;
+            }
+            // And such literals in a tuple (`if c { (t, n) } else { (t, 0) }`).
+            if self.tc_tuple_adopt(ifd.else_branch, then_ty, false) {
+                return then_ty;
+            }
+            if self.tc_tuple_adopt(ifd.then_branch, else_ty, false) {
                 return else_ty;
             }
             // Function values of one signature join, as an assignment of one to the other would:
@@ -34600,18 +35446,23 @@ extend TypeChecker {
     // The contract clauses of `owner` (a function or a loop): each condition is a `bool`, a
     // `decreases` measure an integer, and an `ensures` binder has the type `result` (TYPE_NONE: the
     // function has no result).
-    // The type of function `id`'s single result, TYPE_NONE for none or several: an `ensures` binder
-    // names one result slot.
-    fn tc_single_result(self: &mut Self, id: NodeId) TypeId {
+    // The type of function `id`'s result, TYPE_NONE for none: an `ensures` binder names it, and the
+    // tuple of several results (`r.0`).
+    fn tc_result_type(self: &mut Self, id: NodeId) TypeId {
         let rets = unsafe (*self.cur_ast()).ext(id).function.returns;
-        if rets.len != 1 {
+        if rets.len == 0 || rets.len > TUPLE_MAX {
             return TYPE_NONE;
         }
-        let r0 = unsafe (*self.cur_ast()).list(rets)[0];
-        if unsafe (*self.cur_ast()).at_const(r0).kind == NodeKind::NODE_TUPLE_TYPE {
-            return TYPE_NONE;
+        let mut targs = Tys8 {};
+        for i in 0..rets.len {
+            let r = unsafe (*self.cur_ast()).list(rets)[i as usize];
+            targs[i as usize] = self.resolve_type(unsafe (*self.cur_ast()).slot_type_node(r));
         }
-        return self.resolve_type(r0);
+        return if rets.len == 1 {
+            targs[0]
+        } else {
+            self.prelude_tuple_type(&targs[0], rets.len)
+        };
     }
 
     fn tc_contracts(self: &mut Self, owner: NodeId, result: TypeId) {
@@ -34639,7 +35490,7 @@ extend TypeChecker {
                     self.errors.emit_span(
                         dc::ENSURES_BINDER_NEEDS_RESULT,
                         sp,
-                        format("an 'ensures' binder names the result, and this function has no single result"),
+                        format("an 'ensures' binder names the result, and this function has no result"),
                     );
                     continue;
                 }
@@ -35002,9 +35853,17 @@ extend TypeChecker {
         }
         let asg = unsafe (*a).at_const(id).as_data.single.value;
         let mut root = unsafe (*a).at_const(asg).as_data.binary.left;
+        // A ghost field (or subfield of one), through any place (`ghost (*p).g = e;`, `ghost unsafe (*n).g = e;`).
+        if unsafe (*a).at_const(root).kind == NodeKind::NODE_UNARY && unsafe (*a).at_const(root).as_data.unary.op == tok::TokenType::Unsafe {
+            root = unsafe (*a).at_const(root).as_data.unary.operand;
+        }
         for _k in 0..64 {
             let rk = unsafe (*a).at_const(root).kind;
             if rk == NodeKind::NODE_MEMBER && !unsafe (*a).at_const(root).as_data.member.path {
+                let d = unsafe (*a).resolution_def(unsafe (*a).at_const(root).as_data.member.member);
+                if d.node != NODE_NONE && unsafe (*self.mod_ast(d.module)).is_ghost_field(d.node) {
+                    return;
+                }
                 root = unsafe (*a).at_const(root).as_data.member.object;
             } else if rk == NodeKind::NODE_INDEX {
                 root = unsafe (*a).at_const(root).as_data.index.object;
@@ -36031,7 +36890,7 @@ extend TypeChecker {
                 if fnd.body == NODE_NONE {
                     // An interface's method states its contracts without a body.
                     unsafe (*self.cur_ast()).sink_body = false;
-                    let rt = self.tc_single_result(id);
+                    let rt = self.tc_result_type(id);
                     self.tc_contracts(id, rt);
                 }
                 if fnd.body != NODE_NONE && !fnd.is_intrinsic() {
@@ -36054,7 +36913,7 @@ extend TypeChecker {
                     let bsp = unsafe (*self.cur_ast()).at_const(fnd.body).span;
                     let simp = unsafe SIMPLIFY && self.tc_simp_at(bsp.start) != self.tc_simp_at(bsp.end);
                     unsafe (*self.cur_ast()).tlog_on = simp;
-                    let rt = self.tc_single_result(id);
+                    let rt = self.tc_result_type(id);
                     self.tc_contracts(id, rt);
                     self.check_stmt(fnd.body);
                     if self.dfr_holes.len() != 0 || self.dfr_errs.len() != 0 {
@@ -37050,4 +37909,20 @@ extend TypeChecker as loader::SlotVariance {
     fn slot_variance(self: &mut Self, m: ModuleId, d: NodeId, i: u32) u32 {
         return self.variance_param(DefId { module: m, node: d }, i as i32);
     }
+}
+
+// First index in sorted `v` whose high 32 bits are at least `id` (`Ast::ghost_refs` / `ghost_types`).
+const fn ghost_call_start(v: &Vector<u64>, id: NodeId) usize {
+    let target = id as u64 << 32;
+    let mut lo: usize = 0;
+    let mut hi = v.len();
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        if v[mid] < target {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    return lo;
 }

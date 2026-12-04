@@ -888,6 +888,11 @@ pub(package) struct Interp {
     pub(package) defer_base: i64, // `ndepth` at the outermost nested evaluation (`item_defer`); -1 = none
     pub(package) deferred: bool, // the current attempt stopped at `defer_task`, an evaluation nested too deep
     pub(package) defer_task: DTask,
+    // Unchecked constants cached for the current `defer_enter` retry loop only; evicted at `defer_leave`.
+    pub(package) defer_ephem: Vector<u64>,
+    // High-water mark in `item_frozen` that must survive `defer_leave` (initial length and any clean
+    // aggregate frozen during the retry loop); trailing ephemeral frozen objects past it are truncated.
+    pub(package) defer_frozen_keep: usize,
     pub(package) fold_fail: Set<u64>, // this evaluation's nested folds that failed (`ememo` keys)
     pub(package) lane_fail: Map<u64, u8>, // this evaluation's nested index lists that failed (`lane_rows` rows): their status
     pub(package) esc_work: Vector<u32>, // `esc_to` scratch
@@ -986,6 +991,7 @@ pub(package) struct Interp {
     pub(package) record_folds: bool, // failed folds with promotable traps record into fold_errs
     pub(package) record_pause: u32, // >0 suppresses recording (a `const fn` call's speculative fold)
     pub(package) trap_in_constfn: bool,
+    pub(package) item_unseen: bool, // true if an evaluation read an unchecked constant (`visible_node` false)
     // Engine serialization for parallel stages: off = single-threaded. Task-aware (waiters PARK --
     // a raw mutex here deadlocks under safepoint preemption) and reentrant by task token -- the
     // interpreter re-enters its own facade while lowering callee bodies.
@@ -1288,7 +1294,7 @@ extend Interp {
         self.lvl = 0;
         self.ndepth = 0;
         self.inst_n = 0;
-        self.defer_base = -1;
+        self.defer_leave();
         self.deferred = false;
         if self.fold_fail.len() != 0 {
             self.fold_fail = Set::<u64>::new();
@@ -5338,14 +5344,33 @@ extend Interp {
                 break;
             }
         }
-        self.defer_base = -1;
+        self.defer_leave();
         return r;
+    }
+
+    // Leave the outermost deferred evaluation and evict every unchecked constant cached for its retries.
+    fn defer_leave(self: &mut Self) {
+        let was_in = self.defer_base >= 0;
+        self.defer_base = -1;
+        if self.defer_ephem.len() != 0 {
+            for i in 0..self.defer_ephem.len() {
+                let k = self.defer_ephem[i];
+                let _ = self.item_memo.remove(&k);
+                let _ = self.item_aggs.remove(&k);
+                let _ = self.item_objs.remove(&k);
+            }
+            self.defer_ephem.truncate(0);
+            if was_in && self.defer_frozen_keep < self.item_frozen.len() {
+                self.item_frozen.truncate(self.defer_frozen_keep);
+            }
+        }
     }
 
     // Become the outermost evaluation (`item_defer`): nested ones deeper than IT_DEFER_DEPTH stop
     // and are evaluated from here first.
     fn defer_enter(self: &mut Self) DSave {
         self.defer_base = self.ndepth;
+        self.defer_frozen_keep = self.item_frozen.len();
         return DSave {
             trap: self.trap,
             kind: self.trap_kind,
@@ -5443,6 +5468,13 @@ extend Interp {
         self.trap_in_constfn = false;
         // The constant evaluates as it does alone, whatever references it first: its own budgets
         // and call memo, and none of its objects charged to the referrer.
+        // A constant the reader does not see checked (a forward reference, or another component's that a
+        // parallel check has not reached) evaluates for this reader alone: its initializer may lower with
+        // other widths than its check gives it, so its value is neither its memo nor its record, and any
+        // caller that reads it also skips memoization.
+        let seen = self.visible_node(m, cnode);
+        let u0 = self.item_unseen;
+        self.item_unseen = false;
         let iso = self.iso_enter();
         self.item_active.push(key);
         self.ndepth += 1;
@@ -5459,21 +5491,35 @@ extend Interp {
         let _ = self.item_active.pop();
         // a dropped attempt (`item_defer`) records nothing
         let ok = !self.failed && !self.deferred;
-        // a trap of its own that no budget caused fails the constant wherever it is evaluated
-        if self.failed && !self.deferred && own && self.trap.len() != 0 && self.trap_kind > IT_TRAP_BUDGET_DEPTH {
+        let clean = seen && !self.item_unseen;
+        self.item_unseen = u0 || !clean;
+        // A trap of its own that no budget caused fails the constant wherever it is evaluated; a cycle is
+        // structural and does not depend on unchecked widths, so forward-reference cycles settle once too.
+        if (clean || self.trap_kind == IT_TRAP_CYCLE) && self.failed && !self.deferred && own && self.trap.len() != 0 && self.trap_kind > IT_TRAP_BUDGET_DEPTH {
             let f = self.item_fail_of(true, true);
             self.item_dead.insert(key, f);
         }
         self.trap_in_constfn = self.trap_in_constfn || tcf0;
-        self.val_note(key, r, ok);
+        self.val_note(key, r, ok && clean);
+        // Inside `defer_enter`, an unchecked dependency caches for this evaluation's retry loop alone so
+        // `defer_retry` makes progress, then `defer_leave` evicts it.
+        let cache = clean || self.defer_base >= 0;
         let mut fz = none();
-        if ok && r.kind != IV_OBJ && r.kind != IV_PTR && r.kind != IV_NONE {
+        if ok && cache && r.kind != IV_OBJ && r.kind != IV_PTR && r.kind != IV_NONE {
             self.item_memo.insert(key, r);
-        } else if ok && r.kind == IV_OBJ {
+            if !clean {
+                self.defer_ephem.push(key);
+            }
+        } else if ok && cache && r.kind == IV_OBJ {
             let n0 = self.item_frozen.len();
             fz = self.obj_freeze(r, 0);
             if fz.kind != IV_NONE {
                 self.item_aggs.insert(key, fz);
+                if !clean {
+                    self.defer_ephem.push(key);
+                } else if self.defer_base >= 0 {
+                    self.defer_frozen_keep = self.item_frozen.len();
+                }
             } else {
                 self.item_frozen.truncate(n0);
             }
@@ -5482,8 +5528,11 @@ extend Interp {
         // each reference copies it, as each reference of a frozen aggregate thaws one.
         let keep = ok && fz.kind == IV_NONE && (r.kind == IV_OBJ || r.kind == IV_PTR);
         self.iso_leave(iso, keep, false);
-        if keep {
+        if keep && cache {
             self.item_objs.insert(key, r);
+            if !clean {
+                self.defer_ephem.push(key);
+            }
         }
         if self.deferred {
             return self.bail();
@@ -8987,8 +9036,13 @@ extend Interp {
             return iv_int(m, target, -v.i);
         }
         if t == TokenType::Tilde {
-            let bb = pick(tb == BuiltinType::BT_COUNT, BuiltinType::BT_I64, tb);
-            return iv_int(m, target, wrap_to(bb, ~v.i, self.pw()));
+            if tb == BuiltinType::BT_COUNT {
+                let _ = self.bt_of(v.tm, v.ty, &mut tb);
+            }
+            if tb == BuiltinType::BT_COUNT {
+                return self.bail();
+            }
+            return iv_int(m, target, wrap_to(tb, ~v.i, self.pw()));
         }
         return self.bail();
     }
@@ -11623,7 +11677,7 @@ extend Interp {
                 break;
             }
         }
-        self.defer_base = -1;
+        self.defer_leave();
         return v;
     }
 
@@ -11805,7 +11859,7 @@ extend Interp {
                 break;
             }
         }
-        self.defer_base = -1;
+        self.defer_leave();
         return st;
     }
 

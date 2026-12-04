@@ -746,6 +746,8 @@ extend<T: Ord, A: Allocator> Vector<T, A> {
     /// case, no allocation).
     pub const fn sort(self: &mut Vector<T, A>)
         ensures self.view().len() == old(self.view()).len()
+        // The slice sorts state no contract: an order that is not total may make them panic.
+        panics if true
     {
         self.as_mut_slice().sort();
     }
@@ -754,6 +756,7 @@ extend<T: Ord, A: Allocator> Vector<T, A> {
     /// O(n log^2 n) moves (`SliceMut::sort_stable_in_place`).
     pub fn sort_stable_in_place(self: &mut Vector<T, A>)
         ensures self.view().len() == old(self.view()).len()
+        panics if true
     {
         self.as_mut_slice().sort_stable_in_place();
     }
@@ -762,6 +765,7 @@ extend<T: Ord, A: Allocator> Vector<T, A> {
     /// vector's allocator.
     pub fn sort_stable(self: &mut Vector<T, A>)
         ensures self.view().len() == old(self.view()).len()
+        panics if true
     {
         let a = self.alloc;
         self.as_mut_slice().sort_stable_in(a);
@@ -773,6 +777,7 @@ extend<T, A: Allocator> Vector<T, A> {
     /// Sort in place by a comparator returning negative / zero / positive, unstable. O(n log n).
     pub const fn sort_by<F: fn(&T, &T) i32>(self: &mut Vector<T, A>, cmp: F)
         ensures self.view().len() == old(self.view()).len()
+        panics if true
     {
         self.as_mut_slice().sort_by(cmp);
     }
@@ -780,6 +785,7 @@ extend<T, A: Allocator> Vector<T, A> {
     /// Stable `sort_by` with no allocation (`SliceMut::sort_stable_in_place_by`).
     pub fn sort_stable_in_place_by<F: fn(&T, &T) i32>(self: &mut Vector<T, A>, cmp: F)
         ensures self.view().len() == old(self.view()).len()
+        panics if true
     {
         self.as_mut_slice().sort_stable_in_place_by(cmp);
     }
@@ -788,6 +794,7 @@ extend<T, A: Allocator> Vector<T, A> {
     /// key is computed twice per comparison.
     pub const fn sort_by_key<K: Ord, F: fn(&T) K>(self: &mut Vector<T, A>, key: F)
         ensures self.view().len() == old(self.view()).len()
+        panics if true
     {
         self.as_mut_slice().sort_by_key::<K, F>(key);
     }
@@ -795,6 +802,7 @@ extend<T, A: Allocator> Vector<T, A> {
     /// Stable `sort_by`, with scratch from the vector's allocator.
     pub fn sort_stable_by<F: fn(&T, &T) i32>(self: &mut Vector<T, A>, cmp: F)
         ensures self.view().len() == old(self.view()).len()
+        panics if true
     {
         let a = self.alloc;
         self.as_mut_slice().sort_stable_by_in(a, cmp);
@@ -803,6 +811,7 @@ extend<T, A: Allocator> Vector<T, A> {
     /// Stable `sort_by_key`, with scratch from the vector's allocator.
     pub fn sort_stable_by_key<K: Ord, F: fn(&T) K>(self: &mut Vector<T, A>, key: F)
         ensures self.view().len() == old(self.view()).len()
+        panics if true
     {
         let a = self.alloc;
         self.as_mut_slice().sort_stable_by_key_in::<A, K, F>(a, key);

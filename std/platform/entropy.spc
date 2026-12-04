@@ -34,19 +34,28 @@ extern "C" "wasi/api.h" {
 /// Android), `arc4random_buf` (macOS, iOS), `BCryptGenRandom` (Windows) or WASI `random_get`. On error the
 /// contents of `buf` are unspecified and must not be used.
 @platform(linux | android)
-pub fn fill(buf: []mut u8) Result<Unit, IoError> {
+pub fn fill(buf: []mut u8) Result<Unit, IoError>
+    panics if false
+{
     let mut off: usize = 0;
     // Each pass fills at least one byte or retries an interrupted call; getrandom blocks only until the
     // pool is first seeded.
-    while off < buf.len() {
-        let r = unsafe getrandom(unsafe (buf.as_mut_ptr() + off), buf.len() - off, 0);
+    while off < buf.len()
+        invariant off <= buf.len()
+    {
+        let rem = buf.len() - off;
+        let r = unsafe getrandom(unsafe (buf.as_mut_ptr() + off), rem, 0);
         if r < 0 {
             if error::interrupted() {
                 continue;
             }
             return Err(error::last_error(IoOp::Entropy));
         }
-        off += r as usize;
+        let got = r as usize;
+        if got > rem {
+            break;
+        }
+        off += got;
     }
     return Ok(Unit {});
 }
@@ -54,7 +63,9 @@ pub fn fill(buf: []mut u8) Result<Unit, IoError> {
 /// Android), `arc4random_buf` (macOS, iOS), `BCryptGenRandom` (Windows) or WASI `random_get`. On error the
 /// contents of `buf` are unspecified and must not be used.
 @platform(macos | ios)
-pub fn fill(buf: []mut u8) Result<Unit, IoError> {
+pub fn fill(buf: []mut u8) Result<Unit, IoError>
+    panics if false
+{
     // arc4random_buf cannot fail: the kernel seeds it.
     unsafe arc4random_buf(buf.as_mut_ptr(), buf.len());
     return Ok(Unit {});
@@ -63,10 +74,14 @@ pub fn fill(buf: []mut u8) Result<Unit, IoError> {
 /// Android), `arc4random_buf` (macOS, iOS), `BCryptGenRandom` (Windows) or WASI `random_get`. On error the
 /// contents of `buf` are unspecified and must not be used.
 @platform(windows)
-pub fn fill(buf: []mut u8) Result<Unit, IoError> {
+pub fn fill(buf: []mut u8) Result<Unit, IoError>
+    panics if false
+{
     let mut off: usize = 0;
     // Each pass fills up to 1 GiB: the call counts in a u32.
-    while off < buf.len() {
+    while off < buf.len()
+        invariant off <= buf.len()
+    {
         let n = (buf.len() - off).min(1 << 30);
         let st = unsafe BCryptGenRandom(
             null,
@@ -85,7 +100,9 @@ pub fn fill(buf: []mut u8) Result<Unit, IoError> {
 /// Android), `arc4random_buf` (macOS, iOS), `BCryptGenRandom` (Windows) or WASI `random_get`. On error the
 /// contents of `buf` are unspecified and must not be used.
 @platform(wasm)
-pub fn fill(buf: []mut u8) Result<Unit, IoError> {
+pub fn fill(buf: []mut u8) Result<Unit, IoError>
+    panics if false
+{
     let e = unsafe wasi_random_get(buf.as_mut_ptr(), buf.len());
     if e != 0 {
         return Err(error::code_error(e, IoOp::Entropy));

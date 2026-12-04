@@ -54,6 +54,16 @@ fn golden_contracts() {
         "fn g(n: u32) {\nlet mut k = n;\nwhile k > 0 invariant k <= n decreases k { k -= 1; }\n}\ninterface I { fn h(self: &Self, x: u32) u32 requires x > 0 ensures |r| r < x; }\n",
         "fn g(n: u32) {\n    let mut k = n;\n    while k > 0\n        invariant k <= n\n        decreases k\n    {\n        k -= 1;\n    }\n}\ninterface I {\n    fn h(self: &Self, x: u32) u32\n        requires x > 0\n        ensures |r| r < x;\n}\n",
     );
+    // Ghost fields keep their place among the fields, and a struct of only ghost fields keeps them.
+    expect_fmt(
+        "struct C invariant self.n as int == self.k { n: u32, ghost k: int, m: u8 }\nstruct G { ghost a: int }\n",
+        "struct C\n    invariant self.n as int == self.k\n{\n    n: u32,\n    ghost k: int,\n    m: u8,\n}\nstruct G {\n    ghost a: int,\n}\n",
+    );
+    // A comment between two clauses keeps its place: after the clause on its line, or on a line of its own.
+    expect_fmt(
+        "fn f(a: u32) u32 requires a > 0 // why\n// the result\nensures |r| r < a {\nreturn a - 1;\n}\n",
+        "fn f(a: u32) u32\n    requires a > 0 // why\n    // the result\n    ensures |r| r < a\n{\n    return a - 1;\n}\n",
+    );
     // A static's invariants follow its value, one per line.
     expect_fmt(
         "static mut H: u32 = 3 invariant H > 1, H < 9;\n",
@@ -116,6 +126,16 @@ fn golden_reflect() {
     expect_fmt(
         "@reflect(entity)\nstruct P {\n    @reflect(render, max = 100)\n    x: i32,\n}\n",
         "@reflect(entity)\nstruct P {\n    @reflect(render, max = 100)\n    x: i32,\n}\n",
+    );
+}
+
+// A const parameter's default keeps the form of a const argument: a literal, or a braced expression
+// whose braces it needs to parse again.
+@test
+fn golden_const_defaults() {
+    expect_fmt(
+        "struct S<const N: usize = 3, const M: usize = { N+1 }> {x:[u8;N],}\n",
+        "struct S<const N: usize = 3, const M: usize = {N + 1}> {\n    x: [u8; N],\n}\n",
     );
 }
 

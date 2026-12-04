@@ -25,7 +25,9 @@ pub fn sc_cpu_init() {
 /// 1 when feature `feature` (a `cpu::Feature` discriminant) is present (detected, or enabled by the
 /// build), else 0.
 @export("sc_cpu_has")
-pub fn sc_cpu_has(feature: i32) i32 {
+pub fn sc_cpu_has(feature: i32) i32
+    panics if false
+{
     sc_cpu_init();
     if feature < 0 || feature >= 64 {
         return 0;
@@ -114,10 +116,10 @@ pub unsafe fn sc_cpu_x86_decide(r: *const u32, xcr0: u64, os_zmm: i32) u64 {
     // XCR0 bits 17 and 18: the tile configuration and data state.
     let tiles = (r[0] >> 27 & 1) != 0 && (xcr0 & 0x60000) == 0x60000;
     let mut w = bit(cpu::Feature::Sse2);
-    let rows: [](u8, u8, cpu::Feature, u8) = X86_ROWS;
+    let rows: [](u8, u32, cpu::Feature, u8) = X86_ROWS;
     for row in rows {
         let state_ok = row.3 == 0 || row.3 == 1 && ymm || row.3 == 2 && zmm || row.3 == 3 && tiles;
-        if (r[row.0 as usize] >> row.1 as u32 & 1) != 0 && state_ok {
+        if (r[row.0 as usize] & row.1) != 0 && state_ok {
             w |= bit(row.2);
         }
     }
@@ -176,44 +178,44 @@ fn detect() u64 {
     return w;
 }
 
-// The CPUID bit of each x86 feature: register `r[reg]`, bit `bit`, the feature, and `state` 1 when it
+// The CPUID bit of each x86 feature: register `r[reg]`, the bit's mask, the feature, and `state` 1 when it
 // needs the AVX register state, 2 when the AVX-512 state too, 3 when the AMX tile state.
-const X86_ROWS: [(u8, u8, cpu::Feature, u8); 35] = [
-    (0, 0, cpu::Feature::Sse3, 0),
-    (0, 9, cpu::Feature::Ssse3, 0),
-    (0, 19, cpu::Feature::Sse41, 0),
-    (0, 20, cpu::Feature::Sse42, 0),
-    (0, 23, cpu::Feature::Popcnt, 0),
-    (0, 13, cpu::Feature::Cx16, 0),
-    (5, 0, cpu::Feature::LahfSahf, 0),
-    (0, 28, cpu::Feature::Avx, 1),
-    (1, 5, cpu::Feature::Avx2, 1),
-    (0, 12, cpu::Feature::Fma, 1),
-    (1, 3, cpu::Feature::Bmi1, 0),
-    (1, 8, cpu::Feature::Bmi2, 0),
-    (0, 29, cpu::Feature::F16c, 1),
-    (5, 5, cpu::Feature::Lzcnt, 0),
-    (0, 22, cpu::Feature::Movbe, 0),
-    (1, 16, cpu::Feature::Avx512f, 2),
-    (1, 30, cpu::Feature::Avx512bw, 2),
-    (1, 28, cpu::Feature::Avx512cd, 2),
-    (1, 17, cpu::Feature::Avx512dq, 2),
-    (1, 31, cpu::Feature::Avx512vl, 2),
-    (2, 1, cpu::Feature::Avx512vbmi, 2),
-    (2, 6, cpu::Feature::Avx512vbmi2, 2),
-    (2, 12, cpu::Feature::Avx512bitalg, 2),
-    (2, 14, cpu::Feature::Avx512vpopcntdq, 2),
-    (2, 11, cpu::Feature::Avx512vnni, 2),
-    (3, 23, cpu::Feature::Avx512fp16, 2),
-    (2, 8, cpu::Feature::Gfni, 0),
-    (2, 9, cpu::Feature::Vaes, 1),
-    (2, 10, cpu::Feature::Vpclmulqdq, 1),
-    (0, 25, cpu::Feature::Aesni, 0),
-    (0, 1, cpu::Feature::Pclmulqdq, 0),
-    (1, 29, cpu::Feature::Sha, 0),
-    (7, 0, cpu::Feature::Sha512ni, 1),
-    (3, 24, cpu::Feature::AmxTile, 3),
-    (3, 25, cpu::Feature::AmxInt8, 3),
+const X86_ROWS: [(u8, u32, cpu::Feature, u8); 35] = [
+    (0, 1 << 0, cpu::Feature::Sse3, 0),
+    (0, 1 << 9, cpu::Feature::Ssse3, 0),
+    (0, 1 << 19, cpu::Feature::Sse41, 0),
+    (0, 1 << 20, cpu::Feature::Sse42, 0),
+    (0, 1 << 23, cpu::Feature::Popcnt, 0),
+    (0, 1 << 13, cpu::Feature::Cx16, 0),
+    (5, 1 << 0, cpu::Feature::LahfSahf, 0),
+    (0, 1 << 28, cpu::Feature::Avx, 1),
+    (1, 1 << 5, cpu::Feature::Avx2, 1),
+    (0, 1 << 12, cpu::Feature::Fma, 1),
+    (1, 1 << 3, cpu::Feature::Bmi1, 0),
+    (1, 1 << 8, cpu::Feature::Bmi2, 0),
+    (0, 1 << 29, cpu::Feature::F16c, 1),
+    (5, 1 << 5, cpu::Feature::Lzcnt, 0),
+    (0, 1 << 22, cpu::Feature::Movbe, 0),
+    (1, 1 << 16, cpu::Feature::Avx512f, 2),
+    (1, 1 << 30, cpu::Feature::Avx512bw, 2),
+    (1, 1 << 28, cpu::Feature::Avx512cd, 2),
+    (1, 1 << 17, cpu::Feature::Avx512dq, 2),
+    (1, 1 << 31, cpu::Feature::Avx512vl, 2),
+    (2, 1 << 1, cpu::Feature::Avx512vbmi, 2),
+    (2, 1 << 6, cpu::Feature::Avx512vbmi2, 2),
+    (2, 1 << 12, cpu::Feature::Avx512bitalg, 2),
+    (2, 1 << 14, cpu::Feature::Avx512vpopcntdq, 2),
+    (2, 1 << 11, cpu::Feature::Avx512vnni, 2),
+    (3, 1 << 23, cpu::Feature::Avx512fp16, 2),
+    (2, 1 << 8, cpu::Feature::Gfni, 0),
+    (2, 1 << 9, cpu::Feature::Vaes, 1),
+    (2, 1 << 10, cpu::Feature::Vpclmulqdq, 1),
+    (0, 1 << 25, cpu::Feature::Aesni, 0),
+    (0, 1 << 1, cpu::Feature::Pclmulqdq, 0),
+    (1, 1 << 29, cpu::Feature::Sha, 0),
+    (7, 1 << 0, cpu::Feature::Sha512ni, 1),
+    (3, 1 << 24, cpu::Feature::AmxTile, 3),
+    (3, 1 << 25, cpu::Feature::AmxInt8, 3),
 ];
 
 // x86_64: CPUID leaves 1, (7,0), (7,1) when (7,0) reports it, 80000001h and 24h, a leaf past the maximum
@@ -384,30 +386,31 @@ fn query() u64 {
     return w;
 }
 
-// The HWCAP (word 0) and HWCAP2 (word 1) bits of the kernel's arch/arm64/include/uapi/asm/hwcap.h; older
-// libc headers lack some names. fp16 needs both its scalar and its vector bit (HWCAP bits 9 and 10).
+// The HWCAP (word 0) and HWCAP2 (word 1) bits, as word and mask, of the kernel's
+// arch/arm64/include/uapi/asm/hwcap.h; older libc headers lack some names. fp16 needs both its scalar and its
+// vector bit (HWCAP bits 9 and 10).
 @platform(linux | android)
 @arch(aarch64)
-const HWCAP_ROWS: [(u8, u8, cpu::Feature); 19] = [
-    (0, 1, cpu::Feature::Neon),
-    (0, 20, cpu::Feature::Dotprod),
-    (0, 12, cpu::Feature::Rdm),
-    (1, 13, cpu::Feature::I8mm),
-    (1, 14, cpu::Feature::Bf16),
-    (0, 3, cpu::Feature::Aes),
-    (0, 6, cpu::Feature::Sha2),
-    (0, 17, cpu::Feature::Sha3),
-    (0, 7, cpu::Feature::Crc),
-    (0, 8, cpu::Feature::Lse),
-    (0, 22, cpu::Feature::Sve),
-    (1, 1, cpu::Feature::Sve2),
-    (1, 23, cpu::Feature::Sme),
-    (1, 37, cpu::Feature::Sme2),
-    (1, 25, cpu::Feature::SmeF64f64),
-    (0, 15, cpu::Feature::Rcpc),
-    (1, 34, cpu::Feature::Cssc),
-    (0, 21, cpu::Feature::Sha512),
-    (0, 4, cpu::Feature::Pmull),
+const HWCAP_ROWS: [(u8, u64, cpu::Feature); 19] = [
+    (0, 1 << 1, cpu::Feature::Neon),
+    (0, 1 << 20, cpu::Feature::Dotprod),
+    (0, 1 << 12, cpu::Feature::Rdm),
+    (1, 1 << 13, cpu::Feature::I8mm),
+    (1, 1 << 14, cpu::Feature::Bf16),
+    (0, 1 << 3, cpu::Feature::Aes),
+    (0, 1 << 6, cpu::Feature::Sha2),
+    (0, 1 << 17, cpu::Feature::Sha3),
+    (0, 1 << 7, cpu::Feature::Crc),
+    (0, 1 << 8, cpu::Feature::Lse),
+    (0, 1 << 22, cpu::Feature::Sve),
+    (1, 1 << 1, cpu::Feature::Sve2),
+    (1, 1 << 23, cpu::Feature::Sme),
+    (1, 1 << 37, cpu::Feature::Sme2),
+    (1, 1 << 25, cpu::Feature::SmeF64f64),
+    (0, 1 << 15, cpu::Feature::Rcpc),
+    (1, 1 << 34, cpu::Feature::Cssc),
+    (0, 1 << 21, cpu::Feature::Sha512),
+    (0, 1 << 4, cpu::Feature::Pmull),
 ];
 
 // getauxval gives 0 for an entry the kernel does not supply.
@@ -424,9 +427,9 @@ extern "C" "sys/auxv.h" {
 fn query() u64 {
     let hw: [u64; 2] = [(unsafe getauxval(AT_HWCAP)) as u64, (unsafe getauxval(AT_HWCAP2)) as u64];
     let mut w: u64 = 0;
-    let rows: [](u8, u8, cpu::Feature) = HWCAP_ROWS;
+    let rows: [](u8, u64, cpu::Feature) = HWCAP_ROWS;
     for row in rows {
-        if (unsafe hw[row.0 as usize] >> row.1 as u64 & 1) != 0 {
+        if (unsafe hw[row.0 as usize] & row.1) != 0 {
             w |= bit(row.2);
         }
     }

@@ -3267,12 +3267,16 @@ extend CEmit {
         }
         self.sx_addr.clear();
         self.sx_addr.resize_default(n);
-        for i in 0..b.statements.len() {
-            let st = *b.statements.at(i);
-            if st.kind == ir::ST_ASSIGN {
-                let rv = *b.rvalues.at(st.rvalue as usize);
-                if rv.kind == ir::RV_REF || rv.kind == ir::RV_ADDR {
-                    self.sx_addr.set(b.places.at(rv.a as usize).base as usize, true);
+        // The statements of the blocks: a skipped contract's stay in the pool, in no block (`ir::skip_site`).
+        for bi in 0..b.blocks.len() {
+            let blk = *b.blocks.at(bi);
+            for i in blk.stmt_start..blk.stmt_start + blk.stmt_len {
+                let st = *b.statements.at(i as usize);
+                if st.kind == ir::ST_ASSIGN {
+                    let rv = *b.rvalues.at(st.rvalue as usize);
+                    if rv.kind == ir::RV_REF || rv.kind == ir::RV_ADDR {
+                        self.sx_addr.set(b.places.at(rv.a as usize).base as usize, true);
+                    }
                 }
             }
         }
@@ -6869,13 +6873,16 @@ extend CEmit {
     // Mark in `sx_rw` the coalesce roots the blocks `cf` reaches write (an assignment, a call's
     // destination), view (a slice of an array) or drop (a drop of a maybe-initialized local reads its
     // flag first), when some block it does not reach holds statements (the arms of a switch on a
-    // constant): true then. A body with inline assembly answers false: its outputs write operands.
+    // constant), or no block holds some statement (a skipped contract's, `ir::skip_site`): true then. A
+    // body with inline assembly answers false: its outputs write operands.
     fn mark_reached_writes(self: &mut Self, b: &ir::CoreBody, cf: &cfl::CFlow) bool {
         let mut dead = false;
+        let mut held: usize = 0;
         for bi in 0..b.blocks.len() {
             dead = dead || !cf.reach[bi] && b.blocks.at(bi).stmt_len != 0;
+            held += b.blocks.at(bi).stmt_len as usize;
         }
-        if !dead {
+        if !dead && held >= b.statements.len() {
             return false;
         }
         self.sx_rw.clear();
@@ -13531,10 +13538,16 @@ extend CEmit {
         );
         let h = fnv(&sym);
         let fresh = !self.ti_seen.contains(&h);
+        // The type the symbol names: the stack's parameters substituted, as the descriptor's evaluation
+        // and a replay read no stack.
+        let mut gt = rt;
+        if !self.mg.ground(rm, rt, rm, &mut gt) {
+            gt = rt;
+        }
         if self.mg.rec_on && self.mg.rec_dup_once(h ^ 12) {
             let mut ev = mbe::RecEv::blank(mbe::RK_TI);
             ev.a = rm;
-            ev.b = rt;
+            ev.b = gt;
             self.mg.rec.push(ev);
         }
         if fresh {
@@ -13544,7 +13557,7 @@ extend CEmit {
                     em: rm,
                     def: DefId { module: 0, node: NODE_NONE },
                     sym: sym.clone(),
-                    ty: rt,
+                    ty: gt,
                     args: Vector::<mbe::MSub>::new(),
                 },
             );

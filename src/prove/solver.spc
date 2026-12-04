@@ -37,6 +37,8 @@ const fn no_poll(_ctx: *mut void, _between: bool) bool {
 }
 // The SAT models of one refutation.
 const SPLITS_MAX: u32 = 256;
+// The choices `Solver::minimize` tries to drop from a lemma.
+const MIN_TRIES: u32 = 8;
 // The levels of `and`, `or` and `not` that `refuted` reads.
 const REFUTE_DEPTH: u32 = 8;
 // The steps of one SAT run (watched clauses visited), and how many make one step of the budget.
@@ -53,6 +55,10 @@ const TANGENTS_MAX: u32 = 32;
 const NODES_MAX: usize = 256;
 // The terms of one congruence closure, its facts, and the nesting of one explanation.
 const CC_MAX: usize = 4096;
+// The steps of a theory check of the literals near a goal's (`ring`) past CC_MAX or LP_CELLS_MAX.
+const RING_STEPS: u32 = 16384;
+// The closures again after member selection merges (`sel_merges`), at most.
+const SEL_ROUNDS: u32 = 8;
 const FACTS_MAX: usize = 4096;
 const DEPTH_MAX: u32 = 64;
 // The rows and the equalities one elimination reads.
@@ -374,6 +380,7 @@ struct Lp<const B: usize> {
     expl: Vector<QMult<B>>, // the last conflict
     ovf: bool,
     ovf_seen: bool, // a load since `Solver::clear_overflow` ran out of bits
+    big: bool, // a load or a row since `Solver::lemma_found` began was over the tableau's bound
     pivots: u32,
 }
 
@@ -414,6 +421,7 @@ extend<const B: usize> Lp<B> {
         self.nr = rows.len();
         self.nv = self.na + self.nr;
         if self.nr * self.nv > LP_CELLS_MAX {
+            self.big = true;
             return false;
         }
         self.ovf_seen = self.ovf_seen || self.ovf;
@@ -824,6 +832,7 @@ extend<const B: usize> Lp<B> {
     fn add_row(self: &mut Self, terms: &Vector<LinTerm<B>>, n: usize) u32 {
         let nv0 = self.nv;
         if (self.nr + 1) * (nv0 + 1) > LP_CELLS_MAX {
+            self.big = true;
             return NONE;
         }
         for j in 0..n {
@@ -916,6 +925,9 @@ const E_IN: u8 = 0; // `p`: the branch's equality
 const E_CONG: u8 = 1; // one operation over merged operands
 const E_ARITH: u8 = 2; // trees `p` (`u < v`) and `q` (`v < u`) refute the rows
 const E_LIT: u8 = 3; // `p`: the branch's literal `u`, `v` the constant of its polarity
+const E_SEL: u8 = 4; // `u` is member `k` of term `p` (or of its downcast), merged with aggregate or update `q` (`sel_fold_read`)
+const E_SEQ: u8 = 5; // `u` is element `i` of sequence `p`, merged with array view `q`'s member (`seq_fold`)
+const WANT_MAX: usize = 32;
 
 // A merge, between the closure's terms `u` and `v` (not their classes): the edges form a forest whose
 // paths explain each equality.
@@ -1018,6 +1030,7 @@ pub(package) struct Solver<const B: usize> {
     fval: Vector<Num<B>>,
     fstart: Vector<u32>,
     sat_cut: bool,
+    cc_big: bool, // a closure since `lemma_found` began was over CC_MAX terms
     // The value of each atom in the last integer model of the walk's simplex (`implied`).
     warm: Map<u32, Num<B>>,
     pub(package) steps: u32, // the steps spent, against the body's budget with the walk's (`Prover::budget`)
@@ -1036,6 +1049,15 @@ pub(package) struct Solver<const B: usize> {
     pub(package) halted: bool,
     // The integer model of the last branch no solver refuted: atom << 32 | its index in `mval`.
     pub(package) model: Vector<u32>,
+    // Reads through a class, at most WANT_MAX: read << 32 | term. An element read or a length of a
+    // sequence the class equates with a term of a sequence function, a member read of a value it equates
+    // with an aggregate or an update that names no such member, or with an array a copy wrote. The
+    // prover makes the read of that term, whose facts the read then has by congruence (`Prover::holds`);
+    // it clears the list.
+    pub(package) want: Vector<u64>,
+    // Per `want` entry: NONE, or for a member read of an array whose view the class equates with a
+    // sequence term, that view (the entry's term is the sequence).
+    pub(package) want_via: Vector<u32>,
     pub(package) mval: Vector<Num<B>>,
     lin: Vector<LinTerm<B>>,
     stack: Vector<LinTerm<B>>,
@@ -1063,6 +1085,7 @@ pub(package) struct Solver<const B: usize> {
     // the classes of the applications by signature, the merges waiting and done, and the facts that
     // explain equalities already.
     cc_on: bool,
+    sel_round: u32, // the `cc_run` rounds open after member selection merges (`sel_merges`)
     cc_term: Vector<u32>,
     cc_ix: Map<u32, u32>,
     rep: Vector<u32>,
@@ -1118,8 +1141,45 @@ pub(package) struct Solver<const B: usize> {
     s_pairs: Vector<u64>,
     s_cand: Vector<u64>,
     s_sure: Vector<bool>,
+    s_used: Vector<bool>,
+    s_named: Vector<bool>,
+    kl_first: Vector<u32>,
     op_seen_stamp: Vector<u32>,
     op_seen_now: u32,
+    // Whether the simplex's values are an integer model of the rows of `refute`'s round (its search, or a
+    // test of `implied` that failed, ended at one).
+    wit: bool,
+    // The joins of classes `agreed` makes: each representative's parent, empty outside it (`cls`).
+    jroot: Vector<u32>,
+    ag_has: Vector<bool>,
+    ag_held: Vector<bool>,
+    ag_val: Vector<Num<B>>,
+    ag_size: Vector<u32>,
+    ag_next: Vector<u32>,
+    ag_pos: Vector<u32>,
+    ag_neg: Vector<u32>,
+    ag_byv: Map<u64, u32>,
+    ag_sig: Map<u64, u32>,
+    br_ix: Map<u32, u32>,
+    br_atoms: Vector<u32>,
+    br_ea: Vector<u32>,
+    br_eb: Vector<u32>,
+    br_ek: Vector<Num<B>>,
+    br_er: Vector<RowRef>,
+    br_has_lo: Vector<bool>,
+    br_has_hi: Vector<bool>,
+    br_lo: Vector<Num<B>>,
+    br_hi: Vector<Num<B>>,
+    br_lo_id: Vector<u32>,
+    br_hi_id: Vector<u32>,
+    br_lo_d: Vector<u8>,
+    br_hi_d: Vector<u8>,
+    br_log_prev: Vector<u32>,
+    br_log_r: Vector<RowRef>,
+    sel_views: Map<u32, u32>,
+    sim_active: bool,
+    sim_model: Vector<bool>,
+    sim_val: Vector<u64x2>,
 }
 
 extend<const B: usize> Solver<B> {
@@ -1220,7 +1280,7 @@ extend<const B: usize> Solver<B> {
             if !self.kn.seal(tm, hyps, goal) {
                 return false;
             }
-            let r = self.sat.solve(self.kn.skeleton(), self.sat_budget(SAT_STEPS));
+            let r = self.sat.solve_in(self.kn.skeleton(), self.sat_budget(SAT_STEPS), false);
             if !self.spend(self.sat.steps / SAT_STEP_COST) {
                 return false;
             }
@@ -1240,6 +1300,7 @@ extend<const B: usize> Solver<B> {
             // literals give the theories fewer rows, and a lemma of fewer choices excludes more models.
             // Then all of them, with the model's guesses.
             let mut done = false;
+            let n0 = self.kn.lemma_count();
             let mut prev: usize = 0;
             let mut q: usize = 0;
             while q < cuts.len() {
@@ -1253,16 +1314,100 @@ extend<const B: usize> Solver<B> {
                 for i in 0..n {
                     part.push(lits[i]);
                 }
+                let s0 = self.steps;
                 if self.lemma_with(tm, &part, root, bits, false) {
+                    self.minimize(tm, &lits, &cuts, root, bits, false, n0, self.steps - s0);
                     done = true;
                     break;
                 }
             }
-            if !done && !self.lemma_with(tm, &lits, root, bits, true) {
-                return false;
+            if !done {
+                let s0 = self.steps;
+                if !self.lemma_with(tm, &lits, root, bits, true) {
+                    return false;
+                }
+                self.minimize(tm, &lits, &cuts, root, bits, true, n0, self.steps - s0);
             }
         }
         return false;
+    }
+
+    // Drop the choices (`model_lits`: the literals of `lits` past the first cut, `cuts[0]`) of the last
+    // lemma that the rest refutes without, the latest first: a lemma of fewer choices excludes more
+    // models, where the theories' first refutation read a choice another proof needs not. Each try is a
+    // refutation of a lemma's few literals (`lemma_with`, as `guess` there), at most MIN_TRIES, each within
+    // the `cost` steps that found the lemma: fewer literals refute in as few, and a set they do not refute
+    // runs branch and bound to its bound. Only a lemma found past the first `n0` (an earlier one the
+    // literals hold is no new lemma: `subsumed`).
+    fn minimize(
+        self: &mut Self,
+        tm: &Terms<B>,
+        lits: &Vector<u64>,
+        cuts: &Vector<u32>,
+        root: u64,
+        bits: bool,
+        guess: bool,
+        n0: usize,
+        cost: u32,
+    ) {
+        if cuts.len() == 0 || self.kn.lemma_count() == n0 {
+            return;
+        }
+        let mut cur = Vector::<u64>::new();
+        self.kn.last_lemma(&mut cur);
+        // The choices of the lemma by their place in `lits`, the latest first.
+        let mut at = Map::<u64, u32>::new();
+        for j in cuts[0] as usize..lits.len() {
+            if !at.contains_key(&lits[j]) {
+                at.insert(lits[j], j as u32);
+            }
+        }
+        let mut ch = Vector::<u64>::new();
+        for j in 0..cur.len() {
+            if let Some(p) = at.get(&cur[j]) {
+                ch.push((*p) as u64 << 32 | j as u64);
+            }
+        }
+        if ch.len() == 0 {
+            return;
+        }
+        let first = cur.clone();
+        ch.sort();
+        // The model of the last failed check stays the search's (`model`, the instantiation's).
+        let (m0, v0) = (self.model.clone(), self.mval.clone());
+        let mut trial = Vector::<u64>::with_capacity(cur.len());
+        let mut tries: u32 = 0;
+        let mut k = ch.len();
+        while k > 0 && tries < MIN_TRIES {
+            k -= 1;
+            let lit = first[(ch[k] & 0xFFFFFFFFu64) as usize];
+            if !cur.contains(&lit) {
+                continue;
+            }
+            trial.clear();
+            for j in 0..cur.len() {
+                if cur[j] != lit {
+                    trial.push(cur[j]);
+                }
+            }
+            tries += 1;
+            let c0 = self.kn.lemma_count();
+            let lim = self.limit;
+            self.limit = lim.min(self.steps.saturating_add(cost));
+            let ok = self.lemma_with(tm, &trial, root, bits, guess);
+            self.limit = lim;
+            if ok {
+                if self.kn.lemma_count() > c0 {
+                    self.kn.last_lemma(&mut cur);
+                } else {
+                    let tmp = cur;
+                    cur = trial;
+                    trial = tmp;
+                }
+            }
+        }
+        self.model = m0;
+        self.mval = v0;
     }
 
     // Whether the SAT model fixes the case of split formula `t` at decision level 0: the order of an
@@ -1621,36 +1766,81 @@ extend<const B: usize> Solver<B> {
     // `lemma_with`, past the lemmas and the failures it keeps.
     fn lemma_found(self: &mut Self, tm: &Terms<B>, lits: &Vector<u64>, root: u64, bits: bool, guess: bool) bool {
         // The theories first: where they decide, they cost a fraction of a SAT search.
+        self.cc_big = false;
+        self.lp.big = false;
         if let Some(built) = self.kn.state(tm, lits) {
             if self.refute(tm, built.get(), guess) && self.kn.lemma(tm, built, &self.pf) {
                 return true;
             }
         }
-        let mut sub = Vector::<u64>::new();
-        if bits && Solver::<B>::has_bits(tm, lits) {
-            self.cone(tm, lits, root, &mut sub);
-            // No bits hold an exact integer (`Blaster::run`): such a literal stays out, and the others
-            // refute alone; with the goal's own literal out, no SAT search.
-            let mut q: usize = 0;
-            while q < sub.len() {
-                if self.names_exact(tm, (sub[q] >> 3) as u32) {
-                    if sub[q] == root {
-                        sub.clear();
-                        break;
+        // Past the closure's or the tableau's bound the theories decide nothing: at the last check of a
+        // model (`guess`), the literals near the goal's (`ring_refute`), one and two steps away, each set
+        // where it is new and fewer, within RING_STEPS.
+        if guess && (self.cc_big || self.lp.big) && root != NONE_LIT && self.ring_refute(tm, lits, root, guess) {
+            return true;
+        }
+        // No bits hold an exact integer at first (`Blaster::run`): such a literal stays out, and the others
+        // refute alone; with the goal's own literal out, no SAT search. Then, where that left out a literal
+        // whose exact integers the bits bound (`names_exact`), once more with those literals in.
+        for pass in 0..2u32 {
+            let mut sub = Vector::<u64>::new();
+            let mut in_sub = Vector::<bool>::new();
+            let mut bounded = false;
+            if bits && Solver::<B>::has_bits(tm, lits) {
+                self.cone(tm, lits, root, &mut in_sub);
+                for j in 0..lits.len() {
+                    if !in_sub[j] {
+                        continue;
                     }
-                    let _ = sub.swap_remove(q);
-                } else {
-                    q += 1;
+                    let t = (lits[j] >> 3) as u32;
+                    if self.names_exact(tm, t, pass == 0) {
+                        bounded = bounded || pass == 0 && !self.names_exact(tm, t, false);
+                        in_sub.set(j, false);
+                        if lits[j] == root {
+                            sub.clear();
+                            break;
+                        }
+                    } else {
+                        sub.push(lits[j]);
+                    }
                 }
             }
+            if self.bits_refute(tm, lits, &sub, &in_sub, guess, pass == 0) {
+                return true;
+            }
+            if !bounded {
+                break;
+            }
         }
-        if sub.len() != 0 && Solver::<B>::has_bits(tm, &sub) && self.kn.blast(tm, &sub) {
+        return false;
+    }
+
+    // The SAT search of `lemma_found` over literals `sub` (from `lits`), with exact integers left out
+    // (`strict`) or bounded ones in: true where it refutes them.
+    fn bits_refute(
+        self: &mut Self,
+        tm: &Terms<B>,
+        lits: &Vector<u64>,
+        sub: &Vector<u64>,
+        in_sub: &Vector<bool>,
+        guess: bool,
+        strict: bool,
+    ) bool {
+        if sub.len() != 0 && Solver::<B>::has_bits(tm, sub) && self.kn.blast(tm, sub) {
             // An attempt before a split (no `guess`) has a smaller SAT search: its literals often have a
             // model the split then removes, and a search for that model can take all the steps.
             let cap = pick(guess, SAT_STEPS, SAT_EARLY_STEPS);
             let budget = self.sat_budget(cap);
-            let r = self.sat.solve(&self.kn.bits().cnf, budget);
-            let _ = self.spend(self.sat.steps / SAT_STEP_COST);
+            self.sim_active = false;
+            let r = if self.kn.bits().simulate(&mut self.sim_val, &mut self.sim_model) {
+                self.sim_active = true;
+                self.sat.steps = 0;
+                SAT_MODEL
+            } else {
+                let res = self.sat.solve(&self.kn.bits().cnf, budget);
+                let _ = self.spend(self.sat.steps / SAT_STEP_COST);
+                res
+            };
             if r == SAT_REFUTED {
                 return self.kn.blast_lemma(&self.sat.proof);
             }
@@ -1658,6 +1848,7 @@ extend<const B: usize> Solver<B> {
                 // The goal's literals have a model; the others share none of its unknowns.
                 self.sat_model();
             }
+            self.sim_active = false;
             // A search its own cap stopped stops there again; one the steps left stopped may not.
             self.sat_cut = r == SAT_ABORT && budget < cap;
             if r != SAT_MODEL || !guess {
@@ -1667,15 +1858,17 @@ extend<const B: usize> Solver<B> {
             // disjunction (a comparison of a NaN) that the theories refute apart from the goal.
             let mut rest = Vector::<u64>::new();
             for j in 0..lits.len() {
-                if !sub.contains(&lits[j]) && !self.names_exact(tm, (lits[j] >> 3) as u32) {
+                if !in_sub[j] && !self.names_exact(tm, (lits[j] >> 3) as u32, strict) {
                     rest.push(lits[j]);
                 }
             }
             if Solver::<B>::has_bits(tm, &rest) && self.kn.blast(tm, &rest) {
-                let r2 = self.sat.solve(&self.kn.bits().cnf, self.sat_budget(cap));
-                let _ = self.spend(self.sat.steps / SAT_STEP_COST);
-                if r2 == SAT_REFUTED {
-                    return self.kn.blast_lemma(&self.sat.proof);
+                if !self.kn.bits().simulate(&mut self.sim_val, &mut self.sim_model) {
+                    let r2 = self.sat.solve(&self.kn.bits().cnf, self.sat_budget(cap));
+                    let _ = self.spend(self.sat.steps / SAT_STEP_COST);
+                    if r2 == SAT_REFUTED {
+                        return self.kn.blast_lemma(&self.sat.proof);
+                    }
                 }
             }
         }
@@ -1771,11 +1964,12 @@ extend<const B: usize> Solver<B> {
         return cap.min((self.limit + 1 - self.steps.min(self.limit)).saturating_mul(SAT_STEP_COST));
     }
 
-    // The literals of `lits` that share an unknown with `root` (the goal's first, `model_lits`; the
-    // first literal when the goal has none), directly or through other literals: the rest hold none of
-    // their unknowns, so they cannot help refute it. A union of the unknowns of each literal.
-    fn cone(self: &mut Self, tm: &Terms<B>, lits: &Vector<u64>, root: u64, out: &mut Vector<u64>) {
-        out.clear();
+    // Marks in `in_sub` the literals of `lits` that share an unknown with `root` (the goal's first,
+    // `model_lits`; the first literal when the goal has none), directly or through other literals: the
+    // rest hold none of their unknowns, so they cannot help refute it.
+    fn cone(self: &mut Self, tm: &Terms<B>, lits: &Vector<u64>, root: u64, in_sub: &mut Vector<bool>) {
+        in_sub.clear();
+        in_sub.reserve(lits.len());
         self.uf.clear();
         self.ufirst.clear();
         let mut r = 0usize;
@@ -1788,8 +1982,116 @@ extend<const B: usize> Solver<B> {
         }
         let r0 = self.find(self.ufirst[r]);
         for j in 0..lits.len() {
-            if j == r || r0 != NONE && self.find(self.ufirst[j]) == r0 {
-                out.push(lits[j]);
+            in_sub.push(j == r || r0 != NONE && self.find(self.ufirst[j]) == r0);
+        }
+    }
+
+    // Try refuting the literals of `lits` within 1 and 2 steps of `root` (sharing a term from
+    // `leaves_of`), flattening all literal leaf lists into one CSR and expanding depth 1 -> 2.
+    fn ring_refute(self: &mut Self, tm: &Terms<B>, lits: &Vector<u64>, root: u64, guess: bool) bool {
+        let n = lits.len();
+        let mut lstart = Vector::<u32>::with_capacity(n + 1);
+        let mut lpool = Vector::<u32>::new();
+        let mut near = Set::<u32>::new();
+        let mut taken = Vector::<bool>::with_capacity(n);
+        lstart.push(0);
+        for j in 0..n {
+            let s0 = lpool.len();
+            self.leaves_of(tm, (lits[j] >> 3) as u32, &mut lpool);
+            lstart.push(lpool.len() as u32);
+            let is_root = lits[j] == root;
+            if is_root {
+                for q in s0..lpool.len() {
+                    near.insert(lpool[q]);
+                }
+            }
+            taken.push(is_root);
+        }
+        let mut add = Vector::<u32>::new();
+        let mut sub = Vector::<u64>::new();
+        let mut prev: usize = 0;
+        for _depth in 0..2u32 {
+            add.clear();
+            for j in 0..n {
+                if taken[j] {
+                    continue;
+                }
+                let s0 = lstart[j] as usize;
+                let s1 = lstart[j + 1] as usize;
+                let mut hit = false;
+                for q in s0..s1 {
+                    if near.contains(&lpool[q]) {
+                        hit = true;
+                        break;
+                    }
+                }
+                if hit {
+                    taken.set(j, true);
+                    for q in s0..s1 {
+                        add.push(lpool[q]);
+                    }
+                }
+            }
+            for q in 0..add.len() {
+                near.insert(add[q]);
+            }
+            sub.clear();
+            for j in 0..n {
+                if taken[j] {
+                    sub.push(lits[j]);
+                }
+            }
+            if sub.len() != prev && sub.len() < n {
+                prev = sub.len();
+                let lim = self.limit;
+                self.limit = lim.min(self.steps.saturating_add(RING_STEPS));
+                let mut ok = false;
+                if let Some(built) = self.kn.state(tm, &sub) {
+                    ok = self.refute(tm, built.get(), guess) && self.kn.lemma(tm, built, &self.pf);
+                }
+                self.limit = lim;
+                if ok {
+                    return true;
+                }
+            }
+            if add.len() == 0 {
+                break;
+            }
+        }
+        return false;
+    }
+
+    // The terms under formula `t` an integer or a congruence relates, into `out`: past the arithmetic and
+    // the connectives, each other term, and the operands of an application but a member's base (a
+    // congruence relates applications through their operands).
+    fn leaves_of(self: &mut Self, tm: &Terms<B>, t: u32, out: &mut Vector<u32>) {
+        self.bvisit.clear();
+        self.queue.clear();
+        self.queue.push(t);
+        for _s in 0..LIN_MAX * 16 {
+            if self.queue.len() == 0 {
+                break;
+            }
+            let u = self.queue.pop().unwrap();
+            if self.bvisit.contains_key(&u) {
+                continue;
+            }
+            self.bvisit.insert(u, true);
+            let x = tm.at(u);
+            if x.op == T_INT || x.op == T_BOOL {
+                continue;
+            }
+            let arith = x.op >= T_ADD && x.op <= T_CAST || x.op >= T_LT && x.op <= T_OR || x.op == T_ORD || float_op(
+                x.op,
+            );
+            if !arith {
+                out.push(u);
+            }
+            if arith || x.op != T_SEL && x.op != T_VAR {
+                tm.operands(u, &mut self.ops);
+                for j in 0..self.ops.len() {
+                    self.queue.push(self.ops[j]);
+                }
             }
         }
     }
@@ -1878,10 +2180,11 @@ extend<const B: usize> Solver<B> {
         return x;
     }
 
-    // Whether a literal of `lits` holds an operation the bits define and the arithmetic does not
-    // (`Terms.bitty`).
-    // Whether formula `t` names an integer term of an exact type (`int`, `nat`).
-    fn names_exact(self: &mut Self, tm: &Terms<B>, t: u32) bool {
+    // Whether formula `t` names an integer term of an exact type (`int`, `nat`): any (`strict`), else one whose
+    // value has no bound the bits can hold (`Blaster::nat_of`): an unknown or a call of such a type, or an operation past the
+    // constants, fixed-width values cast to it, and their sums, differences, products, quotients and
+    // remainders.
+    fn names_exact(self: &mut Self, tm: &Terms<B>, t: u32, strict: bool) bool {
         self.bvisit.clear();
         self.queue.clear();
         self.queue.push(t);
@@ -1896,7 +2199,7 @@ extend<const B: usize> Solver<B> {
             }
             self.bvisit.insert(u, true);
             let x = tm.at(u);
-            if tm.is_int(u) && exact_w(x.w) {
+            if tm.is_int(u) && exact_w(x.w) && (strict || x.op != T_INT && x.op != T_ADD && x.op != T_SUB && x.op != T_MUL && x.op != T_NEG && x.op != T_DIV && x.op != T_REM && x.op != T_CAST) {
                 return true;
             }
             if x.op == T_CALL || x.op == T_VAR {
@@ -1910,6 +2213,8 @@ extend<const B: usize> Solver<B> {
         return true;
     }
 
+    // Whether a literal of `lits` holds an operation the bits define and the arithmetic does not
+    // (`Terms.bitty`).
     const fn has_bits(tm: &Terms<B>, lits: &Vector<u64>) bool {
         for j in 0..lits.len() {
             if tm.bitty[(lits[j] >> 3) as usize] {
@@ -1943,7 +2248,19 @@ extend<const B: usize> Solver<B> {
 
     // Whether literal `l` holds in the SAT model.
     const fn bit_of(self: &Self, l: u32) bool {
-        return l == L_TRUE || l != L_FALSE && self.sat.holds(l >> 1) == ((l & 1) == 0);
+        if l == L_TRUE {
+            return true;
+        }
+        if l == L_FALSE {
+            return false;
+        }
+        let v = (l >> 1) as usize;
+        let h = if self.sim_active {
+            self.sim_model[v]
+        } else {
+            self.sat.holds(v as u32)
+        };
+        return h == ((l & 1) == 0);
     }
 
     // Whether the theory solvers refute what branch `st` states; the proof is in `pf`, for the kernel.
@@ -2016,18 +2333,46 @@ extend<const B: usize> Solver<B> {
                     return false;
                 },
             }
+            self.opp_row_edges(tm, st);
+            if self.pend.len() != 0 {
+                switch self.cc_run(tm, st) {
+                    Some(c) => {
+                        if c {
+                            return true;
+                        }
+                    },
+                    None => {
+                        return false;
+                    },
+                }
+            }
             if self.class_row(tm, st) {
                 return true;
             }
         }
+        if st.rows.len() >= 48 {
+            let broot = self.bound_refute_st(tm, st);
+            if broot != NONE {
+                self.pf.facts.clear();
+                self.pf.trees.push(Tree { root: broot, ha: NONE, hb: NONE, upto: 0 });
+                self.pf.end = X_LA;
+                self.pf.p = (self.pf.trees.len() - 1) as u32;
+                return true;
+            }
+        }
         let mut tests: u32 = 0;
+        let mut is_eq = Vector::<bool>::new();
+        let mut has_is_eq = false;
         for _round in 0..ROUNDS_MAX {
             if self.cc_on && !self.eq_rows(tm) {
                 return false;
             }
             self.rows_of(tm, st, NONE, NONE);
             let upto = self.pf.facts.len() as u32;
-            let (mut r, mut root) = self.bb(tm, false);
+            // From the last integer model: the rows it held hold again, and only the others take pivots. Not
+            // over products of atoms: `fix` splits at the model's values of their operands, and the old
+            // model's lead branch and bound far from the point near 0 a cold start finds.
+            let (mut r, mut root) = self.bb(tm, self.warm.len() != 0 && !self.pool_products(tm));
             // A number past B bits stops the simplex: the rows of small numbers alone may conflict still
             // (`x <= 1`, `1 <= x`, `x <= 0` beside a row of 2^200), first those below the size whose
             // products fit B bits, then those below a quarter of B bits.
@@ -2039,6 +2384,11 @@ extend<const B: usize> Solver<B> {
                 }
             }
             if r == L_ABORT {
+                // Operands with one linear form (`a + (b - 1)` and `(a + b) - 1`) need no simplex model:
+                // merge them before giving up so congruence closure can still refute the branch.
+                if self.same_form_refute(tm, st) {
+                    return true;
+                }
                 self.gave_up = self.gave_up || Solver::<B>::stops_on_ovf(tm) && self.lp.ovf;
                 return false;
             }
@@ -2049,24 +2399,90 @@ extend<const B: usize> Solver<B> {
                 return true;
             }
             self.keep_model();
+            self.wit = true;
             // An integer model: try the equalities it suggests between the operands of applications.
-            if !self.cc_on && !self.cc_build(tm, st) {
-                return false;
+            if !self.cc_on {
+                if !self.cc_build(tm, st) {
+                    return false;
+                }
+                self.opp_row_edges(tm, st);
             }
             // The congruences the build found merge too.
             let mut merged = self.pend.len() != 0;
             let mut cands = Vector::<u64>::new();
             let mut sure = Vector::<bool>::new();
-            if !self.suggest(tm, &mut cands, &mut sure) {
+            if !self.suggest(tm, st, true, &mut cands, &mut sure) {
                 return false;
             }
-            // The pairs of one linear form first: the model's guesses only when those merge nothing.
-            for pass in 0..2u32 {
-                if pass == 1 && (merged || !guess) {
+            // The pairs of one linear form first, then those implied by equalities alone (tiny tableau),
+            // and only when neither merges anything, the model's guesses against the full tableau.
+            for pass in 0..3u32 {
+                if pass >= 1 && (merged || !guess) {
                     break;
+                }
+                // Values that agree with all the equalities they suggest: no test of these refutes.
+                if pass == 1 {
+                    let mut open = false;
+                    for k in 0..cands.len() {
+                        open = open || !sure[k] && !self.tested.contains_key(&cands[k]);
+                    }
+                    if open && self.wit && self.agreed(tm, st) {
+                        break;
+                    }
+                    if open && !has_is_eq && st.rows.len() + self.eqf.len() * 2 >= 8 {
+                        Solver::<B>::eq_row_mask(st, &mut is_eq);
+                        has_is_eq = true;
+                    }
+                    if !open || !has_is_eq {
+                        continue;
+                    }
+                    let mut eq_tests: u32 = 0;
+                    let mut eq_seen = Set::<u64>::new();
+                    for k in 0..cands.len() {
+                        if sure[k] || self.tested.contains_key(&cands[k]) {
+                            continue;
+                        }
+                        if eq_tests >= TESTS_MAX {
+                            break;
+                        }
+                        if eq_seen.contains(&cands[k]) {
+                            continue;
+                        }
+                        eq_seen.insert(cands[k]);
+                        let u = (cands[k] >> 32) as u32;
+                        let v = cands[k] as u32;
+                        if self.rep[u as usize] == self.rep[v as usize] {
+                            self.tested.insert(cands[k], true);
+                            continue;
+                        }
+                        let a = self.cc_term[u as usize];
+                        let b = self.cc_term[v as usize];
+                        eq_tests += 1;
+                        let t1 = self.implied_eq(tm, st, &is_eq, a, b);
+                        if t1 == NONE {
+                            continue;
+                        }
+                        let t2 = self.implied_eq(tm, st, &is_eq, b, a);
+                        if t2 == NONE {
+                            continue;
+                        }
+                        self.tested.insert(cands[k], true);
+                        self.pend.push(Edge { u: u, v: v, p: t1, q: t2, kind: E_ARITH });
+                        merged = true;
+                    }
+                    continue;
                 }
                 for k in 0..cands.len() {
                     if sure[k] != (pass == 0) || self.tested.contains_key(&cands[k]) {
+                        continue;
+                    }
+                    let u = (cands[k] >> 32) as u32;
+                    let v = cands[k] as u32;
+                    let a = self.cc_term[u as usize];
+                    let b = self.cc_term[v as usize];
+                    // An integer model of the rows where the two differ (`wit`): one of the two tests fails.
+                    if pass != 0 && self.wit && self.parted(tm, a, b) {
+                        self.tested.insert(cands[k], true);
                         continue;
                     }
                     if tests >= TESTS_MAX {
@@ -2074,18 +2490,22 @@ extend<const B: usize> Solver<B> {
                     }
                     tests += 1;
                     self.tested.insert(cands[k], true);
-                    let u = (cands[k] >> 32) as u32;
-                    let v = cands[k] as u32;
                     if self.rep[u as usize] == self.rep[v as usize] {
                         continue;
                     }
-                    let a = self.cc_term[u as usize];
-                    let b = self.cc_term[v as usize];
-                    let t1 = self.implied(tm, st, a, b);
+                    let t1 = if pass == 0 {
+                        self.implied_same(tm, a, b)
+                    } else {
+                        self.implied(tm, st, a, b)
+                    };
                     if t1 == NONE {
                         continue;
                     }
-                    let t2 = self.implied(tm, st, b, a);
+                    let t2 = if pass == 0 {
+                        self.implied_same(tm, b, a)
+                    } else {
+                        self.implied(tm, st, b, a)
+                    };
                     if t2 == NONE {
                         continue;
                     }
@@ -2198,13 +2618,66 @@ extend<const B: usize> Solver<B> {
         return false;
     }
 
-    // The tree that refutes the rows with the hypothesis `a < b`, NONE when there is none.
-    fn implied(self: &mut Self, tm: &Terms<B>, st: &Stated<B>, a: u32, b: u32) u32 {
-        self.rows_of(tm, st, a, b);
+    // Merge operand pairs that share one linear form without a simplex model, and check whether
+    // congruence closure or `class_row` refutes the branch (`L_ABORT` fallback).
+    fn same_form_refute(self: &mut Self, tm: &Terms<B>, st: &Stated<B>) bool {
+        if !self.cc_on && !self.cc_build(tm, st) {
+            return false;
+        }
+        let mut cands = Vector::<u64>::new();
+        let mut sure = Vector::<bool>::new();
+        if !self.suggest(tm, st, false, &mut cands, &mut sure) {
+            return false;
+        }
+        let mut sm = false;
+        for k in 0..cands.len() {
+            if !sure[k] || self.tested.contains_key(&cands[k]) {
+                continue;
+            }
+            let u = (cands[k] >> 32) as u32;
+            let v = cands[k] as u32;
+            self.tested.insert(cands[k], true);
+            if self.rep[u as usize] == self.rep[v as usize] {
+                continue;
+            }
+            let a = self.cc_term[u as usize];
+            let b = self.cc_term[v as usize];
+            let t1 = self.implied_same(tm, a, b);
+            if t1 == NONE {
+                continue;
+            }
+            let t2 = self.implied_same(tm, b, a);
+            if t2 == NONE {
+                continue;
+            }
+            self.pend.push(Edge { u: u, v: v, p: t1, q: t2, kind: E_ARITH });
+            sm = true;
+        }
+        if !sm {
+            return false;
+        }
+        switch self.cc_run(tm, st) {
+            Some(c) => {
+                if c {
+                    return true;
+                }
+            },
+            None => {
+                return false;
+            },
+        }
+        return self.class_row(tm, st);
+    }
+
+    fn implied_same(self: &mut Self, tm: &Terms<B>, a: u32, b: u32) u32 {
+        self.lrows.clear();
+        self.lpool.clear();
+        self.push_diff_lrow(tm, a, b, Num::<B>::one(), RowRef { i: NONE, kind: RW_HYP });
+        if self.lrows.len() != 1 || self.lrows[0].len != 0 || !(Num::<B>::zero() < self.lrows[0].k) {
+            return NONE;
+        }
         let upto = self.pf.facts.len() as u32;
-        // From the rows' model (`refute`): only the hypothesis's row is new. The model of a refutation's
-        // own rows starts as near 0 as it can: the equalities it suggests (`suggest`) come from it.
-        let (r, root) = self.bb(tm, true);
+        let (r, root) = self.bb(tm, false);
         if r != L_CONFLICT {
             return NONE;
         }
@@ -2212,8 +2685,188 @@ extend<const B: usize> Solver<B> {
         return (self.pf.trees.len() - 1) as u32;
     }
 
-    // The simplex rows: the branch's, two per equality fact of `eqf`, and the hypothesis `ha < hb`
-    // when `ha` is not NONE; each divided by the gcd of its coefficients.
+    // The tree that refutes the rows with the hypothesis `a < b`, NONE when there is none (`wit`: whether
+    // the search ended at a model).
+    fn implied(self: &mut Self, tm: &Terms<B>, st: &Stated<B>, a: u32, b: u32) u32 {
+        self.rows_of(tm, st, a, b);
+        self.keep_linked(tm);
+        let upto = self.pf.facts.len() as u32;
+        // From the rows' model (`refute`): only the hypothesis's row is new. The model of a refutation's
+        // own rows starts as near 0 as it can: the equalities it suggests (`suggest`) come from it.
+        let (r, root) = self.bb(tm, true);
+        self.wit = r == L_FEAS;
+        if r != L_CONFLICT {
+            return NONE;
+        }
+        self.pf.trees.push(Tree { root: root, ha: a, hb: b, upto: upto });
+        return (self.pf.trees.len() - 1) as u32;
+    }
+
+    // Whether rows `i` and `j` of `st` are negations of one another (together forming a linear equality).
+    fn row_eq_opp(st: &Stated<B>, i: usize, j: usize) bool {
+        let x = st.rows[i];
+        let y = st.rows[j];
+        if x.len != y.len || x.len == 0 || !opposite(x.k, y.k) {
+            return false;
+        }
+        for q in 0..x.len {
+            let a = st.pool[(x.start + q) as usize];
+            let b = st.pool[(y.start + q) as usize];
+            if a.atom != b.atom || !opposite(a.c, b.c) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    // Marks each row of `st` that has an opposite partner (so the pair states a linear equality).
+    fn eq_row_mask(st: &Stated<B>, out: &mut Vector<bool>) {
+        let n = st.rows.len();
+        out.clear();
+        out.resize_default(n);
+        let mut i: usize = 0;
+        while i + 1 < n {
+            if Solver::<B>::row_eq_opp(st, i, i + 1) {
+                out.set(i, true);
+                out.set(i + 1, true);
+                i += 2;
+            } else {
+                i += 1;
+            }
+        }
+        let mut head = Map::<u64, u32>::new();
+        let mut prev = Vector::<u32>::with_capacity(n);
+        for r in 0..n {
+            prev.push(NONE);
+        }
+        for r in 0..n {
+            if out[r] || st.rows[r].len == 0 {
+                continue;
+            }
+            let x = st.rows[r];
+            let mut h: u64 = hmix(0x9E3779B97F4A7C15, x.len);
+            for q in 0..x.len {
+                h = hmix(h, st.pool[(x.start + q) as usize].atom);
+            }
+            let mut hprev = NONE;
+            if let Some(p) = head.get(&h) {
+                hprev = *p;
+                let mut cur = hprev;
+                for _s in 0..n {
+                    if cur == NONE {
+                        break;
+                    }
+                    if Solver::<B>::row_eq_opp(st, cur as usize, r) {
+                        out.set(cur as usize, true);
+                        out.set(r, true);
+                        break;
+                    }
+                    cur = prev[cur as usize];
+                }
+            }
+            if !out[r] {
+                prev.set(r, hprev);
+                head.insert(h, r as u32);
+            }
+        }
+    }
+
+    // Load the branch's rows (filtered by `mask` when non-empty), `eqf` equalities, and `crows` cuts
+    // into `lrows`/`lpool`, optionally running `eliminate` and `nla_rows` (`full`).
+    fn load_rows(self: &mut Self, tm: &Terms<B>, st: &Stated<B>, mask: []bool, full: bool) {
+        self.lrows.clear();
+        self.lpool.clear();
+        let filt = mask.len() != 0;
+        for r in 0..st.rows.len() {
+            if filt && !mask[r] {
+                continue;
+            }
+            let x = st.rows[r];
+            // Half of a stated equality of two atoms of one class: the class's own rows (`eq_rows`)
+            // state it, and a second copy only widens the tableau.
+            if self.cc_on && x.len == 2 && x.k.is_zero() && self.same_class(
+                &st.pool[x.start as usize],
+                &st.pool[x.start as usize + 1],
+            ) {
+                continue;
+            }
+            self.lin.clear();
+            for j in x.start..x.start + x.len {
+                self.lin.push(st.pool[j as usize]);
+            }
+            self.push_lrow(x.k, RowRef { i: r as u32, kind: RW_IN });
+        }
+        for j in 0..self.eqf.len() {
+            let f = self.pf.facts[self.eqf[j] as usize];
+            for d in 0..2 {
+                let (p, q) = pick(d == 0, (f.a, f.b), (f.b, f.a));
+                self.push_diff_lrow(
+                    tm,
+                    p,
+                    q,
+                    Num::<B>::zero(),
+                    RowRef { i: self.eqf[j], kind: pick(d == 0, RW_EQ_LE, RW_EQ_GE) },
+                );
+            }
+        }
+        // The cuts of the equalities among these rows, made once for each set of equality facts.
+        if full && self.cut_for != self.eqf.len() as u32 {
+            self.eliminate();
+            self.cut_for = self.eqf.len() as u32;
+        }
+        for j in 0..self.crows.len() {
+            let x = self.crows[j];
+            let start = self.lpool.len() as u32;
+            for q in x.start..x.start + x.len {
+                self.lpool.push(self.cpool[q as usize]);
+            }
+            self.lrows.push(LRow::<B> { k: x.k, start: start, len: x.len, r: x.r });
+        }
+        if full && self.nla_on {
+            self.nla_rows(tm, st);
+        }
+    }
+
+    // Like `implied`, but loads only the equality rows of `st`, `eqf`, and `crows`.
+    fn implied_eq(self: &mut Self, tm: &Terms<B>, st: &Stated<B>, is_eq: &Vector<bool>, a: u32, b: u32) u32 {
+        self.load_rows(tm, st, is_eq.as_slice(), false);
+        let n_before = self.lrows.len();
+        self.push_diff_lrow(tm, a, b, Num::<B>::one(), RowRef { i: NONE, kind: RW_HYP });
+        if self.lrows.len() == n_before {
+            return NONE;
+        }
+        self.keep_linked(tm);
+        if self.lrows.len() <= 1 && (self.lrows.len() == 0 || self.lrows[0].len != 0) {
+            return NONE;
+        }
+        let full_rows = st.rows.len() + self.eqf.len() * 2;
+        if self.lrows.len() > 32 || self.lrows.len() * 2 >= full_rows {
+            return NONE;
+        }
+        self.wit = false;
+        let upto = self.pf.facts.len() as u32;
+        if !self.lp.load(tm, &self.lrows, &self.lpool, &self.warm, true) {
+            return NONE;
+        }
+        if !self.spend(1) {
+            return NONE;
+        }
+        let cost = 1 + (self.lp.nr * self.lp.nv / PIVOT_CELLS) as u32;
+        let room = ((self.limit + 1 - self.steps.min(self.limit)) / cost + 1).min(32);
+        let p0 = self.lp.pivots;
+        let r = self.lp.check(room);
+        let _ = self.spend((self.lp.pivots - p0).saturating_mul(cost));
+        if r != L_CONFLICT {
+            return NONE;
+        }
+        let root = self.new_node();
+        if !self.leaf(root) {
+            return NONE;
+        }
+        self.pf.trees.push(Tree { root: root, ha: a, hb: b, upto: upto });
+        return (self.pf.trees.len() - 1) as u32;
+    }
+
     // Whether `p + q` is `a - b` (or `b - a`) for two atoms `a` and `b` the closure merged.
     fn same_class(self: &Self, p: &LinTerm<B>, q: &LinTerm<B>) bool {
         if !opposite(p.c, q.c) || !(p.c == Num::<B>::one() || q.c == Num::<B>::one()) {
@@ -2240,54 +2893,11 @@ extend<const B: usize> Solver<B> {
         }
     }
 
+    // The simplex rows: the branch's, two per equality fact of `eqf`, and the hypothesis `ha < hb`
+    // when `ha` is not NONE; each divided by the gcd of its coefficients.
     fn rows_of(self: &mut Self, tm: &Terms<B>, st: &Stated<B>, ha: u32, hb: u32) {
-        self.lrows.clear();
-        self.lpool.clear();
-        for r in 0..st.rows.len() {
-            let x = st.rows[r];
-            // Half of a stated equality of two atoms of one class: the class's own rows (`eq_rows`)
-            // state it, and a second copy only widens the tableau.
-            if self.cc_on && x.len == 2 && x.k.is_zero() && self.same_class(
-                &st.pool[x.start as usize],
-                &st.pool[x.start as usize + 1],
-            ) {
-                continue;
-            }
-            self.lin.clear();
-            for j in x.start..x.start + x.len {
-                self.lin.push(st.pool[j as usize]);
-            }
-            self.push_lrow(x.k, RowRef { i: r as u32, kind: RW_IN });
-        }
-        for j in 0..self.eqf.len() {
-            let f = self.pf.facts[self.eqf[j] as usize];
-            for d in 0..2 {
-                let (a, b) = pick(d == 0, (f.a, f.b), (f.b, f.a));
-                self.push_diff_lrow(
-                    tm,
-                    a,
-                    b,
-                    Num::<B>::zero(),
-                    RowRef { i: self.eqf[j], kind: pick(d == 0, RW_EQ_LE, RW_EQ_GE) },
-                );
-            }
-        }
-        // The cuts of the equalities among these rows, made once for each set of equality facts.
-        if self.cut_for != self.eqf.len() as u32 {
-            self.eliminate();
-            self.cut_for = self.eqf.len() as u32;
-        }
-        for j in 0..self.crows.len() {
-            let x = self.crows[j];
-            let start = self.lpool.len() as u32;
-            for q in x.start..x.start + x.len {
-                self.lpool.push(self.cpool[q as usize]);
-            }
-            self.lrows.push(LRow::<B> { k: x.k, start: start, len: x.len, r: x.r });
-        }
-        if self.nla_on {
-            self.nla_rows(tm, st);
-        }
+        let empty: [bool; 0] = [];
+        self.load_rows(tm, st, empty, true);
         if ha != NONE {
             self.push_diff_lrow(tm, ha, hb, Num::<B>::one(), RowRef { i: NONE, kind: RW_HYP });
         }
@@ -2638,6 +3248,17 @@ extend<const B: usize> Solver<B> {
     }
 
     // Whether the simplex rows name a product of two atoms.
+    // Whether the rows' terms (`lpool`) have a product of two atoms that are not constants.
+    const fn pool_products(self: &Self, tm: &Terms<B>) bool {
+        for j in 0..self.lpool.len() {
+            let x = tm.at(self.lpool[j].atom);
+            if x.op == T_MUL && tm.at(x.a).op != T_INT && tm.at(x.b).op != T_INT {
+                return true;
+            }
+        }
+        return false;
+    }
+
     const fn has_products(self: &Self, tm: &Terms<B>) bool {
         for a in 0..self.lp.na {
             let x = tm.at(self.lp.atom[a]);
@@ -2939,6 +3560,65 @@ extend<const B: usize> Solver<B> {
             self.lpool.push(self.lin[j]);
         }
         self.lrows.push(LRow::<B> { k: k, start: start, len: n as u32, r: r });
+    }
+
+    // The rows linked to the hypothesis of `implied` (the last row): those that share an atom with it,
+    // directly or through other rows, a product linking its operands' atoms (`fix`). The round's model
+    // satisfies the others apart from these, so they take no part in a refutation of the hypothesis.
+    fn keep_linked(self: &mut Self, tm: &Terms<B>) {
+        let n = self.lrows.len();
+        if n == 0 || self.lrows[n - 1].r.kind != RW_HYP {
+            return;
+        }
+        if self.lrows[n - 1].len == 0 {
+            if Num::<B>::zero() < self.lrows[n - 1].k {
+                self.lrows.set(0, self.lrows[n - 1]);
+                self.lrows.truncate(1);
+            }
+            return;
+        }
+        // Each row's first atom, joined with its other atoms and a product's operands' atoms.
+        self.kuf.reset(0);
+        self.kl_first.clear();
+        self.kl_first.reserve(n);
+        for i in 0..n {
+            let x = self.lrows[i];
+            let mut f = NONE;
+            for j in x.start..x.start + x.len {
+                let a = self.lpool[j as usize].atom;
+                let k = self.kuf.node(a);
+                if f == NONE {
+                    f = k;
+                }
+                self.kuf.join(f, k);
+                let y = tm.at(a);
+                if y.op == T_MUL && tm.at(y.a).op != T_INT && tm.at(y.b).op != T_INT {
+                    for o in [y.a, y.b] {
+                        self.lin.clear();
+                        let mut c = Num::<B>::zero();
+                        if !lin_form(tm, o, Num::<B>::one(), &mut c, &mut self.lin, &mut self.stack) {
+                            return;
+                        }
+                        for q in 0..self.lin.len() {
+                            let at = self.lin[q].atom;
+                            let m = self.kuf.node(at);
+                            self.kuf.join(f, m);
+                        }
+                    }
+                }
+            }
+            self.kl_first.push(f);
+        }
+        let h = self.kuf.find(self.kl_first[n - 1]);
+        let mut w: usize = 0;
+        for i in 0..n {
+            let fi = self.kl_first[i];
+            if fi != NONE && self.kuf.find(fi) == h {
+                self.lrows.set(w, self.lrows[i]);
+                w += 1;
+            }
+        }
+        self.lrows.truncate(w);
     }
 
     // Drop the simplex rows that hold a number of at least 2^`shift` in magnitude; whether some rows go
@@ -3558,6 +4238,221 @@ extend<const B: usize> Solver<B> {
         return Some(s);
     }
 
+    // Whether the simplex's values (`wit`) and the closure agree once every two integer classes of one value
+    // join, with the joins of congruence that follow: no class then holds two values or two constants, the
+    // two sides of a disequality of the branch or opposite literals, and no join reaches a class whose terms
+    // the member and element reads fold (`sel_merges`). The literals then have a model of both theories, so
+    // no equality the values suggest refutes them. False past a bound.
+    fn agreed(self: &mut Self, tm: &Terms<B>, st: &Stated<B>) bool {
+        let n = self.cc_term.len();
+        // Each class's value (where `ag_has`), its size, and whether no join may reach it (`ag_held`).
+        self.ag_has.assign_fill(n, false);
+        self.ag_held.assign_fill(n, false);
+        self.ag_val.assign_fill(n, Num::<B>::zero());
+        self.ag_size.assign_fill(n, 1);
+        self.jroot.clear();
+        self.jroot.reserve(n);
+        for i in 0..n {
+            self.jroot.push(i as u32);
+        }
+        let mut ok = self.spend(n as u32);
+        for i in 0..n {
+            if !ok {
+                break;
+            }
+            let t = self.cc_term[i];
+            let x = tm.at(t);
+            let r = self.rep[i] as usize;
+            let v = if x.op == T_BOOL || x.op == T_INT {
+                Some(x.k)
+            } else if tm.is_int(t) {
+                self.model_value(tm, t)
+            } else {
+                Option::<Num<B>>::None
+            };
+            if let Some(v) = v {
+                ok = !self.ag_has[r] || self.ag_val[r] == v;
+                self.ag_has.set(r, true);
+                self.ag_val.set(r, v);
+            }
+            if x.op == T_AGG || x.op == T_UPD || seq_term(tm, t, SEQ_VIEWA) {
+                self.ag_held.set(r, true);
+            }
+            let base = if seq_term(tm, t, SEQ_LEN) || seq_term(tm, t, SEQ_AT) {
+                tm.args[x.a as usize]
+            } else if x.op == T_SEL {
+                x.a
+            } else {
+                NONE
+            };
+            if base != NONE {
+                if let Some(b) = self.cc_ix.get(&base) {
+                    self.ag_held.set(self.rep[(*b) as usize] as usize, true);
+                }
+            }
+        }
+        // Every two integer classes of one value (bucket-chained to handle hash collisions safely).
+        self.ag_byv.clear_keeping(512);
+        self.ag_next.assign_fill(n, NONE);
+        for i in 0..n {
+            if !ok {
+                break;
+            }
+            if self.rep[i] as usize != i || !self.ag_has[i] || !tm.is_int(self.cc_term[i]) {
+                continue;
+            }
+            let mut h: u64 = 0;
+            for q in 0..B / 64 {
+                h = hmix(h, self.ag_val[i].limb(q));
+            }
+            let mut head = NONE;
+            let mut found = false;
+            if let Some(f0) = self.ag_byv.get(&h) {
+                head = *f0;
+                let mut cur = head;
+                for _s in 0..n {
+                    if cur == NONE {
+                        break;
+                    }
+                    if self.ag_val[cur as usize] == self.ag_val[i] {
+                        ok = self.join(cur, i as u32);
+                        found = true;
+                        break;
+                    }
+                    cur = self.ag_next[cur as usize];
+                }
+            }
+            if !found {
+                self.ag_next.set(i, head);
+                self.ag_byv.insert(h, i as u32);
+            }
+        }
+        // The joins of congruence, to a fixed point.
+        for _round in 0..n + 1 {
+            if !ok || !self.spend((n / 2) as u32) {
+                ok = false;
+                break;
+            }
+            self.ag_sig.clear_keeping(512);
+            self.ag_next.assign_fill(n, NONE);
+            let mut joined = false;
+            for i in 0..n {
+                if !ok {
+                    break;
+                }
+                if self.ostart[i] == self.ostart[i + 1] {
+                    continue;
+                }
+                let h = self.sig_of(tm, i as u32);
+                let mut head = NONE;
+                let mut matched = false;
+                if let Some(j0) = self.ag_sig.get(&h) {
+                    head = *j0;
+                    let mut cur = head;
+                    for _s in 0..n {
+                        if cur == NONE {
+                            break;
+                        }
+                        if self.congruent(tm, i as u32, cur) {
+                            matched = true;
+                            let ci = self.cls(i as u32);
+                            let cj = self.cls(cur);
+                            if ci != cj {
+                                ok = self.join(ci, cj);
+                                joined = true;
+                            }
+                            break;
+                        }
+                        cur = self.ag_next[cur as usize];
+                    }
+                }
+                if !matched {
+                    self.ag_next.set(i, head);
+                    self.ag_sig.insert(h, i as u32);
+                }
+            }
+            if !joined {
+                break;
+            }
+        }
+        // The disequalities and the literals of the branch (`conflict_st`).
+        for j in 0..st.neqs.len() {
+            if !ok {
+                break;
+            }
+            let e = st.neqs[j];
+            ok = self.cls(*self.cc_ix.get(&((e >> 32) as u32)).unwrap()) != self.cls(
+                *self.cc_ix.get(&(e as u32)).unwrap(),
+            );
+        }
+        if ok && st.lits.len() != 0 {
+            const MULTI: u32 = NONE - 1;
+            self.ag_pos.assign_fill(n, NONE);
+            self.ag_neg.assign_fill(n, NONE);
+            for i in 0..st.lits.len() {
+                let l = st.lits[i];
+                let u = *self.cc_ix.get(&((l >> 1) as u32)).unwrap();
+                let c = self.cls(u) as usize;
+                if (l & 1) != 0 {
+                    let other = self.ag_neg[c];
+                    if other != NONE && other != u {
+                        ok = false;
+                        break;
+                    }
+                    if self.ag_pos[c] == NONE {
+                        self.ag_pos.set(c, u);
+                    } else if self.ag_pos[c] != u {
+                        self.ag_pos.set(c, MULTI);
+                    }
+                } else {
+                    let other = self.ag_pos[c];
+                    if other != NONE && other != u {
+                        ok = false;
+                        break;
+                    }
+                    if self.ag_neg[c] == NONE {
+                        self.ag_neg.set(c, u);
+                    } else if self.ag_neg[c] != u {
+                        self.ag_neg.set(c, MULTI);
+                    }
+                }
+            }
+        }
+        self.jroot.clear();
+        return ok;
+    }
+
+    // `agreed`'s join of the classes of closure terms `a` and `b`: false where they hold two values or a
+    // class no join may reach.
+    const fn join(self: &mut Self, a: u32, b: u32) bool {
+        let (ra, rb) = (self.cls(a) as usize, self.cls(b) as usize);
+        if ra == rb {
+            return true;
+        }
+        if self.ag_held[ra] || self.ag_held[rb] || self.ag_has[ra] && self.ag_has[rb] && self.ag_val[ra] != self.ag_val[rb] {
+            return false;
+        }
+        let (small, big) = if self.ag_size[ra] < self.ag_size[rb] {
+            (ra, rb)
+        } else {
+            (rb, ra)
+        };
+        self.jroot.set(small, big as u32);
+        self.ag_size.set(big, self.ag_size[big] + self.ag_size[small]);
+        if self.ag_has[small] && !self.ag_has[big] {
+            self.ag_has.set(big, true);
+            self.ag_val.set(big, self.ag_val[small]);
+        }
+        return true;
+    }
+
+    // Whether the simplex's values give terms `a` and `b` two values.
+    fn parted(self: &mut Self, tm: &Terms<B>, a: u32, b: u32) bool {
+        let va = self.model_value(tm, a);
+        let vb = self.model_value(tm, b);
+        return va.is_some() && vb.is_some() && va.unwrap() != vb.unwrap();
+    }
+
     // The value of integer term `t` in the simplex's model, None when an atom of it has none.
     fn model_value(self: &mut Self, tm: &Terms<B>, t: u32) Option<Num<B>> {
         self.lin.clear();
@@ -3667,19 +4562,22 @@ extend<const B: usize> Solver<B> {
                 }
             }
             if q != self.cc_term.len() || self.cc_term.len() > CC_MAX {
+                self.cc_big = true;
                 self.cc_valid = false;
                 return false;
             }
         }
         let n = self.cc_term.len();
         self.ostart.push(self.olist.len() as u32);
+        // Half a step per term for the classes below, half per new term for its registration. A build the
+        // steps stop leaves the users below unbuilt: the next one starts over.
+        if !self.spend(((n + n - n0) / 2) as u32) {
+            self.cc_valid = false;
+            return false;
+        }
         self.cc_roots.clear();
         self.cc_roots.extend_copy(&self.queue);
         self.cc_valid = true;
-        // Half a step per term for the classes below, half per new term for its registration.
-        if !self.spend(((n + n - n0) / 2) as u32) {
-            return false;
-        }
         self.rep.clear();
         self.next.clear();
         self.size.clear();
@@ -3753,7 +4651,7 @@ extend<const B: usize> Solver<B> {
             x.w as u64 << 1 | x.sg as u64
         };
         let mut h = hmix(0x9E3779B97F4A7C15u64, x.op as u64 << 24 | ty);
-        if x.op == T_INT || x.op == T_BOOL || x.op == T_SHL || x.op == T_SHR || x.op == T_CALL || x.op == T_AGG || x.op == T_VIEW || x.op == T_DOWN || x.op >= T_FADD {
+        if has_k(x.op) {
             h = hmix(h, x.k.limb(0));
             if x.op == T_INT || x.op == T_CALL || x.op == T_AGG {
                 h = hmix(h, x.k.limb(1));
@@ -3765,14 +4663,27 @@ extend<const B: usize> Solver<B> {
         let n = self.ostart[u as usize + 1] - s;
         h = hmix(h, n);
         if n == 2 && commutes(x.op) {
-            let p = self.rep[self.olist[s as usize] as usize];
-            let q = self.rep[self.olist[s as usize + 1] as usize];
+            let p = self.cls(self.olist[s as usize]);
+            let q = self.cls(self.olist[s as usize + 1]);
             return hmix(hmix(h, p.min(q)), p.max(q));
         }
         for j in s..s + n {
-            h = hmix(h, self.rep[self.olist[j as usize] as usize]);
+            h = hmix(h, self.cls(self.olist[j as usize]));
         }
         return h;
+    }
+
+    // The class of closure term `o`: its representative, or within `agreed` the root of its joins.
+    const fn cls(self: &Self, o: u32) u32 {
+        let mut c = self.rep[o as usize];
+        for _k in 0..self.jroot.len() {
+            let p = self.jroot[c as usize];
+            if p == c {
+                break;
+            }
+            c = p;
+        }
+        return c;
     }
 
     // Whether applications `u` and `v` are one operation over operands of the same classes.
@@ -3794,7 +4705,7 @@ extend<const B: usize> Solver<B> {
         for j in 0..nu {
             let a = self.olist[(self.ostart[u as usize] + j) as usize];
             let b = self.olist[(self.ostart[v as usize] + pick(swap, nu - 1 - j, j)) as usize];
-            if self.rep[a as usize] != self.rep[b as usize] {
+            if self.cls(a) != self.cls(b) {
                 return false;
             }
         }
@@ -3825,6 +4736,313 @@ extend<const B: usize> Solver<B> {
             let u = *self.cc_ix.get(&t).unwrap();
             self.pend.push(Edge { u: u, v: c, p: j as u32, q: NONE, kind: E_LIT });
         }
+    }
+
+    // One-leaf tree proving `!(a < b)` from branch row `r` (`b - a <= 0`).
+    fn opp_row_tree(self: &mut Self, a: u32, b: u32, r: u32) u32 {
+        let one = Num::<B>::one();
+        let ms = self.pf.mults.len() as u32;
+        self.pf.mults.push(Mult::<B> { m: one, r: RowRef { i: r, kind: RW_IN } });
+        self.pf.mults.push(Mult::<B> { m: one, r: RowRef { i: NONE, kind: RW_HYP } });
+        let nd = self.pf.nodes.len() as u32;
+        self.pf.nodes.push(
+            TreeNode::<B> { v: Num::<B>::zero(), atom: NONE, left: NONE, right: NONE, ms: ms, mn: 2, kind: N_LEAF },
+        );
+        self.pf.trees.push(Tree { root: nd, ha: a, hb: b, upto: 0 });
+        return (self.pf.trees.len() - 1) as u32;
+    }
+
+    // Whether closure term `u` is an operand of an application outside linear/product arithmetic
+    // (where congruence closure needs `a == b` that simplex already has from `a <= b && b <= a`).
+    const fn has_cc_user(self: &Self, tm: &Terms<B>, u: u32) bool {
+        for j in self.ustart[u as usize]..self.ustart[u as usize + 1] {
+            let op = tm.ref_at(self.cc_term[self.ulist[j as usize] as usize]).op;
+            if op == T_CALL || op == T_SEL || op == T_UPD || op == T_AGG || op == T_LOAD || op == T_REF {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    // Opposite unit two-atom rows `a - b <= 0` and `b - a <= 0` (such as a loop exit `i <= n && n <= i`):
+    // merge `a` and `b` in the closure directly when both feed non-arithmetic applications, without
+    // waiting for simplex or `suggest`.
+    fn opp_row_edges(self: &mut Self, tm: &Terms<B>, st: &Stated<B>) {
+        let one = Num::<B>::one();
+        let neg1 = wide::<B>(-1);
+        let mut seen = Map::<u64, u32>::new();
+        for r in 0..st.rows.len() {
+            let x = st.rows[r];
+            if x.len != 2 || !x.k.is_zero() {
+                continue;
+            }
+            let t0 = st.pool[x.start as usize];
+            let t1 = st.pool[(x.start + 1) as usize];
+            let (pos, neg) = if t0.c == one && t1.c == neg1 {
+                (t0.atom, t1.atom)
+            } else if t0.c == neg1 && t1.c == one {
+                (t1.atom, t0.atom)
+            } else {
+                continue;
+            };
+            if !tm.is_int(pos) || !tm.is_int(neg) {
+                continue;
+            }
+            let u = switch self.cc_ix.get(&pos) {
+                Some(v) => *v,
+                None => {
+                    continue;
+                },
+            };
+            let v = switch self.cc_ix.get(&neg) {
+                Some(w) => *w,
+                None => {
+                    continue;
+                },
+            };
+            if self.rep[u as usize] == self.rep[v as usize] || !self.has_cc_user(tm, u) || !self.has_cc_user(tm, v) {
+                continue;
+            }
+            if let Some(ro) = seen.get(&pair(neg, pos)) {
+                let t_ab = self.opp_row_tree(pos, neg, *ro);
+                let t_ba = self.opp_row_tree(neg, pos, r as u32);
+                self.pend.push(Edge { u: u, v: v, p: t_ab, q: t_ba, kind: E_ARITH });
+            } else {
+                seen.insert(pair(pos, neg), r as u32);
+            }
+        }
+    }
+
+    // Fast unit-difference bound propagation over 1- and 2-atom unit rows of `st.rows` (and type bounds)
+    // before congruence closure or simplex: refutes contradictions `lo[a] > hi[a]` in O(rows) with
+    // zero `pf.facts` so the kernel core holds only the contradicting bound literals.
+    fn bound_refute_st(self: &mut Self, tm: &Terms<B>, st: &Stated<B>) u32 {
+        if st.rows.len() == 0 {
+            return NONE;
+        }
+        let one = Num::<B>::one();
+        let neg1 = wide::<B>(-1);
+        let zero = Num::<B>::zero();
+        self.br_ix.clear_keeping(512);
+        self.br_atoms.clear();
+        self.br_ea.clear();
+        self.br_eb.clear();
+        self.br_ek.clear();
+        self.br_er.clear();
+        for i in 0..st.rows.len() {
+            let x = st.rows[i];
+            let rr = RowRef { i: i as u32, kind: RW_IN };
+            if x.len == 0 {
+                if zero < x.k {
+                    let ms = self.pf.mults.len() as u32;
+                    self.pf.mults.push(Mult::<B> { m: one, r: rr });
+                    let nd = self.pf.nodes.len() as u32;
+                    self.pf.nodes.push(
+                        TreeNode::<B> { v: zero, atom: NONE, left: NONE, right: NONE, ms: ms, mn: 1, kind: N_LEAF },
+                    );
+                    return nd;
+                }
+                continue;
+            }
+            if x.len == 1 {
+                let t0 = st.pool[x.start as usize];
+                if t0.c == one || t0.c == neg1 {
+                    if !self.br_ix.contains_key(&t0.atom) {
+                        self.br_ix.insert(t0.atom, self.br_atoms.len() as u32);
+                        self.br_atoms.push(t0.atom);
+                    }
+                }
+                continue;
+            }
+            if x.len == 2 {
+                let t0 = st.pool[x.start as usize];
+                let t1 = st.pool[(x.start + 1) as usize];
+                if t0.atom == t1.atom {
+                    continue;
+                }
+                let (pa, pb) = if t0.c == one && t1.c == neg1 {
+                    (t0.atom, t1.atom)
+                } else if t0.c == neg1 && t1.c == one {
+                    (t1.atom, t0.atom)
+                } else {
+                    continue;
+                };
+                let ua = switch self.br_ix.get(&pa) {
+                    Some(v) => *v,
+                    None => {
+                        let id = self.br_atoms.len() as u32;
+                        self.br_ix.insert(pa, id);
+                        self.br_atoms.push(pa);
+                        id
+                    },
+                };
+                let ub = switch self.br_ix.get(&pb) {
+                    Some(v) => *v,
+                    None => {
+                        let id = self.br_atoms.len() as u32;
+                        self.br_ix.insert(pb, id);
+                        self.br_atoms.push(pb);
+                        id
+                    },
+                };
+                self.br_ea.push(ua);
+                self.br_eb.push(ub);
+                self.br_ek.push(x.k);
+                self.br_er.push(rr);
+            }
+        }
+        let na = self.br_atoms.len();
+        if na == 0 || !self.spend(1) {
+            return NONE;
+        }
+        self.br_has_lo.assign_fill(na, false);
+        self.br_has_hi.assign_fill(na, false);
+        self.br_lo.assign_fill(na, zero);
+        self.br_hi.assign_fill(na, zero);
+        self.br_lo_id.assign_fill(na, NONE);
+        self.br_hi_id.assign_fill(na, NONE);
+        self.br_lo_d.assign_fill(na, 0);
+        self.br_hi_d.assign_fill(na, 0);
+        self.br_log_prev.clear();
+        self.br_log_r.clear();
+        for u in 0..na {
+            let a = self.br_atoms[u];
+            if let Some(l) = tm.low(a) {
+                self.br_has_lo.set(u, true);
+                self.br_lo.set(u, l);
+                self.br_lo_id.set(u, self.br_log_r.len() as u32);
+                self.br_log_prev.push(NONE);
+                self.br_log_r.push(RowRef { i: a, kind: RW_LO });
+            }
+            if let Some(h) = tm.high(a) {
+                self.br_has_hi.set(u, true);
+                self.br_hi.set(u, h);
+                self.br_hi_id.set(u, self.br_log_r.len() as u32);
+                self.br_log_prev.push(NONE);
+                self.br_log_r.push(RowRef { i: a, kind: RW_HI });
+            }
+        }
+        let mut bad = NONE;
+        for i in 0..st.rows.len() {
+            let x = st.rows[i];
+            if x.len != 1 {
+                continue;
+            }
+            let rr = RowRef { i: i as u32, kind: RW_IN };
+            let t0 = st.pool[x.start as usize];
+            let u = switch self.br_ix.get(&t0.atom) {
+                Some(v) => (*v) as usize,
+                None => {
+                    continue;
+                },
+            };
+            if t0.c == neg1 {
+                if !self.br_has_lo[u] || self.br_lo[u] < x.k {
+                    self.br_has_lo.set(u, true);
+                    self.br_lo.set(u, x.k);
+                    self.br_lo_id.set(u, self.br_log_r.len() as u32);
+                    self.br_lo_d.set(u, 0);
+                    self.br_log_prev.push(NONE);
+                    self.br_log_r.push(rr);
+                }
+            } else if t0.c == one {
+                if let Some(v) = ck(zero.checked_sub(&x.k)) {
+                    if !self.br_has_hi[u] || v < self.br_hi[u] {
+                        self.br_has_hi.set(u, true);
+                        self.br_hi.set(u, v);
+                        self.br_hi_id.set(u, self.br_log_r.len() as u32);
+                        self.br_hi_d.set(u, 0);
+                        self.br_log_prev.push(NONE);
+                        self.br_log_r.push(rr);
+                    }
+                }
+            }
+            if self.br_has_lo[u] && self.br_has_hi[u] && self.br_hi[u] < self.br_lo[u] {
+                bad = u as u32;
+                break;
+            }
+        }
+        let ne = self.br_ea.len();
+        for _pass in 0..6u32 {
+            if bad != NONE || ne == 0 || !self.spend(1) {
+                break;
+            }
+            let mut ch = false;
+            for e in 0..ne {
+                let ua = self.br_ea[e] as usize;
+                let ub = self.br_eb[e] as usize;
+                let k = self.br_ek[e];
+                // ua - ub + k <= 0  ==>  ub >= ua + k  and  ua <= ub - k.
+                if self.br_has_lo[ua] && self.br_lo_d[ua] < 8 {
+                    if let Some(v) = ck(self.br_lo[ua].checked_add(&k)) {
+                        if !self.br_has_lo[ub] || self.br_lo[ub] < v {
+                            self.br_has_lo.set(ub, true);
+                            self.br_lo.set(ub, v);
+                            let nid = self.br_log_r.len() as u32;
+                            self.br_log_prev.push(self.br_lo_id[ua]);
+                            self.br_log_r.push(self.br_er[e]);
+                            self.br_lo_id.set(ub, nid);
+                            self.br_lo_d.set(ub, self.br_lo_d[ua] + 1);
+                            ch = true;
+                            if self.br_has_hi[ub] && self.br_hi[ub] < v {
+                                bad = ub as u32;
+                                break;
+                            }
+                        }
+                    }
+                }
+                if self.br_has_hi[ub] && self.br_hi_d[ub] < 8 {
+                    if let Some(v) = ck(self.br_hi[ub].checked_sub(&k)) {
+                        if !self.br_has_hi[ua] || v < self.br_hi[ua] {
+                            self.br_has_hi.set(ua, true);
+                            self.br_hi.set(ua, v);
+                            let nid = self.br_log_r.len() as u32;
+                            self.br_log_prev.push(self.br_hi_id[ub]);
+                            self.br_log_r.push(self.br_er[e]);
+                            self.br_hi_id.set(ua, nid);
+                            self.br_hi_d.set(ua, self.br_hi_d[ub] + 1);
+                            ch = true;
+                            if self.br_has_lo[ua] && v < self.br_lo[ua] {
+                                bad = ua as u32;
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            if !ch {
+                break;
+            }
+        }
+        if bad == NONE {
+            return NONE;
+        }
+        let u = bad as usize;
+        // Guard against B-bit overflow when the kernel sums the rows' constants.
+        if ck(self.br_lo[u].checked_sub(&self.br_hi[u])).is_none() {
+            return NONE;
+        }
+        let ms = self.pf.mults.len() as u32;
+        let mut cur = self.br_lo_id[u];
+        for _s in 0..16 {
+            if cur == NONE {
+                break;
+            }
+            self.pf.mults.push(Mult::<B> { m: one, r: self.br_log_r[cur as usize] });
+            cur = self.br_log_prev[cur as usize];
+        }
+        cur = self.br_hi_id[u];
+        for _s in 0..16 {
+            if cur == NONE {
+                break;
+            }
+            self.pf.mults.push(Mult::<B> { m: one, r: self.br_log_r[cur as usize] });
+            cur = self.br_log_prev[cur as usize];
+        }
+        let mn = self.pf.mults.len() as u32 - ms;
+        let nd = self.pf.nodes.len() as u32;
+        self.pf.nodes.push(TreeNode::<B> { v: zero, atom: NONE, left: NONE, right: NONE, ms: ms, mn: mn, kind: N_LEAF });
+        return nd;
     }
 
     // Do the waiting merges and the congruences they cause, then look for a conflict: Some(true) with
@@ -3898,6 +5116,14 @@ extend<const B: usize> Solver<B> {
             return None;
         }
         self.pend.clear();
+        // Members of aggregates and updates: a class with one gives each member selection of its terms
+        // the folded member (`sel_fold`), then the closure again.
+        if self.sel_round < SEL_ROUNDS && self.sel_merges(tm) {
+            self.sel_round += 1;
+            let r = self.cc_run(tm, st);
+            self.sel_round -= 1;
+            return r;
+        }
         switch self.conflict(tm) {
             Some(c) => {
                 if c {
@@ -3909,6 +5135,206 @@ extend<const B: usize> Solver<B> {
             },
         }
         return self.conflict_st(st);
+    }
+
+    fn push_want(self: &mut Self, a: u32, b: u32, via: u32) {
+        if self.want.len() >= WANT_MAX {
+            return;
+        }
+        let e = a as u64 << 32 | b as u64;
+        if !self.want.contains(&e) {
+            self.want.push(e);
+            self.want_via.push(via);
+        }
+    }
+
+    // The merges member selection gives (`cc_run`): for each `T_SEL` term `s = sel(t, k)` of the closure
+    // whose `t` shares a class with an aggregate or an update `u` that folds at `k` to a term `w` of the
+    // closure in another class, an edge. Whether any was pushed.
+    fn sel_merges(self: &mut Self, tm: &Terms<B>) bool {
+        let n = self.cc_term.len();
+        let mut any = false;
+        // Element reads of sequences a class equates with an array's view: the array's member, where the
+        // closure holds it (`seq_fold`).
+        for i in 0..n {
+            let is_len = seq_term(tm, self.cc_term[i], SEQ_LEN);
+            if !is_len && !seq_term(tm, self.cc_term[i], SEQ_AT) {
+                continue;
+            }
+            let s = tm.args[tm.at(self.cc_term[i]).a as usize];
+            let si = switch self.cc_ix.get(&s) {
+                Some(v) => *v,
+                None => {
+                    continue;
+                },
+            };
+            let mut m = si;
+            for _k in 0..n {
+                let mt = self.cc_term[m as usize];
+                if m != si && tm.at(mt).op == T_CALL && tm.at(mt).k.shr(72) == Num::<B>::one() && !seq_term(
+                    tm,
+                    mt,
+                    SEQ_AT,
+                ) {
+                    self.push_want(self.cc_term[i], mt, NONE);
+                }
+                if !is_len && seq_term(tm, mt, SEQ_VIEWA) {
+                    let x = tm.args[tm.at(mt).a as usize];
+                    if tm.at(x).op == T_AGG || tm.at(x).op == T_UPD {
+                        let w = sel_fold(tm, x, tm.args[(tm.at(self.cc_term[i]).a + 1) as usize]);
+                        if w != NONE {
+                            if let Some(wi) = self.cc_ix.get(&w) {
+                                if self.rep[(*wi) as usize] != self.rep[i] {
+                                    self.pend.push(Edge { u: i as u32, v: *wi, p: si, q: m, kind: E_SEQ });
+                                    any = true;
+                                    break;
+                                }
+                            }
+                        }
+                    } else if let Some(xi0) = self.cc_ix.get(&x) {
+                        let xi = (*xi0) as usize;
+                        for q in self.ustart[xi]..self.ustart[xi + 1] {
+                            let j = self.ulist[q as usize] as usize;
+                            let t = self.cc_term[j];
+                            if tm.at(t).op == T_SEL && tm.at(t).a == x && self.rep[j] != self.rep[i] && seq_fold(
+                                tm,
+                                self.cc_term[i],
+                                mt,
+                                t,
+                            ) {
+                                self.pend.push(Edge { u: i as u32, v: j as u32, p: si, q: m, kind: E_SEQ });
+                                any = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+                m = self.next[m as usize];
+                if m == si {
+                    break;
+                }
+            }
+        }
+        // Member reads of arrays whose views the closure holds: the view's class may hold another sequence, a
+        // term of a sequence function (the view of another array among them) or a variable.
+        // A small array is the aggregate of its members' reads (`Prover::eta`): its view is also the view of
+        // the array they read.
+        let mut has_views = false;
+        for i in 0..n {
+            if seq_term(tm, self.cc_term[i], SEQ_VIEWA) {
+                if !has_views {
+                    self.sel_views.clear_keeping(256);
+                    has_views = true;
+                }
+                let a0 = tm.args[tm.at(self.cc_term[i]).a as usize];
+                self.sel_views.insert(a0, i as u32);
+                let ax = tm.at(a0);
+                if ax.op == T_AGG && ax.b != 0 && tm.at(tm.args[ax.a as usize]).op == T_SEL {
+                    let base = tm.at(tm.args[ax.a as usize]).a;
+                    let mut whole = true;
+                    for j in 0..ax.b {
+                        let ej = tm.at(tm.args[(ax.a + j) as usize]);
+                        let kj = tm.at(ej.b);
+                        whole = whole && ej.op == T_SEL && ej.a == base && kj.op == T_INT && kj.k == wide::<B>(j);
+                    }
+                    if whole {
+                        self.sel_views.insert(base, i as u32);
+                    }
+                }
+            }
+        }
+        for i in 0..n {
+            let x = tm.at(self.cc_term[i]);
+            if x.op != T_SEL {
+                continue;
+            }
+            if has_views {
+                if let Some(vi0) = self.sel_views.get(&x.a) {
+                    let vi = *vi0;
+                    let mut m = vi;
+                    for _k in 0..n {
+                        let mt = self.cc_term[m as usize];
+                        let sq = tm.at(mt).op == T_VAR || tm.at(mt).op == T_CALL && tm.at(mt).k.shr(72) == Num::<B>::one();
+                        if m != vi && sq {
+                            self.push_want(self.cc_term[i], mt, self.cc_term[vi as usize]);
+                        }
+                        m = self.next[m as usize];
+                        if m == vi {
+                            break;
+                        }
+                    }
+                }
+            }
+            // A member of a downcast `down(y, v)` (`T_DOWN`): where `y`'s class holds a literal of variant `v`
+            // (`T_AGG` marked `v + 1`), that literal's member.
+            let bx = tm.at(x.a);
+            if bx.op == T_DOWN {
+                if let Some(yi) = self.cc_ix.get(&bx.a) {
+                    let yi = *yi;
+                    let mut m = yi;
+                    for _k in 0..n {
+                        let mt = self.cc_term[m as usize];
+                        let mx = tm.at(mt);
+                        if mx.op == T_AGG && mx.k == bx.k + Num::<B>::one() {
+                            let w = sel_fold(tm, mt, x.b);
+                            if w != NONE {
+                                if let Some(wi) = self.cc_ix.get(&w) {
+                                    if self.rep[(*wi) as usize] != self.rep[i] {
+                                        self.pend.push(Edge { u: i as u32, v: *wi, p: yi, q: m, kind: E_SEL });
+                                        any = true;
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        m = self.next[m as usize];
+                        if m == yi {
+                            break;
+                        }
+                    }
+                }
+            }
+            let ti = switch self.cc_ix.get(&x.a) {
+                Some(v) => *v,
+                None => {
+                    continue;
+                },
+            };
+            let mut m = ti;
+            for _k in 0..n {
+                let mx = tm.at(self.cc_term[m as usize]);
+                // An array a copy wrote (four operands, `Prover::mem_copy`): its members by cases, which
+                // the prover makes.
+                if mx.op == T_CALL && mx.b == 4 && mx.k.shr(72).is_zero() && m != ti {
+                    self.push_want(self.cc_term[i], self.cc_term[m as usize], NONE);
+                }
+                if mx.op == T_AGG || mx.op == T_UPD {
+                    let w = sel_fold_read(tm, self.cc_term[m as usize], self.cc_term[i]);
+                    let wi = if w != NONE {
+                        switch self.cc_ix.get(&w) {
+                            Some(v) => *v,
+                            None => NONE,
+                        }
+                    } else {
+                        NONE
+                    };
+                    if wi != NONE {
+                        if self.rep[wi as usize] != self.rep[i] {
+                            self.pend.push(Edge { u: i as u32, v: wi, p: ti, q: m, kind: E_SEL });
+                            any = true;
+                            break;
+                        }
+                    } else if m != ti {
+                        self.push_want(self.cc_term[i], self.cc_term[m as usize], NONE);
+                    }
+                }
+                m = self.next[m as usize];
+                if m == ti {
+                    break;
+                }
+            }
+        }
+        return any;
     }
 
     // A merged pair the branch states unequal, opposite literals in one class, or two different
@@ -4071,6 +5497,30 @@ extend<const B: usize> Solver<B> {
         if ed.kind == E_ARITH {
             return self.add_fact(Fact { a: a, b: b, p: ed.p, q: ed.q, kind: F_ARITH });
         }
+        if ed.kind == E_SEL {
+            let g = if ed.p == ed.q {
+                NONE
+            } else {
+                let f = self.explain(ed.p, ed.q, depth + 1);
+                if f == NONE {
+                    return NONE;
+                }
+                f
+            };
+            return self.add_fact(Fact { a: a, b: b, p: g, q: self.cc_term[ed.q as usize], kind: F_SEL });
+        }
+        if ed.kind == E_SEQ {
+            let g = if ed.p == ed.q {
+                NONE
+            } else {
+                let f = self.explain(ed.p, ed.q, depth + 1);
+                if f == NONE {
+                    return NONE;
+                }
+                f
+            };
+            return self.add_fact(Fact { a: a, b: b, p: g, q: self.cc_term[ed.q as usize], kind: F_SEQ });
+        }
         let n = self.ostart[ed.u as usize + 1] - self.ostart[ed.u as usize];
         let swap = !self.paired(ed.u, ed.v, false);
         let mut args = Vector::<u32>::with_capacity(n as usize);
@@ -4142,6 +5592,7 @@ extend<const B: usize> Solver<B> {
         u: u32,
         v: u32,
         swap: bool,
+        use_model: bool,
         cand: &mut Vector<u64>,
         sure: &mut Vector<bool>,
     ) bool {
@@ -4159,11 +5610,16 @@ extend<const B: usize> Solver<B> {
             if !tm.is_int(ta) || !tm.is_int(tb) {
                 return false;
             }
-            let va = self.model_value(tm, ta);
-            let vb = self.model_value(tm, tb);
             let same = self.same_form(tm, ta, tb);
-            if !same && (va.is_none() || vb.is_none() || va.unwrap() != vb.unwrap()) {
-                return false;
+            if !same {
+                if !use_model {
+                    return false;
+                }
+                let va = self.model_value(tm, ta);
+                let vb = self.model_value(tm, tb);
+                if va.is_none() || vb.is_none() || va.unwrap() != vb.unwrap() {
+                    return false;
+                }
             }
             cand.push(pair(pick(a < b, a, b), pick(a < b, b, a)));
             sure.push(same);
@@ -4195,9 +5651,16 @@ extend<const B: usize> Solver<B> {
     // The equalities to test: for two applications of one operation in different classes, each pair
     // of operands in different classes (`pairs_equal`), not tested before, into `out`, and into
     // `outsure` whether the pair has one linear form. Only pairs of applications where every
-    // differing operand is such a pair. False past a bound. The pairs come from buckets of one key
-    // (`app_key`), in the order of the applications.
-    fn suggest(self: &mut Self, tm: &Terms<B>, out: &mut Vector<u64>, outsure: &mut Vector<bool>) bool {
+    // differing operand is such a pair, but pairs of sums whose merge changes nothing (below). False past
+    // a bound. The pairs come from buckets of one key (`app_key`), in the order of the applications.
+    fn suggest(
+        self: &mut Self,
+        tm: &Terms<B>,
+        st: &Stated<B>,
+        use_model: bool,
+        out: &mut Vector<u64>,
+        outsure: &mut Vector<bool>,
+    ) bool {
         let nc = self.cc_term.len();
         self.s_apps.clear();
         for i in 0..nc {
@@ -4207,6 +5670,22 @@ extend<const B: usize> Solver<B> {
         }
         if self.s_apps.len() > APPS_MAX {
             return true;
+        }
+        // The classes with users, and the classes a disequality or a literal of the branch names.
+        self.s_used.assign_fill(nc, false);
+        self.s_named.assign_fill(nc, false);
+        for i in 0..nc {
+            if self.ustart[i] != self.ustart[i + 1] {
+                self.s_used.set(self.rep[i] as usize, true);
+            }
+        }
+        for j in 0..st.neqs.len() {
+            for t in [(st.neqs[j] >> 32) as u32, st.neqs[j] as u32] {
+                self.s_named.set(self.rep[(*self.cc_ix.get(&t).unwrap()) as usize] as usize, true);
+            }
+        }
+        for j in 0..st.lits.len() {
+            self.s_named.set(self.rep[(*self.cc_ix.get(&((st.lits[j] >> 1) as u32)).unwrap()) as usize] as usize, true);
         }
         let mut uf = replace(&mut self.kuf, KeyFind::new());
         uf.reset(nc);
@@ -4225,7 +5704,7 @@ extend<const B: usize> Solver<B> {
                 let a = self.olist[q as usize];
                 if self.op_seen_stamp[a as usize] != now {
                     self.op_seen_stamp.set(a as usize, now);
-                    self.operand_nodes(tm, a, &mut uf);
+                    self.operand_nodes(tm, a, &mut uf, use_model);
                 }
             }
         }
@@ -4273,14 +5752,26 @@ extend<const B: usize> Solver<B> {
                 ok = false;
                 break;
             }
-            if !self.pairs_equal(tm, u, v, false, &mut cand, &mut sure) && !(n == 2 && commutes(tu.op) && self.pairs_equal(
+            if !self.pairs_equal(tm, u, v, false, use_model, &mut cand, &mut sure) && !(n == 2 && commutes(tu.op) && self.pairs_equal(
                 tm,
                 u,
                 v,
                 true,
+                use_model,
                 &mut cand,
                 &mut sure,
             )) {
+                continue;
+            }
+            // Two sums (`lin_form`) where one class has no users: the rows hold their equality once their
+            // operands are equal, and no two applications become congruent. Where no disequality or
+            // literal names a class involved, the merge changes nothing.
+            let (ru, rv) = (self.rep[u as usize] as usize, self.rep[v as usize] as usize);
+            let mut idle = is_sum(tm, self.cc_term[u as usize]) && is_sum(tm, self.cc_term[v as usize]) && !(self.s_used[ru] && self.s_used[rv]) && !self.s_named[ru] && !self.s_named[rv];
+            for j in 0..cand.len() {
+                idle = idle && !self.s_named[self.rep[(cand[j] >> 32) as usize] as usize] && !self.s_named[self.rep[(cand[j] & 0xFFFFFFFF) as usize] as usize];
+            }
+            if idle {
                 continue;
             }
             for j in 0..cand.len() {
@@ -4303,7 +5794,7 @@ extend<const B: usize> Solver<B> {
         let s = self.ostart[u as usize];
         let n = self.ostart[u as usize + 1] - s;
         let mut h = hmix(0x9E3779B97F4A7C15, x.op as u64 << 32 | n as u64);
-        if x.op == T_INT || x.op == T_BOOL || x.op == T_SHL || x.op == T_SHR || x.op == T_CALL || x.op == T_AGG || x.op == T_VIEW || x.op == T_DOWN || x.op >= T_FADD {
+        if has_k(x.op) {
             for i in 0..B / 64 {
                 h = hmix(h, x.k.limb(i));
             }
@@ -4329,7 +5820,7 @@ extend<const B: usize> Solver<B> {
     // Operand `a`'s class in `uf`, joined for an integer with its value in the simplex's model and
     // with its linear form: operands of one class, of one value or of one form (the cases of
     // `pairs_equal`) are in one component.
-    fn operand_nodes(self: &mut Self, tm: &Terms<B>, a: u32, uf: &mut KeyFind) {
+    fn operand_nodes(self: &mut Self, tm: &Terms<B>, a: u32, uf: &mut KeyFind, use_model: bool) {
         let r = self.rep[a as usize];
         let t = self.cc_term[a as usize];
         if !tm.is_int(t) {
@@ -4340,13 +5831,15 @@ extend<const B: usize> Solver<B> {
         if !lin_form(tm, t, Num::<B>::one(), &mut k, &mut self.lin, &mut self.stack) {
             return;
         }
-        if let Some(v) = self.eval_lin_model(&self.lin, k, true) {
-            let mut h: u64 = 0;
-            for i in 0..B / 64 {
-                h = hmix(h, v.limb(i));
+        if use_model {
+            if let Some(v) = self.eval_lin_model(&self.lin, k, true) {
+                let mut h: u64 = 0;
+                for i in 0..B / 64 {
+                    h = hmix(h, v.limb(i));
+                }
+                let f = uf.node(2u64 << 62 | h >> 2);
+                uf.join(r, f);
             }
-            let f = uf.node(2u64 << 62 | h >> 2);
-            uf.join(r, f);
         }
         let n = self.lin.len();
         if let Some(m) = merge_terms(&mut self.lin, 0, n) {

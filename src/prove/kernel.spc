@@ -110,6 +110,14 @@ pub(package) const F_CONG: u8 = 2; // one operation of `a` and `b`; per operand 
 // (the same term) or a fact; `q` operands
 pub(package) const F_ARITH: u8 = 3; // trees `p` (hypothesis `a < b`) and `q` (`b < a`)
 pub(package) const F_LIT: u8 = 4; // `p`: the branch's literal `a` (or its negation), `b` the constant of its polarity
+// `a` is member `k` of `t` (`T_SEL`) and fact `p` (NONE: the same term) joins `t` with the aggregate or
+// update `q`, whose member `k` is `b` (`sel_fold`); or `t` is downcast `down(y, v)` and `p` joins `y` with
+// `q`, a literal of variant `v`.
+pub(package) const F_SEL: u8 = 5;
+// `a` is element `i` of sequence `t` (a sequence read: `seq_term`), and fact `p` (NONE: the same term) joins
+// `t` with the view `q` of array `x`; `b` is member `i` of `x` (`seq_fold`), the one term the prover makes
+// for that element.
+pub(package) const F_SEQ: u8 = 6;
 
 pub(package) struct Fact {
     pub(package) a: u32,
@@ -500,6 +508,92 @@ const U_EQ: u64 = 1;
 const U_NEQ: u64 = 2;
 const U_LIT: u64 = 3;
 
+// Walk past `T_UPD` entries at constant keys different from `k`. Returns `(hit, base)`: `(v, NONE)` on
+// a matching `T_UPD` key or in-bounds `T_AGG` element, `(NONE, base)` on reaching a non-`T_UPD`,
+// non-`T_AGG` term, or `(NONE, NONE)` when blocked on a non-constant key or step bound.
+const fn sel_walk<const B: usize>(tm: &Terms<B>, u0: u32, k: u32) (u32, u32) {
+    let kx = tm.at(k);
+    let mut u = u0;
+    for _s in 0..LIN_MAX {
+        let x = tm.at(u);
+        if x.op == T_AGG {
+            let v = if kx.op == T_INT && !kx.k.is_negative() && kx.k < wide::<B>(x.b) {
+                tm.args[(x.a + kx.k.to_i64() as u32) as usize]
+            } else {
+                NONE
+            };
+            return v, NONE;
+        }
+        if x.op != T_UPD {
+            return NONE, u;
+        }
+        let k2 = tm.args[(x.a + 1) as usize];
+        let k2x = tm.at(k2);
+        if k2 == k || kx.op == T_INT && k2x.op == T_INT && k2x.k == kx.k {
+            return tm.args[(x.a + 2) as usize], NONE;
+        }
+        if kx.op != T_INT || k2x.op != T_INT {
+            return NONE, NONE;
+        }
+        u = tm.args[x.a as usize];
+    }
+    return NONE, NONE;
+}
+
+// Member `k` of aggregate or update `u`: an aggregate's member at a constant index, an update's value at
+// its own key, past the updates at other constant keys; NONE for another term.
+pub(package) const fn sel_fold<const B: usize>(tm: &Terms<B>, u0: u32, k: u32) u32 {
+    let (v, _) = sel_walk(tm, u0, k);
+    return v;
+}
+
+// `sel_fold` for member read `s` (`sel(t, k)`, `k` a constant) of update `u0`: past the updates at other
+// constant keys to an operand neither an aggregate nor an update, that operand's member `k` where the
+// table holds it (`Terms::find_sel`), else NONE.
+pub(package) const fn sel_fold_read<const B: usize>(tm: &Terms<B>, u0: u32, s: u32) u32 {
+    let x = tm.at(s);
+    let (v, base) = sel_walk(tm, u0, x.b);
+    if v != NONE || base == NONE || base == u0 || tm.at(x.b).op != T_INT {
+        return v;
+    }
+    return tm.find_sel(base, x.b, x.w, x.sg);
+}
+
+// The sequence functions a solver round folds or asks the prover for (`Prover::sqk`, `Solver::want`): a
+// length, an element read and an array's view.
+pub(package) const SEQ_LEN: u64 = 2;
+pub(package) const SEQ_AT: u64 = 3;
+pub(package) const SEQ_VIEWA: u64 = 10;
+
+// Whether term `t` applies sequence function `op` (`Prover::sq_of`).
+pub(package) const fn seq_term<const B: usize>(tm: &Terms<B>, t: u32, op: u64) bool {
+    let x = tm.at(t);
+    return x.op == T_CALL && x.k == Num::<B>::one().shl(72) + u64_val::<B>(op);
+}
+
+// Whether `b` is the member that element read `a` (`SEQ_AT` of index `i`) names in view `v` of array `x`
+// (`SEQ_VIEWA`): `sel(x, k)` with `k` the index itself or a constant of its value, or for an aggregate or
+// an update `x` its member at `i` (`sel_fold`).
+pub(package) const fn seq_fold<const B: usize>(tm: &Terms<B>, a: u32, v: u32, b: u32) bool {
+    if !seq_term(tm, v, SEQ_VIEWA) {
+        return false;
+    }
+    let i = tm.args[(tm.at(a).a + 1) as usize];
+    let x = tm.args[tm.at(v).a as usize];
+    if tm.at(x).op == T_AGG || tm.at(x).op == T_UPD {
+        return sel_fold(tm, x, i) == b;
+    }
+    if tm.at(b).op != T_SEL {
+        return false;
+    }
+    let bx = tm.at(b);
+    if bx.a != x {
+        return false;
+    }
+    let (ix, kx) = (tm.at(i), tm.at(bx.b));
+    return bx.b == i || ix.op == T_INT && kx.op == T_INT && ix.k == kx.k;
+}
+
 const fn pair(a: u32, b: u32) u64 {
     return a as u64 << 32 | b as u64;
 }
@@ -549,6 +643,20 @@ extend<const B: usize> Kernel<B> {
         self.call0 = self.lend.len() as u32;
         self.lused.clear();
         self.sk_on = false;
+    }
+
+    // The lemmas accepted so far.
+    pub(package) const fn lemma_count(self: &Self) usize {
+        return self.lend.len();
+    }
+
+    // The literals of the last lemma accepted, into `out`.
+    pub(package) fn last_lemma(self: &Self, out: &mut Vector<u64>) {
+        out.clear();
+        let id = self.lend.len() - 1;
+        for q in self.lemma_start(id)..self.lend[id] as usize {
+            out.push(self.lems[q]);
+        }
     }
 
     // The first literal of lemma `id` in `lems`.
@@ -626,8 +734,8 @@ extend<const B: usize> Kernel<B> {
         }
     }
 
-    /// Whether literals `lits` hold every literal of a lemma: they cannot all hold. A lemma of an earlier
-    /// refutation joins this one's (`seal`).
+    /// Whether literals `lits` hold every literal of a lemma: they cannot all hold. Every lemma of an
+    /// earlier refutation they hold joins this one's (`seal`), at once.
     pub(package) fn subsumed(self: &mut Self, lits: &Vector<u64>) bool {
         if self.lend.len() == 0 || lits.len() == 0 {
             return false;
@@ -639,6 +747,7 @@ extend<const B: usize> Kernel<B> {
         }
         let n = lits.len();
         let mut sorted = false;
+        let mut found = false;
         for i in 0..n {
             let l0 = lits[i];
             let ids = switch self.lwatch.get(&l0) {
@@ -654,41 +763,39 @@ extend<const B: usize> Kernel<B> {
                 if e - s > n || (self.lmask[id] & ~hmask) != 0 {
                     continue;
                 }
-                if e - s == 1 {
-                    let idu = id as u32;
-                    if idu < self.call0 && !self.lused.contains(&idu) {
-                        self.lused.push(idu);
-                    }
-                    return true;
-                }
-                if !sorted {
-                    self.have.clear();
-                    self.have.extend_copy(lits);
-                    self.have.sort();
-                    sorted = true;
-                }
-                let mut k: usize = 0;
                 let mut all = true;
-                for q in s..e {
-                    let target = self.lems[q];
-                    while k < self.have.len() && self.have[k] < target {
-                        k += 1;
+                if e - s != 1 {
+                    if !sorted {
+                        self.have.clear();
+                        self.have.extend_copy(lits);
+                        self.have.sort();
+                        sorted = true;
                     }
-                    if k == self.have.len() || self.have[k] != target {
-                        all = false;
-                        break;
+                    let mut k: usize = 0;
+                    for q in s..e {
+                        let target = self.lems[q];
+                        while k < self.have.len() && self.have[k] < target {
+                            k += 1;
+                        }
+                        if k == self.have.len() || self.have[k] != target {
+                            all = false;
+                            break;
+                        }
                     }
                 }
                 if all {
                     let idu = id as u32;
-                    if idu < self.call0 && !self.lused.contains(&idu) {
+                    if idu >= self.call0 {
+                        return true;
+                    }
+                    if !self.lused.contains(&idu) {
                         self.lused.push(idu);
                     }
-                    return true;
+                    found = true;
                 }
             }
         }
-        return false;
+        return found;
     }
 
     // What the theory literals `lits` state (`state_lit`), None when a row does not fit.
@@ -769,14 +876,7 @@ extend<const B: usize> Kernel<B> {
         self.bl.reset(true);
         self.blits.clear();
         self.blits.extend_copy(lits);
-        for j in 0..lits.len() {
-            let x = self.bl.lit_for(tm, lits[j]);
-            if x == NONE {
-                return false;
-            }
-            self.bl.unit(x);
-        }
-        return self.bl.ok;
+        return self.bl.assert_tlits(tm, lits);
     }
 
     // Whether `proof` refutes the clauses of `blast`; then their literals are a lemma.
@@ -938,6 +1038,38 @@ extend<const B: usize> Kernel<B> {
                 }
             }
             return false;
+        }
+        if f.kind == F_SEL {
+            let x = tm.at(f.a);
+            if x.op != T_SEL || f.q >= n {
+                return false;
+            }
+            // Of a downcast `down(y, v)`, the literal of variant `v` joined with `y`.
+            let bx = tm.at(x.a);
+            let qx = tm.at(f.q);
+            let base = if bx.op == T_DOWN && qx.op == T_AGG && qx.k == bx.k + Num::<B>::one() {
+                bx.a
+            } else {
+                x.a
+            };
+            let joined = if f.p == NONE {
+                base == f.q
+            } else {
+                f.p < i && same_pair(pair(pf.facts[f.p as usize].a, pf.facts[f.p as usize].b), base, f.q)
+            };
+            return joined && sel_fold_read(tm, f.q, f.a) == f.b;
+        }
+        if f.kind == F_SEQ {
+            if f.q >= n || !seq_term(tm, f.a, SEQ_AT) {
+                return false;
+            }
+            let s = tm.args[tm.at(f.a).a as usize];
+            let joined = if f.p == NONE {
+                s == f.q
+            } else {
+                f.p < i && same_pair(pair(pf.facts[f.p as usize].a, pf.facts[f.p as usize].b), s, f.q)
+            };
+            return joined && seq_fold(tm, f.a, f.q, f.b);
         }
         if f.kind == F_ARITH {
             if f.p as usize >= pf.trees.len() || f.q as usize >= pf.trees.len() {

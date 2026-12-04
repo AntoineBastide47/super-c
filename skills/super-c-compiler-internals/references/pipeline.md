@@ -33,23 +33,27 @@ borrowck_all              -- lowers every body to Core IR (kept in irl::Keep, vi
   |                          per module on the same runner (a body split contends on the
   |                          module's type-pool lock, item-index.md); body syntax stays
   |                          until cemit_package releases it (syntax-ownership.md). In a
-  |                          build (Package::lazy_std, not a lint) a std prelude module other
-  |                          than a runtime one (Package::bc_lazy) has no job: bc_std_closure
-  |                          then runs the same pass, serially and in item order, over its
-  |                          bodies the build reaches (reach_root's roots, then what a kept
-  |                          body calls or names as a value, the conformance methods of an
-  |                          interface member it calls, every `free` conformance once a body
-  |                          drops), to a fixed point
+  |                          build (Package::lazy_std, not a lint) a std prelude module or
+  |                          prelude-only dependency (Package::prelude_dep) other than a
+  |                          runtime one (Package::bc_lazy) has no job: bc_std_closure then
+  |                          runs the same pass, serially and in item order, over its bodies
+  |                          the build reaches (reach_root's roots, then what a kept body calls
+  |                          or names as a value, the conformance methods of an interface
+  |                          member it calls, and for each touched module or called interface
+  |                          its `Free::free` conformances once a body drops and, when proofs
+  |                          run, its type invariants and conformance spec functions), to a
+  |                          fixed point
 [verification gates]      -- SC_FACTS_CHECK / SC_LAYOUT: each pass is a NO-OP unless its env
   |                          var is set
-lint + panics + flush     -- lint_unused_items, check_recursion (ir::recursion: unbounded
+lint + recursion + flush  -- lint_unused_items, check_recursion (ir::recursion: unbounded
   |                          recursion over summaries of the kept bodies, an error, every build),
-  |                          check_always_panics (an error, every build;
-  |                          one job per linted module, a private engine per worker), then
-  |                          cir.flush_asserts, flush_inst_asserts, cir.flush_consts
-  |                          (deferred static_asserts, the per-instance asserts of generic
-  |                          functions, consts a check could not fold); the interpreter reads
-  |                          kept bodies through a read-only Keep view here (see Core IR)
+  |                          then cir.flush_asserts, flush_inst_asserts, cir.flush_consts
+  |                          (deferred static_asserts, per-instance asserts of generic functions,
+  |                          and consts a check could not fold; before proofs so proof keys see
+  |                          deterministic CTFE records), prove_cached (`src/prove/`, skipped by
+  |                          `-fno-prove`), and check_always_panics (an error, every build; one
+  |                          job per linted module, a private engine per worker); the interpreter
+  |                          reads kept bodies through a read-only Keep view here (see Core IR)
 runtime + external C      -- write super_rt.h (the runtime itself is std/rt/base.spc, a module);
   |                          ext_c_collect (@link flags into __ldflags)
   |

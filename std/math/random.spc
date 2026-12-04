@@ -31,7 +31,9 @@ extend Pcg32 {
 }
 
 extend Pcg32 as Rng {
-    pub fn next_u32(self: &mut Pcg32) u32 {
+    pub fn next_u32(self: &mut Pcg32) u32
+        panics if false
+    {
         let old = self.state;
         self.state = old.wrapping_mul(6364136223846793005).wrapping_add(self.inc);
         let xorshifted = ((old >> 18 ^ old) >> 27) as u32;

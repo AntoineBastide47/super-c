@@ -30,7 +30,9 @@ again"). Free an owned value (`fn release<T>(x: T) {}` frees `x` on return), ass
 `Uninit<T>` (raw stores into `u.value`, then `unsafe u.value`), as the derived `Clone` and
 `Default` do.
 
-Assignment frees the old value first: `s.name = fresh;` never leaks. A store through a raw
+Assignment frees the old value first: `s.name = fresh;` never leaks. Where the old value's destructor
+panics, the place holds the new value as the panic unwinds, as it would after the assignment, so the
+code that unwinds frees the new value and never the old one again. A store through a raw
 pointer (`unsafe *p = v`, also into an element `p[i]`) frees nothing: it may write into fresh,
 uninitialized storage. To replace an initialized value there, store through a reference
 (`*unsafe &mut *p = v`).
@@ -150,7 +152,14 @@ other path while it is live is undefined behavior (its C parameter is `restrict`
 `str` are read-only the same way: while one is live, changing its referent's or elements' bytes
 outside an `UnsafeCell` is undefined behavior, also through `&T as *const T as *mut T` (the
 optimizer keeps their loads across every write). Lazy state a `&self` method fills goes in a cell
-(`std::mem::cell::Cell`, `UnsafeCell`). A `&mut` or a
+(`std::mem::cell::Cell`, `UnsafeCell`).
+
+Blocks that a value's invariant holds are reached only through that value (no laundering through a
+`static`, through unrelated memory, or through an integer cast; see
+[heap-proofs.md](heap-proofs.md)). A call or destructor may change a value's held memory only when
+it receives that value or a reference or pointer derived from it.
+
+A `&mut` or a
 `[]mut T` copied into a local of its own kind moves (`let t = s;`); passed to a call it is
 reborrowed for the call, and for as long as the result lives when the signature ties them
 (`let d = r.index_mut(0); let n = r.len(); *d = 1` is "cannot use this value while it is

@@ -1420,7 +1420,7 @@ pub(package) const fn in_blocks(bits: &Vector<u64>, blk: u32) bool {
 
 /// Whether a contract site of kind `k` is ghost code in a body: no build runs it.
 pub(package) const fn is_ghost_site(k: u32) bool {
-    return k == CT_ASSERT || k == CT_GHOST || k == CT_OLD;
+    return k == CT_ASSERT || k == CT_GHOST || k == CT_OLD || k == CT_STATIC;
 }
 
 /// The block a jump of `b` to `blk` reaches: past a site that starts there, which the evaluator does not

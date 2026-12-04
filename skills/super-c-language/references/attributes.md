@@ -30,6 +30,7 @@
 | `@test` / `@test_init` / `@test_free` | Test harness; `@test(should_panic, timeout = N)` takes either argument or both |
 | `@blocking` | Run extern on blocking pool |
 | `@tail_recurse` | Every call of the function to itself must become a jump (see Functions); a function with a body only |
+| `@opaque` | A `spec fn` with a body is an unknown function of its arguments in proofs, but in the proof of a lemma whose `requires` or `ensures` call it; it may not name blocks (`owns`) (contracts-and-specs.md) |
 | `@prove_exhaustive` | Prove the function by running it at compile time on every value of its parameters, in place of the symbolic proof (contracts-and-specs.md, Contracts); a function with a body only |
 | `@constant_time` | The build checks the function's generated code, also when nothing calls it: no branch, memory address or variable-time operation depends on a `Secret`, and a secret leaves it only inside a `Secret`; only such a function reads a secret (basics.md, Constant-Time Code); a function with a body, not a spec function or a lemma |
 | `@no_const` | Struct, union or enum whose values never exist at compile time; a function that is never a `const fn` (an error on one; `lint --const` skips it) |

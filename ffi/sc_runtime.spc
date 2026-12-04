@@ -265,14 +265,18 @@ pub fn sc_rt_cycles() u64 {
 /// A spinlock over a plain i32 (0 free, 1 held), for critical sections too short to be worth a mutex: on
 /// macOS a contended pthread mutex is two syscalls, this is a cache-line handoff. Not recursive; never
 /// block while holding it. The backoff to a thread yield covers a descheduled holder.
-pub unsafe fn sc_rt_spin_lock(word: *mut i32) {
+pub unsafe fn sc_rt_spin_lock(word: *mut i32)
+    panics if false
+{
     loop {
         if unsafe atomic::swap_i32(word, 1, ACQUIRE) == 0 {
             return;
         }
         // Read-only until it looks free again: hammering the exchange would bounce the line.
         let mut n = 0;
-        while unsafe atomic::load_i32(word, RELAXED) != 0 {
+        while unsafe atomic::load_i32(word, RELAXED) != 0
+            invariant 0 <= n && n <= 4096
+        {
             if n == 4096 {
                 n = 0;
                 sc_rt_thread_yield();
@@ -1211,7 +1215,7 @@ fn own_stack_bounds() (usize, usize) {
         let mut size: usize = 0;
         if unsafe pthread_attr_getstack(&at, &mut addr, &mut size) == 0 {
             lo = addr as usize;
-            hi = lo + size;
+            hi = lo.wrapping_add(size);
         }
         unsafe pthread_attr_destroy(&mut at);
     }

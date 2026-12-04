@@ -1231,7 +1231,9 @@ fn vet_decl(pkg: *const loader::Package, d: DefId, ext: &mut NodeId, demand: &mu
         return REJ_BASE | IJ_NOT_FN as u64;
     }
     let f = a.ext(d.node).function;
-    if f.is_extern() || f.body == NODE_NONE {
+    // An interface's member dispatches per receiver: its default body, kept for the proofs, is no call's code.
+    let c = a.container_of(d.node);
+    if f.is_extern() || f.body == NODE_NONE || c != NODE_NONE && a.at_const(c).kind == NodeKind::NODE_INTERFACE {
         return REJ_BASE | IJ_NOT_FN as u64;
     }
     for k in 0..a.attrs.len() {

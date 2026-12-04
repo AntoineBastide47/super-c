@@ -61,7 +61,7 @@ pub(package) const T_OR: u8 = 24;
 pub(package) const T_AGG: u8 = 25; // a struct, tuple or array: its members [a, a + b) in `Terms.args`
 pub(package) const T_UPD: u8 = 26; // `args[a]` with member `args[a + 1]` (a key) replaced by `args[a + 2]`
 pub(package) const T_SEL: u8 = 27; // member `b` (a key) of `a`
-pub(package) const T_LOAD: u8 = 28; // the value pointer `a` points to in memory epoch `b`
+pub(package) const T_LOAD: u8 = 28; // the value pointer `a` points to in memory epoch `b`, k = its type's layout key
 pub(package) const T_MREF: u8 = 29; // a mutable reference to local `a` of the body (or the caller of a frame)
 pub(package) const T_VIEW: u8 = 30; // a view of array `a` of length k
 pub(package) const T_DOWN: u8 = 31; // `a` as its variant k
@@ -260,6 +260,13 @@ pub(package) const fn exact_op(op: u8) bool {
     return op >= T_ADD && op <= T_REM;
 }
 
+// Whether term `t` is a sum, a difference, a negation or a product by a constant: a linear form of its
+// operands (`lin_form`).
+pub(package) const fn is_sum<const B: usize>(tm: &Terms<B>, t: u32) bool {
+    let x = tm.at(t);
+    return x.op == T_ADD || x.op == T_SUB || x.op == T_NEG || x.op == T_MUL && (tm.at(x.a).op == T_INT || tm.at(x.b).op == T_INT);
+}
+
 // Whether binary operation `op` gives the same value with its operands swapped: congruence then
 // pairs them either way (the index order of the operands of `x * y` and `y * x` is the order of
 // their own terms, which an equality between operands does not keep).
@@ -338,8 +345,8 @@ pub(package) struct Term<const B: usize> {
 
 // Whether operation `op` can carry a non-zero `k` payload in `Term`.
 @always_inline
-const fn has_k(op: u8) bool {
-    return op == T_INT || op == T_BOOL || op == T_SHL || op == T_SHR || op == T_CALL || op == T_AGG || op == T_VIEW || op == T_DOWN || op >= T_FADD;
+pub(package) const fn has_k(op: u8) bool {
+    return op == T_INT || op == T_BOOL || op == T_SHL || op == T_SHR || op == T_CALL || op == T_AGG || op == T_VIEW || op == T_DOWN || op == T_LOAD || op >= T_FADD;
 }
 
 // The hash-consed term table: a term built twice is one term, so equal values compare by index.
@@ -526,27 +533,38 @@ extend<const B: usize> Terms<B> {
         self.ix_vals = nv;
     }
 
+    const fn probe_ix(self: &Self, t: &Term<B>, h: u64) (u32, usize) {
+        let cap = self.ix_vals.len();
+        if cap == 0 {
+            return NONE, 0;
+        }
+        let mask = cap - 1;
+        let mut slot = h as usize & mask;
+        for _p in 0..cap {
+            let id = self.ix_vals[slot];
+            if id == NONE {
+                return NONE, slot;
+            }
+            if self.ix_keys[slot] == h && self.same(self.ts.at(id as usize), t) {
+                return id, slot;
+            }
+            slot = slot + 1 & mask;
+        }
+        return NONE, slot;
+    }
+
     // The index of term `t`: the earlier one when it was built before.
     pub(package) fn make(self: &mut Self, t: Term<B>) u32 {
         let h = self.key(&t);
         if (self.ix_len + 1) * 10 > self.ix_vals.len() * 7 {
             self.grow_ix();
         }
-        let cap = self.ix_vals.len();
-        let mask = cap - 1;
-        let mut slot = h as usize & mask;
-        for _p in 0..cap {
-            let id = self.ix_vals[slot];
-            if id == NONE {
-                break;
+        let (hit, slot) = self.probe_ix(&t, h);
+        if hit != NONE {
+            if pooled(t.op) {
+                self.args.truncate(t.a as usize);
             }
-            if self.ix_keys[slot] == h && self.same(self.ts.at(id as usize), &t) {
-                if pooled(t.op) {
-                    self.args.truncate(t.a as usize);
-                }
-                return id;
-            }
-            slot = slot + 1 & mask;
+            return hit;
         }
         let n = self.ts.len() as u32;
         let own = t.op >= T_DIV && t.op <= T_CAST || t.op == T_ORD || float_op(t.op) || t.op == T_MUL && self.ts.at(
@@ -561,9 +579,7 @@ extend<const B: usize> Terms<B> {
         self.ix_len += 1;
         self.lf_at.push(NONE);
         self.lf_n.push(0);
-        if t.op == T_ADD || t.op == T_SUB || t.op == T_NEG || t.op == T_MUL && (self.ts.at(t.a as usize).op == T_INT || self.ts.at(
-            t.b as usize,
-        ).op == T_INT) {
+        if is_sum(self, n) {
             self.store_form(n);
         }
         return n;
@@ -1105,7 +1121,12 @@ extend<const B: usize> Terms<B> {
         // An integer constant converted: its value in the new type (the low bits for a fixed width; an
         // exact integer keeps it, a `nat` one at least 0).
         if op == T_CAST && x.op == T_INT && w > W_BOOL && (!exact_w(w) || w == W_INT || !x.k.is_negative()) {
-            return self.int(pick(exact_w(w), x.k, Terms::<B>::wrap(x.k, w, sg)), w, sg);
+            let v = if exact_w(w) {
+                x.k
+            } else {
+                Terms::<B>::wrap(x.k, w, sg)
+            };
+            return self.int(v, w, sg);
         }
         // A boolean constant converted: 0 or 1.
         if op == T_CAST && x.op == T_BOOL && w > W_BOOL {
@@ -1634,6 +1655,16 @@ extend<const B: usize> Terms<B> {
         self.args.push(key);
         self.args.push(x);
         return self.make(Term::<B> { k: Num::<B>::zero(), a: a, b: 3, op: T_UPD, w: W_OTHER, sg: false });
+    }
+
+    // Member read `sel(v, key)` of width `w` and sign `sg` where the table indexes it, else NONE.
+    pub(package) const fn find_sel(self: &Self, v: u32, key: u32, w: u16, sg: bool) u32 {
+        if self.ix_vals.len() == 0 {
+            return NONE;
+        }
+        let t = Term::<B> { k: Num::<B>::zero(), a: v, b: key, op: T_SEL, w: w, sg: sg };
+        let (hit, _) = self.probe_ix(&t, self.key(&t));
+        return hit;
     }
 
     // Member `key` of `v`, of type (`w`, `sg`): an aggregate's member, through its updates where the

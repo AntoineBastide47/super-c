@@ -132,6 +132,9 @@ pub(package) enum AttrKind {
     ATTR_COUNTER,
     // `@counter_lock` on a counter field: its all-ones value locks the counter, which counts 1 then.
     ATTR_COUNTER_LOCK,
+    // `@opaque` on a spec function with a body: its body is its meaning only in the proof of a lemma whose
+    // `requires` or `ensures` call it; elsewhere a call is the same value for the same arguments.
+    ATTR_OPAQUE,
 }
 
 /// `@unsafe` claims (`Attr.arg` bits): `safe` makes an extern function callable without `unsafe`;
@@ -192,6 +195,9 @@ pub(package) const CT_TYPE_INVARIANT: u32 = 9;
 // A function's `panics if E`: the function may panic only where `E` holds at its entry, and its other
 // clauses state its normal returns. No build runs it: a caller with contracts proves `!E`.
 pub(package) const CT_PANICS: u32 = 10;
+// A `static_assert(c, ..)` statement of a body: a Core site only (no record), the test of `c`. Every
+// instance that builds meets it, so the prover assumes it there.
+pub(package) const CT_STATIC: u32 = 11;
 
 /// The keyword of a contract clause of kind `k` (`CT_*`).
 pub(package) const fn contract_word(k: u32) str<'static> {
@@ -724,6 +730,69 @@ pub(package) struct AggregateData {
 }
 /// `Ast::enum_int`: the integer's sign bit, set when a discriminant is negative.
 pub(package) const ENUM_INT_SIGNED: u8 = 0x80;
+
+// An integer literal's exact magnitude (dec/hex, `_` separators, [iu]NN suffix stripped);
+// false when the spelling is not a plain integer or passes 2^63 (the magnitude of i64's minimum).
+pub(package) const fn lit_int_value(src: str, sp: tok::Span, out: &mut u64) bool {
+    let mut i = sp.start as usize;
+    let mut e = sp.end as usize;
+    if e > src.len() || e <= i {
+        return false;
+    }
+    // strip a type suffix: trailing [iu] digits
+    let mut k = i;
+    while k < e {
+        let b = src[k];
+        if b == b'i' || b == b'u' {
+            let mut j = k + 1;
+            let mut dig = true;
+            while j < e {
+                if src[j] < b'0' || src[j] > b'9' {
+                    dig = false;
+                    break;
+                }
+                j += 1;
+            }
+            if dig && j == e && k > i {
+                e = k;
+                break;
+            }
+        }
+        k += 1;
+    }
+    let hex = e - i > 2 && src[i] == b'0' && (src[i + 1] | 32) == b'x';
+    if hex {
+        i += 2;
+    }
+    let base: u64 = pick(hex, 16, 10);
+    let mut v: u64 = 0;
+    let mut any = false;
+    while i < e {
+        let b = src[i];
+        if b == b'_' {
+            i += 1;
+            continue;
+        }
+        let mut dv: i64 = -1;
+        if b >= b'0' && b <= b'9' {
+            dv = b - b'0';
+        } else if hex && (b | 32) >= b'a' && (b | 32) <= b'f' {
+            dv = (b | 32) - b'a' + 10;
+        }
+        // At most 2^63: the magnitude of i64's minimum.
+        if dv < 0 || v > ((1u64 << 63) - dv as u64) / base {
+            return false;
+        }
+        v = v * base + dv as u64;
+        any = true;
+        i += 1;
+    }
+    if !any {
+        return false;
+    }
+    *out = v;
+    return true;
+}
 
 /// `Ast::enum_int` of discriminants from `lo` to `hi`, which fit i32.
 pub(package) const fn discr_int(lo: i64, hi: i64) u8 {
@@ -2236,8 +2305,9 @@ fn lin_subst_terms(
 /// the driver at the end of emission. Off, every instrumented path pays one load and one predictable
 /// branch; on, the timed paths add one clock read per outermost call.
 pub(package) static mut TS_ON: bool = false;
-/// SC_TYPE_COLLIDE=1: every type and instance hashes to one bucket, so the tables run on full
-/// equality alone (the validation configuration for the collision path). Off, one predictable branch.
+/// SC_TYPE_COLLIDE=1: every type and instance has one home bucket in the type tables (`ix_home`), so the
+/// tables run on full equality alone (the validation configuration for the collision path). Off, one
+/// predictable branch.
 pub(package) static mut TS_COLLIDE: bool = false;
 // The counters: worker threads add to them at once (`ts_add`), the driver reads them between phases.
 pub(package) static mut TS: [u64; TS_COUNT] = [[0] = 0u64];
@@ -2351,10 +2421,10 @@ pub(package) const fn fnv(s: str) u64 {
 /// (node ids, const widths) land clustered, and two live (method, instance) pairs have collided in
 /// practice -- silently dropping a demand seed. The splitmix64 finalizer after the FNV step makes
 /// every input bit reach every output bit, which puts collisions at the 64-bit birthday bound.
-/// The result depends on `h ^ v` only, so `h` must be a running hash: a small tag or bit set passed as
-/// `h` collides with a structured `v` that differs in the same bits. Mix `v` first, then fold the tag in.
+/// `h` is multiplied by an odd constant before `v` joins it, so the round is not symmetric: two small
+/// structured pairs (a module and a type id, a tag and a bit set) collide only at that bound too.
 pub(package) const fn skey_mix(h: u64, v: u64) u64 {
-    let mut x = (h ^ v).wrapping_mul(1099511628211u64);
+    let mut x = (h.wrapping_mul(0x9E3779B97F4A7C15u64) ^ v).wrapping_mul(1099511628211u64);
     x = (x ^ x >> 30).wrapping_mul(0xBF58476D1CE4E5B9u64);
     x = (x ^ x >> 27).wrapping_mul(0x94D049BB133111EBu64);
     return x ^ x >> 31;
@@ -2523,6 +2593,8 @@ pub(package) union TyAs {
     pub(package) proj: TyProj, // TYPE_FIELD_PROJECTION
     pub(package) fnp: TyFn, // TYPE_FUNCTION with FN_SIG
     pub(package) pat: TyPat, // a pattern type (`TQ_PAT`)
+    /// Every byte of the payload, which `hash_into` and `eq` read whole.
+    pub(package) word: u64,
 }
 @derive(Copy)
 pub(package) struct Ty {
@@ -2604,38 +2676,22 @@ extend Ty {
 }
 
 extend Ty as Hash {
-    // Word-wise FNV: the header fields as one word, then `as_data`'s raw storage (8-aligned, its `value: i64`
-    // forces it, and whole words: `ty_words`), which every constructor writes in full. Not Ty's own storage:
-    // the header's padding bytes hold whatever the memory held. The hash only selects a probe bucket:
-    // intern_type numbers TypeIds in insertion order, so the hash function never affects interned identity
-    // or emitted output.
+    // The header fields as one word, then `as_data`'s storage (`word`), which every constructor writes in
+    // full. Not Ty's own storage: the header's padding bytes hold whatever the memory held. Each word is
+    // mixed down into the low bits the index masks: a multiply-only chain leaves the index a function of
+    // the payload's low bits alone, and records that differ only above them (an array's length, a
+    // projection's binder) then probe in one chain. The hash only selects a probe bucket: intern_type
+    // numbers TypeIds in insertion order, so the hash function never affects interned identity or emitted
+    // output.
     pub fn hash_into<H: Hasher>(self: &Self, h: &mut H) {
-        if unsafe TS_COLLIDE {
-            h.write_u64(7);
-            return;
-        }
-        // Every word is mixed down into the low bits the index masks: a multiply-only chain
-        // leaves the index a function of the payload's low bits alone, and records that differ
-        // only above them (an array's length, a projection's binder) then probe in one chain.
-        // Each word through a copy: the union's fields have other types (`-fstrict-aliasing`).
-        let p = ((&self.as_data) as *const TyAs) as *const u8;
-        let mut x = skey_mix(0xcbf29ce484222325u64, self.head());
-        for i in 0..sizeof(TyAs) / 8 {
-            let mut w: u64 = 0;
-            unsafe cstring::memcpy((&mut w) as *mut u64, p + i * 8, 8);
-            x = skey_mix(x, w);
-        }
+        let x = skey_mix(skey_mix(0xcbf29ce484222325u64, self.head()), self.as_data.word);
         h.write_u64(x);
     }
 }
 
 extend Ty as Eq {
     pub fn eq(self: &Self, other: &Self) bool {
-        return self.head() == other.head() && unsafe cstring::memcmp(
-            (&self.as_data) as *const TyAs,
-            (&other.as_data) as *const TyAs,
-            sizeof(TyAs),
-        ) == 0;
+        return self.head() == other.head() && self.as_data.word == other.as_data.word;
     }
 }
 
@@ -2646,7 +2702,7 @@ extend Ty {
     }
 }
 
-static_assert(sizeof(TyAs) % 8 == 0, "TyAs must be whole words");
+static_assert(sizeof(TyAs) == 8, "TyAs must be one word: `word` holds every byte");
 
 /// The record of kind `k` (an `arr_like` kind) over `elem` and length type `lt` (`ly`): an array with
 /// a constant length in the u32 range holds the count, every other length stays a type.
@@ -2792,10 +2848,6 @@ pub(package) struct DerefUse {
 // index numbering byte-identical.
 extend TyInstance as Hash {
     pub fn hash_into<H: Hasher>(self: &Self, h: &mut H) {
-        if unsafe TS_COLLIDE {
-            h.write_u64(7);
-            return;
-        }
         let mut x = skey_mix(0xcbf29ce484222325u64, self.module as u64 << 32 | self.decl as u64);
         x = skey_mix(x, self.n);
         for i in 0..self.n {
@@ -3208,6 +3260,15 @@ pub(package) fn memo2_set(v: &mut Vector<u64>, i: usize, r: bool) {
     let val: u64 = pick(r, 2u64, 1u64);
     v[w] = v[w] & ~(3u64 << sh) | val << sh;
 }
+// The home bucket of `v` in an index of `mask + 1` slots: under TS_COLLIDE one bucket for every value.
+@always_inline
+const fn ix_home<T: Hash>(v: &T, mask: usize) usize {
+    if unsafe TS_COLLIDE {
+        return 0;
+    }
+    return hash(v) as usize & mask;
+}
+
 // Rebuild index `ix` over `pool` when it is empty or at the 0.75 load trigger; true when it did.
 // The sizing keeps the load after a rebuild strictly under the trigger, so the next call cannot
 // rebuild again (an equal load rebuilt on every intern, hits included, until the pool grew past the
@@ -3228,7 +3289,7 @@ fn ix_ready<T: Copy + Hash>(ix: &mut Vector<u32>, used: &mut u32, pool: &ChunkPo
     *used = pool.len() as u32;
     let mask = cap - 1;
     for id in 0..pool.len() {
-        let mut i = hash(pool.at(id)) as usize & mask;
+        let mut i = ix_home(pool.at(id), mask);
         while ix[i] != 0xFFFFFFFFu32 {
             i = i + 1 & mask;
         }
@@ -3245,7 +3306,7 @@ fn ix_slot<T: Copy + Hash + Eq>(ix: &Vector<u32>, pool: &ChunkPool<T>, v: &T, hi
     let mask = ix.len() - 1;
     let ixp = ix.as_ptr();
     let pn = pool.len();
-    let mut i = hash(v) as usize & mask;
+    let mut i = ix_home(v, mask);
     loop {
         let idx = unsafe ixp[i];
         if idx == 0xFFFFFFFFu32 {
@@ -3274,7 +3335,7 @@ const fn ix_find<T: Copy + Hash + Eq>(ix: &Vector<u32>, pool: &ChunkPool<T>, v: 
     let mask = ix.len() - 1;
     let ixp = ix.as_ptr();
     let pn = pool.len();
-    let mut i = hash(v) as usize & mask;
+    let mut i = ix_home(v, mask);
     loop {
         let idx = unsafe ixp[i];
         if idx == 0xFFFFFFFFu32 {
@@ -3740,6 +3801,8 @@ pub(package) struct Ast {
     pub(package) lifetime_decls: Vector<LifetimeDecl>,
     pub(package) lifetime_at: Map<u32, u32>, // owner -> its first `lifetime_decls` index
     pub(package) member_of: Map<NodeId, NodeId>, // extend or interface member -> its top-level container
+    pub(package) ghost_at: Map<NodeId, NodeList>, // a struct -> its ghost fields (`ghosts_of`)
+    pub(package) ghost_field: Map<NodeId, bool>, // the ghost fields (`is_ghost_field`)
     pub(package) where_bounds: Vector<WhereBound>,
     /// The contract clauses, each owner's contiguous in source order (`contracts_of`).
     pub(package) contracts: Vector<Contract>,
@@ -3817,6 +3880,11 @@ pub(package) struct Ast {
     /// node inside the method's body resolves to (`record_free_touch`): the free-glue emission
     /// completes a `free` that leaves an owning field untouched, after the body syntax is gone.
     pub(package) free_touched: Vector<u64>,
+    /// `call << 32 | ref` for each ghost variable (`ghost_refs`) and specification type (`ghost_types`)
+    /// an argument of a call names whose callee the resolver cannot name (a method, a path): ghost
+    /// code when the type check finds a lemma, else an error (`TypeChecker::tc_ghost_call`).
+    pub(package) ghost_refs: Vector<u64>,
+    pub(package) ghost_types: Vector<u64>,
     /// Per declaration (`dense` index): the last node that resolves to it, built once when the
     /// module's type check closes (`TypeChecker::tc_build_last_use`) for every later checker of
     /// the module (the borrow jobs share it; a checker without it builds its own).
@@ -3897,6 +3965,8 @@ extend Ast as Free {
         self.attr_ix.free();
         self.attr_vals.free();
         self.member_of.free();
+        self.ghost_at.free();
+        self.ghost_field.free();
         self.where_bounds.free();
         self.contracts.free();
         self.contract_at.free();
@@ -3920,6 +3990,8 @@ extend Ast as Free {
         self.cap_facts.free();
         self.closure_at.free();
         self.free_touched.free();
+        self.ghost_refs.free();
+        self.ghost_types.free();
         self.bc_sites.free();
         self.bc_errs.free();
         self.bc_cuts.free();
@@ -4286,6 +4358,8 @@ extend Ast {
             self.set_resolution_def(sd.at, sd.def);
         }
         self.closure_lts.clear();
+        self.ghost_refs.clear();
+        self.ghost_types.clear();
     }
 
     /// Extend the resolution table to cover nodes added since `init_resolutions`. The HIR lowering builds
@@ -5190,6 +5264,30 @@ extend Ast {
         return switch self.contract_at.get(&owner) {
             Some(r) => ((*r >> 32) as u32, (*r) as u32),
             None => (0, 0),
+        };
+    }
+
+    /// Record struct `owner`'s ghost fields: proved, never stored (no layout, member walk or emission
+    /// sees them).
+    pub(package) fn set_ghosts(self: &mut Self, owner: NodeId, list: NodeList) {
+        if list.len != 0 {
+            self.ghost_at.insert(owner, list);
+            for j in 0..list.len {
+                self.ghost_field.insert(unsafe self.list(list)[j as usize], true);
+            }
+        }
+    }
+
+    /// Whether field node `n` is a ghost field (`set_ghosts`).
+    pub(package) fn is_ghost_field(self: &Self, n: NodeId) bool {
+        return self.ghost_field.contains_key(&n);
+    }
+
+    /// Struct `owner`'s ghost fields, in source order.
+    pub(package) fn ghosts_of(self: &Self, owner: NodeId) NodeList {
+        return switch self.ghost_at.get(&owner) {
+            Some(l) => *l,
+            None => NodeList { start: 0, len: 0 },
         };
     }
 
@@ -6159,7 +6257,7 @@ extend Ast {
     /// Approximate owned bytes (vector CAPACITIES, not lengths): the LSP retention budget's
     /// accounting unit. The map tables are omitted -- small next to the arenas.
     pub(package) const fn retained_bytes(self: &Self) usize {
-        return self.nodes.retained() + self.ext.retained() + self.children.retained() + self.b.retained() + self.scratch.capacity() * 4 + self.resolutions.retained() + self.pool.retained() + self.used.capacity() * 4 + self.used_inst.capacity() * 4 + self.used_bits.capacity() * 8 + self.types.retained() + self.mono.capacity() * sizeof(MonoUse) + self.mono_at.capacity() * 4 + self.dyn_uses.capacity() * sizeof(DynUse) + self.dyn_at.capacity() * 4 + self.deref_uses.capacity() * sizeof(DerefUse) + self.deref_at.capacity() * 4 + self.attrs.capacity() * sizeof(Attr) + self.attr_vals.capacity() * sizeof(AttrVal) + self.metas.capacity() * sizeof(MetaAttr) + self.coerces.capacity() * sizeof(CoerceUse) + self.bound_calls.capacity() * sizeof(BoundCall) + self.method_refs.capacity() * sizeof(MethodRef) + self.wide_lits.capacity() * sizeof(WideLit) + self.proj_obs.capacity() * sizeof(ProjOb) + self.dmd_uses.capacity() * sizeof(ProjOb) + self.frame_uses.capacity() * sizeof(FrameUse) + self.ob_guards.capacity() * sizeof(GuardEnt) + self.lifetime_decls.capacity() * sizeof(LifetimeDecl) + self.where_bounds.capacity() * sizeof(WhereBound) + self.seeds.capacity() * sizeof(Seed) + self.closure_facts.capacity() * sizeof(ClosureFact) + self.cap_facts.capacity() * sizeof(CapFact) + self.closure_lts.capacity() * 8 + self.free_touched.capacity() * 8;
+        return self.nodes.retained() + self.ext.retained() + self.children.retained() + self.b.retained() + self.scratch.capacity() * 4 + self.resolutions.retained() + self.pool.retained() + self.used.capacity() * 4 + self.used_inst.capacity() * 4 + self.used_bits.capacity() * 8 + self.types.retained() + self.mono.capacity() * sizeof(MonoUse) + self.mono_at.capacity() * 4 + self.dyn_uses.capacity() * sizeof(DynUse) + self.dyn_at.capacity() * 4 + self.deref_uses.capacity() * sizeof(DerefUse) + self.deref_at.capacity() * 4 + self.attrs.capacity() * sizeof(Attr) + self.attr_vals.capacity() * sizeof(AttrVal) + self.metas.capacity() * sizeof(MetaAttr) + self.coerces.capacity() * sizeof(CoerceUse) + self.bound_calls.capacity() * sizeof(BoundCall) + self.method_refs.capacity() * sizeof(MethodRef) + self.wide_lits.capacity() * sizeof(WideLit) + self.proj_obs.capacity() * sizeof(ProjOb) + self.dmd_uses.capacity() * sizeof(ProjOb) + self.frame_uses.capacity() * sizeof(FrameUse) + self.ob_guards.capacity() * sizeof(GuardEnt) + self.lifetime_decls.capacity() * sizeof(LifetimeDecl) + self.where_bounds.capacity() * sizeof(WhereBound) + self.seeds.capacity() * sizeof(Seed) + self.closure_facts.capacity() * sizeof(ClosureFact) + self.cap_facts.capacity() * sizeof(CapFact) + self.closure_lts.capacity() * 8 + self.free_touched.capacity() * 8 + (self.ghost_refs.capacity() + self.ghost_types.capacity()) * 8;
     }
 
     /// Add this module's syntax accounting to `out` (SC_SYNTAX_STATS): the body arena holds the

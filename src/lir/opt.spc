@@ -11897,11 +11897,12 @@ extend Opt {
                 let mut ax = a;
                 if cx != VNONE && a != cx && (a & VPARAM) == 0 {
                     let t = b.insts[a as usize];
-                    let kc = int_bits(b, t.b);
-                    if (t.op == O_ADD || t.op == O_SUB) && kc.is_some() && self.val(t.a) == cx {
-                        let kv = sign_extend(kc.unwrap(), type_bits(t.ty, 8)) as i128;
-                        d = ast::pick(t.op == O_ADD, kv, 0i128 - kv);
-                        ax = cx;
+                    if (t.op == O_ADD || t.op == O_SUB) && self.val(t.a) == cx {
+                        if let Some(kc) = int_bits(b, t.b) {
+                            let kv = sign_extend(kc, type_bits(t.ty, 8)) as i128;
+                            d = ast::pick(t.op == O_ADD, kv, 0i128 - kv);
+                            ax = cx;
+                        }
                     }
                 }
                 if round == 0 {

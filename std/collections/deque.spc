@@ -1585,7 +1585,7 @@ extend<T: Clone, A: Allocator> Deque<T, A> as Clone {
         for i in 0..n
             invariant out.invariant() && out.len == i && n <= Deque::<T, A>::max_cap()
         {
-            let e = self.at(i).clone();
+            let e = (unsafe self.ptr[self.slot(i)]).clone();
             out.push_back(e);
         }
         return out;

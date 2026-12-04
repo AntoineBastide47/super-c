@@ -197,7 +197,9 @@ const fn last_mask(nbits: usize) u64 {
 }
 
 // Clears the bits past `nbits` in the last word of `d`.
-const fn words_trim(d: []mut u64, nbits: usize) {
+const fn words_trim(d: []mut u64, nbits: usize)
+    panics if false
+{
     if d.len > 0 {
         unsafe {
             d.ptr[d.len - 1] = d.ptr[d.len - 1] & last_mask(nbits);
@@ -640,7 +642,10 @@ extend<A: Allocator> BitVec<A> {
     }
 
     /// Appends `value`; amortized O(1).
-    pub fn push(self: &mut BitVec<A>, value: bool) {
+    pub fn push(self: &mut BitVec<A>, value: bool)
+        panics if (self.len as int + 64) / 64 > BITVEC_WORDS_MAX as int
+        ensures self.len == old(self.len) + 1
+    {
         self.reserve(1);
         let i = self.len / 64;
         let b = (self.len % 64) as u64;
@@ -721,7 +726,9 @@ extend<A: Allocator> BitVec<A> {
     }
 
     /// Drops the bits past `n`; no effect when n >= len. Keeps the allocation.
-    pub const fn truncate(self: &mut BitVec<A>, n: usize) {
+    pub const fn truncate(self: &mut BitVec<A>, n: usize)
+        panics if false
+    {
         if n < self.len {
             self.len = n;
             words_trim(self.words_mut(), n);
@@ -1122,7 +1129,7 @@ extend<A: Allocator + Default> BitVec<A> as From<[]bool> {
         let mut v = BitVec::<A>::new();
         v.reserve(value.len);
         for i in 0..value.len
-            invariant v.invariant()
+            invariant v.invariant() && v.len == i
         {
             v.push(unsafe value.ptr[i]);
         }

@@ -29,9 +29,10 @@ Driver protocol: `cir.all_typed` and `record_folds` are set **before the first b
 lowers** (the constant contexts lowering evaluates, such as build conditions, repeat counts
 and range bounds, must behave exactly as under the backend's own lowering); lowering never
 folds a call outside a constant context; `flush_asserts` / `flush_consts` re-evaluate the ones a check could not fold
-(a callee outside the item's visibility) at the end, and a top-level `static_assert`
-that still does not fold then is an error; `report_fold_errs` surfaces
-emission-time fold failures. After the always-panics pass and `flush_consts`,
+(a callee outside the item's visibility) before the proofs, so the evaluation records
+the proof keys read (`tuc::ce_sites`) do not depend on the parallel check's order, and a top-level
+`static_assert` that still does not fold then is an error; `report_fold_errs` surfaces
+emission-time fold failures. After `flush_consts` and the always-panics pass,
 `Interp::release_pass` frees the callee bodies lowered since `Interp::body_mark` (taken
 before the pass), except those lowered from a body arena, and the retained dead-object
 storage; the constant pass before emission lowers again the few it needs (from live syntax,
@@ -90,7 +91,14 @@ evaluation ("constant evaluation nests too deeply").
 
 Every const initializer evaluates during the type check: a trap is an error at the
 constant (a call-free initializer leaves a trap raised in a referenced constant to that
-constant, except a cycle), and a refusal defers to `flush_consts`. A constant-expression
+constant, except a cycle), and a refusal defers to `flush_consts`. A constant item the reader
+does not see checked (a forward reference, another component's) evaluates for that reader alone
+(`item_eval_run`): its unchecked initializer may lower with other widths, so neither it nor any
+caller that reads it (`item_unseen`) writes to the persistent memos or `ce_vals`; inside a
+`defer_enter` retry loop (`defer_retry`), unchecked dependencies cache ephemerally in
+`defer_ephem` so deep downward chains make progress and are evicted at `defer_leave`. Bitwise
+`~` bails on an untyped integer literal rather than assuming 64-bit width, and generic float
+comparisons (`ir::generic_cmp`) compare by `total_key`. A constant-expression
 attribute argument (`Attr.expr`: the attribute table `ATTR_EXPR_KINDS` / `attr_expr_type` in
 `src/ast/ast.spc` names the attributes and each argument's type) is checked and folded by its
 owner's `check_item` (`tc_attr_exprs`); a failure, a refusal included, is an error at the

@@ -138,6 +138,10 @@ extend Summarizer {
 
     /// Add the summary of `b`, the body of a function or method (not of a closure).
     pub(package) fn add(self: &mut Self, p: &loader::Package, b: &ir::CoreBody) {
+        // An interface's default body has no package index item of its own (`Recur::collect`).
+        if p.item_of(b.owner.module, b.owner.node) == loader::ITEM_NONE {
+            return;
+        }
         let nb = b.blocks.len();
         let rmods = unsafe &*self.reported;
         // A body without a call of a reported function is in no cycle: it needs no summary, and a call

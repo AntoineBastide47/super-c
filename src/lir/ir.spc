@@ -3086,8 +3086,41 @@ extend Package {
         if self.held.body == NONE {
             return;
         }
+        // Keep the signature of any held function whose address an emitted body or data object takes:
+        // wasm's `fn_type_known` reads `Sym.sig` once `def` is cleared.
+        let mut need = Vector::<bool>::new();
+        fill(&mut need, self.syms.len(), false);
+        for bi in 0..self.held.body as usize {
+            let b = &self.bodies[bi];
+            for j in 0..b.insts.len() {
+                if b.insts[j].op == O_SYMADDR {
+                    need[b.syms[b.insts[j].a as usize] as usize] = true;
+                }
+            }
+        }
+        for di in 0..self.data.len() {
+            if di >= self.held.data as usize && di < self.held.data_end as usize {
+                continue;
+            }
+            let d = self.data[di];
+            for j in 0..d.nrelocs {
+                let rs = self.relocs[(d.relocs + j) as usize].sym;
+                if self.syms[rs as usize].kind == SK_FUNC {
+                    need[rs as usize] = true;
+                }
+            }
+        }
         for k in 0..self.held.syms.len() {
-            self.syms.index_mut(self.held.syms[k] as usize).def = NONE;
+            let s = self.held.syms[k];
+            let y = self.syms[s as usize];
+            if need[s as usize] && y.sig == NONE && y.def != NONE {
+                let d = self.bodies[y.def as usize].signature_only();
+                if d.sig != NONE {
+                    self.decls.push(d);
+                    self.syms.index_mut(s as usize).sig = self.decls.len() as u32 - 1;
+                }
+            }
+            self.syms.index_mut(s as usize).def = NONE;
         }
         for k in 0..self.held.dsyms.len() {
             let d = self.syms[self.held.dsyms[k] as usize].def;

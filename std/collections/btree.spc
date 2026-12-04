@@ -1352,10 +1352,10 @@ extend<K: Ord, V, A: Allocator> BTreeMap<K, V, A> {
 
     // Build this map, which `a` drained, from the elements of `a` and `b` in key order, `b`'s value for a
     // key in both.
-    fn merge_from(self: &mut BTreeMap<K, V, A>, a: Drain<K, V, A>, b: Drain<K, V, A>) {
-        let mut m = MergeDrain::<K, V, A> { a: a, b: b, pa: None, pb: None };
-        m.pa = m.a.next();
-        m.pb = m.b.next();
+    fn merge_from(self: &mut BTreeMap<K, V, A>, mut a: Drain<K, V, A>, mut b: Drain<K, V, A>) {
+        let pa = a.next();
+        let pb = b.next();
+        let mut m = MergeDrain::<K, V, A> { a: a, b: b, pa: pa, pb: pb };
         let mut tail: *mut Leaf<K, V> = null;
         while let Some((k, v)) = m.next() {
             tail = self.push_last(tail, k, v);

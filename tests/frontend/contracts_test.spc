@@ -15,12 +15,7 @@ fn clauses_are_checked_like_conditions() {
     h::expect_err_msg(
         "an ensures binder without a result",
         "fn f(x: u32) ensures |r| r > x {}\nfn main() i32 { f(1); return 0; }\n",
-        "an 'ensures' binder names the result, and this function has no single result",
-    );
-    h::expect_err_msg(
-        "an ensures binder of several results",
-        "fn f(x: u32) (u32, u32) ensures |r| true { return x, x; }\nfn main() i32 { let (a, _) = f(1); return a as i32; }\n",
-        "an 'ensures' binder names the result, and this function has no single result",
+        "an 'ensures' binder names the result, and this function has no result",
     );
     h::expect_err_msg(
         "a decreases measure of another type",
@@ -4319,10 +4314,20 @@ fn t_same() usize
     let mut v = Vector::<u8>::new();
     v.push(3);
     v.push(1);
-    v.sort();
     v.reverse();
     v.dedup();
     return v.len() + (2 - v.len());
+}
+// A sort keeps the length; it may panic (an order that is not total).
+fn t_sort() usize
+    ensures |r| r == 2
+    panics if true
+{
+    let mut v = Vector::<u8>::new();
+    v.push(3);
+    v.push(1);
+    v.sort();
+    return v.len();
 }
 fn t_str() u8
     ensures |r| r == 66
@@ -4349,10 +4354,10 @@ fn t_resize() usize
     return v.len();
 }
 fn main() i32 {
-    return (t_set() as usize + t_trunc() + t_insert() as usize + t_remove() as usize + t_swap() as usize + t_extend() + t_same() + t_str() as usize + t_resize()) as i32;
+    return (t_set() as usize + t_trunc() + t_insert() as usize + t_remove() as usize + t_swap() as usize + t_extend() + t_same() + t_sort() + t_str() as usize + t_resize()) as i32;
 }
 )",
-        97,
+        99,
     );
 }
 

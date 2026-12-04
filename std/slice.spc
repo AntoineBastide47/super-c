@@ -486,13 +486,17 @@ const fn sort_swap<T>(a: *mut T, b: *mut T) {
 }
 
 // Reverse `v[0..n)`.
-const fn seq_reverse<T>(v: *mut T, n: usize) {
+const fn seq_reverse<T>(v: *mut T, n: usize)
+    panics if false
+{
     if n < 2 {
         return;
     }
     let mut i: usize = 0;
     let mut j = n - 1;
-    while i < j {
+    while i < j
+        invariant j < n
+    {
         sort_swap(unsafe (v + i), unsafe (v + j));
         i += 1;
         j -= 1;
@@ -1543,12 +1547,16 @@ fn sort_select<T, L: SortLess<T>>(v0: *mut T, n0: usize, k0: usize, less: L) {
 }
 
 // Move the first element of every run that `same` joins to the front, in order: the kept length.
-fn seq_dedup<T, S: SortSame<T>>(v: *mut T, n: usize, same: S) usize {
+fn seq_dedup<T, S: SortSame<T>>(v: *mut T, n: usize, same: S) usize
+    ensures |r| r <= n
+{
     if n < 2 {
         return n;
     }
     let mut w: usize = 1;
-    for r in 1..n {
+    for r in 1..n
+        invariant 1 <= w && w <= r
+    {
         if !same.same(&unsafe v[w - 1], &unsafe v[r]) {
             if r != w {
                 sort_swap(unsafe (v + r), unsafe (v + w));

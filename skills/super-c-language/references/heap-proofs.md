@@ -22,7 +22,10 @@ A block has one holder at a time, as a value does:
   this takes no block a shared parameter lends").
 - The blocks one source gives (one clause, one value) are distinct. A call's takes, a return's gives
   and the values left at a panic must be distinct too ("cannot prove that the blocks this call takes
-  are distinct", "... this return gives ...", "... the values left ... hold distinct blocks").
+  are distinct", "... this return gives ...", "... the values left ... hold distinct blocks"). A call
+  gives the blocks it took or allocated: its results' blocks are distinct from those of each value it
+  does not get. At an assignment whose old value's destructor may panic, the place holds the new value
+  among the values left.
 - A raw pointer local holds no block across a loop's header unless the loop's `invariant` states it:
   `while m != null invariant m == null || Global::owns(m, sizeof(Node), alignof(Node)) { .. }`.
 - A function with `requires` or `ensures` is a function with clauses: it must also prove that it does
@@ -49,12 +52,45 @@ A struct with an invariant behind a raw pointer is memory that holds the struct'
   longer follows.
 - A block an allocator just gave holds no value until a write of the whole value: neither a read nor
   a write of it assumes its invariant.
-- A write through a raw pointer forwards its value to later reads of the same address until the next
-  memory event; `p[0]` and `*p` are one address.
+- A write through a raw pointer (including through a `&mut` field such as `*s.b = v` or
+  `(*s.b).x = v`) forwards its value to later reads of the same address until the next memory
+  event; `p[0]` and `*p` are one address.
+
+## Invariants That Read Their Blocks
+
+An invariant may read memory through a raw pointer inside a block it holds:
+`invariant self.p != null && Global::owns(self.p, 8, 8) && *self.p == 7`.
+
+- Each raw read of the invariant, and of each spec function it reaches that reads memory, must lie
+  inside a live block its path holds: an `owns` conjunct before the read, the spec function's
+  `requires`, or the invariant of an `Edge`-like struct read from memory ("cannot prove that this
+  read of an invariant lies inside a block it holds"). A read outside such a block is an error.
+- Such an invariant holds of the memory of one epoch: a `&mut` parameter's invariant is proved again
+  at each return with the memory there ("cannot prove the invariant of 'T' at this return").
+- A body with a shared parameter of such a type writes none of the blocks it lends: each raw write
+  lies inside a block a callee gave (an allocator's result) or a `&mut` parameter or `requires`
+  named ("cannot prove that this write lies outside the blocks a shared parameter lends"), and a
+  call that may write memory gets no raw pointer into a lent block ("cannot prove that this call gets
+  no pointer into the blocks a shared parameter lends"). A callee that writes nothing may get one.
+- The blocks a value's invariant holds are reached only through that value: no code keeps a pointer
+  into them past the value in a static, in memory or as an integer. The prover rejects code that
+  stores a pointer derived from a holder in a static or in memory outside that holder, or casts it
+  to an integer that escapes or reaches a writing call (pointer differences `p - base`, non-pointer
+  field reads, and stores back into the same holder are allowed). A call or a destructor changes a
+  value's invariant only where it gets that value, or a reference or pointer made from it; another
+  value with an invariant keeps it across the call. Two holders' claims are distinct blocks.
+- Passing a `&mut` into a holder's held block to a call that may panic (without passing the holder
+  itself) requires the holder's invariant to hold on unwind after the call's possible write, unless
+  the remaining suffix to return is ghost-only with no callee `ensures` and re-establishes the
+  invariant over ghost fields.
+- A reference given to a call at a parameter of an elided lifetime (`x: &T`, `self: &Self`) ends with
+  the call, or with the call its result goes to: the callee keeps no pointer made from it. A local
+  borrowed only in that way changes at a later call only where that call gets it again.
 
 ## Patterns
 
-- **An invariant reads only its own struct's fields.** A struct that holds a pointer states the size of
+- **An invariant reads only its own struct's fields, and the memory of blocks it holds** (Invariants
+  That Read Their Blocks). A struct that holds a pointer states the size of
   the pointee's block: `invariant self.next == null || Global::owns(self.next, sizeof(Node), alignof(Node))`.
   A node list holds each node through the node before it, and the list's freeing loop names the next
   node in its `invariant`: the `dealloc` of a node gives its `next` block to the loop.
