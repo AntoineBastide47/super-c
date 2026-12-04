@@ -2486,11 +2486,14 @@ pub(package) struct TyProj {
     pub(package) owner: TypeId, // the reflected type (may be a generic param); Ty.module is the binder's module
     pub(package) binder: NodeId, // the NODE_INLINE_FOR the projection belongs to
 }
-/// The `Ty.qualifier` bits of a TYPE_FUNCTION that is a function-pointer type (`fn(A) R`): its
+/// The `Ty.qualifier` bits of a TYPE_FUNCTION. FN_SIG marks a function-pointer type (`fn(A) R`): its
 /// payload is a signature record (`TyFn.sig`), not a declaration, so two spellings of one signature
 /// are one type and substitution reaches its parameters and result. FN_MOVE marks `move fn(..)`.
+/// FN_INST marks a closure declared inside a generic function: `TyFn.decl` is the closure node and
+/// `TyFn.sig` indexes an instance-table record holding `(module, owner_fn, enclosing_args)`.
 pub(package) const FN_SIG: u8 = 1;
 pub(package) const FN_MOVE: u8 = 2;
+pub(package) const FN_INST: u8 = 4;
 /// The lifetime classes of a function-pointer type (`TyInstance.lts`), one per lifetime position
 /// of its results then its parameters (`Package::lt_walk`; `Ast::sig_lt_class`). 0: every position
 /// has its own lifetime, which an elided result takes from the only input position (Rust's
@@ -2654,13 +2657,19 @@ extend Ty {
         return self.kind == TypeKind::TYPE_FUNCTION && (self.qualifier & FN_SIG) != 0;
     }
 
+    /// A closure declared inside a generic function: declaration plus enclosing generic args.
+    pub(package) const fn fn_inst(self: &Self) bool {
+        return self.kind == TypeKind::TYPE_FUNCTION && (self.qualifier & FN_INST) != 0;
+    }
+
     /// The instance-table record this type's payload names, whose `args` are its child types: an
-    /// instance's, a dyn's, a function-pointer type's signature. NO_REC for any other type.
+    /// instance's, a dyn's, a function-pointer type's signature, or a parameterized closure's args.
+    /// NO_REC for any other type.
     pub(package) const fn rec(self: &Self) u32 {
         if self.kind == TypeKind::TYPE_INSTANCE || self.kind == TypeKind::TYPE_DYN || self.kind == TypeKind::TYPE_ASSOC {
             return self.as_data.inst;
         }
-        if self.fn_sig() {
+        if self.fn_sig() || self.fn_inst() {
             return self.as_data.fnp.sig;
         }
         return NO_REC;
@@ -2668,7 +2677,7 @@ extend Ty {
 
     /// Point the payload at record `r` (the type must have one: see `rec`).
     pub(package) const fn set_rec(self: &mut Self, r: u32) {
-        if self.fn_sig() {
+        if self.fn_sig() || self.fn_inst() {
             self.as_data.fnp.sig = r;
         } else {
             self.as_data.inst = r;
@@ -3701,6 +3710,34 @@ extend TypePool {
         return self.intern_g(Ty { kind: TYPE_ASSOC, module: module, as_data: TyAs { inst: idx } });
     }
 
+    /// `Ast::intern_closure_inst` for this table.
+    pub(package) fn intern_closure_inst_g(
+        self: &mut Self,
+        module: ModuleId,
+        decl: NodeId,
+        owner: NodeId,
+        args: *const TypeId,
+        n: u8,
+    ) TypeId {
+        let mut m = n;
+        if m > 8 {
+            m = 8;
+        }
+        let mut it = TyInstance { module: module, decl: owner, n: m };
+        for j in 0..m {
+            unsafe it.args[j] = unsafe args[j];
+        }
+        let idx = self.insert_inst(&it);
+        return self.intern_g(
+            Ty {
+                kind: TYPE_FUNCTION,
+                qualifier: FN_INST,
+                module: module,
+                as_data: TyAs { fnp: TyFn { decl: decl, sig: idx } },
+            },
+        );
+    }
+
     /// The function-pointer type `qual` of signature record `it` (children already this table's),
     /// canonical as `Ast::intern_sig_rec` makes it.
     pub(package) fn intern_sig_g(self: &mut Self, it: &TyInstance, qual: u8) TypeId {
@@ -4585,7 +4622,7 @@ extend Ast {
             c.as_data.arr = t.as_data.arr;
         } else if t.kind == TypeKind::TYPE_FIELD_PROJECTION {
             c.as_data.proj = t.as_data.proj; // both words are significant: owner AND binder
-        } else if t.fn_sig() {
+        } else if t.fn_sig() || t.fn_inst() {
             c.as_data.fnp = t.as_data.fnp;
         } else if t.kind != TypeKind::TYPE_ERROR && t.kind != TypeKind::TYPE_NEVER {
             c.as_data.decl = t.as_data.decl; // every 4-byte arm (decl/elem/inst/builtin) overlays these bytes
@@ -4942,6 +4979,41 @@ extend Ast {
             it.args[7] = self.intern_sig_i(unsafe (slots + 7), 0, total - 7, FN_SIG, 0);
         }
         return self.intern_sig_rec(&it, q);
+    }
+
+    /// A closure declared inside generic function `owner` of `module`, parameterized by `args[0..n]`.
+    pub(package) fn intern_closure_inst(
+        self: &mut Self,
+        module: ModuleId,
+        decl: NodeId,
+        owner: NodeId,
+        args: *const TypeId,
+        n: u8,
+    ) TypeId {
+        let mut m = n;
+        if m > 8 {
+            m = 8;
+        }
+        let mut it = TyInstance { module: module, decl: owner, n: m };
+        for j in 0..m {
+            let a = unsafe args[j];
+            if a == TYPE_ERROR {
+                return TYPE_ERROR;
+            }
+            unsafe it.args[j] = a;
+        }
+        self.ilock_enter();
+        let idx = self.intern_rec(&it);
+        let r = self.intern_type(
+            Ty {
+                kind: TYPE_FUNCTION,
+                qualifier: FN_INST,
+                module: module,
+                as_data: TyAs { fnp: TyFn { decl: decl, sig: idx } },
+            },
+        );
+        self.ilock_leave();
+        return r;
     }
 
     /// The function-pointer type `q` (FN_SIG, maybe FN_MOVE) of signature record `it`. A single
@@ -5620,7 +5692,7 @@ extend Ast {
             },
             TYPE_FUNCTION => {
                 let mut it = TyInstance { module: 0, decl: NODE_NONE, n: 0 };
-                if ty.fn_sig() {
+                if ty.fn_sig() || ty.fn_inst() {
                     it = *src.instance(ty.as_data.fnp.sig);
                     for i in 0..it.n {
                         unsafe it.args[i] = self.reintern(src, unsafe it.args[i]);
@@ -5628,6 +5700,8 @@ extend Ast {
                 }
                 let r9 = if ty.fn_sig() {
                     self.intern_sig_rec(&it, ty.qualifier)
+                } else if ty.fn_inst() {
+                    self.intern_closure_inst(ty.module, ty.as_data.fnp.decl, it.decl, &it.args[0], it.n)
                 } else {
                     self.intern_type(ty)
                 };
@@ -6197,6 +6271,58 @@ extend Ast {
             return -1;
         }
         return self.ext(c).extend_def.generics.len as i32;
+    }
+
+    /// Enclosing non-lifetime generic parameter nodes of `fn_node` in canonical order:
+    /// enclosing extend's generics (or interface's `Self` node then interface's generics),
+    /// then `fn_node`'s own generics. Writes up to 8 nodes into `out` and returns total count.
+    pub(package) fn fn_enclosing_generics(self: &Self, fn_node: NodeId, out: *mut NodeId) u32 {
+        if fn_node == NODE_NONE || self.at_const(fn_node).kind != NodeKind::NODE_FUNCTION {
+            return 0;
+        }
+        let mut n: u32 = 0;
+        let cont = self.container_of(fn_node);
+        if cont != NODE_NONE {
+            let ck = self.at_const(cont).kind;
+            if ck == NodeKind::NODE_EXTEND {
+                let eg = self.ext(cont).extend_def.generics;
+                for i in 0..eg.len {
+                    let gp = unsafe self.list(eg)[i as usize];
+                    if !unsafe self.ext(gp).generic_param.is_lifetime {
+                        if n < 8 {
+                            unsafe out[n as usize] = gp;
+                        }
+                        n += 1;
+                    }
+                }
+            } else if ck == NodeKind::NODE_INTERFACE {
+                if n < 8 {
+                    unsafe out[n as usize] = cont;
+                }
+                n += 1;
+                let ig = self.ext(cont).interface_def.generics;
+                for i in 0..ig.len {
+                    let gp = unsafe self.list(ig)[i as usize];
+                    if !unsafe self.ext(gp).generic_param.is_lifetime {
+                        if n < 8 {
+                            unsafe out[n as usize] = gp;
+                        }
+                        n += 1;
+                    }
+                }
+            }
+        }
+        let fg = self.ext(fn_node).function.generics;
+        for i in 0..fg.len {
+            let gp = unsafe self.list(fg)[i as usize];
+            if !unsafe self.ext(gp).generic_param.is_lifetime {
+                if n < 8 {
+                    unsafe out[n as usize] = gp;
+                }
+                n += 1;
+            }
+        }
+        return n;
     }
 
     /// Record `container` as the extend or interface of every node in `items`, or forget it

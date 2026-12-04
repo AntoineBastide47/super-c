@@ -2100,7 +2100,7 @@ extend Interp {
         }
         if y.kind == TypeKind::TYPE_INSTANCE || y.is_vec() || y.kind == TypeKind::TYPE_ASSOC || y.kind == TypeKind::TYPE_DYN && a.instance(
             y.as_data.inst,
-        ).decl != NODE_NONE || y.fn_sig() {
+        ).decl != NODE_NONE || y.fn_sig() || y.fn_inst() {
             let mut it = TyInstance {};
             if !a.targs_of(t, &mut it) {
                 it = *a.instance(y.rec());
@@ -2117,6 +2117,8 @@ extend Interp {
             }
             *out = if y.fn_sig() {
                 unsafe (*da).intern_sig_rec(&it, y.qualifier)
+            } else if y.fn_inst() {
+                unsafe (*da).intern_closure_inst(y.module, y.as_data.fnp.decl, it.decl, &it.args[0], it.n)
             } else if y.kind == TypeKind::TYPE_DYN {
                 unsafe (*da).intern_dyn(it.module, it.decl, &it.args[0], it.n, y.qualifier)
             } else {
@@ -4104,6 +4106,8 @@ extend Interp {
             args.push(v);
         }
         let mut closure = false;
+        let mut clos_tm: ModuleId = 0;
+        let mut clos_ty = TYPE_NONE;
         if fnode == NODE_NONE {
             // indirect call: a function value or a closure environment
             let fv = self.operand(b, env, t.a);
@@ -4121,6 +4125,8 @@ extend Interp {
                 fm = unsafe (*op).dm;
                 fnode = unsafe (*op).dn;
                 closure = true;
+                clos_tm = fv.tm;
+                clos_ty = fv.ty;
                 let ncap = unsafe (*op).slots.len();
                 for ci in 0..ncap {
                     args.push(unsafe (*self.obj_ptr(fv.i as u32)).slots[ci]);
@@ -4130,6 +4136,24 @@ extend Interp {
             }
         }
         let mut binds = Vector::<ISub>::new();
+        if closure && clos_ty != TYPE_NONE {
+            let mut ctm = clos_tm;
+            let mut ctt = clos_ty;
+            let _ = self.rty(clos_tm, clos_ty, &mut ctm, &mut ctt);
+            let cy = *unsafe (*self.p().module_ast_const(ctm)).type_at(ctt);
+            if cy.fn_inst() {
+                let it = *unsafe (*self.p().module_ast_const(ctm)).instance(cy.as_data.fnp.sig);
+                let mut pbuf: [NodeId; 8] = [[0] = NODE_NONE];
+                let np = unsafe (*self.p().module_ast_const(it.module)).fn_enclosing_generics(it.decl, &mut pbuf[0]);
+                let mut k: u32 = 0;
+                while k < np && k < it.n as u32 {
+                    binds.push(
+                        ISub { pmod: it.module, pnode: pbuf[k as usize], am: ctm, at: unsafe it.args[k as usize] },
+                    );
+                    k += 1;
+                }
+            }
+        }
         let mut ext_bound = false; // a keyed conformance search bound the extend's parameters
         let mut is_extern = false;
         {
@@ -7069,7 +7093,7 @@ extend Interp {
                 }
                 unsafe (*self.obj_ptr(id)).slots.set(i as usize, cv);
             }
-            return IVal { kind: IV_OBJ, tm: b.module, ty: rv.target, i: id, f: 0.0 };
+            return IVal { kind: IV_OBJ, tm: b.module, ty: self.vty(b, rv.target), i: id, f: 0.0 };
         }
         if rv.kind == ir::RV_LEN {
             let mut v = self.read_place(b, env, rv.a);

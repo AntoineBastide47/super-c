@@ -870,6 +870,28 @@ extend Mangler {
         }
         return n as usize;
     }
+    /// Bind a parameterized closure's enclosing generic parameters to its `FN_INST` arguments.
+    /// Returns the binding count for `pop_subs` (0 when `y` is not `FN_INST`).
+    pub(package) fn push_closure_subs(self: &mut Self, am: ModuleId, y: &Ty) usize {
+        if !y.fn_inst() {
+            return 0;
+        }
+        let it = *unsafe (*self.p().module_ast_const(am)).instance(y.as_data.fnp.sig);
+        let mut pbuf: [NodeId; 8] = [[0] = NODE_NONE];
+        let np = unsafe (*self.p().module_ast_const(it.module)).fn_enclosing_generics(it.decl, &mut pbuf[0]);
+        let lim = self.subs.len() as u32;
+        let mut n: u32 = 0;
+        while n < np && n < it.n as u32 {
+            self.subs.push(
+                MSub { pm: it.module, pnode: pbuf[n as usize], am: am, at: unsafe it.args[n as usize], lim: lim },
+            );
+            n += 1;
+        }
+        if n != 0 {
+            self.subs_gen += 1;
+        }
+        return n as usize;
+    }
     /// Re-push a recorded binding, keeping its env boundary (demand chains rebuild from index 0).
     pub(package) fn push_msub(self: &mut Self, sb: MSub) {
         self.subs.push(sb);
@@ -1209,7 +1231,7 @@ extend Mangler {
             *out = unsafe (*da).intern_type(nt);
             return true;
         }
-        if y.kind == TypeKind::TYPE_INSTANCE || y.kind == TypeKind::TYPE_ASSOC || y.kind == TypeKind::TYPE_DYN || y.fn_sig() {
+        if y.kind == TypeKind::TYPE_INSTANCE || y.kind == TypeKind::TYPE_ASSOC || y.kind == TypeKind::TYPE_DYN || y.fn_sig() || y.fn_inst() {
             let mut it = *unsafe (*pa).instance(y.rec());
             if y.kind == TypeKind::TYPE_DYN && it.decl == NODE_NONE {
                 return false; // a `dyn fn` over parameters
@@ -1226,6 +1248,8 @@ extend Mangler {
             }
             *out = if y.fn_sig() {
                 unsafe (*da).intern_sig_rec(&it, y.qualifier)
+            } else if y.fn_inst() {
+                unsafe (*da).intern_closure_inst(y.module, y.as_data.fnp.decl, it.decl, &it.args[0], it.n)
             } else if y.kind == TypeKind::TYPE_DYN {
                 unsafe (*da).intern_dyn(it.module, it.decl, &it.args[0], it.n, y.qualifier)
             } else {
@@ -1842,19 +1866,25 @@ extend Mangler {
     pub(package) fn def_key(self: &mut Self, pm: ModuleId, t: TypeId) u64 {
         let mut rm = pm;
         let mut rt = t;
-        if !self.resolve(pm, t, &mut rm, &mut rt) {
+        let mut env: usize = 0;
+        if !self.resolve_env(pm, t, &mut rm, &mut rt, &mut env) {
             return 0;
         }
         let y = *unsafe (*self.p().module_ast_const(rm)).type_at(rt);
         if y.kind == TypeKind::TYPE_ARRAY {
-            return self.def_key(rm, y.as_data.arr.elem);
+            let h0 = self.hide_from(env, rm, rt);
+            let k = self.def_key(rm, y.as_data.arr.elem);
+            self.unhide(h0);
+            return k;
         }
         if y.kind == TypeKind::TYPE_SIMD {
             // A vector's definition is its pack (`vec_pack`), named as its symbol segment.
+            let h0 = self.hide_from(env, rm, rt);
             let mut nm = String::new();
             let ne = replace(&mut self.no_edges, true);
             let ok = self.type_m(rm, rt, &mut nm);
             self.no_edges = ne;
+            self.unhide(h0);
             return pick(ok, fnv(&nm), 0u64);
         }
         let mut key: u64 = 0;
@@ -1869,7 +1899,13 @@ extend Mangler {
             if cf == null || unsafe (&*cf).ncaps == 0 {
                 return 0;
             }
-            key = 1u64 << 61 | y.module as u64 << 32 | y.as_data.decl as u64;
+            if y.fn_inst() {
+                if y.concrete {
+                    key = 1u64 << 62 | rm as u64 << 32 | rt as u64;
+                }
+            } else if self.clos_sfx.len() == 0 {
+                key = 1u64 << 61 | y.module as u64 << 32 | y.as_data.decl as u64;
+            }
         } else {
             return 0;
         }
@@ -1882,6 +1918,7 @@ extend Mangler {
             }
         }
         // Spell the name with no side effect: no use edge, no aggregate request.
+        let h0 = self.hide_from(env, rm, rt);
         let agg = self.agg_on;
         let ne = self.no_edges;
         self.agg_on = false;
@@ -1893,11 +1930,12 @@ extend Mangler {
             let it = *unsafe (*self.p().module_ast_const(rm)).instance(y.as_data.inst);
             ok = self.inst_name(rm, &it, &mut nm);
         } else {
-            self.closure_sym(y.module, y.as_data.decl, &mut nm);
+            ok = self.closure_sym_ty(rm, &y, &mut nm);
             nm.push_str("_env");
         }
         self.no_edges = ne;
         self.agg_on = agg;
+        self.unhide(h0);
         let h = if ok {
             fnv(&nm)
         } else {
@@ -2114,10 +2152,7 @@ extend Mangler {
         }
     }
 
-    /// `<modpfx>closure_<node>` (`closure_b<index>` for a closure of the body arena): a hoisted
-    /// closure's C symbol (generic-instantiation suffixes are appended by the caller that knows the
-    /// instantiation).
-    pub(package) fn closure_sym(self: &mut Self, m: ModuleId, id: NodeId, out: &mut String) {
+    fn closure_sym_base(self: &mut Self, m: ModuleId, id: NodeId, out: &mut String) {
         self.modpfx(m, out);
         // By its owner's name key and offset (`graph::items::stable_name`): an item added or removed
         // elsewhere in its module renames no closure.
@@ -2133,6 +2168,50 @@ extend Mangler {
                 out.push_u64(id);
             }
         }
+    }
+
+    /// Hoisted closure symbol for closure type `y` (pool `pm`): appends `FN_INST`'s enclosing
+    /// generic arguments when parameterized, else the active `clos_sfx` when `y`'s node is local.
+    pub(package) fn closure_sym_ty(self: &mut Self, pm: ModuleId, y: &Ty, out: &mut String) bool {
+        let st = out.len();
+        self.closure_sym_base(y.module, y.as_data.decl, out);
+        if y.fn_inst() {
+            let it = *unsafe (*self.p().module_ast_const(pm)).instance(y.as_data.fnp.sig);
+            for i in 0..it.n {
+                out.push_str("__");
+                if !self.type_m(pm, unsafe it.args[i as usize], out) {
+                    out.truncate(st);
+                    return false;
+                }
+            }
+            return true;
+        }
+        if self.clos_sfx.len() != 0 {
+            for i in 0..self.clos_ids.len() {
+                if *self.clos_ids.at(i) == y.as_data.decl {
+                    out.push_string(&self.clos_sfx);
+                    break;
+                }
+            }
+        }
+        return true;
+    }
+
+    /// `<modpfx>closure_<node>` (`closure_b<index>` for a closure of the body arena): a hoisted
+    /// closure's C symbol (generic-instantiation suffixes come from `FN_INST` when parameterized,
+    /// else `clos_sfx` for local closures).
+    pub(package) fn closure_sym(self: &mut Self, m: ModuleId, id: NodeId, out: &mut String) {
+        if !Ast::in_body(id) {
+            let ct = unsafe (*self.p().module_ast_const(m)).type_of(id);
+            if ct != TYPE_NONE {
+                let cy = *unsafe (*self.p().module_ast_const(m)).type_at(ct);
+                if cy.fn_inst() {
+                    let _ = self.closure_sym_ty(m, &cy, out);
+                    return;
+                }
+            }
+        }
+        self.closure_sym_base(m, id, out);
         if self.clos_sfx.len() != 0 {
             for i in 0..self.clos_ids.len() {
                 if *self.clos_ids.at(i) == id {
@@ -2265,8 +2344,7 @@ extend Mangler {
         if y.kind == TypeKind::TYPE_FUNCTION {
             let cf = unsafe (*self.p().module_ast_const(y.module)).closure_fact(y.as_data.decl);
             if cf != null && unsafe (&*cf).is_closure {
-                self.closure_sym(y.module, y.as_data.decl, out);
-                return true;
+                return self.closure_sym_ty(pm, &y, out);
             }
             if cf == null && unsafe (*self.p().module_ast_const(y.module)).at_const(y.as_data.decl).kind == NodeKind::NODE_FUNCTION {
                 self.qualified(y.module, unsafe (*self.p().module_ast_const(y.module)).ext_name(y.as_data.decl), out);
@@ -2448,6 +2526,7 @@ extend Mangler {
         let sm = pick(y.fn_sig(), pm, y.module);
         let fa = self.p().module_ast_const(sm);
         let cf = unsafe (*fa).closure_fact(y.as_data.decl);
+        let cn = self.push_closure_subs(pm, y);
         let nr = sig_len(fa, y, cf, true);
         let rty = if nr == 1 {
             sig_ty(fa, y, cf, true, 0)
@@ -2471,16 +2550,22 @@ extend Mangler {
             if !ok {
                 out.truncate(st);
             }
+            if cn != 0 {
+                self.pop_subs(cn);
+            }
             return ok;
         }
         if rty == TYPE_NONE || self.is_zst(sm, rty) {
             let st = out.len();
             out.push_str("void ");
-            if !self.fn_ptr_decl(sm, fa, y, cf, decl, out) {
+            let ok = self.fn_ptr_decl(sm, fa, y, cf, decl, out);
+            if !ok {
                 out.truncate(st);
-                return false;
             }
-            return true;
+            if cn != 0 {
+                self.pop_subs(cn);
+            }
+            return ok;
         }
         let mut inner = switch self.fp_bufs.pop() {
             Some(b) => b,
@@ -2489,6 +2574,9 @@ extend Mangler {
         let ok = self.fn_ptr_decl(sm, fa, y, cf, decl, &mut inner) && self.ret_ctype(sm, rty, &inner, out);
         inner.truncate(0);
         self.fp_bufs.push(inner);
+        if cn != 0 {
+            self.pop_subs(cn);
+        }
         return ok;
     }
 
@@ -3815,21 +3903,31 @@ extend Mangler {
             let sm = pick(y.fn_sig(), rm, y.module);
             let fa = self.p().module_ast_const(sm);
             let cf = unsafe (*fa).closure_fact(y.as_data.decl);
+            let cn = self.push_closure_subs(rm, &y);
+            let mut hit = false;
             for k in 0..2u32 {
+                if hit {
+                    break;
+                }
                 for i in 0..sig_len(fa, &y, cf, k == 1) {
                     if self.reaches_kind(sm, sig_ty(fa, &y, cf, k == 1, i), seen, depth + 1, mode) {
-                        return true;
+                        hit = true;
+                        break;
                     }
                 }
             }
-            if !y.fn_sig() && cf != null {
+            if !hit && !y.fn_sig() && cf != null {
                 for i in 0..unsafe (*cf).ncaps {
                     if self.reaches_kind(sm, unsafe (*fa).caps_of(cf)[i as usize].ty, seen, depth + 1, mode) {
-                        return true;
+                        hit = true;
+                        break;
                     }
                 }
             }
-            return false;
+            if cn != 0 {
+                self.pop_subs(cn);
+            }
+            return hit;
         }
         let mut it = TyInstance { n: 0 };
         let mut dm: ModuleId = 0;
@@ -4236,7 +4334,10 @@ extend Mangler {
             let cf = unsafe (*self.p().module_ast_const(y.module)).closure_fact(y.as_data.decl);
             if cf != null && unsafe (&*cf).ncaps != 0 {
                 let st = out.len();
-                self.closure_sym(y.module, y.as_data.decl, out);
+                if !self.closure_sym_ty(pm, &y, out) {
+                    out.truncate(st);
+                    return false;
+                }
                 if self.tn_on {
                     self.need_name(fnv_more(fnv(out.as_str().slice(st, out.len())), "_env"), self.ptr_depth == 0);
                 }
@@ -4691,8 +4792,12 @@ extend Mangler {
             let sm = pick(y.fn_sig(), rm, y.module);
             let fa = self.p().module_ast_const(sm);
             let cf = unsafe (*fa).closure_fact(y.as_data.decl);
+            let cn = self.push_closure_subs(rm, &y);
             let nr = sig_len(fa, &y, cf, true);
             if nr == 0 || nr == 1 && !self.arr_result(sm, sig_ty(fa, &y, cf, true, 0)) {
+                if cn != 0 {
+                    self.pop_subs(cn);
+                }
                 return false;
             }
             let mut tys = Vector::<TypeId>::new();
@@ -4702,6 +4807,9 @@ extend Mangler {
             let pd = replace(&mut self.ptr_depth, 0);
             let ok = self.ret_pack(sm, &tys, out);
             self.ptr_depth = pd;
+            if cn != 0 {
+                self.pop_subs(cn);
+            }
             return ok;
         }
         return false;

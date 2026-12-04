@@ -1480,6 +1480,7 @@ struct Prover<const B: usize> {
     // the blocks that allocator gives it (`alloc_only`), NONE for none.
     ao_memo: Map<u64, u32>,
     fp_busy: Vector<u64>,
+    ao_busy: Vector<u64>,
     // Per `fp_busy` entry: whether a call of it under way was taken to write nothing (`foot_of`), and whether
     // its footprint rests on such a guess of an entry below it.
     fp_guess: Vector<bool>,
@@ -2431,6 +2432,7 @@ extend<const B: usize> Prover<B> {
             fp_memo: Map::<u64, u64>::new(),
             ao_memo: Map::<u64, u32>::new(),
             fp_busy: Vector::<u64>::new(),
+            ao_busy: Vector::<u64>::new(),
             fp_guess: Vector::<bool>::new(),
             fp_rests: Vector::<bool>::new(),
             fp_par: Vector::<u32>::new(),
@@ -2609,6 +2611,10 @@ extend<const B: usize> Prover<B> {
         self.mp_why.clear();
         self.uw_memo.clear();
         self.raw_m.clear();
+        self.fp_memo.clear();
+        self.rp_memo.clear();
+        self.ao_memo.clear();
+        self.dp_memo.clear();
         let mut v = replace(self.rd.get_mut(), Vector::<u64>::new());
         v.sort();
         v.dedup();
@@ -19129,7 +19135,7 @@ extend<const B: usize> Prover<B> {
             return *v;
         }
         // A cycle or a deep chain: none, and not memoized.
-        if self.fp_busy.contains(&key) || self.fp_busy.len() >= FP_DEPTH {
+        if self.ao_busy.contains(&key) || self.ao_busy.len() >= FP_DEPTH {
             return NONE;
         }
         let cbp = self.kept(d);
@@ -19137,12 +19143,12 @@ extend<const B: usize> Prover<B> {
             self.ao_memo.insert(key, NONE);
             return NONE;
         }
-        self.fp_busy.push(key);
+        self.ao_busy.push(key);
         let n0 = self.subst.len();
         self.subst.extend_copy(binds);
         let r = self.alloc_only_body(unsafe &*cbp, free);
         self.subst.truncate(n0);
-        let _ = self.fp_busy.pop();
+        let _ = self.ao_busy.pop();
         self.ao_memo.insert(key, r);
         return r;
     }
@@ -24446,6 +24452,10 @@ extend<const B: usize> Prover<B> {
         );
         let dbad = replace(&mut self.def_bad, false);
         let om = replace(&mut self.mem, state);
+        let oesc = replace(&mut self.esc, Vector::<u32>::new());
+        let oviews = replace(&mut self.views, Vector::<u64>::new());
+        let osty = replace(&mut self.slot_ty, Vector::<TypeId>::new());
+        let osof = replace(&mut self.slot_of, Vector::<u32>::new());
         let ig = replace(&mut self.in_ghost, false);
         self.unfold += 1;
         self.chain_depth += 1;
@@ -24475,6 +24485,10 @@ extend<const B: usize> Prover<B> {
         self.chain_depth -= 1;
         self.unfold -= 1;
         self.in_ghost = ig;
+        self.slot_of = osof;
+        self.slot_ty = osty;
+        self.views = oviews;
+        self.esc = oesc;
         self.mem = om;
         // A path left out (`DEF_BLOCKS`): the call is defined only where the walked paths return. A write
         // through a `&mut` the walk cannot name: no value of the walk is known.
@@ -32482,6 +32496,8 @@ extend<const B: usize> Prover<B> {
             return;
         }
         self.omi_done = true;
+        // Package-wide scan: must not attribute unrelated modules' invariants to whichever body ran first.
+        let rd0 = replace(&mut self.rd_on, false);
         let k = unsafe &*self.keep;
         let mut stack = Vector::<DefId>::new();
         for j in 0..k.kept.len() {
@@ -32514,6 +32530,7 @@ extend<const B: usize> Prover<B> {
                 }
             }
         }
+        self.rd_on = rd0;
     }
 
     // That the `ty` value pointer `r` points to lies inside a block no shared parameter lends: one a callee
@@ -38231,6 +38248,7 @@ pub(package) fn check_kept(
     for k in 0..n {
         wide.push(!out[k] && pv.needs_wide(k));
     }
+    let _ = pv.take_reads();
     if p.jobs == 1 || n < 2 {
         let mut pw = Prover::<NUM_WIDE>::new(p, keep, pv.slice);
         pw.rd_on = true;

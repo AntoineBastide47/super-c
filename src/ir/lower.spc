@@ -2641,7 +2641,7 @@ extend Lowerer {
             let sa = unsafe &mut *(&*self.pkg).module_ast_ptr(self.module);
             return sa.intern_type(nt);
         }
-        if y.kind == TypeKind::TYPE_INSTANCE || y.fn_sig() {
+        if y.kind == TypeKind::TYPE_INSTANCE || y.fn_sig() || y.fn_inst() {
             let src = *self.f.instance(y.rec());
             let mut na = src;
             let mut changed = false;
@@ -2655,6 +2655,9 @@ extend Lowerer {
                 let sa = unsafe &mut *(&*self.pkg).module_ast_ptr(self.module);
                 if y.fn_sig() {
                     return sa.intern_sig_rec(&na, y.qualifier);
+                }
+                if y.fn_inst() {
+                    return sa.intern_closure_inst(y.module, y.as_data.fnp.decl, src.decl, &na.args[0], src.n);
                 }
                 return sa.intern_instance(src.module, src.decl, &na.args[0], src.n);
             }

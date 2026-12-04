@@ -8080,6 +8080,19 @@ extend<'a> TypeChecker<'a> {
             }
             return self.tc_assoc_make(src.module, src.decl, &na[0], src.n);
         }
+        if y.fn_inst() {
+            let src = *unsafe (*self.cur_ast()).instance(y.as_data.fnp.sig);
+            let mut na = Tys8 {};
+            let mut changed = false;
+            for i in 0..src.n {
+                na[i as usize] = self.subst_rec(unsafe src.args[i as usize], params, args, n, false);
+                changed = changed || na[i as usize] != unsafe src.args[i as usize];
+            }
+            if !changed {
+                return ty;
+            }
+            return unsafe (*self.cur_ast()).intern_closure_inst(y.module, y.as_data.fnp.decl, src.decl, &na[0], src.n);
+        }
         if y.fn_sig() || y.kind == TypeKind::TYPE_DYN && unsafe (*self.cur_ast()).dyn_fn_sig(&y) != TYPE_NONE {
             // A function-pointer type substitutes its signature record, a `dyn fn` its signature.
             let mut it = *unsafe (*self.cur_ast()).instance(y.rec());
@@ -25699,6 +25712,9 @@ extend TypeChecker {
             return self.tc_bound_arg_fits(wy.as_data.elem, cy.as_data.elem, fmod, gens, bound, g, depth + 1);
         }
         if wy.rec() != NO_REC {
+            if wy.fn_inst() && wy.as_data.fnp.decl != cy.as_data.fnp.decl {
+                return false;
+            }
             let wi = *unsafe (*self.cur_ast()).instance(wy.rec());
             let ci = *unsafe (*self.cur_ast()).instance(cy.rec());
             if wi.module != ci.module || wi.decl != ci.decl || wi.n != ci.n || wi.lts != ci.lts {
@@ -27876,14 +27892,14 @@ extend TypeChecker {
                 gargs[i as usize] = bound[i as usize];
             }
             gn = nexplicit;
-            // A closure written inside a generic body is monomorphized with that body, so its C form
-            // differs per instantiation. Binding it to ANOTHER function's type parameter would make
-            // that function's instance depend on which instantiation produced the closure, which the
-            // closure's type does not record, so both would collapse onto one wrong symbol.
-            if self.tc_fn_is_generic(self.cur_module(), self.icx.current_fn) {
+            // A closure inside a generic function with at most 8 enclosing generic parameters
+            // carries those parameters in its FN_INST type; only an enclosing generic with more
+            // than 8 parameters cannot record them in a TyInstance record.
+            let mut pbuf8: [NodeId; 8] = [[0] = NODE_NONE];
+            if unsafe (*self.cur_ast()).fn_enclosing_generics(self.icx.current_fn, &mut pbuf8[0]) > 8 {
                 let mut bad = false;
                 for i in 0..gn {
-                    if self.tc_is_local_closure(gargs[i as usize]) {
+                    if self.tc_is_local_closure(gargs[i as usize]) && !self.type_at(gargs[i as usize]).fn_inst() {
                         bad = true;
                     }
                 }
@@ -31830,9 +31846,20 @@ extend TypeChecker {
         }
         let ref_caps = (unsafe (*a).ext(id).closure.ref_caps) as u64;
         unsafe (*self.cur_ast()).record_closure(id, true, cparams.len, nrets, mut_caps, ref_caps, cfs);
-        return unsafe (*self.cur_ast()).intern_type(
-            Ty { kind: TYPE_FUNCTION, module: self.cur_module(), as_data: TyAs { decl: id } },
-        );
+        let cm = self.cur_module();
+        let owner = self.icx.current_fn;
+        let mut pbuf: [NodeId; 8] = [[0] = NODE_NONE];
+        let np = unsafe (*self.cur_ast()).fn_enclosing_generics(owner, &mut pbuf[0]);
+        if np > 0 && np <= 8 {
+            let mut gargs = Tys8 {};
+            for i in 0..np {
+                gargs[i as usize] = unsafe (*self.cur_ast()).intern_type(
+                    Ty { kind: TYPE_GENERIC, module: cm, as_data: TyAs { decl: pbuf[i as usize] } },
+                );
+            }
+            return unsafe (*self.cur_ast()).intern_closure_inst(cm, id, owner, &gargs[0], np as u8);
+        }
+        return unsafe (*self.cur_ast()).intern_type(Ty { kind: TYPE_FUNCTION, module: cm, as_data: TyAs { decl: id } });
     }
 
     // Record method `md` (`index` or `index_mut` of `recv`) as what index expression `id` calls,

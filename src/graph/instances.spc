@@ -518,7 +518,7 @@ extend InstGraph {
             d = self.nest_depth(a, y.as_data.elem);
         } else if y.arr_like() {
             d = self.nest_depth(a, y.as_data.arr.elem);
-        } else if y.kind == TypeKind::TYPE_INSTANCE || y.fn_sig() {
+        } else if y.kind == TypeKind::TYPE_INSTANCE || y.fn_sig() || y.fn_inst() {
             let it = *a.instance(y.rec());
             for i in 0..it.n {
                 d = d.max(self.nest_depth(a, unsafe it.args[i]));
@@ -647,6 +647,13 @@ extend InstGraph {
                         unsafe it.args[i as usize] = self.subst_intern(a, unsafe it.args[i as usize], frame, depth + 1);
                     }
                     g.intern_sig_g(&it, y.qualifier)
+                } else if y.fn_inst() {
+                    let it = *a.instance(y.as_data.fnp.sig);
+                    let mut na: [TypeId; 8] = [[0] = TYPE_NONE];
+                    for i in 0..it.n {
+                        unsafe na[i as usize] = self.subst_intern(a, unsafe it.args[i as usize], frame, depth + 1);
+                    }
+                    g.intern_closure_inst_g(y.module, y.as_data.fnp.decl, it.decl, &na[0], it.n)
                 } else if t != TYPE_NONE && (t & TYPE_PROV) == 0 {
                     t
                 } else {
@@ -1646,7 +1653,7 @@ extend InstGraph {
             }
             return;
         }
-        if y.fn_sig() {
+        if y.fn_sig() || y.fn_inst() {
             let it = *a.instance(y.as_data.fnp.sig);
             for i in 0..it.n {
                 self.note_type(a, unsafe it.args[i], frame, depth + 1);

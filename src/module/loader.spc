@@ -2936,7 +2936,11 @@ fn pub_key(batch: &TypePool, fin: &Vector<TypeId>, ifin: &mut Vector<u32>, g: &m
         for q in 0..it.n {
             unsafe k.w[2 + q as usize] = unsafe it.args[q as usize];
         }
-        k.w[10] = it.lts;
+        k.w[10] = if y.fn_inst() {
+            y.as_data.fnp.decl
+        } else {
+            it.lts
+        };
     } else if kd == TypeKind::TYPE_CONST {
         k.w[1] = y.as_data.value as u64;
     } else {
@@ -7205,7 +7209,7 @@ extend Package {
             *out = unsafe (*da).intern_type(nt);
             return true;
         }
-        if y.kind == TypeKind::TYPE_INSTANCE || y.kind == TypeKind::TYPE_ASSOC || y.kind == TypeKind::TYPE_DYN || y.fn_sig() {
+        if y.kind == TypeKind::TYPE_INSTANCE || y.kind == TypeKind::TYPE_ASSOC || y.kind == TypeKind::TYPE_DYN || y.fn_sig() || y.fn_inst() {
             let mut it = *unsafe (*pa).instance(y.rec());
             if y.kind == TypeKind::TYPE_DYN && it.decl == NODE_NONE {
                 return false;
@@ -7222,6 +7226,8 @@ extend Package {
             }
             *out = if y.fn_sig() {
                 unsafe (*da).intern_sig_rec(&it, y.qualifier)
+            } else if y.fn_inst() {
+                unsafe (*da).intern_closure_inst(y.module, y.as_data.fnp.decl, it.decl, &it.args[0], it.n)
             } else if y.kind == TypeKind::TYPE_DYN {
                 unsafe (*da).intern_dyn(it.module, it.decl, &it.args[0], it.n, y.qualifier)
             } else {

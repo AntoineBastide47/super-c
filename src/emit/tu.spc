@@ -193,7 +193,8 @@ extend TuEmit {
     pub(package) fn field_dep(self: &mut Self, pm: ModuleId, t: TypeId) bool {
         let mut rm = pm;
         let mut rt = t;
-        if !self.mg.resolve(pm, t, &mut rm, &mut rt) {
+        let mut env: usize = 0;
+        if !self.mg.resolve_env(pm, t, &mut rm, &mut rt, &mut env) {
             return false;
         }
         let a = self.p().module_ast_const(rm);
@@ -233,8 +234,12 @@ extend TuEmit {
             let ca = self.p().module_ast_const(y.module);
             let cf = unsafe (*ca).closure_fact(y.as_data.decl);
             if cf != null && unsafe (&*cf).ncaps != 0 {
+                let h0 = self.mg.hide_from(env, rm, rt);
                 let mut nm = String::new();
-                self.mg.closure_sym(y.module, y.as_data.decl, &mut nm);
+                if !self.mg.closure_sym_ty(rm, &y, &mut nm) {
+                    self.mg.unhide(h0);
+                    return false;
+                }
                 nm.push_str("_env");
                 let key = fnv(&nm);
                 let st = switch self.state.get(&key) {
@@ -242,6 +247,7 @@ extend TuEmit {
                     None => 0u64,
                 };
                 if st != 0 {
+                    self.mg.unhide(h0);
                     return st != 1;
                 }
                 self.state.insert(key, 1);
@@ -254,6 +260,7 @@ extend TuEmit {
                 let mut body = String::from_str("struct ");
                 body.push_str(&nm);
                 body.push_str(" { ");
+                let cn = self.mg.push_closure_subs(rm, &y);
                 let mut ok = true;
                 let mut cmat: usize = 0;
                 for k in 0..unsafe (&*cf).ncaps {
@@ -280,6 +287,10 @@ extend TuEmit {
                     }
                     body.push_str("; ");
                 }
+                if cn != 0 {
+                    self.mg.pop_subs(cn);
+                }
+                self.mg.unhide(h0);
                 if cmat == 0 {
                     // Every capture is zero-sized: C cannot define an empty struct, so keep ONE
                     // byte; the env is a compiler-internal carrier with no semantic layout, and

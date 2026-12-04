@@ -394,7 +394,7 @@ fn unify(
         }
         return;
     }
-    if y.kind == TypeKind::TYPE_INSTANCE || y.fn_sig() && z.fn_sig() {
+    if y.kind == TypeKind::TYPE_INSTANCE || y.fn_sig() && z.fn_sig() || y.fn_inst() && z.fn_inst() && y.as_data.fnp.decl == z.as_data.fnp.decl {
         let yi = *(unsafe &*p.module_ast_const(km)).instance(y.rec());
         let zi = *(unsafe &*p.module_ast_const(cm)).instance(z.rec());
         if yi.module == zi.module && yi.decl == zi.decl && yi.n == zi.n {
@@ -550,6 +550,19 @@ fn xty_ty(pkg: *const loader::Package, km: ModuleId, kt: TypeId, y: Ty, cm: Modu
                 }
                 if ok {
                     r = ca.intern_sig_rec(&it, y.qualifier);
+                }
+            } else if y.fn_inst() {
+                let mut it = *ka.instance(y.as_data.fnp.sig);
+                let mut ok = true;
+                for i in 0..it.n {
+                    let ai = xty(pkg, km, unsafe it.args[i as usize], cm, binds, depth + 1);
+                    if ai == TYPE_NONE {
+                        ok = false;
+                    }
+                    unsafe it.args[i as usize] = ai;
+                }
+                if ok {
+                    r = ca.intern_closure_inst(y.module, y.as_data.fnp.decl, it.decl, &it.args[0], it.n);
                 }
             } else if binds.len() == 0 {
                 r = kt;

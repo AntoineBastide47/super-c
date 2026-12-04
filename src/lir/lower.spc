@@ -463,9 +463,11 @@ extend Lower {
     fn ty_raw(self: &mut Self, c: &mut cbe::CEmit, m: ModuleId, t: TypeId, out: &mut TyI) bool {
         let mut rm = m;
         let mut rt = t;
-        if !c.mg.resolve(m, t, &mut rm, &mut rt) {
+        let mut env: usize = 0;
+        if !c.mg.resolve_env(m, t, &mut rm, &mut rt, &mut env) {
             rm = m;
             rt = t;
+            env = c.mg.subs.len();
         }
         let y = *Lower::ast(c, rm).type_at(rt);
         let pb = self.pkg.ptr_bytes;
@@ -503,7 +505,10 @@ extend Lower {
             let mut tys = Vector::<TypeId>::new();
             let mut by_ref: u64 = 0;
             if !y.fn_sig() && Lower::ast(c, y.module).closure_env(y.as_data.decl, &mut tys, &mut by_ref) {
-                return self.mem_ty(c, rm, rt, out);
+                let h0 = c.mg.hide_from(env, rm, rt);
+                let ok = self.mem_ty(c, rm, rt, out);
+                c.mg.unhide(h0);
+                return ok;
             }
             *out = ptr;
             return true;
@@ -1115,24 +1120,36 @@ extend Lower {
             if cf == null {
                 return false;
             }
+            let cn = c.mg.push_closure_subs(rm, &y);
             let mut off: u32 = 0;
             for k in 0..unsafe (&*cf).ncaps {
                 let ct = unsafe a.caps_of(cf)[k as usize].ty;
                 let mut ti = TyI { cls: 0 };
                 if !self.ty(c, y.module, ct, &mut ti) {
+                    if cn != 0 {
+                        c.mg.pop_subs(cn);
+                    }
                     return false;
                 }
                 if ti.cls == VC_ZST {
                     continue;
                 }
                 let byref = ((unsafe (&*cf).mut_caps | unsafe (&*cf).ref_caps) >> k as u64 & 1) != 0;
+                let mut fm = y.module;
+                let mut ft = TYPE_NONE;
+                if !byref {
+                    ft = ct;
+                    if !c.mg.ground(y.module, ct, y.module, &mut ft) {
+                        let _ = c.mg.resolve(y.module, ct, &mut fm, &mut ft);
+                    }
+                }
                 let sz = ast::pick(byref, self.pkg.ptr_bytes, ti.size);
                 let al = ast::pick(byref, self.pkg.ptr_bytes, ti.align);
                 off = round_up(off, al);
                 out.push(
                     FieldAt {
-                        m: y.module,
-                        t: ast::pick(byref, TYPE_NONE, ct),
+                        m: fm,
+                        t: ft,
                         off: off,
                         idx: k,
                         node: NODE_NONE,
@@ -1141,6 +1158,9 @@ extend Lower {
                     },
                 );
                 off += sz;
+            }
+            if cn != 0 {
+                c.mg.pop_subs(cn);
             }
             return true;
         }
@@ -7098,6 +7118,7 @@ extend Lower {
         self.pmty = T_NONE;
         let mut pm = callee.module;
         let mut pty = TYPE_NONE;
+        let mut clos_n: usize = 0;
         if callee.node == NODE_NONE {
             // An indirect call: a function pointer's signature, else a closure's declaration.
             if self.ind_t == TYPE_NONE {
@@ -7121,6 +7142,7 @@ extend Lower {
                         return AM_VAL;
                     }
                     pty = da.cap_facts[(unsafe (*cf).cap_start + unsafe (*cf).ncaps + i) as usize].ty;
+                    clos_n = c.mg.push_closure_subs(self.ind_m, &iy);
                 } else {
                     let fnn = da.at_const(iy.as_data.decl);
                     if fnn.kind != NodeKind::NODE_FUNCTION || i >= da.ext(iy.as_data.decl).function.params.len {
@@ -7153,6 +7175,9 @@ extend Lower {
             pty = fa.type_of(pn.as_data.parameter.ty);
         }
         if pty == TYPE_NONE {
+            if clos_n != 0 {
+                c.mg.pop_subs(clos_n);
+            }
             return AM_VAL;
         }
         let pk0 = Lower::ast(c, pm).type_at(pty).kind;
@@ -7165,6 +7190,9 @@ extend Lower {
             c.mg.pop_subs(self.binds.len());
             let xk = Lower::ast(c, xm).type_at(xt).kind;
             if !grounded || xk == TypeKind::TYPE_GENERIC || xk == TypeKind::TYPE_ASSOC {
+                if clos_n != 0 {
+                    c.mg.pop_subs(clos_n);
+                }
                 return AM_VAL;
             }
             pty = xt;
@@ -7183,6 +7211,9 @@ extend Lower {
             }
             c.mg.pop_subs(self.binds.len());
             self.err = e0;
+        }
+        if clos_n != 0 {
+            c.mg.pop_subs(clos_n);
         }
         if py.kind == TypeKind::TYPE_BUILTIN && unsafe py.as_data.builtin == BuiltinType::BT_F64 && Lower::builtin(
             c,
@@ -8254,7 +8285,23 @@ extend Lower {
             let ct = b.operands[t.a as usize].ty;
             let mut cm = b.module;
             let mut ctt = TYPE_NONE;
-            let cy = Lower::resolved(c, b.module, ct, &mut cm, &mut ctt);
+            let mut cenv: usize = 0;
+            if !c.mg.resolve_env(b.module, ct, &mut cm, &mut ctt, &mut cenv) {
+                cm = b.module;
+                ctt = ct;
+                cenv = c.mg.subs.len();
+            }
+            let mut cy = *Lower::ast(c, cm).type_at(ctt);
+            if cy.fn_inst() {
+                let h0 = c.mg.hide_from(cenv, cm, ctt);
+                let mut gct = TYPE_NONE;
+                if c.mg.ground(cm, ctt, b.module, &mut gct) {
+                    cm = b.module;
+                    ctt = gct;
+                    cy = *Lower::ast(c, cm).type_at(ctt);
+                }
+                c.mg.unhide(h0);
+            }
             self.ind_m = cm;
             self.ind_t = ctt;
             if cy.kind == TypeKind::TYPE_DYN {
@@ -8272,7 +8319,9 @@ extend Lower {
                 cy.as_data.decl,
             ) != null {
                 // A closure's type names its body: a direct call, which the optimizer may inline.
-                c.mg.closure_sym(cy.module, cy.as_data.decl, name);
+                if !c.mg.closure_sym_ty(cm, &cy, name) {
+                    return self.fail("closure-sym");
+                }
                 if Lower::closure_caps(c, cy) != 0 {
                     let mut ei = TyI { cls: 0 };
                     if !self.ty(c, cm, ctt, &mut ei) {
@@ -9785,7 +9834,23 @@ extend Lower {
             } else {
                 let mut rm = b.module;
                 let mut rt = TYPE_NONE;
-                let mut y = Lower::resolved(c, b.module, b.operands[t.a as usize].ty, &mut rm, &mut rt);
+                let mut renv: usize = 0;
+                if !c.mg.resolve_env(b.module, b.operands[t.a as usize].ty, &mut rm, &mut rt, &mut renv) {
+                    rm = b.module;
+                    rt = b.operands[t.a as usize].ty;
+                    renv = c.mg.subs.len();
+                }
+                let mut y = *Lower::ast(c, rm).type_at(rt);
+                if y.fn_inst() {
+                    let h0 = c.mg.hide_from(renv, rm, rt);
+                    let mut grt = TYPE_NONE;
+                    if c.mg.ground(rm, rt, b.module, &mut grt) {
+                        rm = b.module;
+                        rt = grt;
+                        y = *Lower::ast(c, rm).type_at(rt);
+                    }
+                    c.mg.unhide(h0);
+                }
                 let a = Lower::ast(c, rm);
                 if y.kind == TypeKind::TYPE_DYN {
                     // A `dyn fn`: its function type's results.
@@ -9804,6 +9869,7 @@ extend Lower {
                     for r in 0..unsafe (*cf).nrets {
                         tys.push(da.cap_facts[(at + r) as usize].ty);
                     }
+                    nb = c.mg.push_closure_subs(rm, &y);
                     tm = y.module;
                 } else if item {
                     // A function item: its declaration's results.

@@ -502,6 +502,18 @@ pub(package) fn inst_frame(da: &Ast, it: &TyInstance, argm: ModuleId, parent: *c
     return frame;
 }
 
+fn closure_inst_frame(da: &Ast, it: &TyInstance, argm: ModuleId, parent: *const LayoutEnv, pbuf: *mut NodeId) LayoutEnv {
+    let np = da.fn_enclosing_generics(it.decl, pbuf);
+    let mut frame = LayoutEnv { parent: parent, penv: parent, pmod: it.module, params: pbuf, argm: argm, n: 0 };
+    let mut i: u32 = 0;
+    while i < np && i as u8 < it.n && frame.n < 8 {
+        unsafe frame.args[frame.n as usize] = unsafe it.args[i as usize];
+        frame.n = frame.n + 1;
+        i = i + 1;
+    }
+    return frame;
+}
+
 // `enum_shape`: the tag (a byte for at most 256 variants numbered in order, `ast::enum_tag_is_byte`, which
 // it holds; else 4 bytes) ends at or before the payload, which starts at a multiple of its alignment; the
 // size covers both and is a multiple of the enum's alignment.
@@ -937,7 +949,13 @@ extend Svc {
             let mut tys = Vector::<TypeId>::new();
             let mut by_ref: u64 = 0;
             if self.a(y.module).closure_env(y.as_data.decl, &mut tys, &mut by_ref) {
-                return self.env_layout(y.module, &tys, by_ref, depth);
+                if y.fn_inst() {
+                    let it = *self.a(m).instance(y.as_data.fnp.sig);
+                    let mut pbuf: [NodeId; 8] = [[0] = NODE_NONE];
+                    let frame = closure_inst_frame(self.a(y.module), &it, m, env, &mut pbuf[0]);
+                    return self.env_layout(y.module, &tys, by_ref, &frame, depth);
+                }
+                return self.env_layout(y.module, &tys, by_ref, env, depth);
             }
         }
         if y.kind == TypeKind::TYPE_POINTER || y.kind == TypeKind::TYPE_REFERENCE || y.kind == TypeKind::TYPE_FUNCTION {
@@ -1068,12 +1086,12 @@ extend Svc {
     // A closure with captures is its env struct, by value (`Mangler::env_field`): a field per capture
     // of nonzero size, a pointer for one the body mutates or borrows; one byte when every capture is
     // zero-sized.
-    fn env_layout(self: &mut Self, m: ModuleId, tys: &Vector<TypeId>, by_ref: u64, depth: i32) Layout {
+    fn env_layout(self: &mut Self, m: ModuleId, tys: &Vector<TypeId>, by_ref: u64, env: *const LayoutEnv, depth: i32) Layout {
         let w = self.tgt().ptr;
         let mut size: u64 = 0;
         let mut align: u64 = 1;
         for k in 0..tys.len() {
-            let mut fl = self.layout_of(m, tys[k], null, depth + 1);
+            let mut fl = self.layout_of(m, tys[k], env, depth + 1);
             if !fl.ok {
                 return fl;
             }

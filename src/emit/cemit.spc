@@ -15630,7 +15630,9 @@ extend CEmit {
                 env = false;
             } else if sy.kind == TypeKind::TYPE_FUNCTION {
                 let mut cs = String::new();
-                self.mg.closure_sym(sy.module, sy.as_data.decl, &mut cs);
+                if !self.mg.closure_sym_ty(srm, &sy, &mut cs) {
+                    ok = self.fail("dyn-thunk");
+                }
                 head.push_string(&cs);
                 t1 = head.len();
                 head.push_str("(");
@@ -19266,6 +19268,8 @@ extend CEmit {
                 return false;
             }
             let by_ptr = unsafe (&*cf).mut_caps | unsafe (&*cf).ref_caps;
+            let cn = self.mg.push_closure_subs(rm, y);
+            let mut destr = false;
             for i in 0..unsafe (&*cf).ncaps {
                 if (by_ptr >> i as u64 & 1u64) != 0 {
                     continue;
@@ -19280,10 +19284,14 @@ extend CEmit {
                     continue;
                 }
                 if self.is_destructible(crm, crt) {
-                    return true;
+                    destr = true;
+                    break;
                 }
             }
-            return false;
+            if cn != 0 {
+                self.mg.pop_subs(cn);
+            }
+            return destr;
         }
         if y.kind != TypeKind::TYPE_STRUCT && y.kind != TypeKind::TYPE_ENUM && y.kind != TypeKind::TYPE_INSTANCE {
             return false;
@@ -19484,7 +19492,7 @@ extend CEmit {
             let a9 = self.p().module_ast_const(rm);
             let y9 = *unsafe (*a9).type_at(rt);
             if y9.kind == TypeKind::TYPE_FUNCTION {
-                return self.emit_closure_glue(&y9);
+                return self.emit_closure_glue(rm, &y9);
             }
         }
         let decl = self.agg_decl_res(rm, rt);
@@ -19624,13 +19632,14 @@ extend CEmit {
     // The derived destructor body for a closure env dropped without ever being called: one free per
     // owning non-mut capture, in declaration order (the same fields, names and erasure rules as the
     // env struct emission). The caller already opened `void <sym>(<env> *const self) {`.
-    fn emit_closure_glue(self: &mut Self, y: &Ty) bool {
+    fn emit_closure_glue(self: &mut Self, rm: ModuleId, y: &Ty) bool {
         let fa = self.p().module_ast_const(y.module);
         let cf = unsafe (*fa).closure_fact(y.as_data.decl);
         if cf == null {
             return self.fail("closure-glue");
         }
         let by_ptr = unsafe (&*cf).mut_caps | unsafe (&*cf).ref_caps;
+        let cn = self.mg.push_closure_subs(rm, y);
         let mut body = String::new();
         let mut ok = true;
         for i in 0..unsafe (&*cf).ncaps {
@@ -19659,6 +19668,9 @@ extend CEmit {
                 ok = self.free_stmt(crm, crt, &lv, 0, &mut body);
                 body.push_str("\n");
             }
+        }
+        if cn != 0 {
+            self.mg.pop_subs(cn);
         }
         if ok {
             self.out.push_string(&body);
@@ -20212,7 +20224,12 @@ extend CEmit {
                     let cop = *b.operands.at(t.a as usize);
                     let mut cmV = b.module;
                     let mut ctV = cop.ty;
-                    self.rty(b, cop.ty, &mut cmV, &mut ctV);
+                    let mut envV: usize = 0;
+                    if !self.mg.resolve_env(b.module, cop.ty, &mut cmV, &mut ctV, &mut envV) {
+                        cmV = b.module;
+                        ctV = cop.ty;
+                        envV = self.mg.subs.len();
+                    }
                     let cy = *unsafe (*self.p().module_ast_const(cmV)).type_at(ctV);
                     if cy.kind == TypeKind::TYPE_DYN {
                         ok = self.dyn_request(cmV, ctV);
@@ -20224,7 +20241,9 @@ extend CEmit {
                     } else if cy.kind == TypeKind::TYPE_FUNCTION {
                         let cf = unsafe (*self.p().module_ast_const(cy.module)).closure_fact(cy.as_data.decl);
                         if cf != null && unsafe (&*cf).ncaps != 0 {
-                            self.mg.closure_sym(cy.module, cy.as_data.decl, sink);
+                            let h0 = self.mg.hide_from(envV, cmV, ctV);
+                            ok = self.mg.closure_sym_ty(cmV, &cy, sink);
+                            self.mg.unhide(h0);
                             env_first = true;
                         }
                     }

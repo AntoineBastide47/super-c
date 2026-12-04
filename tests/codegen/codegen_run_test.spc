@@ -1594,8 +1594,9 @@ fn compile_time_layout_and_zero_sized_maps(b: &mut h::ExitBatch) {
     );
 }
 
-// A closure inside a generic function is monomorphized WITH that function: one C function per
-// instantiation, so its parameter, return and capture types follow the type arguments.
+// A closure inside a generic function carries its enclosing generic arguments in its type
+// (`FN_INST`), so it monomorphizes per instantiation and passes cleanly to other generic functions,
+// generic structs, trait objects, interface defaults, and CTFE.
 fn closures_in_generic_fns_cases(b: &mut h::ExitBatch) {
     b.add(
         "a closure over the type parameter, at two instantiations",
@@ -1612,15 +1613,170 @@ fn closures_in_generic_fns_cases(b: &mut h::ExitBatch) {
         "fn gen<T>(v: T) i32 {\n    let f = fn() i32 { return 1; };\n    return f();\n}\nfn main() i32 { return gen(9) - 1 + gen(true) - 1; }\n",
         0,
     );
+    b.add(
+        "passing a non-capturing generic closure to another generic function at two instantiations",
+        M"(fn apply<T, F: fn(T) T>(f: F, v: T) T { return f(v); }
+fn twice<T>(v: T) T { return apply(fn(x: T) T { return x; }, v); }
+fn main() i32 { return twice(3i32) - 3 + (twice(4i64) as i32) - 4; }
+)",
+        0,
+    );
+    b.add(
+        "passing a capturing generic closure (value and mut) to another generic function at two sizes",
+        M"(fn run_twice<F: fn() i32>(f: F) i32 { return f() + f(); }
+fn make<const N: usize>(seed: u8) i32 {
+    let arr: [u8; N] = [seed; N];
+    let mut acc: i32 = 0;
+    let c = fn() i32 {
+        acc = acc + arr[0] as i32 + arr[N - 1] as i32;
+        return acc;
+    };
+    return run_twice(c);
+}
+fn main() i32 {
+    let a = make::<4>(2);
+    let b = make::<64>(3);
+    return a + b;
+}
+)",
+        30,
+    );
+    b.add(
+        "forwarding a generic closure through two nested generic callees",
+        M"(fn leaf<T, G: fn(T) T>(g: G, v: T) T { return g(v); }
+fn mid<T, F: fn(T) T>(f: F, v: T) T { return leaf(f, v); }
+fn outer<T: Copy>(base: T, v: T) T {
+    let c = fn(x: T) T { let _ = x; return base; };
+    return mid(c, v);
+}
+fn main() i32 { return outer(11i32, 1i32) + (outer(22i64, 2i64) as i32); }
+)",
+        33,
+    );
+    b.add(
+        "storing a generic closure in a generic struct at two instantiations",
+        M"(struct Wrap<F> { f: F }
+fn run_wrap<T, F: fn(T) i32>(w: Wrap<F>, v: T) i32 { return (w.f)(v); }
+fn make<T: Copy>(k: T, v: T) i32 {
+    let w = Wrap { f: fn(x: T) i32 { let _ = x; let _ = k; return sizeof(T) as i32; } };
+    return run_wrap(w, v);
+}
+fn main() i32 { return make(1u8, 2u8) + make(1u64, 2u64); }
+)",
+        9,
+    );
+    b.add(
+        "generic method on generic extend passes closure using both extend and method params",
+        M"(fn run0<F: fn() i32>(f: F) i32 { return f(); }
+struct Box2<T> { x: T }
+extend<T> Box2<T> {
+    fn mix<U>(self: &Self, u: U) i32 {
+        let _ = u;
+        let c = fn() i32 { return (sizeof(T) + sizeof(U)) as i32; };
+        return run0(c);
+    }
+}
+fn main() i32 {
+    let a = Box2::<u8> { x: 1 };
+    let b = Box2::<u64> { x: 2 };
+    return a.mix(1u16) + a.mix(1u64) + b.mix(1u8);
+}
+)",
+        21,
+    );
+    b.add(
+        "owning move closure from generic fn dropped uncalled inside generic callee",
+        M"(fn maybe_call<F: fn move() i32>(f: F, run: bool) i32 {
+    if run { return f(); }
+    return 0;
+}
+fn make<T: Copy>(v: T, run: bool) i32 {
+    let b = Box::new(v);
+    let c = fn() i32 {
+        let _x = *b;
+        return sizeof(T) as i32;
+    };
+    return maybe_call(c, run);
+}
+fn main() i32 {
+    return make(1i32, true) + make(2i32, false) + make(3i64, true) + make(4i64, false);
+}
+)",
+        12,
+    );
+    b.add(
+        "erasing a generic closure to Box<dyn fn> at two instantiations",
+        M"(fn make<T: Copy>(v: T) Box<dyn fn(i32) i32> {
+    let b: Box<dyn fn(i32) i32> = move |x: i32| { let _ = v; return x + sizeof(T) as i32; };
+    return b;
+}
+fn main() i32 {
+    let f1 = make(1u8);
+    let f2 = make(1u64);
+    return f1(10) + f2(20);
+}
+)",
+        39,
+    );
+    b.add(
+        "closure in interface default method passed to generic helper for two implementors",
+        M"(fn call0<F: fn() i32>(f: F) i32 { return f(); }
+interface SizedTag {
+    fn tag(self: &Self) i32 {
+        let c = fn() i32 { return sizeof(Self) as i32; };
+        return call0(c);
+    }
+}
+struct S1 { a: u8 }
+struct S8 { a: u64 }
+extend S1 as SizedTag {}
+extend S8 as SizedTag {}
+fn main() i32 {
+    let s1 = S1 { a: 1 };
+    let s8 = S8 { a: 2 };
+    return s1.tag() + s8.tag();
+}
+)",
+        9,
+    );
+    b.add(
+        "generic closure returning a tuple passed to another generic function",
+        M"(fn apply_pair<T, F: fn(T) (T, i32)>(f: F, v: T) (T, i32) { return f(v); }
+fn make<T: Copy>(v: T) (T, i32) {
+    let tag = sizeof(T) as i32;
+    return apply_pair(fn(x: T) (T, i32) { return (x, tag); }, v);
+}
+fn main() i32 {
+    let (a, sa) = make(5u16);
+    let (b, sb) = make(7u64);
+    return a as i32 + sa + b as i32 + sb;
+}
+)",
+        22,
+    );
+    b.add(
+        "const fn generic closure passed to another const fn generic in CTFE",
+        M"(const fn apply_c<const N: usize, F: fn(usize) usize>(f: F, x: usize) usize { return f(x); }
+const fn add_n<const N: usize>(x: usize) usize { return apply_c::<N>(|v: usize| v + N, x); }
+const R: usize = add_n::<3>(10) + add_n::<7>(20);
+fn main() i32 { return R as i32; }
+)",
+        40,
+    );
 }
 
 @test
 fn closures_in_generic_fns() {
-    // The one shape still out of reach: the callee's instance would have to be keyed on WHICH
-    // instantiation produced the closure, which the closure's type does not record.
+    // More than 8 enclosing generic parameters cannot fit in one TyInstance record.
     h::expect_err_msg(
-        "passing such a closure to another generic function is rejected",
-        "fn apply<T, F: fn(T) T>(f: F, v: T) T { return f(v); }\nfn twice<T>(v: T) T { return apply(fn(x: T) T { return x; }, v); }\nfn main() i32 { return twice(3) - 3; }\n",
+        "passing a closure from a generic with more than 8 enclosing parameters is rejected",
+        M"(fn apply<F: fn() i32>(f: F) i32 { return f(); }
+struct S<A, B, C, D, E> { a: A, b: B, c: C, d: D, e: E }
+extend<A, B, C, D, E> S<A, B, C, D, E> {
+    fn f<G, H, I, J>(self: &Self) i32 { return apply(|| 1); }
+}
+fn main() i32 { return 0; }
+)",
         "cannot be passed to another generic function",
     );
 }

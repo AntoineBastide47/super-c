@@ -1729,7 +1729,12 @@ pub(package) fn tt_ref(p: &loader::Package, r: &mut TtRec, am: ModuleId, at: Typ
         for i in 0..it.n {
             w32(&mut r.tab, ar[i as usize]);
         }
-        w64(&mut r.tab, it.lts);
+        let lts_out: u64 = if ty.fn_inst() {
+            dref(p, r, ty.module, ty.as_data.fnp.decl)
+        } else {
+            it.lts
+        };
+        w64(&mut r.tab, lts_out);
     } else if k == TypeKind::TYPE_FIELD_PROJECTION {
         let orf = tt_ref(p, r, am, ty.as_data.proj.owner);
         r.tab.push_byte(TT_PROJ);
@@ -1856,6 +1861,8 @@ pub(package) fn tt_id(p: &loader::Package, tab: &Vector<TtEnt>, cache: &mut Map<
             a.intern_dyn(e.im as ModuleId, e.idecl, &ar[0], e.n, e.qual)
         } else if e.kind as TypeKind == TypeKind::TYPE_ASSOC {
             a.intern_assoc(e.im as ModuleId, e.idecl, &ar[0], e.n)
+        } else if e.kind as TypeKind == TypeKind::TYPE_FUNCTION && (e.qual & FN_INST) != 0 {
+            a.intern_closure_inst(e.module as ModuleId, e.lts as NodeId, e.idecl, &ar[0], e.n)
         } else if e.kind as TypeKind == TypeKind::TYPE_FUNCTION {
             let mut it = TyInstance { module: e.im as ModuleId, decl: e.idecl, n: e.n, lts: e.lts };
             for i in 0..e.n {
@@ -2272,6 +2279,9 @@ extend Rd {
                 }
             } else if e.tag == TT_INST {
                 e.idecl = dnode(dn, e.idecl);
+                if e.kind as TypeKind == TypeKind::TYPE_FUNCTION && (e.qual & FN_INST) != 0 {
+                    e.lts = dnode(dn, e.lts as u32);
+                }
             } else if e.tag == TT_PROJ {
                 e.aux = dnode(dn, e.aux);
             } else if e.tag == TT_LIN {
