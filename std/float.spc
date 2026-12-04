@@ -15,6 +15,8 @@
 // no infinities, whose overflow saturates to max_finite and whose only special value is one NaN
 // encoding. The family is part of the type: two formats sharing E and F but not semantics never mix.
 
+import std::spec::seq as *;
+
 /// The semantic FAMILY of a format: what the top exponent field means. A single structured value rather
 /// than loose booleans, so invalid combinations cannot be spelled; `IEEE` and `FINITE_ONLY` are the
 /// canonical descriptors and the third generic argument takes one by NAME.
@@ -2064,13 +2066,46 @@ extend<const E: usize, const F: usize, const FAMILY: FloatFamily> Float<E, F, FA
 }
 
 extend<const E: usize, const F: usize, const FAMILY: FloatFamily> Float<E, F, FAMILY> as Eq {
+    /// One total-order key (`total_key`): the same encoding, so `-0.0` and `0.0` differ and a NaN equals
+    /// itself.
+    spec fn equiv(self: &Float<E, F, FAMILY>, other: &Float<E, F, FAMILY>) bool {
+        let ka = Float::<E, F, FAMILY>::total_key(self);
+        let kb = Float::<E, F, FAMILY>::total_key(other);
+        return UInt::<{1 + E + F}>::equiv(&ka, &kb);
+    }
+
     /// Encoding equality: exactly the values `cmp` puts at 0 (see the conformance note above).
     pub fn eq(self: &Float<E, F, FAMILY>, other: &Float<E, F, FAMILY>) bool {
         return self.bits == other.bits;
     }
+
+    lemma equiv_refl(a: &Float<E, F, FAMILY>) {
+        let ka = Float::<E, F, FAMILY>::total_key(a);
+        UInt::<{1 + E + F}>::equiv_refl(&ka);
+    }
+
+    lemma equiv_sym(a: &Float<E, F, FAMILY>, b: &Float<E, F, FAMILY>) {
+        let ka = Float::<E, F, FAMILY>::total_key(a);
+        let kb = Float::<E, F, FAMILY>::total_key(b);
+        UInt::<{1 + E + F}>::equiv_sym(&ka, &kb);
+    }
+
+    lemma equiv_trans(a: &Float<E, F, FAMILY>, b: &Float<E, F, FAMILY>, c: &Float<E, F, FAMILY>) {
+        let ka = Float::<E, F, FAMILY>::total_key(a);
+        let kb = Float::<E, F, FAMILY>::total_key(b);
+        let kc = Float::<E, F, FAMILY>::total_key(c);
+        UInt::<{1 + E + F}>::equiv_trans(&ka, &kb, &kc);
+    }
 }
 
 extend<const E: usize, const F: usize, const FAMILY: FloatFamily> Float<E, F, FAMILY> as Ord {
+    /// The total-order keys' order (`total_key`).
+    spec fn less(self: &Float<E, F, FAMILY>, other: &Float<E, F, FAMILY>) bool {
+        let ka = Float::<E, F, FAMILY>::total_key(self);
+        let kb = Float::<E, F, FAMILY>::total_key(other);
+        return UInt::<{1 + E + F}>::less(&ka, &kb);
+    }
+
     pub fn cmp(self: &Float<E, F, FAMILY>, other: &Float<E, F, FAMILY>) i32 {
         // Total order over the encoding: flip the sign bit for positives, complement for negatives.
         let ka = Float::<E, F, FAMILY>::total_key(self);
@@ -2083,13 +2118,44 @@ extend<const E: usize, const F: usize, const FAMILY: FloatFamily> Float<E, F, FA
         }
         return 0;
     }
+
+    lemma less_irrefl(a: &Float<E, F, FAMILY>) {
+        let ka = Float::<E, F, FAMILY>::total_key(a);
+        UInt::<{1 + E + F}>::less_irrefl(&ka);
+    }
+
+    lemma less_trans(a: &Float<E, F, FAMILY>, b: &Float<E, F, FAMILY>, c: &Float<E, F, FAMILY>) {
+        let ka = Float::<E, F, FAMILY>::total_key(a);
+        let kb = Float::<E, F, FAMILY>::total_key(b);
+        let kc = Float::<E, F, FAMILY>::total_key(c);
+        UInt::<{1 + E + F}>::less_trans(&ka, &kb, &kc);
+    }
+
+    lemma less_total(a: &Float<E, F, FAMILY>, b: &Float<E, F, FAMILY>) {
+        let ka = Float::<E, F, FAMILY>::total_key(a);
+        let kb = Float::<E, F, FAMILY>::total_key(b);
+        UInt::<{1 + E + F}>::less_total(&ka, &kb);
+    }
+
+    lemma less_equiv(a: &Float<E, F, FAMILY>, b: &Float<E, F, FAMILY>, c: &Float<E, F, FAMILY>) {
+        let ka = Float::<E, F, FAMILY>::total_key(a);
+        let kb = Float::<E, F, FAMILY>::total_key(b);
+        let kc = Float::<E, F, FAMILY>::total_key(c);
+        UInt::<{1 + E + F}>::less_equiv(&ka, &kb, &kc);
+    }
 }
 
 extend<const E: usize, const F: usize, const FAMILY: FloatFamily> Float<E, F, FAMILY> as Hash {
-    /// The encoding, which is what `Eq` compares, so equal values hash alike.
-    pub fn hash_into<H: Hasher>(self: &Float<E, F, FAMILY>, h: &mut H) {
-        self.bits.hash_into(h);
+    spec fn hash_chunks(self: &Float<E, F, FAMILY>) Seq<Seq<u8>> {
+        return UInt::<{1 + E + F}>::hash_chunks(&self.bits);
     }
+
+    /// The encoding, which `Eq` compares through its one total-order key, so equal values hash alike.
+    pub fn hash_into<H: Hasher>(self: &Float<E, F, FAMILY>, h: &mut H) {
+        UInt::<{1 + E + F}>::hash_into(&self.bits, h);
+    }
+
+    lemma hash_equiv(a: &Float<E, F, FAMILY>, b: &Float<E, F, FAMILY>) {}
 }
 
 extend<const E: usize, const F: usize, const FAMILY: FloatFamily> Float<E, F, FAMILY> {

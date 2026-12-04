@@ -214,8 +214,27 @@ extend<T: Float> DualQuat<T> as IndexMut<Quat<T>, []mut Quat<T>> {
 
 // `p == q`: both parts equal (`Quat`'s `==`).
 extend<T: Float> DualQuat<T> as Eq {
+    spec fn equiv(self: &DualQuat<T>, other: &DualQuat<T>) bool {
+        return Quat::<T>::equiv(&self.real, &other.real) && Quat::<T>::equiv(&self.dual, &other.dual);
+    }
+
     pub fn eq(self: &DualQuat<T>, other: &DualQuat<T>) bool {
         return self.real == other.real && self.dual == other.dual;
+    }
+
+    lemma equiv_refl(a: &DualQuat<T>) {
+        Quat::<T>::equiv_refl(&a.real);
+        Quat::<T>::equiv_refl(&a.dual);
+    }
+
+    lemma equiv_sym(a: &DualQuat<T>, b: &DualQuat<T>) {
+        Quat::<T>::equiv_sym(&a.real, &b.real);
+        Quat::<T>::equiv_sym(&a.dual, &b.dual);
+    }
+
+    lemma equiv_trans(a: &DualQuat<T>, b: &DualQuat<T>, c: &DualQuat<T>) {
+        Quat::<T>::equiv_trans(&a.real, &b.real, &c.real);
+        Quat::<T>::equiv_trans(&a.dual, &b.dual, &c.dual);
     }
 }
 

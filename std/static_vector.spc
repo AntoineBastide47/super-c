@@ -11,15 +11,21 @@
 // is inline: push and pop never move it, so only moving the StaticVector or mutating it ends a borrow;
 // iteration is in index order. No allocation; a StaticVector is Send / Sync when its elements are.
 
+import std::spec::seq as *;
+
 /// A vector with inline storage for at most N elements and no heap allocation; pushing past N panics.
-pub struct StaticVector<T, const N: usize> {
+pub struct StaticVector<T, const N: usize>
+    invariant self.len <= N
+{
     data: [T; N], // inline storage; only the first `len` slots hold live elements (private)
     len: usize, // elements in use (private)
 }
 
 extend<T, const N: usize> StaticVector<T, N> {
     /// Empty vector. The unused slots hold no elements (they are never read or freed).
-    pub const fn new() StaticVector<T, N> {
+    pub const fn new() StaticVector<T, N>
+        ensures |r| r.len == 0
+    {
         let mut v = Uninit::<StaticVector<T, N>> { none: 0 }; // the slots hold no element
         let p = (&mut v.value.len) as *mut usize;
         unsafe *p = 0;
@@ -47,7 +53,11 @@ extend<T, const N: usize> StaticVector<T, N> {
     }
 
     /// Append `value`. Panics when the N slots are exhausted: the capacity is fixed.
-    pub const fn push(self: &mut StaticVector<T, N>, value: T) {
+    pub const fn push(self: &mut StaticVector<T, N>, value: T)
+        panics if self.len == N
+        ensures self.len == old(self.len) + 1 && self.data[old(self.len)] == value
+        ensures forall k in 0..old(self.len) { self.data[k] == old(self.data)[k] }
+    {
         if self.len == N {
             panic("StaticVector::push on a full vector");
         }
@@ -136,7 +146,9 @@ extend<T, const N: usize> StaticVector<T, N> {
     }
 
     /// Insert `value` at `index`, shifting later elements right. `index` must be <= len; panics when full.
-    pub const fn insert(self: &mut StaticVector<T, N>, index: usize, value: T) {
+    pub const fn insert(self: &mut StaticVector<T, N>, index: usize, value: T)
+        panics if self.len == N || index > self.len
+    {
         if self.len == N {
             panic("StaticVector::insert on a full vector");
         }
@@ -145,7 +157,9 @@ extend<T, const N: usize> StaticVector<T, N> {
         }
         let p = (&mut unsafe self.data[0]) as *mut T;
         let mut i = self.len;
-        while i > index {
+        while i > index
+            invariant i <= self.len && self.len < N
+        {
             unsafe p[i] = unsafe p[i - 1];
             i = i - 1;
         }
@@ -161,7 +175,9 @@ extend<T, const N: usize> StaticVector<T, N> {
         let p = (&mut unsafe self.data[0]) as *mut T;
         let removed = unsafe p[index];
         let mut i = index;
-        while i + 1 < self.len {
+        while i + 1 < self.len
+            invariant i < self.len && self.len <= N
+        {
             unsafe p[i] = unsafe p[i + 1];
             i = i + 1;
         }
@@ -222,7 +238,9 @@ extend<T, const N: usize> StaticVector<T, N> {
     /// rejected elements are freed (no-op when T isn't Free) so nothing leaks.
     pub const fn retain<F: fn(&T) bool>(self: &mut StaticVector<T, N>, pred: F) {
         let mut w: usize = 0;
-        for i in 0..self.len {
+        for i in 0..self.len
+            invariant w <= i
+        {
             if pred(&unsafe self.data[i]) {
                 if w != i {
                     unsafe self.data[w] = unsafe self.data[i];
@@ -396,36 +414,76 @@ extend<T: Clone, const N: usize> StaticVector<T, N> as Clone {
     /// A deep copy whose elements are independent clones.
     pub const fn clone(self: &StaticVector<T, N>) StaticVector<T, N> {
         let mut out = StaticVector::<T, N>::new();
-        for i in 0..self.len {
-            let e = self.at(i);
-            out.push(e.clone());
+        for i in 0..self.len
+            invariant out.len == i && forall k in 0..i { clone_keeps(&self.data[k], &out.data[k]) }
+        {
+            out.push((unsafe self.data[i]).clone());
         }
         return out;
     }
 }
 
 extend<T: Eq, const N: usize> StaticVector<T, N> as Eq {
+    /// The same length, and equivalent elements in order.
+    spec fn equiv(self: &StaticVector<T, N>, other: &StaticVector<T, N>) bool {
+        return self.len == other.len && forall k in 0..self.len { T::equiv(&self.data[k], &other.data[k]) };
+    }
+
     pub const fn eq(self: &StaticVector<T, N>, other: &StaticVector<T, N>) bool {
         if self.len != other.len {
             return false;
         }
-        for i in 0..self.len {
-            let a = self.at(i);
-            let b = other.at(i);
-            if *a != *b {
+        // A loop with no call: the elements, which may hold a cell, are read in one memory state.
+        let mut i: usize = 0;
+        while i < self.len
+            invariant i <= self.len && forall k in 0..i { T::equiv(&self.data[k], &other.data[k]) }
+        {
+            if self.data[i] != other.data[i] {
                 return false;
             }
+            i += 1;
         }
         return true;
+    }
+
+    lemma equiv_refl(a: &StaticVector<T, N>) {
+        fixed_equiv_refl(&a.data, a.len);
+    }
+
+    lemma equiv_sym(a: &StaticVector<T, N>, b: &StaticVector<T, N>) {
+        fixed_equiv_sym(&a.data, &b.data, a.len);
+    }
+
+    lemma equiv_trans(a: &StaticVector<T, N>, b: &StaticVector<T, N>, c: &StaticVector<T, N>) {
+        fixed_equiv_trans(&a.data, &b.data, &c.data, a.len);
     }
 }
 
 extend<T: Hash, const N: usize> StaticVector<T, N> as Hash {
+    spec fn hash_chunks(self: &StaticVector<T, N>) Seq<Seq<u8>> {
+        return fixed_chunks(chunk_u64(self.len as u64), &self.data, self.len as int);
+    }
+
+    lemma hash_equiv(a: &StaticVector<T, N>, b: &StaticVector<T, N>) {
+        fixed_chunks_equiv(chunk_u64(a.len as u64), &a.data, &b.data, a.len, a.len as int);
+    }
+
     /// The length, then every element through its own `hash_into`: equal sequences feed equal streams.
     pub fn hash_into<H: Hasher>(self: &StaticVector<T, N>, h: &mut H) {
+        ghost let h0 = &old(*h);
+        after_one(h0, le_u64(self.len() as u64));
         h.write_u64(self.len() as u64);
-        for i in 0..self.len() {
-            self.at(i).hash_into(h);
+        for i in 0..self.len()
+            invariant *h == after_all(h0, fixed_chunks(chunk_u64(self.len as u64), &self.data, i as int))
+        {
+            ghost let m = &*h;
+            self.data[i].hash_into(h);
+            after_all_concat(
+                h0,
+                m,
+                fixed_chunks(chunk_u64(self.len as u64), &self.data, i as int),
+                self.data[i].hash_chunks(),
+            );
         }
     }
 }

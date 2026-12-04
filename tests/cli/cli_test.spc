@@ -912,7 +912,9 @@ fn reflect_derives(b: &mut h::ExitBatch) {
         M"(struct Point { pub x: i32, pub y: u8, }
 struct Nested { pub p: Point, pub n: i64, }
 extend Point as Format { pub fn fmt(self: &Point) String { return reflect_string(self); } }
+extend Point as Eq {}
 extend Point as Hash {}
+extend Nested as Eq {}
 extend Nested as Hash {}
 fn main() i32 {
   let p = Point { x: 7, y: 3 };
@@ -945,14 +947,14 @@ fn derive_and_interface_defaults() {
         M"(pub interface Pretty {
   fn pp(self: &Self) String { return reflect_string(self); }
 }
-@derive(Format, Hash)
+@derive(Format, Eq, Hash)
 pub struct Point { pub x: i32, pub y: i32, }
 )",
     );
     p.mkfile(
         "main.spc",
         M"(import lib;
-@derive(Format, Hash)
+@derive(Format, Eq, Hash)
 enum Shape { Dot, Line(i32), Pair(i32, i64), }
 @derive(Format, lib::Pretty)
 struct Duo<A: Format, B: Format> { pub a: A, pub b: B, }
@@ -1068,7 +1070,7 @@ fn main() i32 {
 @test
 fn format_args_via_conformance() {
     let p = cli::proj_new();
-    p.mkfile("lib.spc", M"(@derive(Format, Hash)
+    p.mkfile("lib.spc", M"(@derive(Format, Eq, Hash)
 pub struct Point { pub x: i32, pub y: i32, }
 )");
     p.mkfile(
@@ -5077,13 +5079,21 @@ fn std_instance_ticks_follow_its_type_arguments() {
         M"(import std::iter as iter;
 import std::parallel::runtime as rt;
 import std::parallel::sync as sync;
+import std::spec::seq as *;
 
 struct Key {
     pub k: u64,
 }
 
 extend Key as Hash {
+    spec fn hash_chunks(self: &Key) Seq<Seq<u8>> {
+        return Seq::<Seq<u8>>::empty().push(le_u64(self.k));
+    }
+
+    lemma hash_equiv(a: &Key, b: &Key) {}
+
     pub fn hash_into<H: Hasher>(self: &Key, h: &mut H) {
+        after_one(&*h, le_u64(self.k));
         h.write_u64(self.k);
     }
 }
@@ -5127,11 +5137,17 @@ fn main() i32 {
     let r = p.compile("main.spc");
     assert(r.ok());
     assert(
-        p.gen_fn_has("__std/map__inst.c", "Map__u64__u64__slot", "Map__u64__u64__slot"),
+        p.gen_fn_has("__std/map__inst.c", "Table__u64__u64__slot__DefaultHash", "Table__u64__u64__slot__DefaultHash"),
         "the std-typed probe is emitted",
     );
-    assert(!p.gen_fn_has("__std/map__inst.c", "Map__u64__u64__slot", "__sc_spc"), "a std-typed probe loop has no tick");
-    assert(p.gen_fn_has("__std/map__inst.c", "Map__main__Key__u64__slot", "__sc_spc"), "a user-keyed probe loop ticks");
+    assert(
+        !p.gen_fn_has("__std/map__inst.c", "Table__u64__u64__slot__DefaultHash", "__sc_spc"),
+        "a std-typed probe loop has no tick",
+    );
+    assert(
+        p.gen_fn_has("__std/map__inst.c", "Table__main__Key__u64__slot__DefaultHash", "__sc_spc"),
+        "a user-keyed probe loop ticks",
+    );
     assert(
         p.gen_fn_has("__std/iter__inst.c", "for_each__VecIter__i32__ptr_i32__main__keep", "__sc_spc"),
         "a std loop over a user function ticks",

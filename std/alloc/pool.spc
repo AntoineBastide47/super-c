@@ -113,6 +113,13 @@ pub spec fn pool_owns<A: Allocator>(ptr: *mut void, size: usize, align: usize) b
     };
 }
 
+// The block size of class `i`: a power of two, from 16 bytes to 4 KiB.
+lemma class_size(i: usize)
+    requires i < CLASS_COUNT
+    ensures POOL_BLOCK_SIZE_MIN << i >= POOL_BLOCK_SIZE_MIN && POOL_BLOCK_SIZE_MIN << i <= POOL_BLOCK_SIZE_MAX
+    ensures (POOL_BLOCK_SIZE_MIN << i & (POOL_BLOCK_SIZE_MIN << i) - 1) == 0
+{}
+
 // The bytes of chunk `k` (0 the oldest) of class `i`: 1 KiB of blocks (at least one block), doubled per
 // chunk up to 64 KiB (at least one block).
 const fn chunk_bytes(i: usize, k: usize) usize
@@ -173,6 +180,7 @@ extend<A: Allocator> PoolState<A> {
         ensures |r| r != null && (r as usize & (POOL_BLOCK_SIZE_MIN << i) - 1) == 0
     {
         let size = POOL_BLOCK_SIZE_MIN << i;
+        class_size(i);
         let k = self.class_chunks(i);
         let bytes = chunk_bytes(i, k);
         let mut up = self.upstream;

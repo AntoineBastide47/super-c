@@ -55,18 +55,24 @@ pub const fn packed_size<E>(e: &E) usize {
 
 extend<E, A: Allocator> PackedEnums<E, A> {
     /// An empty sequence on allocator `alloc`; no allocation until the first push.
-    pub const fn new_in(alloc: A) PackedEnums<E, A> {
+    pub const fn new_in(alloc: A) PackedEnums<E, A>
+        ensures |r| r.len() == 0
+    {
         static_assert(type_info::<E>().kind == TypeTag::Enum, "a PackedEnums holds the values of an enum");
         return PackedEnums::<E, A> { ptr: null, used: 0, cap: 0, count: 0, alloc: alloc };
     }
 
     /// The number of values.
-    pub const fn len(self: &PackedEnums<E, A>) usize {
+    pub const fn len(self: &PackedEnums<E, A>) usize
+        ensures |r| r == self.count
+    {
         return self.count;
     }
 
     /// True when it holds no value.
-    pub const fn is_empty(self: &PackedEnums<E, A>) bool {
+    pub const fn is_empty(self: &PackedEnums<E, A>) bool
+        ensures |r| r == (self.count == 0)
+    {
         return self.count == 0;
     }
 
@@ -76,7 +82,15 @@ extend<E, A: Allocator> PackedEnums<E, A> {
     }
 
     /// Appends `v` in the bytes of its variant; takes ownership of it.
-    pub fn push(self: &mut PackedEnums<E, A>, v: E) {
+    pub fn push(self: &mut PackedEnums<E, A>, v: E)
+        panics if self.count == usize::MAX || self.used as int + packed_size(&v) as int > isize::MAX as int
+        ensures self.count as int == old(self.count) as int + 1 && self.used as int == old(self.used) as int + old(packed_size(
+            &v,
+        )) as int
+    {
+        if self.count == usize::MAX {
+            panic("PackedEnums: count overflow");
+        }
         let n = packed_size(&v);
         if n > self.cap - self.used {
             self.grow(n);

@@ -11,6 +11,8 @@
 // `Option::cloned(o)`, `Option::flatten(o)`, `Option::unzip(o)`, `Option::transpose(o)`. Ordering puts
 // `None` before every `Some`.
 
+import std::spec::seq as *;
+
 /// An optional value: `Some(T)` or `None`.
 pub enum Option<T> {
     Some(T),
@@ -35,7 +37,12 @@ extend<T> Option<T> {
     }
 
     /// True for `Some`.
-    pub const fn is_some(self: &Option<T>) bool {
+    pub const fn is_some(self: &Option<T>) bool
+        ensures |r| r == (switch self {
+            Some(_) => true,
+            None => false,
+        })
+    {
         return switch self {
             Some(_) => true,
             None => false,
@@ -43,7 +50,12 @@ extend<T> Option<T> {
     }
 
     /// True for `None`.
-    pub const fn is_none(self: &Option<T>) bool {
+    pub const fn is_none(self: &Option<T>) bool
+        ensures |r| r == (switch self {
+            Some(_) => false,
+            None => true,
+        })
+    {
         return switch self {
             Some(_) => false,
             None => true,
@@ -393,6 +405,44 @@ extend<T: Clone> Option<T> as Clone {
 }
 
 extend<T: Eq> Option<T> as Eq {
+    /// Both `None`, or both `Some` with equivalent payloads.
+    spec fn equiv(self: &Option<T>, other: &Option<T>) bool {
+        return switch self {
+            Some(a) => switch other {
+                Some(b) => T::equiv(a, b),
+                None => false,
+            },
+            None => switch other {
+                Some(_) => false,
+                None => true,
+            },
+        };
+    }
+
+    lemma equiv_refl(a: &Option<T>) {
+        if let Some(x) = a {
+            T::equiv_refl(x);
+        }
+    }
+
+    lemma equiv_sym(a: &Option<T>, b: &Option<T>) {
+        if let Some(x) = a {
+            if let Some(y) = b {
+                T::equiv_sym(x, y);
+            }
+        }
+    }
+
+    lemma equiv_trans(a: &Option<T>, b: &Option<T>, c: &Option<T>) {
+        if let Some(x) = a {
+            if let Some(y) = b {
+                if let Some(z) = c {
+                    T::equiv_trans(x, y, z);
+                }
+            }
+        }
+    }
+
     pub const fn eq(self: &Option<T>, other: &Option<T>) bool {
         return switch self {
             Some(a) => switch other {
@@ -405,6 +455,17 @@ extend<T: Eq> Option<T> as Eq {
 }
 
 extend<T: Ord> Option<T> as Ord {
+    /// `None` before every `Some`; two `Some`s as their payloads.
+    spec fn less(self: &Option<T>, other: &Option<T>) bool {
+        return switch self {
+            Some(a) => switch other {
+                Some(b) => T::less(a, b),
+                None => false,
+            },
+            None => other.is_some(),
+        };
+    }
+
     /// `None` orders before every `Some`; two `Some`s compare their payloads.
     pub const fn cmp(self: &Option<T>, other: &Option<T>) i32 {
         return switch self {
@@ -418,17 +479,77 @@ extend<T: Ord> Option<T> as Ord {
             },
         };
     }
+
+    lemma less_irrefl(a: &Option<T>) {
+        if let Some(x) = a {
+            T::less_irrefl(x);
+        }
+    }
+
+    lemma less_trans(a: &Option<T>, b: &Option<T>, c: &Option<T>) {
+        if let Some(x) = a {
+            if let Some(y) = b {
+                if let Some(z) = c {
+                    T::less_trans(x, y, z);
+                }
+            }
+        }
+    }
+
+    lemma less_total(a: &Option<T>, b: &Option<T>) {
+        if let Some(x) = a {
+            if let Some(y) = b {
+                T::less_total(x, y);
+            }
+        }
+    }
+
+    lemma less_equiv(a: &Option<T>, b: &Option<T>, c: &Option<T>) {
+        if let Some(x) = a {
+            if let Some(y) = b {
+                if let Some(z) = c {
+                    T::less_equiv(x, y, z);
+                }
+            }
+        }
+    }
 }
 
 extend<T: Hash> Option<T> as Hash {
+    spec fn hash_chunks(self: &Option<T>) Seq<Seq<u8>> {
+        return switch self {
+            Some(v) => Seq::<Seq<u8>>::empty().push(Seq::<u8>::empty().push(1)).concat(v.hash_chunks()),
+            None => Seq::<Seq<u8>>::empty().push(Seq::<u8>::empty().push(0)),
+        };
+    }
+
+    lemma hash_equiv(a: &Option<T>, b: &Option<T>) {
+        switch a {
+            Some(x) => switch b {
+                Some(y) => {
+                    T::hash_equiv(x, y);
+                },
+                None => {},
+            },
+            None => {},
+        }
+    }
+
     /// A presence byte, then the payload.
     pub fn hash_into<H: Hasher>(self: &Option<T>, h: &mut H) {
+        ghost let h0 = &old(*h);
         switch self {
             Some(v) => {
+                after_one(h0, Seq::<u8>::empty().push(1));
                 h.write_u8(1);
+                ghost let m = &*h;
                 v.hash_into(h);
+                after_all_concat(h0, m, Seq::<Seq<u8>>::empty().push(Seq::<u8>::empty().push(1)), v.hash_chunks());
             },
-            None => h.write_u8(0),
+            None => {
+                after_one(h0, Seq::<u8>::empty().push(0));
+                h.write_u8(0);
+            },
         }
     }
 }

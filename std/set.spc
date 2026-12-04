@@ -6,16 +6,18 @@
 // (`set_union`, `intersection`, `difference`, `symmetric_difference`; `union` is a keyword) are lazy iterators over both sets:
 // O(len(a) + len(b)) lookups in total.
 
+import std::spec::dict as *;
+
 /// A hash set of T (a Map<T, Present> underneath) through allocator A, hashed by S.
-pub struct Set<T, A: Allocator = Global, S = DefaultHash> {
+pub struct Set<T: Hash + Eq, A: Allocator = Global, S: BuildHasher = DefaultHash> {
     m: Map<T, Present, A, S>,
 }
 
-unsafe extend<T, A: Allocator, S> Set<T, A, S> as Zeroable {}
+unsafe extend<T: Hash + Eq, A: Allocator, S: BuildHasher> Set<T, A, S> as Zeroable {}
 
-// The zero-sized value every member maps to.
-@derive(Clone)
-struct Present {}
+/// The zero-sized value every member maps to.
+@derive(Clone, Eq)
+pub struct Present {}
 
 extend<T: Hash + Eq, A: Allocator, S: BuildHasher> Set<T, A, S> {
     /// Empty set backed by an explicit allocator and hash builder.
@@ -43,13 +45,23 @@ extend<T: Hash + Eq, A: Allocator, S: BuildHasher> Set<T, A, S> {
         self.m.reserve(additional);
     }
 
+    /// Its members: a value of `T` (one of each class of equal values) to the marker.
+    pub spec fn view(self: &Set<T, A, S>) Dict<T, Present> {
+        return self.m.view();
+    }
+
     /// Insert `value`. A duplicate (per Eq) is freed by Map::insert, and the stored element is kept.
-    pub const fn insert(self: &mut Set<T, A, S>, value: T) {
+    pub const fn insert(self: &mut Set<T, A, S>, value: T)
+        panics if self.m.grow_fails()
+        ensures self.view() == old(self.view()).insert(value, Present {})
+    {
         self.m.insert(value, Present {});
     }
 
     /// True when `value` is a member.
-    pub const fn contains(self: &Set<T, A, S>, value: &T) bool {
+    pub const fn contains(self: &Set<T, A, S>, value: &T) bool
+        ensures |r| r == self.view().has(*value)
+    {
         return self.m.contains_key(value);
     }
 
@@ -62,7 +74,10 @@ extend<T: Hash + Eq, A: Allocator, S: BuildHasher> Set<T, A, S> {
     }
 
     /// Remove `value`, freeing the stored element; reports whether it was present.
-    pub const fn remove(self: &mut Set<T, A, S>, value: &T) bool {
+    pub const fn remove(self: &mut Set<T, A, S>, value: &T) bool
+        ensures self.view() == old(self.view()).remove(*value)
+        ensures |r| r == old(self.view()).has(*value)
+    {
         let removed = self.m.remove(value);
         return removed.is_some();
     }
@@ -185,10 +200,26 @@ extend<T: Hash + Eq + Clone, A: Allocator, S: BuildHasher> Set<T, A, S> as Clone
     }
 }
 
-// Equal when both hold the same elements, whatever their slot order.
+// Equal when both hold equivalent elements, whatever their slot order: their maps are equal.
 extend<T: Hash + Eq, A: Allocator, S: BuildHasher> Set<T, A, S> as Eq {
+    spec fn equiv(self: &Set<T, A, S>, other: &Set<T, A, S>) bool {
+        return Map::<T, Present, A, S>::equiv(&self.m, &other.m);
+    }
+
     pub fn eq(self: &Set<T, A, S>, other: &Set<T, A, S>) bool {
-        return self.len() == other.len() && self.is_subset(other);
+        return self.m == other.m;
+    }
+
+    lemma equiv_refl(a: &Set<T, A, S>) {
+        Map::<T, Present, A, S>::equiv_refl(&a.m);
+    }
+
+    lemma equiv_sym(a: &Set<T, A, S>, b: &Set<T, A, S>) {
+        Map::<T, Present, A, S>::equiv_sym(&a.m, &b.m);
+    }
+
+    lemma equiv_trans(a: &Set<T, A, S>, b: &Set<T, A, S>, c: &Set<T, A, S>) {
+        Map::<T, Present, A, S>::equiv_trans(&a.m, &b.m, &c.m);
     }
 }
 
@@ -224,25 +255,25 @@ extend<T: Hash + Eq + Clone, A: Allocator + Default, S: BuildHasher + Default> S
 }
 
 /// The elements of one set that another lacks (`Set::difference`); borrows both.
-pub struct SetDifference<'b, T, A: Allocator, S> {
+pub struct SetDifference<'b, T: Hash + Eq, A: Allocator, S: BuildHasher> {
     it: MapKeys<'b, T>,
     other: &'b Set<T, A, S>,
 }
 
 /// The elements two sets share (`Set::intersection`); borrows both.
-pub struct SetIntersection<'b, T, A: Allocator, S> {
+pub struct SetIntersection<'b, T: Hash + Eq, A: Allocator, S: BuildHasher> {
     it: MapKeys<'b, T>,
     other: &'b Set<T, A, S>,
 }
 
 /// Every element of either set once (`Set::set_union`); borrows both.
-pub struct SetUnion<'b, T, A: Allocator, S> {
+pub struct SetUnion<'b, T: Hash + Eq, A: Allocator, S: BuildHasher> {
     first: MapKeys<'b, T>,
     rest: SetDifference<'b, T, A, S>,
 }
 
 /// The elements in exactly one of two sets (`Set::symmetric_difference`); borrows both.
-pub struct SetSymmetricDifference<'b, T, A: Allocator, S> {
+pub struct SetSymmetricDifference<'b, T: Hash + Eq, A: Allocator, S: BuildHasher> {
     first: SetDifference<'b, T, A, S>,
     rest: SetDifference<'b, T, A, S>,
 }

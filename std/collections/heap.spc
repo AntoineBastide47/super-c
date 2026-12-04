@@ -16,20 +16,89 @@
 // Allocation: one buffer, grown geometrically, none per element. Thread safety: no internal
 // synchronization; a heap is Send / Sync when its elements and allocator are.
 
+import std::spec::seq as *;
+
 /// A max-heap of T through allocator A.
 pub struct BinaryHeap<T, A: Allocator = Global> {
     data: Vector<T, A>,
 }
 
 /// `T` in the reverse order: a `BinaryHeap<Reverse<T>>` pops the smallest element first.
-@derive(Clone, Eq, Hash, Format, Default)
+@derive(Clone, Format, Default)
 pub struct Reverse<T> {
     pub v: T,
 }
 
+extend<T: Hash> Reverse<T> as Hash {
+    /// The value's.
+    spec fn hash_chunks(self: &Reverse<T>) Seq<Seq<u8>> {
+        return self.v.hash_chunks();
+    }
+
+    lemma hash_equiv(a: &Reverse<T>, b: &Reverse<T>) {
+        T::hash_equiv(&a.v, &b.v);
+    }
+
+    pub fn hash_into<H: Hasher>(self: &Reverse<T>, h: &mut H) {
+        self.v.hash_into(h);
+    }
+}
+
+extend<T: Eq> Reverse<T> as Eq {
+    /// Equivalent values.
+    spec fn equiv(self: &Reverse<T>, other: &Reverse<T>) bool {
+        return T::equiv(&self.v, &other.v);
+    }
+
+    pub fn eq(self: &Reverse<T>, other: &Reverse<T>) bool {
+        return self.v == other.v;
+    }
+
+    lemma equiv_refl(a: &Reverse<T>) {
+        T::equiv_refl(&a.v);
+    }
+
+    lemma equiv_sym(a: &Reverse<T>, b: &Reverse<T>) {
+        T::equiv_sym(&a.v, &b.v);
+    }
+
+    lemma equiv_trans(a: &Reverse<T>, b: &Reverse<T>, c: &Reverse<T>) {
+        T::equiv_trans(&a.v, &b.v, &c.v);
+    }
+}
+
 extend<T: Ord> Reverse<T> as Ord {
+    /// The values' order reversed.
+    spec fn less(self: &Reverse<T>, other: &Reverse<T>) bool {
+        return T::less(&other.v, &self.v);
+    }
+
     pub fn cmp(self: &Reverse<T>, other: &Reverse<T>) i32 {
+        assert T::equiv(&other.v, &self.v) == T::equiv(&self.v, &other.v) by {
+            if T::equiv(&other.v, &self.v) {
+                T::equiv_sym(&other.v, &self.v);
+            }
+            if T::equiv(&self.v, &other.v) {
+                T::equiv_sym(&self.v, &other.v);
+            }
+        };
         return other.v.cmp(&self.v);
+    }
+
+    lemma less_irrefl(a: &Reverse<T>) {
+        T::less_irrefl(&a.v);
+    }
+
+    lemma less_trans(a: &Reverse<T>, b: &Reverse<T>, c: &Reverse<T>) {
+        T::less_trans(&c.v, &b.v, &a.v);
+    }
+
+    lemma less_total(a: &Reverse<T>, b: &Reverse<T>) {
+        T::less_total(&a.v, &b.v);
+    }
+
+    lemma less_equiv(a: &Reverse<T>, b: &Reverse<T>, c: &Reverse<T>) {
+        T::less_equiv(&a.v, &b.v, &c.v);
     }
 }
 
@@ -40,7 +109,9 @@ pub struct PeekMut<'a, T, A: Allocator> {
 
 extend<T: Ord, A: Allocator> BinaryHeap<T, A> {
     /// An empty heap through `alloc`; no allocation until the first push.
-    pub const fn new_in(alloc: A) BinaryHeap<T, A> {
+    pub const fn new_in(alloc: A) BinaryHeap<T, A>
+        ensures |r| r.len() == 0
+    {
         return BinaryHeap::<T, A> { data: Vector::<T, A>::new_in(alloc) };
     }
 
@@ -57,12 +128,16 @@ extend<T: Ord, A: Allocator> BinaryHeap<T, A> {
     }
 
     /// Number of elements.
-    pub const fn len(self: &BinaryHeap<T, A>) usize {
+    pub const fn len(self: &BinaryHeap<T, A>) usize
+        ensures |r| r as int == self.data.view().len()
+    {
         return self.data.len();
     }
 
     /// True when the heap holds no element.
-    pub const fn is_empty(self: &BinaryHeap<T, A>) bool {
+    pub const fn is_empty(self: &BinaryHeap<T, A>) bool
+        ensures |r| r == (self.data.view().len() == 0)
+    {
         return self.data.is_empty();
     }
 
@@ -77,19 +152,31 @@ extend<T: Ord, A: Allocator> BinaryHeap<T, A> {
     }
 
     /// Add `value`. O(log n).
-    pub fn push(self: &mut BinaryHeap<T, A>, value: T) {
+    pub fn push(self: &mut BinaryHeap<T, A>, value: T)
+        panics if self.data.view().len() + 1 > Vector::<T, A>::max_len()
+        ensures self.data.view().len() == old(self.data.view()).len() + 1
+    {
         self.data.push(value);
         self.data.as_mut_slice().push_heap();
     }
 
     /// Remove and return the largest element, or `None` when empty. O(log n).
-    pub fn pop(self: &mut BinaryHeap<T, A>) Option<T> {
+    pub fn pop(self: &mut BinaryHeap<T, A>) Option<T>
+        ensures |r| r.is_some() == old(self.data.view()).len() > 0
+        ensures self.data.view().len() == if old(self.data.view()).len() > 0 {
+            old(self.data.view()).len() - 1
+        } else {
+            0
+        }
+    {
         self.data.as_mut_slice().pop_heap();
         return self.data.pop();
     }
 
     /// The largest element, or `None` when empty. O(1).
-    pub const fn peek(self: &BinaryHeap<T, A>) Option<&T> {
+    pub const fn peek(self: &BinaryHeap<T, A>) Option<&T>
+        ensures |r| r.is_some() == self.data.view().len() > 0
+    {
         return self.data.first();
     }
 
@@ -117,7 +204,9 @@ extend<T: Ord, A: Allocator> BinaryHeap<T, A> {
     }
 
     /// Free every element; the buffer is kept.
-    pub fn clear(self: &mut BinaryHeap<T, A>) {
+    pub fn clear(self: &mut BinaryHeap<T, A>)
+        ensures self.data.view().len() == 0
+    {
         self.data.clear();
     }
 

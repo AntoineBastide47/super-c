@@ -7,6 +7,8 @@ import std::spec::arith;
 // the two public fields make them plain fat pointers, so `s.ptr` / `s.len` read directly, with the
 // methods mirroring the `str` / `Vector` surface. Building a view or writing a field needs `unsafe`.
 
+import std::spec::seq as *;
+
 /// A borrowed, read-only view over `len` consecutive `T` at `ptr`.
 pub struct Slice<'a, T> {
     pub ptr: *const T, // first element
@@ -546,18 +548,21 @@ fn sort_insertion<T, L: SortLess<T>>(v: *mut T, n: usize, less: L) {
 
 // Restore the max-heap order of `v[0..n)` below `root` by moving the hole down to a leaf along the
 // larger children, then the value back up (Floyd): about log2(n) comparisons instead of 2 * log2(n).
-fn heap_sift_down<T, L: SortLess<T>>(v: *mut T, n: usize, root: usize, less: L) {
+fn heap_sift_down<T, L: SortLess<T>>(v: *mut T, n: usize, root: usize, less: L)
+    panics if false
+{
     unsafe {
         let x = v[root];
         let mut i = root;
-        let mut c = 2 * i + 1;
-        while c < n {
+        // `i < n / 2` is `2 * i + 1 < n`, the first child in the heap.
+        let half = n / 2;
+        while i < half {
+            let mut c = 2 * i + 1;
             if c + 1 < n && less.lt(&v[c], &v[c + 1]) {
                 c += 1;
             }
             v[i] = v[c];
             i = c;
-            c = 2 * i + 1;
         }
         while i > root {
             let parent = (i - 1) / 2;
@@ -572,7 +577,9 @@ fn heap_sift_down<T, L: SortLess<T>>(v: *mut T, n: usize, root: usize, less: L) 
 }
 
 // Move `v[i]` up the max-heap `v[0..i]`.
-fn heap_sift_up<T, L: SortLess<T>>(v: *mut T, i0: usize, less: L) {
+fn heap_sift_up<T, L: SortLess<T>>(v: *mut T, i0: usize, less: L)
+    panics if false
+{
     unsafe {
         let x = v[i0];
         let mut i = i0;
@@ -597,7 +604,9 @@ fn heap_make<T, L: SortLess<T>>(v: *mut T, n: usize, less: L) {
 }
 
 // Move the largest element of the heap `v[0..n)` to `v[n - 1]`; `v[0..n - 1)` stays a heap.
-fn heap_pop<T, L: SortLess<T>>(v: *mut T, n: usize, less: L) {
+fn heap_pop<T, L: SortLess<T>>(v: *mut T, n: usize, less: L)
+    panics if false
+{
     if n < 2 {
         return;
     }
@@ -1787,6 +1796,11 @@ extend<T: Eq> Slice<T> {
 }
 
 extend<T: Eq> Slice<T> as Eq {
+    /// The same length, and equivalent elements in order.
+    spec fn equiv(self: &Slice<T>, other: &Slice<T>) bool {
+        return seq_equiv(self.view(), other.view());
+    }
+
     pub fn eq(self: &Slice<T>, other: &Slice<T>) bool {
         if self.len != other.len {
             return false;
@@ -1797,34 +1811,96 @@ extend<T: Eq> Slice<T> as Eq {
         if k == TypeTag::Int || k == TypeTag::Uint || k == TypeTag::Bool {
             return self.len == 0 || unsafe memcmp(self.ptr, other.ptr, self.len * sizeof(T)) == 0;
         }
-        for i in 0..self.len {
+        for i in 0..self.len
+            invariant forall k in 0..i as int { T::equiv(&self.view()[k], &other.view()[k]) }
+        {
             if unsafe self.ptr[i] != unsafe other.ptr[i] {
                 return false;
             }
         }
         return true;
     }
+
+    lemma equiv_refl(a: &Slice<T>) {
+        seq_equiv_refl(a.view());
+    }
+
+    lemma equiv_sym(a: &Slice<T>, b: &Slice<T>) {
+        seq_equiv_sym(a.view(), b.view());
+    }
+
+    lemma equiv_trans(a: &Slice<T>, b: &Slice<T>, c: &Slice<T>) {
+        seq_equiv_trans(a.view(), b.view(), c.view());
+    }
 }
 
 // Lexicographic: the first unequal element decides, then the length.
 extend<T: Ord> Slice<T> as Ord {
+    /// The elements' lexicographic order (`seq_less`).
+    spec fn less(self: &Slice<T>, other: &Slice<T>) bool {
+        return seq_less(self.view(), other.view());
+    }
+
     pub fn cmp(self: &Slice<T>, other: &Slice<T>) i32 {
         let n = self.len.min(other.len);
-        for i in 0..n {
+        for i in 0..n
+            invariant forall k in 0..i as int { T::equiv(&self.view()[k], &other.view()[k]) }
+        {
             let c = (unsafe self.ptr[i]).cmp(&unsafe other.ptr[i]);
             if c != 0 {
+                seq_diff_is(self.view(), other.view(), i as int);
+                seq_diff_sym(self.view(), other.view());
                 return c;
             }
         }
+        seq_diff_is(self.view(), other.view(), n as int);
+        seq_diff_sym(self.view(), other.view());
         return self.len.cmp(&other.len);
+    }
+
+    lemma less_irrefl(a: &Slice<T>) {
+        seq_less_irrefl(a.view());
+    }
+
+    lemma less_trans(a: &Slice<T>, b: &Slice<T>, c: &Slice<T>) {
+        seq_less_trans(a.view(), b.view(), c.view());
+    }
+
+    lemma less_total(a: &Slice<T>, b: &Slice<T>) {
+        seq_less_total(a.view(), b.view());
+    }
+
+    lemma less_equiv(a: &Slice<T>, b: &Slice<T>, c: &Slice<T>) {
+        seq_less_equiv(a.view(), b.view(), c.view());
     }
 }
 
 extend<T: Hash> Slice<T> as Hash {
+    spec fn hash_chunks(self: &Slice<T>) Seq<Seq<u8>> {
+        return chunks_of(Seq::<Seq<u8>>::empty().push(le_u64(self.len() as u64)), self.view(), self.len() as int);
+    }
+
+    lemma hash_equiv(a: &Slice<T>, b: &Slice<T>) {
+        chunks_of_equiv(Seq::<Seq<u8>>::empty().push(le_u64(a.len() as u64)), a.view(), b.view(), a.len() as int);
+    }
+
     /// The length, then every element, as `Vector::hash_into`.
     pub fn hash_into<H: Hasher>(self: &Slice<T>, h: &mut H) {
+        ghost let h0 = &old(*h);
+        after_one(h0, le_u64(self.len as u64));
         h.write_u64(self.len as u64);
-        for i in 0..self.len {
+        for i in 0..self.len
+            invariant *h == after_all(
+                h0,
+                chunks_of(Seq::<Seq<u8>>::empty().push(le_u64(self.len as u64)), self.view(), i as int),
+            )
+        {
+            after_all_concat(
+                h0,
+                &*h,
+                chunks_of(Seq::<Seq<u8>>::empty().push(le_u64(self.len as u64)), self.view(), i as int),
+                self.view()[i as int].hash_chunks(),
+            );
             (unsafe self.ptr[i]).hash_into(h);
         }
     }
@@ -2081,14 +2157,18 @@ extend<T: Ord> SliceMut<T> {
     }
 
     /// `push_heap_by` in the natural order.
-    pub fn push_heap(self: SliceMut<T>) {
+    pub fn push_heap(self: SliceMut<T>)
+        ensures self.view().len() == old(self.view()).len()
+    {
         if self.len > 1 {
             heap_sift_up(self.ptr, self.len - 1, OrdLess {});
         }
     }
 
     /// `pop_heap_by` in the natural order.
-    pub fn pop_heap(self: SliceMut<T>) {
+    pub fn pop_heap(self: SliceMut<T>)
+        ensures self.view().len() == old(self.view()).len()
+    {
         heap_pop(self.ptr, self.len, OrdLess {});
     }
 

@@ -11,6 +11,8 @@
 // so a borrow ends only when the Array is moved or mutated; iteration is in index order. No allocation; an
 // Array is Send / Sync when its elements are.
 
+import std::spec::seq as *;
+
 /// A fixed-size inline array of N elements, always fully initialized. A distinct type from the builtin `[T; N]`.
 pub struct Array<T, const N: usize> {
     data: [T; N], // the N elements, all always initialized (private)
@@ -311,33 +313,68 @@ extend<T: Clone, const N: usize> Array<T, N> as Clone {
     pub const fn clone(self: &Array<T, N>) Array<T, N> {
         let mut out = Uninit::<Array<T, N>> { none: 0 }; // every slot is written below before a read
         let p = (&mut unsafe out.value.data[0]) as *mut T;
-        for i in 0..N {
-            let e = self.at(i);
-            unsafe p[i] = e.clone();
+        for i in 0..N
+            invariant forall k in 0..i { clone_keeps(&self.data[k], &unsafe out.value.data[k]) }
+        {
+            unsafe p[i] = (unsafe self.data[i]).clone();
         }
         return unsafe out.value;
     }
 }
 
 extend<T: Eq, const N: usize> Array<T, N> as Eq {
+    /// Equivalent elements in order.
+    spec fn equiv(self: &Array<T, N>, other: &Array<T, N>) bool {
+        return forall k in 0..N { T::equiv(&self.data[k], &other.data[k]) };
+    }
+
     pub const fn eq(self: &Array<T, N>, other: &Array<T, N>) bool {
-        for i in 0..N {
-            let a = self.at(i);
-            let b = other.at(i);
-            if *a != *b {
+        // A loop with no call: the elements, which may hold a cell, are read in one memory state.
+        let mut i: usize = 0;
+        while i < N
+            invariant i <= N && forall k in 0..i { T::equiv(&self.data[k], &other.data[k]) }
+        {
+            if self.data[i] != other.data[i] {
                 return false;
             }
+            i += 1;
         }
         return true;
+    }
+
+    lemma equiv_refl(a: &Array<T, N>) {
+        fixed_equiv_refl(&a.data, N);
+    }
+
+    lemma equiv_sym(a: &Array<T, N>, b: &Array<T, N>) {
+        fixed_equiv_sym(&a.data, &b.data, N);
+    }
+
+    lemma equiv_trans(a: &Array<T, N>, b: &Array<T, N>, c: &Array<T, N>) {
+        fixed_equiv_trans(&a.data, &b.data, &c.data, N);
     }
 }
 
 extend<T: Hash, const N: usize> Array<T, N> as Hash {
+    spec fn hash_chunks(self: &Array<T, N>) Seq<Seq<u8>> {
+        return fixed_chunks(chunk_u64(N as u64), &self.data, N as int);
+    }
+
+    lemma hash_equiv(a: &Array<T, N>, b: &Array<T, N>) {
+        fixed_chunks_equiv(chunk_u64(N as u64), &a.data, &b.data, N, N as int);
+    }
+
     /// The length, then every element through its own `hash_into`: equal sequences feed equal streams.
     pub fn hash_into<H: Hasher>(self: &Array<T, N>, h: &mut H) {
+        ghost let h0 = &old(*h);
+        after_one(h0, le_u64(self.len() as u64));
         h.write_u64(self.len() as u64);
-        for i in 0..self.len() {
-            self.at(i).hash_into(h);
+        for i in 0..self.len()
+            invariant *h == after_all(h0, fixed_chunks(chunk_u64(N as u64), &self.data, i as int))
+        {
+            ghost let m = &*h;
+            self.data[i].hash_into(h);
+            after_all_concat(h0, m, fixed_chunks(chunk_u64(N as u64), &self.data, i as int), self.data[i].hash_chunks());
         }
     }
 }

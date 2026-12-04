@@ -4,6 +4,7 @@
 // allocator, with zero-sized elements, and against the written complexity bounds (allocator calls and element moves).
 import std::collections::deque as *;
 import std::math::random as rnd;
+import tests::stdlib::tape as *;
 
 // What a `Counting` allocator saw; `moved` is the bytes a realloc had to keep (its old size).
 struct Counts {
@@ -48,31 +49,8 @@ extend Counting as Allocator {
 @derive(Eq, Clone)
 struct Z {}
 
-// A hasher that records the stream, so a test compares the bytes a value feeds.
-struct Tape {
-    pub bytes: Vector<u8>,
-}
-
-extend Tape as Hasher {
-    pub fn write(self: &mut Tape, bytes: []u8) {
-        for b in bytes {
-            self.bytes.push(b);
-        }
-    }
-
-    pub fn finish(self: &Tape) u64 {
-        return self.bytes.len() as u64;
-    }
-}
-
 const fn counts() Counts {
     return Counts { allocs: 0, reallocs: 0, deallocs: 0, moved: 0 };
-}
-
-fn tape_of<T: Hash>(v: &T) Vector<u8> {
-    let mut t = Tape { bytes: Vector::<u8>::new() };
-    v.hash_into(&mut t);
-    return replace(&mut t.bytes, Vector::<u8>::new());
 }
 
 const fn need_send<X: Send>(_x: &X) bool {

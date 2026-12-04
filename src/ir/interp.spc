@@ -8,6 +8,7 @@
 import string as cstring;
 import atomic;
 import sc_runtime;
+import std::spec::seq as *;
 import std::parallel::sync as psy;
 import math;
 import ast::ast as *;
@@ -804,8 +805,18 @@ pub(package) struct MKey {
 }
 
 extend MKey as Hash {
+    spec fn hash_chunks(self: &Self) Seq<Seq<u8>> {
+        return Seq::<Seq<u8>>::empty().push(
+            le_u64((self.callee ^ self.recv.wrapping_mul(1099511628211u64)).wrapping_mul(1099511628211u64)),
+        );
+    }
+
+    lemma hash_equiv(a: &Self, b: &Self) {}
+
     pub fn hash_into<H: Hasher>(self: &Self, h: &mut H) {
-        h.write_u64((self.callee ^ self.recv.wrapping_mul(1099511628211u64)).wrapping_mul(1099511628211u64));
+        let x = (self.callee ^ self.recv.wrapping_mul(1099511628211u64)).wrapping_mul(1099511628211u64);
+        after_one(&*h, le_u64(x));
+        h.write_u64(x);
     }
 }
 

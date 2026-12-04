@@ -149,8 +149,36 @@ extend<T: Float> Quat<T> as IndexMut<T, []mut T> {
 
 // `p == q`: x, y, z and w equal by their `Eq` (a float's total order); `equal` compares IEEE.
 extend<T: Float> Quat<T> as Eq {
+    spec fn equiv(self: &Quat<T>, other: &Quat<T>) bool {
+        return T::equiv(&self.x, &other.x) && T::equiv(&self.y, &other.y) && T::equiv(&self.z, &other.z) && T::equiv(
+            &self.w,
+            &other.w,
+        );
+    }
+
     pub fn eq(self: &Quat<T>, other: &Quat<T>) bool {
         return self.x == other.x && self.y == other.y && self.z == other.z && self.w == other.w;
+    }
+
+    lemma equiv_refl(a: &Quat<T>) {
+        T::equiv_refl(&a.x);
+        T::equiv_refl(&a.y);
+        T::equiv_refl(&a.z);
+        T::equiv_refl(&a.w);
+    }
+
+    lemma equiv_sym(a: &Quat<T>, b: &Quat<T>) {
+        T::equiv_sym(&a.x, &b.x);
+        T::equiv_sym(&a.y, &b.y);
+        T::equiv_sym(&a.z, &b.z);
+        T::equiv_sym(&a.w, &b.w);
+    }
+
+    lemma equiv_trans(a: &Quat<T>, b: &Quat<T>, c: &Quat<T>) {
+        T::equiv_trans(&a.x, &b.x, &c.x);
+        T::equiv_trans(&a.y, &b.y, &c.y);
+        T::equiv_trans(&a.z, &b.z, &c.z);
+        T::equiv_trans(&a.w, &b.w, &c.w);
     }
 }
 

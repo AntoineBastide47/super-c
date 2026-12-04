@@ -250,7 +250,9 @@ extend<T, A: Allocator> Vector<T, A> {
     }
 
     /// Bounds-checked element access: borrows the element (`&T`) so the Vector keeps sole ownership.
-    pub const fn get(self: &Vector<T, A>, index: usize) Option<&T> {
+    pub const fn get(self: &Vector<T, A>, index: usize) Option<&T>
+        ensures |r| r.is_some() == index as int < self.view().len()
+    {
         if index >= self.len {
             return None;
         }
@@ -271,12 +273,16 @@ extend<T, A: Allocator> Vector<T, A> {
     }
 
     /// The first element, None when empty.
-    pub const fn first(self: &Vector<T, A>) Option<&T> {
+    pub const fn first(self: &Vector<T, A>) Option<&T>
+        ensures |r| r.is_some() == self.view().len() > 0
+    {
         return self.get(0);
     }
 
     /// The last element, None when empty.
-    pub const fn last(self: &Vector<T, A>) Option<&T> {
+    pub const fn last(self: &Vector<T, A>) Option<&T>
+        ensures |r| r.is_some() == self.view().len() > 0
+    {
         if self.len == 0 {
             return None;
         }
@@ -938,6 +944,7 @@ extend<T: Clone, A: Allocator> Vector<T, A> as Clone {
         let mut out = Vector::<T, A>::with_capacity_in(self.alloc, self.len());
         for i in 0..self.len()
             invariant out.invariant() && out.view().len() == i as int
+            invariant forall k in 0..i as int { clone_keeps(&self.view()[k], &out.view()[k]) }
         {
             let e = self.at(i);
             out.push(e.clone());
@@ -947,26 +954,64 @@ extend<T: Clone, A: Allocator> Vector<T, A> as Clone {
 }
 
 extend<T: Eq, A: Allocator> Vector<T, A> as Eq {
+    /// The same length, and equivalent elements in order.
+    spec fn equiv(self: &Vector<T, A>, other: &Vector<T, A>) bool {
+        return seq_equiv(self.view(), other.view());
+    }
+
     pub const fn eq(self: &Vector<T, A>, other: &Vector<T, A>) bool {
         if self.len() != other.len() {
             return false;
         }
-        for i in 0..self.len() {
-            let a = self.at(i);
-            let b = other.at(i);
-            if !a.eq(b) {
+        for i in 0..self.len()
+            invariant forall k in 0..i as int { T::equiv(&self.view()[k], &other.view()[k]) }
+        {
+            if self[i] != other[i] {
                 return false;
             }
         }
         return true;
     }
+
+    lemma equiv_refl(a: &Vector<T, A>) {
+        seq_equiv_refl(a.view());
+    }
+
+    lemma equiv_sym(a: &Vector<T, A>, b: &Vector<T, A>) {
+        seq_equiv_sym(a.view(), b.view());
+    }
+
+    lemma equiv_trans(a: &Vector<T, A>, b: &Vector<T, A>, c: &Vector<T, A>) {
+        seq_equiv_trans(a.view(), b.view(), c.view());
+    }
 }
 
 extend<T: Hash, A: Allocator> Vector<T, A> as Hash {
+    spec fn hash_chunks(self: &Vector<T, A>) Seq<Seq<u8>> {
+        return chunks_of(Seq::<Seq<u8>>::empty().push(le_u64(self.len() as u64)), self.view(), self.len() as int);
+    }
+
+    lemma hash_equiv(a: &Vector<T, A>, b: &Vector<T, A>) {
+        chunks_of_equiv(Seq::<Seq<u8>>::empty().push(le_u64(a.len() as u64)), a.view(), b.view(), a.len() as int);
+    }
+
     /// The length, then every element through its own `hash_into`: equal sequences feed equal streams.
     pub fn hash_into<H: Hasher>(self: &Vector<T, A>, h: &mut H) {
+        ghost let h0 = &old(*h);
+        after_one(h0, le_u64(self.len() as u64));
         h.write_u64(self.len() as u64);
-        for i in 0..self.len() {
+        for i in 0..self.len()
+            invariant *h == after_all(
+                h0,
+                chunks_of(Seq::<Seq<u8>>::empty().push(le_u64(self.len() as u64)), self.view(), i as int),
+            )
+        {
+            after_all_concat(
+                h0,
+                &*h,
+                chunks_of(Seq::<Seq<u8>>::empty().push(le_u64(self.len() as u64)), self.view(), i as int),
+                self.view()[i as int].hash_chunks(),
+            );
             self.at(i).hash_into(h);
         }
     }

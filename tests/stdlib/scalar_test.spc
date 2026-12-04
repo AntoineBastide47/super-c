@@ -398,11 +398,29 @@ fn u64_rotations_match_wrapping_shifts() {
     }
 }
 
-// Random i64 pairs against i128 references: Euclidean division, midpoint and abs_diff.
+// The distances and midpoints of every pair of 64-bit values, as exact integers.
+lemma i64_distances(a: i64, b: i64)
+    ensures a.midpoint(b) as int == (a as int + b as int) / 2
+    ensures a.abs_diff(b) as int == if a < b {
+        b as int - a as int
+    } else {
+        a as int - b as int
+    }
+{}
+
+lemma u64_distances(a: u64, b: u64)
+    ensures a.midpoint(b) as int == (a as int + b as int) / 2
+    ensures a.abs_diff(b) as int == if a < b {
+        b as int - a as int
+    } else {
+        a as int - b as int
+    }
+{}
+
+// Random i64 pairs against i128 references: Euclidean division.
 @test
-fn i64_division_and_midpoint_match_i128() {
+fn i64_division_matches_i128() {
     let mut rng = random::Pcg32::new(4, 19);
-    let two = i128::from_i64(2);
     let zero = i128::from_i64(0);
     for _ in 0..ROUNDS {
         let a = spread_u64(&mut rng) as i64;
@@ -412,10 +430,6 @@ fn i64_division_and_midpoint_match_i128() {
         }
         let wa = i128::from_i64(a);
         let wb = i128::from_i64(b);
-        let m = i128::from_i64(a.midpoint(b));
-        assert(m == (wa + wb) / two, "midpoint differs from the i128 quotient");
-        let d = u128::from_u64(a.abs_diff(b));
-        assert(d == wa.abs_diff(&wb), "abs_diff differs from the i128 difference");
         if b == 0 || a == i64::MIN && b == -1 {
             continue;
         }

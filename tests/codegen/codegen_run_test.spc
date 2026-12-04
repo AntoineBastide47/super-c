@@ -23,6 +23,30 @@ fn exit_case(b: &mut h::ExitBatch, label: str, body: str, code: i32) {
 }
 
 fn operator_overload_lowering(b: &mut h::ExitBatch) {
+    // The type descriptor a generic body's reflection reads is the instance's (`S<8>`), not the
+    // declaration's (`S<E>`): a hash through it equals the derived one.
+    b.add(
+        "reflection in a generic extend reads the instance's descriptor",
+        M"(import std::hash as *;
+struct S<const E: usize> { pub x: UInt<E> }
+extend<const E: usize> S<E> as Eq {}
+extend<const E: usize> S<E> as Hash {
+    pub fn hash_into<H: Hasher>(self: &S<E>, h: &mut H) { reflect_any_hash_into(self, h); }
+}
+struct D<const E: usize> { pub x: UInt<E> }
+extend<const E: usize> D<E> as Eq {}
+extend<const E: usize> D<E> as Hash {}
+fn main() i32 {
+    let s = S::<8> { x: UInt::<8>::from(5) };
+    let d = D::<8> { x: UInt::<8>::from(5) };
+    let t = S::<8> { x: UInt::<8>::from(6) };
+    if hash(&s) != hash(&d) || hash(&s) != hash(&s.x) { return 1; }
+    if hash(&s) == hash(&t) { return 2; }
+    return 0;
+}
+)",
+        0,
+    );
     // Compound assignment on an operator-overloaded struct lowers through the method (C cannot += structs).
     exit_case(
         b,
@@ -3239,10 +3263,11 @@ fn main() i32 {
     );
 }
 
-// The default `Hash::hash_into` hashes every field, which matches only the default `Eq`: a type that
-// writes its own `eq` and keeps the default stops the build, however the hash is reached (the method,
-// the prelude `hash`, a `Map` key). Writing `hash_into` or keeping both defaults builds.
-const OWN_EQ_K: str = "struct K {\n    pub a: u32,\n    pub b: u32,\n}\nextend K as Eq {\n    pub fn eq(self: &K, o: &K) bool {\n        return self.a == o.a;\n    }\n}\n";
+// The default `Hash` hashes every field, which matches only the default `Eq`: a type that defines its own
+// `equiv` and keeps the default hash law stops the build, however the hash is reached (the method, the
+// prelude `hash`, a `Map` key). Writing the chunks, the law and `hash_into`, or keeping both defaults,
+// builds.
+const OWN_EQ_K: str = "import std::spec::seq as *;\nstruct K {\n    pub a: u32,\n    pub b: u32,\n}\nextend K as Eq {\n    spec fn equiv(self: &K, o: &K) bool {\n        return self.a == o.a;\n    }\n    pub fn eq(self: &K, o: &K) bool {\n        return self.a == o.a;\n    }\n    lemma equiv_refl(a: &K) {}\n    lemma equiv_sym(a: &K, b: &K) {}\n    lemma equiv_trans(a: &K, b: &K, c: &K) {}\n}\n";
 const OWN_EQ_USES: [str; 3] = [
     "fn main() i32 {\n    let k = K { a: 1, b: 2 };\n    let mut h = DefaultHasher::new();\n    k.hash_into(&mut h);\n    let _ = h.finish();\n    return 0;\n}\n",
     "fn main() i32 {\n    let k = K { a: 1, b: 2 };\n    let j = K { a: 1, b: 9 };\n    return (hash(&k) != hash(&j)) as i32;\n}\n",
@@ -3250,7 +3275,7 @@ const OWN_EQ_USES: [str; 3] = [
 ];
 
 fn own_eq_requires_own_hash_into_cases(b: &mut h::ExitBatch) {
-    let own = "extend K as Hash {\n    pub fn hash_into<H: Hasher>(self: &K, h: &mut H) {\n        h.write_u64(self.a as u64);\n    }\n}\n";
+    let own = "extend K as Hash {\n    spec fn hash_chunks(self: &K) Seq<Seq<u8>> {\n        return Seq::<Seq<u8>>::empty().push(le_u64(self.a as u64));\n    }\n    lemma hash_equiv(a: &K, b: &K) {}\n    pub fn hash_into<H: Hasher>(self: &K, h: &mut H) {\n        after_one(&*h, le_u64(self.a as u64));\n        h.write_u64(self.a as u64);\n    }\n}\n";
     for u in OWN_EQ_USES {
         b.add(u, format("{}{}{}", OWN_EQ_K, own, u).as_str(), 0);
     }
@@ -3322,7 +3347,7 @@ fn build_error_cases() {
         "const fn f() i32 {\n    panic_parts(\"head \", \"tail\");\n    return 0;\n}\nconst X: i32 = f();\nfn main() i32 {\n    return X;\n}\n",
         "head tail",
     );
-    const MSG: str = "static assertion failed: a type that defines its own 'eq' must define 'hash_into'";
+    const MSG: str = "missing 'hash_equiv': the conformance to 'Eq' defines 'equiv', which the interface's default body of 'hash_equiv' relies on";
     for u in OWN_EQ_USES {
         b.add(u, format("{}extend K as Hash {{}}\n{}", OWN_EQ_K, u).as_str(), MSG);
     }

@@ -22,7 +22,7 @@ pub interface EndianScalar: Copy {
 
 // The value in little-endian byte order, from or to the target's order.
 @always_inline
-fn to_le<T: EndianScalar>(x: T) T {
+const fn to_le<T: EndianScalar>(x: T) T {
     if ENDIAN == Endian::Big {
         return x.swap_bytes();
     }
@@ -31,7 +31,7 @@ fn to_le<T: EndianScalar>(x: T) T {
 
 // The value in big-endian byte order, from or to the target's order.
 @always_inline
-fn to_be<T: EndianScalar>(x: T) T {
+const fn to_be<T: EndianScalar>(x: T) T {
     if ENDIAN == Endian::Little {
         return x.swap_bytes();
     }
@@ -54,7 +54,7 @@ pub const fn read_le<T: EndianScalar>(b: []u8, off: usize) T {
 }
 
 /// The big-endian `T` at byte offset `off` of `b`. Panics: fewer than `sizeof(T)` bytes from `off`.
-pub fn read_be<T: EndianScalar>(b: []u8, off: usize) T {
+pub const fn read_be<T: EndianScalar>(b: []u8, off: usize) T {
     if !fits(b.len(), off, sizeof(T)) {
         panic("endian: read past the end of the slice");
     }
@@ -72,7 +72,7 @@ pub const fn try_read_le<T: EndianScalar>(b: []u8, off: usize) Option<T> {
 
 /// The big-endian `T` at byte offset `off` of `b`, or `None` when fewer than `sizeof(T)` bytes follow
 /// `off`.
-pub fn try_read_be<T: EndianScalar>(b: []u8, off: usize) Option<T> {
+pub const fn try_read_be<T: EndianScalar>(b: []u8, off: usize) Option<T> {
     if !fits(b.len(), off, sizeof(T)) {
         return None;
     }
@@ -88,7 +88,7 @@ pub const fn write_le<T: EndianScalar>(b: []mut u8, off: usize, v: T) {
 }
 
 /// Store `v` big-endian at byte offset `off` of `b`. Panics: fewer than `sizeof(T)` bytes from `off`.
-pub fn write_be<T: EndianScalar>(b: []mut u8, off: usize, v: T) {
+pub const fn write_be<T: EndianScalar>(b: []mut u8, off: usize, v: T) {
     if !fits(b.len(), off, sizeof(T)) {
         panic("endian: write past the end of the slice");
     }
@@ -113,25 +113,25 @@ pub fn append_be<T: EndianScalar, A: Allocator>(v: &mut Vector<u8, A>, x: T) {
 // (aarch64) instruction.
 
 extend u8 as EndianScalar {
-    pub fn swap_bytes(self: u8) u8 {
+    pub const fn swap_bytes(self: u8) u8 {
         return self;
     }
 }
 
 extend u16 as EndianScalar {
-    pub fn swap_bytes(self: u16) u16 {
+    pub const fn swap_bytes(self: u16) u16 {
         return self << 8 | self >> 8;
     }
 }
 
 extend u32 as EndianScalar {
-    pub fn swap_bytes(self: u32) u32 {
+    pub const fn swap_bytes(self: u32) u32 {
         return self << 24 | (self & 0xFF00) << 8 | self >> 8 & 0xFF00 | self >> 24;
     }
 }
 
 extend u64 as EndianScalar {
-    pub fn swap_bytes(self: u64) u64 {
+    pub const fn swap_bytes(self: u64) u64 {
         let mut v = self << 32 | self >> 32;
         v = (v & 0x0000FFFF0000FFFF) << 16 | v >> 16 & 0x0000FFFF0000FFFF;
         return (v & 0x00FF00FF00FF00FF) << 8 | v >> 8 & 0x00FF00FF00FF00FF;
@@ -139,7 +139,7 @@ extend u64 as EndianScalar {
 }
 
 extend usize as EndianScalar {
-    pub fn swap_bytes(self: usize) usize {
+    pub const fn swap_bytes(self: usize) usize {
         if POINTER_WIDTH == 64 {
             return (self as u64).swap_bytes() as usize;
         }
@@ -148,44 +148,44 @@ extend usize as EndianScalar {
 }
 
 extend i8 as EndianScalar {
-    pub fn swap_bytes(self: i8) i8 {
+    pub const fn swap_bytes(self: i8) i8 {
         return self;
     }
 }
 
 extend i16 as EndianScalar {
-    pub fn swap_bytes(self: i16) i16 {
+    pub const fn swap_bytes(self: i16) i16 {
         return (self as u16).swap_bytes() as i16;
     }
 }
 
 extend i32 as EndianScalar {
-    pub fn swap_bytes(self: i32) i32 {
+    pub const fn swap_bytes(self: i32) i32 {
         return (self as u32).swap_bytes() as i32;
     }
 }
 
 extend i64 as EndianScalar {
-    pub fn swap_bytes(self: i64) i64 {
+    pub const fn swap_bytes(self: i64) i64 {
         return (self as u64).swap_bytes() as i64;
     }
 }
 
 extend isize as EndianScalar {
-    pub fn swap_bytes(self: isize) isize {
+    pub const fn swap_bytes(self: isize) isize {
         return (self as usize).swap_bytes() as isize;
     }
 }
 
 // A float swaps as its bits: no float operation runs, so a NaN keeps its payload.
 extend f32 as EndianScalar {
-    pub fn swap_bytes(self: f32) f32 {
+    pub const fn swap_bytes(self: f32) f32 {
         return ptr::bit_cast::<f32, u32>(ptr::bit_cast::<u32, f32>(self).swap_bytes());
     }
 }
 
 extend f64 as EndianScalar {
-    pub fn swap_bytes(self: f64) f64 {
+    pub const fn swap_bytes(self: f64) f64 {
         return ptr::bit_cast::<f64, u64>(ptr::bit_cast::<u64, f64>(self).swap_bytes());
     }
 }

@@ -400,16 +400,34 @@ extend<const N: usize> Vec<bool, N> as BitOr {
 // `==`: every component equal by its own `Eq` (a float's total order: `NaN == NaN`, `-0.0 != 0.0`); `!=` is
 // its negation. `equal` compares IEEE.
 extend<T: Elem, const N: usize> Vec<T, N> as Eq {
+    spec fn equiv(self: &Vec<T, N>, other: &Vec<T, N>) bool {
+        return forall k in 0..N { T::equiv(&self.e[k], &other.e[k]) };
+    }
+
     pub fn eq(self: &Vec<T, N>, other: &Vec<T, N>) bool {
         // A loop with no call: the components are read in one memory state.
         let mut i: usize = 0;
-        while i < N {
+        while i < N
+            invariant i <= N && forall k in 0..i { T::equiv(&self.e[k], &other.e[k]) }
+        {
             if self.e[i] != other.e[i] {
                 return false;
             }
             i += 1;
         }
         return true;
+    }
+
+    lemma equiv_refl(a: &Vec<T, N>) {
+        fixed_equiv_refl(&a.e, N);
+    }
+
+    lemma equiv_sym(a: &Vec<T, N>, b: &Vec<T, N>) {
+        fixed_equiv_sym(&a.e, &b.e, N);
+    }
+
+    lemma equiv_trans(a: &Vec<T, N>, b: &Vec<T, N>, c: &Vec<T, N>) {
+        fixed_equiv_trans(&a.e, &b.e, &c.e, N);
     }
 }
 

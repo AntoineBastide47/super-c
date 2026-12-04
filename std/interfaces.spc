@@ -7,6 +7,8 @@
 // another module's DEFINITIONS: only its names, which arrive as forward declarations. The emitted
 // header includes `super_rt.h` and nothing else, whatever a signature here mentions.
 
+import std::spec::seq as *;
+
 /// A type that owns resources and must run cleanup when it goes out of scope. `free` is run automatically
 /// at scope exit (move/defer RAII, spec 7.7) for a value that was not moved out; it may also be called
 /// explicitly, which consumes the value (a later use is a use-after-free).
@@ -152,7 +154,10 @@ pub interface Default {
 /// field's own `Clone`, so a bare `extend T as Clone {}` derives it for a struct or tuple (an enum or
 /// union must implement it by hand); implement to override.
 pub interface Clone {
-    fn clone(self: &Self) Self {
+    /// A copy equivalent to `self` where the type has `Eq` (`clone_keeps`).
+    fn clone(self: &Self) Self
+        ensures |r| clone_keeps(self, &r)
+    {
         return reflect_clone(self);
     }
 }
@@ -181,42 +186,125 @@ pub interface Into<T> {
     fn into(self: Self) T;
 }
 
-/// Equality. `eq` must be reflexive, symmetric and transitive. It DEFAULTS to field-wise (or
-/// active-variant) reflected equality, so a bare `extend T as Eq {}` derives it; implement to
-/// override.
+/// Equality: `eq` decides `equiv`, an equivalence (reflexive, symmetric and transitive: the lemmas
+/// `equiv_refl`, `equiv_sym` and `equiv_trans`, which each conformance proves). Both DEFAULT to the
+/// derived equality, field-wise (or the active variant and its payloads), a built-in value's identity
+/// (`reflect_equiv`), so a bare `extend T as Eq {}` derives it. A conformance that writes its own `eq`
+/// with another meaning defines `equiv` too, and then the lemmas.
 pub interface Eq {
-    fn eq(self: &Self, other: &Self) bool {
+    /// The equivalence `eq` decides.
+    spec fn equiv(self: &Self, other: &Self) bool {
+        return reflect_equiv(self, other);
+    }
+
+    fn eq(self: &Self, other: &Self) bool
+        ensures |r| r == Self::equiv(self, other)
+    {
         return reflect_any_eq(self, other);
     }
 
-    fn ne(self: &Self, other: &Self) bool {
+    fn ne(self: &Self, other: &Self) bool
+        ensures |r| r == !Self::equiv(self, other)
+    {
         return !self.eq(other);
+    }
+
+    lemma equiv_refl(a: &Self)
+        ensures Self::equiv(a, a)
+    {
+        reflect_equiv_refl(a);
+    }
+
+    lemma equiv_sym(a: &Self, b: &Self)
+        requires Self::equiv(a, b)
+        ensures Self::equiv(b, a)
+    {
+        reflect_equiv_sym(a, b);
+    }
+
+    lemma equiv_trans(a: &Self, b: &Self, c: &Self)
+        requires Self::equiv(a, b) && Self::equiv(b, c)
+        ensures Self::equiv(a, c)
+    {
+        reflect_equiv_trans(a, b, c);
     }
 }
 
-/// Total ordering. `cmp` returns a negative value when `self < other`, zero when equal, positive when
-/// `self > other`. Requires `Eq` for consistency between `==` and ordering. It DEFAULTS to
-/// lexicographic field order (or discriminant-then-payload order for an enum), so a bare
-/// `extend T as Ord {}` derives it; implement to override.
+/// Total ordering: `cmp` decides `less`, a strict order whose incomparable values are the `Eq`
+/// equivalent ones. `cmp` returns a negative value when `self` is less than `other`, zero when they are
+/// equivalent, positive when `other` is less: the lemmas `less_irrefl`, `less_trans`, `less_total` and
+/// `less_equiv`, which each conformance proves, make it one. Both DEFAULT to the derived order,
+/// lexicographic over the fields (or the active variant's index, then its payloads), a built-in value's
+/// numeric order (`reflect_less`), so a bare `extend T as Ord {}` derives it. A conformance that writes
+/// its own `cmp` with another meaning defines `less` too, and then the lemmas.
 pub interface Ord: Eq {
-    fn cmp(self: &Self, other: &Self) i32 {
+    /// The strict order `cmp` decides.
+    spec fn less(self: &Self, other: &Self) bool {
+        return reflect_less(self, other);
+    }
+
+    fn cmp(self: &Self, other: &Self) i32
+        ensures |r| r < 0 == Self::less(self, other) && r > 0 == Self::less(other, self)
+        ensures |r| r == 0 == Self::equiv(self, other)
+    {
         return reflect_any_cmp(self, other);
+    }
+
+    lemma less_irrefl(a: &Self)
+        ensures !Self::less(a, a)
+    {
+        reflect_less_irrefl(a);
+    }
+
+    lemma less_trans(a: &Self, b: &Self, c: &Self)
+        requires Self::less(a, b) && Self::less(b, c)
+        ensures Self::less(a, c)
+    {
+        reflect_less_trans(a, b, c);
+    }
+
+    lemma less_total(a: &Self, b: &Self)
+        ensures Self::less(a, b) || Self::equiv(a, b) || Self::less(b, a)
+    {
+        reflect_less_total(a, b);
+    }
+
+    lemma less_equiv(a: &Self, b: &Self, c: &Self)
+        requires Self::equiv(a, b)
+        ensures Self::less(a, c) == Self::less(b, c) && Self::less(c, a) == Self::less(c, b)
+    {
+        reflect_less_equiv(a, b, c);
     }
 }
 
 /// A sink that reduces a byte stream to a 64-bit digest: what a keyed hash builder feeds a key into
 /// (`Hash::hash_into`). `write_u8` and `write_u64` are `write` of the value's little-endian bytes; a
 /// hasher may override them with a faster path that keeps that meaning.
+///
+/// The proofs read a hasher's state as a value: `after` is the state `write` leaves, so equal states fed
+/// equal chunks reach equal states and `finish` alike. Whether a write in two chunks equals one in their
+/// concatenation is the hasher's own matter: a value's hash is the sequence of chunks it writes
+/// (`Hash::hash_chunks`, `after_all`).
 pub interface Hasher {
-    fn write(self: &mut Self, bytes: []u8);
+    /// The state `write(bytes)` leaves from this one.
+    spec fn after(self: &Self, bytes: Seq<u8>) Self;
+
+    fn write(self: &mut Self, bytes: []u8)
+        ensures *self == old(*self).after(bytes.view());
     fn finish(self: &Self) u64;
 
-    fn write_u8(self: &mut Self, v: u8) {
+    fn write_u8(self: &mut Self, v: u8)
+        ensures *self == old(*self).after(Seq::<u8>::empty().push(v))
+    {
         let b: [u8; 1] = [v];
-        self.write(b);
+        let s: []u8 = b;
+        assert s.view() == Seq::<u8>::empty().push(v) by {};
+        self.write(s);
     }
 
-    fn write_u64(self: &mut Self, v: u64) {
+    fn write_u64(self: &mut Self, v: u64)
+        ensures *self == old(*self).after(le_u64(v))
+    {
         let b: [u8; 8] = [
             v as u8,
             (v >> 8) as u8,
@@ -227,7 +315,159 @@ pub interface Hasher {
             (v >> 48) as u8,
             (v >> 56) as u8,
         ];
-        self.write(b);
+        let s: []u8 = b;
+        assert s.view() == le_u64(v) by {};
+        self.write(s);
+    }
+}
+
+/// The state writing each of `chunks` in order leaves from `h`.
+pub spec fn after_all<H: Hasher>(h: &H, chunks: Seq<Seq<u8>>) H
+    decreases chunks.len()
+{
+    return if chunks.len() == 0 {
+        *h
+    } else {
+        after_all(h, chunks.take(chunks.len() - 1)).after(chunks[chunks.len() - 1])
+    };
+}
+
+/// Writing the chunks `a`, then `b`, is writing their concatenation: `m` is the state after `a`.
+pub lemma after_all_concat<H: Hasher>(h: &H, m: &H, a: Seq<Seq<u8>>, b: Seq<Seq<u8>>)
+    requires *m == after_all(h, a)
+    ensures after_all(m, b) == after_all(h, a.concat(b))
+    decreases b.len()
+{
+    if b.len() != 0 {
+        after_all_concat(h, m, a, b.take(b.len() - 1));
+        assert a.concat(b).take(a.len() + b.len() - 1) == a.concat(b.take(b.len() - 1)) by {};
+        assert a.concat(b)[a.len() + b.len() - 1] == b[b.len() - 1] by {};
+    } else {
+        assert a.concat(b) == a by {};
+    }
+}
+
+// Writing no chunk leaves the state.
+lemma after_none<H: Hasher>(h: &H)
+    ensures after_all(h, Seq::<Seq<u8>>::empty()) == *h
+{}
+
+/// Writing the chunks `cs`, then `c`, is `after` of `c` from the state after `cs`.
+pub lemma after_push<H: Hasher>(h: &H, cs: Seq<Seq<u8>>, c: Seq<u8>)
+    ensures after_all(h, cs.push(c)) == after_all(h, cs).after(c)
+{
+    assert cs.push(c).take(cs.len()) == cs && cs.push(c)[cs.len()] == c by {};
+}
+
+/// Writing one chunk is `after` of it.
+pub lemma after_one<H: Hasher>(h: &H, c: Seq<u8>)
+    ensures after_all(h, Seq::<Seq<u8>>::empty().push(c)) == h.after(c)
+{
+    after_none(h);
+    assert Seq::<Seq<u8>>::empty().push(c).take(0) == Seq::<Seq<u8>>::empty() && Seq::<Seq<u8>>::empty().push(c)[0] == c by {};
+}
+
+/// The single chunk that `Hasher::write_u64` writes.
+pub spec fn chunk_u64(v: u64) Seq<Seq<u8>> {
+    return Seq::<Seq<u8>>::empty().push(le_u64(v));
+}
+
+/// The single chunk that `Hasher::write_u8` writes.
+pub spec fn chunk_u8(v: u8) Seq<Seq<u8>> {
+    return Seq::<Seq<u8>>::empty().push(Seq::<u8>::empty().push(v));
+}
+
+/// Element-wise equivalence of the first `m` elements of a fixed array is reflexive.
+pub lemma fixed_equiv_refl<T: Eq, const N: usize>(a: &[T; N], m: usize)
+    requires m <= N
+    ensures forall k in 0..m { T::equiv(&a[k], &a[k]) }
+{
+    let mut i: usize = 0;
+    while i < m
+        invariant i <= m && forall k in 0..i { T::equiv(&a[k], &a[k]) }
+        decreases m - i
+    {
+        T::equiv_refl(&a[i]);
+        i += 1;
+    }
+}
+
+/// Element-wise equivalence of the first `m` elements of fixed arrays is symmetric.
+pub lemma fixed_equiv_sym<T: Eq, const N: usize>(a: &[T; N], b: &[T; N], m: usize)
+    requires m <= N && forall k in 0..m { T::equiv(&a[k], &b[k]) }
+    ensures forall k in 0..m { T::equiv(&b[k], &a[k]) }
+{
+    let mut i: usize = 0;
+    while i < m
+        invariant i <= m && forall k in 0..i { T::equiv(&b[k], &a[k]) }
+        decreases m - i
+    {
+        T::equiv_sym(&a[i], &b[i]);
+        i += 1;
+    }
+}
+
+/// Element-wise equivalence of the first `m` elements of fixed arrays is transitive.
+pub lemma fixed_equiv_trans<T: Eq, const N: usize>(a: &[T; N], b: &[T; N], c: &[T; N], m: usize)
+    requires m <= N && forall k in 0..m { T::equiv(&a[k], &b[k]) } && forall k in 0..m { T::equiv(&b[k], &c[k]) }
+    ensures forall k in 0..m { T::equiv(&a[k], &c[k]) }
+{
+    let mut i: usize = 0;
+    while i < m
+        invariant i <= m && forall k in 0..i { T::equiv(&a[k], &c[k]) }
+        decreases m - i
+    {
+        T::equiv_trans(&a[i], &b[i], &c[i]);
+        i += 1;
+    }
+}
+
+/// The chunks `acc`, then each of the first `n` elements of fixed array `d` writes, in order.
+pub spec fn fixed_chunks<T: Hash, const N: usize>(acc: Seq<Seq<u8>>, d: &[T; N], n: int) Seq<Seq<u8>>
+    requires 0 <= n && n <= N as int
+    decreases n
+{
+    return if n == 0 {
+        acc
+    } else {
+        fixed_chunks(acc, d, n - 1).concat(d[(n - 1) as usize].hash_chunks())
+    };
+}
+
+/// Fixed arrays equivalent below `m` write equal chunks below `n` after equal ones.
+pub lemma fixed_chunks_equiv<T: Hash, const N: usize>(acc: Seq<Seq<u8>>, a: &[T; N], b: &[T; N], m: usize, n: int)
+    requires 0 <= n && n <= m as int && m <= N && forall k in 0..m { T::equiv(&a[k], &b[k]) }
+    ensures fixed_chunks(acc, a, n) == fixed_chunks(acc, b, n)
+    decreases n
+{
+    if n > 0 {
+        fixed_chunks_equiv(acc, a, b, m, n - 1);
+        T::hash_equiv(&a[(n - 1) as usize], &b[(n - 1) as usize]);
+    }
+}
+
+/// The chunks `acc`, then each of the first `n` values of `s` writes, in order: what a container's
+/// `hash_into` writes after its header.
+pub spec fn chunks_of<T: Hash>(acc: Seq<Seq<u8>>, s: Seq<T>, n: int) Seq<Seq<u8>>
+    requires 0 <= n && n <= s.len()
+    decreases n
+{
+    return if n == 0 {
+        acc
+    } else {
+        chunks_of(acc, s, n - 1).concat(s[n - 1].hash_chunks())
+    };
+}
+
+/// Equivalent sequences (`seq_equiv`) write equal chunks after equal ones.
+pub lemma chunks_of_equiv<T: Hash>(acc: Seq<Seq<u8>>, s: Seq<T>, t: Seq<T>, n: int)
+    requires seq_equiv(s, t) && 0 <= n && n <= s.len()
+    ensures chunks_of(acc, s, n) == chunks_of(acc, t, n)
+    decreases n
+{
+    if n > 0 {
+        chunks_of_equiv(acc, s, t, n - 1);
+        T::hash_equiv(&s[n - 1], &t[n - 1]);
     }
 }
 
@@ -236,22 +476,43 @@ pub interface Hasher {
 /// `DefaultHash` is unkeyed and deterministic; `std::hash::keyed` has a keyed one for keys that come from
 /// untrusted input.
 pub interface BuildHasher: Copy {
-    fn hash_one<K: Hash>(self: &Self, key: &K) u64;
+    /// The hash of a key whose `hash_into` writes `chunks`: a function of the chunks alone, so equivalent keys
+    /// (`Hash::hash_equiv`) hash alike.
+    spec fn hashed(self: &Self, chunks: Seq<Seq<u8>>) u64;
+
+    fn hash_one<K: Hash>(self: &Self, key: &K) u64
+        ensures |r| r == self.hashed(key.hash_chunks());
 }
 
 /// A value a hash table can key by: `hash_into` feeds it into a `Hasher`, so the hasher sees the input
-/// itself (a keyed hasher keeps its protection). Equal values (per `Eq`) must feed equal streams.
-/// `hash_into` DEFAULTS to the fields' (or the active variant's tag and payloads') own `hash_into`, in
-/// declaration order, so a bare `extend T as Hash {}` derives it (see `@derive`). The default is
-/// consistent only with the default (field-wise) `Eq`: a type that writes its own `eq` must write
-/// `hash_into` too, and a build that hashes such a type through the default stops with a static
-/// assertion. A conformance is a deliberate choice: types with interior mutability (`Cell`, `RefCell`,
-/// atomics, locks) are not `Hash`, because a key that changes in place loses its slot. `hash(&v)` is the
+/// itself (a keyed hasher keeps its protection). `hash_chunks` is what it writes, in order, and
+/// equivalent values (per `Eq`) write equal chunks (`hash_equiv`, which each conformance proves).
+/// `hash_chunks`, `hash_into` and `hash_equiv` DEFAULT to the fields' (or the active variant's tag and
+/// payloads') own, in declaration order, so a bare `extend T as Hash {}` derives them (see `@derive`).
+/// The default is consistent only with the default (field-wise) `Eq`: a type that writes its own `eq`
+/// must write `hash_chunks`, `hash_into` and `hash_equiv` too, and a build that hashes such a type through
+/// the default stops with a static assertion. A type that may hold an `UnsafeCell` (`Cell`, `RefCell`,
+/// atomics, locks) cannot conform: a key that changes in place loses its slot. `hash(&v)` is the
 /// prelude's 64-bit hash of a value.
-pub interface Hash {
-    fn hash_into<H: Hasher>(self: &Self, h: &mut H) {
+pub interface Hash: Eq {
+    /// The chunks `hash_into` writes, in order.
+    spec fn hash_chunks(self: &Self) Seq<Seq<u8>> {
+        return reflect_hash_chunks(self);
+    }
+
+    fn hash_into<H: Hasher>(self: &Self, h: &mut H)
+        ensures *h == after_all(&old(*h), self.hash_chunks())
+    {
         static_assert(type_info::<Self>().method("eq").is_none(), "a type that defines its own 'eq' must define 'hash_into'");
         reflect_any_hash_into(self, h);
+    }
+
+    /// Equivalent values write equal chunks.
+    lemma hash_equiv(a: &Self, b: &Self)
+        requires Self::equiv(a, b)
+        ensures a.hash_chunks() == b.hash_chunks()
+    {
+        reflect_hash_equiv(a, b);
     }
 }
 

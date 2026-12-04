@@ -13827,6 +13827,9 @@ extend<const B: usize> Prover<B> {
             let f = self.tm.or(out, eq);
             self.anchor(c, f);
         }
+        if self.inst_on && !self.inst_specd.contains(&c) {
+            self.inst_specd.push(c);
+        }
         return c;
     }
 
@@ -21712,10 +21715,12 @@ extend<const B: usize> Prover<B> {
             }
             let x = self.tm.at(a);
             if x.op == T_CALL && x.k == ek && x.b == 2 {
-                extra = self.tm.arith(T_ADD, extra, self.tm.args[(x.a + 1) as usize], 64, false);
+                let off = self.index_key(self.tm.args[(x.a + 1) as usize]);
+                extra = self.tm.arith(T_ADD, extra, off, 64, false);
                 elem = true;
             } else if x.op == T_CALL && x.k == ak && x.b == 3 && (es == NONE || es == self.tm.args[(x.a + 2) as usize]) {
-                extra = self.tm.arith(T_ADD, extra, self.tm.args[(x.a + 1) as usize], 64, false);
+                let off = self.index_key(self.tm.args[(x.a + 1) as usize]);
+                extra = self.tm.arith(T_ADD, extra, off, 64, false);
                 es = self.tm.args[(x.a + 2) as usize];
             } else {
                 break;
@@ -21768,7 +21773,8 @@ extend<const B: usize> Prover<B> {
                 if self.ast_of(rm).type_at(rt).kind != TypeKind::TYPE_ARRAY {
                     return NONE, 0;
                 }
-                k = self.index_key(self.tm.arith(T_ADD, k, extra, 64, false));
+                let k0 = self.index_key(k);
+                k = self.tm.arith(T_ADD, k0, extra, 64, false);
             }
             if first && inner {
                 // The first member of the member: key 0, of the access's type.
@@ -35746,10 +35752,10 @@ extend<const B: usize> Prover<B> {
         let x = self.tm.at(k);
         // The key of a narrower unsigned index (`index_key`): the index's value.
         if x.op == T_CAST && x.w == 64 && !x.sg && !self.tm.at(x.a).sg && self.tm.at(x.a).w < 64 {
-            return self.widened(x.a, W_INT, true);
+            return self.key_int(x.a);
         }
         // A difference of keys: its value where it does not wrap, a fact anchored on `k`.
-        if x.op == T_SUB && x.w == 64 && !x.sg {
+        if x.op == T_SUB && !x.sg && x.w > W_BOOL && x.w <= 64 {
             let wk = self.widened(k, W_INT, true);
             let a = self.key_int(x.a);
             let b = self.key_int(x.b);
@@ -35763,7 +35769,7 @@ extend<const B: usize> Prover<B> {
             }
             return wk;
         }
-        if x.op != T_ADD || x.w != 64 || x.sg {
+        if x.op != T_ADD || x.sg || x.w <= W_BOOL || x.w > 64 {
             return self.widened(k, W_INT, true);
         }
         let a = self.key_int(x.a);
@@ -35772,18 +35778,18 @@ extend<const B: usize> Prover<B> {
             return NONE;
         }
         let s = self.tm.arith(T_ADD, a, b, W_INT, true);
+        let wk = self.widened(k, W_INT, true);
         if !self.seld.contains_key(&k) {
             self.seld.insert(k, true);
-            let wk = self.widened(k, W_INT, true);
             if wk != NONE {
-                let top = self.tm.int(Num::<B>::one().shl(64), W_INT, true);
+                let top = self.tm.int(Num::<B>::one().shl(x.w as usize), W_INT, true);
                 let big = self.tm.cmp(T_LE, top, s);
                 let e = self.tm.cmp(T_EQ, wk, s);
                 let f = self.tm.or(big, e);
                 self.anchor(k, f);
             }
         }
-        return s;
+        return pick(x.w == 64, s, wk);
     }
 
     // Index key `idx` moved by offsets `offs`.
@@ -36280,9 +36286,11 @@ extend<const B: usize> Prover<B> {
             }
             let x = self.tm.at(a);
             if x.op == T_CALL && x.k == ek && x.b == 2 {
-                extra = self.tm.arith(T_ADD, extra, self.tm.args[(x.a + 1) as usize], 64, false);
+                let off = self.index_key(self.tm.args[(x.a + 1) as usize]);
+                extra = self.tm.arith(T_ADD, extra, off, 64, false);
             } else if x.op == T_CALL && x.k == ak && x.b == 3 && (es == NONE || es == self.tm.args[(x.a + 2) as usize]) {
-                extra = self.tm.arith(T_ADD, extra, self.tm.args[(x.a + 1) as usize], 64, false);
+                let off = self.index_key(self.tm.args[(x.a + 1) as usize]);
+                extra = self.tm.arith(T_ADD, extra, off, 64, false);
                 es = self.tm.args[(x.a + 2) as usize];
             } else {
                 break;
@@ -36312,8 +36320,8 @@ extend<const B: usize> Prover<B> {
         if !ok {
             return NONE, NONE, 0, 0;
         }
-        let k = self.tm.args[(self.tm.at(a).a + 1) as usize];
-        return base, self.index_key(self.tm.arith(T_ADD, k, extra, 64, false)), aty, bm;
+        let k = self.index_key(self.tm.args[(self.tm.at(a).a + 1) as usize]);
+        return base, self.tm.arith(T_ADD, k, extra, 64, false), aty, bm;
     }
 
     // Term `t`, a linear form of products by size `es` (`n * size_of(E)` after `Terms::arith` spreads it),

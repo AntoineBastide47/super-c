@@ -2,6 +2,7 @@
 // a hash means the same in any build. The keys of the native objects (`driver::emit::nat_piece_key`) and of
 // the optimizer's results (`lir::ocache`) hash with them.
 import lir::ir as *;
+import std::spec::seq as *;
 
 // A 64-bit finalizer (SplitMix64's).
 pub(package) const fn splitmix(x: u64) u64 {
@@ -17,30 +18,36 @@ pub(package) struct Hash128 {
     pub(package) b: u64,
 }
 
+// The state `Hash128::w(v)` leaves from `h`.
+spec fn mixed(h: Hash128, v: u64) Hash128 {
+    let x = (h.a ^ v).wrapping_mul(0x9E3779B97F4A7C15u64);
+    return Hash128 { a: x ^ x >> 29, b: (h.b.rotate_left(23) ^ v).wrapping_mul(0xFF51AFD7ED558CCDu64).wrapping_add(v) };
+}
+
+// The state the bytes `b[i..]` leave from `h`: 8 bytes a word, then the rest, maybe none, as one last word.
+spec fn hashed(h: Hash128, b: Seq<u8>, i: int) Hash128
+    requires 0 <= i && i <= b.len()
+    decreases b.len() - i
+{
+    return if i + 8 <= b.len() {
+        hashed(mixed(h, le_word(b, i, 8)), b, i + 8)
+    } else {
+        mixed(h, le_word(b, i, b.len() - i))
+    };
+}
+
 extend Hash128 {
-    pub(package) const fn w(self: &mut Self, v: u64) {
+    pub(package) const fn w(self: &mut Self, v: u64)
+        ensures *self == mixed(old(*self), v)
+    {
         let x = (self.a ^ v).wrapping_mul(0x9E3779B97F4A7C15u64);
         self.a = x ^ x >> 29;
         self.b = (self.b.rotate_left(23) ^ v).wrapping_mul(0xFF51AFD7ED558CCDu64).wrapping_add(v);
     }
 
-    // `n` bytes at `p`, after their count.
+    // `n` bytes at `p`, after their count (`Hasher::write`).
     pub(package) const fn bytes(self: &mut Self, p: *const u8, n: usize) {
-        self.w(n as u64);
-        let mut i: usize = 0;
-        while i + 8 <= n {
-            let mut v: u64 = 0;
-            for k in 0..8usize {
-                v = v | (unsafe p[i + k]) as u64 << (8 * k) as u64;
-            }
-            self.w(v);
-            i += 8;
-        }
-        let mut v: u64 = 0;
-        for k in i..n {
-            v = v | (unsafe p[k]) as u64 << (8 * (k - i)) as u64;
-        }
-        self.w(v);
+        self.write(unsafe Slice::<u8> { ptr: p, len: n });
     }
 
     pub(package) const fn s(self: &mut Self, t: str) {
@@ -74,8 +81,40 @@ extend Hash128 {
 
 // The derived hashes of the records hashed whole (`Cpu`).
 extend Hash128 as Hasher {
+    spec fn after(self: &Hash128, bytes: Seq<u8>) Hash128 {
+        return hashed(mixed(*self, bytes.len() as u64), bytes, 0);
+    }
+
+    // The bytes after their count.
     fn write(self: &mut Self, bytes: []u8) {
-        self.bytes(bytes.ptr, bytes.len);
+        let n = bytes.len;
+        self.w(n as u64);
+        ghost let a1 = self.a;
+        ghost let b1 = self.b;
+        let mut i: usize = 0;
+        while i + 8 <= n
+            invariant i <= n && n == bytes.len() && hashed(*self, bytes.view(), i as int) == hashed(
+                Hash128 { a: a1, b: b1 },
+                bytes.view(),
+                0,
+            )
+        {
+            let mut v: u64 = 0;
+            for k in 0..8usize
+                invariant v == le_word(bytes.view(), i as int, k as int)
+            {
+                v = v | (unsafe bytes.ptr[i + k]) as u64 << (8 * k) as u64;
+            }
+            self.w(v);
+            i += 8;
+        }
+        let mut v: u64 = 0;
+        for k in i..n
+            invariant v == le_word(bytes.view(), i as int, (k - i) as int)
+        {
+            v = v | (unsafe bytes.ptr[k]) as u64 << (8 * (k - i)) as u64;
+        }
+        self.w(v);
     }
 
     fn finish(self: &Self) u64 {

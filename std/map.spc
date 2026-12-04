@@ -24,9 +24,51 @@
 //
 // Thread safety: no internal synchronization; a Map is Send / Sync when its parts are.
 
+import std::spec::seq as *;
+import std::spec::dict as *;
+
 extern "C" {
     fn memset(dst: *mut void, value: i32, n: usize) *mut void;
 }
+
+// One round of `DefaultHasher`: word `v` into state `h`.
+@always_inline
+const fn hash_mix(h: u64, v: u64) u64 {
+    let x = h ^ v;
+    return (x ^ x >> 32).wrapping_mul(0x9E3779B97F4A7C15u64);
+}
+
+// The state `DefaultHasher::write` leaves from state `h` with `b[i..]` still to write: 8 bytes a round, a
+// shorter last word with its byte count in the top byte.
+spec fn absorb(h: u64, b: Seq<u8>, i: int) u64
+    requires 0 <= i && i <= b.len()
+    decreases b.len() - i
+{
+    return if i + 8 <= b.len() {
+        absorb(hash_mix(h, le_word(b, i, 8)), b, i + 8)
+    } else if i < b.len() {
+        hash_mix(h, (b.len() - i) as u64 << 56 | le_word(b, i, b.len() - i))
+    } else {
+        h
+    };
+}
+
+// `absorb` from the end: nothing left.
+lemma absorb_end(h: u64, b: Seq<u8>)
+    ensures absorb(h, b, b.len()) == h
+{}
+
+// `absorb` with 8 bytes left from `i` or more: one round, then the rest.
+lemma absorb_round(h: u64, b: Seq<u8>, i: int)
+    requires 0 <= i && i + 8 <= b.len()
+    ensures absorb(h, b, i) == absorb(hash_mix(h, le_word(b, i, 8)), b, i + 8)
+{}
+
+// `absorb` with fewer than 8 bytes left from `i`: the last word, its byte count in the top byte.
+lemma absorb_tail(h: u64, b: Seq<u8>, i: int)
+    requires 0 <= i && i < b.len() && b.len() < i + 8
+    ensures absorb(h, b, i) == hash_mix(h, (b.len() - i) as u64 << 56 | le_word(b, i, b.len() - i))
+{}
 
 /// The prelude's unkeyed, deterministic hasher. Each 64-bit word is xored into the state, the state's
 /// high half is folded into its low half, and the result is spread by a multiply by 2^64 / phi; `finish`
@@ -47,35 +89,55 @@ extend DefaultHasher {
 }
 
 extend DefaultHasher as Hasher {
-    @always_inline
-    pub const fn write_u64(self: &mut DefaultHasher, v: u64) {
-        let x = self.h ^ v;
-        self.h = (x ^ x >> 32).wrapping_mul(0x9E3779B97F4A7C15u64);
+    spec fn after(self: &DefaultHasher, bytes: Seq<u8>) DefaultHasher {
+        return DefaultHasher { h: absorb(self.h, bytes, 0) };
     }
 
     @always_inline
+    pub const fn write_u64(self: &mut DefaultHasher, v: u64) {
+        le_word_u64(v);
+        absorb_round(self.h, le_u64(v), 0);
+        absorb_end(hash_mix(self.h, v), le_u64(v));
+        self.h = hash_mix(self.h, v);
+    }
+
+    /// `write` of the one byte: a last word of one byte.
+    @always_inline
     pub const fn write_u8(self: &mut DefaultHasher, v: u8) {
-        self.write_u64(v);
+        le_word_u8(v);
+        absorb_tail(self.h, Seq::<u8>::empty().push(v), 0);
+        self.h = hash_mix(self.h, 1u64 << 56 | v as u64);
     }
 
     pub const fn write(self: &mut DefaultHasher, bytes: []u8) {
         let n = bytes.len;
+        let h0 = self.h;
         let mut i: usize = 0;
-        while i + 8 <= n {
+        while i + 8 <= n
+            invariant i <= n && n == bytes.len() && absorb(self.h, bytes.view(), i as int) == absorb(
+                h0,
+                bytes.view(),
+                0,
+            )
+        {
             // Assembled from bytes, which C compilers turn into one unaligned load.
             let mut w: u64 = 0;
-            for k in 0..8usize {
+            for k in 0..8usize
+                invariant w == le_word(bytes.view(), i as int, k as int)
+            {
                 w = w | (unsafe bytes.ptr[i + k]) as u64 << (8 * k) as u64;
             }
-            self.write_u64(w);
+            self.h = hash_mix(self.h, w);
             i += 8;
         }
         if i < n {
-            let mut w = (n - i) as u64 << 56;
-            for k in 0..n - i {
+            let mut w: u64 = 0;
+            for k in 0..n - i
+                invariant w == le_word(bytes.view(), i as int, k as int)
+            {
                 w = w | (unsafe bytes.ptr[i + k]) as u64 << (8 * k) as u64;
             }
-            self.write_u64(w);
+            self.h = hash_mix(self.h, (n - i) as u64 << 56 | w);
         }
     }
 
@@ -88,10 +150,18 @@ extend DefaultHasher as Hasher {
 /// The prelude's 64-bit hash of `value`: its `hash_into` through a fresh `DefaultHasher`. Deterministic
 /// and unkeyed; equal values hash alike.
 @always_inline
-pub const fn hash<T: Hash>(value: &T) u64 {
+pub const fn hash<T: Hash>(value: &T) u64
+    ensures |r| r == default_hashed(value.hash_chunks())
+{
     let mut h = DefaultHasher::new();
     value.hash_into(&mut h);
     return h.finish();
+}
+
+/// The hash of a value whose `hash_into` writes `chunks`: what `hash` returns.
+pub spec fn default_hashed(chunks: Seq<Seq<u8>>) u64 {
+    let s = DefaultHasher::new();
+    return after_all(&s, chunks).finish();
 }
 
 /// The unkeyed, deterministic hash builder: `hash(key)`. Zero bytes.
@@ -99,6 +169,10 @@ pub const fn hash<T: Hash>(value: &T) u64 {
 pub struct DefaultHash {}
 
 extend DefaultHash as BuildHasher {
+    spec fn hashed(self: &DefaultHash, chunks: Seq<Seq<u8>>) u64 {
+        return default_hashed(chunks);
+    }
+
     @always_inline
     pub const fn hash_one<K: Hash>(self: &DefaultHash, key: &K) u64 {
         return hash(key);
@@ -140,122 +214,1379 @@ extend<K, V, F: fn(&K) bool> KeyKeep<F> as MapKeep<K, V> {
     }
 }
 
-/// An open-addressing hash map from K to V through allocator A, hashed by S. Iteration order is slot
-/// order, not insertion order.
-pub struct Map<K, V, A: Allocator = Global, S = DefaultHash>
-    invariant owns_array::<K, A>(self.keys, self.cap) && owns_array::<V, A>(self.vals, self.cap) && owns_array::<u8, A>(
-        self.used,
-        self.cap,
+// Proofs over a table's slots: occupancy bytes `u` (0: empty), keys `k`, values `v`, `c` slots.
+
+// The used slots among the first `n` of `u`.
+@opaque
+spec fn used_count(u: Seq<u8>, n: usize) int
+    requires n as int <= u.len()
+    decreases n
+{
+    return if n == 0 {
+        0
+    } else if u[(n - 1) as int] != 0 {
+        used_count(u, n - 1) + 1
+    } else {
+        used_count(u, n - 1)
+    };
+}
+
+// Slot `n - 1` used: one more than the first `n - 1` count.
+lemma count_in(u: Seq<u8>, n: usize)
+    requires n > 0 && n as int <= u.len() && u[(n - 1) as int] != 0
+    ensures used_count(u, n) == used_count(u, n - 1) + 1
+{}
+
+// Slot `n - 1` empty: what the first `n - 1` count.
+lemma count_out(u: Seq<u8>, n: usize)
+    requires n > 0 && n as int <= u.len() && u[(n - 1) as int] == 0
+    ensures used_count(u, n) == used_count(u, n - 1)
+{}
+
+// More slots count at least as many.
+lemma count_mono(u: Seq<u8>, a: usize, b: usize)
+    requires a <= b && b as int <= u.len()
+    ensures used_count(u, a) <= used_count(u, b)
+    decreases b
+{
+    if b > a {
+        count_mono(u, a, b - 1);
+    }
+}
+
+// None counted: no slot used.
+lemma count_zero_all(u: Seq<u8>, n: usize)
+    requires n as int <= u.len() && used_count(u, n) == 0
+    ensures forall x in 0..n { u[x as int] == 0 }
+    decreases n
+{
+    if n > 0 {
+        count_bounds(u, n - 1);
+        count_zero_all(u, n - 1);
+    }
+}
+
+// No slots: none counted.
+lemma count_none(u: Seq<u8>)
+    ensures used_count(u, 0) == 0
+{}
+
+lemma count_bounds(u: Seq<u8>, n: usize)
+    requires n as int <= u.len()
+    ensures 0 <= used_count(u, n) && used_count(u, n) <= n as int
+    decreases n
+{
+    if n > 0 {
+        count_bounds(u, n - 1);
+    }
+}
+
+// Occupancy that agrees below `n` counts alike.
+lemma count_same(u: Seq<u8>, w: Seq<u8>, n: usize)
+    requires n as int <= u.len() && n as int <= w.len() && forall x in 0..n { u[x as int] != 0 == (w[x as int] != 0) }
+    ensures used_count(u, n) == used_count(w, n)
+    decreases n
+{
+    if n > 0 {
+        count_same(u, w, n - 1);
+    }
+}
+
+// Setting slot `i` to `b` changes the count by its change of occupancy.
+lemma count_upd(u: Seq<u8>, n: usize, i: usize, b: u8)
+    requires i < n && n as int <= u.len()
+    ensures used_count(u.update(i as int, b), n) == used_count(u, n) + if b != 0 {
+        1
+    } else {
+        0
+    } - if u[i as int] != 0 {
+        1
+    } else {
+        0
+    }
+    decreases n
+{
+    let w = u.update(i as int, b);
+    if n - 1 > i {
+        count_upd(u, n - 1, i, b);
+        assert w[(n - 1) as int] == u[(n - 1) as int] by {};
+    } else {
+        count_same(u, w, n - 1);
+        assert w[i as int] == b by {};
+    }
+}
+
+// No slot used: none counted.
+lemma count_zero(u: Seq<u8>, n: usize)
+    requires n as int <= u.len() && forall x in 0..n { u[x as int] == 0 }
+    ensures used_count(u, n) == 0
+    decreases n
+{
+    if n > 0 {
+        count_zero(u, n - 1);
+    }
+}
+
+// The slot `key` hashes to among `c` slots, a power of two.
+spec fn home_s<K: Hash + Eq, S: BuildHasher>(h: &S, key: &K, c: usize) usize {
+    return if c == 0 {
+        0
+    } else {
+        h.hashed(key.hash_chunks()) as usize & c - 1
+    };
+}
+
+// No two used slots hold equivalent keys.
+@opaque
+spec fn distinct_s<K: Eq>(u: Seq<u8>, k: Seq<K>, c: usize) bool {
+    return c as int <= u.len() && c as int <= k.len() && forall i in 0..c { apart_row(u, k, c, i) };
+}
+
+// No used slot but `i` holds a key equivalent to slot `i`'s, if used.
+@opaque
+spec fn apart_row<K: Eq>(u: Seq<u8>, k: Seq<K>, c: usize, i: usize) bool {
+    return c as int <= u.len() && c as int <= k.len() && i < c && forall j in 0..c {
+        u[i as int] != 0 && u[j as int] != 0 && i != j ==> !K::equiv(&k[i as int], &k[j as int])
+    };
+}
+
+// No used slot holds a key equivalent to `key`.
+spec fn absent_s<K: Eq>(u: Seq<u8>, k: Seq<K>, c: usize, key: &K) bool
+    requires c as int <= u.len() && c as int <= k.len()
+{
+    return forall x in 0..c { u[x as int] != 0 ==> !K::equiv(&k[x as int], key) };
+}
+
+// Every slot from the home of slot `j`'s key up to `j` is used.
+spec fn chained_s<K: Hash + Eq, S: BuildHasher>(u: Seq<u8>, k: Seq<K>, c: usize, h: &S, j: usize) bool
+    requires j < c && c as int <= u.len() && c as int <= k.len()
+{
+    let a = home_s(h, &k[j as int], c);
+    return forall x in 0..c { in_run(a, j, x) ==> u[x as int] != 0 };
+}
+
+// Every entry is reached from its key's home through used slots alone, so a probe from the home finds it
+// before an empty slot.
+@opaque
+spec fn probed_s<K: Hash + Eq, S: BuildHasher>(u: Seq<u8>, k: Seq<K>, c: usize, h: &S) bool {
+    return c as int <= u.len() && c as int <= k.len() && forall j in 0..c {
+        u[j as int] != 0 ==> chained_s(u, k, c, h, j)
+    };
+}
+
+// Every slot from `key`'s home up to `i` holds a key not equivalent to it.
+spec fn misses_s<K: Hash + Eq, S: BuildHasher>(u: Seq<u8>, k: Seq<K>, c: usize, h: &S, key: &K, i: usize) bool
+    requires c as int <= u.len() && c as int <= k.len()
+{
+    let a = home_s(h, key, c);
+    return forall x in 0..c { in_run(a, i, x) ==> u[x as int] != 0 && !K::equiv(&k[x as int], key) };
+}
+
+// A table with no used slot is distinct and probed.
+lemma none_used<K: Hash + Eq, S: BuildHasher>(u: Seq<u8>, k: Seq<K>, c: usize, h: &S)
+    requires c as int <= u.len() && c as int <= k.len() && forall x in 0..c { u[x as int] == 0 }
+    ensures distinct_s(u, k, c) && probed_s(u, k, c, h)
+{
+    for i in 0..c
+        invariant forall y in 0..i { apart_row(u, k, c, y) }
+    {
+        row_none(u, k, c, i);
+    }
+}
+
+// A slot of a table with no used slot: its row.
+lemma row_none<K: Eq>(u: Seq<u8>, k: Seq<K>, c: usize, i: usize)
+    requires c as int <= u.len() && c as int <= k.len() && i < c && forall x in 0..c { u[x as int] == 0 }
+    ensures apart_row(u, k, c, i)
+{}
+
+// Of three slots, the third lies in the run from the first to the second, the second in the run from the
+// first to the third, or the two are one.
+lemma run_cover(a: usize, b: usize, j: usize)
+    ensures in_run(a, b, j) || in_run(a, j, b) || b == j
+{}
+
+// A probe that ends at an empty slot after missing `key` all the way from its home: no used slot holds a key
+// equivalent to `key`, as every entry lies on a run of used slots from its home.
+lemma absent_of<K: Hash + Eq, S: BuildHasher>(u: Seq<u8>, k: Seq<K>, c: usize, h: &S, key: &K, r: usize)
+    requires probed_s(u, k, c, h) && r < c && u[r as int] == 0 && misses_s(u, k, c, h, key, r)
+    ensures absent_s(u, k, c, key)
+{
+    for j in 0..c
+        invariant forall y in 0..j { u[y as int] != 0 ==> !K::equiv(&k[y as int], key) }
+    {
+        absent_at(u, k, c, h, key, r, j);
+    }
+}
+
+// `absent_of` at slot `j`.
+lemma absent_at<K: Hash + Eq, S: BuildHasher>(u: Seq<u8>, k: Seq<K>, c: usize, h: &S, key: &K, r: usize, j: usize)
+    requires probed_s(u, k, c, h) && r < c && j < c && u[r as int] == 0 && misses_s(u, k, c, h, key, r)
+    ensures u[j as int] != 0 ==> !K::equiv(&k[j as int], key)
+{
+    if u[j as int] != 0 && K::equiv(&k[j as int], key) {
+        K::hash_equiv(&k[j as int], key);
+        let a = home_s(h, key, c);
+        assert home_s(h, &k[j as int], c) == a by {};
+        assert chained_s(u, k, c, h, j) by {};
+        run_cover(a, r, j);
+        if in_run(a, r, j) {
+            assert !K::equiv(&k[j as int], key) by {};
+        } else if in_run(a, j, r) {
+            assert u[r as int] != 0 by {};
+        }
+    }
+}
+
+// An entry placed at empty slot `r` at the end of a probe that missed its key all the way from its home,
+// and whose key no slot holds: the table stays distinct and probed.
+lemma place<K: Hash + Eq, S: BuildHasher>(u: Seq<u8>, k: Seq<K>, c: usize, h: &S, key: K, r: usize)
+    requires distinct_s(u, k, c) && probed_s(u, k, c, h) && r < c && u[r as int] == 0 && misses_s(u, k, c, h, &key, r)
+    requires absent_s(u, k, c, &key)
+    ensures distinct_s(u.update(r as int, 1), k.update(r as int, key), c) && probed_s(
+        u.update(r as int, 1),
+        k.update(r as int, key),
+        c,
+        h,
     )
 {
-    keys: *mut K, // parallel arrays, slot i valid when used[i] == 1 (private)
-    vals: *mut V,
-    used: *mut u8, // 0 = empty, 1 = occupied
-    len: usize, // occupied slots
-    cap: usize, // total slots; ALWAYS a power of two (grow doubles from 8) so slot() can mask
+    place_probed(u, k, c, h, key, r);
+    place_distinct(u, k, c, key, r);
+}
+
+// `place`: every chain.
+lemma place_probed<K: Hash + Eq, S: BuildHasher>(u: Seq<u8>, k: Seq<K>, c: usize, h: &S, key: K, r: usize)
+    requires probed_s(u, k, c, h) && r < c && u[r as int] == 0 && misses_s(u, k, c, h, &key, r)
+    ensures probed_s(u.update(r as int, 1), k.update(r as int, key), c, h)
+{
+    let u1 = u.update(r as int, 1);
+    let k1 = k.update(r as int, key);
+    for j in 0..c
+        invariant forall y in 0..j { u1[y as int] != 0 ==> chained_s(u1, k1, c, h, y) }
+    {
+        if j == r {
+            chain_new(u, k, c, h, key, r);
+        } else if u[j as int] != 0 {
+            chain_of(u, k, c, h, j);
+            chain_kept(u, k, c, h, key, r, j);
+        }
+    }
+}
+
+// `place`: every pair of keys.
+lemma place_distinct<K: Eq>(u: Seq<u8>, k: Seq<K>, c: usize, key: K, r: usize)
+    requires distinct_s(u, k, c) && r < c && u[r as int] == 0 && absent_s(u, k, c, &key)
+    ensures distinct_s(u.update(r as int, 1), k.update(r as int, key), c)
+{
+    let u1 = u.update(r as int, 1);
+    let k1 = k.update(r as int, key);
+    for i in 0..c
+        invariant forall y in 0..i { apart_row(u1, k1, c, y) }
+    {
+        row_apart(u, k, c, key, r, i);
+    }
+}
+
+// `place_distinct` at slot `i`: its key against every other.
+lemma row_apart<K: Eq>(u: Seq<u8>, k: Seq<K>, c: usize, key: K, r: usize, i: usize)
+    requires distinct_s(u, k, c) && r < c && i < c && u[r as int] == 0 && absent_s(u, k, c, &key)
+    ensures apart_row(u.update(r as int, 1), k.update(r as int, key), c, i)
+{
+    let u1 = u.update(r as int, 1);
+    let k1 = k.update(r as int, key);
+    if i != r {
+        row_of(u, k, c, i);
+    }
+    for j in 0..c
+        invariant forall y in 0..j {
+            u1[i as int] != 0 && u1[y as int] != 0 && i != y ==> !K::equiv(&k1[i as int], &k1[y as int])
+        }
+    {
+        pair_apart(u, k, c, key, r, i, j);
+    }
+}
+
+// The chain of used slot `j` of a probed table.
+lemma chain_of<K: Hash + Eq, S: BuildHasher>(u: Seq<u8>, k: Seq<K>, c: usize, h: &S, j: usize)
+    requires probed_s(u, k, c, h) && j < c && u[j as int] != 0
+    ensures chained_s(u, k, c, h, j)
+{}
+
+// Filling slot `r` keeps the chain of another slot `j`.
+lemma chain_kept<K: Hash + Eq, S: BuildHasher>(u: Seq<u8>, k: Seq<K>, c: usize, h: &S, key: K, r: usize, j: usize)
+    requires c as int <= u.len() && c as int <= k.len() && r < c && j < c && j != r && chained_s(u, k, c, h, j)
+    ensures chained_s(u.update(r as int, 1), k.update(r as int, key), c, h, j)
+{}
+
+// A key placed at slot `r` after a probe that missed it all the way from its home: its chain.
+lemma chain_new<K: Hash + Eq, S: BuildHasher>(u: Seq<u8>, k: Seq<K>, c: usize, h: &S, key: K, r: usize)
+    requires c as int <= u.len() && c as int <= k.len() && r < c && misses_s(u, k, c, h, &key, r)
+    ensures chained_s(u.update(r as int, 1), k.update(r as int, key), c, h, r)
+{}
+
+// Placing an absent key at empty slot `r` keeps slots `i` and `j` apart.
+lemma pair_apart<K: Eq>(u: Seq<u8>, k: Seq<K>, c: usize, key: K, r: usize, i: usize, j: usize)
+    requires distinct_s(u, k, c) && r < c && i < c && j < c && u[r as int] == 0 && absent_s(u, k, c, &key)
+    requires i == r || apart_row(u, k, c, i)
+    ensures u.update(r as int, 1)[i as int] != 0 && u.update(r as int, 1)[j as int] != 0 && i != j ==> !K::equiv(
+        &k.update(r as int, key)[i as int],
+        &k.update(r as int, key)[j as int],
+    )
+{
+    if i == r && j != r && u[j as int] != 0 && K::equiv(&key, &k[j as int]) {
+        K::equiv_sym(&key, &k[j as int]);
+    }
+}
+
+// A clone: every slot of table `us`, `ks` copied to the same slot in `uo`, `ko`, each key equivalent to its
+// source, preserves distinctness and probe chains.
+
+// A slot-for-slot copy of a distinct table with equivalent keys is distinct.
+lemma copy_distinct<K: Eq>(us: Seq<u8>, ks: Seq<K>, uo: Seq<u8>, ko: Seq<K>, c: usize)
+    requires distinct_s(us, ks, c) && c as int <= uo.len() && c as int <= ko.len()
+    requires forall y in 0..c { uo[y as int] != 0 == (us[y as int] != 0) }
+    requires forall y in 0..c { uo[y as int] != 0 ==> K::equiv(&ks[y as int], &ko[y as int]) }
+    ensures distinct_s(uo, ko, c)
+{
+    for i in 0..c
+        invariant forall x in 0..i { apart_row(uo, ko, c, x) }
+    {
+        row_of(us, ks, c, i);
+        copy_row(us, ks, uo, ko, c, i);
+    }
+}
+
+// `copy_distinct` for slot `i`'s row.
+lemma copy_row<K: Eq>(us: Seq<u8>, ks: Seq<K>, uo: Seq<u8>, ko: Seq<K>, c: usize, i: usize)
+    requires apart_row(us, ks, c, i) && c as int <= uo.len() && c as int <= ko.len()
+    requires forall y in 0..c { uo[y as int] != 0 == (us[y as int] != 0) }
+    requires forall y in 0..c { uo[y as int] != 0 ==> K::equiv(&ks[y as int], &ko[y as int]) }
+    ensures apart_row(uo, ko, c, i)
+{
+    for j in 0..c
+        invariant forall x in 0..j {
+            uo[i as int] != 0 && uo[x as int] != 0 && i != x ==> !K::equiv(&ko[i as int], &ko[x as int])
+        }
+    {
+        if uo[i as int] != 0 && uo[j as int] != 0 && i != j && K::equiv(&ko[i as int], &ko[j as int]) {
+            K::equiv_trans(&ks[i as int], &ko[i as int], &ko[j as int]);
+            K::equiv_sym(&ks[j as int], &ko[j as int]);
+            K::equiv_trans(&ks[i as int], &ko[j as int], &ks[j as int]);
+        }
+    }
+}
+
+// `copy_probed` for one slot `j`.
+lemma copy_chain<K: Hash + Eq, S: BuildHasher>(
+    us: Seq<u8>,
+    ks: Seq<K>,
+    uo: Seq<u8>,
+    ko: Seq<K>,
+    c: usize,
+    h: &S,
+    j: usize,
+)
+    requires j < c && c as int <= us.len() && c as int <= ks.len() && c as int <= uo.len() && c as int <= ko.len()
+    requires chained_s(us, ks, c, h, j) && uo[j as int] != 0
+    requires forall y in 0..c { uo[y as int] != 0 == (us[y as int] != 0) }
+    requires K::equiv(&ks[j as int], &ko[j as int])
+    ensures chained_s(uo, ko, c, h, j)
+{
+    K::hash_equiv(&ks[j as int], &ko[j as int]);
+    let a = home_s(h, &ko[j as int], c);
+    assert a == home_s(h, &ks[j as int], c) by {};
+    assert forall x in 0..c { in_run(a, j, x) ==> uo[x as int] != 0 } by {};
+}
+
+// A slot-for-slot copy of a probed table with equivalent keys is probed.
+lemma copy_probed<K: Hash + Eq, S: BuildHasher>(us: Seq<u8>, ks: Seq<K>, uo: Seq<u8>, ko: Seq<K>, c: usize, h: &S)
+    requires probed_s(us, ks, c, h) && c as int <= uo.len() && c as int <= ko.len()
+    requires forall y in 0..c { uo[y as int] != 0 == (us[y as int] != 0) }
+    requires forall y in 0..c { uo[y as int] != 0 ==> K::equiv(&ks[y as int], &ko[y as int]) }
+    ensures probed_s(uo, ko, c, h)
+{
+    for j in 0..c
+        invariant forall y in 0..j { uo[y as int] != 0 ==> chained_s(uo, ko, c, h, y) }
+    {
+        if uo[j as int] != 0 {
+            chain_of(us, ks, c, h, j);
+            copy_chain(us, ks, uo, ko, c, h, j);
+        }
+    }
+}
+
+// Filling empty slot `x` of the copy with clones `key` and `val` of the source's: each used slot's key and value
+// still kept by its clone.
+lemma keep_take<K, V>(ks: Seq<K>, vs: Seq<V>, uo: Seq<u8>, ko: Seq<K>, vo: Seq<V>, c: usize, x: usize, key: K, val: V)
+    requires x < c && c as int <= ks.len() && c as int <= vs.len() && c as int <= uo.len() && c as int <= ko.len() && c as int <= vo.len()
+    requires forall y in 0..c {
+        uo[y as int] != 0 ==> clone_keeps(&ks[y as int], &ko[y as int]) && clone_keeps(&vs[y as int], &vo[y as int])
+    }
+    requires clone_keeps(&ks[x as int], &key) && clone_keeps(&vs[x as int], &val)
+    ensures forall y in 0..c {
+        uo.update(x as int, 1)[y as int] != 0 ==> clone_keeps(&ks[y as int], &ko.update(x as int, key)[y as int]) && clone_keeps(
+            &vs[y as int],
+            &vo.update(x as int, val)[y as int],
+        )
+    }
+{}
+
+// The row of slot `i` of a distinct table.
+lemma row_of<K: Eq>(u: Seq<u8>, k: Seq<K>, c: usize, i: usize)
+    requires distinct_s(u, k, c) && i < c
+    ensures apart_row(u, k, c, i)
+{}
+
+// Removal (`shift_out`): the gap a removed entry leaves moves forward along its run of used slots, each
+// entry after it placed again at the first empty slot from its home.
+
+// The slot after `x` among `c`.
+spec fn nx(x: usize, c: usize) usize
+    requires x < c
+{
+    return if x + 1 >= c {
+        0
+    } else {
+        x + 1
+    };
+}
+
+// The slots from `a` forward to `b` among `c`, `a` included and `b` not.
+@opaque
+spec fn dist(a: usize, b: usize, c: usize) int {
+    return if a <= b {
+        b as int - a as int
+    } else {
+        b as int + c as int - a as int
+    };
+}
+
+// Fewer than all the slots.
+lemma dist_bound(a: usize, b: usize, c: usize)
+    requires a < c && b < c
+    ensures 0 <= dist(a, b, c) && dist(a, b, c) < c as int
+{}
+
+// One slot nearer.
+lemma dist_next(a: usize, b: usize, c: usize)
+    requires a < c && b < c && a != b
+    ensures dist(nx(a, c), b, c) == dist(a, b, c) - 1
+{}
+
+// The slots from `j` up to `p`, both included, are used.
+@opaque
+spec fn run_to(u: Seq<u8>, c: usize, j: usize, p: usize) bool
+    requires c as int <= u.len() && p < c
+{
+    return u[p as int] != 0 && forall y in 0..c { in_run(j, p, y) ==> u[y as int] != 0 };
+}
+
+// The first slot of a run is used.
+lemma run_first(u: Seq<u8>, c: usize, j: usize, p: usize)
+    requires c as int <= u.len() && j < c && p < c && run_to(u, c, j, p)
+    ensures u[j as int] != 0
+{
+    if p != j {
+        assert in_run(j, p, j) by {};
+    }
+}
+
+// A run with its first slot emptied: the run from the next slot.
+lemma run_next(u: Seq<u8>, c: usize, j: usize, p: usize)
+    requires c as int <= u.len() && j < c && p < c && p != j && run_to(u, c, j, p)
+    ensures run_to(u.update(j as int, 0), c, nx(j, c), p)
+{}
+
+// A run with one more slot used stays one.
+lemma run_more(u: Seq<u8>, c: usize, j: usize, p: usize, r: usize)
+    requires c as int <= u.len() && r < c && p < c && run_to(u, c, j, p)
+    ensures run_to(u.update(r as int, 1), c, j, p)
+{}
+
+// A used slot `p` whose chain passes slot `j`: the slots from `j` up to `p` are used.
+lemma run_of_chain<K: Hash + Eq, S: BuildHasher>(u: Seq<u8>, k: Seq<K>, c: usize, h: &S, j: usize, p: usize)
+    requires c as int <= u.len() && c as int <= k.len() && j < c && p < c && u[p as int] != 0 && chained_s(
+        u,
+        k,
+        c,
+        h,
+        p,
+    )
+    requires in_run(home_s(h, &k[p as int], c), p, j)
+    ensures run_to(u, c, j, p)
+{}
+
+// Every used slot but those of the run of used slots from `j` (the entries not placed again yet) lies on
+// its chain.
+@opaque
+spec fn pending_s<K: Hash + Eq, S: BuildHasher>(u: Seq<u8>, k: Seq<K>, c: usize, h: &S, j: usize) bool {
+    return c as int <= u.len() && c as int <= k.len() && forall p in 0..c {
+        u[p as int] != 0 && !run_to(u, c, j, p) ==> chained_s(u, k, c, h, p)
+    };
+}
+
+// No chain of a used slot from `j` up to empty slot `e` passes `e`.
+@opaque
+spec fn aside_s<K: Hash + Eq, S: BuildHasher>(u: Seq<u8>, k: Seq<K>, c: usize, h: &S, j: usize, e: usize) bool {
+    return c as int <= u.len() && c as int <= k.len() && forall p in 0..c {
+        in_run(j, e, p) && u[p as int] != 0 ==> !in_run(home_s(h, &k[p as int], c), p, e)
+    };
+}
+
+// The last empty slot below `n`; 0 if none.
+@opaque
+spec fn gap_below(u: Seq<u8>, n: usize) usize
+    requires n as int <= u.len()
+    decreases n
+{
+    return if n == 0 {
+        0
+    } else if u[(n - 1) as int] == 0 {
+        n - 1
+    } else {
+        gap_below(u, n - 1)
+    };
+}
+
+// Fewer used slots than slots: `gap_below` is an empty one.
+lemma gap_of(u: Seq<u8>, n: usize)
+    requires n as int <= u.len() && used_count(u, n) < n as int
+    ensures gap_below(u, n) < n && u[gap_below(u, n) as int] == 0
+    decreases n
+{
+    if u[(n - 1) as int] != 0 {
+        count_in(u, n);
+        gap_of(u, n - 1);
+    }
+}
+
+// A probed table: every chain, none pending.
+lemma pending_all<K: Hash + Eq, S: BuildHasher>(u: Seq<u8>, k: Seq<K>, c: usize, h: &S, j: usize)
+    requires probed_s(u, k, c, h)
+    ensures pending_s(u, k, c, h, j)
+{}
+
+// No entry pending past an empty slot `j`: the table is probed.
+lemma pending_none<K: Hash + Eq, S: BuildHasher>(u: Seq<u8>, k: Seq<K>, c: usize, h: &S, j: usize)
+    requires pending_s(u, k, c, h, j) && j < c && u[j as int] == 0
+    ensures probed_s(u, k, c, h)
+{
+    for p in 0..c
+        invariant forall y in 0..p { u[y as int] != 0 ==> chained_s(u, k, c, h, y) }
+    {
+        none_row(u, k, c, h, j, p);
+    }
+}
+
+// `pending_none` at slot `p`.
+lemma none_row<K: Hash + Eq, S: BuildHasher>(u: Seq<u8>, k: Seq<K>, c: usize, h: &S, j: usize, p: usize)
+    requires pending_s(u, k, c, h, j) && j < c && p < c && u[j as int] == 0
+    ensures u[p as int] != 0 ==> chained_s(u, k, c, h, p)
+{
+    if run_to(u, c, j, p) {
+        run_first(u, c, j, p);
+    }
+}
+
+// Emptying used slot `j`, the first of the run of pending entries: the run starts after it.
+lemma pending_clear<K: Hash + Eq, S: BuildHasher>(u: Seq<u8>, k: Seq<K>, c: usize, h: &S, j: usize)
+    requires pending_s(u, k, c, h, j) && j < c && u[j as int] != 0
+    ensures pending_s(u.update(j as int, 0), k, c, h, nx(j, c))
+{
+    let w = u.update(j as int, 0);
+    for p in 0..c
+        invariant forall y in 0..p { w[y as int] != 0 && !run_to(w, c, nx(j, c), y) ==> chained_s(w, k, c, h, y) }
+    {
+        clear_row(u, k, c, h, j, p);
+    }
+}
+
+// `pending_clear` at slot `p`.
+lemma clear_row<K: Hash + Eq, S: BuildHasher>(u: Seq<u8>, k: Seq<K>, c: usize, h: &S, j: usize, p: usize)
+    requires c as int <= u.len() && c as int <= k.len() && j < c && p < c && u[j as int] != 0
+    requires u[p as int] != 0 && !run_to(u, c, j, p) ==> chained_s(u, k, c, h, p)
+    ensures u.update(j as int, 0)[p as int] != 0 && !run_to(u.update(j as int, 0), c, nx(j, c), p) ==> chained_s(
+        u.update(j as int, 0),
+        k,
+        c,
+        h,
+        p,
+    )
+{
+    let w = u.update(j as int, 0);
+    if w[p as int] != 0 && !run_to(w, c, nx(j, c), p) {
+        if run_to(u, c, j, p) {
+            run_next(u, c, j, p);
+        }
+        if in_run(home_s(h, &k[p as int], c), p, j) {
+            run_of_chain(u, k, c, h, j, p);
+        }
+        chain_clear(u, k, c, h, j, p);
+    }
+}
+
+// Emptying slot `j`, which the chain of slot `p` does not pass: the chain stays.
+lemma chain_clear<K: Hash + Eq, S: BuildHasher>(u: Seq<u8>, k: Seq<K>, c: usize, h: &S, j: usize, p: usize)
+    requires c as int <= u.len() && c as int <= k.len() && j < c && p < c && chained_s(u, k, c, h, p)
+    requires !in_run(home_s(h, &k[p as int], c), p, j)
+    ensures chained_s(u.update(j as int, 0), k, c, h, p)
+{}
+
+// An entry placed at empty slot `r` after a probe that missed its key from its home: no pending entry
+// more.
+lemma pending_place<K: Hash + Eq, S: BuildHasher>(u: Seq<u8>, k: Seq<K>, c: usize, h: &S, j: usize, key: K, r: usize)
+    requires pending_s(u, k, c, h, j) && r < c && u[r as int] == 0 && misses_s(u, k, c, h, &key, r)
+    ensures pending_s(u.update(r as int, 1), k.update(r as int, key), c, h, j)
+{
+    let u1 = u.update(r as int, 1);
+    let k1 = k.update(r as int, key);
+    for p in 0..c
+        invariant forall y in 0..p { u1[y as int] != 0 && !run_to(u1, c, j, y) ==> chained_s(u1, k1, c, h, y) }
+    {
+        place_row(u, k, c, h, j, key, r, p);
+    }
+}
+
+// `pending_place` at slot `p`.
+lemma place_row<K: Hash + Eq, S: BuildHasher>(
+    u: Seq<u8>,
+    k: Seq<K>,
+    c: usize,
+    h: &S,
+    j: usize,
+    key: K,
+    r: usize,
+    p: usize,
+)
+    requires pending_s(u, k, c, h, j) && r < c && p < c && u[r as int] == 0 && misses_s(u, k, c, h, &key, r)
+    ensures u.update(r as int, 1)[p as int] != 0 && !run_to(u.update(r as int, 1), c, j, p) ==> chained_s(
+        u.update(r as int, 1),
+        k.update(r as int, key),
+        c,
+        h,
+        p,
+    )
+{
+    if p == r {
+        chain_new(u, k, c, h, key, r);
+    } else if u[p as int] != 0 && !run_to(u.update(r as int, 1), c, j, p) {
+        if run_to(u, c, j, p) {
+            run_more(u, c, j, p, r);
+        }
+        assert chained_s(u, k, c, h, p) by {};
+        chain_kept(u, k, c, h, key, r, p);
+    }
+}
+
+// Emptying used slot `j`, not `e`: the chains of the used slots after it up to `e` still miss `e`.
+lemma aside_clear<K: Hash + Eq, S: BuildHasher>(u: Seq<u8>, k: Seq<K>, c: usize, h: &S, j: usize, e: usize)
+    requires aside_s(u, k, c, h, j, e) && j < c && e < c && j != e
+    ensures aside_s(u.update(j as int, 0), k, c, h, nx(j, c), e)
+{}
+
+// An entry placed at empty slot `r` other than `e` after a probe that missed its key from its home, `e`
+// empty: its chain misses `e`.
+lemma aside_place<K: Hash + Eq, S: BuildHasher>(
+    u: Seq<u8>,
+    k: Seq<K>,
+    c: usize,
+    h: &S,
+    j: usize,
+    e: usize,
+    key: K,
+    r: usize,
+)
+    requires aside_s(u, k, c, h, j, e) && r < c && e < c && r != e && u[e as int] == 0 && misses_s(u, k, c, h, &key, r)
+    ensures aside_s(u.update(r as int, 1), k.update(r as int, key), c, h, j, e)
+{}
+
+// `shift_one` at empty slot `e`, which no chain from `j` reaches: the entry of used slot `j` moved to slot
+// `r`, found by a probe that missed its key from its home once `j` was empty. `e` stays empty, and no chain
+// from the next slot reaches it.
+lemma aside_step<K: Hash + Eq, S: BuildHasher>(u: Seq<u8>, k: Seq<K>, c: usize, h: &S, j: usize, e: usize, r: usize)
+    requires aside_s(u, k, c, h, j, e) && j < c && e < c && r < c && u[j as int] != 0 && u[e as int] == 0
+    requires misses_s(u.update(j as int, 0), k, c, h, &k[j as int], r)
+    ensures u.update(j as int, 0).update(r as int, 1)[e as int] == 0
+    ensures aside_s(u.update(j as int, 0).update(r as int, 1), k.update(r as int, k[j as int]), c, h, nx(j, c), e)
+{
+    probe_not_gap(u, k, c, h, j, e, r);
+    aside_clear(u, k, c, h, j, e);
+    aside_place(u.update(j as int, 0), k, c, h, nx(j, c), e, k[j as int], r);
+}
+
+// The chains of a probed table miss empty slot `e`.
+lemma aside_all<K: Hash + Eq, S: BuildHasher>(u: Seq<u8>, k: Seq<K>, c: usize, h: &S, j: usize, e: usize)
+    requires probed_s(u, k, c, h) && e < c && u[e as int] == 0
+    ensures aside_s(u, k, c, h, j, e)
+{
+    for p in 0..c
+        invariant forall y in 0..p { in_run(j, e, y) && u[y as int] != 0 ==> !in_run(home_s(h, &k[y as int], c), y, e) }
+    {
+        if u[p as int] != 0 {
+            chain_of(u, k, c, h, p);
+            aside_row(u, k, c, h, e, p);
+        }
+    }
+}
+
+// The chain of slot `p` misses empty slot `e`.
+lemma aside_row<K: Hash + Eq, S: BuildHasher>(u: Seq<u8>, k: Seq<K>, c: usize, h: &S, e: usize, p: usize)
+    requires c as int <= u.len() && c as int <= k.len() && p < c && e < c && u[e as int] == 0 && chained_s(
+        u,
+        k,
+        c,
+        h,
+        p,
+    )
+    ensures !in_run(home_s(h, &k[p as int], c), p, e)
+{}
+
+// Emptying slot `i` keeps a table's chains elsewhere off `e`.
+lemma aside_keep<K: Hash + Eq, S: BuildHasher>(u: Seq<u8>, k: Seq<K>, c: usize, h: &S, j: usize, e: usize, i: usize)
+    requires aside_s(u, k, c, h, j, e) && i < c
+    ensures aside_s(u.update(i as int, 0), k, c, h, j, e)
+{}
+
+// The probe from the home of the key of used slot `j`, its chains off empty slot `e`, ends before `e`
+// once `j` is empty.
+lemma probe_not_gap<K: Hash + Eq, S: BuildHasher>(u: Seq<u8>, k: Seq<K>, c: usize, h: &S, j: usize, e: usize, r: usize)
+    requires aside_s(u, k, c, h, j, e) && j < c && e < c && r < c && j != e && u[j as int] != 0
+    requires misses_s(u.update(j as int, 0), k, c, h, &k[j as int], r)
+    ensures r != e
+{
+    let a = home_s(h, &k[j as int], c);
+    assert !in_run(a, j, e) by {};
+    assert !in_run(a, r, j) by {};
+    run_cover(a, r, j);
+}
+
+// A key no slot of a distinct table holds but used slot `j`: once `j` is empty, none.
+lemma absent_once<K: Eq>(u: Seq<u8>, k: Seq<K>, c: usize, j: usize)
+    requires distinct_s(u, k, c) && j < c && u[j as int] != 0
+    ensures absent_s(u.update(j as int, 0), k, c, &k[j as int]) && distinct_s(u.update(j as int, 0), k, c)
+{
+    row_of(u, k, c, j);
+    let w = u.update(j as int, 0);
+    for x in 0..c
+        invariant forall y in 0..x { w[y as int] != 0 ==> !K::equiv(&k[y as int], &k[j as int]) }
+    {
+        if x != j && u[x as int] != 0 {
+            apart_at2(u, k, c, j, x);
+        }
+    }
+    distinct_clear(u, k, c, j);
+}
+
+// Emptying a slot keeps a table distinct.
+lemma distinct_clear<K: Eq>(u: Seq<u8>, k: Seq<K>, c: usize, j: usize)
+    requires distinct_s(u, k, c) && j < c
+    ensures distinct_s(u.update(j as int, 0), k, c)
+{
+    let w = u.update(j as int, 0);
+    for i in 0..c
+        invariant forall y in 0..i { apart_row(w, k, c, y) }
+    {
+        row_of(u, k, c, i);
+        row_clear(u, k, c, j, i);
+    }
+}
+
+// `distinct_clear` at row `i`.
+lemma row_clear<K: Eq>(u: Seq<u8>, k: Seq<K>, c: usize, j: usize, i: usize)
+    requires apart_row(u, k, c, i) && j < c
+    ensures apart_row(u.update(j as int, 0), k, c, i)
+{}
+
+// Emptying used slot `j` of a distinct table: its key is no key of the entries.
+lemma view_clear<K: Eq, V>(u: Seq<u8>, k: Seq<K>, v: Seq<V>, c: usize, j: usize)
+    requires distinct_s(u, k, c) && c as int <= v.len() && j < c && u[j as int] != 0
+    ensures view_s(u.update(j as int, 0), k, v, c) == view_s(u, k, v, c).remove(k[j as int])
+{
+    row_of(u, k, c, j);
+    view_clear_n(u, k, v, c, j, c);
+}
+
+// `view_clear` over the first `n` slots.
+lemma view_clear_n<K: Eq, V>(u: Seq<u8>, k: Seq<K>, v: Seq<V>, c: usize, j: usize, n: usize)
+    requires apart_row(u, k, c, j) && c as int <= v.len() && j < c && u[j as int] != 0 && n <= c
+    ensures j < n ==> view_s(u.update(j as int, 0), k, v, n) == view_s(u, k, v, n).remove(k[j as int])
+    ensures j >= n ==> view_s(u.update(j as int, 0), k, v, n) == view_s(u, k, v, n)
+    decreases n
+{
+    let w = u.update(j as int, 0);
+    if n == 0 {
+        view_zero(w, k, v);
+        view_zero(u, k, v);
+    } else {
+        view_clear_n(u, k, v, c, j, n - 1);
+        let d = view_s(u, k, v, n - 1);
+        if n - 1 == j {
+            view_out(w, k, v, n);
+            view_in(u, k, v, n);
+            not_before_row(u, k, v, c, j);
+            assert !d.has(k[j as int]) by {};
+            assert d.insert(k[j as int], v[j as int]).remove(k[j as int]) == d by {};
+        } else if u[(n - 1) as int] == 0 {
+            view_out(w, k, v, n);
+            view_out(u, k, v, n);
+        } else {
+            view_in(w, k, v, n);
+            view_in(u, k, v, n);
+            if j < n - 1 {
+                apart_at2(u, k, c, j, n - 1);
+
+                assert d.remove(k[j as int]).insert(k[(n - 1) as int], v[(n - 1) as int]) == d.insert(
+                    k[(n - 1) as int],
+                    v[(n - 1) as int],
+                ).remove(k[j as int]) by {};
+            }
+        }
+    }
+}
+
+// A probe for a key no entry has ends at an empty slot `i`.
+lemma empty_at<K: Eq, V>(u: Seq<u8>, k: Seq<K>, v: Seq<V>, c: usize, i: usize, key: K)
+    requires c as int <= u.len() && c as int <= k.len() && c as int <= v.len() && i < c && !view_s(u, k, v, c).has(key)
+    requires u[i as int] != 0 && K::equiv(&k[i as int], &key) || u[i as int] == 0
+    ensures u[i as int] == 0
+{
+    if u[i as int] != 0 {
+        view_has(u, k, v, c, i, key);
+    }
+}
+
+// The value of used slot `j` of a distinct table is its key's.
+lemma view_at<K: Eq, V>(u: Seq<u8>, k: Seq<K>, v: Seq<V>, c: usize, j: usize)
+    requires distinct_s(u, k, c) && c as int <= v.len() && j < c && u[j as int] != 0
+    ensures view_s(u, k, v, c).has(k[j as int]) && view_s(u, k, v, c).get(k[j as int]) == v[j as int]
+{
+    let d = view_s(u, k, v, c);
+    view_set(u, k, v, c, j, v[j as int]);
+    assert v.update(j as int, v[j as int]) == v by {};
+    assert d.insert(k[j as int], v[j as int]).has(k[j as int]) by {};
+    assert d.insert(k[j as int], v[j as int]).get(k[j as int]) == v[j as int] by {};
+}
+
+// The view of a distinct table holds a key equivalent to the key of each slot `w` marks (used in the table),
+// with that slot's value.
+lemma copied_view<K: Eq, V>(u: Seq<u8>, ks: Seq<K>, ko: Seq<K>, vs: Seq<V>, c: usize, w: Seq<u8>)
+    requires distinct_s(u, ks, c) && c as int <= vs.len() && c as int <= ko.len() && c as int <= w.len()
+    requires forall j in 0..c { w[j as int] != 0 ==> u[j as int] != 0 && K::equiv(&ks[j as int], &ko[j as int]) }
+    ensures forall j in 0..c {
+        w[j as int] != 0 ==> view_s(u, ks, vs, c).has(ko[j as int]) && view_s(u, ks, vs, c).get(ko[j as int]) == vs[j as int]
+    }
+{
+    for j in 0..c
+        invariant forall z in 0..j {
+            w[z as int] != 0 ==> view_s(u, ks, vs, c).has(ko[z as int]) && view_s(u, ks, vs, c).get(ko[z as int]) == vs[z as int]
+        }
+    {
+        if w[j as int] != 0 {
+            view_at(u, ks, vs, c, j);
+            read_equiv(view_s(u, ks, vs, c), ks[j as int], ko[j as int]);
+        }
+    }
+}
+
+// From slot `i`'s row, the key of used slot `i` is no key of the entries below `i`.
+lemma not_before_row<K: Eq, V>(u: Seq<u8>, k: Seq<K>, v: Seq<V>, c: usize, i: usize)
+    requires apart_row(u, k, c, i) && c as int <= v.len() && i < c && u[i as int] != 0
+    ensures !view_s(u, k, v, i).has(k[i as int])
+{
+    for x in 0..i
+        invariant forall y in 0..x { u[y as int] != 0 ==> !K::equiv(&k[y as int], &k[i as int]) }
+    {
+        if u[x as int] != 0 {
+            apart_at2(u, k, c, i, x);
+        }
+    }
+    view_absent(u, k, v, i, k[i as int]);
+}
+
+// The entries of the first `n` slots.
+@opaque
+spec fn view_s<K: Eq, V>(u: Seq<u8>, k: Seq<K>, v: Seq<V>, n: usize) Dict<K, V>
+    requires n as int <= u.len() && n as int <= k.len() && n as int <= v.len()
+    decreases n
+{
+    return if n == 0 {
+        Dict::<K, V>::empty()
+    } else if u[(n - 1) as int] != 0 {
+        view_s(u, k, v, n - 1).insert(k[(n - 1) as int], v[(n - 1) as int])
+    } else {
+        view_s(u, k, v, n - 1)
+    };
+}
+
+// A key no used slot below `n` holds an equivalent of is no key of their entries.
+lemma view_absent<K: Eq, V>(u: Seq<u8>, k: Seq<K>, v: Seq<V>, n: usize, key: K)
+    requires n as int <= u.len() && n as int <= k.len() && n as int <= v.len()
+    requires forall x in 0..n { u[x as int] != 0 ==> !K::equiv(&k[x as int], &key) }
+    ensures !view_s(u, k, v, n).has(key)
+    decreases n
+{
+    if n == 0 {
+        assert view_s(u, k, v, 0) == Dict::<K, V>::empty() by {};
+        assert !Dict::<K, V>::empty().has(key) by {};
+    } else {
+        view_absent(u, k, v, n - 1, key);
+        if u[(n - 1) as int] != 0 {
+            view_in(u, k, v, n);
+            assert !view_s(u, k, v, n - 1).insert(k[(n - 1) as int], v[(n - 1) as int]).has(key) by {};
+        } else {
+            view_out(u, k, v, n);
+        }
+    }
+}
+
+// The entries of the first `n` slots, slot `n - 1` used: those of the first `n - 1` and its.
+lemma view_in<K: Eq, V>(u: Seq<u8>, k: Seq<K>, v: Seq<V>, n: usize)
+    requires n > 0 && n as int <= u.len() && n as int <= k.len() && n as int <= v.len() && u[(n - 1) as int] != 0
+    ensures view_s(u, k, v, n) == view_s(u, k, v, n - 1).insert(k[(n - 1) as int], v[(n - 1) as int])
+{}
+
+// The entries of the first `n` slots, slot `n - 1` empty: those of the first `n - 1`.
+lemma view_out<K: Eq, V>(u: Seq<u8>, k: Seq<K>, v: Seq<V>, n: usize)
+    requires n > 0 && n as int <= u.len() && n as int <= k.len() && n as int <= v.len() && u[(n - 1) as int] == 0
+    ensures view_s(u, k, v, n) == view_s(u, k, v, n - 1)
+{}
+
+// A key equivalent to the key of a used slot below `n` is a key of their entries.
+lemma view_has<K: Eq, V>(u: Seq<u8>, k: Seq<K>, v: Seq<V>, n: usize, x: usize, key: K)
+    requires n as int <= u.len() && n as int <= k.len() && n as int <= v.len() && x < n && u[x as int] != 0
+    requires K::equiv(&k[x as int], &key)
+    ensures view_s(u, k, v, n).has(key)
+    decreases n
+{
+    if n - 1 > x {
+        view_has(u, k, v, n - 1, x, key);
+        if u[(n - 1) as int] != 0 {
+            view_in(u, k, v, n);
+            assert view_s(u, k, v, n - 1).insert(k[(n - 1) as int], v[(n - 1) as int]).has(key) by {};
+        } else {
+            view_out(u, k, v, n);
+        }
+    } else {
+        view_in(u, k, v, n);
+        assert view_s(u, k, v, n - 1).insert(k[x as int], v[x as int]).has(key) by {};
+    }
+}
+
+// No slots: no entry.
+lemma view_zero<K: Eq, V>(u: Seq<u8>, k: Seq<K>, v: Seq<V>)
+    ensures view_s(u, k, v, 0) == Dict::<K, V>::empty()
+{}
+
+// A new value at used slot `i` of a distinct table: its key maps to it.
+lemma view_set<K: Eq, V>(u: Seq<u8>, k: Seq<K>, v: Seq<V>, c: usize, i: usize, val: V)
+    requires distinct_s(u, k, c) && c as int <= v.len() && i < c && u[i as int] != 0
+    ensures view_s(u, k, v.update(i as int, val), c) == view_s(u, k, v, c).insert(k[i as int], val)
+{
+    row_of(u, k, c, i);
+    view_set_n(u, k, v, c, i, val, c);
+}
+
+// `view_set` over the first `n` slots.
+lemma view_set_n<K: Eq, V>(u: Seq<u8>, k: Seq<K>, v: Seq<V>, c: usize, i: usize, val: V, n: usize)
+    requires apart_row(u, k, c, i) && c as int <= v.len() && i < c && u[i as int] != 0 && n <= c
+    ensures i < n ==> view_s(u, k, v.update(i as int, val), n) == view_s(u, k, v, n).insert(k[i as int], val)
+    ensures i >= n ==> view_s(u, k, v.update(i as int, val), n) == view_s(u, k, v, n)
+    decreases n
+{
+    let v1 = v.update(i as int, val);
+    if n == 0 {
+        view_zero(u, k, v1);
+        view_zero(u, k, v);
+    } else {
+        view_set_n(u, k, v, c, i, val, n - 1);
+        if u[(n - 1) as int] == 0 {
+            view_out(u, k, v1, n);
+            view_out(u, k, v, n);
+        } else {
+            view_in(u, k, v1, n);
+            view_in(u, k, v, n);
+            let d = view_s(u, k, v, n - 1);
+            if n - 1 == i {
+                assert d.insert(k[i as int], v[i as int]).insert(k[i as int], val) == d.insert(k[i as int], val) by {};
+            } else if i < n - 1 {
+                apart_at2(u, k, c, i, n - 1);
+
+                assert d.insert(k[i as int], val).insert(k[(n - 1) as int], v[(n - 1) as int]) == d.insert(
+                    k[(n - 1) as int],
+                    v[(n - 1) as int],
+                ).insert(k[i as int], val) by {};
+            }
+        }
+    }
+}
+
+// Row `i` of a table at used slot `x` other than `i`: the keys are not equivalent, either way.
+lemma apart_at2<K: Eq>(u: Seq<u8>, k: Seq<K>, c: usize, i: usize, x: usize)
+    requires apart_row(u, k, c, i) && x < c && x != i && u[i as int] != 0 && u[x as int] != 0
+    ensures !K::equiv(&k[x as int], &k[i as int]) && !K::equiv(&k[i as int], &k[x as int])
+{
+    if K::equiv(&k[x as int], &k[i as int]) {
+        K::equiv_sym(&k[x as int], &k[i as int]);
+    }
+}
+
+// No used slot: no entry.
+lemma view_none<K: Eq, V>(u: Seq<u8>, k: Seq<K>, v: Seq<V>, n: usize)
+    requires n as int <= u.len() && n as int <= k.len() && n as int <= v.len() && forall x in 0..n { u[x as int] == 0 }
+    ensures view_s(u, k, v, n) == Dict::<K, V>::empty()
+    decreases n
+{
+    if n == 0 {
+        assert view_s(u, k, v, 0) == Dict::<K, V>::empty() by {};
+    } else {
+        view_none(u, k, v, n - 1);
+        view_out(u, k, v, n);
+    }
+}
+
+// A key that is no key of the entries below `n`: no used slot below `n` holds an equivalent of it.
+lemma absent_of_view<K: Eq, V>(u: Seq<u8>, k: Seq<K>, v: Seq<V>, n: usize, key: K)
+    requires n as int <= u.len() && n as int <= k.len() && n as int <= v.len() && !view_s(u, k, v, n).has(key)
+    ensures forall x in 0..n { u[x as int] != 0 ==> !K::equiv(&k[x as int], &key) }
+{
+    for x in 0..n
+        invariant forall y in 0..x { u[y as int] != 0 ==> !K::equiv(&k[y as int], &key) }
+    {
+        if u[x as int] != 0 && K::equiv(&k[x as int], &key) {
+            view_has(u, k, v, n, x, key);
+        }
+    }
+}
+
+// Filling empty slot `r` with a key no used slot holds an equivalent of: the entries with that one more.
+lemma view_place<K: Eq, V>(u: Seq<u8>, k: Seq<K>, v: Seq<V>, n: usize, r: usize, key: K, val: V)
+    requires n as int <= u.len() && n as int <= k.len() && n as int <= v.len() && r as int < u.len() && r as int < k.len() && r as int < v.len()
+    requires u[r as int] == 0 && forall x in 0..n { u[x as int] != 0 ==> !K::equiv(&k[x as int], &key) }
+    ensures r < n ==> view_s(u.update(r as int, 1), k.update(r as int, key), v.update(r as int, val), n) == view_s(
+        u,
+        k,
+        v,
+        n,
+    ).insert(key, val)
+    ensures r >= n ==> view_s(u.update(r as int, 1), k.update(r as int, key), v.update(r as int, val), n) == view_s(
+        u,
+        k,
+        v,
+        n,
+    )
+    decreases n
+{
+    if n == 0 {
+        assert view_s(u.update(r as int, 1), k.update(r as int, key), v.update(r as int, val), 0) == Dict::<K, V>::empty() by {};
+        assert view_s(u, k, v, 0) == Dict::<K, V>::empty() by {};
+    } else {
+        let u1 = u.update(r as int, 1);
+        let k1 = k.update(r as int, key);
+        let v1 = v.update(r as int, val);
+        view_place(u, k, v, n - 1, r, key, val);
+        if n - 1 == r {
+            view_in(u1, k1, v1, n);
+            view_out(u, k, v, n);
+        } else if u[(n - 1) as int] != 0 {
+            view_in(u1, k1, v1, n);
+            view_in(u, k, v, n);
+            if r < n - 1 {
+                let d = view_s(u, k, v, n - 1);
+
+                assert d.insert(key, val).insert(k[(n - 1) as int], v[(n - 1) as int]) == d.insert(
+                    k[(n - 1) as int],
+                    v[(n - 1) as int],
+                ).insert(key, val) by {};
+            }
+        } else {
+            view_out(u1, k1, v1, n);
+            view_out(u, k, v, n);
+        }
+    }
+}
+
+/// An open-addressing hash map from K to V through allocator A, hashed by S. Iteration order is slot
+/// order, not insertion order.
+pub struct Map<K: Hash + Eq, V, A: Allocator = Global, S: BuildHasher = DefaultHash>
+    invariant owns_array::<K, A>(self.tab.keys, self.tab.cap) && owns_array::<V, A>(self.tab.vals, self.tab.cap) && owns_array::<
+        u8,
+        A
+    >(self.tab.used, self.tab.cap)
+    invariant self.tab.cap == 0 || (self.tab.cap & self.tab.cap - 1) == 0 && slots_fit::<K, V>(self.tab.cap)
+    invariant self.tab.cap == 0 && self.tab.len == 0 || self.tab.len < self.tab.cap
+    invariant block(self.tab.used).len() >= self.tab.cap as int && block(self.tab.keys).len() >= self.tab.cap as int && block(
+        self.tab.vals,
+    ).len() >= self.tab.cap as int
+    invariant self.tab.len as int == used_count(block(self.tab.used), self.tab.cap)
+    invariant self.tab.distinct() && self.tab.probed(&self.hasher)
+{
+    tab: Table<K, V>, // the slots
     alloc: A, // the allocator the arrays were obtained through (private; zero-sized for Global)
     hasher: S, // the hash builder (private; zero-sized for DefaultHash)
 }
 
-unsafe extend<K, V, A: Allocator, S> Map<K, V, A, S> as Zeroable {}
+unsafe extend<K: Hash + Eq, V, A: Allocator, S: BuildHasher> Map<K, V, A, S> as Zeroable {}
+
+unsafe extend<K, V> Table<K, V> as Zeroable {}
 // A Map owns its keys and values, so it is Send / Sync when they, its allocator and its builder are.
-unsafe extend<K: Send, V: Send, A: Allocator + Send, S: Send> Map<K, V, A, S> as Send {}
+unsafe extend<K: Hash + Eq + Send, V: Send, A: Allocator + Send, S: BuildHasher + Send> Map<K, V, A, S> as Send {}
 
-unsafe extend<K: Sync, V: Sync, A: Allocator + Sync, S: Sync> Map<K, V, A, S> as Sync {}
+unsafe extend<K: Hash + Eq + Sync, V: Sync, A: Allocator + Sync, S: BuildHasher + Sync> Map<K, V, A, S> as Sync {}
 
-extend<K, V, A: Allocator, S> Map<K, V, A, S> {
-    // Take `n` empty slots (the old arrays stay the caller's): the keys, the values and the occupancy
-    // bytes, all 0. Three separate arrays by REQUIREMENT, not oversight: the compile-time evaluator's
-    // abstract heap types each allocation by its element: a single block carved with byte-offset interior
-    // pointers is not evaluable, and Map folds at compile time are a language feature.
-    const fn alloc_slots(self: &mut Map<K, V, A, S>, n: usize) {
-        let t = new_slots::<K, V, A>(&mut self.alloc, n);
-        self.keys = t.keys;
-        self.vals = t.vals;
-        self.used = t.used;
-        self.cap = n;
-    }
-}
-
-// An array of `n` values of `T` from `a`. Zero-sized values occupy no bytes: the aligned sentinel, no
-// allocator call.
-const fn alloc_array<T, A: Allocator>(a: &mut A, n: usize) *mut T
-    requires sizeof(T) == 0 || n as int <= isize::MAX as int / sizeof(T) as int
-    ensures |r| owns_array::<T, A>(r, n)
+// The fewest slots, a power of two from 8, that hold `want` entries under the 0.75 load factor.
+const fn reserve_cap(want: usize) usize
+    requires want <= usize::MAX / 8
+    ensures |r| r >= 8 && (r & r - 1) == 0 && want as int * 4 < r as int * 3
 {
-    if sizeof(T) == 0 {
-        return dangling::<T>();
+    let mut newcap: usize = 8;
+    while want * 4 >= newcap * 3
+        invariant newcap >= 8 && (newcap & newcap - 1) == 0 && newcap as int * 3 <= want as int * 8 + 24
+    {
+        pow2_twice(newcap);
+        newcap = newcap * 2;
     }
-    return (unsafe a.alloc(array_bytes::<T>(n), alignof(T))) as *mut T;
+    return newcap;
 }
 
-// A table's three arrays (`new_slots`).
-struct Slots<K, V> {
-    keys: *mut K,
-    vals: *mut V,
-    used: *mut u8,
-}
-
-// The arrays of `n` slots, no slot used. No array is larger than `isize::MAX` bytes.
-const fn new_slots<K, V, A: Allocator>(a: &mut A, n: usize) Slots<K, V>
-    panics if n > isize::MAX as usize || sizeof(K) != 0 && n > isize::MAX as usize / sizeof(K) || sizeof(V) != 0 && n > isize::MAX as usize / sizeof(V)
-    ensures |r| owns_array::<K, A>(r.keys, n) && owns_array::<V, A>(r.vals, n) && owns_array::<u8, A>(r.used, n)
+// The entries of distinct slots number the used slots.
+lemma view_len<K: Eq, V>(u: Seq<u8>, k: Seq<K>, v: Seq<V>, c: usize, n: usize)
+    requires distinct_s(u, k, c) && c as int <= v.len() && n <= c
+    ensures view_s(u, k, v, n).len() == used_count(u, n)
+    decreases n
 {
-    let lim = isize::MAX as usize;
-    if n > lim || sizeof(K) != 0 && n > lim / sizeof(K) || sizeof(V) != 0 && n > lim / sizeof(V) {
-        panic("Map: capacity overflow");
-    }
-    let keys = alloc_array::<K, A>(a, n);
-    let vals = alloc_array::<V, A>(a, n);
-    let used = alloc_array::<u8, A>(a, n);
-    unsafe memset(used, 0, n);
-    return Slots::<K, V> { keys: keys, vals: vals, used: used };
-}
-
-// Free an array `alloc_array` gave, or none.
-const fn free_array<T, A: Allocator>(a: &mut A, p: *mut T, n: usize)
-    requires owns_array::<T, A>(p, n)
-{
-    if sizeof(T) != 0 {
-        unsafe a.dealloc(p, array_bytes::<T>(n), alignof(T));
-    }
-}
-
-extend<K: Hash + Eq, V, A: Allocator, S: BuildHasher> Map<K, V, A, S> {
-    /// Empty map backed by an explicit allocator and hash builder; no allocation until the first insert.
-    pub const fn with_hasher_in(alloc: A, hasher: S) Map<K, V, A, S> {
-        return Map::<K, V, A, S> { keys: null, vals: null, used: null, len: 0, cap: 0, alloc: alloc, hasher: hasher };
-    }
-
-    /// Number of entries.
-    pub const fn len(self: &Map<K, V, A, S>) usize {
-        return self.len;
-    }
-
-    /// True when no entry is stored.
-    pub const fn is_empty(self: &Map<K, V, A, S>) bool {
-        return self.len == 0;
-    }
-
-    /// The number of entries the map holds before its next growth.
-    pub const fn capacity(self: &Map<K, V, A, S>) usize {
-        if self.cap == 0 {
-            return 0;
+    if n == 0 {
+        view_zero(u, k, v);
+        count_none(u);
+    } else {
+        view_len(u, k, v, c, n - 1);
+        if u[(n - 1) as int] != 0 {
+            view_in(u, k, v, n);
+            count_in(u, n);
+            not_before_row(u, k, v, c, n - 1);
+        } else {
+            view_out(u, k, v, n);
+            count_out(u, n);
         }
-        return (self.cap * 3 - 1) / 4;
+    }
+}
+
+// The first used slot below `n` whose key is equivalent to `key`, else `n`.
+@opaque
+spec fn slot_of<K: Eq>(u: Seq<u8>, k: Seq<K>, n: usize, key: &K) usize
+    requires n as int <= u.len() && n as int <= k.len()
+    decreases n
+{
+    return if n == 0 {
+        0
+    } else if slot_of(u, k, n - 1, key) < n - 1 {
+        slot_of(u, k, n - 1, key)
+    } else if u[(n - 1) as int] != 0 && K::equiv(&k[(n - 1) as int], key) {
+        n - 1
+    } else {
+        n
+    };
+}
+
+// `slot_of` is a used slot of an equivalent key, or `n` where no slot below `n` is one.
+lemma slot_of_is<K: Eq>(u: Seq<u8>, k: Seq<K>, n: usize, key: &K)
+    requires n as int <= u.len() && n as int <= k.len()
+    ensures slot_of(u, k, n, key) <= n
+    ensures slot_of(u, k, n, key) < n ==> u[slot_of(u, k, n, key) as int] != 0 && K::equiv(
+        &k[slot_of(u, k, n, key) as int],
+        key,
+    )
+    ensures slot_of(u, k, n, key) == n ==> forall x in 0..n { u[x as int] != 0 ==> !K::equiv(&k[x as int], key) }
+    decreases n
+{
+    if n > 0 {
+        slot_of_is(u, k, n - 1, key);
+    }
+}
+
+// A key of the entries below `n` is equivalent to a used slot's.
+lemma has_slot<K: Eq, V>(u: Seq<u8>, k: Seq<K>, v: Seq<V>, n: usize, key: K)
+    requires n as int <= u.len() && n as int <= k.len() && n as int <= v.len() && view_s(u, k, v, n).has(key)
+    ensures slot_of(u, k, n, &key) < n
+{
+    slot_of_is(u, k, n, &key);
+    if slot_of(u, k, n, &key) == n {
+        view_absent(u, k, v, n, key);
+    }
+}
+
+// `b` without the keys of the used slots below `n`.
+@opaque
+spec fn minus<K: Eq, V>(b: Dict<K, V>, u: Seq<u8>, k: Seq<K>, n: usize) Dict<K, V>
+    requires n as int <= u.len() && n as int <= k.len()
+    decreases n
+{
+    return if n == 0 {
+        b
+    } else if u[(n - 1) as int] != 0 {
+        minus(b, u, k, n - 1).remove(k[(n - 1) as int])
+    } else {
+        minus(b, u, k, n - 1)
+    };
+}
+
+// A key of `b` that no used slot below `n` holds an equivalent of is a key of `minus`.
+lemma minus_keep<K: Eq, V>(b: Dict<K, V>, u: Seq<u8>, k: Seq<K>, n: usize, key: K)
+    requires n as int <= u.len() && n as int <= k.len() && b.has(key)
+    requires forall x in 0..n { u[x as int] != 0 ==> !K::equiv(&k[x as int], &key) }
+    ensures minus(b, u, k, n).has(key)
+    decreases n
+{
+    if n > 0 {
+        minus_keep(b, u, k, n - 1, key);
+        if u[(n - 1) as int] != 0 {
+            assert !K::equiv(&k[(n - 1) as int], &key) by {};
+            assert minus(b, u, k, n) == minus(b, u, k, n - 1).remove(k[(n - 1) as int]) by {};
+        } else {
+            assert minus(b, u, k, n) == minus(b, u, k, n - 1) by {};
+        }
+    }
+}
+
+// No other used slot holds a key equivalent to used slot `j`'s.
+lemma distinct_col<K: Eq>(u: Seq<u8>, k: Seq<K>, c: usize, j: usize)
+    requires distinct_s(u, k, c) && j < c && u[j as int] != 0
+    ensures forall x in 0..c { u[x as int] != 0 && x != j ==> !K::equiv(&k[x as int], &k[j as int]) }
+{
+    for x in 0..c
+        invariant forall y in 0..x { u[y as int] != 0 && y != j ==> !K::equiv(&k[y as int], &k[j as int]) }
+    {
+        if u[x as int] != 0 && x != j {
+            row_of(u, k, c, x);
+            apart_at2(u, k, c, x, j);
+        }
+    }
+}
+
+// Removing the keys of distinct used slots that `b` all has takes one each.
+lemma minus_len<K: Eq, V>(b: Dict<K, V>, u: Seq<u8>, k: Seq<K>, c: usize, n: usize)
+    requires distinct_s(u, k, c) && n <= c && forall x in 0..c { u[x as int] != 0 ==> b.has(k[x as int]) }
+    ensures minus(b, u, k, n).len() == b.len() - used_count(u, n)
+    decreases n
+{
+    if n == 0 {
+        count_none(u);
+    } else {
+        minus_len(b, u, k, c, n - 1);
+        if u[(n - 1) as int] != 0 {
+            count_in(u, n);
+            distinct_col(u, k, c, n - 1);
+            minus_keep(b, u, k, n - 1, k[(n - 1) as int]);
+            assert minus(b, u, k, n) == minus(b, u, k, n - 1).remove(k[(n - 1) as int]) by {};
+        } else {
+            count_out(u, n);
+            assert minus(b, u, k, n) == minus(b, u, k, n - 1) by {};
+        }
+    }
+}
+
+// The pigeonhole: where `b` has as many keys as the distinct used slots below `c`, and each of their keys,
+// every key of `b` is one of theirs.
+lemma covers<K: Eq, V, W>(u: Seq<u8>, k: Seq<K>, v: Seq<V>, c: usize, b: Dict<K, W>, key: K)
+    requires distinct_s(u, k, c) && c as int <= v.len() && used_count(u, c) == b.len()
+    requires forall x in 0..c { u[x as int] != 0 ==> b.has(k[x as int]) }
+    requires b.has(key)
+    ensures view_s(u, k, v, c).has(key)
+{
+    slot_of_is(u, k, c, &key);
+    if slot_of(u, k, c, &key) < c {
+        view_has(u, k, v, c, slot_of(u, k, c, &key), key);
+    } else {
+        minus_len(b, u, k, c, c);
+        minus_keep(b, u, k, c, key);
+    }
+}
+
+// Whether slot `x` lies in the cyclic run from slot `a` up to slot `b`, `b` excluded: empty for `a == b`.
+spec fn in_run(a: usize, b: usize, x: usize) bool {
+    return if a <= b {
+        a <= x && x < b
+    } else {
+        x >= a || x < b
+    };
+}
+
+// Twice a power of two is one.
+lemma pow2_twice(n: usize)
+    requires n > 0 && n <= usize::MAX / 2 && (n & n - 1) == 0
+    ensures (n * 2 & n * 2 - 1) == 0
+{}
+
+// Whether a table of `n` slots of `K` and `V` fits: no array larger than `isize::MAX` bytes, and four times
+// the slots a `usize` (the load factor's arithmetic, `needs_grow`).
+const fn slots_fit<K, V>(n: usize) bool {
+    let lim = isize::MAX as usize;
+    return n <= ~(0 as usize) / 4 && (sizeof(K) == 0 || n <= lim / sizeof(K)) && (sizeof(V) == 0 || n <= lim / sizeof(V));
+}
+
+// A map's slots: parallel arrays of `cap` keys, values and occupancy bytes; slot i holds an entry when
+// used[i] == 1 (0: empty). `cap` is 0 or a power of two (grow doubles from 8), so `slot` can mask. A copy
+// names the same arrays: the map that holds it owns them.
+@derive(Copy)
+struct Table<K, V> {
+    @owned
+    keys: *mut K,
+    @owned
+    vals: *mut V,
+    @owned
+    used: *mut u8,
+    len: usize, // occupied slots
+    cap: usize,
+}
+
+extend<K, V> Table<K, V> {
+    // The shape every table keeps: the capacity, and arrays of `cap` slots.
+    spec fn well(self: &Table<K, V>) bool {
+        return (self.cap == 0 || (self.cap & self.cap - 1) == 0 && slots_fit::<K, V>(self.cap)) && block(self.used).len() >= self.cap as int && block(
+            self.keys,
+        ).len() >= self.cap as int && block(self.vals).len() >= self.cap as int;
+    }
+}
+
+extend<K: Hash + Eq, V> Table<K, V> {
+    // No two slots hold equivalent keys (`distinct_s`).
+    spec fn distinct(self: &Table<K, V>) bool {
+        return distinct_s(block(self.used), block(self.keys), self.cap);
     }
 
-    /// The hash builder.
-    pub const fn hasher(self: &Map<K, V, A, S>) &S {
-        return &self.hasher;
+    // Every entry lies on a run of used slots from its key's home (`probed_s`).
+    spec fn probed<S: BuildHasher>(self: &Table<K, V>, hasher: &S) bool {
+        return probed_s(block(self.used), block(self.keys), self.cap, hasher);
+    }
+
+    // Every slot from `key`'s home up to `i` holds a key not equivalent to it (`misses_s`).
+    spec fn run_misses<S: BuildHasher>(self: &Table<K, V>, hasher: &S, key: &K, i: usize) bool
+        requires self.well()
+    {
+        return misses_s(block(self.used), block(self.keys), self.cap, hasher, key, i);
+    }
+
+    // Its entries (`view_s`).
+    spec fn view(self: &Table<K, V>) Dict<K, V>
+        requires self.well()
+    {
+        return view_s(block(self.used), block(self.keys), block(self.vals), self.cap);
     }
 
     // The slot a key occupies, or the first empty slot on its probe sequence. Requires cap > 0.
     // cap is always a power of two (grow doubles from 8), so the bucket modulo is a bit-mask.
     @always_inline
-    const fn slot(self: &Map<K, V, A, S>, key: &K) usize {
-        let mut i = self.hasher.hash_one(key) as usize & self.cap - 1;
-        while unsafe self.used[i] != 0 {
+    const fn slot<S: BuildHasher>(self: &Table<K, V>, hasher: &S, key: &K) usize
+        requires self.well() && self.cap > 0
+        ensures block(self.vals) == old(block(self.vals))
+        ensures |r| r < self.cap && (block(self.used)[r as int] != 0 && K::equiv(&block(self.keys)[r as int], key) || block(
+            self.used,
+        )[r as int] == 0 && self.run_misses(hasher, key, r))
+    {
+        let h = hasher.hash_one(key) as usize & self.cap - 1;
+        let mut i = h;
+        while unsafe self.used[i] != 0
+            invariant i < self.cap && h == home_s(hasher, key, self.cap) && self.run_misses(hasher, key, i)
+        {
             if unsafe self.keys[i] == *key {
                 return i;
             }
@@ -266,66 +1597,399 @@ extend<K: Hash + Eq, V, A: Allocator, S: BuildHasher> Map<K, V, A, S> {
         }
         return i;
     }
+}
+
+// A table of `n` slots, no slot used: the keys, the values and the occupancy bytes, all 0. No array is
+// larger than `isize::MAX` bytes; zero-sized values occupy none (the aligned sentinel, no allocator call).
+// Three separate arrays by REQUIREMENT, not oversight: the compile-time evaluator's abstract heap types each
+// allocation by its element: a single block carved with byte-offset interior pointers is not evaluable,
+// and Map folds at compile time are a language feature.
+const fn new_table<K, V, A: Allocator>(a: &mut A, n: usize) Table<K, V>
+    requires n > 0 && (n & n - 1) == 0
+    panics if !slots_fit::<K, V>(n)
+    ensures |r| owns_array::<K, A>(r.keys, n) && owns_array::<V, A>(r.vals, n) && owns_array::<u8, A>(r.used, n)
+    ensures |r| r.well() && r.cap == n && r.len == 0 && forall x in 0..n { block(r.used)[x as int] == 0 }
+{
+    if !slots_fit::<K, V>(n) {
+        panic("Map: capacity overflow");
+    }
+    let keys = if sizeof(K) == 0 {
+        dangling::<K>()
+    } else {
+        (unsafe a.alloc(array_bytes::<K>(n), alignof(K))) as *mut K
+    };
+    let vals = if sizeof(V) == 0 {
+        dangling::<V>()
+    } else {
+        (unsafe a.alloc(array_bytes::<V>(n), alignof(V))) as *mut V
+    };
+    let used = (unsafe a.alloc(n, 1)) as *mut u8;
+    unsafe memset(used, 0, n);
+    return Table::<K, V> { keys: keys, vals: vals, used: used, len: 0, cap: n };
+}
+
+// Drop every entry of table `t` (no-ops for types that are not Free); its slots stay as they are.
+fn drop_entries<K, V>(t: &Table<K, V>)
+    requires t.well() && t.len as int == used_count(block(t.used), t.cap)
+{
+    let mut left = t.len;
+    count_none(block(t.used));
+    for i in 0..t.cap
+        invariant left as int == used_count(block(t.used), t.cap) - used_count(block(t.used), i)
+    {
+        if left == 0 {
+            break;
+        }
+        if unsafe t.used[i] != 0 {
+            count_in(block(t.used), i + 1);
+            count_mono(block(t.used), i + 1, t.cap);
+            unsafe t.keys[i].free();
+            unsafe t.vals[i].free();
+            left -= 1;
+        } else {
+            count_out(block(t.used), i + 1);
+        }
+    }
+}
+
+// Table `t`'s arrays with no slot used.
+const fn emptied<K, V>(t: Table<K, V>) Table<K, V>
+    requires t.well()
+    ensures |r| r.well() && r.cap == t.cap && r.len == 0 && r.keys == t.keys && r.vals == t.vals && r.used == t.used
+    ensures |r| forall x in 0..r.cap { block(r.used)[x as int] == 0 }
+{
+    unsafe memset(t.used, 0, t.cap);
+    return Table::<K, V> { keys: t.keys, vals: t.vals, used: t.used, len: 0, cap: t.cap };
+}
+
+// Free the arrays of table `t`, whose entries another table holds now.
+const fn free_table<K, V, A: Allocator>(a: &mut A, t: Table<K, V>)
+    requires owns_array::<K, A>(t.keys, t.cap) && owns_array::<V, A>(t.vals, t.cap) && owns_array::<u8, A>(
+        t.used,
+        t.cap,
+    )
+{
+    if t.cap > 0 {
+        free_array::<K, A>(a, t.keys, t.cap);
+        free_array::<V, A>(a, t.vals, t.cap);
+        free_array::<u8, A>(a, t.used, t.cap);
+    }
+}
+
+// Free an array of `n` values of `T` from `a`, or none.
+const fn free_array<T, A: Allocator>(a: &mut A, p: *mut T, n: usize)
+    requires owns_array::<T, A>(p, n)
+{
+    if sizeof(T) != 0 {
+        unsafe a.dealloc(p, array_bytes::<T>(n), alignof(T));
+    }
+}
+
+extend<K: Hash + Eq, V, A: Allocator, S: BuildHasher> Map<K, V, A, S> {
+    /// Empty map backed by an explicit allocator and hash builder; no allocation until the first insert.
+    pub const fn with_hasher_in(alloc: A, hasher: S) Map<K, V, A, S>
+        ensures |r| r.view() == Dict::<K, V>::empty() && r.tab.cap == 0 && r.tab.len == 0 && r.hasher == hasher
+    {
+        let t = Table::<K, V> { keys: null, vals: null, used: null, len: 0, cap: 0 };
+        none_used(block(t.used), block(t.keys), 0, &hasher);
+        count_none(block(t.used));
+        view_zero(block(t.used), block(t.keys), block(t.vals));
+        return Map::<K, V, A, S> { tab: t, alloc: alloc, hasher: hasher };
+    }
+
+    /// Its entries: a key of `K` (one of each class of equivalent keys) to its value.
+    pub spec fn view(self: &Map<K, V, A, S>) Dict<K, V> {
+        return self.tab.view();
+    }
+
+    // The view is that of the slots.
+    lemma view_slots(m: &Map<K, V, A, S>)
+        ensures m.view() == view_s(block(m.tab.used), block(m.tab.keys), block(m.tab.vals), m.tab.cap)
+    {}
+
+    // `Clone`'s law for `b`, a slot copy of `a`: each entry of either map is the other's, with the value the
+    // clone keeps.
+    lemma clone_parts(a: &Map<K, V, A, S>, b: &Map<K, V, A, S>)
+        requires b.tab.cap == a.tab.cap
+        requires forall y in 0..a.tab.cap {
+            block(b.tab.used)[y as int] != 0 == (block(a.tab.used)[y as int] != 0) && (block(b.tab.used)[y as int] != 0 ==> K::equiv(
+                &block(a.tab.keys)[y as int],
+                &block(b.tab.keys)[y as int],
+            ) && K::equiv(&block(b.tab.keys)[y as int], &block(a.tab.keys)[y as int]) && clone_keeps(
+                &block(a.tab.vals)[y as int],
+                &block(b.tab.vals)[y as int],
+            ))
+        }
+        ensures forall i in 0..a.tab.cap {
+            block(b.tab.used)[i as int] != 0 ==> a.view().has(block(b.tab.keys)[i as int]) && a.view().get(
+                block(b.tab.keys)[i as int],
+            ) == block(a.tab.vals)[i as int] && clone_keeps(&block(a.tab.vals)[i as int], &block(b.tab.vals)[i as int])
+        }
+        ensures forall i in 0..a.tab.cap {
+            block(a.tab.used)[i as int] != 0 ==> b.view().has(block(a.tab.keys)[i as int]) && b.view().get(
+                block(a.tab.keys)[i as int],
+            ) == block(b.tab.vals)[i as int] && clone_keeps(&block(a.tab.vals)[i as int], &block(b.tab.vals)[i as int])
+        }
+    {
+        let c = a.tab.cap;
+        Map::<K, V, A, S>::view_slots(a);
+        Map::<K, V, A, S>::view_slots(b);
+        copied_view(block(a.tab.used), block(a.tab.keys), block(b.tab.keys), block(a.tab.vals), c, block(b.tab.used));
+        copied_view(block(b.tab.used), block(b.tab.keys), block(a.tab.keys), block(b.tab.vals), c, block(a.tab.used));
+    }
+
+    /// Number of entries.
+    pub const fn len(self: &Map<K, V, A, S>) usize
+        ensures |r| r as int == self.view().len()
+    {
+        view_len(block(self.tab.used), block(self.tab.keys), block(self.tab.vals), self.tab.cap, self.tab.cap);
+        return self.tab.len;
+    }
+
+    /// True when no entry is stored.
+    pub const fn is_empty(self: &Map<K, V, A, S>) bool
+        ensures |r| r == (self.view().len() == 0)
+    {
+        view_len(block(self.tab.used), block(self.tab.keys), block(self.tab.vals), self.tab.cap, self.tab.cap);
+        return self.tab.len == 0;
+    }
+
+    /// The number of entries the map holds before its next growth.
+    pub const fn capacity(self: &Map<K, V, A, S>) usize {
+        if self.tab.cap == 0 {
+            return 0;
+        }
+        return (self.tab.cap * 3 - 1) / 4;
+    }
+
+    /// The hash builder.
+    pub const fn hasher(self: &Map<K, V, A, S>) &S {
+        return &self.hasher;
+    }
+
+    // The slot a key occupies, or the first empty slot on its probe sequence (`Table::slot`).
+    @always_inline
+    const fn slot(self: &Map<K, V, A, S>, key: &K) usize
+        requires self.tab.cap > 0
+        ensures block(self.tab.vals) == old(block(self.tab.vals))
+        ensures |r| r < self.tab.cap && (block(self.tab.used)[r as int] != 0 && K::equiv(
+            &block(self.tab.keys)[r as int],
+            key,
+        ) || block(self.tab.used)[r as int] == 0 && self.tab.run_misses(&self.hasher, key, r))
+    {
+        return self.tab.slot(&self.hasher, key);
+    }
+
+    // Whether a new key's insert panics: the table must grow, and the larger one does not fit.
+    pub(package) spec fn grow_fails(self: &Map<K, V, A, S>) bool {
+        return self.needs_grow() && !slots_fit::<K, V>(self.grown());
+    }
 
     // True when one more entry passes the 0.75 load factor.
     @always_inline
-    const fn needs_grow(self: &Map<K, V, A, S>) bool {
-        return self.cap == 0 || (self.len + 1) * 4 >= self.cap * 3;
+    const fn needs_grow(self: &Map<K, V, A, S>) bool
+        ensures |r| r == (self.tab.cap == 0 || (self.tab.len as int + 1) * 4 >= self.tab.cap as int * 3)
+    {
+        return self.tab.cap == 0 || (self.tab.len + 1) * 4 >= self.tab.cap * 3;
     }
 
     // Reallocate to `newcap` slots (a power of two, at least 8) and rehash every occupied entry into it.
-    const fn rehash_to(self: &mut Map<K, V, A, S>, newcap: usize) {
-        let oldkeys = self.keys;
-        let oldvals = self.vals;
-        let oldused = self.used;
-        let oldcap = self.cap;
-        // The old arrays stay the body's: the new ones replace them in the map.
-        let t = new_slots::<K, V, A>(&mut self.alloc, newcap);
-        self.keys = t.keys;
-        self.vals = t.vals;
-        self.used = t.used;
-        self.cap = newcap;
-        self.len = 0;
-        for i in 0..oldcap {
-            if unsafe oldused[i] == 1 {
-                let j = self.slot(&unsafe oldkeys[i]);
-                unsafe self.keys[j] = unsafe oldkeys[i];
-                unsafe self.vals[j] = unsafe oldvals[i];
-                unsafe self.used[j] = 1;
-                self.len = self.len + 1;
+    const fn rehash_to(self: &mut Map<K, V, A, S>, newcap: usize)
+        requires newcap > 0 && (newcap & newcap - 1) == 0 && self.tab.len < newcap
+        panics if !slots_fit::<K, V>(newcap)
+        ensures self.tab.cap == newcap && self.tab.len == old(self.tab.len) && self.tab.view() == old(self.tab.view())
+    {
+        // The entries are copied into the new table, which replaces the old one only when all are in: a
+        // hash that panics leaves the map as it was (and leaks the new table, which owns nothing yet).
+        let nt = Map::<K, V, A, S>::rebuilt(&mut self.alloc, &self.tab, &self.hasher, newcap);
+        self.install(nt);
+    }
+
+    // A table of `n` slots, a power of two above `t.len`, holding the entries of table `t` (`rehash_to`).
+    const fn rebuilt(a: &mut A, t: &Table<K, V>, h: &S, n: usize) Table<K, V>
+        requires t.well() && t.len as int == used_count(block(t.used), t.cap) && distinct_s(
+            block(t.used),
+            block(t.keys),
+            t.cap,
+        )
+        requires n > 0 && (n & n - 1) == 0 && t.len < n
+        panics if !slots_fit::<K, V>(n)
+        ensures |r| r.well() && r.cap == n && r.len == t.len && r.len < r.cap
+        ensures |r| owns_array::<K, A>(r.keys, r.cap) && owns_array::<V, A>(r.vals, r.cap) && owns_array::<u8, A>(
+            r.used,
+            r.cap,
+        )
+        ensures |r| r.len as int == used_count(block(r.used), r.cap)
+        ensures |r| distinct_s(block(r.used), block(r.keys), r.cap) && probed_s(block(r.used), block(r.keys), r.cap, h)
+        ensures |r| r.view() == t.view()
+    {
+        let mut nt = new_table::<K, V, A>(a, n);
+        Map::<K, V, A, S>::fill(t, h, &mut nt);
+        return nt;
+    }
+
+    // Put table `nt`, which holds the map's entries, in the map, and free the old table's arrays.
+    const fn install(self: &mut Map<K, V, A, S>, nt: Table<K, V>)
+        requires nt.well() && nt.cap > 0 && (nt.cap & nt.cap - 1) == 0 && nt.len < nt.cap && nt.len == self.tab.len
+        requires owns_array::<K, A>(nt.keys, nt.cap) && owns_array::<V, A>(nt.vals, nt.cap) && owns_array::<u8, A>(
+            nt.used,
+            nt.cap,
+        )
+        requires nt.len as int == used_count(block(nt.used), nt.cap)
+        requires distinct_s(block(nt.used), block(nt.keys), nt.cap) && probed_s(
+            block(nt.used),
+            block(nt.keys),
+            nt.cap,
+            &self.hasher,
+        )
+        requires nt.view() == self.tab.view()
+        ensures self.tab.cap == nt.cap && self.tab.len == old(self.tab.len) && self.tab.view() == old(self.tab.view())
+    {
+        let old = self.tab;
+        self.tab = nt;
+        free_table::<K, V, A>(&mut self.alloc, old);
+    }
+
+    // Copy every entry into table `nt`, which has none and more slots than the map has entries.
+    const fn fill(t: &Table<K, V>, h: &S, nt: &mut Table<K, V>)
+        requires t.well() && t.len as int == used_count(block(t.used), t.cap) && distinct_s(
+            block(t.used),
+            block(t.keys),
+            t.cap,
+        )
+        requires nt.well() && nt.cap > 0 && nt.len == 0 && t.len < nt.cap && forall x in 0..nt.cap {
+            block(nt.used)[x as int] == 0
+        }
+        requires owns_array::<K, A>(nt.keys, nt.cap) && owns_array::<V, A>(nt.vals, nt.cap) && owns_array::<u8, A>(
+            nt.used,
+            nt.cap,
+        )
+        ensures nt.well() && nt.cap == old(nt.cap) && nt.keys == old(nt.keys) && nt.vals == old(nt.vals) && nt.used == old(nt.used)
+        ensures owns_array::<K, A>(nt.keys, nt.cap) && owns_array::<V, A>(nt.vals, nt.cap) && owns_array::<u8, A>(
+            nt.used,
+            nt.cap,
+        )
+        ensures distinct_s(block(nt.used), block(nt.keys), nt.cap) && probed_s(
+            block(nt.used),
+            block(nt.keys),
+            nt.cap,
+            h,
+        )
+        ensures nt.len == t.len && nt.len as int == used_count(block(nt.used), nt.cap)
+        ensures nt.view() == t.view()
+    {
+        none_used(block(nt.used), block(nt.keys), nt.cap, h);
+        count_zero(block(nt.used), nt.cap);
+        count_none(block(t.used));
+        view_none(block(nt.used), block(nt.keys), block(nt.vals), nt.cap);
+        view_zero(block(t.used), block(t.keys), block(t.vals));
+        for i in 0..t.cap
+            invariant nt.well() && nt.cap == old(nt.cap) && nt.keys == old(nt.keys) && nt.vals == old(nt.vals) && nt.used == old(nt.used)
+            invariant nt.len as int == used_count(block(nt.used), nt.cap) && nt.len as int == used_count(
+                block(t.used),
+                i,
+            )
+            invariant distinct_s(block(nt.used), block(nt.keys), nt.cap) && probed_s(
+                block(nt.used),
+                block(nt.keys),
+                nt.cap,
+                h,
+            )
+            invariant nt.view() == view_s(block(t.used), block(t.keys), block(t.vals), i)
+        {
+            if unsafe t.used[i] != 0 {
+                let j = nt.slot(h, &unsafe t.keys[i]);
+                Map::<K, V, A, S>::move_entry(t, h, nt, i, j);
+            } else {
+                view_out(block(t.used), block(t.keys), block(t.vals), i + 1);
+                count_out(block(t.used), i + 1);
             }
         }
-        if oldcap > 0 {
-            free_array::<K, A>(&mut self.alloc, oldkeys, oldcap);
-            free_array::<V, A>(&mut self.alloc, oldvals, oldcap);
-            free_array::<u8, A>(&mut self.alloc, oldused, oldcap);
-        }
+        // At the loop's end, `i` is the capacity.
+        assert nt.view() == view_s(block(t.used), block(t.keys), block(t.vals), t.cap) by {};
+        assert nt.len as int == used_count(block(t.used), t.cap) by {};
+    }
+
+    // Move the entry of used slot `i` into slot `j` of new table `nt`, which `nt.slot` gave for its key: one
+    // step of `rehash_to`, whose loop facts it keeps.
+    @always_inline
+    const fn move_entry(t: &Table<K, V>, h: &S, nt: &mut Table<K, V>, i: usize, j: usize)
+        requires t.well() && i < t.cap && block(t.used)[i as int] != 0 && nt.well() && j < nt.cap
+        requires nt.len as int == used_count(block(nt.used), nt.cap) && nt.len as int == used_count(block(t.used), i)
+        requires distinct_s(block(t.used), block(t.keys), t.cap)
+        requires distinct_s(block(nt.used), block(nt.keys), nt.cap) && probed_s(
+            block(nt.used),
+            block(nt.keys),
+            nt.cap,
+            h,
+        )
+        requires nt.view() == view_s(block(t.used), block(t.keys), block(t.vals), i)
+        requires block(nt.used)[j as int] != 0 && K::equiv(&block(nt.keys)[j as int], &block(t.keys)[i as int]) || block(
+            nt.used,
+        )[j as int] == 0 && nt.run_misses(h, &block(t.keys)[i as int], j)
+        ensures nt.well() && nt.cap == old(nt.cap) && nt.keys == old(nt.keys) && nt.vals == old(nt.vals) && nt.used == old(nt.used)
+        ensures nt.len as int == used_count(block(nt.used), nt.cap) && nt.len as int == used_count(block(t.used), i + 1)
+        ensures distinct_s(block(nt.used), block(nt.keys), nt.cap) && probed_s(
+            block(nt.used),
+            block(nt.keys),
+            nt.cap,
+            h,
+        )
+        ensures nt.view() == view_s(block(t.used), block(t.keys), block(t.vals), i + 1)
+    {
+        ghost let u = block(t.used);
+        ghost let k = block(t.keys);
+        ghost let v = block(t.vals);
+        ghost let nu = block(nt.used);
+        ghost let nk = block(nt.keys);
+        ghost let nv = block(nt.vals);
+        row_of(u, k, t.cap, i);
+        not_before_row(u, k, v, t.cap, i);
+        absent_of_view(nu, nk, nv, nt.cap, k[i as int]);
+        place(nu, nk, nt.cap, h, k[i as int], j);
+        view_place(nu, nk, nv, nt.cap, j, k[i as int], v[i as int]);
+        view_in(u, k, v, i + 1);
+        count_bounds(block(t.used), i);
+        count_upd(block(nt.used), nt.cap, j, 1);
+        count_in(u, i + 1);
+        unsafe nt.keys[j] = unsafe t.keys[i];
+        unsafe nt.vals[j] = unsafe t.vals[i];
+        unsafe nt.used[j] = 1;
+        nt.len = nt.len + 1;
+    }
+
+    // The capacity `grow` takes: double the table, from 8.
+    const fn grown(self: &Map<K, V, A, S>) usize {
+        return if self.tab.cap < 4 {
+            8
+        } else {
+            self.tab.cap * 2
+        };
     }
 
     // Double the table (from 8).
-    const fn grow(self: &mut Map<K, V, A, S>) {
-        let mut newcap = self.cap * 2;
-        if newcap < 8 {
-            newcap = 8;
+    const fn grow(self: &mut Map<K, V, A, S>)
+        panics if !slots_fit::<K, V>(self.grown())
+        ensures self.tab.cap == old(self.grown()) && self.tab.len == old(self.tab.len) && self.tab.view() == old(self.tab.view())
+    {
+        if self.tab.cap >= 4 {
+            pow2_twice(self.tab.cap);
         }
-        self.rehash_to(newcap);
+        self.rehash_to(self.grown());
     }
 
     /// Room for `additional` more entries without a growth: one rehash at most. Panics when the slot
     /// count overflows.
     pub fn reserve(self: &mut Map<K, V, A, S>, additional: usize) {
-        if additional > ~(0 as usize) / 8 - self.len {
+        if self.tab.len > ~(0 as usize) / 8 || additional > ~(0 as usize) / 8 - self.tab.len {
             panic("Map: capacity overflow");
         }
-        let want = self.len + additional;
-        if self.cap != 0 && want * 4 < self.cap * 3 {
+        let want = self.tab.len + additional;
+        if self.tab.cap != 0 && want * 4 < self.tab.cap * 3 {
             return;
         }
-        let mut newcap: usize = 8;
-        while want * 4 >= newcap * 3 {
-            newcap = newcap * 2;
-        }
-        if newcap > self.cap {
+        let newcap = reserve_cap(want);
+        if newcap > self.tab.cap {
             self.rehash_to(newcap);
         }
     }
@@ -334,169 +1998,370 @@ extend<K: Hash + Eq, V, A: Allocator, S: BuildHasher> Map<K, V, A, S> {
     /// cleared map re-fills without touching the allocator. Storage more than 8 times larger than the
     /// entries (an earlier fill grew it) is released instead, so a clear costs O(entries) amortized: a
     /// map that keeps its size never grows past 3 times its entries.
-    pub fn clear(self: &mut Map<K, V, A, S>) {
+    pub fn clear(self: &mut Map<K, V, A, S>)
+        ensures self.view() == Dict::<K, V>::empty()
+    {
         self.clear_keeping(64);
     }
 
     /// `clear`, the storage kept whenever it has at most `slots` slots: for a map refilled with entry
     /// counts that vary from fill to fill, whose large fills would otherwise make the small ones after
     /// them grow it again. A clear then costs O(entries + `slots`).
-    pub fn clear_keeping(self: &mut Map<K, V, A, S>, slots: usize) {
+    pub fn clear_keeping(self: &mut Map<K, V, A, S>, slots: usize)
+        ensures self.view() == Dict::<K, V>::empty()
+    {
         // An empty map has every slot unused (`remove` shifts entries back, leaving no tombstones).
-        if self.len == 0 {
+        if self.tab.len == 0 {
+            count_zero_all(block(self.tab.used), self.tab.cap);
+            view_none(block(self.tab.used), block(self.tab.keys), block(self.tab.vals), self.tab.cap);
             return;
         }
-        let mut left = self.len;
-        for i in 0..self.cap {
-            if unsafe self.used[i] != 0 {
-                // No-op if K isn't Free.
-                unsafe self.keys[i].free();
-                // No-op if V isn't Free.
-                unsafe self.vals[i].free();
-                left -= 1;
-                if left == 0 {
-                    break;
-                }
-            }
-        }
-        if self.cap > slots && self.cap > 8 * self.len {
-            self.release();
-        } else {
-            unsafe memset(self.used, 0, self.cap);
-        }
-        self.len = 0;
+        // Free the arrays above `slots` and eight times the entries (`cap > 8 * len`, which cannot overflow
+        // in this form).
+        self.drop_all(self.tab.cap <= slots || (self.tab.cap - 1) / 8 < self.tab.len);
     }
 
-    // Return the table storage to the allocator: the map holds no entry, and grows again from empty. The map
-    // is empty before the first block goes: a panic of the allocator leaves no freed block in it.
-    fn release(self: &mut Map<K, V, A, S>) {
-        let (keys, vals, used, cap) = (self.keys, self.vals, self.used, self.cap);
-        self.keys = null;
-        self.vals = null;
-        self.used = null;
-        self.len = 0;
-        self.cap = 0;
-        free_array::<K, A>(&mut self.alloc, keys, cap);
-        free_array::<V, A>(&mut self.alloc, vals, cap);
-        free_array::<u8, A>(&mut self.alloc, used, cap);
+    // Drop every entry, the map empty before the first destructor runs: one that panics leaves no freed
+    // entry in it, and the entries after it leak. `keep`: keep the slots, else free them.
+    fn drop_all(self: &mut Map<K, V, A, S>, keep: bool)
+        ensures self.view() == Dict::<K, V>::empty() && (!keep ==> self.tab.cap == 0)
+    {
+        let t = self.tab;
+        self.tab = Table::<K, V> { keys: null, vals: null, used: null, len: 0, cap: 0 };
+        none_used(block(self.tab.used), block(self.tab.keys), 0, &self.hasher);
+        count_none(block(self.tab.used));
+        drop_entries(&t);
+        if keep {
+            self.tab = emptied(t);
+            count_zero(block(self.tab.used), self.tab.cap);
+            none_used(block(self.tab.used), block(self.tab.keys), self.tab.cap, &self.hasher);
+        } else {
+            free_table::<K, V, A>(&mut self.alloc, t);
+        }
+        view_none(block(self.tab.used), block(self.tab.keys), block(self.tab.vals), self.tab.cap);
     }
 
     /// Insert or overwrite `key` -> `value`. On overwrite the existing key is kept; the duplicate key and the
     /// replaced value are freed (no-ops for non-Free types). Takes ownership of `key` and `value`.
     @always_inline
-    pub const fn insert(self: &mut Map<K, V, A, S>, key: K, value: V) {
+    pub const fn insert(self: &mut Map<K, V, A, S>, key: K, value: V)
+        panics if self.grow_fails()
+        ensures self.view() == old(self.view()).insert(key, value)
+    {
+        self.make_room();
+        let i = self.slot(&key);
+        if unsafe self.tab.used[i] != 0 {
+            self.put_over(i, key, value);
+        } else {
+            self.put_new(i, key, value);
+        }
+    }
+
+    // Grow past a 0.75 load factor: room for one more entry.
+    @always_inline
+    const fn make_room(self: &mut Map<K, V, A, S>)
+        panics if self.grow_fails()
+        ensures (self.tab.len as int + 1) * 4 < self.tab.cap as int * 3 && self.view() == old(self.view())
+    {
         if self.needs_grow() {
-            // Grow past a 0.75 load factor.
             self.grow();
         }
-        let i = self.slot(&key);
-        if unsafe self.used[i] != 0 {
-            // A store through the raw pointer frees nothing, so the replaced value is freed here.
-            unsafe self.vals[i].free();
-            unsafe self.vals[i] = value;
-            return;
+    }
+
+    // `insert` at used slot `i`, whose key is equivalent to `key`: the new value, the stored key kept.
+    @always_inline
+    const fn put_over(self: &mut Map<K, V, A, S>, i: usize, key: K, value: V)
+        requires i < self.tab.cap && block(self.tab.used)[i as int] != 0 && K::equiv(
+            &block(self.tab.keys)[i as int],
+            &key,
+        )
+        ensures self.view() == old(self.view()).insert(key, value)
+    {
+        ghost let v0 = block(self.tab.vals);
+        view_set(block(self.tab.used), block(self.tab.keys), v0, self.tab.cap, i, value);
+        // A store through the raw pointer frees nothing, so the replaced value is freed here.
+        unsafe self.tab.vals[i].free();
+        unsafe self.tab.vals[i] = value;
+        assert block(self.tab.vals) == v0.update(i as int, value) by {};
+        assert old(self.view()).insert(block(self.tab.keys)[i as int], value) == old(self.view()).insert(key, value) by {};
+    }
+
+    // `insert` at empty slot `i`, the end of a probe that missed `key` from its home, in a table with room
+    // for one more entry.
+    @always_inline
+    const fn put_new(self: &mut Map<K, V, A, S>, i: usize, key: K, value: V)
+        requires i < self.tab.cap && block(self.tab.used)[i as int] == 0 && self.tab.run_misses(&self.hasher, &key, i)
+        requires (self.tab.len as int + 1) * 4 < self.tab.cap as int * 3
+        ensures self.view() == old(self.view()).insert(key, value)
+    {
+        absent_of(block(self.tab.used), block(self.tab.keys), self.tab.cap, &self.hasher, &key, i);
+        count_upd(block(self.tab.used), self.tab.cap, i, 1);
+        view_place(block(self.tab.used), block(self.tab.keys), block(self.tab.vals), self.tab.cap, i, key, value);
+        place(block(self.tab.used), block(self.tab.keys), self.tab.cap, &self.hasher, key, i);
+        unsafe self.tab.keys[i] = key;
+        unsafe self.tab.vals[i] = value;
+        unsafe self.tab.used[i] = 1;
+        self.tab.len = self.tab.len + 1;
+    }
+
+    // The slot of the entry of `key`, or the capacity when there is none.
+    @always_inline
+    const fn find(self: &Map<K, V, A, S>, key: &K) usize
+        ensures block(self.tab.vals) == old(block(self.tab.vals))
+        ensures |r| r <= self.tab.cap && r < self.tab.cap == self.view().has(*key)
+        ensures |r| r < self.tab.cap ==> block(self.tab.used)[r as int] != 0 && K::equiv(
+            &block(self.tab.keys)[r as int],
+            key,
+        )
+        ensures |r| r < self.tab.cap ==> self.view().get(*key) == block(self.tab.vals)[r as int]
+    {
+        if self.tab.cap == 0 {
+            view_zero(block(self.tab.used), block(self.tab.keys), block(self.tab.vals));
+            assert !Dict::<K, V>::empty().has(*key) by {};
+            return 0;
         }
-        unsafe self.keys[i] = key;
-        unsafe self.vals[i] = value;
-        unsafe self.used[i] = 1;
-        self.len = self.len + 1;
+        let i = self.slot(key);
+        if unsafe self.tab.used[i] == 0 {
+            absent_of(block(self.tab.used), block(self.tab.keys), self.tab.cap, &self.hasher, key, i);
+            view_absent(block(self.tab.used), block(self.tab.keys), block(self.tab.vals), self.tab.cap, *key);
+            return self.tab.cap;
+        }
+        view_at(block(self.tab.used), block(self.tab.keys), block(self.tab.vals), self.tab.cap, i);
+        read_equiv(self.view(), block(self.tab.keys)[i as int], *key);
+        return i;
     }
 
     /// A borrow of the value for `key`, or `None`. Borrowing (`&V`) keeps the Map the sole owner.
     @always_inline
-    pub const fn get(self: &Map<K, V, A, S>, key: &K) Option<&V> {
-        if self.cap == 0 {
+    pub const fn get(self: &Map<K, V, A, S>, key: &K) Option<&V>
+        ensures |r| r.is_some() == self.view().has(*key)
+    {
+        let i = self.find(key);
+        if i == self.tab.cap {
             return None;
         }
-        let i = self.slot(key);
-        if unsafe self.used[i] == 0 {
-            return None;
-        }
-        return Some(&unsafe self.vals[i]);
+        return Some(&unsafe self.tab.vals[i]);
     }
 
     /// The stored key and its value for `key`, or `None`.
-    pub const fn get_key_value(self: &Map<K, V, A, S>, key: &K) Option<(&K, &V)> {
-        if self.cap == 0 {
+    pub const fn get_key_value(self: &Map<K, V, A, S>, key: &K) Option<(&K, &V)>
+        ensures |r| r.is_some() == self.view().has(*key)
+    {
+        let i = self.find(key);
+        if i == self.tab.cap {
             return None;
         }
-        let i = self.slot(key);
-        if unsafe self.used[i] == 0 {
-            return None;
-        }
-        return Some((&unsafe self.keys[i], &unsafe self.vals[i]));
+        return Some((&unsafe self.tab.keys[i], &unsafe self.tab.vals[i]));
     }
 
     /// A MUTABLE borrow of the value for `key`, or `None`. Holds the Map borrowed for as long as the
     /// result lives, so the entry cannot be rehashed out from under it.
-    pub const fn get_mut(self: &mut Map<K, V, A, S>, key: &K) Option<&mut V> {
-        if self.cap == 0 {
+    pub const fn get_mut(self: &mut Map<K, V, A, S>, key: &K) Option<&mut V>
+        ensures |r| r.is_some() == old(self.view()).has(*key)
+    {
+        let i = self.find(key);
+        if i == self.tab.cap {
             return None;
         }
-        let i = self.slot(key);
-        if unsafe self.used[i] == 0 {
-            return None;
-        }
-        return Some(&mut unsafe self.vals[i]);
+        return Some(&mut unsafe self.tab.vals[i]);
     }
 
     /// True when `key` has an entry.
-    pub const fn contains_key(self: &Map<K, V, A, S>, key: &K) bool {
-        return self.get(key).is_some();
+    pub const fn contains_key(self: &Map<K, V, A, S>, key: &K) bool
+        ensures |r| r == self.view().has(*key)
+    {
+        return self.find(key) < self.tab.cap;
     }
 
     // Empty slot `i` (its key and value already moved out or freed) and re-place the rest of its probe
     // cluster, so no lookup is cut short (backward-shift deletion: no tombstones). Each re-placed entry
     // lands at or after `i` within the cluster.
-    const fn vacate(self: &mut Map<K, V, A, S>, i: usize) {
-        unsafe self.used[i] = 0;
-        self.len = self.len - 1;
-        let mut j = i + 1;
-        if j >= self.cap {
-            j = 0;
-        }
-        while unsafe self.used[j] == 1 {
-            let k = unsafe self.keys[j];
-            let v = unsafe self.vals[j];
-            unsafe self.used[j] = 0;
-            let t = self.slot(&k);
-            unsafe self.keys[t] = k;
-            unsafe self.vals[t] = v;
-            unsafe self.used[t] = 1;
-            j = j + 1;
-            if j >= self.cap {
-                j = 0;
+    const fn vacate(self: &mut Map<K, V, A, S>, i: usize)
+        requires i < self.tab.cap && block(self.tab.used)[i as int] != 0
+        ensures self.tab.cap == old(self.tab.cap) && self.tab.len == old(self.tab.len) - 1
+        ensures self.view() == old(self.view()).remove(old(block(self.tab.keys))[i as int])
+    {
+        Map::<K, V, A, S>::shift_out(&mut self.tab, &self.hasher, i);
+    }
+
+    // `vacate` on table `t`: empty slot `i`, then place again each entry of the run of used slots after it,
+    // which a probe from its home may reach only through `i`.
+    const fn shift_out(t: &mut Table<K, V>, h: &S, i: usize)
+        requires t.well() && i < t.cap && block(t.used)[i as int] != 0 && t.len < t.cap && t.len as int == used_count(
+            block(t.used),
+            t.cap,
+        )
+        requires distinct_s(block(t.used), block(t.keys), t.cap) && probed_s(block(t.used), block(t.keys), t.cap, h)
+        ensures t.well() && t.cap == old(t.cap) && t.keys == old(t.keys) && t.vals == old(t.vals) && t.used == old(t.used)
+        ensures t.len == old(t.len) - 1 && t.len as int == used_count(block(t.used), t.cap)
+        ensures distinct_s(block(t.used), block(t.keys), t.cap) && probed_s(block(t.used), block(t.keys), t.cap, h)
+        ensures t.view() == old(t.view()).remove(old(block(t.keys))[i as int])
+    {
+        let c = t.cap;
+        ghost let d = t.view().remove(block(t.keys)[i as int]);
+        // An empty slot, which no chain of the entries the gap passes reaches (`aside_s`): the walk ends
+        // there at the latest.
+        ghost let e = gap_below(block(t.used), c);
+        Map::<K, V, A, S>::shift_start(t, h, i);
+        ghost let de = dist(nx(i, c), e, c);
+        dist_bound(nx(i, c), e, c);
+        let mut j = if i + 1 >= c {
+            0
+        } else {
+            i + 1
+        };
+        for s in 0..c
+            invariant t.well() && t.cap == c && t.keys == old(t.keys) && t.vals == old(t.vals) && t.used == old(t.used)
+            invariant t.len == old(t.len) - 1 && t.len as int == used_count(block(t.used), c)
+            invariant distinct_s(block(t.used), block(t.keys), c) && t.view() == d
+            invariant j < c && e < c && block(t.used)[e as int] == 0 && s as int + dist(j, e, c) == de && de < c as int
+            invariant pending_s(block(t.used), block(t.keys), c, h, j) && aside_s(
+                block(t.used),
+                block(t.keys),
+                c,
+                h,
+                j,
+                e,
+            )
+        {
+            if unsafe t.used[j] == 0 {
+                break;
             }
+            dist_next(j, e, c);
+            ghost let u0 = block(t.used);
+            ghost let k0 = block(t.keys);
+            let r = Map::<K, V, A, S>::shift_one(t, h, j);
+            aside_step(u0, k0, c, h, j, e, r);
+            j = if j + 1 >= c {
+                0
+            } else {
+                j + 1
+            };
         }
+        // The walk stops at an empty slot: `e` at the latest.
+        dist_bound(j, e, c);
+        pending_none(block(t.used), block(t.keys), c, h, j);
+    }
+
+    // The start of `shift_out`: slot `i` emptied. No chain from the slot after it reaches the last slot that
+    // was empty (`gap_below`).
+    const fn shift_start(t: &mut Table<K, V>, h: &S, i: usize)
+        requires t.well() && i < t.cap && block(t.used)[i as int] != 0 && t.len < t.cap && t.len as int == used_count(
+            block(t.used),
+            t.cap,
+        )
+        requires distinct_s(block(t.used), block(t.keys), t.cap) && probed_s(block(t.used), block(t.keys), t.cap, h)
+        ensures t.well() && t.cap == old(t.cap) && t.keys == old(t.keys) && t.vals == old(t.vals) && t.used == old(t.used)
+        ensures t.len == old(t.len) - 1 && t.len as int == used_count(block(t.used), t.cap) && distinct_s(
+            block(t.used),
+            block(t.keys),
+            t.cap,
+        )
+        ensures pending_s(block(t.used), block(t.keys), t.cap, h, nx(i, t.cap)) && t.view() == old(t.view()).remove(
+            old(block(t.keys))[i as int],
+        )
+        ensures gap_below(old(block(t.used)), t.cap) < t.cap && block(t.used)[gap_below(old(block(t.used)), t.cap) as int] == 0
+        ensures aside_s(block(t.used), block(t.keys), t.cap, h, nx(i, t.cap), gap_below(old(block(t.used)), t.cap))
+    {
+        let c = t.cap;
+        ghost let u0 = block(t.used);
+        ghost let k0 = block(t.keys);
+        gap_of(u0, c);
+        ghost let e = gap_below(u0, c);
+        aside_all(u0, k0, c, h, nx(i, c), e);
+        aside_keep(u0, k0, c, h, nx(i, c), e, i);
+        pending_all(u0, k0, c, h, i);
+        pending_clear(u0, k0, c, h, i);
+        absent_once(u0, k0, c, i);
+        view_clear(u0, k0, block(t.vals), c, i);
+        count_upd(u0, c, i, 0);
+        count_bounds(u0.update(i as int, 0), c);
+        unsafe t.used[i] = 0;
+        t.len = t.len - 1;
+    }
+
+    // One step of `shift_out`: the entry of used slot `j` placed again at the first empty slot from its
+    // home, which it returns.
+    @always_inline
+    const fn shift_one(t: &mut Table<K, V>, h: &S, j: usize) usize
+        requires t.well() && j < t.cap && block(t.used)[j as int] != 0
+        requires t.len as int == used_count(block(t.used), t.cap) && distinct_s(block(t.used), block(t.keys), t.cap)
+        requires pending_s(block(t.used), block(t.keys), t.cap, h, j)
+        ensures t.well() && t.cap == old(t.cap) && t.keys == old(t.keys) && t.vals == old(t.vals) && t.used == old(t.used)
+        ensures t.len == old(t.len) && t.len as int == used_count(block(t.used), t.cap) && distinct_s(
+            block(t.used),
+            block(t.keys),
+            t.cap,
+        )
+        ensures pending_s(block(t.used), block(t.keys), t.cap, h, nx(j, t.cap)) && t.view() == old(t.view())
+        ensures |r| r < t.cap && misses_s(
+            old(block(t.used)).update(j as int, 0),
+            old(block(t.keys)),
+            t.cap,
+            h,
+            &old(block(t.keys))[j as int],
+            r,
+        )
+        ensures |r| block(t.used) == old(block(t.used)).update(j as int, 0).update(r as int, 1) && block(t.keys) == old(block(
+            t.keys,
+        )).update(r as int, old(block(t.keys))[j as int])
+    {
+        let c = t.cap;
+        ghost let u0 = block(t.used);
+        ghost let k0 = block(t.keys);
+        ghost let v0 = block(t.vals);
+        ghost let d = view_s(u0, k0, v0, c);
+        view_at(u0, k0, v0, c, j);
+        absent_once(u0, k0, c, j);
+        view_clear(u0, k0, v0, c, j);
+        pending_clear(u0, k0, c, h, j);
+        count_upd(u0, c, j, 0);
+        let k = unsafe t.keys[j];
+        let v = unsafe t.vals[j];
+        unsafe t.used[j] = 0;
+        ghost let u1 = block(t.used);
+        let r = t.slot(h, &k);
+        assert u1[r as int] == 0 && misses_s(u1, k0, c, h, &k, r) by {};
+        pending_place(u1, k0, c, h, nx(j, c), k, r);
+        place_distinct(u1, k0, c, k, r);
+        view_place(u1, k0, v0, c, r, k, v);
+        count_upd(u1, c, r, 1);
+        dict_back(d, k, v);
+        unsafe t.keys[r] = k;
+        unsafe t.vals[r] = v;
+        unsafe t.used[r] = 1;
+        return r;
     }
 
     /// Remove `key`, returning its value (`None` if absent); the stored key is freed.
-    pub const fn remove(self: &mut Map<K, V, A, S>, key: &K) Option<V> {
-        if self.cap == 0 {
-            return None;
-        }
-        let i = self.slot(key);
-        if unsafe self.used[i] == 0 {
-            return None;
-        }
-        let removed = unsafe self.vals[i];
-        // The stored key is not handed out, so it is freed here (no-op if K isn't Free).
-        unsafe self.keys[i].free();
-        self.vacate(i);
-        return Some(removed);
+    pub const fn remove(self: &mut Map<K, V, A, S>, key: &K) Option<V>
+        ensures self.view() == old(self.view()).remove(*key)
+        ensures |r| r.is_some() == old(self.view()).has(*key)
+        ensures |r| old(self.view()).has(*key) ==> r == Some(old(self.view()).get(*key))
+    {
+        return switch self.remove_entry(key) {
+            Some((_, v)) => Some(v),
+            None => None,
+        };
     }
 
     /// Remove `key`, returning the stored key and its value (`None` if absent).
-    pub const fn remove_entry(self: &mut Map<K, V, A, S>, key: &K) Option<(K, V)> {
-        if self.cap == 0 {
+    pub const fn remove_entry(self: &mut Map<K, V, A, S>, key: &K) Option<(K, V)>
+        ensures self.view() == old(self.view()).remove(*key)
+        ensures |r| r.is_some() == old(self.view()).has(*key)
+        ensures |r| switch &r {
+            Some(kv) => K::equiv(&kv.0, key) && kv.1 == old(self.view()).get(*key),
+            None => true,
+        }
+    {
+        let i = self.find(key);
+        if i == self.tab.cap {
+            assert old(self.view()).remove(*key) == old(self.view()) by {};
             return None;
         }
-        let i = self.slot(key);
-        if unsafe self.used[i] == 0 {
-            return None;
-        }
-        let k = unsafe self.keys[i];
-        let v = unsafe self.vals[i];
+        remove_equiv(self.view(), block(self.tab.keys)[i as int], *key);
+        let k = unsafe self.tab.keys[i];
+        let v = unsafe self.tab.vals[i];
         self.vacate(i);
         return Some((k, v));
     }
@@ -509,21 +2374,39 @@ extend<K: Hash + Eq, V, A: Allocator, S: BuildHasher> Map<K, V, A, S> {
 
     /// `retain` through a keep rule object; `Set::retain` passes one that reads the key only.
     pub(package) fn retain_with<R: MapKeep<K, V>>(self: &mut Map<K, V, A, S>, rule: R) {
-        if self.len == 0 {
+        if self.tab.len == 0 {
             return;
         }
         // Start after an empty slot, so every cluster is walked from its first slot: a removal re-places
-        // only entries later in the same cluster, which the walk has not reached yet.
-        let mask = self.cap - 1;
+        // only entries later in the same cluster, which the walk has not reached yet. The map has fewer
+        // entries than slots, so the search finds one (`gap_of`).
+        gap_of(block(self.tab.used), self.tab.cap);
+        ghost let g = gap_below(block(self.tab.used), self.tab.cap);
         let mut e: usize = 0;
-        while unsafe self.used[e] != 0 {
-            e += 1;
+        for x in 0..self.tab.cap
+            invariant x <= g
+        {
+            if unsafe self.tab.used[x] == 0 {
+                e = x;
+                break;
+            }
         }
-        for k in 0..self.cap {
+        let c = self.tab.cap;
+        let mask = c - 1;
+        for k in 0..c
+            invariant self.tab.cap == c && e < c
+        {
             let i = e + 1 + k & mask;
-            while unsafe self.used[i] != 0 && !rule.keep(&unsafe self.keys[i], &mut unsafe self.vals[i]) {
-                unsafe self.keys[i].free();
-                unsafe self.vals[i].free();
+            // Each removal moves the next entry of the run, if any, to slot `i`: at most one per entry.
+            for _r in 0..c
+                invariant self.tab.cap == c && i < c
+            {
+                if unsafe self.tab.used[i] == 0 || rule.keep(&unsafe self.tab.keys[i], &mut unsafe self.tab.vals[i]) {
+                    break;
+                }
+                // The entry leaves the map before its destructors run, the key's first.
+                let _v = unsafe self.tab.vals[i];
+                let _k = unsafe self.tab.keys[i];
                 self.vacate(i);
             }
         }
@@ -532,46 +2415,74 @@ extend<K: Hash + Eq, V, A: Allocator, S: BuildHasher> Map<K, V, A, S> {
     /// The entry for `key`: occupied, or vacant and ready to take a value without a second lookup. An
     /// absent key may grow the table first, so the vacant slot stays valid. The given key is freed when
     /// the entry is occupied (the stored key is kept).
-    pub fn entry(self: &mut Map<K, V, A, S>, key: K) Entry<K, V, A, S> {
-        if self.cap != 0 {
+    pub fn entry(self: &mut Map<K, V, A, S>, key: K) Entry<K, V, A, S>
+        panics if self.grow_fails()
+    {
+        if self.tab.cap != 0 {
             let i = self.slot(&key);
-            if unsafe self.used[i] != 0 {
+            if unsafe self.tab.used[i] != 0 {
                 return Occupied(OccupiedEntry::<K, V, A, S> { map: self, slot: i });
             }
             if !self.needs_grow() {
                 return Vacant(VacantEntry::<K, V, A, S> { map: self, key: key, slot: i });
             }
+            absent_of(block(self.tab.used), block(self.tab.keys), self.tab.cap, &self.hasher, &key, i);
+            view_absent(block(self.tab.used), block(self.tab.keys), block(self.tab.vals), self.tab.cap, key);
+        } else {
+            view_zero(block(self.tab.used), block(self.tab.keys), block(self.tab.vals));
+            assert !Dict::<K, V>::empty().has(key) by {};
         }
-        self.grow();
+        return self.grown_entry(key);
+    }
+
+    // `entry` of absent `key` in a map with no room for it: grow, then its probe ends at an empty slot.
+    fn grown_entry(self: &mut Map<K, V, A, S>, key: K) Entry<K, V, A, S>
+        requires !self.view().has(key)
+        panics if self.grow_fails()
+    {
+        self.make_room();
         let i = self.slot(&key);
+        empty_at(block(self.tab.used), block(self.tab.keys), block(self.tab.vals), self.tab.cap, i, key);
         return Vacant(VacantEntry::<K, V, A, S> { map: self, key: key, slot: i });
     }
 
     /// Move every entry out, leaving the map empty with its storage kept. The entries the iterator does
     /// not yield are freed when it is dropped.
     pub const fn drain(self: &mut Map<K, V, A, S>) MapDrain<K, V, A, S> {
-        return MapDrain::<K, V, A, S> { map: self, idx: 0 };
+        // The map is empty while the drain lives, and gets its slots back, all empty, when it ends: a drain
+        // that never ends leaves an empty map.
+        let t = self.tab;
+        self.tab = Table::<K, V> { keys: null, vals: null, used: null, len: 0, cap: 0 };
+        none_used(block(self.tab.used), block(self.tab.keys), 0, &self.hasher);
+        count_none(block(self.tab.used));
+        return MapDrain::<K, V, A, S> { map: self, tab: t, idx: 0 };
     }
 }
 
 // Constructors that default-construct the allocator or the hash builder.
 extend<K: Hash + Eq, V, A: Allocator, S: BuildHasher + Default> Map<K, V, A, S> {
     /// Empty map backed by an explicit allocator value (a stateful arena/pool handle, or a zero-sized tag).
-    pub const fn new_in(alloc: A) Map<K, V, A, S> {
+    pub const fn new_in(alloc: A) Map<K, V, A, S>
+        ensures |r| r.view() == Dict::<K, V>::empty()
+    {
         return Map::<K, V, A, S>::with_hasher_in(alloc, S::default());
     }
 }
 
 extend<K: Hash + Eq, V, A: Allocator + Default, S: BuildHasher> Map<K, V, A, S> {
     /// Empty map using the default allocator and the given hash builder.
-    pub const fn with_hasher(hasher: S) Map<K, V, A, S> {
+    pub const fn with_hasher(hasher: S) Map<K, V, A, S>
+        ensures |r| r.view() == Dict::<K, V>::empty()
+    {
         return Map::<K, V, A, S>::with_hasher_in(A::default(), hasher);
     }
 }
 
 extend<K: Hash + Eq, V, A: Allocator + Default, S: BuildHasher + Default> Map<K, V, A, S> {
     /// An empty map using the default allocator; storage is allocated on the first insert.
-    pub const fn new() Map<K, V, A, S> {
+    pub const fn new() Map<K, V, A, S>
+        ensures |r| r.view() == Dict::<K, V>::empty()
+    {
         return Map::<K, V, A, S>::with_hasher_in(A::default(), S::default());
     }
 }
@@ -581,15 +2492,7 @@ extend<K: Hash + Eq, V, A: Allocator + Default, S: BuildHasher + Default> Map<K,
 // owned only by its slot. Each occupied key/value `.free()` is a no-op when K / V isn't a Free type.
 extend<K: Hash + Eq, V, A: Allocator, S: BuildHasher> Map<K, V, A, S> as Free {
     pub fn free(self: &mut Map<K, V, A, S>) {
-        for i in 0..self.cap {
-            if unsafe self.used[i] != 0 {
-                // No-op if K isn't Free.
-                unsafe self.keys[i].free();
-                // No-op if V isn't Free.
-                unsafe self.vals[i].free();
-            }
-        }
-        self.release();
+        self.drop_all(false);
     }
 }
 
@@ -615,47 +2518,166 @@ extend<K: Hash + Eq, V, A: Allocator + Default, S: BuildHasher + Default> Map<K,
     }
 }
 
-// A deep copy keeps every entry in its slot: no rehash, and the clone iterates in the same order.
+// A deep copy keeps every entry in its slot: no rehash, and the clone iterates in the same order. Built into
+// a local `Table` in slot order and wrapped in `Map` once every slot is filled.
 extend<K: Hash + Eq + Clone, V: Clone, A: Allocator, S: BuildHasher> Map<K, V, A, S> as Clone {
     pub fn clone(self: &Map<K, V, A, S>) Map<K, V, A, S> {
-        let mut out = Map::<K, V, A, S>::with_hasher_in(self.alloc, self.hasher);
-        if self.cap == 0 {
-            return out;
-        }
-        out.alloc_slots(self.cap);
-        for i in 0..self.cap {
-            if unsafe self.used[i] != 0 {
-                unsafe out.keys[i] = (unsafe self.keys[i]).clone();
-                unsafe out.vals[i] = (unsafe self.vals[i]).clone();
-                unsafe out.used[i] = 1;
-                out.len = out.len + 1;
-            }
-        }
+        let out = self.slot_copy();
+        Map::<K, V, A, S>::clone_parts(self, &out);
         return out;
     }
 }
 
-// Two maps are equal when they hold the same keys with equal values, whatever their slot order.
+extend<K: Hash + Eq + Clone, V: Clone, A: Allocator, S: BuildHasher> Map<K, V, A, S> {
+    // A copy of this map with a clone of each entry in its slot: the same slots used, and each key and value
+    // kept by its clone.
+    fn slot_copy(self: &Map<K, V, A, S>) Map<K, V, A, S>
+        ensures |r| r.tab.cap == self.tab.cap && r.tab.len == self.tab.len && r.hasher == self.hasher
+        ensures |r| forall y in 0..self.tab.cap {
+            block(r.tab.used)[y as int] != 0 == (block(self.tab.used)[y as int] != 0) && (block(r.tab.used)[y as int] != 0 ==> clone_keeps(
+                &block(self.tab.keys)[y as int],
+                &block(r.tab.keys)[y as int],
+            ) && clone_keeps(&block(self.tab.vals)[y as int], &block(r.tab.vals)[y as int]))
+        }
+    {
+        if self.tab.cap == 0 {
+            return Map::<K, V, A, S>::with_hasher_in(self.alloc, self.hasher);
+        }
+        let mut alloc = self.alloc;
+        let c = self.tab.cap;
+        let mut nt = new_table::<K, V, A>(&mut alloc, c);
+        ghost let tk = nt.keys;
+        ghost let tv = nt.vals;
+        ghost let tu = nt.used;
+        for i in 0..c
+            invariant nt.well() && nt.cap == c && nt.keys == tk && nt.vals == tv && nt.used == tu
+            invariant forall y in 0..c {
+                block(nt.used)[y as int] != 0 == (y < i && block(self.tab.used)[y as int] != 0)
+            }
+            invariant forall y in 0..c {
+                block(nt.used)[y as int] != 0 ==> clone_keeps(
+                    &block(self.tab.keys)[y as int],
+                    &block(nt.keys)[y as int],
+                ) && clone_keeps(&block(self.tab.vals)[y as int], &block(nt.vals)[y as int])
+            }
+        {
+            if unsafe self.tab.used[i] != 0 {
+                let key = (unsafe self.tab.keys[i]).clone();
+                let val = (unsafe self.tab.vals[i]).clone();
+                keep_take(
+                    block(self.tab.keys),
+                    block(self.tab.vals),
+                    block(nt.used),
+                    block(nt.keys),
+                    block(nt.vals),
+                    c,
+                    i,
+                    key,
+                    val,
+                );
+                unsafe nt.keys[i] = key;
+                unsafe nt.vals[i] = val;
+                unsafe nt.used[i] = 1;
+            }
+        }
+        nt.len = self.tab.len;
+        count_same(block(nt.used), block(self.tab.used), c);
+        copy_distinct(block(self.tab.used), block(self.tab.keys), block(nt.used), block(nt.keys), c);
+        copy_probed(block(self.tab.used), block(self.tab.keys), block(nt.used), block(nt.keys), c, &self.hasher);
+        return Map::<K, V, A, S> { tab: nt, alloc: alloc, hasher: self.hasher };
+    }
+}
+
+// Two maps are equal when they hold equivalent keys with equivalent values, whatever their slot order: as
+// many entries, each one's key in the other with an equivalent value. Then each entry of the other is one of
+// this map's too (`covers`).
 extend<K: Hash + Eq, V: Eq, A: Allocator, S: BuildHasher> Map<K, V, A, S> as Eq {
+    spec fn equiv(self: &Map<K, V, A, S>, other: &Map<K, V, A, S>) bool {
+        return self.tab.len == other.tab.len && forall i in 0..self.tab.cap {
+            block(self.tab.used)[i as int] != 0 ==> other.view().has(block(self.tab.keys)[i as int]) && other.view().get(
+                block(self.tab.keys)[i as int],
+            ).equiv(&block(self.tab.vals)[i as int])
+        };
+    }
+
     pub fn eq(self: &Map<K, V, A, S>, other: &Map<K, V, A, S>) bool {
-        if self.len != other.len {
+        if self.tab.len != other.tab.len {
             return false;
         }
-        for i in 0..self.cap {
-            if unsafe self.used[i] != 0 {
-                switch other.get(&unsafe self.keys[i]) {
-                    Some(v) => {
-                        if *v != unsafe self.vals[i] {
-                            return false;
-                        }
-                    },
-                    None => {
-                        return false;
-                    },
+        for i in 0..self.tab.cap
+            invariant forall x in 0..i {
+                block(self.tab.used)[x as int] != 0 ==> other.view().has(block(self.tab.keys)[x as int]) && other.view().get(
+                    block(self.tab.keys)[x as int],
+                ).equiv(&block(self.tab.vals)[x as int])
+            }
+        {
+            if unsafe self.tab.used[i] != 0 {
+                let j = other.find(&unsafe self.tab.keys[i]);
+                if j == other.tab.cap || unsafe other.tab.vals[j] != unsafe self.tab.vals[i] {
+                    return false;
                 }
             }
         }
         return true;
+    }
+
+    lemma equiv_refl(a: &Map<K, V, A, S>) {
+        let (u, k, v, c) = (block(a.tab.used), block(a.tab.keys), block(a.tab.vals), a.tab.cap);
+        for i in 0..c
+            invariant forall x in 0..i {
+                u[x as int] != 0 ==> a.view().has(k[x as int]) && a.view().get(k[x as int]).equiv(&v[x as int])
+            }
+        {
+            if u[i as int] != 0 {
+                view_at(u, k, v, c, i);
+                V::equiv_refl(&v[i as int]);
+            }
+        }
+    }
+
+    lemma equiv_sym(a: &Map<K, V, A, S>, b: &Map<K, V, A, S>) {
+        let (ua, ka, va, ca) = (block(a.tab.used), block(a.tab.keys), block(a.tab.vals), a.tab.cap);
+        let (ub, kb, vb, cb) = (block(b.tab.used), block(b.tab.keys), block(b.tab.vals), b.tab.cap);
+        view_len(ub, kb, vb, cb, cb);
+        for j in 0..cb
+            invariant forall y in 0..j {
+                ub[y as int] != 0 ==> a.view().has(kb[y as int]) && a.view().get(kb[y as int]).equiv(&vb[y as int])
+            }
+        {
+            if ub[j as int] != 0 {
+                view_at(ub, kb, vb, cb, j);
+                covers(ua, ka, va, ca, b.view(), kb[j as int]);
+                has_slot(ua, ka, va, ca, kb[j as int]);
+                slot_of_is(ua, ka, ca, &kb[j as int]);
+                let s = slot_of(ua, ka, ca, &kb[j as int]);
+                view_at(ua, ka, va, ca, s);
+                read_equiv(a.view(), ka[s as int], kb[j as int]);
+                read_equiv(b.view(), ka[s as int], kb[j as int]);
+                let bv = b.view().get(ka[s as int]);
+                V::equiv_sym(&bv, &va[s as int]);
+            }
+        }
+    }
+
+    lemma equiv_trans(a: &Map<K, V, A, S>, b: &Map<K, V, A, S>, c: &Map<K, V, A, S>) {
+        let (ua, ka, va, ca) = (block(a.tab.used), block(a.tab.keys), block(a.tab.vals), a.tab.cap);
+        let (ub, kb, vb, cb) = (block(b.tab.used), block(b.tab.keys), block(b.tab.vals), b.tab.cap);
+        for i in 0..ca
+            invariant forall x in 0..i {
+                ua[x as int] != 0 ==> c.view().has(ka[x as int]) && c.view().get(ka[x as int]).equiv(&va[x as int])
+            }
+        {
+            if ua[i as int] != 0 {
+                has_slot(ub, kb, vb, cb, ka[i as int]);
+                slot_of_is(ub, kb, cb, &ka[i as int]);
+                let t = slot_of(ub, kb, cb, &ka[i as int]);
+                view_at(ub, kb, vb, cb, t);
+                read_equiv(b.view(), kb[t as int], ka[i as int]);
+                read_equiv(c.view(), kb[t as int], ka[i as int]);
+                let cv = c.view().get(kb[t as int]);
+                V::equiv_trans(&cv, &vb[t as int], &va[i as int]);
+            }
+        }
     }
 }
 
@@ -664,16 +2686,16 @@ extend<K: Hash + Eq + Format, V: Format, A: Allocator, S: BuildHasher> Map<K, V,
     pub fn fmt(self: &Map<K, V, A, S>) String {
         let mut s = String::from_str("{");
         let mut first = true;
-        for i in 0..self.cap {
-            if unsafe self.used[i] != 0 {
+        for i in 0..self.tab.cap {
+            if unsafe self.tab.used[i] != 0 {
                 if !first {
                     s.push_str(", ");
                 }
                 first = false;
-                let ks = (unsafe self.keys[i]).fmt();
+                let ks = (unsafe self.tab.keys[i]).fmt();
                 s.push_string(&ks);
                 s.push_str(": ");
-                let vs = (unsafe self.vals[i]).fmt();
+                let vs = (unsafe self.tab.vals[i]).fmt();
                 s.push_string(&vs);
             }
         }
@@ -683,19 +2705,25 @@ extend<K: Hash + Eq + Format, V: Format, A: Allocator, S: BuildHasher> Map<K, V,
 }
 
 /// The slot of a map an `entry` call found: the key is present, or absent with its slot reserved.
-pub enum Entry<'a, K, V, A: Allocator, S> {
+pub enum Entry<'a, K: Hash + Eq, V, A: Allocator, S: BuildHasher> {
     Occupied(OccupiedEntry<'a, K, V, A, S>),
     Vacant(VacantEntry<'a, K, V, A, S>),
 }
 
 /// A present key's entry; it borrows the map.
-pub struct OccupiedEntry<'a, K, V, A: Allocator, S> {
+pub struct OccupiedEntry<'a, K: Hash + Eq, V, A: Allocator, S: BuildHasher>
+    invariant self.slot < self.map.tab.cap && self.map.tab.well() && block(self.map.tab.used)[self.slot as int] != 0
+{
     map: &'a mut Map<K, V, A, S>,
     slot: usize,
 }
 
 /// An absent key's entry: the key and the empty slot it takes; it borrows the map.
-pub struct VacantEntry<'a, K, V, A: Allocator, S> {
+pub struct VacantEntry<'a, K: Hash + Eq, V, A: Allocator, S: BuildHasher>
+    invariant self.slot < self.map.tab.cap && self.map.tab.well() && block(self.map.tab.used)[self.slot as int] == 0
+    invariant self.map.tab.run_misses(&self.map.hasher, &self.key, self.slot)
+    invariant (self.map.tab.len as int + 1) * 4 < self.map.tab.cap as int * 3
+{
     map: &'a mut Map<K, V, A, S>,
     key: K,
     slot: usize,
@@ -722,7 +2750,7 @@ extend<'a, K: Hash + Eq, V, A: Allocator, S: BuildHasher> Entry<'a, K, V, A, S> 
     pub fn and_modify<F: fn(&mut V)>(self: Entry<'a, K, V, A, S>, f: F) Entry<'a, K, V, A, S> {
         return switch self {
             Occupied(o) => {
-                f(&mut unsafe o.map.vals[o.slot]);
+                f(&mut unsafe o.map.tab.vals[o.slot]);
                 Occupied(o)
             },
             Vacant(v) => Vacant(v),
@@ -732,7 +2760,7 @@ extend<'a, K: Hash + Eq, V, A: Allocator, S: BuildHasher> Entry<'a, K, V, A, S> 
     /// The key: the stored one when present, the given one when absent.
     pub const fn key(self: &Entry<'a, K, V, A, S>) &K {
         return switch self {
-            Occupied(o) => &unsafe o.map.keys[o.slot],
+            Occupied(o) => &unsafe o.map.tab.keys[o.slot],
             Vacant(v) => &v.key,
         };
     }
@@ -751,30 +2779,30 @@ extend<'a, K: Hash + Eq, V: Default, A: Allocator, S: BuildHasher> Entry<'a, K, 
 extend<'a, K: Hash + Eq, V, A: Allocator, S: BuildHasher> OccupiedEntry<'a, K, V, A, S> {
     /// The stored key.
     pub const fn key(self: &OccupiedEntry<'a, K, V, A, S>) &K {
-        return &unsafe self.map.keys[self.slot];
+        return &unsafe self.map.tab.keys[self.slot];
     }
 
     /// The value.
     pub const fn get(self: &OccupiedEntry<'a, K, V, A, S>) &V {
-        return &unsafe self.map.vals[self.slot];
+        return &unsafe self.map.tab.vals[self.slot];
     }
 
     /// The value, writable.
     pub const fn get_mut(self: &mut OccupiedEntry<'a, K, V, A, S>) &mut V {
-        return &mut unsafe self.map.vals[self.slot];
+        return &mut unsafe self.map.tab.vals[self.slot];
     }
 
     /// The value, writable, for as long as the map borrow lasts.
     pub fn into_mut(self: OccupiedEntry<'a, K, V, A, S>) &'a mut V {
         return switch self {
-            OccupiedEntry { map: map, slot: slot } => &mut unsafe map.vals[slot],
+            OccupiedEntry { map: map, slot: slot } => &mut unsafe map.tab.vals[slot],
         };
     }
 
     /// Replace the value, returning the old one.
     pub const fn insert(self: &mut OccupiedEntry<'a, K, V, A, S>, value: V) V {
-        let old = unsafe self.map.vals[self.slot];
-        unsafe self.map.vals[self.slot] = value;
+        let old = unsafe self.map.tab.vals[self.slot];
+        unsafe self.map.tab.vals[self.slot] = value;
         return old;
     }
 
@@ -782,8 +2810,9 @@ extend<'a, K: Hash + Eq, V, A: Allocator, S: BuildHasher> OccupiedEntry<'a, K, V
     pub fn remove(self: OccupiedEntry<'a, K, V, A, S>) V {
         return switch self {
             OccupiedEntry { map: map, slot: slot } => {
-                let v = unsafe map.vals[slot];
-                unsafe map.keys[slot].free();
+                let v = unsafe map.tab.vals[slot];
+                // The stored key drops at the end, after the entry left the map.
+                let _stored = unsafe map.tab.keys[slot];
                 map.vacate(slot);
                 v
             },
@@ -794,8 +2823,8 @@ extend<'a, K: Hash + Eq, V, A: Allocator, S: BuildHasher> OccupiedEntry<'a, K, V
     pub fn remove_entry(self: OccupiedEntry<'a, K, V, A, S>) (K, V) {
         switch self {
             OccupiedEntry { map: map, slot: slot } => {
-                let k = unsafe map.keys[slot];
-                let v = unsafe map.vals[slot];
+                let k = unsafe map.tab.keys[slot];
+                let v = unsafe map.tab.vals[slot];
                 map.vacate(slot);
                 return (k, v);
             },
@@ -821,11 +2850,8 @@ extend<'a, K: Hash + Eq, V, A: Allocator, S: BuildHasher> VacantEntry<'a, K, V, 
     pub fn insert(self: VacantEntry<'a, K, V, A, S>, value: V) &'a mut V {
         return switch self {
             VacantEntry { map: map, key: key, slot: slot } => {
-                unsafe map.keys[slot] = key;
-                unsafe map.vals[slot] = value;
-                unsafe map.used[slot] = 1;
-                map.len = map.len + 1;
-                &mut unsafe map.vals[slot]
+                map.put_new(slot, key, value);
+                &mut unsafe map.tab.vals[slot]
             },
         };
     }
@@ -881,48 +2907,67 @@ pub struct MapIterMut<'a, K, V> {
 
 /// The entries of a map moved out one by one (`Map::drain`); dropping it frees the rest and leaves the
 /// map empty.
-pub struct MapDrain<'a, K, V, A: Allocator, S> {
-    map: &'a mut Map<K, V, A, S>,
+pub struct MapDrain<'a, K: Hash + Eq, V, A: Allocator, S: BuildHasher>
+    invariant self.tab.well() && self.tab.len as int == used_count(block(self.tab.used), self.tab.cap)
+    invariant owns_array::<K, A>(self.tab.keys, self.tab.cap) && owns_array::<V, A>(self.tab.vals, self.tab.cap) && owns_array::<
+        u8,
+        A
+    >(self.tab.used, self.tab.cap)
+{
+    map: &'a mut Map<K, V, A, S>, // empty while the drain lives
+    tab: Table<K, V>, // the map's slots: the entries not taken yet
     idx: usize,
 }
 
 extend<K: Hash + Eq, V, A: Allocator, S: BuildHasher> Map<K, V, A, S> {
     /// A cursor over the keys (`&K`).
     pub const fn keys(self: &Map<K, V, A, S>) MapKeys<K> {
-        return MapKeys::<K> { keys: self.keys, used: self.used, idx: 0, cap: self.cap, left: self.len };
+        return MapKeys::<K> { keys: self.tab.keys, used: self.tab.used, idx: 0, cap: self.tab.cap, left: self.tab.len };
     }
 
     /// A cursor over the values (`&V`).
     pub const fn values(self: &Map<K, V, A, S>) MapValues<V> {
-        return MapValues::<V> { vals: self.vals, used: self.used, idx: 0, cap: self.cap, left: self.len };
+        return MapValues::<V> {
+            vals: self.tab.vals,
+            used: self.tab.used,
+            idx: 0,
+            cap: self.tab.cap,
+            left: self.tab.len,
+        };
     }
 
     /// A cursor over the values, writable (`&mut V`).
     pub const fn values_mut(self: &mut Map<K, V, A, S>) MapValuesMut<V> {
-        return MapValuesMut::<V> { vals: self.vals, used: self.used, idx: 0, cap: self.cap, left: self.len };
+        return MapValuesMut::<V> {
+            vals: self.tab.vals,
+            used: self.tab.used,
+            idx: 0,
+            cap: self.tab.cap,
+            left: self.tab.len,
+        };
     }
 
     /// A cursor over the `(&K, &V)` pairs.
     pub const fn iter(self: &Map<K, V, A, S>) MapIter<K, V> {
         return MapIter::<K, V> {
-            keys: self.keys,
-            vals: self.vals,
-            used: self.used,
+            keys: self.tab.keys,
+            vals: self.tab.vals,
+            used: self.tab.used,
             idx: 0,
-            cap: self.cap,
-            left: self.len,
+            cap: self.tab.cap,
+            left: self.tab.len,
         };
     }
 
     /// A cursor over the `(&K, &mut V)` pairs.
     pub const fn iter_mut(self: &mut Map<K, V, A, S>) MapIterMut<K, V> {
         return MapIterMut::<K, V> {
-            keys: self.keys,
-            vals: self.vals,
-            used: self.used,
+            keys: self.tab.keys,
+            vals: self.tab.vals,
+            used: self.tab.used,
             idx: 0,
-            cap: self.cap,
-            left: self.len,
+            cap: self.tab.cap,
+            left: self.tab.len,
         };
     }
 }
@@ -1091,23 +3136,34 @@ extend<'a, K, V> MapIterMut<'a, K, V> as DoubleEndedIterator<(&'a K, &'a mut V)>
 
 extend<K: Hash + Eq, V, A: Allocator, S: BuildHasher> MapDrain<K, V, A, S> as Iterator<(K, V)> {
     pub fn next(self: &mut MapDrain<K, V, A, S>) Option<(K, V)> {
-        return switch map_step_front(self.map.used, &mut self.idx, self.map.cap) {
-            Some(i) => {
-                unsafe self.map.used[i] = 0;
-                self.map.len = self.map.len - 1;
-                Some((unsafe self.map.keys[i], unsafe self.map.vals[i]))
-            },
-            None => Option::<(K, V)>::None,
-        };
+        for i in self.idx..self.tab.cap {
+            if unsafe self.tab.used[i] != 0 {
+                self.idx = i + 1;
+                count_upd(block(self.tab.used), self.tab.cap, i, 0);
+                count_bounds(block(self.tab.used).update(i as int, 0), self.tab.cap);
+                unsafe self.tab.used[i] = 0;
+                self.tab.len = self.tab.len - 1;
+                return Some((unsafe self.tab.keys[i], unsafe self.tab.vals[i]));
+            }
+        }
+        self.idx = self.tab.cap;
+        return None;
     }
 
     pub fn size_hint(self: &MapDrain<K, V, A, S>) (usize, Option<usize>) {
-        return (self.map.len, Option::<usize>::Some(self.map.len));
+        return (self.tab.len, Option::<usize>::Some(self.tab.len));
     }
 }
 
 extend<K: Hash + Eq, V, A: Allocator, S: BuildHasher> MapDrain<K, V, A, S> as Free {
     pub fn free(self: &mut MapDrain<K, V, A, S>) {
-        self.map.clear();
+        // The entries not taken, then the slots back to the map, empty.
+        let t = self.tab;
+        drop_entries(&t);
+        if t.cap > 0 {
+            self.map.tab = emptied(t);
+            count_zero(block(self.map.tab.used), self.map.tab.cap);
+            none_used(block(self.map.tab.used), block(self.map.tab.keys), self.map.tab.cap, &self.map.hasher);
+        }
     }
 }

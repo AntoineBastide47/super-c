@@ -11,6 +11,8 @@
 // `Result::transpose(r)`. Ordering puts every `Ok` before every `Err`. There is no `Default`: neither arm
 // is a natural empty value.
 
+import std::spec::seq as *;
+
 /// A success value `Ok(T)` or a failure `Err(E)`.
 pub enum Result<T, E> {
     Ok(T),
@@ -325,6 +327,83 @@ extend<T: Clone, E: Clone> Result<T, E> as Clone {
 }
 
 extend<T: Eq, E: Eq> Result<T, E> as Eq {
+    /// One arm, with equivalent payloads.
+    spec fn equiv(self: &Result<T, E>, other: &Result<T, E>) bool {
+        return switch self {
+            Ok(a) => switch other {
+                Ok(b) => T::equiv(a, b),
+                Err(_) => false,
+            },
+            Err(a) => switch other {
+                Ok(_) => false,
+                Err(b) => E::equiv(a, b),
+            },
+        };
+    }
+
+    lemma equiv_refl(a: &Result<T, E>) {
+        switch a {
+            Ok(x) => {
+                T::equiv_refl(x);
+            },
+            Err(x) => {
+                E::equiv_refl(x);
+            },
+        }
+    }
+
+    lemma equiv_sym(a: &Result<T, E>, b: &Result<T, E>) {
+        switch a {
+            Ok(x) => {
+                switch b {
+                    Ok(y) => {
+                        T::equiv_sym(x, y);
+                    },
+                    Err(_) => {},
+                }
+            },
+            Err(x) => {
+                switch b {
+                    Ok(_) => {},
+                    Err(y) => {
+                        E::equiv_sym(x, y);
+                    },
+                }
+            },
+        }
+    }
+
+    lemma equiv_trans(a: &Result<T, E>, b: &Result<T, E>, c: &Result<T, E>) {
+        switch a {
+            Ok(x) => {
+                switch b {
+                    Ok(y) => {
+                        switch c {
+                            Ok(z) => {
+                                T::equiv_trans(x, y, z);
+                            },
+                            Err(_) => {},
+                        }
+                    },
+                    Err(_) => {},
+                }
+            },
+            Err(x) => {
+                switch b {
+                    Ok(_) => {},
+                    Err(y) => {
+                        switch c {
+                            Ok(_) => {},
+                            Err(z) => {
+                                E::equiv_trans(x, y, z);
+                            },
+                        }
+                    },
+                }
+            },
+        }
+    }
+
     pub const fn eq(self: &Result<T, E>, other: &Result<T, E>) bool {
         return switch self {
             Ok(a) => switch other {
@@ -340,6 +419,20 @@ extend<T: Eq, E: Eq> Result<T, E> as Eq {
 }
 
 extend<T: Ord, E: Ord> Result<T, E> as Ord {
+    /// `Ok` before `Err`; two values of one arm as their payloads.
+    spec fn less(self: &Result<T, E>, other: &Result<T, E>) bool {
+        return switch self {
+            Ok(a) => switch other {
+                Ok(b) => T::less(a, b),
+                Err(_) => true,
+            },
+            Err(a) => switch other {
+                Ok(_) => false,
+                Err(b) => E::less(a, b),
+            },
+        };
+    }
+
     /// `Ok` orders before `Err`; two values of one arm compare their payloads.
     pub const fn cmp(self: &Result<T, E>, other: &Result<T, E>) i32 {
         return switch self {
@@ -353,19 +446,106 @@ extend<T: Ord, E: Ord> Result<T, E> as Ord {
             },
         };
     }
+
+    lemma less_irrefl(a: &Result<T, E>) {
+        if let Ok(x) = a {
+            T::less_irrefl(x);
+        }
+        if let Err(x) = a {
+            E::less_irrefl(x);
+        }
+    }
+
+    lemma less_trans(a: &Result<T, E>, b: &Result<T, E>, c: &Result<T, E>) {
+        if let Ok(x) = a {
+            if let Ok(y) = b {
+                if let Ok(z) = c {
+                    T::less_trans(x, y, z);
+                }
+            }
+        }
+        if let Err(x) = a {
+            if let Err(y) = b {
+                if let Err(z) = c {
+                    E::less_trans(x, y, z);
+                }
+            }
+        }
+    }
+
+    lemma less_total(a: &Result<T, E>, b: &Result<T, E>) {
+        if let Ok(x) = a {
+            if let Ok(y) = b {
+                T::less_total(x, y);
+            }
+        }
+        if let Err(x) = a {
+            if let Err(y) = b {
+                E::less_total(x, y);
+            }
+        }
+    }
+
+    lemma less_equiv(a: &Result<T, E>, b: &Result<T, E>, c: &Result<T, E>) {
+        if let Ok(x) = a {
+            if let Ok(y) = b {
+                if let Ok(z) = c {
+                    T::less_equiv(x, y, z);
+                }
+            }
+        }
+        if let Err(x) = a {
+            if let Err(y) = b {
+                if let Err(z) = c {
+                    E::less_equiv(x, y, z);
+                }
+            }
+        }
+    }
 }
 
 extend<T: Hash, E: Hash> Result<T, E> as Hash {
+    spec fn hash_chunks(self: &Result<T, E>) Seq<Seq<u8>> {
+        return switch self {
+            Ok(v) => Seq::<Seq<u8>>::empty().push(Seq::<u8>::empty().push(0)).concat(v.hash_chunks()),
+            Err(e) => Seq::<Seq<u8>>::empty().push(Seq::<u8>::empty().push(1)).concat(e.hash_chunks()),
+        };
+    }
+
+    lemma hash_equiv(a: &Result<T, E>, b: &Result<T, E>) {
+        switch a {
+            Ok(x) => switch b {
+                Ok(y) => {
+                    T::hash_equiv(x, y);
+                },
+                Err(_) => {},
+            },
+            Err(x) => switch b {
+                Ok(_) => {},
+                Err(y) => {
+                    E::hash_equiv(x, y);
+                },
+            },
+        }
+    }
+
     /// An arm byte (0 `Ok`, 1 `Err`), then the payload.
     pub fn hash_into<H: Hasher>(self: &Result<T, E>, h: &mut H) {
+        ghost let h0 = &old(*h);
         switch self {
             Ok(v) => {
+                after_one(h0, Seq::<u8>::empty().push(0));
                 h.write_u8(0);
+                ghost let m = &*h;
                 v.hash_into(h);
+                after_all_concat(h0, m, Seq::<Seq<u8>>::empty().push(Seq::<u8>::empty().push(0)), v.hash_chunks());
             },
             Err(e) => {
+                after_one(h0, Seq::<u8>::empty().push(1));
                 h.write_u8(1);
+                ghost let m = &*h;
                 e.hash_into(h);
+                after_all_concat(h0, m, Seq::<Seq<u8>>::empty().push(Seq::<u8>::empty().push(1)), e.hash_chunks());
             },
         }
     }

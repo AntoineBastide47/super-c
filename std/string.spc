@@ -1020,6 +1020,16 @@ extend<A: Allocator> String<A> {
         return &self.repr.small.data[0];
     }
 
+    // The bytes as a slice of the active representation.
+    const fn bytes_slice(self: &String<A>) []u8
+        ensures |r| r.view() == self.view()
+    {
+        if self.is_large() {
+            return unsafe Slice::<u8> { ptr: self.repr.large.ptr, len: self.repr.large.len };
+        }
+        return unsafe Slice::<u8> { ptr: &self.repr.small.data[0], len: self.repr.small.len as usize };
+    }
+
     /// Raw mutable pointer to the bytes, from the exclusive borrow (`as_ptr`'s never writes); a write keeps
     /// them UTF-8. Invalidated by any reallocating mutation.
     pub const fn as_mut_ptr(self: &mut String<A>) *mut u8
@@ -1143,15 +1153,10 @@ extend<A: Allocator> String<A> {
     // --- compare -------------------------------------------------------------------------------.
 
     /// Byte equality with another String.
-    pub const fn equals(self: &String<A>, other: &String<A>) bool {
-        let n = self.len();
-        if n != other.len() {
-            return false;
-        }
-        if n == 0 {
-            return true;
-        }
-        return unsafe memcmp(self.as_ptr(), other.as_ptr(), n) == 0;
+    pub const fn equals(self: &String<A>, other: &String<A>) bool
+        ensures |r| r == (self.view() == other.view())
+    {
+        return self.bytes_slice() == other.bytes_slice();
     }
 
     /// Byte equality with a `str`.
@@ -1542,12 +1547,30 @@ extend<A: Allocator> String<A> as Free {
 // Standard-interface conformances. Thin wrappers over the methods above so `String` can be used behind
 // generic bounds (`fn join<T: Format>(..)`, `fn max<T: Ord>(..)`) and so operators dispatch to it.
 extend<A: Allocator> String<A> as Eq {
+    /// The same bytes.
+    spec fn equiv(self: &String<A>, other: &String<A>) bool {
+        return self.view() == other.view();
+    }
+
     pub fn eq(self: &String<A>, other: &String<A>) bool {
         return self.equals(other);
     }
+
+    lemma equiv_refl(a: &String<A>) {}
+
+    lemma equiv_sym(a: &String<A>, b: &String<A>) {}
+
+    lemma equiv_trans(a: &String<A>, b: &String<A>, c: &String<A>) {}
 }
 
 extend<A: Allocator> String<A> as Hash {
+    /// The chunks of `str`'s hash.
+    spec fn hash_chunks(self: &String<A>) Seq<Seq<u8>> {
+        return Seq::<Seq<u8>>::empty().push(self.view()).push(Seq::<u8>::empty().push(0xFF));
+    }
+
+    lemma hash_equiv(a: &String<A>, b: &String<A>) {}
+
     /// The bytes and terminator `str::hash_into` feeds, so an equal `str` and `String` hash alike.
     pub fn hash_into<H: Hasher>(self: &String<A>, h: &mut H) {
         self.as_str().hash_into(h);
@@ -1555,17 +1578,27 @@ extend<A: Allocator> String<A> as Hash {
 }
 
 extend<A: Allocator> String<A> as Ord {
+    /// The bytes' lexicographic order (`seq_less`).
+    spec fn less(self: &String<A>, other: &String<A>) bool {
+        return seq_less(self.view(), other.view());
+    }
+
     /// Lexicographic byte order; shorter is less when one is a prefix of the other.
     pub fn cmp(self: &String<A>, other: &String<A>) i32 {
-        let la = self.len();
-        let lb = other.len();
+        let a = self.bytes_slice();
+        let b = other.bytes_slice();
+        let la = a.len;
+        let lb = b.len;
         let mut n = la;
         if lb < la {
             n = lb;
         }
-        let c = unsafe memcmp(self.as_ptr(), other.as_ptr(), n);
-        if c != 0 {
-            return c;
+        bytes_prefix(self.view(), other.view(), n as int);
+        if n > 0 {
+            let c = unsafe memcmp(a.ptr, b.ptr, n);
+            if c != 0 {
+                return c;
+            }
         }
         if la < lb {
             return -1;
@@ -1574,6 +1607,26 @@ extend<A: Allocator> String<A> as Ord {
             return 1;
         }
         return 0;
+    }
+
+    lemma less_irrefl(a: &String<A>) {
+        seq_less_irrefl(a.view());
+    }
+
+    lemma less_trans(a: &String<A>, b: &String<A>, c: &String<A>) {
+        seq_less_trans(a.view(), b.view(), c.view());
+    }
+
+    lemma less_total(a: &String<A>, b: &String<A>) {
+        seq_less_total(a.view(), b.view());
+        if seq_equiv(a.view(), b.view()) {
+            bytes_equiv(a.view(), b.view());
+        }
+    }
+
+    lemma less_equiv(a: &String<A>, b: &String<A>, c: &String<A>) {
+        seq_equiv_refl(a.view());
+        seq_less_equiv(a.view(), b.view(), c.view());
     }
 }
 
@@ -1940,7 +1993,10 @@ const fn sugar_fill_byte(fill: str) u8 {
 
 extend<A: Allocator> String<A> as AsStr {
     /// The bytes as a borrowed `str` view: valid until the next mutation and, for a small string, until a move.
-    pub const fn as_str(self: &String<A>) str {
+    @trusted
+    pub const fn as_str(self: &String<A>) str
+        ensures |r| r.view() == self.view()
+    {
         return unsafe str::from_raw(self.as_ptr(), self.len());
     }
 }

@@ -427,12 +427,21 @@ const fn col_range(r: Range<usize>, n: usize, name: str) (usize, usize) {
 
 // `==`: every column equal (`Vec`'s `==`).
 extend<T: Scalar, const C: usize, const R: usize> Mat<T, C, R> as Eq {
+    spec fn equiv(self: &Mat<T, C, R>, other: &Mat<T, C, R>) bool {
+        return forall k in 0..C { Vec::<T, R>::equiv(&self.c[k], &other.c[k]) };
+    }
+
     pub fn eq(self: &Mat<T, C, R>, other: &Mat<T, C, R>) bool {
         // Component by component, with no call: the components are read in one memory state.
         let mut i: usize = 0;
-        while i < C {
+        while i < C
+            invariant i <= C && forall k in 0..i { Vec::<T, R>::equiv(&self.c[k], &other.c[k]) }
+        {
             let mut j: usize = 0;
-            while j < R {
+            while j < R
+                invariant j <= R && forall k in 0..i { Vec::<T, R>::equiv(&self.c[k], &other.c[k]) }
+                invariant forall q in 0..j { T::equiv(&self.c[i].e[q], &other.c[i].e[q]) }
+            {
                 if self.c[i].e[j] != other.c[i].e[j] {
                     return false;
                 }
@@ -441,6 +450,18 @@ extend<T: Scalar, const C: usize, const R: usize> Mat<T, C, R> as Eq {
             i += 1;
         }
         return true;
+    }
+
+    lemma equiv_refl(a: &Mat<T, C, R>) {
+        fixed_equiv_refl(&a.c, C);
+    }
+
+    lemma equiv_sym(a: &Mat<T, C, R>, b: &Mat<T, C, R>) {
+        fixed_equiv_sym(&a.c, &b.c, C);
+    }
+
+    lemma equiv_trans(a: &Mat<T, C, R>, b: &Mat<T, C, R>, c: &Mat<T, C, R>) {
+        fixed_equiv_trans(&a.c, &b.c, &c.c, C);
     }
 }
 

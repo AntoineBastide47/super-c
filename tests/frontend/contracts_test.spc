@@ -105,10 +105,137 @@ fn ghost_code_is_checked() {
 @test
 fn unproved_contracts_are_errors() {
     let mut b = cli::Batch::new("", "");
+    b.add_at(
+        "a variant a disjunction of variant literals leaves open",
+        M"(enum E {
+    A,
+    B(u64),
+}
+fn either(e: E, x: u64)
+    requires e == E::A || e == E::B(x)
+{
+    if let E::B(y) = e {
+        assert y == x by {};
+    } else {
+        assert false by {};
+    }
+}
+fn main() i32 {
+    either(E::A, 1);
+    return 0;
+}
+)",
+        "cannot prove this 'assert'",
+        "11:9",
+    );
+    b.add_at(
+        "a cmp that writes memory",
+        M"(static mut SEEN: *mut u32 = null;
+
+struct P {
+    pub a: u8,
+}
+
+extend P as Eq {}
+
+extend P as Ord {
+    pub fn cmp(self: &P, other: &P) i32 {
+        unsafe *SEEN = 1;
+        return (self.a > other.a) as i32 - (self.a < other.a) as i32;
+    }
+}
+
+fn main() i32 {
+    let p = P { a: 1 };
+    return p.cmp(&p);
+}
+)",
+        "cannot prove that this 'cmp' writes no memory",
+        "10:12",
+    );
+    b.add_at(
+        "a cmp against the derived order",
+        M"(struct P {
+    pub a: u8,
+}
+
+extend P as Eq {}
+
+extend P as Ord {
+    pub fn cmp(self: &P, other: &P) i32 {
+        if self.a < other.a {
+            return 1;
+        }
+        if self.a > other.a {
+            return -1;
+        }
+        return 0;
+    }
+}
+
+fn main() i32 {
+    let p = P { a: 1 };
+    return p.cmp(&p);
+})",
+        "cannot prove the interface's 'ensures' at this return",
+        "10:13",
+    );
+    b.add_at(
+        "an order that is not transitive",
+        M"(struct Q {
+    pub a: u8,
+}
+
+extend Q as Eq {}
+
+extend Q as Ord {
+    spec fn less(self: &Q, other: &Q) bool {
+        return self.a != other.a;
+    }
+
+    pub fn cmp(self: &Q, other: &Q) i32 {
+        return if self.a != other.a {
+            -1
+        } else {
+            0
+        };
+    }
+
+    lemma less_irrefl(a: &Q) {}
+
+    lemma less_trans(a: &Q, b: &Q, c: &Q) {}
+
+    lemma less_total(a: &Q, b: &Q) {}
+
+    lemma less_equiv(a: &Q, b: &Q, c: &Q) {}
+}
+
+fn main() i32 {
+    let q = Q { a: 1 };
+    return q.cmp(&q);
+})",
+        "cannot prove the interface's 'ensures' at this return",
+        "22:5",
+    );
     b.add(
         "an ensures the result breaks",
         "fn f(x: u32) u32 ensures |r| r > x { return x; }\nfn main() i32 { return f(1) as i32; }\n",
         "cannot prove this 'ensures' clause",
+    );
+    b.add(
+        "an opaque spec function that names a block",
+        "@opaque\nspec fn holds(p: *mut u64) bool {\n    return p != null && Global::owns(p, 8, 8);\n}\nfn dup(p: *mut u64) (*mut u64, *mut u64)\n    requires holds(p)\n    ensures |r| holds(r.0) && holds(r.1)\n{\n    return (p, p);\n}\nfn main() i32 { return 0; }\n",
+        "an '@opaque' spec function cannot name blocks",
+    );
+    b.add(
+        "a call of a function without a contract that may panic",
+        "fn g(x: u32) u32 {\n    if x == 3 {\n        panic(\"three\");\n    }\n    return x;\n}\nfn f(x: u32) u32 panics if false { return g(x); }\nfn main() i32 { return f(1) as i32; }\n",
+        "cannot prove that 'g' does not panic at this call",
+    );
+    b.add(
+        "an operation of a function with contracts that may overflow",
+        "fn f(a: u32, b: u32) u32 ensures |r| r >= a { return a + b; }\nfn main() i32 { return f(1, 2) as i32; }\n",
+        "cannot prove that this operation does not overflow",
     );
     b.add(
         "a product of a call's unknown result",
@@ -168,6 +295,36 @@ fn unproved_contracts_are_errors() {
     b.add(
         "an ensures that compares with a wrong option",
         "fn f(v: u64) Option<u64> ensures |r| r == Some(v) { return Some(v ^ 1); }\nfn main() i32 { return f(1).is_some() as i32; }\n",
+        "cannot prove this 'ensures' clause",
+    );
+    b.add(
+        "a lemma over a function that writes through a `[]mut` argument",
+        "const fn set5(d: []mut u64) {\n    d[0] = 5;\n}\nconst fn f(x: u64) u64 {\n    let mut a: [u64; 2] = [x, x];\n    set5(a);\n    return a[0];\n}\nlemma kept(x: u64) ensures f(x) == x {}\nfn main() i32 { return f(1) as i32; }\n",
+        "cannot prove this 'ensures' clause",
+    );
+    b.add(
+        "a lemma over a function that writes through a raw pointer of a `[]mut` argument",
+        "const fn set5(d: []mut u64) {\n    unsafe d.ptr[0] = 5;\n}\nconst fn f(x: u64) u64 {\n    let mut a: [u64; 2] = [x, x];\n    set5(a);\n    return a[0];\n}\nlemma kept(x: u64) ensures f(x) == x {}\nfn main() i32 { return f(1) as i32; }\n",
+        "cannot prove this 'ensures' clause",
+    );
+    b.add(
+        "an ensures over an array field lent as a `[]mut`",
+        "fn setw(d: []mut u64) {\n    d[0] = 5;\n}\nstruct S { w: [u64; 2] }\nfn f(s: &mut S) ensures s.w[0] == old(s.w[0]) {\n    setw(s.w);\n}\nfn main() i32 {\n    let mut s = S { w: [0, 0] };\n    f(&mut s);\n    return s.w[0] as i32;\n}\n",
+        "cannot prove this 'ensures' clause",
+    );
+    b.add(
+        "an array read after two writes through one view",
+        "fn inc(s: []mut u64) requires s.len() == 2 && s[0] < 100 ensures s[0] == old(s[0]) + 1 && s[1] == old(s[1]) {\n    s[0] = s[0] + 1;\n}\nfn f() u64 ensures |r| r == 1 {\n    let mut a: [u64; 2] = [0, 0];\n    let s: []mut u64 = a;\n    inc(s);\n    inc(s);\n    return a[0];\n}\nfn main() i32 { return f() as i32; }\n",
+        "cannot prove this 'ensures' clause",
+    );
+    b.add(
+        "a false law over exact integers of fixed-width values",
+        "lemma mid(a: u64, b: u64) ensures ((a & b) + ((a ^ b) >> 1)) as int == (a as int + b as int + 1) / 2 {}\nfn main() i32 { return 0; }\n",
+        "cannot prove this 'ensures' clause",
+    );
+    b.add(
+        "an ensures over a local array lent as a `[]mut`",
+        "fn setw(d: []mut u64) {\n    d[0] = 5;\n}\nfn h(x: u64) u64 ensures |r| r == x {\n    let mut a: [u64; 2] = [x, x];\n    setw(a);\n    return a[0];\n}\nfn main() i32 { return h(1) as i32; }\n",
         "cannot prove this 'ensures' clause",
     );
     b.add(
@@ -431,6 +588,138 @@ fn unproved_contracts_are_errors() {
         "fn add_carry(a: u64, b: u64, c: *mut u64) u64\n    requires c != null\n    ensures |r| (unsafe *c) as int * 18446744073709551616 + r as int == a as int + b as int\n{\n    let s = a.wrapping_add(b);\n    unsafe *c = (a < b) as u64;\n    return s;\n}\nfn main() i32 { return 0; }\n",
         "cannot prove this 'ensures' clause",
     );
+    b.add(
+        "an invariant that reads memory through a raw pointer",
+        "struct T\n    invariant unsafe *self.p == 7\n{\n    p: *mut u64,\n}\nfn main() i32 { return 0; }\n",
+        "cannot prove that this read of an invariant lies inside a block it holds",
+    );
+    b.add(
+        "an invariant that reads memory through a raw pointer in a spec function",
+        "spec fn at(p: *mut u64) u64 {\n    return unsafe *p;\n}\nstruct T\n    invariant at(self.p) == 7\n{\n    p: *mut u64,\n}\nfn main() i32 { return 0; }\n",
+        "cannot prove that this read of an invariant lies inside a block it holds",
+    );
+    b.add(
+        "a write through a shared borrow into a block its invariant reads",
+        "struct T\n    invariant self.p != null && Global::owns(self.p as *mut void, 8, 8) && unsafe *self.p == 7\n{\n    p: *mut u64,\n}\nfn f(t: &T) {\n    let q = t.p;\n    unsafe *q = 5;\n}\nfn main() i32 { return 0; }\n",
+        "cannot prove that this write lies outside the blocks a shared parameter lends",
+    );
+    b.add(
+        "a write through a mutable borrow that breaks an invariant that reads memory",
+        "struct T\n    invariant self.p != null && Global::owns(self.p as *mut void, 8, 8) && unsafe *self.p == 7\n{\n    p: *mut u64,\n}\nfn f(t: &mut T) {\n    let q = t.p;\n    unsafe *q = 5;\n}\nfn main() i32 { return 0; }\n",
+        "cannot prove the invariant of 'T' at this return",
+    );
+    b.add(
+        "a writing callee given a pointer into a block a shared borrow lends",
+        "struct T\n    invariant self.p != null && Global::owns(self.p as *mut void, 8, 8) && unsafe *self.p == 7\n{\n    p: *mut u64,\n}\nfn w(q: *mut u64)\n    requires q != null\n{\n    unsafe *q = 5;\n}\nfn f(t: &T) {\n    w(t.p);\n}\nfn main() i32 { return 0; }\n",
+        "cannot prove that this call gets no pointer into the blocks a shared parameter lends",
+    );
+    b.add(
+        "a mutable borrow into a block a shared borrow lends",
+        "struct T\n    invariant self.p != null && Global::owns(self.p as *mut void, 8, 8) && unsafe *self.p == 7\n{\n    p: *mut u64,\n}\nfn set(r: &mut u64) {\n    *r = 5;\n}\nfn f(t: &T) {\n    set(&mut unsafe *t.p);\n}\nfn main() i32 { return 0; }\n",
+        "cannot prove that this mutable borrow lies outside the blocks a shared parameter lends",
+    );
+    b.add(
+        "an ensures clause of several results that does not hold",
+        "fn f(x: u32) (u32, u32) requires x < 9 ensures |r| r.1 == x { return x, x + 1; }\nfn main() i32 { let (a, _) = f(1); return a as i32; }\n",
+        "cannot prove this 'ensures' clause",
+    );
+    b.add(
+        "a quantified claim whose indexes may name one block",
+        "import std::spec::seq as *;\nstruct S\n    invariant forall i in 0..self.ns.len() { Global::owns(self.ns[i] as *mut void, 16, 8) }\n{\n    ghost ns: Seq<*mut u64>,\n}\nfn main() i32 { return 0; }\n",
+        "cannot prove that two instances of this invariant's quantifier hold distinct blocks",
+    );
+    b.add(
+        "a copy past the end of a member array",
+        "extern \"C\" {\n    fn memmove(dst: *mut void, src: *const void, n: usize) *mut void;\n}\nstruct N {\n    keys: [u32; 4],\n}\nfn f(n: *mut N)\n    requires n != null\n{\n    let p = &mut unsafe (*n).keys[0] as *mut u32;\n    unsafe memmove(p + 2, p, 12);\n}\nfn main() i32 { return 0; }\n",
+        "cannot prove that the bytes of this copy are inside the block or the array they are in",
+    );
+    b.add(
+        "a member array element claimed kept past a copy over it",
+        "extern \"C\" {\n    fn memmove(dst: *mut void, src: *const void, n: usize) *mut void;\n}\nstruct N {\n    keys: [u32; 4],\n}\nfn f(n: *mut N, k: u32)\n    requires n != null && (unsafe (*n).keys[1]) == k\n    ensures (unsafe (*n).keys[1]) == k\n{\n    let p = &mut unsafe (*n).keys[0] as *mut u32;\n    unsafe memmove(p + 1, p, 4);\n}\nfn main() i32 { return 0; }\n",
+        "cannot prove this 'ensures' clause",
+    );
+    b.add(
+        "a ghost field read outside ghost code",
+        "struct C {\n    n: u32,\n    ghost k: int,\n}\nfn f(c: &C) bool {\n    return c.k == 0;\n}\nfn main() i32 { return 0; }\n",
+        "a ghost field can only be read or written by ghost code",
+    );
+    b.add(
+        "a ghost field in an enum's variant",
+        "enum E {\n    A { ghost k: int },\n}\nfn main() i32 { return 0; }\n",
+        "a ghost field belongs to a struct",
+    );
+    b.add(
+        "a ghost statement that writes a field that is not ghost",
+        "struct C {\n    n: u32,\n    ghost k: int,\n}\nfn f(c: &mut C) {\n    ghost c.n = 1;\n}\nfn main() i32 { return 0; }\n",
+        "a 'ghost' assignment writes only a ghost variable",
+    );
+    b.add(
+        "a false claim of a ghost field",
+        "struct C {\n    n: u32,\n    ghost k: int,\n}\nfn f(c: &mut C)\n    ensures c.k == 2\n{\n    ghost c.k = 1;\n}\nfn main() i32 { return 0; }\n",
+        "cannot prove this 'ensures' clause",
+    );
+    b.add(
+        "a header write claimed as an edge of the struct that holds the header",
+        "struct L {\n    len: usize,\n}\nstruct I {\n    @ordered\n    data: L,\n    edges: [usize; 4],\n}\nfn f(n: *mut L)\n    requires n != null\n{\n    let i = n as *mut I;\n    unsafe (*n).len = 3;\n    assert unsafe (*i).edges[0] == 3 by {};\n}\nfn main() i32 { return 0; }\n",
+        "cannot prove this 'assert'",
+    );
+    b.add(
+        "a header kept in a struct whose first member is not ordered",
+        "struct L {\n    len: usize,\n}\nstruct J {\n    data: L,\n    edges: [usize; 4],\n}\nfn f(n: *mut L)\n    requires n != null\n{\n    let j = n as *mut J;\n    unsafe (*j).edges[1] = 9;\n    unsafe (*n).len = 3;\n    assert unsafe (*j).edges[1] == 9 by {};\n}\nfn main() i32 { return 0; }\n",
+        "cannot prove this 'assert'",
+    );
+    b.add(
+        "a value kept at another pointer with no block facts",
+        "struct S {\n    x: u32,\n}\nfn f(p: *mut S, q: *mut S)\n    requires p != null && q != null && p != q\n{\n    unsafe (*p).x = 5;\n    unsafe (*q).x = 6;\n    assert unsafe (*p).x == 5 by {};\n}\nfn main() i32 { return 0; }\n",
+        "cannot prove this 'assert'",
+    );
+    // A claim over memory was carried to a later ownership version across a write of that memory.
+    b.add(
+        "a claim over memory after a write and an allocation",
+        "pub struct S {\n    x: u32,\n}\npub spec fn val_ok(p: *mut S) bool {\n    return Global::owns(p, sizeof(S), alignof(S)) && unsafe (*p).x == 1;\n}\npub fn f(p: *mut S, a: &mut Global)\n    requires val_ok(p)\n{\n    unsafe (*p).x = 2;\n    let q = unsafe a.alloc(8, 8);\n    if q != null {\n        assert val_ok(p) by {};\n        unsafe a.dealloc(q, 8, 8);\n    }\n}\nfn main() i32 {\n    return 6;\n}\n",
+        "cannot prove this 'assert'",
+    );
+    // A lemma that restates quantified claims may not name one block from every instance.
+    b.add(
+        "quantified claims that all name the first block",
+        "import std::spec::seq as *;\npub struct M {\n    ghost ns: Seq<*mut u64>,\n    ghost hs: Seq<int>,\n}\npub spec fn held(m: &M, i: int) bool {\n    return 0 <= i && i < m.ns.len() && i < m.hs.len() && Global::owns(m.ns[i], if m.hs[i] == 0 { 8 } else { 16 }, 8);\n}\npub spec fn held0(m: &M, i: int) bool {\n    return 0 < m.ns.len() && 0 < m.hs.len() && Global::owns(m.ns[0], if m.hs[0] == 0 { 8 } else { 16 }, 8);\n}\n// Every instance claims the first block: one block, many holders.\npub lemma dup(m: &M)\n    requires m.ns.len() > 1\n    requires forall i in 0..m.ns.len() { held(m, i) }\n    ensures forall i in 0..m.ns.len() { held0(m, i) }\n{\n    assert held(m, 0) by {};\n}\nfn main() i32 {\n    return 6;\n}\n",
+        "cannot prove that the blocks this return gives are distinct",
+    );
+    b.add(
+        "a value kept in blocks too small for it",
+        "struct S {\n    x: u32,\n    y: u32,\n}\nfn f(p: *mut S, q: *mut S)\n    requires p != q && Global::owns(p as *mut void, 4, 4) && Global::owns(q as *mut void, 4, 4)\n    ensures Global::owns(p as *mut void, 4, 4) && Global::owns(q as *mut void, 4, 4)\n{\n    unsafe (*p).x = 5;\n    unsafe (*q).x = 6;\n    assert unsafe (*p).x == 5 by {};\n}\nfn main() i32 { return 0; }\n",
+        "cannot prove this 'assert'",
+    );
+    b.add(
+        "a value kept in a block freed before the write",
+        "struct S {\n    x: u32,\n    y: u32,\n}\nfn f(g: &mut Global, p: *mut S, q: *mut S)\n    requires p != q && Global::owns(p as *mut void, 8, 4) && Global::owns(q as *mut void, 8, 4)\n    ensures Global::owns(q as *mut void, 8, 4)\n{\n    unsafe (*p).x = 5;\n    unsafe g.dealloc(p as *mut void, 8, 4);\n    unsafe (*q).x = 6;\n    assert unsafe (*p).x == 5 by {};\n}\nfn main() i32 { return 0; }\n",
+        "cannot prove this 'assert'",
+    );
+    b.add(
+        "a header kept past a callee's write of it through the struct that holds it",
+        "struct L {\n    len: u16,\n}\nstruct I {\n    @ordered\n    data: L,\n    edges: [usize; 4],\n}\nfn put_head(n: *mut L)\n    requires n != null\n{\n    let i = n as *mut I;\n    unsafe (*i).data.len = 9;\n}\nfn f(n: *mut L)\n    requires n != null\n{\n    unsafe (*n).len = 2;\n    put_head(n);\n    assert unsafe (*n).len == 2 by {};\n}\nfn main() i32 { return 0; }\n",
+        "cannot prove this 'assert'",
+    );
+    b.add(
+        "a member kept past a callee's write through a cast to another struct",
+        "struct A {\n    x: u64,\n    y: u64,\n}\nstruct B {\n    a: u32,\n    b: u32,\n    c: u64,\n}\nfn put(p: *mut A)\n    requires p != null\n{\n    let q = p as *mut B;\n    unsafe (*q).b = 5;\n}\nfn kept(p: *mut A)\n    requires p != null\n{\n    unsafe (*p).x = 1;\n    put(p);\n    assert unsafe (*p).x == 1 by {};\n}\nfn main() i32 { return 0; }\n",
+        "cannot prove this 'assert'",
+    );
+    b.add(
+        "a word read at another slot of an array of one-member structs",
+        "struct E {\n    bits: usize,\n}\nstruct H {\n    e: [E; 4],\n}\nfn f(p: *mut H)\n    requires p != null\n{\n    unsafe (*p).e[2].bits = 7;\n    let w = (&mut unsafe (*p).e[0]) as *mut E as *mut usize;\n    assert unsafe w[1] == 7 by {};\n}\nfn main() i32 { return 0; }\n",
+        "cannot prove this 'assert'",
+    );
+    b.add(
+        "one address read as two instances whose bytes depend on the type argument",
+        "struct W<T> {\n    v: T,\n}\nfn f(p: *mut W<u64>)\n    requires p != null\n{\n    let q = p as *mut W<u32>;\n    unsafe (*p).v = 7;\n    assert unsafe (*q).v == 7 by {};\n}\nfn main() i32 { return 0; }\n",
+        "cannot prove this 'assert'",
+    );
+    b.add(
+        "one address read as two struct types",
+        "struct L {\n    len: usize,\n    keys: [usize; 3],\n}\nstruct I {\n    @ordered\n    data: L,\n    edges: [usize; 4],\n}\nfn pun(n: *mut L)\n    requires n != null\n{\n    let i = n as *mut I;\n    assert unsafe (*n).keys[1] == unsafe (*i).edges[1] by {};\n}\nfn main() i32 { return 0; }\n",
+        "cannot prove this 'assert'",
+    );
     // A false claim of the portable 64 by 64 bit product: its facts prove it false within a few steps, not
     // the step budget.
     b.add(
@@ -516,6 +805,11 @@ fn main() i32 {
         "cannot prove this 'ensures' clause",
     );
     b.add(
+        "a quantified block claim past the free of one of its blocks",
+        "import std::spec::seq as *;\nstruct N {\n    v: u64,\n}\nstruct H {\n    ghost ps: Seq<*mut N>,\n}\nfn bad(h: &mut H, a: *mut N)\n    requires h.ps.len() == 1 && a == h.ps[0]\n    requires forall i in 0..h.ps.len() { Global::owns(h.ps[i] as *mut void, 8, 8) }\n    panics if true\n{\n    let mut g = Global {};\n    unsafe g.dealloc(a as *mut void, 8, 8);\n    assert forall i in 0..h.ps.len() { Global::owns(h.ps[i] as *mut void, 8, 8) } by {};\n}\nfn main() i32 { return 0; }\n",
+        "cannot prove this 'assert'",
+    );
+    b.add(
         "a const fn over constants that panics there",
         "const fn bad(x: u32) u32 {\n    if x == 0 {\n        panic(\"zero\");\n    }\n    return 1;\n}\nfn g() u32 requires bad(0) == 2 ensures |r| r == 0 {\n    return 1;\n}\nfn main() i32 { return 0; }\n",
         "cannot prove this 'ensures' clause",
@@ -531,11 +825,29 @@ fn main() i32 {
         "static mut COUNTER: u32 = 0;\nfn current() u32 ensures |r| r == 0 { return unsafe COUNTER; }\nfn main() i32 { return current() as i32; }\n",
         "cannot prove this 'ensures' clause",
     );
-    // A `const fn` that reads through a raw pointer is no function of its arguments.
+    // A `const fn` that reads through a raw pointer is a function of its arguments and the memory: a write
+    // between two calls over the same values changes it.
     b.add(
         "two reads through a raw pointer by a const fn across a write",
         "struct W { p: *mut u32 }\nconst fn rd(w: &W) u32 { return unsafe *w.p; }\nfn same(w: W) bool ensures |r| r {\n    let a = rd(&w);\n    unsafe *w.p = 7;\n    return a == rd(&w);\n}\nfn main() i32 { let mut v: u32 = 1; return same(W { p: &mut v as *mut u32 }) as i32; }\n",
         "cannot prove this 'ensures' clause",
+    );
+    // A free keeps no value of the block it takes, nor a block the facts do not set apart from it.
+    b.add(
+        "a value across a free of its block where a weaker antecedent holds",
+        "struct S { x: u32 }\nspec fn val(p: *mut S) u32 { return unsafe (*p).x; }\nfn set(p: *mut S, v: u32) requires Global::owns(p, 8, 4) ensures val(p) == v && Global::owns(p, 8, 4) { unsafe (*p).x = v; }\nfn f(g: &mut Global, p: *mut S, r: *mut S, x: u32)\n    requires x > 1 ==> p != r && Global::owns(p, 8, 4)\n    requires x <= 1 ==> p == r\n    requires Global::owns(r, 8, 4)\n    ensures x > 0 ==> val(p) == 3\n{\n    if x > 1 {\n        set(p, 3);\n    } else {\n        set(r, 3);\n    }\n    unsafe g.dealloc(r, 8, 4);\n}\nfn main() i32 { return 0; }\n",
+        "cannot prove this 'ensures' clause",
+    );
+    b.add(
+        "the other blocks of a sequence held across a free with no distinctness",
+        "import std::spec::seq as *;\nstruct S { x: u32 }\nstruct H { ghost ps: Seq<*mut S> }\nfn f(g: &mut Global, h: &H, k: usize, r: *mut S)\n    requires (k as int) < h.ps.len() && h.ps[k as int] == r\n    requires forall i in 0..h.ps.len() { Global::owns(h.ps[i], 8, 4) }\n    ensures forall i in 0..h.ps.len() { i == k as int || Global::owns(h.ps[i], 8, 4) }\n{\n    unsafe g.dealloc(r, 8, 4);\n}\nfn main() i32 { return 0; }\n",
+        "cannot prove this 'ensures' clause",
+    );
+    // A loop's step proves its invariant's `forall` at the new top element, here false at 3.
+    b.add(
+        "an invariant's forall false at the step's new element",
+        "import std::spec::seq as *;\nspec fn ok(s: Seq<int>, q: int) bool { return 0 <= q && q < s.len() && s[q] >= 0; }\nlemma all_ok(s: Seq<int>)\n    requires forall q in 0..s.len() { q == 3 || s[q] >= 0 }\n    ensures forall q in 0..s.len() { ok(s, q) }\n{\n    let n = s.len();\n    let mut i: int = 0;\n    while i < n\n        invariant 0 <= i && i <= n && forall q in 0..i { ok(s, q) }\n        decreases n - i\n    {\n        i += 1;\n    }\n}\nfn main() i32 { return 0; }\n",
+        "cannot prove that this 'invariant' holds after an iteration",
     );
     b.add(
         "an unproved ensures that @trusted would accept",
@@ -641,6 +953,16 @@ fn unproved_ghost_code_is_an_error() {
     b.add(
         "a division by 2.0 as a product by 0.25",
         "lemma l(v: f64) ensures v != v || (v / 2.0).to_bits() == (v * 0.25).to_bits() {}\n",
+        "cannot prove this 'ensures' clause",
+    );
+    b.add(
+        "inserts at two keys that may be one, swapped",
+        "import std::spec::dict as *;\nlemma l(d: Dict<u32, u64>, k: u32, j: u32, v: u64, w: u64) ensures d.insert(k, v).insert(j, w) == d.insert(j, w).insert(k, v) {}\n",
+        "cannot prove this 'ensures' clause",
+    );
+    b.add(
+        "an insert then a remove of a key the dict had",
+        "import std::spec::dict as *;\nlemma l(d: Dict<u32, u64>, k: u32, v: u64) ensures d.insert(k, v).remove(k) == d {}\n",
         "cannot prove this 'ensures' clause",
     );
     b.add(
@@ -786,6 +1108,33 @@ fn spec_syntax_is_checked() {
         "'g' is a ghost variable: only ghost code can read or write it",
     );
     h::expect_err_msg(
+        "a ghost variable passed to a method that is no lemma",
+        "struct S {\n    v: u32,\n}\nextend S {\n    fn take(self: &S, x: u32) u32 { return x + self.v; }\n    fn f(self: &S) u32 {\n        ghost let h: u32 = 3;\n        return self.take(h);\n    }\n}\nfn main() i32 { return 0; }\n",
+        "'h' is a ghost variable: only ghost code can read or write it",
+    );
+    h::expect_err_msg(
+        "a specification type in an argument of a method that is no lemma",
+        "struct S {\n    v: u32,\n}\nextend S {\n    fn take(self: &S, x: u32) u32 { return x + self.v; }\n    fn f(self: &S) u32 { return self.take((3 as int) as u32); }\n}\nfn main() i32 { return 0; }\n",
+        "'int' is a specification type: only ghost code can name it",
+    );
+    h::expect_ok(
+        "a lemma method called with ghost arguments, as a method and through its type",
+        "struct S {\n    v: u32,\n}\nextend S {\n    lemma pos(self: &S, x: int)\n        requires x > 0\n        ensures x >= 1\n    {\n    }\n    spec fn big(self: &S) int { return self.v as int + 1; }\n    fn f(self: &S) {\n        ghost let g: int = 3;\n        self.pos(g);\n        S::pos(self, g);\n        self.pos(self.big());\n        self.pos(g as int + 1);\n    }\n}\nfn main() i32 { return 0; }\n",
+    );
+    h::expect_ok(
+        "a lemma called with ghost type arguments",
+        "lemma same<T>(x: T)\n    ensures x == x\n{\n}\nfn f() {\n    ghost let g: int = 3;\n    same::<int>(g);\n}\nfn main() i32 { return 0; }\n",
+    );
+    h::expect_ok(
+        "a lemma method called on a ghost field",
+        "struct M {\n    ghost xs: int,\n}\nextend M {\n    lemma ok(self: &M, k: int)\n        requires k > 0\n        ensures k >= 1\n    {\n    }\n}\nstruct S {\n    v: u32,\n    ghost m: M,\n}\nextend S {\n    fn f(self: &S) {\n        ghost let g: int = 2;\n        self.m.ok(g);\n    }\n}\nfn main() i32 { return 0; }\n",
+    );
+    h::expect_err_msg(
+        "a method that is no lemma called on a ghost field",
+        "struct M {\n    ghost xs: int,\n}\nextend M {\n    fn run(self: &M) u32 { return 1; }\n}\nstruct S {\n    v: u32,\n    ghost m: M,\n}\nextend S {\n    fn f(self: &S) u32 { return self.m.run(); }\n}\nfn main() i32 { return 0; }\n",
+        "a ghost field can only be read or written by ghost code",
+    );
+    h::expect_err_msg(
         "a ghost assignment to a variable a build runs",
         "fn f() u32 {\n    let mut z: u32 = 0;\n    ghost z = 1;\n    return z;\n}\nfn main() i32 { return 0; }\n",
         "a 'ghost' assignment writes only a ghost variable ('ghost let')",
@@ -814,10 +1163,223 @@ fn spec_syntax_is_checked() {
 
 // Heap ownership the proofs do not give: a free with a unit that may not be the last, a second claim of a
 // lent unit, a handoff or a free of a block the body does not hold, a fresh block's bytes read as a block, a
-// free of a record still on its chain, and a static whose invariant is referenced or broken.
+// free of a record still on its chain, a static whose invariant is referenced or broken, a block a call
+// took, a field write through a kept pointer, and an overwrite with a value that holds another's block.
 @test
 fn unproved_heap_ownership_is_an_error() {
     let mut b = cli::Batch::new("", "fn main() i32 {\n    return 0;\n}\n");
+    b.add_at(
+        "an overwrite with a value that holds another value's block",
+        M"(struct B
+    invariant self.p != null && Global::owns(self.p as *mut void, 8, 8)
+{
+    p: *mut u64,
+}
+fn tick(n: u32) u32 {
+    return n + 1;
+}
+extend B as Free {
+    fn free(self: &mut B) {
+        let mut g = Global {};
+        unsafe g.dealloc(self.p as *mut void, 8, 8);
+        let _ = tick(4000000000);
+    }
+}
+fn make() B {
+    let mut g = Global {};
+    let q = unsafe g.alloc(8, 8) as *mut u64;
+    if q == null {
+        panic("out of memory");
+    }
+    return B { p: q };
+}
+fn share(x: &mut B, y: &mut B) {
+    let t = B { p: y.p };
+    *x = t;
+}
+)",
+        "cannot prove that the values left where this drop may panic hold distinct blocks",
+        "26:5",
+    );
+    const CELL_HDR: str = M"(import std::mem::cell as *;
+fn bump(c: &Cell<u64>) bool {
+    c.set(9);
+    return true;
+}
+fn id(c: &Cell<u64>) &Cell<u64> {
+    return c;
+}
+)";
+    b.add_at(
+        "a cell a callee given an ended borrow wrote",
+        format(
+            "{}fn h1() {{\n    let c = Cell::<u64>::new(1);\n    let _ = bump(&c);\n    assert c.get() == 1 by {{}};\n}}\n",
+            CELL_HDR,
+        ).as_str(),
+        "cannot prove this 'assert'",
+        "12:5",
+    );
+    b.add_at(
+        "a cell written through the reference a call returned",
+        format(
+            "{}fn h2() {{\n    let c = Cell::<u64>::new(1);\n    id(&c).set(9);\n    assert c.get() == 1 by {{}};\n}}\n",
+            CELL_HDR,
+        ).as_str(),
+        "cannot prove this 'assert'",
+        "12:5",
+    );
+    b.add_at(
+        "a cell written through a named reference",
+        format(
+            "{}fn h3() {{\n    let c = Cell::<u64>::new(1);\n    let r = id(&c);\n    r.set(9);\n    assert c.get() == 1 by {{}};\n}}\n",
+            CELL_HDR,
+        ).as_str(),
+        "cannot prove this 'assert'",
+        "13:5",
+    );
+    b.add_at(
+        "a cell written through a reference that lives across another call",
+        format(
+            "{}fn h4() {{\n    let c = Cell::<u64>::new(1);\n    let r = id(&c);\n    let _ = bump(&c);\n    r.set(9);\n    assert c.get() == 1 by {{}};\n}}\n",
+            CELL_HDR,
+        ).as_str(),
+        "cannot prove this 'assert'",
+        "14:5",
+    );
+    b.add_at(
+        "a closure that captured a pointer into a block an invariant reads",
+        M"(struct T
+    invariant self.p != null && Global::owns(self.p as *mut void, 8, 8) && unsafe *self.p == 7
+{
+    p: *mut u64,
+}
+fn f(t: &mut T) {
+    let p = t.p;
+    let h = || {
+        unsafe *p = 5;
+    };
+    h();
+}
+)",
+        "cannot prove the invariant of 'T' at this return",
+        "6:1",
+    );
+    b.add_at(
+        "a pointer copied out of a value, then given to a callee that writes it",
+        M"(struct T
+    invariant self.p != null && Global::owns(self.p as *mut void, 8, 8) && unsafe *self.p == 7
+{
+    p: *mut u64,
+}
+fn put(p: *mut u64) {
+    unsafe *p = 5;
+}
+fn f(a: &mut T, b: &mut T) {
+    let q = a.p;
+    let r = q;
+    put(r);
+}
+)",
+        "cannot prove the invariant of 'T' at this return",
+        "9:1",
+    );
+    b.add_at(
+        "a pointer stored in another value, then given to a callee that writes it",
+        M"(struct T
+    invariant self.p != null && Global::owns(self.p as *mut void, 8, 8) && unsafe *self.p == 7
+{
+    p: *mut u64,
+}
+struct H {
+    q: *mut u64,
+}
+fn put(h: &mut H) {
+    unsafe *h.q = 5;
+}
+fn f(a: &mut T, b: &mut T) {
+    let mut h = H { q: b.p };
+    h.q = a.p;
+    put(&mut h);
+    unsafe *b.p = 7;
+}
+)",
+        "cannot prove the invariant of 'T' at this return",
+        "12:1",
+    );
+    b.add_at(
+        "a callee given a mutable borrow into a block an invariant reads",
+        M"(struct T
+    invariant self.p != null && Global::owns(self.p as *mut void, 8, 8) && unsafe *self.p == 7
+{
+    p: *mut u64,
+}
+fn set(x: &mut u64) {
+    *x = 5;
+}
+fn f(t: &mut T) {
+    set(&mut unsafe *t.p);
+}
+)",
+        "cannot prove the invariant of 'T' at this return",
+        "9:1",
+    );
+    b.add_at(
+        "a closure given a mutable borrow into a block an invariant reads",
+        M"(struct T
+    invariant self.p != null && Global::owns(self.p as *mut void, 8, 8) && unsafe *self.p == 7
+{
+    p: *mut u64,
+}
+fn g<F: fn(&mut u64)>(t: &mut T, h: F) u64 {
+    h(&mut unsafe *t.p);
+    let x = unsafe *t.p;
+    assert x == 7 by {};
+    return x;
+}
+)",
+        "cannot prove this 'assert'",
+        "9:5",
+    );
+    b.add_at(
+        "a closure given a mutable borrow into the block a fact reads",
+        M"(struct O {
+    x: u64,
+}
+spec fn xa(p: *mut O) u64 {
+    return unsafe (*p).x;
+}
+fn g<F: fn(&mut u64)>(a: *mut O, b: *mut O, h: F)
+    requires a != b && Global::owns(a as *mut void, 8, 8) && Global::owns(b as *mut void, 8, 8)
+{
+    ghost let v = xa(a);
+    h(&mut unsafe (*a).x);
+    assert xa(a) == v by {};
+}
+)",
+        "cannot prove this 'assert'",
+        "12:5",
+    );
+    b.add_at(
+        "a recursive writer given a pointer into a shared parameter's block",
+        M"(struct T
+    invariant self.p != null && Global::owns(self.p as *mut void, 8, 8) && unsafe *self.p == 7
+{
+    p: *mut u64,
+}
+fn put(p: *mut u64, n: u32) {
+    if n == 0 {
+        return;
+    }
+    unsafe *p = n as u64;
+    put(p, n - 1);
+}
+fn f(t: &T) {
+    put(t.p, 3);
+}
+)",
+        "cannot prove that this call gets no pointer into the blocks a shared parameter lends",
+        "14:5",
+    );
     b.add_at(
         "a free with a unit that may not be the last",
         M"(struct C
@@ -1232,6 +1794,52 @@ fn run() i32 {
         "cannot prove that this 'invariant' holds after an iteration",
         "27:19",
     );
+    // A call takes the block its `requires` claims, though the caller's own `requires` states it held.
+    b.add_at(
+        "a block a call took",
+        M"(fn take(p: *mut u64)
+    requires Global::owns(p as *mut void, 8, 8)
+    panics if false
+{
+}
+
+fn keep(p: *mut u64)
+    requires Global::owns(p as *mut void, 8, 8)
+    ensures Global::owns(p as *mut void, 8, 8)
+    panics if false
+{
+    take(p);
+})",
+        "cannot prove this 'ensures' clause",
+        "9:13",
+    );
+    // A write to a field reaches a pointer a call gave to that field.
+    b.add_at(
+        "a field write through a kept pointer",
+        M"(struct Pr {
+    n: u64,
+    k: u64,
+}
+
+fn keep(r: &mut u64) *mut u64
+    ensures |q| q == r as *mut u64
+    panics if false
+{
+    return r as *mut u64;
+}
+
+fn g(m: &mut Pr) u64
+    ensures |r| r == 7
+    panics if false
+{
+    let q = keep(&mut m.n);
+    unsafe *q = 7;
+    m.n = 8;
+    return unsafe *q;
+})",
+        "cannot prove this 'ensures' clause",
+        "14:17",
+    );
     h::expect_build_errs(b);
 }
 
@@ -1315,6 +1923,154 @@ fn unproved_spec_syntax_is_an_error() {
 }
 
 fn proved_contracts(b: &mut h::ExitBatch) {
+    // Orders: a derived struct order its own `cmp` decides, an enum's law through `if let` on its second
+    // variant, a generic comparison after a law, and the orders of `str` and of a tuple.
+    // A spec function whose type parameters have no bounds reads no memory through them: its value at a moved
+    // parameter holds after a call that may write memory.
+    b.add(
+        "an unbounded spec function across a move",
+        M"(import std::spec::seq as *;
+
+@opaque
+spec fn first_is<K>(a: Seq<K>, k: K) bool {
+    return a.len() == 1 && a[0] == k;
+}
+
+fn consume<K>(k: K) {}
+
+fn keep<K>(key: K, s: Seq<K>)
+    requires first_is::<K>(s, key)
+    ensures first_is::<K>(s, key)
+{
+    consume::<K>(key);
+}
+
+fn main() i32 {
+    return 0;
+}
+)",
+        0,
+    );
+    // Tuples of type parameters' values are equal where their members are.
+    b.add(
+        "tuples equal by members",
+        M"(import std::spec::seq as *;
+
+lemma same<K, V>(a: Seq<K>, b: Seq<V>, s: Seq<(K, V)>, t: Seq<(K, V)>)
+    requires a.len() == 2 && b.len() == 2 && s.len() == 2 && t.len() == 2
+    requires forall j in 0..s.len() { s[j] == (a[j], b[j]) && t[j] == (a[j], b[j]) }
+    ensures forall j in 0..s.len() { s[j] == t[j] }
+{}
+
+lemma by_members<K, V>(x: (K, V), y: (K, V))
+    requires x.0 == y.0 && x.1 == y.1
+    ensures x == y
+{}
+
+fn main() i32 {
+    return 0;
+}
+)",
+        0,
+    );
+    // A comparison writes no memory: a block the body holds keeps its value across a generic `cmp`.
+    b.add(
+        "a block kept across a generic comparison",
+        M"(fn keep<T: Ord>(x: &T, z: &T, p: *mut u32)
+    requires Global::owns(p as *mut void, 4, 4) && unsafe *p == 5
+    ensures Global::owns(p as *mut void, 4, 4)
+{
+    let _c = x.cmp(z);
+    assert unsafe *p == 5 by {};
+}
+
+fn main() i32 {
+    return 0;
+}
+)",
+        0,
+    );
+    b.add(
+        "orders and their laws",
+        M"(struct P {
+    pub a: u8,
+    pub b: u8,
+}
+
+extend P as Eq {}
+
+extend P as Ord {
+    pub fn cmp(self: &P, other: &P) i32 {
+        if self.a != other.a {
+            return if self.a < other.a {
+                -1
+            } else {
+                1
+            };
+        }
+        return if self.b < other.b {
+            -1
+        } else if self.b > other.b {
+            1
+        } else {
+            0
+        };
+    }
+}
+
+enum R<T, E> {
+    A(T),
+    B(E),
+}
+
+spec fn r_less<T: Ord, E: Ord>(s: &R<T, E>, o: &R<T, E>) bool {
+    return switch s {
+        A(a) => switch o {
+            A(b) => T::less(a, b),
+            B(_) => true,
+        },
+        B(a) => switch o {
+            A(_) => false,
+            B(b) => E::less(a, b),
+        },
+    };
+}
+
+lemma r_irrefl<T: Ord, E: Ord>(a: &R<T, E>)
+    ensures !r_less(a, a)
+{
+    if let A(x) = a {
+        T::less_irrefl(x);
+    }
+    if let B(x) = a {
+        E::less_irrefl(x);
+    }
+}
+
+fn least<T: Ord>(x: &T, y: &T, z: &T) bool
+    requires T::less(x, y) && T::less(y, z)
+    ensures |r| r
+{
+    T::less_trans(x, y, z);
+    let c = x.cmp(z);
+    return c < 0;
+}
+
+fn main() i32 {
+    let p = P { a: 1, b: 2 };
+    let q = P { a: 1, b: 3 };
+    let r = P { a: 2, b: 0 };
+    if !least(&p, &q, &r) {
+        return 1;
+    }
+    let s = "ab";
+    let t = "abc";
+    let u = (1u8, 2i32, 3u64);
+    let v = (1u8, 2i32, 4u64);
+    return p.cmp(&q) + s.cmp(&t) + u.cmp(&v) + 3;
+})",
+        0,
+    );
     // An interface's spec function with a default body: a conformance that defines none takes it, with
     // its `Self` the conformance's type; one that defines it overrides it.
     b.add(
@@ -1362,6 +2118,36 @@ fn main(args: Vector<str>) i32 {
 }
 )",
         104,
+    );
+    // A function with contracts calls ones without: a `const fn` where its walk at the arguments returns
+    // (over constants, a size; under the caller's `requires`), and a body with no operation that may panic
+    // (a shift and a division by constants).
+    b.add(
+        "calls of functions without contracts that cannot panic there",
+        M"(struct Big {
+    a: [u64; 5],
+}
+const AL: usize = 64;
+const fn bytes() usize {
+    return (sizeof(Big) + AL - 1) / AL * AL;
+}
+const fn inc(x: u32) u32 {
+    return x + 1;
+}
+fn mix(x: u64) u64 {
+    return (x >> 3) / 5;
+}
+fn f(x: u32) u32
+    requires x < 10
+    ensures |r| r == x + 1
+{
+    return inc(x);
+}
+fn main() i32 {
+    return (bytes() as u64 + mix(40) + f(1) as u64) as i32;
+}
+)",
+        67,
     );
     // Ghost code reads a `const fn` that ends as its body: a law over the program's own functions, a
     // recursion under `decreases` by induction, an operation where it fits; a lemma call gives real code
@@ -1555,6 +2341,76 @@ fn main(args: Vector<str>) i32 {
 }
 )",
         7,
+    );
+    // A raw read through a slice's `ptr`, or a `str` made of it, is the slice's element where the index is
+    // below the lengths.
+    b.add(
+        "lemmas over raw reads of slices and strings",
+        M"(const fn first(s: []u8) u8 {
+    return unsafe s.ptr[0];
+}
+const fn ascii2(s: []u8) bool {
+    return (unsafe str::from_raw(s.ptr, 2)).is_valid_utf8();
+}
+lemma first_is_the_element(s: []u8)
+    requires s.len() >= 1
+    ensures first(s) == s[0]
+{}
+lemma two_ascii_bytes_are_utf8(s: []u8)
+    requires s.len() == 2 && s[0] < 0x80 && s[1] < 0x80
+    ensures ascii2(s)
+{}
+fn main(args: Vector<str>) i32 {
+    let b: [u8; 2] = [0x41, 0x42];
+    return first(b) as i32 - 0x40 + ascii2(b) as i32 + args.len() as i32 - 1;
+}
+)",
+        2,
+    );
+    // Ghost code assumes the `ensures` of a function whose loops have measures (its `decreases`), also
+    // through an interface at a type: the conformance's clauses.
+    b.add(
+        "lemmas over the clauses of measured loops through conformances",
+        M"(pub interface Sum: Copy {
+    fn sum_to(self: Self) Self;
+}
+spec fn tri(n: u32) int
+    decreases n
+{
+    if n == 0 {
+        return 0;
+    }
+    return tri(n - 1) + n as int;
+}
+extend u32 as Sum {
+    pub const fn sum_to(self: u32) u32
+        ensures |r| self > 1000 || r as int == tri(self)
+        decreases self
+    {
+        let mut s: u32 = 0;
+        let mut i: u32 = 0;
+        while i < self && i < 1000
+            invariant i <= self && i <= 1000 && s as int == tri(i) && s as int <= i as int * 1000
+            decreases self - i
+        {
+            i += 1;
+            s += i;
+        }
+        return s;
+    }
+}
+const fn total<T: Sum>(x: T) T {
+    return x.sum_to();
+}
+lemma total_is_tri(n: u32)
+    requires n <= 1000
+    ensures total(n) as int == tri(n)
+{}
+fn main(args: Vector<str>) i32 {
+    return total(args.len() as u32 + 2) as i32;
+}
+)",
+        6,
     );
     // `count_ones` is the sum of the bits, and a complement's count the width less the count; a remainder by
     // an unknown divisor has the dividend's sign and lies strictly inside the divisor's magnitude.
@@ -2341,6 +3197,24 @@ fn main() i32 {
 
 // Goals the arithmetic reads only as atoms, refuted by the bits of their terms (a SAT refutation).
 fn bit_proofs(b: &mut h::ExitBatch) {
+    // An `int` of fixed-width values has the bits of its exact value: a midpoint without overflow, and the
+    // quotient and remainder truncated toward zero.
+    b.add(
+        "exact integers of fixed-width values, proved by their bits",
+        M"(lemma mid(a: u64, b: u64)
+    ensures ((a & b) + ((a ^ b) >> 1)) as int == (a as int + b as int) / 2
+{}
+lemma truncated(a: i8, b: i8)
+    requires b != 0
+    ensures (a as int) / (b as int) * (b as int) + (a as int) % (b as int) == a as int
+    ensures (a as int) % (b as int) == 0 || ((a as int) % (b as int) < 0) == (a < 0)
+{}
+fn main(args: Vector<str>) i32 {
+    return args.len() as i32 - 1;
+}
+)",
+        0,
+    );
     b.add(
         "bit operations and shifts, proved by their bits",
         M"(fn xor_back(x: u32, y: u32) u32
@@ -2628,6 +3502,89 @@ fn main() i32 {
 )",
         9,
     );
+    // Two calls of a `const fn` that reads through a raw pointer, with no write between: one value.
+    b.add(
+        "two reads through a raw pointer by a const fn",
+        M"(struct W {
+    p: *mut u32,
+}
+const fn rd(w: &W) u32 {
+    return unsafe *w.p;
+}
+fn same(w: W) bool
+    ensures |r| r
+{
+    let a = rd(&w);
+    return a == rd(&w);
+}
+fn main() i32 {
+    let mut v: u32 = 1;
+    return same(W { p: &mut v as *mut u32 }) as i32 + 4;
+}
+)",
+        5,
+    );
+    // The values and blocks a free keeps: a call's value from the epoch a callee's `ensures` names it on an
+    // equal pointer, where the frame's condition needs a size's definition; the other blocks of a sequence
+    // held; a value where the goal's antecedent makes its block another.
+    b.add(
+        "the values and blocks a free keeps",
+        M"(import std::spec::seq as *;
+struct S {
+    x: u32,
+}
+struct H {
+    ghost ps: Seq<*mut S>,
+}
+spec fn sz(h: int) usize {
+    return if h == 0 {
+        4usize
+    } else {
+        8usize
+    };
+}
+spec fn val(p: *mut S) u32 {
+    return unsafe (*p).x;
+}
+fn set(p: *mut S, v: u32)
+    requires Global::owns(p, 8, 4)
+    ensures val(p) == v && Global::owns(p, 8, 4)
+{
+    unsafe (*p).x = v;
+}
+fn kept(g: &mut Global, h: &H, p: *mut S, r: *mut S)
+    requires h.ps.len() == 1 && h.ps[0] == p && p != r
+    requires Global::owns(p, sz(1), 4) && Global::owns(r, 8, 4)
+    ensures val(h.ps[0]) == 3
+{
+    set(p, 3);
+    unsafe g.dealloc(r, 8, 4);
+}
+fn others(g: &mut Global, h: &H, k: usize, r: *mut S)
+    requires (k as int) < h.ps.len() && h.ps[k as int] == r
+    requires forall i in 0..h.ps.len() { Global::owns(h.ps[i], 8, 4) }
+    requires forall i in 0..h.ps.len() { forall j in 0..h.ps.len() { i == j || h.ps[i] != h.ps[j] } }
+    ensures forall i in 0..h.ps.len() { i == k as int || Global::owns(h.ps[i], 8, 4) }
+{
+    unsafe g.dealloc(r, 8, 4);
+}
+fn cond(g: &mut Global, p: *mut S, r: *mut S, x: u32)
+    requires x > 0 ==> p != r && Global::owns(p, 8, 4)
+    requires x == 0 ==> p == r
+    requires Global::owns(r, 8, 4)
+    ensures x > 0 ==> val(p) == 3
+{
+    if x > 0 {
+        set(p, 3);
+    }
+    unsafe g.dealloc(r, 8, 4);
+}
+fn main() i32 {
+    return 6;
+}
+)",
+        6,
+    );
     // A signed range check as one unsigned comparison of wrapping differences: the quotients of the casts
     // are 0 or 1 (`wrap_facts`), so the linear facts prove it without a search over the bits.
     b.add(
@@ -2640,6 +3597,46 @@ fn main() i32 {
 }
 )",
         7,
+    );
+    // A value a clause equates with a variant literal has that variant: a pattern of another variant does
+    // not match it, and one of that variant reads the literal's payload.
+    b.add(
+        "the variant of a value equal to a variant literal",
+        M"(enum E {
+    A,
+    B(u64),
+}
+fn payload(e: E, x: u64) u64
+    requires e == E::B(x)
+    ensures |r| r == x
+{
+    if let E::B(y) = e {
+        return y;
+    }
+    assert false by {};
+    return 0;
+}
+fn other(e: E, x: u64)
+    requires e == E::B(x)
+{
+    if let E::A = e {
+        assert false by {};
+    }
+}
+fn either(e: E, x: u64)
+    requires e == E::A || e == E::B(x)
+{
+    if let E::B(y) = e {
+        assert y == x by {};
+    }
+}
+fn main() i32 {
+    other(E::B(3), 3);
+    either(E::A, 1);
+    return payload(E::B(8), 8) as i32;
+}
+)",
+        8,
     );
 }
 
@@ -2657,6 +3654,7 @@ fn exit_cases_02() {
     invariant_proofs(&mut b);
     allocator_proofs(&mut b);
     heap_proofs(&mut b);
+    prover_btree_proofs(&mut b);
     b.run();
 }
 
@@ -2914,8 +3912,304 @@ fn main() i32 {
 
 // Heap ownership the proofs give: counted units (`rc_share`), a handoff (`pre_of`), a chain of records
 // each holding the next, two arrays of one record from two allocations, writes through a pointer that
-// later reads see, and a static's invariant holding its block. Each run's leak check frees every block once.
+// later reads see, a static's invariant holding its block, a block kept across a call that borrows
+// another field, an overwrite whose old value's destructor may panic (the place then holds the new value),
+// and quantified claims of distinct holders where a panic may unwind. Each run's leak check frees every
+// block once.
 fn heap_proofs(b: &mut h::ExitBatch) {
+    b.add(
+        "an overwrite whose old value's destructor may panic",
+        M"(struct B
+    invariant self.p != null && Global::owns(self.p as *mut void, 8, 8)
+{
+    p: *mut u64,
+}
+fn tick(n: u32) u32 {
+    return n + 1;
+}
+extend B as Free {
+    fn free(self: &mut B) {
+        let mut g = Global {};
+        unsafe g.dealloc(self.p as *mut void, 8, 8);
+        let _ = tick(4000000000);
+    }
+}
+fn make() B {
+    let mut g = Global {};
+    let q = unsafe g.alloc(8, 8) as *mut u64;
+    if q == null {
+        panic("out of memory");
+    }
+    return B { p: q };
+}
+fn reset(x: &mut B) {
+    *x = make();
+}
+fn main() i32 {
+    let mut b = make();
+    reset(&mut b);
+    return 0;
+}
+)",
+        0,
+    );
+    b.add(
+        "the quantified claims of a call's result and of values a loop carries, where a drop may panic",
+        M"(import std::spec::seq as *;
+struct QN {
+    v: u64,
+    ghost gi: int,
+}
+struct QS
+    invariant forall i in 0..self.ns.len() { Global::owns(self.ns[i] as *mut void, 16, 8) && unsafe (*self.ns[i]).gi == i }
+{
+    n: u64,
+    ghost ns: Seq<*mut QN>,
+}
+fn tick(n: u32) u32 {
+    return n + 1;
+}
+extend QS as Free {
+    fn free(self: &mut QS) {
+        let _ = tick(9);
+    }
+}
+fn step(h: QS) QS {
+    let _ = tick(7);
+    return h;
+}
+fn make() QS {
+    let _ = tick(3);
+    let mut h = QS { n: 0 };
+    ghost h.ns = Seq::<*mut QN>::empty();
+    return h;
+}
+fn after_loop(t: &mut QS, a: QS, b: QS) {
+    let mut x = a;
+    let mut y = b;
+    let mut i: u32 = 0;
+    while i < 3 {
+        x = step(x);
+        y = step(y);
+        i += 1;
+    }
+    *t = make();
+}
+fn beside(t: &mut QS, a: QS) {
+    let x = a;
+    *t = make();
+}
+fn main() i32 {
+    return 0;
+}
+)",
+        0,
+    );
+    b.add(
+        "the reference a const fn returns on its one returning path",
+        M"(const fn key_of<K, V>(o: &Option<(K, V)>) &K
+    requires o.is_some()
+    panics if false
+{
+    if let Some(t) = o {
+        return &t._0;
+    }
+    panic("absent");
+}
+fn f<K: Ord, V>(pa: Option<(K, V)>, pb: Option<(K, V)>)
+    requires pa.is_some() && pb.is_some()
+{
+    let c = key_of::<K, V>(&pa).cmp(key_of::<K, V>(&pb));
+    if c == 0 {
+        if let Some(a) = &pa {
+            if let Some(b) = &pb {
+                assert K::equiv(&a.0, &b.0) by {};
+            }
+        }
+    }
+}
+fn main() i32 {
+    return 0;
+}
+)",
+        0,
+    );
+    b.add(
+        "a local's value across a later call once the borrows of it ended",
+        M"(struct D<K, V>
+    invariant self.p != null && Global::owns(self.p as *mut void, 8, 8)
+{
+    n: usize,
+    p: *mut u64,
+}
+extend<K, V> D<K, V> {
+    @trusted
+    fn next(self: &mut D<K, V>) Option<(K, V)>
+        ensures |r| old(self.n) == 0 || r.is_some()
+        panics if false
+    {
+        unsafe *self.p = 1;
+        return None;
+    }
+}
+const fn key_of<K, V>(o: &Option<(K, V)>) &K
+    requires o.is_some()
+    panics if false
+{
+    if let Some(t) = o {
+        return &t._0;
+    }
+    panic("absent");
+}
+fn look<K, V>(o: &Option<(K, V)>) bool {
+    return o.is_some();
+}
+fn d<K: Ord, V>(da: &mut D<K, V>, db: &mut D<K, V>) {
+    let mut pa = da.next();
+    let mut pb = db.next();
+    let r = look::<K, V>(&pa);
+    ghost let n1 = da.n;
+    pa = da.next();
+    pb = db.next();
+    assert n1 == 0 || pa.is_some() by {};
+}
+fn e<K: Ord, V>(da: &mut D<K, V>, db: &mut D<K, V>) {
+    let mut pa = da.next();
+    let mut pb = db.next();
+    if pa.is_some() && pb.is_some() {
+        let c = key_of::<K, V>(&pa).cmp(key_of::<K, V>(&pb));
+    }
+    ghost let n1 = da.n;
+    pa = da.next();
+    pb = db.next();
+    assert n1 == 0 || pa.is_some() by {};
+}
+fn main() i32 {
+    return 0;
+}
+)",
+        0,
+    );
+    b.add(
+        "a member of a variant literal's payload, read through a pattern",
+        M"(import std::spec::seq as *;
+struct W<K, V> {
+    ghost gk: Seq<(K, V)>,
+    ghost i: int,
+}
+fn g<K: Ord, V>(x: &K, pa: Option<(K, V)>, w: &W<K, V>)
+    requires 0 <= w.i && w.i < w.gk.len() && pa == Some(w.gk[w.i]) && K::less(x, &w.gk[w.i].0)
+{
+    if let Some(t) = pa {
+        assert t == w.gk[w.i] by {};
+    }
+}
+fn g2<K: Ord, V>(x: &K, pa: Option<(K, V)>, w: &W<K, V>)
+    requires 0 <= w.i && w.i < w.gk.len() && pa == Some(w.gk[w.i]) && K::less(x, &w.gk[w.i].0)
+{
+    if let Some(t) = pa {
+        assert K::less(x, &t.0) by {};
+    }
+}
+fn main() i32 {
+    return 0;
+}
+)",
+        0,
+    );
+    b.add(
+        "a value's invariant across a call given only another value",
+        M"(struct T
+    invariant self.p != null && Global::owns(self.p as *mut void, 8, 8) && unsafe *self.p == 7
+{
+    p: *mut u64,
+}
+fn f<F: fn(&mut T)>(a: &mut T, b: &mut T, h: F) {
+    h(b);
+}
+fn main() i32 {
+    return 0;
+}
+)",
+        0,
+    );
+    b.add(
+        "a local value a method returning `Option<T>` updates, across a generic clone in a loop",
+        M"(struct Bag<T> {
+    n: usize,
+    last: Option<T>,
+}
+extend<T> Bag<T> {
+    fn put(self: &mut Bag<T>, x: T) Option<T>
+        requires self.n < 1000
+        ensures self.n == old(self.n) + 1
+    {
+        self.n += 1;
+        return replace(&mut self.last, Some(x));
+    }
+}
+fn fill<T: Clone>(xs: []T) usize
+    requires xs.len() < 1000
+    ensures |r| r == xs.len()
+{
+    let mut b = Bag::<T> { n: 0, last: None };
+    for i in 0..xs.len()
+        invariant b.n == i
+    {
+        let c = xs[i].clone();
+        let _ = b.put(c);
+    }
+    return b.n;
+}
+fn main() i32 {
+    return 0;
+}
+)",
+        0,
+    );
+    b.add(
+        "a fact on one block across a closure given a mutable borrow into another",
+        M"(struct O {
+    x: u64,
+}
+spec fn xa(p: *mut O) u64 {
+    return unsafe (*p).x;
+}
+fn g<F: fn(&mut u64)>(a: *mut O, b: *mut O, h: F)
+    requires a != b && Global::owns(a as *mut void, 8, 8) && Global::owns(b as *mut void, 8, 8)
+{
+    ghost let v = xa(a);
+    h(&mut unsafe (*b).x);
+    assert xa(a) == v by {};
+}
+fn main() i32 {
+    return 0;
+}
+)",
+        0,
+    );
+    b.add(
+        "a recursive reader given a pointer into a shared parameter's block",
+        M"(struct T
+    invariant self.p != null && Global::owns(self.p as *mut void, 8, 8) && unsafe *self.p == 7
+{
+    p: *mut u64,
+}
+fn sum(p: *const u64, n: u32) u64 {
+    if n == 0 {
+        return 0;
+    }
+    return unsafe *p + sum(p, n - 1);
+}
+fn f(t: &T) u64 {
+    return sum(t.p, 3);
+}
+fn main() i32 {
+    return 0;
+}
+)",
+        0,
+    );
     b.add(
         "counted units: a new value, a copy, the last release frees",
         M"(struct C
@@ -3854,6 +5148,542 @@ fn main() i32 {
 )",
         0,
     );
+    b.add(
+        "a write through a pointer read through an equal one",
+        M"(struct S {
+    x: u32,
+    y: u32,
+}
+
+fn put(p: *mut S, q: *mut S) u32
+    requires p == q && p != null
+    ensures |r| r == 11
+{
+    unsafe (*p).x = 5;
+    unsafe (*p).y = 6;
+    return unsafe (*q).x + unsafe (*q).y;
+}
+
+fn main() i32 {
+    let mut s = S { x: 0, y: 0 };
+    return put(&mut s, &mut s) as i32 - 11;
+}
+)",
+        0,
+    );
+    b.add(
+        "member addresses through raw pointers, a header inside a larger struct, and distinct blocks",
+        M"(import std::spec::seq as *;
+
+extern "C" {
+    fn memmove(dst: *mut void, src: *const void, n: usize) *mut void;
+}
+
+struct L {
+    len: usize,
+    keys: [u32; 3],
+}
+
+struct I {
+    @ordered
+    data: L,
+    edges: [usize; 4],
+}
+
+const fn keys(n: *mut L) *mut u32
+    ensures |r| r == (&mut unsafe (*n).keys[0]) as *mut u32
+{
+    return &mut unsafe (*n).keys[0];
+}
+
+spec fn key_at(n: *mut L, i: usize) u32
+    requires i < 3
+{
+    return unsafe keys(n)[i];
+}
+
+fn put(n: *mut L, k: u32) u32
+    requires n != null
+    ensures |r| r == k
+{
+    unsafe keys(n)[2] = k;
+    assert key_at(n, 2) == k by {};
+    return unsafe (*n).keys[2];
+}
+
+fn head(n: *mut L) usize
+    requires n != null
+    ensures |r| r == 12
+{
+    let i = n as *mut I;
+    unsafe (*n).len = 3;
+    unsafe (*i).edges[1] = 9;
+    return unsafe (*i).data.len + unsafe (*i).edges[1];
+}
+
+struct E<T> {
+    bits: usize,
+}
+
+fn phantom(p: *mut E<u8>) usize
+    requires p != null
+    ensures |r| r == 7
+{
+    unsafe (*p).bits = 7;
+    return unsafe (*(p as *mut E<u64>)).bits;
+}
+
+struct H<T> {
+    n: u32,
+    e: [E<T>; 4],
+}
+
+const fn es<T>(p: *mut H<T>) *mut E<T>
+    ensures |r| r == (&mut unsafe (*p).e[0]) as *mut E<T>
+{
+    return &mut unsafe (*p).e[0];
+}
+
+fn word<T>(p: *mut H<T>) usize
+    requires p != null
+    ensures |r| r == 7
+{
+    unsafe (*p).e[2].bits = 7;
+    let w = es::<u8>(p as *mut H<u8>) as *mut usize;
+    return unsafe w[2];
+}
+
+struct N {
+    len: u16,
+    keys: [u32; 3],
+}
+
+struct NI {
+    @ordered
+    data: N,
+    edges: [E<u8>; 4],
+}
+
+const fn node_edges(n: *mut N) *mut E<u8>
+    ensures |r| r == (&mut unsafe (*(n as *mut NI)).edges[0]) as *mut E<u8>
+{
+    let i = n as *mut NI;
+    return &mut unsafe (*i).edges[0];
+}
+
+fn put_edge(n: *mut N, i: usize, e: E<u8>)
+    requires n != null && i < 4
+{
+    let ep = node_edges(n);
+    unsafe ep[i] = e;
+}
+
+fn heads(n: *mut N, c: *mut N) u16
+    requires n != c && Global::owns(n as *mut void, 48, 8) && Global::owns(c as *mut void, 48, 8)
+    ensures |r| r == 7 && Global::owns(n as *mut void, 48, 8) && Global::owns(c as *mut void, 48, 8)
+{
+    unsafe (*n).len = 2;
+    unsafe (*c).len = 5;
+    put_edge(n, 1, E::<u8> { bits: 7 });
+    return unsafe (*n).len + unsafe (*c).len;
+}
+
+struct GN<K> {
+    len: u16,
+    keys: [K; 3],
+}
+
+struct GI<K, T> {
+    @ordered
+    data: GN<K>,
+    edges: [E<T>; 4],
+}
+
+const fn g_edges<K, T>(n: *mut GN<K>) *mut E<T>
+    ensures |r| r == (&mut unsafe (*(n as *mut GI<K, T>)).edges[0]) as *mut E<T>
+{
+    let i = n as *mut GI<K, T>;
+    return &mut unsafe (*i).edges[0];
+}
+
+const fn g_put<K, T>(n: *mut GN<K>, i: usize, e: E<T>)
+    requires n != null && i < 4
+{
+    let ep = g_edges::<K, T>(n);
+    unsafe ep[i] = e;
+}
+
+fn g_head<K, T>(n: *mut GN<K>, e: E<T>) u16
+    requires n != null
+    ensures |r| r == 3
+{
+    unsafe (*n).len = 3;
+    g_put::<K, T>(n, 2, e);
+    return unsafe (*n).len;
+}
+
+struct Counted
+    invariant self.n as int == self.count
+{
+    n: u32,
+    ghost count: int,
+}
+
+fn bump(c: &mut Counted)
+    requires c.n < 100
+    ensures c.count == old(c.count) + 1
+{
+    c.n += 1;
+    ghost c.count = c.count + 1;
+}
+
+struct GT {
+    len: u16,
+    ghost total: int,
+}
+
+struct VN {
+    keys: [u32; 4],
+    ghost gk: Seq<u32>,
+}
+
+spec fn vn_ok(n: *mut VN) bool {
+    let ks: []u32 = unsafe (*n).keys;
+    return unsafe (*n).gk == ks.view();
+}
+
+struct SN {
+    len: u16,
+    keys: [u32; 4],
+    ghost gk: Seq<u32>,
+}
+
+spec fn sn_ok(n: *mut SN) bool {
+    let l = unsafe (*n).len as int;
+    return l <= 4 && unsafe (*n).gk.len() == l && forall j in 0..l { unsafe (*n).gk[j] == unsafe (*n).keys[j as usize] };
+}
+
+struct SS {
+    a: *mut SN,
+    ghost nodes: Seq<*mut SN>,
+    ghost at: int,
+}
+
+// One node of a set changes; every node of the set keeps its predicate, the written one read through the
+// set (equal to `a` by a fact) too.
+fn ss_put(s: &SS, k: u32)
+    requires 0 <= s.at && s.at < s.nodes.len() && s.a == s.nodes[s.at] && (unsafe (*s.a).len) > 0
+    requires forall j in 0..s.nodes.len() { sn_ok(s.nodes[j]) && Global::owns(s.nodes[j] as *mut void, 32, 8) }
+    requires forall j in 0..s.nodes.len() { j == s.at || s.nodes[j] != s.a }
+    ensures forall j in 0..s.nodes.len() { sn_ok(s.nodes[j]) && Global::owns(s.nodes[j] as *mut void, 32, 8) }
+{
+    let a = s.a;
+    unsafe (*a).keys[0] = k;
+    ghost unsafe (*a).gk = unsafe (*a).gk.update(0, k);
+    assert sn_ok(a) by {};
+    assert forall j in 0..s.nodes.len() { j == s.at || sn_ok(s.nodes[j]) } by {};
+}
+
+struct IN<K> {
+    len: u16,
+    keys: [K; 4],
+    ghost gk: Seq<K>,
+}
+
+spec fn in_ok<K>(n: *mut IN<K>) bool {
+    let l = (unsafe (*n).len) as usize;
+    return l <= 4 && unsafe (*n).gk.len() == l as int && forall j in 0..l { unsafe (*n).gk[j as int] == unsafe (*n).keys[j] };
+}
+
+// Insert into a node with room: the keys after `idx` move up one slot (a `memmove` of member array
+// elements), and the ghost keys take the key at `idx`.
+fn in_insert<K>(n: *mut IN<K>, idx: usize, k: K)
+    requires n != null && in_ok::<K>(n) && (unsafe (*n).len) < 4 && idx <= (unsafe (*n).len) as usize
+    ensures in_ok::<K>(n)
+    ensures unsafe (*n).gk == old(unsafe (*n).gk).take(idx as int).push(k).concat(old(unsafe (*n).gk).skip(idx as int))
+{
+    let l = (unsafe (*n).len) as usize;
+    ghost let g0 = unsafe (*n).gk;
+    let p = &mut unsafe (*n).keys[0] as *mut K;
+    unsafe memmove(p + idx + 1, p + idx, (l - idx) * sizeof(K));
+    unsafe (*n).keys[idx] = k;
+    unsafe (*n).len = (l + 1) as u16;
+    ghost unsafe (*n).gk = unsafe (*n).gk.take(idx as int).push(k).concat(unsafe (*n).gk.skip(idx as int));
+    assert forall j in idx + 1..l + 1 { unsafe (*n).keys[j] == g0[(j - 1) as int] } by {};
+    assert forall j in idx + 1..l + 1 { unsafe (*n).gk[j as int] == g0[(j - 1) as int] } by {};
+    assert forall j in 0..idx { unsafe (*n).gk[j as int] == unsafe (*n).keys[j] } by {};
+    assert unsafe (*n).gk[idx as int] == unsafe (*n).keys[idx] by {};
+}
+
+struct KV<K, V> {
+    keys: [K; 4],
+    vals: [V; 4],
+}
+
+spec fn kv_keys<K, V>(n: *mut KV<K, V>) Seq<K> {
+    let ks: []K = unsafe (*n).keys;
+    return ks.view();
+}
+
+extend<K, V> KV<K, V> {
+    const fn keys(self: *mut KV<K, V>) *mut K
+        ensures |r| r == (&mut unsafe (*self).keys[0]) as *mut K
+    {
+        return &mut unsafe (*self).keys[0];
+    }
+
+    const fn vals(self: *mut KV<K, V>) *mut V
+        ensures |r| r == (&mut unsafe (*self).vals[0]) as *mut V
+    {
+        return &mut unsafe (*self).vals[0];
+    }
+
+    // Two copies inside one value: the keys the first one leaves stay past the second.
+    const fn shift(self: *mut KV<K, V>, di: usize, si: usize, n: usize)
+        requires n <= 4 && di <= 4 - n && si <= 4 - n
+        ensures kv_keys::<K, V>(self) == old(kv_keys::<K, V>(self)).take(di as int).concat(
+            old(kv_keys::<K, V>(self)).subrange(si as int, (si + n) as int),
+        ).concat(old(kv_keys::<K, V>(self)).skip((di + n) as int))
+    {
+        unsafe memmove(self.keys() + di, self.keys() + si, n * sizeof(K));
+        unsafe memmove(self.vals() + di, self.vals() + si, n * sizeof(V));
+    }
+}
+
+// An invariant that reads the memory of the block it holds; a mutable borrow keeps it.
+struct OM
+    invariant self.p != null && Global::owns(self.p as *mut void, 8, 8) && unsafe *self.p == 7
+{
+    p: *mut u64,
+}
+
+struct MN<K> {
+    k: K,
+    ks: [u64; 4],
+}
+
+extend<K> MN<K> {
+    fn mn_take<A: Allocator>(self: *mut MN<K>, b: *mut MN<K>)
+        requires A::owns(self as *mut void, sizeof(MN<K>), alignof(MN<K>)) && A::owns(b as *mut void, sizeof(MN<K>), alignof(MN<K>))
+        ensures A::owns(self as *mut void, sizeof(MN<K>), alignof(MN<K>)) && A::owns(b as *mut void, sizeof(MN<K>), alignof(MN<K>))
+    {
+    }
+
+    // A method's own type argument binds the callee's clauses: `A::owns` is the caller's.
+    fn mn_call<A: Allocator>(self: *mut MN<K>, q: *mut MN<K>)
+        requires A::owns(self as *mut void, sizeof(MN<K>), alignof(MN<K>)) && A::owns(q as *mut void, sizeof(MN<K>), alignof(MN<K>))
+        ensures A::owns(self as *mut void, sizeof(MN<K>), alignof(MN<K>)) && A::owns(q as *mut void, sizeof(MN<K>), alignof(MN<K>))
+    {
+        self.mn_take::<A>(q);
+    }
+}
+
+spec fn mn_view<K>(n: *mut MN<K>) Seq<u64> {
+    let ks: []u64 = unsafe (*n).ks;
+    return ks.view();
+}
+
+fn mn_put<K>(q: *mut MN<K>, p: *mut MN<K>)
+    requires Global::owns(p as *mut void, sizeof(MN<K>), alignof(MN<K>)) && Global::owns(q as *mut void, sizeof(MN<K>), alignof(MN<K>))
+    ensures Global::owns(p as *mut void, sizeof(MN<K>), alignof(MN<K>)) && Global::owns(q as *mut void, sizeof(MN<K>), alignof(MN<K>))
+    ensures mn_view::<K>(p) == old(mn_view::<K>(p))
+{
+    unsafe (*q).ks[0] = 3;
+}
+
+// An element of an array whose view a call keeps: the element of the earlier view.
+fn mn_keep<K>(p: *mut MN<K>, q: *mut MN<K>, i: usize)
+    requires i < 4 && Global::owns(p as *mut void, sizeof(MN<K>), alignof(MN<K>)) && Global::owns(q as *mut void, sizeof(MN<K>), alignof(MN<K>))
+    ensures Global::owns(p as *mut void, sizeof(MN<K>), alignof(MN<K>)) && Global::owns(q as *mut void, sizeof(MN<K>), alignof(MN<K>))
+{
+    ghost let k0 = mn_view::<K>(p);
+    mn_put::<K>(q, p);
+    assert mn_view::<K>(p)[i as int] == k0[i as int] by {};
+}
+
+// Several results: the binder names their tuple.
+fn res2(x: u32) (u32, u32)
+    requires x < 9
+    ensures |r| r.0 == x && r.1 == x + 1
+{
+    return x, x + 1;
+}
+
+struct QN {
+    v: u64,
+    ghost gi: int,
+}
+
+// A quantified claim: each node knows its index, so two indexes name two blocks.
+struct QS
+    invariant forall i in 0..self.ns.len() { Global::owns(self.ns[i] as *mut void, 16, 8) && unsafe (*self.ns[i]).gi == i }
+{
+    ghost ns: Seq<*mut QN>,
+}
+
+fn om_keep(t: &mut OM) {
+    let q = t.p;
+    unsafe *q = 7;
+}
+
+fn om_read(t: &OM) u64
+    ensures |r| r == 7
+{
+    return unsafe *t.p;
+}
+
+fn vn_first(n: *mut VN) u32
+    requires n != null && vn_ok(n)
+    ensures |r| r == unsafe (*n).gk[0]
+{
+    return unsafe (*n).keys[0];
+}
+
+fn g_set(p: *mut GT, v: u16)
+    requires p != null
+    ensures unsafe (*p).total == v as int
+{
+    unsafe (*p).len = v;
+    ghost unsafe (*p).total = v as int;
+}
+
+fn g_len(p: *mut GT) {
+    unsafe (*p).len = 1;
+}
+
+// A call that writes another field of the value keeps its ghost field.
+fn g_keep(p: *mut GT)
+    requires p != null && unsafe (*p).total == 4
+    panics if true
+{
+    g_len(p);
+    assert unsafe (*p).total == 4 by {};
+}
+
+// Writes into one node's array through a pointer a generic method gives, moved by elements, keep
+// another node.
+struct FL<K> {
+    len: u16,
+    keys: [K; 4],
+}
+
+extend<K> FL<K> {
+    const fn keys(self: *mut FL<K>) *mut K
+        ensures |r| r == (&mut unsafe (*self).keys[0]) as *mut K
+    {
+        return &mut unsafe (*self).keys[0];
+    }
+
+    fn shift(self: *mut FL<K>) {
+        unsafe memmove(self.keys() + 1, self.keys(), 2 * sizeof(K));
+    }
+
+    fn put(self: *mut FL<K>, x: K) {
+        unsafe (*self).keys[1] = x;
+    }
+}
+
+// The keys of a held node, none for another: a spec function of two paths.
+spec fn fl_keys<K>(n: *mut FL<K>) Seq<K> {
+    if !Global::owns(n as *mut void, sizeof(FL<K>), alignof(FL<K>)) {
+        return Seq::<K>::empty();
+    }
+    let ks: []K = unsafe (*n).keys;
+    return ks.view();
+}
+
+struct FS<K> {
+    ghost ns: Seq<*mut FL<K>>,
+    ghost ks: Seq<Seq<K>>,
+}
+
+// A call that writes into one node keeps the keys of every other node, a quantified fact through that
+// function.
+fn fl_all<K>(s: &mut FS<K>, a: *mut FL<K>, g: usize, x: K)
+    requires (g as int) < s.ns.len() && s.ks.len() == s.ns.len() && a == s.ns[g as int]
+    requires forall i in 0..s.ns.len() { Global::owns(s.ns[i] as *mut void, sizeof(FL<K>), alignof(FL<K>)) }
+    requires forall i in 0..s.ns.len() { i == g as int || s.ns[i] != a }
+    requires forall i in 0..s.ns.len() { fl_keys::<K>(s.ns[i]) == s.ks[i] }
+    panics if true
+{
+    a.put(x);
+    assert forall i in 0..s.ns.len() { i == g as int || fl_keys::<K>(s.ns[i]) == s.ks[i] } by {};
+}
+
+fn fl_frame<K, A: Allocator>(a: *mut FL<K>, b: *mut FL<K>, x: K)
+    requires A::owns(a as *mut void, sizeof(FL<K>), alignof(FL<K>)) && A::owns(b as *mut void, sizeof(FL<K>), alignof(FL<K>))
+    requires a != b && unsafe (*b).len == 3
+    panics if true
+{
+    a.shift();
+    let k = a.keys();
+    unsafe k[1] = x;
+    assert unsafe (*b).len == 3 by {};
+}
+
+fn two(p: *mut L, q: *mut L) usize
+    requires p != q && Global::owns(p as *mut void, 32, 8) && Global::owns(q as *mut void, 32, 8)
+    ensures |r| r == 5 && Global::owns(p as *mut void, 32, 8) && Global::owns(q as *mut void, 32, 8)
+{
+    unsafe (*p).len = 5;
+    unsafe (*q).len = 6;
+    return unsafe (*p).len;
+}
+
+fn main() i32 {
+    let mut a = I { data: L { len: 0, keys: [0, 0, 0] }, edges: [0, 0, 0, 0] };
+    let p = &mut a.data as *mut L;
+    let mut c = Counted { n: 0 };
+    ghost c.count = 0;
+    bump(&mut c);
+    let mut t = GT { len: 0 };
+    g_set(&mut t, 4);
+    let (u, w) = res2(3);
+    assert u == 3 && w == 4 by {};
+    return (put(p, 7) as usize + head(p)) as i32 - 19 + c.n as i32 + t.len as i32 - 5 + (w - u) as i32 - 1;
+}
+)",
+        0,
+    );
+    // A write to one field after a call that borrowed another keeps the block the call gave back.
+    b.add(
+        "a block kept across a call that borrows another field",
+        M"(struct Mp {
+    n: u64,
+    alloc: Global,
+}
+
+fn lend(a: &mut Global, p: *mut u64)
+    requires Global::owns(p as *mut void, 8, 8) && unsafe *p == 3
+    ensures Global::owns(p as *mut void, 8, 8) && unsafe *p == 3
+    panics if false
+{
+}
+
+fn f(m: &mut Mp, p: *mut u64) u64
+    requires Global::owns(p as *mut void, 8, 8) && unsafe *p == 3
+    ensures |r| r == 3 && Global::owns(p as *mut void, 8, 8)
+    panics if false
+{
+    lend(&mut m.alloc, p);
+    m.n = 1;
+    return unsafe *p;
+}
+
+fn main() i32 {
+    let mut g0 = Global {};
+    let p = unsafe g0.alloc(8, 8) as *mut u64;
+    if p == null {
+        return 1;
+    }
+    unsafe *p = 3;
+    let mut m = Mp { n: 0, alloc: Global {} };
+    let r = f(&mut m, p);
+    unsafe g0.dealloc(p as *mut void, 8, 8);
+    return r as i32;
+})",
+        3,
+    );
 }
 
 // A struct's invariant, which its own file's code keeps, and the blocks of `@owned` fields: an allocation,
@@ -3871,7 +5701,12 @@ fn invariant_proofs(b: &mut h::ExitBatch) {
     );
     b.add(
         "a box with an invariant over its block: zero-sized values, a destructor, shared parameters",
-        "import std::spec::seq as *;\n\nstruct Bx<T, A: Allocator = Global>\n    invariant sizeof(T) == 0 || block(self.ptr).len() == 1 && A::owns(self.ptr, sizeof(T), alignof(T))\n{\n    @owned\n    ptr: *mut T,\n    alloc: A,\n}\n\nextend<T, A: Allocator> Bx<T, A> {\n    fn new_in(alloc: A, value: T) Bx<T, A> {\n        let mut a = alloc;\n        let p = if sizeof(T) == 0 {\n            dangling::<T>()\n        } else {\n            (unsafe a.alloc(sizeof(T), alignof(T))) as *mut T\n        };\n        unsafe p[0] = value;\n        return Bx::<T, A> { ptr: p, alloc: a };\n    }\n\n    fn get(self: &Bx<T, A>) &T {\n        return unsafe &self.ptr[0];\n    }\n\n    fn set(self: &mut Bx<T, A>, value: T) {\n        unsafe self.ptr[0].free();\n        unsafe self.ptr[0] = value;\n    }\n}\n\nextend<T, A: Allocator> Bx<T, A> as Free {\n    fn free(self: &mut Bx<T, A>) {\n        self.ptr.free();\n        if sizeof(T) != 0 {\n            unsafe self.alloc.dealloc(self.ptr, sizeof(T), alignof(T));\n        }\n    }\n}\n\nextend<T: Eq, A: Allocator> Bx<T, A> as Eq {\n    fn eq(self: &Bx<T, A>, other: &Bx<T, A>) bool {\n        let a = self.get();\n        let b = other.get();\n        return *a == *b;\n    }\n}\n\nstruct E {}\n\nfn main() i32 {\n    let mut b = Bx::<u32, Global>::new_in(Global {}, 3);\n    b.set(4);\n    let c = Bx::<u32, Global>::new_in(Global {}, 4);\n    let _z = Bx::<E, Global>::new_in(Global {}, E {});\n    if !(b == c) {\n        return 1;\n    }\n    return *b.get() as i32 - 4;\n}\n",
+        "import std::spec::seq as *;\n\nstruct Bx<T, A: Allocator = Global>\n    invariant sizeof(T) == 0 || block(self.ptr).len() == 1 && A::owns(self.ptr, sizeof(T), alignof(T))\n{\n    @owned\n    ptr: *mut T,\n    alloc: A,\n}\n\nextend<T, A: Allocator> Bx<T, A> {\n    fn new_in(alloc: A, value: T) Bx<T, A> {\n        let mut a = alloc;\n        let p = if sizeof(T) == 0 {\n            dangling::<T>()\n        } else {\n            (unsafe a.alloc(sizeof(T), alignof(T))) as *mut T\n        };\n        unsafe p[0] = value;\n        return Bx::<T, A> { ptr: p, alloc: a };\n    }\n\n    fn get(self: &Bx<T, A>) &T\n        ensures |r| *r == unsafe self.ptr[0]\n    {\n        return unsafe &self.ptr[0];\n    }\n\n    fn set(self: &mut Bx<T, A>, value: T) {\n        unsafe self.ptr[0].free();\n        unsafe self.ptr[0] = value;\n    }\n}\n\nextend<T, A: Allocator> Bx<T, A> as Free {\n    fn free(self: &mut Bx<T, A>) {\n        self.ptr.free();\n        if sizeof(T) != 0 {\n            unsafe self.alloc.dealloc(self.ptr, sizeof(T), alignof(T));\n        }\n    }\n}\n\nextend<T: Eq, A: Allocator> Bx<T, A> as Eq {\n    spec fn equiv(self: &Bx<T, A>, other: &Bx<T, A>) bool {\n        return T::equiv(&unsafe self.ptr[0], &unsafe other.ptr[0]);\n    }\n\n    fn eq(self: &Bx<T, A>, other: &Bx<T, A>) bool {\n        return unsafe self.ptr[0] == unsafe other.ptr[0];\n    }\n\n    fn ne(self: &Bx<T, A>, other: &Bx<T, A>) bool {\n        return !self.eq(other);\n    }\n\n    lemma equiv_refl(a: &Bx<T, A>) {\n        T::equiv_refl(&unsafe a.ptr[0]);\n    }\n\n    lemma equiv_sym(a: &Bx<T, A>, b: &Bx<T, A>) {\n        T::equiv_sym(&unsafe a.ptr[0], &unsafe b.ptr[0]);\n    }\n\n    lemma equiv_trans(a: &Bx<T, A>, b: &Bx<T, A>, c: &Bx<T, A>) {\n        T::equiv_trans(&unsafe a.ptr[0], &unsafe b.ptr[0], &unsafe c.ptr[0]);\n    }\n}\n\nstruct E {}\n\nfn main() i32 {\n    let mut b = Bx::<u32, Global>::new_in(Global {}, 3);\n    b.set(4);\n    let c = Bx::<u32, Global>::new_in(Global {}, 4);\n    let _z = Bx::<E, Global>::new_in(Global {}, E {});\n    if !(b == c) {\n        return 1;\n    }\n    return *b.get() as i32 - 4;\n}\n",
+        0,
+    );
+    b.add(
+        "an invariant broken across a call that cannot panic",
+        "struct C\n    invariant self.n <= self.max\n{\n    n: u32,\n    max: u32,\n}\n\nfn other()\n    ensures true\n{\n    let _x = 1;\n}\n\nfn good() u32\n    ensures |r| r == 2\n{\n    let mut c = C { n: 0, max: 5 };\n    c.n = 100;\n    other();\n    c.n = 0;\n    return 2 + c.n;\n}\n\nfn main() i32 {\n    return good() as i32 - 2;\n}\n",
         0,
     );
     b.add(
@@ -4802,6 +6637,29 @@ fn main() i32 {
 )",
         14,
     );
+    b.add(
+        "the laws of finite maps",
+        M"(import std::spec::dict as *;
+lemma get_put(d: Dict<u32, u64>, k: u32, j: u32, v: u64)
+    requires j != k && d.has(j)
+    ensures d.insert(k, v).get(k) == v && d.insert(k, v).get(j) == d.get(j)
+    ensures d.insert(k, v).has(j) && !d.remove(k).has(k) && !Dict::<u32, u64>::empty().has(k)
+{}
+lemma put_twice(d: Dict<u32, u64>, k: u32, j: u32, v: u64, w: u64)
+    requires j != k
+    ensures d.insert(k, v).insert(k, w) == d.insert(k, w)
+    ensures d.insert(k, v).insert(j, w) == d.insert(j, w).insert(k, v)
+{}
+lemma put_remove(d: Dict<u32, u64>, k: u32, v: u64)
+    requires !d.has(k)
+    ensures d.insert(k, v).remove(k) == d
+{}
+fn main() i32 {
+    return 3;
+}
+)",
+        3,
+    );
 }
 
 // Ghost code no build runs: spec functions and their definitions, lemmas by induction, `assert .. by`,
@@ -4859,6 +6717,375 @@ fn main(args: Vector<str>) i32 {
 }
 )",
         42,
+    );
+    // A sequence's equality from a callee met no read of an array view's element (a read of the array's
+    // member), two instances of one layout had two sizes, and a write to a header lost every member of the
+    // larger struct around it.
+    b.add(
+        "array view reads after a callee's ensures, sizes of one layout, and a header write's frame",
+        M"(import std::spec::seq as *;
+struct E {
+    bits: usize,
+}
+struct EG<A> {
+    bits: usize,
+}
+struct L<K> {
+    len: u16,
+    keys: [K; 3],
+}
+struct I<K, A> {
+    @ordered
+    data: L<K>,
+    edges: [EG<A>; 4],
+}
+struct IE {
+    @ordered
+    data: L<u32>,
+    edges: [E; 4],
+}
+spec fn es(n: *mut L<u32>) Seq<E> {
+    let v: []E = unsafe (*(n as *mut IE)).edges;
+    return v.view();
+}
+spec fn eg<K>(n: *mut L<K>) Seq<EG<u8>> {
+    let v: []EG<u8> = unsafe (*(n as *mut I<K, u8>)).edges;
+    return v.view();
+}
+fn take(n: *mut L<u32>, i: usize) E
+    requires i < 4
+    ensures |r| r == old(es(n))[i as int]
+    ensures es(n) == old(es(n)).update(i as int, E { bits: 0 })
+{
+    let e = unsafe (*(n as *mut IE)).edges[i];
+    unsafe (*(n as *mut IE)).edges[i] = E { bits: 0 };
+    return e;
+}
+fn put(n: *mut L<u32>, i: usize, e: E)
+    requires i < 4
+    ensures es(n) == old(es(n)).update(i as int, e)
+{
+    unsafe (*(n as *mut IE)).edges[i] = e;
+}
+fn set_len<K>(n: *mut L<K>, v: u16)
+    ensures unsafe (*n).len == v
+{
+    unsafe (*n).len = v;
+}
+fn shift(n: *mut L<u32>, i: usize) u32
+    requires i < 3
+{
+    let e = take(n, i);
+    put(n, i + 1, e);
+    assert es(n)[i as int] == (E { bits: 0 }) by {};
+    return unsafe (*(n as *mut IE)).edges[i].bits as u32;
+}
+fn apart<K, A>(p: *mut L<K>, q: *mut L<K>)
+    requires p != q && Global::owns(p as *mut void, sizeof(I<K, A>), alignof(I<K, A>))
+    requires Global::owns(q as *mut void, sizeof(I<K, A>), alignof(I<K, A>))
+{
+    ghost let s0 = eg::<K>(q);
+    set_len::<K>(p, 3);
+    assert eg::<K>(q) == s0 by {};
+}
+fn main() i32 {
+    let mut a = IE { data: L::<u32> { len: 0, keys: [0, 0, 0] }, edges: [E { bits: 5 }, E { bits: 6 }, E { bits: 7 }, E { bits: 8 }] };
+    let p = &mut a.data as *mut L<u32>;
+    return shift(p, 1) as i32 + a.edges[2].bits as i32;
+}
+)",
+        6,
+    );
+    // Proof-only heap-framing, quantified-claim, and generic-spec regressions combined in one program.
+    b.add(
+        "quantified heap framing, restated index-dependent claims, spares, and generic spec arguments",
+        M"(import std::spec::seq as *;
+// Raw write frame over held blocks and call frame at a pointer a place holds.
+struct N1 {
+    a: i32,
+    b: i32,
+}
+struct H1 {
+    ghost ps: Seq<*mut N1>,
+    ghost as_: Seq<i32>,
+}
+spec fn held1(p: *mut N1) bool {
+    return Global::owns(p as *mut void, sizeof(N1), alignof(N1));
+}
+fn bump1(p: *mut N1)
+    requires held1(p)
+    ensures held1(p) && unsafe (*p).b == 1
+{
+    unsafe (*p).b = 1;
+}
+fn write_one(h: &mut H1, p: *mut N1, g: usize)
+    requires (g as int) < h.ps.len() && h.as_.len() == h.ps.len() && p == h.ps[g as int]
+    requires forall i in 0..h.ps.len() { held1(h.ps[i]) }
+    requires forall i in 0..h.ps.len() { i == g as int || h.ps[i] != p }
+    requires forall i in 0..h.ps.len() { unsafe (*h.ps[i]).a == h.as_[i] }
+{
+    unsafe (*p).a = 7;
+    assert forall i in 0..h.ps.len() { i == g as int || unsafe (*h.ps[i]).a == h.as_[i] } by {};
+}
+fn call_one(ps: []*mut N1, g: usize, j: usize) i32
+    requires g < ps.len && j < ps.len && g != j && ps[g] != ps[j]
+    requires forall i in 0..ps.len { held1(ps[i]) }
+    requires unsafe (*ps[j]).a == 5
+{
+    bump1(ps[g]);
+    assert unsafe (*ps[j]).a == 5 by {};
+    return unsafe (*ps[j]).a + unsafe (*ps[g]).b;
+}
+
+// Quantified fact over memory after a write elsewhere, at a point and for every index.
+struct E2<A> {
+    bits: usize,
+}
+struct L2 {
+    len: u16,
+    parent: *mut L2,
+    edges: [E2<u8>; 4],
+}
+spec fn held2(p: *mut L2) bool {
+    return Global::owns(p, sizeof(L2), alignof(L2));
+}
+spec fn em2(n: *mut L2, es: Seq<usize>) bool
+    requires held2(n)
+{
+    let v: []E2<u8> = unsafe (*n).edges;
+    return es.len() <= v.view().len() && forall e in 0..es.len() { v.view()[e].bits == es[e] };
+}
+spec fn nm2(n: *mut L2, h: int, par: *mut L2, es: Seq<usize>) bool {
+    if h < 0 || !held2(n) {
+        return false;
+    }
+    return unsafe (*n).parent == par && (h == 0 || em2(n, es));
+}
+spec fn body2(ns: Seq<*mut L2>, ess: Seq<Seq<usize>>, i: int) bool {
+    if i < 0 || i >= ns.len() || i >= ess.len() {
+        return false;
+    }
+    let n = ns[i];
+    return nm2(n, 1, unsafe (*n).parent, ess[i]);
+}
+struct W2 {
+    ghost ns: Seq<*mut L2>,
+    ghost ess: Seq<Seq<usize>>,
+}
+fn setl2(c: *mut L2, x: u16)
+    ensures unsafe (*c).len == x
+{
+    unsafe (*c).len = x;
+}
+fn one2(w: &W2, c: *mut L2, y: usize)
+    requires (y as int) < w.ns.len() && held2(c) && c != w.ns[y as int]
+    requires forall i in 0..w.ns.len() { body2(w.ns, w.ess, i) }
+{
+    setl2(c, 1);
+    assert body2(w.ns, w.ess, y as int) by {};
+}
+fn every2(w: &W2, c: *mut L2, x: usize)
+    requires (x as int) < w.ns.len() && c == w.ns[x as int]
+    requires forall i in 0..w.ns.len() { i == x as int || w.ns[i] != c }
+    requires forall i in 0..w.ns.len() { body2(w.ns, w.ess, i) }
+{
+    setl2(c, 1);
+    assert forall i in 0..w.ns.len() { i == x as int || body2(w.ns, w.ess, i) } by {};
+}
+
+// Struct with a pointer member as a spec argument, and blocks a quantified claim lends and gives back.
+struct L3 {
+    len: u16,
+    parent: *mut L3,
+    keys: [u32; 3],
+    ghost gi: int,
+}
+struct W3 {
+    ghost ns: Seq<*mut L3>,
+    ghost ls: Seq<int>,
+}
+spec fn hdr3(d: L3, n: int) bool {
+    return (d.len as int) == n;
+}
+spec fn body3(w: &W3, i: int) bool {
+    if i < 0 || i >= w.ns.len() || i >= w.ls.len() {
+        return false;
+    }
+    let n = w.ns[i];
+    return Global::owns(n, sizeof(L3), alignof(L3)) && unsafe (*n).gi == i && hdr3(unsafe *n, w.ls[i]);
+}
+fn one3(w: W3, y: usize)
+    requires (y as int) < w.ns.len() && body3(&w, y as int)
+{
+    assert hdr3(unsafe *w.ns[y as int], w.ls[y as int]) by {};
+}
+fn keep3(w: W3)
+    requires forall i in 0..w.ns.len() { body3(&w, i) }
+    ensures forall i in 0..w.ns.len() { body3(&w, i) }
+{}
+fn setl3(c: *mut L3, x: u16)
+    ensures unsafe (*c).len == x
+{
+    unsafe (*c).len = x;
+}
+fn others3(w: W3, c: *mut L3, x: usize)
+    requires (x as int) < w.ns.len() && c == w.ns[x as int]
+    requires forall i in 0..w.ns.len() { body3(&w, i) }
+    ensures forall i in 0..w.ns.len() { i == x as int || body3(&w, i) }
+{
+    setl3(c, 1);
+}
+
+// Quantified claims of index-dependent sizes restated by a lemma.
+pub struct M4 {
+    ghost ns: Seq<*mut u64>,
+    ghost vs: Seq<u64>,
+    ghost hs: Seq<int>,
+}
+pub spec fn held4(m: &M4, i: int) bool {
+    return 0 <= i && i < m.ns.len() && i < m.hs.len() && Global::owns(m.ns[i], if m.hs[i] == 0 { 8 } else { 16 }, 8);
+}
+pub spec fn p4(m: &M4, i: int) bool {
+    return held4(m, i) && i < m.vs.len() && unsafe *m.ns[i] == m.vs[i];
+}
+pub spec fn q4(m: &M4, i: int) bool {
+    return held4(m, i) && i < m.vs.len() && unsafe *m.ns[i] <= m.vs[i];
+}
+pub lemma weaken4(m: &M4)
+    requires forall i in 0..m.ns.len() { p4(m, i) }
+    ensures forall i in 0..m.ns.len() { q4(m, i) }
+{
+    assert forall i in 0..m.ns.len() { p4(m, i) && q4(m, i) } by {};
+}
+
+// Claim kept across a write to another block and a call that writes it.
+pub struct S5 {
+    x: u32,
+}
+pub spec fn val_ok5(p: *mut S5) bool {
+    return Global::owns(p, sizeof(S5), alignof(S5)) && unsafe (*p).x == 1;
+}
+pub fn set5(q: *mut S5)
+    requires Global::owns(q, sizeof(S5), alignof(S5))
+    ensures Global::owns(q, sizeof(S5), alignof(S5))
+{
+    unsafe (*q).x = 2;
+}
+pub fn f5(p: *mut S5, q: *mut S5)
+    requires val_ok5(p) && Global::owns(q, sizeof(S5), alignof(S5))
+    ensures val_ok5(p) && Global::owns(q, sizeof(S5), alignof(S5))
+{
+    unsafe (*q).x = 2;
+    assert val_ok5(p) by {};
+    set5(q);
+}
+
+// Block beside a quantified claim, and one quantified claim from call to call.
+struct L6 {
+    len: u16,
+    ghost gi: int,
+}
+struct W6 {
+    ghost ns: Seq<*mut L6>,
+}
+spec fn ok6(w: &W6, i: int) bool {
+    if i < 0 || i >= w.ns.len() {
+        return false;
+    }
+    let n = w.ns[i];
+    return Global::owns(n, sizeof(L6), alignof(L6)) && unsafe (*n).gi == i;
+}
+fn spare6(w: W6, pr: *mut L6)
+    requires Global::owns(pr, sizeof(L6), alignof(L6)) && forall i in 0..w.ns.len() { w.ns[i] != pr }
+    requires forall i in 0..w.ns.len() { ok6(&w, i) }
+    ensures Global::owns(pr, sizeof(L6), alignof(L6)) && unsafe (*pr).gi == w.ns.len()
+    ensures forall i in 0..w.ns.len() { ok6(&w, i) }
+{
+    ghost unsafe (*pr).gi = w.ns.len();
+}
+fn chain6(w: W6)
+    requires forall i in 0..w.ns.len() { ok6(&w, i) }
+    ensures forall i in 0..w.ns.len() { ok6(&w, i) }
+{
+    keep6(w);
+    keep6(w);
+}
+fn keep6(w: W6)
+    requires forall i in 0..w.ns.len() { ok6(&w, i) }
+    ensures forall i in 0..w.ns.len() { ok6(&w, i) }
+{}
+
+// Spec function over a value of a type parameter.
+spec fn grows<K>(s: Seq<K>, t: Seq<K>, k: K) bool {
+    return t == s.push(k);
+}
+lemma grown<K>(s: Seq<K>, t: Seq<K>, k: K)
+    requires grows::<K>(s, t, k)
+    ensures t.len() == s.len() + 1
+{}
+lemma grown_twice<K>(s: Seq<K>, t: Seq<K>, k: K)
+    requires grows::<K>(s, t, k)
+    ensures t.len() == s.len() + 1
+{
+    grown::<K>(s, t, k);
+}
+
+fn main() i32 {
+    return 6;
+}
+)",
+        6,
+    );
+    // A load of a struct and of its first member at one pointer were two values: a write into the larger
+    // struct lost the header. Two struct values compared whole met no fact of their members.
+    b.add(
+        "a header after a write into its larger struct, and views of struct elements",
+        M"(import std::spec::seq as *;
+struct L {
+    len: u16,
+    keys: [u32; 3],
+}
+struct E {
+    bits: usize,
+}
+struct I {
+    @ordered
+    data: L,
+    edges: [E; 4],
+}
+spec fn es(n: *mut L) Seq<E> {
+    let v: []E = unsafe (*(n as *mut I)).edges;
+    return v.view();
+}
+fn put(n: *mut L, i: usize, e: E)
+    requires i < 4
+    ensures unsafe (*n).len == old(unsafe (*n).len) && es(n) == old(es(n)).update(i as int, e)
+{
+    unsafe (*(n as *mut I)).edges[i] = e;
+}
+fn same(n: *mut L) bool
+    ensures |r| r
+{
+    return unsafe (*n).len == unsafe (*(n as *mut I)).data.len;
+}
+lemma upd_of(s0: Seq<E>, w: Seq<E>, i: int, e: E)
+    requires 0 <= i && i < s0.len() && w.len() == s0.len() && w[i] == e
+    requires forall j in 0..s0.len() { j == i || w[j] == s0[j] }
+    ensures w == s0.update(i, e)
+{}
+fn main() i32 {
+    let mut a = I { data: L { len: 5, keys: [0, 0, 0] }, edges: [E { bits: 0 }, E { bits: 0 }, E { bits: 0 }, E { bits: 0 }] };
+    let p = &mut a.data as *mut L;
+    put(p, 2, E { bits: 9 });
+    let one = if same(p) {
+        1
+    } else {
+        0
+    };
+    return unsafe (*p).len as i32 + one;
+}
+)",
+        6,
     );
     // The lemma call is a statement of the assert's own site: the build counted its blocks twice and the
     // inliner's size of `f` underflowed.
@@ -5824,4 +8051,745 @@ fn main() i32 {
     );
     let pr = p.compile_flags("-ffast-math", "packed.spc");
     assert(pr.ok(), "std packing holds under -ffast-math");
+}
+
+// Positive regressions for prover completeness and cost rules: same-linear-form congruence,
+// inner loop decreases inside recursive functions, opposite unit rows at loop exit,
+// large-invariant unconditional conjuncts, unit-difference bound refutation,
+// slice-index aggregate eta, panics-if-true overflow cap, read-only loop call and autoref frame,
+// update-chain select folding, Drain free loop, raw-pointer writes through &mut struct,
+// raw-pointer element clone, ghost borrow in ptr_cast body, pointer difference on invariant holders,
+// fresh builder beside lent map, and static-writing Ord::cmp.
+fn prover_btree_proofs(b: &mut h::ExitBatch) {
+    b.add(
+        "prover completeness and cost rules on pure, loop, and seq code",
+        M"(import std::spec::seq as *;
+
+@trusted
+spec fn f_u(x: int) int;
+
+// Same linear form a + (b - 1) vs (a + b) - 1 without an intermediate equality assert.
+lemma same_linear_form(a: int, b: int)
+    ensures f_u(a + (b - 1)) == f_u(a + b - 1)
+{}
+
+// Recursive function with an inner loop carrying its own decreases measure.
+fn rec_inner_loop(d: usize, n: usize) usize
+    requires d < 100 && n < 100
+    decreases d
+    ensures |r| r == d + n || d == 0 && r == n
+{
+    let mut i: usize = 0;
+    while i < n
+        invariant i <= n
+        decreases n - i
+    {
+        i += 1;
+    }
+    if d == 0 {
+        return i;
+    }
+    let _ = rec_inner_loop(d - 1, n);
+    return d + i;
+}
+
+// while e < n invariant e <= n exits with e == n merged in CC without an explicit assert.
+fn loop_exit_eq(n: usize)
+    ensures f_u(n as int) == f_u(n as int)
+{
+    let mut e: usize = 0;
+    while e < n
+        invariant e <= n
+    {
+        e += 1;
+    }
+    assert f_u(e as int) == f_u(n as int) by {};
+}
+
+// A large (> 8-leaf) struct invariant surfaces its unconditional conjunct at top-level goals.
+spec fn sorted2(s: Seq<int>) bool {
+    return forall i in 0..s.len() { s[i] >= 0 };
+}
+
+struct BigInv
+    invariant (self.a == 0 && self.b == 0 && self.c == 0 || self.a > 0 && self.b >= 0 && self.c >= 0 && self.d >= 0 && self.e >= 0) && sorted2(self.s) && self.a as int <= self.b as int + 10
+{
+    a: usize,
+    b: usize,
+    c: usize,
+    d: usize,
+    e: usize,
+    ghost s: Seq<int>,
+}
+
+fn large_inv_conjunct(x: &BigInv)
+    ensures sorted2(x.s)
+{}
+
+// Unit-difference bound chain across many inequalities.
+lemma unit_diff_chain(
+    x0: int, x1: int, x2: int, x3: int, x4: int, x5: int, x6: int, x7: int,
+    y0: int, y1: int, y2: int, y3: int, y4: int, y5: int, y6: int, y7: int,
+)
+    requires x0 <= x1 && x1 <= x2 && x2 <= x3 && x3 <= x4 && x4 <= x5 && x5 <= x6 && x6 <= x7
+    requires y0 <= y1 && y1 <= y2 && y2 <= y3 && y3 <= y4 && y4 <= y5 && y5 <= y6 && y6 <= y7
+    requires x7 <= y0 && y7 <= x0
+    ensures x0 == y7
+{}
+
+// Read-only loop call (no decreases) writes no memory.
+fn readonly_spin(n: usize) usize
+    requires n < 1000
+{
+    let mut i: usize = 0;
+    while i < n
+        invariant i <= n
+    {
+        i += 1;
+    }
+    return i;
+}
+
+fn readonly_loop_keeps_mem(p: &u64, n: usize) u64
+    requires n < 1000
+    ensures |r| r == *p
+{
+    let v = *p;
+    let _ = readonly_spin(n);
+    assert *p == v by {};
+    return *p;
+}
+
+// frame_call names an auto-borrowed place's reference.
+struct Counter {
+    n: usize,
+}
+
+extend Counter {
+    fn bump(self: &mut Counter)
+        requires self.n < 100
+        ensures self.n == old(self.n) + 1
+    {
+        self.n += 1;
+    }
+}
+
+fn autoref_frame(a: &mut Counter, b: &Counter)
+    requires a.n < 50
+    ensures b.n == old(b.n)
+{
+    let old_b = b.n;
+    a.bump();
+    assert b.n == old_b by {};
+}
+
+// panics if false keeps exact checked addition.
+fn no_panic_exact_add(x: usize) usize
+    requires x < 100
+    panics if false
+    ensures |r| r == x + 1
+{
+    return x + 1;
+}
+
+// Reading an untouched field through an update-chain equality.
+struct State {
+    a: u64,
+    b: u64,
+    c: u64,
+}
+
+struct Wrap {
+    m: State,
+}
+
+fn upd_chain_sel(w: Wrap) Wrap
+    requires w.m.a < 100
+    ensures |r| r.m == (State { a: w.m.a + 1, b: w.m.b, c: w.m.c })
+{
+    let mut s = w.m;
+    s.a += 1;
+    return Wrap { m: s };
+}
+
+fn upd_chain_caller(w: Wrap)
+    requires w.m.a < 50
+{
+    let r = upd_chain_sel(w);
+    assert r.m.b == w.m.b && r.m.c == w.m.c by {};
+}
+
+// Slice-index aggregate eta matches Seq::index.
+@derive(Copy)
+struct ByteWrap {
+    v: u8,
+}
+
+spec fn copied_w(out: Seq<ByteWrap>, oo: int, src: Seq<ByteWrap>, c: int) Seq<ByteWrap>
+    decreases src.len() - c
+{
+    return if c >= src.len() || c < 0 || oo < 0 || oo + src.len() > out.len() {
+        out
+    } else {
+        copied_w(out.update(oo + c, src[c]), oo, src, c + 1)
+    };
+}
+
+fn slice_eta_copy(out: []mut ByteWrap, oo: usize, src: []ByteWrap)
+    requires oo as int + src.len() as int <= out.len() as int
+    ensures out.len() == old(out.len()) && out.view() == copied_w(old(out.view()), oo as int, src.view(), 0)
+{
+    for c in 0..src.len()
+        invariant out.len() == old(out.len()) && copied_w(out.view(), oo as int, src.view(), c as int) == copied_w(
+            old(out.view()),
+            oo as int,
+            src.view(),
+            0,
+        )
+    {
+        ghost let o0 = out.view();
+        out[oo + c] = src[c];
+        assert copied_w(o0, oo as int, src.view(), c as int) == copied_w(out.view(), oo as int, src.view(), c as int + 1) by {};
+    }
+    assert copied_w(out.view(), oo as int, src.view(), src.len() as int) == out.view() by {};
+}
+
+// panics if true with an unprovable checked addition finishes cheaply.
+fn panics_true_ovf(k: usize) usize
+    panics if true
+    ensures |r| r == k || r != k
+{
+    return k + 1;
+}
+
+// Nested counted for-loop with invariant inside an `assert .. by` block (no contract-block double-count).
+fn assert_by_inner_for(n: usize) usize
+    requires n < 16
+    ensures |r| r == n
+{
+    assert n < 16 by {
+        for j in 0..n
+            invariant j <= n
+        {}
+    };
+    return n;
+}
+
+// Nested pure call inside a lemma argument reading a ghost variable.
+const fn ghost_id(x: i64) i64 {
+    return x;
+}
+
+lemma ghost_take(x: i64)
+    ensures x == x
+{}
+
+fn nested_ghost_arg(n: usize) {
+    ghost let g: i64 = n as i64;
+    ghost_take(ghost_id(g));
+}
+
+// Parenthesized raw-pointer ghost-field assignment.
+struct GhostCell {
+    x: u64,
+    ghost g: int,
+}
+
+fn write_paren_ghost(p: *mut GhostCell)
+    requires p != null && Global::owns(p, sizeof(GhostCell), alignof(GhostCell))
+    ensures Global::owns(p, sizeof(GhostCell), alignof(GhostCell)) && unsafe (*p).g == 7
+{
+    unsafe {
+        ghost (*p).g = 7;
+    }
+}
+
+// Custom `Eq::equiv` + `Eq::eq` inherits default `Eq::ne` without rewriting it.
+struct CustomEq {
+    a: u32,
+    b: u32,
+}
+
+extend CustomEq as Eq {
+    spec fn equiv(self: &CustomEq, other: &CustomEq) bool {
+        return self.a == other.a;
+    }
+
+    pub fn eq(self: &CustomEq, other: &CustomEq) bool {
+        return self.a == other.a;
+    }
+
+    lemma equiv_refl(a: &CustomEq) {}
+
+    lemma equiv_sym(a: &CustomEq, b: &CustomEq) {}
+
+    lemma equiv_trans(a: &CustomEq, b: &CustomEq, c: &CustomEq) {}
+}
+
+// Transitive superinterface `MyKey: Hash` satisfies cell-free `Hash` conformance.
+interface MyKey: Hash {}
+
+@derive(Eq, Hash)
+struct WrapKey<K: MyKey> {
+    k: K,
+}
+
+fn main() i32 {
+    same_linear_form(3, 5);
+    let _ = rec_inner_loop(2, 3);
+    loop_exit_eq(4);
+    let mut bi = BigInv { a: 0, b: 0, c: 0, d: 0, e: 0 };
+    ghost bi.s = Seq::<int>::empty();
+    large_inv_conjunct(&bi);
+    let mut c = Counter { n: 1 };
+    let b = Counter { n: 7 };
+    autoref_frame(&mut c, &b);
+    let x: u64 = 9;
+    let _ = readonly_loop_keeps_mem(&x, 2);
+    let _ = no_panic_exact_add(10);
+    upd_chain_caller(Wrap { m: State { a: 1, b: 2, c: 3 } });
+    let mut out = [ByteWrap { v: 0 }; 4];
+    let src = [ByteWrap { v: 1 }, ByteWrap { v: 2 }];
+    slice_eta_copy(out[0..4], 1, src[0..2]);
+    let _ = panics_true_ovf(5);
+    let _ = assert_by_inner_for(4);
+    nested_ghost_arg(3);
+    let ce1 = CustomEq { a: 1, b: 2 };
+    let ce2 = CustomEq { a: 1, b: 9 };
+    assert(!(ce1 != ce2));
+    return 0;
+})",
+        0,
+    );
+    b.add(
+        "prover heap, Drain, raw-pointer, ghost-borrow, and static-Ord rules",
+        M"(import std::spec::seq as *;
+
+// Drain-like Free::free with a natural while-let loop dropping a generic value.
+struct DrainLike<T>
+    invariant self.rem == 0 && self.p == null || self.rem > 0 && self.p != null && Global::owns(self.p, sizeof(T), alignof(T))
+{
+    p: *mut T,
+    rem: usize,
+}
+
+extend<T> DrainLike<T> {
+    fn next(self: &mut DrainLike<T>) Option<T>
+        panics if false
+    {
+        if self.rem == 0 {
+            return None;
+        }
+        let v = unsafe *self.p;
+        let mut g = Global {};
+        unsafe g.dealloc(self.p, sizeof(T), alignof(T));
+        self.p = null;
+        self.rem = 0;
+        return Some(v);
+    }
+}
+
+extend<T> DrainLike<T> as Free {
+    fn free(self: &mut DrainLike<T>) {
+        while let Some(_) = self.next() {}
+    }
+}
+
+// Raw-pointer writes through a &mut struct parameter forward and frame.
+struct BoxVal {
+    x: u64,
+}
+
+struct PairPtr {
+    a: *mut u64,
+    b: *mut u64,
+}
+
+struct BoxPair {
+    ba: *mut BoxVal,
+    bb: *mut BoxVal,
+}
+
+fn raw_mut_write_u64(s: &mut PairPtr)
+    requires s.a != null && s.b != null && Global::owns(s.a, 8, 8) && Global::owns(s.b, 8, 8) && unsafe *s.a == 7
+    ensures Global::owns(s.a, 8, 8) && Global::owns(s.b, 8, 8) && unsafe *s.a == 7 && unsafe *s.b == 3
+{
+    unsafe *s.b = 3;
+}
+
+fn raw_mut_write_field(s: &mut BoxPair)
+    requires s.ba != null && s.bb != null && Global::owns(s.ba, sizeof(BoxVal), alignof(BoxVal)) && Global::owns(s.bb, sizeof(BoxVal), alignof(BoxVal)) && unsafe (*s.ba).x == 9
+    ensures Global::owns(s.ba, sizeof(BoxVal), alignof(BoxVal)) && Global::owns(s.bb, sizeof(BoxVal), alignof(BoxVal)) && unsafe (*s.ba).x == 9 && unsafe (*s.bb).x == 4
+{
+    unsafe (*s.bb).x = 4;
+}
+
+// Auto-borrowed raw-pointer element clone keeps the pointer across V::clone.
+struct NodeV<V> {
+    vals: [V; 2],
+}
+
+extend<V> NodeV<V> {
+    const fn vals(self: *mut NodeV<V>) *mut V
+        ensures |r| r == (&mut unsafe (*self).vals[0]) as *mut V
+    {
+        return &mut unsafe (*self).vals[0];
+    }
+}
+
+fn raw_elem_clone<V: Clone>(n: *mut NodeV<V>) V
+    requires n != null
+{
+    return unsafe n.vals()[0].clone();
+}
+
+// Shared borrow of a &mut self field to a ghost lemma in a ptr_cast body does not escape self.m.
+struct GMod {
+    n: u64,
+}
+
+lemma touch_mod(m: &GMod)
+    ensures m.n == m.n
+{}
+
+struct GhostHolder
+    invariant self.p != null && Global::owns(self.p, 8, 8) && self.m.n == unsafe *self.p
+{
+    p: *mut u64,
+    ghost m: GMod,
+}
+
+extend GhostHolder {
+    fn update(self: &mut GhostHolder, v: u64)
+        panics if false
+    {
+        let q = self.p as *mut void;
+        let _ = q;
+        touch_mod(&self.m);
+        unsafe *self.p = v;
+        ghost self.m = GMod { n: v };
+    }
+}
+
+extend GhostHolder as Free {
+    fn free(self: &mut GhostHolder) {
+        let mut g = Global {};
+        unsafe g.dealloc(self.p, 8, 8);
+    }
+}
+
+// Pointer difference returned from an invariant-holding struct is allowed.
+struct SpanHolder
+    invariant self.base != null && self.base as usize <= self.cur as usize && Global::owns(self.base, 16, 8)
+{
+    base: *mut u8,
+    cur: *mut u8,
+}
+
+extend SpanHolder {
+    const fn used(self: &SpanHolder) usize {
+        return self.cur as usize - self.base as usize;
+    }
+}
+
+extend SpanHolder as Free {
+    fn free(self: &mut SpanHolder) {
+        let mut g = Global {};
+        unsafe g.dealloc(self.base, 16, 8);
+    }
+}
+
+// Fresh owning builder value beside a lent holder across a panicking call.
+struct OwnOne
+    invariant self.p == null || Global::owns(self.p, 8, 8)
+{
+    p: *mut u64,
+}
+
+extend OwnOne as Free {
+    fn free(self: &mut OwnOne) {
+        if self.p != null {
+            let mut g = Global {};
+            unsafe g.dealloc(self.p, 8, 8);
+            self.p = null;
+        }
+    }
+}
+
+fn fresh_beside_lent(src: &OwnOne) OwnOne
+    panics if true
+{
+    let mut dst = OwnOne { p: null };
+    if src.p != null {
+        let mut g = Global {};
+        let q = (unsafe g.alloc(8, 8)) as *mut u64;
+        unsafe *q = unsafe *src.p;
+        dst.p = q;
+    }
+    return dst;
+}
+
+// Ord::cmp writing a static counter directly proves, and generic K::cmp preserves heap memory
+// while keeping an invariant static's invariant.
+static mut CMP_COUNT: u64 = 0;
+static mut INV_CNT: u64 = 1 invariant INV_CNT > 0;
+
+struct CntKey {
+    v: u64,
+}
+
+extend CntKey as Eq {
+    pub fn eq(self: &CntKey, other: &CntKey) bool {
+        return self.v == other.v;
+    }
+}
+
+extend CntKey as Ord {
+    pub fn cmp(self: &CntKey, other: &CntKey) i32 {
+        unsafe CMP_COUNT += 1;
+        return self.v.cmp(&other.v);
+    }
+}
+
+fn generic_cmp_keeps_heap<K: Ord>(a: &K, b: &K, p: &u64) i32
+    ensures *p == old(*p)
+{
+    let c = a.cmp(b);
+    let g = unsafe INV_CNT;
+    assert g > 0 by {};
+    return c;
+}
+
+fn main() i32 {
+    let mut d = DrainLike::<u64> { p: null, rem: 0 };
+    let _ = d.next();
+    let mut g = Global {};
+    let pa = (unsafe g.alloc(8, 8)) as *mut u64;
+    let pb = (unsafe g.alloc(8, 8)) as *mut u64;
+    unsafe *pa = 7;
+    unsafe *pb = 0;
+    let mut pr = PairPtr { a: pa, b: pb };
+    raw_mut_write_u64(&mut pr);
+    unsafe g.dealloc(pr.a, 8, 8);
+    unsafe g.dealloc(pr.b, 8, 8);
+    let pba = (unsafe g.alloc(sizeof(BoxVal), alignof(BoxVal))) as *mut BoxVal;
+    let pbb = (unsafe g.alloc(sizeof(BoxVal), alignof(BoxVal))) as *mut BoxVal;
+    unsafe (*pba).x = 9;
+    unsafe (*pbb).x = 0;
+    let mut bp = BoxPair { ba: pba, bb: pbb };
+    raw_mut_write_field(&mut bp);
+    unsafe g.dealloc(bp.ba, sizeof(BoxVal), alignof(BoxVal));
+    unsafe g.dealloc(bp.bb, sizeof(BoxVal), alignof(BoxVal));
+    let mut nv = NodeV::<u64> { vals: [5, 6] };
+    let _ = raw_elem_clone::<u64>(&mut nv);
+    let hp = (unsafe g.alloc(8, 8)) as *mut u64;
+    unsafe *hp = 1;
+    let mut hd = GhostHolder { p: hp };
+    ghost hd.m = GMod { n: 1 };
+    hd.update(42);
+    let sp = (unsafe g.alloc(16, 8)) as *mut u8;
+    let sh = SpanHolder { base: sp, cur: sp };
+    let _ = sh.used();
+    let o = OwnOne { p: null };
+    let o2 = fresh_beside_lent(&o);
+    let _ = o2;
+    let a: u64 = 7;
+    let k1 = CntKey { v: 1 };
+    let k2 = CntKey { v: 2 };
+    let _ = generic_cmp_keeps_heap(&k1, &k2, &a);
+    return 0;
+})",
+        0,
+    );
+}
+
+// Negative soundness tests for panicking &mut unwind, held-block laundering sinks, raw-pointer
+// invalidation, unchecked overflow under panics if, non-pure generic const fn, and Ord::cmp laws.
+@test
+fn prover_soundness_rejections() {
+    const HOLD_H: str = M"(struct H
+    invariant self.p != null && Global::owns(self.p, 8, 8)
+{
+    p: *mut u64,
+}
+extend H as Free {
+    fn free(self: &mut H) {
+        let mut g = Global {};
+        unsafe g.dealloc(self.p, 8, 8);
+    }
+}
+)";
+    let mut b = cli::Batch::new("", "fn main() i32 {\n    return 0;\n}\n");
+    b.add(
+        "callee that may panic given &mut into held block must prove post-write invariant",
+        M"(struct Hold
+    invariant self.p != null && Global::owns(self.p, 8, 8) && unsafe *self.p == 7
+{
+    p: *mut u64,
+}
+extend Hold as Free {
+    fn free(self: &mut Hold) {
+        let mut g = Global {};
+        unsafe g.dealloc(self.p, 8, 8);
+    }
+}
+fn may_fail(x: &mut u64)
+    panics if true
+{
+    *x = 1;
+}
+fn bad()
+    panics if true
+{
+    let mut g = Global {};
+    let q = (unsafe g.alloc(8, 8)) as *mut u64;
+    unsafe *q = 7;
+    let t = Hold { p: q };
+    may_fail(unsafe &mut *t.p);
+    unsafe *t.p = 7;
+})",
+        "cannot prove the invariant of 'Hold'",
+    );
+    b.add(
+        "storing a pointer from an invariant-holding value in a static is rejected",
+        format("static mut LEAK: *mut u64 = null;\n{}fn bad(h: &H) {{\n    unsafe LEAK = h.p;\n}}", HOLD_H).as_str(),
+        "cannot store a pointer derived from an invariant-holding value in a static",
+    );
+    b.add(
+        "storing a pointer from an invariant-holding value in unrelated memory is rejected",
+        format("{}fn bad(h: &H, out: *mut *mut u64) {{\n    unsafe *out = h.p;\n}}", HOLD_H).as_str(),
+        "cannot store a pointer derived from an invariant-holding value in unrelated memory",
+    );
+    b.add(
+        "returning an integer cast from a pointer of an invariant-holding value is rejected",
+        format("{}fn bad(h: &H) usize {{\n    return h.p as usize;\n}}", HOLD_H).as_str(),
+        "cannot return an integer cast from a pointer of an invariant-holding value",
+    );
+    b.add(
+        "passing an integer cast from a pointer of an invariant-holding value to a writing call is rejected",
+        format(
+            "static mut SINK: usize = 0;\n{}fn record(a: usize) {{\n    unsafe SINK = a;\n}}\nfn bad(h: &H) {{\n    let a = h.p as usize;\n    record(a);\n}}",
+            HOLD_H,
+        ).as_str(),
+        "cannot pass an integer cast from a pointer of an invariant-holding value to a writing call",
+    );
+    b.add(
+        "raw-pointer write *s.a invalidates *s.a == 7",
+        M"(struct Pair {
+    a: *mut u64,
+    b: *mut u64,
+}
+fn bad(s: &mut Pair)
+    requires s.a != null && s.b != null && s.a != s.b && unsafe *s.a == 7
+    ensures unsafe *s.a == 7
+{
+    unsafe *s.a = 3;
+})",
+        "cannot prove this 'ensures' clause",
+    );
+    b.add(
+        "unchecked overflow under panics if wraps in release",
+        M"(fn bad(x: u64) u64
+    panics if x == u64::MAX
+    ensures |r| r as int == x as int + 1
+{
+    return x + 1;
+})",
+        "cannot prove this 'ensures' clause",
+    );
+    b.add(
+        "generic const fn writing through a raw pointer is not pure",
+        M"(struct Boxed<T> {
+    v: T,
+}
+const fn write_ret<T: Copy>(p: *mut T, x: T) Boxed<T>
+    requires p != null
+    ensures unsafe *p == x
+{
+    unsafe *p = x;
+    return Boxed::<T> { v: x };
+}
+fn bad(p: *mut u64)
+    requires p != null && unsafe *p == 1
+{
+    let _ = write_ret::<u64>(p, 2);
+    assert false by {};
+})",
+        "cannot prove this 'assert'",
+    );
+    b.add(
+        "Ord::cmp writing through a static pointer is rejected",
+        M"(static mut PTR: *mut u64 = null;
+struct BadK {
+    v: u64,
+}
+extend BadK as Eq {
+    pub fn eq(self: &BadK, other: &BadK) bool {
+        return self.v == other.v;
+    }
+}
+extend BadK as Ord {
+    pub fn cmp(self: &BadK, other: &BadK) i32 {
+        unsafe *PTR = 1;
+        return self.v.cmp(&other.v);
+    }
+})",
+        "cannot prove that this 'cmp' writes no memory",
+    );
+    b.add(
+        "generic Ord::cmp forgets invariant static value",
+        M"(static mut G: u64 = 1 invariant G > 0;
+fn bad<K: Ord>(a: &K, b: &K) {
+    let g0 = unsafe G;
+    let _ = a.cmp(b);
+    let g1 = unsafe G;
+    assert g1 == g0 by {};
+})",
+        "cannot prove this 'assert'",
+    );
+    b.add(
+        "asymmetric Ord::cmp is rejected",
+        M"(struct BadOrd {
+    v: u64,
+}
+extend BadOrd as Eq {
+    pub fn eq(self: &BadOrd, other: &BadOrd) bool {
+        return self.v == other.v;
+    }
+}
+extend BadOrd as Ord {
+    pub fn cmp(self: &BadOrd, other: &BadOrd) i32 {
+        return -1;
+    }
+})",
+        "cannot prove",
+    );
+    b.add(
+        "array of UnsafeCell cannot conform to Hash",
+        M"(import std::mem::cell as *;
+import std::spec::seq as *;
+struct ArrCell {
+    xs: [UnsafeCell<u64>; 2],
+}
+extend ArrCell as Eq {
+    spec fn equiv(self: &ArrCell, other: &ArrCell) bool {
+        return true;
+    }
+    pub fn eq(self: &ArrCell, other: &ArrCell) bool {
+        return true;
+    }
+    lemma equiv_refl(a: &ArrCell) {}
+    lemma equiv_sym(a: &ArrCell, b: &ArrCell) {}
+    lemma equiv_trans(a: &ArrCell, b: &ArrCell, c: &ArrCell) {}
+}
+extend ArrCell as Hash {
+    spec fn hash_chunks(self: &ArrCell) Seq<Seq<u8>> {
+        return Seq::<Seq<u8>>::empty();
+    }
+    lemma hash_equiv(a: &ArrCell, b: &ArrCell) {}
+    pub fn hash_into<H: Hasher>(self: &ArrCell, _h: &mut H) {}
+})",
+        "cannot conform to 'Hash': it may hold an 'UnsafeCell'",
+    );
+    h::expect_build_errs(b);
 }

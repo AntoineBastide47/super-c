@@ -63,7 +63,9 @@ unsafe extend<T: Sync, A: Allocator + Sync> Deque<T, A> as Sync {}
 
 /// A fixed-capacity double-ended queue: a ring of N inline slots, no allocation. N must be a power of two
 /// (a build error otherwise). Send and Sync when T is.
-pub struct RingBuffer<T, const N: usize> {
+pub struct RingBuffer<T, const N: usize>
+    invariant N.is_power_of_two() && self.head < N && self.len <= N
+{
     data: [T; N], // inline slots; only the `len` slots from `head` around the ring hold live elements
     head: usize, // slot of the front element
     len: usize, // elements in use
@@ -122,6 +124,26 @@ spec fn ring<T>(b: Seq<T>, h: usize, m: usize, n: usize) Seq<T>
     } else {
         ring(b, h, m, n - 1).push(b[(h + (n - 1) & m) as int])
     };
+}
+
+// Two rings of `n` elements are equivalent where the elements of their slots are, in order.
+lemma ring_equiv<T: Eq>(b: Seq<T>, h: usize, m: usize, c: Seq<T>, g: usize, l: usize, n: usize)
+    requires m < ZST_CAP && h <= m && n <= m + 1 && b.len() > m as int
+    requires l < ZST_CAP && g <= l && n <= l + 1 && c.len() > l as int
+    requires forall k in 0..n { T::equiv(&b[(h + k & m) as int], &c[(g + k & l) as int]) }
+    ensures seq_equiv(ring(b, h, m, n), ring(c, g, l, n))
+{
+    ring_len(b, h, m, n);
+    ring_len(c, g, l, n);
+    let mut i: usize = 0;
+    while i < n
+        invariant i <= n && forall k in 0..i as int { T::equiv(&ring(b, h, m, n)[k], &ring(c, g, l, n)[k]) }
+        decreases n - i
+    {
+        ring_index(b, h, m, n, i);
+        ring_index(c, g, l, n, i);
+        i += 1;
+    }
 }
 
 // The ring of `n` elements: the ring of `n - 1`, then the element in slot `h + n - 1`.
@@ -242,6 +264,18 @@ lemma ring_skip<T>(b: Seq<T>, h: usize, m: usize, n: usize)
         ring_skip_step(b, h, m, n);
     }
 }
+
+// A power of two less one is the mask of its slots.
+lemma pow2_mask(n: usize)
+    requires n.is_power_of_two()
+    ensures n >= 1 && (n - 1 & n) == 0
+{}
+
+// Any position's bits below the power of two `c` name a slot.
+lemma mask_lt(x: usize, c: usize)
+    requires c > 0 && (c & c - 1) == 0
+    ensures (x & c - 1) < c
+{}
 
 // A position at most `m`, a power of two less one, is its own slot.
 lemma low_mask(x: usize, m: usize)
@@ -442,30 +476,7 @@ const fn reverse_raw<T>(p: *mut T, n: usize) {
     }
 }
 
-// The shared bodies of the Eq, Hash and Format conformances, over the elements in order.
-fn ring_eq<T: Eq>(a: RingIter<T>, b: RingIter<T>) bool {
-    let (na, _) = a.size_hint();
-    let (nb, _) = b.size_hint();
-    if na != nb {
-        return false;
-    }
-    let mut ib = b;
-    for x in a {
-        if !x.eq(ib.next().unwrap()) {
-            return false;
-        }
-    }
-    return true;
-}
-
-fn ring_hash_into<T: Hash, H: Hasher>(it: RingIter<T>, h: &mut H) {
-    let (n, _) = it.size_hint();
-    h.write_u64(n as u64);
-    for e in it {
-        e.hash_into(h);
-    }
-}
-
+// The shared body of the Format conformances, over the elements in order.
 fn ring_fmt<T: Format>(it: RingIter<T>) String {
     let mut s = String::from_str("[");
     let mut first = true;
@@ -567,6 +578,14 @@ extend<T, A: Allocator> Deque<T, A> {
         ensures |r| r == self.cap
     {
         return self.cap;
+    }
+
+    // Element `i` of the view is the element of its slot.
+    lemma view_at(d: &Deque<T, A>, i: usize)
+        requires i < d.len
+        ensures d.view()[i as int] == block(d.ptr)[(d.head + i & d.cap - 1) as int]
+    {
+        ring_index(block(d.ptr), d.head, d.cap - 1, d.len, i);
     }
 
     // The slot of logical index `i`.
@@ -1339,7 +1358,10 @@ extend<T, const N: usize> RingBuffer<T, N> {
         return &unsafe self.data[0];
     }
 
-    const fn ptr_mut(self: &mut RingBuffer<T, N>) *mut T {
+    const fn ptr_mut(self: &mut RingBuffer<T, N>) *mut T
+        ensures |r| r as *const T == (&self.data[0]) as *const T
+        ensures self.head == old(self.head) && self.len == old(self.len)
+    {
         return &mut unsafe self.data[0];
     }
 
@@ -1580,28 +1602,121 @@ extend<T: Clone, A: Allocator + Default> Deque<T, A> as From<[]T> {
 extend<T: Clone, A: Allocator> Deque<T, A> as Clone {
     /// A deep copy on a copy of the allocator handle: the elements are cloned in order into one run.
     pub fn clone(self: &Deque<T, A>) Deque<T, A> {
-        let n = self.len;
+        let n = self.len();
         let mut out = Deque::<T, A>::with_capacity_in(self.alloc, n);
         for i in 0..n
             invariant out.invariant() && out.len == i && n <= Deque::<T, A>::max_cap()
+            invariant out.view().len() == i as int && forall k in 0..out.view().len() {
+                clone_keeps(&self.view()[k], &out.view()[k])
+            }
         {
+            Deque::<T, A>::view_at(self, i);
             let e = (unsafe self.ptr[self.slot(i)]).clone();
             out.push_back(e);
         }
+        assert n as int == self.view().len() by {};
+        assert out.view().len() == n as int by {};
         return out;
     }
 }
 
 extend<T: Eq, A: Allocator> Deque<T, A> as Eq {
+    /// The same length, and equivalent elements in order.
+    spec fn equiv(self: &Deque<T, A>, other: &Deque<T, A>) bool {
+        return seq_equiv(self.view(), other.view());
+    }
+
     pub fn eq(self: &Deque<T, A>, other: &Deque<T, A>) bool {
-        return ring_eq(self.iter(), other.iter());
+        // The views' lengths are the lengths.
+        if self.cap != 0 {
+            ring_len(block(self.ptr), self.head, self.cap - 1, self.len);
+        }
+        if other.cap != 0 {
+            ring_len(block(other.ptr), other.head, other.cap - 1, other.len);
+        }
+        if self.len != other.len {
+            return false;
+        }
+        if self.len == 0 {
+            return true;
+        }
+        let mut i: usize = 0;
+        while i < self.len
+            invariant i <= self.len && self.len == other.len
+            invariant forall k in 0..i {
+                T::equiv(
+                    &block(self.ptr)[(self.head + k & self.cap - 1) as int],
+                    &block(other.ptr)[(other.head + k & other.cap - 1) as int],
+                )
+            }
+        {
+            // The slots, with no call: the elements are read in one memory state.
+            let x = self.head + i & self.cap - 1;
+            let y = other.head + i & other.cap - 1;
+            mask_lt(self.head + i, self.cap);
+            mask_lt(other.head + i, other.cap);
+            if unsafe self.ptr[x] != unsafe other.ptr[y] {
+                ring_index(block(self.ptr), self.head, self.cap - 1, self.len, i);
+                ring_index(block(other.ptr), other.head, other.cap - 1, other.len, i);
+                assert !T::equiv(&self.view()[i as int], &other.view()[i as int]) by {};
+                return false;
+            }
+            i += 1;
+        }
+        ring_equiv(block(self.ptr), self.head, self.cap - 1, block(other.ptr), other.head, other.cap - 1, self.len);
+        return true;
+    }
+
+    lemma equiv_refl(a: &Deque<T, A>) {
+        seq_equiv_refl(a.view());
+    }
+
+    lemma equiv_sym(a: &Deque<T, A>, b: &Deque<T, A>) {
+        seq_equiv_sym(a.view(), b.view());
+    }
+
+    lemma equiv_trans(a: &Deque<T, A>, b: &Deque<T, A>, c: &Deque<T, A>) {
+        seq_equiv_trans(a.view(), b.view(), c.view());
     }
 }
 
 extend<T: Hash, A: Allocator> Deque<T, A> as Hash {
+    spec fn hash_chunks(self: &Deque<T, A>) Seq<Seq<u8>> {
+        return chunks_of(chunk_u64(self.len as u64), self.view(), self.view().len());
+    }
+
+    lemma hash_equiv(a: &Deque<T, A>, b: &Deque<T, A>) {
+        if a.cap != 0 {
+            ring_len(block(a.ptr), a.head, a.cap - 1, a.len);
+        }
+        if b.cap != 0 {
+            ring_len(block(b.ptr), b.head, b.cap - 1, b.len);
+        }
+        chunks_of_equiv(chunk_u64(a.len as u64), a.view(), b.view(), a.view().len());
+    }
+
     /// The length, then every element through its own `hash_into`, front to back.
     pub fn hash_into<H: Hasher>(self: &Deque<T, A>, h: &mut H) {
-        ring_hash_into(self.iter(), h);
+        if self.cap != 0 {
+            ring_len(block(self.ptr), self.head, self.cap - 1, self.len);
+        }
+        ghost let h0 = &old(*h);
+        after_one(h0, le_u64(self.len as u64));
+        h.write_u64(self.len as u64);
+        for i in 0..self.len
+            invariant *h == after_all(h0, chunks_of(chunk_u64(self.len as u64), self.view(), i as int))
+        {
+            ring_index(block(self.ptr), self.head, self.cap - 1, self.len, i);
+            ghost let m = &*h;
+            let x = self.slot(i);
+            (unsafe self.ptr[x]).hash_into(h);
+            after_all_concat(
+                h0,
+                m,
+                chunks_of(chunk_u64(self.len as u64), self.view(), i as int),
+                self.view()[i as int].hash_chunks(),
+            );
+        }
     }
 }
 
@@ -1673,30 +1788,141 @@ extend<T: Clone, const N: usize> RingBuffer<T, N> as From<[]T> {
 }
 
 extend<T: Clone, const N: usize> RingBuffer<T, N> as Clone {
-    /// A deep copy: the elements are cloned in order, the front in slot 0.
+    /// A deep copy: each element's clone in its slot.
     pub fn clone(self: &RingBuffer<T, N>) RingBuffer<T, N> {
-        let mut out = RingBuffer::<T, N>::new();
-        let p = out.ptr_mut();
-        let mut i: usize = 0;
-        for e in self.iter() {
-            unsafe p[i] = e.clone();
-            i += 1;
+        // The slots of the elements are written below, each with a clone of the element in the same slot.
+        let mut out = Uninit::<RingBuffer<T, N>> { none: 0 };
+        let p = (&mut unsafe out.value.data[0]) as *mut T;
+        pow2_mask(N);
+        for i in 0..self.len
+            invariant forall k in 0..i {
+                clone_keeps(&self.data[self.head + k & N - 1], &unsafe out.value.data[self.head + k & N - 1])
+            }
+        {
+            let s = self.head + i & N - 1;
+            assert s < N by {};
+            unsafe p[s] = (unsafe self.data[s]).clone();
         }
-        out.len = self.len;
-        return out;
+        out.value.head = self.head;
+        out.value.len = self.len;
+        return unsafe out.value;
     }
 }
 
 extend<T: Eq, const N: usize> RingBuffer<T, N> as Eq {
+    /// The same length, and equivalent elements in order.
+    spec fn equiv(self: &RingBuffer<T, N>, other: &RingBuffer<T, N>) bool {
+        return self.len == other.len && forall k in 0..self.len {
+            T::equiv(&self.data[self.head + k & N - 1], &other.data[other.head + k & N - 1])
+        };
+    }
+
     pub fn eq(self: &RingBuffer<T, N>, other: &RingBuffer<T, N>) bool {
-        return ring_eq(self.iter(), other.iter());
+        if self.len != other.len {
+            return false;
+        }
+        // Slot by slot, with no call: the elements are read in one memory state.
+        let mut i: usize = 0;
+        while i < self.len
+            invariant i <= self.len && self.len == other.len
+            invariant forall k in 0..i {
+                T::equiv(&self.data[self.head + k & N - 1], &other.data[other.head + k & N - 1])
+            }
+        {
+            if self.data[self.head + i & N - 1] != other.data[other.head + i & N - 1] {
+                return false;
+            }
+            i += 1;
+        }
+        return true;
+    }
+
+    lemma equiv_refl(a: &RingBuffer<T, N>) {
+        let mut i: usize = 0;
+        while i < a.len
+            invariant i <= a.len && forall k in 0..i {
+                T::equiv(&a.data[a.head + k & N - 1], &a.data[a.head + k & N - 1])
+            }
+            decreases a.len - i
+        {
+            T::equiv_refl(&a.data[a.head + i & N - 1]);
+            i += 1;
+        }
+    }
+
+    lemma equiv_sym(a: &RingBuffer<T, N>, b: &RingBuffer<T, N>) {
+        let mut i: usize = 0;
+        while i < a.len
+            invariant i <= a.len && forall k in 0..i {
+                T::equiv(&b.data[b.head + k & N - 1], &a.data[a.head + k & N - 1])
+            }
+            decreases a.len - i
+        {
+            T::equiv_sym(&a.data[a.head + i & N - 1], &b.data[b.head + i & N - 1]);
+            i += 1;
+        }
+    }
+
+    lemma equiv_trans(a: &RingBuffer<T, N>, b: &RingBuffer<T, N>, c: &RingBuffer<T, N>) {
+        let mut i: usize = 0;
+        while i < a.len
+            invariant i <= a.len && forall k in 0..i {
+                T::equiv(&a.data[a.head + k & N - 1], &c.data[c.head + k & N - 1])
+            }
+            decreases a.len - i
+        {
+            T::equiv_trans(&a.data[a.head + i & N - 1], &b.data[b.head + i & N - 1], &c.data[c.head + i & N - 1]);
+            i += 1;
+        }
+    }
+}
+
+// The chunks of `r`'s length, then of its first `n` elements: what a `RingBuffer` writes.
+spec fn rb_chunks<T: Hash, const N: usize>(r: &RingBuffer<T, N>, n: usize) Seq<Seq<u8>>
+    requires n <= r.len
+    decreases n
+{
+    return if n == 0 {
+        chunk_u64(r.len as u64)
+    } else {
+        rb_chunks(r, n - 1).concat(r.data[r.head + (n - 1) & N - 1].hash_chunks())
+    };
+}
+
+// Equivalent ring buffers write equal chunks below `n`.
+lemma rb_chunks_equiv<T: Hash, const N: usize>(a: &RingBuffer<T, N>, b: &RingBuffer<T, N>, n: usize)
+    requires n <= a.len && a.len == b.len
+    requires forall k in 0..a.len { T::equiv(&a.data[a.head + k & N - 1], &b.data[b.head + k & N - 1]) }
+    ensures rb_chunks(a, n) == rb_chunks(b, n)
+    decreases n
+{
+    if n > 0 {
+        rb_chunks_equiv(a, b, n - 1);
+        T::hash_equiv(&a.data[a.head + (n - 1) & N - 1], &b.data[b.head + (n - 1) & N - 1]);
     }
 }
 
 extend<T: Hash, const N: usize> RingBuffer<T, N> as Hash {
+    spec fn hash_chunks(self: &RingBuffer<T, N>) Seq<Seq<u8>> {
+        return rb_chunks(self, self.len);
+    }
+
+    lemma hash_equiv(a: &RingBuffer<T, N>, b: &RingBuffer<T, N>) {
+        rb_chunks_equiv(a, b, a.len);
+    }
+
     /// The length, then every element through its own `hash_into`, front to back.
     pub fn hash_into<H: Hasher>(self: &RingBuffer<T, N>, h: &mut H) {
-        ring_hash_into(self.iter(), h);
+        ghost let h0 = &old(*h);
+        after_one(h0, le_u64(self.len as u64));
+        h.write_u64(self.len as u64);
+        for i in 0..self.len
+            invariant *h == after_all(h0, rb_chunks(self, i))
+        {
+            ghost let m = &*h;
+            self.data[self.head + i & N - 1].hash_into(h);
+            after_all_concat(h0, m, rb_chunks(self, i), self.data[self.head + i & N - 1].hash_chunks());
+        }
     }
 }
 

@@ -135,17 +135,12 @@ fn partial_limb_widths() {
     assert_eq(Int::<20>::cast_signed(&w).to_i64(), -3i64);
 }
 
-@test
-fn width_is_the_generic_argument() {
-    assert_eq(u128::bits(), 128);
-    assert_eq(u128::bytes(), 16);
-    assert_eq(u128::limbs(), 2);
-    assert_eq(u1024::limbs(), 16);
-    assert_eq(i256::bits(), 256);
+lemma width_is_the_generic_argument()
+    ensures u128::bits() == 128 && u128::bytes() == 16 && u128::limbs() == 2
+    ensures u1024::limbs() == 16 && i256::bits() == 256
     // The value is exactly its limbs: no tag, no padding, no allocator.
-    assert_eq(sizeof(u128), 16);
-    assert_eq(sizeof(i512), 64);
-}
+    ensures sizeof(u128) == 16 && sizeof(i512) == 64
+{}
 
 // A carry out of limb 0 is the whole reason the type exists.
 @test

@@ -2,29 +2,7 @@
 // proves the high-bit invariant: no set bit past the length, seen through `ones`, `count_ones` and `words`.
 import std::collections::bits as *;
 import std::math::random as *;
-
-// A hasher that records the stream, so a test compares the bytes a value feeds.
-struct Tape {
-    pub bytes: Vector<u8>,
-}
-
-extend Tape {
-    fn new() Tape {
-        return Tape { bytes: Vector::<u8>::new() };
-    }
-}
-
-extend Tape as Hasher {
-    pub fn write(self: &mut Tape, bytes: []u8) {
-        for b in bytes {
-            self.bytes.push(b);
-        }
-    }
-
-    pub fn finish(self: &Tape) u64 {
-        return self.bytes.len() as u64;
-    }
-}
+import tests::stdlib::tape as *;
 
 // Counts the calls and the live bytes of the blocks it forwards to Global.
 struct Counts {
@@ -475,20 +453,27 @@ fn ones_is_double_ended() {
     ones_from_both_ends::<1000>(7);
 }
 
+// `from_u64` keeps exactly the values below 2^N, each as itself, bit i at bit i.
+lemma from_u64_round_trips<const N: usize>(v: u64)
+    requires N <= 64
+    ensures BitSet::<N>::from_u64(v).is_some() == (N == 64 || v >> N as u64 == 0)
+    ensures switch BitSet::<N>::from_u64(v) {
+        Some(s) => s.to_u64() == v,
+        None => true,
+    }
+{}
+
+lemma from_u64_puts_bit_i_at_i(v: u64)
+    ensures switch BitSet::<64>::from_u64(v) {
+        Some(s) => s.get(0) == ((v & 1) != 0) && s.get(63) == (v >> 63 != 0),
+        None => false,
+    }
+{}
+
 @test
 fn bitset_u64_round_trip() {
-    let a = BitSet::<64>::from_u64(0x8000000000000001).unwrap();
-    assert(a.get(0) && a.get(63));
-    assert_eq(a.count_ones(), 2);
-    assert_eq(a.to_u64(), 0x8000000000000001u64);
-    assert_eq(BitSet::<64>::from_u64(u64::MAX).unwrap().to_u64(), u64::MAX);
-    let b = BitSet::<63>::from_u64(0x7fffffffffffffff).unwrap();
-    assert(b.all());
-    assert(BitSet::<63>::from_u64(0x8000000000000000).is_none());
-    assert(BitSet::<1>::from_u64(2).is_none());
-    assert_eq(BitSet::<1>::from_u64(1).unwrap().to_u64(), 1u64);
-    assert(BitSet::<0>::from_u64(1).is_none());
-    assert_eq(BitSet::<0>::from_u64(0).unwrap().to_u64(), 0u64);
+    assert_eq(BitSet::<64>::from_u64(0x8000000000000001).unwrap().count_ones(), 2);
+    assert(BitSet::<63>::from_u64(0x7fffffffffffffff).unwrap().all());
     assert_eq(BitSet::<10>::full().to_u64(), 1023u64);
 }
 
@@ -561,17 +546,20 @@ fn bitset_and_bitvec_hash_alike() {
     v.set(2, true);
     v.set(69, true);
     assert_eq(hash(&s), hash(&v));
-    let mut ts = Tape::new();
-    s.hash_into(&mut ts);
-    let mut tv = Tape::new();
-    v.hash_into(&mut tv);
-    assert(ts.bytes == tv.bytes);
-    assert_eq(ts.bytes.len(), 8 + 2 * 8);
-    assert_eq(*ts.bytes.at(0), 70u8);
+    let mut bs = Vector::<u8>::new();
+    let mut tbs = Tape::of(&mut bs);
+    s.hash_into(&mut tbs);
+    let mut bv = Vector::<u8>::new();
+    let mut tbv = Tape::of(&mut bv);
+    v.hash_into(&mut tbv);
+    assert(bs == bv);
+    assert_eq(bs.len(), 8 + 2 * 8);
+    assert_eq(*bs.at(0), 70u8);
     let w = BitVec::<Global>::with_len(71, false);
-    let mut tw = Tape::new();
-    w.hash_into(&mut tw);
-    assert(tw.bytes != tv.bytes);
+    let mut bw = Vector::<u8>::new();
+    let mut tbw = Tape::of(&mut bw);
+    w.hash_into(&mut tbw);
+    assert(bw != bv);
 }
 
 @test(should_panic)

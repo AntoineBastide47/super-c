@@ -1026,7 +1026,7 @@ fn duplicate_attributes() {
     );
     h::expect_ok(
         "each attribute once",
-        "@derive(Format, Hash)\n@reflect(a, b = 1)\n@platform(windows | macos | linux | wasm | ios | android)\n@align(16)\nstruct S { pub x: i32 }\n@cold\n@noinline\nfn f() {}\nfn main() i32 { f(); return sizeof(S) as i32 - 16; }\n",
+        "@derive(Format, Eq, Hash)\n@reflect(a, b = 1)\n@platform(windows | macos | linux | wasm | ios | android)\n@align(16)\nstruct S { pub x: i32 }\n@cold\n@noinline\nfn f() {}\nfn main() i32 { f(); return sizeof(S) as i32 - 16; }\n",
     );
 }
 

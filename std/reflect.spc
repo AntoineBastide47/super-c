@@ -73,6 +73,8 @@
 // declaration, which expands to exactly those extends: derives the implementation; defining the
 // method overrides it.
 
+import std::spec::seq as *;
+
 /// `"Name { a: 1, b: x }"` for any struct, tuple, or union whose fields all satisfy `Format`.
 pub fn reflect_string<T>(v: &T) String {
     let ti = type_info::<T>();
@@ -148,14 +150,84 @@ pub fn reflect_variant_hash_into<T, H: Hasher>(e: &T, h: &mut H) {
     }
 }
 
-/// The derived `hash_into` of `v`: field-wise for structs and tuples, variant-wise for enums.
-pub fn reflect_any_hash_into<T, H: Hasher>(v: &T, h: &mut H) {
+/// The chunks the derived `hash_into` writes: each field's `Hash::hash_chunks` in declaration order; of an
+/// enum the active variant's tag (`write_u64`), then its payloads'. The prover's model, as
+/// `reflect_any_hash_into` writes it.
+@trusted
+pub spec fn reflect_hash_chunks<T>(v: &T) Seq<Seq<u8>>;
+
+/// Values equivalent field-wise (`reflect_equiv`) write equal derived chunks: each field's `Hash` proves
+/// it of its own (`Hash::hash_equiv`).
+@trusted
+pub lemma reflect_hash_equiv<T>(a: &T, b: &T)
+    requires reflect_equiv(a, b)
+    ensures reflect_hash_chunks(a) == reflect_hash_chunks(b);
+
+/// The derived `hash_into` of `v`: field-wise for structs and tuples, variant-wise for enums. Its
+/// `ensures` is the prover's model of the reflection (`reflect_hash_chunks`).
+pub fn reflect_any_hash_into<T, H: Hasher>(v: &T, h: &mut H)
+    ensures *h == after_all(&old(*h), reflect_hash_chunks(v))
+{
     if type_info::<T>().kind == TypeTag::Enum {
         reflect_variant_hash_into(v, h);
         return;
     }
     reflect_hash_into(v, h);
 }
+
+/// The derived equivalence: of a built-in value its identity; of a struct or a tuple each field's `Eq::equiv`
+/// with the other's same field; of an enum the same active variant and each payload's. An equivalence, as
+/// each field's is (`reflect_equiv_refl`, `reflect_equiv_sym`, `reflect_equiv_trans`). The prover's model:
+/// it gives a built-in value's identity, and `reflect_any_eq` decides it.
+@trusted
+pub spec fn reflect_equiv<T>(a: &T, b: &T) bool;
+
+/// The law of `Clone`: `b`, a clone of `a`, is equivalent to it (`T::equiv(b, a)` and `T::equiv(a, b)`) where `T`
+/// has `Eq` and holds no cell; else any value (a clone that writes a cell two members share can change the other one). The
+/// prover's model: it gives that meaning at each type.
+@trusted
+pub spec fn clone_keeps<T>(a: &T, b: &T) bool;
+
+@trusted
+pub lemma reflect_equiv_refl<T>(a: &T)
+    ensures reflect_equiv(a, a);
+
+@trusted
+pub lemma reflect_equiv_sym<T>(a: &T, b: &T)
+    requires reflect_equiv(a, b)
+    ensures reflect_equiv(b, a);
+
+@trusted
+pub lemma reflect_equiv_trans<T>(a: &T, b: &T, c: &T)
+    requires reflect_equiv(a, b) && reflect_equiv(b, c)
+    ensures reflect_equiv(a, c);
+
+/// The derived strict order: of a built-in value its numeric order (`false` before `true`, a `char` by its
+/// code); of a struct or a tuple the first field that is not `Eq::equiv` to the other's same field
+/// decides by its `Ord::less`; of an enum the active variant's index, then its payloads alike. A strict
+/// order whose incomparable values are the `reflect_equiv` ones, as each field's is (`reflect_less_irrefl`,
+/// `reflect_less_trans`, `reflect_less_total`, `reflect_less_equiv`). The prover's model: it gives a
+/// built-in value's order, and `reflect_any_cmp` decides it.
+@trusted
+pub spec fn reflect_less<T>(a: &T, b: &T) bool;
+
+@trusted
+pub lemma reflect_less_irrefl<T>(a: &T)
+    ensures !reflect_less(a, a);
+
+@trusted
+pub lemma reflect_less_trans<T>(a: &T, b: &T, c: &T)
+    requires reflect_less(a, b) && reflect_less(b, c)
+    ensures reflect_less(a, c);
+
+@trusted
+pub lemma reflect_less_total<T>(a: &T, b: &T)
+    ensures reflect_less(a, b) || reflect_equiv(a, b) || reflect_less(b, a);
+
+@trusted
+pub lemma reflect_less_equiv<T>(a: &T, b: &T, c: &T)
+    requires reflect_equiv(a, b)
+    ensures reflect_less(a, c) == reflect_less(b, c) && reflect_less(c, a) == reflect_less(c, b);
 
 /// Field-by-field equality through each field's own `Eq`, in declaration order: `fields(a, b)`
 /// pairs every field with the other subject's same field.
@@ -240,7 +312,9 @@ pub fn reflect_variant_cmp<T>(a: &T, b: &T) i32 {
 }
 
 /// The derived equality of `a` and `b`. Panics: T is a union.
-pub fn reflect_any_eq<T>(a: &T, b: &T) bool {
+pub fn reflect_any_eq<T>(a: &T, b: &T) bool
+    ensures |r| r == reflect_equiv(a, b)
+{
     if type_info::<T>().kind == TypeTag::Union {
         panic("a derived 'eq' covers structs, tuples, and enums; write it by hand for a union");
     }
@@ -251,7 +325,9 @@ pub fn reflect_any_eq<T>(a: &T, b: &T) bool {
 }
 
 /// The derived ordering of `a` and `b` (negative, zero, positive). Panics: T is a union.
-pub fn reflect_any_cmp<T>(a: &T, b: &T) i32 {
+pub fn reflect_any_cmp<T>(a: &T, b: &T) i32
+    ensures |r| r < 0 == reflect_less(a, b) && r > 0 == reflect_less(b, a) && r == 0 == reflect_equiv(a, b)
+{
     if type_info::<T>().kind == TypeTag::Union {
         panic("a derived 'cmp' covers structs, tuples, and enums; write it by hand for a union");
     }
@@ -264,7 +340,9 @@ pub fn reflect_any_cmp<T>(a: &T, b: &T) i32 {
 /// A fresh deep copy built field by field: every field of an empty `Uninit` T is written with the
 /// clone of the source's field through its own `Clone`. Enums need the active variant CONSTRUCTED,
 /// and a union's overlapping fields cannot be cloned independently, so both refuse loudly.
-pub fn reflect_clone<T>(v: &T) T {
+pub fn reflect_clone<T>(v: &T) T
+    ensures |r| clone_keeps(v, &r)
+{
     if type_info::<T>().kind == TypeTag::Enum || type_info::<T>().kind == TypeTag::Union {
         panic("a derived 'clone' covers structs and tuples; write it by hand for an enum or union");
     }

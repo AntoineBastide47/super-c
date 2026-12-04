@@ -9,6 +9,8 @@
 // Borrowed iterators (`bytes`, `chars`, `split`, `lines`) live at the bottom of this module as small
 // cursor structs implementing `Iterator`, so `for b in s.bytes() { .. }` works.
 
+import std::spec::seq as *;
+
 extern "C" {
     fn memcmp(a: *const void, b: *const void, n: usize) i32;
 }
@@ -259,19 +261,69 @@ unsafe extend str as Sync {}
 // Standard-interface conformances. `eq`/`cmp` take `other: &str` (the `&Self` convention), so `str` works
 // behind `T: Eq`/`T: Ord` bounds and the `==`/`<` operators dispatch to it.
 extend str as Eq {
+    /// The same bytes.
+    spec fn equiv(self: &str, other: &str) bool {
+        return self.view() == other.view();
+    }
+
     @always_inline
     pub const fn eq(self: &str, other: &str) bool {
-        if self.len != other.len {
+        if self.len() != other.len() {
             return false;
         }
-        if self.len == 0 {
+        if self.len() == 0 {
             return true;
         }
-        return unsafe memcmp(self.ptr, other.ptr, self.len) == 0;
+        return unsafe memcmp(self.ptr(), other.ptr(), self.len()) == 0;
     }
+
+    lemma equiv_refl(a: &str) {}
+
+    lemma equiv_sym(a: &str, b: &str) {}
+
+    lemma equiv_trans(a: &str, b: &str, c: &str) {}
+}
+
+/// The lexicographic order of byte sequences (`seq_less` of `u8`): the sign of a `memcmp` of them, which the
+/// prover's model of `memcmp` gives.
+pub spec fn bytes_less(a: Seq<u8>, b: Seq<u8>) bool {
+    return seq_less(a, b);
+}
+
+/// Byte sequences `a` and `b` whose first `n` bytes, `n` at most both lengths, decide where they differ:
+/// their order is those bytes' (`bytes_less`), and where those are the same, the shorter is less and
+/// equal lengths are the same sequence.
+pub lemma bytes_prefix(a: Seq<u8>, b: Seq<u8>, n: int)
+    requires 0 <= n && n <= a.len() && n <= b.len() && (n == a.len() || n == b.len())
+    ensures a.subrange(0, n) != b.subrange(0, n) ==> seq_less(a, b) == bytes_less(a.subrange(0, n), b.subrange(0, n))
+    ensures a.subrange(0, n) != b.subrange(0, n) ==> seq_less(b, a) == bytes_less(b.subrange(0, n), a.subrange(0, n))
+    ensures a.subrange(0, n) == b.subrange(0, n) ==> seq_less(a, b) == a.len() < b.len() && seq_less(b, a) == b.len() < a.len()
+    ensures a.subrange(0, n) == b.subrange(0, n) ==> a == b == (a.len() == b.len())
+    ensures (n == a.len() ==> a.subrange(0, n) == a) && (n == b.len() ==> b.subrange(0, n) == b)
+{
+    let x = a.subrange(0, n);
+    let y = b.subrange(0, n);
+    seq_diff_facts(x, y, 0);
+    let d = seq_diff(x, y, 0);
+    assert forall j in 0..n { x[j] == a[j] && y[j] == b[j] } by {};
+    if d < n {
+        seq_diff_is(a, b, d);
+    } else {
+        seq_diff_is(a, b, n);
+        assert x == y by {};
+    }
+    seq_diff_sym(a, b);
+    seq_diff_sym(x, y);
+    assert n == a.len() ==> x == a by {};
+    assert n == b.len() ==> y == b by {};
 }
 
 extend str as Ord {
+    /// The bytes' lexicographic order (`seq_less`).
+    spec fn less(self: &str, other: &str) bool {
+        return seq_less(self.view(), other.view());
+    }
+
     /// Lexicographic byte comparison: <0 if self < other, 0 if equal, >0 if self > other. Shorter strings
     /// sort before longer ones sharing their prefix.
     pub const fn cmp(self: &str, other: &str) i32 {
@@ -279,6 +331,7 @@ extend str as Ord {
         if other.len < n {
             n = other.len;
         }
+        bytes_prefix(self.view(), other.view(), n as int);
         if n > 0 {
             let c = unsafe memcmp(self.ptr, other.ptr, n);
             if c != 0 {
@@ -293,13 +346,44 @@ extend str as Ord {
         }
         return 0;
     }
+
+    lemma less_irrefl(a: &str) {
+        seq_less_irrefl(a.view());
+    }
+
+    lemma less_trans(a: &str, b: &str, c: &str) {
+        seq_less_trans(a.view(), b.view(), c.view());
+    }
+
+    lemma less_total(a: &str, b: &str) {
+        seq_less_total(a.view(), b.view());
+        if seq_equiv(a.view(), b.view()) {
+            bytes_equiv(a.view(), b.view());
+        }
+    }
+
+    lemma less_equiv(a: &str, b: &str, c: &str) {
+        seq_equiv_refl(a.view());
+        seq_less_equiv(a.view(), b.view(), c.view());
+    }
 }
 
 extend str as Hash {
+    spec fn hash_chunks(self: &str) Seq<Seq<u8>> {
+        return Seq::<Seq<u8>>::empty().push(self.view()).push(Seq::<u8>::empty().push(0xFF));
+    }
+
+    lemma hash_equiv(a: &str, b: &str) {}
+
     /// The bytes, then a 0xFF terminator that no UTF-8 text contains, so the boundary between two
     /// strings of a key is part of what the hasher sees.
     pub fn hash_into<H: Hasher>(self: &str, h: &mut H) {
-        h.write(unsafe Slice::<u8> { ptr: self.ptr, len: self.len });
+        ghost let h0 = &old(*h);
+        let b = unsafe Slice::<u8> { ptr: self.ptr, len: self.len };
+        assert b.view() == self.view() by {};
+        h.write(b);
+        after_one(h0, self.view());
+        after_push(h0, Seq::<Seq<u8>>::empty().push(self.view()), Seq::<u8>::empty().push(0xFF));
         h.write_u8(0xFF);
     }
 }

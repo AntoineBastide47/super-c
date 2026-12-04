@@ -4,6 +4,7 @@
 
 import std::hash::keyed as keyed;
 import std::math::random as random;
+import std::spec::seq as *;
 
 // SipHash-2-4 of the messages 00, 00 01, .. (lengths 0 to 63) under the key 00 01 .. 0f: the
 // reference implementation's vectors.h (github.com/veorq/SipHash, CC0). Values 0 and 15 are the ones
@@ -256,7 +257,14 @@ extend Counted as Eq {
 }
 
 extend Counted as Hash {
+    spec fn hash_chunks(self: &Counted) Seq<Seq<u8>> {
+        return Seq::<Seq<u8>>::empty().push(le_u64(self.v));
+    }
+
+    lemma hash_equiv(a: &Counted, b: &Counted) {}
+
     pub fn hash_into<H: Hasher>(self: &Counted, h: &mut H) {
+        after_one(&*h, le_u64(self.v));
         h.write_u64(self.v);
     }
 }

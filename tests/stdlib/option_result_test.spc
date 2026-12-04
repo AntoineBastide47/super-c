@@ -4,10 +4,7 @@
 // hashing (`hash` and `hash_into` agree with `Eq`), the zero-or-one iterators, and the tuple conformances
 // (`Map` keys, sorting, formatting).
 
-// A hasher that records the stream, so a test compares the bytes a value feeds.
-struct Tape {
-    pub bytes: Vector<u8>,
-}
+import tests::stdlib::tape as tp;
 
 const PFX: str = "opt-res-heap-payload-00-";
 
@@ -34,9 +31,7 @@ fn err(text: str) Result<String, String> {
 }
 
 fn tape_of<T: Hash>(v: T) Vector<u8> {
-    let mut t = Tape { bytes: Vector::<u8>::new() };
-    v.hash_into(&mut t);
-    return replace(&mut t.bytes, Vector::<u8>::new());
+    return tp::tape_of(&v);
 }
 
 fn check(got: String, want: str) {
@@ -50,18 +45,6 @@ fn check_s(got: String, want: str) {
 
 const fn long_text(v: &String) bool {
     return v.len() > PFX.len() + 2;
-}
-
-extend Tape as Hasher {
-    pub fn write(self: &mut Tape, bytes: []u8) {
-        for b in bytes {
-            self.bytes.push(b);
-        }
-    }
-
-    pub fn finish(self: &Tape) u64 {
-        return self.bytes.len() as u64;
-    }
 }
 
 @test

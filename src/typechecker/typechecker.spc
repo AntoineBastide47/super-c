@@ -6,6 +6,7 @@
 // order: emitted C is byte-compared across bootstrap generations.
 import string as cstring;
 import std::mem::cell;
+import std::spec::seq as *;
 import math;
 import lexer::token as tok;
 import lexer::token_type as *;
@@ -256,10 +257,30 @@ pub(package) struct MQKey<'a> {
 }
 
 extend MQKey as Hash {
+    spec fn hash_chunks(self: &Self) Seq<Seq<u8>> {
+        return Seq::<Seq<u8>>::empty().push(le_u64(self.m as u64 << 32 | self.decl as u64)).push(le_u64(self.kind)).concat(
+            self.name.hash_chunks(),
+        );
+    }
+
+    lemma hash_equiv(a: &Self, b: &Self) {
+        str::hash_equiv(&a.name, &b.name);
+    }
+
     pub fn hash_into<H: Hasher>(self: &Self, h: &mut H) {
+        ghost let h0 = &old(*h);
+        after_one(h0, le_u64(self.m as u64 << 32 | self.decl as u64));
         h.write_u64(self.m as u64 << 32 | self.decl as u64);
+        after_push(h0, Seq::<Seq<u8>>::empty().push(le_u64(self.m as u64 << 32 | self.decl as u64)), le_u64(self.kind));
         h.write_u64(self.kind);
+        ghost let m = &*h;
         self.name.hash_into(h);
+        after_all_concat(
+            h0,
+            m,
+            Seq::<Seq<u8>>::empty().push(le_u64(self.m as u64 << 32 | self.decl as u64)).push(le_u64(self.kind)),
+            self.name.hash_chunks(),
+        );
     }
 }
 
@@ -279,12 +300,24 @@ struct SatKey {
     pub(package) args: TypeId,
 }
 
+// The word a `SatKey` hashes to.
+spec fn sat_word(k: &SatKey) u64 {
+    let x = (k.ty as u64 << 32 | k.iface.node as u64).wrapping_mul(0x9E3779B97F4A7C15u64);
+    return (x ^ k.args as u64).wrapping_mul(0x9E3779B97F4A7C15u64) ^ (k.iface.module as u64 << 8 | k.kind as u64 << 4 | k.depth as u64);
+}
+
 extend SatKey as Hash {
+    spec fn hash_chunks(self: &Self) Seq<Seq<u8>> {
+        return Seq::<Seq<u8>>::empty().push(le_u64(sat_word(self)));
+    }
+
+    lemma hash_equiv(a: &Self, b: &Self) {}
+
     pub fn hash_into<H: Hasher>(self: &Self, h: &mut H) {
         let x = (self.ty as u64 << 32 | self.iface.node as u64).wrapping_mul(0x9E3779B97F4A7C15u64);
-        h.write_u64(
-            (x ^ self.args as u64).wrapping_mul(0x9E3779B97F4A7C15u64) ^ (self.iface.module as u64 << 8 | self.kind as u64 << 4 | self.depth as u64),
-        );
+        let w = (x ^ self.args as u64).wrapping_mul(0x9E3779B97F4A7C15u64) ^ (self.iface.module as u64 << 8 | self.kind as u64 << 4 | self.depth as u64);
+        after_one(&*h, le_u64(w));
+        h.write_u64(w);
     }
 }
 
@@ -309,8 +342,23 @@ pub(package) struct ConfKey {
 }
 
 extend ConfKey as Hash {
+    spec fn hash_chunks(self: &Self) Seq<Seq<u8>> {
+        return Seq::<Seq<u8>>::empty().push(le_u64(self.iface.module as u64 << 32 | self.iface.node as u64)).push(
+            le_u64(self.tgt.module as u64 << 32 | self.tgt.node as u64),
+        );
+    }
+
+    lemma hash_equiv(a: &Self, b: &Self) {}
+
     pub fn hash_into<H: Hasher>(self: &Self, h: &mut H) {
+        ghost let h0 = &old(*h);
+        after_one(h0, le_u64(self.iface.module as u64 << 32 | self.iface.node as u64));
         h.write_u64(self.iface.module as u64 << 32 | self.iface.node as u64);
+        after_push(
+            h0,
+            Seq::<Seq<u8>>::empty().push(le_u64(self.iface.module as u64 << 32 | self.iface.node as u64)),
+            le_u64(self.tgt.module as u64 << 32 | self.tgt.node as u64),
+        );
         h.write_u64(self.tgt.module as u64 << 32 | self.tgt.node as u64);
     }
 }

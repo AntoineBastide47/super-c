@@ -1,6 +1,7 @@
 // `str::is_valid_utf8` against Unicode Table 3-7: the boundary scalars of every byte-length class,
-// the excluded overlong, surrogate and above-U+10FFFF forms, truncation and bad continuations, then
-// every (lead, second byte) pair against a decode-and-range reference.
+// the excluded overlong, surrogate and above-U+10FFFF forms, truncation and bad continuations, then a
+// decode-and-range reference: proved equal on every sequence of 2 and 3 bytes, and tested on every
+// (lead, second byte) pair at 4 bytes.
 
 const fn valid(s: []u8, n: usize) bool {
     return (unsafe str::from_raw(s.ptr, n)).is_valid_utf8();
@@ -91,10 +92,39 @@ fn rejects_excluded_forms() {
     assert(!ok(b"\xF0\x9F\x98\x28"), "ASCII as fourth byte");
 }
 
-// Every lead and second byte, with each tail byte class, at lengths 2 to 4: the second byte holds
-// all the range limits. A mismatch records its bytes as 0xLLSSTTNN (lead, second, tail, length).
+// The build proves the check equal to the reference on every sequence of 2 and of 3 bytes.
+lemma matches_reference_on_two_bytes(s: []u8)
+    requires s.len() == 4
+    ensures valid(s, 2) == reference(s, 2)
+{}
+
+lemma reference_three_bytes_are_valid(s: []u8)
+    requires s.len() == 4 && reference(s, 3)
+    ensures valid(s, 3)
+{}
+
+lemma valid_three_bytes_match_the_reference(s: []u8)
+    requires s.len() == 4 && valid(s, 3)
+    ensures reference(s, 3)
+{}
+
+lemma matches_reference_on_three_bytes(s: []u8)
+    requires s.len() == 4
+    ensures valid(s, 3) == reference(s, 3)
+{
+    if valid(s, 3) {
+        valid_three_bytes_match_the_reference(s);
+    }
+    if reference(s, 3) {
+        reference_three_bytes_are_valid(s);
+    }
+}
+
+// Every lead and second byte, with each tail byte class, at length 4 (beyond the solver as a lemma): the
+// second byte holds all the range limits. A mismatch records its bytes as 0xLLSSTTNN (lead, second, tail,
+// length).
 @test
-fn matches_reference_on_all_lead_and_second_bytes() {
+fn matches_reference_on_all_lead_and_second_bytes_at_length_4() {
     let tails: []u8 = [0x80u8, 0xBF, 0x7F, 0xC0];
     let mut first_bad: u32 = 0xFFFFFFFF;
     let mut buf = [0u8; 4];
@@ -107,10 +137,8 @@ fn matches_reference_on_all_lead_and_second_bytes() {
                 buf[2] = t;
                 buf[3] = t;
                 let s: []u8 = buf;
-                for n in 2usize..5 {
-                    if valid(s, n) != reference(s, n) && first_bad == 0xFFFFFFFF {
-                        first_bad = b0 << 24 | b1 << 16 | t as u32 << 8 | n as u32;
-                    }
+                if valid(s, 4) != reference(s, 4) && first_bad == 0xFFFFFFFF {
+                    first_bad = b0 << 24 | b1 << 16 | t as u32 << 8 | 4;
                 }
             }
         }

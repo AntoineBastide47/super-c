@@ -16,6 +16,8 @@
 // operator traps where the operator does (operations.md); the flavored methods never trap on overflow.
 // Each method is O(1), except `pow` (O(log exp) multiplications) and `ilog` (O(log_base self) divisions).
 
+import std::spec::seq as *;
+
 /// Branch hint: this condition is expected to be TRUE. Returns `c` (const-evaluable); the branch that
 /// tests the call tells the C compiler (`__builtin_expect(c, 1)`), or the native backends (the other
 /// side rare), which then lay out the expected path first, keep the branch instead of turning it into a
@@ -206,7 +208,14 @@ extend i8 as Ord {
     }
 }
 extend i8 as Hash {
+    spec fn hash_chunks(self: &i8) Seq<Seq<u8>> {
+        return Seq::<Seq<u8>>::empty().push(le_u64((*self) as u64));
+    }
+
+    lemma hash_equiv(a: &i8, b: &i8) {}
+
     pub const fn hash_into<H: Hasher>(self: &i8, h: &mut H) {
+        after_one(&*h, le_u64((*self) as u64));
         h.write_u64((*self) as u64);
     }
 }
@@ -241,7 +250,14 @@ extend i16 as Ord {
     }
 }
 extend i16 as Hash {
+    spec fn hash_chunks(self: &i16) Seq<Seq<u8>> {
+        return Seq::<Seq<u8>>::empty().push(le_u64((*self) as u64));
+    }
+
+    lemma hash_equiv(a: &i16, b: &i16) {}
+
     pub const fn hash_into<H: Hasher>(self: &i16, h: &mut H) {
+        after_one(&*h, le_u64((*self) as u64));
         h.write_u64((*self) as u64);
     }
 }
@@ -276,7 +292,14 @@ extend i32 as Ord {
     }
 }
 extend i32 as Hash {
+    spec fn hash_chunks(self: &i32) Seq<Seq<u8>> {
+        return Seq::<Seq<u8>>::empty().push(le_u64((*self) as u64));
+    }
+
+    lemma hash_equiv(a: &i32, b: &i32) {}
+
     pub const fn hash_into<H: Hasher>(self: &i32, h: &mut H) {
+        after_one(&*h, le_u64((*self) as u64));
         h.write_u64((*self) as u64);
     }
 }
@@ -311,7 +334,14 @@ extend i64 as Ord {
     }
 }
 extend i64 as Hash {
+    spec fn hash_chunks(self: &i64) Seq<Seq<u8>> {
+        return Seq::<Seq<u8>>::empty().push(le_u64((*self) as u64));
+    }
+
+    lemma hash_equiv(a: &i64, b: &i64) {}
+
     pub const fn hash_into<H: Hasher>(self: &i64, h: &mut H) {
+        after_one(&*h, le_u64((*self) as u64));
         h.write_u64((*self) as u64);
     }
 }
@@ -346,7 +376,14 @@ extend isize as Ord {
     }
 }
 extend isize as Hash {
+    spec fn hash_chunks(self: &isize) Seq<Seq<u8>> {
+        return Seq::<Seq<u8>>::empty().push(le_u64((*self) as u64));
+    }
+
+    lemma hash_equiv(a: &isize, b: &isize) {}
+
     pub const fn hash_into<H: Hasher>(self: &isize, h: &mut H) {
+        after_one(&*h, le_u64((*self) as u64));
         h.write_u64((*self) as u64);
     }
 }
@@ -381,7 +418,14 @@ extend u8 as Ord {
     }
 }
 extend u8 as Hash {
+    spec fn hash_chunks(self: &u8) Seq<Seq<u8>> {
+        return Seq::<Seq<u8>>::empty().push(le_u64(*self));
+    }
+
+    lemma hash_equiv(a: &u8, b: &u8) {}
+
     pub const fn hash_into<H: Hasher>(self: &u8, h: &mut H) {
+        after_one(&*h, le_u64(*self));
         h.write_u64(*self);
     }
 }
@@ -416,7 +460,14 @@ extend u16 as Ord {
     }
 }
 extend u16 as Hash {
+    spec fn hash_chunks(self: &u16) Seq<Seq<u8>> {
+        return Seq::<Seq<u8>>::empty().push(le_u64(*self));
+    }
+
+    lemma hash_equiv(a: &u16, b: &u16) {}
+
     pub const fn hash_into<H: Hasher>(self: &u16, h: &mut H) {
+        after_one(&*h, le_u64(*self));
         h.write_u64(*self);
     }
 }
@@ -451,7 +502,14 @@ extend u32 as Ord {
     }
 }
 extend u32 as Hash {
+    spec fn hash_chunks(self: &u32) Seq<Seq<u8>> {
+        return Seq::<Seq<u8>>::empty().push(le_u64(*self));
+    }
+
+    lemma hash_equiv(a: &u32, b: &u32) {}
+
     pub const fn hash_into<H: Hasher>(self: &u32, h: &mut H) {
+        after_one(&*h, le_u64(*self));
         h.write_u64(*self);
     }
 }
@@ -489,7 +547,14 @@ extend u64 as Ord {
     }
 }
 extend u64 as Hash {
+    spec fn hash_chunks(self: &u64) Seq<Seq<u8>> {
+        return Seq::<Seq<u8>>::empty().push(le_u64(*self));
+    }
+
+    lemma hash_equiv(a: &u64, b: &u64) {}
+
     pub const fn hash_into<H: Hasher>(self: &u64, h: &mut H) {
+        after_one(&*h, le_u64(*self));
         h.write_u64(*self);
     }
 }
@@ -524,7 +589,14 @@ extend usize as Ord {
     }
 }
 extend usize as Hash {
+    spec fn hash_chunks(self: &usize) Seq<Seq<u8>> {
+        return Seq::<Seq<u8>>::empty().push(le_u64((*self) as u64));
+    }
+
+    lemma hash_equiv(a: &usize, b: &usize) {}
+
     pub const fn hash_into<H: Hasher>(self: &usize, h: &mut H) {
+        after_one(&*h, le_u64((*self) as u64));
         h.write_u64((*self) as u64);
     }
 }
@@ -559,7 +631,14 @@ extend char as Ord {
     }
 }
 extend char as Hash {
+    spec fn hash_chunks(self: &char) Seq<Seq<u8>> {
+        return Seq::<Seq<u8>>::empty().push(le_u64((*self) as u64));
+    }
+
+    lemma hash_equiv(a: &char, b: &char) {}
+
     pub const fn hash_into<H: Hasher>(self: &char, h: &mut H) {
+        after_one(&*h, le_u64((*self) as u64));
         h.write_u64((*self) as u64);
     }
 }
@@ -583,18 +662,26 @@ extend bool as Eq {
     }
 }
 extend bool as Ord {
+    /// `false` before `true`.
     pub const fn cmp(self: &bool, other: &bool) i32 {
-        if *self < *other {
+        if !*self && *other {
             return -1;
         }
-        if *self > *other {
+        if *self && !*other {
             return 1;
         }
         return 0;
     }
 }
 extend bool as Hash {
+    spec fn hash_chunks(self: &bool) Seq<Seq<u8>> {
+        return Seq::<Seq<u8>>::empty().push(le_u64((*self) as u64));
+    }
+
+    lemma hash_equiv(a: &bool, b: &bool) {}
+
     pub const fn hash_into<H: Hasher>(self: &bool, h: &mut H) {
+        after_one(&*h, le_u64((*self) as u64));
         h.write_u64((*self) as u64);
     }
 }
@@ -641,11 +728,31 @@ const fn f64_total_key(x: f64) u64 {
 }
 
 extend f32 as Eq {
+    /// One total-order key: the same encoding, so `-0.0` and `0.0` differ and a NaN equals itself.
+    spec fn equiv(self: &f32, other: &f32) bool {
+        return f32_total_key(*self) == f32_total_key(*other);
+    }
+
     pub const fn eq(self: &f32, other: &f32) bool {
         return f32_total_key(*self) == f32_total_key(*other);
     }
+
+    pub const fn ne(self: &f32, other: &f32) bool {
+        return f32_total_key(*self) != f32_total_key(*other);
+    }
+
+    lemma equiv_refl(a: &f32) {}
+
+    lemma equiv_sym(a: &f32, b: &f32) {}
+
+    lemma equiv_trans(a: &f32, b: &f32, c: &f32) {}
 }
 extend f32 as Ord {
+    /// The total-order keys' order (`-0.0` before `0.0`).
+    spec fn less(self: &f32, other: &f32) bool {
+        return f32_total_key(*self) < f32_total_key(*other);
+    }
+
     pub const fn cmp(self: &f32, other: &f32) i32 {
         let a = f32_total_key(*self);
         let b = f32_total_key(*other);
@@ -657,10 +764,25 @@ extend f32 as Ord {
         }
         return 0;
     }
+
+    lemma less_irrefl(a: &f32) {}
+
+    lemma less_trans(a: &f32, b: &f32, c: &f32) {}
+
+    lemma less_total(a: &f32, b: &f32) {}
+
+    lemma less_equiv(a: &f32, b: &f32, c: &f32) {}
 }
 extend f32 as Hash {
+    spec fn hash_chunks(self: &f32) Seq<Seq<u8>> {
+        return Seq::<Seq<u8>>::empty().push(le_u64(f32_total_key(*self)));
+    }
+
+    lemma hash_equiv(a: &f32, b: &f32) {}
+
     /// The total-order key `Eq` compares, so equal values hash alike.
     pub const fn hash_into<H: Hasher>(self: &f32, h: &mut H) {
+        after_one(&*h, le_u64(f32_total_key(*self)));
         h.write_u64(f32_total_key(*self));
     }
 }
@@ -679,11 +801,31 @@ extend f32 as Free {
 }
 
 extend f64 as Eq {
+    /// One total-order key: the same encoding, so `-0.0` and `0.0` differ and a NaN equals itself.
+    spec fn equiv(self: &f64, other: &f64) bool {
+        return f64_total_key(*self) == f64_total_key(*other);
+    }
+
     pub const fn eq(self: &f64, other: &f64) bool {
         return f64_total_key(*self) == f64_total_key(*other);
     }
+
+    pub const fn ne(self: &f64, other: &f64) bool {
+        return f64_total_key(*self) != f64_total_key(*other);
+    }
+
+    lemma equiv_refl(a: &f64) {}
+
+    lemma equiv_sym(a: &f64, b: &f64) {}
+
+    lemma equiv_trans(a: &f64, b: &f64, c: &f64) {}
 }
 extend f64 as Ord {
+    /// The total-order keys' order (`-0.0` before `0.0`).
+    spec fn less(self: &f64, other: &f64) bool {
+        return f64_total_key(*self) < f64_total_key(*other);
+    }
+
     pub const fn cmp(self: &f64, other: &f64) i32 {
         let a = f64_total_key(*self);
         let b = f64_total_key(*other);
@@ -695,10 +837,25 @@ extend f64 as Ord {
         }
         return 0;
     }
+
+    lemma less_irrefl(a: &f64) {}
+
+    lemma less_trans(a: &f64, b: &f64, c: &f64) {}
+
+    lemma less_total(a: &f64, b: &f64) {}
+
+    lemma less_equiv(a: &f64, b: &f64, c: &f64) {}
 }
 extend f64 as Hash {
+    spec fn hash_chunks(self: &f64) Seq<Seq<u8>> {
+        return Seq::<Seq<u8>>::empty().push(le_u64(f64_total_key(*self)));
+    }
+
+    lemma hash_equiv(a: &f64, b: &f64) {}
+
     /// The total-order key `Eq` compares, so equal values hash alike.
     pub const fn hash_into<H: Hasher>(self: &f64, h: &mut H) {
+        after_one(&*h, le_u64(f64_total_key(*self)));
         h.write_u64(f64_total_key(*self));
     }
 }

@@ -7,6 +7,7 @@
 // order options. The `Hash` conformances write each component through its own `Hash`, in order, so values
 // equal under `==` hash equally.
 import std::math::scalar as *;
+import std::spec::seq as *;
 import std::math::vec as *;
 import std::math::mat as *;
 import std::math::quat as *;
@@ -58,10 +59,23 @@ extend<T: Scalar, const N: usize> Vec<T, N> as Format {
 }
 
 extend<T: Elem + Hash, const N: usize> Vec<T, N> as Hash {
+    spec fn hash_chunks(self: &Vec<T, N>) Seq<Seq<u8>> {
+        return fixed_chunks(Seq::<Seq<u8>>::empty(), &self.e, N as int);
+    }
+
+    lemma hash_equiv(a: &Vec<T, N>, b: &Vec<T, N>) {
+        fixed_chunks_equiv(Seq::<Seq<u8>>::empty(), &a.e, &b.e, N, N as int);
+    }
+
     /// Every component through its own `hash_into`, x first.
     pub fn hash_into<H: Hasher>(self: &Vec<T, N>, h: &mut H) {
-        for i in 0..N {
+        ghost let h0 = &old(*h);
+        for i in 0..N
+            invariant *h == after_all(h0, fixed_chunks(Seq::<Seq<u8>>::empty(), &self.e, i as int))
+        {
+            ghost let m = &*h;
             self.e[i].hash_into(h);
+            after_all_concat(h0, m, fixed_chunks(Seq::<Seq<u8>>::empty(), &self.e, i as int), self.e[i].hash_chunks());
         }
     }
 }
@@ -117,10 +131,23 @@ extend<T: Scalar, const C: usize, const R: usize> Mat<T, C, R> as Format {
 }
 
 extend<T: Scalar + Hash, const C: usize, const R: usize> Mat<T, C, R> as Hash {
+    spec fn hash_chunks(self: &Mat<T, C, R>) Seq<Seq<u8>> {
+        return fixed_chunks(Seq::<Seq<u8>>::empty(), &self.c, C as int);
+    }
+
+    lemma hash_equiv(a: &Mat<T, C, R>, b: &Mat<T, C, R>) {
+        fixed_chunks_equiv(Seq::<Seq<u8>>::empty(), &a.c, &b.c, C, C as int);
+    }
+
     /// Every column, column 0 first.
     pub fn hash_into<H: Hasher>(self: &Mat<T, C, R>, h: &mut H) {
-        for i in 0..C {
+        ghost let h0 = &old(*h);
+        for i in 0..C
+            invariant *h == after_all(h0, fixed_chunks(Seq::<Seq<u8>>::empty(), &self.c, i as int))
+        {
+            ghost let m = &*h;
             self.c[i].hash_into(h);
+            after_all_concat(h0, m, fixed_chunks(Seq::<Seq<u8>>::empty(), &self.c, i as int), self.c[i].hash_chunks());
         }
     }
 }
@@ -138,12 +165,37 @@ extend<T: Float> Quat<T> as Format {
 }
 
 extend<T: Float + Hash> Quat<T> as Hash {
+    spec fn hash_chunks(self: &Quat<T>) Seq<Seq<u8>> {
+        return self.x.hash_chunks().concat(self.y.hash_chunks()).concat(self.z.hash_chunks()).concat(
+            self.w.hash_chunks(),
+        );
+    }
+
+    lemma hash_equiv(a: &Quat<T>, b: &Quat<T>) {
+        T::hash_equiv(&a.x, &b.x);
+        T::hash_equiv(&a.y, &b.y);
+        T::hash_equiv(&a.z, &b.z);
+        T::hash_equiv(&a.w, &b.w);
+    }
+
     /// The components x, y, z, then w, each through its own `hash_into`.
     pub fn hash_into<H: Hasher>(self: &Quat<T>, h: &mut H) {
+        ghost let h0 = &old(*h);
         self.x.hash_into(h);
+        ghost let m1 = &*h;
         self.y.hash_into(h);
+        after_all_concat(h0, m1, self.x.hash_chunks(), self.y.hash_chunks());
+        ghost let m2 = &*h;
         self.z.hash_into(h);
+        after_all_concat(h0, m2, self.x.hash_chunks().concat(self.y.hash_chunks()), self.z.hash_chunks());
+        ghost let m3 = &*h;
         self.w.hash_into(h);
+        after_all_concat(
+            h0,
+            m3,
+            self.x.hash_chunks().concat(self.y.hash_chunks()).concat(self.z.hash_chunks()),
+            self.w.hash_chunks(),
+        );
     }
 }
 
@@ -162,9 +214,21 @@ extend<T: Float> DualQuat<T> as Format {
 }
 
 extend<T: Float + Hash> DualQuat<T> as Hash {
+    spec fn hash_chunks(self: &DualQuat<T>) Seq<Seq<u8>> {
+        return self.real.hash_chunks().concat(self.dual.hash_chunks());
+    }
+
+    lemma hash_equiv(a: &DualQuat<T>, b: &DualQuat<T>) {
+        Quat::<T>::hash_equiv(&a.real, &b.real);
+        Quat::<T>::hash_equiv(&a.dual, &b.dual);
+    }
+
     /// The real, then the dual quaternion.
     pub fn hash_into<H: Hasher>(self: &DualQuat<T>, h: &mut H) {
+        ghost let h0 = &old(*h);
         self.real.hash_into(h);
+        ghost let m = &*h;
         self.dual.hash_into(h);
+        after_all_concat(h0, m, self.real.hash_chunks(), self.dual.hash_chunks());
     }
 }

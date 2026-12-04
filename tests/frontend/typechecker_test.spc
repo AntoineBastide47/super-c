@@ -404,13 +404,13 @@ fn interface_bounds() {
         "no field or method 'nope'",
     );
     h::expect_err_msg(
-        "conditional prelude associated default rejects unsatisfied key/value",
-        "struct B { pub x: i32 }\nfn main() i32 { let xxx: Map<B, B> = Map::<B, B>::default(); return 0; }\n",
+        "conditional prelude associated default rejects an unsatisfied element",
+        "struct B { pub x: i32 }\nfn main() i32 { let xxx: Box<B> = Box::<B>::default(); return 0; }\n",
         "unsatisfied interface bounds",
     );
     h::expect_err_msg(
         "conditional prelude interface associated default rejects expected type",
-        "struct B { pub x: i32 }\nfn main() i32 { let xxx: Map<B, B> = Default::default(); return 0; }\n",
+        "struct B { pub x: i32 }\nfn main() i32 { let xxx: Box<B> = Default::default(); return 0; }\n",
         "unsatisfied interface bounds",
     );
     h::expect_err_msg(
@@ -809,6 +809,31 @@ fn main() i32 {
 }
 )",
         0,
+    );
+    b.add(
+        "literal and braced const parameter defaults",
+        M"(struct S<const N: usize = 3> { pub x: [u8; N] }
+struct T<const N: usize = {2 + 5}> { pub x: [u8; N] }
+extend<const N: usize> S<N> { fn n(self: &Self) usize { return N; } }
+extend<const N: usize> T<N> { fn n(self: &Self) usize { return N; } }
+fn main() i32 {
+    let s: S = S { x: [1, 2, 3] };
+    let t: T = T { x: [0; 7] };
+    let u = S::<2> { x: [1, 2] };
+    return (s.n() + t.n() + u.n()) as i32 - 12;
+}
+)",
+        0,
+    );
+}
+
+// A diagnostic names an enum-typed const argument by its variant, the written discriminants counted.
+@test
+fn enum_const_arguments_print_as_variants() {
+    h::expect_build_err(
+        "an enum argument in a type name",
+        "enum Fam { A, B = 5, C }\nstruct S<const E: usize, const K: Fam> { x: [u8; E] }\nextend<const E: usize, const K: Fam> S<E, K> as Eq {}\nfn main() i32 {\n    let s = S::<8, Fam::C> { x: [0; 8] };\n    return (s == s) as i32;\n}\n",
+        "a field of 'S<8, Fam::C>' does not satisfy a bound required by the interface's default method 'eq'",
     );
 }
 
@@ -6741,6 +6766,22 @@ fn self_resolves_in_its_own_extend(b: &mut h::ExitBatch) {
     );
 }
 
+// A key type of an order or a hash holds no `UnsafeCell`: a write through a shared reference would change
+// its order or its hash in place.
+@test
+fn ordered_and_hashed_types_hold_no_cell() {
+    h::expect_err_msg(
+        "an Ord type holding an UnsafeCell",
+        "struct C {\n    pub c: UnsafeCell<u32>,\n}\nextend C as Eq {\n    pub fn eq(self: &C, other: &C) bool {\n        return true;\n    }\n}\nextend C as Ord {\n    pub fn cmp(self: &C, other: &C) i32 {\n        return 0;\n    }\n}\nfn main() i32 {\n    return 0;\n}\n",
+        "'C' cannot conform to 'Ord': it may hold an 'UnsafeCell', so its value may change in place",
+    );
+    h::expect_err_msg(
+        "a Hash type holding an UnsafeCell",
+        "struct C {\n    pub c: UnsafeCell<u32>,\n}\nextend C as Eq {\n    pub fn eq(self: &C, other: &C) bool {\n        return true;\n    }\n}\nextend C as Hash {\n    pub fn hash_into<H: Hasher>(self: &C, h: &mut H) {}\n}\nfn main() i32 {\n    return 0;\n}\n",
+        "'C' cannot conform to 'Hash': it may hold an 'UnsafeCell', so its value may change in place",
+    );
+}
+
 @test
 fn branch_types_unify_literals_and_divergence() {
     h::expect_err_msg(
@@ -6759,6 +6800,16 @@ fn branch_types_unify_literals_and_divergence_cases(b: &mut h::ExitBatch) {
     b.add(
         "if literal branch adopts the other branch",
         "fn f(k: i32, n: u64) u64 { let d = if k == 1 { 1 } else { n }; let e = if k == 1 { n } else { 2 }; return d + e; }\nfn main() i32 { return (f(1, 5) + f(0, 5)) as i32 - 13; }\n",
+        0,
+    );
+    b.add(
+        "tuple branch literals adopt the other branch's element types",
+        "fn f(c: bool, t: u32, n: usize) usize { let (a, b) = if c { (t, n) } else { (t, 0) }; let (x, y) = switch c { true => (t, 7), false => (t, n), }; return a as usize + b + x as usize + y; }\nfn main() i32 { return (f(true, 1, 2) + f(false, 1, 2)) as i32 - 15; }\n",
+        0,
+    );
+    b.add(
+        "a negative literal branch takes the int context",
+        "spec fn g(c: bool, x: int) int { return if c { x } else { -1 }; }\nfn main() i32 { return 0; }\n",
         0,
     );
     b.add(
@@ -8154,7 +8205,7 @@ fn an_associated_call_infers_from_the_expected_result() {
 fn struct_comparisons_fold_at_compile_time(b: &mut h::ExitBatch) {
     b.add(
         "struct comparisons fold through eq and cmp",
-        "struct P {\n    pub x: i32,\n}\nextend P as Eq {\n    pub fn eq(self: &P, other: &P) bool {\n        return self.x == other.x;\n    }\n}\nextend P as Ord {\n    pub fn cmp(self: &P, other: &P) i32 {\n        return self.x - other.x;\n    }\n}\nfn order(a: i32, b: i32) i32 {\n    let p = P { x: a };\n    let r = P { x: b };\n    return (p < r) as i32 + (p <= r) as i32 * 2 + (p > r) as i32 * 4 + (p >= r) as i32 * 8 + (p == r) as i32 * 16 + (p != r) as i32 * 32;\n}\nstatic_assert(order(1, 2) == 35 && order(2, 2) == 26 && order(3, 2) == 44);\nstatic_assert(UInt::<256>::from_u64(3) < UInt::<256>::from_u64(5) && UInt::<256>::max() == UInt::<256>::max());\nstatic_assert(f128::from_f64(1.5) * f128::from_f64(2.0) == f128::from_f64(3.0));\nfn main() i32 {\n    return order(1, 2) - 35 + order(2, 2) - 26 + order(3, 2) - 44;\n}\n",
+        "struct P {\n    pub x: i32,\n}\nextend P as Eq {\n    pub fn eq(self: &P, other: &P) bool {\n        return self.x == other.x;\n    }\n}\nextend P as Ord {\n    pub fn cmp(self: &P, other: &P) i32 {\n        return (self.x > other.x) as i32 - (self.x < other.x) as i32;\n    }\n}\nfn order(a: i32, b: i32) i32 {\n    let p = P { x: a };\n    let r = P { x: b };\n    return (p < r) as i32 + (p <= r) as i32 * 2 + (p > r) as i32 * 4 + (p >= r) as i32 * 8 + (p == r) as i32 * 16 + (p != r) as i32 * 32;\n}\nstatic_assert(order(1, 2) == 35 && order(2, 2) == 26 && order(3, 2) == 44);\nstatic_assert(UInt::<256>::from_u64(3) < UInt::<256>::from_u64(5) && UInt::<256>::max() == UInt::<256>::max());\nstatic_assert(f128::from_f64(1.5) * f128::from_f64(2.0) == f128::from_f64(3.0));\nfn main() i32 {\n    return order(1, 2) - 35 + order(2, 2) - 26 + order(3, 2) - 44;\n}\n",
         0,
     );
 }
@@ -8729,13 +8780,29 @@ pub struct NoH {
 }
 )";
 
-const RB_FNV: str = M"(pub struct Fnv {
+const RB_FNV: str = M"(import std::spec::seq as *;
+pub struct Fnv {
     pub h: u64,
 }
+spec fn fnv(h: u64, b: Seq<u8>, n: int) u64
+    requires 0 <= n && n <= b.len()
+    decreases n
+{
+    return if n == 0 {
+        h
+    } else {
+        (fnv(h, b, n - 1) ^ b[n - 1] as u64).wrapping_mul(1099511628211u64)
+    };
+}
 extend Fnv as Hasher {
+    spec fn after(self: &Self, bytes: Seq<u8>) Self {
+        return Fnv { h: fnv(self.h, bytes, bytes.len()) };
+    }
     fn write(self: &mut Self, bytes: []u8) {
-        for b in bytes {
-            self.h = (self.h ^ b as u64).wrapping_mul(1099511628211u64);
+        for i in 0..bytes.len()
+            invariant self.h == fnv(old(*self).h, bytes.view(), i as int)
+        {
+            self.h = (self.h ^ bytes[i] as u64).wrapping_mul(1099511628211u64);
         }
     }
     fn finish(self: &Self) u64 {
@@ -8775,7 +8842,7 @@ fn reflection_bounds_of_method_instances() {
     b.add(
         "a field type that inherits the reflective hash_into",
         format(
-            "{}pub struct In2 {{\n    pub n: NoH,\n}}\nextend In2 as Hash {{}}\npub struct Out2 {{\n    pub i: In2,\n    pub k: i32,\n}}\nextend Out2 as Hash {{}}\nfn main() i32 {{\n    let o = Out2 {{ i: In2 {{ n: NoH {{ x: 1 }} }}, k: 2 }};\n    return feed(&o) as i32;\n}}\n",
+            "{}extend NoH as Eq {{}}\npub struct In2 {{\n    pub n: NoH,\n}}\nextend In2 as Eq {{}}\nextend In2 as Hash {{}}\npub struct Out2 {{\n    pub i: In2,\n    pub k: i32,\n}}\nextend Out2 as Eq {{}}\nextend Out2 as Hash {{}}\nfn main() i32 {{\n    let o = Out2 {{ i: In2 {{ n: NoH {{ x: 1 }} }}, k: 2 }};\n    return feed(&o) as i32;\n}}\n",
             RB_FNV,
         ).as_str(),
         "a field of 'In2' does not satisfy a bound the callee's reflection loop requires",
@@ -8803,7 +8870,7 @@ fn reflection_bounds_of_method_instances_cases(e: &mut h::ExitBatch) {
     e.add(
         "a field type that overrides hash_into",
         format(
-            "{}pub struct NoH {{\n    pub x: i32,\n}}\npub struct In {{\n    pub n: NoH,\n}}\nextend In as Hash {{\n    fn hash_into<H: Hasher>(self: &Self, h: &mut H) {{\n        h.write_u64(1);\n    }}\n}}\npub struct Out {{\n    pub i: In,\n    pub k: i32,\n}}\nextend Out as Hash {{}}\nfn main() i32 {{\n    let o = Out {{ i: In {{ n: NoH {{ x: 1 }} }}, k: 2 }};\n    return if feed(&o) != 0 {{\n        0\n    }} else {{\n        1\n    }};\n}}\n",
+            "{}pub struct NoH {{\n    pub x: i32,\n}}\npub struct In {{\n    pub n: NoH,\n}}\nextend In as Eq {{\n    spec fn equiv(self: &Self, other: &Self) bool {{\n        return true;\n    }}\n    fn eq(self: &Self, other: &Self) bool {{\n        return true;\n    }}\n    fn ne(self: &Self, other: &Self) bool {{\n        return false;\n    }}\n    lemma equiv_refl(a: &Self) {{}}\n    lemma equiv_sym(a: &Self, b: &Self) {{}}\n    lemma equiv_trans(a: &Self, b: &Self, c: &Self) {{}}\n}}\nextend In as Hash {{\n    spec fn hash_chunks(self: &Self) Seq<Seq<u8>> {{\n        return Seq::<Seq<u8>>::empty().push(le_u64(1));\n    }}\n    lemma hash_equiv(a: &Self, b: &Self) {{}}\n    fn hash_into<H: Hasher>(self: &Self, h: &mut H) {{\n        after_one(&*h, le_u64(1));\n        h.write_u64(1);\n    }}\n}}\npub struct Out {{\n    pub i: In,\n    pub k: i32,\n}}\nextend Out as Eq {{}}\nextend Out as Hash {{}}\nfn main() i32 {{\n    let o = Out {{ i: In {{ n: NoH {{ x: 1 }} }}, k: 2 }};\n    return if feed(&o) != 0 {{\n        0\n    }} else {{\n        1\n    }};\n}}\n",
             RB_FNV,
         ).as_str(),
         0,

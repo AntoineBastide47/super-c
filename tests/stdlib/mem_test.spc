@@ -473,19 +473,23 @@ fn endian_round_trips_floats_with_their_bits() {
     assert_eq(ptr::bit_cast::<u32, f32>(endian::read_be::<f32>(b, 0)), 0x0100807Fu32);
 }
 
-@test
-fn endian_checked_reads_reject_short_input() {
-    let b: [u8; 5] = [1, 2, 3, 4, 5];
-    assert(endian::try_read_le::<u32>(b, 1).is_some(), "the last full u32");
-    assert(endian::try_read_le::<u32>(b, 2).is_none(), "one byte short");
-    assert(endian::try_read_be::<u64>(b, 0).is_none(), "u64 in five bytes");
-    assert(endian::try_read_be::<u8>(b, 5).is_none(), "offset at the end");
-    assert(endian::try_read_le::<u16>(b, ~(0 as usize)).is_none(), "usize::MAX offset");
-    assert(endian::try_read_le::<u16>(b, ~(0 as usize) - 1).is_none(), "offset that wraps with the size");
-    let empty: [u8; 0] = [];
-    assert(endian::try_read_le::<u8>(empty, 0).is_none(), "empty slice");
-    assert_eq(endian::try_read_be::<u16>(b, 3).unwrap(), 0x0405u16);
-}
+// A checked read is `Some` exactly where its bytes lie inside the slice, offsets that wrap included, and then
+// holds the plain read's value.
+lemma checked_reads_fit<T: endian::EndianScalar>(b: []u8, off: usize)
+    ensures endian::try_read_le::<T>(b, off).is_some() == (sizeof(T) <= b.len() && off <= b.len() - sizeof(T))
+    ensures endian::try_read_be::<T>(b, off).is_some() == (sizeof(T) <= b.len() && off <= b.len() - sizeof(T))
+{}
+
+lemma checked_reads_read(b: []u8, off: usize)
+    ensures switch endian::try_read_le::<u32>(b, off) {
+        Some(x) => x == endian::read_le::<u32>(b, off),
+        None => true,
+    }
+    ensures switch endian::try_read_be::<u16>(b, off) {
+        Some(x) => x == endian::read_be::<u16>(b, off),
+        None => true,
+    }
+{}
 
 @test(should_panic)
 fn endian_read_le_panics_past_the_end() {
@@ -528,32 +532,26 @@ fn endian_append_grows_through_the_vector_allocator() {
     assert_eq(counts.live, 0);
 }
 
-// Random buffers, offsets and widths: each reader against a value assembled byte by byte with shifts.
-@test
-fn endian_reads_match_shift_references() {
-    let mut rng = random::Pcg32::new(20261023, 11);
-    let mut buf = Vector::<u8>::new();
-    buf.resize_default(64);
-    for _ in 0..2000 {
-        for i in 0..64 as usize {
-            buf[i] = rng.next_u32() as u8;
-        }
-        let width = 1 as usize << (rng.next_u32() % 4) as usize;
-        let off = rng.next_u32() as usize % (64 - width + 1);
-        let mut want_le: u64 = 0;
-        let mut want_be: u64 = 0;
-        for i in 0..width {
-            want_le = want_le | buf[off + i] as u64 << (8 * i) as u64;
-            want_be = want_be << 8 | buf[off + i] as u64;
-        }
-        let b = buf[0..64];
-        let (got_le, got_be) = switch width {
-            1 => (endian::read_le::<u8>(b, off) as u64, endian::read_be::<u8>(b, off) as u64),
-            2 => (endian::read_le::<u16>(b, off) as u64, endian::read_be::<u16>(b, off) as u64),
-            4 => (endian::read_le::<u32>(b, off) as u64, endian::read_be::<u32>(b, off) as u64),
-            _ => (endian::read_le::<u64>(b, off), endian::read_be::<u64>(b, off)),
-        };
-        assert_eq(got_le, want_le);
-        assert_eq(got_be, want_be);
-    }
-}
+// Each reader against the value assembled byte by byte with shifts, at every offset of every slice.
+lemma reads_of_u8(b: []u8, off: usize)
+    requires off < b.len()
+    ensures endian::read_le::<u8>(b, off) == b[off] && endian::read_be::<u8>(b, off) == b[off]
+{}
+
+lemma reads_of_u16(b: []u8, off: usize)
+    requires off <= b.len() && b.len() - off >= 2
+    ensures endian::read_le::<u16>(b, off) == (b[off] as u16 | b[off + 1] as u16 << 8)
+    ensures endian::read_be::<u16>(b, off) == (b[off] as u16 << 8 | b[off + 1] as u16)
+{}
+
+lemma reads_of_u32(b: []u8, off: usize)
+    requires off <= b.len() && b.len() - off >= 4
+    ensures endian::read_le::<u32>(b, off) == (b[off] as u32 | b[off + 1] as u32 << 8 | b[off + 2] as u32 << 16 | b[off + 3] as u32 << 24)
+    ensures endian::read_be::<u32>(b, off) == (b[off] as u32 << 24 | b[off + 1] as u32 << 16 | b[off + 2] as u32 << 8 | b[off + 3] as u32)
+{}
+
+lemma reads_of_u64(b: []u8, off: usize)
+    requires off <= b.len() && b.len() - off >= 8
+    ensures endian::read_le::<u64>(b, off) == (b[off] as u64 | b[off + 1] as u64 << 8 | b[off + 2] as u64 << 16 | b[off + 3] as u64 << 24 | b[off + 4] as u64 << 32 | b[off + 5] as u64 << 40 | b[off + 6] as u64 << 48 | b[off + 7] as u64 << 56)
+    ensures endian::read_be::<u64>(b, off) == (b[off] as u64 << 56 | b[off + 1] as u64 << 48 | b[off + 2] as u64 << 40 | b[off + 3] as u64 << 32 | b[off + 4] as u64 << 24 | b[off + 5] as u64 << 16 | b[off + 6] as u64 << 8 | b[off + 7] as u64)
+{}

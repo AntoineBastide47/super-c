@@ -3,12 +3,17 @@
 // builder that sends every key to one slot forces the worst case: one cluster that wraps the table.
 
 import std::math::random as random;
+import std::spec::seq as *;
 
 // Every key hashes to the same value: one probe cluster, through the end of the table and back.
 @derive(Copy, Default)
 struct OneSlot {}
 
 extend OneSlot as BuildHasher {
+    spec fn hashed(self: &OneSlot, chunks: Seq<Seq<u8>>) u64 {
+        return 5;
+    }
+
     pub fn hash_one<K: Hash>(self: &OneSlot, key: &K) u64 {
         return 5;
     }
@@ -21,6 +26,11 @@ struct Seeded {
 }
 
 extend Seeded as BuildHasher {
+    spec fn hashed(self: &Seeded, chunks: Seq<Seq<u8>>) u64 {
+        let h = (default_hashed(chunks) ^ self.seed).wrapping_mul(0x9E3779B97F4A7C15);
+        return h ^ h >> 29;
+    }
+
     pub fn hash_one<K: Hash>(self: &Seeded, key: &K) u64 {
         let h = (hash(key) ^ self.seed).wrapping_mul(0x9E3779B97F4A7C15);
         return h ^ h >> 29;

@@ -24,7 +24,9 @@ unsafe extend<T: Sync, A: Allocator + Sync> Box<T, A> as Sync {}
 
 extend<T, A: Allocator> Box<T, A> {
     /// Allocate through an explicit allocator value (a stateful arena/pool handle, or a zero-sized tag).
-    pub const fn new_in(alloc: A, value: T) Box<T, A> {
+    pub const fn new_in(alloc: A, value: T) Box<T, A>
+        ensures |r| unsafe r.ptr[0] == value
+    {
         let mut a = alloc;
         // A zero-sized value occupies no bytes: the aligned sentinel, no allocator call.
         let p = if sizeof(T) == 0 {
@@ -110,22 +112,45 @@ extend<T, A: Allocator> Box<T, A> as Free {
 extend<T: Clone, A: Allocator> Box<T, A> as Clone {
     /// A fresh allocation (same allocator) holding an independent clone of the value.
     pub const fn clone(self: &Box<T, A>) Box<T, A> {
-        let v = self.get();
-        return Box::<T, A>::new_in(self.alloc, v.clone());
+        return Box::<T, A>::new_in(self.alloc, (unsafe self.ptr[0]).clone());
     }
 }
 
 extend<T: Eq, A: Allocator> Box<T, A> as Eq {
+    /// Equivalent values.
+    spec fn equiv(self: &Box<T, A>, other: &Box<T, A>) bool {
+        return T::equiv(&unsafe self.ptr[0], &unsafe other.ptr[0]);
+    }
+
+    lemma equiv_refl(a: &Box<T, A>) {
+        T::equiv_refl(&unsafe a.ptr[0]);
+    }
+
+    lemma equiv_sym(a: &Box<T, A>, b: &Box<T, A>) {
+        T::equiv_sym(&unsafe a.ptr[0], &unsafe b.ptr[0]);
+    }
+
+    lemma equiv_trans(a: &Box<T, A>, b: &Box<T, A>, c: &Box<T, A>) {
+        T::equiv_trans(&unsafe a.ptr[0], &unsafe b.ptr[0], &unsafe c.ptr[0]);
+    }
+
     pub const fn eq(self: &Box<T, A>, other: &Box<T, A>) bool {
-        let a = self.get();
-        let b = other.get();
-        return *a == *b;
+        return unsafe self.ptr[0] == unsafe other.ptr[0];
     }
 }
 
 extend<T: Hash, A: Allocator> Box<T, A> as Hash {
+    /// The payload's.
+    spec fn hash_chunks(self: &Box<T, A>) Seq<Seq<u8>> {
+        return (unsafe self.ptr[0]).hash_chunks();
+    }
+
+    lemma hash_equiv(a: &Box<T, A>, b: &Box<T, A>) {
+        T::hash_equiv(&unsafe a.ptr[0], &unsafe b.ptr[0]);
+    }
+
     pub fn hash_into<H: Hasher>(self: &Box<T, A>, h: &mut H) {
-        self.get().hash_into(h);
+        (unsafe self.ptr[0]).hash_into(h);
     }
 }
 

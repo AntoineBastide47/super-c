@@ -1413,9 +1413,23 @@ extend<const N: usize> Mask<N> {
 }
 
 extend<const N: usize> Mask<N> as Eq {
+    spec fn equiv(self: &Self, other: &Self) bool {
+        return (*self) as u64 == (*other) as u64;
+    }
+
     pub fn eq(self: &Self, other: &Self) bool {
         return (*self) as u64 == (*other) as u64;
     }
+
+    pub fn ne(self: &Self, other: &Self) bool {
+        return (*self) as u64 != (*other) as u64;
+    }
+
+    lemma equiv_refl(a: &Self) {}
+
+    lemma equiv_sym(a: &Self, b: &Self) {}
+
+    lemma equiv_trans(a: &Self, b: &Self, c: &Self) {}
 }
 
 extend<const N: usize> Mask<N> as BitAnd {

@@ -1,33 +1,7 @@
 // The prelude hashing contract: `Hash::hash_into` streams through a `Hasher`, equal values feed equal
 // streams, and the derived form walks fields and variants.
 
-// A hasher that records the stream, so a test compares the bytes a value feeds.
-struct Tape {
-    pub bytes: Vector<u8>,
-}
-
-extend Tape {
-    fn new() Tape {
-        return Tape { bytes: Vector::<u8>::new() };
-    }
-}
-
-extend Tape as Hasher {
-    pub fn write(self: &mut Tape, bytes: []u8) {
-        for b in bytes {
-            self.bytes.push(b);
-        }
-    }
-    pub fn finish(self: &Tape) u64 {
-        return self.bytes.len() as u64;
-    }
-}
-
-fn tape_of<T: Hash>(v: &T) Vector<u8> {
-    let mut t = Tape::new();
-    v.hash_into(&mut t);
-    return replace(&mut t.bytes, Vector::<u8>::new());
-}
+import tests::stdlib::tape as *;
 
 fn digest_of<T: Hash>(v: &T) u64 {
     let mut h = DefaultHasher::new();

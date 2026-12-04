@@ -3,6 +3,7 @@
 // the comparison bound of search, insert and remove.
 import std::collections::btree as *;
 import std::math::random as rnd;
+import tests::stdlib::tape as *;
 
 const N_BOUND: u64 = 100000; // elements of the comparison-bound tests
 
@@ -918,40 +919,27 @@ fn conformances() {
 @test
 fn hash_into_feeds_the_sequence() {
     let a: BTreeMap<u64, u64> = [(1u64, 2u64), (3u64, 4u64)].into();
-    let mut t = Tape { bytes: Vector::<u8>::new() };
-    a.hash_into(&mut t);
-    let mut want = Tape { bytes: Vector::<u8>::new() };
+    let mut got = Vector::<u8>::new();
+    let mut tgot = Tape::of(&mut got);
+    a.hash_into(&mut tgot);
+    let mut wb = Vector::<u8>::new();
+    let mut want = Tape::of(&mut wb);
     want.write_u64(2);
     1u64.hash_into(&mut want);
     2u64.hash_into(&mut want);
     3u64.hash_into(&mut want);
     4u64.hash_into(&mut want);
-    assert_eq(t.bytes, want.bytes);
+    assert_eq(got, wb);
     let s: BTreeSet<u64> = [5u64, 6].into();
-    let mut ts = Tape { bytes: Vector::<u8>::new() };
-    s.hash_into(&mut ts);
-    let mut ws = Tape { bytes: Vector::<u8>::new() };
+    let mut gs = Vector::<u8>::new();
+    let mut tgs = Tape::of(&mut gs);
+    s.hash_into(&mut tgs);
+    let mut wsb = Vector::<u8>::new();
+    let mut ws = Tape::of(&mut wsb);
     ws.write_u64(2);
     5u64.hash_into(&mut ws);
     6u64.hash_into(&mut ws);
-    assert_eq(ts.bytes, ws.bytes);
-}
-
-// A hasher that records the stream.
-struct Tape {
-    pub bytes: Vector<u8>,
-}
-
-extend Tape as Hasher {
-    pub fn write(self: &mut Tape, bytes: []u8) {
-        for b in bytes {
-            self.bytes.push(b);
-        }
-    }
-
-    pub fn finish(self: &Tape) u64 {
-        return self.bytes.len() as u64;
-    }
+    assert_eq(gs, wsb);
 }
 
 @test

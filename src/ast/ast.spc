@@ -8,6 +8,7 @@ import atomic;
 import sc_runtime;
 import std::mem::cell;
 import std::parallel::sync as psy;
+import std::spec::seq as *;
 import std::parallel::runtime as prt;
 import lexer::token as tok;
 import lexer::token_type as tt;
@@ -2675,6 +2676,11 @@ extend Ty {
     }
 }
 
+// The word a `Ty` hashes to: FNV over the header fields as one word, then the payload word.
+spec fn ty_mix(t: &Ty) u64 {
+    return skey_mix(skey_mix(0xcbf29ce484222325u64, t.head()), t.as_data.word);
+}
+
 extend Ty as Hash {
     // The header fields as one word, then `as_data`'s storage (`word`), which every constructor writes in
     // full. Not Ty's own storage: the header's padding bytes hold whatever the memory held. Each word is
@@ -2683,16 +2689,34 @@ extend Ty as Hash {
     // projection's binder) then probe in one chain. The hash only selects a probe bucket: intern_type
     // numbers TypeIds in insertion order, so the hash function never affects interned identity or emitted
     // output.
+    spec fn hash_chunks(self: &Self) Seq<Seq<u8>> {
+        return Seq::<Seq<u8>>::empty().push(le_u64(ty_mix(self)));
+    }
+
+    lemma hash_equiv(a: &Self, b: &Self) {}
+
     pub fn hash_into<H: Hasher>(self: &Self, h: &mut H) {
         let x = skey_mix(skey_mix(0xcbf29ce484222325u64, self.head()), self.as_data.word);
+        after_one(&*h, le_u64(x));
         h.write_u64(x);
     }
 }
 
 extend Ty as Eq {
+    /// The same header fields and payload word.
+    spec fn equiv(self: &Self, other: &Self) bool {
+        return self.head() == other.head() && self.as_data.word == other.as_data.word;
+    }
+
     pub fn eq(self: &Self, other: &Self) bool {
         return self.head() == other.head() && self.as_data.word == other.as_data.word;
     }
+
+    lemma equiv_refl(a: &Self) {}
+
+    lemma equiv_sym(a: &Self, b: &Self) {}
+
+    lemma equiv_trans(a: &Self, b: &Self, c: &Self) {}
 }
 
 extend Ty {
@@ -2846,31 +2870,90 @@ pub(package) struct DerefUse {
 // sizeof-memcmp, so the unused args[n..8] tail (left uninitialized by the `{module,decl,n}` literal) can
 // never affect identity. This exactly mirrors intern_instance's linear comparison, keeping the interned
 // index numbering byte-identical.
+// The mix of instance `t`'s header and its first `i` arguments.
+spec fn inst_mix(t: &TyInstance, i: u8) u64
+    decreases i
+{
+    return if i == 0 {
+        skey_mix(skey_mix(0xcbf29ce484222325u64, t.module as u64 << 32 | t.decl as u64), t.n)
+    } else {
+        skey_mix(inst_mix(t, i - 1), unsafe t.args[i - 1])
+    };
+}
+
+// Instances with one header and equal first `i` arguments mix alike.
+lemma inst_mix_equiv(a: &TyInstance, b: &TyInstance, i: u8)
+    requires a.module == b.module && a.decl == b.decl && a.n == b.n && forall k in 0..i {
+        unsafe a.args[k] == unsafe b.args[k]
+    }
+    ensures inst_mix(a, i) == inst_mix(b, i)
+    decreases i
+{
+    if i > 0 {
+        inst_mix_equiv(a, b, i - 1);
+    }
+}
+
 extend TyInstance as Hash {
+    spec fn hash_chunks(self: &Self) Seq<Seq<u8>> {
+        let x = inst_mix(self, self.n);
+        return Seq::<Seq<u8>>::empty().push(
+            le_u64(
+                if self.lts != 0 {
+                    skey_mix(x, self.lts)
+                } else {
+                    x
+                },
+            ),
+        );
+    }
+
+    lemma hash_equiv(a: &Self, b: &Self) {
+        inst_mix_equiv(a, b, a.n);
+    }
+
     pub fn hash_into<H: Hasher>(self: &Self, h: &mut H) {
         let mut x = skey_mix(0xcbf29ce484222325u64, self.module as u64 << 32 | self.decl as u64);
         x = skey_mix(x, self.n);
-        for i in 0..self.n {
+        for i in 0..self.n
+            invariant x == inst_mix(self, i)
+        {
             x = skey_mix(x, unsafe self.args[i]);
         }
         if self.lts != 0 {
             x = skey_mix(x, self.lts);
         }
+        after_one(&*h, le_u64(x));
         h.write_u64(x);
     }
 }
 extend TyInstance as Eq {
+    // The arguments past `n` are no part of the instance.
+    spec fn equiv(self: &Self, other: &Self) bool {
+        return self.module == other.module && self.decl == other.decl && self.n == other.n && self.lts == other.lts && forall k in 0..self.n {
+            unsafe self.args[k] == unsafe other.args[k]
+        };
+    }
+
     pub fn eq(self: &Self, other: &Self) bool {
         if self.module != other.module || self.decl != other.decl || self.n != other.n || self.lts != other.lts {
             return false;
         }
-        for i in 0..self.n {
+        for i in 0..self.n
+            invariant forall k in 0..i { unsafe self.args[k] == unsafe other.args[k] }
+        {
             if unsafe self.args[i] != unsafe other.args[i] {
                 return false;
             }
         }
         return true;
     }
+
+    lemma equiv_refl(a: &Self) {}
+
+    lemma equiv_sym(a: &Self, b: &Self) {}
+
+    lemma equiv_trans(a: &Self, b: &Self, c: &Self) {}
 }
 
 /// Realloc-stable append-only arena behind the intern pools. Entries NEVER move once pushed, so a

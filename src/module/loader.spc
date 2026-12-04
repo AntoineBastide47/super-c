@@ -1573,12 +1573,184 @@ fn tuple_extend(out: &mut String, n: u32, iface: str) {
     out.format_into(" as {} {{\n", iface);
 }
 
+// `self._0.hash_chunks().concat(..)` of the first `n` elements.
+fn tuple_chunks(out: &mut String, n: u32) {
+    out.push_str("self._0.hash_chunks()");
+    for i in 1..n {
+        out.format_into(".concat(self._{}.hash_chunks())", i);
+    }
+}
+
+// `less` and `equiv` of the elements of tuples `x` and `y` from position `k` on (`lt`), flat: the bodies
+// of `lt_k` and `eq_k`, which `less` and `equiv` are at 0.
+fn tuple_suffix(out: &mut String, n: u32, k: u32, lt: bool, x: str, y: str) {
+    for i in k..n {
+        if lt {
+            out.format_into("T{}::less(&{}._{}, &{}._{})", i, x, i, y, i);
+            if i + 1 < n {
+                out.format_into(" || T{}::equiv(&{}._{}, &{}._{}) && (", i, x, i, y, i);
+            }
+        } else {
+            out.format_into("{}T{}::equiv(&{}._{}, &{}._{})", pick(i == k, "", " && "), i, x, i, y, i);
+        }
+    }
+    if lt {
+        for _i in k + 1..n {
+            out.push_str(")");
+        }
+    }
+}
+
+// The lexicographic order laws of `TupleN` at position `k`: `k == 0` emits `Ord`'s own `less_*`
+// lemmas inside the `Ord` conformance; `1 <= k < n - 1` emits the suffix specs `lt_k`/`eq_k` and
+// their laws inside `tuple_lex`, delegating position `n - 1` straight to `T{n-1}`'s own `Ord` laws.
+fn tuple_lex_laws(out: &mut String, n: u32, k: u32) {
+    let top = k == 0;
+    let next_lex = k + 2 < n;
+    if !top {
+        out.format_into("    spec fn lt_{}(self: &Self, other: &Self) bool {{\n        return ", k);
+        tuple_suffix(out, n, k, true, "self", "other");
+        out.format_into(";\n    }}\n\n    spec fn eq_{}(self: &Self, other: &Self) bool {{\n        return ", k);
+        tuple_suffix(out, n, k, false, "self", "other");
+        out.push_str(";\n    }\n\n");
+    }
+    // Irreflexive.
+    if top {
+        out.push_str("    lemma less_irrefl(a: &Self) {\n");
+    } else {
+        out.format_into("    lemma irrefl_{}(a: &Self)\n        ensures !Self::lt_{}(a, a)\n    {{\n", k, k);
+    }
+    out.format_into("        T{}::less_irrefl(&a._{});\n", k, k);
+    if next_lex {
+        out.format_into("        Self::irrefl_{}(a);\n", k + 1);
+    } else {
+        out.format_into("        T{}::less_irrefl(&a._{});\n", k + 1, k + 1);
+    }
+    out.push_str("    }\n\n");
+    // Transitive: at `k`, less and less, less and equivalent, equivalent and less, or equivalent twice
+    // (then the next position decides, and `less` at `k` holds of neither pair).
+    if top {
+        out.push_str("    lemma less_trans(a: &Self, b: &Self, c: &Self) {\n");
+    } else {
+        out.format_into(
+            "    lemma trans_{}(a: &Self, b: &Self, c: &Self)\n        requires Self::lt_{}(a, b) && Self::lt_{}(b, c)\n        ensures Self::lt_{}(a, c)\n    {{\n",
+            k,
+            k,
+            k,
+            k,
+        );
+    }
+    out.format_into("        if T{}::equiv(&b._{}, &c._{}) {{\n", k, k, k);
+    out.format_into("            T{}::less_equiv(&b._{}, &c._{}, &a._{});\n        }}\n", k, k, k, k);
+    out.format_into("        if T{}::equiv(&a._{}, &b._{}) {{\n", k, k, k);
+    out.format_into("            T{}::less_equiv(&a._{}, &b._{}, &c._{});\n        }}\n", k, k, k, k);
+    out.format_into("        if T{}::less(&a._{}, &b._{}) && T{}::less(&b._{}, &c._{}) {{\n", k, k, k, k, k, k);
+    out.format_into("            T{}::less_trans(&a._{}, &b._{}, &c._{});\n        }}\n", k, k, k, k);
+    out.format_into("        if T{}::equiv(&a._{}, &b._{}) && T{}::equiv(&b._{}, &c._{}) {{\n", k, k, k, k, k, k);
+    out.format_into("            T{}::equiv_trans(&a._{}, &b._{}, &c._{});\n", k, k, k, k);
+    out.format_into("            T{}::less_equiv(&a._{}, &b._{}, &b._{});\n", k, k, k, k);
+    out.format_into("            T{}::less_equiv(&b._{}, &c._{}, &c._{});\n", k, k, k, k);
+    out.format_into("            T{}::less_irrefl(&b._{});\n            T{}::less_irrefl(&c._{});\n", k, k, k, k);
+    if next_lex {
+        out.format_into("            Self::trans_{}(a, b, c);\n", k + 1);
+    } else {
+        out.format_into("            T{}::less_trans(&a._{}, &b._{}, &c._{});\n", k + 1, k + 1, k + 1, k + 1);
+    }
+    out.push_str("        }\n");
+    // Where `a` is less than `c` at `k`, it is not equivalent to it there.
+    out.format_into("        if T{}::equiv(&a._{}, &c._{}) && T{}::less(&a._{}, &c._{}) {{\n", k, k, k, k, k, k);
+    out.format_into("            T{}::less_equiv(&a._{}, &c._{}, &c._{});\n", k, k, k, k);
+    out.format_into("            T{}::less_irrefl(&c._{});\n        }}\n    }}\n\n", k, k);
+    // Total.
+    if top {
+        out.push_str("    lemma less_total(a: &Self, b: &Self) {\n");
+    } else {
+        out.format_into(
+            "    lemma total_{}(a: &Self, b: &Self)\n        ensures Self::lt_{}(a, b) || Self::eq_{}(a, b) || Self::lt_{}(b, a)\n    {{\n",
+            k,
+            k,
+            k,
+            k,
+        );
+    }
+    out.format_into("        T{}::less_total(&a._{}, &b._{});\n", k, k, k);
+    out.format_into(
+        "        if T{}::equiv(&a._{}, &b._{}) {{\n            T{}::equiv_sym(&a._{}, &b._{});\n",
+        k,
+        k,
+        k,
+        k,
+        k,
+        k,
+    );
+    if next_lex {
+        out.format_into("            Self::total_{}(a, b);\n", k + 1);
+    } else {
+        out.format_into("            T{}::less_total(&a._{}, &b._{});\n", k + 1, k + 1, k + 1);
+    }
+    out.push_str("        }\n    }\n\n");
+    // Equivalent values order alike.
+    if top {
+        out.push_str("    lemma less_equiv(a: &Self, b: &Self, c: &Self) {\n");
+    } else {
+        out.format_into(
+            "    lemma equiv_{}(a: &Self, b: &Self, c: &Self)\n        requires Self::eq_{}(a, b)\n        ensures Self::lt_{}(a, c) == Self::lt_{}(b, c) && Self::lt_{}(c, a) == Self::lt_{}(c, b)\n    {{\n",
+            k,
+            k,
+            k,
+            k,
+            k,
+            k,
+        );
+    }
+    out.format_into("        T{}::less_equiv(&a._{}, &b._{}, &c._{});\n", k, k, k, k);
+    out.format_into("        T{}::equiv_sym(&a._{}, &b._{});\n", k, k, k);
+    out.format_into("        if T{}::equiv(&a._{}, &c._{}) {{\n", k, k, k);
+    out.format_into("            T{}::equiv_trans(&b._{}, &a._{}, &c._{});\n        }}\n", k, k, k, k);
+    out.format_into("        if T{}::equiv(&b._{}, &c._{}) {{\n", k, k, k);
+    out.format_into("            T{}::equiv_trans(&a._{}, &b._{}, &c._{});\n        }}\n", k, k, k, k);
+    out.format_into("        if T{}::equiv(&c._{}, &a._{}) {{\n", k, k, k);
+    out.format_into("            T{}::equiv_trans(&c._{}, &a._{}, &b._{});\n        }}\n", k, k, k, k);
+    out.format_into("        if T{}::equiv(&c._{}, &b._{}) {{\n", k, k, k);
+    out.format_into("            T{}::equiv_trans(&c._{}, &b._{}, &a._{});\n        }}\n", k, k, k, k);
+    if next_lex {
+        out.format_into("        Self::equiv_{}(a, b, c);\n", k + 1);
+    } else {
+        out.format_into("        T{}::less_equiv(&a._{}, &b._{}, &c._{});\n", k + 1, k + 1, k + 1, k + 1);
+    }
+    out.push_str("    }\n");
+    if !top {
+        out.push_str("\n");
+    }
+}
+
+// The order of `TupleN` from each interior position `1 <= k < n - 1`: `lt_k` and `eq_k`
+// (`tuple_suffix`), and its laws there. One position per lemma keeps each proof's cases to one
+// element; position 0 lives directly on `Ord` and position `n - 1` calls `T{n-1}`'s own laws.
+fn tuple_lex(out: &mut String, n: u32) {
+    if n <= 2 {
+        return;
+    }
+    out.push_str("\nextend<");
+    for i in 0..n {
+        out.format_into("{}T{}: Ord", pick(i == 0, "", ", "), i);
+    }
+    out.push_str("> ");
+    tuple_name(out, n);
+    out.push_str(" {\n");
+    for k in 1..n - 1 {
+        tuple_lex_laws(out, n, k);
+    }
+    out.push_str("}\n");
+}
+
 // The tuple module: `TupleN` for every arity from 2 to `TUPLE_MAX`, and its `Eq`, `Ord`
 // (lexicographic), `Hash`, `Clone`, `Default` and `Format` when every element has them, field by
 // field as `@derive` writes them.
 fn tuple_module_source() String {
-    let mut out = String::from_str(
-        "// First-class tuples, built by the compiler. `(A, B)` is `Tuple2<A, B>`, `t.0` reads field `_0`, and\n// `let (a, b) = t;` destructures by field.\n\n// `sep`, then `v` rendered through its own `fmt`.\nfn push_element<T: Format>(s: &mut String, sep: str, v: &T) {\n    s.push_str(sep);\n    let f = v.fmt();\n    s.push_string(&f);\n}\n",
+    let mut out = String::with_capacity(65536);
+    out.push_str(
+        "// First-class tuples, built by the compiler. `(A, B)` is `Tuple2<A, B>`, `t.0` reads field `_0`, and\n// `let (a, b) = t;` destructures by field.\n\nimport std::spec::seq as *;\n\n// `sep`, then `v` rendered through its own `fmt`.\nfn push_element<T: Format>(s: &mut String, sep: str, v: &T) {\n    s.push_str(sep);\n    let f = v.fmt();\n    s.push_string(&f);\n}\n",
     );
     for n in 2..TUPLE_MAX + 1 {
         out.format_into("\n/// The struct behind a tuple of {} elements; `.N` is `_N`.\npub struct ", n);
@@ -1588,28 +1760,80 @@ fn tuple_module_source() String {
             out.format_into("    pub _{}: T{},\n", i, i);
         }
         out.push_str("}\n");
+        // `Eq`: each element's `equiv`, and the laws from each element's.
         tuple_extend(&mut out, n, "Eq");
-        out.push_str("    pub fn eq(self: &Self, other: &Self) bool {\n        return ");
+        out.push_str("    spec fn equiv(self: &Self, other: &Self) bool {\n        return ");
+        tuple_suffix(&mut out, n, 0, false, "self", "other");
+        out.push_str(";\n    }\n\n    pub fn eq(self: &Self, other: &Self) bool {\n        return ");
         for i in 0..n {
             out.format_into("{}self._{} == other._{}", pick(i == 0, "", " && "), i, i);
         }
-        out.push_str(";\n    }\n}\n");
+        out.push_str(";\n    }\n\n    lemma equiv_refl(a: &Self) {\n");
+        for i in 0..n {
+            out.format_into("        T{}::equiv_refl(&a._{});\n", i, i);
+        }
+        out.push_str("    }\n\n    lemma equiv_sym(a: &Self, b: &Self) {\n");
+        for i in 0..n {
+            out.format_into("        T{}::equiv_sym(&a._{}, &b._{});\n", i, i, i);
+        }
+        out.push_str("    }\n\n    lemma equiv_trans(a: &Self, b: &Self, c: &Self) {\n");
+        for i in 0..n {
+            out.format_into("        T{}::equiv_trans(&a._{}, &b._{}, &c._{});\n", i, i, i, i);
+        }
+        out.push_str("    }\n}\n");
+        // `Ord`: lexicographic, the first element not equivalent to the other's deciding by its `less`; the
+        // laws from each element's, at the positions that decide.
         tuple_extend(&mut out, n, "Ord");
+        out.push_str("    spec fn less(self: &Self, other: &Self) bool {\n        return ");
+        tuple_suffix(&mut out, n, 0, true, "self", "other");
         out.format_into(
-            "    pub fn cmp(self: &Self, other: &Self) i32 {{\n        let {}c = self._0.cmp(&other._0);\n",
+            ";\n    }}\n\n    pub fn cmp(self: &Self, other: &Self) i32 {{\n        let {}c = self._0.cmp(&other._0);\n",
             pick(n > 2, "mut ", ""),
         );
         for i in 0..n - 1 {
             if i != 0 {
                 out.format_into("        c = self._{}.cmp(&other._{});\n", i, i);
             }
-            out.push_str("        if c != 0 {\n            return c;\n        }\n");
+            out.format_into(
+                "        if c != 0 {{\n            assert !T{}::equiv(&other._{}, &self._{}) by {{\n                if T{}::equiv(&other._{}, &self._{}) {{\n                    T{}::equiv_sym(&other._{}, &self._{});\n                }}\n            }};\n            return c;\n        }}\n        T{}::equiv_sym(&self._{}, &other._{});\n",
+                i,
+                i,
+                i,
+                i,
+                i,
+                i,
+                i,
+                i,
+                i,
+                i,
+                i,
+                i,
+            );
         }
-        out.format_into("        return self._{}.cmp(&other._{});\n    }}\n}}\n", n - 1, n - 1);
+        out.format_into("        return self._{}.cmp(&other._{});\n    }}\n\n", n - 1, n - 1);
+        tuple_lex_laws(&mut out, n, 0);
+        out.push_str("}\n");
+        tuple_lex(&mut out, n);
+        // `Hash`: each element's chunks in order, written one element after the other.
         tuple_extend(&mut out, n, "Hash");
-        out.push_str("    pub fn hash_into<H: Hasher>(self: &Self, h: &mut H) {\n");
+        out.push_str("    spec fn hash_chunks(self: &Self) Seq<Seq<u8>> {\n        return ");
+        tuple_chunks(&mut out, n);
+        out.push_str(
+            ";\n    }\n\n    pub fn hash_into<H: Hasher>(self: &Self, h: &mut H) {\n        ghost let h0 = &old(*h);\n        self._0.hash_into(h);\n",
+        );
+        for i in 1..n {
+            out.format_into(
+                "        ghost let m{} = &*h;\n        self._{}.hash_into(h);\n        after_all_concat(h0, m{}, ",
+                i,
+                i,
+                i,
+            );
+            tuple_chunks(&mut out, i);
+            out.format_into(", self._{}.hash_chunks());\n", i);
+        }
+        out.push_str("    }\n\n    lemma hash_equiv(a: &Self, b: &Self) {\n");
         for i in 0..n {
-            out.format_into("        self._{}.hash_into(h);\n", i);
+            out.format_into("        T{}::hash_equiv(&a._{}, &b._{});\n", i, i, i);
         }
         out.push_str("    }\n}\n");
         tuple_extend(&mut out, n, "Clone");

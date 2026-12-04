@@ -121,10 +121,18 @@ const fn words_all(w: []u64, last: u64) bool {
     return acc == u64::MAX && unsafe w.ptr[w.len - 1] == last;
 }
 
-const fn words_eq(a: []u64, b: []u64) bool {
+const fn words_eq(a: []u64, b: []u64) bool
+    requires a.len() == b.len()
+    ensures |r| r == forall k in 0..a.len() { a[k] == b[k] }
+{
     let mut acc: u64 = 0;
-    for i in 0..a.len {
-        acc = acc | unsafe a.ptr[i] ^ unsafe b.ptr[i];
+    for i in 0..a.len
+        invariant acc == 0 == forall k in 0..i { a[k] == b[k] }
+    {
+        let x = unsafe a.ptr[i] ^ unsafe b.ptr[i];
+        assert x == 0 == (a[i] == b[i]) by {};
+        assert (acc | x) == 0 == (acc == 0 && x == 0) by {};
+        acc = acc | x;
     }
     return acc == 0;
 }
@@ -219,6 +227,7 @@ const fn field_max(lo: u32, width: u32) u64 {
 // The words that hold `nbits` bits, without the overflow of `(nbits + 63) / 64`.
 const fn words_for(nbits: usize) usize
     ensures |r| r as int == (nbits as int + 63) / 64
+    ensures |r| nbits as int <= r as int * 64
 {
     return nbits / 64 + (nbits % 64 + 63) / 64;
 }
@@ -284,18 +293,36 @@ const fn words_shr(d: []mut u64, s: []u64, k: usize) {
     }
 }
 
-const fn words_get(w: []u64, i: usize) bool {
+const fn words_get(w: []u64, i: usize) bool
+    requires i / 64 < w.len()
+    ensures |r| r == ((w[i / 64] >> (i % 64) as u64 & 1) != 0)
+{
     return (unsafe w.ptr[i / 64] >> (i % 64) as u64 & 1) != 0;
 }
 
-const fn words_set(d: []mut u64, i: usize, value: bool) {
+const fn words_set(d: []mut u64, i: usize, value: bool)
+    requires i / 64 < d.len()
+    ensures d.view() == old(d.view()).update(
+        (i / 64) as int,
+        old(d[i / 64]) & ~(1u64 << (i % 64) as u64) | value as u64 << (i % 64) as u64,
+    )
+{
     let b = (i % 64) as u64;
     unsafe {
         d.ptr[i / 64] = d.ptr[i / 64] & ~(1u64 << b) | value as u64 << b;
     }
 }
 
-const fn words_toggle(d: []mut u64, i: usize) {
+// Setting bit `b` of a 64-bit word leaves every other bit `c` unchanged.
+lemma word_set_other(w: u64, b: u64, c: u64, v: bool)
+    requires b < 64 && c < 64 && b != c
+    ensures ((w & ~(1u64 << b) | v as u64 << b) >> c & 1) == (w >> c & 1)
+{}
+
+const fn words_toggle(d: []mut u64, i: usize)
+    requires i / 64 < d.len()
+    ensures d.view() == old(d.view()).update((i / 64) as int, old(d[i / 64]) ^ 1u64 << (i % 64) as u64)
+{
     unsafe {
         d.ptr[i / 64] = d.ptr[i / 64] ^ 1u64 << (i % 64) as u64;
     }
@@ -355,9 +382,59 @@ const fn words_range(w: []u64, nbits: usize, r: Range<usize>) u64 {
     return v & u64::MAX >> (64 - width) as u64;
 }
 
-fn words_hash_into<H: Hasher>(w: []u64, nbits: usize, h: &mut H) {
+// The chunks `words_hash_into` writes: the bit count, then words `0..n` of `w`.
+spec fn words_chunks(w: Seq<u64>, nbits: usize, n: int) Seq<Seq<u8>>
+    requires 0 <= n && n <= w.len()
+    decreases n
+{
+    return if n == 0 {
+        chunk_u64(nbits as u64)
+    } else {
+        words_chunks(w, nbits, n - 1).push(le_u64(w[n - 1]))
+    };
+}
+
+// Word sequences equal below `n` write equal chunks there.
+lemma words_chunks_eq(a: Seq<u64>, b: Seq<u64>, nbits: usize, n: int)
+    requires 0 <= n && n <= a.len() && n <= b.len() && forall k in 0..n { a[k] == b[k] }
+    ensures words_chunks(a, nbits, n) == words_chunks(b, nbits, n)
+    decreases n
+{
+    if n > 0 {
+        words_chunks_eq(a, b, nbits, n - 1);
+    }
+}
+
+// The words below `nbits` of two equivalent bit vectors write equal chunks.
+lemma bitvec_chunks_eq(wa: Seq<u64>, wb: Seq<u64>, nbits: usize)
+    requires words_for(nbits) as int <= wa.len() && words_for(nbits) as int <= wb.len()
+    requires forall k in 0..words_for(nbits) { wa[k as int] == wb[k as int] }
+    ensures words_chunks(wa, nbits, words_for(nbits) as int) == words_chunks(wb, nbits, words_for(nbits) as int)
+{
+    let n = words_for(nbits) as int;
+    let mut k: int = 0;
+    while k < n
+        invariant 0 <= k && k <= n && forall j in 0..k { wa[j] == wb[j] }
+        decreases n - k
+    {
+        assert (k as usize) as int == k by {};
+        assert wa[(k as usize) as int] == wb[(k as usize) as int] by {};
+        assert wa[k] == wb[k] by {};
+        k += 1;
+    }
+    words_chunks_eq(wa, wb, nbits, n);
+}
+
+fn words_hash_into<H: Hasher>(w: []u64, nbits: usize, h: &mut H)
+    ensures *h == after_all(&old(*h), words_chunks(w.view(), nbits, w.len() as int))
+{
+    ghost let h0 = &old(*h);
+    after_one(h0, le_u64(nbits as u64));
     h.write_u64(nbits as u64);
-    for i in 0..w.len {
+    for i in 0..w.len
+        invariant *h == after_all(h0, words_chunks(w.view(), nbits, i as int))
+    {
+        after_push(h0, words_chunks(w.view(), nbits, i as int), le_u64(w.view()[i as int]));
         h.write_u64(unsafe w.ptr[i]);
     }
 }
@@ -393,7 +470,13 @@ extend<const N: usize> BitSet<N> {
 
     /// The set whose bit i is bit i of `v`; `None` when `v` has a bit at or above N. Fails the build for
     /// N above 64.
-    pub fn from_u64(v: u64) Option<BitSet<N>> {
+    pub const fn from_u64(v: u64) Option<BitSet<N>>
+        ensures |r| r.is_some() == (N >= 64 || v >> N as u64 == 0)
+        ensures |r| switch r {
+            Some(s) => s.to_u64() == v,
+            None => true,
+        }
+    {
         static_assert(N <= 64, "BitSet::from_u64 needs N <= 64");
         if N < 64 && v >> N as u64 != 0 {
             return None;
@@ -406,7 +489,9 @@ extend<const N: usize> BitSet<N> {
     }
 
     /// The bits as an integer, bit i at bit i; never loses a bit. Fails the build for N above 64.
-    pub const fn to_u64(self: &BitSet<N>) u64 {
+    pub const fn to_u64(self: &BitSet<N>) u64
+        ensures |r| N == 0 && r == 0 || N > 0 && r == self.words[0]
+    {
         static_assert(N <= 64, "BitSet::to_u64 needs N <= 64");
         if N == 0 {
             return 0;
@@ -414,8 +499,18 @@ extend<const N: usize> BitSet<N> {
         return unsafe self.words[0];
     }
 
+    /// Whether bit `i` of the set is 1: bit `i % 64` of word `i / 64`.
+    pub spec fn has(self: &BitSet<N>, i: usize) bool
+        requires i < N
+    {
+        return (self.words[i / 64] >> (i % 64) as u64 & 1) != 0;
+    }
+
     /// Whether bit i is set. Panics when i >= N.
-    pub const fn get(self: &BitSet<N>, i: usize) bool {
+    pub const fn get(self: &BitSet<N>, i: usize) bool
+        panics if i >= N
+        ensures |r| r == self.has(i)
+    {
         if i >= N {
             panic("BitSet: bit index out of range");
         }
@@ -423,11 +518,25 @@ extend<const N: usize> BitSet<N> {
     }
 
     /// Writes `value` to bit i without a branch. Panics when i >= N.
-    pub const fn set(self: &mut BitSet<N>, i: usize, value: bool) {
+    pub const fn set(self: &mut BitSet<N>, i: usize, value: bool)
+        panics if i >= N
+        ensures self.has(i) == value
+        ensures forall j in 0..N { j == i || self.has(j) == old(*self).has(j) }
+    {
         if i >= N {
             panic("BitSet: bit index out of range");
         }
+        ghost let w0 = self.words[i / 64];
         words_set(self.words, i, value);
+        assert forall j in 0..N { j == i || self.has(j) == old(*self).has(j) } by {
+            for j in 0..N
+                invariant forall k in 0..j { k == i || self.has(k) == old(*self).has(k) }
+            {
+                if j != i && j / 64 == i / 64 {
+                    word_set_other(w0, (i % 64) as u64, (j % 64) as u64, value);
+                }
+            }
+        };
     }
 
     /// Sets bit i. Panics when i >= N.
@@ -538,10 +647,8 @@ extend<const N: usize> BitSet<N> {
     /// N characters '0' and '1', bit N - 1 first (C++ `to_string`).
     pub fn to_string(self: &BitSet<N>) String {
         let mut s = String::with_capacity(N);
-        let mut i = N;
-        while i > 0 {
-            i -= 1;
-            s.push_byte(b'0' + words_get(self.words, i) as u8);
+        for k in 0..N {
+            s.push_byte(b'0' + words_get(self.words, N - 1 - k) as u8);
         }
         return s;
     }
@@ -632,12 +739,17 @@ extend<A: Allocator> BitVec<A> {
     }
 
     /// The used words, bit i in word i / 64; the bits past `len()` in the last word are zero.
-    pub const fn words(self: &BitVec<A>) []u64 {
+    pub const fn words(self: &BitVec<A>) []u64
+        ensures |r| r.len() == words_for(self.len) && r.view() == block(self.words).take(words_for(self.len) as int)
+    {
         return unsafe Slice::<u64> { ptr: self.words, len: words_for(self.len) };
     }
 
     /// The used words, writable. The caller keeps the bits past `len()` in the last word zero.
-    pub const fn words_mut(self: &mut BitVec<A>) []mut u64 {
+    pub const fn words_mut(self: &mut BitVec<A>) []mut u64
+        ensures |r| r.len() == words_for(self.len)
+        ensures self.len == old(self.len)
+    {
         return unsafe SliceMut::<u64> { ptr: self.words, len: words_for(self.len) };
     }
 
@@ -726,9 +838,7 @@ extend<A: Allocator> BitVec<A> {
     }
 
     /// Drops the bits past `n`; no effect when n >= len. Keeps the allocation.
-    pub const fn truncate(self: &mut BitVec<A>, n: usize)
-        panics if false
-    {
+    pub const fn truncate(self: &mut BitVec<A>, n: usize) {
         if n < self.len {
             self.len = n;
             words_trim(self.words_mut(), n);
@@ -1018,13 +1128,45 @@ extend<const N: usize> BitSet<N> as Clone {
     }
 }
 
+// `==`: the same words.
 extend<const N: usize> BitSet<N> as Eq {
+    spec fn equiv(self: &BitSet<N>, other: &BitSet<N>) bool {
+        return forall k in 0..words_for(N) { self.words[k] == other.words[k] };
+    }
+
     pub fn eq(self: &BitSet<N>, other: &BitSet<N>) bool {
         return words_eq(self.words, other.words);
     }
+
+    lemma equiv_refl(a: &BitSet<N>) {}
+
+    lemma equiv_sym(a: &BitSet<N>, b: &BitSet<N>) {}
+
+    lemma equiv_trans(a: &BitSet<N>, b: &BitSet<N>, c: &BitSet<N>) {}
 }
 
 extend<const N: usize> BitSet<N> as Hash {
+    spec fn hash_chunks(self: &BitSet<N>) Seq<Seq<u8>> {
+        let w: []u64 = self.words;
+        return words_chunks(w.view(), N, w.len() as int);
+    }
+
+    lemma hash_equiv(a: &BitSet<N>, b: &BitSet<N>) {
+        let wa: []u64 = a.words;
+        let wb: []u64 = b.words;
+        let n = wa.len() as int;
+        let mut k: int = 0;
+        while k < n
+            invariant 0 <= k && k <= n && forall j in 0..k { wa.view()[j] == wb.view()[j] }
+            decreases n - k
+        {
+            assert a.words[k as usize] == b.words[k as usize] by {};
+            assert wa.view()[k] == wb.view()[k] by {};
+            k += 1;
+        }
+        words_chunks_eq(wa.view(), wb.view(), N, n);
+    }
+
     /// N as a u64, then each word as a u64: a BitVec with the same bits feeds the same stream.
     pub fn hash_into<H: Hasher>(self: &BitSet<N>, h: &mut H) {
         words_hash_into(self.words, N, h);
@@ -1085,16 +1227,49 @@ extern "C" {
     fn memcpy(dst: *mut void, src: *const void, n: usize) *mut void;
 }
 
+// `==`: the same length and the same used words.
 extend<A: Allocator> BitVec<A> as Eq {
-    pub fn eq(self: &BitVec<A>, other: &BitVec<A>) bool {
-        return self.len == other.len && words_eq(self.words(), other.words());
+    spec fn equiv(self: &BitVec<A>, other: &BitVec<A>) bool {
+        return self.len == other.len && forall k in 0..words_for(self.len) {
+            block(self.words)[k as int] == block(other.words)[k as int]
+        };
     }
+
+    pub fn eq(self: &BitVec<A>, other: &BitVec<A>) bool {
+        if self.len != other.len {
+            return false;
+        }
+        let a = self.words();
+        let b = other.words();
+        let r = words_eq(a, b);
+
+        assert forall k in 0..words_for(self.len) {
+            a[k] == b[k] == (block(self.words)[k as int] == block(other.words)[k as int])
+        } by {};
+        return r;
+    }
+
+    lemma equiv_refl(a: &BitVec<A>) {}
+
+    lemma equiv_sym(a: &BitVec<A>, b: &BitVec<A>) {}
+
+    lemma equiv_trans(a: &BitVec<A>, b: &BitVec<A>, c: &BitVec<A>) {}
 }
 
 extend<A: Allocator> BitVec<A> as Hash {
+    spec fn hash_chunks(self: &BitVec<A>) Seq<Seq<u8>> {
+        return words_chunks(block(self.words), self.len, words_for(self.len) as int);
+    }
+
+    lemma hash_equiv(a: &BitVec<A>, b: &BitVec<A>) {
+        bitvec_chunks_eq(block(a.words), block(b.words), a.len);
+    }
+
     /// The length as a u64, then each word as a u64: a BitSet with the same bits feeds the same stream.
     pub fn hash_into<H: Hasher>(self: &BitVec<A>, h: &mut H) {
-        words_hash_into(self.words(), self.len, h);
+        let w = self.words();
+        words_chunks_eq(w.view(), block(self.words), self.len, words_for(self.len) as int);
+        words_hash_into(w, self.len, h);
     }
 }
 

@@ -19,6 +19,8 @@
 // access is read-only (`get`, `Deref`); mutate through `get_mut` or `make_mut`, or put a
 // `std::mem::cell` type inside. Import with `import std::mem::rc;`.
 
+import std::spec::seq as *;
+
 // The shared block, from allocator `A`. `weak` counts the `Weak` handles plus one for all strong
 // handles together. An increment past `usize::MAX` panics: the count would wrap to zero and free a
 // value still in use.
@@ -131,6 +133,7 @@ extend<T, A: Allocator> Rc<T, A> {
     // A strong handle for block `p`, whose strong count already counts it.
     fn from_block(p: *mut RcInner<T, A>, alloc: A) Rc<T, A>
         requires p == null || rc_share(p, 0, 1)
+        ensures |r| r.ptr == p
     {
         return Rc::<T, A> { ptr: p, alloc: alloc };
     }
@@ -295,20 +298,67 @@ extend<T, A: Allocator> Weak<T, A> as Free {
 
 // The conformances below forward to the value.
 extend<T: Eq, A: Allocator> Rc<T, A> as Eq {
+    /// Equivalent values.
+    spec fn equiv(self: &Rc<T, A>, other: &Rc<T, A>) bool {
+        return T::equiv(&unsafe (*self.ptr).value, &unsafe (*other.ptr).value);
+    }
+
+    lemma equiv_refl(a: &Rc<T, A>) {
+        T::equiv_refl(&unsafe (*a.ptr).value);
+    }
+
+    lemma equiv_sym(a: &Rc<T, A>, b: &Rc<T, A>) {
+        T::equiv_sym(&unsafe (*a.ptr).value, &unsafe (*b.ptr).value);
+    }
+
+    lemma equiv_trans(a: &Rc<T, A>, b: &Rc<T, A>, c: &Rc<T, A>) {
+        T::equiv_trans(&unsafe (*a.ptr).value, &unsafe (*b.ptr).value, &unsafe (*c.ptr).value);
+    }
+
     pub fn eq(self: &Rc<T, A>, other: &Rc<T, A>) bool {
-        return self.get().eq(other.get());
+        return unsafe (*self.ptr).value == unsafe (*other.ptr).value;
     }
 }
 
 extend<T: Ord, A: Allocator> Rc<T, A> as Ord {
+    /// The values' order.
+    spec fn less(self: &Rc<T, A>, other: &Rc<T, A>) bool {
+        return T::less(&unsafe (*self.ptr).value, &unsafe (*other.ptr).value);
+    }
+
     pub fn cmp(self: &Rc<T, A>, other: &Rc<T, A>) i32 {
-        return self.get().cmp(other.get());
+        return (unsafe (*self.ptr).value).cmp(&unsafe (*other.ptr).value);
+    }
+
+    lemma less_irrefl(a: &Rc<T, A>) {
+        T::less_irrefl(&unsafe (*a.ptr).value);
+    }
+
+    lemma less_trans(a: &Rc<T, A>, b: &Rc<T, A>, c: &Rc<T, A>) {
+        T::less_trans(&unsafe (*a.ptr).value, &unsafe (*b.ptr).value, &unsafe (*c.ptr).value);
+    }
+
+    lemma less_total(a: &Rc<T, A>, b: &Rc<T, A>) {
+        T::less_total(&unsafe (*a.ptr).value, &unsafe (*b.ptr).value);
+    }
+
+    lemma less_equiv(a: &Rc<T, A>, b: &Rc<T, A>, c: &Rc<T, A>) {
+        T::less_equiv(&unsafe (*a.ptr).value, &unsafe (*b.ptr).value, &unsafe (*c.ptr).value);
     }
 }
 
 extend<T: Hash, A: Allocator> Rc<T, A> as Hash {
+    /// The value's.
+    spec fn hash_chunks(self: &Rc<T, A>) Seq<Seq<u8>> {
+        return (unsafe (*self.ptr).value).hash_chunks();
+    }
+
+    lemma hash_equiv(a: &Rc<T, A>, b: &Rc<T, A>) {
+        T::hash_equiv(&unsafe (*a.ptr).value, &unsafe (*b.ptr).value);
+    }
+
     pub fn hash_into<H: Hasher>(self: &Rc<T, A>, h: &mut H) {
-        self.get().hash_into(h);
+        (unsafe (*self.ptr).value).hash_into(h);
     }
 }
 

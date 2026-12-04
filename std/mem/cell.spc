@@ -341,9 +341,26 @@ extend<T: Default> Cell<T> as Default {
     }
 }
 
+// `==`: the values the cells hold now.
 extend<T: Copy + Eq> Cell<T> as Eq {
+    spec fn equiv(self: &Cell<T>, other: &Cell<T>) bool {
+        return T::equiv(&unsafe *self.value.get(), &unsafe *other.value.get());
+    }
+
     pub fn eq(self: &Cell<T>, other: &Cell<T>) bool {
         return self.get() == other.get();
+    }
+
+    lemma equiv_refl(a: &Cell<T>) {
+        T::equiv_refl(&unsafe *a.value.get());
+    }
+
+    lemma equiv_sym(a: &Cell<T>, b: &Cell<T>) {
+        T::equiv_sym(&unsafe *a.value.get(), &unsafe *b.value.get());
+    }
+
+    lemma equiv_trans(a: &Cell<T>, b: &Cell<T>, c: &Cell<T>) {
+        T::equiv_trans(&unsafe *a.value.get(), &unsafe *b.value.get(), &unsafe *c.value.get());
     }
 }
 
@@ -368,10 +385,27 @@ extend<T: Default> RefCell<T> as Default {
 }
 
 extend<T: Eq> RefCell<T> as Eq {
+    spec fn equiv(self: &RefCell<T>, other: &RefCell<T>) bool {
+        return T::equiv(&unsafe *self.value.get(), &unsafe *other.value.get());
+    }
+
+    // The values compared in place while the guards hold the shared borrows.
     pub fn eq(self: &RefCell<T>, other: &RefCell<T>) bool {
-        let a = self.borrow();
-        let b = other.borrow();
-        return a.deref().eq(b.deref());
+        let _a = self.borrow();
+        let _b = other.borrow();
+        return unsafe *self.value.get() == unsafe *other.value.get();
+    }
+
+    lemma equiv_refl(a: &RefCell<T>) {
+        T::equiv_refl(&unsafe *a.value.get());
+    }
+
+    lemma equiv_sym(a: &RefCell<T>, b: &RefCell<T>) {
+        T::equiv_sym(&unsafe *a.value.get(), &unsafe *b.value.get());
+    }
+
+    lemma equiv_trans(a: &RefCell<T>, b: &RefCell<T>, c: &RefCell<T>) {
+        T::equiv_trans(&unsafe *a.value.get(), &unsafe *b.value.get(), &unsafe *c.value.get());
     }
 }
 
@@ -398,14 +432,26 @@ extend<T> OnceCell<T> as Default {
     }
 }
 
+// `==`: both empty, or both set to equal values.
 extend<T: Eq> OnceCell<T> as Eq {
+    spec fn equiv(self: &OnceCell<T>, other: &OnceCell<T>) bool {
+        return Option::<T>::equiv(&unsafe *self.value.get(), &unsafe *other.value.get());
+    }
+
     pub fn eq(self: &OnceCell<T>, other: &OnceCell<T>) bool {
-        let a = self.get();
-        let b = other.get();
-        if a.is_none() || b.is_none() {
-            return a.is_none() && b.is_none();
-        }
-        return a.unwrap().eq(b.unwrap());
+        return unsafe *self.value.get() == unsafe *other.value.get();
+    }
+
+    lemma equiv_refl(a: &OnceCell<T>) {
+        Option::<T>::equiv_refl(&unsafe *a.value.get());
+    }
+
+    lemma equiv_sym(a: &OnceCell<T>, b: &OnceCell<T>) {
+        Option::<T>::equiv_sym(&unsafe *a.value.get(), &unsafe *b.value.get());
+    }
+
+    lemma equiv_trans(a: &OnceCell<T>, b: &OnceCell<T>, c: &OnceCell<T>) {
+        Option::<T>::equiv_trans(&unsafe *a.value.get(), &unsafe *b.value.get(), &unsafe *c.value.get());
     }
 }
 

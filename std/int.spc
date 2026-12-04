@@ -28,6 +28,8 @@
 //
 // Both are plain values: no heap, no allocator, no `Free`. They copy like the built-in integers do.
 
+import std::spec::seq as *;
+
 // 64x64 -> 128 multiply.
 
 // The full product of two limbs: the low half is returned, the high half stored through `hi`. The C
@@ -416,8 +418,11 @@ extend<const BITS: usize> IntBits<BITS> {
     // is checked at every entry point, and `set` masks the top limb, so bits past the width do not
     // exist: the invariant every operation relies on, kept in one place.
 
-    const fn nlimbs() usize {
-        return (BITS + 63) / 64;
+    const fn nlimbs() usize
+        ensures |r| r as int == (BITS as int + 63) / 64
+    {
+        // `(BITS + 63) / 64` without the overflow of the sum.
+        return BITS / 64 + (BITS % 64 + 63) / 64;
     }
 
     // The live bits of the top limb: all of them when the width is a whole number of limbs.
@@ -428,7 +433,9 @@ extend<const BITS: usize> IntBits<BITS> {
         return (1u64 << (BITS % 64) as u64) - 1;
     }
 
-    const fn get(self: &IntBits<BITS>, i: usize) u64 {
+    const fn get(self: &IntBits<BITS>, i: usize) u64
+        ensures |r| i < IntBits::<BITS>::nlimbs() && r == self.limbs[i] || i >= IntBits::<BITS>::nlimbs() && r == 0
+    {
         if i >= IntBits::<BITS>::nlimbs() {
             // Reading past the top limb yields the zero extension, which is what callers mean.
             return 0;
@@ -436,12 +443,21 @@ extend<const BITS: usize> IntBits<BITS> {
         return unsafe self.limbs[i];
     }
 
-    const fn set(self: &mut IntBits<BITS>, i: usize, v: u64) {
+    const fn set(self: &mut IntBits<BITS>, i: usize, v: u64)
+        ensures i < IntBits::<BITS>::nlimbs() ==> self.limbs[i] == if i + 1 == IntBits::<BITS>::nlimbs() {
+            v & IntBits::<BITS>::top_mask()
+        } else {
+            v
+        }
+        ensures forall j in 0..IntBits::<BITS>::nlimbs() { j == i || self.limbs[j] == old(self.limbs)[j] }
+    {
         let n = IntBits::<BITS>::nlimbs();
-        if i + 1 == n {
-            unsafe self.limbs[i] = v & IntBits::<BITS>::top_mask();
-        } else if i < n {
-            unsafe self.limbs[i] = v;
+        if i < n {
+            unsafe self.limbs[i] = if i + 1 == n {
+                v & IntBits::<BITS>::top_mask()
+            } else {
+                v
+            };
         }
     }
 
@@ -1232,8 +1248,10 @@ extend<const BITS: usize> UInt<BITS> {
     }
 
     /// 64-bit limbs of storage: ceil(BITS / 64).
-    pub const fn limbs() usize {
-        return (BITS + 63) / 64;
+    pub const fn limbs() usize
+        ensures |r| r as int == (BITS as int + 63) / 64
+    {
+        return IntBits::<BITS>::nlimbs();
     }
 
     // The only places `bits` is named from outside this type's own methods: a wrapper's field belongs
@@ -2083,21 +2101,61 @@ extend<const BITS: usize> UInt<BITS> as Rem {
 }
 
 extend<const BITS: usize> UInt<BITS> as Eq {
+    /// The same encoding.
+    spec fn equiv(self: &UInt<BITS>, other: &UInt<BITS>) bool {
+        return self.bits == other.bits;
+    }
+
     pub const fn eq(self: &UInt<BITS>, other: &UInt<BITS>) bool {
         return self.bits.eq_bits(&other.bits);
     }
+
+    lemma equiv_refl(a: &UInt<BITS>) {}
+
+    lemma equiv_sym(a: &UInt<BITS>, b: &UInt<BITS>) {}
+
+    lemma equiv_trans(a: &UInt<BITS>, b: &UInt<BITS>, c: &UInt<BITS>) {}
 }
 
 extend<const BITS: usize> UInt<BITS> as Ord {
     pub const fn cmp(self: &UInt<BITS>, other: &UInt<BITS>) i32 {
         return self.bits.cmp_unsigned(&other.bits);
     }
+
+    lemma less_irrefl(a: &UInt<BITS>) {}
+
+    lemma less_trans(a: &UInt<BITS>, b: &UInt<BITS>, c: &UInt<BITS>) {}
+
+    lemma less_total(a: &UInt<BITS>, b: &UInt<BITS>) {}
+
+    lemma less_equiv(a: &UInt<BITS>, b: &UInt<BITS>, c: &UInt<BITS>) {}
+}
+
+// The chunks of limbs `0..n` of `b`, each as a `u64`: what a wide integer's `hash_into` writes.
+spec fn limb_chunks<const BITS: usize>(b: &IntBits<BITS>, n: usize) Seq<Seq<u8>>
+    decreases n
+{
+    return if n == 0 {
+        Seq::<Seq<u8>>::empty()
+    } else {
+        limb_chunks(b, n - 1).push(le_u64(b.get(n - 1)))
+    };
 }
 
 extend<const BITS: usize> UInt<BITS> as Hash {
+    spec fn hash_chunks(self: &UInt<BITS>) Seq<Seq<u8>> {
+        return limb_chunks(&self.bits, UInt::<BITS>::limbs());
+    }
+
+    lemma hash_equiv(a: &UInt<BITS>, b: &UInt<BITS>) {}
+
     /// Every limb, least significant first.
     pub fn hash_into<H: Hasher>(self: &UInt<BITS>, h: &mut H) {
-        for i in 0..UInt::<BITS>::limbs() {
+        ghost let h0 = &old(*h);
+        for i in 0..UInt::<BITS>::limbs()
+            invariant *h == after_all(h0, limb_chunks(&self.bits, i))
+        {
+            after_push(h0, limb_chunks(&self.bits, i), le_u64(self.bits.get(i)));
             h.write_u64(self.bits.get(i));
         }
     }
@@ -2141,8 +2199,10 @@ extend<const BITS: usize> Int<BITS> {
     }
 
     /// 64-bit limbs of storage: ceil(BITS / 64).
-    pub const fn limbs() usize {
-        return (BITS + 63) / 64;
+    pub const fn limbs() usize
+        ensures |r| r as int == (BITS as int + 63) / 64
+    {
+        return IntBits::<BITS>::nlimbs();
     }
 
     const fn from_bits(b: IntBits<BITS>) Int<BITS> {
@@ -3020,9 +3080,20 @@ extend<const BITS: usize> Int<BITS> as Rem {
 }
 
 extend<const BITS: usize> Int<BITS> as Eq {
+    /// The same encoding.
+    spec fn equiv(self: &Int<BITS>, other: &Int<BITS>) bool {
+        return self.bits == other.bits;
+    }
+
     pub const fn eq(self: &Int<BITS>, other: &Int<BITS>) bool {
         return self.bits.eq_bits(&other.bits);
     }
+
+    lemma equiv_refl(a: &Int<BITS>) {}
+
+    lemma equiv_sym(a: &Int<BITS>, b: &Int<BITS>) {}
+
+    lemma equiv_trans(a: &Int<BITS>, b: &Int<BITS>, c: &Int<BITS>) {}
 }
 
 extend<const BITS: usize> Int<BITS> as Ord {
@@ -3039,12 +3110,30 @@ extend<const BITS: usize> Int<BITS> as Ord {
         }
         return self.bits.cmp_unsigned(&other.bits);
     }
+
+    lemma less_irrefl(a: &Int<BITS>) {}
+
+    lemma less_trans(a: &Int<BITS>, b: &Int<BITS>, c: &Int<BITS>) {}
+
+    lemma less_total(a: &Int<BITS>, b: &Int<BITS>) {}
+
+    lemma less_equiv(a: &Int<BITS>, b: &Int<BITS>, c: &Int<BITS>) {}
 }
 
 extend<const BITS: usize> Int<BITS> as Hash {
+    spec fn hash_chunks(self: &Int<BITS>) Seq<Seq<u8>> {
+        return limb_chunks(&self.bits, Int::<BITS>::limbs());
+    }
+
+    lemma hash_equiv(a: &Int<BITS>, b: &Int<BITS>) {}
+
     /// Every limb of the two's complement encoding, least significant first.
     pub fn hash_into<H: Hasher>(self: &Int<BITS>, h: &mut H) {
-        for i in 0..Int::<BITS>::limbs() {
+        ghost let h0 = &old(*h);
+        for i in 0..Int::<BITS>::limbs()
+            invariant *h == after_all(h0, limb_chunks(&self.bits, i))
+        {
+            after_push(h0, limb_chunks(&self.bits, i), le_u64(self.bits.get(i)));
             h.write_u64(self.bits.get(i));
         }
     }

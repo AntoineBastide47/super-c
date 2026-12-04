@@ -216,7 +216,9 @@ fn new_block<T, A: Allocator>(alloc: &mut A, cap: u16, next: *mut Block<T, A>, n
 
 extend<T, A: Allocator> Hive<T, A> {
     /// An empty hive that allocates through `alloc`; no allocation until the first insert.
-    pub const fn new_in(alloc: A) Hive<T, A> {
+    pub const fn new_in(alloc: A) Hive<T, A>
+        ensures |r| r.len() == 0
+    {
         return Hive::<T, A> {
             head: null,
             tail: null,
@@ -232,12 +234,16 @@ extend<T, A: Allocator> Hive<T, A> {
     }
 
     /// Number of elements.
-    pub const fn len(self: &Hive<T, A>) usize {
+    pub const fn len(self: &Hive<T, A>) usize
+        ensures |r| r == self.len
+    {
         return self.len;
     }
 
     /// True when no element is stored.
-    pub const fn is_empty(self: &Hive<T, A>) bool {
+    pub const fn is_empty(self: &Hive<T, A>) bool
+        ensures |r| r == (self.len == 0)
+    {
         return self.len == 0;
     }
 
