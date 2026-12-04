@@ -426,6 +426,216 @@ const SPEC_WORD_DOCS: [AttrDoc; 14] = [
     },
 ];
 
+// All reserved language keywords plus contextual `inline for`, `parallel for`, `pub(module)`, and `pub(package)`.
+const KEYWORD_DOCS: [AttrDoc; 50] = [
+    AttrDoc {
+        name: "as",
+        sig: "expr as T\nimport m as a;\nextend T as I { .. }",
+        doc: "Casts a value to `T`, aliases an import, or implements interface `I` for `T`.",
+    },
+    AttrDoc { name: "asm", sig: "unsafe asm(\"template\", ..)", doc: "Inline or module-level assembly." },
+    AttrDoc { name: "alignof", sig: "alignof(T) usize", doc: "Compile-time byte alignment of type `T`." },
+    AttrDoc {
+        name: "break",
+        sig: "break;\nbreak 'label;\nbreak value;",
+        doc: "Exits the enclosing (or labeled) loop, optionally yielding a value from a `loop` expression.",
+    },
+    AttrDoc {
+        name: "case",
+        sig: "select { case v = ch.recv() => .. }",
+        doc: "Introduces an arm inside a `select` block (pattern matching uses `switch`).",
+    },
+    AttrDoc {
+        name: "const",
+        sig: "const X: T = v;\nconst fn f(..) R\n*const T",
+        doc: "Declares a compile-time constant, a compile-time evaluable function, or a read-only raw pointer.",
+    },
+    AttrDoc {
+        name: "continue",
+        sig: "continue;\ncontinue 'label;",
+        doc: "Skips to the next iteration of the enclosing (or labeled) loop.",
+    },
+    AttrDoc {
+        name: "defer",
+        sig: "defer stmt;\ndefer { .. }",
+        doc: "Runs the statement or block when leaving the enclosing scope, in reverse order of declaration.",
+    },
+    AttrDoc {
+        name: "do",
+        sig: "do { .. } while cond;",
+        doc: "Post-condition loop: executes the body once before checking `cond`.",
+    },
+    AttrDoc {
+        name: "dyn",
+        sig: "&dyn I\n&mut dyn I\nBox<dyn I>",
+        doc: "Dynamic-dispatch object type for interface `I`.",
+    },
+    AttrDoc {
+        name: "else",
+        sig: "if cond { .. } else { .. }",
+        doc: "Fallback branch taken when the preceding `if` condition is false.",
+    },
+    AttrDoc {
+        name: "enum",
+        sig: "enum Name { A, B(T), .. }",
+        doc: "Declares a tagged sum type or C-style discriminant enum.",
+    },
+    AttrDoc {
+        name: "extend",
+        sig: "extend T { .. }\nextend T as I { .. }",
+        doc: "Defines inherent methods on `T` or implements interface `I` for `T`.",
+    },
+    AttrDoc {
+        name: "extern",
+        sig: "extern \"C\" \"header.h\" { .. }",
+        doc: "Declares foreign C functions, types, and globals imported from a header or library.",
+    },
+    AttrDoc { name: "false", sig: "false: bool", doc: "Boolean false literal." },
+    AttrDoc {
+        name: "fn",
+        sig: "fn name(x: T) R { .. }",
+        doc: "Declares a function, method, or function-type signature.",
+    },
+    AttrDoc { name: "for", sig: "for x in iter { .. }", doc: "Iterates over a range, slice, array, or `Iterator`." },
+    AttrDoc {
+        name: "if",
+        sig: "if cond { .. } else { .. }\nif let Pat = expr { .. }",
+        doc: "Conditional branch, usable as a statement or a value expression.",
+    },
+    AttrDoc {
+        name: "import",
+        sig: "import a::b;\nimport a::b as c;\nimport a as *;",
+        doc: "Imports a module or its items into scope.",
+    },
+    AttrDoc {
+        name: "in",
+        sig: "for x in iter { .. }\nforall i in a..b { E }",
+        doc: "Separates a loop or quantifier binding from its iterable or range.",
+    },
+    AttrDoc {
+        name: "inline for",
+        sig: "inline for f in .. { .. }",
+        doc: "Compile-time unrolled loop: checks the body once and emits one specialized copy per element (used with reflection binders `fields`, `variants`, `payloads` and constant ranges).",
+    },
+    AttrDoc {
+        name: "interface",
+        sig: "interface Name { .. }",
+        doc: "Declares an interface of methods (and optional default bodies) implemented via `extend T as Name`.",
+    },
+    AttrDoc {
+        name: "launch",
+        sig: "launch || { .. };",
+        doc: "Spawns a lightweight coroutine on the M:N work-stealing scheduler.",
+    },
+    AttrDoc {
+        name: "let",
+        sig: "let x = e;\nlet mut x: T = e;",
+        doc: "Declares a local binding (immutable by default; add `mut` to mutate).",
+    },
+    AttrDoc {
+        name: "loop",
+        sig: "loop { .. }",
+        doc: "Unconditional loop; exits via `break` (which may yield a value) or `return`.",
+    },
+    AttrDoc {
+        name: "move",
+        sig: "move x\nmove || { .. }",
+        doc: "Explicitly transfers ownership of a value or forces a closure to capture by move.",
+    },
+    AttrDoc {
+        name: "mut",
+        sig: "let mut x\n&mut T\n[]mut T\n*mut T",
+        doc: "Marks a binding, reference, slice, raw pointer, or static global as mutable.",
+    },
+    AttrDoc { name: "null", sig: "null", doc: "Null raw pointer literal (`*const T` / `*mut T`)." },
+    AttrDoc {
+        name: "parallel for",
+        sig: "parallel for i in a..b { .. }",
+        doc: "Executes loop iterations in parallel across the worker pool; each iteration runs independently.",
+    },
+    AttrDoc {
+        name: "pub",
+        sig: "pub\npub(module)\npub(package)",
+        doc: "Exposes an item or member publicly (`pub`), to its directory module (`pub(module)`), or to its package (`pub(package)`).",
+    },
+    AttrDoc {
+        name: "pub(module)",
+        sig: "pub(module)",
+        doc: "Exposes the item or member to sibling modules within the same directory module.",
+    },
+    AttrDoc {
+        name: "pub(package)",
+        sig: "pub(package)",
+        doc: "Exposes the item or member to all modules in the current package.",
+    },
+    AttrDoc {
+        name: "return",
+        sig: "return;\nreturn expr;\nreturn a, b;",
+        doc: "Returns from the current function (supports multiple return values).",
+    },
+    AttrDoc {
+        name: "select",
+        sig: "select { case v = ch.recv() => .., default => .. }",
+        doc: "Waits on multiple channel operations (and optional `timeout`/`default`) and runs the first ready arm.",
+    },
+    AttrDoc {
+        name: "self",
+        sig: "self: Self\nself: &Self\nself: &mut Self",
+        doc: "The receiver parameter of a method inside an `extend` or `interface` block.",
+    },
+    AttrDoc { name: "Self", sig: "Self", doc: "The target type of the enclosing `extend` or `interface` block." },
+    AttrDoc { name: "sizeof", sig: "sizeof(T) usize", doc: "Compile-time byte size of type `T`." },
+    AttrDoc {
+        name: "static",
+        sig: "static mut X: T = v;",
+        doc: "Declares a mutable global variable with static storage duration (access requires `unsafe`).",
+    },
+    AttrDoc {
+        name: "static_assert",
+        sig: "static_assert(cond, \"msg\");",
+        doc: "Evaluates `cond` at compile time and fails the build if it is false.",
+    },
+    AttrDoc { name: "struct", sig: "struct Name { .. }", doc: "Declares a composite product type with named fields." },
+    AttrDoc {
+        name: "switch",
+        sig: "switch expr { Pat => .., _ => .. }",
+        doc: "Pattern-matches `expr` as a statement or value expression; exhaustive on enums and booleans.",
+    },
+    AttrDoc { name: "true", sig: "true: bool", doc: "Boolean true literal." },
+    AttrDoc {
+        name: "type",
+        sig: "type Alias = T;\nextern \"C\" { type Opaque; }",
+        doc: "Declares a type alias or an opaque foreign C type.",
+    },
+    AttrDoc {
+        name: "union",
+        sig: "union Name { .. }",
+        doc: "Declares an untagged C-compatible union whose fields share storage (field reads require `unsafe`).",
+    },
+    AttrDoc {
+        name: "unsafe",
+        sig: "unsafe { .. }\nunsafe expr",
+        doc: "Enters an unsafe block or expression (raw pointer dereference, FFI calls, union reads, `static mut`).",
+    },
+    AttrDoc {
+        name: "va_arg",
+        sig: "unsafe va_arg::<T>(&mut ap)",
+        doc: "Reads the next argument of type `T` from a C variadic `va_list`.",
+    },
+    AttrDoc { name: "va_end", sig: "unsafe va_end(&mut ap)", doc: "Ends traversal of a C variadic `va_list`." },
+    AttrDoc {
+        name: "va_start",
+        sig: "unsafe va_start(&mut ap, last_param)",
+        doc: "Initializes a C variadic `va_list` from the last named parameter.",
+    },
+    AttrDoc { name: "where", sig: "where T: I", doc: "Places interface bounds on generic type parameters." },
+    AttrDoc {
+        name: "while",
+        sig: "while cond { .. }\nwhile let Pat = expr { .. }",
+        doc: "Repeats the body while `cond` is true or the pattern matches.",
+    },
+];
+
 const ATTR_DOCS: [AttrDoc; 43] = [
     AttrDoc {
         name: "emit_macro",
@@ -730,7 +940,7 @@ pub(package) fn reflect_hover(p: &loader::Package, mi: usize, off: u32) Option<S
     }
     let sp = unsafe (*a).at_const(id).as_data.name.text;
     let name = src.slice(sp.start as usize, sp.end as usize);
-    // A binder member: the member access whose name this is, on a binder variable.
+    // A binder member (`f.name`, `v.tag`): the member's object resolves to an `inline for`.
     let n = unsafe (*a).nnodes();
     for i0 in 1..n {
         let i = unsafe (*a).nth_id(i0);
@@ -816,6 +1026,30 @@ pub(package) fn attribute_hover(src: str, off: u32) Option<String> {
 fn spec_word_hover(p: &loader::Package, mi: usize, off: u32) Option<String> {
     let a = mod_ast(p, mi);
     let src = p.modules.at(mi).source.as_str();
+    let pos = off as usize;
+    if pos >= src.len() || !ltext::ident_byte(src[pos]) {
+        return None;
+    }
+    let mut ws0 = pos;
+    while ws0 > 0 && ltext::ident_byte(src[ws0 - 1]) {
+        ws0 -= 1;
+    }
+    let mut we0 = pos + 1;
+    while we0 < src.len() && ltext::ident_byte(src[we0]) {
+        we0 += 1;
+    }
+    let cand = src.slice(ws0, we0);
+    let docs: []AttrDoc = SPEC_WORD_DOCS;
+    let mut doc_idx: i32 = -1;
+    for k in 0..docs.len() {
+        if docs.at(k).name == cand {
+            doc_idx = k as i32;
+            break;
+        }
+    }
+    if doc_idx < 0 {
+        return None;
+    }
     let mut ws = Vector::<Tok>::new();
     spec_clause_words(a, src, &mut ws);
     let id = node_at_or_before(a, off);
@@ -825,28 +1059,117 @@ fn spec_word_hover(p: &loader::Package, mi: usize, off: u32) Option<String> {
     for i in 0..ws.len() {
         let w = ws.at(i);
         if w.start <= off && off < w.end {
-            let name = src.slice(w.start as usize, w.end as usize);
-            let docs: []AttrDoc = SPEC_WORD_DOCS;
-            for k in 0..docs.len() {
-                let d = docs.at(k);
-                if d.name == name {
-                    let mut out = String::from_str("```super-c\n");
-                    out.push_str(d.sig);
-                    out.push_str("\n```\n\n");
-                    out.push_str(d.doc);
-                    return Some(out);
-                }
-            }
+            let d = docs.at(doc_idx as usize);
+            let mut out = String::from_str("```super-c\n");
+            out.push_str(d.sig);
+            out.push_str("\n```\n\n");
+            out.push_str(d.doc);
+            return Some(out);
         }
     }
     return None;
 }
 
-/// Markdown hover for the position: the attribute's or the verification word's documentation, else the
-/// expression's rendered type, then the resolved declaration's head. None when the position carries none
-/// of them.
+fn keyword_doc(name: str) Option<String> {
+    let docs: []AttrDoc = KEYWORD_DOCS;
+    for i in 0..docs.len() {
+        let d = docs.at(i);
+        if d.name == name {
+            let mut out = String::from_str("```super-c\n");
+            out.push_str(d.sig);
+            out.push_str("\n```\n\n");
+            out.push_str(d.doc);
+            return Some(out);
+        }
+    }
+    return None;
+}
+
+fn keyword_hover_at(src: str, off: u32, include_self: bool) Option<String> {
+    let pos = off as usize;
+    if pos >= src.len() || !ltext::ident_byte(src[pos]) {
+        return None;
+    }
+    let mut ws = pos;
+    while ws > 0 && ltext::ident_byte(src[ws - 1]) {
+        ws -= 1;
+    }
+    let mut we = pos + 1;
+    while we < src.len() && ltext::ident_byte(src[we]) {
+        we += 1;
+    }
+    let word = src.slice(ws, we);
+    if !include_self && (word == "self" || word == "Self") {
+        return None;
+    }
+    let is_ctx_for = word == "inline" || word == "parallel";
+    let is_ctx_vis = word == "module" || word == "package";
+    if !is_ctx_for && !is_ctx_vis && !lex::is_keyword(word) {
+        return None;
+    }
+    let mut end = we;
+    if is_ctx_for {
+        while end < src.len() && (src[end] == b' ' || src[end] == b'\t' || src[end] == b'\n' || src[end] == b'\r') {
+            end += 1;
+        }
+        end += 4;
+        if end > src.len() {
+            end = src.len();
+        }
+    }
+    let mut buf = String::from_str(src.slice(0, end));
+    let mut lx = lex::Lexer::new(&mut buf, "");
+    lx.scan_until(ws);
+    let n = lx.tokens.len();
+    if n == 0 {
+        return None;
+    }
+    let last = lx.tokens[n - 1];
+    if last.start() as usize != ws {
+        return None;
+    }
+    let prev = if n >= 2 {
+        lx.tokens[n - 2].kind()
+    } else {
+        ltt::TokenType::Eof
+    };
+    if prev == ltt::TokenType::At {
+        return None;
+    }
+    let prev2 = if n >= 3 {
+        lx.tokens[n - 3].kind()
+    } else {
+        ltt::TokenType::Eof
+    };
+    let key = if last.kind() == ltt::TokenType::InlineFor || last.kind() == ltt::TokenType::For && prev == ltt::TokenType::InlineFor {
+        "inline for"
+    } else if last.kind() == ltt::TokenType::ParallelFor || last.kind() == ltt::TokenType::For && prev == ltt::TokenType::ParallelFor {
+        "parallel for"
+    } else if last.kind() == ltt::TokenType::Identifier {
+        if word == "module" && prev == ltt::TokenType::LeftParen && prev2 == ltt::TokenType::Pub {
+            "pub(module)"
+        } else if word == "package" && prev == ltt::TokenType::LeftParen && prev2 == ltt::TokenType::Pub {
+            "pub(package)"
+        } else {
+            return None;
+        }
+    } else {
+        word
+    };
+    return keyword_doc(key);
+}
+
+/// Markdown hover for the keyword at `off`, None when `off` is not on a keyword token.
+pub(package) fn keyword_hover(src: str, off: u32) Option<String> {
+    return keyword_hover_at(src, off, true);
+}
+
+/// Markdown hover for the position: the attribute's, verification word's, or keyword's documentation,
+/// else the expression's rendered type, then the resolved declaration's head. None when the position
+/// carries none of them.
 pub(package) fn hover(p: &loader::Package, mi: usize, off: u32) Option<String> {
-    let ah = attribute_hover(&p.modules.at(mi).source, off);
+    let src = p.modules.at(mi).source.as_str();
+    let ah = attribute_hover(src, off);
     if ah.is_some() {
         return ah;
     }
@@ -854,10 +1177,14 @@ pub(package) fn hover(p: &loader::Package, mi: usize, off: u32) Option<String> {
     if sh.is_some() {
         return sh;
     }
+    let kh = keyword_hover_at(src, off, false);
+    if kh.is_some() {
+        return kh;
+    }
     let a = mod_ast(p, mi);
     let id = node_at_or_before(a, off);
     if id == NODE_NONE {
-        return None;
+        return keyword_hover_at(src, off, true);
     }
     let mut out = String::new();
     let mut t: TypeId = TYPE_NONE;
@@ -915,23 +1242,28 @@ pub(package) fn hover(p: &loader::Package, mi: usize, off: u32) Option<String> {
         }
     }
     if out.len() == 0 {
-        return None;
+        return keyword_hover_at(src, off, true);
     }
     return Some(out);
 }
 
-// The layout block of a hover, as C++ language servers give it: a struct, union or enum's size and
-// alignment, a variable's (its type's), a field's offset, size and alignment. `t` is the type of the
-// hovered expression at `off`. A use takes the instance it names (`S<i32>`, `g.t` of a `g: S<i32>`);
-// a declaration lays out its default instance, each defaulted generic parameter bound to its default.
-// Empty for another declaration, and where an unbound generic parameter decides the layout.
+// The layout block of a hover: a struct, union or enum's size and alignment, a field's offset,
+// size and alignment, and a variable/parameter/const's size (without alignment). `t` is the type
+// of the hovered expression at `off`. A use takes the instance it names (`S<i32>`, `g.t` of a
+// `g: S<i32>`); a declaration lays out its default instance, each defaulted generic parameter bound
+// to its default. Empty for another declaration, and where an unbound generic parameter decides the
+// layout.
 fn layout_line(p: &loader::Package, mi: usize, off: u32, t: TypeId, d: DefId) String {
-    let a = mod_ast(p, mi);
     let da = mod_ast(p, d.module as usize);
     let k = unsafe (*da).at_const(d.node).kind;
+    if k != NodeKind::NODE_STRUCT && k != NodeKind::NODE_ENUM && k != NodeKind::NODE_FIELD && k != NodeKind::NODE_LET && k != NodeKind::NODE_PARAMETER && k != NodeKind::NODE_CONST && k != NodeKind::NODE_IDENTIFIER {
+        return String::new();
+    }
+    let a = mod_ast(p, mi);
     let mut svc = lay::Svc::new(p);
     let mut l = lay::Layout { ok: false };
     let mut at: i64 = -1;
+    let mut show_align = true;
     if k == NodeKind::NODE_STRUCT || k == NodeKind::NODE_ENUM {
         let it = type_naming(a, off, d);
         if it != TYPE_NONE {
@@ -970,6 +1302,7 @@ fn layout_line(p: &loader::Package, mi: usize, off: u32, t: TypeId, d: DefId) St
             return String::new();
         }
     } else if k == NodeKind::NODE_LET || k == NodeKind::NODE_PARAMETER || k == NodeKind::NODE_CONST || k == NodeKind::NODE_IDENTIFIER {
+        show_align = false;
         // A use has the type of the expression; the declaration itself, the type the checker gave it.
         l = if t != TYPE_NONE {
             svc.layout(mi as ModuleId, t)
@@ -984,7 +1317,11 @@ fn layout_line(p: &loader::Package, mi: usize, off: u32, t: TypeId, d: DefId) St
     if at >= 0 {
         out.format_into("offset: {}\n", bytes(at as u64));
     }
-    out.format_into("size: {}\nalignment: {}\n```", bytes(l.size), bytes(l.align));
+    if show_align {
+        out.format_into("size: {}\nalignment: {}\n```", bytes(l.size), bytes(l.align));
+    } else {
+        out.format_into("size: {}\n```", bytes(l.size));
+    }
     return out;
 }
 
@@ -1186,7 +1523,7 @@ fn token_type_of(p: &loader::Package, d: DefId, mc: &mut MethodCache) i32 {
         return 6;
     }
     // A `for` loop's binding resolves to the loop, a quantifier's to the binding's name.
-    if n.kind == NodeKind::NODE_LET || n.kind == NodeKind::NODE_PATTERN_NAME || n.kind == NodeKind::NODE_FOR || n.kind == NodeKind::NODE_INLINE_FOR || n.kind == NodeKind::NODE_IDENTIFIER {
+    if n.kind == NodeKind::NODE_LET || n.kind == NodeKind::NODE_PATTERN_NAME || n.kind == NodeKind::NODE_FOR || n.kind == NodeKind::NODE_INLINE_FOR || n.kind == NodeKind::NODE_PARALLEL_FOR || n.kind == NodeKind::NODE_IDENTIFIER {
         return 7;
     }
     if n.kind == NodeKind::NODE_FIELD {
@@ -1327,6 +1664,10 @@ fn spec_node_word(a: *const Ast, src: str, i: NodeId, out: &mut Vector<Tok>) {
         word_tok(src, n.span.start, "exists", out);
     } else if n.kind == NodeKind::NODE_OLD {
         word_tok(src, n.span.start, "old", out);
+    } else if n.kind == NodeKind::NODE_INLINE_FOR {
+        word_tok(src, n.span.start, "inline", out);
+    } else if n.kind == NodeKind::NODE_PARALLEL_FOR {
+        word_tok(src, n.span.start, "parallel", out);
     } else if n.kind == NodeKind::NODE_PATTERN_TYPE {
         let mut k = (unsafe (*a).at_const(n.as_data.pattern_type.base).span.end) as usize;
         while k < src.len() && (src[k] == b' ' || src[k] == b'\t' || is_eol(src[k])) {
@@ -1376,6 +1717,8 @@ const fn tok_cmp(a: &Tok, b: &Tok) i32 {
 /// declaration's own name (with the `declaration` modifier). Sorted by start offset.
 pub(package) fn semantic_tokens(p: &loader::Package, mi: usize) Vector<Tok> {
     let a = mod_ast(p, mi);
+    let src = p.modules.at(mi).source.as_str();
+    let par_range = p.sugar_item(loader::SugarItem::SI_PAR_RANGE);
     let mut out = Vector::<Tok>::new();
     let mut mc = MethodCache { mods: Vector::<u32>::new(), sets: Vector::<Vector<NodeId>>::new() };
     let nn = unsafe (*a).nnodes();
@@ -1386,6 +1729,15 @@ pub(package) fn semantic_tokens(p: &loader::Package, mi: usize) Vector<Tok> {
             continue;
         }
         let sp = ref_span(a, i);
+        // HIR desugaring (`parallel for`, `launch`, `select`) reuses the keyword's span for
+        // synthetic shim calls/locals; keep those spans as keyword tokens, not functions/variables.
+        if sp.start < sp.end && sp.end as usize <= src.len() {
+            let w = src.slice(sp.start as usize, sp.end as usize);
+            if d.node == par_range.node && d.module == par_range.module && w == "parallel" || w == "launch" || w == "select" {
+                tok_push(&mut out, sp.start, sp.end, TOK_KEYWORD, 0);
+                continue;
+            }
+        }
         let mut mods: u32 = 0;
         let dk = unsafe (*mod_ast(p, d.module as usize)).at_const(d.node).kind;
         if dk == NodeKind::NODE_CONST {
@@ -1396,13 +1748,12 @@ pub(package) fn semantic_tokens(p: &loader::Package, mi: usize) Vector<Tok> {
         qualifier_tokens(p, a, mi, i, &mut out);
     }
     let n = unsafe (*a).nnodes();
-    let src = p.modules.at(mi).source.as_str();
     spec_clause_words(a, src, &mut out);
     for i0 in 1..n {
         let i = unsafe (*a).nth_id(i0);
         spec_node_word(a, src, i, &mut out);
         let k = unsafe (*a).at_const(i).kind;
-        if k == NodeKind::NODE_FOR || k == NodeKind::NODE_INLINE_FOR || k == NodeKind::NODE_FORALL || k == NodeKind::NODE_EXISTS {
+        if k == NodeKind::NODE_FOR || k == NodeKind::NODE_INLINE_FOR || k == NodeKind::NODE_PARALLEL_FOR || k == NodeKind::NODE_FORALL || k == NodeKind::NODE_EXISTS {
             let b = unsafe (*a).ext(i).for_stmt.binding;
             if unsafe (*a).at_const(b).kind == NodeKind::NODE_IDENTIFIER {
                 let bs = unsafe (*a).at_const(b).span;
@@ -1744,7 +2095,7 @@ pub(package) fn complete_member(p: &loader::Package, mi: usize, off: u32) Vector
 /// fallback when no build (not even a probe build) parses the buffer.
 pub(package) fn complete_keywords() Vector<CompItem> {
     let mut out = Vector::<CompItem>::new();
-    let kws = "as by do fn if in is dyn for let mut new old pub case else enum loop move null self Self spec true type break const defer false ghost lemma union where while exists extend extern forall import launch panics return select static struct switch sizeof unsafe alignof ensures continue requires decreases interface invariant static_assert";
+    let kws = "as by do fn if in is asm dyn for let mut new old pub case else enum loop move null self Self spec true type break const defer false ghost lemma union where while assert exists extend extern forall import inline launch panics return select static struct switch sizeof unsafe alignof ensures va_arg va_end continue parallel requires va_start decreases interface invariant static_assert";
     let mut it = kws.split(" ");
     loop {
         let w = it.next();
@@ -2950,6 +3301,26 @@ fn push_decl_name(p: &loader::Package, d: DefId, out: &mut Vector<Loc>) {
     }
 }
 
+// Binary search `p.def_refs[mm]` for any recorded reference to `d`.
+const fn mod_refers_def(p: &loader::Package, mm: usize, d: DefId) bool {
+    if mm >= p.def_refs.len() {
+        return true;
+    }
+    let v = p.def_refs.at(mm);
+    let want = d.module as u64 << 32 | d.node as u64;
+    let mut a: usize = 0;
+    let mut b: usize = v.len();
+    while a < b {
+        let mid = (a + b) / 2;
+        if v.at(mid).key < want {
+            a = mid + 1;
+        } else {
+            b = mid;
+        }
+    }
+    return a < v.len() && v.at(a).key == want;
+}
+
 /// Every reference to definition `d` across the package (the span-narrowed reference sites, per
 /// module in span order); `include_decl` appends the declaration's own name span.
 pub(package) fn references_of_def(p: &loader::Package, d: DefId, include_decl: bool) Vector<Loc> {
@@ -2957,13 +3328,20 @@ pub(package) fn references_of_def(p: &loader::Package, d: DefId, include_decl: b
     if d.node == NODE_NONE {
         return out;
     }
-    // The generated build-constant module has no file to point into.
-    for mm in 0..p.modules.len() {
-        if p.modules.at(mm).file.len() != 0 {
-            refs_in_module(p, d, mm, &mut out);
+    let dm = d.module as usize;
+    if Ast::in_body(d.node) {
+        if dm < p.modules.len() && p.modules.at(dm).file.len() != 0 {
+            refs_in_module(p, d, dm, &mut out);
+        }
+    } else {
+        // The generated build-constant module has no file to point into.
+        for mm in 0..p.modules.len() {
+            if p.modules.at(mm).file.len() != 0 && (mm == dm || mod_refers_def(p, mm, d)) {
+                refs_in_module(p, d, mm, &mut out);
+            }
         }
     }
-    if include_decl && p.modules.at(d.module as usize).file.len() != 0 {
+    if include_decl && dm < p.modules.len() && p.modules.at(dm).file.len() != 0 {
         push_decl_name(p, d, &mut out);
     }
     return out;

@@ -146,13 +146,13 @@ const fn vector_name(p: *const u8, n: usize, in_path: bool) bool {
 }
 
 // The keywords of 2 to 8 bytes; `interface` and `static_assert` are the longer ones (`long_keyword`).
-struct Keyword {
+pub(package) struct Keyword {
     pub(package) text: str<'static>,
     pub(package) kind: TokenType,
 }
 
-const KEYWORD_COUNT: usize = 44;
-const SHORT_KEYWORDS: [Keyword; KEYWORD_COUNT] = [
+pub(package) const KEYWORD_COUNT: usize = 44;
+pub(package) const SHORT_KEYWORDS: [Keyword; KEYWORD_COUNT] = [
     Keyword { text: "as", kind: As },
     Keyword { text: "do", kind: Do },
     Keyword { text: "fn", kind: Fn },
@@ -1533,6 +1533,25 @@ extend Lexer {
         }
         self.tokens.push(Token::new(TokenType::Eof, self.bytes.len() as u32, 0));
         self.errors.finalize(self.bytes, self.file);
+    }
+
+    /// Scans tokens through byte offset `stop` (inclusive) without finalizing diagnostics.
+    pub(package) fn scan_until(self: &mut Self, stop: usize) {
+        if self.bytes.len() > 0xFFFFFFFF {
+            return;
+        }
+        let lim = if stop < self.bytes.len() {
+            stop
+        } else {
+            self.bytes.len()
+        };
+        if self.current == 0 && self.bytes.len() >= 3 && self.at(0) == 0xEFu8 && self.at(1) == 0xBBu8 && self.at(2) == 0xBFu8 {
+            self.current = 3;
+        }
+        while self.current <= lim && self.current < self.bytes.len() {
+            self.start = self.current;
+            self.scan_token();
+        }
     }
 
     /// Moves the token vector out; the lexer is left holding an empty one.

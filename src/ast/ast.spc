@@ -3168,6 +3168,17 @@ extend<T: Copy> SplitVec<T> {
         }
     }
 
+    /// Free excess vector slack capacity in place when unfrozen (used by LSP closed-module compaction).
+    pub(package) fn shrink_to_fit(self: &mut Self) {
+        if self.split != SV_UNFROZEN {
+            return;
+        }
+        let n = self.base.len();
+        if self.base.capacity() > n + (n >> 3) + 16 {
+            self.base.shrink_to_fit();
+        }
+    }
+
     @always_inline
     pub(package) fn push(self: &mut Self, v: T) {
         if self.split == SV_UNFROZEN {
@@ -3986,6 +3997,11 @@ pub(package) struct Ast {
     pub(package) hir_base: u32,
     /// The body arena's length when the HIR lowering started: `hir_base` for the bodies.
     pub(package) hir_body: u32,
+    /// LSP: fingerprint of the module arena's declaration shape right after platform filtering
+    /// (node kinds + child ids), so incremental edits check shape stability without reparsing the old source.
+    pub(package) shape_hash: u64,
+    pub(package) shape_nodes: u32,
+    pub(package) shape_children: u32,
     /// In parse order: every `if` whose condition the build constants alone decide, and every
     /// `switch` over PLATFORM, ARCH or ENDIAN whose arms they decide. The platform filter replaces
     /// each by its taken branch (`Package::prune_build_sites`).
@@ -4302,6 +4318,54 @@ extend Ast {
             }
         }
         self.seeds.truncate(w);
+    }
+
+    /// LSP closed-module compaction: drop codegen-only / transient tables that no LSP query or
+    /// cross-module check reads once a module's bodies are released, and trim excess capacity
+    /// from the retained module-arena SplitVecs.
+    pub(package) fn compact_closed(self: &mut Self) {
+        self.scratch = Vector::<u32>::new();
+        self.tlog = Vector::<u64>::new();
+        self.simp_cands = Vector::<SimpCand>::new();
+        self.simp_errs = Vector::<u32>::new();
+        self.last_use = Vector::<NodeId>::new();
+        self.closure_facts = Vector::<ClosureFact>::new();
+        self.cap_facts = Vector::<CapFact>::new();
+        self.closure_lts = Vector::<u64>::new();
+        self.closure_at = Map::<u32, u32>::new();
+        self.free_touched = Vector::<u64>::new();
+        self.used = Vector::<TypeId>::new();
+        self.used_inst = Vector::<u32>::new();
+        self.used_bits = Vector::<u64>::new();
+        self.used_spec = Vector::<u64>::new();
+        self.checked_index = Set::<u32>::new();
+        self.bare_taken = Set::<u32>::new();
+        self.feature_calls = Vector::<FeatureCall>::new();
+        self.feature_rows = Vector::<FeatureRow>::new();
+        self.unsafe_lints = Vector::<UnsafeLint>::new();
+        self.proj_obs = Vector::<ProjOb>::new();
+        self.ob_seen = Map::<u32, u32>::new();
+        self.frame_uses = Vector::<FrameUse>::new();
+        self.frame_at = Map::<u32, u32>::new();
+        self.dmd_uses = Vector::<ProjOb>::new();
+        self.ob_guards = Vector::<GuardEnt>::new();
+        self.call_lts = Vector::<u64>::new();
+        self.call_lt_at = Map::<u64, u32>::new();
+        self.nodes.shrink_to_fit();
+        self.ext.shrink_to_fit();
+        self.children.shrink_to_fit();
+        self.resolutions.shrink_to_fit();
+        self.types.shrink_to_fit();
+    }
+
+    /// Additional compaction for a finished workspace-batch module (never incrementally recompiled).
+    pub(package) fn compact_batch(self: &mut Self) {
+        self.compact_closed();
+        self.method_refs = Vector::<MethodRef>::new();
+        self.bc_sites = Vector::<NodeId>::new();
+        self.bc_errs = Vector::<BcErr>::new();
+        self.bc_cuts = Vector::<BcCut>::new();
+        self.bc_names = Vector::<u64>::new();
     }
 
     /// Free the whole module's syntax (`Package::release_syntax`): its arenas, side tables and type pool. The

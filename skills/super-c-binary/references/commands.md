@@ -74,10 +74,11 @@ super-c lint [--fix] [--const] [--proofs] [--target=T --arch=A --target-cpu=C]
 ## Language Server (`super-c lsp`)
 
 Stdio JSON-RPC server (`src/lsp/server.spc`, VS Code extension in `editors/vscode/`):
-- Capabilities: diagnostics, hover (with reflection docs and struct/field layout), goto def/type/
-  impl, references, highlight, rename, formatting, quick fixes, completion (including header
-  probes), signature help (including `<` type args), document/workspace symbols, folding,
-  selection ranges, inlay hints, semantic tokens.
+- Capabilities: diagnostics, hover (all reserved keywords plus `inline for`/`parallel for`/
+  `pub(module)`/`pub(package)`, reflection docs, struct/field layout with alignment shown on
+  types/fields and omitted on locals/params), goto def/type/impl, references, highlight, rename,
+  formatting, quick fixes, completion (including header probes), signature help (including `<` type
+  args), document/workspace symbols, folding, selection ranges, inlay hints, semantic tokens.
 - Keeps bodies only for open docs, CTFE demands, and pending borrowck (closed bodies re-parse on
   demand). Coalesces waiting `didChange` messages, runs full analysis + always-panics + deferred
   asserts + lints with nearest `build.toml` settings, then incremental `borrowck_round` (with

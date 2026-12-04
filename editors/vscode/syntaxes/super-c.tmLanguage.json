@@ -123,11 +123,15 @@
         },
         {
           "name": "keyword.control.super-c",
+          "match": "\\b(inline|parallel)(?=\\s+for\\b)"
+        },
+        {
+          "name": "keyword.control.super-c",
           "match": "\\b(if|else|while|for|do|loop|switch|case|break|continue|return|defer|launch|select|in|where)\\b"
         },
         {
           "name": "keyword.other.super-c",
-          "match": "\\b(fn|let|mut|pub|const|static|struct|enum|union|interface|extend|extern|import|type|unsafe|move|dyn|as|sizeof|alignof|static_assert|va_arg|va_end|va_start)\\b"
+          "match": "\\b(fn|let|mut|pub|const|static|struct|enum|union|interface|extend|extern|import|type|unsafe|move|dyn|as|asm|sizeof|alignof|static_assert|va_arg|va_end|va_start)\\b"
         },
         {
           "name": "constant.language.super-c",

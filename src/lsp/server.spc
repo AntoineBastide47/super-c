@@ -46,9 +46,11 @@ pub(package) struct Root {
     pub(package) members: Vector<String>, // batch only: the swept files (relative paths) it lints
     pub(package) pkg: loader::Package,
     pub(package) files: Vector<String>, // canonical module file paths, index-aligned with pkg.modules
+    pub(package) file_order: Vector<u32>, // indices into `files`, sorted by path for O(log N) lookup
     pub(package) diags: Vector<analysis::DiagRec>, // last build's records (codeAction reads the fixes)
     pub(package) pos: Vector<u32>, // after budget eviction: each diag's LSP range as 4 values (start line/char, end line/char)
     pub(package) built: bool,
+    pub(package) compacted: bool, // finished batch root has compacted its incremental-only tables
     pub(package) last_used: u64, // server tick of the last build or input touching this root (LRU eviction order)
 }
 
@@ -680,6 +682,24 @@ extend Server {
     // Module id of `path` inside root `r`, -1 when it is not part of that package.
     const fn root_module(self: &Self, r: usize, path: str) i32 {
         let files = &self.roots.at(r).files;
+        let ord = &self.roots.at(r).file_order;
+        if ord.len() == files.len() && ord.len() != 0 {
+            let mut lo: usize = 0;
+            let mut hi = ord.len();
+            while lo < hi {
+                let mid = lo + (hi - lo) / 2;
+                let m = (*ord.at(mid)) as usize;
+                let c = files.at(m).as_str().cmp(&path);
+                if c < 0 {
+                    lo = mid + 1;
+                } else if c > 0 {
+                    hi = mid;
+                } else {
+                    return m as i32;
+                }
+            }
+            return -1;
+        }
         for m in 0..files.len() {
             if files.at(m).as_str() == path {
                 return m as i32;
@@ -1134,6 +1154,7 @@ extend Server {
         if self.is_batch(r) && self.roots.at(r).members.len() == 0 {
             // A batch that lost its last member analyzes nothing; the next round drops it.
             self.roots[r].files = Vector::<String>::new();
+            self.roots[r].file_order = Vector::<u32>::new();
             self.roots[r].diags = diags;
             self.roots[r].pos = Vector::<u32>::new();
             self.roots[r].built = true;
@@ -1161,13 +1182,27 @@ extend Server {
             analysis::compile(&rf, &rd, &ad, &self.std_dir, self.target, ovf, ovt, &ld, &mut diags)
         };
         self.roots[r].pkg = pkg;
-        self.roots[r].files = Vector::<String>::new();
         let nmods = self.roots.at(r).pkg.modules.len();
+        let mut files = Vector::<String>::with_capacity(nmods);
+        let mut order = Vector::<u32>::with_capacity(nmods);
         for m in 0..nmods {
             let fp = analysis::canon_path(&self.roots.at(r).pkg.modules.at(m).file);
-            self.roots[r].files.push(fp);
+            files.push(fp);
+            order.push(m as u32);
         }
+        order.sort_by(
+            fn(a: &u32, b: &u32) i32 {
+                let c = files.at((*a) as usize).cmp(files.at((*b) as usize));
+                if c != 0 {
+                    return c;
+                }
+                return a.cmp(b);
+            },
+        );
+        self.roots[r].files = files;
+        self.roots[r].file_order = order;
         self.roots[r].built = true;
+        self.roots[r].compacted = false;
         self.roots[r].last_used = self.tick;
         // Retain the records: publishing + codeAction read from them until the next rebuild.
         self.roots[r].diags = diags;
@@ -1213,6 +1248,14 @@ extend Server {
             // No package and no saved positions: nothing was analyzed.
             return;
         }
+        // Single-file pull fast path: skip roots that do not even contain `only`.
+        let mut only_m: i32 = -1;
+        if only.len() != 0 {
+            only_m = self.root_module(r, only);
+            if only_m < 0 {
+                return;
+            }
+        }
         let mut owners = Vector::<usize>::new();
         for q in 0..self.roots.len() {
             if q != r && self.roots.at(q).origin.len() == 0 && !self.roots.at(q).sweep && self.roots.at(q).built {
@@ -1221,21 +1264,37 @@ extend Server {
         }
         // Per module: -2 not decided yet, else the `publish_slot` verdict.
         let mut slots = Vector::<i64>::new();
-        slots.reserve(root.files.len());
-        for _ in 0..root.files.len() {
-            slots.push(-2);
+        let mut only_slot: i64 = -2;
+        if only_m < 0 {
+            slots.reserve(root.files.len());
+            for _ in 0..root.files.len() {
+                slots.push(-2);
+            }
+        } else {
+            only_slot = self.publish_slot(r, only_m as usize, &owners, ps, only);
+            if only_slot < 0 {
+                return;
+            }
         }
         let mut lm = LsMemo::new();
         for k in 0..root.diags.len() {
             let d = root.diags.at(k);
             let m = d.module as usize;
+            if only_m >= 0 && m != only_m as usize {
+                continue;
+            }
             if m >= root.files.len() || !evicted && m >= root.pkg.modules.len() {
                 continue;
             }
-            if slots[m] == -2 {
-                slots.set(m, self.publish_slot(r, m, &owners, ps, only));
-            }
-            if slots[m] < 0 {
+            let sl = if only_m >= 0 {
+                only_slot
+            } else {
+                if slots[m] == -2 {
+                    slots.set(m, self.publish_slot(r, m, &owners, ps, only));
+                }
+                slots[m]
+            };
+            if sl < 0 {
                 continue;
             }
             let range = if evicted {
@@ -1246,7 +1305,7 @@ extend Server {
                 range_json(src, &lm.ls, d.start, d.len)
             };
             let dj = diag_json(range, d.severity, d.code, "super-c", &d.msg);
-            ps.arrs[slots[m] as usize].push_back(dj);
+            ps.arrs[sl as usize].push_back(dj);
         }
         if evicted {
             return;
@@ -1254,14 +1313,19 @@ extend Server {
         // The code the build settings remove from each open document: a hint the client fades.
         for i in 0..self.docs.len() {
             let mi = self.root_module(r, &self.docs.at(i).path);
-            if mi < 0 || root.pkg.modules.at(mi as usize).ast.get_ref().bc_dead.len() == 0 {
+            if mi < 0 || only_m >= 0 && mi != only_m || root.pkg.modules.at(mi as usize).ast.get_ref().bc_dead.len() == 0 {
                 continue;
             }
             let m = mi as usize;
-            if slots[m] == -2 {
-                slots.set(m, self.publish_slot(r, m, &owners, ps, only));
-            }
-            if slots[m] < 0 {
+            let sl = if only_m >= 0 {
+                only_slot
+            } else {
+                if slots[m] == -2 {
+                    slots.set(m, self.publish_slot(r, m, &owners, ps, only));
+                }
+                slots[m]
+            };
+            if sl < 0 {
                 continue;
             }
             let src = root.pkg.modules.at(m).source.as_str();
@@ -1270,7 +1334,7 @@ extend Server {
             for k in 0..dead.len() {
                 let sp = dead[k];
                 let range = range_json(src, &lm.ls, sp.start, sp.end - sp.start);
-                ps.arrs[slots[m] as usize].push_back(
+                ps.arrs[sl as usize].push_back(
                     diag_json(
                         range,
                         4,
@@ -1428,7 +1492,37 @@ extend Server {
         let sp = ((&mut stop) as *mut BcStop) as *mut void;
         let mut todo = false;
         for r in 0..self.roots.len() {
-            if !todo && self.roots.at(r).built && self.roots.at(r).pkg.modules.len() != 0 {
+            if !self.roots.at(r).built || self.roots.at(r).pkg.modules.len() == 0 {
+                continue;
+            }
+            let pkg = &self.roots.at(r).pkg;
+            let mut has_work = pkg.recur.stale;
+            if !has_work {
+                let np = pkg.bc_pending.len().min(pkg.modules.len());
+                for m in 0..np {
+                    if pkg.bc_pending[m] {
+                        has_work = true;
+                        break;
+                    }
+                }
+            }
+            if !has_work && self.docs.len() != 0 {
+                for i in 0..self.docs.len() {
+                    let mi = self.root_module(r, &self.docs.at(i).path);
+                    if mi >= 0 && mi as usize < pkg.prove_owed.len() && pkg.prove_owed[mi as usize] {
+                        has_work = true;
+                        break;
+                    }
+                }
+            }
+            if !has_work {
+                if self.is_batch(r) && !self.roots.at(r).compacted {
+                    analysis::compact_batch_package(&mut self.roots[r].pkg);
+                    self.roots[r].compacted = true;
+                }
+                continue;
+            }
+            if !todo {
                 let diags = replace(&mut self.roots[r].diags, Vector::<analysis::DiagRec>::new());
                 let mut ovf = Vector::<str>::new();
                 for i in 0..self.docs.len() {
@@ -1474,6 +1568,20 @@ extend Server {
                 // analysis round of the edit that stopped this one.
                 self.bc_unpublished = self.bc_unpublished || changed;
                 return;
+            }
+            if self.is_batch(r) && !self.roots.at(r).compacted && !self.roots.at(r).pkg.recur.stale {
+                let mut still = false;
+                let np = self.roots.at(r).pkg.bc_pending.len().min(self.roots.at(r).pkg.modules.len());
+                for m in 0..np {
+                    if self.roots.at(r).pkg.bc_pending[m] {
+                        still = true;
+                        break;
+                    }
+                }
+                if !still {
+                    analysis::compact_batch_package(&mut self.roots[r].pkg);
+                    self.roots[r].compacted = true;
+                }
             }
         }
         self.bc_unpublished = self.bc_unpublished || changed;
@@ -1677,6 +1785,7 @@ extend Server {
             let uri = td.value_str("uri");
             let p = uri_doc_path(uri);
             let di = self.find_doc(uri);
+            let known = self.owning_root(&p) >= 0;
             if di >= 0 {
                 self.docs[di as usize].txt = String::from_str(td.value_str("text"));
                 self.docs[di as usize].version = td.value_i64("version", 0);
@@ -1690,7 +1799,8 @@ extend Server {
                     },
                 );
             }
-            self.rebuild_all(f, true, true);
+            // Only rescan the filesystem if the opened file is not already owned by any root.
+            self.rebuild_all(f, true, !known);
         }
     }
 
@@ -1853,8 +1963,7 @@ extend Server {
         if h.ok {
             let pv = pos.unwrap();
             let src = self.roots.at(h.r).pkg.modules.at(h.m).source.as_str();
-            let ls = text::line_starts(src);
-            h.off = text::pos_to_offset(src, &ls, pv.value_i64("line", 0) as u32, pv.value_i64("character", 0) as u32);
+            h.off = text::pos_to_offset_direct(src, pv.value_i64("line", 0) as u32, pv.value_i64("character", 0) as u32);
             h.end = h.off;
         }
         return h;
@@ -1872,16 +1981,15 @@ extend Server {
         }
         let rv = ro.unwrap();
         let src = self.roots.at(h.r).pkg.modules.at(h.m).source.as_str();
-        let ls = text::line_starts(src);
         if let Some(v) = rv.value("start") {
-            h.off = text::pos_to_offset(src, &ls, v.value_i64("line", 0) as u32, v.value_i64("character", 0) as u32);
+            h.off = text::pos_to_offset_direct(src, v.value_i64("line", 0) as u32, v.value_i64("character", 0) as u32);
         } else {
-            h.off = text::pos_to_offset(src, &ls, 0, 0);
+            h.off = 0;
         }
         if let Some(v) = rv.value("end") {
-            h.end = text::pos_to_offset(src, &ls, v.value_i64("line", 0) as u32, v.value_i64("character", 0) as u32);
+            h.end = text::pos_to_offset_direct(src, v.value_i64("line", 0) as u32, v.value_i64("character", 0) as u32);
         } else {
-            h.end = text::pos_to_offset(src, &ls, 0, 0);
+            h.end = 0;
         }
         return h;
     }
@@ -1892,12 +2000,23 @@ extend Server {
         if uri.len() == 0 {
             return Hit {};
         }
-        let path = uri_doc_path(uri);
-        let r = self.owning_root(&path);
+        // Check open documents first to avoid a `realpath` syscall on every request.
+        let di = self.find_doc(uri);
+        let r = if di >= 0 {
+            self.owning_root(&self.docs.at(di as usize).path)
+        } else {
+            let path = uri_doc_path(uri);
+            self.owning_root(&path)
+        };
         if r < 0 {
             return Hit {};
         }
-        let m = self.root_module(r as usize, &path);
+        let m = if di >= 0 {
+            self.root_module(r as usize, &self.docs.at(di as usize).path)
+        } else {
+            let path = uri_doc_path(uri);
+            self.root_module(r as usize, &path)
+        };
         if m < 0 {
             return Hit {};
         }
@@ -1917,7 +2036,7 @@ extend Server {
 
     // The open build.toml a positional request names, and the byte offset in it; -1 when the request is
     // not about a manifest. The document text is the editor's, so it is current between keystrokes.
-    fn manifest_hit(self: &Self, req: &json::JSON, off: &mut usize) i32 {
+    const fn manifest_hit(self: &Self, req: &json::JSON, off: &mut usize) i32 {
         let po = req.value("params");
         if po.is_none() {
             return -1;
@@ -1938,8 +2057,7 @@ extend Server {
         }
         let p = pos.unwrap();
         let src = self.docs.at(di as usize).txt.as_str();
-        let ls = text::line_starts(src);
-        *off = text::pos_to_offset(src, &ls, p.value_i64("line", 0) as u32, p.value_i64("character", 0) as u32) as usize;
+        *off = text::pos_to_offset_direct(src, p.value_i64("line", 0) as u32, p.value_i64("character", 0) as u32) as usize;
         return di;
     }
 
@@ -2014,12 +2132,16 @@ extend Server {
         for i in 0..locs0.len() {
             out.push(RefHit { r: r0 as u32, m: locs0.at(i).module, s: locs0.at(i).start, e: locs0.at(i).end });
         }
+        if astn::Ast::in_body(d.node) {
+            return;
+        }
         let keyo = feat::sym_key(&self.roots.at(r0).pkg, d);
         if keyo.is_none() {
             return;
         }
         let key = keyo.unwrap();
-        let kfile = analysis::canon_path(&key.file);
+        let kfile = self.roots.at(r0).files.at(d.module as usize).clone();
+        let mut cross = false;
         for r2 in 0..self.roots.len() {
             if r2 == r0 || !self.roots.at(r2).built || self.roots.at(r2).pkg.modules.len() == 0 {
                 continue;
@@ -2035,9 +2157,15 @@ extend Server {
             let d2 = astn::DefId { module: m2 as astn::ModuleId, node: dn };
             analysis::hydrate_refs(&mut self.roots[r2].pkg, d2);
             let locs = feat::references_of_def(&self.roots.at(r2).pkg, d2, include_decl);
+            if locs.len() != 0 {
+                cross = true;
+            }
             for i in 0..locs.len() {
                 out.push(RefHit { r: r2 as u32, m: locs.at(i).module, s: locs.at(i).start, e: locs.at(i).end });
             }
+        }
+        if !cross {
+            return;
         }
         // dedupe by canonical file + span (the same file appears in several packages): sort keyed
         // copies once, then drop equal neighbours: deterministic order, O(n log n) not quadratic.
@@ -2513,6 +2641,7 @@ extend Server {
             return self.complete_via_fresh_probe(path, txt, off, member);
         }
         let ru = r as usize;
+        let m = self.root_module(ru, path);
         let mut variant = 0;
         let mut synth = String::new();
         while variant < PROBE_VARIANTS {
@@ -2525,61 +2654,21 @@ extend Server {
         if variant == PROBE_VARIANTS {
             return Vector::<feat::CompItem>::new();
         }
-        let rf = self.roots.at(ru).root_file.clone();
-        let ld = if self.roots.at(ru).origin.len() == 0 && !self.roots.at(ru).sweep {
-            self.roots.at(ru).ws.clone()
-        } else {
-            String::new()
-        };
-        let mut out = Vector::<feat::CompItem>::new();
-        let mut ok = false;
-        // Borrowed views of the documents, the probe in the cursor's slot. They end with this block,
-        // before a rebuild below claims the server: a vector of borrows counts as used when it is
-        // destroyed.
-        {
-            let mut ovf = Vector::<str>::new();
-            let mut ovt = Vector::<str>::new();
-            for i in 0..self.docs.len() {
-                ovf.push(&self.docs.at(i).path);
-                ovt.push(&self.docs.at(i).txt);
-            }
-            ovt.set(slot, &synth);
-            let mut scratch = Vector::<analysis::DiagRec>::new();
-            let mut st = analysis::RecompileStats {};
-            ok = analysis::recompile(&mut self.roots[ru].pkg, self.target, &rf, &ld, &ovf, &ovt, &mut scratch, &mut st);
-            if ok {
-                let m = self.root_module(ru, path);
-                if m >= 0 && self.roots.at(ru).pkg.modules.at(m as usize).has_ast {
-                    out = if member {
-                        feat::complete_member(&self.roots.at(ru).pkg, m as usize, off)
-                    } else {
-                        feat::complete_general(&self.roots.at(ru).pkg, m as usize, off)
-                    };
-                }
-                // The real buffers back (the round records nothing: the root's diagnostics stand).
-                ovt.set(slot, &self.docs.at(slot).txt);
-                scratch.clear();
-                let mut st2 = analysis::RecompileStats {};
-                ok = analysis::recompile(
-                    &mut self.roots[ru].pkg,
-                    self.target,
-                    &rf,
-                    &ld,
-                    &ovf,
-                    &ovt,
-                    &mut scratch,
-                    &mut st2,
-                );
+        // Fast path: swap ONLY module `m` in place, resolve+typecheck it, complete, and restore in O(1).
+        // Leaves all other modules, package/item indexes, hydrated bodies, and bc_pending untouched.
+        if m >= 0 {
+            let sv = analysis::probe_begin(&mut self.roots[ru].pkg, self.target, m as usize, &synth);
+            if sv.ok {
+                let out = if member {
+                    feat::complete_member(&self.roots.at(ru).pkg, m as usize, off)
+                } else {
+                    feat::complete_general(&self.roots.at(ru).pkg, m as usize, off)
+                };
+                analysis::probe_end(&mut self.roots[ru].pkg, m as usize, sv);
+                return out;
             }
         }
-        if !ok {
-            // Outside the incremental domain: the package may be part-updated, so the root is rebuilt
-            // from the real buffers, and the answer comes from a throwaway package.
-            let mut ps = PubSet { uris: Vector::<String>::new(), arrs: Vector::<json::JSON>::new() };
-            self.build_root(ru, &mut ps, false);
-            return self.complete_via_fresh_probe(path, txt, off, member);
-        }
-        return out;
+        return self.complete_via_fresh_probe(path, txt, off, member);
     }
 
     // A throwaway package with the probe overlay, its completions read and the package dropped.
@@ -2774,8 +2863,7 @@ extend Server {
             return;
         }
         let txt = self.docs.at(di as usize).txt.as_str();
-        let ls = text::line_starts(txt);
-        let off = text::pos_to_offset(txt, &ls, line as u32, ch as u32);
+        let off = text::pos_to_offset_direct(txt, line as u32, ch as u32);
         let path = self.docs.at(di as usize).path.as_str();
         // Context detection: walk back over the identifier being typed, then classify by what
         // precedes it: '@' (attribute), an attribute argument list, '.', '::', a leading
@@ -2835,9 +2923,15 @@ extend Server {
                 let dot = ws > 0 && txt[ws - 1] == b'.' && !(ws > 1 && txt[ws - 2] == b'.');
                 let path2 = ws > 1 && txt[ws - 1] == b':' && txt[ws - 2] == b':';
                 if dot || path2 {
-                    let path9 = String::from_str(path);
-                    let txt9 = String::from_str(txt);
-                    items = self.complete_via_probe(&path9, &txt9, off, true);
+                    // When the buffer already parsed cleanly, try the live AST first before probing.
+                    if have_ast {
+                        items = feat::complete_member(&self.roots.at(r as usize).pkg, m as usize, off);
+                    }
+                    if items.len() == 0 {
+                        let path9 = String::from_str(path);
+                        let txt9 = String::from_str(txt);
+                        items = self.complete_via_probe(&path9, &txt9, off, true);
+                    }
                 } else if have_ast && feat::item_at(&self.roots.at(r as usize).pkg, m as usize, off) {
                     items = feat::complete_general(&self.roots.at(r as usize).pkg, m as usize, off);
                 } else {
@@ -3592,16 +3686,22 @@ extend Server {
     // The complete current diagnostic list for `uri`, assembled from every built root's retained
     // records: exactly the sources a publish round uses.
     fn current_diags_for(self: &Self, uri: str) json::JSON {
-        // Published URIs carry the CANONICAL path; normalize the request URI the same way. Only
-        // that file's records are converted.
-        let path = uri_doc_path(uri);
+        // Published URIs carry the CANONICAL path; reuse open document's cached path when open.
+        let di = self.find_doc(uri);
+        let path = if di >= 0 {
+            self.docs.at(di as usize).path.clone()
+        } else {
+            uri_doc_path(uri)
+        };
         let mut ps = PubSet { uris: Vector::<String>::new(), arrs: Vector::<json::JSON>::new() };
         for r in 0..self.roots.len() {
             if self.roots.at(r).built {
                 self.publish_root_diags(r, &mut ps, &path);
             }
         }
-        self.publish_manifest_diags(&mut ps);
+        if is_manifest_path(&path) {
+            self.publish_manifest_diags(&mut ps);
+        }
         let want = text::path_to_uri(&path);
         for i in 0..ps.uris.len() {
             if ps.uris.at(i).as_str() == want.as_str() || ps.uris.at(i).as_str() == uri {
@@ -3627,17 +3727,21 @@ extend Server {
         let dumped = arr.dump();
         let mut rid = String::from_str("d");
         rid.push_u64(hash(&dumped));
-        let mut res = json::JSON::object();
         if prev.len() != 0 && prev == rid.as_str() {
-            res.emplace("kind", json::JSON::str("unchanged"));
-            res.emplace("resultId", json::JSON::string(rid));
-            respond(f, req.at_key("id"), &res);
+            let mut raw = String::with_capacity(rid.len() + 48);
+            raw.push_str("{\"kind\":\"unchanged\",\"resultId\":\"");
+            raw.push_str(&rid);
+            raw.push_str("\"}");
+            respond_raw(f, req.at_key("id"), &raw);
             return;
         }
-        res.emplace("kind", json::JSON::str("full"));
-        res.emplace("resultId", json::JSON::string(rid));
-        res.emplace("items", arr);
-        respond(f, req.at_key("id"), &res);
+        let mut raw = String::with_capacity(dumped.len() + rid.len() + 48);
+        raw.push_str("{\"kind\":\"full\",\"resultId\":\"");
+        raw.push_str(&rid);
+        raw.push_str("\",\"items\":");
+        raw.push_str(&dumped);
+        raw.push_byte(b'}');
+        respond_raw(f, req.at_key("id"), &raw);
     }
 
     // Call and type hierarchy.

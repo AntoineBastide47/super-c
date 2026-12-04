@@ -1939,12 +1939,12 @@ fn incr_extern_type_sizes_fold() {
     assert(diags.len() == 0, "no diagnostic");
 }
 
-// Hover gives a type's size and alignment, a variable's, and a field's offset, size and alignment, as C++
-// language servers do. A use names its instance; a generic declaration lays out its default instance,
-// and has no layout where a parameter without a default decides it.
+// Hover gives a type's size and alignment, a field's offset, size and alignment, and a variable or
+// parameter's size without alignment. A use names its instance; a generic declaration lays out its
+// default instance, and has no layout where a parameter without a default decides it.
 @test
 fn hover_shows_layouts() {
-    let a = "struct P {\n    pub x: u8,\n    pub y: u64,\n}\nunion U {\n    pub a: u32,\n    pub b: u16,\n}\nenum E {\n    A,\n    B(u32),\n}\nstruct G<T> {\n    pub t: T,\n}\nstruct W {\n    pub w: u32,\n}\nstruct D<T, A = W> {\n    pub p: *mut T,\n    pub al: A,\n}\nfn main() i32 {\n    let pt = P { x: 1, y: 2 };\n    let g = G::<u16> { t: 3 };\n    let e = E::B(4);\n    let dv: D<u8, u16> = D::<u8, u16> { p: null, al: 5 };\n    return pt.x as i32 + g.t as i32 + dv.al as i32 + switch e { A => 0, B(v) => v as i32, };\n}\n";
+    let a = "struct P {\n    pub x: u8,\n    pub y: u64,\n}\nunion U {\n    pub a: u32,\n    pub b: u16,\n}\nenum E {\n    A,\n    B(u32),\n}\nstruct G<T> {\n    pub t: T,\n}\nstruct W {\n    pub w: u32,\n}\nstruct D<T, A = W> {\n    pub p: *mut T,\n    pub al: A,\n}\nfn take(param: P) u8 {\n    return param.x;\n}\nfn main() i32 {\n    let pt = P { x: 1, y: 2 };\n    let g = G::<u16> { t: 3 };\n    let e = E::B(4);\n    let dv: D<u8, u16> = D::<u8, u16> { p: null, al: 5 };\n    return take(pt) as i32 + pt.x as i32 + g.t as i32 + dv.al as i32 + switch e { A => 0, B(v) => v as i32, };\n}\n";
     let ws = ws_of(a, "", "", "");
     let mut ovf = Vector::<String>::new();
     let mut ovt = Vector::<String>::new();
@@ -1956,9 +1956,10 @@ fn hover_shows_layouts() {
         ("struct P", "```super-c\nsize: 16 bytes\nalignment: 8 bytes\n```"),
         ("union U", "```super-c\nsize: 4 bytes\nalignment: 4 bytes\n```"),
         ("enum E", "```super-c\nsize: 8 bytes\nalignment: 4 bytes\n```"),
-        ("let pt", "```super-c\nsize: 16 bytes\nalignment: 8 bytes\n```"),
-        ("let g", "```super-c\nsize: 2 bytes\nalignment: 2 bytes\n```"),
-        ("return pt", "```super-c\nsize: 16 bytes\nalignment: 8 bytes\n```"),
+        ("let pt", "```super-c\nsize: 16 bytes\n```"),
+        ("let g", "```super-c\nsize: 2 bytes\n```"),
+        ("take(pt", "```super-c\nsize: 16 bytes\n```"),
+        ("take(param", "```super-c\nsize: 16 bytes\n```"),
         // Fields are laid out by alignment: `y` first.
         ("pt.x", "```super-c\noffset: 8 bytes\nsize: 1 byte\nalignment: 1 byte\n```"),
         ("pub y", "```super-c\noffset: 0 bytes\nsize: 8 bytes\nalignment: 8 bytes\n```"),
@@ -1984,9 +1985,49 @@ fn hover_shows_layouts() {
         }
         assert(hs.as_str().contains(want), at);
     }
+    // Function parameters and local variables do not show alignment.
+    let no_align: []str = ["let pt", "let g", "take(pt", "take(param"];
+    for i in 0..no_align.len() {
+        let at = no_align[i];
+        let off = a.find(at) as u32 + at.len() as u32 - 1;
+        let hs = feat::hover(&p, m, off).unwrap();
+        assert(!hs.as_str().contains("alignment:"), at);
+    }
     let off = a.find("struct G") as u32 + 7;
     let hg = feat::hover(&p, m, off);
     assert(hg.is_some() && !hg.unwrap().as_str().contains("size:"), "a generic declaration has no layout");
+}
+
+// `inline for` and `parallel for` emit keyword semantic tokens on their modifiers and hover docs on
+// both the modifier and `for`.
+@test
+fn inline_and_parallel_for_tokens_and_hover() {
+    let a = "struct P {\n    pub x: i32,\n}\nfn f(p: &P) i32 {\n    let mut n: i32 = 0;\n    inline for fld in fields(p) {\n        n += fld.index as i32;\n    }\n    parallel for i in 0..4 {\n        let _ = i;\n    }\n    return n;\n}\nfn main() i32 {\n    let p = P { x: 1 };\n    return f(&p);\n}\n";
+    let ws = ws_of(a, "", "", "");
+    let mut ovf = Vector::<String>::new();
+    let mut ovt = Vector::<String>::new();
+    ov(&ws, "a.spc", a, &mut ovf, &mut ovt);
+    let mut diags = Vector::<an::DiagRec>::new();
+    let p = fresh(&ws, &ovf, &ovt, &mut diags);
+    let m = mod_of(&p, "/a.spc");
+    let toks = feat::semantic_tokens(&p, m);
+    let want = [
+        ("inline", a.find("inline for") as u32, 11, 0u32),
+        ("parallel", a.find("parallel for") as u32, 11, 0u32),
+        ("fld", a.find("fld in") as u32, 7, 1u32),
+        ("i", a.find("i in 0..4") as u32, 6, 1u32),
+    ];
+    for w in want {
+        let mut hit = false;
+        for t in toks.iter() {
+            hit = hit || t.start == w.1 && t.end == w.1 + w.0.len() as u32 && t.ty == w.2 && t.mods == w.3;
+        }
+        assert(hit, w.0);
+    }
+    let hi = feat::hover(&p, m, a.find("inline for") as u32 + 2).unwrap();
+    assert(hi.as_str().contains("inline for"), "hover on inline");
+    let hp = feat::hover(&p, m, a.find("parallel for") as u32 + 2).unwrap();
+    assert(hp.as_str().contains("parallel for"), "hover on parallel");
 }
 
 // The verification words, which the lexer reads as identifiers, are keyword tokens where the parser

@@ -5678,6 +5678,25 @@ extend Package {
         return unsafe atomic::load_u8(unsafe (self.sched.state.as_ptr() + it as usize), 1);
     }
 
+    /// Shift `ItemMeta.start` for items in module `m` at or past `ws` by `delta` (LSP body-only edit).
+    pub(package) fn shift_mod_item_starts(self: &mut Self, m: usize, ws: u32, delta: i64) {
+        if delta == 0 {
+            return;
+        }
+        let idx = unsafe &mut *self.index.get();
+        if m + 1 >= idx.mod_items.len() {
+            return;
+        }
+        let i0 = idx.mod_items[m] as usize;
+        let i1 = idx.mod_items[m + 1] as usize;
+        for it in i0..i1 {
+            let im = idx.items.index_mut(it);
+            if im.start >= ws {
+                im.start = (im.start as i64 + delta) as u32;
+            }
+        }
+    }
+
     /// The readiness state of declaration `node` of module `m`; IS_PARSED for a node with no
     /// record (an unindexed declaration is never checked as an item).
     pub(package) fn item_state(self: &Self, m: ModuleId, node: NodeId) u8 {

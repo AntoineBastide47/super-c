@@ -200,6 +200,31 @@ extend<T, A: Allocator> Vector<T, A> {
         self.cap = new_cap;
     }
 
+    /// Free unused capacity in place via `realloc` (or `dealloc` when empty).
+    pub const fn shrink_to_fit(self: &mut Vector<T, A>)
+        ensures self.view() == old(self.view())
+    {
+        if sizeof(T) == 0 || self.cap <= self.len {
+            return;
+        }
+        if self.len == 0 {
+            let p = self.ptr;
+            let cap = self.cap;
+            self.ptr = null;
+            self.cap = 0;
+            unsafe self.alloc.dealloc(p, Vector::<T, A>::bytes(cap), alignof(T));
+            return;
+        }
+        let p = (unsafe self.alloc.realloc(
+            self.ptr,
+            Vector::<T, A>::bytes(self.cap),
+            Vector::<T, A>::bytes(self.len),
+            alignof(T),
+        )) as *mut T;
+        self.ptr = p;
+        self.cap = self.len;
+    }
+
     /// Appends `value`, taking ownership of it; amortised O(1).
     pub const fn push(self: &mut Vector<T, A>, value: T)
         panics if self.view().len() + 1 > Vector::<T, A>::max_len()

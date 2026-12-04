@@ -115,6 +115,62 @@ pub(package) const fn pos_to_offset(src: str, ls: &Vector<u32>, line: u32, chara
     return i as u32;
 }
 
+/// LSP position -> byte offset without allocating a line-starts table. Matches `line_starts` +
+/// `pos_to_offset` on every line ending (`\n`, `\r\n`, lone `\r`) and UTF-16 clamping rule.
+pub(package) const fn pos_to_offset_direct(src: str, line: u32, character: u32) u32 {
+    let mut cur_line: u32 = 0;
+    let mut i: usize = 0;
+    let mut line_start: usize = 0;
+    while cur_line < line && i < src.len() {
+        let b = src[i];
+        if b == b'\n' {
+            cur_line += 1;
+            i += 1;
+            line_start = i;
+        } else if b == b'\r' {
+            cur_line += 1;
+            if i + 1 < src.len() && src[i + 1] == b'\n' {
+                i += 2;
+            } else {
+                i += 1;
+            }
+            line_start = i;
+        } else {
+            i += 1;
+        }
+    }
+    i = line_start;
+    let mut left = character;
+    while left > 0 && i < src.len() {
+        let b = src[i];
+        if b == b'\n' || b == b'\r' {
+            break;
+        }
+        if b < 0x80 {
+            i += 1;
+            left -= 1;
+        } else if b < 0xC0 {
+            i += 1;
+        } else if b < 0xE0 {
+            i += 2;
+            left -= 1;
+        } else if b < 0xF0 {
+            i += 3;
+            left -= 1;
+        } else {
+            if left < 2 {
+                break;
+            }
+            i += 4;
+            left -= 2;
+        }
+    }
+    if i > src.len() {
+        i = src.len();
+    }
+    return i as u32;
+}
+
 /// `b` with an ASCII upper-case letter made lower-case.
 pub(package) const fn ascii_lower(b: u8) u8 {
     if b >= b'A' && b <= b'Z' {

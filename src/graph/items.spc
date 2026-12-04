@@ -1245,6 +1245,64 @@ pub(package) fn build_final(p: &mut loader::Package, edges: &Vector<u64>) {
     p.sched.final_edges = true;
 }
 
+/// LSP unused-item lint fast path: build ONLY `fin_off`/`fin_edges` via O(N + E) counting sort
+/// (no `shp_off`/`shp_edges`, no O(E log E) sort; `edges` already deduplicated per module).
+pub(package) fn build_final_fin_only(p: &mut loader::Package, edges: &Vector<u64>) {
+    let n = p.idx().items.len();
+    let mut off = Vector::<u32>::new();
+    off.resize_default(n + 1);
+    for i in 0..edges.len() {
+        let s = ((edges[i] & ~BODY_EDGE) >> 32) as usize;
+        if s < n {
+            off.set(s + 1, off[s + 1] + 1);
+        }
+    }
+    for s in 1..n + 1 {
+        off.set(s, off[s] + off[s - 1]);
+    }
+    let mut cur = Vector::<u32>::with_capacity(n);
+    for s in 0..n {
+        cur.push(off[s]);
+    }
+    let mut tgt = Vector::<u32>::new();
+    tgt.resize_default(off[n] as usize);
+    for i in 0..edges.len() {
+        let e = edges[i] & ~BODY_EDGE;
+        let s = (e >> 32) as usize;
+        if s < n {
+            let pos = cur[s] as usize;
+            cur.set(s, (pos + 1) as u32);
+            tgt.set(pos, (e & 0xFFFFFFFFu64) as u32);
+        }
+    }
+    p.sched.fin_off = off;
+    p.sched.fin_edges = tgt;
+    p.sched.final_edges = true;
+}
+
+/// Update ONLY module `m`'s `body_hi` entries in `p.sched` after a body-only edit (declarations
+/// unchanged). Avoids rebuilding `PkgIndex` and `ItemSched` across all modules.
+pub(package) fn refresh_body_hi(p: &mut loader::Package, m: usize) {
+    if !p.sched.built || m + 1 >= p.idx().mod_items.len() {
+        return;
+    }
+    let i0 = p.idx().mod_items[m] as usize;
+    let i1 = p.idx().mod_items[m + 1] as usize;
+    let a = p.modules.at(m).ast.get_ref();
+    let mut bmax: u32 = 0;
+    for k in i0..i1 {
+        let it = p.sched.by_node[k] as usize;
+        let meta = *p.idx().items.at(it);
+        if p.modules.at(m).has_ast && a.at_const(meta.node).kind == NodeKind::NODE_FUNCTION {
+            let b = a.ext(meta.node).function.body;
+            if Ast::in_body(b) {
+                bmax = bmax.max(b & NODE_BODY_MASK);
+            }
+        }
+        p.sched.body_hi.set(k, bmax);
+    }
+}
+
 /// The tag `module_edges` puts on a reference from a body in the body arena when its caller asks.
 pub(package) const BODY_EDGE: u64 = 1u64 << 63;
 

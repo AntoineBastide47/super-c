@@ -82,8 +82,11 @@ pub(package) fn file_mtime(path: str) i64 {
 /// Whether paths `a` and `b` name one physical file (device and file number); false when either does not
 /// exist. Under a loader file source (`loader::set_files`) the paths are its names: equal names are one file.
 pub(package) fn same_file(a: str, b: str) bool {
+    if a == b {
+        return true;
+    }
     if loader::files_set() {
-        return a == b;
+        return false;
     }
     let ma = fs::stat(a);
     let mb = fs::stat(b);

@@ -13,6 +13,7 @@ import lsp::json as json;
 import lsp::text as text;
 import lsp::features as feat;
 import ast::parser as par;
+import lexer::lexer as lex;
 
 // Attribute hover reads the source text: the '@', any byte of a dotted name, and the byte after it
 // all hit; an argument, an unknown name and a name without '@' do not.
@@ -47,6 +48,37 @@ fn attribute_hover_covers_parser_inventory() {
         src.push_string(names.at(i));
         assert(feat::attribute_hover(&src, 1).is_some(), "an attribute has no hover documentation");
     }
+}
+
+// Every reserved lexer keyword plus `inline for`, `parallel for`, `pub(module)`, and `pub(package)`
+// has hover documentation; comments, strings, attributes, and plain identifiers do not.
+@test
+fn keyword_hover_covers_lexer_inventory() {
+    let kws: []lex::Keyword = lex::SHORT_KEYWORDS;
+    for i in 0..lex::KEYWORD_COUNT {
+        let w = kws[i].text;
+        assert(feat::keyword_hover(w, 0).is_some(), w);
+    }
+    assert(feat::keyword_hover("interface", 0).is_some(), "interface");
+    assert(feat::keyword_hover("static_assert", 0).is_some(), "static_assert");
+    let inl = "inline for f in fields(v) {}";
+    let hi = feat::keyword_hover(inl, 0).unwrap();
+    assert(hi.as_str().contains("inline for"), "inline in inline for");
+    let hf = feat::keyword_hover(inl, 7).unwrap();
+    assert(hf.as_str().contains("inline for"), "for in inline for");
+    let par_src = "parallel for i in 0..4 {}";
+    let hp = feat::keyword_hover(par_src, 0).unwrap();
+    assert(hp.as_str().contains("parallel for"), "parallel in parallel for");
+    let hpf = feat::keyword_hover(par_src, 9).unwrap();
+    assert(hpf.as_str().contains("parallel for"), "for in parallel for");
+    assert(feat::keyword_hover("import std::parallel;", 12).is_none(), "std::parallel is not parallel for");
+    assert(feat::keyword_hover("let inline = 1;", 4).is_none(), "identifier inline is not inline for");
+    assert(feat::keyword_hover("pub(module) fn f() {}", 4).unwrap().as_str().contains("pub(module)"));
+    assert(feat::keyword_hover("pub(package) fn f() {}", 4).unwrap().as_str().contains("pub(package)"));
+    assert(feat::keyword_hover("// return inline for\n", 3).is_none(), "keyword inside line comment");
+    assert(feat::keyword_hover("/* return */", 3).is_none(), "keyword inside block comment");
+    assert(feat::keyword_hover("let s = \"return\";", 9).is_none(), "keyword inside string literal");
+    assert(feat::keyword_hover("@unsafe(safe)\n", 1).is_none(), "attribute name is not keyword hover");
 }
 
 const MAIN_ERR: str = "fn main() i32 {\n    let x: i32 = \"hello\";\n    return x;\n}\n";

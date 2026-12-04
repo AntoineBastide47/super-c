@@ -349,10 +349,12 @@ fn lsp_typecheck_module(p: &mut loader::Package, i: usize, lint: bool, diags: &m
 }
 
 // Record module `i`'s post-typecheck item edges (`Package.item_edges`) from its resolution tables,
-// keyed by declaration nodes.
+// keyed by declaration nodes. Deduplicated per module so memory and unused-item rebuild stay small.
 fn record_item_edges(p: &mut loader::Package, i: usize, sps: &Vector<gitems::Spans>) {
     let mut ev = Vector::<u64>::new();
     gitems::module_edges(p, i, sps, &mut ev, 0);
+    ev.sort();
+    ev.dedup();
     let mut v = Vector::<loader::RefEdge>::with_capacity(ev.len());
     for k in 0..ev.len() {
         let o = p.idx().items.at((ev[k] >> 32) as usize);
@@ -521,21 +523,22 @@ fn import_surface(a: &Ast, src: str, out: &mut String) {
 // True when two parses of a module have the same module-arena tree (the node count, the kind at
 // every id, the child lists): every id then names the same declaration, so an importer's
 // resolutions into the module stay valid across the reparse.
-fn same_shape(a: &Ast, b: &Ast) bool {
-    if a.nodes.len() != b.nodes.len() || a.children.len() != b.children.len() {
-        return false;
+// Fingerprint `a`'s module-arena declaration shape right after platform filtering, before HIR or
+// typecheck appends desugars. Comparing this fingerprint replaces reparsing the old source.
+fn stamp_shape(a: &mut Ast) {
+    let nn = a.nodes.len();
+    let nc = a.children.len();
+    let mut h: u64 = 0xCBF29CE484222325u64;
+    for i in 0..nn {
+        h = (h ^ a.nodes.at(i).kind as u64).wrapping_mul(0x100000001B3u64);
     }
-    for i in 0..a.nodes.len() {
-        if a.nodes.at(i).kind != b.nodes.at(i).kind {
-            return false;
-        }
+    h = (h ^ 0x9E3779B97F4A7C15u64).wrapping_mul(0x100000001B3u64);
+    for i in 0..nc {
+        h = (h ^ (*a.children.at(i)) as u64).wrapping_mul(0x100000001B3u64);
     }
-    for i in 0..a.children.len() {
-        if *a.children.at(i) != *b.children.at(i) {
-            return false;
-        }
-    }
-    return true;
+    a.shape_hash = h;
+    a.shape_nodes = nn as u32;
+    a.shape_children = nc as u32;
 }
 
 const SLOT_NONE: u32 = 0xFFFFFFFF;
@@ -678,6 +681,7 @@ fn record_refs(p: &mut loader::Package, i: usize) {
         }
     }
     v.truncate(w);
+    v.shrink_to_fit();
     while p.def_refs.len() <= i {
         p.def_refs.push(Vector::<loader::RefEdge>::new());
     }
@@ -925,46 +929,56 @@ fn propagate_touched(
     }
 }
 
-// The overlay slot of every module's file (-1 = none). Docs are few, so the per-(module, doc) file
-// identity compare stays cheap; the C strings are built once per round.
+// The overlay slot of every module's file (-1 = none). Fast exact string match first; only falls
+// back to stat identity (with each overlay stated at most once) when string comparison misses.
 fn overlay_slots(p: &loader::Package, ov_files: &Vector<str>) Vector<i64> {
-    let mut fcs = Vector::<String>::new();
-    fcs.reserve(ov_files.len());
-    for k in 0..ov_files.len() {
-        fcs.push(String::from_str(ov_files[k]));
+    let n = p.modules.len();
+    let mut out = Vector::<i64>::with_capacity(n);
+    if ov_files.len() == 0 {
+        for _ in 0..n {
+            out.push(-1);
+        }
+        return out;
     }
-    let mut out = Vector::<i64>::new();
-    out.reserve(p.modules.len());
-    for i in 0..p.modules.len() {
+    let no = ov_files.len();
+    let vfs = loader::files_set();
+    let mut ov_stats = Vector::<Option<fs::Metadata>>::new();
+    let mut stats_ready = false;
+    for i in 0..n {
         let mut slot: i64 = -1;
         let mf = p.modules.at(i).file.as_str();
-        for k in 0..fcs.len() {
-            if dutil::same_file(&fcs[k], mf) {
+        for k in 0..no {
+            if ov_files[k] == mf {
                 slot = k as i64;
                 break;
+            }
+        }
+        if slot < 0 && !vfs && mf.len() != 0 {
+            if !stats_ready {
+                ov_stats.reserve(no);
+                for k in 0..no {
+                    let st: Option<fs::Metadata> = switch fs::stat(ov_files[k]) {
+                        Ok(m) => Some(m),
+                        Err(_) => None,
+                    };
+                    ov_stats.push(st);
+                }
+                stats_ready = true;
+            }
+            if let Ok(mm) = fs::stat(mf) {
+                for k in 0..no {
+                    if let Some(om) = ov_stats.at(k) {
+                        if om.same_file(&mm) {
+                            slot = k as i64;
+                            break;
+                        }
+                    }
+                }
             }
         }
         out.push(slot);
     }
     return out;
-}
-
-// A fresh, platform-filtered parse of module `i`'s analyzed source: the module arena its last
-// analysis started from (the analysis appends desugars to it).
-fn pristine_parse(p: &mut loader::Package, i: usize, target: i32) Ast {
-    let file = p.modules[i].file.clone();
-    let mut src = p.modules[i].source.clone();
-    let mut lx = lex::Lexer::new(&mut src, &file);
-    lx.scan_tokens();
-    assert(!lx.has_errors(), "an analyzed module lexes again");
-    let mut ps = par::Parser::new(lx.take_tokens(), &src, &file);
-    ps.build_ast();
-    assert(!ps.has_errors(), "an analyzed module parses again");
-    let mut na = ps.take_ast();
-    na.module = i as ModuleId;
-    let own = replace(p.modules[i].ast.get_mut(), na);
-    p.platform_filter_module(i, target);
-    return replace(p.modules[i].ast.get_mut(), own);
 }
 
 // The one plain function whose body block strictly encloses the byte window [ws, we) of the OLD
@@ -1054,6 +1068,34 @@ pub(package) fn recompile(
         release_closed(p, &ovk);
         return true;
     }
+    if changed.len() == 0 {
+        // Unchanged documents opened since their bodies were released: re-hydrate only those
+        // modules without rebuilding package/item indexes, unused-item lint, or re-queuing borrowck.
+        p.prove_resume = loader::ProveResume {};
+        let mut aff = Vector::<bool>::new();
+        aff.resize_default(n);
+        let mut scratch = Vector::<DiagRec>::new();
+        for k in 0..opened.len() {
+            let i = opened[k];
+            if !lsp_resolve_module(p, i, false, &mut scratch) {
+                return false;
+            }
+            aff.set(i, true);
+            st.analyzed += 1;
+        }
+        for m in 0..n {
+            if !aff[m] {
+                p.set_module_states(m, loader::IS_CHECKED);
+            }
+        }
+        typecheck_set(p, &mut aff, false, false, root_file, lint_dir, &mut scratch, st);
+        if loader::poll_stop() {
+            return false;
+        }
+        release_closed(p, &ovk);
+        stats_line(p, "round", t0, st);
+        return true;
+    }
     // The analysis renews the types that stopped proofs name.
     p.prove_resume = loader::ProveResume {};
     // Per changed module: the edit lay strictly inside one plain function's body and the reparse
@@ -1064,12 +1106,14 @@ pub(package) fn recompile(
     let mut shaped = Vector::<bool>::new();
     let mut win_s = Vector::<u32>::new();
     let mut win_e = Vector::<u32>::new();
+    let mut deltas = Vector::<i64>::new();
     for _ in 0..changed.len() {
         body_sliced.push(false);
         body_fn.push(NODE_NONE);
         shaped.push(false);
         win_s.push(0);
         win_e.push(0);
+        deltas.push(0);
     }
     // 2) Guards + reparse each changed module. The module always parses whole: its arenas are then
     // a fresh parse's, so the analysis that follows leaves the state a fresh analysis leaves. Fresh
@@ -1129,17 +1173,23 @@ pub(package) fn recompile(
         if osur.as_str() != nsur.as_str() {
             return false;
         }
-        let oldp = pristine_parse(p, i, target);
+        let old_sh = p.modules[i].ast.get_ref().shape_hash;
+        let old_sn = p.modules[i].ast.get_ref().shape_nodes;
+        let old_sc = p.modules[i].ast.get_ref().shape_children;
         let _ = replace(p.modules[i].ast.get_mut(), na);
         p.modules[i].ast.get_mut().module = i as ModuleId;
         p.modules[i].src_id = dutil::str_id(&ns9);
         p.modules[i].mtime = 0;
         p.modules[i].source = ns9;
         p.platform_filter_module(i, target);
-        if same_shape(&oldp, p.modules[i].ast.get_ref()) {
+        stamp_shape(p.modules[i].ast.get_mut());
+        let new_a = p.modules[i].ast.get_ref();
+        if old_sn != 0 && old_sh == new_a.shape_hash && old_sn == new_a.shape_nodes && old_sc == new_a.shape_children {
             if cand != NODE_NONE {
                 body_sliced.set(c, true);
                 body_fn.set(c, cand);
+                win_s.set(c, ws);
+                deltas.set(c, delta);
                 st.body_only += 1;
             } else {
                 shaped.set(c, true);
@@ -1149,24 +1199,38 @@ pub(package) fn recompile(
         }
         st.reparsed += 1;
     }
-    // 3) decl spans (and for full reparses, decl ids) changed: rebuild the package index and the
-    // item index over it (the owner lookup the touched-item walk and the records read). The
-    // import-closure caches survive: the guard above proved the edges identical.
-    p.build_index();
-    gitems::open(p);
-    // A full reparse that changed the module-arena shape gave its declarations fresh ids: its old
-    // verdicts name other declarations. Its analysis records them again.
-    let mut fresh_ids = Vector::<bool>::new();
-    fresh_ids.resize_default(n);
+    // 3) decl spans (and for full reparses, decl ids) changed: when every changed module is a pure
+    // body edit (`body_sliced`), every declaration id, name, and kind across all modules is
+    // identical, so shift only the changed modules' ItemMeta spans and refresh `body_hi` in O(items_in_m)
+    // instead of rebuilding the whole-package index and item schedule.
+    let mut all_body = changed.len() != 0 && p.sched.built;
     for c in 0..changed.len() {
-        if !body_sliced[c] && !shaped[c] {
-            fresh_ids.set(changed[c], true);
+        if !body_sliced[c] {
+            all_body = false;
+            break;
         }
     }
-    for k in 0..ra_keys.len() {
-        let m = (ra_keys[k] >> 32) as usize;
-        if !fresh_ids[m] {
-            p.set_item_ret_attr(m as ModuleId, (ra_keys[k] & 0xFFFFFFFFu64) as NodeId, ra_vals[k] != 0);
+    let mut fresh_ids = Vector::<bool>::new();
+    fresh_ids.resize_default(n);
+    if all_body {
+        for c in 0..changed.len() {
+            let m = changed[c];
+            p.shift_mod_item_starts(m, win_s[c], deltas[c]);
+            gitems::refresh_body_hi(p, m);
+        }
+    } else {
+        p.build_index();
+        gitems::open(p);
+        for c in 0..changed.len() {
+            if !body_sliced[c] && !shaped[c] {
+                fresh_ids.set(changed[c], true);
+            }
+        }
+        for k in 0..ra_keys.len() {
+            let m = (ra_keys[k] >> 32) as usize;
+            if !fresh_ids[m] {
+                p.set_item_ret_attr(m as ModuleId, (ra_keys[k] & 0xFFFFFFFFu64) as NodeId, ra_vals[k] != 0);
+            }
         }
     }
     // 4) the affected closure: the changed modules, plus the modules that reach one through
@@ -1373,6 +1437,11 @@ fn run_pipeline(p: &mut loader::Package, target: i32, root_file: str, lint_dir: 
     }
     p.platform_filter(target);
     let n = p.modules.len();
+    for i in 0..n {
+        if p.modules[i].has_ast {
+            stamp_shape(p.modules[i].ast.get_mut());
+        }
+    }
     let mut res_ok = Vector::<bool>::new();
     let mut all_ok = true;
     for i in 0..n {
@@ -1713,6 +1782,22 @@ fn release_closed(p: &mut loader::Package, ovk: &Vector<i64>) {
         let held = kept(p, i) || i < p.bc_pending.len() && p.bc_pending[i];
         if ovk[i] < 0 && p.modules[i].has_ast && !p.modules[i].ast.get_ref().b.released && !held {
             p.modules[i].ast.get_mut().release_bodies();
+            p.modules[i].ast.get_mut().compact_closed();
+            p.modules[i].source.shrink_to_fit();
+        }
+    }
+}
+
+/// Compact a finished workspace-batch package (all borrow checks and recursion checks done):
+/// drop incremental-only tables (`item_edges`, `reach_scans`, `recur.mods`) and per-module batch tables.
+pub(package) fn compact_batch_package(p: &mut loader::Package) {
+    p.item_edges = Vector::<Vector<loader::RefEdge>>::new();
+    p.reach_scans = Vector::<loader::ReachScan>::new();
+    p.recur.mods = Vector::<recur::Sums>::new();
+    for i in 0..p.modules.len() {
+        if p.modules[i].has_ast && p.modules[i].ast.get_ref().b.released {
+            p.modules[i].ast.get_mut().compact_batch();
+            p.modules[i].source.shrink_to_fit();
         }
     }
 }
@@ -1729,6 +1814,9 @@ const fn kept(p: &loader::Package, m: usize) bool {
 /// retained module arenas.
 pub(package) fn hydrate_refs(p: &mut loader::Package, d: DefId) {
     ensure_bodies(p, d.module as usize);
+    if Ast::in_body(d.node) {
+        return;
+    }
     for m in 0..p.modules.len() {
         if m != d.module as usize && refers(p, m, d.module, d.node, d.node) {
             ensure_bodies(p, m);
@@ -1823,6 +1911,10 @@ fn lsp_unused_items(p: &mut loader::Package, root_file: str, lint_dir: str, diag
             drain_errors(sink.at(m), m as u32, PH_UNUSED, diags);
         }
     }
+    // Release the temporary CSR buffers so they do not stay resident between rounds.
+    p.sched.fin_off = Vector::<u32>::new();
+    p.sched.fin_edges = Vector::<u32>::new();
+    p.sched.final_edges = false;
 }
 
 // True when the root's unused-item lint reports a prelude module (an open std file, a workspace's
@@ -1837,21 +1929,42 @@ fn unused_prelude(p: &mut loader::Package, root_file: str, lint_dir: str) bool {
     return false;
 }
 
-// The item index's post-typecheck edges (`gitems::build_final`) from every module's recorded
-// item edges, mapped onto the current item ids.
+// The item index's post-typecheck edges (`gitems::build_final_fin_only`) from every module's
+// recorded item edges, mapped onto the current item ids.
 fn build_final_edges(p: &mut loader::Package) {
-    let mut ev = Vector::<u64>::new();
-    for m in 0..p.modules.len().min(p.item_edges.len()) {
+    let mut total: usize = 0;
+    let lim = p.modules.len().min(p.item_edges.len());
+    for m in 0..lim {
+        total += p.item_edges.at(m).len();
+    }
+    let mut ev = Vector::<u64>::with_capacity(total);
+    for m in 0..lim {
         let es = p.item_edges.at(m);
+        let mut last_ow: NodeId = NODE_NONE;
+        let mut last_o: u32 = loader::ITEM_NONE;
+        let mut last_key: u64 = 0xFFFFFFFFFFFFFFFFu64;
+        let mut last_t: u32 = loader::ITEM_NONE;
         for k in 0..es.len() {
             let e = es.at(k);
-            let o = p.item_of(m as ModuleId, e.owner);
-            let t = p.item_of((e.key >> 32) as ModuleId, (e.key & 0xFFFFFFFFu64) as NodeId);
+            let o = if e.owner == last_ow {
+                last_o
+            } else {
+                last_ow = e.owner;
+                last_o = p.item_of(m as ModuleId, e.owner);
+                last_o
+            };
+            let t = if e.key == last_key {
+                last_t
+            } else {
+                last_key = e.key;
+                last_t = p.item_of((e.key >> 32) as ModuleId, (e.key & 0xFFFFFFFFu64) as NodeId);
+                last_t
+            };
             assert(o != loader::ITEM_NONE && t != loader::ITEM_NONE, "a recorded item edge names two items");
             ev.push(o as u64 << 32 | t as u64);
         }
     }
-    gitems::build_final(p, &ev);
+    gitems::build_final_fin_only(p, &ev);
 }
 
 /// Lower function `d` (a function or a method) as its module's borrow check does: lowered, borrow-checked and
@@ -2127,6 +2240,8 @@ pub(package) fn borrowck_pending(
         out.checked = true;
         if ovk[m] < 0 && !kept(p, m) && !p.modules[m].ast.get_ref().b.released {
             p.modules[m].ast.get_mut().release_bodies();
+            p.modules[m].ast.get_mut().compact_closed();
+            p.modules[m].source.shrink_to_fit();
         }
         if yielded {
             out.canceled = true;
@@ -2607,20 +2722,138 @@ pub(package) fn borrowck_runnable(p: &mut loader::Package, diags: &Vector<DiagRe
     if p.recur.stale {
         return true;
     }
-    let err = analysis_errors(p, diags);
     let n = p.modules.len();
-    let mut ovk = Vector::<i64>::new();
+    let mut any_pending = false;
+    let np = p.bc_pending.len().min(n);
+    for m in 0..np {
+        if p.bc_pending[m] {
+            any_pending = true;
+            break;
+        }
+    }
+    let mut any_owed = false;
+    let no = ov_files.len();
+    if !any_pending && no != 0 {
+        let npo = p.prove_owed.len().min(n);
+        for m in 0..npo {
+            if p.prove_owed[m] {
+                let mf = p.modules.at(m).file.as_str();
+                for k in 0..no {
+                    if dutil::same_file(ov_files[k], mf) {
+                        any_owed = true;
+                        break;
+                    }
+                }
+                if any_owed {
+                    break;
+                }
+            }
+        }
+    }
+    if !any_pending && !any_owed {
+        return false;
+    }
+    let err = analysis_errors(p, diags);
     for m in 0..n {
         let pending = m < p.bc_pending.len() && p.bc_pending[m];
-        if !pending && m < p.prove_owed.len() && p.prove_owed[m] && ovk.len() == 0 {
-            ovk = overlay_slots(p, ov_files);
+        let mut owed = false;
+        if !pending && no != 0 && m < p.prove_owed.len() && p.prove_owed[m] {
+            let mf = p.modules.at(m).file.as_str();
+            for k in 0..no {
+                if dutil::same_file(ov_files[k], mf) {
+                    owed = true;
+                    break;
+                }
+            }
         }
-        let owed = !pending && ovk.len() != 0 && p.prove_owed[m] && ovk[m] >= 0;
         if (pending || owed) && (err[m] || bc_ready(p, m, &err)) {
             return true;
         }
     }
     return false;
+}
+
+/// Saved module state for a lightweight completion probe (`probe_begin`/`probe_end`).
+pub(package) struct ProbeSave {
+    pub(package) ok: bool,
+    pub(package) ast: Ast,
+    pub(package) source: String,
+    pub(package) src_id: u64,
+    pub(package) mtime: i64,
+}
+
+/// Temporarily parse, filter, resolve, and typecheck ONLY module `mi` with `synth` for completion.
+/// Leaves all other modules, package/item indexes, unused-item state, and body arenas untouched.
+/// When `ok` is true, the caller MUST call `probe_end` to restore the original module in O(1).
+pub(package) fn probe_begin(p: &mut loader::Package, target: i32, mi: usize, synth: str) ProbeSave {
+    let mut sv = ProbeSave { ok: false, ast: Ast::new(0), source: String::new(), src_id: 0, mtime: 0 };
+    if mi >= p.modules.len() || !p.modules[mi].has_ast || p.modules[mi].prelude {
+        return sv;
+    }
+    if p.modules[mi].ast.get_ref().nodes.len() > 1 && p.modules[mi].ast.get_ref().types.len() == 0 {
+        return sv;
+    }
+    let file = p.modules[mi].file.clone();
+    let mut ns = String::from_str(synth);
+    let mut lx = lex::Lexer::new(&mut ns, &file);
+    lx.scan_tokens();
+    if lx.has_errors() {
+        return sv;
+    }
+    let mut ps = par::Parser::new(lx.take_tokens(), &ns, &file);
+    ps.build_ast();
+    if ps.has_errors() {
+        return sv;
+    }
+    let na = ps.take_ast();
+    let mut osur = String::new();
+    let mut nsur = String::new();
+    import_surface(p.modules[mi].ast.get_ref(), &p.modules[mi].source, &mut osur);
+    import_surface(&na, &ns, &mut nsur);
+    if osur.as_str() != nsur.as_str() {
+        return sv;
+    }
+    let old_sh = p.modules[mi].ast.get_ref().shape_hash;
+    let old_sn = p.modules[mi].ast.get_ref().shape_nodes;
+    let old_sc = p.modules[mi].ast.get_ref().shape_children;
+    sv.ast = replace(p.modules[mi].ast.get_mut(), na);
+    sv.source = replace(&mut p.modules[mi].source, ns);
+    sv.src_id = p.modules[mi].src_id;
+    sv.mtime = p.modules[mi].mtime;
+    p.modules[mi].ast.get_mut().module = mi as ModuleId;
+    p.platform_filter_module(mi, target);
+    stamp_shape(p.modules[mi].ast.get_mut());
+    let new_a = p.modules[mi].ast.get_ref();
+    if old_sn == 0 || old_sh != new_a.shape_hash || old_sn != new_a.shape_nodes || old_sc != new_a.shape_children {
+        let _ = replace(p.modules[mi].ast.get_mut(), replace(&mut sv.ast, Ast::new(0)));
+        p.modules[mi].source = replace(&mut sv.source, String::new());
+        return sv;
+    }
+    let mut scratch = Vector::<DiagRec>::new();
+    if !lsp_resolve_module(p, mi, false, &mut scratch) {
+        let _ = replace(p.modules[mi].ast.get_mut(), replace(&mut sv.ast, Ast::new(0)));
+        p.modules[mi].source = replace(&mut sv.source, String::new());
+        return sv;
+    }
+    p.reset_module_states(mi);
+    let mut cirv = lsp_engine(p);
+    p.cir = &mut cirv;
+    let _ = lsp_typecheck_module(p, mi, false, &mut scratch);
+    p.cir = null;
+    sv.ok = true;
+    return sv;
+}
+
+/// Restore module `mi` after `probe_begin` in O(1).
+pub(package) fn probe_end(p: &mut loader::Package, mi: usize, mut sv: ProbeSave) {
+    if !sv.ok {
+        return;
+    }
+    let _ = replace(p.modules[mi].ast.get_mut(), replace(&mut sv.ast, Ast::new(0)));
+    p.modules[mi].source = replace(&mut sv.source, String::new());
+    p.modules[mi].src_id = sv.src_id;
+    p.modules[mi].mtime = sv.mtime;
+    p.set_module_states(mi, loader::IS_CHECKED);
 }
 
 // Per module: its analysis reported an error.
