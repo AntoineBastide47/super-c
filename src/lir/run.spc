@@ -18,6 +18,7 @@ import atomic;
 import stdlib;
 import ast::ast as ast;
 import utils::par as par;
+import utils::opt_report as optr;
 import lir::print as lp;
 import target::intrin as intrin;
 
@@ -72,6 +73,10 @@ pub(package) struct Run {
     print: String,
     // `SC_VEC_REPORT=1`: each loop the vectorizer left prints its location and why (a debugging aid).
     report: bool,
+    // `--opt-report`: optional machine-readable report sink; null when off.
+    opt_rep: *const optr::Report,
+    // Per body whose `shape[k]` is false, why (`il::not_ok_reason`); populated once in `set_opt_report`.
+    shape_why: Vector<str<'static>>,
     // The scratch the jobs share (`opt::Pools`), the only part of the run a pass reaches.
     pools: Pools,
     // The results of the earlier build's jobs, and this build's for the next (`use_cache`); the jobs that
@@ -299,6 +304,7 @@ extend Run {
             cf: cf,
             print: stdlib::get_env("SC_LIR_PRINT").unwrap_or(String::new()),
             report: stdlib::env_is("SC_VEC_REPORT", "1"),
+            opt_rep: null,
             pools: Pools::new(),
             oc: oc::Cache::off(),
             reused: UnsafeCell::<u32>::new(0),
@@ -307,12 +313,35 @@ extend Run {
         };
     }
 
+    /// Attach an `--opt-report` sink; disables duplicate-body sharing so each function reports its
+    /// own locations and symbol name without changing compiled bytes.
+    pub(package) fn set_opt_report(self: &mut Self, rep: *const optr::Report) {
+        self.opt_rep = rep;
+        if rep != null {
+            for k in 0..self.dup.len() {
+                self.dup[k] = NONE;
+            }
+            let p = unsafe &*self.pk;
+            let bodies = unsafe &*self.bodies.get();
+            self.shape_why.truncate(0);
+            self.shape_why.reserve(self.shape.len());
+            for k in 0..self.shape.len() {
+                let w: str<'static> = if !self.shape[k] && self.bsym[k] != NONE && k < bodies.len() {
+                    il::not_ok_reason(p, self.bsym[k], &bodies[k])
+                } else {
+                    ""
+                };
+                self.shape_why.push(w);
+            }
+        }
+    }
+
     /// Take the results of the jobs of an earlier build whose jobs read what this build's would
     /// (`lir::ocache`): the entries of directory `dir` written under the same settings, the build's `salt`
     /// and the package's and run's own; this build's entries go there. Off while a debugging aid prints from
     /// the jobs.
     pub(package) fn use_cache(self: &mut Self, dir: str, salt: u64) {
-        if self.print.len() != 0 || self.report {
+        if self.print.len() != 0 || self.report || self.opt_rep != null {
             return;
         }
         let p = unsafe &*self.pk;
@@ -425,11 +454,28 @@ extend Run {
         // (`recycle`).
         let mut wb = replace(pb, Body::empty());
         let b = &mut wb;
+        let rep_on = r.opt_rep != null;
+        let mut rep_batch = Vector::<optr::Entry>::new();
+        let fn_name = if rep_on && r.bsym[j as usize] != NONE {
+            p.spell(p.syms[r.bsym[j as usize] as usize].name)
+        } else {
+            ""
+        };
         r.ready(p, j, &mut sc, true, false);
         // The inliner reads the rare blocks, the loop transforms and the code generators too: marked before
         // the inlining (a copy takes its call's marks) and once the transforms made their blocks.
         sc.o.estimate(p, b);
+        sc.il.trace = rep_on;
+        sc.il.shape_why = if rep_on {
+            &r.shape_why
+        } else {
+            null
+        };
+        sc.il.events.truncate(0);
         let inlined = sc.il.run(p, &rd, &r.level, &r.unit, j, r.cf.inline, b);
+        if rep_on {
+            drain_inline(p, fn_name, &mut sc.il.events, &mut rep_batch);
+        }
         // The switches as compares and branches, before the first walk, which simplifies them (a test that
         // returns a value on either side returns a select).
         let lowered = p.switch_tree && sws::lower(b, p.ptr_bytes, p.switch_tables);
@@ -453,7 +499,17 @@ extend Run {
             sc.il.only = only;
         }
         if warm {
+            sc.il.trace = rep_on;
+            sc.il.shape_why = if rep_on {
+                &r.shape_why
+            } else {
+                null
+            };
+            sc.il.events.truncate(0);
             let more = sc.il.run(p, &rd, &r.level, &r.unit, j, r.cf.inline, b);
+            if rep_on {
+                drain_inline(p, fn_name, &mut sc.il.events, &mut rep_batch);
+            }
             sc.il.only.truncate(0);
             if more {
                 sc.o.forget();
@@ -466,7 +522,17 @@ extend Run {
         if r.inline && r.direct_known(p, j, b, &mut sc.il.only, &rd) {
             // The memory facts the walk kept know those calls as indirect ones: also when none inlines.
             sc.o.forget();
+            sc.il.trace = rep_on;
+            sc.il.shape_why = if rep_on {
+                &r.shape_why
+            } else {
+                null
+            };
+            sc.il.events.truncate(0);
             let more = sc.il.run(p, &rd, &r.level, &r.unit, j, r.cf.inline, b);
+            if rep_on {
+                drain_inline(p, fn_name, &mut sc.il.events, &mut rep_batch);
+            }
             sc.il.only.truncate(0);
             if more {
                 let _ = sc.o.run(p, b, true);
@@ -559,6 +625,7 @@ extend Run {
         // A loop a round copied is innermost again for the next one. The rounds' refusals gather per loop.
         sc.o.unr.wide = false;
         sc.o.unr.narrowed = false;
+        sc.o.unr.report = r.report || rep_on;
         sc.o.unr.reset_refusals();
         let mut round: u32 = 0;
         while round < LOOP_ROUNDS && (bu.peel != 0 || bu.partial != 0 || bu.version != 0 || bu.unswitch != 0 || bu.vector != 0 || bu.fin != 0) && sc.o.loop_opts(
@@ -604,14 +671,26 @@ extend Run {
         if r.report && sc.o.unr.rejected.len() != 0 {
             r.vec_report(p, &sc.o.unr.rejected);
         }
+        if rep_on {
+            drain_loops(p, fn_name, &sc.o.unr, &mut rep_batch);
+        }
         if let Some(x) = own_loops {
             pool_give(&r.pools.free_lock, &r.pools.loops, sc.o.swap_loops(x));
         }
         // Then the packing of straight-line values into vectors, on the loops' final shape.
         if bu.vector != 0 {
             let form = sc.o.slp(p, b);
+            if rep_on && form.is_some() {
+                record_slp(p, fn_name, b, &mut rep_batch);
+            }
             if straight {
                 pre = form;
+            }
+        }
+        if rep_on {
+            record_kept_bounds(p, fn_name, b, &mut rep_batch);
+            if rep_batch.len() != 0 {
+                unsafe (*r.opt_rep).push_batch(&mut rep_batch);
             }
         }
         // Once the walks forwarded the loads of the allocations' blocks; the run folds their null tests.
@@ -1322,4 +1401,311 @@ pub(package) fn optimize(pk: &mut Package, sealed: &Vector<bool>, cf: Config) {
         r.job(r.order[k]);
     }
     r.finish(pk);
+}
+
+const fn loc_file<'a>(p: &'a Package, l: Loc) str<'a> {
+    if l.file < p.files.len() as u32 {
+        return p.spell(p.files[l.file as usize]);
+    }
+    return "?";
+}
+
+fn drain_inline(p: &Package, fn_name: str, evs: &mut Vector<il::InlEvent>, out: &mut Vector<optr::Entry>) {
+    for k in 0..evs.len() {
+        let e = evs[k];
+        let callee = if e.callee as usize < p.syms.len() {
+            p.spell(p.syms[e.callee as usize].name)
+        } else {
+            ""
+        };
+        out.push(
+            optr::Entry {
+                pass: optr::PASS_INLINE,
+                status: if e.inlined {
+                    optr::ST_APPLIED
+                } else {
+                    optr::ST_MISSED
+                },
+                line: e.loc.line,
+                col: e.loc.col,
+                lanes: 0,
+                copies: 0,
+                file: String::from_str(loc_file(p, e.loc)),
+                function: String::from_str(fn_name),
+                callee: String::from_str(callee),
+                kind: String::new(),
+                reason: String::from_str(e.reason),
+            },
+        );
+    }
+    evs.truncate(0);
+}
+
+fn drain_loops(p: &Package, fn_name: str, unr: &lu::LoopOpt, out: &mut Vector<optr::Entry>) {
+    for k in 0..unr.vectorized.len() {
+        let v = unr.vectorized[k];
+        out.push(
+            optr::Entry {
+                pass: optr::PASS_VECTORIZE,
+                status: optr::ST_APPLIED,
+                line: v.loc.line,
+                col: v.loc.col,
+                lanes: v.lanes,
+                copies: v.copies,
+                file: String::from_str(loc_file(p, v.loc)),
+                function: String::from_str(fn_name),
+                callee: String::new(),
+                kind: String::from_str(v.kind),
+                reason: String::new(),
+            },
+        );
+    }
+    for k in 0..unr.rejected.len() {
+        let l = unr.rejected[k].0;
+        out.push(
+            optr::Entry {
+                pass: optr::PASS_VECTORIZE,
+                status: optr::ST_MISSED,
+                line: l.line,
+                col: l.col,
+                lanes: 0,
+                copies: 0,
+                file: String::from_str(loc_file(p, l)),
+                function: String::from_str(fn_name),
+                callee: String::new(),
+                kind: String::from_str("loop"),
+                reason: unr.rejected[k].1.clone(),
+            },
+        );
+    }
+    for k in 0..unr.bce_versioned.len() {
+        let l = unr.bce_versioned[k];
+        out.push(
+            optr::Entry {
+                pass: optr::PASS_BOUNDS_CHECK,
+                status: optr::ST_VERSIONED,
+                line: l.line,
+                col: l.col,
+                lanes: 0,
+                copies: 0,
+                file: String::from_str(loc_file(p, l)),
+                function: String::from_str(fn_name),
+                callee: String::new(),
+                kind: String::from_str("loop"),
+                reason: String::new(),
+            },
+        );
+    }
+}
+
+fn record_slp(p: &Package, fn_name: str, b: &Body, out: &mut Vector<optr::Entry>) {
+    let mut loc = if b.locs.len() != 0 && b.locs[0] as usize < b.lines.len() {
+        b.lines[b.locs[0] as usize]
+    } else {
+        Loc {}
+    };
+    let mut ln: u32 = 0;
+    for i in 0..b.insts.len() {
+        let ty = b.insts[i].ty;
+        if is_vec(ty) {
+            ln = lanes(ty);
+            if i < b.locs.len() && b.locs[i] as usize < b.lines.len() {
+                loc = b.lines[b.locs[i] as usize];
+            }
+            break;
+        }
+    }
+    out.push(
+        optr::Entry {
+            pass: optr::PASS_VECTORIZE,
+            status: optr::ST_APPLIED,
+            line: loc.line,
+            col: loc.col,
+            lanes: ln,
+            copies: 1,
+            file: String::from_str(loc_file(p, loc)),
+            function: String::from_str(fn_name),
+            callee: String::new(),
+            kind: String::from_str("slp"),
+            reason: String::new(),
+        },
+    );
+}
+
+// Whether `hay` contains `needle`.
+const fn bytes_contains(hay: Slice<u8>, needle: str) bool {
+    let n = needle.len();
+    if n == 0 || hay.len() < n {
+        return false;
+    }
+    for i in 0..hay.len() - n + 1 {
+        let mut ok = true;
+        for j in 0..n {
+            if hay[i + j] != needle[j] {
+                ok = false;
+                break;
+            }
+        }
+        if ok {
+            return true;
+        }
+    }
+    return false;
+}
+
+// Classify a bounds-check panic block `bk`: 0 = not a bounds-check panic, 1 = element, 2 = range.
+// Recognizes inlined std `panic_parts` / `__sc_panic_str*` blocks whose string payload names
+// `"out of bounds"`. Core IR `O_PANIC` checks are already reported by `ir::bce`.
+const fn bounds_panic_kind(p: &Package, b: &Body, blk: u32) u8 {
+    if blk as usize >= b.blocks.len() {
+        return 0;
+    }
+    let bk = b.blocks[blk as usize];
+    if bk.len == 0 {
+        return 0;
+    }
+    let end = b.insts[(bk.start + bk.len - 1) as usize];
+    if end.op != O_UNREACHABLE {
+        return 0;
+    }
+    for i in bk.start..bk.start + bk.len {
+        let t = b.insts[i as usize];
+        if t.op != O_CALL {
+            continue;
+        }
+        let csym = b.syms[t.a as usize];
+        if csym as usize >= p.syms.len() {
+            continue;
+        }
+        let nm = p.spell(p.syms[csym as usize].name);
+        if !nm.contains("panic") {
+            continue;
+        }
+        let np = b.pool[t.b as usize];
+        for a in 0..np {
+            let v = b.pool[(t.c + a) as usize];
+            if (v & (VPARAM | VFLAG)) != 0 || v as usize >= b.insts.len() {
+                continue;
+            }
+            let dv = b.insts[v as usize];
+            if dv.op != O_SYMADDR {
+                continue;
+            }
+            let dsym = b.syms[dv.a as usize];
+            if dsym as usize >= p.syms.len() {
+                continue;
+            }
+            let sy = p.syms[dsym as usize];
+            if sy.kind != SK_DATA || sy.def == NONE || sy.def as usize >= p.data.len() {
+                continue;
+            }
+            let dd = p.data[sy.def as usize];
+            if (dd.bytes + dd.nbytes) as usize <= p.bytes.len() {
+                let bs = p.bytes[dd.bytes as usize..(dd.bytes + dd.nbytes) as usize];
+                if bytes_contains(bs, "out of bounds") {
+                    if bytes_contains(bs, "range") {
+                        return 2;
+                    }
+                    return 1;
+                }
+            }
+        }
+    }
+    return 0;
+}
+
+const fn is_const_val(b: &Body, v: Value) bool {
+    return (v & (VPARAM | VFLAG)) == 0 && v as usize < b.insts.len() && b.insts[v as usize].op == O_ICONST;
+}
+
+// Machine-readable reason why a surviving LIR bounds-check branch on `cond` was not eliminated.
+const fn lir_bounds_reason(b: &Body, cond: Value, is_range: bool) str<'static> {
+    if (cond & (VPARAM | VFLAG)) != 0 || cond as usize >= b.insts.len() {
+        return if is_range {
+            "range_not_proven"
+        } else {
+            "not_proven"
+        };
+    }
+    let ci = b.insts[cond as usize];
+    if ci.op == O_ICMP {
+        if is_const_val(b, ci.a) || is_const_val(b, ci.b) {
+            return "unknown_length";
+        }
+        if (ci.a & VPARAM) != 0 || (ci.b & VPARAM) != 0 {
+            return "unknown_index";
+        }
+        return if is_range {
+            "range_not_proven"
+        } else {
+            "unknown_index"
+        };
+    }
+    if ci.op == O_OR || ci.op == O_AND {
+        return "range_not_proven";
+    }
+    return if is_range {
+        "range_not_proven"
+    } else {
+        "not_proven"
+    };
+}
+
+// Record surviving inlined bounds-check branches (e.g. Slice/Vector indexing whose check stayed
+// after LIR optimization). Uses the caller's inline site location when available.
+fn record_kept_bounds(p: &Package, fn_name: str, b: &Body, out: &mut Vector<optr::Entry>) {
+    for k in 0..b.blocks.len() {
+        let bk = b.blocks[k];
+        if bk.len == 0 {
+            continue;
+        }
+        let bi = bk.start + bk.len - 1;
+        let br = b.insts[bi as usize];
+        if br.op != O_BR {
+            continue;
+        }
+        let tb = b.pool[br.b as usize];
+        let fb = b.pool[br.c as usize];
+        let mut kind = bounds_panic_kind(p, b, tb);
+        if kind == 0 {
+            kind = bounds_panic_kind(p, b, fb);
+        }
+        if kind == 0 {
+            continue;
+        }
+        let loc_idx = if bi as usize < b.inl.len() && b.inl[bi as usize] != 0 {
+            b.inl[bi as usize]
+        } else if bi as usize < b.locs.len() {
+            b.locs[bi as usize]
+        } else {
+            0u32
+        };
+        let loc = if loc_idx as usize < b.lines.len() {
+            b.lines[loc_idx as usize]
+        } else {
+            Loc {}
+        };
+        let is_range = kind == 2;
+        out.push(
+            optr::Entry {
+                pass: optr::PASS_BOUNDS_CHECK,
+                status: optr::ST_KEPT,
+                line: loc.line,
+                col: loc.col,
+                lanes: 0,
+                copies: 0,
+                file: String::from_str(loc_file(p, loc)),
+                function: String::from_str(fn_name),
+                callee: String::new(),
+                kind: String::from_str(
+                    if is_range {
+                        "range"
+                    } else {
+                        "element"
+                    },
+                ),
+                reason: String::from_str(lir_bounds_reason(b, br.a, is_range)),
+            },
+        );
+    }
 }

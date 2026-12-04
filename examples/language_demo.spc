@@ -267,7 +267,7 @@ const fn sum_inline<const N: usize>() usize {
 
 fn field_count<T>() usize {
     let mut count: usize = 0;
-    inline for _field in 0..type_info::<T>().fields.len {
+    inline for _field in 0..Reflect::type_info::<T>().fields.len {
         count += 1;
     }
     return count;
@@ -602,7 +602,7 @@ fn main(args: Vector<str>) i32 {
     let tripled = 3 * point;
     assert_eq(flipped.x + tripled.y, 13);
     let partial = Point { x: 7 };
-    let blank = unsafe zeroed::<Point>();
+    let blank = unsafe Reflect::zeroed::<Point>();
     assert_eq(partial.y + blank.x + blank.y, 0);
 
     let mut counter = Counter::new(1);

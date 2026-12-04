@@ -192,6 +192,13 @@ const SK_MASK: u8 = 2;
 const SK_ADDR: u8 = 3; // `compress_loop`: an element's address through the counter
 
 /// The peeling's scratch, reused from body to body.
+pub(package) struct VecEvent {
+    pub(package) loc: Loc,
+    pub(package) lanes: u32,
+    pub(package) copies: u32,
+    pub(package) kind: str<'static>,
+}
+
 pub(package) struct LoopOpt {
     owner: Vector<u32>, // per instruction, its block
     powner: Vector<u32>, // per block parameter, its block
@@ -388,12 +395,14 @@ pub(package) struct LoopOpt {
     vsz: u32,
     vlanes: u32,
     vone: bool, // the plan runs scalar copies (a lane per copy)
-    // `SC_VEC_REPORT=1` (a debugging aid): why the last plan failed (`no`), and per loop `run` left
+    // `SC_VEC_REPORT=1` / `--opt-report`: why the last plan failed (`no`), and per loop `run` left
     // scalar, its header's location (later transforms renumber the instructions) and that reason.
-    report: bool,
+    pub(package) report: bool,
     why: str<'static>,
     why_op: u8,
     pub(package) rejected: Vector<(Loc, String)>,
+    pub(package) vectorized: Vector<VecEvent>,
+    pub(package) bce_versioned: Vector<Loc>,
     // Per refusal, whether its loop took a transform that makes copies of it (interleaving, unrolling,
     // jamming): a later round's reason, about a copy, does not replace it.
     rkept: Vector<bool>,
@@ -824,6 +833,9 @@ extend LoopOpt {
             // them rather than a vector loop that tests them each step.
             if size <= bu.version && self.checks(b, ptr, h, p, u) && self.gchecks <= bu.version_checks {
                 if self.close(b, h, dpre, dpost) {
+                    if self.report {
+                        self.bce_versioned.push(b.lines[b.locs[b.blocks[h as usize].start as usize] as usize]);
+                    }
                     self.gclip = self.ginv.len() == 0 && self.clip_ok(b, h, u, dpre, dpost);
                     self.gu = u;
                     self.version(b, h, p, VNONE);
@@ -831,15 +843,32 @@ extend LoopOpt {
                 }
                 continue;
             }
+            let hloc = if self.report {
+                b.lines[b.locs[b.blocks[h as usize].start as usize] as usize]
+            } else {
+                Loc {}
+            };
             if bu.vector != 0 && vec >= VBYTES && self.count_lanes(b, ptr, h, p, u) {
+                if self.report {
+                    self.unreject(hloc);
+                    self.vectorized.push(VecEvent { loc: hloc, lanes: self.vlanes, copies: 1, kind: "count_lanes" });
+                }
                 nt += 1;
                 continue;
             }
             if bu.vector != 0 && vec >= VBYTES && self.aligned_scan(b, h, p, u, ptr, dpre, dpost) {
+                if self.report {
+                    self.unreject(hloc);
+                    self.vectorized.push(VecEvent { loc: hloc, lanes: self.vlanes, copies: 1, kind: "aligned_scan" });
+                }
                 nt += 1;
                 continue;
             }
             if bu.vector != 0 && vec >= VBYTES && self.compress_loop(b, h, p, u, ptr) {
+                if self.report {
+                    self.unreject(hloc);
+                    self.vectorized.push(VecEvent { loc: hloc, lanes: self.vlanes, copies: 1, kind: "compress" });
+                }
                 nt += 1;
                 continue;
             }
@@ -2690,6 +2719,8 @@ extend LoopOpt {
     pub(package) fn reset_refusals(self: &mut Self) {
         self.rejected.truncate(0);
         self.rkept.truncate(0);
+        self.vectorized.truncate(0);
+        self.bce_versioned.truncate(0);
     }
 
     // The index of the refusal of the loop whose header is at `l` in `rejected`, NONE when none.
@@ -6180,7 +6211,11 @@ extend LoopOpt {
         let hb = b.blocks[h as usize];
         // A loop an earlier round refused (`report`) vectorizes now.
         if self.report && !self.vone {
-            self.unreject(b.lines[b.locs[hb.start as usize] as usize]);
+            let vl = b.lines[b.locs[hb.start as usize] as usize];
+            self.unreject(vl);
+            if (hb.flags & BLOCK_EPI) == 0 {
+                self.vectorized.push(VecEvent { loc: vl, lanes: self.vlanes, copies: nv, kind: "loop" });
+            }
         }
         // The flags the new blocks take: no `BLOCK_EPI`, which only `h` keeps.
         let hf = hb.flags & ~BLOCK_EPI;

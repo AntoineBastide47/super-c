@@ -3,7 +3,7 @@
 `src/ir/interp.spc` is the Core IR interpreter, the only evaluator (the AST-based one
 was deleted). It serves typechecker folds (array lengths, const args, static_assert,
 `const`/`static mut` initializers, the constant-trap scan), `const`/`static` emission,
-`type_info` rendering, the `fx` scanner (const-fn eligibility, always-panics), and lint probes.
+`Reflect::type_info` rendering, the `fx` scanner (const-fn eligibility, always-panics), and lint probes.
 A scalar read from or written to a place takes the place's checked type (`place_typed`): the literal
 stored by `let e: i64 = 0` is an `i64` in its slot, so a pointer view of the slot (`&mut e` as a
 `*mut i64` argument) passes the slot type check (`scalar_view`).
@@ -105,7 +105,7 @@ owner's `check_item` (`tc_attr_exprs`); a failure, a refusal included, is an err
 argument, and the value goes to `Ast.attr_vals` (`Ast::attr_value`). The layout service reads
 `@align` from there: before the owner's check it answers not-ok and caches nothing
 (`Svc.pending`). An explicit enum discriminant must fold there too; `Interp::discr` is the one discriminant rule the
-lowering, the emitted C enum, constant evaluation, static data and `type_info` share, for
+lowering, the emitted C enum, constant evaluation, static data and `Reflect::type_info` share, for
 payload enums as for bare ones. The checker rejects a duplicate value or one outside the
 i32 range in a non-extern enum. A discriminant read has type i32 when a tag of the enum is
 negative, else u32; the emitter sign-extends switch cases on an i32 discriminant. In

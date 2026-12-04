@@ -87,7 +87,7 @@ fn field_binder_over_a_type_without_fields_has_no_copies(b: &mut h::ExitBatch) {
         "fields over u32, a pointer and an array",
         M"(fn count<T>(v: &T) i32 {
     let mut n: i32 = 0;
-    inline for f in fields(v) {
+    inline for f in Reflect::fields(v) {
         n += f.size as i32;
     }
     return n;
@@ -113,7 +113,7 @@ fn tuple_field_binder_names_each_element(b: &mut h::ExitBatch) {
     // .., std/reflect.spc).
     b.add(
         "each element is bound under its position's name",
-        "fn main() i32 {\n    let t = (10, true, 'x');\n    let mut s = String::new();\n    inline for f in fields(&t) { s.push_str(f.name); }\n    return if s.as_str() == \"_0_1_2\" { 0 } else { 1 };\n}\n",
+        "fn main() i32 {\n    let t = (10, true, 'x');\n    let mut s = String::new();\n    inline for f in Reflect::fields(&t) { s.push_str(f.name); }\n    return if s.as_str() == \"_0_1_2\" { 0 } else { 1 };\n}\n",
         0,
     );
 }
@@ -449,7 +449,7 @@ fn reflection_bound_of_a_default_reaches_its_conformances() {
 }
 fn sum_fields<T>(v: &T) i32 {
     let mut n: i32 = 0;
-    inline for f in fields(v) {
+    inline for f in Reflect::fields(v) {
         n += one(&f.value);
     }
     return n;

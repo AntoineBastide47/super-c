@@ -133,7 +133,7 @@ fn addr<T>(r: &T) usize {
 fn show<T>(name: str, v: &T) bool {
     let mut ok = true;
     let mut s = format("{} {}", name, sizeof(T));
-    inline for f in fields(v) {
+    inline for f in Reflect::fields(v) {
         let real = addr(&f.value) - addr(v);
         s.push_str(format(" {}={}", f.name, f.offset).as_str());
         // A zero-sized field has no storage, so no address to compare.
@@ -146,9 +146,9 @@ fn show<T>(name: str, v: &T) bool {
 // Each payload member's offset from the enum's start.
 fn show_en(e: &En) {
     let mut s = format("En {}", sizeof(En));
-    inline for v in variants(e) {
+    inline for v in Reflect::variants(e) {
         if v.is_active {
-            inline for p in payloads(v) {
+            inline for p in Reflect::payloads(v) {
                 s.push_str(format(" {}={}", p.name, addr(&p.value) - addr(e)).as_str());
             }
         }

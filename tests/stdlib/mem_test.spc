@@ -133,7 +133,7 @@ fn layout_array_checks_overflow() {
 
 @test
 fn layout_followed_by_reproduces_the_c_struct_layout() {
-    let info = type_info::<Mixed>();
+    let info = Reflect::type_info::<Mixed>();
     let (l1, ob) = layout::Layout::new::<u8>().followed_by(layout::Layout::new::<u32>()).unwrap();
     let (l2, oc) = l1.followed_by(layout::Layout::new::<u16>()).unwrap();
     let (l3, od) = l2.followed_by(layout::Layout::new::<u64>()).unwrap();

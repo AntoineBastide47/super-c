@@ -455,6 +455,8 @@ const fn context<'a>(m: &mf::Manifest, req: &'a Request) bsys::BuildCtx<'a> {
         target_features: "",
         simd_width: 0,
         simd_dispatch: "",
+        sysroot: "",
+        opt_report: "",
     };
 }
 

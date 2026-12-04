@@ -136,7 +136,7 @@ hold no invariant at zero, each field's type still checked), as std's `str`, `St
 `Map` and `Set` do ("asserting 'Zeroable' requires 'unsafe extend'"). Else it is "missing field 'f': an
 omitted field is zero-filled, and zero is not a valid value of its type here" (a `&T`, `Box`, `fn`
 field, ...). A union literal sets one member.
-`unsafe zeroed::<T>()` is the all-zero value of any type. The address of a zero-sized field
+`unsafe Reflect::zeroed::<T>()` is the all-zero value of any type. The address of a zero-sized field
 (`&s.tail` of a `[T; 0]` field) is its offset inside `s`; the address of any other zero-sized value
 is a shared sentinel.
 
@@ -197,6 +197,6 @@ Payload-less enums lower to C `enum`s; payload-bearing ones to tagged unions who
 one byte when the enum has at most 256 variants and no explicit discriminant, and the
 4-byte C enum otherwise. A niche enum has no tag: see Enums in `references/types.md`. A payload-less variant of either kind may take an explicit
 discriminant (`enum P { A(i32), B = 9, C }`: tags 0, 9, 10); the stored tag, matches,
-`type_info` and the derived `Ord` (discriminant first, then payloads) use it. Discriminants
+`Reflect::type_info` and the derived `Ord` (discriminant first, then payloads) use it. Discriminants
 of one enum must differ and fit i32; an `extern` enum is exempt. Only a payload-less
 enum casts to an integer.

@@ -2124,6 +2124,8 @@ OPTIONS:
     --transpiler=CMD       build/release: run CMD (words, no shell) as the transpile step
     --emit-c               build/release: write the program's C (its units in `__units`, the flags of
                            their compile and link in `__cflags` and `__ldflags`) and nothing more
+    --opt-report[=PATH]    build/release: write JSONL optimization report (vectorization, inlining,
+                           bounds checks) to PATH (default or `-`: stderr); does not change bytes
     --lib                  build only the [lib] target
     --link=NAME            bindgen: library the generated bindings link against
     --header=SPELLING      bindgen: how the generated module spells the #include
@@ -2199,6 +2201,9 @@ pub(package) fn run(argv: Vector<str>, tools: Option<LintTools>) i32 {
     let mut out_bin = ""; // set by the `build` subcommand (via -o, or defaulted)
     let mut proj_dir = ""; // `build <dir>`, `release <dir>`: the project of that directory
     let mut out_abs = String::new(); // a relative -o of `build <dir>`, from the caller's directory
+    let mut opt_report = ""; // build/release: --opt-report[=PATH] (`"-"`: stderr)
+    let mut opt_report_abs = String::new();
+    let opt_report_env = stdlib::get_env("SC_OPT_REPORT").unwrap_or(String::new());
     let mut bg_link = ""; // bindgen: --link=NAME, the library the bindings need on the link line
     let mut bg_header = ""; // bindgen: --header=SPELLING, how the emitted module #includes it
     let mut bg_incs = Vector::<String>::new(); // bindgen: -I search paths
@@ -2306,6 +2311,10 @@ pub(package) fn run(argv: Vector<str>, tools: Option<LintTools>) i32 {
                     transpiler = arg[13..];
                 } else if arg == "--emit-c" {
                     emit_c = true;
+                } else if arg == "--opt-report" {
+                    opt_report = "-";
+                } else if arg.starts_with("--opt-report=") && arg.len() > 13 {
+                    opt_report = arg[13..];
                 } else if arg.starts_with("--") || file.len() != 0 {
                     co.reject(arg);
                 } else {
@@ -2592,6 +2601,15 @@ pub(package) fn run(argv: Vector<str>, tools: Option<LintTools>) i32 {
         );
         return 1;
     }
+    if opt_report.len() == 0 && (mode == Mode::MODE_BUILD || mode == Mode::MODE_RELEASE) && opt_report_env.len() != 0 {
+        opt_report = opt_report_env.as_str();
+    }
+    if opt_report.len() != 0 && opt_report != "-" && !path::is_absolute(opt_report) {
+        opt_report_abs = canon_cwd();
+        opt_report_abs.push_byte(b'/');
+        opt_report_abs.push_str(opt_report);
+        opt_report = opt_report_abs.as_str();
+    }
     // `build <dir>` and `release <dir>`: the project of that directory, as from inside it; a relative -o
     // still names a path from here.
     if proj_dir.len() != 0 {
@@ -2761,6 +2779,8 @@ pub(package) fn run(argv: Vector<str>, tools: Option<LintTools>) i32 {
                     target_features: co.target_features.as_str(),
                     simd_width: co.simd_width,
                     simd_dispatch: co.simd_dispatch.as_str(),
+                    sysroot: "",
+                    opt_report: "",
                 };
                 return bsys::manifest_tools(&tm, &argv, &tcx);
             }
@@ -2823,6 +2843,7 @@ pub(package) fn run(argv: Vector<str>, tools: Option<LintTools>) i32 {
             simd_width: co.simd_width,
             simd_dispatch: co.simd_dispatch.as_str(),
             sysroot: bo.sysroot,
+            opt_report: opt_report,
         };
         return bsys::manifest_emit(&man, bo.profile, file, emit_sub, &cx, emit_id, emit_c);
     }
@@ -2887,6 +2908,7 @@ pub(package) fn run(argv: Vector<str>, tools: Option<LintTools>) i32 {
                 simd_width: co.simd_width,
                 simd_dispatch: co.simd_dispatch.as_str(),
                 sysroot: bo.sysroot,
+                opt_report: opt_report,
             };
             if bo.out_dir.len() != 0 {
                 man.out_dir = String::from_str(bo.out_dir);
@@ -2934,28 +2956,30 @@ pub(package) fn run(argv: Vector<str>, tools: Option<LintTools>) i32 {
         eprintln("error: --bin, --lib and --transpiler need build.toml; '{}' builds alone", file);
         return 1;
     }
-    let rc = script::run_script(
-        file,
-        &std_dir,
-        co.ce_steps,
-        co.ce_mem,
-        &topts,
-        out_bin,
-        co.target,
-        co.arch,
-        cf::close(feats),
-        co.simd_width,
-        &co.simd_dispatch,
-        co.bootstrap_tags,
-        co.lint,
-        jobs,
-        bo.out_dir,
-        bo.sysroot,
-        bo.profile,
-        co.opt,
-        co.cg_on,
-        co.cg_off,
-        null,
-    );
+    let so = script::ScriptOpts {
+        path: file,
+        std_dir: std_dir.as_str(),
+        ce_steps: co.ce_steps,
+        ce_mem: co.ce_mem,
+        topts: &topts,
+        out_bin: out_bin,
+        target: co.target,
+        arch: co.arch,
+        features: cf::close(feats),
+        simd_width: co.simd_width,
+        simd_dispatch: co.simd_dispatch.as_str(),
+        bootstrap_tags: co.bootstrap_tags,
+        lint: co.lint,
+        jobs: jobs,
+        out_dir: bo.out_dir,
+        sysroot: bo.sysroot,
+        profile: bo.profile,
+        opt: co.opt,
+        cg_on: co.cg_on,
+        cg_off: co.cg_off,
+        lir_out: null,
+        opt_report: opt_report,
+    };
+    let rc = script::run_script(&so);
     return rc;
 }

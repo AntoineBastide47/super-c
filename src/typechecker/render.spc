@@ -785,7 +785,11 @@ fn render_ty_base(pkg: *const loader::Package, a: *const Ast, cur_src: str, elid
             // (a `variants` or `payloads` loop's) a payload.
             let pa = rt_ast(pkg, a, ty.module);
             let it = unsafe (*pa).ext(ty.as_data.proj.binder).for_stmt.iterable;
-            let cs = unsafe (*pa).at_const(unsafe (*pa).at_const(it).as_data.call.callee).as_data.name.text;
+            let mut cl = unsafe (*pa).at_const(it).as_data.call.callee;
+            if unsafe (*pa).at_const(cl).kind == NodeKind::NODE_MEMBER {
+                cl = unsafe (*pa).at_const(cl).as_data.member.member;
+            }
+            let cs = unsafe (*pa).at_const(cl).as_data.name.text;
             let cn = rt_src(pkg, a, cur_src, ty.module).slice(cs.start as usize, cs.end as usize);
             out.push_str(pick(cn == "variants" || cn == "payloads", "payload of ", "field of "));
             render_ty(pkg, a, cur_src, elide, ty.as_data.proj.owner, out);

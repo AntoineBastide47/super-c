@@ -6454,6 +6454,8 @@ extend Gen {
         self.spill_around_call(&keep, back);
         self.ckeep = keep;
         self.cr.lock |= self.llock | to_mask;
+        let lk0 = self.cr.lock;
+        let tm0 = self.cr.tmps;
         let mut paired = false;
         for k in 0..np {
             if paired {
@@ -6501,6 +6503,10 @@ extend Gen {
                 self.ref_arg(v, agg, r);
                 self.mem(a::M_X, false, r, a::SP, loc.off);
             }
+            // Stack-arg temporaries are dead once stored; release them so calls with many stack
+            // arguments do not exhaust XALLOC before `call_result`.
+            self.cr.lock = lk0;
+            self.cr.tmps = tm0;
         }
         gc::call_reg_moves(self, i, t, tpl.len(), true, rmov, rres, resmv, 8, NOREG, &late, &crefmv);
         self.clate = late;

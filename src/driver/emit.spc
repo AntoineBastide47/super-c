@@ -51,6 +51,7 @@ import lir::run as lrun;
 import lir::inline as il;
 import lir::loops as lu;
 import lir::hold as lhold;
+import utils::opt_report as optr;
 import target::native as nat;
 import codegen::place as cpl;
 import bindgen::bindgen as bg;
@@ -4859,7 +4860,8 @@ pub(package) fn cemit_package(
     }
     let predp = (&pred) as *const Set<u64>;
     // The per-TU cache reads the bodies' blocks (`tuc::Shapes`); a test build keeps no cache.
-    let tuc_root = if testing {
+    // An `--opt-report` build skips replay so every module reports its BCE and optimizer decisions.
+    let tuc_root = if testing || p.opt_rep != null {
         String::new()
     } else {
         p.gen_root.clone()
@@ -6516,6 +6518,9 @@ fn lir_stage(p: &mut loader::Package, o: &mut CemitOut) {
             &sealed,
             lopt::Config { inline: inline_budget(p.opt, p.cg), loops: loop_budgets(p, p.opt, p.cg), jobs: p.jobs },
         );
+        if p.opt_rep != null {
+            r.set_opt_report(p.opt_rep);
+        }
         // The earlier build's results of the jobs that read the same (`lir::ocache`).
         if tuc.on {
             r.use_cache(&tuc.opt, ch::splitmix(nat_base(p) ^ compiler_id()));
@@ -8650,6 +8655,8 @@ struct DropCtx {
 
 extend DropCtx {
     fn new(p: *const loader::Package) DropCtx {
+        let mut bce = bce::Bce::new();
+        bce.rep = unsafe (&*p).opt_rep;
         return DropCtx {
             ow: bfx::Owner::new(p),
             forest: bmp::MoveForest::empty(),
@@ -8659,7 +8666,7 @@ extend DropCtx {
             el: ird::ElabCtx::empty(),
             inl: inl::InlineCtx::new((unsafe (&*p).inl_store) as *const inl::InlineStore),
             lir_inlines: unsafe (&*p).native && unsafe (&*p).lir_opt,
-            bce: bce::Bce::new(),
+            bce: bce,
             core_ir: stdlib::getenv("SC_CORE_IR") != null,
             bce_stats: stdlib::getenv("SC_BCE_STATS") != null,
             validate: stdlib::getenv("SC_BC_VALIDATE") != null,
@@ -17764,9 +17771,23 @@ pub(package) fn run_package(
     if !ext::run_stage(ext::STAGE_BEFORE_EMISSION, p, null) {
         return 1;
     }
+    let orep = if p.opt_report.len() != 0 {
+        optr::Report::on()
+    } else {
+        optr::Report::off()
+    };
+    p.opt_rep = if orep.on {
+        &orep
+    } else {
+        null
+    };
     cemit_package(p, testing, &plan, live.as_ptr(), target, &mut co, &mut irkeep);
     syntax_done(p, testing, &wms, &mut co);
     lir_stage(p, &mut co);
+    p.opt_rep = null;
+    if p.ok && orep.on && !orep.write(&p.opt_report) {
+        p.ok = false;
+    }
     // The emission frontier restarted the pool; release it again before any test-runner fork.
     if p.jobs != 1 {
         prt::shutdown();

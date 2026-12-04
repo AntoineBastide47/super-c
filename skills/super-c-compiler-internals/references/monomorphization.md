@@ -109,7 +109,7 @@ Full monomorphization is the only generic backend.
   two symbols. Every unifier binds a const parameter from an array length too (`[f32; N]`
   against `[f32; 4]`). The instance graph reaches the generic conformances a bound call
   (`note_iface_call`: `blanks`, `conf_bind`, `gunify`) and a `dyn` erasure (`note_dyn`, `WalkCache.dyns`) demand, so their length faults are
-  located errors at the interface call (`iface_demand_site`). `type_info::<T>().methods` appends
+  located errors at the interface call (`iface_demand_site`). `Reflect::type_info::<T>().methods` appends
   the methods of each generic conformance whose bounds `T` satisfies (`rt_blanket_confs`,
   `rt_satisfies`: conformances, `Copy`/`Send`/`Sync` structurally, `Free` through ownership facts).
 - **Emit order:** `Package::emit_order`: if module `a` re-homes a concrete instance of

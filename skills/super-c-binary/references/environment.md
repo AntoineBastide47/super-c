@@ -46,6 +46,7 @@
 | `SC_SIMD_SCALAR` | `1`: disable `@simd_impl` entries and keep scalar lane loops |
 | `SC_SIMD_TRACE` | Report vector operations lacking a single native `@simd_impl` entry |
 | `SC_VEC_REPORT` | `1`: report loops the LIR vectorizer left scalar and why |
+| `SC_OPT_REPORT` | Path (or `-` for stderr): fallback for `--opt-report[=PATH]` JSONL optimization report |
 | `SC_LIR` | `1` or comma-separated module list: lower to LIR and fail on verifier errors (`check.sh` sets `1`) |
 | `SC_LIR_OPT` | `1`/`0`: force LIR optimizer on/off (default: on when `opt-level > 0`) |
 | `SC_LIR_INLINE` | `0`: disable LIR inlining |

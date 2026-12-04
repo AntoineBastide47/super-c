@@ -148,7 +148,7 @@ fn verify_dylib(libdir: str) {
     assert_eq(api_ver(), apierr::API_VERSION);
     let tbl_sym = (unsafe lib.symbol("superc_api_table")).unwrap();
     let api_tbl = unsafe ((tbl_sym as usize) as fn(u32, *mut abi::TableV1, usize) i32);
-    let mut t = unsafe zeroed::<abi::TableV1>();
+    let mut t = unsafe Reflect::zeroed::<abi::TableV1>();
     assert_eq(api_tbl(99, &mut t, sizeof(abi::TableV1)), apierr::Code::VersionMismatch as i32 + 1);
     assert_eq(api_tbl(abi::TABLE_V1, &mut t, sizeof(abi::TableV1)), 0);
     assert_eq(t.version, abi::TABLE_V1);
@@ -289,7 +289,7 @@ fn the_exported_functions_follow_their_contract() {
     let bad_fmt = "fn ;";
     assert_eq(abi::format_text(bad_fmt.ptr(), bad_fmt.len(), &mut r), c_status(apierr::Code::ParseFailed));
     assert_eq(abi::api_version(), apierr::API_VERSION);
-    let mut t = unsafe zeroed::<abi::TableV1>();
+    let mut t = unsafe Reflect::zeroed::<abi::TableV1>();
     assert_eq(abi::api_table(2, &mut t, sizeof(abi::TableV1)), c_status(apierr::Code::VersionMismatch));
     assert_eq(abi::api_table(abi::TABLE_V1, &mut t, sizeof(abi::TableV1)), 0);
     assert_eq(t.api_version(), apierr::API_VERSION);

@@ -30,6 +30,9 @@ Inspect individual `.spc` files for pass-level details and constants.
 | `hold.spc` | Per-TU cached held records (facts, inlinable optimized bodies, free data) so replayed units optimize identically to cold builds |
 | `ocache.spc` | Cross-build optimizer result cache (`.opt_cache/pack`, `index`), dependency tracking via `Reads`, verified by `SC_OPT_CACHE_VERIFY=1` |
 
+Optimization reporting (`--opt-report[=PATH]` / `SC_OPT_REPORT`) collects vectorization, inlining,
+and bounds-check outcomes into `src/utils/opt_report.spc` (sorted JSONL, zero change to compiled bytes).
+
 ## Pipeline and Backend Switch
 
 - `cbe::backends_of` assigns `BK_C` and/or `BK_LIR` per module (`BK_LIR` for every module in a native build, or modules named by `SC_LIR`).

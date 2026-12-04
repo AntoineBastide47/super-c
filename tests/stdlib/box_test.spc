@@ -26,20 +26,20 @@ struct BoxPair {
 }
 
 fn seed_zeroed<T>() T {
-    return unsafe zeroed::<T>();
+    return unsafe Reflect::zeroed::<T>();
 }
 
 @test
 fn zeroed_cannot_build_a_box() {
     h::expect_err_msg(
         "a concrete zeroed Box",
-        "fn main() i32 { let z = unsafe zeroed::<Box<i32>>(); return 0; }\n",
-        "'zeroed' cannot build a value that holds a Box",
+        "fn main() i32 { let z = unsafe Reflect::zeroed::<Box<i32>>(); return 0; }\n",
+        "'Reflect::zeroed' cannot build a value that holds a Box",
     );
     h::expect_err_msg(
         "a struct that holds a Box",
-        "struct S { pub n: i32, pub b: Option<Box<i32>> }\nfn main() i32 { let z = unsafe zeroed::<S>(); return z.n; }\n",
-        "'zeroed' cannot build a value that holds a Box",
+        "struct S { pub n: i32, pub b: Option<Box<i32>> }\nfn main() i32 { let z = unsafe Reflect::zeroed::<S>(); return z.n; }\n",
+        "'Reflect::zeroed' cannot build a value that holds a Box",
     );
     h::expect_err_msg(
         "an omitted Box field",

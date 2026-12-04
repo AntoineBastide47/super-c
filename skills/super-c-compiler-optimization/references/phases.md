@@ -71,8 +71,10 @@ super-c release
 objdump -d build/super-c | grep -A 100 '<function_name>'
 ```
 
-- Run with `SC_VEC_REPORT=1` to see why the LIR vectorizer left a hot loop scalar; write
-  explicit `std::simd` only when the vectorizer cannot take a proven hot loop.
+- Build with `--opt-report[=PATH]` (JSONL for vectorization, inlining, and bounds checks without
+  changing compiled bytes) or `SC_VEC_REPORT=1` to see why hot loops stayed scalar, calls did not
+  inline, or bounds checks stayed; write explicit `std::simd` only when the vectorizer cannot take
+  a proven hot loop.
 - Check for redundant loads across aliased pointers (cache in a local), unnecessary 32/64-bit
   extensions, register spills, and cold error-formatting blocks inside hot loops.
 

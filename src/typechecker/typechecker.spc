@@ -15703,11 +15703,89 @@ extend<'a> TypeChecker<'a> {
         return false;
     }
 
+    // True when `d` is the prelude `Reflect` namespace struct (`std::core::Reflect`).
+    fn tc_is_reflect_type(self: &Self, d: DefId) bool {
+        if d.node == NODE_NONE || d.module as usize >= self.pkg_count() {
+            return false;
+        }
+        if !unsafe (*self.package).modules[d.module as usize].prelude {
+            return false;
+        }
+        let da = self.mod_ast(d.module);
+        if unsafe (*da).at_const(d.node).kind != NodeKind::NODE_STRUCT {
+            return false;
+        }
+        let nm = unsafe (*da).at_const(unsafe (*da).ext_name(d.node)).as_data.name.text;
+        return span_is(self.mod_src(d.module), nm, "Reflect");
+    }
+
+    // Returns the reflection intrinsic kind for `c` (0 = none, 1 = type_info, 2 = zeroed,
+    // 3 = fields, 4 = variants, 5 = payloads) and sets `*bare` (true for legacy bare name).
+    fn tc_reflect_callee(self: &Self, a: *const Ast, c: NodeId, bare: &mut bool) u8 {
+        *bare = false;
+        let nd = unsafe (*a).at_const(c);
+        let mut sp = Span { start: 0, end: 0 };
+        let mut is_bare = false;
+        if nd.kind == NodeKind::NODE_MEMBER && unsafe nd.as_data.member.path && unsafe (*a).resolution_def(c).node == NODE_NONE {
+            let ob = nd.as_data.member.object;
+            let mem = nd.as_data.member.member;
+            if unsafe (*a).valid(ob) && unsafe (*a).at_const(mem).kind == NodeKind::NODE_IDENTIFIER && self.tc_is_reflect_type(
+                unsafe (*a).resolution_def(ob),
+            ) {
+                sp = unsafe (*a).at_const(mem).as_data.name.text;
+            } else {
+                return 0;
+            }
+        } else if nd.kind == NodeKind::NODE_IDENTIFIER && unsafe (*a).resolution_def(c).node == NODE_NONE && unsafe (*a).resolution(
+            c,
+        ) == NODE_NONE {
+            sp = nd.as_data.name.text;
+            is_bare = true;
+        } else {
+            return 0;
+        }
+        let s = self.source.slice(sp.start as usize, sp.end as usize);
+        let k: u8 = if s == "type_info" {
+            1
+        } else if s == "zeroed" {
+            2
+        } else if s == "fields" {
+            3
+        } else if s == "variants" {
+            4
+        } else if s == "payloads" {
+            5
+        } else {
+            0
+        };
+        if k != 0 {
+            *bare = is_bare;
+        }
+        return k;
+    }
+
+    // Reject bare reflection intrinsic names outside `std/`, `ffi/`, and `std_internals` packages
+    // (including vendored `superc` for SDK/tools): `src/`, `std/`, and `ffi/` keep bare names only
+    // until a release supporting `Reflect::` cuts.
+    fn tc_check_reflect_bare(self: &mut Self, name: str, sp: Span) bool {
+        let pk = unsafe &*self.package;
+        let mp = pk.modules[self.cur_module() as usize].pkg;
+        if mp == loader::PKG_STD || mp == loader::PKG_FFI || self.tc_in_std() || mp == loader::PKG_PROJECT && pk.std_internals || mp >= loader::PKG_VENDOR && (mp - loader::PKG_VENDOR) as usize < pk.vendor_std.len() && pk.vendor_std[(mp - loader::PKG_VENDOR) as usize] {
+            return true;
+        }
+        self.errors.emit_span(dc::CANNOT_FIND, sp, format("use 'Reflect::{}' instead of bare '{}'", name, name));
+        return false;
+    }
+
     // The kind of reflection loop `binder` of module `m` is: 0 `fields`, 1 `variants`, 2 `payloads`.
     fn tc_binder_mode(self: &Self, m: ModuleId, binder: NodeId) u8 {
         let a = self.mod_ast(m);
         let it = unsafe (*a).ext(binder).for_stmt.iterable;
-        let nm = unsafe (*a).at_const(unsafe (*a).at_const(it).as_data.call.callee).as_data.name.text;
+        let mut cl = unsafe (*a).at_const(it).as_data.call.callee;
+        if unsafe (*a).at_const(cl).kind == NodeKind::NODE_MEMBER {
+            cl = unsafe (*a).at_const(cl).as_data.member.member;
+        }
+        let nm = unsafe (*a).at_const(cl).as_data.name.text;
         if span_is(self.mod_src(m), nm, "variants") {
             return 1;
         }
@@ -26411,6 +26489,108 @@ extend TypeChecker {
                 }
             }
         }
+        // Intercept `Reflect::type_info::<T>()`, `Reflect::zeroed::<T>()`, and invalid `Reflect::*`
+        // calls BEFORE `check_member` sees the unresolved intrinsic name on `struct Reflect`.
+        {
+            let mut rbare = false;
+            let mut rkind: u8 = 0;
+            let mut r_has_targs = false;
+            let mut r_targs = NodeList { start: 0, len: 0 };
+            if pck == NodeKind::NODE_GENERIC_SPECIALIZATION {
+                let spx = unsafe (*a).at_const(callee_id).as_data.specialization;
+                rkind = self.tc_reflect_callee(a, spx.expression, &mut rbare);
+                r_has_targs = true;
+                r_targs = spx.types;
+            } else if pck == NodeKind::NODE_MEMBER && unsafe (*a).at_const(callee_id).as_data.member.path {
+                rkind = self.tc_reflect_callee(a, callee_id, &mut rbare);
+            }
+            if rkind != 0 && !rbare {
+                let sp2 = unsafe (*a).at_const(id).span;
+                let args2 = unsafe (*a).at_const(id).as_data.call.args;
+                if rkind >= 3 {
+                    self.errors.emit_span(
+                        dc::FIELDS_V_VARIANTS_E_ONLY_VALID,
+                        sp2,
+                        format(
+                            "Reflect::fields(&v)/Reflect::variants(&e) are only valid as the iterable of an 'inline for'",
+                        ),
+                    );
+                    return TYPE_NONE;
+                }
+                if !r_has_targs || r_targs.len != 1 || args2.len != 0 {
+                    let rn = if rkind == 1 {
+                        "type_info"
+                    } else {
+                        "zeroed"
+                    };
+                    self.errors.emit_span(
+                        dc::TAKES_EXACTLY_ONE_TYPE_ARGUMENT,
+                        sp2,
+                        format("Reflect::{} takes exactly one type argument and no values", rn),
+                    );
+                    return TYPE_NONE;
+                }
+                if rkind == 2 {
+                    if self.tc_needs_unsafe() {
+                        self.errors.emit_span(
+                            dc::ZEROED_REQUIRES_UNSAFE_CONTEXT_ALL_ZERO,
+                            sp2,
+                            format(
+                                "'Reflect::zeroed' requires an unsafe context (all-zero bytes are not a valid value of every type)",
+                            ),
+                        );
+                    }
+                    let tt = self.resolve_type(unsafe (*a).list(r_targs)[0]);
+                    if untyped(tt) {
+                        return TYPE_NONE;
+                    }
+                    if self.tc_holds_box(tt, false, 0) {
+                        self.errors.emit_span(
+                            dc::ZEROED_BOX_HAS_NO_ZERO_VALUE,
+                            sp2,
+                            format("'Reflect::zeroed' cannot build a value that holds a Box: a Box is never null"),
+                        );
+                    }
+                    unsafe (*self.cur_ast()).set_type_args(id, &tt, 1);
+                    unsafe (*self.cur_ast()).set_type(id, tt);
+                    return tt;
+                }
+                if rkind == 1 {
+                    let tt = self.resolve_type(unsafe (*a).list(r_targs)[0]);
+                    if untyped(tt) {
+                        return TYPE_NONE;
+                    }
+                    if self.type_at(tt).kind == TypeKind::TYPE_OPAQUE {
+                        let y = *self.type_at(tt);
+                        if self.tc_attr(y.module, y.as_data.decl, AttrKind::ATTR_C_VALUE) != null || self.tc_attr(
+                            y.module,
+                            y.as_data.decl,
+                            AttrKind::ATTR_LAYOUT,
+                        ) != null {
+                            self.errors.emit_span(
+                                dc::TYPE_INFO_CANNOT_DESCRIBE_OPAQUE_TYPE_MEMBERS,
+                                sp2,
+                                format("Reflect::type_info cannot describe an opaque type: its members are C's"),
+                            );
+                        }
+                        return TYPE_NONE;
+                    }
+                    let th = unsafe (*self.package).prelude_lookup("TypeInfo", true);
+                    if th.node == NODE_NONE {
+                        self.errors.emit_span(
+                            dc::TYPE_INFO_REQUIRES_STD_PRELUDE,
+                            sp2,
+                            format("Reflect::type_info requires the std prelude"),
+                        );
+                        return TYPE_NONE;
+                    }
+                    unsafe (*self.cur_ast()).set_type_args(id, &tt, 1);
+                    let rt3 = self.named_type_of(th.mid, th.node);
+                    unsafe (*self.cur_ast()).set_type(id, rt3);
+                    return rt3;
+                }
+            }
+        }
         // The arguments overload selection already checked (`InferenceContext.args_pre`).
         let mut pre: u8 = 0;
         if pck == NodeKind::NODE_MEMBER && unsafe (*a).at_const(callee_id).as_data.member.path {
@@ -26481,18 +26661,28 @@ extend TypeChecker {
         // fields(&v)/variants(&e) anywhere but as an `inline for` iterable (never reaches here).
         if pck == NodeKind::NODE_IDENTIFIER && unsafe (*a).resolution_def(callee_id).node == NODE_NONE && unsafe (*a).resolution(
             callee_id,
-        ) == NODE_NONE && (span_is(self.source, unsafe (*a).at_const(callee_id).as_data.name.text, "fields") || span_is(
-            self.source,
-            unsafe (*a).at_const(callee_id).as_data.name.text,
-            "variants",
-        ) || span_is(self.source, unsafe (*a).at_const(callee_id).as_data.name.text, "payloads")) {
-            let fsp2 = unsafe (*a).at_const(id).span;
-            self.errors.emit_span(
-                dc::FIELDS_V_VARIANTS_E_ONLY_VALID,
-                fsp2,
-                format("fields(&v)/variants(&e) are only valid as the iterable of an 'inline for'"),
-            );
-            return TYPE_NONE;
+        ) == NODE_NONE {
+            let fsp_txt = unsafe (*a).at_const(callee_id).as_data.name.text;
+            let fnm = if span_is(self.source, fsp_txt, "fields") {
+                "fields"
+            } else if span_is(self.source, fsp_txt, "variants") {
+                "variants"
+            } else if span_is(self.source, fsp_txt, "payloads") {
+                "payloads"
+            } else {
+                ""
+            };
+            if fnm.len() != 0 {
+                let fsp2 = unsafe (*a).at_const(id).span;
+                if self.tc_check_reflect_bare(fnm, fsp2) {
+                    self.errors.emit_span(
+                        dc::FIELDS_V_VARIANTS_E_ONLY_VALID,
+                        fsp2,
+                        format("fields(&v)/variants(&e) are only valid as the iterable of an 'inline for'"),
+                    );
+                }
+                return TYPE_NONE;
+            }
         }
         // Assert builtins.
         if pck == NodeKind::NODE_IDENTIFIER {
@@ -26592,6 +26782,9 @@ extend TypeChecker {
             // zeroed::<T>(): compiler intrinsic; an all-zero-bytes T, the `unsafe` seed the
             // reflection constructors (reflect_default / reflect_clone) then fill field by field.
             if intr == "zeroed" {
+                if !self.tc_check_reflect_bare("zeroed", sp2) {
+                    return TYPE_NONE;
+                }
                 if self.tc_needs_unsafe() {
                     self.errors.emit_span(
                         dc::ZEROED_REQUIRES_UNSAFE_CONTEXT_ALL_ZERO,
@@ -26620,6 +26813,9 @@ extend TypeChecker {
             // type_info::<T>(): compiler intrinsic; a TypeInfo descriptor of T, folded at compile
             // time (const-eval builds the object graph; codegen emits static data at runtime uses).
             if intr == "type_info" {
+                if !self.tc_check_reflect_bare("type_info", sp2) {
+                    return TYPE_NONE;
+                }
                 let tt = self.resolve_type(unsafe (*a).list(tp_args)[0]);
                 if untyped(tt) {
                     return TYPE_NONE;
@@ -29559,7 +29755,10 @@ extend TypeChecker {
             if blid != NODE_NONE && unsafe (*a).at_const(blid).kind == NodeKind::NODE_INLINE_FOR {
                 let vit = unsafe (*a).ext(blid).for_stmt.iterable;
                 if unsafe (*a).at_const(vit).kind == NodeKind::NODE_CALL {
-                    let vcl = unsafe (*a).at_const(vit).as_data.call.callee;
+                    let mut vcl = unsafe (*a).at_const(vit).as_data.call.callee;
+                    if unsafe (*a).at_const(vcl).kind == NodeKind::NODE_MEMBER {
+                        vcl = unsafe (*a).at_const(vcl).as_data.member.member;
+                    }
                     vmode = unsafe (*a).at_const(vcl).kind == NodeKind::NODE_IDENTIFIER && span_is(
                         self.source,
                         unsafe (*a).at_const(vcl).as_data.name.text,
@@ -35612,7 +35811,10 @@ extend TypeChecker {
         if unsafe (*a).at_const(it).kind != NodeKind::NODE_CALL {
             return 1;
         }
-        let cl = unsafe (*a).at_const(it).as_data.call.callee;
+        let mut cl = unsafe (*a).at_const(it).as_data.call.callee;
+        if unsafe (*a).at_const(cl).kind == NodeKind::NODE_MEMBER {
+            cl = unsafe (*a).at_const(cl).as_data.member.member;
+        }
         let args = unsafe (*a).at_const(it).as_data.call.args;
         if unsafe (*a).at_const(cl).kind == NodeKind::NODE_IDENTIFIER && span_is(
             self.source,
@@ -35665,17 +35867,29 @@ extend TypeChecker {
         // once; enumeration and the emitter's per-copy state make it each field's type in turn.
         if unsafe (*a).at_const(id).kind == NodeKind::NODE_INLINE_FOR && unsafe (*a).at_const(iter).kind == NodeKind::NODE_CALL {
             let fcallee = unsafe (*a).at_const(iter).as_data.call.callee;
-            if unsafe (*a).at_const(fcallee).kind == NodeKind::NODE_IDENTIFIER && unsafe (*a).resolution_def(fcallee).node == NODE_NONE && unsafe (*a).resolution(
-                fcallee,
-            ) == NODE_NONE && (span_is(self.source, unsafe (*a).at_const(fcallee).as_data.name.text, "fields") || span_is(
-                self.source,
-                unsafe (*a).at_const(fcallee).as_data.name.text,
-                "variants",
-            ) || span_is(self.source, unsafe (*a).at_const(fcallee).as_data.name.text, "payloads")) {
-                let is_vars = span_is(self.source, unsafe (*a).at_const(fcallee).as_data.name.text, "variants");
-                let is_pay = span_is(self.source, unsafe (*a).at_const(fcallee).as_data.name.text, "payloads");
-                let fargs = unsafe (*a).at_const(iter).as_data.call.args;
+            let mut rbare = false;
+            let rkind = self.tc_reflect_callee(a, fcallee, &mut rbare);
+            if rkind >= 3 {
                 let fsp = unsafe (*a).at_const(iter).span;
+                if rbare {
+                    let rn = if rkind == 3 {
+                        "fields"
+                    } else if rkind == 4 {
+                        "variants"
+                    } else {
+                        "payloads"
+                    };
+                    if !self.tc_check_reflect_bare(rn, fsp) {
+                        if le >= 0 {
+                            self.tc_loop_pop(le, unsafe (*self.cur_ast()).at_const(id).span);
+                        }
+                        self.loop_depth = self.loop_depth - 1;
+                        return;
+                    }
+                }
+                let is_vars = rkind == 4;
+                let is_pay = rkind == 5;
+                let fargs = unsafe (*a).at_const(iter).as_data.call.args;
                 let mut owner = TYPE_NONE;
                 let mut pq = TypeQualifier::TYPE_QUAL_NONE as u8;
                 if is_pay {

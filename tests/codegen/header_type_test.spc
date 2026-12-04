@@ -125,7 +125,7 @@ fn header_type_emits_layout_checks() {
 // an opaque type's `@layout` enter the computed layout.
 @test
 fn header_type_check_per_field_kind() {
-    let src = "extern \"C\" \"lib.h\" {\n    struct tm { pub tm_sec: i32 }\n    @layout(16, 8)\n    type blob;\n    struct rec {\n        pub flag: bool,\n        pub c: char,\n        pub n: u16,\n        pub w: usize,\n        pub f: f32,\n        pub d: f64,\n        pub p: *const char,\n        pub cb: fn(i32) i32,\n        pub name: [[u8; 4]; 2],\n        pub t: tm,\n        pub b: blob,\n    }\n    union u { pub i: i32, pub f: f32 }\n    @packed\n    struct pk { pub tag: u8, pub v: i32 }\n    @align(16)\n    struct al { pub v: i32 }\n}\nfn main() i32 {\n    let r = unsafe zeroed::<rec>();\n    let v = unsafe zeroed::<u>();\n    let k = unsafe zeroed::<pk>();\n    let a = unsafe zeroed::<al>();\n    return r.n as i32 + unsafe v.i + k.v + a.v;\n}\n";
+    let src = "extern \"C\" \"lib.h\" {\n    struct tm { pub tm_sec: i32 }\n    @layout(16, 8)\n    type blob;\n    struct rec {\n        pub flag: bool,\n        pub c: char,\n        pub n: u16,\n        pub w: usize,\n        pub f: f32,\n        pub d: f64,\n        pub p: *const char,\n        pub cb: fn(i32) i32,\n        pub name: [[u8; 4]; 2],\n        pub t: tm,\n        pub b: blob,\n    }\n    union u { pub i: i32, pub f: f32 }\n    @packed\n    struct pk { pub tag: u8, pub v: i32 }\n    @align(16)\n    struct al { pub v: i32 }\n}\nfn main() i32 {\n    let r = unsafe Reflect::zeroed::<rec>();\n    let v = unsafe Reflect::zeroed::<u>();\n    let k = unsafe Reflect::zeroed::<pk>();\n    let a = unsafe Reflect::zeroed::<al>();\n    return r.n as i32 + unsafe v.i + k.v + a.v;\n}\n";
     let c = h::compile_c(src);
     assert(c.ok(), "the program compiles");
     assert(c.code_has("sizeof(((struct tm *)0)->tm_sec) == 4"), "an integer field");
@@ -205,7 +205,7 @@ fn header_type_check_per_field_kind() {
 // declares converts its argument through `void *`: the header may name another pointer type there.
 @test
 fn header_type_flexible_member_and_void_parameter() {
-    let src = "extern \"C\" \"lib.h\" {\n    struct ent { pub ino: u64, pub kind: u8, pub name: [char; 0] }\n    fn fill(out: *mut void) i32;\n}\nfn main() i32 {\n    let e = unsafe zeroed::<ent>();\n    let mut code: u32 = 0;\n    return unsafe fill(&mut code) + e.kind as i32;\n}\n";
+    let src = "extern \"C\" \"lib.h\" {\n    struct ent { pub ino: u64, pub kind: u8, pub name: [char; 0] }\n    fn fill(out: *mut void) i32;\n}\nfn main() i32 {\n    let e = unsafe Reflect::zeroed::<ent>();\n    let mut code: u32 = 0;\n    return unsafe fill(&mut code) + e.kind as i32;\n}\n";
     let c = h::compile_c(src);
     assert(c.ok(), "the program compiles");
     assert(!c.code_has("sizeof(((struct ent *)0)->name) =="), "no extent check on a flexible member");
@@ -232,7 +232,7 @@ fn header_type_values_through_c(b: &mut h::ExitBatch) {
 fn header_type_layout_at_compile_time(b: &mut h::ExitBatch) {
     let mut src = String::from_str(DIV);
     src.push_str(
-        "const N: usize = sizeof(div_t);\nstatic_assert(N == 8 && alignof(div_t) == 4, \"div_t\");\nconst Z: usize = type_info::<div_t>().size;\nstruct W { pub d: div_t, pub k: u8 }\nfn main() i32 {\n    let b = [0u8; sizeof(div_t)];\n    let c: [u8; sizeof([div_t; 2])] = unsafe zeroed::<[u8; 16]>();\n    if sizeof(b) != 8 || sizeof(c) != 16 || Z != 8 || sizeof(W) != 12 { return 1; }\n    let d = unsafe div(7, 2);\n    let two: [div_t; 2] = [d, d];\n    return (sizeof(two) != 16) as i32;\n}\n",
+        "const N: usize = sizeof(div_t);\nstatic_assert(N == 8 && alignof(div_t) == 4, \"div_t\");\nconst Z: usize = Reflect::type_info::<div_t>().size;\nstruct W { pub d: div_t, pub k: u8 }\nfn main() i32 {\n    let b = [0u8; sizeof(div_t)];\n    let c: [u8; sizeof([div_t; 2])] = unsafe Reflect::zeroed::<[u8; 16]>();\n    if sizeof(b) != 8 || sizeof(c) != 16 || Z != 8 || sizeof(W) != 12 { return 1; }\n    let d = unsafe div(7, 2);\n    let two: [div_t; 2] = [d, d];\n    return (sizeof(two) != 16) as i32;\n}\n",
     );
     b.add("sizeof, alignof and reflection of a header struct are compile-time values", &src, 0);
 }
@@ -240,7 +240,7 @@ fn header_type_layout_at_compile_time(b: &mut h::ExitBatch) {
 fn header_type_value_uses(b: &mut h::ExitBatch) {
     let mut src = String::from_str(DIV);
     src.push_str(
-        "fn id<T>(x: T) T { return x; }\nstruct W { pub t: div_t, pub k: i32 }\nfn main() i32 {\n    let a = div_t { rem: 7 };\n    let mut b = a;\n    b.rem = 8;\n    if a.rem != 7 || a.quot != 0 { return 1; }\n    let arr: [div_t; 3] = [a, b, id(a)];\n    let s: []div_t = arr;\n    if s[1].rem != 8 || s.len() != 3 { return 2; }\n    let mut v = Vector::<div_t>::new();\n    for i in 0..s.len() { v.push(s[i]); }\n    if v.len() != 3 || v.at(2).rem != 7 { return 3; }\n    let o = Option::<div_t>::Some(b);\n    let m = switch o { Some(x) => x.rem, None => 0 };\n    if m != 8 { return 4; }\n    let w = W { t: b, k: 4 };\n    if w.t.rem + w.k != 12 { return 5; }\n    let z = unsafe zeroed::<div_t>();\n    if z.quot != 0 || z.rem != 0 { return 6; }\n    let hz = W { k: 1 };\n    if hz.t.rem != 0 { return 7; }\n    return 0;\n}\n",
+        "fn id<T>(x: T) T { return x; }\nstruct W { pub t: div_t, pub k: i32 }\nfn main() i32 {\n    let a = div_t { rem: 7 };\n    let mut b = a;\n    b.rem = 8;\n    if a.rem != 7 || a.quot != 0 { return 1; }\n    let arr: [div_t; 3] = [a, b, id(a)];\n    let s: []div_t = arr;\n    if s[1].rem != 8 || s.len() != 3 { return 2; }\n    let mut v = Vector::<div_t>::new();\n    for i in 0..s.len() { v.push(s[i]); }\n    if v.len() != 3 || v.at(2).rem != 7 { return 3; }\n    let o = Option::<div_t>::Some(b);\n    let m = switch o { Some(x) => x.rem, None => 0 };\n    if m != 8 { return 4; }\n    let w = W { t: b, k: 4 };\n    if w.t.rem + w.k != 12 { return 5; }\n    let z = unsafe Reflect::zeroed::<div_t>();\n    if z.quot != 0 || z.rem != 0 { return 6; }\n    let hz = W { k: 1 };\n    if hz.t.rem != 0 { return 7; }\n    return 0;\n}\n",
     );
     b.add("copies, arrays, slices, vectors, options, generics and holders of a header struct", &src, 0);
 }
@@ -348,7 +348,7 @@ fn header_type_declaration_errors() {
     );
     h::expect_err_msg(
         "unknown field read",
-        "extern \"C\" \"lib.h\" {\n    struct rec { pub a: i32 }\n}\nfn main() i32 {\n    let t = unsafe zeroed::<rec>();\n    return t.b;\n}\n",
+        "extern \"C\" \"lib.h\" {\n    struct rec { pub a: i32 }\n}\nfn main() i32 {\n    let t = unsafe Reflect::zeroed::<rec>();\n    return t.b;\n}\n",
         "no field or method 'b' on 'rec'",
     );
     h::expect_err_msg(
@@ -422,7 +422,7 @@ fn header_type_declaration_errors() {
 // two fields out of the header's order, a missing member, a float for an integer, a wrong constant, and a
 // wrong opaque layout. The native build checks them against the header; the emitted C's compile checks
 // them too.
-const WRONG_DECLS: str = "extern \"C\" \"time.h\" {\n    struct tm { pub tm_sec: *mut void }\n}\nextern \"C\" \"stdlib.h\" {\n    @import(\"div_t\")\n    struct div_t { pub rem: i32, pub quot: i32 }\n    @import(\"ldiv_t\")\n    struct ldiv_t { pub quot: i64 }\n    @import(\"lldiv_t\")\n    struct lldiv_t { pub quot: f64, pub rem: i64 }\n    const EXIT_FAILURE: i32 = 2;\n}\nextern \"C\" \"wchar.h\" {\n    @layout(2, 2)\n    type mbstate_t;\n}\nfn main() i32 {\n    let t = unsafe zeroed::<tm>();\n    let d = unsafe zeroed::<div_t>();\n    let l = unsafe zeroed::<ldiv_t>();\n    let q = unsafe zeroed::<lldiv_t>();\n    let s = unsafe zeroed::<mbstate_t>();\n    let ss = s;\n    return d.rem + l.quot as i32 + q.quot as i32 + (t.tm_sec == null) as i32 + EXIT_FAILURE + sizeof(mbstate_t) as i32;\n}\n";
+const WRONG_DECLS: str = "extern \"C\" \"time.h\" {\n    struct tm { pub tm_sec: *mut void }\n}\nextern \"C\" \"stdlib.h\" {\n    @import(\"div_t\")\n    struct div_t { pub rem: i32, pub quot: i32 }\n    @import(\"ldiv_t\")\n    struct ldiv_t { pub quot: i64 }\n    @import(\"lldiv_t\")\n    struct lldiv_t { pub quot: f64, pub rem: i64 }\n    const EXIT_FAILURE: i32 = 2;\n}\nextern \"C\" \"wchar.h\" {\n    @layout(2, 2)\n    type mbstate_t;\n}\nfn main() i32 {\n    let t = unsafe Reflect::zeroed::<tm>();\n    let d = unsafe Reflect::zeroed::<div_t>();\n    let l = unsafe Reflect::zeroed::<ldiv_t>();\n    let q = unsafe Reflect::zeroed::<lldiv_t>();\n    let s = unsafe Reflect::zeroed::<mbstate_t>();\n    let ss = s;\n    return d.rem + l.quot as i32 + q.quot as i32 + (t.tm_sec == null) as i32 + EXIT_FAILURE + sizeof(mbstate_t) as i32;\n}\n";
 
 @test
 fn header_type_wrong_declaration_fails_the_build() {
@@ -870,7 +870,7 @@ fn header_type_reads_stat_of_a_file() {
         );
     }
     let mut src = String::from_str(STAT);
-    src.push_str("\nfn main() i32 {\n    let mut s = unsafe zeroed::<stat>();\n    if unsafe stat(\"");
+    src.push_str("\nfn main() i32 {\n    let mut s = unsafe Reflect::zeroed::<stat>();\n    if unsafe stat(\"");
     src.push_string(&path);
     src.push_str(
         "/data.bin\".ptr() as *const char, &mut s) != 0 {\n        return 1;\n    }\n    let mode: u32 = s.st_mode;\n    if (mode & 0o170000) != 0o100000 {\n        return 2;\n    }\n    if s.st_size != 5 {\n        return 3;\n    }\n    return 0;\n}\n",
@@ -903,7 +903,7 @@ fn header_type_local_header_round_trip() {
     );
     p.mkfile(
         "main.spc",
-        "extern \"C\" \"lib.h\" {\n    @import(\"lib_anon\")\n    struct lib_anon { pub id: i32 }\n    @import(\"lib_u\")\n    union lib_u { pub i: i32, pub f: f32 }\n    @import(\"lib_blob\")\n    @layout(32, 8)\n    type lib_blob;\n    @packed\n    struct lib_pk { pub tag: char, pub v: i32 }\n    @align(16)\n    struct lib_al { pub v: i32 }\n    struct lib_rec {\n        pub flag: bool,\n        pub name: [char; 8],\n        pub port: u16,\n        pub big: i64,\n        pub ratio: f64,\n        pub label: *const char,\n        pub cb: fn(i32) i32,\n        pub anon: lib_anon,\n        pub u: lib_u,\n        pub hidden: i32,\n        pub blob: lib_blob,\n        pub pk: lib_pk,\n        pub al: lib_al,\n        pub next: *mut lib_rec,\n    }\n    fn lib_fill(r: *mut lib_rec) i32;\n}\n\nfn twice(x: i32) i32 {\n    return x * 2;\n}\n\nfn main() i32 {\n    let mut r = unsafe zeroed::<lib_rec>();\n    r.cb = twice;\n    let n = unsafe lib_fill(&mut r);\n    let me = &mut r as *mut lib_rec;\n    if !r.flag || r.name[0] as u8 != b'h' || r.name[2] as u8 != 0 {\n        return 1;\n    }\n    if r.port != 8080 || r.big != -5000000000 || r.ratio != 0.25 {\n        return 2;\n    }\n    if r.anon.id != 42 || unsafe r.u.i != 7 || r.next != me || n != 99 || r.hidden != 99 {\n        return 3;\n    }\n    if (r.cb)(21) != 42 || (unsafe *r.label) as u8 != b'l' {\n        return 4;\n    }\n    if r.pk.tag as u8 != b'k' || r.pk.v != 0x01020304 || r.al.v != 5 || alignof(lib_al) != 16 {\n        return 5;\n    }\n    return 0;\n}\n",
+        "extern \"C\" \"lib.h\" {\n    @import(\"lib_anon\")\n    struct lib_anon { pub id: i32 }\n    @import(\"lib_u\")\n    union lib_u { pub i: i32, pub f: f32 }\n    @import(\"lib_blob\")\n    @layout(32, 8)\n    type lib_blob;\n    @packed\n    struct lib_pk { pub tag: char, pub v: i32 }\n    @align(16)\n    struct lib_al { pub v: i32 }\n    struct lib_rec {\n        pub flag: bool,\n        pub name: [char; 8],\n        pub port: u16,\n        pub big: i64,\n        pub ratio: f64,\n        pub label: *const char,\n        pub cb: fn(i32) i32,\n        pub anon: lib_anon,\n        pub u: lib_u,\n        pub hidden: i32,\n        pub blob: lib_blob,\n        pub pk: lib_pk,\n        pub al: lib_al,\n        pub next: *mut lib_rec,\n    }\n    fn lib_fill(r: *mut lib_rec) i32;\n}\n\nfn twice(x: i32) i32 {\n    return x * 2;\n}\n\nfn main() i32 {\n    let mut r = unsafe Reflect::zeroed::<lib_rec>();\n    r.cb = twice;\n    let n = unsafe lib_fill(&mut r);\n    let me = &mut r as *mut lib_rec;\n    if !r.flag || r.name[0] as u8 != b'h' || r.name[2] as u8 != 0 {\n        return 1;\n    }\n    if r.port != 8080 || r.big != -5000000000 || r.ratio != 0.25 {\n        return 2;\n    }\n    if r.anon.id != 42 || unsafe r.u.i != 7 || r.next != me || n != 99 || r.hidden != 99 {\n        return 3;\n    }\n    if (r.cb)(21) != 42 || (unsafe *r.label) as u8 != b'l' {\n        return 4;\n    }\n    if r.pk.tag as u8 != b'k' || r.pk.v != 0x01020304 || r.al.v != 5 || alignof(lib_al) != 16 {\n        return 5;\n    }\n    return 0;\n}\n",
     );
     let r = p.compile("main.spc");
     if !r.ok() {

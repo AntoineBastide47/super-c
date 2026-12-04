@@ -20,7 +20,7 @@ for deliberate leaks. At a scope exit the defers run (LIFO) before the scope's l
 also locals declared after the `defer` (a `let _ = f()` result is one): a deferred signal
 (`defer wg.done()`) fires before them, so put locals that must drop first in an inner block.
 
-A `Box` is never null, as in Rust. `zeroed` cannot build a value that holds one by value ("'zeroed'
+A `Box` is never null, as in Rust. `Reflect::zeroed` cannot build a value that holds one by value ("'Reflect::zeroed'
 cannot build a value that holds a Box"; in generic code the instance panics), and a struct literal
 cannot omit a field that holds one. An explicit `.free()` (the `Free` destructor) of a value that
 may hold a Box, which includes any type parameter, is an error through a reference outside a

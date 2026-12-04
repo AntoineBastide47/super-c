@@ -16,7 +16,7 @@ import driver_shim as shim;
 // The std enums follow the compiler's tables, name and discriminant: a mismatch fails the build of
 // the test suite.
 const fn features_match() bool {
-    let ti = type_info::<cpu::Feature>();
+    let ti = Reflect::type_info::<cpu::Feature>();
     if ti.variants.len != cf::FEATURE_COUNT {
         return false;
     }
@@ -30,7 +30,7 @@ const fn features_match() bool {
 }
 
 const fn ops_match() bool {
-    let ti = type_info::<simd::Op>();
+    let ti = Reflect::type_info::<simd::Op>();
     if ti.variants.len != ir::OP_COUNT as usize {
         return false;
     }

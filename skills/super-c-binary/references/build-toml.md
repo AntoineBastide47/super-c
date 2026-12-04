@@ -115,6 +115,7 @@ build-level) -> `--target-feature=L` (`+name`/`-name`) -> implication closure.
 | `--transpiler=CMD` | External transpile command for manifest `build`/`release` ([commands.md](commands.md)) |
 | `--target=T`, `--arch=A`, `--sysroot=DIR` | Cross target (`windows`/`macos`/`linux`/`ios`/`android`/`wasm`), arch (`x86_64`/`aarch64`/`wasm32`), C sysroot |
 | `--emit-c` | Write C tree (`__units`, `__cflags`, `__ldflags`) and skip native compile/link |
+| `--opt-report[=PATH]` | Write deterministic JSONL optimization report (vectorize, inline, bounds checks) to `PATH` (default/`-`: stderr); compiled bytes stay unchanged |
 | `--target-feature=L`, `--target-cpu=L` | CPU feature list / x86_64 level |
 | `--simd-width=256\|512`, `--simd-dispatch=L\|off` | AVX-512 width / runtime vector+scalar dispatch levels |
 | `--bootstrap-tags` | Accept unknown attributes, std `@intrinsic`s, and `build.toml` keys (older compiler building newer source) |

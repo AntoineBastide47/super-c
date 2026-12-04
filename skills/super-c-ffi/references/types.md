@@ -26,7 +26,7 @@ inspect real target layouts with `clang -Xclang -fdump-record-layouts`).
   scalars, raw/fn pointers, header types, `@layout` types, or arrays (length 0 = flexible array
   member). Gate platform-specific layouts with `@platform`/`@arch`.
 - **Usage:** `Copy`, known `sizeof`/`alignof` at compile time, supports `@packed`/`@align(N)`,
-  designated literals, `unsafe zeroed::<T>()`, arrays, generics; cannot implement `Free`.
+  designated literals, `unsafe Reflect::zeroed::<T>()`, arrays, generics; cannot implement `Free`.
 
 ## Field Order
 

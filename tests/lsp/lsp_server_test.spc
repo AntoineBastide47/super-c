@@ -61,7 +61,7 @@ fn keyword_hover_covers_lexer_inventory() {
     }
     assert(feat::keyword_hover("interface", 0).is_some(), "interface");
     assert(feat::keyword_hover("static_assert", 0).is_some(), "static_assert");
-    let inl = "inline for f in fields(v) {}";
+    let inl = "inline for f in Reflect::fields(v) {}";
     let hi = feat::keyword_hover(inl, 0).unwrap();
     assert(hi.as_str().contains("inline for"), "inline in inline for");
     let hf = feat::keyword_hover(inl, 7).unwrap();

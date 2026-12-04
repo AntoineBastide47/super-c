@@ -21,6 +21,7 @@ import ir::layout as lay;
 import module::loader as loader;
 import stdlib;
 import std::spec::arith as arith;
+import utils::opt_report as optr;
 
 // Retained-check reasons (report order).
 pub(package) const BR_UNKNOWN_INDEX: u8 = 0;
@@ -292,6 +293,9 @@ pub(package) struct Bce {
     pub(package) wsized: bool,
     pub(package) lay: lay::Svc, // element sizes, per body (`lay_used`: reset at the next body)
     pub(package) lay_used: bool,
+    pub(package) rep: *const optr::Report, // optional `--opt-report` sink; null when off
+    pub(package) rep_fn: String,
+    pub(package) rep_batch: Vector<optr::Entry>,
 }
 
 // The successor a two-way branch on a bool takes when the bool is `v`, or IR_NONE for another shape
@@ -464,7 +468,74 @@ extend Bce {
             ivm_strict: Vector::<bool>::with_capacity(fx::TABLE_MIN),
             cwritten: Vector::<u32>::with_capacity(fx::TABLE_MIN),
             lay: lay::Svc::new(null),
+            rep: null,
         };
+    }
+
+    fn report_check(
+        self: &mut Self,
+        b: &ir::CoreBody,
+        sp: tok::Span,
+        status: u8,
+        kind: str<'static>,
+        reason: str<'static>,
+    ) {
+        if self.rep == null {
+            return;
+        }
+        let pk = unsafe &*self.fx.pkg;
+        let m = b.module as usize;
+        if self.rep_fn.len() == 0 {
+            let om = b.owner.module as usize;
+            if b.owner.node != NODE_NONE && om < pk.modules.len() && pk.modules[om].has_ast {
+                let oa = unsafe &*pk.module_ast_const(b.owner.module);
+                let mp = pk.modules[om].path.as_str();
+                if mp.len() != 0 {
+                    self.rep_fn.push_str(mp);
+                    self.rep_fn.push_str("::");
+                }
+                if oa.valid(b.owner.node) && oa.at_const(b.owner.node).kind == NodeKind::NODE_FUNCTION {
+                    let nn = oa.ext_name(b.owner.node);
+                    if oa.valid(nn) {
+                        let ns = oa.at_const(nn).as_data.name.text;
+                        let osrc = pk.modules[om].source.as_str();
+                        if ns.end as usize <= osrc.len() {
+                            self.rep_fn.push_str(osrc.slice(ns.start as usize, ns.end as usize));
+                        }
+                    }
+                } else {
+                    self.rep_fn.push_str("<closure>");
+                }
+            }
+            if self.rep_fn.len() == 0 {
+                self.rep_fn.push_str("<anon>");
+            }
+        }
+        let file = if m < pk.modules.len() {
+            pk.modules[m].file.as_str()
+        } else {
+            "?"
+        };
+        let (line, col) = if m < pk.lines.len() {
+            optr::span_line_col(&pk.lines[m], sp.start)
+        } else {
+            (0u32, 0u32)
+        };
+        self.rep_batch.push(
+            optr::Entry {
+                pass: optr::PASS_BOUNDS_CHECK,
+                status: status,
+                line: line,
+                col: col,
+                lanes: 0,
+                copies: 0,
+                file: String::from_str(file),
+                function: self.rep_fn.clone(),
+                callee: String::new(),
+                kind: String::from_str(kind),
+                reason: String::from_str(reason),
+            },
+        );
     }
 
     // ---- operand resolution --------------------------------------------------------------------
@@ -3841,9 +3912,15 @@ extend Bce {
                     if proven || rv.c == ir::IN_BOUNDS_GROUP_PROVEN && rv.item.module == ir::CHECK_PROVER {
                         st.removed += 1;
                         b.rvalues[rid].c = ir::IN_BOUNDS_GROUP_PROVEN;
+                        if self.rep != null {
+                            self.report_check(b, stm.span, optr::ST_ELIMINATED, "group", "");
+                        }
                     } else {
                         unsafe {
                             st.reasons[reason as usize] = st.reasons[reason as usize] + 1;
+                        }
+                        if self.rep != null {
+                            self.report_check(b, stm.span, optr::ST_KEPT, "group", optr::bce_reason(reason));
                         }
                     }
                 }
@@ -3880,6 +3957,9 @@ extend Bce {
                 if proven || rv.c == ir::IN_BOUNDS_PROVEN && rv.item.module == ir::CHECK_PROVER {
                     st.removed += 1;
                     b.rvalues[rid].c = ir::IN_BOUNDS_PROVEN;
+                    if self.rep != null {
+                        self.report_check(b, stm.span, optr::ST_ELIMINATED, "element", "");
+                    }
                 } else {
                     let mut grouped: u32 = 0;
                     // A lane check keeps its own trap text: it never joins a group.
@@ -3888,9 +3968,15 @@ extend Bce {
                     }
                     if grouped != 0 {
                         st.coalesced += grouped;
+                        if self.rep != null {
+                            self.report_check(b, stm.span, optr::ST_COALESCED, "element", "");
+                        }
                     } else {
                         unsafe {
                             st.reasons[reason as usize] = st.reasons[reason as usize] + 1;
+                        }
+                        if self.rep != null {
+                            self.report_check(b, stm.span, optr::ST_KEPT, "element", optr::bce_reason(reason));
                         }
                     }
                 }
@@ -3913,9 +3999,15 @@ extend Bce {
                 if proven || rv.c == ir::IN_RANGE_BOUNDS_PROVEN && rv.item.module == ir::CHECK_PROVER {
                     st.ranges_removed += 1;
                     b.rvalues[rid].c = ir::IN_RANGE_BOUNDS_PROVEN;
+                    if self.rep != null {
+                        self.report_check(b, stm.span, optr::ST_ELIMINATED, "range", "");
+                    }
                 } else {
                     unsafe {
                         st.reasons[reason as usize] = st.reasons[reason as usize] + 1;
+                    }
+                    if self.rep != null {
+                        self.report_check(b, stm.span, optr::ST_KEPT, "range", optr::bce_reason(reason));
                     }
                 }
             }
@@ -4273,6 +4365,8 @@ pub(package) fn run(b: &mut ir::CoreBody, pkg: *const loader::Package, z: &mut B
     }
 
     z.begin_body(b, pkg);
+    z.rep_fn.clear();
+    z.rep_batch.truncate(0);
     // the integer facts serve the checks and the panic guards, solved on demand: a body without a
     // length comparison they can use allocates no solver state; a guard against a constant of 2 or
     // more (an inlined `Array::index`) seeds them
@@ -4522,6 +4616,9 @@ pub(package) fn run(b: &mut ir::CoreBody, pkg: *const loader::Package, z: &mut B
             z.in_len.set(tj as usize, (z.in_facts.len() - st0) as u32);
             z.in_set.set(tj as usize, true);
         }
+    }
+    if !check_only && z.rep != null && z.rep_batch.len() != 0 {
+        unsafe (*z.rep).push_batch(&mut z.rep_batch);
     }
     return err;
 }

@@ -271,29 +271,31 @@ pub fn of_program(path: str, std_dir: str) Result<Program, ApiError> {
     let topts = dtest::TestOpts {};
     let os = tgt::host_os();
     let isa = tgt::host_isa();
-    let rc = script::run_script(
-        path,
-        std_dir,
-        0,
-        0,
-        &topts,
-        "",
-        os,
-        isa,
-        cf::close(tgt::baseline(os, isa)),
-        0,
-        "",
-        false,
-        false,
-        1,
-        &out_dir,
-        "",
-        "debug",
-        bman::OPT_NONE,
-        0,
-        0,
-        &mut text,
-    );
+    let so = script::ScriptOpts {
+        path: path,
+        std_dir: std_dir,
+        ce_steps: 0,
+        ce_mem: 0,
+        topts: &topts,
+        out_bin: "",
+        target: os,
+        arch: isa,
+        features: cf::close(tgt::baseline(os, isa)),
+        simd_width: 0,
+        simd_dispatch: "",
+        bootstrap_tags: false,
+        lint: false,
+        jobs: 1,
+        out_dir: out_dir.as_str(),
+        sysroot: "",
+        profile: "debug",
+        opt: bman::OPT_NONE,
+        cg_on: 0,
+        cg_off: 0,
+        lir_out: &mut text,
+        opt_report: "",
+    };
+    let rc = script::run_script(&so);
     let _ = fs::remove_all(&out_dir);
     if rc != 0 || text.len() == 0 {
         return Err(ApiError::at(Code::SemanticFailed, "the program does not compile", path, 0, 0));

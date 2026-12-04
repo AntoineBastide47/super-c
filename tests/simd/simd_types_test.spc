@@ -477,11 +477,11 @@ fn main() i32 {
     if f[0] != 4.0 || f[3] != 1.0 || b[0] != 15 || b[1] != -14 || u[0] != 18446744073709551615 || lanes(b) != 16 {
         return 1;
     }
-    let t = type_info::<f32x4>();
+    let t = Reflect::type_info::<f32x4>();
     if t.name != "Simd" || t.kind != TypeTag::Simd || t.elem != TypeTag::Float || t.len != 4 || t.size != 16 || t.align != 16 {
         return 2;
     }
-    let m = type_info::<mask16>();
+    let m = Reflect::type_info::<mask16>();
     if m.name != "Mask" || m.kind != TypeTag::Mask || m.elem != TypeTag::Bool || m.len != 16 || m.size != 2 || m.align != 2 {
         return 3;
     }

@@ -677,9 +677,9 @@ fn sum_upto<const N: usize>() usize {
 }
 struct Pt { pub x: i32, pub y: u8, }
 fn field_names<T>() usize {
-  let ti = type_info::<T>();
+  let ti = Reflect::type_info::<T>();
   let mut seen: usize = 0;
-  inline for i in 0..type_info::<T>().fields.len {
+  inline for i in 0..Reflect::type_info::<T>().fields.len {
     print("field {}\n", ti.fields.get(i).name);
     seen += 1;
   }
@@ -726,22 +726,22 @@ struct PP { pub x: i32, pub y: i32, }
 fn width<V>(x: &V) usize { let _ = x; return sizeof(V); }
 fn payload_widths<T>(e: &T) usize {
   let mut s: usize = 0;
-  inline for v in variants(e) {
-    if v.is_active { inline for p in payloads(v) { s += width(&p.value); } }
+  inline for v in Reflect::variants(e) {
+    if v.is_active { inline for p in Reflect::payloads(v) { s += width(&p.value); } }
   }
   return s;
 }
 const fn reset<V: Default>(v: &mut V) { *v = V::default(); }
 const fn cmut() i32 {
   let mut p = PP { x: 5, y: 6 };
-  inline for f in fields(&mut p) { if f.index == 1 { reset(&mut f.value); } }
+  inline for f in Reflect::fields(&mut p) { if f.index == 1 { reset(&mut f.value); } }
   return p.x * 10 + p.y;
 }
 static_assert(cmut() == 50, "ctfe mut projection");
 const fn cvars() i64 {
   let s = Shape::Pair(3, 4);
   let mut t: i64 = 0;
-  inline for v in variants(&s) { if v.is_active && v.payload == 2 { t += v.tag as i64 + 100; } }
+  inline for v in Reflect::variants(&s) { if v.is_active && v.payload == 2 { t += v.tag as i64 + 100; } }
   return t;
 }
 static_assert(cvars() == 101, "ctfe variants");
@@ -753,12 +753,12 @@ fn main() i32 {
   if payload_widths(&s2) != 12 { return 2; }
   if payload_widths(&s3) != 13 { return 3; }
   let p2 = PP { x: 3, y: 4 };
-  let ti = type_info::<PP>();
+  let ti = Reflect::type_info::<PP>();
   let mut n: usize = 0;
   inline for i in 0..ti.fields.len { n += 1; }
   if n != 2 { return 4; }
   let mut off1: usize = 99;
-  inline for f in fields(&p2) { if f.index == 1 { off1 = f.offset; } let _ = f.kind; let _ = f.size; }
+  inline for f in Reflect::fields(&p2) { if f.index == 1 { off1 = f.offset; } let _ = f.kind; let _ = f.size; }
   if off1 != 4 { return 5; }
   print("tail ok\n");
   return 0;
@@ -777,7 +777,7 @@ fn main() i32 {
         M"(pub interface Pretty { fn m(self: &Self) i64; }
 extend i32 as Pretty { pub fn m(self: &i32) i64 { return (*self) as i64 + 0; } }
 pub fn render<V: Pretty>(v: &V) i64 { return v.m(); }
-pub fn dump_all<T>(v: &T) i64 { let mut s: i64 = 0; inline for f in fields(v) { s += render(&f.value); } return s; }
+pub fn dump_all<T>(v: &T) i64 { let mut s: i64 = 0; inline for f in Reflect::fields(v) { s += render(&f.value); } return s; }
 )",
     );
     p2.mkfile("hop2.spc", M"(import hop;
@@ -805,7 +805,7 @@ fn reflect_bound_chain_past_sixteen_hops() {
 pub interface Pretty { fn m(self: &Self) i64; }
 extend i32 as Pretty { pub fn m(self: &i32) i64 { return *self; } }
 pub fn render<V: Pretty>(v: &V) i64 { return v.m(); }
-pub fn w18<T>(v: &T, n: i32) i64 { if n > 0 { return m1::w1(v, n - 1); } let mut s: i64 = 0; inline for f in fields(v) { s += render(&f.value); } return s; }
+pub fn w18<T>(v: &T, n: i32) i64 { if n > 0 { return m1::w1(v, n - 1); } let mut s: i64 = 0; inline for f in Reflect::fields(v) { s += render(&f.value); } return s; }
 )",
     );
     for k in 1..18 {
@@ -843,7 +843,7 @@ pub fn w1<T>(v: &T, n: i32) i64 { let _ = v; if n > 0 { let w = W::<T> { a: 1 };
 pub interface Pretty { fn m(self: &Self) i64; }
 extend i32 as Pretty { pub fn m(self: &i32) i64 { return *self; } }
 pub fn render<V: Pretty>(v: &V) i64 { return v.m(); }
-pub fn w2<T>(v: &T, n: i32) i64 { let mut s: i64 = m1::w1(v, n); inline for f in fields(v) { s += render(&f.value); } return s; }
+pub fn w2<T>(v: &T, n: i32) i64 { let mut s: i64 = m1::w1(v, n); inline for f in Reflect::fields(v) { s += render(&f.value); } return s; }
 )",
     );
     p2.mkfile(
@@ -1139,7 +1139,7 @@ On, }
 fn touch<V>(x: &V) usize { let _ = x; return sizeof(V); }
 fn render_all<T>(v: &T) i64 {
   let mut acc: i64 = 0;
-  inline for f in fields(v) {
+  inline for f in Reflect::fields(v) {
     if f.has_meta("render") {
       acc = acc + f.meta_int("max") + f.meta_str("label").len() as i64 + touch(&f.value) as i64;
     }
@@ -1152,7 +1152,7 @@ const fn cfold() i64 {
 }
 static_assert(cfold() == 110, "meta binder reads fold in CTFE");
 const fn cmeta() bool {
-  let ti = type_info::<Player>();
+  let ti = Reflect::type_info::<Player>();
   if !ti.has_meta("entity") { return false; }
   switch ti.fields.get(0).meta("label") {
     Some(m) => { return m.kind == MetaKind::Str && m.s == "Speed"; },
@@ -1166,13 +1166,13 @@ extern "C" {
 fn main() i32 {
   let p = Player { speed: 1, internal: 2, hp: 3 };
   if render_all(&p) != 110 { return 1; }
-  let ti = type_info::<Player>();
+  let ti = Reflect::type_info::<Player>();
   switch ti.fields.get(0).meta("max") {
     Some(m) => { if m.kind != MetaKind::Int || m.i != 100 { return 2; } },
     None => { return 3; },
   }
   if ti.fields.get(1).has_meta("render") { return 4; }
-  let tm = type_info::<Mode>();
+  let tm = Reflect::type_info::<Mode>();
   switch tm.variant("On") {
     Some(v) => { if !v.has_meta("hidden") { return 5; } },
     None => { return 6; },
@@ -1273,36 +1273,36 @@ fn cmpf<V: Ord>(a: &V, b: &V) i32 { return a.cmp(b); }
 fn setc<V: Clone>(dst: &mut V, src: &V) { *dst = src.clone(); }
 fn setd<V: Default>(dst: &mut V) { *dst = V::default(); }
 fn req<T>(a: &T, b: &T) bool {
-  inline for f in fields(a, b) { if !eqf(&f.value, &f.other) { return false; } }
+  inline for f in Reflect::fields(a, b) { if !eqf(&f.value, &f.other) { return false; } }
   return true;
 }
 fn rcmp<T>(a: &T, b: &T) i32 {
-  inline for f in fields(a, b) { let c = cmpf(&f.value, &f.other); if c != 0 { return c; } }
+  inline for f in Reflect::fields(a, b) { let c = cmpf(&f.value, &f.other); if c != 0 { return c; } }
   return 0;
 }
 fn rclone<T>(src: &T) T {
-  let mut out = unsafe zeroed::<T>();
-  inline for f in fields(&mut out, src) { setc(&mut f.value, &f.other); }
+  let mut out = unsafe Reflect::zeroed::<T>();
+  inline for f in Reflect::fields(&mut out, src) { setc(&mut f.value, &f.other); }
   return out;
 }
 fn rdefault<T>() T {
-  let mut out = unsafe zeroed::<T>();
-  inline for f in fields(&mut out) { setd(&mut f.value); }
+  let mut out = unsafe Reflect::zeroed::<T>();
+  inline for f in Reflect::fields(&mut out) { setd(&mut f.value); }
   return out;
 }
 fn veq<T>(a: &T, b: &T) bool {
   let mut r = true;
-  inline for v in variants(a, b) {
+  inline for v in Reflect::variants(a, b) {
     if v.is_active {
       if !v.other_active { r = false; }
-      else { inline for pp in payloads(v) { if !eqf(&pp.value, &pp.other) { r = false; } } }
+      else { inline for pp in Reflect::payloads(v) { if !eqf(&pp.value, &pp.other) { r = false; } } }
     }
   }
   return r;
 }
 fn vtag<T>(e: &T) i32 {
   let mut t: i32 = 0;
-  inline for v in variants(e) { if v.is_active { t = v.tag; } }
+  inline for v in Reflect::variants(e) { if v.is_active { t = v.tag; } }
   return t;
 }
 const fn creq() bool {
@@ -1360,7 +1360,7 @@ extend i32 as Pretty { pub fn pretty(self: &i32) i64 { return (*self) as i64 + 0
 pub fn render<V: Pretty>(v: &V) i64 { return v.pretty(); }
 pub fn dump_all<T>(v: &T) i64 {
   let mut s: i64 = 0;
-  inline for f in fields(v) { s += render(&f.value); }
+  inline for f in Reflect::fields(v) { s += render(&f.value); }
   return s;
 }
 )",
@@ -1373,18 +1373,18 @@ struct A { pub x: i32, pub y: u8, }
 struct B { pub s: i64, pub t: bool, }
 fn zero_into<V>(dst: &mut V) { unsafe cstr::memset(dst as *mut V, 0, sizeof(V)); }
 fn clear_all<T>(v: &mut T) {
-  inline for f in fields(v) { zero_into(&mut f.value); }
+  inline for f in Reflect::fields(v) { zero_into(&mut f.value); }
 }
 fn pairw<U, V>(u: &U, v: &V) usize { let _ = u; let _ = v; return sizeof(U) * 100 + sizeof(V); }
 fn cross<T1, T2>(a: &T1, b: &T2) usize {
   let mut s: usize = 0;
-  inline for f in fields(a) { inline for g in fields(b) { s += pairw(&f.value, &g.value); } }
+  inline for f in Reflect::fields(a) { inline for g in Reflect::fields(b) { s += pairw(&f.value, &g.value); } }
   return s;
 }
 const fn cfields() usize {
   let a = A { x: 1, y: 2 };
   let mut n: usize = 0;
-  inline for f in fields(&a) { n += f.name.len(); }
+  inline for f in Reflect::fields(&a) { n += f.name.len(); }
   return n;
 }
 static_assert(cfields() == 2, "ctfe fields");
@@ -1420,7 +1420,7 @@ struct Mixed { pub p: Inner, pub q: i64, pub r: bool, }
 fn width<V>(v: &V) usize { let _ = v; return sizeof(V); }
 fn dump<T>(v: &T) usize {
   let mut s: usize = 0;
-  inline for f in fields(v) {
+  inline for f in Reflect::fields(v) {
     print("[{}]{}:{} ", f.index, f.name, width(&f.value));
     s += width(&f.value);
   }
@@ -1453,15 +1453,15 @@ fn type_info_reflection() {
         "main.spc",
         M"(struct Point { pub x: i32, pub y: u8, }
 enum Color { Red, Green, Blue = 7, }
-fn kindof<T>() TypeTag { return type_info::<T>().kind; }
-const TI: TypeInfo = type_info::<Point>();
+fn kindof<T>() TypeTag { return Reflect::type_info::<T>().kind; }
+const TI: TypeInfo = Reflect::type_info::<Point>();
 static_assert(TI.size == 8, "point size");
 fn main() i32 {
   if TI.fields.len != 2 { return 1; }
   let f1 = TI.fields.get(1);
   if f1.offset != 4 || f1.size != 1 { return 2; }
   print("{}.{}\n", TI.name, f1.name);
-  let ci = type_info::<Color>();
+  let ci = Reflect::type_info::<Color>();
   if ci.variants.len != 3 || ci.variants.get(2).tag != 7 { return 3; }
   print("{}={}\n", ci.variants.get(2).name, ci.variants.get(2).tag);
   if kindof::<Color>() != TypeTag::Enum { return 4; }
@@ -1473,7 +1473,7 @@ fn main() i32 {
     Some(f) => { if f.kind != TypeTag::Int { return 9; } },
     None => { return 10; },
   }
-  switch type_info::<Shape>().variant("Line") {
+  switch Reflect::type_info::<Shape>().variant("Line") {
     Some(v) => { if v.payload != 2 { return 11; } },
     None => { return 12; },
   }
@@ -1481,7 +1481,7 @@ fn main() i32 {
     Some(v) => { print("tag7={}\n", v.name); },
     None => { return 13; },
   }
-  let ai = type_info::<[u16; 4]>();
+  let ai = Reflect::type_info::<[u16; 4]>();
   if ai.len != 4 || ai.elem != TypeTag::Uint { return 14; }
   return 0;
 }
@@ -11551,10 +11551,10 @@ extend Robot {
   fn helper(self: &Robot, _k: i32, _j: bool) {}
   pub fn make(v: i32) Robot { return Robot { id: v }; }
 }
-const fn nmeth() usize { return type_info::<Robot>().methods.len; }
+const fn nmeth() usize { return Reflect::type_info::<Robot>().methods.len; }
 fn main() i32 {
   static_assert(nmeth() == 3, "extend fns enumerate in CTFE");
-  let ti = type_info::<Robot>();
+  let ti = Reflect::type_info::<Robot>();
   let m = ti.method("ident").unwrap();
   if m.arity != 0 || !m.is_pub || m.ret != TypeTag::Int { return 1; }
   if !m.has_meta("doc") || m.meta("doc").unwrap().s != "primary accessor" { return 2; }
@@ -11562,8 +11562,8 @@ fn main() i32 {
   if h.arity != 2 || h.is_pub || h.ret != TypeTag::Void { return 3; }
   let mk = ti.method("make").unwrap();
   if mk.arity != 1 || mk.ret != TypeTag::Struct { return 4; }
-  if type_info::<i32>().method("fmt").is_none() { return 5; }
-  if type_info::<Vector<i32>>().method("push").is_none() { return 6; }
+  if Reflect::type_info::<i32>().method("fmt").is_none() { return 5; }
+  if Reflect::type_info::<Vector<i32>>().method("push").is_none() { return 6; }
   print("ok\n");
   return 0;
 }
@@ -11572,7 +11572,7 @@ fn main() i32 {
     );
 }
 
-// `zeroed::<T>()` folds recursively (so a derived `Default` folds through it), and `static_assert`
+// `Reflect::zeroed::<T>()` folds recursively (so a derived `Default` folds through it), and `static_assert`
 // runs INSIDE fn bodies: per instantiation for a generic fn, where a violated guard is a
 // compile error naming the offending type argument.
 fn ctfe_zeroed_and_body_asserts(b: &mut h::ExitBatch) {
@@ -11581,7 +11581,7 @@ fn ctfe_zeroed_and_body_asserts(b: &mut h::ExitBatch) {
         M"(struct Inner { pub p: *const u8, pub n: i64, }
 struct P { pub x: i32, pub f: f64, pub inner: Inner, pub ok: bool, }
 const fn cz() bool {
-  let z = unsafe zeroed::<P>();
+  let z = unsafe Reflect::zeroed::<P>();
   return z.x == 0 && z.f == 0.0 && z.inner.n == 0 && z.inner.p == null && !z.ok;
 }
 static_assert(cz(), "zeroed folds recursively");
@@ -11594,7 +11594,7 @@ const fn cd() i32 {
 static_assert(cd() == 0, "derived default folds through zeroed");
 struct S { pub x: i32, }
 fn only_structs<T>(v: &T) usize {
-  static_assert(type_info::<T>().kind == TypeTag::Struct, "only_structs takes a struct");
+  static_assert(Reflect::type_info::<T>().kind == TypeTag::Struct, "only_structs takes a struct");
   let _ = v;
   return sizeof(T);
 }
@@ -11623,7 +11623,7 @@ fn a_violated_instance_guard_rejects_the_build() {
         "main.spc",
         M"(enum E { A, B, }
 fn only_structs<T>(v: &T) usize {
-  static_assert(type_info::<T>().kind == TypeTag::Struct, "only_structs takes a struct");
+  static_assert(Reflect::type_info::<T>().kind == TypeTag::Struct, "only_structs takes a struct");
   let _ = v;
   return sizeof(T);
 }
@@ -11653,7 +11653,7 @@ fn tagless_variants_and_meta_elision() {
 const fn ctag() i32 {
   let c = Color::Green;
   let mut t: i32 = 0;
-  inline for v in variants(&c) {
+  inline for v in Reflect::variants(&c) {
     if v.is_active { t = v.tag; }
   }
   return t;
@@ -11670,9 +11670,9 @@ enum Sh { Dot, Pair(i32, i64), }
 const fn psum() i64 {
   let s = Sh::Pair(3, 4);
   let mut acc: i64 = 0;
-  inline for v in variants(&s) {
+  inline for v in Reflect::variants(&s) {
     if v.is_active {
-      inline for q in payloads(v) { acc = acc + q.value as i64; }
+      inline for q in Reflect::payloads(v) { acc = acc + q.value as i64; }
     }
   }
   return acc;
@@ -11688,7 +11688,7 @@ struct P {
 fn touch<V>(x: &V) usize { let _ = x; return sizeof(V); }
 fn phys<T>(v: &T) i64 {
   let mut acc: i64 = 0;
-  inline for f in fields(v) {
+  inline for f in Reflect::fields(v) {
     if f.meta_str("group") == "physics" { acc = acc + touch(&f.value) as i64; }
     if f.meta_str("group") != "render" { acc = acc + 1; }
   }
@@ -12729,7 +12729,7 @@ static_assert(-7.5 % 2.0 == -1.5 && 7.5 % -2.0 == 1.5, "a float remainder has th
 static_assert(1e20 as i32 == i32::MAX && (0.0 - 1e20) as i64 == i64::MIN, "casts saturate");
 static_assert((0.0 - 1e20) as u32 == 0 && 1e20 as u8 == 255 && (0.0 / 0.0) as i32 == 0, "casts saturate");
 static_assert((1.0 / 0.0) as i16 == 32767 && 3.99 as u8 == 3 && (0.0 - 3.99) as i8 == -3, "casts truncate");
-static_assert(200 as char as i32 == 200 && type_info::<char>().kind == TypeTag::Uint, "char is unsigned");
+static_assert(200 as char as i32 == 200 && Reflect::type_info::<char>().kind == TypeTag::Uint, "char is unsigned");
 
 fn main() i32 {
     let c = unsafe stdlib::atoi(stdlib::getenv("CASE"));
@@ -14186,5 +14186,137 @@ fn main() i32 {
     let text2 = cli::read_text(&path2);
     let (steps2, _) = block_count(&text2, "main__step");
     assert_eq(steps2, 200000);
+    p.free();
+}
+
+// `--opt-report[=PATH]` emits deterministic JSONL covering vectorization (applied + missed with
+// reason), inlining (applied + missed with reason), and bounds checks (eliminated + kept with
+// reason), bypasses emit-stamp reuse, and produces byte-identical binaries to a plain build.
+@test
+fn opt_report_jsonl_and_byte_identity() {
+    let p = cli::proj_new();
+    p.mkfile("build.toml", "bin = \"app\"\nroot = \"src/main.spc\"\n");
+    p.mkfile(
+        "src/main.spc",
+        M"(fn tiny_add(a: i32, b: i32) i32 {
+    return a + b;
+}
+
+@noinline
+fn noinl_fn(x: i32) i32 {
+    return x * 3 + 1;
+}
+
+@noinline
+fn many_args(
+    a0: i64, a1: i64, a2: i64, a3: i64, a4: i64, a5: i64, a6: i64, a7: i64,
+    a8: i64, a9: i64, a10: i64, a11: i64, a12: i64, a13: i64, a14: i64, a15: i64,
+    a16: i64, a17: i64, a18: i64, a19: i64, a20: i64, a21: i64, a22: i64, a23: i64,
+) i64 {
+    return a0 + a1 + a2 + a3 + a4 + a5 + a6 + a7 + a8 + a9 + a10 + a11 + a12 + a13 + a14 + a15 + a16 + a17 + a18 + a19 + a20 + a21 + a22 + a23;
+}
+
+@noinline
+fn sum_vec(a: []i32) i32 {
+    let mut s: i32 = 0;
+    for i in 0..a.len() {
+        s = s + a[i];
+    }
+    return s;
+}
+
+@noinline
+fn dep_loop(a: []mut i32) i32 {
+    let mut s: i32 = 0;
+    for i in 1..a.len() {
+        a[i] = a[i - 1] + 1;
+        s = s + a[i];
+    }
+    return s;
+}
+
+@noinline
+fn dynamic_read(a: []i32, idx: usize) i32 {
+    return a[idx];
+}
+
+fn main() i32 {
+    let mut arr = [1, 2, 3, 4, 5, 6, 7, 8];
+    let x = tiny_add(sum_vec(arr[0..8]), noinl_fn(2));
+    let y = dep_loop(arr[0..8]);
+    let z = dynamic_read(arr[0..8], 3);
+    let m = many_args(1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24);
+    return if m == 300 && x + y + z > 0 { 0 } else { 1 };
+}
+)",
+    );
+    let bin = format("{}/bin", p.dir());
+    let rep1 = format("{}/rep1.jsonl", p.dir());
+    let rep4 = format("{}/rep4.jsonl", p.dir());
+
+    let r0 = p.native_build("-O2", "");
+    assert(r0.ok(), "plain build succeeds");
+    let b0 = cli::read_text(&bin);
+
+    // Re-building immediately with `--opt-report` must bypass `.emit_stamp` and match bytes exactly.
+    let r1 = p.native_build(format("-O2 --jobs=1 --opt-report={}", rep1.as_str()).as_str(), "");
+    assert(r1.ok(), "opt-report jobs=1 build succeeds");
+    let b1 = cli::read_text(&bin);
+    assert_eq(b0.len(), b1.len());
+    assert(b0.as_str() == b1.as_str(), "--opt-report must not change compiled bytes");
+
+    let r4 = p.native_build(format("-O2 --jobs=4 --opt-report={}", rep4.as_str()).as_str(), "");
+    assert(r4.ok(), "opt-report jobs=4 build succeeds");
+    let b4 = cli::read_text(&bin);
+    assert(b0.as_str() == b4.as_str(), "--opt-report --jobs=4 must not change compiled bytes");
+
+    let t1 = cli::read_text(&rep1);
+    let t4 = cli::read_text(&rep4);
+    assert(t1.len() != 0, "opt-report is non-empty");
+    assert(t1.as_str() == t4.as_str(), "--jobs=1 and --jobs=4 opt-reports must be byte-identical");
+
+    // Every line is a JSON object with required keys.
+    let mut lines = t1.as_str().split("\n");
+    loop {
+        let lo = lines.next();
+        if lo.is_none() {
+            break;
+        }
+        let ln = lo.unwrap();
+        if ln.len() == 0 {
+            continue;
+        }
+        assert(ln.starts_with("{\"pass\":") && ln.ends_with("}"), "valid JSONL line");
+    }
+
+    let s = t1.as_str();
+    assert(
+        s.contains("\"pass\":\"vectorize\",\"status\":\"applied\",\"function\":\"sum_vec\""),
+        "vectorized loop reported",
+    );
+    assert(s.contains("\"lanes\":"), "vectorized loop reports lane count");
+    assert(
+        s.contains("\"pass\":\"vectorize\",\"status\":\"missed\",\"function\":\"dep_loop\""),
+        "rejected loop reported",
+    );
+    assert(
+        s.contains("\"pass\":\"inline\",\"status\":\"applied\"") && s.contains("\"callee\":\"tiny_add\""),
+        "inlined call reported",
+    );
+    assert(
+        s.contains("\"pass\":\"inline\",\"status\":\"missed\"") && s.contains("\"reason\":\"noinline\""),
+        "missed noinline call reported",
+    );
+    assert(s.contains("\"pass\":\"bounds_check\",\"status\":\"eliminated\""), "eliminated bounds check reported");
+    assert(
+        s.contains("\"pass\":\"bounds_check\",\"status\":\"kept\",\"function\":\"dynamic_read\"") && s.contains(
+            "\"reason\":\"unknown_index\"",
+        ),
+        "kept bounds check reported with reason",
+    );
+
+    // Verify the compiled binary actually executes cleanly (including 24-arg call).
+    let run = p.run_bin_env("");
+    assert_eq(run.exit, 0);
     p.free();
 }

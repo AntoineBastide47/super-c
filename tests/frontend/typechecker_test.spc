@@ -571,32 +571,32 @@ fn static_assert() {
 fn paired_binders() {
     h::expect_err_msg(
         "'.other' needs a second subject",
-        "struct P { pub x: i32, }\nfn f<T>(a: &T) usize { inline for f in fields(a) { let _ = &f.other; } return 0; }\nfn main() i32 { let p = P { x: 1 }; return f(&p) as i32; }\n",
+        "struct P { pub x: i32, }\nfn f<T>(a: &T) usize { inline for f in Reflect::fields(a) { let _ = &f.other; } return 0; }\nfn main() i32 { let p = P { x: 1 }; return f(&p) as i32; }\n",
         "requires a two-subject loop",
     );
     h::expect_err_msg(
         "the second subject must match the first",
-        "struct P { pub x: i32, }\nstruct Q { pub y: i32, }\nfn main() i32 { let p = P { x: 1 }; let q = Q { y: 2 };\n  inline for f in fields(&p, &q) { let _ = f.index; }\n  return 0; }\n",
+        "struct P { pub x: i32, }\nstruct Q { pub y: i32, }\nfn main() i32 { let p = P { x: 1 }; let q = Q { y: 2 };\n  inline for f in Reflect::fields(&p, &q) { let _ = f.index; }\n  return 0; }\n",
         "second subject must be a reference to the same type",
     );
     h::expect_err_msg(
         "'.other' is a read-only place",
-        "struct P { pub x: i32, }\nfn z<V>(d: &mut V) { let _ = d; }\nfn main() i32 { let mut a = P { x: 1 }; let b = P { x: 2 };\n  inline for f in fields(&mut a, &b) { z(&mut f.other); }\n  return 0; }\n",
+        "struct P { pub x: i32, }\nfn z<V>(d: &mut V) { let _ = d; }\nfn main() i32 { let mut a = P { x: 1 }; let b = P { x: 2 };\n  inline for f in Reflect::fields(&mut a, &b) { z(&mut f.other); }\n  return 0; }\n",
         "cannot take '&mut' of an immutable",
     );
     h::expect_err_msg(
         "zeroed demands an unsafe context",
-        "fn main() i32 { let x = zeroed::<i32>(); return x; }\n",
+        "fn main() i32 { let x = Reflect::zeroed::<i32>(); return x; }\n",
         "requires an unsafe context",
     );
     h::expect_err_msg(
         "zeroed takes a type, not values",
-        "fn main() i32 { let x = unsafe zeroed::<i32>(1); return x; }\n",
+        "fn main() i32 { let x = unsafe Reflect::zeroed::<i32>(1); return x; }\n",
         "exactly one type argument",
     );
     h::expect_ok(
         "a paired loop reads both subjects",
-        "struct P { pub x: i32, }\nfn same<T>(a: &T, b: &T) bool { inline for f in fields(a, b) { let _ = &f.value; let _ = &f.other; } return true; }\nfn main() i32 { let p = P { x: 1 }; let q = P { x: 1 };\n  if same(&p, &q) { return 0; }\n  return 1; }\n",
+        "struct P { pub x: i32, }\nfn same<T>(a: &T, b: &T) bool { inline for f in Reflect::fields(a, b) { let _ = &f.value; let _ = &f.other; } return true; }\nfn main() i32 { let p = P { x: 1 }; let q = P { x: 1 };\n  if same(&p, &q) { return 0; }\n  return 1; }\n",
     );
 }
 
@@ -661,49 +661,49 @@ fn field_wise_defaults_refuse_enums_and_unions() {
 fn fields_projection() {
     h::expect_ok(
         "fields iterates a concrete struct",
-        "struct P { pub x: i32, pub y: u8, }\nfn main() i32 { let p = P { x: 1, y: 2 }; let mut n: usize = 0; inline for f in fields(&p) { n += f.index + 1; } return n as i32 - 3; }\n",
+        "struct P { pub x: i32, pub y: u8, }\nfn main() i32 { let p = P { x: 1, y: 2 }; let mut n: usize = 0; inline for f in Reflect::fields(&p) { n += f.index + 1; } return n as i32 - 3; }\n",
     );
     h::expect_ok(
         "f.value feeds a generic callee per field",
-        "struct P { pub x: i32, pub y: u8, }\nfn w<V>(v: &V) usize { let _ = v; return sizeof(V); }\nfn total<T>(v: &T) usize { let mut s: usize = 0; inline for f in fields(v) { s += w(&f.value); } return s; }\nfn main() i32 { let p = P { x: 1, y: 2 }; return total(&p) as i32 - 5; }\n",
+        "struct P { pub x: i32, pub y: u8, }\nfn w<V>(v: &V) usize { let _ = v; return sizeof(V); }\nfn total<T>(v: &T) usize { let mut s: usize = 0; inline for f in Reflect::fields(v) { s += w(&f.value); } return s; }\nfn main() i32 { let p = P { x: 1, y: 2 }; return total(&p) as i32 - 5; }\n",
     );
     h::expect_err_msg(
         "fields wants a reference",
-        "struct P { pub x: i32, }\nfn main() i32 { let p = P { x: 1 }; inline for f in fields(p) { let _ = f.index; } return 0; }\n",
+        "struct P { pub x: i32, }\nfn main() i32 { let p = P { x: 1 }; inline for f in Reflect::fields(p) { let _ = f.index; } return 0; }\n",
         "borrows its subject",
     );
     h::expect_err_msg(
         "fields outside inline for",
-        "struct P { pub x: i32, }\nfn main() i32 { let p = P { x: 1 }; let _ = fields(&p); return 0; }\n",
+        "struct P { pub x: i32, }\nfn main() i32 { let p = P { x: 1 }; let _ = Reflect::fields(&p); return 0; }\n",
         "only valid as the iterable",
     );
     h::expect_err_msg(
         "the binder has three members",
-        "struct P { pub x: i32, }\nfn main() i32 { let p = P { x: 1 }; inline for f in fields(&p) { let _ = f.bogus; } return 0; }\n",
+        "struct P { pub x: i32, }\nfn main() i32 { let p = P { x: 1 }; inline for f in Reflect::fields(&p) { let _ = f.bogus; } return 0; }\n",
         "nothing else",
     );
     h::expect_ok(
         "a closure that ignores the binder is allowed",
-        "struct P { pub x: i32, }\nfn ap<F: fn() i32>(g: F) i32 { return g(); }\nfn main() i32 { let p = P { x: 1 }; let mut s = 0; inline for f in fields(&p) { s += ap(fn() i32 { return 2; }) + f.index as i32; } return s - 2; }\n",
+        "struct P { pub x: i32, }\nfn ap<F: fn() i32>(g: F) i32 { return g(); }\nfn main() i32 { let p = P { x: 1 }; let mut s = 0; inline for f in Reflect::fields(&p) { s += ap(fn() i32 { return 2; }) + f.index as i32; } return s - 2; }\n",
     );
     h::expect_err_msg(
         "a closure cannot capture the binder",
-        "struct P { pub x: i32, }\nfn main() i32 { let p = P { x: 1 }; inline for f in fields(&p) { let c = fn() usize { return f.index; }; let _ = c; } return 0; }\n",
+        "struct P { pub x: i32, }\nfn main() i32 { let p = P { x: 1 }; inline for f in Reflect::fields(&p) { let c = fn() usize { return f.index; }; let _ = c; } return 0; }\n",
         "cannot capture the field binder",
     );
     h::expect_err_msg(
         "the binder cannot escape bare",
-        "struct P { pub x: i32, }\nfn main() i32 { let p = P { x: 1 }; inline for f in fields(&p) { let g = f; let _ = g; } return 0; }\n",
+        "struct P { pub x: i32, }\nfn main() i32 { let p = P { x: 1 }; inline for f in Reflect::fields(&p) { let g = f; let _ = g; } return 0; }\n",
         "only used through",
     );
     h::expect_err_msg(
         "a concrete owner proves bounds per field",
-        "interface I { fn m(self: &Self) i32; }\nextend i32 as I { pub fn m(self: &i32) i32 { return *self; } }\nstruct B { pub a: i32, pub b: bool, }\nfn r<V: I>(v: &V) i32 { return v.m(); }\nfn main() i32 { let b = B { a: 1, b: true }; let mut s = 0; inline for f in fields(&b) { s += r(&f.value); } return s; }\n",
+        "interface I { fn m(self: &Self) i32; }\nextend i32 as I { pub fn m(self: &i32) i32 { return *self; } }\nstruct B { pub a: i32, pub b: bool, }\nfn r<V: I>(v: &V) i32 { return v.m(); }\nfn main() i32 { let b = B { a: 1, b: true }; let mut s = 0; inline for f in Reflect::fields(&b) { s += r(&f.value); } return s; }\n",
         "does not satisfy bound 'I'",
     );
     h::expect_err_msg(
         "a deferred owner is proven at the binding call site",
-        "interface I { fn m(self: &Self) i32; }\nextend i32 as I { pub fn m(self: &i32) i32 { return *self; } }\nstruct B { pub a: i32, pub b: bool, }\nfn r<V: I>(v: &V) i32 { return v.m(); }\nfn d<T>(v: &T) i32 { let mut s = 0; inline for f in fields(v) { s += r(&f.value); } return s; }\nfn main() i32 { let b = B { a: 1, b: true }; return d(&b); }\n",
+        "interface I { fn m(self: &Self) i32; }\nextend i32 as I { pub fn m(self: &i32) i32 { return *self; } }\nstruct B { pub a: i32, pub b: bool, }\nfn r<V: I>(v: &V) i32 { return v.m(); }\nfn d<T>(v: &T) i32 { let mut s = 0; inline for f in Reflect::fields(v) { s += r(&f.value); } return s; }\nfn main() i32 { let b = B { a: 1, b: true }; return d(&b); }\n",
         "reflection loop requires",
     );
 }
@@ -738,21 +738,41 @@ fn inline_and_parallel_for() {
 fn type_info_intrinsic() {
     h::expect_ok(
         "type_info folds in const context",
-        "struct P { x: i32, y: u8, }\nstatic_assert(type_info::<P>().size == 8);\nstatic_assert(type_info::<P>().fields.len == 2, \"fields\");\nstatic_assert(type_info::<i32>().align == 4);\nstatic_assert(type_info::<[u8; 3]>().len == 3, \"array len\");\nstatic_assert(type_info::<[u8; 3]>().elem == TypeTag::Uint, \"array elem\");\nstatic_assert(type_info::<*const P>().elem == TypeTag::Struct, \"pointee\");\nconst TI: TypeInfo = type_info::<P>();\nstatic_assert(TI.field(\"y\").is_some(), \"field lookup folds\");\nfn main() i32 { return TI.fields.len as i32 - 2; }\n",
+        "struct P { x: i32, y: u8, }\nstatic_assert(Reflect::type_info::<P>().size == 8);\nstatic_assert(Reflect::type_info::<P>().fields.len == 2, \"fields\");\nstatic_assert(Reflect::type_info::<i32>().align == 4);\nstatic_assert(Reflect::type_info::<[u8; 3]>().len == 3, \"array len\");\nstatic_assert(Reflect::type_info::<[u8; 3]>().elem == TypeTag::Uint, \"array elem\");\nstatic_assert(Reflect::type_info::<*const P>().elem == TypeTag::Struct, \"pointee\");\nconst TI: TypeInfo = Reflect::type_info::<P>();\nstatic_assert(TI.field(\"y\").is_some(), \"field lookup folds\");\nfn main() i32 { return TI.fields.len as i32 - 2; }\n",
     );
     h::expect_ok(
         "type_info in a generic body",
-        "fn nm<T>() str<'static> { return type_info::<T>().name; }\nfn main() i32 { return nm::<u8>().len() as i32 - 2; }\n",
+        "fn nm<T>() str<'static> { return Reflect::type_info::<T>().name; }\nfn main() i32 { return nm::<u8>().len() as i32 - 2; }\n",
     );
     h::expect_err_msg(
         "type_info takes exactly one type argument",
-        "fn main() i32 { let _ = type_info::<i32, u8>(); return 0; }\n",
+        "fn main() i32 { let _ = Reflect::type_info::<i32, u8>(); return 0; }\n",
         "exactly one type argument",
     );
     h::expect_err_msg(
         "type_info takes no value arguments",
-        "fn main() i32 { let _ = type_info::<i32>(5); return 0; }\n",
+        "fn main() i32 { let _ = Reflect::type_info::<i32>(5); return 0; }\n",
         "exactly one type argument",
+    );
+    h::expect_err_msg(
+        "bare type_info rejected in user code",
+        "fn main() i32 { let _ = type_info::<i32>(); return 0; }\n",
+        "use 'Reflect::type_info' instead of bare 'type_info'",
+    );
+    h::expect_err_msg(
+        "bare zeroed rejected in user code",
+        "fn main() i32 { let _ = unsafe zeroed::<i32>(); return 0; }\n",
+        "use 'Reflect::zeroed' instead of bare 'zeroed'",
+    );
+    h::expect_err_msg(
+        "bare fields rejected in user code",
+        "struct P { pub x: i32, }\nfn main() i32 { let p = P { x: 1 }; inline for f in fields(&p) { let _ = f.index; } return 0; }\n",
+        "use 'Reflect::fields' instead of bare 'fields'",
+    );
+    h::expect_err_msg(
+        "bare variants rejected in user code",
+        "enum E { A, B(i32), }\nfn main() i32 { let e = E::A; inline for v in variants(&e) { let _ = v.tag; } return 0; }\n",
+        "use 'Reflect::variants' instead of bare 'variants'",
     );
 }
 
@@ -6600,12 +6620,12 @@ fn more_rejection_messages() {
     );
     h::expect_err_msg(
         "fields needs a reference",
-        "fn main() i32 { inline for f in fields(5) {} return 0; }\n",
+        "fn main() i32 { inline for f in Reflect::fields(5) {} return 0; }\n",
         "fields borrows its subject: write fields(&v)",
     );
     h::expect_err_msg(
         "variants needs an enum",
-        "struct S { pub x: i32 }\nfn main() i32 { let s = S { x: 1 }; inline for v in variants(&s) {} return 0; }\n",
+        "struct S { pub x: i32 }\nfn main() i32 { let s = S { x: 1 }; inline for v in Reflect::variants(&s) {} return 0; }\n",
         "variants iterates an enum with payload variants",
     );
     h::expect_err_msg(
@@ -6661,17 +6681,17 @@ fn const_fn_and_reflection_rejections() {
     );
     h::expect_err_msg(
         "payloads used outside a variants binder",
-        "enum E { A(i32) }\nfn main() i32 { let e = E::A(1); inline for p in payloads(&e) {} return 0; }\n",
+        "enum E { A(i32) }\nfn main() i32 { let e = E::A(1); inline for p in Reflect::payloads(&e) {} return 0; }\n",
         "payloads takes the variants binder itself",
     );
     h::expect_err_msg(
         "type_info of an opaque type",
-        "extern \"C\" { type Opaque; }\nfn main() i32 { let s = type_info::<Opaque>().size; return 0; }\n",
+        "extern \"C\" { type Opaque; }\nfn main() i32 { let s = Reflect::type_info::<Opaque>().size; return 0; }\n",
         "'Opaque' is an opaque C type with no layout: a value of it needs one",
     );
     h::expect_err_msg(
         "type_info of an opaque type with a layout",
-        "extern \"C\" \"stdio.h\" {\n    @layout(8, 8)\n    type Opaque;\n}\nfn main() i32 { let s = type_info::<Opaque>().size; return 0; }\n",
+        "extern \"C\" \"stdio.h\" {\n    @layout(8, 8)\n    type Opaque;\n}\nfn main() i32 { let s = Reflect::type_info::<Opaque>().size; return 0; }\n",
         "type_info cannot describe an opaque type: its members are C's",
     );
 }
@@ -8761,7 +8781,7 @@ const RB_HEAD: str = M"(interface Hz {
     }
     fn walk<Q>(self: &Self, q: Q) u64 {
         let mut s: u64 = 0;
-        inline for f in fields(self) {
+        inline for f in Reflect::fields(self) {
             s = s + put_field(&f.value);
         }
         return s;
@@ -8831,12 +8851,12 @@ fn reflection_bounds_of_method_instances() {
     );
     b.add(
         "a method of a generic extend",
-        "pub struct W<T> {\n    pub a: T,\n    pub k: i32,\n}\nextend<T> W<T> {\n    fn sum(self: &Self) u64 {\n        let mut s: u64 = 0;\n        inline for f in fields(self) {\n            s = s + put_field(&f.value);\n        }\n        return s;\n    }\n}\nfn main() i32 {\n    let w = W::<NoH> { a: NoH { x: 1 }, k: 5 };\n    return w.sum() as i32;\n}\n",
+        "pub struct W<T> {\n    pub a: T,\n    pub k: i32,\n}\nextend<T> W<T> {\n    fn sum(self: &Self) u64 {\n        let mut s: u64 = 0;\n        inline for f in Reflect::fields(self) {\n            s = s + put_field(&f.value);\n        }\n        return s;\n    }\n}\nfn main() i32 {\n    let w = W::<NoH> { a: NoH { x: 1 }, k: 5 };\n    return w.sum() as i32;\n}\n",
         "a field of 'W<NoH>' does not satisfy a bound the callee's reflection loop requires",
     );
     b.add(
         "a field copy no per-copy condition skips",
-        "pub struct Bad {\n    pub k: i32,\n    pub a: NoH,\n}\nfn tail<T>(v: &T) u64 {\n    let mut s: u64 = 0;\n    inline for f in fields(v) {\n        if f.index != 0 {\n            s = s + put_field(&f.value);\n        }\n    }\n    return s;\n}\nfn main() i32 {\n    let b = Bad { k: 1, a: NoH { x: 2 } };\n    return tail(&b) as i32;\n}\n",
+        "pub struct Bad {\n    pub k: i32,\n    pub a: NoH,\n}\nfn tail<T>(v: &T) u64 {\n    let mut s: u64 = 0;\n    inline for f in Reflect::fields(v) {\n        if f.index != 0 {\n            s = s + put_field(&f.value);\n        }\n    }\n    return s;\n}\nfn main() i32 {\n    let b = Bad { k: 1, a: NoH { x: 2 } };\n    return tail(&b) as i32;\n}\n",
         "a field of 'Bad' does not satisfy a bound the callee's reflection loop requires",
     );
     b.add(
@@ -8862,7 +8882,7 @@ fn reflection_bounds_of_method_instances_cases(e: &mut h::ExitBatch) {
     e.add(
         "per-copy conditions skip the fields they exclude",
         format(
-            "{}pub struct S {{\n    @reflect(skip)\n    pub a: NoH,\n    pub k: i32,\n}}\nfn tail<T>(v: &T) u64 {{\n    let mut s: u64 = 0;\n    inline for f in fields(v) {{\n        if f.index != 0 {{\n            s = s + put_field(&f.value);\n        }}\n    }}\n    return s;\n}}\nfn tagged<T>(v: &T) u64 {{\n    let mut s: u64 = 0;\n    inline for f in fields(v) {{\n        if f.has_meta(\"skip\") {{\n            s = s + 1;\n        }} else {{\n            s = s + put_field(&f.value);\n        }}\n    }}\n    return s;\n}}\nfn main() i32 {{\n    let s = S {{ a: NoH {{ x: 1 }}, k: 5 }};\n    let mut t: u64 = 0;\n    inline for f in fields(&s) {{\n        if !f.has_meta(\"skip\") {{\n            t = t + put_field(&f.value);\n        }}\n    }}\n    return (tail(&s) + tagged(&s) + t) as i32 - 16;\n}}\n",
+            "{}pub struct S {{\n    @reflect(skip)\n    pub a: NoH,\n    pub k: i32,\n}}\nfn tail<T>(v: &T) u64 {{\n    let mut s: u64 = 0;\n    inline for f in Reflect::fields(v) {{\n        if f.index != 0 {{\n            s = s + put_field(&f.value);\n        }}\n    }}\n    return s;\n}}\nfn tagged<T>(v: &T) u64 {{\n    let mut s: u64 = 0;\n    inline for f in Reflect::fields(v) {{\n        if f.has_meta(\"skip\") {{\n            s = s + 1;\n        }} else {{\n            s = s + put_field(&f.value);\n        }}\n    }}\n    return s;\n}}\nfn main() i32 {{\n    let s = S {{ a: NoH {{ x: 1 }}, k: 5 }};\n    let mut t: u64 = 0;\n    inline for f in Reflect::fields(&s) {{\n        if !f.has_meta(\"skip\") {{\n            t = t + put_field(&f.value);\n        }}\n    }}\n    return (tail(&s) + tagged(&s) + t) as i32 - 16;\n}}\n",
             RB_HEAD,
         ).as_str(),
         0,
@@ -8914,14 +8934,14 @@ pub interface Dig {
         return 1;
     }
     fn dig<S: Sink>(self: &Self, s: &mut S) {
-        static_assert(type_info::<Self>().method("tag").is_none(), "a type that defines 'tag' must define 'dig'");
-        inline for f in fields(self) {
+        static_assert(Reflect::type_info::<Self>().method("tag").is_none(), "a type that defines 'tag' must define 'dig'");
+        inline for f in Reflect::fields(self) {
             dig_part(&f.value, s);
         }
-        inline for v in variants(self) {
+        inline for v in Reflect::variants(self) {
             if v.is_active {
                 s.put(v.index as u64);
-                inline for p in payloads(v) {
+                inline for p in Reflect::payloads(v) {
                     dig_part(&p.value, s);
                 }
             }
@@ -9051,12 +9071,12 @@ fn reflection_bounds_over_enum_payloads() {
     );
     b.add(
         "a loop over a concrete enum",
-        "pub enum E {\n    A(NoD),\n    B(i32),\n}\nfn main() i32 {\n    let e = E::B(3);\n    let mut s: u64 = 0;\n    inline for v in variants(&e) {\n        inline for p in payloads(v) {\n            s = s + via(&p.value);\n        }\n    }\n    return s as i32;\n}\n",
+        "pub enum E {\n    A(NoD),\n    B(i32),\n}\nfn main() i32 {\n    let e = E::B(3);\n    let mut s: u64 = 0;\n    inline for v in Reflect::variants(&e) {\n        inline for p in Reflect::payloads(v) {\n            s = s + via(&p.value);\n        }\n    }\n    return s as i32;\n}\n",
         "type 'payload of E' does not satisfy bound 'Dig'",
     );
     b.add(
         "a variant binder's value",
-        "pub enum E {\n    A(NoD, i32),\n    B(i32),\n}\nfn one<T>(e: &T) u64 {\n    let mut s: u64 = 0;\n    inline for v in variants(e) {\n        if v.payload == 2 {\n            s = s + via(&v.value);\n        }\n    }\n    return s;\n}\nfn main() i32 {\n    let e = E::B(3);\n    return one(&e) as i32;\n}\n",
+        "pub enum E {\n    A(NoD, i32),\n    B(i32),\n}\nfn one<T>(e: &T) u64 {\n    let mut s: u64 = 0;\n    inline for v in Reflect::variants(e) {\n        if v.payload == 2 {\n            s = s + via(&v.value);\n        }\n    }\n    return s;\n}\nfn main() i32 {\n    let e = E::B(3);\n    return one(&e) as i32;\n}\n",
         "payload 0 of variant 'A' of 'E' is 'NoD', which does not satisfy the bound",
     );
     expect_dig_errs(b);
@@ -9101,9 +9121,9 @@ pub enum E {
 }
 fn tail<T>(e: &T) u64 {
     let mut s: u64 = 0;
-    inline for v in variants(e) {
+    inline for v in Reflect::variants(e) {
         if v.is_active {
-            inline for p in payloads(v) {
+            inline for p in Reflect::payloads(v) {
                 if p.index != 0 {
                     s = s + via(&p.value);
                 }
@@ -9114,10 +9134,10 @@ fn tail<T>(e: &T) u64 {
 }
 fn bytag<T>(e: &T) u64 {
     let mut s: u64 = 0;
-    inline for v in variants(e) {
+    inline for v in Reflect::variants(e) {
         if v.tag == 1 {
             if v.is_active {
-                inline for p in payloads(v) {
+                inline for p in Reflect::payloads(v) {
                     s = s + via(&p.value);
                 }
             }
@@ -9127,7 +9147,7 @@ fn bytag<T>(e: &T) u64 {
 }
 fn single<T>(e: &T) u64 {
     let mut s: u64 = 0;
-    inline for v in variants(e) {
+    inline for v in Reflect::variants(e) {
         if v.payload == 1 {
             if v.is_active {
                 s = s + via(&v.value);
@@ -9138,7 +9158,7 @@ fn single<T>(e: &T) u64 {
 }
 fn flds<T>(e: &T) u64 {
     let mut s: u64 = 0;
-    inline for f in fields(e) {
+    inline for f in Reflect::fields(e) {
         s = s + via(&f.value);
     }
     return s;
@@ -9411,7 +9431,7 @@ fn main() i32 {
     );
     b.add(
         "type info of a type parameter in a local constant",
-        "struct A { pub x: i32, pub y: u8 }\nextend A {\n    fn hello(self: &A) i32 { return 1; }\n}\nfn f<T>() usize {\n    const C: usize = type_info::<T>().size;\n    const M: bool = type_info::<T>().method(\"hello\").is_some();\n    const K: usize = type_info::<T>().fields.len;\n    return C + (if M { 100usize } else { 0usize }) + K * 1000;\n}\nfn main() i32 {\n    return (f::<A>() - 2108 + f::<i32>() - 4) as i32;\n}\n",
+        "struct A { pub x: i32, pub y: u8 }\nextend A {\n    fn hello(self: &A) i32 { return 1; }\n}\nfn f<T>() usize {\n    const C: usize = Reflect::type_info::<T>().size;\n    const M: bool = Reflect::type_info::<T>().method(\"hello\").is_some();\n    const K: usize = Reflect::type_info::<T>().fields.len;\n    return C + (if M { 100usize } else { 0usize }) + K * 1000;\n}\nfn main() i32 {\n    return (f::<A>() - 2108 + f::<i32>() - 4) as i32;\n}\n",
         0,
     );
     b.add(

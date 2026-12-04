@@ -57,7 +57,7 @@ Each profile owns its tree, manifest, per-TU cache, and orphan pruning.
   helpers. Dyn vtables (`<stem>__vt`) hold `__free`, `tid`, interface + BFS superinterface
   methods, and `__super_<stem>` pointers for upcasts.
 - **Owner placement:** generic instances -> generic's module; free glue -> type's owner;
-  constants -> declaring module; `type_info` -> described type's owner (`core` for builtins);
+  constants -> declaring module; `Reflect::type_info` -> described type's owner (`core` for builtins);
   dyn tables -> receiver's owner (else interface's module).
 - **Publishing:** `publish_file` (`publish_batch`, up to 4 workers) writes only changed files;
   `prune_orphans` removes stale outputs not in the build's `keep` list.

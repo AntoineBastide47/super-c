@@ -34,6 +34,13 @@ pub(package) const SIZE: Budget = Budget { warm: 12, all: 48 };
 pub(package) const SPEED: Budget = Budget { warm: 40, all: 160 };
 pub(package) const FAST: Budget = Budget { warm: 60, all: 240 };
 
+pub(package) struct InlEvent {
+    pub(package) loc: Loc,
+    pub(package) callee: u32, // package symbol index
+    pub(package) inlined: bool,
+    pub(package) reason: str<'static>,
+}
+
 /// Whether body `b` of function symbol `s` of `pk` may be copied into a caller: not `@noinline`, naked,
 /// variadic or a routine the evaluator models; no inline assembly, variadic access, return address or
 /// call of itself; its blocks in order in its instruction array (as the optimizer leaves them).
@@ -58,6 +65,39 @@ pub(package) const fn shape_ok(pk: &Package, s: u32, b: &Body) bool {
         }
     }
     return true;
+}
+
+// Machine-readable reason why a callee body `b` of symbol `s` did not pass `shape_ok` / `IL_OK`.
+pub(package) const fn not_ok_reason(pk: &Package, s: u32, b: &Body) str<'static> {
+    let sy = pk.syms[s as usize];
+    if sy.noinline {
+        return "noinline";
+    }
+    if b.naked {
+        return "naked";
+    }
+    if b.sig == NONE || (b.pool[b.sig as usize + 1] & SIG_VARIADIC) != 0 {
+        return "variadic";
+    }
+    if le::modeled(pk.spell(sy.name)) {
+        return "modeled_intrinsic";
+    }
+    for i in 0..b.insts.len() {
+        let t = b.insts[i];
+        if t.op == O_ASM {
+            return "inline_asm";
+        }
+        if t.op == O_VASTART {
+            return "variadic";
+        }
+        if t.op == O_RETADDR {
+            return "retaddr";
+        }
+        if t.op == O_CALL && b.syms[t.a as usize] == s {
+            return "recursive";
+        }
+    }
+    return "callee_too_large";
 }
 
 /// Whether body `b` only forwards its parameters to one call: one block of loads of its parameters'
@@ -472,6 +512,10 @@ pub(package) struct Inliner {
     us: Vector<Value>,
     /// Per caller instruction, whether `run` may inline its call; empty: every call.
     pub(package) only: Vector<bool>,
+    /// When true (`--opt-report`), `plan` records each call site's decision in `events`.
+    pub(package) trace: bool,
+    pub(package) shape_why: *const Vector<str<'static>>,
+    pub(package) events: Vector<InlEvent>,
     pub(package) spare: Body, // the body `run` builds into (`build`)
     args: Vector<Value>, // an edge's arguments, before `Body::edge` copies them
     // The new body's instruction, block and parameter counts (`plan`).
@@ -572,6 +616,33 @@ extend Inliner {
                 if callee == NONE || self.only.len() != 0 && !self.only[i as usize] || level[callee as usize] >= level[ci as usize] || (rd.facts(
                     callee,
                 ) & IL_OK) == 0 || unit[callee as usize] != NONE && unit[callee as usize] != unit[ci as usize] {
+                    if self.trace && callee != NONE && (self.only.len() == 0 || self.only[i as usize]) {
+                        let csym = c.syms[t.a as usize];
+                        let sw = if self.shape_why != null && callee as usize < unsafe (*self.shape_why).len() {
+                            unsafe (*self.shape_why)[callee as usize]
+                        } else {
+                            ""
+                        };
+                        let why = if pk.syms[csym as usize].noinline {
+                            "noinline"
+                        } else if sw.len() != 0 {
+                            sw
+                        } else if unit[callee as usize] != NONE && unit[callee as usize] != unit[ci as usize] {
+                            "sealed_unit"
+                        } else if level[callee as usize] >= level[ci as usize] {
+                            "recursive"
+                        } else {
+                            not_ok_reason(pk, csym, rd.body(callee))
+                        };
+                        self.events.push(
+                            InlEvent {
+                                loc: c.lines[c.locs[i as usize] as usize],
+                                callee: csym,
+                                inlined: false,
+                                reason: why,
+                            },
+                        );
+                    }
                     self.cmap[i as usize] = ni;
                     ni += 1;
                     continue;
@@ -617,9 +688,48 @@ extend Inliner {
                     &mut self.der,
                     &mut self.us,
                 ) {
+                    if self.trace {
+                        let why = if (c.fmath & ~e.fmath) != 0 && (f & IL_FLOAT) != 0 {
+                            "fast_math_mismatch"
+                        } else if e.ct && !c.ct {
+                            "constant_time"
+                        } else if !pk.cpu_of(e).within(pk.cpu_of(c)) {
+                            "target_feature_mismatch"
+                        } else if !warm && (f & IL_FWD) == 0 && !always {
+                            "cold_call_site"
+                        } else if cold {
+                            "cold_callee"
+                        } else if size + e.insts.len() as u32 > CALLER_MAX && !tiny {
+                            "caller_size_limit"
+                        } else if e.blocks[0].param_len as u32 != t.aux as u32 {
+                            "arity_mismatch"
+                        } else if (bk.flags & BLOCK_RARE) != 0 {
+                            "rare_block_budget"
+                        } else {
+                            "callee_too_large"
+                        };
+                        self.events.push(
+                            InlEvent {
+                                loc: c.lines[c.locs[i as usize] as usize],
+                                callee: c.syms[t.a as usize],
+                                inlined: false,
+                                reason: why,
+                            },
+                        );
+                    }
                     self.cmap[i as usize] = ni;
                     ni += 1;
                     continue;
+                }
+                if self.trace {
+                    self.events.push(
+                        InlEvent {
+                            loc: c.lines[c.locs[i as usize] as usize],
+                            callee: c.syms[t.a as usize],
+                            inlined: true,
+                            reason: "",
+                        },
+                    );
                 }
                 size += e.insts.len() as u32;
                 ni += 1; // the jump to the copy

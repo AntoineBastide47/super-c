@@ -3626,7 +3626,11 @@ extend Lowerer {
             return false;
         }
         let cd = self.f.node(d.iterable).as_data.call;
-        let csp = self.f.node(cd.callee).as_data.name.text;
+        let mut cl = cd.callee;
+        if self.f.node(cl).kind == NodeKind::NODE_MEMBER {
+            cl = self.f.node(cl).as_data.member.member;
+        }
+        let csp = self.f.node(cl).as_data.name.text;
         let cname = self.src.slice(csp.start as usize, csp.end as usize);
         let mut mode: u8 = 0;
         if cname == "variants" {
@@ -7211,6 +7215,31 @@ extend Lowerer {
         let mut c = callee;
         if self.f.node(c).kind == NodeKind::NODE_GENERIC_SPECIALIZATION {
             c = self.f.node(c).as_data.specialization.expression;
+        }
+        if self.f.node(c).kind == NodeKind::NODE_MEMBER && unsafe self.f.node(c).as_data.member.path {
+            if self.f.res(c).node != NODE_NONE {
+                return false;
+            }
+            let ob = self.f.node(c).as_data.member.object;
+            let mem = self.f.node(c).as_data.member.member;
+            if self.f.node(mem).kind != NodeKind::NODE_IDENTIFIER {
+                return false;
+            }
+            let od = self.f.res(ob);
+            if od.node == NODE_NONE || !unsafe (&*self.pkg).modules[od.module as usize].prelude {
+                return false;
+            }
+            let oa = unsafe (&*self.pkg).module_ast_const(od.module);
+            if unsafe (*oa).at_const(od.node).kind != NodeKind::NODE_STRUCT {
+                return false;
+            }
+            let onm = unsafe (*oa).at_const((*oa).ext_name(od.node)).as_data.name.text;
+            let osrc = unsafe (&*self.pkg).modules[od.module as usize].source.as_str();
+            if osrc.slice(onm.start as usize, onm.end as usize) != "Reflect" {
+                return false;
+            }
+            let s = self.f.node(mem).as_data.name.text;
+            return (s.end - s.start) as usize == name.len() && self.src.slice(s.start as usize, s.end as usize) == name;
         }
         if self.f.node(c).kind != NodeKind::NODE_IDENTIFIER {
             return false;

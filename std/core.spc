@@ -7694,10 +7694,16 @@ extend MethodInfo {
 /// non-owning: every member is a scalar or a `'static` view into static data, so a `TypeInfo` is
 /// never freed and can be stored or passed anywhere. `fields` is empty unless `kind` is
 /// `Struct`/`Tuple`/`Union`; `variants` is empty unless `kind` is `Enum`; `elem` is the tag of the
-/// pointee/element type for `Pointer`/`Reference`/`Array`/`Slice` (else `Void`); `len` is the
-/// element count for `Array` (else 0). `methods` lists every `extend` function declared FOR a
-/// decl-backed or builtin type, across all modules, in declaration order, then the methods of the
-/// generic conformances whose bounds the type satisfies.
+/// Namespace for compile-time reflection intrinsics: `Reflect::type_info::<T>()`,
+/// `Reflect::fields(&v)`, `Reflect::variants(&e)`, `Reflect::payloads(v)`, and
+/// `unsafe Reflect::zeroed::<T>()`.
+pub struct Reflect {}
+
+/// Compile-time reflection descriptor of a type (`Reflect::type_info::<T>()`): non-owning views into static
+/// data (or CTFE memory). `elem` is the pointee/element type for `Pointer`/`Reference`/`Array`/`Slice`
+/// (else `Void`); `len` is the element count for `Array` (else 0). `methods` lists every `extend`
+/// function declared FOR a decl-backed or builtin type, across all modules, in declaration order, then
+/// the methods of the generic conformances whose bounds the type satisfies.
 pub struct TypeInfo {
     /// The type's name: a builtin's spelling or the declaration's name ("" for an anonymous kind).
     pub name: str<'static>,

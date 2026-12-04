@@ -15,9 +15,9 @@ import tests::cli_harness as cli;
 const fn axis_matches(is_isa: bool) bool {
     let vs = tgt::axis_variants(is_isa);
     let ti = if is_isa {
-        type_info::<stdt::Arch>()
+        Reflect::type_info::<stdt::Arch>()
     } else {
-        type_info::<stdt::Platform>()
+        Reflect::type_info::<stdt::Platform>()
     };
     if ti.variants.len != vs.len() {
         return false;

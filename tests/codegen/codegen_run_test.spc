@@ -610,7 +610,7 @@ fn main() i32 {
     s += count(&arr) * 10000;
     if NR.is_none() { s += 100000; }
     if let Some(k) = SR { s += *k; }
-    let z = unsafe zeroed::<Option<&Node>>();
+    let z = unsafe Reflect::zeroed::<Option<&Node>>();
     if z.is_none() { s += 1000000; }
     let pa = &a;
     if pa.is_some() { s += 2000000; }
@@ -790,12 +790,12 @@ enum Other { X = 7, Y }
 enum P { A(i32), B = 9, C, D(String), E = BASE + Other::Y as i32, F = -3, G, H { s: String, n: i32 } }
 enum Q { A(i64), B = 5, C(i32), D = -7 }
 const QS: [Q; 4] = [Q::C(7), Q::B, Q::A(1), Q::D];
-static_assert(type_info::<P>().variant("A").unwrap().tag == 0);
-static_assert(type_info::<P>().variant("C").unwrap().tag == 10);
-static_assert(type_info::<P>().variant("D").unwrap().tag == 11);
-static_assert(type_info::<P>().variant("E").unwrap().tag == 48);
-static_assert(type_info::<P>().variant("G").unwrap().tag == -2);
-static_assert(type_info::<P>().variant("H").unwrap().tag == -1);
+static_assert(Reflect::type_info::<P>().variant("A").unwrap().tag == 0);
+static_assert(Reflect::type_info::<P>().variant("C").unwrap().tag == 10);
+static_assert(Reflect::type_info::<P>().variant("D").unwrap().tag == 11);
+static_assert(Reflect::type_info::<P>().variant("E").unwrap().tag == 48);
+static_assert(Reflect::type_info::<P>().variant("G").unwrap().tag == -2);
+static_assert(Reflect::type_info::<P>().variant("H").unwrap().tag == -1);
 const fn code(p: &P) i32 {
     return switch p { A(x) => *x, B => 1, C => 2, D(_) => 3, E => 4, F => 5, G => 6, H { s: _, n } => *n };
 }
@@ -803,7 +803,7 @@ const fn code_v(p: P) i32 { return code(&p); }
 static_assert(code_v(P::A(70)) == 70 && code_v(P::G) == 6 && code_v(P::F) == 5 && code_v(P::E) == 4);
 fn tag_of(p: &P) i32 {
     let mut t = 0;
-    inline for v in variants(p) {
+    inline for v in Reflect::variants(p) {
         if v.is_active {
             t = v.tag;
         }
@@ -1496,12 +1496,12 @@ fn a_harness_run_fails_on_a_leak_without_the_gate() {
     assert_eq(r.exit, 23);
 }
 
-// `type_info::<T>().qualified_name` spells an instance's type with the trailing arguments that equal their parameter's
+// `Reflect::type_info::<T>().qualified_name` spells an instance's type with the trailing arguments that equal their parameter's
 // default dropped, at run time per instance and folded in a constant.
 fn qualified_name_spells_each_instance(b: &mut h::ExitBatch) {
     b.add(
         "qualified_name spells each instance",
-        "struct P {\n    pub x: i32,\n}\n@derive(Copy)\nstruct Arena {}\nextend Arena as Allocator {\n    spec fn owns(p: *mut void, n: usize, align: usize) bool { return Global::owns(p, n, align); }\n    pub unsafe fn alloc(self: &mut Self, size: usize, align: usize) *mut void {\n        return unsafe Global {}.alloc(size, align);\n    }\n    pub unsafe fn realloc(self: &mut Self, ptr: *mut void, old_size: usize, new_size: usize, align: usize) *mut void {\n        return unsafe Global {}.realloc(ptr, old_size, new_size, align);\n    }\n    pub unsafe fn dealloc(self: &mut Self, ptr: *mut void, size: usize, align: usize) {\n        unsafe Global {}.dealloc(ptr, size, align);\n    }\n}\nfn qn<T>() str<'static> {\n    return type_info::<T>().qualified_name;\n}\nconst K: str = type_info::<Vector<P>>().qualified_name;\nfn main() i32 {\n    let t = type_info::<Vector<P>>();\n    let ok = qn::<Vector<i32>>() == \"Vector<i32>\" && qn::<Vector<Vector<str>>>() == \"Vector<Vector<str>>\" && qn::<Vector<i32, Arena>>() == \"Vector<i32, Arena>\" && qn::<Array<P, 4>>() == \"Array<P, 4>\" && qn::<String>() == \"String\" && qn::<[i64; 3]>() == \"[i64; 3]\" && qn::<&mut Vector<u8>>() == \"&mut Vector<u8>\" && t.name == \"Vector\" && t.qualified_name == \"Vector<P>\" && K == \"Vector<P>\";\n    return if ok { 0 } else { 1 };\n}\n",
+        "struct P {\n    pub x: i32,\n}\n@derive(Copy)\nstruct Arena {}\nextend Arena as Allocator {\n    spec fn owns(p: *mut void, n: usize, align: usize) bool { return Global::owns(p, n, align); }\n    pub unsafe fn alloc(self: &mut Self, size: usize, align: usize) *mut void {\n        return unsafe Global {}.alloc(size, align);\n    }\n    pub unsafe fn realloc(self: &mut Self, ptr: *mut void, old_size: usize, new_size: usize, align: usize) *mut void {\n        return unsafe Global {}.realloc(ptr, old_size, new_size, align);\n    }\n    pub unsafe fn dealloc(self: &mut Self, ptr: *mut void, size: usize, align: usize) {\n        unsafe Global {}.dealloc(ptr, size, align);\n    }\n}\nfn qn<T>() str<'static> {\n    return Reflect::type_info::<T>().qualified_name;\n}\nconst K: str = Reflect::type_info::<Vector<P>>().qualified_name;\nfn main() i32 {\n    let t = Reflect::type_info::<Vector<P>>();\n    let ok = qn::<Vector<i32>>() == \"Vector<i32>\" && qn::<Vector<Vector<str>>>() == \"Vector<Vector<str>>\" && qn::<Vector<i32, Arena>>() == \"Vector<i32, Arena>\" && qn::<Array<P, 4>>() == \"Array<P, 4>\" && qn::<String>() == \"String\" && qn::<[i64; 3]>() == \"[i64; 3]\" && qn::<&mut Vector<u8>>() == \"&mut Vector<u8>\" && t.name == \"Vector\" && t.qualified_name == \"Vector<P>\" && K == \"Vector<P>\";\n    return if ok { 0 } else { 1 };\n}\n",
         0,
     );
 }
@@ -1511,7 +1511,7 @@ fn qualified_name_spells_each_instance(b: &mut h::ExitBatch) {
 fn qualified_name_of_self_in_a_called_method(b: &mut h::ExitBatch) {
     b.add(
         "qualified_name of Self in a called method",
-        "struct W<T> {\n    pub x: T,\n}\nextend<T> W<T> {\n    @noinline\n    pub fn name(self: &W<T>) str {\n        return type_info::<Self>().qualified_name;\n    }\n}\nfn main() i32 {\n    let w = W::<u32> { x: 1 };\n    return if w.name() == \"W<u32>\" { 0 } else { 1 };\n}\n",
+        "struct W<T> {\n    pub x: T,\n}\nextend<T> W<T> {\n    @noinline\n    pub fn name(self: &W<T>) str {\n        return Reflect::type_info::<Self>().qualified_name;\n    }\n}\nfn main() i32 {\n    let w = W::<u32> { x: 1 };\n    return if w.name() == \"W<u32>\" { 0 } else { 1 };\n}\n",
         0,
     );
 }
@@ -1519,7 +1519,7 @@ fn qualified_name_of_self_in_a_called_method(b: &mut h::ExitBatch) {
 fn panic_parts_joins_its_message_cases(b: &mut h::ExitBatch) {
     b.add_trap(
         "a run-time panic_parts",
-        "fn main(argv: Vector<str>) i32 {\n    if argv.len() > 0 {\n        panic_parts(type_info::<Vector<u8>>().qualified_name, \"[i]: tail\");\n    }\n    return 0;\n}\n",
+        "fn main(argv: Vector<str>) i32 {\n    if argv.len() > 0 {\n        panic_parts(Reflect::type_info::<Vector<u8>>().qualified_name, \"[i]: tail\");\n    }\n    return 0;\n}\n",
         "panic: Vector<u8>[i]: tail",
     );
 }
@@ -1837,11 +1837,11 @@ fn tuple_structs_byte_strings_and_slice_for(b: &mut h::ExitBatch) {
         "struct Pt(i32, i32);\nconst C: Pt = Pt(20, 22);\nstatic_assert(C.0 + C.1 == 42, \"tuple const eval\");\nfn main() i32 { return C.0 + C.1 - 42; }\n",
         0,
     );
-    // zeroed::<TupleStruct>() must allocate one slot per positional member (a field-count of 0 wrote
+    // Reflect::zeroed::<TupleStruct>() must allocate one slot per positional member (a field-count of 0 wrote
     // out of bounds and crashed the compiler).
     b.add(
         "zeroed tuple struct",
-        "struct Zt(i32, i32);\nconst Z: Zt = unsafe zeroed::<Zt>();\nstatic_assert(Z.0 == 0 && Z.1 == 0, \"zeroed tuple\");\nfn main() i32 { return Z.0 + Z.1; }\n",
+        "struct Zt(i32, i32);\nconst Z: Zt = unsafe Reflect::zeroed::<Zt>();\nstatic_assert(Z.0 == 0 && Z.1 == 0, \"zeroed tuple\");\nfn main() i32 { return Z.0 + Z.1; }\n",
         0,
     );
     // A fixed-array tuple member: constructing it needs the array-store path, and coercing `w.0` to a
@@ -3474,7 +3474,7 @@ static mut G: P = P { ready: 2 };
 static mut B: Q = Q { n: 1 };
 @thread_local
 static mut T: P = P { ready: 3 };
-static mut Z: pthread_t = unsafe zeroed::<pthread_t>();
+static mut Z: pthread_t = unsafe Reflect::zeroed::<pthread_t>();
 const R: i32 = P { ready: 5 }.ready;
 fn main() i32 {
     let l = P { ready: 4 };
@@ -4679,8 +4679,8 @@ extend P as I<bool> {
 struct W<T> { pub v: T }
 extend<T> W<T> as I<u8> {
     pub const fn count() usize { return sizeof(T); }
-    pub fn make() W<T> { return W { v: unsafe zeroed::<T>() }; }
-    pub fn from_a(a: u8) W<T> { return W { v: unsafe zeroed::<T>() }; }
+    pub fn make() W<T> { return W { v: unsafe Reflect::zeroed::<T>() }; }
+    pub fn from_a(a: u8) W<T> { return W { v: unsafe Reflect::zeroed::<T>() }; }
 }
 const fn g<T: I<bool>>() usize { return T::count(); }
 const fn h<T: I<i32>>() usize { return T::count() * 3; }
@@ -5447,12 +5447,12 @@ fn zeroed_arrays_and_generic_aggregates(b: &mut h::ExitBatch) {
     b.add(
         "zeroed arrays",
         M"(fn mk() [u32; 5] {
-    let a = unsafe zeroed::<[u32; 5]>();
+    let a = unsafe Reflect::zeroed::<[u32; 5]>();
     return a;
 }
 struct W<T> { pub a: [T; 3] }
 const fn mkw<T>() W<T> {
-    return unsafe zeroed::<W<T>>();
+    return unsafe Reflect::zeroed::<W<T>>();
 }
 const V: W<u32> = mkw::<u32>();
 const A: Array<u32, 4> = Array::<u32, 4>::new();

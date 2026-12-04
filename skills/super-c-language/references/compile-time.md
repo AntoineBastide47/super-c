@@ -3,11 +3,14 @@
 ## Compile-Time Evaluation
 
 Always on, in constant contexts: `const` and `static` initializers (local constants too),
-array lengths, const generic arguments, `static_assert`, enum discriminants, `type_info` and
-`type_info::<T>().qualified_name` (`T` spelled with its trailing defaulted arguments dropped:
+array lengths, const generic arguments, `static_assert`, enum discriminants, `Reflect::type_info` and
+`Reflect::type_info::<T>().qualified_name` (`T` spelled with its trailing defaulted arguments dropped:
 `Vector<i32>`; read alone it folds to a string constant and builds no descriptor). `panic_parts(head,
 tail)` panics with `head` then `tail` without allocating, so a message can name a type
-(`panic_parts(type_info::<Self>().qualified_name, "[i]: index out of bounds")`).
+(`panic_parts(Reflect::type_info::<Self>().qualified_name, "[i]: index out of bounds")`).
+Compile-time reflection lives under `Reflect::` (`Reflect::type_info::<T>()`, `Reflect::fields(&v)`,
+`Reflect::variants(&e)`, `Reflect::payloads(v)`, `unsafe Reflect::zeroed::<T>()`); bare names are
+rejected outside `std/`, `ffi/`, and `std_internals` packages.
 A failed evaluation there is an error, and a local constant's initializer cannot read a
 variable. A constant context can call any function. Outside one, a `const fn` call whose
 arguments are constant (literals, constants, `sizeof`, operators, aggregates and `const fn`
@@ -39,7 +42,7 @@ static_assert(sizeof(Header) == 8, "Header must stay 8 bytes");
   its declaration ("function 'f' is declared 'const fn' but ..."). A `const fn` that fails only
   on some paths (a branch, a loop, recursion) is accepted.
 - A header type (a `struct` or `union` of an `extern "C"` block) lists every member, so its size,
-  alignment, offsets and `type_info` are compile-time values like a Super-C struct's; the build
+  alignment, offsets and `Reflect::type_info` are compile-time values like a Super-C struct's; the build
   checks them against the header (`super-c-ffi`). A constant of an extern block with a value folds
   like any constant.
 - A `const fn` cannot call an extern function or a variadic one ("... but calls a variadic

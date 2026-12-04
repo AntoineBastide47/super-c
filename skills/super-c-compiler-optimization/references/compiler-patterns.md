@@ -60,7 +60,7 @@ Apply `super-c-task-discipline`
 ## What to Avoid and Measured Rejected Levers
 
 Avoid blanket memoization, premature hand-written SIMD (let `-fvectorize` handle counted slice
-loops first; check `SC_VEC_REPORT=1`), and raw-pointer/Vector-field loops (use views `[]mut T` /
+loops first; check `--opt-report` or `SC_VEC_REPORT=1`), and raw-pointer/Vector-field loops (use views `[]mut T` /
 `[]T` or `copy_from_slice`/`fill`, no `@owned` in compiler/std loop params).
 
 Do not retry these rejected levers without new evidence:

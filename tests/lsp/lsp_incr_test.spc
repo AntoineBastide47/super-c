@@ -2002,7 +2002,7 @@ fn hover_shows_layouts() {
 // both the modifier and `for`.
 @test
 fn inline_and_parallel_for_tokens_and_hover() {
-    let a = "struct P {\n    pub x: i32,\n}\nfn f(p: &P) i32 {\n    let mut n: i32 = 0;\n    inline for fld in fields(p) {\n        n += fld.index as i32;\n    }\n    parallel for i in 0..4 {\n        let _ = i;\n    }\n    return n;\n}\nfn main() i32 {\n    let p = P { x: 1 };\n    return f(&p);\n}\n";
+    let a = "struct P {\n    pub x: i32,\n}\nfn f(p: &P) i32 {\n    let mut n: i32 = 0;\n    inline for fld in Reflect::fields(p) {\n        n += fld.index as i32;\n    }\n    parallel for i in 0..4 {\n        let _ = i;\n    }\n    return n;\n}\nfn main() i32 {\n    let p = P { x: 1 };\n    return f(&p);\n}\n";
     let ws = ws_of(a, "", "", "");
     let mut ovf = Vector::<String>::new();
     let mut ovt = Vector::<String>::new();
@@ -2028,6 +2028,16 @@ fn inline_and_parallel_for_tokens_and_hover() {
     assert(hi.as_str().contains("inline for"), "hover on inline");
     let hp = feat::hover(&p, m, a.find("parallel for") as u32 + 2).unwrap();
     assert(hp.as_str().contains("parallel for"), "hover on parallel");
+    // Completion after `Reflect::` discovers all five compile-time reflection intrinsics.
+    let items = feat::complete_member(&p, m, a.find("Reflect::fields") as u32 + 9);
+    let mut got: u32 = 0;
+    for it in items.iter() {
+        let lb = it.label.as_str();
+        if lb == "type_info" || lb == "fields" || lb == "variants" || lb == "payloads" || lb == "zeroed" {
+            got += 1;
+        }
+    }
+    assert_eq(got, 5);
 }
 
 // The verification words, which the lexer reads as identifiers, are keyword tokens where the parser

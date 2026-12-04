@@ -515,7 +515,7 @@ const KEYWORD_DOCS: [AttrDoc; 50] = [
     AttrDoc {
         name: "inline for",
         sig: "inline for f in .. { .. }",
-        doc: "Compile-time unrolled loop: checks the body once and emits one specialized copy per element (used with reflection binders `fields`, `variants`, `payloads` and constant ranges).",
+        doc: "Compile-time unrolled loop: checks the body once and emits one specialized copy per element (used with reflection binders `Reflect::fields`, `Reflect::variants`, `Reflect::payloads` and constant ranges).",
     },
     AttrDoc {
         name: "interface",
@@ -813,27 +813,27 @@ struct ReflectDoc {
 const REFLECT_INTRINSICS: [ReflectDoc; 5] = [
     ReflectDoc {
         name: "type_info",
-        sig: "type_info::<T>() TypeInfo",
+        sig: "Reflect::type_info::<T>() TypeInfo",
         doc: "A non-owning descriptor of `T`: name, qualified name (`Vector<i32>`), kind, size, alignment, fields, variants, `@reflect` entries and methods. It folds at compile time; a run-time use reads static data. An opaque FFI type has none.",
     },
     ReflectDoc {
         name: "zeroed",
-        sig: "unsafe zeroed::<T>() T",
+        sig: "unsafe Reflect::zeroed::<T>() T",
         doc: "A `T` of all-zero bytes, the value reflection constructors fill field by field. `unsafe`: zero bytes are not a valid value of every type.",
     },
     ReflectDoc {
         name: "fields",
-        sig: "inline for f in fields(&v) { .. }   fields(&a, &b)",
+        sig: "inline for f in Reflect::fields(&v) { .. }   Reflect::fields(&a, &b)",
         doc: "The field binder of a struct, tuple or union: the body is checked once and emitted once per field, `f.value` at the field's own type. `&mut v` makes `f.value` writable; a second subject adds `f.other`.",
     },
     ReflectDoc {
         name: "variants",
-        sig: "inline for v in variants(&e) { .. }   variants(&a, &b)",
+        sig: "inline for v in Reflect::variants(&e) { .. }   Reflect::variants(&a, &b)",
         doc: "The variant binder of an enum, in declaration order: one copy of the body per variant. `v.is_active` reads the subject; a second subject adds `v.other_active`.",
     },
     ReflectDoc {
         name: "payloads",
-        sig: "inline for p in payloads(v) { .. }",
+        sig: "inline for p in Reflect::payloads(v) { .. }",
         doc: "The payload binder of the active variant: it takes the variants binder itself and projects through its subjects.",
     },
 ];
@@ -940,15 +940,36 @@ pub(package) fn reflect_hover(p: &loader::Package, mi: usize, off: u32) Option<S
     }
     let sp = unsafe (*a).at_const(id).as_data.name.text;
     let name = src.slice(sp.start as usize, sp.end as usize);
-    // A binder member (`f.name`, `v.tag`): the member's object resolves to an `inline for`.
+    // A binder member (`f.name`, `v.tag`) or a `Reflect::<intrinsic>` path member.
     let n = unsafe (*a).nnodes();
     for i0 in 1..n {
         let i = unsafe (*a).nth_id(i0);
         let mn = unsafe (*a).at_const(i);
-        if mn.kind != NodeKind::NODE_MEMBER || mn.as_data.member.member != id || unsafe mn.as_data.member.path {
+        if mn.kind != NodeKind::NODE_MEMBER || mn.as_data.member.member != id {
             continue;
         }
         let ob = mn.as_data.member.object;
+        if unsafe mn.as_data.member.path {
+            if unsafe (*a).valid(ob) {
+                let od = unsafe (*a).resolution_def(ob);
+                if od.node != NODE_NONE && od.module as usize < p.modules.len() && p.modules.at(od.module as usize).prelude {
+                    let oa = mod_ast(p, od.module as usize);
+                    if unsafe (*oa).at_const(od.node).kind == NodeKind::NODE_STRUCT && name_str(
+                        p,
+                        od.module as usize,
+                        unsafe (*oa).ext_name(od.node),
+                    ) == "Reflect" {
+                        let ins: []ReflectDoc = REFLECT_INTRINSICS;
+                        for k in 0..ins.len() {
+                            if ins.at(k).name == name {
+                                return Some(reflect_doc_md(ins.at(k)));
+                            }
+                        }
+                    }
+                }
+            }
+            return None;
+        }
         if unsafe (*a).at_const(ob).kind != NodeKind::NODE_IDENTIFIER {
             return None;
         }
@@ -959,7 +980,10 @@ pub(package) fn reflect_hover(p: &loader::Package, mi: usize, off: u32) Option<S
         let it = unsafe (*a).ext(blid).for_stmt.iterable;
         let mut vmode = false;
         if unsafe (*a).at_const(it).kind == NodeKind::NODE_CALL {
-            let cl = unsafe (*a).at_const(it).as_data.call.callee;
+            let mut cl = unsafe (*a).at_const(it).as_data.call.callee;
+            if unsafe (*a).at_const(cl).kind == NodeKind::NODE_MEMBER {
+                cl = unsafe (*a).at_const(cl).as_data.member.member;
+            }
             if unsafe (*a).at_const(cl).kind == NodeKind::NODE_IDENTIFIER {
                 let csp = unsafe (*a).at_const(cl).as_data.name.text;
                 vmode = src.slice(csp.start as usize, csp.end as usize) == "variants";
@@ -2033,6 +2057,16 @@ pub(package) fn complete_member(p: &loader::Package, mi: usize, off: u32) Vector
         if od.node != NODE_NONE && od.module as usize < p.modules.len() {
             let oa = mod_ast(p, od.module as usize);
             let ok = unsafe (*oa).at_const(od.node).kind;
+            if ok == NodeKind::NODE_STRUCT && unsafe (*a).at_const(mem).as_data.member.path && p.modules.at(
+                od.module as usize,
+            ).prelude && name_str(p, od.module as usize, unsafe (*oa).ext_name(od.node)) == "Reflect" {
+                let ins: []ReflectDoc = REFLECT_INTRINSICS;
+                for k in 0..ins.len() {
+                    let r = ins.at(k);
+                    comp_push(&mut out, r.name, 3, String::from_str(r.sig));
+                }
+                return out;
+            }
             if ok == NodeKind::NODE_ENUM {
                 let ms = unsafe (*oa).ext(od.node).aggregate.members;
                 for i in 0..ms.len {

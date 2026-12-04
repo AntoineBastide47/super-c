@@ -17,31 +17,57 @@ import build_system::build as bsys;
 import build_system::objcache as ocache;
 
 /// Compile script `path` with std from `std_dir` and the command line's settings (see `super-c --help`);
-/// the exit status. `opt`, `cg_on` and `cg_off` are the `-O` and `-f` flags over the profile's
+pub(package) struct ScriptOpts<'a> {
+    pub(package) path: str<'a>,
+    pub(package) std_dir: str<'a>,
+    pub(package) ce_steps: u32,
+    pub(package) ce_mem: u64,
+    pub(package) topts: *const TestOpts,
+    pub(package) out_bin: str<'a>,
+    pub(package) target: i32,
+    pub(package) arch: i32,
+    pub(package) features: cf::CpuFeatureSet,
+    pub(package) simd_width: u32,
+    pub(package) simd_dispatch: str<'a>,
+    pub(package) bootstrap_tags: bool,
+    pub(package) lint: bool,
+    pub(package) jobs: u32,
+    pub(package) out_dir: str<'a>,
+    pub(package) sysroot: str<'a>,
+    pub(package) profile: str<'a>,
+    pub(package) opt: i32,
+    pub(package) cg_on: u64,
+    pub(package) cg_off: u64,
+    pub(package) lir_out: *mut String,
+    pub(package) opt_report: str<'a>,
+}
+
+/// Compile and link (or run, under `topts.enabled`) a standalone `.spc` file without a `build.toml`.
+/// Returns the exit status. `opt`, `cg_on` and `cg_off` are the `-O` and `-f` flags over the profile's
 /// (`build_system::build::apply_flags`). With `lir_out` set, the program's LIR text form lands there.
-pub(package) fn run_script(
-    path: str,
-    std_dir: str,
-    ce_steps: u32,
-    ce_mem: u64,
-    topts: *const TestOpts,
-    out_bin: str,
-    target: i32,
-    arch: i32,
-    features: cf::CpuFeatureSet,
-    simd_width: u32,
-    simd_dispatch: str,
-    bootstrap_tags: bool,
-    lint: bool,
-    jobs: u32,
-    out_dir: str,
-    sysroot: str,
-    profile: str,
-    opt: i32,
-    cg_on: u64,
-    cg_off: u64,
-    lir_out: *mut String,
-) i32 {
+pub(package) fn run_script(o: &ScriptOpts) i32 {
+    let path = o.path;
+    let std_dir = o.std_dir;
+    let ce_steps = o.ce_steps;
+    let ce_mem = o.ce_mem;
+    let topts = o.topts;
+    let out_bin = o.out_bin;
+    let target = o.target;
+    let arch = o.arch;
+    let features = o.features;
+    let simd_width = o.simd_width;
+    let simd_dispatch = o.simd_dispatch;
+    let bootstrap_tags = o.bootstrap_tags;
+    let lint = o.lint;
+    let jobs = o.jobs;
+    let out_dir = o.out_dir;
+    let sysroot = o.sysroot;
+    let profile = o.profile;
+    let opt = o.opt;
+    let cg_on = o.cg_on;
+    let cg_off = o.cg_off;
+    let lir_out = o.lir_out;
+    let opt_report = o.opt_report;
     loader::set_load_jobs(jobs);
     let tl0 = ticks_ms();
     // The build settings the prelude's build constants spell, set before the load.
@@ -66,6 +92,7 @@ pub(package) fn run_script(
     if prelude_stage(&mut p, &mut cirv, std_dir, path, target, jobs, &cdir) {
         p.load_user(path, std_dir, target);
     }
+    p.opt_report = String::from_str(opt_report);
     p.prove_dir = ocache::prove_dir();
     if stdlib::getenv("SC_CEMIT_STATS") != null {
         eprintln("phase load: {} ms", ticks_ms() - tl0);

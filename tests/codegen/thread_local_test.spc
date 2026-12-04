@@ -27,7 +27,7 @@ fn worker(arg: *mut void) *mut void {
 }
 
 fn main() i32 {
-    let mut t = unsafe zeroed::<pthread::pthread_t>();
+    let mut t = unsafe Reflect::zeroed::<pthread::pthread_t>();
     unsafe pthread::pthread_create(&mut t, null, worker, null);
     let mine = bump(100);
     unsafe pthread::pthread_join(t, null);

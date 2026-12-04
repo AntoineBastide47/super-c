@@ -26,6 +26,7 @@ import utils::persist as *;
 import driver::util as dutil;
 import emit::rt_h as rth;
 import utils::errors as errs;
+import utils::opt_report as optr;
 import build_system::manifest as bman;
 
 /// Number of nominal builtin types; sizes Package.builtin_decls. Pinned to BuiltinType::BT_COUNT.
@@ -431,6 +432,10 @@ pub(package) struct Package {
     /// Whether the LIR bodies go through the optimizer (`lir::opt`): an `opt-level` past 0, or SC_LIR_OPT
     /// is 1; set by `driver::emit::run_package`.
     pub(package) lir_opt: bool,
+    /// `--opt-report[=PATH]` output path (`""` = off, `"-"` = stderr).
+    pub(package) opt_report: String,
+    /// Live report sink while `cemit_package` and `lir_stage` run; null when off.
+    pub(package) opt_rep: *const optr::Report,
     /// Compiler-stage parallelism: worker count for the parallel frontiers (0/1 = serial). Set by
     /// the driver from --jobs before run_package; the parallel cc window reads its own copy.
     pub(package) jobs: u32,

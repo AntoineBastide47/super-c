@@ -292,7 +292,7 @@ const ALIGN_SRC: str = "const WIDTH: u32 = 64;\n\n@align(WIDTH)\nstruct S {\n   
 const RENAME_SRC: str = "fn foo() i32 {\n    return 1;\n}\n\nfn bar() i32 {\n    return foo();\n}\n\npub fn run() i32 {\n    return bar() - 1;\n}\n";
 const IFACE_SRC: str = "interface Greet {\n    fn hi(self: &Self) i32;\n}\n\nstruct S {\n    pub x: i32,\n}\n\nextend S as Greet {\n    pub fn hi(self: &Self) i32 {\n        return self.x;\n    }\n}\n\npub fn run() i32 {\n    let s = S { x: 1 };\n    return s.hi() - 1;\n}\n";
 const CR_DOC: str = "// Doubles\r// its input.\r@noinline\rfn twice(x: i32) i32 {\r    return x * 2;\r}\r\rpub fn run() i32 {\r    return twice(0);\r}\r";
-const REFLECT_SRC: str = "struct P {\n    @reflect(hidden)\n    pub x: i32,\n}\n\nfn count<T>(v: &T) usize {\n    let ti = type_info::<T>();\n    let mut n = ti.methods.len;\n    inline for f in fields(v) {\n        if f.has_meta(\"hidden\") {\n            n += f.index;\n        }\n    }\n    return n;\n}\n\nenum E {\n    A,\n    B,\n}\n\nfn tag(e: &E) i32 {\n    let mut t = 0;\n    inline for v in variants(e) {\n        if v.is_active {\n            t = v.tag;\n        }\n    }\n    return t;\n}\n\npub fn run() i32 {\n    let p = P { x: 1 };\n    let m = type_info::<P>().method(\"none\");\n    return count(&p) as i32 + tag(&E::A) + m.is_some() as i32;\n}\n";
+const REFLECT_SRC: str = "struct P {\n    @reflect(hidden)\n    pub x: i32,\n}\n\nfn count<T>(v: &T) usize {\n    let ti = Reflect::type_info::<T>();\n    let mut n = ti.methods.len;\n    inline for f in Reflect::fields(v) {\n        if f.has_meta(\"hidden\") {\n            n += f.index;\n        }\n    }\n    return n;\n}\n\nenum E {\n    A,\n    B,\n}\n\nfn tag(e: &E) i32 {\n    let mut t = 0;\n    inline for v in Reflect::variants(e) {\n        if v.is_active {\n            t = v.tag;\n        }\n    }\n    return t;\n}\n\npub fn run() i32 {\n    let p = P { x: 1 };\n    let m = Reflect::type_info::<P>().method(\"none\");\n    return count(&p) as i32 + tag(&E::A) + m.is_some() as i32;\n}\n";
 const HEADER_SRC: str = "extern \"C\" \"time.h\" {\n    struct tm {\n        /// Seconds after the minute.\n        pub tm_sec: i32,\n        pub tm_min: i32,\n    }\n}\n\npub fn run() i32 {\n    let t = tm { tm_sec: 1 };\n    return t.tm_sec - 1;\n}\n";
 const NAV_MAIN: str = "import nav_mod;\nimport align_mod;\nimport rename_mod;\nimport iface_mod;\nimport cr_mod;\nimport reflect_mod;\nimport header_mod;\n\nfn main() i32 {\n    return nav_mod::run() + align_mod::run() + rename_mod::run() + iface_mod::run() + cr_mod::run() + reflect_mod::run() + header_mod::run();\n}\n";
 
@@ -399,14 +399,14 @@ fn lsp_navigation_and_hover_suite() {
     push_req_at(&mut ses, root, "src/cr_mod.spc", 20, "textDocument/hover", 8, 12);
 
     // Reflection hovers on reflect_mod.spc.
-    push_req_at(&mut ses, root, "src/reflect_mod.spc", 21, "textDocument/hover", 6, 14);
+    push_req_at(&mut ses, root, "src/reflect_mod.spc", 21, "textDocument/hover", 6, 23);
     push_req_at(&mut ses, root, "src/reflect_mod.spc", 22, "textDocument/hover", 7, 20);
-    push_req_at(&mut ses, root, "src/reflect_mod.spc", 23, "textDocument/hover", 8, 21);
+    push_req_at(&mut ses, root, "src/reflect_mod.spc", 23, "textDocument/hover", 8, 30);
     push_req_at(&mut ses, root, "src/reflect_mod.spc", 24, "textDocument/hover", 9, 14);
     push_req_at(&mut ses, root, "src/reflect_mod.spc", 25, "textDocument/hover", 10, 20);
     push_req_at(&mut ses, root, "src/reflect_mod.spc", 26, "textDocument/hover", 24, 14);
     push_req_at(&mut ses, root, "src/reflect_mod.spc", 27, "textDocument/hover", 25, 19);
-    push_req_at(&mut ses, root, "src/reflect_mod.spc", 28, "textDocument/hover", 33, 30);
+    push_req_at(&mut ses, root, "src/reflect_mod.spc", 28, "textDocument/hover", 33, 39);
 
     // Header type field hover + definition on header_mod.spc.
     push_req_at(&mut ses, root, "src/header_mod.spc", 29, "textDocument/hover", 10, 15);

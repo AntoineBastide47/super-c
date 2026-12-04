@@ -179,7 +179,7 @@ fn declarations_are_checked() {
 // is compiled.
 @test
 fn instances_through_bounds_and_dyn_are_checked() {
-    let decl = "interface Lane {}\nextend f32 as Lane {}\ninterface Take<R> { fn take(self: &Self, r: &R) usize; }\nextend<T: Lane, const N: usize> T as Take<[f32; N]> {\n    fn take(self: &Self, r: &[f32; N]) usize {\n        let b: [u8; N - 2] = unsafe zeroed::<[u8; N - 2]>();\n        return unsafe b[0] as usize;\n    }\n}\n";
+    let decl = "interface Lane {}\nextend f32 as Lane {}\ninterface Take<R> { fn take(self: &Self, r: &R) usize; }\nextend<T: Lane, const N: usize> T as Take<[f32; N]> {\n    fn take(self: &Self, r: &[f32; N]) usize {\n        let b: [u8; N - 2] = unsafe Reflect::zeroed::<[u8; N - 2]>();\n        return unsafe b[0] as usize;\n    }\n}\n";
     let mut bound = String::from_str(decl);
     bound.push_str(
         "fn via<U: Take<[f32; 1]>>(u: U) usize { return u.take(&[1.0]); }\nfn main() i32 {\n    return via(1.0f32) as i32;\n}\n",
@@ -219,7 +219,7 @@ extend<T: Lane + Copy> T as Dup {
     pub fn dup(self: &Self) T { return *self; }
 }
 fn has<T>(name: str) bool {
-    return type_info::<T>().method(name).is_some();
+    return Reflect::type_info::<T>().method(name).is_some();
 }
 fn main() i32 {
     if !has::<P>("twice") || !has::<P>("dup") || !has::<Q>("twice") || has::<Q>("dup") || has::<i8>("twice") {
@@ -405,7 +405,7 @@ fn instances_meet_default_bounds() {
 }
 fn sum_fields<T>(v: &T) i32 {
     let mut n: i32 = 0;
-    inline for f in fields(v) {
+    inline for f in Reflect::fields(v) {
         n += one(&f.value);
     }
     return n;
