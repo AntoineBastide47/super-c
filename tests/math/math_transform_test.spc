@@ -9,6 +9,7 @@ import std::math::mat as *;
 import std::math::quat as *;
 import std::math::geometric as *;
 import std::math::elementary as *;
+import std::math::compare as *;
 import std::math::transform as *;
 
 // Every component of `a` within `eps` of `b`.
@@ -246,7 +247,7 @@ fn slow_forms_match() {
     let axis = vec3::new(1.0, -2.0, 0.5);
     assert(near_mat(rotate_slow(m, 0.7, axis), rotate(m, 0.7, axis), 1e-5));
     let v = vec3::new(2.0, -3.0, 0.25);
-    assert(scale_slow(m, v) == scale(m, v));
+    assert(all(scale_slow(m, v).equal(scale(m, v))));
 }
 
 @test
@@ -453,8 +454,8 @@ fn transform_builders_start_from_identity() {
     let v = vec3::new(1.5, -2.0, 0.25);
     assert(translate_matrix(v) == translate(mat4::identity(), v));
     assert(translate_matrix(v)[3] == vec4::new(1.5, -2.0, 0.25, 1.0));
-    assert(scale_matrix(v) == scale(mat4::identity(), v));
-    assert(scale_matrix(v) == diagonal4x4(v.append(1.0)));
+    assert(all(scale_matrix(v).equal(scale(mat4::identity(), v))));
+    assert(all(scale_matrix(v).equal(diagonal4x4(v.append(1.0)))));
     let axis = dvec3::new(1.0, 2.0, -3.0);
     assert(rotate_matrix(0.75f64, axis) == rotate(dmat4::identity(), 0.75f64, axis));
     assert(near_mat(rotate_matrix(0.75f64, axis), rotate_slow(dmat4::identity(), 0.75f64, axis), 1e-15));

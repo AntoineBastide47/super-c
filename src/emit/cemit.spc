@@ -12624,6 +12624,26 @@ extend CEmit {
     // unsigned `<<` (C computes it in int, the helper truncates), and `/ % >>` and wide unsigned `<<`
     // unless a constant right operand rules their trap out (a nonzero divisor other than a signed -1, a
     // count below the width).
+    // The total-order key function of comparison `rv` of a type parameter's values (`ir::generic_cmp`)
+    // that are floats (`rm`, `rt`: their type in the instance), else "".
+    fn total_key_fn(self: &Self, rv: &ir::Rvalue, rm: ModuleId, rt: TypeId) str<'static> {
+        if !ir::generic_cmp(rv) {
+            return "";
+        }
+        let y = *unsafe (*self.p().module_ast_const(rm)).type_at(rt);
+        if y.kind != TypeKind::TYPE_BUILTIN {
+            return "";
+        }
+        let bt = unsafe y.as_data.builtin;
+        return if bt == BuiltinType::BT_F32 {
+            "__sc_tkey_f32"
+        } else if bt == BuiltinType::BT_F64 {
+            "__sc_tkey_f64"
+        } else {
+            ""
+        };
+    }
+
     fn arith_fn(self: &mut Self, b: &ir::CoreBody, rv: &ir::Rvalue, bt: &mut BuiltinType) str<'static> {
         let mut rm = b.module;
         let mut rt = TYPE_NONE;
@@ -18026,6 +18046,25 @@ extend CEmit {
                 }
                 dst.push_str(")");
                 return okf;
+            }
+            // A comparison of a type parameter's values that are floats: their `Eq` and `Ord`, the total
+            // order of the encodings (`__sc_tkey_*`).
+            let tk = self.total_key_fn(&rv, rm4, rt4);
+            if tk.len() != 0 {
+                dst.push_str("(");
+                dst.push_str(tk);
+                dst.push_str("(");
+                let mut okt = self.emit_op_d(b, rv.a, aref, dst);
+                dst.push_str(") ");
+                dst.push_str(CEmit::c_binop(t));
+                dst.push_str(" ");
+                dst.push_str(tk);
+                dst.push_str("(");
+                if okt {
+                    okt = self.emit_op_d(b, rv.b, bref, dst);
+                }
+                dst.push_str("))");
+                return okt;
             }
             let mut x = rv.a;
             let r = self.cmp_fold(b, &rv, &mut x);

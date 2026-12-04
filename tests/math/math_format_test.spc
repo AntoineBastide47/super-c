@@ -148,22 +148,35 @@ fn text_is_cut_at_4095_bytes() {
     assert(full.as_str().starts_with(first));
 }
 
+// `==` is the total order of the encodings: zeros of other signs are other values, and equal values hash
+// alike.
 @test
-fn signed_zeros_hash_equally() {
+fn signed_zeros_are_other_values() {
     let (a, b) = (vec2::new(0.0, -0.0), vec2::new(-0.0, 0.0));
-    assert_eq(hash(&a), hash(&b));
+    assert(a != b);
+    let a2 = vec2::new(0.0, -0.0);
+    assert_eq(hash(&a), hash(&a2));
+    assert_eq(hash(&a), hash_all::<f32>([0.0, -0.0]));
     let (c, d) = (dvec1::new(-0.0), dvec1::new(0.0));
-    assert_eq(hash(&c), hash(&d));
-    let (e, f) = (quat::new(-0.0, 0.0, -0.0, 0.0), quat::new(0.0, -0.0, 0.0, -0.0));
-    assert_eq(hash(&e), hash(&f));
+    assert(c != d);
+    assert_eq(hash(&c), hash_all::<f64>([-0.0]));
     let m = mat2::cols(vec2::new(-0.0, 1.0), vec2::new(2.0, 0.0));
-    let n = mat2::cols(vec2::new(0.0, 1.0), vec2::new(2.0, -0.0));
-    assert_eq(hash(&m), hash(&n));
-    assert(vec2::new(0.0, -0.0) == vec2::new(-0.0, 0.0));
+    assert_eq(hash(&m), hash_all::<f32>([-0.0, 1.0, 2.0, 0.0]));
     let p = dualquat::new(quat::new(1.0, -0.0, 0.0, 0.0), quat::new(0.0, 0.0, -0.0, 2.0));
     let q = dualquat::new(quat::new(1.0, 0.0, -0.0, 0.0), quat::new(-0.0, 0.0, 0.0, 2.0));
-    assert(p == q);
-    assert_eq(hash(&p), hash(&q));
+    assert(p != q);
+    let p2 = dualquat::new(quat::new(1.0, -0.0, 0.0, 0.0), quat::new(0.0, 0.0, -0.0, 2.0));
+    assert(p == p2);
+    assert_eq(hash(&p), hash(&p2));
+}
+
+// The hash of `xs`, each fed to a fresh `DefaultHasher` by its own `Hash`, in order.
+fn hash_all<T: Hash + Copy>(xs: []T) u64 {
+    let mut h = DefaultHasher::new();
+    for x in xs {
+        x.hash_into(&mut h);
+    }
+    return h.finish();
 }
 
 // The hash of the words `ws` fed to a fresh `DefaultHasher`, in order.
@@ -175,8 +188,8 @@ fn stream(ws: []u64) u64 {
     return h.finish();
 }
 
-// A vector, matrix or quaternion feeds one word per component, x (column 0) first: an integer's value
-// sign-extended, a bool as 0 or 1, a float's bits with both zeros as 0.
+// A vector, matrix or quaternion feeds its components, x (column 0) first: an integer's value
+// sign-extended as one word, a bool as 0 or 1, a float by its own hash (its encoding).
 @test
 fn hash_values() {
     let (iv1, iv3) = (ivec1::new(-5), ivec3::new(1, 2, 3));
@@ -187,11 +200,11 @@ fn hash_values() {
     let bv = bvec2::new(true, false);
     assert_eq(hash(&bv), stream([1u64, 0]));
     let (v, dv) = (vec2::new(1.0, -0.0), dvec2::new(1.0, 0.0));
-    assert_eq(hash(&v), stream([f32_bits(1.0) as u64, 0]));
-    assert_eq(hash(&dv), stream([f64_bits(1.0), 0]));
+    assert_eq(hash(&v), hash_all::<f32>([1.0, -0.0]));
+    assert_eq(hash(&dv), hash_all::<f64>([1.0, 0.0]));
     // `new` takes w first; the hash feeds x, y, z, then w.
     let q = quat::new(1.0, 0.0, -0.0, 2.0);
-    assert_eq(hash(&q), stream([0u64, 0, f32_bits(2.0) as u64, f32_bits(1.0) as u64]));
+    assert_eq(hash(&q), hash_all::<f32>([0.0, -0.0, 2.0, 1.0]));
 }
 
 @test
@@ -201,12 +214,15 @@ fn maps_keyed_by_vectors() {
         m.insert(vec3::new(i as f32, (i * 2) as f32, -0.5), i);
     }
     m.insert(vec3::new(0.0, 0.0, -0.5), 1000);
+    // `==` is the total order: a negative zero is another key.
     m.insert(vec3::new(-0.0, -0.0, -0.5), 2000);
-    assert_eq(m.len(), 100);
+    assert_eq(m.len(), 101);
     let zero = vec3::new(0.0, 0.0, -0.5);
+    let negzero = vec3::new(-0.0, -0.0, -0.5);
     let present = vec3::new(42.0, 84.0, -0.5);
     let absent = vec3::new(42.0, 84.0, 0.5);
-    assert_eq(*m.get(&zero).unwrap(), 2000);
+    assert_eq(*m.get(&zero).unwrap(), 1000);
+    assert_eq(*m.get(&negzero).unwrap(), 2000);
     assert_eq(*m.get(&present).unwrap(), 42);
     assert(m.get(&absent).is_none());
     let mut b = Map::<bvec2, i32>::new();

@@ -179,7 +179,7 @@ const AGAROSE: [f64; 504] = [
 // Integer functions.
 
 // The build proves the integer laws for every input: leading zeros against the highest one bit, the
-// logarithm of a power of two, small powers and both modulos.
+// logarithm of a power of two, `u32` powers at every exponent, `i32` powers up to 2 and both modulos.
 lemma nlz_is_31_minus_msb(x: u32)
     requires x != 0
     ensures nlz(x) as i32 == 31 - find_msb::<u32, u32, i32>(x)
@@ -194,10 +194,18 @@ lemma log2_of_a_power_of_two(k: u32)
     ensures log2_int::<u32, u32>(1u32 << k) == k
 {}
 
-lemma small_powers_u32(x: u32)
-    ensures pow_int(x, 0) == 1 && pow_int(x, 1) == x && pow_int(x, 2) == x.wrapping_mul(x)
-    ensures pow_int(x, 3) == x.wrapping_mul(x).wrapping_mul(x)
+lemma pow_u32_is_repeated_multiplication(x: u32, n: u32)
+    ensures pow_int(x, n) == pow_u32(x, n)
 {}
+
+lemma pow_u32_step(x: u32, n: u32)
+    requires n < 0xFFFFFFFF
+    ensures pow_int(x, n + 1) == pow_int(x, n).wrapping_mul(x)
+{
+    pow_u32_is_repeated_multiplication(x, n + 1);
+    pow_u32_is_repeated_multiplication(x, n);
+    assert pow_u32(x, n + 1) == pow_u32(x, n).wrapping_mul(x) by {};
+}
 
 lemma small_powers_i32(x: i32)
     requires -46340 <= x && x <= 46340

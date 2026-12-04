@@ -793,7 +793,10 @@ fn slices_of_integers_compare_their_bytes() {
     let s: [i64; 2] = [-1, 7];
     let t: [i64; 2] = [-1, 7];
     assert(s[0..2] == t[0..2]);
+    // Floats compare by their `Eq`, the total order of the encodings: zeros of other signs differ, a NaN
+    // equals itself.
     let f: [f64; 2] = [0.0, 1.0];
     let g: [f64; 2] = [-0.0, 1.0];
-    assert(f[0..2] == g[0..2]);
+    let n: [f64; 2] = [0.0 / 0.0, 1.0];
+    assert(f[0..2] != g[0..2] && f[0..2] == f[0..2] && n[0..2] == n[0..2]);
 }

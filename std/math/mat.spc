@@ -425,15 +425,20 @@ const fn col_range(r: Range<usize>, n: usize, name: str) (usize, usize) {
     return (r.start, hi);
 }
 
-// `==`: every column equal.
+// `==`: every column equal (`Vec`'s `==`).
 extend<T: Scalar, const C: usize, const R: usize> Mat<T, C, R> as Eq {
     pub fn eq(self: &Mat<T, C, R>, other: &Mat<T, C, R>) bool {
-        for i in 0..C {
-            if unsafe {
-                self.c[i] != other.c[i]
-            } {
-                return false;
+        // Component by component, with no call: the components are read in one memory state.
+        let mut i: usize = 0;
+        while i < C {
+            let mut j: usize = 0;
+            while j < R {
+                if self.c[i].e[j] != other.c[i].e[j] {
+                    return false;
+                }
+                j += 1;
             }
+            i += 1;
         }
         return true;
     }

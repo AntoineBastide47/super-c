@@ -263,7 +263,7 @@ fn ray_sphere_point_cases() {
         -2.0f32,
     );
     assert(neg);
-    assert(n_neg == vec3::new(1.0, 0.0, 0.0));
+    assert(all(n_neg.equal(vec3::new(1.0, 0.0, 0.0))));
 }
 
 // Position 1 is the near crossing when it is ahead of point0, else the far one; the line extends both

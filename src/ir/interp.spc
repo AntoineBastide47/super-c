@@ -170,6 +170,22 @@ pub(package) struct ItemFail {
     pub(package) flen: u32,
 }
 
+// The total-order key of float `f` of type `tb` (`f32`, held widened, or `f64`): its encoding's bits
+// (in the top 32 bits for `f32`), every bit flipped for a negative value, the sign bit for another
+// (`f32`'s and `f64`'s `Eq` and `Ord`).
+const fn total_key(f: f64, tb: BuiltinType) u64 {
+    let u = if tb == BuiltinType::BT_F32 {
+        (f as f32).to_bits() as u64 << 32
+    } else {
+        f.to_bits()
+    };
+    return if u >> 63 != 0 {
+        ~u
+    } else {
+        u ^ 0x8000_0000_0000_0000u64
+    };
+}
+
 pub(package) struct IVal {
     pub(package) kind: u8,
     pub(package) tm: ModuleId, // the module whose type pool `ty` indexes
@@ -6854,6 +6870,24 @@ extend Interp {
             }
             if l.kind == IV_OBJ && rv.c != TokenType::EqualEqual as u8 && rv.c != TokenType::BangEqual as u8 {
                 return self.vec_rvalue(b, &rv, l, r, none());
+            }
+            // A comparison of a type parameter's values that are floats: their `Eq` and `Ord`, the total
+            // order of the encodings.
+            if l.kind == IV_FLOAT && r.kind == IV_FLOAT && ir::generic_cmp(&rv) {
+                let mut tb = BuiltinType::BT_F64;
+                let _ = self.bt_of(l.tm, l.ty, &mut tb);
+                if tb == BuiltinType::BT_F32 || tb == BuiltinType::BT_F64 {
+                    let (kl, kr) = (total_key(l.f, tb), total_key(r.f, tb));
+                    let res = switch rv.c as TokenType {
+                        EqualEqual => kl == kr,
+                        BangEqual => kl != kr,
+                        LessThan => kl < kr,
+                        LessThanEqual => kl <= kr,
+                        GreaterThan => kl > kr,
+                        _ => kl >= kr,
+                    };
+                    return iv_bool(b.module, rv.target, res);
+                }
             }
             return self.binary(l, r, rv.c, b.module, rv.target);
         }

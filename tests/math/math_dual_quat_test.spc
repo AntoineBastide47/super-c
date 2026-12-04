@@ -176,7 +176,8 @@ fn neg_add_eq() {
     assert(a == a);
     assert(a != b);
     let nan = dualquat::new(quat::new(f32::nan(), 0.0, 0.0, 0.0), quat::identity());
-    assert(nan != nan);
+    assert(nan == nan);
+    assert(!all(nan.real.equal(nan.real)));
 }
 
 // A rigid transform moves a point by its rotation then its translation; a vec4 keeps its w.

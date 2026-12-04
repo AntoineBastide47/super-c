@@ -318,10 +318,10 @@ fn triangle_normal_winding() {
     let o = vec3::new(0.0, 0.0, 0.0);
     let x = vec3::new(1.0, 0.0, 0.0);
     let y = vec3::new(0.0, 1.0, 0.0);
-    assert(triangle_normal(o, x, y) == vec3::new(0.0, 0.0, 1.0));
-    assert(triangle_normal(o, y, x) == vec3::new(0.0, 0.0, -1.0));
+    assert(all(triangle_normal(o, x, y).equal(vec3::new(0.0, 0.0, 1.0))));
+    assert(all(triangle_normal(o, y, x).equal(vec3::new(0.0, 0.0, -1.0))));
     let d = triangle_normal(dvec3::new(0.0, 0.0, 0.0), dvec3::new(0.0, 2.0, 0.0), dvec3::new(0.0, 0.0, 2.0));
-    assert(d == dvec3::new(1.0, 0.0, 0.0));
+    assert(all(d.equal(dvec3::new(1.0, 0.0, 0.0))));
     let degenerate = triangle_normal(o, x, vec3::new(2.0, 0.0, 0.0));
     assert(degenerate.x().is_nan() && degenerate.y().is_nan() && degenerate.z().is_nan());
 }

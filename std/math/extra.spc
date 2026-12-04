@@ -1232,14 +1232,33 @@ extend i32 as PowSqrtMod {
     }
 }
 
+/// `x` multiplied `n` times, modulo 2^32: the value of `pow_int` on `u32`.
+pub spec fn pow_u32(x: u32, n: u32) u32
+    decreases n
+{
+    if n == 0 {
+        return 1;
+    }
+    return pow_u32(x, n - 1).wrapping_mul(x);
+}
+
 extend u32 as PowSqrtMod {
-    pub const fn pow_int(self: u32, y: u32) u32 {
+    pub const fn pow_int(self: u32, y: u32) u32
+        ensures |r| r == pow_u32(self, y)
+        decreases y
+    {
         if y == 0 {
             return 1;
         }
         let mut result = self;
-        for _ in 1..y {
+        assert pow_u32(self, 0) == 1 by {};
+        let mut i: u32 = 1;
+        while i < y
+            invariant 1 <= i && i <= y && result == pow_u32(self, i)
+            decreases y - i
+        {
             result = result.wrapping_mul(self);
+            i += 1;
         }
         return result;
     }

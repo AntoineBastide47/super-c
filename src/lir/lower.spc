@@ -5385,6 +5385,13 @@ extend Lower {
         let sa = Lower::signed(c, am, at);
         let sb = Lower::signed(c, bm, bt);
         if cmp {
+            // A comparison of a type parameter's values that are floats: their `Eq` and `Ord`, the total
+            // order of the encodings (`total_key`).
+            if irc::generic_cmp(&rv) && is_float(self.vty(x)) && self.vty(x) == self.vty(y) {
+                let kx = self.total_key(x);
+                let ky = self.total_key(y);
+                return self.compare(t, kx, ky, false, false);
+            }
             return self.compare(t, x, y, sa, sb);
         }
         let shift = t == tt::TokenType::LeftShift || t == tt::TokenType::RightShift;
@@ -5488,6 +5495,20 @@ extend Lower {
         }
         let k = b.constants[op.data as usize];
         return k.kind == irc::CK_INT && k.int_value(Lower::const_src(c, b, &k), out);
+    }
+
+    // The total-order key of float `v` (the C runtime's `__sc_tkey_*`): its bits as an unsigned integer of
+    // its width, every bit flipped for a negative value, the sign bit for another.
+    fn total_key(self: &mut Self, v: Value) Value {
+        let wide = self.vty(v) == T_F64;
+        let it = ast::pick(wide, T_I64, T_I32);
+        let w: u64 = ast::pick(wide, 64u64, 32u64);
+        let u = self.inst(O_BITCAST, it, 0, v, VNONE, VNONE);
+        let sh = self.iconst(it, w - 1);
+        let neg = self.arith(O_ASHR, u, sh);
+        let top = self.iconst(it, 1u64 << w - 1);
+        let m = self.arith(O_OR, neg, top);
+        return self.arith(O_XOR, u, m);
     }
 
     // A comparison of two scalars: at the wider integer type, signed when that one is.

@@ -5697,7 +5697,25 @@ extend Lowerer {
         // comparison side such as `mk() == s`) is dropped by its scope.
         self.own_operand(lop, d.left);
         self.own_operand(rop, d.right);
-        return self.rv_out(dest, ir::rv(ir::RV_BINARY, lop, rop, d.op as u8, ty), sp);
+        // A comparison of a type parameter's values: the type's `Eq` and `Ord`, which for `f32` and `f64`
+        // are the total order of the encodings, not the IEEE operators. The rvalue's item marks it
+        // (`ir::generic_cmp`), which each evaluator reads where the operands are floats.
+        let mut rv = ir::rv(ir::RV_BINARY, lop, rop, d.op as u8, ty);
+        if self.param_cmp(d.left, d.op) {
+            rv.item = DefId { module: self.module, node: id };
+        }
+        return self.rv_out(dest, rv, sp);
+    }
+
+    // Whether comparison `op` has a left operand `left` of a type parameter's type (`lower_binary_rest`).
+    fn param_cmp(self: &Self, left: NodeId, op: tt::TokenType) bool {
+        let cmp = op == tt::TokenType::EqualEqual || op == tt::TokenType::BangEqual || op == tt::TokenType::LessThan || op == tt::TokenType::LessThanEqual || op == tt::TokenType::GreaterThan || op == tt::TokenType::GreaterThanEqual;
+        let raw = self.f.node_type(left);
+        if !cmp || raw == TYPE_NONE || raw == TYPE_ERROR {
+            return false;
+        }
+        let rk = unsafe (&*(&*self.pkg).module_ast_const(self.module)).type_at(raw).kind;
+        return rk == TypeKind::TYPE_GENERIC || rk == TypeKind::TYPE_ASSOC;
     }
 
     // An operator method call (binary/compound/unary/index overloads) after the receiver: `lop` is the

@@ -165,18 +165,20 @@ fn quat_rotates_vectors() {
 fn quat_inverse() {
     let p = Quat::<f32>::new(1.0, 2.0, 3.0, 4.0);
     assert(near_quat(p * inverse(p), Quat::<f32>::identity(), 0.0001));
-    assert(inverse(Quat::<f32>::new(2.0, 0.0, 0.0, 0.0)) == Quat::<f32>::new(0.5, 0.0, 0.0, 0.0));
-    assert(inverse(dquat::new(0.0, 0.0, 2.0, 0.0)) == dquat::new(0.0, 0.0, -0.5, 0.0));
+    assert(all(inverse(Quat::<f32>::new(2.0, 0.0, 0.0, 0.0)).equal(Quat::<f32>::new(0.5, 0.0, 0.0, 0.0))));
+    assert(all(inverse(dquat::new(0.0, 0.0, 2.0, 0.0)).equal(dquat::new(0.0, 0.0, -0.5, 0.0))));
 }
 
 @test
-fn quat_equality_is_ieee() {
+fn quat_equality_is_total_order() {
     let p = Quat::<f32>::new(1.0, 0.0, 2.0, 3.0);
-    assert(p == Quat::<f32>::new(1.0, -0.0, 2.0, 3.0));
+    assert(p != Quat::<f32>::new(1.0, -0.0, 2.0, 3.0));
+    assert(all(p.equal(Quat::<f32>::new(1.0, -0.0, 2.0, 3.0))));
     assert(p != Quat::<f32>::new(1.0, 0.0, 2.0, 4.0));
     let n = Quat::<f32>::new(f32::nan(), 0.0, 0.0, 0.0);
-    assert(n != n);
-    assert(!(n == n));
+    assert(n == n);
+    assert(!(n != n));
+    assert(!all(n.equal(n)));
 }
 
 @test

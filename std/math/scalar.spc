@@ -20,8 +20,9 @@ extern "C" {
     fn nextafterf(x: f32, y: f32) f32;
 }
 
-/// A vector element: `bool` or a `Scalar`. `equal` and `not_equal` are IEEE for floats.
-pub interface Elem: Copy {
+/// A vector element: `bool` or a `Scalar`. `equal` and `not_equal` are IEEE for floats; `==` is the type's
+/// `Eq`, a float's total order.
+pub interface Elem: Copy + Eq {
     fn equal(self: Self, other: Self) bool;
     fn not_equal(self: Self, other: Self) bool;
 }

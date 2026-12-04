@@ -397,13 +397,17 @@ extend<const N: usize> Vec<bool, N> as BitOr {
     }
 }
 
-// `==`: every component equal, IEEE for floats; `!=` is its negation.
+// `==`: every component equal by its own `Eq` (a float's total order: `NaN == NaN`, `-0.0 != 0.0`); `!=` is
+// its negation. `equal` compares IEEE.
 extend<T: Elem, const N: usize> Vec<T, N> as Eq {
     pub fn eq(self: &Vec<T, N>, other: &Vec<T, N>) bool {
-        for i in 0..N {
-            if !unsafe self.e[i].equal(other.e[i]) {
+        // A loop with no call: the components are read in one memory state.
+        let mut i: usize = 0;
+        while i < N {
+            if self.e[i] != other.e[i] {
                 return false;
             }
+            i += 1;
         }
         return true;
     }

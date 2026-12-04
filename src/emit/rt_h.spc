@@ -277,6 +277,11 @@ inline T __sc_rem_##S(T __a, T __b) { if (__b == 0) __sc_panic("attempt to calcu
 inline T __sc_not_##S(T __a) { return (T)~(U)__a; } \
 inline T __sc_div_##S(T __a, T __b) { if (__b == 0) __sc_panic("attempt to divide by zero"); return (T)(__a / __b); } \
 inline T __sc_rem_##S(T __a, T __b) { if (__b == 0) __sc_panic("attempt to calculate the remainder with a divisor of zero"); return (T)(__a % __b); }
+/* The total order of a float's encodings, which `f32`'s and `f64`'s `Eq` and `Ord` define and generic
+   code's comparisons follow: the bits as an unsigned key, every bit flipped for a negative value, the sign
+   bit for another. Equal keys are equal encodings. */
+inline uint32_t __sc_tkey_f32(float __x) { uint32_t __u; __builtin_memcpy(&__u, &__x, 4); return __u >> 31 ? ~__u : __u ^ 0x80000000u; }
+inline uint64_t __sc_tkey_f64(double __x) { uint64_t __u; __builtin_memcpy(&__u, &__x, 8); return __u >> 63 ? ~__u : __u ^ 0x8000000000000000ull; }
 /* Float to integer `as` saturates: NaN is 0, a value past either end is that end. */
 #define SC_F2I_SIGNED(T, S, MIN, MAX) \
 inline T __sc_f2i_##S(double __x) { return __x != __x ? (T)0 : __x <= (double)MIN ? (T)MIN : __x >= (double)MAX + 1.0 ? (T)MAX : (T)__x; }
@@ -611,6 +616,7 @@ inline uint16_t sc_f32_to_f16(float sc_x) { (void)sc_x; abort(); }
 #endif
 /* The external declaration of every helper above, for the registry unit. */
 #define SC_RT_EXTERNS SC_RT_ATOMIC_NAMES SC_RT_X(__sc_bounds) SC_RT_X(__sc_range) SC_RT_X(__sc_bounds_group) SC_RT_X(__sc_fits) \
+SC_RT_X(__sc_tkey_f32) SC_RT_X(__sc_tkey_f64) \
 SC_SIGNED_TYPES(SC_SIGNED_NAMES) SC_UNSIGNED_TYPES(SC_UNSIGNED_NAMES) SC_F2I_SIGNED_TYPES(SC_F2I_SIGNED_NAMES) \
 SC_F2I_UNSIGNED_TYPES(SC_F2I_UNSIGNED_NAMES) SC_RT_X(__sc_chunk_end) SC_RT_X(sc_ctz64) SC_RT_X(sc_clz64) \
 SC_RT_X(sc_popcount64) SC_RT_X(sc_bitrev64) SC_RT_X(sc_wadd64) SC_RT_X(sc_wsub64) SC_RT_X(sc_wmul64) SC_RT_X(sc_wshl64) \

@@ -800,9 +800,9 @@ fn mat_division() {
 
 @test
 fn mat_inverse_exact() {
-    assert(inverse(mat2::new(4.0, 0.0, 0.0, 2.0)) == mat2::new(0.25, 0.0, 0.0, 0.5));
-    assert(inverse(mat3::diagonal(2.0)) == mat3::diagonal(0.5));
-    assert(inverse(dmat4::diagonal(4.0)) == dmat4::diagonal(0.25));
+    assert(all(inverse(mat2::new(4.0, 0.0, 0.0, 2.0)).equal(mat2::new(0.25, 0.0, 0.0, 0.5))));
+    assert(all(inverse(mat3::diagonal(2.0)).equal(mat3::diagonal(0.5))));
+    assert(all(inverse(dmat4::diagonal(4.0)).equal(dmat4::diagonal(0.25))));
     let s = inverse(mat2::new(1.0, 2.0, 2.0, 4.0));
     assert(s[0][0].is_inf() || s[0][0].is_nan());
 }
@@ -820,14 +820,16 @@ fn mat_cast_and_constructors() {
 }
 
 @test
-fn mat_float_equality_is_ieee() {
+fn mat_float_equality_is_total_order() {
     let mut m = mat2::identity();
     assert(m == mat2::identity());
     m[1][0] = -0.0;
-    assert(m == mat2::identity());
+    assert(m != mat2::identity());
+    assert(all(m.equal(mat2::identity())));
     m[0][1] = f32::nan();
-    assert(m != m);
-    assert(!(m == m));
+    assert(m == m);
+    assert(!(m != m));
+    assert(!all(m.equal(m)));
 }
 
 @test
@@ -872,7 +874,7 @@ fn mat_const_initializers() {
     assert(M2 == mat4::diagonal(2.0));
     assert(T23 == mat3x2::new(0.0, 3.0, 1.0, 4.0, 2.0, 5.0));
     assert(DET == -2.0);
-    assert(INV == mat2::new(0.25, 0.0, 0.0, 0.5));
+    assert(all(INV.equal(mat2::new(0.25, 0.0, 0.0, 0.5))));
     assert(OUTER == mat3x2::new(3.0, 6.0, 4.0, 8.0, 5.0, 10.0));
     assert(IM == imat3::diagonal(3));
     assert(PROD == mat2::new(1.0, 2.0, 9.0, 12.0));
@@ -984,5 +986,11 @@ fn inverse_const_initializers() {
     assert(INV4 == inverse(m4));
     assert(AFF3 == affine_inverse(mat3::new(2.0, 0.0, 0.0, 0.0, 4.0, 0.0, 1.0, 2.0, 1.0)));
     assert(AFF4 == affine_inverse(m4));
-    assert(INV4 == mat4::new(0.5, 0.0, 0.0, 0.0, 0.0, 0.25, 0.0, 0.0, 0.0, 0.0, 0.125, 0.0, -0.5, -0.5, -0.375, 1.0));
+    assert(
+        all(
+            INV4.equal(
+                mat4::new(0.5, 0.0, 0.0, 0.0, 0.0, 0.25, 0.0, 0.0, 0.0, 0.0, 0.125, 0.0, -0.5, -0.5, -0.375, 1.0),
+            ),
+        ),
+    );
 }

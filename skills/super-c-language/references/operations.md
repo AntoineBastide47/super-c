@@ -141,7 +141,7 @@ enum, a reference, a slice view or a struct with an `invariant` (or an aggregate
 | `%` | the C `fmod` remainder: the sign of the dividend (`-7.5 % 2.0` is -1.5) |
 | NaN sign and payload of an arithmetic result | not specified: a NaN made from operands that hold no NaN (`inf - inf`, `0.0 / 0.0`) is negative on x86-64 and positive on arm64 |
 | `==`, `<` operators | IEEE: NaN is unordered, `-0.0 == 0.0` |
-| `Eq`, `Ord`, `Hash` | the IEEE 754 total order (`total_cmp`): NaN equals itself, `-0.0` differs from `0.0` |
+| `Eq`, `Ord`, `Hash` | the IEEE 754 total order (`total_key` / `total_cmp`): NaN equals itself, `-0.0` differs from `0.0`. Generic comparisons (`T: Eq`/`Ord`) and `std::math` `Vec`/`Mat`/`Quat`/`DualQuat` `==` use this order; `std::math`'s `.equal(...)` compares IEEE |
 
 ## Pointers
 

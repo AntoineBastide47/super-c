@@ -961,6 +961,12 @@ pub(package) struct Rvalue {
     pub(package) c: u8,
 }
 
+/// Whether rvalue `r` is a comparison of a type parameter's values (an RV_BINARY whose item the lowering
+/// set): the type's `Eq` and `Ord`, which for `f32` and `f64` compare the total order of the encodings.
+pub(package) const fn generic_cmp(r: &Rvalue) bool {
+    return r.kind == RV_BINARY && r.item.node != NODE_NONE;
+}
+
 /// An Rvalue that selects no item.
 pub(package) const fn rv(kind: u8, a: u32, b: u32, c: u8, target: TypeId) Rvalue {
     return Rvalue { a: a, b: b, target: target, item: DefId { module: 0, node: NODE_NONE }, kind: kind, c: c };

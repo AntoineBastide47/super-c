@@ -212,7 +212,7 @@ extend<T: Float> DualQuat<T> as IndexMut<Quat<T>, []mut Quat<T>> {
     }
 }
 
-// `p == q`: both parts IEEE-equal.
+// `p == q`: both parts equal (`Quat`'s `==`).
 extend<T: Float> DualQuat<T> as Eq {
     pub fn eq(self: &DualQuat<T>, other: &DualQuat<T>) bool {
         return self.real == other.real && self.dual == other.dual;

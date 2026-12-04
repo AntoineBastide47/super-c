@@ -147,10 +147,10 @@ extend<T: Float> Quat<T> as IndexMut<T, []mut T> {
     }
 }
 
-// `p == q`: x, y, z and w IEEE-equal.
+// `p == q`: x, y, z and w equal by their `Eq` (a float's total order); `equal` compares IEEE.
 extend<T: Float> Quat<T> as Eq {
     pub fn eq(self: &Quat<T>, other: &Quat<T>) bool {
-        return self.x.equal(other.x) && self.y.equal(other.y) && self.z.equal(other.z) && self.w.equal(other.w);
+        return self.x == other.x && self.y == other.y && self.z == other.z && self.w == other.w;
     }
 }
 

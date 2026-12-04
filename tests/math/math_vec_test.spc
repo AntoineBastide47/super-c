@@ -1,8 +1,9 @@
 // std::math::vec: construction, operators, increments, swizzles, size and casts of vec1 .. vec4 and
 // bvec3, bvec4, the bits of a 0.0 and 1.0 splat, the component count, then the zero sign of negation,
-// IEEE equality, integer wrapping, index traps and constant initializers.
+// total-order equality, integer wrapping, index traps and constant initializers.
 import std::math::scalar as *;
 import std::math::vec as *;
+import std::math::compare as *;
 
 // Every component of `a` within `eps` of `b`.
 fn near<T: Float, const N: usize>(a: Vec<T, N>, b: Vec<T, N>, eps: T) bool {
@@ -839,7 +840,7 @@ fn vec_std_copy() {
         medium3.push(high3[i].cast::<f32>());
         medium2.push(high2[i].cast::<f32>());
     }
-    assert(medium4[0] == vec4::new(0.0, 0.5, 0.0, 2.0));
+    assert(all(medium4[0].equal(vec4::new(0.0, 0.5, 0.0, 2.0))));
     assert(medium3[63] == vec3::new(63.0, 63.5, -63.0));
     assert(medium2[10] == vec2::new(10.0, 10.5));
     let v1 = dvec4::splat(0.25);
@@ -865,7 +866,7 @@ fn vec_length() {
     assert_eq(dvec4::LEN, 4);
 }
 
-// Edge cases: zero sign, IEEE equality, wrapping, indexing and constant initializers.
+// Edge cases: zero sign, total-order equality, wrapping, indexing and constant initializers.
 
 @test
 fn vec_neg_zero_sign() {
@@ -891,12 +892,15 @@ fn vec_neg_zero_sign() {
 }
 
 @test
-fn vec_float_equality_is_ieee() {
+fn vec_float_equality_is_total_order() {
     let n = f32::nan();
-    assert(vec2::new(n, 1.0) != vec2::new(n, 1.0));
-    assert(!(vec2::new(n, 1.0) == vec2::new(n, 1.0)));
-    assert(vec2::new(0.0, 1.0) == vec2::new(-0.0, 1.0));
-    assert(dvec3::splat(-0.0) == dvec3::splat(0.0));
+    assert(vec2::new(n, 1.0) == vec2::new(n, 1.0));
+    assert(!(vec2::new(n, 1.0) != vec2::new(n, 1.0)));
+    assert(!all(vec2::new(n, 1.0).equal(vec2::new(n, 1.0))));
+    assert(vec2::new(0.0, 1.0) != vec2::new(-0.0, 1.0));
+    assert(all(vec2::new(0.0, 1.0).equal(vec2::new(-0.0, 1.0))));
+    assert(dvec3::splat(-0.0) != dvec3::splat(0.0));
+    assert(all(dvec3::splat(-0.0).equal(dvec3::splat(0.0))));
 }
 
 @test

@@ -4,9 +4,8 @@
 // a signed int (a `u32` above `i32::MAX` or a large 64-bit value prints as that int), an `Int<N>` or
 // `UInt<N>` as its decimal value, a float format wider than f64 as its own `to_string`
 // (`Scalar::push_value`), and cut the text at 4095 bytes. There are no precision, width, delimiter or
-// order options. The `Hash` conformances combine
-// the component hashes (an integer's low 64 bits, an f32's or f64's bits, a float format's nearest f64's
-// bits, 0 for both zeros), so values equal under `==` hash equally.
+// order options. The `Hash` conformances write each component through its own `Hash`, in order, so values
+// equal under `==` hash equally.
 import std::math::scalar as *;
 import std::math::vec as *;
 import std::math::mat as *;
@@ -44,30 +43,6 @@ fn push_quat_parts<T: Float>(s: &mut String, q: &Quat<T>) {
     s.push_str("}");
 }
 
-// An integer's value (sign-extended), a float's bits (zero-extended for f32), 0 for +0.0 and -0.0, which
-// compare equal.
-fn component_hash<T: Scalar>(v: T) u64 {
-    if T::is_float() {
-        if sizeof(T) == 4 {
-            // Selected as a u32, then widened: the C compiler vectorizes this form 4 lanes wide, a u64
-            // select 2 lanes wide.
-            let x = v.cast::<f32>();
-            let bits = if x == 0.0 {
-                0u32
-            } else {
-                f32_bits(x)
-            };
-            return bits;
-        }
-        let x = v.cast::<f64>();
-        if x == 0.0 {
-            return 0;
-        }
-        return f64_bits(x);
-    }
-    return v.cast::<i64>() as u64;
-}
-
 extend<T: Scalar, const N: usize> Vec<T, N> as Format {
     /// `<prefix>vecN(x, y, ..)`.
     pub fn fmt(self: &Vec<T, N>) String {
@@ -82,12 +57,11 @@ extend<T: Scalar, const N: usize> Vec<T, N> as Format {
     }
 }
 
-extend<T: Scalar, const N: usize> Vec<T, N> as Hash {
-    /// Every component, x first: an integer's value (sign-extended), a float's bits, 0 for +0.0 and -0.0,
-    /// so vectors equal under `==` (IEEE) hash alike.
+extend<T: Elem + Hash, const N: usize> Vec<T, N> as Hash {
+    /// Every component through its own `hash_into`, x first.
     pub fn hash_into<H: Hasher>(self: &Vec<T, N>, h: &mut H) {
         for i in 0..N {
-            h.write_u64(component_hash(unsafe self.e[i]));
+            self.e[i].hash_into(h);
         }
     }
 }
@@ -113,15 +87,6 @@ extend<const N: usize> Vec<bool, N> as Format {
         }
         s.push_str(")");
         return s;
-    }
-}
-
-extend<const N: usize> Vec<bool, N> as Hash {
-    /// Every component (0 or 1), x first.
-    pub fn hash_into<H: Hasher>(self: &Vec<bool, N>, h: &mut H) {
-        for i in 0..N {
-            h.write_u64((unsafe self.e[i]) as u64);
-        }
     }
 }
 
@@ -151,11 +116,11 @@ extend<T: Scalar, const C: usize, const R: usize> Mat<T, C, R> as Format {
     }
 }
 
-extend<T: Scalar, const C: usize, const R: usize> Mat<T, C, R> as Hash {
+extend<T: Scalar + Hash, const C: usize, const R: usize> Mat<T, C, R> as Hash {
     /// Every column, column 0 first.
     pub fn hash_into<H: Hasher>(self: &Mat<T, C, R>, h: &mut H) {
         for i in 0..C {
-            (unsafe self.c[i]).hash_into(h);
+            self.c[i].hash_into(h);
         }
     }
 }
@@ -172,13 +137,13 @@ extend<T: Float> Quat<T> as Format {
     }
 }
 
-extend<T: Float> Quat<T> as Hash {
-    /// The components x, y, z, then w, as `Vec` hashes them.
+extend<T: Float + Hash> Quat<T> as Hash {
+    /// The components x, y, z, then w, each through its own `hash_into`.
     pub fn hash_into<H: Hasher>(self: &Quat<T>, h: &mut H) {
-        h.write_u64(component_hash(self.x));
-        h.write_u64(component_hash(self.y));
-        h.write_u64(component_hash(self.z));
-        h.write_u64(component_hash(self.w));
+        self.x.hash_into(h);
+        self.y.hash_into(h);
+        self.z.hash_into(h);
+        self.w.hash_into(h);
     }
 }
 
@@ -196,7 +161,7 @@ extend<T: Float> DualQuat<T> as Format {
     }
 }
 
-extend<T: Float> DualQuat<T> as Hash {
+extend<T: Float + Hash> DualQuat<T> as Hash {
     /// The real, then the dual quaternion.
     pub fn hash_into<H: Hasher>(self: &DualQuat<T>, h: &mut H) {
         self.real.hash_into(h);
