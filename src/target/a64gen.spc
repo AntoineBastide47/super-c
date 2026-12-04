@@ -1773,8 +1773,9 @@ extend Gen {
         } else if off >= 0 && off < 1 << 24 && (off & 0xFFF) == 0 {
             self.emit(a::addsub_imm(true, 0, false, rd, base, (off >> 12) as u32, true));
         } else {
-            self.mov_imm(a::IP1 as u8, off as u64, true);
-            self.emit(a::addsub_ext(true, 0, false, rd, base, a::IP1, 3, 0));
+            let tmp = ast::pick(base == a::IP1, a::IP0, a::IP1);
+            self.mov_imm(tmp as u8, off as u64, true);
+            self.emit(a::addsub_ext(true, 0, false, rd, base, tmp, 3, 0));
         }
     }
 
@@ -1843,7 +1844,7 @@ extend Gen {
             return false;
         }
         let k = (it.b as i32) as i64 + off;
-        if k < 0 || 1u32 << p.data_align(sy) < bytes || k % bytes as i64 != 0 {
+        if k < 0 || 1u32 << p.data_align(sy) < bytes || k % bytes as i64 != 0 || !self.elf && k >= 1i64 << 23 {
             return false;
         }
         *s = it.a;
@@ -2021,6 +2022,15 @@ extend Gen {
             self.emit(a::adr(true, r, 0));
             self.reloc(a::R_GOT_PAGEOFF12, os, 0);
             self.emit(a::ldst_uimm(a::M_X, true, r, r, 0));
+            self.add_imm_any(r, addend);
+            return;
+        }
+        if !self.elf && (addend < -(1i64 << 23) || addend >= 1i64 << 23) {
+            // Mach-O's ARM64_RELOC_ADDEND holds a signed 24-bit addend (-8 MiB..+8 MiB).
+            self.reloc(a::R_PAGE21, os, 0);
+            self.emit(a::adr(true, r, 0));
+            self.reloc(a::R_PAGEOFF12, os, 0);
+            self.emit(a::add_imm(true, r, r, 0));
             self.add_imm_any(r, addend);
             return;
         }

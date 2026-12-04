@@ -777,7 +777,8 @@ extend<T: Ord, A: Allocator> Vector<T, A> {
     /// case, no allocation).
     pub const fn sort(self: &mut Vector<T, A>)
         ensures self.view().len() == old(self.view()).len()
-        // The slice sorts state no contract: an order that is not total may make them panic.
+        ensures seq_perm(self.view(), old(self.view()))
+        ensures seq_sorted(self.view())
         panics if true
     {
         self.as_mut_slice().sort();
@@ -787,6 +788,9 @@ extend<T: Ord, A: Allocator> Vector<T, A> {
     /// O(n log^2 n) moves (`SliceMut::sort_stable_in_place`).
     pub fn sort_stable_in_place(self: &mut Vector<T, A>)
         ensures self.view().len() == old(self.view()).len()
+        ensures seq_perm(self.view(), old(self.view()))
+        ensures seq_sorted(self.view())
+        ensures seq_stable(self.view(), old(self.view()))
         panics if true
     {
         self.as_mut_slice().sort_stable_in_place();
@@ -796,6 +800,9 @@ extend<T: Ord, A: Allocator> Vector<T, A> {
     /// vector's allocator.
     pub fn sort_stable(self: &mut Vector<T, A>)
         ensures self.view().len() == old(self.view()).len()
+        ensures seq_perm(self.view(), old(self.view()))
+        ensures seq_sorted(self.view())
+        ensures seq_stable(self.view(), old(self.view()))
         panics if true
     {
         let a = self.alloc;
@@ -808,6 +815,7 @@ extend<T, A: Allocator> Vector<T, A> {
     /// Sort in place by a comparator returning negative / zero / positive, unstable. O(n log n).
     pub const fn sort_by<F: fn(&T, &T) i32>(self: &mut Vector<T, A>, cmp: F)
         ensures self.view().len() == old(self.view()).len()
+        ensures cell_free::<T>() ==> seq_perm(self.view(), old(self.view()))
         panics if true
     {
         self.as_mut_slice().sort_by(cmp);
@@ -816,6 +824,7 @@ extend<T, A: Allocator> Vector<T, A> {
     /// Stable `sort_by` with no allocation (`SliceMut::sort_stable_in_place_by`).
     pub fn sort_stable_in_place_by<F: fn(&T, &T) i32>(self: &mut Vector<T, A>, cmp: F)
         ensures self.view().len() == old(self.view()).len()
+        ensures cell_free::<T>() ==> seq_perm(self.view(), old(self.view()))
         panics if true
     {
         self.as_mut_slice().sort_stable_in_place_by(cmp);
@@ -825,6 +834,7 @@ extend<T, A: Allocator> Vector<T, A> {
     /// key is computed twice per comparison.
     pub const fn sort_by_key<K: Ord, F: fn(&T) K>(self: &mut Vector<T, A>, key: F)
         ensures self.view().len() == old(self.view()).len()
+        ensures cell_free::<T>() ==> seq_perm(self.view(), old(self.view()))
         panics if true
     {
         self.as_mut_slice().sort_by_key::<K, F>(key);
@@ -833,6 +843,7 @@ extend<T, A: Allocator> Vector<T, A> {
     /// Stable `sort_by`, with scratch from the vector's allocator.
     pub fn sort_stable_by<F: fn(&T, &T) i32>(self: &mut Vector<T, A>, cmp: F)
         ensures self.view().len() == old(self.view()).len()
+        ensures cell_free::<T>() ==> seq_perm(self.view(), old(self.view()))
         panics if true
     {
         let a = self.alloc;
@@ -842,6 +853,7 @@ extend<T, A: Allocator> Vector<T, A> {
     /// Stable `sort_by_key`, with scratch from the vector's allocator.
     pub fn sort_stable_by_key<K: Ord, F: fn(&T) K>(self: &mut Vector<T, A>, key: F)
         ensures self.view().len() == old(self.view()).len()
+        ensures cell_free::<T>() ==> seq_perm(self.view(), old(self.view()))
         panics if true
     {
         let a = self.alloc;
@@ -852,6 +864,7 @@ extend<T, A: Allocator> Vector<T, A> {
     /// freeing them (no-op when T isn't Free). O(n).
     pub fn dedup_by<F: fn(&T, &T) bool>(self: &mut Vector<T, A>, same: F)
         ensures self.view().len() <= old(self.view()).len()
+        panics if true
     {
         let k = self.as_mut_slice().partition_dedup_by(same);
         self.truncate(k);
@@ -860,6 +873,7 @@ extend<T, A: Allocator> Vector<T, A> {
     /// Remove consecutive elements with equal keys, keeping the first of each run. O(n).
     pub fn dedup_by_key<K: Eq, F: fn(&T) K>(self: &mut Vector<T, A>, key: F)
         ensures self.view().len() <= old(self.view()).len()
+        panics if true
     {
         let k = self.as_mut_slice().partition_dedup_by_key::<K, F>(key);
         self.truncate(k);
@@ -965,6 +979,7 @@ extend<T: Clone, A: Allocator> Vector<T, A> as Clone {
     /// A deep copy: a fresh backing store (same allocator) whose elements are independent clones.
     pub const fn clone(self: &Vector<T, A>) Vector<T, A>
         ensures |r| r.view().len() == self.view().len()
+        ensures |r| forall k in 0..self.view().len() { clone_keeps(&self.view()[k], &r.view()[k]) }
     {
         let mut out = Vector::<T, A>::with_capacity_in(self.alloc, self.len());
         for i in 0..self.len()

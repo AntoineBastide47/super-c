@@ -466,3 +466,543 @@ pub lemma bytes_equiv(a: Seq<u8>, b: Seq<u8>)
     requires seq_equiv(a, b)
     ensures a == b
 {}
+
+/// Number of occurrences of `x` in `s` (structural equality).
+pub spec fn seq_count<T>(s: Seq<T>, x: T) nat
+    decreases s.len()
+{
+    if s.len() == 0 {
+        return 0;
+    }
+    let rest = seq_count(s.take(s.len() - 1), x);
+    return if s[s.len() - 1] == x {
+        rest + 1
+    } else {
+        rest
+    };
+}
+
+/// Whether `a` and `b` are permutations of each other (same length and same multiplicity of every element).
+@opaque
+pub spec fn seq_perm<T>(a: Seq<T>, b: Seq<T>) bool {
+    return a.len() == b.len() && forall i in 0..a.len() as int { seq_count(a, a[i]) == seq_count(b, a[i]) } && forall i in 0..b.len() as int {
+        seq_count(a, b[i]) == seq_count(b, b[i])
+    };
+}
+
+/// Every element occurring in `s` has positive count, and positive count implies an occurrence.
+pub lemma seq_count_has<T>(s: Seq<T>, x: T)
+    ensures seq_count(s, x) > 0 == exists i in 0..s.len() as int { s[i] == x }
+    decreases s.len()
+{
+    if s.len() > 0 {
+        let m = s.len() - 1;
+        seq_count_has(s.take(m), x);
+        if s[m] == x {
+            assert s[m] == x by {};
+        } else {
+            let mut k: int = 0;
+            while k < m
+                invariant 0 <= k && k <= m
+                invariant forall j in 0..k { s[j] != x && s.take(m)[j] != x }
+                decreases m - k
+            {
+                if s[k] == x {
+                    assert s.take(m)[k] == x by {};
+                    return;
+                }
+                k += 1;
+            }
+        }
+    }
+}
+
+/// Element count in a pushed sequence.
+pub lemma seq_count_push<T>(s: Seq<T>, y: T, x: T)
+    ensures seq_count(s.push(y), x) == seq_count(s, x) + if y == x {
+        1
+    } else {
+        0
+    }
+{
+    assert s.push(y).take(s.len()) == s by {};
+}
+
+/// Element count in a concatenation is the sum of counts.
+pub lemma seq_count_concat<T>(a: Seq<T>, b: Seq<T>, x: T)
+    ensures seq_count(a.concat(b), x) == seq_count(a, x) + seq_count(b, x)
+    decreases b.len()
+{
+    if b.len() == 0 {
+        assert a.concat(b) == a by {};
+    } else {
+        let m = b.len() - 1;
+        assert a.concat(b).take(a.len() + m) == a.concat(b.take(m)) by {};
+        seq_count_concat(a, b.take(m), x);
+    }
+}
+
+/// Element count after updating one slot.
+pub lemma seq_count_update<T>(s: Seq<T>, i: int, v: T, x: T)
+    requires 0 <= i && i < s.len()
+    ensures seq_count(s.update(i, v), x) + if s[i] == x {
+        1
+    } else {
+        0
+    } == seq_count(s, x) + if v == x {
+        1
+    } else {
+        0
+    }
+    decreases s.len()
+{
+    let n = s.len();
+    if i == n - 1 {
+        assert s.update(i, v).take(n - 1) == s.take(n - 1) by {};
+    } else {
+        assert s.update(i, v).take(n - 1) == s.take(n - 1).update(i, v) by {};
+        seq_count_update(s.take(n - 1), i, v, x);
+    }
+}
+
+/// Permutations have equal length.
+pub lemma seq_perm_len<T>(a: Seq<T>, b: Seq<T>)
+    requires seq_perm(a, b)
+    ensures a.len() == b.len()
+{}
+
+/// Permutations agree on the count of every value `x`.
+pub lemma seq_perm_count<T>(a: Seq<T>, b: Seq<T>, x: T)
+    requires seq_perm(a, b)
+    ensures seq_count(a, x) == seq_count(b, x)
+{
+    seq_count_has(a, x);
+    seq_count_has(b, x);
+}
+
+/// Every element of `a` appears at some index of any permutation `b` of `a`.
+pub lemma seq_perm_has<T>(a: Seq<T>, b: Seq<T>, i: int)
+    requires seq_perm(a, b) && 0 <= i && i < a.len()
+    ensures exists j in 0..b.len() as int { b[j] == a[i] }
+{
+    seq_perm_len(a, b);
+    seq_count_has(a, a[i]);
+    seq_perm_count(a, b, a[i]);
+    seq_count_has(b, a[i]);
+}
+
+/// Two permutations that agree after `n` have permutations as their `n`-prefixes.
+pub lemma seq_perm_prefix<T>(a: Seq<T>, b: Seq<T>, n: int)
+    requires seq_perm(a, b) && 0 <= n && n <= a.len() && a.skip(n) == b.skip(n)
+    ensures seq_perm(a.take(n), b.take(n))
+{
+    seq_perm_len(a, b);
+    let ap = a.take(n);
+    let bp = b.take(n);
+    let mut k: int = 0;
+    while k < n
+        invariant 0 <= k && k <= n
+        invariant forall q in 0..k { seq_count(ap, ap[q]) == seq_count(bp, ap[q]) }
+        invariant forall q in 0..k { seq_count(ap, bp[q]) == seq_count(bp, bp[q]) }
+        decreases n - k
+    {
+        seq_count_concat(ap, a.skip(n), ap[k]);
+        seq_count_concat(bp, b.skip(n), ap[k]);
+        assert ap.concat(a.skip(n)) == a by {};
+        assert bp.concat(b.skip(n)) == b by {};
+        seq_perm_count(a, b, ap[k]);
+        seq_count_concat(ap, a.skip(n), bp[k]);
+        seq_count_concat(bp, b.skip(n), bp[k]);
+        seq_perm_count(a, b, bp[k]);
+        k += 1;
+    }
+    seq_perm_intro(ap, bp);
+}
+
+/// Two permutations that agree outside `[lo, hi)` have permutations on `[lo, hi)`.
+pub lemma seq_perm_subrange<T>(a: Seq<T>, b: Seq<T>, lo: int, hi: int)
+    requires seq_perm(a, b) && 0 <= lo && lo <= hi && hi <= a.len()
+    requires a.take(lo) == b.take(lo) && a.skip(hi) == b.skip(hi)
+    ensures seq_perm(a.subrange(lo, hi), b.subrange(lo, hi))
+{
+    seq_perm_len(a, b);
+    seq_perm_prefix(a, b, hi);
+    let a1 = a.take(hi);
+    let b1 = b.take(hi);
+    let asub = a.subrange(lo, hi);
+    let bsub = b.subrange(lo, hi);
+    let n = hi - lo;
+    let mut k: int = 0;
+    while k < n
+        invariant 0 <= k && k <= n
+        invariant forall q in 0..k { seq_count(asub, asub[q]) == seq_count(bsub, asub[q]) }
+        invariant forall q in 0..k { seq_count(asub, bsub[q]) == seq_count(bsub, bsub[q]) }
+        decreases n - k
+    {
+        seq_count_concat(a.take(lo), asub, asub[k]);
+        seq_count_concat(b.take(lo), bsub, asub[k]);
+        assert a.take(lo).concat(asub) == a1 by {};
+        assert b.take(lo).concat(bsub) == b1 by {};
+        seq_perm_count(a1, b1, asub[k]);
+        seq_count_concat(a.take(lo), asub, bsub[k]);
+        seq_count_concat(b.take(lo), bsub, bsub[k]);
+        seq_perm_count(a1, b1, bsub[k]);
+        k += 1;
+    }
+    seq_perm_intro(asub, bsub);
+}
+
+/// Two sequences of equal length that agree on every element's count are permutations.
+pub lemma seq_perm_intro<T>(a: Seq<T>, b: Seq<T>)
+    requires a.len() == b.len()
+    requires forall i in 0..a.len() as int { seq_count(a, a[i]) == seq_count(b, a[i]) }
+    requires forall i in 0..b.len() as int { seq_count(a, b[i]) == seq_count(b, b[i]) }
+    ensures seq_perm(a, b)
+{}
+
+pub lemma seq_perm_refl<T>(a: Seq<T>)
+    ensures seq_perm(a, a)
+{}
+
+pub lemma seq_perm_sym<T>(a: Seq<T>, b: Seq<T>)
+    requires seq_perm(a, b)
+    ensures seq_perm(b, a)
+{}
+
+pub lemma seq_perm_trans<T>(a: Seq<T>, b: Seq<T>, c: Seq<T>)
+    requires seq_perm(a, b) && seq_perm(b, c)
+    ensures seq_perm(a, c)
+{
+    seq_perm_len(a, b);
+    seq_perm_len(b, c);
+    let n = a.len() as int;
+    let mut i: int = 0;
+    while i < n
+        invariant 0 <= i && i <= n
+        invariant forall k in 0..i { seq_count(a, a[k]) == seq_count(c, a[k]) }
+        invariant forall k in 0..i { seq_count(a, c[k]) == seq_count(c, c[k]) }
+        decreases n - i
+    {
+        seq_perm_count(a, b, a[i]);
+        seq_perm_count(b, c, a[i]);
+        seq_perm_count(a, b, c[i]);
+        seq_perm_count(b, c, c[i]);
+        i += 1;
+    }
+    seq_perm_intro(a, c);
+}
+
+/// Swapping two elements yields a permutation.
+pub lemma seq_perm_swap<T>(s: Seq<T>, i: int, j: int)
+    requires 0 <= i && i < s.len() && 0 <= j && j < s.len()
+    ensures seq_perm(s.update(i, s[j]).update(j, s[i]), s)
+{
+    let s1 = s.update(i, s[j]);
+    let s2 = s1.update(j, s[i]);
+    let n = s.len() as int;
+    let mut k: int = 0;
+    while k < n
+        invariant 0 <= k && k <= n
+        invariant forall q in 0..k { seq_count(s2, s2[q]) == seq_count(s, s2[q]) }
+        invariant forall q in 0..k { seq_count(s2, s[q]) == seq_count(s, s[q]) }
+        decreases n - k
+    {
+        seq_count_update(s, i, s[j], s2[k]);
+        seq_count_update(s1, j, s[i], s2[k]);
+        seq_count_update(s, i, s[j], s[k]);
+        seq_count_update(s1, j, s[i], s[k]);
+        k += 1;
+    }
+    seq_perm_intro(s2, s);
+}
+
+/// Concatenation of permutations is a permutation.
+pub lemma seq_perm_concat<T>(a1: Seq<T>, a2: Seq<T>, b1: Seq<T>, b2: Seq<T>)
+    requires seq_perm(a1, b1) && seq_perm(a2, b2)
+    ensures seq_perm(a1.concat(a2), b1.concat(b2))
+{
+    seq_perm_len(a1, b1);
+    seq_perm_len(a2, b2);
+    let a = a1.concat(a2);
+    let b = b1.concat(b2);
+    let n = a.len() as int;
+    let mut i: int = 0;
+    while i < n
+        invariant 0 <= i && i <= n
+        invariant forall k in 0..i { seq_count(a, a[k]) == seq_count(b, a[k]) }
+        invariant forall k in 0..i { seq_count(a, b[k]) == seq_count(b, b[k]) }
+        decreases n - i
+    {
+        seq_count_concat(a1, a2, a[i]);
+        seq_count_concat(b1, b2, a[i]);
+        seq_perm_count(a1, b1, a[i]);
+        seq_perm_count(a2, b2, a[i]);
+        seq_count_concat(a1, a2, b[i]);
+        seq_count_concat(b1, b2, b[i]);
+        seq_perm_count(a1, b1, b[i]);
+        seq_perm_count(a2, b2, b[i]);
+        i += 1;
+    }
+    seq_perm_intro(a, b);
+}
+
+/// Permuting a subrange `[lo, hi)` while keeping the prefix and suffix unchanged permutes the whole sequence.
+pub lemma seq_perm_sub<T>(a: Seq<T>, b: Seq<T>, lo: int, hi: int)
+    requires a.len() == b.len() && 0 <= lo && lo <= hi && hi <= a.len()
+    requires a.take(lo) == b.take(lo) && a.skip(hi) == b.skip(hi)
+    requires seq_perm(a.subrange(lo, hi), b.subrange(lo, hi))
+    ensures seq_perm(a, b)
+{
+    assert a == a.take(lo).concat(a.subrange(lo, hi)).concat(a.skip(hi)) by {};
+    assert b == b.take(lo).concat(b.subrange(lo, hi)).concat(b.skip(hi)) by {};
+    seq_perm_refl(a.take(lo));
+    seq_perm_refl(a.skip(hi));
+    seq_perm_concat(a.take(lo), a.subrange(lo, hi), b.take(lo), b.subrange(lo, hi));
+    seq_perm_concat(
+        a.take(lo).concat(a.subrange(lo, hi)),
+        a.skip(hi),
+        b.take(lo).concat(b.subrange(lo, hi)),
+        b.skip(hi),
+    );
+}
+
+/// Rotating a concatenation (`a ++ b` to `b ++ a`) yields a permutation.
+pub lemma seq_perm_rotate<T>(a: Seq<T>, b: Seq<T>)
+    ensures seq_perm(a.concat(b), b.concat(a))
+{
+    let x = a.concat(b);
+    let y = b.concat(a);
+    let n = x.len() as int;
+    let mut i: int = 0;
+    while i < n
+        invariant 0 <= i && i <= n
+        invariant forall k in 0..i { seq_count(x, x[k]) == seq_count(y, x[k]) }
+        invariant forall k in 0..i { seq_count(x, y[k]) == seq_count(y, y[k]) }
+        decreases n - i
+    {
+        seq_count_concat(a, b, x[i]);
+        seq_count_concat(b, a, x[i]);
+        seq_count_concat(a, b, y[i]);
+        seq_count_concat(b, a, y[i]);
+        i += 1;
+    }
+    seq_perm_intro(x, y);
+}
+
+/// Whether `s` is non-decreasing under `Ord::less`.
+pub spec fn seq_sorted<T: Ord>(s: Seq<T>) bool {
+    return forall i in 0..s.len() as int - 1 { !T::less(&s[i + 1], &s[i]) };
+}
+
+/// In a sorted sequence, no later element is less than an earlier one.
+pub lemma seq_sorted_pair<T: Ord>(s: Seq<T>, i: int, j: int)
+    requires seq_sorted(s) && 0 <= i && i <= j && j < s.len()
+    ensures !T::less(&s[j], &s[i])
+    decreases j - i
+{
+    if i == j {
+        T::less_irrefl(&s[i]);
+    } else {
+        seq_sorted_pair(s, i, j - 1);
+        if T::less(&s[j], &s[i]) {
+            T::less_total(&s[j - 1], &s[i]);
+            if T::less(&s[i], &s[j - 1]) {
+                T::less_trans(&s[j], &s[i], &s[j - 1]);
+            } else if T::equiv(&s[j - 1], &s[i]) {
+                T::equiv_sym(&s[j - 1], &s[i]);
+                T::less_equiv(&s[i], &s[j - 1], &s[j]);
+            }
+        }
+    }
+}
+
+/// Whether `s` is a binary max-heap under `Ord::less` (no parent is less than its child).
+pub spec fn seq_heap<T: Ord>(s: Seq<T>) bool {
+    return forall i in 1..s.len() as int { !T::less(&s[(i - 1) / 2], &s[i]) };
+}
+
+/// In a max-heap, the root `s[0]` is not less than any element.
+pub lemma seq_heap_max<T: Ord>(s: Seq<T>, i: int)
+    requires seq_heap(s) && 0 <= i && i < s.len()
+    ensures !T::less(&s[0], &s[i])
+    decreases i
+{
+    if i == 0 {
+        T::less_irrefl(&s[0]);
+    } else {
+        let p = (i - 1) / 2;
+        seq_heap_max(s, p);
+        if T::less(&s[0], &s[i]) {
+            T::less_total(&s[0], &s[p]);
+            if T::less(&s[p], &s[0]) {
+                T::less_trans(&s[p], &s[0], &s[i]);
+            } else if T::equiv(&s[0], &s[p]) {
+                T::less_equiv(&s[0], &s[p], &s[i]);
+            }
+        }
+    }
+}
+
+/// Subsequence of elements of `s` equivalent to `x` (`Eq::equiv`), in their order in `s`.
+pub spec fn seq_filter_equiv<T: Eq>(s: Seq<T>, x: T) Seq<T>
+    decreases s.len()
+{
+    if s.len() == 0 {
+        return Seq::<T>::empty();
+    }
+    let rest = seq_filter_equiv(s.take(s.len() - 1), x);
+    return if T::equiv(&s[s.len() - 1], &x) {
+        rest.push(s[s.len() - 1])
+    } else {
+        rest
+    };
+}
+
+/// Whether `a` is a stable permutation of `b` under `Eq::equiv`: same multiset and every equivalence
+/// class keeps its exact relative order.
+pub spec fn seq_stable<T: Eq>(a: Seq<T>, b: Seq<T>) bool {
+    return seq_perm(a, b) && forall i in 0..b.len() as int { seq_filter_equiv(a, b[i]) == seq_filter_equiv(b, b[i]) };
+}
+
+/// Filtering a concatenation distributes over `concat`.
+pub lemma seq_filter_concat<T: Eq>(a: Seq<T>, b: Seq<T>, x: T)
+    ensures seq_filter_equiv(a.concat(b), x) == seq_filter_equiv(a, x).concat(seq_filter_equiv(b, x))
+    decreases b.len()
+{
+    if b.len() == 0 {
+        assert a.concat(b) == a by {};
+        assert seq_filter_equiv(a, x).concat(Seq::<T>::empty()) == seq_filter_equiv(a, x) by {};
+    } else {
+        let m = b.len() - 1;
+        assert a.concat(b).take(a.len() + m) == a.concat(b.take(m)) by {};
+        seq_filter_concat(a, b.take(m), x);
+        if T::equiv(&b[m], &x) {
+            assert seq_filter_equiv(a, x).concat(seq_filter_equiv(b.take(m), x).push(b[m])) == seq_filter_equiv(a, x).concat(
+                seq_filter_equiv(b.take(m), x),
+            ).push(b[m]) by {};
+        }
+    }
+}
+
+pub lemma seq_stable_refl<T: Eq>(a: Seq<T>)
+    ensures seq_stable(a, a)
+{
+    seq_perm_refl(a);
+}
+
+pub lemma seq_stable_trans<T: Eq>(a: Seq<T>, b: Seq<T>, c: Seq<T>)
+    requires seq_stable(a, b) && seq_stable(b, c)
+    ensures seq_stable(a, c)
+{
+    seq_perm_trans(a, b, c);
+    let n = c.len() as int;
+    let mut i: int = 0;
+    while i < n
+        invariant 0 <= i && i <= n
+        invariant forall k in 0..i { seq_filter_equiv(a, c[k]) == seq_filter_equiv(c, c[k]) }
+        decreases n - i
+    {
+        seq_perm_count(b, c, c[i]);
+        seq_count_has(c, c[i]);
+        seq_count_has(b, c[i]);
+        i += 1;
+    }
+}
+
+/// Stably permuting a subrange `[lo, hi)` while keeping the prefix and suffix unchanged is stable overall.
+pub lemma seq_stable_sub<T: Eq>(a: Seq<T>, b: Seq<T>, lo: int, hi: int)
+    requires a.len() == b.len() && 0 <= lo && lo <= hi && hi <= a.len()
+    requires a.take(lo) == b.take(lo) && a.skip(hi) == b.skip(hi)
+    requires seq_stable(a.subrange(lo, hi), b.subrange(lo, hi))
+    ensures seq_stable(a, b)
+{
+    seq_perm_sub(a, b, lo, hi);
+    let a0 = a.take(lo);
+    let am = a.subrange(lo, hi);
+    let a2 = a.skip(hi);
+    let b0 = b.take(lo);
+    let bm = b.subrange(lo, hi);
+    let b2 = b.skip(hi);
+    let n = b.len() as int;
+    let mut i: int = 0;
+    while i < n
+        invariant 0 <= i && i <= n
+        invariant forall k in 0..i { seq_filter_equiv(a, b[k]) == seq_filter_equiv(b, b[k]) }
+        decreases n - i
+    {
+        assert a == a0.concat(am).concat(a2) by {};
+        assert b == b0.concat(bm).concat(b2) by {};
+        seq_filter_concat(a0, am, b[i]);
+        seq_filter_concat(a0.concat(am), a2, b[i]);
+        seq_filter_concat(b0, bm, b[i]);
+        seq_filter_concat(b0.concat(bm), b2, b[i]);
+        seq_stable_filter_eq(am, bm, b[i]);
+        assert seq_filter_equiv(a, b[i]) == seq_filter_equiv(b, b[i]) by {};
+        i += 1;
+    }
+}
+
+/// Stable permutations agree on `seq_filter_equiv` for every value `x`.
+pub lemma seq_stable_filter_eq<T: Eq>(a: Seq<T>, b: Seq<T>, x: T)
+    requires seq_stable(a, b)
+    ensures seq_filter_equiv(a, x) == seq_filter_equiv(b, x)
+{
+    seq_perm_len(a, b);
+    let m = b.len() as int;
+    let mut j: int = 0;
+    while j < m
+        invariant 0 <= j && j <= m
+        invariant forall q in 0..j { !T::equiv(&b[q], &x) }
+        decreases m - j
+    {
+        if T::equiv(&b[j], &x) {
+            seq_filter_equiv_eq(a, b[j], x);
+            seq_filter_equiv_eq(b, b[j], x);
+            return;
+        }
+        j += 1;
+    }
+    seq_filter_none(b, x);
+    let mut r: int = 0;
+    while r < m
+        invariant 0 <= r && r <= m
+        invariant forall q in 0..r { !T::equiv(&a[q], &x) }
+        decreases m - r
+    {
+        seq_perm_count(a, b, a[r]);
+        seq_count_has(a, a[r]);
+        seq_count_has(b, a[r]);
+        r += 1;
+    }
+    seq_filter_none(a, x);
+}
+
+/// Equivalent filter targets yield the same filtered subsequence.
+pub lemma seq_filter_equiv_eq<T: Eq>(s: Seq<T>, x: T, y: T)
+    requires T::equiv(&x, &y)
+    ensures seq_filter_equiv(s, x) == seq_filter_equiv(s, y)
+    decreases s.len()
+{
+    if s.len() > 0 {
+        let m = s.len() - 1;
+        seq_filter_equiv_eq(s.take(m), x, y);
+        if T::equiv(&s[m], &x) {
+            T::equiv_trans(&s[m], &x, &y);
+        }
+        if T::equiv(&s[m], &y) {
+            T::equiv_sym(&x, &y);
+            T::equiv_trans(&s[m], &y, &x);
+        }
+    }
+}
+
+/// A sequence with no element equivalent to `x` filters to the empty sequence.
+pub lemma seq_filter_none<T: Eq>(s: Seq<T>, x: T)
+    requires forall i in 0..s.len() as int { !T::equiv(&s[i], &x) }
+    ensures seq_filter_equiv(s, x) == Seq::<T>::empty()
+    decreases s.len()
+{
+    if s.len() > 0 {
+        seq_filter_none(s.take(s.len() - 1), x);
+    }
+}

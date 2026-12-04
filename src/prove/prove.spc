@@ -1459,6 +1459,7 @@ struct Prover<const B: usize> {
     wrless: loader::LookupHit, // `reflect_less`, the derived order: of a built-in integer, `bool` or `char` its own
     wbless: loader::LookupHit, // `bytes_less`, the order of byte sequences: a `memcmp`'s sign (`mem_compare`)
     wckeep: loader::LookupHit, // `clone_keeps`, the law of `Clone`: a clone is equivalent where `Eq` applies
+    wcfree: loader::LookupHit, // `cell_free`, whether values of `T` hold no `UnsafeCell`
     wclone: loader::LookupHit, // the prelude's `Clone` interface
     wdefault: loader::LookupHit, // the prelude's `Default` interface
     wrclone: loader::LookupHit, // `reflect_clone`, the derived `clone`: its `ensures` is the model of the reflection
@@ -1466,6 +1467,7 @@ struct Prover<const B: usize> {
     // conformance's law, proved for the instances it covers (`prove_kept`).
     eq_assumed: Vector<u64>,
     cf_assumed: Vector<u64>,
+    cf_denied: Vector<u64>, // generic params taken to have `!cell_free::<T>()` in a `prove_body_cf` split
     clone_self: u64, // the type key of the `Clone` conformance's type whose first walk this is; 0 outside one
     // The memory epoch before a call of `Clone::clone` while its clauses are read, else NONE: its law reads
     // `self`'s referent there (`call_value`).
@@ -2422,11 +2424,13 @@ extend<const B: usize> Prover<B> {
             wrless: p.prelude_lookup("reflect_less", false),
             wbless: p.prelude_lookup("bytes_less", false),
             wckeep: p.prelude_lookup("clone_keeps", false),
+            wcfree: p.prelude_lookup("cell_free", false),
             wclone: p.prelude_lookup("Clone", true),
             wdefault: p.prelude_lookup("Default", true),
             wrclone: p.prelude_lookup("reflect_clone", false),
             eq_assumed: Vector::<u64>::new(),
             cf_assumed: Vector::<u64>::new(),
+            cf_denied: Vector::<u64>::new(),
             clone_self: 0,
             clone_pre: NONE,
             site_kind: u32::MAX,
@@ -2897,22 +2901,29 @@ extend<const B: usize> Prover<B> {
             if !self.bind_params(cb, cm, t, d, out) {
                 return false;
             }
-            let mut ps = Vector::<u32>::with_capacity(fg.len as usize);
-            for j in 0..fg.len {
-                let pn = unsafe a.list(fg)[j as usize];
-                if !out.contains(&(d.module as u64 << 32 | pn as u64)) {
-                    ps.push(pn);
+            if t.targs_len == fg.len && fg.len != 0 {
+                for j in 0..fg.len {
+                    let pn = unsafe a.list(fg)[j as usize];
+                    let k = d.module as u64 << 32 | pn as u64;
+                    let mut has = false;
+                    let mut q: usize = 0;
+                    while q < out.len() {
+                        if out[q] == k {
+                            has = true;
+                        }
+                        q += 2;
+                    }
+                    if has {
+                        continue;
+                    }
+                    let t0 = cb.targ_pool[(t.targs_start + j) as usize];
+                    let (m2, t2) = self.resolve(cm, t0);
+                    if self.subst.len() != 0 && !self.bound_generic(cm, t0) && self.mentions_generic(m2, t2, 0) {
+                        return false;
+                    }
+                    out.push(k);
+                    out.push(m2 as u64 << 32 | t2 as u64);
                 }
-            }
-            if ps.len() == fg.len as usize && t.targs_len == fg.len && fg.len != 0 && !self.push_targ_list(
-                cb,
-                cm,
-                t,
-                d.module,
-                &ps,
-                out,
-            ) {
-                return false;
             }
             for j in 0..eg.len + fg.len {
                 let pn = if j < eg.len {
@@ -13394,7 +13405,7 @@ extend<const B: usize> Prover<B> {
             return NONE;
         }
         let n = self.slice_field(sx, true);
-        let ki = self.index_key(k);
+        let ki = self.sq_strip(self.index_key(k));
         let hi = self.tm.cmp(T_LT, ki, n);
         if !self.holds_within(unsafe &*self.wpc, hi, FACT_STEPS) {
             return NONE;
@@ -20198,7 +20209,7 @@ extend<const B: usize> Prover<B> {
         }
         let sx = (e >> 8 & 0xFFFFFFFFu64) as u32;
         let n = self.slice_field(sx, true);
-        let ki = self.index_key(i);
+        let ki = self.sq_strip(self.index_key(i));
         let hi = self.tm.cmp(T_LT, ki, n);
         if !self.holds_within(unsafe &*self.wpc, hi, FACT_STEPS) {
             return false;
@@ -20208,7 +20219,7 @@ extend<const B: usize> Prover<B> {
         let ep0 = state[state.len() - 1];
         let mut xs = Vector::<u32>::new();
         xs.push(self.view_s(sx, ep0));
-        xs.push(i);
+        xs.push(self.sq_index(i));
         xs.push(x);
         let nview = self.seq_make(SQ_UPD, &xs);
         self.mem_event(cb, cm, state);
@@ -27644,6 +27655,25 @@ extend<const B: usize> Prover<B> {
             let ab = self.equiv_term(m2, t2, v0, v1);
             return self.tm.and(ba, ab);
         }
+        // `cell_free::<T>()`: `true` where `T` holds no `UnsafeCell`, `false` for a parameter denied in a
+        // `prove_body_cf` split, else an uninterpreted boolean keyed by `T`.
+        if xs.len() == 0 && t.targs_len == 1 && t.callee.module == self.wcfree.mid && t.callee.node == self.wcfree.node {
+            let (m2, t2) = self.resolve(cm, cb.targ_pool[t.targs_start as usize]);
+            if self.cell_free_of(m2, t2, NODE_NONE) {
+                return self.tm.boolean(true);
+            }
+            let y = *self.ast_of(m2).type_at(t2);
+            if y.kind == TypeKind::TYPE_GENERIC && self.cf_denied.contains(
+                &(y.module as u64 << 32 | y.as_data.decl as u64),
+            ) {
+                return self.tm.boolean(false);
+            }
+            let k = skey_mix(
+                skey_mix(0, self.wcfree.mid as u64 << 32 | self.wcfree.node as u64),
+                self.type_key(m2, t2, 0),
+            );
+            return self.tm.call(k, &xs, W_BOOL, false);
+        }
         // The derived equivalence of two built-in values (`reflect_equiv`): their identity (a float's is
         // its encoding's).
         if xs.len() == 2 && t.targs_len == 1 && t.callee.module == self.wrequiv.mid && t.callee.node == self.wrequiv.node {
@@ -30697,7 +30727,7 @@ extend<const B: usize> Prover<B> {
                     if !lent && !named && !self.owned_elem(b, &p) && (rv.kind != ir::RV_REF || rv.b != 0 || self.ptr_cast || !self.frozen(
                         b.module,
                         lty,
-                    ) && !self.container(b.module, lty)) {
+                    ) && !self.container(b.module, lty) && !self.cell_free_of(b.module, lty, NODE_NONE)) {
                         self.is_mem.set(p.base as usize, true);
                     }
                 } else if rv.kind == ir::RV_CLOSURE {
@@ -30736,7 +30766,21 @@ extend<const B: usize> Prover<B> {
         // what it models (`sq_effect`).
         for bi in 0..b.blocks.len() {
             let t = b.blocks.at(bi).term;
-            if t.kind != ir::TM_CALL || self.sq_kind(b, b.module, &t) != 0 || self.borrow_ends(b, &t) {
+            if t.kind != ir::TM_CALL {
+                continue;
+            }
+            let sk = self.sq_kind(b, b.module, &t);
+            let mut mut_view = false;
+            if (sk == VK_RANGE_MUT || sk == VK_AS_SLICE) && t.dests_len == 1 && t.args_len != 0 {
+                let (dm, dd) = self.decl_of(b.module, b.places.at(b.dest_pool[t.dests_start as usize] as usize).ty);
+                let mut rty = b.operands.at(b.oper_pool[t.args_start as usize] as usize).ty;
+                if self.ast_of(b.module).type_at(rty).kind == TypeKind::TYPE_REFERENCE {
+                    rty = self.ast_of(b.module).type_at(rty).as_data.elem;
+                }
+                let (rm, rd) = self.decl_of(b.module, rty);
+                mut_view = dd != NODE_NONE && dm == self.smut.mid && dd == self.smut.node && !(rd != NODE_NONE && rm == self.smut.mid && rd == self.smut.node);
+            }
+            if sk != 0 && !mut_view || !mut_view && self.borrow_ends(b, &t) {
                 continue;
             }
             for j in 0..t.args_len {
@@ -31756,7 +31800,7 @@ extend<const B: usize> Prover<B> {
         // A `@prove_exhaustive` function's own obligations are its runs' (`exhaustive_job`). A wide integer's
         // laws of its order are its model's, as its operations are (`wide_law`).
         if !self.exhaustive(kb.body.owner) && !inherits && !self.wide_law(kb.body.owner) {
-            self.prove_body(&kb.body, false);
+            self.prove_body_cf(&kb.body, false);
         }
         self.cmp_foot(kb.body.owner, im);
         // A wide integer's or a soft float's operation is its model (`wide_op`, `soft_op`): its body does not
@@ -31791,7 +31835,7 @@ extend<const B: usize> Prover<B> {
             if ct != TYPE_NONE {
                 self.clone_self = self.type_key(kb.body.owner.module, ct, 0);
             }
-            self.prove_body(&kb.body, true);
+            self.prove_body_cf(&kb.body, true);
             self.refine_all = false;
             // A `Clone` conformance whose type has `Eq` only under more bounds: its law (`clone_keeps`) once
             // more, the parameters those bounds name taken to have `Eq` (`clone_eq_params`), for the instances
@@ -31814,6 +31858,62 @@ extend<const B: usize> Prover<B> {
                 self.spent += self.costs[j];
                 j += 3;
             }
+        }
+    }
+
+    // Generic type parameters named by `cell_free::<T>()` in `cb` (and `self.refine` when refining) that
+    // are not already cell-free: `prove_body_cf` splits the walk over both cases.
+    fn cf_split_params(self: &mut Self, cb: &ir::CoreBody, refining: bool) Vector<u64> {
+        let mut out = Vector::<u64>::new();
+        if self.wcfree.node == NODE_NONE || self.cf_assumed.len() != 0 {
+            return out;
+        }
+        self.cf_scan_body(cb, &mut out);
+        if refining && self.refine != null {
+            let saved = self.subst.clone();
+            self.subst = self.refine_subst.clone();
+            self.cf_scan_body(unsafe &*self.refine, &mut out);
+            self.subst = saved;
+        }
+        return out;
+    }
+
+    fn cf_scan_body(self: &mut Self, cb: &ir::CoreBody, out: &mut Vector<u64>) {
+        for i in 0..cb.blocks.len() {
+            let t = cb.blocks.at(i).term;
+            if t.kind != ir::TM_CALL || t.targs_len != 1 || t.callee.module != self.wcfree.mid || t.callee.node != self.wcfree.node {
+                continue;
+            }
+            let (m2, t2) = self.resolve(cb.module, cb.targ_pool[t.targs_start as usize]);
+            let y = *self.ast_of(m2).type_at(t2);
+            if y.kind != TypeKind::TYPE_GENERIC || self.cell_free_of(m2, t2, NODE_NONE) {
+                continue;
+            }
+            let k = y.module as u64 << 32 | y.as_data.decl as u64;
+            if !out.contains(&k) && out.len() < 2 {
+                out.push(k);
+            }
+        }
+    }
+
+    fn prove_body_cf(self: &mut Self, bp: *const ir::CoreBody, refining: bool) {
+        let ps = self.cf_split_params(unsafe &*bp, refining);
+        if ps.len() == 0 {
+            self.prove_body(bp, refining);
+            return;
+        }
+        let cases = 1u32 << ps.len() as u32;
+        for mask in 0..cases {
+            for j in 0..ps.len() {
+                if (mask >> j as u32 & 1) == 0 {
+                    self.cf_denied.push(ps[j]);
+                } else {
+                    self.cf_assumed.push(ps[j]);
+                }
+            }
+            self.prove_body(bp, refining);
+            self.cf_denied.clear();
+            self.cf_assumed.clear();
         }
     }
 
@@ -34363,7 +34463,8 @@ extend<const B: usize> Prover<B> {
         for q in 0..back.len() {
             let sv = (back[q] & 0xFFFFFFFFu64) as u32;
             let pl = (back[q] >> 32) as u32;
-            let view = self.view_s(sv, state[state.len() - 1]);
+            let ep0 = state[state.len() - 1];
+            let view = self.view_s(sv, ep0);
             let (dm, dd) = self.decl_of(b.module, b.places.at(pl as usize).ty);
             let a = if dd != NODE_NONE && dm == self.vecl.mid && dd == self.vecl.node {
                 let nv = self.tm.var(W_OTHER, false);
@@ -34373,6 +34474,18 @@ extend<const B: usize> Prover<B> {
                 self.arr_of(view)
             };
             self.write_place(b, b.module, state, pl, a, all);
+            let ep1 = state[state.len() - 1];
+            if ep1 != ep0 {
+                // `write_place` only syncs the container to its view; no view's elements changed.
+                for r in 0..self.links.len() {
+                    let s2 = (self.links[r] & 0xFFFFFFFFu64) as u32;
+                    let k = s2 as u64 << 32 | ep1 as u64;
+                    if !self.sdef.contains_key(&k) {
+                        let v0 = self.view_s(s2, ep0);
+                        self.sdef.insert(k, v0);
+                    }
+                }
+            }
         }
     }
 
@@ -36127,7 +36240,7 @@ extend<const B: usize> Prover<B> {
             };
             let mut xs = Vector::<u32>::new();
             xs.push(nview);
-            xs.push(self.byte_at(si, k, n));
+            xs.push(self.sq_index(self.byte_at(si, k, n)));
             xs.push(self.tm.unary(T_CAST, sh, 8, false));
             nview = self.seq_make(SQ_UPD, &xs);
         }
@@ -36391,12 +36504,25 @@ extend<const B: usize> Prover<B> {
         if x.op == T_INT && x.k.is_zero() {
             return t;
         }
+        if t == es {
+            return self.tm.int(Num::<B>::one(), x.w, x.sg);
+        }
         if x.op == T_INT && ex.op == T_INT && !ex.k.is_zero() && (x.k % ex.k).is_zero() {
             return self.tm.int(x.k / ex.k, x.w, x.sg);
         }
         if x.op == T_MUL && ex.op == T_INT && !ex.k.is_zero() && self.tm.at(x.a).op == T_INT && (self.tm.at(x.a).k % ex.k).is_zero() {
             let c = self.tm.int(self.tm.at(x.a).k / ex.k, x.w, x.sg);
             return self.tm.arith(T_MUL, c, x.b, x.w, x.sg);
+        }
+        if x.op == T_MUL {
+            let a = self.div_size(x.a, es, depth + 1);
+            if a != NONE {
+                return self.tm.arith(T_MUL, a, x.b, x.w, x.sg);
+            }
+            let b = self.div_size(x.b, es, depth + 1);
+            if b != NONE {
+                return self.tm.arith(T_MUL, x.a, b, x.w, x.sg);
+            }
         }
         if x.op == T_NEG {
             let a = self.div_size(x.a, es, depth + 1);
@@ -36509,6 +36635,101 @@ extend<const B: usize> Prover<B> {
         return true;
     }
 
+    // Call `t` of `memcpy` or `memmove` whose destination points into a mutable slice (`ptr_member`), of
+    // `n * size_of(E)` bytes for the slice's element type `E`: its `n` elements from the index become the
+    // source's (`src_bytes`; unknown ones for another source), and the others stay. False for other calls.
+    fn mem_copy_slice(self: &mut Self, b: &ir::CoreBody, path: &mut Path, t: &ir::Terminator, dst: u32) bool {
+        if t.intr == ir::CI_MEMSET {
+            return false;
+        }
+        let cm = b.module;
+        let (dsx0, dty0, _) = self.ptr_member(b, &path.state, dst, NONE);
+        if dsx0 == NONE {
+            return false;
+        }
+        let (dm, dd) = self.decl_of(cm, dty0);
+        if dd == NODE_NONE || dm != self.smut.mid || dd != self.smut.node {
+            return false;
+        }
+        let (em, et) = self.slice_elem(cm, dty0);
+        if et == TYPE_NONE {
+            return false;
+        }
+        let es = self.size_term(em, et);
+        let (dsx, _, didx) = self.ptr_member(b, &path.state, dst, es);
+        if dsx == NONE {
+            return false;
+        }
+        let n0 = self.operand(b, cm, &mut path.state, b.oper_pool[(t.args_start + 2) as usize], false);
+        let cnt = self.div_size(n0, es, 0);
+        if cnt == NONE {
+            return false;
+        }
+        let n = self.index_key(cnt);
+        let wdi = self.key_int(didx);
+        let wn = self.key_int(n);
+        if wdi == NONE || wn == NONE {
+            return false;
+        }
+        let ep0 = path.state[path.state.len() - 1];
+        let ds = self.view_s(dsx, ep0);
+        let dn = self.seq_len(ds);
+        let src = self.operand(b, cm, &mut path.state, b.oper_pool[(t.args_start + 1) as usize], false);
+        let (ss, si) = self.src_bytes(b, &path.state, src, es);
+        let z = self.tm.int(Num::<B>::zero(), W_INT, true);
+        let hi = self.tm.arith(T_ADD, wdi, wn, W_INT, true);
+        let mut g = self.tm.and(self.tm.cmp(T_LE, z, wdi), self.tm.cmp(T_LE, hi, dn));
+        let mut part = NONE;
+        if ss != NONE {
+            let wsi = self.key_int(si);
+            if wsi != NONE {
+                let shi = self.tm.arith(T_ADD, wsi, wn, W_INT, true);
+                let sn = self.seq_len(ss);
+                let gs = self.tm.and(self.tm.cmp(T_LE, z, wsi), self.tm.cmp(T_LE, shi, sn));
+                g = self.tm.and(g, gs);
+                part = self.sub_seq(ss, wsi, shi);
+            }
+        }
+        self.oblige(
+            &path.pc,
+            g,
+            OB_BLOCK << 56 | 1 << 40 | t.span.start as u64,
+            t.span,
+            format("cannot prove that the bytes of this copy are inside the block or the array they are in"),
+            String::from_str("its destination and its source must hold the bytes it names"),
+        );
+        path.pc.push(g);
+        if part == NONE {
+            part = self.tm.var(W_OTHER, false);
+            let pn = self.seq_len(part);
+            let f = self.tm.cmp(T_EQ, pn, wn);
+            self.anchor(part, f);
+        }
+        let head = self.sub_seq(ds, z, wdi);
+        let tail = self.sub_seq(ds, hi, dn);
+        let hp = self.cat_seq(head, part);
+        let nv = self.cat_seq(hp, tail);
+        self.mem_event(b, cm, &mut path.state);
+        let mut own: u64 = 0;
+        for l in b.returns..b.returns + b.args {
+            if path.state[l as usize] == dsx {
+                own |= param_bit(b, l);
+            }
+        }
+        if own != 0 {
+            self.keep_param_views(b, cm, &mut path.state, ep0, own);
+        }
+        let ep1 = path.state[path.state.len() - 1];
+        self.sdef.insert(dsx as u64 << 32 | ep1 as u64, nv);
+        if self.mi_next.set {
+            self.mi_forward(&path.state, ep0);
+        }
+        if t.dests_len == 1 {
+            self.write_place(b, cm, &mut path.state, b.dest_pool[t.dests_start as usize], dst, false);
+        }
+        return true;
+    }
+
     // Call `t` of `memcpy`, `memmove` or `memset` (`Terminator.intr`) whose destination points into a
     // block or an inline array (`ptr_target`): its `n` bytes there become the source's (`src_bytes`;
     // unknown ones for another source), or the value's for `memset` (SQ_FILL), and the others stay, with no
@@ -36533,7 +36754,7 @@ extend<const B: usize> Prover<B> {
             let mut offs = Vector::<u32>::new();
             let (p, pb) = self.pend_target(rm, et, dst, &mut offs);
             if pb == NONE {
-                return self.mem_copy_member(b, path, t, dst);
+                return self.mem_copy_member(b, path, t, dst) || self.mem_copy_slice(b, path, t, dst);
             }
             pp = p;
             let z = self.tm.int(Num::<B>::zero(), 64, false);
@@ -36712,7 +36933,7 @@ extend<const B: usize> Prover<B> {
         let nv = if blk {
             let mut xs = Vector::<u32>::new();
             xs.push(old);
-            xs.push(k);
+            xs.push(self.sq_index(k));
             xs.push(x);
             self.seq_make(SQ_UPD, &xs)
         } else {
@@ -36946,6 +37167,7 @@ extend<const B: usize> Prover<B> {
         let ep0 = path.state[path.state.len() - 1];
         let mut passed: u64 = 0;
         let mut vx = Vector::<u32>::new();
+        let ak = pick(t.callee.node != NODE_NONE, self.alloc_call(t.callee), AK_NONE);
         for j in 0..t.args_len {
             let op = *b.operands.at(b.oper_pool[(t.args_start + j) as usize] as usize);
             if op.kind == ir::OP_CONST || j == 0 && self.skip_recv || self.shared_read(b, t, j) || self.cell_read(
@@ -36955,8 +37177,15 @@ extend<const B: usize> Prover<B> {
             ) {
                 continue;
             }
-            // An automatic borrow of a local of an owning type reaches that local alone, as `&mut v` does.
+            // An allocator's `alloc` writes no caller `[]mut` slice; its `dealloc` writes only the
+            // allocator and the freed block, which reaches no caller `[]mut` slice when freshly allocated.
             let pl = b.places.at(op.data as usize);
+            if ak == AK_ALLOC || ak == AK_DEALLOC && (j == 0 || j == 1 && pl.proj_len == 0 && self.mi_fresh.contains(
+                &path.state[pl.base as usize],
+            )) {
+                continue;
+            }
+            // An automatic borrow of a local of an owning type reaches that local alone, as `&mut v` does.
             if pl.proj_len == 0 && param_bit(b, pl.base) == 0 && self.autoref(b, b.module, t, j) && self.owns(
                 b.module,
                 b.locals.at(pl.base as usize).ty,
@@ -37113,6 +37342,9 @@ extend<const B: usize> Prover<B> {
         }
         let oy = *self.ast_of(b.module).type_at(op.ty);
         let vty = pick(oy.kind == TypeKind::TYPE_REFERENCE, oy.as_data.elem, op.ty);
+        if self.cf_assumed.len() != 0 {
+            return self.no_cell_in(b.module, vty, 0, 0, NODE_NONE, false);
+        }
         let ck = b.module as u64 << 32 | vty as u64;
         let cache = unsafe &mut *self.cell_shallow.get();
         if let Some(hit) = cache.get(&ck) {

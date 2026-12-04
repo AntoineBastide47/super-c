@@ -800,3 +800,154 @@ fn slices_of_integers_compare_their_bytes() {
     let n: [f64; 2] = [0.0 / 0.0, 1.0];
     assert(f[0..2] != g[0..2] && f[0..2] == f[0..2] && n[0..2] == n[0..2]);
 }
+
+fn check_perm_strings(actual: &Vector<String>, expected_sorted: &Vector<String>, label: str) {
+    let mut got = actual.clone();
+    got.sort();
+    assert(got == *expected_sorted, label);
+}
+
+fn check_non_swo_suite(base: &Vector<String>, expected_sorted: &Vector<String>, cmp: fn(&String, &String) i32) {
+    let mut a = base.clone();
+    a.sort_by(cmp);
+    check_perm_strings(&a, expected_sorted, "non-SWO sort_by permutation");
+
+    let mut b = base.clone();
+    b.sort_stable_by(cmp);
+    check_perm_strings(&b, expected_sorted, "non-SWO sort_stable_by permutation");
+
+    let mut c = base.clone();
+    c.sort_stable_in_place_by(cmp);
+    check_perm_strings(&c, expected_sorted, "non-SWO sort_stable_in_place_by permutation");
+
+    let mut d = base.clone();
+    if d.len() > 0 {
+        let mid = d.len() / 2;
+        d.as_mut_slice().select_nth_unstable_by(mid, cmp);
+        check_perm_strings(&d, expected_sorted, "non-SWO select_nth_unstable_by permutation");
+    }
+
+    let mut e = base.clone();
+    e.as_mut_slice().heapify_by(cmp);
+    e.as_mut_slice().sort_heap_by(cmp);
+    check_perm_strings(&e, expected_sorted, "non-SWO heapify_by/sort_heap_by permutation");
+}
+
+// Comparators that violate strict weak ordering (always <, always >, cyclic, toggling) must still
+// stay in bounds, terminate, and preserve the exact multiset of owned elements (leak gate checks).
+@test
+fn non_swo_comparators_preserve_owned_elements() {
+    for n in [0usize, 1, 2, 17, 64, 250] {
+        let base = numbered(n, 700 + n as u64);
+        let mut expected = base.clone();
+        expected.sort();
+
+        // Always less (-1): violates irreflexivity and antisymmetry.
+        check_non_swo_suite(&base, &expected, |_a: &String, _b: &String| -1);
+
+        // Always greater (+1): violates irreflexivity and antisymmetry.
+        check_non_swo_suite(&base, &expected, |_a: &String, _b: &String| 1);
+
+        // Cyclic (rock-paper-scissors on last byte mod 3): violates transitivity.
+        check_non_swo_suite(
+            &base,
+            &expected,
+            fn(a: &String, b: &String) i32 {
+                let ka = (a.as_str()[a.len() - 1] % 3) as i32;
+                let kb = (b.as_str()[b.len() - 1] % 3) as i32;
+                let d = (ka - kb + 3) % 3;
+                return if d == 0 {
+                    0
+                } else if d == 1 {
+                    1
+                } else {
+                    -1
+                };
+            },
+        );
+
+        // Stateful toggling comparator: violates consistency and determinism.
+        let mut flip: i32 = 1;
+        let mut t1 = base.clone();
+        t1.sort_by(
+            fn(_a: &String, _b: &String) i32 {
+                flip = -flip;
+                return flip;
+            },
+        );
+        check_perm_strings(&t1, &expected, "toggling sort_by");
+
+        let mut t2 = base.clone();
+        t2.sort_stable_by(
+            fn(_a: &String, _b: &String) i32 {
+                flip = -flip;
+                return flip;
+            },
+        );
+        check_perm_strings(&t2, &expected, "toggling sort_stable_by");
+
+        let mut t3 = base.clone();
+        t3.sort_stable_in_place_by(
+            fn(_a: &String, _b: &String) i32 {
+                flip = -flip;
+                return flip;
+            },
+        );
+        check_perm_strings(&t3, &expected, "toggling sort_stable_in_place_by");
+
+        let mut t4 = base.clone();
+        let mut pflip = false;
+        let _ = t4.as_mut_slice().partition(
+            fn(_s: &String) bool {
+                pflip = !pflip;
+                return pflip;
+            },
+        );
+        check_perm_strings(&t4, &expected, "toggling partition");
+    }
+}
+
+// Alternating ascending and strictly descending runs of unequal lengths exercise Powersort's
+// natural-run detection, merge-tree power calculation, and stability across equal keys.
+@test
+fn powersort_natural_runs_stay_stable_and_adaptive() {
+    let mut a = Vector::<Tagged>::new();
+    let mut b = Vector::<Tagged>::new();
+    let run_lens: [usize; 9] = [13, 37, 8, 95, 21, 144, 5, 233, 55];
+    let mut pos: u32 = 0;
+    for r in 0..9usize {
+        let len = run_lens[r];
+        for k in 0..len {
+            // Mix ascending runs (with duplicate keys) and strictly descending runs.
+            let key = if r % 2 == 0 {
+                (k / 3) as u32
+            } else {
+                ((len - 1 - k) * 2) as u32
+            };
+            a.push(Tagged { key: key, pos: pos });
+            b.push(Tagged { key: key, pos: pos });
+            pos += 1;
+        }
+    }
+    let mut cmps_alloc: u64 = 0;
+    a.sort_stable_by(
+        fn(x: &Tagged, y: &Tagged) i32 {
+            cmps_alloc += 1;
+            return x.key.cmp(&y.key);
+        },
+    );
+    for i in 1..a.len() {
+        let prev = a.at(i - 1);
+        let cur = a.at(i);
+        assert(prev.key < cur.key || prev.key == cur.key && prev.pos < cur.pos, "powersort alloc stability");
+    }
+    // 9 natural runs over ~611 elements merge in far fewer comparisons than n * log2(n) (~6000).
+    assert(cmps_alloc <= 3500, "powersort adapts to natural runs");
+
+    b.sort_stable_in_place_by(|x: &Tagged, y: &Tagged| x.key.cmp(&y.key));
+    for i in 1..b.len() {
+        let prev = b.at(i - 1);
+        let cur = b.at(i);
+        assert(prev.key < cur.key || prev.key == cur.key && prev.pos < cur.pos, "powersort in-place stability");
+    }
+}

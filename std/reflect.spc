@@ -188,6 +188,12 @@ pub spec fn reflect_equiv<T>(a: &T, b: &T) bool;
 @trusted
 pub spec fn clone_keeps<T>(a: &T, b: &T) bool;
 
+/// Whether values of `T` hold no `UnsafeCell`. The prover's model: `true` for every type whose storage holds
+/// no cell (built-ins, `Ord`/`Hash` parameters, structs/enums/arrays of cell-free fields); uninterpreted
+/// otherwise, and split into both cases in a generic body whose contracts mention `cell_free::<T>()`.
+@trusted
+pub spec fn cell_free<T>() bool;
+
 @trusted
 pub lemma reflect_equiv_refl<T>(a: &T)
     ensures reflect_equiv(a, a);

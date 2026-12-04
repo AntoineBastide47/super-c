@@ -1401,8 +1401,8 @@ extend Gen {
             }
             let mut k: u64 = 0;
             let alu = t.op == O_ADD || t.op == O_SUB || t.op == O_AND || t.op == O_OR || t.op == O_XOR;
-            let shift = (t.op == O_SHL || t.op == O_LSHR || t.op == O_ASHR) && self.cr.const_of(t.b, &mut k);
             let bits = type_bits(t.ty, self.cr.ptr);
+            let shift = (t.op == O_SHL || t.op == O_LSHR || t.op == O_ASHR) && self.cr.const_of(t.b, &mut k) && k < bits as u64;
             // A truncation keeps the register.
             let tr = t.op == O_TRUNC && t.a == w && is_int(t.ty);
             let sel = t.op == O_SELECT && t.c == w && t.b != w && t.a != w;
@@ -1897,8 +1897,12 @@ extend Gen {
                 let t = b.insts[i as usize];
                 let nops = self.op_uses(i);
                 let class = self.xneed[i as usize] as u32;
-                // A shift by a constant takes no rcx: it is counted as the class of 4 is.
-                let shift = t.op >= O_SHL && t.op <= O_ASHR && class == 5 && (t.b & (VPARAM | VFLAG)) == 0 && b.insts[t.b as usize].op == O_ICONST;
+                // A shift by a constant below the type's width takes no rcx: it is counted as the class of 4 is.
+                let mut sk: u64 = 0;
+                let shift = t.op >= O_SHL && t.op <= O_ASHR && class == 5 && self.cr.const_of(t.b, &mut sk) && sk < type_bits(
+                    t.ty,
+                    self.cr.ptr,
+                ) as u64;
                 if shift || counted_op(t.op, class) && (t.op != O_VOP || counted_vop(t)) {
                     let mut n = extra_reg(t.op) + (class == 8) as u32 + (t.ty != T_NONE && !is_v(t.ty) && !in_mem(t.ty)) as u32;
                     // The operands among the open values are counted once, as operands.
@@ -2593,7 +2597,7 @@ extend Gen {
                 8,
             ) == 64 {
                 free &= ~(bit(x::RAX) | bit(x::RDX));
-            } else if shift && !is_vec(t.ty) && !self.cr.const_of(t.b, &mut k) && (!self.cpu.bmi2 || self.cr.lv.pfold[i] || t.ty == T_I128) {
+            } else if shift && !is_vec(t.ty) && !(self.cr.const_of(t.b, &mut k) && k < type_bits(t.ty, self.cr.ptr) as u64) && (!self.cpu.bmi2 || self.cr.lv.pfold[i] || t.ty == T_I128) {
                 // BMI2's shifts take the count anywhere (a folded shift's rotation still takes cl).
                 free &= ~bit(x::RCX);
             }

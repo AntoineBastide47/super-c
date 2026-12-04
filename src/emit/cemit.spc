@@ -2654,19 +2654,23 @@ extend CEmit {
         return self.param_by_value(callee, i, false);
     }
 
-    // Whether parameter local `l` is a `&mut T` the body does not write, which C spells `restrict` unless
-    // the function has a fixed-array value parameter (`emit_fn_inner`): a `&mut T` is exclusive for the
-    // whole call, so C may keep its referent's fields in registers across stores through other pointers. A
-    // parameter the body writes (a `mut` one, or one a tail call to itself stores into) is not: C leaves a
-    // store of one `restrict` parameter's value into another undefined.
+    // Whether parameter local `l` is a `&mut T` (non-ZST `T`) the body does not write, which C spells
+    // `restrict` unless the function has a fixed-array value parameter (`emit_fn_inner`): a `&mut T` is
+    // exclusive for the whole call, so C may keep its referent's fields in registers across stores through
+    // other pointers. A parameter the body writes (a `mut` one, or one a tail call to itself stores into)
+    // is not: C leaves a store of one `restrict` parameter's value into another undefined. Zero-sized
+    // referents are excluded: two ZST fields or sentinels share one address, violating C's `restrict`.
     fn restrict_param(self: &mut Self, b: &ir::CoreBody, l: u32) bool {
         if l < b.returns || l >= b.returns + b.args {
             return false;
         }
-        let py = self.rty_y(b, b.locals.at(l as usize).ty);
+        let mut rm = b.module;
+        let mut rt = b.locals.at(l as usize).ty;
+        self.rty(b, rt, &mut rm, &mut rt);
+        let py = *unsafe (*self.p().module_ast_const(rm)).type_at(rt);
         return py.kind == TypeKind::TYPE_REFERENCE && py.qualifier == TypeQualifier::TYPE_QUAL_MUT as u8 && !b.locals.at(
             l as usize,
-        ).is_mutable;
+        ).is_mutable && !self.mg.is_zst(rm, py.as_data.elem);
     }
 
     // Spell `[]mut T` parameter local `l` of type `(b.module, t)` as the two C parameters it passes
@@ -2683,8 +2687,9 @@ extend CEmit {
         let f0 = unsafe (*da).list(unsafe (*da).ext(it.decl).aggregate.members)[0];
         let fty = unsafe (*da).type_of(unsafe (*da).at_const(f0).as_data.field.ty);
         let nb = self.mg.push_generics(it.module, unsafe (*da).ext(it.decl).aggregate.generics, rm, &it);
+        let elem = unsafe (*da).type_at(fty).as_data.elem;
         let mut d = self.sget();
-        d.push_str(mbe::if_s(restrict_ok, "restrict ", ""));
+        d.push_str(mbe::if_s(restrict_ok && !self.mg.is_zst(it.module, elem), "restrict ", ""));
         d.push_str("__sc_sp");
         d.push_u64(l);
         let ok = self.mg.ctype(it.module, fty, &d, o);

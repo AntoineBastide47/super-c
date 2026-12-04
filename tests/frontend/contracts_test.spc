@@ -8560,6 +8560,87 @@ fn generic_cmp_keeps_heap<K: Ord>(a: &K, b: &K, p: &u64) i32
     return c;
 }
 
+extern "C" {
+    fn memcpy(dst: *mut void, src: *const void, n: usize) *mut void;
+    fn memmove(dst: *mut void, src: *const void, n: usize) *mut void;
+}
+
+fn slice_memcpy_typed<T>(dst: []mut T, src: []mut T)
+    requires dst.len() >= 2 && src.len() >= 2 && sizeof(T) > 0
+    ensures dst.view()[0] == src.view()[0] && dst.view()[1] == src.view()[1] && src.view() == old(src.view())
+    panics if false
+{
+    unsafe {
+        memcpy(dst.ptr, src.ptr, 2 * sizeof(T));
+    }
+}
+
+fn slice_memmove_typed<T>(v: []mut T)
+    requires v.len() >= 3 && sizeof(T) > 0
+    ensures v.view()[1] == old(v.view())[0] && v.view()[2] == old(v.view())[1]
+    panics if false
+{
+    unsafe {
+        memmove(v.ptr + 1, v.ptr, 2 * sizeof(T));
+    }
+}
+
+interface ProbeCmp<T>: Copy {
+    fn cmp(self: Self, a: &T, b: &T) i32
+        panics if true;
+}
+
+@derive(Copy)
+struct ProbeU64 {}
+
+extend ProbeU64 as ProbeCmp<u64> {
+    fn cmp(self: ProbeU64, a: &u64, b: &u64) i32
+        panics if true
+    {
+        return a.cmp(b);
+    }
+}
+
+fn cell_free_dual_walk<T, C: ProbeCmp<T>>(v: []mut T, c: C) i32
+    requires v.len() >= 2
+    ensures cell_free::<T>() ==> v.view() == old(v.view())
+    panics if true
+{
+    return c.cmp(&unsafe v.ptr[0], &unsafe v.ptr[1]);
+}
+
+fn as_mut_slice_relink(v: &mut Vector<u64>)
+    requires v.view().len() >= 2
+    ensures v.view().len() == old(v.view()).len()
+    ensures seq_perm(v.view(), old(v.view())) && seq_sorted(v.view())
+    panics if true
+{
+    ghost let s0 = v.view();
+    v.as_mut_slice().swap(0, 1);
+    ghost let s1 = v.view();
+    assert s1[0] == s0[1] && s1[1] == s0[0] by {};
+    v.sort();
+    seq_perm_trans(v.view(), s1, s0);
+}
+
+fn alloc_dealloc_fresh_keeps_slice<T, A: Allocator>(v: []mut T, alloc0: A)
+    requires v.len() >= 1 && sizeof(T) > 0 && v.len() as int <= isize::MAX as int / sizeof(T) as int
+    ensures v.view() == old(v.view())
+    panics if true
+{
+    let mut alloc = alloc0;
+    let buf = (unsafe alloc.alloc(v.len() * sizeof(T), alignof(T))) as *mut T;
+    unsafe alloc.dealloc(buf, v.len() * sizeof(T), alignof(T));
+}
+
+fn method_turbofish_sort_by_key<T, K: Ord, F: fn(&T) K>(v: &mut Vector<T>, key: F)
+    ensures v.view().len() == old(v.view()).len()
+    ensures cell_free::<T>() ==> seq_perm(v.view(), old(v.view()))
+    panics if true
+{
+    v.as_mut_slice().sort_by_key::<K, F>(key);
+}
+
 fn main() i32 {
     let mut d = DrainLike::<u64> { p: null, rem: 0 };
     let _ = d.next();
@@ -8597,6 +8678,17 @@ fn main() i32 {
     let k1 = CntKey { v: 1 };
     let k2 = CntKey { v: 2 };
     let _ = generic_cmp_keeps_heap(&k1, &k2, &a);
+    let mut s1: [u64; 3] = [1, 2, 3];
+    let mut s2: [u64; 3] = [4, 5, 6];
+    slice_memcpy_typed(&mut s1[0..3], &mut s2[0..3]);
+    slice_memmove_typed(&mut s1[0..3]);
+    let _ = cell_free_dual_walk(&mut s1[0..3], ProbeU64 {});
+    let mut vv = Vector::<u64>::new();
+    vv.push(5);
+    vv.push(2);
+    as_mut_slice_relink(&mut vv);
+    alloc_dealloc_fresh_keeps_slice(&mut s1[0..3], Global {});
+    method_turbofish_sort_by_key(&mut vv, |x: &u64| *x);
     return 0;
 })",
         0,
@@ -8790,6 +8882,51 @@ extend ArrCell as Hash {
     pub fn hash_into<H: Hasher>(self: &ArrCell, _h: &mut H) {}
 })",
         "cannot conform to 'Hash': it may hold an 'UnsafeCell'",
+    );
+    b.add(
+        "generic comparator without cell_free guard cannot preserve slice view",
+        M"(import std::spec::seq as *;
+interface ProbeCmp<T>: Copy {
+    fn cmp(self: Self, a: &T, b: &T) i32
+        panics if true;
+}
+fn bad<T, C: ProbeCmp<T>>(v: []mut T, c: C) i32
+    requires v.len() >= 2
+    ensures v.view() == old(v.view())
+    panics if true
+{
+    return c.cmp(&unsafe v.ptr[0], &unsafe v.ptr[1]);
+})",
+        "cannot prove this 'ensures' clause",
+    );
+    b.add(
+        "as_mut_slice mutation invalidates old Vector element view",
+        M"(import std::spec::seq as *;
+fn bad(v: &mut Vector<u64>)
+    requires v.view().len() >= 2
+    ensures v.view()[0] == old(v.view())[0]
+    panics if true
+{
+    v.as_mut_slice().swap(0, 1);
+})",
+        "cannot prove this 'ensures' clause",
+    );
+    b.add(
+        "typed slice memcpy invalidates old destination element",
+        M"(import std::spec::seq as *;
+extern "C" {
+    fn memcpy(dst: *mut void, src: *const void, n: usize) *mut void;
+}
+fn bad(dst: []mut u64, src: []mut u64)
+    requires dst.len() >= 2 && src.len() >= 2
+    ensures dst.view()[0] == old(dst.view())[0]
+    panics if false
+{
+    unsafe {
+        memcpy(dst.ptr, src.ptr, 2 * sizeof(u64));
+    }
+})",
+        "cannot prove this 'ensures' clause",
     );
     h::expect_build_errs(b);
 }

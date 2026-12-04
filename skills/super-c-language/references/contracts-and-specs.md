@@ -22,15 +22,20 @@ several results,
   target-dependent ops (NaN bits, non-exact libm, fast-math, pointer identity, `int` > 64-bit).
 - **Clause design:** state the exact precondition the body needs (never arbitrary constants); if
   unbounded, propagate as `panics if` or omit clauses. Std containers keep full `view()` specs on
-  core methods and length-only specs on complex methods (sorts, dedups, `retain`).
+  core methods (`SliceMut`, `Vector`, and `BinaryHeap` sorts, heap operations, selection, and
+  `partition_dedup` carry `seq_perm`/`seq_sorted`/`seq_stable`/`seq_heap` contracts) and length-only
+  specs on remaining complex methods (`retain`, predicate dedups).
 - **Prover model:** exact integers up to 512 bits (`u128`/`i128`/`UInt<N>`/`Int<N>`), bit-level
   SAT refutation for bitops/shifts/wrapping/rotates, IEEE-754 circuits for `f32`/`f64`/`Float<E,F>`
   (honoring `-fassociative-math`/`-freciprocal-math`/`-ffp-contract=fast`/`-fno-signed-zeros`/
   `-ffinite-math-only`; `to_int_unchecked` generates a proof obligation), struct fields, constant
   arrays/views, non-null pointer arithmetic, and congruence closure. Raw memory where the path shows
-  the access inside: reads/writes through a slice's `ptr` are its elements, `ptr::read_unaligned`/
-  `write_unaligned` are the bytes in target order, a `[]mut`-lent array holds the view's elements
-  after the call, `[T; (N + 63) / 64]` has that length, and `ensures |r| r == None` fixes the variant.
+  the access inside: reads/writes through a slice's `ptr` and typed `memcpy`/`memmove` on `[]mut T`
+  slices update their elements, `ptr::read_unaligned`/`write_unaligned` are the bytes in target
+  order, a `[]mut`-lent array or `as_mut_slice` relinks its view after the call, `cell_free::<T>()`
+  splits generic walks into `UnsafeCell`-free and general cases, fresh `alloc`/`dealloc` calls
+  preserve caller `[]mut` slices, `[T; (N + 63) / 64]` has that length, and `ensures |r| r == None`
+  fixes the variant.
 
 ## Ghost Code
 
@@ -62,7 +67,8 @@ Valid only in ghost code (error 551):
   `-fcontract-checks`).
 - `ghost let mut x: T = ...;` / `ghost x = ...;`: ghost-only `Copy` locals (erased from codegen).
 - `std::spec::seq::Seq<T>`: functional finite sequence (`empty`, `len`, `s[i]`, `push`, `update`,
-  `subrange`, `concat`, `take`, `skip`, `utf8`). `view()` maps `Vector`, `String`, `str`, `[]T`,
+  `subrange`, `concat`, `take`, `skip`, `utf8`), plus `seq_count`, `@opaque seq_perm`, `seq_sorted`,
+  `seq_heap`, `seq_filter_equiv`, and `seq_stable`. `view()` maps `Vector`, `String`, `str`, `[]T`,
   and `[]mut T` to `Seq`; core mutating methods and `xs[i] = x` update the model automatically.
 - `std::spec::dict::Dict<K, V>`: functional finite map (`empty`, `has`, `get` with `requires d.has(k)`,
   `insert`, `remove`), equal to another with the same keys and the same value at each.
