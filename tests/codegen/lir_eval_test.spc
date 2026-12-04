@@ -432,6 +432,64 @@ fn main() i32 {
     assert(body_of(&text, "main__other").contains("vop.shuffle.v4i32"), text.as_str());
 }
 
+// Language semantics lowered into LIR facts: TBAA tags for `bool` (9) and 1-byte enums (10), `Map`
+// `owns_array` fields in `Body.owned`, enum parameter ranges, `ptr.n` nonnull returns, compound
+// `requires` ranges and prover-verified div/shift/overflow panic elision, and niche `None` without
+// `memset`.
+@test(timeout = 300)
+fn semantic_guarantees_lower_into_lir_facts() {
+    if cli::on_wasm() {
+        return;
+    }
+    let p = cli::proj_new();
+    p.mkfile(
+        "main.spc",
+        M"(enum Kind { A, B, C, D }
+struct Pair { flag: bool, kind: Kind, val: u64 }
+@noinline fn tbaa_rw(p: &mut Pair) u64 {
+    p.flag = true;
+    p.kind = C;
+    return p.flag as u64 + p.kind as u64;
+}
+@noinline fn map_owned(m: &mut Map<u64, u64>) usize { return m.len(); }
+@noinline fn ref_ret(x: &u64) &u64 { return x; }
+@noinline fn enum_arg(k: Kind) u64 { return k as u64; }
+@noinline fn proved_arith(x: u64, y: u64, s: u64) u64
+    requires y != 0 && s < 32 && x < 100
+{
+    return (x / y) ^ (x << s);
+}
+@noinline fn niche_none(_x: &u64) Option<&u64> { return None; }
+fn main() i32 {
+    let mut pr = Pair { flag: false, kind: A, val: 1 };
+    let mut m = Map::<u64, u64>::new();
+    let x: u64 = 7;
+    let r = ref_ret(&x);
+    let o = niche_none(&x);
+    let mut s = tbaa_rw(&mut pr) + map_owned(&mut m) as u64 + *r + enum_arg(B) + proved_arith(10, 2, 3);
+    if o.is_some() { s += 1; }
+    return (s == 0) as i32;
+}
+)",
+    );
+    let env = format("SC_LIR=1 SC_LIR_OPT=0 SC_LIR_TEXT={}/pkg.lir", p.dir());
+    let r = p.compile_flags_env("--profile=release", "main.spc", &env);
+    assert(r.ok(), "the program builds");
+    let text = cli::read_text(format("{}/pkg.lir", p.dir()).as_str());
+    let tb = body_of(&text, "tbaa_rw");
+    assert(tb.contains("tbaa 9") && tb.contains("tbaa 10"), tb.as_str());
+    let mo = head_of(&text, "map_owned");
+    assert(lines_with(&mo, "owned p0 ") == 3, mo.as_str());
+    assert(head_of(&text, "ref_ret").contains("-> ptr.n"), text.as_str());
+    assert(head_of(&text, "enum_arg").contains("range p0 u 0 3"), text.as_str());
+    let pa_h = head_of(&text, "proved_arith");
+    assert(pa_h.contains("range p0 u 0 99") && pa_h.contains("range p2 u 0 31"), pa_h.as_str());
+    let pa_b = body_of(&text, "proved_arith");
+    assert(!pa_b.contains("panic"), pa_b.as_str());
+    let nn = body_of(&text, "niche_none");
+    assert(!nn.contains("memset"), nn.as_str());
+}
+
 // The blocks of function `name` in LIR text `text` that have the `unlikely` mark.
 fn rare_blocks(text: &String, name: str) u32 {
     let body = body_of(text, name);

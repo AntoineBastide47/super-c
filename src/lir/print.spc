@@ -353,6 +353,9 @@ extend Printer {
             if (pt & SIG_BOOL) != 0 {
                 out.push_str(".b");
             }
+            if (pt & SIG_NONNULL) != 0 {
+                out.push_str(".n");
+            }
         }
     }
 

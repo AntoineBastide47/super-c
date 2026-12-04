@@ -4596,7 +4596,7 @@ extend<const B: usize> Solver<B> {
         self.seen.assign_fill(n, 0);
         self.sedge.assign_fill(n, NONE);
         // The users of each term: rebuild CSR only when new terms were added or table reset.
-        if !keep || n != n0 {
+        if !keep || n != n0 || self.ustart.len() != n + 1 {
             self.ustart.assign_fill(n + 1, 0);
             for j in 0..self.olist.len() {
                 let o = self.olist[j] as usize;
@@ -4617,6 +4617,7 @@ extend<const B: usize> Solver<B> {
                 }
             }
         }
+        self.cc_valid = true;
         self.sig.clear();
         self.pend.clear();
         self.edges.clear();

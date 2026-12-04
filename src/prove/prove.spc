@@ -2132,6 +2132,7 @@ struct Prover<const B: usize> {
     chk_ok: Map<u32, bool>,
     chk_dead: Map<u32, bool>,
     facts_on: bool,
+    bin_facts: bool, // `facts_on` also checks dynamic `/`, `%`, `<<`, `>>` (body has contracts or pattern types)
     // The walk only gathers facts: the body has nothing to prove, so a spent budget gives no facts, no error.
     facts_only: bool,
     facts: Vector<u64>,
@@ -23591,6 +23592,7 @@ extend<const B: usize> Prover<B> {
             }
             let ints = self.tm.is_int(x) && self.tm.is_int(y);
             let bools = self.tm.is_bool(x) && self.tm.is_bool(y);
+            let own = !all && cb as *const ir::CoreBody == self.b;
             if ints && w > W_BOOL {
                 if op == tt::TokenType::Plus as u8 || op == tt::TokenType::Minus as u8 || op == tt::TokenType::Star as u8 {
                     let to = if op == tt::TokenType::Plus as u8 {
@@ -23610,6 +23612,22 @@ extend<const B: usize> Prover<B> {
                     // A zero divisor traps in every profile: past the operation it is not zero.
                     let z = self.tm.int(Num::<B>::zero(), self.tm.at(y).w, self.tm.at(y).sg);
                     let nz = self.tm.cmp(T_NE, y, z);
+                    if self.bin_facts && !exact_w(w) && cb.operands.at(rv.b as usize).kind != ir::OP_CONST {
+                        let safe = if sg {
+                            let (lo, _hi) = Terms::<B>::range(w, sg);
+                            let xx = self.tm.at(x);
+                            let yx = self.tm.at(y);
+                            let mn = self.tm.int(lo, xx.w, xx.sg);
+                            let m1 = self.tm.int(wide::<B>(-1), yx.w, yx.sg);
+                            let a = self.tm.cmp(T_NE, x, mn);
+                            let b = self.tm.cmp(T_NE, y, m1);
+                            let no_ovf = self.tm.or(a, b);
+                            self.tm.and(nz, no_ovf)
+                        } else {
+                            nz
+                        };
+                        self.note_check(own, rid, pc, safe);
+                    }
                     self.check_fact(pc, nz, key, sp);
                     return self.divided(pc, op == tt::TokenType::Slash as u8, x, y, w, sg);
                 }
@@ -23645,6 +23663,10 @@ extend<const B: usize> Prover<B> {
                     let wv = self.tm.int(wide::<B>(bw), yx.w, yx.sg);
                     let c1 = self.tm.cmp(T_LE, z, y);
                     let c2 = self.tm.cmp(T_LT, y, wv);
+                    if self.bin_facts && !exact_w(bw) && cb.operands.at(rv.b as usize).kind != ir::OP_CONST {
+                        let sc = self.tm.and(c1, c2);
+                        self.note_check(own, rid, pc, sc);
+                    }
                     self.check_fact(pc, c1, key, sp);
                     self.check_fact(pc, c2, key, sp);
                 }
@@ -30180,12 +30202,17 @@ extend<const B: usize> Prover<B> {
     // is called only from code the build proves (not `@export`: C passes any value; not `main`: the
     // runtime passes any arguments).
     fn facts_wanted(self: &mut Self, b: &ir::CoreBody) bool {
-        let mut any = false;
+        self.bin_facts = false;
+        let mut has_chk = false;
+        let mut has_bin = false;
         for r in 0..b.rvalues.len() {
             let rv = b.rvalues.at(r);
-            any = any || rv.kind == ir::RV_INTRINSIC && (rv.c == ir::IN_BOUNDS || rv.c == ir::IN_RANGE_BOUNDS || rv.c == ir::IN_BOUNDS_GROUP);
+            has_chk = has_chk || rv.kind == ir::RV_INTRINSIC && (rv.c == ir::IN_BOUNDS || rv.c == ir::IN_RANGE_BOUNDS || rv.c == ir::IN_BOUNDS_GROUP);
+            has_bin = has_bin || rv.kind == ir::RV_BINARY && (rv.c == tt::TokenType::Slash as u8 || rv.c == tt::TokenType::Percent as u8 || rv.c == tt::TokenType::LeftShift as u8 || rv.c == tt::TokenType::RightShift as u8) && b.operands.at(
+                rv.b as usize,
+            ).kind != ir::OP_CONST;
         }
-        if !any || b.owner.node == NODE_NONE || (b.owner.node & NODE_BODY) != 0 {
+        if !has_chk && !has_bin || b.owner.node == NODE_NONE || (b.owner.node & NODE_BODY) != 0 {
             return false;
         }
         let a = self.ast_of(b.owner.module);
@@ -30196,13 +30223,18 @@ extend<const B: usize> Prover<B> {
             return false;
         }
         if has_sites(b) {
+            self.bin_facts = has_bin;
             return true;
         }
         for l in 0..b.locals.len() {
             let t = b.locals.at(l).ty;
             if t != TYPE_NONE && self.ast_of(b.module).type_at(t).has_pat() {
+                self.bin_facts = has_bin;
                 return true;
             }
+        }
+        if !has_chk {
+            return false;
         }
         for bi in 0..b.blocks.len() {
             let t = b.blocks.at(bi).term;
@@ -31482,7 +31514,9 @@ extend<const B: usize> Prover<B> {
     // Bounds check `rid` of the body under proof (`own`), reached on a path with conditions `pc`: a fact
     // for the build while `f` (the check's condition) holds on every path that reaches it.
     fn note_check(self: &mut Self, own: bool, rid: u32, pc: &Vector<u32>, f: u32) {
-        if !own || !self.facts_on || self.in_ghost || self.chain_depth != 0 || self.chk_dead.contains_key(&rid) {
+        if !own || !self.facts_on || self.cost_on || self.in_ghost || self.chain_depth != 0 || self.chk_dead.contains_key(
+            &rid,
+        ) {
             return;
         }
         if self.holds_within(pc, f, FACT_STEPS) {
@@ -32033,6 +32067,7 @@ extend<const B: usize> Prover<B> {
         self.b = bp;
         self.me = k as u32;
         self.refining = false;
+        self.bin_facts = false;
         self.clear_terms();
         self.sv.steps = 0;
         self.steps = 0;
@@ -32619,6 +32654,7 @@ extend<const B: usize> Prover<B> {
         let own = !refining || self.refine_all;
         self.ghost_fn = self.is_ghost(b.owner);
         self.ghost_blk = self.ghost_fn;
+        self.bin_facts = false;
         self.reveal_scan(b);
         let facts = own && !self.ghost_fn && self.facts_wanted(b);
         let needs = self.needs_proof(b) || refining || self.ghost_fn;

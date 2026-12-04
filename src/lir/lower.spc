@@ -1525,9 +1525,6 @@ const FIELD_NONE: FieldAt = FieldAt {
     packed: false,
 };
 
-// An enum value's payload of at most this many bytes is zeroed where its variant leaves it.
-const ENUM_ZERO_MAX: u32 = 32;
-
 /// The facts of concrete types a lowering keeps for every body (each key a type `tkey` names, or an enum
 /// declaration): the same in every lowering of the build, so the shards of a parallel emission pass sets
 /// on to each other (`Lower::swap_caches`, through the driver's pooled task contexts).
@@ -1822,10 +1819,44 @@ extend Lower {
         let _ = self.inst(O_STORE, T_NONE, al | tag, a, v, o);
     }
 
+    // Whether resolved `(m, t)` is a Super-C enum (not an `extern "C"` enum, which C may alias with its
+    // underlying integer type).
+    const fn is_sc_enum(c: &cbe::CEmit, m: ModuleId, t: TypeId) bool {
+        let mut rm = m;
+        let mut rt = t;
+        let y = Lower::resolved(c, m, t, &mut rm, &mut rt);
+        if y.kind == TypeKind::TYPE_ENUM {
+            return !unsafe Lower::ast(c, y.module).ext(y.as_data.decl).aggregate.is_extern;
+        }
+        if y.kind != TypeKind::TYPE_INSTANCE {
+            return false;
+        }
+        let it = *Lower::ast(c, rm).instance(y.as_data.inst);
+        let a = Lower::ast(c, it.module);
+        return a.at_const(it.decl).kind == NodeKind::NODE_ENUM && !unsafe a.ext(it.decl).aggregate.is_extern;
+    }
+
     // The type tag (`MEM_TBAA`) of an access of type `ty` to a typed place, none in a union member or
     // without `-fstrict-aliasing`.
     const fn tag_of(self: &Self, ty: u8, in_union: bool) u16 {
         return ast::pick(self.strict && !in_union, tbaa_of(ty) << MEM_TBAA_SHIFT, 0u16);
+    }
+
+    // `tag_of` with Super-C type `(m, t)`: gives `bool` `TBAA_BOOL` and 1-byte Super-C enums `TBAA_ENUM`.
+    const fn tag_of_type(self: &Self, c: &cbe::CEmit, ty: u8, m: ModuleId, t: TypeId, in_union: bool) u16 {
+        if !self.strict || in_union {
+            return 0;
+        }
+        if ty == T_I8 {
+            if Lower::builtin(c, m, t) == BuiltinType::BT_BOOL {
+                return TBAA_BOOL << MEM_TBAA_SHIFT;
+            }
+            if Lower::is_sc_enum(c, m, t) {
+                return TBAA_ENUM << MEM_TBAA_SHIFT;
+            }
+            return 0;
+        }
+        return tbaa_of(ty) << MEM_TBAA_SHIFT;
     }
 
     // Address `addr` + `off` with a constant `ptradd` behind `addr` folded into the offset: its base, and
@@ -1979,7 +2010,7 @@ extend Lower {
         for k in 0..backs.len() {
             let (p, a, ty) = backs[k];
             let v = self.load(ty, a, 0, false);
-            if !self.write(p, v) {
+            if !self.write(c, p, v) {
                 return false;
             }
         }
@@ -2684,7 +2715,7 @@ extend Lower {
     fn scan(self: &mut Self, c: &mut cbe::CEmit, b: &irc::CoreBody, mem: &mut Vector<bool>) bool {
         for p in 0..b.places.len() {
             let pl = b.places[p];
-            if pl.proj_len == 0 {
+            if pl.proj_len == 0 || mem[pl.base as usize] {
                 continue;
             }
             let first = b.projections[pl.proj_start as usize];
@@ -2941,14 +2972,11 @@ extend Lower {
         };
     }
 
-    // `Body.owned` of reference parameter local `l`, the body's parameter `k`: the `@owned` pointer fields
-    // of its referent (`owned_fields`), whose buffers hold no `UnsafeCell` when `shared` (a `&T`).
-    fn owned_of(self: &mut Self, c: &mut cbe::CEmit, b: &irc::CoreBody, l: u32, k: u64, shared: bool) {
-        let mut rm = b.module;
-        let mut rt = b.locals[l as usize].ty;
-        let y = Lower::resolved(c, b.module, rt, &mut rm, &mut rt);
+    // `Body.owned` of parameter `k` whose referent/value has type `(m, t)`: its `@owned` pointer fields
+    // (`owned_fields`), whose buffers hold no `UnsafeCell` when `shared` (a `&T`).
+    fn owned_of_type(self: &mut Self, c: &mut cbe::CEmit, m: ModuleId, t: TypeId, k: u64, shared: bool) {
         // A concrete referent's fields are the same in every body: found once.
-        let (gm, gt) = self.grounded(c, rm, y.as_data.elem);
+        let (gm, gt) = self.grounded(c, m, t);
         let key = Lower::tkey(c, gm, gt) ^ shared as u64 << 62;
         if let Some(v) = self.cc.ocache.get(&key) {
             let at = (*v >> 32) as usize;
@@ -2958,7 +2986,7 @@ extend Lower {
             return;
         }
         let mut offs = Vector::<u32>::new();
-        self.owned_fields(c, rm, y.as_data.elem, 0, shared, FROZEN_DEPTH, &mut offs);
+        self.owned_fields(c, m, t, 0, shared, FROZEN_DEPTH, &mut offs);
         for x in 0..offs.len() {
             self.b.owned.push(k << 32 | offs[x] as u64);
         }
@@ -2966,6 +2994,108 @@ extend Lower {
             self.cc.ocache.insert(key, self.cc.opool.len() as u64 << 32 | offs.len() as u64);
             self.cc.opool.extend_copy(&offs);
         }
+    }
+
+    // `Body.owned` of reference parameter local `l`, the body's parameter `k`: the `@owned` pointer fields
+    // of its referent (`owned_fields`), whose buffers hold no `UnsafeCell` when `shared` (a `&T`).
+    fn owned_of(self: &mut Self, c: &mut cbe::CEmit, b: &irc::CoreBody, l: u32, k: u64, shared: bool) {
+        let mut rm = b.module;
+        let mut rt = b.locals[l as usize].ty;
+        let y = Lower::resolved(c, b.module, rt, &mut rm, &mut rt);
+        self.owned_of_type(c, rm, y.as_data.elem, k, shared);
+    }
+
+    // Whether expression `e` of module `dm`'s struct invariant asserts `owns_array::<...>(self.<fname>, ...)`
+    // (a top-level `&&` conjunct). The prover verifies `owns_array` as a linear separating ownership fact,
+    // giving `self.<fname>` the same exclusivity as `@owned`.
+    const fn inv_owns_field(c: &cbe::CEmit, dm: ModuleId, e: NodeId, fname: str, depth: u32) bool {
+        if e == NODE_NONE || (e & ast::NODE_BODY) != 0 || depth == 0 {
+            return false;
+        }
+        let a = Lower::ast(c, dm);
+        let n = a.at_const(e);
+        if n.kind == NodeKind::NODE_BINARY && unsafe n.as_data.binary.op == tt::TokenType::AmpersandAmpersand {
+            return Lower::inv_owns_field(c, dm, n.as_data.binary.left, fname, depth - 1) || Lower::inv_owns_field(
+                c,
+                dm,
+                n.as_data.binary.right,
+                fname,
+                depth - 1,
+            );
+        }
+        if n.kind != NodeKind::NODE_CALL {
+            return false;
+        }
+        let cd = n.as_data.call;
+        if cd.args.len < 1 || (cd.args.start & ast::NODE_BODY) != 0 {
+            return false;
+        }
+        let mut cal = cd.callee;
+        if cal != NODE_NONE && (cal & ast::NODE_BODY) == 0 && a.at_const(cal).kind == NodeKind::NODE_GENERIC_SPECIALIZATION {
+            cal = a.at_const(cal).as_data.specialization.expression;
+        }
+        if cal == NODE_NONE || (cal & ast::NODE_BODY) != 0 {
+            return false;
+        }
+        let src = Lower::p(c).modules.at(dm as usize).source.as_str();
+        let def = a.resolution_def(cal);
+        let ok_fn = if def.node != NODE_NONE {
+            let h = Lower::p(c).prelude_lookup("owns_array", false);
+            h.node != NODE_NONE && def.node == h.node && def.module == h.mid
+        } else {
+            Lower::p(c).modules.at(dm as usize).pkg == loader::PKG_STD && a.at_const(cal).kind == NodeKind::NODE_IDENTIFIER && {
+                let csp = a.at_const(cal).as_data.name.text;
+                src.slice(csp.start as usize, csp.end as usize) == "owns_array"
+            }
+        };
+        if !ok_fn {
+            return false;
+        }
+        let arg0 = unsafe a.list(cd.args)[0];
+        if arg0 == NODE_NONE || (arg0 & ast::NODE_BODY) != 0 || a.at_const(arg0).kind != NodeKind::NODE_MEMBER {
+            return false;
+        }
+        let md = unsafe a.at_const(arg0).as_data.member;
+        if md.path || md.object == NODE_NONE || (md.object & ast::NODE_BODY) != 0 || md.member == NODE_NONE || (md.member & ast::NODE_BODY) != 0 {
+            return false;
+        }
+        if a.at_const(md.object).kind != NodeKind::NODE_IDENTIFIER || a.at_const(md.member).kind != NodeKind::NODE_IDENTIFIER {
+            return false;
+        }
+        let osp = a.at_const(md.object).as_data.name.text;
+        let msp = a.at_const(md.member).as_data.name.text;
+        return src.slice(osp.start as usize, osp.end as usize) == "self" && src.slice(
+            msp.start as usize,
+            msp.end as usize,
+        ) == fname;
+    }
+
+    // Whether field declaration `fnode` of struct `dn` in module `dm` is exclusively owned: marked `@owned`
+    // or proven via `invariant owns_array(self.<field>, ...)`.
+    const fn is_owned_field(c: &cbe::CEmit, dm: ModuleId, dn: NodeId, fnode: NodeId) bool {
+        if fnode == NODE_NONE {
+            return false;
+        }
+        let a = Lower::ast(c, dm);
+        if a.attr_of(fnode, AttrKind::ATTR_OWNED) != null {
+            return true;
+        }
+        if a.at_const(fnode).kind != NodeKind::NODE_FIELD {
+            return false;
+        }
+        let (cs, ce) = a.contracts_of(dn);
+        if cs == ce {
+            return false;
+        }
+        let fsp = a.at_const(a.at_const(fnode).as_data.field.name).as_data.name.text;
+        let fname = Lower::p(c).modules.at(dm as usize).source.as_str().slice(fsp.start as usize, fsp.end as usize);
+        for ci in cs..ce {
+            let rec = *a.contracts.at(ci as usize);
+            if rec.kind == ast::CT_TYPE_INVARIANT && Lower::inv_owns_field(c, dm, rec.expr, fname, 16) {
+                return true;
+            }
+        }
+        return false;
     }
 
     // The `@owned` raw pointer fields of `(m, t)`, a struct or an instance of one, and of the structs it
@@ -3004,7 +3134,7 @@ extend Lower {
             if f.t == TYPE_NONE {
                 continue;
             }
-            if f.node != NODE_NONE && Lower::ast(c, dm).attr_of(f.node, AttrKind::ATTR_OWNED) != null {
+            if Lower::is_owned_field(c, dm, dn, f.node) {
                 let mut pm = f.m;
                 let mut pt = f.t;
                 let py = Lower::resolved(c, f.m, f.t, &mut pm, &mut pt);
@@ -3145,6 +3275,12 @@ extend Lower {
         let mut rt = TYPE_NONE;
         let y = Lower::resolved(c, b.module, b.locals[l as usize].ty, &mut rm, &mut rt);
         if y.kind != TypeKind::TYPE_BUILTIN {
+            let ub = self.enum_bound(c, rm, rt);
+            if ub != VNONE {
+                self.b.ranges.push(k << 1);
+                self.b.ranges.push(0);
+                self.b.ranges.push(ub);
+            }
             return;
         }
         let bt = unsafe y.as_data.builtin;
@@ -3255,6 +3391,11 @@ extend Lower {
             } else {
                 etys.push(T_PTR);
                 r = self.view_ref(c, b, l);
+                if r == 0 && (ptys[ptys.len() - 1] & AGG) != 0 && !Lower::is_array(c, b.module, b.locals[l as usize].ty) && info.ti.size > 0 && info.ti.size <= REF_BYTES {
+                    // A by-value aggregate parameter has its own caller-allocated storage for the call.
+                    r = REF_NOALIAS | info.ti.size;
+                    self.owned_of_type(c, b.module, b.locals[l as usize].ty, self.b.refs.len() as u64, false);
+                }
             }
             self.b.refs.push(r);
             any_ref = any_ref || r != 0;
@@ -3545,12 +3686,13 @@ extend Lower {
         }
     }
 
-    // The stores into slot `a` (a local's `slotaddr`) of the current block that nothing reads before the
-    // local's storage ends here (`ST_STORAGE_DEAD`: no reference to it is live): from the last back to an
-    // instruction that may read the slot (a load through it or through an address that is no other
-    // slot's), copy from it or stop the program on a path that could read it while unwinding (a call, a
-    // panic, any other access of memory). Each becomes a constant nothing uses, which `tidy` drops.
-    const fn dead_stores(self: &mut Self, a: Value) {
+    // The stores, fills and copies into slot `a` (a local's `slotaddr`) of the current block that nothing
+    // reads before the local's storage ends here (`ST_STORAGE_DEAD`: no reference to it is live): from the
+    // last back to an instruction that may read the slot (a load through it, or through an unknown address
+    // when the local's address escaped), copy from it or stop the program on a path that could read it
+    // while unwinding (a call, a panic, any other access of memory). Each becomes a constant nothing uses,
+    // which `tidy` drops.
+    const fn dead_stores(self: &mut Self, a: Value, escaped: bool) {
         if a == VNONE || (a & (VPARAM | VFLAG)) != 0 || self.b.insts[a as usize].op != O_SLOTADDR {
             return;
         }
@@ -3567,9 +3709,24 @@ extend Lower {
                 }
                 continue;
             }
+            if t.op == O_MEMSET && slot_of(&self.b, t.a) == s {
+                self.b.insts[i as usize] = Inst { op: O_ICONST, ty: T_I8, aux: 0, a: 0, b: 0, c: VNONE };
+                continue;
+            }
+            if t.op == O_MEMCPY {
+                if slot_of(&self.b, t.a) == s {
+                    self.b.insts[i as usize] = Inst { op: O_ICONST, ty: T_I8, aux: 0, a: 0, b: 0, c: VNONE };
+                    continue;
+                }
+                let ss = slot_of(&self.b, t.b);
+                if ss == s || escaped && ss == NONE {
+                    return;
+                }
+                continue;
+            }
             if t.op == O_LOAD {
                 let ls = slot_of(&self.b, t.a);
-                if ls == s || ls == NONE {
+                if ls == s || escaped && ls == NONE {
                     return;
                 }
                 continue;
@@ -4194,7 +4351,14 @@ extend Lower {
         if zo == 0 && ub == VNONE && is_int(p.ti.mty) && p.ti.mty != T_I128 {
             ub = self.pat_bound(c, p.m, p.t);
         }
-        let v = self.load_bounded(p.ti.mty, p.addr, 0, p.packed, self.tag_of(p.ti.mty, p.in_union) | zo, ub);
+        let v = self.load_bounded(
+            p.ti.mty,
+            p.addr,
+            0,
+            p.packed,
+            self.tag_of_type(c, p.ti.mty, p.m, p.t, p.in_union) | zo,
+            ub,
+        );
         return if p.secret {
             self.inst(O_SECRET, p.ti.mty, 0, v, VNONE, VNONE)
         } else {
@@ -4215,7 +4379,7 @@ extend Lower {
         return it.module == c.mg.secret.mid && it.decl == c.mg.secret.node;
     }
 
-    fn write(self: &mut Self, p: PlaceRef, v: Value) bool {
+    fn write(self: &mut Self, c: &cbe::CEmit, p: PlaceRef, v: Value) bool {
         if p.kind == PR_VAR {
             self.write_var(p.var, v);
             return true;
@@ -4226,7 +4390,7 @@ extend Lower {
         if p.kind != PR_MEM {
             return self.fail("write");
         }
-        self.store_tagged(v, p.addr, 0, p.packed, self.tag_of(self.vty(v), p.in_union));
+        self.store_tagged(v, p.addr, 0, p.packed, self.tag_of_type(c, self.vty(v), p.m, p.t, p.in_union));
         return true;
     }
 
@@ -5454,9 +5618,10 @@ extend Lower {
         let rb = Lower::builtin(c, b.module, rv.target);
         let signed = ast::pick(rb != BuiltinType::BT_VOID, Lower::signed(c, b.module, rv.target), sa);
         let checked = rb != BuiltinType::BT_VOID && rb != BuiltinType::BT_BOOL && rb != BuiltinType::BT_CHAR;
+        let proved = rv.item.module == irc::CHECK_PROVER;
         if t == tt::TokenType::Plus || t == tt::TokenType::Minus || t == tt::TokenType::Star {
             let op = ast::pick(t == tt::TokenType::Plus, O_ADD, ast::pick(t == tt::TokenType::Minus, O_SUB, O_MUL));
-            if checked && !self.wrap {
+            if checked && !self.wrap && !proved {
                 let oo = ast::pick(
                     t == tt::TokenType::Plus,
                     O_ADDO,
@@ -5471,7 +5636,7 @@ extend Lower {
         if t == tt::TokenType::Slash || t == tt::TokenType::Percent {
             let div = t == tt::TokenType::Slash;
             let mut cv: i64 = 0;
-            let known = self.const_int(c, b, rv.b, &mut cv) && cv != 0 && !(signed && cv == -1);
+            let known = proved || self.const_int(c, b, rv.b, &mut cv) && cv != 0 && !(signed && cv == -1);
             if !known && checked {
                 let z = self.zero(ct);
                 let f = self.icmp(C_EQ, y, z);
@@ -5590,7 +5755,7 @@ extend Lower {
         let tx = self.vty(x);
         let bits = type_bits(tx, self.pkg.ptr_bytes);
         let mut cv: i64 = 0;
-        let known = self.const_int(c, b, rv.b, &mut cv) && cv >= 0 && cv < bits as i64;
+        let known = rv.item.module == irc::CHECK_PROVER || self.const_int(c, b, rv.b, &mut cv) && cv >= 0 && cv < bits as i64;
         if !known {
             let c64 = self.int_to(y0, T_I64, sb);
             let lim = self.iconst(T_I64, bits);
@@ -5952,6 +6117,7 @@ extend Lower {
         let mut v = VNONE;
         let mut addr = p.addr;
         let mut val = p.kind != PR_MEM;
+        let mut in_u = p.in_union;
         if val {
             v = self.read(c, p);
         }
@@ -5962,9 +6128,10 @@ extend Lower {
             addr = if val {
                 v
             } else {
-                self.load(T_PTR, addr, 0, false)
+                self.load_tagged(T_PTR, addr, 0, false, self.tag_of(T_PTR, in_u))
             };
             val = false;
+            in_u = false;
             y = Lower::resolved(c, rm, y.as_data.elem, &mut rm, &mut rt);
         }
         let mut ei = TyI { cls: 0 };
@@ -5975,7 +6142,14 @@ extend Lower {
             let x = if val {
                 v
             } else {
-                self.load_bounded(ei.mty, addr, 0, false, 0, self.enum_bound(c, rm, rt))
+                self.load_bounded(
+                    ei.mty,
+                    addr,
+                    0,
+                    false,
+                    self.tag_of_type(c, ei.mty, rm, rt, in_u),
+                    self.enum_bound(c, rm, rt),
+                )
             };
             return self.int_to(x, ti.mty, Lower::signed(c, rm, rt));
         }
@@ -5994,7 +6168,14 @@ extend Lower {
             let vn = self.iconst(ti.mty, dn as u64);
             return self.inst(O_SELECT, ti.mty, 0, set, vs, vn);
         }
-        let tag = self.load_bounded(el.tag, addr, 0, false, 0, self.enum_bound(c, rm, rt));
+        let tag = self.load_bounded(
+            el.tag,
+            addr,
+            0,
+            false,
+            self.tag_of_type(c, el.tag, rm, rt, in_u),
+            self.enum_bound(c, rm, rt),
+        );
         return self.int_to(tag, ti.mty, el.tag != T_I8);
     }
 
@@ -6646,35 +6827,16 @@ extend Lower {
                 return false;
             }
             if el.niche.kind != lay::NK_NONE && rv.item.node != el.some {
-                // A niche enum has no tag: `none` is zero but its niche word, which holds its `none` value.
-                self.memset0(dst, el.size);
-                if el.niche.none != 0 {
-                    let w = self.iconst(niche_int(el.niche), el.niche.none);
-                    self.store(w, dst, el.niche.off, false);
-                }
+                // A niche enum's `none` variant is identified solely by its niche word: no other byte of
+                // `none` is ever read by safe code.
+                let w = self.iconst(niche_int(el.niche), el.niche.none);
+                self.store(w, dst, el.niche.off, false);
                 self.give_fields(fl);
                 return true;
             }
             if el.niche.kind == lay::NK_NONE {
                 let tag = self.iconst(el.tag, d as u64);
-                self.store(tag, dst, 0, false);
-            }
-            // The bytes of a payload of up to ENUM_ZERO_MAX bytes past the variant's members are 0, not what
-            // the place held: a value built again in a loop carries no stale bytes around it (`None`'s
-            // payload). They are written after the members, whose operands may read the place.
-            let mut end = el.payload_off;
-            for j in 0..fl.len() {
-                let f = fl[j];
-                if f.variant != rv.item.node || f.idx == 0xFFFFFFFF {
-                    continue;
-                }
-                let mut fi = TyI { cls: 0 };
-                if !self.ty(c, f.m, f.t, &mut fi) {
-                    return false;
-                }
-                if f.off + fi.size > end {
-                    end = f.off + fi.size;
-                }
+                self.store_tagged(tag, dst, 0, false, self.tag_of_type(c, el.tag, rm, rt, false));
             }
             let mut k: u32 = 0;
             for j in 0..fl.len() {
@@ -6698,10 +6860,6 @@ extend Lower {
                 if !self.operand_into(c, b, opid, fa, fi) {
                     return false;
                 }
-            }
-            if end < el.size && el.size - el.payload_off <= ENUM_ZERO_MAX {
-                let pa = self.ptradd(dst, VNONE, 0, end);
-                self.memset0(pa, el.size - end);
             }
             self.give_fields(fl);
             return true;
@@ -7575,7 +7733,7 @@ extend Lower {
 
     fn stmt(self: &mut Self, c: &mut cbe::CEmit, b: &irc::CoreBody, s: irc::Statement) bool {
         if s.kind == irc::ST_STORAGE_DEAD && s.a as usize < self.li.len() && self.li[s.a as usize].kind == LK_MEM && !self.dropped[s.a as usize] {
-            self.dead_stores(self.li[s.a as usize].addr);
+            self.dead_stores(self.li[s.a as usize].addr, self.escaped[s.a as usize]);
         }
         if s.kind != irc::ST_ASSIGN {
             return true;
@@ -7589,7 +7747,7 @@ extend Lower {
             if rv.c == irc::IN_SAFEPOINT_C {
                 let r = self.tick(true);
                 let mut p = PlaceRef { kind: 0 };
-                return self.place(c, b, s.place, &mut p) && self.write(p, r);
+                return self.place(c, b, s.place, &mut p) && self.write(c, p, r);
             }
             if rv.c == irc::IN_VOLATILE_STORE {
                 return self.volatile_store(c, b, rv);
@@ -7652,7 +7810,7 @@ extend Lower {
             };
             v = self.fit(v, ti.mty, st != TYPE_NONE && Lower::signed(c, b.module, st));
             let mut p = PlaceRef { kind: 0 };
-            return self.place(c, b, s.place, &mut p) && self.write(p, v);
+            return self.place(c, b, s.place, &mut p) && self.write(c, p, v);
         }
         let mut p = PlaceRef { kind: 0 };
         if !self.place(c, b, s.place, &mut p) {
@@ -8558,7 +8716,7 @@ extend Lower {
                     }
                     if ri.cls == VC_SCALAR {
                         let v = self.load(ri.mty, tmp, offs[r as usize], false);
-                        if !self.write(p, v) {
+                        if !self.write(c, p, v) {
                             return false;
                         }
                     } else {
@@ -8600,7 +8758,7 @@ extend Lower {
         }
         if t.dests_len == 1 && ti.cls == VC_SCALAR {
             let mut p = PlaceRef { kind: 0 };
-            if !self.place(c, b, b.dest_pool[t.dests_start as usize], &mut p) || !self.write(p, r) {
+            if !self.place(c, b, b.dest_pool[t.dests_start as usize], &mut p) || !self.write(c, p, r) {
                 return false;
             }
         } else if t.dests_len == 1 && ti.cls == VC_MEM && r != dst {
@@ -9107,7 +9265,7 @@ extend Lower {
                 return false;
             }
             if ti.cls == VC_SCALAR {
-                return self.place(c, b, dp, &mut p) && self.write(p, res);
+                return self.place(c, b, dp, &mut p) && self.write(c, p, res);
             }
         }
         return true;
@@ -9183,7 +9341,7 @@ extend Lower {
         if rslot != VNONE {
             let r = self.load(dti.mty, rslot, 0, false);
             let mut p = PlaceRef { kind: 0 };
-            return self.place(c, b, b.dest_pool[t.dests_start as usize], &mut p) && self.write(p, r);
+            return self.place(c, b, b.dest_pool[t.dests_start as usize], &mut p) && self.write(c, p, r);
         }
         return true;
     }
@@ -9567,9 +9725,13 @@ extend Lower {
             self.pkg.syms.index_mut(s as usize).cold = true;
         }
         let y = self.pkg.syms[s as usize];
-        if a.at_const(n).kind == NodeKind::NODE_FUNCTION && !vis_exported(a.ext(n).function.vis) && a.ext(n).function.generics.len == 0 && a.member_of.get(
-            &n,
-        ).is_none() && !y.used && y.sect == NONE && self.pkg.spell(y.name) != "main" {
+        let ct = a.container_of(n);
+        let inherent = ct == NODE_NONE || a.at_const(ct).kind == NodeKind::NODE_EXTEND && a.ext(ct).extend_def.interface_type == NODE_NONE && a.ext(
+            ct,
+        ).extend_def.generics.len == 0;
+        if a.at_const(n).kind == NodeKind::NODE_FUNCTION && !vis_exported(a.ext(n).function.vis) && a.ext(n).function.generics.len == 0 && inherent && !y.used && y.sect == NONE && self.pkg.spell(
+            y.name,
+        ) != "main" {
             self.pkg.syms.index_mut(s as usize).internal = true;
         }
     }
@@ -11166,14 +11328,23 @@ const fn sig_code(t: u8, signed: bool) u32 {
     return t as u32 | ast::pick(signed && (t == T_I8 || t == T_I16), SIG_SEXT, 0);
 }
 
-// The signature code of a scalar result of `(m, t)`, machine type `mty`: `sig_code`, a `bool`'s with SIG_BOOL.
+// The signature code of a scalar result of `(m, t)`, machine type `mty`: `sig_code`, a `bool`'s with
+// SIG_BOOL, a reference's with SIG_NONNULL.
 fn ret_code(c: &cbe::CEmit, m: ModuleId, t: TypeId, mty: u8) u32 {
     let known = t != TYPE_NONE;
+    let mut nn: u32 = 0;
+    if known && mty == T_PTR {
+        let mut rm = m;
+        let mut rt = t;
+        if Lower::resolved(c, m, t, &mut rm, &mut rt).kind == TypeKind::TYPE_REFERENCE {
+            nn = SIG_NONNULL;
+        }
+    }
     return sig_code(mty, known && Lower::signed(c, m, t)) | ast::pick(
         known && mty == T_I8 && Lower::builtin(c, m, t) == BuiltinType::BT_BOOL,
         SIG_BOOL,
         0,
-    );
+    ) | nn;
 }
 
 // Whether instruction `t` has no effect but its value: dropped when nothing uses it.

@@ -188,8 +188,9 @@ pub(package) const FOLD_XBFX_EXT: u64 = 35184372088832;
 /// `vaddps x, x, [m]`); and for a load of a 32-byte vector, the operand a lane comparison reads second
 /// (`vcmp_second`: `vcmpps x, x, [m]`, `vpcmpgtd x, x, [m]`).
 pub(package) const FOLD_VLDOP: u64 = 70368744177664;
-/// `FOLD_ANY_BITS`: with `FOLD_ANY`, the `or` of the lanes of any integer vector (not only a lane mask) that
-/// equalities with 0 alone read folds into each: they test all its bits (x86-64's SSE4.1 `ptest`).
+/// `FOLD_ANY_BITS`: the `or` of the lanes of any other integer vector of 16 bytes (32 with `FOLD_ANY_WIDE`)
+/// that equalities with 0 alone read folds into each: they test all its bits (x86-64's SSE4.1 `ptest`,
+/// arm64's `umaxp`, `fmov` and `cmp`).
 pub(package) const FOLD_ANY_BITS: u64 = 140737488355328;
 /// `FOLD_VCMEM`: a 16-byte vector constant that the instructions of its block alone read, each as the
 /// second operand of a lane operation of `FOLD_VLDOP`'s, folds into each: they read it from the constant
@@ -254,7 +255,7 @@ const LD3_REACH: u32 = 64;
 /// when it has at most WARM_SIZE instructions (a try that fails compiles the body again) and the frame's
 /// edges run seldom enough (`Live::frame_half`).
 pub(package) const WARM_CALLS: u32 = 4;
-pub(package) const WARM_SIZE: u32 = 256;
+pub(package) const WARM_SIZE: u32 = 2048;
 
 /// `cs_kind`: a `select`'s side as the other side plus 1, negated, inverted; none of these.
 pub(package) const CS_NONE: u8 = 0;
@@ -3703,7 +3704,7 @@ extend Live {
     }
 
     // Whether `O_VOP` `t` is an `or` of the lanes of an integer lane mask that `FOLD_ANY` (16 bytes) or
-    // `FOLD_ANY_WIDE` (32) folds.
+    // `FOLD_ANY_WIDE` (32) folds, or of another integer vector that `FOLD_ANY_BITS` folds.
     fn any_fold(self: &Self, b: &Body, t: Inst) bool {
         if (t.aux & VOP_CODE) as u32 != core::OP_SIMD + core::SIMD_REDUCE_OR as u32 || t.b != 1 {
             return false;
@@ -3717,9 +3718,10 @@ extend Live {
         } else {
             0
         };
-        return (self.fold_ops & f) != 0 && (lane_mask(b, v, MASK_DEPTH) || (self.fold_ops & FOLD_ANY_BITS) != 0 && is_int(
-            lane_type(b.type_of(v)),
-        ));
+        if lane_mask(b, v, MASK_DEPTH) {
+            return (self.fold_ops & f) != 0;
+        }
+        return (self.fold_ops & FOLD_ANY_BITS) != 0 && is_int(lane_type(b.type_of(v))) && (nb == 16 || (self.fold_ops & f) != 0);
     }
 
     // Whether masked access `t` takes an SVE predicate (`FOLD_PRED`): its mask bits fold.
@@ -3943,11 +3945,23 @@ extend Live {
         let nb = b.blocks.len();
         self.rare.truncate(0);
         let marked = (b.blocks[0].flags & BLOCK_RARE) != 0 || self.in_place;
-        for k in 0..nb {
-            self.rare.push(self.rpo[k] != NONE && !marked);
-        }
         if marked {
+            fill(&mut self.rare, nb, false);
             return;
+        }
+        let mut any_rare = false;
+        for k in 0..nb {
+            if self.rpo[k] != NONE && (b.blocks[k].flags & BLOCK_RARE) != 0 {
+                any_rare = true;
+                break;
+            }
+        }
+        if !any_rare {
+            fill(&mut self.rare, nb, false);
+            return;
+        }
+        for k in 0..nb {
+            self.rare.push(self.rpo[k] != NONE);
         }
         self.rare[0] = false;
         self.stack.truncate(0);
@@ -4352,22 +4366,79 @@ extend Live {
             }
             // An edge writes its target's parameters: one use of each (`each_edge_param`), and they keep
             // their homes to the last edge into them, which a back edge's source writes after the layout
-            // passed their block.
+            // passed their block. An identity self-pass (`y -> y`) emits no move in registers or memory,
+            // so it adds no spill weight; a multi-edge terminator weighs each edge by its own share.
             let t = b.insts[(bk.start + bk.len - 1) as usize];
             b.succ_edges(t, &mut self.succ);
-            for e in 0..self.succ.len() {
-                let sb = b.blocks[b.edge_target(self.succ[e]) as usize];
-                for q in 0..sb.param_len as u32 {
-                    let x = ni + (sb.param_start + q) as usize;
-                    self.uses[x] += 1;
-                    self.wn[x] += 1;
-                    self.wt[x] += f;
-                    self.au[x] += 1;
-                    if self.wpos[x] == NONE || p as u32 > self.wpos[x] {
-                        self.wpos[x] = p as u32;
+            let ne = self.succ.len();
+            let mut has_params = false;
+            for e in 0..ne {
+                if b.blocks[b.edge_target(self.succ[e]) as usize].param_len != 0 {
+                    has_params = true;
+                    break;
+                }
+            }
+            if has_params {
+                let mut ns: u64 = 0;
+                let mut nx: u64 = 0;
+                let mut total: u64 = 0;
+                let h0 = self.inner[k as usize];
+                if ne > 1 {
+                    self.fedges.truncate(0);
+                    self.fedges.extend_copy(&self.succ);
+                    let (s0, e0) = self.loop_exit_counts(b, k, t);
+                    ns = s0;
+                    nx = e0;
+                    for e in 0..ne {
+                        total += self.loop_edge_weight(t, e, b.edge_target(self.succ[e]), h0, ns, nx);
                     }
-                    if p as u32 > self.end[x] {
-                        self.end[x] = p as u32;
+                }
+                for e in 0..ne {
+                    let ed = self.succ[e];
+                    let tk = b.edge_target(ed);
+                    let sb = b.blocks[tk as usize];
+                    if sb.param_len == 0 {
+                        continue;
+                    }
+                    let mut ef = f;
+                    if ne > 1 {
+                        ef = f * self.loop_edge_weight(t, e, tk, h0, ns, nx) / total.max(1);
+                        let mut h = if ns != 0 && !self.rare[tk as usize] && !self.in_loop(h0, tk) {
+                            self.parent[h0 as usize]
+                        } else {
+                            h0
+                        };
+                        while h != NONE && !self.in_loop(h, tk) {
+                            ef /= FREQ_LOOP;
+                            h = self.parent[h as usize];
+                        }
+                    }
+                    for q in 0..sb.param_len as u32 {
+                        let pv = VPARAM | sb.param_start + q;
+                        let x = ni + (sb.param_start + q) as usize;
+                        let a = self.seen(b.pool[(ed + 2 + q) as usize]);
+                        self.uses[x] += 1;
+                        self.wn[x] += 1;
+                        if a == pv {
+                            if self.wt[x] >= f {
+                                self.wt[x] -= f;
+                            }
+                        } else {
+                            self.wt[x] += ef;
+                            if ef < f && a != VNONE && ((a & (VPARAM | VFLAG)) != 0 || !self.pfold[a as usize]) {
+                                let ax = self.vix(b, a) as usize;
+                                if self.wt[ax] >= f - ef {
+                                    self.wt[ax] -= f - ef;
+                                }
+                            }
+                        }
+                        self.au[x] += 1;
+                        if self.wpos[x] == NONE || p as u32 > self.wpos[x] {
+                            self.wpos[x] = p as u32;
+                        }
+                        if p as u32 > self.end[x] {
+                            self.end[x] = p as u32;
+                        }
                     }
                 }
             }
@@ -5447,9 +5518,9 @@ const SAVE_COST: u64 = 2 * FREQ_ENTRY;
 const ZERO_DEPTH: u32 = 4;
 // The most segments of one register `Live::evict` searches for a holder.
 const EVICT_SCAN: u32 = 64;
-// The most segments one value has (`Live::frame_put`): a register outside the blocks that set the frame
-// up, another in them.
-const SEG_PARTS: u32 = 2;
+// The most segments one value has (`Live::frame_put`, `Live::more_parts`): disjoint register homes
+// across multiple hot loops, branches, or framed/warm regions.
+const SEG_PARTS: u32 = 4;
 
 extend Live {
     // How often the edges from block `p` into block `k` run: `p`'s frequency by their weight among its
@@ -5748,6 +5819,7 @@ extend Live {
             let mut any: u64 = 0;
             // What the value weighs: its reads, and its definition (`wt` counts an instruction's).
             let bare = self.wt[x] + ast::pick(x >= ni, self.freq[self.def_blk[x] as usize], 0u64);
+            let mut in_loop_rd = false;
             for i in 0..nl {
                 let q = self.lblk[i];
                 self.lix[q as usize] = i as u32;
@@ -5766,7 +5838,11 @@ extend Live {
                         !(self.continues(b, q) && (self.lrd[q as usize - 1] == st || q - 1 == dp && x < ni))
                     };
                     if loads {
-                        self.lnow[i] = self.freq[self.order[q as usize] as usize];
+                        let bk = self.order[q as usize];
+                        self.lnow[i] = self.freq[bk as usize];
+                        if self.inner[bk as usize] != NONE && !self.rare[bk as usize] {
+                            in_loop_rd = true;
+                        }
                     }
                 }
             }
@@ -5786,12 +5862,20 @@ extend Live {
                 0
             };
             if any == 0 {
-                if !whole && bare >= 2 * FREQ_ENTRY {
+                if !whole && (bare >= 2 * FREQ_ENTRY || in_loop_rd) {
                     let r = self.evict(b, want, caps, sets, x as u32, dp, st, own, pinm, keep, bare, 0);
                     if r != REG_NONE {
                         fill(&mut self.lbest, nl, true);
                         cused |= sets.saved(r);
                         self.seg_put(b, caps, sets, x, dp, r);
+                    } else if self.after.len() == 0 && in_loop_rd {
+                        let lr = self.evict_loop(b, want, caps, sets, x as u32, dp, st, own, pinm, keep, 0);
+                        if lr != REG_NONE {
+                            cused |= sets.saved(lr);
+                            self.seg_put(b, caps, sets, x, dp, lr);
+                            self.seg_mem[x] = true;
+                            self.more_parts(b, want, caps, sets, x, dp, st, own, pinm, keep, in_loop_rd, &mut cused);
+                        }
                     }
                 }
                 if !self.segd[x] && (bound || !whole) {
@@ -5851,52 +5935,9 @@ extend Live {
             if bound && self.frame_put(b, w, caps, sets, x as u32, dp, st, own, pinm, keep, stay, whole, &mut cused) || whole {
                 continue;
             }
-            let mut gain: u64 = 0;
-            let mut br = REG_NONE;
-            let mut left = any;
-            // Per register, a hash of the blocks it is free in: two registers free in the same blocks gain
-            // the same, so the second is not tried. And the loads those blocks make (`rtop`): a register
-            // gains no more, so one that cannot pass the best so far is not tried.
-            fill(&mut self.rsig, 64, 0);
-            fill(&mut self.rtop, 64, 0);
-            for i in 0..nl {
-                let mut m = self.lav[i];
-                // Each step clears one register's bit.
-                while m != 0 {
-                    let r = m.trailing_zeros();
-                    m &= m - 1;
-                    self.rsig[r] = (self.rsig[r] ^ i as u64 + 1).wrapping_mul(0x9E3779B97F4A7C15);
-                    self.rtop[r] += self.lnow[i];
-                }
-            }
-            self.rdone.truncate(0);
-            // Each step takes one register out of `left`.
-            while left != 0 {
-                let r = self.pick(left, sets, cused, true, pinm);
-                let bit = 1u64 << r as u64;
-                left &= ~bit;
-                if self.rtop[r as usize] <= gain {
-                    continue;
-                }
-                let key = self.rsig[r as usize] ^ ((bit & cs & ~cused) != 0) as u64;
-                let mut tried = false;
-                for j in 0..self.rdone.len() {
-                    tried = tried || self.rdone[j] == key;
-                }
-                if tried {
-                    continue;
-                }
-                self.rdone.push(key);
-                let g = self.spans(b, dp, st, r, (bit & cs & ~cused) != 0);
-                if g > gain {
-                    gain = g;
-                    br = r;
-                    let k = replace(&mut self.lkeep, Vector::<bool>::new());
-                    self.lkeep = replace(&mut self.lbest, k);
-                }
-            }
+            let (br, gain) = self.pick_span(b, dp, st, any, sets, cused, pinm);
             // A register over all of its blocks, from a holder idle there, when that gains more.
-            if bare >= 2 * FREQ_ENTRY {
+            if bare >= 2 * FREQ_ENTRY || in_loop_rd {
                 let r = self.evict(b, want, caps, sets, x as u32, dp, st, own, pinm, keep, bare, gain);
                 if r != REG_NONE {
                     fill(&mut self.lbest, nl, true);
@@ -5904,11 +5945,22 @@ extend Live {
                     self.seg_put(b, caps, sets, x, dp, r);
                     continue;
                 }
+                if self.after.len() == 0 && in_loop_rd {
+                    let lr = self.evict_loop(b, want, caps, sets, x as u32, dp, st, own, pinm, keep, gain);
+                    if lr != REG_NONE {
+                        cused |= sets.saved(lr);
+                        self.seg_put(b, caps, sets, x, dp, lr);
+                        self.seg_mem[x] = true;
+                        self.more_parts(b, want, caps, sets, x, dp, st, own, pinm, keep, in_loop_rd, &mut cused);
+                        continue;
+                    }
+                }
             }
             if br != REG_NONE {
                 cused |= sets.saved(br);
                 self.seg_put(b, caps, sets, x, dp, br);
                 self.seg_mem[x] = true;
+                self.more_parts(b, want, caps, sets, x, dp, st, own, pinm, keep, in_loop_rd, &mut cused);
             } else if (any & cs & ~cused) != 0 {
                 self.cs_defer.push(x as u32);
             } else {
@@ -6158,15 +6210,15 @@ extend Live {
     }
 
     // Spill weight of one memory access in block `k` for collective callee-saved pair opening: rare and
-    // cold blocks keep their raw frequency; non-rare blocks have a floor (`FREQ_ENTRY / 8`, or
-    // `FREQ_ENTRY / 2` inside a loop) so deep non-rare branch chains in large functions do not lock out
-    // unused callee-saved pairs while 16+ spill ops or 4+ loop spills pile up.
+    // cold blocks keep their raw frequency; non-rare blocks have a floor (`FREQ_ENTRY / 4`, or
+    // `FREQ_ENTRY / 2` inside a loop) so deep non-rare branch chains in large functions open an unused
+    // callee-saved pair once it saves at least 8 non-rare spill ops (or 4 loop spills).
     const fn spill_wt(self: &Self, b: &Body, k: u32) u64 {
         let f = self.freq[k as usize];
         if self.rare[k as usize] || (b.blocks[k as usize].flags & BLOCK_COLD) != 0 {
             return f;
         }
-        let floor = ast::pick(self.inner[k as usize] != NONE, FREQ_ENTRY / 2, FREQ_ENTRY / 8);
+        let floor = ast::pick(self.inner[k as usize] != NONE, FREQ_ENTRY / 2, FREQ_ENTRY / 3);
         return f.max(floor);
     }
 
@@ -7279,7 +7331,11 @@ extend Live {
         let mut best = REG_NONE;
         let mut best_s = NONE;
         let mut best_net = gain;
-        let mut regs = sets.xc | sets.xs | sets.xw | sets.vc | sets.vs | sets.vu;
+        let mut regs = ast::pick(
+            (want[x as usize] & WANT_V) != 0,
+            sets.vc | sets.vs | sets.vu,
+            sets.xc | sets.xs | sets.xw,
+        );
         // Each step takes one register out of `regs`.
         while regs != 0 {
             let r = regs.trailing_zeros() as u8;
@@ -7401,41 +7457,472 @@ extend Live {
         return best;
     }
 
+    // Evict an idle holder `z` from a loop `h` that does not contain `x`'s definition, giving `x` a
+    // partial segment (`lbest`) in `h` when loop read savings beat `x`'s entry loads, `z`'s store/exit
+    // reloads, and `gain`.
+    fn evict_loop(
+        self: &mut Self,
+        b: &Body,
+        want: &Vector<u8>,
+        caps: Caps,
+        sets: Sets,
+        x: u32,
+        dp: u32,
+        st: u32,
+        own: u64,
+        pinm: u64,
+        keep: u64,
+        gain: u64,
+    ) u8 {
+        self.ensure_pred_ec(b);
+        let ni = b.insts.len() as u32;
+        let nv = ni + b.params.len() as u32;
+        let nl = self.lblk.len();
+        let dk = self.order[dp as usize];
+        // Collect up to 4 candidate loops where `x` is loop-invariant and read.
+        let mut lhdrs: [u32; 4] = [NONE, NONE, NONE, NONE];
+        let mut lwgts: [u64; 4] = [0, 0, 0, 0];
+        let mut ncand: usize = 0;
+        for i in 0..nl {
+            if self.lnow[i] == 0 {
+                continue;
+            }
+            let k = self.order[self.lblk[i] as usize];
+            let mut h = self.inner[k as usize];
+            while h != NONE {
+                if !self.rare[h as usize] && !self.in_loop(h, dk) {
+                    let mut at = ncand;
+                    for j in 0..ncand {
+                        if lhdrs[j] == h {
+                            at = j;
+                            break;
+                        }
+                    }
+                    if at < ncand {
+                        lwgts[at] += self.lnow[i];
+                    } else if ncand < 4 {
+                        lhdrs[ncand] = h;
+                        lwgts[ncand] = self.lnow[i];
+                        ncand += 1;
+                    }
+                }
+                h = self.parent[h as usize];
+            }
+        }
+        if ncand == 0 {
+            return REG_NONE;
+        }
+        let mut best = REG_NONE;
+        let mut best_s = NONE;
+        let mut best_h = NONE;
+        let mut best_net = gain;
+        let reg_all = ast::pick(
+            (want[x as usize] & WANT_V) != 0,
+            sets.vc | sets.vs | sets.vu,
+            sets.xc | sets.xs | sets.xw,
+        );
+        for ci in 0..ncand {
+            let h = lhdrs[ci];
+            let lgain = lwgts[ci];
+            if lgain <= best_net {
+                continue;
+            }
+            // Skip any loop that overlaps an existing segment of `x` (keeps segments disjoint).
+            let mut overlap = false;
+            if self.segd[x as usize] {
+                for i in 0..nl {
+                    let q = self.lblk[i];
+                    if self.in_loop(h, self.order[q as usize]) && self.seg_of(x, q) != NONE {
+                        overlap = true;
+                        break;
+                    }
+                }
+            }
+            if overlap {
+                continue;
+            }
+            // Compute `x`'s load cost on edges entering loop `h`.
+            let mut xcost: u64 = 0;
+            let mut lok = true;
+            for i in 0..nl {
+                let q = self.lblk[i];
+                let k = self.order[q as usize];
+                if !self.in_loop(h, k) {
+                    continue;
+                }
+                for j in self.pat[k as usize]..self.pat[k as usize + 1] {
+                    let p = self.preds[j as usize];
+                    let pp = self.pos[p as usize];
+                    if pp == NONE || (pp == dp || self.lin[pp as usize] == st) && self.in_loop(h, p) {
+                        continue;
+                    }
+                    let c = self.pred_ec[j as usize];
+                    if c == u64::MAX {
+                        lok = false;
+                        break;
+                    }
+                    xcost += c;
+                }
+                if !lok {
+                    break;
+                }
+            }
+            if !lok || lgain <= xcost + best_net {
+                continue;
+            }
+            let mut regs = reg_all;
+            while regs != 0 {
+                let r = regs.trailing_zeros() as u8;
+                let bit = 1u64 << r as u64;
+                regs &= ~bit;
+                let mut q0 = NONE;
+                for i in 0..nl {
+                    let q = self.lblk[i];
+                    if self.in_loop(h, self.order[q as usize]) && (self.lav[i] & bit) == 0 {
+                        q0 = q;
+                        break;
+                    }
+                }
+                if q0 == NONE || (self.thru[q0 as usize] & bit) == 0 {
+                    continue;
+                }
+                let mut s = self.rhead[r as usize];
+                for _ in 0..EVICT_SCAN {
+                    if s == NONE || self.holds_at(s, q0) {
+                        break;
+                    }
+                    s = self.rnext[s as usize];
+                }
+                if s == NONE || !self.holds_at(s, q0) {
+                    continue;
+                }
+                let z = self.seg_x[s as usize];
+                if (want[z as usize] & WANT_WHOLE) != 0 || z >= nv || z >= ni && agg_param(b, VPARAM | z - ni) || self.seg_past[z as usize] {
+                    continue;
+                }
+                self.egen += 2;
+                let g = self.egen;
+                for u in self.su_at[z as usize]..self.su_at[z as usize + 1] {
+                    self.emark[self.su[u as usize] as usize] = g;
+                }
+                self.emark[self.pos[self.def_blk[z as usize] as usize] as usize] = g;
+                self.ev.truncate(0);
+                let mut ok = true;
+                for i in 0..nl {
+                    let q = self.lblk[i];
+                    if !self.in_loop(h, self.order[q as usize]) || (self.lav[i] & bit) != 0 {
+                        continue;
+                    }
+                    if (self.thru[q as usize] & bit) == 0 || self.emark[q as usize] == g || !self.holds_at(s, q) || (self.part[2 * self.base[q as usize + 1] as usize - 1] & bit) != 0 {
+                        ok = false;
+                        break;
+                    }
+                    self.ev.push(q);
+                }
+                // When `x` already holds a first segment, re-verify `room` in blocks where `lav` was free
+                // in case `seg_put` on `dp`'s predecessors updated `add_ok` or `part` inside `h`.
+                if ok && self.segd[x as usize] {
+                    for i in 0..nl {
+                        let q = self.lblk[i];
+                        if !self.in_loop(h, self.order[q as usize]) || (self.lav[i] & bit) == 0 {
+                            continue;
+                        }
+                        if (self.room(
+                            b,
+                            want[x as usize],
+                            sets,
+                            x,
+                            q,
+                            dp,
+                            self.llo[i],
+                            self.lhi[i],
+                            st,
+                            own,
+                            pinm,
+                            keep,
+                            false,
+                        ) & bit) == 0 {
+                            ok = false;
+                            break;
+                        }
+                    }
+                }
+                if !ok {
+                    continue;
+                }
+                for j in 0..self.ev.len() {
+                    let q = self.ev[j] as usize;
+                    self.thru[q] &= ~bit;
+                    self.bmask[q] &= ~bit;
+                    self.add_ok[q] = self.addable(q as u32, caps, sets);
+                    self.emark[q] = g + 1;
+                }
+                let dz = self.def_blk[z as usize];
+                let mut zcost = if self.seg_mem[z as usize] {
+                    0u64
+                } else if self.parent[h as usize] != NONE {
+                    let ph = self.parent[h as usize];
+                    let cap = if !self.in_loop(ph, dz) {
+                        self.freq[h as usize] / (FREQ_LOOP * FREQ_LOOP)
+                    } else {
+                        self.freq[h as usize] / FREQ_LOOP
+                    };
+                    self.freq[dz as usize].min(cap)
+                } else {
+                    self.freq[dz as usize]
+                };
+                for j in 0..self.ev.len() {
+                    let q = self.ev[j];
+                    let i = self.lix[q as usize] as usize;
+                    ok = ok && (self.room(
+                        b,
+                        want[x as usize],
+                        sets,
+                        x,
+                        q,
+                        dp,
+                        self.llo[i],
+                        self.lhi[i],
+                        st,
+                        own,
+                        pinm,
+                        keep,
+                        false,
+                    ) & bit) != 0;
+                    let k = self.order[q as usize];
+                    let t = term(b, k);
+                    for e in 0..edge_count(t) {
+                        let tk = b.edge_target(edge_of(b, t, e));
+                        let tp = self.pos[tk as usize];
+                        if tp != NONE && self.emark[tp as usize] != g + 1 && self.holds_at(s, tp) {
+                            ok = ok && self.late_target(b, k) != tk;
+                            zcost += self.edge_freq(b, k, tk) * self.edge_load(b, k, tk);
+                        }
+                    }
+                }
+                for j in 0..self.ev.len() {
+                    let q = self.ev[j];
+                    self.thru[q as usize] |= bit;
+                    self.bmask[q as usize] |= bit;
+                    self.add_ok[q as usize] = self.addable(q, caps, sets);
+                }
+                let total_cost = xcost + zcost;
+                if ok && lgain > total_cost && lgain - total_cost > best_net {
+                    best = r;
+                    best_s = s;
+                    best_h = h;
+                    best_net = lgain - total_cost;
+                    let k = replace(&mut self.evb, Vector::<u32>::new());
+                    self.evb = replace(&mut self.ev, k);
+                }
+            }
+        }
+        if best == REG_NONE {
+            return REG_NONE;
+        }
+        let bit = 1u64 << best as u64;
+        for j in 0..self.evb.len() {
+            let q = self.evb[j];
+            self.thru[q as usize] &= ~bit;
+            self.bmask[q as usize] &= ~bit;
+            self.add_ok[q as usize] = self.addable(q, caps, sets);
+            self.gpool[(self.seg_at[best_s as usize] + q - self.seg_a[best_s as usize]) as usize] = false;
+        }
+        self.seg_mem[self.seg_x[best_s as usize] as usize] = true;
+        fill(&mut self.lbest, nl, false);
+        for i in 0..nl {
+            self.lbest[i] = self.in_loop(best_h, self.order[self.lblk[i] as usize]);
+        }
+        return best;
+    }
+
+    fn ensure_pred_ec(self: &mut Self, b: &Body) {
+        if self.pred_ec_ok {
+            return;
+        }
+        self.pred_ec_ok = true;
+        let npr = self.preds.len();
+        self.pred_ec.truncate(0);
+        self.pred_ec.reserve(npr);
+        for k in 0..b.blocks.len() as u32 {
+            for j in self.pat[k as usize]..self.pat[k as usize + 1] {
+                let p = self.preds[j as usize];
+                let c = if self.pos[p as usize] == NONE {
+                    0u64
+                } else if self.late_target(b, p) == k {
+                    u64::MAX
+                } else {
+                    self.edge_freq(b, p, k) * self.edge_load(b, p, k)
+                };
+                self.pred_ec.push(c);
+            }
+        }
+    }
+
     // Whether segment `s` holds its value in the block at layout position `q`.
     pub(package) const fn holds_at(self: &Self, s: u32, q: u32) bool {
         return self.seg_a[s as usize] <= q && q <= self.seg_b[s as usize] && self.gpool[(self.seg_at[s as usize] + q - self.seg_a[s as usize]) as usize];
     }
 
-    fn spans(self: &mut Self, b: &Body, dp: u32, st: u32, r: u8, fresh: bool) u64 {
-        if !self.pred_ec_ok {
-            self.pred_ec_ok = true;
-            let npr = self.preds.len();
-            self.pred_ec.truncate(0);
-            self.pred_ec.reserve(npr);
-            for k in 0..b.blocks.len() as u32 {
-                for j in self.pat[k as usize]..self.pat[k as usize + 1] {
-                    let p = self.preds[j as usize];
-                    let c = if self.pos[p as usize] == NONE {
-                        0u64
-                    } else if self.late_target(b, p) == k {
-                        u64::MAX
-                    } else {
-                        self.edge_freq(b, p, k) * self.edge_load(b, p, k)
-                    };
-                    self.pred_ec.push(c);
-                }
+    // Pick the single register of `any` whose `spans` gain over the remaining uncovered blocks (`lav`) is
+    // greatest, leaving its kept blocks in `lbest`. Returns `(REG_NONE, 0)` when no register gains.
+    fn pick_span(self: &mut Self, b: &Body, dp: u32, st: u32, any: u64, sets: Sets, cused: u64, pinm: u64) (u8, u64) {
+        let nl = self.lblk.len();
+        let cs = sets.xc | sets.vc;
+        let mut gain: u64 = 0;
+        let mut br = REG_NONE;
+        let mut left = any;
+        // Per register, a hash of the blocks it is free in: two registers free in the same blocks gain
+        // the same, so the second is not tried. And the loads those blocks make (`rtop`): a register
+        // gains no more, so one that cannot pass the best so far is not tried.
+        fill(&mut self.rsig, 64, 0);
+        fill(&mut self.rtop, 64, 0);
+        for i in 0..nl {
+            let mut m = self.lav[i];
+            // Each step clears one register's bit.
+            while m != 0 {
+                let r = m.trailing_zeros();
+                m &= m - 1;
+                self.rsig[r] = (self.rsig[r] ^ i as u64 + 1).wrapping_mul(0x9E3779B97F4A7C15);
+                self.rtop[r] += self.lnow[i];
             }
         }
+        self.rdone.truncate(0);
+        // Each step takes one register out of `left`.
+        while left != 0 {
+            let r = self.pick(left, sets, cused, true, pinm);
+            let bit = 1u64 << r as u64;
+            left &= ~bit;
+            if self.rtop[r as usize] <= gain {
+                continue;
+            }
+            let key = self.rsig[r as usize] ^ ((bit & cs & ~cused) != 0) as u64;
+            let mut tried = false;
+            for j in 0..self.rdone.len() {
+                tried = tried || self.rdone[j] == key;
+            }
+            if tried {
+                continue;
+            }
+            self.rdone.push(key);
+            let g = self.spans(b, dp, st, r, (bit & cs & ~cused) != 0);
+            if g > gain {
+                gain = g;
+                br = r;
+                let k = replace(&mut self.lkeep, Vector::<bool>::new());
+                self.lkeep = replace(&mut self.lbest, k);
+            }
+        }
+        return (br, gain);
+    }
+
+    // Add up to `SEG_PARTS - 1` additional disjoint segments (via `pick_span` on remaining uncovered blocks
+    // and, when `in_loop_rd`, `evict_loop` on remaining hot loops) for a value that already has a first
+    // partial segment (`lbest` holding its blocks) and a stack home (`seg_mem[x] == true`).
+    fn more_parts(
+        self: &mut Self,
+        b: &Body,
+        want: &Vector<u8>,
+        caps: Caps,
+        sets: Sets,
+        x: usize,
+        dp: u32,
+        st: u32,
+        own: u64,
+        pinm: u64,
+        keep: u64,
+        in_loop_rd: bool,
+        cused: &mut u64,
+    ) {
+        let ni = b.insts.len();
+        let nv = ni + b.params.len();
+        let nl = self.lblk.len();
+        let w = want[x];
+        for _ in 1..SEG_PARTS {
+            let mut dp_cov = false;
+            for i in 0..nl {
+                if self.lbest[i] {
+                    self.lav[i] = 0;
+                    self.lnow[i] = 0;
+                    if self.lblk[i] == dp {
+                        dp_cov = true;
+                    }
+                }
+            }
+            let mut rem_any: u64 = 0;
+            let mut rem_load: u64 = 0;
+            let mut rem_loop = false;
+            for i in 0..nl {
+                let lw = self.lnow[i];
+                if self.lav[i] != 0 {
+                    if x >= ni && x < nv && dp_cov {
+                        let q = self.lblk[i];
+                        self.lav[i] &= self.room(
+                            b,
+                            w,
+                            sets,
+                            x as u32,
+                            q,
+                            dp,
+                            self.llo[i],
+                            self.lhi[i],
+                            st,
+                            own,
+                            pinm,
+                            keep,
+                            false,
+                        );
+                    }
+                    if self.lav[i] != 0 {
+                        rem_any |= self.lav[i];
+                        rem_load += lw;
+                    }
+                }
+                if lw != 0 && in_loop_rd && !rem_loop {
+                    let k = self.order[self.lblk[i] as usize];
+                    rem_loop = self.inner[k as usize] != NONE && !self.rare[k as usize];
+                }
+            }
+            let try_span = rem_any != 0 && (in_loop_rd && rem_load > FREQ_ENTRY || !in_loop_rd && rem_load >= 2 * FREQ_ENTRY);
+            if !try_span && !rem_loop {
+                break;
+            }
+            let mut added = false;
+            if try_span {
+                let (br2, _) = self.pick_span(b, dp, st, rem_any, sets, *cused, pinm);
+                if br2 != REG_NONE {
+                    *cused |= sets.saved(br2);
+                    self.seg_put(b, caps, sets, x, dp, br2);
+                    added = true;
+                }
+            }
+            if !added && self.after.len() == 0 && rem_loop {
+                let lr = self.evict_loop(b, want, caps, sets, x as u32, dp, st, own, pinm, keep, 0);
+                if lr != REG_NONE {
+                    *cused |= sets.saved(lr);
+                    self.seg_put(b, caps, sets, x, dp, lr);
+                    added = true;
+                }
+            }
+            if !added {
+                break;
+            }
+        }
+    }
+
+    fn spans(self: &mut Self, b: &Body, dp: u32, st: u32, r: u8, fresh: bool) u64 {
+        self.ensure_pred_ec(b);
         let nl = self.lblk.len();
         let bit = 1u64 << r as u64;
-        fill(&mut self.lcomp, nl, 0);
+        self.lcomp.truncate(0);
+        self.lcomp.reserve(nl);
+        for i in 0..nl {
+            self.lcomp.push(i as u32);
+        }
         fill(&mut self.lgain, nl, 0);
         fill(&mut self.lcost, nl, 0);
         fill(&mut self.lbad, nl, false);
         fill(&mut self.lkeep, nl, false);
-        for i in 0..nl {
-            self.lcomp[i] = i as u32;
-        }
         for i in 0..nl {
             if (self.lav[i] & bit) == 0 {
                 continue;
@@ -7503,11 +7990,15 @@ extend Live {
     // terminator's one edge, and on an edge into the block the layout puts next, whose moves fall into
     // that block.
     const fn edge_load(self: &Self, b: &Body, p: u32, k: u32) u64 {
-        return ast::pick(
-            edge_count(term(b, p)) > 1 && self.pos[k as usize] != self.pos[p as usize] + 1,
-            EDGE_BLOCK,
-            1u64,
-        );
+        if edge_count(term(b, p)) <= 1 || self.pos[k as usize] == self.pos[p as usize] + 1 {
+            return 1;
+        }
+        let hp = self.inner[p as usize];
+        let hk = self.inner[k as usize];
+        if hk != NONE && !self.in_loop(hk, p) || hp != NONE && !self.in_loop(hp, k) {
+            return 2;
+        }
+        return EDGE_BLOCK;
     }
 
     // The group of `spans` that entry `i` of `lblk` is in (`lcomp`), the paths made shorter: each step goes

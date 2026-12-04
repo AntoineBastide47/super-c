@@ -26,8 +26,9 @@ the nearest backend before implementing a new instruction set.
    - Passes target register sets (`Sets`), per-block caps (`jcap`, `scap`, `tcap`), arrival
      registers (`arr`, `part_in`), and call tables (`cfirst`/`clast`, `wfirst`/`wlast`,
      `vfirst`/`vlast`).
-   - Supports whole-range homes, partial-block spans with a stack home (`Live::spans`,
-     `seg_mem`), idle-holder eviction (`Live::evict`), caller-saved across-call saves
+   - Supports whole-range homes, multi-part partial-block spans with a stack home (`Live::spans`,
+     `Live::more_parts` up to `SEG_PARTS = 4` disjoint segments per value, `seg_mem`),
+     idle-holder eviction (`Live::evict`), caller-saved across-call saves
      (`Live::past_put`, `seg_past`), and shrink-wrapped split segments (`frame_put`).
    - Generator contract (`place::Core`): `seg_reset` after `assign`, set `fixed_busy` from
      `bmask` (releasing `solo` registers when values end), `seg_leave`/`seg_bind` at block
@@ -51,13 +52,16 @@ function. Never emit wrong machine code.
 
 - `shrinkable` moves the prologue/epilogue onto edges entering/leaving framed blocks
   (`Live::after`, laid out last) when all calls lie in rare blocks or when framed-edge cost is
-  cheaper than an entry frame (`Live::frame_half`/`frame_pays`/`frame_keeps`).
+  cheaper than an entry frame (`Live::frame_half`/`frame_pays`/`frame_keeps`). On arm64, when
+  warm code touches `sp` (local slots) without `x29`, CSR-only shrink-wrap (`warm_sp`) keeps
+  `sub sp` at entry and defers callee-saved register saves/restores to framed edges.
 - Disabled for bodies with stack canaries, slots aligned past 16 bytes, inline asm, return
   addresses, variadics, entry frame use, or arm64 PSTATE.DIT constant-time bodies.
 - Microsoft x64 forbids edges from framed blocks back to warm code (unwinder epilogue rule).
-- `@cold` and growth slow-path (`place::cold_abi`: `__grow_for`, `__rehash_to`) functions emit
-  into cold text sections; rare zero-result constant-argument calls (such as panics) share
-  object-local cold thunks (`const_call`).
+- `@cold`, package-internal rare-only callees (`Sym.rare_callee`), and growth slow-path
+  (`place::cold_abi`: `__grow_for`, `__rehash_to`) functions emit into cold text sections; rare
+  zero-result constant-argument calls (such as panics) share object-local cold thunks
+  (`const_call`).
 
 ## Values, Views, and Target Folds
 
@@ -82,7 +86,10 @@ function. Never emit wrong machine code.
 ## Peephole Rules
 
 - A comparison moves down next to its branch.
-- **arm64:** `tst` for power-of-two bounds, `eor` for the top bit, and zero-register stores.
+- **arm64:** `tst` for power-of-two bounds, `eor` for the top bit, zero-register stores,
+  per-physical-register clean-bit tracking (`RegTrack.zbits[32]`) to skip redundant zero
+  extensions, and a post-ISel block peephole (`Gen::peephole`) that pairs adjacent `[sp]`
+  spills/reloads into `stp`/`ldp` and folds load-after-store and redundant `mov`/`uxth`.
 - **x86-64:** `btc` for the top bit; rewind emitted code only through `cut`.
 - **Both:** redundant copy-backs are skipped.
 
@@ -109,9 +116,11 @@ Convention modules (`src/target/sysv.spc`, `win64.spc`, `aapcs64.spc`, `wasmabi.
 - Under Microsoft x64, internal Super-C functions not C-reachable (`@export`, `@used`, named
   section) use Super-C's 2-register convention for 9 to 16 byte integer/slice aggregates
   (`w64::classify`'s `sc`), with local C-ABI thunks (`w64::thunks`) when their address is taken.
-- On arm64, non-C-reachable `place::cold_abi` functions use an internal `preserve_most`
-  convention (`place::preserve_most`): the callee saves `x2..x15` and `q8..q29` (a superset of
-  AAPCS64, safe under indirect calls), avoiding caller spill stubs around cold calls.
+- On arm64 and x86-64 (SysV and Win64), non-C-reachable `place::cold_abi` functions use an
+  internal `preserve_most` convention (`place::preserve_most`): the callee saves extra scratch
+  registers (`x2..x15`/`q8..q29` on arm64; `rcx`/`rsi`/`rdi`/`r8..r11` + `xmm2..xmm15` on SysV
+  x64; `rcx`/`r8..r11` + `xmm2..xmm5` on Win64; a superset of the platform ABI, safe under
+  indirect calls), avoiding caller spill stubs around cold calls.
 - `i128`/`u128` pass as C `__int128` (`abi::int128`, 16-byte aligned).
 - Never read a late call operand (indirect target, post-setup address) from an argument
   register written by argument moves (x86-64 excludes them via `late`; arm64 moves them via

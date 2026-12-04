@@ -35,13 +35,18 @@ extend HRef as Persist {}
 // (`lv::call_fits`) and a caller's `const_slots` read; the key of the optimizer's entry for its body (`Run::entry_of`, both lanes 0: none).
 pub(package) struct HFunc {
     pub(package) name: u32,
-    pub(package) flags: u8,
+    pub(package) flags: u16,
     pub(package) sect: u32,
     pub(package) fx: u8,
+    pub(package) ret_flags: u8,
     pub(package) wargs: u64,
     pub(package) esc: u64,
+    pub(package) ret_lo: i64,
+    pub(package) ret_hi: i64,
     pub(package) spans: Vector<u64>,
     pub(package) calls: Vector<u32>,
+    pub(package) pm_calls: Vector<u32>,
+    pub(package) emit_refs: Vector<u32>,
     pub(package) body: Body,
     pub(package) refs: Vector<HRef>,
     pub(package) ka: u64,
@@ -213,27 +218,37 @@ pub(package) fn record(pk: &mut Package, r: &mut lrun::Run, us: &Units, u: usize
         let k = sy.def;
         let ok = r.inlinable(k);
         let key = r.entry_of(k);
+        let sum = r.summary_of(k);
         let mut f = HFunc {
             name: sv.name(sy.name),
-            flags: ast::pick(r.shape_of(k), HELD_SHAPE, 0u8) | ast::pick(ok, HELD_OK, 0u8) | ast::pick(
+            flags: ast::pick(r.shape_of(k), HELD_SHAPE, 0u16) | ast::pick(ok, HELD_OK, 0u16) | ast::pick(
                 sy.cold,
                 HELD_COLD,
-                0u8,
-            ) | ast::pick(sy.always, HELD_ALWAYS, 0u8) | ast::pick(sy.sec, HELD_SEC, 0u8) | ast::pick(
+                0u16,
+            ) | ast::pick(sy.always, HELD_ALWAYS, 0u16) | ast::pick(sy.sec, HELD_SEC, 0u16) | ast::pick(
                 sy.used,
                 HELD_USED,
-                0u8,
-            ) | ast::pick(sy.noinline, HELD_NOINLINE, 0u8) | ast::pick(sy.internal, HELD_INTERNAL, 0u8),
+                0u16,
+            ) | ast::pick(sy.noinline, HELD_NOINLINE, 0u16) | ast::pick(sy.internal, HELD_INTERNAL, 0u16) | ast::pick(
+                sy.pkg_internal,
+                HELD_PKG_INTERNAL,
+                0u16,
+            ) | ast::pick(sy.rare_callee, HELD_RARE_CALLEE, 0u16),
             sect: if sy.sect == NONE {
                 NONE
             } else {
                 sv.name(sy.sect)
             },
             fx: sy.fx,
+            ret_flags: sum.ret_flags,
             wargs: r.wargs_of(k),
             esc: sy.esc,
+            ret_lo: sum.ret_lo,
+            ret_hi: sum.ret_hi,
             spans: Vector::<u64>::new(),
             calls: Vector::<u32>::new(),
+            pm_calls: Vector::<u32>::new(),
+            emit_refs: Vector::<u32>::new(),
             // An inlinable function's is its body (`take_inlined`).
             body: if ok {
                 Body::empty()
@@ -251,7 +266,52 @@ pub(package) fn record(pk: &mut Package, r: &mut lrun::Run, us: &Units, u: usize
         let cs = r.calls_of(k);
         f.calls.reserve_exact(cs.len());
         for c in 0..cs.len() {
-            f.calls.push(sv.name(pk.syms[us.bsym[cs[c] as usize] as usize].name));
+            let cy = pk.syms[us.bsym[cs[c] as usize] as usize];
+            f.calls.push(sv.name(cy.name));
+        }
+        // Record the exact post-optimization function references emitted in this body's object file:
+        // `pm_calls` for `preserve_most` calls (`Sym.rare_callee`), `emit_refs` for normal calls,
+        // `O_SYMADDR`, and `O_ASM` symbols, so incremental replay matches a clean build byte-for-byte.
+        let mut seen_emit = Set::<u32>::new();
+        let mut seen_pm = Set::<u32>::new();
+        let pb = &pk.bodies[k as usize];
+        let mut has_asm = false;
+        for i in 0..pb.insts.len() {
+            let t = pb.insts[i];
+            if t.op == O_ASM {
+                has_asm = true;
+                continue;
+            }
+            if t.op != O_CALL && t.op != O_SYMADDR {
+                continue;
+            }
+            let cy = pk.syms[pb.syms[t.a as usize] as usize];
+            if cy.kind != SK_FUNC {
+                continue;
+            }
+            let nm = sv.name(cy.name);
+            if t.op == O_CALL && cy.rare_callee {
+                if !seen_pm.contains(&nm) {
+                    seen_pm.insert(nm);
+                    f.pm_calls.push(nm);
+                }
+            } else if !seen_emit.contains(&nm) {
+                seen_emit.insert(nm);
+                f.emit_refs.push(nm);
+            }
+        }
+        if has_asm {
+            for x in 0..pb.syms.len() {
+                let cy = pk.syms[pb.syms[x] as usize];
+                if cy.kind != SK_FUNC {
+                    continue;
+                }
+                let nm = sv.name(cy.name);
+                if !seen_emit.contains(&nm) {
+                    seen_emit.insert(nm);
+                    f.emit_refs.push(nm);
+                }
+            }
         }
         if ok {
             let (b, of_pk) = r.take_inlined(pk, k);
@@ -578,15 +638,26 @@ pub(package) fn add(pk: &mut Package, unit: u32, rec: &Rec) {
         y.used = y.used || (f.flags & HELD_USED) != 0;
         y.noinline = (f.flags & HELD_NOINLINE) != 0;
         y.internal = (f.flags & HELD_INTERNAL) != 0;
+        y.pkg_internal = (f.flags & HELD_PKG_INTERNAL) != 0;
+        y.rare_callee = (f.flags & HELD_RARE_CALLEE) != 0;
         pk.held.syms.push(s);
         pk.held.flags.push(f.flags);
         pk.held.fx.push(f.fx);
         pk.held.wargs.push(f.wargs);
         pk.held.esc.push(f.esc);
+        pk.held.sums.push(
+            BodySum { fx: f.fx, ret_flags: f.ret_flags, wargs: f.wargs, esc: f.esc, ret_lo: f.ret_lo, ret_hi: f.ret_hi },
+        );
         pk.held.spans.extend_copy(&f.spans);
         pk.held.span_at.push(pk.held.spans.len() as u32);
         for c in 0..f.calls.len() {
             pk.held.calls.push(pk.symbol(rec.names.at(f.calls[c] as usize).as_str(), SK_FUNC));
+        }
+        for c in 0..f.pm_calls.len() {
+            pk.held.pm_calls.push(pk.symbol(rec.names.at(f.pm_calls[c] as usize).as_str(), SK_FUNC));
+        }
+        for c in 0..f.emit_refs.len() {
+            pk.held.emit_refs.push(pk.symbol(rec.names.at(f.emit_refs[c] as usize).as_str(), SK_FUNC));
         }
         pk.held.at.push(pk.held.calls.len() as u32);
         pk.held.keys.push(f.ka as u128 << 64 | f.kb);
@@ -626,7 +697,7 @@ pub(package) fn defs(pk: &Package, want: &Vector<bool>, outs: &mut Vector<String
         let o = outs.index_mut(y.unit as usize);
         o.push_byte(y.kind);
         o.push_byte(y.linkage);
-        o.push_byte(y.used as u8 | y.ext as u8 << 1);
+        o.push_byte(y.used as u8 | y.ext as u8 << 1 | y.pkg_internal as u8 << 3);
         def_str(o, pk.spell(y.name));
         if y.sect == NONE {
             def_u32(o, NONE);
@@ -670,6 +741,7 @@ pub(package) fn add_defs(pk: &mut Package, unit: u32, img: str) {
             y.linkage = linkage;
             y.used = y.used || (fl & 1) != 0;
             y.ext = y.ext || (fl & 2) != 0;
+            y.pkg_internal = (fl & 8) != 0;
         },
     );
     assert(ok, "lir: a definitions record `defs_ok` read does not read");
@@ -689,7 +761,7 @@ fn def_walk<F: fn(u8, u8, u8, str, str)>(img: str, f: F) bool {
         }
         let kind = img.byte_at(at);
         let linkage = img.byte_at(at + 1);
-        let fl = img.byte_at(at + 2) & 3;
+        let fl = img.byte_at(at + 2) & 11;
         at += 3;
         let nl = def_r32(img, &mut at);
         if nl == NONE || at + nl as usize > img.len() {

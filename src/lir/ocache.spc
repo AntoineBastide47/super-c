@@ -28,6 +28,7 @@ extend Slot as Persist {}
 extend Cpu as Persist {}
 
 extend Scope as PlainPersist {}
+extend BodySum as Persist {}
 
 extend Body as Persist {
     fn save(self: &Body, w: &mut Writer) {
@@ -80,7 +81,7 @@ extend Body as Persist {
 }
 
 const MAGIC: u64 = 0x31454843414F4353u64; // "SCOACHE1"
-const VER: u64 = 3;
+const VER: u64 = 4;
 
 /// An entry (see the module comment), its names spelled: the symbols read (`syms`), the calls looked at
 /// (`calls`), the functions whose results the job read (`reads`) and the bodies' symbols, messages and line
@@ -94,6 +95,7 @@ pub(package) struct Ent {
     pub(package) oa: u64,
     pub(package) ob: u64,
     pub(package) ok: u8,
+    pub(package) sum: BodySum,
     pub(package) names: Vector<String>,
     pub(package) syms: Vector<u32>,
     pub(package) calls: Vector<u32>,
@@ -111,6 +113,7 @@ extend Ent as Persist {}
 pub(package) struct Reads {
     base: *const Body,
     ok: *const u8,
+    sums: *const BodySum,
     on: bool,
     read: UnsafeCell<Vector<u32>>,
     calls: UnsafeCell<Vector<u32>>,
@@ -118,16 +121,25 @@ pub(package) struct Reads {
 }
 
 extend Reads {
-    /// The reads of the results at `base` (bodies) and `ok` (inliner facts), per body.
-    pub(package) fn new(base: *const Body, ok: *const u8, on: bool) Reads {
+    /// The reads of the results at `base` (bodies), `ok` (inliner facts) and `sums` (post-opt summaries), per body.
+    pub(package) fn new(base: *const Body, ok: *const u8, sums: *const BodySum, on: bool) Reads {
         return Reads {
             base: base,
             ok: ok,
+            sums: sums,
             on: on,
             read: UnsafeCell::<Vector<u32>>::new(Vector::<u32>::new()),
             calls: UnsafeCell::<Vector<u32>>::new(Vector::<u32>::new()),
             took: UnsafeCell::<Vector<u32>>::new(Vector::<u32>::new()),
         };
+    }
+
+    /// Body `c`'s post-optimization summary (`BodySum`).
+    pub(package) fn summary(self: &Self, c: u32) BodySum {
+        if self.on {
+            unsafe (*self.read.get()).push(c);
+        }
+        return unsafe *(self.sums + c as usize);
     }
 
     /// Body `c`'s result: the form callers inline.
@@ -512,6 +524,7 @@ extend Cache {
         dig: u128,
         out: u128,
         ok: u8,
+        sum: BodySum,
         syms: &Vector<u32>,
         calls: &Vector<u32>,
         reads: &Vector<u32>,
@@ -550,6 +563,7 @@ extend Cache {
         ((out >> 64) as u64).save(&mut w);
         (out as u64).save(&mut w);
         ok.save(&mut w);
+        sum.save(&mut w);
         w.u64(sp.ids.len() as u64);
         for i in 0..sp.ids.len() {
             let t = pk.spell(sp.ids[i]);

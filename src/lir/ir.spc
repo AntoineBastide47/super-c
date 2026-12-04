@@ -1135,8 +1135,15 @@ pub(package) const PTR_NONNULL: u16 = 0x8000;
 /// accesses with different tags, neither 0, touch different objects.
 pub(package) const MEM_TBAA_SHIFT: u16 = 8;
 pub(package) const MEM_TBAA: u16 = 0xF00;
-/// The values of the tag field (in use: 0, the scalar types T_I16 to T_PTR, TBAA_COUNT_DELTA, TBAA_COUNT).
+/// The values of the tag field (in use: 0, the scalar types T_I16 to T_PTR, TBAA_BOOL, TBAA_ENUM,
+/// TBAA_COUNT_DELTA, TBAA_COUNT).
 pub(package) const TBAA_TAGS: usize = 16;
+/// The type tag of a `bool` access (`T_I8` whose value is 0 or 1): distinct from plain bytes and wider
+/// scalars; untagged accesses (`tag == 0`: raw bytes, unions, `memcpy`) still alias it.
+pub(package) const TBAA_BOOL: u16 = 9;
+/// The type tag of a 1-byte enum discriminant access (`T_I8`): distinct from plain bytes, `bool`, and
+/// wider scalars; untagged accesses still alias it.
+pub(package) const TBAA_ENUM: u16 = 10;
 /// The type tag of the thread-local `-fblock-counts` buffer delta load (`__sc_bc_delta`): written only on
 /// thread enter/exit, so only memory-writing calls (which may migrate a coroutine) can change it.
 pub(package) const TBAA_COUNT_DELTA: u16 = 14;
@@ -1478,6 +1485,14 @@ pub(package) struct Sym {
     /// type parameters, neither `@export`, `@used` nor `main`. Its unit's other bodies may call it, its own
     /// items' instances too. The text form does not carry it.
     pub(package) internal: bool,
+    /// A defined function internal to a whole-package executable build (not a library build, not `@export`,
+    /// `@used`, `main`, `_start`, test hooks, named sections, or sealed assembly units). Includes `pub`,
+    /// `pub(package)`, generic instantiations, and interface methods. The text form does not carry it.
+    pub(package) pkg_internal: bool,
+    /// A defined internal function whose every direct call site across the package is in a `BLOCK_RARE`
+    /// block and whose address is never taken (`lir::run::Run::finish`): uses `preserve_most` and cold text
+    /// placement (`place::cold_abi`).
+    pub(package) rare_callee: bool,
     /// A C library's symbol (an extern declaration's): it may be in a shared library, so code takes its
     /// address through the linker's address slot. Every other symbol is in the program's image.
     pub(package) ext: bool,
@@ -1557,11 +1572,39 @@ pub(package) const fn pure_libm(name0: str) bool {
 
 /// `Sym.fx`: a call may read memory; a call may write memory; a call may write the memory its pointer
 /// arguments address (and no other); a call may not come back (a panic, a trap, a loop, a recursion, a
-/// call that may not).
+/// call that may not); a call may preempt/migrate the coroutine to another thread (touches shared `CL_OTHER`
+/// memory and TLS, never exclusive/frozen/local slots).
 pub(package) const FX_READ: u8 = 1;
 pub(package) const FX_WRITE: u8 = 2;
 pub(package) const FX_ARG: u8 = 4;
 pub(package) const FX_STALL: u8 = 8;
+pub(package) const FX_PREEMPT: u8 = 16;
+
+/// Post-optimization return-value facts (`BodySum.ret_flags`): nonnull pointer, 0/1 bool, signed range.
+pub(package) const RET_NONNULL: u8 = 1;
+pub(package) const RET_BOOL: u8 = 2;
+pub(package) const RET_RANGE: u8 = 4;
+
+/// Post-optimization summary of a body (`Run::job`), read by higher-level callers through `oc::Reads`.
+@derive(Copy)
+pub(package) struct BodySum {
+    pub(package) fx: u8,
+    pub(package) ret_flags: u8,
+    pub(package) wargs: u64,
+    pub(package) esc: u64,
+    pub(package) ret_lo: i64,
+    pub(package) ret_hi: i64,
+}
+
+/// Known non-yielding C runtime functions: they never preempt or migrate a coroutine (`FX_PREEMPT` clear).
+pub(package) const fn no_preempt_libc(name0: str) bool {
+    let name = if name0.len() >= 2 && name0.byte_at(0) == b'_' {
+        name0.slice(1, name0.len())
+    } else {
+        name0
+    };
+    return name == "memcpy" || name == "memmove" || name == "memset" || name == "memcmp" || name == "strlen" || name == "strcmp" || name == "strncmp" || name == "memchr" || name == "malloc" || name == "calloc" || name == "realloc" || name == "free";
+}
 /// `Sym.span` entries: the bytes `[lo, hi)` relative to a pointer parameter a call may read or write
 /// through it, `lo << 32 | hi` (32-bit each, two's complement, within `SPAN_MAX` of the pointer);
 /// SPAN_NONE for none; SPAN_ANY for any byte (an escape, an offset not constant or past `SPAN_MAX`, a
@@ -1666,6 +1709,8 @@ pub(package) const AGG: u32 = 0x80000000;
 pub(package) const SIG_SEXT: u32 = 0x40000000;
 /// An `i8` result that is a `bool`: 0 or 1 (`zero_one`).
 pub(package) const SIG_BOOL: u32 = 0x20000000;
+/// A `ptr` result that is never null (a reference `&T` / `&mut T`).
+pub(package) const SIG_NONNULL: u32 = 0x10000000;
 pub(package) const SIG_VARIADIC: u32 = 0x80000000;
 /// `zero_one` follows at most ZO_DEPTH operations.
 pub(package) const ZO_DEPTH: u32 = 3;
@@ -2760,14 +2805,21 @@ pub(package) struct Held {
     /// direct calls before optimization
     /// (`calls[at[k]..at[k + 1]]`: symbols, in instruction order).
     pub(package) syms: Vector<u32>,
-    pub(package) flags: Vector<u8>,
+    pub(package) flags: Vector<u16>,
     pub(package) fx: Vector<u8>,
     pub(package) wargs: Vector<u64>,
     pub(package) esc: Vector<u64>,
+    pub(package) sums: Vector<BodySum>,
     pub(package) span_at: Vector<u32>,
     pub(package) spans: Vector<u64>,
     pub(package) at: Vector<u32>,
     pub(package) calls: Vector<u32>,
+    /// Direct callees that replayed units compiled with `preserve_most` (`Sym.rare_callee`), pinned on
+    /// incremental rebuilds so replayed callers and freshly compiled callees never disagree on ABI.
+    pub(package) pm_calls: Vector<u32>,
+    /// Post-optimization non-`preserve_most` direct calls, `O_SYMADDR`, and `O_ASM` function references
+    /// actually emitted by replayed units' objects: keeps them alive and ABI-consistent on replay.
+    pub(package) emit_refs: Vector<u32>,
     /// Per held body, the key of the optimizer's entry its unit's build took or wrote (`lir::ocache`; 0:
     /// none), which the cache keeps while the unit's record serves.
     pub(package) keys: Vector<u128>,
@@ -2780,20 +2832,23 @@ pub(package) struct Held {
 
 /// `Held.flags`: the inliner's shape test passed (`lir::inline::shape_ok`); its callers may inline the
 /// optimized body.
-pub(package) const HELD_SHAPE: u8 = 1;
-pub(package) const HELD_OK: u8 = 2;
+pub(package) const HELD_SHAPE: u16 = 1;
+pub(package) const HELD_OK: u16 = 2;
 /// The function is `@cold` (`Sym.cold`): a replayed unit's functions are not lowered, which marks it.
-pub(package) const HELD_COLD: u8 = 4;
+pub(package) const HELD_COLD: u16 = 4;
 /// The function is `@always_inline` (`Sym.always`), for the same reason.
-pub(package) const HELD_ALWAYS: u8 = 8;
+pub(package) const HELD_ALWAYS: u16 = 8;
 /// A parameter of the function holds a `Secret` (`Sym.sec`).
-pub(package) const HELD_SEC: u8 = 16;
+pub(package) const HELD_SEC: u16 = 16;
 /// The function's `Sym.used` (`@used`, `@export`, a named section), which decides the convention its
-/// callers take (`win64`), `Sym.noinline` and `Sym.internal`: a held symbol has every fact of the symbol a
-/// build that lowers its unit makes (the optimizer's results hash them, `lir::ocache`).
-pub(package) const HELD_USED: u8 = 32;
-pub(package) const HELD_NOINLINE: u8 = 64;
-pub(package) const HELD_INTERNAL: u8 = 128;
+/// callers take (`win64`), `Sym.noinline`, `Sym.internal`, `Sym.pkg_internal`, and `Sym.rare_callee`: a
+/// held symbol has every fact of the symbol a build that lowers its unit makes (the optimizer's results
+/// hash them, `lir::ocache`).
+pub(package) const HELD_USED: u16 = 32;
+pub(package) const HELD_NOINLINE: u16 = 64;
+pub(package) const HELD_INTERNAL: u16 = 128;
+pub(package) const HELD_PKG_INTERNAL: u16 = 256;
+pub(package) const HELD_RARE_CALLEE: u16 = 512;
 
 extend Held {
     pub(package) const fn new() Held {
@@ -2982,7 +3037,17 @@ extend Package {
                 always: false,
                 cold: false,
                 sec: false,
-                fx: ast::pick(kind == SK_FUNC && pure_libm(name), 0u8, FX_READ | FX_WRITE | FX_STALL),
+                fx: if kind == SK_FUNC && pure_libm(name) {
+                    0u8
+                } else if kind == SK_FUNC && name == "__sc_preempt_check" {
+                    FX_PREEMPT
+                } else if kind == SK_FUNC && name == "__sc_cancel_tick" {
+                    FX_READ | FX_PREEMPT
+                } else if kind == SK_FUNC && no_preempt_libc(name) {
+                    FX_READ | FX_WRITE | FX_STALL
+                } else {
+                    FX_READ | FX_WRITE | FX_STALL | FX_PREEMPT
+                },
                 esc: ~0u64,
                 wargs: ~0u64,
                 span: NONE,
@@ -2993,6 +3058,8 @@ extend Package {
                 },
                 own: false,
                 internal: false,
+                pkg_internal: false,
+                rare_callee: false,
                 ext: false,
                 sig: NONE,
             },
@@ -3221,6 +3288,8 @@ extend Package {
             self.syms.index_mut(s as usize).cold = os.cold;
             self.syms.index_mut(s as usize).own = os.own;
             self.syms.index_mut(s as usize).internal = os.internal;
+            self.syms.index_mut(s as usize).pkg_internal = os.pkg_internal;
+            self.syms.index_mut(s as usize).rare_callee = os.rare_callee;
             if os.sect != NONE {
                 self.syms.index_mut(s as usize).sect = self.name(other.spell(os.sect));
             }
