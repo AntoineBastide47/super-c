@@ -49,8 +49,9 @@ Per-package facts (`Run::new`, chunk-parallel collection with serial effect fixp
 
 | Fact | Producer | Stored in | Valid until |
 |---|---|---|---|
-| Call sites, identical instance body classes (`duplicates`), call-graph levels/job edges | `calls_of`, `duplicates`, `levels` | `Calls`, `Run.dup`, `Run.level`/`edges`/`order` | end of run / build |
-| Interprocedural memory effects and escaping parameters | `effects`, `own_effects`, `own_escapes` | `Sym.fx`, `Sym.esc`, `Run.wargs` | end of build |
+| Call sites, identical instance body classes (`duplicates`), Tarjan SCC call-graph levels/job edges | `calls_of`, `duplicates`, `levels` | `Calls`, `Run.dup`, `Run.level`/`edges`/`order` | end of run / build |
+| Interprocedural memory effects, escaping parameters, and post-opt return summaries (`BodySum`) | `effects`, `own_effects`, `own_escapes`, `Opt::compute_summary` | `Sym.fx`, `Sym.esc`, `Run.wargs`, `Package.sums` / `Reads::summary` | end of build (`dead_args` updates `wargs`) |
+| Whole-package internal/rare-callee flags | `internalize_and_prune`, `mark_rare_callees` | `Sym.pkg_internal`, `Sym.rare_callee`, `Held.pm_calls` | end of build |
 | Inliner shape and finished body facts | `Run::new`, `il::facts` | `Run.shape`, `Run.ok` | end of build |
 | Optimizer cache symbol/body/output hashes | `lir::ocache::Cache` | `Run.oc`, `.opt_cache/pack` and `index` | next optimizing build |
 
@@ -60,11 +61,12 @@ unchanged):
 
 | Level / Fact | Producer | Stored in | Valid until |
 |---|---|---|---|
-| `K_GRAPH`: CFG, RPO, predecessors, block map, operand CSR, reader counts | `Opt::graph`, `Opt::readers` | `Opt` (`pred_at`, `preds`, `blk_of`, `ops*`, `icount`) | any change (`thread` updates in place) |
-| `K_DOM`: dominator tree pre/post numbers | `Opt::dominators` | `Opt` (`dpre`, `dpost`) | any change |
+| `K_CFG`: CFG successors, RPO order, exact cycle flag (`cfg_cyclic`) | `Opt::cfg` | `Opt` (`succ_at`, `succs`, `order`, `rpo`, `cfg_cyclic`); reused by `estimate`, `graph`, `split_pairs`, `split_wide`, `Inliner::plan` (`known_acyclic()`), `compute_summary` | any change (`thread` preserves on no-op) |
+| `K_GRAPH`: predecessors, block map, operand CSR, reader counts | `Opt::graph` (`graph_rest`), `Opt::readers` | `Opt` (`pred_at`, `preds`, `blk_of`, `ops*`, `icount`) | any change (`thread` updates in place) |
+| `K_DOM`: dominator tree pre/post numbers | `Opt::dominators` | `Opt` (`dpre`, `dpost`) | any change (`post_loop_cleanup` reuses) |
 | `K_NEST`: loop nesting, preheaders, loop blocks | `Opt::nest` | `Opt` (`inner`, `lparent`, `preh`, `lb_at`, `lbs`) | any change (`preheaders` preserves) |
-| `K_MEM`: private slots, alias classes, `@owned`/scope roots, block/loop writes & tags | `Opt::memory` | `Opt` (`pder`, `sclass`, `okeys`, `obits`, `bw`, `bt`, ...) | any change |
-| `K_SLOTS`: slot base, offset, escape, copy writes | `Opt::slot_writes` | `Opt` | any change |
+| `K_MEM`: private slots, alias classes, `@owned`/scope roots, block/loop writes & tags, per-inst slot escape events (`sl_ev_*`) | `Opt::memory`, `Opt::privates` | `Opt` (`pder`, `sclass`, `okeys`, `obits`, `bw`, `bt`, `sl_ev_*`, ...) | any change (`rebuild_with` keeps across `live_walk`) |
+| `K_SLOTS`: slot base, offset, escape (`slot_escapes` reuses `sl_ev_*`), copy writes | `Opt::slot_writes` | `Opt` (`sbase`, `soff`, `sl_*`; reused by `slot_read_val` during `live_walk`) | any change |
 | Rare blocks and loop weights | `Opt::estimate`, `Opt::weigh` | `BLOCK_RARE` on body, `Opt` | block/edge change |
 | Scoped order/range/join facts during walk | `Opt::order_facts`, `param_bounds`, `join_out`/`join_in` | `Opt` scoped tables (`rel`, `ub`, `jfacts`) | scope / walk end |
 | Slot read/dead-write liveness (`path_dead`) | `Opt::slot_reads`, `path_dead` | `Opt.sread`, `strk`, `suse` | next rebuild |
@@ -99,5 +101,5 @@ Do not copy these patterns into new code; remove each entry when fixed:
 - **borrow / prove / lower**: contract-site blocks are re-marked by each reader (`ir::site_mark`).
 - **lower**: native builds still render C text for constants/statics/aggregate definitions/extern checks and re-spell callee symbols per calling module; `dead_stores` scans back per storage end.
 - **optimize**: `LoopOpt` re-analyzes rejected loops across rounds and has four exit-test decoders (`cf_test`, `trip`, `counted_by`, `checks`); `Slp::plan` builds its own in-edges; `return_slot` rebuilds operand lists after a rebuild; `only_use`/`only_in`/`only_step` scan whole bodies per query.
-- **codegen**: `Live::rare_blocks` recomputes `BLOCK_RARE` when `lir_opt` ran; unowned package data (string literals) emits weak copies per object; `a64gen` and `x64gen` keep parallel copies of target-dependent register allocation helpers.
+- **codegen**: `Live::rare_blocks` recomputes rare-block dominance when any reachable block carries `BLOCK_RARE` (fast-exits when none do); unowned package data (string literals) emits weak copies per object; `a64gen` and `x64gen` keep parallel copies of target-dependent register allocation helpers.
 - **link**: linkers re-parse in-memory objects; the four linkers repeat `global` and `out_section`; `fold_code` re-resolves relocation targets for hash-colliding parts.

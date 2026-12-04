@@ -370,6 +370,9 @@ pub(package) struct LoopOpt {
     /// A round of the body at hand made such a copy: from then on, after each round, a header's extension of
     /// the counter that only the body reads moves to the body (`opt::Opt::sink_heads`).
     pub(package) narrowed: bool,
+    /// The last `run` applied a transform (unroll, peel, version, unswitch, jam, dead-loop or final-values)
+    /// that can expose newly scalarizable stack slots or threadable branches (`opt::Opt::loop_opts`).
+    pub(package) exposed: bool,
     grev: bool, // `checks` of a counter down by 1 while not 0 (`gq` its index): each check of `i - 1` needs `i0 <= len`
     // `checks` of a test of the counter plus a constant (`offset_head`): the bounds `n` with `q + hoff <u n`
     // in the loop for each; empty for a test of the counter alone.
@@ -745,6 +748,7 @@ extend LoopOpt {
         self.vbytes = vec;
         self.vmax = vec;
         self.vnv = bu.vector;
+        self.exposed = false;
         for c in 0..cand.len() {
             if c != 0 {
                 self.close_step(cand[c - 1], nt != seen, b.blocks.len() as u32, lb_at, lbs, preh);
@@ -757,7 +761,13 @@ extend LoopOpt {
             if size == 0 {
                 continue;
             }
+            if bu.fin != 0 && self.dead_loop(b, ptr, h, p, size, dpre, dpost) {
+                self.exposed = true;
+                nt += 1;
+                continue;
+            }
             if bu.fin != 0 && self.final_values(b, ptr, h, p, size, bu.fin, dpre, dpost, cl) {
+                self.exposed = true;
                 nt += 1;
                 continue;
             }
@@ -771,6 +781,7 @@ extend LoopOpt {
                 VNONE
             };
             if g != VNONE && self.merge_sides(b, h, p, g) {
+                self.exposed = true;
                 nt += 1;
                 continue;
             }
@@ -799,6 +810,7 @@ extend LoopOpt {
                     }
                     if self.close(b, h, dpre, dpost) {
                         self.peel(b, h, p, n);
+                        self.exposed = true;
                         nt += 1;
                     }
                     continue;
@@ -814,6 +826,7 @@ extend LoopOpt {
                     self.gclip = false;
                     self.version(b, h, p, VNONE);
                     self.narrowed = true;
+                    self.exposed = true;
                     nt += 1;
                 }
                 self.wq = NONE;
@@ -839,6 +852,7 @@ extend LoopOpt {
                     self.gclip = self.ginv.len() == 0 && self.clip_ok(b, h, u, dpre, dpost);
                     self.gu = u;
                     self.version(b, h, p, VNONE);
+                    self.exposed = true;
                     nt += 1;
                 }
                 continue;
@@ -891,6 +905,7 @@ extend LoopOpt {
                     self.asink = true;
                     self.version(b, h, p, VNONE);
                     self.asink = false;
+                    self.exposed = true;
                     nt += 1;
                 }
                 continue;
@@ -974,6 +989,7 @@ extend LoopOpt {
                 if k != 0 {
                     self.keep_refusal(b, h);
                     self.jam(b, k);
+                    self.exposed = true;
                     nt += 1;
                     continue;
                 }
@@ -985,6 +1001,7 @@ extend LoopOpt {
                 if k != 0 {
                     self.keep_refusal(b, h);
                     self.unroll(b, h, p, u, k);
+                    self.exposed = true;
                     nt += 1;
                     continue;
                 }
@@ -993,6 +1010,7 @@ extend LoopOpt {
                 let g = self.invariant_branch(b);
                 if g != VNONE && self.close(b, h, dpre, dpost) {
                     self.version(b, h, p, g);
+                    self.exposed = true;
                     nt += 1;
                 }
             }
@@ -1281,6 +1299,284 @@ extend LoopOpt {
     }
 
     // ---- Final values ----
+
+    // A side-effect-free innermost loop with a guaranteed finite counted exit dominating its latch
+    // (`cf_test` without wrap guard, or checked-step / pointer-IV / shrinking-IV finite test), every exit
+    // targeting one block whose live edge arguments are identical loop-invariant values (dead/unused exit
+    // block parameters receive zero constants) and no loop-defined value used outside: jump from its
+    // preheader straight to that exit.
+    fn dead_loop(self: &mut Self, b: &mut Body, ptr: u32, h: u32, p: u32, size: u32, dpre: []u32, dpost: []u32) bool {
+        if size > 4 * CF_SIZE || term(b, p).op != O_JMP || b.edge_target(term(b, p).a) != h {
+            return false;
+        }
+        let mut exit_b = NONE;
+        let mut exit_edge = NONE;
+        let mut dead_arg = Vector::<bool>::new();
+        let mut any_dead_arg = false;
+        let mut exit_brs = Vector::<u32>::new();
+        for j in 0..self.lblocks.len() {
+            let k = self.lblocks[j];
+            let bk = b.blocks[k as usize];
+            for i in bk.start..bk.start + bk.len - 1 {
+                let u = b.insts[i as usize];
+                if !dead_pure(b, u) {
+                    return false;
+                }
+            }
+            let t = term(b, k);
+            if t.op != O_JMP && t.op != O_BR && t.op != O_SWITCH {
+                return false;
+            }
+            let mut has_in = false;
+            let mut has_out = false;
+            b.succ_edges(t, &mut self.edges);
+            for e in 0..self.edges.len() {
+                let ed = self.edges[e];
+                let x = b.edge_target(ed);
+                if self.inl[x as usize] {
+                    has_in = true;
+                    continue;
+                }
+                has_out = true;
+                if exit_b == NONE {
+                    exit_b = x;
+                    exit_edge = ed;
+                    let na = b.edge_nargs(ed);
+                    fill(&mut dead_arg, na as usize, false);
+                    for q in 0..na {
+                        if self.defined_in(b.edge_arg(ed, q)) {
+                            dead_arg[q as usize] = true;
+                            any_dead_arg = true;
+                        }
+                    }
+                } else {
+                    if x != exit_b || b.edge_nargs(ed) != b.edge_nargs(exit_edge) {
+                        return false;
+                    }
+                    for q in 0..b.edge_nargs(ed) {
+                        if !dead_arg[q as usize] && b.edge_arg(ed, q) != b.edge_arg(exit_edge, q) {
+                            dead_arg[q as usize] = true;
+                            any_dead_arg = true;
+                        }
+                    }
+                }
+            }
+            if has_in && has_out && t.op == O_BR {
+                let dom_latch = k == h || k == self.latch || k as usize < dpre.len() && self.latch as usize < dpre.len() && (k == 0 || dpre[k as usize] != 0) && dpre[k as usize] <= dpre[self.latch as usize] && dpost[self.latch as usize] <= dpost[k as usize];
+                if dom_latch {
+                    exit_brs.push(k);
+                }
+            }
+        }
+        if exit_b == NONE || exit_brs.len() == 0 {
+            return false;
+        }
+        let ex_ps = b.blocks[exit_b as usize].param_start;
+        if any_dead_arg {
+            for q in 0..dead_arg.len() {
+                if !dead_arg[q] {
+                    continue;
+                }
+                let ty = b.params[ex_ps as usize + q];
+                if !(is_int(ty) && ty != T_I128 || ty == T_PTR || ty == T_F32 || ty == T_F64) {
+                    return false;
+                }
+            }
+        }
+        let mut finite = false;
+        for q in 0..exit_brs.len() {
+            let eb = exit_brs[q];
+            if self.cf_test(b, ptr, h, p, eb) && !self.cf_guard || self.dead_finite_extra(b, ptr, h, p, eb) {
+                finite = true;
+                break;
+            }
+        }
+        if !finite {
+            return false;
+        }
+        // Reject if any block outside the loop reads a value defined inside the loop, or any exit block
+        // parameter marked dead (`dead_arg`).
+        let scanned = !any_dead_arg && self.close_scan(h, b.blocks.len(), dpre, dpost);
+        let nscan = if scanned {
+            self.xscan.len()
+        } else {
+            b.blocks.len()
+        };
+        let na_u32 = dead_arg.len() as u32;
+        for j in 0..nscan {
+            let k = if scanned {
+                self.xscan[j] as usize
+            } else {
+                j
+            };
+            if self.inl[k] {
+                continue;
+            }
+            let bk = b.blocks[k];
+            for i in bk.start..bk.start + bk.len {
+                self.outside_uses(b, b.insts[i as usize]);
+                for u in 0..self.uses.len() {
+                    let v = self.uses[u];
+                    if self.defined_in(v) {
+                        return false;
+                    }
+                    if any_dead_arg && (v & VPARAM) != 0 && (v & VFLAG) == 0 && v != VNONE {
+                        let pid = v & ~VPARAM;
+                        if pid >= ex_ps && pid < ex_ps + na_u32 && dead_arg[(pid - ex_ps) as usize] {
+                            return false;
+                        }
+                    }
+                }
+            }
+        }
+        let pb = b.blocks[p as usize];
+        let at = pb.start + pb.len - 1;
+        let new_edge = if !any_dead_arg {
+            exit_edge
+        } else {
+            let xb = b.blocks.len() as u32;
+            let start = b.insts.len() as u32;
+            self.args.truncate(0);
+            for q in 0..dead_arg.len() {
+                if !dead_arg[q] {
+                    self.args.push(b.edge_arg(exit_edge, q as u32));
+                } else {
+                    let ty = b.params[ex_ps as usize + q];
+                    let ci = if ty == T_F32 || ty == T_F64 {
+                        Inst { op: O_FCONST, ty: ty, aux: 0, a: 0, b: 0, c: VNONE }
+                    } else {
+                        iconst_of(ty, 0)
+                    };
+                    self.args.push(b.push_at(ci, at));
+                }
+            }
+            let to_exit = b.edge(exit_b, &self.args);
+            let _ = b.push_at(Inst { op: O_JMP, ty: T_NONE, aux: 0, a: to_exit, b: VNONE, c: VNONE }, at);
+            b.blocks.push(
+                Block {
+                    start: start,
+                    len: b.insts.len() as u32 - start,
+                    param_start: b.params.len() as u32,
+                    param_len: 0,
+                    flags: pb.flags,
+                },
+            );
+            self.inl.push(false);
+            self.proxy.push(p);
+            while self.owner.len() < b.insts.len() {
+                self.owner.push(xb);
+            }
+            let noargs: []Value = [];
+            b.edge(xb, noargs)
+        };
+        b.insts[at as usize] = Inst { op: O_JMP, ty: T_NONE, aux: 0, a: new_edge, b: VNONE, c: VNONE };
+        return true;
+    }
+
+    // Additional guaranteed-finiteness proofs for `dead_loop` beyond `cf_test` without wrap guard:
+    // pointer induction variables (`O_PTRADD` with `inbounds` or unit byte step), checked unit steps
+    // (`O_ADDO`/`O_SUBO`), and shrinking unsigned shifts/divisions (`O_LSHR` by `1..w`, `O_UDIV` by `>= 2`).
+    fn dead_finite_extra(self: &mut Self, b: &Body, ptr: u32, h: u32, p: u32, eb: u32) bool {
+        let hb = b.blocks[h as usize];
+        let pe = term(b, p).a;
+        b.succ_edges(term(b, self.latch), &mut self.edges);
+        let mut be = NONE;
+        for j in 0..self.edges.len() {
+            if b.edge_target(self.edges[j]) == h {
+                be = self.edges[j];
+            }
+        }
+        if be == NONE {
+            return false;
+        }
+        self.cf_h = h;
+        self.cf_init.truncate(0);
+        self.cf_next.truncate(0);
+        for j in 0..hb.param_len as u32 {
+            self.cf_init.push(b.edge_arg(pe, j));
+            self.cf_next.push(b.edge_arg(be, j));
+        }
+        let t = term(b, eb);
+        if (t.a & (VPARAM | VFLAG)) != 0 || !self.defined_in(t.a) || b.insts[t.a as usize].op != O_ICMP {
+            return false;
+        }
+        let ci = b.insts[t.a as usize];
+        let (x, bound, pred) = if self.defined_in(ci.a) && !self.defined_in(ci.b) {
+            (ci.a, ci.b, ci.aux)
+        } else if self.defined_in(ci.b) && !self.defined_in(ci.a) {
+            (ci.b, ci.a, mirror(ci.aux))
+        } else {
+            return false;
+        };
+        let stay = if self.inl[b.edge_target(t.b) as usize] {
+            pred
+        } else {
+            opposite(pred)
+        };
+        let mut q = VNONE;
+        if self.header_param(x) {
+            q = x;
+        } else {
+            for j in 0..hb.param_len as u32 {
+                if self.cf_next[j as usize] == x {
+                    q = VPARAM | hb.param_start + j;
+                    break;
+                }
+            }
+        }
+        if !self.header_param(q) {
+            return false;
+        }
+        let qi = (q & ~VPARAM) - hb.param_start;
+        let ty = b.params[(q & ~VPARAM) as usize];
+        let nv = self.cf_next[qi as usize];
+        if (nv & (VPARAM | VFLAG)) != 0 || nv == VNONE || !self.defined_in(nv) {
+            return false;
+        }
+        let si = b.insts[nv as usize];
+        if ty == T_PTR && si.op == O_PTRADD && si.a == q {
+            if si.b != VNONE && !is_const(b, si.b) {
+                return false;
+            }
+            let ix = if si.b == VNONE {
+                0i64
+            } else {
+                raw_const(b, si.b) as i64 * scale_of(si) as i64
+            };
+            let disp = ix + (si.c as i32) as i64;
+            let inb = (si.aux & PTR_INBOUNDS) != 0;
+            return stay == C_ULT && disp > 0 && (disp == 1 || inb) || stay == C_UGT && disp < 0 && (disp == -1 || inb) || stay == C_NE && (disp == 1 || disp == -1);
+        }
+        if !is_int(ty) || ty == T_I128 {
+            return false;
+        }
+        let w = type_bits(ty, ptr);
+        if si.op == O_ADDO || si.op == O_SUBO {
+            let mut step: u64 = 0;
+            if si.op == O_ADDO && si.a == q && is_const(b, si.b) {
+                step = raw_const(b, si.b);
+            } else if si.op == O_ADDO && si.b == q && is_const(b, si.a) {
+                step = raw_const(b, si.a);
+            } else if si.op == O_SUBO && si.a == q && is_const(b, si.b) {
+                step = 0u64.wrapping_sub(raw_const(b, si.b));
+            } else {
+                return false;
+            }
+            let s = sign_extend(step, w);
+            return s == 1 && (stay == C_ULT || stay == C_SLT || stay == C_NE) || s == -1 && (stay == C_UGT || stay == C_SGT || stay == C_NE);
+        }
+        if is_const(b, bound) && raw_const(b, bound) == 0 && (stay == C_NE || stay == C_UGT) {
+            if si.op == O_LSHR && si.a == q && is_const(b, si.b) {
+                let k = raw_const(b, si.b) & mask_of(w);
+                return k >= 1 && k < w as u64;
+            }
+            if si.op == O_UDIV && si.a == q && is_const(b, si.b) {
+                let d = raw_const(b, si.b) & mask_of(w);
+                return d >= 2;
+            }
+        }
+        return false;
+    }
 
     // Replace loop `h` (preheader `p`, blocks `lblocks`, `size` instructions) by the values it leaves with
     // (the module comment), when no instruction of it has an effect or traps, it leaves only by a counted
@@ -15438,6 +15734,21 @@ pub(package) const fn cf_pure(b: &Body, t: Inst) bool {
         return by_constant(b, t);
     }
     return op >= O_ICONST && op <= O_INTTOPTR || op == O_PTRADD || op == O_SELECT || op == O_CLZ || op == O_CTZ || op == O_POPCNT || op == O_FMA || op == O_MULHU || op == O_MULHS || op == O_BSWAP || op == O_SPLAT || op == O_SECRET || op == O_PUBLIC;
+}
+
+// Whether instruction `t` is side-effect-free and non-trapping for `dead_loop`.
+const fn dead_pure(b: &Body, t: Inst) bool {
+    let op = t.op;
+    if op == O_SECRET || op == O_PUBLIC {
+        return false;
+    }
+    if cf_pure(b, t) || op == O_LOAD && (t.aux & MEM_VOLATILE) == 0 {
+        return true;
+    }
+    if op == O_ADDO || op == O_SUBO || op == O_MULO || op == O_HTOF || op == O_FTOH || op == O_FSQRT || op == O_BITREV || op == O_VCMP || op == O_VSEL || op == O_VUNZIP || op == O_VZIPLO || op == O_VZIPHI || op == O_VEXTRACT || op == O_VINSERT || op == O_VSUMW || op == O_VMULW || op == O_VDOT {
+        return true;
+    }
+    return is_vec(t.ty) && (op >= O_ICONST && op <= O_INTTOPTR && !(op >= O_SDIV && op <= O_UREM) || op == O_SELECT || op == O_SPLAT || op == O_FMA);
 }
 
 // Whether quotient or remainder `t` (a scalar) is by a constant it may take: not 0, a signed one not -1.

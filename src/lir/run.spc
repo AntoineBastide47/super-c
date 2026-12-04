@@ -62,6 +62,8 @@ pub(package) struct Run {
     dup: Vector<u32>,
     // Per body, whether a caller may inline it: written by the body's job, read by its callers' jobs.
     ok: UnsafeCell<Vector<u8>>, // per body, its inliner facts (`il::facts`; 0: callers may not inline it)
+    // Per body, its post-optimization summary (`BodySum`): written by the body's job, read by callers via `oc::Reads`.
+    sums: UnsafeCell<Vector<BodySum>>,
     // Per body whose loop transforms or packing made vectors, or whose wide vectors split while a caller
     // may hold them whole, its final form: `bodies` holds the form before them, which callers inline
     // (`job`), until `finish` swaps the two (`take_inlined`). Boxed: few
@@ -92,14 +94,15 @@ pub(package) struct Run {
 
 // `Run::use_cache` hashes every setting of a package: a field added to it is added there. (The dyn
 // tables' facts, `Package::dyn_used`, `dyn_own` and `dyn_tabs`, are no setting: no pass reads them.)
-static_assert(sizeof(usize) != 8 || sizeof(Package) == 968, "use_cache hashes every setting of a package");
+static_assert(sizeof(usize) != 8 || sizeof(Package) == 1040, "use_cache hashes every setting of a package");
 
 // The result of an earlier build's job (`Run::cached`): the form callers inline, the final form, the
-// inliner facts, the hash of what callers read of them and the entry's place.
+// inliner facts, the post-opt summary, the hash of what callers read of them and the entry's place.
 struct Cached {
     main: Body,
     fin: Option<Box<Body>>,
     ok: u8,
+    sum: BodySum,
     out: u128,
     place: oc::Place,
 }
@@ -109,6 +112,8 @@ extend Run {
     pub(package) fn new(pk: &mut Package, sealed: &Vector<bool>, cf: Config) Run {
         direct_calls(pk);
         specialize(pk);
+        let mut no_fin = Vector::<Option<Box<Body>>>::new();
+        dead_args(pk, &mut no_fin, pk.held_bodies());
         // The jobs hold the bodies for the whole phase: in a table of about their count (the merges reserve
         // it, `lir_reserve`), not one that grew by doubling.
         let mut bodies = replace(&mut pk.bodies, Vector::<Body>::new());
@@ -177,8 +182,18 @@ extend Run {
         }
         for s in 0..p.syms.len() {
             let sy = p.syms[s];
-            if sy.kind == SK_FUNC && sy.def != NONE && (!sy.internal && sy.linkage != SL_LOCAL || sy.used) {
+            if sy.kind == SK_FUNC && sy.def != NONE && (!sy.internal && !sy.pkg_internal && sy.linkage != SL_LOCAL || sy.used) {
                 sole[sy.def as usize] = false;
+            }
+        }
+        // A function whose address appears in any data relocation (dyn table, static fn ptr) is not sole.
+        for d in 0..p.data.len() {
+            let dd = p.data[d];
+            for q in dd.relocs..dd.relocs + dd.nrelocs {
+                let sy = p.syms[p.relocs[q as usize].sym as usize];
+                if sy.kind == SK_FUNC && sy.def != NONE {
+                    sole[sy.def as usize] = false;
+                }
             }
         }
         let mut shape = Vector::<bool>::with_capacity(n);
@@ -232,7 +247,7 @@ extend Run {
             };
         }
         let mut level = Vector::<u32>::new();
-        levels(p, n, &call_at, &calls, &shape, &mut level);
+        levels(p, &bodies, held, &ok, n, &call_at, &calls, &shape, &mut level);
         let mut top: u32 = 0;
         for i in 0..n {
             top = top.max(level[i]);
@@ -278,6 +293,14 @@ extend Run {
         for _ in 0..n {
             finals.push(Option::<Box<Body>>::None);
         }
+        let mut sums = Vector::<BodySum>::with_capacity(n);
+        for k in 0..n {
+            if k >= held as usize && k - held as usize < hd.sums.len() {
+                sums.push(hd.sums[k - held as usize]);
+            } else {
+                sums.push(BodySum { fx: fx[k], ret_flags: 0, wargs: wargs[k], esc: esc[k], ret_lo: 0, ret_hi: 0 });
+            }
+        }
         return Run {
             edges: edges,
             order: order,
@@ -297,6 +320,7 @@ extend Run {
             level: level,
             dup: dup,
             ok: UnsafeCell::<Vector<u8>>::new(ok),
+            sums: UnsafeCell::<Vector<BodySum>>::new(sums),
             fin: psync::Mutex::<Vector<bool>>::new(fin),
             fin_cv: psync::Condvar::new(),
             // SC_LIR_INLINE=0 inlines nothing (a debugging aid).
@@ -383,8 +407,9 @@ extend Run {
         self.oc = oc::Cache::open(dir, h.key(), p, n);
         // A held body's result is the one its unit's build made.
         let ok = self.ok.get_ref();
+        let sums = self.sums.get_ref();
         for k in self.held as usize..n {
-            self.oc.set_out(k as u32, out_hash(p, unsafe &(*self.bodies.get())[k], ok[k], self.lines));
+            self.oc.set_out(k as u32, out_hash(p, unsafe &(*self.bodies.get())[k], ok[k], sums[k], self.lines));
         }
     }
 
@@ -447,7 +472,7 @@ extend Run {
             }
         }
         // The other jobs' results, read only through `rd`, which notes each one (`lir::ocache`).
-        let rd = oc::Reads::new(base, unsafe (*r.ok.get()).as_ptr(), r.oc.on);
+        let rd = oc::Reads::new(base, unsafe (*r.ok.get()).as_ptr(), unsafe (*r.sums.get()).as_ptr(), r.oc.on);
         let mut sc = r.take();
         // The passes work on the body out of the package, which gets it back at the end at about its size
         // (`take_compact`): the rebuilds swap it with the scratch's spares, whose buffers it then keeps
@@ -472,10 +497,19 @@ extend Run {
             null
         };
         sc.il.events.truncate(0);
-        let inlined = sc.il.run(p, &rd, &r.level, &r.unit, j, r.cf.inline, b);
+        let acyc1 = sc.o.known_acyclic();
+        let inlined = sc.il.run(p, &rd, &r.level, &r.unit, j, r.sole[j as usize], acyc1, r.cf.inline, b);
         if rep_on {
             drain_inline(p, fn_name, &mut sc.il.events, &mut rep_batch);
         }
+        if !r.lower_syms_done(p, j, b) {
+            let (pslots, deferred) = (sc.o.pslots, sc.o.deferred);
+            r.give(sc);
+            r.await_lower_syms(p, j, b);
+            sc = r.take();
+            r.ready(p, j, &mut sc, pslots, deferred);
+        }
+        r.load_sums(p, j, b, &rd, &mut sc.o);
         // The switches as compares and branches, before the first walk, which simplifies them (a test that
         // returns a value on either side returns a select).
         let lowered = p.switch_tree && sws::lower(b, p.ptr_bytes, p.switch_tables);
@@ -488,6 +522,7 @@ extend Run {
         // own did. Two runs: the first folds the copies' branches and merges their blocks, the second forwards
         // the memory across the merged blocks (an allocation's pointer stored in a slot, read back).
         let warm = r.inline && warm_copies(b, &mut sc.il.only);
+        let mut reloaded = false;
         if warm && !r.marked_done(p, j, b, &sc.il.only) {
             // While the job waits, its scratch serves another job, and the job takes one back after.
             let only = replace(&mut sc.il.only, Vector::<bool>::new());
@@ -497,6 +532,7 @@ extend Run {
             sc = r.take();
             r.ready(p, j, &mut sc, pslots, deferred);
             sc.il.only = only;
+            reloaded = true;
         }
         if warm {
             sc.il.trace = rep_on;
@@ -506,21 +542,33 @@ extend Run {
                 null
             };
             sc.il.events.truncate(0);
-            let more = sc.il.run(p, &rd, &r.level, &r.unit, j, r.cf.inline, b);
+            let acyc2 = sc.o.known_acyclic();
+            let more = sc.il.run(p, &rd, &r.level, &r.unit, j, r.sole[j as usize], acyc2, r.cf.inline, b);
             if rep_on {
                 drain_inline(p, fn_name, &mut sc.il.events, &mut rep_batch);
             }
             sc.il.only.truncate(0);
             if more {
+                if !r.lower_syms_done(p, j, b) {
+                    let (pslots, deferred) = (sc.o.pslots, sc.o.deferred);
+                    r.give(sc);
+                    r.await_lower_syms(p, j, b);
+                    sc = r.take();
+                    r.ready(p, j, &mut sc, pslots, deferred);
+                }
+                r.load_sums(p, j, b, &rd, &mut sc.o);
                 sc.o.forget();
                 let _ = sc.o.run(p, b, true);
                 let _ = sc.o.run(p, b, false);
+            } else if reloaded {
+                r.load_sums(p, j, b, &rd, &mut sc.o);
             }
         }
         // The calls through a method of a constant table the walk read (`fold_ptr`, a known `&dyn`), or through
         // a function address an inlined callee's parameter took, inline as the direct ones did.
         if r.inline && r.direct_known(p, j, b, &mut sc.il.only, &rd) {
             // The memory facts the walk kept know those calls as indirect ones: also when none inlines.
+            let known_acyc = sc.o.known_acyclic();
             sc.o.forget();
             sc.il.trace = rep_on;
             sc.il.shape_why = if rep_on {
@@ -529,11 +577,19 @@ extend Run {
                 null
             };
             sc.il.events.truncate(0);
-            let more = sc.il.run(p, &rd, &r.level, &r.unit, j, r.cf.inline, b);
+            let more = sc.il.run(p, &rd, &r.level, &r.unit, j, r.sole[j as usize], known_acyc, r.cf.inline, b);
             if rep_on {
                 drain_inline(p, fn_name, &mut sc.il.events, &mut rep_batch);
             }
             sc.il.only.truncate(0);
+            if !r.lower_syms_done(p, j, b) {
+                let (pslots, deferred) = (sc.o.pslots, sc.o.deferred);
+                r.give(sc);
+                r.await_lower_syms(p, j, b);
+                sc = r.take();
+                r.ready(p, j, &mut sc, pslots, deferred);
+            }
+            r.load_sums(p, j, b, &rd, &mut sc.o);
             if more {
                 let _ = sc.o.run(p, b, true);
             }
@@ -628,17 +684,21 @@ extend Run {
         sc.o.unr.report = r.report || rep_on;
         sc.o.unr.reset_refusals();
         let mut round: u32 = 0;
+        let mut exposed_any = false;
         while round < LOOP_ROUNDS && (bu.peel != 0 || bu.partial != 0 || bu.version != 0 || bu.unswitch != 0 || bu.vector != 0 || bu.fin != 0) && sc.o.loop_opts(
             p,
             b,
             bu,
         ) {
+            exposed_any = exposed_any || sc.o.unr.exposed;
             round += 1;
         }
         sc.o.defer_div = false;
         if sc.o.deferred {
             sc.o.deferred = false;
             let _ = sc.o.run(p, b, true);
+        } else if exposed_any {
+            let _ = sc.o.post_loop_cleanup(p, b);
         }
         // Then rotation, which moves the exit tests the transforms above read; the loads each iteration
         // starts with leave the rotated loops, so their sums have final values too.
@@ -740,6 +800,26 @@ extend Run {
         if r.print.len() != 0 {
             r.print_body(p, j, b);
         }
+        if sc.o.has_csum.len() != b.syms.len() {
+            if !r.lower_syms_done(p, j, b) {
+                let (pslots, deferred) = (sc.o.pslots, sc.o.deferred);
+                r.give(sc);
+                r.await_lower_syms(p, j, b);
+                sc = r.take();
+                r.ready(p, j, &mut sc, pslots, deferred);
+            }
+            r.load_sums(p, j, b, &rd, &mut sc.o);
+        }
+        let sum = sc.o.compute_summary(p, b, r.bsym[j as usize]);
+        if (sum.ret_flags & RET_NONNULL) != 0 {
+            stamp_ret_nonnull(b);
+            if let Some(s) = &mut pre {
+                stamp_ret_nonnull(s);
+            }
+            if let Some(w) = &mut wpre {
+                stamp_ret_nonnull(w);
+            }
+        }
         // Its callers copy its pool when they inline it, and the code generators read it: the passes'
         // dead records go.
         let own_cps = if sc.o.shares(b) {
@@ -797,12 +877,13 @@ extend Run {
         *pb = b.take_compact();
         recycle(&mut sc, wb);
         unsafe *((*r.ok.get()).as_mut_ptr() + j as usize) = facts;
+        unsafe *((*r.sums.get()).as_mut_ptr() + j as usize) = sum;
         r.give(sc);
         if r.oc.on {
-            r.record(p, j, key, &ins, &rd, facts);
+            r.record(p, j, key, &ins, &rd, facts, sum);
         }
         if let Some(c) = expect {
-            r.check(p, j, &c, facts);
+            r.check(p, j, &c, facts, sum);
         }
         prt::preempt_mask_exit();
         r.done(j);
@@ -950,7 +1031,7 @@ extend Run {
             fin = Some(Box::new(f));
         }
         let _ = unsafe atomic::add_u32(self.reused.get(), 1, 3);
-        return Some(Cached { main: main, fin: fin, ok: x.ok, out: x.oa as u128 << 64 | x.ob, place: place });
+        return Some(Cached { main: main, fin: fin, ok: x.ok, sum: x.sum, out: x.oa as u128 << 64 | x.ob, place: place });
     }
 
     // Body `j`'s result `c` from the earlier build's entry (`cached`), in place of its job's.
@@ -960,14 +1041,15 @@ extend Run {
         *unsafe &mut *((*self.bodies.get()).as_mut_ptr() + j as usize) = replace(&mut x.main, Body::empty());
         *unsafe &mut *((*self.finals.get()).as_mut_ptr() + j as usize) = replace(&mut x.fin, Option::<Box<Body>>::None);
         unsafe *((*self.ok.get()).as_mut_ptr() + j as usize) = x.ok;
+        unsafe *((*self.sums.get()).as_mut_ptr() + j as usize) = x.sum;
         self.oc.set_out(j, x.out);
         self.oc.keep(j, x.place);
     }
 
     // `SC_OPT_CACHE_VERIFY=1`: body `j`'s job, which ran the passes, made result `c` of the entry whose reads
-    // hashed as its own (`cached`), with inliner facts `ok`; else a read the entry does not hold changed
-    // the result, and the build stops.
-    fn check(self: &Self, p: &Package, j: u32, c: &Cached, ok: u8) {
+    // hashed as its own (`cached`), with inliner facts `ok` and summary `sum`; else a read the entry does not
+    // hold changed the result, and the build stops.
+    fn check(self: &Self, p: &Package, j: u32, c: &Cached, ok: u8, sum: BodySum) {
         let mut refs = Vector::<u32>::new();
         let mut a = ch::Hash128 { a: 1, b: 2 };
         let mut b = ch::Hash128 { a: 1, b: 2 };
@@ -982,7 +1064,8 @@ extend Run {
         if let Some(f) = &c.fin {
             ch::body_hash(&mut b, p, f.deref(), false, self.lines, &mut refs);
         }
-        if a.key() != b.key() || ok != c.ok {
+        let same_sum = sum.fx == c.sum.fx && sum.ret_flags == c.sum.ret_flags && sum.wargs == c.sum.wargs && sum.esc == c.sum.esc && sum.ret_lo == c.sum.ret_lo && sum.ret_hi == c.sum.ret_hi;
+        if a.key() != b.key() || ok != c.ok || !same_sum {
             let s = self.bsym[j as usize];
             let name = if s == NONE {
                 "?"
@@ -1002,7 +1085,7 @@ extend Run {
     // what its job read: the symbols of its body before the passes (`ins`) and of the copies it inlined
     // (`rd`), with the read-only data their relocations reach, from which the walk folds loads
     // (`fold_ptr`, `fold_data`); and the calls the inliner looked at.
-    fn record(self: &Self, p: &Package, j: u32, key: u128, ins: &Vector<u32>, rd: &oc::Reads, ok: u8) {
+    fn record(self: &Self, p: &Package, j: u32, key: u128, ins: &Vector<u32>, rd: &oc::Reads, ok: u8, sum: BodySum) {
         let base = unsafe (*self.bodies.get()).as_mut_ptr();
         let mut syms = Vector::<u32>::with_capacity(ins.len());
         let mut seen = Set::<u32>::new();
@@ -1071,25 +1154,85 @@ extend Run {
         let mut h = ch::Hash128 { a: (key >> 64) as u64, b: key as u64 };
         self.read_hash(&mut h, p, j, &syms, &calls, &reads, false);
         let main = unsafe &mut *(base + j as usize);
-        let out = out_hash(p, main, ok, self.lines);
+        let out = out_hash(p, main, ok, sum, self.lines);
         self.oc.set_out(j, out);
         let fin = switch unsafe &mut *((*self.finals.get()).as_mut_ptr() + j as usize) {
             Some(f) => Option::<&mut Body>::Some(f.deref_mut()),
             None => Option::<&mut Body>::None,
         };
-        self.oc.put(p, j, key, h.key(), out, ok, &syms, &calls, &reads, main, fin);
+        self.oc.put(p, j, key, h.key(), out, ok, sum, &syms, &calls, &reads, main, fin);
     }
 
     // Scratch `sc` set for body `j`: no analyses of another body, `param_slots` still to look at the body
     // (`pslots`), a quotient kept for the loop vectorizer (`deferred`).
     const fn ready(self: &Self, p: &Package, j: u32, sc: &mut Box<Scratch>, pslots: bool, deferred: bool) {
         sc.o.forget();
+        sc.o.has_csum.truncate(0);
+        sc.o.csums.truncate(0);
         sc.o.shared = &self.pools;
         sc.o.pslots = pslots;
         sc.o.unit = self.bunit[j as usize];
         // Scalar quotients by a constant stay for the loop vectorizer until the loop transforms ran.
         sc.o.defer_div = self.cf.loops.vector != 0 && p.cpu.vector != 0;
         sc.o.deferred = deferred;
+    }
+
+    // Whether every defined function symbol in `b.syms` of strictly lower level than `j` has finished.
+    fn lower_syms_done(self: &Self, p: &Package, j: u32, b: &Body) bool {
+        let held = self.fin.try_lock();
+        if held.is_none() {
+            return false;
+        }
+        let g = held.unwrap();
+        let lj = self.level[j as usize];
+        for ls in 0..b.syms.len() {
+            let sy = p.syms[b.syms[ls] as usize];
+            if sy.kind == SK_FUNC && sy.def != NONE && self.level[sy.def as usize] < lj && !g.get()[sy.def as usize] {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    // Wait until every defined function symbol in `b.syms` of strictly lower level than `j` has finished.
+    fn await_lower_syms(self: &Self, p: &Package, j: u32, b: &Body) {
+        let g = self.fin.lock();
+        let lj = self.level[j as usize];
+        for ls in 0..b.syms.len() {
+            let sy = p.syms[b.syms[ls] as usize];
+            if sy.kind == SK_FUNC && sy.def != NONE && self.level[sy.def as usize] < lj {
+                while !g.get()[sy.def as usize] {
+                    self.fin_cv.wait_masked(&g);
+                }
+            }
+        }
+    }
+
+    // Load post-optimization summaries of all strictly-lower-level function symbols in `b.syms` through `rd`
+    // into `o`, and stamp `SIG_NONNULL` onto direct calls of `RET_NONNULL` callees.
+    fn load_sums(self: &Self, p: &Package, j: u32, b: &mut Body, rd: &oc::Reads, o: &mut Opt) {
+        let n = b.syms.len();
+        o.has_csum.truncate(0);
+        o.csums.truncate(0);
+        o.has_csum.reserve_exact(n);
+        o.csums.reserve_exact(n);
+        let lj = self.level[j as usize];
+        let zero = BodySum { fx: 0, ret_flags: 0, wargs: 0, esc: 0, ret_lo: 0, ret_hi: 0 };
+        for ls in 0..n {
+            let s = b.syms[ls];
+            let sy = p.syms[s as usize];
+            if sy.kind == SK_FUNC && sy.def != NONE {
+                rd.call(s);
+                if self.level[sy.def as usize] < lj {
+                    o.has_csum.push(true);
+                    o.csums.push(rd.summary(sy.def));
+                    continue;
+                }
+            }
+            o.has_csum.push(false);
+            o.csums.push(zero);
+        }
+        stamp_call_nonnull(b, &o.has_csum, &o.csums);
     }
 
     // The body a call of `b` that `only` marks at instruction `i` reaches when its level is lower than body
@@ -1185,6 +1328,8 @@ extend Run {
         *bj = (unsafe &*(base + d)).compact();
         let ok = unsafe (*self.ok.get()).as_mut_ptr();
         unsafe *(ok + j as usize) = unsafe *(ok + d);
+        let sums = unsafe (*self.sums.get()).as_mut_ptr();
+        unsafe *(sums + j as usize) = unsafe *(sums + d);
         if self.oc.on {
             self.oc.set_out(j, self.oc.out_of(d as u32));
         }
@@ -1214,6 +1359,20 @@ extend Run {
             }
         }
         pk.bodies = replace(bodies, Vector::<Body>::new());
+        // Propagate post-optimization summaries back onto `pk.syms` and `self.wargs` before `hold` / DAE.
+        let sums = self.sums.get_ref();
+        for s in 0..pk.syms.len() {
+            let y = pk.syms[s];
+            if y.kind == SK_FUNC && y.def != NONE && y.def < self.held {
+                let sm = sums[y.def as usize];
+                pk.syms.index_mut(s).fx = sm.fx;
+                pk.syms.index_mut(s).wargs = sm.wargs;
+                pk.syms.index_mut(s).esc = sm.esc;
+            }
+        }
+        for k in 0..self.held as usize {
+            self.wargs[k] = sums[k].wargs;
+        }
         if self.oc.on {
             for k in self.held as usize..pk.bodies.len() {
                 self.oc.keep_key(k as u32, pk.held.keys[k - self.held as usize]);
@@ -1226,6 +1385,15 @@ extend Run {
         // The calls through a method a constant table holds (`fold_ptr`): the jobs, which ran at once, did
         // not read another body's signature.
         direct_calls(pk);
+        dead_args(pk, finals, self.held as usize);
+        // Sync updated `Sym.wargs` back to `self.wargs` after post-opt DAE parameter compaction.
+        for s in 0..pk.syms.len() {
+            let y = pk.syms[s];
+            if y.kind == SK_FUNC && y.def != NONE && y.def < self.held {
+                self.wargs[y.def as usize] = y.wargs;
+            }
+        }
+        mark_rare_callees(pk, self.held);
         self.give(sc);
     }
 
@@ -1275,6 +1443,11 @@ extend Run {
         return self.wargs[k as usize];
     }
 
+    /// The post-optimization summary (`BodySum`) of body `k`.
+    pub(package) const fn summary_of(self: &Self, k: u32) BodySum {
+        return self.sums.get_ref()[k as usize];
+    }
+
     /// The direct calls of body `k` before optimization, as bodies in instruction order with the functions
     /// whose address it takes, then the functions of the read-only tables it names.
     pub(package) const fn calls_of(self: &Self, k: u32) Slice<u32> {
@@ -1319,8 +1492,13 @@ extend Run {
 // The hash of a job's result as its callers read it (`lir::ocache`): its inliner facts `ok` and the form
 // they inline, `b`; of a body they may not inline, its signature and reference facts alone
 // (`Body::signature_only`), which is all a replayed unit's record holds of it (`lir::hold`).
-fn out_hash(p: &Package, b: &Body, ok: u8, lines: bool) u128 {
+fn out_hash(p: &Package, b: &Body, ok: u8, sum: BodySum, lines: bool) u128 {
     let mut h = ch::Hash128 { a: 0x9FB21C651E98DF25u64, b: ok };
+    h.w(sum.fx as u64 | sum.ret_flags as u64 << 8);
+    h.w(sum.wargs);
+    h.w(sum.esc);
+    h.w(sum.ret_lo as u64);
+    h.w(sum.ret_hi as u64);
     let mut refs = Vector::<u32>::new();
     if (ok & il::IL_OK) == 0 {
         let sig = b.signature_only();
@@ -1389,6 +1567,71 @@ pub(package) fn profile_use(pk: &mut Package, prof: &Map<u64, Vector<u64>>, hot:
         }
     }
     return true;
+}
+
+// Mark defined internal functions whose every direct call site across the package is in a `BLOCK_RARE`
+// block and whose address is never taken (`Sym.rare_callee`), so codegen places them in cold text with
+// `preserve_most`. Replayed units keep their cached `rare_callee` (`def >= held`), and any callee a
+// replayed unit called as `preserve_most` (`pk.held.pm_calls`) stays `rare_callee` for ABI consistency.
+fn mark_rare_callees(pk: &mut Package, held: u32) {
+    let ns = pk.syms.len();
+    let mut seen_call = Vector::<bool>::new();
+    let mut bad = Vector::<bool>::new();
+    let mut pinned = Vector::<bool>::new();
+    seen_call.resize_default(ns);
+    bad.resize_default(ns);
+    pinned.resize_default(ns);
+    for d in 0..pk.data.len() {
+        let dt = pk.data[d];
+        for r in dt.relocs..dt.relocs + dt.nrelocs {
+            bad[pk.relocs[r as usize].sym as usize] = true;
+        }
+    }
+    let nb = (held as usize).min(pk.bodies.len());
+    for bi in 0..nb {
+        let b = &pk.bodies[bi];
+        for k in 0..b.blocks.len() {
+            let bk = b.blocks[k];
+            let is_rare = (bk.flags & BLOCK_RARE) != 0;
+            for i in bk.start..bk.start + bk.len {
+                let t = b.insts[i as usize];
+                if t.op == O_SYMADDR {
+                    bad[b.syms[t.a as usize] as usize] = true;
+                } else if t.op == O_CALL {
+                    let cs = b.syms[t.a as usize] as usize;
+                    seen_call[cs] = true;
+                    if !is_rare || (b.pool[t.b as usize + 1] & SIG_VARIADIC) != 0 {
+                        bad[cs] = true;
+                    }
+                }
+            }
+        }
+    }
+    for c in 0..pk.held.emit_refs.len() {
+        bad[pk.held.emit_refs[c] as usize] = true;
+    }
+    for c in 0..pk.held.pm_calls.len() {
+        pinned[pk.held.pm_calls[c] as usize] = true;
+    }
+    for s in 0..ns {
+        let y = pk.syms[s];
+        if y.kind != SK_FUNC || y.def == NONE || y.def >= held {
+            continue;
+        }
+        if !(y.internal || y.pkg_internal || y.linkage == SL_LOCAL) || y.ext || y.used || y.sect != NONE {
+            continue;
+        }
+        if pk.spell(y.name) == "main" {
+            continue;
+        }
+        let b = &pk.bodies[y.def as usize];
+        if b.naked || b.sig == NONE || (b.pool[b.sig as usize + 1] & SIG_VARIADIC) != 0 {
+            continue;
+        }
+        if pinned[s] || seen_call[s] && !bad[s] {
+            pk.syms.index_mut(s).rare_callee = true;
+        }
+    }
 }
 
 /// `Run::new`, every job in `order` on this thread, then `finish`: every pass on this thread, whatever

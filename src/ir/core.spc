@@ -1227,8 +1227,115 @@ pub(package) fn skip_contracts(b: &mut CoreBody, keep_checks: bool, keep_pats: b
     }
 }
 
+// Whether block `blk` reaches `target` when `cl == false` solely through gotos and `&&` false-edges
+// (`TM_SWITCH` on `cl` taking default `t0`) without overwriting `cl`.
+const fn reaches_check_false(b: &CoreBody, blk: BlockId, target: BlockId, cl: u32) bool {
+    let mut cur = blk;
+    for _ in 0..16 {
+        if cur == target {
+            return true;
+        }
+        let bk = b.blocks[cur as usize];
+        for j in bk.stmt_start..bk.stmt_start + bk.stmt_len {
+            let st = b.statements[j as usize];
+            if st.kind == ST_ASSIGN && b.places[st.place as usize].base == cl {
+                return false;
+            }
+        }
+        let tm = bk.term;
+        if tm.kind == TM_GOTO {
+            cur = tm.t0;
+            continue;
+        }
+        if tm.kind == TM_SWITCH && tm.sw_len == 1 {
+            let so = b.operands[tm.a as usize];
+            let on_cl = (so.kind == OP_COPY || so.kind == OP_MOVE) && b.places[so.data as usize].proj_len == 0 && b.places[so.data as usize].base == cl;
+            if on_cl && (b.switch_pool[tm.sw_start as usize] >> 32) as u32 == 1 {
+                cur = tm.t0;
+                continue;
+            }
+        }
+        return false;
+    }
+    return false;
+}
+
+// Find the `RV_BINARY` assigned to local `cl` in block `blk` (directly or via one `RV_USE` temp).
+fn note_block_compare(b: &mut CoreBody, blk: BlockId, cl: u32, a: &Ast, ptr32: bool) {
+    let bk = b.blocks[blk as usize];
+    let mut src = u32::MAX;
+    for j in bk.stmt_start..bk.stmt_start + bk.stmt_len {
+        let st = b.statements[j as usize];
+        if st.kind != ST_ASSIGN || b.places[st.place as usize].base != cl || b.places[st.place as usize].proj_len != 0 {
+            continue;
+        }
+        let rv = b.rvalues[st.rvalue as usize];
+        if rv.kind == RV_BINARY {
+            note_compare(b, rv.a, rv.b, rv.c, a, ptr32);
+            return;
+        }
+        if rv.kind == RV_USE {
+            let op = b.operands[rv.a as usize];
+            if (op.kind == OP_COPY || op.kind == OP_MOVE) && b.places[op.data as usize].proj_len == 0 {
+                src = b.places[op.data as usize].base;
+            }
+        }
+    }
+    if src == u32::MAX {
+        return;
+    }
+    for j in bk.stmt_start..bk.stmt_start + bk.stmt_len {
+        let st = b.statements[j as usize];
+        if st.kind != ST_ASSIGN || b.places[st.place as usize].base != src || b.places[st.place as usize].proj_len != 0 {
+            continue;
+        }
+        let rv = b.rvalues[st.rvalue as usize];
+        if rv.kind == RV_BINARY {
+            note_compare(b, rv.a, rv.b, rv.c, a, ptr32);
+            return;
+        }
+    }
+}
+
+// Walk `&&` conjunct blocks starting at `cur` up to `stop` (`s.check`), extracting each comparison on
+// `cl` that must hold for the `requires` assertion to pass.
+fn note_and_chain(
+    b: &mut CoreBody,
+    bits: &Vector<u64>,
+    cur: BlockId,
+    stop: BlockId,
+    cl: u32,
+    a: &Ast,
+    ptr32: bool,
+    depth: u32,
+) {
+    if depth == 0 || !in_blocks(bits, cur) {
+        return;
+    }
+    let tm = b.blocks[cur as usize].term;
+    if tm.kind == TM_SWITCH && tm.sw_len == 1 {
+        let so = b.operands[tm.a as usize];
+        let on_cl = (so.kind == OP_COPY || so.kind == OP_MOVE) && b.places[so.data as usize].proj_len == 0 && b.places[so.data as usize].base == cl;
+        let entry = b.switch_pool[tm.sw_start as usize];
+        let val = (entry >> 32) as u32;
+        let rhs = entry as u32;
+        if on_cl && val == 1 && reaches_check_false(b, tm.t0, stop, cl) {
+            note_block_compare(b, cur, cl, a, ptr32);
+            note_and_chain(b, bits, rhs, tm.t0, cl, a, ptr32, depth - 1);
+            if tm.t0 != stop {
+                note_and_chain(b, bits, tm.t0, stop, cl, a, ptr32, depth - 1);
+            }
+        }
+        return;
+    }
+    if cur == stop || tm.kind == TM_GOTO && reaches_check_false(b, tm.t0, stop, cl) {
+        note_block_compare(b, cur, cl, a, ptr32);
+    }
+}
+
 /// The range of an integer parameter that `requires` site `i` of `b` states (`entry_ranges`): its
-/// check asserts one comparison of the parameter with an integer constant (`x < 3`, `0 != x`).
+/// check asserts one comparison of the parameter with an integer constant (`x < 3`, `0 != x`), or a
+/// conjunction (`&&`) chain of such comparisons.
 fn note_requires(b: &mut CoreBody, i: usize, a: &Ast, ptr32: bool) {
     let s = b.contracts[i];
     let t = b.blocks[s.check as usize].term;
@@ -1243,23 +1350,7 @@ fn note_requires(b: &mut CoreBody, i: usize, a: &Ast, ptr32: bool) {
     let mut bits = Vector::<u64>::new();
     bits.resize_default((b.blocks.len() + 63) / 64);
     site_mark(b, s, &mut bits);
-    for blk in 0..b.blocks.len() {
-        if !in_blocks(&bits, blk as u32) {
-            continue;
-        }
-        let bk = b.blocks[blk];
-        for j in bk.stmt_start..bk.stmt_start + bk.stmt_len {
-            let st = b.statements[j as usize];
-            if st.kind != ST_ASSIGN || b.places[st.place as usize].base != cl || b.places[st.place as usize].proj_len != 0 {
-                continue;
-            }
-            let rv = b.rvalues[st.rvalue as usize];
-            if rv.kind == RV_BINARY {
-                note_compare(b, rv.a, rv.b, rv.c, a, ptr32);
-            }
-            return;
-        }
-    }
+    note_and_chain(b, &bits, s.chain, s.check, cl, a, ptr32, 16);
 }
 
 // `entry_ranges` of comparison `x op y` (token `op`) between a parameter and an integer constant.

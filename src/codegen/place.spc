@@ -2548,10 +2548,11 @@ pub(package) const fn float_bits(lt: u8, k: u32) u64 {
 }
 
 /// Whether function symbol `y` named `nm` uses the internal preserve-most calling convention: either
-/// marked `@cold`, or an internal std collection growth/rehash slow path (`__grow_for`, `__rehash_to`)
-/// which cannot be marked `@cold` without `estimate` marking warm `Vector::new(); v.push()` blocks rare.
+/// marked `@cold`, an inferred package-internal rare-only callee (`Sym.rare_callee`), or an internal std
+/// collection growth/rehash slow path (`__grow_for`, `__rehash_to`) which cannot be marked `@cold` without
+/// `estimate` marking warm `Vector::new(); v.push()` blocks rare.
 pub(package) const fn cold_abi(y: Sym, nm: str) bool {
-    return y.cold || nm.ends_with("__grow_for") || nm.ends_with("__rehash_to");
+    return y.cold || y.rare_callee || nm.ends_with("__grow_for") || nm.ends_with("__rehash_to");
 }
 
 /// Whether package function symbol `s` with signature flags `sig_flags` uses the internal preserve-most

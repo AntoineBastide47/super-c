@@ -25,6 +25,7 @@ import lir::verify as lver;
 import codegen::obj as ob;
 import codegen::dwarf as dw;
 import target::a64 as a;
+import target::a64tab as atab;
 import target::aapcs64 as cc;
 import codegen::abi as ab;
 import ir::core as core;
@@ -50,7 +51,7 @@ const V0: u8 = 32; // register number of v0: x registers are 0..31
 // scratch registers alone (overlapping copies stay at `MEM_INLINE`). Variable-size ops emit an inline
 // NEON fast path up to MEM_FAST_* bytes and fall back to libc above that threshold.
 const A64_MEM_INLINE: u64 = 256;
-const MEM_FAST_SET: u32 = 512;
+const MEM_FAST_SET: u32 = 2048;
 const MEM_FAST_CPY: u32 = 512;
 const MEM_FAST_MOVE: u32 = 64;
 
@@ -209,6 +210,589 @@ const fn vfix() u64 {
 // A pending condition: the flags hold the result of the instruction before, which a branch or select
 // right after reads instead of a value.
 
+// Proven active bit-width of constant `v`: `0` means unknown/64-bit, `1..=63` means bits >= k are 0.
+const fn bits_width(v: u64) u8 {
+    if v == 0 {
+        return 1;
+    }
+    let w = 64 - v.leading_zeros() as u8;
+    return ast::pick(w >= 64, 0u8, w);
+}
+
+const fn zbits_min(a: u8, b: u8) u8 {
+    if a == 0 {
+        return b;
+    }
+    if b == 0 {
+        return a;
+    }
+    return ast::pick(a < b, a, b);
+}
+
+const fn zbits_max(a: u8, b: u8) u8 {
+    if a == 0 || b == 0 {
+        return 0;
+    }
+    return ast::pick(a > b, a, b);
+}
+
+const fn zbits_clamp32(z: u8) u8 {
+    return if z != 0 && z <= 32 {
+        z
+    } else {
+        32
+    };
+}
+
+const fn sext_bits(v: u32, bits: u32) i32 {
+    let s = 32 - bits;
+    return (v << s) as i32 >> s as i32;
+}
+
+// Straight-line physical GP register tracker: copy equality (`eq_mask`/`eq_src`), known 64-bit
+// constants (`k_mask`/`k_val`), and proven maximum active bit-widths (`zbits`: 0 = unknown/64-bit,
+// 1..=63 = all bits >= k are proven zero).
+struct RegTrack {
+    eq_mask: u32,
+    k_mask: u32,
+    zbits: [u8; 32],
+    eq_src: [u8; 31],
+    k_val: [u64; 31],
+}
+
+extend RegTrack {
+    const fn reset(self: &mut Self) {
+        self.eq_mask = 0;
+        self.k_mask = 0;
+        self.zbits = [0; 32];
+    }
+
+    const fn kill_reg(self: &mut Self, r: u32) {
+        if r >= 31 {
+            return;
+        }
+        let b = 1u32 << r;
+        self.eq_mask &= ~b;
+        self.k_mask &= ~b;
+        self.zbits[r as usize] = 0;
+        let mut m = self.eq_mask;
+        // Each step clears one bit: at most 31 steps.
+        while m != 0 {
+            let j = m.trailing_zeros();
+            m &= m - 1;
+            if self.eq_src[j] as u32 == r {
+                self.eq_mask &= ~(1u32 << j as u32);
+            }
+        }
+    }
+
+    const fn regs_equal(self: &Self, a: u8, b: u8) bool {
+        if a == b {
+            return true;
+        }
+        let am = (self.eq_mask & 1u32 << a as u32) != 0;
+        let bm = (self.eq_mask & 1u32 << b as u32) != 0;
+        if am && self.eq_src[a as usize] == b || bm && self.eq_src[b as usize] == a || am && bm && self.eq_src[a as usize] == self.eq_src[b as usize] {
+            return true;
+        }
+        return (self.k_mask & 1u32 << a as u32) != 0 && (self.k_mask & 1u32 << b as u32) != 0 && self.k_val[a as usize] == self.k_val[b as usize];
+    }
+
+    const fn step(self: &mut Self, w: u32) {
+        // Branches, calls, and system instructions.
+        if (w & 0x1C000000) == 0x14000000 {
+            // Conditional fallthrough branches (`b.cond`, `cbz`/`cbnz`, `tbz`/`tbnz`) write no GP register.
+            if (w & 0xFF000010) == 0x54000000 || (w & 0x7E000000) == 0x34000000 || (w & 0x7E000000) == 0x36000000 {
+                return;
+            }
+            self.reset();
+            return;
+        }
+        // Conditional compares write only NZCV.
+        if (w & 0x1FE00410) == 0x1A400000 {
+            return;
+        }
+        // Loads, stores, and atomics.
+        if (w & 0x0A000000) == 0x08000000 {
+            // Non-writeback stores (`str`/`strb`/`strh`/`stur`/`stp` signed-offset) write no GP register.
+            // Check both `opc` bits (bits 23:22 == 00) so signed loads (`ldrsw`/`ldrsb`/`ldrsh`, opc=10) fall through.
+            if (w & 0x3BC00000) == 0x39000000 || (w & 0x3BE00C00) == 0x38000000 || (w & 0x3BE00C00) == 0x38200800 || (w & 0x3BC00000) == 0x29000000 {
+                return;
+            }
+            // Load/store pair (`ldp`/`stp` with or without writeback).
+            if (w & 0x38000000) == 0x28000000 {
+                if (w & 0x01800000) != 0x01000000 && (w & 0x01800000) != 0 {
+                    self.kill_reg(w >> 5 & 31);
+                }
+                if (w & 0x00400000) != 0 && (w & 0x04000000) == 0 {
+                    let rt = w & 31;
+                    let rt2 = w >> 10 & 31;
+                    self.kill_reg(rt);
+                    self.kill_reg(rt2);
+                    // `ldp wt1, wt2` (`opc == 0`): zero-extends both 32-bit loads; `ldpsw` (`opc == 1`) sign-extends.
+                    if w >> 30 == 0 {
+                        if rt < 31 {
+                            self.zbits[rt as usize] = 32;
+                        }
+                        if rt2 < 31 {
+                            self.zbits[rt2 as usize] = 32;
+                        }
+                    }
+                }
+                return;
+            }
+            // Single-register loads and stores (`uimm`, `unscaled`, `reg`, `post`/`pre`).
+            if (w & 0x3B000000) == 0x39000000 || (w & 0x3B200C00) == 0x38000000 || (w & 0x3B200C00) == 0x38200800 || (w & 0x3B200400) == 0x38000400 {
+                if (w & 0x3B200400) == 0x38000400 {
+                    self.kill_reg(w >> 5 & 31);
+                }
+                if (w & 0x04000000) == 0 {
+                    let opc = w >> 22 & 3;
+                    if opc != 0 {
+                        let rd = w & 31;
+                        self.kill_reg(rd);
+                        // Unsigned loads (`opc == 1`): `ldrb` (8), `ldrh` (16), `ldr w` (32); exclude `ldrsb`/`ldrsh`/`ldrsw`.
+                        if rd < 31 && opc == 1 {
+                            let sz = w >> 30;
+                            if sz == 0 {
+                                self.zbits[rd as usize] = 8;
+                            } else if sz == 1 {
+                                self.zbits[rd as usize] = 16;
+                            } else if sz == 2 {
+                                self.zbits[rd as usize] = 32;
+                            }
+                        }
+                    }
+                }
+                return;
+            }
+            // Atomics, exclusives, or any other memory form: clear conservatively.
+            self.reset();
+            return;
+        }
+        // Data Processing -- Immediate.
+        if (w & 0x1C000000) == 0x10000000 {
+            // `adr` / `adrp` always produce 64-bit addresses.
+            if (w & 0x1F000000) == 0x10000000 {
+                self.kill_reg(w & 31);
+                return;
+            }
+            // `movn` / `movz` / `movk`.
+            if (w & 0x1F800000) == 0x12800000 {
+                let sf = (w & 0x80000000) != 0;
+                let opc = w >> 29 & 3;
+                let hw = w >> 21 & 3;
+                let imm16 = w >> 5 & 0xFFFF;
+                let rd = w & 31;
+                let old_z = if rd < 31 {
+                    self.zbits[rd as usize]
+                } else {
+                    0u8
+                };
+                let old_k = rd < 31 && (self.k_mask & 1u32 << rd) != 0;
+                let old_v = if old_k {
+                    self.k_val[rd as usize]
+                } else {
+                    0u64
+                };
+                self.kill_reg(rd);
+                if rd < 31 {
+                    let shift = (hw * 16) as u64;
+                    if opc == 2 {
+                        let val = imm16 as u64 << shift;
+                        self.k_mask |= 1u32 << rd;
+                        self.k_val[rd as usize] = val;
+                        self.zbits[rd as usize] = bits_width(val);
+                    } else if opc == 0 {
+                        let mut val = ~(imm16 as u64 << shift);
+                        if !sf {
+                            val &= 0xFFFFFFFF;
+                        }
+                        self.k_mask |= 1u32 << rd;
+                        self.k_val[rd as usize] = val;
+                        self.zbits[rd as usize] = bits_width(val);
+                    } else if opc == 3 {
+                        if old_k {
+                            let mut val = old_v & ~(0xFFFFu64 << shift) | imm16 as u64 << shift;
+                            if !sf {
+                                val &= 0xFFFFFFFF;
+                            }
+                            self.k_mask |= 1u32 << rd;
+                            self.k_val[rd as usize] = val;
+                            self.zbits[rd as usize] = bits_width(val);
+                        } else {
+                            let kw = bits_width(imm16 as u64 << shift);
+                            self.zbits[rd as usize] = if sf {
+                                zbits_max(old_z, kw)
+                            } else {
+                                zbits_max(zbits_clamp32(old_z), kw)
+                            };
+                        }
+                    }
+                }
+                return;
+            }
+            // Logical immediate (`and`/`orr`/`eor`/`ands`).
+            if (w & 0x1F800000) == 0x12000000 {
+                let sf = (w & 0x80000000) != 0;
+                let opc = w >> 29 & 3;
+                let nrs = w >> 10 & 0x1FFF;
+                let rn = w >> 5 & 31;
+                let rd = w & 31;
+                let zn = if rn < 31 {
+                    self.zbits[rn as usize]
+                } else {
+                    1u8
+                };
+                self.kill_reg(rd);
+                if rd < 31 {
+                    switch atab::bitmask_value(nrs, sf) {
+                        Some(imm) => {
+                            let iw = bits_width(imm);
+                            if opc == 0 || opc == 3 {
+                                self.zbits[rd as usize] = zbits_min(zn, iw);
+                            } else if rn == 31 {
+                                self.k_mask |= 1u32 << rd;
+                                self.k_val[rd as usize] = imm;
+                                self.zbits[rd as usize] = iw;
+                            } else {
+                                self.zbits[rd as usize] = if sf {
+                                    zbits_max(zn, iw)
+                                } else {
+                                    zbits_max(zbits_clamp32(zn), iw)
+                                };
+                            }
+                        },
+                        None => {
+                            if !sf {
+                                self.zbits[rd as usize] = 32;
+                            }
+                        },
+                    }
+                }
+                return;
+            }
+            // Bitfield (`sbfm`/`bfm`/`ubfm`: includes `uxtb`, `uxth`, `ubfx`, `lsr`, `lsl`, `ubfiz`).
+            if (w & 0x1F800000) == 0x13000000 {
+                let sf = (w & 0x80000000) != 0;
+                let opc = w >> 29 & 3;
+                let immr = w >> 16 & 0x3F;
+                let imms = w >> 10 & 0x3F;
+                let rn = w >> 5 & 31;
+                let rd = w & 31;
+                let zn = if rn < 31 {
+                    self.zbits[rn as usize]
+                } else {
+                    1u8
+                };
+                self.kill_reg(rd);
+                if rd < 31 {
+                    let regsize: u32 = ast::pick(sf, 64u32, 32u32);
+                    if opc == 2 && immr < regsize && imms < regsize {
+                        if imms >= immr {
+                            let mut ew = imms - immr + 1;
+                            if zn != 0 {
+                                let nw = if immr >= zn as u32 {
+                                    1u32
+                                } else {
+                                    zn as u32 - immr
+                                };
+                                if nw < ew {
+                                    ew = nw;
+                                }
+                            }
+                            self.zbits[rd as usize] = if ew >= 64 {
+                                0u8
+                            } else {
+                                ew as u8
+                            };
+                        } else {
+                            let mut src_w = imms + 1;
+                            if zn != 0 && zn < src_w {
+                                src_w = zn;
+                            }
+                            let ew = regsize - immr + src_w;
+                            let ew2 = ast::pick(ew > regsize, regsize, ew);
+                            self.zbits[rd as usize] = if ew2 >= 64 {
+                                0u8
+                            } else {
+                                ew2 as u8
+                            };
+                        }
+                    } else if !sf {
+                        self.zbits[rd as usize] = 32;
+                    }
+                }
+                return;
+            }
+            // Other DP-Immediate (`add`/`sub` imm, `extr`, `minmax_imm`): 32-bit ops zero upper 32 bits.
+            let rd = w & 31;
+            self.kill_reg(rd);
+            if rd < 31 && (w & 0x80000000) == 0 {
+                self.zbits[rd as usize] = 32;
+            }
+            return;
+        }
+        // Data Processing -- Register.
+        if (w & 0x0E000000) == 0x0A000000 {
+            // 64-bit `mov xd, xm` (`orr xd, xzr, xm`).
+            if (w & 0xFFE0FFE0) == 0xAA0003E0 {
+                let rd = w & 31;
+                let rm = w >> 16 & 31;
+                if rd < 31 {
+                    if rm == 31 {
+                        self.kill_reg(rd);
+                        self.k_mask |= 1u32 << rd;
+                        self.k_val[rd as usize] = 0;
+                        self.zbits[rd as usize] = 1;
+                    } else if rd != rm {
+                        let km = (self.k_mask & 1u32 << rm) != 0;
+                        let kv = self.k_val[rm as usize];
+                        let zb = self.zbits[rm as usize];
+                        self.kill_reg(rd);
+                        self.eq_mask |= 1u32 << rd;
+                        self.eq_src[rd as usize] = rm as u8;
+                        if km {
+                            self.k_mask |= 1u32 << rd;
+                            self.k_val[rd as usize] = kv;
+                        }
+                        self.zbits[rd as usize] = zb;
+                    }
+                }
+                return;
+            }
+            // 32-bit `mov wd, wm` (`orr wd, wzr, wm`).
+            if (w & 0xFFE0FFE0) == 0x2A0003E0 {
+                let rd = w & 31;
+                let rm = w >> 16 & 31;
+                if rd < 31 {
+                    if rm == 31 {
+                        self.kill_reg(rd);
+                        self.k_mask |= 1u32 << rd;
+                        self.k_val[rd as usize] = 0;
+                        self.zbits[rd as usize] = 1;
+                    } else {
+                        let zm = self.zbits[rm as usize];
+                        if zm != 0 && zm <= 32 {
+                            if rd != rm {
+                                let km = (self.k_mask & 1u32 << rm) != 0;
+                                let kv = self.k_val[rm as usize];
+                                self.kill_reg(rd);
+                                self.eq_mask |= 1u32 << rd;
+                                self.eq_src[rd as usize] = rm as u8;
+                                if km {
+                                    self.k_mask |= 1u32 << rd;
+                                    self.k_val[rd as usize] = kv;
+                                }
+                                self.zbits[rd as usize] = zm;
+                            }
+                        } else {
+                            self.kill_reg(rd);
+                            self.zbits[rd as usize] = 32;
+                        }
+                    }
+                }
+                return;
+            }
+            // `cset rd, cond` (`csinc rd, zr, zr, inv(cond)`): always 0 or 1.
+            if (w & 0x7FFF0FE0) == 0x1A9F07E0 {
+                let rd = w & 31;
+                self.kill_reg(rd);
+                if rd < 31 {
+                    self.zbits[rd as usize] = 1;
+                }
+                return;
+            }
+            // `csel rd, rn, rm, cond`.
+            if (w & 0x7FE00C00) == 0x1A800000 {
+                let sf = (w & 0x80000000) != 0;
+                let rd = w & 31;
+                let rn = w >> 5 & 31;
+                let rm = w >> 16 & 31;
+                let zn = if rn < 31 {
+                    self.zbits[rn as usize]
+                } else {
+                    1u8
+                };
+                let zm = if rm < 31 {
+                    self.zbits[rm as usize]
+                } else {
+                    1u8
+                };
+                self.kill_reg(rd);
+                if rd < 31 {
+                    let z = zbits_max(zn, zm);
+                    self.zbits[rd as usize] = if sf {
+                        z
+                    } else {
+                        zbits_clamp32(z)
+                    };
+                }
+                return;
+            }
+            // Unshifted logical register (`and`/`orr`/`eor`/`ands` with `shift == 0`, `N == 0`, `amt == 0`).
+            if (w & 0x1FE0FC00) == 0x0A000000 {
+                let sf = (w & 0x80000000) != 0;
+                let opc = w >> 29 & 3;
+                let rd = w & 31;
+                let rn = w >> 5 & 31;
+                let rm = w >> 16 & 31;
+                let zn = if rn < 31 {
+                    self.zbits[rn as usize]
+                } else {
+                    1u8
+                };
+                let zm = if rm < 31 {
+                    self.zbits[rm as usize]
+                } else {
+                    1u8
+                };
+                self.kill_reg(rd);
+                if rd < 31 {
+                    let z = if opc == 0 || opc == 3 {
+                        zbits_min(zn, zm)
+                    } else {
+                        zbits_max(zn, zm)
+                    };
+                    self.zbits[rd as usize] = if sf {
+                        z
+                    } else {
+                        zbits_clamp32(z)
+                    };
+                }
+                return;
+            }
+            // Other DP-Register ops: 32-bit form zeroes upper 32 bits.
+            let rd = w & 31;
+            self.kill_reg(rd);
+            if rd < 31 && (w & 0x80000000) == 0 {
+                self.zbits[rd as usize] = 32;
+            }
+            return;
+        }
+        // All other instructions (FP/SIMD/SVE): clear GP `rd = w & 31` conservatively, never marking `zbits`.
+        self.kill_reg(w & 31);
+    }
+}
+
+// Decode a non-writeback single-register unsigned load or store (`ldst_uimm` or `ldst_unscaled`).
+// Signed GP loads (`ldrsb`/`ldrsh`/`ldrsw`) and `prfm` return `ok = false`.
+const fn decode_ldst(w: u32) (bool, u32, bool, u32, u32, i32) {
+    let uimm = (w & 0x3B000000) == 0x39000000;
+    let unsc = (w & 0x3B200C00) == 0x38000000;
+    if !uimm && !unsc {
+        return (false, 0, false, 0, 0, 0);
+    }
+    let sz = w >> 30;
+    let v = (w & 0x04000000) != 0;
+    let opc = w >> 22 & 3;
+    let rn = w >> 5 & 31;
+    let rt = w & 31;
+    let mut kind: u32 = 0;
+    let mut load = false;
+    let mut shift: u32 = sz;
+    if !v {
+        if opc == 0 {
+            kind = sz;
+            load = false;
+        } else if opc == 1 {
+            kind = sz;
+            load = true;
+        } else {
+            return (false, 0, false, 0, 0, 0);
+        }
+    } else if sz == 0 && (opc == 2 || opc == 3) {
+        kind = a::M_VQ;
+        load = opc == 3;
+        shift = 4;
+    } else if opc == 0 || opc == 1 {
+        kind = a::M_VB + sz;
+        load = opc == 1;
+    } else {
+        return (false, 0, false, 0, 0, 0);
+    }
+    let off = if uimm {
+        ((w >> 10 & 0xFFF) << shift) as i32
+    } else {
+        sext_bits(w >> 12 & 0x1FF, 9)
+    };
+    return (true, kind, load, rt, rn, off);
+}
+
+// Decode a signed-offset `stp` (`mode == 2`, `load == false`): returns `(ok, kind, rt1, rt2, rn, off)`.
+const fn decode_stp_signed(w: u32) (bool, u32, u32, u32, u32, i32) {
+    if (w & 0x3BC00000) != 0x29000000 {
+        return (false, 0, 0, 0, 0, 0);
+    }
+    let opc = w >> 30;
+    let v = (w & 0x04000000) != 0;
+    let kind = if !v && opc == 0 {
+        a::M_W
+    } else if !v && opc == 2 {
+        a::M_X
+    } else if v && opc == 0 {
+        a::M_VS
+    } else if v && opc == 1 {
+        a::M_VD
+    } else if v && opc == 2 {
+        a::M_VQ
+    } else {
+        return (false, 0, 0, 0, 0, 0);
+    };
+    let imm7 = sext_bits(w >> 15 & 0x7F, 7);
+    let off = imm7 << a::msize(kind) as i32;
+    return (true, kind, w & 31, w >> 10 & 31, w >> 5 & 31, off);
+}
+
+const fn pairable_kind(m: u32) bool {
+    return m == a::M_W || m == a::M_X || m == a::M_VS || m == a::M_VD || m == a::M_VQ;
+}
+
+// Whether `w` is a pure register-only GP ALU instruction writing only GP register `rd < 31` (never SP,
+// never memory, never branches/traps).
+const fn is_pure_gp_alu(w: u32) bool {
+    if (w & 31) >= 31 {
+        return false;
+    }
+    return (w & 0x1F800000) == 0x11000000 || (w & 0x1F800000) == 0x12000000 || (w & 0x1F800000) == 0x12800000 || (w & 0x1F800000) == 0x13000000 || (w & 0x1F000000) == 0x0A000000 || (w & 0x1F000000) == 0x0B000000;
+}
+
+// Whether `w` unconditionally overwrites all 64 bits of GP register `r` (`r < 31`) without reading `r`.
+const fn overwrites_without_reading(w: u32, r: u32) bool {
+    if (w & 31) != r {
+        return false;
+    }
+    // `mov` (32/64-bit register).
+    if (w & 0x7FE0FFE0) == 0x2A0003E0 {
+        return (w >> 16 & 31) != r;
+    }
+    // `movn` / `movz` (bit 29 == 0; excludes `movk` which reads `rd`).
+    if (w & 0x3F800000) == 0x12800000 {
+        return true;
+    }
+    // `add`/`sub` imm or logical imm.
+    if (w & 0x1F800000) == 0x11000000 || (w & 0x1F800000) == 0x12000000 {
+        return (w >> 5 & 31) != r;
+    }
+    // `sbfm`/`ubfm` (excludes `bfm`, `opc == 1`, which reads `rd`).
+    if (w & 0x1F800000) == 0x13000000 && (w >> 29 & 3) != 1 {
+        return (w >> 5 & 31) != r;
+    }
+    // Logical / add-sub shifted/extended register, or `csel`/`csinc`/`csinv`/`csneg`.
+    if (w & 0x1F000000) == 0x0A000000 || (w & 0x1F000000) == 0x0B000000 || (w & 0x1FE00000) == 0x1A800000 {
+        return (w >> 5 & 31) != r && (w >> 16 & 31) != r;
+    }
+    // Non-writeback single-register GP load (excluding `prfm`).
+    if ((w & 0x3B000000) == 0x39000000 || (w & 0x3B200C00) == 0x38000000) && (w & 0x04000000) == 0 && (w & 0x00C00000) != 0 && (w & 0xC0C00000) != 0xC0C00000 {
+        return (w >> 5 & 31) != r;
+    }
+    return false;
+}
+
+const PF_TARGET: u8 = 1;
+const PF_PIN: u8 = 2;
+const PF_FIXUP: u8 = 4;
+
 /// The arm64 generator of one object.
 pub(package) struct Gen {
     pub(package) cr: place::Core,
@@ -275,14 +859,20 @@ pub(package) struct Gen {
     pc: u16,
     pa: Value,
     pb: Value,
-    // Straight-line and single-predecessor fallthrough GP register copy/constant tracker (`track_emit`):
-    // `eq_mask` bit `r` means `x[r] == x[eq_src[r]]` (all 64 bits); `k_mask` bit `r` means `x[r] == k_val[r]`.
+    // Straight-line and single-predecessor fallthrough GP register tracker (`track_emit`).
     // Valid only while `code.len() == track_len` and `!cr.stubbing` and `landed != track_len`.
-    eq_mask: u32,
-    k_mask: u32,
+    tr: RegTrack,
     track_len: u32,
-    eq_src: [u8; 31],
-    k_val: [u64; 31],
+    // Volatile load/store code word ranges (`start << 32 | end`) pinned against post-ISel peephole.
+    vol_ranges: Vector<u64>,
+    // Reused scratch buffers for the post-ISel per-block peephole pass (`peephole`).
+    p_flags: Vector<u8>,
+    p_remap: Vector<u32>,
+    p_out: Vector<u32>,
+    p_pin: Vector<u8>,
+    p_src: Vector<u32>,
+    p_ibr: Vector<(u32, i64)>,
+    p_iadr: Vector<(u32, i64, i32)>,
     // A conditional branch to a block is an inverted one over a `B`: the function is past the 1 MiB a
     // conditional branch reaches (`func`).
     far: bool,
@@ -317,6 +907,9 @@ pub(package) struct Gen {
     stub_levels: Vector<u32>,
     // Whether the current body uses the internal preserve-most convention (`place::preserve_most`).
     pm: bool,
+    // Under `shrink`, whether warm code accessed local stack slots via sp (CSR-only shrink-wrap: entry
+    // allocates the stack frame, while callee-saved registers and x29/x30 stay deferred to `after`).
+    warm_sp: bool,
 }
 
 // Whether `Gen::own_need` counts the registers of vector instruction `t` (its result or an operand is a
@@ -376,8 +969,20 @@ extend Gen {
 
     fn emit(self: &mut Self, w: u32) {
         if self.code.len() as u32 != self.track_len || self.cr.stubbing || self.landed == self.code.len() as u32 {
-            self.eq_mask = 0;
-            self.k_mask = 0;
+            self.tr.reset();
+        } else {
+            let rd = w & 31;
+            if rd < 31 {
+                let zb = self.tr.zbits[rd as usize];
+                let rn = w >> 5 & 31;
+                if rd == rn && ((w & 0xFFFFFC00) == 0x53001C00 && zb != 0 && zb <= 8 || (w & 0xFFFFFC00) == 0x53003C00 && zb != 0 && zb <= 16) {
+                    return;
+                }
+                let rm = w >> 16 & 31;
+                if rd == rm && ((w & 0xFFE0FFE0) == 0xAA0003E0 || (w & 0xFFE0FFE0) == 0x2A0003E0 && zb != 0 && zb <= 32) {
+                    return;
+                }
+            }
         }
         self.code.push(w);
         self.track_emit(w);
@@ -385,8 +990,7 @@ extend Gen {
     }
 
     const fn reset_track(self: &mut Self) {
-        self.eq_mask = 0;
-        self.k_mask = 0;
+        self.tr.reset();
         self.track_len = self.code.len() as u32;
     }
 
@@ -395,108 +999,12 @@ extend Gen {
         return !self.cr.stubbing && n == self.track_len && self.landed != n;
     }
 
-    const fn kill_reg(self: &mut Self, r: u32) {
-        if r >= 31 {
-            return;
-        }
-        let b = 1u32 << r;
-        self.eq_mask &= ~b;
-        self.k_mask &= ~b;
-        let mut m = self.eq_mask;
-        // Each step clears one bit: at most 31 steps.
-        while m != 0 {
-            let j = m.trailing_zeros();
-            m &= m - 1;
-            if self.eq_src[j] as u32 == r {
-                self.eq_mask &= ~(1u32 << j as u32);
-            }
-        }
-    }
-
-    const fn regs_equal(self: &Self, a: u8, b: u8) bool {
-        if a == b {
-            return true;
-        }
-        let am = (self.eq_mask & 1u32 << a as u32) != 0;
-        let bm = (self.eq_mask & 1u32 << b as u32) != 0;
-        if am && self.eq_src[a as usize] == b || bm && self.eq_src[b as usize] == a || am && bm && self.eq_src[a as usize] == self.eq_src[b as usize] {
-            return true;
-        }
-        return (self.k_mask & 1u32 << a as u32) != 0 && (self.k_mask & 1u32 << b as u32) != 0 && self.k_val[a as usize] == self.k_val[b as usize];
-    }
-
     const fn track_emit(self: &mut Self, w: u32) {
         if self.cr.stubbing {
-            self.eq_mask = 0;
-            self.k_mask = 0;
+            self.tr.reset();
             return;
         }
-        // Branches, calls, and system instructions.
-        if (w & 0x1C000000) == 0x14000000 {
-            // Conditional fallthrough branches (`b.cond`, `cbz`/`cbnz`, `tbz`/`tbnz`) write no GP register.
-            if (w & 0xFF000010) == 0x54000000 || (w & 0x7E000000) == 0x34000000 || (w & 0x7E000000) == 0x36000000 {
-                return;
-            }
-            self.eq_mask = 0;
-            self.k_mask = 0;
-            return;
-        }
-        // Conditional compares write only NZCV.
-        if (w & 0x1FE00410) == 0x1A400000 {
-            return;
-        }
-        // Loads, stores, and atomics.
-        if (w & 0x0A000000) == 0x08000000 {
-            // Non-writeback stores (`str`/`strb`/`strh`/`stur`/`stp` signed-offset) write no GP register.
-            // Check both `opc` bits (bits 23:22 == 00) so signed loads (`ldrsw`/`ldrsb`/`ldrsh`, opc=10) fall through.
-            if (w & 0x3BC00000) == 0x39000000 || (w & 0x3BE00C00) == 0x38000000 || (w & 0x3BE00C00) == 0x38200800 || (w & 0x3BC00000) == 0x29000000 {
-                return;
-            }
-            // Load/store pair (`ldp`/`stp` with or without writeback).
-            if (w & 0x38000000) == 0x28000000 {
-                if (w & 0x01800000) != 0x01000000 && (w & 0x01800000) != 0 {
-                    self.kill_reg(w >> 5 & 31);
-                }
-                if (w & 0x00400000) != 0 && (w & 0x04000000) == 0 {
-                    self.kill_reg(w & 31);
-                    self.kill_reg(w >> 10 & 31);
-                }
-                return;
-            }
-            // Single-register loads (`uimm`, `unscaled`, `reg`, `post`/`pre`).
-            if (w & 0x3B000000) == 0x39000000 || (w & 0x3B200C00) == 0x38000000 || (w & 0x3B200C00) == 0x38200800 || (w & 0x3B200400) == 0x38000400 {
-                if (w & 0x3B200400) == 0x38000400 {
-                    self.kill_reg(w >> 5 & 31);
-                }
-                if (w & 0x04000000) == 0 {
-                    self.kill_reg(w & 31);
-                }
-                return;
-            }
-            // Atomics, exclusives, or any other memory form: clear conservatively.
-            self.eq_mask = 0;
-            self.k_mask = 0;
-            return;
-        }
-        // 64-bit `mov xd, xm` (`orr xd, xzr, xm`): record equality before killing old aliases of `xd`.
-        if (w & 0xFFE0FFE0) == 0xAA0003E0 {
-            let rd = w & 31;
-            let rm = w >> 16 & 31;
-            if rd < 31 && rm < 31 && rd != rm {
-                let km = (self.k_mask & 1u32 << rm) != 0;
-                let kv = self.k_val[rm as usize];
-                self.kill_reg(rd);
-                self.eq_mask |= 1u32 << rd;
-                self.eq_src[rd as usize] = rm as u8;
-                if km {
-                    self.k_mask |= 1u32 << rd;
-                    self.k_val[rd as usize] = kv;
-                }
-                return;
-            }
-        }
-        // All other ALU/DP/FP instructions write at most `rd = w & 31` (`rd == 31` for `cmp`/`cmn`/`tst`).
-        self.kill_reg(w & 31);
+        self.tr.step(w);
     }
 
     // ---- Values ----
@@ -519,7 +1027,7 @@ extend Gen {
         let r = csv.trailing_zeros() as u8;
         self.cr.csr |= bit(r);
         self.vcs_tmp |= bit(r);
-        self.frame_use(a::SP);
+        self.frame_use(a::FP);
         return r;
     }
 
@@ -692,10 +1200,13 @@ extend Gen {
         let nv = ni + b.params.len();
         self.cr.lv.loop_consts(b, &mut self.cr.lconst);
         // A loop's product, division or multiply-add, which takes no immediate, keeps its constant in a
-        // register (`regc`) instead of building it at each use.
+        // register (`regc`) instead of building it at each use; a loop-invariant `slotaddr` feeding an
+        // indexed `ptradd` inside a loop keeps its base address in a register (`lconst`) instead of
+        // re-adding its stack offset on every iteration.
         fill(&mut self.regc, ni, false);
         for k in 0..b.blocks.len() {
-            if self.cr.lv.inner[k] == NONE || self.cr.lv.pos[k] == NONE {
+            let h = self.cr.lv.inner[k];
+            if h == NONE || self.cr.lv.pos[k] == NONE {
                 continue;
             }
             let bk = b.blocks[k];
@@ -707,6 +1218,14 @@ extend Gen {
                     }
                     if (t.b & (VPARAM | VFLAG)) == 0 && t.b != VNONE {
                         self.regc[t.b as usize] = true;
+                    }
+                } else if t.op == O_PTRADD && t.b != VNONE && (t.a & (VPARAM | VFLAG)) == 0 && t.a != VNONE {
+                    let ba = b.insts[t.a as usize];
+                    if ba.op == O_SLOTADDR {
+                        let d = self.cr.lv.def_blk[t.a as usize];
+                        if d != NONE && self.cr.lv.pos[d as usize] != NONE && !self.cr.lv.in_loop(h, d) && !(self.cr.shrink && !self.cr.lv.after[d as usize]) && (self.cr.slot_off[ba.a as usize] != 0 || !self.cr.lv.pfold[i as usize]) {
+                            self.cr.lconst[t.a as usize] = true;
+                        }
                     }
                 }
             }
@@ -1221,6 +1740,12 @@ extend Gen {
             }
             vec = vec || is_vec(vt);
             if (v & (VPARAM | VFLAG)) == 0 && v != VNONE && self.cr.lv.pfold[v as usize] && self.cr.nuse.len() < 64 {
+                // `conj_flags` unlocks each leaf comparison's temporaries before the next `ccmp`, so a
+                // `FOLD_CCMP` chain needs at most two live registers at once regardless of chain length.
+                if self.cr.lv.conj[v as usize] != 0 {
+                    n += 2;
+                    continue;
+                }
                 lver::uses(b, b.insts[v as usize], &mut self.cr.nuse2);
                 for j in 0..self.cr.nuse2.len() {
                     self.cr.nuse.push(self.cr.nuse2[j]);
@@ -1354,13 +1879,14 @@ extend Gen {
         } else {
             v0 & 0xFFFFFFFF
         };
-        if self.track_ok() && rd < 31 && (self.k_mask & 1u32 << rd as u32) != 0 && self.k_val[rd as usize] == v {
+        if self.track_ok() && rd < 31 && (self.tr.k_mask & 1u32 << rd as u32) != 0 && self.tr.k_val[rd as usize] == v {
             return;
         }
         self.mov_imm_emit(rd, v, sf);
         if rd < 31 && self.track_ok() {
-            self.k_mask |= 1u32 << rd as u32;
-            self.k_val[rd as usize] = v;
+            self.tr.k_mask |= 1u32 << rd as u32;
+            self.tr.k_val[rd as usize] = v;
+            self.tr.zbits[rd as usize] = bits_width(v);
         }
     }
 
@@ -1382,12 +1908,12 @@ extend Gen {
                 self.emit(a::logic_imm(sf, 1, rd, a::ZR, li));
                 return;
             }
-            if self.track_ok() && self.k_mask != 0 {
-                let mut m = self.k_mask;
+            if self.track_ok() && self.tr.k_mask != 0 {
+                let mut m = self.tr.k_mask;
                 while m != 0 {
                     let r = m.trailing_zeros() as u8;
                     m &= m - 1;
-                    if self.k_val[r as usize] == v {
+                    if self.tr.k_val[r as usize] == v {
                         self.emit(a::mov_reg(true, rd, r));
                         return;
                     }
@@ -1561,7 +2087,7 @@ extend Gen as RegGen {
         } else if is_v(t) {
             self.emit(a::fmov(t == T_F64, dst - V0, src - V0));
         } else {
-            if self.track_ok() && dst < 31 && src < 31 && self.regs_equal(dst, src) {
+            if self.track_ok() && dst < 31 && src < 31 && self.tr.regs_equal(dst, src) {
                 return;
             }
             let n = self.code.len();
@@ -1810,7 +2336,9 @@ extend Gen as gc::NativeGen {
             t,
         ) || t.op == O_VEXTRACT || self.conv_reg(t) || t.op == O_BITCAST && in_vreg(self.cr.vt(t.a)) && (in_vreg(t.ty) || is_int(
             t.ty,
-        ) && type_bytes(t.ty, 8) == 8) || self.lane_pair(t) || lv::lane0_op(self.cr.b(), &self.cr.lv.pfold, t);
+        ) && type_bytes(t.ty, 8) == 8) || self.lane_pair(t) || lv::lane0_op(self.cr.b(), &self.cr.lv.pfold, t) || (t.op == O_ICMP || t.op == O_SELECT) && self.any_test(
+            t.a,
+        );
         if !reg_form && !is_terminator(t.op) {
             let a = self.cr.lv.ua[i as usize];
             let end = a + self.cr.lv.un[i as usize];
@@ -1879,6 +2407,20 @@ extend Gen as gc::NativeGen {
                     self.mov_imm(r, w, true);
                 }
                 self.mem(a::M_X, false, r, a::SP, off + 8 * k as i64);
+            }
+            return true;
+        }
+        if op == O_SLOTADDR {
+            let rd = self.def(i);
+            if self.cr.salias[t.a as usize] != NONE {
+                let (b, o) = self.slot_mem(t.a, 0);
+                if o == 0 && b != a::SP && b != a::FP {
+                    self.emit(a::mov_reg(true, rd, b));
+                } else {
+                    self.add_off(rd, b, o);
+                }
+            } else {
+                self.add_off(rd, a::SP, self.cr.slot_off[t.a as usize]);
             }
             return true;
         }
@@ -2096,8 +2638,22 @@ extend Gen as gc::NativeGen {
             },
             ir::O_ICMP => self.icmp(i, t),
             ir::O_PTRADD => self.ptradd(i, t),
-            ir::O_LOAD => self.load(i, t),
-            ir::O_STORE => self.store(t),
+            ir::O_LOAD => {
+                let s = self.code.len() as u32;
+                let ok = self.load(i, t);
+                if (t.aux & MEM_VOLATILE) != 0 && self.code.len() as u32 > s {
+                    self.vol_ranges.push(s as u64 << 32 | self.code.len() as u64);
+                }
+                ok
+            },
+            ir::O_STORE => {
+                let s = self.code.len() as u32;
+                let ok = self.store(t);
+                if (t.aux & MEM_VOLATILE) != 0 && self.code.len() as u32 > s {
+                    self.vol_ranges.push(s as u64 << 32 | self.code.len() as u64);
+                }
+                ok
+            },
             ir::O_MEMCPY | ir::O_MEMSET => self.mem_block(i, t),
             ir::O_SELECT => self.select_op(i, t),
             ir::O_CALL | ir::O_CALLIND => self.call(i, t),
@@ -2816,7 +3372,7 @@ extend Gen {
         let b = self.cr.b();
         self.cr.lv.fold_max = 16;
         self.cr.lv.three = true;
-        self.cr.lv.fold_ops = lv::FOLD_CMP | lv::FOLD_TST | lv::FOLD_MADD | lv::FOLD_UBFX | lv::FOLD_ROT | lv::FOLD_ROT_NARROW | lv::FOLD_CCMP | lv::FOLD_SHAMT | lv::FOLD_SHAMT_EXT | lv::FOLD_CSEL | lv::FOLD_MULL | lv::FOLD_SHOP | lv::FOLD_FCMP | lv::FOLD_NOT | lv::FOLD_XBFX | lv::FOLD_BFI | lv::FOLD_XIDX | lv::FOLD_VMLA | lv::FOLD_VWADD | lv::FOLD_VSHIMM_ALL | lv::FOLD_TRUNC | lv::FOLD_TRUNC_ONCE | lv::FOLD_ADC | lv::FOLD_PAIR | lv::FOLD_LANE | lv::FOLD_LANE0 | lv::FOLD_LANE_MUL | lv::FOLD_ZSHL | lv::FOLD_LANE_PAIR | lv::FOLD_XUSE | lv::FOLD_VIEW | lv::FOLD_FJOIN | lv::FOLD_LD3 | lv::FOLD_PRED | lv::FOLD_RMW;
+        self.cr.lv.fold_ops = lv::FOLD_CMP | lv::FOLD_TST | lv::FOLD_MADD | lv::FOLD_UBFX | lv::FOLD_ROT | lv::FOLD_ROT_NARROW | lv::FOLD_CCMP | lv::FOLD_SHAMT | lv::FOLD_SHAMT_EXT | lv::FOLD_CSEL | lv::FOLD_MULL | lv::FOLD_SHOP | lv::FOLD_FCMP | lv::FOLD_NOT | lv::FOLD_XBFX | lv::FOLD_BFI | lv::FOLD_XIDX | lv::FOLD_VMLA | lv::FOLD_VWADD | lv::FOLD_VSHIMM_ALL | lv::FOLD_TRUNC | lv::FOLD_TRUNC_ONCE | lv::FOLD_ADC | lv::FOLD_PAIR | lv::FOLD_LANE | lv::FOLD_LANE0 | lv::FOLD_LANE_MUL | lv::FOLD_ZSHL | lv::FOLD_LANE_PAIR | lv::FOLD_XUSE | lv::FOLD_VIEW | lv::FOLD_FJOIN | lv::FOLD_LD3 | lv::FOLD_PRED | lv::FOLD_RMW | lv::FOLD_ANY_BITS;
         self.cr.lv.rmw_sym_inc = true;
         self.cr.lv.pred_all = self.cpu().vpred;
         self.cr.lv.ext_args = self.apple;
@@ -2853,6 +3409,7 @@ extend Gen {
         // it when it read the live ranges and chose none (`laid`).
         self.laid = false;
         self.cr.shrink = !self.pm && !self.cr.no_shrink && self.shrinkable();
+        self.warm_sp = false;
         self.ecode.truncate(0);
         if !self.laid {
             self.cr.lv.relayout(b);
@@ -2862,6 +3419,7 @@ extend Gen {
         gc::func_reset_phase(self, 64);
         fill(&mut self.zin, b.blocks.len(), 0);
         self.code.truncate(0);
+        self.vol_ranges.truncate(0);
         self.landed = NONE;
         self.reset_track();
         fill(&mut self.cr.arrived, 9, NONE);
@@ -2904,7 +3462,8 @@ extend Gen {
         if !gc::emit_blocks(self, 9, "a64gen: a register home outlives its value") {
             return false;
         }
-        if self.cr.shrink && (self.cr.shrink_bad || self.warm_calls()) {
+        let warm_local = self.cr.spill_base + self.cr.spill_top + 15 & ~15u32;
+        if self.cr.shrink && (self.cr.shrink_bad || self.warm_calls() || self.warm_sp && warm_local > 32768) {
             return self.unshrunk(s, local);
         }
         if self.sp_args && (self.cr.spill_base + self.cr.spill_top != 0 || self.cr.csr != 0 || self.calls_before(
@@ -2912,6 +3471,7 @@ extend Gen {
         )) {
             return self.fp_args(s, local);
         }
+        self.peephole();
         if self.finish(s) {
             return true;
         }
@@ -2990,14 +3550,33 @@ extend Gen {
         if laid {
             self.laid = true;
         }
-        return ok;
+        if !ok {
+            return false;
+        }
+        // For large bodies above the small-body retry cap, reject early when stacked args require x29
+        // in warm code; local slots, spills and sret are handled via CSR-only shrink-wrapping.
+        let b = self.cr.b();
+        if b.insts.len() > 256 {
+            for k in 0..self.cr.self_lay.locs.len() {
+                let kd = self.cr.self_lay.locs[k].kind;
+                if kd == ab::L_STACK || kd == ab::L_REF_STACK {
+                    self.cr.lv.after.truncate(0);
+                    return false;
+                }
+            }
+        }
+        return true;
     }
 
-    // Under `shrink`, a stack or frame address `base` (sp, x29) in a warm block, but in the moves that
-    // run once the frame is set up (`entry_code`): the try fails.
+    // Under `shrink`, a stack or frame address `base` (sp, x29) in a warm block, outside the framed-entry
+    // moves (`entry_code`): x29 fails the try; sp switches to CSR-only shrink-wrap (`warm_sp`).
     const fn frame_use(self: &mut Self, base: u32) {
-        if self.cr.shrink && !self.cr.framing && (base == a::SP || base == a::FP) && self.cr.pos as usize < self.cr.lv.order.len() && !self.cr.lv.after[self.cr.lv.order[self.cr.pos as usize] as usize] {
-            self.cr.shrink_bad = true;
+        if self.cr.shrink && !self.cr.framing && self.cr.pos as usize < self.cr.lv.order.len() && !self.cr.lv.after[self.cr.lv.order[self.cr.pos as usize] as usize] {
+            if base == a::FP {
+                self.cr.shrink_bad = true;
+            } else if base == a::SP {
+                self.warm_sp = true;
+            }
         }
     }
 
@@ -3190,29 +3769,62 @@ extend Gen {
     }
 
     // Copy `n` bytes from `sb` + `so` to `db` + `do` (registers or sp) through x16 and v30.
-    fn copy_mem(self: &mut Self, db: u32, do0: i64, sb: u32, so0: i64, n: u32) {
+    fn copy_mem(self: &mut Self, db0: u32, do0: i64, sb0: u32, so0: i64, n: u32) {
+        let mut db = db0;
+        let mut do_ = do0;
+        let mut sb = sb0;
+        let mut so = so0;
+        // Materialize base pointers into x16/x17 when a 32-byte copy's offset does not fit `ldp/stp q`
+        // (e.g. > 1008 or 8-byte aligned), avoiding single-Q fallback and per-chunk `mov x17, #off`.
+        if n >= 32 && n <= 1040 {
+            let need_s = !qpair_fits(so) || !qpair_fits(so + (n - 32) as i64);
+            let need_d = !qpair_fits(do_) || !qpair_fits(do_ + (n - 32) as i64);
+            let s_small = so > -4096 && so < 4096;
+            let d_small = do_ > -4096 && do_ < 4096;
+            if need_s && need_d && sb != a::IP1 && db != a::IP0 && (db != a::IP1 || s_small && d_small) {
+                self.add_off(a::IP0 as u8, sb, so);
+                self.add_off(a::IP1 as u8, db, do_);
+                sb = a::IP0;
+                so = 0;
+                db = a::IP1;
+                do_ = 0;
+            } else if need_s && db != a::IP0 && (sb != a::IP1 || s_small) && (db != a::IP1 || s_small) {
+                self.add_off(a::IP0 as u8, sb, so);
+                sb = a::IP0;
+                so = 0;
+            } else if need_d && sb != a::IP1 && (db != a::IP1 || d_small) {
+                self.add_off(a::IP1 as u8, db, do_);
+                db = a::IP1;
+                do_ = 0;
+            }
+        }
         let mut at: u32 = 0;
         // Chunks of 32 (one LDP and one STP of q30 and q31, as clang's, where the pair forms reach both
         // offsets), 16, 8, 4, 2 and 1 bytes: at most n / 16 + 4 steps.
         while at < n {
             let left = n - at;
-            if left >= 32 && qpair_fits(so0 + at as i64) && qpair_fits(do0 + at as i64) {
+            if left >= 32 && qpair_fits(so + at as i64) && qpair_fits(do_ + at as i64) {
                 self.frame_use(sb);
                 self.frame_use(db);
-                self.emit(a::ldstp(a::M_VQ, true, 2, 30, 31, sb, (so0 + at as i64) as i32));
-                self.emit(a::ldstp(a::M_VQ, false, 2, 30, 31, db, (do0 + at as i64) as i32));
+                self.emit(a::ldstp(a::M_VQ, true, 2, 30, 31, sb, (so + at as i64) as i32));
+                self.emit(a::ldstp(a::M_VQ, false, 2, 30, 31, db, (do_ + at as i64) as i32));
                 at += 32;
                 continue;
             }
             let step = chunk(left, 16);
-            let m = ast::pick(step == 16, a::M_VQ, size_kind(step));
-            let r = if m == a::M_VQ {
-                V0 + 30
+            let m = if step == 16 {
+                a::M_VQ
+            } else if step == 8 {
+                a::M_VD
+            } else if step == 4 {
+                a::M_VS
+            } else if step == 2 {
+                a::M_VH
             } else {
-                a::IP0 as u8
+                a::M_VB
             };
-            self.mem(m, true, r, sb, so0 + at as i64);
-            self.mem(m, false, r, db, do0 + at as i64);
+            self.mem(m, true, V0 + 30, sb, so + at as i64);
+            self.mem(m, false, V0 + 30, db, do_ + at as i64);
             at += step;
         }
     }
@@ -3373,21 +3985,20 @@ extend Gen {
         let s = self.cr.narrow_src(v);
         let r = self.reg(s);
         let x = self.cr.vx(v);
-        if s == v && (!signed && self.cr.va[x as usize].clean && !self.cr.narrow(v) || self.cr.arrived_ext(v, signed)) {
+        let zclean = s == v && !signed && !self.cr.narrow(v) && self.track_ok() && r < 31 && self.tr.zbits[r as usize] != 0 && self.tr.zbits[r as usize] <= bits;
+        if s == v && (!signed && self.cr.va[x as usize].clean && !self.cr.narrow(v) || self.cr.arrived_ext(v, signed)) || zclean {
             return r;
         }
         // The value's own register, whose bits above the value's are no value: extended in place, once for
-        // every reader after this one. They are all in this block (a later block's reader may come by
-        // another path), or the value is in the plan's register in the block that defines it: every later
-        // reader comes through here, and the value stays extended where the plan moves it (`place::Core::
-        // seg_in`; its stack home is read back extended). Not a parameter that arrived sign-extended, which
-        // its signed readers take as it is.
+        // every reader after this one in this block (`z8_mask`/`z16_mask`), and function-wide (`va.clean`)
+        // when all later readers come through here. Not a parameter that arrived sign-extended, which its
+        // signed readers take as it is.
         let here = self.cr.lv.end[x as usize] == self.cr.pos || self.cr.va[x as usize].home == H_FIXED && self.cr.lv.def_blk[x as usize] == self.cr.lv.order[self.cr.pos as usize];
-        if s == v && !signed && self.cr.va[x as usize].reg == r && here && !self.cr.arrived_ext(v, true) && !self.cr.narrow(
-            v,
-        ) {
+        if s == v && !signed && self.cr.va[x as usize].reg == r && !self.cr.arrived_ext(v, true) && !self.cr.narrow(v) {
             self.emit(a::uxt(r, r, bits));
-            self.cr.va.index_mut(x as usize).clean = true;
+            if here {
+                self.cr.va.index_mut(x as usize).clean = true;
+            }
             return r;
         }
         let d = self.tmp(false);
@@ -3444,6 +4055,28 @@ extend Gen {
         }
         if self.cr.btest_x == self.cr.vx(v) && self.flags_kept(self.btest_at, self.btest_w) {
             return self.cr.btest_cc;
+        }
+        // Reuse hardware NZCV when an earlier `O_ICMP` already emitted `cmp` (SUBS XZR/WZR) on the
+        // same SSA operands and nothing since wrote flags.
+        let b = self.cr.b();
+        if self.cr.btest_x < b.insts.len() as u32 && self.cr.lv.conj[v as usize] == 0 && self.cr.lv.conj[self.cr.btest_x as usize] == 0 && self.flags_kept(
+            self.btest_at,
+            self.btest_w,
+        ) {
+            let is_cmp = (self.btest_w & 0x7F00001F) == 0x7100001F || (self.btest_w & 0x7FE0FC1F) == 0x6B00001F;
+            let prev = b.insts[self.cr.btest_x as usize];
+            let cur = b.insts[v as usize];
+            if is_cmp && prev.op == O_ICMP && cur.op == O_ICMP && self.ext_use(prev.a) == 0 && self.ext_use(prev.b) == 0 {
+                let bits = type_bits(self.cr.vt(cur.a), self.cr.ptr);
+                if bits >= 32 || signed_cond(cur.aux) == signed_cond(prev.aux) {
+                    if cur.a == prev.a && cur.b == prev.b {
+                        return icond(cur.aux);
+                    }
+                    if cur.a == prev.b && cur.b == prev.a {
+                        return icond(mirror(cur.aux));
+                    }
+                }
+            }
         }
         let cc = if self.cr.lv.conj[v as usize] != 0 {
             self.conj_flags(v)
@@ -3555,9 +4188,30 @@ extend Gen {
         return ast::pick(x.op == O_ZEXT, 2u32, 6u32);
     }
 
+    // Whether `v` is a folded `or` of a vector's lanes that equalities with 0 test (`lv::FOLD_ANY_BITS`), or a
+    // folded comparison of one: its reader takes the vector in its register (`compare`), no copy in memory.
+    const fn any_test(self: &Self, v: Value) bool {
+        if (v & (VPARAM | VFLAG)) != 0 || v == VNONE || !self.cr.lv.pfold[v as usize] {
+            return false;
+        }
+        let t = self.cr.b().insts[v as usize];
+        return t.op == O_VOP || t.op == O_ICMP && (t.a & (VPARAM | VFLAG)) == 0 && self.cr.lv.pfold[t.a as usize] && self.cr.b().insts[t.a as usize].op == O_VOP;
+    }
+
     // Comparison `t` of integers of at most 64 bits, or of scalar floats, into the flags: its condition. A folded `and` compared
-    // with 0 is a test (`lv::FOLD_TST`).
+    // with 0 is a test (`lv::FOLD_TST`). A folded `or` of a 16-byte vector's lanes is 0 when no bit is
+    // (`lv::FOLD_ANY_BITS`): UMAXP of its 32-bit pairs into v31 (v30), FMOV of those 8 bytes, `cmp` with 0.
     fn compare(self: &mut Self, t: Inst) u32 {
+        if (t.a & (VPARAM | VFLAG)) == 0 && self.cr.lv.pfold[t.a as usize] && self.cr.b().insts[t.a as usize].op == O_VOP {
+            let n = self.cr.b().insts[t.a as usize];
+            let v = self.cr.b().pool[n.a as usize];
+            let s = (self.vec_use(v, V0 + 31) - V0) as u32;
+            let tv: u32 = ast::pick(s == 31, 30, 31);
+            self.emit(0x6EA0A400 | s << 16 | s << 5 | tv);
+            self.emit(a::fmov_gv(true, false, a::IP0, tv));
+            self.emit(a::cmp_imm(true, a::IP0, 0));
+            return icond(t.aux);
+        }
         // A float comparison of one condition (`lv::FOLD_FCMP`).
         if t.op == O_FCMP {
             let d = self.cr.vt(t.a) == T_F64;
@@ -4526,9 +5180,12 @@ extend Gen {
         }
         let fb = type_bits(from, self.cr.ptr);
         let tb = type_bits(to, self.cr.ptr);
-        // A zero extension of a value whose register holds nothing above its bits (a byte load's, say)
-        // gives it another type.
-        if op == O_ZEXT && self.cr.va[self.cr.vx(t.a) as usize].clean && !self.cr.narrow(t.a) {
+        // A zero extension of a value whose register holds nothing above its bits (a byte load's, or one
+        // zero-extended earlier in this block) gives it another type.
+        let ax = self.cr.vx(t.a) as usize;
+        let rx = self.cr.va[ax].reg;
+        let zclean = op == O_ZEXT && (fb == 8 || fb == 16 || fb == 32) && self.track_ok() && rx < 31 && self.tr.zbits[rx as usize] != 0 && self.tr.zbits[rx as usize] <= fb;
+        if op == O_ZEXT && (self.cr.va[ax].clean || zclean) && !self.cr.narrow(t.a) {
             let ra = self.reg(t.a);
             let _ = self.def_from(i, t.a, ra);
             self.cr.va.index_mut(i as usize).clean = true;
@@ -4548,6 +5205,11 @@ extend Gen {
                 self.emit(a::sxt(tb == 64, rd, ra, fb));
             } else if fb == 32 {
                 self.emit(a::mov_reg(false, rd, ra));
+            } else if rd != ra && self.cr.va[ax].reg as u32 == ra && !self.cr.arrived_ext(t.a, true) && !self.cr.narrow(
+                t.a,
+            ) {
+                self.emit(a::uxt(ra, ra, fb));
+                self.move_reg(to, rd, ra as u8);
             } else {
                 self.emit(a::uxt(rd, ra, fb));
             }
@@ -5770,7 +6432,11 @@ extend Gen {
             let addr = (x & 0x1F000000) == 0x0B000000 && (x >> 29 & 1) == 0;
             let csel = (x & 0x1FE00000) == 0x1A800000 && (x >> 29 & 1) == 0;
             let ldst = (x & 0x0A000000) == 0x08000000;
-            if !(movw || logi || logr || addi || addr || csel || ldst) {
+            let bfm = (x & 0x1F800000) == 0x13000000 || (x & 0x1F800000) == 0x13800000;
+            let dp12 = (x & 0x5FE00000) == 0x5AC00000 || (x & 0x5FE00000) == 0x1AC00000;
+            let dp3 = (x & 0x1F000000) == 0x1B000000;
+            let adr = (x & 0x1F000000) == 0x10000000;
+            if !(movw || logi || logr || addi || addr || csel || ldst || bfm || dp12 || dp3 || adr) {
                 return false;
             }
         }
@@ -5828,7 +6494,11 @@ extend Gen {
         if is_v(ty) {
             self.emit(a::fcsel(ty == T_F64, rd - V0, rb - V0, rc - V0, cc));
         } else {
-            self.emit(a::csel(true, 0, 0, rd, rb, rc, cc));
+            let bits = type_bits(ty, self.cr.ptr);
+            self.emit(a::csel(bits == 64, 0, 0, rd, rb, rc, cc));
+            if bits == 32 {
+                self.cr.va.index_mut(i as usize).clean = true;
+            }
         }
         return true;
     }
@@ -5876,6 +6546,9 @@ extend Gen {
                 (1u32, 1u32)
             };
             self.emit(a::csel(sf, op, o2, rd, rx, rm, cond));
+            if bits == 32 {
+                self.cr.va.index_mut(i as usize).clean = true;
+            }
             return true;
         }
         let mut kb: u64 = 0;
@@ -5897,6 +6570,9 @@ extend Gen {
         let rd = self.def_step(i) as u32;
         // `csinc rd, x, zr` gives 1 where the condition fails, `csinv rd, x, zr` all ones.
         self.emit(a::csel(sf, (k != 1) as u32, (k == 1) as u32, rd, rx, a::ZR, cond));
+        if bits == 32 {
+            self.cr.va.index_mut(i as usize).clean = true;
+        }
         return true;
     }
 
@@ -7311,6 +7987,441 @@ extend Gen {
         }
     }
 
+    // Whether single instruction `w` is a no-op under straight-line register tracker `tr`.
+    const fn is_redundant_op(tr: &RegTrack, w: u32) bool {
+        let rd = w & 31;
+        if rd < 31 {
+            let zb = tr.zbits[rd as usize];
+            let rn = w >> 5 & 31;
+            if rd == rn && ((w & 0xFFFFFC00) == 0x53001C00 && zb != 0 && zb <= 8 || (w & 0xFFFFFC00) == 0x53003C00 && zb != 0 && zb <= 16) {
+                return true;
+            }
+            let rm = w >> 16 & 31;
+            if (w & 0xFFE0FFE0) == 0xAA0003E0 && (rd == rm || rm < 31 && tr.regs_equal(rd as u8, rm as u8)) {
+                return true;
+            }
+            if (w & 0xFFE0FFE0) == 0x2A0003E0 && (rd == rm || rm < 31 && tr.regs_equal(rd as u8, rm as u8)) && zb != 0 && zb <= 32 {
+                return true;
+            }
+        }
+        // 128-bit vector self-move `mov vd.16b, vd.16b` (`orr vd.16b, vd.16b, vd.16b`).
+        if (w & 0xFFE0FC00) == 0x4EA01C00 {
+            let rn = w >> 5 & 31;
+            let rm = w >> 16 & 31;
+            if rd == rn && rd == rm {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    // Post-ISel per-block peephole pass over emitted `u32` arm64 words:
+    // (a) adjacent spill/reload pairing (`str`+`str` -> `stp`, `ldr`+`ldr` -> `ldp`, also across 1 pure GP ALU for stores),
+    // (b) load-after-store forwarding (`str`/`stp` -> `ldr` into `mov`/`uxtb`/`uxth` or elimination),
+    // (c) redundant `mov` / `uxtb` / `uxth` elimination and dead-`mov` overwrite elimination.
+    // Never crosses block starts, shrink-wrap `fat`, internal branch targets, branches/calls, relocations, or volatile ops.
+    // Compacts `self.code` and remaps every word-index table (`blk_at`, `fat`, `fix`, `epi`, `tails`, `rels`, `rows`,
+    // internal branches, and internal `adr`s).
+    fn peephole(self: &mut Self) {
+        let n = self.code.len();
+        if n < 2 || (self.cr.opf & lv::OP_ASM) != 0 {
+            return;
+        }
+        fill(&mut self.p_flags, n, 0u8);
+        fill(&mut self.p_remap, n + 1, 0u32);
+        self.p_out.truncate(0);
+        self.p_pin.truncate(0);
+        self.p_src.truncate(0);
+        self.p_ibr.truncate(0);
+        self.p_iadr.truncate(0);
+
+        for k in 0..self.cr.blk_at.len() {
+            let at = self.cr.blk_at[k];
+            if at != NONE && at as usize < n {
+                self.p_flags[at as usize] |= PF_TARGET;
+            }
+        }
+        if self.cr.fat != NONE && self.cr.fat as usize < n {
+            self.p_flags[self.cr.fat as usize] |= PF_TARGET;
+        }
+        for q in 0..self.cr.rels.len() {
+            let at = self.cr.rels[q].at as usize;
+            if at < n {
+                self.p_flags[at] |= PF_PIN;
+            }
+        }
+        for q in 0..self.cr.fix.len() {
+            let w = (self.cr.fix[q] >> 32) as usize;
+            if w < n {
+                self.p_flags[w] |= PF_PIN | PF_FIXUP;
+            }
+        }
+        for q in 0..self.cr.epi.len() {
+            let w = self.cr.epi[q] as usize;
+            if w < n {
+                self.p_flags[w] |= PF_PIN | PF_FIXUP;
+            }
+        }
+        for q in 0..self.cr.tails.len() {
+            let w = (self.cr.tails[q] >> 32) as usize;
+            if w < n {
+                self.p_flags[w] |= PF_PIN | PF_FIXUP;
+            }
+        }
+        for q in 0..self.vol_ranges.len() {
+            let r = self.vol_ranges[q];
+            let lo = (r >> 32) as usize;
+            let hi = (r & 0xFFFFFFFF) as usize;
+            let mut j = lo;
+            while j < hi && j < n {
+                self.p_flags[j] |= PF_PIN;
+                j += 1;
+            }
+        }
+        // Scan already-patched internal PC-relative branches and `adr` instructions so their targets
+        // act as segment barriers and their displacements are repatched accurately after compaction.
+        for i in 0..n {
+            let fl = self.p_flags[i];
+            if (fl & PF_FIXUP) != 0 {
+                continue;
+            }
+            let w = self.code[i];
+            if (w & 0xFC000000) == 0x14000000 && (fl & PF_PIN) == 0 {
+                let tgt = i as i64 + sext_bits(w & 0x3FFFFFF, 26) as i64;
+                self.p_flags[i] |= PF_PIN;
+                if tgt >= 0 && tgt < n as i64 {
+                    self.p_flags[tgt as usize] |= PF_TARGET;
+                }
+                self.p_ibr.push((i as u32, tgt));
+            } else if (w & 0xFF000010) == 0x54000000 || (w & 0x7E000000) == 0x34000000 {
+                let tgt = i as i64 + sext_bits(w >> 5 & 0x7FFFF, 19) as i64;
+                self.p_flags[i] |= PF_PIN;
+                if tgt >= 0 && tgt < n as i64 {
+                    self.p_flags[tgt as usize] |= PF_TARGET;
+                }
+                self.p_ibr.push((i as u32, tgt));
+            } else if (w & 0x7E000000) == 0x36000000 {
+                let tgt = i as i64 + sext_bits(w >> 5 & 0x3FFF, 14) as i64;
+                self.p_flags[i] |= PF_PIN;
+                if tgt >= 0 && tgt < n as i64 {
+                    self.p_flags[tgt as usize] |= PF_TARGET;
+                }
+                self.p_ibr.push((i as u32, tgt));
+            } else if (w & 0x9F000000) == 0x10000000 && (fl & PF_PIN) == 0 {
+                let imm21 = sext_bits((w >> 5 & 0x7FFFF) << 2 | w >> 29 & 3, 21);
+                let tgt = i as i64 + (imm21 >> 2) as i64;
+                let rem = imm21 & 3;
+                self.p_flags[i] |= PF_PIN;
+                if tgt >= 0 && tgt < n as i64 {
+                    self.p_flags[tgt as usize] |= PF_TARGET;
+                }
+                self.p_iadr.push((i as u32, tgt, rem));
+            } else if (w & 0x1C000000) == 0x14000000 {
+                self.p_flags[i] |= PF_PIN;
+            }
+        }
+
+        let mut tr = RegTrack { eq_mask: 0, k_mask: 0, zbits: [0; 32], eq_src: [0; 31], k_val: [0; 31] };
+        let mut seg_start: usize = 0;
+        let mut changed = false;
+
+        for i in 0..n {
+            let fl = self.p_flags[i];
+            let target = (fl & PF_TARGET) != 0;
+            let pinned = (fl & PF_PIN) != 0;
+            if target {
+                tr.reset();
+                seg_start = self.p_out.len();
+            }
+            let mut w = self.code[i];
+
+            if !pinned {
+                // (c1) Redundant self-move, already-equal move, or redundant `uxtb`/`uxth`.
+                if Gen::is_redundant_op(&tr, w) {
+                    self.p_remap[i] = self.p_out.len() as u32;
+                    changed = true;
+                    continue;
+                }
+
+                let (ld_ok, m2, load2, r2, rn2, off2) = decode_ldst(w);
+
+                // (b) Load-after-store forwarding from immediately preceding `str` or `stp`.
+                if ld_ok && load2 && self.p_out.len() > seg_start && self.p_pin[self.p_out.len() - 1] == 0 {
+                    let prev = self.p_out[self.p_out.len() - 1];
+                    let mut fwd_hit = false;
+                    let mut src_r: u32 = 0;
+                    let (p_ok, m1, load1, r1, rn1, off1) = decode_ldst(prev);
+                    if p_ok && !load1 && m1 == m2 && rn1 == rn2 && off1 == off2 {
+                        fwd_hit = true;
+                        src_r = r1;
+                    } else {
+                        let (sp_ok, sm, srt1, srt2, srn, soff) = decode_stp_signed(prev);
+                        if sp_ok && sm == m2 && srn == rn2 {
+                            let scale = 1i32 << a::msize(sm) as i32;
+                            if off2 == soff {
+                                fwd_hit = true;
+                                src_r = srt1;
+                            } else if off2 == soff + scale {
+                                fwd_hit = true;
+                                src_r = srt2;
+                            }
+                        }
+                    }
+                    if fwd_hit {
+                        let mut fw = NONE;
+                        if m2 == a::M_X && r2 < 31 {
+                            fw = if src_r == r2 {
+                                0u32
+                            } else {
+                                a::mov_reg(true, r2, src_r)
+                            };
+                        } else if m2 == a::M_W && r2 < 31 {
+                            if src_r == 31 {
+                                fw = a::mov_reg(false, r2, a::ZR);
+                            } else if src_r == r2 && tr.zbits[src_r as usize] != 0 && tr.zbits[src_r as usize] <= 32 {
+                                fw = 0u32;
+                            } else {
+                                fw = a::mov_reg(false, r2, src_r);
+                            }
+                        } else if m2 == a::M_H && r2 < 31 {
+                            if src_r == 31 {
+                                fw = a::mov_reg(false, r2, a::ZR);
+                            } else if tr.zbits[src_r as usize] != 0 && tr.zbits[src_r as usize] <= 16 {
+                                fw = if src_r == r2 {
+                                    0u32
+                                } else {
+                                    a::mov_reg(true, r2, src_r)
+                                };
+                            } else {
+                                fw = a::uxt(r2, src_r, 16);
+                            }
+                        } else if m2 == a::M_B && r2 < 31 {
+                            if src_r == 31 {
+                                fw = a::mov_reg(false, r2, a::ZR);
+                            } else if tr.zbits[src_r as usize] != 0 && tr.zbits[src_r as usize] <= 8 {
+                                fw = if src_r == r2 {
+                                    0u32
+                                } else {
+                                    a::mov_reg(true, r2, src_r)
+                                };
+                            } else {
+                                fw = a::uxt(r2, src_r, 8);
+                            }
+                        } else if m2 == a::M_VQ {
+                            fw = if src_r == r2 {
+                                0u32
+                            } else {
+                                a::vmov(true, r2, src_r)
+                            };
+                        } else if m2 == a::M_VD {
+                            fw = a::fmov(true, r2, src_r);
+                        } else if m2 == a::M_VS {
+                            fw = a::fmov(false, r2, src_r);
+                        }
+                        if fw == 0 {
+                            self.p_remap[i] = self.p_out.len() as u32;
+                            changed = true;
+                            continue;
+                        }
+                        if fw != NONE {
+                            w = fw;
+                            changed = true;
+                            if Gen::is_redundant_op(&tr, w) {
+                                self.p_remap[i] = self.p_out.len() as u32;
+                                continue;
+                            }
+                        }
+                    }
+                }
+
+                // (a) Adjacent spill/reload pairing (`str`+`str` -> `stp`, `ldr`+`ldr` -> `ldp`).
+                if ld_ok && w == self.code[i] && pairable_kind(m2) && self.p_out.len() > seg_start {
+                    let scale = 1i32 << a::msize(m2) as i32;
+                    let last = self.p_out.len() - 1;
+                    let mut paired = false;
+                    if self.p_pin[last] == 0 {
+                        let (p_ok, m1, load1, r1, rn1, off1) = decode_ldst(self.p_out[last]);
+                        if p_ok && m1 == m2 && load1 == load2 && rn1 == rn2 && (off2 == off1 + scale || off2 == off1 - scale) {
+                            let lo = ast::pick(off1 < off2, off1, off2);
+                            let load_ok = !load1 || r1 != r2 && (m1 >= a::M_VB || r1 != rn1 && r1 < 31 && r2 < 31);
+                            if load_ok && lo % scale == 0 && lo >= -64 * scale && lo <= 63 * scale {
+                                let (rt1, rt2) = if off1 < off2 {
+                                    (r1, r2)
+                                } else {
+                                    (r2, r1)
+                                };
+                                self.p_out[last] = a::ldstp(m1, load1, 2, rt1, rt2, rn1, lo);
+                                let mut u = self.p_src[last] as usize;
+                                while u <= i {
+                                    self.p_remap[u] = last as u32;
+                                    u += 1;
+                                }
+                                tr.step(w);
+                                changed = true;
+                                paired = true;
+                            }
+                        }
+                    }
+                    // Also pair two stores separated by a single pure GP ALU instruction that writes
+                    // neither the base nor the first store's GP source register.
+                    if !paired && !load2 && self.p_out.len() >= seg_start + 2 && self.p_pin[last] == 0 && self.p_pin[last - 1] == 0 {
+                        let mid = self.p_out[last];
+                        if is_pure_gp_alu(mid) {
+                            let (p_ok, m1, load1, r1, rn1, off1) = decode_ldst(self.p_out[last - 1]);
+                            let md = mid & 31;
+                            if p_ok && !load1 && m1 == m2 && rn1 == rn2 && md != rn1 && (m1 >= a::M_VB || md != r1) && (off2 == off1 + scale || off2 == off1 - scale) {
+                                let lo = ast::pick(off1 < off2, off1, off2);
+                                if lo % scale == 0 && lo >= -64 * scale && lo <= 63 * scale {
+                                    let (rt1, rt2) = if off1 < off2 {
+                                        (r1, r2)
+                                    } else {
+                                        (r2, r1)
+                                    };
+                                    let st1_src = self.p_src[last - 1];
+                                    self.p_out[last - 1] = mid;
+                                    self.p_out[last] = a::ldstp(m1, false, 2, rt1, rt2, rn1, lo);
+                                    self.p_src[last] = i as u32;
+                                    let mut u = st1_src as usize;
+                                    while u < i {
+                                        self.p_remap[u] = (last - 1) as u32;
+                                        u += 1;
+                                    }
+                                    self.p_remap[i] = last as u32;
+                                    changed = true;
+                                    paired = true;
+                                }
+                            }
+                        }
+                    }
+                    if paired {
+                        continue;
+                    }
+                }
+
+                // (c2) Dead `mov rB, rA` immediately overwritten by `w` without reading `rB`.
+                if self.p_out.len() > seg_start && self.p_pin[self.p_out.len() - 1] == 0 {
+                    let last = self.p_out.len() - 1;
+                    let prev = self.p_out[last];
+                    if (prev & 0x7FE0FFE0) == 0x2A0003E0 {
+                        let rb = prev & 31;
+                        if rb < 31 && overwrites_without_reading(w, rb) {
+                            self.p_out[last] = w;
+                            let mut u = self.p_src[last] as usize;
+                            while u <= i {
+                                self.p_remap[u] = last as u32;
+                                u += 1;
+                            }
+                            tr.step(w);
+                            changed = true;
+                            continue;
+                        }
+                    }
+                }
+            }
+
+            self.p_remap[i] = self.p_out.len() as u32;
+            self.p_out.push(w);
+            self.p_pin.push(ast::pick(pinned, 1u8, 0u8));
+            self.p_src.push(i as u32);
+            if (w & 0x1C000000) == 0x14000000 {
+                tr.reset();
+                seg_start = self.p_out.len();
+            } else {
+                tr.step(w);
+            }
+        }
+
+        if !changed {
+            return;
+        }
+        let new_n = self.p_out.len();
+        self.p_remap[n] = new_n as u32;
+
+        if new_n != n {
+            for k in 0..self.cr.blk_at.len() {
+                let at = self.cr.blk_at[k];
+                if at != NONE && at as usize <= n {
+                    self.cr.blk_at[k] = self.p_remap[at as usize];
+                }
+            }
+            if self.cr.fat != NONE && self.cr.fat as usize <= n {
+                self.cr.fat = self.p_remap[self.cr.fat as usize];
+            }
+            for q in 0..self.cr.fix.len() {
+                let f = self.cr.fix[q];
+                let ow = (f >> 32) as usize;
+                if ow <= n {
+                    self.cr.fix[q] = self.p_remap[ow] as u64 << 32 | f & 0xFFFFFFFF;
+                }
+            }
+            for q in 0..self.cr.epi.len() {
+                let ow = self.cr.epi[q] as usize;
+                if ow <= n {
+                    self.cr.epi[q] = self.p_remap[ow];
+                }
+            }
+            for q in 0..self.cr.tails.len() {
+                let t = self.cr.tails[q];
+                let ow = (t >> 32) as usize;
+                if ow <= n {
+                    self.cr.tails[q] = self.p_remap[ow] as u64 << 32 | t & 0xFFFFFFFF;
+                }
+            }
+            for q in 0..self.cr.rels.len() {
+                let ow = self.cr.rels[q].at as usize;
+                if ow <= n {
+                    self.cr.rels.index_mut(q).at = self.p_remap[ow];
+                }
+            }
+            let mut nr: usize = 0;
+            for q in 0..self.cr.rows.len() {
+                let r = self.cr.rows[q];
+                let ow = (r >> 32) as usize;
+                let loc = (r & 0xFFFFFFFF) as u32;
+                let nw = if ow <= n {
+                    self.p_remap[ow] as u64
+                } else {
+                    new_n as u64
+                };
+                if nr != 0 && (self.cr.rows[nr - 1] & 0xFFFFFFFF) as u32 == loc {
+                    continue;
+                }
+                if nr != 0 && self.cr.rows[nr - 1] >> 32 == nw {
+                    self.cr.rows[nr - 1] = nw << 32 | loc as u64;
+                    continue;
+                }
+                self.cr.rows[nr] = nw << 32 | loc as u64;
+                nr += 1;
+            }
+            self.cr.rows.truncate(nr);
+            for q in 0..self.p_ibr.len() {
+                let (ow, ot) = self.p_ibr[q];
+                let nw = self.p_remap[ow as usize] as usize;
+                let nt = if ot >= 0 && ot <= n as i64 {
+                    self.p_remap[ot as usize] as i64
+                } else {
+                    nw as i64 + (ot - ow as i64)
+                };
+                let off = ((nt - nw as i64) * 4) as i32;
+                self.p_out[nw] = a::repatch(self.p_out[nw], off);
+            }
+            for q in 0..self.p_iadr.len() {
+                let (ow, ot, rem) = self.p_iadr[q];
+                let nw = self.p_remap[ow as usize] as usize;
+                let nt = if ot >= 0 && ot <= n as i64 {
+                    self.p_remap[ot as usize] as i64
+                } else {
+                    nw as i64 + (ot - ow as i64)
+                };
+                let off = ((nt - nw as i64) * 4 + rem as i64) as i32;
+                self.p_out[nw] = a::adr(false, self.p_out[nw] & 31, off);
+            }
+        }
+
+        let old = replace(&mut self.code, replace(&mut self.p_out, Vector::<u32>::new()));
+        self.p_out = old;
+    }
+
     fn finish(self: &mut Self, s: u32) bool {
         // A last branch to the epilogue falls through instead, and so does the one before it when the
         // block between held only that branch: one step per branch.
@@ -7325,9 +8436,11 @@ extend Gen {
             local = local + self.cr.max_align - 1 & ~(self.cr.max_align - 1);
         }
         let mut pro = Vector::<u32>::new();
+        let sw = self.cr.shrink;
+        let csr_sw = sw && self.warm_sp;
         // A leaf body keeps its return address in x30: no frame record, and its frame from sp. The
         // compact unwind encoding's frameless form holds frames up to 65520 bytes.
-        let leaf = !self.pm && self.frameless && local <= 32768 && self.cr.canary < 0 && !self.calls_before(
+        let leaf = !self.pm && !csr_sw && self.frameless && local <= 32768 && self.cr.canary < 0 && !self.calls_before(
             self.code.len() as u32,
         );
         // The callee-saved registers in the pairs compact unwind names (x19/x20 to x27/x28, d8/d9 to
@@ -7408,17 +8521,63 @@ extend Gen {
         }
         // Shrink-wrapped (`shrink`), the prologue runs on each edge into the framed code (its words before the
         // warm code's end, `ra`), the epilogue but its `ret` on each edge out; a return from the warm code is a
-        // `ret` alone.
-        let sw = self.cr.shrink;
+        // `ret` alone. Under CSR-only shrink-wrap (`csr_sw`), entry allocates `total = local + top` on `sp`,
+        // warm returns deallocate `total` and `ret`, and `after` edges save/restore CSRs + x29/x30 in place.
+        let total = local + top;
+        let mut pro_warm = Vector::<u32>::new();
+        let mut epi_warm = Vector::<u32>::new();
+        let mut pro_csr = Vector::<u32>::new();
+        if csr_sw {
+            let mut wleft = total;
+            while wleft >= 4096 {
+                pro_warm.push(a::sub_imm(true, a::SP, a::SP, 4095));
+                pro_warm.push(a::sub_imm(true, a::SP, a::SP, 1));
+                pro_warm.push(a::ldst_uimm(a::M_X, false, a::ZR, a::SP, 0));
+                wleft -= 4096;
+            }
+            if wleft != 0 {
+                pro_warm.push(a::sub_imm(true, a::SP, a::SP, wleft));
+            }
+            if total >= 4096 {
+                epi_warm.push(a::addsub_imm(true, 0, false, a::SP, a::SP, total >> 12, true));
+            }
+            if (total & 0xFFF) != 0 {
+                epi_warm.push(a::add_imm(true, a::SP, a::SP, total & 0xFFF));
+            }
+            epi_warm.push(a::RET);
+            let (base, boff) = if local + csr_bytes <= 504 {
+                (a::SP, local)
+            } else {
+                if local >= 4096 {
+                    pro_csr.push(a::addsub_imm(true, 0, false, a::IP0, a::SP, local >> 12, true));
+                    if (local & 0xFFF) != 0 {
+                        pro_csr.push(a::add_imm(true, a::IP0, a::IP0, local & 0xFFF));
+                    }
+                } else {
+                    pro_csr.push(a::add_imm(true, a::IP0, a::SP, local));
+                }
+                (a::IP0, 0u32)
+            };
+            let mut j2 = np;
+            while j2 > 0 {
+                j2 -= 1;
+                let (m, r) = pair_at(&xs, &vs, j2);
+                pro_csr.push(a::ldstp(m, false, 2, r + 1, r, base, (boff + csr_bytes - 16 * (j2 + 1)) as i32));
+            }
+            pro_csr.push(a::ldstp(a::M_X, false, 2, a::FP, a::LR, base, (boff + csr_bytes) as i32));
+            pro_csr.push(a::add_imm(true, a::FP, base, boff + csr_bytes));
+        }
         let ra = if sw {
             self.cr.rare_at(self.code.len() as u32)
         } else {
             0u32
         };
-        let pl = if sw {
-            0u32
-        } else {
+        let pl = if !sw {
             pro.len() as u32
+        } else if csr_sw {
+            pro_warm.len() as u32
+        } else {
+            0u32
         };
         let body_n = self.code.len() as u32;
         // DIT back to its value at the entry: off unless it was on.
@@ -7539,13 +8698,16 @@ extend Gen {
                 continue;
             }
             if sw && w < ra && to >= ra {
-                // From the warm code into the framed code: through the prologue, or to a `ret` for the
-                // epilogue.
+                // From the warm code into the framed code: through the prologue, or to a warm epilogue/ret.
                 let base = body_n + elen;
                 to = if to >= body_n {
                     if wret == NONE {
                         wret = base + stubs.len() as u32;
-                        stubs.push(a::RET);
+                        if csr_sw {
+                            stubs.extend_copy(&epi_warm);
+                        } else {
+                            stubs.push(a::RET);
+                        }
                     }
                     wret
                 } else {
@@ -7553,7 +8715,11 @@ extend Gen {
                         Some(x) => *x,
                         None => {
                             let at = base + stubs.len() as u32;
-                            stubs.extend_copy(&pro);
+                            if csr_sw {
+                                stubs.extend_copy(&pro_csr);
+                            } else {
+                                stubs.extend_copy(&pro);
+                            }
                             let bw = base + stubs.len() as u32;
                             stubs.push(a::b(((to as i64 - bw as i64) * 4) as i32));
                             enter.insert(to, at);
@@ -7569,14 +8735,23 @@ extend Gen {
                 }
                 to = fret;
             } else if sw && w >= ra && to < ra {
-                // From the framed code into the warm code: through the epilogue but its `ret`.
+                // From the framed code into the warm code: through the epilogue but its `ret` (or CSR/FP
+                // restore in place under `csr_sw`).
                 let base = body_n + elen;
                 to = (switch leave.get(&to) {
                     Some(x) => *x,
                     None => {
                         let at = base + stubs.len() as u32;
-                        for e in 0..epi.len() - 1 {
-                            stubs.push(epi[e]);
+                        if csr_sw {
+                            for j2 in 0..np {
+                                let (m, r) = pair_at(&xs, &vs, j2);
+                                stubs.push(a::ldstp(m, true, 2, r + 1, r, a::FP, -(16 * (j2 + 1) as i32)));
+                            }
+                            stubs.push(a::ldstp(a::M_X, true, 2, a::FP, a::LR, a::FP, 0));
+                        } else {
+                            for e in 0..epi.len() - 1 {
+                                stubs.push(epi[e]);
+                            }
                         }
                         let bw = base + stubs.len() as u32;
                         stubs.push(a::b(((to as i64 - bw as i64) * 4) as i32));
@@ -7594,11 +8769,19 @@ extend Gen {
         }
         for q in 0..self.cr.epi.len() {
             let w = self.cr.epi[q];
-            self.code[w as usize] = if lone || sw && w < ra {
-                a::RET
+            if csr_sw && w < ra {
+                if wret == NONE {
+                    wret = body_n + elen + stubs.len() as u32;
+                    stubs.extend_copy(&epi_warm);
+                }
+                self.code[w as usize] = a::repatch(self.code[w as usize], ((wret as i64 - w as i64) * 4) as i32);
             } else {
-                a::repatch(self.code[w as usize], ((body_n - w) * 4) as i32)
-            };
+                self.code[w as usize] = if lone || sw && w < ra {
+                    a::RET
+                } else {
+                    a::repatch(self.code[w as usize], ((body_n - w) * 4) as i32)
+                };
+            }
         }
         // Each sibling call: the epilogue but its `ret`, then the branch to the callee (`b`, or `br x16`).
         // With no epilogue but the `ret` (or from shrink-wrapped warm code, which has no frame), the branch is
@@ -7629,7 +8812,14 @@ extend Gen {
             let w = (self.cr.tails[q] >> 32) as u32;
             let os = self.cr.tails[q] as u32;
             let mut at = w;
-            if epi.len() > 1 && !(sw && w < ra) {
+            if csr_sw && w < ra {
+                at = self.code.len() as u32 + elen + stubs.len() as u32;
+                self.code[w as usize] = a::repatch(self.code[w as usize], ((at - w) * 4) as i32);
+                for k in 0..epi_warm.len() - 1 {
+                    stubs.push(epi_warm[k]);
+                }
+                at += epi_warm.len() as u32 - 1;
+            } else if epi.len() > 1 && !(sw && w < ra) {
                 at = self.code.len() as u32 + elen + stubs.len() as u32;
                 self.code[w as usize] = a::repatch(self.code[w as usize], ((at - w) * 4) as i32);
                 for k in 0..epi.len() - 1 {
@@ -7673,6 +8863,8 @@ extend Gen {
         let at = o.define(k2, sec, 2, size, fl);
         if !sw {
             o.put_words(sec, &pro);
+        } else if csr_sw {
+            o.put_words(sec, &pro_warm);
         }
         o.put_words(sec, &self.code);
         if used {
@@ -7696,11 +8888,26 @@ extend Gen {
             );
         }
         if sw && self.elf {
-            shrink_rules(o, k2, size, ra, &xs, &vs);
+            shrink_rules(o, k2, size, pl, ra, ast::pick(csr_sw, total, 0u32), &xs, &vs);
         } else if sw {
-            // The warm code: no frame, the return address in x30. The rest: the frame record.
-            o.frames.push(ob::OFrame { sym: k2, size: ra * 4, cfi_at: 0, cfi_len: 0, compact: 0x02000000, off: 0 });
-            o.frames.push(ob::OFrame { sym: k2, size: size - ra * 4, cfi_at: 0, cfi_len: 0, compact: enc, off: ra * 4 });
+            // The warm code: frameless (no frame, or `total`-byte stack frame under `csr_sw`), RA in x30.
+            // The rest: the frame record at x29 with callee-saved pairs.
+            let warm_enc = if csr_sw {
+                0x02000000u32 | total / 16 << 12
+            } else {
+                0x02000000u32
+            };
+            o.frames.push(ob::OFrame { sym: k2, size: (pl + ra) * 4, cfi_at: 0, cfi_len: 0, compact: warm_enc, off: 0 });
+            o.frames.push(
+                ob::OFrame {
+                    sym: k2,
+                    size: size - (pl + ra) * 4,
+                    cfi_at: 0,
+                    cfi_len: 0,
+                    compact: enc,
+                    off: (pl + ra) * 4,
+                },
+            );
         } else if self.elf && leaf {
             leaf_rules(o, k2, size, &xs, &vs, pl, local);
         } else if self.elf {
@@ -7915,10 +9122,21 @@ fn pair_rules(o: &mut ob::Obj, xs: &Vector<u32>, vs: &Vector<u32>) {
 }
 
 // The unwind rules of shrink-wrapped function `sym` (`size` bytes) for `.eh_frame`: the common entry's
-// (no frame, the return address in x30) to its framed code's first word `ra`; from there the frame record (CFA
-// = x29 + 16, x29 and x30 saved below it) and the callee-saved pairs below it (`pair_rules`).
-fn shrink_rules(o: &mut ob::Obj, sym: u32, size: u32, ra: u32, xs: &Vector<u32>, vs: &Vector<u32>) {
+// (no frame, or `sp + total` after the `pl`-word warm stack allocation under CSR-only shrink-wrap, with
+// RA in x30) to its framed code's first word `pl + ra`; from there the frame record (CFA = x29 + 16, x29
+// and x30 saved below it) and the callee-saved pairs below it (`pair_rules`).
+fn shrink_rules(o: &mut ob::Obj, sym: u32, size: u32, pl: u32, ra: u32, total: u32, xs: &Vector<u32>, vs: &Vector<u32>) {
     let c0 = o.cfi.len() as u32;
+    if pl != 0 {
+        if pl < 64 {
+            o.cfi.push((0x40 | pl) as u8);
+        } else {
+            o.cfi.push(0x04);
+            ob::w32(&mut o.cfi, pl);
+        }
+        o.cfi.push(0x0E);
+        ob::uleb(&mut o.cfi, total);
+    }
     if ra < 64 {
         o.cfi.push((0x40 | ra) as u8);
     } else {
@@ -9399,7 +10617,9 @@ extend Gen {
     // A portable vector operation (`O_VOP`), kept by `keeps_vop` for NEON/SVE emission.
     fn vop(self: &mut Self, i: u32, t: Inst) bool {
         if self.cr.lv.pfold[i as usize] {
-            return true; // the sum of a lane mask's bits its masked accesses read (`lv::FOLD_PRED`)
+            // The sum of a lane mask's bits its masked accesses read (`lv::FOLD_PRED`), or the `or` of the
+            // lanes each equality with 0 tests (`lv::FOLD_ANY_BITS`, `compare`).
+            return true;
         }
         let mut ops: [Value; 4] = [VNONE, VNONE, VNONE, VNONE];
         let mut tys: [u8; 4] = [T_NONE, T_NONE, T_NONE, T_NONE];

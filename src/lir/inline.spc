@@ -335,13 +335,129 @@ const fn floats(b: &Body) bool {
 
 /// Whether body `b` fits budget `bu`.
 pub(package) const fn small(b: &Body, bu: Budget) bool {
+    let ni = b.insts.len() as u32;
+    if ni > bu.all {
+        return false;
+    }
+    if ni <= bu.warm {
+        return true;
+    }
+    if ni <= bu.warm + bu.warm / 2 {
+        return warm_count(b, bu.warm) <= bu.warm;
+    }
     let mut warm: u32 = 0;
     for k in 0..b.blocks.len() {
         if (b.blocks[k].flags & BLOCK_RARE) == 0 {
             warm += b.blocks[k].len;
         }
     }
-    return warm <= bu.warm && b.insts.len() as u32 <= bu.all;
+    return warm <= bu.warm;
+}
+
+// Warm non-constant, non-`ret` operation count of a compact leaf body `b`: constants (`O_ICONST`,
+// `O_FCONST`, `O_SYMADDR`, `O_SLOTADDR`) fold into immediates or cold messages and `O_RET` becomes
+// a branch to the continuation once inlined.
+const fn warm_ops(b: &Body) u32 {
+    let mut ops: u32 = 0;
+    for k in 0..b.blocks.len() {
+        let bk = b.blocks[k];
+        if (bk.flags & BLOCK_RARE) != 0 {
+            continue;
+        }
+        for i in bk.start..bk.start + bk.len {
+            let op = b.insts[i as usize].op;
+            ops += (op != O_ICONST && op != O_FCONST && op != O_SYMADDR && op != O_SLOTADDR && op != O_RET) as u32;
+        }
+    }
+    return ops;
+}
+
+// Whether `b` makes no call (`O_CALL`, `O_CALLIND`) in any non-`BLOCK_RARE` block: inlining a
+// warm-leaf callee into a loop removes a call boundary and its caller-saved register clobbers.
+const fn warm_leaf(b: &Body) bool {
+    let nb = b.blocks.len();
+    if nb == 0 || (b.blocks[0].flags & BLOCK_RARE) != 0 {
+        return false;
+    }
+    for k in 0..nb {
+        let bk = b.blocks[k];
+        if (bk.flags & BLOCK_RARE) != 0 {
+            continue;
+        }
+        for i in bk.start..bk.start + bk.len {
+            let op = b.insts[i as usize].op;
+            if op == O_CALL || op == O_CALLIND {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+// Warm instruction count of `b`, ignoring blocks only reachable through `BLOCK_RARE` blocks (a body
+// snapshotted before the final `estimate` pass can leave blocks dominated by an unlikely branch unmarked).
+// Skips the walk when the plain count already fits `limit` or when `b` has no `BLOCK_RARE` block.
+const fn warm_count(b: &Body, limit: u32) u32 {
+    let nb = b.blocks.len();
+    let mut has_rare = false;
+    let mut naive: u32 = 0;
+    for k in 0..nb {
+        if (b.blocks[k].flags & BLOCK_RARE) != 0 {
+            has_rare = true;
+        } else {
+            naive += b.blocks[k].len;
+        }
+    }
+    if naive <= limit || !has_rare || nb == 0 || nb > 256 || (b.blocks[0].flags & BLOCK_RARE) != 0 {
+        return naive;
+    }
+    let mut seen: [bool; 256] = [false; 256];
+    let mut stk: [u32; 256] = [0; 256];
+    seen[0] = true;
+    stk[0] = 0;
+    let mut sp: usize = 1;
+    let mut warm: u32 = 0;
+    for _ in 0..nb {
+        if sp == 0 {
+            break;
+        }
+        sp -= 1;
+        let k = stk[sp];
+        let bk = b.blocks[k as usize];
+        warm += bk.len;
+        let end = b.insts[(bk.start + bk.len - 1) as usize];
+        if end.op == O_JMP {
+            let s = b.edge_target(end.a);
+            if s < nb as u32 && !seen[s as usize] && (b.blocks[s as usize].flags & BLOCK_RARE) == 0 {
+                seen[s as usize] = true;
+                stk[sp] = s;
+                sp += 1;
+            }
+        } else if end.op == O_BR {
+            let s0 = b.edge_target(end.b);
+            if s0 < nb as u32 && !seen[s0 as usize] && (b.blocks[s0 as usize].flags & BLOCK_RARE) == 0 {
+                seen[s0 as usize] = true;
+                stk[sp] = s0;
+                sp += 1;
+            }
+            let s1 = b.edge_target(end.c);
+            if s1 < nb as u32 && !seen[s1 as usize] && (b.blocks[s1 as usize].flags & BLOCK_RARE) == 0 {
+                seen[s1 as usize] = true;
+                stk[sp] = s1;
+                sp += 1;
+            }
+        } else if end.op == O_SWITCH {
+            for q in 0..end.aux as u32 + 1 {
+                let s = b.edge_target(b.switch_edge(end, q));
+                if s < nb as u32 && !seen[s as usize] && (b.blocks[s as usize].flags & BLOCK_RARE) == 0 {
+                    seen[s as usize] = true;
+                    stk[sp] = s;
+                    sp += 1;
+                }
+            }
+        }
+    }
+    return warm;
 }
 
 /// Whether body `b`'s warm path is within SHRINK's but for its constants and addresses (a rare path's
@@ -510,6 +626,15 @@ pub(package) struct Inliner {
     work: Vector<u32>,
     der: Vector<u32>,
     us: Vector<Value>,
+    in_loop: Vector<bool>, // per caller block, whether it lies inside a warm loop (`mark_loops`)
+    scc_idx: Vector<u32>,
+    scc_low: Vector<u32>,
+    scc_on: Vector<bool>,
+    scc_stk: Vector<u32>,
+    dfs_blk: Vector<u32>,
+    dfs_ei: Vector<u32>,
+    succ_at: Vector<u32>,
+    succ_to: Vector<u32>,
     /// Per caller instruction, whether `run` may inline its call; empty: every call.
     pub(package) only: Vector<bool>,
     /// When true (`--opt-report`), `plan` records each call site's decision in `events`.
@@ -551,10 +676,12 @@ extend Inliner {
         level: &Vector<u32>,
         unit: &Vector<u32>,
         ci: u32,
+        ci_sole: bool,
+        known_acyclic: bool,
         bu: Budget,
         c: &mut Body,
     ) bool {
-        if !self.plan(pk, rd, level, unit, ci, bu, c) {
+        if !self.plan(pk, rd, level, unit, ci, ci_sole, known_acyclic, bu, c) {
             return false;
         }
         for q in 0..self.sites.len() {
@@ -577,6 +704,105 @@ extend Inliner {
         return true;
     }
 
+    // Mark every warm block of `c` reachable from block 0 that lies on a warm cycle (a self-loop or an
+    // SCC of size >= 2 in the subgraph of non-`BLOCK_RARE` blocks), in O(V + E) via iterative Tarjan.
+    fn mark_loops(self: &mut Self, c: &Body) {
+        let nb = c.blocks.len();
+        fill(&mut self.in_loop, nb, false);
+        if nb == 0 || (c.blocks[0].flags & BLOCK_RARE) != 0 {
+            return;
+        }
+        self.succ_at.truncate(0);
+        self.succ_to.truncate(0);
+        self.succ_at.push(0);
+        let mut has_back = false;
+        for k in 0..nb {
+            let bk = c.blocks[k];
+            if (bk.flags & BLOCK_RARE) == 0 {
+                let end = c.insts[(bk.start + bk.len - 1) as usize];
+                c.succ_edges(end, &mut self.edges);
+                for q in 0..self.edges.len() {
+                    let s = c.edge_target(self.edges[q]);
+                    if s < nb as u32 && (c.blocks[s as usize].flags & BLOCK_RARE) == 0 {
+                        self.succ_to.push(s);
+                        if s <= k as u32 {
+                            has_back = true;
+                        }
+                    }
+                }
+            }
+            self.succ_at.push(self.succ_to.len() as u32);
+        }
+        if !has_back {
+            return;
+        }
+        fill(&mut self.scc_idx, nb, NONE);
+        fill(&mut self.scc_low, nb, 0u32);
+        fill(&mut self.scc_on, nb, false);
+        self.scc_stk.truncate(0);
+        self.dfs_blk.truncate(0);
+        self.dfs_ei.truncate(0);
+        self.scc_idx[0] = 0;
+        self.scc_low[0] = 0;
+        let mut next_idx: u32 = 1;
+        self.scc_stk.push(0);
+        self.scc_on[0] = true;
+        self.dfs_blk.push(0);
+        self.dfs_ei.push(self.succ_at[0]);
+        let bound = 2 * nb + self.succ_to.len() + 1;
+        for _ in 0..bound {
+            if self.dfs_blk.len() == 0 {
+                break;
+            }
+            let top = self.dfs_blk.len() - 1;
+            let v = self.dfs_blk[top];
+            let ei = self.dfs_ei[top];
+            if ei < self.succ_at[v as usize + 1] {
+                self.dfs_ei[top] = ei + 1;
+                let w = self.succ_to[ei as usize];
+                if w == v {
+                    self.in_loop[v as usize] = true;
+                }
+                if self.scc_idx[w as usize] == NONE {
+                    self.scc_idx[w as usize] = next_idx;
+                    self.scc_low[w as usize] = next_idx;
+                    next_idx += 1;
+                    self.scc_stk.push(w);
+                    self.scc_on[w as usize] = true;
+                    self.dfs_blk.push(w);
+                    self.dfs_ei.push(self.succ_at[w as usize]);
+                } else if self.scc_on[w as usize] && self.scc_idx[w as usize] < self.scc_low[v as usize] {
+                    self.scc_low[v as usize] = self.scc_idx[w as usize];
+                }
+            } else {
+                let _ = self.dfs_blk.pop();
+                let _ = self.dfs_ei.pop();
+                if self.dfs_blk.len() != 0 {
+                    let p = self.dfs_blk[self.dfs_blk.len() - 1];
+                    if self.scc_low[v as usize] < self.scc_low[p as usize] {
+                        self.scc_low[p as usize] = self.scc_low[v as usize];
+                    }
+                }
+                if self.scc_low[v as usize] == self.scc_idx[v as usize] {
+                    let top_s = self.scc_stk[self.scc_stk.len() - 1];
+                    if top_s == v {
+                        let _ = self.scc_stk.pop();
+                        self.scc_on[v as usize] = false;
+                    } else {
+                        for _ in 0..nb {
+                            let w = self.scc_stk.pop().unwrap();
+                            self.scc_on[w as usize] = false;
+                            self.in_loop[w as usize] = true;
+                            if w == v {
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     // The sites, and the numbering of the new body: per caller block its first part, a call's part ending
     // in a jump to the copy, the copy's blocks, then the continuation that holds the rest.
     fn plan(
@@ -586,11 +812,18 @@ extend Inliner {
         level: &Vector<u32>,
         unit: &Vector<u32>,
         ci: u32,
+        ci_sole: bool,
+        known_acyclic: bool,
         bu: Budget,
         c: &Body,
     ) bool {
         self.sites.truncate(0);
         let mut size = c.insts.len() as u32;
+        let c_small = small(c, bu);
+        let c_fwd = c_small && forwarder(c);
+        // Compute warm loop membership lazily: skipped completely when `Opt::cfg` already proved the
+        // body acyclic, or when no eligible `IL_OK` call site exists in `c`.
+        let mut loops_done = false;
         let mut nb: u32 = 0;
         let mut ni: u32 = 0;
         let mut np = c.params.len() as u32;
@@ -647,6 +880,14 @@ extend Inliner {
                     ni += 1;
                     continue;
                 }
+                if !loops_done {
+                    if !known_acyclic && bu.all >= SPEED.all {
+                        self.mark_loops(c);
+                    } else {
+                        fill(&mut self.in_loop, c.blocks.len(), false);
+                    }
+                    loops_done = true;
+                }
                 let e = rd.body(callee);
                 let f = rd.facts(callee);
                 // A callee no bigger than its call (a field read, a checked index whose failure path is
@@ -656,20 +897,52 @@ extend Inliner {
                 // An `@always_inline` callee passes the size, cold and rare-path gates (the Core IR's
                 // inliner, which a native build skips, did as much: `ir::inline::always_native`).
                 let always = pk.syms[c.syms[t.a as usize] as usize].always;
-                // The only reference to a callee its unit alone names (`IL_SOLE`) that reads or writes an
-                // aggregate through a slot of the caller (`slot_params`: one passed by value, a result): the
-                // copy replaces the callee and the slot's promotion removes the aggregate's copies, so it
-                // passes the size gate.
-                let sole = (f & IL_SOLE) != 0 && slot_params(e, c, t, &mut self.der, &mut self.us) != 0;
+                // The only reference to a callee internal to its unit or package (`IL_SOLE`): only at the original
+                // call site (`site_of == 0`, not a copy duplicated by inlining its wrapper); either it reads
+                // or writes an aggregate through a slot of the caller (`slot_params`: capped to avoid merging
+                // multi-thousand-instruction pipeline stages into giant quadratic callers), or at `-O2`/`-O3`
+                // on any warm call site up to `bu.all` insts (`size + e <= 1800`), or on a warm loop call site
+                // up to 600/800 insts (`size + e <= 3000`, net neutral on code size because the callee disappears).
+                let sole_loop = self.in_loop[k] && bu.all >= SPEED.all && !c_small && e.insts.len() as u32 <= ast::pick(
+                    bu.all >= FAST.all,
+                    800u32,
+                    600u32,
+                ) && size + e.insts.len() as u32 <= 3000;
+                let sole_gen = (!c_small || c_fwd || ci_sole) && e.insts.len() as u32 <= bu.all && size + e.insts.len() as u32 <= 1800;
+                let sole_slot = e.insts.len() as u32 <= bu.all * 2 && size + e.insts.len() as u32 <= 2500 && slot_params(
+                    e,
+                    c,
+                    t,
+                    &mut self.der,
+                    &mut self.us,
+                ) != 0 && (!c_small || c_fwd || ci_sole || e.insts.len() as u32 <= bu.all);
+                let sole = (f & IL_SOLE) != 0 && site_of(c, i, false) == 0 && (sole_slot || (bk.flags & BLOCK_RARE) == 0 && bu.all >= SPEED.all && (sole_gen || sole_loop));
                 // A `@cold` callee stays a call unless it is no bigger than one: its callers' code stays small.
                 let cold = pk.syms[c.syms[t.a as usize] as usize].cold && (f & IL_SHRINK) == 0 && !always;
                 // A call in a rare block (`BLOCK_RARE`) takes the callees no bigger than it: a copy there grows the
                 // code for a path that seldom runs (a caller's second round takes it once that path is the
-                // caller's warm one, `Run::warm_copies`).
-                let (cb, cf) = if (bk.flags & BLOCK_RARE) != 0 {
-                    (SHRINK, IL_SHRINK)
+                // caller's warm one, `Run::warm_copies`). On non-entry, non-loop blocks of larger callers
+                // (`size > 200`), step a `-O3` (`FAST`) site down to `SPEED` so large dispatch switches do not bloat
+                // with medium callees. Inside warm loops, give a bounded bonus to compact warm-leaf helpers, and
+                // at `-O3` allow compact warm-leaf helpers whose non-constant/non-ret ops fit `bu.warm`.
+                let (cb, cf, cap_large) = if (bk.flags & BLOCK_RARE) != 0 {
+                    (SHRINK, IL_SHRINK, false)
+                } else if k != 0 && !self.in_loop[k] && size > 200 && bu.warm > SPEED.warm {
+                    (SPEED, 0u8, true)
                 } else {
-                    (bu, IL_SMALL)
+                    (bu, IL_SMALL, false)
+                };
+                let lwarm = bu.warm + bu.warm / 3;
+                let lall = bu.warm + bu.warm / 2;
+                let leaf_ok = (bk.flags & BLOCK_RARE) == 0 && bu.all >= SPEED.all && e.insts.len() as u32 <= lall && warm_leaf(
+                    e,
+                ) && (self.in_loop[k] && warm_count(e, lwarm) <= lwarm || bu.warm >= FAST.warm && (k == 0 || size <= 700) && e.insts.len() as u32 <= 80 && warm_ops(
+                    e,
+                ) <= bu.warm);
+                let fits_base = if cap_large {
+                    (f & IL_SHRINK) != 0 || small(e, cb)
+                } else {
+                    (f & cf) != 0
                 };
                 // A float rewrite the caller allows and the callee does not would apply to the copy (of a
                 // callee that computes with floats). A constant-time callee's copy runs unchecked in a caller
@@ -677,7 +950,7 @@ extend Inliner {
                 // registers and instructions.
                 if (c.fmath & ~e.fmath) != 0 && (f & IL_FLOAT) != 0 || e.ct && !c.ct || !pk.cpu_of(e).within(
                     pk.cpu_of(c),
-                ) || !warm && (f & IL_FWD) == 0 && !always || cold || size + e.insts.len() as u32 > CALLER_MAX && !tiny || e.blocks[0].param_len as u32 != t.aux as u32 || (f & cf) == 0 && !always && !sole && !folds_small(
+                ) || !warm && (f & IL_FWD) == 0 && !always || cold || size + e.insts.len() as u32 > CALLER_MAX && !tiny || e.blocks[0].param_len as u32 != t.aux as u32 || !fits_base && !always && !sole && !leaf_ok && !folds_small(
                     e,
                     c,
                     t,
@@ -828,12 +1101,18 @@ extend Inliner {
                             flags: bk.flags,
                         },
                     );
+                    let cur_site = site_of(c, i, false);
                     let mut site = site_of(c, i, true);
-                    if site_of(c, i, false) == 0 && site != 0 && Inliner::exclusive(e) {
+                    if (cur_site == 0 || !Inliner::site_has_scope(c, cur_site)) && site != 0 && Inliner::exclusive(e) {
                         // A site of its own: the copy's instructions alone hold it (`Scope`).
                         o.lines.push(c.lines[site as usize]);
                         site = o.lines.len() as u32 - 1;
                         Inliner::scopes(e, s, site, o);
+                    }
+                    // When an inlined call executes unconditionally in the caller's entry block (no earlier
+                    // instruction in block 0 may trap or diverge), its parameter bool/range facts transfer.
+                    if k == 0 && Inliner::entry_reaches(c, i) {
+                        Inliner::merge_facts(c, e, &self.args, o);
                     }
                     self.copy(e, s, c.locs[i as usize], site, o);
                     // The continuation: the call's result as its parameter.
@@ -953,24 +1232,137 @@ extend Inliner {
         }
     }
 
-    // Whether callee `e` has an exclusive parameter (`REF_NOALIAS`).
-    const fn exclusive(e: &Body) bool {
-        for k in 0..e.refs.len() {
-            if (e.refs[k] & REF_NOALIAS) != 0 {
+    // Whether instruction `i` in entry block 0 of `c` is reached unconditionally on every call:
+    // no earlier instruction in block 0 may trap, call, or diverge.
+    const fn entry_reaches(c: &Body, i: u32) bool {
+        let b0 = c.blocks[0];
+        for j in b0.start..i {
+            let op = c.insts[j as usize].op;
+            if op == O_CALL || op == O_CALLIND || op == O_ASM || op == O_SYS || op == O_UNREACHABLE || op == O_SDIV || op == O_SREM || op == O_UDIV || op == O_UREM {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    // Transfer callee `e`'s `bools` and `ranges` for parameters passed directly from caller `c`'s entry
+    // parameters at an unconditional entry-block call site.
+    fn merge_facts(c: &Body, e: &Body, args: &Vector<Value>, o: &mut Body) {
+        if e.bools == 0 && e.ranges.len() == 0 {
+            return;
+        }
+        let c0 = c.blocks[0];
+        let na = args.len() as u32;
+        if e.bools != 0 {
+            for q in 0..na.min(64) {
+                if (e.bools >> q as u64 & 1) == 0 {
+                    continue;
+                }
+                let a = args[q as usize];
+                if (a & VPARAM) != 0 && (a & VFLAG) == 0 {
+                    let p = a & ~VPARAM;
+                    if p >= c0.param_start && p < c0.param_start + c0.param_len as u32 {
+                        let cp = p - c0.param_start;
+                        if cp < 64 {
+                            o.bools |= 1u64 << cp as u64;
+                        }
+                    }
+                }
+            }
+        }
+        for r in 0..e.ranges.len() / 3 {
+            let head = e.ranges[3 * r];
+            let q = (head >> 1) as u32;
+            if q >= na {
+                continue;
+            }
+            let a = args[q as usize];
+            if (a & VPARAM) == 0 || (a & VFLAG) != 0 {
+                continue;
+            }
+            let p = a & ~VPARAM;
+            if p < c0.param_start || p >= c0.param_start + c0.param_len as u32 {
+                continue;
+            }
+            let cp = (p - c0.param_start) as u64;
+            let sg = (head & 1) != 0;
+            let lo = e.ranges[3 * r + 1];
+            let hi = e.ranges[3 * r + 2];
+            let mut merged = false;
+            for x in 0..o.ranges.len() / 3 {
+                if o.ranges[3 * x] >> 1 == cp {
+                    if (o.ranges[3 * x] & 1) == (head & 1) {
+                        let ol = o.ranges[3 * x + 1];
+                        let oh = o.ranges[3 * x + 2];
+                        let nl = if sg {
+                            ast::pick(ol as i64 < lo as i64, lo, ol)
+                        } else {
+                            ast::pick(ol < lo, lo, ol)
+                        };
+                        let nh = if sg {
+                            ast::pick(hi as i64 < oh as i64, hi, oh)
+                        } else {
+                            ast::pick(hi < oh, hi, oh)
+                        };
+                        let ok = if sg {
+                            nl as i64 <= nh as i64
+                        } else {
+                            nl <= nh
+                        };
+                        if ok {
+                            o.ranges[3 * x + 1] = nl;
+                            o.ranges[3 * x + 2] = nh;
+                        }
+                    }
+                    merged = true;
+                    break;
+                }
+            }
+            if !merged {
+                o.ranges.push(cp << 1 | head & 1);
+                o.ranges.push(lo);
+                o.ranges.push(hi);
+            }
+        }
+    }
+
+    // Whether caller `c` already attaches any `Scope` to inlined site `site`.
+    const fn site_has_scope(c: &Body, site: u32) bool {
+        for x in 0..c.scopes.len() {
+            if c.scopes[x].site == site {
                 return true;
             }
         }
         return false;
     }
 
-    // The scopes of callee `e`'s exclusive parameters in its copy for site `s` at `lines` entry `site`:
-    // a reference's root is the copy's parameter; a view's (`REF_INNER`) are the copies of the loads of
-    // its element pointer, when the callee reads the parameter only as loads' address.
+    // Whether callee `e` has an exclusive reference or view parameter (`REF_NOALIAS`; plain by-value
+    // aggregate copies already arrive in private caller slots and need no inline scope).
+    const fn exclusive(e: &Body) bool {
+        let np = e.pool[e.sig as usize];
+        for k in 0..e.refs.len() {
+            let r = e.refs[k];
+            if (r & REF_NOALIAS) != 0 && ((r & REF_INNER) != 0 || k as u32 >= np || (e.pool[e.sig as usize + 3 + k] & AGG) == 0) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    // The scopes of callee `e`'s exclusive parameters and their `@owned` pointer fields in its copy for
+    // site `s` at `lines` entry `site`: a reference's root is the copy's parameter; a view's (`REF_INNER`)
+    // are the copies of the loads of its element pointer, when the callee reads the parameter only as
+    // loads' address; an `@owned` field's are its pointer loads when the parameter does not escape and
+    // the field is not overwritten in `e`.
     fn scopes(e: &Body, s: Site, site: u32, o: &mut Body) {
         let e0 = e.blocks[0];
+        let np = e.pool[e.sig as usize];
         for k in 0..e.refs.len() as u32 {
             let r = e.refs[k as usize];
             if (r & REF_NOALIAS) == 0 || k >= e0.param_len as u32 {
+                continue;
+            }
+            if (r & REF_INNER) == 0 && k < np && (e.pool[e.sig as usize + 3 + k as usize] & AGG) != 0 {
                 continue;
             }
             let p = VPARAM | e0.param_start + k;
@@ -985,6 +1377,69 @@ extend Inliner {
                 let t = e.insts[x as usize];
                 if t.op == O_LOAD && t.a == p && t.c == 0 && t.ty == T_PTR {
                     o.scopes.push(Scope { site: site, group: k, root: s.vbase + x });
+                }
+            }
+        }
+        if e.owned.len() == 0 {
+            return;
+        }
+        // Preserve `@owned` fields of exclusive non-view parameters when `e` uses the parameter only for
+        // loads/stores/ptradd/icmp (no escape) and never overwrites the `@owned` field.
+        let mut uses = Vector::<Value>::new();
+        for oi in 0..e.owned.len() as u32 {
+            let k = (e.owned[oi as usize] >> 32) as u32;
+            let off = e.owned[oi as usize] as u32;
+            if k >= e.refs.len() as u32 || k >= e0.param_len as u32 || (e.refs[k as usize] & (REF_NOALIAS | REF_INNER)) != REF_NOALIAS {
+                continue;
+            }
+            let p = VPARAM | e0.param_start + k;
+            let mut safe = true;
+            let mut blk = NONE;
+            let mut loads = Vector::<u32>::new();
+            for bk in 0..e.blocks.len() as u32 {
+                let b = e.blocks[bk as usize];
+                for x in b.start..b.start + b.len {
+                    let t = e.insts[x as usize];
+                    lv::uses_edges(e, t, &mut uses);
+                    for u in 0..uses.len() {
+                        if uses[u] != p {
+                            continue;
+                        }
+                        if t.op == O_LOAD && u == 0 {
+                            if t.ty == T_PTR && t.c == off {
+                                if blk == NONE {
+                                    blk = bk;
+                                } else if blk != bk {
+                                    safe = false;
+                                }
+                                loads.push(x);
+                            } else if (t.c as i32) as i64 < off as i64 + 8 && off as i64 < (t.c as i32) as i64 + type_bytes(
+                                t.ty,
+                                8,
+                            ) as i64 {
+                                safe = false;
+                            }
+                        } else if t.op == O_STORE && u == 0 && t.b != p {
+                            let n = type_bytes(e.type_of(t.b), 8) as i64;
+                            if (t.c as i32) as i64 < off as i64 + 8 && off as i64 < (t.c as i32) as i64 + n {
+                                safe = false;
+                            }
+                        } else if t.op != O_ICMP {
+                            safe = false;
+                        }
+                    }
+                    if !safe {
+                        break;
+                    }
+                }
+                if !safe {
+                    break;
+                }
+            }
+            if safe && loads.len() != 0 {
+                let grp = e0.param_len as u32 + oi;
+                for j in 0..loads.len() {
+                    o.scopes.push(Scope { site: site, group: grp, root: s.vbase + loads[j] });
                 }
             }
         }
