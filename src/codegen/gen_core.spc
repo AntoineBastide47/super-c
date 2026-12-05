@@ -52,6 +52,8 @@ pub(package) interface NativeGen {
     fn tmp(self: &mut Self, vreg: bool) u8;
     fn need(self: &mut Self, i: u32) u32;
     fn remat_inst(self: &Self, v: Value) bool;
+    fn gp_arg_x(self: &Self, k: u32) u8;
+    fn elide_jump_x(self: &mut Self, q: u32, k: u32);
     fn block_enter_x(self: &mut Self, k: u32);
     fn skip_inst_x(self: &mut Self, i: u32) bool;
     fn mov_imm_32_x(self: &mut Self, r: u8, v: u64);
@@ -529,8 +531,18 @@ pub(package) fn next_reg_core<G: RegGen + NativeGen>(
     ) && tyv != T_PTR && !fv || bits < 32 && !flag && !ext && !ret_narrow && !chain || bits > 64 && !vv || g.cr_ref().va[v as usize].home != H_NONE {
         return NOREG;
     }
-    let t = b.insts[v as usize + 1 + ext as usize + st as usize];
-    let w = v + 1;
+    let end = bk.start + bk.len;
+    let mut j0 = v + 1 + ext as u32 + st as u32;
+    if !ext && !st {
+        while j0 < end && g.cr_ref().zero_emit(j0) {
+            j0 += 1;
+        }
+    }
+    if j0 >= end {
+        return NOREG;
+    }
+    let t = b.insts[j0 as usize];
+    let w = j0;
     let keeps = t.op == O_ZEXT || t.op == O_SEXT || t.op == O_TRUNC || t.op == O_PTRTOINT || t.op == O_INTTOPTR || t.op == O_BITCAST || t.op == O_PTRADD && t.b == VNONE && t.c == 0;
     if !ext && !st && !chain && keeps && t.a == v && !fv && (is_int(t.ty) || t.ty == T_PTR) && type_bits(
         t.ty,
@@ -566,6 +578,14 @@ pub(package) fn next_reg_core<G: RegGen + NativeGen>(
         let li = g.lay_index(t);
         let cr = g.cr_ref();
         r = place::next_call_reg(cr, &cr.lays[li], t, v, fv, vv, v0);
+    } else if !fv && (t.op == O_MEMSET || t.op == O_MEMCPY) {
+        if t.a == v {
+            r = g.gp_arg_x(0);
+        } else if t.b == v {
+            r = g.gp_arg_x(1);
+        } else if t.c == v {
+            r = g.gp_arg_x(2);
+        }
     } else if t.op == O_JMP {
         let tg = b.edge_target(t.a);
         if g.cr_ref().lv.pos[tg as usize] != NONE && g.cr_ref().lv.pos[tg as usize] > g.cr_ref().pos {
@@ -577,6 +597,30 @@ pub(package) fn next_reg_core<G: RegGen + NativeGen>(
             }
         }
         return g.cr_ref().jump_reg(b, t, v);
+    } else if !ext && !st && !chain {
+        let lim = (j0 + 4).min(end);
+        for j in j0..lim {
+            let u = b.insts[j as usize];
+            if u.op == O_CALL && g.cr_ref().intrinsic(u.a).len() == 0 || u.op == O_CALLIND && u.a != v {
+                let li = g.lay_index(u);
+                let cr = g.cr_ref();
+                r = place::next_call_reg(cr, &cr.lays[li], u, v, fv, vv, v0);
+                break;
+            }
+            if !fv && (u.op == O_MEMSET || u.op == O_MEMCPY) {
+                if u.a == v {
+                    r = g.gp_arg_x(0);
+                } else if u.b == v {
+                    r = g.gp_arg_x(1);
+                } else if u.c == v {
+                    r = g.gp_arg_x(2);
+                }
+                break;
+            }
+            if is_terminator(u.op) || u.op == O_CALL || u.op == O_CALLIND || u.op == O_ASM || u.op == O_SYS || u.op == O_MEMSET || u.op == O_MEMCPY || u.op >= O_SDIV && u.op <= O_UREM || u.op >= O_SHL && u.op <= O_ASHR {
+                break;
+            }
+        }
     }
     let cr = g.cr_ref();
     if r == NOREG || ((cr.held | cr.lock | cr.fixed_busy | cr.tmps) & ~free & bit(r)) != 0 || (alloc_mask & bit(r)) == 0 {
@@ -993,6 +1037,7 @@ pub(package) fn block<G: RegGen + Mover + NativeGen>(g: &mut G, q: u32, n_arr: u
     }
     let b = g.cr_ref().b();
     let k = g.cr_ref().lv.order[q as usize];
+    g.elide_jump_x(q, k);
     let at = g.code_pos();
     {
         let cr = g.cr_mut();
@@ -1922,10 +1967,16 @@ pub(package) fn call_result<G: RegGen + NativeGen>(
         return;
     }
     if (rt & AGG) != 0 {
-        g.materialize(b.pool[(t.c + np) as usize], agg_tmp);
+        let rv = b.pool[(t.c + np) as usize];
+        let (base, off) = if (rv & (VPARAM | VFLAG)) == 0 && b.insts[rv as usize].op == O_SLOTADDR && g.cr_ref().salias[b.insts[rv as usize].a as usize] == NONE {
+            (g.sp_reg(), g.cr_ref().slot_off[b.insts[rv as usize].a as usize] as i64)
+        } else {
+            g.materialize(rv, agg_tmp);
+            (agg_tmp, 0i64)
+        };
         for q in 0..rl.n as u32 {
             let pa = g.cr_ref().lay.parts[(rl.p0 + q) as usize];
-            g.part_mem_x(false, pa, agg_tmp, pa.off);
+            g.part_mem_x(false, pa, base, off + pa.off as i64);
         }
         return;
     }

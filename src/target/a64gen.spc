@@ -805,6 +805,7 @@ pub(package) struct Gen {
     rparts: u64, // the registers of the result parts when stores move values into them (`rstore`), which `alloc` takes last
     paired: u32, // the last access the one before it took into an `ldp` or `stp` (NONE: none)
     landed: u32, // the code position the last branch `here` patched jumps to (NONE: none)
+    last_goto: u32, // code length right after `goto` emitted an unconditional `b(0)` (NONE: none)
     // The condition value whose flags the block's last test set (a bool's `tst`, `select_op` and
     // `cond_test`; a folded comparison, `folded_cmp`), NONE; the code index and word of the test's last
     // instruction, and the condition on its flags.
@@ -945,6 +946,7 @@ extend Gen {
             elf: elf,
             paired: NONE,
             landed: NONE,
+            last_goto: NONE,
             ec_save: (0, NONE, NONE),
             scr: XSCR,
             dit: -1,
@@ -1293,9 +1295,9 @@ extend Gen {
                 if is_v(t) {
                     w |= lv::WANT_V;
                 }
-                // A constant a loop keeps in a register is rebuilt elsewhere: no segment.
                 if x < ni && self.remat_inst(x as u32) {
-                    w |= lv::WANT_WHOLE;
+                    let op = b.insts[x].op;
+                    w |= ast::pick(op == O_ICONST || op == O_FCONST || op == O_SYMADDR, lv::WANT_REMAT, lv::WANT_WHOLE);
                 }
             }
             // Shrink-wrapped, the warm code saves no callee-saved register (the plan gives one in the framed
@@ -1976,7 +1978,7 @@ extend Gen {
             return;
         }
         if bits == 0 {
-            self.emit(a::fmov_gv(d, true, r - V0, a::ZR));
+            self.emit(0x6F00E400 | (r - V0) as u32);
             return;
         }
         self.mov_imm(a::IP0 as u8, bits, d);
@@ -2223,6 +2225,7 @@ extend Gen as RegGen {
         }
         self.cr.fix.push(self.code.len() as u64 << 32 | k as u64);
         self.emit(a::b(0));
+        self.last_goto = self.code.len() as u32;
     }
 }
 
@@ -2387,6 +2390,11 @@ extend Gen as gc::NativeGen {
             assert(used <= self.need(self.cr.cur), "a64gen: an instruction takes more registers than `need`");
         }
         self.cr.remat.truncate(0);
+        if (self.code.len() as u32 == self.cr.ist || self.cr.zero_emit(self.cr.cur)) && self.cr.cond.inst == NONE && self.cr.pend.inst != NONE && !is_terminator(
+            self.cr.b().insts[self.cr.cur as usize].op,
+        ) {
+            self.cr.cond = self.cr.pend;
+        }
         self.cr.release_dying();
     }
 
@@ -2855,6 +2863,31 @@ extend Gen as gc::NativeGen {
         self.code.extend_copy(&self.ecode);
     }
 
+    fn gp_arg_x(self: &Self, k: u32) u8 {
+        return k as u8;
+    }
+
+    fn elide_jump_x(self: &mut Self, q: u32, k: u32) {
+        let n = self.code.len() as u32;
+        let nf = self.cr.fix.len();
+        if n == 0 || nf == 0 || self.cr.stubbing || self.last_goto != n || self.landed == n || self.code[n as usize - 1] != a::b(
+            0,
+        ) {
+            return;
+        }
+        if self.cr.shrink && q != 0 && self.cr.lv.after[k as usize] != self.cr.lv.after[self.cr.lv.order[q as usize - 1] as usize] {
+            return;
+        }
+        if self.cr.fix[nf - 1] != ((n - 1) as u64 << 32 | k as u64) {
+            return;
+        }
+        let _ = self.code.pop();
+        let _ = self.cr.fix.pop();
+        self.last_goto = NONE;
+        self.cr.shift_tail(q, n, n - 1);
+        self.reset_track();
+    }
+
     fn block_enter_x(self: &mut Self, k: u32) {
         let b = self.cr.b();
         let mut keep = self.cr.lv.continues(b, self.cr.pos) && !(self.cr.pos == 0 && self.cr.lv.npred[k as usize] != 0);
@@ -2995,6 +3028,7 @@ extend Gen as gc::NativeGen {
             self.zat = NONE;
             self.cr.arr_at = NONE;
             self.landed = NONE;
+            self.last_goto = NONE;
             let code = replace(&mut self.code, replace(&mut self.ecode, Vector::<u32>::new()));
             self.ecode = code;
             return p;
@@ -3448,6 +3482,7 @@ extend Gen {
         self.code.truncate(0);
         self.vol_ranges.truncate(0);
         self.landed = NONE;
+        self.last_goto = NONE;
         self.reset_track();
         fill(&mut self.cr.arrived, 9, NONE);
         self.vcs_tmp = 0;
@@ -5571,7 +5606,12 @@ extend Gen {
             let second = if home != NOREG {
                 home
             } else {
-                self.alloc(vr)
+                let nr = self.next_reg(j, 0);
+                if nr != NOREG {
+                    nr
+                } else {
+                    self.alloc(vr)
+                }
             };
             self.cr.bind(j, second);
             (first, second)
@@ -6523,7 +6563,7 @@ extend Gen {
         } else {
             let bits = type_bits(ty, self.cr.ptr);
             self.emit(a::csel(bits == 64, 0, 0, rd, rb, rc, cc));
-            if bits == 32 {
+            if bits == 32 || bits < 32 && self.val_clean(t.b, rb, bits) && self.val_clean(t.c, rc, bits) {
                 self.cr.va.index_mut(i as usize).clean = true;
             }
         }
@@ -7401,6 +7441,19 @@ extend Gen {
         return gc::rt_call128(self, i, name, x, y, a64_gp_arg, 0, 1, true);
     }
 
+    // Whether operand `v` in register `r` has zero bits above `bits` (< 32).
+    const fn val_clean(self: &Self, v: Value, r: u32, bits: u32) bool {
+        if r == a::ZR || (v & VFLAG) != 0 {
+            return true;
+        }
+        let mut k: u64 = 0;
+        if self.cr.const_of(v, &mut k) {
+            return (k & ~mask_of(bits)) == 0;
+        }
+        let x = self.cr.vx(v) as usize;
+        return self.cr.va[x].clean && !self.cr.narrow(v) && type_bits(self.cr.vt(v), self.cr.ptr) <= bits;
+    }
+
     // The test of condition value `v` (index `cx`): the flags an instruction left for it, a register
     // with clean upper bits against zero, or its low byte.
     fn cond_test(self: &mut Self, cx: u32, v: Value) gc::BTest {
@@ -7415,16 +7468,16 @@ extend Gen {
         if self.cr.pend.inst == cx && self.cr.pend.inst != NONE {
             return gc::BTest { kind: T_CC, cc: self.cr.pend.cc, reg: 0 };
         }
-        let r = self.reg(v) as u32;
-        if self.cr.va[cx as usize].clean && !self.cr.narrow(v) {
-            return gc::BTest { kind: T_CBNZ, cc: 0, reg: r };
-        }
-        // A value that is 0 or 1 (a call's `bool` result): its low bit, whatever the register holds above.
-        if zero_one(self.cr.b(), v, ZO_DEPTH) {
-            return gc::BTest { kind: T_TBNZ, cc: 0, reg: r };
-        }
         if self.cr.btest_x == cx && self.flags_kept(self.btest_at, self.btest_w) {
             return gc::BTest { kind: T_CC, cc: self.cr.btest_cc, reg: 0 };
+        }
+        let r = self.reg(v) as u32;
+        if self.cr.va[cx as usize].clean && !self.cr.narrow(v) || self.track_ok() && r < 31 && self.tr.zbits[r as usize] != 0 && self.tr.zbits[r as usize] <= 8 {
+            return gc::BTest { kind: T_CBNZ, cc: 0, reg: r };
+        }
+        // A value that is 0 or 1 (a call's `bool` result or a bool block parameter): its low bit, whatever the register holds above.
+        if zero_one(self.cr.b(), v, ZO_DEPTH) || (v & VPARAM) != 0 && self.cr.lv.bool_p[(v & ~VPARAM) as usize] {
+            return gc::BTest { kind: T_TBNZ, cc: 0, reg: r };
         }
         self.emit(a::logic_imm(false, 3, a::ZR, r, a::logical_imm(0xFF, false)));
         return gc::BTest { kind: T_CC, cc: a::NE, reg: 0 };
@@ -7793,7 +7846,9 @@ extend Gen {
         self.cbranch(test, k);
         self.edge_moves(e);
         let te = self.cr.b().edge_target(e);
-        if !self.far && self.code.len() as u32 == w + 1 {
+        let q = self.cr.pos as usize + 1;
+        let k_next = q < self.cr.lv.order.len() && self.cr.lv.order[q] == k && !self.cr.crosses(k);
+        if k_next && !self.far && self.code.len() as u32 == w + 1 {
             let _ = self.code.pop();
             self.cr.fix.truncate(nf);
             self.cbranch(invert_test(test), te);

@@ -1431,16 +1431,50 @@ extend Core {
         return false;
     }
 
-    // Whether the instruction after `i` is a branch or a select on value `v`.
+    // Whether instruction `j` emits no flag-modifying machine code (and therefore leaves CPU flags untouched).
+    pub(package) const fn zero_emit(self: &Self, j: u32) bool {
+        let jj = j as usize;
+        return !self.lv.seg_val(j) && (self.va[jj].home == H_REMAT || self.lv.pfold[jj] || self.lv.seen(j) != j);
+    }
+
+    // Whether the next emitting instruction of the block after `i` is a branch or a select on value `v`.
     pub(package) const fn next_reads(self: &Self, i: u32, v: Value) bool {
         let b = self.b();
         let k = self.lv.def_blk[i as usize];
         let bk = b.blocks[k as usize];
-        if i + 1 >= bk.start + bk.len {
+        let end = bk.start + bk.len;
+        let mut j = i + 1;
+        while j < end && self.zero_emit(j) {
+            j += 1;
+        }
+        if j >= end {
             return false;
         }
-        let n = b.insts[i as usize + 1];
-        return (n.op == O_BR || n.op == O_SELECT) && n.a == v;
+        let n = b.insts[j as usize];
+        return (n.op == O_BR || n.op == O_SELECT) && self.vx(n.a) == self.vx(v);
+    }
+
+    // Move trailing empty blocks and debug rows from `old_at` back to `new_at` after eliding a fallthrough jump.
+    pub(package) fn shift_tail(self: &mut Self, q: u32, old_at: u32, new_at: u32) {
+        let mut j = q;
+        while j > 0 {
+            j -= 1;
+            let bk = self.lv.order[j as usize] as usize;
+            if self.blk_at[bk] != old_at {
+                break;
+            }
+            self.blk_at[bk] = new_at;
+        }
+        let n = self.rows.len();
+        if n != 0 && self.rows[n - 1] >> 32 == old_at as u64 {
+            let loc = self.rows[n - 1] & 0xFFFFFFFF;
+            if n >= 2 && self.rows[n - 2] >> 32 == new_at as u64 {
+                self.rows[n - 2] = new_at as u64 << 32 | loc;
+                let _ = self.rows.pop();
+            } else {
+                self.rows[n - 1] = new_at as u64 << 32 | loc;
+            }
+        }
     }
 
     // Whether every late edge's target lies before layout position `q` (`lv::Live::late`).
@@ -2342,7 +2376,7 @@ extend Core {
         }
     }
 
-    pub(package) const fn plan_want_edges(self: &mut Self, allow_v: bool, late: []bool) {
+    pub(package) fn plan_want_edges(self: &mut Self, allow_v: bool, late: []bool) {
         let b = self.b();
         let ni = b.insts.len();
         for p in 0..self.lv.order.len() {
@@ -2367,6 +2401,25 @@ extend Core {
                     let ty = self.xty(a);
                     if in_mem(ty) || !allow_v && is_v(ty) || a as usize < ni && (self.lv.pfold[a as usize] || self.va[a as usize].home == H_REMAT) {
                         continue;
+                    }
+                    // A single-block loop back-edge ALU step reading its header parameter (when the
+                    // target does not coalesce via `lv.two`): let `step_param`/`step_reg` write
+                    // straight into the parameter's register instead of pinning a separate register.
+                    if !self.lv.two && a as usize < ni && self.lv.end[a as usize] == p as u32 && !self.crosses_c(a) {
+                        let ta = b.insts[a as usize];
+                        let is_alu = ta.op >= O_ADD && ta.op <= O_NOT || ta.op == O_PTRADD || ta.op == O_SELECT;
+                        if is_alu {
+                            let px = self.lv.back_param(b, t, a, p as u32);
+                            let pv = VPARAM | px - ni as u32;
+                            if px != NONE && (ta.a == pv || ta.b == pv || ta.c == pv) && !self.lv.reads_after(
+                                b,
+                                k,
+                                a,
+                                pv,
+                            ) {
+                                continue;
+                            }
+                        }
                     }
                     let mut w = lv::WANT_CALLEE | lv::WANT_SCRATCH;
                     if is_v(ty) {
@@ -2453,7 +2506,10 @@ extend Core {
         }
         for x in 0..ni {
             if self.lconst[x] && self.lv.seg_val(x as u32) {
-                self.va.index_mut(x).home = H_NONE;
+                let d = self.lv.def_blk[x];
+                if d != NONE && self.lv.seg_of(x as u32, self.lv.pos[d as usize]) != NONE {
+                    self.va.index_mut(x).home = H_NONE;
+                }
             }
         }
     }
@@ -2747,6 +2803,12 @@ extend Core {
         self.seg_reg.extend_copy(&self.lv.seg_r);
         fill(&mut self.sv_home, self.lv.segd.len(), H_NONE);
         fill(&mut self.sv_off, self.lv.segd.len(), 0);
+        let ni = self.lconst.len().min(self.sv_home.len());
+        for x in 0..ni {
+            if self.lconst[x] && self.lv.seg_val(x as u32) {
+                self.sv_home[x] = H_REMAT;
+            }
+        }
     }
 
     /// The home of block parameter `px` as its own block holds it, which an edge into that block writes: its
@@ -2850,7 +2912,10 @@ extend Core {
             let x = self.lv.seg_x[s as usize];
             let r = self.seg_reg[s as usize];
             let src = loc_of(&self.va, x, sp, fp);
-            assert(r != NOREG && src.kind != LC_VAL, "place: an edge enters a segment with no register or no value");
+            assert(
+                r != NOREG && (src.kind != LC_VAL || self.va[x as usize].home == H_REMAT),
+                "place: an edge enters a segment with no register or no value",
+            );
             let t = self.xty(x);
             out.push(
                 mv(src, Lc { kind: LC_REG, reg: r, off: 0, val: x }, is_v(t) || in_mem(t), type_bytes(t, self.ptr)),
@@ -3338,7 +3403,7 @@ pub(package) fn seg_block<G: RegGen>(g: &mut G, q: u32, k: u32) {
 
 pub(package) fn seg_store<G: RegGen>(g: &mut G) {
     let i = g.cr_ref().cur;
-    if !g.cr_ref().lv.seg_val(i) || !g.cr_ref().lv.seg_mem[i as usize] {
+    if !g.cr_ref().lv.seg_val(i) || !g.cr_ref().lv.seg_mem[i as usize] || g.cr_ref().sv_home[i as usize] == H_REMAT {
         return;
     }
     let va = g.cr_ref().va[i as usize];
@@ -3536,7 +3601,20 @@ pub(package) fn late_stubs<G: RegGen>(g: &mut G) {
             w.reg = NOREG;
         }
     }
-    let nl = g.cr_ref().lv.late.len();
+    let mut arg_cur = Vector::<(u32, Va)>::new();
+    let nl = cr.lv.late.len();
+    for q in 0..nl {
+        let e = cr.lv.late[q] as u32;
+        let b = cr.b();
+        for a in 0..b.edge_nargs(e) {
+            let ax = cr.vx(b.edge_arg(e, a));
+            let va = cr.va[ax as usize];
+            if va.home != H_REMAT || va.reg != NOREG {
+                arg_cur.push((ax, va));
+                cr.va.set(ax as usize, Va { reg: NOREG, home: H_REMAT, dirty: false, clean: false, off: 0 });
+            }
+        }
+    }
     for q in 0..nl {
         let e = g.cr_ref().lv.late[q] as u32;
         let mut same = NONE;
@@ -3557,6 +3635,9 @@ pub(package) fn late_stubs<G: RegGen>(g: &mut G) {
         g.goto(tg, true);
     }
     let cr2 = g.cr_mut();
+    for j in 0..arg_cur.len() {
+        cr2.va.set(arg_cur[j].0 as usize, arg_cur[j].1);
+    }
     for j in 0..nlv {
         cr2.va.set(cr2.late_va[j].0 as usize, cur[j]);
     }

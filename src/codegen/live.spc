@@ -295,6 +295,7 @@ pub(package) const WANT_V: u8 = 4;
 pub(package) const WANT_UPPER: u8 = 8;
 /// It takes a register for its whole range or none: no segment (a constant a generator rebuilds).
 pub(package) const WANT_WHOLE: u8 = 16;
+pub(package) const WANT_REMAT: u8 = 32;
 
 /// The registers `Live::plan` gives out at once per file (`x`: general, `v`: vector): callee-saved,
 /// caller-saved, and all together; and the vector file's upper registers (`vu`), which `vj` counts too:
@@ -373,6 +374,7 @@ pub(package) struct Live {
     wn: Vector<u32>, // per block parameter, how many edges write it
     pub(package) flag_of: Vector<u32>, // per instruction, the value index of its flag, NONE when none is used
     pub(package) flag_inst: Vector<u32>, // per used flag (index - nv), the instruction that defines it
+    pub(package) bool_p: Vector<bool>, // per block parameter, whether every reaching value is 0 or 1
     /// The edges whose moves the generator places in a stub past the last block (`late_edges`): source
     /// block << 32 | edge.
     pub(package) late: Vector<u64>,
@@ -719,6 +721,93 @@ extend Live {
         // Before the folds, which read it (`pred_sels`).
         self.def_blocks(b, b.insts.len() + b.params.len());
         self.folds(b);
+        self.bool_params(b);
+    }
+
+    // Mark every `i8` block parameter whose incoming values on every reachable edge are 0 or 1.
+    fn bool_params(self: &mut Self, b: &Body) {
+        let np = b.params.len();
+        fill(&mut self.bool_p, np, false);
+        if np == 0 {
+            return;
+        }
+        let e0 = b.blocks[0].param_len as usize;
+        if e0 == np {
+            for q in 0..e0 {
+                self.bool_p[q] = q < 64 && (b.bools >> q as u64 & 1) != 0;
+            }
+            return;
+        }
+        for q in 0..e0 {
+            self.bool_p[q] = q < 64 && (b.bools >> q as u64 & 1) != 0;
+        }
+        let mut any = false;
+        for p in e0..np {
+            if b.params[p] == T_I8 {
+                self.bool_p[p] = true;
+                any = true;
+            }
+        }
+        if !any {
+            return;
+        }
+        self.work.truncate(0);
+        for k in 0..b.blocks.len() {
+            if self.rpo[k] == NONE {
+                continue;
+            }
+            let bk = b.blocks[k];
+            let t = b.insts[(bk.start + bk.len - 1) as usize];
+            b.succ_edges(t, &mut self.succ);
+            for e in 0..self.succ.len() {
+                let ed = self.succ[e];
+                let sb = b.blocks[b.edge_target(ed) as usize];
+                for q in 0..sb.param_len as u32 {
+                    let p = (sb.param_start + q) as usize;
+                    if !self.bool_p[p] {
+                        continue;
+                    }
+                    let a = b.edge_arg(ed, q);
+                    if a == (VPARAM | p as u32) {
+                        continue;
+                    }
+                    if (a & VPARAM) != 0 {
+                        let ap = (a & ~VPARAM) as usize;
+                        if !self.bool_p[ap] {
+                            self.bool_p[p] = false;
+                        } else {
+                            self.work.push(p as u32);
+                            self.work.push(ap as u32);
+                        }
+                    } else {
+                        let c01 = (a & VFLAG) == 0 && a != VNONE && b.insts[a as usize].op == O_ICONST && b.insts[a as usize].b == 0 && b.insts[a as usize].a <= 1;
+                        if !c01 && !zero_one(b, a, ZO_DEPTH) {
+                            self.bool_p[p] = false;
+                        }
+                    }
+                }
+            }
+        }
+        let nw = self.work.len();
+        if nw == 0 {
+            return;
+        }
+        for _ in 0..np {
+            let mut changed = false;
+            let mut i: usize = 0;
+            while i < nw {
+                let p = self.work[i] as usize;
+                let ap = self.work[i + 1] as usize;
+                if self.bool_p[p] && !self.bool_p[ap] {
+                    self.bool_p[p] = false;
+                    changed = true;
+                }
+                i += 2;
+            }
+            if !changed {
+                break;
+            }
+        }
     }
 
     // `def_blk` for the `n` value indexes of `b`: each instruction's and block parameter's block (NONE for
@@ -5471,12 +5560,13 @@ extend Live {
             }
         }
         let ni = b.insts.len();
+        let nv = ni + b.params.len();
         for x in 0..self.end.len() {
             let d = self.def_blk[x];
             if d == NONE || self.pos[d as usize] == NONE {
                 continue;
             }
-            let lo = self.pos[d as usize] as usize + (x < ni) as usize;
+            let lo = self.pos[d as usize] as usize + (x < ni || x >= nv) as usize;
             // Each step moves the end to a later block: at most one step per block.
             loop {
                 let hi = self.end[x] as usize;
@@ -5849,7 +5939,10 @@ extend Live {
             let cs = sets.xc | sets.vc;
             // A constant a generator rebuilds, a flag and an aggregate's pointer take a register for all of
             // their range or none.
-            let whole = (w & WANT_WHOLE) != 0 || x >= nv || x >= ni && agg_param(b, VPARAM | (x - ni) as u32);
+            let whole = (w & (WANT_WHOLE | WANT_REMAT)) != 0 || x >= nv || x >= ni && agg_param(
+                b,
+                VPARAM | (x - ni) as u32,
+            );
             // Its home's store, when it has no register: not a parameter that arrives in memory.
             let stored = !(entry && own == 0);
             // In a body that sets its frame up in the blocks of `after` alone, a value made in another block
@@ -5897,12 +5990,21 @@ extend Live {
                             &mut cused,
                         );
                     } else {
-                        self.past_put(b, w, caps, sets, x as u32, dp, st, own, pinm, keep, stored, cused);
+                        let _ = self.past_put(b, w, caps, sets, x as u32, dp, st, own, pinm, keep, stored, cused, 0);
                     }
                 }
                 continue;
             }
             self.hints(b, x as u32, dp, st, own);
+            if (w & WANT_REMAT) != 0 && !bound && all != 0 && (all & ~cs) == 0 && (any & ~cs) != 0 {
+                let (br, _gain) = self.pick_span(b, dp, st, any & ~cs, sets, cused, pinm);
+                if br != REG_NONE {
+                    cused |= sets.saved(br);
+                    self.seg_put(b, caps, sets, x, dp, br);
+                    self.seg_mem[x] = true;
+                    continue;
+                }
+            }
             if all != 0 {
                 // What the rare blocks' calls the value lives across cost it in a caller-saved register.
                 let mut rare: u64 = 0;
@@ -5928,7 +6030,7 @@ extend Live {
                 } else if (all & cs & ~cused) != 0 {
                     self.cs_defer.push(x as u32);
                 } else if !whole {
-                    self.past_put(b, w, caps, sets, x as u32, dp, st, own, pinm, keep, stored, cused);
+                    let _ = self.past_put(b, w, caps, sets, x as u32, dp, st, own, pinm, keep, stored, cused, 0);
                 }
                 continue;
             }
@@ -5957,14 +6059,16 @@ extend Live {
                 }
             }
             if br != REG_NONE {
-                cused |= sets.saved(br);
-                self.seg_put(b, caps, sets, x, dp, br);
-                self.seg_mem[x] = true;
-                self.more_parts(b, want, caps, sets, x, dp, st, own, pinm, keep, in_loop_rd, &mut cused);
+                if !self.past_put(b, w, caps, sets, x as u32, dp, st, own, pinm, keep, stored, cused, gain) {
+                    cused |= sets.saved(br);
+                    self.seg_put(b, caps, sets, x, dp, br);
+                    self.seg_mem[x] = true;
+                    self.more_parts(b, want, caps, sets, x, dp, st, own, pinm, keep, in_loop_rd, &mut cused);
+                }
             } else if (any & cs & ~cused) != 0 {
                 self.cs_defer.push(x as u32);
             } else {
-                self.past_put(b, w, caps, sets, x as u32, dp, st, own, pinm, keep, stored, cused);
+                let _ = self.past_put(b, w, caps, sets, x as u32, dp, st, own, pinm, keep, stored, cused, 0);
             }
         }
         // Collective callee-saved pair pass: open a fresh callee-saved register (or saved pair) when the
@@ -6037,7 +6141,7 @@ extend Live {
                         let mut all: u64 = pair;
                         let mut any: u64 = 0;
                         let bare = self.wt[x] + ast::pick(x >= ni, self.freq[self.def_blk[x] as usize], 0u64);
-                        let whole = (w & WANT_WHOLE) != 0 || x >= nv || x >= ni && agg_param(
+                        let whole = (w & (WANT_WHOLE | WANT_REMAT)) != 0 || x >= nv || x >= ni && agg_param(
                             b,
                             VPARAM | (x - ni) as u32,
                         );
@@ -6155,7 +6259,10 @@ extend Live {
                     continue;
                 }
                 let w = want[x];
-                let whole = (w & WANT_WHOLE) != 0 || x >= nv || x >= ni && agg_param(b, VPARAM | (x - ni) as u32);
+                let whole = (w & (WANT_WHOLE | WANT_REMAT)) != 0 || x >= nv || x >= ni && agg_param(
+                    b,
+                    VPARAM | (x - ni) as u32,
+                );
                 if whole {
                     continue;
                 }
@@ -6197,7 +6304,7 @@ extend Live {
                     }
                 }
                 self.hints(b, x as u32, dp, st, own);
-                self.past_put(b, w, caps, sets, x as u32, dp, st, own, pinm, keep, stored, cused);
+                let _ = self.past_put(b, w, caps, sets, x as u32, dp, st, own, pinm, keep, stored, cused, 0);
             }
         }
         if self.seg_x.len() == 0 {
@@ -6277,26 +6384,29 @@ extend Live {
         keep: u64,
         stored: bool,
         cused: u64,
-    ) {
+        min_gain: u64,
+    ) bool {
         if self.ccount.len() != b.insts.len() + 1 {
-            return;
+            return false;
         }
         let nl = self.lblk.len();
         let mut mem = ast::pick(stored, self.freq[self.def_blk[x as usize] as usize], 0u64);
         for i in 0..nl {
             mem += self.lnow[i];
         }
-        if self.saves_cost(b) >= mem {
-            return;
+        let cost = self.saves_cost(b);
+        if cost >= mem || mem - cost <= min_gain {
+            return false;
         }
         let m = self.across(b, w, sets, x, dp, st, own, pinm, keep);
         if m == 0 {
-            return;
+            return false;
         }
         let r = self.pick(m, sets, cused, false, pinm);
         fill(&mut self.lbest, nl, true);
         self.seg_put(b, caps, sets, x as usize, dp, r);
         self.seg_past[x as usize] = true;
+        return true;
     }
 
     // In a body that sets its frame up in the blocks of `after` alone, candidate `x`, made in another block,
@@ -7362,7 +7472,10 @@ extend Live {
                 continue;
             }
             let z = self.seg_x[s as usize];
-            if (want[z as usize] & WANT_WHOLE) != 0 || z >= nv || z >= ni && agg_param(b, VPARAM | z - ni) {
+            if (want[z as usize] & (WANT_WHOLE | WANT_REMAT)) != 0 || z >= nv || z >= ni && agg_param(
+                b,
+                VPARAM | z - ni,
+            ) {
                 continue;
             }
             // The holder's reading blocks and its own: `egen`; the blocks it leaves: `egen + 1`.
@@ -7597,7 +7710,10 @@ extend Live {
                     continue;
                 }
                 let z = self.seg_x[s as usize];
-                if (want[z as usize] & WANT_WHOLE) != 0 || z >= nv || z >= ni && agg_param(b, VPARAM | z - ni) || self.seg_past[z as usize] {
+                if (want[z as usize] & (WANT_WHOLE | WANT_REMAT)) != 0 || z >= nv || z >= ni && agg_param(
+                    b,
+                    VPARAM | z - ni,
+                ) || self.seg_past[z as usize] {
                     continue;
                 }
                 self.egen += 2;

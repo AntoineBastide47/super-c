@@ -730,6 +730,7 @@ pub(package) struct Gen {
     held_a: Value,
     held_b: Value,
     held_end: u32,
+    last_goto: u32,
     mv_end: u32,
     mv_rs: u32,
     calls: Vector<ob::OCall>,
@@ -838,6 +839,7 @@ extend Gen {
             held_a: VNONE,
             held_b: VNONE,
             held_end: NONE,
+            last_goto: NONE,
             mv_end: NONE,
             zeroed: NOREG,
             ec: x::Code::new(),
@@ -1716,10 +1718,12 @@ extend Gen {
                     // lives (`lv::Live::calm`): a value that lives across a call asks for both classes too.
                     w = lv::WANT_CALLEE | lv::WANT_SCRATCH;
                 }
-                // A constant a loop keeps in a register is rebuilt elsewhere, and a value a call reads after
-                // its argument moves stays out of the registers they write: no segment.
-                if x < ni && self.remat_inst(x as u32) || x < nv && late[x] {
+                // A value a call reads after its argument moves stays out of the registers they write: no segment.
+                if x < nv && late[x] {
                     w |= lv::WANT_WHOLE;
+                } else if x < ni && self.remat_inst(x as u32) {
+                    let op = b.insts[x].op;
+                    w |= ast::pick(op == O_ICONST || op == O_FCONST || op == O_SYMADDR, lv::WANT_REMAT, lv::WANT_WHOLE);
                 }
             }
             // Shrink-wrapped, the warm code saves no callee-saved register (the plan gives one in the framed
@@ -2996,6 +3000,7 @@ extend Gen as RegGen {
         }
         let at = self.c.jmp32();
         self.cr.fix.push(at as u64 << 32 | k as u64);
+        self.last_goto = self.c.len();
     }
 }
 
@@ -3172,6 +3177,11 @@ extend Gen as gc::NativeGen {
         let vused = ((self.cr.lock | self.cr.tmps) & ~self.cr.fixed_busy & self.valloc).count_ones() as u32;
         assert(vused <= self.vneed(self.cr.cur), "x64gen: an instruction takes more xmm registers than `vneed`");
         self.keep_flags = false;
+        if (self.c.len() == self.cr.ist || self.cr.zero_emit(self.cr.cur)) && self.cr.cond.inst == NONE && self.cr.pend.inst != NONE && !is_terminator(
+            self.cr.b().insts[self.cr.cur as usize].op,
+        ) {
+            self.cr.cond = self.cr.pend;
+        }
         self.cr.release_dying();
     }
 
@@ -3600,6 +3610,33 @@ extend Gen as gc::NativeGen {
         }
         let base = self.c.append(&self.ec);
         self.cr.entry_flush_meta(base);
+    }
+
+    fn gp_arg_x(self: &Self, k: u32) u8 {
+        return self.arg(k);
+    }
+
+    fn elide_jump_x(self: &mut Self, q: u32, k: u32) {
+        let n = self.c.len();
+        let nf = self.cr.fix.len();
+        let nj = self.c.jumps.len();
+        if n < 5 || nf == 0 || nj == 0 || self.cr.stubbing || self.last_goto != n || self.c.landed == n {
+            return;
+        }
+        if self.cr.shrink && q != 0 && self.cr.lv.after[k as usize] != self.cr.lv.after[self.cr.lv.order[q as usize - 1] as usize] {
+            return;
+        }
+        if self.c.b[n as usize - 5] != 0xE9 || self.c.jumps[nj - 1] != n - 4 || self.cr.fix[nf - 1] != ((n - 4) as u64 << 32 | k as u64) {
+            return;
+        }
+        let _ = self.c.jumps.pop();
+        let _ = self.cr.fix.pop();
+        self.last_goto = NONE;
+        self.cut(n as usize - 5);
+        if self.held_end != NONE && self.held_end > n - 5 {
+            self.held_end = NONE;
+        }
+        self.cr.shift_tail(q, n, n - 5);
     }
 
     fn block_enter_x(self: &mut Self, _k: u32) {
@@ -4326,6 +4363,7 @@ extend Gen {
         self.fused = NONE;
         self.cmp_at = NONE;
         self.held_end = NONE;
+        self.last_goto = NONE;
         self.mv_end = NONE;
         self.jt.truncate(0);
         self.stop = NONE;
@@ -6211,6 +6249,9 @@ extend Gen {
                 self.c.ext(1, 4, false, r, r);
                 self.cr.va.index_mut(f as usize).clean = true;
                 self.cr.cond = Cond { inst: f, cc: cc };
+                self.cr.btest_x = f;
+                self.btest_end = self.c.len();
+                self.cr.btest_cc = cc;
             }
         }
     }
@@ -6995,7 +7036,8 @@ extend Gen {
             return self.cr.btest_cc;
         }
         let r = self.reg(v);
-        self.c.test_ri(1, r, 0xFF);
+        let sz = ast::pick(self.cr.va[cx as usize].clean && !self.cr.narrow(v), 4u32, 1u32);
+        self.c.test_rr(sz, r, r);
         self.cr.btest_x = cx;
         self.btest_end = self.c.len();
         self.cr.btest_cc = x::CC_NE;
@@ -8056,8 +8098,13 @@ extend Gen {
         if self.cr.pend.inst == cx && self.cr.pend.inst != NONE {
             return self.cr.pend.cc;
         }
+        if self.cr.btest_x == cx && self.flags_kept() {
+            self.keep_flags = true;
+            return self.cr.btest_cc;
+        }
         let r = self.reg(v);
-        self.c.test_rr(1, r, r);
+        let sz = ast::pick(self.cr.va[cx as usize].clean && !self.cr.narrow(v), 4u32, 1u32);
+        self.c.test_rr(sz, r, r);
         self.keep_flags = true;
         return x::CC_NE;
     }
@@ -8442,7 +8489,9 @@ extend Gen {
         self.keep_flags = false;
         self.edge_moves(e);
         let te = self.cr.b().edge_target(e);
-        if self.c.len() == at + 4 {
+        let q = self.cr.pos as usize + 1;
+        let k_next = q < self.cr.lv.order.len() && self.cr.lv.order[q] == k && !self.cr.crosses(k);
+        if k_next && self.c.len() == at + 4 {
             let _ = self.c.jumps.pop();
             self.cut(at as usize - 2);
             self.cbranch(x::invert(cc), te);

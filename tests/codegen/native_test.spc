@@ -10619,7 +10619,7 @@ b0(v0: i64, v1: i64, v2: i64):
 }
 
 // Two selects on one boolean in a block test it once when nothing between writes the flags: one arm64
-// `tst wN, #0xff` (ANDS WZR, 7200001F with Rn, mask FFFFFC1F) and one x86-64 `test r8, 0xff` (F6 /0 FF).
+// `tst wN, #0xff` (ANDS WZR, 7200001F with Rn, mask FFFFFC1F) and one x86-64 `test r, r` (84/85 /r).
 // They give the C results.
 @test
 fn selects_on_one_boolean_test_it_once() {
@@ -10641,9 +10641,11 @@ b0(v0: i8, v1: i32, v2: i32):
     assert_eq(elf_text_count(&a64, 0xFFFFFC1F, 0x72001C1F), 1);
     let mut x64 = Vector::<u8>::new();
     assert(object_of(lir, tgt::axis_index("linux", false), tgt::axis_index("x86_64", true), 0, &mut x64), "the object");
+    let (xoff, xsz) = elf_text(&x64);
     let mut tests = 0u32;
-    for at in 0..x64.len() - 2 {
-        tests += (x64[at] == 0xF6 && (x64[at + 1] & 0xF8) == 0xC0 && x64[at + 2] == 0xFF) as u32;
+    for at in xoff..xoff + xsz - 1 {
+        let m = x64[at + 1];
+        tests += ((x64[at] == 0x84 || x64[at] == 0x85) && m >= 0xC0 && (m >> 3 & 7) == (m & 7)) as u32;
     }
     assert_eq(tests, 1);
     if cli::has_cc() {
@@ -10712,7 +10714,7 @@ b0(v0: f32):
 }
 
 // x86-64: a select between two constants on a boolean in a register is `movzx` and `lea` when their
-// difference is 1, 2, 3, 4, 5, 8 or 9: no `cmov` (0F 40 to 4F) nor `test` (F6 /0) but `@back`'s (3 - 7
+// difference is 1, 2, 3, 4, 5, 8 or 9: no `cmov` (0F 40 to 4F) nor `test` (84/85 /r) but `@back`'s (3 - 7
 // wraps); `[4*r + 3]` takes the SIB form without a base (8D, ModRM 00 reg 100, SIB base 101). They give the
 // C results.
 @test
@@ -10749,12 +10751,14 @@ b0(v0: i8):
         object_of(lir, tgt::axis_index("linux", false), tgt::axis_index("x86_64", true), OMIT_FP, &mut obj),
         "the object",
     );
+    let (toff, tsz) = elf_text(&obj);
     let mut cmovs = 0u32;
     let mut tests = 0u32;
     let mut nobase = 0u32;
-    for at in 0..obj.len() - 2 {
+    for at in toff..toff + tsz - 2 {
         cmovs += (obj[at] == 0x0F && (obj[at + 1] & 0xF0) == 0x40 && obj[at + 2] >= 0xC0) as u32;
-        tests += (obj[at] == 0xF6 && (obj[at + 1] & 0xF8) == 0xC0) as u32;
+        let m = obj[at + 1];
+        tests += ((obj[at] == 0x84 || obj[at] == 0x85) && m >= 0xC0 && (m >> 3 & 7) == (m & 7)) as u32;
         nobase += (obj[at] == 0x8D && (obj[at + 1] & 0xC7) == 0x04 && (obj[at + 2] & 7) == 5) as u32;
     }
     assert(cmovs == 1 && tests == 1 && nobase == 1, "the scaled sums");
@@ -31610,5 +31614,183 @@ int main(void) {
     if cli::has_cc() {
         assert_eq(run_native(lir, drv), 0);
         assert_eq(run_wasm(lir, drv), 0);
+    }
+}
+
+@test
+fn tpde_local_codegen_flag_reuse_zero_idiom_elide_and_late_remat() {
+    let lir = M"(lir ptr 8
+sym @fp_zero fn global
+sym @subo_sel_loop fn global
+sym @bool_param_loop fn global
+sym @sink_u64 fn global
+sym @late_remat_const fn global
+fn @fp_zero
+  sig (f32) -> f32
+b0(v0: f32):
+  v1 = fconst.f32 0x0
+  v2 = fcmp.olt v0, v1
+  v3 = select.f32 v2, v1, v0
+  ret v3
+fn @subo_sel_loop
+  sig (i64, i64) -> i64
+b0(v0: i64, v1: i64):
+  v2 = iconst.i64 0
+  jmp b1(v0, v2)
+b1(v3: i64, v4: i64):
+  v5 = iconst.i64 0
+  v6 = icmp.eq v3, v5
+  br v6, b3, b2
+b2:
+  v7, v8 = subo.u.i64 v3, v1
+  v9 = iconst.i64 0
+  v10 = select.i64 v8, v9, v7
+  v11 = add.i64 v4, v10
+  jmp b1(v10, v11)
+b3:
+  ret v4
+fn @bool_param_loop
+  sig (i64, ptr, i8) -> i64
+  bool p2
+b0(v0: i64, v1: ptr, v2: i8):
+  jmp b1(v0, v2)
+b1(v3: i64, v4: i8):
+  v5 = iconst.i64 0
+  v6 = icmp.eq v3, v5
+  br v6, b5, b2
+b2:
+  v7 = iconst.i64 1
+  v8 = sub.i64 v3, v7
+  br v4, b3, b4
+b3:
+  store v8, v1 align 3
+  jmp b1(v8, v4)
+b4:
+  v9 = iconst.i64 3
+  v10 = icmp.eq v8, v9
+  jmp b1(v8, v10)
+b5:
+  v11 = zext.i64 v4
+  ret v11
+fn @late_remat_const
+  sig (i64, i64) -> i64
+b0(v0: i64, v1: i64):
+  v2 = iconst.i64 -3750763034362895579
+  v3 = iconst.i64 1099511628211
+  v4 = iconst.i64 0
+  v5 = icmp.eq v0, v4
+  br v5, b3(v2), b1(v4, v2)
+b1(v6: i64, v7: i64):
+  v8 = xor.i64 v7, v6
+  v9 = mul.i64 v8, v3
+  v10 = iconst.i64 1
+  v11 = add.i64 v6, v10
+  v12 = icmp.ult v11, v0
+  br v12, b1(v11, v9), b2
+b2:
+  jmp b3(v9)
+b3(v13: i64):
+  v14 = call.i64 @sink_u64(v13) : (i64) -> i64
+  v15 = iconst.i64 0
+  jmp b4(v15, v14)
+b4(v16: i64, v17: i64):
+  v18 = icmp.ult v16, v1
+  br v18, b5, b6
+b5:
+  v19 = xor.i64 v17, v2
+  v20 = mul.i64 v19, v3
+  v21 = iconst.i64 1
+  v22 = add.i64 v16, v21
+  jmp b4(v22, v20)
+b6:
+  ret v17
+)";
+    let mut a64 = Vector::<u8>::new();
+    assert(object_of(lir, tgt::axis_index("linux", false), tgt::axis_index("aarch64", true), 0, &mut a64), "linux a64");
+    let (off, sz) = elf_text(&a64);
+    let mut movi_zero: u32 = 0;
+    let mut fmov_zr: u32 = 0;
+    let mut cset_n: u32 = 0;
+    let mut b_plus4: u32 = 0;
+    let mut tst_ff: u32 = 0;
+    let mut tbnz_n: u32 = 0;
+    for w in 0..sz / 4 {
+        let ins = le_at(&a64, off + w * 4, 4) as u32;
+        if (ins & 0xFFFFFFE0) == 0x6F00E400 {
+            movi_zero += 1;
+        }
+        if (ins & 0xFFBF03E0) == 0x1E2703E0 {
+            fmov_zr += 1;
+        }
+        if (ins & 0xFFE00FE0) == 0x1A9F07E0 {
+            cset_n += 1;
+        }
+        if ins == 0x14000001 {
+            b_plus4 += 1;
+        }
+        if (ins & 0xFFFFFC1F) == 0x72001C1F {
+            tst_ff += 1;
+        }
+        if (ins & 0x7E000000) == 0x36000000 {
+            tbnz_n += 1;
+        }
+    }
+    assert(movi_zero >= 1 && fmov_zr == 0, "arm64 fp zero uses movi.2d, not fmov from zr");
+    // Only `bool_param_loop` needs 1 `cset` (for `i == 3`); `subo_sel_loop` must emit 0.
+    assert(cset_n <= 1, "subo + iconst + select emits zero cset");
+    assert_eq(b_plus4, 0);
+    assert_eq(tst_ff, 0);
+    assert(tbnz_n >= 1, "arm64 loop-carried bool param uses tbz/tbnz");
+
+    let mut x64 = Vector::<u8>::new();
+    assert(object_of(lir, tgt::axis_index("linux", false), tgt::axis_index("x86_64", true), 0, &mut x64), "linux x64");
+    let (xoff, xsz) = elf_text(&x64);
+    let mut jmp0: u32 = 0;
+    if xsz >= 5 {
+        for p in 0..xsz - 4 {
+            if x64[xoff + p] == 0xE9 && x64[xoff + p + 1] == 0 && x64[xoff + p + 2] == 0 && x64[xoff + p + 3] == 0 && x64[xoff + p + 4] == 0 {
+                jmp0 += 1;
+            }
+        }
+    }
+    assert_eq(jmp0, 0);
+
+    let mut win = Vector::<u8>::new();
+    assert(object_of(lir, tgt::axis_index("windows", false), tgt::axis_index("x86_64", true), 0, &mut win), "win x64");
+    let mut mac = Vector::<u8>::new();
+    assert(object_of(lir, tgt::axis_index("macos", false), tgt::axis_index("aarch64", true), 0, &mut mac), "macos a64");
+
+    let drv = M"(#include <stdint.h>
+float fp_zero(float x);
+uint64_t subo_sel_loop(uint64_t a, uint64_t b);
+uint64_t bool_param_loop(uint64_t n, uint64_t *out, uint8_t init);
+uint64_t late_remat_const(uint64_t n, uint64_t m);
+uint64_t sink_u64(uint64_t x) { return x ^ 0x55AAULL; }
+int main(void) {
+  if (fp_zero(-3.5f) != 0.0f || fp_zero(2.25f) != 2.25f) return 1;
+  if (subo_sel_loop(10, 3) != 7 + 4 + 1 + 0) return 2;
+  if (subo_sel_loop(0, 5) != 0) return 3;
+  uint64_t last = 99;
+  if (bool_param_loop(6, &last, 0) != 1 || last != 0) return 4;
+  last = 99;
+  if (bool_param_loop(2, &last, 0) != 0 || last != 99) return 7;
+  last = 99;
+  if (bool_param_loop(2, &last, 1) != 1 || last != 0) return 8;
+  uint64_t c0 = 0xCBF29CE484222325ULL;
+  uint64_t p = 0x100000001B3ULL;
+  uint64_t exp0 = sink_u64(c0);
+  exp0 = (exp0 ^ c0) * p;
+  exp0 = (exp0 ^ c0) * p;
+  if (late_remat_const(0, 2) != exp0) return 5;
+  uint64_t h = c0;
+  for (uint64_t i = 0; i < 3; i++) h = (h ^ i) * p;
+  uint64_t exp1 = sink_u64(h);
+  exp1 = (exp1 ^ c0) * p;
+  if (late_remat_const(3, 1) != exp1) return 6;
+  return 0;
+}
+)";
+    if cli::has_cc() {
+        assert_eq(run_native(lir, drv), 0);
     }
 }
