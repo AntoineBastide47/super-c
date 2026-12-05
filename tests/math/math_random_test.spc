@@ -66,8 +66,8 @@ fn check_int_range<T: LinearRand + Int>(g: &mut Pcg32) {
     assert(amax == hi);
 }
 
-// The build proves that an unsigned range holds every value it maps a word to, and that each of its values
-// is the value of a word.
+// The build proves that every unsigned and signed range holds every value `int_in_range` maps a word to,
+// and that each of its values is the value of a word.
 lemma in_range_u8(w: u64, lo: u8, hi: u8)
     requires lo <= hi && !(lo == 0 && hi == u8::MAX)
     ensures lo <= int_in_range(w, lo, hi) && int_in_range(w, lo, hi) <= hi
@@ -83,6 +83,70 @@ lemma in_range_u64(w: u64, lo: u64, hi: u64)
     ensures lo <= int_in_range(w, lo, hi) && int_in_range(w, lo, hi) <= hi
 {}
 
+lemma signed_add_in_range_i8(lo: i8, hi: i8, rem: u64)
+    requires lo <= hi && !(lo == i8::MIN && hi == i8::MAX)
+    requires rem < ((hi as u64).wrapping_sub(lo as u64).wrapping_add(1) & 0xFF)
+    ensures lo <= rem.wrapping_add(lo as u64) as i8 && rem.wrapping_add(lo as u64) as i8 <= hi
+{}
+
+lemma signed_add_in_range_i16(lo: i16, hi: i16, rem: u64)
+    requires lo <= hi && !(lo == i16::MIN && hi == i16::MAX)
+    requires rem < ((hi as u64).wrapping_sub(lo as u64).wrapping_add(1) & 0xFFFF)
+    ensures lo <= rem.wrapping_add(lo as u64) as i16 && rem.wrapping_add(lo as u64) as i16 <= hi
+{}
+
+lemma signed_add_in_range_i32(lo: i32, hi: i32, rem: u64)
+    requires lo <= hi && !(lo == i32::MIN && hi == i32::MAX)
+    requires rem < ((hi as u64).wrapping_sub(lo as u64).wrapping_add(1) & 0xFFFFFFFF)
+    ensures lo <= rem.wrapping_add(lo as u64) as i32 && rem.wrapping_add(lo as u64) as i32 <= hi
+{}
+
+lemma signed_add_in_range_i64(lo: i64, hi: i64, rem: u64)
+    requires lo <= hi && !(lo == i64::MIN && hi == i64::MAX)
+    requires rem < (hi as u64).wrapping_sub(lo as u64).wrapping_add(1)
+    ensures lo <= rem.wrapping_add(lo as u64) as i64 && rem.wrapping_add(lo as u64) as i64 <= hi
+{
+    if lo >= 0 {
+        assert rem as int <= hi as int - lo as int by {};
+    } else if hi < 0 {
+        assert rem as int <= hi as int - lo as int by {};
+    } else {
+        assert rem as int <= hi as int - lo as int by {};
+    }
+}
+
+lemma in_range_i8(w: u64, lo: i8, hi: i8)
+    requires lo <= hi && !(lo == i8::MIN && hi == i8::MAX)
+    ensures lo <= int_in_range(w, lo, hi) && int_in_range(w, lo, hi) <= hi
+{
+    let range = (hi as u64).wrapping_sub(lo as u64).wrapping_add(1) & 0xFF;
+    signed_add_in_range_i8(lo, hi, (w & 0xFF) % range);
+}
+
+lemma in_range_i16(w: u64, lo: i16, hi: i16)
+    requires lo <= hi && !(lo == i16::MIN && hi == i16::MAX)
+    ensures lo <= int_in_range(w, lo, hi) && int_in_range(w, lo, hi) <= hi
+{
+    let range = (hi as u64).wrapping_sub(lo as u64).wrapping_add(1) & 0xFFFF;
+    signed_add_in_range_i16(lo, hi, (w & 0xFFFF) % range);
+}
+
+lemma in_range_i32(w: u64, lo: i32, hi: i32)
+    requires lo <= hi && !(lo == i32::MIN && hi == i32::MAX)
+    ensures lo <= int_in_range(w, lo, hi) && int_in_range(w, lo, hi) <= hi
+{
+    let range = (hi as u64).wrapping_sub(lo as u64).wrapping_add(1) & 0xFFFFFFFF;
+    signed_add_in_range_i32(lo, hi, (w & 0xFFFFFFFF) % range);
+}
+
+lemma in_range_i64(w: u64, lo: i64, hi: i64)
+    requires lo <= hi && !(lo == i64::MIN && hi == i64::MAX)
+    ensures lo <= int_in_range(w, lo, hi) && int_in_range(w, lo, hi) <= hi
+{
+    let range = (hi as u64).wrapping_sub(lo as u64).wrapping_add(1);
+    signed_add_in_range_i64(lo, hi, w % range);
+}
+
 lemma reaches_u8(v: u8, lo: u8, hi: u8)
     requires lo <= v && v <= hi && !(lo == 0 && hi == u8::MAX)
     ensures int_in_range(v - lo, lo, hi) == v
@@ -92,6 +156,25 @@ lemma reaches_u64(v: u64, lo: u64, hi: u64)
     requires lo <= v && v <= hi && !(lo == 0 && hi == u64::MAX)
     ensures int_in_range(v - lo, lo, hi) == v
 {}
+
+lemma reaches_i8(v: i8, lo: i8, hi: i8)
+    requires lo <= v && v <= hi && !(lo == i8::MIN && hi == i8::MAX)
+    ensures int_in_range(v.wrapping_sub(lo) as u8, lo, hi) == v
+{
+    let range = (hi as u64).wrapping_sub(lo as u64).wrapping_add(1) & 0xFF;
+    let d: u64 = v.wrapping_sub(lo) as u8;
+    assert d < range && (d & 0xFF) % range == d by {};
+}
+
+lemma reaches_i64(v: i64, lo: i64, hi: i64)
+    requires lo <= v && v <= hi && !(lo == i64::MIN && hi == i64::MAX)
+    ensures int_in_range(v.wrapping_sub(lo) as u64, lo, hi) == v
+{
+    let range = (hi as u64).wrapping_sub(lo as u64).wrapping_add(1);
+    let d = v.wrapping_sub(lo) as u64;
+    assert d < range by {};
+    assert d % range == d by {};
+}
 
 @test
 fn linear_rand_int() {
@@ -241,18 +324,6 @@ fn linear_rand_formulas() {
             -5 + (0x80000000u32 % 13) as i32,
         ),
     );
-}
-
-// A signed range wider than half of its type: its width and its values do not fit the type.
-@test
-fn wide_signed_ranges_stay_in_range() {
-    let mut g = Pcg32::new(8, 1);
-    for _ in 0..SAMPLES {
-        let a = linear_rand(&mut g, -0x40000000i32, 0x40000000i32);
-        assert(-0x40000000 <= a && a <= 0x40000000);
-        let b = linear_rand(&mut g, i64::MIN + 1, i64::MAX);
-        assert(b > i64::MIN);
-    }
 }
 
 @test(should_panic)

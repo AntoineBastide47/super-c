@@ -233,24 +233,12 @@ lemma add_signed_wraps(a: u64, s: i64)
     ensures a.overflowing_add_signed(s).0 == a.wrapping_add(s as u64)
 {}
 
-// Every i8 and i16 value against i32 and i64 references: the Euclidean pair and the signed roots and
-// logarithms.
+// Every i16 value's signed roots and logarithms against i32/u32 references (`i16_euclid` proves the
+// Euclidean pair universally).
 @test
 fn narrow_signed_methods_hold_for_every_value() {
-    let divisors: [i16; 8] = [1, -1, 2, -2, 7, -7, i16::MAX, i16::MIN];
     for i in -32768..32768i32 {
         let x = i as i16;
-        for j in 0..8usize {
-            let d = unsafe divisors[j];
-            let w = d as i32;
-            if !(x == i16::MIN && d == -1) {
-                let q = x.div_euclid(d) as i32;
-                let r = x.rem_euclid(d) as i32;
-                assert_eq(q * w + r, i);
-                assert(r >= 0, "rem_euclid negative");
-                assert(r < w.abs(), "rem_euclid not below |rhs|");
-            }
-        }
         if x >= 0 {
             let r = x.isqrt() as i32;
             assert(r * r <= i, "i16 isqrt too large");
@@ -263,6 +251,118 @@ fn narrow_signed_methods_hold_for_every_value() {
             assert_eq(x.ilog10(), (i as u32).ilog10());
             assert_eq(x.ilog2(), (i as u32).ilog2());
         }
+    }
+}
+
+lemma euclid_step(q: int, d: int, r: int, x: int)
+    requires q * d + r == x
+    ensures (q - 1) * d + (r + d) == x && (q + 1) * d + (r - d) == x
+{}
+
+lemma euclid_wrap_i16(r: i16, d: i16)
+    requires d != 0 && r < 0
+    requires d > 0 ==> -(d as int) < r as int
+    requires d < 0 ==> d as int < r as int
+    ensures d > 0 ==> r.wrapping_add(d.wrapping_abs()) as int == r as int + d as int
+    ensures d < 0 ==> r.wrapping_add(d.wrapping_abs()) as int == r as int - d as int
+{}
+
+lemma euclid_wrap_i32(r: i32, d: i32)
+    requires d != 0 && r < 0
+    requires d > 0 ==> -(d as int) < r as int
+    requires d < 0 ==> d as int < r as int
+    ensures d > 0 ==> r.wrapping_add(d.wrapping_abs()) as int == r as int + d as int
+    ensures d < 0 ==> r.wrapping_add(d.wrapping_abs()) as int == r as int - d as int
+{}
+
+lemma euclid_wrap_i64(r: i64, d: i64)
+    requires d != 0 && r < 0
+    requires d > 0 ==> -(d as int) < r as int
+    requires d < 0 ==> d as int < r as int
+    ensures d > 0 ==> r.wrapping_add(d.wrapping_abs()) as int == r as int + d as int
+    ensures d < 0 ==> r.wrapping_add(d.wrapping_abs()) as int == r as int - d as int
+{
+    if d == i64::MIN {
+        assert r.wrapping_add(d.wrapping_abs()) as int == r as int - d as int by {};
+    }
+}
+
+// Euclidean division and remainder laws for every non-trapping pair of i16, i32 and i64 values.
+lemma i16_euclid(x: i16, d: i16)
+    requires d != 0 && !(x == i16::MIN && d == -1)
+    ensures x.div_euclid(d) as int * d as int + x.rem_euclid(d) as int == x as int
+    ensures 0 <= x.rem_euclid(d) as int && x.rem_euclid(d) as int < if d < 0 {
+        -(d as int)
+    } else {
+        d as int
+    }
+{
+    let q = x / d;
+    let r = x % d;
+    let qe = x.div_euclid(d);
+    let re = x.rem_euclid(d);
+    if r < 0 {
+        euclid_wrap_i16(r, d);
+        euclid_step(q as int, d as int, r as int, x as int);
+        if d > 0 {
+            assert qe as int == q as int - 1 && re as int == r as int + d as int by {};
+        } else {
+            assert qe as int == q as int + 1 && re as int == r as int - d as int by {};
+        }
+    } else {
+        assert qe == q && re == r by {};
+    }
+}
+
+lemma i32_euclid(x: i32, d: i32)
+    requires d != 0 && !(x == i32::MIN && d == -1)
+    ensures x.div_euclid(d) as int * d as int + x.rem_euclid(d) as int == x as int
+    ensures 0 <= x.rem_euclid(d) as int && x.rem_euclid(d) as int < if d < 0 {
+        -(d as int)
+    } else {
+        d as int
+    }
+{
+    let q = x / d;
+    let r = x % d;
+    let qe = x.div_euclid(d);
+    let re = x.rem_euclid(d);
+    if r < 0 {
+        euclid_wrap_i32(r, d);
+        euclid_step(q as int, d as int, r as int, x as int);
+        if d > 0 {
+            assert qe as int == q as int - 1 && re as int == r as int + d as int by {};
+        } else {
+            assert qe as int == q as int + 1 && re as int == r as int - d as int by {};
+        }
+    } else {
+        assert qe == q && re == r by {};
+    }
+}
+
+lemma i64_euclid(x: i64, d: i64)
+    requires d != 0 && !(x == i64::MIN && d == -1)
+    ensures x.div_euclid(d) as int * d as int + x.rem_euclid(d) as int == x as int
+    ensures 0 <= x.rem_euclid(d) as int && x.rem_euclid(d) as int < if d < 0 {
+        -(d as int)
+    } else {
+        d as int
+    }
+{
+    let q = x / d;
+    let r = x % d;
+    let qe = x.div_euclid(d);
+    let re = x.rem_euclid(d);
+    if r < 0 {
+        euclid_wrap_i64(r, d);
+        euclid_step(q as int, d as int, r as int, x as int);
+        if d > 0 {
+            assert qe as int == q as int - 1 && re as int == r as int + d as int by {};
+        } else {
+            assert qe as int == q as int + 1 && re as int == r as int - d as int by {};
+        }
+    } else {
+        assert qe == q && re == r by {};
     }
 }
 
@@ -379,22 +479,26 @@ fn roots_and_logarithms_match_their_definitions() {
     }
 }
 
-// The rotations of random u64 values against a reference built from wrapping shifts. The lemmas after
-// `narrow_unsigned_methods_hold_for_every_value` prove the byte and bit round trips and the bit counts.
-@test
-fn u64_rotations_match_wrapping_shifts() {
-    let mut rng = random::Pcg32::new(3, 17);
-    for _ in 0..ROUNDS {
-        let x = next_u64(&mut rng);
-        let n = rng.next_u32();
-        assert_eq(x.rotate_left(n).rotate_right(n), x);
-        let k = n % 64;
-        let rot = if k == 0 {
-            x
-        } else {
-            x.wrapping_shl(k) | x.wrapping_shr(64 - k)
-        };
-        assert_eq(x.rotate_left(n), rot);
+// Every u64 rotation round-trips and matches wrapping shifts.
+lemma u64_rotations(x: u64, n: u32)
+    ensures x.rotate_left(n).rotate_right(n) == x
+    ensures x.rotate_left(n) == x.rotate_right(64 - n % 64)
+{
+    let k = n & 63;
+    if k < 8 {} else if k < 16 {} else if k < 24 {} else if k < 32 {} else if k < 40 {} else if k < 48 {} else if k < 56 {}
+}
+
+lemma u64_rotate_matches_shifts(x: u64, n: u32)
+    ensures x.rotate_left(n) == if n % 64 == 0 {
+        x
+    } else {
+        x << n % 64 | x >> 64 - n % 64
+    }
+{
+    if n % 64 == 0 {
+        assert (n & 63) == 0 && (64 - (n & 63) & 63) == 0 by {};
+    } else {
+        assert (n & 63) == n % 64 && (64 - (n & 63) & 63) == 64 - n % 64 by {};
     }
 }
 
@@ -416,30 +520,6 @@ lemma u64_distances(a: u64, b: u64)
         a as int - b as int
     }
 {}
-
-// Random i64 pairs against i128 references: Euclidean division.
-@test
-fn i64_division_matches_i128() {
-    let mut rng = random::Pcg32::new(4, 19);
-    let zero = i128::from_i64(0);
-    for _ in 0..ROUNDS {
-        let a = spread_u64(&mut rng) as i64;
-        let mut b = spread_u64(&mut rng) as i64;
-        if rng.next_u32() % 2 == 0 {
-            b = b.wrapping_neg();
-        }
-        let wa = i128::from_i64(a);
-        let wb = i128::from_i64(b);
-        if b == 0 || a == i64::MIN && b == -1 {
-            continue;
-        }
-        let q = i128::from_i64(a.div_euclid(b));
-        let r = i128::from_i64(a.rem_euclid(b));
-        assert(q * wb + r == wa, "div_euclid and rem_euclid do not recompose");
-        assert(r >= zero, "rem_euclid negative");
-        assert(r < wb.abs(), "rem_euclid not below |rhs|");
-    }
-}
 
 // Unsigned values plus signed offsets against i128 sums.
 @test

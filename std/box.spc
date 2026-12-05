@@ -119,23 +119,23 @@ extend<T: Clone, A: Allocator> Box<T, A> as Clone {
 extend<T: Eq, A: Allocator> Box<T, A> as Eq {
     /// Equivalent values.
     spec fn equiv(self: &Box<T, A>, other: &Box<T, A>) bool {
-        return T::equiv(&unsafe self.ptr[0], &unsafe other.ptr[0]);
+        return T::equiv(self.get(), other.get());
     }
 
     lemma equiv_refl(a: &Box<T, A>) {
-        T::equiv_refl(&unsafe a.ptr[0]);
+        T::equiv_refl(a.get());
     }
 
     lemma equiv_sym(a: &Box<T, A>, b: &Box<T, A>) {
-        T::equiv_sym(&unsafe a.ptr[0], &unsafe b.ptr[0]);
+        T::equiv_sym(a.get(), b.get());
     }
 
     lemma equiv_trans(a: &Box<T, A>, b: &Box<T, A>, c: &Box<T, A>) {
-        T::equiv_trans(&unsafe a.ptr[0], &unsafe b.ptr[0], &unsafe c.ptr[0]);
+        T::equiv_trans(a.get(), b.get(), c.get());
     }
 
     pub const fn eq(self: &Box<T, A>, other: &Box<T, A>) bool {
-        return unsafe self.ptr[0] == unsafe other.ptr[0];
+        return *self.get() == *other.get();
     }
 }
 

@@ -6714,6 +6714,27 @@ lemma put_remove(d: Dict<u32, u64>, k: u32, v: u64)
     requires !d.has(k)
     ensures d.insert(k, v).remove(k) == d
 {}
+@derive(Copy)
+struct ModKey {
+    v: u32,
+}
+extend ModKey as Eq {
+    spec fn equiv(self: &ModKey, other: &ModKey) bool {
+        return self.v % 10 == other.v % 10;
+    }
+    pub fn eq(self: &ModKey, other: &ModKey) bool {
+        return self.v % 10 == other.v % 10;
+    }
+    lemma equiv_refl(a: &ModKey) {}
+    lemma equiv_sym(a: &ModKey, b: &ModKey) {}
+    lemma equiv_trans(a: &ModKey, b: &ModKey, c: &ModKey) {}
+}
+lemma equiv_keys_share_slot(d: Dict<ModKey, u64>, k1: ModKey, k2: ModKey, v: u64, w: u64)
+    requires ModKey::equiv(&k1, &k2)
+    ensures d.insert(k1, v).has(k2) && d.insert(k1, v).get(k2) == v
+    ensures d.insert(k1, v).insert(k2, w) == d.insert(k1, w)
+    ensures d.insert(k1, v).remove(k2) == d.remove(k1)
+{}
 fn main() i32 {
     return 3;
 }
@@ -8811,6 +8832,67 @@ lemma builtin_and_mask_type_path_equiv(a: u32, m: Mask<4>)
     Mask::<4>::equiv_refl(&m);
 }
 
+lemma res_if_let_laws<T: Eq, E: Eq>(a: &Result<T, E>, b: &Result<T, E>)
+    requires Result::<T, E>::equiv(a, b)
+    ensures Result::<T, E>::equiv(a, a) && Result::<T, E>::equiv(b, a)
+{
+    if let Ok(x) = a {
+        T::equiv_refl(x);
+        if let Ok(y) = b {
+            T::equiv_sym(x, y);
+        }
+    }
+    if let Err(x) = a {
+        E::equiv_refl(x);
+        if let Err(y) = b {
+            E::equiv_sym(x, y);
+        }
+    }
+}
+
+struct GFloat<const E: usize, const F: usize> {
+    bits: UInt<{1 + E + F}>,
+}
+
+lemma gfloat_member_and_method_equiv<const E: usize, const F: usize>(a: &GFloat<E, F>, b: &GFloat<E, F>)
+    requires UInt::<{1 + E + F}>::equiv(&a.bits, &b.bits)
+    ensures a.bits == a.bits && a.bits.equiv(&b.bits)
+{}
+
+fn gfloat_method_hash_into<const E: usize, const F: usize, H: Hasher>(a: &GFloat<E, F>, h: &mut H)
+    ensures *h == after_all(&old(*h), UInt::<{1 + E + F}>::hash_chunks(&a.bits))
+{
+    a.bits.hash_into(h);
+}
+
+struct RefWrap<T> {
+    @owned ptr: *mut T,
+}
+
+extend<T> RefWrap<T> {
+    const fn get(self: &RefWrap<T>) &T {
+        return &unsafe self.ptr[0];
+    }
+}
+
+extend<T: Eq> RefWrap<T> as Eq {
+    spec fn equiv(self: &RefWrap<T>, other: &RefWrap<T>) bool {
+        return T::equiv(self.get(), other.get());
+    }
+    lemma equiv_refl(a: &RefWrap<T>) {
+        T::equiv_refl(a.get());
+    }
+    lemma equiv_sym(a: &RefWrap<T>, b: &RefWrap<T>) {
+        T::equiv_sym(a.get(), b.get());
+    }
+    lemma equiv_trans(a: &RefWrap<T>, b: &RefWrap<T>, c: &RefWrap<T>) {
+        T::equiv_trans(a.get(), b.get(), c.get());
+    }
+    pub const fn eq(self: &RefWrap<T>, other: &RefWrap<T>) bool {
+        return *self.get() == *other.get();
+    }
+}
+
 fn main() i32 {
     let mut d = DrainLike::<u64> { p: null, rem: 0 };
     let _ = d.next();
@@ -9121,6 +9203,30 @@ extend<T> OwnedBuf<T> {
         }
     }
 })",
+        "cannot prove this 'ensures' clause",
+    );
+    b.add(
+        "Dict with custom Eq does not equate non-equivalent keys",
+        M"(import std::spec::dict as *;
+@derive(Copy)
+struct ModKey {
+    v: u32,
+}
+extend ModKey as Eq {
+    spec fn equiv(self: &ModKey, other: &ModKey) bool {
+        return self.v % 10 == other.v % 10;
+    }
+    pub fn eq(self: &ModKey, other: &ModKey) bool {
+        return self.v % 10 == other.v % 10;
+    }
+    lemma equiv_refl(a: &ModKey) {}
+    lemma equiv_sym(a: &ModKey, b: &ModKey) {}
+    lemma equiv_trans(a: &ModKey, b: &ModKey, c: &ModKey) {}
+}
+lemma bad(d: Dict<ModKey, u64>, v: u64)
+    requires !d.has(ModKey { v: 2 })
+    ensures d.insert(ModKey { v: 1 }, v).has(ModKey { v: 2 })
+{})",
         "cannot prove this 'ensures' clause",
     );
     h::expect_build_errs(b);

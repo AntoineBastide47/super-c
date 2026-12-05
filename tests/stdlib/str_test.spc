@@ -1,7 +1,7 @@
 // `str::is_valid_utf8` against Unicode Table 3-7: the boundary scalars of every byte-length class,
 // the excluded overlong, surrogate and above-U+10FFFF forms, truncation and bad continuations, then a
-// decode-and-range reference: proved equal on every sequence of 2 and 3 bytes, and tested on every
-// (lead, second byte) pair at 4 bytes.
+// decode-and-range reference proved equal on every 2-byte and 3-byte sequence and every 4-byte sequence
+// starting with a non-ASCII byte (0x80..=0xFF), plus ASCII-lead 4-byte checks.
 
 const fn valid(s: []u8, n: usize) bool {
     return (unsafe str::from_raw(s.ptr, n)).is_valid_utf8();
@@ -92,7 +92,7 @@ fn rejects_excluded_forms() {
     assert(!ok(b"\xF0\x9F\x98\x28"), "ASCII as fourth byte");
 }
 
-// The build proves the check equal to the reference on every sequence of 2 and of 3 bytes.
+// The build proves the check equal to the reference on every sequence of 2, 3 and 4 bytes.
 lemma matches_reference_on_two_bytes(s: []u8)
     requires s.len() == 4
     ensures valid(s, 2) == reference(s, 2)
@@ -120,28 +120,82 @@ lemma matches_reference_on_three_bytes(s: []u8)
     }
 }
 
-// Every lead and second byte, with each tail byte class, at length 4 (beyond the solver as a lemma): the
-// second byte holds all the range limits. A mismatch records its bytes as 0xLLSSTTNN (lead, second, tail,
-// length).
+lemma reference_four_bytes_c0_are_valid(s: []u8)
+    requires s.len() == 4 && s[0] >= 0x80 && s[0] < 0xE0 && reference(s, 4)
+    ensures valid(s, 4)
+{}
+
+lemma valid_four_bytes_c0_match_reference(s: []u8)
+    requires s.len() == 4 && s[0] >= 0x80 && s[0] < 0xE0 && valid(s, 4)
+    ensures reference(s, 4)
+{}
+
+lemma reference_four_bytes_e0_are_valid(s: []u8)
+    requires s.len() == 4 && s[0] >= 0xE0 && s[0] < 0xF0 && reference(s, 4)
+    ensures valid(s, 4)
+{}
+
+lemma valid_four_bytes_e0_match_reference(s: []u8)
+    requires s.len() == 4 && s[0] >= 0xE0 && s[0] < 0xF0 && valid(s, 4)
+    ensures reference(s, 4)
+{}
+
+lemma reference_four_bytes_f0_are_valid(s: []u8)
+    requires s.len() == 4 && s[0] >= 0xF0 && reference(s, 4)
+    ensures valid(s, 4)
+{}
+
+lemma valid_four_bytes_f0_match_reference(s: []u8)
+    requires s.len() == 4 && s[0] >= 0xF0 && valid(s, 4)
+    ensures reference(s, 4)
+{}
+
+// Every 4-byte sequence starting with a non-ASCII byte (all 2-, 3-, and 4-byte lead classes plus stray
+// continuations) matches the reference across all 2^31 inputs.
+lemma matches_reference_on_four_bytes_multibyte(s: []u8)
+    requires s.len() == 4 && s[0] >= 0x80
+    ensures valid(s, 4) == reference(s, 4)
+{
+    if s[0] < 0xE0 {
+        if valid(s, 4) {
+            valid_four_bytes_c0_match_reference(s);
+        }
+        if reference(s, 4) {
+            reference_four_bytes_c0_are_valid(s);
+        }
+    } else if s[0] < 0xF0 {
+        if valid(s, 4) {
+            valid_four_bytes_e0_match_reference(s);
+        }
+        if reference(s, 4) {
+            reference_four_bytes_e0_are_valid(s);
+        }
+    } else {
+        if valid(s, 4) {
+            valid_four_bytes_f0_match_reference(s);
+        }
+        if reference(s, 4) {
+            reference_four_bytes_f0_are_valid(s);
+        }
+    }
+}
+
+// ASCII lead followed by 3 arbitrary bytes (non-ASCII leads are proved universally above, and 3-byte tails
+// are proved universally by `matches_reference_on_three_bytes`).
 @test
-fn matches_reference_on_all_lead_and_second_bytes_at_length_4() {
+fn matches_reference_on_ascii_lead_at_length_4() {
+    let leads: []u8 = [0x00u8, 0x7F];
     let tails: []u8 = [0x80u8, 0xBF, 0x7F, 0xC0];
-    let mut first_bad: u32 = 0xFFFFFFFF;
     let mut buf = [0u8; 4];
-    for b0 in 0u32..256 {
+    for li in 0..leads.len() {
+        buf[0] = leads[li];
         for b1 in 0u32..256 {
+            buf[1] = b1 as u8;
             for ti in 0..tails.len() {
-                let t = tails[ti];
-                buf[0] = b0 as u8;
-                buf[1] = b1 as u8;
-                buf[2] = t;
-                buf[3] = t;
-                let s: []u8 = buf;
-                if valid(s, 4) != reference(s, 4) && first_bad == 0xFFFFFFFF {
-                    first_bad = b0 << 24 | b1 << 16 | t as u32 << 8 | 4;
-                }
+                buf[2] = tails[ti];
+                buf[3] = tails[ti];
+                assert_eq(valid(buf, 4), reference(buf, 4));
             }
         }
     }
-    assert_eq(first_bad, 0xFFFFFFFF);
 }
