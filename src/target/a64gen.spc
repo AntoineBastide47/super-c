@@ -1772,6 +1772,9 @@ extend Gen {
             self.emit(a::sub_imm(true, rd, base, (-off) as u32));
         } else if off >= 0 && off < 1 << 24 && (off & 0xFFF) == 0 {
             self.emit(a::addsub_imm(true, 0, false, rd, base, (off >> 12) as u32, true));
+        } else if off >= 0 && off < 1 << 24 {
+            self.emit(a::addsub_imm(true, 0, false, rd, base, (off >> 12) as u32, true));
+            self.emit(a::add_imm(true, rd, rd, (off & 0xFFF) as u32));
         } else {
             let tmp = ast::pick(base == a::IP1, a::IP0, a::IP1);
             self.mov_imm(tmp as u8, off as u64, true);
@@ -1844,7 +1847,7 @@ extend Gen {
             return false;
         }
         let k = (it.b as i32) as i64 + off;
-        if k < 0 || 1u32 << p.data_align(sy) < bytes || k % bytes as i64 != 0 || !self.elf && k >= 1i64 << 23 {
+        if k < 0 || !self.elf && k > 0x7FFFFF || 1u32 << p.data_align(sy) < bytes || k % bytes as i64 != 0 {
             return false;
         }
         *s = it.a;
@@ -2025,8 +2028,8 @@ extend Gen {
             self.add_imm_any(r, addend);
             return;
         }
-        if !self.elf && (addend < -(1i64 << 23) || addend >= 1i64 << 23) {
-            // Mach-O's ARM64_RELOC_ADDEND holds a signed 24-bit addend (-8 MiB..+8 MiB).
+        // Mach-O ARM64_RELOC_ADDEND encodes a 24-bit signed addend (-0x800000..=0x7FFFFF).
+        if !self.elf && (addend < -0x800000 || addend > 0x7FFFFF) {
             self.reloc(a::R_PAGE21, os, 0);
             self.emit(a::adr(true, r, 0));
             self.reloc(a::R_PAGEOFF12, os, 0);
@@ -7889,10 +7892,26 @@ extend Gen {
             let st = b.insts[v as usize];
             let os = self.cr.osym_of(st.a);
             let add = (st.b as i32) as i64;
-            rl.push(CRel { at: ws.len() as u32, kind: a::R_PAGE21, sym: os, addend: add });
-            ws.push(a::adr(true, k as u8, 0));
-            rl.push(CRel { at: ws.len() as u32, kind: a::R_PAGEOFF12, sym: os, addend: add });
-            ws.push(a::add_imm(true, k as u8, k as u8, 0));
+            if !self.elf && (add < -0x800000 || add > 0x7FFFFF) {
+                rl.push(CRel { at: ws.len() as u32, kind: a::R_PAGE21, sym: os, addend: 0 });
+                ws.push(a::adr(true, k as u8, 0));
+                rl.push(CRel { at: ws.len() as u32, kind: a::R_PAGEOFF12, sym: os, addend: 0 });
+                ws.push(a::add_imm(true, k as u8, k as u8, 0));
+                let x = add as u64;
+                ws.push(a::movw(true, 2, a::IP1, (x & 0xFFFF) as u32, 0));
+                for h in 1..4u32 {
+                    let part = x >> (16 * h) as u64 & 0xFFFF;
+                    if part != 0 {
+                        ws.push(a::movw(true, 3, a::IP1, part as u32, h));
+                    }
+                }
+                ws.push(a::addsub_ext(true, 0, false, k, k, a::IP1, 3, 0));
+            } else {
+                rl.push(CRel { at: ws.len() as u32, kind: a::R_PAGE21, sym: os, addend: add });
+                ws.push(a::adr(true, k as u8, 0));
+                rl.push(CRel { at: ws.len() as u32, kind: a::R_PAGEOFF12, sym: os, addend: add });
+                ws.push(a::add_imm(true, k as u8, k as u8, 0));
+            }
         }
         rl.push(CRel { at: ws.len() as u32, kind: a::R_BRANCH26, sym: callee, addend: 0 });
         ws.push(a::b(0));

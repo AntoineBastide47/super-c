@@ -14078,43 +14078,50 @@ extend<K: Ord, V, A: Allocator> BTreeMap<K, V, A> {
         {
             ghost let ia = da.m.gk.len() - da.len as int;
             ghost let ib = db.m.gk.len() - db.len as int;
-            let mut c: i32 = 0;
             if pa.is_none() {
-                c = 1;
-            } else if pb.is_none() {
-                c = -1;
-            } else {
-                c = key_of::<K, V>(&pa).cmp(key_of::<K, V>(&pb));
-            }
-            if c < 0 {
-                if let Some((k, v)) = pa {
-                    out.push_last(k, v);
-                }
-                pa = da.next();
-                sorted_step::<K, V>(da.m.gk, ia);
-            } else if c > 0 {
                 if let Some((k, v)) = pb {
                     out.push_last(k, v);
                 }
                 pb = db.next();
                 sorted_step::<K, V>(db.m.gk, ib);
+            } else if pb.is_none() {
+                if let Some((k, v)) = pa {
+                    out.push_last(k, v);
+                }
+                pa = da.next();
+                sorted_step::<K, V>(da.m.gk, ia);
             } else {
-                if let Some((k, _)) = pa {
-                    if let Some((_, v)) = pb {
+                let c = key_of::<K, V>(&pa).cmp(key_of::<K, V>(&pb));
+                if c < 0 {
+                    if let Some((k, v)) = pa {
                         out.push_last(k, v);
                     }
-                }
-                // The kept key is equivalent to `b`'s: it orders as that one does.
-                assert ib < db.m.gk.len() ==> K::less(&da.m.gk[ia - 1].0, &db.m.gk[ib].0) by {
-                    if ib < db.m.gk.len() {
-                        K::less_equiv(&da.m.gk[ia - 1].0, &db.m.gk[ib - 1].0, &db.m.gk[ib].0);
-                        sorted_step::<K, V>(db.m.gk, ib);
+                    pa = da.next();
+                    sorted_step::<K, V>(da.m.gk, ia);
+                } else if c > 0 {
+                    if let Some((k, v)) = pb {
+                        out.push_last(k, v);
                     }
-                };
-                pa = da.next();
-                pb = db.next();
-                sorted_step::<K, V>(da.m.gk, ia);
-                sorted_step::<K, V>(db.m.gk, ib);
+                    pb = db.next();
+                    sorted_step::<K, V>(db.m.gk, ib);
+                } else {
+                    if let Some((k, _)) = pa {
+                        if let Some((_, v)) = pb {
+                            out.push_last(k, v);
+                        }
+                    }
+                    // The kept key is equivalent to `b`'s: it orders as that one does.
+                    assert ib < db.m.gk.len() ==> K::less(&da.m.gk[ia - 1].0, &db.m.gk[ib].0) by {
+                        if ib < db.m.gk.len() {
+                            K::less_equiv(&da.m.gk[ia - 1].0, &db.m.gk[ib - 1].0, &db.m.gk[ib].0);
+                            sorted_step::<K, V>(db.m.gk, ib);
+                        }
+                    };
+                    pa = da.next();
+                    pb = db.next();
+                    sorted_step::<K, V>(da.m.gk, ia);
+                    sorted_step::<K, V>(db.m.gk, ib);
+                }
             }
         }
         *self = out.finish();
@@ -15887,6 +15894,18 @@ lemma two_mono(a: int, b: int)
     }
 }
 
+lemma two_pow_64()
+    ensures two_pow(64) == 18446744073709551616 && two_pow(65) == 2 * two_pow(64)
+{
+    assert two_pow(1) == 2 by {};
+    two_add(1, 1);
+    two_add(2, 2);
+    two_add(4, 4);
+    two_add(8, 8);
+    two_add(16, 16);
+    two_add(32, 32);
+}
+
 // A height `h` whose tree of `n` keys below usize::MAX holds at least `two_pow(h + 1) - 1`: below 63.
 lemma two_bound(h: int, n: int)
     requires 0 <= h && two_pow(h + 1) - 1 <= n && n <= usize::MAX as int
@@ -15894,15 +15913,9 @@ lemma two_bound(h: int, n: int)
 {
     if h >= 63 {
         two_mono(64, h + 1);
-        assert two_pow(1) == 2 && two_pow(2) == 4 && two_pow(3) == 8 && two_pow(4) == 16 by {};
-        assert two_pow(5) == 32 && two_pow(6) == 64 && two_pow(7) == 128 && two_pow(8) == 256 by {};
-        two_add(8, 8);
-        two_add(16, 16);
-        two_add(32, 32);
-        assert two_pow(64) == 18446744073709551616 by {};
+        two_pow_64();
         if h >= 64 {
             two_mono(65, h + 1);
-            assert two_pow(65) == 2 * two_pow(64) by {};
         }
     }
 }

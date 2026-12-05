@@ -738,17 +738,13 @@ lemma heap_pop_init_from<T, L: SortLess<T>>(s0: Seq<T>, s1: Seq<T>, n: int)
     }
 }
 
-lemma heap_pop_bound<T, L: SortLess<T>>(less: L, s0: Seq<T>, s1: Seq<T>, s2: Seq<T>, n: int)
-    requires L::ordered() && 2 <= n && n <= s0.len() && s1.len() == s0.len() && s2.len() == s0.len()
+lemma heap_pop_bound_t1<T, L: SortLess<T>>(less: L, s0: Seq<T>, s1: Seq<T>, n: int)
+    requires L::ordered() && 2 <= n && n <= s0.len() && s1.len() == s0.len()
     requires seq_heap_less::<T, L>(s0, n)
     requires s1 == s0.update(0, s0[n - 1]).update(n - 1, s0[0])
-    requires forall k in n - 1..s0.len() as int { s2[k] == s1[k] } && seq_perm(s2, s1)
-    ensures forall k in 0..n - 1 { !L::lt_spec(&s2[n - 1], &s2[k]) }
+    ensures forall q in 0..n - 1 { !L::lt_spec(&s0[0], &s1.take(n - 1)[q]) }
 {
-    seq_skip_eq_from(s2, s1, n - 1);
     let t1 = s1.take(n - 1);
-    let t2 = s2.take(n - 1);
-    seq_perm_prefix(s2, s1, n - 1);
     let mut j: int = 0;
     while j < n - 1
         invariant 0 <= j && j <= n - 1
@@ -762,16 +758,36 @@ lemma heap_pop_bound<T, L: SortLess<T>>(less: L, s0: Seq<T>, s1: Seq<T>, s2: Seq
         }
         j += 1;
     }
+}
+
+lemma heap_pop_bound_t2<T, L: SortLess<T>>(t1: Seq<T>, t2: Seq<T>, max_v: T)
+    requires t2.len() == t1.len() && seq_perm(t2, t1)
+    requires forall q in 0..t1.len() as int { !L::lt_spec(&max_v, &t1[q]) }
+    ensures forall k in 0..t2.len() as int { !L::lt_spec(&max_v, &t2[k]) }
+{
     let mut k: int = 0;
-    while k < n - 1
-        invariant 0 <= k && k <= n - 1
-        invariant forall q in 0..k { !L::lt_spec(&s2[n - 1], &s2[q]) }
-        decreases n - 1 - k
+    while k < t2.len() as int
+        invariant 0 <= k && k <= t2.len() as int
+        invariant forall q in 0..k { !L::lt_spec(&max_v, &t2[q]) }
+        decreases t2.len() as int - k
     {
         seq_perm_has(t2, t1, k);
-        assert t2[k] == s2[k] && s2[n - 1] == s0[0] by {};
         k += 1;
     }
+}
+
+lemma heap_pop_bound<T, L: SortLess<T>>(less: L, s0: Seq<T>, s1: Seq<T>, s2: Seq<T>, n: int)
+    requires L::ordered() && 2 <= n && n <= s0.len() && s1.len() == s0.len() && s2.len() == s0.len()
+    requires seq_heap_less::<T, L>(s0, n)
+    requires s1 == s0.update(0, s0[n - 1]).update(n - 1, s0[0])
+    requires forall k in n - 1..s0.len() as int { s2[k] == s1[k] } && seq_perm(s2, s1)
+    ensures forall k in 0..n - 1 { !L::lt_spec(&s2[n - 1], &s2[k]) }
+{
+    seq_skip_eq_from(s2, s1, n - 1);
+    seq_perm_prefix(s2, s1, n - 1);
+    heap_pop_bound_t1::<T, L>(less, s0, s1, n);
+    heap_pop_bound_t2::<T, L>(s1.take(n - 1), s2.take(n - 1), s0[0]);
+    assert s2[n - 1] == s0[0] by {};
 }
 
 lemma heap_sort_step<T, L: SortLess<T>>(sb: Seq<T>, sn: Seq<T>, end: int, n: int)
@@ -1717,6 +1733,18 @@ lemma range_le_join_right<T, L: SortLess<T>>(s: Seq<T>, a0: int, a1: int, b0: in
     ensures range_le::<T, L>(s, a0, a1, b0, b2)
 {}
 
+lemma seq_perm_sub_has<T>(a: Seq<T>, b: Seq<T>, lo: int, hi: int, idx: int)
+    requires 0 <= lo && lo <= idx && idx < hi && hi <= a.len() && b.len() == a.len()
+    requires seq_perm(a.subrange(lo, hi), b.subrange(lo, hi))
+    ensures exists k in lo..hi { b[k] == a[idx] }
+{
+    let asub = a.subrange(lo, hi);
+    let bsub = b.subrange(lo, hi);
+    assert asub[idx - lo] == a[idx] by {};
+    seq_perm_has(asub, bsub, idx - lo);
+    assert forall q in 0..bsub.len() as int { bsub[q] == b[lo + q] } by {};
+}
+
 lemma range_le_from_piv<T, L: SortLess<T>>(less: L, s: Seq<T>, lo: int, mid: int, hi: int)
     requires L::ordered() && 0 <= lo && lo <= mid && mid < hi && hi <= s.len()
     requires range_lt_elem::<T, L>(s, lo, mid, mid) && elem_le_range::<T, L>(s, mid, mid + 1, hi)
@@ -1908,18 +1936,12 @@ lemma range_lt_elem_perm<T, L: SortLess<T>>(a: Seq<T>, b: Seq<T>, lo: int, hi: i
     }
 }
 
-lemma equal_prefix_facts<T, L: SortLess<T>>(less: L, s: Seq<T>, p: int, lo: int, lo2: int, hi: int)
+lemma equal_prefix_equiv<T, L: SortLess<T>>(less: L, s: Seq<T>, p: int, lo: int, lo2: int, hi: int)
     requires L::ordered() && 0 <= p && p < lo && lo < lo2 && lo2 <= hi && hi <= s.len()
-    requires elem_le_range::<T, L>(s, p, lo, hi)
-    requires !L::lt_spec(&s[p], &s[lo])
+    requires elem_le_range::<T, L>(s, p, lo, hi) && !L::lt_spec(&s[p], &s[lo])
     requires forall q in lo..lo2 { !L::lt_spec(&s[lo], &s[q]) }
-    requires forall q in lo2..hi { L::lt_spec(&s[lo], &s[q]) }
-    ensures seq_sorted_range::<T, L>(s, lo, lo2)
-    ensures range_le::<T, L>(s, lo, lo2, lo2, hi)
-    ensures elem_le_range::<T, L>(s, p, lo2, hi)
-    ensures forall k in lo..lo2 { seq_partitioned_range::<T, L>(s, lo, k, hi) }
+    ensures forall x in lo..lo2 { !L::lt_spec(&s[x], &s[lo]) && !L::lt_spec(&s[lo], &s[x]) }
 {
-    // Every element in [lo, lo2) is equivalent to s[p] and s[lo]: !lt(s[lo], x) and !lt(x, s[lo]).
     let mut i = lo;
     while i < lo2
         invariant lo <= i && i <= lo2
@@ -1929,6 +1951,13 @@ lemma equal_prefix_facts<T, L: SortLess<T>>(less: L, s: Seq<T>, p: int, lo: int,
         less.lt_neg_trans(&s[i], &s[p], &s[lo]);
         i += 1;
     }
+}
+
+lemma equal_prefix_sorted<T, L: SortLess<T>>(less: L, s: Seq<T>, lo: int, lo2: int)
+    requires L::ordered() && 0 <= lo && lo < lo2 && lo2 <= s.len()
+    requires forall x in lo..lo2 { !L::lt_spec(&s[x], &s[lo]) && !L::lt_spec(&s[lo], &s[x]) }
+    ensures seq_sorted_range::<T, L>(s, lo, lo2)
+{
     let mut i2 = lo;
     while i2 < lo2 - 1
         invariant lo <= i2 && i2 <= lo2 - 1
@@ -1938,6 +1967,24 @@ lemma equal_prefix_facts<T, L: SortLess<T>>(less: L, s: Seq<T>, p: int, lo: int,
         less.lt_neg_trans(&s[i2 + 1], &s[lo], &s[i2]);
         i2 += 1;
     }
+}
+
+lemma equal_prefix_lt_trans<T, L: SortLess<T>>(less: L, a: &T, b: &T, c: &T)
+    requires L::ordered() && !L::lt_spec(a, b) && !L::lt_spec(b, a) && L::lt_spec(b, c)
+    ensures !L::lt_spec(c, a)
+{
+    if L::lt_spec(c, a) {
+        less.lt_neg_trans(a, b, c);
+        less.lt_trans(b, c, a);
+    }
+}
+
+lemma equal_prefix_range_le<T, L: SortLess<T>>(less: L, s: Seq<T>, lo: int, lo2: int, hi: int)
+    requires L::ordered() && 0 <= lo && lo < lo2 && lo2 <= hi && hi <= s.len()
+    requires forall x in lo..lo2 { !L::lt_spec(&s[x], &s[lo]) && !L::lt_spec(&s[lo], &s[x]) }
+    requires forall q in lo2..hi { L::lt_spec(&s[lo], &s[q]) }
+    ensures range_le::<T, L>(s, lo, lo2, lo2, hi)
+{
     let mut a = lo;
     while a < lo2
         invariant lo <= a && a <= lo2
@@ -1950,45 +1997,60 @@ lemma equal_prefix_facts<T, L: SortLess<T>>(less: L, s: Seq<T>, p: int, lo: int,
             invariant forall y in lo2..b { !L::lt_spec(&s[y], &s[a]) }
             decreases hi - b
         {
-            if L::lt_spec(&s[b], &s[a]) {
-                less.lt_neg_trans(&s[a], &s[lo], &s[b]);
-                less.lt_trans(&s[lo], &s[b], &s[a]);
-                less.lt_irrefl(&s[lo]);
-                less.lt_neg_trans(&s[a], &s[lo], &s[lo]);
-                if L::lt_spec(&s[lo], &s[a]) {
-                    // Impossible: !lt(s[lo], s[a]).
-                }
-            }
+            equal_prefix_lt_trans::<T, L>(less, &s[a], &s[lo], &s[b]);
             b += 1;
         }
         a += 1;
     }
+}
+
+lemma equal_prefix_part_at<T, L: SortLess<T>>(less: L, s: Seq<T>, lo: int, k: int, lo2: int, hi: int)
+    requires L::ordered() && 0 <= lo && lo <= k && k < lo2 && lo2 <= hi && hi <= s.len()
+    requires forall x in lo..lo2 { !L::lt_spec(&s[x], &s[lo]) && !L::lt_spec(&s[lo], &s[x]) }
+    requires range_le::<T, L>(s, lo, lo2, lo2, hi)
+    ensures seq_partitioned_range::<T, L>(s, lo, k, hi)
+{
+    let mut x = lo;
+    while x < k
+        invariant lo <= x && x <= k
+        invariant forall q in lo..x { !L::lt_spec(&s[k], &s[q]) }
+        decreases k - x
+    {
+        less.lt_neg_trans(&s[k], &s[lo], &s[x]);
+        x += 1;
+    }
+    let mut y = k + 1;
+    while y < lo2
+        invariant k + 1 <= y && y <= lo2
+        invariant forall q in k + 1..y { !L::lt_spec(&s[q], &s[k]) }
+        decreases lo2 - y
+    {
+        less.lt_neg_trans(&s[y], &s[lo], &s[k]);
+        y += 1;
+    }
+}
+
+lemma equal_prefix_facts<T, L: SortLess<T>>(less: L, s: Seq<T>, p: int, lo: int, lo2: int, hi: int)
+    requires L::ordered() && 0 <= p && p < lo && lo < lo2 && lo2 <= hi && hi <= s.len()
+    requires elem_le_range::<T, L>(s, p, lo, hi)
+    requires !L::lt_spec(&s[p], &s[lo])
+    requires forall q in lo..lo2 { !L::lt_spec(&s[lo], &s[q]) }
+    requires forall q in lo2..hi { L::lt_spec(&s[lo], &s[q]) }
+    ensures seq_sorted_range::<T, L>(s, lo, lo2)
+    ensures range_le::<T, L>(s, lo, lo2, lo2, hi)
+    ensures elem_le_range::<T, L>(s, p, lo2, hi)
+    ensures forall k in lo..lo2 { seq_partitioned_range::<T, L>(s, lo, k, hi) }
+{
+    equal_prefix_equiv::<T, L>(less, s, p, lo, lo2, hi);
+    equal_prefix_sorted::<T, L>(less, s, lo, lo2);
+    equal_prefix_range_le::<T, L>(less, s, lo, lo2, hi);
     let mut k = lo;
     while k < lo2
         invariant lo <= k && k <= lo2
         invariant forall c in lo..k { seq_partitioned_range::<T, L>(s, lo, c, hi) }
         decreases lo2 - k
     {
-        let mut x = lo;
-        while x < k
-            invariant lo <= x && x <= k
-            invariant forall q in lo..x { !L::lt_spec(&s[k], &s[q]) }
-            decreases k - x
-        {
-            less.lt_neg_trans(&s[k], &s[lo], &s[x]);
-            x += 1;
-        }
-        let mut y = k + 1;
-        while y < hi
-            invariant k + 1 <= y && y <= hi
-            invariant forall q in k + 1..y { !L::lt_spec(&s[q], &s[k]) }
-            decreases hi - y
-        {
-            if y < lo2 {
-                less.lt_neg_trans(&s[y], &s[lo], &s[k]);
-            }
-            y += 1;
-        }
+        equal_prefix_part_at::<T, L>(less, s, lo, k, lo2, hi);
         k += 1;
     }
 }
@@ -3684,6 +3746,23 @@ lemma pdq_heap_pop_sorted<T, L: SortLess<T>>(sb: Seq<T>, s: Seq<T>, lo: int, end
     }
 }
 
+lemma pdq_heap_pop_max_all<T, L: SortLess<T>>(less: L, sb: Seq<T>, lo: int, end: int)
+    requires L::ordered() && 0 <= lo && lo + 1 < end && end <= sb.len()
+    requires sub_heap_from::<T, L>(sb, lo, 0, end - lo)
+    ensures forall x in lo..end { !L::lt_spec(&sb[lo], &sb[x]) }
+{
+    let n = end - lo;
+    let mut a = lo;
+    while a < end
+        invariant lo <= a && a <= end
+        invariant forall x in lo..a { !L::lt_spec(&sb[lo], &sb[x]) }
+        decreases end - a
+    {
+        sub_heap_max::<T, L>(less, sb, lo, n, a - lo);
+        a += 1;
+    }
+}
+
 lemma pdq_heap_pop_range<T, L: SortLess<T>>(less: L, sb: Seq<T>, s: Seq<T>, lo: int, end: int, hi: int)
     requires L::ordered() && 0 <= lo && lo + 1 < end && end <= hi && hi <= sb.len()
     requires sub_heap_from::<T, L>(sb, lo, 0, end - lo)
@@ -3691,36 +3770,7 @@ lemma pdq_heap_pop_range<T, L: SortLess<T>>(less: L, sb: Seq<T>, s: Seq<T>, lo: 
     requires s == sb.update(lo, sb[end - 1]).update(end - 1, sb[lo])
     ensures range_le::<T, L>(s, lo, end - 1, end - 1, hi)
 {
-    let n = end - lo;
-    let mut a = lo;
-    while a < end - 1
-        invariant lo <= a && a <= end - 1
-        invariant forall x in lo..a { forall y in end - 1..hi { !L::lt_spec(&s[y], &s[x]) } }
-        decreases end - 1 - a
-    {
-        let mut b = end - 1;
-        while b < hi
-            invariant end - 1 <= b && b <= hi
-            invariant forall y in end - 1..b { !L::lt_spec(&s[y], &s[a]) }
-            decreases hi - b
-        {
-            if b == end - 1 {
-                if a == lo {
-                    sub_heap_max::<T, L>(less, sb, lo, n, n - 1);
-                    assert s[end - 1] == sb[lo] && s[a] == sb[end - 1] by {};
-                } else {
-                    sub_heap_max::<T, L>(less, sb, lo, n, a - lo);
-                    assert s[end - 1] == sb[lo] && s[a] == sb[a] by {};
-                }
-            } else if a == lo {
-                assert s[b] == sb[b] && s[a] == sb[end - 1] by {};
-            } else {
-                assert s[b] == sb[b] && s[a] == sb[a] by {};
-            }
-            b += 1;
-        }
-        a += 1;
-    }
+    pdq_heap_pop_max_all::<T, L>(less, sb, lo, end);
 }
 
 lemma pdq_heap_pop_step<T, L: SortLess<T>>(less: L, sb: Seq<T>, s: Seq<T>, lo: int, end: int, hi: int)
@@ -4081,6 +4131,22 @@ lemma pdq_eq_step_cf<T, L: SortLess<T>>(
     }
 }
 
+lemma elem_le_range_eq_outside<T, L: SortLess<T>>(s: Seq<T>, sb: Seq<T>, lo: int, mid: int, hi: int)
+    requires 0 <= lo && lo <= mid && mid < hi && hi <= sb.len() && s.len() == sb.len()
+    requires seq_eq_outside(s, sb, lo, mid) && elem_le_range::<T, L>(sb, mid, mid + 1, hi)
+    ensures elem_le_range::<T, L>(s, mid, mid + 1, hi)
+{
+    seq_eq_outside_at(s, sb, lo, mid, mid);
+}
+
+lemma range_lt_elem_eq_outside<T, L: SortLess<T>>(s: Seq<T>, sb: Seq<T>, lo: int, mid: int, hi: int)
+    requires 0 <= lo && lo <= mid && mid < hi && hi <= sb.len() && s.len() == sb.len()
+    requires seq_eq_outside(s, sb, mid + 1, hi) && range_lt_elem::<T, L>(sb, lo, mid, mid)
+    ensures range_lt_elem::<T, L>(s, lo, mid, mid)
+{
+    seq_eq_outside_at(s, sb, mid + 1, hi, mid);
+}
+
 lemma pdq_left_cf<T, L: SortLess<T>>(
     less: L,
     s: Seq<T>,
@@ -4137,17 +4203,7 @@ lemma pdq_left_cf<T, L: SortLess<T>>(
         if L::ordered() {
             pdq_keep_outer::<T, L>(s, sb, s0, lo0, lo, hi, hi0, has_pred, pred);
             range_lt_elem_perm::<T, L>(s, sb, lo, mid, mid);
-            seq_eq_outside_at(s, sb, lo, mid, mid);
-            let mut q = mid + 1;
-            while q < hi
-                invariant mid + 1 <= q && q <= hi
-                invariant forall k in mid + 1..q { !L::lt_spec(&s[k], &s[mid]) }
-                decreases hi - q
-            {
-                seq_eq_outside_at(s, sb, lo, mid, q);
-                q += 1;
-            }
-            assert elem_le_range::<T, L>(s, mid, mid + 1, hi) by {};
+            elem_le_range_eq_outside::<T, L>(s, sb, lo, mid, hi);
             pdq_step_left::<T, L>(less, s, lo0, lo, mid, hi, hi0);
         } else {
             seq_perm_trans(s, sb, s0);
@@ -4213,17 +4269,7 @@ lemma pdq_right_cf<T, L: SortLess<T>>(
         if L::ordered() {
             pdq_keep_outer::<T, L>(s, sb, s0, lo0, lo, hi, hi0, has_pred, pred);
             elem_le_range_perm::<T, L>(s, sb, mid, mid + 1, hi);
-            seq_eq_outside_at(s, sb, mid + 1, hi, mid);
-            let mut q = lo;
-            while q < mid
-                invariant lo <= q && q <= mid
-                invariant forall k in lo..q { L::lt_spec(&s[k], &s[mid]) }
-                decreases mid - q
-            {
-                seq_eq_outside_at(s, sb, mid + 1, hi, q);
-                q += 1;
-            }
-            assert range_lt_elem::<T, L>(s, lo, mid, mid) by {};
+            range_lt_elem_eq_outside::<T, L>(s, sb, lo, mid, hi);
             pdq_step_right::<T, L>(less, s, lo0, lo, mid, hi, hi0);
             if has_pred {
                 assert elem_le_range::<T, L>(s, pred, lo, mid) by {};
@@ -4721,28 +4767,9 @@ lemma merge_step_front_sorted<T, L: SortLess<T>>(
     requires out_lo > d0 ==> !L::lt_spec(&picked, &d0_s[out_lo - 1])
     ensures seq_sorted_range::<T, L>(d1_s, d0, out_lo + 1) && seq_sorted_range::<T, L>(d1_s, out_hi, end)
 {
-    let mut i = d0;
-    while i < out_lo
-        invariant d0 <= i && i <= out_lo
-        invariant forall q in d0..i { !L::lt_spec(&d1_s[q + 1], &d1_s[q]) }
-        decreases out_lo - i
-    {
-        if i + 1 < out_lo {
-            assert d1_s[i] == d0_s[i] && d1_s[i + 1] == d0_s[i + 1] by {};
-        } else {
-            assert d1_s[i] == d0_s[out_lo - 1] && d1_s[i + 1] == picked by {};
-        }
-        i += 1;
-    }
-    let mut j = out_hi;
-    while j < end - 1
-        invariant out_hi <= j && (end - 1 < out_hi || j <= end - 1)
-        invariant forall q in out_hi..j { !L::lt_spec(&d1_s[q + 1], &d1_s[q]) }
-        decreases end - j
-    {
-        assert d1_s[j] == d0_s[j] && d1_s[j + 1] == d0_s[j + 1] by {};
-        j += 1;
-    }
+    assert forall q in d0..out_lo { d1_s[q] == d0_s[q] } by {};
+    assert d1_s[out_lo] == picked by {};
+    assert forall q in out_hi..end { d1_s[q] == d0_s[q] } by {};
 }
 
 lemma merge_step_front_perm_state<T>(
@@ -5180,28 +5207,9 @@ lemma merge_step_back_sorted<T, L: SortLess<T>>(
     requires out_hi < end ==> !L::lt_spec(&d0_s[out_hi], &picked)
     ensures seq_sorted_range::<T, L>(d1_s, d0, out_lo) && seq_sorted_range::<T, L>(d1_s, out_hi - 1, end)
 {
-    let mut i = d0;
-    while i < out_lo - 1
-        invariant d0 <= i && (out_lo - 1 < d0 || i <= out_lo - 1)
-        invariant forall q in d0..i { !L::lt_spec(&d1_s[q + 1], &d1_s[q]) }
-        decreases out_lo - i
-    {
-        assert d1_s[i] == d0_s[i] && d1_s[i + 1] == d0_s[i + 1] by {};
-        i += 1;
-    }
-    let mut j = out_hi - 1;
-    while j < end - 1
-        invariant out_hi - 1 <= j && j <= end - 1
-        invariant forall q in out_hi - 1..j { !L::lt_spec(&d1_s[q + 1], &d1_s[q]) }
-        decreases end - 1 - j
-    {
-        if j == out_hi - 1 {
-            assert d1_s[j] == picked && d1_s[j + 1] == d0_s[out_hi] by {};
-        } else {
-            assert d1_s[j] == d0_s[j] && d1_s[j + 1] == d0_s[j + 1] by {};
-        }
-        j += 1;
-    }
+    assert forall q in d0..out_lo { d1_s[q] == d0_s[q] } by {};
+    assert d1_s[out_hi - 1] == picked by {};
+    assert forall q in out_hi..end { d1_s[q] == d0_s[q] } by {};
 }
 
 lemma merge_step_back_perm_state<T>(
@@ -7387,26 +7395,9 @@ lemma merge_slice_finish_cf<T, L: SortLess<T>>(
             merge_finish_stable::<T, L>(orig_a, orig_b, v_mid, v_fin, a, out_lo, out_hi, l, hl, r, hr);
             merge_finish_ord::<T, L>(orig_a, orig_b, v_mid, v_fin, a, out_lo, out_hi, l, hl, r, hr);
         }
-        let mut k: int = 0;
-        while k < a
-            invariant 0 <= k && k <= a
-            invariant forall q in 0..k { v_fin.take(a)[q] == s0.take(a)[q] }
-            decreases a - k
-        {
-            seq_eq_outside_at(v_fin, s0, a, b, k);
-            k += 1;
-        }
+        assert forall q in 0..a { v_fin.take(a)[q] == s0.take(a)[q] } by {};
         assert v_fin.take(a) == s0.take(a) by {};
-        let tail = s0.len() - b;
-        let mut q: int = 0;
-        while q < tail
-            invariant 0 <= q && q <= tail
-            invariant forall k in 0..q { v_fin.skip(b)[k] == s0.skip(b)[k] }
-            decreases tail - q
-        {
-            seq_eq_outside_at(v_fin, s0, a, b, b + q);
-            q += 1;
-        }
+        assert forall k in 0..s0.len() - b { v_fin.skip(b)[k] == s0.skip(b)[k] } by {};
         assert v_fin.skip(b) == s0.skip(b) by {};
         seq_perm_sub(v_fin, s0, a, b);
         if ordered_ok {
@@ -7555,6 +7546,21 @@ lemma symmerge_one_left_sorted<T, L: SortLess<T>>(less: L, s0: Seq<T>, s1: Seq<T
     }
 }
 
+lemma symmerge_one_left_map<T>(s0: Seq<T>, s1: Seq<T>, a: int, b: int, lo: int)
+    requires 0 <= a && a + 1 <= lo && lo <= b && b <= s0.len() && s1.len() == s0.len()
+    requires s1.take(a) == s0.take(a) && s1.skip(lo) == s0.skip(lo)
+    requires s1.subrange(a, lo) == s0.subrange(a, lo).skip(1).concat(s0.subrange(a, lo).take(1))
+    ensures forall q in a..lo - 1 { s1[q] == s0[q + 1] }
+    ensures s1[lo - 1] == s0[a]
+    ensures forall q in lo..b { s1[q] == s0[q] }
+{
+    assert forall q in a..lo - 1 {
+        s1[q] == s1.subrange(a, lo)[q - a] && s0.subrange(a, lo).skip(1)[q - a] == s0[q + 1]
+    } by {};
+    assert s1[lo - 1] == s1.subrange(a, lo)[lo - 1 - a] && s1[lo - 1] == s0[a] by {};
+    assert forall q in lo..b { s1[q] == s1.skip(lo)[q - lo] && s0[q] == s0.skip(lo)[q - lo] } by {};
+}
+
 lemma symmerge_one_left_cf<T, L: SortLess<T>>(less: L, s0: Seq<T>, s1: Seq<T>, a: int, b: int, lo: int, ord_ok: bool)
     requires 0 <= a && a + 1 <= lo && lo <= b && b <= s0.len() && s1.len() == s0.len()
     requires cell_free::<T>() ==> s1.take(a) == s0.take(a) && s1.skip(lo) == s0.skip(lo) && seq_perm(s1, s0)
@@ -7576,23 +7582,7 @@ lemma symmerge_one_left_cf<T, L: SortLess<T>>(less: L, s0: Seq<T>, s1: Seq<T>, a
                 a + 1,
             ) by {};
             seq_stable_less_swap_disjoint::<T, L>(less, s0, s1, a, a + 1, lo);
-            let mut k = a;
-            while k < lo - 1
-                invariant a <= k && k <= lo - 1 && forall q in a..k { s1[q] == s0[q + 1] }
-                decreases lo - 1 - k
-            {
-                assert s1[k] == s1.subrange(a, lo)[k - a] && s0.subrange(a, lo).skip(1)[k - a] == s0[k + 1] by {};
-                k += 1;
-            }
-            assert s1[lo - 1] == s1.subrange(a, lo)[lo - 1 - a] && s1[lo - 1] == s0[a] by {};
-            let mut j = lo;
-            while j < b
-                invariant lo <= j && j <= b && forall q in lo..j { s1[q] == s0[q] }
-                decreases b - j
-            {
-                assert s1[j] == s1.skip(lo)[j - lo] && s0[j] == s0.skip(lo)[j - lo] by {};
-                j += 1;
-            }
+            symmerge_one_left_map(s0, s1, a, b, lo);
             symmerge_one_left_sorted::<T, L>(less, s0, s1, a, b, lo);
         }
     }
@@ -7639,23 +7629,12 @@ lemma symmerge_one_right_map<T>(s0: Seq<T>, s1: Seq<T>, a: int, m: int, lo: int)
     ensures s1[lo] == s0[m]
     ensures forall q in lo + 1..m + 1 { s1[q] == s0[q - 1] }
 {
-    let mut k = a;
-    while k < lo
-        invariant a <= k && k <= lo && forall q in a..k { s1[q] == s0[q] }
-        decreases lo - k
-    {
-        assert s1[k] == s1.take(lo)[k] && s0[k] == s0.take(lo)[k] by {};
-        k += 1;
-    }
+    assert forall q in a..lo { s1[q] == s1.take(lo)[q] && s0[q] == s0.take(lo)[q] } by {};
     assert s1[lo] == s1.subrange(lo, m + 1)[0] && s1[lo] == s0[m] by {};
-    let mut j = lo + 1;
-    while j < m + 1
-        invariant lo + 1 <= j && j <= m + 1 && forall q in lo + 1..j { s1[q] == s0[q - 1] }
-        decreases m + 1 - j
-    {
-        assert s1[j] == s1.subrange(lo, m + 1)[j - lo] && s0.subrange(lo, m + 1).take(m - lo)[j - lo - 1] == s0[j - 1] by {};
-        j += 1;
-    }
+
+    assert forall q in lo + 1..m + 1 {
+        s1[q] == s1.subrange(lo, m + 1)[q - lo] && s0.subrange(lo, m + 1).take(m - lo)[q - lo - 1] == s0[q - 1]
+    } by {};
 }
 
 lemma symmerge_one_right_cf<T, L: SortLess<T>>(less: L, s0: Seq<T>, s1: Seq<T>, a: int, m: int, lo: int, ord_ok: bool)
@@ -7700,38 +7679,16 @@ lemma symmerge_split_index_map<T>(s0: Seq<T>, s1: Seq<T>, a: int, start: int, m:
     ensures forall i in end..b { s1[i] == s0[i] }
 {
     if start < m && m < end {
-        let mut i = a;
-        while i < start
-            invariant a <= i && i <= start && forall q in a..i { s1[q] == s0[q] }
-            decreases start - i
-        {
-            assert s1[i] == s1.take(start)[i] && s0[i] == s0.take(start)[i] by {};
-            i += 1;
-        }
-        let mut j = start;
-        while j < mid
-            invariant start <= j && j <= mid && forall q in start..j { s1[q] == s0[m + (q - start)] }
-            decreases mid - j
-        {
-            assert s1[j] == s1.subrange(start, end)[j - start] && s0.subrange(start, end).skip(m - start)[j - start] == s0[m + (j - start)] by {};
-            j += 1;
-        }
-        let mut k = mid;
-        while k < end
-            invariant mid <= k && k <= end && forall q in mid..k { s1[q] == s0[start + (q - mid)] }
-            decreases end - k
-        {
-            assert s1[k] == s1.subrange(start, end)[k - start] && s0.subrange(start, end).take(m - start)[k - mid] == s0[start + (k - mid)] by {};
-            k += 1;
-        }
-        let mut r = end;
-        while r < b
-            invariant end <= r && r <= b && forall q in end..r { s1[q] == s0[q] }
-            decreases b - r
-        {
-            assert s1[r] == s1.skip(end)[r - end] && s0[r] == s0.skip(end)[r - end] by {};
-            r += 1;
-        }
+        assert forall q in a..start { s1[q] == s1.take(start)[q] && s0[q] == s0.take(start)[q] } by {};
+
+        assert forall q in start..mid {
+            s1[q] == s1.subrange(start, end)[q - start] && s0.subrange(start, end).skip(m - start)[q - start] == s0[m + (q - start)]
+        } by {};
+
+        assert forall q in mid..end {
+            s1[q] == s1.subrange(start, end)[q - start] && s0.subrange(start, end).take(m - start)[q - mid] == s0[start + (q - mid)]
+        } by {};
+        assert forall q in end..b { s1[q] == s1.skip(end)[q - end] && s0[q] == s0.skip(end)[q - end] } by {};
     }
 }
 
@@ -7741,15 +7698,12 @@ lemma seq_sorted_range_shift<T, L: SortLess<T>>(s0: Seq<T>, s1: Seq<T>, src_lo: 
     requires forall i in dst_lo..dst_lo + len { s1[i] == s0[src_lo + (i - dst_lo)] }
     ensures seq_sorted_range::<T, L>(s1, dst_lo, dst_lo + len)
 {
-    let mut i = dst_lo;
-    while i < dst_lo + len - 1
-        invariant dst_lo <= i && (dst_lo + len - 1 < dst_lo || i <= dst_lo + len - 1)
-        invariant forall q in dst_lo..i { !L::lt_spec(&s1[q + 1], &s1[q]) }
-        decreases dst_lo + len - i
-    {
-        assert s1[i] == s0[src_lo + (i - dst_lo)] && s1[i + 1] == s0[src_lo + (i - dst_lo) + 1] by {};
-        i += 1;
-    }
+    assert forall q in dst_lo..dst_lo + len - 1 {
+        s1[q] == s0[src_lo + (q - dst_lo)] && s1[q + 1] == s0[src_lo + (q - dst_lo) + 1] && !L::lt_spec(
+            &s0[src_lo + (q - dst_lo) + 1],
+            &s0[src_lo + (q - dst_lo)],
+        )
+    } by {};
 }
 
 lemma symmerge_split_sub_sorted<T, L: SortLess<T>>(
@@ -8465,25 +8419,15 @@ lemma powersort_inv_push(
 {
     if top > 0 {
         assert top <= powers0[top - 1] as int && powers0[top - 1] < p && p <= 64 by {};
+        assert starts1[0] == starts0[0] && starts1[top - 1] == starts0[top - 1] && powers1[top - 1] == powers0[top - 1] by {};
+    } else {
+        assert starts1[0] as int == cur_s && cur_s == lo by {};
     }
-    let mut k: int = 0;
-    while k < top + 1
-        invariant 0 <= k && k <= top + 1
-        invariant forall q in 0..k {
-            lo <= starts1[q] as int && starts1[q] as int < next_s && powers1[q] as int >= q + 1 && powers1[q] <= 64
-        }
-        decreases top + 1 - k
-    {
-        k += 1;
-    }
-    let mut j: int = 0;
-    while j < top
-        invariant 0 <= j && j <= top
-        invariant forall q in 0..j { starts1[q] < starts1[q + 1] && powers1[q] < powers1[q + 1] }
-        decreases top - j
-    {
-        j += 1;
-    }
+
+    assert forall q in 0..top + 1 {
+        lo <= starts1[q] as int && starts1[q] as int < next_s && powers1[q] as int >= q + 1 && powers1[q] <= 64
+    } by {};
+    assert forall q in 0..top { starts1[q] < starts1[q + 1] && powers1[q] < powers1[q + 1] } by {};
 }
 
 lemma powersort_stack_empty<T, L: SortLess<T>>(s: Seq<T>, starts: [usize; 65], cur_s: int)
@@ -8508,32 +8452,17 @@ lemma powersort_stack_push_cf<T, L: SortLess<T>>(
     ensures cell_free::<T>() && L::ordered() ==> powersort_stack_ok::<T, L>(s, starts1, top + 1, cur_e)
 {
     if cell_free::<T>() && L::ordered() {
-        let mut k: int = 0;
-        while k < top + 1
-            invariant 0 <= k && k <= top + 1
-            invariant forall q in 0..k {
-                seq_sorted_range::<T, L>(
-                    s,
-                    starts1[q] as int,
-                    if q + 1 < top + 1 {
-                        starts1[q + 1] as int
-                    } else {
-                        cur_e
-                    },
-                )
-            }
-            decreases top + 1 - k
-        {
-            if k < top {
-                assert starts1[k] == starts0[k] by {};
-                if k + 1 < top {
-                    assert starts1[k + 1] == starts0[k + 1] by {};
+        assert forall q in 0..top {
+            seq_sorted_range::<T, L>(
+                s,
+                starts1[q] as int,
+                if q + 1 < top + 1 {
+                    starts1[q + 1] as int
                 } else {
-                    assert k + 1 == top && starts1[k + 1] as int == cur_s by {};
-                }
-            }
-            k += 1;
-        }
+                    cur_e
+                },
+            )
+        } by {};
     }
 }
 
@@ -8544,28 +8473,7 @@ lemma powersort_stack_pop_cf<T, L: SortLess<T>>(s: Seq<T>, starts: [usize; 65], 
         T,
         L
     >(s, starts, top, starts[top] as int)
-{
-    if cell_free::<T>() && L::ordered() {
-        let mut k: int = 0;
-        while k < top
-            invariant 0 <= k && k <= top
-            invariant forall q in 0..k {
-                seq_sorted_range::<T, L>(
-                    s,
-                    starts[q] as int,
-                    if q + 1 < top {
-                        starts[q + 1] as int
-                    } else {
-                        starts[top] as int
-                    },
-                )
-            }
-            decreases top - k
-        {
-            k += 1;
-        }
-    }
-}
+{}
 
 lemma powersort_inv_bounds(starts: [usize; 65], powers: [u32; 65], top: int, lo: int, cur_s: int)
     requires 0 <= top && top <= 64 && powersort_stack_inv(starts, powers, top, lo, cur_s)
@@ -10481,17 +10389,7 @@ lemma quick_part_below_ord<T, L: SortLess<T>>(
         invariant forall q in a..k { !L::lt_spec(&piv0, &s1[q]) && !L::lt_spec(&s1[q], &piv0) }
         decreases hi - k
     {
-        seq_perm_has(s1.subrange(lo, hi), sb.subrange(lo, hi), k - lo);
-        let mut f: int = 0;
-        while f < hi - lo && sb.subrange(lo, hi)[f] != s1.subrange(lo, hi)[k - lo]
-            invariant 0 <= f && f <= hi - lo && forall p in 0..f {
-                sb.subrange(lo, hi)[p] != s1.subrange(lo, hi)[k - lo]
-            }
-            decreases hi - lo - f
-        {
-            f += 1;
-        }
-        assert s1[k] == sb[lo + f] by {};
+        seq_perm_sub_has(s1, sb, lo, hi, k);
         if has_max {
             less.lt_neg_trans(&piv0, &mx0, &s1[k]);
         }
@@ -11533,20 +11431,12 @@ lemma radix_sorted_low_push<T>(fb: Seq<T>, x: T, signed: bool, d: int)
     ensures radix_sorted_low(fb.push(x), signed, d)
 {
     let out = fb.push(x);
-    let mut i: int = 0;
-    while i < out.len() as int - 1
-        invariant 0 <= i && (out.len() < 2 || i <= out.len() as int - 1)
-        invariant forall q in 0..i {
+    if fb.len() > 0 {
+        assert out[fb.len() - 1] == fb[fb.len() - 1] && out[fb.len()] == x by {};
+
+        assert forall q in 0..out.len() as int - 1 {
             radix_low(radix_key::<T>(&out[q], signed), d) <= radix_low(radix_key::<T>(&out[q + 1], signed), d)
-        }
-        decreases out.len() - i
-    {
-        if i < fb.len() as int - 1 {
-            assert out[i] == fb[i] && out[i + 1] == fb[i + 1] by {};
-        } else {
-            assert i == fb.len() as int - 1 && out[i] == fb[fb.len() as int - 1] && out[i + 1] == x by {};
-        }
-        i += 1;
+        } by {};
     }
 }
 

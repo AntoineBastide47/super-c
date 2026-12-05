@@ -598,7 +598,7 @@ fn put_rel(out: &mut Vector<u8>, r: ob::ORel, symix: &Vector<u32>) {
         len = 3;
     }
     if r.addend != 0 && ty != RT_UNSIGNED {
-        assert(r.addend >= -(1i64 << 23) && r.addend < 1i64 << 23, "macho: addend overflows ARM64_RELOC_ADDEND");
+        assert(r.addend >= -0x800000 && r.addend <= 0x7FFFFF, "macho: ARM64_RELOC_ADDEND out of 24-bit signed range");
         ob::w32(out, r.off);
         ob::w32(out, r.addend as u32 & 0xFFFFFF | 2u32 << 25 | RT_ADDEND << 28);
     }

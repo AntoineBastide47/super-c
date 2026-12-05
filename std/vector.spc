@@ -639,6 +639,26 @@ extend<T: Default, A: Allocator> Vector<T, A> {
 }
 
 extend<T: Copy, A: Allocator> Vector<T, A> {
+    /// Drop every element in O(1); `T: Copy` has no `free` to run (capacity unchanged).
+    pub const fn clear_copy(self: &mut Vector<T, A>)
+        ensures self.view() == Seq::<T>::empty()
+    {
+        self.len = 0;
+    }
+
+    /// Shorten to `new_len` elements in O(1); `T: Copy` has no `free` to run.
+    pub const fn truncate_copy(self: &mut Vector<T, A>, new_len: usize)
+        ensures new_len as int >= old(self.view()).len() ==> self.view() == old(self.view())
+        ensures new_len as int < old(self.view()).len() ==> self.view() == old(self.view()).take(new_len as int)
+    {
+        let n = self.len;
+        ghost let b0 = block(self.ptr);
+        self.len = new_len.min(n);
+        if new_len < n {
+            take_take(b0, n as int, new_len as int);
+        }
+    }
+
     /// Overwrite with `n` copies of `x`, reusing the buffer in one write pass.
     pub fn assign_fill(self: &mut Vector<T, A>, n: usize, x: T)
         panics if n as int > Vector::<T, A>::max_len()

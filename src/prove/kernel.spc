@@ -164,15 +164,15 @@ extend<const B: usize> Proof<B> {
         };
     }
 
-    pub(package) fn clear(self: &mut Self) {
-        self.facts.clear();
-        self.cargs.clear();
-        self.nodes.clear();
-        self.mults.clear();
-        self.trees.clear();
-        self.cuts.clear();
-        self.prods.clear();
-        self.monos.clear();
+    pub(package) const fn clear(self: &mut Self) {
+        self.facts.clear_copy();
+        self.cargs.clear_copy();
+        self.nodes.clear_copy();
+        self.mults.clear_copy();
+        self.trees.clear_copy();
+        self.cuts.clear_copy();
+        self.prods.clear_copy();
+        self.monos.clear_copy();
         self.end = X_LA;
         self.p = NONE;
         self.q = NONE;
@@ -214,7 +214,7 @@ fn add_le<const B: usize>(
     lin: &mut Vector<LinTerm<B>>,
     stack: &mut Vector<LinTerm<B>>,
 ) bool {
-    lin.clear();
+    lin.clear_copy();
     let mut k = wide::<B>(off);
     if !lin_form(tm, a, Num::<B>::one(), &mut k, lin, stack) || !lin_form(tm, b, wide::<B>(-1), &mut k, lin, stack) {
         return false;
@@ -306,14 +306,17 @@ extend<const B: usize> Built<B> {
 
 const HINT_SAT: u32 = NONE - 1;
 
-// Scan hint clause `lits[cs..ce]` under 3-state `val` (0 unset, 1 true, 2 false):
+// Scan hint clause `lp[cs..ce]` under 3-state `vp` (0 unset, 1 true, 2 false):
 // returns HINT_SAT if satisfied or >= 2 unset literals, NONE if all false (conflict), else the sole unset lit.
-@inline
-const fn scan_hint(lits: []u32, cs: usize, ce: usize, val: []u8) u32 {
+@always_inline
+const fn scan_hint(lp: *const u32, cs: usize, ce: usize, vp: *const u8, nl: u32) u32 {
     let mut free = NONE;
     for q in cs..ce {
-        let l = lits[q];
-        let v = val[l as usize];
+        let l = unsafe lp[q];
+        if l >= nl {
+            return HINT_SAT;
+        }
+        let v = unsafe vp[l as usize];
         if v == 1 {
             return HINT_SAT;
         }
@@ -332,77 +335,101 @@ pub(package) struct Lrat {
     spans: Vector<u64>, // ls << 32 | (ls + n)
     val: Vector<u8>, // 0 unset, 1 true, 2 false (always all-0 between steps)
     touched: Vector<u32>,
+    touched_len: usize,
 }
 
 extend Lrat {
     pub(package) fn new() Lrat {
-        return Lrat { spans: Vector::<u64>::new(), val: Vector::<u8>::new(), touched: Vector::<u32>::new() };
+        return Lrat {
+            spans: Vector::<u64>::new(),
+            val: Vector::<u8>::new(),
+            touched: Vector::<u32>::new(),
+            touched_len: 0,
+        };
     }
 
     // Whether `proof` (steps `id, n, n literals, m, m hints`) derives the empty clause from `cnf`. The
     // clauses of `cnf` have ids 1 to its count; each step adds the next id. A step holds when its hints,
     // each an earlier clause, become unit in turn and then empty under the negation of its literals.
     pub(package) fn check(self: &mut Self, cnf: &Cnf, proof: &Vector<u32>) bool {
-        let m = cnf.ends.len() as u32;
-        self.spans.clear();
-        let nl = 2 * cnf.nv as usize;
+        let m = cnf.ends_len as u32;
+        self.spans.clear_copy();
+        let nv = cnf.nv as usize;
+        let nl = 2 * nv;
+        let nl32 = nl as u32;
         if self.val.len() < nl {
             self.val.resize_default(nl);
+            self.touched.resize_default(nv);
         }
-        let cnf_lits = cnf.lits.as_slice();
-        let pf_lits = proof.as_slice();
+        let cnf_lp = cnf.p_lits;
+        let cnf_ep = cnf.p_ends;
+        let cnf_lits_len = cnf.lits_len;
+        let pf_len = proof.len();
+        let pf_p = proof.as_ptr();
+        let vp = self.val.as_mut_ptr();
+        let tp = self.touched.as_mut_ptr();
         let mut p: usize = 0;
-        for _s in 0..proof.len() {
-            if p + 2 > proof.len() {
+        for _s in 0..pf_len {
+            if p + 2 > pf_len {
                 return false;
             }
-            let id = proof[p];
-            let n = proof[p + 1] as usize;
-            if id != m + self.spans.len() as u32 + 1 || p + 3 + n > proof.len() {
+            let id = unsafe pf_p[p];
+            let n = (unsafe pf_p[p + 1]) as usize;
+            if id != m + self.spans.len() as u32 + 1 || p + 3 + n > pf_len {
                 return false;
             }
             let ls = p + 2;
-            let nh = proof[ls + n] as usize;
+            let nh = (unsafe pf_p[ls + n]) as usize;
             let hs = ls + n + 1;
-            if hs + nh > proof.len() {
+            if hs + nh > pf_len {
                 return false;
             }
             p = hs + nh;
-            self.touched.clear();
+            self.touched_len = 0;
             let mut holds = false;
             for j in ls..ls + n {
-                let l = proof[j];
-                if l >= 2 * cnf.nv {
+                let l = unsafe pf_p[j];
+                if l >= nl32 {
                     self.undo();
                     return false;
                 }
                 // A literal and its negation: the clause holds by itself.
-                if self.val[l as usize] == 1 {
+                if unsafe vp[l as usize] == 1 {
                     holds = true;
                 }
-                self.set(l ^ 1);
+                let nl_l = (l ^ 1) as usize;
+                if unsafe vp[nl_l] == 0 {
+                    unsafe vp[nl_l] = 1;
+                    unsafe vp[l as usize] = 2;
+                    unsafe tp[self.touched_len] = l ^ 1;
+                    self.touched_len += 1;
+                }
             }
+            let sp_p = self.spans.as_ptr();
             for j in hs..hs + nh {
                 if holds {
                     break;
                 }
-                let h = proof[j];
+                let h = unsafe pf_p[j];
                 if h == 0 || h >= id {
                     self.undo();
                     return false;
                 }
-                let res = if h == 1 {
-                    scan_hint(cnf_lits, 0, cnf.ends[0] as usize, &self.val)
-                } else if h <= m {
-                    scan_hint(
-                        cnf_lits,
-                        cnf.ends[(h - 2) as usize] as usize,
-                        cnf.ends[(h - 1) as usize] as usize,
-                        &self.val,
-                    )
+                let res = if h <= m {
+                    let cs = if h == 1 {
+                        0usize
+                    } else {
+                        (unsafe cnf_ep[(h - 2) as usize]) as usize
+                    };
+                    let ce = (unsafe cnf_ep[(h - 1) as usize]) as usize;
+                    if cs > ce || ce > cnf_lits_len {
+                        HINT_SAT
+                    } else {
+                        scan_hint(cnf_lp, cs, ce, vp, nl32)
+                    }
                 } else {
-                    let sp = self.spans[(h - m - 1) as usize];
-                    scan_hint(pf_lits, (sp >> 32) as usize, (sp & 0xFFFFFFFFu64) as usize, &self.val)
+                    let sp = unsafe sp_p[(h - m - 1) as usize];
+                    scan_hint(pf_p, (sp >> 32) as usize, (sp & 0xFFFFFFFFu64) as usize, vp, nl32)
                 };
                 if res == HINT_SAT {
                     self.undo();
@@ -411,7 +438,13 @@ extend Lrat {
                 if res == NONE {
                     holds = true;
                 } else {
-                    self.set(res);
+                    let rl = res as usize;
+                    if unsafe vp[rl] == 0 {
+                        unsafe vp[rl] = 1;
+                        unsafe vp[rl ^ 1] = 2;
+                        unsafe tp[self.touched_len] = res;
+                        self.touched_len += 1;
+                    }
                 }
             }
             self.undo();
@@ -426,22 +459,15 @@ extend Lrat {
         return false;
     }
 
-    @always_inline
-    fn set(self: &mut Self, l: u32) {
-        if self.val[l as usize] == 0 {
-            self.val.set(l as usize, 1);
-            self.val.set((l ^ 1) as usize, 2);
-            self.touched.push(l);
+    const fn undo(self: &mut Self) {
+        let tp = self.touched.as_ptr();
+        let vp = self.val.as_mut_ptr();
+        for j in 0..self.touched_len {
+            let l = (unsafe tp[j]) as usize;
+            unsafe vp[l] = 0;
+            unsafe vp[l ^ 1] = 0;
         }
-    }
-
-    fn undo(self: &mut Self) {
-        for j in 0..self.touched.len() {
-            let l = self.touched[j] as usize;
-            self.val.set(l, 0);
-            self.val.set(l ^ 1, 0);
-        }
-        self.touched.clear();
+        self.touched_len = 0;
     }
 }
 
@@ -466,11 +492,16 @@ pub(package) struct Kernel<const B: usize> {
     lend: Vector<u32>,
     lmask: Vector<u64>,
     have: Vector<u64>,
+    sub_stamp: Vector<u32>,
+    sub_bits: Vector<u8>,
+    sub_now: u32,
     // The lemmas by their least literal (`subsumed`); the first lemma of the current refutation, and the
     // earlier ones it used (`seal`).
     lwatch: Map<u64, Vector<u32>>,
     call0: u32,
     lused: Vector<u32>,
+    lused_stamp: Vector<u32>,
+    lused_now: u32,
     // What the skeleton holds of the current refutation (`seal`): its formulas, the lemmas before
     // `sk_lems`, and the earlier refutations' lemmas `lused` names before `sk_used`.
     sk_on: bool,
@@ -512,10 +543,10 @@ const U_LIT: u64 = 3;
 // a matching `T_UPD` key or in-bounds `T_AGG` element, `(NONE, base)` on reaching a non-`T_UPD`,
 // non-`T_AGG` term, or `(NONE, NONE)` when blocked on a non-constant key or step bound.
 const fn sel_walk<const B: usize>(tm: &Terms<B>, u0: u32, k: u32) (u32, u32) {
-    let kx = tm.at(k);
+    let kx = tm.ref_at(k);
     let mut u = u0;
     for _s in 0..LIN_MAX {
-        let x = tm.at(u);
+        let x = tm.ref_at(u);
         if x.op == T_AGG {
             let v = if kx.op == T_INT && !kx.k.is_negative() && kx.k < wide::<B>(x.b) {
                 tm.args[(x.a + kx.k.to_i64() as u32) as usize]
@@ -528,7 +559,7 @@ const fn sel_walk<const B: usize>(tm: &Terms<B>, u0: u32, k: u32) (u32, u32) {
             return NONE, u;
         }
         let k2 = tm.args[(x.a + 1) as usize];
-        let k2x = tm.at(k2);
+        let k2x = tm.ref_at(k2);
         if k2 == k || kx.op == T_INT && k2x.op == T_INT && k2x.k == kx.k {
             return tm.args[(x.a + 2) as usize], NONE;
         }
@@ -551,9 +582,9 @@ pub(package) const fn sel_fold<const B: usize>(tm: &Terms<B>, u0: u32, k: u32) u
 // constant keys to an operand neither an aggregate nor an update, that operand's member `k` where the
 // table holds it (`Terms::find_sel`), else NONE.
 pub(package) const fn sel_fold_read<const B: usize>(tm: &Terms<B>, u0: u32, s: u32) u32 {
-    let x = tm.at(s);
+    let x = tm.ref_at(s);
     let (v, base) = sel_walk(tm, u0, x.b);
-    if v != NONE || base == NONE || base == u0 || tm.at(x.b).op != T_INT {
+    if v != NONE || base == NONE || base == u0 || tm.ref_at(x.b).op != T_INT {
         return v;
     }
     return tm.find_sel(base, x.b, x.w, x.sg);
@@ -567,8 +598,10 @@ pub(package) const SEQ_VIEWA: u64 = 10;
 
 // Whether term `t` applies sequence function `op` (`Prover::sq_of`).
 pub(package) const fn seq_term<const B: usize>(tm: &Terms<B>, t: u32, op: u64) bool {
-    let x = tm.at(t);
-    return x.op == T_CALL && x.k == Num::<B>::one().shl(72) + u64_val::<B>(op);
+    let x = tm.ref_at(t);
+    return x.op == T_CALL && x.k.limb(0) == op && x.k.limb(1) == 256 && x.k == Num::<B>::one().shl(72) + u64_val::<B>(
+        op,
+    );
 }
 
 // Whether `b` is the member that element read `a` (`SEQ_AT` of index `i`) names in view `v` of array `x`
@@ -578,19 +611,17 @@ pub(package) const fn seq_fold<const B: usize>(tm: &Terms<B>, a: u32, v: u32, b:
     if !seq_term(tm, v, SEQ_VIEWA) {
         return false;
     }
-    let i = tm.args[(tm.at(a).a + 1) as usize];
-    let x = tm.args[tm.at(v).a as usize];
-    if tm.at(x).op == T_AGG || tm.at(x).op == T_UPD {
+    let i = tm.args[(tm.ref_at(a).a + 1) as usize];
+    let x = tm.args[tm.ref_at(v).a as usize];
+    let xx = tm.ref_at(x);
+    if xx.op == T_AGG || xx.op == T_UPD {
         return sel_fold(tm, x, i) == b;
     }
-    if tm.at(b).op != T_SEL {
+    let bx = tm.ref_at(b);
+    if bx.op != T_SEL || bx.a != x {
         return false;
     }
-    let bx = tm.at(b);
-    if bx.a != x {
-        return false;
-    }
-    let (ix, kx) = (tm.at(i), tm.at(bx.b));
+    let (ix, kx) = (tm.ref_at(i), tm.ref_at(bx.b));
     return bx.b == i || ix.op == T_INT && kx.op == T_INT && ix.k == kx.k;
 }
 
@@ -641,7 +672,12 @@ extend<const B: usize> Kernel<B> {
             self.forget();
         }
         self.call0 = self.lend.len() as u32;
-        self.lused.clear();
+        self.lused.clear_copy();
+        self.lused_now = self.lused_now.wrapping_add(1);
+        if self.lused_now == 0 {
+            self.lused_stamp.as_mut_slice().fill(0);
+            self.lused_now = 1;
+        }
         self.sk_on = false;
     }
 
@@ -652,7 +688,7 @@ extend<const B: usize> Kernel<B> {
 
     // The literals of the last lemma accepted, into `out`.
     pub(package) fn last_lemma(self: &Self, out: &mut Vector<u64>) {
-        out.clear();
+        out.clear_copy();
         let id = self.lend.len() - 1;
         for q in self.lemma_start(id)..self.lend[id] as usize {
             out.push(self.lems[q]);
@@ -669,9 +705,9 @@ extend<const B: usize> Kernel<B> {
 
     /// Drop every lemma: their terms are gone.
     pub(package) fn forget(self: &mut Self) {
-        self.lems.clear();
-        self.lend.clear();
-        self.lmask.clear();
+        self.lems.clear_copy();
+        self.lend.clear_copy();
+        self.lmask.clear_copy();
         self.lwatch.clear();
     }
 
@@ -713,7 +749,7 @@ extend<const B: usize> Kernel<B> {
     }
 
     fn accept(self: &mut Self, lits: &Vector<u64>) {
-        self.have.clear();
+        self.have.clear_copy();
         self.have.extend_copy(lits);
         self.have.sort();
         let id = self.lend.len() as u32;
@@ -746,7 +782,8 @@ extend<const B: usize> Kernel<B> {
             hmask |= 1u64 << (x.wrapping_mul(0x9e3779b97f4a7c15) >> 58);
         }
         let n = lits.len();
-        let mut sorted = false;
+        let mut indexed = false;
+        let mut now: u32 = 0;
         let mut found = false;
         for i in 0..n {
             let l0 = lits[i];
@@ -765,19 +802,48 @@ extend<const B: usize> Kernel<B> {
                 }
                 let mut all = true;
                 if e - s != 1 {
-                    if !sorted {
-                        self.have.clear();
-                        self.have.extend_copy(lits);
-                        self.have.sort();
-                        sorted = true;
-                    }
-                    let mut k: usize = 0;
-                    for q in s..e {
-                        let target = self.lems[q];
-                        while k < self.have.len() && self.have[k] < target {
-                            k += 1;
+                    if !indexed {
+                        self.sub_now = self.sub_now.wrapping_add(1);
+                        if self.sub_now == 0 {
+                            self.sub_stamp.as_mut_slice().fill(0);
+                            self.sub_now = 1;
                         }
-                        if k == self.have.len() || self.have[k] != target {
+                        now = self.sub_now;
+                        let mut max_ti: usize = 0;
+                        for j in 0..n {
+                            let ti = (lits[j] >> 3) as usize;
+                            if ti > max_ti {
+                                max_ti = ti;
+                            }
+                        }
+                        if self.sub_stamp.len() <= max_ti {
+                            self.sub_stamp.resize_default(max_ti + 1);
+                            self.sub_bits.resize_default(max_ti + 1);
+                        }
+                        let stp = self.sub_stamp.as_mut_ptr();
+                        let btp = self.sub_bits.as_mut_ptr();
+                        let lp = lits.as_ptr();
+                        for j in 0..n {
+                            let l = unsafe lp[j];
+                            let ti = (l >> 3) as usize;
+                            let bit = 1u8 << (l & 7) as u8;
+                            if unsafe stp[ti] == now {
+                                unsafe btp[ti] = unsafe btp[ti] | bit;
+                            } else {
+                                unsafe stp[ti] = now;
+                                unsafe btp[ti] = bit;
+                            }
+                        }
+                        indexed = true;
+                    }
+                    let slen = self.sub_stamp.len();
+                    let stp = self.sub_stamp.as_ptr();
+                    let btp = self.sub_bits.as_ptr();
+                    let lemp = self.lems.as_ptr();
+                    for q in s..e {
+                        let target = unsafe lemp[q];
+                        let ti = (target >> 3) as usize;
+                        if ti >= slen || unsafe stp[ti] != now || (unsafe btp[ti] & 1u8 << (target & 7) as u8) == 0 {
                             all = false;
                             break;
                         }
@@ -788,7 +854,11 @@ extend<const B: usize> Kernel<B> {
                     if idu >= self.call0 {
                         return true;
                     }
-                    if !self.lused.contains(&idu) {
+                    if self.lused_stamp.len() <= id {
+                        self.lused_stamp.resize_default(self.lend.len());
+                    }
+                    if self.lused_stamp[id] != self.lused_now {
+                        self.lused_stamp.set(id, self.lused_now);
                         self.lused.push(idu);
                     }
                     found = true;
@@ -833,7 +903,7 @@ extend<const B: usize> Kernel<B> {
             return false;
         }
         if !self.sk_on {
-            self.sk_hyps.clear();
+            self.sk_hyps.clear_copy();
             self.sk_hyps.extend_copy(hyps);
             self.sk_goal = goal;
             self.sk.reset(false);
@@ -857,7 +927,7 @@ extend<const B: usize> Kernel<B> {
             } else {
                 self.lused[(self.sk_used + j - n) as usize] as usize
             };
-            c.clear();
+            c.clear_copy();
             for q in self.lemma_start(id)..self.lend[id] as usize {
                 c.push(self.lems[q]);
             }
@@ -874,7 +944,7 @@ extend<const B: usize> Kernel<B> {
     // The bits of the theory literals `lits`, as clauses (`bits`), for a SAT refutation.
     pub(package) fn blast(self: &mut Self, tm: &Terms<B>, lits: &Vector<u64>) bool {
         self.bl.reset(true);
-        self.blits.clear();
+        self.blits.clear_copy();
         self.blits.extend_copy(lits);
         return self.bl.assert_tlits(tm, lits);
     }
@@ -892,14 +962,12 @@ extend<const B: usize> Kernel<B> {
 
     // Push a unit assumption literal `lit` onto the `blast_all` CNF (paired with `blast_pop`).
     pub(package) fn blast_push(self: &mut Self, lit: u32) {
-        self.bl.cnf.lits.push(lit);
-        self.bl.cnf.end();
+        self.bl.cnf.push_unit(lit);
     }
 
     // Pop the last unit assumption pushed by `blast_push`.
-    pub(package) fn blast_pop(self: &mut Self) {
-        let _ = self.bl.cnf.lits.pop();
-        let _ = self.bl.cnf.ends.pop();
+    pub(package) const fn blast_pop(self: &mut Self) {
+        self.bl.cnf.pop_unit();
     }
 
     // Whether `proof` refutes the clauses of `blast_all` (LRAT-checked).
@@ -937,11 +1005,11 @@ extend<const B: usize> Kernel<B> {
 
     // Whether proof `pf` refutes the branch `st`: every fact and every tree it uses is valid.
     pub(package) fn check(self: &mut Self, tm: &Terms<B>, st: &Stated<B>, pf: &Proof<B>) bool {
-        self.used.clear();
+        self.used.clear_copy();
         self.ncut = 0;
-        self.cut_ok.clear();
-        self.cut_rows.clear();
-        self.cut_pool.clear();
+        self.cut_ok.clear_copy();
+        self.cut_rows.clear_copy();
+        self.cut_pool.clear_copy();
         for i in 0..pf.facts.len() {
             if !self.fact(tm, st, pf, i as u32) {
                 return false;
@@ -1119,15 +1187,15 @@ extend<const B: usize> Kernel<B> {
         if t.root as usize >= pf.nodes.len() {
             return false;
         }
-        self.path.clear();
-        self.todo.clear();
+        self.path.clear_copy();
+        self.todo.clear_copy();
         self.todo.push(Visit { node: t.root, depth: 0, mark: NO_MARK });
         for _s in 0..pf.nodes.len() + 1 {
             if self.todo.len() == 0 {
                 return true;
             }
             let e = self.todo.pop().unwrap();
-            self.path.truncate(e.depth as usize);
+            self.path.truncate_copy(e.depth as usize);
             if e.mark != NO_MARK {
                 self.path.push(e.mark);
             }
@@ -1156,7 +1224,7 @@ extend<const B: usize> Kernel<B> {
         if nd.ms as usize + nd.mn as usize > pf.mults.len() || nd.mn == 0 {
             return false;
         }
-        self.acc.clear();
+        self.acc.clear_copy();
         let mut total = Num::<B>::zero();
         for j in nd.ms..nd.ms + nd.mn {
             let m = pf.mults[j as usize];
@@ -1207,7 +1275,7 @@ extend<const B: usize> Kernel<B> {
         depth: usize,
         k: &mut Num<B>,
     ) bool {
-        self.row.clear();
+        self.row.clear_copy();
         if r.kind == RW_IN {
             if r.i as usize >= st.rows.len() {
                 return false;
@@ -1265,7 +1333,7 @@ extend<const B: usize> Kernel<B> {
             }
             let mut rb = Vector::<LinTerm<B>>::with_capacity(self.row.len());
             rb.extend_copy(&self.row);
-            self.row.clear();
+            self.row.clear_copy();
             return product_row(tm, &ra, ka, &rb, kb, &pf.monos, x.ms, x.mn, &mut self.row, k);
         }
         if r.kind == RW_CUT {
@@ -1273,7 +1341,7 @@ extend<const B: usize> Kernel<B> {
                 return false;
             }
             let x = self.cut_rows[r.i as usize];
-            self.row.clear();
+            self.row.clear_copy();
             for j in x.start..x.start + x.len {
                 self.row.push(self.cut_pool[j as usize]);
             }
@@ -1428,7 +1496,7 @@ extend<const B: usize> Kernel<B> {
             // Its own rows see no split and no hypothesis: a tree of no node, over the facts it may use.
             let t = Tree { root: NONE, ha: NONE, hb: NONE, upto: cut.upto };
             let mut ok = cut.mn != 0 && cut.ms as usize + cut.mn as usize <= pf.mults.len();
-            self.cacc.clear();
+            self.cacc.clear_copy();
             let mut total = Num::<B>::zero();
             if ok {
                 for j in cut.ms..cut.ms + cut.mn {
@@ -1508,7 +1576,7 @@ pub(package) fn product_row<const B: usize>(
     out: &mut Vector<LinTerm<B>>,
     k: &mut Num<B>,
 ) bool {
-    out.clear();
+    out.clear_copy();
     for i in 0..a.len() {
         for j in 0..b.len() {
             let (x, y) = (a[i].atom, b[j].atom);

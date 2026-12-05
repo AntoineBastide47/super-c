@@ -17,21 +17,15 @@ const fn lit(v: u32, neg: bool) u32 {
 }
 
 fn clause(c: &mut Cnf, ls: &Vector<u32>) {
-    c.lits.extend_copy(ls);
-    c.end();
+    c.extend_clause(ls);
 }
 
 fn clause2(c: &mut Cnf, a: u32, b: u32) {
-    c.lits.push(a);
-    c.lits.push(b);
-    c.end();
+    c.push_clause(a, b, NONE);
 }
 
 fn clause3(c: &mut Cnf, a: u32, b: u32, d: u32) {
-    c.lits.push(a);
-    c.lits.push(b);
-    c.lits.push(d);
-    c.end();
+    c.push_clause(a, b, d);
 }
 
 // Variables 1 (x) and 2 (y), every clause over both: clauses 2 to 5 after the true unit (clause 1).
@@ -123,10 +117,8 @@ fn sat_answers_with_checked_proofs() {
     // A unit and its negation among the first clauses: the proof's ids still follow every clause.
     let mut e = Cnf::new();
     e.nv = 4;
-    e.lits.push(lit(1, false));
-    e.end();
-    e.lits.push(lit(1, true));
-    e.end();
+    e.push_unit(lit(1, false));
+    e.push_unit(lit(1, true));
     clause2(&mut e, lit(2, false), lit(3, false));
     assert_eq(s.solve(&e, 1000), SAT_REFUTED);
     assert(lr.check(&e, &s.proof), "a refutation while the clauses load");
@@ -134,8 +126,7 @@ fn sat_answers_with_checked_proofs() {
     let mut m = Cnf::new();
     m.nv = 4;
     clause2(&mut m, lit(1, false), lit(2, false));
-    m.lits.push(lit(1, true));
-    m.end();
+    m.push_unit(lit(1, true));
     clause2(&mut m, lit(2, true), lit(3, false));
     assert_eq(s.solve(&m, 1000), SAT_MODEL);
     assert(!s.holds(1) && s.holds(2) && s.holds(3), "the model of a satisfiable CNF");
@@ -1558,11 +1549,11 @@ fn midpoint_sums_bound_every_rounding() {
 
 const fn check_sat_model(cnf: &Cnf, sat: &Sat) bool {
     let mut s: usize = 0;
-    for j in 0..cnf.ends.len() {
-        let e = cnf.ends[j] as usize;
+    for j in 0..cnf.ends_len {
+        let e = (unsafe cnf.p_ends[j]) as usize;
         let mut ok = false;
         for i in s..e {
-            let l = cnf.lits[i];
+            let l = unsafe cnf.p_lits[i];
             let v = sat.holds(l >> 1);
             if (l & 1) == 0 && v || (l & 1) != 0 && !v {
                 ok = true;
@@ -1635,8 +1626,7 @@ fn mid_list_conflict_cnf() Cnf {
     c.nv = 40;
     let mut ls = Vector::<u32>::new();
     // Satisfied clauses watching `not x1` (blocker `x2` which is unit true) and moving clauses.
-    c.lits.push(lit(2, false));
-    c.end();
+    c.push_unit(lit(2, false));
     for k in 0u32..24 {
         ls.clear();
         ls.push(lit(1, true));
@@ -1804,7 +1794,7 @@ fn top_level_eq_and_ne_encoding() {
         let mut taut = Vector::<u64>::new();
         taut.push(tlit(tm.cmp(T_NE, u, u300), SEL_ATOM, true));
         assert(kn.blast(&tm, &taut), "u8 != 300 tautology");
-        assert_eq(kn.bits().cnf.ends.len(), 1usize);
+        assert_eq(kn.bits().cnf.ends_len, 1usize);
         assert_eq(s.solve(&kn.bits().cnf, 1000), SAT_MODEL);
         let mut self_ne = Vector::<u64>::new();
         self_ne.push(tlit(tm.cmp(T_NE, u, u), SEL_ATOM, true));
@@ -1825,7 +1815,7 @@ fn top_level_eq_and_ne_encoding() {
         assert(kn.blast(&tm, &ls), "64-bit x != c");
         // 1 constant var + 64 leaf vars, 2 clauses: [L_TRUE] and the single 64-lit inequality clause.
         assert_eq(kn.bits().cnf.nv, 65u32);
-        assert_eq(kn.bits().cnf.ends.len(), 2usize);
+        assert_eq(kn.bits().cnf.ends_len, 2usize);
         let mut s = Sat::new();
         assert_eq(s.solve(&kn.bits().cnf, 1000), SAT_MODEL);
         // `x == y && x != y` aliases same-type leaves and refutes in 0 steps with LRAT.
@@ -1834,7 +1824,7 @@ fn top_level_eq_and_ne_encoding() {
         both.push(tlit(tm.cmp(T_NE, x, y), SEL_ATOM, true));
         assert(kn.blast(&tm, &both), "x == y && x != y");
         assert_eq(kn.bits().cnf.nv, 65u32);
-        assert_eq(kn.bits().cnf.ends.len(), 2usize);
+        assert_eq(kn.bits().cnf.ends_len, 2usize);
         assert_eq(s.solve(&kn.bits().cnf, 100000), SAT_REFUTED);
         assert_eq(s.steps, 0u32);
         assert(kn.blast_lemma(&s.proof), "LRAT accepts x == y && x != y");
@@ -2094,7 +2084,7 @@ fn sat_root_probing_derives_checked_proofs() {
 
     // Satisfiable formula where root probing derives level-0 units and preserves `level_of`/`holds`.
     let fl_sat = failed_lit_sat_cnf(45);
-    assert(fl_sat.ends.len() >= 200, "meets probing clause threshold");
+    assert(fl_sat.ends_len >= 200, "meets probing clause threshold");
     assert_eq(s.solve(&fl_sat, 1000000), SAT_MODEL);
     assert(check_sat_model(&fl_sat, &s), "failed-literal probing preserves SAT model validity");
     for i in 0..45u32 {

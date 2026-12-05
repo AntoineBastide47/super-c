@@ -121,9 +121,11 @@ pub(package) const fn float_op(op: u8) bool {
     return op >= T_FADD && op <= T_FMID;
 }
 
+const UNARY_MASK: u64 = 1u64 << T_NEG as u64 | 1u64 << T_BNOT as u64 | 1u64 << T_CAST as u64 | 1u64 << T_REF as u64 | 1u64 << T_NOT as u64 | 1u64 << T_VIEW as u64 | 1u64 << T_DOWN as u64 | 1u64 << T_TAG as u64 | 1u64 << T_FSQRT as u64 | 1u64 << T_ITOF as u64 | 1u64 << T_FTOI as u64 | 1u64 << T_FCVT as u64 | 1u64 << T_FRINT as u64 | 1u64 << T_FKEY as u64 | 1u64 << T_CLZ as u64;
+
 // Whether operation `op` takes one operand.
 pub(package) const fn unary_op(op: u8) bool {
-    return op == T_NEG || op == T_BNOT || op == T_CAST || op == T_REF || op == T_NOT || op == T_VIEW || op == T_DOWN || op == T_TAG || op == T_FSQRT || op == T_ITOF || op == T_FTOI || op == T_FCVT || op == T_FRINT || op == T_FKEY || op == T_CLZ;
+    return (UNARY_MASK >> op as u64 & 1u64) != 0;
 }
 
 // The sign bit of a float of width `w`.
@@ -246,7 +248,7 @@ pub(package) const fn fold_fcmp(op: u8, w: u16, fd: u64, a: u64, b: u64) Option<
 // Whether an operand of operation `op` takes a product apart (`Terms::product`): a sum, a difference,
 // a negation or a product.
 const fn compound(op: u8) bool {
-    return op == T_ADD || op == T_SUB || op == T_NEG || op == T_MUL;
+    return op >= T_ADD && op <= T_NEG;
 }
 
 // Whether terms `x` and `y` are one operation (their operands aside): the same operation of the same
@@ -266,20 +268,25 @@ pub(package) const fn exact_op(op: u8) bool {
 // Whether term `t` is a sum, a difference, a negation or a product by a constant: a linear form of its
 // operands (`lin_form`).
 pub(package) const fn is_sum<const B: usize>(tm: &Terms<B>, t: u32) bool {
-    let x = tm.at(t);
-    return x.op == T_ADD || x.op == T_SUB || x.op == T_NEG || x.op == T_MUL && (tm.at(x.a).op == T_INT || tm.at(x.b).op == T_INT);
+    let x = tm.ref_at(t);
+    return x.op == T_ADD || x.op == T_SUB || x.op == T_NEG || x.op == T_MUL && (tm.ref_at(x.a).op == T_INT || tm.ref_at(
+        x.b,
+    ).op == T_INT);
 }
+
+const COMMUTES_MASK: u64 = 1u64 << T_ADD as u64 | 1u64 << T_MUL as u64 | 1u64 << T_BAND as u64 | 1u64 << T_BOR as u64 | 1u64 << T_BXOR as u64 | 1u64 << T_EQ as u64 | 1u64 << T_NE as u64 | 1u64 << T_AND as u64 | 1u64 << T_OR as u64;
+const POOLED_MASK: u64 = 1u64 << T_CALL as u64 | 1u64 << T_AGG as u64 | 1u64 << T_UPD as u64 | 1u64 << T_FFMA as u64;
 
 // Whether binary operation `op` gives the same value with its operands swapped: congruence then
 // pairs them either way (the index order of the operands of `x * y` and `y * x` is the order of
 // their own terms, which an equality between operands does not keep).
 pub(package) const fn commutes(op: u8) bool {
-    return op == T_ADD || op == T_MUL || op == T_BAND || op == T_BOR || op == T_BXOR || op == T_EQ || op == T_NE || op == T_AND || op == T_OR;
+    return (COMMUTES_MASK >> op as u64 & 1u64) != 0;
 }
 
 // Whether operation `op` keeps its operands in `Terms.args`.
 pub(package) const fn pooled(op: u8) bool {
-    return op == T_CALL || op == T_AGG || op == T_UPD || op == T_FFMA;
+    return (POOLED_MASK >> op as u64 & 1u64) != 0;
 }
 
 // `Term.w`: an integer's bit width; W_BOOL for a boolean; W_OTHER for any other value.
@@ -346,10 +353,12 @@ pub(package) struct Term<const B: usize> {
     pub(package) sg: bool,
 }
 
+const HAS_K_MASK: u64 = 1u64 << T_INT as u64 | 1u64 << T_BOOL as u64 | 1u64 << T_SHL as u64 | 1u64 << T_SHR as u64 | 1u64 << T_CALL as u64 | 1u64 << T_AGG as u64 | 1u64 << T_LOAD as u64 | 1u64 << T_VIEW as u64 | 1u64 << T_DOWN as u64 | ~0u64 << T_FADD as u64;
+
 // Whether operation `op` can carry a non-zero `k` payload in `Term`.
 @always_inline
 pub(package) const fn has_k(op: u8) bool {
-    return op == T_INT || op == T_BOOL || op == T_SHL || op == T_SHR || op == T_CALL || op == T_AGG || op == T_VIEW || op == T_DOWN || op == T_LOAD || op >= T_FADD;
+    return (HAS_K_MASK >> op as u64 & 1u64) != 0;
 }
 
 // The hash-consed term table: a term built twice is one term, so equal values compare by index.
@@ -373,7 +382,7 @@ pub(package) struct Terms<const B: usize> {
     // Each integer `choose` made, by its term: its condition and its two values.
     choices: Map<u32, (u32, u32, u32)>,
     // Each value a float rewrite's model made of an IEEE operation, by its term: that operation's term.
-    shapes: Map<u32, u32>,
+    shapes: DenseU32,
     // Per term, its linear form when it is a sum, a difference, a negation or a product by a constant
     // (`lin_form`'s rules), made with the term (`store_form`): [lf_at[t], lf_at[t] + lf_n[t]) of `forms`,
     // its constant first (atom NONE), then its atoms by index, each once with a coefficient other than 0.
@@ -416,7 +425,7 @@ extend<const B: usize> Terms<B> {
             big_seen: false,
             big: Num::<B>::one().shl(B / 2 - 8),
             choices: Map::<u32, (u32, u32, u32)>::new(),
-            shapes: Map::<u32, u32>::new(),
+            shapes: DenseU32::new(),
             lf_at: Vector::<u32>::new(),
             lf_n: Vector::<u32>::new(),
             forms: Vector::<LinTerm<B>>::new(),
@@ -426,8 +435,10 @@ extend<const B: usize> Terms<B> {
     }
 
     pub(package) fn clear(self: &mut Self) {
-        self.ts.clear();
+        self.ts.clear_copy();
         if self.ix_vals.len() > 4096 {
+            self.ix_keys.clear_copy();
+            self.ix_vals.clear_copy();
             self.ix_keys = Vector::<u64>::new();
             self.ix_vals = Vector::<u32>::new();
         } else if self.ix_vals.len() != 0 {
@@ -437,24 +448,24 @@ extend<const B: usize> Terms<B> {
         self.ix_len = 0;
         self.true_id = NONE;
         self.false_id = NONE;
-        self.args.clear();
+        self.args.clear_copy();
         self.nvars = 0;
-        self.bitty.clear();
+        self.bitty.clear_copy();
         self.choices.clear();
         self.shapes.clear();
-        self.lf_at.clear();
-        self.lf_n.clear();
-        self.forms.clear();
+        self.lf_at.clear_copy();
+        self.lf_n.clear_copy();
+        self.forms.clear_copy();
     }
 
     @always_inline
     pub(package) const fn at(self: &Self, t: u32) Term<B> {
-        return self.ts[t as usize];
+        return unsafe self.ts.as_ptr()[t as usize];
     }
 
     @always_inline
     pub(package) const fn ref_at(self: &Self, t: u32) &Term<B> {
-        return self.ts.at(t as usize);
+        return unsafe &*(self.ts.as_ptr() + t as usize);
     }
 
     @inline
@@ -543,12 +554,15 @@ extend<const B: usize> Terms<B> {
         }
         let mask = cap - 1;
         let mut slot = h as usize & mask;
+        let vp = self.ix_vals.as_ptr();
+        let kp = self.ix_keys.as_ptr();
+        let tp = self.ts.as_ptr();
         for _p in 0..cap {
-            let id = self.ix_vals[slot];
+            let id = unsafe vp[slot];
             if id == NONE {
                 return NONE, slot;
             }
-            if self.ix_keys[slot] == h && self.same(self.ts.at(id as usize), t) {
+            if unsafe kp[slot] == h && self.same(unsafe &*(tp + id as usize), t) {
                 return id, slot;
             }
             slot = slot + 1 & mask;
@@ -565,14 +579,14 @@ extend<const B: usize> Terms<B> {
         let (hit, slot) = self.probe_ix(&t, h);
         if hit != NONE {
             if pooled(t.op) {
-                self.args.truncate(t.a as usize);
+                self.args.truncate_copy(t.a as usize);
             }
             return hit;
         }
         let n = self.ts.len() as u32;
-        let own = t.op >= T_DIV && t.op <= T_CAST || t.op == T_ORD || t.op == T_CLZ || float_op(t.op) || t.op == T_MUL && self.ts.at(
-            t.a as usize,
-        ).op != T_INT && self.ts.at(t.b as usize).op != T_INT;
+        let own = t.op >= T_DIV && t.op <= T_CAST || t.op == T_ORD || t.op == T_CLZ || float_op(t.op) || t.op == T_MUL && self.ref_at(
+            t.a,
+        ).op != T_INT && self.ref_at(t.b).op != T_INT;
         let under = t.op >= T_ADD && t.op <= T_NEG || t.op >= T_LT && t.op <= T_OR;
         let unary = t.op == T_NEG || t.op == T_NOT;
         self.bitty.push(own || under && (self.bitty[t.a as usize] || !unary && self.bitty[t.b as usize]));
@@ -594,8 +608,8 @@ extend<const B: usize> Terms<B> {
         let mut k = Num::<B>::zero();
         let mut fa = replace(&mut self.fa, Vector::<LinTerm<B>>::new());
         let mut fb = replace(&mut self.fb, Vector::<LinTerm<B>>::new());
-        fa.clear();
-        fb.clear();
+        fa.clear_copy();
+        fb.clear_copy();
         let ok = if x.op == T_MUL {
             let (kc, other) = if self.ts[x.a as usize].op == T_INT {
                 (self.ts[x.a as usize].k, x.b)
@@ -650,7 +664,7 @@ extend<const B: usize> Terms<B> {
                 self.lf_at.set(n as usize, start as u32);
                 self.lf_n.set(n as usize, (self.forms.len() - start) as u32);
             } else {
-                self.forms.truncate(start);
+                self.forms.truncate_copy(start);
             }
         }
         self.fa = fa;
@@ -661,7 +675,7 @@ extend<const B: usize> Terms<B> {
     // stored form (`lf_at`) or `t` as an atom. False for a sum, difference, negation or product by a
     // constant without a stored form, and for a number past B bits.
     fn scaled(self: &Self, t: u32, c: Num<B>, k: &mut Num<B>, out: &mut Vector<LinTerm<B>>) bool {
-        let y = self.ts.at(t as usize);
+        let y = self.ref_at(t);
         if y.op == T_INT {
             return add_product(k, c, y.k);
         }
@@ -700,8 +714,8 @@ extend<const B: usize> Terms<B> {
             }
             return true;
         }
-        if y.op == T_ADD || y.op == T_SUB || y.op == T_NEG || y.op == T_MUL && (self.ts.at(y.a as usize).op == T_INT || self.ts.at(
-            y.b as usize,
+        if y.op == T_ADD || y.op == T_SUB || y.op == T_NEG || y.op == T_MUL && (self.ref_at(y.a).op == T_INT || self.ref_at(
+            y.b,
         ).op == T_INT) {
             return false;
         }
@@ -794,12 +808,12 @@ extend<const B: usize> Terms<B> {
 
     @always_inline
     pub(package) const fn is_int(self: &Self, t: u32) bool {
-        return self.ts.at(t as usize).w > W_BOOL;
+        return self.ref_at(t).w > W_BOOL;
     }
 
     @always_inline
     pub(package) const fn is_bool(self: &Self, t: u32) bool {
-        return self.ts.at(t as usize).w == W_BOOL;
+        return self.ref_at(t).w == W_BOOL;
     }
 
     // An arithmetic or bit operation of type (`w`, `sg`); two constants fold when the exact result fits
@@ -1337,7 +1351,7 @@ extend<const B: usize> Terms<B> {
     }
 
     // The IEEE operation whose model made `t` (`set_shape`), else `t`.
-    pub(package) fn shape(self: &Self, t: u32) u32 {
+    pub(package) const fn shape(self: &Self, t: u32) u32 {
         return switch self.shapes.get(&t) {
             Some(e) => *e,
             None => t,
@@ -1926,7 +1940,11 @@ extend<const B: usize> Terms<B> {
     // The operands of term `t` that are terms, in order, into `out` (cleared first).
     pub(package) fn operands(self: &Self, t: u32, out: &mut Vector<u32>) {
         out.clear();
-        let x = self.ts[t as usize];
+        self.push_ops(t, out);
+    }
+
+    pub(package) fn push_ops(self: &Self, t: u32, out: &mut Vector<u32>) {
+        let x = self.ref_at(t);
         if pooled(x.op) {
             for j in x.a..x.a + x.b {
                 out.push(self.args[j as usize]);
@@ -1939,6 +1957,221 @@ extend<const B: usize> Terms<B> {
         out.push(x.a);
         if !unary_op(x.op) {
             out.push(x.b);
+        }
+    }
+}
+
+// O(1) generation-stamped dense u32 -> u32 map keyed by term id: zero hashing, O(1) clear.
+pub(package) struct DenseU32 {
+    stamp: Vector<u32>,
+    val: Vector<u32>,
+    len: usize,
+    now: u32,
+}
+
+extend DenseU32 {
+    pub(package) const fn new() DenseU32 {
+        return DenseU32 { stamp: Vector::<u32>::new(), val: Vector::<u32>::new(), len: 0, now: 1 };
+    }
+
+    pub(package) const fn len(self: &Self) usize {
+        return self.len;
+    }
+
+    pub(package) fn clear(self: &mut Self) {
+        self.len = 0;
+        if self.stamp.len() == 0 {
+            return;
+        }
+        self.now = self.now.wrapping_add(1);
+        if self.now == 0 {
+            self.stamp.as_mut_slice().fill(0);
+            self.now = 1;
+        }
+    }
+
+    @always_inline
+    pub(package) const fn get(self: &Self, k: &u32) Option<&u32> {
+        let i = (*k) as usize;
+        if i < self.stamp.len() && unsafe self.stamp.as_ptr()[i] == self.now {
+            return Some(unsafe &*(self.val.as_ptr() + i));
+        }
+        return None;
+    }
+
+    @always_inline
+    pub(package) const fn contains_key(self: &Self, k: &u32) bool {
+        let i = (*k) as usize;
+        return i < self.stamp.len() && unsafe self.stamp.as_ptr()[i] == self.now;
+    }
+
+    @always_inline
+    pub(package) fn insert(self: &mut Self, k: u32, v: u32) {
+        let i = k as usize;
+        if i >= self.stamp.len() {
+            let nl = (i + 1).max(self.stamp.len() * 2);
+            self.stamp.resize_default(nl);
+            self.val.resize_default(nl);
+        }
+        let sp = self.stamp.as_mut_ptr();
+        if unsafe sp[i] != self.now {
+            unsafe sp[i] = self.now;
+            self.len += 1;
+        }
+        unsafe self.val.as_mut_ptr()[i] = v;
+    }
+}
+
+// O(1) generation-stamped open-addressing u64 -> u32 hash table: single-mul hash, O(1) clear,
+// zero SipHash or drop_entries scans on reset.
+pub(package) struct HashU64U32 {
+    keys: Vector<u64>,
+    vals: Vector<u32>,
+    stamp: Vector<u32>,
+    len: usize,
+    now: u32,
+}
+
+extend HashU64U32 {
+    pub(package) fn new() HashU64U32 {
+        return HashU64U32 {
+            keys: Vector::<u64>::new(),
+            vals: Vector::<u32>::new(),
+            stamp: Vector::<u32>::new(),
+            len: 0,
+            now: 1,
+        };
+    }
+
+    pub(package) fn clear(self: &mut Self) {
+        self.len = 0;
+        if self.stamp.len() == 0 {
+            return;
+        }
+        self.now = self.now.wrapping_add(1);
+        if self.now == 0 {
+            self.stamp.as_mut_slice().fill(0);
+            self.now = 1;
+        }
+    }
+
+    pub(package) fn clear_keeping(self: &mut Self, max_cap: usize) {
+        self.len = 0;
+        if self.stamp.len() > max_cap {
+            self.keys.clear_copy();
+            self.vals.clear_copy();
+            self.stamp.clear_copy();
+            self.keys = Vector::<u64>::new();
+            self.vals = Vector::<u32>::new();
+            self.stamp = Vector::<u32>::new();
+            self.now = 1;
+            return;
+        }
+        self.clear();
+    }
+
+    @always_inline
+    const fn slot_of(k: u64, mask: usize) usize {
+        return (k.wrapping_mul(0x9E3779B97F4A7C15u64) >> 32) as usize & mask;
+    }
+
+    @always_inline
+    pub(package) const fn get(self: &Self, k: &u64) Option<&u32> {
+        let cap = self.stamp.len();
+        if self.len == 0 || cap == 0 {
+            return None;
+        }
+        let mask = cap - 1;
+        let key = *k;
+        let now = self.now;
+        let mut i = HashU64U32::slot_of(key, mask);
+        let sp = self.stamp.as_ptr();
+        let kp = self.keys.as_ptr();
+        for _ in 0..cap {
+            if unsafe sp[i] != now {
+                return None;
+            }
+            if unsafe kp[i] == key {
+                return Some(unsafe &*(self.vals.as_ptr() + i));
+            }
+            i = i + 1 & mask;
+        }
+        return None;
+    }
+
+    @always_inline
+    pub(package) const fn contains_key(self: &Self, k: &u64) bool {
+        return self.get(k).is_some();
+    }
+
+    fn grow(self: &mut Self) {
+        let old_cap = self.stamp.len();
+        let new_cap = if old_cap == 0 {
+            32usize
+        } else {
+            old_cap * 2
+        };
+        let mask = new_cap - 1;
+        let mut nkeys = Vector::<u64>::with_capacity(new_cap);
+        let mut nvals = Vector::<u32>::with_capacity(new_cap);
+        let mut nstamp = Vector::<u32>::with_capacity(new_cap);
+        nkeys.resize_default(new_cap);
+        nvals.resize_default(new_cap);
+        nstamp.resize_default(new_cap);
+        let now = self.now;
+        let osp = self.stamp.as_ptr();
+        let okp = self.keys.as_ptr();
+        let ovp = self.vals.as_ptr();
+        let nsp = nstamp.as_mut_ptr();
+        let nkp = nkeys.as_mut_ptr();
+        let nvp = nvals.as_mut_ptr();
+        for j in 0..old_cap {
+            if unsafe osp[j] != now {
+                continue;
+            }
+            let key = unsafe okp[j];
+            let mut i = HashU64U32::slot_of(key, mask);
+            for _ in 0..new_cap {
+                if unsafe nsp[i] == 0 {
+                    unsafe nsp[i] = 1;
+                    unsafe nkp[i] = key;
+                    unsafe nvp[i] = unsafe ovp[j];
+                    break;
+                }
+                i = i + 1 & mask;
+            }
+        }
+        self.keys = nkeys;
+        self.vals = nvals;
+        self.stamp = nstamp;
+        self.now = 1;
+    }
+
+    @always_inline
+    pub(package) fn insert(self: &mut Self, k: u64, v: u32) {
+        if 2 * (self.len + 1) > self.stamp.len() {
+            self.grow();
+        }
+        let cap = self.stamp.len();
+        let mask = cap - 1;
+        let now = self.now;
+        let mut i = HashU64U32::slot_of(k, mask);
+        let sp = self.stamp.as_mut_ptr();
+        let kp = self.keys.as_mut_ptr();
+        let vp = self.vals.as_mut_ptr();
+        for _ in 0..cap {
+            if unsafe sp[i] != now {
+                unsafe sp[i] = now;
+                unsafe kp[i] = k;
+                unsafe vp[i] = v;
+                self.len += 1;
+                return;
+            }
+            if unsafe kp[i] == k {
+                unsafe vp[i] = v;
+                return;
+            }
+            i = i + 1 & mask;
         }
     }
 }
@@ -2196,4 +2429,117 @@ pub(package) fn lin_form<const B: usize>(
         }
     }
     return false;
+}
+
+// Direct ascending sort of `u64` slices without generic `Ord`/`OrdLess` dispatch: insertion sort
+// for small ranges, iterative median-of-3 Hoare quicksort with heapsort fallback for worst cases.
+pub(package) const fn sort_u64_ptr(p: *mut u64, n: usize) {
+    if n <= 1 {
+        return;
+    }
+    if n <= 24 {
+        for i in 1..n {
+            let key = unsafe p[i];
+            let mut j = i;
+            while j > 0 && unsafe p[j - 1] > key {
+                unsafe p[j] = unsafe p[j - 1];
+                j -= 1;
+            }
+            unsafe p[j] = key;
+        }
+        return;
+    }
+    let mut lo_stk: [usize; 64] = [0; 64];
+    let mut hi_stk: [usize; 64] = [0; 64];
+    let mut sp: usize = 1;
+    lo_stk[0] = 0;
+    hi_stk[0] = n;
+    let max_iter = 4 * n;
+    for _iter in 0..max_iter {
+        if sp == 0 {
+            return;
+        }
+        sp -= 1;
+        let mut lo = lo_stk[sp];
+        let mut hi = hi_stk[sp];
+        for _step in 0..n {
+            let len = hi - lo;
+            if len <= 24 {
+                for i in lo + 1..hi {
+                    let key = unsafe p[i];
+                    let mut j = i;
+                    while j > lo && unsafe p[j - 1] > key {
+                        unsafe p[j] = unsafe p[j - 1];
+                        j -= 1;
+                    }
+                    unsafe p[j] = key;
+                }
+                break;
+            }
+            let mid = lo + (len >> 1);
+            let last = hi - 1;
+            let mut a = unsafe p[lo];
+            let mut b = unsafe p[mid];
+            let mut c = unsafe p[last];
+            if b < a {
+                let t = a;
+                a = b;
+                b = t;
+            }
+            if c < b {
+                let t = b;
+                b = c;
+                c = t;
+                if b < a {
+                    let t2 = a;
+                    a = b;
+                    b = t2;
+                }
+            }
+            unsafe p[lo] = a;
+            unsafe p[mid] = b;
+            unsafe p[last] = c;
+            let pivot = b;
+            let mut i = lo;
+            let mut j = last;
+            for _p in 0..len {
+                while unsafe p[i] < pivot {
+                    i += 1;
+                }
+                while unsafe p[j] > pivot {
+                    j -= 1;
+                }
+                if i >= j {
+                    break;
+                }
+                let t = unsafe p[i];
+                unsafe p[i] = unsafe p[j];
+                unsafe p[j] = t;
+                i += 1;
+                j -= 1;
+            }
+            let split = j + 1;
+            let l_len = split - lo;
+            let r_len = hi - split;
+            if l_len > r_len {
+                if sp < 64 && l_len > 1 {
+                    lo_stk[sp] = lo;
+                    hi_stk[sp] = split;
+                    sp += 1;
+                }
+                lo = split;
+            } else {
+                if sp < 64 && r_len > 1 {
+                    lo_stk[sp] = split;
+                    hi_stk[sp] = hi;
+                    sp += 1;
+                }
+                hi = split;
+            }
+        }
+    }
+}
+
+pub(package) const fn sort_u64(v: &mut Vector<u64>) {
+    sort_u64_ptr(v.as_mut_ptr(), v.len());
 }

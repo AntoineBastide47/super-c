@@ -436,7 +436,8 @@ extend<const BITS: usize> IntBits<BITS> {
     const fn get(self: &IntBits<BITS>, i: usize) u64
         ensures |r| i < IntBits::<BITS>::nlimbs() && r == self.limbs[i] || i >= IntBits::<BITS>::nlimbs() && r == 0
     {
-        if i >= IntBits::<BITS>::nlimbs() {
+        let n = BITS / 64 + (BITS % 64 + 63) / 64;
+        if i >= n {
             // Reading past the top limb yields the zero extension, which is what callers mean.
             return 0;
         }
@@ -451,7 +452,7 @@ extend<const BITS: usize> IntBits<BITS> {
         }
         ensures forall j in 0..IntBits::<BITS>::nlimbs() { j == i || self.limbs[j] == old(self.limbs)[j] }
     {
-        let n = IntBits::<BITS>::nlimbs();
+        let n = BITS / 64 + (BITS % 64 + 63) / 64;
         if i < n {
             unsafe self.limbs[i] = if i + 1 == n {
                 v & IntBits::<BITS>::top_mask()
@@ -467,14 +468,26 @@ extend<const BITS: usize> IntBits<BITS> {
     }
 
     const fn from_u64(v: u64) IntBits<BITS> {
-        let mut r = IntBits::<BITS>::zero();
-        r.set(0, v);
+        static_assert(BITS >= 1, "an integer width must be positive");
+        let mut r = IntBits::<BITS> {};
+        unsafe r.limbs[0] = if BITS < 64 {
+            v & IntBits::<BITS>::top_mask()
+        } else {
+            v
+        };
         return r;
     }
 
     const fn is_zero(self: &IntBits<BITS>) bool {
-        for i in 0..IntBits::<BITS>::nlimbs() {
-            if self.get(i) != 0 {
+        let n = BITS / 64 + (BITS % 64 + 63) / 64;
+        if n == 4 {
+            return (unsafe self.limbs[0] | unsafe self.limbs[1] | unsafe self.limbs[2] | unsafe self.limbs[3]) == 0;
+        }
+        if n == 9 {
+            return (unsafe self.limbs[0] | unsafe self.limbs[1] | unsafe self.limbs[2] | unsafe self.limbs[3] | unsafe self.limbs[4] | unsafe self.limbs[5] | unsafe self.limbs[6] | unsafe self.limbs[7] | unsafe self.limbs[8]) == 0;
+        }
+        for i in 0..n {
+            if unsafe self.limbs[i] != 0 {
                 return false;
             }
         }
@@ -486,7 +499,7 @@ extend<const BITS: usize> IntBits<BITS> {
         if i >= BITS {
             return 0;
         }
-        return self.get(i / 64) >> (i % 64) as u64 & 1u64;
+        return unsafe self.limbs[i / 64] >> (i % 64) as u64 & 1u64;
     }
 
     const fn set_bit(self: &mut IntBits<BITS>, i: usize, on: bool) {
@@ -514,10 +527,10 @@ extend<const BITS: usize> IntBits<BITS> {
 
     // Index of the highest set bit, or -1 for zero. Drives division's iteration count.
     const fn top_bit(self: &IntBits<BITS>) i64 {
-        let mut i = IntBits::<BITS>::nlimbs();
+        let mut i = BITS / 64 + (BITS % 64 + 63) / 64;
         while i > 0 {
             i = i - 1;
-            let l = self.get(i);
+            let l = unsafe self.limbs[i];
             if l != 0 {
                 return (i * 64 + 63 - l.leading_zeros()) as i64;
             }
@@ -534,26 +547,64 @@ extend<const BITS: usize> IntBits<BITS> {
             let mut lo: u64 = 0;
             let mut hi: u64 = 0;
             let mut c: u64 = 0;
-            unsafe sc_i128_add(self.get(0), self.get(1), other.get(0), other.get(1), &mut lo, &mut hi, &mut c);
+            unsafe sc_i128_add(
+                unsafe self.limbs[0],
+                unsafe self.limbs[1],
+                unsafe other.limbs[0],
+                unsafe other.limbs[1],
+                &mut lo,
+                &mut hi,
+                &mut c,
+            );
             let mut r = IntBits::<BITS>::zero();
-            r.set(0, lo);
-            r.set(1, hi);
+            unsafe r.limbs[0] = lo;
+            unsafe r.limbs[1] = hi;
             unsafe *carry_out = c;
+            return r;
+        }
+        if BITS == 256 {
+            let mut r = IntBits::<BITS> {};
+            let a0 = unsafe self.limbs[0];
+            let b0 = unsafe other.limbs[0];
+            let s0 = a0.wrapping_add(b0);
+            let c0 = (s0 < a0) as u64;
+            unsafe r.limbs[0] = s0;
+            let a1 = unsafe self.limbs[1];
+            let b1 = unsafe other.limbs[1];
+            let t1 = a1.wrapping_add(b1);
+            let s1 = t1.wrapping_add(c0);
+            let c1 = (t1 < a1) as u64 | (s1 < t1) as u64;
+            unsafe r.limbs[1] = s1;
+            let a2 = unsafe self.limbs[2];
+            let b2 = unsafe other.limbs[2];
+            let t2 = a2.wrapping_add(b2);
+            let s2 = t2.wrapping_add(c1);
+            let c2 = (t2 < a2) as u64 | (s2 < t2) as u64;
+            unsafe r.limbs[2] = s2;
+            let a3 = unsafe self.limbs[3];
+            let b3 = unsafe other.limbs[3];
+            let t3 = a3.wrapping_add(b3);
+            let s3 = t3.wrapping_add(c2);
+            let c3 = (t3 < a3) as u64 | (s3 < t3) as u64;
+            unsafe r.limbs[3] = s3;
+            unsafe *carry_out = c3;
             return r;
         }
         let mut r = IntBits::<BITS>::zero();
         let mut carry: u64 = 0;
-        for i in 0..IntBits::<BITS>::nlimbs() {
-            let a = self.get(i);
-            let b = other.get(i);
+        let n = BITS / 64 + (BITS % 64 + 63) / 64;
+        for i in 0..n {
+            let a = unsafe self.limbs[i];
+            let b = unsafe other.limbs[i];
             let s1 = a.wrapping_add(b); // the sum modulo 2^64: the carry test below reads the lost bit
             let c1 = (s1 < a) as u64;
             let s2 = s1.wrapping_add(carry);
             let c2 = (s2 < s1) as u64;
-            r.set(i, s2);
+            unsafe r.limbs[i] = s2;
             // For a partial top limb the carry sits INSIDE the u64, one past the width's top bit:
             // both operands are masked, so the sum holds at most one bit there.
-            if BITS % 64 != 0 && i + 1 == IntBits::<BITS>::nlimbs() {
+            if BITS % 64 != 0 && i + 1 == n {
+                unsafe r.limbs[i] = s2 & IntBits::<BITS>::top_mask();
                 carry = s2 >> (BITS % 64) as u64;
             } else {
                 carry = c1 | c2;
@@ -568,24 +619,64 @@ extend<const BITS: usize> IntBits<BITS> {
             let mut lo: u64 = 0;
             let mut hi: u64 = 0;
             let mut b: u64 = 0;
-            unsafe sc_i128_sub(self.get(0), self.get(1), other.get(0), other.get(1), &mut lo, &mut hi, &mut b);
+            unsafe sc_i128_sub(
+                unsafe self.limbs[0],
+                unsafe self.limbs[1],
+                unsafe other.limbs[0],
+                unsafe other.limbs[1],
+                &mut lo,
+                &mut hi,
+                &mut b,
+            );
             let mut r = IntBits::<BITS>::zero();
-            r.set(0, lo);
-            r.set(1, hi);
+            unsafe r.limbs[0] = lo;
+            unsafe r.limbs[1] = hi;
             unsafe *borrow_out = b;
+            return r;
+        }
+        if BITS == 256 {
+            let mut r = IntBits::<BITS> {};
+            let a0 = unsafe self.limbs[0];
+            let b0 = unsafe other.limbs[0];
+            let d0 = a0.wrapping_sub(b0);
+            let k0 = (a0 < b0) as u64;
+            unsafe r.limbs[0] = d0;
+            let a1 = unsafe self.limbs[1];
+            let b1 = unsafe other.limbs[1];
+            let t1 = a1.wrapping_sub(b1);
+            let d1 = t1.wrapping_sub(k0);
+            let k1 = (a1 < b1) as u64 | (t1 < k0) as u64;
+            unsafe r.limbs[1] = d1;
+            let a2 = unsafe self.limbs[2];
+            let b2 = unsafe other.limbs[2];
+            let t2 = a2.wrapping_sub(b2);
+            let d2 = t2.wrapping_sub(k1);
+            let k2 = (a2 < b2) as u64 | (t2 < k1) as u64;
+            unsafe r.limbs[2] = d2;
+            let a3 = unsafe self.limbs[3];
+            let b3 = unsafe other.limbs[3];
+            let t3 = a3.wrapping_sub(b3);
+            let d3 = t3.wrapping_sub(k2);
+            let k3 = (a3 < b3) as u64 | (t3 < k2) as u64;
+            unsafe r.limbs[3] = d3;
+            unsafe *borrow_out = k3;
             return r;
         }
         let mut r = IntBits::<BITS>::zero();
         let mut borrow: u64 = 0;
-        for i in 0..IntBits::<BITS>::nlimbs() {
-            let a = self.get(i);
-            let b = other.get(i);
+        let n = BITS / 64 + (BITS % 64 + 63) / 64;
+        for i in 0..n {
+            let a = unsafe self.limbs[i];
+            let b = unsafe other.limbs[i];
             let d1 = a.wrapping_sub(b);
             let b1 = (a < b) as u64;
             let d2 = d1.wrapping_sub(borrow);
             let b2 = (d1 < borrow) as u64;
-            r.set(i, d2);
+            unsafe r.limbs[i] = d2;
             borrow = b1 | b2;
+        }
+        if BITS % 64 != 0 {
+            unsafe r.limbs[n - 1] &= IntBits::<BITS>::top_mask();
         }
         unsafe *borrow_out = borrow;
         return r;
@@ -780,32 +871,39 @@ extend<const BITS: usize> IntBits<BITS> {
 
     const fn bit_and(self: &IntBits<BITS>, other: &IntBits<BITS>) IntBits<BITS> {
         let mut r = IntBits::<BITS>::zero();
-        for i in 0..IntBits::<BITS>::nlimbs() {
-            r.set(i, self.get(i) & other.get(i));
+        let n = BITS / 64 + (BITS % 64 + 63) / 64;
+        for i in 0..n {
+            unsafe r.limbs[i] = unsafe self.limbs[i] & unsafe other.limbs[i];
         }
         return r;
     }
 
     const fn bit_or(self: &IntBits<BITS>, other: &IntBits<BITS>) IntBits<BITS> {
         let mut r = IntBits::<BITS>::zero();
-        for i in 0..IntBits::<BITS>::nlimbs() {
-            r.set(i, self.get(i) | other.get(i));
+        let n = BITS / 64 + (BITS % 64 + 63) / 64;
+        for i in 0..n {
+            unsafe r.limbs[i] = unsafe self.limbs[i] | unsafe other.limbs[i];
         }
         return r;
     }
 
     const fn bit_xor(self: &IntBits<BITS>, other: &IntBits<BITS>) IntBits<BITS> {
         let mut r = IntBits::<BITS>::zero();
-        for i in 0..IntBits::<BITS>::nlimbs() {
-            r.set(i, self.get(i) ^ other.get(i));
+        let n = BITS / 64 + (BITS % 64 + 63) / 64;
+        for i in 0..n {
+            unsafe r.limbs[i] = unsafe self.limbs[i] ^ unsafe other.limbs[i];
         }
         return r;
     }
 
     const fn bit_not(self: &IntBits<BITS>) IntBits<BITS> {
         let mut r = IntBits::<BITS>::zero();
-        for i in 0..IntBits::<BITS>::nlimbs() {
-            r.set(i, ~self.get(i));
+        let n = BITS / 64 + (BITS % 64 + 63) / 64;
+        for i in 0..n {
+            unsafe r.limbs[i] = ~unsafe self.limbs[i];
+        }
+        if BITS % 64 != 0 {
+            unsafe r.limbs[n - 1] &= IntBits::<BITS>::top_mask();
         }
         return r;
     }
@@ -925,11 +1023,51 @@ extend<const BITS: usize> IntBits<BITS> {
     }
 
     const fn cmp_unsigned(self: &IntBits<BITS>, other: &IntBits<BITS>) i32 {
-        let mut i = IntBits::<BITS>::nlimbs();
+        let n = BITS / 64 + (BITS % 64 + 63) / 64;
+        if n == 4 {
+            let a3 = unsafe self.limbs[3];
+            let b3 = unsafe other.limbs[3];
+            if a3 != b3 {
+                return if a3 < b3 {
+                    -1
+                } else {
+                    1
+                };
+            }
+            let a2 = unsafe self.limbs[2];
+            let b2 = unsafe other.limbs[2];
+            if a2 != b2 {
+                return if a2 < b2 {
+                    -1
+                } else {
+                    1
+                };
+            }
+            let a1 = unsafe self.limbs[1];
+            let b1 = unsafe other.limbs[1];
+            if a1 != b1 {
+                return if a1 < b1 {
+                    -1
+                } else {
+                    1
+                };
+            }
+            let a0 = unsafe self.limbs[0];
+            let b0 = unsafe other.limbs[0];
+            if a0 != b0 {
+                return if a0 < b0 {
+                    -1
+                } else {
+                    1
+                };
+            }
+            return 0;
+        }
+        let mut i = n;
         while i > 0 {
             i = i - 1;
-            let a = self.get(i);
-            let b = other.get(i);
+            let a = unsafe self.limbs[i];
+            let b = unsafe other.limbs[i];
             if a < b {
                 return -1;
             }
@@ -941,8 +1079,15 @@ extend<const BITS: usize> IntBits<BITS> {
     }
 
     const fn eq_bits(self: &IntBits<BITS>, other: &IntBits<BITS>) bool {
-        for i in 0..IntBits::<BITS>::nlimbs() {
-            if self.get(i) != other.get(i) {
+        let n = BITS / 64 + (BITS % 64 + 63) / 64;
+        if n == 4 {
+            return (unsafe self.limbs[0] ^ unsafe other.limbs[0] | unsafe self.limbs[1] ^ unsafe other.limbs[1] | unsafe self.limbs[2] ^ unsafe other.limbs[2] | unsafe self.limbs[3] ^ unsafe other.limbs[3]) == 0;
+        }
+        if n == 9 {
+            return (unsafe self.limbs[0] ^ unsafe other.limbs[0] | unsafe self.limbs[1] ^ unsafe other.limbs[1] | unsafe self.limbs[2] ^ unsafe other.limbs[2] | unsafe self.limbs[3] ^ unsafe other.limbs[3] | unsafe self.limbs[4] ^ unsafe other.limbs[4] | unsafe self.limbs[5] ^ unsafe other.limbs[5] | unsafe self.limbs[6] ^ unsafe other.limbs[6] | unsafe self.limbs[7] ^ unsafe other.limbs[7] | unsafe self.limbs[8] ^ unsafe other.limbs[8]) == 0;
+        }
+        for i in 0..n {
+            if unsafe self.limbs[i] != unsafe other.limbs[i] {
                 return false;
             }
         }
@@ -1291,12 +1436,16 @@ extend<const BITS: usize> UInt<BITS> {
 
     /// The low 64 bits, discarding the rest: the `as u64` of a wide value.
     pub const fn to_u64(self: &UInt<BITS>) u64 {
-        return self.bits.get(0);
+        return unsafe self.bits.limbs[0];
     }
 
     /// Limb `i`, least significant first; 0 past the top.
     pub const fn limb(self: &UInt<BITS>, i: usize) u64 {
-        return self.bits.get(i);
+        let n = BITS / 64 + (BITS % 64 + 63) / 64;
+        if i >= n {
+            return 0;
+        }
+        return unsafe self.bits.limbs[i];
     }
 
     /// Overwrite limb `i`; bits past the width are masked off.
@@ -2211,12 +2360,16 @@ extend<const BITS: usize> Int<BITS> {
 
     /// The value 0.
     pub const fn zero() Int<BITS> {
-        return Int::<BITS> { bits: IntBits::<BITS>::zero() };
+        static_assert(BITS >= 1, "an integer width must be positive");
+        return Int::<BITS> { bits: IntBits::<BITS> {} };
     }
 
     /// The value 1.
     pub const fn one() Int<BITS> {
-        return Int::<BITS> { bits: IntBits::<BITS>::from_u64(1) };
+        static_assert(BITS >= 1, "an integer width must be positive");
+        let mut b = IntBits::<BITS> {};
+        unsafe b.limbs[0] = 1;
+        return Int::<BITS> { bits: b };
     }
 
     /// The most negative value: the sign bit alone. Its magnitude has no positive counterpart, which is
@@ -2234,10 +2387,36 @@ extend<const BITS: usize> Int<BITS> {
 
     /// Sign-extended from a 64-bit value, so a negative one stays negative at any width.
     pub const fn from_i64(v: i64) Int<BITS> {
-        let mut b = IntBits::<BITS>::from_u64(v as u64);
+        static_assert(BITS >= 1, "an integer width must be positive");
+        let mut b = IntBits::<BITS> {};
+        unsafe b.limbs[0] = if BITS < 64 {
+            v as u64 & IntBits::<BITS>::top_mask()
+        } else {
+            v as u64
+        };
         if v < 0 {
-            for i in 1..(BITS + 63) / 64 {
-                b.set(i, 0xFFFFFFFFFFFFFFFF);
+            let n = BITS / 64 + (BITS % 64 + 63) / 64;
+            if n == 4 && BITS % 64 == 0 {
+                unsafe b.limbs[1] = 0xFFFFFFFFFFFFFFFF;
+                unsafe b.limbs[2] = 0xFFFFFFFFFFFFFFFF;
+                unsafe b.limbs[3] = 0xFFFFFFFFFFFFFFFF;
+            } else if n == 9 && BITS % 64 == 0 {
+                unsafe b.limbs[1] = 0xFFFFFFFFFFFFFFFF;
+                unsafe b.limbs[2] = 0xFFFFFFFFFFFFFFFF;
+                unsafe b.limbs[3] = 0xFFFFFFFFFFFFFFFF;
+                unsafe b.limbs[4] = 0xFFFFFFFFFFFFFFFF;
+                unsafe b.limbs[5] = 0xFFFFFFFFFFFFFFFF;
+                unsafe b.limbs[6] = 0xFFFFFFFFFFFFFFFF;
+                unsafe b.limbs[7] = 0xFFFFFFFFFFFFFFFF;
+                unsafe b.limbs[8] = 0xFFFFFFFFFFFFFFFF;
+            } else {
+                for i in 1..n {
+                    unsafe b.limbs[i] = if i + 1 == n {
+                        IntBits::<BITS>::top_mask()
+                    } else {
+                        0xFFFFFFFFFFFFFFFF
+                    };
+                }
             }
         }
         return Int::<BITS> { bits: b };
@@ -2248,16 +2427,23 @@ extend<const BITS: usize> Int<BITS> {
     pub const fn to_i64(self: &Int<BITS>) i64 {
         if BITS < 64 {
             let sh = (64 - BITS) as u64;
-            return (self.bits.get(0) << sh) as i64 >> sh as i64;
+            return (unsafe self.bits.limbs[0] << sh) as i64 >> sh as i64;
         }
-        return self.bits.get(0) as i64;
+        return (unsafe self.bits.limbs[0]) as i64;
     }
 
     // Whether the value fits in an `i64`: every limb past the first is the first's sign.
-    const fn in_i64(self: &Int<BITS>) bool {
-        let fill = (self.bits.get(0) as i64 >> 63) as u64;
-        for i in 1..(BITS + 63) / 64 {
-            if self.bits.get(i) != fill {
+    pub const fn in_i64(self: &Int<BITS>) bool {
+        let fill = ((unsafe self.bits.limbs[0]) as i64 >> 63) as u64;
+        let n = BITS / 64 + (BITS % 64 + 63) / 64;
+        if n == 4 {
+            return (unsafe self.bits.limbs[1] ^ fill | unsafe self.bits.limbs[2] ^ fill | unsafe self.bits.limbs[3] ^ fill) == 0;
+        }
+        if n == 9 {
+            return (unsafe self.bits.limbs[1] ^ fill | unsafe self.bits.limbs[2] ^ fill | unsafe self.bits.limbs[3] ^ fill | unsafe self.bits.limbs[4] ^ fill | unsafe self.bits.limbs[5] ^ fill | unsafe self.bits.limbs[6] ^ fill | unsafe self.bits.limbs[7] ^ fill | unsafe self.bits.limbs[8] ^ fill) == 0;
+        }
+        for i in 1..n {
+            if unsafe self.bits.limbs[i] != fill {
                 return false;
             }
         }
@@ -2266,7 +2452,11 @@ extend<const BITS: usize> Int<BITS> {
 
     /// Limb `i` (little-endian); `i` must be below `limbs()`.
     pub const fn limb(self: &Int<BITS>, i: usize) u64 {
-        return self.bits.get(i);
+        let n = BITS / 64 + (BITS % 64 + 63) / 64;
+        if i >= n {
+            return 0;
+        }
+        return unsafe self.bits.limbs[i];
     }
 
     /// Overwrite limb `i`; bits past the width are masked off.
@@ -2281,7 +2471,7 @@ extend<const BITS: usize> Int<BITS> {
 
     /// The sign bit: the top bit of the top limb.
     pub const fn is_negative(self: &Int<BITS>) bool {
-        return self.bits.bit(BITS - 1) != 0;
+        return (unsafe self.bits.limbs[(BITS - 1) / 64] >> ((BITS - 1) % 64) as u64 & 1u64) != 0;
     }
 
     /// True when bit `i` (0 = least significant) is set; `i` must be below BITS.

@@ -99,14 +99,9 @@ const fn q_int<const B: usize>(v: Num<B>) Q<B> {
 
 // Whether `x` is an `i64`: each limb past the first is the first's sign. The rational operations take
 // the machine's arithmetic for such operands, whose results are the same.
+@always_inline
 const fn fits64<const B: usize>(x: &Num<B>) bool {
-    let fill = (x.limb(0) as i64 >> 63) as u64;
-    for i in 1..(B + 63) / 64 {
-        if x.limb(i) != fill {
-            return false;
-        }
-    }
-    return true;
+    return x.in_i64();
 }
 
 // `n / d` reduced, `d > 0`, for `i64` operands; None where a step leaves `i64`.
@@ -362,7 +357,7 @@ struct Lp<const B: usize> {
     nv: usize,
     nr: usize,
     atom: Vector<u32>,
-    ix: Map<u32, u32>, // atom term -> variable
+    ix: DenseU32, // atom term -> variable
     lo: Vector<Num<B>>,
     hi: Vector<Num<B>>,
     has_lo: Vector<bool>,
@@ -394,7 +389,7 @@ struct Cell<const B: usize> {
 
 extend<const B: usize> Lp<B> {
     const fn new() Lp<B> {
-        return Lp::<B> {};
+        return Lp::<B> { ix: DenseU32::new() };
     }
 
     // Set up the rows `rows` (terms in `pool`), each atom as near 0 as its bounds allow, or with
@@ -408,7 +403,7 @@ extend<const B: usize> Lp<B> {
         warm: &Map<u32, Num<B>>,
         from_warm: bool,
     ) bool {
-        self.atom.clear();
+        self.atom.clear_copy();
         self.ix.clear();
         for j in 0..pool.len() {
             let t = pool[j].atom;
@@ -427,15 +422,15 @@ extend<const B: usize> Lp<B> {
         self.ovf_seen = self.ovf_seen || self.ovf;
         self.ovf = false;
         self.pivots = 0;
-        self.lo.clear();
-        self.hi.clear();
-        self.has_lo.clear();
-        self.has_hi.clear();
-        self.lo_r.clear();
-        self.hi_r.clear();
-        self.val.clear();
-        self.row_of.clear();
-        self.var_of.clear();
+        self.lo.clear_copy();
+        self.hi.clear_copy();
+        self.has_lo.clear_copy();
+        self.has_hi.clear_copy();
+        self.lo_r.clear_copy();
+        self.hi_r.clear_copy();
+        self.val.clear_copy();
+        self.row_of.clear_copy();
+        self.var_of.clear_copy();
         self.col_stride = (self.nr + 63) / 64;
         if self.col_stride == 0 {
             self.col_stride = 1;
@@ -521,7 +516,7 @@ extend<const B: usize> Lp<B> {
     // Row `r` empty, from the spare rows when one is left.
     fn spare_row(self: &mut Self, r: usize) {
         if r < self.rows.len() {
-            self.rows.index_mut(r).clear();
+            self.rows.index_mut(r).clear_copy();
         } else {
             self.rows.push(Vector::<Cell<B>>::new());
         }
@@ -640,7 +635,7 @@ extend<const B: usize> Lp<B> {
     // multiplier 1, and the bound of each such variable with the absolute value of its coefficient.
     // Their sum cancels every atom (the row is an identity) and leaves the gap, above 0.
     fn explain(self: &mut Self, r: usize, b: usize, low: bool) {
-        self.expl.clear();
+        self.expl.clear_copy();
         self.expl.push(
             QMult::<B> {
                 q: q_int(Num::<B>::one()),
@@ -689,7 +684,7 @@ extend<const B: usize> Lp<B> {
         self.col_clear(r, j);
         self.col_set(r, b);
         let mut old = replace(self.rows.index_mut(r), Vector::<Cell<B>>::new());
-        self.scratch.clear();
+        self.scratch.clear_copy();
         let mut put_b = false;
         for k in 0..old.len() {
             let c = old[k];
@@ -710,7 +705,7 @@ extend<const B: usize> Lp<B> {
         if !put_b {
             self.scratch.push(Cell::<B> { j: b as u32, q: inv });
         }
-        old.clear();
+        old.clear_copy();
         old.extend_copy(&self.scratch);
         let pr = old;
         // Single pass over column `j`'s occurrence bitmatrix: update `val` and eliminate `j` together.
@@ -735,7 +730,7 @@ extend<const B: usize> Lp<B> {
                 let vw = self.var_of[r2] as usize;
                 self.val.set(vw, q_add(self.val[vw], q_mul(c, theta, &mut self.ovf), &mut self.ovf));
                 let mut cur = replace(self.rows.index_mut(r2), Vector::<Cell<B>>::new());
-                self.scratch.clear();
+                self.scratch.clear_copy();
                 let (mut p, mut q) = (0usize, 0usize);
                 while p < cur.len() || q < pr.len() {
                     let cj = if p < cur.len() {
@@ -773,7 +768,7 @@ extend<const B: usize> Lp<B> {
                         }
                     }
                 }
-                cur.clear();
+                cur.clear_copy();
                 cur.extend_copy(&self.scratch);
                 let _ = replace(self.rows.index_mut(r2), cur);
             }
@@ -944,18 +939,18 @@ const NONE_LIT: u64 = 0xFFFFFFFFFFFFFFFF;
 // A union-find over 64-bit keys (`Solver::suggest`): `node` names a key's node, `join` merges two
 // components, `find` names a node's component.
 struct KeyFind {
-    ix: Map<u64, u32>,
+    ix: HashU64U32,
     up: Vector<u32>,
 }
 
 extend KeyFind {
     fn new() KeyFind {
-        return KeyFind { ix: Map::<u64, u32>::new(), up: Vector::<u32>::new() };
+        return KeyFind { ix: HashU64U32::new(), up: Vector::<u32>::new() };
     }
 
     fn reset(self: &mut Self, dense_n: usize) {
-        self.ix.clear_keeping(512);
-        self.up.clear();
+        self.ix.clear_keeping(1024);
+        self.up.clear_copy();
         self.up.reserve(dense_n);
         for i in 0..dense_n {
             self.up.push(i as u32);
@@ -1078,7 +1073,7 @@ pub(package) struct Solver<const B: usize> {
     kn: Kernel<B>,
     sat: Sat,
     bvisit: Map<u32, bool>,
-    uf: Map<u32, u32>, // the sets of unknowns of `cone`, each one's parent
+    uf: DenseU32, // the sets of unknowns of `cone`, each one's parent
     ufirst: Vector<u32>,
     // The closure: its terms, each one's class (`rep`) and the next member of that class (a cycle),
     // the operands of each term and the terms using each one as an operand (both [start, end) lists),
@@ -1087,7 +1082,7 @@ pub(package) struct Solver<const B: usize> {
     cc_on: bool,
     sel_round: u32, // the `cc_run` rounds open after member selection merges (`sel_merges`)
     cc_term: Vector<u32>,
-    cc_ix: Map<u32, u32>,
+    cc_ix: DenseU32,
     rep: Vector<u32>,
     next: Vector<u32>,
     size: Vector<u32>,
@@ -1095,12 +1090,12 @@ pub(package) struct Solver<const B: usize> {
     olist: Vector<u32>,
     ustart: Vector<u32>,
     ulist: Vector<u32>,
-    sig: Map<u64, u32>,
+    sig: HashU64U32,
     pend: Vector<Edge>,
     edges: Vector<Edge>,
     ehead: Vector<u32>,
     enext: Vector<u32>,
-    memo: Map<u64, u32>,
+    memo: HashU64U32,
     eqf: Vector<u32>, // the facts whose equalities the arithmetic takes as rows
     eqk: Map<u64, bool>, // their pairs
     tested: Map<u64, bool>,
@@ -1125,7 +1120,8 @@ pub(package) struct Solver<const B: usize> {
     ml_stamp: Vector<u32>,
     ml_val: Vector<u32>,
     ml_todo: Vector<u64>,
-    ml_split: Vector<u64>,
+    ml_split_g: Vector<u64>,
+    ml_split_h: Vector<u64>,
     lit_now: u32,
     lit_indexed: usize,
     lit_stamp: Vector<u32>,
@@ -1160,7 +1156,7 @@ pub(package) struct Solver<const B: usize> {
     ag_neg: Vector<u32>,
     ag_byv: Map<u64, u32>,
     ag_sig: Map<u64, u32>,
-    br_ix: Map<u32, u32>,
+    br_ix: DenseU32,
     br_atoms: Vector<u32>,
     br_ea: Vector<u32>,
     br_eb: Vector<u32>,
@@ -1176,7 +1172,7 @@ pub(package) struct Solver<const B: usize> {
     br_hi_d: Vector<u8>,
     br_log_prev: Vector<u32>,
     br_log_r: Vector<RowRef>,
-    sel_views: Map<u32, u32>,
+    sel_views: DenseU32,
     sim_active: bool,
     sim_model: Vector<bool>,
     sim_val: Vector<u64x2>,
@@ -1194,8 +1190,14 @@ extend<const B: usize> Solver<B> {
             pf: Proof::<B>::new(),
             kn: Kernel::<B>::new(),
             sat: Sat::new(),
+            uf: DenseU32::new(),
+            cc_ix: DenseU32::new(),
+            sig: HashU64U32::new(),
+            memo: HashU64U32::new(),
             cut_for: NONE,
             kuf: KeyFind::new(),
+            br_ix: DenseU32::new(),
+            sel_views: DenseU32::new(),
         };
     }
 
@@ -1264,8 +1266,8 @@ extend<const B: usize> Solver<B> {
     // Returns 1 if proved, 2 if SAT found a counterexample model, 3 if SAT/step budget ran out,
     // or 0 if `blast_all` declined to encode the formula.
     pub(package) fn implies_bits(self: &mut Self, tm: &Terms<B>, hyps: &Vector<u32>, goal: u32, splits: &Vector<u64>) u8 {
-        self.model.clear();
-        self.mval.clear();
+        self.model.clear_copy();
+        self.mval.clear_copy();
         if tm.is_true(goal) {
             return 1;
         }
@@ -1436,8 +1438,8 @@ extend<const B: usize> Solver<B> {
 
     // and the lemmas have none (LRAT, `Kernel::covered`).
     pub(package) fn implies(self: &mut Self, tm: &Terms<B>, hyps: &Vector<u32>, goal: u32, bits: bool) bool {
-        self.model.clear();
-        self.mval.clear();
+        self.model.clear_copy();
+        self.mval.clear_copy();
         if tm.is_true(goal) {
             return true;
         }
@@ -1469,7 +1471,7 @@ extend<const B: usize> Solver<B> {
             }
             let mut root = NONE_LIT;
             lits.clear();
-            cuts.clear();
+            cuts.clear_copy();
             if !self.model_lits(tm, hyps, goal, &mut lits, &mut cuts, &mut root) {
                 return false;
             }
@@ -1718,8 +1720,9 @@ extend<const B: usize> Solver<B> {
         }
         self.lit_indexed = 0;
         // Entries: term << 2 | 2 for the goal's | 1 for positive.
-        self.ml_todo.clear();
-        self.ml_split.clear();
+        self.ml_todo.clear_copy();
+        self.ml_split_g.clear_copy();
+        self.ml_split_h.clear_copy();
         for j in 0..hyps.len() {
             self.ml_todo.push(hyps[j] as u64 << 2 | 1);
         }
@@ -1727,18 +1730,17 @@ extend<const B: usize> Solver<B> {
         for _s in 0..FACTS_MAX * 4 {
             let mut deferred = false;
             if self.ml_todo.len() == 0 {
-                if self.ml_split.len() == 0 {
+                if self.ml_split_g.len() != 0 {
+                    cuts.push(out.len() as u32);
+                    self.ml_todo.push(self.ml_split_g.pop().unwrap());
+                    deferred = true;
+                } else if self.ml_split_h.len() != 0 {
+                    cuts.push(out.len() as u32);
+                    self.ml_todo.push(self.ml_split_h.pop().unwrap());
+                    deferred = true;
+                } else {
                     return true;
                 }
-                cuts.push(out.len() as u32);
-                let mut at = self.ml_split.len() - 1;
-                for j in 0..self.ml_split.len() {
-                    if (self.ml_split[j] & 2) != 0 {
-                        at = j;
-                    }
-                }
-                self.ml_todo.push(self.ml_split.remove(at).unwrap());
-                deferred = true;
             }
             let e = self.ml_todo.pop().unwrap();
             let t = (e >> 2) as u32;
@@ -1753,7 +1755,11 @@ extend<const B: usize> Solver<B> {
             // A case the SAT search fixed with no decision (level 0) is no choice: taken at once, the
             // literals before each choice hold all those the formula forces (unit propagation).
             if splitting && !deferred && !self.forced(tm, t) {
-                self.ml_split.push(e);
+                if g != 0 {
+                    self.ml_split_g.push(e);
+                } else {
+                    self.ml_split_h.push(e);
+                }
                 continue;
             }
             let mut lit = NONE_LIT;
@@ -1868,9 +1874,9 @@ extend<const B: usize> Solver<B> {
     pub(package) fn forget(self: &mut Self) {
         self.cc_valid = false;
         self.fails.clear();
-        self.fatom.clear();
-        self.fval.clear();
-        self.fstart.truncate(1);
+        self.fatom.clear_copy();
+        self.fval.clear_copy();
+        self.fstart.truncate_copy(1);
         self.warm.clear();
         self.kn.forget();
         if self.mv_stamp.len() > 8192 {
@@ -1912,8 +1918,8 @@ extend<const B: usize> Solver<B> {
         key = key ^ bits as u64 << 1 ^ guess as u64 << 2 ^ self.nla_allowed as u64 << 3 ^ Solver::<B>::stops_on_ovf(tm) as u64 << 4;
         if let Some(e) = self.fails.get(&key) {
             let (start, end) = (self.fstart[(*e) as usize] as usize, self.fstart[(*e) as usize + 1] as usize);
-            self.model.clear();
-            self.mval.clear();
+            self.model.clear_copy();
+            self.mval.clear_copy();
             for q in start..end {
                 self.model.push(self.fatom[q]);
                 self.mval.push(self.fval[q]);
@@ -1928,9 +1934,9 @@ extend<const B: usize> Solver<B> {
         if self.steps <= self.limit && !self.gave_up && !self.sat_cut {
             if self.fails.len() >= FAILS_KEPT {
                 self.fails.clear();
-                self.fatom.clear();
-                self.fval.clear();
-                self.fstart.truncate(1);
+                self.fatom.clear_copy();
+                self.fval.clear_copy();
+                self.fstart.truncate_copy(1);
             }
             self.fails.insert(key, (self.fstart.len() - 1) as u32);
             self.fatom.extend_copy(&self.model);
@@ -2145,10 +2151,10 @@ extend<const B: usize> Solver<B> {
     // `model_lits`; the first literal when the goal has none), directly or through other literals: the
     // rest hold none of their unknowns, so they cannot help refute it.
     fn cone(self: &mut Self, tm: &Terms<B>, lits: &Vector<u64>, root: u64, in_sub: &mut Vector<bool>) {
-        in_sub.clear();
+        in_sub.clear_copy();
         in_sub.reserve(lits.len());
         self.uf.clear();
-        self.ufirst.clear();
+        self.ufirst.clear_copy();
         let mut r = 0usize;
         for j in 0..lits.len() {
             let f = self.unknowns(tm, (lits[j] >> 3) as u32);
@@ -2243,7 +2249,7 @@ extend<const B: usize> Solver<B> {
     // congruence relates applications through their operands).
     fn leaves_of(self: &mut Self, tm: &Terms<B>, t: u32, out: &mut Vector<u32>) {
         self.bvisit.clear();
-        self.queue.clear();
+        self.queue.clear_copy();
         self.queue.push(t);
         for _s in 0..LIN_MAX * 16 {
             if self.queue.len() == 0 {
@@ -2277,7 +2283,7 @@ extend<const B: usize> Solver<B> {
     // NONE when there is none.
     fn unknowns(self: &mut Self, tm: &Terms<B>, t: u32) u32 {
         self.bvisit.clear();
-        self.queue.clear();
+        self.queue.clear_copy();
         self.queue.push(t);
         let mut first = NONE;
         for _s in 0..LIN_MAX * 16 {
@@ -2363,7 +2369,7 @@ extend<const B: usize> Solver<B> {
     // remainders.
     fn names_exact(self: &mut Self, tm: &Terms<B>, t: u32, strict: bool) bool {
         self.bvisit.clear();
-        self.queue.clear();
+        self.queue.clear_copy();
         self.queue.push(t);
         let mut ops = Vector::<u32>::new();
         for _s in 0..LIN_MAX * 16 {
@@ -2403,8 +2409,8 @@ extend<const B: usize> Solver<B> {
 
     // The values of the integer unknowns in the SAT model of the bits, as the model.
     fn sat_model(self: &mut Self) {
-        self.model.clear();
-        self.mval.clear();
+        self.model.clear_copy();
+        self.mval.clear_copy();
         let bl = self.kn.bits();
         let mut v = Vector::<u32>::new();
         for j in 0..bl.leaves.len() {
@@ -2476,7 +2482,7 @@ extend<const B: usize> Solver<B> {
                 continue;
             }
             for side in 0..2 {
-                self.lin.clear();
+                self.lin.clear_copy();
                 let mut k = Num::<B>::zero();
                 if lin_form(tm, pick(side == 0, x.a, x.b), Num::<B>::one(), &mut k, &mut self.lin, &mut self.stack) {
                     for q in 0..self.lin.len() {
@@ -2485,7 +2491,7 @@ extend<const B: usize> Solver<B> {
                 }
             }
         }
-        self.eqf.clear();
+        self.eqf.clear_copy();
         self.eqk.clear();
         self.tested.clear();
         // A literal and a disequality need the closure too: under `x`, `f(x) != f(true)` is refuted.
@@ -2763,9 +2769,9 @@ extend<const B: usize> Solver<B> {
             if fs.len() == 0 {
                 continue;
             }
-            self.lrows.clear();
-            self.lpool.clear();
-            self.lin.clear();
+            self.lrows.clear_copy();
+            self.lpool.clear_copy();
+            self.lin.clear_copy();
             for j in x.start..x.start + x.len {
                 self.lin.push(st.pool[j as usize]);
             }
@@ -2847,8 +2853,8 @@ extend<const B: usize> Solver<B> {
     }
 
     fn implied_same(self: &mut Self, tm: &Terms<B>, a: u32, b: u32) u32 {
-        self.lrows.clear();
-        self.lpool.clear();
+        self.lrows.clear_copy();
+        self.lpool.clear_copy();
         self.push_diff_lrow(tm, a, b, Num::<B>::one(), RowRef { i: NONE, kind: RW_HYP });
         if self.lrows.len() != 1 || self.lrows[0].len != 0 || !(Num::<B>::zero() < self.lrows[0].k) {
             return NONE;
@@ -2951,8 +2957,8 @@ extend<const B: usize> Solver<B> {
     // Load the branch's rows (filtered by `mask` when non-empty), `eqf` equalities, and `crows` cuts
     // into `lrows`/`lpool`, optionally running `eliminate` and `nla_rows` (`full`).
     fn load_rows(self: &mut Self, tm: &Terms<B>, st: &Stated<B>, mask: []bool, full: bool) {
-        self.lrows.clear();
-        self.lpool.clear();
+        self.lrows.clear_copy();
+        self.lpool.clear_copy();
         let filt = mask.len() != 0;
         for r in 0..st.rows.len() {
             if filt && !mask[r] {
@@ -2967,7 +2973,7 @@ extend<const B: usize> Solver<B> {
             ) {
                 continue;
             }
-            self.lin.clear();
+            self.lin.clear_copy();
             for j in x.start..x.start + x.len {
                 self.lin.push(st.pool[j as usize]);
             }
@@ -3057,7 +3063,7 @@ extend<const B: usize> Solver<B> {
     }
 
     fn push_diff_lrow(self: &mut Self, tm: &Terms<B>, a: u32, b: u32, mut k: Num<B>, rref: RowRef) {
-        self.lin.clear();
+        self.lin.clear_copy();
         if lin_form(tm, a, Num::<B>::one(), &mut k, &mut self.lin, &mut self.stack) && lin_form(
             tm,
             b,
@@ -3563,7 +3569,7 @@ extend<const B: usize> Solver<B> {
                 } else {
                     (ex.neg, ex.pos)
                 };
-                self.lin.clear();
+                self.lin.clear_copy();
                 let mut ok = true;
                 for q in fx.start..fx.start + fx.len {
                     self.lin.push(self.epool[q as usize]);
@@ -3645,7 +3651,7 @@ extend<const B: usize> Solver<B> {
             }
             let fx = self.erows[f];
             for d in 0..2 {
-                self.lin.clear();
+                self.lin.clear_copy();
                 for q in fx.start..fx.start + fx.len {
                     let t = self.epool[q as usize];
                     self.lin.push(LinTerm::<B> { c: pick(d == 0, t.c, Num::<B>::zero() - t.c), atom: t.atom });
@@ -3756,7 +3762,7 @@ extend<const B: usize> Solver<B> {
         }
         // Each row's first atom, joined with its other atoms and a product's operands' atoms.
         self.kuf.reset(0);
-        self.kl_first.clear();
+        self.kl_first.clear_copy();
         self.kl_first.reserve(n);
         for i in 0..n {
             let x = self.lrows[i];
@@ -3771,7 +3777,7 @@ extend<const B: usize> Solver<B> {
                 let y = tm.at(a);
                 if y.op == T_MUL && tm.at(y.a).op != T_INT && tm.at(y.b).op != T_INT {
                     for o in [y.a, y.b] {
-                        self.lin.clear();
+                        self.lin.clear_copy();
                         let mut c = Num::<B>::zero();
                         if !lin_form(tm, o, Num::<B>::one(), &mut c, &mut self.lin, &mut self.stack) {
                             return;
@@ -4036,7 +4042,7 @@ extend<const B: usize> Solver<B> {
         let p = self.lp.atom[a];
         let x = tm.at(p);
         let other = pick(o == 1, x.a, x.b);
-        self.lin.clear();
+        self.lin.clear_copy();
         let mut k = Num::<B>::zero();
         if !lin_form(tm, p, Num::<B>::one(), &mut k, &mut self.lin, &mut self.stack) || !lin_form(
             tm,
@@ -4129,7 +4135,7 @@ extend<const B: usize> Solver<B> {
         let mn = self.pf.mults.len() - ms;
         let dens = self.gden.len() - mn;
         // The combination of the bound rows, each as the checker rebuilds it.
-        self.lin.clear();
+        self.lin.clear_copy();
         let mut k = Num::<B>::zero();
         let mut ok = mn != 0;
         for q in 0..mn {
@@ -4362,8 +4368,8 @@ extend<const B: usize> Solver<B> {
 
     // The integer model of the simplex into `model` and `mval`.
     fn keep_model(self: &mut Self) {
-        self.model.clear();
-        self.mval.clear();
+        self.model.clear_copy();
+        self.mval.clear_copy();
         for j in 0..self.lp.na {
             self.model.push(self.lp.atom[j]);
             self.mval.push(self.lp.val[j].n);
@@ -4427,7 +4433,7 @@ extend<const B: usize> Solver<B> {
         self.ag_held.assign_fill(n, false);
         self.ag_val.assign_fill(n, Num::<B>::zero());
         self.ag_size.assign_fill(n, 1);
-        self.jroot.clear();
+        self.jroot.clear_copy();
         self.jroot.reserve(n);
         for i in 0..n {
             self.jroot.push(i as u32);
@@ -4595,7 +4601,7 @@ extend<const B: usize> Solver<B> {
                 }
             }
         }
-        self.jroot.clear();
+        self.jroot.clear_copy();
         return ok;
     }
 
@@ -4632,7 +4638,7 @@ extend<const B: usize> Solver<B> {
 
     // The value of integer term `t` in the simplex's model, None when an atom of it has none.
     fn model_value(self: &mut Self, tm: &Terms<B>, t: u32) Option<Num<B>> {
-        self.lin.clear();
+        self.lin.clear_copy();
         let mut k = Num::<B>::zero();
         if !lin_form(tm, t, Num::<B>::one(), &mut k, &mut self.lin, &mut self.stack) {
             return None;
@@ -4650,8 +4656,8 @@ extend<const B: usize> Solver<B> {
     fn cc_build(self: &mut Self, tm: &Terms<B>, st: &Stated<B>) bool {
         self.cc_on = true;
         // The roots, literal by literal, and where each literal's end (`cc_lend`).
-        self.queue.clear();
-        self.cc_lend.clear();
+        self.queue.clear_copy();
+        self.cc_lend.clear_copy();
         let (mut r0, mut e0, mut d0, mut l0) = (0usize, 0usize, 0usize, 0usize);
         for k in 0..st.ends.len() / 4 {
             let (r1, e1, d1, l1) = (
@@ -4693,12 +4699,12 @@ extend<const B: usize> Solver<B> {
             keep = self.queue[j] == self.cc_roots[j];
         }
         if !keep {
-            self.cc_term.clear();
+            self.cc_term.clear_copy();
             self.cc_ix.clear();
-            self.ostart.clear();
+            self.ostart.clear_copy();
             self.ostart.push(0);
-            self.olist.clear();
-            self.cc_roots.clear();
+            self.olist.clear_copy();
+            self.cc_roots.clear_copy();
         }
         let n0 = self.cc_term.len();
         let mut q = n0;
@@ -4723,19 +4729,46 @@ extend<const B: usize> Solver<B> {
                 let t = self.cc_term[q];
                 q += 1;
                 self.ostart.push(self.olist.len() as u32);
-                tm.operands(t, &mut self.ops);
-                for j in 0..self.ops.len() {
-                    let o = self.ops[j];
-                    let cid = switch self.cc_ix.get(&o) {
+                let tx = tm.ref_at(t);
+                if pooled(tx.op) {
+                    for j in tx.a..tx.a + tx.b {
+                        let o = tm.args[j as usize];
+                        let cid = switch self.cc_ix.get(&o) {
+                            Some(v) => *v,
+                            None => {
+                                let id = self.cc_term.len() as u32;
+                                self.cc_ix.insert(o, id);
+                                self.cc_term.push(o);
+                                id
+                            },
+                        };
+                        self.olist.push(cid);
+                    }
+                } else if tx.op != T_INT && tx.op != T_BOOL && tx.op != T_VAR && tx.op != T_MREF && tx.op != T_PREF {
+                    let o0 = tx.a;
+                    let cid0 = switch self.cc_ix.get(&o0) {
                         Some(v) => *v,
                         None => {
                             let id = self.cc_term.len() as u32;
-                            self.cc_ix.insert(o, id);
-                            self.cc_term.push(o);
+                            self.cc_ix.insert(o0, id);
+                            self.cc_term.push(o0);
                             id
                         },
                     };
-                    self.olist.push(cid);
+                    self.olist.push(cid0);
+                    if !unary_op(tx.op) {
+                        let o1 = tx.b;
+                        let cid1 = switch self.cc_ix.get(&o1) {
+                            Some(v) => *v,
+                            None => {
+                                let id = self.cc_term.len() as u32;
+                                self.cc_ix.insert(o1, id);
+                                self.cc_term.push(o1);
+                                id
+                            },
+                        };
+                        self.olist.push(cid1);
+                    }
                 }
             }
             if q != self.cc_term.len() || self.cc_term.len() > CC_MAX {
@@ -4752,15 +4785,12 @@ extend<const B: usize> Solver<B> {
             self.cc_valid = false;
             return false;
         }
-        self.cc_roots.clear();
+        self.cc_roots.clear_copy();
         self.cc_roots.extend_copy(&self.queue);
         self.cc_valid = true;
-        self.rep.clear();
-        self.next.clear();
-        self.size.clear();
-        self.ehead.clear();
-        self.seen.clear();
-        self.sedge.clear();
+        self.rep.clear_copy();
+        self.next.clear_copy();
+        self.size.clear_copy();
         self.rep.reserve(n);
         self.next.reserve(n);
         self.size.reserve(n);
@@ -4783,7 +4813,7 @@ extend<const B: usize> Solver<B> {
                 self.ustart.set(i + 1, self.ustart[i + 1] + self.ustart[i]);
             }
             self.ulist.assign_fill(self.olist.len(), 0);
-            self.cc_fillp.clear();
+            self.cc_fillp.clear_copy();
             self.cc_fillp.extend_copy(&self.ustart);
             for i in 0..n {
                 for j in self.ostart[i]..self.ostart[i + 1] {
@@ -4798,7 +4828,7 @@ extend<const B: usize> Solver<B> {
         self.sig.clear();
         self.pend.clear();
         self.edges.clear();
-        self.enext.clear();
+        self.enext.clear_copy();
         self.memo.clear();
         for i in 0..n {
             if self.ostart[i] != self.ostart[i + 1] || tm.ref_at(self.cc_term[i]).op == T_INT {
@@ -4852,8 +4882,12 @@ extend<const B: usize> Solver<B> {
     }
 
     // The class of closure term `o`: its representative, or within `agreed` the root of its joins.
+    @always_inline
     const fn cls(self: &Self, o: u32) u32 {
         let mut c = self.rep[o as usize];
+        if self.jroot.len() == 0 {
+            return c;
+        }
         for _k in 0..self.jroot.len() {
             let p = self.jroot[c as usize];
             if p == c {
@@ -4866,11 +4900,11 @@ extend<const B: usize> Solver<B> {
 
     // Whether applications `u` and `v` are one operation over operands of the same classes.
     const fn congruent(self: &Self, tm: &Terms<B>, u: u32, v: u32) bool {
-        let x = tm.at(self.cc_term[u as usize]);
-        let y = tm.at(self.cc_term[v as usize]);
+        let x = tm.ref_at(self.cc_term[u as usize]);
+        let y = tm.ref_at(self.cc_term[v as usize]);
         let nu = self.ostart[u as usize + 1] - self.ostart[u as usize];
         let nv = self.ostart[v as usize + 1] - self.ostart[v as usize];
-        if !same_op(&x, &y) || nu != nv || nu == 0 && x.op != T_INT {
+        if !same_op(x, y) || nu != nv || nu == 0 && x.op != T_INT {
             return false;
         }
         return nu == 0 || self.paired(u, v, false) || nu == 2 && commutes(x.op) && self.paired(u, v, true);
@@ -5001,10 +5035,10 @@ extend<const B: usize> Solver<B> {
         let one = Num::<B>::one();
         let neg1 = wide::<B>(-1);
         let zero = Num::<B>::zero();
-        self.br_ix.clear_keeping(512);
-        self.br_atoms.clear();
-        self.br_ea.clear();
-        self.br_eb.clear();
+        self.br_ix.clear();
+        self.br_atoms.clear_copy();
+        self.br_ea.clear_copy();
+        self.br_eb.clear_copy();
         self.br_ek.clear();
         self.br_er.clear();
         for i in 0..st.rows.len() {
@@ -5081,7 +5115,7 @@ extend<const B: usize> Solver<B> {
         self.br_hi_id.assign_fill(na, NONE);
         self.br_lo_d.assign_fill(na, 0);
         self.br_hi_d.assign_fill(na, 0);
-        self.br_log_prev.clear();
+        self.br_log_prev.clear_copy();
         self.br_log_r.clear();
         for u in 0..na {
             let a = self.br_atoms[u];
@@ -5254,7 +5288,7 @@ extend<const B: usize> Solver<B> {
             } else {
                 (rv, ru)
             };
-            self.members.clear();
+            self.members.clear_copy();
             let mut m = small;
             for _k in 0..self.cc_term.len() {
                 self.members.push(m);
@@ -5401,7 +5435,7 @@ extend<const B: usize> Solver<B> {
         for i in 0..n {
             if seq_term(tm, self.cc_term[i], SEQ_VIEWA) {
                 if !has_views {
-                    self.sel_views.clear_keeping(256);
+                    self.sel_views.clear();
                     has_views = true;
                 }
                 let a0 = tm.args[tm.at(self.cc_term[i]).a as usize];
@@ -5594,7 +5628,7 @@ extend<const B: usize> Solver<B> {
         }
         // The path from `v` back to `u`: a search from `u` that records each term's edge.
         self.now += 1;
-        self.queue.clear();
+        self.queue.clear_copy();
         self.queue.push(u);
         self.seen.set(u as usize, self.now);
         self.sedge.set(u as usize, NONE);
@@ -5774,8 +5808,8 @@ extend<const B: usize> Solver<B> {
         cand: &mut Vector<u64>,
         sure: &mut Vector<bool>,
     ) bool {
-        cand.clear();
-        sure.clear();
+        cand.clear_copy();
+        sure.clear_copy();
         let n = self.ostart[u as usize + 1] - self.ostart[u as usize];
         for j in 0..n {
             let a = self.olist[(self.ostart[u as usize] + j) as usize];
@@ -5811,7 +5845,7 @@ extend<const B: usize> Solver<B> {
         if let Some(r) = tm.same_lin(a, b, &mut self.lin, &mut self.stack) {
             return r;
         }
-        self.lin.clear();
+        self.lin.clear_copy();
         let mut k = Num::<B>::zero();
         if !lin_form(tm, a, Num::<B>::one(), &mut k, &mut self.lin, &mut self.stack) || !lin_form(
             tm,
@@ -5840,7 +5874,7 @@ extend<const B: usize> Solver<B> {
         outsure: &mut Vector<bool>,
     ) bool {
         let nc = self.cc_term.len();
-        self.s_apps.clear();
+        self.s_apps.clear_copy();
         for i in 0..nc {
             if self.ostart[i] != self.ostart[i + 1] {
                 self.s_apps.push(i as u32);
@@ -5888,29 +5922,39 @@ extend<const B: usize> Solver<B> {
         }
         // Each application's key (its high half) and its index in `s_apps`, sorted: one key's
         // applications are adjacent, in their order. Keys that collide only add pairs to test.
-        self.s_keyed.clear();
+        self.s_keyed.clear_copy();
         self.s_keyed.reserve(self.s_apps.len());
         for x in 0..self.s_apps.len() {
             let k = self.app_key(tm, self.s_apps[x], &mut uf);
             self.s_keyed.push(k & 0xFFFFFFFF00000000 | x as u64);
         }
         self.kuf = uf;
-        self.s_keyed.sort();
+        sort_u64(&mut self.s_keyed);
         // The pairs of each bucket [g, e), as `s_apps` indices `x << 32 | y`, x before y.
-        self.s_pairs.clear();
+        self.s_pairs.clear_copy();
         let mut g: usize = 0;
+        let mut prev_pair: u64 = 0;
+        let mut pairs_sorted = true;
         for e in 1..self.s_keyed.len() + 1 {
             if e < self.s_keyed.len() && self.s_keyed[e] >> 32 == self.s_keyed[g] >> 32 {
                 continue;
             }
             for x in g..e {
+                let kx = self.s_keyed[x] << 32;
                 for y in x + 1..e {
-                    self.s_pairs.push(self.s_keyed[x] << 32 | self.s_keyed[y] & 0xFFFFFFFF);
+                    let pv = kx | self.s_keyed[y] & 0xFFFFFFFF;
+                    if pv < prev_pair {
+                        pairs_sorted = false;
+                    }
+                    prev_pair = pv;
+                    self.s_pairs.push(pv);
                 }
             }
             g = e;
         }
-        self.s_pairs.sort();
+        if !pairs_sorted {
+            sort_u64(&mut self.s_pairs);
+        }
         let mut cand = replace(&mut self.s_cand, Vector::<u64>::new());
         let mut sure = replace(&mut self.s_sure, Vector::<bool>::new());
         let mut ok = true;
@@ -6004,7 +6048,7 @@ extend<const B: usize> Solver<B> {
         if !tm.is_int(t) {
             return;
         }
-        self.lin.clear();
+        self.lin.clear_copy();
         let mut k = Num::<B>::zero();
         if !lin_form(tm, t, Num::<B>::one(), &mut k, &mut self.lin, &mut self.stack) {
             return;

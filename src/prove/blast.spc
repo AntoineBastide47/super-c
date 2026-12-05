@@ -64,28 +64,162 @@ struct Gate {
 // Clauses: clause j is [ends[j - 1], ends[j]) of `lits` (from 0 for the first).
 pub(package) struct Cnf {
     pub(package) nv: u32,
-    pub(package) lits: Vector<u32>,
-    pub(package) ends: Vector<u32>,
+    lits: Vector<u32>,
+    ends: Vector<u32>,
+    pub(package) lits_len: usize,
+    pub(package) ends_len: usize,
+    lits_cap: usize,
+    ends_cap: usize,
+    pub(package) p_lits: *mut u32,
+    pub(package) p_ends: *mut u32,
 }
 
 extend Cnf {
     pub(package) fn new() Cnf {
-        let mut c = Cnf { nv: 0, lits: Vector::<u32>::new(), ends: Vector::<u32>::new() };
+        let mut c = Cnf {
+            nv: 0,
+            lits: Vector::<u32>::new(),
+            ends: Vector::<u32>::new(),
+            lits_len: 0,
+            ends_len: 0,
+            lits_cap: 0,
+            ends_cap: 0,
+            p_lits: null,
+            p_ends: null,
+        };
         c.clear();
         return c;
+    }
+
+    @noinline
+    fn grow_lits(self: &mut Self, extra: usize) {
+        let need = self.lits_len + extra;
+        let mut nc = self.lits_cap * 2;
+        if nc < 256 {
+            nc = 256;
+        }
+        if nc < need {
+            nc = need;
+        }
+        self.lits.resize_default(nc);
+        self.lits_cap = nc;
+        self.p_lits = self.lits.as_mut_ptr();
+    }
+
+    @noinline
+    fn grow_ends(self: &mut Self, extra: usize) {
+        let need = self.ends_len + extra;
+        let mut nc = self.ends_cap * 2;
+        if nc < 128 {
+            nc = 128;
+        }
+        if nc < need {
+            nc = need;
+        }
+        self.ends.resize_default(nc);
+        self.ends_cap = nc;
+        self.p_ends = self.ends.as_mut_ptr();
     }
 
     // No clause but the unit of the true variable.
     pub(package) fn clear(self: &mut Self) {
         self.nv = 1;
-        self.lits.clear();
-        self.ends.clear();
-        self.lits.push(L_TRUE);
-        self.ends.push(1);
+        self.lits_len = 0;
+        self.ends_len = 0;
+        if self.lits_cap == 0 {
+            self.grow_lits(1);
+        }
+        if self.ends_cap == 0 {
+            self.grow_ends(1);
+        }
+        unsafe self.p_lits[0] = L_TRUE;
+        self.lits_len = 1;
+        unsafe self.p_ends[0] = 1;
+        self.ends_len = 1;
     }
 
+    @always_inline
+    pub(package) fn push_lit(self: &mut Self, l: u32) {
+        let n = self.lits_len;
+        if unlikely(n == self.lits_cap) {
+            self.grow_lits(1);
+        }
+        unsafe self.p_lits[n] = l;
+        self.lits_len = n + 1;
+    }
+
+    @always_inline
     pub(package) fn end(self: &mut Self) {
-        self.ends.push(self.lits.len() as u32);
+        let en = self.ends_len;
+        if unlikely(en == self.ends_cap) {
+            self.grow_ends(1);
+        }
+        unsafe self.p_ends[en] = self.lits_len as u32;
+        self.ends_len = en + 1;
+    }
+
+    @always_inline
+    pub(package) fn push_unit(self: &mut Self, l: u32) {
+        let n = self.lits_len;
+        if unlikely(n == self.lits_cap) {
+            self.grow_lits(1);
+        }
+        unsafe self.p_lits[n] = l;
+        let n1 = n + 1;
+        self.lits_len = n1;
+        let en = self.ends_len;
+        if unlikely(en == self.ends_cap) {
+            self.grow_ends(1);
+        }
+        unsafe self.p_ends[en] = n1 as u32;
+        self.ends_len = en + 1;
+    }
+
+    @always_inline
+    pub(package) fn push_clause(self: &mut Self, a: u32, b: u32, c: u32) {
+        let mut n = self.lits_len;
+        if unlikely(n + 3 > self.lits_cap) {
+            self.grow_lits(3);
+        }
+        let lp = self.p_lits;
+        unsafe lp[n] = a;
+        unsafe lp[n + 1] = b;
+        n += 2;
+        if c != NONE {
+            unsafe lp[n] = c;
+            n += 1;
+        }
+        self.lits_len = n;
+        let en = self.ends_len;
+        if unlikely(en == self.ends_cap) {
+            self.grow_ends(1);
+        }
+        unsafe self.p_ends[en] = n as u32;
+        self.ends_len = en + 1;
+    }
+
+    pub(package) fn extend_clause(self: &mut Self, src: &Vector<u32>) {
+        let k = src.len();
+        let n = self.lits_len;
+        if unlikely(n + k > self.lits_cap) {
+            self.grow_lits(k);
+        }
+        let sp = src.as_ptr();
+        let lp = self.p_lits;
+        for j in 0..k {
+            unsafe lp[n + j] = unsafe sp[j];
+        }
+        self.lits_len = n + k;
+        self.end();
+    }
+
+    pub(package) const fn pop_unit(self: &mut Self) {
+        if self.lits_len > 0 {
+            self.lits_len -= 1;
+        }
+        if self.ends_len > 0 {
+            self.ends_len -= 1;
+        }
     }
 }
 
@@ -93,13 +227,13 @@ pub(package) struct Blaster<const B: usize> {
     pub(package) cnf: Cnf,
     pub(package) ok: bool,
     bits: bool,
-    gates: Map<u64, u32>, // and2 and xor2 by their inputs
-    muxes: Map<u64, u32>, // mux by its inputs, each below 2^21
-    fm: Map<u32, u32>, // a formula's literal
-    atoms: Map<u64, u32>, // `term << 2 | sel`: an atom's variable
-    vk: Map<u64, u32>, // `term << 16 | width`: the start of its bits in `vecs`
+    gates: HashU64U32, // and2 and xor2 by their inputs
+    muxes: HashU64U32, // mux by its inputs, each below 2^21
+    fm: DenseU32, // a formula's literal
+    atoms: HashU64U32, // `term << 2 | sel`: an atom's variable
+    vk: HashU64U32, // `term << 16 | width`: the start of its bits in `vecs`
     vecs: Vector<u32>,
-    nat: Map<u32, u32>,
+    nat: DenseU32,
     pub(package) leaves: Vector<u32>, // the integer terms the bits leave free, in order
     work: Vector<u64>,
     dep: Vector<u64>,
@@ -110,7 +244,7 @@ pub(package) struct Blaster<const B: usize> {
     tie_up: u32,
     fterms: Vector<u32>, // the float operations built, in order (`float_lemmas`)
     nan_c: u32, // where the float operation being built is NaN (`nan_if`)
-    nan_of: Map<u32, u32>, // per float operation built, `nan_c`
+    nan_of: DenseU32, // per float operation built, `nan_c`
     cands: Map<u32, Vector<u64>>, // the constants a float term is compared with (`cands_of`)
     cands_made: bool,
     boxes: Map<u32, Vector<u64>>, // the bounds of a float operation built (`box_lemmas`)
@@ -123,13 +257,13 @@ extend<const B: usize> Blaster<B> {
             cnf: Cnf::new(),
             ok: true,
             bits: false,
-            gates: Map::<u64, u32>::new(),
-            muxes: Map::<u64, u32>::new(),
-            fm: Map::<u32, u32>::new(),
-            atoms: Map::<u64, u32>::new(),
-            vk: Map::<u64, u32>::new(),
+            gates: HashU64U32::new(),
+            muxes: HashU64U32::new(),
+            fm: DenseU32::new(),
+            atoms: HashU64U32::new(),
+            vk: HashU64U32::new(),
             vecs: Vector::<u32>::new(),
-            nat: Map::<u32, u32>::new(),
+            nat: DenseU32::new(),
             leaves: Vector::<u32>::new(),
             work: Vector::<u64>::new(),
             dep: Vector::<u64>::new(),
@@ -139,7 +273,7 @@ extend<const B: usize> Blaster<B> {
             tie_up: L_FALSE,
             fterms: Vector::<u32>::new(),
             nan_c: L_FALSE,
-            nan_of: Map::<u32, u32>::new(),
+            nan_of: DenseU32::new(),
             cands: Map::<u32, Vector<u64>>::new(),
             cands_made: false,
             boxes: Map::<u32, Vector<u64>>::new(),
@@ -148,7 +282,7 @@ extend<const B: usize> Blaster<B> {
     }
 
     // The variable of atom `t` (selector `sel`), NONE when the encoding has none.
-    pub(package) fn atom_var(self: &Self, t: u32, sel: u64) u32 {
+    pub(package) const fn atom_var(self: &Self, t: u32, sel: u64) u32 {
         return switch self.atoms.get(&(t as u64 << 2 | sel)) {
             Some(v) => *v,
             None => NONE,
@@ -165,15 +299,15 @@ extend<const B: usize> Blaster<B> {
         self.fm.clear();
         self.atoms.clear();
         self.vk.clear();
-        self.vecs.clear();
+        self.vecs.clear_copy();
         self.nat.clear();
-        self.leaves.clear();
-        self.fterms.clear();
+        self.leaves.clear_copy();
+        self.fterms.clear_copy();
         self.nan_of.clear();
         self.cands.clear();
         self.cands_made = false;
         self.boxes.clear();
-        self.dag.clear();
+        self.dag.clear_copy();
     }
 
     // Assert formula `t` (`pos`) or its negation.
@@ -398,7 +532,7 @@ extend<const B: usize> Blaster<B> {
             if !self.ok {
                 return false;
             }
-            out.clear();
+            out.clear_copy();
             for i in 0..n {
                 out.push(pick(num_bit(x.k, i), L_TRUE, L_FALSE));
             }
@@ -419,7 +553,7 @@ extend<const B: usize> Blaster<B> {
                         return false;
                     }
                 }
-                out.clear();
+                out.clear_copy();
                 for i in 0..n {
                     out.push(self.vecs[(s + i) as usize]);
                 }
@@ -509,7 +643,7 @@ extend<const B: usize> Blaster<B> {
                 self.clause(pi, qi ^ 1, NONE);
             }
         }
-        if self.cnf.lits.len() > CNF_MAX {
+        if self.cnf.lits_len > CNF_MAX {
             self.ok = false;
         }
         return self.ok;
@@ -542,17 +676,15 @@ extend<const B: usize> Blaster<B> {
             self.unit(L_FALSE);
             return self.ok;
         }
-        self.cnf.lits.extend_copy(&c);
-        self.cnf.end();
-        if self.cnf.lits.len() > CNF_MAX {
+        self.cnf.extend_clause(&c);
+        if self.cnf.lits_len > CNF_MAX {
             self.ok = false;
         }
         return self.ok;
     }
 
     pub(package) fn unit(self: &mut Self, l: u32) {
-        self.cnf.lits.push(l);
-        self.cnf.end();
+        self.cnf.push_unit(l);
     }
 
     // The clause of the negations of theory literals `lits`; false when one has no variable.
@@ -565,8 +697,7 @@ extend<const B: usize> Blaster<B> {
             }
             c.push(x ^ 1);
         }
-        self.cnf.lits.extend_copy(&c);
-        self.cnf.end();
+        self.cnf.extend_clause(&c);
         return true;
     }
 
@@ -620,7 +751,7 @@ extend<const B: usize> Blaster<B> {
 
     // The bits of leaf `t` (its type's width and a sign) into `out`.
     pub(package) fn leaf_bits(self: &Self, t: u32, out: &mut Vector<u32>) {
-        out.clear();
+        out.clear_copy();
         let n = *self.nat.get(&t).unwrap();
         let s = *self.vk.get(&(t as u64 << 16 | n as u64)).unwrap();
         for i in 0..n {
@@ -633,13 +764,16 @@ extend<const B: usize> Blaster<B> {
         if model.len() < cnf.nv as usize || !model[0] {
             return false;
         }
+        let ep = cnf.p_ends;
+        let lp = cnf.p_lits;
+        let mp = model.as_ptr();
         let mut s: u32 = 0;
-        for ci in 0..cnf.ends.len() {
-            let e = cnf.ends[ci];
+        for ci in 0..cnf.ends_len {
+            let e = unsafe ep[ci];
             let mut ok = false;
             for j in s..e {
-                let l = cnf.lits[j as usize];
-                if model[(l >> 1) as usize] == ((l & 1) == 0) {
+                let l = unsafe lp[j as usize];
+                if unsafe mp[(l >> 1) as usize] == ((l & 1) == 0) {
                     ok = true;
                     break;
                 }
@@ -657,17 +791,29 @@ extend<const B: usize> Blaster<B> {
     // CNF clauses in bit-parallel, and scalar-verifies any winning assignment before returning true.
     pub(package) fn simulate(self: &Self, val: &mut Vector<u64x2>, model: &mut Vector<bool>) bool {
         let nv = self.cnf.nv as usize;
-        if !self.bits || nv == 0 || self.cnf.nv > SIM_MAX_VARS || self.cnf.lits.len() > SIM_MAX_LITS {
+        if !self.bits || nv == 0 || self.cnf.nv > SIM_MAX_VARS || self.cnf.lits_len > SIM_MAX_LITS {
             return false;
         }
         let ones = u64x2::splat(u64::MAX);
         let zeros = u64x2::splat(0u64);
         let batches: u64 = pick(self.cnf.nv <= 8192, 2, 1);
+        let dag_len = self.dag.len();
+        let dp = self.dag.as_ptr();
+        let ep = self.cnf.p_ends;
+        let lp = self.cnf.p_lits;
+        let ends_len = self.cnf.ends_len;
         for batch in 0..batches {
             val.assign_fill(nv, zeros);
-            val.set(0, ones);
+            let vp = val.as_mut_ptr();
+            unsafe vp[0] = ones;
+            for gi in 0..dag_len {
+                unsafe vp[(unsafe dp[gi]).out as usize] = ones;
+            }
             let bseed = batch.wrapping_mul(0xD1B54A32D192ED03u64) ^ (nv as u64).wrapping_mul(0x9E3779B97F4A7C15u64);
             for v in 1..nv {
+                if (unsafe vp[v])[0] != 0 {
+                    continue;
+                }
                 let s0 = smix64(bseed ^ (v as u64).wrapping_mul(0xBF58476D1CE4E5B9u64));
                 let s1 = smix64(s0);
                 let lo = if batch == 0 {
@@ -675,7 +821,7 @@ extend<const B: usize> Blaster<B> {
                 } else {
                     s0
                 };
-                val.set(v, u64x2::from_array([lo, s1]));
+                unsafe vp[v] = u64x2::from_array([lo, s1]);
             }
             for j in 0..self.leaves.len() {
                 let t = self.leaves[j];
@@ -853,28 +999,28 @@ extend<const B: usize> Blaster<B> {
                         };
                         lo = ml | mh;
                     }
-                    val.set(v, u64x2::from_array([lo, r1]));
+                    unsafe vp[v] = u64x2::from_array([lo, r1]);
                 }
             }
             let mut cs: u32 = 0;
-            for ci in 0..self.cnf.ends.len() {
-                let ce = self.cnf.ends[ci];
+            for ci in 0..ends_len {
+                let ce = unsafe ep[ci];
                 if ce - cs == 1 {
-                    let l = self.cnf.lits[cs as usize];
+                    let l = unsafe lp[cs as usize];
                     let v = (l >> 1) as usize;
                     if v != 0 {
-                        val.set(v, pick((l & 1) == 0, ones, zeros));
+                        unsafe vp[v] = pick((l & 1) == 0, ones, zeros);
                     }
                 }
                 cs = ce;
             }
-            for gi in 0..self.dag.len() {
-                let g = self.dag[gi];
-                let mut va = val[(g.a >> 1) as usize];
+            for gi in 0..dag_len {
+                let g = unsafe dp[gi];
+                let mut va = unsafe vp[(g.a >> 1) as usize];
                 if (g.a & 1) != 0 {
                     va = ~va;
                 }
-                let mut vb = val[(g.b >> 1) as usize];
+                let mut vb = unsafe vp[(g.b >> 1) as usize];
                 if (g.b & 1) != 0 {
                     vb = ~vb;
                 }
@@ -883,7 +1029,7 @@ extend<const B: usize> Blaster<B> {
                 } else if g.op == GATE_XOR {
                     va ^ vb
                 } else {
-                    let mut vc = val[(g.c >> 1) as usize];
+                    let mut vc = unsafe vp[(g.c >> 1) as usize];
                     if (g.c & 1) != 0 {
                         vc = ~vc;
                     }
@@ -893,22 +1039,22 @@ extend<const B: usize> Blaster<B> {
                         va & vb | vc & (va | vb)
                     }
                 };
-                val.set(g.out as usize, out);
+                unsafe vp[g.out as usize] = out;
             }
             let mut alive = ones;
-            let mut ci = self.cnf.ends.len();
+            let mut ci = ends_len;
             while ci > 0 {
                 ci -= 1;
                 let s = if ci == 0 {
                     0u32
                 } else {
-                    self.cnf.ends[ci - 1]
+                    unsafe ep[ci - 1]
                 };
-                let e = self.cnf.ends[ci];
+                let e = unsafe ep[ci];
                 let mut sat = zeros;
                 for j in s..e {
-                    let l = self.cnf.lits[j as usize];
-                    let mut v = val[(l >> 1) as usize];
+                    let l = unsafe lp[j as usize];
+                    let mut v = unsafe vp[(l >> 1) as usize];
                     if (l & 1) != 0 {
                         v = ~v;
                     }
@@ -922,10 +1068,10 @@ extend<const B: usize> Blaster<B> {
             if alive[0] != 0 || alive[1] != 0 {
                 let word: usize = pick(alive[0] != 0, 0, 1);
                 let bit = alive[word].trailing_zeros() as u64;
-                model.clear();
+                model.clear_copy();
                 model.reserve(nv);
                 for v in 0..nv {
-                    model.push((val[v][word] >> bit & 1) != 0);
+                    model.push(((unsafe vp[v])[word] >> bit & 1) != 0);
                 }
                 if Blaster::<B>::verify_model(&self.cnf, model) {
                     return true;
@@ -938,7 +1084,7 @@ extend<const B: usize> Blaster<B> {
     // ---- the work list: each demand after the ones it reads -----------------------------------
 
     fn run(self: &mut Self, tm: &Terms<B>, d0: u64) bool {
-        self.work.clear();
+        self.work.clear_copy();
         self.work.push(d0);
         for _s in 0..WORK_MAX {
             if !self.ok {
@@ -961,7 +1107,7 @@ extend<const B: usize> Blaster<B> {
                 let _ = self.work.pop();
                 continue;
             }
-            self.dep.clear();
+            self.dep.clear_copy();
             self.deps(tm, d);
             let mut pushed = false;
             for j in 0..self.dep.len() {
@@ -1094,7 +1240,7 @@ extend<const B: usize> Blaster<B> {
         if let Some(n) = self.nat.get(&t0) {
             return *n;
         }
-        self.nstack.clear();
+        self.nstack.clear_copy();
         self.nstack.push(t0);
         for _s in 0..WORK_MAX {
             if self.nstack.len() == 0 {
@@ -1189,7 +1335,7 @@ extend<const B: usize> Blaster<B> {
 
     // The low `k` bits of `t` into `out`, sign-extended past the width they are kept at.
     fn get(self: &mut Self, tm: &Terms<B>, t: u32, k: u32, out: &mut Vector<u32>) {
-        out.clear();
+        out.clear_copy();
         let kk = self.width(tm, t, k);
         let s = *self.vk.get(&(t as u64 << 16 | kk as u64)).unwrap();
         for i in 0..k {
@@ -1302,7 +1448,7 @@ extend<const B: usize> Blaster<B> {
                     i -= 1;
                     Blaster::<B>::kbits(i as i64, bw as u32, &mut kv);
                     self.mux_vec(p[i], &kv, &acc, &mut nxt);
-                    acc.clear();
+                    acc.clear_copy();
                     acc.extend_copy(&nxt);
                 }
             } else {
@@ -1310,7 +1456,7 @@ extend<const B: usize> Blaster<B> {
                     let v = pick(mode == 1, i as i64 + 1, aw as i64 - 1 - i as i64);
                     Blaster::<B>::kbits(v, bw as u32, &mut kv);
                     self.mux_vec(p[i], &kv, &acc, &mut nxt);
-                    acc.clear();
+                    acc.clear_copy();
                     acc.extend_copy(&nxt);
                 }
             }
@@ -1383,10 +1529,7 @@ extend<const B: usize> Blaster<B> {
         if !self.bits && Blaster::<B>::is_cmp(tm, x) && (x.op == T_EQ || x.op == T_NE) {
             let lt = self.atom(t, SEL_LT);
             let gt = self.atom(t, SEL_GT);
-            self.cnf.lits.push(v ^ (x.op == T_NE) as u32);
-            self.cnf.lits.push(lt);
-            self.cnf.lits.push(gt);
-            self.cnf.end();
+            self.cnf.push_clause(v ^ (x.op == T_NE) as u32, lt, gt);
         }
         return v;
     }
@@ -1406,24 +1549,20 @@ extend<const B: usize> Blaster<B> {
     const fn fresh(self: &mut Self) u32 {
         let v = self.cnf.nv;
         self.cnf.nv += 1;
-        if self.cnf.lits.len() > CNF_MAX {
+        if self.cnf.lits_len > CNF_MAX {
             self.ok = false;
         }
         return v << 1;
     }
 
+    @always_inline
     fn clause(self: &mut Self, a: u32, b: u32, c: u32) {
-        self.cnf.lits.push(a);
-        self.cnf.lits.push(b);
-        if c != NONE {
-            self.cnf.lits.push(c);
-        }
-        self.cnf.end();
+        self.cnf.push_clause(a, b, c);
     }
 
     // An unknown of type (`w`, `sg`): `w` fresh bits, and a zero sign when unsigned.
     fn fresh_of(self: &mut Self, w: u32, sg: bool, out: &mut Vector<u32>) {
-        out.clear();
+        out.clear_copy();
         for _i in 0..w {
             out.push(self.fresh());
         }
@@ -1587,7 +1726,7 @@ extend<const B: usize> Blaster<B> {
 
     // `x + y + cin` modulo 2^n.
     fn add(self: &mut Self, x: &Vector<u32>, y: &Vector<u32>, cin: u32, out: &mut Vector<u32>) {
-        out.clear();
+        out.clear_copy();
         let n = x.len();
         let mut c = cin;
         for i in 0..n {
@@ -1609,7 +1748,7 @@ extend<const B: usize> Blaster<B> {
             free_y += (y0[i] > L_FALSE) as usize;
         }
         let (x, y) = pick(free_y <= free_x, (x0, y0), (y0, x0));
-        out.clear();
+        out.clear_copy();
         for _i in 0..n {
             out.push(L_FALSE);
         }
@@ -1620,8 +1759,8 @@ extend<const B: usize> Blaster<B> {
             if y[i] == L_FALSE || !self.ok {
                 continue;
             }
-            pp.clear();
-            acc.clear();
+            pp.clear_copy();
+            acc.clear_copy();
             for j in i..n {
                 pp.push(self.and2(x[j - i], y[i]));
                 acc.push(out[j]);
@@ -1676,7 +1815,7 @@ extend<const B: usize> Blaster<B> {
     }
 
     fn mux_vec(self: &mut Self, s: u32, t: &Vector<u32>, e: &Vector<u32>, out: &mut Vector<u32>) {
-        out.clear();
+        out.clear_copy();
         for i in 0..t.len() {
             out.push(self.mux(s, t[i], e[i]));
         }
@@ -1766,7 +1905,7 @@ extend<const B: usize> Blaster<B> {
             }
             let s = c[i.min(c.len() - 1)];
             let d = 1usize << i;
-            nxt.clear();
+            nxt.clear_copy();
             for j in 0..n {
                 let moved = if left && j >= d {
                     cur[j - d]
@@ -1779,11 +1918,11 @@ extend<const B: usize> Blaster<B> {
                 };
                 nxt.push(self.mux(s, moved, cur[j]));
             }
-            cur.clear();
+            cur.clear_copy();
             cur.extend_copy(&nxt);
             i += 1;
         }
-        out.clear();
+        out.clear_copy();
         out.extend_copy(&cur);
     }
 
@@ -1825,7 +1964,7 @@ extend<const B: usize> Blaster<B> {
                 return;
             }
             let i = (n - 1 - s) as usize;
-            wide_r.clear();
+            wide_r.clear_copy();
             wide_r.push(ua[i]);
             for j in 0..n as usize {
                 wide_r.push(rem[j]);
@@ -1921,7 +2060,7 @@ extend<const B: usize> Blaster<B> {
 
     // `v`'s low `n` bits as constants.
     fn kbits(v: i64, n: u32, out: &mut Vector<u32>) {
-        out.clear();
+        out.clear_copy();
         for i in 0..n {
             let b = if i < 63 {
                 (v >> i as i64 & 1) != 0
@@ -2022,7 +2161,7 @@ extend<const B: usize> Blaster<B> {
         let n = v.len();
         let mut cur = v.clone();
         let mut nxt = Vector::<u32>::with_capacity(n);
-        lz.clear();
+        lz.clear_copy();
         for _i in 0..self.fx {
             lz.push(L_FALSE);
         }
@@ -2040,16 +2179,16 @@ extend<const B: usize> Blaster<B> {
                 continue;
             }
             let z = self.any(&cur, n - k, n) ^ 1;
-            nxt.clear();
+            nxt.clear_copy();
             for i in 0..n {
                 let moved = pick(i >= k, cur[i - pick(i >= k, k, 0)], L_FALSE);
                 nxt.push(self.mux(z, moved, cur[i]));
             }
-            cur.clear();
+            cur.clear_copy();
             cur.extend_copy(&nxt);
             lz.set(jj, z);
         }
-        out.clear();
+        out.clear_copy();
         out.extend_copy(&cur);
     }
 
@@ -2066,20 +2205,20 @@ extend<const B: usize> Blaster<B> {
             let s = amt[i];
             let d = 1usize << i;
             let st = self.any(&cur, 0, d);
-            nxt.clear();
+            nxt.clear_copy();
             for j in 0..n {
                 let moved = pick(j + d < n, cur[(j + d).min(n - 1)], L_FALSE);
                 nxt.push(self.mux(s, moved, cur[j]));
             }
             let lsb = self.and2(s, st);
             nxt.set(0, self.or2(nxt[0], lsb));
-            cur.clear();
+            cur.clear_copy();
             cur.extend_copy(&nxt);
             i += 1;
         }
         let big = self.any(amt, i, amt.len());
         let all = self.any(v, 0, n);
-        out.clear();
+        out.clear_copy();
         for j in 0..n {
             out.push(self.mux(big, pick(j == 0, all, L_FALSE), cur[j]));
         }
@@ -2182,7 +2321,7 @@ extend<const B: usize> Blaster<B> {
             Blaster::<B>::kbits((1i64 << e as i64) - 1, fx, &mut kv);
             self.ult(&phi, &kv) ^ 1
         };
-        out.clear();
+        out.clear_copy();
         for i in 0..e + m {
             let sat = pick(fo, pick(i == 0, L_FALSE, L_TRUE), pick(i >= m, L_TRUE, L_FALSE));
             let v = self.mux(ovf, sat, p[i as usize]);
@@ -2194,7 +2333,7 @@ extend<const B: usize> Blaster<B> {
     // A NaN of width `w`, format `fd`: any sign and payload (without infinities, the one payload).
     fn fnan(self: &mut Self, w: u32, fd: u64, out: &mut Vector<u32>) {
         let (e, m, fo) = Blaster::<B>::fmt(w, fd);
-        out.clear();
+        out.clear_copy();
         if fo {
             for _i in 0..m {
                 out.push(L_TRUE);
@@ -2203,8 +2342,7 @@ extend<const B: usize> Blaster<B> {
             for _i in 0..m {
                 out.push(self.fresh());
             }
-            self.cnf.lits.extend_copy(out);
-            self.cnf.end();
+            self.cnf.extend_clause(out);
         }
         for _i in 0..e {
             out.push(L_TRUE);
@@ -2216,7 +2354,7 @@ extend<const B: usize> Blaster<B> {
     // format `fd` and sign `s`.
     fn fspecial(inf: bool, s: u32, w: u32, fd: u64, out: &mut Vector<u32>) {
         let (_e, m, fo) = Blaster::<B>::fmt(w, fd);
-        out.clear();
+        out.clear_copy();
         for i in 0..w - 1 {
             out.push(pick(inf && (i >= m || fo && i > 0), L_TRUE, L_FALSE));
         }
@@ -2230,7 +2368,7 @@ extend<const B: usize> Blaster<B> {
         }
         let mut r = Vector::<u32>::new();
         self.mux_vec(c, t, v, &mut r);
-        v.clear();
+        v.clear_copy();
         v.extend_copy(&r);
     }
 
@@ -2252,7 +2390,7 @@ extend<const B: usize> Blaster<B> {
         Blaster::<B>::kbits(k, self.fx, &mut kv);
         self.add(ee, &kv, L_FALSE, &mut t);
         if lz.len() == 0 {
-            out.clear();
+            out.clear_copy();
             out.extend_copy(&t);
             return;
         }
@@ -2379,7 +2517,7 @@ extend<const B: usize> Blaster<B> {
         } else {
             self.float_arith(tm, x, &mut v);
         }
-        r.clear();
+        r.clear_copy();
         r.extend_copy(&v);
         sign_of(r, false);
     }
@@ -2648,7 +2786,7 @@ extend<const B: usize> Blaster<B> {
             self.add(&rr, &nb, L_TRUE, &mut diff);
             let ge0 = diff[n] ^ 1;
             self.mux_vec(ge0, &diff, &rr, &mut pk);
-            rr.clear();
+            rr.clear_copy();
             rr.extend_copy(&pk);
             let mut kv = Vector::<u32>::new();
             let mut sh = Vector::<u32>::new();
@@ -2659,7 +2797,7 @@ extend<const B: usize> Blaster<B> {
                 // Step i runs where d >= i.
                 Blaster::<B>::kbits(i, self.fx, &mut kv);
                 let on = self.slt(&d, &kv) ^ 1;
-                sh.clear();
+                sh.clear_copy();
                 sh.push(L_FALSE);
                 for j in 0..n {
                     sh.push(rr[j]);
@@ -2687,16 +2825,13 @@ extend<const B: usize> Blaster<B> {
             let mut vw = mv.clone();
             vw.push(fa.s);
             let fv = self.unpack(&vw, w, fd);
-            v.clear();
+            v.clear_copy();
             v.extend_copy(&vw);
             let c0 = self.ult(&mv, &mb);
             let c1 = self.ult(&ma, &mv) ^ 1;
             let c2 = self.and2(c0, c1);
             let c3 = self.and2(c2, fv.nan ^ 1);
-            self.cnf.lits.push(keep);
-            self.cnf.lits.push(nan);
-            self.cnf.lits.push(c3);
-            self.cnf.end();
+            self.cnf.push_clause(keep, nan, c3);
         }
         self.take_if(keep, &a, v);
         self.nan_if(nan, w, fd, v);
@@ -2715,7 +2850,7 @@ extend<const B: usize> Blaster<B> {
                 rem.push(L_FALSE);
             }
         }
-        q.clear();
+        q.clear_copy();
         for _i in 0..n {
             q.push(L_FALSE);
         }
@@ -2727,7 +2862,7 @@ extend<const B: usize> Blaster<B> {
                 return L_FALSE;
             }
             let i = n - 1 - s;
-            sh.clear();
+            sh.clear_copy();
             sh.push(num[i]);
             sh.extend_copy(&rem);
             sh.push(L_FALSE);
@@ -2750,7 +2885,7 @@ extend<const B: usize> Blaster<B> {
         for _i in 0..n + 2 {
             rem.push(L_FALSE);
         }
-        root.clear();
+        root.clear_copy();
         for _i in 0..n {
             root.push(L_FALSE);
         }
@@ -2764,13 +2899,13 @@ extend<const B: usize> Blaster<B> {
             }
             let i = n - 1 - s;
             // rem * 4 + the next two bits against root * 4 + 1, over n + 3 bits.
-            sh.clear();
+            sh.clear_copy();
             sh.push(rad[2 * i]);
             sh.push(rad[2 * i + 1]);
             for j in 0..n + 1 {
                 sh.push(pick(j < n, rem[j.min(n - 1)], L_FALSE));
             }
-            tr.clear();
+            tr.clear_copy();
             tr.push(L_FALSE);
             tr.push(L_TRUE);
             for j in 0..n + 1 {
@@ -2939,7 +3074,7 @@ extend<const B: usize> Blaster<B> {
         let mut t = Vector::<u32>::new();
         self.mux_vec(small, &sv, &r, &mut t);
         self.mux_vec(big, &mag, &t, &mut res);
-        v.clear();
+        v.clear_copy();
         v.extend_copy(&res);
         v.push(fa.s);
         self.nan_if(fa.nan, w, fd, v);
@@ -3090,7 +3225,7 @@ extend<const B: usize> Blaster<B> {
         self.mux_vec(under, &lv, &sv, &mut c1);
         self.mux_vec(over, &hv, &c1, &mut c2);
         let kk = x.w as u32 + (!x.sg) as u32;
-        r.clear();
+        r.clear_copy();
         for i in 0..kk {
             r.push(self.and2(fa.nan ^ 1, c2[i as usize]));
         }
@@ -3133,10 +3268,10 @@ extend<const B: usize> Blaster<B> {
         }
         for j in 0..c.len() {
             if c[j] != L_TRUE {
-                self.cnf.lits.push(c[j] ^ 1);
+                self.cnf.push_lit(c[j] ^ 1);
             }
         }
-        self.cnf.lits.push(r);
+        self.cnf.push_lit(r);
         self.cnf.end();
     }
 
@@ -3188,7 +3323,7 @@ extend<const B: usize> Blaster<B> {
             let or0 = self.fcmp_bits(T_FLE, &r, &o, w, fd);
             let ps = p[(w - 1) as usize];
             for (cond, l) in [(o0, rp), (o1, pr), (ps ^ 1, ro), (ps, or0)] {
-                c.clear();
+                c.clear_copy();
                 c.push(nc ^ 1);
                 c.push(cond);
                 self.imply(&c, l);
@@ -3218,7 +3353,7 @@ extend<const B: usize> Blaster<B> {
             let rc = self.fcmp_bits(T_FLE, &cc, &r, w, fd);
             let cr = self.fcmp_bits(T_FLE, &r, &cc, w, fd);
             for (cond, l) in [(up, rc), (dn, cr)] {
-                c.clear();
+                c.clear_copy();
                 c.push(nc ^ 1);
                 c.push(cond);
                 self.imply(&c, l);
@@ -3251,7 +3386,7 @@ extend<const B: usize> Blaster<B> {
                 let rb = self.fcmp_bits(T_FLE, &b, &r, w, fd);
                 let br = self.fcmp_bits(T_FLE, &r, &b, w, fd);
                 for (p, q, up, dn) in [(b0, b1, ra, ar), (a0, a1, rb, br)] {
-                    c.clear();
+                    c.clear_copy();
                     c.push(ok);
                     c.push(p);
                     self.imply(&c, up);
@@ -3280,7 +3415,7 @@ extend<const B: usize> Blaster<B> {
                         (small, q_big)
                     };
                     for (cond, away) in [(grow, true), (shrink, false)] {
-                        c.clear();
+                        c.clear_copy();
                         c.push(ok);
                         c.push(cond);
                         c.push(p0);
@@ -3299,7 +3434,7 @@ extend<const B: usize> Blaster<B> {
                     mb.push(b[i as usize]);
                     mr.push(r[i as usize]);
                 }
-                c.clear();
+                c.clear_copy();
                 c.push(ok);
                 let le_a = self.ult(&ma, &mr) ^ 1;
                 self.imply(&c, le_a);
@@ -3314,11 +3449,11 @@ extend<const B: usize> Blaster<B> {
             let a_hi = self.fcmp_bits(T_FLE, &a, &one, w, fd);
             let r_big = self.fcmp_bits(T_FLE, &one, &r, w, fd);
             let r_hi = self.fcmp_bits(T_FLE, &r, &one, w, fd);
-            c.clear();
+            c.clear_copy();
             c.push(a_big);
             self.imply(&c, r_big);
             self.imply(&c, ar);
-            c.clear();
+            c.clear_copy();
             c.push(a0);
             c.push(a_hi);
             self.imply(&c, ra);
@@ -3327,7 +3462,7 @@ extend<const B: usize> Blaster<B> {
             let md = (x.k.limb(0) >> 32) as u16;
             let r0 = self.fcmp_bits(T_FLE, &zero, &r, w, fd);
             let r1 = self.fcmp_bits(T_FLE, &r, &zero, w, fd);
-            c.clear();
+            c.clear_copy();
             c.push(ok);
             if md == FR_FLOOR {
                 self.imply(&c, ar);
@@ -3418,7 +3553,7 @@ extend<const B: usize> Blaster<B> {
                 } else {
                     self.slt(qr, pr) ^ 1
                 };
-                c.clear();
+                c.clear_copy();
                 c.push(le);
                 self.imply(&c, res);
             }
@@ -3444,7 +3579,7 @@ extend<const B: usize> Blaster<B> {
                 let le = self.fcmp_bits(T_FLE, p, q, w, fd);
                 let klt = self.ult(kp, kq);
                 let kle = self.ult(kq, kp) ^ 1;
-                c.clear();
+                c.clear_copy();
                 c.push(ok);
                 c.push(lt);
                 self.imply(&c, klt);
@@ -3494,7 +3629,7 @@ extend<const B: usize> Blaster<B> {
                 }
             }
             for (p, q, side) in [(le_a, le_b, true), (le_ab, le_ba, true), (ge_a, ge_b, false), (ge_ab, ge_ba, false)] {
-                c.clear();
+                c.clear_copy();
                 c.push(ok);
                 c.push(pos);
                 c.push(p);
@@ -3533,7 +3668,7 @@ extend<const B: usize> Blaster<B> {
                 let by = self.fcmp_bits(T_FLT, &zero, oy, w, fd);
                 let both = self.and2(bx, by);
                 for (o, side) in [(o_le, false), (o_ge, true)] {
-                    c.clear();
+                    c.clear_copy();
                     c.push(ok);
                     c.push(both);
                     c.push(o);
@@ -3545,7 +3680,7 @@ extend<const B: usize> Blaster<B> {
                 continue;
             }
             for (o, side) in [(o_le, true), (o_ge, false)] {
-                c.clear();
+                c.clear_copy();
                 c.push(ok);
                 c.push(o);
                 c.push(pos);
@@ -3756,7 +3891,7 @@ extend<const B: usize> Blaster<B> {
                 if lo == NONE64 {
                     continue;
                 }
-                c.clear();
+                c.clear_copy();
                 c.push(nc ^ 1);
                 c.push(self.kcmp(&a, la, sw, sfd, true));
                 c.push(self.kcmp(&a, ha, sw, sfd, false));
