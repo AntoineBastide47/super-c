@@ -24,9 +24,9 @@ pub(package) const fn gp_arg(k: u32) u8 {
     return (0x090801020607u64 >> (8 * k) as u64 & 0xFF) as u8;
 }
 
-// Integer result register `k` (0 or 1): rax, rdx.
+// Integer result register `k` (0 to 3): rax, rdx, rcx, r8.
 const fn gp_ret(k: u32) u8 {
-    return (2 * k) as u8;
+    return (0x08010200u32 >> 8 * k & 0xFF) as u8;
 }
 
 // The class of eightbyte `e` of packed classes `cls` (a byte each).
@@ -87,8 +87,9 @@ const fn merge(cls: &mut u64, e: u32, k: u8) {
     *cls = *cls & ~(0xFFu64 << (8 * e) as u64) | m as u64 << (8 * e) as u64;
 }
 
-// The eightbyte classes of signature type `pt` into `cls`; their count, 0 for MEMORY.
-fn classify_type(b: &Body, pt: u32, ptr: u32, vregs: u32, cls: &mut u64) u32 {
+// The eightbyte classes of signature type `pt` into `cls` (up to `max_size` bytes for aggregates); their
+// count, 0 for MEMORY.
+fn classify_type(b: &Body, pt: u32, ptr: u32, vregs: u32, max_size: u32, cls: &mut u64) u32 {
     *cls = 0;
     let (size, _) = size_align(b, pt, ptr);
     let n = (size + 7) / 8;
@@ -101,7 +102,7 @@ fn classify_type(b: &Body, pt: u32, ptr: u32, vregs: u32, cls: &mut u64) u32 {
         merge_scalar(t, 0, ptr, vregs, cls);
         return n;
     }
-    if size > 16 {
+    if size > max_size {
         return 0;
     }
     if (pt & AGG) == 0 {
@@ -112,7 +113,7 @@ fn classify_type(b: &Body, pt: u32, ptr: u32, vregs: u32, cls: &mut u64) u32 {
         for k in 0..nl {
             let off = b.pool[l + 3 + 2 * k as usize];
             let lt = b.pool[l + 4 + 2 * k as usize] as u8;
-            if off % type_align(lt, ptr) != 0 {
+            if off % type_align(lt, ptr) != 0 || is_vec(lt) && vregs != 0 && type_bytes(lt, ptr) > vregs {
                 return 0;
             }
             merge_scalar(lt, off, ptr, vregs, cls);
@@ -131,8 +132,28 @@ fn classify_type(b: &Body, pt: u32, ptr: u32, vregs: u32, cls: &mut u64) u32 {
     return n;
 }
 
-/// The layout of signature `sig` of body `b` (`ptr`-byte pointers, `vregs` the package's `vec_regs`).
-pub(package) fn classify(b: &Body, sig: u32, ptr: u32, vregs: u32, out: &mut CallLayout) {
+/// Whether signature `sig` of body `b` returns an aggregate in registers under Super-C's own convention
+/// (`sc_ret`) where System V returns it through memory (`rdi`).
+pub(package) fn sc_ret_differs(b: &Body, sig: u32, ptr: u32, vregs: u32) bool {
+    if (b.pool[sig as usize + 1] & SIG_VARIADIC) != 0 {
+        return false;
+    }
+    let rt = b.pool[sig as usize + 2];
+    if (rt & AGG) == 0 {
+        return false;
+    }
+    let size = size_align(b, rt, ptr).0;
+    if size <= 16 || size > 32 {
+        return false;
+    }
+    let mut cls: u64 = 0;
+    return classify_type(b, rt, ptr, vregs, 32, &mut cls) != 0;
+}
+
+/// The layout of signature `sig` of body `b` (`ptr`-byte pointers, `vregs` the package's `vec_regs`). When
+/// `sc_ret` is true, Super-C's own convention returns 17 to 32 byte aggregates in `rax/rdx/rcx/r8` and
+/// `xmm0..xmm3`.
+pub(package) fn classify(b: &Body, sig: u32, ptr: u32, vregs: u32, sc_ret: bool, out: &mut CallLayout) {
     out.locs.truncate(0);
     out.parts.truncate(0);
     let np = b.pool[sig as usize];
@@ -150,7 +171,8 @@ pub(package) fn classify(b: &Body, sig: u32, ptr: u32, vregs: u32, out: &mut Cal
     let rt = b.pool[sig as usize + 2];
     let mut r = none();
     if rt != T_NONE as u32 {
-        let n = classify_type(b, rt, ptr, vregs, &mut cls);
+        let rmax: u32 = ast::pick(sc_ret && (fixed & SIG_VARIADIC) == 0 && (rt & AGG) != 0, 32, 16);
+        let n = classify_type(b, rt, ptr, vregs, rmax, &mut cls);
         r.p0 = out.parts.len() as u32;
         if n == 0 {
             r.kind = L_SRET;
@@ -172,7 +194,7 @@ pub(package) fn classify(b: &Body, sig: u32, ptr: u32, vregs: u32, out: &mut Cal
         let (size, al) = size_align(b, pt, ptr);
         let mut loc = none();
         loc.p0 = out.parts.len() as u32;
-        let n = classify_type(b, pt, ptr, vregs, &mut cls);
+        let n = classify_type(b, pt, ptr, vregs, 16, &mut cls);
         let mut ng: u32 = 0;
         let mut nv: u32 = 0;
         for e in 0..n {

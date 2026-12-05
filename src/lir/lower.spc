@@ -8818,7 +8818,7 @@ extend Lower {
         // The loads right after the call, which the code generators take from its registers
         // (`codegen::place::result_loads`), then the stores. A word wider than the result's alignment: an
         // access of no alignment.
-        let mut ws = [VNONE, VNONE];
+        let mut ws = [VNONE, VNONE, VNONE, VNONE];
         for w in 0..(ti.size + 7) / 8 {
             let n = (ti.size - 8 * w).min(8);
             ws[w as usize] = self.load(int_type(n), src, 8 * w, ti.align < n);

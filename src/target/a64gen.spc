@@ -907,6 +907,8 @@ pub(package) struct Gen {
     stub_levels: Vector<u32>,
     // Whether the current body uses the internal preserve-most convention (`place::preserve_most`).
     pm: bool,
+    // Whether the current body returns 17..32-byte non-HFA aggregates in x0..x3 (`place::sc_wide_ret`).
+    sc_wide_self: bool,
     // Under `shrink`, whether warm code accessed local stack slots via sp (CSR-only shrink-wrap: entry
     // allocates the stack frame, while callee-saved registers and x29/x30 stay deferred to `after`).
     warm_sp: bool,
@@ -2307,16 +2309,23 @@ extend Gen as gc::NativeGen {
     }
 
     fn lay_index(self: &mut Self, t: Inst) usize {
-        if self.cr.lay_at[t.b as usize] != NONE {
-            return self.cr.lay_at[t.b as usize] as usize;
+        let b = self.cr.b();
+        let sc_ret = t.op == O_CALL && place::sc_wide_ret(
+            unsafe &*self.cr.pkg,
+            b.syms[t.a as usize],
+            b.pool[t.b as usize + 1],
+        );
+        let key = (2 * t.b + sc_ret as u32) as usize;
+        if self.cr.lay_at[key] != NONE {
+            return self.cr.lay_at[key] as usize;
         }
         let q = self.cr.nlay;
         self.cr.nlay += 1;
-        self.cr.lay_at[t.b as usize] = q as u32;
+        self.cr.lay_at[key] = q as u32;
         if q == self.cr.lays.len() {
             self.cr.lays.push(ab::CallLayout::new());
         }
-        cc::classify(self.cr.b(), t.b, self.cr.ptr, self.apple, self.cr.vregs, self.cr.lays.index_mut(q));
+        cc::classify(b, t.b, self.cr.ptr, self.apple, self.cr.vregs, sc_ret, self.cr.lays.index_mut(q));
         return q;
     }
 
@@ -2832,7 +2841,7 @@ extend Gen as gc::NativeGen {
     }
 
     fn relay_result(self: &mut Self, i: u32) {
-        gc::relay_result(self, i, false);
+        gc::relay_result(self, i, true);
     }
 
     fn entry_flush(self: &mut Self, k: u32) {
@@ -3396,7 +3405,7 @@ extend Gen {
             self.cr.lv.after.truncate(0);
         } else {
             intrin::of_symbols(unsafe &*self.cr.pkg, b, "aarch64", &mut self.cr.itpl);
-            fill(&mut self.cr.lay_at, b.pool.len(), NONE);
+            fill(&mut self.cr.lay_at, 2 * b.pool.len(), NONE);
             self.cr.nlay = 0;
             arg_relays(self);
             self.cr.prot = lver::protected(unsafe (*self.cr.pkg).protect, b);
@@ -3405,8 +3414,13 @@ extend Gen {
             self.cr.lv.analyze(b);
         }
         self.pm = !b.naked && b.sig != NONE && place::preserve_most(unsafe &*self.cr.pkg, s, b.pool[b.sig as usize + 1]);
+        self.sc_wide_self = !b.naked && b.sig != NONE && place::sc_wide_ret(
+            unsafe &*self.cr.pkg,
+            s,
+            b.pool[b.sig as usize + 1],
+        );
         if !b.naked {
-            cc::classify(b, b.sig, self.cr.ptr, self.apple, self.cr.vregs, &mut self.cr.self_lay);
+            cc::classify(b, b.sig, self.cr.ptr, self.apple, self.cr.vregs, self.sc_wide_self, &mut self.cr.self_lay);
             if self.cr.self_lay.unknown {
                 return self.cr.refuse("the signature passes an aggregate whose C class is unknown");
             }
@@ -8945,7 +8959,9 @@ extend Gen {
             o.frames.push(ob::OFrame { sym: k2, size: size, cfi_at: 0, cfi_len: 0, compact: enc, off: 0 });
         }
         if p.debug {
-            dw::rows(o, self.cr.b(), k2, size, pl * 4, &self.cr.rows, body_n, 4);
+            let b = self.cr.b();
+            let nocall = self.pm || self.sc_wide_self && b.sig != NONE && cc::sc_ret_differs(b, b.sig, self.cr.ptr);
+            dw::rows(o, b, k2, size, pl * 4, &self.cr.rows, body_n, 4, nocall);
         }
         return true;
     }

@@ -135,13 +135,15 @@ pub(package) struct OLine {
 }
 
 /// A function the debug information describes: its symbol, its code size, its line rows
-/// `Obj.lines[start .. start + n]`, and the byte its body starts at past the prologue.
+/// `Obj.lines[start .. start + n]`, the byte its body starts at past the prologue, and whether it uses a
+/// non-C calling convention (`DW_CC_nocall`).
 pub(package) struct OFunc {
     pub(package) sym: u32,
     pub(package) size: u32,
     pub(package) start: u32,
     pub(package) n: u32,
     pub(package) body: u32,
+    pub(package) nocall: bool,
 }
 
 /// The calls of function `from` to symbol `to`, weighed by how often they run for one entry into `from`

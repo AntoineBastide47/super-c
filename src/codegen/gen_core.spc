@@ -2450,14 +2450,42 @@ pub(package) fn ret_moves<G: RegGen + Mover + NativeGen>(g: &mut G, i: u32, has_
     return halves;
 }
 
+const fn relay_home_ready(cr: &place::Core, i: u32, x: u32) bool {
+    if cr.va[x as usize].home == H_FIXED {
+        return true;
+    }
+    if !cr.homed(x) {
+        return false;
+    }
+    let s = cr.lv.seg_of(x, cr.lv.pos[cr.lv.def_blk[x as usize] as usize]);
+    if s == NONE {
+        return false;
+    }
+    let r = cr.seg_reg[s as usize];
+    let o = cr.owner[r as usize];
+    if o != NONE && o != x && cr.read_now(o) {
+        return false;
+    }
+    return cr.early(i, x, r);
+}
+
 /// Shared aggregate call-result relay (`relay_result`) for both backends.
 pub(package) fn relay_result<G: RegGen + Mover + NativeGen>(g: &mut G, i: u32, two_pass: bool) {
     let b = g.cr_ref().b();
     let rl = g.cr_ref().lay.ret;
     let v0 = g.vreg0();
-    for q in 0..rl.n as u32 {
-        let pa = g.cr_ref().lay.parts[(rl.p0 + q) as usize];
-        g.cr_mut().lock |= bit(pa.reg + ast::pick(pa.v, v0, 0));
+    let mut ret_lock: u64 = 0;
+    for k in 1..g.cr_ref().rload[i as usize] + 1 {
+        let j = i + k;
+        g.cr_mut().taken.push(j);
+        let x = g.cr_ref().vx(j);
+        if !g.cr_ref().live_on(x) {
+            continue;
+        }
+        let pa = g.cr_ref().lay.parts[(rl.p0 + place::result_part(&g.cr_ref().lay, g.cr_ref().ptr, b.insts[j as usize])) as usize];
+        let rb = bit(pa.reg + ast::pick(pa.v, v0, 0));
+        ret_lock |= rb;
+        g.cr_mut().lock |= rb;
     }
     if !two_pass {
         let mut bound: u64 = 0;
@@ -2469,12 +2497,11 @@ pub(package) fn relay_result<G: RegGen + Mover + NativeGen>(g: &mut G, i: u32, t
                 b.insts[j as usize],
             )) as usize];
             let r = pa.reg + ast::pick(pa.v, v0, 0);
-            g.cr_mut().taken.push(j);
             let x = g.cr_ref().vx(j);
             if !g.cr_ref().live_on(x) {
                 continue;
             }
-            if g.cr_ref().homed(x) || (bound >> r as u64 & 1) != 0 {
+            if relay_home_ready(g.cr_ref(), i, x) || ((bound | g.cr_ref().fixed_busy) & bit(r)) != 0 {
                 let rd = g.def(j);
                 g.move_reg(g.cr_ref().vt(j), rd, r);
             } else {
@@ -2487,6 +2514,7 @@ pub(package) fn relay_result<G: RegGen + Mover + NativeGen>(g: &mut G, i: u32, t
     g.cr_mut().mv.truncate(0);
     let mut homes: u64 = 0;
     let mut bound: u64 = 0;
+    let mut pass0: u32 = 0;
     for pass in 0..2u32 {
         for k in 1..g.cr_ref().rload[i as usize] + 1 {
             let j = i + k;
@@ -2497,17 +2525,22 @@ pub(package) fn relay_result<G: RegGen + Mover + NativeGen>(g: &mut G, i: u32, t
             )) as usize];
             let r = pa.reg + ast::pick(pa.v, v0, 0);
             let x = g.cr_ref().vx(j);
-            if pass == 0 {
-                g.cr_mut().taken.push(j);
-            }
             if !g.cr_ref().live_on(x) {
                 continue;
             }
-            let fixed = g.cr_ref().va[x as usize].home == H_FIXED || g.cr_ref().homed(x);
+            let fixed = if pass == 0 {
+                let ok = relay_home_ready(g.cr_ref(), i, x);
+                if ok {
+                    pass0 |= 1u32 << k - 1;
+                }
+                ok
+            } else {
+                (pass0 >> k - 1 & 1) != 0
+            };
             if fixed != (pass == 0) {
                 continue;
             }
-            if !fixed && ((homes | bound) & bit(r)) == 0 {
+            if !fixed && ((homes | bound | g.cr_ref().fixed_busy) & bit(r)) == 0 {
                 g.cr_mut().bind(x, r);
                 bound |= bit(r);
                 continue;
@@ -2518,6 +2551,7 @@ pub(package) fn relay_result<G: RegGen + Mover + NativeGen>(g: &mut G, i: u32, t
         }
     }
     resolve_moves(g);
+    g.cr_mut().lock &= ~(ret_lock & ~(homes | bound));
 }
 
 /// Shared compiler-rt i128/float call (`rt_call128`) for arm64 and System V x86-64.

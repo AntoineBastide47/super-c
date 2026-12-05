@@ -475,6 +475,7 @@ fn debug_info(o: &WObj, inst_at: &Vector<u32>, body_size: &Vector<u32>) dw::Dwar
                 start: start,
                 n: f.lines.len() as u32,
                 body: inst_at[i] + f.body,
+                nocall: false,
             },
         );
         names.push(o.name_of(f.sym));

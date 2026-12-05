@@ -20,7 +20,8 @@ Models: `src/target/macho.spc`, `src/target/elf.spc`, `src/target/coff.spc`,
 - Maps ISA relocations to format types, sorts the symbol table (locals first where required),
   writes unwind data (`.eh_frame`, Mach-O `__compact_unwind`, COFF `.pdata`/`.xdata`), places
   TLS (`__thread_vars`, `.tdata`/`.tbss`, `.tls$`), and attaches DWARF 4 via
-  `src/codegen/dwarf.spc` (`attach`).
+  `src/codegen/dwarf.spc` (`attach`, with `DW_AT_calling_convention = DW_CC_nocall` on non-C-ABI
+  functions via `OFunc.nocall`).
 - Pre-computes section offsets and table sizes before writing `out` once at final capacity
   (avoids doubling-copy overhead).
 - Records calls between functions in a call-graph section that no final image keeps (read by

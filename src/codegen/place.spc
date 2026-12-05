@@ -966,7 +966,7 @@ pub(package) const HALF_HI: u32 = 0x20000000;
 /// 128-bit integer) whose low (`q | HALF_LO`) or high (`q | HALF_HI`) 8 bytes the 8-byte integer access of
 /// type `ty` at `off` is (pointers `ptr` bytes), else NONE: a `movq` and a byte shift move such a half.
 pub(package) const fn half_part(lay: &ab::CallLayout, ptr: u32, loc: ab::ALoc, ty: u8, off: u32) u32 {
-    if !is_int(ty) || type_bytes(ty, ptr) != 8 || ty == T_I128 {
+    if loc.n != 1 || !is_int(ty) || type_bytes(ty, ptr) != 8 || ty == T_I128 {
         return NONE;
     }
     for q in 0..loc.n as u32 {
@@ -2565,6 +2565,21 @@ pub(package) const fn preserve_most(p: &Package, s: u32, sig_flags: u32) bool {
     return y.kind == SK_FUNC && cold_abi(y, nm) && !y.ext && !y.used && y.sect == NONE && (sig_flags & SIG_VARIADIC) == 0 && p.defines(
         s,
     ) && nm != "main";
+}
+
+/// Whether package function symbol `s` takes Super-C's own calling convention (`sc`): a function of the
+/// program no C code reaches by name (not an extern binding, not `@export` or `@used`, not in a custom
+/// section). C reaches address-taken `sc` functions through `target::win64::thunks`.
+pub(package) const fn sc_conv(p: &Package, s: u32) bool {
+    let y = p.syms[s as usize];
+    return y.kind == SK_FUNC && !y.ext && !y.used && y.sect == NONE;
+}
+
+/// Whether package function symbol `s` with signature flags `sig_flags` returns aggregates of 17 to 32
+/// bytes in registers under Super-C's own calling convention: excludes variadic and `preserve_most`
+/// functions, whose caller-saved mask does not cover `x2..x3`, `rcx`, `r8`, or `xmm2..xmm3`.
+pub(package) const fn sc_wide_ret(p: &Package, s: u32, sig_flags: u32) bool {
+    return sc_conv(p, s) && (sig_flags & SIG_VARIADIC) == 0 && !preserve_most(p, s, sig_flags);
 }
 
 /// The text section of function symbol `ps` of `p`: its own section, `cold` for a cold function, else

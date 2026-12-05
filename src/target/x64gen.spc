@@ -405,12 +405,12 @@ fn tick_movups(bs: &mut Vector<u8>, op: u8, r: u8, off: u32) {
 }
 
 // The layout of signature `sig` of body `b` into `out`, by Microsoft x64 (`win`; Super-C's own variant
-// when `sc`) or System V.
-fn classify(win: bool, sc: bool, b: &Body, sig: u32, ptr: u32, vregs: u32, out: &mut ab::CallLayout) {
+// when `sc` / `sc_wide`) or System V (`sc_wide` for 17..32-byte register returns).
+fn classify(win: bool, sc: bool, sc_wide: bool, b: &Body, sig: u32, ptr: u32, vregs: u32, out: &mut ab::CallLayout) {
     if win {
-        w64::classify(b, sig, ptr, sc, out);
+        w64::classify(b, sig, ptr, sc, sc_wide, out);
     } else {
-        cc::classify(b, sig, ptr, vregs, out);
+        cc::classify(b, sig, ptr, vregs, sc_wide, out);
     }
 }
 
@@ -689,6 +689,7 @@ pub(package) struct Gen {
     pub(package) cr: place::Core,
     win: bool, // Microsoft x64 and COFF, else System V and ELF
     sc_self: bool, // the body takes Super-C's own convention (`sc_conv`)
+    sc_wide_self: bool, // the body returns 17..32-byte aggregates in registers (`place::sc_wide_ret`)
     cpu: Cpu, // the processor facts of the body compiling (`Package::cpu_of`)
     avx: bool, // AVX2: 32-byte vectors in ymm registers (`Cpu.vector`)
     z512: bool, // AVX-512 (F, BW, DQ, VL): 64-byte vectors in zmm registers too
@@ -1922,6 +1923,12 @@ extend Gen {
                             mine += first as u32;
                         }
                     }
+                    if t.op == O_CALL && (b.pool[t.b as usize + 2] & AGG) != 0 {
+                        let sz = b.pool[(b.pool[t.b as usize + 2] & ~AGG) as usize];
+                        if sz > 16 && sz <= 32 {
+                            n = n.max((sz + 7) / 8);
+                        }
+                    }
                     self.xneed[i as usize] = (n + open - mine).max(NEED_MIN).min(class) as u8;
                 }
                 for q in 0..self.cr.nuse.len() {
@@ -2016,9 +2023,19 @@ extend Gen {
     // MEM_INLINE, a register per 16 bytes: up to 8); 3 for the others (two operands and a separate
     // result).
     const fn vneed(self: &Self, i: u32) u32 {
-        let t = self.cr.b().insts[i as usize];
+        let b = self.cr.b();
+        let t = b.insts[i as usize];
         if is_vec(t.ty) || t.op == O_VOP || t.op == O_SELECT && is_v(t.ty) {
             return 6;
+        }
+        if t.op == O_CALL && (b.pool[t.b as usize + 2] & AGG) != 0 {
+            let sz = b.pool[(b.pool[t.b as usize + 2] & ~AGG) as usize];
+            if sz > 16 && sz <= 32 {
+                return 4;
+            }
+        }
+        if t.op == O_STORE && self.cr.self_lay.ret.kind == ab::L_REG && self.cr.self_lay.ret.n > 2 && b.sig != NONE && t.a == (VPARAM | b.blocks[0].param_start + b.pool[b.sig as usize]) {
+            return 4;
         }
         let mut n: u64 = 0;
         if t.op == O_MEMCPY && t.aux == MEM_OVERLAP && self.cr.const_of(t.c, &mut n) && n > 64 && n <= MEM_INLINE {
@@ -3083,7 +3100,12 @@ extend Gen as gc::NativeGen {
     fn lay_index(self: &mut Self, t: Inst) usize {
         let b = self.cr.b();
         let sc = t.op == O_CALL && self.sc_conv(b.syms[t.a as usize]);
-        let key = (2 * t.b + sc as u32) as usize;
+        let sc_wide = t.op == O_CALL && place::sc_wide_ret(
+            unsafe &*self.cr.pkg,
+            b.syms[t.a as usize],
+            b.pool[t.b as usize + 1],
+        );
+        let key = (4 * t.b + sc as u32 + 2 * sc_wide as u32) as usize;
         if self.cr.lay_at[key] != NONE {
             return self.cr.lay_at[key] as usize;
         }
@@ -3093,7 +3115,7 @@ extend Gen as gc::NativeGen {
         if q == self.cr.lays.len() {
             self.cr.lays.push(ab::CallLayout::new());
         }
-        classify(self.win, sc, b, t.b, self.cr.ptr, self.cr.vregs, self.cr.lays.index_mut(q));
+        classify(self.win, sc, sc_wide, b, t.b, self.cr.ptr, self.cr.vregs, self.cr.lays.index_mut(q));
         return q;
     }
 
@@ -3562,10 +3584,6 @@ extend Gen as gc::NativeGen {
     }
 
     fn relay_result(self: &mut Self, i: u32) {
-        let rl = self.cr.lay.ret;
-        for q in 0..rl.n as u32 {
-            self.cr.lock |= bit(preg(self.cr.lay.parts[(rl.p0 + q) as usize]));
-        }
         if self.relay_halves(i) {
             return;
         }
@@ -4244,11 +4262,13 @@ extend Gen {
         self.pro.vex = self.avx;
         self.z512 = self.cpu.vector == 64;
         self.cr.lv.fold_max = 8;
+        self.pm = !b.naked && b.sig != NONE && place::preserve_most(p, s, b.pool[b.sig as usize + 1]);
+        self.sc_wide_self = !b.naked && b.sig != NONE && place::sc_wide_ret(p, s, b.pool[b.sig as usize + 1]);
         // The parameters' places, which the folds read (`lv::Live::mem_params`).
-        classify(self.win, self.sc_self, b, b.sig, self.cr.ptr, self.cr.vregs, &mut self.cr.self_lay);
+        classify(self.win, self.sc_self, self.sc_wide_self, b, b.sig, self.cr.ptr, self.cr.vregs, &mut self.cr.self_lay);
         self.cr.lv.mem_params = 0;
-        // No convention of x86-64 returns an aggregate of more than 16 bytes in registers.
-        self.cr.lv.ret_regs = 16;
+        // Super-C's own convention returns aggregates up to 32 bytes in registers.
+        self.cr.lv.ret_regs = 32;
         if !self.cr.self_lay.unknown {
             for k in 0..self.cr.self_lay.locs.len().min(64) {
                 let kd = self.cr.self_lay.locs[k].kind;
@@ -4287,7 +4307,7 @@ extend Gen {
             if self.cpu.sse41 {
                 intrin::x64_sse41(unsafe &*self.cr.pkg, b, &mut self.cr.itpl);
             }
-            fill(&mut self.cr.lay_at, 2 * b.pool.len(), NONE);
+            fill(&mut self.cr.lay_at, 4 * b.pool.len(), NONE);
             self.cr.nlay = 0;
             arg_relays(self);
             self.cr.prot = lver::protected(unsafe (*self.cr.pkg).protect, b);
@@ -4295,7 +4315,6 @@ extend Gen {
             self.cr.lv.after.truncate(0);
             self.cr.lv.run(b);
         }
-        self.pm = !b.naked && b.sig != NONE && place::preserve_most(unsafe &*self.cr.pkg, s, b.pool[b.sig as usize + 1]);
         self.cr.shrink = !self.pm && !self.cr.no_shrink && self.shrinkable();
         self.ec.clear();
         if self.cr.shrink {
@@ -6607,6 +6626,7 @@ extend Gen {
             return false;
         }
         let pa = self.cr.lay.parts[self.cr.lay.ret.p0 as usize];
+        self.cr.lock |= bit(preg(pa));
         if self.passes_halves(i) {
             for k in 1..n + 1 {
                 self.cr.taken.push(i + k);
@@ -7581,8 +7601,7 @@ extend Gen {
     // `sc`): under Microsoft x64, a function of the program no C code reaches by name (not an extern
     // binding, not `@export` or `@used`). C reaches the others through `w64::thunks`.
     const fn sc_conv(self: &Self, s: u32) bool {
-        let y = unsafe (*self.cr.pkg).syms[s as usize];
-        return self.win && y.kind == SK_FUNC && !y.ext && !y.used;
+        return self.win && place::sc_conv(unsafe &*self.cr.pkg, s);
     }
 
     // The float function intrinsic body symbol `s` is (`FF_*`) and its float's bytes: `fabs` and `round` 8,
@@ -7904,7 +7923,13 @@ extend Gen {
             self.call_clear();
             self.c.call_r(ast::pick(ctarget == NOREG, S1, ctarget));
         }
-        self.called = self.called || tpl.len() == 0;
+        if tpl.len() == 0 {
+            self.called = true;
+            // Pre-call argument locks/temporaries are dead past the call; clear them before `call_result`
+            // locks up to four return registers (`relay_result`).
+            self.cr.lock = 0;
+            self.cr.tmps = 0;
+        }
         gc::call_result(self, i, t, false, rreg, rres, stepped, chained, S1);
         return true;
     }
@@ -9336,7 +9361,13 @@ extend Gen {
             o.reloc_part(ob::S_RODATA, x::R_PC32, e, k2, lead + jto[q] + e - t);
         }
         if p.debug {
-            dw::rows(o, self.cr.b(), k2, size, lead, &self.cr.rows, body_end, 1);
+            let b = self.cr.b();
+            let nocall = self.pm || b.sig != NONE && if self.win {
+                self.sc_self && w64::pairs_in(b, b.sig) || self.sc_wide_self && w64::wide_ret(b, b.sig)
+            } else {
+                self.sc_wide_self && cc::sc_ret_differs(b, b.sig, self.cr.ptr, self.cr.vregs)
+            };
+            dw::rows(o, b, k2, size, lead, &self.cr.rows, body_end, 1, nocall);
         }
         let c0 = o.cfi.len() as u32;
         if self.win && sw {

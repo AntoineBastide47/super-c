@@ -517,3 +517,82 @@ fn main() i32 {{
     let run = cli::exe_env_in(format("{}/build/debug/app", p.dir()).as_str(), p.dir(), "SC_T", "1", "");
     assert_eq(run.exit, 0);
 }
+
+// Non-C-ABI functions (internal 24-byte `sc` returns and `@cold` `preserve_most` functions) carry
+// `DW_AT_calling_convention (DW_CC_nocall)` in `.debug_info`, while C-ABI-compatible functions do not.
+@test
+fn dwarf_tags_non_c_abi_functions_with_dw_cc_nocall() {
+    let p = cli::proj_new();
+    p.mkfile("build.toml", "bin = \"app\"\nroot = \"main.spc\"\n[profile.debug]\nopt-level = 0\ndebug = true\n");
+    p.mkfile(
+        "main.spc",
+        M"(pub struct Triple {
+    a: i64,
+    b: i64,
+    c: i64,
+}
+
+@noinline
+fn make24(x: i64) Triple {
+    return Triple { a: x + 1, b: x + 2, c: x + 3 };
+}
+
+@cold
+@noinline
+fn cold_fn(x: i64) i64 {
+    return x * 3 + 1;
+}
+
+@export("c_make24")
+@noinline
+pub fn c_make24(x: i64) Triple {
+    return Triple { a: x + 10, b: x + 20, c: x + 30 };
+}
+
+@noinline
+fn plain_i64(x: i64) i64 {
+    return x + 5;
+}
+
+fn main() i32 {
+    let t1 = make24(1);
+    let t2 = c_make24(2);
+    let c = if t1.a == 999 { cold_fn(3) } else { 0 };
+    return (t1.a + t1.b + t1.c + t2.a + t2.b + t2.c + c + plain_i64(4) - 84) as i32;
+}
+)",
+    );
+    let r = cli::superc_in(p.dir(), "build");
+    if !r.ok() {
+        r.show();
+    }
+    assert(r.ok(), "debug build with non-C-ABI functions succeeds");
+    let dd = dwarfdump(p.dir());
+    if dd.len() == 0 {
+        return;
+    }
+    let obj = "build/debug/raw/main.o";
+    let v = tool(p.dir(), &dd, format("--verify {}", obj).as_str());
+    assert(v.contains("No errors."), v.as_str());
+    let info = tool(p.dir(), &dd, format("--debug-info {}", obj).as_str());
+    assert(die_has_nocall(&info, "make24"), "internal 24B return function tagged DW_CC_nocall");
+    assert(die_has_nocall(&info, "cold_fn"), "cold preserve_most function tagged DW_CC_nocall");
+    assert(!die_has_nocall(&info, "c_make24"), "exported C-ABI 24B function not tagged DW_CC_nocall");
+    assert(!die_has_nocall(&info, "plain_i64"), "internal C-ABI-matching i64 function not tagged DW_CC_nocall");
+}
+
+fn die_has_nocall(info: str, name: str) bool {
+    let mut at = info.find(format("\"{}\"", name).as_str());
+    if at < 0 {
+        at = info.find(format("__{}\"", name).as_str());
+    }
+    assert(at >= 0, format("DIE for '{}' found in debug_info", name).as_str());
+    let tail = info.slice(at as usize, info.len());
+    let next = tail.find("DW_TAG_");
+    let block = if next >= 0 {
+        tail.slice(0, next as usize)
+    } else {
+        tail
+    };
+    return block.contains("DW_CC_nocall");
+}

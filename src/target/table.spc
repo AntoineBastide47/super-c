@@ -56,7 +56,7 @@ pub(package) struct Isa {
     /// the `popcnt` feature): `lir::ir::Package::popcnt`.
     pub(package) popcount: bool,
     /// The largest aggregate result the native backend returns in registers, under every calling convention
-    /// of the instruction set (`lir::ir::Package::ret_regs`): 16 bytes in two registers, none on wasm32.
+    /// of the instruction set (`lir::ir::Package::ret_regs`): 32 bytes in up to four registers, none on wasm32.
     pub(package) ret_regs: u32,
     /// One instruction gives the high half of a 64-bit product (UMULH, MUL's rdx): the optimizer divides
     /// a 64-bit value by a constant with a product (`lir::ir::Package::mul_high`).
@@ -370,7 +370,7 @@ pub(package) const ISAS: [Isa; 3] = [
         vector_round: false,
         vector_round_away: false,
         popcount: false,
-        ret_regs: 16,
+        ret_regs: 32,
         mul_high: true,
         bswap: true,
         bitrev: false,
@@ -429,7 +429,7 @@ pub(package) const ISAS: [Isa; 3] = [
         vector_round: true,
         vector_round_away: true,
         popcount: false,
-        ret_regs: 16,
+        ret_regs: 32,
         mul_high: true,
         bswap: true,
         bitrev: true,
@@ -531,11 +531,11 @@ pub(package) const ISAS: [Isa; 3] = [
 ];
 
 pub(package) const CALLCONVS: [CallConv; 6] = [
-    CallConv { name: "sysv", va_list_bytes: 24, vector_copies: 0, hfa_regs: false, arg_copy: 0, c_ret_regs: 0 },
+    CallConv { name: "sysv", va_list_bytes: 24, vector_copies: 0, hfa_regs: false, arg_copy: 0, c_ret_regs: 16 },
     CallConv { name: "win64", va_list_bytes: 8, vector_copies: 2, hfa_regs: false, arg_copy: 8, c_ret_regs: 8 },
-    CallConv { name: "aapcs64", va_list_bytes: 32, vector_copies: 0, hfa_regs: true, arg_copy: 0, c_ret_regs: 0 },
-    CallConv { name: "apple-aapcs64", va_list_bytes: 8, vector_copies: 0, hfa_regs: true, arg_copy: 0, c_ret_regs: 0 },
-    CallConv { name: "win-aapcs64", va_list_bytes: 8, vector_copies: 0, hfa_regs: true, arg_copy: 0, c_ret_regs: 0 },
+    CallConv { name: "aapcs64", va_list_bytes: 32, vector_copies: 0, hfa_regs: true, arg_copy: 0, c_ret_regs: 16 },
+    CallConv { name: "apple-aapcs64", va_list_bytes: 8, vector_copies: 0, hfa_regs: true, arg_copy: 0, c_ret_regs: 16 },
+    CallConv { name: "win-aapcs64", va_list_bytes: 8, vector_copies: 0, hfa_regs: true, arg_copy: 0, c_ret_regs: 16 },
     CallConv { name: "wasm-c", va_list_bytes: 4, vector_copies: 0, hfa_regs: false, arg_copy: 0, c_ret_regs: 0 },
 ];
 

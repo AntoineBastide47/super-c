@@ -113,27 +113,36 @@ pub(package) fn needs_prepare(p: &Package, os: i32, isa: i32) bool {
         return vsc::needs_lower(p, wgen::keeps_vop);
     }
     if apple_arm64(os, isa) || linux_arm64(os, isa) {
-        return vsc::needs_lower(p, gen::keeps_vop);
+        return vsc::needs_lower(p, gen::keeps_vop) || w64::needs_thunks(p, w64::THUNK_AAPCS64);
     }
     if linux_x64(os, isa) {
-        return vsc::needs_lower(p, xgen::keeps_vop);
+        return vsc::needs_lower(p, xgen::keeps_vop) || w64::needs_thunks(p, w64::THUNK_SYSV);
     }
-    return windows_x64(os, isa);
+    if windows_x64(os, isa) {
+        return vsc::needs_lower(p, xgen::keeps_vop) || w64::needs_thunks(p, w64::THUNK_WIN64);
+    }
+    return false;
 }
 
 /// Package `p` made ready for `object` for `(os, isa)`: target-independent scalar lowering of unkept
-/// vector operations, and under Microsoft x64, the C entries of the functions of Super-C's own convention
-/// whose address it takes (`w64::thunks`). False, with the reason in `err`, when it cannot be.
+/// vector operations, and C-ABI entries of the functions of Super-C's own convention whose address it takes
+/// (`w64::thunks`). False, with the reason in `err`, when it cannot be.
 pub(package) fn prepare(p: &mut Package, os: i32, isa: i32, err: &mut String) bool {
     if wasm32(os, isa) {
         vsc::lower_package(p, true, false, wgen::keeps_vop);
-    } else if apple_arm64(os, isa) || linux_arm64(os, isa) {
+        return true;
+    }
+    if apple_arm64(os, isa) || linux_arm64(os, isa) {
         vsc::lower_package(p, true, true, gen::keeps_vop);
-    } else if linux_x64(os, isa) || windows_x64(os, isa) {
+        return w64::thunks(p, w64::THUNK_AAPCS64, err);
+    }
+    if linux_x64(os, isa) {
         vsc::lower_package(p, false, false, xgen::keeps_vop);
+        return w64::thunks(p, w64::THUNK_SYSV, err);
     }
     if windows_x64(os, isa) {
-        return w64::thunks(p, err);
+        vsc::lower_package(p, false, false, xgen::keeps_vop);
+        return w64::thunks(p, w64::THUNK_WIN64, err);
     }
     return true;
 }

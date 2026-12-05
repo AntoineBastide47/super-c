@@ -10,8 +10,9 @@ import codegen::abi as *;
 import ast::ast as ast;
 
 /// The layout of signature `sig` of body `b` (`ptr`-byte pointers) under the Apple variant when `apple`;
-/// `vregs` is the package's `vec_regs`.
-pub(package) fn classify(b: &Body, sig: u32, ptr: u32, apple: bool, vregs: u32, out: &mut CallLayout) {
+/// `vregs` is the package's `vec_regs`. When `sc_ret` is true, Super-C's own convention returns 17 to 32
+/// byte non-HFA aggregates in `x0..x3` instead of through `x8`.
+pub(package) fn classify(b: &Body, sig: u32, ptr: u32, apple: bool, vregs: u32, sc_ret: bool, out: &mut CallLayout) {
     out.locs.truncate(0);
     out.parts.truncate(0);
     let np = b.pool[sig as usize];
@@ -71,14 +72,45 @@ pub(package) fn classify(b: &Body, sig: u32, ptr: u32, apple: bool, vregs: u32, 
         let mut a: u32 = 0;
         place(b, rt, ptr, apple, vregs, &mut g, &mut s, &mut a, &mut r, &mut out.parts);
         if r.kind != L_REG {
-            // Too large for registers: the caller passes the memory in x8.
             out.parts.truncate(r.p0 as usize);
             r = none();
-            r.kind = L_SRET;
+            r.p0 = out.parts.len() as u32;
+            let size = size_align(b, rt, ptr).0;
+            if sc_ret && (fixed & SIG_VARIADIC) == 0 && (rt & AGG) != 0 && size > 16 && size <= 32 {
+                // Super-C's own convention returns 17..32-byte aggregates in x0..x3.
+                let n = (size + 7) / 8;
+                r.kind = L_REG;
+                r.n = n as u8;
+                for k in 0..n {
+                    let s = if size - 8 * k < 8 {
+                        size - 8 * k
+                    } else {
+                        8
+                    };
+                    out.parts.push(Part { reg: k as u8, v: false, size: s as u8, off: 8 * k });
+                }
+            } else {
+                // Too large for registers: the caller passes the memory in x8.
+                r.kind = L_SRET;
+            }
         }
         r.ext = 0;
     }
     out.ret = r;
+}
+
+/// Whether signature `sig` of body `b` returns an aggregate in registers under Super-C's own convention
+/// (`sc_ret`) where standard AAPCS64 returns it through memory (`x8`).
+pub(package) const fn sc_ret_differs(b: &Body, sig: u32, ptr: u32) bool {
+    if (b.pool[sig as usize + 1] & SIG_VARIADIC) != 0 {
+        return false;
+    }
+    let rt = b.pool[sig as usize + 2];
+    if (rt & AGG) == 0 {
+        return false;
+    }
+    let size = size_align(b, rt, ptr).0;
+    return size > 16 && size <= 32 && homogeneous(b, rt & ~AGG, ptr) == T_NONE;
 }
 
 /// How a variadic argument of machine type `t` passes under the standard convention, which places it

@@ -466,8 +466,8 @@ pub(package) struct Opt {
     aggal: Vector<u32>, // per block parameter, the entry parameter it stands for (`agg_params`): NONE, MANY
     cmap: StaticVector<(u32, Value), COALESCE_PARAMS>, // `coalesce_checks`: the chain's parameters and their arguments
     rslot: Vector<u32>, // per slot, the one call whose aggregate result it holds, which only loads read, else NONE
-    rcall: bool, // a call has an aggregate result of at most 16 bytes (`operands`; `result_slots`)
-    rload: Vector<Value>, // per slot and 8-byte chunk (2 per slot), its load after that call (`res_chunk`), NONE
+    rcall: bool, // a call has an aggregate result of at most 32 bytes (`operands`; `result_slots`)
+    rload: Vector<Value>, // per slot and 8-byte chunk (4 per slot), its load after that call (`res_chunk`), NONE
     made: Map<u64, u32>, // a made constant's hash to the constant
     moved: Vector<bool>,
     nofx: Vector<bool>, // per instruction, a call that writes no memory and comes back: it goes when unused
@@ -4802,7 +4802,7 @@ extend Opt {
         if (m & lv::U_POOL) != 0 {
             if t.op == O_CALL || t.op == O_CALLIND {
                 let rt = b.pool[t.b as usize + 2];
-                if (rt & AGG) != 0 && b.pool[(rt & ~AGG) as usize] <= 16 {
+                if (rt & AGG) != 0 && b.pool[(rt & ~AGG) as usize] <= 32 {
                     self.rcall = true;
                 }
                 let n = t.aux as usize;
@@ -7048,11 +7048,11 @@ extend Opt {
     fn result_slots(self: &mut Self, pk: &Package, b: &Body) {
         let ns = b.slots.len();
         fill(&mut self.rslot, ns, NONE);
-        fill(&mut self.rload, 2 * ns, NONE);
+        fill(&mut self.rload, 4 * ns, NONE);
         if ns == 0 {
             return;
         }
-        // Only a call with an aggregate result of at most 16 bytes gives a slot one (`rcall`).
+        // Only a call with an aggregate result of at most 32 bytes gives a slot one (`rcall`).
         if !self.rcall {
             return;
         }
@@ -7099,7 +7099,7 @@ extend Opt {
         let s = b.insts[u.a as usize].a;
         let ci = self.rslot[s as usize];
         let cb = self.blk_of[ci as usize];
-        if !self.dominates(cb, blk) || cb == blk && ci > i || is_vec(u.ty) || u.ty == T_I128 || u.c >= 16 {
+        if !self.dominates(cb, blk) || cb == blk && ci > i || is_vec(u.ty) || u.ty == T_I128 || u.c >= pk.ret_regs {
             return false;
         }
         let t = b.insts[ci as usize];
@@ -7123,7 +7123,7 @@ extend Opt {
             return false;
         }
         let ct = int_type(cs);
-        let at = (2 * s + c) as usize;
+        let at = (4 * s + c) as usize;
         // A load of the whole chunk after the call, with only loads of the slot between (an earlier walk's):
         // the chunk's load, which the later ones read.
         if o == 0 && sz == cs && u.ty == ct && blk == cb && !self.moved[i as usize] {
@@ -7603,6 +7603,7 @@ extend Opt {
             let a = self.val(t.a);
             let lo = (t.c as i32) as i64;
             let hi = lo + type_bytes(t.ty, pk.ptr_bytes) as i64;
+            let mi = self.member(i);
             let cl = self.acc(b, i, t.a);
             let mut x: usize = 0;
             // Each step keeps or drops one entry.
@@ -7615,8 +7616,12 @@ extend Opt {
                     let o = (s.c as i32) as i64;
                     (o, o + type_bytes(b.type_of(s.b), pk.ptr_bytes) as i64)
                 };
-                let cs = self.acc(b, j, s.a);
-                if self.val(s.a) == a && (hi <= slo || shi <= lo) || cs < CL_MANY && cl < CL_MANY && cs != cl || self.slot_apart(
+                // A noalias scope separates accesses only inside that scope: project both classes into
+                // the scopes shared by `i` and `j` before comparing them.
+                let both = mi & self.member(j);
+                let cl2 = self.base_at(cl, both, self.sbits);
+                let cs2 = self.base_at(self.acc(b, j, s.a), both, self.sbits);
+                if self.val(s.a) == a && (hi <= slo || shi <= lo) || cs2 < CL_MANY && cl2 < CL_MANY && cs2 != cl2 || self.slot_apart(
                     pk,
                     b,
                     i,

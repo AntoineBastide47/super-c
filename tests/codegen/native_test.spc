@@ -15749,7 +15749,7 @@ b0(v0: ptr, v1: i64):
     let mut p = lparse::parse(lir, &mut err).unwrap();
     let b = &p.bodies[p.syms[p.find_symbol("sum") as usize].def as usize];
     let mut lay = ab::CallLayout::new();
-    w64::classify(b, b.sig, 8, true, &mut lay);
+    w64::classify(b, b.sig, 8, true, true, &mut lay);
     assert(
         lay.locs[0].kind == ab::L_REG && lay.locs[0].n == 2 && lay.locs[1].kind == ab::L_REG,
         "the slice in two registers",
@@ -15758,7 +15758,7 @@ b0(v0: ptr, v1: i64):
     assert_eq(lay.parts[lay.locs[0].p0 as usize + 1].reg, w64::gp_arg(1));
     assert_eq(lay.parts[lay.locs[1].p0 as usize].reg, w64::gp_arg(2));
     assert(lay.ret.kind == ab::L_REG && lay.ret.n == 2, "the result in rax and rdx");
-    w64::classify(b, b.sig, 8, false, &mut lay);
+    w64::classify(b, b.sig, 8, false, false, &mut lay);
     assert(lay.locs[0].kind == ab::L_REF_REG && lay.ret.kind == ab::L_SRET, "C passes and returns it in memory");
     let x64 = tgt::axis_index("x86_64", true);
     assert(nat::prepare(&mut p, tgt::axis_index("windows", false), x64, &mut err), err.as_str());
@@ -18675,23 +18675,23 @@ b0(v0: ptr, v1: ptr):
     let five = &p.bodies[p.syms[p.find_symbol("five") as usize].def as usize];
     let nine = &p.bodies[p.syms[p.find_symbol("nine") as usize].def as usize];
     let mut lay = ab::CallLayout::new();
-    aa::classify(five, five.sig, 8, false, 16, &mut lay);
+    aa::classify(five, five.sig, 8, false, 16, false, &mut lay);
     assert(lay.locs[5].kind == ab::L_REG && lay.parts[lay.locs[5].p0 as usize].reg == 6, "AAPCS64: x6 and x7");
-    aa::classify(five, five.sig, 8, true, 16, &mut lay);
+    aa::classify(five, five.sig, 8, true, 16, false, &mut lay);
     assert(lay.locs[5].kind == ab::L_REG && lay.parts[lay.locs[5].p0 as usize].reg == 5, "Apple: x5 and x6");
-    aa::classify(nine, nine.sig, 8, false, 16, &mut lay);
+    aa::classify(nine, nine.sig, 8, false, 16, false, &mut lay);
     assert(lay.locs[9].kind == ab::L_STACK && lay.locs[9].off == 16, "AAPCS64: at 16, past an 8-byte slot");
-    aa::classify(nine, nine.sig, 8, true, 16, &mut lay);
+    aa::classify(nine, nine.sig, 8, true, 16, false, &mut lay);
     assert(lay.locs[9].kind == ab::L_STACK && lay.locs[9].off == 16, "Apple: at 16, past 4 bytes");
-    sv::classify(nine, nine.sig, 8, 16, &mut lay);
+    sv::classify(nine, nine.sig, 8, 16, false, &mut lay);
     assert(lay.locs[9].kind == ab::L_STACK && lay.locs[9].off == 32, "System V: at 32, past three slots");
-    w64::classify(five, five.sig, 8, false, &mut lay);
+    w64::classify(five, five.sig, 8, false, false, &mut lay);
     let r = lay.parts[lay.ret.p0 as usize];
     assert(
         lay.locs[5].kind == ab::L_REF_STACK && lay.ret.kind == ab::L_REG && r.v && r.size == 16,
         "Microsoft x64: xmm0",
     );
-    w64::classify(five, five.sig, 8, true, &mut lay);
+    w64::classify(five, five.sig, 8, true, true, &mut lay);
     assert(
         lay.ret.kind == ab::L_REG && lay.ret.n == 2 && !lay.parts[lay.ret.p0 as usize].v,
         "Super-C's own: rax and rdx",
@@ -31325,6 +31325,285 @@ int main(void) {
   if (ov14(a + 3, a, 10, 20, 30, 40) != 100) return 5;
   memmove(b + 3, b, 14);
   if (memcmp(a, b, 48) != 0) return 6;
+  return 0;
+}
+)";
+    if cli::has_cc() {
+        assert_eq(run_native(lir, drv), 0);
+        assert_eq(run_wasm(lir, drv), 0);
+    }
+}
+
+// Super-C's internal calling convention (`place::sc_wide_ret`) returns 17..32-byte aggregates in up to 4
+// registers (AAPCS64: `x0..x3`; SysV x86-64: `rax/rdx/rcx/r8` + `xmm0..xmm3`; Win64: `rax/rdx/rcx/r8`),
+// excluding `preserve_most` (`@cold`), with local C-ABI thunks (`w64::thunks`) when address-taken.
+@test
+fn sc_wide_ret_24_32_regs_and_c_thunks() {
+    let lir = M"(lir ptr 8
+sym @mk24 fn global
+sym @mk32m fn global
+sym @mk32f fn global
+sym @mk20 fn global
+sym @mk24_cold fn global cold
+sym @take_ptrs fn global
+sym @run_all fn global
+fn @mk24
+  layout l0 size 24 align 3 [0 i64, 8 i64, 16 i64]
+  sig (i64) -> l0
+b0(v0: i64, v1: ptr):
+  v2 = iconst.i64 10
+  v3 = add.i64 v0, v2
+  v4 = iconst.i64 20
+  v5 = add.i64 v0, v4
+  v6 = iconst.i64 30
+  v7 = add.i64 v0, v6
+  store v3, v1+0 align 3
+  store v5, v1+8 align 3
+  store v7, v1+16 align 3
+  ret
+fn @mk32m
+  layout l0 size 32 align 3 [0 i64, 8 f64, 16 i64, 24 f64]
+  sig (i64, f64) -> l0
+b0(v0: i64, v1: f64, v2: ptr):
+  v3 = iconst.i64 100
+  v4 = add.i64 v0, v3
+  v5 = fconst.f64 0x3ff8000000000000
+  v6 = fadd.f64 v1, v5
+  v7 = iconst.i64 200
+  v8 = add.i64 v0, v7
+  v9 = fconst.f64 0x4004000000000000
+  v10 = fadd.f64 v1, v9
+  store v4, v2+0 align 3
+  store v6, v2+8 align 3
+  store v8, v2+16 align 3
+  store v10, v2+24 align 3
+  ret
+fn @mk32f
+  layout l0 size 32 align 3 [0 f64, 8 f64, 16 f64, 24 f64]
+  sig (f64) -> l0
+b0(v0: f64, v1: ptr):
+  v2 = fconst.f64 0x3ff0000000000000
+  v3 = fadd.f64 v0, v2
+  v4 = fconst.f64 0x4000000000000000
+  v5 = fadd.f64 v0, v4
+  v6 = fconst.f64 0x4008000000000000
+  v7 = fadd.f64 v0, v6
+  v8 = fconst.f64 0x4010000000000000
+  v9 = fadd.f64 v0, v8
+  store v3, v1+0 align 3
+  store v5, v1+8 align 3
+  store v7, v1+16 align 3
+  store v9, v1+24 align 3
+  ret
+fn @mk20
+  layout l0 size 20 align 3 [0 i64, 8 i64, 16 i32]
+  sig (i64) -> l0
+b0(v0: i64, v1: ptr):
+  v2 = iconst.i64 7
+  v3 = add.i64 v0, v2
+  v4 = iconst.i64 11
+  v5 = add.i64 v0, v4
+  v6 = trunc.i32 v0
+  v7 = iconst.i32 3
+  v8 = add.i32 v6, v7
+  store v3, v1+0 align 3
+  store v5, v1+8 align 3
+  store v8, v1+16 align 2
+  ret
+fn @mk24_cold
+  layout l0 size 24 align 3 [0 i64, 8 i64, 16 i64]
+  sig (i64) -> l0
+b0(v0: i64, v1: ptr):
+  v2 = iconst.i64 100
+  v3 = add.i64 v0, v2
+  v4 = iconst.i64 200
+  v5 = add.i64 v0, v4
+  v6 = iconst.i64 300
+  v7 = add.i64 v0, v6
+  store v3, v1+0 align 3
+  store v5, v1+8 align 3
+  store v7, v1+16 align 3
+  ret
+fn @take_ptrs
+  sig (ptr) -> void
+b0(v0: ptr):
+  v1 = symaddr @mk24
+  v2 = symaddr @mk32m
+  v3 = symaddr @mk32f
+  v4 = symaddr @mk20
+  v5 = symaddr @mk24_cold
+  store v1, v0+0 align 3
+  store v2, v0+8 align 3
+  store v3, v0+16 align 3
+  store v4, v0+24 align 3
+  store v5, v0+32 align 3
+  ret
+fn @run_all
+  layout l0 size 24 align 3 [0 i64, 8 i64, 16 i64]
+  layout l1 size 32 align 3 [0 i64, 8 f64, 16 i64, 24 f64]
+  layout l2 size 32 align 3 [0 f64, 8 f64, 16 f64, 24 f64]
+  layout l3 size 20 align 3 [0 i64, 8 i64, 16 i32]
+  slot s0 size 24 align 3
+  slot s1 size 32 align 3
+  slot s2 size 32 align 3
+  slot s3 size 20 align 3
+  slot s4 size 24 align 3
+  slot s5 size 24 align 3
+  sig (i64, f64) -> i64
+b0(v0: i64, v1: f64):
+  v2 = slotaddr s0
+  call @mk24(v0, v2) : (i64) -> l0
+  v3 = load.i64 v2+0 align 3
+  v4 = load.i64 v2+8 align 3
+  v5 = load.i64 v2+16 align 3
+  v6 = add.i64 v3, v4
+  v7 = add.i64 v6, v5
+  v8 = slotaddr s1
+  call @mk32m(v0, v1, v8) : (i64, f64) -> l1
+  v9 = load.i64 v8+0 align 3
+  v10 = load.f64 v8+8 align 3
+  v11 = load.i64 v8+16 align 3
+  v12 = load.f64 v8+24 align 3
+  v13 = fptosi.i64 v10
+  v14 = fptosi.i64 v12
+  v15 = add.i64 v9, v11
+  v16 = add.i64 v13, v14
+  v17 = add.i64 v15, v16
+  v18 = add.i64 v7, v17
+  v19 = slotaddr s2
+  call @mk32f(v1, v19) : (f64) -> l2
+  v20 = load.f64 v19+0 align 3
+  v21 = load.f64 v19+8 align 3
+  v22 = load.f64 v19+16 align 3
+  v23 = load.f64 v19+24 align 3
+  v24 = fadd.f64 v20, v21
+  v25 = fadd.f64 v22, v23
+  v26 = fadd.f64 v24, v25
+  v27 = fptosi.i64 v26
+  v28 = add.i64 v18, v27
+  v29 = slotaddr s3
+  call @mk20(v0, v29) : (i64) -> l3
+  v30 = load.i64 v29+0 align 3
+  v31 = load.i64 v29+8 align 3
+  v32 = load.i32 v29+16 align 2
+  v33 = sext.i64 v32
+  v34 = add.i64 v30, v31
+  v35 = add.i64 v34, v33
+  v36 = add.i64 v28, v35
+  v37 = slotaddr s4
+  call @mk24_cold(v0, v37) : (i64) -> l0
+  v38 = load.i64 v37+0 align 3
+  v39 = load.i64 v37+8 align 3
+  v40 = load.i64 v37+16 align 3
+  v41 = add.i64 v38, v39
+  v42 = add.i64 v41, v40
+  v43 = add.i64 v36, v42
+  v44 = symaddr @mk24
+  v45 = slotaddr s5
+  call.ind v44(v0, v45) : (i64) -> l0
+  v46 = load.i64 v45+0 align 3
+  v47 = load.i64 v45+8 align 3
+  v48 = load.i64 v45+16 align 3
+  v49 = add.i64 v46, v47
+  v50 = add.i64 v49, v48
+  v51 = add.i64 v43, v50
+  ret v51
+)";
+    let mut err = String::new();
+    let p = lparse::parse(lir, &mut err).unwrap();
+    let b24 = &p.bodies[p.syms[p.find_symbol("mk24") as usize].def as usize];
+    let b32m = &p.bodies[p.syms[p.find_symbol("mk32m") as usize].def as usize];
+    let b32f = &p.bodies[p.syms[p.find_symbol("mk32f") as usize].def as usize];
+    let b20 = &p.bodies[p.syms[p.find_symbol("mk20") as usize].def as usize];
+    let mut lay = ab::CallLayout::new();
+    aa::classify(b24, b24.sig, 8, true, 16, true, &mut lay);
+    assert(lay.ret.kind == ab::L_REG && lay.ret.n == 3, "aapcs64 sc 24B in 3 GP regs");
+    assert(lay.parts[lay.ret.p0 as usize + 2].reg == 2 && !lay.parts[lay.ret.p0 as usize + 2].v, "x2");
+    aa::classify(b24, b24.sig, 8, true, 16, false, &mut lay);
+    assert(lay.ret.kind == ab::L_SRET, "aapcs64 C ABI 24B is sret");
+    aa::classify(b32m, b32m.sig, 8, false, 16, true, &mut lay);
+    assert(lay.ret.kind == ab::L_REG && lay.ret.n == 4 && lay.parts[lay.ret.p0 as usize + 3].reg == 3, "x0..x3");
+    assert(!aa::sc_ret_differs(b32f, b32f.sig, 8), "4x f64 HFA matches C ABI on arm64");
+    aa::classify(b20, b20.sig, 8, false, 16, true, &mut lay);
+    assert(
+        lay.ret.kind == ab::L_REG && lay.ret.n == 3 && lay.parts[lay.ret.p0 as usize + 2].size == 4,
+        "20B last part 4B",
+    );
+    sv::classify(b24, b24.sig, 8, 16, true, &mut lay);
+    assert(lay.ret.kind == ab::L_REG && lay.ret.n == 3, "sysv sc 24B in 3 GP regs");
+    assert_eq(lay.parts[lay.ret.p0 as usize].reg, 0u8);
+    assert_eq(lay.parts[lay.ret.p0 as usize + 1].reg, 2u8);
+    assert_eq(lay.parts[lay.ret.p0 as usize + 2].reg, 1u8);
+    sv::classify(b24, b24.sig, 8, 16, false, &mut lay);
+    assert(lay.ret.kind == ab::L_SRET, "sysv C ABI 24B is sret");
+    sv::classify(b32m, b32m.sig, 8, 16, true, &mut lay);
+    assert(lay.ret.kind == ab::L_REG && lay.ret.n == 4, "sysv sc 32B mixed in 4 regs");
+    assert(!lay.parts[lay.ret.p0 as usize].v && lay.parts[lay.ret.p0 as usize + 1].v, "rax, xmm0");
+    assert(!lay.parts[lay.ret.p0 as usize + 2].v && lay.parts[lay.ret.p0 as usize + 3].v, "rdx, xmm1");
+    sv::classify(b32f, b32f.sig, 8, 16, true, &mut lay);
+    assert(
+        lay.ret.kind == ab::L_REG && lay.ret.n == 4 && lay.parts[lay.ret.p0 as usize + 3].v && lay.parts[lay.ret.p0 as usize + 3].reg == 3,
+        "xmm0..xmm3",
+    );
+    w64::classify(b32m, b32m.sig, 8, true, true, &mut lay);
+    assert(
+        lay.ret.kind == ab::L_REG && lay.ret.n == 4 && lay.parts[lay.ret.p0 as usize + 3].reg == 8,
+        "win64 sc 32B in rax/rdx/rcx/r8",
+    );
+    w64::classify(b32m, b32m.sig, 8, true, false, &mut lay);
+    assert(lay.ret.kind == ab::L_SRET, "win64 preserve_most 32B stays sret");
+    let mut pa = lparse::parse(lir, &mut err).unwrap();
+    assert(
+        nat::prepare(&mut pa, tgt::axis_index("linux", false), tgt::axis_index("aarch64", true), &mut err),
+        err.as_str(),
+    );
+    assert(
+        pa.find_symbol("mk24.cabi") != NONE && pa.find_symbol("mk32m.cabi") != NONE && pa.find_symbol("mk20.cabi") != NONE,
+        "arm64 .cabi thunks",
+    );
+    assert(pa.find_symbol("mk32f.cabi") == NONE, "arm64 HFA needs no thunk");
+    assert(pa.find_symbol("mk24_cold.cabi") == NONE, "preserve_most needs no thunk");
+    let mut ps = lparse::parse(lir, &mut err).unwrap();
+    assert(
+        nat::prepare(&mut ps, tgt::axis_index("linux", false), tgt::axis_index("x86_64", true), &mut err),
+        err.as_str(),
+    );
+    assert(ps.find_symbol("mk24.cabi") != NONE && ps.find_symbol("mk32f.cabi") != NONE, "sysv .cabi thunks");
+    assert(ps.find_symbol("mk24_cold.cabi") == NONE, "sysv preserve_most needs no thunk");
+    let mut pw = lparse::parse(lir, &mut err).unwrap();
+    assert(
+        nat::prepare(&mut pw, tgt::axis_index("windows", false), tgt::axis_index("x86_64", true), &mut err),
+        err.as_str(),
+    );
+    assert(pw.find_symbol("mk24.msabi") != NONE && pw.find_symbol("mk32f.msabi") != NONE, "win64 .msabi thunks");
+    assert(pw.find_symbol("mk24_cold.msabi") == NONE, "win64 preserve_most needs no thunk");
+    let mut obj = Vector::<u8>::new();
+    assert(object_of(lir, tgt::axis_index("linux", false), tgt::axis_index("x86_64", true), 0, &mut obj), "linux x64");
+    assert(object_of(lir, tgt::axis_index("windows", false), tgt::axis_index("x86_64", true), 0, &mut obj), "win x64");
+    assert(object_of(lir, tgt::axis_index("linux", false), tgt::axis_index("aarch64", true), 0, &mut obj), "linux a64");
+    assert(object_of(lir, tgt::axis_index("macos", false), tgt::axis_index("aarch64", true), 0, &mut obj), "macos a64");
+    let drv = M"(#include <stdint.h>
+typedef struct { int64_t a, b, c; } S24;
+typedef struct { int64_t a; double b; int64_t c; double d; } S32m;
+typedef struct { double a, b, c, d; } S32f;
+typedef struct { int64_t a, b; int32_t c; } S20;
+void take_ptrs(void **out);
+int64_t run_all(int64_t x, double y);
+int main(void) {
+  int64_t r = run_all(5, 10.0);
+  if (r != 75 + 333 + 50 + 36 + 615 + 75) return 1;
+  void *ptrs[5];
+  take_ptrs(ptrs);
+  S24 a = ((S24 (*)(int64_t))ptrs[0])(7);
+  if (a.a != 17 || a.b != 27 || a.c != 37) return 2;
+  S32m b = ((S32m (*)(int64_t, double))ptrs[1])(3, 4.0);
+  if (b.a != 103 || b.b != 5.5 || b.c != 203 || b.d != 6.5) return 3;
+  S32f c = ((S32f (*)(double))ptrs[2])(2.0);
+  if (c.a != 3.0 || c.b != 4.0 || c.c != 5.0 || c.d != 6.0) return 4;
+  S20 d = ((S20 (*)(int64_t))ptrs[3])(9);
+  if (d.a != 16 || d.b != 20 || d.c != 12) return 5;
+  S24 e = ((S24 (*)(int64_t))ptrs[4])(4);
+  if (e.a != 104 || e.b != 204 || e.c != 304) return 6;
   return 0;
 }
 )";

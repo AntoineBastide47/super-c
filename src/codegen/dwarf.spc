@@ -41,11 +41,13 @@ pub(package) struct Dwarf {
 pub(package) const NAMES: [str; 4] = [".debug_abbrev", ".debug_info", ".debug_line", ".debug_ranges"];
 
 // Abbreviations: the compile unit, a local subprogram, a global one; each subprogram's form plus 2 without
-// a file and line, for a function without rows.
+// a file and line, for a function without rows, and plus 4 with `DW_AT_calling_convention` (`DW_CC_nocall`)
+// for a function of a non-C calling convention.
 const AB_CU: u8 = 1;
 const AB_SUB: u8 = 2;
 const AB_SUB_EXT: u8 = 3;
-const ABBREVS: [u8; 76] = [
+const DW_CC_NOCALL: u8 = 0x03;
+const ABBREVS: [u8; 140] = [
     // The unit: producer, language, name, line table, compile directory, base address 0, ranges.
     AB_CU,
     0x11,
@@ -123,6 +125,71 @@ const ABBREVS: [u8; 76] = [
     0x08,
     0x3F,
     0x19,
+    0,
+    0,
+    // Non-C calling convention (`DW_AT_calling_convention`, `DW_FORM_data1`).
+    AB_SUB + 4,
+    0x2E,
+    0,
+    0x11,
+    0x01,
+    0x12,
+    0x06,
+    0x03,
+    0x08,
+    0x3A,
+    0x0F,
+    0x3B,
+    0x0F,
+    0x36,
+    0x0B,
+    0,
+    0,
+    AB_SUB_EXT + 4,
+    0x2E,
+    0,
+    0x11,
+    0x01,
+    0x12,
+    0x06,
+    0x03,
+    0x08,
+    0x3A,
+    0x0F,
+    0x3B,
+    0x0F,
+    0x3F,
+    0x19,
+    0x36,
+    0x0B,
+    0,
+    0,
+    AB_SUB + 6,
+    0x2E,
+    0,
+    0x11,
+    0x01,
+    0x12,
+    0x06,
+    0x03,
+    0x08,
+    0x36,
+    0x0B,
+    0,
+    0,
+    AB_SUB_EXT + 6,
+    0x2E,
+    0,
+    0x11,
+    0x01,
+    0x12,
+    0x06,
+    0x03,
+    0x08,
+    0x3F,
+    0x19,
+    0x36,
+    0x0B,
     0,
     0,
     0,
@@ -217,13 +284,23 @@ extend Dwarf {
         fix(&mut info, &mut fx, D_INFO, FX_SECOFF, D_RANGES, 4);
         for k in 0..funcs.len() {
             let f = funcs[k];
-            ob::uleb(&mut info, ast::pick(globals[k], AB_SUB_EXT, AB_SUB) + ast::pick(f.n == 0, 2u8, 0u8));
+            ob::uleb(
+                &mut info,
+                ast::pick(globals[k], AB_SUB_EXT, AB_SUB) + ast::pick(f.n == 0, 2u8, 0u8) + ast::pick(
+                    f.nocall,
+                    4u8,
+                    0u8,
+                ),
+            );
             fix(&mut info, &mut fx, D_INFO, FX_ADDR, f.sym, ptr);
             ob::w32(&mut info, f.size);
             cstr(&mut info, names[k]);
             if f.n != 0 {
                 ob::uleb(&mut info, fidx[lines[f.start as usize].file as usize]);
                 ob::uleb(&mut info, lines[f.start as usize].line);
+            }
+            if f.nocall {
+                info.push(DW_CC_NOCALL);
             }
             fix(&mut ranges, &mut fx, D_RANGES, FX_ADDR, f.sym, ptr);
             fix(&mut ranges, &mut fx, D_RANGES, FX_ADDR, f.sym, ptr);
@@ -401,6 +478,7 @@ pub(package) fn rows(
     rows: &Vector<u64>,
     nbody: u32,
     unit: u32,
+    nocall: bool,
 ) {
     let start = o.lines.len() as u32;
     for k in 0..rows.len() {
@@ -415,7 +493,9 @@ pub(package) fn rows(
         };
         o.lines.push(ob::OLine { off: off, file: l.file, line: l.line, col: l.col });
     }
-    o.funcs.push(ob::OFunc { sym: sym, size: size, start: start, n: o.lines.len() as u32 - start, body: body });
+    o.funcs.push(
+        ob::OFunc { sym: sym, size: size, start: start, n: o.lines.len() as u32 - start, body: body, nocall: nocall },
+    );
 }
 
 /// The formats `attach` writes into.

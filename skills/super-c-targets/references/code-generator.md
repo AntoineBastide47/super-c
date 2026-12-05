@@ -113,14 +113,24 @@ Read the target `.spc` file for full tables:
 
 Convention modules (`src/target/sysv.spc`, `win64.spc`, `aapcs64.spc`, `wasmabi.spc`) fill
 `src/codegen/abi.spc` layouts:
-- Under Microsoft x64, internal Super-C functions not C-reachable (`@export`, `@used`, named
-  section) use Super-C's 2-register convention for 9 to 16 byte integer/slice aggregates
-  (`w64::classify`'s `sc`), with local C-ABI thunks (`w64::thunks`) when their address is taken.
+- Internal Super-C functions not C-reachable (`place::sc_conv`: not `ext`, not `@export`/`@used`,
+  no custom section) use Super-C's own convention:
+  - Across arm64 (AAPCS64), Linux x86-64 (SysV), and Windows x86-64 (Win64), non-variadic,
+    non-`preserve_most` internal functions (`place::sc_wide_ret`) return 17 to 32 byte aggregates
+    in up to 4 registers (`x0..x3` on arm64 for non-HFAs; `rax/rdx/rcx/r8` and `xmm0..xmm3` on
+    SysV x86-64; `rax/rdx/rcx/r8` on Win64; `Isa.ret_regs = 32`, `CallConv.c_ret_regs = 16` or `8`).
+  - Under Microsoft x64, internal functions also pass and return 9 to 16 byte integer/slice
+    aggregates in 2 registers (`w64::classify`'s `sc`).
+  - Address-taken `sc` functions receive object-local C-ABI thunks (`w64::thunks`: `.msabi` on
+    Win64, `.cabi` on SysV and AAPCS64) during `native::prepare`.
 - On arm64 and x86-64 (SysV and Win64), non-C-reachable `place::cold_abi` functions use an
   internal `preserve_most` convention (`place::preserve_most`): the callee saves extra scratch
   registers (`x2..x15`/`q8..q29` on arm64; `rcx`/`rsi`/`rdi`/`r8..r11` + `xmm2..xmm15` on SysV
   x64; `rcx`/`r8..r11` + `xmm2..xmm5` on Win64; a superset of the platform ABI, safe under
-  indirect calls), avoiding caller spill stubs around cold calls.
+  indirect calls), avoiding caller spill stubs around cold calls. `preserve_most` functions are
+  excluded from 17 to 32 byte register returns so `pm_clob` stays narrow.
+- Non-C-ABI functions (`preserve_most` and functions whose `sc` layout differs from the platform
+  C ABI) emit `DW_AT_calling_convention (DW_CC_nocall)` in DWARF (`src/codegen/dwarf.spc`).
 - `i128`/`u128` pass as C `__int128` (`abi::int128`, 16-byte aligned).
 - Never read a late call operand (indirect target, post-setup address) from an argument
   register written by argument moves (x86-64 excludes them via `late`; arm64 moves them via
