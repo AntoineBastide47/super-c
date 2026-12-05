@@ -70,7 +70,9 @@ extend str {
     }
 
     /// The byte at `index`. Panics unless `index < len`.
-    pub const fn byte_at(self: &str, index: usize) u8 {
+    pub const fn byte_at(self: &str, index: usize) u8
+        panics if index >= self.len
+    {
         if index >= self.len {
             panic("str::byte_at: index out of bounds");
         }

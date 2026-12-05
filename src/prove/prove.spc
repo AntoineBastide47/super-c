@@ -37287,11 +37287,14 @@ extend<const B: usize> Prover<B> {
             if self.ast_of(dm).attr_of(f, AttrKind::ATTR_OWNED) != null {
                 let (rm, rt) = self.resolve(fm, ft);
                 let fy = *self.ast_of(rm).type_at(rt);
-                if mv == pv && fy.kind == TypeKind::TYPE_POINTER && (es == NONE || self.size_term(rm, fy.as_data.elem) == es) {
-                    keys.push(self.tm.int(wide::<B>(j) + Num::<B>::one().shl(OWN_KEY_SHIFT), 64, false));
-                    tys.push(ft);
-                    kms.push(fm);
-                    return true;
+                if mv == pv && fy.kind == TypeKind::TYPE_POINTER {
+                    let (em, et) = self.arg_of(m, ty, rm, fy.as_data.elem);
+                    if es == NONE || self.size_term(em, et) == es {
+                        keys.push(self.tm.int(wide::<B>(j) + Num::<B>::one().shl(OWN_KEY_SHIFT), 64, false));
+                        tys.push(ft);
+                        kms.push(fm);
+                        return true;
+                    }
                 }
                 continue;
             }
@@ -38233,9 +38236,10 @@ extend<const B: usize> Prover<B> {
     }
 
     // Call `t` of `memcpy`, `memmove` or `memset` (`Terminator.intr`) whose destination points into a
-    // block or an inline array (`ptr_target`): its `n` bytes there become the source's (`src_bytes`;
-    // unknown ones for another source), or the value's for `memset` (SQ_FILL), and the others stay, with no
-    // memory event; the ranges are checked inside their sequences. False for another destination.
+    // block or an inline array (`ptr_target`): its `n` bytes (or `n` elements of `sizeof(E)` bytes for
+    // typed `memcpy`/`memmove`) there become the source's (`src_bytes`; unknown ones for another source),
+    // or the value's for `memset` (SQ_FILL), and the others stay, with no memory event; the ranges are
+    // checked inside their sequences. False for another destination.
     fn mem_copy(self: &mut Self, b: &ir::CoreBody, path: &mut Path, t: &ir::Terminator) bool {
         if t.args_len != 3 || t.intr != ir::CI_MEMCPY && t.intr != ir::CI_MEMMOVE && t.intr != ir::CI_MEMSET {
             return false;
@@ -38243,7 +38247,52 @@ extend<const B: usize> Prover<B> {
         let cm = b.module;
         let one = self.tm.int(Num::<B>::one(), self.pw, false);
         let dst = self.operand(b, cm, &mut path.state, b.oper_pool[t.args_start as usize], false);
-        let (r0, idx0, blk0, old0) = self.ptr_target(b, &path.state, dst, one);
+        let n0 = self.operand(b, cm, &mut path.state, b.oper_pool[(t.args_start + 2) as usize], false);
+        let mut es = one;
+        let mut n_raw = n0;
+        let (mut r0, mut idx0, mut blk0, mut old0) = self.ptr_target(b, &path.state, dst, one);
+        if r0 == NONE && t.intr != ir::CI_MEMSET {
+            let (tr1, _, tblk1, _) = self.ptr_target(b, &path.state, dst, NONE);
+            if tr1 != NONE {
+                let (tm, tt) = self.ref_ty(b, tr1);
+                let (rm, rt) = self.resolve(tm, tt);
+                let ry = *self.ast_of(rm).type_at(rt);
+                let (em, et) = if tblk1 && ry.kind == TypeKind::TYPE_POINTER {
+                    let x1 = self.tm.at(tr1);
+                    if x1.op == T_PREF && self.pref_n[x1.a as usize] >= 1 {
+                        let (hm, ht) = self.pref_cty(x1.a as usize, self.pref_n[x1.a as usize] - 1);
+                        self.arg_of(hm, ht, rm, ry.as_data.elem)
+                    } else {
+                        (rm, ry.as_data.elem)
+                    }
+                } else if !tblk1 && ry.kind == TypeKind::TYPE_ARRAY {
+                    let x1 = self.tm.at(tr1);
+                    if x1.op == T_PREF && self.pref_n[x1.a as usize] >= 1 {
+                        let (hm, ht) = self.pref_cty(x1.a as usize, self.pref_n[x1.a as usize] - 1);
+                        self.arg_of(hm, ht, rm, ry.as_data.arr.elem)
+                    } else {
+                        (rm, ry.as_data.arr.elem)
+                    }
+                } else {
+                    (rm, TYPE_NONE)
+                };
+                if et != TYPE_NONE {
+                    let tes = self.size_term(em, et);
+                    let cnt = self.div_size(n0, tes, 0);
+                    if cnt != NONE {
+                        let (tr2, tidx2, tblk2, told2) = self.ptr_target(b, &path.state, dst, tes);
+                        if tr2 != NONE {
+                            es = tes;
+                            n_raw = cnt;
+                            r0 = tr2;
+                            idx0 = tidx2;
+                            blk0 = tblk2;
+                            old0 = told2;
+                        }
+                    }
+                }
+            }
+        }
         // Else the block of an allocator's result no field holds yet (`pend`).
         let mut pp = NONE;
         let (r, idx, blk, old) = if r0 != NONE {
@@ -38267,12 +38316,11 @@ extend<const B: usize> Prover<B> {
         } else {
             self.operand(b, cm, &mut path.state, b.oper_pool[(t.args_start + 1) as usize], false)
         };
-        let n0 = self.operand(b, cm, &mut path.state, b.oper_pool[(t.args_start + 2) as usize], false);
-        let n = self.index_key(n0);
+        let n = self.index_key(n_raw);
         let (ss, si) = if src == NONE {
             (NONE, NONE)
         } else {
-            self.src_bytes(b, &path.state, src, one)
+            self.src_bytes(b, &path.state, src, es)
         };
         let ds = self.target_seq(b, r, old, blk);
         let dn = self.seq_len(ds);

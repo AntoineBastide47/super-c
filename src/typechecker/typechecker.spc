@@ -27502,23 +27502,30 @@ extend TypeChecker {
             if tr != NODE_NONE {
                 let pobj = unsafe (*a).at_const(pcal).as_data.member.object;
                 let mut target = self.strip(unsafe (*a).type_of(pobj));
-                let mut iface_recv = false;
                 if target == TYPE_NONE {
-                    // A bare `P::` base records no type; its resolution names the aggregate.
+                    // A bare `P::` base records no type; its resolution names the aggregate or builtin.
                     let ob = unsafe (*a).resolution_def(pobj);
-                    if ob.node != NODE_NONE {
+                    let bb = if ob.node != NODE_NONE {
+                        unsafe (*self.package).builtin_of_decl(ob.module, ob.node)
+                    } else if unsafe (*a).at_const(pobj).kind == NodeKind::NODE_IDENTIFIER {
+                        bt_of_name(self.source, unsafe (*a).at_const(pobj).span)
+                    } else {
+                        -1
+                    };
+                    if bb >= 0 {
+                        target = Ast::builtin(bb as BuiltinType);
+                    } else if ob.node != NODE_NONE {
                         let obk = unsafe (*self.mod_ast(ob.module)).at_const(ob.node).kind;
                         if obk == NodeKind::NODE_STRUCT || obk == NodeKind::NODE_ENUM {
                             target = self.named_type_of(ob.module, ob.node);
                         } else if obk == NodeKind::NODE_INTERFACE && args.len != 0 && self.tc_takes_self(md) {
                             // `I::m(x, ..)`: the receiver argument's type is Self.
                             target = self.strip(unsafe (*a).type_of(unsafe (*a).list(args)[0]));
-                            iface_recv = true;
                         }
                     }
                 }
                 let ty2 = *self.type_at(target);
-                if ty2.kind == TypeKind::TYPE_STRUCT || ty2.kind == TypeKind::TYPE_ENUM || ty2.kind == TypeKind::TYPE_INSTANCE || iface_recv && (ty2.kind == TypeKind::TYPE_BUILTIN || ty2.is_vec()) {
+                if ty2.kind == TypeKind::TYPE_STRUCT || ty2.kind == TypeKind::TYPE_ENUM || ty2.kind == TypeKind::TYPE_INSTANCE || ty2.kind == TypeKind::TYPE_BUILTIN || ty2.is_vec() {
                     rsubp[nrsub as usize] = DefId { module: md.module, node: tr };
                     rsuba[nrsub as usize] = target;
                     nrsub = nrsub + 1;
@@ -30417,6 +30424,7 @@ extend TypeChecker {
                 if bnd != NODE_NONE {
                     bmod = unsafe (*self.package).core_module;
                     bdecl = bnd;
+                    inst_ty = Ast::builtin(bb as BuiltinType);
                 }
             }
             if bdecl != NODE_NONE && unsafe (*self.mod_ast(bmod)).at_const(bdecl).kind == NodeKind::NODE_TYPE_ALIAS {
@@ -30434,6 +30442,7 @@ extend TypeChecker {
                     if aty.kind == TypeKind::TYPE_BUILTIN {
                         bmod = unsafe (*self.package).core_module;
                         bdecl = unsafe (*self.package).builtin_decl(aty.as_data.builtin);
+                        inst_ty = at;
                     } else if aty.kind == TypeKind::TYPE_STRUCT || aty.kind == TypeKind::TYPE_ENUM {
                         bmod = aty.module;
                         bdecl = aty.as_data.decl;
@@ -30483,6 +30492,7 @@ extend TypeChecker {
             } else if ty.kind == TypeKind::TYPE_BUILTIN {
                 bmod = unsafe (*self.package).core_module;
                 bdecl = unsafe (*self.package).builtin_decl(ty.as_data.builtin);
+                inst_ty = bt;
             } else {
                 bmod = ty.module;
                 bdecl = pick(

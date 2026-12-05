@@ -315,12 +315,6 @@ lemma wrap_slot_end(nh: usize, k: usize, hl: usize, m: usize)
     ensures (nh + k & m) == k - hl
 {}
 
-// The first `i + 1` elements: the first `i`, then element `i`.
-lemma take_succ<T>(b: Seq<T>, i: int)
-    requires 0 <= i && i < b.len()
-    ensures b.take(i + 1) == b.take(i).push(b[i])
-{}
-
 // A power of two above another is at least its double.
 lemma pow2_double(a: usize, c: usize)
     requires 0 < a && a < c && c <= ZST_CAP && (a & a - 1) == 0 && (c & c - 1) == 0
@@ -343,6 +337,12 @@ lemma ring_prefix<T>(b: Seq<T>, c: Seq<T>, h: usize, m: usize, n: usize)
         take_at(c, m as int + 1, (h + (n - 1) & m) as int);
     }
 }
+
+// The first two parts of a three-part concatenation `a.concat(b).concat(c)` (the shape `memcpy` builds).
+lemma splice_parts<T>(a: Seq<T>, b: Seq<T>, c: Seq<T>)
+    ensures a.concat(b).concat(c).take(a.len()) == a
+    ensures a.concat(b).concat(c).subrange(a.len(), a.len() + b.len()) == b
+{}
 
 // A ring of mask `m` that wraps past `m + 1` by up to `t` elements, whose wrapped part block `c` holds again
 // from slot `m + 1`: the same ring from `h` under the larger mask `mm`.
@@ -697,23 +697,11 @@ extend<T, A: Allocator> Deque<T, A> {
     {
         ghost let b1 = block(self.ptr);
         let t = self.head + self.len - oc;
-        let mut i: usize = 0;
-        while i < t
-            invariant self.invariant() && i <= t && t < oc && oc <= self.cap / 2 && block(self.ptr).len() == b1.len()
-            invariant self.len == old(self.len) && self.cap == old(self.cap) && self.head == old(self.head)
-            invariant block(self.ptr).take(oc as int) == b1.take(oc as int)
-            invariant block(self.ptr).subrange(oc as int, oc as int + i as int) == b1.take(i as int)
-        {
-            ghost let bi = block(self.ptr);
-            unsafe self.ptr[oc + i] = unsafe self.ptr[i];
-            take_at(bi, oc as int, i as int);
-            take_at(b1, oc as int, i as int);
-            upd_take_out(bi, oc as int, (oc + i) as int, bi[i as int]);
-            upd_sub_out(bi, (oc + i) as int, oc as int, (oc + i) as int, bi[i as int]);
-            sub_tail(block(self.ptr), oc as int, (oc + i) as int);
-            take_succ(b1, i as int);
-            i += 1;
-        }
+        assert t as int * sizeof(T) as int <= isize::MAX as int by {
+            let _ = Deque::<T, A>::bytes(t);
+        };
+        unsafe memcpy(self.ptr + oc, self.ptr, t * sizeof(T));
+        splice_parts(b1.subrange(0, oc as int), b1.subrange(0, t as int), b1.subrange(oc as int + t as int, b1.len()));
         ring_wrap_tail(b1, block(self.ptr), self.head, oc - 1, self.cap - 1, self.len, t);
     }
 
@@ -728,30 +716,18 @@ extend<T, A: Allocator> Deque<T, A> {
         let h = self.head;
         let hl = oc - h;
         let nh = self.cap - hl;
-        let mut j: usize = 0;
-        while j < hl
-            invariant self.invariant() && j <= hl && hl == oc - h && nh == self.cap - hl && oc <= self.cap / 2
-            invariant block(self.ptr).len() == b1.len() && self.head == h && h < oc
-            invariant self.len == old(self.len) && self.cap == old(self.cap)
-            invariant block(self.ptr).take(oc as int) == b1.take(oc as int)
-            invariant block(self.ptr).subrange(nh as int, nh as int + j as int) == b1.subrange(
-                h as int,
-                h as int + j as int,
-            )
-        {
-            ghost let bi = block(self.ptr);
-            unsafe self.ptr[nh + j] = unsafe self.ptr[h + j];
-            take_at(bi, oc as int, (h + j) as int);
-            take_at(b1, oc as int, (h + j) as int);
-            upd_take_out(bi, oc as int, (nh + j) as int, bi[(h + j) as int]);
-            upd_sub_out(bi, (nh + j) as int, nh as int, (nh + j) as int, bi[(h + j) as int]);
-            sub_tail(block(self.ptr), nh as int, (nh + j) as int);
-            sub_tail(b1, h as int, (h + j) as int);
-            j += 1;
-        }
+        assert hl as int * sizeof(T) as int <= isize::MAX as int by {
+            let _ = Deque::<T, A>::bytes(hl);
+        };
+        unsafe memcpy(self.ptr + nh, self.ptr + h, hl * sizeof(T));
+        splice_parts(
+            b1.subrange(0, nh as int),
+            b1.subrange(h as int, h as int + hl as int),
+            b1.subrange(nh as int + hl as int, b1.len()),
+        );
         let t = self.len - hl;
-        take_take(block(self.ptr), oc as int, t as int);
-        take_take(b1, oc as int, t as int);
+        take_take(block(self.ptr), nh as int, t as int);
+        take_take(b1, nh as int, t as int);
         self.head = nh;
         ring_wrap_head(b1, block(self.ptr), h, nh, oc - 1, self.cap - 1, self.len, t);
     }

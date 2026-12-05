@@ -8783,6 +8783,34 @@ fn method_turbofish_sort_by_key<T, K: Ord, F: fn(&T) K>(v: &mut Vector<T>, key: 
     v.as_mut_slice().sort_by_key::<K, F>(key);
 }
 
+struct OwnedBuf<T>
+    invariant self.cap >= 4 && block(self.ptr).len() == self.cap as int
+{
+    @owned ptr: *mut T,
+    cap: usize,
+}
+
+extend<T> OwnedBuf<T> {
+    fn copy_pair_typed(self: &mut OwnedBuf<T>)
+        requires sizeof(T) > 0 && 2 * sizeof(T) as int <= isize::MAX as int
+        ensures block(self.ptr)[2] == old(block(self.ptr))[0]
+        ensures block(self.ptr)[3] == old(block(self.ptr))[1]
+        ensures block(self.ptr)[1] == old(block(self.ptr))[1]
+        panics if false
+    {
+        unsafe {
+            memcpy(self.ptr + 2, self.ptr, 2 * sizeof(T));
+        }
+    }
+}
+
+lemma builtin_and_mask_type_path_equiv(a: u32, m: Mask<4>)
+    ensures u32::equiv(&a, &a) && Mask::<4>::equiv(&m, &m)
+{
+    u32::equiv_refl(&a);
+    Mask::<4>::equiv_refl(&m);
+}
+
 fn main() i32 {
     let mut d = DrainLike::<u64> { p: null, rem: 0 };
     let _ = d.next();
@@ -9066,6 +9094,31 @@ fn bad(dst: []mut u64, src: []mut u64)
 {
     unsafe {
         memcpy(dst.ptr, src.ptr, 2 * sizeof(u64));
+    }
+})",
+        "cannot prove this 'ensures' clause",
+    );
+    b.add(
+        "typed owned-block memcpy invalidates overwritten element",
+        M"(import std::spec::seq as *;
+extern "C" {
+    fn memcpy(dst: *mut void, src: *const void, n: usize) *mut void;
+}
+struct OwnedBuf<T>
+    invariant self.cap >= 4 && block(self.ptr).len() == self.cap as int
+{
+    @owned ptr: *mut T,
+    cap: usize,
+}
+extend<T> OwnedBuf<T> {
+    fn bad(self: &mut OwnedBuf<T>)
+        requires sizeof(T) > 0 && 2 * sizeof(T) as int <= isize::MAX as int
+        ensures block(self.ptr)[2] == old(block(self.ptr))[2]
+        panics if false
+    {
+        unsafe {
+            memcpy(self.ptr + 2, self.ptr, 2 * sizeof(T));
+        }
     }
 })",
         "cannot prove this 'ensures' clause",

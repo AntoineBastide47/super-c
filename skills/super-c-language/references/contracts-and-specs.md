@@ -24,24 +24,27 @@ several results,
   unbounded, propagate as `panics if` or omit clauses. Std containers keep full `view()`/`entries()`
   specs on core methods (`SliceMut`, `Vector`, `Deque`, `Map`, `Set`, `BTreeMap`, `BTreeSet`, and
   `BinaryHeap` sorts, heap operations, selection, and `partition_dedup` carry `seq_perm`/`seq_sorted`/
-  `seq_stable`/`seq_heap` contracts), length/capacity/iterator specs on `Hive` and `PackedEnums`, and
-  length-only specs on remaining complex methods (`retain`, predicate dedups).
+  `seq_stable`/`seq_heap` contracts), bit-level `words_view()`/`has()` contracts on `BitSet` and
+  `BitVec`, length/capacity/iterator specs on `Hive` and `PackedEnums`, bounds/rollback/panic-free
+  specs on `std::text::utf16` and `std::mem::volatile`, and length-only specs on remaining complex
+  methods (`retain`, predicate dedups).
 - **Prover model:** exact integers up to 512 bits (`u128`/`i128`/`UInt<N>`/`Int<N>`), bit-level
   SAT refutation for bitops/shifts/wrapping/rotates, IEEE-754 circuits for `f32`/`f64`/`Float<E,F>`
   (honoring `-fassociative-math`/`-freciprocal-math`/`-ffp-contract=fast`/`-fno-signed-zeros`/
   `-ffinite-math-only`; `to_int_unchecked` generates a proof obligation), struct fields, constant
   arrays/views, non-null pointer arithmetic, and congruence closure. Raw memory where the path shows
   the access inside: reads/writes through a slice's `ptr` and typed `memcpy`/`memmove` on `[]mut T`
-  slices update their elements, `ptr::read_unaligned`/`write_unaligned` are the bytes in target
-  order, a `[]mut`-lent array or `as_mut_slice` relinks its view after the call, `cell_free::<T>()`
-  splits generic walks into `UnsafeCell`-free and general cases, fresh `alloc`/`dealloc` calls
-  preserve caller `[]mut` slices, `[T; (N + 63) / 64]` has that length, and `ensures |r| r == None`
-  fixes the variant.
+  slices, `@owned` blocks, and inline arrays update their elements, `ptr::read_unaligned`/
+  `write_unaligned` are the bytes in target order, a `[]mut`-lent array or `as_mut_slice` relinks
+  its view after the call, `cell_free::<T>()` splits generic walks into `UnsafeCell`-free and general
+  cases, fresh `alloc`/`dealloc` calls preserve caller `[]mut` slices, `[T; (N + 63) / 64]` has that
+  length, and `ensures |r| r == None` fixes the variant.
 
 ## Ghost Code
 
 Ghost code (`spec fn`, `lemma`, clauses, `assert P by { B };`, lemma call statements `l(x)`,
-`v.l(x)`, `T::l(v, x)`, `ghost` statements) is proved and never emitted (even under `-fcontract-checks`).
+`v.l(x)`, `T::l(v, x)` including built-in and `Mask`/`Simd` type paths, `ghost` statements) is
+proved and never emitted (even under `-fcontract-checks`).
 
 - `int` and `nat` (`>= 0`) are arbitrary-precision ghost-only integers (`+ - * / %`, comparisons,
   truncating `/` and `%`; `nat < 0` is an overflow obligation).
