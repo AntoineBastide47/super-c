@@ -50,7 +50,6 @@ fn variant_sizes() {
 @test
 fn values_read_back_in_order() {
     let mut p = PackedEnums::<Shape>::new();
-    assert(p.is_empty(), "a new sequence is empty");
     p.push(Shape::Dot);
     p.push(Shape::Circle(2.0));
     p.push(Shape::Rect(0.0, 0.0, 3.0, 4.0));
@@ -123,8 +122,6 @@ fn owning_payloads_move_once() {
             }
         },
     );
-    assert_eq(p.len(), 0);
-    assert_eq(p.byte_len(), 0);
     assert_eq(texts, 33);
     let mut expect: u32 = 0;
     for i in 0..100 {
@@ -161,7 +158,6 @@ fn growth_keeps_every_value() {
     }
     assert(ok && k == 1000, "every value survives the growths");
     p.clear();
-    assert(p.is_empty(), "clear empties it");
     p.push(Shape::Dot);
     assert_eq(p.byte_len(), 1);
 }

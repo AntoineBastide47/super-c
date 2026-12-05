@@ -56,7 +56,8 @@ pub const fn packed_size<E>(e: &E) usize {
 extend<E, A: Allocator> PackedEnums<E, A> {
     /// An empty sequence on allocator `alloc`; no allocation until the first push.
     pub const fn new_in(alloc: A) PackedEnums<E, A>
-        ensures |r| r.len() == 0
+        ensures |r| r.len() == 0 && r.byte_len() == 0
+        panics if false
     {
         static_assert(type_info::<E>().kind == TypeTag::Enum, "a PackedEnums holds the values of an enum");
         return PackedEnums::<E, A> { ptr: null, used: 0, cap: 0, count: 0, alloc: alloc };
@@ -65,6 +66,7 @@ extend<E, A: Allocator> PackedEnums<E, A> {
     /// The number of values.
     pub const fn len(self: &PackedEnums<E, A>) usize
         ensures |r| r == self.count
+        panics if false
     {
         return self.count;
     }
@@ -72,12 +74,16 @@ extend<E, A: Allocator> PackedEnums<E, A> {
     /// True when it holds no value.
     pub const fn is_empty(self: &PackedEnums<E, A>) bool
         ensures |r| r == (self.count == 0)
+        panics if false
     {
         return self.count == 0;
     }
 
     /// The bytes the values take (`len() * sizeof(E)` in a `Vector<E>`).
-    pub const fn byte_len(self: &PackedEnums<E, A>) usize {
+    pub const fn byte_len(self: &PackedEnums<E, A>) usize
+        ensures |r| r == self.used
+        panics if false
+    {
         return self.used;
     }
 
@@ -102,50 +108,71 @@ extend<E, A: Allocator> PackedEnums<E, A> {
     }
 
     /// Calls `f` on each value in order, lent from an aligned copy.
-    pub fn for_each<F: fn(&E)>(self: &PackedEnums<E, A>, f: F) {
+    pub fn for_each<F: fn(&E)>(self: &PackedEnums<E, A>, f: F)
+        panics if true
+    {
         let mut off: usize = 0;
-        for _ in 0..self.count {
-            let (v, n) = unsafe self.read_at(off);
+        for _ in 0..self.count
+            invariant off <= self.used
+        {
+            let (v, n) = unsafe self.read_at_in(off, self.used);
             f(&v);
             // The copy owns nothing of its own: the stored bytes keep the value.
             forget(v);
-            off += n;
+            off += n.min(self.used - off);
         }
     }
 
     /// Moves each value in order into `f`, then holds no value; the block stays.
-    pub fn drain<F: fn(E)>(self: &mut PackedEnums<E, A>, f: F) {
+    pub fn drain<F: fn(E)>(self: &mut PackedEnums<E, A>, f: F)
+        ensures self.len() == 0 && self.byte_len() == 0
+        panics if true
+    {
         let mut off: usize = 0;
+        let used0 = self.used;
         let n0 = self.count;
+        self.used = 0;
         self.count = 0;
-        for _ in 0..n0 {
-            let (v, n) = unsafe self.read_at(off);
-            off += n;
+        for _ in 0..n0
+            invariant off <= used0 && used0 <= self.cap && self.used == 0 && self.count == 0
+        {
+            let (v, n) = unsafe self.read_at_in(off, used0);
+            off += n.min(used0 - off);
             f(v);
         }
-        self.used = 0;
     }
 
     /// Frees every value; the block stays.
-    pub fn clear(self: &mut PackedEnums<E, A>) {
+    pub fn clear(self: &mut PackedEnums<E, A>)
+        ensures self.len() == 0 && self.byte_len() == 0
+        panics if true
+    {
         let mut off: usize = 0;
+        let used0 = self.used;
         let n0 = self.count;
+        self.used = 0;
         self.count = 0;
-        for _ in 0..n0 {
+        for _ in 0..n0
+            invariant off <= used0 && used0 <= self.cap && self.used == 0 && self.count == 0
+        {
             // The copy owns the value: it is freed at the end of the iteration.
-            let (v, n) = unsafe self.read_at(off);
-            off += n;
+            let (v, n) = unsafe self.read_at_in(off, used0);
+            off += n.min(used0 - off);
             release(v);
         }
-        self.used = 0;
     }
 
-    // The value at byte `off`, a bitwise copy that owns what the bytes own, and the bytes it takes. Its
-    // variant's bytes all lie below `used`, so a copy of at most `used - off` bytes holds them.
-    unsafe fn read_at(self: &PackedEnums<E, A>, off: usize) (E, usize) {
+    // The value at byte `off` within `[0, end)`, a bitwise copy that owns what the bytes own, and the bytes
+    // it takes. Its variant's bytes all lie below `end`, so a copy of at most `end - off` bytes holds them.
+    unsafe fn read_at_in(self: &PackedEnums<E, A>, off: usize, end: usize) (E, usize)
+        requires off <= end && end <= self.cap
+        panics if false
+    {
         let mut v = unsafe zeroed::<E>();
-        let n = (self.used - off).min(sizeof(E));
-        unsafe memcpy((&mut v) as *mut E, self.ptr + off, n);
+        let n = (end - off).min(sizeof(E));
+        if n > 0 {
+            unsafe memcpy((&mut v) as *mut E, self.ptr + off, n);
+        }
         let k = packed_size(&v);
         return (v, k);
     }
@@ -176,37 +203,56 @@ extend<E, A: Allocator> PackedEnums<E, A> {
 
 extend<E, A: Allocator + Default> PackedEnums<E, A> {
     /// An empty sequence on the default allocator; no allocation until the first push.
-    pub const fn new() PackedEnums<E, A> {
+    pub const fn new() PackedEnums<E, A>
+        ensures |r| r.len() == 0 && r.byte_len() == 0
+        panics if false
+    {
         return PackedEnums::<E, A>::new_in(A::default());
     }
 }
 
 extend<E: Copy, A: Allocator> PackedEnums<E, A> {
     /// The values in order, copied out.
-    pub const fn iter(self: &PackedEnums<E, A>) PackedIter<E, A> {
+    pub const fn iter(self: &PackedEnums<E, A>) PackedIter<E, A>
+        ensures |r| r.rem == self.count && r.off == 0
+        panics if false
+    {
         return PackedIter::<E, A> { s: self, off: 0, rem: self.count };
     }
 }
 
 /// An iterator over the values of a `PackedEnums` of a `Copy` enum, in order; exact size.
-pub struct PackedIter<'a, E, A: Allocator> {
+pub struct PackedIter<'a, E, A: Allocator>
+    invariant self.off <= self.s.used
+{
     s: &'a PackedEnums<E, A>,
     off: usize, // the byte of the next value
     rem: usize, // the values left
 }
 
 extend<'a, E: Copy, A: Allocator> PackedIter<'a, E, A> as Iterator<E> {
-    pub fn next(self: &mut PackedIter<'a, E, A>) Option<E> {
+    pub fn next(self: &mut PackedIter<'a, E, A>) Option<E>
+        ensures |r| r.is_some() == old(self.rem) > 0
+        ensures self.rem == if old(self.rem) > 0 {
+            old(self.rem) - 1
+        } else {
+            0
+        }
+        panics if false
+    {
         if self.rem == 0 {
             return None;
         }
-        let (v, n) = unsafe self.s.read_at(self.off);
-        self.off += n;
+        let (v, n) = unsafe self.s.read_at_in(self.off, self.s.used);
+        self.off += n.min(self.s.used - self.off);
         self.rem -= 1;
         return Some(v);
     }
 
-    pub const fn size_hint(self: &PackedIter<'a, E, A>) (usize, Option<usize>) {
+    pub const fn size_hint(self: &PackedIter<'a, E, A>) (usize, Option<usize>)
+        ensures |r| r.0 == self.rem && r.1 == Some(self.rem)
+        panics if false
+    {
         return (self.rem, Option::<usize>::Some(self.rem));
     }
 }

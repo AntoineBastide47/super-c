@@ -12991,10 +12991,11 @@ extend<K: Ord, V, A: Allocator> BTreeMap<K, V, A> {
 
     /// Drops every entry and frees every node.
     pub const fn clear(self: &mut BTreeMap<K, V, A>)
-        ensures self.entries().len() == 0
+        ensures self.entries().len() == 0 && self.view().len() == 0
         panics if false
     {
         let _ = self.drain();
+        dict_len::<K, V>(self.m.gk);
     }
 
     /// The entry with the smallest key, or `None` when the map is empty.
@@ -17122,9 +17123,9 @@ extend<'a, K: Ord, V, A: Allocator> BTreeVacantEntry<'a, K, V, A> {
     }
 }
 
-// The zero-sized value every member of a set maps to.
+/// The zero-sized value every member of a set maps to.
 @derive(Clone, Eq, Hash)
-struct Member {}
+pub struct Member {}
 
 /// An ordered set of T through allocator A: a BTreeMap<T, Member, A> whose value takes no space.
 pub struct BTreeSet<T: Ord, A: Allocator = Global> {
@@ -17219,43 +17220,81 @@ fn check_node<K: Ord, V>(node: *mut Leaf<K, V>, h: usize, lo: *const K, hi: *con
 }
 
 extend<T: Ord, A: Allocator> BTreeSet<T, A> {
+    /// The set's members as a dict: each member mapped to the marker.
+    pub spec fn view(self: &BTreeSet<T, A>) Dict<T, Member> {
+        return self.m.view();
+    }
+
+    /// The entries in element order.
+    pub spec fn entries(self: &BTreeSet<T, A>) Seq<(T, Member)> {
+        return self.m.entries();
+    }
+
     /// An empty set backed by an explicit allocator value; no allocation until the first insert.
-    pub const fn new_in(alloc: A) BTreeSet<T, A> {
+    pub const fn new_in(alloc: A) BTreeSet<T, A>
+        ensures |r| r.entries().len() == 0 && r.view().len() == 0
+        panics if false
+    {
         return BTreeSet::<T, A> { m: BTreeMap::<T, Member, A>::new_in(alloc) };
     }
 
     /// Number of elements.
-    pub const fn len(self: &BTreeSet<T, A>) usize {
+    pub const fn len(self: &BTreeSet<T, A>) usize
+        ensures |r| r as int == self.view().len()
+        panics if false
+    {
         return self.m.len();
     }
 
     /// True when no element is stored.
-    pub const fn is_empty(self: &BTreeSet<T, A>) bool {
+    pub const fn is_empty(self: &BTreeSet<T, A>) bool
+        ensures |r| r == (self.view().len() == 0)
+        panics if false
+    {
         return self.m.is_empty();
     }
 
     /// Drops every element and frees every node.
-    pub const fn clear(self: &mut BTreeSet<T, A>) {
+    pub const fn clear(self: &mut BTreeSet<T, A>)
+        ensures self.entries().len() == 0 && self.view().len() == 0
+        panics if false
+    {
         self.m.clear();
     }
 
     /// Insert `value`; true when it was not a member. A duplicate is dropped and the stored element kept.
-    pub fn insert(self: &mut BTreeSet<T, A>, value: T) bool {
+    pub fn insert(self: &mut BTreeSet<T, A>, value: T) bool
+        ensures self.view() == old(self.view()).insert(value, Member {})
+        ensures |r| r == !old(self.view()).has(value)
+        ensures self.view().len() <= old(self.view()).len() + 1
+        panics if self.view().len() == usize::MAX as int
+    {
+        dict_len::<T, Member>(self.m.m.gk);
         return self.m.insert(value, Member {}).is_none();
     }
 
     /// Remove `value` and drop the stored element; true when it was a member.
-    pub fn remove(self: &mut BTreeSet<T, A>, value: &T) bool {
+    pub fn remove(self: &mut BTreeSet<T, A>, value: &T) bool
+        ensures self.view() == old(self.view()).remove(*value)
+        ensures |r| r == old(self.view()).has(*value)
+        panics if false
+    {
         return self.m.remove(value).is_some();
     }
 
     /// True when `value` is a member.
-    pub fn contains(self: &BTreeSet<T, A>, value: &T) bool {
+    pub fn contains(self: &BTreeSet<T, A>, value: &T) bool
+        ensures |r| r == self.view().has(*value)
+        panics if false
+    {
         return self.m.contains_key(value);
     }
 
     /// The smallest element, or `None` when empty.
-    pub fn first(self: &BTreeSet<T, A>) Option<&T> {
+    pub const fn first(self: &BTreeSet<T, A>) Option<&T>
+        ensures |r| r.is_some() == self.entries().len() > 0
+        panics if false
+    {
         if let Some((k, _)) = self.m.first_key_value() {
             return Some(k);
         }
@@ -17263,7 +17302,10 @@ extend<T: Ord, A: Allocator> BTreeSet<T, A> {
     }
 
     /// The largest element, or `None` when empty.
-    pub fn last(self: &BTreeSet<T, A>) Option<&T> {
+    pub const fn last(self: &BTreeSet<T, A>) Option<&T>
+        ensures |r| r.is_some() == self.entries().len() > 0
+        panics if false
+    {
         if let Some((k, _)) = self.m.last_key_value() {
             return Some(k);
         }
@@ -17271,16 +17313,30 @@ extend<T: Ord, A: Allocator> BTreeSet<T, A> {
     }
 
     /// Remove and return the smallest element, or `None` when empty.
-    pub fn pop_first(self: &mut BTreeSet<T, A>) Option<T> {
+    pub fn pop_first(self: &mut BTreeSet<T, A>) Option<T>
+        ensures |r| old(self.entries()).len() > 0 ==> r == Some(old(self.entries())[0].0) && self.entries() == old(self.entries()).skip(
+            1,
+        )
+        ensures |r| old(self.entries()).len() == 0 ==> r.is_none() && self.entries() == old(self.entries())
+        panics if false
+    {
         if let Some((k, _)) = self.m.pop_first() {
+            T::equiv_refl(&k);
             return Some(k);
         }
         return None;
     }
 
     /// Remove and return the largest element, or `None` when empty.
-    pub fn pop_last(self: &mut BTreeSet<T, A>) Option<T> {
+    pub fn pop_last(self: &mut BTreeSet<T, A>) Option<T>
+        ensures |r| old(self.entries()).len() > 0 ==> r == Some(old(self.entries())[old(self.entries()).len() - 1].0) && self.entries() == old(self.entries()).take(
+            old(self.entries()).len() - 1,
+        )
+        ensures |r| old(self.entries()).len() == 0 ==> r.is_none() && self.entries() == old(self.entries())
+        panics if false
+    {
         if let Some((k, _)) = self.m.pop_last() {
+            T::equiv_refl(&k);
             return Some(k);
         }
         return None;
@@ -17382,7 +17438,10 @@ extend<T: Ord, A: Allocator> BTreeSet<T, A> {
 
 extend<T: Ord, A: Allocator + Default> BTreeSet<T, A> {
     /// An empty set using the default allocator; no allocation until the first insert.
-    pub const fn new() BTreeSet<T, A> {
+    pub const fn new() BTreeSet<T, A>
+        ensures |r| r.entries().len() == 0 && r.view().len() == 0
+        panics if false
+    {
         return BTreeSet::<T, A>::new_in(A::default());
     }
 }

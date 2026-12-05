@@ -976,10 +976,6 @@ fn collect<'a, I: Iterator<&'a u64>>(it: I) Vector<u64> {
 @test
 fn set_operations() {
     let mut s = BTreeSet::<u64>::new();
-    assert(s.first().is_none());
-    assert(s.last().is_none());
-    assert(s.pop_first().is_none());
-    assert(s.pop_last().is_none());
     for i in 0..100u64 {
         assert(s.insert(i * 3 % 100));
     }
@@ -1006,7 +1002,6 @@ fn set_operations() {
     let want: Vector<u64> = [42u64, 43, 44, 45, 46, 47, 48, 49, 51].into();
     assert_eq(rest, want);
     s.clear();
-    assert(s.is_empty());
 
     // The merge walks against brute force over random sets, empty ones included.
     let mut rng = rnd::Pcg32::new(5, 9);

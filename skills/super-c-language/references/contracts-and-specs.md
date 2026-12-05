@@ -21,10 +21,11 @@ several results,
   ref, max call depth 48, 2^26 steps total) by CTFE over all inputs satisfying `requires`. Rejects
   target-dependent ops (NaN bits, non-exact libm, fast-math, pointer identity, `int` > 64-bit).
 - **Clause design:** state the exact precondition the body needs (never arbitrary constants); if
-  unbounded, propagate as `panics if` or omit clauses. Std containers keep full `view()` specs on
-  core methods (`SliceMut`, `Vector`, and `BinaryHeap` sorts, heap operations, selection, and
-  `partition_dedup` carry `seq_perm`/`seq_sorted`/`seq_stable`/`seq_heap` contracts) and length-only
-  specs on remaining complex methods (`retain`, predicate dedups).
+  unbounded, propagate as `panics if` or omit clauses. Std containers keep full `view()`/`entries()`
+  specs on core methods (`SliceMut`, `Vector`, `Deque`, `Map`, `Set`, `BTreeMap`, `BTreeSet`, and
+  `BinaryHeap` sorts, heap operations, selection, and `partition_dedup` carry `seq_perm`/`seq_sorted`/
+  `seq_stable`/`seq_heap` contracts), length/capacity/iterator specs on `Hive` and `PackedEnums`, and
+  length-only specs on remaining complex methods (`retain`, predicate dedups).
 - **Prover model:** exact integers up to 512 bits (`u128`/`i128`/`UInt<N>`/`Int<N>`), bit-level
   SAT refutation for bitops/shifts/wrapping/rotates, IEEE-754 circuits for `f32`/`f64`/`Float<E,F>`
   (honoring `-fassociative-math`/`-freciprocal-math`/`-ffp-contract=fast`/`-fno-signed-zeros`/
@@ -77,7 +78,10 @@ Valid only in ghost code (error 551):
 ## Struct Invariants and `@owned` Blocks
 
 - `invariant E` clauses sit between a struct header and `{ ... }`, reading only private
-  non-`UnsafeCell` fields. Compiled as spec method `invariant(self: &S) bool`.
+  non-`UnsafeCell` fields. Compiled as spec method `invariant(self: &S) bool`. A struct without its
+  own `invariant` in the same file as an invariant-bearing field inherits the conjunction of those
+  fields' invariants; an autoref `&mut` call to a sole invariant-bearing field relies on the callee's
+  unwind checks.
 - Assumed outside the defining file and on entry/call results inside it; proved at returns, calls,
   drops, panic points, cancellation safepoints, and pointer writes (except `Free::free`).
 - `std::spec::seq::block(p)` models the allocation behind an `@owned` raw-pointer field `p` as a

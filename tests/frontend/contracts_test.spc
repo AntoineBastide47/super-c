@@ -499,6 +499,16 @@ fn main() i32 {
         "cannot prove the invariant of 'C' at this return",
     );
     b.add(
+        "a wrapper struct that breaks a field's invariant",
+        "struct C\n    invariant self.n <= self.max\n{\n    n: u32,\n    max: u32,\n}\nstruct W {\n    c: C,\n}\nextend W {\n    fn bad(self: &mut W) {\n        self.c.n = self.c.max + 1;\n    }\n}\nfn main() i32 { return 0; }\n",
+        "cannot prove the invariant of 'W' at this return",
+    );
+    b.add(
+        "a wrapper struct's field invariant is not vacuous",
+        "struct C\n    invariant self.n <= self.max\n{\n    n: u32,\n    max: u32,\n}\nstruct W {\n    c: C,\n}\nextend W {\n    fn bad(self: &mut W) ensures 1 == 2 {\n        self.c.n = 0;\n    }\n}\nfn main() i32 { return 0; }\n",
+        "cannot prove this 'ensures' clause",
+    );
+    b.add(
         "a call that receives a value whose invariant is broken",
         "struct C\n    invariant self.n <= self.max\n{\n    n: u32,\n    max: u32,\n}\nfn look(c: &C) {}\nfn f(c: &mut C) {\n    c.n = c.max + 1;\n    look(c);\n    c.n = 0;\n}\nfn main() i32 { return 0; }\n",
         "cannot prove the invariant of 'C' at this call",
@@ -5863,6 +5873,56 @@ fn main() i32 {
     let v = unsafe d.p[0];
     d.release();
     return (c.get() + v) as i32 - 7;
+}
+)",
+        0,
+    );
+    b.add(
+        "a wrapper struct inherits a field's invariant across construction, reads, and autoref calls",
+        M"(struct Tag {}
+struct Inner<K, V>
+    invariant self.x >= 0
+{
+    x: i32,
+    k: *mut K,
+    v: *mut V,
+}
+extend<K, V> Inner<K, V> {
+    const fn new() Inner<K, V> {
+        return Inner::<K, V> { x: 0, k: null, v: null };
+    }
+    fn bump(self: &mut Inner<K, V>)
+        requires self.x < 100
+        ensures self.x == old(self.x) + 1
+        panics if true
+    {
+        self.x += 1;
+    }
+}
+struct Wrap<T> {
+    m: Inner<T, Tag>,
+}
+extend<T> Wrap<T> {
+    const fn new() Wrap<T> {
+        return Wrap::<T> { m: Inner::<T, Tag>::new() };
+    }
+    const fn get(self: &Wrap<T>) i32
+        ensures |r| r >= 0
+    {
+        return self.m.x;
+    }
+    fn bump(self: &mut Wrap<T>)
+        requires self.m.x < 100
+        ensures self.m.x == old(self.m.x) + 1
+        panics if true
+    {
+        self.m.bump();
+    }
+}
+fn main() i32 {
+    let mut w = Wrap::<u32>::new();
+    w.bump();
+    return w.get() - 1;
 }
 )",
         0,

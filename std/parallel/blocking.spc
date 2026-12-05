@@ -1042,12 +1042,11 @@ pub unsafe fn run_blocking(run: fn(*mut void) void, env: *mut void) {
         run(env);
         return;
     }
-    let mut rec = Raw {
-        job: Job { next: null, run: run_raw, co: null, token: 0, done: 0, t: null, unit: null },
-        run: run,
-        env: env,
-    };
-    let rp = (&mut rec) as *mut Raw;
+    let mut fr = Frame::<Raw> { none: 0 };
+    let rp = ((&mut fr) as *mut Frame<Raw>) as *mut Raw;
+    unsafe (*rp).job = Job { next: null, run: run_raw, co: null, token: 0, done: 0, t: null, unit: null };
+    unsafe (*rp).run = run;
+    unsafe (*rp).env = env;
     let co = runtime::current();
     if co == null {
         let _ = unsafe atomic::add_usize(&mut unsafe G_EXT, 1, 4);

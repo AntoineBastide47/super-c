@@ -3673,7 +3673,11 @@ extend<const B: usize> Prover<B> {
         let mut binds = Vector::<u64>::new();
         let d = self.inv_method(m, ty, &mut binds);
         if d.node == NODE_NONE && v != NONE {
-            return self.enum_inv(m, ty, v, state);
+            let ef = self.enum_inv(m, ty, v, state);
+            if ef != NONE {
+                return ef;
+            }
+            return self.struct_fields_inv(m, ty, v, state);
         }
         if d.node == NODE_NONE || v == NONE {
             return NONE;
@@ -4662,7 +4666,9 @@ extend<const B: usize> Prover<B> {
             }
             q += 3;
         }
-        return false;
+        let mut fs = Vector::<u64>::new();
+        self.struct_field_invs(m, ty, &mut fs);
+        return fs.len() != 0;
     }
 
     // Whether struct type `ty` (module `m`) has an invariant this file proves.
@@ -4711,6 +4717,9 @@ extend<const B: usize> Prover<B> {
         }
         let mut es = Vector::<u64>::new();
         self.enum_invs(m, ty, &mut es);
+        if es.len() == 0 {
+            return NONE;
+        }
         // A variant literal: its variant's alone. Another value: the tag is one of the variants'.
         let vx0 = self.tm.at(v);
         let lit = vx0.op == T_AGG && !vx0.k.is_zero();
@@ -4781,6 +4790,72 @@ extend<const B: usize> Prover<B> {
         }
         let arg = self.tm.unary(T_REF, x, W_OTHER, false);
         return self.inv_term(d, binds, arg, x, state);
+    }
+
+    // Fields of struct `ty` (module `m`, without an invariant of its own) whose types have an invariant
+    // this file proves: pairs (field_index, field_module << 32 | field_type).
+    fn struct_field_invs(self: &Self, m: ModuleId, ty: TypeId, out: &mut Vector<u64>) {
+        if ty == TYPE_NONE || self.struct_inv_here(m, ty) {
+            return;
+        }
+        let (rm, rt) = self.resolve(m, ty);
+        let y = *self.ast_of(rm).type_at(rt);
+        if y.kind != TypeKind::TYPE_STRUCT && y.kind != TypeKind::TYPE_INSTANCE {
+            return;
+        }
+        let (dm, dn) = self.decl_of(rm, rt);
+        if dn == NODE_NONE || !self.pkg().modules.at(dm as usize).has_ast || self.ast_of(dm).at_const(dn).kind != NodeKind::NODE_STRUCT {
+            return;
+        }
+        let da = self.ast_of(dm);
+        let ms = da.ext(dn).aggregate.members;
+        let mut fidx: u64 = 0;
+        for j in 0..ms.len {
+            let fid = unsafe da.list(ms)[j as usize];
+            let mn = da.at_const(fid);
+            if mn.kind != NodeKind::NODE_FIELD {
+                continue;
+            }
+            let ft = da.member_ty(fid);
+            let (pm, ptt) = self.arg_of(rm, rt, dm, ft);
+            if self.struct_inv_here(pm, ptt) {
+                out.push(fidx);
+                out.push(pm as u64 << 32 | ptt as u64);
+            }
+            fidx += 1;
+        }
+    }
+
+    // The invariant of struct value `v` of type `ty` (module `m`, `struct_field_invs`): the conjunction
+    // of the invariants of its fields whose types have an invariant this file proves.
+    fn struct_fields_inv(self: &mut Self, m: ModuleId, ty: TypeId, v: u32, state: &Vector<u32>) u32 {
+        let mut fs = Vector::<u64>::new();
+        self.struct_field_invs(m, ty, &mut fs);
+        if fs.len() == 0 {
+            return NONE;
+        }
+        let mut f = self.tm.boolean(true);
+        let mut any = false;
+        let mut q: usize = 0;
+        while q < fs.len() {
+            let fidx = fs[q];
+            let (pm, pt) = ((fs[q + 1] >> 32) as ModuleId, (fs[q + 1] & 0xFFFFFFFFu64) as TypeId);
+            q += 2;
+            let key = self.tm.int(wide::<B>(fidx as i64), 64, false);
+            let (w, sg) = self.ty_of(pm, pt);
+            let x0 = self.sel(v, key, w, sg);
+            let x = if w == W_OTHER {
+                self.eta(pm, pt, x0, 0)
+            } else {
+                x0
+            };
+            let fi = self.payload_inv(m, ty, pm, pt, x, state);
+            if fi != NONE {
+                f = self.tm.and(f, fi);
+                any = true;
+            }
+        }
+        return pick(any, f, NONE);
     }
 
     // The variants of enum type `ty` (module `m`): per variant its index, its tag (`lay::variant_tag`) and,
@@ -5251,6 +5326,46 @@ extend<const B: usize> Prover<B> {
 
     // Before call `t` of body `b`: the callee assumes the invariant of each value it receives, and a panic
     // in it unwinds past the body's values (`inv_unwind`).
+    // If autoref place `p` is the sole invariant-bearing field of a wrapper struct local/slot
+    // (`struct_field_invs`), returns that local/slot: the callee receives the whole field `&mut`,
+    // so its own unwind checks preserve the wrapper's entire invariant.
+    fn wrapper_field_target(self: &Self, b: &ir::CoreBody, p: &ir::Place) u32 {
+        let mut tg = NONE;
+        let mut fi: u32 = 0;
+        if p.proj_len == 1 {
+            if self.slot_of[p.base as usize] != NONE {
+                return NONE;
+            }
+            tg = p.base;
+            fi = p.proj_start;
+        } else if p.proj_len == 2 {
+            let sl = self.slot_of[p.base as usize];
+            if sl == NONE || b.projections.at(p.proj_start as usize).kind != ir::PJ_DEREF {
+                return NONE;
+            }
+            tg = sl;
+            fi = p.proj_start + 1;
+        } else {
+            return NONE;
+        }
+        let fj = *b.projections.at(fi as usize);
+        if fj.kind != ir::PJ_FIELD || fj.data == ir::PJ_UNION_FIELD {
+            return NONE;
+        }
+        let tty = self.loc_ty(b, tg as usize);
+        let mut fs = Vector::<u64>::new();
+        self.struct_field_invs(b.module, tty, &mut fs);
+        if fs.len() != 2 {
+            return NONE;
+        }
+        let fidx = if fj.data == ir::IR_NONE {
+            self.field_index(b.module, tty, fj.sub)
+        } else {
+            fj.data as i64
+        };
+        return pick(fidx >= 0 && fidx as u64 == fs[0], tg, NONE);
+    }
+
     fn inv_call(self: &mut Self, b: &ir::CoreBody, path: &mut Path, t: &ir::Terminator) {
         if self.ghost_fn || self.is_ghost(t.callee) || self.exits(t.callee) {
             return;
@@ -5349,7 +5464,7 @@ extend<const B: usize> Prover<B> {
                         let sl = self.slot_of[p.base as usize];
                         pick(sl != NONE, sl, p.base)
                     } else {
-                        NONE
+                        self.wrapper_field_target(b, &p)
                     }
                 } else if self.ast_of(b.module).type_at(op.ty).kind == TypeKind::TYPE_REFERENCE {
                     let x = self.operand(b, b.module, &mut path.state, oid, false);
@@ -18998,6 +19113,15 @@ extend<const B: usize> Prover<B> {
                     return true;
                 }
                 q += 3;
+            }
+            let mut fs = Vector::<u64>::new();
+            self.struct_field_invs(m, ty, &mut fs);
+            let mut k: usize = 1;
+            while k < fs.len() {
+                if self.inv_owns((fs[k] >> 32) as ModuleId, (fs[k] & 0xFFFFFFFFu64) as TypeId) {
+                    return true;
+                }
+                k += 2;
             }
             return false;
         }
