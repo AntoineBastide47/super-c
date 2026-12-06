@@ -21,6 +21,145 @@ pub struct str<'a> {
     len: usize, // number of bytes
 }
 
+/// Length (1..=4) of the well-formed RFC 3629 UTF-8 sequence starting at `b[i]`, or 0 if ill-formed.
+pub spec fn utf8_seq_len(b: Seq<u8>, i: int) int
+    requires 0 <= i && i < b.len()
+{
+    return if b[i] < 0x80 {
+        1
+    } else if (b[i] & 0xE0) == 0xC0 {
+        if i + 2 <= b.len() && (b[i + 1] & 0xC0) == 0x80 {
+            let cp = (b[i] & 0x1F) as u32 << 6 | (b[i + 1] & 0x3F) as u32;
+            if cp >= 0x80 {
+                2
+            } else {
+                0
+            }
+        } else {
+            0
+        }
+    } else if (b[i] & 0xF0) == 0xE0 {
+        if i + 3 <= b.len() && (b[i + 1] & 0xC0) == 0x80 && (b[i + 2] & 0xC0) == 0x80 {
+            let cp = (b[i] & 0x0F) as u32 << 12 | (b[i + 1] & 0x3F) as u32 << 6 | (b[i + 2] & 0x3F) as u32;
+            if cp >= 0x800 && (cp < 0xD800 || cp > 0xDFFF) {
+                3
+            } else {
+                0
+            }
+        } else {
+            0
+        }
+    } else if (b[i] & 0xF8) == 0xF0 {
+        if i + 4 <= b.len() && (b[i + 1] & 0xC0) == 0x80 && (b[i + 2] & 0xC0) == 0x80 && (b[i + 3] & 0xC0) == 0x80 {
+            let cp = (b[i] & 0x07) as u32 << 18 | (b[i + 1] & 0x3F) as u32 << 12 | (b[i + 2] & 0x3F) as u32 << 6 | (b[i + 3] & 0x3F) as u32;
+            if cp >= 0x10000 && cp <= 0x10FFFF {
+                4
+            } else {
+                0
+            }
+        } else {
+            0
+        }
+    } else {
+        0
+    };
+}
+
+/// True when the suffix `b[i..]` is a sequence of well-formed RFC 3629 UTF-8 scalar encodings.
+pub spec fn utf8_valid_from(b: Seq<u8>, i: int) bool
+    requires 0 <= i && i <= b.len()
+    decreases b.len() - i
+{
+    return if i == b.len() {
+        true
+    } else {
+        let step = utf8_seq_len(b, i);
+        step > 0 && i + step <= b.len() && utf8_valid_from(b, i + step)
+    };
+}
+
+lemma utf8_step_bad(b: Seq<u8>, i: int)
+    requires 0 <= i && i < b.len()
+    requires b[i] >= 0x80 && !(b[i] >= 0xC2 && b[i] <= 0xDF) && !(b[i] >= 0xE0 && b[i] <= 0xEF) && !(b[i] >= 0xF0 && b[i] <= 0xF4)
+    ensures utf8_seq_len(b, i) == 0
+{
+    let b0 = b[i];
+    if (b0 & 0xE0) == 0xC0 {
+        if i + 2 <= b.len() && (b[i + 1] & 0xC0) == 0x80 {
+            let b1 = b[i + 1];
+            assert ((b0 & 0x1F) as u32 << 6 | (b1 & 0x3F) as u32) < 0x80 by {};
+        }
+    } else if (b0 & 0xF0) == 0xE0 {
+        assert false by {};
+    } else if (b0 & 0xF8) == 0xF0 {
+        if i + 4 <= b.len() && (b[i + 1] & 0xC0) == 0x80 && (b[i + 2] & 0xC0) == 0x80 && (b[i + 3] & 0xC0) == 0x80 {
+            let b1 = b[i + 1];
+            let b2 = b[i + 2];
+            let b3 = b[i + 3];
+            assert ((b0 & 0x07) as u32 << 18 | (b1 & 0x3F) as u32 << 12 | (b2 & 0x3F) as u32 << 6 | (b3 & 0x3F) as u32) > 0x10FFFF by {};
+        }
+    }
+}
+
+lemma utf8_step_short(b: Seq<u8>, i: int, n: int)
+    requires 0 <= i && i < b.len() && i + n > b.len()
+    requires n == 2 && b[i] >= 0xC2 && b[i] <= 0xDF || n == 3 && b[i] >= 0xE0 && b[i] <= 0xEF || n == 4 && b[i] >= 0xF0 && b[i] <= 0xF4
+    ensures utf8_seq_len(b, i) == 0
+{
+    let b0 = b[i];
+    if n == 2 {
+        assert (b0 & 0xE0) == 0xC0 by {};
+    } else if n == 3 {
+        assert (b0 & 0xF0) == 0xE0 && (b0 & 0xE0) != 0xC0 by {};
+    } else {
+        assert (b0 & 0xF8) == 0xF0 && (b0 & 0xF0) != 0xE0 && (b0 & 0xE0) != 0xC0 by {};
+    }
+}
+
+lemma utf8_step_2(b0: u8, b1: u8)
+    requires b0 >= 0xC2 && b0 <= 0xDF
+    ensures (b0 & 0xE0) == 0xC0
+    ensures (b1 >= 0x80 && b1 <= 0xBF) == ((b1 & 0xC0) == 0x80 && ((b0 & 0x1F) as u32 << 6 | (b1 & 0x3F) as u32) >= 0x80)
+{}
+
+lemma utf8_step_3(b0: u8, b1: u8, b2: u8, lo: u8, hi: u8)
+    requires b0 >= 0xE0 && b0 <= 0xEF
+    requires lo == if b0 == 0xE0 {
+        0xA0u8
+    } else {
+        0x80u8
+    }
+    requires hi == if b0 == 0xED {
+        0x9Fu8
+    } else {
+        0xBFu8
+    }
+    ensures (b0 & 0xF0) == 0xE0 && (b0 & 0xE0) != 0xC0
+    ensures (b1 >= lo && b1 <= hi && (b2 & 0xC0) == 0x80) == ((b1 & 0xC0) == 0x80 && (b2 & 0xC0) == 0x80 && {
+        let cp = (b0 & 0x0F) as u32 << 12 | (b1 & 0x3F) as u32 << 6 | (b2 & 0x3F) as u32;
+        cp >= 0x800 && (cp < 0xD800 || cp > 0xDFFF)
+    })
+{}
+
+lemma utf8_step_4(b0: u8, b1: u8, b2: u8, b3: u8, lo: u8, hi: u8)
+    requires b0 >= 0xF0 && b0 <= 0xF4
+    requires lo == if b0 == 0xF0 {
+        0x90u8
+    } else {
+        0x80u8
+    }
+    requires hi == if b0 == 0xF4 {
+        0x8Fu8
+    } else {
+        0xBFu8
+    }
+    ensures (b0 & 0xF8) == 0xF0 && (b0 & 0xF0) != 0xE0 && (b0 & 0xE0) != 0xC0
+    ensures (b1 >= lo && b1 <= hi && (b2 & 0xC0) == 0x80 && (b3 & 0xC0) == 0x80) == ((b1 & 0xC0) == 0x80 && (b2 & 0xC0) == 0x80 && (b3 & 0xC0) == 0x80 && {
+        let cp = (b0 & 0x07) as u32 << 18 | (b1 & 0x3F) as u32 << 12 | (b2 & 0x3F) as u32 << 6 | (b3 & 0x3F) as u32;
+        cp >= 0x10000 && cp <= 0x10FFFF
+    })
+{}
+
 extend str {
     /// Construct a view over `len` bytes at `ptr`. The building block for the rest of std and for callers
     /// bridging from a raw C buffer: the fields are private, so this is the only way to make a `str`.
@@ -198,11 +337,22 @@ extend str {
 
     /// True if the bytes are well-formed UTF-8 (Unicode Table 3-7): no overlong encoding, no
     /// surrogate scalar (U+D800..U+DFFF), no scalar above U+10FFFF, and no truncated sequence.
-    pub const fn is_valid_utf8(self: &str) bool {
+    pub const fn is_valid_utf8(self: &str) bool
+        ensures |r| r == utf8_valid_from(self.view(), 0)
+        panics if false
+        decreases 0
+    {
+        let bytes = unsafe Slice::<u8> { ptr: self.ptr, len: self.len };
+        assert bytes.view() == self.view() by {};
         let mut i: usize = 0;
-        while i < self.len {
-            let b = unsafe self.ptr[i];
+        while i < bytes.len
+            invariant i <= bytes.len
+            invariant utf8_valid_from(bytes.view(), 0) == utf8_valid_from(bytes.view(), i as int)
+            decreases bytes.len - i
+        {
+            let b = bytes[i];
             if b < 0x80 {
+                assert utf8_seq_len(bytes.view(), i as int) == 1 by {};
                 i += 1;
                 continue;
             }
@@ -229,19 +379,38 @@ extend str {
                 }
             } else {
                 // A continuation byte as a leader, C0/C1 (always overlong), or F5..FF.
+                utf8_step_bad(bytes.view(), i as int);
                 return false;
             }
-            if n > self.len - i {
+            if n > bytes.len - i {
+                utf8_step_short(bytes.view(), i as int, n as int);
                 return false;
             }
-            let b1 = unsafe self.ptr[i + 1];
-            if b1 < lo || b1 > hi {
-                return false;
-            }
-            for k in 2..n {
-                if (unsafe self.ptr[i + k] & 0xC0) != 0x80 {
+            let b1 = bytes[i + 1];
+            if n == 2 {
+                utf8_step_2(b, b1);
+                if b1 < lo || b1 > hi {
+                    assert utf8_seq_len(bytes.view(), i as int) == 0 by {};
                     return false;
                 }
+                assert utf8_seq_len(bytes.view(), i as int) == 2 by {};
+            } else if n == 3 {
+                let b2 = bytes[i + 2];
+                utf8_step_3(b, b1, b2, lo, hi);
+                if b1 < lo || b1 > hi || (b2 & 0xC0) != 0x80 {
+                    assert utf8_seq_len(bytes.view(), i as int) == 0 by {};
+                    return false;
+                }
+                assert utf8_seq_len(bytes.view(), i as int) == 3 by {};
+            } else {
+                let b2 = bytes[i + 2];
+                let b3 = bytes[i + 3];
+                utf8_step_4(b, b1, b2, b3, lo, hi);
+                if b1 < lo || b1 > hi || (b2 & 0xC0) != 0x80 || (b3 & 0xC0) != 0x80 {
+                    assert utf8_seq_len(bytes.view(), i as int) == 0 by {};
+                    return false;
+                }
+                assert utf8_seq_len(bytes.view(), i as int) == 4 by {};
             }
             i += n;
         }

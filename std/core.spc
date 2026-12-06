@@ -191,6 +191,148 @@ const fn ilog_u64(x: u64, b: u64) u32 {
     return n;
 }
 
+spec fn isqrt_search(x: int, lo: int, hi: int) int
+    requires 0 <= lo && lo < hi
+    requires lo * lo <= x && x < hi * hi
+    ensures |r| lo <= r && r < hi && r * r <= x && x < (r + 1) * (r + 1)
+    decreases hi - lo
+{
+    if hi - lo == 1 {
+        assert lo + 1 == hi by {};
+        assert (lo + 1) * (lo + 1) == hi * hi by {};
+        return lo;
+    }
+    let mid = lo + (hi - lo) / 2;
+    if mid * mid <= x {
+        return isqrt_search(x, mid, hi);
+    }
+    return isqrt_search(x, lo, mid);
+}
+
+lemma isqrt_lt_bound(r: int, x: int, hi: int)
+    requires 0 <= r && 0 <= hi && r * r <= x && x < hi * hi
+    ensures r < hi
+{
+    if r >= hi {
+        assert r * r - hi * hi == (r - hi) * (r + hi) by {};
+    }
+}
+
+lemma itof_mul_exact_u64(a: u64, b: u64)
+    requires a < 4294967296 && b < 4294967296
+    ensures a as f64 * b as f64 == (a * b) as f64
+{}
+
+lemma itof_add_exact_u64(a: u64, b: u64)
+    requires a < 4294967296 && b < 4294967296
+    ensures a as f64 + b as f64 == (a + b) as f64
+{}
+
+lemma u64_sq_exact(r: u64)
+    requires r <= 4294967295
+    ensures (r * r) as int == r as int * r as int
+{}
+
+lemma ftoi_bracket_le_u64(y: f64, s: u64)
+    requires s <= 4294967295
+    requires s as f64 <= y && y <= (s + 1) as f64
+    ensures s <= unsafe y.to_int_unchecked::<u64>() && unsafe y.to_int_unchecked::<u64>() <= s + 1
+{}
+
+lemma ftoi_bracket_u32(y: f64, s: u64)
+    requires s <= 65535
+    requires s as f64 <= y && y < (s + 1) as f64
+    ensures unsafe y.to_int_unchecked::<u32>() == s as u32
+{}
+
+lemma f64_add_one_gt_next(a: f64)
+    requires 1.0 <= a && a <= 4294967295.0
+    ensures a.to_bits() + 1 < (a + 1.0).to_bits()
+{}
+
+lemma f64_le_bits(a: f64, b: f64)
+    requires a > 0.0 && a <= b && !b.is_nan()
+    ensures a.to_bits() <= b.to_bits()
+{}
+
+lemma u64_sqrt_bounds(x: u64, su: u64)
+    requires su <= 4294967295
+    requires su as int * su as int <= x as int && x as int < (su as int + 1) * (su as int + 1)
+    ensures su as f64 <= (x as f64).sqrt() && (x as f64).sqrt() <= (su + 1) as f64
+{
+    let y = (x as f64).sqrt();
+    let lo: u64 = su * su;
+    assert lo as int == su as int * su as int by {};
+    assert lo <= x by {};
+    itof_mul_exact_u64(su, su);
+    assert su as f64 * su as f64 <= x as f64 by {};
+    assert su >= 1 ==> (su as f64 * su as f64).is_normal() by {};
+    assert su as f64 <= y by {};
+    if su < 4294967295 {
+        let su1: u64 = su + 1;
+        let hi: u64 = su1 * su1;
+        assert hi as int == (su as int + 1) * (su as int + 1) by {};
+        assert x <= hi by {};
+        itof_mul_exact_u64(su1, su1);
+        assert (su1 as f64 * su1 as f64).is_normal() by {};
+        assert y <= su1 as f64 by {};
+    } else {
+        assert x as f64 <= 18446744073709551616.0 by {};
+        assert 4294967296.0 * 4294967296.0 == 18446744073709551616.0 by {};
+        assert y <= 4294967296.0 by {};
+        assert (su + 1) as f64 == 4294967296.0 by {};
+    }
+}
+
+lemma u64_isqrt_exact(x: u64, su: u64, r: u64)
+    requires su <= 4294967295 && su <= r && r <= su + 1
+    requires su as int * su as int <= x as int && x as int < (su as int + 1) * (su as int + 1)
+    requires r <= 4294967295 && r * r <= x
+    ensures r == su
+{
+    if r != su {
+        assert r == su + 1 by {};
+        u64_sq_exact(r);
+        assert r as int == su as int + 1 by {};
+        assert (r * r) as int == (su as int + 1) * (su as int + 1) by {};
+    }
+}
+
+lemma u32_sqrt_bounds(x: u32, su: u64)
+    requires su <= 65535
+    requires su as int * su as int <= x as int && x as int < (su as int + 1) * (su as int + 1)
+    ensures su as f64 <= (x as f64).sqrt() && (x as f64).sqrt() < (su + 1) as f64
+{
+    if x == 0 {
+        if su >= 1 {
+            assert (su as int - 1) * (su as int + 1) == su as int * su as int - 1 by {};
+            assert (su as int - 1) * (su as int + 1) >= 0 by {};
+        }
+        assert su == 0 && x as f64 == 0.0 && (x as f64).sqrt() == 0.0 by {};
+    } else {
+        u64_sqrt_bounds(x, su);
+        let y = (x as f64).sqrt();
+        let q = y * y;
+        let su1: u64 = su + 1;
+        let hi: u64 = su1 * su1;
+        assert hi as int == (su as int + 1) * (su as int + 1) by {};
+        assert x as u64 + 1 <= hi by {};
+        assert 1.0 <= x as f64 && x as f64 <= 4294967295.0 by {};
+        assert (x as f64).is_normal() && x as f64 > 0.0 by {};
+        f64_add_one_gt_next(x as f64);
+        itof_add_exact_u64(x, 1);
+        assert (x as f64).to_bits() + 1 < ((x as u64 + 1) as f64).to_bits() by {};
+        assert q.to_bits() <= (x as f64).to_bits() + 1 by {};
+        itof_mul_exact_u64(su1, su1);
+        if y >= su1 as f64 {
+            assert q >= su1 as f64 * su1 as f64 by {};
+            assert q >= hi as f64 by {};
+            f64_le_bits(hi as f64, q);
+            f64_le_bits((x as u64 + 1) as f64, hi as f64);
+        }
+    }
+}
+
 extend i8 as Eq {
     pub const fn eq(self: &i8, other: &i8) bool {
         return *self == *other;
@@ -1187,11 +1329,16 @@ extend i8 {
         return acc * base;
     }
     /// The floor of the square root. Panics when `self` is negative.
-    pub const fn isqrt(self: i8) i8 {
+    pub const fn isqrt(self: i8) i8
+        panics if self < 0
+        ensures |r| r >= 0 && r as int * r as int <= self as int && (r as int + 1) * (r as int + 1) > self as int
+    {
         if self < 0 {
             panic("argument of integer square root cannot be negative");
         }
-        return (self as u8).isqrt() as i8;
+        let r = (self as u8).isqrt();
+        isqrt_lt_bound(r as int, self as int, 128);
+        return r as i8;
     }
     /// The floor of log2(self). Panics when `self` is not positive.
     pub const fn ilog2(self: i8) u32 {
@@ -1383,11 +1530,19 @@ extend i8 {
         return Some(r);
     }
     /// The floor of the square root, or None when `self` is negative.
-    pub const fn checked_isqrt(self: i8) Option<i8> {
+    pub const fn checked_isqrt(self: i8) Option<i8>
+        panics if false
+        ensures |r| switch r {
+            None => self < 0,
+            Some(v) => self >= 0 && v >= 0 && v as int * v as int <= self as int && (v as int + 1) * (v as int + 1) > self as int,
+        }
+    {
         if self < 0 {
             return None;
         }
-        return Some((self as u8).isqrt() as i8);
+        let r = (self as u8).isqrt();
+        isqrt_lt_bound(r as int, self as int, 128);
+        return Some(r as i8);
     }
     /// The floor of log2(self), or None when `self` is not positive.
     pub const fn checked_ilog2(self: i8) Option<u32> {
@@ -1745,11 +1900,16 @@ extend i16 {
         return acc * base;
     }
     /// The floor of the square root. Panics when `self` is negative.
-    pub const fn isqrt(self: i16) i16 {
+    pub const fn isqrt(self: i16) i16
+        panics if self < 0
+        ensures |r| r >= 0 && r as int * r as int <= self as int && (r as int + 1) * (r as int + 1) > self as int
+    {
         if self < 0 {
             panic("argument of integer square root cannot be negative");
         }
-        return (self as u16).isqrt() as i16;
+        let r = (self as u16).isqrt();
+        isqrt_lt_bound(r as int, self as int, 32768);
+        return r as i16;
     }
     /// The floor of log2(self). Panics when `self` is not positive.
     pub const fn ilog2(self: i16) u32 {
@@ -1941,11 +2101,19 @@ extend i16 {
         return Some(r);
     }
     /// The floor of the square root, or None when `self` is negative.
-    pub const fn checked_isqrt(self: i16) Option<i16> {
+    pub const fn checked_isqrt(self: i16) Option<i16>
+        panics if false
+        ensures |r| switch r {
+            None => self < 0,
+            Some(v) => self >= 0 && v >= 0 && v as int * v as int <= self as int && (v as int + 1) * (v as int + 1) > self as int,
+        }
+    {
         if self < 0 {
             return None;
         }
-        return Some((self as u16).isqrt() as i16);
+        let r = (self as u16).isqrt();
+        isqrt_lt_bound(r as int, self as int, 32768);
+        return Some(r as i16);
     }
     /// The floor of log2(self), or None when `self` is not positive.
     pub const fn checked_ilog2(self: i16) Option<u32> {
@@ -2303,11 +2471,16 @@ extend i32 {
         return acc * base;
     }
     /// The floor of the square root. Panics when `self` is negative.
-    pub const fn isqrt(self: i32) i32 {
+    pub const fn isqrt(self: i32) i32
+        panics if self < 0
+        ensures |r| r >= 0 && r as int * r as int <= self as int && (r as int + 1) * (r as int + 1) > self as int
+    {
         if self < 0 {
             panic("argument of integer square root cannot be negative");
         }
-        return (self as u32).isqrt() as i32;
+        let r = (self as u32).isqrt();
+        isqrt_lt_bound(r as int, self as int, 65536);
+        return r as i32;
     }
     /// The floor of log2(self). Panics when `self` is not positive.
     pub const fn ilog2(self: i32) u32 {
@@ -2499,11 +2672,19 @@ extend i32 {
         return Some(r);
     }
     /// The floor of the square root, or None when `self` is negative.
-    pub const fn checked_isqrt(self: i32) Option<i32> {
+    pub const fn checked_isqrt(self: i32) Option<i32>
+        panics if false
+        ensures |r| switch r {
+            None => self < 0,
+            Some(v) => self >= 0 && v >= 0 && v as int * v as int <= self as int && (v as int + 1) * (v as int + 1) > self as int,
+        }
+    {
         if self < 0 {
             return None;
         }
-        return Some((self as u32).isqrt() as i32);
+        let r = (self as u32).isqrt();
+        isqrt_lt_bound(r as int, self as int, 65536);
+        return Some(r as i32);
     }
     /// The floor of log2(self), or None when `self` is not positive.
     pub const fn checked_ilog2(self: i32) Option<u32> {
@@ -2859,11 +3040,16 @@ extend i64 {
         return acc * base;
     }
     /// The floor of the square root. Panics when `self` is negative.
-    pub const fn isqrt(self: i64) i64 {
+    pub const fn isqrt(self: i64) i64
+        panics if self < 0
+        ensures |r| r >= 0 && r as int * r as int <= self as int && (r as int + 1) * (r as int + 1) > self as int
+    {
         if self < 0 {
             panic("argument of integer square root cannot be negative");
         }
-        return (self as u64).isqrt() as i64;
+        let r = (self as u64).isqrt();
+        isqrt_lt_bound(r as int, self as int, 4294967296);
+        return r as i64;
     }
     /// The floor of log2(self). Panics when `self` is not positive.
     pub const fn ilog2(self: i64) u32 {
@@ -3055,11 +3241,19 @@ extend i64 {
         return Some(r);
     }
     /// The floor of the square root, or None when `self` is negative.
-    pub const fn checked_isqrt(self: i64) Option<i64> {
+    pub const fn checked_isqrt(self: i64) Option<i64>
+        panics if false
+        ensures |r| switch r {
+            None => self < 0,
+            Some(v) => self >= 0 && v >= 0 && v as int * v as int <= self as int && (v as int + 1) * (v as int + 1) > self as int,
+        }
+    {
         if self < 0 {
             return None;
         }
-        return Some((self as u64).isqrt() as i64);
+        let r = (self as u64).isqrt();
+        isqrt_lt_bound(r as int, self as int, 4294967296);
+        return Some(r as i64);
     }
     /// The floor of log2(self), or None when `self` is not positive.
     pub const fn checked_ilog2(self: i64) Option<u32> {
@@ -3441,11 +3635,24 @@ extend isize {
         return acc * base;
     }
     /// The floor of the square root. Panics when `self` is negative.
-    pub const fn isqrt(self: isize) isize {
+    pub const fn isqrt(self: isize) isize
+        panics if self < 0
+        ensures |r| r >= 0 && r as int * r as int <= self as int && (r as int + 1) * (r as int + 1) > self as int
+    {
         if self < 0 {
             panic("argument of integer square root cannot be negative");
         }
-        return (self as usize).isqrt() as isize;
+        let r = (self as usize).isqrt();
+        isqrt_lt_bound(
+            r as int,
+            self as int,
+            if POINTER_WIDTH == 64 {
+                4294967296 as int
+            } else {
+                65536 as int
+            },
+        );
+        return r as isize;
     }
     /// The floor of log2(self). Panics when `self` is not positive.
     pub const fn ilog2(self: isize) u32 {
@@ -3637,11 +3844,27 @@ extend isize {
         return Some(r);
     }
     /// The floor of the square root, or None when `self` is negative.
-    pub const fn checked_isqrt(self: isize) Option<isize> {
+    pub const fn checked_isqrt(self: isize) Option<isize>
+        panics if false
+        ensures |r| switch r {
+            None => self < 0,
+            Some(v) => self >= 0 && v >= 0 && v as int * v as int <= self as int && (v as int + 1) * (v as int + 1) > self as int,
+        }
+    {
         if self < 0 {
             return None;
         }
-        return Some((self as usize).isqrt() as isize);
+        let r = (self as usize).isqrt();
+        isqrt_lt_bound(
+            r as int,
+            self as int,
+            if POINTER_WIDTH == 64 {
+                4294967296 as int
+            } else {
+                65536 as int
+            },
+        );
+        return Some(r as isize);
     }
     /// The floor of log2(self), or None when `self` is not positive.
     pub const fn checked_ilog2(self: isize) Option<u32> {
@@ -4001,8 +4224,13 @@ extend u8 {
         return acc * base;
     }
     /// The floor of the square root.
-    pub const fn isqrt(self: u8) u8 {
-        return (self as u32).isqrt() as u8;
+    pub const fn isqrt(self: u8) u8
+        panics if false
+        ensures |r| r as int * r as int <= self as int && (r as int + 1) * (r as int + 1) > self as int
+    {
+        let r = (self as u32).isqrt();
+        isqrt_lt_bound(r as int, self as int, 256);
+        return r as u8;
     }
     /// The floor of log2(self). Panics when `self` is 0.
     pub const fn ilog2(self: u8) u32 {
@@ -4595,8 +4823,13 @@ extend u16 {
         return acc * base;
     }
     /// The floor of the square root.
-    pub const fn isqrt(self: u16) u16 {
-        return (self as u32).isqrt() as u16;
+    pub const fn isqrt(self: u16) u16
+        panics if false
+        ensures |r| r as int * r as int <= self as int && (r as int + 1) * (r as int + 1) > self as int
+    {
+        let r = (self as u32).isqrt();
+        isqrt_lt_bound(r as int, self as int, 65536);
+        return r as u16;
     }
     /// The floor of log2(self). Panics when `self` is 0.
     pub const fn ilog2(self: u16) u32 {
@@ -5133,9 +5366,17 @@ extend u32 {
         return acc * base;
     }
     /// The floor of the square root.
-    pub const fn isqrt(self: u32) u32 {
+    pub const fn isqrt(self: u32) u32
+        panics if false
+        ensures |r| r as int * r as int <= self as int && (r as int + 1) * (r as int + 1) > self as int
+    {
         // Exact: the f64 square root of a 32-bit value is never within rounding error of the next integer.
-        return unsafe (self as f64).sqrt().to_int_unchecked::<u32>();
+        ghost let s = isqrt_search(self as int, 0, 65536);
+        ghost let su = s as u64;
+        u32_sqrt_bounds(self, su);
+        let y = (self as f64).sqrt();
+        ftoi_bracket_u32(y, su);
+        return unsafe y.to_int_unchecked::<u32>();
     }
     /// The floor of log2(self). Panics when `self` is 0.
     pub const fn ilog2(self: u32) u32 {
@@ -5690,17 +5931,31 @@ extend u64 {
         return acc * base;
     }
     /// The floor of the square root.
-    pub const fn isqrt(self: u64) u64 {
-        // The f64 estimate is within one of the result: correct it once in each direction.
-        let mut r = unsafe (self as f64).sqrt().to_int_unchecked::<u64>();
-        let (sq, o) = r.overflowing_mul(r);
-        if o || sq > self {
-            r -= 1;
+    pub const fn isqrt(self: u64) u64
+        panics if false
+        ensures |r| r as int * r as int <= self as int && (r as int + 1) * (r as int + 1) > self as int
+    {
+        // The f64 estimate is either the exact floor root or one above it (`s <= r <= s + 1`): one
+        // downward correction suffices.
+        ghost let s = isqrt_search(self as int, 0, 4294967296);
+        ghost let su = s as u64;
+        u64_sqrt_bounds(self, su);
+        let y = (self as f64).sqrt();
+        ftoi_bracket_le_u64(y, su);
+        let r = unsafe y.to_int_unchecked::<u64>();
+        if r > u32::MAX as u64 || r * r > self {
+            assert r == su + 1 by {
+                if r == su {
+                    u64_sq_exact(su);
+                }
+            };
+            let d = r - 1;
+            assert d as int == s by {};
+            assert d as int * d as int == s * s && (d as int + 1) * (d as int + 1) == (s + 1) * (s + 1) by {};
+            return d;
         }
-        let (sq_next, o_next) = (r + 1).overflowing_mul(r + 1);
-        if !o_next && sq_next <= self {
-            r += 1;
-        }
+        u64_isqrt_exact(self, su, r);
+        assert r as int == s by {};
         return r;
     }
     /// The floor of log2(self). Panics when `self` is 0.
@@ -6265,8 +6520,21 @@ extend usize {
         return acc * base;
     }
     /// The floor of the square root.
-    pub const fn isqrt(self: usize) usize {
-        return (self as u64).isqrt() as usize;
+    pub const fn isqrt(self: usize) usize
+        panics if false
+        ensures |r| r as int * r as int <= self as int && (r as int + 1) * (r as int + 1) > self as int
+    {
+        let r = (self as u64).isqrt();
+        isqrt_lt_bound(
+            r as int,
+            self as int,
+            if POINTER_WIDTH == 64 {
+                4294967296 as int
+            } else {
+                65536 as int
+            },
+        );
+        return r as usize;
     }
     /// The floor of log2(self). Panics when `self` is 0.
     pub const fn ilog2(self: usize) u32 {

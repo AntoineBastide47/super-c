@@ -133,14 +133,12 @@ fn char_and_bool_methods_match_at_run_time() {
     assert_eq(text_check(), 0u32);
 }
 
-// Every u8 and u16 value: roots, logarithms and the reversed bits against direct definitions.
+// Every u8 and u16 value: logarithms and the reversed bits against direct definitions (`isqrt_narrow_and_u32`
+// proves u8/u16/u32/i8/i16/i32 integer square roots universally).
 @test
 fn narrow_unsigned_methods_hold_for_every_value() {
     for i in 0..65536u32 {
         let x = i as u16;
-        let r = x.isqrt() as u32;
-        assert(r * r <= i, "u16 isqrt too large");
-        assert((r + 1) * (r + 1) > i, "u16 isqrt too small");
         if x > 0 {
             let mut bits: u32 = 0;
             let mut digits: u32 = 0;
@@ -163,10 +161,26 @@ fn narrow_unsigned_methods_hold_for_every_value() {
             rev |= (x >> b as u16 & 1) << (15 - b) as u16;
         }
         assert_eq(x.reverse_bits(), rev);
-        let b = x as u8;
-        assert_eq(b.isqrt() as u32, (b as u32).isqrt());
     }
 }
+
+lemma isqrt_u8_u16_u32(a: u8, b: u16, c: u32)
+    ensures a.isqrt() as int * a.isqrt() as int <= a as int
+    ensures (a.isqrt() as int + 1) * (a.isqrt() as int + 1) > a as int
+    ensures b.isqrt() as int * b.isqrt() as int <= b as int
+    ensures (b.isqrt() as int + 1) * (b.isqrt() as int + 1) > b as int
+    ensures c.isqrt() as int * c.isqrt() as int <= c as int
+    ensures (c.isqrt() as int + 1) * (c.isqrt() as int + 1) > c as int
+{}
+
+lemma isqrt_i8_i16_i32(a: i8, b: i16, c: i32)
+    ensures a >= 0 ==> a.isqrt() >= 0 && a.isqrt() as int * a.isqrt() as int <= a as int && (a.isqrt() as int + 1) * (a.isqrt() as int + 1) > a as int
+    ensures a < 0 ==> a.checked_isqrt().is_none()
+    ensures b >= 0 ==> b.isqrt() >= 0 && b.isqrt() as int * b.isqrt() as int <= b as int && (b.isqrt() as int + 1) * (b.isqrt() as int + 1) > b as int
+    ensures b < 0 ==> b.checked_isqrt().is_none()
+    ensures c >= 0 ==> c.isqrt() >= 0 && c.isqrt() as int * c.isqrt() as int <= c as int && (c.isqrt() as int + 1) * (c.isqrt() as int + 1) > c as int
+    ensures c < 0 ==> c.checked_isqrt().is_none()
+{}
 
 // The byte and bit round trips and the rotations of every value of each width; the build proves them.
 lemma u16_bits(x: u16, n: u32)
@@ -233,18 +247,13 @@ lemma add_signed_wraps(a: u64, s: i64)
     ensures a.overflowing_add_signed(s).0 == a.wrapping_add(s as u64)
 {}
 
-// Every i16 value's signed roots and logarithms against i32/u32 references (`i16_euclid` proves the
-// Euclidean pair universally).
+// Every i16 value's signed logarithms against i32/u32 references (`i16_euclid` and `isqrt_i8_i16_i32` prove
+// Euclidean division and integer square roots universally).
 @test
 fn narrow_signed_methods_hold_for_every_value() {
     for i in -32768..32768i32 {
         let x = i as i16;
-        if x >= 0 {
-            let r = x.isqrt() as i32;
-            assert(r * r <= i, "i16 isqrt too large");
-            assert((r + 1) * (r + 1) > i, "i16 isqrt too small");
-        } else {
-            assert(x.checked_isqrt().is_none(), "negative i16 has a root");
+        if x < 0 {
             assert(x.checked_ilog2().is_none(), "negative i16 has a logarithm");
         }
         if x > 0 {
@@ -434,20 +443,28 @@ fn powers_match_repeated_multiplication() {
     }
 }
 
-// Roots and logarithms of random values of every magnitude against their definitions.
+// Integer square roots of every u64, usize, i64 and isize value against their definitions.
+lemma isqrt_u64_usize(a: u64, b: usize)
+    ensures a.isqrt() as int * a.isqrt() as int <= a as int
+    ensures (a.isqrt() as int + 1) * (a.isqrt() as int + 1) > a as int
+    ensures b.isqrt() as int * b.isqrt() as int <= b as int
+    ensures (b.isqrt() as int + 1) * (b.isqrt() as int + 1) > b as int
+{}
+
+lemma isqrt_i64_isize(a: i64, b: isize)
+    ensures a >= 0 ==> a.isqrt() >= 0 && a.isqrt() as int * a.isqrt() as int <= a as int && (a.isqrt() as int + 1) * (a.isqrt() as int + 1) > a as int
+    ensures a < 0 ==> a.checked_isqrt().is_none()
+    ensures b >= 0 ==> b.isqrt() >= 0 && b.isqrt() as int * b.isqrt() as int <= b as int && (b.isqrt() as int + 1) * (b.isqrt() as int + 1) > b as int
+    ensures b < 0 ==> b.checked_isqrt().is_none()
+{}
+
+// Logarithms of random values of every magnitude against their definitions (`isqrt_*` lemmas prove
+// integer square roots for every width universally).
 @test
 fn roots_and_logarithms_match_their_definitions() {
     let mut rng = random::Pcg32::new(2, 13);
     for _ in 0..ROUNDS {
         let x = spread_u64(&mut rng);
-        let r = x.isqrt();
-        assert(r * r <= x, "u64 isqrt too large");
-        assert((r + 1).checked_mul(r + 1).map_or(true, |s| s > x), "u64 isqrt too small");
-        let w = x as u32;
-        let rw = w.isqrt();
-        assert(rw as u64 * rw as u64 <= w as u64, "u32 isqrt too large");
-        assert((rw as u64 + 1) * (rw as u64 + 1) > w as u64, "u32 isqrt too small");
-        assert_eq((x as usize).isqrt() as u64, ((x as usize) as u64).isqrt());
         if x == 0 {
             continue;
         }
@@ -474,7 +491,6 @@ fn roots_and_logarithms_match_their_definitions() {
         let s = (x >> 1) as i64;
         if s > 0 {
             assert_eq(s.ilog10(), (s as u64).ilog10());
-            assert_eq(s.isqrt() as u64, (s as u64).isqrt());
         }
     }
 }

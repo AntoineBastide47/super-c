@@ -3424,6 +3424,26 @@ extend<const B: usize> Blaster<B> {
                         self.imply(&c, pick(away, pr, rp));
                     }
                 }
+                // Sign of non-NaN product/quotient (`a.s ^ b.s`), non-negativity of squares, and `a / a == 1`.
+                let sx = self.xor2(a[(w - 1) as usize], b[(w - 1) as usize]);
+                let s_ok = self.xor2(r[(w - 1) as usize], sx) ^ 1;
+                c.clear_copy();
+                c.push(ok);
+                self.imply(&c, s_ok);
+                if x.a == x.b {
+                    if x.op == T_FMUL {
+                        let r0 = self.fcmp_bits(T_FLE, &zero, &r, w, fd);
+                        self.imply(&c, r0);
+                    } else {
+                        let fa = self.unpack(&a, w, fd);
+                        c.clear_copy();
+                        c.push(fa.nan ^ 1);
+                        c.push(fa.inf ^ 1);
+                        c.push(fa.zero ^ 1);
+                        let is_one = self.eqv(&r, &one);
+                        self.imply(&c, is_one);
+                    }
+                }
             } else {
                 // fmod: |r| <= |a|, |r| < |b|, r of a's sign.
                 let mut ma = Vector::<u32>::new();
@@ -3458,6 +3478,49 @@ extend<const B: usize> Blaster<B> {
             c.push(a_hi);
             self.imply(&c, ra);
             self.imply(&c, r_hi);
+            // Finite positive normal `a` gives finite positive normal `sqrt(a)` with biased exponent
+            // `floor((Ea + bias) / 2)` (even unbiased exponent) or that plus 1 (odd).
+            let (e, m, fo) = Blaster::<B>::fmt(w, fd);
+            if !fo && e >= 2 && m >= 1 {
+                let fa = self.unpack(&a, w, fd);
+                let fr = self.unpack(&r, w, fd);
+                let mut a_norm = self.and2(fa.sig[m as usize], fa.s ^ 1);
+                a_norm = self.and2(a_norm, fa.inf ^ 1);
+                a_norm = self.and2(a_norm, fa.nan ^ 1);
+                c.clear_copy();
+                c.push(a_norm);
+                self.imply(&c, fr.sig[m as usize]);
+                self.imply(&c, fr.s ^ 1);
+                self.imply(&c, fr.inf ^ 1);
+                self.imply(&c, fr.nan ^ 1);
+                let bias = (1i64 << (e - 1) as i64) - 1;
+                let mut ea = Vector::<u32>::with_capacity((e + 1) as usize);
+                let mut er = Vector::<u32>::with_capacity(e as usize);
+                for i in 0..e {
+                    ea.push(a[(m + i) as usize]);
+                    er.push(r[(m + i) as usize]);
+                }
+                ea.push(L_FALSE);
+                let mut bv = Vector::<u32>::new();
+                Blaster::<B>::kbits(bias, e + 1, &mut bv);
+                let mut sum = Vector::<u32>::new();
+                self.add(&ea, &bv, L_FALSE, &mut sum);
+                let mut h = Vector::<u32>::with_capacity(e as usize);
+                for i in 0..e {
+                    h.push(sum[(i + 1) as usize]);
+                }
+                let mut h1 = Vector::<u32>::new();
+                let mut zv = Vector::<u32>::new();
+                Blaster::<B>::kbits(0, e, &mut zv);
+                self.add(&h, &zv, L_TRUE, &mut h1);
+                let eq_h = self.eqv(&er, &h);
+                let eq_h1 = self.eqv(&er, &h1);
+                let eq_either = self.or2(eq_h, eq_h1);
+                // `bias = 2^(e - 1) - 1` is odd, so unbiased `Ea - bias` is even iff `Ea[0]` is 1.
+                self.imply(&c, eq_either);
+                c.push(ea[0]);
+                self.imply(&c, eq_h);
+            }
         } else if x.op == T_FRINT {
             let md = (x.k.limb(0) >> 32) as u16;
             let r0 = self.fcmp_bits(T_FLE, &zero, &r, w, fd);
@@ -3504,7 +3567,320 @@ extend<const B: usize> Blaster<B> {
             seen += 1;
             self.pair(tm, t, x, u, &y);
         }
+        self.cross_float_lemmas(tm, t, x);
         self.fterms.push(t);
+    }
+
+    // Whether two's-complement `v` fits in `k` signed bits (`-2^(k-1) <= v <= 2^(k-1) - 1`).
+    fn fits_signed(self: &mut Self, v: &Vector<u32>, k: u32) u32 {
+        let n = v.len() as u32;
+        if n <= k {
+            return L_TRUE;
+        }
+        let s = v[(k - 1) as usize];
+        let mut ok = L_TRUE;
+        for i in k..n {
+            let same = self.xor2(v[i as usize], s) ^ 1;
+            ok = self.and2(ok, same);
+        }
+        return ok;
+    }
+
+    // Whether two's-complement `v` fits in integer type `(w, sg)`.
+    fn fits_int_ty(self: &mut Self, v: &Vector<u32>, w: u32, sg: bool) u32 {
+        if sg {
+            return self.fits_signed(v, w);
+        }
+        let n = v.len() as u32;
+        let mut ok = v[(n - 1) as usize] ^ 1;
+        for i in w..n {
+            ok = self.and2(ok, v[i as usize] ^ 1);
+        }
+        return ok;
+    }
+
+    // Whether two integer terms `a` and `b` hold the same exact signed value.
+    fn int_eq_term(self: &mut Self, tm: &Terms<B>, a: u32, b: u32) u32 {
+        if a == b {
+            return L_TRUE;
+        }
+        let n = self.nat_of(tm, a).max(self.nat_of(tm, b));
+        let mut va = Vector::<u32>::new();
+        let mut vb = Vector::<u32>::new();
+        self.get(tm, a, n, &mut va);
+        self.get(tm, b, n, &mut vb);
+        return self.eqv(&va, &vb);
+    }
+
+    // Duality between `sq_t = T_FSQRT(b)` and `mul_t = T_FMUL(a, a)` in one format (`m >= 3`):
+    // where `p = a * a` is finite normal (or `a == 0`), `p <= b ==> |a| <= sqrt(b)` and
+    // `0 <= b <= p ==> sqrt(b) <= |a|`.
+    fn sqrt_mul_pair(self: &mut Self, tm: &Terms<B>, sq_t: u32, mul_t: u32) {
+        let sx = tm.at(sq_t);
+        let mx = tm.at(mul_t);
+        let w = sx.w as u32;
+        let fd = sx.k.limb(0) & 0xFFFFFFFF;
+        if mx.w as u32 != w || (mx.k.limb(0) & 0xFFFFFFFF) != fd || mx.a != mx.b {
+            return;
+        }
+        let (_e, m, _fo) = Blaster::<B>::fmt(w, fd);
+        if m < 3 {
+            return;
+        }
+        self.fx = Blaster::<B>::fx_of(w, fd);
+        let r = self.fbits(tm, sq_t, w);
+        let b = self.fbits(tm, sx.a, w);
+        let p = self.fbits(tm, mul_t, w);
+        let a = self.fbits(tm, mx.a, w);
+        let fa = self.unpack(&a, w, fd);
+        let fp = self.unpack(&p, w, fd);
+        let fr = self.unpack(&r, w, fd);
+        let mut ma = a.clone();
+        ma.set((w - 1) as usize, L_FALSE);
+        let mut p_norm = self.and2(fp.sig[m as usize], fp.inf ^ 1);
+        p_norm = self.and2(p_norm, fp.nan ^ 1);
+        let p_ok = self.or2(p_norm, fa.zero);
+        let mut ok = self.and2(fr.nan ^ 1, fp.nan ^ 1);
+        ok = self.and2(ok, fa.nan ^ 1);
+        ok = self.and2(ok, p_ok);
+        let zero = Blaster::<B>::fconst(w, fd, false);
+        let p_le_b = self.fcmp_bits(T_FLE, &p, &b, w, fd);
+        let b_le_p = self.fcmp_bits(T_FLE, &b, &p, w, fd);
+        let b_nn = self.fcmp_bits(T_FLE, &zero, &b, w, fd);
+        let a_le_r = self.fcmp_bits(T_FLE, &ma, &r, w, fd);
+        let r_le_a = self.fcmp_bits(T_FLE, &r, &ma, w, fd);
+        let mut c = Vector::<u32>::new();
+        c.push(ok);
+        c.push(p_le_b);
+        self.imply(&c, a_le_r);
+        c.clear_copy();
+        c.push(ok);
+        c.push(b_nn);
+        c.push(b_le_p);
+        self.imply(&c, r_le_a);
+    }
+
+    // Exact-integer bridge between `itof_t = T_ITOF(n)` and `ftoi_t = T_FTOI(y)` in one IEEE format:
+    // where `n` is exact in `(w, fd)` and fits `ftoi_t`'s integer type, truncation toward zero keeps
+    // `n <= y ==> n <= trunc(y)` and `0 <= y < n ==> trunc(y) < n` (and the signed mirror for `n <= 0`).
+    fn itof_ftoi_pair(self: &mut Self, tm: &Terms<B>, itof_t: u32, ftoi_t: u32) {
+        let ix = tm.at(itof_t);
+        let fx = tm.at(ftoi_t);
+        let fw = ix.w as u32;
+        let fd = ix.k.limb(0) & 0xFFFFFFFF;
+        if tm.at(fx.a).w as u32 != fw || (fx.k.limb(0) & 0xFFFFFFFF) != fd {
+            return;
+        }
+        let (e, m, fo) = Blaster::<B>::fmt(fw, fd);
+        let bias = (1i64 << (e - 1) as i64) - 1;
+        if fo || bias < m as i64 + 1 {
+            return;
+        }
+        self.fx = Blaster::<B>::fx_of(fw, fd);
+        let u = self.fbits(tm, itof_t, fw);
+        let y = self.fbits(tm, fx.a, fw);
+        let nn = self.nat_of(tm, ix.a);
+        let vn = self.nat_of(tm, ftoi_t);
+        let k = nn.max(vn);
+        let mut nb = Vector::<u32>::new();
+        let mut vb = Vector::<u32>::new();
+        self.get(tm, ix.a, k, &mut nb);
+        self.get(tm, ftoi_t, k, &mut vb);
+        let n_exact = self.fits_signed(&nb, m + 2);
+        let n_fits = self.fits_int_ty(&nb, fx.w, fx.sg);
+        let base = self.and2(n_exact, n_fits);
+        let zero = Blaster::<B>::fconst(fw, fd, false);
+        let n_nn = nb[(k - 1) as usize] ^ 1;
+        let u_le_y = self.fcmp_bits(T_FLE, &u, &y, fw, fd);
+        let y_lt_u = self.fcmp_bits(T_FLT, &y, &u, fw, fd);
+        let y_nn = self.fcmp_bits(T_FLE, &zero, &y, fw, fd);
+        let v_lt_n = self.slt(&vb, &nb);
+        let mut c = Vector::<u32>::new();
+        c.push(base);
+        c.push(n_nn);
+        c.push(u_le_y);
+        self.imply(&c, v_lt_n ^ 1);
+        c.clear_copy();
+        c.push(base);
+        c.push(n_nn);
+        c.push(y_nn);
+        c.push(y_lt_u);
+        self.imply(&c, v_lt_n);
+        if fx.sg {
+            let mut iz = Vector::<u32>::new();
+            Blaster::<B>::kbits(0, k, &mut iz);
+            let n_np = self.slt(&iz, &nb) ^ 1;
+            let y_le_u = self.fcmp_bits(T_FLE, &y, &u, fw, fd);
+            let u_lt_y = self.fcmp_bits(T_FLT, &u, &y, fw, fd);
+            let y_np = self.fcmp_bits(T_FLE, &y, &zero, fw, fd);
+            let n_lt_v = self.slt(&nb, &vb);
+            c.clear_copy();
+            c.push(base);
+            c.push(n_np);
+            c.push(y_le_u);
+            self.imply(&c, n_lt_v ^ 1);
+            c.clear_copy();
+            c.push(base);
+            c.push(n_np);
+            c.push(y_np);
+            c.push(u_lt_y);
+            self.imply(&c, n_lt_v);
+        }
+    }
+
+    // Exact-factor integer bridge: `fl(a) * fl(b) == fl(a * b)` and `fl(a) + fl(b) == fl(a + b)` where
+    // both integer operands are exact in `(w, fd)` and the integer operation does not wrap.
+    fn itof_arith_pair(self: &mut Self, tm: &Terms<B>, op_t: u32, itof_t: u32) {
+        let ox = tm.at(op_t);
+        let ix = tm.at(itof_t);
+        let fw = ox.w as u32;
+        let fd = ox.k.limb(0) & 0xFFFFFFFF;
+        if ix.w as u32 != fw || (ix.k.limb(0) & 0xFFFFFFFF) != fd {
+            return;
+        }
+        let (_e, m, fo) = Blaster::<B>::fmt(fw, fd);
+        if fo {
+            return;
+        }
+        let fa_t = tm.at(ox.a);
+        let fb_t = tm.at(ox.b);
+        if fa_t.op != T_ITOF || fb_t.op != T_ITOF {
+            return;
+        }
+        let want_op = pick(ox.op == T_FMUL, T_MUL, T_ADD);
+        let mut p = ix.a;
+        let mut cast_ty = false;
+        let mut cw: u32 = 0;
+        let mut csg = false;
+        let px0 = tm.at(p);
+        if px0.op == T_CAST && !exact_w(px0.w) && !tm.is_bool(px0.a) {
+            cast_ty = true;
+            cw = px0.w;
+            csg = px0.sg;
+            p = px0.a;
+        }
+        let px = tm.at(p);
+        if px.op != want_op {
+            return;
+        }
+        let a = fa_t.a;
+        let b = fb_t.a;
+        let e1a = self.int_eq_term(tm, a, px.a);
+        let e1b = self.int_eq_term(tm, b, px.b);
+        let match1 = self.and2(e1a, e1b);
+        let eq_args = if a == b && px.a == px.b {
+            match1
+        } else {
+            let e2a = self.int_eq_term(tm, a, px.b);
+            let e2b = self.int_eq_term(tm, b, px.a);
+            let match2 = self.and2(e2a, e2b);
+            self.or2(match1, match2)
+        };
+        if eq_args == L_FALSE {
+            return;
+        }
+        let na = self.nat_of(tm, a);
+        let nb = self.nat_of(tm, b);
+        let mut va = Vector::<u32>::new();
+        let mut vb = Vector::<u32>::new();
+        self.get(tm, a, na, &mut va);
+        self.get(tm, b, nb, &mut vb);
+        let a_ex = self.fits_signed(&va, m + 2);
+        let b_ex = self.fits_signed(&vb, m + 2);
+        let mut cond = self.and2(eq_args, self.and2(a_ex, b_ex));
+        if cast_ty {
+            let np = self.nat_of(tm, p);
+            let mut vp = Vector::<u32>::new();
+            self.get(tm, p, np, &mut vp);
+            let no_wrap = self.fits_int_ty(&vp, cw, csg);
+            cond = self.and2(cond, no_wrap);
+        }
+        self.fx = Blaster::<B>::fx_of(fw, fd);
+        let fr = self.fbits(tm, op_t, fw);
+        let fi = self.fbits(tm, itof_t, fw);
+        let eq_f = self.fcmp_bits(T_FEQ, &fr, &fi, fw, fd);
+        let mut c = Vector::<u32>::new();
+        c.push(cond);
+        self.imply(&c, eq_f);
+    }
+
+    // Cross-operation IEEE-754 facts for float operation `t` (`x`):
+    // - `sqrt(b) * sqrt(b)` lies within 1 ULP of finite positive normal `b`;
+    // - `sqrt(b)` vs `a * a` duality;
+    // - `T_ITOF` vs `T_FTOI` exact-integer truncation;
+    // - `T_FMUL`/`T_FADD` of exact `T_ITOF`s against `T_ITOF` of the integer product/sum.
+    fn cross_float_lemmas(self: &mut Self, tm: &Terms<B>, t: u32, x: &Term<B>) {
+        // 1-ULP round-trip for `q = sqrt(b) * sqrt(b)` on finite positive normal `b`.
+        if x.op == T_FMUL && x.a == x.b {
+            let rx = tm.at(x.a);
+            let w = x.w as u32;
+            let fd = x.k.limb(0) & 0xFFFFFFFF;
+            let (_e, m, fo) = Blaster::<B>::fmt(w, fd);
+            if rx.op == T_FSQRT && rx.w as u32 == w && (rx.k.limb(0) & 0xFFFFFFFF) == fd && !fo && m >= 3 {
+                self.fx = Blaster::<B>::fx_of(w, fd);
+                let b = self.fbits(tm, rx.a, w);
+                let q = self.fbits(tm, t, w);
+                let fb = self.unpack(&b, w, fd);
+                let fq = self.unpack(&q, w, fd);
+                let mut b_norm = self.and2(fb.sig[m as usize], fb.s ^ 1);
+                b_norm = self.and2(b_norm, fb.inf ^ 1);
+                b_norm = self.and2(b_norm, fb.nan ^ 1);
+                b_norm = self.and2(b_norm, fq.nan ^ 1);
+                let mw = w - 1;
+                let mut bm = Vector::<u32>::with_capacity(mw as usize);
+                let mut qm = Vector::<u32>::with_capacity(mw as usize);
+                for i in 0..mw {
+                    bm.push(b[i as usize]);
+                    qm.push(q[i as usize]);
+                }
+                let mut one_m = Vector::<u32>::new();
+                Blaster::<B>::kbits(1, mw, &mut one_m);
+                let mut bm_lo = Vector::<u32>::new();
+                let mut bm_hi = Vector::<u32>::new();
+                self.sub(&bm, &one_m, &mut bm_lo);
+                self.add(&bm, &one_m, L_FALSE, &mut bm_hi);
+                let ge_lo = self.ult(&qm, &bm_lo) ^ 1;
+                let le_hi = self.ult(&bm_hi, &qm) ^ 1;
+                let mut c = Vector::<u32>::new();
+                c.push(b_norm);
+                self.imply(&c, fq.s ^ 1);
+                self.imply(&c, ge_lo);
+                self.imply(&c, le_hi);
+            }
+        }
+        let mut seen_sm: u32 = 0;
+        let mut seen_if: u32 = 0;
+        let mut seen_ia: u32 = 0;
+        let mut j = self.fterms.len();
+        for _k in 0..self.fterms.len() {
+            if !self.ok {
+                break;
+            }
+            j -= 1;
+            let u = self.fterms[j];
+            let y = tm.at(u);
+            if x.op == T_FSQRT && y.op == T_FMUL && y.a == y.b && seen_sm < FPAIR_MAX {
+                seen_sm += 1;
+                self.sqrt_mul_pair(tm, t, u);
+            } else if x.op == T_FMUL && x.a == x.b && y.op == T_FSQRT && seen_sm < FPAIR_MAX {
+                seen_sm += 1;
+                self.sqrt_mul_pair(tm, u, t);
+            }
+            if x.op == T_ITOF && y.op == T_FTOI && seen_if < FPAIR_MAX {
+                seen_if += 1;
+                self.itof_ftoi_pair(tm, t, u);
+            } else if x.op == T_FTOI && y.op == T_ITOF && seen_if < FPAIR_MAX {
+                seen_if += 1;
+                self.itof_ftoi_pair(tm, u, t);
+            }
+            if (x.op == T_FMUL || x.op == T_FADD) && y.op == T_ITOF && seen_ia < FPAIR_MAX {
+                seen_ia += 1;
+                self.itof_arith_pair(tm, t, u);
+            } else if x.op == T_ITOF && (y.op == T_FMUL || y.op == T_FADD) && seen_ia < FPAIR_MAX {
+                seen_ia += 1;
+                self.itof_arith_pair(tm, u, t);
+            }
+        }
     }
 
     // The facts of two operations `t` (`x`) and `u` (`y`) of one kind and format.

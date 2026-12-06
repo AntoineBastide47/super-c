@@ -207,6 +207,20 @@ lemma pow_u32_step(x: u32, n: u32)
     assert pow_u32(x, n + 1) == pow_u32(x, n).wrapping_mul(x) by {};
 }
 
+lemma pow_i32_is_repeated_multiplication(x: i32, n: u32)
+    requires pow_i32_ok(x, n)
+    ensures pow_int(x, n) as int == pow_i32(x, n)
+{}
+
+lemma pow_i32_step(x: i32, n: u32)
+    requires 1 <= n && n < 0xFFFFFFFF && pow_i32_ok(x, n + 1)
+    ensures pow_int(x, n + 1) as int == pow_int(x, n) as int * x as int
+{
+    pow_i32_is_repeated_multiplication(x, n + 1);
+    pow_i32_is_repeated_multiplication(x, n);
+    assert pow_i32(x, n + 1) == pow_i32(x, n) * x as int by {};
+}
+
 lemma small_powers_i32(x: i32)
     requires -46340 <= x && x <= 46340
     ensures pow_int(x, 0) == if x >= 0 {
@@ -214,7 +228,11 @@ lemma small_powers_i32(x: i32)
     } else {
         -1
     } && pow_int(x, 1) == x && pow_int(x, 2) == x * x
-{}
+{
+    assert pow_i32(x, 1) == x as int && pow_i32_ok(x, 0) && pow_i32_ok(x, 1) by {};
+    assert i32::MIN as int <= x as int * x as int && x as int * x as int <= i32::MAX as int by {};
+    assert pow_i32_ok(x, 2) && pow_i32(x, 2) == x as int * x as int by {};
+}
 
 lemma mod_u32_is_the_remainder(x: u32, y: u32)
     requires y != 0
@@ -844,6 +862,18 @@ fn integer_pow_overflow_traps() {
     let _ = pow_int(2, 31);
 }
 
+lemma sqrt_int_u32_exact(x: u32)
+    ensures sqrt_int(x) as int * sqrt_int(x) as int <= x as int
+    ensures (sqrt_int(x) as int + 1) * (sqrt_int(x) as int + 1) > x as int
+{}
+
+lemma sqrt_int_i32_exact(x: i32)
+    ensures x <= 1 ==> sqrt_int(x) == x
+    ensures x > 1 ==> sqrt_int(x) >= 1 && sqrt_int(x) as int * sqrt_int(x) as int <= x as int && (sqrt_int(x) as int + 1) * (sqrt_int(
+        x,
+    ) as int + 1) > x as int
+{}
+
 @test
 fn integer_sqrt_edges() {
     assert_eq(sqrt_int(-5), -5);
@@ -855,11 +885,6 @@ fn integer_sqrt_edges() {
     assert_eq(sqrt_int(u32::MAX), 65535u32);
     assert_eq(sqrt_int(4294836225u32), 65535u32);
     assert_eq(S10, 10);
-    for x in 0u32..20000 {
-        let r = sqrt_int(x);
-        assert(r * r <= x);
-        assert((r + 1) * (r + 1) > x);
-    }
 }
 
 @test

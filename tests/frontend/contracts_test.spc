@@ -2360,7 +2360,8 @@ fn main(args: Vector<str>) i32 {
     return unsafe s.ptr[0];
 }
 const fn ascii2(s: []u8) bool {
-    return (unsafe str::from_raw(s.ptr, 2)).is_valid_utf8();
+    let t = unsafe str::from_raw(s.ptr, 2);
+    return unsafe t.ptr()[0] < 0x80 && unsafe t.ptr()[1] < 0x80;
 }
 lemma first_is_the_element(s: []u8)
     requires s.len() >= 1
@@ -8893,6 +8894,71 @@ extend<T: Eq> RefWrap<T> as Eq {
     }
 }
 
+struct AllocRefWrap<T, A: Allocator>
+    invariant block(self.ptr).len() == 1
+{
+    @owned ptr: *mut T,
+    alloc: A,
+}
+
+extend<T, A: Allocator> AllocRefWrap<T, A> {
+    const fn get(self: &AllocRefWrap<T, A>) &T {
+        return unsafe &self.ptr[0];
+    }
+}
+
+extend<T: Eq, A: Allocator> AllocRefWrap<T, A> as Eq {
+    spec fn equiv(self: &AllocRefWrap<T, A>, other: &AllocRefWrap<T, A>) bool {
+        return T::equiv(self.get(), other.get());
+    }
+    lemma equiv_refl(a: &AllocRefWrap<T, A>) {
+        T::equiv_refl(a.get());
+    }
+    lemma equiv_sym(a: &AllocRefWrap<T, A>, b: &AllocRefWrap<T, A>) {
+        T::equiv_sym(a.get(), b.get());
+    }
+    lemma equiv_trans(a: &AllocRefWrap<T, A>, b: &AllocRefWrap<T, A>, c: &AllocRefWrap<T, A>) {
+        T::equiv_trans(a.get(), b.get(), c.get());
+    }
+    pub const fn eq(self: &AllocRefWrap<T, A>, other: &AllocRefWrap<T, A>) bool {
+        return *self.get() == *other.get();
+    }
+}
+
+extend<T: Hash, A: Allocator> AllocRefWrap<T, A> as Hash {
+    spec fn hash_chunks(self: &AllocRefWrap<T, A>) Seq<Seq<u8>> {
+        return self.get().hash_chunks();
+    }
+    lemma hash_equiv(a: &AllocRefWrap<T, A>, b: &AllocRefWrap<T, A>) {
+        T::hash_equiv(a.get(), b.get());
+    }
+    pub fn hash_into<H: Hasher>(self: &AllocRefWrap<T, A>, h: &mut H) {
+        self.get().hash_into(h);
+    }
+}
+
+lemma float_general_laws(a: f64, b: f64, f: f32, u: u64, v: u64)
+    requires !a.is_nan() && !b.is_nan() && !f.is_nan()
+    requires u < 4294967296 && v < 4294967296
+    ensures a * a >= 0.0
+    ensures a.is_finite() && a != 0.0 ==> a / a == 1.0
+    ensures a.is_normal() && a > 0.0 ==> a.sqrt().is_normal() && a.sqrt() > 0.0
+    ensures a >= 0.0 && (a * a).is_normal() ==> (a * a).sqrt() == a
+    ensures f >= 0.0 && (f * f).is_normal() ==> (f * f).sqrt() == f
+    ensures a >= 0.0 && (a * a).is_normal() && a * a <= b ==> a <= b.sqrt()
+    ensures a >= 0.0 && (a * a).is_normal() && 0.0 <= b && b <= a * a ==> b.sqrt() <= a
+    ensures b.is_normal() && b > 0.0 ==> b.to_bits() - 1 <= (b.sqrt() * b.sqrt()).to_bits()
+        && (b.sqrt() * b.sqrt()).to_bits() <= b.to_bits() + 1
+    ensures (u as f64) * (v as f64) == (u * v) as f64
+    ensures (u as f64) + (v as f64) == (u + v) as f64
+{}
+
+lemma float_ftoi_exact_bracket(y: f64, s: u64)
+    requires s <= 4294967295
+    requires s as f64 <= y && y < (s + 1) as f64
+    ensures unsafe y.to_int_unchecked::<u64>() == s
+{}
+
 fn main() i32 {
     let mut d = DrainLike::<u64> { p: null, rem: 0 };
     let _ = d.next();
@@ -9226,6 +9292,101 @@ extend ModKey as Eq {
 lemma bad(d: Dict<ModKey, u64>, v: u64)
     requires !d.has(ModKey { v: 2 })
     ensures d.insert(ModKey { v: 1 }, v).has(ModKey { v: 2 })
+{})",
+        "cannot prove this 'ensures' clause",
+    );
+    b.add(
+        "ro_owned_param rejects Cell element mutated across call",
+        M"(import std::mem::cell as *;
+import std::spec::seq as *;
+struct CellBox {
+    @owned ptr: *mut Cell<u64>,
+}
+extend CellBox {
+    const fn get(self: &CellBox) &Cell<u64> {
+        return unsafe &self.ptr[0];
+    }
+}
+fn bad(b: &CellBox)
+    requires block(b.ptr).len() == 1
+{
+    let r = b.get();
+    let v0 = r.get();
+    r.set(v0.wrapping_add(1));
+    assert r.get() == v0 by {};
+})",
+        "cannot prove this 'assert'",
+    );
+    b.add(
+        "ro_owned_param rejects non-owned raw pointer ref across call",
+        M"(extern "C" {
+    fn poke();
+}
+struct RawWrap {
+    ptr: *mut u64,
+}
+extend RawWrap {
+    const fn get(self: &RawWrap) &u64 {
+        return unsafe &self.ptr[0];
+    }
+}
+fn bad(w: &RawWrap) {
+    let r = w.get();
+    let v0 = *r;
+    unsafe poke();
+    assert *r == v0 by {};
+})",
+        "cannot prove this 'assert'",
+    );
+    b.add(
+        "ro_owned_param rejects mutable Box mutated across call",
+        M"(fn poke(b: &mut Box<u64>) {
+    b.set(99);
+}
+fn bad(b: &mut Box<u64>) {
+    let v0 = *b.get();
+    poke(b);
+    assert *b.get() == v0 by {};
+})",
+        "cannot prove this 'assert'",
+    );
+    b.add(
+        "float sqrt-square duality rejects subnormal underflow",
+        M"(lemma bad(a: f64, b: f64)
+    requires a >= 0.0 && a * a <= b && !b.is_nan()
+    ensures a <= b.sqrt()
+{})",
+        "cannot prove this 'ensures' clause",
+    );
+    b.add(
+        "float sqrt-squared round-trip rejects exact 0-ULP equality",
+        M"(lemma bad(b: f64)
+    requires b.is_normal() && b > 0.0
+    ensures b.sqrt() * b.sqrt() == b
+{})",
+        "cannot prove this 'ensures' clause",
+    );
+    b.add(
+        "float self-quotient rejects zero and infinity",
+        M"(lemma bad(a: f64)
+    requires !a.is_nan()
+    ensures a / a == 1.0
+{})",
+        "cannot prove this 'ensures' clause",
+    );
+    b.add(
+        "float itof product bridge rejects non-exact u64 operands",
+        M"(lemma bad(a: u64, b: u64)
+    requires a <= 100000000000000000 && b <= 2
+    ensures (a as f64) * (b as f64) == (a * b) as f64
+{})",
+        "cannot prove this 'ensures' clause",
+    );
+    b.add(
+        "float sqrt-of-square rejects overflow to infinity",
+        M"(lemma bad(a: f64)
+    requires a >= 0.0 && a.is_finite()
+    ensures (a * a).sqrt() == a
 {})",
         "cannot prove this 'ensures' clause",
     );

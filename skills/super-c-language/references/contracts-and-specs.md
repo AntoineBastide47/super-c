@@ -25,20 +25,27 @@ several results,
   specs on core methods (`SliceMut`, `Vector`, `Deque`, `Map`, `Set`, `BTreeMap`, `BTreeSet`, and
   `BinaryHeap` sorts, heap operations, selection, and `partition_dedup` carry `seq_perm`/`seq_sorted`/
   `seq_stable`/`seq_heap` contracts), bit-level `words_view()`/`has()` contracts on `BitSet` and
-  `BitVec`, length/capacity/iterator specs on `Hive` and `PackedEnums`, bounds/rollback/panic-free
-  specs on `std::text::utf16` and `std::mem::volatile`, and length-only specs on remaining complex
-  methods (`retain`, predicate dedups).
+  `BitVec`, length/capacity/iterator specs on `Hive` and `PackedEnums`, byte/bounds/exactness specs
+  on `str::is_valid_utf8`, `std::text::utf16`, `std::mem::volatile`, `std::mem::endian::write_le`/
+  `write_be`, `i32::pow_int`, `u32`/`i32::sqrt_int`, and all built-in `isqrt`/`checked_isqrt`
+  widths (`u8`–`u64`, `usize`, `i8`–`i64`, `isize`), and
+  length-only specs on remaining complex methods (`retain`, predicate dedups).
 - **Prover model:** exact integers up to 512 bits (`u128`/`i128`/`UInt<N>`/`Int<N>`), bit-level
-  SAT refutation for bitops/shifts/wrapping/rotates, IEEE-754 circuits for `f32`/`f64`/`Float<E,F>`
-  (honoring `-fassociative-math`/`-freciprocal-math`/`-ffp-contract=fast`/`-fno-signed-zeros`/
-  `-ffinite-math-only`; `to_int_unchecked` generates a proof obligation), struct fields, constant
+  SAT refutation for bitops/shifts/wrapping/rotates, IEEE-754 circuits and cross-operation laws for
+  `f32`/`f64`/`Float<E,F>` (honoring `-fassociative-math`/`-freciprocal-math`/`-ffp-contract=fast`/
+  `-fno-signed-zeros`/`-ffinite-math-only`; `to_int_unchecked` generates a proof obligation; pure
+  `f32`/`f64` intrinsics count as terminating and read-only in ghost code; `sqrt` exponent/normal
+  preservation, `sqrt`–square duality, 1-ULP `sqrt(b)^2` round-trip, `mul`/`div` sign and `a / a`,
+  and exact integer–float `itof`/`ftoi`/product/sum bridges), struct fields, constant
   arrays/views, non-null pointer arithmetic, and congruence closure. Raw memory where the path shows
   the access inside: reads/writes through a slice's `ptr` and typed `memcpy`/`memmove` on `[]mut T`
   slices, `@owned` blocks, and inline arrays update their elements, `ptr::read_unaligned`/
   `write_unaligned` are the bytes in target order, a `[]mut`-lent array or `as_mut_slice` relinks
-  its view after the call, `cell_free::<T>()` splits generic walks into `UnsafeCell`-free and general
-  cases, fresh `alloc`/`dealloc` calls preserve caller `[]mut` slices, `[T; (N + 63) / 64]` has that
-  length, and `ensures |r| r == None` fixes the variant.
+  its view after the call, `reads_only` getters returning a `cell_free` `&T` into an immutable
+  parameter's `@owned` block (`Box::get`) keep `@owned`-block framing across calls, `cell_free::<T>()`
+  splits generic walks into `UnsafeCell`-free and general cases, fresh `alloc`/`dealloc` calls
+  preserve caller `[]mut` slices, `[T; (N + 63) / 64]` has that length, and `ensures |r| r == None`
+  fixes the variant.
 
 ## Ghost Code
 

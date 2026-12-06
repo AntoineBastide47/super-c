@@ -1979,6 +1979,13 @@ struct Prover<const B: usize> {
     // definition gives << 32 | the memory epoch then: a read through it in that epoch reads that value
     // (`deref`), a read after a memory event reads memory.
     ro_ref: Map<u32, u64>,
+    // A shared `&T` (`cell_free`) returned by a `reads_only` call into an `@owned` block of an immutable `&`
+    // parameter of `self.b`: `ro_own_at[v]` indexes `ro_own_par` / `ro_own_key` / `ro_own_idx` so `deref`
+    // re-reads the `@owned` block at the caller's current epoch (`self.mem` / `state`), like `ref_place`.
+    ro_own_at: Map<u32, u32>,
+    ro_own_par: Vector<u32>,
+    ro_own_key: Vector<u32>,
+    ro_own_idx: Vector<u32>,
     ref_reading: Vector<u32>, // the references `deref` reads through `ref_place` now: one reads its place once
     // The body whose clause a chain walks (`chain_in`), null in a definition's walk: its `==` is the proofs'
     // equality, as in ghost code; a body's own `==` of values calls `eq` (`rvalue`).
@@ -14672,10 +14679,100 @@ extend<const B: usize> Prover<B> {
         }
     }
 
+    // Whether term `v` contains no raw memory load (`T_LOAD`), up to `depth` deep: its value rests only on
+    // pure values and `@owned` block sequences, not on an epoch-keyed raw load.
+    fn term_no_load(self: &Self, v: u32, depth: u32) bool {
+        if depth > 8 {
+            return false;
+        }
+        let x = self.tm.at(v);
+        if x.op == T_LOAD {
+            return false;
+        }
+        let mut ops = Vector::<u32>::new();
+        self.tm.operands(v, &mut ops);
+        for j in 0..ops.len() {
+            if !self.term_no_load(ops[j], depth + 1) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    // If term `v` reads an element of an `@owned` block (`SQ_AT(sel(obj, own_key), idx)`) belonging to an
+    // immutable `&` parameter `l` of the walked body (`self.b`), return `(l, own_key, idx)`; else `(NONE, NONE, NONE)`.
+    fn ro_owned_param(self: &mut Self, cb: &ir::CoreBody, cm: ModuleId, state: &Vector<u32>, v: u32) (u32, u32, u32) {
+        if cb as *const ir::CoreBody != self.b || self.sq_of(v) != SQ_AT {
+            return (NONE, NONE, NONE);
+        }
+        let a = self.tm.at(v).a as usize;
+        let blk = self.tm.args[a];
+        let idx = self.tm.args[a + 1];
+        if !self.term_no_load(idx, 0) {
+            return (NONE, NONE, NONE);
+        }
+        let bx = self.tm.at(blk);
+        if bx.op != T_SEL {
+            return (NONE, NONE, NONE);
+        }
+        let kt = self.tm.at(bx.b);
+        if kt.op != T_INT || kt.k.shr(OWN_KEY_SHIFT) == Num::<B>::zero() {
+            return (NONE, NONE, NONE);
+        }
+        let obj = bx.a;
+        for l in cb.returns..cb.returns + cb.args {
+            let lt = cb.locals.at(l as usize).ty;
+            let ly = *self.ast_of(cm).type_at(lt);
+            if ly.kind == TypeKind::TYPE_REFERENCE && ly.qualifier != TypeQualifier::TYPE_QUAL_MUT as u8 && l as usize < state.len() {
+                let sv = state[l as usize];
+                if sv != NONE && (self.tm.at(obj).op == T_LOAD && self.tm.at(obj).a == sv || self.deref(
+                    state,
+                    sv,
+                    cm,
+                    ly.as_data.elem,
+                ) == obj) {
+                    return (l, bx.b, idx);
+                }
+            }
+        }
+        return (NONE, NONE, NONE);
+    }
+
     fn deref(self: &mut Self, state: &Vector<u32>, r: u32, cm: ModuleId, ty: TypeId) u32 {
         let x = self.tm.at(r);
         if x.op == T_REF {
             return x.a;
+        }
+        if let Some(at) = self.ro_own_at.get(&r) {
+            let i = (*at) as usize;
+            let l = self.ro_own_par[i] as usize;
+            let ok = self.ro_own_key[i];
+            let idx = self.ro_own_idx[i];
+            let ms = if self.mem != null {
+                unsafe &*self.mem
+            } else {
+                state
+            };
+            let bp = self.b;
+            if bp != null && l < ms.len() && ms[l] != NONE {
+                let bm = (unsafe &*bp).module;
+                let lt = (unsafe &*bp).locals.at(l).ty;
+                let ly = *self.ast_of(bm).type_at(lt);
+                if ly.kind == TypeKind::TYPE_REFERENCE {
+                    let mut st = ms.clone();
+                    // Use the active epoch (`state`) so callee postconditions match caller postconditions.
+                    st.set(ms.len() - 1, state[state.len() - 1]);
+                    let obj = self.deref(&st, st[l], bm, ly.as_data.elem);
+                    let blk = self.sel(obj, ok, W_OTHER, false);
+                    let (w, sg) = self.ty_of(cm, ty);
+                    let mut v = self.seq_at(blk, idx, w, sg);
+                    if w == W_OTHER {
+                        v = self.eta(cm, ty, v, 0);
+                    }
+                    self.fp_bad = self.fp_bad || self.fp_col;
+                    return v;
+                }
+            }
         }
         if let Some(e) = self.ro_ref.get(&r) {
             let (dv, ep) = ((*e >> 32) as u32, (*e & 0xFFFFFFFFu64) as u32);
@@ -29430,6 +29527,21 @@ extend<const B: usize> Prover<B> {
             if ro_ptr {
                 let v = self.tm.var(w, sg);
                 if self.tm.at(val).op == T_REF {
+                    let va = self.tm.at(val).a;
+                    if rt0.kind == TypeKind::TYPE_REFERENCE && rt0.qualifier != TypeQualifier::TYPE_QUAL_MUT as u8 && self.cell_free_of(
+                        cm,
+                        rt0.as_data.elem,
+                        NODE_NONE,
+                    ) {
+                        let (pl, ok, idx) = self.ro_owned_param(cb, cm, state, va);
+                        if pl != NONE {
+                            let at = self.ro_own_par.len() as u32;
+                            self.ro_own_par.push(pl);
+                            self.ro_own_key.push(ok);
+                            self.ro_own_idx.push(idx);
+                            self.ro_own_at.insert(v, at);
+                        }
+                    }
                     self.ro_ref.insert(v, val as u64 << 32 | state[state.len() - 1] as u64);
                 }
                 return v;
@@ -32172,6 +32284,10 @@ extend<const B: usize> Prover<B> {
         self.ref_locals.clear_copy();
         self.ref_reading.clear_copy();
         self.ro_ref.clear();
+        self.ro_own_at.clear();
+        self.ro_own_par.clear_copy();
+        self.ro_own_key.clear_copy();
+        self.ro_own_idx.clear_copy();
         self.exact.clear();
         self.ret_ref.clear();
         self.qvalue.clear();
@@ -32370,11 +32486,37 @@ extend<const B: usize> Prover<B> {
         return self.ends_k(d, depth, false);
     }
 
+    // Whether `d` is a pure terminating `f32`/`f64` intrinsic method in `std::core` that the walk models
+    // (`float_call` or `to_int_unchecked`).
+    fn float_op(self: &Self, d: DefId) bool {
+        if d.node == NODE_NONE || (d.node & NODE_BODY) != 0 || self.wcore.node == NODE_NONE || d.module != self.wcore.mid {
+            return false;
+        }
+        let a = self.ast_of(d.module);
+        if a.at_const(d.node).kind != NodeKind::NODE_FUNCTION {
+            return false;
+        }
+        let c = a.container_of(d.node);
+        if c == NODE_NONE || a.at_const(c).kind != NodeKind::NODE_EXTEND {
+            return false;
+        }
+        let tt = a.ext(c).extend_def.target_type;
+        if tt == NODE_NONE || self.float_w(d.module, a.type_of(tt)) == 0 {
+            return false;
+        }
+        let n = self.text(d.module, a.at_const(a.ext_name(d.node)).span);
+        return n == "sqrt" || n == "abs" || n == "round" || n == "floor" || n == "ceil" || n == "trunc" || n == "copysign" || n == "mul_add" || n == "recip" || n == "fract" || n == "to_bits" || n == "from_bits" || n == "to_int_unchecked" || class_of(
+            n,
+        ) != 0;
+    }
+
     // `ends`, where with `dispatch` a call of an interface's method counts as ending: ghost code unfolds it
     // only into a conformance that ends (`call_value`), and keeps it an unknown value otherwise, so a
     // definition that makes such calls is still one value per argument. Not for assuming `ensures`.
     fn ends_k(self: &mut Self, d: DefId, depth: u32, dispatch: bool) bool {
-        if self.total(d) || self.panics(d) || self.wide_kind(d) != 0 || self.soft_kind(d) != 0 || self.unal_kind(d) != 0 {
+        if self.total(d) || self.panics(d) || self.wide_kind(d) != 0 || self.soft_kind(d) != 0 || self.unal_kind(d) != 0 || self.float_op(
+            d,
+        ) {
             return true;
         }
         if dispatch && d.node != NODE_NONE && self.iface_fn(d) && self.ast_of(d.module).ext(d.node).function.body == NODE_NONE {
@@ -32415,7 +32557,7 @@ extend<const B: usize> Prover<B> {
         if d.node == NODE_NONE || (d.node & NODE_BODY) != 0 || !self.is_const_fn(d) {
             return false;
         }
-        if self.total(d) || self.wide_kind(d) != 0 || self.soft_kind(d) != 0 {
+        if self.total(d) || self.wide_kind(d) != 0 || self.soft_kind(d) != 0 || self.float_op(d) {
             return true;
         }
         if depth > 8 {

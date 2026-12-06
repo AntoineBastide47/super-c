@@ -444,6 +444,16 @@ fn endian_round_trips_every_unsigned_type() {
     let w = POINTER_WIDTH as usize / 8;
     let u = 0xA1B2C3D4 as usize;
     round_trip::<usize>(u, le_bytes(u as u64, w)[0..w]);
+    let mut buf: [u8; 16] = [0xAA; 16];
+    write_preserves_outside::<u32>(buf, 4, 0x01020304u32, 0);
+    write_le_round_trip_u8(buf, 1, 0x5Au8);
+    write_be_round_trip_u8(buf, 1, 0x5Au8);
+    write_le_round_trip_u16(buf, 2, 0x1234u16);
+    write_be_round_trip_u16(buf, 2, 0x1234u16);
+    write_le_round_trip_u32(buf, 3, 0x12345678u32);
+    write_be_round_trip_u32(buf, 3, 0x12345678u32);
+    write_le_round_trip_u64(buf, 4, 0x0102030405060708u64);
+    write_be_round_trip_u64(buf, 4, 0x0102030405060708u64);
 }
 
 @test
@@ -471,6 +481,11 @@ fn endian_round_trips_floats_with_their_bits() {
     let b: [u8; 4] = [0x01, 0x00, 0x80, 0x7F];
     assert_eq(ptr::bit_cast::<u32, f32>(endian::read_le::<f32>(b, 0)), 0x7F800001u32);
     assert_eq(ptr::bit_cast::<u32, f32>(endian::read_be::<f32>(b, 0)), 0x0100807Fu32);
+    let mut fbuf: [u8; 16] = [0; 16];
+    write_le_round_trip_f32_bits(fbuf, 1, 1.5f32);
+    write_be_round_trip_f32_bits(fbuf, 1, 1.5f32);
+    write_le_round_trip_f64_bits(fbuf, 2, -3.25f64);
+    write_be_round_trip_f64_bits(fbuf, 2, -3.25f64);
 }
 
 // A checked read is `Some` exactly where its bytes lie inside the slice, offsets that wrap included, and then
@@ -555,3 +570,123 @@ lemma reads_of_u64(b: []u8, off: usize)
     ensures endian::read_le::<u64>(b, off) == (b[off] as u64 | b[off + 1] as u64 << 8 | b[off + 2] as u64 << 16 | b[off + 3] as u64 << 24 | b[off + 4] as u64 << 32 | b[off + 5] as u64 << 40 | b[off + 6] as u64 << 48 | b[off + 7] as u64 << 56)
     ensures endian::read_be::<u64>(b, off) == (b[off] as u64 << 56 | b[off + 1] as u64 << 48 | b[off + 2] as u64 << 40 | b[off + 3] as u64 << 32 | b[off + 4] as u64 << 24 | b[off + 5] as u64 << 16 | b[off + 6] as u64 << 8 | b[off + 7] as u64)
 {}
+
+// Generic write framing: bytes outside `[off, off + sizeof(T))` are unchanged for every `EndianScalar`.
+const fn write_preserves_outside<T: endian::EndianScalar>(b: []mut u8, off: usize, v: T, k: usize)
+    requires sizeof(T) <= b.len() && off <= b.len() - sizeof(T)
+    requires k < b.len() && (k < off || k >= off + sizeof(T))
+    ensures b.len() == old(b.len()) && b[k] == old(b[k])
+    panics if false
+{
+    endian::write_le::<T>(b, off, v);
+    endian::write_be::<T>(b, off, v);
+}
+
+// Write-then-read round-trip at every offset of every slice for `u8`, `u16`, `u32`, `u64`, `f32`, `f64`.
+const fn write_le_round_trip_u8(b: []mut u8, off: usize, v: u8)
+    requires off < b.len()
+    ensures b.len() == old(b.len()) && b[off] == v
+    panics if false
+{
+    endian::write_le::<u8>(b, off, v);
+    assert endian::read_le::<u8>(b, off) == v by {};
+}
+
+const fn write_be_round_trip_u8(b: []mut u8, off: usize, v: u8)
+    requires off < b.len()
+    ensures b.len() == old(b.len()) && b[off] == v
+    panics if false
+{
+    endian::write_be::<u8>(b, off, v);
+    assert endian::read_be::<u8>(b, off) == v by {};
+}
+
+const fn write_le_round_trip_u16(b: []mut u8, off: usize, v: u16)
+    requires off <= b.len() && b.len() - off >= 2
+    ensures b.len() == old(b.len())
+    panics if false
+{
+    endian::write_le::<u16>(b, off, v);
+    assert endian::read_le::<u16>(b, off) == v by {};
+}
+
+const fn write_be_round_trip_u16(b: []mut u8, off: usize, v: u16)
+    requires off <= b.len() && b.len() - off >= 2
+    ensures b.len() == old(b.len())
+    panics if false
+{
+    endian::write_be::<u16>(b, off, v);
+    assert endian::read_be::<u16>(b, off) == v by {};
+}
+
+const fn write_le_round_trip_u32(b: []mut u8, off: usize, v: u32)
+    requires off <= b.len() && b.len() - off >= 4
+    ensures b.len() == old(b.len())
+    panics if false
+{
+    endian::write_le::<u32>(b, off, v);
+    assert endian::read_le::<u32>(b, off) == v by {};
+}
+
+const fn write_be_round_trip_u32(b: []mut u8, off: usize, v: u32)
+    requires off <= b.len() && b.len() - off >= 4
+    ensures b.len() == old(b.len())
+    panics if false
+{
+    endian::write_be::<u32>(b, off, v);
+    assert endian::read_be::<u32>(b, off) == v by {};
+}
+
+const fn write_le_round_trip_u64(b: []mut u8, off: usize, v: u64)
+    requires off <= b.len() && b.len() - off >= 8
+    ensures b.len() == old(b.len())
+    panics if false
+{
+    endian::write_le::<u64>(b, off, v);
+    assert endian::read_le::<u64>(b, off) == v by {};
+}
+
+const fn write_be_round_trip_u64(b: []mut u8, off: usize, v: u64)
+    requires off <= b.len() && b.len() - off >= 8
+    ensures b.len() == old(b.len())
+    panics if false
+{
+    endian::write_be::<u64>(b, off, v);
+    assert endian::read_be::<u64>(b, off) == v by {};
+}
+
+const fn write_le_round_trip_f32_bits(b: []mut u8, off: usize, v: f32)
+    requires off <= b.len() && b.len() - off >= 4
+    ensures b.len() == old(b.len())
+    panics if false
+{
+    endian::write_le::<f32>(b, off, v);
+    assert endian::read_le::<f32>(b, off).to_bits() == v.to_bits() by {};
+}
+
+const fn write_be_round_trip_f32_bits(b: []mut u8, off: usize, v: f32)
+    requires off <= b.len() && b.len() - off >= 4
+    ensures b.len() == old(b.len())
+    panics if false
+{
+    endian::write_be::<f32>(b, off, v);
+    assert endian::read_be::<f32>(b, off).to_bits() == v.to_bits() by {};
+}
+
+const fn write_le_round_trip_f64_bits(b: []mut u8, off: usize, v: f64)
+    requires off <= b.len() && b.len() - off >= 8
+    ensures b.len() == old(b.len())
+    panics if false
+{
+    endian::write_le::<f64>(b, off, v);
+    assert endian::read_le::<f64>(b, off).to_bits() == v.to_bits() by {};
+}
+
+const fn write_be_round_trip_f64_bits(b: []mut u8, off: usize, v: f64)
+    requires off <= b.len() && b.len() - off >= 8
+    ensures b.len() == old(b.len())
+    panics if false
+{
+    endian::write_be::<f64>(b, off, v);
+    assert endian::read_be::<f64>(b, off).to_bits() == v.to_bits() by {};
+}

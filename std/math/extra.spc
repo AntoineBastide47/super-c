@@ -138,8 +138,10 @@ fn max_of<T: Scalar>(x: T, y: T) T {
 
 /// A 32-bit integer `pow_int`, `sqrt_int` and `mod_int` take: `i32` or `u32`.
 pub interface PowSqrtMod: Copy {
-    fn pow_int(self: Self, y: u32) Self;
-    fn sqrt_int(self: Self) Self;
+    fn pow_int(self: Self, y: u32) Self
+        panics if true;
+    fn sqrt_int(self: Self) Self
+        panics if false;
     fn mod_int(self: Self, y: Self) Self;
 }
 
@@ -1198,8 +1200,214 @@ extend<T: Scalar, U: Scalar, const N: usize> Vec<T, N> as AssociatedMinMax<U> {
 
 // The conformances of `PowSqrtMod`.
 
+/// Exact integer value of `pow_int` on `i32`: `x^n` for `n >= 1`, and `1` (or `-1` for `x < 0`) at `n == 0`.
+pub spec fn pow_i32(x: i32, n: u32) int
+    decreases n
+{
+    if n == 0 {
+        return if x >= 0 {
+            1
+        } else {
+            -1
+        };
+    }
+    if n == 1 {
+        return x as int;
+    }
+    return pow_i32(x, n - 1) * x as int;
+}
+
+/// Whether every intermediate multiplication of `pow_int(x, n)` stays in `i32`.
+pub spec fn pow_i32_ok(x: i32, n: u32) bool
+    decreases n
+{
+    if n <= 1 {
+        return true;
+    }
+    let p = pow_i32(x, n - 1) * x as int;
+    return pow_i32_ok(x, n - 1) && i32::MIN as int <= p && p <= i32::MAX as int;
+}
+
+lemma pow_i32_ok_prefix(x: i32, k: u32, n: u32)
+    requires k <= n && pow_i32_ok(x, n)
+    ensures pow_i32_ok(x, k)
+    decreases n - k
+{
+    if k < n {
+        pow_i32_ok_prefix(x, k, n - 1);
+    }
+}
+
+lemma mul_i32_exact(a: i32, b: i32)
+    requires i32::MIN as i64 <= a as i64 * b as i64 && a as i64 * b as i64 <= i32::MAX as i64
+    ensures (a as i64 * b as i64) as int == a as int * b as int
+{}
+
+spec fn isqrt_search(x: int, lo: int, hi: int) int
+    requires 0 <= lo && lo < hi
+    requires lo * lo <= x && x < hi * hi
+    ensures |r| lo <= r && r < hi && r * r <= x && x < (r + 1) * (r + 1)
+    decreases hi - lo
+{
+    if hi - lo == 1 {
+        assert lo + 1 == hi by {};
+        assert (lo + 1) * (lo + 1) == hi * hi by {};
+        return lo;
+    }
+    let mid = lo + (hi - lo) / 2;
+    if mid * mid <= x {
+        return isqrt_search(x, mid, hi);
+    }
+    return isqrt_search(x, lo, mid);
+}
+
+spec fn pow2_int(k: int) int
+    requires k >= 0
+    ensures |r| r >= 1
+    decreases k
+{
+    if k == 0 {
+        return 1;
+    }
+    return 2 * pow2_int(k - 1);
+}
+
+lemma pow2_31()
+    ensures pow2_int(31) == 2147483648
+{
+    assert pow2_int(0) == 1 by {};
+    assert pow2_int(5) == 32 by {};
+    assert pow2_int(10) == 1024 by {};
+    assert pow2_int(15) == 32768 by {};
+    assert pow2_int(20) == 1048576 by {};
+    assert pow2_int(25) == 33554432 by {};
+    assert pow2_int(30) == 1073741824 by {};
+}
+
+lemma sq_nonneg(a: int)
+    ensures a * a >= 0
+{
+    if a < 0 {
+        let b = -a;
+        assert a * a == b * b by {};
+    }
+}
+
+lemma sq_mono_le(a: int, b: int)
+    requires 0 <= a && a <= b
+    ensures a * a <= b * b
+{
+    assert b * b - a * a == (b - a) * (b + a) by {};
+}
+
+lemma mul_mono_le(a: int, b: int, c: int)
+    requires a <= b && c >= 0
+    ensures a * c <= b * c
+{
+    assert b * c - a * c == (b - a) * c by {};
+}
+
+lemma div_bounds_i32(x: i32, c: i32)
+    requires x >= 0 && c >= 1
+    ensures (x / c) as int >= 0
+    ensures (x / c) as int * c as int <= x as int
+    ensures x as int < ((x / c) as int + 1) * c as int
+{
+    let q = x / c;
+    let r = x % c;
+    assert q as int * c as int + r as int == x as int by {};
+    assert 0 <= r as int && r as int < c as int by {};
+}
+
+lemma div_bounds_u32(x: u32, c: u32)
+    requires c >= 1
+    ensures (x / c) as int * c as int <= x as int
+    ensures x as int < ((x / c) as int + 1) * c as int
+{
+    let q = x / c;
+    let r = x % c;
+    assert q as int * c as int + r as int == x as int by {};
+    assert 0 <= r as int && r as int < c as int by {};
+}
+
+lemma newton_step(x: int, s: int, c: int, q: int, n: int)
+    requires x >= 2 && s >= 1 && s * s <= x && x < (s + 1) * (s + 1)
+    requires c >= s && q >= 0 && q * c <= x && x < (q + 1) * c
+    requires 2 * n <= c + q && c + q <= 2 * n + 1
+    ensures n >= s
+    ensures c == s ==> q >= s && n >= c
+    ensures c > s ==> q <= s && n < c && n - s <= (c - s) / 2
+{
+    sq_nonneg(c - q - 1);
+    assert (c + q + 1) * (c + q + 1) == (c - q - 1) * (c - q - 1) + 4 * c * (q + 1) by {};
+    assert 2 * (n + 1) >= c + q + 1 by {};
+    sq_mono_le(c + q + 1, 2 * (n + 1));
+    assert 4 * (n + 1) * (n + 1) == 2 * (n + 1) * (2 * (n + 1)) by {};
+    assert 4 * (n + 1) * (n + 1) > 4 * x by {};
+    assert (n + 1) * (n + 1) > s * s by {};
+    if n < s {
+        assert n + 1 <= s by {};
+        sq_mono_le(n + 1, s);
+    }
+    if c == s {
+        if q < s {
+            mul_mono_le(q + 1, s, c);
+        }
+    } else {
+        mul_mono_le(s + 1, c, s + 1);
+        assert (s + 1) * c == c * (s + 1) by {};
+        if q >= s + 1 {
+            mul_mono_le(s + 1, q, c);
+        }
+    }
+}
+
+lemma newton_init(x: int, s: int)
+    requires x >= 2 && s >= 0 && s * s <= x && x < (s + 1) * (s + 1)
+    ensures s >= 1 && x / 2 >= s
+    ensures x >= 4 ==> s >= 2
+{
+    if s == 0 {
+        assert (s + 1) * (s + 1) == 1 by {};
+    }
+    if x >= 4 {
+        if s <= 1 {
+            sq_mono_le(s + 1, 2);
+        }
+        let h = x / 2;
+        if h < s {
+            assert h + 1 <= s by {};
+            sq_mono_le(h + 1, s);
+            assert (h + 1) * (h + 1) <= x by {};
+            assert 2 * h + 1 >= x by {};
+            assert (h + 1) * (h + 1) - (2 * h + 1) == h * h by {};
+            sq_nonneg(h);
+        }
+    }
+}
+
+lemma newton_sum_bound(x: int, c: int, q: int)
+    requires x >= 2 && c >= 1 && c <= x / 2 && q >= 0 && q * c <= x && (x >= 4 ==> c >= 2)
+    ensures c + q <= if x >= 4 {
+        x
+    } else {
+        4
+    }
+{
+    if x >= 4 {
+        mul_mono_le(2, c, q);
+        assert 2 * q == q * 2 by {};
+        assert q * c == c * q by {};
+        assert q <= x / 2 by {};
+    }
+}
+
 extend i32 as PowSqrtMod {
-    pub const fn pow_int(self: i32, y: u32) i32 {
+    pub const fn pow_int(self: i32, y: u32) i32
+        panics if !pow_i32_ok(self, y)
+        ensures |r| r as int == pow_i32(self, y)
+        decreases y
+    {
         if y == 0 {
             return if self >= 0 {
                 1
@@ -1208,22 +1416,64 @@ extend i32 as PowSqrtMod {
             };
         }
         let mut result = self;
-        for _ in 1..y {
-            result *= self;
+        let mut i: u32 = 1;
+        while i < y
+            invariant 1 <= i && i <= y && result as int == pow_i32(self, i)
+            decreases y - i
+        {
+            assert pow_i32_ok(self, y) ==> pow_i32_ok(self, i + 1) by {
+                if pow_i32_ok(self, y) {
+                    pow_i32_ok_prefix(self, i + 1, y);
+                }
+            };
+            let p = result as i64 * self as i64;
+            if p < i32::MIN as i64 || p > i32::MAX as i64 {
+                panic("pow_int: i32 overflow");
+            }
+            mul_i32_exact(result, self);
+            result = p as i32;
+            assert pow_i32(self, i + 1) == pow_i32(self, i) * self as int by {};
+            i += 1;
         }
         return result;
     }
-    pub const fn sqrt_int(self: i32) i32 {
+    pub const fn sqrt_int(self: i32) i32
+        panics if false
+        ensures |r| if self <= 1 {
+            r == self
+        } else {
+            r >= 1 && r as int * r as int <= self as int && (r as int + 1) * (r as int + 1) > self as int
+        }
+        decreases 0
+    {
         if self <= 1 {
             return self;
         }
+        ghost let s = isqrt_search(self as int, 0, 65536);
+        newton_init(self as int, s);
+        pow2_31();
         let mut next = self >> 1;
-        for _ in 0..SQRT_INT_STEPS_MAX {
+        for step in 0..SQRT_INT_STEPS_MAX
+            invariant 0 <= step && step <= 31
+            invariant next >= 1 && next <= self >> 1
+            invariant self >= 4 ==> next >= 2
+            invariant next as int >= s && next as int - s < pow2_int(31 - step as int)
+        {
             let current = next;
-            next = next + self / next >> 1;
+            let q = self / current;
+            div_bounds_i32(self, current);
+            newton_sum_bound(self as int, current as int, q as int);
+            next = current + q >> 1;
+            newton_step(self as int, s, current as int, q as int, next as int);
             if next >= current {
                 return current;
             }
+            assert step < 31 by {
+                if step == 31 {
+                    assert pow2_int(0) == 1 by {};
+                }
+            };
+            assert pow2_int(31 - step as int) == 2 * pow2_int(30 - step as int) by {};
         }
         panic("sqrt_int: Newton's method did not converge within SQRT_INT_STEPS_MAX steps");
     }
@@ -1244,6 +1494,7 @@ pub spec fn pow_u32(x: u32, n: u32) u32
 
 extend u32 as PowSqrtMod {
     pub const fn pow_int(self: u32, y: u32) u32
+        panics if false
         ensures |r| r == pow_u32(self, y)
         decreases y
     {
@@ -1262,17 +1513,39 @@ extend u32 as PowSqrtMod {
         }
         return result;
     }
-    pub const fn sqrt_int(self: u32) u32 {
+    pub const fn sqrt_int(self: u32) u32
+        panics if false
+        ensures |r| r as int * r as int <= self as int && (r as int + 1) * (r as int + 1) > self as int
+        decreases 0
+    {
         if self <= 1 {
             return self;
         }
+        ghost let s = isqrt_search(self as int, 0, 65536);
+        newton_init(self as int, s);
+        pow2_31();
         let mut next = self >> 1;
-        for _ in 0..SQRT_INT_STEPS_MAX {
+        for step in 0..SQRT_INT_STEPS_MAX
+            invariant 0 <= step && step <= 31
+            invariant next >= 1 && next <= self >> 1
+            invariant self >= 4 ==> next >= 2
+            invariant next as int >= s && next as int - s < pow2_int(31 - step as int)
+        {
             let current = next;
-            next = next + self / next >> 1;
+            let q = self / current;
+            div_bounds_u32(self, current);
+            newton_sum_bound(self as int, current as int, q as int);
+            next = current + q >> 1;
+            newton_step(self as int, s, current as int, q as int, next as int);
             if next >= current {
                 return current;
             }
+            assert step < 31 by {
+                if step == 31 {
+                    assert pow2_int(0) == 1 by {};
+                }
+            };
+            assert pow2_int(31 - step as int) == 2 * pow2_int(30 - step as int) by {};
         }
         panic("sqrt_int: Newton's method did not converge within SQRT_INT_STEPS_MAX steps");
     }

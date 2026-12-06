@@ -1,59 +1,102 @@
 // `str::is_valid_utf8` against Unicode Table 3-7: the boundary scalars of every byte-length class,
-// the excluded overlong, surrogate and above-U+10FFFF forms, truncation and bad continuations, then a
-// decode-and-range reference proved equal on every 2-byte and 3-byte sequence and every 4-byte sequence
-// starting with a non-ASCII byte (0x80..=0xFF), plus ASCII-lead 4-byte checks.
+// the excluded overlong, surrogate and above-U+10FFFF forms, truncation and bad continuations, plus a
+// decode-and-range reference proved equal to `is_valid_utf8` for every byte sequence of every length.
 
-const fn valid(s: []u8, n: usize) bool {
-    return (unsafe str::from_raw(s.ptr, n)).is_valid_utf8();
+import std::str as str_mod;
+
+const fn ok(s: []u8) bool {
+    return (unsafe str::from_raw(s.ptr, s.len)).is_valid_utf8();
 }
 
 // Reference: decode each sequence by its bit pattern, then reject what Table 3-7 excludes.
-const fn reference(s: []u8, n: usize) bool {
+const fn reference(s: []u8) bool
+    ensures |r| r == str_mod::utf8_valid_from(s.view(), 0)
+    panics if false
+    decreases 0
+{
     let mut i: usize = 0;
-    while i < n {
+    while i < s.len
+        invariant i <= s.len
+        invariant str_mod::utf8_valid_from(s.view(), 0) == str_mod::utf8_valid_from(s.view(), i as int)
+        decreases s.len - i
+    {
         let b = s[i];
-        let mut len: usize = 0;
-        let mut cp: u32 = 0;
-        let mut min: u32 = 0;
         if b < 0x80 {
+            assert str_mod::utf8_seq_len(s.view(), i as int) == 1 by {};
             i += 1;
             continue;
-        } else if (b & 0xE0) == 0xC0 {
-            len = 2;
-            cp = b & 0x1F;
-            min = 0x80;
-        } else if (b & 0xF0) == 0xE0 {
-            len = 3;
-            cp = b & 0x0F;
-            min = 0x800;
-        } else if (b & 0xF8) == 0xF0 {
-            len = 4;
-            cp = b & 0x07;
-            min = 0x10000;
-        } else {
-            return false;
         }
-        if len > n - i {
-            return false;
-        }
-        for k in 1..len {
-            let c = s[i + k];
-            if (c & 0xC0) != 0x80 {
+        if (b & 0xE0) == 0xC0 {
+            if s.len - i < 2 {
+                assert str_mod::utf8_seq_len(s.view(), i as int) == 0 by {};
                 return false;
             }
-            cp = cp << 6 | (c & 0x3F) as u32;
-        }
-        if cp < min || cp > 0x10FFFF || cp >= 0xD800 && cp <= 0xDFFF {
+            let c1 = s[i + 1];
+            if (c1 & 0xC0) != 0x80 {
+                assert str_mod::utf8_seq_len(s.view(), i as int) == 0 by {};
+                return false;
+            }
+            let cp = (b & 0x1F) as u32 << 6 | (c1 & 0x3F) as u32;
+            if cp < 0x80 {
+                assert str_mod::utf8_seq_len(s.view(), i as int) == 0 by {};
+                return false;
+            }
+            assert str_mod::utf8_seq_len(s.view(), i as int) == 2 by {};
+            i += 2;
+        } else if (b & 0xF0) == 0xE0 {
+            if s.len - i < 3 {
+                assert str_mod::utf8_seq_len(s.view(), i as int) == 0 by {};
+                return false;
+            }
+            let c1 = s[i + 1];
+            let c2 = s[i + 2];
+            if (c1 & 0xC0) != 0x80 || (c2 & 0xC0) != 0x80 {
+                assert str_mod::utf8_seq_len(s.view(), i as int) == 0 by {};
+                return false;
+            }
+            let cp = (b & 0x0F) as u32 << 12 | (c1 & 0x3F) as u32 << 6 | (c2 & 0x3F) as u32;
+            if cp < 0x800 || cp >= 0xD800 && cp <= 0xDFFF {
+                assert str_mod::utf8_seq_len(s.view(), i as int) == 0 by {};
+                return false;
+            }
+            assert str_mod::utf8_seq_len(s.view(), i as int) == 3 by {};
+            i += 3;
+        } else if (b & 0xF8) == 0xF0 {
+            if s.len - i < 4 {
+                assert str_mod::utf8_seq_len(s.view(), i as int) == 0 by {};
+                return false;
+            }
+            let c1 = s[i + 1];
+            let c2 = s[i + 2];
+            let c3 = s[i + 3];
+            if (c1 & 0xC0) != 0x80 || (c2 & 0xC0) != 0x80 || (c3 & 0xC0) != 0x80 {
+                assert str_mod::utf8_seq_len(s.view(), i as int) == 0 by {};
+                return false;
+            }
+            let cp = (b & 0x07) as u32 << 18 | (c1 & 0x3F) as u32 << 12 | (c2 & 0x3F) as u32 << 6 | (c3 & 0x3F) as u32;
+            if cp < 0x10000 || cp > 0x10FFFF {
+                assert str_mod::utf8_seq_len(s.view(), i as int) == 0 by {};
+                return false;
+            }
+            assert str_mod::utf8_seq_len(s.view(), i as int) == 4 by {};
+            i += 4;
+        } else {
+            assert str_mod::utf8_seq_len(s.view(), i as int) == 0 by {};
             return false;
         }
-        i += len;
     }
     return true;
 }
 
-const fn ok(s: []u8) bool {
-    return valid(s, s.len);
-}
+// The build proves `str::is_valid_utf8` equal to the decode-and-range reference on every `str` of every
+// length (both satisfy `utf8_valid_from(view, 0)`).
+lemma matches_reference_for_every_str(s: str)
+    ensures s.is_valid_utf8() == str_mod::utf8_valid_from(s.view(), 0)
+{}
+
+lemma reference_matches_spec_for_every_slice(b: []u8)
+    ensures reference(b) == str_mod::utf8_valid_from(b.view(), 0)
+{}
 
 @test
 fn accepts_boundary_scalars() {
@@ -90,112 +133,4 @@ fn rejects_excluded_forms() {
     assert(!ok(b"\xC2\x41"), "ASCII as second byte");
     assert(!ok(b"\xE2\x82\x28"), "ASCII as third byte");
     assert(!ok(b"\xF0\x9F\x98\x28"), "ASCII as fourth byte");
-}
-
-// The build proves the check equal to the reference on every sequence of 2, 3 and 4 bytes.
-lemma matches_reference_on_two_bytes(s: []u8)
-    requires s.len() == 4
-    ensures valid(s, 2) == reference(s, 2)
-{}
-
-lemma reference_three_bytes_are_valid(s: []u8)
-    requires s.len() == 4 && reference(s, 3)
-    ensures valid(s, 3)
-{}
-
-lemma valid_three_bytes_match_the_reference(s: []u8)
-    requires s.len() == 4 && valid(s, 3)
-    ensures reference(s, 3)
-{}
-
-lemma matches_reference_on_three_bytes(s: []u8)
-    requires s.len() == 4
-    ensures valid(s, 3) == reference(s, 3)
-{
-    if valid(s, 3) {
-        valid_three_bytes_match_the_reference(s);
-    }
-    if reference(s, 3) {
-        reference_three_bytes_are_valid(s);
-    }
-}
-
-lemma reference_four_bytes_c0_are_valid(s: []u8)
-    requires s.len() == 4 && s[0] >= 0x80 && s[0] < 0xE0 && reference(s, 4)
-    ensures valid(s, 4)
-{}
-
-lemma valid_four_bytes_c0_match_reference(s: []u8)
-    requires s.len() == 4 && s[0] >= 0x80 && s[0] < 0xE0 && valid(s, 4)
-    ensures reference(s, 4)
-{}
-
-lemma reference_four_bytes_e0_are_valid(s: []u8)
-    requires s.len() == 4 && s[0] >= 0xE0 && s[0] < 0xF0 && reference(s, 4)
-    ensures valid(s, 4)
-{}
-
-lemma valid_four_bytes_e0_match_reference(s: []u8)
-    requires s.len() == 4 && s[0] >= 0xE0 && s[0] < 0xF0 && valid(s, 4)
-    ensures reference(s, 4)
-{}
-
-lemma reference_four_bytes_f0_are_valid(s: []u8)
-    requires s.len() == 4 && s[0] >= 0xF0 && reference(s, 4)
-    ensures valid(s, 4)
-{}
-
-lemma valid_four_bytes_f0_match_reference(s: []u8)
-    requires s.len() == 4 && s[0] >= 0xF0 && valid(s, 4)
-    ensures reference(s, 4)
-{}
-
-// Every 4-byte sequence starting with a non-ASCII byte (all 2-, 3-, and 4-byte lead classes plus stray
-// continuations) matches the reference across all 2^31 inputs.
-lemma matches_reference_on_four_bytes_multibyte(s: []u8)
-    requires s.len() == 4 && s[0] >= 0x80
-    ensures valid(s, 4) == reference(s, 4)
-{
-    if s[0] < 0xE0 {
-        if valid(s, 4) {
-            valid_four_bytes_c0_match_reference(s);
-        }
-        if reference(s, 4) {
-            reference_four_bytes_c0_are_valid(s);
-        }
-    } else if s[0] < 0xF0 {
-        if valid(s, 4) {
-            valid_four_bytes_e0_match_reference(s);
-        }
-        if reference(s, 4) {
-            reference_four_bytes_e0_are_valid(s);
-        }
-    } else {
-        if valid(s, 4) {
-            valid_four_bytes_f0_match_reference(s);
-        }
-        if reference(s, 4) {
-            reference_four_bytes_f0_are_valid(s);
-        }
-    }
-}
-
-// ASCII lead followed by 3 arbitrary bytes (non-ASCII leads are proved universally above, and 3-byte tails
-// are proved universally by `matches_reference_on_three_bytes`).
-@test
-fn matches_reference_on_ascii_lead_at_length_4() {
-    let leads: []u8 = [0x00u8, 0x7F];
-    let tails: []u8 = [0x80u8, 0xBF, 0x7F, 0xC0];
-    let mut buf = [0u8; 4];
-    for li in 0..leads.len() {
-        buf[0] = leads[li];
-        for b1 in 0u32..256 {
-            buf[1] = b1 as u8;
-            for ti in 0..tails.len() {
-                buf[2] = tails[ti];
-                buf[3] = tails[ti];
-                assert_eq(valid(buf, 4), reference(buf, 4));
-            }
-        }
-    }
 }

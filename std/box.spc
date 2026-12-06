@@ -142,15 +142,15 @@ extend<T: Eq, A: Allocator> Box<T, A> as Eq {
 extend<T: Hash, A: Allocator> Box<T, A> as Hash {
     /// The payload's.
     spec fn hash_chunks(self: &Box<T, A>) Seq<Seq<u8>> {
-        return (unsafe self.ptr[0]).hash_chunks();
+        return self.get().hash_chunks();
     }
 
     lemma hash_equiv(a: &Box<T, A>, b: &Box<T, A>) {
-        T::hash_equiv(&unsafe a.ptr[0], &unsafe b.ptr[0]);
+        T::hash_equiv(a.get(), b.get());
     }
 
     pub fn hash_into<H: Hasher>(self: &Box<T, A>, h: &mut H) {
-        (unsafe self.ptr[0]).hash_into(h);
+        self.get().hash_into(h);
     }
 }
 
