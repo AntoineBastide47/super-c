@@ -1804,6 +1804,7 @@ extend Gen {
             // Each callee-saved register has a push or a store of its own.
             pair: 0,
         };
+        self.cr.lv.greedy = unsafe (*self.cr.pkg).tail;
         self.cr.lv.assign(
             b,
             &self.cr.want,
@@ -9412,9 +9413,12 @@ extend Gen {
         if p.debug {
             let b = self.cr.b();
             let nocall = self.pm || b.sig != NONE && if self.win {
-                self.sc_self && w64::pairs_in(b, b.sig) || self.sc_wide_self && w64::wide_ret(b, b.sig)
+                self.sc_self && w64::pairs_in(b, b.sig) || self.sc_wide_self && (w64::wide_ret(b, b.sig) || w64::wide_arg(
+                    b,
+                    b.sig,
+                ))
             } else {
-                self.sc_wide_self && cc::sc_ret_differs(b, b.sig, self.cr.ptr, self.cr.vregs)
+                self.sc_wide_self && cc::sc_differs(b, b.sig, self.cr.ptr, self.cr.vregs)
             };
             dw::rows(o, b, k2, size, lead, &self.cr.rows, body_end, 1, nocall);
         }

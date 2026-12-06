@@ -25,6 +25,7 @@ import ast::ast as ast;
 pub(package) const THUNK_WIN64: u8 = 0;
 pub(package) const THUNK_SYSV: u8 = 1;
 pub(package) const THUNK_AAPCS64: u8 = 2;
+pub(package) const THUNK_APPLE_AAPCS64: u8 = 3;
 
 /// Integer argument register of position `k` (0 to 3): rcx, rdx, r8, r9.
 pub(package) const fn gp_arg(k: u32) u8 {
@@ -74,6 +75,44 @@ pub(package) const fn wide_ret(b: &Body, sig: u32) bool {
     }
     let n = b.pool[(rt & ~AGG) as usize];
     return n > 16 && n <= 32;
+}
+
+/// Whether signature `sig` of body `b` passes a 17 to 32 byte aggregate argument in registers under Super-C's
+/// own convention (`sc_wide`) where Microsoft x64 passes it by reference.
+pub(package) const fn wide_arg(b: &Body, sig: u32) bool {
+    if (b.pool[sig as usize + 1] & SIG_VARIADIC) != 0 {
+        return false;
+    }
+    let mut at: u32 = 0;
+    let rt = b.pool[sig as usize + 2];
+    if rt != T_NONE as u32 {
+        let n = size_align(b, rt, 8).0;
+        let t = rt as u8;
+        let reg_r = (rt & AGG) == 0 && is_float(t) || reg_size(n) || (rt & AGG) != 0 && (pair_size(n) || n > 16 && n <= 32) || (rt & AGG) == 0 && t == T_I128 || (rt & AGG) != 0 && int128(
+            b,
+            (rt & ~AGG) as usize,
+        );
+        if !reg_r {
+            at = 1;
+        }
+    }
+    let np = b.pool[sig as usize];
+    for k in 0..np {
+        let pt = b.pool[(sig + 3 + k) as usize];
+        let n = size_align(b, pt, 8).0;
+        if (pt & AGG) != 0 && pair_size(n) && at + 1 < 4 {
+            at += 2;
+            continue;
+        }
+        if (pt & AGG) != 0 && n > 16 && n <= 32 {
+            let nr = (n + 7) / 8;
+            if at + nr <= 4 {
+                return true;
+            }
+        }
+        at += 1;
+    }
+    return false;
 }
 
 /// The layout of signature `sig` of body `b` (`ptr`-byte pointers), by Super-C's own convention when `sc`
@@ -159,6 +198,24 @@ pub(package) fn classify(b: &Body, sig: u32, ptr: u32, sc: bool, sc_wide: bool, 
             at += 2;
             out.locs.push(loc);
             continue;
+        }
+        if wide && agg && n > 16 && n <= 32 {
+            let nr = (n + 7) / 8;
+            if at + nr <= 4 {
+                loc.kind = L_REG;
+                loc.n = nr as u8;
+                for j in 0..nr {
+                    let s = if n - 8 * j < 8 {
+                        n - 8 * j
+                    } else {
+                        8
+                    };
+                    out.parts.push(Part { reg: gp_arg(at + j), v: false, size: s as u8, off: 8 * j });
+                }
+                at += nr;
+                out.locs.push(loc);
+                continue;
+            }
         }
         if at < 4 {
             if byref {
@@ -346,12 +403,12 @@ fn needs_thunk(p: &Package, s: u32, kind: u8) bool {
     let b = body_at(p, k);
     let wide = !pl::preserve_most(p, s, b.pool[sig as usize + 1]);
     if kind == THUNK_WIN64 {
-        return pairs_in(b, sig) || wide && wide_ret(b, sig);
+        return pairs_in(b, sig) || wide && (wide_ret(b, sig) || wide_arg(b, sig));
     }
     if kind == THUNK_SYSV {
-        return wide && sv::sc_ret_differs(b, sig, p.ptr_bytes, p.vec_regs);
+        return wide && sv::sc_differs(b, sig, p.ptr_bytes, p.vec_regs);
     }
-    return wide && a64::sc_ret_differs(b, sig, p.ptr_bytes);
+    return wide && a64::sc_differs(b, sig, p.ptr_bytes, kind == THUNK_APPLE_AAPCS64, p.vec_regs);
 }
 
 // Body `k` of `p`'s bodies, then of its `decls`.

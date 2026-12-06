@@ -1006,14 +1006,18 @@ pub(package) fn diff_build_in(p: cli::Proj, opts: []str) DiffBuild {
     }
     let mut c = false;
     let mut checked = false;
+    let mut wrap = false;
     for o in opts {
         c = c || o == "--emit-c";
         checked = checked || o == "--profile=checked";
+        wrap = wrap || o == "--profile=wrap";
     }
     p.mkfile(
         "build.toml",
         if checked {
             "bin = \"prog\"\nroot = \"main.spc\"\n\n[profile.checked]\nopt-level = 3\noverflow-checks = true\n"
+        } else if wrap {
+            "bin = \"prog\"\nroot = \"main.spc\"\n\n[profile.wrap]\nopt-level = 3\noverflow-checks = false\n"
         } else {
             "bin = \"prog\"\nroot = \"main.spc\"\n"
         },

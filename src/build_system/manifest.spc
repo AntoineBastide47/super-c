@@ -23,7 +23,7 @@ pub(package) struct Profile<'a> {
     /// `lockdep`: the runtime's lock-order checks are compiled in (the build constant LOCKDEP); SC_LOCK_ORDER
     /// switches their reports on.
     pub(package) lockdep: bool,
-    /// `overflow-checks`: 1 traps integer overflow, 0 wraps it, -1 follows `opt`.
+    /// `overflow-checks`: 1 traps integer overflow, 0 wraps it, -1 uses the default (traps).
     pub(package) overflow_checks: i32,
     /// `target-features`: the CPU features to enable; set (`has_features`), it replaces the build's list.
     pub(package) target_features: Vector<String>,
@@ -452,13 +452,10 @@ extend Profile {
     }
 }
 
-/// Whether integer overflow wraps instead of trapping: `overflow-checks` (`checks`) false, or without the
-/// key (-1) an `opt-level` (`opt`) of 2, 3, "s" or "z".
-pub(package) const fn wraps(checks: i32, opt: i32) bool {
-    if checks >= 0 {
-        return checks == 0;
-    }
-    return opt >= 2;
+/// Whether integer overflow wraps instead of trapping: only when `overflow-checks` (`checks`) is
+/// explicitly false (0). Without the key (-1), overflow traps at every `opt-level`.
+pub(package) const fn wraps(checks: i32, _opt: i32) bool {
+    return checks == 0;
 }
 
 /// A manifest holding nothing but the built-in profiles, for a build with no `build.toml` to read them

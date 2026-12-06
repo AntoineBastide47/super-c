@@ -7,6 +7,7 @@ import lir::parse as lparse;
 import lir::eval as leval;
 import lir::opt as lopt;
 import lir::run as lrun;
+import lir::hold as lhold;
 import lir::inline as il;
 import lir::loops as lu;
 import tests::harness as h;
@@ -340,9 +341,9 @@ fn opt_two_more(v: &mut Vector<u32>, x: u32) {
 fn opt_bump(s: []mut u32, f: bool) {
     for k in 0..s.len() {
         if f {
-            s[k] += 1;
+            s[k] = s[k].wrapping_add(1);
         } else {
-            s[k] -= 1;
+            s[k] = s[k].wrapping_sub(1);
         }
     }
 }
@@ -936,7 +937,7 @@ fn release_opt_pipeline_end_to_end() {
     // Constant-argument specialization.
     let m = printed(t, "opt_cp_mode.cp2");
     assert(
-        m.contains("sig (i32) -> i32") && m.contains("mul.i32") && !m.contains("udiv") && printed(t, "opt_cp_mode").contains(
+        m.contains("sig (i32) -> i32") && m.contains("mulo.u.i32") && !m.contains("udiv") && printed(t, "opt_cp_mode").contains(
             "udiv",
         ),
         "the copy of mode multiplies; mode keeps its division for the instance's call",
@@ -1655,7 +1656,7 @@ fn an_always_inline_callee_inlines_whatever_its_size() {
 // target's sysroot; the optimizer prints before it.
 @test
 fn vector_loops_interleave_the_targets_copies() {
-    let src = "@noinline\nfn xt_vsum(s: []u32) u32 {\n    let mut t: u32 = 0;\n    for i in 0..s.len() {\n        t += s[i];\n    }\n    return t;\n}\n\n@noinline\nfn xt_mh(a: u64, b: u64) u64 {\n    return ((a as u128 * b as u128) >> 64) as u64;\n}\n\n@noinline\nfn xt_cls(c: u8) u8 {\n    return switch c {\n        97..=122 => 1,\n        65..=90 => 1,\n        48..=57 => 2,\n        32 | 9 | 10 => 3,\n        _ => 0,\n    };\n}\n\n@noinline\nfn xt_q4(x: i32) i32 {\n    return x / 4;\n}\n\nfn main(args: Vector<str>) i32 {\n    let n = args.len() as u64;\n    let v: [u32; 3] = [1, 2, n as u32];\n    return xt_vsum(v[0..3]) as i32 - 4 + (xt_mh(n, n) + xt_cls(n as u8) as u64) as i32 + xt_q4(n as i32);\n}\n";
+    let src = "@noinline\nfn xt_vsum(s: []u32) u32 {\n    let mut t: u32 = 0;\n    for i in 0..s.len() {\n        t = t.wrapping_add(s[i]);\n    }\n    return t;\n}\n\n@noinline\nfn xt_mh(a: u64, b: u64) u64 {\n    return ((a as u128 * b as u128) >> 64) as u64;\n}\n\n@noinline\nfn xt_cls(c: u8) u8 {\n    return switch c {\n        97..=122 => 1,\n        65..=90 => 1,\n        48..=57 => 2,\n        32 | 9 | 10 => 3,\n        _ => 0,\n    };\n}\n\n@noinline\nfn xt_q4(x: i32) i32 {\n    return x / 4;\n}\n\nfn main(args: Vector<str>) i32 {\n    let n = args.len() as u64;\n    let v: [u32; 3] = [1, 2, n as u32];\n    return xt_vsum(v[0..3]) as i32 - 4 + (xt_mh(n, n) + xt_cls(n as u8) as u64) as i32 + xt_q4(n as i32);\n}\n";
     let cases: [(str, u32); 3] = [
         ("--target=wasm", 2),
         ("--target=linux --arch=aarch64", 2),
@@ -15009,11 +15010,11 @@ b0(v0: i64):
     let m = text_of(&a, "mixed");
     assert(!m.contains("slot") && m.contains("bitcast"), m.as_str());
     let c = text_of(&a, "across");
-    assert(c.contains("slot"), c.as_str());
+    assert(!c.contains("slot"), c.as_str());
     let r = text_of(&a, "round");
     assert(!r.contains("slot") && !r.contains("or.") && !r.contains("shl"), r.as_str());
     let d = text_of(&a, "inside");
-    assert(d.contains("slot"), d.as_str());
+    assert(!d.contains("slot"), d.as_str());
     let x: []u64 = [0x1122334455667788];
     same_result(&b, &a, "parts", x, 0x11223344 + 0x77);
     same_result(&b, &a, "round", x, 0x1122334455667788 + 0x77);
@@ -15393,7 +15394,7 @@ b0(v0: i64):
         wrote.as_str().find("slotaddr") >= 0 && wrote.as_str().find("load.i64") < wrote.as_str().find("store v1"),
         "a write to the source keeps the copy",
     );
-    assert(text_of(&a, "big").as_str().find("memcpy") >= 0, "a larger aggregate keeps its copy");
+    assert(text_of(&a, "big").as_str().find("slotaddr") >= 0, "a larger aggregate keeps its copy");
     // pick: 5 - 1; wrote: 5 - 1, the copy's bytes from before the store, which then writes 1 over the 5;
     // big: 1 - 100.
     let args: [u64; 1] = [5];
@@ -15528,7 +15529,7 @@ b0(v0: i64):
     }
     for name in ["cmpd", "wrt", "shr"] {
         let t = text_of(&a, name);
-        assert(t.as_str().find("memcpy") >= 0, t.as_str());
+        assert(t.as_str().find("slotaddr") >= 0, t.as_str());
     }
     // ronly, excl, shr: 9 - 2 each; cmpd: 0 (a copy); wrt: 10 - 2 (its copy written); the source's 9.
     let args: [u64; 1] = [9];
@@ -20767,7 +20768,7 @@ b0:
     let mut err = String::new();
     let mut pk = lparse::parse(text, &mut err).unwrap();
     let other = profile_parse("other\t4\n");
-    assert(!lrun::profile_use(&mut pk, &other, true), "a profile of another program");
+    assert(!lrun::profile_use(&mut pk, &other), "a profile of another program");
     assert(!pk.syms[pk.find_symbol("never") as usize].cold, "unchanged");
     let blocks = profile_parse("f\t1 0 2\nf\t3 0 0\nf\t9\ng\t5\nbad\t1 x\nnone\t\n");
     let f = blocks.get(&fnv("f")).unwrap();
@@ -20775,14 +20776,14 @@ b0:
     assert(blocks.get(&fnv("g")).unwrap().len() == 0 && blocks.get(&fnv("bad")).is_none(), "totals and bad lines");
     assert(blocks.get(&fnv("none")).is_none(), "a line without counts");
     let ran = profile_parse("hot\t903\nmain__warm\t6\n");
-    assert(lrun::profile_use(&mut pk, &ran, true), "the profile");
+    assert(lrun::profile_use(&mut pk, &ran), "the profile");
     let hot = pk.syms[pk.find_symbol("hot") as usize];
     let warm = pk.syms[pk.find_symbol("warm") as usize];
     let never = pk.syms[pk.find_symbol("never") as usize];
     assert(!hot.cold && !warm.cold && never.cold, "cold marks");
     assert(
-        hot.sect != NONE && pk.spell(hot.sect) == ".text.hot" && warm.sect == hot.sect && never.sect == NONE,
-        "hot text",
+        hot.hot && warm.hot && !never.hot && hot.sect == NONE && warm.sect == NONE && never.sect == NONE,
+        "hot marks",
     );
 }
 
@@ -21028,7 +21029,7 @@ b1(v5: i64, v6: i64):
 b2(v10: i64):
   store v10, v2 align 3
   store v1, v2+8 align 3
-  v11 = load.i64 v2+4 align 2
+  v11 = load.i64 v2+4 align 2 volatile
   ret v11
 fn @all
   sig (i64, i64, i64) -> i64
@@ -21048,7 +21049,7 @@ b2:
   store v6, v3 align 3
   jmp b3
 b3:
-  v7 = load.i64 v3+4 align 2
+  v7 = load.i64 v3+4 align 2 volatile
   store v0, v3+8 align 3
   ret v7
 fn @some
@@ -21067,7 +21068,7 @@ b1:
 b2:
   jmp b3
 b3:
-  v6 = load.i64 v3+4 align 2
+  v6 = load.i64 v3+4 align 2 volatile
   ret v6
 )",
     );
@@ -21128,7 +21129,7 @@ b1(v5: i64):
 b2:
   store v0, v2+120 align 3
   store v1, v2+128 align 3
-  v8 = load.i64 v2+124 align 2
+  v8 = load.i64 v2+124 align 2 volatile
   ret v8
 fn @field
   sig (i64, i64) -> i64
@@ -21149,7 +21150,7 @@ b2:
   jmp b3
 b3:
   store v0, v3+8 align 3
-  v7 = load.i64 v3+4 align 2
+  v7 = load.i64 v3+4 align 2 volatile
   ret v7
 fn @index
   sig (i64, i64) -> i64
@@ -21199,7 +21200,7 @@ b0(v0: i64, v1: i64):
   v2 = slotaddr s0
   store v0, v2 align 3
   store v1, v2+8 align 3
-  v3 = load.i64 v2+4 align 2
+  v3 = load.i64 v2+4 align 2 volatile
   store v0, v2+8 align 3
   ret v3
 fn @hoist
@@ -22704,9 +22705,9 @@ b0:
 )";
     let (before, after) = optimized_copying(lir, 16);
     let ps = text_of(&after, "push_self");
-    assert(ps.as_str().find("memcpy") >= 0, ps.as_str());
+    assert(ps.as_str().find("slotaddr") >= 0, ps.as_str());
     let rs = text_of(&after, "replace_self");
-    assert(rs.as_str().find("memcpy") >= 0, rs.as_str());
+    assert(rs.as_str().find("slotaddr") >= 0, rs.as_str());
     let mut e0 = leval::Eval::new(&before);
     let mut e1 = leval::Eval::new(&after);
     let r0 = e0.run(before.find_symbol("driver"), []);
@@ -25655,4 +25656,991 @@ b0(v0: ptr):
     let mut err = String::new();
     let pk = lparse::parse(lir, &mut err).unwrap();
     verified(&pk);
+}
+
+// Partial SROA promotes disjoint clean byte ranges of a non-escaping slot even when another disjoint
+// range of the same slot has a volatile access that must remain in memory.
+@test
+fn partial_sroa_promotes_clean_disjoint_field_around_volatile() {
+    let lir = M"(lir ptr 8
+sym @f fn global
+fn @f
+  sig (i64, i64) -> i64
+  slot s0 size 16 align 3
+b0(v0: i64, v1: i64):
+  v2 = slotaddr s0
+  store v0, v2 align 3
+  store v1, v2+8 align 3 volatile
+  v3 = load.i64 v2 align 3
+  v4 = load.i64 v2+8 align 3 volatile
+  v5 = add.i64 v3, v4
+  ret v5
+)";
+    let (_before, after) = optimized(lir);
+    let b = &after.bodies[0];
+    let mut non_vol_loads: u32 = 0;
+    let mut vol_loads: u32 = 0;
+    for i in 0..b.insts.len() {
+        let t = b.insts[i];
+        if t.op == O_LOAD {
+            if (t.aux & MEM_VOLATILE) != 0 {
+                vol_loads += 1;
+            } else {
+                non_vol_loads += 1;
+            }
+        }
+    }
+    assert_eq(non_vol_loads, 0);
+    assert_eq(vol_loads, 1);
+}
+
+// `profile_use` must never mark a `@unsafe(naked)` function cold/preserve-most (since `-fblock-counts`
+// does not instrument naked functions), and `Sym.hot` must keep `sc_conv` and `sc_wide_ret` intact.
+@test
+fn profile_use_skips_naked_and_hot_keeps_sc_conv() {
+    let lir = M"(lir ptr 8
+sym @hot_fn fn global
+sym @swap_naked fn local
+fn @hot_fn
+  sig (i64) -> i64
+b0(v0: i64):
+  ret v0
+fn @swap_naked
+  sig (ptr, ptr) -> void
+b0(v0: ptr, v1: ptr):
+  ret
+)";
+    let mut err = String::new();
+    let mut pk = lparse::parse(lir, &mut err).unwrap();
+    let s_hot = pk.find_symbol("hot_fn");
+    let s_naked = pk.find_symbol("swap_naked");
+    pk.bodies.index_mut(pk.syms[s_naked as usize].def as usize).naked = true;
+    let prof = lrun::profile_parse("hot_fn\t100\n");
+    assert(lrun::profile_use(&mut pk, &prof), "profile_use matches hot_fn");
+    assert(pk.syms[s_hot as usize].hot, "executed hot_fn marked Sym.hot");
+    assert_eq(pk.syms[s_hot as usize].sect, NONE);
+    assert(place::sc_conv(&pk, s_hot), "Sym.hot preserves sc_conv");
+    assert(place::sc_wide_ret(&pk, s_hot, 0), "Sym.hot preserves sc_wide_ret");
+    assert(!pk.syms[s_naked as usize].cold, "naked function must not be marked cold by profile_use");
+    assert(!place::preserve_most(&pk, s_naked, 0), "naked function must never use preserve_most");
+}
+
+// Proved `Body.rels` entry relations (`k1 <u k2`) seed `Opt` GVN so redundant comparisons fold to constants,
+// and `RET_RANGE_PARAM` in `Body.ranges` feeds `BodySum` (`RET_RANGE`) for callers.
+@test
+fn prover_entry_rels_and_ret_range_fold_in_lir_opt() {
+    let lir = M"(lir ptr 8
+sym @bounded fn local noinline
+sym @caller fn global
+fn @bounded
+  sig (i64, i64) -> i64
+b0(v0: i64, v1: i64):
+  v2 = icmp.ult v0, v1
+  br v2, b1, b2
+b1:
+  ret v0
+b2:
+  v3 = iconst.i64 99
+  ret v3
+fn @caller
+  sig (i64, i64) -> i8
+b0(v0: i64, v1: i64):
+  v2 = call.i64 @bounded(v0, v1) : (i64, i64) -> i64
+  v3 = iconst.i64 100
+  v4 = icmp.slt v2, v3
+  ret v4
+)";
+    let mut err = String::new();
+    let mut pk = lparse::parse(lir, &mut err).unwrap();
+    let s_b = pk.find_symbol("bounded");
+    let bd = pk.syms[s_b as usize].def as usize;
+    // Seed `v0 <u v1` (`REL_LT`, unsigned) and proved `ensures` return range `[0, 50]` on `bounded`.
+    pk.bodies.index_mut(bd).rels.push(0u64 << 36 | 1u64 << 12 | REL_LT);
+    pk.bodies.index_mut(bd).ranges.push(RET_RANGE_PARAM << 1 | 1u64);
+    pk.bodies.index_mut(bd).ranges.push(0u64);
+    pk.bodies.index_mut(bd).ranges.push(50u64);
+    let sealed = Vector::<bool>::new();
+    lrun::optimize(
+        &mut pk,
+        &sealed,
+        lopt::Config {
+            inline: il::SPEED,
+            loops: lu::Budgets {
+                peel: 0,
+                partial: 0,
+                version: 0,
+                version_checks: u32::MAX,
+                unswitch: 0,
+                rotate: 0,
+                vector: 0,
+                interleave: 0,
+                fin: 0,
+            },
+            jobs: 1,
+        },
+    );
+    // `bounded`'s `icmp.ult v0, v1` folds to true, leaving one block returning v0.
+    let b_after = &pk.bodies[pk.syms[s_b as usize].def as usize];
+    assert_eq(b_after.blocks.len(), 1);
+    // `caller`'s `v2 <s 100` folds to constant 1 using `bounded`'s proved `RET_RANGE_PARAM` `[0, 50]`.
+    let s_c = pk.find_symbol("caller");
+    let c_after = &pk.bodies[pk.syms[s_c as usize].def as usize];
+    let mut has_icmp = false;
+    for i in 0..c_after.insts.len() {
+        if c_after.insts[i].op == O_ICMP {
+            has_icmp = true;
+        }
+    }
+    assert(!has_icmp, "proved return range [0, 50] folds caller's `< 100` comparison");
+}
+
+// Helper for overflow-check elimination tests: counts remaining O_ADDO/O_SUBO/O_MULO in `sym_name`.
+const fn count_checked_ops(pk: &Package, sym_name: str) usize {
+    let s = pk.find_symbol(sym_name);
+    let b = &pk.bodies[pk.syms[s as usize].def as usize];
+    let mut n: usize = 0;
+    for i in 0..b.insts.len() {
+        let op = b.insts[i].op;
+        if op == O_ADDO || op == O_SUBO || op == O_MULO {
+            n += 1;
+        }
+    }
+    return n;
+}
+
+fn opt_lir_no_loops(lir: str) Package {
+    let mut err = String::new();
+    let mut pk = lparse::parse(lir, &mut err).unwrap();
+    let sealed = Vector::<bool>::new();
+    lrun::optimize(
+        &mut pk,
+        &sealed,
+        lopt::Config {
+            inline: il::SPEED,
+            loops: lu::Budgets {
+                peel: 0,
+                partial: 0,
+                version: 0,
+                version_checks: u32::MAX,
+                unswitch: 0,
+                rotate: 0,
+                vector: 0,
+                interleave: 0,
+                fin: 0,
+            },
+            jobs: 1,
+        },
+    );
+    return pk;
+}
+
+// Rule 1: unsigned `subo` eliminates when `a >=u b` is proved by `lbound`, `rel`, transitive `note_le`,
+// structural monotone ops (`&`, `%u`, `>>u`), or equality; unproved subtractions keep `subo`.
+@test
+fn overflow_elim_unsigned_subo() {
+    let lir = M"(lir ptr 8
+sym @sub_gt_zero fn global
+sym @sub_ge fn global
+sym @sub_lt fn global
+sym @sub_chain fn global
+sym @sub_rem fn global
+sym @sub_eq fn global
+sym @sub_unproved fn global
+sym @sub_unsafe_zero fn global
+fn @sub_gt_zero
+  sig (i64) -> i64
+b0(v0: i64):
+  v1 = iconst.i64 0
+  v2 = icmp.ugt v0, v1
+  br v2, b1, b3
+b1:
+  v3 = iconst.i64 1
+  v4, v5 = subo.u.i64 v0, v3
+  br v5, b2, b4
+b2: cold
+  panic "attempt to subtract with overflow"
+b3:
+  ret v1
+b4:
+  ret v4
+fn @sub_ge
+  sig (i64, i64) -> i64
+b0(v0: i64, v1: i64):
+  v2 = icmp.uge v0, v1
+  br v2, b1, b3
+b1:
+  v3, v4 = subo.u.i64 v0, v1
+  br v4, b2, b4
+b2: cold
+  panic "attempt to subtract with overflow"
+b3:
+  v5 = iconst.i64 0
+  ret v5
+b4:
+  ret v3
+fn @sub_lt
+  sig (i64, i64) -> i64
+b0(v0: i64, v1: i64):
+  v2 = icmp.ult v0, v1
+  br v2, b1, b3
+b1:
+  v3, v4 = subo.u.i64 v1, v0
+  br v4, b2, b4
+b2: cold
+  panic "attempt to subtract with overflow"
+b3:
+  v5 = iconst.i64 0
+  ret v5
+b4:
+  ret v3
+fn @sub_chain
+  sig (i64, i64, i64) -> i64
+b0(v0: i64, v1: i64, v2: i64):
+  v3 = icmp.ule v0, v1
+  br v3, b1, b4
+b1:
+  v4 = icmp.ule v1, v2
+  br v4, b2, b4
+b2:
+  v5, v6 = subo.u.i64 v2, v0
+  br v6, b3, b5
+b3: cold
+  panic "attempt to subtract with overflow"
+b4:
+  v7 = iconst.i64 0
+  ret v7
+b5:
+  ret v5
+fn @sub_rem
+  sig (i64) -> i64
+b0(v0: i64):
+  v1 = iconst.i64 4
+  v2 = urem.i64 v0, v1
+  v3, v4 = subo.u.i64 v0, v2
+  br v4, b1, b2
+b1: cold
+  panic "attempt to subtract with overflow"
+b2:
+  ret v3
+fn @sub_eq
+  sig (i64, i64) -> i64
+b0(v0: i64, v1: i64):
+  v2 = icmp.eq v0, v1
+  br v2, b1, b3
+b1:
+  v3, v4 = subo.u.i64 v0, v1
+  br v4, b2, b4
+b2: cold
+  panic "attempt to subtract with overflow"
+b3:
+  ret v0
+b4:
+  ret v3
+fn @sub_unproved
+  sig (i64, i64) -> i64
+b0(v0: i64, v1: i64):
+  v2, v3 = subo.u.i64 v0, v1
+  br v3, b1, b2
+b1: cold
+  panic "attempt to subtract with overflow"
+b2:
+  ret v2
+fn @sub_unsafe_zero
+  sig (i64, i64) -> i64
+b0(v0: i64, v1: i64):
+  v2 = icmp.ult v0, v1
+  br v2, b1, b3
+b1:
+  v3 = iconst.i64 1
+  v4, v5 = subo.u.i64 v0, v3
+  br v5, b2, b4
+b2: cold
+  panic "attempt to subtract with overflow"
+b3:
+  ret v0
+b4:
+  ret v4
+)";
+    let pk = opt_lir_no_loops(lir);
+    assert_eq(count_checked_ops(&pk, "sub_gt_zero"), 0);
+    assert_eq(count_checked_ops(&pk, "sub_ge"), 0);
+    assert_eq(count_checked_ops(&pk, "sub_lt"), 0);
+    assert_eq(count_checked_ops(&pk, "sub_chain"), 0);
+    assert_eq(count_checked_ops(&pk, "sub_rem"), 0);
+    assert_eq(count_checked_ops(&pk, "sub_eq"), 0);
+    assert_eq(count_checked_ops(&pk, "sub_unproved"), 1);
+    assert_eq(count_checked_ops(&pk, "sub_unsafe_zero"), 1);
+}
+
+// Rule 2: signed `addo` / `subo` / `mulo` eliminate via `srange` in `i128` and strict `<s` bounds,
+// while ranges that can exceed `[tmin, tmax]` keep their checks.
+@test
+fn overflow_elim_signed_ranges() {
+    let lir = M"(lir ptr 8
+sym @signed_bounded fn global
+sym @signed_nonneg_sub fn global
+sym @signed_lt_inc_dec fn global
+sym @signed_le_keeps fn global
+sym @signed_i8_overflow_keeps fn global
+sym @signed_min_neg1_keeps fn global
+fn @signed_bounded
+  sig (i64, i64) -> i64
+b0(v0: i64, v1: i64):
+  v2 = iconst.i64 -1000
+  v3 = iconst.i64 1000
+  v4 = icmp.sge v0, v2
+  br v4, b1, b7
+b1:
+  v5 = icmp.sle v0, v3
+  br v5, b2, b7
+b2:
+  v6 = icmp.sge v1, v2
+  br v6, b3, b7
+b3:
+  v7 = icmp.sle v1, v3
+  br v7, b4, b7
+b4:
+  v8, v9 = addo.s.i64 v0, v1
+  br v9, b8, b5
+b5:
+  v10, v11 = subo.s.i64 v8, v1
+  br v11, b8, b6
+b6:
+  v12, v13 = mulo.s.i64 v10, v1
+  br v13, b8, b9
+b7:
+  v14 = iconst.i64 0
+  ret v14
+b8: cold
+  panic "attempt to add with overflow"
+b9:
+  ret v12
+fn @signed_nonneg_sub
+  sig (i64, i64) -> i64
+b0(v0: i64, v1: i64):
+  v2 = iconst.i64 0
+  v3 = icmp.sge v0, v2
+  br v3, b1, b4
+b1:
+  v4 = icmp.sge v1, v2
+  br v4, b2, b4
+b2:
+  v5, v6 = subo.s.i64 v0, v1
+  br v6, b3, b5
+b3: cold
+  panic "attempt to subtract with overflow"
+b4:
+  ret v2
+b5:
+  ret v5
+fn @signed_lt_inc_dec
+  sig (i64, i64) -> i64
+b0(v0: i64, v1: i64):
+  v2 = icmp.slt v0, v1
+  br v2, b1, b4
+b1:
+  v3 = iconst.i64 1
+  v4, v5 = addo.s.i64 v0, v3
+  br v5, b3, b2
+b2:
+  v6, v7 = subo.s.i64 v1, v3
+  br v7, b3, b5
+b3: cold
+  panic "attempt to add with overflow"
+b4:
+  ret v0
+b5:
+  v8 = xor.i64 v4, v6
+  ret v8
+fn @signed_le_keeps
+  sig (i64, i64) -> i64
+b0(v0: i64, v1: i64):
+  v2 = icmp.sle v0, v1
+  br v2, b1, b3
+b1:
+  v3 = iconst.i64 1
+  v4, v5 = addo.s.i64 v0, v3
+  br v5, b2, b4
+b2: cold
+  panic "attempt to add with overflow"
+b3:
+  ret v0
+b4:
+  ret v4
+fn @signed_i8_overflow_keeps
+  sig (i8, i8) -> i8
+b0(v0: i8, v1: i8):
+  v2 = iconst.i8 0
+  v3 = iconst.i8 100
+  v4 = icmp.sge v0, v2
+  br v4, b1, b5
+b1:
+  v5 = icmp.sle v0, v3
+  br v5, b2, b5
+b2:
+  v6 = icmp.sge v1, v2
+  br v6, b3, b5
+b3:
+  v7 = icmp.sle v1, v3
+  br v7, b4, b5
+b4:
+  v8, v9 = addo.s.i8 v0, v1
+  br v9, b6, b7
+b5:
+  ret v2
+b6: cold
+  panic "attempt to add with overflow"
+b7:
+  ret v8
+fn @signed_min_neg1_keeps
+  sig (i64) -> i64
+b0(v0: i64):
+  v1 = iconst.i64 0
+  v2 = icmp.sle v0, v1
+  br v2, b1, b3
+b1:
+  v3 = iconst.i64 -1
+  v4, v5 = mulo.s.i64 v0, v3
+  br v5, b2, b4
+b2: cold
+  panic "attempt to multiply with overflow"
+b3:
+  ret v0
+b4:
+  ret v4
+)";
+    let pk = opt_lir_no_loops(lir);
+    assert_eq(count_checked_ops(&pk, "signed_bounded"), 0);
+    assert_eq(count_checked_ops(&pk, "signed_nonneg_sub"), 0);
+    assert_eq(count_checked_ops(&pk, "signed_lt_inc_dec"), 0);
+    assert_eq(count_checked_ops(&pk, "signed_le_keeps"), 1);
+    assert_eq(count_checked_ops(&pk, "signed_i8_overflow_keeps"), 1);
+    assert_eq(count_checked_ops(&pk, "signed_min_neg1_keeps"), 1);
+}
+
+// Rule 3: loop counter steps (`i + 1` under `<u`, `<s`, `!=` from 0; `i - 1` under `>u 0` / `>s lo`)
+// lose their overflow checks; `<=u n` keeps its check because `n` can be `u64::MAX`.
+@test
+fn overflow_elim_loop_counters() {
+    let lir = M"(lir ptr 8
+sym @loop_ult fn global
+sym @loop_slt fn global
+sym @loop_ne_from_zero fn global
+sym @loop_down_u fn global
+sym @loop_down_s fn global
+sym @loop_ule_keeps fn global
+fn @loop_ult
+  sig (i64) -> i64
+b0(v0: i64):
+  v1 = iconst.i64 0
+  v2 = iconst.i64 1
+  jmp b1(v1, v1)
+b1(v3: i64, v4: i64):
+  v5 = icmp.ult v3, v0
+  br v5, b2, b4
+b2:
+  v6 = xor.i64 v4, v3
+  v7, v8 = addo.u.i64 v3, v2
+  br v8, b3, b1(v7, v6)
+b3: cold
+  panic "attempt to add with overflow"
+b4:
+  ret v4
+fn @loop_slt
+  sig (i64) -> i64
+b0(v0: i64):
+  v1 = iconst.i64 0
+  v2 = iconst.i64 1
+  jmp b1(v1, v1)
+b1(v3: i64, v4: i64):
+  v5 = icmp.slt v3, v0
+  br v5, b2, b4
+b2:
+  v6 = xor.i64 v4, v3
+  v7, v8 = addo.s.i64 v3, v2
+  br v8, b3, b1(v7, v6)
+b3: cold
+  panic "attempt to add with overflow"
+b4:
+  ret v4
+fn @loop_ne_from_zero
+  sig (i64) -> i64
+b0(v0: i64):
+  v1 = iconst.i64 0
+  v2 = iconst.i64 1
+  jmp b1(v1, v1)
+b1(v3: i64, v4: i64):
+  v5 = icmp.ne v3, v0
+  br v5, b2, b4
+b2:
+  v6 = xor.i64 v4, v3
+  v7, v8 = addo.u.i64 v3, v2
+  br v8, b3, b1(v7, v6)
+b3: cold
+  panic "attempt to add with overflow"
+b4:
+  ret v4
+fn @loop_down_u
+  sig (i64) -> i64
+b0(v0: i64):
+  v1 = iconst.i64 0
+  v2 = iconst.i64 1
+  jmp b1(v0, v1)
+b1(v3: i64, v4: i64):
+  v5 = icmp.ugt v3, v1
+  br v5, b2, b4
+b2:
+  v6 = xor.i64 v4, v3
+  v7, v8 = subo.u.i64 v3, v2
+  br v8, b3, b1(v7, v6)
+b3: cold
+  panic "attempt to subtract with overflow"
+b4:
+  ret v4
+fn @loop_down_s
+  sig (i64, i64) -> i64
+b0(v0: i64, v1: i64):
+  v2 = iconst.i64 0
+  v3 = iconst.i64 1
+  jmp b1(v0, v2)
+b1(v4: i64, v5: i64):
+  v6 = icmp.sgt v4, v1
+  br v6, b2, b4
+b2:
+  v7 = xor.i64 v5, v4
+  v8, v9 = subo.s.i64 v4, v3
+  br v9, b3, b1(v8, v7)
+b3: cold
+  panic "attempt to subtract with overflow"
+b4:
+  ret v5
+fn @loop_ule_keeps
+  sig (i64) -> i64
+b0(v0: i64):
+  v1 = iconst.i64 0
+  v2 = iconst.i64 1
+  jmp b1(v1, v1)
+b1(v3: i64, v4: i64):
+  v5 = icmp.ule v3, v0
+  br v5, b2, b4
+b2:
+  v6 = xor.i64 v4, v3
+  v7, v8 = addo.u.i64 v3, v2
+  br v8, b3, b1(v7, v6)
+b3: cold
+  panic "attempt to add with overflow"
+b4:
+  ret v4
+)";
+    let pk = opt_lir_no_loops(lir);
+    assert_eq(count_checked_ops(&pk, "loop_ult"), 0);
+    assert_eq(count_checked_ops(&pk, "loop_slt"), 0);
+    assert_eq(count_checked_ops(&pk, "loop_ne_from_zero"), 0);
+    assert_eq(count_checked_ops(&pk, "loop_down_u"), 0);
+    assert_eq(count_checked_ops(&pk, "loop_down_s"), 0);
+    assert_eq(count_checked_ops(&pk, "loop_ule_keeps"), 1);
+}
+
+// Rule 4: bit-mask, extension, shift, rem, div and select bounds prove safe arithmetic overflow-free,
+// while masks/shifts that can still overflow keep their checks.
+@test
+fn overflow_elim_bitmask_ext_shift_bounds() {
+    let lir = M"(lir ptr 8
+sym @zext_u32_add fn global
+sym @zext_u16_mul fn global
+sym @sext_i32_ops fn global
+sym @and_mask_add fn global
+sym @lshr_u_s_add fn global
+sym @ashr_s_add fn global
+sym @urem_udiv_sel fn global
+sym @and_high_bit_keeps fn global
+sym @lshr1_signed_keeps fn global
+fn @zext_u32_add
+  sig (i32, i32) -> i64
+b0(v0: i32, v1: i32):
+  v2 = zext.i64 v0
+  v3 = zext.i64 v1
+  v4, v5 = addo.u.i64 v2, v3
+  br v5, b1, b2
+b1: cold
+  panic "attempt to add with overflow"
+b2:
+  v6, v7 = addo.s.i64 v2, v3
+  br v7, b1, b3
+b3:
+  v8 = xor.i64 v4, v6
+  ret v8
+fn @zext_u16_mul
+  sig (i16, i16) -> i64
+b0(v0: i16, v1: i16):
+  v2 = zext.i64 v0
+  v3 = zext.i64 v1
+  v4, v5 = mulo.u.i64 v2, v3
+  br v5, b1, b2
+b1: cold
+  panic "attempt to multiply with overflow"
+b2:
+  v6, v7 = mulo.s.i64 v2, v3
+  br v7, b1, b3
+b3:
+  v8 = xor.i64 v4, v6
+  ret v8
+fn @sext_i32_ops
+  sig (i32, i32) -> i64
+b0(v0: i32, v1: i32):
+  v2 = sext.i64 v0
+  v3 = sext.i64 v1
+  v4, v5 = addo.s.i64 v2, v3
+  br v5, b1, b2
+b1: cold
+  panic "attempt to add with overflow"
+b2:
+  v6, v7 = subo.s.i64 v2, v3
+  br v7, b1, b3
+b3:
+  v8, v9 = mulo.s.i64 v2, v3
+  br v9, b1, b4
+b4:
+  v10 = xor.i64 v4, v6
+  v11 = xor.i64 v10, v8
+  ret v11
+fn @and_mask_add
+  sig (i64, i64) -> i64
+b0(v0: i64, v1: i64):
+  v2 = iconst.i64 65535
+  v3 = and.i64 v0, v2
+  v4 = and.i64 v1, v2
+  v5, v6 = addo.u.i64 v3, v4
+  br v6, b1, b2
+b1: cold
+  panic "attempt to add with overflow"
+b2:
+  v7, v8 = addo.s.i64 v3, v4
+  br v8, b1, b3
+b3:
+  v9 = xor.i64 v5, v7
+  ret v9
+fn @lshr_u_s_add
+  sig (i64, i64) -> i64
+b0(v0: i64, v1: i64):
+  v2 = iconst.i64 1
+  v3 = lshr.i64 v0, v2
+  v4 = lshr.i64 v1, v2
+  v5, v6 = addo.u.i64 v3, v4
+  br v6, b1, b2
+b1: cold
+  panic "attempt to add with overflow"
+b2:
+  v7 = iconst.i64 2
+  v8 = lshr.i64 v0, v7
+  v9 = lshr.i64 v1, v7
+  v10, v11 = addo.s.i64 v8, v9
+  br v11, b1, b3
+b3:
+  v12 = xor.i64 v5, v10
+  ret v12
+fn @ashr_s_add
+  sig (i64, i64) -> i64
+b0(v0: i64, v1: i64):
+  v2 = iconst.i64 1
+  v3 = ashr.i64 v0, v2
+  v4 = ashr.i64 v1, v2
+  v5, v6 = addo.s.i64 v3, v4
+  br v6, b1, b2
+b1: cold
+  panic "attempt to add with overflow"
+b2:
+  ret v5
+fn @urem_udiv_sel
+  sig (i8, i64, i64) -> i64
+b0(v0: i8, v1: i64, v2: i64):
+  v3 = iconst.i64 1000
+  v4 = urem.i64 v1, v3
+  v5 = iconst.i64 2
+  v6 = udiv.i64 v2, v5
+  v7, v8 = addo.u.i64 v4, v6
+  br v8, b1, b2
+b1: cold
+  panic "attempt to add with overflow"
+b2:
+  v9 = select.i64 v0, v4, v3
+  v10, v11 = addo.s.i64 v9, v3
+  br v11, b1, b3
+b3:
+  v12 = xor.i64 v7, v10
+  ret v12
+fn @and_high_bit_keeps
+  sig (i32, i32) -> i32
+b0(v0: i32, v1: i32):
+  v2 = iconst.i32 -2147483648
+  v3 = and.i32 v0, v2
+  v4 = and.i32 v1, v2
+  v5, v6 = addo.u.i32 v3, v4
+  br v6, b1, b2
+b1: cold
+  panic "attempt to add with overflow"
+b2:
+  ret v5
+fn @lshr1_signed_keeps
+  sig (i64, i64) -> i64
+b0(v0: i64, v1: i64):
+  v2 = iconst.i64 1
+  v3 = lshr.i64 v0, v2
+  v4 = lshr.i64 v1, v2
+  v5, v6 = addo.s.i64 v3, v4
+  br v6, b1, b2
+b1: cold
+  panic "attempt to add with overflow"
+b2:
+  ret v5
+)";
+    let pk = opt_lir_no_loops(lir);
+    assert_eq(count_checked_ops(&pk, "zext_u32_add"), 0);
+    assert_eq(count_checked_ops(&pk, "zext_u16_mul"), 0);
+    assert_eq(count_checked_ops(&pk, "sext_i32_ops"), 0);
+    assert_eq(count_checked_ops(&pk, "and_mask_add"), 0);
+    assert_eq(count_checked_ops(&pk, "lshr_u_s_add"), 0);
+    assert_eq(count_checked_ops(&pk, "ashr_s_add"), 0);
+    assert_eq(count_checked_ops(&pk, "urem_udiv_sel"), 0);
+    assert_eq(count_checked_ops(&pk, "and_high_bit_keeps"), 1);
+    assert_eq(count_checked_ops(&pk, "lshr1_signed_keeps"), 1);
+}
+
+// `Promoter::fill_gaps` must cover uncovered bytes of `rret` aggregate-return slots (including when a body
+// has no `memcpy`), otherwise overlapping loads of different widths (e.g. an `i8` tag load and an `i64`
+// chunk copy on a 16-byte `Option<String>` on `ptr 4`) are both marked `W_SPANS` and silently evaluate to 0.
+@test
+fn rret_overlapping_loads_preserve_all_chunk_bytes() {
+    let lir = M"(lir ptr 4
+sym @make_opt fn local noinline
+sym @caller fn global
+fn @make_opt
+  layout l0 size 16 align 2 [0 i8, 4 i32, 8 i32, 12 i32]
+  sig (i8) -> l0
+b0(v0: i8, v1: ptr):
+  v2 = iconst.i8 0
+  v3 = iconst.i32 287454020
+  v4 = iconst.i32 1432778632
+  v5 = iconst.i32 -1716864052
+  store v0, v1 align 0
+  store v3, v1+4 align 2
+  store v4, v1+8 align 2
+  store v5, v1+12 align 2
+  ret
+fn @caller
+  layout l0 size 16 align 2 [0 i8, 4 i32, 8 i32, 12 i32]
+  sig (i8) -> i64
+  slot s0 size 16 align 2
+  slot s1 size 16 align 2
+b0(v0: i8):
+  v1 = slotaddr s0
+  v2 = slotaddr s1
+  call @make_opt(v0, v1) : (i8) -> l0
+  v3 = iconst.i8 0
+  v4 = load.i8 v1 align 0
+  v5 = icmp.eq v4, v3
+  br v5, b1, b2
+b1:
+  v6 = load.i64 v1 align 0
+  v7 = load.i64 v1+8 align 0
+  store v6, v2 align 0
+  store v7, v2+8 align 0
+  v8 = load.i32 v2+4 align 2
+  v9 = load.i32 v2+8 align 2
+  v10 = zext.i64 v8
+  v11 = zext.i64 v9
+  v12 = iconst.i64 32
+  v13 = shl.i64 v11, v12
+  v14 = or.i64 v10, v13
+  ret v14
+b2:
+  v15 = iconst.i64 0
+  ret v15
+)";
+    let (before, after) = optimized(lir);
+    let mut e0 = leval::Eval::new(&before);
+    let mut e1 = leval::Eval::new(&after);
+    let args0: [u64; 1] = [0];
+    let args1: [u64; 1] = [1];
+    let r0 = e0.run(before.find_symbol("caller"), args0[0..1]);
+    let r1 = e1.run(after.find_symbol("caller"), args0[0..1]);
+    assert_eq(r0.kind, leval::EV_OK);
+    assert_eq(r1.kind, leval::EV_OK);
+    assert_eq(r1.value, 0x5566778811223344u64);
+    assert_eq(r0.value, r1.value);
+    let n0 = e0.run(before.find_symbol("caller"), args1[0..1]);
+    let n1 = e1.run(after.find_symbol("caller"), args1[0..1]);
+    assert_eq(n0.kind, leval::EV_OK);
+    assert_eq(n1.kind, leval::EV_OK);
+    assert_eq(n1.value, 0u64);
+}
+
+// `const_int` in `lir::promote` must sign-extend narrow `O_ICONST` values (`i32` on `ptr 4`), otherwise a
+// negative `i32` `ptradd` index (`-1` = `0xFFFFFFFF`) is treated as `+4294967295`.
+@test
+fn promote_negative_i32_ptradd_index_preserves_slot_store() {
+    let lir = M"(lir ptr 4
+sym @f fn global
+fn @f
+  sig (i32) -> i32
+  slot s0 size 16 align 2
+b0(v0: i32):
+  v1 = slotaddr s0
+  v2 = iconst.i32 7
+  store v2, v1+4 align 2
+  v3 = ptradd v1+8 inbounds
+  v4 = iconst.i32 -1
+  v5 = ptradd v3, v4 * 4 inbounds
+  store v0, v5 align 2
+  v6 = load.i32 v1+4 align 2
+  ret v6
+)";
+    let (before, after) = optimized(lir);
+    let mut e0 = leval::Eval::new(&before);
+    let mut e1 = leval::Eval::new(&after);
+    let args: [u64; 1] = [42];
+    let r0 = e0.run(before.find_symbol("f"), args[0..1]);
+    let r1 = e1.run(after.find_symbol("f"), args[0..1]);
+    assert_eq(r0.kind, leval::EV_OK);
+    assert_eq(r1.kind, leval::EV_OK);
+    assert_eq(r0.value, 42u64);
+    assert_eq(r1.value, 42u64);
+}
+
+// `levels()` must order a mutual-recursion SCC by pre-optimization instruction count (`pre_insts`) even
+// when one unit is replayed via `lir::hold` and its post-optimization body grew larger than its caller.
+@test
+fn held_scc_levels_match_clean_build() {
+    let lir = M"(lir ptr 8
+sym @leaf fn local
+sym @a_small fn global
+sym @z_large fn global
+fn @leaf
+  sig (i64) -> i64
+b0(v0: i64):
+  v1 = iconst.i64 3
+  v2 = iconst.i64 5
+  v3 = iconst.i64 7
+  v4 = xor.i64 v0, v1
+  v5 = add.i64 v4, v2
+  v6 = xor.i64 v5, v3
+  v7 = add.i64 v6, v0
+  v8 = xor.i64 v7, v1
+  v9 = add.i64 v8, v2
+  v10 = xor.i64 v9, v3
+  v11 = add.i64 v10, v0
+  v12 = xor.i64 v11, v1
+  v13 = add.i64 v12, v2
+  v14 = xor.i64 v13, v3
+  v15 = add.i64 v14, v0
+  v16 = xor.i64 v15, v1
+  v17 = add.i64 v16, v2
+  v18 = xor.i64 v17, v3
+  v19 = add.i64 v18, v0
+  ret v19
+fn @a_small
+  sig (i64, i64) -> i64
+b0(v0: i64, v1: i64):
+  v2 = iconst.i64 1
+  v3 = sub.i64 v0, v2
+  v4 = call.i64 @leaf(v1) : (i64) -> i64
+  v5 = call.i64 @z_large(v3, v4) : (i64, i64) -> i64
+  ret v5
+fn @z_large
+  sig (i64, i64) -> i64
+b0(v0: i64, v1: i64):
+  v2 = iconst.i64 0
+  v3 = iconst.i64 3
+  v4 = iconst.i64 5
+  v5 = icmp.sle v0, v2
+  br v5, b1, b2
+b1:
+  ret v1
+b2:
+  v6 = xor.i64 v1, v3
+  v7 = add.i64 v6, v4
+  v8 = xor.i64 v7, v0
+  v9 = add.i64 v8, v3
+  v10 = xor.i64 v9, v4
+  v11 = add.i64 v10, v0
+  v12 = call.i64 @a_small(v0, v11) : (i64, i64) -> i64
+  ret v12
+)";
+    let mut err = String::new();
+    let mut clean = lparse::parse(lir, &mut err).unwrap();
+    let s_leaf = clean.find_symbol("leaf") as usize;
+    let s_small = clean.find_symbol("a_small") as usize;
+    let s_large = clean.find_symbol("z_large") as usize;
+    clean.syms.index_mut(s_leaf).unit = 0;
+    clean.syms.index_mut(s_leaf).own = true;
+    clean.syms.index_mut(s_small).unit = 0;
+    clean.syms.index_mut(s_small).own = true;
+    clean.syms.index_mut(s_large).unit = 1;
+    clean.syms.index_mut(s_large).own = true;
+    let sealed = Vector::<bool>::new();
+    let cf = lopt::Config {
+        inline: il::FAST,
+        loops: lu::Budgets {
+            peel: 0,
+            partial: 0,
+            version: 0,
+            version_checks: 0,
+            unswitch: 0,
+            rotate: 0,
+            vector: 0,
+            interleave: 0,
+            fin: 0,
+        },
+        jobs: 1,
+    };
+    let mut r0 = lrun::Run::new(&mut clean, &sealed, cf);
+    for k in 0..r0.order.len() {
+        r0.job(r0.order[k]);
+    }
+    r0.finish(&mut clean);
+    let mut want = Vector::<bool>::new();
+    want.push(true);
+    want.push(false);
+    let us = lhold::units(&clean, &want);
+    let mut held0 = lhold::record(&mut clean, &mut r0, &us, 0);
+    let mut w = Writer::new();
+    held0.write(&clean, &mut w);
+    held0.restore(&mut clean);
+    let clean_z = text_of(&clean, "z_large");
+    assert(!clean_z.contains("call.i64 @a_small"), clean_z.as_str());
+
+    let lir_u1 = M"(lir ptr 8
+sym @a_small fn global
+sym @z_large fn global
+fn @z_large
+  sig (i64, i64) -> i64
+b0(v0: i64, v1: i64):
+  v2 = iconst.i64 0
+  v3 = iconst.i64 3
+  v4 = iconst.i64 5
+  v5 = icmp.sle v0, v2
+  br v5, b1, b2
+b1:
+  ret v1
+b2:
+  v6 = xor.i64 v1, v3
+  v7 = add.i64 v6, v4
+  v8 = xor.i64 v7, v0
+  v9 = add.i64 v8, v3
+  v10 = xor.i64 v9, v4
+  v11 = add.i64 v10, v0
+  v12 = call.i64 @a_small(v0, v11) : (i64, i64) -> i64
+  ret v12
+)";
+    let mut inc = lparse::parse(lir_u1, &mut err).unwrap();
+    inc.syms.index_mut(inc.find_symbol("z_large") as usize).unit = 1;
+    let rec = lhold::read(&w.buf, 8).unwrap();
+    lhold::add(&mut inc, 0, &rec);
+    let mut r1 = lrun::Run::new(&mut inc, &sealed, cf);
+    for k in 0..r1.order.len() {
+        r1.job(r1.order[k]);
+    }
+    r1.finish(&mut inc);
+    let inc_z = text_of(&inc, "z_large");
+    assert_eq(inc_z.as_str(), clean_z.as_str());
 }

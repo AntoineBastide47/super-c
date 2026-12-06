@@ -1,13 +1,19 @@
 #!/bin/sh
-# wait-run.sh <run-id> [interval-seconds]: waits until the GitHub Actions run ends (at most six hours,
+# wait-run.sh [run-id [interval-seconds]]: waits until the GitHub Actions run ends (at most six hours,
 # polling every interval-seconds, default 30), then prints its conclusion and, for each failed job, only
 # the failure report of its log: the test runner's `failures:` block and tally, or the `error:`, FAILED,
-# panic and assertion lines when the job failed outside the tests. Start it in the background and keep
-# working; its exit is the notification. Exit status: 0 when the run succeeded, 1 when it ended in any
-# other way, 2 on a usage error, an unknown run, a wait past six hours, or five failed `gh` calls in a row.
+# panic and assertion lines when the job failed outside the tests. Without run-id, watches the latest
+# release.yml run. Start it in the background and keep working; its exit is the notification. Exit status:
+# 0 when the run succeeded, 1 when it ended in any other way, 2 on a usage error, an unknown run, a wait
+# past six hours, or five failed `gh` calls in a row.
 set -u
-[ $# -ge 1 ] && [ $# -le 2 ] || { echo "usage: sh ci/wait-run.sh <run-id> [interval-seconds]" >&2; exit 2; }
-run=$1
+[ $# -le 2 ] || { echo "usage: sh ci/wait-run.sh [run-id [interval-seconds]]" >&2; exit 2; }
+if [ $# -ge 1 ]; then
+    run=$1
+else
+    run=$(gh run list --workflow=release.yml --limit=1 --json databaseId --jq '.[0].databaseId // empty') || exit 2
+    [ -n "$run" ] || { echo "wait-run: no release.yml run found" >&2; exit 2; }
+fi
 interval=${2:-30}
 case $interval in '' | *[!0-9]* | 0) echo "wait-run: interval must be a positive number of seconds" >&2; exit 2 ;; esac
 polls=$((6 * 3600 / interval))

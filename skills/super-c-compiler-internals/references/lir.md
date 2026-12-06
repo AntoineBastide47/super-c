@@ -19,7 +19,7 @@ Inspect individual `.spc` files for pass-level details and constants.
 | `run.spc` | Parallel optimizer job graph (`Run`), Tarjan SCC dependency `levels`, post-opt `BodySum` collection, `trim_tables` (dead dyn table words), `outline_cold`, `const_slots`, `zero_fill_bodies`, `dead_args`, `mark_rare_callees`, `profile_use` |
 | `opt.spc` | Single-body dominator-tree GVN, load/store forwarding, join-block load carrying, cold-diamond load PRE, private-slot/TBAA/`@owned` alias classes, range/order/bounds-check coalescing, constant division, if-conversion, jump threading, dead store/alloc elimination, `post_loop_cleanup`, `compute_summary`, `dead_args`, `internalize_and_prune` |
 | `inline.spc` | LIR inliner (replaces Core IR inliner in optimizing native builds), level budgets (`SHRINK`/`SIZE`/`SPEED`/`FAST`), capped `IL_SOLE` (sole-caller slot/generic/loop limits), lazy `mark_loops`, `slot_params`, dispatch-check stripping |
-| `promote.spc` | Scalar replacement and mem2reg of private slots (`Promoter`), slot copy merging |
+| `promote.spc` | Scalar replacement, partitioned partial SROA, and mem2reg of private slots (`Promoter`), `<= 32 B` aggregate register promotion, slot copy merging |
 | `loops.spc` | Loop transforms: `final_values`, dead finite-loop elimination, full/partial unrolling (`exposed` triggers `post_loop_cleanup`), loop vectorization (`vectorize`, masked SVE/predicated tails, lane-count reductions), bounds-check versioning, unswitching, rotation, `pointer_ivs`, `down_counts`, `wide_ivs` |
 | `slp.spc` | Bottom-up SLP vectorizer (`Slp::plan`, `emit`) over consecutive stores, loads, insert chains, and reduction trees |
 | `pairs.spc` | 128-bit integer lowering to word pairs (`split_pairs`) with proof lemmas against `eval::int128_fold` |
@@ -28,7 +28,7 @@ Inspect individual `.spc` files for pass-level details and constants.
 | `ct.spc` | Constant-time taint verifier (`Check::violations`, error 558) and secret-mark stripping (`Check::strip`) |
 | `chash.spc` | 128-bit content hashing (`sym_ref`, `sym_hash`, `body_hash`, `data_hash`) for native keys and optimizer cache |
 | `hold.spc` | Per-TU cached held records (facts, `BodySum` summaries, `rare_callee`/`pm_calls`, inlinable optimized bodies, free data) so replayed units optimize identically to cold builds |
-| `ocache.spc` | Cross-build optimizer result cache (`.opt_cache/pack`, `index`, `VER = 4`), dependency tracking via `Reads` (including post-opt `BodySum`), verified by `SC_OPT_CACHE_VERIFY=1` |
+| `ocache.spc` | Cross-build optimizer result cache (`.opt_cache/pack`, `index`, `VER = 6`), dependency tracking via `Reads` (including post-opt `BodySum`), verified by `SC_OPT_CACHE_VERIFY=1` |
 
 Optimization reporting (`--opt-report[=PATH]` / `SC_OPT_REPORT`) collects vectorization, inlining,
 and bounds-check outcomes into `src/utils/opt_report.spc` (sorted JSONL, zero change to compiled bytes).

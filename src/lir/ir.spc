@@ -1475,6 +1475,9 @@ pub(package) struct Sym {
     /// A function that runs rarely (`@cold`): the blocks that call it are unlikely, and its object places its
     /// code apart from the other functions'. Its own body is optimized as any other.
     pub(package) cold: bool,
+    /// A function marked hot by profile-guided optimization (`SC_PROFILE_USE`): placed in hot text without
+    /// changing its calling convention or user link section.
+    pub(package) hot: bool,
     /// A C function a parameter of which holds a `Secret` (through references, slices and fields too): it
     /// may read the secret with any operation, so no body calls it or takes its address (`lir::ct`).
     pub(package) sec: bool,
@@ -1522,6 +1525,24 @@ pub(package) struct Sym {
 }
 
 pub(package) const NONE: u32 = 0xFFFFFFFF;
+/// Sentinel key in `Body.ranges` for a proved `ensures` return-value range.
+pub(package) const RET_RANGE_PARAM: u64 = 0x7FFFFFFF;
+/// Sentinel operand in `Body.rels` for the return value (`ensures |r| r <op> p`).
+pub(package) const REL_RET_PARAM: u64 = 0xFFFFFF;
+/// Relational operator codes packed into `Body.rels` (`k1 << 36 | k2 << 12 | sg << 8 | op`).
+pub(package) const REL_EQ: u64 = 0;
+pub(package) const REL_NE: u64 = 1;
+pub(package) const REL_LT: u64 = 2;
+pub(package) const REL_LE: u64 = 3;
+/// Bit layout of `Body.field_rels` (two u64 words each):
+/// word 0: `(is_f1 << 63) | (k1 << 40) | (off1 << 16) | (mty << 9) | (sg << 8) | REL_*`
+/// word 1: `(is_f2 << 63) | (k2 << 40) | (off2 << 16)`
+pub(package) const FREL_IS_FIELD: u64 = 1u64 << 63;
+pub(package) const FREL_K_SHIFT: u64 = 40;
+pub(package) const FREL_K_MASK: u64 = 0x7FFFFF;
+pub(package) const FREL_OFF_SHIFT: u64 = 16;
+pub(package) const FREL_OFF_MASK: u64 = 0xFFFFFF;
+pub(package) const FREL_RET: u32 = 0x7FFFFF;
 /// `Package.half`: no binary16 instruction; conversions to and from f32 (`O_HTOF`, `O_FTOH`); those and
 /// the arithmetic on binary16 values (arm64's FEAT_FP16).
 pub(package) const HALF_NONE: u8 = 0;
@@ -1580,10 +1601,13 @@ pub(package) const FX_ARG: u8 = 4;
 pub(package) const FX_STALL: u8 = 8;
 pub(package) const FX_PREEMPT: u8 = 16;
 
-/// Post-optimization return-value facts (`BodySum.ret_flags`): nonnull pointer, 0/1 bool, signed range.
+/// Post-optimization return-value facts (`BodySum.ret_flags`): nonnull pointer, 0/1 bool, signed range,
+/// or up to two proved return-to-parameter/field relations packed into `ret_lo`/`ret_hi` when `RET_RANGE` is unset.
 pub(package) const RET_NONNULL: u8 = 1;
 pub(package) const RET_BOOL: u8 = 2;
 pub(package) const RET_RANGE: u8 = 4;
+pub(package) const RET_REL: u8 = 8;
+pub(package) const RET_REL2: u8 = 16;
 
 /// Post-optimization summary of a body (`Run::job`), read by higher-level callers through `oc::Reads`.
 @derive(Copy)
@@ -1767,9 +1791,10 @@ pub(package) const fn entry_param(b: &Body, v: Value) u32 {
 /// (x86-64); each one (aarch64).
 pub(package) const VOPS_SOME: u8 = 1;
 pub(package) const VOPS_ALL: u8 = 2;
-/// `Body.refs`: the bytes, the exclusive flag, the read-only flag, and REF_INNER for an aggregate parameter
-/// (a by-value `[]mut T`, `[]T` or `str`) whose pointer at offset 0, rather than the parameter, is the one.
-pub(package) const REF_BYTES: u32 = 0x1FFFFFFF;
+/// `Body.refs`: the bytes, the non-null flag, the read-only flag, REF_INNER for an aggregate parameter
+/// (a by-value `[]mut T`, `[]T` or `str`) whose pointer at offset 0 is the one, and the exclusive flag.
+pub(package) const REF_BYTES: u32 = 0x0FFFFFFF;
+pub(package) const REF_NONNULL: u32 = 0x10000000;
 pub(package) const REF_READONLY: u32 = 0x20000000;
 pub(package) const REF_INNER: u32 = 0x40000000;
 pub(package) const REF_NOALIAS: u32 = 0x80000000;
@@ -1813,10 +1838,19 @@ pub(package) struct Body {
     pub(package) owned: Vector<u64>,
     /// Per signature parameter of the first 64, whether it holds 0 or 1 (a `bool`), a bit each.
     pub(package) bools: u64,
-    /// The ranges the entry parameters hold for the whole call (a pattern type, a proved `requires`):
-    /// three words each, `parameter << 1 | signed`, then the least and the greatest value in the
-    /// parameter's width (signed ones sign-extended). Empty when none.
+    /// The ranges the entry parameters hold for the whole call (a pattern type, a proved `requires`), plus
+    /// an optional proved `ensures` return range under sentinel `RET_RANGE_PARAM`: three words each,
+    /// `parameter << 1 | signed`, then the least and the greatest value in the width (signed sign-extended).
     pub(package) ranges: Vector<u64>,
+    /// Pairwise entry-parameter (or return-to-parameter via `REL_RET_PARAM`) integer relations:
+    /// `k1 << 36 | k2 << 12 | sg << 8 | REL_*`.
+    pub(package) rels: Vector<u64>,
+    /// Proved entry integer ranges on struct/slice fields of pointer parameters: three words each,
+    /// `param << 40 | off << 8 | mty << 1 | sg`, `lo`, `hi`.
+    pub(package) field_ranges: Vector<u64>,
+    /// Proved entry/return integer relations involving at least one parameter struct/slice field:
+    /// two words each (see `FREL_*`).
+    pub(package) field_rels: Vector<u64>,
     /// The float rewrites (`FM_*`) the function allows beyond the package's `fmath`: FM_ASSOC under
     /// `@associative_math`. A caller allowing one its callee does not inlines no copy of it.
     pub(package) fmath: u8,
@@ -1827,6 +1861,8 @@ pub(package) struct Body {
     /// The processor facts of a body compiled for more features than the build (`Cpu.own`): only a caller
     /// whose facts hold them inlines a copy.
     pub(package) cpu: Cpu,
+    /// Raw per-block execution counts from `-fblock-counts` / `SC_PROFILE_USE` (empty when non-PGO).
+    pub(package) counts: Vector<u64>,
     /// A naked function (`@unsafe(naked)`): its machine code is its `O_ASM` templates alone, in order,
     /// without a prologue or an epilogue.
     pub(package) naked: bool,
@@ -1919,8 +1955,12 @@ extend Body {
         self.owned.truncate(0);
         self.bools = 0;
         self.ranges.truncate(0);
+        self.rels.truncate(0);
+        self.field_ranges.truncate(0);
+        self.field_rels.truncate(0);
         self.fmath = 0;
         self.scopes.truncate(0);
+        self.counts.truncate(0);
         self.ct = false;
         self.cpu = Cpu::none();
         self.naked = false;
@@ -1929,7 +1969,7 @@ extend Body {
 
     /// Whether `o` is the same body: every table and fact equal (the emission cursor aside).
     pub(package) const fn same(self: &Self, o: &Body) bool {
-        return self.insts == o.insts && self.blocks == o.blocks && self.params == o.params && self.pool == o.pool && self.words == o.words && self.slots == o.slots && self.syms == o.syms && self.msgs == o.msgs && self.locs == o.locs && self.lines == o.lines && self.inl == o.inl && self.sig == o.sig && self.refs == o.refs && self.owned == o.owned && self.bools == o.bools && self.ranges == o.ranges && self.fmath == o.fmath && self.scopes == o.scopes && self.ct == o.ct && self.cpu == o.cpu && self.naked == o.naked;
+        return self.insts == o.insts && self.blocks == o.blocks && self.params == o.params && self.pool == o.pool && self.words == o.words && self.slots == o.slots && self.syms == o.syms && self.msgs == o.msgs && self.locs == o.locs && self.lines == o.lines && self.inl == o.inl && self.sig == o.sig && self.refs == o.refs && self.owned == o.owned && self.bools == o.bools && self.ranges == o.ranges && self.rels == o.rels && self.field_ranges == o.field_ranges && self.field_rels == o.field_rels && self.counts == o.counts && self.fmath == o.fmath && self.scopes == o.scopes && self.ct == o.ct && self.cpu == o.cpu && self.naked == o.naked;
     }
 
     /// Copy the body-level metadata tables and flags into a cleared `o` (keeping `o`'s instructions,
@@ -1948,6 +1988,10 @@ extend Body {
         o.owned.extend_copy(&self.owned);
         o.bools = self.bools;
         o.ranges.extend_copy(&self.ranges);
+        o.rels.extend_copy(&self.rels);
+        o.field_ranges.extend_copy(&self.field_ranges);
+        o.field_rels.extend_copy(&self.field_rels);
+        o.counts.extend_copy(&self.counts);
         o.fmath = self.fmath;
         o.ct = self.ct;
         o.cpu = self.cpu;
@@ -1972,8 +2016,12 @@ extend Body {
         assign(&mut o.owned, &self.owned);
         o.bools = self.bools;
         assign(&mut o.ranges, &self.ranges);
+        assign(&mut o.rels, &self.rels);
+        assign(&mut o.field_ranges, &self.field_ranges);
+        assign(&mut o.field_rels, &self.field_rels);
         o.fmath = self.fmath;
         assign(&mut o.scopes, &self.scopes);
+        assign(&mut o.counts, &self.counts);
         o.ct = self.ct;
         o.cpu = self.cpu;
         o.naked = self.naked;
@@ -1999,8 +2047,12 @@ extend Body {
             owned: exact(&self.owned),
             bools: self.bools,
             ranges: exact(&self.ranges),
+            rels: exact(&self.rels),
+            field_ranges: exact(&self.field_ranges),
+            field_rels: exact(&self.field_rels),
             fmath: self.fmath,
             scopes: exact(&self.scopes),
+            counts: exact(&self.counts),
             ct: self.ct,
             cpu: self.cpu,
             naked: self.naked,
@@ -2026,8 +2078,12 @@ extend Body {
             owned: settle(&mut self.owned),
             bools: self.bools,
             ranges: settle(&mut self.ranges),
+            rels: settle(&mut self.rels),
+            field_ranges: settle(&mut self.field_ranges),
+            field_rels: settle(&mut self.field_rels),
             fmath: self.fmath,
             scopes: settle(&mut self.scopes),
+            counts: settle(&mut self.counts),
             ct: self.ct,
             cpu: self.cpu,
             naked: self.naked,
@@ -2732,6 +2788,11 @@ pub(package) struct Package {
     /// (`target::table::Isa`): else `lir::opt` `lane0_access` makes a masked access of lane 0 alone the
     /// lane's scalar load or store.
     pub(package) lane_mem: bool,
+    /// Bottom-up IPRA exact transitive register clobber mask per package symbol (`~0u64` when unknown),
+    /// owning piece index, and piece SCC id for deterministic parallel DAG visibility.
+    pub(package) ipra_clob: Vector<u64>,
+    pub(package) ipra_owner: Vector<u32>,
+    pub(package) ipra_scc: Vector<u32>,
     /// How the native backend computes a minimumNumber of float vectors in registers
     /// (`target::table::Isa`): 0 lane by lane, VMIN_EXACT by SIMD_MIN and SIMD_MAX, VMIN_QUIET by VOP_NUM
     /// ones of a number and an operand quieted by a VOP_NUM SIMD_MAX of itself, VMIN_NUM by VOP_NUM ones of
@@ -2806,6 +2867,7 @@ pub(package) struct Held {
     /// (`calls[at[k]..at[k + 1]]`: symbols, in instruction order).
     pub(package) syms: Vector<u32>,
     pub(package) flags: Vector<u16>,
+    pub(package) pre_insts: Vector<u32>,
     pub(package) fx: Vector<u8>,
     pub(package) wargs: Vector<u64>,
     pub(package) esc: Vector<u64>,
@@ -2849,6 +2911,7 @@ pub(package) const HELD_NOINLINE: u16 = 64;
 pub(package) const HELD_INTERNAL: u16 = 128;
 pub(package) const HELD_PKG_INTERNAL: u16 = 256;
 pub(package) const HELD_RARE_CALLEE: u16 = 512;
+pub(package) const HELD_HOT: u16 = 1024;
 
 extend Held {
     pub(package) const fn new() Held {
@@ -3060,6 +3123,7 @@ extend Package {
                 internal: false,
                 pkg_internal: false,
                 rare_callee: false,
+                hot: false,
                 ext: false,
                 sig: NONE,
             },
@@ -3286,6 +3350,7 @@ extend Package {
             self.syms.index_mut(s as usize).noinline = os.noinline;
             self.syms.index_mut(s as usize).always = os.always;
             self.syms.index_mut(s as usize).cold = os.cold;
+            self.syms.index_mut(s as usize).hot = os.hot;
             self.syms.index_mut(s as usize).own = os.own;
             self.syms.index_mut(s as usize).internal = os.internal;
             self.syms.index_mut(s as usize).pkg_internal = os.pkg_internal;

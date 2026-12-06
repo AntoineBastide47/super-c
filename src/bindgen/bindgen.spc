@@ -820,8 +820,10 @@ pub(package) fn header_facts(
         if cl == SC_NONE && c_layout(&c, types[k], 0, false, &mut lv, &mut size, &mut align) {
             cl = SC_REC;
             lay.format_into("{} {}", size, align);
-            for q in 0..lv.len() {
-                lay.format_into(" {}{}", lv[q].0, lv[q].1 as char);
+            if size <= 64 {
+                for q in 0..lv.len() {
+                    lay.format_into(" {}{}", lv[q].0, lv[q].1 as char);
+                }
             }
         }
         classes.push(cl);
@@ -1031,13 +1033,26 @@ fn field_offsets(c: &Collected, ri: i32, out: &mut Vector<u32>) bool {
     return rec_layout(c, &c.records[ri as usize], 0, true, &mut lv, out, &mut size, &mut align);
 }
 
+// Add `(off, code)` to `out` when below 64 bytes and not already present.
+fn push_leaf(out: &mut Vector<(u32, u8)>, off: u32, code: u8) {
+    if off >= 64 {
+        return;
+    }
+    for k in 0..out.len() {
+        if out[k].0 == off && out[k].1 == code {
+            return;
+        }
+    }
+    out.push((off, code));
+}
+
 // The layout of record `r` (`c_layout`'s record case): its size and alignment, each member's offset into
-// `offs` (a bitfield's: the first byte it uses) and its scalar leaves into `out`, at most 17 (a bitfield's
-// storage unit is one integer leaf). A `#pragma pack` caps a member's alignment, `packed` makes it 1, and
-// `aligned` raises the record's. Bitfields share storage units as GCC and clang lay them out: the
-// Microsoft way on Windows (`-mms-bitfields`, mingw's default: a run of one declared size shares a unit of
-// that size), else the System V way (a bitfield crosses no boundary of its type's alignment, and only a
-// named one aligns the record). False when a member's layout does not follow.
+// `offs` (a bitfield's: the first byte it uses) and its scalar leaves below 64 bytes into `out`,
+// deduplicated (a bitfield's storage unit is one integer leaf). A `#pragma pack` caps a member's alignment,
+// `packed` makes it 1, and `aligned` raises the record's. Bitfields share storage units as GCC and clang
+// lay them out: the Microsoft way on Windows (`-mms-bitfields`, mingw's default: a run of one declared size
+// shares a unit of that size), else the System V way (a bitfield crosses no boundary of its type's
+// alignment, and only a named one aligns the record). False when a member's layout does not follow.
 fn rec_layout(
     c: &Collected,
     r: &Record,
@@ -1095,9 +1110,7 @@ fn rec_layout(
                 }
                 if unit != fs || used + wb > fs * 8 {
                     let o = at + fa - 1 & ~(fa - 1);
-                    if out.len() <= 16 {
-                        out.push((o, code));
-                    }
+                    push_leaf(out, o, code);
                     at = o + fs;
                     unit = fs;
                     used = 0;
@@ -1115,8 +1128,8 @@ fn rec_layout(
                 b = b + ub - 1 & ~(ub - 1);
             }
             offs.push(b / 8);
-            if wb != 0 && out.len() <= 16 {
-                out.push((b / 8 & ~(fs - 1), code));
+            if wb != 0 {
+                push_leaf(out, b / 8 & ~(fs - 1), code);
             }
             bits = b + wb;
             at = (bits + 7) / 8;
@@ -1132,9 +1145,7 @@ fn rec_layout(
             at + fa - 1 & ~(fa - 1)
         };
         for q in 0..fl.len() {
-            if out.len() <= 16 {
-                out.push((o + fl[q].0, fl[q].1));
-            }
+            push_leaf(out, o + fl[q].0, fl[q].1);
         }
         offs.push(o);
         at = if r.is_union {
@@ -1301,11 +1312,10 @@ fn c_shape(c: &Collected, ty: str, out: &mut String) {
 }
 
 // The layout of C type `ty` (a rendered member type, a typedef or a record's tag): its size, its alignment
-// and its scalar leaves at their offsets (`b` `h` `w` `q` integers of 1 to 8 bytes, `f` and `d` floats,
-// `p` pointers), at most 17: past 16 a calling convention passes it in memory. With `vec`, a vector
-// (`f32x4`, which `vector_size` aligns to its size) counts too, as a leaf `v`: the size only. False when
-// a member's layout does not follow from its type alone (a vector without `vec`, `long double`, an
-// attribute, an unknown name).
+// and its scalar leaves below 64 bytes at their offsets (`b` `h` `w` `q` integers of 1 to 8 bytes, `f` and
+// `d` floats, `p` pointers), deduplicated. With `vec`, a vector (`f32x4`, which `vector_size` aligns to
+// its size) counts too, as a leaf `v`: the size only. False when a member's layout does not follow from
+// its type alone (a vector without `vec`, `long double`, an attribute, an unknown name).
 fn c_layout(c: &Collected, ty: str, depth: u32, vec: bool, out: &mut Vector<(u32, u8)>, size: &mut u32, align: &mut u32) bool {
     if depth > 8 {
         return false;
@@ -1336,11 +1346,11 @@ fn c_layout(c: &Collected, ty: str, depth: u32, vec: bool, out: &mut Vector<(u32
             return false;
         }
         *size = es * n as u32;
-        // Each element adds at least one leaf: at most 17 steps.
+        // Only leaves below 64 bytes matter for calling-convention classification.
         let mut k: u32 = 0;
-        while k < n as u32 && out.len() <= 16 {
+        while k < n as u32 && es > 0 && k * es < 64 {
             for q in 0..el.len() {
-                out.push((k * es + el[q].0, el[q].1));
+                push_leaf(out, k * es + el[q].0, el[q].1);
             }
             k += 1;
         }

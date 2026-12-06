@@ -194,8 +194,8 @@ The `skills/` directory is the project's reference documentation, packaged as ag
 
 ### Monitoring CI
 
-- Watch every CI run you start, and every run the user asks about, until it ends. Run `sh ci/wait-run.sh <run-id>` with Bash `run_in_background` (or as a Monitor command) and keep working on the task. The script returns when the run ends and prints the conclusion, the failed jobs, and only their failure reports. Read its result as soon as the notification arrives, and act on it.
-- Get the id of a run you dispatched with `gh run list --workflow=<file> --branch=<branch> --limit=1 --json databaseId,createdAt`. Check that `createdAt` is after the dispatch.
+- Watch every CI run you start, and every run the user asks about, until it ends. For the latest `release.yml` run, call `sh ci/wait-run.sh` directly in the background without running `gh run list` or `git log` first. Pass `[run-id]` only when watching a specific or non-`release.yml` run. The script returns when the run ends and prints the conclusion, the failed jobs, and only their failure reports. Read its result as soon as the notification arrives, and act on it.
+- Only when you need the id of another workflow or a run you just dispatched, get it with `gh run list --workflow=<file> --branch=<branch> --limit=1 --json databaseId,createdAt` and check that `createdAt` is after the dispatch.
 - Never guess when a run ends. Do not `sleep` before a check, do not loop over sleeps, do not use ScheduleWakeup, CronCreate or `/loop`, and do not end the turn to wait. Each sleep costs a turn and its full context and gives no signal when the run fails early; the blocked wait reports the end and the failures at once.
 - Read CI logs only through the output of `ci/wait-run.sh`, or `gh run view <id> --log-failed` filtered with `grep`. Never print a whole job log.
 

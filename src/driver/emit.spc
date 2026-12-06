@@ -6535,7 +6535,7 @@ fn lir_stage(p: &mut loader::Package, o: &mut CemitOut) {
         // The training runs' counts (`SC_PROFILE_USE`, `-fblock-counts`): the functions they never ran
         // are cold, the others hot.
         if prof.len() != 0 {
-            let _ = lrun::profile_use(pkg, &prof, tgt::obj_of(p.build_target).name == "elf");
+            let _ = lrun::profile_use(pkg, &prof);
         }
         let mut r = lrun::Run::new(
             pkg,
@@ -13069,7 +13069,17 @@ fn nat_obj_path(root: str, mp: str, own: bool, k: u32) String {
 // named function's signature (`nat_sig_hash`); 0 (no key) when a named function has none there (the code
 // generator then reads any call of it). Nothing of a symbol another unit defines depends on whether the
 // build lowers or replays that unit.
-fn nat_piece_key(pk: &lir_ir::Package, os: i32, isa: i32, fs: &Vector<u32>, ds: &Vector<u32>, text: str, base: u64) u128 {
+fn nat_piece_key(
+    pk: &lir_ir::Package,
+    os: i32,
+    isa: i32,
+    fs: &Vector<u32>,
+    ds: &Vector<u32>,
+    text: str,
+    base: u64,
+    my_scc: u32,
+    my_part: u32,
+) u128 {
     let wasm = nat::wasm32(os, isa);
     let mut h = ch::Hash128 { a: base ^ 0x2545F4914F6CDD1Du64, b: compiler_id() };
     h.w(os as u64 << 32 | isa as u64);
@@ -13136,6 +13146,22 @@ fn nat_piece_key(pk: &lir_ir::Package, os: i32, isa: i32, fs: &Vector<u32>, ds: 
                     nat_sig_hash(&mut h, d, d.sig);
                 } else {
                     return 0;
+                }
+            } else if pk.ipra_clob.len() != 0 && pk.ipra_scc.len() != 0 {
+                let nmods = pk.ipra_scc[pk.ipra_scc.len() - 1] as usize;
+                let ow = pk.ipra_owner[r as usize];
+                let rscc = if ow != lir_ir::NONE && nmods + ow as usize + 1 < pk.ipra_scc.len() {
+                    pk.ipra_scc[nmods + ow as usize]
+                } else if ry.unit != lir_ir::NONE && ry.unit as usize < nmods {
+                    pk.ipra_scc[ry.unit as usize]
+                } else {
+                    ~0u32
+                };
+                let rmod = rscc >> 16;
+                let mmod = my_scc >> 16;
+                let same_part = ry.unit != lir_ir::NONE && 2 * ry.unit + (!ry.own) as u32 == my_part;
+                if rmod < mmod || rmod == mmod && ow != lir_ir::NONE && same_part && rscc < my_scc {
+                    h.w(pk.ipra_clob[r as usize]);
                 }
             }
         }
@@ -13281,6 +13307,11 @@ struct NatTask {
     pub(package) path: *const String,
     pub(package) chash: *mut u64,
     pub(package) reuse: *mut bool,
+    pub(package) ipra_ptr: *mut u64,
+    pub(package) ipra_len: usize,
+    pub(package) piece: u32,
+    pub(package) my_scc: u32,
+    pub(package) my_part: u32,
 }
 
 // Tasks read the finished LIR and their part's symbol lists, and write their own slots.
@@ -13300,7 +13331,7 @@ fn nat_task(t: NatTask) {
     let ns = unsafe &*t.syms;
     // A task preempted while it holds a table would make its worker's next task take another.
     prt::preempt_mask_enter();
-    let key = nat_piece_key(unsafe &*t.pk, t.os, t.isa, fs, ds, unsafe (*t.text).as_str(), t.base);
+    let key = nat_piece_key(unsafe &*t.pk, t.os, t.isa, fs, ds, unsafe (*t.text).as_str(), t.base, t.my_scc, t.my_part);
     unsafe *t.key = key;
     if key != 0 && key == t.want {
         if let Some(b) = lku::read(unsafe (*t.path).as_str()) {
@@ -13317,7 +13348,7 @@ fn nat_task(t: NatTask) {
     unsafe sc_runtime::sc_rt_spin_lock(ns.lock.get());
     let mut tab = unsafe (*ns.free.get()).pop().unwrap_or(cpl::Osyms::new());
     unsafe sc_runtime::sc_rt_spin_unlock(ns.lock.get());
-    unsafe *t.ok = nat::object_with(
+    unsafe *t.ok = nat::object_with_ipra(
         unsafe &*t.pk,
         t.os,
         t.isa,
@@ -13327,6 +13358,10 @@ fn nat_task(t: NatTask) {
         unsafe &mut *t.bytes,
         unsafe &mut *t.why,
         &mut tab,
+        t.ipra_ptr,
+        t.ipra_len,
+        t.piece,
+        t.my_scc,
     );
     unsafe sc_runtime::sc_rt_spin_lock(ns.lock.get());
     unsafe (*ns.free.get()).push(tab);
@@ -13354,6 +13389,77 @@ const NAT_RECORD: str = "__sc_native";
 // root. A build removes it before it writes objects and writes it after; an object another writer (another
 // compiler) replaced since has other bytes.
 const NAT_KEYS: str = "__sc_native_keys";
+const NAT_IPRA: str = "__sc_native_ipra";
+
+fn nat_ipra_read(path: str) Map<String, u64> {
+    let mut m = Map::<String, u64>::new();
+    let rt = loader::read_file(path).unwrap_or(String::new());
+    for line in rt.as_str().split("\n") {
+        if line.len() < 18 || line.byte_at(16) != b' ' {
+            continue;
+        }
+        if let Some(v) = parse_hex64(line.slice(0, 16)) {
+            m.insert(String::from_str(line.slice(17, line.len())), v);
+        }
+    }
+    return m;
+}
+
+fn nat_ipra_write(path: str, prev: &Map<String, u64>, pk: &lir_ir::Package) {
+    let mut merged = Map::<String, u64>::new();
+    let mut it = prev.keys();
+    loop {
+        switch it.next() {
+            Some(k) => {
+                merged.insert(k.clone(), *prev.get(k).unwrap());
+            },
+            None => {
+                break;
+            },
+        }
+    }
+    for s in 0..pk.syms.len() {
+        let y = pk.syms[s];
+        if y.kind != lir_ir::SK_FUNC || y.def == lir_ir::NONE {
+            continue;
+        }
+        let m = pk.ipra_clob[s];
+        let nm = String::from_str(pk.spell(y.name));
+        if m != ~0u64 || y.pkg_internal {
+            merged.insert(nm, m);
+        }
+    }
+    let mut ks = Vector::<String>::with_capacity(merged.len());
+    let mut mk = merged.keys();
+    loop {
+        switch mk.next() {
+            Some(k) => {
+                ks.push(k.clone());
+            },
+            None => {
+                break;
+            },
+        }
+    }
+    ks.sort();
+    let mut text = String::new();
+    for i in 0..ks.len() {
+        let v = *merged.get(&ks[i]).unwrap();
+        text.format_into("{:016x} {}\n", v, ks[i].as_str());
+    }
+    if text.len() != 0 {
+        let _ = write_file_atomic(path, &text);
+    }
+}
+
+struct NatJobCtx {
+    pub(package) tasks: *const NatTask,
+}
+
+fn nat_job(ctx: *mut void, q: u32) {
+    let c = unsafe &*(ctx as *const NatJobCtx);
+    nat_task(unsafe c.tasks[q as usize]);
+}
 
 // Signature `sig` of body `b` as `wasmabi::classify` reads it: its counts and each parameter's and the
 // result's type, an aggregate's by its layout record (size, alignment and leaves).
@@ -13717,13 +13823,14 @@ fn nat_base(p: &loader::Package) u64 {
 // module and why: false then. SC_NATIVE_STATS reports each module.
 fn native_plan(
     p: &loader::Package,
-    l: &lw::Lower,
+    l: &mut lw::Lower,
     lm: &Vector<ModuleId>,
     iq: &Vector<ModuleId>,
     root: str,
     hit: &Vector<bool>,
     rec: &Map<String, u64>,
     keys: &Map<String, NatKey>,
+    tuc_on: bool,
     asm_text: &mut Vector<String>,
     isnat: &mut Vector<bool>,
     objs: &mut Vector<NatObj>,
@@ -13885,57 +13992,367 @@ fn native_plan(
     }
     let base = nat_base(p);
     let none = String::new();
-    // Largest first, for the balance of the pool.
-    let mut todo = Vector::<u64>::with_capacity(np);
-    for q in 0..np {
-        todo.push(0xFFFFFFFFu64 - pfs.at(q).len() as u64 << 32 | q as u64);
+    let use_ipra = !p.lib_build && p.opt >= 2 && nat::supports_ipra(p.build_target, p.arch) && np != 0;
+    let ipra_path = build_out_path(root, NAT_IPRA, "");
+    let mut ipra_prev = Map::<String, u64>::new();
+    if use_ipra {
+        if tuc_on {
+            ipra_prev = nat_ipra_read(&ipra_path);
+        }
+        let ns = l.pkg.syms.len();
+        let scc_src = &p.idx().scc_of;
+        let mut mod_scc = Vector::<u32>::with_capacity(n);
+        for mi in 0..n {
+            let ms = if mi < scc_src.len() {
+                scc_src[mi]
+            } else {
+                0
+            };
+            mod_scc.push(ms);
+        }
+        l.pkg.ipra_owner.truncate(0);
+        l.pkg.ipra_owner.reserve(ns);
+        l.pkg.ipra_clob.truncate(0);
+        l.pkg.ipra_clob.reserve(ns);
+        for _ in 0..ns {
+            l.pkg.ipra_owner.push(lir_ir::NONE);
+            l.pkg.ipra_clob.push(~0u64);
+        }
+        let have_prev = ipra_prev.len() != 0;
+        for q in 0..np {
+            let fs = pfs.at(q);
+            let mut all_saved = want[q] != 0 && have_prev;
+            for i in 0..fs.len() {
+                let s = fs[i] as usize;
+                l.pkg.ipra_owner.set(s, q as u32);
+                if all_saved && l.pkg.syms[s].pkg_internal {
+                    let sname = String::from_str(l.pkg.spell(l.pkg.syms[s].name));
+                    if let Some(m) = ipra_prev.get(&sname) {
+                        l.pkg.ipra_clob.set(s, *m);
+                    } else {
+                        all_saved = false;
+                    }
+                }
+            }
+            if !all_saved && want[q] != 0 {
+                for i in 0..fs.len() {
+                    l.pkg.ipra_clob.set(fs[i] as usize, ~0u64);
+                }
+                want.set(q, 0);
+            }
+        }
+        // Piece-level SCC condensation within each part (`ppart[q]`: `mod.o`/`mod.1.o` or `mod__inst.o`)
+        // over direct `O_CALL` edges so sibling pieces of the same part get cross-piece IPRA when acyclic,
+        // while keeping TUC-replayed `mod.o` independent from compiled `mod__inst.o`.
+        let mut padj_at = Vector::<u32>::with_capacity(np + 1);
+        let mut padj = Vector::<u32>::new();
+        let mut pseen = Set::<u64>::new();
+        for q in 0..np {
+            padj_at.push(padj.len() as u32);
+            let qpt = ppart[q];
+            let fs = pfs.at(q);
+            for i in 0..fs.len() {
+                let d = l.pkg.syms[fs[i] as usize].def;
+                if d == lir_ir::NONE {
+                    continue;
+                }
+                let b = &l.pkg.bodies[d as usize];
+                for j in 0..b.insts.len() {
+                    let it = b.insts[j];
+                    if it.op != lir_ir::O_CALL {
+                        continue;
+                    }
+                    let ow = l.pkg.ipra_owner[b.syms[it.a as usize] as usize];
+                    if ow == lir_ir::NONE || ow == q as u32 {
+                        continue;
+                    }
+                    if ppart[ow as usize] == qpt {
+                        let e = q as u64 << 32 | ow as u64;
+                        if !pseen.contains(&e) {
+                            pseen.insert(e);
+                            padj.push(ow);
+                        }
+                    }
+                }
+            }
+        }
+        padj_at.push(padj.len() as u32);
+        let mut tidx = Vector::<u32>::with_capacity(np);
+        tidx.resize_default(np);
+        let mut tlow = Vector::<u32>::with_capacity(np);
+        tlow.resize_default(np);
+        let mut on_stk = Vector::<bool>::with_capacity(np);
+        on_stk.resize_default(np);
+        let mut sub_scc = Vector::<u32>::with_capacity(np);
+        sub_scc.resize_default(np);
+        let mut scc_cnt = Vector::<u32>::with_capacity(2 * n + 1);
+        scc_cnt.resize_default(2 * n + 1);
+        let mut tar_stk = Vector::<u32>::new();
+        let mut dfs_n = Vector::<u32>::new();
+        let mut dfs_e = Vector::<u32>::new();
+        let mut timer: u32 = 0;
+        for root in 0..np {
+            if tidx[root] != 0 {
+                continue;
+            }
+            timer += 1;
+            tidx.set(root, timer);
+            tlow.set(root, timer);
+            on_stk.set(root, true);
+            tar_stk.push(root as u32);
+            dfs_n.push(root as u32);
+            dfs_e.push(padj_at[root]);
+            for _ in 0..2 * np + padj.len() + 1 {
+                let sl = dfs_n.len();
+                if sl == 0 {
+                    break;
+                }
+                let u = dfs_n[sl - 1] as usize;
+                let ei = dfs_e[sl - 1];
+                if ei < padj_at[u + 1] {
+                    dfs_e.set(sl - 1, ei + 1);
+                    let v = padj[ei as usize] as usize;
+                    if tidx[v] == 0 {
+                        timer += 1;
+                        tidx.set(v, timer);
+                        tlow.set(v, timer);
+                        on_stk.set(v, true);
+                        tar_stk.push(v as u32);
+                        dfs_n.push(v as u32);
+                        dfs_e.push(padj_at[v]);
+                    } else if on_stk[v] && tidx[v] < tlow[u] {
+                        tlow.set(u, tidx[v]);
+                    }
+                } else {
+                    let _ = dfs_n.pop();
+                    let _ = dfs_e.pop();
+                    if dfs_n.len() != 0 {
+                        let par = dfs_n[dfs_n.len() - 1] as usize;
+                        if tlow[u] < tlow[par] {
+                            tlow.set(par, tlow[u]);
+                        }
+                    }
+                    if tlow[u] == tidx[u] {
+                        let pt = ppart[u] as usize;
+                        let sid = scc_cnt[pt];
+                        if sid < 0xFFFD {
+                            scc_cnt.set(pt, sid + 1);
+                        }
+                        for _ in 0..np + 1 {
+                            let w = tar_stk.pop().unwrap() as usize;
+                            on_stk.set(w, false);
+                            sub_scc.set(w, sid);
+                            if w == u {
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // `ipra_scc` layout: `[0..n]` = module fallback `(mod_scc << 16 | 0xFFFF)` for TUC-replayed symbols,
+        // `[n..n + np]` = piece SCC `(mod_scc << 16 | (sub_scc + 1))`, `[n + np]` = `n` (`nmods`).
+        l.pkg.ipra_scc.truncate(0);
+        l.pkg.ipra_scc.reserve(n + np + 1);
+        for mi in 0..n {
+            l.pkg.ipra_scc.push(mod_scc[mi] << 16 | 0xFFFFu32);
+        }
+        for q in 0..np {
+            let ms = mod_scc[(ppart[q] / 2) as usize];
+            l.pkg.ipra_scc.push(ms << 16 | sub_scc[q] + 1);
+        }
+        l.pkg.ipra_scc.push(n as u32);
+        // Populate saved IPRA masks for TUC-replayed symbols not owned by any piece in `0..np`.
+        if have_prev {
+            for s in 0..ns {
+                if l.pkg.ipra_owner[s] != lir_ir::NONE || l.pkg.syms[s].kind != lir_ir::SK_FUNC {
+                    continue;
+                }
+                let sname = String::from_str(l.pkg.spell(l.pkg.syms[s].name));
+                if let Some(m) = ipra_prev.get(&sname) {
+                    l.pkg.ipra_clob.set(s, *m);
+                }
+            }
+        }
     }
-    todo.sort();
     let pk = (&l.pkg) as *const lir_ir::Package;
+    let ipra_ptr: *mut u64 = if use_ipra {
+        l.pkg.ipra_clob.as_mut_ptr()
+    } else {
+        null
+    };
+    let ipra_len = l.pkg.ipra_clob.len();
     let syms = NatSyms {
         free: UnsafeCell::<Vector<cpl::Osyms>>::new(Vector::<cpl::Osyms>::new()),
         lock: UnsafeCell::<i32>::new(0),
     };
-    let wg = psync::WaitGroup::new();
-    for k in 0..todo.len() {
-        let q = (todo[k] & 0xFFFFFFFF) as usize;
-        // The module-level assembly goes into its part's first object.
-        let text: *const String = if pnum[q] == 0 {
-            texts.at(ppart[q] as usize)
-        } else {
-            &none
-        };
-        let t = NatTask {
-            pk: pk,
-            os: p.build_target,
-            isa: p.arch,
-            fs: pfs.at(q),
-            ds: pds.at(q),
-            text: text,
-            bytes: bytes.index_mut(q),
-            why: pwhys.index_mut(q),
-            ok: oks.index_mut(q),
-            syms: &syms,
-            base: base,
-            key: pkeys.index_mut(q),
-            want: want[q],
-            want_h: want_h[q],
-            path: paths.at(q),
-            chash: chash.index_mut(q),
-            reuse: reuse.index_mut(q),
-        };
-        if p.jobs == 1 || todo.len() == 1 {
-            nat_task(t);
-            continue;
+    if use_ipra {
+        let mut tasks = Vector::<NatTask>::with_capacity(np);
+        for q in 0..np {
+            let text: *const String = if pnum[q] == 0 {
+                texts.at(ppart[q] as usize)
+            } else {
+                &none
+            };
+            let my_scc = l.pkg.ipra_scc[n + q];
+            tasks.push(
+                NatTask {
+                    pk: pk,
+                    os: p.build_target,
+                    isa: p.arch,
+                    fs: pfs.at(q),
+                    ds: pds.at(q),
+                    text: text,
+                    bytes: bytes.index_mut(q),
+                    why: pwhys.index_mut(q),
+                    ok: oks.index_mut(q),
+                    syms: &syms,
+                    base: base,
+                    key: pkeys.index_mut(q),
+                    want: want[q],
+                    want_h: want_h[q],
+                    path: paths.at(q),
+                    chash: chash.index_mut(q),
+                    reuse: reuse.index_mut(q),
+                    ipra_ptr: ipra_ptr,
+                    ipra_len: ipra_len,
+                    piece: q as u32,
+                    my_scc: my_scc,
+                    my_part: ppart[q],
+                },
+            );
         }
-        wg.add(1);
-        let wgc = wg.clone();
-        launch || {
-            nat_task(t);
-            wgc.done();
-        };
+        // Order pieces bottom-up by piece-level SCC (largest first within each SCC).
+        let mut sk = Vector::<u128>::with_capacity(np);
+        for q in 0..np {
+            let sc = l.pkg.ipra_scc[n + q] as u128;
+            let sz = (0xFFFFFFFFu64 - pfs.at(q).len() as u64) as u128;
+            sk.push(sc << 64 | sz << 32 | q as u64);
+        }
+        sk.sort();
+        let mut order = Vector::<u32>::with_capacity(np);
+        for i in 0..np {
+            order.push((sk[i] & 0xFFFFFFFF) as u32);
+        }
+        // Cross-SCC piece dependencies: callee piece finishes before caller piece starts (for every referenced
+        // function symbol in `q`'s bodies and data so neither `nat_piece_key` nor `ipra_get` races).
+        let mut edges = Vector::<u64>::new();
+        let mut seen_e = Set::<u64>::new();
+        for q in 0..np {
+            let qscc = l.pkg.ipra_scc[n + q];
+            let fs = pfs.at(q);
+            for i in 0..fs.len() {
+                let d = l.pkg.syms[fs[i] as usize].def;
+                if d == lir_ir::NONE {
+                    continue;
+                }
+                let b = &l.pkg.bodies[d as usize];
+                for j in 0..b.syms.len() {
+                    let cs = b.syms[j] as usize;
+                    let ow = l.pkg.ipra_owner[cs];
+                    if ow == lir_ir::NONE || ow == q as u32 {
+                        continue;
+                    }
+                    let oscc = l.pkg.ipra_scc[n + ow as usize];
+                    let omod = oscc >> 16;
+                    let qmod = qscc >> 16;
+                    if omod < qmod || omod == qmod && ppart[ow as usize] == ppart[q] && oscc < qscc {
+                        let e = ow as u64 << 32 | q as u64;
+                        if !seen_e.contains(&e) {
+                            seen_e.insert(e);
+                            edges.push(e);
+                        }
+                    }
+                }
+            }
+            let ds = pds.at(q);
+            for i in 0..ds.len() {
+                let d = l.pkg.syms[ds[i] as usize].def;
+                if d == lir_ir::NONE {
+                    continue;
+                }
+                let dd = l.pkg.data[d as usize];
+                for r in dd.relocs..dd.relocs + dd.nrelocs {
+                    let cs = l.pkg.relocs[r as usize].sym as usize;
+                    let ow = l.pkg.ipra_owner[cs];
+                    if ow == lir_ir::NONE || ow == q as u32 {
+                        continue;
+                    }
+                    let oscc = l.pkg.ipra_scc[n + ow as usize];
+                    let omod = oscc >> 16;
+                    let qmod = qscc >> 16;
+                    if omod < qmod || omod == qmod && ppart[ow as usize] == ppart[q] && oscc < qscc {
+                        let e = ow as u64 << 32 | q as u64;
+                        if !seen_e.contains(&e) {
+                            seen_e.insert(e);
+                            edges.push(e);
+                        }
+                    }
+                }
+            }
+        }
+        let mut g = sch::Jobs::from_edges(np, &edges, order);
+        for q in 0..np {
+            g.cost.set(q, pfs.at(q).len() as u64 + 1);
+        }
+        let mut ctx = NatJobCtx { tasks: tasks.as_ptr() };
+        sch::run_jobs(&mut g, p.jobs, nat_job, &mut ctx, null);
+        if tuc_on {
+            nat_ipra_write(&ipra_path, &ipra_prev, &l.pkg);
+        }
+    } else {
+        // Largest first, for the balance of the pool.
+        let mut todo = Vector::<u64>::with_capacity(np);
+        for q in 0..np {
+            todo.push(0xFFFFFFFFu64 - pfs.at(q).len() as u64 << 32 | q as u64);
+        }
+        todo.sort();
+        let wg = psync::WaitGroup::new();
+        for k in 0..todo.len() {
+            let q = (todo[k] & 0xFFFFFFFF) as usize;
+            // The module-level assembly goes into its part's first object.
+            let text: *const String = if pnum[q] == 0 {
+                texts.at(ppart[q] as usize)
+            } else {
+                &none
+            };
+            let t = NatTask {
+                pk: pk,
+                os: p.build_target,
+                isa: p.arch,
+                fs: pfs.at(q),
+                ds: pds.at(q),
+                text: text,
+                bytes: bytes.index_mut(q),
+                why: pwhys.index_mut(q),
+                ok: oks.index_mut(q),
+                syms: &syms,
+                base: base,
+                key: pkeys.index_mut(q),
+                want: want[q],
+                want_h: want_h[q],
+                path: paths.at(q),
+                chash: chash.index_mut(q),
+                reuse: reuse.index_mut(q),
+                ipra_ptr: null,
+                ipra_len: 0,
+                piece: lir_ir::NONE,
+                my_scc: 0,
+                my_part: lir_ir::NONE,
+            };
+            if p.jobs == 1 || todo.len() == 1 {
+                nat_task(t);
+                continue;
+            }
+            wg.add(1);
+            let wgc = wg.clone();
+            launch || {
+                nat_task(t);
+                wgc.done();
+            };
+        }
+        wg.wait_masked();
     }
-    wg.wait_masked();
     // Per part, its first piece (the pieces of a part are adjacent); a piece's reason it does not compile is
     // its part's.
     let mut first = Vector::<u32>::with_capacity(2 * n);
@@ -16451,7 +16868,7 @@ fn prove_cached(
                 continue;
             }
             if let Some(k) = keep.ix.get(&skey_mix(0, w[1] << 32 | w[2])) {
-                if (*k) as usize < keep.kept.len() && w[3] < keep.kept.at((*k) as usize).body.rvalues.len() as u64 {
+                if (*k) as usize < keep.kept.len() && fact_valid(&keep.kept.at((*k) as usize).body, w[3]) {
                     facts.push(*k << 32 | w[3]);
                 }
             }
@@ -16654,8 +17071,30 @@ fn shared_record(p: &loader::Package, k1: u64, k2: u64) String {
     return loader::join2(&p.prove_dir, format("{:x}-{:x}", k1, k2).as_str());
 }
 
-// The facts of shared proof record `text` (`<owner node> <rvalue> <owner file>` lines, hex) into `facts`
-// (kept index << 32 | rvalue): an owner the build does not keep gives none.
+// Whether prover fact payload `pay` is valid for body `b` (bounds/binop rvalue, proved TM_ASSERT, or proved TM_SWITCH).
+const fn fact_valid(b: &irc::CoreBody, pay: u64) bool {
+    if pay > 0xFFFFFFFFu64 {
+        return false;
+    }
+    let p = pay as u32;
+    let tag = p & irc::FACT_TAG_MASK;
+    if tag == irc::FACT_RVALUE {
+        return p as usize < b.rvalues.len();
+    }
+    if tag == irc::FACT_ASSERT {
+        let bi = (p & ~irc::FACT_TAG_MASK) as usize;
+        return bi < b.blocks.len() && b.blocks.at(bi).term.kind == irc::TM_ASSERT;
+    }
+    if tag == irc::FACT_SWITCH {
+        let bi = (p >> irc::FACT_SW_BLK_SHIFT & irc::FACT_SW_BLK_MASK) as usize;
+        let arm = p & irc::FACT_SW_ARM_MASK;
+        return bi < b.blocks.len() && b.blocks.at(bi).term.kind == irc::TM_SWITCH && arm <= b.blocks.at(bi).term.sw_len;
+    }
+    return false;
+}
+
+// The facts of shared proof record `text` (`<owner node> <payload> <owner file>` lines, hex) into `facts`
+// (kept index << 32 | payload): an owner the build does not keep gives none.
 fn shared_facts(p: &loader::Package, keep: &irl::Keep, by_file: &Map<u64, usize>, text: str, facts: &mut Vector<u64>) {
     for line in text.split("\n") {
         if line.starts_with("@") {
@@ -16679,10 +17118,10 @@ fn shared_facts(p: &loader::Package, keep: &irl::Keep, by_file: &Map<u64, usize>
             continue;
         }
         switch (parse_hex64(line.slice(0, a as usize)), parse_hex64(rest.slice(0, b as usize))) {
-            (Some(node), Some(rv)) => {
+            (Some(node), Some(pay)) => {
                 if let Some(k) = keep.ix.get(&skey_mix(0, om as u64 << 32 | node)) {
-                    if (*k) as usize < keep.kept.len() && rv < keep.kept.at((*k) as usize).body.rvalues.len() as u64 {
-                        facts.push(*k << 32 | rv);
+                    if (*k) as usize < keep.kept.len() && fact_valid(&keep.kept.at((*k) as usize).body, pay) {
+                        facts.push(*k << 32 | pay);
                     }
                 }
             },
@@ -17683,19 +18122,51 @@ pub(package) fn run_package(
             let s = p.prove_fd.get(&key).map(|x: &u64| *x).unwrap_or(0);
             p.prove_fd.insert(key, s.wrapping_add(h));
         }
-        // Each bounds check the prover proved is its PROVEN twin before the inliner, the instances and
-        // the emitters copy the body (step 6: proved contracts and pattern types are facts).
+        // Apply every prover-verified fact (bounds checks, div/shift/arith safety, runtime asserts,
+        // and dead switch branches) before the inliner, instances, and emitters copy the body.
+        let (mut n_chk, mut n_bin, mut n_asrt, mut n_sw) = (0u32, 0u32, 0u32, 0u32);
         for j in 0..facts.len() {
             let f = facts[j];
-            let rv = (&mut irkeep.kept.index_mut((f >> 32) as usize).body.rvalues).index_mut(
-                (f & 0xFFFFFFFFu64) as usize,
-            );
-            if rv.kind == irc::RV_INTRINSIC && irc::is_check(rv.c) {
-                rv.c = irc::proven_twin(rv.c);
-                rv.item.module = irc::CHECK_PROVER;
-            } else if rv.kind == irc::RV_BINARY {
-                rv.item.module = irc::CHECK_PROVER;
+            let ki = (f >> 32) as usize;
+            let pay = (f & 0xFFFFFFFFu64) as u32;
+            let tag = pay & irc::FACT_TAG_MASK;
+            let body = &mut irkeep.kept.index_mut(ki).body;
+            if tag == irc::FACT_RVALUE {
+                let rv = (&mut body.rvalues).index_mut(pay as usize);
+                if rv.kind == irc::RV_INTRINSIC && irc::is_check(rv.c) {
+                    rv.c = irc::proven_twin(rv.c);
+                    rv.item.module = irc::CHECK_PROVER;
+                    n_chk += 1;
+                } else if rv.kind == irc::RV_BINARY {
+                    rv.item.module = irc::CHECK_PROVER;
+                    n_bin += 1;
+                }
+            } else if tag == irc::FACT_ASSERT {
+                let bi = (pay & ~irc::FACT_TAG_MASK) as usize;
+                let tm = &mut body.blocks.index_mut(bi).term;
+                if tm.kind == irc::TM_ASSERT {
+                    let tgt = tm.t0;
+                    let sp = tm.span;
+                    *tm = irc::goto_term(tgt, sp);
+                    n_asrt += 1;
+                }
+            } else if tag == irc::FACT_SWITCH {
+                let bi = (pay >> irc::FACT_SW_BLK_SHIFT & irc::FACT_SW_BLK_MASK) as usize;
+                let arm = pay & irc::FACT_SW_ARM_MASK;
+                let tm0 = body.blocks.at(bi).term;
+                if tm0.kind == irc::TM_SWITCH && arm <= tm0.sw_len {
+                    let tgt = if arm == tm0.sw_len {
+                        tm0.t0
+                    } else {
+                        (body.switch_pool[(tm0.sw_start + arm) as usize] & 0xFFFFFFFFu64) as u32
+                    };
+                    body.blocks.index_mut(bi).term = irc::goto_term(tgt, tm0.span);
+                    n_sw += 1;
+                }
             }
+        }
+        if tstat {
+            eprint("prove facts: {} bounds, {} binop, {} assert, {} switch\n", n_chk, n_bin, n_asrt, n_sw);
         }
         // The proofs restart the pool; release it again before any test-runner fork.
         if p.jobs != 1 {
@@ -17704,6 +18175,25 @@ pub(package) fn run_package(
         stage_ms(tstat, &mut tp0, "phase prove");
     }
     skip_kept_contracts(p, &mut irkeep, p.pat_checks_run());
+    if tstat {
+        let (mut nr, mut nrl, mut nnn, mut nfr, mut nfrl) = (0u32, 0u32, 0u32, 0u32, 0u32);
+        for k in 0..irkeep.kept.len() {
+            let b = &irkeep.kept.at(k).body;
+            nr += (b.entry_ranges.len() / 3) as u32;
+            nrl += b.entry_rels.len() as u32;
+            nnn += b.entry_nonnull.count_ones() as u32;
+            nfr += (b.entry_field_ranges.len() / 3) as u32;
+            nfrl += b.entry_field_rels.len() as u32;
+        }
+        eprint(
+            "contract bridge: {} ranges, {} rels, {} nonnull, {} field_ranges, {} field_rels\n",
+            nr,
+            nrl,
+            nnn,
+            nfr,
+            nfrl,
+        );
+    }
     if cirf != null {
         // An ERROR, not a lint: it runs on every build (user modules; std is gated by check.sh's
         // explicit std lint invocations). Its runs reach no code: the functions they read are no
@@ -17975,7 +18465,7 @@ pub(package) fn run_package(
                 return 1;
             }
         }
-        if let Some(l) = &co.lir {
+        if let Some(l) = &mut co.lir {
             if co.tuc_path.len() != 0 {
                 nat_prev = nat_keys(&nat_kp, root);
             }
@@ -17988,6 +18478,7 @@ pub(package) fn run_package(
                 &co.tuc_hit,
                 &nat_rec,
                 &nat_prev,
+                co.tuc_path.len() != 0,
                 &mut co.asm_text,
                 &mut nat_mod,
                 &mut nat_objs,

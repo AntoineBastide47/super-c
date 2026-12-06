@@ -2537,7 +2537,7 @@ pub(package) fn const_call_key(cr: &mut Core, i: u32, t: Inst, max_regs: u32, go
     let b = cr.b();
     let bk = b.blocks[cr.lv.def_blk[i as usize] as usize];
     let np = b.pool[t.b as usize];
-    if t.op != O_CALL || b.pool[t.b as usize + 2] != T_NONE as u32 || (bk.flags & BLOCK_RARE) == 0 || np == 0 || np > max_regs || (b.pool[t.b as usize + 1] & SIG_VARIADIC) != 0 {
+    if t.op != O_CALL || cr.intrinsic(t.a).len() != 0 || b.pool[t.b as usize + 2] != T_NONE as u32 || (bk.flags & BLOCK_RARE) == 0 || np == 0 || np > max_regs || (b.pool[t.b as usize + 1] & SIG_VARIADIC) != 0 {
         return false;
     }
     let o = cr.obj();
@@ -2631,8 +2631,8 @@ pub(package) const fn sc_conv(p: &Package, s: u32) bool {
     return y.kind == SK_FUNC && !y.ext && !y.used && y.sect == NONE;
 }
 
-/// Whether package function symbol `s` with signature flags `sig_flags` returns aggregates of 17 to 32
-/// bytes in registers under Super-C's own calling convention: excludes variadic and `preserve_most`
+/// Whether package function symbol `s` with signature flags `sig_flags` passes and returns aggregates of 17
+/// to 32 bytes in registers under Super-C's own calling convention: excludes variadic and `preserve_most`
 /// functions, whose caller-saved mask does not cover `x2..x3`, `rcx`, `r8`, or `xmm2..xmm3`.
 pub(package) const fn sc_wide_ret(p: &Package, s: u32, sig_flags: u32) bool {
     return sc_conv(p, s) && (sig_flags & SIG_VARIADIC) == 0 && !preserve_most(p, s, sig_flags);
@@ -2646,6 +2646,14 @@ pub(package) fn text_section(o: &mut ob::Obj, p: &Package, ps: Sym, cold: str) u
     }
     if cold_abi(ps, p.spell(ps.name)) {
         return o.named(cold, true);
+    }
+    if ps.hot {
+        if cold == "__TEXT,__text_cold" {
+            return o.named("__TEXT,__text_hot", true);
+        }
+        if cold == ".text.unlikely" {
+            return o.named(".text.hot", true);
+        }
     }
     return ob::S_TEXT;
 }

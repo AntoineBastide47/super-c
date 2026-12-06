@@ -866,8 +866,7 @@ extend Lower {
 
     // The layout record of aggregate `(m, t)`. The calling conventions classify one of at most 64 bytes by
     // its leaves: one whose leaves are unknown (an opaque type that is no scalar, nesting past 8) keeps
-    // none, which `abi::unknown_class` reads; past 16 leaves it is no register aggregate, and the first 16
-    // say so.
+    // none, which `abi::unknown_class` reads.
     fn layout_of(self: &mut Self, c: &mut cbe::CEmit, m: ModuleId, t: TypeId, ti: TyI) u32 {
         // Taken from `lo_leaves` and given back: a nested call finds it empty and makes its own.
         let mut leaves = replace(&mut self.ls.lo_leaves, Vector::<(u32, u8)>::new());
@@ -881,7 +880,7 @@ extend Lower {
                 leaves.extend_from_slice(self.cc.lpool[at..at + (*v & 0xFFFFFFFF) as usize]);
             } else {
                 if !self.leaves(c, m, t, 0, &mut leaves, 0) {
-                    leaves.truncate(ast::pick(leaves.len() > 16, 16usize, 0usize));
+                    leaves.truncate(0);
                 }
                 if self.err.len() == 0 && Lower::same_in_every_body(c, gm, gt) {
                     self.cc.lcache.insert(key, self.cc.lpool.len() as u64 << 32 | leaves.len() as u64);
@@ -918,8 +917,18 @@ extend Lower {
         return at;
     }
 
+    // Add `(off, mty)` to `out` unless already present: unions and enums repeat overlapping leaves.
+    fn push_leaf(out: &mut Vector<(u32, u8)>, off: u32, mty: u8) {
+        for k in 0..out.len() {
+            if out[k].0 == off && out[k].1 == mty {
+                return;
+            }
+        }
+        out.push((off, mty));
+    }
+
     // The leaves of a C record of layout `lay` (`bindgen::SC_REC`) at byte `off` into `out`, when the
-    // header's size and alignment are the declared ones `ti`; false past 16 leaves.
+    // header's size and alignment are the declared ones `ti`.
     fn rec_leaves(lay: str, ti: TyI, off: u32, out: &mut Vector<(u32, u8)>) bool {
         let mut it = lay.split(" ");
         let size = it.next().unwrap_or("").parse_u64().unwrap_or(0);
@@ -927,11 +936,8 @@ extend Lower {
         if size != ti.size as u64 || align != ti.align as u64 {
             return false;
         }
-        // Each step takes one leaf of at most 17.
+        // Each step takes one leaf token from `lay`.
         while let Some(w) = it.next() {
-            if out.len() > 16 {
-                return false;
-            }
             let at = w.slice(0, w.len() - 1).parse_u64().unwrap_or(0) as u32;
             let mty = switch w.byte_at(w.len() - 1) {
                 b'b' => T_I8,
@@ -942,13 +948,14 @@ extend Lower {
                 b'd' => T_F64,
                 _ => T_PTR,
             };
-            out.push((off + at, mty));
+            Lower::push_leaf(out, off + at, mty);
         }
-        return out.len() <= 16;
+        return true;
     }
 
     // The scalar leaves of `(m, t)` at byte `off` into `out` (struct fields, array elements, every
-    // variant of an enum and member of a union, overlapping); false past 16 leaves.
+    // variant of an enum and member of a union, deduplicated by `(off, mty)`); false when unknown or
+    // nesting past 8.
     fn leaves(
         self: &mut Self,
         c: &mut cbe::CEmit,
@@ -958,7 +965,7 @@ extend Lower {
         out: &mut Vector<(u32, u8)>,
         depth: u32,
     ) bool {
-        if out.len() > 16 || depth > 8 {
+        if depth > 8 {
             return false;
         }
         let mut ti = TyI { cls: 0 };
@@ -969,7 +976,7 @@ extend Lower {
             return true;
         }
         if ti.cls == VC_SCALAR {
-            out.push((off, ti.mty));
+            Lower::push_leaf(out, off, ti.mty);
             return true;
         }
         let mut rm = m;
@@ -979,7 +986,7 @@ extend Lower {
             // `i128` and `u128` pass as C's 128-bit integer (`abi::int128`), as every C signature spells
             // them (`Mangler::param_ctype`); an aggregate that holds one passes as the aggregate of its
             // limbs, as its C struct does.
-            out.push((off, T_I128));
+            Lower::push_leaf(out, off, T_I128);
             return true;
         }
         if y.kind == TypeKind::TYPE_BUILTIN {
@@ -987,18 +994,22 @@ extend Lower {
             let bt = unsafe y.as_data.builtin;
             let ft = ast::pick(bt == BuiltinType::BT_C32, T_F32, T_F64);
             if bt == BuiltinType::BT_C32 || bt == BuiltinType::BT_C64 {
-                out.push((off, ft));
-                out.push((off + ti.size / 2, ft));
+                Lower::push_leaf(out, off, ft);
+                Lower::push_leaf(out, off + ti.size / 2, ft);
                 return true;
             }
             for k in 0..ti.size / self.pkg.ptr_bytes {
-                out.push((off + k * self.pkg.ptr_bytes, T_PTR));
+                Lower::push_leaf(out, off + k * self.pkg.ptr_bytes, T_PTR);
             }
             return true;
         }
         if y.kind == TypeKind::TYPE_DYN || y.kind == TypeKind::TYPE_SLICE {
-            out.push((off, T_PTR));
-            out.push((off + self.pkg.ptr_bytes, ast::pick(y.kind == TypeKind::TYPE_DYN, T_PTR, self.ptr_int())));
+            Lower::push_leaf(out, off, T_PTR);
+            Lower::push_leaf(
+                out,
+                off + self.pkg.ptr_bytes,
+                ast::pick(y.kind == TypeKind::TYPE_DYN, T_PTR, self.ptr_int()),
+            );
             return true;
         }
         if y.kind == TypeKind::TYPE_ARRAY {
@@ -1025,7 +1036,7 @@ extend Lower {
                 return false;
             }
             for q in 0..ti.size / 16 {
-                out.push((off + 16 * q, vec_type(T_I8, 16)));
+                Lower::push_leaf(out, off + 16 * q, vec_type(T_I8, 16));
             }
             return true;
         }
@@ -1042,7 +1053,7 @@ extend Lower {
             if f.t == TYPE_NONE {
                 // An enum's tag or a capture by reference: its scalar alone.
                 assert(f.mty != T_NONE, "lir: a member without a type is a scalar");
-                out.push((off + f.off, f.mty));
+                Lower::push_leaf(out, off + f.off, f.mty);
             } else if !self.leaves(c, f.m, f.t, off + f.off, out, depth + 1) {
                 return false;
             }
@@ -2608,10 +2619,27 @@ extend Lower {
         if !ran {
             return;
         }
+        let nlb = self.b.blocks.len();
+        self.b.counts.truncate(0);
+        self.b.counts.resize_default(nlb);
+        let mut mapped = Vector::<bool>::new();
+        mapped.resize_default(nlb);
         for k in 0..nb {
             let lb = self.lblk[k];
-            if v[k] * PROF_COLD <= v[0] && lb != NONE {
-                self.b.blocks.index_mut(lb as usize).flags |= BLOCK_UNLIKELY;
+            if lb != NONE && lb as usize < nlb {
+                self.b.counts[lb as usize] = v[k];
+                mapped[lb as usize] = true;
+                if v[k] * PROF_COLD <= v[0] {
+                    self.b.blocks.index_mut(lb as usize).flags |= BLOCK_UNLIKELY;
+                }
+            }
+        }
+        let mut cur_c = v[0];
+        for lb in 0..nlb {
+            if mapped[lb] {
+                cur_c = self.b.counts[lb];
+            } else if (self.b.blocks[lb].flags & BLOCK_RARE) == 0 {
+                self.b.counts[lb] = cur_c;
             }
         }
         self.profile_odds(&v);
@@ -3337,6 +3365,86 @@ extend Lower {
         self.b.ranges.push(hi.limb(0));
     }
 
+    // Resolve a parameter field place (`PJ_DEREF? + PJ_FIELD+`) to `(param_k, byte_off, mty)` without
+    // setting `self.err` on failure; returns `(NONE, 0, T_NONE)` when unresolved or non-scalar-int.
+    fn param_field_at(
+        self: &mut Self,
+        c: &mut cbe::CEmit,
+        b: &irc::CoreBody,
+        pl: &Vector<u32>,
+        etys: &Vector<u8>,
+        pid: irc::PlaceId,
+    ) (u32, u32, u8) {
+        if pid == irc::IR_NONE || pid as usize >= b.places.len() {
+            return (NONE, 0, T_NONE);
+        }
+        let p = b.places[pid as usize];
+        let mut pk = NONE;
+        for k in 0..pl.len() {
+            if pl[k] == p.base {
+                pk = k as u32;
+                break;
+            }
+        }
+        if pk == NONE || pk as u64 >= FREL_K_MASK || etys[pk as usize] != T_PTR || p.proj_len == 0 {
+            return (NONE, 0, T_NONE);
+        }
+        let err0 = self.err;
+        let mut rm = b.module;
+        let mut rt = b.locals[p.base as usize].ty;
+        let mut idx: u32 = 0;
+        let _ = Lower::resolved(c, rm, rt, &mut rm, &mut rt);
+        if b.projections[p.proj_start as usize].kind == irc::PJ_DEREF {
+            let y = *Lower::ast(c, rm).type_at(rt);
+            if y.kind != TypeKind::TYPE_REFERENCE {
+                self.err = err0;
+                return (NONE, 0, T_NONE);
+            }
+            rt = y.as_data.elem;
+            idx = 1;
+        }
+        if idx >= p.proj_len {
+            self.err = err0;
+            return (NONE, 0, T_NONE);
+        }
+        let mut off: u32 = 0;
+        for j in idx..p.proj_len {
+            let pj = b.projections[(p.proj_start + j) as usize];
+            if pj.kind != irc::PJ_FIELD {
+                self.err = err0;
+                return (NONE, 0, T_NONE);
+            }
+            let _ = Lower::resolved(c, rm, rt, &mut rm, &mut rt);
+            let mut fa = FieldAt { m: rm, t: TYPE_NONE, off: 0, mty: T_NONE, variant: NODE_NONE, node: NODE_NONE };
+            let (gm, gt) = self.grounded(c, rm, rt);
+            let mut hit = false;
+            if let Some(v) = self.cc.fcache.get(&Lower::tkey(c, gm, gt)) {
+                let at = (*v >> 32) as usize;
+                hit = member_in(self.cc.fpool[at..at + (*v & 0xFFFFFFFF) as usize], pj, NODE_NONE, &mut fa);
+            } else {
+                let mut fl = self.take_fields();
+                if self.fields_of(c, rm, rt, &mut fl) {
+                    hit = member_in(&fl, pj, NODE_NONE, &mut fa);
+                }
+                self.give_fields(fl);
+            }
+            if !hit || fa.t == TYPE_NONE {
+                self.err = err0;
+                return (NONE, 0, T_NONE);
+            }
+            off += fa.off;
+            rm = fa.m;
+            rt = fa.t;
+        }
+        let mut ti = TyI { cls: 0 };
+        let ok = self.ty(c, rm, rt, &mut ti);
+        self.err = err0;
+        if !ok || ti.cls != VC_SCALAR || !is_int(ti.mty) || ti.mty == T_I128 {
+            return (NONE, 0, T_NONE);
+        }
+        return (pk, off, ti.mty);
+    }
+
     // The signature, the entry block and the storage of every local in memory.
     fn entry(
         self: &mut Self,
@@ -3357,6 +3465,9 @@ extend Lower {
         self.b.owned.truncate(0);
         self.b.bools = 0;
         self.b.ranges.truncate(0);
+        self.b.rels.truncate(0);
+        self.b.field_ranges.truncate(0);
+        self.b.field_rels.truncate(0);
         let mut any_ref = false;
         if ncaps != 0 {
             ptys.push(T_PTR);
@@ -3388,6 +3499,9 @@ extend Lower {
                 if (r & (REF_NOALIAS | REF_READONLY)) != 0 {
                     self.owned_of(c, b, l, self.b.refs.len() as u64, (r & REF_READONLY) != 0);
                 }
+                if info.ti.mty == T_PTR && i < 63 && (b.entry_nonnull >> (1 + i) as u64 & 1) != 0 {
+                    r |= REF_NONNULL;
+                }
             } else {
                 etys.push(T_PTR);
                 r = self.view_ref(c, b, l);
@@ -3404,18 +3518,170 @@ extend Lower {
         if !any_ref {
             self.b.refs.truncate(0);
         }
+        // Lower proved `ensures` return-value range (`RET_RANGE_LOCAL`) into `Body.ranges` (`RET_RANGE_PARAM`).
+        if b.returns == 1 && b.entry_ranges.len() != 0 {
+            let rinfo = self.li[0];
+            if rinfo.ti.cls == VC_SCALAR && is_int(rinfo.ti.mty) && rinfo.ti.mty != T_I128 {
+                for e in 0..b.entry_ranges.len() / 3 {
+                    if b.entry_ranges[3 * e] >> 1 == irc::RET_RANGE_LOCAL as u64 {
+                        self.b.ranges.push(RET_RANGE_PARAM << 1 | b.entry_ranges[3 * e] & 1);
+                        self.b.ranges.push(b.entry_ranges[3 * e + 1]);
+                        self.b.ranges.push(b.entry_ranges[3 * e + 2]);
+                        break;
+                    }
+                }
+            }
+        }
+        // Lower proved `requires` / `ensures` pairwise relations (`entry_rels`) into `Body.rels`.
+        let ret_mty = if b.returns == 1 && self.li[0].ti.cls == VC_SCALAR && is_int(self.li[0].ti.mty) && self.li[0].ti.mty != T_I128 {
+            self.li[0].ti.mty
+        } else {
+            T_NONE
+        };
+        for e in 0..b.entry_rels.len() {
+            let rec = b.entry_rels[e];
+            let p1 = (rec >> 36 & 0xFFFFFF) as u32;
+            let p2 = (rec >> 12 & 0xFFFFFF) as u32;
+            let mut k1 = NONE;
+            let mut k2 = NONE;
+            let mut t1 = T_NONE;
+            let mut t2 = T_NONE;
+            if p1 == irc::REL_RET_LOCAL {
+                k1 = REL_RET_PARAM as u32;
+                t1 = ret_mty;
+            } else {
+                for k in 0..pl.len() {
+                    if pl[k] == p1 {
+                        k1 = k as u32;
+                        t1 = etys[k];
+                        break;
+                    }
+                }
+            }
+            if p2 == irc::REL_RET_LOCAL {
+                k2 = REL_RET_PARAM as u32;
+                t2 = ret_mty;
+            } else {
+                for k in 0..pl.len() {
+                    if pl[k] == p2 {
+                        k2 = k as u32;
+                        t2 = etys[k];
+                        break;
+                    }
+                }
+            }
+            if k1 != NONE && k2 != NONE && k1 != k2 && is_int(t1) && t1 == t2 && t1 != T_I128 {
+                let nrec = k1 as u64 << 36 | k2 as u64 << 12 | rec & 0xFFF;
+                let mut dup = false;
+                for x in 0..self.b.rels.len() {
+                    if self.b.rels[x] == nrec {
+                        dup = true;
+                        break;
+                    }
+                }
+                if !dup {
+                    self.b.rels.push(nrec);
+                }
+            }
+        }
+        // Lower proved entry field ranges (`entry_field_ranges`) into `Body.field_ranges`.
+        for e in 0..b.entry_field_ranges.len() / 3 {
+            let head = b.entry_field_ranges[3 * e];
+            let pid = (head >> 1) as irc::PlaceId;
+            let sg = head & 1;
+            let (pk, off, mty) = self.param_field_at(c, b, &pl, &etys, pid);
+            if pk != NONE && mty != T_NONE {
+                let nhead = pk as u64 << 40 | off as u64 << 8 | mty as u64 << 1 | sg;
+                let lo = b.entry_field_ranges[3 * e + 1];
+                let hi = b.entry_field_ranges[3 * e + 2];
+                let mut dup = false;
+                for x in 0..self.b.field_ranges.len() / 3 {
+                    if self.b.field_ranges[3 * x] == nhead && self.b.field_ranges[3 * x + 1] == lo && self.b.field_ranges[3 * x + 2] == hi {
+                        dup = true;
+                        break;
+                    }
+                }
+                if !dup {
+                    self.b.field_ranges.push(nhead);
+                    self.b.field_ranges.push(lo);
+                    self.b.field_ranges.push(hi);
+                }
+            }
+        }
+        // Lower proved entry/return field relations (`entry_field_rels`) into `Body.field_rels`.
+        for e in 0..b.entry_field_rels.len() {
+            let rec = b.entry_field_rels[e];
+            let lf = (rec & irc::FREL_L_FIELD) != 0;
+            let rf = (rec & irc::FREL_R_FIELD) != 0;
+            let id1 = (rec >> irc::FREL_L_SHIFT & irc::FREL_ID_MASK) as u32;
+            let id2 = (rec >> irc::FREL_R_SHIFT & irc::FREL_ID_MASK) as u32;
+            let (mut k1, mut off1, mut t1) = (NONE, 0u32, T_NONE);
+            if lf {
+                let (fk, fo, ft) = self.param_field_at(c, b, &pl, &etys, id1);
+                k1 = fk;
+                off1 = fo;
+                t1 = ft;
+            } else if id1 == irc::REL_RET_LOCAL {
+                k1 = FREL_RET;
+                t1 = ret_mty;
+            } else {
+                for k in 0..pl.len() {
+                    if pl[k] == id1 {
+                        k1 = k as u32;
+                        t1 = etys[k];
+                        break;
+                    }
+                }
+            }
+            let (mut k2, mut off2, mut t2) = (NONE, 0u32, T_NONE);
+            if rf {
+                let (fk, fo, ft) = self.param_field_at(c, b, &pl, &etys, id2);
+                k2 = fk;
+                off2 = fo;
+                t2 = ft;
+            } else if id2 == irc::REL_RET_LOCAL {
+                k2 = FREL_RET;
+                t2 = ret_mty;
+            } else {
+                for k in 0..pl.len() {
+                    if pl[k] == id2 {
+                        k2 = k as u32;
+                        t2 = etys[k];
+                        break;
+                    }
+                }
+            }
+            if k1 != NONE && k2 != NONE && (lf || rf) && is_int(t1) && t1 == t2 && t1 != T_I128 && off1 as u64 <= FREL_OFF_MASK && off2 as u64 <= FREL_OFF_MASK && (k1 == FREL_RET || k1 as u64 < FREL_K_MASK) && (k2 == FREL_RET || k2 as u64 < FREL_K_MASK) {
+                let w0 = ast::pick(lf, FREL_IS_FIELD, 0u64) | k1 as u64 << FREL_K_SHIFT | off1 as u64 << FREL_OFF_SHIFT | t1 as u64 << 9 | rec & 0x1FF;
+                let w1 = ast::pick(rf, FREL_IS_FIELD, 0u64) | k2 as u64 << FREL_K_SHIFT | off2 as u64 << FREL_OFF_SHIFT;
+                let mut dup = false;
+                for x in 0..self.b.field_rels.len() / 2 {
+                    if self.b.field_rels[2 * x] == w0 && self.b.field_rels[2 * x + 1] == w1 {
+                        dup = true;
+                        break;
+                    }
+                }
+                if !dup {
+                    self.b.field_rels.push(w0);
+                    self.b.field_rels.push(w1);
+                }
+            }
+        }
         let mut tys = replace(&mut self.ls.en_tys, Vector::<TypeId>::new());
         tys.truncate(0);
         for r in 0..b.returns {
             tys.push(b.locals[r as usize].ty);
         }
-        let ret = self.rets_code(c, b.module, &tys);
+        let mut ret = self.rets_code(c, b.module, &tys);
         self.ls.en_tys = tys;
         if ret == NONE {
             self.ls.en_ptys = ptys;
             self.ls.en_etys = etys;
             self.ls.en_pl = pl;
             return false;
+        }
+        if (b.entry_nonnull & 1) != 0 && (ret & AGG) == 0 && (ret & 0xFF) == T_PTR as u32 {
+            ret |= SIG_NONNULL;
         }
         if (ret & AGG) != 0 {
             etys.push(T_PTR);
@@ -3765,7 +4031,7 @@ extend Lower {
             off = round_up(off, ti.align);
             self.ret_off.push(off);
             // A member of the pack, as a field of its C struct (`leaves`' depth 1).
-            known = known && (leaves.len() > 16 || self.leaves(c, m, tys[r], off, &mut leaves, 1));
+            known = known && (off + ti.size > 64 || self.leaves(c, m, tys[r], off, &mut leaves, 1));
             off += ti.size;
             al = ast::pick(ti.align > al, ti.align, al);
         }
@@ -3773,11 +4039,10 @@ extend Lower {
             return NONE;
         }
         let size = round_up(off, al);
-        // As `layout_of`: none when unknown, the first 16 past 16.
-        if size > 64 || !known && leaves.len() <= 16 {
+        // As `layout_of`: none past 64 bytes or when unknown.
+        if size > 64 || !known {
             leaves.truncate(0);
         }
-        leaves.truncate(ast::pick(leaves.len() > 16, 16usize, leaves.len()));
         return self.layout(size, log2(al), &leaves);
     }
 
@@ -4487,7 +4752,134 @@ extend Lower {
         if a == VNONE {
             return false;
         }
+        let ot = Lower::op_ty(b, opid);
+        if self.opt && ti.size > 0 && ti.size <= 32 {
+            if (a & VPARAM) != 0 {
+                if self.copy_small_agg(c, b.module, ot, dst, a, ti, false, dst != self.ret_ptr, dst == self.ret_ptr) {
+                    return true;
+                }
+            } else if dst == self.ret_ptr && self.word_result(c, b.module, ot, ti, false) {
+                if self.copy_small_agg(c, b.module, ot, dst, a, ti, true, false, true) {
+                    return true;
+                }
+            }
+        }
         self.memcpy(dst, a, ti.size);
+        return true;
+    }
+
+    // Whether `addr + off` is known to be less aligned than `need` (for slot-derived addresses so
+    // `Verifier::check`'s slot alignment check never rejects a load/store).
+    const fn addr_unaligned(self: &Self, addr: Value, off: u32, need: u32) bool {
+        if need <= 1 {
+            return false;
+        }
+        let mut a = addr;
+        let mut tot = off;
+        for _ in 0..4 {
+            if a == VNONE || (a & (VPARAM | VFLAG)) != 0 {
+                return tot % need != 0;
+            }
+            let t = self.b.insts[a as usize];
+            if t.op == O_SLOTADDR {
+                let sal = 1u32 << self.b.slots[t.a as usize].align_log2;
+                return sal < need || tot % need != 0;
+            }
+            if t.op == O_PTRADD && t.b == VNONE {
+                tot = tot.wrapping_add(t.c);
+                a = t.a;
+                continue;
+            }
+            return tot % need != 0;
+        }
+        return true;
+    }
+
+    // Copy a small aggregate (`<= 32 B`) from `src` to `dst` using exact non-overlapping scalar leaf
+    // loads/stores (when zero padding bytes exist) or whole 8/4/2/1-byte chunk loads/stores. All loads
+    // precede all stores so overlapping `src`/`dst` stay sound. False when the caller must use `memcpy`.
+    fn copy_small_agg(
+        self: &mut Self,
+        c: &mut cbe::CEmit,
+        m: ModuleId,
+        ty: TypeId,
+        dst: Value,
+        src: Value,
+        ti: TyI,
+        src_packed: bool,
+        dst_packed: bool,
+        prefer_chunks: bool,
+    ) bool {
+        if !self.opt || ti.size == 0 || ti.size > 32 {
+            return false;
+        }
+        if ty != TYPE_NONE {
+            let l = self.layout_of(c, m, ty, ti) as usize;
+            let nl = self.b.pool[l + 2] as usize;
+            if nl > 0 && nl <= 4 {
+                let mut pos: u32 = 0;
+                let mut exact = true;
+                for q in 0..nl {
+                    let lo = self.b.pool[l + 3 + 2 * q];
+                    let lt = self.b.pool[l + 4 + 2 * q] as u8;
+                    let lb = type_bytes(lt, self.pkg.ptr_bytes);
+                    let scalar = is_int(lt) && lt != T_I128 || lt == T_PTR || is_float(lt);
+                    let chunk_ok = !prefer_chunks || lo % 8 == 0 && lb == (ti.size - lo).min(8);
+                    if !scalar || !chunk_ok || lo != pos {
+                        exact = false;
+                        break;
+                    }
+                    pos += lb;
+                }
+                if exact && pos == ti.size {
+                    let mut vs: [Value; 4] = [VNONE, VNONE, VNONE, VNONE];
+                    let mut offs: [u32; 4] = [0, 0, 0, 0];
+                    let mut als: [u32; 4] = [1, 1, 1, 1];
+                    for q in 0..nl {
+                        let lo = self.b.pool[l + 3 + 2 * q];
+                        let lt = self.b.pool[l + 4 + 2 * q] as u8;
+                        let al = type_align(lt, self.pkg.ptr_bytes);
+                        offs[q] = lo;
+                        als[q] = al;
+                        let sp = src_packed || ti.align < al || lo % al != 0 || self.addr_unaligned(src, lo, al);
+                        vs[q] = self.load(lt, src, lo, sp);
+                    }
+                    for q in 0..nl {
+                        let lo = offs[q];
+                        let al = als[q];
+                        let dp = dst_packed || ti.align < al || lo % al != 0 || self.addr_unaligned(dst, lo, al);
+                        self.store(vs[q], dst, lo, dp);
+                    }
+                    return true;
+                }
+            }
+        }
+        if !prefer_chunks {
+            return false;
+        }
+        let cw: u32 = if !prefer_chunks && ti.align == 4 && ti.size <= 16 && ti.size % 4 == 0 {
+            4
+        } else {
+            8
+        };
+        let nc = (ti.size + cw - 1) / cw;
+        for w in 0..nc {
+            let n = (ti.size - cw * w).min(cw);
+            if (n & n - 1) != 0 {
+                return false;
+            }
+        }
+        let mut vs: [Value; 4] = [VNONE, VNONE, VNONE, VNONE];
+        for w in 0..nc {
+            let n = (ti.size - cw * w).min(cw);
+            let sp = src_packed || ti.align < n || self.addr_unaligned(src, cw * w, n);
+            vs[w as usize] = self.load(int_type(n), src, cw * w, sp);
+        }
+        for w in 0..nc {
+            let n = (ti.size - cw * w).min(cw);
+            let dp = dst_packed || ti.align < n || self.addr_unaligned(dst, cw * w, n);
+            self.store(vs[w as usize], dst, cw * w, dp);
+        }
         return true;
     }
 
@@ -7534,7 +7926,9 @@ extend Lower {
                 t = ei.mty;
             } else {
                 v = self.new_slot(ei);
-                self.memcpy(v, p, ei.size);
+                if !self.copy_small_agg(c, rm, y.as_data.elem, v, p, ei, true, false, true) {
+                    self.memcpy(v, p, ei.size);
+                }
                 t = self.param_sig(c, rm, y.as_data.elem, ei);
             }
         } else if am == AM_WIDE {
@@ -7579,7 +7973,15 @@ extend Lower {
                     v = self.li[pl.base as usize].addr;
                 } else {
                     v = self.new_slot(ti);
-                    if !self.operand_into(c, b, opid, v, ti) {
+                    if op.kind != irc::OP_CONST && self.opt && ti.size > 0 && ti.size <= 32 {
+                        let a = self.operand_addr(c, b, opid, ti);
+                        if a == VNONE {
+                            return false;
+                        }
+                        if !self.copy_small_agg(c, b.module, aty, v, a, ti, (a & VPARAM) == 0, false, true) {
+                            self.memcpy(v, a, ti.size);
+                        }
+                    } else if !self.operand_into(c, b, opid, v, ti) {
                         return false;
                     }
                 }
@@ -7827,7 +8229,9 @@ extend Lower {
         if !self.rvalue_into(c, b, s.rvalue, t, ti, pty) {
             return false;
         }
-        self.memcpy(p.addr, t, ti.size);
+        if !self.copy_small_agg(c, b.module, pty, p.addr, t, ti, false, p.packed, false) {
+            self.memcpy(p.addr, t, ti.size);
+        }
         return true;
     }
 
@@ -8721,7 +9125,19 @@ extend Lower {
                         }
                     } else {
                         let src = self.ptradd(tmp, VNONE, 0, offs[r as usize]);
-                        self.memcpy(p.addr, src, ri.size);
+                        if !self.copy_small_agg(
+                            c,
+                            b.module,
+                            rtys[r as usize],
+                            p.addr,
+                            src,
+                            ri,
+                            pti.align < ri.align,
+                            p.packed,
+                            false,
+                        ) {
+                            self.memcpy(p.addr, src, ri.size);
+                        }
                     }
                 }
                 self.after_call(c, t);
@@ -8763,7 +9179,8 @@ extend Lower {
             }
         } else if t.dests_len == 1 && ti.cls == VC_MEM && r != dst {
             if self.word_result(c, b.module, dty, ti, fv != VNONE || ext) {
-                self.result_words(ti, dplace.addr, r);
+                let f64_hfa = self.is_f64_hfa(c, b.module, dty, ti);
+                self.result_words(ti, dplace.addr, r, f64_hfa);
             } else {
                 self.memcpy(dplace.addr, r, ti.size);
             }
@@ -8803,29 +9220,52 @@ extend Lower {
         let nl = self.b.pool[l + 2] as usize;
         for q in 0..nl {
             let lt = self.b.pool[l + 4 + 2 * q] as u8;
-            if !is_int(lt) && lt != T_PTR {
+            if !is_int(lt) && lt != T_PTR && !is_float(lt) {
                 return false;
             }
         }
         return nl != 0;
     }
 
+    // Whether `(m, t)` (`ti`) is a homogeneous `f64` aggregate of 1..4 `f64` leaves (`d0..d3` / `xmm0..xmm3`).
+    fn is_f64_hfa(self: &mut Self, c: &mut cbe::CEmit, m: ModuleId, t: TypeId, ti: TyI) bool {
+        if t == TYPE_NONE || ti.size == 0 || ti.size > 32 || ti.size % 8 != 0 {
+            return false;
+        }
+        let l = self.layout_of(c, m, t, ti) as usize;
+        let nl = self.b.pool[l + 2] as usize;
+        if nl == 0 || nl > 4 || ti.size != (8 * nl) as u32 {
+            return false;
+        }
+        for q in 0..nl {
+            if self.b.pool[l + 3 + 2 * q] != (8 * q) as u32 || self.b.pool[l + 4 + 2 * q] as u8 != T_F64 {
+                return false;
+            }
+        }
+        return true;
+    }
+
     // The copy of a call's aggregate result (`ti`, `word_result`) from its temporary `src` to `dst`: one load
     // and one store per word, no copy of memory. The optimizer reads each word from its register
     // (`lir::opt` `res_chunk`), and promotes `dst` when it is a slot: a word that goes on to the body's own
     // result before its return goes into the result's register (`ret_chunks`).
-    fn result_words(self: &mut Self, ti: TyI, dst: Value, src: Value) {
+    fn result_words(self: &mut Self, ti: TyI, dst: Value, src: Value, f64_hfa: bool) {
         // The loads right after the call, which the code generators take from its registers
         // (`codegen::place::result_loads`), then the stores. A word wider than the result's alignment: an
         // access of no alignment.
         let mut ws = [VNONE, VNONE, VNONE, VNONE];
         for w in 0..(ti.size + 7) / 8 {
             let n = (ti.size - 8 * w).min(8);
-            ws[w as usize] = self.load(int_type(n), src, 8 * w, ti.align < n);
+            let ty = if f64_hfa {
+                T_F64
+            } else {
+                int_type(n)
+            };
+            ws[w as usize] = self.load(ty, src, 8 * w, ti.align < n);
         }
         for w in 0..(ti.size + 7) / 8 {
             let n = (ti.size - 8 * w).min(8);
-            self.store(ws[w as usize], dst, 8 * w, ti.align < n);
+            self.store(ws[w as usize], dst, 8 * w, ti.align < n || self.addr_unaligned(dst, 8 * w, n));
         }
     }
 
@@ -11288,6 +11728,7 @@ struct Tidy {
     pub(package) locs: Vector<u32>,
     pub(package) params: Vector<u8>,
     pub(package) blocks: Vector<Block>,
+    pub(package) counts: Vector<u64>,
     // Slot forwarding (`forward_slots`).
     pub(package) kill: Vector<bool>, // a copy forwarding dropped
     pub(package) smap: Vector<u32>, // an instruction's slot when it is a `slotaddr`, else NONE; then a slot's new index
@@ -11500,6 +11941,8 @@ extend Lower {
         self.td.locs.truncate(0);
         self.td.params.truncate(0);
         self.td.blocks.truncate(0);
+        let have_counts = self.b.counts.len() == nb;
+        self.td.counts.truncate(0);
         fill(&mut self.td.done, self.b.pool.len(), false);
         for k in 0..nb {
             if self.td.bmap[k] == NONE {
@@ -11542,11 +11985,18 @@ extend Lower {
                     flags: bk.flags,
                 },
             );
+            if have_counts {
+                self.td.counts.push(self.b.counts[k]);
+            }
         }
         self.td.insts = replace(&mut self.b.insts, replace(&mut self.td.insts, Vector::<Inst>::new()));
         self.td.locs = replace(&mut self.b.locs, replace(&mut self.td.locs, Vector::<u32>::new()));
         self.td.params = replace(&mut self.b.params, replace(&mut self.td.params, Vector::<u8>::new()));
         self.td.blocks = replace(&mut self.b.blocks, replace(&mut self.td.blocks, Vector::<Block>::new()));
+        if have_counts {
+            self.td.counts = replace(&mut self.b.counts, replace(&mut self.td.counts, Vector::<u64>::new()));
+            self.td.counts.truncate(0);
+        }
         self.td.blocks.truncate(0);
     }
 

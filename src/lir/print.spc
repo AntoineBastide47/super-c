@@ -173,6 +173,9 @@ extend Printer {
                 if (r & REF_READONLY) != 0 {
                     out.push_str(" readonly");
                 }
+                if (r & REF_NONNULL) != 0 {
+                    out.push_str(" nonnull");
+                }
                 out.push_byte(b'\n');
             }
         }
@@ -186,11 +189,88 @@ extend Printer {
         }
         for x in 0..b.ranges.len() / 3 {
             let (q, lo, hi) = (b.ranges[3 * x], b.ranges[3 * x + 1], b.ranges[3 * x + 2]);
-            if (q & 1) != 0 {
+            if q >> 1 == RET_RANGE_PARAM {
+                if (q & 1) != 0 {
+                    out.format_into("  range ret s {} {}\n", lo as i64, hi as i64);
+                } else {
+                    out.format_into("  range ret u {} {}\n", lo, hi);
+                }
+            } else if (q & 1) != 0 {
                 out.format_into("  range p{} s {} {}\n", q >> 1, lo as i64, hi as i64);
             } else {
                 out.format_into("  range p{} u {} {}\n", q >> 1, lo, hi);
             }
+        }
+        for x in 0..b.rels.len() {
+            let rec = b.rels[x];
+            let k1 = rec >> 36 & 0xFFFFFF;
+            let k2 = rec >> 12 & 0xFFFFFF;
+            let sg = if (rec >> 8 & 1) != 0 {
+                "s"
+            } else {
+                "u"
+            };
+            let op = rec & 0xFF;
+            out.push_str("  rel ");
+            if k1 == REL_RET_PARAM {
+                out.push_str("ret ");
+            } else {
+                out.format_into("p{} ", k1);
+            }
+            if k2 == REL_RET_PARAM {
+                out.push_str("ret ");
+            } else {
+                out.format_into("p{} ", k2);
+            }
+            out.format_into("{} {}\n", sg, op);
+        }
+        for x in 0..b.field_ranges.len() / 3 {
+            let head = b.field_ranges[3 * x];
+            let (lo, hi) = (b.field_ranges[3 * x + 1], b.field_ranges[3 * x + 2]);
+            let k = head >> 40;
+            let off = head >> 8 & 0xFFFFFFFF;
+            let mty = (head >> 1 & 0x7F) as u8;
+            out.format_into("  frange p{} +{} ", k, off);
+            push_type(mty, out);
+            if (head & 1) != 0 {
+                out.format_into(" s {} {}\n", lo as i64, hi as i64);
+            } else {
+                out.format_into(" u {} {}\n", lo, hi);
+            }
+        }
+        for x in 0..b.field_rels.len() / 2 {
+            let w0 = b.field_rels[2 * x];
+            let w1 = b.field_rels[2 * x + 1];
+            let f1 = (w0 & FREL_IS_FIELD) != 0;
+            let f2 = (w1 & FREL_IS_FIELD) != 0;
+            let k1 = (w0 >> FREL_K_SHIFT & FREL_K_MASK) as u32;
+            let k2 = (w1 >> FREL_K_SHIFT & FREL_K_MASK) as u32;
+            let off1 = (w0 >> FREL_OFF_SHIFT & FREL_OFF_MASK) as u32;
+            let off2 = (w1 >> FREL_OFF_SHIFT & FREL_OFF_MASK) as u32;
+            let mty = (w0 >> 9 & 0x7F) as u8;
+            let sg = if (w0 >> 8 & 1) != 0 {
+                "s"
+            } else {
+                "u"
+            };
+            let op = w0 & 0xFF;
+            out.push_str("  frel ");
+            if f1 {
+                out.format_into("p{}+{} ", k1, off1);
+            } else if k1 == FREL_RET {
+                out.push_str("ret ");
+            } else {
+                out.format_into("p{} ", k1);
+            }
+            if f2 {
+                out.format_into("p{}+{} ", k2, off2);
+            } else if k2 == FREL_RET {
+                out.push_str("ret ");
+            } else {
+                out.format_into("p{} ", k2);
+            }
+            push_type(mty, out);
+            out.format_into(" {} {}\n", sg, op);
         }
         if b.fmath != 0 {
             out.format_into("  fmath {}\n", b.fmath);

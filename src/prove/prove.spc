@@ -774,6 +774,9 @@ const OWN_STEPS: u32 = 8000;
 // The solver steps of a check's fact (`note_check`): in the compiler build each one that holds takes at
 // most 37k.
 const FACT_STEPS: u32 = 50000;
+// The solver steps of a speculative switch-outcome fact (`note_switch`), capped tight so dynamic branches
+// fail fast without affecting proof time.
+const SW_FACT_STEPS: u32 = 400;
 // The fact sets of the paths that proved one goal (`oblige`) that a later path's facts are checked
 // against: each check scans them all, so a body of many paths (a merge after the exact walk's cap) would
 // scan a list as long as its paths.
@@ -2240,11 +2243,16 @@ struct Prover<const B: usize> {
     // of the body (made after it) is reached by (`write_at`, `mem_event_keep`).
     spare_frame: bool,
     pvars: Map<u64, u32>, // a const generic parameter (module << 32 | node) -> its unknown
-    // The facts for the build (`check_kept`): the bounds checks of the body under proof that held on
-    // each path the walk reached them (`chk_ok`) and those that did not on one (`chk_dead`), by rvalue;
-    // `facts_on`: the body may give facts. `facts`: kept index << 32 | rvalue of each proved check.
+    // The facts for the build (`check_kept`): the bounds/binop checks (`chk_ok`/`chk_dead` by rvalue),
+    // runtime asserts (`assert_ok`/`assert_dead` by block), and proved switches (`sw_ok`/`sw_dead` by block
+    // -> target block) that held on every reaching path. `facts_on`: the body may give facts.
     chk_ok: Map<u32, bool>,
     chk_dead: Map<u32, bool>,
+    assert_ok: Map<u32, bool>,
+    assert_dead: Map<u32, bool>,
+    sw_ok: Map<u32, u32>,
+    sw_dead: Map<u32, bool>,
+    cblk: Vector<bool>, // blocks inside any contract site (excluded from TM_ASSERT/TM_SWITCH folding)
     facts_on: bool,
     bin_facts: bool, // `facts_on` also checks dynamic `/`, `%`, `<<`, `>>` (body has contracts or pattern types)
     // The walk only gathers facts: the body has nothing to prove, so a spent budget gives no facts, no error.
@@ -24293,7 +24301,19 @@ extend<const B: usize> Prover<B> {
                     if to == T_MUL {
                         self.product_facts(pc, e);
                     }
-                    return self.checked(e, pc, ovf, key, sp);
+                    let nf0 = self.failed.len();
+                    let res = self.checked(e, pc, ovf, key, sp);
+                    if ovf == OVF_PROVE && own && self.facts_on && !self.cost_on && !self.in_ghost && self.chain_depth == 0 && !exact_w(
+                        w,
+                    ) && !self.chk_dead.contains_key(&rid) {
+                        if res == e && self.failed.len() == nf0 && !self.over {
+                            self.chk_ok.insert(rid, true);
+                        } else {
+                            let _ = self.chk_ok.remove(&rid);
+                            self.chk_dead.insert(rid, true);
+                        }
+                    }
+                    return res;
                 }
                 if op == tt::TokenType::Slash as u8 || op == tt::TokenType::Percent as u8 {
                     // A zero divisor traps in every profile: past the operation it is not zero.
@@ -31585,22 +31605,34 @@ extend<const B: usize> Prover<B> {
         return need;
     }
 
-    // Whether the walk of body `b` may give facts for the build (step 6): it holds a bounds check, and a
-    // fact the checks can use (a contract, a callee's contract, a value of a pattern type); its function
-    // is called only from code the build proves (not `@export`: C passes any value; not `main`: the
-    // runtime passes any arguments).
-    fn facts_wanted(self: &mut Self, b: &ir::CoreBody) bool {
+    // Whether the walk of body `b` may give facts for the build (step 6): it holds a bounds check,
+    // dynamic `/`/`%`/`<<`/`>>`, overflow check, or switch/assert terminator, and either the prover
+    // already walks the body (`needs`) or it has a fact source (pattern type, contracted callee).
+    // Functions called from outside proved code (`@export`, `main`) give no facts.
+    fn facts_wanted(self: &mut Self, b: &ir::CoreBody, needs: bool) bool {
         self.bin_facts = false;
         let mut has_chk = false;
         let mut has_bin = false;
+        let mut has_ovf = false;
         for r in 0..b.rvalues.len() {
             let rv = b.rvalues.at(r);
             has_chk = has_chk || rv.kind == ir::RV_INTRINSIC && (rv.c == ir::IN_BOUNDS || rv.c == ir::IN_RANGE_BOUNDS || rv.c == ir::IN_BOUNDS_GROUP);
             has_bin = has_bin || rv.kind == ir::RV_BINARY && (rv.c == tt::TokenType::Slash as u8 || rv.c == tt::TokenType::Percent as u8 || rv.c == tt::TokenType::LeftShift as u8 || rv.c == tt::TokenType::RightShift as u8) && b.operands.at(
                 rv.b as usize,
             ).kind != ir::OP_CONST;
+            has_ovf = has_ovf || rv.kind == ir::RV_BINARY && (rv.c == tt::TokenType::Plus as u8 || rv.c == tt::TokenType::Minus as u8 || rv.c == tt::TokenType::Star as u8);
         }
-        if !has_chk && !has_bin || b.owner.node == NODE_NONE || (b.owner.node & NODE_BODY) != 0 {
+        let mut has_term = false;
+        if needs {
+            for bi in 0..b.blocks.len() {
+                let tk = b.blocks.at(bi).term.kind;
+                if tk == ir::TM_SWITCH || tk == ir::TM_ASSERT {
+                    has_term = true;
+                    break;
+                }
+            }
+        }
+        if !has_chk && !has_bin && !has_ovf && !has_term || b.owner.node == NODE_NONE || (b.owner.node & NODE_BODY) != 0 {
             return false;
         }
         let a = self.ast_of(b.owner.module);
@@ -31610,9 +31642,12 @@ extend<const B: usize> Prover<B> {
         )) {
             return false;
         }
-        if has_sites(b) {
+        if needs || has_sites(b) {
             self.bin_facts = has_bin;
             return true;
+        }
+        if !has_chk && !has_bin {
+            return false;
         }
         for l in 0..b.locals.len() {
             let t = b.locals.at(l).ty;
@@ -31628,6 +31663,7 @@ extend<const B: usize> Prover<B> {
             let t = b.blocks.at(bi).term;
             let c = self.contract_of(t.callee);
             if t.kind == ir::TM_CALL && (self.has_clause(c, CT_ENSURES) || self.has_clause(c, CT_REQUIRES)) {
+                self.bin_facts = has_bin;
                 return true;
             }
         }
@@ -32941,6 +32977,100 @@ extend<const B: usize> Prover<B> {
             }
         }
         return true;
+    }
+
+    // Fast speculative fact query bounded to `steps` via `holds_in_at` (skips expensive quantifier/seq
+    // fallback stages) and leaves solver step/budget/halt state untouched. Skips quantified path contexts
+    // where speculative solver calls can disturb quantifier-heavy proof budgets.
+    fn fact_holds(self: &mut Self, pc: &Vector<u32>, goal: u32, steps: u32) bool {
+        if self.tm.is_true(goal) || self.stated(pc, goal) {
+            return true;
+        }
+        if self.tm.is_false(goal) {
+            return false;
+        }
+        if self.qclo.len() != 0 {
+            return false;
+        }
+        let s0 = self.sv.steps;
+        let lim = self.sv.limit;
+        let h0 = self.sv.halted;
+        let g0 = self.sv.gave_up;
+        let o0 = self.over;
+        let p0 = self.parts;
+        let ok = self.holds_in_at(pc, goal, steps);
+        self.sv.steps = s0;
+        self.sv.limit = lim;
+        self.sv.halted = h0;
+        self.sv.gave_up = g0;
+        self.over = o0;
+        self.parts = p0;
+        return ok;
+    }
+
+    // Whether `c` is a bare boolean variable (or its negation), already decided by `prop_prune`.
+    const fn is_bare_bvar(self: &Self, c: u32) bool {
+        let mut x = self.tm.at(c);
+        if x.op == T_NOT {
+            x = self.tm.at(x.a);
+        }
+        return x.op == T_VAR;
+    }
+
+    // Track `TM_SWITCH` at block `me`: record in `sw_ok` when every reaching path proves the same unique
+    // target block; otherwise mark in `sw_dead`.
+    fn note_switch(self: &mut Self, me: u32, pc: &Vector<u32>, live: &Vector<u64>) {
+        let tgt0 = (live[0] >> 32) as u32;
+        let mut same = true;
+        for j in 1..live.len() {
+            if (live[j] >> 32) as u32 != tgt0 {
+                same = false;
+                break;
+            }
+        }
+        let mut proved = NONE;
+        if same {
+            proved = tgt0;
+        } else if let Some(prev) = self.sw_ok.get(&me) {
+            let pt = *prev;
+            let mut cond = NONE;
+            for j in 0..live.len() {
+                if (live[j] >> 32) as u32 == pt {
+                    let c = (live[j] & 0xFFFFFFFFu64) as u32;
+                    cond = if cond == NONE {
+                        c
+                    } else {
+                        self.tm.or(cond, c)
+                    };
+                }
+            }
+            if cond != NONE && !self.is_bare_bvar(cond) && self.fact_holds(pc, cond, SW_FACT_STEPS) {
+                proved = pt;
+            }
+        } else {
+            if live.len() == 2 {
+                let c0 = (live[0] & 0xFFFFFFFFu64) as u32;
+                let c1 = (live[1] & 0xFFFFFFFFu64) as u32;
+                if !self.is_bare_bvar(c0) && self.fact_holds(pc, c0, SW_FACT_STEPS) {
+                    proved = (live[0] >> 32) as u32;
+                } else if !self.is_bare_bvar(c1) && self.fact_holds(pc, c1, SW_FACT_STEPS) {
+                    proved = (live[1] >> 32) as u32;
+                }
+            }
+        }
+        if proved == NONE {
+            let _ = self.sw_ok.remove(&me);
+            self.sw_dead.insert(me, true);
+            return;
+        }
+        if let Some(prev) = self.sw_ok.get(&me) {
+            if *prev != proved {
+                let _ = self.sw_ok.remove(&me);
+                self.sw_dead.insert(me, true);
+            }
+            return;
+        }
+        self.sw_ok.insert(me, proved);
     }
 
     // Fact `f` of a check on the path `pc`: in ghost code an obligation first (`key` at `sp`).
@@ -34298,8 +34428,8 @@ extend<const B: usize> Prover<B> {
         self.ghost_blk = self.ghost_fn;
         self.bin_facts = false;
         self.reveal_scan(b);
-        let facts = own && !self.ghost_fn && self.facts_wanted(b);
         let needs = self.needs_proof(b) || refining || self.ghost_fn || self.soft_check_k != 0;
+        let facts = own && !self.ghost_fn && self.soft_check_k == 0 && self.facts_wanted(b, needs);
         if !needs && !facts {
             return;
         }
@@ -34314,6 +34444,10 @@ extend<const B: usize> Prover<B> {
         };
         self.chk_ok.clear();
         self.chk_dead.clear();
+        self.assert_ok.clear();
+        self.assert_dead.clear();
+        self.sw_ok.clear();
+        self.sw_dead.clear();
         self.pan_cond = NONE;
         self.refine_pan = NONE;
         self.b = bp;
@@ -34564,11 +34698,37 @@ extend<const B: usize> Prover<B> {
                 return;
             }
             if self.work_n == 0 {
-                // Every path ended: each check that held on every path that reached it is a fact.
+                // Every path ended: each check, runtime assert, and switch that held on every path
+                // that reached it is a fact.
                 if self.facts_on && own {
                     let mut rs = Vector::<u32>::new();
                     for (r, _v) in self.chk_ok.iter() {
-                        rs.push(*r);
+                        if *r < ir::FACT_ASSERT {
+                            rs.push(*r);
+                        }
+                    }
+                    for (bi, _v) in self.assert_ok.iter() {
+                        if *bi < ir::FACT_ASSERT {
+                            rs.push(ir::FACT_ASSERT | *bi);
+                        }
+                    }
+                    for (bi, tgt) in self.sw_ok.iter() {
+                        let tm = b.blocks.at((*bi) as usize).term;
+                        if tm.kind == ir::TM_SWITCH && *bi <= ir::FACT_SW_BLK_MASK && tm.sw_len <= ir::FACT_SW_ARM_MASK {
+                            let mut arm = u32::MAX;
+                            for j in 0..tm.sw_len {
+                                if (b.switch_pool[(tm.sw_start + j) as usize] & 0xFFFFFFFFu64) as u32 == *tgt {
+                                    arm = j;
+                                    break;
+                                }
+                            }
+                            if arm == u32::MAX && tm.t0 == *tgt {
+                                arm = tm.sw_len;
+                            }
+                            if arm != u32::MAX {
+                                rs.push(ir::FACT_SWITCH | *bi << ir::FACT_SW_BLK_SHIFT | arm);
+                            }
+                        }
                     }
                     rs.sort();
                     for j in 0..rs.len() {
@@ -34617,14 +34777,19 @@ extend<const B: usize> Prover<B> {
         }
         self.gblk.clear_copy();
         self.gblk.resize_default(nb);
+        self.cblk.clear();
+        self.cblk.resize_default(nb);
         let mut gbits = Vector::<u64>::new();
         gbits.resize_default((nb + 63) / 64);
         let mut sbits = Vector::<u64>::new();
         sbits.resize_default((nb + 63) / 64);
+        let mut cbits = Vector::<u64>::new();
+        cbits.resize_default((nb + 63) / 64);
         for j in 0..b.contracts.len() {
             let s = b.contracts[j];
             self.site_of_chain.set(s.chain as usize, j as u32);
             self.site_of_pred.set(s.pred as usize, j as u32);
+            ir::site_mark(b, s, &mut cbits);
             if ir::is_ghost_site(s.kind) {
                 ir::site_mark(b, s, &mut gbits);
             }
@@ -34652,6 +34817,7 @@ extend<const B: usize> Prover<B> {
         }
         for x in 0..nb {
             self.gblk.set(x, ir::in_blocks(&gbits, x as u32));
+            self.cblk.set(x, ir::in_blocks(&cbits, x as u32));
             self.sblk.push(ir::in_blocks(&sbits, x as u32));
         }
     }
@@ -35670,6 +35836,7 @@ extend<const B: usize> Prover<B> {
             for j in 0..b.contracts.len() {
                 assert_by = assert_by || b.contracts[j].check == me && b.contracts[j].kind == CT_ASSERT;
             }
+            let nf0 = self.failed.len();
             if self.in_ghost {
                 let msg = if assert_by {
                     format("cannot prove this 'assert'")
@@ -35694,6 +35861,21 @@ extend<const B: usize> Prover<B> {
                     String::from_str(NO_PANIC_NOTE),
                 );
             }
+            if (!self.refining || self.refine_all) && self.facts_on && !self.cost_on && !self.in_ghost && !self.in_static && self.chain_depth == 0 && !assert_by && !self.cblk[me as usize] && me < ir::FACT_ASSERT && !self.assert_dead.contains_key(
+                &me,
+            ) {
+                let proved = if self.no_panic && self.pan_cond == NONE {
+                    self.failed.len() == nf0 && !self.over
+                } else {
+                    self.fact_holds(&path.pc, c, FACT_STEPS)
+                };
+                if proved {
+                    self.assert_ok.insert(me, true);
+                } else {
+                    let _ = self.assert_ok.remove(&me);
+                    self.assert_dead.insert(me, true);
+                }
+            }
             // The path where the check fails ends: the obligation covers it (a short-circuit's false
             // branch of `assert a && b` states `!a`).
             let nc = self.tm.not(c);
@@ -35711,6 +35893,11 @@ extend<const B: usize> Prover<B> {
             self.prop_prune(&path.pc, &edges, &mut live);
             if live.len() == 0 {
                 return;
+            }
+            if (!self.refining || self.refine_all) && self.facts_on && !self.cost_on && !self.in_ghost && !self.in_static && self.chain_depth == 0 && !self.cblk[me as usize] && self.chunk_of[me as usize] == NONE && me <= ir::FACT_SW_BLK_MASK && t.sw_len <= ir::FACT_SW_ARM_MASK && !self.sw_dead.contains_key(
+                &me,
+            ) {
+                self.note_switch(me, &path.pc, &live);
             }
             // Each edge but the last takes a copy of the path, the last the path itself.
             for j in 0..live.len() - 1 {

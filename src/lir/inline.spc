@@ -127,6 +127,11 @@ pub(package) const fn bounded(b: &Body, bu: Budget) bool {
     return b.insts.len() as u32 <= bu.all;
 }
 
+/// Whether body `b` may fit an expanded PGO hot-site budget (`2x`, capped at 384 instructions).
+pub(package) const fn bounded_pgo(b: &Body, bu: Budget) bool {
+    return bu.all >= SPEED.all && b.insts.len() as u32 <= (bu.all * 2).min(384u32);
+}
+
 /// Whether the blocks of body `e` that call `t` of `c` reaches fit budget `bu` (`small`): a branch or a
 /// switch on an entry parameter whose argument is a constant, or on its comparison with a constant, takes
 /// its one edge (`scale(x, 1)` reaches one arm of `switch mode`); a load or store through a parameter whose
@@ -639,6 +644,7 @@ pub(package) struct Inliner {
     pub(package) only: Vector<bool>,
     /// When true (`--opt-report`), `plan` records each call site's decision in `events`.
     pub(package) trace: bool,
+    pub(package) pgo_hot: u64, // global PGO hot-site block count threshold (0: default 64)
     pub(package) shape_why: *const Vector<str<'static>>,
     pub(package) events: Vector<InlEvent>,
     pub(package) spare: Body, // the body `run` builds into (`build`)
@@ -916,7 +922,14 @@ extend Inliner {
                     &mut self.der,
                     &mut self.us,
                 ) != 0 && (!c_small || c_fwd || ci_sole || e.insts.len() as u32 <= bu.all);
-                let sole = (f & IL_SOLE) != 0 && site_of(c, i, false) == 0 && (sole_slot || (bk.flags & BLOCK_RARE) == 0 && bu.all >= SPEED.all && (sole_gen || sole_loop));
+                let pgo_have = c.counts.len() == c.blocks.len() && c.counts.len() != 0 && c.counts[0] != 0;
+                let pgo_cnt = if pgo_have {
+                    c.counts[k]
+                } else {
+                    0u64
+                };
+                let pgo_cold = pgo_have && pgo_cnt == 0;
+                let sole = !pgo_cold && (f & IL_SOLE) != 0 && site_of(c, i, false) == 0 && (sole_slot || (bk.flags & BLOCK_RARE) == 0 && bu.all >= SPEED.all && (sole_gen || sole_loop));
                 // A `@cold` callee stays a call unless it is no bigger than one: its callers' code stays small.
                 let cold = pk.syms[c.syms[t.a as usize] as usize].cold && (f & IL_SHRINK) == 0 && !always;
                 // A call in a rare block (`BLOCK_RARE`) takes the callees no bigger than it: a copy there grows the
@@ -925,21 +938,47 @@ extend Inliner {
                 // (`size > 200`), step a `-O3` (`FAST`) site down to `SPEED` so large dispatch switches do not bloat
                 // with medium callees. Inside warm loops, give a bounded bonus to compact warm-leaf helpers, and
                 // at `-O3` allow compact warm-leaf helpers whose non-constant/non-ret ops fit `bu.warm`.
-                let (cb, cf, cap_large) = if (bk.flags & BLOCK_RARE) != 0 {
+                // Under PGO, hot call sites (`pgo_cnt >= hot_thresh`) get a 2.5x-3x budget boost while
+                // never-executed sites (`pgo_cold`) allow only tiny `<= 6`-inst `SHRINK` callees.
+                let hot_thresh = if self.pgo_hot != 0 {
+                    self.pgo_hot
+                } else {
+                    64u64
+                };
+                let super_hot = self.in_loop[k] || pgo_cnt >= hot_thresh.saturating_mul(8);
+                let hot_all = if super_hot {
+                    (bu.all * 2).min(384u32)
+                } else {
+                    (bu.all * 3 / 2).min(300u32)
+                };
+                let hot_warm = if super_hot {
+                    (bu.warm * 2).min(128u32)
+                } else {
+                    (bu.warm * 3 / 2).min(96u32)
+                };
+                let pgo_hot = pgo_have && !cold && (bk.flags & BLOCK_RARE) == 0 && pgo_cnt >= hot_thresh && bu.all >= SPEED.all && e.insts.len() as u32 <= hot_all && warm_count(
+                    e,
+                    hot_warm,
+                ) <= hot_warm;
+                let (cb, cf, cap_large) = if (bk.flags & BLOCK_RARE) != 0 || pgo_cold {
                     (SHRINK, IL_SHRINK, false)
-                } else if k != 0 && !self.in_loop[k] && size > 200 && bu.warm > SPEED.warm {
+                } else if k != 0 && !self.in_loop[k] && size > 200 && bu.warm > SPEED.warm && !super_hot {
                     (SPEED, 0u8, true)
                 } else {
                     (bu, IL_SMALL, false)
                 };
                 let lwarm = bu.warm + bu.warm / 3;
                 let lall = bu.warm + bu.warm / 2;
-                let leaf_ok = (bk.flags & BLOCK_RARE) == 0 && bu.all >= SPEED.all && e.insts.len() as u32 <= lall && warm_leaf(
+                let leaf_ok = !pgo_cold && (bk.flags & BLOCK_RARE) == 0 && bu.all >= SPEED.all && e.insts.len() as u32 <= lall && warm_leaf(
                     e,
                 ) && (self.in_loop[k] && warm_count(e, lwarm) <= lwarm || bu.warm >= FAST.warm && (k == 0 || size <= 700) && e.insts.len() as u32 <= 80 && warm_ops(
                     e,
                 ) <= bu.warm);
-                let fits_base = if cap_large {
+                let fits_base = if pgo_cold {
+                    (f & IL_SHRINK) != 0 && e.insts.len() as u32 <= 6
+                } else if pgo_hot {
+                    true
+                } else if cap_large {
                     (f & IL_SHRINK) != 0 || small(e, cb)
                 } else {
                     (f & cf) != 0
@@ -950,7 +989,7 @@ extend Inliner {
                 // registers and instructions.
                 if (c.fmath & ~e.fmath) != 0 && (f & IL_FLOAT) != 0 || e.ct && !c.ct || !pk.cpu_of(e).within(
                     pk.cpu_of(c),
-                ) || !warm && (f & IL_FWD) == 0 && !always || cold || size + e.insts.len() as u32 > CALLER_MAX && !tiny || e.blocks[0].param_len as u32 != t.aux as u32 || !fits_base && !always && !sole && !leaf_ok && !folds_small(
+                ) || !warm && (f & IL_FWD) == 0 && !always || cold || size + e.insts.len() as u32 > CALLER_MAX && !tiny || e.blocks[0].param_len as u32 != t.aux as u32 || !fits_base && !always && !sole && !leaf_ok && (pgo_cold || !folds_small(
                     e,
                     c,
                     t,
@@ -960,7 +999,7 @@ extend Inliner {
                     &mut self.edges,
                     &mut self.der,
                     &mut self.us,
-                ) {
+                )) {
                     if self.trace {
                         let why = if (c.fmath & ~e.fmath) != 0 && (f & IL_FLOAT) != 0 {
                             "fast_math_mismatch"
@@ -1054,6 +1093,9 @@ extend Inliner {
         o.owned.extend_copy(&c.owned);
         o.bools = c.bools;
         o.ranges.extend_copy(&c.ranges);
+        o.rels.extend_copy(&c.rels);
+        o.field_ranges.extend_copy(&c.field_ranges);
+        o.field_rels.extend_copy(&c.field_rels);
         o.fmath = c.fmath;
         o.ct = c.ct;
         o.cpu = c.cpu;
@@ -1070,9 +1112,15 @@ extend Inliner {
             self.mmap.insert(c.msgs[k], k as u32);
         }
         fill(&mut self.done, c.pool.len(), false);
+        let have_counts = c.counts.len() == c.blocks.len() && c.counts.len() != 0;
         let mut si: usize = 0;
         for k in 0..c.blocks.len() {
             let bk = c.blocks[k];
+            let ck = if have_counts {
+                c.counts[k]
+            } else {
+                0u64
+            };
             let mut start = o.insts.len() as u32;
             let mut ps = bk.param_start;
             let mut pl = bk.param_len;
@@ -1101,6 +1149,9 @@ extend Inliner {
                             flags: bk.flags,
                         },
                     );
+                    if have_counts {
+                        o.counts.push(ck);
+                    }
                     let cur_site = site_of(c, i, false);
                     let mut site = site_of(c, i, true);
                     if (cur_site == 0 || !Inliner::site_has_scope(c, cur_site)) && site != 0 && Inliner::exclusive(e) {
@@ -1114,7 +1165,7 @@ extend Inliner {
                     if k == 0 && Inliner::entry_reaches(c, i) {
                         Inliner::merge_facts(c, e, &self.args, o);
                     }
-                    self.copy(e, s, c.locs[i as usize], site, o);
+                    self.copy(e, s, c.locs[i as usize], site, have_counts, ck, o);
                     // The continuation: the call's result as its parameter.
                     start = o.insts.len() as u32;
                     if s.kparam == NONE {
@@ -1141,6 +1192,9 @@ extend Inliner {
                     flags: bk.flags,
                 },
             );
+            if have_counts {
+                o.counts.push(ck);
+            }
         }
     }
 
@@ -1172,6 +1226,9 @@ extend Inliner {
         o.locs.reserve_exact(ni);
         o.inl.reserve_exact(ni);
         o.blocks.reserve_exact(grown(self.nb));
+        if c.counts.len() == c.blocks.len() && c.counts.len() != 0 {
+            o.counts.reserve_exact(grown(self.nb));
+        }
         o.params.reserve_exact(grown(self.np));
         o.pool.reserve_exact(grown(pool as u32));
         o.words.reserve_exact(words);
@@ -1248,7 +1305,7 @@ extend Inliner {
     // Transfer callee `e`'s `bools` and `ranges` for parameters passed directly from caller `c`'s entry
     // parameters at an unconditional entry-block call site.
     fn merge_facts(c: &Body, e: &Body, args: &Vector<Value>, o: &mut Body) {
-        if e.bools == 0 && e.ranges.len() == 0 {
+        if e.bools == 0 && e.ranges.len() == 0 && e.rels.len() == 0 && e.field_ranges.len() == 0 && e.field_rels.len() == 0 {
             return;
         }
         let c0 = c.blocks[0];
@@ -1272,6 +1329,9 @@ extend Inliner {
         }
         for r in 0..e.ranges.len() / 3 {
             let head = e.ranges[3 * r];
+            if head >> 1 == RET_RANGE_PARAM {
+                continue;
+            }
             let q = (head >> 1) as u32;
             if q >= na {
                 continue;
@@ -1322,6 +1382,108 @@ extend Inliner {
                 o.ranges.push(cp << 1 | head & 1);
                 o.ranges.push(lo);
                 o.ranges.push(hi);
+            }
+        }
+        for r in 0..e.rels.len() {
+            let rec = e.rels[r];
+            let q1 = (rec >> 36 & 0xFFFFFF) as u32;
+            let q2 = (rec >> 12 & 0xFFFFFF) as u32;
+            if q1 as u64 == REL_RET_PARAM || q2 as u64 == REL_RET_PARAM || q1 >= na || q2 >= na {
+                continue;
+            }
+            let a1 = args[q1 as usize];
+            let a2 = args[q2 as usize];
+            if (a1 & VPARAM) == 0 || (a1 & VFLAG) != 0 || (a2 & VPARAM) == 0 || (a2 & VFLAG) != 0 {
+                continue;
+            }
+            let p1 = a1 & ~VPARAM;
+            let p2 = a2 & ~VPARAM;
+            if p1 < c0.param_start || p1 >= c0.param_start + c0.param_len as u32 || p2 < c0.param_start || p2 >= c0.param_start + c0.param_len as u32 {
+                continue;
+            }
+            let cp1 = (p1 - c0.param_start) as u64;
+            let cp2 = (p2 - c0.param_start) as u64;
+            if cp1 != cp2 && cp1 < 0xFFFFFF && cp2 < 0xFFFFFF {
+                let nrec = cp1 << 36 | cp2 << 12 | rec & 0xFFF;
+                let mut dup = false;
+                for x in 0..o.rels.len() {
+                    if o.rels[x] == nrec {
+                        dup = true;
+                        break;
+                    }
+                }
+                if !dup {
+                    o.rels.push(nrec);
+                }
+            }
+        }
+        for r in 0..e.field_ranges.len() / 3 {
+            let head = e.field_ranges[3 * r];
+            let q = (head >> 40) as u32;
+            if q >= na {
+                continue;
+            }
+            let a = args[q as usize];
+            if (a & VPARAM) == 0 || (a & VFLAG) != 0 {
+                continue;
+            }
+            let p = a & ~VPARAM;
+            if p < c0.param_start || p >= c0.param_start + c0.param_len as u32 {
+                continue;
+            }
+            let cp = (p - c0.param_start) as u64;
+            let nhead = cp << 40 | head & 0xFFFFFFFFFFu64;
+            let lo = e.field_ranges[3 * r + 1];
+            let hi = e.field_ranges[3 * r + 2];
+            let mut dup = false;
+            for x in 0..o.field_ranges.len() / 3 {
+                if o.field_ranges[3 * x] == nhead && o.field_ranges[3 * x + 1] == lo && o.field_ranges[3 * x + 2] == hi {
+                    dup = true;
+                    break;
+                }
+            }
+            if !dup {
+                o.field_ranges.push(nhead);
+                o.field_ranges.push(lo);
+                o.field_ranges.push(hi);
+            }
+        }
+        for r in 0..e.field_rels.len() / 2 {
+            let w0 = e.field_rels[2 * r];
+            let w1 = e.field_rels[2 * r + 1];
+            let f1 = (w0 & FREL_IS_FIELD) != 0;
+            let f2 = (w1 & FREL_IS_FIELD) != 0;
+            let q1 = (w0 >> FREL_K_SHIFT & FREL_K_MASK) as u32;
+            let q2 = (w1 >> FREL_K_SHIFT & FREL_K_MASK) as u32;
+            if !f1 && q1 == FREL_RET || !f2 && q2 == FREL_RET || q1 >= na || q2 >= na {
+                continue;
+            }
+            let a1 = args[q1 as usize];
+            let a2 = args[q2 as usize];
+            if (a1 & VPARAM) == 0 || (a1 & VFLAG) != 0 || (a2 & VPARAM) == 0 || (a2 & VFLAG) != 0 {
+                continue;
+            }
+            let p1 = a1 & ~VPARAM;
+            let p2 = a2 & ~VPARAM;
+            if p1 < c0.param_start || p1 >= c0.param_start + c0.param_len as u32 || p2 < c0.param_start || p2 >= c0.param_start + c0.param_len as u32 {
+                continue;
+            }
+            let cp1 = (p1 - c0.param_start) as u64;
+            let cp2 = (p2 - c0.param_start) as u64;
+            if cp1 < FREL_K_MASK && cp2 < FREL_K_MASK {
+                let nw0 = w0 & ~(FREL_K_MASK << FREL_K_SHIFT) | cp1 << FREL_K_SHIFT;
+                let nw1 = w1 & ~(FREL_K_MASK << FREL_K_SHIFT) | cp2 << FREL_K_SHIFT;
+                let mut dup = false;
+                for x in 0..o.field_rels.len() / 2 {
+                    if o.field_rels[2 * x] == nw0 && o.field_rels[2 * x + 1] == nw1 {
+                        dup = true;
+                        break;
+                    }
+                }
+                if !dup {
+                    o.field_rels.push(nw0);
+                    o.field_rels.push(nw1);
+                }
             }
         }
     }
@@ -1463,7 +1625,7 @@ extend Inliner {
     // Copy callee `e` into `o` for site `s` (the call at location `loc`, inlined from the caller's statement
     // at `site`): its tables appended, its blocks and values at the site's bases, each `ret` a jump to
     // the continuation.
-    fn copy(self: &mut Self, e: &Body, s: Site, loc: u32, site: u32, o: &mut Body) {
+    fn copy(self: &mut Self, e: &Body, s: Site, loc: u32, site: u32, have_counts: bool, ck: u64, o: &mut Body) {
         let bs = Bases {
             pool: o.pool.len() as u32,
             words: o.words.len() as u32,
@@ -1487,6 +1649,12 @@ extend Inliner {
         for q in 0..e.msgs.len() {
             self.cmsg[q] = Inliner::ref_in(&mut self.mmap, &mut o.msgs, e.msgs[q]);
         }
+        let e_have = have_counts && e.counts.len() == e.blocks.len() && e.counts.len() != 0 && e.counts[0] != 0;
+        let e0 = if e_have {
+            e.counts[0] as u128
+        } else {
+            1u128
+        };
         for k in 0..e.blocks.len() {
             let bk = e.blocks[k];
             let start = o.insts.len() as u32;
@@ -1512,6 +1680,30 @@ extend Inliner {
                     flags: bk.flags | s.cold,
                 },
             );
+            if have_counts {
+                let cnt = if ck == 0 {
+                    0u64
+                } else if e_have {
+                    let ec = e.counts[k];
+                    if ec == 0 {
+                        0u64
+                    } else {
+                        let sc = ck as u128 * ec / e0;
+                        if sc == 0 {
+                            1u64
+                        } else if sc > u64::MAX {
+                            u64::MAX
+                        } else {
+                            sc as u64
+                        }
+                    }
+                } else if (bk.flags & (BLOCK_RARE | BLOCK_UNLIKELY)) != 0 {
+                    0u64
+                } else {
+                    ck
+                };
+                o.counts.push(cnt);
+            }
         }
     }
 

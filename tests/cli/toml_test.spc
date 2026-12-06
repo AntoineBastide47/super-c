@@ -262,22 +262,22 @@ fn manifest_profile_opt_level_and_link_args() {
     assert_eq(mm.profiles.at(mm.profile_index("debug") as usize).opt, 0);
 }
 
-// Signed overflow traps at opt-level 0 and 1 and wraps at 2 and above; `overflow-checks` overrides the
-// level, and a built-in profile keeps its behavior when a section changes another key.
+// Integer overflow traps at every opt-level by default; explicit `overflow-checks = false` wraps it,
+// and a built-in profile keeps its behavior when a section changes another key.
 @test
 fn manifest_profile_overflow_checks() {
     let (m, errs) = manifest::parse_check(
-        "bin = \"a\"\nroot = \"m.spc\"\n[profile.release]\noverflow-checks = true\n[profile.fast]\nopt-level = \"s\"\n[profile.plain]\nstrip = true\n[profile.debug]\nstrip = true\n[profile.lax]\nopt-level = 0\noverflow-checks = false\n",
+        "bin = \"a\"\nroot = \"m.spc\"\n[profile.release]\noverflow-checks = true\n[profile.fast]\nopt-level = \"s\"\n[profile.plain]\nstrip = true\n[profile.debug]\nstrip = true\n[profile.lax]\nopt-level = 0\noverflow-checks = false\n[profile.wrap]\nopt-level = 3\noverflow-checks = false\n",
         "",
         false,
     );
     assert_eq(errs.errors.len(), 0);
     let mm = m.unwrap();
-    let wraps: [str; 3] = ["fast", "bench", "lax"];
+    let wraps: [str; 2] = ["lax", "wrap"];
     for name in wraps {
         assert(mm.profiles.at(mm.profile_index(name) as usize).arith_wraps(), name);
     }
-    let checks: [str; 4] = ["release", "plain", "debug", "test"];
+    let checks: [str; 6] = ["release", "fast", "bench", "plain", "debug", "test"];
     for name in checks {
         assert(!mm.profiles.at(mm.profile_index(name) as usize).arith_wraps(), name);
     }

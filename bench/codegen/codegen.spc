@@ -167,7 +167,7 @@ fn r_fact(n: u64) u64 {
     if n == 0 {
         return 1;
     }
-    return n * r_fact(n - 1);
+    return n.wrapping_mul(r_fact(n - 1));
 }
 
 @arch(!wasm32)
@@ -185,7 +185,7 @@ fn r_pow(b: u64, e: u32) u64 {
     if e == 0 {
         return 1;
     }
-    return b * r_pow(b, e - 1);
+    return b.wrapping_mul(r_pow(b, e - 1));
 }
 
 @arch(!wasm32)
@@ -312,11 +312,11 @@ fn t_sparse(x: u32) u32 {
 @noinline
 fn t_jump(x: u32, a: u32) u32 {
     return switch x {
-        0 => a + 1,
-        1 => a * 3,
+        0 => a.wrapping_add(1),
+        1 => a.wrapping_mul(3),
         2 => a ^ 7,
         3 => a << 2,
-        4 => a - 9,
+        4 => a.wrapping_sub(9),
         5 => a / 3,
         6 => a | 64,
         7 => a & 5,
@@ -581,7 +581,7 @@ fn s_shm(x: u32, n: u32) u32 {
 @arch(!wasm32)
 @noinline
 fn t_f0(a: u32) u32 {
-    return a * 3 + 1;
+    return a.wrapping_mul(3).wrapping_add(1);
 }
 
 @arch(!wasm32)
@@ -800,7 +800,7 @@ fn time<F: fn(u32) u64>(xs: &Vector<u32>, f: F) Stat {
     while b.running() {
         sum = 0;
         for i in 0..xs.len() {
-            sum += f(xs[i]);
+            sum = sum.wrapping_add(f(xs[i]));
         }
         bench::black_box(sum);
     }
@@ -828,7 +828,7 @@ fn chain<F: fn(u32) u64>(xs: &Vector<u32>, f: F) Stat {
         let mut r: u64 = 0;
         for i in 0..xs.len() {
             r = f(xs[i] ^ (r & 1) as u32);
-            sum += r;
+            sum = sum.wrapping_add(r);
         }
         bench::black_box(sum);
     }
@@ -914,7 +914,7 @@ pub fn codegen_bits(_b: &mut bench::Bencher) {
         let mut xs = inputs(0xFFFFFFFF, random);
         for i in 0..xs.len() {
             xs[i] = if random {
-                xs[i] * 0x9E3779B9
+                xs[i].wrapping_mul(0x9E3779B9)
             } else {
                 0x5A5A5A5A
             };
@@ -1449,7 +1449,7 @@ pub fn codegen_vectors(_b: &mut bench::Bencher) {
         words[i] = h % 7;
         words2[i] = (h >> 3) % 7;
         ints[i] = h as i32;
-        wide[i] = h as u64 * 0x9E3779B97F4A7C15;
+        wide[i] = (h as u64).wrapping_mul(0x9E3779B97F4A7C15);
         vs.push(V3 { x: fl[i], y: 1.0, z: 2.0 });
         vc.push(V3 { x: fl[i], y: 1.0, z: 2.0 });
     }

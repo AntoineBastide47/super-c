@@ -15,7 +15,7 @@ For concurrency test rules, see `super-c-concurrency`
 
 - Always pass `--quiet` when running tests (failure replay + tally carry all signal).
 - Use the narrowest `--filter` and preserve fork isolation; keep `SC_LEAK_CHECK=fatal` for ownership checks.
-- Watch CI runs in the background with `sh ci/wait-run.sh <run-id>` (`AGENTS.md`, Monitoring CI).
+- Watch the latest `release.yml` CI run directly in the background with `sh ci/wait-run.sh` (do not run `gh run list` first; pass `<run-id>` only for another run; `AGENTS.md`, Monitoring CI).
 
 ## Reference files
 

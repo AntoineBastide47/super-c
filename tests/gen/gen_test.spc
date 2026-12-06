@@ -77,12 +77,12 @@ fn gen_math_seeds() {
     }
 }
 
-// The run time without overflow checks (the release profile wraps): the constants still trap, the run
+// The run time without overflow checks (`overflow-checks = false`): the constants still trap, the run
 // time wraps. The generator finds it, names the seed and reduces the program to the one overflowing case.
 @test
 fn gen_finds_planted_defect() {
     let mut m = scalar::scalar_model(2, 1);
-    m.opts.push(String::from_str("--profile=release"));
+    m.opts.push(String::from_str("--profile=wrap"));
     let r = gen::run_seed(&mut m, 1272); // seed 1272 draws `(-isize::MIN)` + one clean case (4 reduction checks)
     assert(r.contains("model 'scalar' seed 1272 fails oracle 0"), "the seed and the oracle are named");
     assert(r.contains("const:    trap: arithmetic overflow"), "the constant traps");

@@ -1518,15 +1518,15 @@ fn vector_access_group_checks() {
     vp.check();
 }
 
-// Where sums wrap (opt-level 2), a counter stepping by `k` under `i + d < n` (`d >= k - 1`) stays at
+// Where sums wrap (`overflow-checks = false`), a counter stepping by `k` under `i + d < n` (`d >= k - 1`) stays at
 // most `n` when `n` is a constant or the length of nonzero-sized elements (at most isize::MAX), so
 // `i + d` is exact. Any other bound, or a zero-sized view as long as usize::MAX, keeps the checks.
 @test
 fn removal_step_counters_where_sums_wrap() {
     let SRC: str = "struct Z {}\n@noinline\nfn bce_pair(a: []i32) i32 {\n    let mut s: i32 = 0;\n    let mut i: usize = 0;\n    while i + 1 < a.len() {\n        s += a[i] * a[i + 1];\n        i += 2;\n    }\n    return s;\n}\n@noinline\nfn bce_three(a: []i32) i32 {\n    let mut s: i32 = 0;\n    let mut i: usize = 0;\n    while i + 3 <= a.len() {\n        s += a[i] + a[i + 1] + a[i + 2];\n        i += 3;\n    }\n    return s;\n}\n@noinline\nfn bce_big(a: []i32, i0: usize, n: usize) i32 {\n    let mut s: i32 = 0;\n    let mut i = i0;\n    while i + 1 < n {\n        s += a[i];\n        i += 2;\n    }\n    return s;\n}\n@noinline\nfn bce_zst(s: []Z, i0: usize) i32 {\n    let mut c: i32 = 0;\n    if i0 > s.len() {\n        return -1;\n    }\n    let mut i = i0;\n    while i + 1 < s.len() {\n        let _ = &s[i];\n        c += 1;\n        i += 2;\n    }\n    return c;\n}\nfn main(argv: Vector<str>) i32 {\n    let v: [i32; 6] = [1, 2, 3, 4, 5, 6];\n    let zs = Z {};\n    let big = unsafe Slice::<Z> { ptr: &zs, len: argv.len() };\n    return bce_pair(v[0..6]) + bce_three(v[0..6]) + bce_big(v[0..6], 0, 6) + bce_zst(big, 0) - 65;\n}\n";
-    let cb = h::diff_build(SRC, ["--emit-c", "-O2"]);
-    assert(cb.built, "step counters build at -O2");
-    let c = cli::read_text(format("{}/build/debug/raw/main.c", cb.proj.dir()).as_str());
+    let cb = h::diff_build(SRC, ["--emit-c", "--profile=wrap"]);
+    assert(cb.built, "step counters build under wrap");
+    let c = cli::read_text(format("{}/build/wrap/raw/main.c", cb.proj.dir()).as_str());
     let pair = h::c_fn(&c, "(noinline)) int32_t bce_pair(");
     assert(check_count(pair, "__sc_bounds(") + check_count(pair, "__sc_bounds_group(") == 0, "a pair loop");
     let three = h::c_fn(&c, "(noinline)) int32_t bce_three(");
@@ -1541,13 +1541,13 @@ fn removal_step_counters_where_sums_wrap() {
     );
 }
 
-// A guard `start + 3 < len` bounds a 4-lane access only where `start + 3` cannot wrap. Opt-level 2
-// wraps: with start = usize::MAX - 1 the sum is 1, the guard passes, and the load must still trap.
+// A guard `start + 3 < len` bounds a 4-lane access only where `start + 3` cannot wrap. Under
+// `overflow-checks = false`, with start = usize::MAX - 1 the sum is 1, the guard passes, and the load must still trap.
 @test
 fn vector_group_needs_an_unwrapped_last_lane() {
     let SRC: str = "import std::simd;\n@noinline\nfn get(a: []i32, i: usize) i32 {\n    let j = i + 3;\n    if j >= a.len() {\n        return -1;\n    }\n    return simd::load::<i32, 4>(a, i)[0];\n}\nfn main(argv: Vector<str>) i32 {\n    let mut v = Vector::<i32>::new();\n    for k in 0..argv.len() + 15 {\n        v.push(k as i32);\n    }\n    return get(v[0..v.len()], usize::MAX - argv.len());\n}\n";
-    let b = h::diff_build(SRC, ["-O2"]);
-    assert(b.built, "builds at -O2");
+    let b = h::diff_build(SRC, ["--profile=wrap"]);
+    assert(b.built, "builds under wrap");
     let r = h::diff_run(&b, "");
     // `usize::MAX - 1` of the target: wasm32's usize is 32 bits.
     let want = if h::target_lane() {

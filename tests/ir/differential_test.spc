@@ -11,10 +11,12 @@ const OPR: str = "static mut SINK: usize = 0;\n@noinline\nfn opr<T>(x: T) T {\n 
 fn same_output_reports_profile_dependent_overflow() {
     let mut src = String::from_str(OPR);
     src.push_str("fn main() i32 {\n    println(\"{}\", opr::<i32>(i32::MAX) + opr::<i32>(1));\n    return 0;\n}\n");
-    let d = h::same_output(&src, ["--profile=debug"], ["--profile=release"], [""]);
-    assert(d.contains("differs"), "an overflow traps under debug and wraps under release");
+    let rel = h::same_output(&src, ["--profile=debug"], ["--profile=release"], [""]);
+    assert(rel.len() == 0, "debug and release both trap on overflow");
+    let d = h::same_output(&src, ["--profile=debug"], ["--profile=wrap"], [""]);
+    assert(d.contains("differs"), "an overflow traps under debug and wraps under overflow-checks = false");
     assert(d.contains("super-c: attempt to add with overflow"), "the trap text is part of the report");
-    assert(d.contains("-2147483648"), "the release stdout is part of the report");
+    assert(d.contains("-2147483648"), "the wrapping stdout is part of the report");
 }
 
 @test
@@ -208,14 +210,21 @@ static_assert(f64_contexts(0.0) == 0, "f64 literal contexts keep double precisio
 }
 
 // A run time without overflow checks is the difference the oracle exists to find: the constant traps,
-// the run time wraps. The release profile wraps (no `overflow-checks`, `opt-level` 3).
+// the run time wraps (`overflow-checks = false`), while `release` traps as the constant does.
 @test
 fn parity_reports_missing_runtime_check() {
-    let d = h::const_runtime_parity(
+    let rel = h::const_runtime_parity(
         "",
         ["opq::<i32>(i32::MAX) * opq::<i32>(2)", "opq::<i32>(5) * opq::<i32>(2)"],
         ["i32", "i32"],
         ["--profile=release"],
+    );
+    assert(rel.len() == 0, rel.as_str());
+    let d = h::const_runtime_parity(
+        "",
+        ["opq::<i32>(i32::MAX) * opq::<i32>(2)", "opq::<i32>(5) * opq::<i32>(2)"],
+        ["i32", "i32"],
+        ["--profile=wrap"],
     );
     assert(d.contains("case 0"), "the overflowing case is reported");
     assert(d.contains("const:    trap: arithmetic overflow"), "the constant traps");

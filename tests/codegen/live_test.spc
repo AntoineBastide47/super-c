@@ -1293,3 +1293,81 @@ b2:
     assert_eq(live.place_slots(&p, g, 0, &mut off), 64);
     assert(off[0] == 0 && off[1] == 32, "a slot read in two blocks keeps its bytes");
 }
+
+// PGO block counts (`Body.counts`) drive `Live::frequencies` and place the hotter successor first as
+// fallthrough while preserving topological order.
+@test
+fn pgo_counts_guide_live_frequencies_and_hot_layout() {
+    let mut err = String::new();
+    let mut p = lparse::parse(
+        M"(lir ptr 8
+sym @f fn global
+fn @f
+  sig (i8, i64) -> i64
+b0(v0: i8, v1: i64):
+  br v0, b1, b2
+b1:
+  v2 = iconst.i64 1
+  v3 = add.i64 v1, v2
+  jmp b3(v3)
+b2:
+  v4 = iconst.i64 2
+  v5 = add.i64 v1, v4
+  jmp b3(v5)
+b3(v6: i64):
+  ret v6
+)",
+        &mut err,
+    ).unwrap();
+    let b = p.bodies.index_mut(0);
+    b.counts.push(1000);
+    b.counts.push(5);
+    b.counts.push(995);
+    b.counts.push(1000);
+    let mut live = lv::Live::new();
+    live.run(b);
+    assert(live.pos[2] == 1, "hot PGO successor b2 placed immediately after b0 as fallthrough");
+    assert(live.pos[1] == 2, "cold PGO successor b1 placed after hot b2");
+    assert(live.pos[3] > live.pos[1] && live.pos[3] > live.pos[2], "join b3 remains after both preds");
+}
+
+// With `Live.greedy` enabled (`-O2`/`-O3`), the allocator runs cleanly with active eviction enabled and
+// keeps valid register assignments across loops.
+@test
+fn greedy_ra_allocates_loop_values_cleanly() {
+    let mut err = String::new();
+    let p = lparse::parse(
+        M"(lir ptr 8
+sym @f fn global
+fn @f
+  sig (i64, i64, i64) -> i64
+b0(v0: i64, v1: i64, v2: i64):
+  v3 = add.i64 v0, v1
+  v4 = sub.i64 v0, v2
+  v5 = iconst.i64 0
+  jmp b1(v5, v3)
+b1(v6: i64, v7: i64):
+  v8 = add.i64 v7, v4
+  v9 = iconst.i64 1
+  v10 = add.i64 v6, v9
+  v11 = icmp.ult v10, v0
+  br v11, b1(v10, v8), b2
+b2:
+  v12 = add.i64 v8, v3
+  ret v12
+)",
+        &mut err,
+    ).unwrap();
+    let b = &p.bodies[0];
+    let mut live = lv::Live::new();
+    live.greedy = true;
+    live.run(b);
+    let mut want = Vector::<u8>::new();
+    fill(&mut want, b.insts.len() + b.params.len(), lv::WANT_CALLEE | lv::WANT_SCRATCH);
+    plan(&mut live, b, &want, 0b1100, 0, 0);
+    let ni = b.insts.len();
+    assert(
+        reg_in(&live, ni + 3, 1) != lv::REG_NONE || reg_in(&live, ni + 4, 1) != lv::REG_NONE,
+        "loop params get registers",
+    );
+}

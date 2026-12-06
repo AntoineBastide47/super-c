@@ -1018,79 +1018,627 @@ const ORDER_DENSITY: u64 = 8;
 // The runs `order` counts a section at most.
 const ORDER_RUNS_MAX: u64 = 1 << 62;
 
-/// The order of the code sections of sizes `size` by the calls `cs` between them, after Ottoni and Chen's
-/// C3 (LLD's call graph sort): how often each section runs is estimated first (`runs`); then each section,
-/// the most run first, joins the end of the cluster of its heaviest caller (the runs it brings) while that
-/// cluster stays at most ORDER_CLUSTER bytes and its density falls less than ORDER_DENSITY times; the
-/// clusters follow each other, the densest first, and keep their sections' order. The sections in that
-/// order; ties go to the lower index.
-pub(package) fn order(size: &Vector<u64>, cs: &Vector<OrderCall>) Vector<u32> {
-    let n = size.len();
-    let r = runs(n, cs);
-    // The heaviest caller of each section, ties to the first call.
-    let mut pred = Vector::<u32>::with_capacity(n);
-    for _ in 0..n {
-        pred.push(ob::NONE32);
+// Ext-TSP distance thresholds (bytes): 4 KiB L1i hot window, 16 KiB iTLB page, 64 KiB cutoff.
+const ETSP_NEAR: u64 = 4096;
+const ETSP_MID: u64 = 16384;
+const ETSP_MAX: u64 = 65536;
+// Maximum neighboring chains re-evaluated per merge, and maximum nodes scanned per chain endpoint.
+const ETSP_NBR_CAP: usize = 64;
+const ETSP_EVAL_CAP: usize = 256;
+// Maximum chain sizes eligible for interior chain splitting (`A[0..s] + B + A[s..]`).
+const ETSP_SPLIT_BIG: u32 = 16;
+const ETSP_SPLIT_SMALL: u32 = 8;
+const ETSP_SPLIT_BYTES: u64 = 4096;
+
+// Candidate chain merge in `order`'s max-heap (`sa`, `sb` are the roots' generation stamps).
+struct MergeCand {
+    gain: u128,
+    first: u32,
+    second: u32,
+    sa: u32,
+    sb: u32,
+}
+
+extend MergeCand as Copy {}
+
+// Tiered continuous ext-TSP score for a call edge of weight `w` across byte distance `dist`:
+// strong locality within 4 KiB (L1i), decaying smoothly through 16 KiB and 64 KiB, zero past 64 KiB;
+// backward calls are discounted by 1/2 (Newell & Pupyrev).
+const fn ext_tsp_edge(w: u128, dist: u64, forward: bool) u128 {
+    if dist >= ETSP_MAX || w == 0 {
+        return 0;
     }
-    let mut best = Vector::<u128>::new();
-    best.resize_default(n);
-    for k in 0..cs.len() {
-        let c = cs[k];
-        let w = r[c.from as usize] as u128 * c.w;
-        if c.from != c.to && w > best[c.to as usize] {
-            best[c.to as usize] = w;
-            pred[c.to as usize] = c.from;
+    let s64 = (ETSP_MAX - dist) as u128 * 256 / ETSP_MAX;
+    let s16 = if dist < ETSP_MID {
+        (ETSP_MID - dist) as u128 * 512 / ETSP_MID
+    } else {
+        0u128
+    };
+    let s4 = if dist < ETSP_NEAR {
+        (ETSP_NEAR - dist) as u128 * 1024 / ETSP_NEAR
+    } else {
+        0u128
+    };
+    let raw = s4 + s16 + s64;
+    if forward {
+        return w * raw;
+    }
+    return w * (raw / 2);
+}
+
+const fn cand_gt(x: MergeCand, y: MergeCand) bool {
+    if x.gain != y.gain {
+        return x.gain > y.gain;
+    }
+    if x.first != y.first {
+        return x.first < y.first;
+    }
+    return x.second < y.second;
+}
+
+fn heap_push(h: &mut Vector<MergeCand>, c: MergeCand) {
+    let mut i = h.len();
+    h.push(c);
+    while i > 0 {
+        let p = (i - 1) / 2;
+        if !cand_gt(h[i], h[p]) {
+            break;
+        }
+        let tmp = h[p];
+        h[p] = h[i];
+        h[i] = tmp;
+        i = p;
+    }
+}
+
+fn heap_pop(h: &mut Vector<MergeCand>) MergeCand {
+    let top = h[0];
+    let last = h.pop().unwrap();
+    let n = h.len();
+    if n == 0 {
+        return top;
+    }
+    h[0] = last;
+    let mut i: usize = 0;
+    for _ in 0..n {
+        let l = 2 * i + 1;
+        if l >= n {
+            break;
+        }
+        let r = l + 1;
+        let best = if r < n && cand_gt(h[r], h[l]) {
+            r
+        } else {
+            l
+        };
+        if !cand_gt(h[best], h[i]) {
+            break;
+        }
+        let tmp = h[i];
+        h[i] = h[best];
+        h[best] = tmp;
+        i = best;
+    }
+    return top;
+}
+
+const fn chains_compatible(wa: u64, ba: u64, wb: u64, bb: u64) bool {
+    if ba + bb > ORDER_CLUSTER {
+        return false;
+    }
+    let w1 = wa as u128;
+    let b1 = ba as u128;
+    let w2 = wb as u128;
+    let b2 = bb as u128;
+    let ws = w1 + w2;
+    let bs = b1 + b2;
+    if w1 * b2 >= w2 * b1 {
+        return ws * b1 * ORDER_DENSITY >= w1 * bs;
+    }
+    return ws * b2 * ORDER_DENSITY >= w2 * bs;
+}
+
+// Evaluate all cross-chain edges between roots `ca` and `cb_id` across exact byte offsets in both
+// orientations (`ca + cb_id` vs `cb_id + ca`), returning the winning merge candidate (gain == 0 if none).
+const fn eval_chain_pair(
+    ca: u32,
+    cb_id: u32,
+    sz: &Vector<u64>,
+    pos: &Vector<u64>,
+    head: &Vector<u32>,
+    next: &Vector<u32>,
+    clen: &Vector<u32>,
+    cw: &Vector<u64>,
+    cb: &Vector<u64>,
+    stamp: &Vector<u32>,
+    up: &mut Vector<u32>,
+    deg: &Vector<u32>,
+    eo: &Vector<u32>,
+    ew: &Vector<u128>,
+    odeg: &Vector<u32>,
+    out_to: &Vector<u32>,
+    out_w: &Vector<u128>,
+) MergeCand {
+    let empty = MergeCand { gain: 0, first: ca, second: cb_id, sa: 0, sb: 0 };
+    if ca == cb_id || !chains_compatible(cw[ca as usize], cb[ca as usize], cw[cb_id as usize], cb[cb_id as usize]) {
+        return empty;
+    }
+    let sm = if clen[ca as usize] <= clen[cb_id as usize] {
+        ca
+    } else {
+        cb_id
+    };
+    let lg = if sm == ca {
+        cb_id
+    } else {
+        ca
+    };
+    let ba = cb[ca as usize];
+    let bb = cb[cb_id as usize];
+    let mut g_ab: u128 = 0;
+    let mut g_ba: u128 = 0;
+    let mut u = head[sm as usize];
+    let mut steps: usize = 0;
+    while u != ob::NONE32 && steps < ETSP_EVAL_CAP {
+        steps += 1;
+        let pu = pos[u as usize];
+        let su = sz[u as usize];
+        let mid_u = pu + su / 2;
+        // Skip interior nodes strictly further than ETSP_MAX from both ends of `sm`.
+        if pu >= ETSP_MAX && cb[sm as usize] > pu + su + ETSP_MAX {
+            u = next[u as usize];
+            continue;
+        }
+        // Outgoing edges `u -> v` into `lg`.
+        for oe in odeg[u as usize] as usize..odeg[u as usize + 1] as usize {
+            let v = out_to[oe];
+            if order_root(up, v) != lg {
+                continue;
+            }
+            let pv = pos[v as usize];
+            let w = out_w[oe];
+            if sm == ca {
+                // `u` in `ca`, `v` in `cb_id`: forward in `ca + cb_id`, backward in `cb_id + ca`.
+                g_ab += ext_tsp_edge(w, ba + pv - mid_u, true);
+                g_ba += ext_tsp_edge(w, bb + mid_u - pv, false);
+            } else {
+                // `u` in `cb_id`, `v` in `ca`: backward in `ca + cb_id`, forward in `cb_id + ca`.
+                g_ab += ext_tsp_edge(w, ba + mid_u - pv, false);
+                g_ba += ext_tsp_edge(w, bb + pv - mid_u, true);
+            }
+        }
+        // Incoming edges `v -> u` from `lg`.
+        for ie in deg[u as usize] as usize..deg[u as usize + 1] as usize {
+            let v = eo[ie];
+            if order_root(up, v) != lg {
+                continue;
+            }
+            let pv = pos[v as usize];
+            let mid_v = pv + sz[v as usize] / 2;
+            let w = ew[ie];
+            if sm == ca {
+                // `v` in `cb_id`, `u` in `ca`: backward in `ca + cb_id`, forward in `cb_id + ca`.
+                g_ab += ext_tsp_edge(w, ba + mid_v - pu, false);
+                g_ba += ext_tsp_edge(w, bb + pu - mid_v, true);
+            } else {
+                // `v` in `ca`, `u` in `cb_id`: forward in `ca + cb_id`, backward in `cb_id + ca`.
+                g_ab += ext_tsp_edge(w, ba + pu - mid_v, true);
+                g_ba += ext_tsp_edge(w, bb + mid_v - pu, false);
+            }
+        }
+        u = next[u as usize];
+    }
+    if g_ab == 0 && g_ba == 0 {
+        return empty;
+    }
+    if g_ab > g_ba {
+        return MergeCand { gain: g_ab, first: ca, second: cb_id, sa: stamp[ca as usize], sb: stamp[cb_id as usize] };
+    }
+    if g_ba > g_ab {
+        return MergeCand { gain: g_ba, first: cb_id, second: ca, sa: stamp[cb_id as usize], sb: stamp[ca as usize] };
+    }
+    // Symmetric tie (e.g. equal mutual callers): put higher root first to preserve C3 tie-breaking.
+    let f = if ca > cb_id {
+        ca
+    } else {
+        cb_id
+    };
+    let s = if ca > cb_id {
+        cb_id
+    } else {
+        ca
+    };
+    return MergeCand { gain: g_ab, first: f, second: s, sa: stamp[f as usize], sb: stamp[s as usize] };
+}
+
+// Total ext-TSP score of all edges with both endpoints inside ordered node list `seq`.
+const fn seq_ext_tsp_score(
+    seq: &Vector<u32>,
+    sz: &Vector<u64>,
+    tmp_pos: &mut Vector<u64>,
+    tmp_mark: &mut Vector<u32>,
+    mark_id: u32,
+    odeg: &Vector<u32>,
+    out_to: &Vector<u32>,
+    out_w: &Vector<u128>,
+) u128 {
+    let mut off: u64 = 0;
+    for i in 0..seq.len() {
+        let v = seq[i] as usize;
+        tmp_pos[v] = off;
+        tmp_mark[v] = mark_id;
+        off += sz[v];
+    }
+    let mut score: u128 = 0;
+    for i in 0..seq.len() {
+        let u = seq[i] as usize;
+        let mid_u = tmp_pos[u] + sz[u] / 2;
+        for oe in odeg[u] as usize..odeg[u + 1] as usize {
+            let v = out_to[oe] as usize;
+            if tmp_mark[v] != mark_id {
+                continue;
+            }
+            let pv = tmp_pos[v];
+            if pv >= mid_u {
+                score += ext_tsp_edge(out_w[oe], pv - mid_u, true);
+            } else {
+                score += ext_tsp_edge(out_w[oe], mid_u - pv, false);
+            }
         }
     }
-    // Clusters: a union-find forest (`up`), each root's sections as a list (`head`, `tail`, `next`), its
-    // runs and bytes.
+    return score;
+}
+
+/// The order of the code sections of sizes `size` by the calls `cs` between them, using Newell & Pupyrev's
+/// ext-TSP chain clustering and splitting: execution runs are estimated first (`runs`), then a max-heap
+/// greedily merges chains by exact ext-TSP score gain across all cross-chain edges (tiered 4 KiB / 16 KiB /
+/// 64 KiB windows, backward calls discounted by 1/2), evaluating both orientations (`A + B` vs `B + A`) and
+/// interior chain splitting (`A[0..s] + B + A[s..]`) within `ORDER_CLUSTER` bytes and `ORDER_DENSITY` density
+/// ratio. Finally, clusters are ordered densest first with deterministic tie-breaking.
+pub(package) fn order(size: &Vector<u64>, cs: &Vector<OrderCall>) Vector<u32> {
+    let n = size.len();
+    if n == 0 {
+        return Vector::<u32>::new();
+    }
+    let mut comp = Vector::<u32>::new();
+    let r = runs(n, cs, &mut comp);
+    let mut scc_r = Vector::<u64>::new();
+    for v in 0..n {
+        let cid = comp[v] as usize;
+        while scc_r.len() <= cid {
+            scc_r.push(0);
+        }
+        if r[v] > scc_r[cid] {
+            scc_r[cid] = r[v];
+        }
+    }
+    // Incoming (`eo`, `ew`) and outgoing (`out_to`, `out_w`) CSR call graphs with edge weight `runs[from] * w`.
+    let mut deg = Vector::<u32>::new();
+    deg.resize_default(n + 1);
+    let mut odeg = Vector::<u32>::new();
+    odeg.resize_default(n + 1);
+    for k in 0..cs.len() {
+        let c = cs[k];
+        if c.from != c.to && c.from as usize < n && c.to as usize < n {
+            deg[c.to as usize + 1] += 1;
+            odeg[c.from as usize + 1] += 1;
+        }
+    }
+    for v in 0..n {
+        deg[v + 1] += deg[v];
+        odeg[v + 1] += odeg[v];
+    }
+    let m = deg[n] as usize;
+    let mut cur = Vector::<u32>::with_capacity(n);
+    let mut ocur = Vector::<u32>::with_capacity(n);
+    for v in 0..n {
+        cur.push(deg[v]);
+        ocur.push(odeg[v]);
+    }
+    let mut eo = Vector::<u32>::new();
+    eo.resize_default(m);
+    let mut ew = Vector::<u128>::new();
+    ew.resize_default(m);
+    let mut out_to = Vector::<u32>::new();
+    out_to.resize_default(m);
+    let mut out_w = Vector::<u128>::new();
+    out_w.resize_default(m);
+    for k in 0..cs.len() {
+        let c = cs[k];
+        if c.from == c.to || c.from as usize >= n || c.to as usize >= n {
+            continue;
+        }
+        let rf = if comp[c.from as usize] == comp[c.to as usize] {
+            scc_r[comp[c.from as usize] as usize]
+        } else {
+            r[c.from as usize]
+        };
+        let w = rf as u128 * c.w;
+        let p1 = cur[c.to as usize] as usize;
+        cur[c.to as usize] += 1;
+        eo[p1] = c.from;
+        ew[p1] = w;
+        let p2 = ocur[c.from as usize] as usize;
+        ocur[c.from as usize] += 1;
+        out_to[p2] = c.to;
+        out_w[p2] = w;
+    }
+    // Chains: union-find forest (`up`), ordered list (`head`, `tail`, `next`), node count (`clen`),
+    // byte offset inside chain (`pos`), runs (`cw`), bytes (`cb`), and merge generation (`stamp`).
     let mut up = Vector::<u32>::with_capacity(n);
     let mut head = Vector::<u32>::with_capacity(n);
     let mut tail = Vector::<u32>::with_capacity(n);
     let mut next = Vector::<u32>::with_capacity(n);
-    for _ in 0..n {
-        next.push(ob::NONE32);
-    }
+    let mut clen = Vector::<u32>::with_capacity(n);
+    let mut pos = Vector::<u64>::new();
+    pos.resize_default(n);
+    let mut sz = Vector::<u64>::with_capacity(n);
     let mut cw = Vector::<u64>::with_capacity(n);
     let mut cb = Vector::<u64>::with_capacity(n);
+    let mut stamp = Vector::<u32>::new();
+    stamp.resize_default(n);
     for v in 0..n {
         up.push(v as u32);
         head.push(v as u32);
         tail.push(v as u32);
+        next.push(ob::NONE32);
+        clen.push(1);
+        let bsz = size[v].max(1);
+        sz.push(bsz);
         cw.push(r[v]);
-        cb.push(size[v].max(1));
+        cb.push(bsz);
     }
-    let mut by = Vector::<u128>::with_capacity(n);
-    for v in 0..n {
-        by.push((ORDER_RUNS_MAX - r[v]) as u128 << 64 | v as u64);
+    // Seed max-heap with every unique adjacent pair `(u, v)` (`u < v`).
+    let mut heap = Vector::<MergeCand>::with_capacity(m.min(n * 8) + 1);
+    let mut seen = Vector::<u32>::new();
+    seen.resize_default(n);
+    let mut seen_tok: u32 = 0;
+    for u in 0..n {
+        seen_tok += 1;
+        let mut pushed: usize = 0;
+        for oe in odeg[u] as usize..odeg[u + 1] as usize {
+            let v = out_to[oe] as usize;
+            if v > u && seen[v] != seen_tok && pushed < ETSP_NBR_CAP {
+                seen[v] = seen_tok;
+                let mc = eval_chain_pair(
+                    u as u32,
+                    v as u32,
+                    &sz,
+                    &pos,
+                    &head,
+                    &next,
+                    &clen,
+                    &cw,
+                    &cb,
+                    &stamp,
+                    &mut up,
+                    &deg,
+                    &eo,
+                    &ew,
+                    &odeg,
+                    &out_to,
+                    &out_w,
+                );
+                if mc.gain != 0 {
+                    heap_push(&mut heap, mc);
+                    pushed += 1;
+                }
+            }
+        }
+        for ie in deg[u] as usize..deg[u + 1] as usize {
+            let v = eo[ie] as usize;
+            if v > u && seen[v] != seen_tok && pushed < ETSP_NBR_CAP {
+                seen[v] = seen_tok;
+                let mc = eval_chain_pair(
+                    u as u32,
+                    v as u32,
+                    &sz,
+                    &pos,
+                    &head,
+                    &next,
+                    &clen,
+                    &cw,
+                    &cb,
+                    &stamp,
+                    &mut up,
+                    &deg,
+                    &eo,
+                    &ew,
+                    &odeg,
+                    &out_to,
+                    &out_w,
+                );
+                if mc.gain != 0 {
+                    heap_push(&mut heap, mc);
+                    pushed += 1;
+                }
+            }
+        }
     }
-    by.sort();
-    for i in 0..n {
-        let v = by[i] as u32;
-        let u = pred[v as usize];
-        if u == ob::NONE32 {
+    // Scratch buffers for chain splitting and neighbor collection.
+    let mut tmp_pos = Vector::<u64>::new();
+    tmp_pos.resize_default(n);
+    let mut tmp_mark = Vector::<u32>::new();
+    tmp_mark.resize_default(n);
+    let mut mark_tok: u32 = 0;
+    let mut a_nodes = Vector::<u32>::new();
+    let mut b_nodes = Vector::<u32>::new();
+    let mut trial = Vector::<u32>::new();
+    let mut nbrs = Vector::<u32>::new();
+    // Each pop either discards a stale candidate or merges two chains (`<= n - 1` merges total).
+    let pop_limit = heap.len() + n * ETSP_NBR_CAP + 1;
+    for _ in 0..pop_limit {
+        if heap.len() == 0 {
+            break;
+        }
+        let mc = heap_pop(&mut heap);
+        let f = mc.first;
+        let s = mc.second;
+        if up[f as usize] != f || up[s as usize] != s || stamp[f as usize] != mc.sa || stamp[s as usize] != mc.sb {
             continue;
         }
-        let cu = order_root(&mut up, u);
-        let cv = order_root(&mut up, v);
-        if cu == cv || cb[cu as usize] + cb[cv as usize] > ORDER_CLUSTER {
+        if !chains_compatible(cw[f as usize], cb[f as usize], cw[s as usize], cb[s as usize]) {
             continue;
         }
-        let (wu, bu) = (cw[cu as usize] as u128, cb[cu as usize] as u128);
-        let (wv, bv) = (cw[cv as usize] as u128, cb[cv as usize] as u128);
-        // The joined density, against the caller's cluster's: (wu + wv) / (bu + bv) < wu / bu / 8.
-        if (wu + wv) * bu * ORDER_DENSITY < wu * (bu + bv) {
-            continue;
+        // Check whether interior chain splitting (`A[0..cut] + B + A[cut..]`) strictly improves total ext-TSP score.
+        let mut did_split = false;
+        let (big, sml) = if clen[f as usize] >= 2 && clen[f as usize] <= ETSP_SPLIT_BIG && clen[s as usize] <= ETSP_SPLIT_SMALL && cb[s as usize] <= ETSP_SPLIT_BYTES {
+            (f, s)
+        } else if clen[s as usize] >= 2 && clen[s as usize] <= ETSP_SPLIT_BIG && clen[f as usize] <= ETSP_SPLIT_SMALL && cb[f as usize] <= ETSP_SPLIT_BYTES {
+            (s, f)
+        } else {
+            (ob::NONE32, ob::NONE32)
+        };
+        if big != ob::NONE32 {
+            a_nodes.truncate(0);
+            let mut x = head[big as usize];
+            while x != ob::NONE32 {
+                a_nodes.push(x);
+                x = next[x as usize];
+            }
+            b_nodes.truncate(0);
+            let mut y = head[sml as usize];
+            while y != ob::NONE32 {
+                b_nodes.push(y);
+                y = next[y as usize];
+            }
+            // Baseline score of concatenation `f + s`.
+            trial.truncate(0);
+            if f == big {
+                trial.extend_copy(&a_nodes);
+                trial.extend_copy(&b_nodes);
+            } else {
+                trial.extend_copy(&b_nodes);
+                trial.extend_copy(&a_nodes);
+            }
+            mark_tok += 1;
+            let mut best_score = seq_ext_tsp_score(
+                &trial,
+                &sz,
+                &mut tmp_pos,
+                &mut tmp_mark,
+                mark_tok,
+                &odeg,
+                &out_to,
+                &out_w,
+            );
+            let mut best_cut: usize = 0;
+            for cut in 1..a_nodes.len() {
+                trial.truncate(0);
+                for q in 0..cut {
+                    trial.push(a_nodes[q]);
+                }
+                trial.extend_copy(&b_nodes);
+                for q in cut..a_nodes.len() {
+                    trial.push(a_nodes[q]);
+                }
+                mark_tok += 1;
+                let sc = seq_ext_tsp_score(&trial, &sz, &mut tmp_pos, &mut tmp_mark, mark_tok, &odeg, &out_to, &out_w);
+                if sc > best_score {
+                    best_score = sc;
+                    best_cut = cut;
+                }
+            }
+            if best_cut != 0 {
+                // Splice `sml` into `big` after `a_nodes[best_cut - 1]`, keeping `f` as the union-find root.
+                let prev = a_nodes[best_cut - 1];
+                let after = a_nodes[best_cut];
+                next[prev as usize] = head[sml as usize];
+                next[tail[sml as usize] as usize] = after;
+                let new_head = head[big as usize];
+                let new_tail = tail[big as usize];
+                up[s as usize] = f;
+                head[f as usize] = new_head;
+                tail[f as usize] = new_tail;
+                did_split = true;
+            }
         }
-        up[cv as usize] = cu;
-        next[tail[cu as usize] as usize] = head[cv as usize];
-        tail[cu as usize] = tail[cv as usize];
-        cw[cu as usize] = if wu + wv > ORDER_RUNS_MAX {
+        if !did_split {
+            up[s as usize] = f;
+            next[tail[f as usize] as usize] = head[s as usize];
+            tail[f as usize] = tail[s as usize];
+        }
+        let wf = cw[f as usize] as u128;
+        let ws = cw[s as usize] as u128;
+        cw[f as usize] = if wf + ws > ORDER_RUNS_MAX {
             ORDER_RUNS_MAX
         } else {
-            (wu + wv) as u64
+            (wf + ws) as u64
         };
-        cb[cu as usize] = (bu + bv) as u64;
+        cb[f as usize] += cb[s as usize];
+        clen[f as usize] += clen[s as usize];
+        stamp[f as usize] += 1;
+        // Recompute exact byte offsets inside merged chain `f`.
+        let mut off: u64 = 0;
+        let mut x = head[f as usize];
+        let mut steps: usize = 0;
+        while x != ob::NONE32 && steps < n {
+            steps += 1;
+            pos[x as usize] = off;
+            off += sz[x as usize];
+            x = next[x as usize];
+        }
+        // Collect unique active neighbor chains of `f` (bounded to ETSP_NBR_CAP) and re-score.
+        seen_tok += 1;
+        seen[f as usize] = seen_tok;
+        nbrs.truncate(0);
+        let mut u = head[f as usize];
+        let mut usteps: usize = 0;
+        while u != ob::NONE32 && usteps < ETSP_EVAL_CAP && nbrs.len() < ETSP_NBR_CAP {
+            usteps += 1;
+            let pu = pos[u as usize];
+            if pu >= ETSP_MAX && cb[f as usize] > pu + sz[u as usize] + ETSP_MAX {
+                u = next[u as usize];
+                continue;
+            }
+            for oe in odeg[u as usize] as usize..odeg[u as usize + 1] as usize {
+                let nr = order_root(&mut up, out_to[oe]);
+                if seen[nr as usize] != seen_tok {
+                    seen[nr as usize] = seen_tok;
+                    nbrs.push(nr);
+                    if nbrs.len() >= ETSP_NBR_CAP {
+                        break;
+                    }
+                }
+            }
+            if nbrs.len() < ETSP_NBR_CAP {
+                for ie in deg[u as usize] as usize..deg[u as usize + 1] as usize {
+                    let nr = order_root(&mut up, eo[ie]);
+                    if seen[nr as usize] != seen_tok {
+                        seen[nr as usize] = seen_tok;
+                        nbrs.push(nr);
+                        if nbrs.len() >= ETSP_NBR_CAP {
+                            break;
+                        }
+                    }
+                }
+            }
+            u = next[u as usize];
+        }
+        for ni in 0..nbrs.len() {
+            let cand = eval_chain_pair(
+                f,
+                nbrs[ni],
+                &sz,
+                &pos,
+                &head,
+                &next,
+                &clen,
+                &cw,
+                &cb,
+                &stamp,
+                &mut up,
+                &deg,
+                &eo,
+                &ew,
+                &odeg,
+                &out_to,
+                &out_w,
+            );
+            if cand.gain != 0 {
+                heap_push(&mut heap, cand);
+            }
+        }
     }
     let mut roots = Vector::<u32>::new();
     for v in 0..n {
@@ -1145,7 +1693,7 @@ const fn order_root(up: &mut Vector<u32>, v: u32) u32 {
 // call into it the caller's runs by the call's weight, the callers first. The sections that call each other
 // in a cycle (a strongly connected component, Tarjan's) are counted together: the calls between them bring
 // nothing. At most ORDER_RUNS_MAX.
-fn runs(n: usize, cs: &Vector<OrderCall>) Vector<u64> {
+fn runs(n: usize, cs: &Vector<OrderCall>, comp_out: &mut Vector<u32>) Vector<u64> {
     // The calls by caller and by callee.
     let mut of = Vector::<u32>::new();
     of.resize_default(n + 1);
@@ -1261,6 +1809,7 @@ fn runs(n: usize, cs: &Vector<OrderCall>) Vector<u64> {
             x as u64
         };
     }
+    *comp_out = comp;
     return r;
 }
 

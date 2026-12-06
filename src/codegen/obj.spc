@@ -417,24 +417,37 @@ pub(package) fn parts_of(o: &Obj, split: u8, parts: &mut Vector<Part>, first: &m
         let sal = o.secs[k].align_log2;
         // A code section's parts start at their symbols' lead bytes and take their symbols' alignments.
         let code = k == S_TEXT as usize || o.secs[k].code;
+        let mut has_alt = false;
         if splits(k as u8, split) {
             for y in 0..o.syms.len() {
                 let sy = o.syms[y];
-                if sy.sec as usize == k && sy.off < size && (sy.flags & SF_ALT) == 0 {
-                    starts.push(sy.off - ast::pick(code, sy.lead, 0) as u64 << 32 | y as u64);
+                if sy.sec as usize == k && sy.off < size {
+                    if (sy.flags & SF_ALT) != 0 {
+                        has_alt = true;
+                    } else {
+                        starts.push(sy.off - ast::pick(code, sy.lead, 0) as u64 << 32 | y as u64);
+                    }
                 }
             }
             starts.sort();
         }
+        let mut ends = Vector::<u64>::new();
         if starts.len() == 0 || starts[0] >> 32 != 0 {
             parts.push(Part { k: k as u8, al: sal, lo: 0, hi: size, sym: NONE32, hdr: 0 });
+            ends.push(0);
         }
         for i in 0..starts.len() {
             let lo = starts[i] >> 32;
             let y = (starts[i] & 0xFFFFFFFF) as u32;
+            let sy = o.syms[y as usize];
+            let end = if sy.size != 0 {
+                sy.off + sy.size
+            } else {
+                0u64
+            };
             // A symbol defined with no alignment of its own (an assembler label): the section's.
-            let al = if code && o.syms[y as usize].al != 0 {
-                o.syms[y as usize].al
+            let al = if code && sy.al != 0 {
+                sy.al
             } else {
                 sal
             };
@@ -444,6 +457,12 @@ pub(package) fn parts_of(o: &Obj, split: u8, parts: &mut Vector<Part>, first: &m
                 if al > parts[last].al {
                     parts.index_mut(last).al = al;
                 }
+                let el = ends.len() - 1;
+                ends[el] = if ends[el] != 0 && end != 0 {
+                    ends[el].max(end)
+                } else {
+                    0
+                };
                 continue;
             }
             // The section's previous part ends here.
@@ -451,6 +470,17 @@ pub(package) fn parts_of(o: &Obj, split: u8, parts: &mut Vector<Part>, first: &m
                 parts.index_mut(parts.len() - 1).hi = lo;
             }
             parts.push(Part { k: k as u8, al: al, lo: lo, hi: size, sym: y, hdr: 0 });
+            ends.push(end);
+        }
+        // Drop inter-function alignment padding appended for the next function so identical functions
+        // keep equal section sizes regardless of what follows them.
+        if code && !has_alt && splits(k as u8, split) {
+            let p0 = first[k] as usize;
+            for q in 0..ends.len() {
+                if ends[q] != 0 && ends[q] < parts[p0 + q].hi {
+                    parts.index_mut(p0 + q).hi = ends[q];
+                }
+            }
         }
     }
     first[o.secs.len()] = parts.len() as u32;

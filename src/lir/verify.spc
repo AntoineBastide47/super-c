@@ -193,19 +193,118 @@ extend Verifier {
                 return self.fail_body(name, "a bool parameter is no i8 parameter of the signature");
             }
         }
+        if b.ranges.len() % 3 != 0 {
+            return self.fail_body(
+                name,
+                "a parameter range is not an ordered range of an integer parameter of the signature",
+            );
+        }
         for x in 0..b.ranges.len() / 3 {
-            let q = (b.ranges[3 * x] >> 1) as u32;
+            let q = b.ranges[3 * x] >> 1;
             let (lo, hi) = (b.ranges[3 * x + 1], b.ranges[3 * x + 2]);
             let ordered = if (b.ranges[3 * x] & 1) != 0 {
                 lo as i64 <= hi as i64
             } else {
                 lo <= hi
             };
-            if b.ranges.len() % 3 != 0 || q >= np || !is_int(b.params[(entry.param_start + q) as usize]) || !ordered {
+            let ok = if q == RET_RANGE_PARAM {
+                (ret & AGG) == 0 && is_int((ret & 0xFF) as u8) && ordered
+            } else {
+                q < np as u64 && is_int(b.params[(entry.param_start + q as u32) as usize]) && ordered
+            };
+            if !ok {
                 return self.fail_body(
                     name,
                     "a parameter range is not an ordered range of an integer parameter of the signature",
                 );
+            }
+        }
+        for x in 0..b.rels.len() {
+            let rec = b.rels[x];
+            let k1 = (rec >> 36 & 0xFFFFFF) as u32;
+            let k2 = (rec >> 12 & 0xFFFFFF) as u32;
+            let op = rec & 0xFF;
+            let r1 = k1 as u64 == REL_RET_PARAM;
+            let r2 = k2 as u64 == REL_RET_PARAM;
+            if r1 && r2 || !r1 && k1 >= np || !r2 && k2 >= np || k1 == k2 || op > REL_LE {
+                return self.fail_body(name, "an entry relation names no valid pair of integer parameters");
+            }
+            let t1 = if r1 {
+                if (ret & AGG) != 0 {
+                    T_NONE
+                } else {
+                    (ret & 0xFF) as u8
+                }
+            } else {
+                b.params[(entry.param_start + k1) as usize]
+            };
+            let t2 = if r2 {
+                if (ret & AGG) != 0 {
+                    T_NONE
+                } else {
+                    (ret & 0xFF) as u8
+                }
+            } else {
+                b.params[(entry.param_start + k2) as usize]
+            };
+            if !is_int(t1) || t1 != t2 || t1 == T_I128 {
+                return self.fail_body(name, "an entry relation names no valid pair of integer parameters");
+            }
+        }
+        if b.field_ranges.len() % 3 != 0 {
+            return self.fail_body(name, "a field range is malformed");
+        }
+        for x in 0..b.field_ranges.len() / 3 {
+            let head = b.field_ranges[3 * x];
+            let k = (head >> 40) as u32;
+            let mty = (head >> 1 & 0x7F) as u8;
+            let sg = (head & 1) != 0;
+            let (lo, hi) = (b.field_ranges[3 * x + 1], b.field_ranges[3 * x + 2]);
+            let ordered = if sg {
+                lo as i64 <= hi as i64
+            } else {
+                lo <= hi
+            };
+            if k >= np || b.params[(entry.param_start + k) as usize] != T_PTR || !is_int(mty) || mty == T_I128 || !ordered {
+                return self.fail_body(name, "a field range is not an ordered integer range of a pointer parameter");
+            }
+        }
+        if b.field_rels.len() % 2 != 0 {
+            return self.fail_body(name, "a field relation is malformed");
+        }
+        for x in 0..b.field_rels.len() / 2 {
+            let w0 = b.field_rels[2 * x];
+            let w1 = b.field_rels[2 * x + 1];
+            let f1 = (w0 & FREL_IS_FIELD) != 0;
+            let f2 = (w1 & FREL_IS_FIELD) != 0;
+            let k1 = (w0 >> FREL_K_SHIFT & FREL_K_MASK) as u32;
+            let k2 = (w1 >> FREL_K_SHIFT & FREL_K_MASK) as u32;
+            let mty = (w0 >> 9 & 0x7F) as u8;
+            let op = w0 & 0xFF;
+            if !f1 && !f2 || !is_int(mty) || mty == T_I128 || op > REL_LE {
+                return self.fail_body(name, "a field relation is malformed");
+            }
+            let r1 = !f1 && k1 == FREL_RET;
+            let r2 = !f2 && k2 == FREL_RET;
+            if r1 && r2 {
+                return self.fail_body(name, "a field relation names return twice");
+            }
+            let ok1 = if f1 {
+                k1 < np && b.params[(entry.param_start + k1) as usize] == T_PTR
+            } else if r1 {
+                (ret & AGG) == 0 && (ret & 0xFF) as u8 == mty
+            } else {
+                k1 < np && b.params[(entry.param_start + k1) as usize] == mty
+            };
+            let ok2 = if f2 {
+                k2 < np && b.params[(entry.param_start + k2) as usize] == T_PTR
+            } else if r2 {
+                (ret & AGG) == 0 && (ret & 0xFF) as u8 == mty
+            } else {
+                k2 < np && b.params[(entry.param_start + k2) as usize] == mty
+            };
+            if !ok1 || !ok2 {
+                return self.fail_body(name, "a field relation names an invalid endpoint");
             }
         }
         if (ret & AGG) != 0 && b.params[(entry.param_start + np) as usize] != T_PTR {
@@ -347,7 +446,7 @@ extend Verifier {
                 let off = ((base as u32) as i32) as i64 + (t.c as i32) as i64;
                 let al = (t.aux & 15) as u64;
                 let sal = b.slots[((base >> 32) - 1) as usize].align_log2 as u64;
-                if al > sal || (off as u64 & (1u64 << al) - 1) != 0 {
+                if (op != O_LOAD || (t.aux & MEM_BLOCK) == 0) && (al > sal || (off as u64 & (1u64 << al) - 1) != 0) {
                     return self.fail_at(name, b, i, "an access aligned as its slot and offset allow");
                 }
                 return self.slot_access(name, b, i, base >> 32, off, type_bytes(vt, p.ptr_bytes));

@@ -356,9 +356,7 @@ pub(package) const fn apply_profile(m: &mf::Manifest, name: str, p: &mut loader:
 /// without a profile, as a profile with them sets it (`apply_profile`).
 pub(package) const fn apply_flags(opt: i32, on: u64, off: u64, p: &mut loader::Package) {
     if opt != mf::OPT_NONE {
-        let wrap = 1u32 << (ast::BC_OVERFLOW_CHECKS - ast::BC_LOCKDEP) as u32;
         p.opt = opt;
-        p.build_cfg = p.build_cfg & ~wrap | pick(mf::wraps(-1, opt), wrap, 0u32);
     }
     p.cg_on = on;
     p.cg_off = off;

@@ -77,20 +77,23 @@ struct Copy {
 
 extend Copy as Copy {}
 
-// A field: a slot's bytes `off` to `off + type_bytes(ty)`. In `build_fields`' scratch, an access, with its
-// `Acc.kind` and W_SPANS when it overlaps another access it is not the same field as.
+// A field: a slot's bytes `off` to `off + type_bytes(ty)` (or `off + sz` when `W_POISON` with `sz != 0`).
+// In `build_fields`' scratch, an access, with its `Acc.kind` and W_SPANS when it overlaps another access it
+// is not the same field as.
 struct Fld {
     pub(package) off: i64,
+    pub(package) sz: u32,
     pub(package) ty: u8,
     pub(package) w: u8,
 }
 
 // `Acc.kind` and `Fld.w`: an integer load; one that spans other fields; a store of an integer constant;
-// a store of another integer.
+// a store of another integer; a poisoned (e.g., volatile) access whose byte range stays in memory.
 const W_LOAD: u8 = 1;
 const W_SPANS: u8 = 2;
 const W_CSTORE: u8 = 4;
 const W_VSTORE: u8 = 8;
+const W_POISON: u8 = 16;
 
 extend Fld as Copy {}
 
@@ -103,11 +106,23 @@ pub(package) struct Promoter {
     cargs: Vector<u64>, // those arguments, in `collect`'s order: call << 32 | argument
     cfirst: Vector<u32>, // per instruction, its first entry of `cargs` (NONE: none)
     cblk: Vector<u32>, // per entry of `cargs`, the first instruction of the call's block
+    cargs_cnt: Vector<u32>, // per slot, number of `by_value` call argument uses
+    rret_slot: Vector<u32>, // per instruction, promoted aggregate return (`sret`) target slot (NONE: none)
+    rret_calls: Vector<u32>, // call instructions writing a candidate slot via `sret`
+    rret_cnt: Vector<u32>, // per slot, number of `rret` calls targeting it
+    rret_useful: Vector<bool>, // per slot, whether anything besides canonical immediate chunk loads uses it
+    sloads: Vector<u32>, // per slot, count of non-volatile O_LOADs
+    scanon: Vector<u32>, // per slot, count of canonical whole-chunk O_LOADs immediately after an rret call
+    partial: Vector<bool>, // per slot, true when partitioned partial SROA leaves conflicting byte ranges in memory
     sread: Vector<bool>, // per slot, whether a load or a copy touches it, or a call takes it not right after its chunks' stores
     dslot: Vector<u32>, // per instruction, the slot its address value points into (NONE: none)
     doff: Vector<i64>, // and the offset
+    pslot: Vector<u32>, // per instruction, slot of a non-negative dynamic-offset pointer (NONE: none)
+    plo: Vector<i64>, // guaranteed lower byte offset in `pslot`
+    phi: Vector<i64>, // guaranteed upper byte offset in `pslot`
     cand: Vector<bool>, // per slot, whether it promotes
     accs: Vector<Acc>,
+    poisons: Vector<Acc>, // W_POISON byte ranges for quick overlap checks
     copies: Vector<Copy>,
     // The fields: slot `s` has `flds[fat[s] .. fat[s + 1]]`, by offset.
     flds: Vector<Fld>,
@@ -165,6 +180,8 @@ pub(package) struct Promoter {
     xins: Vector<(u32, Inst)>,
     xat: Vector<u32>, // per instruction, the range of `xins` before it (by `xorder`)
     xorder: Vector<u32>,
+    xslots: Vector<Slot>, // fresh relay slots added during renaming
+    xpool: Vector<u64>, // call pool argument replacements: pool_idx << 32 | new_val
     // The emission.
     cmap: Vector<u32>,
     pmap: Vector<u32>,
@@ -213,7 +230,7 @@ extend Promoter {
             self.reached.push(idom[k] != NONE);
         }
         fill(&mut self.busy, ns, false);
-        let any = self.collect(b, idom, ops_at, ops);
+        let any = self.collect(b, pred_at, preds, idom, blk, ops_at, ops);
         self.pcand.truncate(0);
         for s in 0..ns {
             self.pcand.push(self.cand[s]);
@@ -272,6 +289,8 @@ extend Promoter {
         fill(&mut self.drop, b.insts.len(), false);
         self.xins.truncate(0);
         self.xwords.truncate(0);
+        self.xslots.truncate(0);
+        self.xpool.truncate(0);
         self.eargs.clear_keeping(KEEP_SLOTS);
         self.evals.truncate(0);
         for i in 0..b.insts.len() {
@@ -492,12 +511,26 @@ extend Promoter {
     // side of a copy or a fill of constant size. False when none is. Per instruction also the slot for
     // `merges`: through any address arithmetic (`rslot`), through constant offsets alone with the offset
     // (`mdslot`, `mdoff`).
-    fn collect(self: &mut Self, b: &Body, idom: []u32, ops_at: []u32, ops: []Value) bool {
+    fn collect(
+        self: &mut Self,
+        b: &Body,
+        pred_at: []u32,
+        preds: []u32,
+        idom: []u32,
+        blk: []u32,
+        ops_at: []u32,
+        ops: []Value,
+    ) bool {
         let ni = b.insts.len();
         let ns = b.slots.len();
         fill(&mut self.dslot, ni, NONE);
         self.doff.truncate(0);
         self.doff.resize_default(ni);
+        fill(&mut self.pslot, ni, NONE);
+        self.plo.truncate(0);
+        self.plo.resize_default(ni);
+        self.phi.truncate(0);
+        self.phi.resize_default(ni);
         fill(&mut self.rslot, ni, NONE);
         fill(&mut self.mdslot, ni, NONE);
         self.mdoff.truncate(0);
@@ -509,10 +542,19 @@ extend Promoter {
             }
         }
         self.accs.truncate(0);
+        self.poisons.truncate(0);
         self.copies.truncate(0);
         self.cargs.truncate(0);
         self.cblk.truncate(0);
         fill(&mut self.cfirst, ni, NONE);
+        fill(&mut self.cargs_cnt, ns, 0);
+        fill(&mut self.rret_slot, ni, NONE);
+        self.rret_calls.truncate(0);
+        fill(&mut self.rret_cnt, ns, 0);
+        fill(&mut self.rret_useful, ns, false);
+        fill(&mut self.sloads, ns, 0);
+        fill(&mut self.scanon, ns, 0);
+        fill(&mut self.partial, ns, false);
         fill(&mut self.sread, ns, false);
         // The derived addresses: a base dominates its uses, so the blocks in array order may see a use
         // first; two passes settle a chain whose links come in that order, which the second checks.
@@ -540,6 +582,52 @@ extend Promoter {
                     if self.dslot[a] != NONE && ix >= 0 {
                         self.dslot[i] = self.dslot[a];
                         self.doff[i] = self.doff[a] + (t.c as i32) as i64 + ix * scale_of(t) as i64;
+                    } else if self.dslot[i] == NONE && (self.dslot[a] != NONE || self.pslot[a] != NONE) {
+                        // A dynamic-index `ptradd` with a provably non-negative index stays within `[lo..hi)` of
+                        // the slot, poisoning only that byte range so disjoint clean fields still promote.
+                        let s = if self.dslot[a] != NONE {
+                            self.dslot[a]
+                        } else {
+                            self.pslot[a]
+                        };
+                        let slot_sz = b.slots[s as usize].size as i64;
+                        let base_lo = if self.dslot[a] != NONE {
+                            self.doff[a]
+                        } else {
+                            self.plo[a]
+                        };
+                        let base_hi = if self.dslot[a] != NONE {
+                            self.doff[a]
+                        } else {
+                            self.phi[a]
+                        };
+                        let off_d = (t.c as i32) as i64;
+                        let lo = base_lo + off_d;
+                        if lo >= 0 && lo < slot_sz {
+                            if t.b == VNONE {
+                                self.pslot[i] = s;
+                                self.plo[i] = lo;
+                                let bh = base_hi + off_d;
+                                self.phi[i] = if bh < slot_sz {
+                                    bh
+                                } else {
+                                    slot_sz
+                                };
+                            } else if (t.aux & PTR_INBOUNDS) != 0 && blk[i] != NONE {
+                                let (nn, ub) = nonneg_bound(b, idom, pred_at, preds, blk[i], t.b);
+                                if nn {
+                                    self.pslot[i] = s;
+                                    self.plo[i] = lo;
+                                    let sc = scale_of(t) as i64;
+                                    let bh = base_hi + off_d;
+                                    if ub > 0 && sc > 0 && bh <= slot_sz && ub - 1 <= (slot_sz - bh) / sc {
+                                        self.phi[i] = bh + (ub - 1) * sc;
+                                    } else {
+                                        self.phi[i] = slot_sz;
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -559,7 +647,12 @@ extend Promoter {
             let t = b.insts[i as usize];
             let v = b.pool[(t.c + self.cargs[x] as u32) as usize];
             let sl = self.slot_of(v);
-            if self.cand[sl as usize] && !self.sread[sl as usize] && !self.stored_before(b, i, self.cblk[x], v) {
+            if self.cand[sl as usize] && !self.sread[sl as usize] && (self.rret_cnt[sl as usize] != 0 || b.insts[v as usize].op != O_SLOTADDR || self.doff[v as usize] != 0 || !self.stored_before(
+                b,
+                i,
+                self.cblk[x],
+                v,
+            )) {
                 self.sread[sl as usize] = true;
             }
         }
@@ -570,6 +663,65 @@ extend Promoter {
                 self.cand[sl as usize] = false;
             }
         }
+        // Termination guard for aggregate-return (`rret`) slots: a slot whose only use is a single `rret`
+        // call at `O_SLOTADDR` (offset 0) immediately followed by canonical whole-chunk loads is already in
+        // optimal relay form.
+        for x in 0..self.rret_calls.len() {
+            let ci = self.rret_calls[x];
+            let t = b.insts[ci as usize];
+            let np = b.pool[t.b as usize];
+            let rv = b.pool[(t.c + np) as usize];
+            let sl = self.rret_slot[ci as usize] as usize;
+            if !self.cand[sl] || self.rret_useful[sl] {
+                continue;
+            }
+            if self.rret_cnt[sl] != 1 || self.cargs_cnt[sl] != 0 || b.insts[rv as usize].op != O_SLOTADDR || self.doff[rv as usize] != 0 {
+                self.rret_useful[sl] = true;
+                continue;
+            }
+            let n = Promoter::ret_size(b, t);
+            let nc = (n + 7) / 8;
+            let mut k: i64 = 0;
+            let mut mask: u32 = 0;
+            while k < nc && ci + 1 + k as u32 < ni as u32 {
+                let u = b.insts[(ci + 1 + k as u32) as usize];
+                if u.op != O_LOAD || u.a != rv || (u.aux & MEM_VOLATILE) != 0 {
+                    break;
+                }
+                let off = (u.c as i32) as i64;
+                let ch = off / 8;
+                if off < 0 || off % 8 != 0 || ch >= nc || (mask >> ch as u32 & 1) != 0 {
+                    break;
+                }
+                if size_of(u.ty, self.ptr) != (n - off).min(8) {
+                    break;
+                }
+                mask |= 1u32 << ch as u32;
+                k += 1;
+            }
+            self.scanon[sl] += k as u32;
+        }
+        for x in 0..self.rret_calls.len() {
+            let sl = self.rret_slot[self.rret_calls[x] as usize] as usize;
+            if self.cand[sl] && !self.rret_useful[sl] && self.sloads[sl] == self.scanon[sl] {
+                self.cand[sl] = false;
+            }
+        }
+        // Keep `sret` slots that are copied out via `O_MEMCPY` to a non-candidate external pointer so
+        // `Opt::result_slots` / `Opt::results_in_place` can elide the slot directly into the destination.
+        for x in 0..self.rret_calls.len() {
+            let sl = self.rret_slot[self.rret_calls[x] as usize];
+            if !self.cand[sl as usize] {
+                continue;
+            }
+            for c in 0..self.copies.len() {
+                let cp = self.copies[c];
+                if cp.sslot == sl && cp.dslot == NONE {
+                    self.cand[sl as usize] = false;
+                    break;
+                }
+            }
+        }
         for s in 0..ns {
             if self.cand[s] {
                 return true;
@@ -578,10 +730,49 @@ extend Promoter {
         return false;
     }
 
+    // Whether call `t` of `b` returns an aggregate (`<= 32 B`, integer/pointer/float leaves, chunk sizes in
+    // {1, 2, 4, 8}) directly into a candidate slot via `sret` (`b.pool[t.c + np]`).
+    const fn ret_by_value(self: &Self, b: &Body, t: Inst) bool {
+        let rt = b.pool[t.b as usize + 2];
+        if (rt & AGG) == 0 {
+            return false;
+        }
+        let np = b.pool[t.b as usize];
+        if t.aux as u32 <= np {
+            return false;
+        }
+        let rv = b.pool[(t.c + np) as usize];
+        let sl = self.slot_of(rv);
+        if sl == NONE {
+            return false;
+        }
+        let lay = (rt & ~AGG) as usize;
+        let size = b.pool[lay];
+        let off = self.doff[rv as usize];
+        if size == 0 || size > 32 || off < 0 || off + size as i64 > b.slots[sl as usize].size as i64 {
+            return false;
+        }
+        let rem = size - 8 * ((size - 1) / 8);
+        if rem != 1 && rem != 2 && rem != 4 && rem != 8 {
+            return false;
+        }
+        for l in 0..b.pool[lay + 2] as usize {
+            let ty = b.pool[lay + 4 + 2 * l] as u8;
+            if ty != T_PTR && !is_int(ty) && !is_float(ty) || ty == T_I128 && b.pool[lay + 3 + 2 * l] % 8 != 0 {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    const fn ret_size(b: &Body, t: Inst) i64 {
+        return b.pool[(b.pool[t.b as usize + 2] & ~AGG) as usize];
+    }
+
     // Whether argument `q` of call `t` of `b` is a slot's address the call takes by value, as an aggregate
-    // the backend passes in integer registers (`argreg`), its 8-byte chunks of 4 or 8 bytes each, every
-    // leaf an integer of at most 8 bytes, an i128 at a chunk's start or a pointer, inside the slot: the
-    // callee's is a copy, and the call reads each chunk as an integer.
+    // the backend passes in registers (`argreg`, up to 32 B), its 8-byte chunks of 1, 2, 4 or 8 bytes each,
+    // every leaf an integer of at most 8 bytes, an i128 at a chunk's start, a pointer or a float, inside the
+    // slot: the callee's is a copy, and the call reads each chunk.
     const fn by_value(self: &Self, b: &Body, t: Inst, q: u32) bool {
         let v = b.pool[(t.c + q) as usize];
         let sl = self.slot_of(v);
@@ -592,12 +783,17 @@ extend Promoter {
         let lay = (pt & ~AGG) as usize;
         let size = b.pool[lay];
         let off = self.doff[v as usize];
-        if size == 0 || size > self.argreg || (size & 3) != 0 || off < 0 || off + size as i64 > b.slots[sl as usize].size as i64 {
+        let lim = self.argreg.min(32);
+        if size == 0 || size > lim || off < 0 || off + size as i64 > b.slots[sl as usize].size as i64 {
+            return false;
+        }
+        let rem = size - 8 * ((size - 1) / 8);
+        if rem != 1 && rem != 2 && rem != 4 && rem != 8 {
             return false;
         }
         for l in 0..b.pool[lay + 2] as usize {
             let ty = b.pool[lay + 4 + 2 * l] as u8;
-            if ty != T_PTR && !is_int(ty) || ty == T_I128 && b.pool[lay + 3 + 2 * l] % 8 != 0 {
+            if ty != T_PTR && !is_int(ty) && !is_float(ty) || ty == T_I128 && b.pool[lay + 3 + 2 * l] % 8 != 0 {
                 return false;
             }
         }
@@ -654,7 +850,7 @@ extend Promoter {
         return need != 0 && seen == (1u32 << need) - 1;
     }
 
-    // The slot address value `v` points into (NONE: none).
+    // The slot address value `v` points into at a constant offset (NONE: none).
     const fn slot_of(self: &Self, v: Value) u32 {
         if v == VNONE || (v & (VPARAM | VFLAG)) != 0 {
             return NONE;
@@ -662,80 +858,261 @@ extend Promoter {
         return self.dslot[v as usize];
     }
 
+    // The slot a tracked dynamic-offset pointer `v` points into (NONE: none).
+    const fn pslot_of(self: &Self, v: Value) u32 {
+        if v == VNONE || (v & (VPARAM | VFLAG)) != 0 {
+            return NONE;
+        }
+        return self.pslot[v as usize];
+    }
+
     const fn reject(self: &mut Self, v: Value) {
         let s = self.slot_of(v);
         if s != NONE {
             self.cand[s as usize] = false;
         }
+        let ps = self.pslot_of(v);
+        if ps != NONE {
+            self.cand[ps as usize] = false;
+        }
+    }
+
+    // Poison byte range `[off .. off + size)` of slot `s` so partial SROA keeps that range in memory
+    // while still promoting disjoint clean fields.
+    fn add_poison(self: &mut Self, b: &Body, s: u32, off: i64, size: i64) {
+        let ssz = b.slots[s as usize].size as i64;
+        if off < 0 || size <= 0 || off >= ssz {
+            self.cand[s as usize] = false;
+            return;
+        }
+        let n = if off + size > ssz {
+            ssz - off
+        } else {
+            size
+        };
+        let ac = Acc { slot: s, off: off, size: n, ty: T_NONE, kind: W_POISON };
+        self.accs.push(ac);
+        self.poisons.push(ac);
+    }
+
+    // Whether any W_POISON range on slot `s` overlaps `[off .. off + n)`.
+    const fn poison_overlaps(self: &Self, s: u32, off: i64, n: i64) bool {
+        for p in 0..self.poisons.len() {
+            let ac = self.poisons[p];
+            if ac.slot == s && ac.off < off + n && off < ac.off + ac.size {
+                return true;
+            }
+        }
+        return false;
     }
 
     // Record the accesses of instruction `i`, of the block that starts at instruction `first`, and reject
     // the slots it lets escape (an unreached block's access too).
     fn check_uses(self: &mut Self, b: &Body, i: u32, t: Inst, first: u32, reached: bool, ops_at: []u32, ops: []Value) {
         let op = t.op;
-        if op == O_LOAD && (t.aux & MEM_VOLATILE) == 0 && self.slot_of(t.a) != NONE {
+        if op == O_LOAD && (self.slot_of(t.a) != NONE || self.pslot_of(t.a) != NONE) {
             let s = self.slot_of(t.a);
-            self.sread[s as usize] = true;
-            self.cand[s as usize] = self.cand[s as usize] && reached;
-            self.accs.push(
-                Acc {
-                    slot: s,
-                    off: self.doff[t.a as usize] + (t.c as i32) as i64,
-                    size: 0,
-                    ty: t.ty,
-                    kind: wide_kind(t.ty) | lanes_kind(t.ty),
-                },
-            );
+            if s != NONE {
+                self.sread[s as usize] = true;
+                self.cand[s as usize] = self.cand[s as usize] && reached;
+                if (t.aux & MEM_VOLATILE) != 0 {
+                    self.rret_useful[s as usize] = true;
+                    let off = self.doff[t.a as usize] + (t.c as i32) as i64;
+                    self.add_poison(b, s, off, size_of(t.ty, self.ptr));
+                    return;
+                }
+                self.sloads[s as usize] += 1;
+                self.accs.push(
+                    Acc {
+                        slot: s,
+                        off: self.doff[t.a as usize] + (t.c as i32) as i64,
+                        size: 0,
+                        ty: t.ty,
+                        kind: wide_kind(t.ty) | lanes_kind(t.ty),
+                    },
+                );
+                return;
+            }
+            let ps = self.pslot_of(t.a);
+            self.sread[ps as usize] = true;
+            self.rret_useful[ps as usize] = true;
+            self.cand[ps as usize] = self.cand[ps as usize] && reached;
+            let d = (t.c as i32) as i64;
+            let lo = self.plo[t.a as usize] + d;
+            let hi = self.phi[t.a as usize] + d + size_of(t.ty, self.ptr);
+            self.add_poison(b, ps, lo, hi - lo);
             return;
         }
-        if op == O_STORE && (t.aux & MEM_VOLATILE) == 0 && self.slot_of(t.a) != NONE {
-            let s = self.slot_of(t.a);
-            self.cand[s as usize] = self.cand[s as usize] && reached;
+        if op == O_STORE && (self.slot_of(t.a) != NONE || self.pslot_of(t.a) != NONE) {
             self.reject(t.b);
             let ty = b.type_of(t.b);
-            self.accs.push(
-                Acc {
-                    slot: s,
-                    off: self.doff[t.a as usize] + (t.c as i32) as i64,
-                    size: 0,
-                    ty: ty,
-                    kind: if wide_kind(ty) == 0 {
-                        0
-                    } else if int_bits(b, t.b).is_some() {
-                        W_CSTORE
-                    } else {
-                        W_VSTORE
+            let s = self.slot_of(t.a);
+            if s != NONE {
+                self.cand[s as usize] = self.cand[s as usize] && reached;
+                self.rret_useful[s as usize] = true;
+                if (t.aux & MEM_VOLATILE) != 0 {
+                    let off = self.doff[t.a as usize] + (t.c as i32) as i64;
+                    self.add_poison(b, s, off, size_of(ty, self.ptr));
+                    return;
+                }
+                self.accs.push(
+                    Acc {
+                        slot: s,
+                        off: self.doff[t.a as usize] + (t.c as i32) as i64,
+                        size: 0,
+                        ty: ty,
+                        kind: if wide_kind(ty) == 0 {
+                            0
+                        } else if int_bits(b, t.b).is_some() {
+                            W_CSTORE
+                        } else {
+                            W_VSTORE
+                        },
                     },
-                },
-            );
+                );
+                return;
+            }
+            let ps = self.pslot_of(t.a);
+            self.rret_useful[ps as usize] = true;
+            self.cand[ps as usize] = self.cand[ps as usize] && reached;
+            let d = (t.c as i32) as i64;
+            let lo = self.plo[t.a as usize] + d;
+            let hi = self.phi[t.a as usize] + d + size_of(ty, self.ptr);
+            self.add_poison(b, ps, lo, hi - lo);
             return;
         }
-        if op == O_PTRADD && (t.b == VNONE || self.dslot[i as usize] != NONE) {
+        // Atomic memory operations only touch their field's byte range: poison that range rather than
+        // rejecting disjoint clean fields of the same slot.
+        if (op == O_ALOAD || op == O_ASTORE || op == O_ARMW || op == O_ACAS) && (self.slot_of(t.a) != NONE || self.pslot_of(
+            t.a,
+        ) != NONE) {
+            if op != O_ALOAD {
+                self.reject(t.b);
+            }
+            if op == O_ACAS {
+                self.reject(t.c);
+            }
+            let vty = if op == O_ALOAD {
+                t.ty
+            } else {
+                b.type_of(t.b)
+            };
+            let sz = size_of(vty, self.ptr);
+            let d = if op == O_ACAS {
+                0i64
+            } else {
+                (t.c as i32) as i64
+            };
+            let s = self.slot_of(t.a);
+            if s != NONE {
+                self.sread[s as usize] = true;
+                self.rret_useful[s as usize] = true;
+                self.cand[s as usize] = self.cand[s as usize] && reached;
+                self.add_poison(b, s, self.doff[t.a as usize] + d, sz);
+            } else {
+                let ps = self.pslot_of(t.a);
+                self.sread[ps as usize] = true;
+                self.rret_useful[ps as usize] = true;
+                self.cand[ps as usize] = self.cand[ps as usize] && reached;
+                let lo = self.plo[t.a as usize] + d;
+                let hi = self.phi[t.a as usize] + d + sz;
+                self.add_poison(b, ps, lo, hi - lo);
+            }
+            return;
+        }
+        if op == O_PTRADD && (self.dslot[i as usize] != NONE || self.pslot[i as usize] != NONE || self.slot_of(t.a) == NONE && self.pslot_of(
+            t.a,
+        ) == NONE) {
             return; // a derived address, or none
         }
-        if (op == O_MEMCPY || op == O_MEMSET) && (self.slot_of(t.a) != NONE || op == O_MEMCPY && self.slot_of(t.b) != NONE) {
+        if (op == O_MEMCPY || op == O_MEMSET) && (self.slot_of(t.a) != NONE || self.pslot_of(t.a) != NONE || op == O_MEMCPY && (self.slot_of(
+            t.b,
+        ) != NONE || self.pslot_of(t.b) != NONE)) {
             let n = const_int(b, t.c);
             let d = self.slot_of(t.a);
+            let pd = self.pslot_of(t.a);
             let sv = if op == O_MEMCPY {
                 self.slot_of(t.b)
             } else {
                 NONE
             };
+            let ps = if op == O_MEMCPY {
+                self.pslot_of(t.b)
+            } else {
+                NONE
+            };
             let byte = if op == O_MEMSET {
-                const_int(b, t.b)
+                if let Some(xb) = int_bits(b, t.b) {
+                    (xb & 0xFF) as i64
+                } else {
+                    -1i64
+                }
             } else {
                 0i64
             };
-            if n <= 0 || n > 4096 || !reached || d != NONE && d == sv || op == O_MEMSET && byte < 0 {
-                self.reject(t.a);
+            if op == O_MEMSET {
                 self.reject(t.b);
+            }
+            self.reject(t.c);
+            if n <= 0 || n > 4096 || !reached || d != NONE && d == sv || op == O_MEMSET && byte < 0 || pd != NONE || ps != NONE {
+                if !reached {
+                    self.reject(t.a);
+                    if op == O_MEMCPY {
+                        self.reject(t.b);
+                    }
+                    return;
+                }
+                if d != NONE {
+                    self.sread[d as usize] = true;
+                    self.rret_useful[d as usize] = true;
+                    let off = self.doff[t.a as usize];
+                    let sz = if n > 0 {
+                        n
+                    } else {
+                        b.slots[d as usize].size as i64 - off
+                    };
+                    self.add_poison(b, d, off, sz);
+                } else if pd != NONE {
+                    self.sread[pd as usize] = true;
+                    self.rret_useful[pd as usize] = true;
+                    let lo = self.plo[t.a as usize];
+                    let hi = if n > 0 {
+                        self.phi[t.a as usize] + n
+                    } else {
+                        b.slots[pd as usize].size as i64
+                    };
+                    self.add_poison(b, pd, lo, hi - lo);
+                }
+                if sv != NONE {
+                    self.sread[sv as usize] = true;
+                    self.rret_useful[sv as usize] = true;
+                    let off = self.doff[t.b as usize];
+                    let sz = if n > 0 {
+                        n
+                    } else {
+                        b.slots[sv as usize].size as i64 - off
+                    };
+                    self.add_poison(b, sv, off, sz);
+                } else if ps != NONE {
+                    self.sread[ps as usize] = true;
+                    self.rret_useful[ps as usize] = true;
+                    let lo = self.plo[t.b as usize];
+                    let hi = if n > 0 {
+                        self.phi[t.b as usize] + n
+                    } else {
+                        b.slots[ps as usize].size as i64
+                    };
+                    self.add_poison(b, ps, lo, hi - lo);
+                }
                 return;
             }
             if d != NONE {
                 self.sread[d as usize] = true;
+                self.rret_useful[d as usize] = true;
             }
             if sv != NONE {
                 self.sread[sv as usize] = true;
+                self.rret_useful[sv as usize] = true;
             }
             self.copies.push(
                 Copy {
@@ -758,26 +1135,39 @@ extend Promoter {
             );
             return;
         }
-        // A call that takes a slot by value reads its chunks as integers, which may span its fields
-        // (`by_value`); its other operands escape.
-        if (op == O_CALL || op == O_CALLIND) && self.argreg != 0 {
+        // A call that takes a slot by value (`by_value`) or returns an aggregate into a slot (`ret_by_value`).
+        if op == O_CALL || op == O_CALLIND {
             let np = b.pool[t.b as usize].min(t.aux);
             let mut any = false;
-            for q in 0..np {
-                any = any || self.by_value(b, t, q);
+            if self.argreg != 0 {
+                for q in 0..np {
+                    any = any || self.by_value(b, t, q);
+                }
             }
-            if any {
+            let rret = self.ret_by_value(b, t);
+            if any || rret {
                 if op == O_CALLIND {
                     self.reject(t.a);
                 }
+                let rnp = b.pool[t.b as usize];
                 for q in 0..t.aux as u32 {
                     let v = b.pool[(t.c + q) as usize];
-                    if q >= np || !self.by_value(b, t, q) {
+                    if rret && q == rnp {
+                        let s = self.slot_of(v);
+                        self.cand[s as usize] = self.cand[s as usize] && reached;
+                        self.rret_slot[i as usize] = s;
+                        self.rret_calls.push(i);
+                        self.rret_cnt[s as usize] += 1;
+                        continue;
+                    }
+                    if self.argreg == 0 || q >= np || !self.by_value(b, t, q) {
                         self.reject(v);
                         continue;
                     }
                     let s = self.slot_of(v);
                     self.cand[s as usize] = self.cand[s as usize] && reached;
+                    self.rret_useful[s as usize] = true;
+                    self.cargs_cnt[s as usize] += 1;
                     let n = Promoter::arg_size(b, t, q);
                     for c in 0..(n + 7) / 8 {
                         self.accs.push(
@@ -814,16 +1204,17 @@ extend Promoter {
     fn fields(self: &mut Self, b: &Body) bool {
         let ns = b.slots.len();
         if self.copies.len() == 0 {
-            self.build_fields(b, false);
+            self.build_fields(b, self.rret_calls.len() != 0);
         } else {
-            // Two rounds of sharing, on the accesses alone; then the gaps.
-            for _round in 0..2 {
+            // Multi-hop sharing across chained aggregate copies, on the accesses alone; then the gaps.
+            let max_rounds = ns.min(16);
+            for _round in 0..max_rounds {
                 self.build_fields(b, false);
-                // A copy between two candidates gives each side the other's fields.
+                // A copy between two non-partial candidates gives each side the other's fields.
                 let n0 = self.accs.len();
                 for c in 0..self.copies.len() {
                     let cp = self.copies[c];
-                    if cp.dslot == NONE || cp.sslot == NONE || !self.cand[cp.dslot as usize] || !self.cand[cp.sslot as usize] {
+                    if cp.dslot == NONE || cp.sslot == NONE || !self.cand[cp.dslot as usize] || !self.cand[cp.sslot as usize] || self.partial[cp.dslot as usize] || self.partial[cp.sslot as usize] {
                         continue;
                     }
                     self.share(cp.sslot, cp.soff, cp.dslot, cp.doff, cp.size);
@@ -853,53 +1244,10 @@ extend Promoter {
                 }
             }
             self.build_fields(b, true);
-            // A field a copy or a fill covers in part keeps its slot in memory: the copy writes or reads some
-            // of its bytes only. Each round drops a slot or ends.
-            for _ in 0..ns + 1 {
-                let mut dropped = false;
-                for c in 0..self.copies.len() {
-                    let cp = self.copies[c];
-                    for side in 0..2 {
-                        let (cs, co) = if side == 0 {
-                            (cp.dslot, cp.doff)
-                        } else {
-                            (cp.sslot, cp.soff)
-                        };
-                        if cs == NONE || !self.cand[cs as usize] {
-                            continue;
-                        }
-                        for f in self.fat[cs as usize]..self.fat[cs as usize + 1] {
-                            let fl = self.flds[f as usize];
-                            let overlaps = fl.off < co + cp.size && co < fl.off + size_of(fl.ty, self.ptr);
-                            if overlaps && !in_range(fl, co, cp.size, self.ptr) {
-                                self.cand[cs as usize] = false;
-                                dropped = true;
-                            }
-                        }
-                    }
-                }
-                if !dropped {
-                    break;
-                }
-                self.build_fields(b, true);
-            }
-            // The two sides of a copy between candidates must have the same fields.
-            for c in 0..self.copies.len() {
-                let cp = self.copies[c];
-                if cp.dslot == NONE || cp.sslot == NONE || !self.cand[cp.dslot as usize] || !self.cand[cp.sslot as usize] {
-                    continue;
-                }
-                if !self.same_fields(cp.dslot, cp.doff, cp.sslot, cp.soff, cp.size) {
-                    self.cand[cp.dslot as usize] = false;
-                    self.cand[cp.sslot as usize] = false;
-                    self.build_fields(b, true);
-                }
-            }
         }
-        // The field of each load and store, or whether it spans fields (`spanned`); a slot with a spanning
-        // access `spannable` refuses stays in memory, and the fields are built again. Each round drops a
-        // slot or ends.
-        for _ in 0..ns + 1 {
+        // Validate copies, loads/stores, `by_value` args, and `rret` calls together to a fixpoint:
+        // poisoning a range or dropping a slot can turn a slot partial and require re-checking copies.
+        for _ in 0..ns * 4 + 4 {
             fill(&mut self.fid, b.insts.len(), NONE);
             fill(&mut self.lane, b.insts.len(), NONE);
             fill(&mut self.spanned, b.insts.len(), false);
@@ -912,6 +1260,56 @@ extend Promoter {
                 return false;
             }
             let mut dropped = false;
+            // A field a copy or a fill covers in part (or a copy reading a partial slot's promoted bytes,
+            // or writing a partial slot's promoted bytes from a promoted source) poisons only the copy's
+            // byte range so disjoint clean fields can still promote via partial SROA.
+            for c in 0..self.copies.len() {
+                let cp = self.copies[c];
+                let op = b.insts[cp.inst as usize].op;
+                for side in 0..2 {
+                    let (cs, co) = if side == 0 {
+                        (cp.dslot, cp.doff)
+                    } else {
+                        (cp.sslot, cp.soff)
+                    };
+                    if cs == NONE || !self.cand[cs as usize] {
+                        continue;
+                    }
+                    let mut bad = false;
+                    for f in self.fat[cs as usize]..self.fat[cs as usize + 1] {
+                        let fl = self.flds[f as usize];
+                        let overlaps = fl.off < co + cp.size && co < fl.off + size_of(fl.ty, self.ptr);
+                        if !overlaps {
+                            continue;
+                        }
+                        let partial_dst_ok = self.partial[cs as usize] && side == 0 && (op == O_MEMSET || cp.sslot == NONE || !self.cand[cp.sslot as usize]);
+                        if !in_range(fl, co, cp.size, self.ptr) || self.partial[cs as usize] && !partial_dst_ok {
+                            bad = true;
+                            break;
+                        }
+                    }
+                    if bad {
+                        self.add_poison(b, cs, co, cp.size);
+                        dropped = true;
+                    }
+                }
+            }
+            // The two sides of a copy between non-partial candidates must have the same fields.
+            for c in 0..self.copies.len() {
+                let cp = self.copies[c];
+                if cp.dslot == NONE || cp.sslot == NONE || !self.cand[cp.dslot as usize] || !self.cand[cp.sslot as usize] || self.partial[cp.dslot as usize] || self.partial[cp.sslot as usize] {
+                    continue;
+                }
+                if !self.same_fields(cp.dslot, cp.doff, cp.sslot, cp.soff, cp.size) {
+                    self.cand[cp.dslot as usize] = false;
+                    self.cand[cp.sslot as usize] = false;
+                    dropped = true;
+                }
+            }
+            if dropped {
+                self.build_fields(b, true);
+                continue;
+            }
             for i in 0..b.insts.len() {
                 let t = b.insts[i];
                 if (t.op == O_LOAD || t.op == O_STORE) && (t.aux & MEM_VOLATILE) == 0 && self.slot_of(t.a) != NONE {
@@ -923,6 +1321,10 @@ extend Promoter {
                             b.type_of(t.b)
                         };
                         let off = self.doff[t.a as usize] + (t.c as i32) as i64;
+                        let sz = size_of(ty, self.ptr);
+                        if self.partial[s as usize] && !self.overlaps_any_field(s, off, sz) {
+                            continue;
+                        }
                         self.fid[i] = self.field_at(s, off, ty);
                         if self.fid[i] == NONE {
                             let (f, k) = self.lane_at(s, off, ty);
@@ -930,12 +1332,12 @@ extend Promoter {
                             self.lane[i] = k;
                         }
                         if self.fid[i] == NONE {
-                            let pf = if t.op == O_LOAD && wide_kind(ty) != 0 {
-                                self.part_at(s, off, size_of(ty, self.ptr))
+                            let pf = if wide_kind(ty) != 0 {
+                                self.part_at(s, off, sz)
                             } else {
                                 NONE
                             };
-                            if t.op == O_LOAD && wide_kind(ty) != 0 && self.spannable(s, off, size_of(ty, self.ptr)) || t.op == O_LOAD && self.lanes_held(
+                            if t.op == O_LOAD && wide_kind(ty) != 0 && self.spannable_load(s, off, sz) || t.op == O_LOAD && self.lanes_held(
                                 s,
                                 off,
                                 ty,
@@ -947,15 +1349,18 @@ extend Promoter {
                             } else if t.op == O_STORE && wide_kind(ty) != 0 && int_bits(b, t.b).is_some() && self.spannable(
                                 s,
                                 off,
-                                size_of(ty, self.ptr),
-                            ) && self.gaps_zero(s, off, size_of(ty, self.ptr), int_bits(b, t.b).unwrap()) {
+                                sz,
+                            ) && self.gaps_zero(s, off, sz, int_bits(b, t.b).unwrap()) {
                                 self.spanned[i] = true;
-                            } else if t.op == O_STORE && wide_kind(ty) != 0 && self.spannable(
+                            } else if t.op == O_STORE && wide_kind(ty) != 0 && self.spannable(s, off, sz) && !self.gaps_read(
                                 s,
                                 off,
-                                size_of(ty, self.ptr),
-                            ) && !self.gaps_read(s, off, size_of(ty, self.ptr)) {
+                                sz,
+                            ) {
                                 self.spanned[i] = true;
+                            } else if self.fat[s as usize + 1] - self.fat[s as usize] > 1 {
+                                self.add_poison(b, s, off, sz);
+                                dropped = true;
                             } else {
                                 self.cand[s as usize] = false;
                                 dropped = true;
@@ -964,23 +1369,66 @@ extend Promoter {
                     }
                 }
             }
-            // A call's chunk is a field, or spans the fields in it.
+            // A call's chunk is a field, or spans the fields in it (for partial slots, only clean ranges promote).
             for x in 0..self.cargs.len() {
                 let t = b.insts[(self.cargs[x] >> 32) as usize];
                 let q = self.cargs[x] as u32;
                 let v = b.pool[(t.c + q) as usize];
                 let s = self.slot_of(v);
+                if !self.cand[s as usize] {
+                    continue;
+                }
                 let n = Promoter::arg_size(b, t, q);
+                let doff = self.doff[v as usize];
+                if self.partial[s as usize] && (self.poison_overlaps(s, doff, n) || !self.covered_by_fields(s, doff, n)) {
+                    if self.overlaps_any_field(s, doff, n) {
+                        self.add_poison(b, s, doff, n);
+                        dropped = true;
+                    }
+                    continue;
+                }
                 for c in 0..(n + 7) / 8 {
-                    let off = self.doff[v as usize] + 8 * c;
+                    let off = doff + 8 * c;
                     let cn = (n - 8 * c).min(8);
-                    if self.cand[s as usize] && self.field_at(s, off, int_type(cn as u32)) == NONE && !self.spannable(
+                    if self.cand[s as usize] && self.field_at(s, off, int_type(cn as u32)) == NONE && !self.spannable_load(
                         s,
                         off,
                         cn,
                     ) {
                         self.cand[s as usize] = false;
                         dropped = true;
+                    }
+                }
+            }
+            // Every promoted field overlapping an aggregate return (`rret`) must lie cleanly inside one 8-byte chunk of it.
+            for x in 0..self.rret_calls.len() {
+                let ci = self.rret_calls[x];
+                let s = self.rret_slot[ci as usize];
+                if !self.cand[s as usize] {
+                    continue;
+                }
+                let t = b.insts[ci as usize];
+                let rv = b.pool[(t.c + b.pool[t.b as usize]) as usize];
+                let doff = self.doff[rv as usize];
+                let n = Promoter::ret_size(b, t);
+                if self.partial[s as usize] && (self.poison_overlaps(s, doff, n) || !self.covered_by_fields(s, doff, n)) {
+                    if self.overlaps_any_field(s, doff, n) {
+                        self.add_poison(b, s, doff, n);
+                        dropped = true;
+                    }
+                    continue;
+                }
+                for f in self.fat[s as usize]..self.fat[s as usize + 1] {
+                    let fl = self.flds[f as usize];
+                    let fb = size_of(fl.ty, self.ptr);
+                    if fl.off >= doff + n || doff >= fl.off + fb {
+                        continue;
+                    }
+                    let rel = fl.off - doff;
+                    if rel < 0 || rel + fb > n || rel / 8 != (rel + fb - 1) / 8 || is_vec(fl.ty) {
+                        self.cand[s as usize] = false;
+                        dropped = true;
+                        break;
                     }
                 }
             }
@@ -1049,17 +1497,17 @@ extend Promoter {
         self.mark.extend_copy(&self.fat);
         self.tmp.truncate(0);
         for _ in 0..self.accs.len() {
-            self.tmp.push(Fld { off: 0, ty: T_NONE, w: 0 });
+            self.tmp.push(Fld { off: 0, sz: 0, ty: T_NONE, w: 0 });
         }
         // Each slot's distinct accesses: one equal to another adds no field. The scan for an equal one stops
         // past ACCS_MAX of them, where the slot stays in memory anyway.
         for a in 0..self.accs.len() {
             let ac = self.accs[a];
             let sl = ac.slot as usize;
-            let f = Fld { off: ac.off, ty: ac.ty, w: ac.kind };
+            let f = Fld { off: ac.off, sz: ac.size as u32, ty: ac.ty, w: ac.kind };
             let lo = self.fat[sl] as usize;
             let mut q = lo;
-            while q < self.mark[sl] as usize && q - lo <= ACCS_MAX && !(self.tmp[q].off == f.off && self.tmp[q].ty == f.ty && self.tmp[q].w == f.w) {
+            while q < self.mark[sl] as usize && q - lo <= ACCS_MAX && !(self.tmp[q].off == f.off && self.tmp[q].sz == f.sz && self.tmp[q].ty == f.ty && self.tmp[q].w == f.w) {
                 q += 1;
             }
             if q == self.mark[sl] as usize || q - lo > ACCS_MAX {
@@ -1079,16 +1527,24 @@ extend Promoter {
                 if hi - lo > ACCS_MAX {
                     self.cand[s] = false;
                 } else {
+                    self.partial[s] = false;
                     sort_fields(&mut self.tmp, lo, hi);
-                    // Accesses that overlap otherwise span fields when they may (`spans`), else reject
-                    // the slot.
+                    // Accesses that overlap otherwise span fields when they may (`spans`), else partition
+                    // disjoint byte ranges and promote the clean partitions (partial SROA).
                     if !self.merge(lo, hi, start) {
                         self.flds.truncate(start);
-                        self.cand[s] = self.spans(lo, hi) && self.merge(lo, hi, start);
+                        if !(self.spans(lo, hi) && self.merge(lo, hi, start)) {
+                            self.flds.truncate(start);
+                            if self.merge_partial(s as u32, lo, hi, start) {
+                                self.partial[s] = true;
+                            } else {
+                                self.cand[s] = false;
+                            }
+                        }
                     }
                 }
-                if self.cand[s] && gaps {
-                    self.fill_gaps(s as u32, start);
+                if self.cand[s] && gaps && !self.partial[s] {
+                    self.fill_gaps(b, s as u32, start);
                 }
                 if !self.cand[s] || self.flds.len() - start > FIELDS_MAX as usize {
                     self.cand[s] = false;
@@ -1107,6 +1563,9 @@ extend Promoter {
         let mut own_lane = false;
         for j in lo..hi {
             let mut f = self.tmp[j];
+            if (f.w & W_POISON) != 0 {
+                return false;
+            }
             if (f.w & W_SPANS) != 0 {
                 continue;
             }
@@ -1135,7 +1594,7 @@ extend Promoter {
                 continue;
             }
             if n > start && self.flds[n - 1].off == f.off && retyped(f, self.flds[n - 1]) != T_NONE {
-                self.flds[n - 1] = Fld { off: f.off, ty: retyped(f, self.flds[n - 1]), w: 0 };
+                self.flds[n - 1] = Fld { off: f.off, sz: 0, ty: retyped(f, self.flds[n - 1]), w: 0 };
                 own_lane = true;
                 continue;
             }
@@ -1148,32 +1607,180 @@ extend Promoter {
         return true;
     }
 
+    // Partition sorted accesses `tmp[lo..hi]` of slot `s` into disjoint connected byte intervals and
+    // promote every non-poisoned clean interval into `flds`, leaving conflicting/volatile/dynamic
+    // intervals in memory (and recording unmerged intervals in `poisons`).
+    fn merge_partial(self: &mut Self, s: u32, lo: usize, hi: usize, start: usize) bool {
+        let mut j = lo;
+        while j < hi {
+            let c_lo = j;
+            let mut max_end = self.tmp[j].off + fld_size(self.tmp[j], self.ptr);
+            let mut poison = (self.tmp[j].w & W_POISON) != 0;
+            j += 1;
+            while j < hi && self.tmp[j].off < max_end {
+                let end = self.tmp[j].off + fld_size(self.tmp[j], self.ptr);
+                if end > max_end {
+                    max_end = end;
+                }
+                if (self.tmp[j].w & W_POISON) != 0 {
+                    poison = true;
+                }
+                j += 1;
+            }
+            if poison {
+                let off0 = self.tmp[c_lo].off;
+                if max_end > off0 {
+                    self.poisons.push(Acc { slot: s, off: off0, size: max_end - off0, ty: T_NONE, kind: W_POISON });
+                }
+                continue;
+            }
+            for q in c_lo..j {
+                self.tmp.index_mut(q).w &= ~W_SPANS;
+            }
+            let cur = self.flds.len();
+            if !self.merge(c_lo, j, cur) {
+                self.flds.truncate(cur);
+                if !(self.spans(c_lo, j) && self.merge(c_lo, j, cur)) {
+                    self.flds.truncate(cur);
+                    let off0 = self.tmp[c_lo].off;
+                    if max_end > off0 {
+                        self.poisons.push(Acc { slot: s, off: off0, size: max_end - off0, ty: T_NONE, kind: W_POISON });
+                    }
+                }
+            }
+        }
+        return self.flds.len() > start;
+    }
+
+    const fn overlaps_any_field(self: &Self, s: u32, off: i64, size: i64) bool {
+        for f in self.fat[s as usize]..self.fat[s as usize + 1] {
+            let fl = self.flds[f as usize];
+            if fl.off < off + size && off < fl.off + size_of(fl.ty, self.ptr) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    // Whether every byte of `[off .. off + n)` lies inside promoted fields of slot `s` (sorted, disjoint).
+    const fn covered_by_fields(self: &Self, s: u32, off: i64, n: i64) bool {
+        let mut p = off;
+        let end = off + n;
+        for f in self.fat[s as usize]..self.fat[s as usize + 1] {
+            let fl = self.flds[f as usize];
+            let fe = fl.off + size_of(fl.ty, self.ptr);
+            if fe <= p {
+                continue;
+            }
+            if fl.off > p {
+                return false;
+            }
+            p = fe;
+            if p >= end {
+                return true;
+            }
+        }
+        return p >= end;
+    }
+
+    // Whether every byte of store `tmp[j]` read by any `W_LOAD` in `tmp[lo..hi]` is covered by narrower
+    // stores strictly inside `tmp[j]` (so splitting `tmp[j]` into narrower fields leaves no read gap).
+    const fn store_covers_reads(self: &Self, lo: usize, hi: usize, j: usize) bool {
+        let a = self.tmp[j];
+        let ae = a.off + size_of(a.ty, self.ptr);
+        let cstore = (a.w & W_CSTORE) != 0;
+        for r in lo..hi {
+            let ld = self.tmp[r];
+            if (ld.w & W_LOAD) == 0 || (ld.w & W_POISON) != 0 {
+                continue;
+            }
+            let le = ld.off + size_of(ld.ty, self.ptr);
+            let b_lo = ast::pick(ld.off > a.off, ld.off, a.off);
+            let b_hi = if le < ae {
+                le
+            } else {
+                ae
+            };
+            for p in b_lo..b_hi {
+                let mut cov = false;
+                for q in lo..hi {
+                    if q == j {
+                        continue;
+                    }
+                    let c = self.tmp[q];
+                    if (c.w & W_POISON) != 0 || c.off >= ae {
+                        continue;
+                    }
+                    let ce = c.off + size_of(c.ty, self.ptr);
+                    let is_st = (c.w & (W_CSTORE | W_VSTORE)) != 0 || cstore && c.w == 0;
+                    if is_st && a.off <= c.off && ce <= ae && ce - c.off < ae - a.off && c.off <= p && p < ce {
+                        cov = true;
+                        break;
+                    }
+                }
+                if !cov {
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
+
     // Mark W_SPANS each load of `tmp[lo .. hi]` (one slot's, sorted) that may span fields (`Acc.kind`)
     // and overlaps another access that is not the same field (the same offset in a type that converts, or a
-    // lane of it), and each constant store that holds such an access whole. Whether any.
+    // lane of it), each wide store whose narrower stores cover every read byte, and each narrow store strictly
+    // inside a wider non-split scalar field (`part_at` read-modify-write). Whether any.
     const fn spans(self: &mut Self, lo: usize, hi: usize) bool {
         let mut any = false;
         for j in lo..hi {
             let a = self.tmp[j];
-            if a.w == 0 {
+            if a.w == 0 || (a.w & W_POISON) != 0 {
                 continue;
             }
             let ae = a.off + size_of(a.ty, self.ptr);
+            let is_st = (a.w & (W_CSTORE | W_VSTORE)) != 0;
             // The accesses are by offset: those from `ae` on overlap none of its bytes.
             for q in lo..hi {
                 let c = self.tmp[q];
+                if (c.w & W_POISON) != 0 {
+                    continue;
+                }
                 if c.off >= ae {
                     break;
                 }
+                let ce = c.off + size_of(c.ty, self.ptr);
                 let same = c.off == a.off && conv_op(c.ty, a.ty, self.ptr) != NO_CONV || is_lane(a, c) || is_lane(c, a);
-                // A store spans only accesses it holds whole, a narrower one keeping its field; another
-                // integer's, only integer stores (a load inside it reads part of its field instead).
-                let held = (a.w & (W_CSTORE | W_VSTORE)) == 0 || a.off <= c.off && c.off + size_of(c.ty, self.ptr) <= ae;
-                // A vector load spans only accesses across its edges: those inside it are its lanes or its
-                // retyped words (`merge`).
-                let crosses = !is_vec(a.ty) || c.off < a.off || c.off + size_of(c.ty, self.ptr) > ae;
+                if q == j || same || a.off >= ce {
+                    continue;
+                }
+                if !is_st {
+                    // Load: spans overlapping accesses (for vectors, only across its edges).
+                    let crosses = !is_vec(a.ty) || c.off < a.off || ce > ae;
+                    if crosses {
+                        self.tmp[j].w = a.w | W_SPANS;
+                        any = true;
+                        break;
+                    }
+                    continue;
+                }
+                // Wide store holding a narrower access: split only when narrower stores cover every read byte.
+                let held = a.off <= c.off && ce <= ae && ce - c.off < ae - a.off;
                 let kind_ok = (a.w & W_VSTORE) == 0 || (c.w & (W_CSTORE | W_VSTORE)) != 0;
-                if q != j && !same && held && crosses && kind_ok && a.off < c.off + size_of(c.ty, self.ptr) {
+                if held && kind_ok && self.store_covers_reads(lo, hi, j) {
+                    self.tmp[j].w = a.w | W_SPANS;
+                    any = true;
+                    break;
+                }
+                // Narrow store strictly inside a wider non-vector scalar store that does NOT split:
+                // mark the narrow store W_SPANS so `fields` binds it as a `part_at` read-modify-write.
+                let inside = c.off <= a.off && ae <= ce && ae - a.off < ce - c.off;
+                let wide_scalar = !is_vec(c.ty) && c.ty != T_I128 && conv_op(
+                    c.ty,
+                    int_type((ce - c.off) as u32),
+                    self.ptr,
+                ) != NO_CONV;
+                let c_st = (c.w & (W_CSTORE | W_VSTORE)) != 0;
+                if inside && wide_scalar && c_st && !self.store_covers_reads(lo, hi, q) {
                     self.tmp[j].w = a.w | W_SPANS;
                     any = true;
                     break;
@@ -1183,13 +1790,82 @@ extend Promoter {
         return any;
     }
 
-    // The bytes of slot `s`'s copies that no field (from `flds[start ..]`) covers: integer fields, each
-    // the widest of 8, 4, 2 or 1 bytes its offset is aligned to that fits.
-    fn fill_gaps(self: &mut Self, s: u32, start: usize) {
+    // Fill uncovered bytes in `[lo .. lo + n)` of slot `s` into `self.gap` with aligned integer fields;
+    // when `chunk8` is true (an `rret` aggregate return), keep every gap field inside one 8-byte chunk
+    // relative to `lo`. Returns false if `FIELDS_MAX` is exceeded.
+    fn fill_range(self: &mut Self, s: u32, lo: i64, n: i64, chunk8: bool) bool {
+        let mut p = lo;
+        while p < lo + n {
+            let mut covered: i64 = -1;
+            for f in 0..self.gap.len() {
+                let fl = self.gap[f];
+                if fl.off <= p && p < fl.off + size_of(fl.ty, self.ptr) {
+                    covered = fl.off + size_of(fl.ty, self.ptr);
+                }
+            }
+            if covered > p {
+                p = covered;
+                continue;
+            }
+            let mut ge = lo + n;
+            if chunk8 {
+                let ce = lo + ((p - lo) / 8 + 1) * 8;
+                if ce < ge {
+                    ge = ce;
+                }
+            }
+            for f in 0..self.gap.len() {
+                let fl = self.gap[f];
+                if fl.off > p && fl.off < ge {
+                    ge = fl.off;
+                }
+            }
+            let al_off = if chunk8 {
+                p - lo
+            } else {
+                p
+            };
+            let mut w: i64 = 8;
+            while w > 1 && (al_off % w != 0 || p + w > ge) {
+                w /= 2;
+            }
+            let ty = if w == 8 {
+                T_I64
+            } else if w == 4 {
+                T_I32
+            } else if w == 2 {
+                T_I16
+            } else {
+                T_I8
+            };
+            self.gap.push(Fld { off: p, sz: 0, ty: ty, w: 0 });
+            p += w;
+            if self.gap.len() > FIELDS_MAX as usize {
+                self.cand[s as usize] = false;
+                return false;
+            }
+        }
+        return true;
+    }
+
+    // The bytes of slot `s`'s aggregate returns and copies that no field (from `flds[start ..]`) covers:
+    // integer fields, each the widest of 8, 4, 2 or 1 bytes its offset is aligned to that fits.
+    fn fill_gaps(self: &mut Self, b: &Body, s: u32, start: usize) {
         let end = self.flds.len();
         self.gap.truncate(0);
         for f in start..end {
             self.gap.push(self.flds[f]);
+        }
+        for x in 0..self.rret_calls.len() {
+            let ci = self.rret_calls[x];
+            if self.rret_slot[ci as usize] != s {
+                continue;
+            }
+            let t = b.insts[ci as usize];
+            let rv = b.pool[(t.c + b.pool[t.b as usize]) as usize];
+            if !self.fill_range(s, self.doff[rv as usize], Promoter::ret_size(b, t), true) {
+                return;
+            }
         }
         for c in 0..self.copies.len() {
             let cp = self.copies[c];
@@ -1202,47 +1878,8 @@ extend Promoter {
                 if cs != s {
                     continue;
                 }
-                let mut p = co;
-                // Each step passes a field or adds one: at most the copy's bytes.
-                while p < co + cp.size {
-                    let mut covered: i64 = -1;
-                    for f in 0..self.gap.len() {
-                        let fl = self.gap[f];
-                        if fl.off <= p && p < fl.off + size_of(fl.ty, self.ptr) {
-                            covered = fl.off + size_of(fl.ty, self.ptr);
-                        }
-                    }
-                    if covered > p {
-                        p = covered;
-                        continue;
-                    }
-                    // The gap's end: the next field's start or the copy's end.
-                    let mut ge = co + cp.size;
-                    for f in 0..self.gap.len() {
-                        let fl = self.gap[f];
-                        if fl.off > p && fl.off < ge {
-                            ge = fl.off;
-                        }
-                    }
-                    let mut w: i64 = 8;
-                    while w > 1 && (p % w != 0 || p + w > ge) {
-                        w /= 2;
-                    }
-                    let ty = if w == 8 {
-                        T_I64
-                    } else if w == 4 {
-                        T_I32
-                    } else if w == 2 {
-                        T_I16
-                    } else {
-                        T_I8
-                    };
-                    self.gap.push(Fld { off: p, ty: ty, w: 0 });
-                    p += w;
-                    if self.gap.len() > FIELDS_MAX as usize {
-                        self.cand[s as usize] = false;
-                        return;
-                    }
+                if !self.fill_range(s, co, cp.size, false) {
+                    return;
                 }
             }
         }
@@ -1254,9 +1891,32 @@ extend Promoter {
         }
     }
 
+    // Whether every field of slot `s` overlapping `[off .. off + n)` is a non-vector, non-i128 scalar
+    // whose overlapping bytes can be extracted and combined (`span_value` for loads and `by_value` chunks).
+    const fn spannable_load(self: &Self, s: u32, off: i64, n: i64) bool {
+        if self.partial[s as usize] && (self.poison_overlaps(s, off, n) || !self.covered_by_fields(s, off, n)) {
+            return false;
+        }
+        for f in self.fat[s as usize]..self.fat[s as usize + 1] {
+            let fl = self.flds[f as usize];
+            let fe = fl.off + size_of(fl.ty, self.ptr);
+            if fl.off < off + n && off < fe && (is_vec(fl.ty) || fl.ty == T_I128 || conv_op(
+                fl.ty,
+                int_type(size_of(fl.ty, self.ptr) as u32),
+                self.ptr,
+            ) == NO_CONV) {
+                return false;
+            }
+        }
+        return true;
+    }
+
     // Whether the fields of slot `s` that bytes `off` to `off + n` overlap all lie in them, each a scalar
-    // whose bits an integer of its size holds (`spanned`).
+    // whose bits an integer of its size holds (`spanned` stores).
     const fn spannable(self: &Self, s: u32, off: i64, n: i64) bool {
+        if self.partial[s as usize] && (self.poison_overlaps(s, off, n) || !self.covered_by_fields(s, off, n)) {
+            return false;
+        }
         for f in self.fat[s as usize]..self.fat[s as usize + 1] {
             let fl = self.flds[f as usize];
             let fe = fl.off + size_of(fl.ty, self.ptr);
@@ -1361,7 +2021,7 @@ extend Promoter {
     const fn lane_at(self: &Self, s: u32, off: i64, ty: u8) (u32, u32) {
         for f in self.fat[s as usize]..self.fat[s as usize + 1] {
             let fl = self.flds[f as usize];
-            if is_lane(fl, Fld { off: off, ty: ty, w: 0 }) {
+            if is_lane(fl, Fld { off: off, sz: 0, ty: ty, w: 0 }) {
                 return (f, ((off - fl.off) / size_of(ty, self.ptr)) as u32);
             }
         }
@@ -1519,19 +2179,33 @@ extend Promoter {
     fn reads_writes(self: &mut Self, b: &Body, i: u32, k: u32) {
         let t = b.insts[i as usize];
         let mut x = self.cfirst[i as usize] as usize;
-        // A call reads the fields in the aggregates it takes by value.
+        // A call reads every field overlapping the aggregates it takes by value.
         while x < self.cargs.len() && (self.cargs[x] >> 32) as u32 == i {
             let q = self.cargs[x] as u32;
             let v = b.pool[(t.c + q) as usize];
             let s = self.slot_of(v);
-            if self.cand[s as usize] {
+            let n = Promoter::arg_size(b, t, q);
+            if self.cand[s as usize] && !(self.partial[s as usize] && self.poison_overlaps(s, self.doff[v as usize], n)) {
                 for f2 in self.fat[s as usize]..self.fat[s as usize + 1] {
-                    if in_range(self.flds[f2 as usize], self.doff[v as usize], Promoter::arg_size(b, t, q), self.ptr) {
+                    if overlaps(self.flds[f2 as usize], self.doff[v as usize], n, self.ptr) {
                         self.read(f2, k);
                     }
                 }
             }
             x += 1;
+        }
+        let rs = self.rret_slot[i as usize];
+        if rs != NONE && self.cand[rs as usize] {
+            let rv = b.pool[(t.c + b.pool[t.b as usize]) as usize];
+            let doff = self.doff[rv as usize];
+            let n = Promoter::ret_size(b, t);
+            if !(self.partial[rs as usize] && self.poison_overlaps(rs, doff, n)) {
+                for f2 in self.fat[rs as usize]..self.fat[rs as usize + 1] {
+                    if in_range(self.flds[f2 as usize], doff, n, self.ptr) {
+                        self.write(f2, k);
+                    }
+                }
+            }
         }
         if self.spanned[i as usize] {
             let s = self.slot_of(t.a);
@@ -1546,12 +2220,7 @@ extend Promoter {
                 let fl = self.flds[f2 as usize];
                 if t.op == O_STORE && in_range(fl, off, n, self.ptr) {
                     self.write(f2, k);
-                } else if t.op != O_STORE && (in_range(fl, off, n, self.ptr) || is_vec(t.ty) && overlaps(
-                    fl,
-                    off,
-                    n,
-                    self.ptr,
-                )) {
+                } else if t.op != O_STORE && overlaps(fl, off, n, self.ptr) {
                     self.read(f2, k);
                 }
             }
@@ -1559,8 +2228,8 @@ extend Promoter {
         }
         let f = self.fid[i as usize];
         if f != NONE {
-            // A lane's store keeps the other lanes: it reads the field too.
-            if t.op == O_LOAD || self.lane[i as usize] != NONE {
+            // A lane's or narrow part's store keeps the other bytes: it reads the field too.
+            if t.op == O_LOAD || self.lane[i as usize] != NONE || self.part[i as usize] != NONE {
                 self.read(f, k);
             }
             if t.op == O_STORE {
@@ -1576,7 +2245,7 @@ extend Promoter {
             return;
         }
         let cp = self.copies[c as usize];
-        if cp.sslot != NONE && self.cand[cp.sslot as usize] {
+        if cp.sslot != NONE && self.cand[cp.sslot as usize] && !self.partial[cp.sslot as usize] {
             for f2 in self.fat[cp.sslot as usize]..self.fat[cp.sslot as usize + 1] {
                 if in_range(self.flds[f2 as usize], cp.soff, cp.size, self.ptr) {
                     self.read(f2, k);
@@ -1643,6 +2312,8 @@ extend Promoter {
             self.drop[i] = self.cdrop[i];
         }
         self.xins.truncate(0);
+        self.xslots.truncate(0);
+        self.xpool.truncate(0);
         self.eargs.clear_keeping(KEEP_SLOTS);
         self.evals.truncate(0);
         self.log.truncate(0);
@@ -1743,8 +2414,16 @@ extend Promoter {
     // stand for returns its slot (NONE: none).
     fn rename_inst(self: &mut Self, b: &Body, i: u32) u32 {
         let t = b.insts[i as usize];
-        if self.cfirst[i as usize] != NONE {
-            self.rename_call(b, i, t);
+        if self.cfirst[i as usize] != NONE || self.rret_slot[i as usize] != NONE {
+            if self.cfirst[i as usize] != NONE {
+                self.rename_call(b, i, t);
+            }
+            let rs = self.rret_slot[i as usize];
+            if rs != NONE && self.cand[rs as usize] {
+                if !self.rename_rret(b, i, t, rs) {
+                    return rs;
+                }
+            }
             return NONE;
         }
         if self.spanned[i as usize] && t.op == O_STORE {
@@ -1767,20 +2446,37 @@ extend Promoter {
             let fty = self.flds[f as usize].ty;
             let k = self.lane[i as usize];
             if self.part[i as usize] != NONE {
-                // Part of a wider field: its integer bits shifted down and truncated (little-endian).
+                // Part of a wider scalar field: load extracts shifted/truncated bits; store does a
+                // masked read-modify-write into the wider field (little-endian).
                 let it = int_type(size_of(fty, self.ptr) as u32);
                 let fv = self.value(b, f);
                 let mut v = self.convert(b, i, fv, fty, it);
                 let sh = 8 * self.part[i as usize] as u64;
-                if sh != 0 {
-                    let c = self.push(b, i, iconst(it, sh));
-                    v = self.push(b, i, Inst { op: O_LSHR, ty: it, aux: 0, a: v, b: c, c: VNONE });
+                if t.op == O_LOAD {
+                    if sh != 0 {
+                        let c = self.push(b, i, iconst(it, sh));
+                        v = self.push(b, i, Inst { op: O_LSHR, ty: it, aux: 0, a: v, b: c, c: VNONE });
+                    }
+                    let nit = int_type(size_of(t.ty, self.ptr) as u32);
+                    let tv = self.push(b, i, Inst { op: O_TRUNC, ty: nit, aux: 0, a: v, b: VNONE, c: VNONE });
+                    self.repl[i as usize] = self.convert(b, i, tv, nit, t.ty);
+                } else {
+                    let sty = b.type_of(t.b);
+                    let sb = size_of(sty, self.ptr);
+                    let nit = int_type(sb as u32);
+                    let sv = self.convert(b, i, t.b, sty, nit);
+                    let mut ext = self.push(b, i, Inst { op: O_ZEXT, ty: it, aux: 0, a: sv, b: VNONE, c: VNONE });
+                    let raw_mask = (1u64 << (8 * sb) as u64) - 1;
+                    let clr = ~(raw_mask << sh) & mask_of(type_bits(it, self.ptr));
+                    let mc = self.push(b, i, iconst(it, clr));
+                    v = self.push(b, i, Inst { op: O_AND, ty: it, aux: 0, a: v, b: mc, c: VNONE });
+                    if sh != 0 {
+                        let sc = self.push(b, i, iconst(it, sh));
+                        ext = self.push(b, i, Inst { op: O_SHL, ty: it, aux: 0, a: ext, b: sc, c: VNONE });
+                    }
+                    v = self.push(b, i, Inst { op: O_OR, ty: it, aux: 0, a: v, b: ext, c: VNONE });
+                    self.set(f, self.convert(b, i, v, it, fty));
                 }
-                self.repl[i as usize] = self.push(
-                    b,
-                    i,
-                    Inst { op: O_TRUNC, ty: t.ty, aux: 0, a: v, b: VNONE, c: VNONE },
-                );
             } else if k != NONE {
                 let v = self.value(b, f);
                 let x = (b.insts.len() + self.xins.len()) as u32;
@@ -1808,9 +2504,43 @@ extend Promoter {
             return NONE;
         }
         let cp = self.copies[c as usize];
-        let dc = cp.dslot != NONE && self.cand[cp.dslot as usize];
-        let sc = cp.sslot != NONE && self.cand[cp.sslot as usize];
-        if !dc && !sc {
+        let dc = cp.dslot != NONE && self.cand[cp.dslot as usize] && !self.partial[cp.dslot as usize];
+        let sc = cp.sslot != NONE && self.cand[cp.sslot as usize] && !self.partial[cp.sslot as usize];
+        let pdc = cp.dslot != NONE && self.cand[cp.dslot as usize] && self.partial[cp.dslot as usize];
+        if !dc && !sc && !pdc {
+            return NONE;
+        }
+        if pdc && !sc {
+            // Fill or copy from memory into a partial slot: keep the memory op for poisoned bytes, and
+            // mirror the write into every promoted field inside `[cp.doff .. cp.doff + cp.size)`.
+            // When `sc` is true (`sslot` is fully promoted, so its memory was deleted), fall through to
+            // `sc && !dc`, which drops the `memcpy` and stores `sslot`'s SSA fields directly into `t.a`
+            // (by `fields`, no promoted field of `dslot` overlaps `[cp.doff .. cp.doff + cp.size)`).
+            let base = self.fat[cp.dslot as usize];
+            for f2 in base..self.fat[cp.dslot as usize + 1] {
+                let fl = self.flds[f2 as usize];
+                if !in_range(fl, cp.doff, cp.size, self.ptr) {
+                    continue;
+                }
+                let rel = fl.off - cp.doff;
+                let mut v = NONE;
+                if t.op == O_MEMCPY {
+                    v = (b.insts.len() + self.xins.len()) as u32;
+                    let (fx, bd) = self.bound_after(b, i, cp.dslot, fl);
+                    self.xins.push((i, Inst { op: O_LOAD, ty: fl.ty, aux: fx, a: t.b, b: bd, c: rel as u32 }));
+                } else {
+                    let k = fill_const(fl.ty, cp.byte, self.ptr);
+                    if k.op != NO_CONST {
+                        v = (b.insts.len() + self.xins.len()) as u32;
+                        self.xins.push((i, k));
+                    } else if (cp.byte & 0xFF) == 0 {
+                        v = self.zero(b, fl.ty);
+                    } else {
+                        return cp.dslot;
+                    }
+                }
+                self.set(f2, v);
+            }
             return NONE;
         }
         self.drop[i as usize] = true;
@@ -1905,13 +2635,15 @@ extend Promoter {
         }
     }
 
-    // Spanning store `t` (instruction `i`) of an integer value: each field it holds takes its bits, shifted
+    // Spanning store `t` (instruction `i`) of a scalar value: each field it holds takes its bits, shifted
     // down and truncated (little-endian).
     fn rename_vstore(self: &mut Self, b: &Body, i: u32, t: Inst) {
         let s = self.slot_of(t.a);
         let off = self.doff[t.a as usize] + (t.c as i32) as i64;
         let ty = b.type_of(t.b);
         let n = size_of(ty, self.ptr);
+        let wt = int_type(n as u32);
+        let src = self.convert(b, i, t.b, ty, wt);
         for f2 in self.fat[s as usize]..self.fat[s as usize + 1] {
             let fl = self.flds[f2 as usize];
             if !in_range(fl, off, n, self.ptr) {
@@ -1919,12 +2651,12 @@ extend Promoter {
             }
             let it = int_type(size_of(fl.ty, self.ptr) as u32);
             let sh = 8 * (fl.off - off) as u64;
-            let mut v = t.b;
+            let mut v = src;
             if sh != 0 {
-                let c = self.push(b, i, iconst(ty, sh));
-                v = self.push(b, i, Inst { op: O_LSHR, ty: ty, aux: 0, a: v, b: c, c: VNONE });
+                let c = self.push(b, i, iconst(wt, sh));
+                v = self.push(b, i, Inst { op: O_LSHR, ty: wt, aux: 0, a: v, b: c, c: VNONE });
             }
-            if it != ty {
+            if it != wt {
                 v = self.push(b, i, Inst { op: O_TRUNC, ty: it, aux: 0, a: v, b: VNONE, c: VNONE });
             }
             let fv = self.convert(b, i, v, it, fl.ty);
@@ -1932,9 +2664,9 @@ extend Promoter {
         }
     }
 
-    // Call `t` (instruction `i`), each promoted slot it takes by value: the slot stays for the call
-    // alone, each chunk's value (its field's, or its fields' combined, `span_value`) stored into it right
-    // before the call. The code generator passes such stores' values in the argument's registers.
+    // Call `t` (instruction `i`), each promoted slot it takes by value: each chunk's value (its field's,
+    // or its fields' combined, `span_value`) stored into the slot (or a dedicated relay slot when `v` is
+    // not a sole-use `O_SLOTADDR`) right before the call so `place::arg_relays` passes it in registers.
     fn rename_call(self: &mut Self, b: &Body, i: u32, t: Inst) {
         let mut x = self.cfirst[i as usize] as usize;
         while x < self.cargs.len() && (self.cargs[x] >> 32) as u32 == i {
@@ -1946,11 +2678,21 @@ extend Promoter {
                 continue;
             }
             let n = Promoter::arg_size(b, t, q);
-            // The values first, then the stores together (`by_value`: two chunks at most).
-            let mut vals: [u32; 2] = [NONE; 2];
+            let doff = self.doff[v as usize];
+            if self.partial[s as usize] && (self.poison_overlaps(s, doff, n) || !self.covered_by_fields(s, doff, n)) {
+                continue;
+            }
+            let lay = (b.pool[(t.b + 3 + q) as usize] & ~AGG) as usize;
+            let is_f64_hfa = hfa_f64(b, lay);
+            // The values first, then the stores together (`by_value`: up to four 8-byte chunks).
+            let mut vals: [u32; 4] = [NONE; 4];
             for c in 0..(n + 7) / 8 {
-                let off = self.doff[v as usize] + 8 * c;
-                let ct = int_type((n - 8 * c).min(8) as u32);
+                let off = doff + 8 * c;
+                let ct = if is_f64_hfa {
+                    T_F64
+                } else {
+                    int_type((n - 8 * c).min(8) as u32)
+                };
                 let f = self.field_at(s, off, ct);
                 vals[c as usize] = if f != NONE {
                     let fv = self.value(b, f);
@@ -1959,12 +2701,135 @@ extend Promoter {
                     self.span_value(b, i, s, off, ct)
                 };
             }
+            let mut dst = v;
+            if doff != 0 || b.insts[v as usize].op != O_SLOTADDR || self.rret_cnt[s as usize] != 0 || self.partial[s as usize] {
+                let ns_id = (b.slots.len() + self.xslots.len()) as u32;
+                let al = if b.pool[lay + 1] > 3 {
+                    b.pool[lay + 1] as u8
+                } else {
+                    3u8
+                };
+                self.xslots.push(Slot { size: n as u32, align_log2: al });
+                dst = self.push(b, i, Inst { op: O_SLOTADDR, ty: T_PTR, aux: 0, a: ns_id, b: VNONE, c: VNONE });
+                self.xpool.push((t.c + q) as u64 << 32 | dst as u64);
+            }
             for c in 0..(n + 7) / 8 {
                 self.xins.push(
-                    (i, Inst { op: O_STORE, ty: T_NONE, aux: 0, a: v, b: vals[c as usize], c: (8 * c) as u32 }),
+                    (i, Inst { op: O_STORE, ty: T_NONE, aux: 0, a: dst, b: vals[c as usize], c: (8 * c) as u32 }),
                 );
             }
         }
+    }
+
+    // Aggregate-returning call `t` (instruction `i`) writing promoted slot `s`: emit consecutive
+    // whole-chunk loads right after the call (`at = i + 1`) from `rv` (or a dedicated fresh relay slot
+    // when `s` has multiple calls, `by_value` uses, non-zero offset, or partial promotion) so backend
+    // `place::result_loads` eliminates the stack slot completely, then extract each promoted field into SSA.
+    fn rename_rret(self: &mut Self, b: &Body, i: u32, t: Inst, s: u32) bool {
+        let np = b.pool[t.b as usize];
+        let rv = b.pool[(t.c + np) as usize];
+        let doff = self.doff[rv as usize];
+        let n = Promoter::ret_size(b, t);
+        if self.partial[s as usize] && (self.poison_overlaps(s, doff, n) || !self.covered_by_fields(s, doff, n)) {
+            return true;
+        }
+        let nc = ((n + 7) / 8) as usize;
+        let f_lo = self.fat[s as usize];
+        let f_hi = self.fat[s as usize + 1];
+        let mut need_chunk: [bool; 4] = [false; 4];
+        let mut sole_fld: [u32; 4] = [NONE; 4];
+        let mut multi_fld: [bool; 4] = [false; 4];
+        for f2 in f_lo..f_hi {
+            let fl = self.flds[f2 as usize];
+            if !in_range(fl, doff, n, self.ptr) {
+                continue;
+            }
+            // If a prior store or call already defined bytes in `[doff..doff+n)` reaching this `sret` call,
+            // the callee could observe them through `rv` (e.g. a peeking sret callee): bail on slot `s`.
+            if self.cur[f2 as usize] != NONE {
+                return false;
+            }
+            let ch = ((fl.off - doff) / 8) as usize;
+            need_chunk[ch] = true;
+            if sole_fld[ch] == NONE && !multi_fld[ch] {
+                sole_fld[ch] = f2;
+            } else {
+                sole_fld[ch] = NONE;
+                multi_fld[ch] = true;
+            }
+        }
+        let lay = (b.pool[t.b as usize + 2] & ~AGG) as usize;
+        let is_f64_hfa = hfa_f64(b, lay);
+        let mut rdst = rv;
+        if doff != 0 || b.insts[rv as usize].op != O_SLOTADDR || self.rret_cnt[s as usize] > 1 || self.cargs_cnt[s as usize] != 0 || self.partial[s as usize] {
+            let ns_id = (b.slots.len() + self.xslots.len()) as u32;
+            let al = if b.pool[lay + 1] > 3 {
+                b.pool[lay + 1] as u8
+            } else {
+                3u8
+            };
+            self.xslots.push(Slot { size: n as u32, align_log2: al });
+            rdst = self.push(b, i, Inst { op: O_SLOTADDR, ty: T_PTR, aux: 0, a: ns_id, b: VNONE, c: VNONE });
+            self.xpool.push((t.c + np) as u64 << 32 | rdst as u64);
+        }
+        let at = i + 1;
+        let mut chunk_v: [u32; 4] = [NONE; 4];
+        let mut chunk_ty: [u8; 4] = [T_NONE; 4];
+        // Emit all chunk loads consecutively first right after `i` so `place::result_loads` matches them.
+        for c in 0..nc {
+            if !need_chunk[c] {
+                continue;
+            }
+            let cs = (n - 8 * c as i64).min(8) as u32;
+            let mut lty = if is_f64_hfa {
+                T_F64
+            } else {
+                int_type(cs)
+            };
+            let sf = sole_fld[c];
+            if !is_f64_hfa && sf != NONE {
+                let fl = self.flds[sf as usize];
+                if fl.off - doff == 8 * c as i64 && size_of(fl.ty, self.ptr) == cs as i64 && (fl.ty == T_PTR || is_int(
+                    fl.ty,
+                )) {
+                    lty = fl.ty;
+                }
+            }
+            chunk_ty[c] = lty;
+            chunk_v[c] = self.push(b, at, Inst { op: O_LOAD, ty: lty, aux: 0, a: rdst, b: VNONE, c: (8 * c) as u32 });
+        }
+        // Extract each promoted field from its chunk load and bind it in SSA.
+        for f2 in f_lo..f_hi {
+            let fl = self.flds[f2 as usize];
+            if !in_range(fl, doff, n, self.ptr) {
+                continue;
+            }
+            let rel = fl.off - doff;
+            let c = (rel / 8) as usize;
+            let cty = chunk_ty[c];
+            let cv = chunk_v[c];
+            let sub = rel - 8 * c as i64;
+            let fb = size_of(fl.ty, self.ptr);
+            let cs = (n - 8 * c as i64).min(8);
+            if sub == 0 && fb == cs {
+                let v = self.convert(b, at, cv, cty, fl.ty);
+                self.set(f2, v);
+                continue;
+            }
+            let it = int_type(cs as u32);
+            let mut v = self.convert(b, at, cv, cty, it);
+            if sub != 0 {
+                let sh = self.push(b, at, iconst(it, (8 * sub) as u64));
+                v = self.push(b, at, Inst { op: O_LSHR, ty: it, aux: 0, a: v, b: sh, c: VNONE });
+            }
+            let fit = int_type(fb as u32);
+            if fit != it {
+                v = self.push(b, at, Inst { op: O_TRUNC, ty: fit, aux: 0, a: v, b: VNONE, c: VNONE });
+            }
+            let fv = self.convert(b, at, v, fit, fl.ty);
+            self.set(f2, fv);
+        }
+        return true;
     }
 
     // Spanning load `t` (instruction `i`): its fields' bits, each zero-extended and shifted to its place,
@@ -1997,43 +2862,65 @@ extend Promoter {
         self.repl[i as usize] = self.span_value(b, i, s, off, t.ty);
     }
 
-    // The integer of type `ty` that the bytes of slot `s` from `off` hold, made before instruction `i`:
+    // The scalar of type `ty` that the bytes of slot `s` from `off` hold, made before instruction `i`:
     // the bits of the fields in them, each zero-extended and shifted to its place, combined; 0 where no
     // field is.
     fn span_value(self: &mut Self, b: &Body, i: u32, s: u32, off: i64, ty: u8) u32 {
         if is_vec(ty) {
             return self.lanes_value(b, i, s, off, ty);
         }
-        let t = Inst { op: O_LOAD, ty: ty, aux: 0, a: VNONE, b: VNONE, c: 0 };
-        let n = size_of(t.ty, self.ptr);
+        let n = size_of(ty, self.ptr);
+        let wt = int_type(n as u32);
         let mut acc = NONE;
         for f2 in self.fat[s as usize]..self.fat[s as usize + 1] {
             let fl = self.flds[f2 as usize];
-            if !in_range(fl, off, n, self.ptr) {
+            let fb = size_of(fl.ty, self.ptr);
+            let fe = fl.off + fb;
+            if fl.off >= off + n || off >= fe {
                 continue;
             }
-            let it = int_type(size_of(fl.ty, self.ptr) as u32);
-            let sh = 8 * (fl.off - off) as u64;
+            let ov_lo = ast::pick(fl.off > off, fl.off, off);
+            let ov_hi = if fe < off + n {
+                fe
+            } else {
+                off + n
+            };
+            let ov_len = ov_hi - ov_lo;
+            let it = int_type(fb as u32);
             let fv = self.value(b, f2);
             let mut v = self.convert(b, i, fv, fl.ty, it);
-            if it != t.ty {
-                v = self.push(b, i, Inst { op: O_ZEXT, ty: t.ty, aux: 0, a: v, b: VNONE, c: VNONE });
+            let src_sh = 8 * (ov_lo - fl.off) as u64;
+            if src_sh != 0 {
+                let c = self.push(b, i, iconst(it, src_sh));
+                v = self.push(b, i, Inst { op: O_LSHR, ty: it, aux: 0, a: v, b: c, c: VNONE });
             }
-            if sh != 0 {
-                let c = self.push(b, i, iconst(t.ty, sh));
-                v = self.push(b, i, Inst { op: O_SHL, ty: t.ty, aux: 0, a: v, b: c, c: VNONE });
+            if ov_len < fb {
+                let m = (1u64 << (8 * ov_len) as u64) - 1;
+                let mc = self.push(b, i, iconst(it, m));
+                v = self.push(b, i, Inst { op: O_AND, ty: it, aux: 0, a: v, b: mc, c: VNONE });
+            }
+            if fb < n {
+                v = self.push(b, i, Inst { op: O_ZEXT, ty: wt, aux: 0, a: v, b: VNONE, c: VNONE });
+            } else if fb > n {
+                v = self.push(b, i, Inst { op: O_TRUNC, ty: wt, aux: 0, a: v, b: VNONE, c: VNONE });
+            }
+            let dst_sh = 8 * (ov_lo - off) as u64;
+            if dst_sh != 0 {
+                let c = self.push(b, i, iconst(wt, dst_sh));
+                v = self.push(b, i, Inst { op: O_SHL, ty: wt, aux: 0, a: v, b: c, c: VNONE });
             }
             acc = if acc == NONE {
                 v
             } else {
-                self.push(b, i, Inst { op: O_OR, ty: t.ty, aux: 0, a: acc, b: v, c: VNONE })
+                self.push(b, i, Inst { op: O_OR, ty: wt, aux: 0, a: acc, b: v, c: VNONE })
             };
         }
-        return if acc == NONE {
-            self.zero(b, t.ty)
+        let res = if acc == NONE {
+            self.zero(b, wt)
         } else {
             acc
         };
+        return self.convert(b, i, res, wt, ty);
     }
 
     // New instruction `x` before instruction `i`: its value.
@@ -2109,6 +2996,7 @@ extend Promoter {
         o.params.reserve(grown(np));
         o.blocks.reserve(grown(b.blocks.len() as u32));
         o.words.extend_copy(&self.xwords);
+        o.slots.extend_copy(&self.xslots);
         // A merged slot's alignment: the larger of the two.
         for s in 0..b.slots.len() {
             let m = self.mslot[s];
@@ -2125,6 +3013,12 @@ extend Promoter {
             }
         }
         fill(&mut self.done, b.pool.len(), false);
+        for q in 0..self.xpool.len() {
+            let at = (self.xpool[q] >> 32) as usize;
+            let nv = self.xpool[q] as u32;
+            o.pool[at] = self.val(nv);
+            self.done[at] = true;
+        }
         let inl = b.inl.len() != 0;
         for k in 0..b.blocks.len() {
             let bk = b.blocks[k];
@@ -2288,10 +3182,200 @@ extend Promoter {
     }
 }
 
-// W_LOAD for a load of type `ty` that may span fields or read part of a wider one, an integer of 1 to 8
-// bytes; else 0.
+// W_LOAD for a scalar load/store of type `ty` that may span fields or read/write part of a wider one
+// (an integer of 1 to 8 bytes or a scalar float); else 0.
 const fn wide_kind(ty: u8) u8 {
-    return ast::pick(is_int(ty) && ty != T_PTR && ty != T_I128, W_LOAD, 0);
+    return ast::pick(is_int(ty) && ty != T_PTR && ty != T_I128 || is_float(ty), W_LOAD, 0);
+}
+
+// Byte size of `Fld` `f` (using `f.sz` for `W_POISON` ranges).
+const fn fld_size(f: Fld, ptr: u32) i64 {
+    return if (f.w & W_POISON) != 0 && f.sz != 0 {
+        f.sz
+    } else {
+        size_of(f.ty, ptr)
+    };
+}
+
+// Whether aggregate layout `lay` in `b.pool` is a homogeneous `f64` aggregate of 1..4 `f64` leaves
+// (passed/returned in `d0..d3` / `xmm0..xmm3` on both AAPCS64 and SysV).
+const fn hfa_f64(b: &Body, lay: usize) bool {
+    let sz = b.pool[lay];
+    let nl = b.pool[lay + 2] as usize;
+    if nl == 0 || nl > 4 || sz != (8 * nl) as u32 {
+        return false;
+    }
+    for l in 0..nl {
+        if b.pool[lay + 3 + 2 * l] != (8 * l) as u32 || b.pool[lay + 4 + 2 * l] as u8 != T_F64 {
+            return false;
+        }
+    }
+    return true;
+}
+
+// Whether value `v` in block `blk` is provably non-negative (`>= 0` as a signed index), and an optional
+// strict upper bound `ub > 0` (`0 <= v < ub`; `ub == 0` when only `v >= 0` is known).
+const fn nonneg_val(b: &Body, v: Value, depth: u32) (bool, i64) {
+    if v == VNONE || (v & (VPARAM | VFLAG)) != 0 || depth > 4 {
+        return (false, 0);
+    }
+    let c = const_int(b, v);
+    if c >= 0 {
+        return (
+            true,
+            if c < 0x7FFFFFFF {
+                c + 1
+            } else {
+                0
+            }
+        );
+    }
+    let t = b.insts[v as usize];
+    if t.op == O_ZEXT {
+        let sb = type_bits(b.type_of(t.a), 8);
+        let db = type_bits(t.ty, 8);
+        if sb < db {
+            if sb == 8 {
+                return (true, 256);
+            }
+            if sb == 16 {
+                return (true, 65536);
+            }
+            return (true, 0);
+        }
+    }
+    if t.op == O_AND {
+        let m1 = const_int(b, t.a);
+        let m2 = const_int(b, t.b);
+        let m = if m1 >= 0 {
+            m1
+        } else {
+            m2
+        };
+        if m >= 0 {
+            return (
+                true,
+                if m < 0x7FFFFFFF {
+                    m + 1
+                } else {
+                    0
+                }
+            );
+        }
+    }
+    if t.op == O_LSHR {
+        let sh = const_int(b, t.b);
+        if sh > 0 {
+            return (true, 0);
+        }
+    }
+    if t.op == O_UDIV {
+        let d = const_int(b, t.b);
+        if d >= 2 {
+            return (true, 0);
+        }
+    }
+    if t.op == O_UREM {
+        let d = const_int(b, t.b);
+        if d > 0 {
+            return (
+                true,
+                if d <= 0x7FFFFFFF {
+                    d
+                } else {
+                    0
+                }
+            );
+        }
+    }
+    if t.op == O_ICMP {
+        return (true, 2);
+    }
+    if t.op == O_LOAD && (t.aux & MEM_BOOL) != 0 {
+        return (true, 2);
+    }
+    if t.op == O_MUL {
+        let k = const_int(b, t.b);
+        if k > 0 && k <= 1024 {
+            let (nn, ub1) = nonneg_val(b, t.a, depth + 1);
+            if nn && ub1 > 0 && ub1 <= 1048576 {
+                return (true, (ub1 - 1) * k + 1);
+            }
+        }
+    }
+    return (false, 0);
+}
+
+const fn nonneg_bound(b: &Body, idom: []u32, pred_at: []u32, preds: []u32, blk: u32, v: Value) (bool, i64) {
+    let (nn, ub) = nonneg_val(b, v, 0);
+    if nn && ub > 0 {
+        return (true, ub);
+    }
+    // Check up to 4 dominating sole-predecessor bounds branches (`br (icmp.uge v, K), panic, ok` etc.).
+    let mut cur = blk;
+    for _ in 0..4 {
+        if cur == 0 || cur == NONE || pred_at[cur as usize + 1] - pred_at[cur as usize] != 1 {
+            break;
+        }
+        let p = idom[cur as usize];
+        if p == NONE || p == cur || preds[pred_at[cur as usize] as usize] != p {
+            break;
+        }
+        let pbk = b.blocks[p as usize];
+        if pbk.len == 0 {
+            break;
+        }
+        let term = b.insts[(pbk.start + pbk.len - 1) as usize];
+        if term.op == O_BR && term.a != VNONE && (term.a & (VPARAM | VFLAG)) == 0 {
+            let cmp = b.insts[term.a as usize];
+            if cmp.op == O_ICMP {
+                let tb = b.edge_target(term.b);
+                let fb = b.edge_target(term.c);
+                let is_t = tb == cur && fb != cur;
+                let is_f = fb == cur && tb != cur;
+                if is_t || is_f {
+                    let cc = cmp.aux;
+                    if cmp.a == v {
+                        let k = const_int(b, cmp.b);
+                        if is_t && cc == C_ULT && k > 0 && k <= 0x7FFFFFFF {
+                            return (true, k);
+                        }
+                        if is_t && cc == C_ULE && k >= 0 && k < 0x7FFFFFFF {
+                            return (true, k + 1);
+                        }
+                        if is_f && cc == C_UGE && k > 0 && k <= 0x7FFFFFFF {
+                            return (true, k);
+                        }
+                        if is_f && cc == C_UGT && k >= 0 && k < 0x7FFFFFFF {
+                            return (true, k + 1);
+                        }
+                        if is_t && cc == C_SGE && k >= 0 || is_f && cc == C_SLT && k >= 0 {
+                            return (true, 0);
+                        }
+                    } else if cmp.b == v {
+                        let k = const_int(b, cmp.a);
+                        if is_t && cc == C_UGT && k > 0 && k <= 0x7FFFFFFF {
+                            return (true, k);
+                        }
+                        if is_t && cc == C_UGE && k >= 0 && k < 0x7FFFFFFF {
+                            return (true, k + 1);
+                        }
+                        if is_f && cc == C_ULE && k > 0 && k <= 0x7FFFFFFF {
+                            return (true, k);
+                        }
+                        if is_f && cc == C_ULT && k >= 0 && k < 0x7FFFFFFF {
+                            return (true, k + 1);
+                        }
+                        if is_t && cc == C_SLE && k >= 0 || is_f && cc == C_SGT && k >= 0 {
+                            return (true, 0);
+                        }
+                    }
+                }
+            }
+        }
+        cur = p;
+    }
+    return (nn, ub);
 }
 
 // W_LOAD for a load of vector type `ty`, which may take its lanes from fields across their edges
@@ -2341,12 +3425,16 @@ const fn const_int(b: &Body, v: Value) i64 {
         return -1;
     }
     let t = b.insts[v as usize];
+    let bits = type_bits(t.ty, 8);
+    if bits == 0 || bits > 64 {
+        return -1;
+    }
     let x = t.b as u64 << 32 | t.a as u64;
-    return if x > 0x7FFFFFFFFFFFFFFF {
-        -1i64
-    } else {
-        x as i64
-    };
+    let sign = 1u64 << (bits - 1) as u64;
+    if (x & sign) != 0 {
+        return -1i64;
+    }
+    return (x & sign - 1) as i64;
 }
 
 // `fill_const`'s answer when no constant has the type.
@@ -2411,7 +3499,7 @@ const fn sort_fields(v: &mut Vector<Fld>, lo: usize, hi: usize) {
     for i in lo + 1..hi {
         let x = v[i];
         let mut j = i;
-        while j > lo && (v[j - 1].off > x.off || v[j - 1].off == x.off && v[j - 1].ty > x.ty) {
+        while j > lo && (v[j - 1].off > x.off || v[j - 1].off == x.off && (v[j - 1].ty > x.ty || v[j - 1].ty == x.ty && v[j - 1].sz > x.sz)) {
             v[j] = v[j - 1];
             j -= 1;
         }

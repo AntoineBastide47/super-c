@@ -374,6 +374,11 @@ pub(package) struct Live {
     wn: Vector<u32>, // per block parameter, how many edges write it
     pub(package) flag_of: Vector<u32>, // per instruction, the value index of its flag, NONE when none is used
     pub(package) flag_inst: Vector<u32>, // per used flag (index - nv), the instruction that defines it
+    /// Per layout block, sparse call clobber masks (`clob_at` CSR offsets into `clob_inst`/`clob_mask`,
+    /// empty when IPRA is inactive).
+    pub(package) clob_at: Vector<u32>,
+    pub(package) clob_inst: Vector<u32>,
+    pub(package) clob_mask: Vector<u64>,
     pub(package) bool_p: Vector<bool>, // per block parameter, whether every reaching value is 0 or 1
     /// The edges whose moves the generator places in a stub past the last block (`late_edges`): source
     /// block << 32 | edge.
@@ -563,6 +568,34 @@ pub(package) struct Live {
     pub(package) rnext: Vector<u32>,
     emark: Vector<u32>,
     egen: u32,
+    /// Enable RAGreedy-style priority eviction and finer live-range splitting around loops/calls (`-O2`/`-O3`).
+    pub(package) greedy: bool,
+    // `evict_active` scratch: per-value eviction count (capped at 2), per-segment weight/span/loop/bbox
+    // and exact per-block half-position intervals (`sp_*`), per-register live segment count, and bounded
+    // re-allocation worklist.
+    evict_cnt: Vector<u8>,
+    seg_wt: Vector<u64>,
+    seg_span: Vector<u32>,
+    seg_loop: Vector<bool>,
+    seg_lo: Vector<u32>,
+    seg_hi: Vector<u32>,
+    sp_at: Vector<u32>,
+    sp_len: Vector<u32>,
+    sp_q: Vector<u32>,
+    sp_lo: Vector<u32>,
+    sp_hi: Vector<u32>,
+    rcount: Vector<u32>,
+    requeue: Vector<u32>,
+    ev_k: Vector<u32>,
+    // `spans` scratch: per-block external entry cost and late-edge/prune flags for splitting around calls.
+    sp_ec: Vector<u64>,
+    sp_bad: Vector<bool>,
+    sp_ok: Vector<bool>,
+    sp_keep2: Vector<bool>,
+    // `layout` scratch: Kahn forward-pred counts and per-scope max-heaps for Ext-TSP block layout.
+    lay_fdeg: Vector<u32>,
+    lay_slot: Vector<u32>,
+    lay_heaps: Vector<Vector<u64>>,
     ev: Vector<u32>,
     evb: Vector<u32>,
     rsig: Vector<u64>, // `assign`: per register, a hash of the candidate's blocks it is free in
@@ -722,6 +755,7 @@ extend Live {
         self.def_blocks(b, b.insts.len() + b.params.len());
         self.folds(b);
         self.bool_params(b);
+        self.clob_at.truncate(0);
     }
 
     // Mark every `i8` block parameter whose incoming values on every reachable edge are 0 or 1.
@@ -4070,82 +4104,337 @@ extend Live {
         }
     }
 
-    // `order` and `pos`: the reachable warm blocks in reverse postorder, where a loop header brings its
-    // whole loop (its members in reverse postorder, nested loops likewise); then the rare blocks.
+    // Whether warm block `k` is cold/unlikely for Ext-TSP layout (pushed out-of-line to the end of its
+    // loop scope rather than extended as a hot fallthrough).
+    const fn layout_cold(self: &Self, b: &Body, k: u32, pgo_trace: bool) bool {
+        if self.in_place || k == 0 {
+            return false;
+        }
+        let bk = b.blocks[k as usize];
+        if (bk.flags & BLOCK_COLD) != 0 {
+            return true;
+        }
+        if pgo_trace {
+            return b.counts[k as usize] == 0;
+        }
+        if bk.len != 0 {
+            let op = b.insts[(bk.start + bk.len - 1) as usize].op;
+            return op == O_PANIC || op == O_UNREACHABLE;
+        }
+        return false;
+    }
+
+    // Priority key for Ext-TSP ready-heap ordering inside a loop scope: hot bucket (bit 63), scaled
+    // frequency (bits 62..25), non-return preference (bit 24), and inverted RPO (bits 23..0) so equal
+    // priorities preserve canonical RPO order and `self.fby` recovers the block index in O(1).
+    const fn layout_key(self: &Self, b: &Body, k: u32, pgo_trace: bool, pgo_shift: u32) u64 {
+        let rkey = 0xFFFFFFu64 - self.rpo[k as usize].min(0xFFFFFF) as u64;
+        if self.in_place {
+            return rkey;
+        }
+        let hot: u64 = ast::pick(self.layout_cold(b, k, pgo_trace), 0u64, 1u64);
+        let max_f: u64 = (1u64 << 38) - 1;
+        let fscore: u64 = if pgo_trace {
+            let c = b.counts[k as usize];
+            if c == 0 {
+                0u64
+            } else {
+                (c >> pgo_shift as u64).max(1).min(max_f)
+            }
+        } else {
+            (self.freq[k as usize] >> 2).min(max_f)
+        };
+        let bk = b.blocks[k as usize];
+        let not_ret: u64 = if bk.len != 0 && b.insts[(bk.start + bk.len - 1) as usize].op == O_RET {
+            0u64
+        } else {
+            1u64
+        };
+        return hot << 63 | fscore << 25 | not_ret << 24 | rkey;
+    }
+
+    // Place warm block `u` in `order` and decrement forward-predecessor counts of its warm forward
+    // successors, pushing newly ready blocks into their enclosing scope's max-heap.
+    fn layout_place(
+        self: &mut Self,
+        b: &Body,
+        u: u32,
+        nb: usize,
+        pgo_trace: bool,
+        pgo_shift: u32,
+        placed: &mut Vector<bool>,
+    ) {
+        placed[u as usize] = true;
+        self.order.push(u);
+        let bu = b.blocks[u as usize];
+        if bu.len == 0 {
+            return;
+        }
+        let tu = b.insts[(bu.start + bu.len - 1) as usize];
+        b.succ_edges(tu, &mut self.fedges);
+        let urpo = self.rpo[u as usize];
+        for e in 0..self.fedges.len() {
+            let v = b.edge_target(self.fedges[e]);
+            if v as usize >= nb || self.rpo[v as usize] == NONE || self.rare[v as usize] || self.rpo[v as usize] <= urpo {
+                continue;
+            }
+            if self.lay_fdeg[v as usize] > 0 {
+                self.lay_fdeg[v as usize] -= 1;
+                if self.lay_fdeg[v as usize] == 0 && !placed[v as usize] {
+                    let sv = if self.inner[v as usize] == v {
+                        self.parent[v as usize]
+                    } else {
+                        self.inner[v as usize]
+                    };
+                    let slot = if sv == NONE {
+                        0u32
+                    } else {
+                        self.lay_slot[sv as usize]
+                    };
+                    if slot != NONE {
+                        let key = self.layout_key(b, v, pgo_trace, pgo_shift);
+                        heap_push(self.lay_heaps.index_mut(slot as usize), key);
+                    }
+                }
+            }
+        }
+    }
+
+    // `order` and `pos`: Ext-TSP hot-trace layout over reachable warm blocks (using PGO `Body.counts`
+    // when available, else static `freq` and branch weights), preserving reverse-postorder forward-edge
+    // dominance (`pos[u] < pos[v]` for forward edges) and loop contiguity; then the rare blocks.
     fn layout(self: &mut Self, b: &Body) {
         let nb = b.blocks.len();
-        // The warm blocks in reverse postorder.
         self.keys.truncate(0);
         for k in 0..nb {
             if self.rpo[k] != NONE && !self.rare[k] {
                 self.keys.push(self.rpo[k] as u64 << 32 | k as u64);
             }
         }
-        self.keys.sort();
-        // Each loop's members in reverse postorder (CSR by header): `mstart[h]..mstart[h] + mlen[h]`.
-        let mut mlen = Vector::<u32>::new();
-        fill(&mut mlen, nb, 0);
-        for i in 0..self.keys.len() {
-            let mut h = self.inner[(self.keys[i] as u32) as usize];
-            while h != NONE {
-                mlen[h as usize] += 1;
-                h = self.parent[h as usize];
-            }
-        }
-        let mut mstart = Vector::<u32>::with_capacity(nb);
-        let mut acc: u32 = 0;
-        for k in 0..nb {
-            mstart.push(acc);
-            acc += mlen[k];
-            mlen[k] = 0;
-        }
-        let mut mlist = Vector::<u32>::new();
-        mlist.resize_default(acc as usize);
-        for i in 0..self.keys.len() {
-            let k = self.keys[i] as u32;
-            let mut h = self.inner[k as usize];
-            while h != NONE {
-                mlist[(mstart[h as usize] + mlen[h as usize]) as usize] = k;
-                mlen[h as usize] += 1;
-                h = self.parent[h as usize];
-            }
-        }
-        // A stack of lists being walked: list (NONE the whole body, else a header) << 32 | next index.
+        let warm_n = self.keys.len();
         self.order.truncate(0);
         let mut placed = Vector::<bool>::new();
         placed.resize_default(nb);
-        self.stack.truncate(0);
-        let mut lists = Vector::<u64>::new();
-        lists.push(NONE as u64 << 32);
-        // Each step places a block, opens a loop once, or closes a list: at most 3 per block.
-        while lists.len() != 0 {
-            let top = lists.len() - 1;
-            let l = (lists[top] >> 32) as u32;
-            let i = lists[top] as u32;
-            let n = if l == NONE {
-                self.keys.len() as u32
+        let pgo_trace = b.counts.len() == nb && nb != 0 && b.counts[0] != 0;
+        let mut pgo_shift: u32 = 0;
+        if pgo_trace {
+            let mut max_c: u64 = 0;
+            for i in 0..warm_n {
+                let c = b.counts[(self.keys[i] as u32) as usize];
+                if c > max_c {
+                    max_c = c;
+                }
+            }
+            while pgo_shift < 27 && max_c >> pgo_shift as u64 >= 1u64 << 38 {
+                pgo_shift += 1;
+            }
+        }
+        if warm_n != 0 && nb < 0x1000000 {
+            fill(&mut self.lay_fdeg, nb, 0);
+            for i in 0..warm_n {
+                let u = self.keys[i] as u32;
+                let bu = b.blocks[u as usize];
+                if bu.len == 0 {
+                    continue;
+                }
+                let tu = b.insts[(bu.start + bu.len - 1) as usize];
+                b.succ_edges(tu, &mut self.fedges);
+                let urpo = self.rpo[u as usize];
+                for e in 0..self.fedges.len() {
+                    let v = b.edge_target(self.fedges[e]);
+                    if v as usize < nb && self.rpo[v as usize] != NONE && !self.rare[v as usize] && self.rpo[v as usize] > urpo {
+                        self.lay_fdeg[v as usize] += 1;
+                    }
+                }
+            }
+            fill(&mut self.lay_slot, nb, NONE);
+            let mut scopes = Vector::<u32>::new();
+            scopes.push(NONE);
+            if self.lay_heaps.len() == 0 {
+                self.lay_heaps.push(Vector::<u64>::new());
             } else {
-                mlen[l as usize]
-            };
-            if i == n {
-                let _ = lists.pop();
-                continue;
+                self.lay_heaps.index_mut(0).truncate(0);
             }
-            lists[top] = lists[top] + 1;
-            let k = if l == NONE {
-                self.keys[i as usize] as u32
+            // Entry block 0 always leads the layout; if 0 is itself a loop header, open its loop scope.
+            if self.rpo[0] != NONE && !self.rare[0] {
+                if self.inner[0] == 0 {
+                    scopes.push(0);
+                    self.lay_slot[0] = 1;
+                    if self.lay_heaps.len() <= 1 {
+                        self.lay_heaps.push(Vector::<u64>::new());
+                    } else {
+                        self.lay_heaps.index_mut(1).truncate(0);
+                    }
+                }
+                self.layout_place(b, 0, nb, pgo_trace, pgo_shift, &mut placed);
+            }
+            for i in 0..warm_n {
+                let k = self.keys[i] as u32;
+                if placed[k as usize] || self.lay_fdeg[k as usize] != 0 {
+                    continue;
+                }
+                let sv = if self.inner[k as usize] == k {
+                    self.parent[k as usize]
+                } else {
+                    self.inner[k as usize]
+                };
+                if sv == NONE {
+                    let key = self.layout_key(b, k, pgo_trace, pgo_shift);
+                    heap_push(self.lay_heaps.index_mut(0), key);
+                }
+            }
+            let mut prev_blk = if self.order.len() != 0 {
+                self.order[self.order.len() - 1]
             } else {
-                mlist[(mstart[l as usize] + i) as usize]
+                NONE
             };
-            if placed[k as usize] {
-                continue;
+            // Bounded: each step places a warm block, discards a stale heap entry, or closes a scope.
+            let max_it = 4 * warm_n + 4;
+            for _ in 0..max_it {
+                if scopes.len() == 0 {
+                    break;
+                }
+                let top = scopes.len() - 1;
+                let l = scopes[top];
+                // Ext-TSP hot chain extension: immediately follow the hottest ready non-cold successor
+                // in the current loop scope to maximize 0-cycle fallthroughs.
+                if !self.in_place && prev_blk != NONE {
+                    let pb = b.blocks[prev_blk as usize];
+                    if pb.len != 0 {
+                        let tm = b.insts[(pb.start + pb.len - 1) as usize];
+                        b.succ_edges(tm, &mut self.fedges);
+                        let ne = self.fedges.len();
+                        if ne != 0 {
+                            let h0 = self.inner[prev_blk as usize];
+                            let mut ns: u64 = 0;
+                            let mut nx: u64 = 0;
+                            let mut total: u64 = 0;
+                            if !pgo_trace {
+                                let (s0, e0) = self.loop_exit_counts(b, prev_blk, tm);
+                                ns = s0;
+                                nx = e0;
+                                for e in 0..ne {
+                                    let t = b.edge_target(self.fedges[e]);
+                                    total += self.loop_edge_weight(tm, e, t, h0, ns, nx);
+                                }
+                            }
+                            let mut max_ew: u64 = 0;
+                            for e in 0..ne {
+                                let t = b.edge_target(self.fedges[e]);
+                                if t as usize >= nb || placed[t as usize] || self.rare[t as usize] || self.rpo[t as usize] == NONE {
+                                    continue;
+                                }
+                                let same_l = self.inner[t as usize] == l || self.inner[t as usize] == t && self.parent[t as usize] == l;
+                                if !same_l || self.layout_cold(b, t, pgo_trace) {
+                                    continue;
+                                }
+                                let ew = if pgo_trace {
+                                    if ne == 1 {
+                                        b.counts[prev_blk as usize]
+                                    } else if self.npred[t as usize] <= 1 {
+                                        b.counts[t as usize]
+                                    } else {
+                                        b.counts[prev_blk as usize].min(b.counts[t as usize])
+                                    }
+                                } else {
+                                    self.freq[prev_blk as usize] * self.loop_edge_weight(tm, e, t, h0, ns, nx) / total.max(
+                                        1,
+                                    )
+                                };
+                                if ew > max_ew {
+                                    max_ew = ew;
+                                }
+                            }
+                            let mut best_t = NONE;
+                            let mut best_ew: u64 = 0;
+                            let mut best_key: u64 = 0;
+                            for e in 0..ne {
+                                let t = b.edge_target(self.fedges[e]);
+                                if t as usize >= nb || placed[t as usize] || self.rare[t as usize] || self.rpo[t as usize] == NONE || self.lay_fdeg[t as usize] != 0 {
+                                    continue;
+                                }
+                                let same_l = self.inner[t as usize] == l || self.inner[t as usize] == t && self.parent[t as usize] == l;
+                                if !same_l || self.layout_cold(b, t, pgo_trace) {
+                                    continue;
+                                }
+                                let ew = if pgo_trace {
+                                    if ne == 1 {
+                                        b.counts[prev_blk as usize]
+                                    } else if self.npred[t as usize] <= 1 {
+                                        b.counts[t as usize]
+                                    } else {
+                                        b.counts[prev_blk as usize].min(b.counts[t as usize])
+                                    }
+                                } else {
+                                    self.freq[prev_blk as usize] * self.loop_edge_weight(tm, e, t, h0, ns, nx) / total.max(
+                                        1,
+                                    )
+                                };
+                                if max_ew > 0 && ew * 4 <= max_ew {
+                                    continue;
+                                }
+                                let key = self.layout_key(b, t, pgo_trace, pgo_shift);
+                                if best_t == NONE || ew > best_ew || ew == best_ew && key > best_key {
+                                    best_t = t;
+                                    best_ew = ew;
+                                    best_key = key;
+                                }
+                            }
+                            if best_t != NONE {
+                                if self.inner[best_t as usize] == best_t && l != best_t {
+                                    let idx = scopes.len() as u32;
+                                    scopes.push(best_t);
+                                    self.lay_slot[best_t as usize] = idx;
+                                    if self.lay_heaps.len() <= idx as usize {
+                                        self.lay_heaps.push(Vector::<u64>::new());
+                                    } else {
+                                        self.lay_heaps.index_mut(idx as usize).truncate(0);
+                                    }
+                                }
+                                self.layout_place(b, best_t, nb, pgo_trace, pgo_shift, &mut placed);
+                                prev_blk = best_t;
+                                continue;
+                            }
+                        }
+                    }
+                }
+                if self.lay_heaps[top].len() == 0 {
+                    let _ = scopes.pop();
+                    if l != NONE {
+                        self.lay_slot[l as usize] = NONE;
+                    }
+                    continue;
+                }
+                let entry = heap_pop(self.lay_heaps.index_mut(top));
+                let r = (0xFFFFFFu64 - (entry & 0xFFFFFFu64)) as usize;
+                let k = self.fby[r];
+                if k == NONE || placed[k as usize] {
+                    continue;
+                }
+                if self.inner[k as usize] == k && l != k {
+                    let idx = scopes.len() as u32;
+                    scopes.push(k);
+                    self.lay_slot[k as usize] = idx;
+                    if self.lay_heaps.len() <= idx as usize {
+                        self.lay_heaps.push(Vector::<u64>::new());
+                    } else {
+                        self.lay_heaps.index_mut(idx as usize).truncate(0);
+                    }
+                }
+                self.layout_place(b, k, nb, pgo_trace, pgo_shift, &mut placed);
+                prev_blk = k;
             }
-            if self.inner[k as usize] == k && l != k {
-                lists.push(k as u64 << 32);
-                continue;
+        }
+        // Fallback safety net if any warm block remained unplaced (e.g. non-reducible synthetic test CFG).
+        if self.order.len() < warm_n {
+            self.keys.sort();
+            for i in 0..warm_n {
+                let k = self.keys[i] as u32;
+                if !placed[k as usize] {
+                    placed[k as usize] = true;
+                    self.order.push(k);
+                }
             }
-            placed[k as usize] = true;
-            self.order.push(k);
         }
         self.early_returns(b);
         // The rare blocks in reverse postorder: one inside a loop with a warm header right after the innermost
@@ -4585,6 +4874,29 @@ extend Live {
             }
         }
         if nb == 0 {
+            return;
+        }
+        // Under PGO (`Body.counts`), use exact measured block execution counts scaled to `FREQ_ENTRY`.
+        if b.counts.len() == nb && b.counts[0] != 0 {
+            let entry = b.counts[0] as u128;
+            for k in 0..nb {
+                let cnt = b.counts[k];
+                if self.rpo[k] == NONE || (b.blocks[k].flags & BLOCK_COLD) != 0 {
+                    continue;
+                }
+                if cnt == 0 {
+                    self.freq[k] = 1u64;
+                    continue;
+                }
+                let scaled = (cnt as u128 * FREQ_ENTRY + entry / 2) / entry;
+                self.freq[k] = if scaled == 0 {
+                    1u64
+                } else if scaled > FREQ_MAX {
+                    FREQ_MAX
+                } else {
+                    scaled as u64
+                };
+            }
             return;
         }
         self.fmass[0] = FREQ_ENTRY;
@@ -5609,8 +5921,8 @@ const ZERO_DEPTH: u32 = 4;
 // The most segments of one register `Live::evict` searches for a holder.
 const EVICT_SCAN: u32 = 64;
 // The most segments one value has (`Live::frame_put`, `Live::more_parts`): disjoint register homes
-// across multiple hot loops, branches, or framed/warm regions.
-const SEG_PARTS: u32 = 4;
+// across multiple hot loops, calls, branches, or framed/warm regions.
+const SEG_PARTS: u32 = 6;
 
 extend Live {
     // How often the edges from block `p` into block `k` run: `p`'s frequency by their weight among its
@@ -5848,6 +6160,21 @@ extend Live {
         };
         fill(&mut self.emark, np, 0);
         self.egen = 0;
+        self.requeue.truncate(0);
+        if self.greedy && self.after.len() == 0 {
+            fill(&mut self.evict_cnt, n, 0);
+            self.seg_wt.truncate(0);
+            self.seg_span.truncate(0);
+            self.seg_loop.truncate(0);
+            self.seg_lo.truncate(0);
+            self.seg_hi.truncate(0);
+            self.sp_at.truncate(0);
+            self.sp_len.truncate(0);
+            self.sp_q.truncate(0);
+            self.sp_lo.truncate(0);
+            self.sp_hi.truncate(0);
+            fill(&mut self.rcount, 64, 0);
+        }
         // The registers the parameters arrive in, each until its parameter's last read in the entry block.
         self.arr_of.truncate(0);
         self.arr_of.extend_copy(arr);
@@ -5877,8 +6204,28 @@ extend Live {
         self.cs_defer.truncate(0);
         // Whether a rare block's call saves the caller-saved homes around itself (`rare_cost`).
         let rares = self.rcall.len() != 0 && self.rat.len() == np + 1;
-        for c in 0..self.cand.len() {
-            let x = n - 1 - (self.cand[c] & 0xFFFFFF) as usize;
+        let mut ci: usize = 0;
+        let mut ri: usize = 0;
+        let max_steps = self.cand.len() + if self.greedy {
+            2 * n
+        } else {
+            0
+        };
+        for _ in 0..max_steps {
+            let x = if self.greedy && ri < self.requeue.len() {
+                let rx = self.requeue[ri] as usize;
+                ri += 1;
+                rx
+            } else if ci < self.cand.len() {
+                let cx = n - 1 - (self.cand[ci] & 0xFFFFFF) as usize;
+                ci += 1;
+                cx
+            } else {
+                break;
+            };
+            if self.segd[x] {
+                continue;
+            }
             let w = want[x];
             st += 1;
             let dp = self.pos[self.def_blk[x] as usize];
@@ -5961,7 +6308,29 @@ extend Live {
                         fill(&mut self.lbest, nl, true);
                         cused |= sets.saved(r);
                         self.seg_put(b, caps, sets, x, dp, r);
-                    } else if self.after.len() == 0 && in_loop_rd {
+                    } else if self.greedy && self.after.len() == 0 && (in_loop_rd || bare >= 2 * FREQ_ENTRY) {
+                        let ar = self.evict_active(
+                            b,
+                            want,
+                            caps,
+                            sets,
+                            x as u32,
+                            dp,
+                            st,
+                            own,
+                            pinm,
+                            keep,
+                            bare,
+                            in_loop_rd,
+                            0,
+                        );
+                        if ar != REG_NONE {
+                            fill(&mut self.lbest, nl, true);
+                            cused |= sets.saved(ar);
+                            self.seg_put(b, caps, sets, x, dp, ar);
+                        }
+                    }
+                    if !self.segd[x] && self.after.len() == 0 && in_loop_rd {
                         let lr = self.evict_loop(b, want, caps, sets, x as u32, dp, st, own, pinm, keep, 0);
                         if lr != REG_NONE {
                             cused |= sets.saved(lr);
@@ -6047,6 +6416,29 @@ extend Live {
                     self.seg_put(b, caps, sets, x, dp, r);
                     continue;
                 }
+                if self.greedy && self.after.len() == 0 && (in_loop_rd || bare >= 2 * FREQ_ENTRY) {
+                    let ar = self.evict_active(
+                        b,
+                        want,
+                        caps,
+                        sets,
+                        x as u32,
+                        dp,
+                        st,
+                        own,
+                        pinm,
+                        keep,
+                        bare,
+                        in_loop_rd,
+                        gain,
+                    );
+                    if ar != REG_NONE {
+                        fill(&mut self.lbest, nl, true);
+                        cused |= sets.saved(ar);
+                        self.seg_put(b, caps, sets, x, dp, ar);
+                        continue;
+                    }
+                }
                 if self.after.len() == 0 && in_loop_rd {
                     let lr = self.evict_loop(b, want, caps, sets, x as u32, dp, st, own, pinm, keep, gain);
                     if lr != REG_NONE {
@@ -6118,6 +6510,7 @@ extend Live {
                     }
                     let seg0 = self.seg_x.len();
                     let gpool0 = self.gpool.len();
+                    let sp0 = self.sp_q.len();
                     let mut pair_gain: u64 = 0;
                     for di in 0..self.cs_defer.len() {
                         let x = self.cs_defer[di] as usize;
@@ -6240,6 +6633,9 @@ extend Live {
                             let r = pm.trailing_zeros();
                             pm &= pm - 1;
                             self.rhead[r] = NONE;
+                            if self.greedy && self.after.len() == 0 {
+                                self.rcount[r] = 0;
+                            }
                         }
                         self.seg_x.truncate(seg0);
                         self.seg_a.truncate(seg0);
@@ -6249,6 +6645,18 @@ extend Live {
                         self.rnext.truncate(seg0);
                         self.vnext.truncate(seg0);
                         self.gpool.truncate(gpool0);
+                        if self.greedy && self.after.len() == 0 {
+                            self.seg_wt.truncate(seg0);
+                            self.seg_span.truncate(seg0);
+                            self.seg_loop.truncate(seg0);
+                            self.seg_lo.truncate(seg0);
+                            self.seg_hi.truncate(seg0);
+                            self.sp_at.truncate(seg0);
+                            self.sp_len.truncate(seg0);
+                            self.sp_q.truncate(sp0);
+                            self.sp_lo.truncate(sp0);
+                            self.sp_hi.truncate(sp0);
+                        }
                         break;
                     }
                 }
@@ -6858,6 +7266,38 @@ extend Live {
     // when the generator gives them); or the value is defined at or after its last one;
     // or its last read is before its first one, or is that one (which reads it in a caller-saved register,
     // but not in one that passes an argument).
+    // Union of exact IPRA clobber masks for calls overlapping `lo..=hi` in layout block `q`.
+    // Entries with bit 31 set on `clob_inst[k]` are `wide`-only (argument-register clobbers such as TLS getters
+    // or rare calls) and do not restrict `s` (`xs`/`vs`).
+    const fn clob_in(self: &Self, b: &Body, q: u32, lo: u32, hi: u32, wide: bool) u64 {
+        let a = self.clob_at[q as usize];
+        let z = self.clob_at[q as usize + 1];
+        if a == z {
+            return 0;
+        }
+        let bk = b.blocks[self.order[q as usize] as usize];
+        let base = self.base[q as usize];
+        let lo_after = (lo & 1) == 1;
+        let lo_i = lo >> 1;
+        let hi_i = hi >> 1;
+        let mut m: u64 = 0;
+        for k in a..z {
+            let raw = self.clob_inst[k as usize];
+            if !wide && (raw & 0x80000000u32) != 0 {
+                continue;
+            }
+            let p = base + (raw & 0x7FFFFFFFu32) - bk.start;
+            if lo_i > p || lo_after && lo_i == p {
+                continue;
+            }
+            if hi_i < p || hi_i == p && !wide {
+                continue;
+            }
+            m |= self.clob_mask[k as usize];
+        }
+        return m;
+    }
+
     const fn calm(self: &Self, b: &Body, q: u32, lo: u32, hi: u32, wide: bool, vec: bool) bool {
         let np = self.order.len();
         if wide && self.wfirst.len() != np {
@@ -6989,9 +7429,15 @@ extend Live {
         if (w & WANT_SCRATCH) != 0 {
             if past || self.calm(b, q, lo, hi, false, vf) {
                 m |= s;
+            } else if self.clob_at.len() == self.order.len() + 1 {
+                m |= s & ~self.clob_in(b, q, lo, hi, false);
             }
-            if wd != 0 && (self.calm(b, q, lo, hi, true, false) || past && self.calls_alone(b, q, lo, hi)) {
-                m |= wd;
+            if wd != 0 {
+                if self.calm(b, q, lo, hi, true, false) || past && self.calls_alone(b, q, lo, hi) {
+                    m |= wd;
+                } else if self.clob_at.len() == self.order.len() + 1 {
+                    m |= wd & ~self.clob_in(b, q, lo, hi, true);
+                }
             }
         }
         if vf && (w & WANT_UPPER) != 0 {
@@ -7213,10 +7659,6 @@ extend Live {
         if own != 0 && (own & own - 1) == 0 {
             self.hint(own.trailing_zeros() as u8, FREQ_ENTRY + floor);
         }
-        // The register the generator reads it in (the result's).
-        if self.rhint.len() == n as usize && self.rhint[x as usize] != REG_NONE {
-            self.hint(self.rhint[x as usize], self.freq[self.order[dp as usize] as usize] + 1 + floor);
-        }
         if x >= ni && x < nv {
             let k = self.order[dp as usize];
             let j = x - ni - b.blocks[k as usize].param_start;
@@ -7244,8 +7686,11 @@ extend Live {
                         continue;
                     }
                     // No edge runs more often than its target (an edge out of a loop runs less than
-                    // `edge_freq` gives it).
-                    let f = self.edge_freq(b, p, k).min(self.freq[k as usize]) + floor;
+                    // `edge_freq` gives it). Boost loop back-edge coalescing so latch->header copies vanish.
+                    let mut f = self.edge_freq(b, p, k).min(self.freq[k as usize]) + floor;
+                    if self.greedy && self.inner[k as usize] == k && self.in_loop(k, p) {
+                        f = (f * 2).min(SEG_WT);
+                    }
                     let s = self.held(ax, pp);
                     if s != NONE {
                         self.hint(self.seg_r[s as usize], f);
@@ -7277,12 +7722,16 @@ extend Live {
                 }
             }
         }
+        let mut ret_f: u64 = 0;
         for u in self.su_at[x as usize]..self.su_at[x as usize + 1] {
             let q = self.su[u as usize];
             let k = self.order[q as usize];
             let l = self.sul[u as usize];
             let t = term(b, k);
             let bk = b.blocks[k as usize];
+            if t.op == O_RET && t.a != VNONE && self.vix(b, t.a) == x {
+                ret_f += self.freq[k as usize];
+            }
             if l == bk.start + bk.len - 1 {
                 for e in 0..edge_count(t) {
                     let ed = edge_of(b, t, e);
@@ -7294,7 +7743,10 @@ extend Live {
                         }
                         let s = self.held(y, self.pos[tk as usize]);
                         if s != NONE {
-                            let f = self.edge_freq(b, k, tk).min(self.freq[tk as usize]) + floor;
+                            let mut f = self.edge_freq(b, k, tk).min(self.freq[tk as usize]) + floor;
+                            if self.greedy && self.inner[tk as usize] == tk && self.in_loop(tk, k) {
+                                f = (f * 2).min(SEG_WT);
+                            }
                             self.hint(self.seg_r[s as usize], f);
                         } else if self.vseg[y as usize] == NONE {
                             // That parameter has no register yet: the one a parameter of the signature that
@@ -7312,6 +7764,17 @@ extend Live {
                     self.hint(self.seg_r[s as usize], ast::pick(self.two, self.freq[k as usize], 1u64));
                 }
             }
+        }
+        // The register the generator reads it in (the result's): under greedy mode weigh by actual
+        // return-block execution frequency so a loop value returned after the loop does not override
+        // its loop back-edge coalescing hint.
+        if self.rhint.len() == n as usize && self.rhint[x as usize] != REG_NONE {
+            let rw = if self.greedy && ret_f != 0 {
+                ret_f + 1 + floor
+            } else {
+                self.freq[self.order[dp as usize] as usize] + 1 + floor
+            };
+            self.hint(self.rhint[x as usize], rw);
         }
     }
 
@@ -7570,6 +8033,559 @@ extend Live {
         return best;
     }
 
+    // Re-apply direct block occupancy (`thru`, `part`, `part_any`, `bmask`) of live segment `s`
+    // on register bit `bit`, restricted to blocks stamped `g` in `emark` when `mark_only`.
+    const fn apply_seg_direct(self: &mut Self, s: u32, bit: u64, g: u32, mark_only: bool) {
+        let a = self.sp_at[s as usize];
+        let z = a + self.sp_len[s as usize];
+        for k in a..z {
+            let q = self.sp_q[k as usize];
+            if mark_only && self.emark[q as usize] != g || !self.holds_at(s, q) {
+                continue;
+            }
+            let qi = q as usize;
+            let lo = self.sp_lo[k as usize];
+            let hi = self.sp_hi[k as usize];
+            if lo == 2 * self.base[qi] && hi == 2 * self.base[qi + 1] - 1 {
+                self.thru[qi] |= bit;
+            } else {
+                self.part_any[qi] |= bit;
+                for hp in lo..hi + 1 {
+                    self.part[hp as usize] |= bit;
+                }
+            }
+            self.bmask[qi] |= bit;
+        }
+    }
+
+    // Re-apply predecessor-terminator occupancy of live block-parameter segment `s` on `bit`,
+    // restricted to blocks stamped `g` in `emark` when `mark_only`.
+    const fn apply_seg_param_preds(
+        self: &mut Self,
+        b: &Body,
+        caps: Caps,
+        sets: Sets,
+        s: u32,
+        bit: u64,
+        g: u32,
+        mark_only: bool,
+    ) {
+        let ni = b.insts.len() as u32;
+        let nv = ni + b.params.len() as u32;
+        let sx = self.seg_x[s as usize];
+        if sx < ni || sx >= nv {
+            return;
+        }
+        let dk = self.def_blk[sx as usize];
+        let dp = self.pos[dk as usize];
+        if dp == NONE || !self.holds_at(s, dp) {
+            return;
+        }
+        for pi in self.pat[dk as usize]..self.pat[dk as usize + 1] {
+            let pp = self.pos[self.preds[pi as usize] as usize];
+            if pp == NONE || mark_only && self.emark[pp as usize] != g {
+                continue;
+            }
+            self.part[2 * self.base[pp as usize + 1] as usize - 1] |= bit;
+            if (self.add_ok[pp as usize] & bit) != 0 {
+                self.bmask[pp as usize] |= bit;
+                self.add_ok[pp as usize] = self.addable(pp, caps, sets);
+            }
+        }
+    }
+
+    // Unlink evicted segment `s` from `rhead[r]` and `vseg[seg_x[s]]`.
+    const fn unlink_seg(self: &mut Self, r: u8, s: u32) {
+        let mut prev = NONE;
+        let mut cur = self.rhead[r as usize];
+        for _ in 0..EVICT_SCAN {
+            if cur == NONE {
+                break;
+            }
+            if cur == s {
+                if prev == NONE {
+                    self.rhead[r as usize] = self.rnext[cur as usize];
+                } else {
+                    self.rnext[prev as usize] = self.rnext[cur as usize];
+                }
+                if self.rcount[r as usize] > 0 {
+                    self.rcount[r as usize] -= 1;
+                }
+                break;
+            }
+            prev = cur;
+            cur = self.rnext[cur as usize];
+        }
+        let z = self.seg_x[s as usize] as usize;
+        let mut vp = NONE;
+        let mut vc = self.vseg[z];
+        for _ in 0..SEG_PARTS + 2 {
+            if vc == NONE {
+                break;
+            }
+            if vc == s {
+                if vp == NONE {
+                    self.vseg[z] = self.vnext[vc as usize];
+                } else {
+                    self.vnext[vp as usize] = self.vnext[vc as usize];
+                }
+                break;
+            }
+            vp = vc;
+            vc = self.vnext[vc as usize];
+        }
+    }
+
+    // RAGreedy priority and spill-weight-density eviction (`-O2`/`-O3`): evict 1 or up to 2 lower-priority
+    // or lower-density blocking segments (instructions or block parameters, single- or multi-segment) on
+    // register `r` so `x` takes `r` whole, cleanly un-committing their `thru`/`part`/`bmask` and
+    // predecessor-edge slots and pushing newly homeless values onto bounded `requeue` (max 2 evictions per
+    // value) so outer values split around `x`'s hot loop.
+    fn evict_active(
+        self: &mut Self,
+        b: &Body,
+        want: &Vector<u8>,
+        caps: Caps,
+        sets: Sets,
+        x: u32,
+        dp: u32,
+        st: u32,
+        own: u64,
+        pinm: u64,
+        keep: u64,
+        bare: u64,
+        in_loop_rd: bool,
+        gain: u64,
+    ) u8 {
+        let ni = b.insts.len() as u32;
+        let nv = ni + b.params.len() as u32;
+        let nl = self.lblk.len();
+        let w = want[x as usize];
+        let vf = (w & WANT_V) != 0;
+        let (c, sm, wd) = if vf {
+            (sets.vc, sets.vs, 0u64)
+        } else {
+            (sets.xc, sets.xs, sets.xw)
+        };
+        // Pre-filter candidate registers once across `x`'s live blocks by structural eligibility
+        // (class, call-clobber calmness, and entry-parameter pins) and compute `x`'s live-span size.
+        let mut elig = keep;
+        if (w & WANT_CALLEE) != 0 {
+            elig |= c;
+        }
+        if (w & WANT_SCRATCH) != 0 {
+            elig |= sm | wd;
+        }
+        if vf && (w & WANT_UPPER) != 0 {
+            elig |= sets.vu;
+        }
+        let has_clob = self.clob_at.len() == self.order.len() + 1;
+        let mut x_span: u32 = 0;
+        for i in 0..nl {
+            let q = self.lblk[i];
+            let lo = self.llo[i];
+            let hi = self.lhi[i];
+            x_span += hi - lo + 1;
+            if (elig & sm) != 0 && !self.calm(b, q, lo, hi, false, vf) {
+                if has_clob {
+                    elig &= ~self.clob_in(b, q, lo, hi, false);
+                } else {
+                    elig &= ~sm;
+                }
+            }
+            if (elig & wd) != 0 && !self.calm(b, q, lo, hi, true, false) {
+                if has_clob {
+                    elig &= ~self.clob_in(b, q, lo, hi, true);
+                } else {
+                    elig &= ~wd;
+                }
+            }
+            if q == 0 && (elig & pinm & ~own) != 0 {
+                let mut pm = elig & pinm & ~own;
+                while pm != 0 {
+                    let pr = pm.trailing_zeros();
+                    pm &= pm - 1;
+                    if lo <= self.arr_hi[pr] {
+                        elig &= ~(1u64 << pr as u64);
+                    }
+                }
+            }
+            if elig == 0 {
+                return REG_NONE;
+            }
+        }
+        if x_span == 0 {
+            x_span = 1;
+        }
+        let is_xp = x >= ni && x < nv;
+        let dk = self.order[dp as usize];
+        let mut x_lo = self.lblk[0];
+        let mut x_hi = self.lblk[nl - 1];
+        let mut pg: u32 = 0;
+        if is_xp {
+            self.egen += 1;
+            pg = self.egen;
+            for pi in self.pat[dk as usize]..self.pat[dk as usize + 1] {
+                let pp = self.pos[self.preds[pi as usize] as usize];
+                if pp != NONE {
+                    self.emark[pp as usize] = pg;
+                    x_lo = x_lo.min(pp);
+                    x_hi = x_hi.max(pp);
+                }
+            }
+        }
+        let dp_i = self.lix[dp as usize] as usize;
+        let mut best = REG_NONE;
+        let mut best_nb: usize = 0;
+        let mut best_s0 = NONE;
+        let mut best_s1 = NONE;
+        let mut best_net = gain;
+        let mut regs = elig;
+        while regs != 0 {
+            let r = regs.trailing_zeros() as u8;
+            let bit = 1u64 << r as u64;
+            regs &= ~bit;
+            if self.rhead[r as usize] == NONE || self.rcount[r as usize] == 0 || self.rcount[r as usize] > EVICT_SCAN {
+                continue;
+            }
+            let dp_blk = is_xp && (self.lav[dp_i] & bit) == 0;
+            // Walk live segments on `r`, skipping non-overlapping bounding boxes in O(1), and collect
+            // at most 2 blocking segments.
+            let mut blk_s: [u32; 2] = [NONE, NONE];
+            let mut nb_blk: usize = 0;
+            let mut sum_wt: u64 = 0;
+            let mut sum_span: u32 = 0;
+            let mut any_loop_z = false;
+            let mut ok = true;
+            let mut cur = self.rhead[r as usize];
+            for _ in 0..EVICT_SCAN {
+                if cur == NONE {
+                    break;
+                }
+                let s = cur;
+                cur = self.rnext[cur as usize];
+                if self.seg_hi[s as usize] < x_lo || self.seg_lo[s as usize] > x_hi {
+                    continue;
+                }
+                let mut blocks = false;
+                let a = self.sp_at[s as usize];
+                let z_end = a + self.sp_len[s as usize];
+                for k in a..z_end {
+                    let q = self.sp_q[k as usize];
+                    if !self.holds_at(s, q) {
+                        continue;
+                    }
+                    if (q == dp || self.lin[q as usize] == st) && (self.lav[self.lix[q as usize] as usize] & bit) == 0 || dp_blk && self.emark[q as usize] == pg {
+                        blocks = true;
+                        break;
+                    }
+                }
+                let sz = self.seg_x[s as usize];
+                if !blocks && sz >= ni && sz < nv {
+                    let dzk = self.def_blk[sz as usize];
+                    let dpz = self.pos[dzk as usize];
+                    if dpz != NONE && self.holds_at(s, dpz) {
+                        for pi in self.pat[dzk as usize]..self.pat[dzk as usize + 1] {
+                            let pp = self.pos[self.preds[pi as usize] as usize];
+                            if pp == NONE {
+                                continue;
+                            }
+                            if (pp == dp || self.lin[pp as usize] == st) && (self.lav[self.lix[pp as usize] as usize] & bit) == 0 || dp_blk && self.emark[pp as usize] == pg {
+                                blocks = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+                if !blocks {
+                    continue;
+                }
+                if sz == x || sz >= nv || (want[sz as usize] & WANT_WHOLE) != 0 || sz >= ni && agg_param(
+                    b,
+                    VPARAM | sz - ni,
+                ) || self.evict_cnt[sz as usize] >= 2 {
+                    ok = false;
+                    break;
+                }
+                let single = self.vseg[sz as usize] == s && self.vnext[s as usize] == NONE;
+                if !single && !self.seg_mem[sz as usize] || self.seg_past[sz as usize] && !single {
+                    ok = false;
+                    break;
+                }
+                if nb_blk >= 2 {
+                    ok = false;
+                    break;
+                }
+                blk_s[nb_blk] = s;
+                nb_blk += 1;
+                let sw = ast::pick(
+                    (want[sz as usize] & WANT_REMAT) != 0,
+                    self.seg_wt[s as usize] / 2,
+                    self.seg_wt[s as usize],
+                );
+                sum_wt += sw;
+                sum_span += self.seg_span[s as usize];
+                any_loop_z = any_loop_z || self.seg_loop[s as usize];
+                if sum_wt >= bare * 2 {
+                    ok = false;
+                    break;
+                }
+            }
+            if !ok || nb_blk == 0 || cur != NONE {
+                continue;
+            }
+            // Strict asymmetric priority / hot-loop density relation prevents eviction cycles.
+            let prio_win = bare > sum_wt && !(any_loop_z && !in_loop_rd && sum_span < x_span && sum_wt as u128 * x_span > bare as u128 * sum_span * 2);
+            let dens_win = in_loop_rd && bare as u128 * 2 >= sum_wt && if !any_loop_z {
+                x_span < sum_span && bare as u128 * sum_span > sum_wt as u128 * x_span * 2
+            } else {
+                x_span * 2 <= sum_span && bare as u128 * sum_span > sum_wt as u128 * x_span * 3
+            };
+            if !prio_win && !dens_win {
+                continue;
+            }
+            let net = if prio_win {
+                bare - sum_wt
+            } else if bare > sum_wt / 2 {
+                bare - sum_wt / 2
+            } else {
+                bare / 2
+            };
+            if net <= best_net {
+                continue;
+            }
+            // Tentatively un-commit `blk_s[0..nb_blk]` using exact `sp_*` intervals and re-apply any
+            // surviving sibling segments on `r` in the affected blocks, then verify `room` for `x`.
+            self.egen += 1;
+            let g = self.egen;
+            self.ev.truncate(0);
+            self.ev_k.truncate(0);
+            let mut aff_lo = NONE;
+            let mut aff_hi: u32 = 0;
+            for bi in 0..nb_blk {
+                let s = blk_s[bi];
+                let sa = self.seg_a[s as usize];
+                let a = self.sp_at[s as usize];
+                let z_end = a + self.sp_len[s as usize];
+                for k in a..z_end {
+                    let q = self.sp_q[k as usize];
+                    if !self.holds_at(s, q) {
+                        continue;
+                    }
+                    self.ev_k.push(s);
+                    self.ev_k.push(q);
+                    self.gpool[(self.seg_at[s as usize] + q - sa) as usize] = false;
+                    let qi = q as usize;
+                    if self.emark[qi] != g {
+                        self.emark[qi] = g;
+                        self.ev.push(q);
+                        aff_lo = aff_lo.min(q);
+                        aff_hi = aff_hi.max(q);
+                    }
+                    let lo = self.sp_lo[k as usize];
+                    let hi = self.sp_hi[k as usize];
+                    if lo != 2 * self.base[qi] || hi != 2 * self.base[qi + 1] - 1 {
+                        for hp in lo..hi + 1 {
+                            self.part[hp as usize] &= ~bit;
+                        }
+                    }
+                }
+                let sz = self.seg_x[s as usize];
+                if sz >= ni && sz < nv {
+                    let dzk = self.def_blk[sz as usize];
+                    for pi in self.pat[dzk as usize]..self.pat[dzk as usize + 1] {
+                        let pp = self.pos[self.preds[pi as usize] as usize];
+                        if pp == NONE {
+                            continue;
+                        }
+                        self.part[2 * self.base[pp as usize + 1] as usize - 1] &= ~bit;
+                        if self.emark[pp as usize] != g {
+                            self.emark[pp as usize] = g;
+                            self.ev.push(pp);
+                            aff_lo = aff_lo.min(pp);
+                            aff_hi = aff_hi.max(pp);
+                        }
+                    }
+                }
+            }
+            for j in 0..self.ev.len() {
+                let qi = self.ev[j] as usize;
+                self.thru[qi] &= ~bit;
+                self.part_any[qi] &= ~bit;
+                self.bmask[qi] &= ~bit;
+            }
+            let mut s2 = self.rhead[r as usize];
+            for _ in 0..EVICT_SCAN {
+                if s2 == NONE {
+                    break;
+                }
+                if s2 != blk_s[0] && (nb_blk < 2 || s2 != blk_s[1]) && self.seg_hi[s2 as usize] >= aff_lo && self.seg_lo[s2 as usize] <= aff_hi {
+                    self.apply_seg_direct(s2, bit, g, true);
+                }
+                s2 = self.rnext[s2 as usize];
+            }
+            for j in 0..self.ev.len() {
+                let q = self.ev[j];
+                self.add_ok[q as usize] = self.addable(q, caps, sets);
+            }
+            s2 = self.rhead[r as usize];
+            for _ in 0..EVICT_SCAN {
+                if s2 == NONE {
+                    break;
+                }
+                if s2 != blk_s[0] && (nb_blk < 2 || s2 != blk_s[1]) && self.seg_hi[s2 as usize] >= aff_lo && self.seg_lo[s2 as usize] <= aff_hi {
+                    self.apply_seg_param_preds(b, caps, sets, s2, bit, g, true);
+                }
+                s2 = self.rnext[s2 as usize];
+            }
+            for i in 0..nl {
+                let q = self.lblk[i];
+                if (self.lav[i] & bit) == 0 || is_xp && q == dp || self.emark[q as usize] == g {
+                    if (self.room(b, w, sets, x, q, dp, self.llo[i], self.lhi[i], st, own, pinm, keep, false) & bit) == 0 {
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+            // Restore `blk_s[0..nb_blk]` cleanly.
+            let mut ei: usize = 0;
+            while ei + 1 < self.ev_k.len() {
+                let es = self.ev_k[ei];
+                let eq = self.ev_k[ei + 1];
+                self.gpool[(self.seg_at[es as usize] + eq - self.seg_a[es as usize]) as usize] = true;
+                ei += 2;
+            }
+            for bi in 0..nb_blk {
+                self.apply_seg_direct(blk_s[bi], bit, g, false);
+            }
+            for j in 0..self.ev.len() {
+                let q = self.ev[j];
+                self.add_ok[q as usize] = self.addable(q, caps, sets);
+            }
+            for bi in 0..nb_blk {
+                self.apply_seg_param_preds(b, caps, sets, blk_s[bi], bit, g, false);
+            }
+            if is_xp {
+                self.egen += 1;
+                pg = self.egen;
+                for pi in self.pat[dk as usize]..self.pat[dk as usize + 1] {
+                    let pp = self.pos[self.preds[pi as usize] as usize];
+                    if pp != NONE {
+                        self.emark[pp as usize] = pg;
+                    }
+                }
+            }
+            if ok {
+                best = r;
+                best_nb = nb_blk;
+                best_s0 = blk_s[0];
+                best_s1 = blk_s[1];
+                best_net = net;
+            }
+        }
+        if best == REG_NONE {
+            return REG_NONE;
+        }
+        let bit = 1u64 << best as u64;
+        let win_s: [u32; 2] = [best_s0, best_s1];
+        self.egen += 1;
+        let g = self.egen;
+        self.ev.truncate(0);
+        let mut aff_lo = NONE;
+        let mut aff_hi: u32 = 0;
+        for bi in 0..best_nb {
+            let s = win_s[bi];
+            let sz = self.seg_x[s as usize];
+            let sa = self.seg_a[s as usize];
+            let a = self.sp_at[s as usize];
+            let z_end = a + self.sp_len[s as usize];
+            for k in a..z_end {
+                let q = self.sp_q[k as usize];
+                if !self.holds_at(s, q) {
+                    continue;
+                }
+                self.gpool[(self.seg_at[s as usize] + q - sa) as usize] = false;
+                let qi = q as usize;
+                if self.emark[qi] != g {
+                    self.emark[qi] = g;
+                    self.ev.push(q);
+                    aff_lo = aff_lo.min(q);
+                    aff_hi = aff_hi.max(q);
+                }
+                let lo = self.sp_lo[k as usize];
+                let hi = self.sp_hi[k as usize];
+                if lo != 2 * self.base[qi] || hi != 2 * self.base[qi + 1] - 1 {
+                    for hp in lo..hi + 1 {
+                        self.part[hp as usize] &= ~bit;
+                    }
+                }
+            }
+            if sz >= ni && sz < nv {
+                let dzk = self.def_blk[sz as usize];
+                for pi in self.pat[dzk as usize]..self.pat[dzk as usize + 1] {
+                    let pp = self.pos[self.preds[pi as usize] as usize];
+                    if pp == NONE {
+                        continue;
+                    }
+                    self.part[2 * self.base[pp as usize + 1] as usize - 1] &= ~bit;
+                    if self.emark[pp as usize] != g {
+                        self.emark[pp as usize] = g;
+                        self.ev.push(pp);
+                        aff_lo = aff_lo.min(pp);
+                        aff_hi = aff_hi.max(pp);
+                    }
+                }
+            }
+        }
+        for bi in 0..best_nb {
+            self.unlink_seg(best, win_s[bi]);
+        }
+        for j in 0..self.ev.len() {
+            let qi = self.ev[j] as usize;
+            self.thru[qi] &= ~bit;
+            self.part_any[qi] &= ~bit;
+            self.bmask[qi] &= ~bit;
+        }
+        let mut s2 = self.rhead[best as usize];
+        for _ in 0..EVICT_SCAN {
+            if s2 == NONE {
+                break;
+            }
+            if self.seg_hi[s2 as usize] >= aff_lo && self.seg_lo[s2 as usize] <= aff_hi {
+                self.apply_seg_direct(s2, bit, g, true);
+            }
+            s2 = self.rnext[s2 as usize];
+        }
+        for j in 0..self.ev.len() {
+            let q = self.ev[j];
+            self.add_ok[q as usize] = self.addable(q, caps, sets);
+        }
+        s2 = self.rhead[best as usize];
+        for _ in 0..EVICT_SCAN {
+            if s2 == NONE {
+                break;
+            }
+            if self.seg_hi[s2 as usize] >= aff_lo && self.seg_lo[s2 as usize] <= aff_hi {
+                self.apply_seg_param_preds(b, caps, sets, s2, bit, g, true);
+            }
+            s2 = self.rnext[s2 as usize];
+        }
+        for bi in 0..best_nb {
+            let bz = self.seg_x[win_s[bi] as usize] as usize;
+            if bi == 1 && bz == self.seg_x[win_s[0] as usize] as usize {
+                continue;
+            }
+            self.evict_cnt[bz] += 1;
+            if self.vseg[bz] == NONE {
+                self.segd[bz] = false;
+                self.seg_mem[bz] = false;
+                self.seg_past[bz] = false;
+                self.requeue.push(bz as u32);
+            }
+        }
+        return best;
+    }
+
     // Evict an idle holder `z` from a loop `h` that does not contain `x`'s definition, giving `x` a
     // partial segment (`lbest`) in `h` when loop read savings beat `x`'s entry loads, `z`'s store/exit
     // reloads, and `gain`.
@@ -7592,9 +8608,10 @@ extend Live {
         let nv = ni + b.params.len() as u32;
         let nl = self.lblk.len();
         let dk = self.order[dp as usize];
-        // Collect up to 4 candidate loops where `x` is loop-invariant and read.
-        let mut lhdrs: [u32; 4] = [NONE, NONE, NONE, NONE];
-        let mut lwgts: [u64; 4] = [0, 0, 0, 0];
+        // Collect up to 8 candidate loops (4 at -O0/-O1) where `x` is loop-invariant and read, keeping the hottest.
+        let lcap: usize = ast::pick(self.greedy, 8, 4);
+        let mut lhdrs: [u32; 8] = [NONE, NONE, NONE, NONE, NONE, NONE, NONE, NONE];
+        let mut lwgts: [u64; 8] = [0, 0, 0, 0, 0, 0, 0, 0];
         let mut ncand: usize = 0;
         for i in 0..nl {
             if self.lnow[i] == 0 {
@@ -7613,10 +8630,21 @@ extend Live {
                     }
                     if at < ncand {
                         lwgts[at] += self.lnow[i];
-                    } else if ncand < 4 {
+                    } else if ncand < lcap {
                         lhdrs[ncand] = h;
                         lwgts[ncand] = self.lnow[i];
                         ncand += 1;
+                    } else if self.greedy {
+                        let mut min_j: usize = 0;
+                        for j in 1..lcap {
+                            if lwgts[j] < lwgts[min_j] {
+                                min_j = j;
+                            }
+                        }
+                        if self.lnow[i] > lwgts[min_j] {
+                            lhdrs[min_j] = h;
+                            lwgts[min_j] = self.lnow[i];
+                        }
                     }
                 }
                 h = self.parent[h as usize];
@@ -7629,6 +8657,9 @@ extend Live {
         let mut best_s = NONE;
         let mut best_h = NONE;
         let mut best_net = gain;
+        let mut best_zread: u64 = 0;
+        let np = self.order.len();
+        let has_calls = self.cfirst.len() == np;
         let reg_all = ast::pick(
             (want[x as usize] & WANT_V) != 0,
             sets.vc | sets.vs | sets.vu,
@@ -7710,10 +8741,11 @@ extend Live {
                     continue;
                 }
                 let z = self.seg_x[s as usize];
+                let dz = self.def_blk[z as usize];
                 if (want[z as usize] & (WANT_WHOLE | WANT_REMAT)) != 0 || z >= nv || z >= ni && agg_param(
                     b,
                     VPARAM | z - ni,
-                ) || self.seg_past[z as usize] {
+                ) || self.seg_past[z as usize] || self.greedy && self.in_loop(h, dz) {
                     continue;
                 }
                 self.egen += 2;
@@ -7721,17 +8753,32 @@ extend Live {
                 for u in self.su_at[z as usize]..self.su_at[z as usize + 1] {
                     self.emark[self.su[u as usize] as usize] = g;
                 }
-                self.emark[self.pos[self.def_blk[z as usize] as usize] as usize] = g;
+                let dz_pos = self.pos[dz as usize];
+                self.emark[dz_pos as usize] = g;
                 self.ev.truncate(0);
                 let mut ok = true;
+                let mut zread_cost: u64 = 0;
                 for i in 0..nl {
                     let q = self.lblk[i];
                     if !self.in_loop(h, self.order[q as usize]) || (self.lav[i] & bit) != 0 {
                         continue;
                     }
-                    if (self.thru[q as usize] & bit) == 0 || self.emark[q as usize] == g || !self.holds_at(s, q) || (self.part[2 * self.base[q as usize + 1] as usize - 1] & bit) != 0 {
+                    if (self.thru[q as usize] & bit) == 0 || !self.holds_at(s, q) || (self.part[2 * self.base[q as usize + 1] as usize - 1] & bit) != 0 || q == dz_pos {
                         ok = false;
                         break;
+                    }
+                    if self.emark[q as usize] == g {
+                        if !self.greedy {
+                            ok = false;
+                            break;
+                        }
+                        let fk = self.freq[self.order[q as usize] as usize];
+                        let in_call = has_calls && self.cfirst[q as usize] != NONE;
+                        zread_cost += ast::pick(in_call, 2 * fk, fk);
+                        if xcost + zread_cost + best_net >= lgain {
+                            ok = false;
+                            break;
+                        }
                     }
                     self.ev.push(q);
                 }
@@ -7773,8 +8820,7 @@ extend Live {
                     self.add_ok[q] = self.addable(q as u32, caps, sets);
                     self.emark[q] = g + 1;
                 }
-                let dz = self.def_blk[z as usize];
-                let mut zcost = if self.seg_mem[z as usize] {
+                let mut zcost = zread_cost + if self.seg_mem[z as usize] {
                     0u64
                 } else if self.parent[h as usize] != NONE {
                     let ph = self.parent[h as usize];
@@ -7828,6 +8874,7 @@ extend Live {
                     best_s = s;
                     best_h = h;
                     best_net = lgain - total_cost;
+                    best_zread = zread_cost;
                     let k = replace(&mut self.evb, Vector::<u32>::new());
                     self.evb = replace(&mut self.ev, k);
                 }
@@ -7835,6 +8882,10 @@ extend Live {
         }
         if best == REG_NONE {
             return REG_NONE;
+        }
+        if best_zread != 0 && self.greedy {
+            let old_w = self.seg_wt[best_s as usize];
+            self.seg_wt[best_s as usize] = old_w - old_w.min(best_zread);
         }
         let bit = 1u64 << best as u64;
         for j in 0..self.evb.len() {
@@ -7999,7 +9050,12 @@ extend Live {
                     rem_loop = self.inner[k as usize] != NONE && !self.rare[k as usize];
                 }
             }
-            let try_span = rem_any != 0 && (in_loop_rd && rem_load > FREQ_ENTRY || !in_loop_rd && rem_load >= 2 * FREQ_ENTRY);
+            let cs = sets.xc | sets.vc;
+            let try_span = if self.greedy {
+                rem_any != 0 && (rem_load >= FREQ_ENTRY / 4 || (rem_any & ~cs) != 0 && rem_load > 0)
+            } else {
+                rem_any != 0 && (in_loop_rd && rem_load > FREQ_ENTRY || !in_loop_rd && rem_load >= 2 * FREQ_ENTRY)
+            };
             if !try_span && !rem_loop {
                 break;
             }
@@ -8026,10 +9082,9 @@ extend Live {
         }
     }
 
-    fn spans(self: &mut Self, b: &Body, dp: u32, st: u32, r: u8, fresh: bool) u64 {
-        self.ensure_pred_ec(b);
-        let nl = self.lblk.len();
-        let bit = 1u64 << r as u64;
+    // Run connected-component profit analysis over `lblk` blocks where `self.sp_ok[i]` is true,
+    // populating `self.lkeep` and returning the total net load savings.
+    fn spans_run(self: &mut Self, b: &Body, dp: u32, st: u32, nl: usize) u64 {
         self.lcomp.truncate(0);
         self.lcomp.reserve(nl);
         for i in 0..nl {
@@ -8040,13 +9095,13 @@ extend Live {
         fill(&mut self.lbad, nl, false);
         fill(&mut self.lkeep, nl, false);
         for i in 0..nl {
-            if (self.lav[i] & bit) == 0 {
+            if !self.sp_ok[i] {
                 continue;
             }
             let t = term(b, self.order[self.lblk[i] as usize]);
             for e in 0..edge_count(t) {
                 let sp = self.pos[b.edge_target(edge_of(b, t, e)) as usize];
-                if sp == NONE || sp == dp || self.lin[sp as usize] != st || (self.lav[self.lix[sp as usize] as usize] & bit) == 0 {
+                if sp == NONE || sp == dp || self.lin[sp as usize] != st || !self.sp_ok[self.lix[sp as usize] as usize] {
                     continue;
                 }
                 let ra = self.group(i as u32);
@@ -8057,7 +9112,7 @@ extend Live {
             }
         }
         for i in 0..nl {
-            if (self.lav[i] & bit) == 0 {
+            if !self.sp_ok[i] {
                 continue;
             }
             let g = self.group(i as u32) as usize;
@@ -8070,7 +9125,7 @@ extend Live {
             for j in self.pat[k as usize]..self.pat[k as usize + 1] {
                 let p = self.preds[j as usize];
                 let pp = self.pos[p as usize];
-                if pp == NONE || (pp == dp || self.lin[pp as usize] == st) && (self.lav[self.lix[pp as usize] as usize] & bit) != 0 {
+                if pp == NONE || (pp == dp || self.lin[pp as usize] == st) && self.sp_ok[self.lix[pp as usize] as usize] {
                     continue;
                 }
                 let c = self.pred_ec[j as usize];
@@ -8083,7 +9138,7 @@ extend Live {
         }
         let mut total: u64 = 0;
         for i in 0..nl {
-            if (self.lav[i] & bit) == 0 {
+            if !self.sp_ok[i] {
                 continue;
             }
             let g = self.group(i as u32) as usize;
@@ -8093,6 +9148,111 @@ extend Live {
             self.lkeep[i] = true;
             if g == i {
                 total += self.lgain[g] - self.lcost[g];
+            }
+        }
+        return total;
+    }
+
+    fn spans(self: &mut Self, b: &Body, dp: u32, st: u32, r: u8, fresh: bool) u64 {
+        self.ensure_pred_ec(b);
+        let nl = self.lblk.len();
+        let bit = 1u64 << r as u64;
+        fill(&mut self.sp_ok, nl, false);
+        for i in 0..nl {
+            self.sp_ok[i] = (self.lav[i] & bit) != 0;
+        }
+        if !self.greedy {
+            let mut total = self.spans_run(b, dp, st, nl);
+            if fresh {
+                total = total - total.min(self.save);
+            }
+            return total;
+        }
+        // Under greedy splitting, isolate blocks entered by late edges from outside `r` so a late edge
+        // on a downstream join never poisons an upstream hot loop or pre-call region, and also test
+        // pruning non-loop merge blocks whose external reload cost from a call block exceeds their own
+        // local load savings (taking the strictly better profit of the two).
+        fill(&mut self.sp_ec, nl, 0);
+        fill(&mut self.sp_bad, nl, false);
+        let mut any_bad = false;
+        for i in 0..nl {
+            if !self.sp_ok[i] {
+                continue;
+            }
+            let q = self.lblk[i];
+            if q == dp {
+                continue;
+            }
+            let k = self.order[q as usize];
+            for j in self.pat[k as usize]..self.pat[k as usize + 1] {
+                let p = self.preds[j as usize];
+                let pp = self.pos[p as usize];
+                if pp == NONE || (pp == dp || self.lin[pp as usize] == st) && self.sp_ok[self.lix[pp as usize] as usize] {
+                    continue;
+                }
+                let c = self.pred_ec[j as usize];
+                if c == u64::MAX {
+                    self.sp_bad[i] = true;
+                    any_bad = true;
+                } else {
+                    self.sp_ec[i] += c;
+                }
+            }
+        }
+        if any_bad {
+            for _ in 0..4u32 {
+                let mut changed = false;
+                for i in 0..nl {
+                    if self.sp_ok[i] && self.sp_bad[i] {
+                        self.sp_ok[i] = false;
+                        changed = true;
+                        let k = self.order[self.lblk[i] as usize];
+                        let lt = self.late_target(b, k);
+                        if lt != NONE {
+                            let lp = self.pos[lt as usize];
+                            if lp != NONE && (lp == dp || self.lin[lp as usize] == st) {
+                                let li = self.lix[lp as usize] as usize;
+                                if self.sp_ok[li] && !self.sp_bad[li] {
+                                    self.sp_bad[li] = true;
+                                }
+                            }
+                        }
+                    }
+                }
+                if !changed {
+                    break;
+                }
+            }
+        }
+        let mut total = self.spans_run(b, dp, st, nl);
+        let mut any_prune = false;
+        for i in 0..nl {
+            if !self.sp_ok[i] || self.sp_ec[i] <= self.lnow[i] {
+                continue;
+            }
+            let k = self.order[self.lblk[i] as usize];
+            if self.inner[k as usize] == NONE {
+                let g = self.group(i as u32) as usize;
+                if !self.lkeep[i] || self.lcost[g] != 0 {
+                    any_prune = true;
+                    break;
+                }
+            }
+        }
+        if any_prune {
+            let saved = replace(&mut self.lkeep, Vector::<bool>::new());
+            self.sp_keep2 = saved;
+            for i in 0..nl {
+                if self.sp_ok[i] && self.sp_ec[i] > self.lnow[i] && self.inner[self.order[self.lblk[i] as usize] as usize] == NONE {
+                    self.sp_ok[i] = false;
+                }
+            }
+            let total2 = self.spans_run(b, dp, st, nl);
+            if total2 > total {
+                total = total2;
+            } else {
+                let prev = replace(&mut self.sp_keep2, Vector::<bool>::new());
+                self.lkeep = prev;
             }
         }
         if fresh {
@@ -8138,10 +9298,17 @@ extend Live {
         let bit = 1u64 << r as u64;
         let mut a = NONE;
         let mut bb: u32 = 0;
+        let track_seg = self.greedy && self.after.len() == 0;
+        let sp0 = self.sp_q.len() as u32;
+        let mut sw: u64 = 0;
+        let mut sspan: u32 = 0;
+        let mut all_kept = true;
+        let mut has_loop = false;
         self.sgen += 1;
         let st = self.sgen;
         for i in 0..nl {
             if !self.lbest[i] {
+                all_kept = false;
                 continue;
             }
             let q = self.lblk[i];
@@ -8150,18 +9317,36 @@ extend Live {
                 a = q;
             }
             bb = q;
-            if self.llo[i] == 2 * self.base[q as usize] && self.lhi[i] == 2 * self.base[q as usize + 1] - 1 {
+            let lo = self.llo[i];
+            let hi = self.lhi[i];
+            if lo == 2 * self.base[q as usize] && hi == 2 * self.base[q as usize + 1] - 1 {
                 self.thru[q as usize] |= bit;
             } else {
                 self.part_any[q as usize] |= bit;
-                for hp in self.llo[i]..self.lhi[i] + 1 {
+                for hp in lo..hi + 1 {
                     self.part[hp as usize] |= bit;
                 }
             }
             self.bmask[q as usize] |= bit;
             self.add_ok[q as usize] = self.addable(q, caps, sets);
+            if track_seg {
+                self.sp_q.push(q);
+                self.sp_lo.push(lo);
+                self.sp_hi.push(hi);
+                sw += self.lnow[i];
+                sspan += hi - lo + 1;
+                let bk = self.order[q as usize];
+                if self.lnow[i] != 0 && self.inner[bk as usize] != NONE && !self.rare[bk as usize] {
+                    has_loop = true;
+                }
+            }
         }
         if a == NONE {
+            if track_seg {
+                self.sp_q.truncate(sp0 as usize);
+                self.sp_lo.truncate(sp0 as usize);
+                self.sp_hi.truncate(sp0 as usize);
+            }
             return;
         }
         self.vnext.push(self.vseg[x]);
@@ -8177,23 +9362,85 @@ extend Live {
             self.gpool.push(self.lsel[q as usize] == st);
         }
         self.segd[x] = true;
-        if x < ni || x >= ni + b.params.len() || self.lsel[dp as usize] != st {
-            return;
-        }
-        let k = self.order[dp as usize];
-        for i in self.pat[k as usize]..self.pat[k as usize + 1] {
-            let pp = self.pos[self.preds[i as usize] as usize];
-            if pp != NONE {
-                self.part[2 * self.base[pp as usize + 1] as usize - 1] |= bit;
-                // A block with no room for one more home (`edge_room` gave the register): its temporaries
-                // take the register before the terminator.
-                if (self.add_ok[pp as usize] & bit) != 0 {
-                    self.bmask[pp as usize] |= bit;
-                    self.add_ok[pp as usize] = self.addable(pp, caps, sets);
+        let mut lo_t = a;
+        let mut hi_t = bb;
+        if x >= ni && x < ni + b.params.len() && self.lsel[dp as usize] == st {
+            let k = self.order[dp as usize];
+            for i in self.pat[k as usize]..self.pat[k as usize + 1] {
+                let pp = self.pos[self.preds[i as usize] as usize];
+                if pp != NONE {
+                    lo_t = lo_t.min(pp);
+                    hi_t = hi_t.max(pp);
+                    self.part[2 * self.base[pp as usize + 1] as usize - 1] |= bit;
+                    // A block with no room for one more home (`edge_room` gave the register): its temporaries
+                    // take the register before the terminator.
+                    if (self.add_ok[pp as usize] & bit) != 0 {
+                        self.bmask[pp as usize] |= bit;
+                        self.add_ok[pp as usize] = self.addable(pp, caps, sets);
+                    }
                 }
             }
         }
+        if track_seg {
+            if all_kept {
+                let bare = self.wt[x] + ast::pick(x >= ni, self.freq[self.def_blk[x] as usize], 0u64);
+                sw = sw.max(bare);
+            } else if self.lsel[dp as usize] == st {
+                sw += self.freq[self.order[dp as usize] as usize];
+            }
+            self.seg_wt.push(sw);
+            self.seg_span.push(sspan.max(1));
+            self.seg_loop.push(has_loop);
+            self.seg_lo.push(lo_t);
+            self.seg_hi.push(hi_t);
+            self.sp_at.push(sp0);
+            self.sp_len.push(self.sp_q.len() as u32 - sp0);
+            self.rcount[r as usize] += 1;
+        }
     }
+}
+
+fn heap_push(h: &mut Vector<u64>, v: u64) {
+    let mut i = h.len();
+    h.push(v);
+    while i > 0 {
+        let p = (i - 1) / 2;
+        if h[p] >= h[i] {
+            break;
+        }
+        let tmp = h[p];
+        h[p] = h[i];
+        h[i] = tmp;
+        i = p;
+    }
+}
+
+fn heap_pop(h: &mut Vector<u64>) u64 {
+    let top = h[0];
+    let last = h.pop().unwrap();
+    let n = h.len();
+    if n == 0 {
+        return top;
+    }
+    h[0] = last;
+    let mut i: usize = 0;
+    while 2 * i + 1 < n {
+        let l = 2 * i + 1;
+        let r = l + 1;
+        let best = if r < n && h[r] > h[l] {
+            r
+        } else {
+            l
+        };
+        if h[i] >= h[best] {
+            break;
+        }
+        let tmp = h[i];
+        h[i] = h[best];
+        h[best] = tmp;
+        i = best;
+    }
+    return top;
 }
 
 /// Whether lane comparison `x` of vectors of type `ty` reads its operand (the first one when `first`) as

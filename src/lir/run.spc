@@ -49,6 +49,7 @@ pub(package) struct Run {
     // Per body, the parameters whose memory a call of it may write (`effects`).
     wargs: Vector<u64>,
     shape: Vector<bool>,
+    pre_insts: Vector<u32>,
     always: Vector<bool>, // per body, whether its function is `@always_inline` (`Sym.always`)
     // Per body, whether its one call is the only reference the package makes to it, and only its own
     // unit may name it (`Sym.internal` or local, not `@used`): its copy there replaces it, so it inlines
@@ -90,11 +91,14 @@ pub(package) struct Run {
     // The keys hash the line rows' values (`ch::body_hash`): with debug information, which reads them, or
     // with a constant-time body, whose check reports them (`lir::ct`).
     lines: bool,
+    // Global PGO hot-site block count threshold (99% cumulative execution cutoff; 0 when no PGO counts).
+    pgo_hot: u64,
 }
 
 // `Run::use_cache` hashes every setting of a package: a field added to it is added there. (The dyn
-// tables' facts, `Package::dyn_used`, `dyn_own` and `dyn_tabs`, are no setting: no pass reads them.)
-static_assert(sizeof(usize) != 8 || sizeof(Package) == 1040, "use_cache hashes every setting of a package");
+// tables' facts, `Package::dyn_used`, `dyn_own` and `dyn_tabs`, and the native IPRA tables,
+// `ipra_clob`, `ipra_owner` and `ipra_scc`, are no setting: no pass reads them.)
+static_assert(sizeof(usize) != 8 || sizeof(Package) == 1136, "use_cache hashes every setting of a package");
 
 // The result of an earlier build's job (`Run::cached`): the form callers inline, the final form, the
 // inliner facts, the post-opt summary, the hash of what callers read of them and the entry's place.
@@ -236,10 +240,16 @@ extend Run {
                 }
             }
         }
+        // Pre-optimization instruction counts for `levels()` so clean and held-TU builds order SCCs identically.
+        let mut pre_insts = Vector::<u32>::with_capacity(n);
+        for k in 0..held as usize {
+            pre_insts.push(bodies[k].insts.len() as u32);
+        }
         // A held body's facts are the ones its unit's build found.
         for k in held as usize..n {
             let f = hd.flags[k - held as usize];
             shape[k] = (f & HELD_SHAPE) != 0;
+            pre_insts.push(hd.pre_insts[k - held as usize]);
             ok[k] = if (f & HELD_OK) != 0 {
                 il::facts(&bodies[k], cf.inline) | sole[k] as u8 * il::IL_SOLE
             } else {
@@ -247,7 +257,7 @@ extend Run {
             };
         }
         let mut level = Vector::<u32>::new();
-        levels(p, &bodies, held, &ok, n, &call_at, &calls, &shape, &mut level);
+        levels(p, &pre_insts, n, &call_at, &calls, &shape, &mut level);
         let mut top: u32 = 0;
         for i in 0..n {
             top = top.max(level[i]);
@@ -301,6 +311,7 @@ extend Run {
                 sums.push(BodySum { fx: fx[k], ret_flags: 0, wargs: wargs[k], esc: esc[k], ret_lo: 0, ret_hi: 0 });
             }
         }
+        let pgo_hot = pgo_hot_threshold(&bodies);
         return Run {
             edges: edges,
             order: order,
@@ -312,6 +323,7 @@ extend Run {
             calls: calls,
             wargs: wargs,
             shape: shape,
+            pre_insts: pre_insts,
             unit: unit,
             always: always,
             sole: sole,
@@ -334,6 +346,7 @@ extend Run {
             reused: UnsafeCell::<u32>::new(0),
             verify: stdlib::env_is("SC_OPT_CACHE_VERIFY", "1"),
             lines: true,
+            pgo_hot: pgo_hot,
         };
     }
 
@@ -403,6 +416,7 @@ extend Run {
         h.w(cf.loops.unswitch as u64 | cf.loops.rotate as u64 << 32);
         h.w(cf.loops.vector as u64 | cf.loops.interleave as u64 << 32);
         h.w(cf.loops.fin as u64 | self.inline as u64 << 32);
+        h.w(self.pgo_hot);
         let n = unsafe (*self.bodies.get()).len();
         self.oc = oc::Cache::open(dir, h.key(), p, n);
         // A held body's result is the one its unit's build made.
@@ -512,7 +526,11 @@ extend Run {
         r.load_sums(p, j, b, &rd, &mut sc.o);
         // The switches as compares and branches, before the first walk, which simplifies them (a test that
         // returns a value on either side returns a select).
+        let sw_nb1 = b.blocks.len();
         let lowered = p.switch_tree && sws::lower(b, p.ptr_bytes, p.switch_tables);
+        if lowered {
+            sync_switch_counts(b, sw_nb1);
+        }
         if inlined || lowered {
             sc.o.forget();
         }
@@ -596,7 +614,9 @@ extend Run {
         }
         // Without tables of constants (`Package.switch_tables`), a switch the walk gave arguments (its cases'
         // forwarding blocks merged into its edges) lowers once more.
+        let sw_nb2 = b.blocks.len();
         if p.switch_tree && !p.switch_tables && sws::lower(b, p.ptr_bytes, false) {
+            sync_switch_counts(b, sw_nb2);
             sc.o.forget();
             let _ = sc.o.run(p, b, true);
         }
@@ -619,7 +639,8 @@ extend Run {
         // final form): it splits its copy.
         let vec = p.cpu_of(b).vector;
         let mut wpre = Option::<Body>::None;
-        if vec != 0 && r.inline && r.shape[j as usize] && !b.naked && (il::bounded(b, r.cf.inline) || r.always[j as usize]) && wd::has_wide(
+        let can_inline_size = il::bounded(b, r.cf.inline) || r.pgo_hot != 0 && il::bounded_pgo(b, r.cf.inline);
+        if vec != 0 && r.inline && r.shape[j as usize] && !b.naked && (can_inline_size || r.always[j as usize]) && wd::has_wide(
             b,
             vec,
         ) {
@@ -655,7 +676,7 @@ extend Run {
             let _ = sc.o.run(p, b, true);
         }
         let snap = r.inline && r.shape[j as usize] && bu.vector != 0 && !packed(b);
-        let want = snap && (il::bounded(b, r.cf.inline) || r.always[j as usize]);
+        let want = snap && (il::bounded(b, r.cf.inline) || r.pgo_hot != 0 && il::bounded_pgo(b, r.cf.inline) || r.always[j as usize]);
         // A straight body (`Opt::straight`) keeps this form until the packing, which copies it: that copy
         // serves.
         let straight = want && sc.o.straight(p, b);
@@ -866,7 +887,8 @@ extend Run {
             recycle(&mut sc, fin);
         }
         // An `@always_inline` body inlines whatever its size, as does one whose call is its only reference.
-        let facts = if fits && (il::bounded(b, r.cf.inline) || r.always[j as usize] || r.sole[j as usize]) {
+        let pgo_fit = r.pgo_hot != 0 && il::bounded_pgo(b, r.cf.inline);
+        let facts = if fits && (il::bounded(b, r.cf.inline) || pgo_fit || r.always[j as usize] || r.sole[j as usize]) {
             il::facts(b, r.cf.inline) | r.sole[j as usize] as u8 * il::IL_SOLE
         } else {
             0u8
@@ -1175,6 +1197,7 @@ extend Run {
         // Scalar quotients by a constant stay for the loop vectorizer until the loop transforms ran.
         sc.o.defer_div = self.cf.loops.vector != 0 && p.cpu.vector != 0;
         sc.o.deferred = deferred;
+        sc.il.pgo_hot = self.pgo_hot;
     }
 
     // Whether every defined function symbol in `b.syms` of strictly lower level than `j` has finished.
@@ -1426,6 +1449,11 @@ extend Run {
         return self.shape[k as usize];
     }
 
+    /// Pre-optimization instruction count of body `k`, used by `levels()` and persisted in `lir::hold`.
+    pub(package) const fn pre_insts_of(self: &Self, k: u32) u32 {
+        return self.pre_insts[k as usize];
+    }
+
     /// The key of the optimizer's entry body `k` keeps (`lir::ocache`), 0 when none or without the cache.
     pub(package) const fn entry_of(self: &Self, k: u32) u128 {
         if !self.oc.on {
@@ -1545,33 +1573,250 @@ pub(package) fn job(ctx: *mut void, j: u32) {
 /// `hot`, each one that ran, of no section of its own, goes to `.text.hot`, which the ELF linkers place
 /// before the other text, so the code that runs lies together. Whether the profile names a function: a
 /// profile of another program changes nothing.
-pub(package) fn profile_use(pk: &mut Package, prof: &Map<u64, Vector<u64>>, hot: bool) bool {
+pub(package) fn profile_use(pk: &mut Package, prof: &Map<u64, Vector<u64>>) bool {
     let mut named = false;
+    let mut max_peak: u64 = 0;
+    let mut works = Vector::<u64>::new();
+    let mut total_work: u128 = 0;
     for k in 0..pk.syms.len() {
         let y = pk.syms[k];
-        named = named || y.kind == SK_FUNC && y.def != NONE && prof.get(&ast::fnv(pk.spell(y.name))).is_some();
+        if y.kind == SK_FUNC && y.def != NONE {
+            if let Some(cs) = prof.get(&ast::fnv(pk.spell(y.name))) {
+                named = true;
+                if cs.len() != 0 {
+                    let mut sum: u64 = 0;
+                    let mut peak: u64 = 0;
+                    for bi in 0..cs.len() {
+                        let c = (*cs)[bi];
+                        sum = sum.saturating_add(c);
+                        if c > peak {
+                            peak = c;
+                        }
+                    }
+                    if peak > max_peak {
+                        max_peak = peak;
+                    }
+                    if sum != 0 {
+                        works.push(sum);
+                        total_work += sum;
+                    }
+                }
+            }
+        }
     }
     if !named {
         return false;
     }
-    let hs = pk.name(".text.hot");
+    // Place genuinely hot functions (top 99.5% of cumulative executed blocks) in hot text for iTLB/L1i
+    // density; lukewarm once-run functions stay in default text, and unexecuted functions go to cold text.
+    let mut work_cut: u64 = 1;
+    if max_peak >= 1024 && works.len() != 0 {
+        works.sort();
+        let mut acc: u128 = 0;
+        let mut i = works.len();
+        while i > 0 {
+            i -= 1;
+            let w = works[i];
+            acc += w;
+            work_cut = w;
+            if acc * 100 >= total_work * 95 {
+                break;
+            }
+        }
+        if work_cut < 64 {
+            work_cut = 64;
+        }
+    }
     let mut disp = Vector::<u64>::new();
     for k in 0..pk.syms.len() {
         let y = pk.syms[k];
-        if y.kind != SK_FUNC || y.def == NONE || y.always {
+        if y.kind != SK_FUNC || y.def == NONE || y.always || pk.bodies[y.def as usize].naked {
             continue;
         }
-        if prof.get(&ast::fnv(pk.spell(y.name))).is_none() {
-            disp.truncate(0);
-            let _ = il::dispatch_of(pk, &pk.bodies[y.def as usize], true, &mut disp);
-            if disp.len() == 0 {
-                pk.syms.index_mut(k).cold = true;
-            }
-        } else if hot && y.sect == NONE {
-            pk.syms.index_mut(k).sect = hs;
+        let nm = pk.spell(y.name);
+        let slow_abi = y.cold || nm.ends_with("__grow_for") || nm.ends_with("__rehash_to");
+        switch prof.get(&ast::fnv(nm)) {
+            None => {
+                disp.truncate(0);
+                let _ = il::dispatch_of(pk, &pk.bodies[y.def as usize], true, &mut disp);
+                if disp.len() == 0 {
+                    pk.syms.index_mut(k).cold = true;
+                }
+            },
+            Some(cs) => {
+                if cs.len() == 0 {
+                    // Single-number function-total profile entry (`profile_parse` clears len==1): function ran.
+                    if !slow_abi && y.sect == NONE {
+                        pk.syms.index_mut(k).hot = true;
+                    }
+                    continue;
+                }
+                let b = pk.bodies.index_mut(y.def as usize);
+                let entry = (*cs)[0];
+                let mut peak = entry;
+                let mut work: u64 = entry;
+                for bi in 1..cs.len() {
+                    let c = (*cs)[bi];
+                    work = work.saturating_add(c);
+                    if c > peak {
+                        peak = c;
+                    }
+                }
+                if b.counts.len() != b.blocks.len() && cs.len() == b.blocks.len() {
+                    b.counts.truncate(0);
+                    b.counts.extend_copy(cs);
+                    if entry != 0 {
+                        for bi in 0..cs.len() {
+                            if (*cs)[bi] == 0 {
+                                b.blocks.index_mut(bi).flags |= BLOCK_UNLIKELY;
+                            }
+                        }
+                    }
+                }
+                if entry == 0 && peak == 0 {
+                    disp.truncate(0);
+                    let _ = il::dispatch_of(pk, &pk.bodies[y.def as usize], true, &mut disp);
+                    if disp.len() == 0 {
+                        pk.syms.index_mut(k).cold = true;
+                    }
+                } else if !slow_abi && y.sect == NONE && (work >= work_cut || peak >= work_cut) {
+                    pk.syms.index_mut(k).hot = true;
+                }
+            },
         }
     }
     return true;
+}
+
+// Compute the package-wide PGO hot block-count threshold (top 99% of cumulative executed blocks across
+// all profiled bodies), or 0 when no body carries PGO block counts.
+fn pgo_hot_threshold(bodies: &Vector<Body>) u64 {
+    let mut vals = Vector::<u64>::new();
+    let mut total: u128 = 0;
+    let mut max_c: u64 = 0;
+    for j in 0..bodies.len() {
+        let b = &bodies[j];
+        if b.counts.len() == b.blocks.len() && b.counts.len() != 0 && b.counts[0] != 0 {
+            for k in 0..b.counts.len() {
+                let c = b.counts[k];
+                if c != 0 {
+                    vals.push(c);
+                    total += c;
+                    if c > max_c {
+                        max_c = c;
+                    }
+                }
+            }
+        }
+    }
+    if vals.len() == 0 {
+        return 0;
+    }
+    if max_c < 64 {
+        return max_c;
+    }
+    vals.sort();
+    let mut acc: u128 = 0;
+    let mut thresh = max_c;
+    let mut i = vals.len();
+    while i > 0 {
+        i -= 1;
+        let c = vals[i];
+        acc += c;
+        thresh = c;
+        if acc * 100 >= total * 90 {
+            break;
+        }
+    }
+    return thresh.max(64u64);
+}
+
+// Propagate `b.counts` into blocks appended by `switches::lower` (`nb0..b.blocks.len()`), preserving
+// `b.counts.len() == b.blocks.len()` across switch-tree lowering.
+fn sync_switch_counts(b: &mut Body, nb0: usize) {
+    let nb = b.blocks.len();
+    if b.counts.len() != nb0 || nb <= nb0 {
+        return;
+    }
+    b.counts.resize_default(nb);
+    let mut queued = Vector::<bool>::new();
+    queued.resize_default(nb);
+    let mut q = Vector::<u32>::new();
+    let mut edges = Vector::<u32>::new();
+    // Seed BFS from original blocks that now branch into newly created switch-tree blocks.
+    for k in 0..nb0 {
+        let bk = b.blocks[k];
+        if bk.len == 0 {
+            continue;
+        }
+        let ck = b.counts[k];
+        b.succ_edges(b.insts[(bk.start + bk.len - 1) as usize], &mut edges);
+        let mut nnew: u32 = 0;
+        for e in 0..edges.len() {
+            if b.edge_target(edges[e]) as usize >= nb0 {
+                nnew += 1;
+            }
+        }
+        if nnew == 0 {
+            continue;
+        }
+        let share = if ck == 0 {
+            0u64
+        } else if nnew > 1 {
+            (ck / nnew as u64).max(1u64)
+        } else {
+            ck
+        };
+        for e in 0..edges.len() {
+            let s = b.edge_target(edges[e]) as usize;
+            if s >= nb0 {
+                if (b.blocks[s].flags & (BLOCK_RARE | BLOCK_UNLIKELY)) == 0 {
+                    b.counts[s] = b.counts[s].saturating_add(share);
+                }
+                if !queued[s] {
+                    queued[s] = true;
+                    q.push(s as u32);
+                }
+            }
+        }
+    }
+    let mut qi: usize = 0;
+    // Each new switch-tree block enters the queue at most once (`<= nb - nb0`).
+    while qi < q.len() {
+        let k = q[qi] as usize;
+        qi += 1;
+        let bk = b.blocks[k];
+        if bk.len == 0 {
+            continue;
+        }
+        let ck = b.counts[k];
+        b.succ_edges(b.insts[(bk.start + bk.len - 1) as usize], &mut edges);
+        let mut nnew: u32 = 0;
+        for e in 0..edges.len() {
+            if b.edge_target(edges[e]) as usize >= nb0 {
+                nnew += 1;
+            }
+        }
+        let share = if ck == 0 {
+            0u64
+        } else if nnew > 1 {
+            (ck / nnew as u64).max(1u64)
+        } else {
+            ck
+        };
+        for e in 0..edges.len() {
+            let s = b.edge_target(edges[e]) as usize;
+            if s >= nb0 {
+                if (b.blocks[s].flags & (BLOCK_RARE | BLOCK_UNLIKELY)) == 0 {
+                    b.counts[s] = b.counts[s].saturating_add(share);
+                }
+                if !queued[s] {
+                    queued[s] = true;
+                    q.push(s as u32);
+                }
+            }
+        }
+    }
 }
 
 // Mark defined internal functions whose every direct call site across the package is in a `BLOCK_RARE`

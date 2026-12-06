@@ -3965,7 +3965,7 @@ fn bytes(ap: *const u8, bp: *const u8, wp: *const u32, n: usize, op: *mut u8) u3
         let x = simd::load::<u8, 32>(a, i);
         let y = simd::load::<u8, 32>(b, i);
         simd::store(o, i, x.less_than(y).choose(x.saturating_add(y), x.max(y)));
-        acc = acc + simd::load::<u32, 8>(w, i / 4);
+        acc = acc.wrapping_add(simd::load::<u32, 8>(w, i / 4));
         i += 32;
     }
     return simd::reduce_add(acc);
@@ -4008,7 +4008,7 @@ fn gaps(xp: *const u8, yp: *mut u8, zp: *mut u8) {
     let m = Mask::<16>::from_bits_truncate(0xB0F6);
     let v = unsafe simd::load_masked_ptr(xp, m, Simd::<u8, 16>::splat(7));
     simd::store(view_mut(zp, 16), 0, v);
-    unsafe simd::store_masked_ptr(yp, m, v + Simd::<u8, 16>::splat(1));
+    unsafe simd::store_masked_ptr(yp, m, v.wrapping_add(Simd::<u8, 16>::splat(1)));
 }
 
 // The first lanes of a vector through a pointer, the fallback's past them: 9 to 15 of 16 f32 lanes, then
@@ -12651,7 +12651,10 @@ fn main() i32 {
 @test
 fn build_constants_follow_the_profile() {
     let p = cli::proj_new();
-    p.mkfile("build.toml", "bin = \"bin\"\nroot = \"main.spc\"\n\n[profile.ld]\nlockdep = true\n");
+    p.mkfile(
+        "build.toml",
+        "bin = \"bin\"\nroot = \"main.spc\"\n\n[profile.ld]\nlockdep = true\n\n[profile.wrap]\noverflow-checks = false\n",
+    );
     p.mkfile("main.spc", BC_PROFILE);
     let root = p.dir();
     if !cli::on_wasm() {
@@ -12660,7 +12663,12 @@ fn build_constants_follow_the_profile() {
             assert_eq(p.run_bin(), code);
         }
     }
-    let cases: [](str, str) = [("debug", "7001 7110"), ("ld", "7001 7150 8303"), ("release", "7003 7130 8404")];
+    let cases: [](str, str) = [
+        ("debug", "7001 7110"),
+        ("ld", "7001 7150 8303"),
+        ("release", "7003 7130"),
+        ("wrap", "7001 7150 8404"),
+    ];
     let all: []str = ["7001", "7003", "7110", "7130", "7150", "8303", "8404"];
     for i in 0..cases.len() {
         let (prof, want) = cases[i];
@@ -12684,7 +12692,7 @@ fn build_constants_follow_the_profile() {
 // operand computes at the result's width, a float `%` keeps the dividend's sign, a float-to-integer cast
 // saturates, `char` is unsigned. Signed overflow (cases 1
 // to 8, the last a `+=` loop step) and unsigned overflow (cases 16 to 22: each width, `-=` and a `+=` loop
-// step) trap with overflow checks (a build without a profile) and wrap under `release`; division by zero,
+// step) trap with overflow checks (including `release`) and wrap under explicit `overflow-checks = false`; division by zero,
 // MIN / -1 and out-of-range shifts (cases 9 to 15) trap under both.
 const ARITH_RULES: str = M"(import stdlib;
 static mut I32: i32 = i32::MAX;
@@ -12888,19 +12896,13 @@ fn runtime_arithmetic_follows_the_profile() {
         "shift right with overflow",
         "shift left with overflow",
     ];
-    for release in [false, true] {
-        let mut args = String::new();
-        args.format_into(
-            "build {}\"{}/main.spc\" -o \"{}/bin\"",
-            if release {
-                "--profile=release "
-            } else {
-                ""
-            },
-            root,
-            root,
-        );
-        assert(p.run_raw(&args).ok(), args.as_str());
+    p.mkfile(
+        "build.toml",
+        "bin = \"bin\"\nroot = \"main.spc\"\n\n[profile.wrap]\nopt-level = 3\noverflow-checks = false\n",
+    );
+    for (prof, wraps) in [("release", false), ("wrap", true)] {
+        let args = format("build --no-lint --profile={} -o bin", prof);
+        assert(cli::superc_in(root, &args).ok(), args.as_str());
         let r0 = p.run_bin_env("CASE=0 ");
         assert(r0.ok(), "case 0 runs");
         assert(r0.out_shows("32767 0 32767 64 127 127"), "case 0's output");
@@ -12920,7 +12922,7 @@ fn runtime_arithmetic_follows_the_profile() {
             } else {
                 c
             };
-            if (c < 9 || c >= 16) && release {
+            if (c < 9 || c >= 16) && wraps {
                 want.push_str(wrapped[k]);
                 assert(r.ok(), env.as_str());
             } else if c < 9 || c >= 16 {
@@ -12956,7 +12958,7 @@ fn release_float_has_no_contraction() {
 
 // std's library integers follow the profile as the built-in ones do: `Int<N>` and `UInt<N>` overflow in
 // `+ - *` and `pow` (cases 1 to 6 and 11 to 16, the last a `+=` at a width that is not a multiple of 64),
-// and `Int<N>`'s `abs`, traps with overflow checks and wraps under `release`; MIN / -1 and a zero divisor
+// and `Int<N>`'s `abs`, traps with overflow checks (including `release`) and wraps under `overflow-checks = false`; MIN / -1 and a zero divisor
 // trap under both; the `wrapping_*`, `overflowing_*` and `saturating_*` methods (case 0) never trap; and at
 // compile time the overflow is the built-in operators' "arithmetic overflow" error.
 const INT_RULES: str = M"(import stdlib;
@@ -13105,19 +13107,13 @@ fn library_int_overflow_follows_the_profile() {
         "115792089237316195423570985008687907853269984665640564039457584007913129639935",
         "0",
     ];
-    for release in [false, true] {
-        let mut args = String::new();
-        args.format_into(
-            "build {}\"{}/main.spc\" -o \"{}/bin\"",
-            if release {
-                "--profile=release "
-            } else {
-                ""
-            },
-            root,
-            root,
-        );
-        assert(p.run_raw(&args).ok(), args.as_str());
+    p.mkfile(
+        "build.toml",
+        "bin = \"bin\"\nroot = \"main.spc\"\n\n[profile.wrap]\nopt-level = 3\noverflow-checks = false\n",
+    );
+    for (prof, wraps) in [("release", false), ("wrap", true)] {
+        let args = format("build --no-lint --profile={} -o bin", prof);
+        assert(cli::superc_in(root, &args).ok(), args.as_str());
         // Division traps in every profile, with the built-in messages.
         let traps: []str = [
             "attempt to divide with overflow",
@@ -13141,7 +13137,7 @@ fn library_int_overflow_follows_the_profile() {
             if c >= 7 && c < 11 {
                 want.push_str(traps[c - 7]);
                 assert(r.exit != 0, env.as_str());
-            } else if release {
+            } else if wraps {
                 want.push_str(wrapped[k]);
                 assert(r.ok(), env.as_str());
             } else {
@@ -13998,7 +13994,7 @@ fn mix(x: u64) u64 {
 fn pick(n: u64) u64 {
     let mut r = mix(n);
     if n > 1000 {
-        r = mix(r) + mix(n + 1);
+        r = mix(r).wrapping_add(mix(n.wrapping_add(1)));
     }
     return r;
 }
@@ -14007,7 +14003,7 @@ fn main() i32 {
     let n = env::get("TURNS").unwrap().unwrap().as_str().parse_i64().unwrap() as u64;
     let mut s: u64 = 0;
     for i in 0..n {
-        s += pick(i);
+        s = s.wrapping_add(pick(i));
     }
     return (s % 7) as i32;
 }
@@ -14220,7 +14216,7 @@ fn many_args(
 fn sum_vec(a: []i32) i32 {
     let mut s: i32 = 0;
     for i in 0..a.len() {
-        s = s + a[i];
+        s = s.wrapping_add(a[i]);
     }
     return s;
 }

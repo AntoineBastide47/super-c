@@ -774,6 +774,35 @@ extend LoopOpt {
                 continue;
             }
             let u = self.latch;
+            let pgo_have = b.counts.len() == b.blocks.len() && b.counts.len() != 0 && b.counts[0] != 0;
+            let pgo_h = if pgo_have {
+                b.counts[h as usize]
+            } else {
+                0u64
+            };
+            let pgo_p = if pgo_have {
+                b.counts[p as usize]
+            } else {
+                0u64
+            };
+            let pgo_trip = if pgo_have && pgo_h != 0 {
+                pgo_h / pgo_p.max(1u64)
+            } else {
+                0u64
+            };
+            let pgo_cold_loop = pgo_have && pgo_h == 0;
+            let pgo_low_trip = pgo_have && (pgo_h == 0 || pgo_p != 0 && pgo_trip <= 2);
+            let pgo_hot_loop = pgo_have && pgo_h >= 64 && pgo_trip >= 4;
+            let peel_bu = if pgo_hot_loop && bu.peel != 0 {
+                bu.peel + bu.peel / 2
+            } else {
+                bu.peel
+            };
+            let part_bu = if pgo_hot_loop && bu.partial != 0 {
+                bu.partial + bu.partial / 2
+            } else {
+                bu.partial
+            };
             // The two sides of a branch on a value from before the loop that differ in one constant: one
             // side over the select of the constants (`merge_sides`), no branch; within the unswitching
             // budget, the transform it replaces.
@@ -788,11 +817,11 @@ extend LoopOpt {
                 continue;
             }
             // Fields a loop updates alike: one loop over them all, which a later round vectorizes.
-            if bu.vector != 0 && self.reroll(b, ptr, h, p, u) {
+            if bu.vector != 0 && !pgo_cold_loop && self.reroll(b, ptr, h, p, u) {
                 nt += 1;
                 continue;
             }
-            if size <= bu.peel {
+            if !pgo_cold_loop && size <= peel_bu {
                 // The counted exit: a branch of the header or the latch. The last copy of a loop that
                 // exits from its header runs the header's test alone, which folds.
                 let mut n = self.trip(b, ptr, h, p, u, h);
@@ -801,10 +830,10 @@ extend LoopOpt {
                     n = self.trip(b, ptr, h, p, u, u);
                     last = 0;
                 }
-                if n != 0 && (n - last) * self.residual(b) + last <= bu.peel {
+                if n != 0 && (n - last) * self.residual(b) + last <= peel_bu {
                     // Iterations that fill two vectors or more vectorize first, as LLVM's vectorizer runs
                     // before its full unrolling: a later round may peel the vector loop.
-                    let vok = bu.vector != 0 && vec >= VBYTES && (b.blocks[h as usize].flags & (BLOCK_EPI | BLOCK_NOVEC)) == 0;
+                    let vok = bu.vector != 0 && !pgo_low_trip && vec >= VBYTES && (b.blocks[h as usize].flags & (BLOCK_EPI | BLOCK_NOVEC)) == 0;
                     if vok && self.vplan(b, ptr, fmath, h, p, u, cl, false) && !self.vone && n >= 2 * self.vlanes {
                         self.vectorize(b, h, p, u, self.vcopies(b, bu.vector));
                         nt += 1;
@@ -820,7 +849,7 @@ extend LoopOpt {
             }
             // A narrow counter against a pointer-wide bound: a copy that tests the counter itself, which the
             // vectorizer reads, where the bound fits the counter.
-            if bu.vector != 0 && vec >= VBYTES && size <= bu.version && self.narrow_head(b, h, u) {
+            if bu.vector != 0 && !pgo_low_trip && vec >= VBYTES && size <= bu.version && self.narrow_head(b, h, u) {
                 if self.close(b, h, dpre, dpost) {
                     self.fixes.truncate(0);
                     self.fside.truncate(0);
@@ -836,7 +865,7 @@ extend LoopOpt {
             }
             // What an interleaved vector loop left: one vector at a time, then nothing more.
             if (b.blocks[h as usize].flags & BLOCK_EPI) != 0 {
-                if bu.vector != 0 && vec >= VBYTES && self.vplan(b, ptr, fmath, h, p, u, cl, false) {
+                if bu.vector != 0 && !pgo_low_trip && vec >= VBYTES && self.vplan(b, ptr, fmath, h, p, u, cl, false) {
                     self.vectorize(b, h, p, u, 1);
                     nt += 1;
                 } else {
@@ -846,7 +875,7 @@ extend LoopOpt {
             }
             // Bounds checks versioning takes: first, so that a later round vectorizes the copy without
             // them rather than a vector loop that tests them each step.
-            if size <= bu.version && self.checks(b, ptr, h, p, u) && self.gchecks <= bu.version_checks {
+            if !pgo_low_trip && size <= bu.version && self.checks(b, ptr, h, p, u) && self.gchecks <= bu.version_checks {
                 if self.close(b, h, dpre, dpost) {
                     if self.report {
                         self.bce_versioned.push(b.lines[b.locs[b.blocks[h as usize].start as usize] as usize]);
@@ -864,7 +893,7 @@ extend LoopOpt {
             } else {
                 Loc {}
             };
-            if bu.vector != 0 && vec >= VBYTES && self.count_lanes(b, ptr, h, p, u) {
+            if bu.vector != 0 && !pgo_low_trip && vec >= VBYTES && self.count_lanes(b, ptr, h, p, u) {
                 if self.report {
                     self.unreject(hloc);
                     self.vectorized.push(VecEvent { loc: hloc, lanes: self.vlanes, copies: 1, kind: "count_lanes" });
@@ -872,7 +901,7 @@ extend LoopOpt {
                 nt += 1;
                 continue;
             }
-            if bu.vector != 0 && vec >= VBYTES && self.aligned_scan(b, h, p, u, ptr, dpre, dpost) {
+            if bu.vector != 0 && !pgo_low_trip && vec >= VBYTES && self.aligned_scan(b, h, p, u, ptr, dpre, dpost) {
                 if self.report {
                     self.unreject(hloc);
                     self.vectorized.push(VecEvent { loc: hloc, lanes: self.vlanes, copies: 1, kind: "aligned_scan" });
@@ -880,7 +909,7 @@ extend LoopOpt {
                 nt += 1;
                 continue;
             }
-            if bu.vector != 0 && vec >= VBYTES && self.compress_loop(b, h, p, u, ptr) {
+            if bu.vector != 0 && !pgo_low_trip && vec >= VBYTES && self.compress_loop(b, h, p, u, ptr) {
                 if self.report {
                     self.unreject(hloc);
                     self.vectorized.push(VecEvent { loc: hloc, lanes: self.vlanes, copies: 1, kind: "compress" });
@@ -888,14 +917,14 @@ extend LoopOpt {
                 nt += 1;
                 continue;
             }
-            if bu.vector != 0 && vec >= VBYTES && self.vplan(b, ptr, fmath, h, p, u, cl, false) {
+            if bu.vector != 0 && !pgo_low_trip && vec >= VBYTES && self.vplan(b, ptr, fmath, h, p, u, cl, false) {
                 self.vectorize(b, h, p, u, self.vcopies(b, bu.vector));
                 nt += 1;
                 continue;
             }
             // Loads of one pointer after stores through another: a copy with the stores after the loads,
             // entered when the bytes the two reach over the loop do not overlap, which SLP then packs.
-            if bu.vector != 0 && vec >= VBYTES && size <= bu.version && (b.blocks[h as usize].flags & BLOCK_NOVEC) == 0 && self.apart_plan(
+            if bu.vector != 0 && !pgo_low_trip && vec >= VBYTES && size <= bu.version && (b.blocks[h as usize].flags & BLOCK_NOVEC) == 0 && self.apart_plan(
                 b,
                 h,
                 u,
@@ -912,7 +941,12 @@ extend LoopOpt {
                 }
                 continue;
             }
-            if bu.vector != 0 && vec >= VBYTES && (self.lblocks.len() > 2 || self.split_store(b, h, p, u)) {
+            if bu.vector != 0 && !pgo_low_trip && vec >= VBYTES && (self.lblocks.len() > 2 || self.split_store(
+                b,
+                h,
+                p,
+                u,
+            )) {
                 // A body with a branch: vectorized as one block of selects, else as it was.
                 let nb = self.linearize(b, h, p, u);
                 if nb != NONE {
@@ -964,7 +998,7 @@ extend LoopOpt {
                     self.rejected.index_mut(k as usize).1 = s;
                 }
             }
-            if bu.vector != 0 && bu.interleave > 1 && u != h && b.blocks[u as usize].len <= ILV_SIZE && self.vplan(
+            if bu.vector != 0 && !pgo_low_trip && bu.interleave > 1 && u != h && b.blocks[u as usize].len <= ILV_SIZE && self.vplan(
                 b,
                 ptr,
                 fmath,
@@ -986,8 +1020,8 @@ extend LoopOpt {
                 nt += 1;
                 continue;
             }
-            if bu.vector != 0 && bu.partial != 0 && vec >= VBYTES {
-                let k = self.jam_factor(b, inner, lparent, preh, h, u, cl, 2 * bu.partial);
+            if bu.vector != 0 && !pgo_low_trip && part_bu != 0 && vec >= VBYTES {
+                let k = self.jam_factor(b, inner, lparent, preh, h, u, cl, 2 * part_bu);
                 if k != 0 {
                     self.keep_refusal(b, h);
                     self.jam(b, k);
@@ -998,8 +1032,8 @@ extend LoopOpt {
                 // The inner loop's tables again.
                 let _ = self.shape(b, lb_at, lbs, h);
             }
-            if bu.partial != 0 && self.counted(b, h, u) {
-                let k = self.unroll_factor(b, ptr, fmath, h, u, bu.partial);
+            if part_bu != 0 && !pgo_low_trip && self.counted(b, h, u) {
+                let k = self.unroll_factor(b, ptr, fmath, h, u, part_bu);
                 if k != 0 {
                     self.keep_refusal(b, h);
                     self.unroll(b, h, p, u, k);
@@ -1008,7 +1042,7 @@ extend LoopOpt {
                     continue;
                 }
             }
-            if size <= bu.unswitch {
+            if !pgo_low_trip && size <= bu.unswitch {
                 let g = self.invariant_branch(b);
                 if g != VNONE && self.close(b, h, dpre, dpost) {
                     self.version(b, h, p, g);
@@ -1049,7 +1083,25 @@ extend LoopOpt {
             if self.shape(b, lb_at, lbs, h) == 0 || self.latch == h {
                 continue;
             }
-            let body = self.rotatable(b, h, max);
+            let p = preh[h as usize];
+            let pgo_have = b.counts.len() == b.blocks.len() && b.counts.len() != 0 && b.counts[0] != 0;
+            let mut rot_max = max;
+            if pgo_have {
+                let ph = b.counts[h as usize];
+                let pp = b.counts[p as usize];
+                let trip = if ph != 0 {
+                    ph / pp.max(1u64)
+                } else {
+                    0u64
+                };
+                if ph == 0 || pp != 0 && trip <= 1 {
+                    continue;
+                }
+                if ph >= 64 && trip >= 4 {
+                    rot_max = max + max / 2;
+                }
+            }
+            let body = self.rotatable(b, h, rot_max);
             if body != NONE && self.close(b, h, dpre, dpost) {
                 self.rotate_loop(b, h, body);
                 nt += 1;
@@ -1464,6 +1516,7 @@ extend LoopOpt {
                     flags: pb.flags,
                 },
             );
+            push_count(b, p);
             self.inl.push(false);
             self.proxy.push(p);
             while self.owner.len() < b.insts.len() {
@@ -1827,6 +1880,14 @@ extend LoopOpt {
         b.blocks.push(
             Block { start: start, len: b.insts.len() as u32 - start, param_start: ps, param_len: np2, flags: pb.flags },
         );
+        if b.counts.len() + 1 == b.blocks.len() {
+            let xc = if pure {
+                b.counts[p as usize]
+            } else {
+                b.counts[eb as usize].min(b.counts[target as usize])
+            };
+            b.counts.push(xc);
+        }
         self.inl.push(false);
         while self.powner.len() < b.params.len() {
             self.powner.push(xb);
@@ -1881,6 +1942,7 @@ extend LoopOpt {
                     flags: pb.flags,
                 },
             );
+            push_count(b, p);
             self.inl.push(false);
             self.proxy.push(p);
         }
@@ -3677,6 +3739,22 @@ extend LoopOpt {
                 return self.no("a widening sum's lanes do not fill a vector", O_ADD);
             }
         }
+        // A direct stack slot smaller than one vector iteration can never enter the vector loop in bounds.
+        for x in 0..self.vacc.len() {
+            let t = b.insts[self.vacc[x] as usize];
+            if (t.a & (VPARAM | VFLAG)) == 0 && t.a != VNONE {
+                let a = b.insts[t.a as usize];
+                if a.op == O_PTRADD && (a.a & (VPARAM | VFLAG)) == 0 && a.a != VNONE && b.insts[a.a as usize].op == O_SLOTADDR {
+                    let ssz = b.slots[b.insts[a.a as usize].a as usize].size as i64;
+                    let off = (a.c as i32) as i64 + (t.c as i32) as i64;
+                    let step = self.stride(b, t.a) as i64;
+                    let eb = type_bytes(t.ty, 8) as i64;
+                    if off < 0 || off + (self.vlanes as i64 - 1) * step + eb > ssz {
+                        return self.no("a slot is smaller than one vector iteration", t.op);
+                    }
+                }
+            }
+        }
         return self.vchecks(b, cl);
     }
 
@@ -3703,6 +3781,23 @@ extend LoopOpt {
             let eb = type_bytes(b.insts[self.vblk[x] as usize].ty, 8);
             while c > 1 && self.vlanes * c * eb > BLOCK_BYTES {
                 c /= 2;
+            }
+        }
+        // Keep interleaved vector accesses inside any direct stack slot's bounds so the vectorizer
+        // does not emit dead out-of-bounds loads/stores against a small fixed stack slot.
+        for x in 0..self.vacc.len() {
+            let t = b.insts[self.vacc[x] as usize];
+            if (t.a & (VPARAM | VFLAG)) == 0 && t.a != VNONE {
+                let a = b.insts[t.a as usize];
+                if a.op == O_PTRADD && (a.a & (VPARAM | VFLAG)) == 0 && a.a != VNONE && b.insts[a.a as usize].op == O_SLOTADDR {
+                    let ssz = b.slots[b.insts[a.a as usize].a as usize].size as i64;
+                    let off = (a.c as i32) as i64 + (t.c as i32) as i64;
+                    let step = self.stride(b, t.a) as i64;
+                    let eb = type_bytes(t.ty, 8) as i64;
+                    while c > 1 && off + (self.vlanes as i64 * c as i64 - 1) * step + eb > ssz {
+                        c /= 2;
+                    }
+                }
             }
         }
         // Those copies need not be a power of 2 (`vectorize` then takes the trip count's remainder), but
@@ -7524,9 +7619,15 @@ extend LoopOpt {
                         let cc = ast::pick(self.vrev, nv - 1 - c, c);
                         nt.c = (((t.c as i32) as i64 + (cc * self.vlanes * step) as i64) as i32) as u32;
                         let eb = type_bytes(t.ty, 8);
+                        if t.op == O_LOAD {
+                            nt.aux = t.aux & ~(MEM_BOOL | MEM_RANGE);
+                            if (t.aux & MEM_RANGE) != 0 {
+                                nt.b = VNONE;
+                            }
+                        }
                         if self.vblk.contains(&i) {
                             // An aligned block (the guard checked the first one's alignment).
-                            nt.aux = t.aux & ~15u16 | (self.vlanes * eb).trailing_zeros() as u16 | MEM_BLOCK;
+                            nt.aux = nt.aux & ~15u16 | (self.vlanes * eb).trailing_zeros() as u16 | MEM_BLOCK;
                         }
                         if t.op == O_LOAD && step != eb && !self.vone {
                             // The element `e` of its group of the step's bytes: past the lowest offset
@@ -10153,6 +10254,9 @@ extend LoopOpt {
         b.params.truncate(self.lsave[1] as usize);
         b.pool.truncate(self.lsave[2] as usize);
         b.blocks.truncate(nb as usize);
+        if b.counts.len() > nb as usize {
+            b.counts.truncate(nb as usize);
+        }
         self.owner.truncate(self.lsave[0] as usize);
         self.powner.truncate(self.lsave[1] as usize);
         self.inl.truncate(nb as usize);
@@ -10428,6 +10532,16 @@ extend LoopOpt {
         assert(b.blocks.len() as u32 == k, "loops: a vector block out of order");
         let n = b.insts.len() as u32 - start;
         b.blocks.push(Block { start: start, len: n, param_start: ps, param_len: np, flags: fl });
+        if b.counts.len() + 1 == b.blocks.len() {
+            let vc = if (fl & (BLOCK_RARE | BLOCK_UNLIKELY)) != 0 {
+                0u64
+            } else if dom as usize < b.counts.len() {
+                b.counts[dom as usize]
+            } else {
+                0u64
+            };
+            b.counts.push(vc);
+        }
         for _ in 0..n {
             self.owner.push(k);
         }
@@ -10451,15 +10565,30 @@ extend LoopOpt {
         }
         let a = b.insts[t.a as usize];
         let off = (((a.c as i32) as i64 + (t.c as i32) as i64) as i32) as u32;
+        let ext_op = if (a.b & (VPARAM | VFLAG)) == 0 && a.b != VNONE && b.insts[a.b as usize].op == O_SEXT {
+            O_SEXT
+        } else {
+            O_ZEXT
+        };
+        let i0x = if b.type_of(i0) != self.vblkt {
+            self.vi(b, Inst { op: ext_op, ty: self.vblkt, aux: 0, a: i0, b: VNONE, c: VNONE }, l)
+        } else {
+            i0
+        };
         if self.vrev {
             // The counter's values `i0` down to 1.
             let o1 = (((off as i32) as i64 + scale_of(a) as i64) as i32) as u32;
             let lo = self.vi(b, Inst { op: O_PTRADD, ty: T_PTR, aux: 0, a: a.a, b: VNONE, c: o1 }, l);
-            let hi = self.vi(b, Inst { op: O_PTRADD, ty: T_PTR, aux: a.aux & PTR_SCALE, a: a.a, b: i0, c: o1 }, l);
+            let hi = self.vi(b, Inst { op: O_PTRADD, ty: T_PTR, aux: a.aux & PTR_SCALE, a: a.a, b: i0x, c: o1 }, l);
             return (lo, hi);
         }
-        let lo = self.vi(b, Inst { op: O_PTRADD, ty: T_PTR, aux: a.aux & PTR_SCALE, a: a.a, b: i0, c: off }, l);
-        let hi = self.vi(b, Inst { op: O_PTRADD, ty: T_PTR, aux: a.aux & PTR_SCALE, a: a.a, b: self.vn, c: off }, l);
+        let vnx = if b.type_of(self.vn) != self.vblkt {
+            self.vi(b, Inst { op: ext_op, ty: self.vblkt, aux: 0, a: self.vn, b: VNONE, c: VNONE }, l)
+        } else {
+            self.vn
+        };
+        let lo = self.vi(b, Inst { op: O_PTRADD, ty: T_PTR, aux: a.aux & PTR_SCALE, a: a.a, b: i0x, c: off }, l);
+        let hi = self.vi(b, Inst { op: O_PTRADD, ty: T_PTR, aux: a.aux & PTR_SCALE, a: a.a, b: vnx, c: off }, l);
         return (lo, hi);
     }
 
@@ -12067,6 +12196,7 @@ extend LoopOpt {
         b.blocks.push(
             Block { start: self.cis, len: hb.len, param_start: self.cps, param_len: hb.param_len, flags: hb.flags },
         );
+        push_count(b, h);
         for _ in 0..hb.len {
             self.owner.push(copy);
         }
@@ -12603,6 +12733,7 @@ extend LoopOpt {
             }
             let npar = tb.param_len + nout;
             b.blocks.push(Block { start: start, len: 1, param_start: ps, param_len: npar, flags: tb.flags });
+            push_count(b, tg);
             self.owner.push(land);
             for _ in 0..npar {
                 self.powner.push(land);
@@ -13910,6 +14041,16 @@ extend LoopOpt {
             b.inl.resize_default(b.inl.len() + len as usize);
         }
         b.blocks.push(Block { start: start, len: len, param_start: ps, param_len: n, flags: fl });
+        if b.counts.len() + 1 == b.blocks.len() {
+            let cc = if (fl & (BLOCK_RARE | BLOCK_UNLIKELY)) != 0 {
+                0u64
+            } else if p as usize < b.counts.len() {
+                b.counts[p as usize]
+            } else {
+                0u64
+            };
+            b.counts.push(cc);
+        }
         for _ in 0..len {
             self.owner.push(k);
         }
@@ -14318,6 +14459,7 @@ extend LoopOpt {
             b.inl.resize_default(b.inl.len() + n as usize);
         }
         b.blocks.push(Block { start: start, len: n, param_start: ps, param_len: hb.param_len, flags: hb.flags });
+        push_count(b, p);
         for _ in 0..n {
             self.owner.push(gb);
         }
@@ -14335,6 +14477,9 @@ extend LoopOpt {
             // The loop with the checks runs only when one of them may fail: rarely, and as it is.
             b.blocks.index_mut(gb as usize + 2).flags |= BLOCK_UNLIKELY;
             b.blocks.index_mut(h as usize).flags |= BLOCK_NOVEC;
+            if b.counts.len() == b.blocks.len() {
+                b.counts[gb as usize + 2] = 0;
+            }
         }
     }
 
@@ -14358,6 +14503,7 @@ extend LoopOpt {
             b.inl.push(0);
         }
         b.blocks.push(Block { start: start, len: 1, param_start: ps, param_len: hb.param_len, flags: hb.flags });
+        push_count(b, p);
         self.owner.push(k);
         for _ in 0..hb.param_len {
             self.powner.push(k);
@@ -14685,6 +14831,7 @@ extend LoopOpt {
                     flags: bk.flags,
                 },
             );
+            push_count(b, self.lblocks[x]);
             // The tables of the blocks follow the copies: no loop holds them.
             let k = b.blocks.len() as u32 - 1;
             self.proxy.push(self.proxy[self.lblocks[x] as usize]);
@@ -16245,6 +16392,7 @@ fn down_loop(b: &mut Body, h: u32, e: u32, g: u32, u: u32, cnt: &Vector<u32>, ni
     } else {
         let none: []u8 = [];
         let pre = b.add_block(none);
+        push_count(b, e);
         b.begin(pre);
         let j0 = if kn.is_some() && ki.is_some() {
             piv_put(b, iconst(ty, kn.unwrap().wrapping_sub(ki.unwrap()) & m), ti)
@@ -16443,6 +16591,7 @@ fn wide_loop(
     let at = hb.start;
     // The entry edge passes each counter's start extended, from a new block.
     let pre = b.add_block(none);
+    push_count(b, e);
     b.begin(pre);
     for a in 0..b.edge_nargs(ee) {
         args.push(b.edge_arg(ee, a));
@@ -16785,6 +16934,7 @@ fn piv_loop(
     // the entry edge's arguments and those.
     let none: []u8 = [];
     let pre = b.add_block(none);
+    push_count(b, e);
     b.begin(pre);
     let mut args = Vector::<Value>::new();
     for q in 0..b.edge_nargs(ee) {
@@ -16951,7 +17101,27 @@ const fn piv_in_slot(b: &Body, p: Piv, x: Value) bool {
         off += b.insts[v as usize].c as i32;
         v = b.insts[v as usize].a;
     }
-    if v == VNONE || (v & (VPARAM | VFLAG)) != 0 || b.insts[v as usize].op != O_SLOTADDR {
+    if v == VNONE || (v & VFLAG) != 0 {
+        return true;
+    }
+    if (v & VPARAM) != 0 {
+        let ep = entry_param(b, v);
+        if ep == NONE {
+            return true;
+        }
+        let mut sz: i64 = 0;
+        if ep as usize < b.refs.len() {
+            sz = b.refs[ep as usize] & REF_BYTES;
+        }
+        if sz == 0 && b.sig != NONE && ep < b.pool[b.sig as usize] {
+            let pt = b.pool[(b.sig + 3 + ep) as usize];
+            if (pt & AGG) != 0 {
+                sz = b.pool[(pt & ~AGG) as usize];
+            }
+        }
+        return sz == 0 || off >= 0 && off <= sz;
+    }
+    if b.insts[v as usize].op != O_SLOTADDR {
         return true;
     }
     return off >= 0 && off <= b.slots[b.insts[v as usize].a as usize].size as i64;
@@ -17161,6 +17331,7 @@ fn pc_loop(b: &mut Body, h: u32, ptr: u32, pa: []u32, ps: []u32, map: &mut Vecto
     // The new preheader: the iterations, then the loop with the entry edge's arguments and the counter's 0.
     let none: []u8 = [];
     let pre = b.add_block(none);
+    push_count(b, e);
     b.begin(pre);
     let zero = piv_put(b, iconst(cty, 0), th.a);
     let cnt = if direct {
@@ -17641,4 +17812,16 @@ struct ScanLane {
 const fn tp_at(b: &Body, k: u32) u32 {
     let bk = b.blocks[k as usize];
     return bk.start + bk.len - 1;
+}
+
+// Keep `b.counts` aligned after appending one block whose execution count follows block `src`.
+fn push_count(b: &mut Body, src: u32) {
+    if b.counts.len() + 1 == b.blocks.len() {
+        let c = if src as usize < b.counts.len() {
+            b.counts[src as usize]
+        } else {
+            0u64
+        };
+        b.counts.push(c);
+    }
 }

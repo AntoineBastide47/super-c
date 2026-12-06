@@ -102,7 +102,7 @@ The prelude defines the build settings as constants usable in any expression:
 | `ENDIAN` | `Endian` (`Little`, `Big`) | `Little` on every supported target |
 | `PROFILE` | `str<'static>` | the build profile name (`debug` when none is named) |
 | `LOCKDEP` | `bool` | the profile sets `lockdep = true` (lock-order checking) |
-| `OVERFLOW_CHECKS` | `bool` | false when the profile wraps integer overflow (`overflow-checks`, else `opt-level` 2 and up) |
+| `OVERFLOW_CHECKS` | `bool` | false only when the profile sets `overflow-checks = false` (true by default in all profiles) |
 
 The compiler generates their module (`__std::build`) from the build's settings; std declares only
 the enums (`std/target.spc`). The eight names are reserved: an item or binding with one of

@@ -31,7 +31,7 @@ debug = true                     # DWARF line tables
 ldflags = ["-lz"]                # -l / -L flags
 link-args = ["-z,stack-size=16777216"] # -Wl,<entry> to own linker
 strip = true                     # omit symtab + debug sections
-overflow-checks = false          # default: true at opt-level 0/1, false at 2/3/s/z
+overflow-checks = false          # default: true at all opt-levels (set false to wrap)
 lockdep = true                   # compile LOCKDEP checks (report via SC_LOCK_ORDER)
 target-features = ["+simd128"]   # replaces top-level list for this profile
 
@@ -46,8 +46,8 @@ target-features = ["+simd128"]   # replaces top-level list for this profile
 | Profile | Settings | Use |
 |---|---|---|
 | `debug` | `opt-level = 0`, `debug = true`, overflow traps | Default manifest build |
-| `release` | `opt-level = 3`, `strip = true`, overflow wraps | Shipping |
-| `bench` | `opt-level = 3`, `debug = true`, overflow wraps | Profiling / benchmarking |
+| `release` | `opt-level = 3`, `strip = true`, overflow traps | Shipping |
+| `bench` | `opt-level = 3`, `debug = true`, overflow traps | Profiling / benchmarking |
 | `test` | `opt-level = 1`, overflow traps | `super-c test` runner and `<out-dir>/test-bin` |
 
 ## Optimization Levels and `-f` Flags

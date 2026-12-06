@@ -36,6 +36,7 @@ extend HRef as Persist {}
 pub(package) struct HFunc {
     pub(package) name: u32,
     pub(package) flags: u16,
+    pub(package) pre_insts: u32,
     pub(package) sect: u32,
     pub(package) fx: u8,
     pub(package) ret_flags: u8,
@@ -233,7 +234,8 @@ pub(package) fn record(pk: &mut Package, r: &mut lrun::Run, us: &Units, u: usize
                 sy.pkg_internal,
                 HELD_PKG_INTERNAL,
                 0u16,
-            ) | ast::pick(sy.rare_callee, HELD_RARE_CALLEE, 0u16),
+            ) | ast::pick(sy.rare_callee, HELD_RARE_CALLEE, 0u16) | ast::pick(sy.hot, HELD_HOT, 0u16),
+            pre_insts: r.pre_insts_of(k),
             sect: if sy.sect == NONE {
                 NONE
             } else {
@@ -640,8 +642,10 @@ pub(package) fn add(pk: &mut Package, unit: u32, rec: &Rec) {
         y.internal = (f.flags & HELD_INTERNAL) != 0;
         y.pkg_internal = (f.flags & HELD_PKG_INTERNAL) != 0;
         y.rare_callee = (f.flags & HELD_RARE_CALLEE) != 0;
+        y.hot = (f.flags & HELD_HOT) != 0;
         pk.held.syms.push(s);
         pk.held.flags.push(f.flags);
+        pk.held.pre_insts.push(f.pre_insts);
         pk.held.fx.push(f.fx);
         pk.held.wargs.push(f.wargs);
         pk.held.esc.push(f.esc);

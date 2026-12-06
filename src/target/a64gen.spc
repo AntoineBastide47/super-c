@@ -25,6 +25,7 @@ import lir::verify as lver;
 import codegen::obj as ob;
 import codegen::dwarf as dw;
 import target::a64 as a;
+import target::a64mir as mir;
 import target::a64tab as atab;
 import target::aapcs64 as cc;
 import codegen::abi as ab;
@@ -794,6 +795,219 @@ const PF_PIN: u8 = 2;
 const PF_FIXUP: u8 = 4;
 
 /// The arm64 generator of one object.
+// Registers that any standard AAPCS64 call may clobber: x0..x17, x30, v0..v7, v8..v15 (upper 64 bits), v16..v31.
+const ABI_CLOB: u64 = XSCR_LEAF | 0xFFu64 << 32 | 0xFFu64 << 40 | 0xFFFFu64 << 48 | bit(a::IP0 as u8) | bit(
+    a::IP1 as u8,
+) | bit(a::LR as u8);
+
+// Registers that a `preserve_most` callee itself may clobber (it saves and restores x2..x15 and v8..v29).
+const PM_CALLEE_CLOB: u64 = bit(0) | bit(1) | bit(a::IP0 as u8) | bit(a::IP1 as u8) | bit(a::LR as u8) | 0xFFu64 << 32 | bit(
+    V0 + 30,
+) | bit(V0 + 31);
+
+// Whether package symbol `s` is a defined `preserve_most` function.
+const fn is_pm_sym(p: &Package, s: u32) bool {
+    let y = p.syms[s as usize];
+    if y.def == NONE {
+        return false;
+    }
+    let b = &p.bodies[y.def as usize];
+    return !b.naked && b.sig != NONE && place::preserve_most(p, s, b.pool[b.sig as usize + 1]);
+}
+
+// Whether symbol name `nm` is a known non-returning runtime/libc termination entry.
+const fn is_noret_name(nm: str) bool {
+    return nm == "abort" || nm == "__stack_chk_fail" || nm == "__sc_panic" || nm == "__sc_panic_str" || nm == "__sc_panic_str2" || nm == "__sc_assert_fail";
+}
+
+// Exact post-emission mask of GP (`0..30`) and FP/SIMD (`32..63`) registers written by ARM64 `code`
+// words (returns `~0u64` on any unrecognized opcode; indirect `blr` adds `ABI_CLOB`).
+const fn a64_written_regs(code: []u32, rels: []CRel) u64 {
+    let mut m: u64 = 0;
+    for k in 0..code.len() {
+        let w = code[k];
+        if w == 0 {
+            // `udf #0` (trap).
+            continue;
+        }
+        // Branches, calls, and system instructions.
+        if (w & 0x1C000000) == 0x14000000 {
+            if (w & 0xFC000000) == 0x14000000 || (w & 0xFF000010) == 0x54000000 || (w & 0x7E000000) == 0x34000000 || (w & 0x7E000000) == 0x36000000 || w == 0xD65F03C0 || (w & 0xFFFFFC1F) == 0xD61F0000 || (w & 0xFFFFF000) == 0xD5032000 || (w & 0xFFFFF01F) == 0xD503301F || (w & 0xFFF00000) == 0xD5100000 || (w & 0xFFE0001F) == 0xD4200000 || (w & 0xFFE0001F) == 0xD4000001 {
+                continue;
+            }
+            if (w & 0xFC000000) == 0x94000000 {
+                m |= bit(a::LR as u8);
+                continue;
+            }
+            if (w & 0xFFFFFC1F) == 0xD63F0000 {
+                let mut tls = false;
+                if w == 0xD63F0200 {
+                    for rq in 0..rels.len() {
+                        let r = rels[rq];
+                        if r.kind == a::R_TLSDESC_CALL && r.at == k as u32 || r.kind == a::R_TLV_PAGEOFF12 && r.at + 2 == k as u32 {
+                            tls = true;
+                            break;
+                        }
+                    }
+                }
+                if tls {
+                    m |= bit(0) | bit(a::IP0 as u8) | bit(a::IP1 as u8) | bit(a::LR as u8);
+                } else {
+                    m |= ABI_CLOB;
+                }
+                continue;
+            }
+            if (w & 0xFFF00000) == 0xD5300000 {
+                let rd = w & 31;
+                if rd < 31 {
+                    m |= bit(rd as u8);
+                }
+                continue;
+            }
+            return ~0u64;
+        }
+        // Loads, stores, and atomics.
+        if (w & 0x0A000000) == 0x08000000 {
+            let fp = (w & 0x04000000) != 0;
+            // `ldp` / `stp` (signed offset, pre/post-index, non-temporal).
+            if (w & 0x38000000) == 0x28000000 {
+                if (w & 0x01800000) != 0x01000000 && (w & 0x01800000) != 0 {
+                    let rn = w >> 5 & 31;
+                    if rn < 31 {
+                        m |= bit(rn as u8);
+                    }
+                }
+                if (w & 0x00400000) != 0 {
+                    let rt = w & 31;
+                    let rt2 = w >> 10 & 31;
+                    if fp {
+                        m |= bit(V0 + rt as u8) | bit(V0 + rt2 as u8);
+                    } else {
+                        if rt < 31 {
+                            m |= bit(rt as u8);
+                        }
+                        if rt2 < 31 {
+                            m |= bit(rt2 as u8);
+                        }
+                    }
+                }
+                continue;
+            }
+            // Single-register loads and stores (`uimm`, `unscaled`, `reg`, `pre`/`post`).
+            if (w & 0x3B000000) == 0x39000000 || (w & 0x3B200C00) == 0x38000000 || (w & 0x3B200C00) == 0x38200800 || (w & 0x3B200400) == 0x38000400 {
+                if (w & 0x3B200400) == 0x38000400 {
+                    let rn = w >> 5 & 31;
+                    if rn < 31 {
+                        m |= bit(rn as u8);
+                    }
+                }
+                if fp {
+                    if (w & 0x00400000) != 0 {
+                        m |= bit(V0 + (w & 31) as u8);
+                    }
+                } else if (w >> 22 & 3) != 0 {
+                    let rd = w & 31;
+                    if rd < 31 {
+                        m |= bit(rd as u8);
+                    }
+                }
+                continue;
+            }
+            // PC-relative literal load (`ldr`).
+            if (w & 0x3B000000) == 0x18000000 {
+                let rd = w & 31;
+                if fp {
+                    m |= bit(V0 + rd as u8);
+                } else if rd < 31 {
+                    m |= bit(rd as u8);
+                }
+                continue;
+            }
+            // Advanced SIMD structure loads and stores (`ld1`..`ld4`, `st1`..`st4`, `ld1r`..`ld4r`).
+            if (w & 0xBE000000) == 0x0C000000 {
+                if (w & 0x00800000) != 0 {
+                    let rn = w >> 5 & 31;
+                    if rn < 31 {
+                        m |= bit(rn as u8);
+                    }
+                }
+                if (w & 0x00400000) != 0 {
+                    let rt = w & 31;
+                    let nregs: u32 = if (w & 0x01000000) == 0 {
+                        let op = w >> 12 & 15;
+                        if op == 7 {
+                            1
+                        } else if op == 8 || op == 10 {
+                            2
+                        } else if op == 4 || op == 6 {
+                            3
+                        } else {
+                            4
+                        }
+                    } else {
+                        4
+                    };
+                    for q in 0..nregs {
+                        m |= bit(V0 + (rt + q & 31) as u8);
+                    }
+                }
+                continue;
+            }
+            // Exclusives (`ldxr`/`stxr`/`ldar`/`stlr`/`cas`), LSE atomics, `ldapr`.
+            if (w & 0x3F000000) == 0x08000000 || (w & 0x3B200C00) == 0x38200000 || (w & 0x3FFFFC00) == 0x38BFC000 {
+                let rt = w & 31;
+                let rs = w >> 16 & 31;
+                if rt < 31 {
+                    m |= bit(rt as u8);
+                }
+                if rs < 31 {
+                    m |= bit(rs as u8);
+                }
+                continue;
+            }
+            return ~0u64;
+        }
+        // Data Processing -- Immediate.
+        if (w & 0x1C000000) == 0x10000000 {
+            let rd = w & 31;
+            if rd < 31 {
+                m |= bit(rd as u8);
+            }
+            continue;
+        }
+        // Data Processing -- Register.
+        if (w & 0x0E000000) == 0x0A000000 {
+            if (w & 0x1FE00410) == 0x1A400000 {
+                continue;
+            }
+            let rd = w & 31;
+            if rd < 31 {
+                m |= bit(rd as u8);
+            }
+            continue;
+        }
+        // Data Processing -- Scalar FP and Advanced SIMD.
+        if (w & 0x0E000000) == 0x0E000000 {
+            if (w & 0x5F20FC00) == 0x1E202000 || (w & 0x5F200C00) == 0x1E200400 {
+                continue;
+            }
+            let rd = w & 31;
+            let fp_op = w >> 16 & 7;
+            let to_gp = (w & 0x7F20FC00) == 0x1E200000 && (fp_op <= 1 || fp_op == 4 || fp_op == 5 || fp_op == 6) || (w & 0xBFE0EC00) == 0x0E002C00;
+            if to_gp {
+                if rd < 31 {
+                    m |= bit(rd as u8);
+                }
+            } else {
+                m |= bit(V0 + rd as u8);
+            }
+            continue;
+        }
+        return ~0u64;
+    }
+    return m;
+}
+
 pub(package) struct Gen {
     pub(package) cr: place::Core,
     apple: bool,
@@ -864,8 +1078,14 @@ pub(package) struct Gen {
     // Valid only while `code.len() == track_len` and `!cr.stubbing` and `landed != track_len`.
     tr: RegTrack,
     track_len: u32,
+    track_pos: u32,
     // Volatile load/store code word ranges (`start << 32 | end`) pinned against post-ISel peephole.
     vol_ranges: Vector<u64>,
+    // Indices into `cr.rels` of non-returning `BL` relocations (panics, dead-end calls) ignored by IPRA.
+    noret_rels: Vector<u32>,
+    // Returning `const_call` relocations: `(rel_idx << 32 | callee_pkg_sym)` and arg-register clobber mask.
+    const_rels: Vector<u64>,
+    const_argm: Vector<u64>,
     // Reused scratch buffers for the post-ISel per-block peephole pass (`peephole`).
     p_flags: Vector<u8>,
     p_remap: Vector<u32>,
@@ -874,6 +1094,9 @@ pub(package) struct Gen {
     p_src: Vector<u32>,
     p_ibr: Vector<(u32, i64)>,
     p_iadr: Vector<(u32, i64, i32)>,
+    // Release-only flat-array MIR scratch and per-object cross-function machine outliner.
+    mir_buf: mir::MirBuf,
+    outliner: mir::Outliner,
     // A conditional branch to a block is an inverted one over a `B`: the function is past the 1 MiB a
     // conditional branch reaches (`func`).
     far: bool,
@@ -913,6 +1136,16 @@ pub(package) struct Gen {
     // Under `shrink`, whether warm code accessed local stack slots via sp (CSR-only shrink-wrap: entry
     // allocates the stack frame, while callee-saved registers and x29/x30 stay deferred to `after`).
     warm_sp: bool,
+    // Bottom-up IPRA clobber table (null when inactive), per-piece visibility, and computed mask.
+    ipra_clob: *const u64,
+    ipra_len: usize,
+    ipra_owner: *const u32,
+    ipra_scc: *const u32,
+    ipra_nmods: usize,
+    ipra_piece: u32,
+    ipra_my_scc: u32,
+    self_sym: u32,
+    last_ipra: u64,
 }
 
 // Whether `Gen::own_need` counts the registers of vector instruction `t` (its result or an operand is a
@@ -956,6 +1189,10 @@ extend Gen {
             pc: C_COUNT,
             pa: VNONE,
             pb: VNONE,
+            ipra_piece: NONE,
+            self_sym: NONE,
+            last_ipra: ~0u64,
+            track_pos: NONE,
         };
     }
 
@@ -971,8 +1208,217 @@ extend Gen {
         return t;
     }
 
+    pub(package) const fn set_ipra(
+        self: &mut Self,
+        clob: *const u64,
+        len: usize,
+        owner: *const u32,
+        scc: *const u32,
+        nmods: usize,
+        piece: u32,
+        my_scc: u32,
+    ) {
+        self.ipra_clob = clob;
+        self.ipra_len = len;
+        self.ipra_owner = owner;
+        self.ipra_scc = scc;
+        self.ipra_nmods = nmods;
+        self.ipra_piece = piece;
+        self.ipra_my_scc = my_scc;
+    }
+
+    pub(package) const fn last_clob(self: &Self) u64 {
+        return self.last_ipra;
+    }
+
+    // Exact transitive clobber mask of package symbol `s` when visible under bottom-up IPRA, else `~0u64`.
+    const fn ipra_get(self: &Self, s: u32) u64 {
+        if self.ipra_clob == null || s as usize >= self.ipra_len || s == self.self_sym {
+            return ~0u64;
+        }
+        if self.ipra_piece != NONE {
+            if self.ipra_owner == null || self.ipra_scc == null || self.ipra_nmods == 0 {
+                return ~0u64;
+            }
+            let ow = unsafe self.ipra_owner[s as usize];
+            if ow != self.ipra_piece {
+                let nmods = (unsafe self.ipra_scc[self.ipra_nmods - 1]) as usize;
+                let rscc = if ow != NONE && nmods + ow as usize + 1 < self.ipra_nmods {
+                    unsafe self.ipra_scc[nmods + ow as usize]
+                } else {
+                    let u = (unsafe &*self.cr.pkg).syms[s as usize].unit;
+                    if u == NONE || u as usize >= nmods {
+                        return ~0u64;
+                    }
+                    unsafe self.ipra_scc[u as usize]
+                };
+                let rmod = rscc >> 16;
+                let mmod = self.ipra_my_scc >> 16;
+                let pk = unsafe &*self.cr.pkg;
+                let sy = pk.syms[self.self_sym as usize];
+                let ry = pk.syms[s as usize];
+                let same_part = sy.unit != NONE && ry.unit == sy.unit && ry.own == sy.own;
+                if !(rmod < mmod || rmod == mmod && ow != NONE && same_part && rscc < self.ipra_my_scc) {
+                    return ~0u64;
+                }
+            }
+        }
+        return unsafe self.ipra_clob[s as usize];
+    }
+
+    // Registers written by the call site itself (arguments, sret `x8`, result, `ip0`/`ip1`/`lr`).
+    const fn call_arg_ret_mask(self: &Self) u64 {
+        let mut m: u64 = bit(a::IP0 as u8) | bit(a::IP1 as u8) | bit(a::LR as u8);
+        if self.cr.lay.ret.kind == ab::L_SRET {
+            m |= bit(8);
+        } else if self.cr.lay.ret.kind == ab::L_REG {
+            for q in 0..self.cr.lay.ret.n as u32 {
+                let pa = self.cr.lay.parts[(self.cr.lay.ret.p0 + q) as usize];
+                m |= bit(ast::pick(pa.v, V0 + pa.reg, pa.reg));
+            }
+        }
+        for k in 0..self.cr.lay.locs.len() {
+            let loc = self.cr.lay.locs[k];
+            if loc.kind == ab::L_REG || loc.kind == ab::L_REF_REG {
+                for q in 0..loc.n as u32 {
+                    let pa = self.cr.lay.parts[(loc.p0 + q) as usize];
+                    m |= bit(ast::pick(pa.v, V0 + pa.reg, pa.reg));
+                }
+            }
+        }
+        return m;
+    }
+
+    // Clobber mask for direct call instruction `t` combining `preserve_most` and bottom-up IPRA.
+    fn call_clob(self: &mut Self, t: Inst) u64 {
+        if t.op != O_CALL {
+            return ~0u64;
+        }
+        if self.cr.intrinsic(t.a).len() != 0 {
+            return ~0u64;
+        }
+        let b = self.cr.b();
+        let sym = b.syms[t.a as usize];
+        let pm = self.is_pm_call(t);
+        let ig = self.ipra_get(sym);
+        if !pm && ig == ~0u64 {
+            return ~0u64;
+        }
+        self.call_layout(t);
+        if self.cr.lay.unknown {
+            return ~0u64;
+        }
+        let mut m = if pm {
+            self.pm_clob()
+        } else {
+            ~0u64
+        };
+        if ig != ~0u64 {
+            m &= ig | self.call_arg_ret_mask();
+        }
+        return m;
+    }
+
+    // Compute exact transitive clobber mask of the finished body `s` from its emitted code and call relocs.
+    const fn compute_ipra(self: &Self, s: u32, ind_tail: bool) u64 {
+        if self.ipra_clob == null {
+            return ~0u64;
+        }
+        let b = self.cr.b();
+        if self.stub || self.cr.copy_k != 0 || b.naked || (self.cr.opf & (lv::OP_ASM | lv::OP_VASTART)) != 0 {
+            return ~0u64;
+        }
+        let p = unsafe &*self.cr.pkg;
+        if !p.syms[s as usize].pkg_internal {
+            return ~0u64;
+        }
+        let o = self.cr.obj();
+        let mut cm: u64 = 0;
+        if ind_tail {
+            if !self.pm {
+                return ~0u64;
+            }
+            cm |= ABI_CLOB;
+        }
+        for k in 0..self.cr.rels.len() {
+            let r = self.cr.rels[k];
+            if r.kind != a::R_BRANCH26 {
+                continue;
+            }
+            let mut noret = false;
+            for j in 0..self.noret_rels.len() {
+                if self.noret_rels[j] == k as u32 {
+                    noret = true;
+                    break;
+                }
+            }
+            if noret {
+                continue;
+            }
+            let nm = o.name_of(r.sym);
+            if nm.starts_with("__sc_tk.") || nm.starts_with("__sc_pk.") {
+                continue;
+            }
+            if nm.starts_with("__sc_out.seq.") {
+                let mut sid: u32 = 0;
+                let mut ok_id = nm.len() > 13;
+                for ci in 13..nm.len() {
+                    let ch = nm[ci];
+                    if ch < b'0' || ch > b'9' {
+                        ok_id = false;
+                        break;
+                    }
+                    sid = sid * 10 + (ch - b'0') as u32;
+                }
+                if ok_id {
+                    cm |= self.outliner.clob_of(sid);
+                    continue;
+                }
+                return ~0u64;
+            }
+            let mut cs = NONE;
+            for j in 0..self.const_rels.len() {
+                if (self.const_rels[j] >> 32) as u32 == k as u32 {
+                    cs = self.const_rels[j] as u32;
+                    cm |= self.const_argm[j];
+                    break;
+                }
+            }
+            if cs == NONE {
+                cs = p.find_symbol(nm);
+            }
+            if cs == s {
+                continue;
+            }
+            if is_noret_name(nm) || cs != NONE && is_noret_name(p.spell(p.syms[cs as usize].name)) {
+                continue;
+            }
+            let ig = if cs != NONE {
+                self.ipra_get(cs)
+            } else {
+                ~0u64
+            };
+            if ig != ~0u64 {
+                cm |= ig;
+            } else if cs != NONE && is_pm_sym(p, cs) {
+                cm |= PM_CALLEE_CLOB;
+            } else if self.pm {
+                cm |= ABI_CLOB;
+            } else {
+                return ~0u64;
+            }
+        }
+        let bw = a64_written_regs(self.code[0..self.code.len()], self.cr.rels[0..self.cr.rels.len()]);
+        if bw == ~0u64 {
+            return ~0u64;
+        }
+        cm |= bw;
+        let saved = self.cr.csr & XFIX | ast::pick(self.pm, XSCR_RARE | 0x3FFFFF00u64 << 32, 0u64);
+        return cm & ~saved | bit(a::IP0 as u8) | bit(a::IP1 as u8) | bit(a::LR as u8);
+    }
+
     fn emit(self: &mut Self, w: u32) {
-        if self.code.len() as u32 != self.track_len || self.cr.stubbing || self.landed == self.code.len() as u32 {
+        if self.code.len() as u32 != self.track_len || self.cr.pos != self.track_pos || self.cr.stubbing || self.landed == self.code.len() as u32 {
             self.tr.reset();
         } else {
             let rd = w & 31;
@@ -991,16 +1437,18 @@ extend Gen {
         self.code.push(w);
         self.track_emit(w);
         self.track_len = self.code.len() as u32;
+        self.track_pos = self.cr.pos;
     }
 
     const fn reset_track(self: &mut Self) {
         self.tr.reset();
         self.track_len = self.code.len() as u32;
+        self.track_pos = self.cr.pos;
     }
 
     const fn track_ok(self: &Self) bool {
         let n = self.code.len() as u32;
-        return !self.cr.stubbing && n == self.track_len && self.landed != n;
+        return !self.cr.stubbing && n == self.track_len && self.cr.pos == self.track_pos && self.landed != n;
     }
 
     const fn track_emit(self: &mut Self, w: u32) {
@@ -1317,11 +1765,54 @@ extend Gen {
         // callee-saved ones, v8..v15, twenty in all.
         let (xc, vc, vs) = (10u32, 8u32, 12u32);
         gc::plan_block_calls(self, 4, 0, XALLOC.count_ones() as u32, true, Gen::clobbers);
-        // Preserve-most calls that clobber no XSCR_RARE/vscr/vfix register save nothing in `save_scratch`:
-        // exclude them from `rcall` so `rare_cost` does not force callee-saved prologue saves.
+        self.cr.lv.clob_at.truncate(0);
+        let mut any_ipra = false;
+        for i in 0..b.insts.len() {
+            if self.cr.cpre[i + 1] != self.cr.cpre[i] || self.cr.rarec[i] {
+                let t = b.insts[i];
+                if t.op == O_CALL && self.cr.intrinsic(t.a).len() == 0 && (self.is_pm_call(t) || self.ipra_get(
+                    b.syms[t.a as usize],
+                ) != ~0u64) {
+                    any_ipra = true;
+                    break;
+                }
+            }
+        }
+        if any_ipra {
+            self.cr.lv.clob_inst.truncate(0);
+            self.cr.lv.clob_mask.truncate(0);
+            let nq = self.cr.lv.order.len();
+            for p in 0..nq {
+                let clen = self.cr.lv.clob_inst.len() as u32;
+                self.cr.lv.clob_at.push(clen);
+                let bk = b.blocks[self.cr.lv.order[p] as usize];
+                for i in bk.start..bk.start + bk.len {
+                    let ccall = self.cr.cpre[i as usize + 1] != self.cr.cpre[i as usize];
+                    let hcall = self.hpre[i as usize + 1] != self.hpre[i as usize];
+                    if !ccall && !hcall {
+                        continue;
+                    }
+                    let ti = b.insts[i as usize];
+                    let cm = if ccall || self.cr.rarec[i as usize] {
+                        self.call_clob(ti)
+                    } else if ti.op == O_SYMADDR {
+                        bit(0) | bit(a::IP0 as u8) | bit(a::IP1 as u8) | bit(a::LR as u8)
+                    } else {
+                        ~0u64
+                    };
+                    self.cr.lv.clob_inst.push(i | ast::pick(ccall, 0u32, 0x80000000u32));
+                    self.cr.lv.clob_mask.push(cm);
+                }
+            }
+            let clen = self.cr.lv.clob_inst.len() as u32;
+            self.cr.lv.clob_at.push(clen);
+        }
+        // Calls (preserve-most or IPRA) that clobber no XSCR_RARE/vscr/vfix register save nothing in
+        // `save_scratch`: exclude them from `rcall` so `rare_cost` does not force callee-saved prologue saves.
         if self.cr.lv.rcall.len() != 0 {
             let mut w: usize = 0;
             let nq = self.cr.lv.order.len();
+            let rc_mask = ast::pick(self.scr == XSCR && self.cr.lv.clob_at.len() == nq + 1, XSCR, XSCR_RARE) | vscr() | vfix();
             for p in 0..nq {
                 let a = self.cr.lv.rat[p] as usize;
                 let e = self.cr.lv.rat[p + 1] as usize;
@@ -1329,7 +1820,8 @@ extend Gen {
                 for j in a..e {
                     let ci = self.cr.lv.rcall[j];
                     let t = b.insts[ci as usize];
-                    if !self.is_pm_call(t) || !self.pm_preserves_rare(t) {
+                    let clob = self.call_clob(t);
+                    if clob == ~0u64 || (clob & rc_mask) != 0 {
                         self.cr.lv.rcall[w] = ci;
                         w += 1;
                     }
@@ -1352,6 +1844,7 @@ extend Gen {
             first: 0,
             pair: PAIRS,
         };
+        self.cr.lv.greedy = unsafe (*self.cr.pkg).tail;
         self.cr.lv.assign(
             b,
             &self.cr.want,
@@ -1587,10 +2080,10 @@ extend Gen {
         return m;
     }
 
-    // Whether preserve-most call `t` clobbers no register in `XSCR_RARE` (x2..x15).
-    fn pm_preserves_rare(self: &mut Self, t: Inst) bool {
-        self.call_layout(t);
-        return !self.cr.lay.unknown && (self.pm_clob() & XSCR_RARE) == 0;
+    // Whether call `t` (preserve-most or IPRA) clobbers no register in `XSCR_RARE`, `vscr`, or `vfix`.
+    fn preserves_rare(self: &mut Self, t: Inst) bool {
+        let clob = self.call_clob(t);
+        return clob != ~0u64 && (clob & (XSCR_RARE | vscr() | vfix())) == 0;
     }
 
     fn call_tables(self: &mut Self) {
@@ -1621,7 +2114,7 @@ extend Gen {
                 false,
             )) && !self.cr.mem_tail(i as u32, t);
             self.cr.cret[i] = c;
-            if c && (self.cr.rare(i as u32) || !intr && self.is_pm_call(t) && self.pm_preserves_rare(t)) {
+            if c && (self.cr.rare(i as u32) || !intr && self.preserves_rare(t)) {
                 self.cr.rarec[i] = true;
             } else if c && !intr {
                 self.cr.cpre[i + 1] = 1;
@@ -2722,12 +3215,8 @@ extend Gen as gc::NativeGen {
     }
 
     fn keeps_saved(self: &mut Self, i: u32) bool {
-        let mut clob: u64 = ~0u64;
         let t = self.cr.b().insts[i as usize];
-        if self.is_pm_call(t) {
-            self.call_layout(t);
-            clob = self.pm_clob();
-        }
+        let clob = self.call_clob(t);
         let m = self.cr.held & self.cr.fixed_busy & (XSCR_LEAF | vscr() | vfix()) & clob;
         return gc::keeps_saved(&mut self.cr, i, m, vfix() & clob, 8);
     }
@@ -2737,12 +3226,8 @@ extend Gen as gc::NativeGen {
         if !all && (self.cr.cpre[i as usize + 1] == self.cr.cpre[i as usize] || self.cr.lv.seg_past.len() == 0) {
             return 0;
         }
-        let mut clob: u64 = ~0u64;
         let t = self.cr.b().insts[i as usize];
-        if self.is_pm_call(t) {
-            self.call_layout(t);
-            clob = self.pm_clob();
-        }
+        let clob = self.call_clob(t);
         let m = self.cr.held & self.cr.fixed_busy & (XSCR_LEAF | vscr() | ast::pick(all, vfix(), 0u64)) & clob;
         let nx = gc::save_scratch_collect(self, i, m, 0, all);
         let n = self.cr.csave.len();
@@ -2908,6 +3393,8 @@ extend Gen as gc::NativeGen {
         }
         if !keep {
             self.reset_track();
+        } else {
+            self.track_pos = self.cr.pos;
         }
         if k != 0 {
             let bk = b.blocks[k as usize];
@@ -3295,16 +3782,20 @@ extend Gen as gc::NativeGen {
             if !fr {
                 self.materialize(v, a::IP1 as u8);
             }
-            let p0 = self.cr.lay.parts[loc.p0 as usize];
-            let p1 = self.cr.lay.parts[(loc.p0 + loc.n as u32 - 1) as usize];
-            let at = off + p0.off as i64;
-            if loc.n == 2 && !p0.v && !p1.v && p0.size == 8 && p1.size == 8 && p1.off == p0.off + 8 && at % 8 == 0 && at >= -512 && at < 512 {
-                self.emit(a::ldstp(a::M_X, true, 2, p0.reg, p1.reg, base, at as i32));
-                return true;
-            }
-            for q in 0..loc.n as u32 {
-                let pa = self.cr.lay.parts[(loc.p0 + q) as usize];
-                self.part_mem_x(true, pa, base, off + pa.off);
+            let mut q: u32 = 0;
+            while q < loc.n as u32 {
+                let p0 = self.cr.lay.parts[(loc.p0 + q) as usize];
+                if q + 1 < loc.n as u32 {
+                    let p1 = self.cr.lay.parts[(loc.p0 + q + 1) as usize];
+                    let at = off + p0.off as i64;
+                    if !p0.v && !p1.v && p0.size == 8 && p1.size == 8 && p1.off == p0.off + 8 && at % 8 == 0 && at >= -512 && at < 512 {
+                        self.emit(a::ldstp(a::M_X, true, 2, p0.reg, p1.reg, base, at as i32));
+                        q += 2;
+                        continue;
+                    }
+                }
+                self.part_mem_x(true, p0, base, off + p0.off);
+                q += 1;
             }
             return true;
         }
@@ -3406,6 +3897,7 @@ extend Gen {
         self.stub = true;
         let ok2 = self.func_once(s, local);
         self.stub = false;
+        self.last_ipra = ~0u64;
         return ok2;
     }
 
@@ -3420,6 +3912,8 @@ extend Gen {
     }
 
     fn func_once(self: &mut Self, s: u32, local: bool) bool {
+        self.self_sym = s;
+        self.last_ipra = ~0u64;
         self.cr.local = local;
         let p = unsafe &*self.cr.pkg;
         let ps = p.syms[s as usize];
@@ -3481,6 +3975,9 @@ extend Gen {
         fill(&mut self.zin, b.blocks.len(), 0);
         self.code.truncate(0);
         self.vol_ranges.truncate(0);
+        self.noret_rels.truncate(0);
+        self.const_rels.truncate(0);
+        self.const_argm.truncate(0);
         self.landed = NONE;
         self.last_goto = NONE;
         self.reset_track();
@@ -3534,6 +4031,9 @@ extend Gen {
             return self.fp_args(s, local);
         }
         self.peephole();
+        if unsafe (*self.cr.pkg).tail {
+            self.mir_opt();
+        }
         if self.finish(s) {
             return true;
         }
@@ -7079,11 +7579,7 @@ extend Gen {
             return gc::tick_call(self, i);
         }
         self.call_layout(t);
-        self.cr.clob = if self.is_pm_call(t) {
-            self.pm_clob()
-        } else {
-            ~0u64
-        };
+        self.cr.clob = self.call_clob(t);
         let tpl = if t.op == O_CALL {
             self.cr.intrinsic(t.a)
         } else {
@@ -7283,6 +7779,9 @@ extend Gen {
                 return true;
             } else {
                 let os = self.cr.osym_of(t.a);
+                if !self.cr.cret[i as usize] {
+                    self.noret_rels.push(self.cr.rels.len() as u32);
+                }
                 self.reloc(a::R_BRANCH26, os, 0);
                 self.emit(a::bl(0));
             }
@@ -7901,6 +8400,7 @@ extend Gen {
     // A call of `__sc_panic` with C string `text`.
     fn panic_text(self: &mut Self, text: str) {
         let th = self.panic_thunk(text);
+        self.noret_rels.push(self.cr.rels.len() as u32);
         self.reloc(a::R_BRANCH26, th, 0);
         self.emit(a::bl(0));
     }
@@ -7918,12 +8418,26 @@ extend Gen {
         }
         let th = self.const_thunk(t, &key);
         self.call_layout(t);
-        if self.is_pm_call(t) {
-            self.cr.clob = self.pm_clob();
+        let clob = self.call_clob(t);
+        if clob != ~0u64 {
+            self.cr.clob = clob;
             let none = Vector::<u32>::new();
             self.spill_around_call(&none, true);
         } else {
             gc::spill_for_call(self);
+        }
+        let csym = self.cr.b().syms[t.a as usize];
+        if !self.cr.cret[i as usize] || is_noret_name(p.spell(p.syms[csym as usize].name)) {
+            self.noret_rels.push(self.cr.rels.len() as u32);
+        } else {
+            let np = self.cr.b().pool[t.b as usize];
+            let argm = if np == 0 {
+                0u64
+            } else {
+                (1u64 << np as u64) - 1
+            };
+            self.const_rels.push(self.cr.rels.len() as u64 << 32 | csym as u64);
+            self.const_argm.push(argm);
         }
         self.reloc(a::R_BRANCH26, th, 0);
         self.emit(a::bl(0));
@@ -8432,6 +8946,466 @@ extend Gen {
         if !changed {
             return;
         }
+        self.apply_code_remap(n);
+    }
+
+    // Release-only (`opt >= 2`) lean flat-array MIR pass: windowed `ldp`/`stp` pairing, pre/post-index
+    // addressing folding, and critical-path local list scheduling.
+    fn mir_opt(self: &mut Self) {
+        let n = self.code.len();
+        if n < 2 || (self.cr.opf & lv::OP_ASM) != 0 {
+            return;
+        }
+        fill(&mut self.p_flags, n, 0u8);
+        fill(&mut self.p_remap, n + 1, 0u32);
+        self.p_ibr.truncate(0);
+        self.p_iadr.truncate(0);
+        for k in 0..self.cr.blk_at.len() {
+            let at = self.cr.blk_at[k];
+            if at != NONE && at as usize < n {
+                self.p_flags[at as usize] |= PF_TARGET;
+            }
+        }
+        if self.cr.fat != NONE && self.cr.fat as usize < n {
+            self.p_flags[self.cr.fat as usize] |= PF_TARGET;
+        }
+        for q in 0..self.cr.rels.len() {
+            let at = self.cr.rels[q].at as usize;
+            if at < n {
+                self.p_flags[at] |= PF_PIN;
+            }
+        }
+        for q in 0..self.cr.fix.len() {
+            let w = (self.cr.fix[q] >> 32) as usize;
+            if w < n {
+                self.p_flags[w] |= PF_PIN | PF_FIXUP;
+            }
+        }
+        for q in 0..self.cr.epi.len() {
+            let w = self.cr.epi[q] as usize;
+            if w < n {
+                self.p_flags[w] |= PF_PIN | PF_FIXUP;
+            }
+        }
+        for q in 0..self.cr.tails.len() {
+            let w = (self.cr.tails[q] >> 32) as usize;
+            if w < n {
+                self.p_flags[w] |= PF_PIN | PF_FIXUP;
+            }
+        }
+        for q in 0..self.vol_ranges.len() {
+            let r = self.vol_ranges[q];
+            let lo = (r >> 32) as usize;
+            let hi = (r & 0xFFFFFFFF) as usize;
+            let mut j = lo;
+            while j < hi && j < n {
+                self.p_flags[j] |= PF_PIN;
+                j += 1;
+            }
+        }
+        for i in 0..n {
+            let fl = self.p_flags[i];
+            if (fl & PF_FIXUP) != 0 {
+                continue;
+            }
+            let w = self.code[i];
+            if (w & 0xFC000000) == 0x14000000 && (fl & PF_PIN) == 0 {
+                let tgt = i as i64 + sext_bits(w & 0x3FFFFFF, 26) as i64;
+                self.p_flags[i] |= PF_PIN;
+                if tgt >= 0 && tgt < n as i64 {
+                    self.p_flags[tgt as usize] |= PF_TARGET;
+                }
+                self.p_ibr.push((i as u32, tgt));
+            } else if (w & 0xFF000010) == 0x54000000 || (w & 0x7E000000) == 0x34000000 {
+                let tgt = i as i64 + sext_bits(w >> 5 & 0x7FFFF, 19) as i64;
+                self.p_flags[i] |= PF_PIN;
+                if tgt >= 0 && tgt < n as i64 {
+                    self.p_flags[tgt as usize] |= PF_TARGET;
+                }
+                self.p_ibr.push((i as u32, tgt));
+            } else if (w & 0x7E000000) == 0x36000000 {
+                let tgt = i as i64 + sext_bits(w >> 5 & 0x3FFF, 14) as i64;
+                self.p_flags[i] |= PF_PIN;
+                if tgt >= 0 && tgt < n as i64 {
+                    self.p_flags[tgt as usize] |= PF_TARGET;
+                }
+                self.p_ibr.push((i as u32, tgt));
+            } else if (w & 0x9F000000) == 0x10000000 && (fl & PF_PIN) == 0 {
+                let imm21 = sext_bits((w >> 5 & 0x7FFFF) << 2 | w >> 29 & 3, 21);
+                let tgt = i as i64 + (imm21 >> 2) as i64;
+                let rem = imm21 & 3;
+                self.p_flags[i] |= PF_PIN;
+                if tgt >= 0 && tgt < n as i64 {
+                    self.p_flags[tgt as usize] |= PF_TARGET;
+                }
+                self.p_iadr.push((i as u32, tgt, rem));
+            } else if (w & 0x1C000000) == 0x14000000 {
+                self.p_flags[i] |= PF_PIN;
+            }
+        }
+        if mir::optimize(&mut self.mir_buf, self.code[0..n], self.p_flags[0..n], &mut self.p_out, &mut self.p_remap) {
+            self.apply_code_remap(n);
+        }
+        self.outline_cold_seqs();
+    }
+
+    // Release-only (`opt >= 2`, `!debug`) cross-function outlining of repeated 4..16 word cold
+    // straight-line sequences in framed functions into shared `__sc_out.seq.<id>` helpers (`bl` + `ret`).
+    fn outline_cold_seqs(self: &mut Self) {
+        let p_outl = unsafe &*self.cr.pkg;
+        let n = self.code.len();
+        if !self.cold_fn || !p_outl.tail || p_outl.debug || n < 4 || self.cr.shrink || self.pm || self.stub || self.cr.copy_k != 0 || (self.cr.opf & (lv::OP_ASM | lv::OP_RETADDR)) != 0 {
+            return;
+        }
+        let local = self.cr.spill_base + self.cr.spill_top + 15 & ~15u32;
+        let is_framed = !self.frameless || local > 32768 || self.cr.canary >= 0 || self.calls_before(n as u32);
+        if !is_framed {
+            return;
+        }
+        // Rebuild exact `p_flags`, `p_ibr`, `p_iadr` after `mir::optimize` compaction.
+        fill(&mut self.p_flags, n, 0u8);
+        fill(&mut self.p_remap, n + 1, 0u32);
+        self.p_ibr.truncate(0);
+        self.p_iadr.truncate(0);
+        for k in 0..self.cr.blk_at.len() {
+            let at = self.cr.blk_at[k];
+            if at != NONE && at as usize < n {
+                self.p_flags[at as usize] |= PF_TARGET;
+            }
+        }
+        if self.cr.fat != NONE && self.cr.fat as usize < n {
+            self.p_flags[self.cr.fat as usize] |= PF_TARGET;
+        }
+        for q in 0..self.cr.rels.len() {
+            let at = self.cr.rels[q].at as usize;
+            if at < n {
+                self.p_flags[at] |= PF_PIN;
+            }
+        }
+        for q in 0..self.cr.fix.len() {
+            let w = (self.cr.fix[q] >> 32) as usize;
+            if w < n {
+                self.p_flags[w] |= PF_PIN | PF_FIXUP;
+            }
+        }
+        for q in 0..self.cr.epi.len() {
+            let w = self.cr.epi[q] as usize;
+            if w < n {
+                self.p_flags[w] |= PF_PIN | PF_FIXUP;
+            }
+        }
+        for q in 0..self.cr.tails.len() {
+            let w = (self.cr.tails[q] >> 32) as usize;
+            if w < n {
+                self.p_flags[w] |= PF_PIN | PF_FIXUP;
+            }
+        }
+        for q in 0..self.vol_ranges.len() {
+            let r = self.vol_ranges[q];
+            let lo = (r >> 32) as usize;
+            let hi = (r & 0xFFFFFFFF) as usize;
+            let mut j = lo;
+            while j < hi && j < n {
+                self.p_flags[j] |= PF_PIN;
+                j += 1;
+            }
+        }
+        for i in 0..n {
+            let fl = self.p_flags[i];
+            if (fl & PF_FIXUP) != 0 {
+                continue;
+            }
+            let w = self.code[i];
+            if (w & 0xFC000000) == 0x14000000 && (fl & PF_PIN) == 0 {
+                let tgt = i as i64 + sext_bits(w & 0x3FFFFFF, 26) as i64;
+                self.p_flags[i] |= PF_PIN;
+                if tgt >= 0 && tgt < n as i64 {
+                    self.p_flags[tgt as usize] |= PF_TARGET;
+                }
+                self.p_ibr.push((i as u32, tgt));
+            } else if (w & 0xFF000010) == 0x54000000 || (w & 0x7E000000) == 0x34000000 {
+                let tgt = i as i64 + sext_bits(w >> 5 & 0x7FFFF, 19) as i64;
+                self.p_flags[i] |= PF_PIN;
+                if tgt >= 0 && tgt < n as i64 {
+                    self.p_flags[tgt as usize] |= PF_TARGET;
+                }
+                self.p_ibr.push((i as u32, tgt));
+            } else if (w & 0x7E000000) == 0x36000000 {
+                let tgt = i as i64 + sext_bits(w >> 5 & 0x3FFF, 14) as i64;
+                self.p_flags[i] |= PF_PIN;
+                if tgt >= 0 && tgt < n as i64 {
+                    self.p_flags[tgt as usize] |= PF_TARGET;
+                }
+                self.p_ibr.push((i as u32, tgt));
+            } else if (w & 0x9F000000) == 0x10000000 && (fl & PF_PIN) == 0 {
+                let imm21 = sext_bits((w >> 5 & 0x7FFFF) << 2 | w >> 29 & 3, 21);
+                let tgt = i as i64 + (imm21 >> 2) as i64;
+                let rem = imm21 & 3;
+                self.p_flags[i] |= PF_PIN;
+                if tgt >= 0 && tgt < n as i64 {
+                    self.p_flags[tgt as usize] |= PF_TARGET;
+                }
+                self.p_iadr.push((i as u32, tgt, rem));
+            } else if (w & 0x1C000000) == 0x14000000 {
+                self.p_flags[i] |= PF_PIN;
+            }
+        }
+        // Mark cold words with bit 3 (0x8): every word in a `cold_fn`, or rare blocks in normal functions.
+        if self.cold_fn {
+            for i in 0..n {
+                self.p_flags[i] |= 8;
+            }
+        } else {
+            let nq = self.cr.lv.order.len();
+            for p in 0..nq {
+                let blk = self.cr.lv.order[p] as usize;
+                if blk >= self.cr.lv.rare.len() || !self.cr.lv.rare[blk] {
+                    continue;
+                }
+                let lo = self.cr.blk_at[blk] as usize;
+                if lo == NONE as usize || lo >= n {
+                    continue;
+                }
+                let mut hi = n;
+                for p2 in p + 1..nq {
+                    let at2 = self.cr.blk_at[self.cr.lv.order[p2] as usize] as usize;
+                    if at2 != NONE as usize && at2 >= lo && at2 <= n {
+                        hi = at2;
+                        break;
+                    }
+                }
+                for k in lo..hi {
+                    self.p_flags[k] |= 8;
+                }
+            }
+        }
+
+        self.p_out.truncate(0);
+        self.p_out.reserve(n);
+        let mut new_rels = Vector::<(u32, u32)>::new();
+        let mut stub_ws = Vector::<u32>::new();
+        let mut changed = false;
+        let mut i: usize = 0;
+        while i < n {
+            if (self.p_flags[i] & (PF_PIN | 8)) != 8 {
+                self.p_remap[i] = self.p_out.len() as u32;
+                self.p_out.push(self.code[i]);
+                i += 1;
+                continue;
+            }
+            let lo = i;
+            i += 1;
+            while i < n && (self.p_flags[i] & (PF_PIN | PF_TARGET)) == 0 && (self.p_flags[i] & 8) != 0 {
+                i += 1;
+            }
+            let hi = i;
+            let seg_len = hi - lo;
+            let mut outlined = false;
+            if seg_len >= 4 && seg_len <= 16 {
+                let hit = self.outliner.try_outline_cold_seq(self.code[lo..hi], false, true);
+                if hit.matched {
+                    let mut esym = hit.sym;
+                    if hit.need_emit {
+                        let mut esec = self.cr.cold_sec(self.cold_text());
+                        if esec == ob::NOSEC {
+                            esec = ob::S_TEXT;
+                        }
+                        if esec != ob::NOSEC {
+                            stub_ws.truncate(0);
+                            for q in lo..hi {
+                                stub_ws.push(self.code[q]);
+                            }
+                            stub_ws.push(a::RET);
+                            let o_e = self.cr.obj();
+                            let enm = format("__sc_out.seq.{}", hit.stub_id);
+                            esym = o_e.sym(&enm);
+                            let sz = (stub_ws.len() * 4) as u32;
+                            let _ = o_e.define(esym, esec, 2, sz, ob::SF_FUNC);
+                            o_e.put_words(esec, &stub_ws);
+                            if self.elf {
+                                let empty = Vector::<u32>::new();
+                                leaf_rules(o_e, esym, sz, &empty, &empty, 0, 0);
+                            } else {
+                                o_e.frames.push(
+                                    ob::OFrame {
+                                        sym: esym,
+                                        size: sz,
+                                        cfi_at: 0,
+                                        cfi_len: 0,
+                                        compact: 0x02000000,
+                                        off: 0,
+                                    },
+                                );
+                            }
+                            self.outliner.bind_sym(hit.stub_id, esym);
+                        }
+                    }
+                    if esym != NONE && esym != mir::OUT_NONE {
+                        let at = self.p_out.len() as u32;
+                        for s in lo..hi {
+                            self.p_remap[s] = at;
+                        }
+                        self.p_out.push(a::bl(0));
+                        new_rels.push((at, esym));
+                        changed = true;
+                        outlined = true;
+                    }
+                }
+            }
+            if !outlined {
+                for q in lo..hi {
+                    self.p_remap[q] = self.p_out.len() as u32;
+                    self.p_out.push(self.code[q]);
+                }
+            }
+        }
+        if !changed {
+            return;
+        }
+        self.apply_code_remap(n);
+        for q in 0..new_rels.len() {
+            let (at, esym) = new_rels[q];
+            self.cr.rels.push(CRel { at: at, kind: a::R_BRANCH26, sym: esym, addend: 0 });
+        }
+    }
+
+    // Choose the best compact-unwind-exact per-CSR shrink-wrap split point `ra` in `[1..body_n)` for a
+    // framed release function with an early return in warm code and a cold suffix using extra CSR pairs.
+    fn choose_per_csr_split(self: &mut Self, body_n: u32, thru: &Map<u32, u32>) (bool, u32, mir::PerCsrPlan) {
+        let empty = mir::analyze_per_csr_shrink(self.code[0..0], 0, 0);
+        let n = body_n as usize;
+        if n < 4 || self.cr.epi.len() == 0 {
+            return (false, 0, empty);
+        }
+        fill(&mut self.p_flags, n, 0u8);
+        for q in 0..self.cr.fix.len() {
+            let w = (self.cr.fix[q] >> 32) as usize;
+            if w < n {
+                self.p_flags[w] |= PF_FIXUP;
+            }
+        }
+        for q in 0..self.cr.epi.len() {
+            let w = self.cr.epi[q] as usize;
+            if w < n {
+                self.p_flags[w] |= PF_FIXUP;
+            }
+        }
+        self.p_ibr.truncate(0);
+        for i in 0..n {
+            let w = self.code[i];
+            // Bail on jump-table `adr` or indirect `br` which can target arbitrary blocks.
+            if (w & 0x9F000000) == 0x10000000 || (w & 0xFFFFFC1F) == 0xD61F0000 {
+                return (false, 0, empty);
+            }
+            if (self.p_flags[i] & PF_FIXUP) != 0 {
+                continue;
+            }
+            if (w & 0xFC000000) == 0x14000000 {
+                let tgt = i as i64 + sext_bits(w & 0x3FFFFFF, 26) as i64;
+                self.p_ibr.push((i as u32, tgt));
+            } else if (w & 0xFF000010) == 0x54000000 || (w & 0x7E000000) == 0x34000000 {
+                let tgt = i as i64 + sext_bits(w >> 5 & 0x7FFFF, 19) as i64;
+                self.p_ibr.push((i as u32, tgt));
+            } else if (w & 0x7E000000) == 0x36000000 {
+                let tgt = i as i64 + sext_bits(w >> 5 & 0x3FFF, 14) as i64;
+                self.p_ibr.push((i as u32, tgt));
+            }
+        }
+
+        let mut best_ok = false;
+        let mut best_ra: u32 = 0;
+        let mut best_plan = empty;
+        let mut best_cold: u32 = 0;
+        let nq = self.cr.lv.order.len();
+        for p in 1..nq {
+            let cand_ra = self.cr.blk_at[self.cr.lv.order[p] as usize];
+            if cand_ra == NONE || cand_ra == 0 || cand_ra >= body_n {
+                continue;
+            }
+            // Prevent warm->cold fallthrough: `code[cand_ra - 1]` must be an unconditional terminator.
+            let prev = self.code[cand_ra as usize - 1];
+            let uncond = (prev & 0xFC000000) == 0x14000000 || prev == a::RET || (prev & 0xFFE0001F) == 0xD4200000;
+            if !uncond {
+                continue;
+            }
+            // No already-patched internal branch may cross `cand_ra`.
+            let mut ibr_cross = false;
+            for q in 0..self.p_ibr.len() {
+                let (bi, bt) = self.p_ibr[q];
+                if bi < cand_ra != bt < cand_ra as i64 {
+                    ibr_cross = true;
+                    break;
+                }
+            }
+            if ibr_cross {
+                continue;
+            }
+            // Require at least one warm early return, 1..=2 warm->cold entry targets, and 0 cold->warm edges
+            // (so cold saves execute at most once and never inside a loop).
+            let mut warm_rets: u32 = 0;
+            for q in 0..self.cr.epi.len() {
+                if self.cr.epi[q] < cand_ra {
+                    warm_rets += 1;
+                }
+            }
+            let mut ent0 = NONE;
+            let mut ent1 = NONE;
+            let mut ent_cnt: u32 = 0;
+            let mut bad_edge = false;
+            for q in 0..self.cr.fix.len() {
+                let w = (self.cr.fix[q] >> 32) as u32;
+                let mut to = self.cr.blk_at[(self.cr.fix[q] as u32) as usize];
+                for _ in 0..8 {
+                    switch thru.get(&to) {
+                        Some(x) => {
+                            to = *x;
+                        },
+                        None => {
+                            break;
+                        },
+                    }
+                }
+                if to > body_n {
+                    to = body_n;
+                }
+                if w < cand_ra && to >= body_n {
+                    warm_rets += 1;
+                } else if w < cand_ra && to >= cand_ra {
+                    if to != ent0 && to != ent1 {
+                        if ent_cnt == 0 {
+                            ent0 = to;
+                        } else if ent_cnt == 1 {
+                            ent1 = to;
+                        } else {
+                            bad_edge = true;
+                            break;
+                        }
+                        ent_cnt += 1;
+                    }
+                } else if w >= cand_ra && to < cand_ra {
+                    bad_edge = true;
+                    break;
+                }
+            }
+            if bad_edge || warm_rets == 0 || ent_cnt == 0 {
+                continue;
+            }
+            let plan = mir::analyze_per_csr_shrink(self.code[0..n], cand_ra, self.cr.csr);
+            if !plan.profitable {
+                continue;
+            }
+            let cp = plan.cold_pairs();
+            if cp > best_cold || cp == best_cold && cand_ra > best_ra {
+                best_ok = true;
+                best_ra = cand_ra;
+                best_plan = plan;
+                best_cold = cp;
+            }
+        }
+        return (best_ok, best_ra, best_plan);
+    }
+
+    fn apply_code_remap(self: &mut Self, n: usize) {
         let new_n = self.p_out.len();
         self.p_remap[n] = new_n as u32;
 
@@ -8665,12 +9639,12 @@ extend Gen {
             pro_csr.push(a::ldstp(a::M_X, false, 2, a::FP, a::LR, base, (boff + csr_bytes) as i32));
             pro_csr.push(a::add_imm(true, a::FP, base, boff + csr_bytes));
         }
-        let ra = if sw {
+        let mut ra = if sw {
             self.cr.rare_at(self.code.len() as u32)
         } else {
             0u32
         };
-        let pl = if !sw {
+        let mut pl = if !sw {
             pro.len() as u32
         } else if csr_sw {
             pro_warm.len() as u32
@@ -8693,6 +9667,7 @@ extend Gen {
             self.emit(a::addsub_reg(true, 1, true, 31, a::IP0, a::IP0 + 1, 0, 0));
             self.emit(a::bcond(a::EQ, 8));
             let fs = self.cr.obj().sym("__stack_chk_fail");
+            self.noret_rels.push(self.cr.rels.len() as u32);
             self.reloc(a::R_BRANCH26, fs, 0);
             self.emit(a::bl(0));
         }
@@ -8756,6 +9731,72 @@ extend Gen {
         for q in 0..self.cr.epi.len() {
             used = used || self.cr.epi[q] >= ra;
         }
+        let mut epi_out_sym = NONE;
+        let p_fin = unsafe &*self.cr.pkg;
+        // Release-only per-CSR shrink-wrap for framed functions with an early-return fast path whose
+        // warm prefix uses a strict prefix of the function's CSR pairs.
+        let mut per_csr_sw = false;
+        let mut per_csr_plan = mir::analyze_per_csr_shrink(self.code[0..0], 0, 0);
+        if p_fin.tail && !sw && !leaf && !self.pm && np >= 2 && self.cr.canary < 0 && self.dit < 0 && self.cr.max_align <= 16 && (self.cr.opf & (lv::OP_RETADDR | lv::OP_VASTART | lv::OP_ASM)) == 0 && !self.stub && self.cr.copy_k == 0 && self.cr.tails.len() == 0 && self.code.len() as u32 == body_n {
+            let (ok_p, split_ra, plan_p) = self.choose_per_csr_split(body_n, &thru);
+            if ok_p {
+                per_csr_sw = true;
+                per_csr_plan = plan_p;
+                ra = split_ra;
+                // Rebuild `pro`: allocate full frame (`top`), save `fp`/`lr` and ONLY warm CSR pairs.
+                pro.truncate(0);
+                pro.push(a::sub_imm(true, a::SP, a::SP, top));
+                pro.push(a::ldstp(a::M_X, false, 2, a::FP, a::LR, a::SP, csr_bytes as i32));
+                pro.push(a::add_imm(true, a::FP, a::SP, csr_bytes));
+                per_csr_plan.emit_fp_warm_save(&mut pro);
+                let mut left2 = local;
+                while left2 >= 4096 {
+                    pro.push(a::sub_imm(true, a::SP, a::SP, 4095));
+                    pro.push(a::sub_imm(true, a::SP, a::SP, 1));
+                    pro.push(a::ldst_uimm(a::M_X, false, a::ZR, a::SP, 0));
+                    left2 -= 4096;
+                }
+                if left2 != 0 {
+                    pro.push(a::sub_imm(true, a::SP, a::SP, left2));
+                }
+                pl = pro.len() as u32;
+                // Warm epilogue restores ONLY warm CSR pairs + `fp`/`lr` (`sp = fp` pops `local + csr_bytes`).
+                epi_warm.truncate(0);
+                per_csr_plan.emit_fp_warm_restore(&mut epi_warm);
+                epi_warm.push(a::mov_sp(a::SP, a::FP));
+                epi_warm.push(a::ldstp(a::M_X, true, 1, a::FP, a::LR, a::SP, 16));
+                epi_warm.push(a::RET);
+                // Warm->cold entry stub saves ONLY the cold CSR suffix at `[fp, #-16*(w+j+1)]`.
+                pro_csr.truncate(0);
+                per_csr_plan.emit_fp_cold_save(&mut pro_csr);
+            }
+        }
+        if self.cold_fn && p_fin.tail && !p_fin.debug && used && !sw && !per_csr_sw && !self.pm && !self.stub && self.cr.copy_k == 0 && self.cr.tails.len() == 0 && self.code.len() as u32 == body_n {
+            let hit = self.outliner.try_outline_epilogue(epi[0..epi.len()], self.cold_fn);
+            if hit.matched {
+                let mut esym = hit.sym;
+                if hit.need_emit {
+                    let esec = if self.cold_fn {
+                        self.cr.cold_sec(self.cold_text())
+                    } else {
+                        ob::S_TEXT
+                    };
+                    if esec != ob::NOSEC {
+                        let o_e = self.cr.obj();
+                        let enm = format("__sc_out.epi.{}", hit.stub_id);
+                        esym = o_e.sym(&enm);
+                        let _ = o_e.define(esym, esec, 2, (epi.len() * 4) as u32, ob::SF_FUNC);
+                        o_e.put_words(esec, &epi);
+                        self.outliner.bind_sym(hit.stub_id, esym);
+                    }
+                }
+                if esym != NONE && esym != mir::OUT_NONE {
+                    epi_out_sym = esym;
+                    epi.truncate(0);
+                    epi.push(a::b(0));
+                }
+            }
+        }
         let elen = if used {
             epi.len() as u32
         } else {
@@ -8790,18 +9831,18 @@ extend Gen {
                 self.code[w as usize] = a::RET;
                 continue;
             }
-            if !sw && (self.code[w as usize] & 0xFC000000) == 0x14000000 && to as usize < self.code.len() && self.code[to as usize] == a::RET {
+            if !sw && !per_csr_sw && (self.code[w as usize] & 0xFC000000) == 0x14000000 && to as usize < self.code.len() && self.code[to as usize] == a::RET {
                 // A branch to a `ret`: that `ret`.
                 self.code[w as usize] = a::RET;
                 continue;
             }
-            if sw && w < ra && to >= ra {
+            if (sw || per_csr_sw) && w < ra && to >= ra {
                 // From the warm code into the framed code: through the prologue, or to a warm epilogue/ret.
                 let base = body_n + elen;
                 to = if to >= body_n {
                     if wret == NONE {
                         wret = base + stubs.len() as u32;
-                        if csr_sw {
+                        if csr_sw || per_csr_sw {
                             stubs.extend_copy(&epi_warm);
                         } else {
                             stubs.push(a::RET);
@@ -8813,7 +9854,7 @@ extend Gen {
                         Some(x) => *x,
                         None => {
                             let at = base + stubs.len() as u32;
-                            if csr_sw {
+                            if csr_sw || per_csr_sw {
                                 stubs.extend_copy(&pro_csr);
                             } else {
                                 stubs.extend_copy(&pro);
@@ -8832,15 +9873,17 @@ extend Gen {
                     stubs.extend_copy(&epi);
                 }
                 to = fret;
-            } else if sw && w >= ra && to < ra {
+            } else if (sw || per_csr_sw) && w >= ra && to < ra {
                 // From the framed code into the warm code: through the epilogue but its `ret` (or CSR/FP
-                // restore in place under `csr_sw`).
+                // restore in place under `csr_sw` / `per_csr_sw`).
                 let base = body_n + elen;
                 to = (switch leave.get(&to) {
                     Some(x) => *x,
                     None => {
                         let at = base + stubs.len() as u32;
-                        if csr_sw {
+                        if per_csr_sw {
+                            per_csr_plan.emit_fp_cold_restore(&mut stubs);
+                        } else if csr_sw {
                             for j2 in 0..np {
                                 let (m, r) = pair_at(&xs, &vs, j2);
                                 stubs.push(a::ldstp(m, true, 2, r + 1, r, a::FP, -(16 * (j2 + 1) as i32)));
@@ -8867,7 +9910,7 @@ extend Gen {
         }
         for q in 0..self.cr.epi.len() {
             let w = self.cr.epi[q];
-            if csr_sw && w < ra {
+            if (csr_sw || per_csr_sw) && w < ra {
                 if wret == NONE {
                     wret = body_n + elen + stubs.len() as u32;
                     stubs.extend_copy(&epi_warm);
@@ -8881,6 +9924,10 @@ extend Gen {
                 };
             }
         }
+        if per_csr_sw {
+            self.outliner.per_csr_funcs += 1;
+            self.outliner.per_csr_pairs += per_csr_plan.cold_pairs();
+        }
         // Each sibling call: the epilogue but its `ret`, then the branch to the callee (`b`, or `br x16`).
         // With no epilogue but the `ret` (or from shrink-wrapped warm code, which has no frame), the branch is
         // the call's own; else the call branches to a copy past the epilogue.
@@ -8888,6 +9935,13 @@ extend Gen {
         // body's end (one whose branch to the epilogue went): nothing reaches the epilogue but that call, so
         // the branch goes and its copy of the epilogue takes the epilogue's place.
         let nt = self.cr.tails.len();
+        let mut ind_tail = false;
+        for q in 0..nt {
+            if (self.cr.tails[q] & 0xFFFFFFFF) as u32 == NONE {
+                ind_tail = true;
+                break;
+            }
+        }
         let mut reached = false;
         for q in 0..self.cr.fix.len() {
             reached = reached || self.cr.blk_at[(self.cr.fix[q] as u32) as usize] >= body_n;
@@ -8938,6 +9992,7 @@ extend Gen {
             }
         }
         // Into the object.
+        self.last_ipra = self.compute_ipra(s, ind_tail);
         let p = unsafe &*self.cr.pkg;
         let ps = p.syms[s as usize];
         let o = self.cr.obj();
@@ -8973,6 +10028,9 @@ extend Gen {
             let r = self.cr.rels[q];
             o.reloc(sec, r.kind, at as u32 + (pl + r.at) * 4, r.sym, r.addend);
         }
+        if epi_out_sym != NONE {
+            o.reloc(sec, a::R_BRANCH26, at as u32 + (pl + body_n) * 4, epi_out_sym, 0);
+        }
         if (p.split & ob::SPLIT_FUNCS) != 0 {
             place::calls_of(
                 &mut o.calls,
@@ -9006,6 +10064,29 @@ extend Gen {
                     off: (pl + ra) * 4,
                 },
             );
+        } else if per_csr_sw && self.elf {
+            per_csr_rules(o, k2, size, pl, ra, top, &xs, &vs, per_csr_plan.warm_pairs());
+        } else if per_csr_sw {
+            o.frames.push(
+                ob::OFrame {
+                    sym: k2,
+                    size: (pl + ra) * 4,
+                    cfi_at: 0,
+                    cfi_len: 0,
+                    compact: per_csr_plan.warm_enc,
+                    off: 0,
+                },
+            );
+            o.frames.push(
+                ob::OFrame {
+                    sym: k2,
+                    size: size - (pl + ra) * 4,
+                    cfi_at: 0,
+                    cfi_len: 0,
+                    compact: enc,
+                    off: (pl + ra) * 4,
+                },
+            );
         } else if self.elf && leaf {
             leaf_rules(o, k2, size, &xs, &vs, pl, local);
         } else if self.elf {
@@ -9015,7 +10096,13 @@ extend Gen {
         }
         if p.debug {
             let b = self.cr.b();
-            let nocall = self.pm || self.sc_wide_self && b.sig != NONE && cc::sc_ret_differs(b, b.sig, self.cr.ptr);
+            let nocall = self.pm || self.sc_wide_self && b.sig != NONE && cc::sc_differs(
+                b,
+                b.sig,
+                self.cr.ptr,
+                self.apple,
+                self.cr.vregs,
+            );
             dw::rows(o, b, k2, size, pl * 4, &self.cr.rows, body_n, 4, nocall);
         }
         return true;
@@ -9253,6 +10340,74 @@ fn shrink_rules(o: &mut ob::Obj, sym: u32, size: u32, pl: u32, ra: u32, total: u
     o.cfi.push(0x80 | a::LR as u8);
     o.cfi.push(1);
     pair_rules(o, xs, vs);
+    o.frames.push(ob::OFrame { sym: sym, size: size, cfi_at: c0, cfi_len: o.cfi.len() as u32 - c0, compact: 0, off: 0 });
+}
+
+// The unwind rules of a per-CSR shrink-wrapped function `sym` (`size` bytes) for `.eh_frame`:
+// prologue saves `fp`/`lr` and `w_np` warm pairs (CFA = x29 + 16), then at `pl + ra` the remaining
+// `w_np..np` cold pairs are saved below them (`pair_rules` offsets `3 + 2*k`, `4 + 2*k`).
+fn per_csr_rules(
+    o: &mut ob::Obj,
+    sym: u32,
+    size: u32,
+    pl: u32,
+    ra: u32,
+    top: u32,
+    xs: &Vector<u32>,
+    vs: &Vector<u32>,
+    w_np: u32,
+) {
+    let c0 = o.cfi.len() as u32;
+    let nx = xs.len() as u32;
+    let np = nx + vs.len() as u32;
+    o.cfi.push(0x40 | 1);
+    o.cfi.push(0x0E);
+    ob::uleb(&mut o.cfi, top);
+    o.cfi.push(0x40 | 1);
+    o.cfi.push(0x80 | a::FP as u8);
+    o.cfi.push(2);
+    o.cfi.push(0x80 | a::LR as u8);
+    o.cfi.push(1);
+    o.cfi.push(0x40 | 1);
+    o.cfi.push(0x0C);
+    o.cfi.push(a::FP as u8);
+    o.cfi.push(16);
+    if w_np != 0 {
+        o.cfi.push((0x40 | w_np) as u8);
+        for k in 0..w_np {
+            let lo = if k < nx {
+                xs[k as usize]
+            } else {
+                64 + vs[(k - nx) as usize]
+            };
+            o.cfi.push(0x05);
+            ob::uleb(&mut o.cfi, lo);
+            ob::uleb(&mut o.cfi, 3 + 2 * k);
+            o.cfi.push(0x05);
+            ob::uleb(&mut o.cfi, lo + 1);
+            ob::uleb(&mut o.cfi, 4 + 2 * k);
+        }
+    }
+    let adv = pl + ra - (3 + w_np);
+    if adv < 64 {
+        o.cfi.push((0x40 | adv) as u8);
+    } else {
+        o.cfi.push(0x04);
+        ob::w32(&mut o.cfi, adv);
+    }
+    for k in w_np..np {
+        let lo = if k < nx {
+            xs[k as usize]
+        } else {
+            64 + vs[(k - nx) as usize]
+        };
+        o.cfi.push(0x05);
+        ob::uleb(&mut o.cfi, lo);
+        ob::uleb(&mut o.cfi, 3 + 2 * k);
+        o.cfi.push(0x05);
+        ob::uleb(&mut o.cfi, lo + 1);
+        ob::uleb(&mut o.cfi, 4 + 2 * k);
+    }
     o.frames.push(ob::OFrame { sym: sym, size: size, cfi_at: c0, cfi_len: o.cfi.len() as u32 - c0, compact: 0, off: 0 });
 }
 
@@ -10395,6 +11550,7 @@ extend Gen {
         self.emit(a::adr(true, 1, 0));
         self.reloc(a::R_PAGEOFF12, os, 0);
         self.emit(a::add_imm(true, 1, 1, 0));
+        self.noret_rels.push(self.cr.rels.len() as u32);
         self.call_rt("__sc_lane_panic");
     }
 

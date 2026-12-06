@@ -14,9 +14,9 @@ the nearest backend before implementing a new instruction set.
      predecessors, loop nesting, static block frequencies (LLVM-style, rare edge 1/16, loop
      header 8x), rare blocks (`BLOCK_RARE`, skipped under `Live::in_place` for wasm),
      instruction folds, and exact per-value liveness.
-   - `Live::relayout` orders blocks (RPO, contiguous loops, rare/late-frame blocks last) and
-     records folded use lists (`uses_of`) and next-use cursors (`Live::advance` after each
-     instruction; eviction prefers clean registers, then farthest next use).
+   - `Live::relayout` orders blocks (Ext-TSP layout over static or PGO counts, contiguous loops,
+     rare/late-frame blocks last) and records folded use lists (`uses_of`) and next-use cursors
+     (`Live::advance` after each instruction; eviction prefers clean registers, then farthest next use).
 2. **Frame layout (`Live::place_slots`)**:
    - Outgoing stack arguments, LIR slots (single-block non-escaping slots with disjoint live
      spans share bytes), spill slots, then callee-saved registers and frame pointer.
@@ -28,7 +28,7 @@ the nearest backend before implementing a new instruction set.
      `vfirst`/`vlast`).
    - Supports whole-range homes, multi-part partial-block spans with a stack home (`Live::spans`,
      `Live::more_parts` up to `SEG_PARTS = 4` disjoint segments per value, `seg_mem`),
-     idle-holder eviction (`Live::evict`), caller-saved across-call saves
+     RAGreedy active eviction and loop/call splitting (`Live::evict`), caller-saved across-call saves
      (`Live::past_put`, `seg_past`), and shrink-wrapped split segments (`frame_put`).
    - Generator contract (`place::Core`): `seg_reset` after `assign`, set `fixed_busy` from
      `bmask` (releasing `solo` registers when values end), `seg_leave`/`seg_bind` at block
@@ -88,8 +88,10 @@ function. Never emit wrong machine code.
 - A comparison moves down next to its branch.
 - **arm64:** `tst` for power-of-two bounds, `eor` for the top bit, zero-register stores,
   per-physical-register clean-bit tracking (`RegTrack.zbits[32]`) to skip redundant zero
-  extensions, and a post-ISel block peephole (`Gen::peephole`) that pairs adjacent `[sp]`
-  spills/reloads into `stp`/`ldp` and folds load-after-store and redundant `mov`/`uxth`.
+  extensions, bottom-up IPRA across module SCCs and same-part pieces (`src/driver/emit.spc`,
+  `a64gen.spc`), and at `opt >= 2` a release-only flat-array MIR optimizer (`src/target/a64mir.spc`:
+  copy/zero prop, dead-write elim, flag/branch fusion, store-to-load fwd/CSE, `ldp`/`stp` pairing,
+  pre/post-index folding, local list scheduling, per-CSR shrink-wrap, cold-only outlining).
 - **x86-64:** `btc` for the top bit; rewind emitted code only through `cut`.
 - **Both:** redundant copy-backs are skipped.
 

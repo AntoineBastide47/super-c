@@ -573,6 +573,9 @@ extend<'a> Parser<'a> {
                 if self.keyword("readonly") {
                     n |= REF_READONLY;
                 }
+                if self.keyword("nonnull") {
+                    n |= REF_NONNULL;
+                }
                 if self.body.refs.len() <= k as usize {
                     self.body.refs.resize_default(k as usize + 1);
                 }
@@ -599,13 +602,16 @@ extend<'a> Parser<'a> {
                 return self.line_end_loc(&mut loc);
             }
             if w == "range" {
-                // `range p<k> s|u <lo> <hi>`: signature parameter k holds a value from lo to hi, signed or
-                // unsigned, for the whole call.
+                // `range p<k>|ret s|u <lo> <hi>`: signature parameter k (or return value) holds a value from
+                // lo to hi, signed or unsigned, for the whole call.
                 let mut k: u32 = 0;
                 let mut lo: i64 = 0;
                 let mut hi: i64 = 0;
-                if !self.numbered(b'p', &mut k) || k >= 65536 {
-                    return self.fail("expected 'range p<parameter> s|u <least> <greatest>'");
+                let is_ret = self.keyword("ret");
+                if is_ret {
+                    k = RET_RANGE_PARAM as u32;
+                } else if !self.numbered(b'p', &mut k) || k >= 65536 {
+                    return self.fail("expected 'range p<parameter>|ret s|u <least> <greatest>'");
                 }
                 let sg = self.keyword("s");
                 if !sg && !self.expect_word("u", "expected 's' or 'u'") || !self.int(&mut lo) || !self.int(&mut hi) {
@@ -614,6 +620,93 @@ extend<'a> Parser<'a> {
                 self.body.ranges.push(k as u64 << 1 | sg as u64);
                 self.body.ranges.push(lo as u64);
                 self.body.ranges.push(hi as u64);
+                return self.line_end_loc(&mut loc);
+            }
+            if w == "rel" {
+                let mut k1: u32 = 0;
+                let mut k2: u32 = 0;
+                let mut op: u32 = 0;
+                if self.keyword("ret") {
+                    k1 = REL_RET_PARAM as u32;
+                } else if !self.numbered(b'p', &mut k1) || k1 >= 65536 {
+                    return self.fail("expected 'rel p<k1>|ret p<k2>|ret s|u <op>'");
+                }
+                if self.keyword("ret") {
+                    k2 = REL_RET_PARAM as u32;
+                } else if !self.numbered(b'p', &mut k2) || k2 >= 65536 {
+                    return self.fail("expected 'rel p<k1>|ret p<k2>|ret s|u <op>'");
+                }
+                let sg = self.keyword("s");
+                if !sg && !self.expect_word("u", "expected 's' or 'u'") || !self.uint(&mut op) || op as u64 > REL_LE {
+                    return false;
+                }
+                self.body.rels.push(k1 as u64 << 36 | k2 as u64 << 12 | sg as u64 << 8 | op as u64);
+                return self.line_end_loc(&mut loc);
+            }
+            if w == "frange" {
+                let mut k: u32 = 0;
+                let mut off: u32 = 0;
+                let mut mty: u8 = T_NONE;
+                let mut lo: i64 = 0;
+                let mut hi: i64 = 0;
+                if !self.numbered(b'p', &mut k) || k >= 65536 || !self.numbered(b'+', &mut off) || !self.ty(&mut mty) {
+                    return self.fail("expected 'frange p<k> +<off> <ty> s|u <lo> <hi>'");
+                }
+                let sg = self.keyword("s");
+                if !sg && !self.expect_word("u", "expected 's' or 'u'") || !self.int(&mut lo) || !self.int(&mut hi) {
+                    return false;
+                }
+                self.body.field_ranges.push(k as u64 << 40 | off as u64 << 8 | mty as u64 << 1 | sg as u64);
+                self.body.field_ranges.push(lo as u64);
+                self.body.field_ranges.push(hi as u64);
+                return self.line_end_loc(&mut loc);
+            }
+            if w == "frel" {
+                let mut f1 = false;
+                let mut k1: u32 = 0;
+                let mut off1: u32 = 0;
+                if self.keyword("ret") {
+                    k1 = FREL_RET;
+                } else {
+                    if !self.numbered(b'p', &mut k1) || k1 >= 65536 {
+                        return self.fail("expected 'frel <lhs> <rhs> <ty> s|u <op>'");
+                    }
+                    if self.eat(b'+') {
+                        f1 = true;
+                        if !self.uint(&mut off1) || off1 as u64 > FREL_OFF_MASK {
+                            return self.fail("expected field offset after '+'");
+                        }
+                    }
+                }
+                let mut f2 = false;
+                let mut k2: u32 = 0;
+                let mut off2: u32 = 0;
+                if self.keyword("ret") {
+                    k2 = FREL_RET;
+                } else {
+                    if !self.numbered(b'p', &mut k2) || k2 >= 65536 {
+                        return self.fail("expected 'frel <lhs> <rhs> <ty> s|u <op>'");
+                    }
+                    if self.eat(b'+') {
+                        f2 = true;
+                        if !self.uint(&mut off2) || off2 as u64 > FREL_OFF_MASK {
+                            return self.fail("expected field offset after '+'");
+                        }
+                    }
+                }
+                let mut mty: u8 = T_NONE;
+                let mut op: u32 = 0;
+                if !self.ty(&mut mty) {
+                    return false;
+                }
+                let sg = self.keyword("s");
+                if !sg && !self.expect_word("u", "expected 's' or 'u'") || !self.uint(&mut op) || op as u64 > REL_LE {
+                    return false;
+                }
+                let w0 = ast::pick(f1, FREL_IS_FIELD, 0u64) | k1 as u64 << FREL_K_SHIFT | off1 as u64 << FREL_OFF_SHIFT | mty as u64 << 9 | sg as u64 << 8 | op as u64;
+                let w1 = ast::pick(f2, FREL_IS_FIELD, 0u64) | k2 as u64 << FREL_K_SHIFT | off2 as u64 << FREL_OFF_SHIFT;
+                self.body.field_rels.push(w0);
+                self.body.field_rels.push(w1);
                 return self.line_end_loc(&mut loc);
             }
             if w == "fmath" {

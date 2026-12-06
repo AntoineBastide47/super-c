@@ -3988,7 +3988,9 @@ extend Gen {
                 (a00, s00)
             };
             self.stack_order(a0, s0, ctl);
-            if ctl {
+            // When `pre_push` moved an operand before the previous instruction (`s0 != s00`), the operand
+            // stack is non-empty at `s0`, so the next instruction must not pre-push at `s0` above it.
+            if ctl || s0 != s00 {
                 pa0 = NONE;
                 ps0 = NONE;
             } else if s0 < self.c.len() {

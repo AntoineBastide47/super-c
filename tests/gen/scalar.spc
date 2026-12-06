@@ -1,8 +1,8 @@
 // Scalar model: integer and float expressions over every builtin width, with inputs biased to the
 // boundaries (MIN, MIN + 1, -1, 0, 1, MAX - 1, MAX, NaN, infinities, subnormals, values next to the
 // conversion bounds), shift counts from -1 to the width + 1, and casts. Oracle 0 compares each case as
-// a constant and at run time; oracle 1 compares the `debug` and `release` profiles on a program whose
-// result is the same under both rules: the `release` side uses the plain operators, which wrap there,
+// a constant and at run time; oracle 1 compares the `debug` and `wrap` (`overflow-checks = false`) profiles on a program whose
+// result is the same under both rules: the `wrap` side uses the plain operators, which wrap there,
 // and the `debug` side the `wrapping_*` methods.
 import tests::gen::driver as *;
 import tests::harness as h;
@@ -425,8 +425,8 @@ extend ScalarModel {
         return v;
     }
 
-    // Oracle 1's program: case `k` runs with `prog k`. Under `release` each case is the plain
-    // expression, under any other profile the wrapping one, both through the opaque `opr`.
+    // Oracle 1's program: case `k` runs with `prog k`. Where overflow wraps (`!OVERFLOW_CHECKS`) each case is the plain
+    // expression, otherwise the wrapping one, both through the opaque `opr`.
     fn profile_program(self: &ScalarModel) String {
         let plain = self.exprs(false);
         let wrapping = self.exprs(true);
@@ -443,7 +443,7 @@ extend ScalarModel {
         for k in 0..plain.len() {
             let p = plain.at(k).replace("opq::", "opr::");
             let w = wrapping.at(k).replace("opq::", "opr::");
-            s.format_into("@noinline\nfn case{}() {} {{\n    return if PROFILE == \"release\" {{\n", k, *tys.at(k));
+            s.format_into("@noinline\nfn case{}() {} {{\n    return if !OVERFLOW_CHECKS {{\n", k, *tys.at(k));
             s.format_into("        {}\n    }} else {{\n        {}\n    }};\n}}\n", p.as_str(), w.as_str());
         }
         s.push_str("fn main(args: Vector<str>) i32 {\n    let k = args.at(1).parse_i64().unwrap();\n");
@@ -519,7 +519,7 @@ extend ScalarModel as Model {
             rv.push(runs.at(i).as_str());
         }
         let dbg = self.opts_with("--profile=debug");
-        let rel = self.opts_with("--profile=release");
+        let rel = self.opts_with("--profile=wrap");
         return h::same_output(&src, dbg[0..dbg.len()], rel[0..rel.len()], rv[0..rv.len()]);
     }
 

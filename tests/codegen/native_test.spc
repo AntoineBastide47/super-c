@@ -18758,7 +18758,7 @@ pub fn pps(a: i64) P {
 @export("sum5")
 pub fn sum5(x: i128) i64 {
     let r = unsafe ext5(3, x);
-    return (r >> 64) as i64 + r as i64;
+    return ((r >> 64) as i64).wrapping_add(r as i64);
 }
 )",
     );
@@ -31429,18 +31429,18 @@ b0(v0: i64, v1: ptr):
   store v7, v1+16 align 3
   ret
 fn @take_ptrs
-  sig (ptr) -> void
-b0(v0: ptr):
-  v1 = symaddr @mk24
-  v2 = symaddr @mk32m
-  v3 = symaddr @mk32f
-  v4 = symaddr @mk20
-  v5 = symaddr @mk24_cold
-  store v1, v0+0 align 3
-  store v2, v0+8 align 3
-  store v3, v0+16 align 3
-  store v4, v0+24 align 3
-  store v5, v0+32 align 3
+  sig (ptr, ptr, ptr, ptr, ptr) -> void
+b0(v0: ptr, v1: ptr, v2: ptr, v3: ptr, v4: ptr):
+  v5 = symaddr @mk24
+  v6 = symaddr @mk32m
+  v7 = symaddr @mk32f
+  v8 = symaddr @mk20
+  v9 = symaddr @mk24_cold
+  store v5, v0 align 2
+  store v6, v1 align 2
+  store v7, v2 align 2
+  store v8, v3 align 2
+  store v9, v4 align 2
   ret
 fn @run_all
   layout l0 size 24 align 3 [0 i64, 8 i64, 16 i64]
@@ -31591,13 +31591,13 @@ typedef struct { int64_t a, b, c; } S24;
 typedef struct { int64_t a; double b; int64_t c; double d; } S32m;
 typedef struct { double a, b, c, d; } S32f;
 typedef struct { int64_t a, b; int32_t c; } S20;
-void take_ptrs(void **out);
+void take_ptrs(void **p0, void **p1, void **p2, void **p3, void **p4);
 int64_t run_all(int64_t x, double y);
 int main(void) {
   int64_t r = run_all(5, 10.0);
   if (r != 75 + 333 + 50 + 36 + 615 + 75) return 1;
   void *ptrs[5];
-  take_ptrs(ptrs);
+  take_ptrs(&ptrs[0], &ptrs[1], &ptrs[2], &ptrs[3], &ptrs[4]);
   S24 a = ((S24 (*)(int64_t))ptrs[0])(7);
   if (a.a != 17 || a.b != 27 || a.c != 37) return 2;
   S32m b = ((S32m (*)(int64_t, double))ptrs[1])(3, 4.0);
@@ -31793,4 +31793,197 @@ int main(void) {
     if cli::has_cc() {
         assert_eq(run_native(lir, drv), 0);
     }
+}
+
+// `wasmgen::block_code` must not allow a second `pre_push` on top of an instruction whose own `pre_push`
+// already placed an operand onto the stack: `addo.u.i32` -> `select.i32 flag, -1, sum` -> `store sel, ptr+712`
+// otherwise inserts `local.get ptr` between `i32.const -1` and `select`, storing to address `-1 + 712`.
+@test
+fn wasm_pre_push_does_not_chain_across_select_and_store() {
+    let lir = M"(lir ptr 8
+sym @sat_add_store fn global
+fn @sat_add_store
+  sig (ptr, i32, i32) -> void
+b0(v0: ptr, v1: i32, v2: i32):
+  v3 = iconst.i32 -1
+  v4, v5 = addo.u.i32 v1, v2
+  v6 = select.i32 v5, v3, v4
+  store v6, v0+712 align 2
+  ret
+)";
+    let drv = M"(#include <stdint.h>
+void sat_add_store(uint32_t *buf, uint32_t a, uint32_t b);
+int main(void) {
+  uint32_t buf[256] = {0};
+  sat_add_store(buf, 100u, 23u);
+  if (buf[178] != 123u) return 1;
+  sat_add_store(buf, 0xFFFFFFF0u, 0x20u);
+  if (buf[178] != 0xFFFFFFFFu) return 2;
+  return 0;
+}
+)";
+    let mut obj = Vector::<u8>::new();
+    let w_lir = format("lir ptr 4\n{}", lir.slice(10, lir.len()));
+    assert(object_of(&w_lir, tgt::axis_index("wasm", false), tgt::axis_index("wasm32", true), 0, &mut obj), "wasm32");
+    assert_eq(run_wasm(lir, drv), 0);
+}
+
+// `lir::lower::Lower::layout_of` and `pack` must keep every distinct leaf of a <= 64-byte aggregate
+// without truncating at 16 leaves: a 32-byte struct whose union has > 16 overlapping leaves plus a
+// trailing field at offset 28 (like `ast::Node`), a 32-byte `[u8; 32]`, and a 32-byte multi-return pack
+// must retain their upper eightbyte leaves so System V `sc_wide` does not drop the fourth eightbyte.
+@test
+fn wide_aggregate_leaves_keep_upper_eightbytes() {
+    let p = cli::proj_new();
+    p.mkfile(
+        "main.spc",
+        M"(struct Pair { a: u32, b: u32, c: u32, d: u32 }
+struct Bytes16 { b: [u8; 16] }
+struct Halves { h: [u16; 8] }
+union Payload {
+    p: Pair,
+    b: Bytes16,
+    h: Halves,
+    q: [u64; 2],
+}
+struct WideUnion {
+    loc: u32,
+    end: u32,
+    data: Payload,
+    extra: u32,
+    tag: u8,
+}
+struct Byte32 {
+    b: [u8; 32],
+}
+struct SmallUnion {
+    a: u32,
+    b: u32,
+    data: Payload,
+}
+
+@noinline
+fn wide_leaf_union(sink: &mut u32, n: WideUnion) WideUnion {
+    *sink = *sink + n.loc + n.end + n.extra + n.tag as u32;
+    let mut out = n;
+    out.tag = out.tag + 1;
+    return out;
+}
+
+@noinline
+fn wide_leaf_bytes(x: Byte32) Byte32 {
+    let mut out = x;
+    out.b[31] = out.b[31] + out.b[0];
+    return out;
+}
+
+@noinline
+fn wide_leaf_pack(u: SmallUnion, tag: u8) (SmallUnion, u8) {
+    return (u, tag + 5);
+}
+
+fn main() i32 {
+    let mut sink: u32 = 0;
+    let n = WideUnion {
+        loc: 10,
+        end: 20,
+        data: Payload { p: Pair { a: 1, b: 2, c: 3, d: 4 } },
+        extra: 30,
+        tag: 77,
+    };
+    let n2 = wide_leaf_union(&mut sink, n);
+    if sink != 137 || n2.tag != 78 || n2.extra != 30 {
+        return 1;
+    }
+    let mut bs = Byte32 { b: [0u8; 32] };
+    for i in 0..32usize {
+        bs.b[i] = (i + 1) as u8;
+    }
+    let bs2 = wide_leaf_bytes(bs);
+    if bs2.b[0] != 1 || bs2.b[24] != 25 || bs2.b[31] != 33 {
+        return 2;
+    }
+    let su = SmallUnion { a: 3, b: 4, data: Payload { q: [11, 22] } };
+    let (su2, t2) = wide_leaf_pack(su, 40);
+    if su2.a != 3 || su2.b != 4 || t2 != 45 {
+        return 3;
+    }
+    return 0;
+}
+)",
+    );
+    let r = cli::superc_env_in(p.dir(), "SC_LIR_PRINT", "wide_leaf_", "build -O2 main.spc -o bin");
+    let ok = r.ok() && r.out_has("28 i8") && r.out_has("31 i8") && r.out_has("24 i8");
+    if !ok {
+        r.show();
+    }
+    assert(ok, "wide 32-byte aggregates keep leaves past 16");
+    assert_eq(p.run_bin(), 0);
+
+    // Verify SysV `sc_wide` classifies all 4 eightbytes of a 32-leaf `[u8; 32]` layout.
+    let mut b = Body::new();
+    let mut lv = Vector::<(u32, u8)>::new();
+    for k in 0..32u32 {
+        lv.push((k, T_I8));
+    }
+    let l32 = b.layout(32, 0, lv[0..lv.len()]);
+    let ps: []u32 = [T_PTR as u32, AGG | l32];
+    let sig = b.signature(ps, 2, false, AGG | l32);
+    let mut lay = ab::CallLayout::new();
+    sv::classify(&b, sig, 8, 16, true, &mut lay);
+    assert(!lay.unknown, "32-leaf layout is known");
+    assert(lay.ret.kind == ab::L_REG && lay.ret.n == 4, "32-leaf return uses all 4 eightbytes");
+    assert(lay.locs[1].kind == ab::L_REG && lay.locs[1].n == 4, "32-leaf arg uses all 4 eightbytes");
+    assert_eq(lay.parts[lay.locs[1].p0 as usize + 3].off, 24);
+}
+
+// `place::const_call_key` must skip compiler intrinsics even when called with all-constant arguments in a
+// cold block: otherwise `const_thunk` emits an `__sc_ct.*` jump to an undefined external symbol such as
+// `_tile_dpbssd`.
+@test
+fn cold_const_intrinsic_does_not_emit_const_thunk() {
+    let lir = M"(lir ptr 8
+sym @_tile_dpbssd fn global
+sym @cold_amx fn global
+fn @cold_amx
+  sig (i8) -> void
+b0(v0: i8):
+  v1 = iconst.i8 0
+  v2 = icmp.ne v0, v1
+  br v2, b1, b2
+b1: cold
+  v3 = iconst.i32 0
+  v4 = iconst.i32 4
+  v5 = iconst.i32 6
+  call @_tile_dpbssd(v3, v4, v5) : (i32, i32, i32) -> void
+  ret
+b2:
+  ret
+)";
+    let mut obj = Vector::<u8>::new();
+    assert(object_of(lir, tgt::axis_index("linux", false), tgt::axis_index("x86_64", true), 0, &mut obj), "linux x64");
+    let text = unsafe str::from_raw(obj.as_ptr(), obj.len());
+    assert(!text.contains("__sc_ct."), "no cold const-call thunk for an intrinsic");
+    assert(!text.contains("_tile_dpbssd"), "no undefined _tile_dpbssd reference");
+
+    // Verify `ob::parts_of` drops trailing inter-function alignment padding between split functions so
+    // identical functions keep equal section sizes regardless of the next function's alignment.
+    let mut o = ob::Obj::new();
+    o.code_fill = 0xCC;
+    let body: [u8; 48] = [0x90; 48];
+    let s1 = o.sym("twin_a");
+    let _ = o.define_led(s1, ob::S_TEXT, 6, 0, 48, ob::SF_GLOBAL | ob::SF_FUNC);
+    o.put(ob::S_TEXT, body[0..48]);
+    let s2 = o.sym("twin_b");
+    let _ = o.define_led(s2, ob::S_TEXT, 6, 0, 48, ob::SF_GLOBAL | ob::SF_FUNC);
+    o.put(ob::S_TEXT, body[0..48]);
+    let s3 = o.sym("after");
+    let _ = o.define_led(s3, ob::S_TEXT, 4, 0, 16, ob::SF_GLOBAL | ob::SF_FUNC);
+    o.put(ob::S_TEXT, body[0..16]);
+    let mut parts = Vector::<ob::Part>::new();
+    let mut first = Vector::<u32>::new();
+    ob::parts_of(&o, ob::SPLIT_FUNCS, &mut parts, &mut first);
+    assert_eq(parts.len(), 3usize);
+    assert_eq(parts[0].hi - parts[0].lo, 48u64);
+    assert_eq(parts[1].hi - parts[1].lo, 48u64);
 }

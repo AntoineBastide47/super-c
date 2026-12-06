@@ -125,7 +125,7 @@ extend Hash128 as Hasher {
 // The hashes below take every field of these records: a field added to one is added there. A body's size
 // is a 64-bit host's (its tables hold pointers).
 static_assert(sizeof(Sym) == 56, "sym_hash hashes every field of a symbol");
-static_assert(sizeof(usize) != 8 || sizeof(Body) == 416, "body_hash hashes every field of a body");
+static_assert(sizeof(usize) != 8 || sizeof(Body) == 512, "body_hash hashes every field of a body");
 static_assert(sizeof(DataDef) == 24, "data_hash hashes every field of a data definition");
 static_assert(sizeof(Reloc) == 16, "data_hash hashes every field of a relocation");
 static_assert(sizeof(Slot) == 8, "body_hash hashes every field of a slot");
@@ -165,7 +165,7 @@ pub(package) const fn sym_hash(h: &mut Hash128, pk: &Package, s: u32) {
     let y = pk.syms[s as usize];
     h.s(pk.spell(y.name));
     h.w(
-        y.kind as u64 | y.linkage as u64 << 8 | y.fx as u64 << 16 | y.alloc as u64 << 24 | y.used as u64 << 32 | y.noinline as u64 << 33 | y.always as u64 << 34 | y.cold as u64 << 35 | y.sec as u64 << 36 | y.own as u64 << 37 | y.internal as u64 << 38 | y.ext as u64 << 39 | (y.unit != NONE) as u64 << 40 | (y.def != NONE) as u64 << 41 | (y.sig != NONE) as u64 << 42 | y.pkg_internal as u64 << 43 | y.rare_callee as u64 << 44,
+        y.kind as u64 | y.linkage as u64 << 8 | y.fx as u64 << 16 | y.alloc as u64 << 24 | y.used as u64 << 32 | y.noinline as u64 << 33 | y.always as u64 << 34 | y.cold as u64 << 35 | y.sec as u64 << 36 | y.own as u64 << 37 | y.internal as u64 << 38 | y.ext as u64 << 39 | (y.unit != NONE) as u64 << 40 | (y.def != NONE) as u64 << 41 | (y.sig != NONE) as u64 << 42 | y.pkg_internal as u64 << 43 | y.rare_callee as u64 << 44 | y.hot as u64 << 45,
     );
     h.w(y.esc);
     h.w(y.wargs);
@@ -234,6 +234,10 @@ pub(package) fn body_hash(h: &mut Hash128, pk: &Package, b: &Body, facts: bool, 
     h.u64s(&b.owned);
     h.w(b.bools);
     h.u64s(&b.ranges);
+    h.u64s(&b.rels);
+    h.u64s(&b.field_ranges);
+    h.u64s(&b.field_rels);
+    h.u64s(&b.counts);
     h.w(b.fmath as u64 | b.ct as u64 << 8 | b.naked as u64 << 9);
     h.w(b.scopes.len() as u64);
     for k in 0..b.scopes.len() {

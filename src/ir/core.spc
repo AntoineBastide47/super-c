@@ -1204,6 +1204,30 @@ pub(package) struct QuantSite {
 }
 pub(package) const QF_EXISTS: u32 = 1;
 pub(package) const QF_INCLUSIVE: u32 = 2;
+/// Sentinel local id in `CoreBody.entry_ranges` for a proved `ensures` range on return local 0.
+pub(package) const RET_RANGE_LOCAL: u32 = 0x7FFFFFFF;
+/// Sentinel local id in `CoreBody.entry_rels` / `entry_field_rels` for return local 0 (`ensures`).
+pub(package) const REL_RET_LOCAL: u32 = 0xFFFFFF;
+/// Relational operator codes packed into `CoreBody.entry_rels` (`p1 << 36 | p2 << 12 | sg << 8 | op`).
+pub(package) const REL_EQ: u64 = 0;
+pub(package) const REL_NE: u64 = 1;
+pub(package) const REL_LT: u64 = 2;
+pub(package) const REL_LE: u64 = 3;
+/// Bit layout of `CoreBody.entry_field_rels`:
+/// `(is_f1 << 62) | (id1 << 38) | (is_f2 << 37) | (id2 << 13) | (sg << 8) | REL_*`.
+pub(package) const FREL_L_FIELD: u64 = 1u64 << 62;
+pub(package) const FREL_L_SHIFT: u64 = 38;
+pub(package) const FREL_R_FIELD: u64 = 1u64 << 37;
+pub(package) const FREL_R_SHIFT: u64 = 13;
+pub(package) const FREL_ID_MASK: u64 = 0xFFFFFF;
+/// Tag bits in the low 32 bits of a prover fact (`kept_idx << 32 | payload`).
+pub(package) const FACT_TAG_MASK: u32 = 0xC0000000;
+pub(package) const FACT_RVALUE: u32 = 0x00000000; // low 30 bits = rvalue index
+pub(package) const FACT_ASSERT: u32 = 0x40000000; // low 30 bits = block index of proved TM_ASSERT
+pub(package) const FACT_SWITCH: u32 = 0x80000000; // bits 29..10 = block index, bits 9..0 = arm index (sw_len = default t0)
+pub(package) const FACT_SW_BLK_MASK: u32 = 0x000FFFFF;
+pub(package) const FACT_SW_ARM_MASK: u32 = 0x000003FF;
+pub(package) const FACT_SW_BLK_SHIFT: u32 = 10;
 
 /// Skip each contract check of `b` the build does not run: every one, or with `keep_checks` only the
 /// `decreases` measures and the ghost code (`assert .. by`, lemma calls), which have no run-time
@@ -1221,6 +1245,8 @@ pub(package) fn skip_contracts(b: &mut CoreBody, keep_checks: bool, keep_pats: b
         )) {
             if k == CT_REQUIRES && req != null {
                 note_requires(b, i, unsafe &*req, ptr32);
+            } else if k == CT_ENSURES && req != null && b.returns == 1 {
+                note_ensures(b, i, unsafe &*req, ptr32);
             }
             skip_site(b, i);
         }
@@ -1243,7 +1269,7 @@ const fn reaches_check_false(b: &CoreBody, blk: BlockId, target: BlockId, cl: u3
             }
         }
         let tm = bk.term;
-        if tm.kind == TM_GOTO {
+        if tm.kind == TM_GOTO || tm.kind == TM_DROP {
             cur = tm.t0;
             continue;
         }
@@ -1261,7 +1287,7 @@ const fn reaches_check_false(b: &CoreBody, blk: BlockId, target: BlockId, cl: u3
 }
 
 // Find the `RV_BINARY` assigned to local `cl` in block `blk` (directly or via one `RV_USE` temp).
-fn note_block_compare(b: &mut CoreBody, blk: BlockId, cl: u32, a: &Ast, ptr32: bool) {
+fn note_block_compare(b: &mut CoreBody, blk: BlockId, cl: u32, a: &Ast, ptr32: bool, for_ret: bool) {
     let bk = b.blocks[blk as usize];
     let mut src = u32::MAX;
     for j in bk.stmt_start..bk.stmt_start + bk.stmt_len {
@@ -1271,7 +1297,7 @@ fn note_block_compare(b: &mut CoreBody, blk: BlockId, cl: u32, a: &Ast, ptr32: b
         }
         let rv = b.rvalues[st.rvalue as usize];
         if rv.kind == RV_BINARY {
-            note_compare(b, rv.a, rv.b, rv.c, a, ptr32);
+            note_compare(b, blk, rv.a, rv.b, rv.c, a, ptr32, for_ret);
             return;
         }
         if rv.kind == RV_USE {
@@ -1291,14 +1317,14 @@ fn note_block_compare(b: &mut CoreBody, blk: BlockId, cl: u32, a: &Ast, ptr32: b
         }
         let rv = b.rvalues[st.rvalue as usize];
         if rv.kind == RV_BINARY {
-            note_compare(b, rv.a, rv.b, rv.c, a, ptr32);
+            note_compare(b, blk, rv.a, rv.b, rv.c, a, ptr32, for_ret);
             return;
         }
     }
 }
 
 // Walk `&&` conjunct blocks starting at `cur` up to `stop` (`s.check`), extracting each comparison on
-// `cl` that must hold for the `requires` assertion to pass.
+// `cl` that must hold for the contract assertion to pass.
 fn note_and_chain(
     b: &mut CoreBody,
     bits: &Vector<u64>,
@@ -1307,6 +1333,7 @@ fn note_and_chain(
     cl: u32,
     a: &Ast,
     ptr32: bool,
+    for_ret: bool,
     depth: u32,
 ) {
     if depth == 0 || !in_blocks(bits, cur) {
@@ -1320,22 +1347,24 @@ fn note_and_chain(
         let val = (entry >> 32) as u32;
         let rhs = entry as u32;
         if on_cl && val == 1 && reaches_check_false(b, tm.t0, stop, cl) {
-            note_block_compare(b, cur, cl, a, ptr32);
-            note_and_chain(b, bits, rhs, tm.t0, cl, a, ptr32, depth - 1);
+            note_block_compare(b, cur, cl, a, ptr32, for_ret);
+            note_and_chain(b, bits, rhs, tm.t0, cl, a, ptr32, for_ret, depth - 1);
             if tm.t0 != stop {
-                note_and_chain(b, bits, tm.t0, stop, cl, a, ptr32, depth - 1);
+                note_and_chain(b, bits, tm.t0, stop, cl, a, ptr32, for_ret, depth - 1);
             }
         }
         return;
     }
     if cur == stop || tm.kind == TM_GOTO && reaches_check_false(b, tm.t0, stop, cl) {
-        note_block_compare(b, cur, cl, a, ptr32);
+        note_block_compare(b, cur, cl, a, ptr32, for_ret);
+        return;
+    }
+    if (tm.kind == TM_GOTO || tm.kind == TM_CALL || tm.kind == TM_DROP) && tm.t0 != cur {
+        note_and_chain(b, bits, tm.t0, stop, cl, a, ptr32, for_ret, depth - 1);
     }
 }
 
-/// The range of an integer parameter that `requires` site `i` of `b` states (`entry_ranges`): its
-/// check asserts one comparison of the parameter with an integer constant (`x < 3`, `0 != x`), or a
-/// conjunction (`&&`) chain of such comparisons.
+/// The range and pairwise parameter relations that `requires` site `i` of `b` states (`entry_ranges`, `entry_rels`).
 fn note_requires(b: &mut CoreBody, i: usize, a: &Ast, ptr32: bool) {
     let s = b.contracts[i];
     let t = b.blocks[s.check as usize].term;
@@ -1350,45 +1379,197 @@ fn note_requires(b: &mut CoreBody, i: usize, a: &Ast, ptr32: bool) {
     let mut bits = Vector::<u64>::new();
     bits.resize_default((b.blocks.len() + 63) / 64);
     site_mark(b, s, &mut bits);
-    note_and_chain(b, &bits, s.chain, s.check, cl, a, ptr32, 16);
+    note_and_chain(b, &bits, s.chain, s.check, cl, a, ptr32, false, 16);
 }
 
-// `entry_ranges` of comparison `x op y` (token `op`) between a parameter and an integer constant.
-fn note_compare(b: &mut CoreBody, x: OperandId, y: OperandId, op: u8, a: &Ast, ptr32: bool) {
-    let mut p = param_of(b, x);
-    let mut k = y;
-    let mut o = op;
-    if p == u32::MAX {
-        // `3 > x` is `x < 3`.
-        p = param_of(b, y);
-        k = x;
-        o = if op == tt::TokenType::LessThan as u8 {
-            tt::TokenType::GreaterThan as u8
-        } else if op == tt::TokenType::LessThanEqual as u8 {
-            tt::TokenType::GreaterThanEqual as u8
-        } else if op == tt::TokenType::GreaterThan as u8 {
-            tt::TokenType::LessThan as u8
-        } else if op == tt::TokenType::GreaterThanEqual as u8 {
-            tt::TokenType::LessThanEqual as u8
-        } else {
-            op
-        };
-    }
-    let ko = b.operands[k as usize];
-    if p == u32::MAX || ko.kind != OP_CONST || b.constants[ko.data as usize].kind != CK_INT {
+/// The return-value integer range that `ensures` site `i` of `b` states (`entry_ranges` under `RET_RANGE_LOCAL`).
+fn note_ensures(b: &mut CoreBody, i: usize, a: &Ast, ptr32: bool) {
+    let s = b.contracts[i];
+    let t = b.blocks[s.check as usize].term;
+    if t.kind != TM_ASSERT {
         return;
     }
-    let ly = *a.type_at(b.locals[p as usize].ty);
-    if ly.kind != TypeKind::TYPE_BUILTIN {
+    let co = b.operands[t.a as usize];
+    if co.kind != OP_COPY && co.kind != OP_MOVE {
         return;
     }
-    let bt = unsafe ly.as_data.builtin;
-    let w = bt_int_width(bt, ptr32);
-    if w == 0 || w > 64 {
-        return;
+    let cl = b.places[co.data as usize].base;
+    let mut bits = Vector::<u64>::new();
+    bits.resize_default((b.blocks.len() + 63) / 64);
+    site_mark(b, s, &mut bits);
+    note_and_chain(b, &bits, s.chain, s.check, cl, a, ptr32, true, 16);
+}
+
+// Whether type `ty` is an infinite-precision specification integer (`int` or `nat`).
+const fn is_math_int(a: &Ast, ty: TypeId) bool {
+    let t = *a.type_at(ty);
+    if t.kind != TypeKind::TYPE_BUILTIN {
+        return false;
     }
-    let sg = !bt_is_unsigned(bt);
-    // The type's range, as two's complement patterns of width `w` (signed ones sign-extended).
+    let bt = unsafe t.as_data.builtin;
+    return bt == BuiltinType::BT_INT || bt == BuiltinType::BT_NAT;
+}
+
+// Resolve an operand in `blk` to an integer/null constant: `(ok, val, is_signed)`.
+// Peels at most one local `RV_USE` or lossless `RV_CAST` (to `int`/`nat` or zero pointer cast).
+const fn resolve_const_int(b: &CoreBody, blk: BlockId, x: OperandId, a: &Ast) (bool, u64, bool) {
+    let o = b.operands[x as usize];
+    if o.kind == OP_CONST && b.constants[o.data as usize].kind == CK_INT {
+        let ct = *a.type_at(b.constants[o.data as usize].ty);
+        let csg = ct.kind == TypeKind::TYPE_BUILTIN && !bt_is_unsigned(unsafe ct.as_data.builtin);
+        return true, b.constants[o.data as usize].val as u64, csg;
+    }
+    if o.kind != OP_COPY && o.kind != OP_MOVE {
+        return false, 0, false;
+    }
+    let pl = b.places[o.data as usize];
+    if pl.proj_len != 0 || pl.base < b.returns + b.args {
+        return false, 0, false;
+    }
+    let bk = b.blocks[blk as usize];
+    let mut found = false;
+    let mut val: u64 = 0;
+    let mut csg = false;
+    for j in bk.stmt_start..bk.stmt_start + bk.stmt_len {
+        let st = b.statements[j as usize];
+        if st.kind != ST_ASSIGN || b.places[st.place as usize].base != pl.base || b.places[st.place as usize].proj_len != 0 {
+            continue;
+        }
+        if found {
+            return false, 0, false;
+        }
+        let rv = b.rvalues[st.rvalue as usize];
+        if rv.kind == RV_USE || rv.kind == RV_CAST {
+            let so = b.operands[rv.a as usize];
+            if so.kind == OP_CONST && b.constants[so.data as usize].kind == CK_INT {
+                let cv = b.constants[so.data as usize].val as u64;
+                if rv.kind == RV_USE || cv == 0 || is_math_int(a, rv.target) {
+                    let ct = *a.type_at(b.constants[so.data as usize].ty);
+                    found = true;
+                    val = cv;
+                    csg = ct.kind == TypeKind::TYPE_BUILTIN && !bt_is_unsigned(unsafe ct.as_data.builtin);
+                    continue;
+                }
+            }
+        }
+        return false, 0, false;
+    }
+    return found, val, csg;
+}
+
+// Resolve operand `x` in `blk` to a PlaceId directly or via one local `RV_USE` / lossless `as int` `RV_CAST`.
+const fn resolve_place(b: &CoreBody, blk: BlockId, x: OperandId, a: &Ast) PlaceId {
+    let o = b.operands[x as usize];
+    if o.kind != OP_COPY && o.kind != OP_MOVE {
+        return IR_NONE;
+    }
+    let pid = o.data;
+    let pl = b.places[pid as usize];
+    if pl.proj_len != 0 || pl.base < b.returns + b.args {
+        return pid;
+    }
+    let bk = b.blocks[blk as usize];
+    let mut found = IR_NONE;
+    for j in bk.stmt_start..bk.stmt_start + bk.stmt_len {
+        let st = b.statements[j as usize];
+        if st.kind != ST_ASSIGN || b.places[st.place as usize].base != pl.base || b.places[st.place as usize].proj_len != 0 {
+            continue;
+        }
+        if found != IR_NONE {
+            return IR_NONE;
+        }
+        let rv = b.rvalues[st.rvalue as usize];
+        if rv.kind == RV_USE || rv.kind == RV_CAST && is_math_int(a, rv.target) {
+            let so = b.operands[rv.a as usize];
+            if so.kind == OP_COPY || so.kind == OP_MOVE {
+                found = so.data;
+                continue;
+            }
+        }
+        return IR_NONE;
+    }
+    return found;
+}
+
+// Whether two places name the same base local and exact same projection chain.
+const fn same_place(b: &CoreBody, p1: PlaceId, p2: PlaceId) bool {
+    if p1 == p2 {
+        return true;
+    }
+    let a = b.places[p1 as usize];
+    let c = b.places[p2 as usize];
+    if a.base != c.base || a.proj_len != c.proj_len {
+        return false;
+    }
+    for k in 0..a.proj_len {
+        let x = b.projections[(a.proj_start + k) as usize];
+        let y = b.projections[(c.proj_start + k) as usize];
+        if x.kind != y.kind || x.data != y.data || x.sub != y.sub {
+            return false;
+        }
+    }
+    return true;
+}
+
+// Whether `pid` is a parameter field path: optional single `PJ_DEREF` of a reference parameter,
+// followed by 1+ `PJ_FIELD` projections. Under `for_ret`, the field must be immutable across the call.
+const fn is_param_field(b: &CoreBody, pid: PlaceId, a: &Ast, for_ret: bool) bool {
+    if pid == IR_NONE || pid as usize >= b.places.len() {
+        return false;
+    }
+    let pl = b.places[pid as usize];
+    if pl.base < b.returns || pl.base >= b.returns + b.args || pl.proj_len == 0 {
+        return false;
+    }
+    let mut idx: u32 = 0;
+    if b.projections[pl.proj_start as usize].kind == PJ_DEREF {
+        let bty = *a.type_at(b.locals[pl.base as usize].ty);
+        if bty.kind != TypeKind::TYPE_REFERENCE {
+            return false;
+        }
+        if for_ret && (bty.qualifier == TypeQualifier::TYPE_QUAL_MUT as u8 || b.locals[pl.base as usize].is_mutable) {
+            return false;
+        }
+        idx = 1;
+    } else if for_ret && b.locals[pl.base as usize].is_mutable {
+        return false;
+    }
+    if idx >= pl.proj_len {
+        return false;
+    }
+    for k in idx..pl.proj_len {
+        if b.projections[(pl.proj_start + k) as usize].kind != PJ_FIELD {
+            return false;
+        }
+    }
+    return true;
+}
+
+// Map comparison token `op` to `(swap, REL_*)`, or `(false, u64::MAX)`.
+const fn rel_of_op(op: u8) (bool, u64) {
+    if op == tt::TokenType::EqualEqual as u8 {
+        return false, REL_EQ;
+    }
+    if op == tt::TokenType::BangEqual as u8 {
+        return false, REL_NE;
+    }
+    if op == tt::TokenType::LessThan as u8 {
+        return false, REL_LT;
+    }
+    if op == tt::TokenType::LessThanEqual as u8 {
+        return false, REL_LE;
+    }
+    if op == tt::TokenType::GreaterThan as u8 {
+        return true, REL_LT;
+    }
+    if op == tt::TokenType::GreaterThanEqual as u8 {
+        return true, REL_LE;
+    }
+    return false, u64::MAX;
+}
+
+// Compute tight `[lo, hi]` from `val <o> c` for an integer of width `w` and signedness `sg`.
+const fn range_of_cmp(o: u8, c: u64, w: u32, sg: bool) (bool, u64, u64) {
     let m = if w >= 64 {
         ~0u64
     } else {
@@ -1399,7 +1580,6 @@ fn note_compare(b: &mut CoreBody, x: OperandId, y: OperandId, op: u8, a: &Ast, p
     } else {
         (0u64, m)
     };
-    let c = b.constants[ko.data as usize].val as u64;
     let less = |a: u64, z: u64| if sg {
         a as i64 < z as i64
     } else {
@@ -1408,14 +1588,14 @@ fn note_compare(b: &mut CoreBody, x: OperandId, y: OperandId, op: u8, a: &Ast, p
     let (mut lo, mut hi) = (tmin, tmax);
     if o == tt::TokenType::LessThan as u8 {
         if !less(tmin, c) {
-            return;
+            return false, 0, 0;
         }
         hi = c.wrapping_sub(1);
     } else if o == tt::TokenType::LessThanEqual as u8 {
         hi = c;
     } else if o == tt::TokenType::GreaterThan as u8 {
         if !less(c, tmax) {
-            return;
+            return false, 0, 0;
         }
         lo = c.wrapping_add(1);
     } else if o == tt::TokenType::GreaterThanEqual as u8 {
@@ -1428,34 +1608,225 @@ fn note_compare(b: &mut CoreBody, x: OperandId, y: OperandId, op: u8, a: &Ast, p
     } else if o == tt::TokenType::BangEqual as u8 && c == tmax {
         hi = c.wrapping_sub(1);
     } else {
+        return false, 0, 0;
+    }
+    return true, lo, hi;
+}
+
+const fn flip_cmp(op: u8) u8 {
+    if op == tt::TokenType::LessThan as u8 {
+        return tt::TokenType::GreaterThan as u8;
+    }
+    if op == tt::TokenType::LessThanEqual as u8 {
+        return tt::TokenType::GreaterThanEqual as u8;
+    }
+    if op == tt::TokenType::GreaterThan as u8 {
+        return tt::TokenType::LessThan as u8;
+    }
+    if op == tt::TokenType::GreaterThanEqual as u8 {
+        return tt::TokenType::LessThanEqual as u8;
+    }
+    return op;
+}
+
+// Classify a resolved place for `note_compare`:
+// kind 0 = none, kind 1 = scalar param/ret local (id = LocalId or REL_RET_LOCAL), kind 2 = param field (id = PlaceId).
+const fn classify_place(b: &CoreBody, pid: PlaceId, a: &Ast, for_ret: bool) (u8, u32, TypeId) {
+    if pid == IR_NONE {
+        return 0, u32::MAX, TYPE_NONE;
+    }
+    let pl = b.places[pid as usize];
+    if pl.proj_len == 0 {
+        if for_ret && b.returns == 1 && pl.base == 0 {
+            return 1, REL_RET_LOCAL, b.locals[0].ty;
+        }
+        if pl.base >= b.returns && pl.base < b.returns + b.args {
+            if !for_ret || !b.locals[pl.base as usize].is_mutable {
+                return 1, pl.base, b.locals[pl.base as usize].ty;
+            }
+        }
+        return 0, u32::MAX, TYPE_NONE;
+    }
+    if is_param_field(b, pid, a, for_ret) {
+        return 2, pid, pl.ty;
+    }
+    return 0, u32::MAX, TYPE_NONE;
+}
+
+// `entry_ranges` / `entry_rels` / `entry_nonnull` / `entry_field_ranges` / `entry_field_rels` of `x op y`.
+fn note_compare(b: &mut CoreBody, blk: BlockId, x: OperandId, y: OperandId, op: u8, a: &Ast, ptr32: bool, for_ret: bool) {
+    let rx = resolve_place(b, blk, x, a);
+    let ry = resolve_place(b, blk, y, a);
+    let (ckx, cvx, csgx) = resolve_const_int(b, blk, x, a);
+    let (cky, cvy, csgy) = resolve_const_int(b, blk, y, a);
+    let (kx, idx, tx) = classify_place(b, rx, a, for_ret);
+    let (ky, idy, ty) = classify_place(b, ry, a, for_ret);
+    // 1. Pointer non-null: `p != null` (requires) or `r != null` (ensures).
+    if op == tt::TokenType::BangEqual as u8 {
+        if kx == 1 && cky && cvy == 0 && a.type_at(tx).kind == TypeKind::TYPE_POINTER {
+            if for_ret && idx == REL_RET_LOCAL {
+                b.entry_nonnull |= 1u64;
+                return;
+            }
+            if !for_ret && idx >= b.returns && idx - b.returns < 63 {
+                b.entry_nonnull |= 1u64 << (1 + idx - b.returns) as u64;
+                return;
+            }
+        }
+        if ky == 1 && ckx && cvx == 0 && a.type_at(ty).kind == TypeKind::TYPE_POINTER {
+            if for_ret && idy == REL_RET_LOCAL {
+                b.entry_nonnull |= 1u64;
+                return;
+            }
+            if !for_ret && idy >= b.returns && idy - b.returns < 63 {
+                b.entry_nonnull |= 1u64 << (1 + idy - b.returns) as u64;
+                return;
+            }
+        }
+    }
+    // 2. Pairwise relation: param-param, ret-param, param-field, ret-field, or field-field.
+    if kx != 0 && ky != 0 {
+        // Under `ensures`, at least one side must be `ret` (`REL_RET_LOCAL`), and not both.
+        if for_ret && !((kx == 1 && idx == REL_RET_LOCAL) != (ky == 1 && idy == REL_RET_LOCAL)) {
+            return;
+        }
+        if kx == ky && idx == idy || kx == 2 && ky == 2 && same_place(b, idx, idy) {
+            return;
+        }
+        let lx = *a.type_at(tx);
+        let ly = *a.type_at(ty);
+        if lx.kind == TypeKind::TYPE_BUILTIN && ly.kind == TypeKind::TYPE_BUILTIN {
+            let btx = unsafe lx.as_data.builtin;
+            let bty = unsafe ly.as_data.builtin;
+            let wx = bt_int_width(btx, ptr32);
+            let wy = bt_int_width(bty, ptr32);
+            let sgx = !bt_is_unsigned(btx);
+            let sgy = !bt_is_unsigned(bty);
+            if wx != 0 && wx <= 64 && wx == wy && sgx == sgy {
+                let (sw, rc) = rel_of_op(op);
+                if rc != u64::MAX {
+                    let (k1, id1, k2, id2) = if sw {
+                        (ky, idy, kx, idx)
+                    } else {
+                        (kx, idx, ky, idy)
+                    };
+                    if k1 == 1 && k2 == 1 {
+                        if id1 <= FREL_ID_MASK as u32 && id2 <= FREL_ID_MASK as u32 {
+                            let rec = id1 as u64 << 36 | id2 as u64 << 12 | sgx as u64 << 8 | rc;
+                            let mut dup = false;
+                            for e in 0..b.entry_rels.len() {
+                                if b.entry_rels[e] == rec {
+                                    dup = true;
+                                    break;
+                                }
+                            }
+                            if !dup {
+                                b.entry_rels.push(rec);
+                            }
+                        }
+                    } else if id1 <= FREL_ID_MASK as u32 && id2 <= FREL_ID_MASK as u32 {
+                        let rec = pick(k1 == 2, FREL_L_FIELD, 0u64) | id1 as u64 << FREL_L_SHIFT | pick(
+                            k2 == 2,
+                            FREL_R_FIELD,
+                            0u64,
+                        ) | id2 as u64 << FREL_R_SHIFT | sgx as u64 << 8 | rc;
+                        let mut dup = false;
+                        for e in 0..b.entry_field_rels.len() {
+                            if b.entry_field_rels[e] == rec {
+                                dup = true;
+                                break;
+                            }
+                        }
+                        if !dup {
+                            b.entry_field_rels.push(rec);
+                        }
+                    }
+                }
+            }
+        }
         return;
     }
-    // Two clauses on one parameter: the intersection.
-    for e in 0..b.entry_ranges.len() / 3 {
-        if b.entry_ranges[3 * e] >> 1 == p as u64 {
-            let (ol, oh) = (b.entry_ranges[3 * e + 1], b.entry_ranges[3 * e + 2]);
-            b.entry_ranges[3 * e + 1] = pick(less(ol, lo), lo, ol);
-            b.entry_ranges[3 * e + 2] = pick(less(hi, oh), hi, oh);
+    // 3. Value-to-constant range: param/ret range (`entry_ranges`) or entry field range (`entry_field_ranges`).
+    let (ek, eid, ety, cv, csg, o) = if kx != 0 && cky {
+        (kx, idx, tx, cvy, csgy, op)
+    } else if ky != 0 && ckx {
+        (ky, idy, ty, cvx, csgx, flip_cmp(op))
+    } else {
+        return;
+    };
+    // Under `ensures`, only `ret <op> CONST` is a return range (not post-call param/field ranges).
+    if for_ret && !(ek == 1 && eid == REL_RET_LOCAL) {
+        return;
+    }
+    let ly = *a.type_at(ety);
+    if ly.kind != TypeKind::TYPE_BUILTIN {
+        return;
+    }
+    let bt = unsafe ly.as_data.builtin;
+    let w = bt_int_width(bt, ptr32);
+    if w == 0 || w > 64 {
+        return;
+    }
+    let sg = !bt_is_unsigned(bt);
+    // Reject constants (e.g. from `as int`) that lie outside the target type's representable range.
+    let mask = if w >= 64 {
+        ~0u64
+    } else {
+        (1u64 << w as u64) - 1
+    };
+    let (tmin, tmax) = if sg {
+        (~0u64 << (w - 1) as u64, mask >> 1)
+    } else {
+        (0u64, mask)
+    };
+    if sg {
+        if !csg && cv > tmax || csg && (cv as i64 < tmin as i64 || cv as i64 > tmax as i64) {
+            return;
+        }
+    } else if csg && cv as i64 < 0 || cv > tmax {
+        return;
+    }
+    let (ok, lo, hi) = range_of_cmp(o, cv, w, sg);
+    if !ok {
+        return;
+    }
+    let less = |a: u64, z: u64| if sg {
+        a as i64 < z as i64
+    } else {
+        a < z
+    };
+    if ek == 1 {
+        let key = if for_ret {
+            RET_RANGE_LOCAL as u64
+        } else {
+            eid as u64
+        };
+        for e in 0..b.entry_ranges.len() / 3 {
+            if b.entry_ranges[3 * e] >> 1 == key {
+                let (ol, oh) = (b.entry_ranges[3 * e + 1], b.entry_ranges[3 * e + 2]);
+                b.entry_ranges[3 * e + 1] = pick(less(ol, lo), lo, ol);
+                b.entry_ranges[3 * e + 2] = pick(less(hi, oh), hi, oh);
+                return;
+            }
+        }
+        b.entry_ranges.push(key << 1 | sg as u64);
+        b.entry_ranges.push(lo);
+        b.entry_ranges.push(hi);
+        return;
+    }
+    // `ek == 2`: entry field range (`requires s.len > 0`, `self.repr.small.len >= 0x80`, ...).
+    for e in 0..b.entry_field_ranges.len() / 3 {
+        let ep = (b.entry_field_ranges[3 * e] >> 1) as PlaceId;
+        if same_place(b, ep, eid) && (b.entry_field_ranges[3 * e] & 1) == sg as u64 {
+            let (ol, oh) = (b.entry_field_ranges[3 * e + 1], b.entry_field_ranges[3 * e + 2]);
+            b.entry_field_ranges[3 * e + 1] = pick(less(ol, lo), lo, ol);
+            b.entry_field_ranges[3 * e + 2] = pick(less(hi, oh), hi, oh);
             return;
         }
     }
-    b.entry_ranges.push(p as u64 << 1 | sg as u64);
-    b.entry_ranges.push(lo);
-    b.entry_ranges.push(hi);
-}
-
-// The parameter local operand `x` copies whole, u32::MAX for another operand.
-const fn param_of(b: &CoreBody, x: OperandId) u32 {
-    let o = b.operands[x as usize];
-    if o.kind != OP_COPY && o.kind != OP_MOVE {
-        return u32::MAX;
-    }
-    let pl = b.places[o.data as usize];
-    return if pl.proj_len == 0 && pl.base >= b.returns && pl.base < b.returns + b.args {
-        pl.base
-    } else {
-        u32::MAX
-    };
+    b.entry_field_ranges.push(eid as u64 << 1 | sg as u64);
+    b.entry_field_ranges.push(lo);
+    b.entry_field_ranges.push(hi);
 }
 
 /// The blocks of `b` that no build runs, as bits: all of them for the body of a spec function or a lemma
@@ -1682,6 +2053,18 @@ pub(package) struct CoreBody {
     /// (`skip_contracts`): three words each, `local << 1 | signed`, then the least and the greatest
     /// value in the parameter's width (signed ones sign-extended). The LIR's entry ranges.
     pub(package) entry_ranges: Vector<u64>,
+    /// Pairwise integer parameter relations proved by skipped `requires` / `ensures`
+    /// (`p1 << 36 | p2 << 12 | sg << 8 | REL_*`; `REL_RET_LOCAL` names return local 0).
+    pub(package) entry_rels: Vector<u64>,
+    /// Proved non-null pointer bits from skipped `requires p != null` / `ensures |r| r != null`:
+    /// bit 0 = return local 0, bit `1 + (p - returns)` = parameter local `p` (`p - returns < 63`).
+    pub(package) entry_nonnull: u64,
+    /// Proved entry integer ranges on parameter struct/slice fields (`requires s.len > 0`, etc.):
+    /// three words each, `place_id << 1 | signed`, `lo`, `hi`.
+    pub(package) entry_field_ranges: Vector<u64>,
+    /// Proved entry/return integer relations involving at least one parameter struct/slice field:
+    /// `(is_f1 << 62) | (id1 << 38) | (is_f2 << 37) | (id2 << 13) | (sg << 8) | REL_*`.
+    pub(package) entry_field_rels: Vector<u64>,
     pub(package) entry: BlockId,
 }
 
@@ -1804,6 +2187,10 @@ extend CoreBody {
         self.ranges.truncate(0);
         self.quants.truncate(0);
         self.entry_ranges.truncate(0);
+        self.entry_rels.truncate(0);
+        self.entry_nonnull = 0;
+        self.entry_field_ranges.truncate(0);
+        self.entry_field_rels.truncate(0);
         self.entry = 0;
     }
 
@@ -1813,7 +2200,7 @@ extend CoreBody {
         n += self.statements.capacity() * sizeof(Statement) + self.places.capacity() * sizeof(Place);
         n += self.projections.capacity() * sizeof(Projection) + self.operands.capacity() * sizeof(Operand);
         n += self.rvalues.capacity() * sizeof(Rvalue) + self.constants.capacity() * sizeof(Constant);
-        n += (self.oper_pool.capacity() + self.dest_pool.capacity() + self.targ_pool.capacity() + self.simd_aux.capacity() + self.tail_jumps.capacity()) * 4 + self.contracts.capacity() * sizeof(ContractSite) + self.ranges.capacity() * sizeof(RangeLoop) + self.quants.capacity() * sizeof(QuantSite) + self.entry_ranges.capacity() * 8;
+        n += (self.oper_pool.capacity() + self.dest_pool.capacity() + self.targ_pool.capacity() + self.simd_aux.capacity() + self.tail_jumps.capacity()) * 4 + self.contracts.capacity() * sizeof(ContractSite) + self.ranges.capacity() * sizeof(RangeLoop) + self.quants.capacity() * sizeof(QuantSite) + (self.entry_ranges.capacity() + self.entry_rels.capacity() + self.entry_field_ranges.capacity() + self.entry_field_rels.capacity()) * 8;
         n += (self.switch_pool.capacity() + self.user_moves.capacity()) * 8;
         n += self.asms.capacity() * sizeof(AsmRec) + self.asm_spans.capacity() * sizeof(tok::Span);
         n += self.demands.capacity() * sizeof(Terminator) + self.bytes.capacity();
@@ -1863,6 +2250,10 @@ extend CoreBody {
         out.ranges = exact(&src.ranges);
         out.quants = exact(&src.quants);
         out.entry_ranges = exact(&src.entry_ranges);
+        out.entry_rels = exact(&src.entry_rels);
+        out.entry_nonnull = src.entry_nonnull;
+        out.entry_field_ranges = exact(&src.entry_field_ranges);
+        out.entry_field_rels = exact(&src.entry_field_rels);
         return out;
     }
 

@@ -1331,14 +1331,17 @@ fn out_section_of(l: &mut L, sg: u32, st: u32, flags: u32) u32 {
 const fn rank(seg: str, sect: str, flags: u32) u32 {
     let t = flags & S_TYPE;
     if seg == "__TEXT" {
-        if sect == "__text" {
+        if sect == "__text_hot" {
             return 0;
         }
-        if sect == "__stubs" {
+        if sect == "__text" {
             return 1;
         }
-        if (flags & S_ATTR_SOME_INSTRUCTIONS) != 0 {
+        if sect == "__stubs" {
             return 2;
+        }
+        if (flags & S_ATTR_SOME_INSTRUCTIONS) != 0 {
+            return 3;
         }
         return ast::pick(sect == "__unwind_info", 9, 5);
     }
@@ -1546,47 +1549,109 @@ fn layout(l: &mut L, b: []u8) bool {
     return true;
 }
 
-// The order the layout places the input sections in (`L.seq`): their input order, but the live code in
-// the order of the calls between the functions (`lu::order`, from the objects' `__DWARF,ob::CALLS_MACHO`
-// records), then the code no record names in input order.
+// The order the layout places the input sections in (`L.seq`): their input order, but each distinct live
+// code output section (`__TEXT,__text_hot`, `__TEXT,__text`, `__TEXT,__text_cold`, ...) ordered independently
+// by the intra-section calls between its functions (`lu::order`, from `__DWARF,ob::CALLS_MACHO` records),
+// then any unnamed code sections of that output section in input order.
 fn code_order(l: &L, b: []u8) Vector<u32> {
     let ns = l.secs.len();
     let dwarf = l.sn.find("__DWARF");
     let calls = l.sn.find(ob::CALLS_MACHO);
-    // Per section, whether it is live code.
+    // Per section, whether it is live code, and its `(seg, sect)` output-section bucket.
     let mut text = Vector::<bool>::with_capacity(ns);
+    let mut bucket = Vector::<u32>::with_capacity(ns);
+    let mut bkeys = Vector::<u64>::new();
     for s in 0..ns {
         let sc = l.secs[s];
-        text.push(sc.live && code(sc) && !dropped(l, sc));
+        let is_text = sc.live && code(sc) && !dropped(l, sc);
+        text.push(is_text);
+        if !is_text {
+            bucket.push(lu::NONE);
+            continue;
+        }
+        let key = sc.seg as u64 << 32 | sc.sect as u64;
+        let mut bi = lu::NONE;
+        for q in 0..bkeys.len() {
+            if bkeys[q] == key {
+                bi = q as u32;
+                break;
+            }
+        }
+        if bi == lu::NONE {
+            bi = bkeys.len() as u32;
+            bkeys.push(key);
+        }
+        bucket.push(bi);
     }
-    let mut g = lu::CallGraph::new(ns);
+    if bkeys.len() <= 1 {
+        let mut g = lu::CallGraph::new(ns);
+        for s in 0..ns {
+            let sc = l.secs[s];
+            if sc.seg as i64 == dwarf && sc.sect as i64 == calls {
+                g.read_records(
+                    b,
+                    sc.off,
+                    sc.size,
+                    l.files[sc.file as usize].sym0,
+                    &text,
+                    |k: u32| {
+                        let sec = code_part(l, k);
+                        return (
+                            sec,
+                            if sec == lu::NONE {
+                                0u64
+                            } else {
+                                l.secs[sec as usize].size
+                            }
+                        );
+                    },
+                );
+            }
+        }
+        let mut placed = g.sections();
+        for s in 0..ns {
+            if text[s] && !g.named(s) {
+                placed.push(s as u32);
+            }
+        }
+        return lu::place_seq(&text, &placed);
+    }
+    // Multiple code output sections (e.g. `__text_hot`, `__text`, `__text_cold`): order each section
+    // independently so ext-TSP distances inside `__text_hot` are never distorted by other sections.
+    let nb = bkeys.len();
+    let mut gs = Vector::<lu::CallGraph>::with_capacity(nb);
+    for _ in 0..nb {
+        gs.push(lu::CallGraph::new(ns));
+    }
     for s in 0..ns {
         let sc = l.secs[s];
         if sc.seg as i64 == dwarf && sc.sect as i64 == calls {
-            g.read_records(
-                b,
-                sc.off,
-                sc.size,
-                l.files[sc.file as usize].sym0,
-                &text,
-                |k: u32| {
-                    let sec = code_part(l, k);
-                    return (
-                        sec,
-                        if sec == lu::NONE {
-                            0u64
-                        } else {
-                            l.secs[sec as usize].size
-                        }
+            let sym0 = l.files[sc.file as usize].sym0;
+            for e in 0..(sc.size / 12) as usize {
+                let at = sc.off + 12 * e;
+                let from = code_part(l, sym0 + lu::r32(b, at));
+                let to = code_part(l, sym0 + lu::r32(b, at + 4));
+                if from != lu::NONE && to != lu::NONE && text[from as usize] && text[to as usize] && bucket[from as usize] == bucket[to as usize] {
+                    let bi = bucket[from as usize] as usize;
+                    gs.index_mut(bi).call(
+                        from,
+                        l.secs[from as usize].size,
+                        to,
+                        l.secs[to as usize].size,
+                        lu::r32(b, at + 8),
                     );
-                },
-            );
+                }
+            }
         }
     }
-    let mut placed = g.sections();
-    for s in 0..ns {
-        if text[s] && !g.named(s) {
-            placed.push(s as u32);
+    let mut placed = Vector::<u32>::new();
+    for bi in 0..nb {
+        let ord = gs[bi].sections();
+        placed.extend_copy(&ord);
+        for s in 0..ns {
+            if text[s] && bucket[s] == bi as u32 && !gs[bi].named(s) {
+                placed.push(s as u32);
+            }
         }
     }
     return lu::place_seq(&text, &placed);

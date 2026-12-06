@@ -32,9 +32,8 @@ branch under `PROFILE` is.
 
 ## Profiles
 
-`debug` and `test` check overflow; `release` and `bench` wrap. A
-custom profile checks at `opt-level` 0 or 1 (or no `opt-level`) and wraps at 2, 3, `"s"`, and
-`"z"`; `overflow-checks = true/false` overrides that (super-c-binary, "Built-in profiles").
+All built-in profiles (`debug`, `test`, `release`, `bench`) and custom profiles check integer
+overflow by default; `overflow-checks = false` wraps instead (super-c-binary, "Built-in profiles").
 
 ## Integers
 

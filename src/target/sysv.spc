@@ -150,9 +150,67 @@ pub(package) fn sc_ret_differs(b: &Body, sig: u32, ptr: u32, vregs: u32) bool {
     return classify_type(b, rt, ptr, vregs, 32, &mut cls) != 0;
 }
 
+/// Whether signature `sig` of body `b` passes any 17 to 32 byte aggregate argument in registers under
+/// Super-C's own convention (`sc_ret`) where System V passes it on the stack.
+pub(package) fn sc_arg_differs(b: &Body, sig: u32, ptr: u32, vregs: u32) bool {
+    if (b.pool[sig as usize + 1] & SIG_VARIADIC) != 0 {
+        return false;
+    }
+    let mut cls: u64 = 0;
+    let rt = b.pool[sig as usize + 2];
+    let mut gp: u32 = 0;
+    let mut vr: u32 = 0;
+    if rt != T_NONE as u32 && classify_type(b, rt, ptr, vregs, 16, &mut cls) == 0 {
+        gp = 1;
+    }
+    let np = b.pool[sig as usize];
+    for k in 0..np {
+        let pt = b.pool[(sig + 3 + k) as usize];
+        let n16 = classify_type(b, pt, ptr, vregs, 16, &mut cls);
+        if n16 == 0 && (pt & AGG) != 0 {
+            let n32 = classify_type(b, pt, ptr, vregs, 32, &mut cls);
+            if n32 != 0 {
+                let mut ng: u32 = 0;
+                let mut nv: u32 = 0;
+                for e in 0..n32 {
+                    if kof(cls, e) == K_INT {
+                        ng += 1;
+                    } else if kof(cls, e) == K_SSE {
+                        nv += 1;
+                    }
+                }
+                if gp + ng <= 6 && vr + nv <= 8 {
+                    return true;
+                }
+            }
+            continue;
+        }
+        let mut ng: u32 = 0;
+        let mut nv: u32 = 0;
+        for e in 0..n16 {
+            if kof(cls, e) == K_INT {
+                ng += 1;
+            } else if kof(cls, e) == K_SSE {
+                nv += 1;
+            }
+        }
+        if n16 != 0 && gp + ng <= 6 && vr + nv <= 8 {
+            gp += ng;
+            vr += nv;
+        }
+    }
+    return false;
+}
+
+/// Whether signature `sig` of body `b` differs from System V under Super-C's own convention (in either
+/// result or arguments).
+pub(package) fn sc_differs(b: &Body, sig: u32, ptr: u32, vregs: u32) bool {
+    return sc_ret_differs(b, sig, ptr, vregs) || sc_arg_differs(b, sig, ptr, vregs);
+}
+
 /// The layout of signature `sig` of body `b` (`ptr`-byte pointers, `vregs` the package's `vec_regs`). When
-/// `sc_ret` is true, Super-C's own convention returns 17 to 32 byte aggregates in `rax/rdx/rcx/r8` and
-/// `xmm0..xmm3`.
+/// `sc_ret` is true, Super-C's own convention passes and returns 17 to 32 byte aggregates in registers
+/// (`rdi..r9` / `xmm0..xmm7` for args, `rax/rdx/rcx/r8` and `xmm0..xmm3` for results).
 pub(package) fn classify(b: &Body, sig: u32, ptr: u32, vregs: u32, sc_ret: bool, out: &mut CallLayout) {
     out.locs.truncate(0);
     out.parts.truncate(0);
@@ -194,7 +252,8 @@ pub(package) fn classify(b: &Body, sig: u32, ptr: u32, vregs: u32, sc_ret: bool,
         let (size, al) = size_align(b, pt, ptr);
         let mut loc = none();
         loc.p0 = out.parts.len() as u32;
-        let n = classify_type(b, pt, ptr, vregs, 16, &mut cls);
+        let amax: u32 = ast::pick(sc_ret && (fixed & SIG_VARIADIC) == 0 && (pt & AGG) != 0, 32, 16);
+        let n = classify_type(b, pt, ptr, vregs, amax, &mut cls);
         let mut ng: u32 = 0;
         let mut nv: u32 = 0;
         for e in 0..n {

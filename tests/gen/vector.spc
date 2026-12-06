@@ -1350,7 +1350,7 @@ const fn op_nv(op: u8) u8 {
     return ops[op as usize].nv;
 }
 
-// Whether `cs` is an integer overflow op (`+`, `-`, `*`, unary `-`) that wraps under `--profile=release`.
+// Whether `cs` is an integer overflow op (`+`, `-`, `*`, unary `-`) that wraps under `--profile=wrap`.
 const fn op_wraps_in_release(cs: &VCase) bool {
     return cs.t < 8 && (cs.op == 0 || cs.op == 1 || cs.op == 2 || cs.op == 12);
 }
@@ -1717,7 +1717,7 @@ pub(package) fn program(cases: &Vector<VCase>, omit: &Vector<bool>) String {
 
 /// The program of `cases`, emitting only the selected sections: scalar reference (`emit_ref`),
 /// compile-time constants (`emit_consts`), register-pressure loop (`emit_loop`), and per-case
-/// wrapping reference (`wrap_ref`, for `--profile=release` overflow verification).
+/// wrapping reference (`wrap_ref`, for `--profile=wrap` overflow verification).
 pub(package) fn program_opts(
     cases: &Vector<VCase>,
     omit: &Vector<bool>,
@@ -1959,7 +1959,7 @@ pub(package) fn check_cases(cases: &Vector<VCase>) String {
         oout.push(String::new());
     }
     run_all(&bo, n, "v", &mut oout);
-    // Only build `--profile=release` on chunks with integer overflow ops (`+`, `-`, `*`, unary `-`):
+    // Only build `--profile=wrap` on chunks with integer overflow ops (`+`, `-`, `*`, unary `-`):
     // every other op compiles identically to `--profile=checked`. On those chunks, assert both that
     // overflowing ops wrap to the scalar wrapping value AND that mandatory traps (`div`/0, OOB) still trap.
     let check_rel = has_release_wrap(cases);
@@ -1972,7 +1972,7 @@ pub(package) fn check_cases(cases: &Vector<VCase>) String {
         }
         let br = h::diff_build(
             program_opts(cases, &omit, false, false, true, &wrap_ref).as_str(),
-            ["--jobs=1", "--profile=release"],
+            ["--jobs=1", "--profile=wrap"],
         );
         if !br.built {
             r.format_into("the release program does not build:\n{}", br.diag.as_str());

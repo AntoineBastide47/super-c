@@ -344,6 +344,11 @@ pub(package) const fn ldst_post(m: u32, load: bool, rt: u32, rn: u32, off: i32) 
     return ldst_unscaled(m, load, rt, rn, off) | 0x400;
 }
 
+/// LDR/STR (immediate, pre-index): rn += `off` (-256 to 255), then the access at rn.
+pub(package) const fn ldst_pre(m: u32, load: bool, rt: u32, rn: u32, off: i32) u32 {
+    return ldst_unscaled(m, load, rt, rn, off) | 0xC00;
+}
+
 /// LDR/STR (register): the address is rn + rm (64-bit), shifted by the size when `scaled`.
 pub(package) const fn ldst_reg(m: u32, load: bool, rt: u32, rn: u32, rm: u32, scaled: bool) u32 {
     let s = ast::pick(scaled, 0x1000u32, 0u32);
@@ -726,6 +731,18 @@ pub(package) const fn logical_imm(v0: u64, sf: bool) u32 {
     nimms |= ones - 1;
     let n = nimms >> 6 & 1 ^ 1;
     return (n << 12 | immr << 6 | nimms & 0x3F) as u32;
+}
+
+/// Decode a logical immediate `N:immr:imms` field (`nrs`, 13 bits) into `(ok, value)`.
+pub(package) const fn logical_imm_value(nrs: u32, sf: bool) (bool, u64) {
+    switch t::bitmask_value(nrs & 0x1FFF, sf) {
+        Some(v) => {
+            return (true, v);
+        },
+        None => {
+            return (false, 0u64);
+        },
+    }
 }
 
 // Whether `v` is one contiguous run of ones (not empty).

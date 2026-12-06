@@ -48,6 +48,10 @@ extend Body as Persist {
         self.owned.save(w);
         self.bools.save(w);
         self.ranges.save(w);
+        self.rels.save(w);
+        self.field_ranges.save(w);
+        self.field_rels.save(w);
+        self.counts.save(w);
         self.fmath.save(w);
         self.scopes.save(w);
         self.ct.save(w);
@@ -72,6 +76,10 @@ extend Body as Persist {
         self.owned.load(r);
         self.bools.load(r);
         self.ranges.load(r);
+        self.rels.load(r);
+        self.field_ranges.load(r);
+        self.field_rels.load(r);
+        self.counts.load(r);
         self.fmath.load(r);
         self.scopes.load(r);
         self.ct.load(r);
@@ -81,7 +89,7 @@ extend Body as Persist {
 }
 
 const MAGIC: u64 = 0x31454843414F4353u64; // "SCOACHE1"
-const VER: u64 = 4;
+const VER: u64 = 6;
 
 /// An entry (see the module comment), its names spelled: the symbols read (`syms`), the calls looked at
 /// (`calls`), the functions whose results the job read (`reads`) and the bodies' symbols, messages and line

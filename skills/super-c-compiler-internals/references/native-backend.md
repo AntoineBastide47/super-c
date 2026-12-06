@@ -12,7 +12,7 @@ register allocation, ABI, object format, and linker rules live in `super-c-targe
 |---|---|
 | Shared codegen | `src/codegen/live.spc` (analysis, layout, register plan), `place.spc` (shared reg/slot state & parallel moves), `abi.spc`, `structure.spc` (wasm), `obj.spc`, `dwarf.spc` |
 | Dispatch & runtime | `src/target/native.spc` (`supported`, `object`, `own_linker`, `obj_kind`), `std/rt/builtins.spc` (128-bit compiler-rt) |
-| arm64 | `src/target/a64gen.spc`, `a64.spc`, `a64tab.spc`, `a64asm.spc`, `aapcs64.spc`, `a64intrin.spc` |
+| arm64 | `src/target/a64gen.spc`, `a64mir.spc`, `a64.spc`, `a64tab.spc`, `a64asm.spc`, `aapcs64.spc`, `a64intrin.spc` |
 | x86-64 | `src/target/x64gen.spc`, `x64.spc`, `x64tab.spc`, `x64asm.spc`, `sysv.spc`, `win64.spc`, `x64intrin.spc` |
 | wasm32 | `src/target/wasmgen.spc`, `wasm.spc`, `wasmtab.spc`, `wasmasm.spc`, `wasmabi.spc`, `wasmintrin.spc` |
 | Assembly & intrinsics | `src/target/assembler.spc`, `src/target/intrin.spc`, `src/target/ctxswitch.spc` |

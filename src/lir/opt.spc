@@ -142,6 +142,10 @@ const NZ_KEY: u64 = 1u64 << 44;
 // constant's value shifted left by 2, plus 1 + the offset (-1, 0 or 1) the bound adds to it (`signed_bound`).
 const SLO_KEY: u64 = 1u64 << 45;
 const SHI_KEY: u64 = 1u64 << 46;
+// Sentinel `SLO_KEY` / `SHI_KEY` payloads relative to the signed extremes (`signed_bound`):
+// `SB_MIN_P | d` is `tmin + 1 + d`, `SB_MAX_M | d` is `tmax - 1 - d` (`d` in 0..4), disjoint from `NONE`.
+const SB_MIN_P: u32 = 0xFFFFFFF0;
+const SB_MAX_M: u32 = 0xFFFFFFF4;
 // The key of a value from before a loop that a counter down from it stays at most as a signed value
 // (`Opt::signed_counter`), in the bounds' table.
 const SHV_KEY: u64 = 1u64 << 47;
@@ -458,11 +462,13 @@ pub(package) struct Opt {
     frepl: Vector<u32>, // per checked operation, the value that replaced its flag (VNONE: none)
     extra: Vector<u32>, // the constants the walk made, which the entry block starts with
     aggp: u64, // the entry parameters whose loads move to the entry's start (`agg_params`)
-    aggint: u64, // per such parameter `k` below 32 and 8-byte chunk `c`, bit 2k + c: an integer load reads it
-    // The largest aggregate parameter the target passes in registers: at most 16 bytes, at most
+    aggint: u64, // per such parameter `k` below 16 and 8-byte chunk `c` below 4, bit 4k + c: an integer load reads it
+    // The largest aggregate parameter the target passes in registers: at most 32 bytes, at most
     // `Package.arg_copy` (wasm32 none, Microsoft x64 8 bytes).
     aggregs: u32,
     aggload: [u32; 64], // per such chunk, its load this walk made at the entry's start (`agg_chunk`), NONE
+    entry_loads: Vector<u64>, // `(param << 40 | off << 16 | mty)` -> inst id (pairs of u64) for `Body.field_rels`
+    entry_fload: Vector<u8>, // per inst: 1 when `O_LOAD` reads an entry field before any aliasing write (`Body.field_ranges`)
     aggal: Vector<u32>, // per block parameter, the entry parameter it stands for (`agg_params`): NONE, MANY
     cmap: StaticVector<(u32, Value), COALESCE_PARAMS>, // `coalesce_checks`: the chain's parameters and their arguments
     rslot: Vector<u32>, // per slot, the one call whose aggregate result it holds, which only loads read, else NONE
@@ -1403,11 +1409,20 @@ extend Opt {
             }
         }
         // The blocks: the test, the first check, the copies.
+        let have_counts = b.counts.len() == b.blocks.len();
         let g = b.add_block(none);
         let s0 = b.add_block(none);
         let p0 = b.blocks.len() as u32;
         for _ in 0..m {
             let _ = b.add_block(none);
+        }
+        if have_counts {
+            b.counts.push(b.counts[k0 as usize]);
+            b.counts.push(0);
+            for q in 0..m {
+                let cq = b.counts[chain[q] as usize];
+                b.counts.push(cq);
+            }
         }
         // The block after the chain takes the values it makes.
         let cs = b.params.len() as u32;
@@ -1466,6 +1481,9 @@ extend Opt {
             let _ = b.push_at(Inst { op: O_JMP, ty: T_NONE, aux: 0, a: e, b: 0, c: 0 }, tl);
             b.blocks.index_mut((p0 + q as u32) as usize).len = sb.len;
             b.blocks.index_mut(chain[q] as usize).flags |= BLOCK_UNLIKELY;
+            if have_counts {
+                b.counts[chain[q] as usize] = 0;
+            }
         }
         b.blocks.index_mut(s0 as usize).flags |= BLOCK_UNLIKELY;
         // The chain's last check passes its values to the block after it, which every later block reads.
@@ -1684,7 +1702,11 @@ extend Opt {
             &self.ops_arg,
             &self.ops,
             pk.ptr_bytes,
-            pk.arg_copy.min(16),
+            if pk.arg_copy >= 16 {
+                32
+            } else {
+                pk.arg_copy
+            },
             &mut self.pbody,
         );
         if let Some(x) = own {
@@ -1748,7 +1770,11 @@ extend Opt {
                 &self.ops_arg,
                 &self.ops,
                 pk.ptr_bytes,
-                pk.arg_copy.min(16),
+                if pk.arg_copy >= 16 {
+                    32
+                } else {
+                    pk.arg_copy
+                },
                 &mut self.pbody,
             );
             if let Some(x) = own {
@@ -2360,6 +2386,7 @@ extend Opt {
         let none: []u8 = [];
         let noargs: []Value = [];
         let nb = b.blocks.len();
+        let have_counts = b.counts.len() == nb;
         let mut any = false;
         // Deduplicate created exit trampolines that jump to the same target with the same dominating args.
         let mut tramp_blk = Vector::<u32>::new();
@@ -2414,6 +2441,9 @@ extend Opt {
             }
             if x == NONE {
                 x = b.add_block(none);
+                if have_counts {
+                    b.counts.push(b.counts[k].min(b.counts[tgt as usize]));
+                }
                 b.begin(x);
                 let _ = b.emit(jump(e), b.locs[i]);
                 if b.inl.len() != 0 {
@@ -2430,6 +2460,9 @@ extend Opt {
                     tramp_next.push(prev);
                     tramp_map.insert(eh, idx);
                 }
+            } else if have_counts {
+                let add = b.counts[k].min(b.counts[tgt as usize]);
+                b.counts[x as usize] = b.counts[x as usize].saturating_add(add);
             }
             let ne = b.edge(x, noargs);
             if ib {
@@ -3213,10 +3246,15 @@ extend Opt {
         fill(&mut reg_edge, reg_b0.len(), NONE);
         let mut const_map = Map::<u32, u32>::new();
         let noargs: []Value = [];
+        let have_counts = b.counts.len() == b.blocks.len();
         for m in 0..merges.len() {
             let (e2, rid) = merges[m];
             let ci = rid as usize;
             let e1 = blks[reg_b0[ci] as usize];
+            if have_counts {
+                let c2 = b.counts[e2 as usize];
+                b.counts[e1 as usize] = b.counts[e1 as usize].saturating_add(c2);
+            }
             if !hoisted_reg[ci] {
                 hoisted_reg[ci] = true;
                 self.tail_hoist(
@@ -3345,7 +3383,23 @@ extend Opt {
         for q in 0..e0.param_len as u32 {
             types.push(b.params[(e0.param_start + q) as usize]);
         }
+        let have_counts = b.counts.len() == b.blocks.len();
+        let c0 = if have_counts {
+            b.counts[0]
+        } else {
+            0u64
+        };
+        let mut loop_c = c0;
+        if have_counts {
+            for x in 0..sites.len() {
+                loop_c = loop_c.saturating_add(b.counts[sites[x].0 as usize]);
+            }
+        }
         let ne = b.add_block(&types);
+        if have_counts {
+            // After block `0` and `ne` swap, `0` is the new entry (`c0`) and `ne` is the loop body (`loop_c`).
+            b.counts.push(loop_c);
+        }
         let mut args = Vector::<Value>::with_capacity(types.len() + 1);
         for q in 0..e0.param_len as u32 {
             args.push(b.param(ne, q));
@@ -3357,6 +3411,9 @@ extend Opt {
         if accs {
             types.push(rty);
             let h = b.add_block(&types);
+            if have_counts {
+                b.counts.push(loop_c);
+            }
             b.begin(ne);
             let bits = type_bytes(rty, pk.ptr_bytes) * 8;
             let id = if aop == O_MUL {
@@ -3426,6 +3483,9 @@ extend Opt {
         if accs {
             let rt: []u8 = [rty];
             let xb = b.add_block(rt);
+            if have_counts {
+                b.counts.push(c0);
+            }
             for k in 0..xb {
                 let bk = b.blocks[k as usize];
                 let ri = bk.start + bk.len - 1;
@@ -3526,11 +3586,19 @@ extend Opt {
             let pi = b.blocks[pre as usize].start + b.blocks[pre as usize].len - 1;
             let pt = b.insts[pi as usize];
             let loc = b.locs[pi as usize];
+            let pre_c = if b.counts.len() == b.blocks.len() {
+                b.counts[pre as usize]
+            } else {
+                0u64
+            };
             let mut into = NONE;
             if self.gcmp != NONE && pt.op == O_JMP && b.edge_target(pt.a) == h {
-                into = self.guard_blocks(b, h, pt, loc, pi);
+                into = self.guard_blocks(b, h, pt, loc, pi, pre_c);
             }
             let nk = b.add_block(none);
+            if b.counts.len() + 1 == b.blocks.len() {
+                b.counts.push(pre_c);
+            }
             if into != NONE {
                 // The guard's last test into the load.
                 b.pool[into as usize] = nk;
@@ -3573,6 +3641,14 @@ extend Opt {
                     }
                     let ek = b.add_block(none);
                     b.blocks.index_mut(ek as usize).flags = b.blocks[to as usize].flags & BLOCK_RARE;
+                    if b.counts.len() + 1 == b.blocks.len() {
+                        let ec = if (b.blocks[ek as usize].flags & BLOCK_RARE) != 0 {
+                            0u64
+                        } else {
+                            b.counts[x].min(b.counts[to as usize])
+                        };
+                        b.counts.push(ec);
+                    }
                     b.begin(ek);
                     let l = b.locs[ti as usize];
                     let n0 = b.insts.len();
@@ -3596,6 +3672,9 @@ extend Opt {
                         let skip = b.edge(to, &self.uargs);
                         let sk = b.add_block(none);
                         b.blocks.index_mut(sk as usize).flags = b.blocks[ek as usize].flags;
+                        if b.counts.len() + 1 == b.blocks.len() {
+                            b.counts.push(b.counts[ek as usize]);
+                        }
                         let into = b.edge(sk, noargs);
                         let _ = b.emit(Inst { op: O_BR, ty: T_NONE, aux: 0, a: ne, b: into, c: skip }, l);
                         b.begin(sk);
@@ -3630,15 +3709,19 @@ extend Opt {
     // `pt` (instruction `pi`, location `loc`), which goes to its first block: the header's comparison on the
     // entry values, to the exit with its arguments' entry values when the loop would not run; each check, to
     // its block when the run would leave there. The edge its last test continues on (target to set).
-    fn guard_blocks(self: &mut Self, b: &mut Body, h: u32, pt: Inst, loc: u32, pi: u32) u32 {
+    fn guard_blocks(self: &mut Self, b: &mut Body, h: u32, pt: Inst, loc: u32, pi: u32, pre_c: u64) u32 {
         let none: []u8 = [];
         let noargs: []Value = [];
+        let have_counts = b.counts.len() == b.blocks.len();
         let mut args = Vector::<Value>::with_capacity(b.edge_nargs(pt.a) as usize);
         for k in 0..b.edge_nargs(pt.a) {
             args.push(b.edge_arg(pt.a, k));
         }
         let c = b.insts[self.gcmp as usize];
         let g = b.add_block(none);
+        if have_counts {
+            b.counts.push(pre_c);
+        }
         b.insts[pi as usize] = jump(b.edge(g, noargs));
         b.begin(g);
         let n0 = b.insts.len();
@@ -3666,6 +3749,9 @@ extend Opt {
         let mut q: usize = 0;
         while q < self.gchain.len() {
             let k = b.add_block(none);
+            if have_counts {
+                b.counts.push(pre_c);
+            }
             b.pool[on as usize] = k;
             b.begin(k);
             on = b.edge(h, noargs);
@@ -4277,7 +4363,21 @@ extend Opt {
                 }
             }
             let loc = b.locs[hb.start as usize];
+            let have_counts = b.counts.len() == b.blocks.len();
+            let mut entry_c: u64 = 0;
+            if have_counts {
+                for y in self.pred_at[h as usize]..self.pred_at[h as usize + 1] {
+                    let q = self.preds[y as usize];
+                    if !self.in_loop(h, q) {
+                        entry_c = entry_c.saturating_add(b.counts[q as usize]);
+                    }
+                }
+                entry_c = entry_c.min(b.counts[h as usize]);
+            }
             let x = b.add_block(&self.ptypes);
+            if have_counts {
+                b.counts.push(entry_c);
+            }
             for q in 0..self.ptypes.len() as u32 {
                 self.pargs.push(b.param(x, q));
             }
@@ -4586,6 +4686,9 @@ extend Opt {
         b.params.truncate(self.plen[3] as usize);
         b.pool.truncate(self.plen[4] as usize);
         b.blocks.truncate(self.plen[5] as usize);
+        if b.counts.len() > self.plen[5] as usize {
+            b.counts.truncate(self.plen[5] as usize);
+        }
         self.pundo.truncate(0);
         if self.saved_on {
             self.restore_tables();
@@ -6642,6 +6745,9 @@ extend Opt {
             types.push(b.params[(e.param_start + q) as usize]);
         }
         let ne = b.add_block(&types);
+        if b.counts.len() + 1 == b.blocks.len() {
+            b.counts.push(b.counts[0]);
+        }
         let mut args = Vector::<Value>::with_capacity(types.len());
         for q in 0..e.param_len as u32 {
             args.push(b.param(ne, q));
@@ -6687,10 +6793,11 @@ extend Opt {
         }
         let np = b.pool[b.sig as usize];
         let ps = b.blocks[0].param_start;
+        let lim = self.aggregs.max(16);
         let mut out: u64 = 0;
         for k in 0..np {
             let pt = b.pool[(b.sig + 3 + k) as usize];
-            if k < 64 && (pt & AGG) != 0 && b.pool[(pt & ~AGG) as usize] <= 16 {
+            if k < 64 && (pt & AGG) != 0 && b.pool[(pt & ~AGG) as usize] <= lim {
                 out |= 1u64 << k as u64;
             }
         }
@@ -6770,6 +6877,8 @@ extend Opt {
                 }
             }
         }
+        let mut hot_read: u64 = 0;
+        let mut cold_read: u64 = 0;
         for k in 0..b.blocks.len() {
             let bk = b.blocks[k];
             for i in bk.start..bk.start + bk.len {
@@ -6790,15 +6899,22 @@ extend Opt {
                         continue;
                     }
                     let load = t.op == O_LOAD && t.a == v && (t.aux & MEM_VOLATILE) == 0 && nu == 1;
-                    if !load || (bk.flags & BLOCK_COLD) != 0 {
+                    if !load {
                         out &= ~(1u64 << kp as u64);
+                    } else if (bk.flags & BLOCK_COLD) != 0 {
+                        cold_read |= 1u64 << kp as u64;
+                    } else {
+                        hot_read |= 1u64 << kp as u64;
                     }
-                    if load && kp < 32 && t.c < 16 && is_int(t.ty) && t.ty != T_PTR && t.ty != T_I128 {
-                        self.aggint |= 1u64 << (2 * kp + t.c / 8) as u64;
+                    if load && kp < 16 && t.c < 32 && is_int(t.ty) && t.ty != T_PTR && t.ty != T_I128 {
+                        self.aggint |= 1u64 << (4 * kp + t.c / 8) as u64;
                     }
                 }
             }
         }
+        // Only reject cold-only reads; if a register-passed aggregate parameter is already read in hot code,
+        // a cold-block load does not force spilling it to memory.
+        out &= ~(cold_read & ~hot_read);
         return out;
     }
 
@@ -6965,20 +7081,18 @@ extend Opt {
     fn agg_chunk(self: &mut Self, pk: &Package, b: &mut Body, blk: u32, i: u32, u: Inst, k: u32) bool {
         let lay = (b.pool[(b.sig + 3 + k) as usize] & ~AGG) as usize;
         let size = b.pool[lay];
-        if size > self.aggregs {
+        if size > self.aggregs || k >= 16 || u.c >= size || u.c >= 32 {
             return false;
         }
         let c = u.c / 8;
         let cs = (size - 8 * c).min(8);
         let s = type_bytes(u.ty, pk.ptr_bytes);
         let o = u.c - 8 * c;
-        if k >= 32 || u.c >= 16 || (self.aggint >> (2 * k + c) as u64 & 1) == 0 || (cs & cs - 1) != 0 || o + s > cs || is_vec(
-            u.ty,
-        ) || u.ty == T_PTR {
+        if (self.aggint >> (4 * k + c) as u64 & 1) == 0 || (cs & cs - 1) != 0 || o + s > cs || is_vec(u.ty) || u.ty == T_PTR {
             return false;
         }
         let ct = int_type(cs);
-        let slot = (2 * k + c) as usize;
+        let slot = (4 * k + c) as usize;
         if o == 0 && s == cs && u.ty == ct {
             if self.aggload[slot] == NONE && !self.moved[i as usize] {
                 self.aggload[slot] = i;
@@ -7105,6 +7219,9 @@ extend Opt {
         let t = b.insts[ci as usize];
         let lay = (b.pool[t.b as usize + 2] & ~AGG) as usize;
         let size = b.pool[lay];
+        if u.c >= size {
+            return false;
+        }
         let c = u.c / 8;
         let cs = (size - 8 * c).min(8);
         let sz = type_bytes(u.ty, pk.ptr_bytes);
@@ -7187,13 +7304,24 @@ extend Opt {
         self.nsigned = 0;
         self.eqs.clear_keeping(KEEP_SLOTS);
         self.log.truncate(0);
+        self.seed_entry_facts(pk, b);
+        self.entry_loads.truncate(0);
+        if b.field_ranges.len() != 0 {
+            fill(&mut self.entry_fload, b.insts.len(), 0);
+        } else {
+            self.entry_fload.truncate(0);
+        }
         self.places.truncate(0);
         fill(&mut self.bwrites, nb, 0);
         fill(&mut self.rmark, nb, NONE);
         fill(&mut self.jat, nb, NONE);
         fill(&mut self.jcnt, nb, 0);
         self.jfacts.truncate(0);
-        self.aggregs = pk.arg_copy.min(16);
+        self.aggregs = if pk.arg_copy >= 16 {
+            32
+        } else {
+            pk.arg_copy
+        };
         self.aggp = self.agg_params(b);
         self.aggload = [NONE; 64];
         self.result_slots(pk, b);
@@ -7472,6 +7600,24 @@ extend Opt {
                         self.blk_of[i as usize] = 0;
                         self.extra.push(i);
                         changed = true;
+                    }
+                    if self.repl[i as usize] == VNONE && u.op == O_LOAD && (b.field_ranges.len() != 0 || b.field_rels.len() != 0) && (u.aux & MEM_VOLATILE) == 0 && is_int(
+                        u.ty,
+                    ) && u.ty != T_I128 && (u.a & VPARAM) != 0 && (u.a & VFLAG) == 0 {
+                        let e0 = b.blocks[0];
+                        let p = u.a & ~VPARAM;
+                        if p >= e0.param_start && p < e0.param_start + e0.param_len as u32 && (i as usize < self.frz.len() && self.frz[i as usize] || self.tstate[0] == 0 && k < self.inner.len() && self.inner[k] == NONE) {
+                            self.seed_field_load(pk, b, k as u32, i, p - e0.param_start, u.c, u.ty);
+                        }
+                    }
+                    if self.repl[i as usize] == VNONE && u.op == O_CALL && u.ty != T_NONE && is_int(u.ty) && u.ty != T_I128 && u.a as usize < self.has_csum.len() && self.has_csum[u.a as usize] {
+                        let cs = self.csums[u.a as usize];
+                        if (cs.ret_flags & RET_REL) != 0 {
+                            self.seed_call_ret_rel(pk, b, i, u, cs.ret_lo as u64);
+                        }
+                        if (cs.ret_flags & RET_REL2) != 0 {
+                            self.seed_call_ret_rel(pk, b, i, u, cs.ret_hi as u64);
+                        }
                     }
                     called = called || u.op == O_CALL || u.op == O_CALLIND;
                     // A store the visit dropped wrote nothing.
@@ -8848,6 +8994,220 @@ extend Opt {
 
     // Condition `c`, `holds` on the edge into the scope (`order_facts`): each comparison of an `and` that holds
     // and of an `or` that fails holds or fails with it, `depth` deep.
+    // Seed one proved relational fact `v1 <op> v2` (signed iff `sg`) into GVN tables.
+    fn seed_rel_pair(self: &mut Self, pk: &Package, b: &Body, v1: Value, v2: Value, sg: bool, op: u64) {
+        if v1 == VNONE || v2 == VNONE || v1 == v2 {
+            return;
+        }
+        if op == REL_EQ {
+            self.enter(LOG_EQ, eq_key(v1, v2), 1);
+            self.note_le(v1, v2);
+            self.note_le(v2, v1);
+        } else if op == REL_NE {
+            self.enter(LOG_EQ, eq_key(v1, v2), 0);
+            self.enter(LOG_UB, NE_KEY | v1 as u64, v2);
+            self.enter(LOG_UB, NE_KEY | v2 as u64, v1);
+        } else if op == REL_LT {
+            self.enter(LOG_EQ, eq_key(v1, v2), 0);
+            if sg {
+                self.note_signed_raw(pk, b, v1, false, SB_MAX_M);
+                self.note_signed_raw(pk, b, v2, true, SB_MIN_P);
+            }
+            if !sg || self.nonneg(pk, b, v1) {
+                self.enter(LOG_REL, rel_key(v1, v2), 1);
+                self.enter(LOG_UB, NZ_KEY | v2 as u64, 1);
+                self.note_le(v1, v2);
+            }
+        } else if op == REL_LE {
+            if !sg || self.nonneg(pk, b, v1) {
+                self.enter(LOG_REL, rel_key(v2, v1), 0);
+                self.note_le(v1, v2);
+            }
+        }
+    }
+
+    // Seed `Body.field_ranges` and `Body.field_rels` for an entry-value load `i = load.<mty>(p<pk_idx> + off)`.
+    fn seed_field_load(self: &mut Self, pk: &Package, b: &Body, blk: u32, i: u32, pk_idx: u32, off: u32, mty: u8) {
+        if b.field_ranges.len() != 0 && i as usize < self.entry_fload.len() {
+            for x in 0..b.field_ranges.len() / 3 {
+                let head = b.field_ranges[3 * x];
+                if (head >> 40) as u32 == pk_idx && (head >> 8 & 0xFFFFFFFF) as u32 == off && (head >> 1 & 0x7F) as u8 == mty {
+                    self.entry_fload[i as usize] = 1;
+                    let sg = (head & 1) != 0;
+                    let lo = b.field_ranges[3 * x + 1];
+                    let hi = b.field_ranges[3 * x + 2];
+                    let nz = if sg {
+                        lo as i64 >= 1 || hi as i64 <= -1
+                    } else {
+                        lo >= 1
+                    };
+                    if nz {
+                        self.enter(LOG_UB, NZ_KEY | i as u64, 1);
+                    }
+                    break;
+                }
+            }
+        }
+        if b.field_rels.len() == 0 {
+            return;
+        }
+        let e0 = b.blocks[0];
+        let np = e0.param_len as u32;
+        let fkey = pk_idx as u64 << 40 | off as u64 << 16 | mty as u64;
+        self.entry_loads.push(fkey);
+        self.entry_loads.push(i);
+        for x in 0..b.field_rels.len() / 2 {
+            let w0 = b.field_rels[2 * x];
+            let w1 = b.field_rels[2 * x + 1];
+            if (w0 >> 9 & 0x7F) as u8 != mty {
+                continue;
+            }
+            let f1 = (w0 & FREL_IS_FIELD) != 0;
+            let f2 = (w1 & FREL_IS_FIELD) != 0;
+            let k1 = (w0 >> FREL_K_SHIFT & FREL_K_MASK) as u32;
+            let k2 = (w1 >> FREL_K_SHIFT & FREL_K_MASK) as u32;
+            if !f1 && k1 == FREL_RET || !f2 && k2 == FREL_RET {
+                continue;
+            }
+            let off1 = (w0 >> FREL_OFF_SHIFT & FREL_OFF_MASK) as u32;
+            let off2 = (w1 >> FREL_OFF_SHIFT & FREL_OFF_MASK) as u32;
+            let hit1 = f1 && k1 == pk_idx && off1 == off;
+            let hit2 = f2 && k2 == pk_idx && off2 == off;
+            if !hit1 && !hit2 {
+                continue;
+            }
+            let v1 = if hit1 {
+                i
+            } else if !f1 {
+                if k1 < np {
+                    VPARAM | e0.param_start + k1
+                } else {
+                    VNONE
+                }
+            } else {
+                let want = k1 as u64 << 40 | off1 as u64 << 16 | mty as u64;
+                let mut found = VNONE;
+                for q in 0..self.entry_loads.len() / 2 {
+                    if self.entry_loads[2 * q] == want {
+                        let ev = self.entry_loads[2 * q + 1] as u32;
+                        let eb = self.blk_of[ev as usize];
+                        if eb == blk || self.dominates(eb, blk) {
+                            found = self.val(ev);
+                            break;
+                        }
+                    }
+                }
+                found
+            };
+            let v2 = if hit2 {
+                i
+            } else if !f2 {
+                if k2 < np {
+                    VPARAM | e0.param_start + k2
+                } else {
+                    VNONE
+                }
+            } else {
+                let want = k2 as u64 << 40 | off2 as u64 << 16 | mty as u64;
+                let mut found = VNONE;
+                for q in 0..self.entry_loads.len() / 2 {
+                    if self.entry_loads[2 * q] == want {
+                        let ev = self.entry_loads[2 * q + 1] as u32;
+                        let eb = self.blk_of[ev as usize];
+                        if eb == blk || self.dominates(eb, blk) {
+                            found = self.val(ev);
+                            break;
+                        }
+                    }
+                }
+                found
+            };
+            if v1 != VNONE && v2 != VNONE {
+                self.seed_rel_pair(pk, b, v1, v2, (w0 >> 8 & 1) != 0, w0 & 0xFF);
+            }
+        }
+    }
+
+    // Seed a callee's `BodySum` `RET_REL` / `RET_REL2` return-to-arg or return-to-field relation at call `i`.
+    fn seed_call_ret_rel(self: &mut Self, pk: &Package, b: &Body, i: u32, u: Inst, rec: u64) {
+        let is_field = rec >> 63 != 0;
+        let arg_k = (rec >> 48 & 0x7FFF) as u32;
+        if arg_k >= u.aux as u32 {
+            return;
+        }
+        let arg = self.val(b.pool[(u.c + arg_k) as usize]);
+        if arg == VNONE {
+            return;
+        }
+        let other = if !is_field {
+            arg
+        } else {
+            let off = (rec >> 24 & 0xFFFFFF) as u32;
+            let mty = (rec >> 16 & 0xFF) as u8;
+            let mut got = self.recall(arg, off, mty, self.tprior, 0);
+            if got == VNONE {
+                got = self.recall(arg, off, mty, KEPT_STATE, 0);
+            }
+            if got != VNONE {
+                self.val(got)
+            } else {
+                VNONE
+            }
+        };
+        if other == VNONE {
+            return;
+        }
+        let ret_is_rhs = (rec >> 9 & 1) != 0;
+        let sg = (rec >> 8 & 1) != 0;
+        let op = rec & 0xFF;
+        let (v1, v2) = if ret_is_rhs {
+            (other, i)
+        } else {
+            (i, other)
+        };
+        self.seed_rel_pair(pk, b, v1, v2, sg, op);
+    }
+
+    // Seed GVN entry facts from prover-verified `Body.rels` (pairwise parameter relations) and non-zero
+    // `Body.ranges` (pattern types and `requires` clauses).
+    fn seed_entry_facts(self: &mut Self, pk: &Package, b: &Body) {
+        if b.blocks.len() == 0 || b.rels.len() == 0 && b.ranges.len() == 0 {
+            return;
+        }
+        let e0 = b.blocks[0];
+        let np = e0.param_len as u32;
+        for r in 0..b.ranges.len() / 3 {
+            let head = b.ranges[3 * r];
+            let k = head >> 1;
+            if k == RET_RANGE_PARAM || k >= np as u64 {
+                continue;
+            }
+            let sg = (head & 1) != 0;
+            let lo = b.ranges[3 * r + 1];
+            let hi = b.ranges[3 * r + 2];
+            let nz = if sg {
+                lo as i64 >= 1 || hi as i64 <= -1
+            } else {
+                lo >= 1
+            };
+            if nz {
+                let v = VPARAM | e0.param_start + k as u32;
+                self.enter(LOG_UB, NZ_KEY | v as u64, 1);
+            }
+        }
+        for r in 0..b.rels.len() {
+            let rec = b.rels[r];
+            let k1 = (rec >> 36 & 0xFFFFFF) as u32;
+            let k2 = (rec >> 12 & 0xFFFFFF) as u32;
+            if k1 as u64 == REL_RET_PARAM || k2 as u64 == REL_RET_PARAM || k1 >= np || k2 >= np || k1 == k2 {
+                continue;
+            }
+            let v1 = VPARAM | e0.param_start + k1;
+            let v2 = VPARAM | e0.param_start + k2;
+            self.seed_rel_pair(pk, b, v1, v2, (rec >> 8 & 1) != 0, rec & 0xFF);
+        }
+    }
+
     fn cond_parts(self: &mut Self, pk: &Package, b: &Body, c: Value, holds: bool, depth: u32) {
         if depth != 0 && (c & (VPARAM | VFLAG)) == 0 && c != VNONE && b.insts[c as usize].ty == T_I8 {
             let t = b.insts[c as usize];
@@ -8868,6 +9228,81 @@ extend Opt {
     // Its steps are proved by the lemmas at the end of the file: `ub_below`, `of_shr_nonzero`, `of_slt_as_ult`,
     // `of_chain`, `of_below`.
     fn order_facts(self: &mut Self, pk: &Package, b: &Body, c: Value, holds: bool) {
+        // A checked-arithmetic overflow flag that did not fire (`!holds`): record the proved order/bounds.
+        if (c & VFLAG) != 0 && !holds {
+            let d = c & ~VFLAG;
+            if d as usize < b.insts.len() {
+                let t = b.insts[d as usize];
+                if !is_vec(t.ty) && t.ty != T_I128 && (t.a & VFLAG) == 0 && (t.b & VFLAG) == 0 {
+                    let signed = (t.aux & OV_SIGNED) != 0;
+                    let w = type_bits(t.ty, pk.ptr_bytes);
+                    if w >= 8 && w <= 64 {
+                        let m = mask_of(w);
+                        if t.op == O_SUBO && !signed {
+                            if let Some(kb) = int_bits(b, t.b) {
+                                if int_bits(b, t.a).is_none() && self.lbound(pk, b, t.a, 0).unwrap_or(0) < (kb & m) {
+                                    self.enter(LOG_UB, LB_KEY | t.a as u64, t.b << 1);
+                                }
+                            } else {
+                                if int_bits(b, t.a).is_none() {
+                                    self.enter(LOG_REL, rel_key(t.a, t.b), 0);
+                                    self.note_le(t.b, t.a);
+                                }
+                            }
+                        } else if t.op == O_ADDO && !signed {
+                            if let Some(kb) = int_bits(b, t.b) {
+                                if self.lbound(pk, b, d, 0).unwrap_or(0) < (kb & m) {
+                                    self.enter(LOG_UB, LB_KEY | d as u64, t.b << 1);
+                                }
+                            } else if let Some(ka) = int_bits(b, t.a) {
+                                if self.lbound(pk, b, d, 0).unwrap_or(0) < (ka & m) {
+                                    self.enter(LOG_UB, LB_KEY | d as u64, t.a << 1);
+                                }
+                            }
+                            if int_bits(b, t.a).is_none() {
+                                self.note_le(t.a, d);
+                            }
+                            if int_bits(b, t.b).is_none() {
+                                self.note_le(t.b, d);
+                            }
+                        } else if (t.op == O_SUBO || t.op == O_ADDO) && signed {
+                            let kb = int_bits(b, t.b);
+                            let ka = int_bits(b, t.a);
+                            let kv = if kb.is_some() {
+                                Some(sign_extend(kb.unwrap(), w))
+                            } else if t.op == O_ADDO && ka.is_some() {
+                                Some(sign_extend(ka.unwrap(), w))
+                            } else {
+                                Option::<i64>::None
+                            };
+                            if let Some(k) = kv {
+                                let x = ast::pick(kb.is_some(), t.a, t.b);
+                                if t.op == O_ADDO {
+                                    if k >= 1 && k <= 4 {
+                                        let idx = (k - 1) as u32;
+                                        self.note_signed_raw(pk, b, x, false, SB_MAX_M | idx);
+                                        self.note_signed_raw(pk, b, d, true, SB_MIN_P | idx);
+                                    } else if k <= -1 && k >= -4 {
+                                        let idx = (-k - 1) as u32;
+                                        self.note_signed_raw(pk, b, x, true, SB_MIN_P | idx);
+                                        self.note_signed_raw(pk, b, d, false, SB_MAX_M | idx);
+                                    }
+                                } else if k >= 1 && k <= 4 {
+                                    let idx = (k - 1) as u32;
+                                    self.note_signed_raw(pk, b, t.a, true, SB_MIN_P | idx);
+                                    self.note_signed_raw(pk, b, d, false, SB_MAX_M | idx);
+                                } else if k <= -1 && k >= -4 {
+                                    let idx = (-k - 1) as u32;
+                                    self.note_signed_raw(pk, b, t.a, false, SB_MAX_M | idx);
+                                    self.note_signed_raw(pk, b, d, true, SB_MIN_P | idx);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            return;
+        }
         // An equality that holds here: its sides are one value below, each at most the other, and one
         // with a constant bounds the other from both sides.
         if (c & (VPARAM | VFLAG)) == 0 && b.insts[c as usize].op == O_ICMP && !is_vec(b.insts[c as usize].ty) {
@@ -8898,6 +9333,12 @@ extend Opt {
                     } else {
                         self.enter(LOG_UB, NE_KEY | t.a as u64, t.b);
                         self.enter(LOG_UB, NE_KEY | t.b as u64, t.a);
+                        if self.known_le(t.a, t.b) {
+                            self.enter(LOG_REL, rel_key(t.a, t.b), 1);
+                        }
+                        if self.known_le(t.b, t.a) {
+                            self.enter(LOG_REL, rel_key(t.b, t.a), 1);
+                        }
                     }
                 }
             }
@@ -8951,17 +9392,31 @@ extend Opt {
                         Some(f) => *f,
                         None => NONE,
                     };
-                    if fl != NONE {
+                    if fl != NONE && fl < SB_MIN_P {
                         let (fc, fa) = (fl >> 2, (fl & 3) as i32 - 1);
                         if fa + d <= 2 {
                             self.note_signed(pk, b, hi, true, fc, fa + d);
                         }
+                    } else if fl != NONE && fl >= SB_MIN_P && fl < SB_MAX_M {
+                        let nd = (fl & 3) + d as u32;
+                        if nd <= 3 {
+                            self.note_signed_raw(pk, b, hi, true, SB_MIN_P | nd);
+                        }
+                    } else if slt {
+                        self.note_signed_raw(pk, b, hi, true, SB_MIN_P);
                     }
-                    if fh != NONE {
+                    if fh != NONE && fh < SB_MIN_P {
                         let (fc, fa) = (fh >> 2, (fh & 3) as i32 - 1);
                         if fa - d >= -1 {
                             self.note_signed(pk, b, lo, false, fc, fa - d);
                         }
+                    } else if fh != NONE && fh >= SB_MAX_M {
+                        let nd = (fh & 3) + d as u32;
+                        if nd <= 3 {
+                            self.note_signed_raw(pk, b, lo, false, SB_MAX_M | nd);
+                        }
+                    } else if slt {
+                        self.note_signed_raw(pk, b, lo, false, SB_MAX_M);
                     }
                 }
             }
@@ -9165,6 +9620,9 @@ extend Opt {
     // parameter or an instruction other than a constant, a load and, with depth left, a select, a sum, a
     // difference, a product or an extension.
     const fn no_srange(self: &Self, b: &Body, v: Value, depth: u32) bool {
+        if v == VNONE || (v & VFLAG) != 0 {
+            return true;
+        }
         if self.nsigned != 0 {
             return false;
         }
@@ -9172,7 +9630,7 @@ extend Opt {
             return param_range(b, v).is_none();
         }
         let op = b.insts[v as usize].op;
-        return op != O_ICONST && op != O_LOAD && op != O_CALL && (depth == 0 || op != O_SELECT && op != O_ADD && op != O_SUB && op != O_MUL && op != O_SEXT && op != O_ZEXT);
+        return op != O_ICONST && op != O_LOAD && op != O_CALL && op != O_ZEXT && op != O_SEXT && op != O_AND && op != O_LSHR && op != O_ASHR && op != O_UREM && op != O_UDIV && op != O_SREM && op != O_ICMP && (depth == 0 || op != O_SELECT && op != O_ADD && op != O_SUB && op != O_MUL);
     }
 
     // The signed range `(lo, hi)` of integer `v` (of at most 64 bits) here, `depth` operations deep: a
@@ -9237,7 +9695,7 @@ extend Opt {
                 }
             }
         }
-        // A bounded load's or view length's bound below the sign bit (`load_bound`, `view_len_max`).
+        // A bounded load's, view length's, or proved entry field range's bound below the sign bit.
         if (v & VPARAM) == 0 && b.insts[v as usize].op == O_LOAD {
             let t = b.insts[v as usize];
             let m = mask_of(w);
@@ -9249,6 +9707,19 @@ extend Opt {
                 lo = lo.max(0);
                 hi = hi.min(r.unwrap() as i64);
                 known = true;
+            }
+            if b.field_ranges.len() != 0 && (v as usize < self.frz.len() && self.frz[v as usize] || v as usize < self.entry_fload.len() && self.entry_fload[v as usize] != 0) {
+                if let Some((sg, flo, fhi)) = field_range_of(b, t) {
+                    if sg {
+                        lo = lo.max(sign_extend(flo, w));
+                        hi = hi.min(sign_extend(fhi, w));
+                        known = true;
+                    } else if fhi <= tmax as u64 {
+                        lo = lo.max(flo as i64);
+                        hi = hi.min(fhi as i64);
+                        known = true;
+                    }
+                }
             }
         }
         // At least 0: the unsigned least value the branches set is a signed one too (`len != 0`: `len - 1 >= 0`).
@@ -9289,52 +9760,193 @@ extend Opt {
                 known = true;
             }
         }
-        if depth != 0 && (v & VPARAM) == 0 {
+        if (v & VPARAM) == 0 {
             let t = b.insts[v as usize];
-            let arith = t.op == O_ADD || t.op == O_SUB || t.op == O_MUL;
-            let kb = if arith {
-                int_bits(b, t.b)
-            } else {
-                Option::<u64>::None
-            };
-            let mut r = Option::<(i128, i128)>::None;
-            if arith && kb.is_some() {
-                let c = sign_extend(kb.unwrap(), w) as i128;
-                if let Some(a) = self.srange(pk, b, t.a, depth - 1) {
-                    let (l, h) = (a.0 as i128, a.1 as i128);
-                    if t.op == O_ADD {
-                        r = Some((l + c, h + c));
-                    } else if t.op == O_SUB {
-                        r = Some((l - c, h - c));
-                    } else if c >= 0 {
-                        r = Some((l * c, h * c));
+            let m = mask_of(w);
+            let mut r = Option::<(i64, i64)>::None;
+            if t.op == O_ICMP {
+                r = Some((0, 1));
+            } else if t.op == O_ZEXT {
+                let w0 = type_bits(b.type_of(t.a), pk.ptr_bytes);
+                if w0 > 0 && w0 < w {
+                    let mut zlo: i64 = 0;
+                    let mut zhi: i64 = mask_of(w0) as i64;
+                    if depth != 0 && !self.no_srange(b, t.a, depth - 1) {
+                        if let Some(a) = self.srange(pk, b, t.a, depth - 1) {
+                            if a.0 >= 0 {
+                                zlo = a.0;
+                                zhi = zhi.min(a.1);
+                            }
+                        }
+                    }
+                    r = Some((zlo, zhi));
+                }
+            } else if t.op == O_SEXT {
+                let w0 = type_bits(b.type_of(t.a), pk.ptr_bytes);
+                if w0 > 0 && w0 < w {
+                    let smax0 = (mask_of(w0) >> 1) as i64;
+                    let mut slo: i64 = -smax0 - 1;
+                    let mut shi: i64 = smax0;
+                    if depth != 0 && !self.no_srange(b, t.a, depth - 1) {
+                        if let Some(a) = self.srange(pk, b, t.a, depth - 1) {
+                            slo = slo.max(a.0);
+                            shi = shi.min(a.1);
+                        }
+                    }
+                    r = Some((slo, shi));
+                }
+            } else if t.op == O_AND {
+                let ka = int_bits(b, t.a);
+                let kb = int_bits(b, t.b);
+                let mut ahi = Option::<u64>::None;
+                if kb.is_some() && (kb.unwrap() & m) <= tmax as u64 {
+                    ahi = Some(kb.unwrap() & m);
+                } else if ka.is_some() && (ka.unwrap() & m) <= tmax as u64 {
+                    ahi = Some(ka.unwrap() & m);
+                }
+                if depth != 0 {
+                    for opnd in [t.a, t.b] {
+                        if int_bits(b, opnd).is_none() && !self.no_srange(b, opnd, depth - 1) {
+                            if let Some(a) = self.srange(pk, b, opnd, depth - 1) {
+                                if a.0 >= 0 {
+                                    let u = a.1 as u64;
+                                    ahi = Some(
+                                        if ahi.is_some() {
+                                            ahi.unwrap().min(u)
+                                        } else {
+                                            u
+                                        },
+                                    );
+                                }
+                            }
+                        }
                     }
                 }
-            } else if t.op == O_SEXT || t.op == O_ZEXT {
+                if let Some(h) = ahi {
+                    r = Some((0, h as i64));
+                }
+            } else if t.op == O_LSHR {
+                if let Some(s0) = int_bits(b, t.b) {
+                    let s = s0 & m;
+                    if s > 0 && s < w as u64 {
+                        let mut slo: i64 = 0;
+                        let mut shi: i64 = (m >> s) as i64;
+                        if depth != 0 && !self.no_srange(b, t.a, depth - 1) {
+                            if let Some(a) = self.srange(pk, b, t.a, depth - 1) {
+                                if a.0 >= 0 {
+                                    slo = a.0 >> s as u32;
+                                    shi = shi.min(a.1 >> s as u32);
+                                }
+                            }
+                        }
+                        r = Some((slo, shi));
+                    }
+                }
+            } else if t.op == O_ASHR {
+                if let Some(s0) = int_bits(b, t.b) {
+                    let s = s0 & m;
+                    if s > 0 && s < w as u64 {
+                        let (alo, ahi) = if depth != 0 && !self.no_srange(b, t.a, depth - 1) {
+                            self.srange(pk, b, t.a, depth - 1).unwrap_or((tmin, tmax))
+                        } else {
+                            (tmin, tmax)
+                        };
+                        r = Some((alo >> s as u32, ahi >> s as u32));
+                    }
+                }
+            } else if t.op == O_UREM {
+                if let Some(d0) = int_bits(b, t.b) {
+                    let d = d0 & m;
+                    if d > 0 && d - 1 <= tmax as u64 {
+                        r = Some((0, (d - 1) as i64));
+                    }
+                }
+            } else if t.op == O_UDIV {
+                if let Some(d0) = int_bits(b, t.b) {
+                    let d = d0 & m;
+                    if d >= 2 {
+                        let mut slo: i64 = 0;
+                        let mut shi: i64 = (m / d) as i64;
+                        if depth != 0 && !self.no_srange(b, t.a, depth - 1) {
+                            if let Some(a) = self.srange(pk, b, t.a, depth - 1) {
+                                if a.0 >= 0 {
+                                    slo = (a.0 as u64 / d) as i64;
+                                    shi = shi.min((a.1 as u64 / d) as i64);
+                                }
+                            }
+                        }
+                        r = Some((slo, shi));
+                    }
+                }
+            } else if t.op == O_SREM {
+                if let Some(d0) = int_bits(b, t.b) {
+                    let c = sign_extend(d0, w);
+                    if c != 0 && c != tmin {
+                        let mag = ast::pick(c < 0, -c, c);
+                        let mut slo = -(mag - 1);
+                        if depth != 0 && !self.no_srange(b, t.a, depth - 1) {
+                            if let Some(a) = self.srange(pk, b, t.a, depth - 1) {
+                                if a.0 >= 0 {
+                                    slo = 0;
+                                }
+                            }
+                        }
+                        r = Some((slo, mag - 1));
+                    }
+                }
+            } else if depth != 0 && (t.op == O_ADD || t.op == O_SUB || t.op == O_MUL) && !self.no_srange(
+                b,
+                t.a,
+                depth - 1,
+            ) && !self.no_srange(b, t.b, depth - 1) {
                 if let Some(a) = self.srange(pk, b, t.a, depth - 1) {
-                    if t.op == O_SEXT || a.0 >= 0 {
-                        r = Some((a.0 as i128, a.1 as i128));
+                    if let Some(bv) = self.srange(pk, b, t.b, depth - 1) {
+                        let (la, ha) = (a.0 as i128, a.1 as i128);
+                        let (lb, hb) = (bv.0 as i128, bv.1 as i128);
+                        if t.op == O_ADD {
+                            let rl = la + lb;
+                            let rh = ha + hb;
+                            if rl >= tmin && rh <= tmax {
+                                r = Some((rl as i64, rh as i64));
+                            }
+                        } else if t.op == O_SUB {
+                            let rl = la - hb;
+                            let rh = ha - lb;
+                            if rl >= tmin && rh <= tmax {
+                                r = Some((rl as i64, rh as i64));
+                            }
+                        } else {
+                            let p0 = la * lb;
+                            let p1 = la * hb;
+                            let p2 = ha * lb;
+                            let p3 = ha * hb;
+                            if p0 >= tmin && p0 <= tmax && p1 >= tmin && p1 <= tmax && p2 >= tmin && p2 <= tmax && p3 >= tmin && p3 <= tmax {
+                                let (q0, q1, q2, q3) = (p0 as i64, p1 as i64, p2 as i64, p3 as i64);
+                                r = Some((q0.min(q1).min(q2).min(q3), q0.max(q1).max(q2).max(q3)));
+                            }
+                        }
                     }
                 }
             }
-            if r.is_some() && r.unwrap().0 >= tmin && r.unwrap().1 <= tmax {
-                lo = lo.max(r.unwrap().0 as i64);
-                hi = hi.min(r.unwrap().1 as i64);
+            if r.is_some() && r.unwrap().0 >= tmin && r.unwrap().1 <= tmax && r.unwrap().0 <= r.unwrap().1 {
+                lo = lo.max(r.unwrap().0);
+                hi = hi.min(r.unwrap().1);
                 known = true;
             }
         }
         return ast::pick(known, Some((lo, hi)), Option::<(i64, i64)>::None);
     }
 
-    // Record signed bound `c + adj` (`c` a constant value, `adj` -1, 0 or 1) of `x` from below (`low`) or
-    // above, where it is tighter than the one in scope.
-    fn note_signed(self: &mut Self, pk: &Package, b: &Body, x: Value, low: bool, c: Value, adj: i32) {
+    // Record encoded signed bound `f` (`SLO_KEY` / `SHI_KEY` payload) for `x`, where tighter than in scope.
+    fn note_signed_raw(self: &mut Self, pk: &Package, b: &Body, x: Value, low: bool, f: u32) {
         if (x & VFLAG) != 0 || int_bits(b, x).is_some() || is_vec(b.type_of(x)) || type_bits(b.type_of(x), pk.ptr_bytes) > 64 {
             return;
         }
         let w = type_bits(b.type_of(x), pk.ptr_bytes);
+        if w == 0 {
+            return;
+        }
         let key = ast::pick(low, SLO_KEY, SHI_KEY) | x as u64;
-        let f = c << 2 | (adj + 1) as u32;
         if let Some(o) = self.ub.get(&key) {
             let (ov, nv) = (signed_bound(b, *o, w), signed_bound(b, f, w));
             if low && ov >= nv || !low && ov <= nv {
@@ -9342,6 +9954,15 @@ extend Opt {
             }
         }
         self.enter(LOG_UB, key, f);
+    }
+
+    // Record signed bound `c + adj` (`c` a constant value, `adj` -1, 0 or 1) of `x` from below (`low`) or
+    // above, where it is tighter than the one in scope.
+    fn note_signed(self: &mut Self, pk: &Package, b: &Body, x: Value, low: bool, c: Value, adj: i32) {
+        if c >= SB_MIN_P >> 2 {
+            return;
+        }
+        self.note_signed_raw(pk, b, x, low, c << 2 | (adj + 1) as u32);
     }
 
     // The least unsigned value `v` takes here: a constant's, a bound the branches in scope set
@@ -9588,6 +10209,19 @@ extend Opt {
             r = load_bound(t, m);
             if r.is_none() {
                 r = view_len_max(b, t, pk.ptr_bytes);
+            }
+            if b.field_ranges.len() != 0 && (v as usize < self.frz.len() && self.frz[v as usize] || v as usize < self.entry_fload.len() && self.entry_fload[v as usize] != 0) {
+                if let Some((sg, _flo, fhi)) = field_range_of(b, t) {
+                    if !sg {
+                        r = Some(
+                            if r.is_some() {
+                                r.unwrap().min(fhi)
+                            } else {
+                                fhi
+                            },
+                        );
+                    }
+                }
             }
         }
         if depth == 0 && r.is_none() {
@@ -10043,6 +10677,89 @@ extend Opt {
         return false;
     }
 
+    // Whether `u0 <=u y0` holds in the scope: equality, `rel` / transitive `note_le` chains, or unsigned
+    // monotone ops (`&`, `>>u`, `/u`, `%u`, unsigned `min`, `|`) up to `depth` steps deep.
+    fn le_holds(self: &Self, pk: &Package, b: &Body, u0: Value, y0: Value, depth: u32) bool {
+        let u = self.val_known(u0);
+        let y = self.val_known(y0);
+        if u == VNONE || y == VNONE || (u & VFLAG) != 0 || (y & VFLAG) != 0 {
+            return false;
+        }
+        if u == y || self.known_eq(u, y) || self.known_le(u, y) {
+            return true;
+        }
+        if depth == 0 {
+            return false;
+        }
+        let ty = b.type_of(u);
+        if ty != b.type_of(y) || is_vec(ty) || ty == T_I128 {
+            return false;
+        }
+        for key in [UP_KEY, UP2_KEY] {
+            if let Some(f) = self.ub.get(&(key | u as u64)) {
+                if *f != u && (*f & VFLAG) == 0 && self.le_holds(pk, b, *f, y, depth - 1) {
+                    return true;
+                }
+            }
+        }
+        if (u & VPARAM) == 0 {
+            let t = b.insts[u as usize];
+            if t.op == O_AND || t.op == O_UREM {
+                if self.le_holds(pk, b, t.a, y, depth - 1) || self.le_holds(pk, b, t.b, y, depth - 1) {
+                    return true;
+                }
+            } else if t.op == O_LSHR || t.op == O_UDIV {
+                if self.le_holds(pk, b, t.a, y, depth - 1) {
+                    return true;
+                }
+            } else if t.op == O_SELECT {
+                let (cu, cw, neg) = Opt::as_ult(b, self.val_known(t.a));
+                let (su, sw) = (self.val_known(cu), self.val_known(cw));
+                let (tb, tc) = (self.val_known(t.b), self.val_known(t.c));
+                let umin = su != VNONE && (su == tb && sw == tc && !neg || su == tc && sw == tb && neg);
+                if umin {
+                    if self.le_holds(pk, b, tb, y, depth - 1) || self.le_holds(pk, b, tc, y, depth - 1) {
+                        return true;
+                    }
+                } else if self.le_holds(pk, b, tb, y, depth - 1) && self.le_holds(pk, b, tc, y, depth - 1) {
+                    return true;
+                }
+            }
+        }
+        if (y & VPARAM) == 0 {
+            let t = b.insts[y as usize];
+            if t.op == O_OR {
+                if self.le_holds(pk, b, u, t.a, depth - 1) || self.le_holds(pk, b, u, t.b, depth - 1) {
+                    return true;
+                }
+            } else if t.op == O_SUB || t.op == O_SUBO && (t.aux & OV_SIGNED) == 0 {
+                if let Some(cv) = int_bits(b, t.b) {
+                    if (cv & width_mask(ty, pk.ptr_bytes)) == 1 {
+                        // `u <u a` implies `a >=u 1` and `u <=u a - 1`.
+                        let ta = self.val_known(t.a);
+                        if self.below(u, ta) {
+                            return true;
+                        }
+                        for key in [UP_KEY, UP2_KEY] {
+                            if let Some(f) = self.ub.get(&(key | u as u64)) {
+                                if *f != u && (*f & VFLAG) == 0 && self.below(u, *f) && self.le_holds(
+                                    pk,
+                                    b,
+                                    *f,
+                                    ta,
+                                    depth - 1,
+                                ) {
+                                    return true;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        return false;
+    }
+
     // `x <=u w` holds in the scope: `w` is one of the two values `x` is known to be at most (`UP_KEY`,
     // `UP2_KEY`), the newer first, for `upper_parts`.
     fn note_le(self: &mut Self, x: Value, w: Value) {
@@ -10174,6 +10891,18 @@ extend Opt {
         let lt = x != VNONE && one_in && tin != neg;
         let (sx, _, sneg) = Opt::as_slt(b, th.a);
         let slt = sx != VNONE && one_in && tin != sneg;
+        // Header test `p != n` (or `!(p == n)`): when `p` starts at 0 and steps by +1, `p <=u n` holds at `h`.
+        let mut ne_a = VNONE;
+        let mut ne_b = VNONE;
+        if one_in && th.a != VNONE && (th.a & (VPARAM | VFLAG)) == 0 && b.insts[th.a as usize].op == O_ICMP && !is_vec(
+            b.insts[th.a as usize].ty,
+        ) {
+            let ci = b.insts[th.a as usize];
+            if tin && ci.aux == C_NE || !tin && ci.aux == C_EQ {
+                ne_a = ci.a;
+                ne_b = ci.b;
+            }
+        }
         for q in 0..hb.param_len as u32 {
             let p = VPARAM | hb.param_start + q;
             let mut e = VNONE;
@@ -10186,6 +10915,14 @@ extend Opt {
             // The header's test keeps `p` nonzero into the loop: `p - 1` on a back edge wraps nowhere.
             let hz = one_in && self.nonzero_on(pk, b, th, tin, p, false);
             let mut up = slt && sx == p;
+            let ne_lim = if ne_a == p && self.outside(ne_b, h) {
+                ne_b
+            } else if ne_b == p && self.outside(ne_a, h) {
+                ne_a
+            } else {
+                VNONE
+            };
+            let mut ne_up = ne_lim != VNONE;
             // Counting up by `k` where the header's test or each back edge's leaves `p` room for `k` (`p <u y`,
             // `p <=u y` with `y`'s bound low enough: `step_room`): no step wraps, so `p` stays at least its start.
             let mut rise = true;
@@ -10211,6 +10948,7 @@ extend Opt {
                     eo = eo && (e == VNONE || e == a) && self.outside(a, h);
                     ok = ok && (e == VNONE || e == a) && self.outside(a, h);
                     up = up && (e == VNONE || e == a) && int_bits(b, a).is_some() && self.nonneg(pk, b, a);
+                    ne_up = ne_up && int_bits(b, a) == Some(0u64);
                     e = a;
                 } else {
                     let lo = ast::pick(lt && y == p, x, VNONE);
@@ -10224,6 +10962,7 @@ extend Opt {
                     ) < 0 && (-step_of(b, a, p)) as u64 <= lbp);
                     let k = step_of(b, a, p);
                     up = up && k == 1;
+                    ne_up = ne_up && k == 1;
                     let (c, holds) = self.edge_cond(b, pb, ed);
                     let eroom = if c != VNONE {
                         self.step_room(pk, b, c, holds, p)
@@ -10255,6 +10994,10 @@ extend Opt {
 
             if up && e != VNONE {
                 self.enter(LOG_UB, NN_KEY | p as u64, 1);
+            }
+            if ne_up && e != VNONE {
+                self.enter(LOG_REL, rel_key(ne_lim, p), 0);
+                self.note_le(p, ne_lim);
             }
             if rise && eo && e != VNONE && (e & VFLAG) == 0 {
                 if int_bits(b, e).is_some() {
@@ -10528,9 +11271,11 @@ extend Opt {
         if !self.outside(k, h) {
             return None;
         }
+        let tmax64 = (mask_of(w) >> 1) as i64;
+        let tmin64 = -tmax64 - 1;
         return switch self.srange(pk, b, k, UB_DEPTH) {
-            Some(r) => Some(ast::pick(up, r.1, r.0) + adj),
-            None => None,
+            Some(r) => Some(ast::pick(up, r.1, r.0) as i128 + adj),
+            None => Some(ast::pick(up, tmax64, tmin64) as i128 + adj),
         };
     }
 
@@ -11962,7 +12707,7 @@ extend Opt {
                 }
             }
         }
-        if (v & VPARAM) == 0 && is_op(b, v, O_SUB) {
+        if (v & VPARAM) == 0 && (is_op(b, v, O_SUB) || is_op(b, v, O_SUBO) && (b.insts[v as usize].aux & OV_SIGNED) == 0) {
             let t = b.insts[v as usize];
             let k = int_bits(b, t.b);
             if k.is_some() && (k.unwrap() & m) <= m >> 1 && (t.a & VFLAG) == 0 {
@@ -14316,30 +15061,180 @@ extend Opt {
         return false;
     }
 
-    // Unsigned checked sum or product `i` of block `k` that the bounds in scope keep below the type's
-    // greatest value (`ubound`, or a sum with a constant the other operand's `room` holds): a plain one, its
-    // flag 0, numbered as one. Whether it is.
+    // Checked sum, difference or product `i` of block `k` that the bounds and order facts in scope keep
+    // within its type (`srange` for signed ops; `ubound` / `room` / `le_holds` / `lbound` for unsigned ops):
+    // rewrite to a plain operation with flag 0, and value-number it. Whether it is.
     fn checked_range(self: &mut Self, pk: &Package, b: &mut Body, k: u32, i: u32) bool {
         let t = b.insts[i as usize];
-        if (t.aux & OV_SIGNED) != 0 || is_vec(t.ty) || t.ty == T_I128 || int_bits(b, t.a).is_some() && int_bits(b, t.b).is_some() {
+        if is_vec(t.ty) || t.ty == T_I128 || int_bits(b, t.a).is_some() && int_bits(b, t.b).is_some() {
             return false;
         }
-        let m = width_mask(t.ty, pk.ptr_bytes);
-        let x = self.ubound(pk, b, t.a, UB_DEPTH);
-        let y = self.ubound(pk, b, t.b, UB_DEPTH);
-        if x.is_none() || y.is_none() || if t.op == O_ADDO {
-            x.unwrap() > m - y.unwrap()
+        let w = type_bits(t.ty, pk.ptr_bytes);
+        if w == 0 || w > 64 {
+            return false;
+        }
+        let signed = (t.aux & OV_SIGNED) != 0;
+        let mut safe = false;
+        if signed {
+            let tmax64 = (mask_of(w) >> 1) as i64;
+            let tmin = (-tmax64 - 1) as i128;
+            let tmax = tmax64 as i128;
+            let ra = self.srange(pk, b, t.a, UB_DEPTH);
+            let rb = self.srange(pk, b, t.b, UB_DEPTH);
+            if ra.is_some() || rb.is_some() {
+                let (la, ha) = switch ra {
+                    Some(r) => (r.0 as i128, r.1 as i128),
+                    None => (tmin, tmax),
+                };
+                let (lb, hb) = switch rb {
+                    Some(r) => (r.0 as i128, r.1 as i128),
+                    None => (tmin, tmax),
+                };
+                if la <= ha && lb <= hb {
+                    if t.op == O_ADDO {
+                        safe = la + lb >= tmin && ha + hb <= tmax;
+                    } else if t.op == O_SUBO {
+                        safe = la - hb >= tmin && ha - lb <= tmax;
+                    } else {
+                        let p0 = la * lb;
+                        let p1 = la * hb;
+                        let p2 = ha * lb;
+                        let p3 = ha * hb;
+                        safe = p0 >= tmin && p0 <= tmax && p1 >= tmin && p1 <= tmax && p2 >= tmin && p2 <= tmax && p3 >= tmin && p3 <= tmax;
+                    }
+                }
+            }
         } else {
-            y.unwrap() != 0 && x.unwrap() > m / y.unwrap()
-        } {
-            // A constant added within the other operand's room (`room`: `i + 32` where `i <= len - 128`).
-            let (v, k) = ast::pick(int_bits(b, t.b).is_some(), (t.a, int_bits(b, t.b)), (t.b, int_bits(b, t.a)));
-            if t.op != O_ADDO || k.is_none() || self.room(pk, b, v, ROOM_DEPTH) < (k.unwrap() & m) {
-                return false;
+            let m = mask_of(w);
+            if t.op == O_SUBO {
+                if self.le_holds(pk, b, t.b, t.a, 3) {
+                    safe = true;
+                } else {
+                    let la = self.lbound(pk, b, t.a, UB_DEPTH);
+                    let hb = self.ubound(pk, b, t.b, UB_DEPTH);
+                    if la.is_some() && hb.is_some() && la.unwrap() >= hb.unwrap() {
+                        safe = true;
+                    }
+                }
+            } else {
+                let x = self.ubound(pk, b, t.a, UB_DEPTH);
+                let y = self.ubound(pk, b, t.b, UB_DEPTH);
+                if x.is_some() && y.is_some() && if t.op == O_ADDO {
+                    x.unwrap() <= m - y.unwrap()
+                } else {
+                    y.unwrap() == 0 || x.unwrap() <= m / y.unwrap()
+                } {
+                    safe = true;
+                } else if t.op == O_ADDO {
+                    // A constant added within the other operand's room (`room`: `i + 32` where `i <= len - 128`).
+                    let (v, kv) = ast::pick(
+                        int_bits(b, t.b).is_some(),
+                        (t.a, int_bits(b, t.b)),
+                        (t.b, int_bits(b, t.a)),
+                    );
+                    if kv.is_some() && self.room(pk, b, v, ROOM_DEPTH) >= (kv.unwrap() & m) {
+                        safe = true;
+                    } else if kv.is_some() && (kv.unwrap() & m) == 1 && w == 8 * pk.ptr_bytes && (v & VPARAM) != 0 {
+                        // Pointer-wide `0, 1, 2, ...` loop counter stepping by 1 where every back-edge
+                        // passes `i` and either the header `hk` or the back-edge block `pb` executes an
+                        // `inbounds` `O_PTRADD` (`[-isize::MAX .. +isize::MAX]`): `isize::MAX + 1 = i64::MIN`
+                        // is outside `inbounds`, so `v <= isize::MAX` inductively and `v + 1` cannot overflow.
+                        let vp = v & ~VPARAM;
+                        let hk = if vp as usize < self.pblock.len() {
+                            self.pblock[vp as usize]
+                        } else {
+                            NONE
+                        };
+                        if hk != NONE && (hk == k || self.dominates(hk, k)) {
+                            let bk = b.blocks[hk as usize];
+                            let slot = vp - bk.param_start;
+                            let mut hdr_ib = false;
+                            for j in bk.start..bk.start + bk.len - 1 {
+                                let u = b.insts[j as usize];
+                                if u.op == O_PTRADD && (u.aux & PTR_INBOUNDS) != 0 && scale_of(u) >= 1 && u.c == 0 && (u.b == v || self.val_known(
+                                    u.b,
+                                ) == v) {
+                                    hdr_ib = true;
+                                    break;
+                                }
+                            }
+                            let mut all_ok = self.pred_at[hk as usize + 1] > self.pred_at[hk as usize];
+                            let mut saw_back = false;
+                            let half = m >> 1;
+                            for px in self.pred_at[hk as usize]..self.pred_at[hk as usize + 1] {
+                                let pb = self.preds[px as usize];
+                                let pt = term(b, pb);
+                                let mut es: [u32; 2] = [NONE; 2];
+                                let mut ne: usize = 0;
+                                if pt.op == O_JMP {
+                                    es[0] = pt.a;
+                                    ne = 1;
+                                } else if pt.op == O_BR {
+                                    es[0] = pt.b;
+                                    es[1] = pt.c;
+                                    ne = 2;
+                                } else {
+                                    all_ok = false;
+                                    break;
+                                }
+                                for ei in 0..ne {
+                                    let e = es[ei];
+                                    if b.edge_target(e) != hk {
+                                        continue;
+                                    }
+                                    if slot >= b.edge_nargs(e) {
+                                        all_ok = false;
+                                        break;
+                                    }
+                                    let arg = self.val_known(b.edge_arg(e, slot));
+                                    if let Some(cv) = int_bits(b, arg) {
+                                        if (cv & m) <= half {
+                                            continue;
+                                        }
+                                    }
+                                    if arg == i {
+                                        let mut has_ib = hdr_ib;
+                                        if !has_ib {
+                                            let pblk = b.blocks[pb as usize];
+                                            for j in pblk.start..pblk.start + pblk.len - 1 {
+                                                let u = b.insts[j as usize];
+                                                if u.op == O_PTRADD && (u.aux & PTR_INBOUNDS) != 0 && scale_of(u) >= 1 && u.c == 0 && (u.b == i || u.b == v) {
+                                                    has_ib = true;
+                                                    break;
+                                                }
+                                            }
+                                        }
+                                        if has_ib {
+                                            saw_back = true;
+                                            continue;
+                                        }
+                                    }
+                                    all_ok = false;
+                                    break;
+                                }
+                                if !all_ok {
+                                    break;
+                                }
+                            }
+                            if all_ok && saw_back {
+                                safe = true;
+                            }
+                        }
+                    }
+                }
             }
         }
+        if !safe {
+            return false;
+        }
         b.insts[i as usize] = Inst {
-            op: ast::pick(t.op == O_ADDO, O_ADD, O_MUL),
+            op: if t.op == O_ADDO {
+                O_ADD
+            } else if t.op == O_SUBO {
+                O_SUB
+            } else {
+                O_MUL
+            },
             ty: t.ty,
             aux: 0,
             a: t.a,
@@ -14381,6 +15276,8 @@ extend Opt {
             val = self.constant(b, t.ty, 0);
         } else if ca.is_some() && t.op != O_SUBO && (ca.unwrap() == 0 && t.op == O_ADDO || ca.unwrap() == 1 && t.op == O_MULO) {
             val = t.b;
+        } else if t.op == O_SUBO && (t.a == t.b || self.known_eq(t.a, t.b)) {
+            val = self.constant(b, t.ty, 0);
         } else {
             return false;
         }
@@ -15115,7 +16012,7 @@ extend Opt {
         } else if (t.op == O_ADDO || t.op == O_SUBO || t.op == O_MULO) && self.fold_checked(pk, b, i) {
             // Before `checked_range`, which would keep an identity's operation (`x + 0` as an `add`).
             return true;
-        } else if (t.op == O_ADDO || t.op == O_MULO) && self.checked_range(pk, b, k, i) {
+        } else if (t.op == O_ADDO || t.op == O_SUBO || t.op == O_MULO) && self.checked_range(pk, b, k, i) {
             return true;
         } else if (t.op == O_ADDO || t.op == O_SUBO || t.op == O_MULO) && self.checked_plain(b, i) {
             return true;
@@ -18581,11 +19478,37 @@ extend Opt {
             q = self.mulhu_quotient(b, k, i, n, m, sh, add);
         }
         if t.op == O_UDIV {
+            if !vec {
+                let m = width_mask(t.ty, pk.ptr_bytes);
+                let cq = self.constant(b, t.ty, m / d);
+                self.enter(LOG_UB, q, cq << 1);
+                if d >= 2 {
+                    let cz = self.constant(b, t.ty, 0);
+                    self.note_signed(pk, b, q, true, cz, 0);
+                    self.note_signed(pk, b, q, false, cq, 0);
+                }
+                if (n & VFLAG) == 0 && int_bits(b, n).is_none() {
+                    self.note_le(q, n);
+                }
+            }
             self.repl[i as usize] = q;
             return true;
         }
         let prod = self.before(b, k, i, Inst { op: O_MUL, ty: t.ty, aux: 0, a: q, b: t.b, c: VNONE });
-        self.repl[i as usize] = self.before(b, k, i, Inst { op: O_SUB, ty: t.ty, aux: 0, a: n, b: prod, c: VNONE });
+        let rem = self.before(b, k, i, Inst { op: O_SUB, ty: t.ty, aux: 0, a: n, b: prod, c: VNONE });
+        if !vec {
+            let m = width_mask(t.ty, pk.ptr_bytes);
+            self.enter(LOG_UB, rem, t.b << 1 | 1);
+            if d - 1 <= m >> 1 {
+                let cz = self.constant(b, t.ty, 0);
+                self.note_signed(pk, b, rem, true, cz, 0);
+                self.note_signed(pk, b, rem, false, t.b, -1);
+            }
+            if (n & VFLAG) == 0 && int_bits(b, n).is_none() {
+                self.note_le(rem, n);
+            }
+        }
+        self.repl[i as usize] = rem;
         return true;
     }
 
@@ -21719,10 +22642,12 @@ extend Opt {
                 cur = self.nxt[cur as usize];
             }
         }
+        let have_counts = b.counts.len() == nb;
         self.pbody.insts.truncate(0);
         self.pbody.locs.truncate(0);
         self.pbody.inl.truncate(0);
         self.pbody.blocks.truncate(0);
+        self.pbody.counts.truncate(0);
         fill(&mut self.done_pool, b.pool.len(), false);
         let mut np: u32 = 0;
         for k in 0..nb {
@@ -21780,6 +22705,9 @@ extend Opt {
                     flags: flags & ~BLOCK_RARE | bk.flags & BLOCK_RARE,
                 },
             );
+            if have_counts {
+                self.pbody.counts.push(b.counts[k]);
+            }
         }
         // A scope's root: its replacement, renumbered; one no longer live goes.
         let mut ns: usize = 0;
@@ -21805,6 +22733,9 @@ extend Opt {
             assign(&mut b.inl, &self.pbody.inl);
         }
         assign(&mut b.blocks, &self.pbody.blocks);
+        if have_counts {
+            assign(&mut b.counts, &self.pbody.counts);
+        }
         assign(&mut b.params, &self.params);
         self.drop_slots(b);
         // Empty, its buffer kept for the next walk's.
@@ -24138,9 +25069,7 @@ const fn root(b: &Body, v: Value, w: &mut u64) u8 {
 // recursion.
 pub(package) fn levels(
     p: &Package,
-    bodies: &Vector<Body>,
-    held: u32,
-    ok: &Vector<u8>,
+    pre_insts: &Vector<u32>,
     n: usize,
     call_at: &Vector<u32>,
     calls: &Vector<u32>,
@@ -24276,13 +25205,13 @@ pub(package) fn levels(
                 |x: &u32, y: &u32| {
                     let a = (*x) as usize;
                     let b = (*y) as usize;
-                    let na = (!shape[a] || a >= held as usize && (ok[a] & il::IL_OK) == 0) as u32;
-                    let nb = (!shape[b] || b >= held as usize && (ok[b] & il::IL_OK) == 0) as u32;
+                    let na = (!shape[a]) as u32;
+                    let nb = (!shape[b]) as u32;
                     if na != nb {
                         return (na > nb) as i32 - (na < nb) as i32;
                     }
-                    let sa = bodies[a].insts.len();
-                    let sb = bodies[b].insts.len();
+                    let sa = pre_insts[a];
+                    let sb = pre_insts[b];
                     if sa != sb {
                         return (sa > sb) as i32 - (sa < sb) as i32;
                     }
@@ -24556,7 +25485,7 @@ extend Opt {
                             all_nn = all_nn && nonnull(b, t.a, p.ptr_bytes);
                         }
                     }
-                    if nret != 0 && all_nn {
+                    if (rc & SIG_NONNULL) != 0 || nret != 0 && all_nn {
                         ret_flags |= RET_NONNULL;
                     }
                 } else if is_int(rty) {
@@ -24597,10 +25526,106 @@ extend Opt {
                         if nret != 0 && all_bool {
                             ret_flags |= RET_BOOL;
                         }
+                        if nret != 0 {
+                            for x in 0..b.ranges.len() / 3 {
+                                if b.ranges[3 * x] >> 1 == RET_RANGE_PARAM {
+                                    let sg = (b.ranges[3 * x] & 1) != 0;
+                                    let elo = b.ranges[3 * x + 1];
+                                    let ehi = b.ranges[3 * x + 2];
+                                    if sg {
+                                        let clo = sign_extend(elo, bw);
+                                        let chi = sign_extend(ehi, bw);
+                                        if clo <= chi {
+                                            if all_rng {
+                                                rlo = rlo.max(clo);
+                                                rhi = rhi.min(chi);
+                                            } else {
+                                                all_rng = true;
+                                                rlo = clo;
+                                                rhi = chi;
+                                            }
+                                        }
+                                    } else if ehi <= tmax as u64 && elo <= ehi {
+                                        let clo = elo as i64;
+                                        let chi = ehi as i64;
+                                        if all_rng {
+                                            rlo = rlo.max(clo);
+                                            rhi = rhi.min(chi);
+                                        } else {
+                                            all_rng = true;
+                                            rlo = clo;
+                                            rhi = chi;
+                                        }
+                                    }
+                                    break;
+                                }
+                            }
+                        }
                         if nret != 0 && all_rng && rlo <= rhi && (rlo > tmin || rhi < tmax) {
                             ret_flags |= RET_RANGE;
                             ret_lo = rlo;
                             ret_hi = rhi;
+                        }
+                        // When no constant `RET_RANGE` occupies `ret_lo`/`ret_hi`, carry up to two proved
+                        // return-to-parameter or return-to-field relations (`REL_RET_PARAM` / `FREL_RET`).
+                        if nret != 0 && (ret_flags & RET_RANGE) == 0 && rty != T_I128 {
+                            let mut nrel: u32 = 0;
+                            for x in 0..b.rels.len() {
+                                if nrel >= 2 {
+                                    break;
+                                }
+                                let rec = b.rels[x];
+                                let k1 = (rec >> 36 & 0xFFFFFF) as u32;
+                                let k2 = (rec >> 12 & 0xFFFFFF) as u32;
+                                let r1 = k1 as u64 == REL_RET_PARAM;
+                                let r2 = k2 as u64 == REL_RET_PARAM;
+                                if r1 != r2 {
+                                    let ak = ast::pick(r1, k2, k1);
+                                    if ak < 32768 {
+                                        let packed = ak as u64 << 48 | r2 as u64 << 9 | rec & 0x1FF;
+                                        if nrel == 0 {
+                                            ret_flags |= RET_REL;
+                                            ret_lo = packed as i64;
+                                        } else {
+                                            ret_flags |= RET_REL2;
+                                            ret_hi = packed as i64;
+                                        }
+                                        nrel += 1;
+                                    }
+                                }
+                            }
+                            for x in 0..b.field_rels.len() / 2 {
+                                if nrel >= 2 {
+                                    break;
+                                }
+                                let w0 = b.field_rels[2 * x];
+                                let w1 = b.field_rels[2 * x + 1];
+                                let f1 = (w0 & FREL_IS_FIELD) != 0;
+                                let f2 = (w1 & FREL_IS_FIELD) != 0;
+                                let k1 = (w0 >> FREL_K_SHIFT & FREL_K_MASK) as u32;
+                                let k2 = (w1 >> FREL_K_SHIFT & FREL_K_MASK) as u32;
+                                let r1 = !f1 && k1 == FREL_RET;
+                                let r2 = !f2 && k2 == FREL_RET;
+                                if r1 != r2 {
+                                    let (ak, off) = if r1 {
+                                        (k2, (w1 >> FREL_OFF_SHIFT & FREL_OFF_MASK) as u32)
+                                    } else {
+                                        (k1, (w0 >> FREL_OFF_SHIFT & FREL_OFF_MASK) as u32)
+                                    };
+                                    let mty = w0 >> 9 & 0x7F;
+                                    if ak < 32768 {
+                                        let packed = 1u64 << 63 | ak as u64 << 48 | off as u64 << 24 | mty << 16 | r2 as u64 << 9 | w0 & 0x1FF;
+                                        if nrel == 0 {
+                                            ret_flags |= RET_REL;
+                                            ret_lo = packed as i64;
+                                        } else {
+                                            ret_flags |= RET_REL2;
+                                            ret_hi = packed as i64;
+                                        }
+                                        nrel += 1;
+                                    }
+                                }
+                            }
                         }
                     }
                 }
@@ -27432,6 +28457,23 @@ const fn param_range(b: &Body, v: Value) Option<(bool, u64, u64)> {
     return None;
 }
 
+const fn field_range_of(b: &Body, t: Inst) Option<(bool, u64, u64)> {
+    if b.field_ranges.len() == 0 || b.blocks.len() == 0 || t.op != O_LOAD {
+        return None;
+    }
+    let k = entry_param(b, t.a);
+    if k == NONE {
+        return None;
+    }
+    for x in 0..b.field_ranges.len() / 3 {
+        let head = b.field_ranges[3 * x];
+        if head >> 40 == k as u64 && (head >> 8 & 0xFFFFFFFF) == t.c as u64 && (head >> 1 & 0x7F) as u8 == t.ty {
+            return Some(((head & 1) != 0, b.field_ranges[3 * x + 1], b.field_ranges[3 * x + 2]));
+        }
+    }
+    return None;
+}
+
 // Per instruction of `b` into `out`: whether it is a load through a read-only parameter's referent
 // (`REF_READONLY`): through the parameter, or a view's (`REF_INNER`) pointer at its offset 0, then
 // offsets of either (`ptradd`, a `select` of two). One pass in order: a pointer defined after its use
@@ -27820,6 +28862,15 @@ const fn clamp_i64(v: i128, lo: i64, hi: i64) i64 {
 
 // The signed bound a `SLO_KEY` or `SHI_KEY` entry `f` gives for a value of `w` bits: its constant plus its offset.
 const fn signed_bound(b: &Body, f: u32, w: u32) i128 {
+    if f >= SB_MIN_P {
+        let tmax64 = (mask_of(w) >> 1) as i64;
+        let tmin64 = -tmax64 - 1;
+        let d = (f & 3) as i64 + 1;
+        if f >= SB_MAX_M {
+            return tmax64 as i128 - d;
+        }
+        return tmin64 as i128 + d;
+    }
     return sign_extend(int_bits(b, f >> 2).unwrap(), w) as i128 + (f & 3) - 1;
 }
 
@@ -27848,10 +28899,19 @@ const fn step_of(b: &Body, a: Value, p: Value) i64 {
         return 0;
     }
     let t = b.insts[a as usize];
-    if t.a != p || t.op != O_ADD && t.op != O_SUB {
+    let is_add = t.op == O_ADD || t.op == O_ADDO;
+    let is_sub = t.op == O_SUB || t.op == O_SUBO;
+    if !is_add && !is_sub {
         return 0;
     }
-    let k = int_bits(b, t.b);
+    let kv = if t.a == p {
+        t.b
+    } else if is_add && t.b == p {
+        t.a
+    } else {
+        return 0;
+    };
+    let k = int_bits(b, kv);
     if k.is_none() {
         return 0;
     }
@@ -27859,7 +28919,7 @@ const fn step_of(b: &Body, a: Value, p: Value) i64 {
     if s > 1i64 << 32 || s < -(1i64 << 32) {
         return 0;
     }
-    return ast::pick(t.op == O_ADD, s, -s);
+    return ast::pick(is_add, s, -s);
 }
 
 // Whether `a` is `p - 1` (or `p + ~0`).
@@ -27870,7 +28930,7 @@ const fn minus_one(b: &Body, a: Value, p: Value) bool {
     let t = b.insts[a as usize];
     let k = int_bits(b, t.b);
     let m = mask_of(type_bits(t.ty, 8));
-    return k.is_some() && (t.op == O_SUB && (k.unwrap() & m) == 1 || t.op == O_ADD && (k.unwrap() & m) == m);
+    return k.is_some() && ((t.op == O_SUB || t.op == O_SUBO) && (k.unwrap() & m) == 1 || (t.op == O_ADD || t.op == O_ADDO) && (k.unwrap() & m) == m);
 }
 
 // The hash of pure instruction `t` of `b`, a wide constant's by its words.
@@ -30244,12 +31304,18 @@ extend Opt {
         }
         // The new entry goes first, the old one last, where the edges into it now go: `rebuild` drops it
         // with its parameters.
+        let have_counts = c.counts.len() == c.blocks.len() && c.counts.len() != 0;
         let last = c.blocks.len() as u32;
         c.blocks.push(c.blocks[0]);
         c.blocks.set(
             0,
             Block { start: at, len: rg.loc.len() as u32 + 1, param_start: np0, param_len: n as u16, flags: 0 },
         );
+        if have_counts {
+            let old0 = c.counts[0];
+            c.counts.push(old0);
+            c.counts[0] = b.counts[rg.entry as usize];
+        }
         for k in 1..c.blocks.len() as u32 {
             c.succ_edges(term(&c, k), &mut self.edges);
             for x in 0..self.edges.len() {
@@ -30282,6 +31348,9 @@ extend Opt {
             }
             let rb = c.blocks.len() as u32;
             c.blocks.push(Block { start: ra, len: 1, param_start: rp, param_len: xb.param_len, flags: 0 });
+            if have_counts {
+                c.counts.push(b.counts[rg.entry as usize]);
+            }
             for r in 0..rg.blocks.len() {
                 c.succ_edges(term(&c, rg.blocks[r]), &mut self.edges);
                 for x in 0..self.edges.len() {
@@ -30296,6 +31365,9 @@ extend Opt {
         c.refs.truncate(0);
         c.owned.truncate(0);
         c.ranges.truncate(0);
+        c.rels.truncate(0);
+        c.field_ranges.truncate(0);
+        c.field_rels.truncate(0);
         c.bools = 0;
         // The region's reads of earlier values read the new entry's: its operands, its calls' arguments, its
         // vector operations' operands and its edges' arguments (the rest of the copy goes).
@@ -30504,6 +31576,7 @@ pub(package) fn specialize(pk: &mut Package) {
         y.internal = f.internal;
         y.pkg_internal = f.pkg_internal;
         y.cold = f.cold;
+        y.hot = f.hot;
         y.noinline = f.noinline;
         y.always = f.always;
         y.sec = f.sec;
@@ -30684,6 +31757,9 @@ fn drop_params(b: &mut Body, mask: u64, cs: &Vector<Inst>) {
     }
     let gone = np - types.len() as u32;
     let ne = b.add_block(&types);
+    if b.counts.len() + 1 == b.blocks.len() {
+        b.counts.push(b.counts[0]);
+    }
     let at = b.locs[e.start as usize];
     b.begin(ne);
     let mut args = Vector::<Value>::with_capacity(np as usize);
@@ -30755,13 +31831,66 @@ fn drop_params(b: &mut Body, mask: u64, cs: &Vector<Inst>) {
     let mut rs = Vector::<u64>::with_capacity(b.ranges.len());
     for x in 0..b.ranges.len() / 3 {
         let q = b.ranges[3 * x] >> 1;
-        if q >= 64 || (mask >> q & 1) == 0 {
+        if q == RET_RANGE_PARAM {
+            rs.push(b.ranges[3 * x]);
+            rs.push(b.ranges[3 * x + 1]);
+            rs.push(b.ranges[3 * x + 2]);
+        } else if q >= 64 || (mask >> q & 1) == 0 {
             rs.push(below(q) << 1 | b.ranges[3 * x] & 1);
             rs.push(b.ranges[3 * x + 1]);
             rs.push(b.ranges[3 * x + 2]);
         }
     }
     b.ranges = rs;
+    if b.rels.len() != 0 {
+        let mut rls = Vector::<u64>::with_capacity(b.rels.len());
+        for x in 0..b.rels.len() {
+            let rec = b.rels[x];
+            let q1 = rec >> 36 & 0xFFFFFF;
+            let q2 = rec >> 12 & 0xFFFFFF;
+            let r1 = q1 == REL_RET_PARAM;
+            let r2 = q2 == REL_RET_PARAM;
+            if (r1 || q1 >= 64 || (mask >> q1 & 1) == 0) && (r2 || q2 >= 64 || (mask >> q2 & 1) == 0) {
+                let nq1 = ast::pick(r1, REL_RET_PARAM, below(q1));
+                let nq2 = ast::pick(r2, REL_RET_PARAM, below(q2));
+                rls.push(nq1 << 36 | nq2 << 12 | rec & 0xFFF);
+            }
+        }
+        b.rels = rls;
+    }
+    if b.field_ranges.len() != 0 {
+        let mut frs = Vector::<u64>::with_capacity(b.field_ranges.len());
+        for x in 0..b.field_ranges.len() / 3 {
+            let head = b.field_ranges[3 * x];
+            let q = head >> 40;
+            if q >= 64 || (mask >> q & 1) == 0 {
+                frs.push(below(q) << 40 | head & 0xFFFFFFFFFFu64);
+                frs.push(b.field_ranges[3 * x + 1]);
+                frs.push(b.field_ranges[3 * x + 2]);
+            }
+        }
+        b.field_ranges = frs;
+    }
+    if b.field_rels.len() != 0 {
+        let mut frls = Vector::<u64>::with_capacity(b.field_rels.len());
+        for x in 0..b.field_rels.len() / 2 {
+            let w0 = b.field_rels[2 * x];
+            let w1 = b.field_rels[2 * x + 1];
+            let f1 = (w0 & FREL_IS_FIELD) != 0;
+            let f2 = (w1 & FREL_IS_FIELD) != 0;
+            let q1 = w0 >> FREL_K_SHIFT & FREL_K_MASK;
+            let q2 = w1 >> FREL_K_SHIFT & FREL_K_MASK;
+            let r1 = !f1 && q1 == FREL_RET as u64;
+            let r2 = !f2 && q2 == FREL_RET as u64;
+            if (r1 || q1 >= 64 || (mask >> q1 & 1) == 0) && (r2 || q2 >= 64 || (mask >> q2 & 1) == 0) {
+                let nq1 = ast::pick(r1, FREL_RET, below(q1));
+                let nq2 = ast::pick(r2, FREL_RET, below(q2));
+                frls.push(w0 & ~(FREL_K_MASK << FREL_K_SHIFT) | nq1 << FREL_K_SHIFT);
+                frls.push(w1 & ~(FREL_K_MASK << FREL_K_SHIFT) | nq2 << FREL_K_SHIFT);
+            }
+        }
+        b.field_rels = frls;
+    }
 }
 
 // Whether entry block 0 of `b` is targeted by any internal control-flow edge.
@@ -30991,13 +32120,66 @@ fn strip_dead_params(b: &mut Body, mask: u64) {
     let mut rs = Vector::<u64>::with_capacity(b.ranges.len());
     for x in 0..b.ranges.len() / 3 {
         let q = b.ranges[3 * x] >> 1;
-        if q >= 64 || (mask >> q & 1) == 0 {
+        if q == RET_RANGE_PARAM {
+            rs.push(b.ranges[3 * x]);
+            rs.push(b.ranges[3 * x + 1]);
+            rs.push(b.ranges[3 * x + 2]);
+        } else if q >= 64 || (mask >> q & 1) == 0 {
             rs.push(below(q) << 1 | b.ranges[3 * x] & 1);
             rs.push(b.ranges[3 * x + 1]);
             rs.push(b.ranges[3 * x + 2]);
         }
     }
     b.ranges = rs;
+    if b.rels.len() != 0 {
+        let mut rls = Vector::<u64>::with_capacity(b.rels.len());
+        for x in 0..b.rels.len() {
+            let rec = b.rels[x];
+            let q1 = rec >> 36 & 0xFFFFFF;
+            let q2 = rec >> 12 & 0xFFFFFF;
+            let r1 = q1 == REL_RET_PARAM;
+            let r2 = q2 == REL_RET_PARAM;
+            if (r1 || q1 >= 64 || (mask >> q1 & 1) == 0) && (r2 || q2 >= 64 || (mask >> q2 & 1) == 0) {
+                let nq1 = ast::pick(r1, REL_RET_PARAM, below(q1));
+                let nq2 = ast::pick(r2, REL_RET_PARAM, below(q2));
+                rls.push(nq1 << 36 | nq2 << 12 | rec & 0xFFF);
+            }
+        }
+        b.rels = rls;
+    }
+    if b.field_ranges.len() != 0 {
+        let mut frs = Vector::<u64>::with_capacity(b.field_ranges.len());
+        for x in 0..b.field_ranges.len() / 3 {
+            let head = b.field_ranges[3 * x];
+            let q = head >> 40;
+            if q >= 64 || (mask >> q & 1) == 0 {
+                frs.push(below(q) << 40 | head & 0xFFFFFFFFFFu64);
+                frs.push(b.field_ranges[3 * x + 1]);
+                frs.push(b.field_ranges[3 * x + 2]);
+            }
+        }
+        b.field_ranges = frs;
+    }
+    if b.field_rels.len() != 0 {
+        let mut frls = Vector::<u64>::with_capacity(b.field_rels.len());
+        for x in 0..b.field_rels.len() / 2 {
+            let w0 = b.field_rels[2 * x];
+            let w1 = b.field_rels[2 * x + 1];
+            let f1 = (w0 & FREL_IS_FIELD) != 0;
+            let f2 = (w1 & FREL_IS_FIELD) != 0;
+            let q1 = w0 >> FREL_K_SHIFT & FREL_K_MASK;
+            let q2 = w1 >> FREL_K_SHIFT & FREL_K_MASK;
+            let r1 = !f1 && q1 == FREL_RET as u64;
+            let r2 = !f2 && q2 == FREL_RET as u64;
+            if (r1 || q1 >= 64 || (mask >> q1 & 1) == 0) && (r2 || q2 >= 64 || (mask >> q2 & 1) == 0) {
+                let nq1 = ast::pick(r1, FREL_RET, below(q1));
+                let nq2 = ast::pick(r2, FREL_RET, below(q2));
+                frls.push(w0 & ~(FREL_K_MASK << FREL_K_SHIFT) | nq1 << FREL_K_SHIFT);
+                frls.push(w1 & ~(FREL_K_MASK << FREL_K_SHIFT) | nq2 << FREL_K_SHIFT);
+            }
+        }
+        b.field_rels = frls;
+    }
 }
 
 // Scan body `b` (owned by `caller_sym`) for dead-argument ineligibility and call counts.
@@ -31531,6 +32713,9 @@ pub(package) fn ret_edges(b: &mut Body, into: &mut Vector<u32>, es: &mut Vector<
             let rb = b.blocks[j as usize];
             let r = b.add_block([]);
             b.blocks.index_mut(r as usize).flags = rb.flags;
+            if b.counts.len() + 1 == b.blocks.len() {
+                b.counts.push(b.counts[k].min(b.counts[j as usize]));
+            }
             b.begin(r);
             let _ = b.emit(Inst { op: O_RET, ty: T_NONE, aux: 0, a: v, b: VNONE, c: VNONE }, b.locs[rb.start as usize]);
             if b.inl.len() != 0 {

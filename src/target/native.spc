@@ -27,6 +27,11 @@ pub(package) const fn supported(os: i32, isa: i32) bool {
     return apple_arm64(os, isa) || linux_x64(os, isa) || linux_arm64(os, isa) || windows_x64(os, isa) || wasm32(os, isa);
 }
 
+/// Whether native codegen supports bottom-up IPRA on `(os, isa)`.
+pub(package) const fn supports_ipra(os: i32, isa: i32) bool {
+    return apple_arm64(os, isa) || linux_arm64(os, isa);
+}
+
 const fn apple_arm64(os: i32, isa: i32) bool {
     return tgt::callconv_of(os, isa).name == "apple-aapcs64" && tgt::obj_of(os).name == "macho";
 }
@@ -113,7 +118,8 @@ pub(package) fn needs_prepare(p: &Package, os: i32, isa: i32) bool {
         return vsc::needs_lower(p, wgen::keeps_vop);
     }
     if apple_arm64(os, isa) || linux_arm64(os, isa) {
-        return vsc::needs_lower(p, gen::keeps_vop) || w64::needs_thunks(p, w64::THUNK_AAPCS64);
+        let tk = ast::pick(apple_arm64(os, isa), w64::THUNK_APPLE_AAPCS64, w64::THUNK_AAPCS64);
+        return vsc::needs_lower(p, gen::keeps_vop) || w64::needs_thunks(p, tk);
     }
     if linux_x64(os, isa) {
         return vsc::needs_lower(p, xgen::keeps_vop) || w64::needs_thunks(p, w64::THUNK_SYSV);
@@ -134,7 +140,8 @@ pub(package) fn prepare(p: &mut Package, os: i32, isa: i32, err: &mut String) bo
     }
     if apple_arm64(os, isa) || linux_arm64(os, isa) {
         vsc::lower_package(p, true, true, gen::keeps_vop);
-        return w64::thunks(p, w64::THUNK_AAPCS64, err);
+        let tk = ast::pick(apple_arm64(os, isa), w64::THUNK_APPLE_AAPCS64, w64::THUNK_AAPCS64);
+        return w64::thunks(p, tk, err);
     }
     if linux_x64(os, isa) {
         vsc::lower_package(p, false, false, xgen::keeps_vop);
@@ -177,6 +184,37 @@ pub(package) fn object_with(
     err: &mut String,
     syms: &mut pl::Osyms,
 ) bool {
+    let mut local_ipra = Vector::<u64>::new();
+    let mut ip: *mut u64 = null;
+    let mut il: usize = 0;
+    if (apple_arm64(os, isa) || linux_arm64(os, isa)) && funcs.len() > 1 {
+        local_ipra.reserve(p.syms.len());
+        for _ in 0..p.syms.len() {
+            local_ipra.push(~0u64);
+        }
+        ip = local_ipra.as_mut_ptr();
+        il = local_ipra.len();
+    }
+    return object_with_ipra(p, os, isa, funcs, datas, text, out, err, syms, ip, il, NONE, 0);
+}
+
+/// `object_with` with optional bottom-up IPRA clobber table `ipra_ptr[0..ipra_len]` and piece/SCC ids
+/// (`piece == NONE` enables standalone intra-object bottom-up IPRA).
+pub(package) fn object_with_ipra(
+    p: &Package,
+    os: i32,
+    isa: i32,
+    funcs: []u32,
+    datas: []u32,
+    text: str,
+    out: &mut Vector<u8>,
+    err: &mut String,
+    syms: &mut pl::Osyms,
+    ipra_ptr: *mut u64,
+    ipra_len: usize,
+    piece: u32,
+    my_scc: u32,
+) bool {
     if text.len() != 0 && !supported(os, isa) {
         err.push_str("module-level assembly");
         return false;
@@ -209,15 +247,20 @@ pub(package) fn object_with(
         let mut gx = xgen::Gen::new(p, &mut o, win);
         gx.use_osyms(replace(syms, pl::Osyms::new()));
         let mut g = Backend { a: null, x: &mut gx, x64: true };
-        if !emit_items(p, &o, &mut g, funcs, datas, isa, fmt, &mut all, err) {
+        if !emit_items(p, &o, &mut g, funcs, datas, isa, fmt, &mut all, err, null, 0, NONE) {
             return false;
         }
         *syms = gx.take_osyms();
     } else {
         let mut ga = gen::Gen::new(p, &mut o, apple, !apple);
         ga.use_osyms(replace(syms, pl::Osyms::new()));
+        if ipra_ptr != null {
+            let ow = ast::pick(p.ipra_owner.len() != 0, p.ipra_owner.as_ptr(), null);
+            let sc = ast::pick(p.ipra_scc.len() != 0, p.ipra_scc.as_ptr(), null);
+            ga.set_ipra(ipra_ptr, ipra_len, ow, sc, p.ipra_scc.len(), piece, my_scc);
+        }
         let mut g = Backend { a: &mut ga, x: null, x64: false };
-        if !emit_items(p, &o, &mut g, funcs, datas, isa, fmt, &mut all, err) {
+        if !emit_items(p, &o, &mut g, funcs, datas, isa, fmt, &mut all, err, ipra_ptr, ipra_len, piece) {
             return false;
         }
         *syms = ga.take_osyms();
@@ -261,6 +304,81 @@ pub(package) fn object_with(
     return true;
 }
 
+// Deterministic bottom-up postorder of `funcs` over intra-object direct `O_CALL` edges (callees before callers).
+fn ipra_order(p: &Package, funcs: []u32) Vector<u32> {
+    let nf = funcs.len();
+    let mut order = Vector::<u32>::with_capacity(nf);
+    if nf <= 1 {
+        for i in 0..nf {
+            order.push(i as u32);
+        }
+        return order;
+    }
+    let mut at = Map::<u32, u32>::new();
+    for i in 0..nf {
+        at.insert(funcs[i], i as u32);
+    }
+    let mut adj_at = Vector::<u32>::with_capacity(nf + 1);
+    let mut adj = Vector::<u32>::new();
+    for i in 0..nf {
+        adj_at.push(adj.len() as u32);
+        let d = p.syms[funcs[i] as usize].def;
+        if d == NONE {
+            continue;
+        }
+        let b = &p.bodies[d as usize];
+        for k in 0..b.insts.len() {
+            let t = b.insts[k];
+            if t.op != O_CALL {
+                continue;
+            }
+            let cs = b.syms[t.a as usize];
+            if let Some(j) = at.get(&cs) {
+                if *j != i as u32 {
+                    adj.push(*j);
+                }
+            }
+        }
+    }
+    adj_at.push(adj.len() as u32);
+    // Iterative DFS postorder: state 0=unvisited, 1=visiting, 2=done.
+    let mut st = Vector::<u8>::with_capacity(nf);
+    st.resize_default(nf);
+    let mut stk_n = Vector::<u32>::new();
+    let mut stk_e = Vector::<u32>::new();
+    for root in 0..nf {
+        if st[root] != 0 {
+            continue;
+        }
+        st.set(root, 1);
+        stk_n.push(root as u32);
+        stk_e.push(adj_at[root]);
+        for _ in 0..nf + adj.len() + 1 {
+            let sl = stk_n.len();
+            if sl == 0 {
+                break;
+            }
+            let u = stk_n[sl - 1] as usize;
+            let ei = stk_e[sl - 1];
+            if ei < adj_at[u + 1] {
+                stk_e.set(sl - 1, ei + 1);
+                let v = adj[ei as usize] as usize;
+                if st[v] == 0 {
+                    st.set(v, 1);
+                    stk_n.push(v as u32);
+                    stk_e.push(adj_at[v]);
+                }
+            } else {
+                let _ = stk_n.pop();
+                let _ = stk_e.pop();
+                st.set(u, 2);
+                order.push(u as u32);
+            }
+        }
+    }
+    return order;
+}
+
 // Emit the object's functions, tick thunks, data, and local copies through `g`.
 fn emit_items(
     p: &Package,
@@ -272,23 +390,41 @@ fn emit_items(
     fmt: u8,
     all: &mut String,
     err: &mut String,
+    ipra_ptr: *mut u64,
+    ipra_len: usize,
+    piece: u32,
 ) bool {
     // The object that defines `__sc_preempt_check` makes the tick thunks (`place::tick_calls`).
     let (pre, _) = pl::tick_syms(p);
     let mut ticks = false;
-    for i in 0..funcs.len() {
-        ticks = ticks || funcs[i] == pre;
-        let op = ctx_op(p, funcs[i]);
+    let use_ord = !g.x64 && ipra_ptr != null && funcs.len() > 1;
+    let ord = if use_ord {
+        ipra_order(p, funcs)
+    } else {
+        Vector::<u32>::new()
+    };
+    for ii in 0..funcs.len() {
+        let idx = if use_ord {
+            ord[ii] as usize
+        } else {
+            ii
+        };
+        let fs = funcs[idx];
+        ticks = ticks || fs == pre;
+        let op = ctx_op(p, fs);
         if op != NONE16 {
             if all.len() != 0 && !all.as_str().ends_with("\n") {
                 all.push_byte(b'\n');
             }
-            ctxs::text(op, isa, fmt, p.spell(p.syms[funcs[i] as usize].name), all);
+            ctxs::text(op, isa, fmt, p.spell(p.syms[fs as usize].name), all);
             continue;
         }
-        if !g.func(funcs[i], false) {
-            err.format_into("{}: {}", p.spell(p.syms[funcs[i] as usize].name), g.why());
+        if !g.func(fs, false) {
+            err.format_into("{}: {}", p.spell(p.syms[fs as usize].name), g.why());
             return false;
+        }
+        if !g.x64 && ipra_ptr != null && fs as usize < ipra_len && (piece == NONE || p.syms[fs as usize].pkg_internal) {
+            unsafe ipra_ptr[fs as usize] = g.last_clob();
         }
     }
     if ticks {
@@ -370,6 +506,13 @@ extend Backend {
             return unsafe (*self.x).cr.err.as_str();
         }
         return unsafe (*self.a).cr.err.as_str();
+    }
+
+    const fn last_clob(self: &Self) u64 {
+        if self.x64 {
+            return ~0u64;
+        }
+        return unsafe (*self.a).last_clob();
     }
 }
 

@@ -61,7 +61,7 @@ const KEYS: [Key; 32] = [
     Key { sec: "profile.", name: "strip", doc: "strip the linked binary (bool)" },
     Key { sec: "profile.", name: "debug", doc: "emit debug information (bool)" },
     Key { sec: "profile.", name: "lockdep", doc: "check the lock order of every mutex at run time (bool)" },
-    Key { sec: "profile.", name: "overflow-checks", doc: "trap signed overflow (bool; default: opt-level < 2)" },
+    Key { sec: "profile.", name: "overflow-checks", doc: "trap integer overflow (bool; default: true)" },
     Key { sec: "profile.", name: "target-features", doc: "CPU features for this profile; replaces the build's list" },
     Key { sec: "command.", name: "run", doc: "the command line to run, as an array of strings" },
     Key { sec: "command.", name: "needs-build", doc: "build the project first (bool)" },
