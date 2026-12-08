@@ -1829,7 +1829,7 @@ fn a64_mir_ands_tbz_and_tst_mask_cbz_peepholes() {
     assert_eq(out.len(), 6);
     assert_eq(out[1] & 0xFF00001F, 0x34000001); // cbz w1
 
-    // 9. `cset w1, eq; tst w1, #0xff; b.ne +12; ...` -> `cbnz w1`.
+    // 9. `cset w1, eq; tst w1, #0xff; b.ne +12; ...` -> `cset w1, eq; b.eq +12` (reuses flags directly).
     let c9: [u32; 7] = [
         a64::cset(false, 1, a64::EQ),
         a64::logic_imm(false, 3, a64::ZR, 1, imm_ff_32),
@@ -1843,7 +1843,24 @@ fn a64_mir_ands_tbz_and_tst_mask_cbz_peepholes() {
     remap.resize_default(8);
     assert(a64mir::optimize(&mut buf, c9[0..7], f9[0..7], &mut out, &mut remap), "cset + tst 0xff fused");
     assert_eq(out.len(), 6);
-    assert_eq(out[1] & 0xFF00001F, 0x35000001); // cbnz w1
+    assert_eq(out[1] & 0xFF00001F, 0x54000000 | a64::EQ); // b.eq
+
+    // 9b. `cset w1, eq; adds w0, w2, #1; tst w1, #0xff; b.ne +12; ...` -> `cbnz w1` (live flag clobber).
+    let c9b: [u32; 8] = [
+        a64::cset(false, 1, a64::EQ),
+        a64::addsub_imm(false, 0, true, 0, 2, 1, false),
+        a64::logic_imm(false, 3, a64::ZR, 1, imm_ff_32),
+        a64::bcond(a64::NE, 12),
+        a64::add_imm(false, 0, 0, 1),
+        a64::RET,
+        a64::add_imm(false, 0, 0, 2),
+        a64::RET,
+    ];
+    let f9b: [u8; 8] = [0, 0, 0, 2, 0, 2, 1, 2];
+    remap.resize_default(9);
+    assert(a64mir::optimize(&mut buf, c9b[0..8], f9b[0..8], &mut out, &mut remap), "cset + adds + tst 0xff -> cbnz");
+    assert_eq(out.len(), 7);
+    assert_eq(out[2] & 0xFF00001F, 0x35000001); // cbnz w1
 
     // 10. `movz w1, #0x42; tst w1, #0xff; b.eq +12; ...` -> `cbz w1`.
     let c10: [u32; 7] = [
@@ -1889,4 +1906,303 @@ fn a64_mir_ands_tbz_and_tst_mask_cbz_peepholes() {
     let f12: [u8; 8] = [0, 0, 0, 2, 0, 2, 1, 2];
     remap.resize_default(9);
     assert(!a64mir::optimize(&mut buf, c12[0..8], f12[0..8], &mut out, &mut remap), "clobbered zbits keeps tst");
+}
+
+// A loop-header counter decremented in a pre-body tick check (`p_tick -> v_next -> p_tick2 -> p_tick`)
+// places the body parameter before the header parameter and single-block step so all three coalesce
+// into one register even when the body's hotter values take the lowest scratch register.
+@test
+fn greedy_tick_step_forward_edge_coalesces_with_body_param() {
+    let mut err = String::new();
+    let p = lparse::parse(
+        M"(lir ptr 8
+sym @tick fn global
+sym @f fn global
+fn @f
+  sig (i64, i64) -> i64
+b0(v0: i64, v1: i64):
+  v2 = iconst.i32 2048
+  v3 = iconst.i64 0
+  jmp b1(v2, v3)
+b1(v4: i32, v5: i64):
+  v6 = icmp.ult v5, v0
+  br v6, b2, b5
+b2:
+  v7 = iconst.i32 1
+  v8 = sub.i32 v4, v7
+  v9 = iconst.i32 0
+  v10 = icmp.eq v8, v9
+  br v10, b3, b4(v8) odds 1
+b3: cold
+  v11 = call.i32 @tick() : () -> i32
+  jmp b4(v11)
+b4(v12: i32):
+  v13 = add.i64 v5, v1
+  v14 = add.i64 v13, v13
+  v15 = add.i64 v14, v13
+  v16 = add.i64 v15, v13
+  v17 = iconst.i64 1
+  v18 = add.i64 v5, v17
+  v19 = icmp.ne v16, v0
+  br v19, b1(v12, v18), b5
+b5:
+  ret v5
+)",
+        &mut err,
+    ).unwrap();
+    let b = &p.bodies[0];
+    let mut live = lv::Live::new();
+    live.greedy = true;
+    live.three = true;
+    live.run(b);
+    let ni = b.insts.len();
+    // `v4` = ni + 2 (header tick), `v8` = inst 6 (`sub.i32`), `v12` = ni + 4 (body tick), `v13` = inst 12 (hot body val).
+    assert(b.insts[6].op == O_SUB && b.insts[12].op == O_ADD, "tick sub and body value");
+    let mut want = Vector::<u8>::new();
+    want.resize_default(live.end.len());
+    want[ni + 2] = lv::WANT_CALLEE | lv::WANT_SCRATCH;
+    want[ni + 3] = lv::WANT_CALLEE | lv::WANT_SCRATCH;
+    want[ni + 4] = lv::WANT_CALLEE | lv::WANT_SCRATCH;
+    want[6] = lv::WANT_CALLEE | lv::WANT_SCRATCH;
+    want[12] = lv::WANT_SCRATCH;
+    want[17] = lv::WANT_CALLEE | lv::WANT_SCRATCH;
+    plan(&mut live, b, &want, 0, 0xF << 9, 0);
+    let r_body = reg_in(&live, ni + 4, 4);
+    assert(r_body != lv::REG_NONE, "body tick gets register");
+    assert_eq(reg_in(&live, ni + 2, 1), r_body);
+    assert_eq(reg_in(&live, 6, 2), r_body);
+}
+
+// A 4-node loop tick chain (`p_tick -> v_next -> p_tick2 [crosses call] -> p_tick3 [latch] -> p_tick`)
+// coalesces all four into the same callee-saved register with zero per-iteration copies, even when
+// `p_tick` is also live on the loop exit edge.
+@test
+fn greedy_tick_chain_across_call_and_latch_coalesces() {
+    let mut err = String::new();
+    let p = lparse::parse(
+        M"(lir ptr 8
+sym @tick fn global
+sym @g fn global
+sym @f fn global
+fn @f
+  sig (i64, i64) -> i32
+b0(v0: i64, v1: i64):
+  v2 = iconst.i32 2048
+  v3 = iconst.i64 0
+  jmp b1(v2, v3)
+b1(v4: i32, v5: i64):
+  v6 = icmp.ult v5, v0
+  br v6, b2, b6(v4)
+b2:
+  v7 = iconst.i32 1
+  v8 = sub.i32 v4, v7
+  v9 = iconst.i32 0
+  v10 = icmp.eq v8, v9
+  br v10, b3, b4(v8) odds 1
+b3: cold
+  v11 = call.i32 @tick() : () -> i32
+  jmp b4(v11)
+b4(v12: i32):
+  v13 = call.i64 @g(v5) : (i64) -> i64
+  v14 = icmp.ne v13, v1
+  br v14, b5(v12), b6(v12)
+b5(v15: i32):
+  v16 = iconst.i64 1
+  v17 = add.i64 v5, v16
+  jmp b1(v15, v17)
+b6(v18: i32):
+  ret v18
+)",
+        &mut err,
+    ).unwrap();
+    let b = &p.bodies[0];
+    let mut live = lv::Live::new();
+    live.greedy = true;
+    live.three = true;
+    live.run(b);
+    let np = live.order.len();
+    let ni = b.insts.len();
+    // `v4` = ni + 2 (header tick), `v8` = inst 6 (sub), `v12` = ni + 4 (body tick), `v13` = inst 12 (call),
+    // `v15` = ni + 5 (latch tick).
+    assert(b.insts[6].op == O_SUB && b.insts[12].op == O_CALL, "tick sub and body call");
+    fill(&mut live.cfirst, np, NONE);
+    fill(&mut live.clast, np, NONE);
+    live.cfirst[live.pos[4] as usize] = 12;
+    live.clast[live.pos[4] as usize] = 12;
+    let mut want = Vector::<u8>::new();
+    want.resize_default(live.end.len());
+    want[ni + 2] = lv::WANT_CALLEE | lv::WANT_SCRATCH;
+    want[ni + 3] = lv::WANT_CALLEE | lv::WANT_SCRATCH;
+    want[ni + 4] = lv::WANT_CALLEE | lv::WANT_SCRATCH;
+    want[ni + 5] = lv::WANT_CALLEE | lv::WANT_SCRATCH;
+    want[6] = lv::WANT_CALLEE | lv::WANT_SCRATCH;
+    want[16] = lv::WANT_CALLEE | lv::WANT_SCRATCH;
+    plan(&mut live, b, &want, 3 << 19, 3 << 9, 0);
+    let r = reg_in(&live, ni + 4, 4);
+    assert(r == 19 || r == 20, "body tick crosses call so takes CSR");
+    assert_eq(reg_in(&live, ni + 5, 5), r);
+    assert_eq(reg_in(&live, ni + 2, 1), r);
+    assert_eq(reg_in(&live, 6, 2), r);
+}
+
+// A multi-instruction loop-invariant `WANT_REMAT` constant keeps a partial register segment in its
+// outer loop even when a nested inner loop fills all registers (`all == 0`, `any != 0`), with
+// `seg_mem == true` so outside the segment it rematerializes without a stack slot.
+@test
+fn greedy_remat_const_gets_partial_loop_segment_when_inner_blocks_all() {
+    let mut err = String::new();
+    let p = lparse::parse(
+        M"(lir ptr 8
+sym @f fn global
+fn @f
+  sig (i64, i64) -> i64
+b0(v0: i64, v1: i64):
+  v2 = iconst.i64 1311768467463790320
+  v3 = iconst.i64 0
+  jmp b1(v3)
+b1(v4: i64):
+  v5 = lshr.i64 v2, v4
+  v6 = iconst.i64 1
+  v7 = and.i64 v5, v6
+  v8 = icmp.ne v7, v3
+  br v8, b2, b4
+b2:
+  jmp b3(v3)
+b3(v9: i64):
+  v10 = add.i64 v9, v6
+  v11 = icmp.ult v10, v1
+  br v11, b3(v10), b4
+b4:
+  v12 = add.i64 v4, v6
+  v13 = icmp.ult v12, v0
+  br v13, b1(v12), b5
+b5:
+  ret v12
+)",
+        &mut err,
+    ).unwrap();
+    let b = &p.bodies[0];
+    let mut live = lv::Live::new();
+    live.greedy = true;
+    live.three = true;
+    live.run(b);
+    let np = live.order.len();
+    let ni = b.insts.len();
+    // `v2` = inst 0 (64-bit loop-invariant constant), `v4` = ni + 2 (outer param), `v9` = ni + 3 (inner param),
+    // `v10` = inst 9 (inner step). Inner loop `b3` fills the only CSR (`v4` in `x19`) and only scratch reg
+    // (`v9`/`v10` in `x9`), so `all == 0` for `v2` while `x9` is free across `b0`, `b1`, `b4`.
+    assert(b.insts[0].op == O_ICONST && b.insts[9].op == O_ADD, "wide constant and inner step");
+    fill(&mut live.scap, np, 2);
+    live.scap[live.pos[3] as usize] = 1;
+    let mut want = Vector::<u8>::new();
+    want.resize_default(live.end.len());
+    want[0] = lv::WANT_CALLEE | lv::WANT_SCRATCH | lv::WANT_REMAT;
+    want[ni + 2] = lv::WANT_CALLEE;
+    want[ni + 3] = lv::WANT_SCRATCH;
+    want[9] = lv::WANT_SCRATCH;
+    want[12] = lv::WANT_CALLEE;
+    plan(&mut live, b, &want, 1 << 19, 1 << 9, 0);
+    assert_eq(reg_in(&live, 0, 1), 9);
+    assert_eq(reg_in(&live, 0, 3), lv::REG_NONE);
+    assert(live.seg_mem[0], "partial remat segment marks seg_mem");
+    assert_eq(reg_in(&live, ni + 3, 3), 9);
+}
+
+// Under tight register pressure where a hotter non-remat loop value needs the only register, a
+// `WANT_REMAT` constant falls back cleanly to rematerialization instead of evicting the real value.
+@test
+fn greedy_remat_const_falls_back_under_pressure() {
+    let mut err = String::new();
+    let p = lparse::parse(
+        M"(lir ptr 8
+sym @f fn global
+fn @f
+  sig (i64, i64) -> i64
+b0(v0: i64, v1: i64):
+  v2 = iconst.i64 1311768467463790320
+  v3 = add.i64 v0, v1
+  v4 = iconst.i64 0
+  jmp b1(v4)
+b1(v5: i64):
+  v6 = add.i64 v5, v3
+  v7 = add.i64 v6, v3
+  v8 = add.i64 v7, v3
+  v9 = lshr.i64 v2, v8
+  v10 = iconst.i64 1
+  v11 = add.i64 v5, v10
+  v12 = icmp.ult v11, v9
+  br v12, b1(v11), b2
+b2:
+  ret v3
+)",
+        &mut err,
+    ).unwrap();
+    let b = &p.bodies[0];
+    let mut live = lv::Live::new();
+    live.greedy = true;
+    live.three = true;
+    live.run(b);
+    // `v2` = inst 0 (remat const), `v3` = inst 1 (hot non-remat value read 3x in loop). Only 1 register `x9`.
+    assert(b.insts[0].op == O_ICONST && b.insts[1].op == O_ADD, "const and hot value");
+    let mut want = Vector::<u8>::new();
+    want.resize_default(live.end.len());
+    want[0] = lv::WANT_SCRATCH | lv::WANT_REMAT;
+    want[1] = lv::WANT_SCRATCH;
+    plan(&mut live, b, &want, 0, 1 << 9, 0);
+    assert_eq(reg_in(&live, 1, 1), 9);
+    assert_eq(reg_in(&live, 0, 1), lv::REG_NONE);
+}
+
+// In a shrink-wrapped body (`after` false in `b0`, true in loop `b1`), a `WANT_REMAT` constant
+// defined in `b0` gets a framed callee-saved segment inside `after` when `all == 0`, stays out of
+// `b0`, and never triggers `homeless`.
+@test
+fn shrink_wrap_remat_const_not_homeless_and_framed() {
+    let mut err = String::new();
+    let p = lparse::parse(
+        M"(lir ptr 8
+sym @f fn global
+fn @f
+  sig (i64) -> i64
+b0(v0: i64):
+  v1 = iconst.i64 1311768467463790320
+  v2 = iconst.i64 0
+  v3 = icmp.eq v0, v2
+  br v3, b2, b1(v2)
+b1(v4: i64):
+  v5 = lshr.i64 v1, v4
+  v6 = iconst.i64 1
+  v7 = add.i64 v4, v6
+  v8 = icmp.ult v7, v0
+  br v8, b1(v7), b3(v5)
+b2:
+  ret v2
+b3(v9: i64):
+  ret v9
+)",
+        &mut err,
+    ).unwrap();
+    let b = &p.bodies[0];
+    let mut live = lv::Live::new();
+    live.greedy = true;
+    live.three = true;
+    let mut framed = Vector::<bool>::new();
+    framed.resize_default(b.blocks.len());
+    framed[1] = true;
+    framed[3] = true;
+    live.run(b);
+    live.set_after(b, &framed);
+    live.run(b);
+    // `v1` = inst 0 (`O_ICONST` in unframed `b0`, used in framed loop `b1`). Only CSR `x19` exists (`all == 0`,
+    // `any == 1 << 19` in `b1` alone).
+    assert(b.insts[0].op == O_ICONST, "wide constant in b0");
+    let mut want = Vector::<u8>::new();
+    want.resize_default(live.end.len());
+    want[0] = lv::WANT_CALLEE | lv::WANT_SCRATCH | lv::WANT_REMAT;
+    plan(&mut live, b, &want, 1 << 19, 0, 0);
+    assert(!live.homeless(&want), "remat constant is never homeless");
+    assert_eq(reg_in(&live, 0, 0), lv::REG_NONE);
+    assert_eq(reg_in(&live, 0, 1), 19);
+    let s = live.seg_of(0, live.pos[1]);
+    assert(s != NONE && live.seg_framed(s), "callee-saved segment stays strictly inside after");
 }

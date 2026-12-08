@@ -989,19 +989,20 @@ extend Inliner {
                 // multi-thousand-instruction pipeline stages into giant quadratic callers), or at `-O2`/`-O3`
                 // on any warm non-slow call site (net neutral on code size because the callee disappears),
                 // or on a warm loop call site with a higher ceiling.
-                let sole_loop = self.in_loop[k] && bu.all >= SPEED.all && !c_small && e.insts.len() as u32 <= ast::pick(
+                let sole_n = e.insts.len() as u32;
+                let sole_loop = self.in_loop[k] && bu.all >= SPEED.all && (!c_small || ci_sole) && (sole_n <= ast::pick(
                     bu.all >= FAST.all,
                     800u32,
                     600u32,
-                ) && size + e.insts.len() as u32 <= 3000;
-                let sole_gen = (!c_small || c_fwd || ci_sole) && e.insts.len() as u32 <= bu.all && size + e.insts.len() as u32 <= 1800;
-                let sole_slot = e.insts.len() as u32 <= bu.all * 2 && size + e.insts.len() as u32 <= 2500 && slot_params(
+                ) && size + sole_n <= 3000 || sole_n <= ast::pick(bu.all >= FAST.all, 400u32, 300u32) && size + sole_n <= 6000);
+                let sole_gen = (!c_small || c_fwd || ci_sole) && sole_n <= bu.all && size + sole_n <= 2800;
+                let sole_slot = sole_n <= bu.all * 2 && size + sole_n <= 3000 && slot_params(
                     e,
                     c,
                     t,
                     &mut self.der,
                     &mut self.us,
-                ) != 0 && (!c_small || c_fwd || ci_sole || e.insts.len() as u32 <= bu.all);
+                ) != 0 && (!c_small || c_fwd || ci_sole || sole_n <= bu.all);
                 let pgo_have = c.counts.len() == c.blocks.len() && c.counts.len() != 0 && c.counts[0] != 0;
                 let pgo_cnt = if pgo_have {
                     c.counts[k]

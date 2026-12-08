@@ -234,6 +234,7 @@ pub(package) struct LoopOpt {
     xdone: Vector<(u32, u32, u32, u32, u32)>,
     xb: Vector<u32>,
     xof: Vector<u32>, // per block before the transforms, the `xdone` entry whose `xb` holds it (NONE: none)
+    xchain: Vector<u32>, // per `xdone` entry, the enclosing `xdone` entry it shadowed in `xof` (NONE: none)
     xloose: Vector<u32>, // the `xdone` entries of the candidates no transform changed
     xseen: Vector<u32>, // per `xdone` entry, the last `close_scan` that took it (`xstamp`)
     xstamp: u32,
@@ -312,6 +313,7 @@ pub(package) struct LoopOpt {
     blen: u32,
     cps: u32,
     cis: u32,
+    ebody: u32,
     // Vectorization (`vplan`): per instruction of the loop's body its kind (VK_*, 0: none); the counter
     // parameter, the bound, whether the test is signed; the reductions' parameters, update
     // instructions and operations; the accesses (instructions); the range pairs to check; the lane
@@ -687,6 +689,7 @@ extend LoopOpt {
     pub(package) fn new() LoopOpt {
         return LoopOpt {
             latch: NONE,
+            ebody: NONE,
             ctr: VNONE,
             grot: NONE,
             gn: VNONE,
@@ -752,7 +755,7 @@ extend LoopOpt {
         dpost: []u32,
         cl: Classes,
     ) bool {
-        let cand = self.candidates(b, inner, lparent, preh, iblk, pblk, dpre, dpost);
+        let cand = self.candidates(b, inner, lparent, preh, iblk, pblk, dpre, dpost, false);
         // The transforms so far, and as of the last loop's.
         let mut nt: u32 = 0;
         let mut seen: u32 = 0;
@@ -766,7 +769,7 @@ extend LoopOpt {
         }
         for c in 0..cand.len() {
             if c != 0 {
-                self.close_step(cand[c - 1], nt != seen, b.blocks.len() as u32, lb_at, lbs, preh);
+                self.close_step(cand[c - 1], nt != seen, b.blocks.len() as u32, lb_at, lbs, preh, true);
                 seen = nt;
                 self.xcur = b.blocks.len() as u32;
             }
@@ -1080,8 +1083,9 @@ extend LoopOpt {
         return nt != 0;
     }
 
-    /// Rotate the innermost loops of `b` whose header holds at most `max` instructions before its branch
-    /// (the tables as `run` takes them). Whether any changed.
+    /// Rotate the single-entry loops of `b` (outer-to-inner, with or without preheaders, single or multiple
+    /// latches) whose header holds at most `max` instructions before its branch (capped at 4 without calls
+    /// for outer or multi-latch loops so code size stays compact). Whether any changed.
     pub(package) fn rotate(
         self: &mut Self,
         b: &mut Body,
@@ -1096,17 +1100,25 @@ extend LoopOpt {
         dpre: []u32,
         dpost: []u32,
     ) bool {
-        let cand = self.candidates(b, inner, lparent, preh, iblk, pblk, dpre, dpost);
+        let nb0 = b.blocks.len();
+        let cand = self.candidates(b, inner, lparent, preh, iblk, pblk, dpre, dpost, true);
+        fill(&mut self.ot_has_inner, nb0, false);
+        for k in 0..nb0 {
+            if lparent[k] != NONE {
+                self.ot_has_inner[lparent[k] as usize] = true;
+            }
+        }
         let mut nt: u32 = 0;
         let mut seen: u32 = 0;
         for c in 0..cand.len() {
             if c != 0 {
-                self.close_step(cand[c - 1], nt != seen, b.blocks.len() as u32, lb_at, lbs, preh);
+                self.close_step(cand[c - 1], nt != seen, b.blocks.len() as u32, lb_at, lbs, preh, false);
                 seen = nt;
                 self.xcur = b.blocks.len() as u32;
             }
             let h = cand[c];
-            if self.shape(b, lb_at, lbs, h) == 0 || self.latch == h {
+            let backs = self.rotate_shape(b, lb_at, lbs, dpre, dpost, h);
+            if backs == 0 {
                 continue;
             }
             let p = preh[h as usize];
@@ -1114,22 +1126,27 @@ extend LoopOpt {
             let mut rot_max = max;
             if pgo_have {
                 let ph = b.counts[h as usize];
-                let pp = b.counts[p as usize];
-                let trip = if ph != 0 {
-                    ph / pp.max(1u64)
-                } else {
-                    0u64
-                };
-                if ph == 0 || pp != 0 && trip <= 1 {
+                if ph == 0 {
                     continue;
                 }
-                if ph >= 64 && trip >= 4 {
-                    rot_max = max + max / 2;
+                if p != NONE {
+                    let pp = b.counts[p as usize];
+                    let trip = ph / pp.max(1u64);
+                    if pp != 0 && trip <= 1 {
+                        continue;
+                    }
+                    if ph >= 64 && trip >= 4 {
+                        rot_max = max + max / 2;
+                    }
                 }
             }
-            let body = self.rotatable(b, h, rot_max);
+            let outer_or_multi = self.ot_has_inner[h as usize] || backs > 1;
+            if outer_or_multi && rot_max > 4 {
+                rot_max = 4;
+            }
+            let (body, single) = self.rotatable(b, h, rot_max, outer_or_multi);
             if body != NONE && self.close(b, h, dpre, dpost) {
-                self.rotate_loop(b, h, body);
+                self.rotate_loop(b, h, body, single);
                 nt += 1;
             }
         }
@@ -1137,7 +1154,8 @@ extend LoopOpt {
     }
 
     // The tables `run` and `rotate` share set for `b` (`owner`, `powner`: `iblk`'s and `pblk`'s, which the
-    // transforms extend); the headers of its innermost loops with a preheader.
+    // transforms extend); when `all_loops` is false, the headers of its innermost loops with a preheader;
+    // when true, all reachable non-entry loop headers in outer-to-inner dominator preorder.
     fn candidates(
         self: &mut Self,
         b: &Body,
@@ -1148,6 +1166,7 @@ extend LoopOpt {
         pblk: []u32,
         dpre: []u32,
         dpost: []u32,
+        all_loops: bool,
     ) Vector<u32> {
         let nb = b.blocks.len();
         self.proxy.truncate(0);
@@ -1158,20 +1177,34 @@ extend LoopOpt {
         self.owner.extend_from_slice(iblk);
         self.powner.truncate(0);
         self.powner.extend_from_slice(pblk);
-        // A header with a loop inside it is not innermost.
-        fill(&mut self.inl, nb, false);
-        for k in 0..nb {
-            if lparent[k] != NONE {
-                self.inl[lparent[k] as usize] = true;
-            }
-        }
         let mut cand = Vector::<u32>::new();
-        for h in 0..nb {
-            if inner[h] == h as u32 && !self.inl[h] && preh[h] != NONE {
-                cand.push(h as u32);
+        if all_loops {
+            fill(&mut self.xord, nb, NONE);
+            for h in 1..nb {
+                if inner[h] == h as u32 && h < dpre.len() && (dpre[h] != 0 || dpost[h] != 0) && dpre[h] as usize < nb {
+                    self.xord[dpre[h] as usize] = h as u32;
+                }
+            }
+            for n in 0..nb {
+                if self.xord[n] != NONE {
+                    cand.push(self.xord[n]);
+                }
+            }
+        } else {
+            // A header with a loop inside it is not innermost.
+            fill(&mut self.inl, nb, false);
+            for k in 0..nb {
+                if lparent[k] != NONE {
+                    self.inl[lparent[k] as usize] = true;
+                }
+            }
+            for h in 0..nb {
+                if inner[h] == h as u32 && !self.inl[h] && preh[h] != NONE {
+                    cand.push(h as u32);
+                }
             }
         }
-        self.close_index(b, inner, &cand, dpre, dpost);
+        self.close_index(b, inner, lparent, &cand, dpre, dpost, all_loops);
         // No block marked: `shape` clears only what it and the transforms mark.
         fill(&mut self.inl, nb, false);
         self.inl_at.truncate(0);
@@ -1181,12 +1214,22 @@ extend LoopOpt {
 
     // `xs_at` and `xs` for the candidate loops `cand` of `b` (`inner`: per block its innermost loop's
     // header): one walk of the body, so `close_plan` reads only the blocks that read a loop's values.
-    fn close_index(self: &mut Self, b: &Body, inner: []u32, cand: []u32, dpre: []u32, dpost: []u32) {
+    fn close_index(
+        self: &mut Self,
+        b: &Body,
+        inner: []u32,
+        lparent: []u32,
+        cand: []u32,
+        dpre: []u32,
+        dpost: []u32,
+        all_loops: bool,
+    ) {
         let nb = b.blocks.len();
         self.xnb = nb as u32;
         self.xdone.truncate(0);
         self.xb.truncate(0);
         fill(&mut self.xof, nb, NONE);
+        self.xchain.truncate(0);
         self.xloose.truncate(0);
         self.xseen.truncate(0);
         self.xcur = nb as u32;
@@ -1252,13 +1295,30 @@ extend LoopOpt {
                     } else {
                         self.owner[(v & ~VFLAG) as usize]
                     };
-                    let l = inner[o as usize];
-                    if l == NONE || !self.inl[l as usize] || inner[k] == l || self.tgt_of[l as usize] == k as u32 {
-                        continue;
+                    let mut l = inner[o as usize];
+                    // Each step climbs to the enclosing natural loop (acyclic tree).
+                    while l != NONE {
+                        if self.inl[l as usize] {
+                            let mut in_l = inner[k] == l;
+                            if !in_l && all_loops {
+                                let mut m = inner[k];
+                                while m != NONE && m != l {
+                                    m = lparent[m as usize];
+                                }
+                                in_l = m == l;
+                            }
+                            if in_l || self.tgt_of[l as usize] == k as u32 {
+                                break;
+                            }
+                            self.tgt_of[l as usize] = k as u32;
+                            self.xs_at[l as usize + 1] += 1;
+                            pairs.push((l, k as u32));
+                        }
+                        if !all_loops {
+                            break;
+                        }
+                        l = lparent[l as usize];
                     }
-                    self.tgt_of[l as usize] = k as u32;
-                    self.xs_at[l as usize + 1] += 1;
-                    pairs.push((l, k as u32));
                 }
             }
             b.succ_edges(term(b, k as u32), &mut self.edges);
@@ -1299,20 +1359,33 @@ extend LoopOpt {
 
     // The candidate with header `h` is done (`changed`: a transform changed it; `nb` blocks now): what it
     // changed joins `xdone`, for `close_plan`.
-    fn close_step(self: &mut Self, h: u32, changed: bool, nb: u32, lb_at: []u64, lbs: []u32, preh: []u32) {
+    fn close_step(
+        self: &mut Self,
+        h: u32,
+        changed: bool,
+        nb: u32,
+        lb_at: []u64,
+        lbs: []u32,
+        preh: []u32,
+        touch_preh: bool,
+    ) {
         if !changed && nb == self.xcur {
             return;
         }
         let x = h as usize;
         let b0 = self.xb.len() as u32;
         let e = self.xdone.len() as u32;
+        let mut parent = NONE;
         if changed {
-            // Its blocks and its preheader: the blocks before it a transform writes.
+            // Its blocks (and its preheader when the transform may edit it).
             let r = lb_at[x];
+            if !touch_preh {
+                parent = self.xof[x];
+            }
             for q in (r >> 32) as u32..r as u32 {
                 self.xb.push(lbs[q as usize]);
             }
-            if preh[x] != NONE {
+            if touch_preh && preh[x] != NONE {
                 self.xb.push(preh[x]);
             }
             for j in b0..self.xb.len() as u32 {
@@ -1322,6 +1395,7 @@ extend LoopOpt {
             self.xloose.push(e);
         }
         self.xdone.push((h, b0, self.xb.len() as u32, self.xcur, nb));
+        self.xchain.push(parent);
         self.xseen.push(0);
     }
 
@@ -1338,14 +1412,27 @@ extend LoopOpt {
         self.xscan.truncate(0);
         self.xstamp += 1;
         let (hpre, hpost) = (dpre[h as usize], dpost[h as usize]);
+        // An enclosing loop that already rotated may have moved reads of `h`'s values onto exit edges inside
+        // itself (blocks absent from `xs[h]`), so scan its blocks and created blocks too.
+        let mut enc = self.xof[h as usize];
+        // Each step moves to a strictly smaller `xdone` index (`xchain[enc] < enc`).
+        while enc != NONE && self.xseen[enc as usize] != self.xstamp {
+            self.xseen[enc as usize] = self.xstamp;
+            self.close_took(enc);
+            enc = self.xchain[enc as usize];
+        }
         let r1 = self.xs_at[h as usize + 1];
         for q in self.xs_at[h as usize]..r1 {
             let k = self.xs[q as usize];
             self.xscan.push(k);
-            let e = self.xof[k as usize];
-            if e != NONE && self.xseen[e as usize] != self.xstamp && self.close_under(e, hpre, hpost, dpre, dpost) {
+            let mut e = self.xof[k as usize];
+            // Each step moves to a strictly smaller `xdone` index (`xchain[e] < e`).
+            while e != NONE && self.xseen[e as usize] != self.xstamp {
                 self.xseen[e as usize] = self.xstamp;
-                self.close_took(e);
+                if self.close_under(e, hpre, hpost, dpre, dpost) {
+                    self.close_took(e);
+                }
+                e = self.xchain[e as usize];
             }
         }
         for q in 0..self.xloose.len() {
@@ -12825,26 +12912,33 @@ extend LoopOpt {
 
     // ---- Rotation ----
 
-    // The block loop `h` (its blocks in `lblocks`, latch `latch`) runs its body from, when the loop
-    // rotates: the header holds at most `max` instructions and ends in a branch whose one side enters
-    // that block, which the header alone enters, and whose other side leaves the loop. NONE when not.
-    fn rotatable(self: &mut Self, b: &Body, h: u32, max: u32) u32 {
+    // The block loop `h` (its blocks in `lblocks`) runs its body from, and whether the header's edge is
+    // the only edge into that block, when the loop rotates: the header holds at most `max` duplicable
+    // instructions and ends in a branch whose one side enters that block and whose other side leaves the
+    // loop. (NONE, false) when not.
+    fn rotatable(self: &mut Self, b: &Body, h: u32, max: u32, no_call: bool) (u32, bool) {
         let hb = b.blocks[h as usize];
         let t = term(b, h);
         if t.op != O_BR || hb.len - 1 > max {
-            return NONE;
+            return (NONE, false);
+        }
+        for i in hb.start..hb.start + hb.len - 1 {
+            let op = b.insts[i as usize].op;
+            if op == O_ASM || op == O_VASTART || op == O_VAEND || op == O_VAARG || no_call && (op == O_CALL || op == O_CALLIND || op == O_SYS) {
+                return (NONE, false);
+            }
         }
         let x = b.edge_target(t.b);
         let y = b.edge_target(t.c);
         if self.inl[x as usize] == self.inl[y as usize] {
-            return NONE;
+            return (NONE, false);
         }
         let body = ast::pick(self.inl[x as usize], x, y);
         if body == h {
-            return NONE;
+            return (NONE, false);
         }
-        // The header's edge is the only one into the body: of the blocks that may have one (`close_preds`),
-        // of every block for a body after the index.
+        // Whether the header's edge is the only one into the body: of the blocks that may have one
+        // (`close_preds`), of every block for a body after the index.
         let mut n: u32 = 0;
         if body < self.xnb {
             self.close_preds(body, b.blocks.len());
@@ -12858,7 +12952,7 @@ extend LoopOpt {
                     n += (b.edge_target(self.edges[e]) == body) as u32;
                 }
             }
-            return ast::pick(n == 1, body, NONE);
+            return (body, n == 1);
         }
         for k in 0..b.blocks.len() {
             b.succ_edges(term(b, k as u32), &mut self.edges);
@@ -12866,13 +12960,15 @@ extend LoopOpt {
                 n += (b.edge_target(self.edges[e]) == body) as u32;
             }
         }
-        return ast::pick(n == 1, body, NONE);
+        return (body, n == 1);
     }
 
-    // Rotate loop `h` (closed: its values leave through edges) whose body starts at block `body`: the
-    // body takes the header's values it uses as new parameters, the header passes them, and a copy of the
-    // header that passes its own copies of them takes the latch's back edge.
-    fn rotate_loop(self: &mut Self, b: &mut Body, h: u32, body: u32) {
+    // Rotate loop `h` (closed: its values leave through edges) whose body starts at block `body` (`single`:
+    // whether `h -> body` is the only edge into `body`): the body (or a 1-jump entry block before `body`
+    // when `!single` and the body uses header values) takes the header's values it uses as new parameters,
+    // the header passes them, and a copy of the header that passes its own copies of them takes every back
+    // edge of the loop.
+    fn rotate_loop(self: &mut Self, b: &mut Body, h: u32, body: u32, single: bool) {
         let hb = b.blocks[h as usize];
         // The header's values the other loop blocks use, in first-use order.
         self.hvals.truncate(0);
@@ -12896,35 +12992,80 @@ extend LoopOpt {
                 }
             }
         }
-        // The body's parameters: its own, then the header's values.
-        let bb = b.blocks[body as usize];
-        self.bold = bb.param_start;
-        self.blen = bb.param_len;
-        self.bnew = b.params.len() as u32;
-        for q in 0..bb.param_len as u32 {
-            let pt = b.params[(bb.param_start + q) as usize];
-            b.params.push(pt);
-        }
-        for j in 0..self.hvals.len() {
-            let ty = b.type_of(self.hvals[j]);
-            b.params.push(ty);
-        }
-        let nbp = self.blen + self.hvals.len() as u32;
-        b.blocks.index_mut(body as usize).param_start = self.bnew;
-        b.blocks.index_mut(body as usize).param_len = nbp as u16;
-        for _ in 0..nbp {
-            self.powner.push(body);
-        }
-        // The other loop blocks read them.
-        for j in 0..self.lblocks.len() {
-            let k = self.lblocks[j];
-            if k == h {
-                continue;
+        self.ebody = body;
+        if self.hvals.len() != 0 {
+            let bb = b.blocks[body as usize];
+            if single {
+                // The body's parameters: its own, then the header's values.
+                self.bold = bb.param_start;
+                self.blen = bb.param_len;
+                self.bnew = b.params.len() as u32;
+                for q in 0..bb.param_len as u32 {
+                    let pt = b.params[(bb.param_start + q) as usize];
+                    b.params.push(pt);
+                }
+                for j in 0..self.hvals.len() {
+                    let ty = b.type_of(self.hvals[j]);
+                    b.params.push(ty);
+                }
+                let nbp = self.blen + self.hvals.len() as u32;
+                b.blocks.index_mut(body as usize).param_start = self.bnew;
+                b.blocks.index_mut(body as usize).param_len = nbp as u16;
+                for _ in 0..nbp {
+                    self.powner.push(body);
+                }
+            } else {
+                // `body` has other predecessors inside the loop (e.g. an inner loop header): insert a
+                // dominating entry block carrying `body`'s original arguments plus `hvals` and jumping
+                // to `body`.
+                let eb = b.blocks.len() as u32;
+                let eps = b.params.len() as u32;
+                for q in 0..bb.param_len as u32 {
+                    let pt = b.params[(bb.param_start + q) as usize];
+                    b.params.push(pt);
+                }
+                for j in 0..self.hvals.len() {
+                    let ty = b.type_of(self.hvals[j]);
+                    b.params.push(ty);
+                }
+                self.args.truncate(0);
+                for q in 0..bb.param_len as u32 {
+                    self.args.push(VPARAM | eps + q);
+                }
+                let e = b.edge(body, &self.args);
+                let eis = b.insts.len() as u32;
+                b.insts.push(Inst { op: O_JMP, ty: T_NONE, aux: 0, a: e, b: 0, c: 0 });
+                let l0 = b.locs[bb.start as usize];
+                b.locs.push(l0);
+                if b.inl.len() != 0 {
+                    let s0 = b.inl[bb.start as usize];
+                    b.inl.push(s0);
+                }
+                let nbp = bb.param_len as u32 + self.hvals.len() as u32;
+                b.blocks.push(Block { start: eis, len: 1, param_start: eps, param_len: nbp as u16, flags: 0 });
+                push_count(b, h);
+                self.owner.push(eb);
+                for _ in 0..nbp {
+                    self.powner.push(eb);
+                }
+                self.inl.push(false);
+                self.proxy.push(self.proxy[h as usize]);
+                self.bold = 0;
+                self.blen = 0;
+                self.bnew = eps + bb.param_len as u32;
+                self.ebody = eb;
             }
-            let bk = b.blocks[k as usize];
-            for i in bk.start..bk.start + bk.len {
-                let t = self.renamed(b, b.insts[i as usize], h);
-                b.insts[i as usize] = t;
+            // The other loop blocks read them.
+            for j in 0..self.lblocks.len() {
+                let k = self.lblocks[j];
+                if k == h {
+                    continue;
+                }
+                let bk = b.blocks[k as usize];
+                for i in bk.start..bk.start + bk.len {
+                    let t = self.renamed(b, b.insts[i as usize], h);
+                    b.insts[i as usize] = t;
+                }
             }
         }
         // The header's copy: its parameters, instructions and branch, the copy's values.
@@ -12957,16 +13098,22 @@ extend LoopOpt {
             self.powner.push(copy);
         }
         self.inl.push(false);
-        self.proxy.push(self.proxy[self.latch as usize]);
+        self.proxy.push(self.proxy[h as usize]);
         // The header passes its own values into the body.
         let ht = b.insts[(hb.start + hb.len - 1) as usize];
         let nt = self.header_copy(b, ht, h, body, false);
         b.insts[(hb.start + hb.len - 1) as usize] = nt;
-        // The latch's back edge enters the copy.
-        b.succ_edges(term(b, self.latch), &mut self.edges);
-        for e in 0..self.edges.len() {
-            if b.edge_target(self.edges[e]) == h {
-                b.pool[self.edges[e] as usize] = copy;
+        // Every back edge of the loop enters the copy.
+        for j in 0..self.lblocks.len() {
+            let k = self.lblocks[j];
+            if k == h {
+                continue;
+            }
+            b.succ_edges(term(b, k), &mut self.edges);
+            for e in 0..self.edges.len() {
+                if b.edge_target(self.edges[e]) == h {
+                    b.pool[self.edges[e] as usize] = copy;
+                }
             }
         }
     }
@@ -13176,7 +13323,60 @@ extend LoopOpt {
                 self.args.push(v);
             }
         }
-        return b.edge(tg, &self.args);
+        return b.edge(ast::pick(tg == body, self.ebody, tg), &self.args);
+    }
+
+    // Back-edge count of single-entry natural loop `h` when it qualifies for rotation, else 0; sets `inl`
+    // and `lblocks` to its blocks (`lbs[lb_at[h] >> 32..lb_at[h] as u32]`) and `latch` to its last latch.
+    fn rotate_shape(self: &mut Self, b: &Body, lb_at: []u64, lbs: []u32, dpre: []u32, dpost: []u32, h: u32) u32 {
+        let nb = b.blocks.len();
+        for q in 0..self.inl_at.len() {
+            let k = self.inl_at[q] as usize;
+            if k < self.inl.len() {
+                self.inl[k] = false;
+            }
+        }
+        for q in 0..self.lblocks.len() {
+            let k = self.lblocks[q] as usize;
+            if k < self.inl.len() {
+                self.inl[k] = false;
+            }
+        }
+        self.inl.truncate(nb);
+        while self.inl.len() < nb {
+            self.inl.push(false);
+        }
+        self.inl_at.truncate(0);
+        self.lblocks.truncate(0);
+        if h as usize >= dpre.len() {
+            return 0;
+        }
+        let (hpre, hpost) = (dpre[h as usize], dpost[h as usize]);
+        let r = lb_at[h as usize];
+        for q in (r >> 32) as u32..r as u32 {
+            let k = lbs[q as usize];
+            if k as usize >= dpre.len() || !(hpre <= dpre[k as usize] && dpost[k as usize] <= hpost) {
+                return 0;
+            }
+            self.inl[k as usize] = true;
+            self.inl_at.push(k);
+            self.lblocks.push(k);
+        }
+        let mut backs: u32 = 0;
+        for j in 0..self.lblocks.len() {
+            let k = self.lblocks[j];
+            b.succ_edges(term(b, k), &mut self.edges);
+            for e in 0..self.edges.len() {
+                if b.edge_target(self.edges[e]) == h {
+                    if k == h {
+                        return 0;
+                    }
+                    self.latch = k;
+                    backs += 1;
+                }
+            }
+        }
+        return backs;
     }
 
     // The instruction count of innermost loop `h` when it qualifies, else 0; sets `inl` and `lblocks` to
@@ -13312,7 +13512,7 @@ extend LoopOpt {
             let mut tq: usize = 0;
             for q in 0..self.tgts.len() {
                 let g = self.tgts[q];
-                if dpre[g as usize] <= dpre[x as usize] && dpost[x as usize] <= dpost[g as usize] {
+                if x as usize < dpre.len() && g as usize < dpre.len() && dpre[g as usize] <= dpre[x as usize] && dpost[x as usize] <= dpost[g as usize] {
                     t = g;
                     tq = q;
                 }
@@ -13384,10 +13584,12 @@ extend LoopOpt {
         for q in self.ps_at[t as usize]..self.ps_at[t as usize + 1] {
             let k = self.ps[q as usize];
             self.xscan.push(k);
-            let e = self.xof[k as usize];
-            if e != NONE && self.xseen[e as usize] != self.xstamp {
+            let mut e = self.xof[k as usize];
+            // Each step moves to a strictly smaller `xdone` index (`xchain[e] < e`).
+            while e != NONE && self.xseen[e as usize] != self.xstamp {
                 self.xseen[e as usize] = self.xstamp;
                 self.close_took(e);
+                e = self.xchain[e as usize];
             }
         }
         for q in 0..self.xloose.len() {

@@ -13170,6 +13170,156 @@ fn nat_piece_key(
     return h.key();
 }
 
+// Static hotness tier of function symbol `s` for deterministic locality ordering (`nat_order_funcs`):
+// 0 = PGO hot, 1 = warm with loop, 2 = warm non-loop, 3 = destructor/drop glue, 4 = cold / cold_abi.
+fn nat_func_tier(pk: &lir_ir::Package, s: u32, edges: &mut Vector<u32>) u8 {
+    let y = pk.syms[s as usize];
+    let nm = pk.spell(y.name);
+    if y.cold || y.rare_callee || nm.ends_with("__grow_for") || nm.ends_with("__rehash_to") {
+        return 4;
+    }
+    if y.hot {
+        return 0;
+    }
+    if nm.ends_with("__free") || nm.ends_with("__free__d") || nm.ends_with("__drop") || nm.ends_with("__drop__d") || nm.starts_with(
+        "drop_entries__",
+    ) || nm.starts_with("__sc_drop") {
+        return 3;
+    }
+    let b = &pk.bodies[y.def as usize];
+    let nb = b.blocks.len();
+    for k in 0..nb {
+        let bk = b.blocks[k];
+        if bk.len == 0 || (bk.flags & lir_ir::BLOCK_RARE) != 0 {
+            continue;
+        }
+        let t = b.insts[(bk.start + bk.len - 1) as usize];
+        b.succ_edges(t, edges);
+        for e in 0..edges.len() {
+            let dst = b.edge_target(edges[e]);
+            if dst <= k as u32 && (b.blocks[dst as usize].flags & lir_ir::BLOCK_RARE) == 0 {
+                return 1;
+            }
+        }
+    }
+    return 2;
+}
+
+// Deterministic locality order for one part's functions `v`: partition by static hotness tier
+// (`nat_func_tier`, with 64-bit FNV name hash tie-breaker), then cluster warm functions (`tier <= 2`)
+// by iterative DFS preorder over warm intra-part direct `O_CALL` edges so callers and callees share
+// pieces and 16 KB pages while destructors and cold functions stay at the tail.
+fn nat_order_funcs(pk: &lir_ir::Package, v: &mut Vector<u32>, key: &mut Vector<u128>, edges: &mut Vector<u32>) {
+    let nf = v.len();
+    if nf < 2 {
+        return;
+    }
+    key.truncate(0);
+    for k in 0..nf {
+        let s = v[k];
+        let tier = nat_func_tier(pk, s, edges);
+        let h = fnv(pk.spell(pk.syms[s as usize].name));
+        key.push(tier as u128 << 96 | h as u128 << 32 | s);
+    }
+    key.sort();
+    let mut n_warm: usize = 0;
+    for k in 0..nf {
+        let s = (key[k] & 0xFFFFFFFF) as u32;
+        v.set(k, s);
+        if key[k] >> 96 <= 2 {
+            n_warm = k + 1;
+        }
+    }
+    if n_warm < 3 {
+        return;
+    }
+    let mut at = Map::<u32, u32>::new();
+    for i in 0..n_warm {
+        at.insert(v[i], i as u32);
+    }
+    let mut adj_at = Vector::<u32>::with_capacity(n_warm + 1);
+    let mut adj = Vector::<u32>::new();
+    for i in 0..n_warm {
+        let lo = adj.len();
+        adj_at.push(lo as u32);
+        let b = &pk.bodies[pk.syms[v[i] as usize].def as usize];
+        for bk_i in 0..b.blocks.len() {
+            let bk = b.blocks[bk_i];
+            if (bk.flags & lir_ir::BLOCK_RARE) != 0 {
+                continue;
+            }
+            for ii in bk.start..bk.start + bk.len {
+                let t = b.insts[ii as usize];
+                if t.op != lir_ir::O_CALL {
+                    continue;
+                }
+                let cs = b.syms[t.a as usize];
+                if let Some(j) = at.get(&cs) {
+                    if *j != i as u32 {
+                        adj.push(*j);
+                    }
+                }
+            }
+        }
+        if adj.len() > lo + 1 {
+            edges.truncate(0);
+            edges.extend_from_slice(adj[lo..adj.len()]);
+            edges.sort();
+            adj.truncate(lo);
+            let mut prev = lir_ir::NONE;
+            for q in 0..edges.len() {
+                let x = edges[q];
+                if x != prev {
+                    adj.push(x);
+                    prev = x;
+                }
+            }
+        }
+    }
+    adj_at.push(adj.len() as u32);
+    let mut seen = Vector::<bool>::with_capacity(n_warm);
+    seen.resize_default(n_warm);
+    let mut stk_n = Vector::<u32>::new();
+    let mut stk_e = Vector::<u32>::new();
+    let mut out = Vector::<u32>::with_capacity(nf);
+    for root in 0..n_warm {
+        if seen[root] {
+            continue;
+        }
+        seen.set(root, true);
+        out.push(v[root]);
+        stk_n.push(root as u32);
+        stk_e.push(adj_at[root]);
+        for _ in 0..n_warm + adj.len() + 1 {
+            let sl = stk_n.len();
+            if sl == 0 {
+                break;
+            }
+            let u = stk_n[sl - 1] as usize;
+            let ei = stk_e[sl - 1];
+            if ei < adj_at[u + 1] {
+                stk_e.set(sl - 1, ei + 1);
+                let w = adj[ei as usize] as usize;
+                if !seen[w] {
+                    seen.set(w, true);
+                    out.push(v[w]);
+                    stk_n.push(w as u32);
+                    stk_e.push(adj_at[w]);
+                }
+            } else {
+                let _ = stk_n.pop();
+                let _ = stk_e.pop();
+            }
+        }
+    }
+    for i in n_warm..nf {
+        out.push(v[i]);
+    }
+    for i in 0..nf {
+        v.set(i, out[i]);
+    }
+}
+
 // Into `pf` and `pd`, the pieces of a part with functions `fs` and data `ds` of package `pk`, each list in
 // the part's order: one piece, or past NAT_PIECE instructions about that many each. A symbol only its own
 // object sees (`SL_LOCAL`) goes into the piece of each symbol that names it, so those share a piece.
@@ -13885,27 +14035,23 @@ fn native_plan(
             datas.index_mut(part).push(i as u32);
         }
     }
-    // In name order (by a 64-bit hash of the name): the symbols' order follows the emission's, which a
-    // cached emission changes.
+    // Functions in deterministic hotness + call-graph locality order (`nat_order_funcs`), data in name
+    // hash order: independent of emission order, which a cached emission changes.
     let mut key = Vector::<u128>::new();
+    let mut ord_edges = Vector::<u32>::new();
     for q in 0..2 * n {
-        for d in 0..2usize {
-            let v = if d == 0 {
-                funcs.index_mut(q)
-            } else {
-                datas.index_mut(q)
-            };
-            if v.len() < 2 {
-                continue;
-            }
-            key.truncate(0);
-            for k in 0..v.len() {
-                key.push(fnv(l.pkg.spell(l.pkg.syms[v[k] as usize].name)) as u128 << 32 | v[k]);
-            }
-            key.sort();
-            for k in 0..v.len() {
-                v.set(k, (key[k] & 0xFFFFFFFF) as u32);
-            }
+        nat_order_funcs(&l.pkg, funcs.index_mut(q), &mut key, &mut ord_edges);
+        let v = datas.index_mut(q);
+        if v.len() < 2 {
+            continue;
+        }
+        key.truncate(0);
+        for k in 0..v.len() {
+            key.push(fnv(l.pkg.spell(l.pkg.syms[v[k] as usize].name)) as u128 << 32 | v[k]);
+        }
+        key.sort();
+        for k in 0..v.len() {
+            v.set(k, (key[k] & 0xFFFFFFFF) as u32);
         }
     }
     let stats = stdlib::getenv("SC_NATIVE_STATS") != null;

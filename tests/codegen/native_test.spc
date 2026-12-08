@@ -32987,3 +32987,652 @@ int main(void) {
 )";
     assert_eq(run_native(lir, drv), 0);
 }
+
+// Constant `O_MULO` (unsigned and signed, 32-bit and 64-bit) avoids `umulh`/`smulh` for 0, 1, -1,
+// powers of two, and unsigned limits fitting in 2 instructions (`*2` -> `adds`, `*4`/`*8` -> `tst+lsl`,
+// `*3`/`*24`/`*40`/`*80` -> `cmp + shift-add`).
+@test
+fn arm64_const_mulo_avoids_umulh_and_preserves_overflow_flags() {
+    let lir = M"(lir ptr 8
+sym @um64_0 fn global
+sym @um64_1 fn global
+sym @um64_2 fn global
+sym @um64_8 fn global
+sym @um64_3 fn global
+sym @um64_24 fn global
+sym @um64_40 fn global
+sym @um64_13 fn global
+sym @um32_2 fn global
+sym @um32_8 fn global
+sym @um32_24 fn global
+sym @sm64_m1 fn global
+sym @sm64_2 fn global
+sym @sm64_8 fn global
+sym @sm32_2 fn global
+sym @sm32_8 fn global
+fn @um64_0
+  sig (i64, ptr) -> i64
+b0(v0: i64, v1: ptr):
+  v2 = iconst.i64 0
+  v3, v4 = mulo.u.i64 v0, v2
+  store v4, v1 align 0
+  ret v3
+fn @um64_1
+  sig (i64, ptr) -> i64
+b0(v0: i64, v1: ptr):
+  v2 = iconst.i64 1
+  v3, v4 = mulo.u.i64 v0, v2
+  store v4, v1 align 0
+  ret v3
+fn @um64_2
+  sig (i64, ptr) -> i64
+b0(v0: i64, v1: ptr):
+  v2 = iconst.i64 2
+  v3, v4 = mulo.u.i64 v0, v2
+  store v4, v1 align 0
+  ret v3
+fn @um64_8
+  sig (i64, ptr) -> i64
+b0(v0: i64, v1: ptr):
+  v2 = iconst.i64 8
+  v3, v4 = mulo.u.i64 v0, v2
+  store v4, v1 align 0
+  ret v3
+fn @um64_3
+  sig (i64, ptr) -> i64
+b0(v0: i64, v1: ptr):
+  v2 = iconst.i64 3
+  v3, v4 = mulo.u.i64 v0, v2
+  store v4, v1 align 0
+  ret v3
+fn @um64_24
+  sig (i64, ptr) -> i64
+b0(v0: i64, v1: ptr):
+  v2 = iconst.i64 24
+  v3, v4 = mulo.u.i64 v0, v2
+  store v4, v1 align 0
+  ret v3
+fn @um64_40
+  sig (i64, ptr) -> i64
+b0(v0: i64, v1: ptr):
+  v2 = iconst.i64 40
+  v3, v4 = mulo.u.i64 v0, v2
+  store v4, v1 align 0
+  ret v3
+fn @um64_13
+  sig (i64, ptr) -> i64
+b0(v0: i64, v1: ptr):
+  v2 = iconst.i64 13
+  v3, v4 = mulo.u.i64 v0, v2
+  store v4, v1 align 0
+  ret v3
+fn @um32_2
+  sig (i32, ptr) -> i32
+b0(v0: i32, v1: ptr):
+  v2 = iconst.i32 2
+  v3, v4 = mulo.u.i32 v0, v2
+  store v4, v1 align 0
+  ret v3
+fn @um32_8
+  sig (i32, ptr) -> i32
+b0(v0: i32, v1: ptr):
+  v2 = iconst.i32 8
+  v3, v4 = mulo.u.i32 v0, v2
+  store v4, v1 align 0
+  ret v3
+fn @um32_24
+  sig (i32, ptr) -> i32
+b0(v0: i32, v1: ptr):
+  v2 = iconst.i32 24
+  v3, v4 = mulo.u.i32 v0, v2
+  store v4, v1 align 0
+  ret v3
+fn @sm64_m1
+  sig (i64, ptr) -> i64
+b0(v0: i64, v1: ptr):
+  v2 = iconst.i64 -1
+  v3, v4 = mulo.s.i64 v0, v2
+  store v4, v1 align 0
+  ret v3
+fn @sm64_2
+  sig (i64, ptr) -> i64
+b0(v0: i64, v1: ptr):
+  v2 = iconst.i64 2
+  v3, v4 = mulo.s.i64 v0, v2
+  store v4, v1 align 0
+  ret v3
+fn @sm64_8
+  sig (i64, ptr) -> i64
+b0(v0: i64, v1: ptr):
+  v2 = iconst.i64 8
+  v3, v4 = mulo.s.i64 v0, v2
+  store v4, v1 align 0
+  ret v3
+fn @sm32_2
+  sig (i32, ptr) -> i32
+b0(v0: i32, v1: ptr):
+  v2 = iconst.i32 2
+  v3, v4 = mulo.s.i32 v0, v2
+  store v4, v1 align 0
+  ret v3
+fn @sm32_8
+  sig (i32, ptr) -> i32
+b0(v0: i32, v1: ptr):
+  v2 = iconst.i32 8
+  v3, v4 = mulo.s.i32 v0, v2
+  store v4, v1 align 0
+  ret v3
+)";
+    let mut o = Vector::<u8>::new();
+    assert(
+        object_of(lir, tgt::axis_index("linux", false), tgt::axis_index("aarch64", true), TAIL | OMIT_FP, &mut o),
+        "arm64 object",
+    );
+    // Only `um64_13` (`u64::MAX / 13` takes >2 mov insts) falls back to `umulh` (`0x9BC07C00`),
+    // and zero `smulh` (`0x9B407C00`) is emitted across all signed power-of-2 / -1 cases.
+    assert_eq(elf_texts_count(&o, 0xFFE0FC00, 0x9BC07C00), 1);
+    assert_eq(elf_texts_count(&o, 0xFFE0FC00, 0x9B407C00), 0);
+    if !cli::has_cc() {
+        return;
+    }
+    let drv = M"(#include <stdint.h>
+#include <limits.h>
+uint64_t um64_0(uint64_t, uint8_t *);
+uint64_t um64_1(uint64_t, uint8_t *);
+uint64_t um64_2(uint64_t, uint8_t *);
+uint64_t um64_8(uint64_t, uint8_t *);
+uint64_t um64_3(uint64_t, uint8_t *);
+uint64_t um64_24(uint64_t, uint8_t *);
+uint64_t um64_40(uint64_t, uint8_t *);
+uint64_t um64_13(uint64_t, uint8_t *);
+uint32_t um32_2(uint32_t, uint8_t *);
+uint32_t um32_8(uint32_t, uint8_t *);
+uint32_t um32_24(uint32_t, uint8_t *);
+int64_t sm64_m1(int64_t, uint8_t *);
+int64_t sm64_2(int64_t, uint8_t *);
+int64_t sm64_8(int64_t, uint8_t *);
+int32_t sm32_2(int32_t, uint8_t *);
+int32_t sm32_8(int32_t, uint8_t *);
+#define CHKU64(fn, x, k, code) do { \
+  uint8_t ov = 99; uint64_t r = fn((x), &ov); \
+  uint64_t er; int eov = __builtin_mul_overflow((uint64_t)(x), (uint64_t)(k), &er); \
+  if (r != er || ov != (uint8_t)eov) return (code); \
+} while (0)
+#define CHKU32(fn, x, k, code) do { \
+  uint8_t ov = 99; uint32_t r = fn((x), &ov); \
+  uint32_t er; int eov = __builtin_mul_overflow((uint32_t)(x), (uint32_t)(k), &er); \
+  if (r != er || ov != (uint8_t)eov) return (code); \
+} while (0)
+#define CHKS64(fn, x, k, code) do { \
+  uint8_t ov = 99; int64_t r = fn((x), &ov); \
+  int64_t er; int eov = __builtin_mul_overflow((int64_t)(x), (int64_t)(k), &er); \
+  if (r != er || ov != (uint8_t)eov) return (code); \
+} while (0)
+#define CHKS32(fn, x, k, code) do { \
+  uint8_t ov = 99; int32_t r = fn((x), &ov); \
+  int32_t er; int eov = __builtin_mul_overflow((int32_t)(x), (int32_t)(k), &er); \
+  if (r != er || ov != (uint8_t)eov) return (code); \
+} while (0)
+int main(void) {
+  const uint64_t u64s[] = {
+    0, 1, 2, 7, 100, UINT64_MAX / 40, UINT64_MAX / 40 + 1, UINT64_MAX / 24, UINT64_MAX / 24 + 1,
+    UINT64_MAX / 13, UINT64_MAX / 13 + 1, UINT64_MAX / 8, UINT64_MAX / 8 + 1,
+    UINT64_MAX / 3, UINT64_MAX / 3 + 1, UINT64_MAX / 2, UINT64_MAX / 2 + 1, UINT64_MAX
+  };
+  for (int i = 0; i < (int)(sizeof(u64s) / sizeof(u64s[0])); i++) {
+    uint64_t x = u64s[i];
+    CHKU64(um64_0, x, 0, 1);
+    CHKU64(um64_1, x, 1, 2);
+    CHKU64(um64_2, x, 2, 3);
+    CHKU64(um64_8, x, 8, 4);
+    CHKU64(um64_3, x, 3, 5);
+    CHKU64(um64_24, x, 24, 6);
+    CHKU64(um64_40, x, 40, 7);
+    CHKU64(um64_13, x, 13, 8);
+  }
+  const uint32_t u32s[] = {
+    0, 1, UINT32_MAX / 24, UINT32_MAX / 24 + 1, UINT32_MAX / 8, UINT32_MAX / 8 + 1,
+    UINT32_MAX / 2, UINT32_MAX / 2 + 1, UINT32_MAX
+  };
+  for (int i = 0; i < (int)(sizeof(u32s) / sizeof(u32s[0])); i++) {
+    uint32_t x = u32s[i];
+    CHKU32(um32_2, x, 2, 9);
+    CHKU32(um32_8, x, 8, 10);
+    CHKU32(um32_24, x, 24, 11);
+  }
+  const int64_t s64s[] = {
+    0, 1, -1, 2, -2, INT64_MIN, INT64_MIN + 1, INT64_MAX, INT64_MAX - 1,
+    INT64_MIN / 2, INT64_MIN / 2 - 1, INT64_MAX / 2, INT64_MAX / 2 + 1,
+    INT64_MIN / 8, INT64_MIN / 8 - 1, INT64_MAX / 8, INT64_MAX / 8 + 1
+  };
+  for (int i = 0; i < (int)(sizeof(s64s) / sizeof(s64s[0])); i++) {
+    int64_t x = s64s[i];
+    CHKS64(sm64_m1, x, -1, 12);
+    CHKS64(sm64_2, x, 2, 13);
+    CHKS64(sm64_8, x, 8, 14);
+  }
+  const int32_t s32s[] = {
+    0, 1, -1, INT32_MIN, INT32_MAX, INT32_MIN / 2, INT32_MIN / 2 - 1,
+    INT32_MAX / 2, INT32_MAX / 2 + 1, INT32_MIN / 8, INT32_MIN / 8 - 1, INT32_MAX / 8, INT32_MAX / 8 + 1
+  };
+  for (int i = 0; i < (int)(sizeof(s32s) / sizeof(s32s[0])); i++) {
+    int32_t x = s32s[i];
+    CHKS32(sm32_2, x, 2, 15);
+    CHKS32(sm32_8, x, 8, 16);
+  }
+  return 0;
+}
+)";
+    assert_eq(run_native_with(lir, drv, TAIL | OMIT_FP), 0);
+}
+
+// Non-power-of-2 constant strides (`(2^a +/- 1) << s`: 3, 5, 6, 7, 9, 10, 12, 24, 40, 48, 56, 80, 96)
+// lower to 1-2 shift-add/sub ALU instructions with zero `madd`/`mul` multiplier ops.
+@test
+fn arm64_stride_shift_add_avoids_madd_on_non_pow2_structs() {
+    let lir = M"(lir ptr 8
+sym @p24 fn global
+sym @p56 fn global
+sym @p40 fn global
+sym @p80 fn global
+sym @p12_u32 fn global
+sym @m24 fn global
+sym @m56 fn global
+sym @madd24 fn global
+sym @msub56 fn global
+fn @p24
+  sig (ptr, i64) -> i64
+b0(v0: ptr, v1: i64):
+  v2 = ptradd v0, v1 * 24
+  v3 = load.i64 v2 align 3
+  ret v3
+fn @p56
+  sig (ptr, i64) -> i64
+b0(v0: ptr, v1: i64):
+  v2 = ptradd v0, v1 * 56
+  v3 = load.i64 v2 align 3
+  ret v3
+fn @p40
+  sig (ptr, i64) -> i64
+b0(v0: ptr, v1: i64):
+  v2 = ptradd v0, v1 * 40
+  v3 = load.i64 v2 align 3
+  ret v3
+fn @p80
+  sig (ptr, i64) -> i64
+b0(v0: ptr, v1: i64):
+  v2 = ptradd v0, v1 * 80
+  v3 = load.i64 v2 align 3
+  ret v3
+fn @p12_u32
+  sig (ptr, i32) -> i32
+b0(v0: ptr, v1: i32):
+  v2 = iconst.i32 1
+  v3 = add.i32 v1, v2
+  v4 = zext.i64 v3
+  v5 = ptradd v0, v4 * 12
+  v6 = load.i32 v5 align 2
+  ret v6
+fn @m24
+  sig (i64) -> i64
+b0(v0: i64):
+  v1 = iconst.i64 24
+  v2 = mul.i64 v0, v1
+  ret v2
+fn @m56
+  sig (i64) -> i64
+b0(v0: i64):
+  v1 = iconst.i64 56
+  v2 = mul.i64 v0, v1
+  ret v2
+fn @madd24
+  sig (i64, i64) -> i64
+b0(v0: i64, v1: i64):
+  v2 = iconst.i64 24
+  v3 = mul.i64 v1, v2
+  v4 = add.i64 v0, v3
+  ret v4
+fn @msub56
+  sig (i64, i64) -> i64
+b0(v0: i64, v1: i64):
+  v2 = iconst.i64 56
+  v3 = mul.i64 v1, v2
+  v4 = sub.i64 v0, v3
+  ret v4
+)";
+    let mut o = Vector::<u8>::new();
+    assert(
+        object_of(lir, tgt::axis_index("linux", false), tgt::axis_index("aarch64", true), TAIL | OMIT_FP, &mut o),
+        "arm64 object",
+    );
+    // Zero 3-source multiply (`madd`/`msub`/`mul`/`umaddl`/`smaddl`: `0x1B000000` family).
+    assert_eq(elf_texts_count(&o, 0x1F000000, 0x1B000000), 0);
+    if !cli::has_cc() {
+        return;
+    }
+    let drv = M"(#include <stdint.h>
+int64_t p24(const void *, int64_t);
+int64_t p56(const void *, int64_t);
+int64_t p40(const void *, int64_t);
+int64_t p80(const void *, int64_t);
+int32_t p12_u32(const void *, uint32_t);
+int64_t m24(int64_t);
+int64_t m56(int64_t);
+int64_t madd24(int64_t, int64_t);
+int64_t msub56(int64_t, int64_t);
+int main(void) {
+  int64_t buf[64];
+  for (int i = 0; i < 64; i++) buf[i] = 1000 + i * 17;
+  if (p24(buf, 3) != buf[9]) return 1;
+  if (p56(buf, 2) != buf[14]) return 2;
+  if (p40(buf, 4) != buf[20]) return 3;
+  if (p80(buf, 3) != buf[30]) return 4;
+  int32_t b32[32];
+  for (int i = 0; i < 32; i++) b32[i] = 500 + i;
+  if (p12_u32(b32, 4) != b32[15]) return 5;
+  if (m24(17) != 408 || m24(-5) != -120) return 6;
+  if (m56(13) != 728 || m56(-3) != -168) return 7;
+  if (madd24(100, 7) != 268 || msub56(1000, 9) != 496) return 8;
+  return 0;
+}
+)";
+    assert_eq(run_native_with(lir, drv, TAIL | OMIT_FP), 0);
+}
+
+// Multi-use shifted `add + ldr/str` folds into register-indexed addressing and deletes the dead `add`,
+// and `adrp + add + ldr/str` folds the page offset directly into the load/store.
+@test
+fn arm64_addressing_folds_shifted_add_and_pageoff_loads() {
+    let lir = M"(lir ptr 8
+sym @gpair data global
+data @gpair size 24 align 3 bytes 010000000000000002000000000000000300000000000000
+sym @rmw_idx fn global
+sym @load_g0 fn global
+sym @load_g16 fn global
+fn @rmw_idx
+  sig (ptr, i32) -> i64
+b0(v0: ptr, v1: i32):
+  v2 = zext.i64 v1
+  v3 = ptradd v0, v2 * 8
+  v4 = load.i64 v3 align 3
+  v5 = iconst.i64 5
+  v6 = add.i64 v4, v5
+  store v6, v3 align 3
+  v7 = load.i64 v0 align 3
+  v8 = zext.i64 v1
+  v9 = add.i64 v6, v7
+  v10 = add.i64 v9, v8
+  ret v10
+fn @load_g0
+  sig () -> i64
+b0:
+  v0 = symaddr @gpair
+  v1 = load.i64 v0 align 3
+  ret v1
+fn @load_g16
+  sig () -> i64
+b0:
+  v0 = symaddr @gpair
+  v1 = ptradd v0+16
+  v2 = load.i64 v1 align 3
+  ret v2
+)";
+    let mut o = Vector::<u8>::new();
+    assert(
+        object_of(lir, tgt::axis_index("linux", false), tgt::axis_index("aarch64", true), TAIL | OMIT_FP, &mut o),
+        "arm64 object",
+    );
+    // `rmw_idx` folds both load and store into `[x0, w1, uxtw #3]` with zero extended-reg `add` (`0x8B200000`).
+    assert_eq(elf_texts_count(&o, 0xFFE00000, 0x8B200000), 0);
+    // `load_g0` and `load_g16` fold `@PAGEOFF` directly into `ldr`: zero `add xR, xR, #0` (`0x91000000` with imm12=0).
+    assert_eq(elf_texts_count(&o, 0xFFFFFC00, 0x91000000), 0);
+    if !cli::has_cc() {
+        return;
+    }
+    let drv = M"(#include <stdint.h>
+int64_t rmw_idx(int64_t *, uint32_t);
+int64_t load_g0(void);
+int64_t load_g16(void);
+int main(void) {
+  int64_t a[4] = {10, 20, 30, 40};
+  if (rmw_idx(a, 2) != 47 || a[2] != 35) return 1;
+  if (load_g0() != 1 || load_g16() != 3) return 2;
+  return 0;
+}
+)";
+    assert_eq(run_native_with(lir, drv, TAIL | OMIT_FP), 0);
+}
+
+// Peepholes eliminate redundant `tst w, #0xff`, `cset + cmp/tst + csel`, dead `and x, #0xffffffff`,
+// and duplicate `cmp` across conditional branches.
+@test
+fn arm64_bool_tst_and32_csel_and_dup_cmp_peepholes() {
+    let lir = M"(lir ptr 8
+sym @not_cmp_sel fn global
+sym @ldrb_branch fn global
+sym @and32_dead fn global
+sym @dup_cmp_br fn global
+fn @not_cmp_sel
+  sig (i64, i64, i64, i64) -> i64
+b0(v0: i64, v1: i64, v2: i64, v3: i64):
+  v4 = icmp.eq v0, v1
+  v5 = iconst.i8 1
+  v6 = xor.i8 v4, v5
+  v7 = select.i64 v6, v2, v3
+  ret v7
+fn @ldrb_branch
+  sig (ptr, i64, i64) -> i64
+b0(v0: ptr, v1: i64, v2: i64):
+  v3 = load.i8 v0 align 0
+  v4 = iconst.i8 0
+  v5 = icmp.ne v3, v4
+  br v5, b1, b2
+b1:
+  ret v1
+b2:
+  ret v2
+fn @and32_dead
+  sig (i32) -> i64
+b0(v0: i32):
+  v1 = iconst.i32 7
+  v2 = add.i32 v0, v1
+  v3 = zext.i64 v2
+  v4 = iconst.i64 4294967295
+  v5 = and.i64 v3, v4
+  ret v5
+fn @dup_cmp_br
+  sig (i64, i64, i64, i64) -> i64
+b0(v0: i64, v1: i64, v2: i64, v3: i64):
+  v4 = icmp.sgt v0, v1
+  br v4, b1, b2
+b1:
+  ret v2
+b2:
+  v5 = icmp.eq v0, v1
+  v6 = select.i64 v5, v3, v0
+  ret v6
+)";
+    let mut o = Vector::<u8>::new();
+    assert(
+        object_of(lir, tgt::axis_index("linux", false), tgt::axis_index("aarch64", true), TAIL | OMIT_FP, &mut o),
+        "arm64 object",
+    );
+    // Zero `tst w, #0xff` (`0x72001C1F`) and zero `and x, x, #0xffffffff` (`0x92407C00`).
+    assert_eq(elf_texts_count(&o, 0xFFFFFC1F, 0x72001C1F), 0);
+    assert_eq(elf_texts_count(&o, 0xFFFFFC00, 0x92407C00), 0);
+    // `dup_cmp_br` keeps only one 64-bit reg-reg `cmp` (`0xEB00001F` with shift 0).
+    assert_eq(elf_texts_count(&o, 0xFFE0FC1F, 0xEB00001F), 2);
+    if !cli::has_cc() {
+        return;
+    }
+    let drv = M"(#include <stdint.h>
+int64_t not_cmp_sel(int64_t, int64_t, int64_t, int64_t);
+int64_t ldrb_branch(const uint8_t *, int64_t, int64_t);
+uint64_t and32_dead(uint32_t);
+int64_t dup_cmp_br(int64_t, int64_t, int64_t, int64_t);
+int main(void) {
+  if (not_cmp_sel(5, 5, 11, 22) != 22 || not_cmp_sel(5, 6, 11, 22) != 11) return 1;
+  uint8_t b0 = 0, b1 = 1;
+  if (ldrb_branch(&b0, 10, 20) != 20 || ldrb_branch(&b1, 10, 20) != 10) return 2;
+  if (and32_dead(0xFFFFFFFDu) != 4u) return 3;
+  if (dup_cmp_br(10, 5, 99, 77) != 99) return 4;
+  if (dup_cmp_br(5, 5, 99, 77) != 77) return 5;
+  if (dup_cmp_br(3, 5, 99, 77) != 3) return 6;
+  return 0;
+}
+)";
+    assert_eq(run_native_with(lir, drv, TAIL | OMIT_FP), 0);
+}
+
+// Entry-block `O_RETADDR` reads `x30` directly (leaving leaf functions frameless without `stp x29, x30`),
+// and 2-word tuple returns with a narrower trailing field (`(i64, i32)`) pass/return in registers without
+// stack-slot `str` + `ldp` stalls.
+@test
+fn arm64_retaddr_reads_entry_lr_and_tuple_return_avoids_stack() {
+    let lir = M"(lir ptr 8
+sym @leaf_ra fn global
+sym @mk_pair fn global
+sym @use_pair fn global
+fn @leaf_ra
+  sig () -> ptr
+b0:
+  v0 = retaddr
+  ret v0
+fn @mk_pair
+  layout l0 size 16 align 3 [0 i64, 8 i32]
+  sig (i64, i32) -> l0
+b0(v0: i64, v1: i32, v2: ptr):
+  v3 = iconst.i64 1
+  v4 = add.i64 v0, v3
+  v5 = iconst.i32 2
+  v6 = add.i32 v1, v5
+  store v4, v2 align 3
+  store v6, v2+8 align 2
+  ret
+fn @use_pair
+  layout l0 size 16 align 3 [0 i64, 8 i32]
+  sig (i64, i32) -> i64
+  slot s0 size 16 align 3
+b0(v0: i64, v1: i32):
+  v2 = slotaddr s0
+  call @mk_pair(v0, v1, v2) : (i64, i32) -> l0
+  v3 = load.i64 v2 align 3
+  v4 = load.i32 v2+8 align 2
+  v5 = zext.i64 v4
+  v6 = add.i64 v3, v5
+  ret v6
+)";
+    let mut o = Vector::<u8>::new();
+    assert(
+        object_of(lir, tgt::axis_index("linux", false), tgt::axis_index("aarch64", true), TAIL | OMIT_FP, &mut o),
+        "arm64 object",
+    );
+    // `leaf_ra` reads `x30` directly (`mov x0, x30` = `0xAA1E03E0`) with zero `ldr [x29, #8]` (`0xF94007A0`).
+    assert_eq(elf_texts_count(&o, 0xFFFFFFFF, 0xAA1E03E0), 1);
+    assert_eq(elf_texts_count(&o, 0xFFFFFFE0, 0xF94007A0), 0);
+    // `mk_pair` and `use_pair` perform zero stack-relative `str`/`ldr` (`sp` = 31) on the tuple slot.
+    assert_eq(elf_texts_count(&o, 0xFFC003E0, 0xF90003E0), 0);
+    assert_eq(elf_texts_count(&o, 0xFFC003E0, 0xB90003E0), 0);
+    assert_eq(elf_texts_count(&o, 0xFFC003E0, 0xF94003E0), 0);
+    if !cli::has_cc() {
+        return;
+    }
+    let drv = M"(#include <stdint.h>
+void *leaf_ra(void);
+int64_t use_pair(int64_t, uint32_t);
+int main(void) {
+  if (leaf_ra() == 0) return 1;
+  if (use_pair(100, 25) != 128) return 2;
+  return 0;
+}
+)";
+    assert_eq(run_native_with(lir, drv, TAIL | OMIT_FP), 0);
+}
+
+// Release-mode safepoint tick stubs outline `bl __sc_tk.* + mov wR, w16/w17` into shared cold
+// `__sc_out.tk.<id>` helpers, shrinking warm text while preserving all live registers.
+@test
+fn arm64_tick_stubs_outline_to_cold_helpers() {
+    let lir = M"(lir ptr 8
+sym @hook fn global
+sym @__sc_preempt_check fn global
+sym @__sc_cancel_tick fn global
+sym @spin_tk fn global
+fn @__sc_preempt_check
+  sig () -> i32
+b0:
+  call @hook() : () -> void
+  v0 = iconst.i32 2048
+  ret v0
+fn @__sc_cancel_tick
+  sig () -> i32
+b0:
+  call @hook() : () -> void
+  v0 = iconst.i32 7
+  ret v0
+fn @spin_tk
+  sig (i64, i64) -> i64
+b0(v0: i64, v1: i64):
+  v2 = iconst.i64 0
+  v3 = iconst.i32 0
+  v4 = iconst.i32 2097152
+  jmp b1(v2, v2, v4)
+b1(v5: i64, v6: i64, v7: i32):
+  v8 = icmp.ult v5, v0
+  br v8, b2, b5
+b2:
+  v9 = add.i64 v6, v1
+  v10 = iconst.i32 2097152
+  v11 = sub.i32 v7, v10
+  v12 = icmp.eq v11, v3
+  br v12, b3, b4(v3)
+b3: unlikely
+  v13 = call.i32 @__sc_preempt_check() : () -> i32
+  v14 = call.i32 @__sc_cancel_tick() : () -> i32
+  jmp b4(v14)
+b4(v15: i32):
+  v16 = zext.i64 v15
+  v17 = add.i64 v9, v16
+  v18 = iconst.i64 1
+  v19 = add.i64 v5, v18
+  jmp b1(v19, v17, v11)
+b5:
+  ret v6
+)";
+    let mut o = Vector::<u8>::new();
+    assert(
+        object_of(lir, tgt::axis_index("linux", false), tgt::axis_index("aarch64", true), TAIL | OMIT_FP, &mut o),
+        "arm64 object",
+    );
+    // The object emits a shared cold `__sc_out.tk.0` helper symbol.
+    let needle = "__sc_out.tk.0";
+    let mut found = false;
+    if o.len() >= needle.len() {
+        for k in 0..o.len() - needle.len() + 1 {
+            let mut eq = true;
+            for j in 0..needle.len() {
+                if o[k + j] != needle[j] {
+                    eq = false;
+                    break;
+                }
+            }
+            if eq {
+                found = true;
+                break;
+            }
+        }
+    }
+    assert(found, "cold outlined tick helper symbol present");
+    if !cli::has_cc() {
+        return;
+    }
+    let drv = M"(#include <stdint.h>
+void hook(void) { }
+int64_t spin_tk(int64_t, int64_t);
+int main(void) {
+  if (spin_tk(3, 10) != 37) return 1;
+  return 0;
+}
+)";
+    assert_eq(run_native_with(lir, drv, TAIL | OMIT_FP), 0);
+}

@@ -2511,7 +2511,8 @@ pub(package) fn ret_moves<G: RegGen + Mover + NativeGen>(g: &mut G, i: u32, has_
             vals.push(r as u64 << 32 | v as u64);
             continue;
         }
-        g.cr_mut().push_mv_reg(src, r, pa.v, pa.size);
+        let vsz = type_bytes(g.cr_ref().vt(v), g.cr_ref().ptr);
+        g.cr_mut().push_mv_reg(src, r, pa.v, ast::pick(pa.v, pa.size, vsz.min(pa.size)));
     }
     resolve_moves(g);
     for k in 0..vals.len() {

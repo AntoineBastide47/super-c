@@ -2068,7 +2068,9 @@ extend Opt {
                 } else if t.op == O_CALL {
                     let sy = pk.syms[b.syms[t.a as usize] as usize];
                     let nm = pk.spell(sy.name);
-                    if sy.cold || le::is_trap(nm) || nm == "_exit" || nm == "__assert_fail" {
+                    if sy.cold || le::is_trap(nm) || nm == "_exit" || nm == "__assert_fail" || nm.ends_with(
+                        "__cancel_ladder_begin",
+                    ) {
                         f |= BLOCK_UNLIKELY;
                     }
                     if is_alloc_or_cold_sym(pk, sy) || (self.call_fx(pk, b, t) & FX_SLOW) != 0 || le::is_preempt(nm) {
@@ -22649,6 +22651,29 @@ extend Opt {
 
     // ---- Hoisting ----
 
+    // Whether block `k` dominates every back-edge source (latch) of loop `h` (and is not marked rare):
+    // a load in `k` executes on every completed iteration of `h`, so hoisting it to `h`'s preheader is
+    // not speculative across conditional branches (e.g. a hash-match arm inside a probe loop).
+    const fn dom_latches(self: &Self, b: &Body, k: u32, h: u32) bool {
+        if k == h {
+            return true;
+        }
+        if (b.blocks[k as usize].flags & BLOCK_RARE) != 0 {
+            return false;
+        }
+        let mut any = false;
+        for p in self.pred_at[h as usize]..self.pred_at[h as usize + 1] {
+            let u = self.preds[p as usize];
+            if self.dominates(h, u) {
+                any = true;
+                if !self.dominates(k, u) {
+                    return false;
+                }
+            }
+        }
+        return any;
+    }
+
     // Move instruction `i` of block `k`, pure or a load (`load`), to the preheader of each loop around it
     // whose blocks do not define its operands (and, for a load, write no memory); with `one`, of the
     // innermost loop only. Whether it moved.
@@ -22674,7 +22699,11 @@ extend Opt {
             let private = self.private(t);
             let cls = class_bit(self.loop_acc(i, h)) | self.sbits & ~self.member(i);
             let delta_load = load && tbaa(t) == TBAA_COUNT_DELTA as usize;
-            if h == NONE || self.preh[h as usize] == NONE || (tls || delta_load) && self.moves_task(pk, b, h) || load && !kept && !delta_load && private && self.pwrite[h as usize] || load && !kept && !delta_load && !private && (self.writes[h as usize] & cls) != 0 && (tbaa(
+            if h == NONE || self.preh[h as usize] == NONE || load && !self.dom_latches(b, target, h) || (tls || delta_load) && self.moves_task(
+                pk,
+                b,
+                h,
+            ) || load && !kept && !delta_load && private && self.pwrite[h as usize] || load && !kept && !delta_load && !private && (self.writes[h as usize] & cls) != 0 && (tbaa(
                 t,
             ) == 0 && (self.tags[h as usize] & ~(1u16 << TBAA_COUNT)) != 0 || tbaa(t) != 0 && (self.tags[h as usize] & (1u16 << tbaa(
                 t,
@@ -31690,7 +31719,7 @@ pub(package) fn direct_calls(pk: &mut Package) {
 // The least instructions a region `outline_cold` moves, the most values it passes, and the most regions it
 // moves out of one body.
 const OUTLINE_MIN: u32 = 12;
-const OUTLINE_ARGS: usize = 4;
+const OUTLINE_ARGS: usize = 6;
 const OUTLINE_MAX: u32 = 16;
 
 /// Hot/cold splitting (LLVM's HotColdSplitting): in each body of `pk`, a region that one block enters alone,
@@ -31719,7 +31748,7 @@ pub(package) fn outline_cold(pk: &mut Package) {
     let mut rg = ColdRegion::new();
     for j in 0..nb {
         let s = fn_of[j];
-        if s == NONE || pk.bodies[j].naked || pk.bodies[j].ct {
+        if s == NONE || pk.syms[s as usize].cold || pk.bodies[j].naked || pk.bodies[j].ct {
             continue;
         }
         // Each step moves one region or ends: at most OUTLINE_MAX.
@@ -31804,6 +31833,18 @@ const fn scalar_type(t: u32) bool {
     return t == T_I8 as u32 || t == T_I16 as u32 || t == T_I32 as u32 || t == T_I64 as u32 || t == T_F32 as u32 || t == T_F64 as u32 || t == T_PTR as u32;
 }
 
+// Whether block `k` is a small terminal dead-end block (`O_PANIC` or `O_UNREACHABLE`, at most 4
+// instructions, no block parameters) that may be duplicated into an outlined cold function while staying
+// in the caller for its other predecessors (e.g. a `dead_rep`-merged bounds-check panic block).
+const fn shared_dead(b: &Body, rg: &ColdRegion, k: u32) bool {
+    let bk = b.blocks[k as usize];
+    if !rg.noret[k as usize] || bk.param_len != 0 || bk.len == 0 || bk.len > 4 {
+        return false;
+    }
+    let op = b.insts[(bk.start + bk.len - 1) as usize].op;
+    return op == O_PANIC || op == O_UNREACHABLE;
+}
+
 extend Opt {
     // The first region of body `b` `outline_cold` moves, into `rg`: whether there is one.
     fn cold_region(self: &mut Self, b: &Body, rg: &mut ColdRegion) bool {
@@ -31871,16 +31912,16 @@ extend Opt {
                 return true;
             }
         }
-        // An unlikely block entered from a likely one.
+        // A rare non-returning-free block entered from a warm one.
         tg.truncate(0);
         for k in 0..nb {
-            if (b.blocks[k].flags & BLOCK_UNLIKELY) != 0 {
+            if (b.blocks[k].flags & BLOCK_RARE) != 0 {
                 continue;
             }
             b.succ_edges(term(b, k as u32), &mut self.edges);
             for x in 0..self.edges.len() {
                 let e = b.edge_target(self.edges[x]);
-                if e != 0 && !rg.noret[e as usize] && (b.blocks[e as usize].flags & BLOCK_UNLIKELY) != 0 {
+                if e != 0 && !rg.noret[e as usize] && (b.blocks[e as usize].flags & BLOCK_RARE) != 0 {
                     tg.push(e);
                 }
             }
@@ -31893,9 +31934,10 @@ extend Opt {
         return false;
     }
 
-    // From region `rg`'s first block, the unlikely blocks and those that end the program whose every
-    // predecessor is in the region (`region_at`): a pass over the region per block it adds, at most one per
-    // block. `inner` counts the region's edges into each block.
+    // From region `rg`'s first block, the rare blocks and those that end the program whose every
+    // predecessor is in the region (`region_at`), plus small shared terminal dead-end blocks (`shared_dead`)
+    // reached from the region so a merged panic target does not look like a second exit: a pass over the
+    // region per block it adds, at most one per block. `inner` counts the region's edges into each block.
     fn grow_unlikely(self: &mut Self, b: &Body, rg: &mut ColdRegion) {
         let nb = b.blocks.len();
         for _ in 0..nb {
@@ -31908,7 +31950,11 @@ extend Opt {
             }
             let mut more = false;
             for k in 1..nb {
-                if !rg.in_r[k] && rg.inner[k] == rg.npred[k] && rg.inner[k] != 0 && ((b.blocks[k].flags & BLOCK_UNLIKELY) != 0 || rg.noret[k]) {
+                if !rg.in_r[k] && rg.inner[k] != 0 && (rg.inner[k] == rg.npred[k] && ((b.blocks[k].flags & BLOCK_RARE) != 0 || rg.noret[k]) || shared_dead(
+                    b,
+                    rg,
+                    k as u32,
+                )) {
                     rg.in_r[k] = true;
                     rg.blocks.push(k as u32);
                     more = true;
@@ -31956,7 +32002,12 @@ extend Opt {
                         rg.blocks.push(s);
                     }
                 }
-                size += b.blocks[k as usize].len;
+            }
+            for r in 0..rg.blocks.len() {
+                let k = rg.blocks[r];
+                if k == e || rg.inner[k as usize] == rg.npred[k as usize] {
+                    size += b.blocks[k as usize].len;
+                }
             }
         } else {
             self.grow_unlikely(b, rg);
@@ -31975,7 +32026,9 @@ extend Opt {
                         rg.exit = s;
                     }
                 }
-                size += b.blocks[k as usize].len;
+                if k == e || rg.inner[k as usize] == rg.npred[k as usize] {
+                    size += b.blocks[k as usize].len;
+                }
             }
             let rw = b.pool[b.sig as usize + 2];
             if rg.exit != NONE {
@@ -32003,9 +32056,10 @@ extend Opt {
         fill(&mut rg.uout, b.insts.len(), false);
         fill(&mut rg.sout, b.slots.len(), false);
         for k in 0..nb {
+            let excl = rg.in_r[k] && (k as u32 == e || rg.inner[k] == rg.npred[k]);
             let bk = b.blocks[k];
             for i in bk.start..bk.start + bk.len {
-                if !rg.in_r[k] {
+                if !excl {
                     lv::uses_edges(b, b.insts[i as usize], &mut rg.vals);
                     for u in 0..rg.vals.len() {
                         let v = rg.vals[u];
@@ -32031,8 +32085,9 @@ extend Opt {
                 }
             }
             for k in 0..nb {
+                let excl = rg.in_r[k] && (k as u32 == e || rg.inner[k] == rg.npred[k]);
                 let bk = b.blocks[k];
-                if rg.in_r[k] {
+                if excl {
                     for i in bk.start..bk.start + bk.len {
                         if rg.uout[i as usize] {
                             return false;
@@ -32044,17 +32099,21 @@ extend Opt {
                     lv::uses_edges(b, b.insts[i as usize], &mut rg.vals);
                     for u in 0..rg.vals.len() {
                         let v = rg.vals[u];
-                        if v != VNONE && (v & VPARAM) != 0 && (v & VFLAG) == 0 && rg.pblk[(v & ~VPARAM) as usize] != NONE && rg.in_r[rg.pblk[(v & ~VPARAM) as usize] as usize] {
-                            return false;
+                        if v != VNONE && (v & VPARAM) != 0 && (v & VFLAG) == 0 && rg.pblk[(v & ~VPARAM) as usize] != NONE {
+                            let pb = rg.pblk[(v & ~VPARAM) as usize];
+                            if rg.in_r[pb as usize] && (pb == e || rg.inner[pb as usize] == rg.npred[pb as usize]) {
+                                return false;
+                            }
                         }
                     }
                 }
             }
         }
-        // One way in: each edge into a block of the region other than its entry comes from the region.
+        // One way in: each edge into a block of the region other than its entry comes from the region,
+        // except small terminal dead-end blocks (`shared_dead`) which duplicate into the cold function.
         for r in 1..rg.blocks.len() {
             let k = rg.blocks[r] as usize;
-            if rg.inner[k] != rg.npred[k] {
+            if rg.inner[k] != rg.npred[k] && !shared_dead(b, rg, k as u32) {
                 return false;
             }
         }
@@ -32348,7 +32407,13 @@ extend Opt {
         }
         b.blocks.set(
             rg.entry as usize,
-            Block { start: at, len: 2, param_start: eb.param_start, param_len: eb.param_len, flags: eb.flags },
+            Block {
+                start: at,
+                len: 2,
+                param_start: eb.param_start,
+                param_len: eb.param_len,
+                flags: eb.flags | ast::pick(rg.ends, BLOCK_COLD, BLOCK_UNLIKELY),
+            },
         );
         self.renumber(pk, b);
     }

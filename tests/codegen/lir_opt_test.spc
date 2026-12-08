@@ -27063,3 +27063,158 @@ fn defs_and_absorb_preserve_cold_abi() {
     assert(merged.syms[ms as usize].sect != NONE, "absorb preserves Sym.sect on undef ref");
     assert_eq(merged.spell(merged.syms[ms as usize].sect), "__TEXT,__custom");
 }
+
+// A loop-invariant safe load in a block that dominates every latch of its loop hoists to the preheader,
+// whereas safe loads inside a conditional non-latch-dominating arm (e.g. a hash-match check inside a
+// probe loop) stay in their conditional block instead of being speculatively hoisted and spilled.
+@test
+fn conditional_loop_load_does_not_speculatively_hoist() {
+    let (b, a) = optimized(
+        M"(lir ptr 8
+sym @probe fn global noinline
+sym @drive fn global
+fn @probe
+  sig (ptr, i64, i64) -> i64
+  ref p0 48 noalias
+b0(v0: ptr, v1: i64, v2: i64):
+  v3 = iconst.i64 0
+  v4 = iconst.i64 1
+  v5 = icmp.ne v1, v3
+  br v5, b1(v3), b5
+b1(v6: i64):
+  v7 = load.i64 v0+0 align 3
+  v8 = icmp.eq v6, v7
+  br v8, b2, b3
+b2:
+  v9 = load.i64 v0+8 align 3
+  v10 = load.i64 v0+16 align 3
+  v11 = load.i64 v0+24 align 3
+  v12 = add.i64 v9, v10
+  v13 = add.i64 v12, v11
+  v14 = icmp.eq v13, v2
+  br v14, b4(v13), b3
+b3:
+  v15 = add.i64 v6, v4
+  v16 = icmp.ult v15, v1
+  br v16, b1(v15), b5
+b4(v17: i64):
+  ret v17
+b5:
+  ret v3
+fn @drive
+  sig (i64, i64) -> i64
+  slot s0 size 48 align 3
+b0(v0: i64, v1: i64):
+  v2 = slotaddr s0
+  v3 = iconst.i64 3
+  v4 = iconst.i64 10
+  v5 = iconst.i64 20
+  v6 = iconst.i64 30
+  store v3, v2+0 align 3
+  store v4, v2+8 align 3
+  store v5, v2+16 align 3
+  store v6, v2+24 align 3
+  v7 = call.i64 @probe(v2, v0, v1) : (ptr, i64, i64) -> i64
+  ret v7
+)",
+    );
+    let t = text_of(&a, "probe");
+    // Locate the preheader block (the block ending in an unconditional `jmp b<hdr>(...)` into the
+    // parameterized loop header): the must-execute `+0` load hoists into it (or `b0`), whereas the
+    // conditional `+8`/`+16`/`+24` loads stay out of `b0` and the preheader.
+    let mut pre_blk = "";
+    let mut cur_blk = "";
+    for line in t.as_str().split("\n") {
+        if line.starts_with("b") && line.contains(":") {
+            cur_blk = line;
+        } else if line.contains("jmp b") && line.contains("(") {
+            pre_blk = cur_blk;
+        }
+    }
+    let mut hdr_hoisted = false;
+    let mut cond_hoisted = false;
+    let mut cond_stayed = false;
+    cur_blk = "";
+    for line in t.as_str().split("\n") {
+        if line.starts_with("b") && line.contains(":") {
+            cur_blk = line;
+        } else if line.contains("load.i64") {
+            let in_pre = cur_blk == pre_blk || cur_blk.starts_with("b0(");
+            if line.contains("+8") || line.contains("+16") || line.contains("+24") {
+                if in_pre {
+                    cond_hoisted = true;
+                } else {
+                    cond_stayed = true;
+                }
+            } else if in_pre {
+                hdr_hoisted = true;
+            }
+        }
+    }
+    assert(pre_blk.len() != 0 && hdr_hoisted, t.as_str());
+    assert(!cond_hoisted && cond_stayed, t.as_str());
+    let x1: [u64; 2] = [5, 60];
+    same_result(&b, &a, "drive", x1[0..2], 60);
+    let x2: [u64; 2] = [5, 99];
+    same_result(&b, &a, "drive", x2[0..2], 0);
+    let x3: [u64; 2] = [2, 60];
+    same_result(&b, &a, "drive", x3[0..2], 0);
+}
+
+// A cold error region that branches to a shared terminal `O_PANIC` block (also reached from warm code,
+// as `dead_rep` produces) still outlines via `lopt::outline_cold`: the shared panic block duplicates
+// into the cold function while remaining alive in the caller for its warm predecessor.
+@test
+fn outline_cold_allows_shared_panic_block() {
+    let src = M"(lir ptr 8
+sym @f fn global
+sym @report fn global
+fn @f
+  sig (i64, i64, i64, i64, i64) -> i64
+b0(v0: i64, v1: i64, v2: i64, v3: i64, v4: i64):
+  v5 = iconst.i64 0
+  v6 = icmp.eq v0, v5
+  br v6, b5, b1
+b1:
+  v7 = icmp.ult v0, v1
+  br v7, b2, b3
+b2:
+  ret v0
+b3:
+  v8 = iconst.i64 7
+  v9 = add.i64 v0, v8
+  v10 = mul.i64 v9, v1
+  v11 = add.i64 v10, v2
+  v12 = mul.i64 v11, v3
+  v13 = add.i64 v12, v4
+  v14 = mul.i64 v13, v8
+  v15 = add.i64 v14, v0
+  v16 = mul.i64 v15, v1
+  v17 = add.i64 v16, v2
+  v18 = mul.i64 v17, v3
+  v19 = icmp.eq v18, v5
+  br v19, b5, b4
+b4:
+  call @report(v18) : (i64) -> void
+  unreachable
+b5:
+  panic "index out of bounds"
+)";
+    let mut err = String::new();
+    let parsed = lparse::parse(src, &mut err);
+    assert(parsed.is_some(), err.as_str());
+    let mut pk = parsed.unwrap();
+    lopt::outline_cold(&mut pk);
+    verified(&pk);
+    let c = pk.find_symbol("f.cold0");
+    assert(c != NONE && pk.syms[c as usize].cold && pk.syms[c as usize].def != NONE, "cold outlined");
+    let mut ftxt = String::new();
+    lprint::print_body(&pk, "f", &pk.bodies[pk.syms[pk.find_symbol("f") as usize].def as usize], &mut ftxt);
+    assert(ftxt.as_str().contains("call @f.cold0("), ftxt.as_str());
+    assert(ftxt.as_str().contains("panic \"index out of bounds\""), ftxt.as_str());
+    assert(!ftxt.as_str().contains("call @report"), ftxt.as_str());
+    let mut ctxt = String::new();
+    lprint::print_body(&pk, "f.cold0", &pk.bodies[pk.syms[c as usize].def as usize], &mut ctxt);
+    assert(ctxt.as_str().contains("call @report"), ctxt.as_str());
+    assert(ctxt.as_str().contains("panic \"index out of bounds\""), ctxt.as_str());
+}

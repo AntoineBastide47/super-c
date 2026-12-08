@@ -421,3 +421,77 @@ fn compact_warm_leaf_inlines_into_large_caller_at_fast() {
     let args: [u64; 2] = [5, 11];
     let _ = same_eval(&before, &after, "huge_caller", args[0..2]);
 }
+
+// A medium sole-caller (`IL_SOLE`) helper (~260 insts) called inside a warm loop of a large caller
+// (~3200 insts, above the 3000 ceiling for large sole callees but within 6000) inlines at `SPEED` and
+// `FAST`, while an oversized sole helper (> 400 insts) in the same large caller stays out-of-line.
+@test
+fn sole_loop_helper_inlines_into_large_caller() {
+    let mut lir = String::new();
+    lir.push_str("lir ptr 8\nsym @loop_sole fn local\nsym @big_sole fn local\nsym @large_loop fn global noinline\n");
+    // `@loop_sole`: ~260 insts (<= 300 at SPEED, <= 400 at FAST).
+    lir.push_str("fn @loop_sole\n  sig (i64, i64) -> i64\nb0(v0: i64, v1: i64):\n");
+    let mut p1: u32 = 0;
+    let mut nxt: u32 = 2;
+    for k in 0..255u32 {
+        let op = if (k & 1) == 0 {
+            "add.i64"
+        } else {
+            "xor.i64"
+        };
+        lir.push_str(format("  v{} = {} v{}, v1\n", nxt, op, p1).as_str());
+        p1 = nxt;
+        nxt += 1;
+    }
+    lir.push_str(format("  ret v{}\n", p1).as_str());
+    // `@big_sole`: ~430 insts (> 400 cap for callers > 3000 insts).
+    lir.push_str("fn @big_sole\n  sig (i64, i64) -> i64\nb0(v0: i64, v1: i64):\n");
+    let mut p2: u32 = 0;
+    let mut nxt2: u32 = 2;
+    for k in 0..430u32 {
+        let op = if (k & 1) == 0 {
+            "add.i64"
+        } else {
+            "xor.i64"
+        };
+        lir.push_str(format("  v{} = {} v{}, v1\n", nxt2, op, p2).as_str());
+        p2 = nxt2;
+        nxt2 += 1;
+    }
+    lir.push_str(format("  ret v{}\n", p2).as_str());
+    // `@large_loop`: ~3200 insts before the loop, calling both `@loop_sole` and `@big_sole` inside the loop.
+    lir.push_str(
+        "fn @large_loop\n  sig (i64, i64) -> i64\nb0(v0: i64, v1: i64):\n  v2 = iconst.i64 0\n  v3 = iconst.i64 1\n",
+    );
+    let mut acc: u32 = 1;
+    let mut lc: u32 = 4;
+    for k in 0..3200u32 {
+        let op = if (k & 1) == 0 {
+            "add.i64"
+        } else {
+            "xor.i64"
+        };
+        lir.push_str(format("  v{} = {} v{}, v0\n", lc, op, acc).as_str());
+        acc = lc;
+        lc += 1;
+    }
+    let iv = lc;
+    let av = lc + 1;
+    let c1 = lc + 2;
+    let c2 = lc + 3;
+    let ni = lc + 4;
+    let cond = lc + 5;
+    lir.push_str(format("  jmp b1(v2, v{})\nb1(v{}: i64, v{}: i64):\n", acc, iv, av).as_str());
+    lir.push_str(format("  v{} = call.i64 @loop_sole(v{}, v1) : (i64, i64) -> i64\n", c1, av).as_str());
+    lir.push_str(format("  v{} = call.i64 @big_sole(v{}, v1) : (i64, i64) -> i64\n", c2, c1).as_str());
+    lir.push_str(format("  v{} = add.i64 v{}, v3\n  v{} = icmp.ult v{}, v0\n", ni, iv, cond, ni).as_str());
+    lir.push_str(
+        format("  br v{}, b1(v{}, v{}), b2(v{})\nb2(v{}: i64):\n  ret v{}\n", cond, ni, c2, c2, cond + 1, cond + 1).as_str(),
+    );
+    let (before, after) = opt_with_budget(&lir, il::SPEED);
+    let txt = text_of(&after, "large_loop");
+    assert(!txt.contains("call.i64 @loop_sole"), txt.as_str());
+    assert(txt.contains("call.i64 @big_sole"), txt.as_str());
+    let args: [u64; 2] = [3, 7];
+    let _ = same_eval(&before, &after, "large_loop", args[0..2]);
+}

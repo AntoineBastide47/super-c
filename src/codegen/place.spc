@@ -952,9 +952,12 @@ pub(package) const fn result_loads(b: &Body, lv: &lv::Live, lay: &ab::CallLayout
 /// bytes), or an 8-byte integer half of (`half_part`), else NONE.
 pub(package) const fn result_part(lay: &ab::CallLayout, ptr: u32, u: Inst) u32 {
     let rl = lay.ret;
+    let sz = type_bytes(u.ty, ptr);
     for q in 0..rl.n as u32 {
         let pa = lay.parts[(rl.p0 + q) as usize];
-        if pa.off == u.c && pa.size as u32 == type_bytes(u.ty, ptr) && pa.v == is_v(u.ty) && !is_vec(u.ty) {
+        if pa.off == u.c && !is_vec(u.ty) && !in_mem(u.ty) && (pa.v == is_v(u.ty) && pa.size as u32 == sz || !pa.v && !is_v(
+            u.ty,
+        ) && sz < pa.size as u32) {
             return q;
         }
     }
@@ -2099,9 +2102,10 @@ extend Core {
                 return sp;
             }
         }
+        let sz = type_bytes(ty, self.ptr);
         for q in 0..rl.n as u32 {
             let pa = self.self_lay.parts[(rl.p0 + q) as usize];
-            if pa.off == t.c && pa.size as u32 == type_bytes(ty, self.ptr) && pa.v == is_v(ty) && !in_mem(ty) {
+            if pa.off == t.c && !in_mem(ty) && (pa.v == is_v(ty) && pa.size as u32 == sz || !pa.v && !is_v(ty) && sz < pa.size as u32) {
                 return q;
             }
         }

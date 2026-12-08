@@ -5553,7 +5553,7 @@ extend Live {
             let d = self.def_blk[x];
             // A register in every block the value is live in is a home (`assign`).
             let held = x < self.segd.len() && self.segd[x] && !self.seg_mem[x];
-            if (want[x] & (WANT_CALLEE | WANT_SCRATCH)) != 0 && !held && self.au[x] != 0 && d != NONE && self.pos[d as usize] != NONE && !self.after[d as usize] {
+            if (want[x] & (WANT_CALLEE | WANT_SCRATCH)) != 0 && (want[x] & WANT_REMAT) == 0 && !held && self.au[x] != 0 && d != NONE && self.pos[d as usize] != NONE && !self.after[d as usize] {
                 return true;
             }
         }
@@ -6535,14 +6535,91 @@ extend Live {
                 let ed = edge_of(b, t, e);
                 let tk = b.edge_target(ed);
                 let pt = self.pos[tk as usize];
-                if pt == NONE || pt as usize > p {
+                if pt == NONE {
                     continue;
                 }
                 let ps = b.blocks[tk as usize].param_start as usize;
+                if pt as usize > p {
+                    // Forward edge `k -> tk`: when a single-block value `a` dies at `k`'s terminator and
+                    // feeds `tk`'s parameter `y` on a hot edge, order `y` before `a` so `y` chooses a
+                    // register valid across its downstream range and `a` coalesces into it.
+                    if !self.greedy || self.rare[k as usize] || self.rare[tk as usize] || self.freq[tk as usize] * 4 < self.freq[k as usize] {
+                        continue;
+                    }
+                    let h = self.inner[k as usize];
+                    let same_loop = h != NONE && self.in_loop(h, tk);
+                    for j in 0..b.edge_nargs(ed) as usize {
+                        let a = self.arg(b, ed, j as u32);
+                        let y = ni + ps + j;
+                        if a == VNONE || (a & VFLAG) != 0 {
+                            continue;
+                        }
+                        if (a & VPARAM) == 0 {
+                            if self.def_blk[a as usize] != k || self.end[a as usize] != p as u32 {
+                                continue;
+                            }
+                            if same_loop {
+                                // Loop step `px -> a -> y` split across a forward edge (such as a loop's
+                                // tick-counter decrement feeding the post-check body parameter): place
+                                // body parameter `y` first (spanning body pressure/calls), then header
+                                // parameter `px` (coalescing with the back-edge), then single-block `a`.
+                                let mut px = NONE;
+                                let ua = self.ua[a as usize];
+                                for u in ua..ua + self.un[a as usize] {
+                                    let ux = self.vix(b, self.uv[u as usize]);
+                                    if ux as usize >= ni && ux as usize < nv && self.def_blk[ux as usize] == h && self.over(
+                                        b,
+                                        ux,
+                                        a,
+                                    ) && !self.reads_after(b, k, a, VPARAM | ux - ni as u32) {
+                                        px = ux;
+                                        break;
+                                    }
+                                }
+                                if px != NONE {
+                                    let top = self.kw[y].max(self.kw[a as usize]).max(self.kw[px as usize]).min(
+                                        SEG_WT - 4,
+                                    );
+                                    self.kw[y] = self.kw[y].max(top + 4);
+                                    self.kw[px as usize] = self.kw[px as usize].max(top);
+                                    continue;
+                                }
+                            }
+                            self.kw[y] = self.kw[y].max(self.kw[a as usize]);
+                        } else if same_loop {
+                            let ax = ni + (a & ~VPARAM) as usize;
+                            if ax != y && self.kw[ax] > self.wt[ax] && self.kw[ax] > self.kw[y] + 1 {
+                                self.kw[y] = self.kw[ax] - 1;
+                            }
+                        }
+                    }
+                    continue;
+                }
                 for j in 0..b.edge_nargs(ed) as usize {
                     let a = self.arg(b, ed, j as u32);
                     let y = ni + ps + j;
-                    if a == VNONE || (a & (VPARAM | VFLAG)) != 0 {
+                    if a == VNONE || (a & VFLAG) != 0 {
+                        continue;
+                    }
+                    if (a & VPARAM) != 0 {
+                        // A body/latch parameter passed back to a loop header parameter: when the body
+                        // parameter crosses a call that the header parameter does not (or the header
+                        // parameter dies before the body parameter's block), place the body parameter
+                        // first so both share a register valid through the loop body.
+                        if self.greedy && self.inner[tk as usize] == tk && self.in_loop(tk, k) && !self.rare[k as usize] {
+                            let ax = ni + (a & ~VPARAM) as usize;
+                            if ax != y {
+                                let ak = self.def_blk[ax];
+                                let ap = self.pos[ak as usize];
+                                if ap != NONE && ap > pt && ap <= p as u32 && self.in_loop(tk, ak) && !self.rare[ak as usize] {
+                                    let a_call = self.kc[p + 1] > self.kc[ap as usize];
+                                    let y_no_call = self.kc[ap as usize] == self.kc[pt as usize];
+                                    if self.end[y] < ap || y_no_call && a_call {
+                                        self.kw[ax] = self.kw[ax].max((self.kw[y] + 1).min(SEG_WT - 1));
+                                    }
+                                }
+                            }
+                        }
                         continue;
                     }
                     let ak = self.def_blk[a as usize];
@@ -6853,7 +6930,7 @@ extend Live {
                 continue;
             }
             self.hints(b, x as u32, dp, st, own);
-            if (w & WANT_REMAT) != 0 && !bound && all != 0 && (all & ~cs) == 0 && (any & ~cs) != 0 {
+            if (w & WANT_REMAT) != 0 && !bound && all != 0 && (all & (~cs | cused)) == 0 && (any & ~cs) != 0 {
                 let (br, _gain) = self.pick_span(b, dp, st, any & ~cs, sets, cused, pinm);
                 if br != REG_NONE {
                     cused |= sets.saved(br);
@@ -6910,6 +6987,17 @@ extend Live {
                     self.cs_defer.push(x as u32);
                 } else if !whole {
                     let _ = self.past_put(b, w, caps, sets, x as u32, dp, st, own, pinm, keep, stored, cused, 0);
+                }
+                continue;
+            }
+            if (w & WANT_REMAT) != 0 {
+                let (br, _gain) = self.pick_span(b, dp, st, any, sets, cused, pinm);
+                if br != REG_NONE {
+                    cused |= sets.saved(br);
+                    self.seg_put(b, caps, sets, x, dp, br);
+                    self.seg_mem[x] = true;
+                } else if !bound && (any & cs & ~cused) != 0 {
+                    self.cs_defer.push(x as u32);
                 }
                 continue;
             }
@@ -7081,7 +7169,7 @@ extend Live {
                             fill(&mut self.lbest, nl, true);
                             self.seg_put(b, caps, sets, x, dp, r);
                             pair_gain += g;
-                        } else if !whole && any != 0 {
+                        } else if (!whole || (w & WANT_REMAT) != 0) && any != 0 {
                             let mut bg: u64 = 0;
                             let mut br = REG_NONE;
                             let mut left = any;

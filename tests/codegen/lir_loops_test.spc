@@ -19824,3 +19824,409 @@ b3:
     let aargs: []u64 = [16];
     same_outcome(&b, &a, "drive_alias", aargs, 1, false);
 }
+
+// Outer loops (including one whose body starts at an inner loop header), loops without a preheader (from a
+// conditional branch or two outside entries), and multi-latch loops all rotate into bottom-tested form
+// while staying within the compact header cap.
+@test
+fn outer_no_preheader_and_multi_latch_loops_rotate() {
+    let src = M"(lir ptr 8
+sym @nested_direct fn global
+sym @nested_body fn global
+sym @from_branch fn global
+sym @two_entries fn global
+sym @multi_latch fn global
+sym @tick_and_ovf fn global
+sym @outer_cap fn global
+sym @outer_call fn global
+sym @helper fn global noinline
+sym @triple_nested fn global
+fn @helper
+  sig (i64) -> i64
+b0(v0: i64):
+  v1 = iconst.i64 1
+  v2 = add.i64 v0, v1
+  ret v2
+fn @nested_direct
+  sig (i64, i64) -> i64
+b0(v0: i64, v1: i64):
+  v2 = iconst.i64 0
+  v3 = iconst.i64 1
+  jmp b1(v2, v2)
+b1(v4: i64, v5: i64):
+  v6 = icmp.ult v4, v0
+  br v6, b2(v2, v5), b5
+b2(v7: i64, v8: i64):
+  v9 = icmp.ult v7, v1
+  br v9, b3, b4
+b3:
+  v10 = add.i64 v8, v4
+  v11 = add.i64 v10, v7
+  v12 = add.i64 v7, v3
+  jmp b2(v12, v11)
+b4:
+  v13 = add.i64 v4, v3
+  jmp b1(v13, v8)
+b5:
+  ret v5
+fn @nested_body
+  sig (i64, i64) -> i64
+b0(v0: i64, v1: i64):
+  v2 = iconst.i64 0
+  v3 = iconst.i64 1
+  jmp b1(v2, v2)
+b1(v4: i64, v5: i64):
+  v6 = icmp.ult v4, v0
+  br v6, b2, b6
+b2:
+  v7 = add.i64 v5, v3
+  jmp b3(v2, v7)
+b3(v8: i64, v9: i64):
+  v10 = icmp.ult v8, v1
+  br v10, b4, b5
+b4:
+  v11 = add.i64 v9, v8
+  v12 = add.i64 v8, v3
+  jmp b3(v12, v11)
+b5:
+  v13 = add.i64 v4, v3
+  jmp b1(v13, v9)
+b6:
+  ret v5
+fn @from_branch
+  sig (i64, i64) -> i64
+b0(v0: i64, v1: i64):
+  v2 = iconst.i64 0
+  v3 = iconst.i64 1
+  v4 = icmp.ne v1, v2
+  br v4, b1(v2, v2), b3(v2)
+b1(v5: i64, v6: i64):
+  v7 = icmp.ult v5, v0
+  br v7, b2, b3(v6)
+b2:
+  v8 = add.i64 v6, v5
+  v9 = add.i64 v5, v3
+  jmp b1(v9, v8)
+b3(v10: i64):
+  ret v10
+fn @two_entries
+  sig (i64, i64) -> i64
+b0(v0: i64, v1: i64):
+  v2 = iconst.i64 0
+  v3 = iconst.i64 1
+  v4 = iconst.i64 2
+  v5 = icmp.ne v1, v2
+  br v5, b1, b2
+b1:
+  jmp b3(v2, v3)
+b2:
+  jmp b3(v3, v4)
+b3(v6: i64, v7: i64):
+  v8 = icmp.ult v6, v0
+  br v8, b4, b5
+b4:
+  v9 = add.i64 v7, v6
+  v10 = add.i64 v6, v3
+  jmp b3(v10, v9)
+b5:
+  ret v7
+fn @multi_latch
+  sig (i64) -> i64
+b0(v0: i64):
+  v1 = iconst.i64 0
+  v2 = iconst.i64 1
+  v3 = iconst.i64 3
+  jmp b1(v1, v1)
+b1(v4: i64, v5: i64):
+  v6 = icmp.ult v4, v0
+  br v6, b2, b5
+b2:
+  v7 = and.i64 v4, v2
+  v8 = icmp.eq v7, v1
+  br v8, b3, b4
+b3:
+  v9 = add.i64 v4, v2
+  jmp b1(v9, v5)
+b4:
+  v10 = add.i64 v5, v4
+  v11 = add.i64 v10, v3
+  v12 = add.i64 v4, v2
+  jmp b1(v12, v11)
+b5:
+  ret v5
+fn @tick_and_ovf
+  sig (i64, i64) -> i64
+b0(v0: i64, v1: i64):
+  v2 = iconst.i64 0
+  v3 = iconst.i64 1
+  v4 = icmp.ne v1, v2
+  br v4, b1(v2, v2, v1), b6(v2)
+b1(v5: i64, v6: i64, v7: i64):
+  v8 = icmp.ult v5, v0
+  br v8, b2, b6(v6)
+b2:
+  v9 = sub.i64 v7, v3
+  v10 = icmp.eq v9, v2
+  br v10, b3, b4(v9)
+b3:
+  v11 = add.i64 v9, v1
+  jmp b4(v11)
+b4(v12: i64):
+  v13 = add.i64 v6, v5
+  v14, v15 = addo.u.i64 v5, v3
+  br v15, b5, b1(v14, v13, v12)
+b5:
+  panic "overflow"
+b6(v16: i64):
+  ret v16
+fn @outer_cap
+  sig (i64, i64) -> i64
+b0(v0: i64, v1: i64):
+  v2 = iconst.i64 0
+  v3 = iconst.i64 1
+  v4 = iconst.i64 7
+  jmp b1(v2, v2)
+b1(v5: i64, v6: i64):
+  v7 = add.i64 v5, v3
+  v8 = mul.i64 v7, v4
+  v9 = xor.i64 v8, v5
+  v10 = add.i64 v9, v3
+  v11 = icmp.ult v5, v0
+  br v11, b2(v2, v6), b5
+b2(v12: i64, v13: i64):
+  v14 = icmp.ult v12, v1
+  br v14, b3, b4
+b3:
+  v15 = add.i64 v13, v10
+  v16 = add.i64 v12, v3
+  jmp b2(v16, v15)
+b4:
+  v17 = add.i64 v5, v3
+  jmp b1(v17, v13)
+b5:
+  ret v6
+fn @outer_call
+  sig (i64, i64) -> i64
+b0(v0: i64, v1: i64):
+  v2 = iconst.i64 0
+  v3 = iconst.i64 1
+  jmp b1(v2, v2)
+b1(v4: i64, v5: i64):
+  v6 = call.i64 @helper(v4) : (i64) -> i64
+  v7 = icmp.ult v6, v0
+  br v7, b2(v2, v5), b5
+b2(v8: i64, v9: i64):
+  v10 = icmp.ult v8, v1
+  br v10, b3, b4
+b3:
+  v11 = add.i64 v9, v6
+  v12 = add.i64 v8, v3
+  jmp b2(v12, v11)
+b4:
+  v13 = add.i64 v4, v3
+  jmp b1(v13, v9)
+b5:
+  ret v5
+fn @triple_nested
+  sig (i64, i64, i64) -> i64
+b0(v0: i64, v1: i64, v2: i64):
+  v3 = iconst.i64 0
+  v4 = iconst.i64 1
+  jmp b1(v3, v3)
+b1(v5: i64, v6: i64):
+  v7 = icmp.ult v5, v0
+  br v7, b2(v3, v6), b7
+b2(v8: i64, v9: i64):
+  v10 = icmp.ult v8, v1
+  br v10, b3(v3, v9), b6
+b3(v11: i64, v12: i64):
+  v13 = icmp.ult v11, v2
+  br v13, b4, b5
+b4:
+  v14 = add.i64 v12, v5
+  v15 = add.i64 v14, v8
+  v16 = add.i64 v15, v11
+  v17 = add.i64 v11, v4
+  jmp b3(v17, v16)
+b5:
+  v18 = add.i64 v8, v4
+  jmp b2(v18, v12)
+b6:
+  v19 = add.i64 v5, v4
+  jmp b1(v19, v9)
+b7:
+  ret v6
+)";
+    let (b, a) = optimized(src, ROTATE);
+    // Nested loops (direct entry into inner header and body before inner loop): both outer and inner rotate,
+    // leaving folded `icmp.ne` entry guards and bottom-tested `icmp.ult` latches with no loop back-edge `jmp`.
+    let nd = text_of(&a, "nested_direct");
+    assert(count(&nd, "icmp.ne") == 2 && count(&nd, "icmp.ult") == 2 && count(&nd, "jmp ") <= 1, nd.as_str());
+    let nb = text_of(&a, "nested_body");
+    assert(count(&nb, "icmp.ne") == 3 && count(&nb, "icmp.ult") == 1 && count(&nb, "jmp ") <= 1, nb.as_str());
+    // Loops without a preheader (from a conditional branch or two outside entries) rotate to bottom-tested form.
+    let fb = text_of(&a, "from_branch");
+    assert(count(&fb, "jmp ") == 0 && count(&fb, "icmp.ult") == 1, fb.as_str());
+    let te = text_of(&a, "two_entries");
+    assert(count(&te, "icmp.ult") == 2 && !te.contains("jmp b3"), te.as_str());
+    // Multi-latch loop rotates: initial `0 < v0` folds to `icmp.ne v0, 0` before the loop.
+    let ml = text_of(&a, "multi_latch");
+    assert(count(&ml, "icmp.ne v0") == 1 && count(&ml, "icmp.ult") == 1, ml.as_str());
+    // Loop without preheader whose body holds a tick check and checked-add latch rotates.
+    let to = text_of(&a, "tick_and_ovf");
+    assert(count(&to, "icmp.ne v0") == 1 && count(&to, "icmp.ult") == 1, to.as_str());
+    // Outer loop with 5-instruction header or a call in the header stays unrotated (inner loop still rotates).
+    let oc = text_of(&a, "outer_cap");
+    assert(count(&oc, "mul.i64") == 1 && count(&oc, "xor.i64") == 1, oc.as_str());
+    let ocl = text_of(&a, "outer_call");
+    assert(count(&ocl, "call.i64 @helper") == 1, ocl.as_str());
+    // Three-level nested loop rotates every level cleanly.
+    let tn = text_of(&a, "triple_nested");
+    assert(count(&tn, "icmp.ne") == 3 && count(&tn, "icmp.ult") == 3 && count(&tn, "jmp ") <= 2, tn.as_str());
+    for pair in [(0u64, 0u64), (0, 3), (3, 0), (1, 1), (4, 5)] {
+        let args: []u64 = [pair.0, pair.1];
+        same_as(&b, &a, "nested_direct", args);
+        same_as(&b, &a, "nested_body", args);
+        same_as(&b, &a, "from_branch", args);
+        same_as(&b, &a, "two_entries", args);
+        same_as(&b, &a, "outer_cap", args);
+        same_as(&b, &a, "outer_call", args);
+    }
+    for n in [0u64, 1, 2, 5, 10] {
+        let a1: []u64 = [n];
+        same_as(&b, &a, "multi_latch", a1);
+        let a2: []u64 = [n, 3];
+        same_as(&b, &a, "tick_and_ovf", a2);
+    }
+    let a0: []u64 = [4, 0];
+    same_as(&b, &a, "tick_and_ovf", a0);
+    for t in [(0u64, 2u64, 3u64), (2, 0, 3), (2, 3, 0), (3, 4, 2)] {
+        let args: []u64 = [t.0, t.1, t.2];
+        same_as(&b, &a, "triple_nested", args);
+    }
+}
+
+// Nested rotation closes loop values read past an outer exit (including an inner loop that breaks directly
+// out of the outer loop) without out-of-bounds dominator lookups on landing blocks, and caps multi-latch
+// headers at 4 instructions without calls.
+@test
+fn nested_loop_rotation_preserves_exit_values_and_caps() {
+    let src = M"(lir ptr 8
+sym @inner_break_outer fn global
+sym @multi_latch_cap fn global
+fn @inner_break_outer
+  sig (i64, i64, i64) -> i64
+b0(v0: i64, v1: i64, v2: i64):
+  v3 = iconst.i64 0
+  v4 = iconst.i64 1
+  jmp b1(v3, v3)
+b1(v5: i64, v6: i64):
+  v7 = icmp.ult v5, v0
+  br v7, b2(v3, v6), b7
+b2(v8: i64, v9: i64):
+  v10 = icmp.ult v8, v1
+  br v10, b3, b5
+b3:
+  v11 = add.i64 v5, v8
+  v12 = icmp.eq v11, v2
+  br v12, b6, b4
+b4:
+  v13 = add.i64 v9, v8
+  v14 = add.i64 v8, v4
+  jmp b2(v14, v13)
+b5:
+  v15 = add.i64 v5, v4
+  jmp b1(v15, v9)
+b6:
+  v16 = add.i64 v9, v5
+  v17 = add.i64 v16, v8
+  ret v17
+b7:
+  ret v6
+fn @multi_latch_cap
+  sig (i64) -> i64
+b0(v0: i64):
+  v1 = iconst.i64 0
+  v2 = iconst.i64 1
+  v3 = iconst.i64 5
+  jmp b1(v1, v1)
+b1(v4: i64, v5: i64):
+  v6 = add.i64 v4, v2
+  v7 = mul.i64 v6, v3
+  v8 = xor.i64 v7, v4
+  v9 = add.i64 v8, v2
+  v10 = icmp.ult v4, v0
+  br v10, b2, b5
+b2:
+  v11 = and.i64 v4, v2
+  v12 = icmp.eq v11, v1
+  br v12, b3, b4
+b3:
+  v13 = add.i64 v4, v2
+  jmp b1(v13, v5)
+b4:
+  v14 = add.i64 v5, v9
+  v15 = add.i64 v4, v2
+  jmp b1(v15, v14)
+b5:
+  ret v5
+)";
+    let (b, a) = optimized(src, ROTATE);
+    let ibo = text_of(&a, "inner_break_outer");
+    assert(count(&ibo, "icmp.ult") == 2 && count(&ibo, "icmp.ne") == 2, ibo.as_str());
+    // Multi-latch loop with a 5-instruction header stays unrotated (mul/xor not duplicated).
+    let mlc = text_of(&a, "multi_latch_cap");
+    assert(count(&mlc, "mul.i64") == 1 && count(&mlc, "xor.i64") == 1, mlc.as_str());
+    for t in [(0u64, 3u64, 1u64), (3, 0, 1), (4, 4, 2), (4, 4, 99), (5, 3, 5)] {
+        let args: []u64 = [t.0, t.1, t.2];
+        same_as(&b, &a, "inner_break_outer", args);
+    }
+    for n in [0u64, 1, 2, 7] {
+        let args: []u64 = [n];
+        same_as(&b, &a, "multi_latch_cap", args);
+    }
+}
+
+// Rotating an outer loop moves reads of an inner loop's value from an outside exit block onto an exit edge
+// inside the outer loop; rotating that inner loop in the same pass must still close those moved reads.
+@test
+fn outer_close_then_inner_rotate_preserves_inner_param() {
+    let src = M"(lir ptr 8
+sym @outer_inner_exit fn global
+fn @outer_inner_exit
+  sig (i64, i64) -> i64
+b0(v0: i64, v1: i64):
+  v2 = iconst.i64 0
+  v3 = iconst.i64 1
+  jmp b1(v2)
+b1(v4: i64):
+  v5 = icmp.ult v4, v0
+  br v5, b2, b7
+b2:
+  jmp b3(v2, v2)
+b3(v6: i64, v7: i64):
+  v8 = icmp.ult v6, v1
+  br v8, b4, b5
+b4:
+  v9 = add.i64 v6, v3
+  v10 = add.i64 v7, v9
+  jmp b3(v9, v10)
+b5:
+  v11 = icmp.eq v4, v3
+  br v11, b8, b6
+b6:
+  v12 = add.i64 v4, v3
+  jmp b1(v12)
+b7:
+  ret v2
+b8:
+  ret v7
+)";
+    let (b, a) = optimized(src, ROTATE);
+    let t = text_of(&a, "outer_inner_exit");
+    assert(count(&t, "icmp.ult") == 2 && count(&t, "icmp.ne") == 2, t.as_str());
+    for p in [(0u64, 3u64), (1, 4), (2, 0), (2, 1), (2, 5), (4, 3)] {
+        let args: []u64 = [p.0, p.1];
+        same_as(&b, &a, "outer_inner_exit", args);
+    }
+}
