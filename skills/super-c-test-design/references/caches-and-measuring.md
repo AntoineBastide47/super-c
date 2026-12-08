@@ -3,14 +3,14 @@
 ## Caches
 
 - The suite shares one cache base (`SC_CACHE_DIR`, set by `super-c test` to `SC_TEST_CACHE_DIR`,
-  else `<out-dir>/test/cache`, deleted on exit). Give fixture projects a fixed name so they share
-  the root (`app` compiles only its own units; script builds share `.scripts`).
+  else `<out-dir>/test/cache`, deleted on exit): all fixture projects and scripts share
+  `<base>/.prelude/` and `<base>/.prove/`.
 - Small programs emit one C unit (`__sc_unity.c`). Set `SC_UNITY_MAX=0` (`cli::set_env`) to test
   individual `--emit-c` units, or `SC_UNITY_MAX=1` to test packs.
 - Disable a cache (`SC_NO_CACHE=1`, `SC_NO_EMIT_CACHE`, `SC_NO_TU_CACHE`) only when asserting on
   that cache, and name the reason. Leaving caches on also tests cache keys.
 - Tests checking cache behavior set their own `SC_CACHE_DIR` under their scratch directory.
-- The checked std prelude is cached at `<root>/prelude/`: builds type-check only the program and
+- The checked std prelude is cached at `<base>/.prelude/`: builds type-check only the program and
   lower/borrow-check only reached std bodies (`Package::bc_lazy`). Tests that edit std or use a
   custom std tree set their own `SC_CACHE_DIR` (see `tests/cli/prelude_image_test.spc`).
 

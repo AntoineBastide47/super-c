@@ -18334,7 +18334,7 @@ fn c_types(m: ModuleId, a: &Ast, list: NodeList, work: &mut Vector<DefId>) {
 /// (`Package::spec_user`). `p` holds no module yet and `e` is its engine, which takes the prelude's
 /// deferred checks. The prelude checks under the engine's default evaluation budgets, not the
 /// build's: they bound the program's constants, not std's. `jobs` is the requested worker count,
-/// `cache` the build's cache root (`objcache::object_cache_dir`; empty: no image is kept). False, with
+/// `cache` the prelude cache directory (`objcache::prelude_dir`; empty: no image is kept). False, with
 /// the errors logged, when the prelude does not check.
 pub(package) fn prelude_stage(
     p: &mut loader::Package,

@@ -8,7 +8,7 @@
 | `SC_BUILD_STATS` | Append one JSON phase-timing and RSS record per build (`-` = stderr; `src/driver/stats.spc`) |
 | `SC_BUILD_MEM` | With `SC_BUILD_STATS`: enable runtime allocation counters per phase (slower; not for timing runs) |
 | `SC_STD_DIR` | Override `std/` path (`ffi/` resolves beside it; `exe_std_dir` in `src/main.spc`) |
-| `SC_CACHE_DIR` | Override build cache base (prelude images under `prelude/`, shared proofs under `.prove/`) |
+| `SC_CACHE_DIR` | Override build cache base (prelude images under `.prelude/`, shared proofs under `.prove/`) |
 | `SC_NO_CACHE` | Disable prelude image and shared proof caches |
 | `SC_TEST_CACHE_DIR` | Persistent cache base for `super-c test` subprocesses (default `<out-dir>/test/cache`) |
 | `SC_NO_EMIT_CACHE` | Disable the `.emit_stamp` fast path |

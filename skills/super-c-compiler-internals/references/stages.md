@@ -17,7 +17,7 @@ no-ops in normal builds.
   (`launch`, `select`, `parallel for`), `@derive` items, and build-constant sites (`Ast.bc_sites`).
 - **Two-stage prelude load (`prelude_stage` + `load_user`):** checks the prelude + generated
   `__std::build` module (keyed by target/arch/profile/`build_cfg`) once, persists/loads it via
-  `driver::prelude_image` (`<root>/prelude/`), then loads user modules starting at
+  `driver::prelude_image` (`<base>/.prelude/`), then loads user modules starting at
   `Package.root_module`. Later stages skip prelude work via `Package.carry` and `index_append`.
 
 ## 2. Platform Filter (`platform_filter`)

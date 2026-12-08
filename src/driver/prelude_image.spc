@@ -3,16 +3,15 @@
 // its own package before its second stage, so a build that loads the image from the cache and one that
 // checks the prelude itself continue from the same state.
 //
-// A cached image is a file of the build cache root's `prelude` directory, named by the hash of what the
-// prelude stage reads besides the std files (the std directory as given and the build settings) and by
-// the compiler that wrote it. It records the std files it was checked from (content hashes, and their
-// modification times with the time before the load read them), the directories their imports were looked
-// up in (listings) and the path of the compiler; a reader compares the files and directories and checks
-// the prelude again on any difference. A file whose modification time is unchanged and was more than
-// SAME_SECOND before the load keeps its hash unread, as the emit stamp's inputs do: an edit after the
-// load gives the file a later time. A read touches it, the cache
-// sweep deletes the stale images and the idle ones beyond the most recent (`sweep`), and SC_NO_CACHE
-// turns the cache off.
+// A cached image is a file in `<cache base>/.prelude` (`objcache::prelude_dir`), named by the hash of
+// what the prelude stage reads besides the std files (the std directory as given and the build settings)
+// and by the compiler that wrote it. It records the std files it was checked from (content hashes, and
+// their modification times with the time before the load read them), the directories their imports were
+// looked up in (listings) and the path of the compiler; a reader compares the files and directories and
+// checks the prelude again on any difference. A file whose modification time is unchanged and was more
+// than SAME_SECOND before the load keeps its hash unread, as the emit stamp's inputs do: an edit after
+// the load gives the file a later time. A read touches it, the cache sweep deletes the stale images and
+// the idle ones beyond the most recent (`sweep`), and SC_NO_CACHE turns the cache off.
 import module::loader as loader;
 import std::platform::fs;
 import ir::interp as iri;
@@ -45,7 +44,7 @@ pub(package) fn key(p: &loader::Package, std_dir: str, target: i32) u64 {
     h = skey_mix(h, p.test_build as u64);
     h = skey_mix(h, p.cg_on & bman::CG_BLOCK_COUNTS);
     h = skey_mix(h, p.bootstrap as u64);
-    h = mix_str(h, &p.profile);
+    h = mix_str(h, p.profile_name());
     h = skey_mix(h, p.profiles.len() as u64);
     for i in 0..p.profiles.len() {
         h = mix_str(h, p.profiles.at(i).as_str());
@@ -59,20 +58,18 @@ const fn mix_str(h: u64, s: str) u64 {
     return skey_mix(fnv_cont(h, s), s.len() as u64);
 }
 
-/// The compiler identity (`compiler_id`) the image cache keys on; 0 when the object cache is off (`cache`,
-/// the build's cache root, is empty), so a build without it does not hash the compiler.
-pub(package) fn cache_id(cache: str) u64 {
-    if cache.len() == 0 {
+/// The compiler identity (`compiler_id`) the image cache keys on; 0 when the prelude cache is off (`dir`
+/// is empty), so a build without it does not hash the compiler.
+pub(package) fn cache_id(dir: str) u64 {
+    if dir.len() == 0 {
         return 0;
     }
     return compiler_id();
 }
 
-// The file of the image for `key` written by compiler `cid` in cache root `cache`.
-fn image_path(cache: str, key: u64, cid: u64) String {
-    let mut p = loader::join2(cache, "prelude/");
-    p.push_str(image_name(key, cid).as_str());
-    return p;
+// The file of the image for `key` written by compiler `cid` in prelude cache directory `dir`.
+fn image_path(dir: str, key: u64, cid: u64) String {
+    return loader::join2(dir, image_name(key, cid).as_str());
 }
 
 // The file name of the image for `key` written by compiler `cid`.
@@ -303,11 +300,11 @@ fn header(key: u64, cid: u64, payload: &String) Writer {
     return w;
 }
 
-/// Store `img` in cache root `cache` under `key` for compiler `cid` (`compiler_id`) with the dependencies
-/// of `q`, the package that checked it from `std_dir`, whose listing had identity `std_id` (`dir_id`) before the load. A
-/// failed write only makes the next build check the prelude again.
+/// Store `img` in prelude cache directory `dir` under `key` for compiler `cid` (`compiler_id`) with the
+/// dependencies of `q`, the package that checked it from `std_dir`, whose listing had identity `std_id`
+/// (`dir_id`) before the load. A failed write only makes the next build check the prelude again.
 pub(package) fn write(
-    cache: str,
+    dir: str,
     key: u64,
     cid: u64,
     q: &loader::Package,
@@ -316,18 +313,19 @@ pub(package) fn write(
     taken: i64,
     img: &String,
 ) {
-    let path = image_path(cache, key, cid);
+    let path = image_path(dir, key, cid);
     let mut w = header(key, cid, img);
     deps_of(q, std_dir, std_id, taken).save(&mut w);
     w.align();
-    mkdir_p(loader::dirname_of(&path));
+    mkdir_p(dir);
     let _ = write_file_atomic_parts(&path, &w.buf, img.as_str());
 }
 
-/// The image file in cache root `cache` for `key` that compiler `cid` wrote and whose std files are
-/// current, and the offset of its payload (16-byte aligned, as `load` reads it); None when there is none.
-pub(package) fn read(cache: str, key: u64, cid: u64, at: &mut usize) Option<String> {
-    let path = image_path(cache, key, cid);
+/// The image file in prelude cache directory `dir` for `key` that compiler `cid` wrote and whose std
+/// files are current, and the offset of its payload (16-byte aligned, as `load` reads it); None when
+/// there is none.
+pub(package) fn read(dir: str, key: u64, cid: u64, at: &mut usize) Option<String> {
+    let path = image_path(dir, key, cid);
     let body = loader::read_file(&path);
     if body.is_none() {
         return None;
@@ -382,19 +380,18 @@ const fn kept_newer(a: &Kept, b: &Kept) i32 {
     return 0;
 }
 
-/// Delete the images below cache root `root` that no build reads again: those of another format or
-/// name, those whose compiler no longer is at the path it recorded, and those whose std files changed (a
-/// reader checks the prelude again); then those unused for IMAGE_IDLE before `now` beyond the IMAGE_KEEP
-/// most recently used, and temp files left for ocache::TMP_IDLE. It reads the head of each image
-/// (`HEAD_READ`), not its payload. A copy of a compiler that moved checks the prelude once more.
-pub(package) fn sweep(root: str, now: i64) {
-    let dir = loader::join2(root, "prelude");
-    let names = list_dir(&dir, false).unwrap_or(Vector::<String>::new());
+/// Delete the images in prelude cache directory `dir` that no build reads again: those of another format
+/// or name, those whose compiler no longer is at the path it recorded, and those whose std files changed
+/// (a reader checks the prelude again); then those unused for IMAGE_IDLE before `now` beyond the
+/// IMAGE_KEEP most recently used, and temp files left for ocache::TMP_IDLE. It reads the head of each
+/// image (`HEAD_READ`), not its payload. A copy of a compiler that moved checks the prelude once more.
+pub(package) fn sweep(dir: str, now: i64) {
+    let names = list_dir(dir, false).unwrap_or(Vector::<String>::new());
     let mut ids = Ids::new();
     let mut kept = Vector::<Kept>::new();
     for i in 0..names.len() {
         let n = names.at(i).as_str();
-        let p = loader::join2(&dir, n);
+        let p = loader::join2(dir, n);
         let mut mt: i64 = 0;
         if n.ends_with(".tmp") {
             if now - file_mtime(&p) >= ocache::TMP_IDLE {
@@ -409,7 +406,7 @@ pub(package) fn sweep(root: str, now: i64) {
     kept.sort_by(kept_newer);
     for i in IMAGE_KEEP..kept.len() {
         if now - kept[i].mt >= IMAGE_IDLE {
-            let p = loader::join2(&dir, &kept.at(i).name);
+            let p = loader::join2(dir, &kept.at(i).name);
             let _ = fs::unlink(&p);
         }
     }

@@ -1896,7 +1896,7 @@ enum Mode {
     MODE_LINT, // `super-c lint [--fix] [--const] [--proofs] [<path>...]` (no path: the whole project)
     MODE_COMMAND, // `super-c command <name>`: run a build.toml [command.NAME]
     MODE_RUN, // `super-c run [--profile=P]`: build the project, then execute its binary (cargo run)
-    MODE_CLEAN, // `super-c clean [--full]`: sweep the global cache and build.toml outputs, or remove them
+    MODE_CLEAN, // `super-c clean [--full]`: sweep the global cache and build.toml outputs, or remove build/
     MODE_TEST, // `super-c test`: tests/ by convention
     MODE_BENCH, // `super-c bench`: a generated runner over bench/'s `pub @bench` fns
     MODE_LSP, // `super-c lsp`: language server over stdio
@@ -2103,7 +2103,7 @@ COMMANDS:
     test [<file>]          build and run the test suite (tests/ by convention), or a file's @test functions
     bench                  build and run the benchmarks (bench/ by convention)
     command <name>         run a [command.NAME] from build.toml
-    clean [--full]         sweep the global cache and build/ (--full: delete both instead)
+    clean [--full]         sweep the global cache and build/ (--full: delete build/ instead)
     fmt  [<path>...]       format source in place (or verify with --check)
     lint [<path>...]       report lint warnings (apply fixes with --fix)
     lsp                    run the language server over stdio
@@ -2217,7 +2217,7 @@ pub(package) fn run(argv: Vector<str>, tools: Option<LintTools>) i32 {
     let mut vendor_dir = "."; // vendor: --dir=, the project root vendored into
     let mut vendor_ref = ""; // vendor: --ref=, the branch, tag or commit pinned for a git source
     let mut vendor_force = false; // vendor: --force, replace an existing vendor/<name>
-    let mut clean_full = false; // clean: --full, remove the out-dir and the global cache instead of sweeping
+    let mut clean_full = false; // clean: --full, remove the out-dir and emitted trees instead of sweeping
     let mut transpiler = ""; // build/release: --transpiler=CMD, the command that runs the transpile step
     let mut emit_c = false; // build/release: --emit-c, write the program's C and nothing more
     let mut emit_sub = ""; // transpile form: --emit-sub=SUB, the tree an engine's --transpiler writes

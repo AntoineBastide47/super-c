@@ -1,6 +1,6 @@
-// The build cache shared by the build engine and script builds: its base and each project's root (the
-// prelude images live there), the 128-bit key mix, and the executable search of PATH. Its retention
-// lives in build_system::build (`sweep`).
+// The build cache shared by the build engine and script builds: its base and shared directories
+// (`.prelude` for prelude images, `.prove` for proof records), the 128-bit key mix, and the executable
+// search of PATH. Its retention lives in build_system::build (`sweep`).
 import stdlib;
 import driver_shim as shim;
 import std::platform::fs;
@@ -12,15 +12,6 @@ import target::table as tgt;
 
 /// A temp file an interrupted install left behind is removed after this many seconds.
 pub(package) const TMP_IDLE: i64 = 3600;
-/// The cache root of project `project` (`cache_root`), or empty when caching is disabled
-/// (SC_NO_CACHE set, or no resolvable home).
-pub(package) fn object_cache_dir(project: str) String {
-    let off = stdlib::getenv("SC_NO_CACHE");
-    if off != null && unsafe *off != 0 as char {
-        return String::new();
-    }
-    return cache_root(project);
-}
 
 /// The build cache base: $SC_CACHE_DIR, else <home>/.super-c/cache; empty when no home resolves.
 pub(package) fn cache_base() String {
@@ -39,46 +30,36 @@ pub(package) fn cache_base() String {
     return out;
 }
 
-/// The directory of the proof records below the cache base, which every project's builds share (the
-/// proof key holds each module's sources and the compiler): empty when caching is disabled.
-pub(package) fn prove_dir() String {
-    if object_cache_dir("").len() == 0 {
+// `<base>/<name>`, or empty when caching is disabled (SC_NO_CACHE set, or no resolvable home).
+fn cache_subdir(name: str) String {
+    let off = stdlib::getenv("SC_NO_CACHE");
+    if off != null && unsafe *off != 0 as char {
         return String::new();
     }
-    let base = cache_base();
-    return loader::join2(&base, PROVE_DIR);
-}
-
-/// The proof records' directory name below the cache base.
-pub(package) const PROVE_DIR: str<'static> = ".prove";
-
-/// The cache directory of script builds below the cache base.
-pub(package) const SCRIPTS_DIR: str<'static> = ".scripts";
-
-/// The cache root of project `project` (its `bin`, else its `[lib]` name; empty for a script build):
-/// `<base>/<project>` (`project_dir`), so each project's sweep sees only its own files; empty when no
-/// base resolves. The prelude images live under `prelude`.
-pub(package) fn cache_root(project: str) String {
     let base = cache_base();
     if base.len() == 0 {
         return base;
     }
-    return loader::join2(&base, project_dir(project).as_str());
+    return loader::join2(&base, name);
 }
 
-/// The directory name of project `project` below the cache base: SCRIPTS_DIR for a script build (an
-/// empty name); else the name with each byte outside `[A-Za-z0-9._-]` and a leading `.` made `_`.
-pub(package) fn project_dir(project: str) String {
-    if project.len() == 0 {
-        return String::from_str(SCRIPTS_DIR);
-    }
-    let mut out = String::with_capacity(project.len());
-    for i in 0..project.len() {
-        let c = project[i];
-        let ok = c >= b'a' && c <= b'z' || c >= b'A' && c <= b'Z' || c >= b'0' && c <= b'9' || c == b'-' || c == b'_' || c == b'.' && i != 0;
-        out.push_byte(pick(ok, c, b'_'));
-    }
-    return out;
+/// The prelude images' directory name below the cache base.
+pub(package) const PRELUDE_DIR: str<'static> = ".prelude";
+
+/// The proof records' directory name below the cache base.
+pub(package) const PROVE_DIR: str<'static> = ".prove";
+
+/// The directory of the checked prelude images below the cache base, which every project and script
+/// shares (the key holds the std directory, build settings, and compiler): empty when caching is
+/// disabled.
+pub(package) fn prelude_dir() String {
+    return cache_subdir(PRELUDE_DIR);
+}
+
+/// The directory of the proof records below the cache base, which every project's builds share (the
+/// proof key holds each module's sources and the compiler): empty when caching is disabled.
+pub(package) fn prove_dir() String {
+    return cache_subdir(PROVE_DIR);
 }
 
 /// The real path of `p`; empty when it does not resolve.

@@ -75,11 +75,11 @@ keys (last wins). Both key the emit stamp and native object keys. `-march=C` ali
 
 ## Build Cache, Proofs, and Wasm C Library
 
-- **Cache layout (`$SC_CACHE_DIR`, else `~/.super-c/cache`):** per-project root `<base>/<project>`
-  (scripts use `<base>/.scripts`). Sweeps run at most every 30 min after builds (or via
-  `super-c clean`); `super-c clean --full` deletes out-dir, emitted trees, and the project's
-  cache root.
-- **Prelude image (`<root>/prelude/<key><compiler>.img`):** caches checked std prelude keyed by
+- **Cache layout (`$SC_CACHE_DIR`, else `~/.super-c/cache`):** two shared directories across all
+  projects and scripts: `<base>/.prelude` (prelude images) and `<base>/.prove` (proof records).
+  Sweeps run at most every 30 min after builds (or via `super-c clean`); `super-c clean --full`
+  deletes out-dir and emitted trees below root without removing the shared cache.
+- **Prelude image (`<base>/.prelude/<key><compiler>.img`):** caches checked std prelude keyed by
   std dir, target/arch/features/profile/flags/budgets, compiler `exe_id`, and std file hashes +
   dir listings. Disable with `SC_NO_CACHE=1`.
 - **Proof cache (`__sc_prove` + `<base>/.prove/<key>`):** skips re-proving unchanged modules

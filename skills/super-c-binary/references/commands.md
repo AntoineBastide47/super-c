@@ -11,7 +11,7 @@ super-c build --bin=tool -o t      # build [bin.tool] target
 super-c release                    # --profile=release (alias)
 super-c run                        # build + run manifest binary
 super-c clean                      # run stale-cache/out-dir sweeps now
-super-c clean --full               # remove out-dir, emitted trees, and project cache root
+super-c clean --full               # remove out-dir and emitted trees below root
 ```
 
 - **Finding `std/` and copied/older compilers:** `super-c` searches beside itself and in its two

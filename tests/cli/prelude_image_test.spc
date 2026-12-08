@@ -235,18 +235,18 @@ fn sweep_deletes_stale_prelude_images() {
     cli::copy_std(root);
     let sd = format("{}/sc/std", root);
     let cache = format("{}/cache", root);
-    let croot = format("{}/app", cache.as_str());
+    let dir = format("{}/.prelude", cache.as_str());
     let me = du::compiler_id();
     let img = String::from_str("image");
     let q = load_prelude(root, &sd);
-    pimg::write(&croot, 3, me, &q, &sd, pimg::dir_id(&sd), clock::wall_ns(), &img);
+    pimg::write(&dir, 3, me, &q, &sd, pimg::dir_id(&sd), clock::wall_ns(), &img);
     let f = format("{}/option.spc", sd.as_str());
     let mut text = cli::read_text(&f);
     text.push_str("\n");
     p.mkfile("sc/std/option.spc", &text);
     let q2 = load_prelude(root, &sd);
-    pimg::write(&croot, 1, me, &q2, &sd, pimg::dir_id(&sd), clock::wall_ns(), &img);
-    pimg::write(&croot, 2, me ^ 1, &q2, &sd, pimg::dir_id(&sd), clock::wall_ns(), &img);
+    pimg::write(&dir, 1, me, &q2, &sd, pimg::dir_id(&sd), clock::wall_ns(), &img);
+    pimg::write(&dir, 2, me ^ 1, &q2, &sd, pimg::dir_id(&sd), clock::wall_ns(), &img);
     let mut old = per::Writer::new();
     old.u64(2);
     old.u64(4);
@@ -255,21 +255,51 @@ fn sweep_deletes_stale_prelude_images() {
     let mut oname = String::new();
     ocache::hex64(4, &mut oname);
     ocache::hex64(me, &mut oname);
-    p.mkfile(format("cache/app/prelude/{}.img", oname.as_str()).as_str(), &old.buf);
-    p.mkfile("cache/app/prelude/09bf53786c101f5a.img", "an image of an older layout");
-    let dir = format("{}/prelude", croot.as_str());
+    p.mkfile(format("cache/.prelude/{}.img", oname.as_str()).as_str(), &old.buf);
+    p.mkfile("cache/.prelude/09bf53786c101f5a.img", "an image of an older layout");
+    p.mkfile("cache/.prelude/.sweep", "1");
     assert(file_count(&dir) == 5, "five images");
     assert(cli::superc_env_in(root, "SC_CACHE_DIR", &cache, "clean").ok(), "clean succeeds");
     assert(file_count(&dir) == 1, "clean deletes the stale images");
+    assert(du::file_mtime(format("{}/.sweep", dir.as_str()).as_str()) != 0, "sweep keeps its stamp");
     let mut at: usize = 0;
-    assert(pimg::read(&croot, 1, me, &mut at).is_some(), "the live image stays");
+    assert(pimg::read(&dir, 1, me, &mut at).is_some(), "the live image stays");
     for k in 10..16u64 {
-        pimg::write(&croot, k, me, &q2, &sd, pimg::dir_id(&sd), clock::wall_ns(), &img);
+        pimg::write(&dir, k, me, &q2, &sd, pimg::dir_id(&sd), clock::wall_ns(), &img);
     }
-    pimg::sweep(&croot, time::now());
+    pimg::sweep(&dir, time::now());
     assert(file_count(&dir) == 7, "the images used within a day stay");
-    pimg::sweep(&croot, time::now() + 2 * 86400);
+    pimg::sweep(&dir, time::now() + 2 * 86400);
     assert(file_count(&dir) == 5, "the five most recently used idle images stay");
+}
+
+// Projects with different binary names and standalone scripts share one `.prelude` directory below
+// `SC_CACHE_DIR`, with no per-project or `.scripts` cache roots.
+@test
+fn projects_and_scripts_share_one_prelude_cache() {
+    if cli::on_wasm() {
+        return;
+    }
+    let p = cli::proj_new();
+    let root = p.dir();
+    p.mkfile("a/build.toml", "bin = \"alpha\"\nroot = \"main.spc\"\n");
+    p.mkfile("a/main.spc", "fn main() i32 {\n    return 0;\n}\n");
+    p.mkfile("b/build.toml", "bin = \"beta\"\nroot = \"main.spc\"\n");
+    p.mkfile("b/main.spc", "fn main() i32 {\n    return 0;\n}\n");
+    p.mkfile("script.spc", "fn main() i32 {\n    return 0;\n}\n");
+    let cache = format("{}/cache", root);
+    let da = format("{}/a", root);
+    let db = format("{}/b", root);
+    assert(cli::superc_env_in(&da, "SC_CACHE_DIR", &cache, "build").ok(), "alpha builds");
+    assert(cli::superc_env_in(&db, "SC_CACHE_DIR", &cache, "build").ok(), "beta builds");
+    assert(cli::superc_env_in(root, "SC_CACHE_DIR", &cache, "build script.spc -o sbin").ok(), "script builds");
+    let pdir = format("{}/.prelude", cache.as_str());
+    assert_eq(file_count(&pdir), 1);
+    let entries = du::list_dir(&cache, true).unwrap();
+    for i in 0..entries.len() {
+        let name = entries.at(i).as_str();
+        assert(name == ".prelude" || name == ".prove", "cache base holds only shared directories");
+    }
 }
 
 // A conformance in another module whose bounds the receiver does not meet gives no method, not even

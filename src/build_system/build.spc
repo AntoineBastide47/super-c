@@ -81,11 +81,13 @@ pub(package) fn rm_rf(path: str) {
     let _ = fs::remove_all(path);
 }
 
-// The build cache: ~/.super-c/cache (`objcache::cache_base`), one root per project, which holds the
-// checked std prelude's images (`driver::prelude_image`).
+// The build cache: ~/.super-c/cache (`objcache::cache_base`), holding two shared directories across all
+// projects and scripts: `.prelude` (checked std prelude images, `driver::prelude_image`) and `.prove`
+// (shared proof records).
 //
-// Retention: a sweep every 30 minutes (`sweep`, which `super-c clean` runs at once) removes the stale
-// prelude images (`sweep_cache`) and the project's idle build trees (`sweep_project`).
+// Retention: a sweep every 30 minutes (`sweep`, which `super-c clean` runs at once) removes stale
+// prelude images (`pimg::sweep`), idle proof records (`sweep_proofs`), and the project's idle build
+// trees (`sweep_project`).
 
 /// A build tree, link record or binary is removed after this many seconds with no entry changed (a build
 /// refreshes its tree at most daily).
@@ -108,17 +110,13 @@ fn newest_mtime(dir: str) i64 {
 }
 
 /// The sweeps after every successful build of project `m` (null for a script build) and by `super-c
-/// clean` (`clean`): the cache sweep (`sweep_cache`) at most once per SWEEP_EVERY (the stamp
-/// `<root>/.sweep`), and the project sweep (`sweep_project`) as often (`<out-dir>/.sweep`). `clean`
-/// runs both now.
+/// clean` (`clean`): the prelude image sweep (`pimg::sweep`, stamp `<base>/.prelude/.sweep`), the proof
+/// record sweep (`sweep_proofs`, stamp `<base>/.prove/.sweep`), and the project sweep (`sweep_project`,
+/// stamp `<out-dir>/.sweep`), each at most once per SWEEP_EVERY. `clean` runs all three now.
 pub(package) fn sweep(m: *const mf::Manifest, now: i64, clean: bool) {
-    let croot = if m != null {
-        cache_root(project_name(unsafe &*m))
-    } else {
-        cache_root("")
-    };
-    if croot.len() != 0 && (clean || sweep_due(&croot, now)) {
-        sweep_cache(&croot, now);
+    let pldir = prelude_dir();
+    if pldir.len() != 0 && (clean || sweep_due(&pldir, now)) {
+        pimg::sweep(&pldir, now);
     }
     let pdir = prove_dir();
     if pdir.len() != 0 && (clean || sweep_due(&pdir, now)) {
@@ -141,20 +139,6 @@ fn sweep_due(dir: str, now: i64) bool {
     let mut body = String::new();
     body.push_i64(now);
     return write_file_atomic(&stamp, &body);
-}
-
-/// The cache root's directory name of project `m`: its `bin`, else its `[lib]` name.
-pub(package) const fn project_name<'a>(m: &'a mf::Manifest) str<'a> {
-    if m.bin.len() != 0 {
-        return m.bin.as_str();
-    }
-    return m.lib_name.as_str();
-}
-
-/// Delete what no build reads again below cache root `root` (`cache_root`): the stale prelude images
-/// (`prelude_image::sweep`).
-fn sweep_cache(root: str, now: i64) {
-    pimg::sweep(root, now);
 }
 
 /// Delete the shared proof records (`prove_dir`) written TREE_IDLE before `now`, and temp files left for
@@ -1003,7 +987,7 @@ fn emit_closure(
     p.bootstrap = cx.bootstrap_tags;
     let pkg = (&mut p) as *mut loader::Package;
     let mut cirv = iri::interp_master(pkg, cx.ce_steps, cx.ce_mem);
-    let cdir = object_cache_dir(project_name(m));
+    let cdir = prelude_dir();
     if prelude_stage(&mut p, &mut cirv, cx.std_dir, root, cx.target, jobs, &cdir) {
         // After the prelude stage, which may swap in a saved prelude package.
         p.std_internals = m.std_internals;
@@ -3347,8 +3331,7 @@ pub(package) fn wait_code(c: Result<process::Child, IoError>) i32 {
     };
 }
 
-/// `super-c clean`: the sweeps every build runs at most once per SWEEP_EVERY, now (`sweep`). `full` (`--full`): remove the out-dir, every emitted tree below the root directory
-/// (`root_trees`) and the project's cache root instead.
+/// `super-c clean`: the sweeps every build runs at most once per SWEEP_EVERY, now (`sweep`). `full` (`--full`): remove the out-dir and every emitted tree below the root directory (`root_trees`) instead.
 pub(package) fn manifest_clean(m: &mf::Manifest, full: bool) i32 {
     if !full {
         sweep(m, time::now(), true);
@@ -3358,11 +3341,6 @@ pub(package) fn manifest_clean(m: &mf::Manifest, full: bool) i32 {
     let trees = root_trees(m);
     for i in 0..trees.len() {
         rm_root_tree(trees.at(i).as_str());
-    }
-    let croot = cache_root(project_name(m));
-    if croot.len() != 0 {
-        rm_rf(&croot);
-        println("removed {}", croot.as_str());
     }
     return 0;
 }
