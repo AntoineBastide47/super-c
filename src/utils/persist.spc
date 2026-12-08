@@ -275,6 +275,9 @@ extend char as PlainPersist {}
 extend<T: Persist> Vector<T> as Persist {
     fn save(self: &Vector<T>, w: &mut Writer) {
         w.u64(self.len() as u64);
+        if self.len() == 0 {
+            return;
+        }
         if T::plain() {
             w.align();
             w.bytes(self.as_ptr() as *const u8, self.len() * sizeof(T));
@@ -287,6 +290,10 @@ extend<T: Persist> Vector<T> as Persist {
 
     fn load(self: &mut Vector<T>, r: &mut Reader) {
         let n = r.u64() as usize;
+        if n == 0 {
+            *self = Vector::<T>::new();
+            return;
+        }
         if T::plain() {
             r.align();
             // A count past the image is corrupt: no allocation is sized by it.
@@ -295,7 +302,7 @@ extend<T: Persist> Vector<T> as Persist {
                 return;
             }
             let p = r.view(n * sizeof(T)) as *const T;
-            if p == null && n != 0 {
+            if p == null {
                 return;
             }
             *self = Vector::<T>::with_capacity(n);

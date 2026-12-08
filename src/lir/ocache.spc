@@ -2,20 +2,23 @@
 // the facts the run holds of it (its key), the symbols its body names and those of the copies it inlines
 // with the read-only data their relocations reach (each one whole: `sym_hash`), the callees the inliner
 // looks at, by level and unit against the body's (`Run::call_read`), and the other jobs' results, which it
-// reaches only through `Reads` (`Run::result_read`). An entry holds the key, the spellings of what the job
-// read and the digest of it, and the result: the form callers inline, the final form when it differs and
-// the inliner facts. A build takes the entry of a key when what its spellings name now has the entry's
-// digest: the passes would read the same and make the same result (`SC_OPT_CACHE_VERIFY=1` checks it). The
-// directory holds the entries of the bodies of the last optimizing build, its replayed units' held bodies
-// included (`keep_key`): `pack`, and `index`, which places them by key.
+// reaches only through `Reads` (`Run::result_read`). An entry holds the key, the ids of what the job read
+// into the pack's shared string pool (`index`) and the digest of it, and the result: the form callers
+// inline, the final form when it differs and the inliner facts. A build takes the entry of a key when what
+// its ids name now has the entry's digest: the passes would read the same and make the same result
+// (`SC_OPT_CACHE_VERIFY=1` checks it). The directory holds the entries of the bodies of the last
+// optimizing build, its replayed units' held bodies included (`keep_key`): `pack`, and `index`, which
+// places them by key and holds the shared string pool.
 // The LIR records' `Persist` conformances, which the held records (`lir::hold`) use too, are here.
 import lir::ir as *;
 import lir::chash as ch;
 import utils::persist as *;
+import utils::names as nm;
 import link::util as lku;
 import std::platform::fs;
 import std::platform::process;
 import std::platform::clock as pclock;
+import string as cstring;
 import sc_runtime;
 
 extend Inst as PlainPersist {}
@@ -30,71 +33,341 @@ extend Cpu as Persist {}
 extend Scope as PlainPersist {}
 extend BodySum as Persist {}
 
+// Compact unaligned plain vector wire format (`u32` count, no alignment padding).
+fn save_pvec<T: PlainPersist>(v: &Vector<T>, w: &mut Writer) {
+    let n = v.len() as u32;
+    n.save(w);
+    if n != 0 {
+        w.bytes(v.as_ptr() as *const u8, n as usize * sizeof(T));
+    }
+}
+
+fn load_pvec<T: PlainPersist>(v: &mut Vector<T>, r: &mut Reader) {
+    let n = load_new::<u32>(r) as usize;
+    if n == 0 {
+        *v = Vector::<T>::new();
+        return;
+    }
+    if sizeof(T) != 0 && n > r.left() / sizeof(T) {
+        r.ok = false;
+        return;
+    }
+    let p = r.view(n * sizeof(T));
+    if p == null {
+        return;
+    }
+    *v = Vector::<T>::with_capacity(n);
+    for i in 0..n {
+        let mut e = unsafe zeroed::<T>();
+        unsafe cstring::memcpy(((&mut e) as *mut T) as *mut u8, p + i * sizeof(T), sizeof(T));
+        v.push(e);
+    }
+}
+
+// Presence bits for `Body::save` / `Body::load`: omitted vectors/defaults take zero bytes on disk.
+const BM_INSTS: u32 = 1 << 0;
+const BM_LOCS: u32 = 1 << 1;
+const BM_BLOCKS: u32 = 1 << 2;
+const BM_PARAMS: u32 = 1 << 3;
+const BM_POOL: u32 = 1 << 4;
+const BM_WORDS: u32 = 1 << 5;
+const BM_SLOTS: u32 = 1 << 6;
+const BM_SYMS: u32 = 1 << 7;
+const BM_MSGS: u32 = 1 << 8;
+const BM_LINES_ONE: u32 = 1 << 9;
+const BM_LINES_ALL: u32 = 1 << 10;
+const BM_INL: u32 = 1 << 11;
+const BM_SIG: u32 = 1 << 12;
+const BM_REFS: u32 = 1 << 13;
+const BM_OWNED: u32 = 1 << 14;
+const BM_BOOLS: u32 = 1 << 15;
+const BM_RANGES: u32 = 1 << 16;
+const BM_RELS: u32 = 1 << 17;
+const BM_FIELD_RANGES: u32 = 1 << 18;
+const BM_FIELD_RELS: u32 = 1 << 19;
+const BM_COUNTS: u32 = 1 << 20;
+const BM_FMATH: u32 = 1 << 21;
+const BM_SCOPES: u32 = 1 << 22;
+const BM_CT: u32 = 1 << 23;
+const BM_CPU_NONE: u32 = 1 << 24;
+const BM_CPU_FULL: u32 = 1 << 25;
+const BM_NAKED: u32 = 1 << 26;
+
+const fn locs_nonzero(locs: &Vector<u32>) bool {
+    for i in 0..locs.len() {
+        if locs[i] != 0 {
+            return true;
+        }
+    }
+    return false;
+}
+
+const fn cpu_plain_zero(c: &Cpu) bool {
+    return !c.own && c.vector == 0 && c.vec_bits == 0 && c.vec_perm3 == 0 && c.vec_mulw == 0 && c.vec_dot == 0 && c.flags() == 0;
+}
+
 extend Body as Persist {
     fn save(self: &Body, w: &mut Writer) {
-        self.insts.save(w);
-        self.locs.save(w);
-        self.blocks.save(w);
-        self.params.save(w);
-        self.pool.save(w);
-        self.words.save(w);
-        self.slots.save(w);
-        self.syms.save(w);
-        self.msgs.save(w);
-        self.lines.save(w);
-        self.inl.save(w);
-        self.sig.save(w);
-        self.refs.save(w);
-        self.owned.save(w);
-        self.bools.save(w);
-        self.ranges.save(w);
-        self.rels.save(w);
-        self.field_ranges.save(w);
-        self.field_rels.save(w);
-        self.counts.save(w);
-        self.fmath.save(w);
-        self.scopes.save(w);
-        self.ct.save(w);
-        self.cpu.save(w);
-        self.naked.save(w);
+        let mut m: u32 = 0;
+        if self.insts.len() != 0 {
+            m |= BM_INSTS;
+        }
+        if locs_nonzero(&self.locs) || self.locs.len() != self.insts.len() {
+            m |= BM_LOCS;
+        }
+        if self.blocks.len() != 0 {
+            m |= BM_BLOCKS;
+        }
+        if self.params.len() != 0 {
+            m |= BM_PARAMS;
+        }
+        if self.pool.len() != 0 {
+            m |= BM_POOL;
+        }
+        if self.words.len() != 0 {
+            m |= BM_WORDS;
+        }
+        if self.slots.len() != 0 {
+            m |= BM_SLOTS;
+        }
+        if self.syms.len() != 0 {
+            m |= BM_SYMS;
+        }
+        if self.msgs.len() != 0 {
+            m |= BM_MSGS;
+        }
+        if self.lines.len() == 1 && self.lines[0].file == 0 && self.lines[0].line == 0 && self.lines[0].col == 0 {
+            m |= BM_LINES_ONE;
+        } else if self.lines.len() != 0 {
+            m |= BM_LINES_ALL;
+        }
+        if self.inl.len() != 0 {
+            m |= BM_INL;
+        }
+        if self.sig != NONE {
+            m |= BM_SIG;
+        }
+        if self.refs.len() != 0 {
+            m |= BM_REFS;
+        }
+        if self.owned.len() != 0 {
+            m |= BM_OWNED;
+        }
+        if self.bools != 0 {
+            m |= BM_BOOLS;
+        }
+        if self.ranges.len() != 0 {
+            m |= BM_RANGES;
+        }
+        if self.rels.len() != 0 {
+            m |= BM_RELS;
+        }
+        if self.field_ranges.len() != 0 {
+            m |= BM_FIELD_RANGES;
+        }
+        if self.field_rels.len() != 0 {
+            m |= BM_FIELD_RELS;
+        }
+        if self.counts.len() != 0 {
+            m |= BM_COUNTS;
+        }
+        if self.fmath != 0 {
+            m |= BM_FMATH;
+        }
+        if self.scopes.len() != 0 {
+            m |= BM_SCOPES;
+        }
+        if self.ct {
+            m |= BM_CT;
+        }
+        if cpu_plain_zero(&self.cpu) {
+            if self.cpu.half == HALF_NONE {
+                m |= BM_CPU_NONE;
+            } else if self.cpu.half != 0 {
+                m |= BM_CPU_FULL;
+            }
+        } else {
+            m |= BM_CPU_FULL;
+        }
+        if self.naked {
+            m |= BM_NAKED;
+        }
+        m.save(w);
+        if (m & BM_INSTS) != 0 {
+            save_pvec(&self.insts, w);
+        }
+        if (m & BM_LOCS) != 0 {
+            save_pvec(&self.locs, w);
+        }
+        if (m & BM_BLOCKS) != 0 {
+            save_pvec(&self.blocks, w);
+        }
+        if (m & BM_PARAMS) != 0 {
+            save_pvec(&self.params, w);
+        }
+        if (m & BM_POOL) != 0 {
+            save_pvec(&self.pool, w);
+        }
+        if (m & BM_WORDS) != 0 {
+            save_pvec(&self.words, w);
+        }
+        if (m & BM_SLOTS) != 0 {
+            let ns = self.slots.len() as u32;
+            ns.save(w);
+            for i in 0..self.slots.len() {
+                self.slots.at(i).save(w);
+            }
+        }
+        if (m & BM_SYMS) != 0 {
+            save_pvec(&self.syms, w);
+        }
+        if (m & BM_MSGS) != 0 {
+            save_pvec(&self.msgs, w);
+        }
+        if (m & BM_LINES_ALL) != 0 {
+            save_pvec(&self.lines, w);
+        }
+        if (m & BM_INL) != 0 {
+            save_pvec(&self.inl, w);
+        }
+        if (m & BM_SIG) != 0 {
+            self.sig.save(w);
+        }
+        if (m & BM_REFS) != 0 {
+            save_pvec(&self.refs, w);
+        }
+        if (m & BM_OWNED) != 0 {
+            save_pvec(&self.owned, w);
+        }
+        if (m & BM_BOOLS) != 0 {
+            self.bools.save(w);
+        }
+        if (m & BM_RANGES) != 0 {
+            save_pvec(&self.ranges, w);
+        }
+        if (m & BM_RELS) != 0 {
+            save_pvec(&self.rels, w);
+        }
+        if (m & BM_FIELD_RANGES) != 0 {
+            save_pvec(&self.field_ranges, w);
+        }
+        if (m & BM_FIELD_RELS) != 0 {
+            save_pvec(&self.field_rels, w);
+        }
+        if (m & BM_COUNTS) != 0 {
+            save_pvec(&self.counts, w);
+        }
+        if (m & BM_FMATH) != 0 {
+            self.fmath.save(w);
+        }
+        if (m & BM_SCOPES) != 0 {
+            save_pvec(&self.scopes, w);
+        }
+        if (m & BM_CPU_FULL) != 0 {
+            self.cpu.save(w);
+        }
     }
 
     fn load(self: &mut Body, r: &mut Reader) {
-        self.insts.load(r);
-        self.locs.load(r);
-        self.blocks.load(r);
-        self.params.load(r);
-        self.pool.load(r);
-        self.words.load(r);
-        self.slots.load(r);
-        self.syms.load(r);
-        self.msgs.load(r);
-        self.lines.load(r);
-        self.inl.load(r);
-        self.sig.load(r);
-        self.refs.load(r);
-        self.owned.load(r);
-        self.bools.load(r);
-        self.ranges.load(r);
-        self.rels.load(r);
-        self.field_ranges.load(r);
-        self.field_rels.load(r);
-        self.counts.load(r);
-        self.fmath.load(r);
-        self.scopes.load(r);
-        self.ct.load(r);
-        self.cpu.load(r);
-        self.naked.load(r);
+        let m = load_new::<u32>(r);
+        if (m & BM_INSTS) != 0 {
+            load_pvec(&mut self.insts, r);
+        }
+        if (m & BM_LOCS) != 0 {
+            load_pvec(&mut self.locs, r);
+        } else if self.insts.len() != 0 {
+            self.locs = Vector::<u32>::new();
+            self.locs.resize_default(self.insts.len());
+        }
+        if (m & BM_BLOCKS) != 0 {
+            load_pvec(&mut self.blocks, r);
+        }
+        if (m & BM_PARAMS) != 0 {
+            load_pvec(&mut self.params, r);
+        }
+        if (m & BM_POOL) != 0 {
+            load_pvec(&mut self.pool, r);
+        }
+        if (m & BM_WORDS) != 0 {
+            load_pvec(&mut self.words, r);
+        }
+        if (m & BM_SLOTS) != 0 {
+            let ns = load_new::<u32>(r) as usize;
+            if ns > r.left() / 5 {
+                r.ok = false;
+                return;
+            }
+            self.slots = Vector::<Slot>::with_capacity(ns);
+            for _ in 0..ns {
+                self.slots.push(load_new::<Slot>(r));
+            }
+        }
+        if (m & BM_SYMS) != 0 {
+            load_pvec(&mut self.syms, r);
+        }
+        if (m & BM_MSGS) != 0 {
+            load_pvec(&mut self.msgs, r);
+        }
+        if (m & BM_LINES_ONE) != 0 {
+            self.lines = Vector::<Loc>::with_capacity(1);
+            self.lines.push(Loc { file: 0, line: 0, col: 0 });
+        } else if (m & BM_LINES_ALL) != 0 {
+            load_pvec(&mut self.lines, r);
+        }
+        if (m & BM_INL) != 0 {
+            load_pvec(&mut self.inl, r);
+        }
+        if (m & BM_SIG) != 0 {
+            self.sig = load_new::<u32>(r);
+        } else {
+            self.sig = NONE;
+        }
+        if (m & BM_REFS) != 0 {
+            load_pvec(&mut self.refs, r);
+        }
+        if (m & BM_OWNED) != 0 {
+            load_pvec(&mut self.owned, r);
+        }
+        if (m & BM_BOOLS) != 0 {
+            self.bools = load_new::<u64>(r);
+        }
+        if (m & BM_RANGES) != 0 {
+            load_pvec(&mut self.ranges, r);
+        }
+        if (m & BM_RELS) != 0 {
+            load_pvec(&mut self.rels, r);
+        }
+        if (m & BM_FIELD_RANGES) != 0 {
+            load_pvec(&mut self.field_ranges, r);
+        }
+        if (m & BM_FIELD_RELS) != 0 {
+            load_pvec(&mut self.field_rels, r);
+        }
+        if (m & BM_COUNTS) != 0 {
+            load_pvec(&mut self.counts, r);
+        }
+        if (m & BM_FMATH) != 0 {
+            self.fmath = load_new::<u8>(r);
+        }
+        if (m & BM_SCOPES) != 0 {
+            load_pvec(&mut self.scopes, r);
+        }
+        self.ct = (m & BM_CT) != 0;
+        if (m & BM_CPU_FULL) != 0 {
+            self.cpu.load(r);
+        } else if (m & BM_CPU_NONE) != 0 {
+            self.cpu = Cpu::none();
+        }
+        self.naked = (m & BM_NAKED) != 0;
     }
 }
 
 const MAGIC: u64 = 0x31454843414F4353u64; // "SCOACHE1"
-const VER: u64 = 6;
+const VER: u64 = 7;
 
-/// An entry (see the module comment), its names spelled: the symbols read (`syms`), the calls looked at
-/// (`calls`), the functions whose results the job read (`reads`) and the bodies' symbols, messages and line
-/// files index `names`. `Cache::put` writes it field
-/// by field, as its conformance reads it: a field added here is added there.
+/// An entry (see the module comment): the symbols read (`syms`), the calls looked at (`calls`), the
+/// functions whose results the job read (`reads`), and the bodies' symbols, messages and line files all
+/// index the pack's shared string pool stored in `index`.
 pub(package) struct Ent {
     pub(package) ka: u64,
     pub(package) kb: u64,
@@ -104,7 +377,6 @@ pub(package) struct Ent {
     pub(package) ob: u64,
     pub(package) ok: u8,
     pub(package) sum: BodySum,
-    pub(package) names: Vector<String>,
     pub(package) syms: Vector<u32>,
     pub(package) calls: Vector<u32>,
     pub(package) reads: Vector<u32>,
@@ -112,7 +384,49 @@ pub(package) struct Ent {
     pub(package) fin: Vector<Body>,
 }
 
-extend Ent as Persist {}
+extend Ent as Persist {
+    fn save(self: &Ent, w: &mut Writer) {
+        self.ka.save(w);
+        self.kb.save(w);
+        self.da.save(w);
+        self.db.save(w);
+        self.oa.save(w);
+        self.ob.save(w);
+        self.ok.save(w);
+        self.sum.save(w);
+        save_pvec(&self.syms, w);
+        save_pvec(&self.calls, w);
+        save_pvec(&self.reads, w);
+        self.main.save(w);
+        let hf = (self.fin.len() != 0) as u8;
+        hf.save(w);
+        if hf != 0 {
+            self.fin.at(0).save(w);
+        }
+    }
+
+    fn load(self: &mut Ent, r: &mut Reader) {
+        self.ka = load_new::<u64>(r);
+        self.kb = load_new::<u64>(r);
+        self.da = load_new::<u64>(r);
+        self.db = load_new::<u64>(r);
+        self.oa = load_new::<u64>(r);
+        self.ob = load_new::<u64>(r);
+        self.ok = load_new::<u8>(r);
+        self.sum.load(r);
+        load_pvec(&mut self.syms, r);
+        load_pvec(&mut self.calls, r);
+        load_pvec(&mut self.reads, r);
+        self.main.load(r);
+        let hf = load_new::<u8>(r);
+        if hf == 1 {
+            self.fin = Vector::<Body>::with_capacity(1);
+            self.fin.push(load_new::<Body>(r));
+        } else if hf != 0 {
+            r.ok = false;
+        }
+    }
+}
 
 /// What a job reads of the other jobs' results (`Run::job`): their bodies and inliner facts, only through
 /// `body` and `facts`, which note each body read (`read`), so the job's entry holds every result it read; the
@@ -194,15 +508,14 @@ extend Reads {
 }
 
 /// The cache of a run, in directory `dir`: the entries in file `pack`, which file `index` places by key
-/// (`at`: the earlier build's). A job reads only its own entry; a new one takes the next place at the end of
-/// the pack at once (`next`) and waits in its buffer until `FLUSH` bytes go to the file with one write
-/// (`out`), so few entries wait in memory and the jobs do not wait for each other's writes; an entry a job
-/// takes stays where it is: a build writes its new entries and the index, and the pack is written again only
-/// when its entries no body keeps outweigh the kept ones (`commit`). Per body, the hash of its result as its
-/// callers read it (`out`) and the place of the entry it keeps (`place`), each written by the body's job
-/// alone. The build holds its tree's lock (`bsys::tree_lock`), so it writes the files alone. Under spin
-/// locks (`oldl`, `nextl`, `outl`), held for one read, one copy or one write: a job that parked on a lock
-/// would let its worker start another job, and the jobs parked at once would each keep their stack.
+/// (`at`: the earlier build's) and accompanies with the pack's shared string pool (`strs`). A job reads
+/// only its own entry; a new one takes the next place at the end of the pack at once (`next`) and waits in
+/// its buffer until `FLUSH` bytes go to the file with one write (`out`), so few entries wait in memory and
+/// the jobs do not wait for each other's writes; an entry a job takes stays where it is: a build writes its
+/// new entries and the index, and the pack compacts once dead bytes exceed 25% of live bytes plus 4 MiB
+/// (`commit`). Per body, the hash of its result as its callers read it (`out`) and the place of the entry
+/// it keeps (`place`), each written by the body's job alone. The build holds its tree's lock
+/// (`bsys::tree_lock`), so it writes the files alone.
 pub(package) struct Cache {
     pub(package) on: bool,
     pub(package) cfg: u128,
@@ -210,6 +523,11 @@ pub(package) struct Cache {
     sh: Vector<u128>, // per symbol, `sym_hash`
     out: UnsafeCell<Vector<u128>>,
     at: Map<u64, Place>, // an entry's key's first lane -> its place in the pack
+    strs: nm::Names, // shared string pool stored in `index`
+    pk_to_pool: Vector<u32>, // `pk.names` id -> `strs` id
+    pool_to_sym: Vector<u32>, // `strs` id -> `pk.syms` id (NONE: absent)
+    pool_to_msg: Vector<u32>, // `strs` id -> `pk.msgs` id (NONE: absent)
+    pool_to_file: Vector<u32>, // `strs` id -> `pk.files` id (NONE: absent)
     nonce: u64, // the pack's, which its index holds
     old: UnsafeCell<Option<fs::File>>,
     next: UnsafeCell<Pack>,
@@ -222,6 +540,8 @@ pub(package) struct Cache {
 
 // The bytes the pack's buffer holds before they go to the file (`Cache::append`).
 const FLUSH: usize = 1 << 20;
+// Minimum dead slack before compacting `pack` so small edits do not rewrite the pack on every build.
+const COMPACT_FLOOR: u64 = 4 << 20;
 
 /// An entry's place in the pack: its key, offset and length (0: none).
 @derive(Copy)
@@ -245,26 +565,168 @@ struct Out {
     failed: bool,
 }
 
-// The spellings an entry names, in first-use order (`Ent.names`): package name ids, each once.
-struct Spell {
-    ids: Vector<u32>,
-    at: Map<u32, u32>,
-}
+// A pack's and an index's header: the magic, the version, the settings and the nonce that pairs them.
+const HEAD: usize = 40;
 
-extend Spell {
-    fn name(self: &mut Self, id: u32) u32 {
-        if let Some(k) = self.at.get(&id) {
-            return *k;
-        }
-        let k = self.ids.len() as u32;
-        self.ids.push(id);
-        self.at.insert(id, k);
-        return k;
+// Save `strs` (count, total bytes, offsets, raw bytes) into `w`.
+fn save_strings(strs: &nm::Names, w: &mut Writer) {
+    let n = strs.count() as u32;
+    let raw = strs.raw_bytes();
+    let nb = raw.len() as u32;
+    n.save(w);
+    nb.save(w);
+    let offs = strs.raw_offsets();
+    w.bytes(offs.as_ptr() as *const u8, (n as usize + 1) * 4);
+    if nb != 0 {
+        w.bytes(raw.ptr(), nb as usize);
     }
 }
 
-// A pack's and an index's header: the magic, the version, the settings and the nonce that pairs them.
-const HEAD: usize = 40;
+// Load raw string pool (`offsets`, `bytes`) from `r`; false when truncated or malformed.
+fn load_raw_strings(r: &mut Reader, offsets: &mut Vector<u32>, bytes: &mut String) bool {
+    let n = load_new::<u32>(r) as usize;
+    let nb = load_new::<u32>(r) as usize;
+    if !r.ok || n + 1 > r.left() / 4 {
+        return false;
+    }
+    let op = r.view((n + 1) * 4);
+    if op == null {
+        return false;
+    }
+    *offsets = Vector::<u32>::with_capacity(n + 1);
+    let mut prev: u32 = 0;
+    for i in 0..n + 1 {
+        let mut v: u32 = 0;
+        unsafe cstring::memcpy(((&mut v) as *mut u32) as *mut u8, op + i * 4, 4);
+        if i == 0 && v != 0 || v < prev || v as usize > nb {
+            return false;
+        }
+        prev = v;
+        offsets.push(v);
+    }
+    if prev as usize != nb || nb > r.left() {
+        return false;
+    }
+    let bp = r.view(nb);
+    if bp == null && nb != 0 {
+        return false;
+    }
+    *bytes = if nb != 0 {
+        String::from_str(unsafe str::from_raw(bp, nb))
+    } else {
+        String::new()
+    };
+    return r.ok;
+}
+
+/// Read-only view of an earlier build's `.opt_cache` (`nat_trust` / `lir::hold::read`): fetches
+/// inlinable `main` bodies stored in `pack` so `.tu_cache` does not duplicate them.
+pub(package) struct View {
+    at: Map<u64, Place>,
+    offsets: Vector<u32>,
+    bytes: String,
+    file: UnsafeCell<fs::File>,
+    lock: UnsafeCell<i32>,
+}
+
+extend View {
+    /// Open `.opt_cache` in directory `dir` for read-only lookups; None when missing, stale, or corrupt.
+    pub(package) fn open_read(dir: str) Option<View> {
+        let raw = switch lku::read(format("{}/index", dir).as_str()) {
+            Some(x) => x,
+            None => {
+                return None;
+            },
+        };
+        let mut r = Reader::new(raw.as_ptr(), raw.len());
+        if r.u64() != MAGIC || r.u64() != VER {
+            return None;
+        }
+        let cfg_hi = r.u64();
+        let cfg_lo = r.u64();
+        let nonce = r.u64();
+        let count = r.u64() as usize;
+        if !r.ok || count > r.left() / 32 {
+            return None;
+        }
+        let mut at = Map::<u64, Place>::new();
+        for _ in 0..count {
+            let pl = Place { ka: r.u64(), kb: r.u64(), off: r.u64(), len: r.u64() };
+            if !at.contains_key(&pl.ka) {
+                at.insert(pl.ka, pl);
+            }
+        }
+        let mut offsets = Vector::<u32>::new();
+        let mut bytes = String::new();
+        if !load_raw_strings(&mut r, &mut offsets, &mut bytes) || r.left() != 0 {
+            return None;
+        }
+        let mut f = switch fs::open(format("{}/pack", dir).as_str(), fs::OpenOptions { read: true }) {
+            Ok(x) => x,
+            Err(_) => {
+                return None;
+            },
+        };
+        let mut hb = Vector::<u8>::new();
+        hb.resize_default(HEAD);
+        if !read_all(&mut f, &mut hb) {
+            return None;
+        }
+        let mut hr = Reader::new(hb.as_ptr(), hb.len());
+        if hr.u64() != MAGIC || hr.u64() != VER || hr.u64() != cfg_hi || hr.u64() != cfg_lo || hr.u64() != nonce {
+            return None;
+        }
+        return Some(
+            View {
+                at: at,
+                offsets: offsets,
+                bytes: bytes,
+                file: UnsafeCell::<fs::File>::new(f),
+                lock: UnsafeCell::<i32>::new(0),
+            },
+        );
+    }
+
+    pub(package) const fn str_count(self: &Self) u32 {
+        return (self.offsets.len() - 1) as u32;
+    }
+
+    pub(package) const fn spell(self: &Self, id: u32) str {
+        let a = self.offsets[id as usize] as usize;
+        let b = self.offsets[id as usize + 1] as usize;
+        return self.bytes.as_str().slice(a, b);
+    }
+
+    /// The `main` body of the entry under `key`, its symbol/message/file ids indexing `self.spell`.
+    pub(package) fn lookup_main(self: &Self, key: u128) Option<Body> {
+        let ka = (key >> 64) as u64;
+        let kb = key as u64;
+        let pl = switch self.at.get(&ka) {
+            Some(x) => *x,
+            None => {
+                return None;
+            },
+        };
+        if pl.kb != kb {
+            return None;
+        }
+        let mut raw = Vector::<u8>::new();
+        raw.resize_default(pl.len as usize);
+        unsafe sc_runtime::sc_rt_spin_lock(self.lock.get());
+        let f = unsafe &mut *self.file.get();
+        let read = f.seek(fs::SeekFrom::Start(pl.off)).is_ok() && read_all(f, &mut raw);
+        unsafe sc_runtime::sc_rt_spin_unlock(self.lock.get());
+        if !read {
+            return None;
+        }
+        let mut r = Reader::new(raw.as_ptr(), raw.len());
+        let mut e = load_new::<Ent>(&mut r);
+        if !r.ok || r.left() != 0 || e.ka != ka || e.kb != kb || !valid(&e, self.str_count()) {
+            return None;
+        }
+        return Some(replace(&mut e.main, Body::empty()));
+    }
+}
 
 extend Cache {
     pub(package) fn off() Cache {
@@ -275,6 +737,11 @@ extend Cache {
             sh: Vector::<u128>::new(),
             out: UnsafeCell::<Vector<u128>>::new(Vector::<u128>::new()),
             at: Map::<u64, Place>::new(),
+            strs: nm::Names::with_capacity(0, 16),
+            pk_to_pool: Vector::<u32>::new(),
+            pool_to_sym: Vector::<u32>::new(),
+            pool_to_msg: Vector::<u32>::new(),
+            pool_to_file: Vector::<u32>::new(),
             nonce: 0,
             old: UnsafeCell::<Option<fs::File>>::new(None),
             next: UnsafeCell::<Pack>::new(Pack { len: 0, buf: Vector::<u8>::new() }),
@@ -311,6 +778,7 @@ extend Cache {
         }
         let path = c.file("pack");
         if !c.read_index() {
+            c.strs = nm::Names::with_capacity(pk.names.raw_bytes().len(), pk.names.count().max(16));
             c.nonce = new_nonce();
             let mut w = Writer::new();
             c.head(&mut w, c.nonce);
@@ -321,6 +789,39 @@ extend Cache {
                 *c.old.get_mut() = Some(f);
             }
         }
+        // Intern every name of `pk` into the shared string pool once before parallel jobs start.
+        let nc = pk.names.count();
+        c.pk_to_pool.reserve_exact(nc);
+        for i in 0..nc {
+            c.pk_to_pool.push(c.strs.intern(pk.spell(i as u32)));
+        }
+        let sc = c.strs.count();
+        c.pool_to_sym.reserve_exact(sc);
+        c.pool_to_msg.reserve_exact(sc);
+        c.pool_to_file.reserve_exact(sc);
+        for _ in 0..sc {
+            c.pool_to_sym.push(NONE);
+            c.pool_to_msg.push(NONE);
+            c.pool_to_file.push(NONE);
+        }
+        for s in 0..pk.syms.len() {
+            let sid = c.pk_to_pool[pk.syms[s].name as usize] as usize;
+            if c.pool_to_sym[sid] == NONE {
+                c.pool_to_sym[sid] = s as u32;
+            }
+        }
+        for m in 0..pk.msgs.len() {
+            let sid = c.pk_to_pool[pk.msgs[m] as usize] as usize;
+            if c.pool_to_msg[sid] == NONE {
+                c.pool_to_msg[sid] = m as u32;
+            }
+        }
+        for f in 0..pk.files.len() {
+            let sid = c.pk_to_pool[pk.files[f] as usize] as usize;
+            if c.pool_to_file[sid] == NONE {
+                c.pool_to_file[sid] = f as u32;
+            }
+        }
         if let Ok(mut f) = fs::open(&path, fs::OpenOptions { write: true }) {
             if let Ok(len) = f.seek(fs::SeekFrom::End(0)) {
                 *c.next.get_mut() = Pack { len: len, buf: Vector::<u8>::with_capacity(FLUSH + FLUSH / 8) };
@@ -329,6 +830,7 @@ extend Cache {
         }
         return c;
     }
+
     // `pack` and `index` of the directory, a new pack's file before it is renamed.
     fn file(self: &Self, name: str) String {
         return format("{}/{}", self.dir.as_str(), name);
@@ -337,6 +839,7 @@ extend Cache {
     fn tmp(self: &Self, name: str) String {
         return format("{}/{}.{}.tmp", self.dir.as_str(), name, process::pid().unwrap_or(0));
     }
+
     // Into `w`, a header of nonce `nonce` (`HEAD` bytes).
     fn head(self: &Self, w: &mut Writer, nonce: u64) {
         w.u64(MAGIC);
@@ -346,8 +849,8 @@ extend Cache {
         w.u64(nonce);
     }
 
-    // The earlier build's index, when it and its pack hold this build's settings and the same nonce;
-    // whether they do.
+    // The earlier build's index and shared string pool, when it and its pack hold this build's settings
+    // and the same nonce; whether they do.
     fn read_index(self: &mut Self) bool {
         let raw = switch lku::read(self.file("index").as_str()) {
             Some(x) => x,
@@ -361,7 +864,19 @@ extend Cache {
         }
         let nonce = r.u64();
         let count = r.u64() as usize;
-        if count > r.left() / 32 {
+        if !r.ok || count > r.left() / 32 {
+            return false;
+        }
+        let mut at = Map::<u64, Place>::new();
+        for _ in 0..count {
+            let pl = Place { ka: r.u64(), kb: r.u64(), off: r.u64(), len: r.u64() };
+            if !at.contains_key(&pl.ka) {
+                at.insert(pl.ka, pl);
+            }
+        }
+        let mut offsets = Vector::<u32>::new();
+        let mut bytes = String::new();
+        if !load_raw_strings(&mut r, &mut offsets, &mut bytes) || r.left() != 0 {
             return false;
         }
         let mut f = switch fs::open(self.file("pack").as_str(), fs::OpenOptions { read: true }) {
@@ -379,19 +894,30 @@ extend Cache {
         if hr.u64() != MAGIC || hr.u64() != VER || hr.u64() != (self.cfg >> 64) as u64 || hr.u64() != self.cfg as u64 || hr.u64() != nonce {
             return false;
         }
-        for _ in 0..count {
-            let pl = Place { ka: r.u64(), kb: r.u64(), off: r.u64(), len: r.u64() };
-            if !self.at.contains_key(&pl.ka) {
-                self.at.insert(pl.ka, pl);
-            }
+        let ns = offsets.len() - 1;
+        let mut strs = nm::Names::with_capacity(bytes.len(), ns.max(16));
+        for i in 0..ns {
+            let s = bytes.as_str().slice(offsets[i] as usize, offsets[i + 1] as usize);
+            let _ = strs.intern(s);
         }
+        self.at = at;
+        self.strs = strs;
         self.nonce = nonce;
         *self.old.get_mut() = Some(f);
         return true;
     }
+
     /// Symbol `s`'s hash (`sh`).
     pub(package) const fn sym(self: &Self, s: u32) u128 {
         return self.sh[s as usize];
+    }
+
+    /// The package symbol for shared string pool id `sid`, or NONE.
+    pub(package) const fn sym_of(self: &Self, sid: u32) u32 {
+        if sid as usize >= self.pool_to_sym.len() {
+            return NONE;
+        }
+        return self.pool_to_sym[sid as usize];
     }
 
     /// The hash of body `j`'s result as its callers read it (`set_out`).
@@ -404,8 +930,8 @@ extend Cache {
         unsafe *((*self.out.get()).as_mut_ptr() + j as usize) = h;
     }
 
-    /// The earlier build's entry under `key` with its spellings in their tables, and its place in the pack;
-    /// None when there is none.
+    /// The earlier build's entry under `key` with its ids in the shared string pool, and its place in the
+    /// pack; None when there is none.
     pub(package) fn lookup(self: &Self, key: u128) Option<(Ent, Place)> {
         let pl = switch self.at.get(&((key >> 64) as u64)) {
             Some(x) => *x,
@@ -426,31 +952,34 @@ extend Cache {
         }
         let mut r = Reader::new(raw.as_ptr(), raw.len());
         let e = load_new::<Ent>(&mut r);
-        if !r.ok || r.left() != 0 || e.ka != (key >> 64) as u64 || e.kb != key as u64 || !valid(&e) {
+        if !r.ok || r.left() != 0 || e.ka != (key >> 64) as u64 || e.kb != key as u64 || !valid(
+            &e,
+            self.strs.count() as u32,
+        ) {
             return None;
         }
         return Some((e, pl));
     }
 
-    /// Body `b` of entry `e` with the package's symbols, messages and files for its spellings; false when
-    /// `pk` has none of one.
-    pub(package) fn take(self: &Self, pk: &Package, e: &Ent, b: &mut Body) bool {
+    /// Body `b` of an entry with the package's symbols, messages and files for its shared string pool ids;
+    /// false when `pk` has none of one.
+    pub(package) const fn take(self: &Self, b: &mut Body) bool {
         for i in 0..b.syms.len() {
-            let s = pk.find_symbol(e.names.at(b.syms[i] as usize).as_str());
+            let s = self.pool_to_sym[b.syms[i] as usize];
             if s == NONE {
                 return false;
             }
             b.syms[i] = s;
         }
         for i in 0..b.msgs.len() {
-            let m = pk.find_message(e.names.at(b.msgs[i] as usize).as_str());
+            let m = self.pool_to_msg[b.msgs[i] as usize];
             if m == NONE {
                 return false;
             }
             b.msgs[i] = m;
         }
         for i in 1..b.lines.len() {
-            let f = pk.find_file(e.names.at(b.lines[i].file as usize).as_str());
+            let f = self.pool_to_file[b.lines[i].file as usize];
             if f == NONE {
                 return false;
             }
@@ -485,6 +1014,7 @@ extend Cache {
         }
         return pl.ka as u128 << 64 | pl.kb;
     }
+
     // Entry `p[0..n]` under `key` for body `j` at the end of the pack: into the buffer, which goes to the file
     // once it holds `FLUSH` bytes. The full buffer takes the file's lock before the next one can fill, so the
     // buffers reach the file in the order of their places.
@@ -522,6 +1052,7 @@ extend Cache {
         });
         o.failed = !ok;
     }
+
     /// Write into the next build's file, for body `j`, the entry of its job: key `key`, digest `dig` of what it read (symbols `syms`,
     /// calls `calls` and the results of the functions `reads` of `pk`), result `main`, `fin` and inliner facts `ok`, whose callers read `out`.
     pub(package) fn put(
@@ -539,27 +1070,25 @@ extend Cache {
         main: &mut Body,
         fin: Option<&mut Body>,
     ) {
-        let mut sp = Spell { ids: Vector::<u32>::new(), at: Map::<u32, u32>::new() };
         let mut ss = Vector::<u32>::with_capacity(syms.len());
         for q in 0..syms.len() {
-            ss.push(sp.name(pk.syms[syms[q] as usize].name));
+            ss.push(self.pk_to_pool[pk.syms[syms[q] as usize].name as usize]);
         }
         let mut cs = Vector::<u32>::with_capacity(calls.len());
         for q in 0..calls.len() {
-            cs.push(sp.name(pk.syms[calls[q] as usize].name));
+            cs.push(self.pk_to_pool[pk.syms[calls[q] as usize].name as usize]);
         }
         let mut rs = Vector::<u32>::with_capacity(reads.len());
         for q in 0..reads.len() {
-            rs.push(sp.name(pk.syms[reads[q] as usize].name));
+            rs.push(self.pk_to_pool[pk.syms[reads[q] as usize].name as usize]);
         }
-        // The bodies with spellings, which the names then hold: written after them.
         let fp: *mut Body = switch fin {
             Some(f) => f,
             None => null,
         };
-        let om = spell(pk, main, &mut sp);
+        let om = pool_ids(pk, main, &self.pk_to_pool);
         let of = if fp != null {
-            spell(pk, unsafe &mut *fp, &mut sp)
+            pool_ids(pk, unsafe &mut *fp, &self.pk_to_pool)
         } else {
             Lent { syms: Vector::<u32>::new(), msgs: Vector::<u32>::new(), files: Vector::<u32>::new() }
         };
@@ -572,17 +1101,12 @@ extend Cache {
         (out as u64).save(&mut w);
         ok.save(&mut w);
         sum.save(&mut w);
-        w.u64(sp.ids.len() as u64);
-        for i in 0..sp.ids.len() {
-            let t = pk.spell(sp.ids[i]);
-            w.u64(t.len() as u64);
-            w.bytes(t.ptr(), t.len());
-        }
-        ss.save(&mut w);
-        cs.save(&mut w);
-        rs.save(&mut w);
+        save_pvec(&ss, &mut w);
+        save_pvec(&cs, &mut w);
+        save_pvec(&rs, &mut w);
         main.save(&mut w);
-        w.u64((fp != null) as u64);
+        let hf = (fp != null) as u8;
+        hf.save(&mut w);
         if fp != null {
             (unsafe &*fp).save(&mut w);
             unspell(unsafe &mut *fp, of);
@@ -591,9 +1115,9 @@ extend Cache {
         self.append(j, key, w.buf.as_str().ptr(), w.buf.len());
     }
 
-    /// The index of the entries the bodies keep, each key once, in place of the earlier build's, after the
-    /// jobs; the pack holds only those again when the others outweigh them. Nothing changes when a write
-    /// failed.
+    /// The index of the entries the bodies keep, each key once, with the shared string pool, in place of
+    /// the earlier build's, after the jobs; the pack compacts once dead bytes exceed 25% of live bytes plus
+    /// `COMPACT_FLOOR` (or when no entry stays live). Nothing changes when a write failed.
     pub(package) fn commit(self: &mut Self) {
         let rest = replace(&mut self.next.get_mut().buf, Vector::<u8>::new());
         self.write_out(&rest);
@@ -619,7 +1143,8 @@ extend Cache {
                 live += pl.len;
             }
         }
-        if size > 2 * (live + HEAD as u64) && !self.compact(&mut list) {
+        let need_compact = size > live + live / 4 + HEAD as u64 + COMPACT_FLOOR || live == 0 && size > HEAD as u64;
+        if need_compact && !self.compact(&mut list) {
             *self.old.get_mut() = None;
             return;
         }
@@ -634,6 +1159,7 @@ extend Cache {
             w.u64(pl.off);
             w.u64(pl.len);
         }
+        save_strings(&self.strs, &mut w);
         let itmp = self.tmp("index");
         if !lku::write(&itmp, unsafe Slice::<u8> { ptr: w.buf.as_str().ptr(), len: w.buf.len() }, 0o644) || !fs::rename(
             &itmp,
@@ -643,8 +1169,8 @@ extend Cache {
         }
     }
 
-    // A pack of entries `list` alone, under a new nonce, in place of the pack, each entry's offset in it
-    // into `list`; false when it is not written.
+    // A pack of entries `list` alone with a garbage-collected string pool, under a new nonce, in place of
+    // the pack, each entry's offset and length in it into `list`; false when it is not written.
     fn compact(self: &mut Self, list: &mut Vector<Place>) bool {
         let ptmp = self.tmp("pack");
         let mut out = switch fs::open(&ptmp, fs::OpenOptions { write: true, create: true, truncate: true, mode: 0o644 }) {
@@ -659,6 +1185,12 @@ extend Cache {
         let mut ok = out.write_all(unsafe Slice::<u8> { ptr: w.buf.as_str().ptr(), len: w.buf.len() }).is_ok();
         let mut at = HEAD as u64;
         let mut buf = Vector::<u8>::new();
+        let mut new_strs = nm::Names::with_capacity(self.strs.raw_bytes().len(), self.strs.count().max(16));
+        let mut remap = Vector::<u32>::with_capacity(self.strs.count());
+        for _ in 0..self.strs.count() {
+            remap.push(NONE);
+        }
+        let mut ew = Writer::new();
         for q in 0..list.len() {
             let pl = list[q];
             buf.resize_default(pl.len as usize);
@@ -666,9 +1198,23 @@ extend Cache {
                 Some(f) => f.seek(fs::SeekFrom::Start(pl.off)).is_ok() && read_all(f, &mut buf),
                 None => false,
             });
-            ok = ok && out.write_all(unsafe Slice::<u8> { ptr: buf.as_ptr(), len: buf.len() }).is_ok();
+            if !ok {
+                break;
+            }
+            let mut r = Reader::new(buf.as_ptr(), buf.len());
+            let mut e = load_new::<Ent>(&mut r);
+            if !r.ok || r.left() != 0 || !valid(&e, self.strs.count() as u32) {
+                ok = false;
+                break;
+            }
+            remap_ent(&mut e, &self.strs, &mut new_strs, &mut remap);
+            ew.buf.truncate(0);
+            e.save(&mut ew);
+            let nlen = ew.buf.len() as u64;
+            ok = ok && out.write_all(unsafe Slice::<u8> { ptr: ew.buf.as_str().ptr(), len: ew.buf.len() }).is_ok();
             list.index_mut(q).off = at;
-            at += pl.len;
+            list.index_mut(q).len = nlen;
+            at += nlen;
         }
         ok = out.close().is_ok() && ok;
         // Windows replaces no file a handle holds open.
@@ -677,8 +1223,47 @@ extend Cache {
             let _ = fs::unlink(&ptmp);
             return false;
         }
+        self.strs = new_strs;
         self.nonce = nonce;
         return true;
+    }
+}
+
+fn remap_id(id: u32, old: &nm::Names, dst: &mut nm::Names, remap: &mut Vector<u32>) u32 {
+    let cur = remap[id as usize];
+    if cur != NONE {
+        return cur;
+    }
+    let nid = dst.intern(old.spell(id));
+    remap[id as usize] = nid;
+    return nid;
+}
+
+fn remap_body(b: &mut Body, old: &nm::Names, dst: &mut nm::Names, remap: &mut Vector<u32>) {
+    for i in 0..b.syms.len() {
+        b.syms[i] = remap_id(b.syms[i], old, dst, remap);
+    }
+    for i in 0..b.msgs.len() {
+        b.msgs[i] = remap_id(b.msgs[i], old, dst, remap);
+    }
+    for i in 1..b.lines.len() {
+        b.lines.index_mut(i).file = remap_id(b.lines[i].file, old, dst, remap);
+    }
+}
+
+fn remap_ent(e: &mut Ent, old: &nm::Names, dst: &mut nm::Names, remap: &mut Vector<u32>) {
+    for i in 0..e.syms.len() {
+        e.syms[i] = remap_id(e.syms[i], old, dst, remap);
+    }
+    for i in 0..e.calls.len() {
+        e.calls[i] = remap_id(e.calls[i], old, dst, remap);
+    }
+    for i in 0..e.reads.len() {
+        e.reads[i] = remap_id(e.reads[i], old, dst, remap);
+    }
+    remap_body(&mut e.main, old, dst, remap);
+    for i in 0..e.fin.len() {
+        remap_body(e.fin.index_mut(i), old, dst, remap);
     }
 }
 
@@ -731,34 +1316,34 @@ fn remove_files(dir: str, suffix: str) {
     }
 }
 
-// A body's own symbols, messages and line files while it holds spellings (`spell`).
+// A body's own symbols, messages and line files while it holds shared pool ids (`pool_ids`).
 struct Lent {
     syms: Vector<u32>,
     msgs: Vector<u32>,
     files: Vector<u32>,
 }
 
-// Body `b` of `pk` with its symbols, messages and line files as indices of spellings `sp`: its own ones.
-fn spell(pk: &Package, b: &mut Body, sp: &mut Spell) Lent {
+// Body `b` of `pk` with its symbols, messages and line files mapped to shared string pool ids (`pk_to_pool`).
+fn pool_ids(pk: &Package, b: &mut Body, pk_to_pool: &Vector<u32>) Lent {
     let mut syms = Vector::<u32>::with_capacity(b.syms.len());
     for i in 0..b.syms.len() {
-        syms.push(sp.name(pk.syms[b.syms[i] as usize].name));
+        syms.push(pk_to_pool[pk.syms[b.syms[i] as usize].name as usize]);
     }
     let mut msgs = Vector::<u32>::with_capacity(b.msgs.len());
     for i in 0..b.msgs.len() {
-        msgs.push(sp.name(pk.msgs[b.msgs[i] as usize]));
+        msgs.push(pk_to_pool[pk.msgs[b.msgs[i] as usize] as usize]);
     }
     let mut files = Vector::<u32>::with_capacity(b.lines.len());
     for i in 0..b.lines.len() {
         files.push(b.lines[i].file);
         if i != 0 {
-            b.lines.index_mut(i).file = sp.name(pk.files[b.lines[i].file as usize]);
+            b.lines.index_mut(i).file = pk_to_pool[pk.files[b.lines[i].file as usize] as usize];
         }
     }
     return Lent { syms: replace(&mut b.syms, syms), msgs: replace(&mut b.msgs, msgs), files: files };
 }
 
-// Body `b` with its own symbols, messages and line files `l` back (`spell`).
+// Body `b` with its own symbols, messages and line files `l` back (`pool_ids`).
 fn unspell(b: &mut Body, l: Lent) {
     let mut x = l;
     b.syms = replace(&mut x.syms, Vector::<u32>::new());
@@ -781,9 +1366,8 @@ fn sym_hash(pk: &Package, s: u32) u128 {
     return h.key();
 }
 
-// Whether every index of entry `e` is in its tables.
-const fn valid(e: &Ent) bool {
-    let nn = e.names.len() as u32;
+// Whether every index of entry `e` is in the shared string pool (`0..nn`).
+const fn valid(e: &Ent, nn: u32) bool {
     let mut ok = e.fin.len() <= 1;
     for q in 0..e.syms.len() {
         ok = ok && e.syms[q] < nn;

@@ -2912,6 +2912,8 @@ pub(package) const HELD_INTERNAL: u16 = 128;
 pub(package) const HELD_PKG_INTERNAL: u16 = 256;
 pub(package) const HELD_RARE_CALLEE: u16 = 512;
 pub(package) const HELD_HOT: u16 = 1024;
+/// In `.tu_cache`, the inlinable body is stored in `.opt_cache/pack` under `(ka, kb)` rather than inline.
+pub(package) const HELD_OC_BODY: u16 = 2048;
 
 extend Held {
     pub(package) const fn new() Held {
@@ -3060,24 +3062,6 @@ extend Package {
             return NONE;
         }
         return self.sym_of[n as usize] - 1;
-    }
-
-    /// The message `text`, or NONE.
-    pub(package) const fn find_message(self: &Self, text: str) u32 {
-        let n = self.names.find(text);
-        if n < 0 || n as usize >= self.msg_of.len() || self.msg_of[n as usize] == 0 {
-            return NONE;
-        }
-        return self.msg_of[n as usize] - 1;
-    }
-
-    /// The file `path`, or NONE.
-    pub(package) const fn find_file(self: &Self, path: str) u32 {
-        let n = self.names.find(path);
-        if n < 0 || n as usize >= self.file_of.len() || self.file_of[n as usize] == 0 {
-            return NONE;
-        }
-        return self.file_of[n as usize] - 1;
     }
 
     /// A new symbol `name` of `kind` (`SK_*`) and `linkage` (`SL_*`), not yet defined; NONE when the

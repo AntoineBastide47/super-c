@@ -26634,7 +26634,7 @@ b2:
 )";
     let mut inc = lparse::parse(lir_u1, &mut err).unwrap();
     inc.syms.index_mut(inc.find_symbol("z_large") as usize).unit = 1;
-    let rec = lhold::read(&w.buf, 8).unwrap();
+    let rec = lhold::read(&w.buf, 8, null).unwrap();
     lhold::add(&mut inc, 0, &rec);
     let mut r1 = lrun::Run::new(&mut inc, &sealed, cf);
     for k in 0..r1.order.len() {

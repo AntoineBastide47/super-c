@@ -317,20 +317,19 @@ pub(package) fn record(pk: &mut Package, r: &mut lrun::Run, us: &Units, u: usize
         }
         if ok {
             let (b, of_pk) = r.take_inlined(pk, k);
-            f.body = b;
             let mut addr = Vector::<bool>::new();
-            fill(&mut addr, f.body.syms.len(), false);
-            for i in 0..f.body.insts.len() {
-                if f.body.insts[i].op == O_SYMADDR {
-                    addr[f.body.insts[i].a as usize] = true;
+            fill(&mut addr, b.syms.len(), false);
+            for i in 0..b.insts.len() {
+                if b.insts[i].op == O_SYMADDR {
+                    addr[b.insts[i].a as usize] = true;
                 }
             }
-            f.refs.reserve_exact(f.body.syms.len());
-            for i in 0..f.body.syms.len() {
-                let ry = pk.syms[f.body.syms[i] as usize];
-                if ry.kind != SK_FUNC && ry.def != NONE && ry.unit == NONE && !seen.contains(&f.body.syms[i]) {
-                    seen.insert(f.body.syms[i]);
-                    free.push(f.body.syms[i]);
+            f.refs.reserve_exact(b.syms.len());
+            for i in 0..b.syms.len() {
+                let ry = pk.syms[b.syms[i] as usize];
+                if ry.kind != SK_FUNC && ry.def != NONE && ry.unit == NONE && !seen.contains(&b.syms[i]) {
+                    seen.insert(b.syms[i]);
+                    free.push(b.syms[i]);
                 }
                 let mut sig = NONE;
                 if ry.sig != NONE {
@@ -362,26 +361,35 @@ pub(package) fn record(pk: &mut Package, r: &mut lrun::Run, us: &Units, u: usize
                 }
                 f.refs.push(HRef { name: sv.name(ry.name), kind: ry.kind, ext: ry.ext, sig: sig });
             }
-            let syms = replace(&mut f.body.syms, Vector::<u32>::new());
-            if of_pk {
-                let mut l = Lent {
-                    func: sv.rec.funcs.len() as u32,
-                    body: k,
-                    syms: syms,
-                    msgs: Vector::<u32>::with_capacity(f.body.msgs.len()),
-                    files: Vector::<u32>::with_capacity(f.body.lines.len()),
-                };
-                l.msgs.extend_copy(&f.body.msgs);
-                for i in 0..f.body.lines.len() {
-                    l.files.push(f.body.lines[i].file);
+            if r.main_unchanged(pk, k, &b) {
+                // `.opt_cache/pack` already holds this exact `main` body under `(f.ka, f.kb)`: reference it.
+                f.flags |= HELD_OC_BODY;
+                if of_pk {
+                    pk.bodies.set(k as usize, b);
                 }
-                lent.push(l);
-            }
-            for i in 0..f.body.msgs.len() {
-                f.body.msgs[i] = sv.name(pk.msgs[f.body.msgs[i] as usize]);
-            }
-            for i in 1..f.body.lines.len() {
-                f.body.lines.index_mut(i).file = sv.name(pk.files[f.body.lines[i].file as usize]);
+            } else {
+                f.body = b;
+                let syms = replace(&mut f.body.syms, Vector::<u32>::new());
+                if of_pk {
+                    let mut l = Lent {
+                        func: sv.rec.funcs.len() as u32,
+                        body: k,
+                        syms: syms,
+                        msgs: Vector::<u32>::with_capacity(f.body.msgs.len()),
+                        files: Vector::<u32>::with_capacity(f.body.lines.len()),
+                    };
+                    l.msgs.extend_copy(&f.body.msgs);
+                    for i in 0..f.body.lines.len() {
+                        l.files.push(f.body.lines[i].file);
+                    }
+                    lent.push(l);
+                }
+                for i in 0..f.body.msgs.len() {
+                    f.body.msgs[i] = sv.name(pk.msgs[f.body.msgs[i] as usize]);
+                }
+                for i in 1..f.body.lines.len() {
+                    f.body.lines.index_mut(i).file = sv.name(pk.files[f.body.lines[i].file as usize]);
+                }
             }
         }
         sv.rec.funcs.push(f);
@@ -507,15 +515,56 @@ pub(package) fn records(
     wg.wait_masked();
 }
 
-/// Record `img` (from `Held::write`, 16-byte aligned) for a package of `ptr_bytes`-byte pointers; None when it
-/// does not read or names past its tables.
-pub(package) fn read(img: str, ptr_bytes: u32) Option<Rec> {
+/// Record `img` (from `Held::write`, 16-byte aligned) for a package of `ptr_bytes`-byte pointers,
+/// resolving `HELD_OC_BODY` entries from `oc` (`.opt_cache` read-only view); None when it does not read,
+/// names past its tables, or lacks a referenced `.opt_cache` entry.
+pub(package) fn read(img: str, ptr_bytes: u32, oc: *const oc::View) Option<Rec> {
     let mut r = Reader::new(img.ptr(), img.len());
-    let rec = load_new::<Rec>(&mut r);
+    let mut rec = load_new::<Rec>(&mut r);
     if !r.ok || r.left() != 0 || !valid(&rec, ptr_bytes) {
         return None;
     }
+    let mut oc_map = Map::<u32, u32>::new();
+    for q in 0..rec.funcs.len() {
+        if (rec.funcs.at(q).flags & HELD_OC_BODY) == 0 {
+            continue;
+        }
+        if oc == null {
+            return None;
+        }
+        let ocv = unsafe &*oc;
+        let key = rec.funcs.at(q).ka as u128 << 64 | rec.funcs.at(q).kb;
+        let mut b = switch ocv.lookup_main(key) {
+            Some(x) => x,
+            None => {
+                return None;
+            },
+        };
+        if b.syms.len() != rec.funcs.at(q).refs.len() {
+            return None;
+        }
+        b.syms.truncate(0);
+        for i in 0..b.msgs.len() {
+            b.msgs[i] = oc_name(ocv, b.msgs[i], &mut rec.names, &mut oc_map);
+        }
+        for i in 1..b.lines.len() {
+            b.lines.index_mut(i).file = oc_name(ocv, b.lines[i].file, &mut rec.names, &mut oc_map);
+        }
+        rec.funcs.index_mut(q).body = b;
+        rec.funcs.index_mut(q).flags &= ~HELD_OC_BODY;
+    }
     return Some(rec);
+}
+
+// Intern `.opt_cache` string id `sid` into `names` once per `Rec`.
+fn oc_name(ocv: &oc::View, sid: u32, names: &mut Vector<String>, map: &mut Map<u32, u32>) u32 {
+    if let Some(k) = map.get(&sid) {
+        return *k;
+    }
+    let k = names.len() as u32;
+    names.push(String::from_str(ocv.spell(sid)));
+    map.insert(sid, k);
+    return k;
 }
 
 // Whether every index of `rec` is in its table and every data definition holds its bytes and relocations.

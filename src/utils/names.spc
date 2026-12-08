@@ -44,6 +44,16 @@ extend Names {
         return self.offsets.len() - 1;
     }
 
+    /// The concatenated spelling bytes (`offsets` slices into it).
+    pub(package) const fn raw_bytes(self: &Names) str {
+        return self.strs.as_str();
+    }
+
+    /// The `count() + 1` byte offsets into `raw_bytes()`.
+    pub(package) const fn raw_offsets(self: &Names) &Vector<u32> {
+        return &self.offsets;
+    }
+
     /// The spelling of name `id` (below `count`).
     pub(package) const fn spell(self: &Names, id: u32) str {
         let a = self.offsets[id as usize] as usize;

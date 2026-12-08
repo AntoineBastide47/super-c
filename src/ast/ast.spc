@@ -6947,6 +6947,9 @@ extend<T: Copy + Persist> SplitVec<T> as Persist {
     fn save(self: &SplitVec<T>, w: &mut Writer) {
         let n = self.len();
         w.u64(n as u64);
+        if n == 0 {
+            return;
+        }
         if T::plain() && self.base_len() == n {
             w.align();
             w.bytes(self.base_ptr() as *const u8, n * sizeof(T));

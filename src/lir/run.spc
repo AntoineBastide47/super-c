@@ -91,6 +91,8 @@ pub(package) struct Run {
     // The keys hash the line rows' values (`ch::body_hash`): with debug information, which reads them, or
     // with a constant-time body, whose check reports them (`lir::ct`).
     lines: bool,
+    // Keep full post-opt metadata (`inl`, `owned`, `lines`) for debugging/text/eval/report aids.
+    keep_meta: bool,
     // Global PGO hot-site block count threshold (99% cumulative execution cutoff; 0 when no PGO counts).
     pgo_hot: u64,
 }
@@ -312,6 +314,20 @@ extend Run {
             }
         }
         let pgo_hot = pgo_hot_threshold(&bodies);
+        let print = stdlib::get_env("SC_LIR_PRINT").unwrap_or(String::new());
+        let report = stdlib::env_is("SC_VEC_REPORT", "1");
+        let keep_meta = print.len() != 0 || report || stdlib::getenv("SC_LIR_TEXT") != null || stdlib::getenv(
+            "SC_LIR_EVAL",
+        ) != null;
+        let mut keep_lines = p.debug || keep_meta;
+        if !keep_lines {
+            for k in 0..bodies.len() {
+                if bodies[k].ct {
+                    keep_lines = true;
+                    break;
+                }
+            }
+        }
         return Run {
             edges: edges,
             order: order,
@@ -338,14 +354,15 @@ extend Run {
             // SC_LIR_INLINE=0 inlines nothing (a debugging aid).
             inline: !stdlib::env_is("SC_LIR_INLINE", "0"),
             cf: cf,
-            print: stdlib::get_env("SC_LIR_PRINT").unwrap_or(String::new()),
-            report: stdlib::env_is("SC_VEC_REPORT", "1"),
+            print: print,
+            report: report,
             opt_rep: null,
             pools: Pools::new(),
             oc: oc::Cache::off(),
             reused: UnsafeCell::<u32>::new(0),
             verify: stdlib::env_is("SC_OPT_CACHE_VERIFY", "1"),
-            lines: true,
+            lines: keep_lines,
+            keep_meta: keep_meta,
             pgo_hot: pgo_hot,
         };
     }
@@ -355,6 +372,8 @@ extend Run {
     pub(package) fn set_opt_report(self: &mut Self, rep: *const optr::Report) {
         self.opt_rep = rep;
         if rep != null {
+            self.lines = true;
+            self.keep_meta = true;
             for k in 0..self.dup.len() {
                 self.dup[k] = NONE;
             }
@@ -893,6 +912,19 @@ extend Run {
         } else {
             0u8
         };
+        let inlinable = (facts & il::IL_OK) != 0;
+        let fslot = unsafe &mut *((*r.finals.get()).as_mut_ptr() + j as usize);
+        if !inlinable && fslot.is_some() {
+            // Non-inlinable body: discard the unused pre-loop/pre-split copy so only the final form lives.
+            let mut bx = replace(fslot, Option::<Box<Body>>::None).unwrap();
+            *b = bx.replace(Body::empty());
+        }
+        if r.oc.on && !r.keep_meta {
+            strip_post_opt(b, r.lines, inlinable);
+            if let Some(f) = fslot {
+                strip_post_opt(f.deref_mut(), r.lines, false);
+            }
+        }
         if let Some(x) = own_cps {
             pool_give(&r.pools.free_lock, &r.pools.pools, replace(&mut sc.o.cps, x));
         }
@@ -1013,7 +1045,7 @@ extend Run {
         };
         let mut syms = Vector::<u32>::with_capacity(e.syms.len());
         for q in 0..e.syms.len() {
-            let s = p.find_symbol(e.names.at(e.syms[q] as usize).as_str());
+            let s = self.oc.sym_of(e.syms[q]);
             if s == NONE {
                 return None;
             }
@@ -1021,7 +1053,7 @@ extend Run {
         }
         let mut calls = Vector::<u32>::with_capacity(e.calls.len());
         for q in 0..e.calls.len() {
-            let s = p.find_symbol(e.names.at(e.calls[q] as usize).as_str());
+            let s = self.oc.sym_of(e.calls[q]);
             if s == NONE {
                 return None;
             }
@@ -1029,7 +1061,7 @@ extend Run {
         }
         let mut reads = Vector::<u32>::with_capacity(e.reads.len());
         for q in 0..e.reads.len() {
-            let s = p.find_symbol(e.names.at(e.reads[q] as usize).as_str());
+            let s = self.oc.sym_of(e.reads[q]);
             if s == NONE {
                 return None;
             }
@@ -1042,12 +1074,12 @@ extend Run {
         }
         let mut x = e;
         let mut main = replace(&mut x.main, Body::empty());
-        if !self.oc.take(p, &x, &mut main) {
+        if !self.oc.take(&mut main) {
             return None;
         }
         let mut fin = Option::<Box<Body>>::None;
         if let Some(mut f) = x.fin.pop() {
-            if !self.oc.take(p, &x, &mut f) {
+            if !self.oc.take(&mut f) {
                 return None;
             }
             fin = Some(Box::new(f));
@@ -1462,6 +1494,16 @@ extend Run {
         return self.oc.key_at(k);
     }
 
+    /// Whether inlinable body `b` of `k` still matches the exact `main` body stored in `.opt_cache/pack`.
+    pub(package) fn main_unchanged(self: &Self, pk: &Package, k: u32, b: &Body) bool {
+        if !self.oc.on || self.entry_of(k) == 0 {
+            return false;
+        }
+        let ok = self.ok.get_ref()[k as usize];
+        let sum = self.sums.get_ref()[k as usize];
+        return out_hash(pk, b, ok, sum, self.lines) == self.oc.out_of(k);
+    }
+
     pub(package) const fn inlinable(self: &Self, k: u32) bool {
         return (self.ok.get_ref()[k as usize] & il::IL_OK) != 0;
     }
@@ -1515,6 +1557,70 @@ extend Run {
         }
         return any;
     }
+}
+
+// Remove post-optimization metadata that no later pass reads: `scopes` is only read inside `Run::job`;
+// `lines` and `locs` are unused when `!keep_lines` (`!debug && !ct`); `inl` is only read by `ct`; and
+// `owned` is unused on non-inlinable bodies and pruned on inlinable bodies to offsets actually loaded
+// directly from exclusive non-view parameters (`Inliner::scopes`).
+fn strip_post_opt(b: &mut Body, keep_lines: bool, inlinable: bool) {
+    b.scopes.truncate(0);
+    if !keep_lines {
+        b.inl.truncate(0);
+        if b.lines.len() > 1 {
+            b.lines.truncate(1);
+        }
+        fill(&mut b.locs, b.insts.len(), 0);
+    } else if !b.ct {
+        b.inl.truncate(0);
+    }
+    if !inlinable {
+        b.owned.truncate(0);
+    } else if b.owned.len() != 0 {
+        prune_owned(b);
+    }
+}
+
+// Keep in `b.owned` only `(param, offset)` entries that `Inliner::scopes` can match: a direct pointer load
+// from an exclusive non-view entry parameter at that offset.
+fn prune_owned(b: &mut Body) {
+    if b.blocks.len() == 0 || b.refs.len() == 0 {
+        b.owned.truncate(0);
+        return;
+    }
+    let e0 = b.blocks[0];
+    let ep0 = e0.param_start;
+    let npar = e0.param_len as u32;
+    let mut loaded = Vector::<u64>::new();
+    for i in 0..b.insts.len() {
+        let t = b.insts[i];
+        if t.op != O_LOAD || t.ty != T_PTR || (t.a & VPARAM) == 0 || (t.a & VFLAG) != 0 || t.a == VNONE {
+            continue;
+        }
+        let pv = t.a & ~VPARAM;
+        if pv < ep0 {
+            continue;
+        }
+        let k = pv - ep0;
+        if k < npar && k < b.refs.len() as u32 && (b.refs[k as usize] & (REF_NOALIAS | REF_INNER)) == REF_NOALIAS {
+            loaded.push(k as u64 << 32 | t.c as u64);
+        }
+    }
+    if loaded.len() == 0 {
+        b.owned.truncate(0);
+        return;
+    }
+    loaded.sort();
+    loaded.dedup();
+    let mut keep: usize = 0;
+    for x in 0..b.owned.len() {
+        let e = b.owned[x];
+        if loaded.binary_search(&e).is_ok() {
+            b.owned[keep] = e;
+            keep += 1;
+        }
+    }
+    b.owned.truncate(keep);
 }
 
 // The hash of a job's result as its callers read it (`lir::ocache`): its inliner facts `ok` and the form

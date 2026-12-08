@@ -38,7 +38,7 @@ import lir::ocache as oc;
 import utils::par as par;
 
 const TUC_MAGIC: u32 = 0x53435455; // "UTCS" little-endian spells SCTU on disk
-const TUC_VER: u32 = 26;
+const TUC_VER: u32 = 27;
 
 const fn fnv_mix(h: u64, v: u64) u64 {
     let mut x = h;
@@ -346,11 +346,30 @@ pub(package) fn shapes_early(p: &loader::Package, gen_root: str) Shapes {
     let n = p.modules.len();
     let mut path = String::from_str(gen_root);
     path.push_str("/.tu_cache");
-    let raw = loader::read_file(&path).unwrap_or(String::new());
-    let mut r = Rd { sp: raw.as_str().ptr(), at: 0, end: raw.len(), ok: true };
+    let need = 20 + n * 16;
+    let mut head = Vector::<u8>::new();
+    if let Ok(mut f) = fs::open(&path, fs::OpenOptions { read: true }) {
+        head.resize_default(need);
+        let mut got: usize = 0;
+        while got < need {
+            let k = switch f.read(unsafe SliceMut::<u8> { ptr: head.as_mut_ptr() + got, len: need - got }) {
+                Ok(x) => x,
+                Err(_) => 0,
+            };
+            if k == 0 {
+                break;
+            }
+            got += k;
+        }
+        if got != need {
+            head.truncate(0);
+        }
+        let _ = f.close();
+    }
+    let mut r = Rd { sp: head.as_ptr(), at: 0, end: head.len(), ok: true };
     let mut oraw = Vector::<u64>::new();
     let mut otok = Vector::<u64>::new();
-    if raw.len() != 0 && r.r32() == TUC_MAGIC && r.r32() == TUC_VER {
+    if head.len() == need && r.r32() == TUC_MAGIC && r.r32() == TUC_VER {
         let _hdr = r.r64();
         if r.r32() as usize == n {
             for _ in 0..n {
@@ -1369,6 +1388,18 @@ pub(package) fn tuc_setup(
     t.path.push_str("/.tu_cache");
     t.opt.push_str(gen_root);
     t.opt.push_str("/.opt_cache");
+    // Remove temp files a stopped build left behind (the build holds the tree lock).
+    if let Ok(mut d) = fs::read_dir(gen_root) {
+        let mut stale = Vector::<String>::new();
+        while let Some(Ok(e)) = d.next() {
+            if e.name.starts_with(".tu_cache.") && e.name.ends_with(".tmp") {
+                stale.push(format("{}/{}", gen_root, e.name));
+            }
+        }
+        for q in 0..stale.len() {
+            let _ = fs::unlink(&stale[q]);
+        }
+    }
     t.raw = (switch loader::read_file(&t.path) {
         Some(s) => s,
         None => String::new(),

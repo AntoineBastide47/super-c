@@ -51,6 +51,7 @@ import lir::run as lrun;
 import lir::inline as il;
 import lir::loops as lu;
 import lir::hold as lhold;
+import lir::ocache as oc;
 import utils::opt_report as optr;
 import target::native as nat;
 import codegen::place as cpl;
@@ -13606,11 +13607,21 @@ fn nat_trust(p: &loader::Package, t: &mut tuc::Tuc, held: &mut Vector<Option<lho
     }
     let mut ok = Vector::<bool>::new();
     ok.resize_default(p.modules.len());
+    let oc_view = if p.lir_opt {
+        oc::View::open_read(&t.opt)
+    } else {
+        Option::<oc::View>::None
+    };
+    let oc_ptr: *const oc::View = switch &oc_view {
+        Some(v) => v,
+        None => null,
+    };
     let mut x = TrustCtx {
         p: p,
         t: t,
         base: base,
         pb: lay::target_for(p.arch).ptr as u32,
+        oc: oc_ptr,
         held: held.as_mut_ptr(),
         ok: ok.as_mut_ptr(),
     };
@@ -13626,6 +13637,7 @@ struct TrustCtx {
     t: *const tuc::Tuc,
     base: u64,
     pb: u32,
+    oc: *const oc::View,
     held: *mut Option<lhold::Rec>,
     ok: *mut bool,
 }
@@ -13641,7 +13653,7 @@ fn trust_one(ctx: *mut void, m: usize) {
     }
     let img = tuc::held_of(t, m, t.keys[m] ^ x.base);
     if p.lir_opt {
-        unsafe x.held[m] = lhold::read(img, x.pb);
+        unsafe x.held[m] = lhold::read(img, x.pb, x.oc);
         unsafe x.ok[m] = unsafe x.held[m].is_some();
     } else {
         unsafe x.ok[m] = lhold::defs_ok(img);
