@@ -24,7 +24,8 @@ single-call helpers.
 | Tracked/escaped locals, `&mut` slots, struct invariant locals, `@owned` pointers, `@counter` types | `Prover::scan_tracked`, `inv_scan`, `own_scan`, `counters_of` | `Prover` per body (`ctr_ty`, `cell_free`, `conf_memo` per prover) | next body (`*_ty`/`memo`: build) |
 | Hash-consed terms, linear forms, choices, float shapes | `Terms::make` (`src/prove/terms.spc`) | `Prover.tm` | `Terms::clear` / next body |
 | Proved bounds checks and parameter ranges | `Prover::note_check`, `irc::skip_contracts` | `Prover.facts` (`PROVEN` twins in `Keep`), `CoreBody.entry_ranges` | build / body |
-| Module proof keys and cross-module body read dependencies | `prove_keys` (`src/driver/emit.spc`), `Prover::note_read` | `__sc_prove` and `<cache>/.prove/` | change of any listed input |
+| Raw-pointer-reading invariants and reached spec functions | `prove::omi_set_of` (`src/prove/prove.spc`) | `Shared.omi` | end of `prove_cached` / `check_kept` |
+| Module proof keys, CTFE value/eval deps, and cross-module body read dependencies | `prove_keys` (`src/driver/emit.spc`), `tuc::ce_mod_vals` / `body_evals`, `Prover::note_read` | `__sc_prove` and `<cache>/.prove/` (sealed with `!end <hash>`) | change of any listed input |
 | LSP incremental proof reachability, cache, and resumable state | `lsp::analysis::prove_reach`, `prove_module` | `Package.prove_cache`, `prove_resume`, `prove_owed` | next module check or edit |
 
 ## lower (`cemit_package`, `B_PLAN` to `S_LOWERED`)

@@ -9197,6 +9197,130 @@ fn proof_record_is_the_same_with_one_worker() {
     assert(one.as_str() == two.as_str(), one.as_str());
 }
 
+// A downstream struct invariant that starts reaching a raw-pointer-reading `spec fn` in another module
+// (`omi_set_of`) must invalidate that spec function's cached proof in both `__sc_prove` and `.prove/`.
+@test
+fn proof_record_tracks_omi_invariants() {
+    for shared in [false, true] {
+        let p = cli::proj_new();
+        p.mkfile("build.toml", "bin = \"bin\"\nroot = \"src/main.spc\"\n");
+        p.mkfile("src/c.spc", "pub spec fn at(p: *mut u64) u64 {\n    return unsafe *p;\n}\n");
+        p.mkfile("src/b.spc", "import c;\npub struct T {\n    p: *mut u64,\n}\n");
+        p.mkfile("src/main.spc", "import b;\nfn main() i32 { return 0; }\n");
+        let root = p.dir();
+        let cache = format("{}/cache", root);
+        let _env = cli::set_env("SC_CACHE_DIR", &cache);
+        assert(cli::superc_in(root, "build --out-dir=out1 -o bin").ok(), "first build caches c.spc");
+        p.mkfile("src/b.spc", "import c;\npub struct T\n    invariant c::at(self.p) == 7\n{\n    p: *mut u64,\n}\n");
+        let cmd = if shared {
+            "build --out-dir=out2 -o bin"
+        } else {
+            "build --out-dir=out1 -o bin"
+        };
+        let r = cli::superc_in(root, cmd);
+        assert(
+            !r.ok() && r.out_shows("cannot prove that this read of an invariant lies inside a block it holds"),
+            "c.spc is re-proved when b.spc's invariant reaches c::at",
+        );
+    }
+}
+
+// Proof keys are independent of module load order (`ModuleId`), share across `debug`/`release` when no
+// module reads `PROFILE`, normalize `prove-steps = 4000000` to the default, and ignore unread CTFE body
+// folds in imported modules.
+@test
+fn proof_record_ignores_import_order_profile_and_default_steps() {
+    let p = cli::proj_new();
+    p.mkfile("build.toml", "bin = \"bin\"\nroot = \"src/main.spc\"\n");
+    p.mkfile("src/c.spc", "pub const fn k() u64 { return 1; }\n");
+    p.mkfile(
+        "src/b.spc",
+        "import c;\npub fn unread_fold() u64 { return c::k() + 1; }\npub fn ok(x: u64) u64 requires x < 10 ensures |r| r == x { return x; }\n",
+    );
+    p.mkfile(
+        "src/a.spc",
+        "import b;\npub fn use_ok(x: u64) u64 requires x < 10 ensures |r| r == x { return b::ok(x); }\n",
+    );
+    p.mkfile("src/d.spc", "pub fn twice(x: u64) u64 requires x < 100 ensures |r| r == x + x { return x * 2; }\n");
+    p.mkfile(
+        "src/main.spc",
+        "import a;\nimport d;\nfn main() i32 { return (a::use_ok(3) + d::twice(4)) as i32 - 11; }\n",
+    );
+    let root = p.dir();
+    let cache = format("{}/cache", root);
+    let _env = cli::set_env("SC_CACHE_DIR", &cache);
+    assert(cli::superc_in(root, "build --out-dir=o1 -o bin").ok(), "cold debug build");
+    // Reorder imports in main: only main re-proves (a, b, c, d, std all hit).
+    p.mkfile(
+        "src/main.spc",
+        "import d;\nimport a;\nfn main() i32 { return (a::use_ok(3) + d::twice(4)) as i32 - 11; }\n",
+    );
+    let r_ord = cli::superc_env_in(root, "SC_CEMIT_STATS", "1", "build --out-dir=o1 -o bin");
+    assert(r_ord.ok() && r_ord.out_shows("prove: 1 to prove,"), "reordering imports re-proves only main");
+    // Release profile shares `.prove/` with debug (only `__std::build` has no bodies and differs).
+    let r_rel = cli::superc_env_in(root, "SC_CEMIT_STATS", "1", "build --profile=release --out-dir=o2 -o bin_r");
+    assert(r_rel.ok() && r_rel.out_shows("prove: 1 to prove,"), "release hits debug proof records");
+    // Default `prove-steps = 4000000` matches unset (`0`).
+    p.mkfile("build.toml", "bin = \"bin\"\nroot = \"src/main.spc\"\nprove-steps = 4000000\n");
+    let r_ps = cli::superc_env_in(root, "SC_CEMIT_STATS", "1", "build --out-dir=o3 -o bin_ps");
+    assert(r_ps.ok() && r_ps.out_shows("prove: 0 to prove,"), "default prove-steps hits cache");
+    // Editing a `const fn` used only in an unread body fold in `b` re-proves only `c` and `b`.
+    p.mkfile("src/c.spc", "pub const fn k() u64 { return 2; }\n");
+    let r_ce = cli::superc_env_in(root, "SC_CEMIT_STATS", "1", "build --out-dir=o3 -o bin_ps");
+    assert(r_ce.ok() && r_ce.out_shows("prove: 2 to prove,"), "unread body CTFE does not invalidate a or main");
+}
+
+// A module that reads `PROFILE` gets a profile-specific proof key, so a proof that only holds in `debug`
+// is re-proved and rejected under `release`.
+@test
+fn proof_record_tracks_profile_when_read() {
+    let p = cli::proj_new();
+    p.mkfile("build.toml", "bin = \"bin\"\nroot = \"src/main.spc\"\n");
+    p.mkfile(
+        "src/b.spc",
+        "pub fn val() u64 ensures |r| r == 1 { if PROFILE == \"debug\" { return 1; } else { return 2; } }\n",
+    );
+    p.mkfile("src/main.spc", "import b;\nfn main() i32 { return b::val() as i32 - 1; }\n");
+    let root = p.dir();
+    let cache = format("{}/cache", root);
+    let _env = cli::set_env("SC_CACHE_DIR", &cache);
+    assert(cli::superc_in(root, "build --profile=debug --out-dir=o1 -o b1").ok(), "debug build holds");
+    let r = cli::superc_in(root, "build --profile=release --out-dir=o2 -o b2");
+    assert(!r.ok() && r.out_shows("cannot prove this 'ensures' clause"), "release build re-proves and fails");
+}
+
+// Truncated or 0-byte `__sc_prove` and `.prove/<key>` files fail the `!end <hash>` integrity check and
+// fall back to a full re-proof without silently losing prover facts.
+@test
+fn proof_record_rejects_truncated_records() {
+    let p = cli::proj_new();
+    p.mkfile("build.toml", "bin = \"bin\"\nroot = \"src/main.spc\"\n");
+    p.mkfile(
+        "src/main.spc",
+        "@noinline\nfn f(a: &[u64; 4], i: usize) u64 requires i < 4 { assert(i < 4); return a[i]; }\nfn main() i32 { let a: [u64; 4] = [1, 2, 3, 4]; return f(&a, 2) as i32 - 3; }\n",
+    );
+    let root = p.dir();
+    let cache = format("{}/cache", root);
+    let _env = cli::set_env("SC_CACHE_DIR", &cache);
+    assert(cli::superc_in(root, "build --out-dir=o1 -o b1").ok(), "warm cache");
+    let pdir = format("{}/.prove", cache.as_str());
+    let names = du::list_dir(&pdir, false).unwrap_or(Vector::<String>::new());
+    for i in 0..names.len() {
+        let nm = names.at(i).as_str();
+        if !nm.starts_with(".") {
+            p.mkfile(format("cache/.prove/{}", nm).as_str(), "");
+        }
+    }
+    let r_sh = cli::superc_env_in(root, "SC_CEMIT_STATS", "1", "build --out-dir=o2 -o b2");
+    assert(r_sh.ok() && r_sh.out_shows(", 0 from the proof record,"), "0-byte shared records are rejected");
+    let rec_path = format("{}/o2/debug/raw/__sc_prove", root);
+    let orig = loader::read_file(&rec_path).unwrap();
+    p.mkfile("o2/debug/raw/__sc_prove", orig.as_str().slice(0, orig.len() / 2));
+    let _ = fs::unlink(format("{}/o2/debug/.emit_stamp", root).as_str());
+    let r_tr = cli::superc_env_in(root, "SC_CEMIT_STATS", "1 SC_NO_CACHE=1", "build --out-dir=o2 -o b2");
+    assert(r_tr.ok() && r_tr.out_shows(", 0 from the proof record,"), "truncated __sc_prove is rejected");
+}
+
 // A fold inside a function's body reaches that function's code alone (`Package.ce_breads`): a copy of
 // the function follows the functions the fold ran (`tuc::dep_hash`), and a module that calls another
 // function of its module replays.

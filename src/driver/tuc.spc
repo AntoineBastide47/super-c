@@ -957,7 +957,12 @@ fn sid(p: &loader::Package, m: ModuleId, node: NodeId) u64 {
 // `sid` of node `node` of module `m` from its `gitems::stable_ref`, `(it, off)`.
 const fn sid_of(p: &loader::Package, m: ModuleId, node: NodeId, it: loader::ItemId, off: u32) u64 {
     if it == loader::ITEM_NONE {
-        return m as u64 << 32 | node as u64;
+        let mh = if m as usize < p.modules.len() {
+            fnv_cont(FNV_BASIS, &p.modules.at(m as usize).path)
+        } else {
+            m as u64
+        };
+        return fnv_mix(mh, node) & ~(1u64 << 63);
     }
     return fnv_mix(p.sched.skey[it as usize], off) | 1u64 << 63;
 }
@@ -1156,6 +1161,26 @@ pub(package) fn ce_sites(p: &loader::Package) Vector<u64> {
     return out;
 }
 
+/// Per module, the hash of the constant item values computed for it (`Package.ce_vals`),
+/// independent of module numbering; 0 for none.
+pub(package) fn ce_mod_vals(p: &loader::Package) Vector<u64> {
+    let n = p.modules.len();
+    let mut out = Vector::<u64>::with_capacity(n);
+    out.resize_default(n);
+    let cv = ce_pairs(unsafe &*p.ce_vals.get());
+    for k in 0..cv.len() {
+        let m = (cv[k].key >> 32) as usize;
+        if m < n {
+            let entry = fnv_mix(
+                fnv_mix(fnv_mix(FNV_BASIS, 0x5641), sid(p, m as ModuleId, (cv[k].key & 0xFFFFFFFF) as NodeId)),
+                cv[k].h,
+            );
+            out.set(m, out[m].wrapping_add(entry));
+        }
+    }
+    return out;
+}
+
 /// Per function (`module << 32 | node`), the hash of the functions the evaluations inside its body ran
 /// (`Package.ce_breads`), closed (`ce_close`), each with its text (`body_hash`): what a copy of its body
 /// holds of them (`dep_hash`).
@@ -1217,17 +1242,21 @@ fn ce_close(br: &Vector<CeVal>, set: &mut Vector<u64>) {
     set.sort();
 }
 
-// The hash of the functions of `set` (sorted), each with its text (`body_hash`); 0 for none.
+// The hash of the functions of `set`, each with its text (`body_hash`), independent of module numbering;
+// 0 for none.
 fn set_hash(p: &loader::Package, set: &Vector<u64>) u64 {
     if set.len() == 0 {
         return 0;
     }
-    let mut h = FNV_BASIS;
+    let mut hs = Vector::<u64>::with_capacity(set.len());
     for k in 0..set.len() {
-        h = fnv_mix(
-            fnv_mix(h, sid(p, (set[k] >> 32 & 0xFFFF) as ModuleId, (set[k] & 0xFFFFFFFF) as NodeId)),
-            body_hash(p, set[k]),
-        );
+        let s = sid(p, (set[k] >> 32 & 0xFFFF) as ModuleId, (set[k] & 0xFFFFFFFF) as NodeId);
+        hs.push(fnv_mix(fnv_mix(FNV_BASIS, s), body_hash(p, set[k])));
+    }
+    hs.sort();
+    let mut h = FNV_BASIS;
+    for k in 0..hs.len() {
+        h = fnv_mix(h, hs[k]);
     }
     return h;
 }

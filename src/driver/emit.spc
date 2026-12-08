@@ -16627,37 +16627,246 @@ fn ap_job(ctx: *mut void, j: u32) {
 }
 
 // The proof record of a build tree: the key (`prove_keys`) of each module whose proofs all held, one
-// per line as two hex words; `p` lines, the facts its proofs gave; `@d <key> <module> <node> <hash>` lines,
-// the functions of other modules whose bodies its proofs read (`prv::check_kept`), with their text's hash
-// (`tuc::body_hash`). A module's proofs replay when its key is there and every one of its `@d` lines still
-// holds. The key holds what the type check's evaluations ran for the module and its closure
-// (`tuc::ce_sites`: a constant's value).
+// per line as two hex words; `p <key> <owner_node> <payload> <owner_file>` lines, the facts its proofs
+// gave; `@d <key> <node> <hash> <file>` lines, the functions of other modules whose bodies its proofs
+// read (`prv::check_kept`), with their text + body-eval hash (`read_hash`); terminated by `!end <hash>`.
+// A module's proofs replay when the record passes integrity verification, its key is present, and every
+// one of its `@d` lines still holds.
 const PROVE_RECORD: str<'static> = "__sc_prove";
+
+// Canonical module name for proof cache keys and records: strips leading `./` segments, and for
+// non-std modules strips a leading `cwd/` or `rcwd/` so bare script invocations (`a.spc`, `./a.spc`,
+// `/abs/cwd/a.spc`) map to one key while manifest relative paths and std paths stay invariant.
+fn prove_mod_name(p: &loader::Package, m: usize, cwd: str, rcwd: str) String {
+    let md = p.modules.at(m);
+    if md.file.len() == 0 {
+        return md.path.clone();
+    }
+    let mut s = md.file.as_str();
+    while s.starts_with("./") {
+        s = s.slice(2, s.len());
+    }
+    if !p.in_std(m) {
+        if cwd.len() != 0 && s.starts_with(cwd) && s.len() > cwd.len() && s.byte_at(cwd.len()) == b'/' {
+            s = s.slice(cwd.len() + 1, s.len());
+        } else if rcwd.len() != 0 && s.starts_with(rcwd) && s.len() > rcwd.len() && s.byte_at(rcwd.len()) == b'/' {
+            s = s.slice(rcwd.len() + 1, s.len());
+        }
+        while s.starts_with("./") {
+            s = s.slice(2, s.len());
+        }
+    }
+    return String::from_str(s);
+}
+
+// Which variable build constants of `__std::build` module `m` references: bit 0 = PROFILE, 1 = TEST,
+// 2 = LOCKDEP, 3 = OVERFLOW_CHECKS, 4 = TARGET_FEATURES. Scans `m`'s source outside comments and
+// strings plus `@when` attribute truth tables.
+fn bc_var_mask(p: &loader::Package, m: usize) u8 {
+    let mut mask: u8 = 0;
+    let md = p.modules.at(m);
+    if md.has_ast {
+        let a = unsafe &*p.module_ast_const(m as ModuleId);
+        for k in 0..a.attrs.len() {
+            let at = a.attrs.at(k);
+            if at.kind == AttrKind::ATTR_WHEN as u8 {
+                let tt = at.arg;
+                if (tt & 0x55u32) != (tt >> 1 & 0x55u32) {
+                    mask |= 2u8;
+                }
+                if (tt & 0x33u32) != (tt >> 2 & 0x33u32) {
+                    mask |= 4u8;
+                }
+                if (tt & 0x0Fu32) != (tt >> 4 & 0x0Fu32) {
+                    mask |= 8u8;
+                }
+            }
+        }
+    }
+    let src = md.source.as_str();
+    let len = src.len();
+    let mut i: usize = 0;
+    while i < len {
+        let c = src.byte_at(i);
+        // Line comment.
+        if c == b'/' && i + 1 < len && src.byte_at(i + 1) == b'/' {
+            i += 2;
+            while i < len && src.byte_at(i) != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        // Block comment.
+        if c == b'/' && i + 1 < len && src.byte_at(i + 1) == b'*' {
+            i += 2;
+            while i + 1 < len && !(src.byte_at(i) == b'*' && src.byte_at(i + 1) == b'/') {
+                i += 1;
+            }
+            i = (i + 2).min(len);
+            continue;
+        }
+        // Raw multiline string `M"(...)"`.
+        if c == b'M' && i + 2 < len && src.byte_at(i + 1) == b'"' && src.byte_at(i + 2) == b'(' {
+            i += 3;
+            while i + 1 < len && !(src.byte_at(i) == b')' && src.byte_at(i + 1) == b'"') {
+                i += 1;
+            }
+            i = (i + 2).min(len);
+            continue;
+        }
+        // Quoted string or char literal.
+        if c == b'"' || c == b'\'' {
+            let q = c;
+            i += 1;
+            while i < len {
+                let ch = src.byte_at(i);
+                if ch == b'\\' && i + 1 < len {
+                    i += 2;
+                    continue;
+                }
+                i += 1;
+                if ch == q {
+                    break;
+                }
+            }
+            continue;
+        }
+        // Identifier token.
+        if c >= b'A' && c <= b'Z' || c >= b'a' && c <= b'z' || c == b'_' {
+            let st = i;
+            i += 1;
+            while i < len {
+                let ch = src.byte_at(i);
+                if ch >= b'A' && ch <= b'Z' || ch >= b'a' && ch <= b'z' || ch >= b'0' && ch <= b'9' || ch == b'_' {
+                    i += 1;
+                } else {
+                    break;
+                }
+            }
+            let n = i - st;
+            if n == 4 && src.slice(st, i) == "TEST" {
+                mask |= 2u8;
+            } else if n == 7 {
+                let w = src.slice(st, i);
+                if w == "PROFILE" {
+                    mask |= 1u8;
+                } else if w == "LOCKDEP" {
+                    mask |= 4u8;
+                }
+            } else if n == 15 {
+                let w = src.slice(st, i);
+                if w == "OVERFLOW_CHECKS" {
+                    mask |= 8u8;
+                } else if w == "TARGET_FEATURES" {
+                    mask |= 16u8;
+                }
+            }
+            continue;
+        }
+        i += 1;
+    }
+    return mask;
+}
+
+// Mix the variable build-constant values that module `m` reads (`bc_var_mask`).
+fn bc_var_hash(p: &loader::Package, m: usize) u64 {
+    let mask = bc_var_mask(p, m);
+    if mask == 0 {
+        return 0;
+    }
+    let mut h = FNV_BASIS;
+    if (mask & 1u8) != 0 {
+        h = skey_mix(skey_mix(h, 0x50524F46u64), str_id(p.profile_name()));
+    }
+    if (mask & 2u8) != 0 {
+        h = skey_mix(skey_mix(h, 0x54455354u64), p.test_build as u64);
+    }
+    if (mask & 4u8) != 0 {
+        h = skey_mix(skey_mix(h, 0x4C4F434Bu64), p.bc_value(BC_LOCKDEP) as u64);
+    }
+    if (mask & 8u8) != 0 {
+        h = skey_mix(skey_mix(h, 0x4F56464Cu64), p.bc_value(BC_OVERFLOW_CHECKS) as u64);
+    }
+    if (mask & 16u8) != 0 {
+        h = skey_mix(skey_mix(skey_mix(h, 0x46454154u64), p.features.w[0]), p.features.w[1]);
+    }
+    return h;
+}
+
+// Append a completion sentinel + 64-bit integrity hash over all preceding bytes.
+fn seal_record(out: &mut String) {
+    let h = str_id(out.as_str());
+    out.push_str(format("!end {:x}\n", h).as_str());
+}
+
+// Verify a sealed proof record: returns the body before `!end <hex64>\n` when complete and intact.
+fn verify_record<'a>(text: str<'a>) Option<str<'a>> {
+    let len = text.len();
+    if len < 7 || text.byte_at(len - 1) != b'\n' {
+        return None;
+    }
+    let mut start = len - 1;
+    while start > 0 && text.byte_at(start - 1) != b'\n' {
+        start -= 1;
+    }
+    let tail = text.slice(start, len - 1);
+    if !tail.starts_with("!end ") {
+        return None;
+    }
+    let want = switch parse_hex64(tail.slice(5, tail.len())) {
+        Some(v) => v,
+        None => {
+            return None;
+        },
+    };
+    let prefix = text.slice(0, start);
+    if str_id(prefix) != want {
+        return None;
+    }
+    return Some(prefix);
+}
 
 // The proof key of each module: what its proofs read, the module's own source, what the modules it
 // imports or names (`mod_refs`), transitively, show (their shapes, `tuc::Shapes`, when `sh` holds them,
-// else their sources: the bodies the proofs read count by their `@d` lines), the prelude's sources, the
-// compiler, the target, the fast-math and contract-check settings and outside std the proof budget
-// (`prove_steps`; `prove_cached` adds the bodies the build keeps and their recursion components). Two
-// independent 64-bit lanes per module (`2 * m`, `2 * m + 1`); the set of modules is summed, so the module
-// numbering of a build does not matter.
-fn prove_keys(p: &loader::Package, target: i32, sh: &tuc::Shapes) Vector<u64> {
+// else their sources: the bodies the proofs read count by their `@d` lines), the prelude's sources
+// (excluding `__std::build`, whose variable constants count per module via `bc_var_hash`), the `omi`
+// raw-reading invariant set (`omi`), the compiler, the target, the fast-math setting, and outside std
+// the contract-check setting and normalized proof budget (`prove_steps`; `prove_cached` adds the bodies
+// the build keeps and their recursion components). Two independent 64-bit lanes per module (`2 * m`,
+// `2 * m + 1`); the set of modules is summed, so the module numbering of a build does not matter.
+fn prove_keys(
+    p: &loader::Package,
+    keep: &irl::Keep,
+    target: i32,
+    sh: &tuc::Shapes,
+    mh_id: &Vector<u64>,
+    omi: &Map<u64, bool>,
+) Vector<u64> {
     let n = p.modules.len();
     let mut cfg = compiler_id() ^ 0x9E3779B97F4A7C15u64;
-    let parts: [u64; 4] = [
-        p.arch as u64,
-        target as u64,
-        p.cg & (bman::CG_FAST_MATH | bman::CG_CONTRACT_CHECKS),
-        p.bootstrap as u64,
-    ];
+    let parts: [u64; 4] = [p.arch as u64, target as u64, p.cg & bman::CG_FAST_MATH, p.bootstrap as u64];
     for j in 0..4 {
         cfg = (cfg ^ parts[j]).wrapping_mul(0x100000001b3u64);
     }
-    // Each module's source, in both lanes, by its file and content; and what an importer reads of it. Each
-    // with what the type check's evaluations ran for it (`tuc::ce_sites`), and every key with those whose
-    // site is not known.
+    // Each module's source, in both lanes, by its canonical name and content; and what an importer reads
+    // of it (decl-only CTFE + constant item values, excluding unread body folds).
     let ceh = tuc::ce_sites(p);
+    let cmv = tuc::ce_mod_vals(p);
     cfg = ch::splitmix(cfg ^ ceh[n]);
+    // Per module, the raw-reading invariant / spec bodies that `omi_set_of` found (load-order-independent):
+    // mixed into both the module's own key (for `omi_on`) and its shape (for `omi_lend` in importers).
+    let mut omi_mod = Vector::<u64>::with_capacity(n);
+    omi_mod.resize_default(n);
+    if omi.len() != 0 {
+        for k in 0..keep.kept.len() {
+            let d = keep.kept.at(k).body.owner;
+            if omi.contains_key(&(d.module as u64 << 32 | d.node as u64)) {
+                let ym = d.module as usize;
+                let oh = ch::splitmix(skey_mix(mh_id[ym], d.node) ^ 0x4F4D495F53455431u64);
+                omi_mod.set(ym, omi_mod[ym].wrapping_add(oh));
+            }
+        }
+    }
     let shaped = sh.mh.len() == n;
     let mut h1 = Vector::<u64>::with_capacity(n);
     let mut h2 = Vector::<u64>::with_capacity(n);
@@ -16665,21 +16874,25 @@ fn prove_keys(p: &loader::Package, target: i32, sh: &tuc::Shapes) Vector<u64> {
     let mut s2 = Vector::<u64>::with_capacity(n);
     for m in 0..n {
         let md = p.modules.at(m);
-        let f = fnv_cont(FNV_BASIS, &md.file) ^ ceh[m].rotate_left(7);
-        h1.push(ch::splitmix(f ^ md.src_id));
-        h2.push(ch::splitmix(f.wrapping_add(md.src_id).rotate_left(29) ^ 0xD6E8FEB86659FD93u64));
+        let bch = bc_var_hash(p, m);
+        let om = omi_mod[m];
+        let f_own = mh_id[m] ^ ceh[m].rotate_left(7) ^ bch.rotate_left(13) ^ om.rotate_left(23);
+        h1.push(ch::splitmix(f_own ^ md.src_id));
+        h2.push(ch::splitmix(f_own.wrapping_add(md.src_id).rotate_left(29) ^ 0xD6E8FEB86659FD93u64));
         if shaped && md.has_ast {
-            s1.push(ch::splitmix(f ^ sh.mh[m] ^ 0x5851F42D4C957F2Du64));
-            s2.push(ch::splitmix(f.wrapping_add(sh.mh[m]).rotate_left(17) ^ 0x14057B7EF767814Fu64));
+            let f_imp = mh_id[m] ^ (ceh[n + 1 + m] ^ cmv[m]).rotate_left(7) ^ bch.rotate_left(13) ^ om.rotate_left(23);
+            s1.push(ch::splitmix(f_imp ^ sh.mh[m] ^ 0x5851F42D4C957F2Du64));
+            s2.push(ch::splitmix(f_imp.wrapping_add(sh.mh[m]).rotate_left(17) ^ 0x14057B7EF767814Fu64));
         } else {
             s1.push(h1[m]);
             s2.push(h2[m]);
         }
     }
+    let bmod = p.build_module;
     let mut pre1 = cfg;
     let mut pre2 = ch::splitmix(cfg);
     for m in 0..n {
-        if p.modules.at(m).prelude {
+        if p.modules.at(m).prelude && m as i32 != bmod {
             pre1 = pre1.wrapping_add(h1[m]);
             pre2 = pre2.wrapping_add(h2[m]);
         }
@@ -16688,6 +16901,8 @@ fn prove_keys(p: &loader::Package, target: i32, sh: &tuc::Shapes) Vector<u64> {
     for m in 0..n {
         clo.push(p.import_closure(m as ModuleId));
     }
+    let ps = pick(p.prove_steps == prv::DEFAULT_STEP_BUDGET, 0u32, p.prove_steps);
+    let cc_on = (p.cg & bman::CG_CONTRACT_CHECKS) != 0;
     let mut keys = Vector::<u64>::with_capacity(2 * n);
     let mut seen = Vector::<u32>::new();
     for _m in 0..n {
@@ -16698,9 +16913,15 @@ fn prove_keys(p: &loader::Package, target: i32, sh: &tuc::Shapes) Vector<u64> {
         let tag = m as u32 + 1;
         let mut k1 = pre1 ^ ch::splitmix(h1[m]);
         let mut k2 = pre2 ^ ch::splitmix(h2[m] ^ 1);
-        if p.prove_steps != 0 && !p.in_std(m) {
-            k1 = ch::splitmix(k1 ^ p.prove_steps as u64);
-            k2 = ch::splitmix(k2.wrapping_add(p.prove_steps));
+        if !p.in_std(m) {
+            if ps != 0 {
+                k1 = ch::splitmix(k1 ^ ps as u64);
+                k2 = ch::splitmix(k2.wrapping_add(ps));
+            }
+            if cc_on {
+                k1 = ch::splitmix(k1 ^ 0x43435F4F4E5F3031u64);
+                k2 = ch::splitmix(k2.wrapping_add(0x43435F4F4E5F3032u64));
+            }
         }
         work.clear();
         seen.set(m, tag);
@@ -16728,7 +16949,7 @@ fn prove_keys(p: &loader::Package, target: i32, sh: &tuc::Shapes) Vector<u64> {
             }
         }
         for y in 0..n {
-            if seen[y] == tag && y != m {
+            if seen[y] == tag && y != m && y as i32 != bmod {
                 k1 = k1.wrapping_add(s1[y]);
                 k2 = k2.wrapping_add(s2[y]);
             }
@@ -16739,20 +16960,33 @@ fn prove_keys(p: &loader::Package, target: i32, sh: &tuc::Shapes) Vector<u64> {
     return keys;
 }
 
-// The hex words of record line `s` (to its end), as many as parse.
-fn hex_words(s: str) Vector<u64> {
-    let mut w = Vector::<u64>::new();
-    for part in s.split(" ") {
-        if let Some(v) = parse_hex64(part) {
-            w.push(v);
-        }
+// Hash of function `key`'s (`module << 32 | node`) body text and its body CTFE evaluations (`beh`).
+fn read_hash(p: &loader::Package, beh: &Map<u64, u64>, key: u64) u64 {
+    let bh = tuc::body_hash(p, key);
+    if bh == 0 {
+        return 0;
     }
-    return w;
+    let be = beh.get(&key).map(|x: &u64| *x).unwrap_or(0);
+    return if be == 0 {
+        bh
+    } else {
+        skey_mix(bh, be) | 1
+    };
 }
 
-// Whether function `key` (`module << 32 | node`) still has the text hash `h` (`tuc::body_hash`).
-fn read_holds(p: &loader::Package, key: u64, h: u64) bool {
-    return h != 0 && tuc::body_hash(p, key) == h;
+// Whether function `key` (`module << 32 | node`) still has text + body-eval hash `h` (`read_hash`).
+fn read_holds(p: &loader::Package, beh: &Map<u64, u64>, key: u64, h: u64) bool {
+    return h != 0 && read_hash(p, beh, key) == h;
+}
+
+// Resolve canonical module name `file` via `by_file` and `mnames`, returning `usize::MAX` if absent.
+fn lookup_mod_file(by_file: &Map<u64, usize>, mnames: &Vector<String>, file: str) usize {
+    if let Some(m) = by_file.get(&fnv_cont(FNV_BASIS, file)) {
+        if mnames.at(*m).as_str() == file {
+            return *m;
+        }
+    }
+    return usize::MAX;
 }
 
 // The prover over the kept bodies (`prv::check_kept`), skipping each module whose key the build
@@ -16760,7 +16994,7 @@ fn read_holds(p: &loader::Package, key: u64, h: u64) bool {
 // whose proofs held. No record without a build tree; a failed obligation is never recorded.
 // The facts the proofs give the build (`facts`: kept index << 32 | rvalue of each bounds check the
 // prover proved, `prv::check_kept`) come from the walk, or for a module the record holds from its
-// `p` lines: `p <module key> <owner module> <owner node> <rvalue>`, so a cached build has the same.
+// `p` lines: `p <module key> <owner node> <payload> <owner file>`, so a cached build has the same.
 fn prove_cached(
     p: &mut loader::Package,
     keep: &irl::Keep,
@@ -16777,20 +17011,45 @@ fn prove_cached(
     let mut skip = Vector::<bool>::with_capacity(n);
     skip.resize_default(n);
     let cache = p.gen_root.len() != 0 && compiler_id() != 0;
+    let omi = prv::omi_set_of(p, keep);
+    let mut mnames = Vector::<String>::with_capacity(n);
+    let mut mh_id = Vector::<u64>::with_capacity(n);
+    let mut by_file = Map::<u64, usize>::new();
+    let beh = if cache {
+        tuc::body_evals(p)
+    } else {
+        Map::<u64, u64>::new()
+    };
+    if cache {
+        let cwd = process::current_dir().unwrap_or(String::new());
+        let rcwd = if cwd.len() != 0 {
+            loader::real_path_of(&cwd)
+        } else {
+            String::new()
+        };
+        for m in 0..n {
+            let nm = prove_mod_name(p, m, &cwd, &rcwd);
+            let h = fnv_cont(FNV_BASIS, &nm);
+            by_file.insert(h, m);
+            mh_id.push(h);
+            mnames.push(nm);
+        }
+    }
     let mut keys = if cache {
-        prove_keys(p, target, sh)
+        prove_keys(p, keep, target, sh, &mh_id, &omi)
     } else {
         Vector::<u64>::new()
     };
     // A module's proofs are those of the bodies the build keeps of it, which for a std module depend on
     // the program (`bc_lazy`), and of the recursion components they lie in (a `decreases` proof reads
-    // every member's calls): the key holds them too.
+    // every member's calls): hashed by canonical module identity (not `ModuleId`), so import order
+    // never perturbs proof keys.
     if cache {
         let mut members = Map::<u32, u64>::new();
         for k in 0..keep.kept.len() {
             if k < comp.len() && comp[k] != NONE {
                 let o = keep.kept.at(k).body.owner;
-                let h = ch::splitmix(o.module as u64 << 32 | o.node as u64 ^ 0x632BE59BD9B4E019u64);
+                let h = ch::splitmix(skey_mix(mh_id[o.module as usize], o.node) ^ 0x632BE59BD9B4E019u64);
                 let c = members.get(&comp[k]).map(|x: &u64| *x).unwrap_or(0);
                 members.insert(comp[k], c.wrapping_add(h));
             }
@@ -16798,7 +17057,7 @@ fn prove_cached(
         for k in 0..keep.kept.len() {
             let b = &keep.kept.at(k).body;
             let m = b.module as usize;
-            let mut h = ch::splitmix(b.owner.module as u64 << 32 | b.owner.node as u64);
+            let mut h = ch::splitmix(skey_mix(mh_id[b.owner.module as usize], b.owner.node));
             if k < comp.len() && comp[k] != NONE {
                 h = h ^ ch::splitmix(members.get(&comp[k]).map(|x: &u64| *x).unwrap_or(0));
             }
@@ -16814,96 +17073,152 @@ fn prove_cached(
     }
     let path = build_out_path(&p.gen_root, PROVE_RECORD, "");
     if cache {
-        let old = loader::read_file(&path).unwrap_or(String::new());
-        let mut have = Map::<u64, u64>::new();
-        // Per key, whether its reads still hold, and the reads.
-        let mut bad = Set::<u64>::new();
-        let mut kreads = Map::<u64, Vector<u64>>::new();
-        for line in old.as_str().split("\n") {
-            if line.starts_with("p ") {
-                continue;
-            }
-            if line.starts_with("@d ") {
-                let w = hex_words(line.slice(3, line.len()));
-                if w.len() != 4 {
+        let old_raw = loader::read_file(&path).unwrap_or(String::new());
+        if let Some(old) = verify_record(&old_raw) {
+            let mut have = Map::<u64, u64>::new();
+            // Per key, whether its reads still hold, and the reads.
+            let mut bad = Set::<u64>::new();
+            let mut kreads = Map::<u64, Vector<u64>>::new();
+            for line in old.split("\n") {
+                if line.len() == 0 || line.starts_with("p ") {
                     continue;
                 }
-                let key = w[1] << 32 | w[2];
-                if !read_holds(p, key, w[3]) {
-                    bad.insert(w[0]);
+                if line.starts_with("@d ") {
+                    // Format: `@d <k1> <node> <hash> <file>`
+                    let r0 = line.slice(3, line.len());
+                    let s0 = r0.find(" ");
+                    if s0 < 0 {
+                        continue;
+                    }
+                    let r1 = r0.slice(s0 as usize + 1, r0.len());
+                    let s1 = r1.find(" ");
+                    if s1 < 0 {
+                        continue;
+                    }
+                    let r2 = r1.slice(s1 as usize + 1, r1.len());
+                    let s2 = r2.find(" ");
+                    if s2 < 0 {
+                        continue;
+                    }
+                    let file = r2.slice(s2 as usize + 1, r2.len());
+                    switch (
+                        parse_hex64(r0.slice(0, s0 as usize)),
+                        parse_hex64(r1.slice(0, s1 as usize)),
+                        parse_hex64(r2.slice(0, s2 as usize))
+                    ) {
+                        (Some(k1), Some(node), Some(h)) => {
+                            let dm = lookup_mod_file(&by_file, &mnames, file);
+                            if dm == usize::MAX {
+                                bad.insert(k1);
+                                continue;
+                            }
+                            let key = dm as u64 << 32 | node;
+                            if !read_holds(p, &beh, key, h) {
+                                bad.insert(k1);
+                            }
+                            if let Some(v) = kreads.get_mut(&k1) {
+                                v.push(key);
+                            } else {
+                                let mut v = Vector::<u64>::new();
+                                v.push(key);
+                                kreads.insert(k1, v);
+                            }
+                        },
+                        _ => {},
+                    }
+                    continue;
                 }
-                if let Some(v) = kreads.get_mut(&w[0]) {
-                    v.push(key);
-                } else {
-                    let mut v = Vector::<u64>::new();
-                    v.push(key);
-                    kreads.insert(w[0], v);
+                let f = line.find(" ");
+                if f < 0 {
+                    continue;
                 }
-                continue;
-            }
-            let f = line.find(" ");
-            if f < 0 {
-                continue;
-            }
-            let at = f as usize;
-            switch (parse_hex64(line.slice(0, at)), parse_hex64(line.slice(at + 1, line.len()))) {
-                (Some(a), Some(b)) => {
-                    have.insert(a, b);
-                },
-                _ => {},
-            }
-        }
-        for m in 0..n {
-            switch have.get(&keys[2 * m]) {
-                Some(b) => skip.set(m, *b == keys[2 * m + 1] && !bad.contains(&keys[2 * m])),
-                None => {},
-            }
-            if skip[m] {
-                if let Some(v) = kreads.get(&keys[2 * m]) {
-                    reads.set(m, v.clone());
+                let at = f as usize;
+                switch (parse_hex64(line.slice(0, at)), parse_hex64(line.slice(at + 1, line.len()))) {
+                    (Some(a), Some(b)) => {
+                        have.insert(a, b);
+                    },
+                    _ => {},
                 }
             }
-        }
-        // The facts of each module the record lets the build skip.
-        let mut key_mod = Map::<u64, usize>::new();
-        for m in 0..n {
-            if skip[m] {
-                key_mod.insert(keys[2 * m], m);
+            for m in 0..n {
+                switch have.get(&keys[2 * m]) {
+                    Some(b) => skip.set(m, *b == keys[2 * m + 1] && !bad.contains(&keys[2 * m])),
+                    None => {},
+                }
+                if skip[m] {
+                    if let Some(v) = kreads.get(&keys[2 * m]) {
+                        reads.set(m, v.clone());
+                    }
+                }
             }
-        }
-        for line in old.as_str().split("\n") {
-            if !line.starts_with("p ") {
-                continue;
+            // The facts of each module the record lets the build skip.
+            let mut key_mod = Map::<u64, usize>::new();
+            for m in 0..n {
+                if skip[m] {
+                    key_mod.insert(keys[2 * m], m);
+                }
             }
-            let w = hex_words(line.slice(2, line.len()));
-            if w.len() != 4 || !key_mod.contains_key(&w[0]) {
-                continue;
-            }
-            if let Some(k) = keep.ix.get(&skey_mix(0, w[1] << 32 | w[2])) {
-                if (*k) as usize < keep.kept.len() && fact_valid(&keep.kept.at((*k) as usize).body, w[3]) {
-                    facts.push(*k << 32 | w[3]);
+            for line in old.split("\n") {
+                if !line.starts_with("p ") {
+                    continue;
+                }
+                // Format: `p <k1> <owner_node> <payload> <owner_file>`
+                let r0 = line.slice(2, line.len());
+                let s0 = r0.find(" ");
+                if s0 < 0 {
+                    continue;
+                }
+                let r1 = r0.slice(s0 as usize + 1, r0.len());
+                let s1 = r1.find(" ");
+                if s1 < 0 {
+                    continue;
+                }
+                let r2 = r1.slice(s1 as usize + 1, r1.len());
+                let s2 = r2.find(" ");
+                if s2 < 0 {
+                    continue;
+                }
+                let file = r2.slice(s2 as usize + 1, r2.len());
+                switch (
+                    parse_hex64(r0.slice(0, s0 as usize)),
+                    parse_hex64(r1.slice(0, s1 as usize)),
+                    parse_hex64(r2.slice(0, s2 as usize))
+                ) {
+                    (Some(k1), Some(node), Some(pay)) => {
+                        if !key_mod.contains_key(&k1) {
+                            continue;
+                        }
+                        let om = lookup_mod_file(&by_file, &mnames, file);
+                        if om == usize::MAX {
+                            continue;
+                        }
+                        if let Some(k) = keep.ix.get(&skey_mix(0, om as u64 << 32 | node)) {
+                            if (*k) as usize < keep.kept.len() && fact_valid(&keep.kept.at((*k) as usize).body, pay) {
+                                facts.push(*k << 32 | pay);
+                            }
+                        }
+                    },
+                    _ => {},
                 }
             }
         }
     }
     // A module the tree's record misses: the shared record of its key (`prove_dir`), from any build tree.
     let shared = cache && p.prove_dir.len() != 0;
-    let mut by_file = Map::<u64, usize>::new();
     if shared {
-        for m in 0..n {
-            by_file.insert(fnv_cont(FNV_BASIS, &p.modules.at(m).file), m);
-        }
         for m in 0..n {
             if skip[m] {
                 continue;
             }
             let rec = shared_record(p, keys[2 * m], keys[2 * m + 1]);
-            if let Some(text) = loader::read_file(&rec) {
-                let mut rs = Vector::<u64>::new();
-                if shared_reads(p, &by_file, &text, &mut rs) {
-                    skip.set(m, true);
-                    reads.set(m, rs);
-                    shared_facts(p, keep, &by_file, &text, facts);
+            if let Some(raw_text) = loader::read_file(&rec) {
+                if let Some(text) = verify_record(&raw_text) {
+                    let mut rs = Vector::<u64>::new();
+                    if shared_reads(p, &beh, &by_file, &mnames, text, &mut rs) {
+                        skip.set(m, true);
+                        reads.set(m, rs);
+                        shared_facts(keep, &by_file, &mnames, text, facts);
+                    }
                 }
             }
         }
@@ -16914,7 +17229,7 @@ fn prove_cached(
     let mut walked = Vector::<Vector<u64>>::new();
     let mut warned: u32 = 0;
     let mut pl = loader::ProofLint { spent: 0, hints: Vector::<loader::ProofHint>::new() };
-    let ok = run_prove_kept(p, keep, comp, &skip, &mut held, &mut fresh, &mut walked, &mut warned, &mut pl);
+    let ok = run_prove_kept(p, keep, comp, &skip, &omi, &mut held, &mut fresh, &mut walked, &mut warned, &mut pl);
     for m in 0..n {
         if !skip[m] && m < walked.len() {
             // Its own bodies count by its source (the key).
@@ -16937,32 +17252,52 @@ fn prove_cached(
     }
     if cache {
         let mut out = String::new();
+        // Order modules by canonical name so `__sc_prove` does not depend on `ModuleId` numbering.
+        let mut mord = Vector::<usize>::with_capacity(n);
         for m in 0..n {
             if held[m] {
-                out.push_str(format("{:x} {:x}\n", keys[2 * m], keys[2 * m + 1]).as_str());
-                for j in 0..reads[m].len() {
-                    let r = reads[m][j];
-                    out.push_str(
-                        format("@d {:x} {:x} {:x} {:x}\n", keys[2 * m], r >> 32, r & 0xFFFFFFFF, tuc::body_hash(p, r)).as_str(),
-                    );
-                }
+                mord.push(m);
             }
         }
-        // By each fact's identity, its owner's module and node, then its rvalue: the record's bytes do not
-        // depend on the kept order (the workers'), nor on which facts the old record gave.
-        let mut order = Vector::<u128>::with_capacity(facts.len() + fresh.len());
-        for j in 0..facts.len() + fresh.len() {
-            let f = if j < facts.len() {
-                facts[j]
-            } else {
-                fresh[j - facts.len()]
-            };
-            let o = keep.kept.at((f >> 32) as usize).body.owner;
-            order.push(o.module as u128 << 96 | o.node as u128 << 64 | (f & 0xFFFFFFFFu64) as u128 << 32 | j as u64);
+        mord.sort_by(
+            |a: &usize, b: &usize| {
+                let sa = mnames.at(*a).as_str();
+                let sb = mnames.at(*b).as_str();
+                return if sa < sb {
+                    -1
+                } else if sa > sb {
+                    1
+                } else {
+                    0
+                };
+            },
+        );
+        let mut dlines = Vector::<String>::new();
+        for mi in 0..mord.len() {
+            let m = mord[mi];
+            out.push_str(format("{:x} {:x}\n", keys[2 * m], keys[2 * m + 1]).as_str());
+            dlines.truncate(0);
+            for j in 0..reads[m].len() {
+                let r = reads[m][j];
+                dlines.push(
+                    format(
+                        "@d {:x} {:x} {:x} {}",
+                        keys[2 * m],
+                        r & 0xFFFFFFFF,
+                        read_hash(p, &beh, r),
+                        mnames.at((r >> 32) as usize).as_str(),
+                    ),
+                );
+            }
+            dlines.sort();
+            for j in 0..dlines.len() {
+                out.push_str(dlines.at(j).as_str());
+                out.push_byte(b'\n');
+            }
         }
-        order.sort();
-        for q in 0..order.len() {
-            let j = (order[q] & 0xFFFFFFFFu128) as usize;
+        // Sort facts deterministically by formatted line (independent of kept order and `ModuleId`).
+        let mut plines = Vector::<String>::with_capacity(facts.len() + fresh.len());
+        for j in 0..facts.len() + fresh.len() {
             let f = if j < facts.len() {
                 facts[j]
             } else {
@@ -16970,22 +17305,28 @@ fn prove_cached(
             };
             let b = &keep.kept.at((f >> 32) as usize).body;
             if held[b.module as usize] {
-                out.push_str(
+                plines.push(
                     format(
-                        "p {:x} {:x} {:x} {:x}\n",
+                        "p {:x} {:x} {:x} {}",
                         keys[2 * b.module as usize],
-                        b.owner.module,
                         b.owner.node,
                         f & 0xFFFFFFFFu64,
-                    ).as_str(),
+                        mnames.at(b.owner.module as usize).as_str(),
+                    ),
                 );
             }
         }
+        plines.sort();
+        for q in 0..plines.len() {
+            out.push_str(plines.at(q).as_str());
+            out.push_byte(b'\n');
+        }
+        seal_record(&mut out);
         mkdir_p(&p.gen_root);
         let _ = write_file_atomic(&path, &out);
     }
     // The shared record of each module this build proved: its reads and the evaluations' (each function by
-    // its file), then its facts, each owner by its file, sorted.
+    // its canonical file), then its facts, each owner by its canonical file, sorted and sealed.
     if shared {
         let mut lines = Vector::<Vector<String>>::with_capacity(n);
         for _m in 0..n {
@@ -16998,30 +17339,38 @@ fn prove_cached(
                     "{:x} {:x} {}",
                     b.owner.node,
                     fresh[j] & 0xFFFFFFFFu64,
-                    p.modules.at(b.owner.module as usize).file.as_str(),
+                    mnames.at(b.owner.module as usize).as_str(),
                 ),
             );
         }
         mkdir_p(&p.prove_dir);
+        let mut dlines = Vector::<String>::new();
         for m in 0..n {
             if held[m] && !skip[m] {
                 lines.index_mut(m).sort();
-                let mut body = String::new();
+                dlines.truncate(0);
                 for j in 0..reads[m].len() {
                     let r = reads[m][j];
-                    body.push_str(
+                    dlines.push(
                         format(
-                            "@d {:x} {:x} {}\n",
+                            "@d {:x} {:x} {}",
                             r & 0xFFFFFFFF,
-                            tuc::body_hash(p, r),
-                            p.modules.at((r >> 32) as usize).file.as_str(),
-                        ).as_str(),
+                            read_hash(p, &beh, r),
+                            mnames.at((r >> 32) as usize).as_str(),
+                        ),
                     );
+                }
+                dlines.sort();
+                let mut body = String::new();
+                for j in 0..dlines.len() {
+                    body.push_str(dlines.at(j).as_str());
+                    body.push_byte(b'\n');
                 }
                 for q in 0..lines[m].len() {
                     body.push_str(lines[m].at(q).as_str());
                     body.push_byte(b'\n');
                 }
+                seal_record(&mut body);
                 let rec = shared_record(p, keys[2 * m], keys[2 * m + 1]);
                 let _ = write_file_atomic(&rec, &body);
             }
@@ -17037,7 +17386,14 @@ fn prove_cached(
 
 // Whether every `@d` line (`@d <node> <hash> <file>`) of shared proof record `text` still holds in `p`,
 // its functions into `out`.
-fn shared_reads(p: &loader::Package, by_file: &Map<u64, usize>, text: str, out: &mut Vector<u64>) bool {
+fn shared_reads(
+    p: &loader::Package,
+    beh: &Map<u64, u64>,
+    by_file: &Map<u64, usize>,
+    mnames: &Vector<String>,
+    text: str,
+    out: &mut Vector<u64>,
+) bool {
     for line in text.split("\n") {
         if !line.starts_with("@d ") {
             continue;
@@ -17053,19 +17409,14 @@ fn shared_reads(p: &loader::Package, by_file: &Map<u64, usize>, text: str, out: 
             return false;
         }
         let file = r2.slice(b as usize + 1, r2.len());
-        let m = switch by_file.get(&fnv_cont(FNV_BASIS, file)) {
-            Some(v) => *v,
-            None => {
-                return false;
-            },
-        };
-        if p.modules.at(m).file.as_str() != file {
+        let m = lookup_mod_file(by_file, mnames, file);
+        if m == usize::MAX {
             return false;
         }
         switch (parse_hex64(rest.slice(0, a as usize)), parse_hex64(r2.slice(0, b as usize))) {
             (Some(node), Some(h)) => {
                 let key = m as u64 << 32 | node;
-                if !read_holds(p, key, h) {
+                if !read_holds(p, beh, key, h) {
                     return false;
                 }
                 out.push(key);
@@ -17107,9 +17458,15 @@ const fn fact_valid(b: &irc::CoreBody, pay: u64) bool {
 
 // The facts of shared proof record `text` (`<owner node> <payload> <owner file>` lines, hex) into `facts`
 // (kept index << 32 | payload): an owner the build does not keep gives none.
-fn shared_facts(p: &loader::Package, keep: &irl::Keep, by_file: &Map<u64, usize>, text: str, facts: &mut Vector<u64>) {
+fn shared_facts(
+    keep: &irl::Keep,
+    by_file: &Map<u64, usize>,
+    mnames: &Vector<String>,
+    text: str,
+    facts: &mut Vector<u64>,
+) {
     for line in text.split("\n") {
-        if line.starts_with("@") {
+        if line.len() == 0 || line.starts_with("@") {
             continue;
         }
         let a = line.find(" ");
@@ -17122,11 +17479,8 @@ fn shared_facts(p: &loader::Package, keep: &irl::Keep, by_file: &Map<u64, usize>
             continue;
         }
         let file = rest.slice(b as usize + 1, rest.len());
-        let mut om = usize::MAX;
-        if let Some(m) = by_file.get(&fnv_cont(FNV_BASIS, file)) {
-            om = *m;
-        }
-        if om == usize::MAX || p.modules.at(om).file.as_str() != file {
+        let om = lookup_mod_file(by_file, mnames, file);
+        if om == usize::MAX {
             continue;
         }
         switch (parse_hex64(line.slice(0, a as usize)), parse_hex64(rest.slice(0, b as usize))) {
@@ -17332,6 +17686,7 @@ fn run_prove_kept(
     keep: &irl::Keep,
     comp: &Vector<u32>,
     skip: &Vector<bool>,
+    omi_in: *const Map<u64, bool>,
     held: &mut Vector<bool>,
     facts: &mut Vector<u64>,
     walked: &mut Vector<Vector<u64>>,
@@ -17347,7 +17702,7 @@ fn run_prove_kept(
     if locks {
         set_stage_locks(p, true);
     }
-    let ok = prv::check_kept(p, keep, comp, skip, held, facts, walked, warned, pl);
+    let ok = prv::check_kept(p, keep, comp, skip, omi_in, held, facts, walked, warned, pl);
     if locks {
         set_stage_locks(p, false);
     }
@@ -17374,7 +17729,7 @@ fn lint_proofs(p: &mut loader::Package, keep: &irl::Keep, comp: &Vector<u32>, on
     let mut walked = Vector::<Vector<u64>>::new();
     let mut warned: u32 = 0;
     let mut pl = loader::ProofLint { spent: 0, hints: Vector::<loader::ProofHint>::new() };
-    let ok = run_prove_kept(p, keep, comp, &skip, &mut held, &mut facts, &mut walked, &mut warned, &mut pl);
+    let ok = run_prove_kept(p, keep, comp, &skip, null, &mut held, &mut facts, &mut walked, &mut warned, &mut pl);
     p.ok = ok && p.ok;
     p.lint_warnings = p.lint_warnings + warned;
     p.proof_lint = pl;

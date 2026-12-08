@@ -51,6 +51,7 @@ const PATHS_MAX: usize = 4096;
 const UNWIND_DEPTH: u32 = 32;
 // How many kinds of held block (`apart_goal`) a goal's pointer is compared as.
 const APART_KINDS: usize = 8;
+pub(package) const DEFAULT_STEP_BUDGET: u32 = STEP_BUDGET;
 
 // The bit of `inv_locs[j]` in the sets of values a local is made from (`drv`): the last ones share one,
 // which keeps each set a superset; bit 63 is `free`'s receiver.
@@ -2283,6 +2284,9 @@ struct Shared {
     // Of each `const fn` that calls one, the `const fn`s it reaches through calls: their bodies decide
     // whether it is in `impure`.
     deps: Map<u64, Vector<u64>>,
+    // Package-wide invariants and spec functions they reach that read raw memory (`omi_set_of`),
+    // shared across all workers when non-null.
+    omi: *const Map<u64, bool>,
 }
 
 // The kept `const fn` and spec function bodies that read a `static mut`, and the ones that call such a
@@ -3710,7 +3714,7 @@ extend<const B: usize> Prover<B> {
         let vk = self.mentions_owns(d);
         let ik1 = pick(vk, skey_mix(ik0, OV_KEY | self.ov as u64), ik0);
         // An invariant that reads memory (`omi`) holds of the memory of one epoch.
-        let ep_inv = state.len() != 0 && self.omi.contains_key(&(d.module as u64 << 32 | d.node as u64));
+        let ep_inv = state.len() != 0 && self.omi_has(d.module as u64 << 32 | d.node as u64);
         let ik = if ep_inv {
             skey_mix(ik1, EP_KEY | state[state.len() - 1] as u64)
         } else {
@@ -34295,11 +34299,25 @@ extend<const B: usize> Prover<B> {
         return sp.end >= sp.start + 9 && self.text(d.module, tok::Span::new(sp.start, sp.start + 9)) == "invariant";
     }
 
+    fn omi_has(self: &Self, key: u64) bool {
+        if self.sh != null && self.shared().omi != null {
+            return unsafe (*self.shared().omi).contains_key(&key);
+        }
+        return self.omi.contains_key(&key);
+    }
+
+    fn omi_nonempty(self: &Self) bool {
+        if self.sh != null && self.shared().omi != null {
+            return unsafe (*self.shared().omi).len() != 0;
+        }
+        return self.omi.len() != 0;
+    }
+
     // The invariants that read memory through a raw pointer (`reads_raw`) and the spec functions they
     // reach that do: their reads must lie inside blocks they hold (`read_place`), so only a write the
     // holder's proof sees changes that memory.
     fn omi_set(self: &mut Self) {
-        if self.omi_done {
+        if self.omi_done || self.sh != null && self.shared().omi != null {
             return;
         }
         self.omi_done = true;
@@ -34397,7 +34415,7 @@ extend<const B: usize> Prover<B> {
         }
         let mut binds = Vector::<u64>::new();
         let d = self.inv_method(rm, y.as_data.elem, &mut binds);
-        return d.node != NODE_NONE && self.omi.contains_key(&(d.module as u64 << 32 | d.node as u64));
+        return d.node != NODE_NONE && self.omi_has(d.module as u64 << 32 | d.node as u64);
     }
 
     // That the `ty` value pointer `r` points to lies inside a block the path holds at the current version:
@@ -34486,9 +34504,9 @@ extend<const B: usize> Prover<B> {
             self.omi_set();
         }
         if own && self.ghost_fn {
-            self.omi_on = self.omi.contains_key(&(b.owner.module as u64 << 32 | b.owner.node as u64));
+            self.omi_on = self.omi_has(b.owner.module as u64 << 32 | b.owner.node as u64);
         }
-        if own && !self.ghost_fn && self.omi.len() != 0 {
+        if own && !self.ghost_fn && self.omi_nonempty() {
             for l in b.returns..b.returns + b.args {
                 self.omi_lend = self.omi_lend || self.omi_ty(b.module, b.locals.at(l as usize).ty);
             }
@@ -40271,6 +40289,7 @@ pub(package) fn check_module(
         scc: comp.clone(),
         impure: impure,
         deps: deps,
+        omi: null,
     };
     let mut pv = Prover::<NUM_NARROW>::new(p, keep, p.prelude_lookup("Slice", true));
     pv.lower_shells(&mut sh, mods);
@@ -40332,6 +40351,35 @@ fn move_hints(dst: &mut Vector<loader::ProofHint>, src: &mut Vector<loader::Proo
     }
 }
 
+/// The invariants and spec functions they reach that read memory through a raw pointer
+/// (`Prover::omi_set`), computed once for both the proof cache key (`prove_keys`) and `check_kept`.
+pub(package) fn omi_set_of(p: &loader::Package, keep: &irl::Keep) Map<u64, bool> {
+    let mut any_inv = false;
+    for j in 0..keep.kept.len() {
+        let d = keep.kept.at(j).body.owner;
+        if d.node == NODE_NONE || (d.node & NODE_BODY) != 0 || d.module as usize >= p.modules.len() || !p.modules.at(
+            d.module as usize,
+        ).has_ast {
+            continue;
+        }
+        let sp = unsafe (*p.module_ast_const(d.module)).at_const(d.node).span;
+        let src = p.modules.at(d.module as usize).source.as_str();
+        if sp.end >= sp.start + 9 && sp.start as usize + 9 <= src.len() && src.slice(
+            sp.start as usize,
+            sp.start as usize + 9,
+        ) == "invariant" {
+            any_inv = true;
+            break;
+        }
+    }
+    if !any_inv {
+        return Map::<u64, bool>::new();
+    }
+    let mut pv = Prover::<NUM_NARROW>::new(p, keep, p.prelude_lookup("Slice", true));
+    pv.omi_set();
+    return replace(&mut pv.omi, Map::<u64, bool>::new());
+}
+
 /// Prove the contracts of every kept body of `keep` outside the modules `skip` marks, and print the
 /// failures; `comp` holds each kept body's component of the direct calls (`ir::recursion::check_kept`).
 /// `held[m]`: no obligation of module `m` failed. True when every obligation holds. The count of the
@@ -40342,6 +40390,7 @@ pub(package) fn check_kept(
     keep: &irl::Keep,
     comp: &Vector<u32>,
     skip: &Vector<bool>,
+    omi_in: *const Map<u64, bool>,
     held: &mut Vector<bool>,
     facts: &mut Vector<u64>,
     reads: &mut Vector<Vector<u64>>,
@@ -40350,12 +40399,22 @@ pub(package) fn check_kept(
 ) bool {
     let mut deps = Map::<u64, Vector<u64>>::new();
     let impure = impure_consts(p, keep, &mut deps);
+    let omi_local = if omi_in == null {
+        omi_set_of(p, keep)
+    } else {
+        Map::<u64, bool>::new()
+    };
     let mut sh = Shared {
         shells: Vector::<ir::CoreBody>::new(),
         shell_ix: Map::<u64, u32>::new(),
         scc: comp.clone(),
         impure: impure,
         deps: deps,
+        omi: if omi_in != null {
+            omi_in
+        } else {
+            &omi_local
+        },
     };
     let mut pv = Prover::<NUM_NARROW>::new(p, keep, p.prelude_lookup("Slice", true));
     pv.rd_on = true;
