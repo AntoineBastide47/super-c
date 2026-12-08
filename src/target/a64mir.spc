@@ -97,6 +97,7 @@ pub(package) struct MirStats {
 /// All fields are `pub(package)` and zero-valid so `Gen` may default-initialize `MirBuf` by zero-fill.
 pub(package) struct MirBuf {
     pub(package) insts: Vector<MInst>,
+    pub(package) fix_tgt: Vector<u32>,
     pub(package) stats: MirStats,
     // Reusable list-scheduler scratch buffers.
     pub(package) s_live: Vector<u32>,
@@ -140,6 +141,7 @@ extend MirBuf {
     pub(package) fn new() MirBuf {
         return MirBuf {
             insts: Vector::<MInst>::new(),
+            fix_tgt: Vector::<u32>::new(),
             stats: MirStats::zero(),
             s_live: Vector::<u32>::new(),
             s_uhead: Vector::<u16>::new(),
@@ -2100,6 +2102,96 @@ const fn flags_dead_after_bcond(insts: &Vector<MInst>, flags: []u8, br_idx: usiz
     return flags_dead_from(insts, flags, tgt as usize, false);
 }
 
+// Resolve the target instruction index of branch `br_idx` (`insts.len()` for function epilogue,
+// `0xFFFFFFFF` if unknown/external).
+const fn branch_target(insts: &Vector<MInst>, flags: []u8, fix_tgt: []u32, br_idx: usize) usize {
+    let n = insts.len();
+    if (flags[br_idx] & 4) != 0 {
+        if br_idx < fix_tgt.len() {
+            let t = fix_tgt[br_idx] as usize;
+            if t <= n {
+                return t;
+            }
+        }
+        return 0xFFFFFFFF;
+    }
+    let m = insts[br_idx];
+    let w = m.w;
+    let off_w: i64 = if m.sub == 0 {
+        sext(w & 0x3FFFFFF, 26)
+    } else if m.sub == 1 || m.sub == 2 {
+        sext(w >> 5 & 0x7FFFF, 19)
+    } else if m.sub == 3 {
+        sext(w >> 5 & 0x3FFF, 14)
+    } else {
+        return 0xFFFFFFFF;
+    };
+    let tgt = br_idx as i64 + off_w;
+    if tgt < 0 || tgt >= n as i64 {
+        return 0xFFFFFFFF;
+    }
+    return tgt as usize;
+}
+
+// Whether GP register `rbit` is provably dead starting at `start` (overwritten before any read, or
+// reaches function return/epilogue for non-return caller-saved `x4..x15`), following at most 1 hop
+// across an unconditional branch `b`.
+const fn reg_dead_from(insts: &Vector<MInst>, flags: []u8, fix_tgt: []u32, start: usize, rbit: u64) bool {
+    let n = insts.len();
+    let mut k = start;
+    let mut hops: u32 = 0;
+    for _ in 0..32u32 {
+        if k >= n {
+            return (rbit & 0xFFF0u64) != 0;
+        }
+        let mk = insts[k];
+        if (mk.fl & MF_DEAD) != 0 {
+            k += 1;
+            continue;
+        }
+        if (mk.rd & rbit) != 0 {
+            return false;
+        }
+        if (mk.wr & rbit) != 0 {
+            return true;
+        }
+        if (mk.fl & MF_CALL) != 0 {
+            return false;
+        }
+        if mk.op == MO_BR {
+            if mk.sub == 6 {
+                return (rbit & 0xFFF0u64) != 0;
+            }
+            if mk.sub == 0 && hops == 0 {
+                let tgt = branch_target(insts, flags, fix_tgt, k);
+                if tgt <= n {
+                    k = tgt;
+                    hops = 1;
+                    continue;
+                }
+            }
+            return false;
+        }
+        if (mk.fl & MF_PIN) != 0 && mk.op == MO_OTHER {
+            return false;
+        }
+        k += 1;
+    }
+    return false;
+}
+
+// Verify GP register `rbit` is provably dead on BOTH fallthrough and taken target of branch `br_idx`.
+const fn reg_dead_after_br(insts: &Vector<MInst>, flags: []u8, fix_tgt: []u32, br_idx: usize, rbit: u64) bool {
+    if !reg_dead_from(insts, flags, fix_tgt, br_idx + 1, rbit) {
+        return false;
+    }
+    let tgt = branch_target(insts, flags, fix_tgt, br_idx);
+    if tgt > insts.len() {
+        return false;
+    }
+    return reg_dead_from(insts, flags, fix_tgt, tgt, rbit);
+}
+
 // Collect the condition-code bitmask read by all flag consumers of `insts[cmp_idx]`, returning
 // `(ok, cc_mask)` where `ok` is true iff every consumer is a known conditional op and NZCV is dead after.
 const fn collect_flag_consumers(insts: &Vector<MInst>, flags: []u8, cmp_idx: usize, hi: usize) (bool, u32) {
@@ -2204,7 +2296,15 @@ const fn try_upgrade_flag_producer(w: u32, rd: u32, sf: bool, cc_mask: u32) (boo
     return (false, 0);
 }
 
-fn pass2_segment(insts: &mut Vector<MInst>, flags: []u8, lo: usize, hi: usize, n: usize, stats: &mut MirStats) bool {
+fn pass2_segment(
+    insts: &mut Vector<MInst>,
+    flags: []u8,
+    fix_tgt: []u32,
+    lo: usize,
+    hi: usize,
+    n: usize,
+    stats: &mut MirStats,
+) bool {
     let mut changed = false;
 
     // 2A: Duplicate `cmp`/`cmn`/`tst` elimination within `[lo..hi)`.
@@ -2344,6 +2444,87 @@ fn pass2_segment(insts: &mut Vector<MInst>, flags: []u8, lo: usize, hi: usize, n
                     }
                     written_after |= mp.wr;
                     steps += 1;
+                }
+            }
+        } else if mh.op == MO_BR && (mh.sub == 2 || mh.sub == 3 && mh.sz == 0) && mh.dst < 31 {
+            let rt = mh.dst as u32;
+            let rbit = gbit(rt, false);
+            let nz = (mh.w & 0x01000000) != 0;
+            let old_off = if mh.sub == 2 {
+                sext(mh.w >> 5 & 0x7FFFF, 19) * 4
+            } else {
+                sext(mh.w >> 5 & 0x3FFF, 14) * 4
+            };
+            // Case 3: `cset wD, cc; ...; cbz/cbnz/tbz#0/tbnz#0 wD, tgt` (with NZCV unmodified) ->
+            // `b.!cc`/`b.cc tgt`, deleting `cset` when `wD` is provably dead after the branch.
+            let mut fused = false;
+            let mut rt_read_after = false;
+            let mut steps: u32 = 0;
+            let mut p = hi;
+            while p > lo && steps < 8 {
+                p -= 1;
+                let mp = insts[p];
+                if (mp.fl & MF_DEAD) != 0 {
+                    continue;
+                }
+                if (mp.fl & (MF_PIN | MF_WFLAGS)) != 0 {
+                    break;
+                }
+                if (mp.wr & rbit) != 0 {
+                    if mp.op == MO_CSEL && (mp.w & 0x7FFF0FE0) == 0x1A9F07E0 && (mp.w & 31) == rt {
+                        let cc = a::invert(mp.w >> 12 & 15);
+                        let new_cc = ast::pick(nz, cc, a::invert(cc));
+                        insts[hi] = decode_minst(a::bcond(new_cc, old_off), mh.src, true);
+                        if !rt_read_after && reg_dead_after_br(insts, flags, fix_tgt, hi, rbit) {
+                            insts.index_mut(p).fl |= MF_DEAD;
+                            stats.dead_write += 1;
+                        }
+                        stats.br_fuse += 1;
+                        changed = true;
+                        fused = true;
+                    }
+                    break;
+                }
+                rt_read_after = rt_read_after || (mp.rd & rbit) != 0;
+                steps += 1;
+            }
+            // Case 4: `add`/`sub`/`and`/`bic` + (up to 4 flag-independent insts) + `cbz`/`cbnz` ->
+            // `adds`/`subs`/`ands`/`bics` + `b.eq`/`b.ne` (enables 1-uop macro-op fusion on Apple
+            // Silicon / ARM Neoverse) when NZCV is provably dead after the branch.
+            if !fused && mh.sub == 2 && flags_dead_from(insts, flags, hi + 1, true) {
+                let sf = (mh.fl & MF_SF64) != 0;
+                let tgt = branch_target(insts, flags, fix_tgt, hi);
+                let tgt_dead = (flags[hi] & 4) != 0 || tgt < n && flags_dead_from(insts, flags, tgt, false);
+                let mut q = hi;
+                let mut qsteps: u32 = 0;
+                while q > lo && qsteps < 5 {
+                    q -= 1;
+                    let mq = insts[q];
+                    if (mq.fl & MF_DEAD) != 0 {
+                        continue;
+                    }
+                    if (mq.fl & (MF_PIN | MF_RFLAGS)) != 0 {
+                        break;
+                    }
+                    if (mq.wr & rbit) != 0 {
+                        if tgt_dead || tgt == q {
+                            let (uok, nw) = try_upgrade_flag_producer(mq.w, rt, sf, 1u32 << a::EQ);
+                            if uok {
+                                if nw != mq.w {
+                                    insts[q] = decode_minst(nw, mq.src, false);
+                                }
+                                let bnw = a::bcond(ast::pick(nz, a::NE, a::EQ), old_off);
+                                insts[hi] = decode_minst(bnw, mh.src, true);
+                                stats.br_fuse += 1;
+                                changed = true;
+                            }
+                        }
+                        break;
+                    }
+                    if (mq.fl & MF_WFLAGS) != 0 {
+                        break;
+                    }
+                    qsteps += 1;
                 }
             }
         }
@@ -3417,7 +3598,7 @@ pub(package) fn optimize(buf: &mut MirBuf, code: []u32, flags: []u8, out: &mut V
         } else {
             false
         };
-        let c2 = pass2_segment(&mut buf.insts, flags, lo, hi, n, &mut buf.stats);
+        let c2 = pass2_segment(&mut buf.insts, flags, &buf.fix_tgt, lo, hi, n, &mut buf.stats);
         let c3 = if hi - lo >= 2 {
             pass3_segment(&mut buf.insts, lo, hi, &mut buf.stats)
         } else {

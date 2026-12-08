@@ -6,6 +6,8 @@ import lir::parse as lparse;
 import lir::verify as verify;
 import target::native as nat;
 import target::table as tgt;
+import target::a64 as a64;
+import target::a64mir as a64mir;
 import target::win64 as w64;
 import target::aapcs64 as aa;
 import target::sysv as sv;
@@ -31986,4 +31988,262 @@ b2:
     assert_eq(parts.len(), 3usize);
     assert_eq(parts[0].hi - parts[0].lo, 48u64);
     assert_eq(parts[1].hi - parts[1].lo, 48u64);
+}
+
+// Direct unit tests for ARM64 MIR Pass 2C: `cset` + `cbz`/`cbnz` fusion (with register-liveness
+// gated `cset` deletion and NZCV-clobber guard) and `sub` + `cbnz`/`cbz` -> `subs` + `b.ne`/`b.eq`
+// macro-op fusion (with NZCV-liveness safety guard).
+@test
+fn a64_mir_cset_cbz_and_sub_cbnz_peephole() {
+    let mut buf = a64mir::MirBuf::new();
+    let mut out = Vector::<u32>::new();
+    let mut remap = Vector::<u32>::new();
+
+    // Case 1: `cmp x0, x1; cset w9, eq; cbz w9, +12; mov w0, #1; ret; mov w0, #2; ret`
+    // `w9` is dead at both `ret` sites -> `cset` is deleted and `cbz` becomes `b.ne`.
+    let code1: [u32; 7] = [
+        a64::addsub_reg(true, 1, true, a64::ZR, 0, 1, 0, 0),
+        a64::cset(false, 9, a64::EQ),
+        a64::cbz(false, false, 9, 12),
+        a64::movw(false, 2, 0, 1, 0),
+        a64::RET,
+        a64::movw(false, 2, 0, 2, 0),
+        a64::RET,
+    ];
+    let fl1: [u8; 7] = [0, 0, 2, 0, 2, 1, 2];
+    remap.resize_default(8);
+    buf.fix_tgt.truncate(0);
+    assert(a64mir::optimize(&mut buf, code1[0..7], fl1[0..7], &mut out, &mut remap), "case 1 fused");
+    assert_eq(out.len(), 6);
+    assert_eq(out[1] & 0xFF00001F, 0x54000000 | a64::NE);
+
+    // Case 2: `cset w9, lt; cbnz w9, +12; ...; mov w0, w9; ret` -> `w9` is LIVE at target:
+    // `cbnz` still becomes `b.lt`, while `cset w9, lt` MUST be kept.
+    let code2: [u32; 7] = [
+        a64::addsub_reg(true, 1, true, a64::ZR, 0, 1, 0, 0),
+        a64::cset(false, 9, a64::LT),
+        a64::cbz(false, true, 9, 12),
+        a64::movw(false, 2, 0, 0, 0),
+        a64::RET,
+        a64::mov_reg(false, 0, 9),
+        a64::RET,
+    ];
+    let fl2: [u8; 7] = [0, 0, 2, 0, 2, 1, 2];
+    remap.resize_default(8);
+    assert(a64mir::optimize(&mut buf, code2[0..7], fl2[0..7], &mut out, &mut remap), "case 2 rewrites branch");
+    assert_eq(out.len(), 7);
+    assert_eq(out[1], code2[1]);
+    assert_eq(out[2] & 0xFF00001F, 0x54000000 | a64::LT);
+
+    // Case 3: NZCV overwritten between `cset w9, eq` and `cbz w9` -> MUST NOT fuse.
+    let code3: [u32; 8] = [
+        a64::addsub_reg(true, 1, true, a64::ZR, 0, 1, 0, 0),
+        a64::cset(false, 9, a64::EQ),
+        a64::addsub_reg(true, 1, true, a64::ZR, 2, 3, 0, 0),
+        a64::cbz(false, false, 9, 12),
+        a64::movw(false, 2, 0, 1, 0),
+        a64::RET,
+        a64::movw(false, 2, 0, 2, 0),
+        a64::RET,
+    ];
+    let fl3: [u8; 8] = [0, 0, 0, 2, 0, 2, 1, 2];
+    remap.resize_default(9);
+    let c3 = a64mir::optimize(&mut buf, code3[0..8], fl3[0..8], &mut out, &mut remap);
+    if c3 {
+        // Even if dead-flag elim removed the unused `cmp x2, x3`? No, Pass 1B sees `cbz` is not WFLAGS.
+        // Either way, `cbz` must remain a `cbz` (or if `cmp x2, x3` stayed, untouched).
+        let mut saw_cbz = false;
+        for i in 0..out.len() {
+            saw_cbz = saw_cbz || (out[i] & 0x7E000000) == 0x34000000;
+        }
+        assert(saw_cbz, "cbz preserved when flags clobbered");
+    }
+
+    // Case 4: `sub w9, w9, #1; cbnz w9, -4; mov w0, #0; ret` (NZCV dead) -> `subs` + `b.ne`.
+    let code4: [u32; 4] = [
+        a64::sub_imm(false, 9, 9, 1),
+        a64::cbz(false, true, 9, -4),
+        a64::movw(false, 2, 0, 0, 0),
+        a64::RET,
+    ];
+    let fl4: [u8; 4] = [1, 2, 0, 2];
+    remap.resize_default(5);
+    assert(a64mir::optimize(&mut buf, code4[0..4], fl4[0..4], &mut out, &mut remap), "case 4 upgraded");
+    assert_eq(out.len(), 4);
+    assert((out[0] & 0x20000000) != 0, "sub upgraded to subs");
+    assert_eq(out[1] & 0xFF00001F, 0x54000000 | a64::NE);
+
+    // Case 5: `cmp w0, w1; sub w9, w9, #1; cbz w9, +12; cset w0, lt; ret; mov w0, #0; ret`
+    // NZCV is LIVE on fallthrough (`cset w0, lt`) -> `sub` MUST NOT be upgraded to `subs`.
+    let code5: [u32; 7] = [
+        a64::addsub_reg(false, 1, true, a64::ZR, 0, 1, 0, 0),
+        a64::sub_imm(false, 9, 9, 1),
+        a64::cbz(false, false, 9, 12),
+        a64::cset(false, 0, a64::LT),
+        a64::RET,
+        a64::movw(false, 2, 0, 0, 0),
+        a64::RET,
+    ];
+    let fl5: [u8; 7] = [0, 0, 2, 0, 2, 1, 2];
+    remap.resize_default(8);
+    assert(!a64mir::optimize(&mut buf, code5[0..7], fl5[0..7], &mut out, &mut remap), "case 5 keeps live NZCV");
+}
+
+// End-to-end ARM64 codegen & runtime test for pointer `FOLD_CCMP` chains, live `cset` + `b.cond`
+// flag reuse, `sub` + `cbnz` -> `subs` + `b.ne` countdown loops, and value preservation across a
+// cold call inside a high-register-pressure loop.
+@test
+fn a64_ptr_ccmp_sub_cbnz_and_cold_loop_run() {
+    let lir_ccmp = M"(lir ptr 8
+sym @ptr_or_branch fn global
+fn @ptr_or_branch
+  sig (ptr, ptr) -> i64
+b0(v0: ptr, v1: ptr):
+  v2 = iconst.i64 0
+  v3 = inttoptr.ptr v2
+  v4 = icmp.ne v0, v3
+  v5 = icmp.ne v1, v3
+  v6 = or.i8 v4, v5
+  br v6, b1, b2
+b1:
+  v7 = iconst.i64 11
+  ret v7
+b2:
+  v8 = iconst.i64 22
+  ret v8
+)";
+    let mut a64_obj = Vector::<u8>::new();
+    let linux = tgt::axis_index("linux", false);
+    let aarch64 = tgt::axis_index("aarch64", true);
+    assert(object_of(lir_ccmp, linux, aarch64, TAIL, &mut a64_obj), "ptr_or_branch a64 object");
+    // Must emit `ccmp` (`(w & 0x1FE00410) == 0x1A400000`) and ZERO `cset` (`(w & 0x7FFF0FE0) == 0x1A9F07E0`).
+    assert(elf_text_count(&a64_obj, 0x1FE00410, 0x1A400000) >= 1, "ptr || ptr emits ccmp");
+    assert_eq(elf_text_count(&a64_obj, 0x7FFF0FE0, 0x1A9F07E0), 0);
+
+    let lir_sub = M"(lir ptr 8
+sym @sub_countdown fn global
+fn @sub_countdown
+  sig (i32) -> i64
+b0(v0: i32):
+  v1 = iconst.i64 0
+  jmp b1(v0, v1)
+b1(v2: i32, v3: i64):
+  v4 = iconst.i32 1
+  v5 = sub.i32 v2, v4
+  v6 = zext.i64 v5
+  v7 = add.i64 v3, v6
+  v8 = iconst.i32 0
+  v9 = icmp.ne v5, v8
+  br v9, b1(v5, v7), b2
+b2:
+  ret v7
+)";
+    let mut sub_obj = Vector::<u8>::new();
+    assert(object_of(lir_sub, linux, aarch64, TAIL, &mut sub_obj), "sub_countdown a64 object");
+    // Release MIR upgrades `sub w, w, #1; cbnz w` to `subs w, w, #1; b.ne` (zero `cbnz`).
+    assert_eq(elf_text_count(&sub_obj, 0x7F000000, 0x35000000), 0);
+    assert(elf_text_count(&sub_obj, 0x7F800000, 0x71000000) >= 1, "subs immediate present");
+
+    let lir = M"(lir ptr 8
+sym @cold_bump fn global
+sym @ptr_or_branch fn global
+sym @cset_live_branch fn global
+sym @sub_countdown fn global
+sym @cold_loop_preserve fn global
+fn @ptr_or_branch
+  sig (ptr, ptr) -> i64
+b0(v0: ptr, v1: ptr):
+  v2 = iconst.i64 0
+  v3 = inttoptr.ptr v2
+  v4 = icmp.ne v0, v3
+  v5 = icmp.ne v1, v3
+  v6 = or.i8 v4, v5
+  br v6, b1, b2
+b1:
+  v7 = iconst.i64 11
+  ret v7
+b2:
+  v8 = iconst.i64 22
+  ret v8
+fn @cset_live_branch
+  sig (i64, i64, ptr) -> i64
+b0(v0: i64, v1: i64, v2: ptr):
+  v3 = icmp.eq v0, v1
+  store v3, v2 align 0
+  br v3, b1, b2
+b1:
+  v4 = iconst.i64 100
+  ret v4
+b2:
+  v5 = iconst.i64 200
+  ret v5
+fn @sub_countdown
+  sig (i32) -> i64
+b0(v0: i32):
+  v1 = iconst.i64 0
+  jmp b1(v0, v1)
+b1(v2: i32, v3: i64):
+  v4 = iconst.i32 1
+  v5 = sub.i32 v2, v4
+  v6 = zext.i64 v5
+  v7 = add.i64 v3, v6
+  v8 = iconst.i32 0
+  v9 = icmp.ne v5, v8
+  br v9, b1(v5, v7), b2
+b2:
+  ret v7
+fn @cold_loop_preserve
+  sig (i64, i64, i64, i64, i64, i64, i64, i64) -> i64
+b0(v0: i64, v1: i64, v2: i64, v3: i64, v4: i64, v5: i64, v6: i64, v7: i64):
+  v8 = iconst.i64 0
+  jmp b1(v8, v8)
+b1(v9: i64, v10: i64):
+  v11 = icmp.ult v9, v0
+  br v11, b2, b5
+b2:
+  v12 = icmp.eq v9, v7
+  br v12, b3, b4(v10)
+b3: cold
+  v13 = call.i64 @cold_bump(v9, v1) : (i64, i64) -> i64
+  v14 = add.i64 v10, v13
+  jmp b4(v14)
+b4(v15: i64):
+  v16 = add.i64 v15, v1
+  v17 = add.i64 v16, v2
+  v18 = add.i64 v17, v3
+  v19 = add.i64 v18, v4
+  v20 = add.i64 v19, v5
+  v21 = add.i64 v20, v6
+  v22 = iconst.i64 1
+  v23 = add.i64 v9, v22
+  jmp b1(v23, v21)
+b5:
+  ret v10
+)";
+    let drv = M"(#include <stdint.h>
+int64_t cold_bump(int64_t i, int64_t a0) { return i * 100 + a0 * 7 + 3; }
+int64_t ptr_or_branch(void *p, void *q);
+int64_t cset_live_branch(int64_t a, int64_t b, uint8_t *out);
+int64_t sub_countdown(uint32_t n);
+int64_t cold_loop_preserve(int64_t n, int64_t a0, int64_t a1, int64_t a2, int64_t a3, int64_t a4, int64_t a5, int64_t trig);
+int main(void) {
+  int x = 0;
+  if (ptr_or_branch(0, 0) != 22) return 1;
+  if (ptr_or_branch(&x, 0) != 11) return 2;
+  if (ptr_or_branch(0, &x) != 11) return 3;
+  if (ptr_or_branch(&x, &x) != 11) return 4;
+  uint8_t flag = 99;
+  if (cset_live_branch(42, 42, &flag) != 100 || flag != 1) return 5;
+  if (cset_live_branch(42, 43, &flag) != 200 || flag != 0) return 6;
+  if (sub_countdown(1) != 0) return 7;
+  if (sub_countdown(10) != 45) return 8;
+  int64_t base = 10 * (1 + 2 + 3 + 4 + 5 + 6);
+  if (cold_loop_preserve(10, 1, 2, 3, 4, 5, 6, -1) != base) return 9;
+  if (cold_loop_preserve(10, 1, 2, 3, 4, 5, 6, 4) != base + cold_bump(4, 1)) return 10;
+  return 0;
+}
+)";
+    if cli::has_cc() {
+        assert_eq(run_native_with(lir, drv, TAIL), 0);
+    }
 }

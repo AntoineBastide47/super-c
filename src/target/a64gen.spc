@@ -2220,7 +2220,19 @@ extend Gen {
         if self.mem_val(i) || t.op == O_ASM || t.op == O_SYS {
             return 8;
         }
-        lver::uses(b, t, &mut self.cr.nuse);
+        if t.op == O_JMP {
+            return 4;
+        }
+        // `O_BR` and `O_SWITCH` only evaluate their condition/scrutinee into temporaries; edge
+        // arguments move via `resolve_moves` (`IP0`/`IP1`) without locking `XALLOC` registers.
+        if t.op == O_BR || t.op == O_SWITCH {
+            self.cr.nuse.truncate(0);
+            if t.a != VNONE {
+                self.cr.nuse.push(t.a);
+            }
+        } else {
+            lver::uses(b, t, &mut self.cr.nuse);
+        }
         // An overflow check's flag takes a register of its own; a vector operation keeps one spare (the
         // templates of some take all the rule counts), and at most the 8 it had.
         let mut n: u32 = 1 + (t.op == O_ADDO || t.op == O_SUBO || t.op == O_MULO || t.op == O_VOP) as u32;
@@ -2255,7 +2267,17 @@ extend Gen {
         if vec && !counted_vec(t) {
             return 8;
         }
-        return (n + 2).max(4).min(ast::pick(t.op == O_VOP, 8u32, 64u32));
+        // Non-intrinsic calls emit stack arguments one pair at a time (resetting temps each step) and
+        // move register arguments via `resolve_moves`, so they never lock all arguments in `XALLOC`.
+        let non_intr_call = t.op == O_CALL && self.cr.intrinsic(t.a).len() == 0 || t.op == O_CALLIND;
+        let cap: u32 = if t.op == O_VOP {
+            8
+        } else if non_intr_call {
+            6
+        } else {
+            64
+        };
+        return (n + 2).max(4).min(cap);
     }
 
     // ---- Encoding helpers ----
@@ -4578,6 +4600,11 @@ extend Gen {
         if c2 == NONE && self.cr.fusable(i, i) {
             self.cr.cond = Cond { inst: self.cr.vx(i), cc: c };
             return;
+        }
+        // Record the flag-setting instruction before `def_step`/`cset` so a later branch or select in
+        // the same block reuses NZCV directly (`b.cond` instead of `cbz`/`cbnz` on the `cset` reg).
+        if c2 == NONE && self.code.len() != 0 {
+            self.tested(self.cr.vx(i), c);
         }
         // The compare read the operands: a dying one's register or a temporary (a constant it built) may take
         // the flag.
@@ -8958,6 +8985,7 @@ extend Gen {
         }
         fill(&mut self.p_flags, n, 0u8);
         fill(&mut self.p_remap, n + 1, 0u32);
+        fill(&mut self.mir_buf.fix_tgt, n, NONE);
         self.p_ibr.truncate(0);
         self.p_iadr.truncate(0);
         for k in 0..self.cr.blk_at.len() {
@@ -8976,15 +9004,21 @@ extend Gen {
             }
         }
         for q in 0..self.cr.fix.len() {
-            let w = (self.cr.fix[q] >> 32) as usize;
+            let f = self.cr.fix[q];
+            let w = (f >> 32) as usize;
+            let k = (f & 0xFFFFFFFF) as usize;
             if w < n {
                 self.p_flags[w] |= PF_PIN | PF_FIXUP;
+                if k < self.cr.blk_at.len() && self.cr.blk_at[k] != NONE && self.cr.blk_at[k] as usize <= n {
+                    self.mir_buf.fix_tgt[w] = self.cr.blk_at[k];
+                }
             }
         }
         for q in 0..self.cr.epi.len() {
             let w = self.cr.epi[q] as usize;
             if w < n {
                 self.p_flags[w] |= PF_PIN | PF_FIXUP;
+                self.mir_buf.fix_tgt[w] = n as u32;
             }
         }
         for q in 0..self.cr.tails.len() {

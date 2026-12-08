@@ -19296,3 +19296,531 @@ data @ix size 16 align 3 bytes 03000000000000000100000000000000
         assert(!t.contains("gather_unchecked") && t.contains("trunc.i32"), t.as_str());
     }
 }
+
+// A bounded early-exit loop (`for i in 0..32` with `if p == 0 { break; }`) containing a 2048-tick
+// countdown check (`tk - 1 == 0`, or Super-C's `0 - TICK_STEP` encoding) can never reach 0: the tick
+// check and its `@__sc_preempt_check` call are eliminated. A bound of 2048 or a non-constant initial
+// countdown keeps the check.
+@test
+fn bounded_early_exit_loop_elides_countdown_tick_check() {
+    let src = M"(lir ptr 8
+sym @__sc_preempt_check fn global
+sym @bounded32 fn global noinline
+sym @bounded32_tick_step fn global noinline
+sym @bound2048 fn global noinline
+sym @nonconst_tick fn global noinline
+fn @bounded32
+  sig (i32) -> i32
+b0(v0: i32):
+  v1 = iconst.i32 0
+  v2 = iconst.i32 32
+  v3 = iconst.i32 1
+  v4 = iconst.i32 2048
+  jmp b1(v1, v4, v0)
+b1(v5: i32, v6: i32, v7: i32):
+  v8 = icmp.slt v5, v2
+  br v8, b2, b6(v7)
+b2:
+  v9 = icmp.eq v7, v1
+  br v9, b6(v7), b3
+b3:
+  v10 = sub.i32 v6, v3
+  v11 = icmp.eq v10, v1
+  br v11, b4, b5(v10)
+b4: unlikely
+  v12 = call.i32 @__sc_preempt_check() : () -> i32
+  jmp b5(v12)
+b5(v13: i32):
+  v14 = sub.i32 v7, v3
+  v15 = add.i32 v5, v3
+  jmp b1(v15, v13, v14)
+b6(v16: i32):
+  ret v16
+fn @bounded32_tick_step
+  sig (i32) -> i32
+b0(v0: i32):
+  v1 = iconst.i32 0
+  v2 = iconst.i32 32
+  v3 = iconst.i32 1
+  v4 = iconst.i32 2097152
+  jmp b1(v1, v1, v0)
+b1(v5: i32, v6: i32, v7: i32):
+  v8 = icmp.slt v5, v2
+  br v8, b2, b6(v7)
+b2:
+  v9 = icmp.eq v7, v1
+  br v9, b6(v7), b3
+b3:
+  v10 = sub.i32 v6, v4
+  v11 = icmp.eq v10, v1
+  br v11, b4, b5
+b4: unlikely
+  v12 = call.i32 @__sc_preempt_check() : () -> i32
+  jmp b5
+b5:
+  v13 = sub.i32 v7, v3
+  v14 = add.i32 v5, v3
+  jmp b1(v14, v10, v13)
+b6(v15: i32):
+  ret v15
+fn @bound2048
+  sig (i32) -> i32
+b0(v0: i32):
+  v1 = iconst.i32 0
+  v2 = iconst.i32 2048
+  v3 = iconst.i32 1
+  jmp b1(v1, v2, v0)
+b1(v4: i32, v5: i32, v6: i32):
+  v7 = icmp.slt v4, v2
+  br v7, b2, b6(v6)
+b2:
+  v8 = icmp.eq v6, v1
+  br v8, b6(v6), b3
+b3:
+  v9 = sub.i32 v5, v3
+  v10 = icmp.eq v9, v1
+  br v10, b4, b5(v9)
+b4: unlikely
+  v11 = call.i32 @__sc_preempt_check() : () -> i32
+  jmp b5(v11)
+b5(v12: i32):
+  v13 = sub.i32 v6, v3
+  v14 = add.i32 v4, v3
+  jmp b1(v14, v12, v13)
+b6(v15: i32):
+  ret v15
+fn @nonconst_tick
+  sig (i32, i32) -> i32
+b0(v0: i32, v1: i32):
+  v2 = iconst.i32 0
+  v3 = iconst.i32 32
+  v4 = iconst.i32 1
+  jmp b1(v2, v1, v0)
+b1(v5: i32, v6: i32, v7: i32):
+  v8 = icmp.slt v5, v3
+  br v8, b2, b6(v7)
+b2:
+  v9 = icmp.eq v7, v2
+  br v9, b6(v7), b3
+b3:
+  v10 = sub.i32 v6, v4
+  v11 = icmp.eq v10, v2
+  br v11, b4, b5(v10)
+b4: unlikely
+  v12 = call.i32 @__sc_preempt_check() : () -> i32
+  jmp b5(v12)
+b5(v13: i32):
+  v14 = sub.i32 v7, v4
+  v15 = add.i32 v5, v4
+  jmp b1(v15, v13, v14)
+b6(v16: i32):
+  ret v16
+)";
+    let fin_only = lu::Budgets {
+        peel: 0,
+        partial: 0,
+        version: 0,
+        version_checks: u32::MAX,
+        unswitch: 0,
+        rotate: 0,
+        vector: 0,
+        interleave: 0,
+        fin: 512,
+    };
+    let (b, a) = optimized(src, fin_only);
+    let t32 = text_of(&a, "bounded32");
+    assert(!t32.contains("__sc_preempt_check"), t32.as_str());
+    let tts = text_of(&a, "bounded32_tick_step");
+    assert(!tts.contains("__sc_preempt_check"), tts.as_str());
+    let t2048 = text_of(&a, "bound2048");
+    assert(t2048.contains("__sc_preempt_check"), t2048.as_str());
+    let tnc = text_of(&a, "nonconst_tick");
+    assert(tnc.contains("__sc_preempt_check"), tnc.as_str());
+    for p in [0u64, 1, 5, 31, 32, 50] {
+        let args: []u64 = [p];
+        same_as(&b, &a, "bounded32", args);
+        same_as(&b, &a, "bounded32_tick_step", args);
+    }
+    for p in [0u64, 5, 2048, 2050] {
+        let args: []u64 = [p];
+        same_as(&b, &a, "bound2048", args);
+    }
+    for tk in [1u64, 10, 2048] {
+        let args: []u64 = [15, tk];
+        same_as(&b, &a, "nonconst_tick", args);
+    }
+}
+
+// A strip-mined outer loop (`IN_CHUNK` around an early-exit inner loop) whose constant initial chunk
+// budget covers the entire bound collapses to the inner loop alone without preemption checks; a bound
+// of 2048 exceeds the 2047-tick chunk budget and stays strip-mined.
+@test
+fn single_trip_strip_mine_outer_loop_collapses() {
+    let src = M"(lir ptr 8
+sym @__sc_preempt_check fn global
+sym @strip32 fn global noinline
+sym @strip2048 fn global noinline
+fn @strip32
+  sig (i32) -> i32
+b0(v0: i32):
+  v1 = iconst.i32 0
+  v2 = iconst.i32 32
+  v3 = iconst.i32 2097152
+  v4 = iconst.i64 32
+  v5 = iconst.i32 1
+  v6 = iconst.i32 21
+  v7 = iconst.i64 1
+  v8 = iconst.i32 4194304
+  jmp b1(v1, v1, v0)
+b1(v9: i32, v10: i32, v11: i32):
+  v12 = icmp.slt v9, v2
+  br v12, b2, b9
+b2:
+  v13 = sub.i32 v10, v3
+  v14 = icmp.eq v13, v1
+  br v14, b8, b3
+b3:
+  v15 = sext.i64 v9
+  v16 = sub.i64 v4, v15
+  v17 = sub.i32 v10, v8
+  v18 = lshr.i32 v17, v6
+  v19 = add.i32 v18, v5
+  v20 = sext.i64 v19
+  v21 = icmp.ugt v16, v20
+  v22 = select.i64 v21, v20, v16
+  v23 = sub.i64 v22, v7
+  v24 = trunc.i32 v23
+  v25 = shl.i32 v24, v6
+  v26 = sub.i32 v13, v25
+  v27 = add.i64 v15, v22
+  v28 = trunc.i32 v27
+  v29 = icmp.slt v9, v28
+  br v29, b4(v11, v9), b1(v9, v26, v11)
+b4(v30: i32, v31: i32):
+  v32 = icmp.eq v30, v1
+  br v32, b10, b5
+b5:
+  v33 = sub.i32 v30, v5
+  v34 = add.i32 v31, v5
+  v35 = icmp.slt v34, v28
+  br v35, b4(v33, v34), b6
+b6:
+  jmp b1(v34, v26, v33)
+b7(v36: i32):
+  ret v36
+b8: unlikely
+  v37 = call.i32 @__sc_preempt_check() : () -> i32
+  jmp b3
+b9:
+  jmp b7(v11)
+b10:
+  jmp b7(v30)
+fn @strip2048
+  sig (i32) -> i32
+b0(v0: i32):
+  v1 = iconst.i32 0
+  v2 = iconst.i32 2048
+  v3 = iconst.i32 2097152
+  v4 = iconst.i64 2048
+  v5 = iconst.i32 1
+  v6 = iconst.i32 21
+  v7 = iconst.i64 1
+  v8 = iconst.i32 4194304
+  jmp b1(v1, v1, v0)
+b1(v9: i32, v10: i32, v11: i32):
+  v12 = icmp.slt v9, v2
+  br v12, b2, b9
+b2:
+  v13 = sub.i32 v10, v3
+  v14 = icmp.eq v13, v1
+  br v14, b8, b3
+b3:
+  v15 = sext.i64 v9
+  v16 = sub.i64 v4, v15
+  v17 = sub.i32 v10, v8
+  v18 = lshr.i32 v17, v6
+  v19 = add.i32 v18, v5
+  v20 = sext.i64 v19
+  v21 = icmp.ugt v16, v20
+  v22 = select.i64 v21, v20, v16
+  v23 = sub.i64 v22, v7
+  v24 = trunc.i32 v23
+  v25 = shl.i32 v24, v6
+  v26 = sub.i32 v13, v25
+  v27 = add.i64 v15, v22
+  v28 = trunc.i32 v27
+  v29 = icmp.slt v9, v28
+  br v29, b4(v11, v9), b1(v9, v26, v11)
+b4(v30: i32, v31: i32):
+  v32 = icmp.eq v30, v1
+  br v32, b10, b5
+b5:
+  v33 = sub.i32 v30, v5
+  v34 = add.i32 v31, v5
+  v35 = icmp.slt v34, v28
+  br v35, b4(v33, v34), b6
+b6:
+  jmp b1(v34, v26, v33)
+b7(v36: i32):
+  ret v36
+b8: unlikely
+  v37 = call.i32 @__sc_preempt_check() : () -> i32
+  jmp b3
+b9:
+  jmp b7(v11)
+b10:
+  jmp b7(v30)
+)";
+    let fin_only = lu::Budgets {
+        peel: 0,
+        partial: 0,
+        version: 0,
+        version_checks: u32::MAX,
+        unswitch: 0,
+        rotate: 0,
+        vector: 0,
+        interleave: 0,
+        fin: 512,
+    };
+    let (b, a) = optimized(src, fin_only);
+    let t32 = text_of(&a, "strip32");
+    assert(!t32.contains("__sc_preempt_check") && !t32.contains("select.i64"), t32.as_str());
+    let t2048 = text_of(&a, "strip2048");
+    assert(t2048.contains("__sc_preempt_check"), t2048.as_str());
+    for p in [0u64, 1, 10, 31, 32, 50] {
+        let args: []u64 = [p];
+        same_as(&b, &a, "strip32", args);
+    }
+    for p in [0u64, 5, 2048, 2050] {
+        let args: []u64 = [p];
+        same_as(&b, &a, "strip2048", args);
+    }
+}
+
+// Scalar splat-store fill loops (`i16`, `i32`, `i64`) vectorize into `splat` + wide vector stores:
+// both with a direct pointer parameter, with a struct-reloaded pointer (`VK_INVP` + runtime non-overlap
+// guard when `noalias`/`tbaa` are absent), and for constant counts below `vector * lanes` (`vcopies` cap).
+@test
+fn splat_store_fill_loops_vectorize_for_u16_u32_and_u64() {
+    let src = M"(lir ptr 8
+sym @fill_u16 fn global noinline
+sym @fill_u32 fn global noinline
+sym @fill_u64 fn global noinline
+sym @fill_u32_reload fn global noinline
+sym @fill_u64_reload fn global noinline
+sym @fill_u32_const8 fn global noinline
+sym @drive_reload fn global
+sym @drive_alias fn global
+sym @drive_const8 fn global
+fn @fill_u16
+  sig (ptr, i64, i16) -> void
+b0(v0: ptr, v1: i64, v2: i16):
+  v3 = iconst.i64 0
+  v4 = iconst.i64 1
+  jmp b1(v3)
+b1(v5: i64):
+  v6 = icmp.ult v5, v1
+  br v6, b2, b3
+b2:
+  v7 = ptradd v0, v5 * 2
+  store v2, v7 align 1
+  v8 = add.i64 v5, v4
+  jmp b1(v8)
+b3:
+  ret
+fn @fill_u32
+  sig (ptr, i64, i32) -> void
+b0(v0: ptr, v1: i64, v2: i32):
+  v3 = iconst.i64 0
+  v4 = iconst.i64 1
+  jmp b1(v3)
+b1(v5: i64):
+  v6 = icmp.ult v5, v1
+  br v6, b2, b3
+b2:
+  v7 = ptradd v0, v5 * 4
+  store v2, v7 align 2
+  v8 = add.i64 v5, v4
+  jmp b1(v8)
+b3:
+  ret
+fn @fill_u64
+  sig (ptr, i64, i64) -> void
+b0(v0: ptr, v1: i64, v2: i64):
+  v3 = iconst.i64 0
+  v4 = iconst.i64 1
+  jmp b1(v3)
+b1(v5: i64):
+  v6 = icmp.ult v5, v1
+  br v6, b2, b3
+b2:
+  v7 = ptradd v0, v5 * 8
+  store v2, v7 align 3
+  v8 = add.i64 v5, v4
+  jmp b1(v8)
+b3:
+  ret
+fn @fill_u32_reload
+  sig (ptr, i64, i32) -> void
+b0(v0: ptr, v1: i64, v2: i32):
+  v3 = iconst.i64 0
+  v4 = iconst.i64 1
+  jmp b1(v3)
+b1(v5: i64):
+  v6 = icmp.ult v5, v1
+  br v6, b2, b3
+b2:
+  v7 = load.ptr v0 align 3
+  v8 = ptradd v7, v5 * 4
+  store v2, v8 align 2
+  v9 = add.i64 v5, v4
+  jmp b1(v9)
+b3:
+  ret
+fn @fill_u64_reload
+  sig (ptr, i64, i64) -> void
+b0(v0: ptr, v1: i64, v2: i64):
+  v3 = iconst.i64 0
+  v4 = iconst.i64 1
+  jmp b1(v3)
+b1(v5: i64):
+  v6 = icmp.ult v5, v1
+  br v6, b2, b3
+b2:
+  v7 = load.ptr v0 align 3
+  v8 = ptradd v7, v5 * 8
+  store v2, v8 align 3
+  v9 = add.i64 v5, v4
+  jmp b1(v9)
+b3:
+  ret
+fn @fill_u32_const8
+  sig (ptr, i32) -> void
+b0(v0: ptr, v1: i32):
+  v2 = iconst.i64 0
+  v3 = iconst.i64 8
+  v4 = iconst.i64 1
+  jmp b1(v2)
+b1(v5: i64):
+  v6 = icmp.ult v5, v3
+  br v6, b2, b3
+b2:
+  v7 = ptradd v0, v5 * 4
+  store v1, v7 align 2
+  v8 = add.i64 v5, v4
+  jmp b1(v8)
+b3:
+  ret
+fn @drive_reload
+  sig (i64, i32) -> i64
+  slot s0 size 8 align 3
+  slot s1 size 256 align 3
+b0(v0: i64, v1: i32):
+  v2 = slotaddr s0
+  v3 = slotaddr s1
+  store v3, v2 align 3
+  call @fill_u32_reload(v2, v0, v1) : (ptr, i64, i32) -> void
+  v4 = iconst.i64 0
+  v5 = iconst.i64 1
+  jmp b1(v4, v4)
+b1(v6: i64, v7: i64):
+  v8 = icmp.ult v6, v0
+  br v8, b2, b3
+b2:
+  v9 = ptradd v3, v6 * 4
+  v10 = load.i32 v9 align 2
+  v11 = zext.i64 v10
+  v12 = add.i64 v7, v11
+  v13 = add.i64 v6, v5
+  jmp b1(v13, v12)
+b3:
+  ret v7
+fn @drive_alias
+  sig (i64) -> i64
+  slot s0 size 128 align 3
+  slot s1 size 128 align 3
+b0(v0: i64):
+  v1 = slotaddr s0
+  v2 = slotaddr s1
+  v3 = iconst.i64 0
+  v4 = iconst.i64 1
+  v5 = iconst.i64 16
+  jmp b1(v3)
+b1(v6: i64):
+  v7 = icmp.ult v6, v5
+  br v7, b2, b3
+b2:
+  v8 = ptradd v1, v6 * 8
+  store v3, v8 align 3
+  v9 = ptradd v2, v6 * 8
+  store v3, v9 align 3
+  v10 = add.i64 v6, v4
+  jmp b1(v10)
+b3:
+  v11 = ptradd v1+8
+  store v1, v11 align 3
+  v12 = ptrtoint.i64 v2
+  call @fill_u64_reload(v11, v0, v12) : (ptr, i64, i64) -> void
+  v13 = load.i64 v1+24 align 3
+  v14 = load.i64 v2+24 align 3
+  v15 = icmp.eq v13, v3
+  v16 = icmp.eq v14, v12
+  v17 = and.i8 v15, v16
+  v18 = zext.i64 v17
+  ret v18
+fn @drive_const8
+  sig (i32) -> i64
+  slot s0 size 32 align 3
+b0(v0: i32):
+  v1 = slotaddr s0
+  call @fill_u32_const8(v1, v0) : (ptr, i32) -> void
+  v2 = iconst.i64 0
+  v3 = iconst.i64 8
+  v4 = iconst.i64 1
+  jmp b1(v2, v2)
+b1(v5: i64, v6: i64):
+  v7 = icmp.ult v5, v3
+  br v7, b2, b3
+b2:
+  v8 = ptradd v1, v5 * 4
+  v9 = load.i32 v8 align 2
+  v10 = zext.i64 v9
+  v11 = add.i64 v6, v10
+  v12 = add.i64 v5, v4
+  jmp b1(v12, v11)
+b3:
+  ret v6
+)";
+    let bu = lu::Budgets {
+        peel: 200,
+        partial: 32,
+        version: 0,
+        version_checks: u32::MAX,
+        unswitch: 0,
+        rotate: 0,
+        vector: 4,
+        interleave: 4,
+        fin: 512,
+    };
+    let (b, a) = optimized(src, bu);
+    let t16 = text_of(&a, "fill_u16");
+    assert(t16.contains("splat.v8i16") && count(&t16, "store ") >= 4, t16.as_str());
+    let t32 = text_of(&a, "fill_u32");
+    assert(t32.contains("splat.v4i32") && count(&t32, "store ") >= 4, t32.as_str());
+    let t64 = text_of(&a, "fill_u64");
+    assert(t64.contains("splat.v2i64") && count(&t64, "store ") >= 4, t64.as_str());
+    let tr32 = text_of(&a, "fill_u32_reload");
+    assert(tr32.contains("splat.v4i32") && tr32.contains("icmp.ule") && count(&tr32, "store ") >= 4, tr32.as_str());
+    let tr64 = text_of(&a, "fill_u64_reload");
+    assert(tr64.contains("splat.v2i64") && tr64.contains("icmp.ule") && count(&tr64, "store ") >= 4, tr64.as_str());
+    let tc8 = text_of(&a, "fill_u32_const8");
+    assert(tc8.contains("splat.v4i32") && count(&tc8, "store ") == 2, tc8.as_str());
+    for n in [0u64, 1, 3, 4, 15, 16, 17, 33, 64] {
+        let args: []u64 = [n, 0x12345678];
+        same_as(&b, &a, "drive_reload", args);
+    }
+    let cargs: []u64 = [0x9ABCDEF0];
+    same_as(&b, &a, "drive_const8", cargs);
+    let aargs: []u64 = [16];
+    same_outcome(&b, &a, "drive_alias", aargs, 1, false);
+}

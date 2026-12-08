@@ -42,11 +42,12 @@ pub(package) struct InlEvent {
 }
 
 /// Whether body `b` of function symbol `s` of `pk` may be copied into a caller: not `@noinline`, naked,
-/// variadic or a routine the evaluator models; no inline assembly, variadic access, return address or
-/// call of itself; its blocks in order in its instruction array (as the optimizer leaves them).
+/// variadic or a routine whose calls must stay out of line (`le::keep_call`); no inline assembly,
+/// variadic access, return address or call of itself; its blocks in order in its instruction array
+/// (as the optimizer leaves them).
 pub(package) const fn shape_ok(pk: &Package, s: u32, b: &Body) bool {
     let sy = pk.syms[s as usize];
-    if sy.noinline || b.naked || b.sig == NONE || (b.pool[b.sig as usize + 1] & SIG_VARIADIC) != 0 || le::modeled(
+    if sy.noinline || b.naked || b.sig == NONE || (b.pool[b.sig as usize + 1] & SIG_VARIADIC) != 0 || le::keep_call(
         pk.spell(sy.name),
     ) {
         return false;
@@ -79,7 +80,7 @@ pub(package) const fn not_ok_reason(pk: &Package, s: u32, b: &Body) str<'static>
     if b.sig == NONE || (b.pool[b.sig as usize + 1] & SIG_VARIADIC) != 0 {
         return "variadic";
     }
-    if le::modeled(pk.spell(sy.name)) {
+    if le::keep_call(pk.spell(sy.name)) {
         return "modeled_intrinsic";
     }
     for i in 0..b.insts.len() {
@@ -377,9 +378,11 @@ const fn warm_ops(b: &Body) u32 {
     return ops;
 }
 
-// Whether `b` makes no call (`O_CALL`, `O_CALLIND`) in any non-`BLOCK_RARE` block: inlining a
-// warm-leaf callee into a loop removes a call boundary and its caller-saved register clobbers.
-const fn warm_leaf(b: &Body) bool {
+// Whether `b` makes no non-trap call (`O_CALL`, `O_CALLIND`) in any non-`BLOCK_RARE` block:
+// inlining a warm-leaf callee into a loop removes a call boundary and its caller-saved register
+// clobbers. Trap/bounds-check hooks (`le::is_trap`) never return and are ignored even if their
+// block has not been marked `BLOCK_RARE` yet.
+const fn warm_leaf(pk: &Package, b: &Body) bool {
     let nb = b.blocks.len();
     if nb == 0 || (b.blocks[0].flags & BLOCK_RARE) != 0 {
         return false;
@@ -390,13 +393,74 @@ const fn warm_leaf(b: &Body) bool {
             continue;
         }
         for i in bk.start..bk.start + bk.len {
-            let op = b.insts[i as usize].op;
-            if op == O_CALL || op == O_CALLIND {
+            let t = b.insts[i as usize];
+            if t.op == O_CALLIND {
+                return false;
+            }
+            if t.op == O_CALL && !le::is_trap(pk.spell(pk.syms[b.syms[t.a as usize] as usize].name)) {
                 return false;
             }
         }
     }
     return true;
+}
+
+// Whether callee `e` calls a heap allocator (`le::is_alloc`) outside `BLOCK_COLD` blocks or calls
+// a `@cold` symbol outside `BLOCK_RARE` blocks: a slow-path routine that must not be pulled into a
+// small fast-path wrapper on a bypassable conditional branch.
+const fn calls_alloc_or_cold(pk: &Package, e: &Body) bool {
+    for k in 0..e.blocks.len() {
+        let bk = e.blocks[k];
+        if (bk.flags & BLOCK_COLD) != 0 {
+            continue;
+        }
+        let rare = (bk.flags & BLOCK_RARE) != 0;
+        for i in bk.start..bk.start + bk.len {
+            let t = e.insts[i as usize];
+            if t.op == O_CALL {
+                let sy = pk.syms[e.syms[t.a as usize] as usize];
+                if le::is_alloc(pk.spell(sy.name)) || !rare && sy.cold {
+                    return true;
+                }
+            }
+        }
+    }
+    return false;
+}
+
+// Whether block 0 of `c` can reach a returning block (`O_RET`) without visiting `target`: when
+// true, `target` lies on a conditional path that the caller's fast path can bypass.
+fn bypassable(c: &Body, target: u32, seen: &mut Vector<bool>, work: &mut Vector<u32>, es: &mut Vector<u32>) bool {
+    let nb = c.blocks.len();
+    if nb == 0 || target == 0 || target as usize >= nb {
+        return false;
+    }
+    fill(seen, nb, false);
+    work.truncate(0);
+    seen[0] = true;
+    seen[target as usize] = true;
+    work.push(0);
+    // Each block enters `work` at most once.
+    for _ in 0..nb {
+        if work.len() == 0 {
+            break;
+        }
+        let k = work.pop().unwrap();
+        let bk = c.blocks[k as usize];
+        let end = c.insts[(bk.start + bk.len - 1) as usize];
+        if end.op == O_RET {
+            return true;
+        }
+        c.succ_edges(end, es);
+        for q in 0..es.len() {
+            let s = c.edge_target(es[q]);
+            if s as usize < nb && !seen[s as usize] {
+                seen[s as usize] = true;
+                work.push(s);
+            }
+        }
+    }
+    return false;
 }
 
 // Warm instruction count of `b`, ignoring blocks only reachable through `BLOCK_RARE` blocks (a body
@@ -907,8 +971,8 @@ extend Inliner {
                 // call site (`site_of == 0`, not a copy duplicated by inlining its wrapper); either it reads
                 // or writes an aggregate through a slot of the caller (`slot_params`: capped to avoid merging
                 // multi-thousand-instruction pipeline stages into giant quadratic callers), or at `-O2`/`-O3`
-                // on any warm call site up to `bu.all` insts (`size + e <= 1800`), or on a warm loop call site
-                // up to 600/800 insts (`size + e <= 3000`, net neutral on code size because the callee disappears).
+                // on any warm non-slow call site (net neutral on code size because the callee disappears),
+                // or on a warm loop call site with a higher ceiling.
                 let sole_loop = self.in_loop[k] && bu.all >= SPEED.all && !c_small && e.insts.len() as u32 <= ast::pick(
                     bu.all >= FAST.all,
                     800u32,
@@ -929,7 +993,6 @@ extend Inliner {
                     0u64
                 };
                 let pgo_cold = pgo_have && pgo_cnt == 0;
-                let sole = !pgo_cold && (f & IL_SOLE) != 0 && site_of(c, i, false) == 0 && (sole_slot || (bk.flags & BLOCK_RARE) == 0 && bu.all >= SPEED.all && (sole_gen || sole_loop));
                 // A `@cold` callee stays a call unless it is no bigger than one: its callers' code stays small.
                 let cold = pk.syms[c.syms[t.a as usize] as usize].cold && (f & IL_SHRINK) == 0 && !always;
                 // A call in a rare block (`BLOCK_RARE`) takes the callees no bigger than it: a copy there grows the
@@ -960,7 +1023,25 @@ extend Inliner {
                     e,
                     hot_warm,
                 ) <= hot_warm;
-                let (cb, cf, cap_large) = if (bk.flags & BLOCK_RARE) != 0 || pgo_cold {
+                // Protect small fast-path wrappers (e.g. `Vector::push`) from absorbing allocating or
+                // non-leaf slow-path callees (`Vector::reserve`) on a bypassable conditional branch,
+                // even when `BLOCK_RARE` is absent: keeping the wrapper small lets callers inline it.
+                let slow_site = c_small && !c_fwd && k != 0 && !self.in_loop[k] && (bk.flags & BLOCK_RARE) == 0 && !always && !pgo_hot && (f & IL_SHRINK) == 0 && (calls_alloc_or_cold(
+                    pk,
+                    e,
+                ) || !warm_leaf(pk, e) && e.insts.len() as u32 > SPEED.warm && size + e.insts.len() as u32 > bu.warm) && bypassable(
+                    c,
+                    k as u32,
+                    &mut self.seen,
+                    &mut self.work,
+                    &mut self.edges,
+                );
+                let sole = !pgo_cold && !slow_site && (bk.flags & BLOCK_RARE) == 0 && (f & IL_SOLE) != 0 && site_of(
+                    c,
+                    i,
+                    false,
+                ) == 0 && (sole_slot || bu.all >= SPEED.all && (sole_gen || sole_loop));
+                let (cb, cf, cap_large) = if (bk.flags & BLOCK_RARE) != 0 || pgo_cold || slow_site {
                     (SHRINK, IL_SHRINK, false)
                 } else if k != 0 && !self.in_loop[k] && size > 200 && bu.warm > SPEED.warm && !super_hot {
                     (SPEED, 0u8, true)
@@ -969,11 +1050,12 @@ extend Inliner {
                 };
                 let lwarm = bu.warm + bu.warm / 3;
                 let lall = bu.warm + bu.warm / 2;
-                let leaf_ok = !pgo_cold && (bk.flags & BLOCK_RARE) == 0 && bu.all >= SPEED.all && e.insts.len() as u32 <= lall && warm_leaf(
+                let leaf_ok = !pgo_cold && !slow_site && (bk.flags & BLOCK_RARE) == 0 && bu.all >= SPEED.all && e.insts.len() as u32 <= lall && warm_leaf(
+                    pk,
                     e,
-                ) && (self.in_loop[k] && warm_count(e, lwarm) <= lwarm || bu.warm >= FAST.warm && (k == 0 || size <= 700) && e.insts.len() as u32 <= 80 && warm_ops(
+                ) && (self.in_loop[k] && warm_count(e, lwarm) <= lwarm || bu.warm >= FAST.warm && (e.insts.len() as u32 <= 64 && warm_ops(
                     e,
-                ) <= bu.warm);
+                ) <= SPEED.warm || (k == 0 || size <= 700) && e.insts.len() as u32 <= 80 && warm_ops(e) <= bu.warm));
                 let fits_base = if pgo_cold {
                     (f & IL_SHRINK) != 0 && e.insts.len() as u32 <= 6
                 } else if pgo_hot {
@@ -1015,7 +1097,7 @@ extend Inliner {
                             "caller_size_limit"
                         } else if e.blocks[0].param_len as u32 != t.aux as u32 {
                             "arity_mismatch"
-                        } else if (bk.flags & BLOCK_RARE) != 0 {
+                        } else if (bk.flags & BLOCK_RARE) != 0 || slow_site {
                             "rare_block_budget"
                         } else {
                             "callee_too_large"

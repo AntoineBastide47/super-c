@@ -3935,7 +3935,11 @@ extend Live {
         if self.conj[v as usize] != 0 {
             return self.conj[v as usize];
         }
-        if t.op != O_ICMP || !is_int(b.type_of(t.a)) || b.type_of(t.a) == T_I128 {
+        if t.op != O_ICMP {
+            return 0;
+        }
+        let ty = b.type_of(t.a);
+        if !is_int(ty) && ty != T_PTR || ty == T_I128 {
             return 0;
         }
         let folded = (t.a & (VPARAM | VFLAG)) == 0 && self.pfold[t.a as usize] || t.b != VNONE && (t.b & (VPARAM | VFLAG)) == 0 && self.pfold[t.b as usize];
@@ -6375,9 +6379,28 @@ extend Live {
                 }
             }
             if all != 0 {
+                // Narrow a loop-header parameter's choices away from registers already occupied in its
+                // unplaced back-edge step's loop range (preserving cost tier) so the step can coalesce.
+                let mut pick_all = all;
+                if self.greedy && (all & all - 1) != 0 {
+                    let bb = self.back_busy(b, x as u32, dp, all);
+                    let compat = all & ~bb;
+                    if compat != 0 {
+                        let keep_tier = if (all & ~cs) != 0 {
+                            (compat & ~cs) != 0
+                        } else if (all & cused) != 0 {
+                            (compat & cused) != 0
+                        } else {
+                            true
+                        };
+                        if keep_tier {
+                            pick_all = compat;
+                        }
+                    }
+                }
                 // What the rare blocks' calls the value lives across cost it in a caller-saved register.
                 let mut rare: u64 = 0;
-                if rares && (all & sets.xc) != 0 {
+                if rares && (pick_all & sets.xc) != 0 {
                     for i in 0..nl {
                         let q = self.lblk[i] as usize;
                         if self.rat[q] != self.rat[q + 1] {
@@ -6385,10 +6408,13 @@ extend Live {
                         }
                     }
                 }
-                let r = if rare != 0 {
-                    self.pick_kept(all, sets, cused, rare, bare >= self.save, pinm)
+                // In call-bearing bodies, avoid spending scarce callee-saved registers for truly cold
+                // rare-block calls when a caller-saved register is available for the whole live range.
+                let cold_only = self.kc[np] != 0 && (pick_all & (sets.xs | sets.xw)) != 0 && rare < FREQ_ENTRY / 4;
+                let r = if rare != 0 && !cold_only {
+                    self.pick_kept(pick_all, sets, cused, rare, bare >= self.save, pinm)
                 } else {
-                    self.pick(all, sets, cused, bare >= self.save, pinm)
+                    self.pick(pick_all, sets, cused, bare >= self.save, pinm)
                 };
                 if r != REG_NONE {
                     fill(&mut self.lbest, nl, true);
@@ -7624,6 +7650,76 @@ extend Live {
             }
         }
         return REG_NONE;
+    }
+
+    // Registers already held in the body of loop `k = order[dp]` along unplaced back-edge arguments
+    // of loop-header parameter `x`: avoiding them lets the parameter and its back-edge step share
+    // one register instead of copying on every iteration. Returns 0 if a back-edge argument is
+    // already placed in a register of `all` (so its hint already wins).
+    const fn back_busy(self: &Self, b: &Body, x: u32, dp: u32, all: u64) u64 {
+        let ni = b.insts.len() as u32;
+        let nv = ni + b.params.len() as u32;
+        if x < ni || x >= nv {
+            return 0;
+        }
+        let k = self.order[dp as usize];
+        if self.inner[k as usize] != k {
+            return 0;
+        }
+        let j = x - ni - b.blocks[k as usize].param_start;
+        let n = self.end.len() as u32;
+        let mut busy: u64 = 0;
+        let mut any_unplaced = false;
+        for i in self.pat[k as usize]..self.pat[k as usize + 1] {
+            let p = self.preds[i as usize];
+            let pp = self.pos[p as usize];
+            if pp == NONE || !self.in_loop(k, p) {
+                continue;
+            }
+            let t = term(b, p);
+            for e in 0..edge_count(t) {
+                let ed = edge_of(b, t, e);
+                if b.edge_target(ed) != k || j >= b.edge_nargs(ed) {
+                    continue;
+                }
+                let av = self.arg(b, ed, j);
+                if av == VNONE {
+                    continue;
+                }
+                let ax = self.vix(b, av);
+                if ax >= n || ax == x {
+                    continue;
+                }
+                let s = self.held(ax, pp);
+                if s != NONE {
+                    if (all >> self.seg_r[s as usize] as u64 & 1) != 0 {
+                        return 0;
+                    }
+                    continue;
+                }
+                if self.vseg[ax as usize] != NONE {
+                    continue;
+                }
+                any_unplaced = true;
+                let ad = self.def_blk[ax as usize];
+                let adp = ast::pick(ad != NONE, self.pos[ad as usize], NONE);
+                if adp != NONE && adp <= pp {
+                    let lim = (pp + 1).min(adp + 64);
+                    for q in adp..lim {
+                        if q != dp && self.in_loop(k, self.order[q as usize]) {
+                            busy |= self.bmask[q as usize];
+                        }
+                    }
+                }
+                for u in self.su_at[ax as usize]..self.su_at[ax as usize + 1] {
+                    let q = self.su[u as usize];
+                    if q != dp {
+                        busy |= self.thru[q as usize];
+                    }
+                }
+            }
+        }
+        return ast::pick(any_unplaced, busy, 0u64);
     }
 
     // One more reason of weight `wgt` for the value at hand to take register `r` (`hq`: weight << 8 |

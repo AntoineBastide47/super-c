@@ -1371,3 +1371,165 @@ b2:
         "loop params get registers",
     );
 }
+
+// `FOLD_CCMP` folds integer and pointer comparisons (`T_PTR`) combined with `or`/`and` into one
+// conditional-comparison chain instead of materializing `cset` + `orr` + `cbz`.
+@test
+fn ptr_icmp_conj_folds_for_ccmp() {
+    let mut err = String::new();
+    let p = lparse::parse(
+        M"(lir ptr 8
+sym @f fn global
+fn @f
+  sig (ptr, ptr, i64) -> i64
+b0(v0: ptr, v1: ptr, v2: i64):
+  v3 = iconst.i64 0
+  v4 = inttoptr.ptr v3
+  v5 = icmp.ne v0, v4
+  v6 = icmp.ne v1, v4
+  v7 = or.i8 v5, v6
+  br v7, b1, b2
+b1:
+  v8 = iconst.i64 1
+  ret v8
+b2:
+  v9 = icmp.ne v0, v4
+  v10 = icmp.ugt v2, v3
+  v11 = and.i8 v9, v10
+  br v11, b3, b4
+b3:
+  v12 = iconst.i64 2
+  ret v12
+b4:
+  ret v3
+)",
+        &mut err,
+    ).unwrap();
+    let b = &p.bodies[0];
+    let mut live = lv::Live::new();
+    live.fold_max = 16;
+    live.fold_ops = lv::FOLD_CMP | lv::FOLD_CCMP | lv::FOLD_FJOIN;
+    live.run(b);
+    // `v7 = or.i8 v5, v6` is inst 4; `v11 = and.i8 v9, v10` is inst 10.
+    assert(b.insts[4].op == O_OR && b.insts[10].op == O_AND, "conjunction ops");
+    assert_eq(live.conj[4], 2);
+    assert(live.pfold[4] && live.pfold[2] && live.pfold[3], "ptr || ptr folds into ccmp chain");
+    assert_eq(live.conj[10], 2);
+    assert(live.pfold[10] && live.pfold[8] && live.pfold[9], "ptr && int folds into ccmp chain");
+}
+
+// A loop-header parameter whose unplaced back-edge step lives across an inner loop avoids the
+// register occupied in the inner loop (`back_busy`) so parameter and step coalesce with zero copies.
+@test
+fn greedy_loop_header_coalesces_across_inner_loop() {
+    let mut err = String::new();
+    let p = lparse::parse(
+        M"(lir ptr 8
+sym @f fn global
+fn @f
+  sig (i64, i64) -> i64
+b0(v0: i64, v1: i64):
+  v2 = iconst.i64 0
+  jmp b1(v2)
+b1(v3: i64):
+  v4 = iconst.i64 1
+  v5 = add.i64 v3, v4
+  jmp b2(v2)
+b2(v6: i64):
+  v7 = add.i64 v6, v4
+  v8 = icmp.ult v7, v0
+  br v8, b2(v7), b3
+b3:
+  v9 = icmp.ult v5, v1
+  br v9, b1(v5), b4
+b4:
+  ret v5
+)",
+        &mut err,
+    ).unwrap();
+    let b = &p.bodies[0];
+    let mut live = lv::Live::new();
+    live.greedy = true;
+    live.run(b);
+    let ni = b.insts.len();
+    let mut want = Vector::<u8>::new();
+    want.resize_default(live.end.len());
+    // Outer header param `v3` = ni + 2; step `v5` = inst 3; inner header param `v6` = ni + 3; step `v7` = inst 5.
+    assert(b.insts[3].op == O_ADD && b.insts[5].op == O_ADD, "outer and inner steps");
+    want[ni + 2] = lv::WANT_SCRATCH;
+    want[3] = lv::WANT_SCRATCH;
+    want[ni + 3] = lv::WANT_SCRATCH;
+    want[5] = lv::WANT_SCRATCH;
+    plan(&mut live, b, &want, 0, 3 << 9, 0);
+    assert_eq(reg_in(&live, ni + 3, 2), 9);
+    assert_eq(reg_in(&live, 5, 2), 9);
+    assert_eq(reg_in(&live, ni + 2, 1), 10);
+    assert_eq(reg_in(&live, 3, 1), 10);
+    assert_eq(reg_in(&live, 3, 3), 10);
+}
+
+// In a body with warm calls, a value that lives across only a cold `BLOCK_RARE` call keeps a
+// caller-saved register instead of stealing an already-saved CSR pair partner from a value that
+// genuinely lives across a warm call.
+@test
+fn cold_rare_call_preserves_csr_for_warm_call() {
+    let mut err = String::new();
+    let p = lparse::parse(
+        M"(lir ptr 8
+sym @warm fn global
+sym @cold_fn fn global
+sym @f fn global
+fn @f
+  sig (i64, i64, i64, i8) -> i64
+b0(v0: i64, v1: i64, v2: i64, v3: i8):
+  v4 = add.i64 v0, v1
+  v5 = add.i64 v1, v2
+  v6 = add.i64 v0, v2
+  br v3, b1, b2
+b1: cold
+  v7 = call.i64 @cold_fn(v0) : (i64) -> i64
+  v8 = add.i64 v7, v5
+  jmp b3(v8)
+b2:
+  v9 = add.i64 v5, v5
+  v10 = add.i64 v9, v5
+  v11 = add.i64 v10, v5
+  v12 = call.i64 @warm(v11) : (i64) -> i64
+  v13 = add.i64 v12, v4
+  v14 = add.i64 v13, v4
+  v15 = add.i64 v14, v6
+  jmp b3(v15)
+b3(v16: i64):
+  ret v16
+)",
+        &mut err,
+    ).unwrap();
+    let b = &p.bodies[0];
+    let mut live = lv::Live::new();
+    live.run(b);
+    let np = live.order.len();
+    // `v4` = inst 0 (heavy, crosses warm call), `v5` = inst 1 (heavier, crosses only cold call b1),
+    // `v6` = inst 2 (lighter, crosses warm call). Warm call = inst 10 in b2; cold call = inst 4 in b1.
+    assert(b.insts[4].op == O_CALL && b.insts[10].op == O_CALL, "cold and warm calls");
+    fill(&mut live.cfirst, np, NONE);
+    fill(&mut live.clast, np, NONE);
+    live.cfirst[live.pos[2] as usize] = 10;
+    live.clast[live.pos[2] as usize] = 10;
+    fill(&mut live.rat, np + 1, 0);
+    let rb = live.pos[1] as usize;
+    live.rcall.push(4);
+    for q in rb + 1..np + 1 {
+        live.rat[q] = 1;
+    }
+    let mut want = Vector::<u8>::new();
+    want.resize_default(live.end.len());
+    want[0] = lv::WANT_CALLEE | lv::WANT_SCRATCH;
+    want[1] = lv::WANT_CALLEE | lv::WANT_SCRATCH;
+    want[2] = lv::WANT_CALLEE | lv::WANT_SCRATCH;
+    // One paired CSR pair (x19, x20) and one caller-saved reg (x9).
+    plan_paired(&mut live, b, &want, 3 << 19, 1 << 9, 0, 1 << 19);
+    assert_eq(reg_in(&live, 1, 0), 9);
+    assert(reg_in(&live, 0, 0) == 19 || reg_in(&live, 0, 0) == 20, "v4 gets CSR");
+    assert(reg_in(&live, 2, 0) == 19 || reg_in(&live, 2, 0) == 20, "v6 gets remaining CSR instead of spilling");
+    assert(reg_in(&live, 0, 0) != reg_in(&live, 2, 0), "distinct CSRs");
+}

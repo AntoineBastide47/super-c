@@ -864,7 +864,7 @@ extend Run {
         let mut form = Option::<Body>::None;
         switch pre {
             Some(s) => {
-                if keep && wpre.is_none() {
+                if keep && wpre.is_none() && (packed(b) || b.insts.len() >= s.insts.len()) {
                     form = Some(s);
                 } else {
                     recycle(&mut sc, s);

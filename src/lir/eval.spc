@@ -2393,10 +2393,37 @@ extend Ic {
     const A64_CRYPTO: u8 = 31; // arm64's SHA3 and SHA512 instructions (`a64_crypto`)
 }
 
-/// Whether the evaluator runs function `name` as it models it, not its body: the optimizer keeps the
-/// calls of such a function.
+/// Whether the evaluator runs function `name` as it models it, not its body.
 pub(package) const fn modeled(name: str) bool {
     return icode_of(name) != Ic::NONE;
+}
+
+/// Whether the inliner must keep direct calls to `name` out of line: modeled runtime, libc, and
+/// trap routines whose symbolic call name the optimizer or evaluator relies on, excluding pure
+/// wrapping integer (`Ic::WRAP`) and bit-count (`Ic::BITS`) helpers whose bodies inline into
+/// native operations.
+pub(package) const fn keep_call(name: str) bool {
+    let c = icode_of(name);
+    return c != Ic::NONE && c != Ic::WRAP && c != Ic::BITS;
+}
+
+/// Whether `name` is a modeled heap allocation routine (`malloc`, `calloc`, `realloc`, or their
+/// leak-checked/aligned wrappers; excludes `free` so destructors still inline cleanly).
+pub(package) const fn is_alloc(name: str) bool {
+    let c = icode_of(name);
+    return switch c {
+        Ic::MALLOC | Ic::CALLOC | Ic::REALLOC | Ic::ALIGNED => true,
+        _ => false,
+    };
+}
+
+/// Whether `name` is a modeled trap, panic, bounds-check, or abort routine.
+pub(package) const fn is_trap(name: str) bool {
+    let c = icode_of(name);
+    return switch c {
+        Ic::ABORT | Ic::PANIC | Ic::PANIC_STR | Ic::ASSERT | Ic::TRAP_ORDER | Ic::ZST_DIFF | Ic::OVERFLOW | Ic::DIV_ZERO | Ic::INDEX_BOUNDS | Ic::VEC_BOUNDS | Ic::LANE_BOUNDS | Ic::LANE_PANIC => true,
+        _ => false,
+    };
 }
 
 // The routine function symbol `name` names (`__sc_x_<c name>` is a C library name's alias).

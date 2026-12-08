@@ -2039,10 +2039,11 @@ extend Opt {
     }
 
     /// Mark the rare blocks of body `b` past the lowering's marks (`BLOCK_COLD`, `BLOCK_UNLIKELY`): a block
-    /// that panics is cold; one that calls a `@cold` function, or ends in `unreachable` (after a call that
-    /// does not return), is unlikely. A block whose every successor is rare is too (cold when each one is),
-    /// and so is a block the entry reaches only through rare blocks (cold when only through cold ones). It
-    /// only adds marks.
+    /// that panics is cold; one that calls a `@cold` or abort function, or ends in `unreachable` (after a
+    /// call that does not return), is unlikely; a branch-guarded slow path calling an allocator, growth, or
+    /// preemption helper that rejoins the warm sibling (or preemption check) is unlikely. A block whose
+    /// every successor is rare is too (cold when each one is), and so is a block the entry reaches only
+    /// through rare blocks (cold when only through cold ones). It only adds marks.
     pub(package) fn estimate(self: &mut Self, pk: &Package, b: &mut Body) {
         if b.naked {
             return;
@@ -2054,6 +2055,7 @@ extend Opt {
             self.kept = K_CFG;
         }
         let nb = b.blocks.len();
+        let mut any_slow = false;
         for k in 0..nb {
             let bk = b.blocks[k];
             let mut f = bk.flags;
@@ -2061,14 +2063,32 @@ extend Opt {
                 let t = b.insts[i as usize];
                 if t.op == O_PANIC {
                     f |= BLOCK_COLD;
-                } else if t.op == O_UNREACHABLE || t.op == O_CALL && pk.syms[b.syms[t.a as usize] as usize].cold {
+                } else if t.op == O_UNREACHABLE {
                     f |= BLOCK_UNLIKELY;
+                } else if t.op == O_CALL {
+                    let sy = pk.syms[b.syms[t.a as usize] as usize];
+                    if sy.cold || is_abort_name(pk.spell(sy.name)) {
+                        f |= BLOCK_UNLIKELY;
+                    }
+                    if is_alloc_or_cold_sym(pk, sy) || (sy.fx & FX_SLOW) != 0 || is_preempt_sym(pk, sy) {
+                        any_slow = true;
+                    }
                 }
             }
             b.blocks.index_mut(k).flags = f;
         }
-        let n = self.order.len();
         let mut seen = replace(&mut self.seen, Vector::<bool>::new());
+        self.settle_rare(b, &mut seen);
+        if any_slow && self.infer_cold_branches(pk, b) {
+            self.settle_rare(b, &mut seen);
+        }
+        self.seen = seen;
+    }
+
+    // Propagate `BLOCK_COLD` / `BLOCK_UNLIKELY` to a fixed point: a block whose every successor is rare is
+    // rare too, and so is a block reached from entry only through rare blocks.
+    fn settle_rare(self: &mut Self, b: &mut Body, seen: &mut Vector<bool>) {
+        let n = self.order.len();
         // Each round but the last adds a mark to a block: at most two per block.
         for _ in 0..2 * n + 1 {
             let mut changed = false;
@@ -2094,14 +2114,123 @@ extend Opt {
                 }
             }
             // The blocks reached only through marked ones.
-            changed = self.unreached(b, BLOCK_COLD, BLOCK_COLD, &mut seen) || changed;
-            changed = self.unreached(b, BLOCK_RARE, BLOCK_UNLIKELY, &mut seen) || changed;
+            changed = self.unreached(b, BLOCK_COLD, BLOCK_COLD, seen) || changed;
+            changed = self.unreached(b, BLOCK_RARE, BLOCK_UNLIKELY, seen) || changed;
             if !changed {
-                self.seen = seen;
                 return;
             }
         }
         assert(false, "opt: the rare blocks do not settle");
+    }
+
+    // Static cold-branch inference for bodies without frontend branch hints: mark a single-predecessor,
+    // non-loop-header branch arm as `BLOCK_UNLIKELY` when it calls a preemption hook, or when a short
+    // single-predecessor chain starting there calls an allocator/growth/cold routine and rejoins the warm
+    // sibling directly (fast-path / slow-path diamond such as `Vector::push`). Whether any block was marked.
+    fn infer_cold_branches(self: &mut Self, pk: &Package, b: &mut Body) bool {
+        let nb = b.blocks.len();
+        fill(&mut self.work, nb, 0);
+        fill(&mut self.mark, nb, 0);
+        for oi in 0..self.order.len() {
+            let k = self.order[oi] as usize;
+            for e in self.succ_at[k]..self.succ_at[k + 1] {
+                let s = self.succs[e as usize] as usize;
+                self.work[s] += 1;
+            }
+            let bk = b.blocks[k];
+            let mut m: u32 = 0;
+            for i in bk.start..bk.start + bk.len {
+                let t = b.insts[i as usize];
+                if t.op != O_CALL {
+                    continue;
+                }
+                let sy = pk.syms[b.syms[t.a as usize] as usize];
+                if is_preempt_sym(pk, sy) {
+                    m |= 3;
+                } else if is_alloc_or_cold_sym(pk, sy) || (sy.fx & FX_SLOW) != 0 {
+                    m |= 1;
+                }
+            }
+            self.mark[k] = m;
+        }
+        let mut any = false;
+        for oi in 0..self.order.len() {
+            let k = self.order[oi] as usize;
+            if (b.blocks[k].flags & BLOCK_RARE) != 0 {
+                continue;
+            }
+            let kt = term(b, k as u32);
+            if kt.op != O_BR {
+                continue;
+            }
+            let t0 = b.edge_target(kt.b);
+            let t1 = b.edge_target(kt.c);
+            if t0 == t1 {
+                continue;
+            }
+            let pairs: [(u32, u32); 2] = [(t0, t1), (t1, t0)];
+            for pi in 0..2 {
+                let cold_t = pairs[pi].0;
+                let warm_t = pairs[pi].1;
+                if cold_t == 0 || cold_t == k as u32 || (b.blocks[cold_t as usize].flags & BLOCK_RARE) != 0 || (b.blocks[warm_t as usize].flags & BLOCK_RARE) != 0 {
+                    continue;
+                }
+                if self.work[cold_t as usize] != 1 || self.rpo[k] >= self.rpo[cold_t as usize] || self.mark[warm_t as usize] != 0 {
+                    continue;
+                }
+                // Preemption hooks are always slow paths when guarded by a warm branch sibling.
+                if (self.mark[cold_t as usize] & 2) != 0 {
+                    b.blocks.index_mut(cold_t as usize).flags |= BLOCK_UNLIKELY;
+                    any = true;
+                    break;
+                }
+                // Diamond slow path: only in compact fast-path wrappers (`b.insts.len() <= 120`, e.g.
+                // `Vector::push`), follow up to 4 single-predecessor blocks along their unique non-rare
+                // successor; mark `cold_t` only if the chain calls a slow routine and rejoins `warm_t`.
+                if b.insts.len() > 120 {
+                    continue;
+                }
+                let mut cur = cold_t;
+                let mut saw_slow = false;
+                let mut rejoined = false;
+                for _step in 0..4 {
+                    if (self.mark[cur as usize] & 1) != 0 {
+                        saw_slow = true;
+                    }
+                    let mut next = NONE;
+                    let mut multi = false;
+                    for e in self.succ_at[cur as usize]..self.succ_at[cur as usize + 1] {
+                        let s = self.succs[e as usize];
+                        if (b.blocks[s as usize].flags & BLOCK_RARE) != 0 {
+                            continue;
+                        }
+                        if next == NONE {
+                            next = s;
+                        } else if next != s {
+                            multi = true;
+                            break;
+                        }
+                    }
+                    if multi || next == NONE {
+                        break;
+                    }
+                    if next == warm_t {
+                        rejoined = true;
+                        break;
+                    }
+                    if self.work[next as usize] != 1 || self.rpo[next as usize] == NONE || self.rpo[next as usize] <= self.rpo[cur as usize] {
+                        break;
+                    }
+                    cur = next;
+                }
+                if saw_slow && rejoined {
+                    b.blocks.index_mut(cold_t as usize).flags |= BLOCK_UNLIKELY;
+                    any = true;
+                    break;
+                }
+            }
+        }
+        return any;
     }
 
     // Mark `add` on each reachable block of `b` the entry reaches only through a block marked in `mask`
@@ -7560,6 +7689,15 @@ extend Opt {
                     }
                     if u.op == O_SELECT && self.repl[i as usize] == VNONE && self.select_loads(pk, b, k as u32, i) {
                         changed = true;
+                    } else if u.op == O_LOAD && self.repl[i as usize] == VNONE && self.load_select_slot(
+                        pk,
+                        b,
+                        k as u32,
+                        i,
+                    ) {
+                        changed = true;
+                        self.pend.truncate(0);
+                        self.refold = true;
                     }
                     if u.op == O_SELECT && self.repl[i as usize] == VNONE && is_int(u.ty) && u.ty != T_PTR && u.ty != T_I128 {
                         changed = self.select_step(b, k as u32, i) || changed;
@@ -12971,7 +13109,11 @@ extend Opt {
         }
         if !any {
             for j in 1..nb {
-                if self.rpo[j] != NONE && self.push_thread_params(b, j as u32) {
+                if self.rpo[j] != NONE && (self.push_thread_params(b, j as u32) || self.push_through_params(
+                    pk,
+                    b,
+                    j as u32,
+                )) {
                     any = true;
                 }
             }
@@ -13896,6 +14038,11 @@ extend Opt {
         ) && t.ty != T_PTR && t.ty != T_F32 && t.ty != T_F64 {
             return false;
         }
+        // Keep stack-slot loads apart: folding `select(c, load(&a), load(&b))` into `load(select(c, &a, &b))`
+        // escapes both slots and blocks scalar promotion (`lir::promote`).
+        if slot_of(b, x.a) != NONE || slot_of(b, y.a) != NONE {
+            return false;
+        }
         let first = t.b.min(t.c);
         for j in first + 1..i {
             if self.writes_inst(pk, b, b.insts[j as usize]) {
@@ -13918,6 +14065,156 @@ extend Opt {
         let s = self.before(b, k, i, Inst { op: O_SELECT, ty: b.type_of(x.a), aux: 0, a: t.a, b: x.a, c: y.a });
         b.insts[i as usize] = Inst { op: O_LOAD, ty: t.ty, aux: x.aux, a: s, b: VNONE, c: x.c };
         return true;
+    }
+
+    // Load `i` of block `k` from `select(c, p1, p2)` where both `p1` and `p2` are known in-bounds private
+    // local stack slot addresses (directly or via constant `ptradd`): split into `select(c, load(p1), load(p2))`
+    // at `i`'s exact program point (so any writes before `i` have already run) when `select` is only used by
+    // eligible loads and neither slot leaks externally, allowing `lir::promote` to promote both slots.
+    fn load_select_slot(self: &mut Self, pk: &Package, b: &mut Body, k: u32, i: u32) bool {
+        let t = b.insts[i as usize];
+        if (t.aux & (MEM_VOLATILE | MEM_BLOCK)) != 0 || !(is_int(t.ty) && t.ty != T_I128 || t.ty == T_PTR || t.ty == T_F32 || t.ty == T_F64) {
+            return false;
+        }
+        if !is_op(b, t.a, O_SELECT) {
+            return false;
+        }
+        let sel_i = t.a;
+        let sel = b.insts[sel_i as usize];
+        let mut off1: i64 = 0;
+        let mut off2: i64 = 0;
+        let s1 = slot_place_const(b, sel.b, pk.ptr_bytes, &mut off1);
+        let s2 = slot_place_const(b, sel.c, pk.ptr_bytes, &mut off2);
+        if s1 == NONE || s2 == NONE {
+            return false;
+        }
+        let d = (t.c as i32) as i64;
+        let sz = type_bytes(t.ty, pk.ptr_bytes) as i64;
+        let o1 = off1 + d;
+        let o2 = off2 + d;
+        if o1 < 0 || o1 + sz > b.slots[s1 as usize].size as i64 || o2 < 0 || o2 + sz > b.slots[s2 as usize].size as i64 {
+            return false;
+        }
+        if !self.select_slot_loads_only(pk, b, sel_i, s1, off1, s2, off2) {
+            return false;
+        }
+        let al_req = t.aux & 15;
+        let mut al1 = al_req.min(b.slots[s1 as usize].align_log2);
+        if o1 != 0 {
+            let tz1 = (o1 as u64).trailing_zeros().min(15) as u16;
+            if tz1 < al1 {
+                al1 = tz1;
+            }
+        }
+        let mut al2 = al_req.min(b.slots[s2 as usize].align_log2);
+        if o2 != 0 {
+            let tz2 = (o2 as u64).trailing_zeros().min(15) as u16;
+            if tz2 < al2 {
+                al2 = tz2;
+            }
+        }
+        let base_aux = t.aux & ~(MEM_RANGE | MEM_BOOL | MEM_BLOCK | 15);
+        let l1 = self.before(b, k, i, Inst { op: O_LOAD, ty: t.ty, aux: base_aux | al1, a: sel.b, b: VNONE, c: t.c });
+        let l2 = self.before(b, k, i, Inst { op: O_LOAD, ty: t.ty, aux: base_aux | al2, a: sel.c, b: VNONE, c: t.c });
+        b.insts[i as usize] = Inst { op: O_SELECT, ty: t.ty, aux: 0, a: sel.a, b: l1, c: l2 };
+        return true;
+    }
+
+    // Whether `s1` and `s2` have no external leaking escape (only local memory ops, selects, or jump edges)
+    // and `sel_i` is read solely by at most 4 eligible in-bounds non-volatile scalar loads.
+    fn select_slot_loads_only(
+        self: &mut Self,
+        pk: &Package,
+        b: &Body,
+        sel_i: u32,
+        s1: u32,
+        off1: i64,
+        s2: u32,
+        off2: i64,
+    ) bool {
+        let tracked = s1 < 64 && s2 < 64;
+        if tracked {
+            let mask = 1u64 << s1 as u64 | 1u64 << s2 as u64;
+            for e in 0..self.sl_ev_i.len() {
+                if (self.sl_ev_m[e] & mask) != 0 {
+                    let op = b.insts[self.sl_ev_i[e] as usize].op;
+                    if op != O_SELECT && op != O_JMP && op != O_BR {
+                        return false;
+                    }
+                }
+            }
+            if self.pre.len() == 0 && !self.selected {
+                self.readers(b);
+                let n0 = self.ops_at.len() as u32 - 1;
+                if sel_i < n0 && self.icount[sel_i as usize] == 1 {
+                    return true;
+                }
+            }
+        }
+        let ni = b.insts.len();
+        if ni > 8192 {
+            return false;
+        }
+        let mut nloads: u32 = 0;
+        let mut es = Vector::<u32>::new();
+        for x in 0..ni {
+            if x < self.repl.len() && self.repl[x] != VNONE {
+                continue;
+            }
+            let u = b.insts[x];
+            lv::uses(b, u, &mut self.duse);
+            for q in 0..self.duse.len() {
+                let v0 = self.duse[q];
+                let v = self.val(v0);
+                if v == sel_i {
+                    if u.op != O_LOAD || q != 0 || self.val(u.a) != sel_i || (u.aux & (MEM_VOLATILE | MEM_BLOCK)) != 0 || !(is_int(
+                        u.ty,
+                    ) && u.ty != T_I128 || u.ty == T_PTR || u.ty == T_F32 || u.ty == T_F64) {
+                        return false;
+                    }
+                    let ud = (u.c as i32) as i64;
+                    let usz = type_bytes(u.ty, pk.ptr_bytes) as i64;
+                    let uo1 = off1 + ud;
+                    let uo2 = off2 + ud;
+                    if uo1 < 0 || uo1 + usz > b.slots[s1 as usize].size as i64 || uo2 < 0 || uo2 + usz > b.slots[s2 as usize].size as i64 {
+                        return false;
+                    }
+                    nloads += 1;
+                    if nloads > 4 {
+                        return false;
+                    }
+                }
+                if !tracked && (v & (VPARAM | VFLAG)) == 0 && v != VNONE {
+                    let sv = slot_of(b, v);
+                    if sv == s1 || sv == s2 {
+                        let addr = u.op == O_LOAD && q == 0 && self.val(u.a) == v || u.op == O_STORE && q == 0 && self.val(
+                            u.a,
+                        ) == v && self.val(u.b) != v || u.op == O_PTRADD && q == 0 && self.val(u.a) == v || u.op == O_MEMCPY && q < 2 || u.op == O_MEMSET && q == 0 || u.op == O_SELECT;
+                        if !addr || (u.op == O_LOAD || u.op == O_STORE) && (u.aux & MEM_VOLATILE) != 0 {
+                            return false;
+                        }
+                    }
+                }
+            }
+            if u.op == O_JMP || u.op == O_BR || u.op == O_SWITCH {
+                b.succ_edges(u, &mut es);
+                for ei in 0..es.len() {
+                    let e = es[ei];
+                    let tb = b.blocks[b.edge_target(e) as usize];
+                    for m in 0..b.edge_nargs(e) {
+                        // Skip edge arguments whose target block parameter was already replaced (`diamond`).
+                        if (tb.param_start + m) as usize < self.prepl.len() && self.prepl[(tb.param_start + m) as usize] != VNONE {
+                            continue;
+                        }
+                        let v = self.val(b.edge_arg(e, m));
+                        if v == sel_i {
+                            return false;
+                        }
+                    }
+                }
+            }
+        }
+        return nloads != 0;
     }
 
     // Select or `add`, `sub`, `or`, `xor` `i` of block `k` (in no loop) whose operands are
@@ -14907,6 +15204,374 @@ extend Opt {
         }
         b.insts[(jb.start + jb.len - 1) as usize] = new_t;
         return true;
+    }
+
+    // When a predecessor edge into `j` decides `j`'s `O_BR`/`O_SWITCH` to target `dst` (`through`), but
+    // live-through parameters of `j` read inside `dom(dst)` block threading, push those parameters onto
+    // `dst`, update every reachable predecessor edge into `dst`, and rewrite uses in `dom(dst)` so `follow`
+    // in this same `thread` round threads the decided predecessor edge directly to `dst`.
+    fn push_through_params(self: &mut Self, pk: &Package, b: &mut Body, j: u32) bool {
+        let jb = b.blocks[j as usize];
+        let jt = term(b, j);
+        if j == 0 || self.hdr[j as usize] || jb.param_len == 0 || jb.len > THREAD_BLOCK_MAX || jt.op != O_BR && jt.op != O_SWITCH {
+            return false;
+        }
+        if self.pred_at[j as usize + 1] - self.pred_at[j as usize] > 32 {
+            return false;
+        }
+        let mut any_live = false;
+        for q in jb.param_start..jb.param_start + jb.param_len as u32 {
+            if self.preader[q as usize] != NONE {
+                any_live = true;
+                break;
+            }
+        }
+        if !any_live {
+            return false;
+        }
+        for i in jb.start..jb.start + jb.len - 1 {
+            if !pure_op(b.insts[i as usize].op) {
+                return false;
+            }
+        }
+        let mut pe = PredEdges::new(self, j);
+        while pe.next(self, b, j) {
+            let pr = pe.pb;
+            let ed = pe.ed;
+            if pr == j || self.diamond_side(pk, b, pr, ed, j) {
+                continue;
+            }
+            let pt = term(b, pr);
+            let (cond, holds) = if pt.op == O_BR && pt.b != pt.c {
+                if ed == pt.b {
+                    (ast::pick(zero_one(b, pt.a, ZO_DEPTH), pt.a, VNONE), 1u64)
+                } else {
+                    (pt.a, 0u64)
+                }
+            } else {
+                (VNONE, 0u64)
+            };
+            let c = self.decide(pk, b, pr, j, ed, jt.a, cond, holds, THREAD_DEPTH);
+            if c.is_none() {
+                continue;
+            }
+            let s = decided(b, jt, c.unwrap());
+            let dst = b.edge_target(s);
+            if dst == j || dst == 0 || self.hdr[dst as usize] || !self.dominates(j, dst) {
+                continue;
+            }
+            let dst_b = b.blocks[dst as usize];
+            if dst_b.param_len != 0 && dst_b.param_start + dst_b.param_len as u32 != b.params.len() as u32 {
+                continue;
+            }
+            let mut insts_ok = true;
+            for i in jb.start..jb.start + jb.len - 1 {
+                if !self.apart(b, j, s, self.ireader[i as usize]) {
+                    insts_ok = false;
+                    break;
+                }
+            }
+            if !insts_ok {
+                continue;
+            }
+            let mut args_ok = true;
+            for q in 0..b.edge_nargs(s) {
+                let a = b.edge_arg(s, q);
+                if (a & VPARAM) == 0 && a != VNONE && self.made_in(a & ~VFLAG, j) {
+                    args_ok = false;
+                    break;
+                }
+            }
+            if !args_ok {
+                continue;
+            }
+            let dp0 = self.pred_at[dst as usize];
+            let dp1 = self.pred_at[dst as usize + 1];
+            if dp1 - dp0 == 0 || dp1 - dp0 > 8 {
+                continue;
+            }
+            let mut extra_rd = NONE;
+            for px in dp0..dp1 {
+                let p = self.preds[px as usize];
+                if p != j {
+                    extra_rd = self.reader(extra_rd, p);
+                }
+            }
+            if !self.apart(b, j, s, extra_rd) {
+                continue;
+            }
+            let other_side = if jt.op == O_BR && b.edge_target(jt.b) != b.edge_target(jt.c) && self.kid_at[j as usize + 1] - self.kid_at[j as usize] == 2 {
+                let o = b.edge_target(other_edge(jt, s));
+                if self.idom[dst as usize] == j && self.idom[o as usize] == j && self.pred_at[o as usize + 1] - self.pred_at[o as usize] == 1 && self.preds[self.pred_at[o as usize] as usize] == j {
+                    o
+                } else {
+                    NONE
+                }
+            } else {
+                NONE
+            };
+            let mut push_q = StaticVector::<u32, 8>::new();
+            let mut rem_rd = StaticVector::<u32, 8>::new();
+            let mut ok = true;
+            for q in jb.param_start..jb.param_start + jb.param_len as u32 {
+                let rd = self.preader[q as usize];
+                if self.apart(b, j, s, rd) {
+                    continue;
+                }
+                if rd == MULTI {
+                    ok = false;
+                    break;
+                }
+                let base_rem = if rd == dst || self.dominates(dst, rd) {
+                    NONE
+                } else if rd == j && other_side != NONE {
+                    other_side
+                } else {
+                    MULTI
+                };
+                if base_rem == MULTI {
+                    ok = false;
+                    break;
+                }
+                let nr = if extra_rd == NONE {
+                    base_rem
+                } else if base_rem == NONE {
+                    extra_rd
+                } else {
+                    self.reader(base_rem, extra_rd)
+                };
+                if !self.apart(b, j, s, nr) || push_q.len() >= 8 || dst_b.param_len as u32 + push_q.len() as u32 + 1 > lv::MAX_ARGS {
+                    ok = false;
+                    break;
+                }
+                push_q.push(q);
+                rem_rd.push(nr);
+            }
+            if !ok || push_q.len() == 0 {
+                continue;
+            }
+            self.push_params_to_block(b, dst, &push_q, &rem_rd);
+            return true;
+        }
+        return false;
+    }
+
+    // Append parameters `push_q` (with post-push outside-owner readers `rem_rd`) to block `dst`, append
+    // them as arguments to every reachable predecessor edge targeting `dst`, and rewrite all uses in the
+    // dominator subtree rooted at `dst`.
+    fn push_params_to_block(
+        self: &mut Self,
+        b: &mut Body,
+        dst: u32,
+        push_q: &StaticVector<u32, 8>,
+        rem_rd: &StaticVector<u32, 8>,
+    ) {
+        let n = push_q.len();
+        let old_len = b.blocks[dst as usize].param_len as u32;
+        let ps = b.params.len() as u32;
+        for r in 0..n {
+            let q = push_q[r];
+            b.params.push(b.params[q as usize]);
+            self.pblock.push(dst);
+            self.pcount.push(2);
+            self.puser.push(NONE);
+            self.preader.push(NONE);
+            self.preader[q as usize] = rem_rd[r];
+        }
+        if old_len == 0 {
+            b.blocks.index_mut(dst as usize).param_start = ps;
+        }
+        b.blocks.index_mut(dst as usize).param_len = (old_len + n as u32) as u16;
+        // Update every reachable predecessor edge targeting `dst`.
+        let dp0 = self.pred_at[dst as usize];
+        let dp1 = self.pred_at[dst as usize + 1];
+        for px in dp0..dp1 {
+            let p = self.preds[px as usize];
+            if px > dp0 && self.preds[px as usize - 1] == p {
+                continue;
+            }
+            let pi = b.blocks[p as usize].start + b.blocks[p as usize].len - 1;
+            let mut u = b.insts[pi as usize];
+            b.succ_edges(u, &mut self.edges);
+            let mut changed = false;
+            for ei in 0..self.edges.len() {
+                let e = self.edges[ei];
+                if b.edge_target(e) != dst || b.edge_nargs(e) != old_len {
+                    continue;
+                }
+                self.uses.truncate(0);
+                for m in 0..old_len {
+                    self.uses.push(b.edge_arg(e, m));
+                }
+                for r in 0..n {
+                    self.uses.push(VPARAM | push_q[r]);
+                }
+                let ne = b.edge(dst, &self.uses);
+                if u.op == O_JMP {
+                    u.a = ne;
+                } else if u.op == O_BR {
+                    if ei == 0 {
+                        u.b = ne;
+                    } else {
+                        u.c = ne;
+                    }
+                } else {
+                    b.pool[(u.c + ei as u32) as usize] = ne;
+                }
+                changed = true;
+            }
+            if changed {
+                b.insts[pi as usize] = u;
+            }
+        }
+        // Rewrite every use of `push_q` in blocks dominated by `dst`, recording exact outside-`dst` readers.
+        self.stack.truncate(0);
+        self.stack.push(dst);
+        for _ in 0..b.blocks.len() {
+            if self.stack.len() == 0 {
+                break;
+            }
+            let k = self.stack.pop().unwrap() as u32;
+            for ci in self.kid_at[k as usize]..self.kid_at[k as usize + 1] {
+                self.stack.push(self.kids[ci as usize]);
+            }
+            let bk = b.blocks[k as usize];
+            let mut used_k: u8 = 0;
+            for ix in bk.start..bk.start + bk.len {
+                let mut u = b.insts[ix as usize];
+                let fm = op_info(u.op).form;
+                let mut ch = false;
+                if lv::operand_a(fm) && (u.a & VPARAM) != 0 {
+                    let q = u.a & ~VPARAM;
+                    for r in 0..n {
+                        if q == push_q[r] {
+                            u.a = VPARAM | ps + r as u32;
+                            used_k |= 1u8 << r as u8;
+                            ch = true;
+                            break;
+                        }
+                    }
+                }
+                if lv::operand_b(fm) && (u.b & VPARAM) != 0 {
+                    let q = u.b & ~VPARAM;
+                    for r in 0..n {
+                        if q == push_q[r] {
+                            u.b = VPARAM | ps + r as u32;
+                            used_k |= 1u8 << r as u8;
+                            ch = true;
+                            break;
+                        }
+                    }
+                }
+                if lv::operand_c(fm) && (u.c & VPARAM) != 0 {
+                    let q = u.c & ~VPARAM;
+                    for r in 0..n {
+                        if q == push_q[r] {
+                            u.c = VPARAM | ps + r as u32;
+                            used_k |= 1u8 << r as u8;
+                            ch = true;
+                            break;
+                        }
+                    }
+                }
+                if fm == F_CALL || fm == F_CALLIND {
+                    for m in 0..u.aux as u32 {
+                        let v = b.pool[(u.c + m) as usize];
+                        if (v & VPARAM) != 0 {
+                            let q = v & ~VPARAM;
+                            for r in 0..n {
+                                if q == push_q[r] {
+                                    b.pool[(u.c + m) as usize] = VPARAM | ps + r as u32;
+                                    used_k |= 1u8 << r as u8;
+                                    ch = true;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                } else if fm == F_VOP || fm == F_ASM {
+                    for m in 0..u.b {
+                        let v = b.pool[(u.a + m) as usize];
+                        if (v & VPARAM) != 0 {
+                            let q = v & ~VPARAM;
+                            for r in 0..n {
+                                if q == push_q[r] {
+                                    b.pool[(u.a + m) as usize] = VPARAM | ps + r as u32;
+                                    used_k |= 1u8 << r as u8;
+                                    ch = true;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+                if u.op == O_JMP || u.op == O_BR || u.op == O_SWITCH {
+                    b.succ_edges(u, &mut self.edges);
+                    for ei in 0..self.edges.len() {
+                        let e = self.edges[ei];
+                        let na = b.edge_nargs(e);
+                        let mut ech = false;
+                        for m in 0..na {
+                            let v = b.edge_arg(e, m);
+                            if (v & VPARAM) != 0 {
+                                let q = v & ~VPARAM;
+                                for r in 0..n {
+                                    if q == push_q[r] {
+                                        ech = true;
+                                        break;
+                                    }
+                                }
+                                if ech {
+                                    break;
+                                }
+                            }
+                        }
+                        if ech {
+                            self.uses.truncate(0);
+                            for m in 0..na {
+                                let mut v = b.edge_arg(e, m);
+                                if (v & VPARAM) != 0 {
+                                    let q = v & ~VPARAM;
+                                    for r in 0..n {
+                                        if q == push_q[r] {
+                                            v = VPARAM | ps + r as u32;
+                                            used_k |= 1u8 << r as u8;
+                                            break;
+                                        }
+                                    }
+                                }
+                                self.uses.push(v);
+                            }
+                            let ne = b.edge(b.edge_target(e), &self.uses);
+                            if u.op == O_JMP {
+                                u.a = ne;
+                            } else if u.op == O_BR {
+                                if ei == 0 {
+                                    u.b = ne;
+                                } else {
+                                    u.c = ne;
+                                }
+                            } else {
+                                b.pool[(u.c + ei as u32) as usize] = ne;
+                            }
+                            ch = true;
+                        }
+                    }
+                }
+                if ch {
+                    b.insts[ix as usize] = u;
+                    self.tdirty.push(ix);
+                }
+            }
+            if used_k != 0 && k != dst {
+                for r in 0..n {
+                    if (used_k >> r as u8 & 1) != 0 {
+                        let idx = (ps + r as u32) as usize;
+                        self.preader[idx] = self.reader(self.preader[idx], k);
+                    }
+                }
+            }
+        }
     }
 
     // The index of the parameter of block `j` that its branch tests (and `trunc_ty` when through a
@@ -24293,9 +24958,9 @@ pub(package) fn effects(
         queued[bk as usize] = true;
         work.push(bk);
     }
-    // Each evaluation that changes a body adds one of its 4 flags, 64 written or 64 escaping parameters,
+    // Each evaluation that changes a body adds one of its 5 flags, 64 written or 64 escaping parameters,
     // and queues each body that reads it once.
-    let bound = held + 132 * (rc.len() + rp.len()) + 1;
+    let bound = held + 134 * (rc.len() + rp.len()) + 1;
     for _ in 0..bound {
         if work.len() == 0 {
             stalls(&mut fx, cs, &rc_at, &rc, held);
@@ -24305,6 +24970,7 @@ pub(package) fn effects(
             if can_b != NONE {
                 fx[can_b as usize] = FX_READ | FX_PREEMPT;
             }
+            infer_slow_fx(p, bodies, &mut fx, &rc_at, &rc, held, pre_b, can_b);
             spans(sp, sp_at, esc, &pass, &poff, &at, held);
             return fx;
         }
@@ -24328,7 +24994,7 @@ pub(package) fn effects(
             if !cs.live[x as usize] {
                 continue;
             }
-            f |= fx[c] & ~FX_ARG;
+            f |= fx[c] & ~(FX_ARG | FX_SLOW);
             // A write through an argument: none in this frame, this body's own through its parameters.
             for y in a0..a1 {
                 let q = cs.arg[y as usize] & 0xFF;
@@ -24535,7 +25201,7 @@ fn own_effects(p: &Package, b: &Body, w: &mut u64, fs: &mut FxScratch, known_acy
                 if call_target(p, b, t) != NONE {
                     continue;
                 }
-                f |= p.syms[b.syms[t.a as usize] as usize].fx & ~FX_ARG;
+                f |= p.syms[b.syms[t.a as usize] as usize].fx & ~(FX_ARG | FX_SLOW);
             } else if writes_memory(t) {
                 f |= FX_READ | FX_WRITE;
                 // Another function's call, assembly or a system operation may not come back or may preempt.
@@ -25427,7 +26093,7 @@ extend Opt {
                     let sy = p.syms[b.syms[t.a as usize] as usize];
                     (sy.fx, sy.wargs)
                 };
-                f |= cfx & ~FX_ARG;
+                f |= cfx & ~(FX_ARG | FX_SLOW);
                 for q in 0..(t.aux as u32).min(64) {
                     if (cwargs >> q as u64 & 1) == 0 {
                         continue;
@@ -25463,6 +26129,10 @@ extend Opt {
             if (cesc >> cp & 1) != 0 {
                 esc |= 1u64 << myp;
             }
+        }
+        let empty_fx: []u8 = [];
+        if is_slow_body(p, b, empty_fx, has_csum.as_slice(), csums.as_slice()) {
+            f |= FX_SLOW;
         }
         let mut ret_flags: u8 = 0;
         let mut ret_lo: i64 = 0;
@@ -28211,6 +28881,244 @@ const fn slot_place(b: &Body, v: Value, off: &mut i64) u32 {
 const fn slot_based(b: &Body, v: Value) bool {
     let mut off: i64 = 0;
     return slot_place(b, v, &mut off) != NONE;
+}
+
+// Like `slot_place`, also resolving constant-index `O_PTRADD` (which `simplify` keeps un-folded on slot
+// bases to preserve verifier bounds checks). Returns the slot ID and sets `*off` to the byte offset, or NONE.
+const fn slot_place_const(b: &Body, v: Value, ptr: u32, off: &mut i64) u32 {
+    let mut x = v;
+    let mut sum: i128 = 0;
+    for _ in 0..8 {
+        if x == VNONE || (x & (VPARAM | VFLAG)) != 0 {
+            return NONE;
+        }
+        let t = b.insts[x as usize];
+        if t.op == O_SLOTADDR {
+            if sum < i64::MIN || sum > i64::MAX {
+                return NONE;
+            }
+            *off = sum as i64;
+            return t.a;
+        }
+        if t.op != O_PTRADD {
+            return NONE;
+        }
+        sum += t.c as i32;
+        if t.b != VNONE {
+            let ix = int_bits(b, t.b);
+            if ix.is_none() {
+                return NONE;
+            }
+            let sv: i128 = sign_extend(ix.unwrap(), type_bits(b.type_of(t.b), ptr));
+            sum += sv * scale_of(t);
+        }
+        x = t.a;
+    }
+    return NONE;
+}
+
+// Private `Sym.fx` bit: defined function whose only side-effecting paths (or all paths) call an allocator,
+// growth helper, or panic/abort routine. Never propagated unconditionally by `effects`/`compute_summary`.
+const FX_SLOW: u8 = 32;
+
+const fn is_abort_name(name0: str) bool {
+    let name = if name0.starts_with("__sc_x_") {
+        name0.slice(7, name0.len())
+    } else {
+        name0
+    };
+    return name == "abort" || name == "_exit" || name == "__assert_fail";
+}
+
+const fn is_alloc_or_cold_sym(pk: &Package, sy: Sym) bool {
+    if sy.alloc == ALLOC_FRESH || sy.alloc == ALLOC_FREE || sy.cold {
+        return true;
+    }
+    let nm = pk.spell(sy.name);
+    return nm.starts_with("sc_lk_") || is_abort_name(nm);
+}
+
+const fn is_preempt_sym(pk: &Package, sy: Sym) bool {
+    let nm = pk.spell(sy.name);
+    return nm == "__sc_preempt_check" || nm == "__sc_cancel_tick";
+}
+
+// Whether body `b` is a growth/allocation/panic-only helper: calls at least one slow/allocator/cold callee
+// (or only panics with no `O_RET`) and has no path from entry to `O_RET` that avoids slow calls while
+// performing a non-frame memory write (so `Vector::reserve`/`grow_for`/`grow_to` qualify while `Vector::push`
+// does not).
+fn is_slow_body(p: &Package, b: &Body, fx_by_body: []u8, has_csum: []bool, csums: []BodySum) bool {
+    let nb = b.blocks.len();
+    if b.naked || nb == 0 || nb > 32 || b.insts.len() > 160 {
+        return false;
+    }
+    let mut bflag: [u8; 32] = [0; 32];
+    let mut any_slow = false;
+    let mut any_panic = false;
+    let mut any_ret = false;
+    let mut edges = Vector::<u32>::new();
+    for k in 0..nb {
+        let bk = b.blocks[k];
+        if bk.len == 0 {
+            continue;
+        }
+        let end = b.insts[(bk.start + bk.len - 1) as usize].op;
+        if end == O_PANIC || end == O_UNREACHABLE {
+            bflag[k] |= 2;
+            any_panic = true;
+            continue;
+        }
+        if end == O_RET {
+            bflag[k] |= 4;
+            any_ret = true;
+        }
+        let mut slow_k = false;
+        let mut write_k = false;
+        for i in bk.start..bk.start + bk.len {
+            let t = b.insts[i as usize];
+            if t.op == O_CALL {
+                let sy = p.syms[b.syms[t.a as usize] as usize];
+                let cfx = if fx_by_body.len() != 0 && sy.def != NONE {
+                    fx_by_body[sy.def as usize]
+                } else if t.a as usize < has_csum.len() && has_csum[t.a as usize] {
+                    csums[t.a as usize].fx
+                } else {
+                    sy.fx
+                };
+                if is_alloc_or_cold_sym(p, sy) || (cfx & FX_SLOW) != 0 {
+                    slow_k = true;
+                } else if (cfx & (FX_WRITE | FX_ARG | FX_PREEMPT)) != 0 {
+                    write_k = true;
+                }
+            } else if t.op == O_STORE {
+                if (t.aux & MEM_VOLATILE) != 0 || !in_frame(b, t.a) {
+                    write_k = true;
+                }
+            } else if t.op == O_MEMSET || t.op == O_MEMCPY {
+                if !in_frame(b, t.a) {
+                    write_k = true;
+                }
+            } else if writes_memory(t) {
+                write_k = true;
+            }
+        }
+        if slow_k {
+            bflag[k] |= 1;
+            any_slow = true;
+        }
+        if write_k {
+            bflag[k] |= 8;
+        }
+    }
+    if !any_slow {
+        return any_panic && !any_ret;
+    }
+    if (bflag[0] & 3) != 0 {
+        return true;
+    }
+    // BFS over `(block, wrote)` avoiding slow/panic blocks: if a writing path reaches `O_RET`, not slow-only.
+    let mut vis: [u8; 32] = [0; 32];
+    let mut q_blk: [u16; 64] = [0; 64];
+    let mut q_st: [u8; 64] = [0; 64];
+    let st0: u8 = if (bflag[0] & 8) != 0 {
+        2
+    } else {
+        1
+    };
+    vis[0] = st0;
+    q_blk[0] = 0;
+    q_st[0] = st0;
+    let mut head: usize = 0;
+    let mut tail: usize = 1;
+    for _ in 0..64 {
+        if head >= tail {
+            break;
+        }
+        let k = q_blk[head] as usize;
+        let w = q_st[head];
+        head += 1;
+        if w == 2 && (bflag[k] & 4) != 0 {
+            return false;
+        }
+        let bk = b.blocks[k];
+        if bk.len == 0 {
+            continue;
+        }
+        b.succ_edges(b.insts[(bk.start + bk.len - 1) as usize], &mut edges);
+        for ei in 0..edges.len() {
+            let s = b.edge_target(edges[ei]) as usize;
+            if s >= nb || (bflag[s] & 3) != 0 {
+                continue;
+            }
+            let ns: u8 = if w == 2 || (bflag[s] & 8) != 0 {
+                2
+            } else {
+                1
+            };
+            if (vis[s] & ns) == 0 && tail < 64 {
+                vis[s] |= ns;
+                q_blk[tail] = s as u16;
+                q_st[tail] = ns;
+                tail += 1;
+            }
+        }
+    }
+    return true;
+}
+
+// Monotone worklist computing `FX_SLOW` on bodies `0..held` after `FX_READ`/`FX_WRITE`/`FX_ARG`/`FX_STALL`
+// have settled, so `SL_WRITE` is fixed and `FX_SLOW` only grows (`0 -> 1`).
+fn infer_slow_fx(
+    p: &Package,
+    bodies: &Vector<Body>,
+    fx: &mut Vector<u8>,
+    rc_at: &Vector<u32>,
+    rc: &Vector<u32>,
+    held: usize,
+    pre_b: u32,
+    can_b: u32,
+) {
+    let empty_b: []bool = [];
+    let empty_s: []BodySum = [];
+    let mut queued = Vector::<bool>::new();
+    fill(&mut queued, held, false);
+    let mut work = Vector::<u32>::new();
+    for k in 0..held {
+        if k as u32 == pre_b || k as u32 == can_b || (fx[k] & FX_SLOW) != 0 {
+            continue;
+        }
+        if is_slow_body(p, &bodies[k], fx.as_slice(), empty_b, empty_s) {
+            fx[k] |= FX_SLOW;
+            for y in rc_at[k]..rc_at[k + 1] {
+                let d = rc[y as usize] as usize;
+                if d < held && !queued[d] && (fx[d] & FX_SLOW) == 0 {
+                    queued[d] = true;
+                    work.push(d as u32);
+                }
+            }
+        }
+    }
+    let bound = held + rc.len() + 1;
+    for _ in 0..bound {
+        if work.len() == 0 {
+            return;
+        }
+        let k = work.pop().unwrap() as usize;
+        queued[k] = false;
+        if k as u32 == pre_b || k as u32 == can_b || (fx[k] & FX_SLOW) != 0 {
+            continue;
+        }
+        if is_slow_body(p, &bodies[k], fx.as_slice(), empty_b, empty_s) {
+            fx[k] |= FX_SLOW;
+            for y in rc_at[k]..rc_at[k + 1] {
+                let d = rc[y as usize] as usize;
+                if d < held && !queued[d] && (fx[d] & FX_SLOW) == 0 {
+                    queued[d] = true;
+                    work.push(d as u32);
+                }
+            }
+        }
+    }
 }
 
 // Pointer load `i` of `b`, of read-only data of the package at the place of a relocation (a method in a

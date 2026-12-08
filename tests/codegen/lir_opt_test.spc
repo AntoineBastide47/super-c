@@ -26644,3 +26644,375 @@ b2:
     let inc_z = text_of(&inc, "z_large");
     assert_eq(inc_z.as_str(), clean_z.as_str());
 }
+
+// Jump threading pushes live-through join-block parameters down into the decided target block so hot
+// preemption-tick edges bypass the join's cancel branch completely.
+@test
+fn jump_thread_live_through_params() {
+    let lir = M"(lir ptr 8
+sym @__sc_preempt_check fn global ext
+sym @__sc_cancel_tick fn global ext
+sym @tick_loop fn global noinline
+sym @tick_both_use fn global noinline
+fn @tick_loop
+  sig (i64, i64) -> i64
+b0(v0: i64, v1: i64):
+  v2 = iconst.i64 0
+  jmp b1(v1, v2, v2)
+b1(v3: i64, v4: i64, v5: i64):
+  v6 = icmp.slt v5, v0
+  br v6, b2, b7
+b2:
+  v7 = iconst.i64 1
+  v8 = sub.i64 v3, v7
+  v9 = iconst.i64 0
+  v10 = icmp.eq v8, v9
+  v11 = iconst.i32 0
+  br v10, b3, b4(v8, v11)
+b3: unlikely
+  v12 = call.i32 @__sc_preempt_check() : () -> i32
+  v13 = call.i32 @__sc_cancel_tick() : () -> i32
+  v14 = sext.i64 v12
+  jmp b4(v14, v13)
+b4(v15: i64, v16: i32):
+  v17 = iconst.i32 1
+  v18 = icmp.eq v16, v17
+  br v18, b5, b6
+b5:
+  v19 = iconst.i64 -1
+  ret v19
+b6:
+  v20 = add.i64 v4, v5
+  v21 = iconst.i64 1
+  v22 = add.i64 v5, v21
+  jmp b1(v15, v20, v22)
+b7:
+  v23 = add.i64 v4, v3
+  ret v23
+fn @tick_both_use
+  sig (i64, i64) -> i64
+b0(v0: i64, v1: i64):
+  v2 = iconst.i64 0
+  jmp b1(v1, v2, v2)
+b1(v3: i64, v4: i64, v5: i64):
+  v6 = icmp.slt v5, v0
+  br v6, b2, b7
+b2:
+  v7 = iconst.i64 1
+  v8 = sub.i64 v3, v7
+  v9 = iconst.i64 0
+  v10 = icmp.eq v8, v9
+  v11 = iconst.i32 0
+  br v10, b3, b4(v8, v11)
+b3: unlikely
+  v12 = call.i32 @__sc_preempt_check() : () -> i32
+  v13 = call.i32 @__sc_cancel_tick() : () -> i32
+  v14 = sext.i64 v12
+  jmp b4(v14, v13)
+b4(v15: i64, v16: i32):
+  v17 = iconst.i32 1
+  v18 = icmp.eq v16, v17
+  br v18, b5, b6
+b5:
+  ret v15
+b6:
+  v19 = add.i64 v4, v5
+  v20 = iconst.i64 1
+  v21 = add.i64 v5, v20
+  jmp b1(v15, v19, v21)
+b7:
+  v22 = add.i64 v4, v3
+  ret v22
+)";
+    let (before, after) = optimized(lir);
+    let a1: [u64; 2] = [5, 10];
+    let a2: [u64; 2] = [5, 2];
+    same_result(&before, &after, "tick_loop", a1, 15);
+    same_result(&before, &after, "tick_loop", a2, 2055);
+    same_result(&before, &after, "tick_both_use", a1, 15);
+    same_result(&before, &after, "tick_both_use", a2, 2055);
+    // In both functions, the hot decrement branch skips `b4`'s cancel check and passes `tick1` directly
+    // to the loop body, eliminating the `(i64, i32)` join block (`b4`) completely so only the cold
+    // preempt path tests the cancel flag.
+    for nm in ["tick_loop", "tick_both_use"] {
+        let tf = text_of(&after, nm);
+        assert(!tf.contains(": i32)"), tf.as_str());
+    }
+}
+
+// `select_loads` never folds stack-slot loads into `load(select(&a, &b))`, and `load_select_slot`
+// splits `load(select(&a, &b))` on in-bounds private slots into `select(load(&a), load(&b))` so
+// `lir::promote` eliminates both stack slots. Escaping or non-slot selects stay intact.
+@test
+fn select_loads_keeps_private_slots_and_splits_select_load() {
+    let lir = M"(lir ptr 8
+sym @from_two_loads fn global noinline
+sym @from_select_ptr fn global noinline
+sym @from_diamond_ptr fn global noinline
+sym @guard_non_slot fn global noinline
+sym @guard_escaping_select fn global noinline
+fn @from_two_loads
+  sig (i8, i32, i32) -> i32
+  slot s0 size 4 align 2
+  slot s1 size 4 align 2
+b0(v0: i8, v1: i32, v2: i32):
+  v3 = slotaddr s0
+  v4 = slotaddr s1
+  store v1, v3 align 2
+  store v2, v4 align 2
+  v5 = load.i32 v3 align 2
+  v6 = load.i32 v4 align 2
+  v7 = select.i32 v0, v5, v6
+  ret v7
+fn @from_select_ptr
+  sig (i8, i32, i32, i32) -> i32
+  slot s0 size 4 align 2
+  slot s1 size 4 align 2
+b0(v0: i8, v1: i32, v2: i32, v3: i32):
+  v4 = slotaddr s0
+  v5 = slotaddr s1
+  store v1, v4 align 2
+  store v2, v5 align 2
+  v6 = select.ptr v0, v4, v5
+  store v3, v4 align 2
+  v7 = load.i32 v6 align 2
+  ret v7
+fn @from_diamond_ptr
+  sig (i8, i32, i32) -> i32
+  slot s0 size 4 align 2
+  slot s1 size 4 align 2
+b0(v0: i8, v1: i32, v2: i32):
+  v3 = slotaddr s0
+  v4 = slotaddr s1
+  store v1, v3 align 2
+  store v2, v4 align 2
+  br v0, b1, b2
+b1:
+  jmp b3(v3)
+b2:
+  jmp b3(v4)
+b3(v5: ptr):
+  v6 = load.i32 v5 align 2
+  ret v6
+fn @guard_non_slot
+  sig (i8, i32, ptr) -> i32
+  slot s0 size 4 align 2
+b0(v0: i8, v1: i32, v2: ptr):
+  v3 = slotaddr s0
+  store v1, v3 align 2
+  v4 = select.ptr v0, v3, v2
+  v5 = load.i32 v4 align 2
+  ret v5
+fn @guard_escaping_select
+  sig (i8, i32, i32) -> i32
+  slot s0 size 4 align 2
+  slot s1 size 4 align 2
+b0(v0: i8, v1: i32, v2: i32):
+  v3 = slotaddr s0
+  v4 = slotaddr s1
+  store v1, v3 align 2
+  store v2, v4 align 2
+  v5 = select.ptr v0, v3, v4
+  v6 = load.i32 v5 align 2
+  v7 = iconst.i32 1
+  v8 = add.i32 v6, v7
+  store v8, v5 align 2
+  v9 = load.i32 v3 align 2
+  v10 = load.i32 v4 align 2
+  v11 = add.i32 v9, v10
+  ret v11
+)";
+    let (before, after) = optimized(lir);
+    let p0: [u64; 3] = [0, 11, 22];
+    let p1: [u64; 3] = [1, 11, 22];
+    same_result(&before, &after, "from_two_loads", p0, 22);
+    same_result(&before, &after, "from_two_loads", p1, 11);
+    let q0: [u64; 4] = [0, 11, 22, 99];
+    let q1: [u64; 4] = [1, 11, 22, 99];
+    same_result(&before, &after, "from_select_ptr", q0, 22);
+    same_result(&before, &after, "from_select_ptr", q1, 99);
+    same_result(&before, &after, "from_diamond_ptr", p0, 22);
+    same_result(&before, &after, "from_diamond_ptr", p1, 11);
+    // `guard_non_slot` with `c = 1` and null external pointer must not fault by speculatively loading null.
+    let g1: [u64; 3] = [1, 42, 0];
+    same_result(&before, &after, "guard_non_slot", g1, 42);
+    same_result(&before, &after, "guard_escaping_select", p0, 34);
+    same_result(&before, &after, "guard_escaping_select", p1, 34);
+
+    for nm in ["from_two_loads", "from_select_ptr", "from_diamond_ptr"] {
+        let tf = text_of(&after, nm);
+        assert(!tf.contains("slotaddr"), tf.as_str());
+        assert(!tf.contains("load."), tf.as_str());
+        assert(!tf.contains("store "), tf.as_str());
+        assert(tf.contains("select.i32"), tf.as_str());
+    }
+    let tg = text_of(&after, "guard_non_slot");
+    assert(tg.contains("select.ptr"), tg.as_str());
+    assert_eq(count_of(&tg, "load.i32"), 1);
+    let te = text_of(&after, "guard_escaping_select");
+    assert(te.contains("select.ptr"), te.as_str());
+}
+
+// Static `BLOCK_UNLIKELY` inference without frontend hints: marks `Vector::push`'s growth slow path
+// (preventing `reserve` from inlining into `push`) and preemption-tick cold arms as `unlikely`, while
+// leaving `push`'s callers, allocator wrappers (`my_malloc`), and allocating loops warm.
+@test
+fn static_cold_block_inference_without_hints() {
+    let lir = M"(lir ptr 8
+sym @realloc fn global ext
+sym @malloc fn global ext
+sym @__sc_preempt_check fn global ext
+sym @__sc_cancel_tick fn global ext
+sym @grow_to fn global
+sym @reserve fn global
+sym @vec_push fn global noinline
+sym @push_caller fn global noinline
+sym @tick_no_hint fn global noinline
+sym @my_malloc fn global noinline
+sym @alloc_loop fn global noinline
+fn @grow_to
+  sig (ptr, i64) -> void
+b0(v0: ptr, v1: i64):
+  v2 = load.ptr v0 align 3
+  v3 = iconst.i64 8
+  v4 = mul.i64 v1, v3
+  v5 = call.ptr @realloc(v2, v4) : (ptr, i64) -> ptr
+  v6 = iconst.ptr 0
+  v7 = icmp.eq v5, v6
+  br v7, b1, b2
+b1:
+  panic "oom"
+b2:
+  store v5, v0 align 3
+  store v1, v0+16 align 3
+  ret
+fn @reserve
+  sig (ptr, i64) -> void
+b0(v0: ptr, v1: i64):
+  v2 = load.i64 v0+8 align 3
+  v3 = load.i64 v0+16 align 3
+  v4 = sub.i64 v3, v2
+  v5 = icmp.ugt v1, v4
+  br v5, b1, b5
+b1:
+  v6 = iconst.i64 1000000000
+  v7 = sub.i64 v6, v2
+  v8 = icmp.ugt v1, v7
+  br v8, b2, b3
+b2:
+  panic "overflow"
+b3:
+  v9 = add.i64 v2, v1
+  v10 = iconst.i64 500000000
+  v11 = icmp.ule v3, v10
+  v12 = add.i64 v3, v3
+  v13 = select.i64 v11, v12, v6
+  v14 = iconst.i64 0
+  v15 = icmp.eq v13, v14
+  v16 = iconst.i64 8
+  v17 = select.i64 v15, v16, v13
+  v18 = icmp.ult v17, v9
+  v19 = select.i64 v18, v9, v17
+  v20 = iconst.i64 7
+  v21 = add.i64 v19, v20
+  v22 = iconst.i64 -8
+  v23 = and.i64 v21, v22
+  v24 = icmp.ugt v23, v6
+  v25 = select.i64 v24, v6, v23
+  v26 = load.ptr v0 align 3
+  v27 = iconst.i64 8
+  v28 = mul.i64 v25, v27
+  v29 = call.ptr @realloc(v26, v28) : (ptr, i64) -> ptr
+  v30 = iconst.ptr 0
+  v31 = icmp.eq v29, v30
+  br v31, b2, b4
+b4:
+  store v29, v0 align 3
+  store v25, v0+16 align 3
+  jmp b5
+b5:
+  ret
+fn @vec_push
+  sig (ptr, i64) -> void
+b0(v0: ptr, v1: i64):
+  v2 = load.i64 v0+8 align 3
+  v3 = load.i64 v0+16 align 3
+  v4 = icmp.eq v2, v3
+  br v4, b1, b2
+b1:
+  v5 = iconst.i64 1
+  call @reserve(v0, v5) : (ptr, i64) -> void
+  jmp b2
+b2:
+  v6 = load.ptr v0 align 3
+  v7 = ptradd v6, v2 * 8 inbounds
+  store v1, v7 align 3
+  v8 = iconst.i64 1
+  v9 = add.i64 v2, v8
+  store v9, v0+8 align 3
+  ret
+fn @push_caller
+  sig (i8, ptr, i64) -> void
+b0(v0: i8, v1: ptr, v2: i64):
+  br v0, b1, b2
+b1:
+  call @vec_push(v1, v2) : (ptr, i64) -> void
+  jmp b2
+b2:
+  ret
+fn @tick_no_hint
+  sig (i64) -> i32
+b0(v0: i64):
+  v1 = iconst.i64 0
+  v2 = icmp.eq v0, v1
+  v3 = iconst.i32 0
+  br v2, b1, b2(v3)
+b1:
+  v4 = call.i32 @__sc_preempt_check() : () -> i32
+  v5 = call.i32 @__sc_cancel_tick() : () -> i32
+  jmp b2(v5)
+b2(v6: i32):
+  ret v6
+fn @my_malloc
+  sig (i64) -> ptr
+b0(v0: i64):
+  v1 = iconst.i64 0
+  v2 = icmp.eq v0, v1
+  br v2, b1, b2
+b1:
+  v3 = iconst.ptr 0
+  ret v3
+b2:
+  v4 = call.ptr @malloc(v0) : (i64) -> ptr
+  ret v4
+fn @alloc_loop
+  sig (i64) -> ptr
+b0(v0: i64):
+  v1 = iconst.i64 0
+  v2 = iconst.ptr 0
+  jmp b1(v1, v2)
+b1(v3: i64, v4: ptr):
+  v5 = icmp.slt v3, v0
+  br v5, b2, b3
+b2:
+  v6 = iconst.i64 16
+  v7 = call.ptr @malloc(v6) : (i64) -> ptr
+  v8 = iconst.i64 1
+  v9 = add.i64 v3, v8
+  jmp b1(v9, v7)
+b3:
+  ret v4
+)";
+    let after = optimized_only(lir);
+    let tp = text_of(&after, "vec_push");
+    assert(tp.contains("unlikely"), tp.as_str());
+    assert(tp.contains("call @reserve"), tp.as_str());
+    let tc = text_of(&after, "push_caller");
+    assert(!tc.contains("unlikely"), tc.as_str());
+    let tt = text_of(&after, "tick_no_hint");
+    assert(tt.contains("unlikely"), tt.as_str());
+    let tm = text_of(&after, "my_malloc");
+    assert(!tm.contains("unlikely"), tm.as_str());
+    let tl = text_of(&after, "alloc_loop");
+    assert(!tl.contains("unlikely"), tl.as_str());
+}
