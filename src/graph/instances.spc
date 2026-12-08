@@ -412,7 +412,7 @@ extend InstGraph {
                 let mut i2 = rh as usize & cap - 1;
                 let step2 = (rh >> 32) as usize | 1;
                 while nix[i2] != IG_NONE {
-                    i2 = i2 + step2 & cap - 1;
+                    i2 = i2.wrapping_add(step2) & cap - 1;
                 }
                 nix.set(i2, r as u32);
             }
@@ -495,7 +495,7 @@ extend InstGraph {
                     return cur;
                 }
             }
-            i = i + step & mask;
+            i = i.wrapping_add(step) & mask;
         }
     }
 

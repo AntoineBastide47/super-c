@@ -520,6 +520,13 @@ extend Run {
             ""
         };
         r.ready(p, j, &mut sc, true, false);
+        if !r.lower_syms_done(p, j, b) {
+            r.give(sc);
+            r.await_lower_syms(p, j, b);
+            sc = r.take();
+            r.ready(p, j, &mut sc, true, false);
+        }
+        r.load_sums(p, j, b, &rd, &mut sc.o);
         // The inliner reads the rare blocks, the loop transforms and the code generators too: marked before
         // the inlining (a copy takes its call's marks) and once the transforms made their blocks.
         sc.o.estimate(p, b);
@@ -535,14 +542,16 @@ extend Run {
         if rep_on {
             drain_inline(p, fn_name, &mut sc.il.events, &mut rep_batch);
         }
-        if !r.lower_syms_done(p, j, b) {
-            let (pslots, deferred) = (sc.o.pslots, sc.o.deferred);
-            r.give(sc);
-            r.await_lower_syms(p, j, b);
-            sc = r.take();
-            r.ready(p, j, &mut sc, pslots, deferred);
+        if inlined {
+            if !r.lower_syms_done(p, j, b) {
+                let (pslots, deferred) = (sc.o.pslots, sc.o.deferred);
+                r.give(sc);
+                r.await_lower_syms(p, j, b);
+                sc = r.take();
+                r.ready(p, j, &mut sc, pslots, deferred);
+            }
+            r.load_sums(p, j, b, &rd, &mut sc.o);
         }
-        r.load_sums(p, j, b, &rd, &mut sc.o);
         // The switches as compares and branches, before the first walk, which simplifies them (a test that
         // returns a value on either side returns a select).
         let sw_nb1 = b.blocks.len();

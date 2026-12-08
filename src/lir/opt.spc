@@ -2070,7 +2070,7 @@ extend Opt {
                     if sy.cold || is_abort_name(pk.spell(sy.name)) {
                         f |= BLOCK_UNLIKELY;
                     }
-                    if is_alloc_or_cold_sym(pk, sy) || (sy.fx & FX_SLOW) != 0 || is_preempt_sym(pk, sy) {
+                    if is_alloc_or_cold_sym(pk, sy) || (self.call_fx(pk, b, t) & FX_SLOW) != 0 || is_preempt_sym(pk, sy) {
                         any_slow = true;
                     }
                 }
@@ -2147,7 +2147,7 @@ extend Opt {
                 let sy = pk.syms[b.syms[t.a as usize] as usize];
                 if is_preempt_sym(pk, sy) {
                     m |= 3;
-                } else if is_alloc_or_cold_sym(pk, sy) || (sy.fx & FX_SLOW) != 0 {
+                } else if is_alloc_or_cold_sym(pk, sy) || (self.call_fx(pk, b, t) & FX_SLOW) != 0 {
                     m |= 1;
                 }
             }

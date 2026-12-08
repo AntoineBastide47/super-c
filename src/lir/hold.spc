@@ -750,7 +750,7 @@ pub(package) fn defs(pk: &Package, want: &Vector<bool>, outs: &mut Vector<String
         let o = outs.index_mut(y.unit as usize);
         o.push_byte(y.kind);
         o.push_byte(y.linkage);
-        o.push_byte(y.used as u8 | y.ext as u8 << 1 | y.pkg_internal as u8 << 3);
+        o.push_byte(y.used as u8 | y.ext as u8 << 1 | y.pkg_internal as u8 << 3 | y.cold as u8 << 4);
         def_str(o, pk.spell(y.name));
         if y.sect == NONE {
             def_u32(o, NONE);
@@ -795,6 +795,7 @@ pub(package) fn add_defs(pk: &mut Package, unit: u32, img: str) {
             y.used = y.used || (fl & 1) != 0;
             y.ext = y.ext || (fl & 2) != 0;
             y.pkg_internal = (fl & 8) != 0;
+            y.cold = y.cold || (fl & 16) != 0;
         },
     );
     assert(ok, "lir: a definitions record `defs_ok` read does not read");
@@ -814,7 +815,7 @@ fn def_walk<F: fn(u8, u8, u8, str, str)>(img: str, f: F) bool {
         }
         let kind = img.byte_at(at);
         let linkage = img.byte_at(at + 1);
-        let fl = img.byte_at(at + 2) & 11;
+        let fl = img.byte_at(at + 2) & 27;
         at += 3;
         let nl = def_r32(img, &mut at);
         if nl == NONE || at + nl as usize > img.len() {

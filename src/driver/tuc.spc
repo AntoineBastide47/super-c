@@ -38,7 +38,7 @@ import lir::ocache as oc;
 import utils::par as par;
 
 const TUC_MAGIC: u32 = 0x53435455; // "UTCS" little-endian spells SCTU on disk
-const TUC_VER: u32 = 27;
+const TUC_VER: u32 = 28;
 
 const fn fnv_mix(h: u64, v: u64) u64 {
     let mut x = h;

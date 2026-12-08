@@ -16,8 +16,8 @@ Inspect individual `.spc` files for pass-level details and constants.
 | `verify.spc` | Structural verifier (`Verifier::check`: dominance, block-param arity/types, slot bounds/alignment, TBAA tags, reducibility, `check_calls`) and stack-protector analysis (`protected`) |
 | `print.spc`, `parse.spc` | Round-trip LIR text printer and parser (print, parse, print is byte-identical) |
 | `eval.spc` | Byte-addressed LIR interpreter (`int_fold`, `int128_fold`, `float_op`, C heap/libm/crypto models); shared folding oracle with `opt.spc` |
-| `run.spc` | Parallel optimizer job graph (`Run`), Tarjan SCC dependency `levels`, post-opt `BodySum` collection, `trim_tables` (dead dyn table words), `outline_cold`, `const_slots`, `zero_fill_bodies`, `dead_args`, `mark_rare_callees`, `profile_use` |
-| `opt.spc` | Single-body dominator-tree GVN, load/store forwarding, join-block load carrying, cold-diamond load PRE, private-slot/TBAA/`@owned` alias classes, range/order/bounds-check coalescing, constant division, if-conversion, jump threading, dead store/alloc elimination, `post_loop_cleanup`, `compute_summary`, `dead_args`, `internalize_and_prune` |
+| `run.spc` | Parallel optimizer job graph (`Run`), Tarjan SCC dependency `levels`, post-opt `BodySum` collection, `strip_post_opt` / `prune_owned`, `trim_tables` (dead dyn table words), `outline_cold`, `const_slots`, `zero_fill_bodies`, `dead_args`, `mark_rare_callees`, `profile_use` |
+| `opt.spc` | Single-body dominator-tree GVN, load/store forwarding, join-block load carrying, cold-diamond load PRE, private-slot/TBAA/`@owned` alias classes, range/order/bounds-check coalescing, constant division, if-conversion, jump threading, static cold-branch inference (`infer_cold_branches`, `FX_SLOW`), dead store/alloc elimination, `post_loop_cleanup`, `compute_summary`, `dead_args`, `internalize_and_prune` |
 | `inline.spc` | LIR inliner (replaces Core IR inliner in optimizing native builds), level budgets (`SHRINK`/`SIZE`/`SPEED`/`FAST`), capped `IL_SOLE` (sole-caller slot/generic/loop limits), lazy `mark_loops`, `slot_params`, dispatch-check stripping |
 | `promote.spc` | Scalar replacement, partitioned partial SROA, and mem2reg of private slots (`Promoter`), `<= 32 B` aggregate register promotion, slot copy merging |
 | `loops.spc` | Loop transforms: `final_values`, dead finite-loop elimination, full/partial unrolling (`exposed` triggers `post_loop_cleanup`), loop vectorization (`vectorize`, masked SVE/predicated tails, lane-count reductions), bounds-check versioning, unswitching, rotation, `pointer_ivs`, `down_counts`, `wide_ivs` |
@@ -27,8 +27,8 @@ Inspect individual `.spc` files for pass-level details and constants.
 | `switches.spc` | Switch lowering and jump-table/decision-tree helpers |
 | `ct.spc` | Constant-time taint verifier (`Check::violations`, error 558) and secret-mark stripping (`Check::strip`) |
 | `chash.spc` | 128-bit content hashing (`sym_ref`, `sym_hash`, `body_hash`, `data_hash`) for native keys and optimizer cache |
-| `hold.spc` | Per-TU cached held records (facts, `BodySum` summaries, `rare_callee`/`pm_calls`, inlinable optimized bodies, free data) so replayed units optimize identically to cold builds |
-| `ocache.spc` | Cross-build optimizer result cache (`.opt_cache/pack`, `index`, `VER = 6`), dependency tracking via `Reads` (including post-opt `BodySum`), verified by `SC_OPT_CACHE_VERIFY=1` |
+| `hold.spc` | Per-TU cached held records (facts, `BodySum` summaries, `rare_callee`/`pm_calls`, inlinable optimized bodies via inline payload or `HELD_OC_BODY` reference into `.opt_cache/pack`, free data; `defs`/`add_defs` preserving `used`/`ext`/`pkg_internal`/`cold`/section at `-O0`) so replayed units match cold builds |
+| `ocache.spc` | Cross-build optimizer result cache (`.opt_cache/pack`, `index`, `VER = 7`: shared string pool, presence-bitmask `Body`/`Ent` wire format, string-pool GC compaction, read-only `View` for `hold.spc`), dependency tracking via `Reads` (including post-opt `BodySum`), verified by `SC_OPT_CACHE_VERIFY=1` |
 
 Optimization reporting (`--opt-report[=PATH]` / `SC_OPT_REPORT`) collects vectorization, inlining,
 and bounds-check outcomes into `src/utils/opt_report.spc` (sorted JSONL, zero change to compiled bytes).
@@ -46,7 +46,7 @@ and bounds-check outcomes into `src/utils/opt_report.spc` (sorted JSONL, zero ch
 
 ## Optimizer Job Order (`Run::job` and `Run::finish`)
 
-1. `estimate` (mark `BLOCK_COLD` / `BLOCK_UNLIKELY` rare paths).
+1. Load lower-level callee summaries through `ocache::Reads` (`load_sums`), then `estimate` (mark `BLOCK_COLD` / `BLOCK_UNLIKELY` rare paths, including `infer_cold_branches` via `call_fx`).
 2. Inlining (reusing `Opt::known_acyclic()` for lazy `mark_loops`), `Opt::run`, `warm_copies` (second inlining of calls exposed in non-rare blocks), `direct_known` (devirtualized/constant-table calls).
 3. `return_slot`, `results_in_place` (call-slot copy elision), `tail_self`, `split_pairs`, `split_wide`.
 4. Loop rounds (`loops.spc`), deferred `post_loop_cleanup` when unrolling exposes slots/branches, rotation, second `split_wide` if needed, `slp`, `promote_places`, `dead_allocs`, fallback `return_slot`, `split_exits`, final `estimate`, and post-opt `compute_summary` (`BodySum` return range/nonnull/bool/effect facts).
