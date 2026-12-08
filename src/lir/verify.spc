@@ -1538,7 +1538,8 @@ pub(package) const fn call_fits(cb: &Body, b: &Body, ks: u32) bool {
     let rx = cb.pool[cs + 2];
     let ry = b.pool[k + 2];
     let mut ok = if (rx & AGG) == 0 && (ry & AGG) == 0 {
-        (rx & ~SIG_NONNULL) == (ry & ~SIG_NONNULL) && ((ry & SIG_NONNULL) == 0 || (rx & SIG_NONNULL) != 0)
+        let fl = SIG_NONNULL | SIG_BOOL;
+        (rx & ~fl) == (ry & ~fl) && ((ry & SIG_NONNULL) == 0 || (rx & SIG_NONNULL) != 0) && ((ry & SIG_BOOL) == 0 || (rx & SIG_BOOL) != 0)
     } else {
         same_type(cb, rx, b, ry)
     };

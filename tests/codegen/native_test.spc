@@ -22872,6 +22872,7 @@ fn an_indexed_slot_access_bases_on_sp() {
     let src = M"(lir ptr 8
 sym @pick fn global
 sym @put fn global
+sym @addr_of fn global
 fn @put
   sig (i64, i32) -> i32
   slot s0 size 64 align 2
@@ -22894,6 +22895,15 @@ b0(v0: i64, v1: i32):
   store v1, v5 align 2
   v6 = load.i32 v5 align 2
   ret v6
+fn @addr_of
+  sig (i64) -> ptr
+  slot s0 size 64 align 2
+b0(v0: i64):
+  v1 = slotaddr s0
+  v2 = iconst.i64 15
+  v3 = and.i64 v0, v2
+  v4 = ptradd v1, v3 * 4
+  ret v4
 )";
     let mut obj = Vector::<u8>::new();
     assert(
@@ -23506,10 +23516,12 @@ b2:
         object_of(lir, tgt::axis_index("linux", false), tgt::axis_index("aarch64", true), 0, &mut obj),
         "the Linux arm64 object",
     );
-    // `cmp xn, wm, uxtw` in both; `ldr wt, [xn, wm, uxtw #2]` in `at`; `add xd, xn, wm, uxtw #2` in `bump`.
+    // `cmp xn, wm, uxtw` in both; `ldr wt, [xn, wm, uxtw #2]` in both `at` and `bump` (multi-use FOLD_XIDX),
+    // and `str wt, [xn, wm, uxtw #2]` in `bump` (no separate `add xd, xn, wm, uxtw #2`).
     assert_eq(elf_text_count(&obj, 0xFFE0FC1F, 0xEB20401F), 2);
-    assert_eq(elf_text_count(&obj, 0xFFE0FC00, 0xB8605800), 1);
-    assert_eq(elf_text_count(&obj, 0xFFE0FC00, 0x8B204800), 1);
+    assert_eq(elf_text_count(&obj, 0xFFE0FC00, 0xB8605800), 2);
+    assert_eq(elf_text_count(&obj, 0xFFE0FC00, 0xB8205800), 1);
+    assert_eq(elf_text_count(&obj, 0xFFE0FC00, 0x8B204800), 0);
     if !cli::has_cc() {
         return; // a C driver links it
     }
@@ -33635,4 +33647,61 @@ int main(void) {
 }
 )";
     assert_eq(run_native_with(lir, drv, TAIL | OMIT_FP), 0);
+}
+
+// Variable-size warm `O_MEMSET` / `O_MEMCPY` on ARM64 call per-object shared NEON leaf stubs
+// (`__sc_out.mset0` / `__sc_out.mcpy`) instead of duplicating the 40+ instruction sequence inline.
+@test
+fn arm64_mem_fast_call_emits_shared_leaf_stubs() {
+    let lir = M"(lir ptr 8
+sym @fill_and_copy fn global
+fn @fill_and_copy
+  sig (ptr, ptr, i64) -> i64
+b0(v0: ptr, v1: ptr, v2: i64):
+  v3 = iconst.i8 0
+  memset v0, v3, v2
+  memcpy v1, v0, v2
+  ret v2
+)";
+    let mut o = Vector::<u8>::new();
+    assert(
+        object_of(lir, tgt::axis_index("linux", false), tgt::axis_index("aarch64", true), TAIL | OMIT_FP, &mut o),
+        "arm64 object",
+    );
+    let mut has_mset0 = false;
+    let mut has_mcpy = false;
+    let n1 = "__sc_out.mset0";
+    let n2 = "__sc_out.mcpy";
+    if o.len() >= n1.len() {
+        for k in 0..o.len() - n1.len() + 1 {
+            let mut eq = true;
+            for j in 0..n1.len() {
+                if o[k + j] != n1[j] {
+                    eq = false;
+                    break;
+                }
+            }
+            if eq {
+                has_mset0 = true;
+                break;
+            }
+        }
+    }
+    if o.len() >= n2.len() {
+        for k in 0..o.len() - n2.len() + 1 {
+            let mut eq = true;
+            for j in 0..n2.len() {
+                if o[k + j] != n2[j] {
+                    eq = false;
+                    break;
+                }
+            }
+            if eq {
+                has_mcpy = true;
+                break;
+            }
+        }
+    }
+    assert(has_mset0, "__sc_out.mset0 shared stub emitted");
+    assert(has_mcpy, "__sc_out.mcpy shared stub emitted");
 }

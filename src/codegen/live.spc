@@ -1832,6 +1832,94 @@ extend Live {
                 }
             }
         }
+        // Multi-use `O_PTRADD` folding for ARM64 (`FOLD_XIDX`): fold a scaled-index `ptradd` with
+        // 2..=4 uses when every use is a matching scalar/vector load or store (`c == 0`), and either all
+        // uses stay in its block or both base and index are already outer/shared values and no use runs
+        // at higher frequency than the `ptradd`'s block.
+        if (self.fold_ops & FOLD_XIDX) != 0 {
+            let mut any_m = false;
+            for q in 0..self.scan.len() {
+                let i = self.scan[q] as usize;
+                let t = b.insts[i];
+                if self.fold[i] || t.op != O_LOAD && t.op != O_STORE || (t.aux & MEM_VOLATILE) != 0 || t.c != 0 || (t.a & (VPARAM | VFLAG)) != 0 || t.op == O_STORE && t.b == t.a {
+                    continue;
+                }
+                let pa = t.a as usize;
+                let cnt = self.count[pa];
+                if cnt < 2 || cnt > 4 || self.pfold[pa] {
+                    continue;
+                }
+                let p = b.insts[pa];
+                if p.op != O_PTRADD || p.b == VNONE || p.c != 0 {
+                    continue;
+                }
+                let ty = if t.op == O_LOAD {
+                    t.ty
+                } else {
+                    b.type_of(t.b)
+                };
+                let n = type_bytes(ty, 8);
+                let sc = scale_of(p);
+                let reg = !is_vec(ty) && ty != T_I128 || n == 8 || n == 16;
+                if !reg || sc != 1 && (sc != n || n > self.fold_max) {
+                    continue;
+                }
+                if !any_m {
+                    fill(&mut self.cnd, ni, 0);
+                    fill(&mut self.andu, ni, 0);
+                    any_m = true;
+                }
+                self.cnd[pa] += 1;
+                let pb = self.def_blk[pa];
+                let ub = self.def_blk[i];
+                if ub != pb {
+                    if self.freq[ub as usize] > self.freq[pb as usize] {
+                        self.andu[pa] |= 2;
+                    } else {
+                        self.andu[pa] |= 1;
+                    }
+                }
+            }
+            if any_m {
+                for q in 0..self.scan.len() {
+                    let i = self.scan[q] as usize;
+                    let t = b.insts[i];
+                    if self.fold[i] || t.op != O_LOAD && t.op != O_STORE || (t.aux & MEM_VOLATILE) != 0 || t.c != 0 || (t.a & (VPARAM | VFLAG)) != 0 || t.op == O_STORE && t.b == t.a {
+                        continue;
+                    }
+                    let pa = t.a as usize;
+                    if self.cnd[pa] != self.count[pa] || (self.andu[pa] & 2) != 0 {
+                        continue;
+                    }
+                    if !self.pfold[pa] {
+                        let p = b.insts[pa];
+                        let pb = self.def_blk[pa];
+                        let ext = self.ext_index(b, p.b);
+                        let idx = if ext {
+                            b.insts[p.b as usize].a
+                        } else {
+                            p.b
+                        };
+                        let ok = if (self.andu[pa] & 1) == 0 {
+                            true
+                        } else {
+                            let a_shared = (p.a & (VPARAM | VFLAG)) != 0 || self.count[p.a as usize] > 1 || self.def_blk[p.a as usize] != pb;
+                            let b_shared = (idx & (VPARAM | VFLAG)) != 0 || self.count[idx as usize] > 1 || self.def_blk[idx as usize] != pb;
+                            a_shared && b_shared
+                        };
+                        if !ok {
+                            self.cnd[pa] = 0;
+                            continue;
+                        }
+                        self.pfold[pa] = true;
+                        if ext {
+                            self.pfold[p.b as usize] = true;
+                        }
+                    }
+                    self.fold[i] = true;
+                }
+            }
+        }
         if (self.fold_ops & FOLD_XADDR) != 0 {
             self.fold_addrs(b);
         }
@@ -2172,12 +2260,12 @@ extend Live {
                 let i = self.scan[q];
                 let bk = b.blocks[self.iblk[i as usize] as usize];
                 let t = b.insts[i as usize];
-                if !is_inst(t.b) || (t.aux & MEM_VOLATILE) != 0 {
+                if self.fold[i as usize] || !is_inst(t.b) || (t.aux & MEM_VOLATILE) != 0 {
                     continue;
                 }
                 let v = t.b;
                 let l = rmw_load(b, &self.pfold, t);
-                if l == VNONE || v < bk.start || self.count[v as usize] != 1 || self.count[l as usize] != 1 || l < bk.start {
+                if l == VNONE || self.fold[l as usize] || v < bk.start || self.count[v as usize] != 1 || self.count[l as usize] != 1 || l < bk.start {
                     continue;
                 }
                 if self.rmw_sym_inc {

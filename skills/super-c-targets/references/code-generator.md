@@ -84,8 +84,9 @@ function. Never emit wrong machine code.
   (`place::MEM_INLINE`; 256 bytes on arm64 for `memset` and non-overlapping `memcpy`,
   `A64_MEM_INLINE`) emit inline; overlapping copies (`memcpy.overlap`) load all chunks before
   storing (never copy overlapping enum fields chunk by chunk). On arm64, warm variable-size
-  `memset`/`memcpy` emit inline NEON fast paths up to 512 bytes (64 bytes overlap-safe for
-  `memcpy.overlap`) before falling back to libc.
+  `memset`/`memcpy` call per-object shared NEON leaf stubs in warm `S_TEXT` (`__sc_out.mset0`,
+  `__sc_out.mset`, `__sc_out.mcpy`, `__sc_out.mmov`) up to 2048 bytes (`memset`), 512 bytes
+  (`memcpy`), and 64 bytes overlap-safe (`memcpy.overlap`), tail-branching to libc above that limit.
 - **Memory values without copies:** a slot's load keeps the slot's bytes, a last-use argument
   passes its own bytes, and a parameter or result can stay in the caller's memory.
 

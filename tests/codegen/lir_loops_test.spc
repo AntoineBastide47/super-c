@@ -19991,18 +19991,22 @@ b1(v5: i64, v6: i64):
   v8 = mul.i64 v7, v4
   v9 = xor.i64 v8, v5
   v10 = add.i64 v9, v3
-  v11 = icmp.ult v5, v0
-  br v11, b2(v2, v6), b5
-b2(v12: i64, v13: i64):
-  v14 = icmp.ult v12, v1
-  br v14, b3, b4
+  v11 = sub.i64 v10, v5
+  v12 = or.i64 v11, v3
+  v13 = add.i64 v12, v8
+  v14 = xor.i64 v13, v4
+  v15 = icmp.ult v5, v0
+  br v15, b2(v2, v6), b5
+b2(v16: i64, v17: i64):
+  v18 = icmp.ult v16, v1
+  br v18, b3, b4
 b3:
-  v15 = add.i64 v13, v10
-  v16 = add.i64 v12, v3
-  jmp b2(v16, v15)
+  v19 = add.i64 v17, v14
+  v20 = add.i64 v16, v3
+  jmp b2(v20, v19)
 b4:
-  v17 = add.i64 v5, v3
-  jmp b1(v17, v13)
+  v21 = add.i64 v5, v3
+  jmp b1(v21, v17)
 b5:
   ret v6
 fn @outer_call
@@ -20075,9 +20079,9 @@ b7:
     // Loop without preheader whose body holds a tick check and checked-add latch rotates.
     let to = text_of(&a, "tick_and_ovf");
     assert(count(&to, "icmp.ne v0") == 1 && count(&to, "icmp.ult") == 1, to.as_str());
-    // Outer loop with 5-instruction header or a call in the header stays unrotated (inner loop still rotates).
+    // Outer loop with 9-instruction header or a call in the header stays unrotated (inner loop still rotates).
     let oc = text_of(&a, "outer_cap");
-    assert(count(&oc, "mul.i64") == 1 && count(&oc, "xor.i64") == 1, oc.as_str());
+    assert(count(&oc, "mul.i64") == 1 && count(&oc, "xor.i64") == 2, oc.as_str());
     let ocl = text_of(&a, "outer_call");
     assert(count(&ocl, "call.i64 @helper") == 1, ocl.as_str());
     // Three-level nested loop rotates every level cleanly.
@@ -20155,28 +20159,32 @@ b1(v4: i64, v5: i64):
   v7 = mul.i64 v6, v3
   v8 = xor.i64 v7, v4
   v9 = add.i64 v8, v2
-  v10 = icmp.ult v4, v0
-  br v10, b2, b5
+  v10 = sub.i64 v9, v4
+  v11 = or.i64 v10, v2
+  v12 = add.i64 v11, v7
+  v13 = xor.i64 v12, v3
+  v14 = icmp.ult v4, v0
+  br v14, b2, b5
 b2:
-  v11 = and.i64 v4, v2
-  v12 = icmp.eq v11, v1
-  br v12, b3, b4
+  v15 = and.i64 v4, v2
+  v16 = icmp.eq v15, v1
+  br v16, b3, b4
 b3:
-  v13 = add.i64 v4, v2
-  jmp b1(v13, v5)
+  v17 = add.i64 v4, v2
+  jmp b1(v17, v5)
 b4:
-  v14 = add.i64 v5, v9
-  v15 = add.i64 v4, v2
-  jmp b1(v15, v14)
+  v18 = add.i64 v5, v13
+  v19 = add.i64 v4, v2
+  jmp b1(v19, v18)
 b5:
   ret v5
 )";
     let (b, a) = optimized(src, ROTATE);
     let ibo = text_of(&a, "inner_break_outer");
     assert(count(&ibo, "icmp.ult") == 2 && count(&ibo, "icmp.ne") == 2, ibo.as_str());
-    // Multi-latch loop with a 5-instruction header stays unrotated (mul/xor not duplicated).
+    // Multi-latch loop with a 9-instruction header stays unrotated (mul/xor not duplicated).
     let mlc = text_of(&a, "multi_latch_cap");
-    assert(count(&mlc, "mul.i64") == 1 && count(&mlc, "xor.i64") == 1, mlc.as_str());
+    assert(count(&mlc, "mul.i64") == 1 && count(&mlc, "xor.i64") == 2, mlc.as_str());
     for t in [(0u64, 3u64, 1u64), (3, 0, 1), (4, 4, 2), (4, 4, 99), (5, 3, 5)] {
         let args: []u64 = [t.0, t.1, t.2];
         same_as(&b, &a, "inner_break_outer", args);

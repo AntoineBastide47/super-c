@@ -49,8 +49,8 @@ const ZERO_QUADS: u32 = 8;
 const V0: u8 = 32; // register number of v0: x registers are 0..31
 
 // Constant-size `O_MEMSET` and non-overlapping `O_MEMCPY` inline up to A64_MEM_INLINE bytes through
-// scratch registers alone (overlapping copies stay at `MEM_INLINE`). Variable-size ops emit an inline
-// NEON fast path up to MEM_FAST_* bytes and fall back to libc above that threshold.
+// scratch registers alone (overlapping copies stay at `MEM_INLINE`). Variable-size ops call per-object
+// shared NEON leaf stubs (`__sc_out.m*`) up to MEM_FAST_* bytes that tail-branch to libc above that limit.
 const A64_MEM_INLINE: u64 = 256;
 const MEM_FAST_SET: u32 = 2048;
 const MEM_FAST_CPY: u32 = 512;
@@ -66,61 +66,6 @@ const fn a64_inline_mem(b: &Body, t: Inst) bool {
         return n <= A64_MEM_INLINE;
     }
     return n <= 16 && (n & n - 1) == 0;
-}
-
-// Guaranteed power-of-two byte multiple (1, 2, 4, 8, or 16) of integer value `v`.
-const fn len_mult(b: &Body, v0: Value, ptr: u32) u32 {
-    let mut v = v0;
-    for _ in 0..4 {
-        if (v & (VPARAM | VFLAG)) != 0 || v == VNONE {
-            return 1;
-        }
-        let t = b.insts[v as usize];
-        if t.op == O_ZEXT {
-            v = t.a;
-            continue;
-        }
-        if t.op == O_SHL {
-            let mut s: u64 = 0;
-            if lv::const_of(b, t.b, &mut s) && s >= 1 && s < type_bits(t.ty, ptr) as u64 {
-                return if s >= 4 {
-                    16
-                } else {
-                    1u32 << s as u32
-                };
-            }
-        }
-        if t.op == O_MUL {
-            let mut k: u64 = 0;
-            if (lv::const_of(b, t.b, &mut k) || lv::const_of(b, t.a, &mut k)) && k != 0 {
-                let p = k & k.wrapping_neg();
-                return if p >= 16 {
-                    16
-                } else {
-                    p as u32
-                };
-            }
-        }
-        if t.op == O_AND {
-            let mut k: u64 = 0;
-            if lv::const_of(b, t.b, &mut k) || lv::const_of(b, t.a, &mut k) {
-                if (k & 15) == 0 {
-                    return 16;
-                }
-                if (k & 7) == 0 {
-                    return 8;
-                }
-                if (k & 3) == 0 {
-                    return 4;
-                }
-                if (k & 1) == 0 {
-                    return 2;
-                }
-            }
-        }
-        return 1;
-    }
-    return 1;
 }
 
 // The register number of part `pa`.
@@ -793,6 +738,7 @@ const fn overwrites_without_reading(w: u32, r: u32) bool {
 const PF_TARGET: u8 = 1;
 const PF_PIN: u8 = 2;
 const PF_FIXUP: u8 = 4;
+const PF_NORET: u8 = 32;
 
 /// The arm64 generator of one object.
 // Registers that any standard AAPCS64 call may clobber: x0..x17, x30, v0..v7, v8..v15 (upper 64 bits), v16..v31.
@@ -1101,6 +1047,8 @@ pub(package) struct Gen {
     // Release-only flat-array MIR scratch and per-object cross-function machine outliner.
     mir_buf: mir::MirBuf,
     outliner: mir::Outliner,
+    // Per-object shared NEON fast-path leaf stubs (`sym + 1`, 0 = unset): mset0, mset, mcpy, mmov.
+    mem_stubs: [u32; 4],
     // A conditional branch to a block is an inverted one over a `B`: the function is past the 1 MiB a
     // conditional branch reaches (`func`).
     far: bool,
@@ -4939,7 +4887,7 @@ extend Gen {
                 self.emit_cmp(a::cmp_imm(false, r, 0));
                 return icond(c);
             }
-            if bits == 8 && zero_one(self.cr.b(), t.a, ZO_DEPTH) {
+            if bits == 8 && self.is_bool_val(t.a, ZO_DEPTH) {
                 self.emit_cmp(a::logic_imm(false, 3, a::ZR, r, a::logical_imm(1, false)));
                 return icond(c);
             }
@@ -5520,9 +5468,7 @@ extend Gen {
                 };
                 self.emit(a::logic_imm(sf, opc, rd, ra, li));
                 // A mask within the width clears the bits above it; an `or` or `xor` of one keeps them clear.
-                if small && (k & 0xFFFFFFFF) >> bits as u64 == 0 && (op == O_AND || self.cr.va[self.cr.vx(t.a) as usize].clean && !self.cr.narrow(
-                    t.a,
-                )) {
+                if small && (k & 0xFFFFFFFF) >> bits as u64 == 0 && (op == O_AND || self.val_clean(t.a, ra, bits)) {
                     self.cr.va.index_mut(i as usize).clean = true;
                 }
                 return true;
@@ -6976,253 +6922,202 @@ extend Gen {
         }
         if !known && !self.cold_fn && !self.cr.rare(i) {
             self.rt_args(vs);
-            let mult = len_mult(self.cr.b(), t.c, self.cr.ptr);
-            if t.op == O_MEMSET {
-                self.mem_fast_set(t, mult, name);
+            let kind: usize = if t.op == O_MEMSET {
+                let mut k: u64 = 0;
+                ast::pick(self.cr.const_of(t.b, &mut k) && (k & 0xFF) == 0, 0usize, 1)
             } else {
-                self.mem_fast_copy(overlap, mult, name);
-            }
+                ast::pick(overlap, 3usize, 2)
+            };
+            self.mem_fast_call(kind, name);
             self.reset_track();
             return true;
         }
         return self.rt_call(i, name, vs, T_NONE);
     }
 
-    // Inline small/medium NEON fast path for variable-size `O_MEMSET` (0..MEM_FAST_SET bytes), falling
-    // back to libc `memset` above MEM_FAST_SET. Expects `(x0=dst, x1=byte, x2=len)` from `rt_args`.
-    fn mem_fast_set(self: &mut Self, t: Inst, mult: u32, name: str) {
-        let mut done = StaticVector::<u32, 8>::new();
-        done.push(self.code.len() as u32);
-        self.emit(a::cbz(true, false, 2, 0));
-        self.emit(a::cmp_imm(true, 2, MEM_FAST_SET));
-        let b_slow = self.code.len() as u32;
-        self.emit(a::bcond(a::HI, 0));
-        let mut k: u64 = 0;
-        if self.cr.const_of(t.b, &mut k) && (k & 0xFF) == 0 {
-            // MOVI V31.2D, #0.
-            self.emit(0x6F00E41F);
-        } else {
-            // DUP V31.16B, W1.
-            self.emit(0x4E010C00 | 1u32 << 5 | 31);
-        }
-        // x17 = end = x0 + x2
-        self.emit(a::addsub_reg(true, 0, false, a::IP1, 0, 2, 0, 0));
-        let mut b_lt16 = NONE;
-        if mult < 16 {
-            self.emit(a::cmp_imm(true, 2, 16));
-            b_lt16 = self.code.len() as u32;
-            self.emit(a::bcond(a::LO, 0));
-        }
-        // 16..32 bytes: two overlapping 16-byte stores.
-        self.emit(a::cmp_imm(true, 2, 32));
-        let b_gt32 = self.code.len() as u32;
-        self.emit(a::bcond(a::HI, 0));
-        self.emit(a::ldst_uimm(a::M_VQ, false, 31, 0, 0));
-        self.emit(a::ldst_unscaled(a::M_VQ, false, 31, a::IP1, -16));
-        done.push(self.code.len() as u32);
-        self.emit(a::b(0));
-        // 33..64 bytes: two overlapping 32-byte pair stores.
-        self.here(b_gt32);
-        self.emit(a::cmp_imm(true, 2, 64));
-        let b_gt64 = self.code.len() as u32;
-        self.emit(a::bcond(a::HI, 0));
-        self.emit(a::ldstp(a::M_VQ, false, 2, 31, 31, 0, 0));
-        self.emit(a::ldstp(a::M_VQ, false, 2, 31, 31, a::IP1, -32));
-        done.push(self.code.len() as u32);
-        self.emit(a::b(0));
-        // 65..MEM_FAST_SET bytes: 64-byte unrolled NEON pair loop + trailing overlapping 64 bytes.
-        self.here(b_gt64);
-        self.emit(a::sub_imm(true, a::IP1, a::IP1, 64));
-        let loop_at = self.code.len() as u32;
-        self.emit(a::ldstp(a::M_VQ, false, 2, 31, 31, 0, 32));
-        self.emit(a::ldstp(a::M_VQ, false, 1, 31, 31, 0, 64));
-        self.emit(a::addsub_reg(true, 1, true, a::ZR, 0, a::IP1, 0, 0));
-        self.emit(a::bcond(a::LO, ((loop_at as i64 - self.code.len() as i64) * 4) as i32));
-        self.emit(a::ldstp(a::M_VQ, false, 2, 31, 31, a::IP1, 0));
-        self.emit(a::ldstp(a::M_VQ, false, 2, 31, 31, a::IP1, 32));
-        done.push(self.code.len() as u32);
-        self.emit(a::b(0));
-        // 1..15 bytes (only sizes reachable for `mult`).
-        if mult < 16 {
-            self.here(b_lt16);
-            if mult == 8 {
-                self.emit(a::ldst_uimm(a::M_VD, false, 31, 0, 0));
-                done.push(self.code.len() as u32);
-                self.emit(a::b(0));
+    // Call a per-object shared NEON fast-path leaf stub (`__sc_out.mset0` / `mset` / `mcpy` / `mmov`)
+    // for variable-size `O_MEMSET` / `O_MEMCPY`, emitting the stub once in warm `S_TEXT`.
+    // Expects `(x0=dst, x1=byte/src, x2=len)` from `rt_args`; tail-branches to libc above `MEM_FAST_*`.
+    fn mem_fast_call(self: &mut Self, kind: usize, name: str) {
+        let mut sym = self.mem_stubs[kind];
+        if sym == 0 {
+            let mut ws = Vector::<u32>::new();
+            let b_zero = ws.len() as u32;
+            ws.push(a::cbz(true, false, 2, 0));
+            let lim = if kind <= 1 {
+                MEM_FAST_SET
             } else {
-                let b_lt8 = self.code.len() as u32;
-                self.emit(a::tbz(false, 2, 3, 0));
-                self.emit(a::ldst_uimm(a::M_VD, false, 31, 0, 0));
-                self.emit(a::ldst_unscaled(a::M_VD, false, 31, a::IP1, -8));
-                done.push(self.code.len() as u32);
-                self.emit(a::b(0));
-                self.here(b_lt8);
-                if mult == 4 {
-                    self.emit(a::ldst_uimm(a::M_VS, false, 31, 0, 0));
-                    done.push(self.code.len() as u32);
-                    self.emit(a::b(0));
+                ast::pick(kind == 3, MEM_FAST_MOVE, MEM_FAST_CPY)
+            };
+            ws.push(a::cmp_imm(true, 2, lim));
+            let b_slow = ws.len() as u32;
+            ws.push(a::bcond(a::HI, 0));
+            if kind <= 1 {
+                if kind == 0 {
+                    // MOVI V31.2D, #0.
+                    ws.push(0x6F00E41F);
                 } else {
-                    let b_lt4 = self.code.len() as u32;
-                    self.emit(a::tbz(false, 2, 2, 0));
-                    self.emit(a::ldst_uimm(a::M_VS, false, 31, 0, 0));
-                    self.emit(a::ldst_unscaled(a::M_VS, false, 31, a::IP1, -4));
-                    done.push(self.code.len() as u32);
-                    self.emit(a::b(0));
-                    self.here(b_lt4);
-                    if mult == 2 {
-                        self.emit(a::ldst_uimm(a::M_VH, false, 31, 0, 0));
-                        done.push(self.code.len() as u32);
-                        self.emit(a::b(0));
-                    } else {
-                        let b_lt2 = self.code.len() as u32;
-                        self.emit(a::tbz(false, 2, 1, 0));
-                        self.emit(a::ldst_uimm(a::M_VH, false, 31, 0, 0));
-                        self.emit(a::ldst_unscaled(a::M_VH, false, 31, a::IP1, -2));
-                        done.push(self.code.len() as u32);
-                        self.emit(a::b(0));
-                        self.here(b_lt2);
-                        self.emit(a::ldst_uimm(a::M_VB, false, 31, 0, 0));
-                        done.push(self.code.len() as u32);
-                        self.emit(a::b(0));
-                    }
+                    // DUP V31.16B, W1.
+                    ws.push(0x4E010C00 | 1u32 << 5 | 31);
                 }
-            }
-        }
-        self.here(b_slow);
-        let os = self.cr.obj().sym(name);
-        self.reloc(a::R_BRANCH26, os, 0);
-        self.emit(a::bl(0));
-        for q in 0..done.len() {
-            self.here(done[q]);
-        }
-    }
-
-    // Inline small/medium NEON fast path for variable-size `O_MEMCPY` (0..MEM_FAST_CPY non-overlapping,
-    // 0..MEM_FAST_MOVE overlap-safe by loading all bytes before storing any), falling back to libc above.
-    // Expects `(x0=dst, x1=src, x2=len)` from `rt_args`.
-    fn mem_fast_copy(self: &mut Self, overlap: bool, mult: u32, name: str) {
-        let mut done = StaticVector::<u32, 8>::new();
-        let lim = ast::pick(overlap, MEM_FAST_MOVE, MEM_FAST_CPY);
-        done.push(self.code.len() as u32);
-        self.emit(a::cbz(true, false, 2, 0));
-        self.emit(a::cmp_imm(true, 2, lim));
-        let b_slow = self.code.len() as u32;
-        self.emit(a::bcond(a::HI, 0));
-        // x16 = dst_end, x17 = src_end
-        self.emit(a::addsub_reg(true, 0, false, a::IP0, 0, 2, 0, 0));
-        self.emit(a::addsub_reg(true, 0, false, a::IP1, 1, 2, 0, 0));
-        let mut b_lt16 = NONE;
-        if mult < 16 {
-            self.emit(a::cmp_imm(true, 2, 16));
-            b_lt16 = self.code.len() as u32;
-            self.emit(a::bcond(a::LO, 0));
-        }
-        // 16..32 bytes: load both halves before storing either (overlap-safe).
-        self.emit(a::cmp_imm(true, 2, 32));
-        let b_gt32 = self.code.len() as u32;
-        self.emit(a::bcond(a::HI, 0));
-        self.emit(a::ldst_uimm(a::M_VQ, true, 30, 1, 0));
-        self.emit(a::ldst_unscaled(a::M_VQ, true, 31, a::IP1, -16));
-        self.emit(a::ldst_uimm(a::M_VQ, false, 30, 0, 0));
-        self.emit(a::ldst_unscaled(a::M_VQ, false, 31, a::IP0, -16));
-        done.push(self.code.len() as u32);
-        self.emit(a::b(0));
-        // 33..64 bytes: load all 4 Q regs before storing any (overlap-safe).
-        self.here(b_gt32);
-        let mut b_gt64 = NONE;
-        if !overlap {
-            self.emit(a::cmp_imm(true, 2, 64));
-            b_gt64 = self.code.len() as u32;
-            self.emit(a::bcond(a::HI, 0));
-        }
-        self.emit(a::ldstp(a::M_VQ, true, 2, 28, 29, 1, 0));
-        self.emit(a::ldstp(a::M_VQ, true, 2, 30, 31, a::IP1, -32));
-        self.emit(a::ldstp(a::M_VQ, false, 2, 28, 29, 0, 0));
-        self.emit(a::ldstp(a::M_VQ, false, 2, 30, 31, a::IP0, -32));
-        done.push(self.code.len() as u32);
-        self.emit(a::b(0));
-        // 65..MEM_FAST_CPY bytes (non-overlapping): 64-byte unrolled NEON pair loop + trailing 64 bytes.
-        if !overlap {
-            self.here(b_gt64);
-            self.emit(a::sub_imm(true, a::IP0, a::IP0, 64));
-            self.emit(a::sub_imm(true, a::IP1, a::IP1, 64));
-            let loop_at = self.code.len() as u32;
-            self.emit(a::ldstp(a::M_VQ, true, 2, 30, 31, 1, 32));
-            self.emit(a::ldstp(a::M_VQ, true, 1, 28, 29, 1, 64));
-            self.emit(a::ldstp(a::M_VQ, false, 2, 30, 31, 0, 32));
-            self.emit(a::ldstp(a::M_VQ, false, 1, 28, 29, 0, 64));
-            self.emit(a::addsub_reg(true, 1, true, a::ZR, 0, a::IP0, 0, 0));
-            self.emit(a::bcond(a::LO, ((loop_at as i64 - self.code.len() as i64) * 4) as i32));
-            self.emit(a::ldstp(a::M_VQ, true, 2, 28, 29, a::IP1, 0));
-            self.emit(a::ldstp(a::M_VQ, true, 2, 30, 31, a::IP1, 32));
-            self.emit(a::ldstp(a::M_VQ, false, 2, 28, 29, a::IP0, 0));
-            self.emit(a::ldstp(a::M_VQ, false, 2, 30, 31, a::IP0, 32));
-            done.push(self.code.len() as u32);
-            self.emit(a::b(0));
-        }
-        // 1..15 bytes (overlap-safe; only sizes reachable for `mult`).
-        if mult < 16 {
-            self.here(b_lt16);
-            if mult == 8 {
-                self.emit(a::ldst_uimm(a::M_VD, true, 30, 1, 0));
-                self.emit(a::ldst_uimm(a::M_VD, false, 30, 0, 0));
-                done.push(self.code.len() as u32);
-                self.emit(a::b(0));
+                // x17 = end = x0 + x2
+                ws.push(a::addsub_reg(true, 0, false, a::IP1, 0, 2, 0, 0));
+                ws.push(a::cmp_imm(true, 2, 16));
+                let b_lt16 = ws.len() as u32;
+                ws.push(a::bcond(a::LO, 0));
+                // 16..32 bytes: two overlapping 16-byte stores.
+                ws.push(a::cmp_imm(true, 2, 32));
+                let b_gt32 = ws.len() as u32;
+                ws.push(a::bcond(a::HI, 0));
+                ws.push(a::ldst_uimm(a::M_VQ, false, 31, 0, 0));
+                ws.push(a::ldst_unscaled(a::M_VQ, false, 31, a::IP1, -16));
+                ws.push(a::RET);
+                // 33..64 bytes: two overlapping 32-byte pair stores.
+                ws[b_gt32 as usize] = a::repatch(ws[b_gt32 as usize], ((ws.len() as u32 - b_gt32) * 4) as i32);
+                ws.push(a::cmp_imm(true, 2, 64));
+                let b_gt64 = ws.len() as u32;
+                ws.push(a::bcond(a::HI, 0));
+                ws.push(a::ldstp(a::M_VQ, false, 2, 31, 31, 0, 0));
+                ws.push(a::ldstp(a::M_VQ, false, 2, 31, 31, a::IP1, -32));
+                ws.push(a::RET);
+                // 65..MEM_FAST_SET bytes: 64-byte unrolled NEON pair loop + trailing overlapping 64 bytes.
+                ws[b_gt64 as usize] = a::repatch(ws[b_gt64 as usize], ((ws.len() as u32 - b_gt64) * 4) as i32);
+                ws.push(a::sub_imm(true, a::IP1, a::IP1, 64));
+                let loop_at = ws.len() as u32;
+                ws.push(a::ldstp(a::M_VQ, false, 2, 31, 31, 0, 32));
+                ws.push(a::ldstp(a::M_VQ, false, 1, 31, 31, 0, 64));
+                ws.push(a::addsub_reg(true, 1, true, a::ZR, 0, a::IP1, 0, 0));
+                ws.push(a::bcond(a::LO, ((loop_at as i64 - ws.len() as i64) * 4) as i32));
+                ws.push(a::ldstp(a::M_VQ, false, 2, 31, 31, a::IP1, 0));
+                ws.push(a::ldstp(a::M_VQ, false, 2, 31, 31, a::IP1, 32));
+                ws.push(a::RET);
+                // 1..15 bytes.
+                ws[b_lt16 as usize] = a::repatch(ws[b_lt16 as usize], ((ws.len() as u32 - b_lt16) * 4) as i32);
+                let b_lt8 = ws.len() as u32;
+                ws.push(a::tbz(false, 2, 3, 0));
+                ws.push(a::ldst_uimm(a::M_VD, false, 31, 0, 0));
+                ws.push(a::ldst_unscaled(a::M_VD, false, 31, a::IP1, -8));
+                ws.push(a::RET);
+                ws[b_lt8 as usize] = a::repatch(ws[b_lt8 as usize], ((ws.len() as u32 - b_lt8) * 4) as i32);
+                let b_lt4 = ws.len() as u32;
+                ws.push(a::tbz(false, 2, 2, 0));
+                ws.push(a::ldst_uimm(a::M_VS, false, 31, 0, 0));
+                ws.push(a::ldst_unscaled(a::M_VS, false, 31, a::IP1, -4));
+                ws.push(a::RET);
+                ws[b_lt4 as usize] = a::repatch(ws[b_lt4 as usize], ((ws.len() as u32 - b_lt4) * 4) as i32);
+                let b_lt2 = ws.len() as u32;
+                ws.push(a::tbz(false, 2, 1, 0));
+                ws.push(a::ldst_uimm(a::M_VH, false, 31, 0, 0));
+                ws.push(a::ldst_unscaled(a::M_VH, false, 31, a::IP1, -2));
+                ws.push(a::RET);
+                ws[b_lt2 as usize] = a::repatch(ws[b_lt2 as usize], ((ws.len() as u32 - b_lt2) * 4) as i32);
+                ws.push(a::ldst_uimm(a::M_VB, false, 31, 0, 0));
             } else {
-                let b_lt8 = self.code.len() as u32;
-                self.emit(a::tbz(false, 2, 3, 0));
-                self.emit(a::ldst_uimm(a::M_VD, true, 30, 1, 0));
-                self.emit(a::ldst_unscaled(a::M_VD, true, 31, a::IP1, -8));
-                self.emit(a::ldst_uimm(a::M_VD, false, 30, 0, 0));
-                self.emit(a::ldst_unscaled(a::M_VD, false, 31, a::IP0, -8));
-                done.push(self.code.len() as u32);
-                self.emit(a::b(0));
-                self.here(b_lt8);
-                if mult == 4 {
-                    self.emit(a::ldst_uimm(a::M_VS, true, 30, 1, 0));
-                    self.emit(a::ldst_uimm(a::M_VS, false, 30, 0, 0));
-                    done.push(self.code.len() as u32);
-                    self.emit(a::b(0));
-                } else {
-                    let b_lt4 = self.code.len() as u32;
-                    self.emit(a::tbz(false, 2, 2, 0));
-                    self.emit(a::ldst_uimm(a::M_VS, true, 30, 1, 0));
-                    self.emit(a::ldst_unscaled(a::M_VS, true, 31, a::IP1, -4));
-                    self.emit(a::ldst_uimm(a::M_VS, false, 30, 0, 0));
-                    self.emit(a::ldst_unscaled(a::M_VS, false, 31, a::IP0, -4));
-                    done.push(self.code.len() as u32);
-                    self.emit(a::b(0));
-                    self.here(b_lt4);
-                    if mult == 2 {
-                        self.emit(a::ldst_uimm(a::M_VH, true, 30, 1, 0));
-                        self.emit(a::ldst_uimm(a::M_VH, false, 30, 0, 0));
-                        done.push(self.code.len() as u32);
-                        self.emit(a::b(0));
-                    } else {
-                        let b_lt2 = self.code.len() as u32;
-                        self.emit(a::tbz(false, 2, 1, 0));
-                        self.emit(a::ldst_uimm(a::M_VH, true, 30, 1, 0));
-                        self.emit(a::ldst_unscaled(a::M_VH, true, 31, a::IP1, -2));
-                        self.emit(a::ldst_uimm(a::M_VH, false, 30, 0, 0));
-                        self.emit(a::ldst_unscaled(a::M_VH, false, 31, a::IP0, -2));
-                        done.push(self.code.len() as u32);
-                        self.emit(a::b(0));
-                        self.here(b_lt2);
-                        self.emit(a::ldst_uimm(a::M_VB, true, 30, 1, 0));
-                        self.emit(a::ldst_uimm(a::M_VB, false, 30, 0, 0));
-                        done.push(self.code.len() as u32);
-                        self.emit(a::b(0));
-                    }
+                let overlap = kind == 3;
+                // x16 = dst_end, x17 = src_end
+                ws.push(a::addsub_reg(true, 0, false, a::IP0, 0, 2, 0, 0));
+                ws.push(a::addsub_reg(true, 0, false, a::IP1, 1, 2, 0, 0));
+                ws.push(a::cmp_imm(true, 2, 16));
+                let b_lt16 = ws.len() as u32;
+                ws.push(a::bcond(a::LO, 0));
+                // 16..32 bytes: load both halves before storing either (overlap-safe).
+                ws.push(a::cmp_imm(true, 2, 32));
+                let b_gt32 = ws.len() as u32;
+                ws.push(a::bcond(a::HI, 0));
+                ws.push(a::ldst_uimm(a::M_VQ, true, 30, 1, 0));
+                ws.push(a::ldst_unscaled(a::M_VQ, true, 31, a::IP1, -16));
+                ws.push(a::ldst_uimm(a::M_VQ, false, 30, 0, 0));
+                ws.push(a::ldst_unscaled(a::M_VQ, false, 31, a::IP0, -16));
+                ws.push(a::RET);
+                // 33..64 bytes: load all 4 Q regs before storing any (overlap-safe).
+                ws[b_gt32 as usize] = a::repatch(ws[b_gt32 as usize], ((ws.len() as u32 - b_gt32) * 4) as i32);
+                let mut b_gt64 = NONE;
+                if !overlap {
+                    ws.push(a::cmp_imm(true, 2, 64));
+                    b_gt64 = ws.len() as u32;
+                    ws.push(a::bcond(a::HI, 0));
                 }
+                ws.push(a::ldstp(a::M_VQ, true, 2, 28, 29, 1, 0));
+                ws.push(a::ldstp(a::M_VQ, true, 2, 30, 31, a::IP1, -32));
+                ws.push(a::ldstp(a::M_VQ, false, 2, 28, 29, 0, 0));
+                ws.push(a::ldstp(a::M_VQ, false, 2, 30, 31, a::IP0, -32));
+                ws.push(a::RET);
+                // 65..MEM_FAST_CPY bytes (non-overlapping): 64-byte unrolled NEON pair loop + trailing 64 bytes.
+                if !overlap {
+                    ws[b_gt64 as usize] = a::repatch(ws[b_gt64 as usize], ((ws.len() as u32 - b_gt64) * 4) as i32);
+                    ws.push(a::sub_imm(true, a::IP0, a::IP0, 64));
+                    ws.push(a::sub_imm(true, a::IP1, a::IP1, 64));
+                    let loop_at = ws.len() as u32;
+                    ws.push(a::ldstp(a::M_VQ, true, 2, 30, 31, 1, 32));
+                    ws.push(a::ldstp(a::M_VQ, true, 1, 28, 29, 1, 64));
+                    ws.push(a::ldstp(a::M_VQ, false, 2, 30, 31, 0, 32));
+                    ws.push(a::ldstp(a::M_VQ, false, 1, 28, 29, 0, 64));
+                    ws.push(a::addsub_reg(true, 1, true, a::ZR, 0, a::IP0, 0, 0));
+                    ws.push(a::bcond(a::LO, ((loop_at as i64 - ws.len() as i64) * 4) as i32));
+                    ws.push(a::ldstp(a::M_VQ, true, 2, 28, 29, a::IP1, 0));
+                    ws.push(a::ldstp(a::M_VQ, true, 2, 30, 31, a::IP1, 32));
+                    ws.push(a::ldstp(a::M_VQ, false, 2, 28, 29, a::IP0, 0));
+                    ws.push(a::ldstp(a::M_VQ, false, 2, 30, 31, a::IP0, 32));
+                    ws.push(a::RET);
+                }
+                // 1..15 bytes (overlap-safe).
+                ws[b_lt16 as usize] = a::repatch(ws[b_lt16 as usize], ((ws.len() as u32 - b_lt16) * 4) as i32);
+                let b_lt8 = ws.len() as u32;
+                ws.push(a::tbz(false, 2, 3, 0));
+                ws.push(a::ldst_uimm(a::M_VD, true, 30, 1, 0));
+                ws.push(a::ldst_unscaled(a::M_VD, true, 31, a::IP1, -8));
+                ws.push(a::ldst_uimm(a::M_VD, false, 30, 0, 0));
+                ws.push(a::ldst_unscaled(a::M_VD, false, 31, a::IP0, -8));
+                ws.push(a::RET);
+                ws[b_lt8 as usize] = a::repatch(ws[b_lt8 as usize], ((ws.len() as u32 - b_lt8) * 4) as i32);
+                let b_lt4 = ws.len() as u32;
+                ws.push(a::tbz(false, 2, 2, 0));
+                ws.push(a::ldst_uimm(a::M_VS, true, 30, 1, 0));
+                ws.push(a::ldst_unscaled(a::M_VS, true, 31, a::IP1, -4));
+                ws.push(a::ldst_uimm(a::M_VS, false, 30, 0, 0));
+                ws.push(a::ldst_unscaled(a::M_VS, false, 31, a::IP0, -4));
+                ws.push(a::RET);
+                ws[b_lt4 as usize] = a::repatch(ws[b_lt4 as usize], ((ws.len() as u32 - b_lt4) * 4) as i32);
+                let b_lt2 = ws.len() as u32;
+                ws.push(a::tbz(false, 2, 1, 0));
+                ws.push(a::ldst_uimm(a::M_VH, true, 30, 1, 0));
+                ws.push(a::ldst_unscaled(a::M_VH, true, 31, a::IP1, -2));
+                ws.push(a::ldst_uimm(a::M_VH, false, 30, 0, 0));
+                ws.push(a::ldst_unscaled(a::M_VH, false, 31, a::IP0, -2));
+                ws.push(a::RET);
+                ws[b_lt2 as usize] = a::repatch(ws[b_lt2 as usize], ((ws.len() as u32 - b_lt2) * 4) as i32);
+                ws.push(a::ldst_uimm(a::M_VB, true, 30, 1, 0));
+                ws.push(a::ldst_uimm(a::M_VB, false, 30, 0, 0));
             }
+            ws[b_zero as usize] = a::repatch(ws[b_zero as usize], ((ws.len() as u32 - b_zero) * 4) as i32);
+            ws.push(a::RET);
+            let slow_at = ws.len() as u32;
+            ws[b_slow as usize] = a::repatch(ws[b_slow as usize], ((slow_at - b_slow) * 4) as i32);
+            ws.push(a::b(0));
+            let sname = switch kind {
+                0 => "__sc_out.mset0",
+                1 => "__sc_out.mset",
+                2 => "__sc_out.mcpy",
+                _ => "__sc_out.mmov",
+            };
+            let o_e = self.cr.obj();
+            let esym = o_e.sym(sname);
+            let ext = o_e.sym(name);
+            let sz = (ws.len() * 4) as u32;
+            let at = o_e.define(esym, ob::S_TEXT, 4, sz, ob::SF_FUNC);
+            o_e.put_words(ob::S_TEXT, &ws);
+            o_e.reloc(ob::S_TEXT, a::R_BRANCH26, at as u32 + slow_at * 4, ext, 0);
+            if self.elf {
+                let empty = Vector::<u32>::new();
+                leaf_rules(o_e, esym, sz, &empty, &empty, 0, 0);
+            } else {
+                o_e.frames.push(ob::OFrame { sym: esym, size: sz, cfi_at: 0, cfi_len: 0, compact: 0x02000000, off: 0 });
+            }
+            sym = esym + 1;
+            self.mem_stubs[kind] = sym;
         }
-        self.here(b_slow);
-        let os = self.cr.obj().sym(name);
-        self.reloc(a::R_BRANCH26, os, 0);
+        self.reloc(a::R_BRANCH26, sym - 1, 0);
         self.emit(a::bl(0));
-        for q in 0..done.len() {
-            self.here(done[q]);
-        }
     }
 
     // The `y` of 32- or 64-bit select `t` that is `max(y, 0)` on a folded signed comparison of a value `x`
@@ -7392,6 +7287,41 @@ extend Gen {
         return true;
     }
 
+    // Whether `v` is provably 0 or 1, extending `zero_one` with block-param bools (`lv.bool_p`).
+    const fn is_bool_val(self: &Self, v: Value, depth: u32) bool {
+        let b = self.cr.b();
+        if zero_one(b, v, depth) {
+            return true;
+        }
+        if v == VNONE {
+            return false;
+        }
+        if (v & VPARAM) != 0 {
+            let p = (v & ~VPARAM) as usize;
+            return p < self.cr.lv.bool_p.len() && self.cr.lv.bool_p[p];
+        }
+        if depth == 0 || (v & VFLAG) != 0 {
+            return false;
+        }
+        let t = b.insts[v as usize];
+        if !is_int(t.ty) {
+            return false;
+        }
+        if t.op == O_AND {
+            return self.is_bool_val(t.a, depth - 1) || self.is_bool_val(t.b, depth - 1);
+        }
+        if t.op == O_OR || t.op == O_XOR {
+            return self.is_bool_val(t.a, depth - 1) && (self.is_bool_val(t.b, depth - 1) || t.op == O_XOR && int_bits(
+                b,
+                t.b,
+            ) == Option::<u64>::Some(1));
+        }
+        if t.op == O_SELECT {
+            return self.is_bool_val(t.b, depth - 1) && self.is_bool_val(t.c, depth - 1);
+        }
+        return (t.op == O_ZEXT || t.op == O_TRUNC) && self.is_bool_val(t.a, depth - 1);
+    }
+
     // If `v` is `O_XOR(x, 1)` where `x` is a 0/1 bool, return `x`; else `VNONE`.
     const fn not_bool_src(self: &Self, v: Value) Value {
         if (v & (VPARAM | VFLAG)) != 0 || v == VNONE {
@@ -7409,7 +7339,7 @@ extend Gen {
         } else {
             return VNONE;
         };
-        if zero_one(self.cr.b(), x, ZO_DEPTH) || (x & VPARAM) != 0 && self.cr.lv.bool_p[(x & ~VPARAM) as usize] {
+        if self.is_bool_val(x, ZO_DEPTH) {
             return x;
         }
         return VNONE;
@@ -7460,7 +7390,8 @@ extend Gen {
                     a::NE
                 }
             } else {
-                self.emit(a::logic_imm(false, 3, a::ZR, rc, a::logical_imm(0xFF, false)));
+                let mask: u64 = ast::pick(self.is_bool_val(t.a, ZO_DEPTH), 1u64, 0xFFu64);
+                self.emit(a::logic_imm(false, 3, a::ZR, rc, a::logical_imm(mask, false)));
                 self.tested(cx, a::NE);
                 a::NE
             }
@@ -7548,6 +7479,13 @@ extend Gen {
         let mut kc: u64 = 0;
         let cb = self.cr.const_of(t.b, &mut kb);
         let cc2 = self.cr.const_of(t.c, &mut kc);
+        // `select(cc, 1, 0)` / `select(cc, 0, 1)` -> single `cset rd, cc` / `inv(cc)`.
+        if cb && cc2 && ((kb & m) == 1 && (kc & m) == 0 || (kb & m) == 0 && (kc & m) == 1) {
+            let rd = self.def_step(i) as u32;
+            self.emit(a::cset(sf, rd, ast::pick((kb & m) == 1, cc, a::invert(cc))));
+            self.cr.va.index_mut(i as usize).clean = true;
+            return true;
+        }
         // The other side may be a constant too, but 0, which `csel` with the zero register or `cset` takes.
         let ob = cb && !(cc2 && (kc & m) == 0) && ((kb & m) == 1 || (kb & m) == m);
         let oc = cc2 && !(cb && (kb & m) == 0) && ((kc & m) == 1 || (kc & m) == m);
@@ -7563,7 +7501,7 @@ extend Gen {
         let rd = self.def_step(i) as u32;
         // `csinc rd, x, zr` gives 1 where the condition fails, `csinv rd, x, zr` all ones.
         self.emit(a::csel(sf, (k != 1) as u32, (k == 1) as u32, rd, rx, a::ZR, cond));
-        if bits == 32 {
+        if bits == 32 || bits < 32 && k == 1 && self.val_clean(x, rx, bits) {
             self.cr.va.index_mut(i as usize).clean = true;
         }
         return true;
@@ -8413,8 +8351,8 @@ extend Gen {
         ) {
             return gc::BTest { kind: T_CBNZ, cc: 0, reg: r };
         }
-        // A value that is 0 or 1 (a call's `bool` result or a bool block parameter): its low bit, whatever the register holds above.
-        if zero_one(self.cr.b(), v, ZO_DEPTH) || (v & VPARAM) != 0 && self.cr.lv.bool_p[(v & ~VPARAM) as usize] {
+        // A value that is 0 or 1 (a call's `bool` result, bool block parameter, or bool op): its low bit, whatever the register holds above.
+        if self.is_bool_val(v, ZO_DEPTH) {
             return gc::BTest { kind: T_TBNZ, cc: 0, reg: r };
         }
         self.emit(a::logic_imm(false, 3, a::ZR, r, a::logical_imm(0xFF, false)));
@@ -9396,19 +9334,44 @@ extend Gen {
         fill(&mut self.mir_buf.fix_tgt, n, NONE);
         self.p_ibr.truncate(0);
         self.p_iadr.truncate(0);
-        for k in 0..self.cr.blk_at.len() {
-            let at = self.cr.blk_at[k];
-            if at != NONE && at as usize < n {
-                self.p_flags[at as usize] |= PF_TARGET;
-            }
+        if n != 0 {
+            self.p_flags[0] |= PF_TARGET;
         }
         if self.cr.fat != NONE && self.cr.fat as usize < n {
             self.p_flags[self.cr.fat as usize] |= PF_TARGET;
         }
         for q in 0..self.cr.rels.len() {
-            let at = self.cr.rels[q].at as usize;
+            let r = self.cr.rels[q];
+            let at = r.at as usize;
             if at < n {
                 self.p_flags[at] |= PF_PIN;
+                if r.kind == a::R_BRANCH26 && self.cr.obj().name_of(r.sym).starts_with("__sc_pk.") {
+                    self.p_flags[at] |= PF_NORET;
+                }
+            }
+        }
+        for q in 0..self.noret_rels.len() {
+            let rq = self.noret_rels[q] as usize;
+            if rq < self.cr.rels.len() {
+                let r = self.cr.rels[rq];
+                let at = r.at as usize;
+                if at < n && r.kind == a::R_BRANCH26 && self.cr.obj().name_of(r.sym).starts_with("__sc_ct.") {
+                    self.p_flags[at] |= PF_NORET;
+                }
+            }
+        }
+        let nb = self.cr.b().blocks.len();
+        for k in 0..nb {
+            let bk = self.cr.b().blocks[k];
+            if bk.param_len == 0 && bk.len == 2 {
+                let c0 = self.cr.b().insts[bk.start as usize];
+                let c1 = self.cr.b().insts[(bk.start + 1) as usize];
+                if c0.op == O_CALL && c1.op == O_UNREACHABLE && self.cr.b().pool[c0.b as usize] == 0 {
+                    let at = self.cr.blk_at[k];
+                    if at != NONE && at as usize < n && (self.code[at as usize] & 0xFC000000) == 0x94000000 {
+                        self.p_flags[at as usize] |= PF_NORET;
+                    }
+                }
             }
         }
         for q in 0..self.cr.fix.len() {
@@ -9418,7 +9381,11 @@ extend Gen {
             if w < n {
                 self.p_flags[w] |= PF_PIN | PF_FIXUP;
                 if k < self.cr.blk_at.len() && self.cr.blk_at[k] != NONE && self.cr.blk_at[k] as usize <= n {
-                    self.mir_buf.fix_tgt[w] = self.cr.blk_at[k];
+                    let at = self.cr.blk_at[k];
+                    self.mir_buf.fix_tgt[w] = at;
+                    if at as usize < n {
+                        self.p_flags[at as usize] |= PF_TARGET;
+                    }
                 }
             }
         }
@@ -9451,6 +9418,10 @@ extend Gen {
                 continue;
             }
             let w = self.code[i];
+            if (w & 0xFFE0001F) == 0xD4200000 {
+                self.p_flags[i] |= PF_PIN | PF_NORET;
+                continue;
+            }
             if (w & 0xFC000000) == 0x14000000 && (fl & PF_PIN) == 0 {
                 let tgt = i as i64 + sext_bits(w & 0x3FFFFFF, 26) as i64;
                 self.p_flags[i] |= PF_PIN;

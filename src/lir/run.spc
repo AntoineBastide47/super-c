@@ -860,13 +860,13 @@ extend Run {
             r.load_sums(p, j, b, &rd, &mut sc.o);
         }
         let sum = sc.o.compute_summary(p, b, r.bsym[j as usize]);
-        if (sum.ret_flags & RET_NONNULL) != 0 {
-            stamp_ret_nonnull(b);
+        if (sum.ret_flags & (RET_NONNULL | RET_BOOL)) != 0 {
+            stamp_ret_flags(b, sum.ret_flags);
             if let Some(s) = &mut pre {
-                stamp_ret_nonnull(s);
+                stamp_ret_flags(s, sum.ret_flags);
             }
             if let Some(w) = &mut wpre {
-                stamp_ret_nonnull(w);
+                stamp_ret_flags(w, sum.ret_flags);
             }
         }
         // Its callers copy its pool when they inline it, and the code generators read it: the passes'
@@ -1296,7 +1296,7 @@ extend Run {
             o.has_csum.push(false);
             o.csums.push(zero);
         }
-        stamp_call_nonnull(b, &o.has_csum, &o.csums);
+        stamp_call_flags(b, &o.has_csum, &o.csums);
     }
 
     // The body a call of `b` that `only` marks at instruction `i` reaches when its level is lower than body

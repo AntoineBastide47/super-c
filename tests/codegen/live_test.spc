@@ -1813,7 +1813,7 @@ fn a64_mir_ands_tbz_and_tst_mask_cbz_peepholes() {
     assert_eq(out.len(), 6);
     assert_eq(out[1] & 0xFF00001F, 0x35000001); // cbnz w1
 
-    // 8. `and w1, w2, #0x7f; tst w1, #0xff; b.eq +12; ...` -> `cbz w1`.
+    // 8. `and w1, w2, #0x7f; tst w1, #0xff; b.eq +12; ...` -> `ands w1, w2, #0x7f; b.eq +12` (Case 2 + Case 4).
     let c8: [u32; 7] = [
         a64::logic_imm(false, 0, 1, 2, imm_7f_32),
         a64::logic_imm(false, 3, a64::ZR, 1, imm_ff_32),
@@ -1827,7 +1827,8 @@ fn a64_mir_ands_tbz_and_tst_mask_cbz_peepholes() {
     remap.resize_default(8);
     assert(a64mir::optimize(&mut buf, c8[0..7], f8[0..7], &mut out, &mut remap), "and 0x7f + tst 0xff fused");
     assert_eq(out.len(), 6);
-    assert_eq(out[1] & 0xFF00001F, 0x34000001); // cbz w1
+    assert_eq(out[0], a64::logic_imm(false, 3, 1, 2, imm_7f_32)); // ands w1, w2, #0x7f
+    assert_eq(out[1] & 0xFF00001F, 0x54000000); // b.eq
 
     // 9. `cset w1, eq; tst w1, #0xff; b.ne +12; ...` -> `cset w1, eq; b.eq +12` (reuses flags directly).
     let c9: [u32; 7] = [
@@ -2205,4 +2206,161 @@ b3(v9: i64):
     assert_eq(reg_in(&live, 0, 1), 19);
     let s = live.seg_of(0, live.pos[1]);
     assert(s != NONE && live.seg_framed(s), "callee-saved segment stays strictly inside after");
+}
+
+// Multi-use `O_PTRADD` folding under `FOLD_XIDX`: folds a scaled-index `ptradd` with 2..=4 matching
+// load/store uses across blocks when base and index are shared, and refuses when a non-mem use exists.
+@test
+fn fold_xidx_multi_use_ptradd_same_and_cross_block() {
+    let mut err = String::new();
+    let p = lparse::parse(
+        M"(lir ptr 8
+sym @f fn global
+fn @f
+  sig (ptr, i32, i64) -> i64
+b0(v0: ptr, v1: i32, v2: i64):
+  v3 = zext.i64 v1
+  v4 = ptradd v0, v3 * 8
+  v5 = load.i64 v4 align 3
+  v6 = iconst.i64 0
+  v7 = icmp.ne v5, v6
+  br v7, b1, b2
+b1:
+  store v2, v4 align 3
+  ret v5
+b2:
+  ret v6
+)",
+        &mut err,
+    ).unwrap();
+    let b = &p.bodies[0];
+    let mut live = lv::Live::new();
+    live.fold_max = 8;
+    live.fold_ops = lv::FOLD_XIDX;
+    live.run(b);
+    assert(live.pfold[0], "zext folded into multi-use ptradd");
+    assert(live.pfold[1], "multi-use ptradd folded");
+    assert(live.fold[2], "load folds multi-use ptradd");
+    assert(live.fold[6], "cross-block store folds multi-use ptradd");
+
+    let p2 = lparse::parse(
+        M"(lir ptr 8
+sym @g fn global
+fn @g
+  sig (ptr, i32, i64) -> ptr
+b0(v0: ptr, v1: i32, v2: i64):
+  v3 = zext.i64 v1
+  v4 = ptradd v0, v3 * 8
+  store v2, v4 align 3
+  ret v4
+)",
+        &mut err,
+    ).unwrap();
+    let b2 = &p2.bodies[0];
+    let mut live2 = lv::Live::new();
+    live2.fold_max = 8;
+    live2.fold_ops = lv::FOLD_XIDX;
+    live2.run(b2);
+    assert(!live2.pfold[1], "ptradd returned as value must not fold");
+    assert(!live2.fold[2], "store must not fold when ptradd escapes");
+}
+
+// Round 7 ARM64 MIR peepholes: `MO_CSEL` zbits, cross-fallthrough `pass3_segment` forwarding/CSE,
+// `cset -> orr/and -> cbz/cbnz` `ccmp` fusion with `PF_NORET`, and `fix_tgt` distance in `tbz_fits`.
+@test
+fn a64_mir_round7_peepholes() {
+    let mut buf = a64mir::MirBuf::new();
+    let mut out = Vector::<u32>::new();
+    let mut remap = Vector::<u32>::new();
+    let imm_ff = a64::logical_imm(0xFF, false);
+    let imm_1 = a64::logical_imm(1, false);
+
+    // 1. `ldrb w1, [x5]; ldrb w2, [x6]; cmp w0, #0; csel w3, w1, w2, ne; tst w3, #0xff; b.ne +8; ret; ret`
+    // Both `csel` operands have zbits == 8 -> `tst w3, #0xff; b.ne` fuses to `cbnz w3`.
+    let c1: [u32; 8] = [
+        a64::ldst_uimm(a64::M_B, true, 1, 5, 0),
+        a64::ldst_uimm(a64::M_B, true, 2, 6, 0),
+        a64::cmp_imm(false, 0, 0),
+        a64::csel(false, 0, 0, 3, 1, 2, a64::NE),
+        a64::logic_imm(false, 3, a64::ZR, 3, imm_ff),
+        a64::bcond(a64::NE, 8),
+        a64::RET,
+        a64::RET,
+    ];
+    let f1: [u8; 8] = [0, 0, 0, 0, 0, 2, 2, 3];
+    remap.resize_default(9);
+    buf.fix_tgt.truncate(0);
+    assert(a64mir::optimize(&mut buf, c1[0..8], f1[0..8], &mut out, &mut remap), "csel zbits fuses tst #0xff");
+    assert_eq(out.len(), 7);
+    assert_eq(out[4] & 0xFF00001F, 0x35000003); // cbnz w3
+
+    // 2. Cross-fallthrough `pass3_segment` store-to-load forwarding across a non-target `b.hs`:
+    // `str x11, [sp, #0x10]; cmp w9, #10; b.hs +12; ldr x2, [sp, #0x10]; mov x0, x2; ret; ret`
+    // -> `ldr x2, [sp, #0x10]` forwards from `x11` (and `mov x0, x2` simplifies to `mov x0, x11`).
+    let c2: [u32; 7] = [
+        a64::ldst_uimm(a64::M_X, false, 11, a64::SP, 16),
+        a64::cmp_imm(false, 9, 10),
+        a64::bcond(a64::HS, 16),
+        a64::ldst_uimm(a64::M_X, true, 2, a64::SP, 16),
+        a64::mov_reg(true, 0, 2),
+        a64::RET,
+        a64::RET,
+    ];
+    let f2: [u8; 7] = [0, 0, 2, 0, 0, 2, 3];
+    remap.resize_default(8);
+    buf.fix_tgt.truncate(0);
+    buf.dead_at_ret = 0x3FFFEu64;
+    assert(a64mir::optimize(&mut buf, c2[0..7], f2[0..7], &mut out, &mut remap), "cross-branch st-to-ld fwd");
+    assert_eq(out[3], a64::mov_reg(true, 0, 11));
+
+    // 3. `cset w2, hi; orr w4, w0, w2; cbnz w4, +8; mov w0, #1; ret; brk #1` (PF_NORET = 32 on target)
+    // -> `ccmp w0, #0, #0, ls; b.ne +8`, deleting `cset`.
+    let c3: [u32; 6] = [
+        a64::cset(false, 2, a64::HI),
+        0x2A020004u32, // orr w4, w0, w2
+        a64::cbz(false, true, 4, 12),
+        a64::movw(false, 2, 0, 1, 0),
+        a64::RET,
+        0xD4200020u32, // brk #1
+    ];
+    let f3: [u8; 6] = [0, 0, 2, 0, 2, 35]; // 1 | 2 | 32 (target + pin + noret)
+    remap.resize_default(7);
+    buf.fix_tgt.truncate(0);
+    assert(a64mir::optimize(&mut buf, c3[0..6], f3[0..6], &mut out, &mut remap), "cset+orr+cbnz -> ccmp+b.ne");
+    assert_eq(out.len(), 5);
+    assert_eq(out[0], a64::ccmp(false, false, true, 0, 0, 0, a64::LS));
+    assert_eq(out[1] & 0xFF00001F, 0x54000001); // b.ne
+
+    // 4. Negative: `cset w2, hi; and w4, w0, w2; cbnz w4, +12; ...` with unknown `w0` MUST NOT use `ccmp`.
+    let c4: [u32; 6] = [
+        a64::cset(false, 2, a64::HI),
+        0x0A020004u32, // and w4, w0, w2
+        a64::cbz(false, true, 4, 12),
+        a64::movw(false, 2, 0, 1, 0),
+        a64::RET,
+        0xD4200020u32,
+    ];
+    let f4: [u8; 6] = [0, 0, 2, 0, 2, 35];
+    remap.resize_default(7);
+    buf.fix_tgt.truncate(0);
+    let _ = a64mir::optimize(&mut buf, c4[0..6], f4[0..6], &mut out, &mut remap);
+    // `cset` must stay because `w0` could be 2 (even, non-zero -> `2 & 1 == 0`, whereas `w0 != 0`).
+    assert_eq(out[0], c4[0]);
+
+    // 5. Positive: `and w0, w5, #1; cset w2, hi; and w4, w0, w2; cbnz w4, +12` (zbits(w0) == 1) -> `ccmp w0, #0, #4, hi`.
+    let c5: [u32; 7] = [
+        a64::logic_imm(false, 0, 0, 5, imm_1),
+        a64::cset(false, 2, a64::HI),
+        0x0A020004u32, // and w4, w0, w2
+        a64::cbz(false, true, 4, 12),
+        a64::movw(false, 2, 0, 1, 0),
+        a64::RET,
+        0xD4200020u32,
+    ];
+    let f5: [u8; 7] = [0, 0, 0, 2, 0, 2, 35];
+    remap.resize_default(8);
+    buf.fix_tgt.truncate(0);
+    assert(a64mir::optimize(&mut buf, c5[0..7], f5[0..7], &mut out, &mut remap), "zbits==1 cset+and+cbnz -> ccmp");
+    assert_eq(out.len(), 6);
+    assert_eq(out[1], a64::ccmp(false, false, true, 0, 0, 4, a64::HI));
 }

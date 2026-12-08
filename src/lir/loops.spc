@@ -1084,7 +1084,7 @@ extend LoopOpt {
     }
 
     /// Rotate the single-entry loops of `b` (outer-to-inner, with or without preheaders, single or multiple
-    /// latches) whose header holds at most `max` instructions before its branch (capped at 4 without calls
+    /// latches) whose header holds at most `max` instructions before its branch (capped at 8 without calls
     /// for outer or multi-latch loops so code size stays compact). Whether any changed.
     pub(package) fn rotate(
         self: &mut Self,
@@ -1141,8 +1141,8 @@ extend LoopOpt {
                 }
             }
             let outer_or_multi = self.ot_has_inner[h as usize] || backs > 1;
-            if outer_or_multi && rot_max > 4 {
-                rot_max = 4;
+            if outer_or_multi && rot_max > 8 {
+                rot_max = 8;
             }
             let (body, single) = self.rotatable(b, h, rot_max, outer_or_multi);
             if body != NONE && self.close(b, h, dpre, dpost) {

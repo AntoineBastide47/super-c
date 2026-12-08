@@ -26335,13 +26335,20 @@ extend Opt {
     }
 }
 
-/// Stamp `SIG_NONNULL` onto `b`'s own return signature when it returns a scalar `ptr` without it.
-pub(package) fn stamp_ret_nonnull(b: &mut Body) {
+/// Stamp `SIG_NONNULL` / `SIG_BOOL` onto `b`'s own return signature when `ret_flags` proves them.
+pub(package) fn stamp_ret_flags(b: &mut Body, ret_flags: u8) {
     if b.sig == NONE {
         return;
     }
     let rc = b.pool[b.sig as usize + 2];
-    if (rc & AGG) != 0 || (rc & 0xFF) != T_PTR as u32 || (rc & SIG_NONNULL) != 0 {
+    let add = if (ret_flags & RET_NONNULL) != 0 && (rc & AGG) == 0 && (rc & 0xFF) == T_PTR as u32 && (rc & SIG_NONNULL) == 0 {
+        SIG_NONNULL
+    } else if (ret_flags & RET_BOOL) != 0 && rc == T_I8 as u32 {
+        SIG_BOOL
+    } else {
+        0u32
+    };
+    if add == 0 {
         return;
     }
     let mut shared = false;
@@ -26353,7 +26360,7 @@ pub(package) fn stamp_ret_nonnull(b: &mut Body) {
         }
     }
     if !shared {
-        b.pool[b.sig as usize + 2] = rc | SIG_NONNULL;
+        b.pool[b.sig as usize + 2] = rc | add;
         return;
     }
     let np = b.pool[b.sig as usize];
@@ -26362,19 +26369,27 @@ pub(package) fn stamp_ret_nonnull(b: &mut Body) {
     for q in 0..np {
         ps.push(b.pool[(b.sig + 3 + q) as usize]);
     }
-    b.sig = b.signature(&ps, fl & ~SIG_VARIADIC, (fl & SIG_VARIADIC) != 0, rc | SIG_NONNULL);
+    b.sig = b.signature(&ps, fl & ~SIG_VARIADIC, (fl & SIG_VARIADIC) != 0, rc | add);
 }
 
-/// Stamp `SIG_NONNULL` onto direct calls of `b` whose lower-level callee summary reports `RET_NONNULL`.
-pub(package) fn stamp_call_nonnull(b: &mut Body, has_csum: &Vector<bool>, csums: &Vector<BodySum>) {
+/// Stamp `SIG_NONNULL` / `SIG_BOOL` onto direct calls of `b` whose lower-level callee summary reports them.
+pub(package) fn stamp_call_flags(b: &mut Body, has_csum: &Vector<bool>, csums: &Vector<BodySum>) {
     let mut ps = Vector::<u32>::new();
     for i in 0..b.insts.len() {
         let t = b.insts[i];
-        if t.op != O_CALL || t.a as usize >= has_csum.len() || !has_csum[t.a as usize] || (csums[t.a as usize].ret_flags & RET_NONNULL) == 0 {
+        if t.op != O_CALL || t.a as usize >= has_csum.len() || !has_csum[t.a as usize] {
             continue;
         }
+        let rf = csums[t.a as usize].ret_flags;
         let rc = b.pool[t.b as usize + 2];
-        if (rc & AGG) != 0 || (rc & 0xFF) != T_PTR as u32 || (rc & SIG_NONNULL) != 0 {
+        let add = if (rf & RET_NONNULL) != 0 && (rc & AGG) == 0 && (rc & 0xFF) == T_PTR as u32 && (rc & SIG_NONNULL) == 0 {
+            SIG_NONNULL
+        } else if (rf & RET_BOOL) != 0 && rc == T_I8 as u32 {
+            SIG_BOOL
+        } else {
+            0u32
+        };
+        if add == 0 {
             continue;
         }
         let np = b.pool[t.b as usize];
@@ -26383,7 +26398,7 @@ pub(package) fn stamp_call_nonnull(b: &mut Body, has_csum: &Vector<bool>, csums:
         for q in 0..np {
             ps.push(b.pool[(t.b + 3 + q) as usize]);
         }
-        b.insts[i].b = b.signature(&ps, fl & ~SIG_VARIADIC, (fl & SIG_VARIADIC) != 0, rc | SIG_NONNULL);
+        b.insts[i].b = b.signature(&ps, fl & ~SIG_VARIADIC, (fl & SIG_VARIADIC) != 0, rc | add);
     }
 }
 

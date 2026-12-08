@@ -20155,16 +20155,21 @@ fn a_calls_bool_result_is_zero_or_one() {
         } else {
             ""
         };
+        let pred_body = if flagged == 1 {
+            "  v1 = iconst.i64 3\n  v2 = icmp.ugt v0, v1\n  ret v2"
+        } else {
+            "  v1 = iconst.i64 3\n  v2 = icmp.ugt v0, v1\n  v3 = zext.i64 v2\n  v4 = symaddr @btab\n  v5 = ptradd v4, v3 * 1\n  v6 = load.i8 v5 align 0 volatile\n  ret v6"
+        };
         let text = format(
             M"(lir ptr 8
+sym @btab data global
 sym @pred fn global noinline
 sym @use fn global
+data @btab size 2 align 0 bytes 0001
 fn @pred
   sig (i64) -> i8{}
 b0(v0: i64):
-  v1 = iconst.i64 3
-  v2 = icmp.ugt v0, v1
-  ret v2
+{}
 fn @use
   sig (i64) -> i64
 b0(v0: i64):
@@ -20180,6 +20185,7 @@ b2:
   ret v5
 )",
             mark,
+            pred_body,
             mark,
         );
         let (b, a) = optimized(&text);
@@ -27217,4 +27223,39 @@ b5:
     lprint::print_body(&pk, "f.cold0", &pk.bodies[pk.syms[c as usize].def as usize], &mut ctxt);
     assert(ctxt.as_str().contains("call @report"), ctxt.as_str());
     assert(ctxt.as_str().contains("panic \"index out of bounds\""), ctxt.as_str());
+}
+
+// `RET_BOOL` propagates `SIG_BOOL` onto both the callee's return flags and direct `O_CALL` sites.
+@test
+fn ret_bool_propagates_sig_bool_to_callee_and_call_sites() {
+    let lir = M"(lir ptr 8
+sym @is_even fn global noinline
+sym @caller fn global
+fn @is_even
+  sig (i64) -> i8
+b0(v0: i64):
+  v1 = iconst.i64 1
+  v2 = and.i64 v0, v1
+  v3 = iconst.i64 0
+  v4 = icmp.eq v2, v3
+  ret v4
+fn @caller
+  sig (i64) -> i8
+b0(v0: i64):
+  v1 = call.i8 @is_even(v0) : (i64) -> i8
+  ret v1
+)";
+    let (_, after) = optimized(lir);
+    verified(&after);
+    let eb = &after.bodies[after.syms[after.find_symbol("is_even") as usize].def as usize];
+    assert((eb.pool[eb.sig as usize + 2] & SIG_BOOL) != 0, "callee sig has SIG_BOOL");
+    let cb = &after.bodies[after.syms[after.find_symbol("caller") as usize].def as usize];
+    let mut call_bool = false;
+    for i in 0..cb.insts.len() {
+        let t = cb.insts[i];
+        if t.op == O_CALL && (cb.pool[t.b as usize + 2] & SIG_BOOL) != 0 {
+            call_bool = true;
+        }
+    }
+    assert(call_bool, "direct call site stamped with SIG_BOOL");
 }
